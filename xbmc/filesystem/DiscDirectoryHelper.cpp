@@ -1615,7 +1615,8 @@ bool CDiscDirectoryHelper::GetOrShowPlaylistSelection(CFileItem& item, MenuDecis
     selectedItem = *items[0]; // Main item
 
   item.SetDynPath(selectedItem.GetDynPath());
-  item.GetVideoInfoTag()->m_streamDetails = selectedItem.GetVideoInfoTag()->m_streamDetails;
+  if (!item.GetVideoInfoTag()->HasNFOStreamDetails())
+    item.GetVideoInfoTag()->m_streamDetails = selectedItem.GetVideoInfoTag()->m_streamDetails;
   item.SetProperty("original_listitem_url", originalDynPath);
 
   return true;
