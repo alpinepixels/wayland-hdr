@@ -33,6 +33,7 @@
 #include "utils/log.h"
 #include "windowing/GraphicContext.h"
 #include "windowing/WinSystem.h"
+#include <libavutil/pixdesc.h>
 
 #ifdef TARGET_DARWIN_OSX
 #include "platform/darwin/osx/CocoaInterface.h"
@@ -1937,6 +1938,12 @@ bool CLinuxRendererGL::CreatePlanarYUVTexture(int index)
   // avoiding a parallel per-pix_fmt switch. Works for any planar YUV pix_fmt
   // (4:2:0 / 4:2:2 / 4:4:4 at any supported bit depth).
   const AVPixFmtDescriptor* desc = av_pix_fmt_desc_get(m_format);
+  CLog::Log(LOGINFO,
+          "RendererGL: PixelFormat={} depth={} chroma={}x{}",
+          av_get_pix_fmt_name(static_cast<AVPixelFormat>(m_format)),
+          desc ? desc->comp[0].depth : -1,
+          desc ? desc->log2_chroma_w : -1,
+          desc ? desc->log2_chroma_h : -1);
   im.cshift_x = desc ? desc->log2_chroma_w : 1;
   im.cshift_y = desc ? desc->log2_chroma_h : 1;
   buf.m_srcTextureBits = desc ? desc->comp[0].depth : 8;

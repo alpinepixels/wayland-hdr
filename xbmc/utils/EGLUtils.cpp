@@ -507,14 +507,18 @@ bool CEGLContextUtils::CreatePlatformSurface(void* nativeWindow, EGLNativeWindow
   }
   if (m_eglSurface != EGL_NO_SURFACE)
   {
-    throw std::logic_error("Do not call CreateSurface when surface has already been created");
+    throw std::logic_error("Do not call CreateSurface when surface has already been created"); 
   }
 
 #if defined(EGL_EXT_platform_base)
   if (IsPlatformSupported())
   {
     auto createPlatformWindowSurfaceEXT = CEGLUtils::GetRequiredProcAddress<PFNEGLCREATEPLATFORMWINDOWSURFACEEXTPROC>("eglCreatePlatformWindowSurfaceEXT");
-    m_eglSurface = createPlatformWindowSurfaceEXT(m_eglDisplay, m_eglConfig, nativeWindow, nullptr);
+    m_eglSurface = createPlatformWindowSurfaceEXT(
+        m_eglDisplay,
+        m_eglHDRConfig ? m_eglHDRConfig : m_eglConfig,
+        nativeWindow,
+        nullptr);
 
     if (m_eglSurface == EGL_NO_SURFACE)
     {

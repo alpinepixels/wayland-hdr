@@ -10,6 +10,7 @@
 
 #include "Connection.h"
 #include "cores/VideoPlayer/DVDCodecs/DVDFactoryCodec.h"
+#include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderFactory.h"
 #include "utils/log.h"
 #include "windowing/GraphicContext.h"
@@ -115,6 +116,45 @@ bool CWinSystemWaylandEGLContext::UnbindTextureUploadContext()
 bool CWinSystemWaylandEGLContext::HasContext()
 {
   return m_eglContext.HasContext();
+}
+
+bool CWinSystemWaylandEGLContext::SetVideoOutput(const VideoPicture* videoPicture)
+{
+  const int bitDepth = videoPicture ? videoPicture->colorBits : 8;
+  const bool hdr = bitDepth > 8;
+
+  CLog::Log(LOGINFO, "WAYLAND EGL: SetVideoOutput called, bitDepth={}", bitDepth);
+
+  const bool ok =
+      hdr ? m_eglContext.ChooseConfig(EGL_OPENGL_BIT, 0, true, 8)
+          : m_eglContext.ChooseConfig(EGL_OPENGL_BIT, 0, false, 8);
+
+  CLog::Log(LOGINFO, "WAYLAND EGL: {} ChooseConfig result={}", hdr ? "HDR" : "SDR",
+            ok ? "true" : "false");
+
+  if (!ok)
+    return true;
+
+  CLog::Log(LOGINFO, "WAYLAND EGL: recreating platform surface for {}", hdr ? "HDR" : "SDR");
+
+  m_eglContext.DestroySurface();
+
+  if (!m_eglContext.CreatePlatformSurface(
+          m_nativeWindow.c_ptr(), reinterpret_cast<khronos_uintptr_t>(m_nativeWindow.c_ptr())))
+  {
+    CLog::Log(LOGERROR, "WAYLAND EGL: failed to create {} platform surface", hdr ? "HDR" : "SDR");
+    return false;
+  }
+
+  CLog::Log(LOGINFO, "WAYLAND EGL: recreated {} platform surface", hdr ? "HDR" : "SDR");
+
+  if (!m_eglContext.BindContext())
+  {
+    CLog::Log(LOGERROR, "WAYLAND EGL: failed to bind {} context", hdr ? "HDR" : "SDR");
+    return false;
+  }
+
+  return true;
 }
 
 CSizeInt CWinSystemWaylandEGLContext::GetNativeWindowAttachedSize()

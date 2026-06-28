@@ -76,6 +76,8 @@ CRendererVAAPIGL::~CRendererVAAPIGL()
 bool CRendererVAAPIGL::Configure(const VideoPicture& picture, float fps, unsigned int orientation)
 {
   CVaapiRenderPicture *pic = dynamic_cast<CVaapiRenderPicture*>(picture.videoBuffer);
+  m_vaapiFourcc = pic->procPic.fourcc;
+
   if (pic->procPic.videoSurface == VA_INVALID_ID)
   {
     m_isVAAPIBuffer = false;
@@ -140,7 +142,23 @@ bool CRendererVAAPIGL::Supports(ESCALINGMETHOD method) const
 
 EShaderFormat CRendererVAAPIGL::GetShaderFormat()
 {
-  return SHADER_NV12;
+  if (!m_isVAAPIBuffer)
+    return SHADER_NV12;
+
+  switch (m_vaapiFourcc)
+  {
+    case VA_FOURCC_NV12:
+    case VA_FOURCC_P010:
+    case VA_FOURCC_P012:
+    case VA_FOURCC_P016:
+      return SHADER_NV12_RRG;
+     
+    default:
+      CLog::Log(LOGDEBUG,
+                "CRendererVAAPIGL::GetShaderFormat - unrecognized fourcc: {:#x}",
+                m_vaapiFourcc);
+      return SHADER_NV12;
+  }
 }
 
 bool CRendererVAAPIGL::LoadShadersHook()

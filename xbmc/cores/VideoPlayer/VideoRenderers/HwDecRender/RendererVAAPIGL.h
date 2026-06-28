@@ -53,6 +53,7 @@ protected:
 
   bool m_isVAAPIBuffer = true;
   std::unique_ptr<VAAPI::CVaapiTexture> m_vaapiTextures[NUM_BUFFERS];
+  unsigned int m_vaapiFourcc = 0;
   GLsync m_fences[NUM_BUFFERS];
   static VAAPI::IVaapiWinSystem *m_pWinSystem;
 };

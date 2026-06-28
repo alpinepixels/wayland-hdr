@@ -51,6 +51,7 @@ public:
   bool BindTextureUploadContext() override;
   bool UnbindTextureUploadContext() override;
   bool HasContext() override;
+  bool SetVideoOutput(const VideoPicture* videoPicture) override;
 
 protected:
   /**

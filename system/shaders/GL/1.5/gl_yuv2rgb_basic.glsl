@@ -59,6 +59,13 @@ vec4 process()
                  , texture(m_sampU, stretch(m_cordU)).rg
                  , 1.0 );
 
+#elif defined(XBMC_NV12_RRG)
+
+  yuv.rgba = vec4( texture(m_sampY, stretch(m_cordY)).r
+                 , texture(m_sampU, stretch(m_cordU)).r
+                 , texture(m_sampV, stretch(m_cordV)).g
+                 , 1.0 );
+
 #elif defined(XBMC_YUY2) || defined(XBMC_UYVY)
 
   vec2 stepxy = m_step;
