@@ -51,6 +51,11 @@ void main()
   // BT.709 -> BT.2020 gamut mapping
   linear = bt709_to_bt2020 * linear;
 
+  // modest UI saturation boost in linear BT.2020 space
+  float luma = dot(linear, vec3(0.2627, 0.6780, 0.0593));
+  linear = mix(vec3(luma), linear, 1.25);
+  linear = max(linear, vec3(0.0));
+
   // scale to PQ luminance range: SDR content at u_sdrPeak of 10000 nits
   linear *= u_sdrPeak;
 
@@ -64,5 +69,6 @@ void main()
   pq = pq * ((235.0 - 16.0) / 255.0) + (16.0 / 255.0);
 #endif
 
-  fragColor = vec4(pq, gui.a);
+  fragColor = vec4(pq, gui.a); 
+ 
 }

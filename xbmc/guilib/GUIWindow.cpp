@@ -426,6 +426,12 @@ bool CGUIWindow::OnAction(const CAction &action)
     return EVENT_RESULT_UNHANDLED != OnMouseAction(action);
 
   CGUIControl *focusedControl = GetFocusedControl();
+  CLog::Log(LOGINFO,
+          "FOCUSDBG: window={} action={} focused={} default={}",
+          GetProperty("xmlfile").asString(),
+          action.GetID(),
+          focusedControl ? focusedControl->GetID() : 0,
+          m_defaultControl);
   if (focusedControl)
   {
     while (focusedControl && focusedControl != this)
@@ -439,8 +445,13 @@ bool CGUIWindow::OnAction(const CAction &action)
   {
     // no control has focus?
     // set focus to the default control then
-    CGUIMessage msg(GUI_MSG_SETFOCUS, GetID(), m_defaultControl);
+    CGUIMessage msg(GUI_MSG_SETFOCUS, GetID(), GetID(), m_defaultControl);
     OnMessage(msg);
+  focusedControl = GetFocusedControl();
+CLog::Log(LOGINFO,
+          "FOCUSDBG: after default focus window={} focused={}",
+          GetProperty("xmlfile").asString(),
+          focusedControl ? focusedControl->GetID() : 0);
   }
 
   // default implementations
@@ -655,29 +666,31 @@ bool CGUIWindow::OnMessage(CGUIMessage& message)
       break;
     }
   case GUI_MSG_SETFOCUS:
+{
+  if (message.GetControlId())
+  {
+    CGUIControl* control = GetFocusedControl();
+    if (control)
     {
-      //      CLog::Log(LOGDEBUG,"set focus to control:{} window:{} ({})", message.GetControlId(),message.GetSenderId(), GetID());
-      if ( message.GetControlId() )
-      {
-        // first unfocus the current control
-        CGUIControl *control = GetFocusedControl();
-        if (control)
-        {
-          CGUIMessage msgLostFocus(GUI_MSG_LOSTFOCUS, GetID(), control->GetID(), message.GetControlId());
-          control->OnMessage(msgLostFocus);
-        }
-
-        // get the control to focus
-        CGUIControl* pFocusedControl = GetFirstFocusableControl(message.GetControlId());
-        if (!pFocusedControl) pFocusedControl = GetControl(message.GetControlId());
-
-        // and focus it
-        if (pFocusedControl)
-          return pFocusedControl->OnMessage(message);
-      }
-      return true;
+      CGUIMessage msgLostFocus(GUI_MSG_LOSTFOCUS, GetID(),
+                               control->GetID(),
+                               message.GetControlId());
+      control->OnMessage(msgLostFocus);
     }
-    break;
+
+    CGUIControl* pFocusedControl =
+        GetFirstFocusableControl(message.GetControlId());
+
+    if (!pFocusedControl)
+      pFocusedControl = GetControl(message.GetControlId());
+
+    if (pFocusedControl)
+      return pFocusedControl->OnMessage(message);
+  }
+
+  return true;
+}
+break;
   case GUI_MSG_EXCLUSIVE_MOUSE:
     {
       m_exclusiveMouseControl = message.GetSenderId();

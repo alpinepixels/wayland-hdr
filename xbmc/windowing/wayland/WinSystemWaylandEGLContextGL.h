@@ -10,6 +10,11 @@
 
 #include "WinSystemWaylandEGLContext.h"
 #include "rendering/gl/RenderSystemGL.h"
+#include "cores/VideoPlayer/VideoRenderers/FrameBufferObject.h"
+#include "utils/EGLUtils.h"
+#include "rendering/gl/GuiCompositeShaderGL.h"
+
+#include <memory>
 
 namespace KODI
 {
@@ -29,7 +34,11 @@ public:
   // Implementation of CWinSystemBase via CWinSystemWaylandEGLContext
   CRenderSystemBase *GetRenderSystem() override { return this; }
   bool InitWindowSystem() override;
-
+   bool SetGuiCompositing(int colorTransfer) override;
+  bool BeginGuiComposite(bool guiWillRender) override;
+  void EndGuiComposite() override;
+  void CompositeGui() override;
+  bool IsHdrComposite() const override { return m_guiCompositing; }
 protected:
   bool CreateContext() override;
   void SetContextSize(CSizeInt size) override;
@@ -37,11 +46,22 @@ protected:
   void PresentRenderImpl(bool rendered) override;
   struct delete_CVaapiProxy
   {
-    void operator()(CVaapiProxy *p) const;
+    void operator()(CVaapiProxy* p) const;
   };
-  std::unique_ptr<CVaapiProxy, delete_CVaapiProxy> m_vaapiProxy;
-};
 
+  std::unique_ptr<CVaapiProxy, delete_CVaapiProxy> m_vaapiProxy;
+
+ private:
+  bool m_guiCompositing{false};
+  CFrameBufferObject m_guiFbo;
+  int m_guiFboWidth{0};
+  int m_guiFboHeight{0};
+  bool m_guiFboClean{false};
+  bool m_guiWillRender{true};
+  std::unique_ptr<CGuiCompositeShaderGL> m_compositeShader;
+};
+ 
 }
 }
 }
+
