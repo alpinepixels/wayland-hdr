@@ -143,6 +143,8 @@ void BaseYUV2RGBGLSLShader::OnCompiledAndLinked()
   m_hCoefsDst = glGetUniformLocation(ProgramHandle(), "m_coefsDst");
   m_hToneP1 = glGetUniformLocation(ProgramHandle(), "m_toneP1");
   m_hLuminance = glGetUniformLocation(ProgramHandle(), "m_luminance");
+  m_hDoviMaxPqY = glGetUniformLocation(ProgramHandle(), "m_doviMaxPqY");
+  CLog::Log(LOGDEBUG, "DOVI: m_hDoviMaxPqY={}", m_hDoviMaxPqY); 
   VerifyGLState();
 
   if (m_glslOutput)
@@ -158,6 +160,8 @@ bool BaseYUV2RGBGLSLShader::OnEnabled()
   glUniform1f(m_hStretch, m_stretch);
   glUniform2f(m_hStep, 1.0 / m_width, 1.0 / m_height);
 
+  if (m_hDoviMaxPqY >= 0)
+  glUniform1f(m_hDoviMaxPqY, m_doviMaxPqY);
   m_convMatrix.SetDestinationContrast(m_contrast)
       .SetDestinationBlack(m_black)
       .SetDestinationLimitedRange(!m_convertFullRange);
@@ -263,6 +267,11 @@ void BaseYUV2RGBGLSLShader::SetToneMapParam(ETONEMAPMETHOD method, float param)
 {
   m_toneMappingMethod = method;
   m_toneMappingParam = param;
+}
+
+void BaseYUV2RGBGLSLShader::SetDoviMaxPqY(float value)
+{
+  m_doviMaxPqY = value;
 }
 
 //////////////////////////////////////////////////////////////////////

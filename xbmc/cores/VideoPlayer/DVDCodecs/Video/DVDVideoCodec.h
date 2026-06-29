@@ -68,6 +68,8 @@ public:
   StreamHdrType hdrType;
   StreamHdrType hdrTypeAlt;
   std::string strDVELType;
+  bool hasDoviMetadata = false;
+  float doviMaxPqY = 0.0f;
 
   bool hasDisplayMetadata = false;
   AVMasteringDisplayMetadata displayMetadata;

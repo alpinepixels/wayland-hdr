@@ -54,6 +54,7 @@ public:
                           bool hasLightMetadata,
                           AVContentLightMetadata lightMetadata);
   void SetToneMapParam(ETONEMAPMETHOD method, float param);
+  void SetDoviMaxPqY(float value);
 
   void SetConvertFullColorRange(bool convertFullRange) { m_convertFullRange = convertFullRange; }
 
@@ -84,6 +85,7 @@ protected:
   bool m_toneMapping = false;
   ETONEMAPMETHOD m_toneMappingMethod = VS_TONEMAPMETHOD_OFF;
   float m_toneMappingParam = 1.0;
+  float m_doviMaxPqY = 0.0f;
 
   bool m_colorConversion{false};
 
@@ -113,6 +115,8 @@ protected:
   GLint m_hToneP1 = -1;
   GLint m_hCoefsDst = -1;
   GLint m_hLuminance = -1;
+  GLint m_hDoviMaxPqY = -1;
+  GLint m_hPrimaries = -1;
 
   // vertex shader attribute handles
   GLint m_hVertex = -1;

@@ -26,6 +26,8 @@
 #include "utils/StringUtils.h"
 #include "utils/XTimeUtils.h"
 #include "utils/log.h"
+#include <libplacebo/colorspace.h>
+#include <libplacebo/utils/dolbyvision.h>
 
 #include <memory>
 #include <mutex>
@@ -1046,6 +1048,39 @@ bool CDVDVideoCodecFFmpeg::GetPictureCommon(VideoPicture* pVideoPicture)
   pVideoPicture->m_originalColorPrimaries = pVideoPicture->color_primaries;
   pVideoPicture->color_transfer = m_pCodecContext->color_trc == AVCOL_TRC_UNSPECIFIED ? m_hints.colorTransferCharacteristic : m_pCodecContext->color_trc;
   pVideoPicture->color_space = m_pCodecContext->colorspace == AVCOL_SPC_UNSPECIFIED ? m_hints.colorSpace : m_pCodecContext->colorspace;
+  const AVFrameSideData* doviMeta =
+      av_frame_get_side_data(m_pFrame, AV_FRAME_DATA_DOVI_METADATA);
+  const AVFrameSideData* doviRpu =
+      av_frame_get_side_data(m_pFrame, AV_FRAME_DATA_DOVI_RPU_BUFFER);
+
+  if (doviMeta || doviRpu)
+  {
+    CLog::Log(LOGDEBUG,
+              "DOVI: frame side data detected metadata={} rpu={} color_trc={} hints_trc={} picture_trc={}",
+              doviMeta ? "yes" : "no",
+              doviRpu ? "yes" : "no",
+              static_cast<int>(m_pCodecContext->color_trc),
+              static_cast<int>(m_hints.colorTransferCharacteristic),
+              static_cast<int>(pVideoPicture->color_transfer));
+
+    if (doviRpu)
+    {
+      pl_hdr_metadata hdr = {};
+      pl_hdr_metadata_from_dovi_rpu(&hdr, doviRpu->data, doviRpu->size);
+      pVideoPicture->doviMaxPqY = hdr.max_pq_y;
+
+    CLog::Log(LOGDEBUG,
+                "LIBPLACEBO: dovi_rpu maxCLL={} maxFALL={} maxPQY={}",
+               hdr.max_cll,
+               hdr.max_fall,
+               hdr.max_pq_y);
+    }
+
+    pVideoPicture->hdrType = StreamHdrType::HDR_TYPE_DOLBYVISION;
+    pVideoPicture->color_transfer = AVCOL_TRC_SMPTE2084;
+    pVideoPicture->color_primaries = AVCOL_PRI_BT2020;
+    pVideoPicture->hasDoviMetadata = true;
+  }
   // sw_pix_fmt always describes the actual pixel layout (pix_fmt is opaque
   // for hwaccel paths like AV_PIX_FMT_VAAPI). libavutil api covers every
   // codec, chroma layout, and bit depth without per-profile enumeration.

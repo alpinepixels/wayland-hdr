@@ -18,6 +18,7 @@ uniform float m_gammaSrc;
 uniform float m_toneP1;
 uniform float m_luminance;
 uniform vec3 m_coefsDst;
+uniform float m_doviMaxPqY;
 in vec2 m_cordY;
 in vec2 m_cordU;
 in vec2 m_cordV;
@@ -129,6 +130,6 @@ vec4 process()
 #if defined(KODI_GAMMA_LINEARIZATION_FAST)
   rgb.rgb = sqrt(rgb.rgb);
 #endif
-
-  return rgb;
+ 
+   return rgb;
 }

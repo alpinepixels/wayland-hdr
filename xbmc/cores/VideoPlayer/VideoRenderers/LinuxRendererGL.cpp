@@ -316,7 +316,10 @@ void CLinuxRendererGL::AddVideoPicture(const VideoPicture &picture, int index)
   buf.m_srcColTransfer = picture.color_transfer;
   buf.m_srcFullRange = picture.color_range == 1;
   buf.m_srcBits = picture.colorBits;
-
+  buf.hasDoviMetadata = picture.hasDoviMetadata;
+  buf.doviMaxPqY = picture.doviMaxPqY;
+  if (buf.hasDoviMetadata)
+    CLog::Log(LOGDEBUG, "DOVI: GL renderer maxPQY={}", buf.doviMaxPqY);
   buf.hasDisplayMetadata = picture.hasDisplayMetadata;
   buf.displayMetadata = picture.displayMetadata;
   buf.lightMetadata = picture.lightMetadata;
@@ -1182,8 +1185,9 @@ void CLinuxRendererGL::RenderSinglePass(int index, int field)
   m_pYUVShader->SetDisplayMetadata(buf.hasDisplayMetadata, buf.displayMetadata,
                                    buf.hasLightMetadata, buf.lightMetadata);
   m_pYUVShader->SetToneMapParam(m_toneMapMethod, m_videoSettings.m_ToneMapParam);
-
-  //disable non-linear stretch when a dvd menu is shown, parts of the menu are rendered through the overlay renderer
+  m_pYUVShader->SetDoviMaxPqY(buf.doviMaxPqY);
+ 
+ //disable non-linear stretch when a dvd menu is shown, parts of the menu are rendered through the overlay renderer
   //having non-linear stretch on breaks the alignment
   const auto& components = CServiceBroker::GetAppComponents();
   const auto appPlayer = components.GetComponent<CApplicationPlayer>();
@@ -1366,6 +1370,7 @@ void CLinuxRendererGL::RenderToFBO(int index, int field, bool weave /*= false*/)
   m_pYUVShader->SetDisplayMetadata(buf.hasDisplayMetadata, buf.displayMetadata,
                                    buf.hasLightMetadata, buf.lightMetadata);
   m_pYUVShader->SetToneMapParam(m_toneMapMethod, m_videoSettings.m_ToneMapParam);
+  m_pYUVShader->SetDoviMaxPqY(buf.doviMaxPqY);
 
   if (field == FIELD_TOP)
     m_pYUVShader->SetField(1);

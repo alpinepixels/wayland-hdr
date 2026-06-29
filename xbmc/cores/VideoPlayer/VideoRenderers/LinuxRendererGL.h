@@ -206,7 +206,9 @@ protected:
     AVMasteringDisplayMetadata displayMetadata;
     bool hasLightMetadata = false;
     AVContentLightMetadata lightMetadata;
-  };
+    bool hasDoviMetadata{false};
+    float doviMaxPqY{0.0f};
+};
 
   // YUV decoder textures
   // field index 0 is full image, 1 is odd scanlines, 2 is even scanlines
