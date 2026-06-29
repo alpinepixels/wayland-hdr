@@ -96,7 +96,7 @@ bool CFrameBufferObject::CreateAndBindToTexture(GLenum target, int width, int he
   glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, target, m_texid, 0);
   VerifyGLState();
 
-CLog::Log(LOGERROR,
+CLog::Log(LOGDEBUG,
           "FBO: tex={} fbo={} target=0x{:x} format=0x{:x} size={}x{} type=0x{:x}",
           m_texid,
           m_fbo,
@@ -107,17 +107,17 @@ CLog::Log(LOGERROR,
           type);
 
   GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
-CLog::Log(LOGERROR,
+CLog::Log(LOGDEBUG,
           "FBO: status=0x{:x}",
           status);
 
   glBindFramebuffer(GL_FRAMEBUFFER, 0);
   if (status != GL_FRAMEBUFFER_COMPLETE)
 {
-  CLog::Log(LOGERROR,
+  CLog::Log(LOGDEBUG,
             "FBO: glCheckFramebufferStatus = 0x{:04x}",
             static_cast<unsigned int>(status));
-  
+
     VerifyGLState();
     return false;
   }

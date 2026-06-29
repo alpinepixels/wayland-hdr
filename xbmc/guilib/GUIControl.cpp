@@ -359,14 +359,15 @@ bool CGUIControl::OnMessage(CGUIMessage& message)
     switch (message.GetMessage() )
     {
     case GUI_MSG_SETFOCUS:
+
+    if (GetID() == 0)
+    {
+       return false;
+      }
       // if control is disabled then move 2 the next control
-      if ( !CanFocus() )
+      if ( !CanFocus())
       {
-        CLog::Log(LOGERROR,
-                  "Control {} in window {} has been asked to focus, "
-                  "but it can't",
-                  GetID(), GetParentID());
-        return false;
+       return false;
       }
       SetFocus(true);
       {
@@ -379,14 +380,21 @@ bool CGUIControl::OnMessage(CGUIMessage& message)
       break;
 
     case GUI_MSG_LOSTFOCUS:
-      {
-        SetFocus(false);
-        // and tell our parent so it can unfocus
-        if (m_parentControl)
-          m_parentControl->OnMessage(message);
-        return true;
-      }
-      break;
+    {
+      if (message.GetParam1() == GetID())
+   {
+   return true;
+   }
+
+      SetFocus(false);
+
+  // and tell our parent so it can unfocus
+  if (m_parentControl)
+    m_parentControl->OnMessage(message);
+
+  return true;
+}
+break;
 
     case GUI_MSG_VISIBLE:
       SetVisible(true, true);
@@ -937,13 +945,6 @@ void CGUIControl::UnfocusFromPoint(const CPoint &point)
     if (!HitTest(controlPoint))
     {
       SetFocus(false);
-
-      // and tell our parent so it can unfocus
-      if (m_parentControl)
-      {
-        CGUIMessage msgLostFocus(GUI_MSG_LOSTFOCUS, GetID(), GetID());
-        m_parentControl->OnMessage(msgLostFocus);
-      }
     }
   }
 }

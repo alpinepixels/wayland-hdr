@@ -460,8 +460,7 @@ EVENT_RESULT CGUIControlGroupList::SendMouseEvent(const CPoint& point,
     if (HitTest(childPoint) && (ret = OnMouseEvent(childPoint, event)))
       return ret;
   }
-  m_focusedControl = 0;
-  return EVENT_RESULT_UNHANDLED;
+    return EVENT_RESULT_UNHANDLED;
 }
 
 void CGUIControlGroupList::UnfocusFromPoint(const CPoint &point)

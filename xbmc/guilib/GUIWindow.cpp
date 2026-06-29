@@ -426,14 +426,8 @@ bool CGUIWindow::OnAction(const CAction &action)
     return EVENT_RESULT_UNHANDLED != OnMouseAction(action);
 
   CGUIControl *focusedControl = GetFocusedControl();
-  CLog::Log(LOGINFO,
-          "FOCUSDBG: window={} action={} focused={} default={}",
-          GetProperty("xmlfile").asString(),
-          action.GetID(),
-          focusedControl ? focusedControl->GetID() : 0,
-          m_defaultControl);
-  if (focusedControl)
-  {
+     if (focusedControl)
+     {
     while (focusedControl && focusedControl != this)
     {
       if (focusedControl->OnAction(action))
@@ -441,17 +435,21 @@ bool CGUIWindow::OnAction(const CAction &action)
       focusedControl = focusedControl->GetParentControl();
     }
   }
-  else
+    else
   {
     // no control has focus?
     // set focus to the default control then
     CGUIMessage msg(GUI_MSG_SETFOCUS, GetID(), GetID(), m_defaultControl);
     OnMessage(msg);
-  focusedControl = GetFocusedControl();
-CLog::Log(LOGINFO,
-          "FOCUSDBG: after default focus window={} focused={}",
-          GetProperty("xmlfile").asString(),
-          focusedControl ? focusedControl->GetID() : 0);
+
+    focusedControl = GetFocusedControl();
+    
+    while (focusedControl && focusedControl != this)
+    {
+      if (focusedControl->OnAction(action))
+        return true;
+      focusedControl = focusedControl->GetParentControl();
+    }
   }
 
   // default implementations
@@ -645,11 +643,12 @@ bool CGUIWindow::OnMessage(CGUIMessage& message)
         // this can happen when one control overlap the other one in the same
         // coordinates with similar sizes and the mouse pointer is over them
         // in this case only the control in the highest layer will have the focus
-        for (CGUIControl* control : m_children)
-        {
-          if (control->GetID() != m_focusedControl)
-            control->SetFocus(false);
-        }
+       for (CGUIControl* control : m_children)
+       {
+        if (control->GetID() != m_focusedControl &&
+            !control->GetControl(m_focusedControl))
+          control->SetFocus(false);
+    }
         return true;
       }
       break;
@@ -666,31 +665,45 @@ bool CGUIWindow::OnMessage(CGUIMessage& message)
       break;
     }
   case GUI_MSG_SETFOCUS:
-{
-  if (message.GetControlId())
+  {
+  int targetControl = message.GetControlId();
+
+  if (targetControl == GetID() && m_defaultControl)
+    targetControl = m_defaultControl;
+
+  if (targetControl)
   {
     CGUIControl* control = GetFocusedControl();
     if (control)
     {
-      CGUIMessage msgLostFocus(GUI_MSG_LOSTFOCUS, GetID(),
+      CGUIMessage msgLostFocus(GUI_MSG_LOSTFOCUS,
+                               GetID(),
                                control->GetID(),
-                               message.GetControlId());
+                               targetControl);
       control->OnMessage(msgLostFocus);
     }
 
     CGUIControl* pFocusedControl =
-        GetFirstFocusableControl(message.GetControlId());
+        GetFirstFocusableControl(targetControl);
 
     if (!pFocusedControl)
-      pFocusedControl = GetControl(message.GetControlId());
+      pFocusedControl = GetControl(targetControl);
 
     if (pFocusedControl)
-      return pFocusedControl->OnMessage(message);
-  }
+    {
+      CGUIMessage focusMsg(GUI_MSG_SETFOCUS,
+                           message.GetSenderId(),
+                           targetControl,
+                           message.GetParam1(),
+                           message.GetParam2());
+      return pFocusedControl->OnMessage(focusMsg);
+    }
+}
 
   return true;
 }
 break;
+
   case GUI_MSG_EXCLUSIVE_MOUSE:
     {
       m_exclusiveMouseControl = message.GetSenderId();
@@ -934,12 +947,17 @@ bool CGUIWindow::ControlGroupHasFocus(int groupID, int controlID)
 
 void CGUIWindow::SaveControlStates()
 {
+  const int focusedControlID = GetFocusedControlID();
+
   ResetControlStates();
+
   if (!m_defaultAlways)
-    m_lastControlID = GetFocusedControlID();
+    m_lastControlID = focusedControlID;
+
   for (iControls it = m_children.begin(); it != m_children.end(); ++it)
     (*it)->SaveStates(m_controlStates);
 }
+
 
 void CGUIWindow::RestoreControlStates()
 {

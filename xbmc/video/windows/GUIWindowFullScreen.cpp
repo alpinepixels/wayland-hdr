@@ -32,6 +32,7 @@
 #include "video/dialogs/GUIDialogFullScreenInfo.h"
 #include "video/dialogs/GUIDialogSubtitleSettings.h"
 #include "windowing/WinSystem.h"
+#include "utils/log.h"
 
 #include <algorithm>
 #include <stdio.h>
@@ -441,18 +442,38 @@ void CGUIWindowFullScreen::ToggleOSD()
 
   MarkDirtyRegion();
 }
-
 void CGUIWindowFullScreen::TriggerOSD()
+
 {
+  static bool s_openingOSD = false;
+
   CGUIDialog *pOSD = GetOSD();
+
+  CLog::Log(LOGINFO,
+            "OSDREENT: TriggerOSD enter opening={} osd={} running={}",
+            s_openingOSD, pOSD != nullptr, pOSD ? pOSD->IsDialogRunning() : false);
+
+  if (s_openingOSD)
+  {
+    CLog::Log(LOGWARNING, "OSDREENT: TriggerOSD re-entry blocked");
+    return;
+  }
+
   if (pOSD && !pOSD->IsDialogRunning())
   {
+    s_openingOSD = true;
+
     const auto& components = CServiceBroker::GetAppComponents();
     const auto appPlayer = components.GetComponent<CApplicationPlayer>();
     if (!appPlayer->IsPlayingGame())
       pOSD->SetAutoClose(3000);
-    pOSD->Open();
+
+    pOSD->Open(false);
+
+    s_openingOSD = false;
   }
+
+  CLog::Log(LOGINFO, "OSDREENT: TriggerOSD exit");
 }
 
 bool CGUIWindowFullScreen::HasVisibleControls()

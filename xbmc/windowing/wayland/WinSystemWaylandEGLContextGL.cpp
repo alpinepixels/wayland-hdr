@@ -162,11 +162,6 @@ bool CWinSystemWaylandEGLContextGL::SetGuiCompositing(int colorTransfer)
 }
 bool CWinSystemWaylandEGLContextGL::BeginGuiComposite(bool guiWillRender)
 {
- CLog::Log(LOGINFO,
-            "WAYLAND EGL GL: BeginGuiComposite guiWillRender={} compositing={}",
-            guiWillRender ? "true" : "false",
-            m_guiCompositing ? "true" : "false");
-
   if (!m_guiCompositing)
     return false;
 
@@ -211,53 +206,41 @@ bool CWinSystemWaylandEGLContextGL::BeginGuiComposite(bool guiWillRender)
 
   if (!guiWillRender)
   return true;
-  
+
   if (!m_guiFbo.BeginRender())
 {
   CLog::Log(LOGINFO, "WAYLAND EGL GL: GUI FBO BeginRender FAILED");
   return false;
 }
 
-CLog::Log(LOGINFO, "WAYLAND EGL GL: GUI FBO BeginRender OK");
-
   if (!m_guiFboClean)
-{
+  {
   glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
   glClear(GL_COLOR_BUFFER_BIT);
   m_guiFboClean = true;
-}
+ }
 
 return true;
 }
 
 void CWinSystemWaylandEGLContextGL::EndGuiComposite()
 {
-    CLog::Log(LOGINFO, "WAYLAND EGL GL: EndGuiComposite");
 
   if (!m_guiCompositing)
       return;
-   
+
      m_guiFbo.EndRender();
 }
 void CWinSystemWaylandEGLContextGL::CompositeGui()
 {
-    CLog::Log(LOGINFO,
-            "WAYLAND EGL GL: CompositeGui entered valid={} shader={} guiWillRender={} clean={}",
-            m_guiFbo.IsValid() ? "true" : "false",
-            m_compositeShader ? "true" : "false",
-            m_guiWillRender ? "true" : "false",
-            m_guiFboClean ? "true" : "false");
   if (!m_guiFbo.IsValid() || !m_compositeShader)
-{ 
-    CLog::Log(LOGINFO, "WAYLAND EGL GL: CompositeGui early return invalid/shader");
-    return;
-  } 
+     return;
+
   if (m_guiWillRender)
   {
     const bool guiEmpty = (GetGUIElementCount() == 0);
-    m_guiFboClean = guiEmpty;
 
-    CLog::Log(LOGINFO, "WAYLAND EGL GL: CompositeGui guiEmpty={}", guiEmpty ? "true" : "false");
+    m_guiFboClean = guiEmpty;
 
     if (guiEmpty)
       return;
@@ -335,7 +318,9 @@ glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
 
 glDeleteBuffers(3, vbo);
 
-CLog::Log(LOGINFO, "WAYLAND EGL GL: CompositeGui draw complete");
 m_compositeShader->Disable();
+
+glDisable(GL_BLEND);
+glBindTexture(GL_TEXTURE_2D, 0);
 }
 

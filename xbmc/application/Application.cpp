@@ -853,9 +853,6 @@ void CApplication::Render()
   // render gui layer
   const bool guiWillRender = appPower->GetRenderGUI() && !m_skipGuiRender;
   bool compositing = CServiceBroker::GetWinSystem()->BeginGuiComposite(guiWillRender);
-    CLog::Log(LOGINFO,
-          "APP: BeginGuiComposite returned compositing={}",
-          compositing ? "true" : "false");
 
   if (guiWillRender)
   {
@@ -883,7 +880,6 @@ void CApplication::Render()
 
   if (compositing)
 {
-    CLog::Log(LOGINFO, "APP: calling EndGuiComposite");
     CServiceBroker::GetWinSystem()->EndGuiComposite();
 }
   // render video layer
@@ -891,7 +887,6 @@ void CApplication::Render()
 
   if (compositing)
 {
-  CLog::Log(LOGINFO, "APP: calling CompositeGui");
   CServiceBroker::GetWinSystem()->CompositeGui();
 }
 

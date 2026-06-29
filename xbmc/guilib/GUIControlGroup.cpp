@@ -15,6 +15,7 @@
 
 #include <cassert>
 #include <utility>
+#include "utils/log.h"
 
 using namespace KODI;
 
@@ -224,7 +225,7 @@ bool CGUIControlGroup::OnMessage(CGUIMessage& message)
       break;
     }
   case GUI_MSG_LOSTFOCUS:
-    {
+      {
       // set all subcontrols unfocused
       for (auto *control : m_children)
         control->SetFocus(false);
@@ -411,7 +412,7 @@ EVENT_RESULT CGUIControlGroup::SendMouseEvent(const CPoint& point, const MOUSE::
     if (HitTest(childPoint) && (ret = OnMouseEvent(childPoint, event)))
       return ret;
   }
-  m_focusedControl = 0;
+
   return EVENT_RESULT_UNHANDLED;
 }
 
