@@ -44,6 +44,11 @@ public:
   void EndGuiComposite() override;
   void CompositeGui() override;
   bool IsHdrComposite() const override { return m_guiCompositing; }
+
+#ifdef HAVE_LIBPLACEBO
+  pl_gpu GetPlaceboGpu() const { return m_plOpenGL ? m_plOpenGL->gpu : nullptr; }
+#endif
+
 protected:
   bool CreateContext() override;
   void OnContextCreated() override;

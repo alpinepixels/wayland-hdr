@@ -33,6 +33,15 @@
 #include "utils/log.h"
 #include "windowing/GraphicContext.h"
 #include "windowing/WinSystem.h"
+
+#ifdef HAVE_WAYLAND
+#include "windowing/wayland/WinSystemWaylandEGLContextGL.h"
+#endif
+
+#ifdef HAVE_LIBPLACEBO
+#include <libplacebo/opengl.h>
+#endif
+
 #include <libavutil/pixdesc.h>
 
 #ifdef TARGET_DARWIN_OSX
@@ -1186,6 +1195,53 @@ void CLinuxRendererGL::RenderSinglePass(int index, int field)
                                    buf.hasLightMetadata, buf.lightMetadata);
   m_pYUVShader->SetToneMapParam(m_toneMapMethod, m_videoSettings.m_ToneMapParam);
   m_pYUVShader->SetDoviMaxPqY(buf.doviMaxPqY);
+
+#ifdef HAVE_LIBPLACEBO
+  if (buf.hasDoviMetadata)
+  {
+   auto* winSystem =
+    dynamic_cast<KODI::WINDOWING::WAYLAND::CWinSystemWaylandEGLContextGL*>(
+        CServiceBroker::GetWinSystem());
+
+if (!winSystem)
+  return;
+
+pl_gpu gpu = winSystem->GetPlaceboGpu();
+if (!gpu)
+{
+  CLog::Log(LOGERROR, "LIBPLACEBO: no GPU available");
+  return;
+}
+
+for (int p = 0; p < 3; ++p)
+{
+  const CYuvPlane& plane = planes[p];
+  if (!plane.id || !plane.texwidth || !plane.texheight)
+    continue;
+
+  GLint iformat = (buf.m_srcTextureBits > 8) ? GL_R16 : GL_R8;
+
+  pl_opengl_wrap_params params = {};
+  params.texture = plane.id;
+  params.framebuffer = 0;
+  params.width = plane.texwidth;
+  params.height = plane.texheight;
+  params.depth = 0;
+  params.target = m_textureTarget;
+  params.iformat = iformat;
+
+  pl_tex tex = pl_opengl_wrap(gpu, &params);
+
+  CLog::Log(LOGINFO,
+            "LIBPLACEBO: plane {} wrap {}",
+            p,
+            tex ? "SUCCESS" : "FAILED");
+
+  if (tex)
+    pl_tex_destroy(gpu, &tex);
+}
+  }
+#endif
  
  //disable non-linear stretch when a dvd menu is shown, parts of the menu are rendered through the overlay renderer
   //having non-linear stretch on breaks the alignment
