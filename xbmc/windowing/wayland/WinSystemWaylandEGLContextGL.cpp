@@ -130,8 +130,8 @@ void CWinSystemWaylandEGLContextGL::delete_CVaapiProxy::operator()(CVaapiProxy *
 #ifdef HAVE_LIBPLACEBO
 void CWinSystemWaylandEGLContextGL::OnContextCreated()
 {
-  m_plLog = pl_log_create(PL_API_VER, nullptr);
-  if (!m_plLog)
+  m_placeboLog = pl_log_create(PL_API_VER, nullptr);
+  if (!m_placeboLog)
     return;
 
   pl_opengl_params params = {};
@@ -142,33 +142,33 @@ void CWinSystemWaylandEGLContextGL::OnContextCreated()
   params.egl_display = GetEGLDisplay();
   params.egl_context = GetEGLContext();
 
-  m_plOpenGL = pl_opengl_create(m_plLog, &params);
+  m_placeboGL = pl_opengl_create(m_placeboLog, &params);
 
   CLog::Log(LOGINFO,
             "LIBPLACEBO: pl_opengl_create {} gpu={}",
-            m_plOpenGL ? "success" : "failed",
-            m_plOpenGL ? fmt::ptr(m_plOpenGL->gpu) : nullptr);
+            m_placeboGL ? "success" : "failed",
+            m_placeboGL ? fmt::ptr(m_placeboGL->gpu) : nullptr);
 
-  if (!m_plOpenGL)
+  if (!m_placeboGL)
     return;
 
-  m_plRenderer = pl_renderer_create(m_plLog, m_plOpenGL->gpu);
+  m_placeboRenderer = pl_renderer_create(m_placeboLog, m_placeboGL->gpu);
 
   CLog::Log(LOGINFO,
             "LIBPLACEBO: pl_renderer_create {}",
-            m_plRenderer ? "success" : "failed");
+            m_placeboRenderer ? "success" : "failed");
 }
 
 void CWinSystemWaylandEGLContextGL::OnContextDestroying()
 {
-  if (m_plRenderer)
-    pl_renderer_destroy(&m_plRenderer);
+  if (m_placeboRenderer)
+    pl_renderer_destroy(&m_placeboRenderer);
 
-  if (m_plOpenGL)
-    pl_opengl_destroy(&m_plOpenGL);
+  if (m_placeboGL)
+    pl_opengl_destroy(&m_placeboGL);
 
-  if (m_plLog)
-    pl_log_destroy(&m_plLog);
+  if (m_placeboLog)
+    pl_log_destroy(&m_placeboLog);
 }
 #endif
 

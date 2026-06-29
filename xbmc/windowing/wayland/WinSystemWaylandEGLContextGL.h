@@ -13,6 +13,9 @@
 #include "cores/VideoPlayer/VideoRenderers/FrameBufferObject.h"
 #include "utils/EGLUtils.h"
 #include "rendering/gl/GuiCompositeShaderGL.h"
+#include <libplacebo/log.h>
+#include <libplacebo/opengl.h>
+#include <libplacebo/renderer.h>
 
 #include <memory>
 #ifdef HAVE_LIBPLACEBO
@@ -44,10 +47,8 @@ public:
   void EndGuiComposite() override;
   void CompositeGui() override;
   bool IsHdrComposite() const override { return m_guiCompositing; }
-
-#ifdef HAVE_LIBPLACEBO
-  pl_gpu GetPlaceboGpu() const { return m_plOpenGL ? m_plOpenGL->gpu : nullptr; }
-#endif
+  pl_gpu GetPlaceboGpu() const { return m_placeboGL ? m_placeboGL->gpu : nullptr; }
+  pl_renderer GetPlaceboRenderer() const { return m_placeboRenderer; } 
 
 protected:
   bool CreateContext() override;
@@ -71,6 +72,9 @@ protected:
   bool m_guiFboClean{false};
   bool m_guiWillRender{true};
   std::unique_ptr<CGuiCompositeShaderGL> m_compositeShader;
+  pl_log m_placeboLog{nullptr};
+  pl_opengl m_placeboGL{nullptr};
+  pl_renderer m_placeboRenderer{nullptr}; 
   #ifdef HAVE_LIBPLACEBO
   pl_log m_plLog{nullptr};
   pl_opengl m_plOpenGL{nullptr};
