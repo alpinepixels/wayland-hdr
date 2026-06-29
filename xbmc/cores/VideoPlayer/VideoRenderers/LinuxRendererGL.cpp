@@ -1198,109 +1198,8 @@ void CLinuxRendererGL::RenderSinglePass(int index, int field)
 
 #ifdef HAVE_LIBPLACEBO
   if (buf.hasDoviMetadata)
-  {
-    auto* winSystem =
-        dynamic_cast<KODI::WINDOWING::WAYLAND::CWinSystemWaylandEGLContextGL*>(
-            CServiceBroker::GetWinSystem());
-
-    if (!winSystem)
-      return;
-
-    pl_gpu gpu = winSystem->GetPlaceboGpu();
-    if (!gpu)
-    {
-      CLog::Log(LOGERROR, "LIBPLACEBO: no GPU available");
-      return;
-    }
-
-    static bool loggedFrameProbe = false;
- 
- pl_tex wrapped[3] = {};
-
-    for (int p = 0; p < 3; ++p)
-    {
-      const CYuvPlane& plane = planes[p];
-      if (!plane.id || !plane.texwidth || !plane.texheight)
-        continue;
-
-      GLint iformat = (buf.m_srcTextureBits > 8) ? GL_R16 : GL_R8;
-
-      pl_opengl_wrap_params params = {};
-      params.texture = plane.id;
-      params.framebuffer = 0;
-      params.width = plane.texwidth;
-      params.height = plane.texheight;
-      params.depth = 0;
-      params.target = m_textureTarget;
-      params.iformat = iformat;
-
-      wrapped[p] = pl_opengl_wrap(gpu, &params);
-
-      if (!loggedFrameProbe)
-    {
-     CLog::Log(LOGINFO,
-            "LIBPLACEBO: plane {} wrap {}",
-            p,
-            wrapped[p] ? "SUCCESS" : "FAILED");
-    }
-   }
-
-    if (wrapped[0] && wrapped[1] && wrapped[2])
-    {
-      pl_frame image = {};
-      image.num_planes = 3;
-
-      image.planes[0].texture = wrapped[0];
-      image.planes[0].components = 1;
-      image.planes[0].component_mapping[0] = PL_CHANNEL_Y;
-
-      image.planes[1].texture = wrapped[1];
-      image.planes[1].components = 1;
-      image.planes[1].component_mapping[0] = PL_CHANNEL_CB;
-
-      image.planes[2].texture = wrapped[2];
-      image.planes[2].components = 1;
-      image.planes[2].component_mapping[0] = PL_CHANNEL_CR;
-
-      image.repr.sys = PL_COLOR_SYSTEM_BT_2020_NC;
-      image.repr.levels = buf.m_srcFullRange ? PL_COLOR_LEVELS_FULL : PL_COLOR_LEVELS_LIMITED;
-      image.repr.alpha = PL_ALPHA_NONE;
-      image.repr.bits.sample_depth = buf.m_srcTextureBits;
-      image.repr.bits.color_depth = buf.m_srcBits;
-      image.repr.bits.bit_shift = 0;
-
-      image.color.primaries = PL_COLOR_PRIM_BT_2020;
-      image.color.transfer = PL_COLOR_TRC_PQ;
-      image.color.hdr.max_pq_y = buf.doviMaxPqY;
-
-      image.crop = {0.0f, 0.0f,
-                    static_cast<float>(planes[0].texwidth),
-                    static_cast<float>(planes[0].texheight)};
-
-      if (!loggedFrameProbe)
-      {
-       CLog::Log(LOGINFO,
-            "LIBPLACEBO: pl_frame probe planes={} sys={} levels={} prim={} transfer={} bits={}/{} maxPQY={}",
-                 image.num_planes,
-                 static_cast<int>(image.repr.sys),
-                 static_cast<int>(image.repr.levels),
-                 static_cast<int>(image.color.primaries),
-                 static_cast<int>(image.color.transfer),
-                 image.repr.bits.color_depth,
-                 image.repr.bits.sample_depth,
-                 image.color.hdr.max_pq_y);
-      }
-    }
-
-    for (pl_tex& tex : wrapped)
-    {
-      if (tex)
-        pl_tex_destroy(gpu, &tex);
-    }
-      loggedFrameProbe = true;
- }
+    ProbeLibplaceboRender(buf, planes);
 #endif
-
  //disable non-linear stretch when a dvd menu is shown, parts of the menu are rendered through the overlay renderer
   //having non-linear stretch on breaks the alignment
   const auto& components = CServiceBroker::GetAppComponents();
@@ -2953,6 +2852,112 @@ void CLinuxRendererGL::CheckVideoParameters(int index)
     m_toneMapMethod = toneMapMethod;
   }
 }
+#ifdef HAVE_LIBPLACEBO
+void CLinuxRendererGL::ProbeLibplaceboRender(CPictureBuffer& buf,
+                                             CYuvPlane (&planes)[YuvImage::MAX_PLANES])
+{
+  auto* winSystem =
+      dynamic_cast<KODI::WINDOWING::WAYLAND::CWinSystemWaylandEGLContextGL*>(
+          CServiceBroker::GetWinSystem());
+
+  if (!winSystem)
+    return;
+
+  pl_gpu gpu = winSystem->GetPlaceboGpu();
+  if (!gpu)
+  {
+    CLog::Log(LOGERROR, "LIBPLACEBO: no GPU available");
+    return;
+  }
+
+  static bool loggedFrameProbe = false;
+
+  pl_tex wrapped[3] = {};
+
+  for (int p = 0; p < 3; ++p)
+  {
+    const CYuvPlane& plane = planes[p];
+    if (!plane.id || !plane.texwidth || !plane.texheight)
+      continue;
+
+    GLint iformat = (buf.m_srcTextureBits > 8) ? GL_R16 : GL_R8;
+
+    pl_opengl_wrap_params params = {};
+    params.texture = plane.id;
+    params.framebuffer = 0;
+    params.width = plane.texwidth;
+    params.height = plane.texheight;
+    params.depth = 0;
+    params.target = m_textureTarget;
+    params.iformat = iformat;
+
+    wrapped[p] = pl_opengl_wrap(gpu, &params);
+
+    if (!loggedFrameProbe)
+    {
+      CLog::Log(LOGINFO,
+                "LIBPLACEBO: plane {} wrap {}",
+                p,
+                wrapped[p] ? "SUCCESS" : "FAILED");
+    }
+  }
+
+  if (wrapped[0] && wrapped[1] && wrapped[2])
+  {
+    pl_frame image = {};
+    image.num_planes = 3;
+
+    image.planes[0].texture = wrapped[0];
+    image.planes[0].components = 1;
+    image.planes[0].component_mapping[0] = PL_CHANNEL_Y;
+
+    image.planes[1].texture = wrapped[1];
+    image.planes[1].components = 1;
+    image.planes[1].component_mapping[0] = PL_CHANNEL_CB;
+
+    image.planes[2].texture = wrapped[2];
+    image.planes[2].components = 1;
+    image.planes[2].component_mapping[0] = PL_CHANNEL_CR;
+
+    image.repr.sys = PL_COLOR_SYSTEM_BT_2020_NC;
+    image.repr.levels = buf.m_srcFullRange ? PL_COLOR_LEVELS_FULL : PL_COLOR_LEVELS_LIMITED;
+    image.repr.alpha = PL_ALPHA_NONE;
+    image.repr.bits.sample_depth = buf.m_srcTextureBits;
+    image.repr.bits.color_depth = buf.m_srcBits;
+    image.repr.bits.bit_shift = 0;
+
+    image.color.primaries = PL_COLOR_PRIM_BT_2020;
+    image.color.transfer = PL_COLOR_TRC_PQ;
+    image.color.hdr.max_pq_y = buf.doviMaxPqY;
+
+    image.crop = {0.0f, 0.0f,
+                  static_cast<float>(planes[0].texwidth),
+                  static_cast<float>(planes[0].texheight)};
+
+    if (!loggedFrameProbe)
+    {
+      CLog::Log(LOGINFO,
+                "LIBPLACEBO: pl_frame probe planes={} sys={} levels={} prim={} transfer={} bits={}/{} maxPQY={}",
+                image.num_planes,
+                static_cast<int>(image.repr.sys),
+                static_cast<int>(image.repr.levels),
+                static_cast<int>(image.color.primaries),
+                static_cast<int>(image.color.transfer),
+                image.repr.bits.color_depth,
+                image.repr.bits.sample_depth,
+                image.color.hdr.max_pq_y);
+    }
+  }
+
+  for (pl_tex& tex : wrapped)
+  {
+    if (tex)
+      pl_tex_destroy(gpu, &tex);
+  }
+
+  loggedFrameProbe = true;
+}
+#endif
 
 CRenderCapture* CLinuxRendererGL::GetRenderCapture()
 {

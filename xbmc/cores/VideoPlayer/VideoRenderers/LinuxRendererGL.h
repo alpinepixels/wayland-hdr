@@ -124,7 +124,8 @@ protected:
   void RenderToFBO(int renderBuffer, int field, bool weave = false);
   void RenderFromFBO();
   void RenderSinglePass(int renderBuffer, int field); // single pass glsl renderer
-  void RenderRGB(int renderBuffer, int field);      // render using vdpau/vaapi hardware
+
+   void RenderRGB(int renderBuffer, int field);      // render using vdpau/vaapi hardware
   void RenderProgressiveWeave(int renderBuffer, int field); // render using vdpau hardware
 
   struct CYuvPlane;
@@ -209,6 +210,11 @@ protected:
     bool hasDoviMetadata{false};
     float doviMaxPqY{0.0f};
 };
+
+#ifdef HAVE_LIBPLACEBO
+  void ProbeLibplaceboRender(CPictureBuffer& buf,
+                             CYuvPlane (&planes)[YuvImage::MAX_PLANES]);
+#endif
 
   // YUV decoder textures
   // field index 0 is full image, 1 is odd scanlines, 2 is even scanlines
