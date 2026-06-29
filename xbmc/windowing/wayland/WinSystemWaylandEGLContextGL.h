@@ -15,6 +15,11 @@
 #include "rendering/gl/GuiCompositeShaderGL.h"
 
 #include <memory>
+#ifdef HAVE_LIBPLACEBO
+#include <libplacebo/log.h>
+#include <libplacebo/opengl.h>
+#include <libplacebo/renderer.h>
+#endif
 
 namespace KODI
 {
@@ -41,6 +46,8 @@ public:
   bool IsHdrComposite() const override { return m_guiCompositing; }
 protected:
   bool CreateContext() override;
+  void OnContextCreated() override;
+  void OnContextDestroying() override; 
   void SetContextSize(CSizeInt size) override;
   void SetVSyncImpl(bool enable) override;
   void PresentRenderImpl(bool rendered) override;
@@ -59,6 +66,11 @@ protected:
   bool m_guiFboClean{false};
   bool m_guiWillRender{true};
   std::unique_ptr<CGuiCompositeShaderGL> m_compositeShader;
+  #ifdef HAVE_LIBPLACEBO
+  pl_log m_plLog{nullptr};
+  pl_opengl m_plOpenGL{nullptr};
+  pl_renderer m_plRenderer{nullptr};
+  #endif
 };
  
 }

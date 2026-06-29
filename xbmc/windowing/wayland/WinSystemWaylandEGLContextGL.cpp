@@ -126,6 +126,52 @@ void CWinSystemWaylandEGLContextGL::delete_CVaapiProxy::operator()(CVaapiProxy *
 {
   WAYLAND::VaapiProxyDelete(p);
 }
+
+#ifdef HAVE_LIBPLACEBO
+void CWinSystemWaylandEGLContextGL::OnContextCreated()
+{
+  m_plLog = pl_log_create(PL_API_VER, nullptr);
+  if (!m_plLog)
+    return;
+
+  pl_opengl_params params = {};
+  params.debug = false;
+  params.allow_software = true;
+  params.get_proc_addr =
+      reinterpret_cast<__typeof__(params.get_proc_addr)>(eglGetProcAddress);
+  params.egl_display = GetEGLDisplay();
+  params.egl_context = GetEGLContext();
+
+  m_plOpenGL = pl_opengl_create(m_plLog, &params);
+
+  CLog::Log(LOGINFO,
+            "LIBPLACEBO: pl_opengl_create {} gpu={}",
+            m_plOpenGL ? "success" : "failed",
+            m_plOpenGL ? fmt::ptr(m_plOpenGL->gpu) : nullptr);
+
+  if (!m_plOpenGL)
+    return;
+
+  m_plRenderer = pl_renderer_create(m_plLog, m_plOpenGL->gpu);
+
+  CLog::Log(LOGINFO,
+            "LIBPLACEBO: pl_renderer_create {}",
+            m_plRenderer ? "success" : "failed");
+}
+
+void CWinSystemWaylandEGLContextGL::OnContextDestroying()
+{
+  if (m_plRenderer)
+    pl_renderer_destroy(&m_plRenderer);
+
+  if (m_plOpenGL)
+    pl_opengl_destroy(&m_plOpenGL);
+
+  if (m_plLog)
+    pl_log_destroy(&m_plLog);
+}
+#endif
+
 bool CWinSystemWaylandEGLContextGL::SetGuiCompositing(int colorTransfer)
 {
   m_guiCompositing = (colorTransfer != 0);

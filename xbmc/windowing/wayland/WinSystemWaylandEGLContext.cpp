@@ -16,6 +16,10 @@
 #include "windowing/GraphicContext.h"
 
 #include <EGL/eglext.h>
+#ifdef HAVE_LIBPLACEBO
+#include <libplacebo/opengl.h>
+#include <libplacebo/log.h>
+#endif
 
 using namespace KODI::WINDOWING::WAYLAND;
 using namespace KODI::WINDOWING::LINUX;
@@ -81,6 +85,13 @@ bool CWinSystemWaylandEGLContext::CreateNewWindow(const std::string& name,
     return false;
   }
 
+ if (!m_eglContext.BindContext())
+  {
+    return false;
+  }
+
+  OnContextCreated();
+
   // Never enable the vsync of the EGL implementation, we handle that ourselves
   // in WinSystemWayland
   m_eglContext.SetVSync(false);
@@ -98,6 +109,8 @@ bool CWinSystemWaylandEGLContext::DestroyWindow()
 
 bool CWinSystemWaylandEGLContext::DestroyWindowSystem()
 {
+  OnContextDestroying();
+
   m_eglContext.Destroy();
 
   return CWinSystemWaylandImpl::DestroyWindowSystem();

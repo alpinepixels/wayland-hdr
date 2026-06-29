@@ -65,6 +65,8 @@ protected:
   void SetContextSize(CSizeInt size) override;
 
   virtual bool CreateContext() = 0;
+  virtual void OnContextCreated() {}
+  virtual void OnContextDestroying() {}
 
   wayland::egl_window_t m_nativeWindow;
 };
