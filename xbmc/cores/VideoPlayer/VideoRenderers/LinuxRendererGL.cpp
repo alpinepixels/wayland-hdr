@@ -1200,7 +1200,7 @@ void CLinuxRendererGL::RenderSinglePass(int index, int field)
 
 #ifdef HAVE_LIBPLACEBO
   m_plRenderedThisFrame = false;
-  if (buf.hasDoviMetadata)
+  if (ShouldRenderWithLibplacebo(buf))
     ProbeLibplaceboRender(buf, planes);
 #endif
  //disable non-linear stretch when a dvd menu is shown, parts of the menu are rendered through the overlay renderer
@@ -2952,6 +2952,10 @@ void CLinuxRendererGL::CheckVideoParameters(int index)
   }
 }
 #ifdef HAVE_LIBPLACEBO
+bool CLinuxRendererGL::ShouldRenderWithLibplacebo(const CPictureBuffer& buf) const
+{
+  return buf.hasDoviMetadata;
+}
 void CLinuxRendererGL::ProbeLibplaceboRender(CPictureBuffer& buf,
                                              CYuvPlane (&planes)[YuvImage::MAX_PLANES])
 {
