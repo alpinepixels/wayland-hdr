@@ -271,12 +271,16 @@ return true;
 
 void CWinSystemWaylandEGLContextGL::EndGuiComposite()
 {
-
   if (!m_guiCompositing)
-      return;
+    return;
 
-     m_guiFbo.EndRender();
+  if (m_guiWillRender)
+    m_guiFbo.EndRender();
+
+  glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+  glClear(GL_COLOR_BUFFER_BIT);
 }
+
 void CWinSystemWaylandEGLContextGL::CompositeGui()
 {
   if (!m_guiFbo.IsValid() || !m_compositeShader)
