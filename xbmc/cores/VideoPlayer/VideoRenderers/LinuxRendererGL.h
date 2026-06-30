@@ -214,6 +214,12 @@ protected:
 #ifdef HAVE_LIBPLACEBO
   void ProbeLibplaceboRender(CPictureBuffer& buf,
                              CYuvPlane (&planes)[YuvImage::MAX_PLANES]);
+  void RenderLibplaceboTarget();
+  GLuint m_plTargetTex = 0;
+  GLuint m_plTargetFbo = 0;
+  int m_plTargetWidth = 0;
+  int m_plTargetHeight = 0;
+  bool m_plRenderedThisFrame = false;
 #endif
 
   // YUV decoder textures

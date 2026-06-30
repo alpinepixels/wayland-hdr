@@ -1199,6 +1199,7 @@ void CLinuxRendererGL::RenderSinglePass(int index, int field)
   m_pYUVShader->SetDoviMaxPqY(buf.doviMaxPqY);
 
 #ifdef HAVE_LIBPLACEBO
+  m_plRenderedThisFrame = false;
   if (buf.hasDoviMetadata)
     ProbeLibplaceboRender(buf, planes);
 #endif
@@ -1314,8 +1315,16 @@ void CLinuxRendererGL::RenderSinglePass(int index, int field)
   glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
   glDeleteBuffers(1, &indexVBO);
 
-  m_pYUVShader->Disable();
+   m_pYUVShader->Disable();
   VerifyGLState();
+
+#ifdef HAVE_LIBPLACEBO
+if (m_plRenderedThisFrame && m_plTargetTex)
+{
+   RenderLibplaceboTarget();
+   return;
+}
+#endif
 
   VerifyGLState();
 }
@@ -1557,6 +1566,7 @@ void CLinuxRendererGL::RenderFromFBO()
     filter = m_scalingMethod == VS_SCALINGMETHOD_NEAREST ? GL_NEAREST : GL_LINEAR;
 
   m_fbo.fbo.SetFiltering(GL_TEXTURE_2D, filter);
+
   m_pVideoFilterShader->SetSourceTexture(0);
   m_pVideoFilterShader->SetWidth(m_sourceWidth);
   m_pVideoFilterShader->SetHeight(m_sourceHeight);
@@ -1653,6 +1663,93 @@ void CLinuxRendererGL::RenderFromFBO()
   glBindTexture(GL_TEXTURE_2D, 0);
   VerifyGLState();
 }
+
+#ifdef HAVE_LIBPLACEBO
+void CLinuxRendererGL::RenderLibplaceboTarget()
+{
+  if (!m_plTargetTex || !m_pVideoFilterShader)
+    return;
+
+  glActiveTexture(GL_TEXTURE0);
+  glBindTexture(GL_TEXTURE_2D, m_plTargetTex);
+
+  GLint filter = GL_LINEAR;
+
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
+
+  m_pVideoFilterShader->SetSourceTexture(0);
+  m_pVideoFilterShader->SetWidth(m_plTargetWidth);
+  m_pVideoFilterShader->SetHeight(m_plTargetHeight);
+  m_pVideoFilterShader->SetNonLinStretch(1.0);
+  m_pVideoFilterShader->SetMatrices(glMatrixProject.Get(), glMatrixModview.Get());
+
+  if (!m_pVideoFilterShader->Enable())
+    return;
+
+  GLubyte idx[4] = {0, 1, 3, 2};
+
+  GLuint vertexVBO;
+  GLuint indexVBO;
+
+  struct PackedVertex
+  {
+    float x, y, z;
+    float u1, v1;
+  } vertex[4];
+
+  GLint vertLoc = m_pVideoFilterShader->GetVertexLoc();
+  GLint loc = m_pVideoFilterShader->GetCoordLoc();
+
+  // Top left
+  vertex[0] = { m_rotatedDestCoords[0].x, m_rotatedDestCoords[0].y, 0.0f, 0.0f, 0.0f };
+
+  // Top right
+  vertex[1] = { m_rotatedDestCoords[1].x, m_rotatedDestCoords[1].y, 0.0f, 1.0f, 0.0f };
+
+  // Bottom right
+  vertex[2] = { m_rotatedDestCoords[2].x, m_rotatedDestCoords[2].y, 0.0f, 1.0f, 1.0f };
+
+  // Bottom left
+  vertex[3] = { m_rotatedDestCoords[3].x, m_rotatedDestCoords[3].y, 0.0f, 0.0f, 1.0f };
+
+  glGenBuffers(1, &vertexVBO);
+  glBindBuffer(GL_ARRAY_BUFFER, vertexVBO);
+  glBufferData(GL_ARRAY_BUFFER, sizeof(vertex), vertex, GL_STATIC_DRAW);
+
+  glVertexAttribPointer(vertLoc, 3, GL_FLOAT, GL_FALSE,
+                        sizeof(PackedVertex),
+                        reinterpret_cast<const GLvoid*>(offsetof(PackedVertex, x)));
+
+  glVertexAttribPointer(loc, 2, GL_FLOAT, GL_FALSE,
+                        sizeof(PackedVertex),
+                        reinterpret_cast<const GLvoid*>(offsetof(PackedVertex, u1)));
+
+  glEnableVertexAttribArray(vertLoc);
+  glEnableVertexAttribArray(loc);
+
+  glGenBuffers(1, &indexVBO);
+  glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, indexVBO);
+  glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(idx), idx, GL_STATIC_DRAW);
+
+  glDrawElements(GL_TRIANGLE_STRIP, 4, GL_UNSIGNED_BYTE, nullptr);
+
+  glDisableVertexAttribArray(loc);
+  glDisableVertexAttribArray(vertLoc);
+
+  glBindBuffer(GL_ARRAY_BUFFER, 0);
+  glDeleteBuffers(1, &vertexVBO);
+
+  glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+  glDeleteBuffers(1, &indexVBO);
+
+  m_pVideoFilterShader->Disable();
+
+  glBindTexture(GL_TEXTURE_2D, 0);
+
+  m_plRenderedThisFrame = false;
+}
+#endif
 
 void CLinuxRendererGL::RenderProgressiveWeave(int index, int field)
 {
@@ -2882,38 +2979,74 @@ void CLinuxRendererGL::ProbeLibplaceboRender(CPictureBuffer& buf,
 
   static bool loggedFrameProbe = false;
 
-  pl_tex wrapped[3] = {};
-
-  for (int p = 0; p < 3; ++p)
+  static bool loggedGlInfo = false;
+  if (!loggedGlInfo)
   {
-    const CYuvPlane& plane = planes[p];
-    if (!plane.id || !plane.texwidth || !plane.texheight)
-      continue;
-
-    GLint iformat = (buf.m_srcBits > 8) ? GL_R16 : GL_R8;
-
-    pl_opengl_wrap_params params = {};
-    params.texture = plane.id;
-    params.framebuffer = 0;
-    params.width = plane.texwidth;
-    params.height = plane.texheight;
-    params.depth = 0;
-    params.target = m_textureTarget;
-    params.iformat = iformat;
-
-    wrapped[p] = pl_opengl_wrap(gpu, &params);
-
-    if (!loggedFrameProbe)
-    {
-      CLog::Log(LOGINFO,
-                "LIBPLACEBO: plane {} wrap {}",
-                p,
-                wrapped[p] ? "SUCCESS" : "FAILED");
-    }
+    CLog::Log(
+        LOGINFO,
+        "LIBPLACEBO: GL_VENDOR={}",
+        reinterpret_cast<const char*>(glGetString(GL_VENDOR)));
+    CLog::Log(
+        LOGINFO,
+        "LIBPLACEBO: GL_RENDERER={}",
+        reinterpret_cast<const char*>(glGetString(GL_RENDERER)));
+    CLog::Log(
+        LOGINFO,
+        "LIBPLACEBO: GL_VERSION={}",
+        reinterpret_cast<const char*>(glGetString(GL_VERSION)));
+    CLog::Log(
+        LOGINFO,
+        "LIBPLACEBO: GLSL_VERSION={}",
+        reinterpret_cast<const char*>(
+            glGetString(GL_SHADING_LANGUAGE_VERSION)));
+    loggedGlInfo = true;
   }
 
-  if (wrapped[0] && wrapped[1])
+  pl_tex wrapped[3] = {};
+
+  for (int p = 0; p < 2; ++p)
+{
+  const CYuvPlane& plane = planes[p];
+  if (!plane.id || !plane.texwidth || !plane.texheight)
+    continue;
+
+  GLint iformat = GL_R8;
+  if (p == 1)
+    iformat = GL_RG8;
+
+  if (!loggedFrameProbe)
   {
+    CLog::Log(LOGINFO,
+              "LIBPLACEBO: plane {} id={} tex={}x{} rect={:.6f},{:.6f}-{:.6f},{:.6f} pixpertex={}x{} srcTextureBits={} srcBits={} iformat={}",
+              p, plane.id, plane.texwidth, plane.texheight,
+              plane.rect.x1, plane.rect.y1, plane.rect.x2, plane.rect.y2,
+              plane.pixpertex_x, plane.pixpertex_y,
+              buf.m_srcTextureBits, buf.m_srcBits,
+              iformat == GL_RG8 ? "GL_RG8" : "GL_R8");
+  }
+
+  pl_opengl_wrap_params params = {};
+  params.texture = plane.id;
+  params.framebuffer = 0;
+  params.width = plane.texwidth;
+  params.height = plane.texheight;
+  params.depth = 0;
+  params.target = m_textureTarget;
+  params.iformat = iformat;
+
+  wrapped[p] = pl_opengl_wrap(gpu, &params);
+
+  if (!loggedFrameProbe)
+  {
+    CLog::Log(LOGINFO,
+              "LIBPLACEBO: plane {} wrap {}",
+              p,
+              wrapped[p] ? "SUCCESS" : "FAILED");
+  }
+  }
+
+    if (wrapped[0] && wrapped[1])
+    {
     pl_frame image = {};
     image.num_planes = 2;
 
@@ -2926,15 +3059,15 @@ void CLinuxRendererGL::ProbeLibplaceboRender(CPictureBuffer& buf,
     image.planes[1].component_mapping[0] = PL_CHANNEL_CB;
     image.planes[1].component_mapping[1] = PL_CHANNEL_CR;
 
-    image.repr.sys = KODI::VIDEO::LIBPLACEBO::AvToPlColorSystem(buf.m_srcColSpace);
-    image.repr.levels = buf.m_srcFullRange ? PL_COLOR_LEVELS_FULL : PL_COLOR_LEVELS_LIMITED;
+    image.repr.sys = PL_COLOR_SYSTEM_BT_2020_NC;
+    image.repr.levels = PL_COLOR_LEVELS_LIMITED;
     image.repr.alpha = PL_ALPHA_NONE;
     image.repr.bits.sample_depth = buf.m_srcTextureBits;
-    image.repr.bits.color_depth = buf.m_srcBits;
+    image.repr.bits.color_depth = buf.m_srcTextureBits;
     image.repr.bits.bit_shift = 0;
 
-    image.color.primaries = KODI::VIDEO::LIBPLACEBO::AvToPlPrimaries(buf.m_srcPrimaries);
-    image.color.transfer = KODI::VIDEO::LIBPLACEBO::AvToPlTransfer(buf.m_srcColTransfer);
+    image.color.primaries = PL_COLOR_PRIM_BT_2020;
+    image.color.transfer = PL_COLOR_TRC_PQ;
     image.color.hdr.max_pq_y = buf.doviMaxPqY;
 
     image.crop = {0.0f, 0.0f,
@@ -2944,8 +3077,12 @@ void CLinuxRendererGL::ProbeLibplaceboRender(CPictureBuffer& buf,
     if (!loggedFrameProbe)
     {
       CLog::Log(LOGINFO,
-                "LIBPLACEBO: pl_frame probe planes={} sys={} levels={} prim={} transfer={} colorBits={} textureBits={} sampleDepth={} colorDepth={} maxPQY={}",
+                "LIBPLACEBO: pl_frame probe planes={} avColSpace={} avRangeFull={} avPrim={} avTransfer={} plSys={} plLevels={} plPrim={} plTransfer={} colorBits={} textureBits={} sampleDepth={} colorDepth={} maxPQY={}",
                 image.num_planes,
+                static_cast<int>(buf.m_srcColSpace),
+                buf.m_srcFullRange ? 1 : 0,
+                static_cast<int>(buf.m_srcPrimaries),
+                static_cast<int>(buf.m_srcColTransfer),
                 static_cast<int>(image.repr.sys),
                 static_cast<int>(image.repr.levels),
                 static_cast<int>(image.color.primaries),
@@ -2967,12 +3104,17 @@ void CLinuxRendererGL::ProbeLibplaceboRender(CPictureBuffer& buf,
     GLint oldTex1 = 0;
     GLint oldTex2 = 0;
 
+    glGetIntegerv(GL_ACTIVE_TEXTURE, &oldActiveTexture);
+
     glActiveTexture(GL_TEXTURE0);
     glGetIntegerv(GL_TEXTURE_BINDING_2D, &oldTex0);
+
     glActiveTexture(GL_TEXTURE1);
     glGetIntegerv(GL_TEXTURE_BINDING_2D, &oldTex1);
+
     glActiveTexture(GL_TEXTURE2);
     glGetIntegerv(GL_TEXTURE_BINDING_2D, &oldTex2);
+
     glActiveTexture(oldActiveTexture);
 
     glGetIntegerv(GL_FRAMEBUFFER_BINDING, &oldFbo);
@@ -2982,20 +3124,33 @@ void CLinuxRendererGL::ProbeLibplaceboRender(CPictureBuffer& buf,
     glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &oldArrayBuffer);
     glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &oldElementArrayBuffer);
 
-    GLuint targetTex = 0;
-    GLuint targetFbo = 0;
+    GLuint& targetTex = m_plTargetTex;
+    GLuint& targetFbo = m_plTargetFbo;
 
-    glGenTextures(1, &targetTex);
-    glBindTexture(GL_TEXTURE_2D, targetTex);
+    if (!targetTex)
+      glGenTextures(1, &targetTex);
+
+     glBindTexture(GL_TEXTURE_2D, targetTex);
+
+    if (m_plTargetWidth != static_cast<int>(planes[0].texwidth) ||
+        m_plTargetHeight != static_cast<int>(planes[0].texheight))
+     {
+
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F,
                  planes[0].texwidth, planes[0].texheight,
                  0, GL_RGBA, GL_HALF_FLOAT, nullptr);
+
+    m_plTargetWidth = static_cast<int>(planes[0].texwidth);
+    m_plTargetHeight = static_cast<int>(planes[0].texheight);
+    }
+
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 
-    glGenFramebuffers(1, &targetFbo);
+    if (!targetFbo)
+      glGenFramebuffers(1, &targetFbo);
     glBindFramebuffer(GL_FRAMEBUFFER, targetFbo);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
                            GL_TEXTURE_2D, targetTex, 0);
@@ -3054,13 +3209,54 @@ void CLinuxRendererGL::ProbeLibplaceboRender(CPictureBuffer& buf,
         glGetIntegerv(GL_VIEWPORT, beforeViewport);
         beforeBlend = glIsEnabled(GL_BLEND);
 
-        const bool renderOk = false;
-        // const bool renderOk =
-        //     pl_render_image(renderer, &image, &target, &pl_render_default_params);
+        pl_render_params params = pl_render_default_params;
+        params.skip_target_clearing = true;
 
-        CLog::Log(LOGINFO, "LIBPLACEBO: pl_render_image SKIPPED");
+        CLog::Log(LOGINFO,
+              "LIBPLACEBO: about to render image planes={} target_planes={} target={}x{}",
+              image.num_planes,
+              target.num_planes,
+              planes[0].texwidth,
+              planes[0].texheight);
 
-                GLint afterProgram = 0;
+        const bool renderOk =
+        pl_render_image(renderer, &image, &target, &params);
+
+        if (!renderOk || !loggedFrameProbe)
+        {
+          CLog::Log(LOGINFO,
+                    "LIBPLACEBO: pl_render_image result={}",
+                    renderOk ? "OK" : "FAIL");
+        }
+
+        m_plRenderedThisFrame = renderOk;
+
+        // Restore Kodi GL state after libplacebo render
+        glUseProgram(beforeProgram);
+        glBindVertexArray(beforeVao);
+        glBindBuffer(GL_ARRAY_BUFFER, beforeArrayBuffer);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, beforeElementArrayBuffer);
+        glBindFramebuffer(GL_FRAMEBUFFER, beforeFramebuffer);
+        glViewport(beforeViewport[0], beforeViewport[1], beforeViewport[2], beforeViewport[3]);
+
+                if (beforeBlend == GL_TRUE)
+          glEnable(GL_BLEND);
+        else
+          glDisable(GL_BLEND);
+
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, oldTex0);
+
+        glActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D, oldTex1);
+
+        glActiveTexture(GL_TEXTURE2);
+        glBindTexture(GL_TEXTURE_2D, oldTex2);
+
+        glActiveTexture(oldActiveTexture);
+
+        GLint afterProgram = 0;
+
         GLint afterVao = 0;
         GLint afterArrayBuffer = 0;
         GLint afterElementArrayBuffer = 0;
@@ -3114,10 +3310,7 @@ void CLinuxRendererGL::ProbeLibplaceboRender(CPictureBuffer& buf,
     glBindTexture(GL_TEXTURE_2D, oldTex2);
     glActiveTexture(oldActiveTexture);
 
-    glDeleteFramebuffers(1, &targetFbo);
-    glDeleteTextures(1, &targetTex);
-
- }
+     }
 
   for (pl_tex& tex : wrapped)
   {
