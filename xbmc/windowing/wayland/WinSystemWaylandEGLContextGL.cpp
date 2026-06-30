@@ -127,10 +127,38 @@ void CWinSystemWaylandEGLContextGL::delete_CVaapiProxy::operator()(CVaapiProxy *
   WAYLAND::VaapiProxyDelete(p);
 }
 
+static void LibplaceboLog(void* /*priv*/, enum pl_log_level level, const char* msg)
+{
+  int kodiLevel = LOGDEBUG;
+
+  switch (level)
+  {
+    case PL_LOG_FATAL:
+    case PL_LOG_ERR:
+      kodiLevel = LOGERROR;
+      break;
+    case PL_LOG_WARN:
+      kodiLevel = LOGWARNING;
+      break;
+    case PL_LOG_INFO:
+      kodiLevel = LOGINFO;
+      break;
+    default:
+      kodiLevel = LOGDEBUG;
+      break;
+  }
+
+  CLog::Log(kodiLevel, "libplacebo: {}", msg);
+}
+
 #ifdef HAVE_LIBPLACEBO
 void CWinSystemWaylandEGLContextGL::OnContextCreated()
 {
-  m_placeboLog = pl_log_create(PL_API_VER, nullptr);
+  pl_log_params logParams = {};
+  logParams.log_cb = LibplaceboLog;
+  logParams.log_level = PL_LOG_DEBUG;
+
+  m_placeboLog = pl_log_create(PL_API_VER, &logParams);
   if (!m_placeboLog)
     return;
 

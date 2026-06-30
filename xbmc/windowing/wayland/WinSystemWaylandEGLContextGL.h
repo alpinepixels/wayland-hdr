@@ -48,12 +48,12 @@ public:
   void CompositeGui() override;
   bool IsHdrComposite() const override { return m_guiCompositing; }
   pl_gpu GetPlaceboGpu() const { return m_placeboGL ? m_placeboGL->gpu : nullptr; }
-  pl_renderer GetPlaceboRenderer() const { return m_placeboRenderer; } 
+  pl_renderer GetPlaceboRenderer() const { return m_placeboRenderer; }
 
 protected:
   bool CreateContext() override;
   void OnContextCreated() override;
-  void OnContextDestroying() override; 
+  void OnContextDestroying() override;
   void SetContextSize(CSizeInt size) override;
   void SetVSyncImpl(bool enable) override;
   void PresentRenderImpl(bool rendered) override;
@@ -74,14 +74,10 @@ protected:
   std::unique_ptr<CGuiCompositeShaderGL> m_compositeShader;
   pl_log m_placeboLog{nullptr};
   pl_opengl m_placeboGL{nullptr};
-  pl_renderer m_placeboRenderer{nullptr}; 
-  #ifdef HAVE_LIBPLACEBO
-  pl_log m_plLog{nullptr};
-  pl_opengl m_plOpenGL{nullptr};
-  pl_renderer m_plRenderer{nullptr};
-  #endif
+  pl_renderer m_placeboRenderer{nullptr};
+
 };
- 
+
 }
 }
 }
