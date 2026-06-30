@@ -26,6 +26,7 @@
 #include "utils/log.h"
 #include "windowing/GraphicContext.h"
 #include "windowing/WinSystem.h"
+#include <typeinfo>
 
 #include <memory>
 #include <mutex>
@@ -486,19 +487,41 @@ void CRenderManager::CreateRenderer()
     if (m_pConfigPicture)
       buffer = m_pConfigPicture->videoBuffer;
 
+    CLog::Log(LOGINFO,
+              "VIDEORENDER: CreateRenderer buffer={} type={}",
+              static_cast<void*>(buffer),
+              buffer ? typeid(*buffer).name() : "null");
+
     auto renderers = VIDEOPLAYER::CRendererFactory::GetRenderers();
+
+    CLog::Log(LOGINFO, "VIDEORENDER: available renderers:");
+    for (auto& id : renderers)
+      CLog::Log(LOGINFO, "VIDEORENDER:   {}", id);
+
     for (auto &id : renderers)
     {
       if (id == "default")
         continue;
 
+      CLog::Log(LOGINFO, "VIDEORENDER: trying renderer '{}'", id);
+
       m_pRenderer = VIDEOPLAYER::CRendererFactory::CreateRenderer(id, buffer);
       if (m_pRenderer)
       {
+        CLog::Log(LOGINFO, "VIDEORENDER: selected renderer '{}'", id);
         return;
       }
+
+      CLog::Log(LOGINFO, "VIDEORENDER: renderer '{}' not usable", id);
     }
+
+    CLog::Log(LOGINFO, "VIDEORENDER: trying fallback renderer 'default'");
     m_pRenderer = VIDEOPLAYER::CRendererFactory::CreateRenderer("default", buffer);
+
+    if (m_pRenderer)
+      CLog::Log(LOGINFO, "VIDEORENDER: selected renderer 'default'");
+    else
+      CLog::Log(LOGERROR, "VIDEORENDER: failed to create any renderer");
   }
 }
 
