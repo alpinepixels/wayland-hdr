@@ -219,7 +219,9 @@ protected:
     Libplacebo,
     Legacy
   };
-  bool ShouldRenderWithLibplacebo(const CPictureBuffer& buf) const; 
+
+  LibplaceboRenderMode GetLibplaceboRenderMode() const;
+  bool ShouldRenderWithLibplacebo(const CPictureBuffer& buf) const;
   void ProbeLibplaceboRender(CPictureBuffer& buf,
                              CYuvPlane (&planes)[YuvImage::MAX_PLANES]);
   void RenderLibplaceboTarget();

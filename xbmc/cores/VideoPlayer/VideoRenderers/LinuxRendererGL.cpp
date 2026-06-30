@@ -2962,7 +2962,9 @@ void CLinuxRendererGL::CheckVideoParameters(int index)
 #ifdef HAVE_LIBPLACEBO
 CLinuxRendererGL::LibplaceboRenderMode CLinuxRendererGL::GetLibplaceboRenderMode() const
 {
-  // Temporary hard-coded mode until the GUI setting is wired in.
+  // Temporary hard-coded test mode.
+  // This proves whether the libplacebo renderer can be entered for all content,
+  // not only Dolby Vision frames.
   return LibplaceboRenderMode::Auto;
 }
 
