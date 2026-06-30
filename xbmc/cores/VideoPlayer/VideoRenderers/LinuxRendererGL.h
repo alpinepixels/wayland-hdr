@@ -123,7 +123,8 @@ protected:
   // renderers
   void RenderToFBO(int renderBuffer, int field, bool weave = false);
   void RenderFromFBO();
-  void RenderSinglePass(int renderBuffer, int field); // single pass glsl renderer
+  void RenderSinglePass(int renderBuffer, int field);
+  void RenderSinglePassLegacy(int renderBuffer, int field); // single pass glsl renderer
 
    void RenderRGB(int renderBuffer, int field);      // render using vdpau/vaapi hardware
   void RenderProgressiveWeave(int renderBuffer, int field); // render using vdpau hardware

@@ -1162,6 +1162,29 @@ bool CLinuxRendererGL::Render(unsigned int flags, int renderBuffer)
 
 void CLinuxRendererGL::RenderSinglePass(int index, int field)
 {
+#ifdef HAVE_LIBPLACEBO
+  CPictureBuffer& buf = m_buffers[index];
+  CYuvPlane (&planes)[YuvImage::MAX_PLANES] = m_buffers[index].fields[field];
+
+  m_plRenderedThisFrame = false;
+
+  if (ShouldRenderWithLibplacebo(buf))
+  {
+    ProbeLibplaceboRender(buf, planes);
+
+    if (m_plRenderedThisFrame && m_plTargetTex)
+    {
+      RenderLibplaceboTarget();
+      return;
+    }
+  }
+#endif
+
+  RenderSinglePassLegacy(index, field);
+}
+
+void CLinuxRendererGL::RenderSinglePassLegacy(int index, int field)
+{
   CPictureBuffer &buf = m_buffers[index];
   CYuvPlane (&planes)[YuvImage::MAX_PLANES] = m_buffers[index].fields[field];
 
@@ -1198,11 +1221,6 @@ void CLinuxRendererGL::RenderSinglePass(int index, int field)
   m_pYUVShader->SetToneMapParam(m_toneMapMethod, m_videoSettings.m_ToneMapParam);
   m_pYUVShader->SetDoviMaxPqY(buf.doviMaxPqY);
 
-#ifdef HAVE_LIBPLACEBO
-  m_plRenderedThisFrame = false;
-  if (ShouldRenderWithLibplacebo(buf))
-    ProbeLibplaceboRender(buf, planes);
-#endif
  //disable non-linear stretch when a dvd menu is shown, parts of the menu are rendered through the overlay renderer
   //having non-linear stretch on breaks the alignment
   const auto& components = CServiceBroker::GetAppComponents();
@@ -1315,17 +1333,7 @@ void CLinuxRendererGL::RenderSinglePass(int index, int field)
   glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
   glDeleteBuffers(1, &indexVBO);
 
-   m_pYUVShader->Disable();
-  VerifyGLState();
-
-#ifdef HAVE_LIBPLACEBO
-if (m_plRenderedThisFrame && m_plTargetTex)
-{
-   RenderLibplaceboTarget();
-   return;
-}
-#endif
-
+  m_pYUVShader->Disable();
   VerifyGLState();
 }
 
