@@ -34,6 +34,7 @@
 #include "windowing/GraphicContext.h"
 #include "windowing/WinSystem.h"
 #include "LibPlacebo/LibPlaceboUtils.h"
+#include <array>
 
 #ifdef HAVE_WAYLAND
 #include "windowing/wayland/WinSystemWaylandEGLContextGL.h"
@@ -1198,7 +1199,7 @@ void CLinuxRendererGL::RenderSinglePass(int index, int field)
   m_pYUVShader->SetDoviMaxPqY(buf.doviMaxPqY);
 
 #ifdef HAVE_LIBPLACEBO
-  if (false && buf.hasDoviMetadata)
+  if (buf.hasDoviMetadata)
     ProbeLibplaceboRender(buf, planes);
 #endif
  //disable non-linear stretch when a dvd menu is shown, parts of the menu are rendered through the overlay renderer
@@ -2865,9 +2866,17 @@ void CLinuxRendererGL::ProbeLibplaceboRender(CPictureBuffer& buf,
     return;
 
   pl_gpu gpu = winSystem->GetPlaceboGpu();
-  if (!gpu)
+  pl_renderer renderer = winSystem->GetPlaceboRenderer();
+
+ if (!gpu)
   {
     CLog::Log(LOGERROR, "LIBPLACEBO: no GPU available");
+    return;
+  }
+
+  if (!renderer)
+  {
+    CLog::Log(LOGERROR, "LIBPLACEBO: no renderer available");
     return;
   }
 
@@ -2881,7 +2890,7 @@ void CLinuxRendererGL::ProbeLibplaceboRender(CPictureBuffer& buf,
     if (!plane.id || !plane.texwidth || !plane.texheight)
       continue;
 
-    GLint iformat = (buf.m_srcTextureBits > 8) ? GL_R16 : GL_R8;
+    GLint iformat = (buf.m_srcBits > 8) ? GL_R16 : GL_R8;
 
     pl_opengl_wrap_params params = {};
     params.texture = plane.id;
@@ -2903,22 +2912,19 @@ void CLinuxRendererGL::ProbeLibplaceboRender(CPictureBuffer& buf,
     }
   }
 
-  if (wrapped[0] && wrapped[1] && wrapped[2])
+  if (wrapped[0] && wrapped[1])
   {
     pl_frame image = {};
-    image.num_planes = 3;
+    image.num_planes = 2;
 
     image.planes[0].texture = wrapped[0];
     image.planes[0].components = 1;
     image.planes[0].component_mapping[0] = PL_CHANNEL_Y;
 
     image.planes[1].texture = wrapped[1];
-    image.planes[1].components = 1;
+    image.planes[1].components = 2;
     image.planes[1].component_mapping[0] = PL_CHANNEL_CB;
-
-    image.planes[2].texture = wrapped[2];
-    image.planes[2].components = 1;
-    image.planes[2].component_mapping[0] = PL_CHANNEL_CR;
+    image.planes[1].component_mapping[1] = PL_CHANNEL_CR;
 
     image.repr.sys = KODI::VIDEO::LIBPLACEBO::AvToPlColorSystem(buf.m_srcColSpace);
     image.repr.levels = buf.m_srcFullRange ? PL_COLOR_LEVELS_FULL : PL_COLOR_LEVELS_LIMITED;
@@ -2950,7 +2956,168 @@ void CLinuxRendererGL::ProbeLibplaceboRender(CPictureBuffer& buf,
                 image.repr.bits.color_depth,
                 image.color.hdr.max_pq_y);
     }
-  }
+    GLint oldFbo = 0;
+    GLint oldTexture = 0;
+    GLint oldActiveTexture = 0;
+    GLint oldVao = 0;
+    GLint oldArrayBuffer = 0;
+    GLint oldElementArrayBuffer = 0;
+
+    GLint oldTex0 = 0;
+    GLint oldTex1 = 0;
+    GLint oldTex2 = 0;
+
+    glActiveTexture(GL_TEXTURE0);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &oldTex0);
+    glActiveTexture(GL_TEXTURE1);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &oldTex1);
+    glActiveTexture(GL_TEXTURE2);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &oldTex2);
+    glActiveTexture(oldActiveTexture);
+
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &oldFbo);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &oldTexture);
+    glGetIntegerv(GL_ACTIVE_TEXTURE, &oldActiveTexture);
+    glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &oldVao);
+    glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &oldArrayBuffer);
+    glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &oldElementArrayBuffer);
+
+    GLuint targetTex = 0;
+    GLuint targetFbo = 0;
+
+    glGenTextures(1, &targetTex);
+    glBindTexture(GL_TEXTURE_2D, targetTex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F,
+                 planes[0].texwidth, planes[0].texheight,
+                 0, GL_RGBA, GL_HALF_FLOAT, nullptr);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+
+    glGenFramebuffers(1, &targetFbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, targetFbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                           GL_TEXTURE_2D, targetTex, 0);
+
+    const GLenum fboStatus = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+    if (fboStatus == GL_FRAMEBUFFER_COMPLETE)
+    {
+      pl_opengl_wrap_params targetParams = {};
+      targetParams.texture = targetTex;
+      targetParams.framebuffer = targetFbo;
+      targetParams.width = planes[0].texwidth;
+      targetParams.height = planes[0].texheight;
+      targetParams.depth = 0;
+      targetParams.target = GL_TEXTURE_2D;
+      targetParams.iformat = GL_RGBA16F;
+
+      pl_tex targetWrapped = pl_opengl_wrap(gpu, &targetParams);
+
+      if (targetWrapped)
+      {
+        pl_frame target = {};
+        target.num_planes = 1;
+        target.planes[0].texture = targetWrapped;
+        target.planes[0].components = 4;
+        target.planes[0].component_mapping[0] = PL_CHANNEL_R;
+        target.planes[0].component_mapping[1] = PL_CHANNEL_G;
+        target.planes[0].component_mapping[2] = PL_CHANNEL_B;
+        target.planes[0].component_mapping[3] = PL_CHANNEL_A;
+
+        target.repr.sys = PL_COLOR_SYSTEM_RGB;
+        target.repr.levels = PL_COLOR_LEVELS_FULL;
+        target.repr.alpha = PL_ALPHA_INDEPENDENT;
+        target.repr.bits.sample_depth = 16;
+        target.repr.bits.color_depth = 16;
+
+        target.color.primaries = PL_COLOR_PRIM_BT_2020;
+        target.color.transfer = PL_COLOR_TRC_PQ;
+
+        target.crop = {0.0f, 0.0f,
+                       static_cast<float>(planes[0].texwidth),
+                       static_cast<float>(planes[0].texheight)};
+
+        GLint beforeProgram = 0;
+        GLint beforeVao = 0;
+        GLint beforeArrayBuffer = 0;
+        GLint beforeElementArrayBuffer = 0;
+        GLint beforeFramebuffer = 0;
+        GLint beforeViewport[4] = {};
+        GLboolean beforeBlend = GL_FALSE;
+
+        glGetIntegerv(GL_CURRENT_PROGRAM, &beforeProgram);
+        glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &beforeVao);
+        glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &beforeArrayBuffer);
+        glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &beforeElementArrayBuffer);
+        glGetIntegerv(GL_FRAMEBUFFER_BINDING, &beforeFramebuffer);
+        glGetIntegerv(GL_VIEWPORT, beforeViewport);
+        beforeBlend = glIsEnabled(GL_BLEND);
+
+        const bool renderOk = false;
+        // const bool renderOk =
+        //     pl_render_image(renderer, &image, &target, &pl_render_default_params);
+
+        CLog::Log(LOGINFO, "LIBPLACEBO: pl_render_image SKIPPED");
+
+                GLint afterProgram = 0;
+        GLint afterVao = 0;
+        GLint afterArrayBuffer = 0;
+        GLint afterElementArrayBuffer = 0;
+        GLint afterFramebuffer = 0;
+        GLint afterViewport[4] = {};
+        GLboolean afterBlend = GL_FALSE;
+
+        glGetIntegerv(GL_CURRENT_PROGRAM, &afterProgram);
+        glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &afterVao);
+        glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &afterArrayBuffer);
+        glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &afterElementArrayBuffer);
+        glGetIntegerv(GL_FRAMEBUFFER_BINDING, &afterFramebuffer);
+        glGetIntegerv(GL_VIEWPORT, afterViewport);
+        afterBlend = glIsEnabled(GL_BLEND);
+
+        CLog::Log(LOGINFO,
+                  "LIBPLACEBO: GL state before/after program={}/{} vao={}/{} array={}/{} element={}/{} fbo={}/{} viewport={}x{}+{}+{}/{}x{}+{}+{} blend={}/{}",
+                  beforeProgram, afterProgram,
+                  beforeVao, afterVao,
+                  beforeArrayBuffer, afterArrayBuffer,
+                  beforeElementArrayBuffer, afterElementArrayBuffer,
+                  beforeFramebuffer, afterFramebuffer,
+                  beforeViewport[2], beforeViewport[3], beforeViewport[0], beforeViewport[1],
+                  afterViewport[2], afterViewport[3], afterViewport[0], afterViewport[1],
+                  beforeBlend == GL_TRUE ? "on" : "off",
+                  afterBlend == GL_TRUE ? "on" : "off");
+
+        pl_tex_destroy(gpu, &targetWrapped);
+      }
+      else
+      {
+        CLog::Log(LOGERROR, "LIBPLACEBO: target wrap FAILED");
+      }
+    }
+    else
+    {
+      CLog::Log(LOGERROR, "LIBPLACEBO: target FBO incomplete status={:#x}", fboStatus);
+    }
+
+    glBindFramebuffer(GL_FRAMEBUFFER, oldFbo);
+    glBindVertexArray(oldVao);
+    glBindBuffer(GL_ARRAY_BUFFER, oldArrayBuffer);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, oldElementArrayBuffer);
+    glActiveTexture(oldActiveTexture);
+    glBindTexture(GL_TEXTURE_2D, oldTexture);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, oldTex0);
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, oldTex1);
+    glActiveTexture(GL_TEXTURE2);
+    glBindTexture(GL_TEXTURE_2D, oldTex2);
+    glActiveTexture(oldActiveTexture);
+
+    glDeleteFramebuffers(1, &targetFbo);
+    glDeleteTextures(1, &targetTex);
+
+ }
 
   for (pl_tex& tex : wrapped)
   {
