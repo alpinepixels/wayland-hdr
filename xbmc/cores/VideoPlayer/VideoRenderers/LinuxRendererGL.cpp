@@ -33,6 +33,7 @@
 #include "utils/log.h"
 #include "windowing/GraphicContext.h"
 #include "windowing/WinSystem.h"
+#include "LibPlacebo/LibPlaceboUtils.h"
 
 #ifdef HAVE_WAYLAND
 #include "windowing/wayland/WinSystemWaylandEGLContextGL.h"
@@ -1197,7 +1198,7 @@ void CLinuxRendererGL::RenderSinglePass(int index, int field)
   m_pYUVShader->SetDoviMaxPqY(buf.doviMaxPqY);
 
 #ifdef HAVE_LIBPLACEBO
-  if (buf.hasDoviMetadata)
+  if (false && buf.hasDoviMetadata)
     ProbeLibplaceboRender(buf, planes);
 #endif
  //disable non-linear stretch when a dvd menu is shown, parts of the menu are rendered through the overlay renderer
@@ -2919,15 +2920,15 @@ void CLinuxRendererGL::ProbeLibplaceboRender(CPictureBuffer& buf,
     image.planes[2].components = 1;
     image.planes[2].component_mapping[0] = PL_CHANNEL_CR;
 
-    image.repr.sys = PL_COLOR_SYSTEM_BT_2020_NC;
+    image.repr.sys = KODI::VIDEO::LIBPLACEBO::AvToPlColorSystem(buf.m_srcColSpace);
     image.repr.levels = buf.m_srcFullRange ? PL_COLOR_LEVELS_FULL : PL_COLOR_LEVELS_LIMITED;
     image.repr.alpha = PL_ALPHA_NONE;
     image.repr.bits.sample_depth = buf.m_srcTextureBits;
     image.repr.bits.color_depth = buf.m_srcBits;
     image.repr.bits.bit_shift = 0;
 
-    image.color.primaries = PL_COLOR_PRIM_BT_2020;
-    image.color.transfer = PL_COLOR_TRC_PQ;
+    image.color.primaries = KODI::VIDEO::LIBPLACEBO::AvToPlPrimaries(buf.m_srcPrimaries);
+    image.color.transfer = KODI::VIDEO::LIBPLACEBO::AvToPlTransfer(buf.m_srcColTransfer);
     image.color.hdr.max_pq_y = buf.doviMaxPqY;
 
     image.crop = {0.0f, 0.0f,
@@ -2937,14 +2938,16 @@ void CLinuxRendererGL::ProbeLibplaceboRender(CPictureBuffer& buf,
     if (!loggedFrameProbe)
     {
       CLog::Log(LOGINFO,
-                "LIBPLACEBO: pl_frame probe planes={} sys={} levels={} prim={} transfer={} bits={}/{} maxPQY={}",
+                "LIBPLACEBO: pl_frame probe planes={} sys={} levels={} prim={} transfer={} colorBits={} textureBits={} sampleDepth={} colorDepth={} maxPQY={}",
                 image.num_planes,
                 static_cast<int>(image.repr.sys),
                 static_cast<int>(image.repr.levels),
                 static_cast<int>(image.color.primaries),
                 static_cast<int>(image.color.transfer),
-                image.repr.bits.color_depth,
+                buf.m_srcBits,
+                buf.m_srcTextureBits,
                 image.repr.bits.sample_depth,
+                image.repr.bits.color_depth,
                 image.color.hdr.max_pq_y);
     }
   }
