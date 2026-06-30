@@ -3212,12 +3212,15 @@ void CLinuxRendererGL::ProbeLibplaceboRender(CPictureBuffer& buf,
         pl_render_params params = pl_render_default_params;
         params.skip_target_clearing = true;
 
-        CLog::Log(LOGINFO,
-              "LIBPLACEBO: about to render image planes={} target_planes={} target={}x{}",
-              image.num_planes,
-              target.num_planes,
-              planes[0].texwidth,
-              planes[0].texheight);
+        if (!loggedFrameProbe)
+        {
+          CLog::Log(LOGINFO,
+                    "LIBPLACEBO: about to render image planes={} target_planes={} target={}x{}",
+                    image.num_planes,
+                    target.num_planes,
+                    planes[0].texwidth,
+                    planes[0].texheight);
+        }
 
         const bool renderOk =
         pl_render_image(renderer, &image, &target, &params);
@@ -3254,35 +3257,6 @@ void CLinuxRendererGL::ProbeLibplaceboRender(CPictureBuffer& buf,
         glBindTexture(GL_TEXTURE_2D, oldTex2);
 
         glActiveTexture(oldActiveTexture);
-
-        GLint afterProgram = 0;
-
-        GLint afterVao = 0;
-        GLint afterArrayBuffer = 0;
-        GLint afterElementArrayBuffer = 0;
-        GLint afterFramebuffer = 0;
-        GLint afterViewport[4] = {};
-        GLboolean afterBlend = GL_FALSE;
-
-        glGetIntegerv(GL_CURRENT_PROGRAM, &afterProgram);
-        glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &afterVao);
-        glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &afterArrayBuffer);
-        glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &afterElementArrayBuffer);
-        glGetIntegerv(GL_FRAMEBUFFER_BINDING, &afterFramebuffer);
-        glGetIntegerv(GL_VIEWPORT, afterViewport);
-        afterBlend = glIsEnabled(GL_BLEND);
-
-        CLog::Log(LOGINFO,
-                  "LIBPLACEBO: GL state before/after program={}/{} vao={}/{} array={}/{} element={}/{} fbo={}/{} viewport={}x{}+{}+{}/{}x{}+{}+{} blend={}/{}",
-                  beforeProgram, afterProgram,
-                  beforeVao, afterVao,
-                  beforeArrayBuffer, afterArrayBuffer,
-                  beforeElementArrayBuffer, afterElementArrayBuffer,
-                  beforeFramebuffer, afterFramebuffer,
-                  beforeViewport[2], beforeViewport[3], beforeViewport[0], beforeViewport[1],
-                  afterViewport[2], afterViewport[3], afterViewport[0], afterViewport[1],
-                  beforeBlend == GL_TRUE ? "on" : "off",
-                  afterBlend == GL_TRUE ? "on" : "off");
 
         pl_tex_destroy(gpu, &targetWrapped);
       }
