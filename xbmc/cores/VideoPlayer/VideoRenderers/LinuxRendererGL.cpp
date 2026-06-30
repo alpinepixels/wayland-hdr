@@ -2960,10 +2960,28 @@ void CLinuxRendererGL::CheckVideoParameters(int index)
   }
 }
 #ifdef HAVE_LIBPLACEBO
+CLinuxRendererGL::LibplaceboRenderMode CLinuxRendererGL::GetLibplaceboRenderMode() const
+{
+  // Temporary hard-coded mode until the GUI setting is wired in.
+  return LibplaceboRenderMode::Auto;
+}
+
 bool CLinuxRendererGL::ShouldRenderWithLibplacebo(const CPictureBuffer& buf) const
 {
-  return buf.hasDoviMetadata;
+  switch (GetLibplaceboRenderMode())
+  {
+    case LibplaceboRenderMode::Legacy:
+      return false;
+
+    case LibplaceboRenderMode::Libplacebo:
+      return true;
+
+    case LibplaceboRenderMode::Auto:
+    default:
+      return buf.hasDoviMetadata;
+   }
 }
+
 void CLinuxRendererGL::ProbeLibplaceboRender(CPictureBuffer& buf,
                                              CYuvPlane (&planes)[YuvImage::MAX_PLANES])
 {

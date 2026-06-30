@@ -213,6 +213,12 @@ protected:
 };
 
 #ifdef HAVE_LIBPLACEBO
+  enum class LibplaceboRenderMode
+  {
+    Auto,
+    Libplacebo,
+    Legacy
+  };
   bool ShouldRenderWithLibplacebo(const CPictureBuffer& buf) const; 
   void ProbeLibplaceboRender(CPictureBuffer& buf,
                              CYuvPlane (&planes)[YuvImage::MAX_PLANES]);
