@@ -3170,6 +3170,7 @@ bool CLinuxRendererGL::RenderWithLibplacebo(CPictureBuffer& buf,
   }
 
   static bool loggedFrameProbe = false;
+  static bool loggedMissingPlane = false;
 
   static bool loggedGlInfo = false;
   if (!loggedGlInfo)
@@ -3193,15 +3194,18 @@ bool CLinuxRendererGL::RenderWithLibplacebo(CPictureBuffer& buf,
     const CYuvPlane& plane = planes[p];
     if (!plane.id || !plane.texwidth || !plane.texheight)
     {
-      CLog::Log(LOGINFO, "LIBPLACEBO: plane {} id={} texwidth={} texheight={}", p,
-                plane.id, plane.texwidth, plane.texheight);
+      if (!loggedMissingPlane)
+      {
+        CLog::Log(LOGINFO, "LIBPLACEBO: missing plane {} id={} texwidth={} texheight={}", p,
+                  plane.id, plane.texwidth, plane.texheight);
+        loggedMissingPlane = true;
+      }
       continue;
     }
 
-    GLint iformat = (buf.m_srcBits > 8) ? GL_R16 : GL_R8;
-
-    if (p == 1)
-      iformat = (buf.m_srcBits > 8) ? GL_RG16 : GL_RG8;
+    const bool highBitDepth = buf.m_srcBits > 8;
+    const GLint iformat =
+        (p == 1) ? (highBitDepth ? GL_RG16 : GL_RG8) : (highBitDepth ? GL_R16 : GL_R8);
 
     pl_opengl_wrap_params params = {};
     params.texture = plane.id;
