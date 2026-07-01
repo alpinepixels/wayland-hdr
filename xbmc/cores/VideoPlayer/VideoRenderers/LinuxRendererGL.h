@@ -83,6 +83,7 @@ public:
   void Update() override;
   bool RenderCapture(int index, CRenderCapture* capture) override;
   CRenderInfo GetRenderInfo() override;
+  DEBUG_INFO_VIDEO GetDebugInfo(int idx) override;
   bool ConfigChanged(const VideoPicture &picture) override;
 
   // Feature support

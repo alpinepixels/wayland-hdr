@@ -2915,6 +2915,25 @@ CRenderInfo CLinuxRendererGL::GetRenderInfo()
   return info;
 }
 
+DEBUG_INFO_VIDEO CLinuxRendererGL::GetDebugInfo(int idx)
+{
+  DEBUG_INFO_VIDEO info;
+
+  if (idx < 0 || idx >= NUM_BUFFERS)
+    return info;
+
+  const auto& picture = m_buffers[idx];
+
+  if (picture.plDoviMetadata.comp[0].num_pivots ||
+      picture.plDoviMetadata.comp[1].num_pivots ||
+      picture.plDoviMetadata.comp[2].num_pivots)
+  {
+    info.dovi = "DV: libplacebo reshape metadata present";
+  }
+
+  return info;
+}
+
 // Color management helpers
 
 bool CLinuxRendererGL::LoadCLUT()
@@ -3048,9 +3067,9 @@ void CLinuxRendererGL::BuildLibplaceboSourceFrame(CPictureBuffer& buf,
   image.repr.sys = KODI::VIDEO::LIBPLACEBO::AvToPlColorSystem(buf.m_srcColSpace);
   image.repr.levels = buf.m_srcFullRange ? PL_COLOR_LEVELS_FULL : PL_COLOR_LEVELS_LIMITED;
   image.repr.alpha = PL_ALPHA_NONE;
-  image.repr.bits.sample_depth = buf.m_srcTextureBits;
-  image.repr.bits.color_depth = buf.m_srcTextureBits;
-  image.repr.bits.bit_shift = 0;
+  image.repr.bits.sample_depth = (buf.m_srcBits > 8) ? 16 : 8;
+  image.repr.bits.color_depth = buf.m_srcBits;
+  image.repr.bits.bit_shift = (buf.m_srcBits > 8) ? 6 : 0;
 
   image.color.primaries = KODI::VIDEO::LIBPLACEBO::AvToPlPrimaries(buf.m_srcPrimaries);
   image.color.transfer = KODI::VIDEO::LIBPLACEBO::AvToPlTransfer(buf.m_srcColTransfer);
@@ -3147,7 +3166,7 @@ void CLinuxRendererGL::ProbeLibplaceboRender(CPictureBuffer& buf,
   pl_gpu gpu = winSystem->GetPlaceboGpu();
   pl_renderer renderer = winSystem->GetPlaceboRenderer();
 
- if (!gpu)
+  if (!gpu)
   {
     CLog::Log(LOGERROR, "LIBPLACEBO: no GPU available");
     return;
@@ -3190,11 +3209,20 @@ void CLinuxRendererGL::ProbeLibplaceboRender(CPictureBuffer& buf,
 {
   const CYuvPlane& plane = planes[p];
   if (!plane.id || !plane.texwidth || !plane.texheight)
-    continue;
+{
+  CLog::Log(LOGINFO,
+            "LIBPLACEBO: Probe skip plane {} id={} texwidth={} texheight={}",
+            p,
+            plane.id,
+            plane.texwidth,
+            plane.texheight);
+  continue;
+}
 
-  GLint iformat = GL_R8;
+  GLint iformat = (buf.m_srcBits > 8) ? GL_R16 : GL_R8;
+
   if (p == 1)
-    iformat = GL_RG8;
+  iformat = (buf.m_srcBits > 8) ? GL_RG16 : GL_RG8;
 
   pl_opengl_wrap_params params = {};
   params.texture = plane.id;
@@ -3232,7 +3260,7 @@ void CLinuxRendererGL::ProbeLibplaceboRender(CPictureBuffer& buf,
         "LIBPLACEBO: pl_frame probe "
         "planes={} avColSpace={} avRangeFull={} avPrim={} avTransfer={} "
         "plSys={} plLevels={} plPrim={} plTransfer={} "
-        "colorBits={} textureBits={} sampleDepth={} colorDepth={} maxPQY={} "
+        "colorBits={} textureBits={} sampleDepth={} colorDepth={} bitShift={} maxPQY={} "
         "plReprSys={} hasPlDovi={} plColorPrim={} plColorTransfer={}",
         image.num_planes,
         static_cast<int>(buf.m_srcColSpace),
@@ -3247,6 +3275,7 @@ void CLinuxRendererGL::ProbeLibplaceboRender(CPictureBuffer& buf,
         buf.m_srcTextureBits,
         image.repr.bits.sample_depth,
         image.repr.bits.color_depth,
+        image.repr.bits.bit_shift,
         image.color.hdr.max_pq_y,
         static_cast<int>(image.repr.sys),
         image.repr.dovi != nullptr,
@@ -3356,11 +3385,20 @@ void CLinuxRendererGL::ProbeLibplaceboRender(CPictureBuffer& buf,
         if (!loggedFrameProbe)
         {
           CLog::Log(LOGINFO,
-                    "LIBPLACEBO: about to render image planes={} target_planes={} target={}x{}",
-                    image.num_planes,
-                    target.num_planes,
-                    planes[0].texwidth,
-                    planes[0].texheight);
+              "LIBPLACEBO: about to render image planes={} target_planes={} target={}x{} "
+              "passthroughHDR={} targetSys={} targetLevels={} targetPrim={} targetTransfer={} "
+              "targetSampleDepth={} targetColorDepth={}",
+              image.num_planes,
+              target.num_planes,
+              planes[0].texwidth,
+              planes[0].texheight,
+              m_passthroughHDR,
+              static_cast<int>(target.repr.sys),
+              static_cast<int>(target.repr.levels),
+              static_cast<int>(target.color.primaries),
+              static_cast<int>(target.color.transfer),
+              target.repr.bits.sample_depth,
+              target.repr.bits.color_depth);
         }
 
         const bool renderOk =
