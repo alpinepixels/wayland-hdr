@@ -1212,12 +1212,13 @@ void CLinuxRendererGL::RenderSinglePass(int index, int field)
 
   if (ShouldRenderWithLibplacebo(buf) && RenderWithLibplacebo(buf, planes) && m_plTargetTex)
   {
-  RenderLibplaceboTarget();
-  return;
+    RenderLibplaceboTarget();
+    return;
   }
 #endif
 
   RenderSinglePassLegacy(index, field);
+}
 
 void CLinuxRendererGL::RenderSinglePassLegacy(int index, int field)
 {
