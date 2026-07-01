@@ -228,8 +228,8 @@ protected:
   enum class LibplaceboRenderMode
   {
     Auto,
-    Libplacebo,
-    Legacy
+    ForceLibplacebo,
+    ForceLegacy
   };
 
   LibplaceboRenderMode GetLibplaceboRenderMode() const;

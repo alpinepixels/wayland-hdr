@@ -3025,10 +3025,10 @@ bool CLinuxRendererGL::ShouldRenderWithLibplacebo(const CPictureBuffer& buf) con
 {
   switch (GetLibplaceboRenderMode())
   {
-    case LibplaceboRenderMode::Legacy:
+    case LibplaceboRenderMode::ForceLegacy:
       return false;
 
-    case LibplaceboRenderMode::Libplacebo:
+    case LibplaceboRenderMode::ForceLibplacebo:
       return true;
 
     case LibplaceboRenderMode::Auto:
