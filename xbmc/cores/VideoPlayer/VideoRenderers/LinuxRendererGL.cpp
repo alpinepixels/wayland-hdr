@@ -3218,8 +3218,19 @@ void CLinuxRendererGL::ProbeLibplaceboRender(CPictureBuffer& buf,
         target.repr.bits.sample_depth = 16;
         target.repr.bits.color_depth = 16;
 
-        target.color.primaries = PL_COLOR_PRIM_BT_2020;
-        target.color.transfer = PL_COLOR_TRC_PQ;
+        target.color.primaries =
+            m_passthroughHDR ? PL_COLOR_PRIM_BT_2020 : PL_COLOR_PRIM_BT_709;
+        target.color.transfer =
+            m_passthroughHDR ? PL_COLOR_TRC_PQ : PL_COLOR_TRC_BT_1886;
+
+        if (!loggedFrameProbe)
+        {
+          CLog::Log(LOGINFO,
+                    "LIBPLACEBO: target metadata passthroughHDR={} primaries={} transfer={}",
+                    m_passthroughHDR ? 1 : 0,
+                    static_cast<int>(target.color.primaries),
+                    static_cast<int>(target.color.transfer));
+        }
 
         target.crop = {0.0f, 0.0f,
                        static_cast<float>(planes[0].texwidth),
