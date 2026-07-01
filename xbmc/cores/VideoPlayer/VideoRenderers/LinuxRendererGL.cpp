@@ -3046,17 +3046,6 @@ void CLinuxRendererGL::ProbeLibplaceboRender(CPictureBuffer& buf,
   if (p == 1)
     iformat = GL_RG8;
 
-  if (!loggedFrameProbe)
-  {
-    CLog::Log(LOGINFO,
-              "LIBPLACEBO: plane {} id={} tex={}x{} rect={:.6f},{:.6f}-{:.6f},{:.6f} pixpertex={}x{} srcTextureBits={} srcBits={} iformat={}",
-              p, plane.id, plane.texwidth, plane.texheight,
-              plane.rect.x1, plane.rect.y1, plane.rect.x2, plane.rect.y2,
-              plane.pixpertex_x, plane.pixpertex_y,
-              buf.m_srcTextureBits, buf.m_srcBits,
-              iformat == GL_RG8 ? "GL_RG8" : "GL_R8");
-  }
-
   pl_opengl_wrap_params params = {};
   params.texture = plane.id;
   params.framebuffer = 0;
@@ -3223,16 +3212,7 @@ void CLinuxRendererGL::ProbeLibplaceboRender(CPictureBuffer& buf,
         target.color.transfer =
             m_passthroughHDR ? PL_COLOR_TRC_PQ : PL_COLOR_TRC_BT_1886;
 
-        if (!loggedFrameProbe)
-        {
-          CLog::Log(LOGINFO,
-                    "LIBPLACEBO: target metadata passthroughHDR={} primaries={} transfer={}",
-                    m_passthroughHDR ? 1 : 0,
-                    static_cast<int>(target.color.primaries),
-                    static_cast<int>(target.color.transfer));
-        }
-
-        target.crop = {0.0f, 0.0f,
+       target.crop = {0.0f, 0.0f,
                        static_cast<float>(planes[0].texwidth),
                        static_cast<float>(planes[0].texheight)};
 
