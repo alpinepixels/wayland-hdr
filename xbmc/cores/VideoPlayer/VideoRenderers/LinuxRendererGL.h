@@ -216,6 +216,7 @@ protected:
     AVContentLightMetadata lightMetadata;
     bool hasDoviMetadata{false};
     float doviMaxPqY{0.0f};
+    std::vector<uint8_t> doviRpuData;
 };
 
 #ifdef HAVE_LIBPLACEBO

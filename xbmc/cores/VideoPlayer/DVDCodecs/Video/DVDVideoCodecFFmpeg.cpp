@@ -1065,6 +1065,8 @@ bool CDVDVideoCodecFFmpeg::GetPictureCommon(VideoPicture* pVideoPicture)
 
     if (doviRpu)
     {
+      pVideoPicture->doviRpuData.assign(doviRpu->data, doviRpu->data + doviRpu->size);
+      CLog::Log(LOGINFO, "DOVI: copied RPU buffer size={}", pVideoPicture->doviRpuData.size());
       pl_hdr_metadata hdr = {};
       pl_hdr_metadata_from_dovi_rpu(&hdr, doviRpu->data, doviRpu->size);
       pVideoPicture->doviMaxPqY = hdr.max_pq_y;

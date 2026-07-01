@@ -70,6 +70,7 @@ public:
   std::string strDVELType;
   bool hasDoviMetadata = false;
   float doviMaxPqY = 0.0f;
+  std::vector<uint8_t> doviRpuData;
 
   bool hasDisplayMetadata = false;
   AVMasteringDisplayMetadata displayMetadata;

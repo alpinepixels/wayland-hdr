@@ -329,8 +329,12 @@ void CLinuxRendererGL::AddVideoPicture(const VideoPicture &picture, int index)
   buf.m_srcBits = picture.colorBits;
   buf.hasDoviMetadata = picture.hasDoviMetadata;
   buf.doviMaxPqY = picture.doviMaxPqY;
+  buf.doviRpuData = picture.doviRpuData;
   if (buf.hasDoviMetadata)
-    CLog::Log(LOGDEBUG, "DOVI: GL renderer maxPQY={}", buf.doviMaxPqY);
+    CLog::Log(LOGINFO,
+              "DOVI: GL renderer maxPQY={} rpuSize={}",
+              buf.doviMaxPqY,
+              buf.doviRpuData.size());
   buf.hasDisplayMetadata = picture.hasDisplayMetadata;
   buf.displayMetadata = picture.displayMetadata;
   buf.lightMetadata = picture.lightMetadata;
