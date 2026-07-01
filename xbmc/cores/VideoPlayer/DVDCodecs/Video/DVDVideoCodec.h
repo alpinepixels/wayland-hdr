@@ -72,7 +72,7 @@ public:
   bool hasDoviMetadata = false;
   float doviMaxPqY = 0.0f;
   std::vector<uint8_t> doviRpuData;
-  AVDOVIMetadata doviMetadata{};
+  std::vector<uint8_t> doviMetadataBlob;
 
   bool hasDisplayMetadata = false;
   AVMasteringDisplayMetadata displayMetadata;

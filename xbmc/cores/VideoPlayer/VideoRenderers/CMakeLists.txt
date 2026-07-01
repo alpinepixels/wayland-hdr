@@ -7,7 +7,8 @@ set(SOURCES BaseRenderer.cpp
             RenderFlags.cpp
             RenderManager.cpp
             DebugRenderer.cpp
-            LibPlacebo/LibPlaceboUtils.cpp)
+            LibPlacebo/LibPlaceboUtils.cpp
+            LibPlaceboLibav.c)
 
 set(HEADERS BaseRenderer.h
             ColorManager.h

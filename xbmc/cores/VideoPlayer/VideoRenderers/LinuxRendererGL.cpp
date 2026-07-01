@@ -34,7 +34,10 @@
 #include "windowing/GraphicContext.h"
 #include "windowing/WinSystem.h"
 #include "LibPlacebo/LibPlaceboUtils.h"
+#include <libavutil/dovi_meta.h>
 #include <libplacebo/utils/dolbyvision.h>
+#define PL_LIBAV_IMPLEMENTATION 0
+#include <libplacebo/utils/libav.h>
 #include <array>
 
 #ifdef HAVE_WAYLAND
@@ -331,12 +334,47 @@ void CLinuxRendererGL::AddVideoPicture(const VideoPicture &picture, int index)
   buf.hasDoviMetadata = picture.hasDoviMetadata;
   buf.doviMaxPqY = picture.doviMaxPqY;
   buf.doviRpuData = picture.doviRpuData;
-  buf.doviMetadata = picture.doviMetadata;
-  if (buf.hasDoviMetadata)
-    CLog::Log(LOGDEBUG,
-              "DOVI: GL renderer maxPQY={} rpuSize={}",
-              buf.doviMaxPqY,
-              buf.doviRpuData.size());
+  buf.doviMetadataBlob = picture.doviMetadataBlob;
+  if (picture.hasDoviMetadata)
+  {
+  const AVDOVIMetadata* pictureDovi =
+      picture.doviMetadataBlob.empty() ? nullptr :
+      reinterpret_cast<const AVDOVIMetadata*>(picture.doviMetadataBlob.data());
+
+  const AVDOVIRpuDataHeader* picHdr =
+      pictureDovi ? av_dovi_get_header(pictureDovi) : nullptr;
+
+  const AVDOVIColorMetadata* picColor =
+      pictureDovi ? av_dovi_get_color(pictureDovi) : nullptr;
+
+    CLog::LogF(LOGINFO,
+               "DOVI: AddVideoPicture picture rpuType={} rpuFormat={} disableResidual={} sourceMinPQ={} sourceMaxPQ={} sourceDiagonal={}",
+               picHdr ? picHdr->rpu_type : -1,
+               picHdr ? picHdr->rpu_format : -1,
+               picHdr ? picHdr->disable_residual_flag : -1,
+               picColor ? picColor->source_min_pq : -1,
+               picColor ? picColor->source_max_pq : -1,
+               picColor ? picColor->source_diagonal : -1);
+
+  const AVDOVIMetadata* bufferDovi =
+      buf.doviMetadataBlob.empty() ? nullptr :
+      reinterpret_cast<const AVDOVIMetadata*>(buf.doviMetadataBlob.data());
+
+  const AVDOVIRpuDataHeader* bufHdr =
+      bufferDovi ? av_dovi_get_header(bufferDovi) : nullptr;
+
+  const AVDOVIColorMetadata* bufColor =
+      bufferDovi ? av_dovi_get_color(bufferDovi) : nullptr;
+
+    CLog::LogF(LOGINFO,
+               "DOVI: AddVideoPicture buffer rpuType={} rpuFormat={} disableResidual={} sourceMinPQ={} sourceMaxPQ={} sourceDiagonal={}",
+               bufHdr ? bufHdr->rpu_type : -1,
+               bufHdr ? bufHdr->rpu_format : -1,
+               bufHdr ? bufHdr->disable_residual_flag : -1,
+               bufColor ? bufColor->source_min_pq : -1,
+               bufColor ? bufColor->source_max_pq : -1,
+               bufColor ? bufColor->source_diagonal : -1);
+  }
   buf.hasDisplayMetadata = picture.hasDisplayMetadata;
   buf.displayMetadata = picture.displayMetadata;
   buf.lightMetadata = picture.lightMetadata;
@@ -3017,11 +3055,51 @@ void CLinuxRendererGL::BuildLibplaceboSourceFrame(CPictureBuffer& buf,
   image.color.primaries = KODI::VIDEO::LIBPLACEBO::AvToPlPrimaries(buf.m_srcPrimaries);
   image.color.transfer = KODI::VIDEO::LIBPLACEBO::AvToPlTransfer(buf.m_srcColTransfer);
   image.color.hdr.max_pq_y = buf.doviMaxPqY;
-  if (!buf.doviRpuData.empty())
-    pl_hdr_metadata_from_dovi_rpu(&image.color.hdr,
-                                  buf.doviRpuData.data(),
-                                  buf.doviRpuData.size());
 
+#ifdef PL_HAVE_LAV_DOLBY_VISION
+  if (buf.hasDoviMetadata)
+  {
+   const auto* dovi =
+      reinterpret_cast<const AVDOVIMetadata*>(buf.doviMetadataBlob.data());
+
+    const auto* header = av_dovi_get_header(dovi);
+    const auto* color  = av_dovi_get_color(dovi);
+
+        CLog::LogF(LOGINFO,
+               "LIBPLACEBO: DoVi frame rpuType={} rpuFormat={} vdrProfile={} vdrLevel={} "
+               "blFullRange={} blBitDepth={} elBitDepth={} vdrBitDepth={} "
+               "spatialResample={} elSpatialResample={} disableResidual={} "
+               "sourceMinPQ={} sourceMaxPQ={} sourceDiagonal={}",
+               header ? header->rpu_type : -1,
+               header ? header->rpu_format : -1,
+               header ? header->vdr_rpu_profile : -1,
+               header ? header->vdr_rpu_level : -1,
+               header ? header->bl_video_full_range_flag : -1,
+               header ? header->bl_bit_depth : -1,
+               header ? header->el_bit_depth : -1,
+               header ? header->vdr_bit_depth : -1,
+               header ? header->spatial_resampling_filter_flag : -1,
+               header ? header->el_spatial_resampling_filter_flag : -1,
+               header ? header->disable_residual_flag : -1,
+               color ? color->source_min_pq : -1,
+               color ? color->source_max_pq : -1,
+               color ? color->source_diagonal : -1);
+
+    if (header && header->disable_residual_flag)
+    {
+      buf.plDoviMetadata = {};
+      pl_map_avdovi_metadata(&image.color, &image.repr,
+                       &buf.plDoviMetadata, dovi);
+
+      CLog::LogF(LOGINFO, "LIBPLACEBO: Dolby Vision reshape enabled");
+    }
+    else
+    {
+      CLog::LogF(LOGINFO,
+                 "LIBPLACEBO: Dolby Vision metadata present, reshape skipped");
+    }
+  }
+#endif
   image.crop = {0.0f, 0.0f,
                 static_cast<float>(planes[0].texwidth),
                 static_cast<float>(planes[0].texheight)};
@@ -3149,22 +3227,31 @@ void CLinuxRendererGL::ProbeLibplaceboRender(CPictureBuffer& buf,
 
     if (!loggedFrameProbe)
     {
-      CLog::Log(LOGINFO,
-                "LIBPLACEBO: pl_frame probe planes={} avColSpace={} avRangeFull={} avPrim={} avTransfer={} plSys={} plLevels={} plPrim={} plTransfer={} colorBits={} textureBits={} sampleDepth={} colorDepth={} maxPQY={}",
-                image.num_planes,
-                static_cast<int>(buf.m_srcColSpace),
-                buf.m_srcFullRange ? 1 : 0,
-                static_cast<int>(buf.m_srcPrimaries),
-                static_cast<int>(buf.m_srcColTransfer),
-                static_cast<int>(image.repr.sys),
-                static_cast<int>(image.repr.levels),
-                static_cast<int>(image.color.primaries),
-                static_cast<int>(image.color.transfer),
-                buf.m_srcBits,
-                buf.m_srcTextureBits,
-                image.repr.bits.sample_depth,
-                image.repr.bits.color_depth,
-                image.color.hdr.max_pq_y);
+     CLog::Log(
+        LOGINFO,
+        "LIBPLACEBO: pl_frame probe "
+        "planes={} avColSpace={} avRangeFull={} avPrim={} avTransfer={} "
+        "plSys={} plLevels={} plPrim={} plTransfer={} "
+        "colorBits={} textureBits={} sampleDepth={} colorDepth={} maxPQY={} "
+        "plReprSys={} hasPlDovi={} plColorPrim={} plColorTransfer={}",
+        image.num_planes,
+        static_cast<int>(buf.m_srcColSpace),
+        buf.m_srcFullRange,
+        static_cast<int>(buf.m_srcPrimaries),
+        static_cast<int>(buf.m_srcColTransfer),
+        static_cast<int>(image.repr.sys),
+        static_cast<int>(image.repr.levels),
+        static_cast<int>(image.color.primaries),
+        static_cast<int>(image.color.transfer),
+        buf.m_srcBits,
+        buf.m_srcTextureBits,
+        image.repr.bits.sample_depth,
+        image.repr.bits.color_depth,
+        image.color.hdr.max_pq_y,
+        static_cast<int>(image.repr.sys),
+        image.repr.dovi != nullptr,
+        static_cast<int>(image.color.primaries),
+        static_cast<int>(image.color.transfer));
     }
     GLint oldFbo = 0;
     GLint oldTexture = 0;

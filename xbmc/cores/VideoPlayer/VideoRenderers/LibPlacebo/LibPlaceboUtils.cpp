@@ -50,4 +50,25 @@ pl_color_transfer AvToPlTransfer(AVColorTransferCharacteristic transfer)
   }
 }
 
+bool MapAvDoviMetadata(pl_color_space& color,
+                       pl_color_repr& repr,
+                       pl_dovi_metadata& dovi,
+                       const AVDOVIMetadata& metadata)
+{
+  const AVDOVIRpuDataHeader* header = av_dovi_get_header(&metadata);
+  const AVDOVIColorMetadata* doviColor = av_dovi_get_color(&metadata);
+
+  if (!header || !doviColor || !header->disable_residual_flag)
+    return false;
+
+  repr.dovi = &dovi;
+  repr.sys = PL_COLOR_SYSTEM_DOLBYVISION;
+  color.primaries = PL_COLOR_PRIM_BT_2020;
+  color.transfer = PL_COLOR_TRC_PQ;
+  color.hdr.min_luma = pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, doviColor->source_min_pq / 4095.0f);
+  color.hdr.max_luma = pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, doviColor->source_max_pq / 4095.0f);
+
+  return true;
+}
+
 }

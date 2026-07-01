@@ -219,7 +219,8 @@ protected:
     bool hasDoviMetadata{false};
     float doviMaxPqY{0.0f};
     std::vector<uint8_t> doviRpuData;
-    AVDOVIMetadata doviMetadata{};
+    std::vector<uint8_t> doviMetadataBlob;
+    pl_dovi_metadata plDoviMetadata{};
 };
 
 #ifdef HAVE_LIBPLACEBO

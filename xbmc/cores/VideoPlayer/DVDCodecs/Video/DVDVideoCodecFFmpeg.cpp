@@ -1165,7 +1165,27 @@ bool CDVDVideoCodecFFmpeg::GetPictureCommon(VideoPicture* pVideoPicture)
     if (sd)
     {
       AVDOVIMetadata* dovi = (AVDOVIMetadata*)sd->data;
-      pVideoPicture->doviMetadata = *dovi;
+        const AVDOVIRpuDataHeader* doviHdr = av_dovi_get_header(dovi);
+        const AVDOVIColorMetadata* doviColor = av_dovi_get_color(dovi);
+
+        CLog::LogF(LOGINFO,
+                   "DOVI: codec frame rpuType={} rpuFormat={} vdrProfile={} vdrLevel={} "
+                   "blBitDepth={} elBitDepth={} vdrBitDepth={} elSpatialResample={} "
+                   "disableResidual={} sourceMinPQ={} sourceMaxPQ={} sourceDiagonal={}",
+                   doviHdr ? doviHdr->rpu_type : -1,
+                   doviHdr ? doviHdr->rpu_format : -1,
+                   doviHdr ? doviHdr->vdr_rpu_profile : -1,
+                   doviHdr ? doviHdr->vdr_rpu_level : -1,
+                   doviHdr ? doviHdr->bl_bit_depth : -1,
+                   doviHdr ? doviHdr->el_bit_depth : -1,
+                   doviHdr ? doviHdr->vdr_bit_depth : -1,
+                   doviHdr ? doviHdr->el_spatial_resampling_filter_flag : -1,
+                   doviHdr ? doviHdr->disable_residual_flag : -1,
+                   doviColor ? doviColor->source_min_pq : -1,
+                   doviColor ? doviColor->source_max_pq : -1,
+                   doviColor ? doviColor->source_diagonal : -1);
+
+      pVideoPicture->doviMetadataBlob.assign(sd->data, sd->data + sd->size);
 
       const AVDOVIRpuDataHeader* hdr = av_dovi_get_header(dovi);
       const AVDOVIDataMapping* mapping = av_dovi_get_mapping(dovi);
