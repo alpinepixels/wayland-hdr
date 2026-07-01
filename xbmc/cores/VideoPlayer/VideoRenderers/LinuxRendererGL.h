@@ -18,6 +18,8 @@
 #include "BaseRenderer.h"
 #include "ColorManager.h"
 #include "utils/Geometry.h"
+#include <libavutil/dovi_meta.h>
+#include <libplacebo/colorspace.h>
 
 extern "C" {
 #include <libavutil/mastering_display_metadata.h>
@@ -217,6 +219,7 @@ protected:
     bool hasDoviMetadata{false};
     float doviMaxPqY{0.0f};
     std::vector<uint8_t> doviRpuData;
+    AVDOVIMetadata doviMetadata{};
 };
 
 #ifdef HAVE_LIBPLACEBO

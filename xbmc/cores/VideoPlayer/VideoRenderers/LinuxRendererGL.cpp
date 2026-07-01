@@ -34,6 +34,7 @@
 #include "windowing/GraphicContext.h"
 #include "windowing/WinSystem.h"
 #include "LibPlacebo/LibPlaceboUtils.h"
+#include <libplacebo/utils/dolbyvision.h>
 #include <array>
 
 #ifdef HAVE_WAYLAND
@@ -330,6 +331,7 @@ void CLinuxRendererGL::AddVideoPicture(const VideoPicture &picture, int index)
   buf.hasDoviMetadata = picture.hasDoviMetadata;
   buf.doviMaxPqY = picture.doviMaxPqY;
   buf.doviRpuData = picture.doviRpuData;
+  buf.doviMetadata = picture.doviMetadata;
   if (buf.hasDoviMetadata)
     CLog::Log(LOGDEBUG,
               "DOVI: GL renderer maxPQY={} rpuSize={}",
@@ -3015,6 +3017,10 @@ void CLinuxRendererGL::BuildLibplaceboSourceFrame(CPictureBuffer& buf,
   image.color.primaries = KODI::VIDEO::LIBPLACEBO::AvToPlPrimaries(buf.m_srcPrimaries);
   image.color.transfer = KODI::VIDEO::LIBPLACEBO::AvToPlTransfer(buf.m_srcColTransfer);
   image.color.hdr.max_pq_y = buf.doviMaxPqY;
+  if (!buf.doviRpuData.empty())
+    pl_hdr_metadata_from_dovi_rpu(&image.color.hdr,
+                                  buf.doviRpuData.data(),
+                                  buf.doviRpuData.size());
 
   image.crop = {0.0f, 0.0f,
                 static_cast<float>(planes[0].texwidth),

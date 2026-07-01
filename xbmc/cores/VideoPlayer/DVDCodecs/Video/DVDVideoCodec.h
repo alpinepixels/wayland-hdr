@@ -15,6 +15,7 @@
 
 extern "C" {
 #include <libavcodec/avcodec.h>
+#include <libavutil/dovi_meta.h>
 #include <libavutil/mastering_display_metadata.h>
 }
 
@@ -71,6 +72,7 @@ public:
   bool hasDoviMetadata = false;
   float doviMaxPqY = 0.0f;
   std::vector<uint8_t> doviRpuData;
+  AVDOVIMetadata doviMetadata{};
 
   bool hasDisplayMetadata = false;
   AVMasteringDisplayMetadata displayMetadata;

@@ -1165,6 +1165,8 @@ bool CDVDVideoCodecFFmpeg::GetPictureCommon(VideoPicture* pVideoPicture)
     if (sd)
     {
       AVDOVIMetadata* dovi = (AVDOVIMetadata*)sd->data;
+      pVideoPicture->doviMetadata = *dovi;
+
       const AVDOVIRpuDataHeader* hdr = av_dovi_get_header(dovi);
       const AVDOVIDataMapping* mapping = av_dovi_get_mapping(dovi);
 
