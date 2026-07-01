@@ -2984,6 +2984,39 @@ bool CLinuxRendererGL::ShouldRenderWithLibplacebo(const CPictureBuffer& buf) con
    }
 }
 
+void CLinuxRendererGL::BuildLibplaceboSourceFrame(CPictureBuffer& buf,
+                                                  CYuvPlane (&planes)[YuvImage::MAX_PLANES],
+                                                  pl_tex (&wrapped)[3],
+                                                  pl_frame& image) const
+{
+  image = {};
+  image.num_planes = 2;
+
+  image.planes[0].texture = wrapped[0];
+  image.planes[0].components = 1;
+  image.planes[0].component_mapping[0] = PL_CHANNEL_Y;
+
+  image.planes[1].texture = wrapped[1];
+  image.planes[1].components = 2;
+  image.planes[1].component_mapping[0] = PL_CHANNEL_CB;
+  image.planes[1].component_mapping[1] = PL_CHANNEL_CR;
+
+  image.repr.sys = KODI::VIDEO::LIBPLACEBO::AvToPlColorSystem(buf.m_srcColSpace);
+  image.repr.levels = buf.m_srcFullRange ? PL_COLOR_LEVELS_FULL : PL_COLOR_LEVELS_LIMITED;
+  image.repr.alpha = PL_ALPHA_NONE;
+  image.repr.bits.sample_depth = buf.m_srcTextureBits;
+  image.repr.bits.color_depth = buf.m_srcTextureBits;
+  image.repr.bits.bit_shift = 0;
+
+  image.color.primaries = KODI::VIDEO::LIBPLACEBO::AvToPlPrimaries(buf.m_srcPrimaries);
+  image.color.transfer = KODI::VIDEO::LIBPLACEBO::AvToPlTransfer(buf.m_srcColTransfer);
+  image.color.hdr.max_pq_y = buf.doviMaxPqY;
+
+  image.crop = {0.0f, 0.0f,
+                static_cast<float>(planes[0].texwidth),
+                static_cast<float>(planes[0].texheight)};
+}
+
 void CLinuxRendererGL::ProbeLibplaceboRender(CPictureBuffer& buf,
                                              CYuvPlane (&planes)[YuvImage::MAX_PLANES])
 {
@@ -3069,27 +3102,7 @@ void CLinuxRendererGL::ProbeLibplaceboRender(CPictureBuffer& buf,
     if (wrapped[0] && wrapped[1])
     {
     pl_frame image = {};
-    image.num_planes = 2;
-
-    image.planes[0].texture = wrapped[0];
-    image.planes[0].components = 1;
-    image.planes[0].component_mapping[0] = PL_CHANNEL_Y;
-
-    image.planes[1].texture = wrapped[1];
-    image.planes[1].components = 2;
-    image.planes[1].component_mapping[0] = PL_CHANNEL_CB;
-    image.planes[1].component_mapping[1] = PL_CHANNEL_CR;
-
-    image.repr.sys = KODI::VIDEO::LIBPLACEBO::AvToPlColorSystem(buf.m_srcColSpace);
-    image.repr.levels = buf.m_srcFullRange ? PL_COLOR_LEVELS_FULL : PL_COLOR_LEVELS_LIMITED;
-    image.repr.alpha = PL_ALPHA_NONE;
-    image.repr.bits.sample_depth = buf.m_srcTextureBits;
-    image.repr.bits.color_depth = buf.m_srcTextureBits;
-    image.repr.bits.bit_shift = 0;
-
-    image.color.primaries = KODI::VIDEO::LIBPLACEBO::AvToPlPrimaries(buf.m_srcPrimaries);
-    image.color.transfer = KODI::VIDEO::LIBPLACEBO::AvToPlTransfer(buf.m_srcColTransfer);
-    image.color.hdr.max_pq_y = buf.doviMaxPqY;
+    BuildLibplaceboSourceFrame(buf, planes, wrapped, image);
 
     image.crop = {0.0f, 0.0f,
                   static_cast<float>(planes[0].texwidth),

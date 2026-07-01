@@ -54,6 +54,12 @@ enum RenderQuality
 #define FIELD_TOP 1
 #define FIELD_BOT 2
 
+#ifdef HAVE_LIBPLACEBO
+struct pl_frame;
+struct pl_tex_t;
+using pl_tex = const pl_tex_t*;
+#endif
+
 class CLinuxRendererGL : public CBaseRenderer
 {
 public:
@@ -222,6 +228,10 @@ protected:
 
   LibplaceboRenderMode GetLibplaceboRenderMode() const;
   bool ShouldRenderWithLibplacebo(const CPictureBuffer& buf) const;
+  void BuildLibplaceboSourceFrame(CPictureBuffer& buf,
+                                  CYuvPlane (&planes)[YuvImage::MAX_PLANES],
+                                  pl_tex (&wrapped)[3],
+                                  pl_frame& image) const;
   void ProbeLibplaceboRender(CPictureBuffer& buf,
                              CYuvPlane (&planes)[YuvImage::MAX_PLANES]);
   void RenderLibplaceboTarget();
