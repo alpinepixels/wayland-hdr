@@ -2962,9 +2962,7 @@ void CLinuxRendererGL::CheckVideoParameters(int index)
 #ifdef HAVE_LIBPLACEBO
 CLinuxRendererGL::LibplaceboRenderMode CLinuxRendererGL::GetLibplaceboRenderMode() const
 {
-  // Temporary hard-coded test mode.
-  // This proves whether the libplacebo renderer can be entered for all content,
-  // not only Dolby Vision frames.
+  // Temporary hard-coded mode until the GUI setting is wired in.
   return LibplaceboRenderMode::Auto;
 }
 
@@ -2980,7 +2978,9 @@ bool CLinuxRendererGL::ShouldRenderWithLibplacebo(const CPictureBuffer& buf) con
 
     case LibplaceboRenderMode::Auto:
     default:
-      return buf.hasDoviMetadata;
+      return buf.hasDoviMetadata ||
+             (buf.m_srcColTransfer == AVCOL_TRC_SMPTE2084 &&
+              buf.m_srcPrimaries == AVCOL_PRI_BT2020);
    }
 }
 
