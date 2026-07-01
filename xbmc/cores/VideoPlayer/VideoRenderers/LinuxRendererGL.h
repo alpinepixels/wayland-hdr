@@ -232,7 +232,10 @@ protected:
                                   CYuvPlane (&planes)[YuvImage::MAX_PLANES],
                                   pl_tex (&wrapped)[3],
                                   pl_frame& image) const;
-  void ProbeLibplaceboRender(CPictureBuffer& buf,
+  void BuildLibplaceboTargetFrame(CYuvPlane (&planes)[YuvImage::MAX_PLANES],
+                                  pl_tex targetWrapped,
+                                  pl_frame& target) const; 
+ void ProbeLibplaceboRender(CPictureBuffer& buf,
                              CYuvPlane (&planes)[YuvImage::MAX_PLANES]);
   void RenderLibplaceboTarget();
   GLuint m_plTargetTex = 0;

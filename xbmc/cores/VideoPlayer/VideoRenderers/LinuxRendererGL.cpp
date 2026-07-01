@@ -3017,6 +3017,35 @@ void CLinuxRendererGL::BuildLibplaceboSourceFrame(CPictureBuffer& buf,
                 static_cast<float>(planes[0].texheight)};
 }
 
+void CLinuxRendererGL::BuildLibplaceboTargetFrame(CYuvPlane (&planes)[YuvImage::MAX_PLANES],
+                                                  pl_tex targetWrapped,
+                                                  pl_frame& target) const
+{
+  target = {};
+  target.num_planes = 1;
+  target.planes[0].texture = targetWrapped;
+  target.planes[0].components = 4;
+  target.planes[0].component_mapping[0] = PL_CHANNEL_R;
+  target.planes[0].component_mapping[1] = PL_CHANNEL_G;
+  target.planes[0].component_mapping[2] = PL_CHANNEL_B;
+  target.planes[0].component_mapping[3] = PL_CHANNEL_A;
+
+  target.repr.sys = PL_COLOR_SYSTEM_RGB;
+  target.repr.levels = PL_COLOR_LEVELS_FULL;
+  target.repr.alpha = PL_ALPHA_INDEPENDENT;
+  target.repr.bits.sample_depth = 16;
+  target.repr.bits.color_depth = 16;
+
+  target.color.primaries =
+      m_passthroughHDR ? PL_COLOR_PRIM_BT_2020 : PL_COLOR_PRIM_BT_709;
+  target.color.transfer =
+      m_passthroughHDR ? PL_COLOR_TRC_PQ : PL_COLOR_TRC_BT_1886;
+
+  target.crop = {0.0f, 0.0f,
+                 static_cast<float>(planes[0].texwidth),
+                 static_cast<float>(planes[0].texheight)};
+}
+
 void CLinuxRendererGL::ProbeLibplaceboRender(CPictureBuffer& buf,
                                              CYuvPlane (&planes)[YuvImage::MAX_PLANES])
 {
@@ -3206,28 +3235,7 @@ void CLinuxRendererGL::ProbeLibplaceboRender(CPictureBuffer& buf,
       if (targetWrapped)
       {
         pl_frame target = {};
-        target.num_planes = 1;
-        target.planes[0].texture = targetWrapped;
-        target.planes[0].components = 4;
-        target.planes[0].component_mapping[0] = PL_CHANNEL_R;
-        target.planes[0].component_mapping[1] = PL_CHANNEL_G;
-        target.planes[0].component_mapping[2] = PL_CHANNEL_B;
-        target.planes[0].component_mapping[3] = PL_CHANNEL_A;
-
-        target.repr.sys = PL_COLOR_SYSTEM_RGB;
-        target.repr.levels = PL_COLOR_LEVELS_FULL;
-        target.repr.alpha = PL_ALPHA_INDEPENDENT;
-        target.repr.bits.sample_depth = 16;
-        target.repr.bits.color_depth = 16;
-
-        target.color.primaries =
-            m_passthroughHDR ? PL_COLOR_PRIM_BT_2020 : PL_COLOR_PRIM_BT_709;
-        target.color.transfer =
-            m_passthroughHDR ? PL_COLOR_TRC_PQ : PL_COLOR_TRC_BT_1886;
-
-       target.crop = {0.0f, 0.0f,
-                       static_cast<float>(planes[0].texwidth),
-                       static_cast<float>(planes[0].texheight)};
+        BuildLibplaceboTargetFrame(planes, targetWrapped, target);
 
         GLint beforeProgram = 0;
         GLint beforeVao = 0;
