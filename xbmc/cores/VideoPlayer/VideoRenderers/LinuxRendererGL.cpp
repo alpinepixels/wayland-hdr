@@ -3265,7 +3265,7 @@ void CLinuxRendererGL::ProbeLibplaceboRender(CPictureBuffer& buf,
         glBindFramebuffer(GL_FRAMEBUFFER, beforeFramebuffer);
         glViewport(beforeViewport[0], beforeViewport[1], beforeViewport[2], beforeViewport[3]);
 
-                if (beforeBlend == GL_TRUE)
+        if (beforeBlend == GL_TRUE)
           glEnable(GL_BLEND);
         else
           glDisable(GL_BLEND);
