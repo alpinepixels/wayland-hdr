@@ -240,15 +240,14 @@ protected:
                                   pl_frame& image) const;
   void BuildLibplaceboTargetFrame(CYuvPlane (&planes)[YuvImage::MAX_PLANES],
                                   pl_tex targetWrapped,
-                                  pl_frame& target) const; 
- void ProbeLibplaceboRender(CPictureBuffer& buf,
+                                  pl_frame& target) const;
+  bool RenderWithLibplacebo(CPictureBuffer& buf,
                              CYuvPlane (&planes)[YuvImage::MAX_PLANES]);
   void RenderLibplaceboTarget();
   GLuint m_plTargetTex = 0;
   GLuint m_plTargetFbo = 0;
   int m_plTargetWidth = 0;
   int m_plTargetHeight = 0;
-  bool m_plRenderedThisFrame = false;
 #endif
 
   // YUV decoder textures
