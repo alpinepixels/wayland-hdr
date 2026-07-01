@@ -1168,7 +1168,7 @@ bool CDVDVideoCodecFFmpeg::GetPictureCommon(VideoPicture* pVideoPicture)
         const AVDOVIRpuDataHeader* doviHdr = av_dovi_get_header(dovi);
         const AVDOVIColorMetadata* doviColor = av_dovi_get_color(dovi);
 
-        CLog::LogF(LOGINFO,
+        CLog::LogF(LOGDEBUG,
                    "DOVI: codec frame rpuType={} rpuFormat={} vdrProfile={} vdrLevel={} "
                    "blBitDepth={} elBitDepth={} vdrBitDepth={} elSpatialResample={} "
                    "disableResidual={} sourceMinPQ={} sourceMaxPQ={} sourceDiagonal={}",

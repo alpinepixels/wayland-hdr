@@ -347,7 +347,7 @@ void CLinuxRendererGL::AddVideoPicture(const VideoPicture &picture, int index)
   const AVDOVIColorMetadata* picColor =
       pictureDovi ? av_dovi_get_color(pictureDovi) : nullptr;
 
-    CLog::LogF(LOGINFO,
+    CLog::LogF(LOGDEBUG,
                "DOVI: AddVideoPicture picture rpuType={} rpuFormat={} disableResidual={} sourceMinPQ={} sourceMaxPQ={} sourceDiagonal={}",
                picHdr ? picHdr->rpu_type : -1,
                picHdr ? picHdr->rpu_format : -1,
@@ -366,7 +366,7 @@ void CLinuxRendererGL::AddVideoPicture(const VideoPicture &picture, int index)
   const AVDOVIColorMetadata* bufColor =
       bufferDovi ? av_dovi_get_color(bufferDovi) : nullptr;
 
-    CLog::LogF(LOGINFO,
+    CLog::LogF(LOGDEBUG,
                "DOVI: AddVideoPicture buffer rpuType={} rpuFormat={} disableResidual={} sourceMinPQ={} sourceMaxPQ={} sourceDiagonal={}",
                bufHdr ? bufHdr->rpu_type : -1,
                bufHdr ? bufHdr->rpu_format : -1,
@@ -3065,7 +3065,7 @@ void CLinuxRendererGL::BuildLibplaceboSourceFrame(CPictureBuffer& buf,
     const auto* header = av_dovi_get_header(dovi);
     const auto* color  = av_dovi_get_color(dovi);
 
-        CLog::LogF(LOGINFO,
+        CLog::LogF(LOGDEBUG,
                "LIBPLACEBO: DoVi frame rpuType={} rpuFormat={} vdrProfile={} vdrLevel={} "
                "blFullRange={} blBitDepth={} elBitDepth={} vdrBitDepth={} "
                "spatialResample={} elSpatialResample={} disableResidual={} "
@@ -3091,11 +3091,11 @@ void CLinuxRendererGL::BuildLibplaceboSourceFrame(CPictureBuffer& buf,
       pl_map_avdovi_metadata(&image.color, &image.repr,
                        &buf.plDoviMetadata, dovi);
 
-      CLog::LogF(LOGINFO, "LIBPLACEBO: Dolby Vision reshape enabled");
+      CLog::LogF(LOGDEBUG, "LIBPLACEBO: Dolby Vision reshape enabled");
     }
     else
     {
-      CLog::LogF(LOGINFO,
+      CLog::LogF(LOGDEBUG,
                  "LIBPLACEBO: Dolby Vision metadata present, reshape skipped");
     }
   }
