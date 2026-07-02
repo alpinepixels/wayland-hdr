@@ -2916,13 +2916,6 @@ DEBUG_INFO_VIDEO CLinuxRendererGL::GetDebugInfo(int idx)
 
   const auto& picture = m_buffers[idx];
 
-  if (picture.plDoviMetadata.comp[0].num_pivots ||
-      picture.plDoviMetadata.comp[1].num_pivots ||
-      picture.plDoviMetadata.comp[2].num_pivots)
-  {
-    info.dovi = "DV: libplacebo reshape metadata present";
-  }
-
   return info;
 }
 
@@ -3017,8 +3010,23 @@ void CLinuxRendererGL::CheckVideoParameters(int index)
 #ifdef HAVE_LIBPLACEBO
 CLinuxRendererGL::LibplaceboRenderMode CLinuxRendererGL::GetLibplaceboRenderMode() const
 {
-  // Temporary hard-coded mode until the GUI setting is wired in.
-  return LibplaceboRenderMode::Auto;
+  const int method =
+      CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(
+          CSettings::SETTING_VIDEOPLAYER_RENDERMETHOD);
+
+  switch (method)
+  {
+    case RENDER_METHOD_LIBPLACEBO:
+      return LibplaceboRenderMode::ForceLibplacebo;
+
+    case RENDER_METHOD_GLSL:
+    case RENDER_METHOD_SOFTWARE:
+      return LibplaceboRenderMode::ForceLegacy;
+
+    case RENDER_METHOD_AUTO:
+    default:
+      return LibplaceboRenderMode::Auto;
+  }
 }
 
 bool CLinuxRendererGL::ShouldRenderWithLibplacebo(const CPictureBuffer& buf) const

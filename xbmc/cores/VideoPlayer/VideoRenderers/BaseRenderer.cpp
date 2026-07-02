@@ -541,6 +541,13 @@ void CBaseRenderer::SettingOptionsRenderMethodsFiller(
   list.emplace_back(CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(13416),
                     RENDER_METHOD_AUTO);
 
+#ifdef HAVE_LIBPLACEBO
+  list.emplace_back(CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(39213),
+                    RENDER_METHOD_LIBPLACEBO);
+  list.emplace_back(CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(39214),
+                    RENDER_METHOD_GLSL);
+#endif
+
 #ifdef HAS_DX
   list.push_back(IntegerSettingOption(
       CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(16319), RENDER_METHOD_DXVA));
