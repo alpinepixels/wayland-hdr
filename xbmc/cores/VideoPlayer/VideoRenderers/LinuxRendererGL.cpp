@@ -599,8 +599,69 @@ void CLinuxRendererGL::RenderUpdate(int index, int index2, bool clear, unsigned 
   if (m_pVideoFilterShader)
     m_pVideoFilterShader->SetAlpha(alpha/255);
 
-  if (!Render(flags, m_iYUVRenderBuffer) && clear)
+  const bool renderWithLibplacebo = ShouldRenderWithLibplacebo(m_buffers[m_iYUVRenderBuffer]);
+  const bool rendered = Render(flags, m_iYUVRenderBuffer);
+  if (!rendered && clear)
     ClearBackBuffer();
+
+  const auto* winSystem = CServiceBroker::GetWinSystem();
+  if (rendered && !renderWithLibplacebo && alpha == 255 && winSystem && winSystem->IsHdrComposite())
+  {
+    GLint oldScissorBox[4] = {};
+    GLfloat oldClearColor[4] = {};
+    const GLboolean oldScissor = glIsEnabled(GL_SCISSOR_TEST);
+
+    glGetIntegerv(GL_SCISSOR_BOX, oldScissorBox);
+    glGetFloatv(GL_COLOR_CLEAR_VALUE, oldClearColor);
+
+    glEnable(GL_SCISSOR_TEST);
+    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+
+    const int screenW = CServiceBroker::GetWinSystem()->GetGfxContext().GetWidth();
+    const int screenH = CServiceBroker::GetWinSystem()->GetGfxContext().GetHeight();
+
+    const int videoLeft = static_cast<int>(std::min({m_rotatedDestCoords[0].x, m_rotatedDestCoords[1].x,
+                                                     m_rotatedDestCoords[2].x, m_rotatedDestCoords[3].x}));
+    const int videoRight = static_cast<int>(std::max({m_rotatedDestCoords[0].x, m_rotatedDestCoords[1].x,
+                                                      m_rotatedDestCoords[2].x, m_rotatedDestCoords[3].x}));
+    const int videoTop = static_cast<int>(std::min({m_rotatedDestCoords[0].y, m_rotatedDestCoords[1].y,
+                                                    m_rotatedDestCoords[2].y, m_rotatedDestCoords[3].y}));
+    const int videoBottom = static_cast<int>(std::max({m_rotatedDestCoords[0].y, m_rotatedDestCoords[1].y,
+                                                       m_rotatedDestCoords[2].y, m_rotatedDestCoords[3].y}));
+
+    if (videoTop > 0)
+    {
+      glScissor(0, screenH - videoTop, screenW, videoTop);
+      glClear(GL_COLOR_BUFFER_BIT);
+    }
+
+    if (videoBottom < screenH)
+    {
+      glScissor(0, 0, screenW, screenH - videoBottom);
+      glClear(GL_COLOR_BUFFER_BIT);
+    }
+
+    if (videoLeft > 0)
+    {
+      glScissor(0, 0, videoLeft, screenH);
+      glClear(GL_COLOR_BUFFER_BIT);
+    }
+
+    if (videoRight < screenW)
+    {
+      glScissor(videoRight, 0, screenW - videoRight, screenH);
+      glClear(GL_COLOR_BUFFER_BIT);
+    }
+
+    glClearColor(oldClearColor[0], oldClearColor[1], oldClearColor[2], oldClearColor[3]);
+
+    if (oldScissor)
+      glEnable(GL_SCISSOR_TEST);
+    else
+      glDisable(GL_SCISSOR_TEST);
+
+    glScissor(oldScissorBox[0], oldScissorBox[1], oldScissorBox[2], oldScissorBox[3]);
+  }
 
   if (index2 >= 0)
   {

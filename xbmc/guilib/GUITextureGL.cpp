@@ -89,12 +89,18 @@ void CGUITextureGL::Begin(KODI::UTILS::COLOR::Color color)
 
   if (hasAlpha)
   {
-    // See CGUIFontTTFGL::FirstBegin for rationale. SDR uses accumulator
-    // coverage alpha; HDR FBO composite uses a compensated squared-alpha
-    // blend because the FBO is color-transformed to PQ before composite,
-    // and alpha blending in non-linear space is mathematically wrong.
-    glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA,
-                        GL_ONE_MINUS_DST_ALPHA, GL_ONE);
+    // Match CGUIFontTTFGL::FirstBegin. When rendering the GUI into the HDR
+    // composite FBO, use the compensated alpha path so the final PQ compositor
+    // does not apply full SDR coverage a second time. SDR keeps the existing
+    // accumulator alpha behaviour.
+    const auto* winSystem = CServiceBroker::GetWinSystem();
+    if (winSystem && winSystem->IsHdrComposite())
+      glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA,
+                          GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    else
+      glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA,
+                          GL_ONE_MINUS_DST_ALPHA, GL_ONE);
+
     glEnable(GL_BLEND);
   }
   else
