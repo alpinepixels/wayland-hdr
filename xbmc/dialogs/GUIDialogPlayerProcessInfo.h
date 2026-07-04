@@ -17,4 +17,8 @@ public:
   ~CGUIDialogPlayerProcessInfo(void) override;
 
   bool OnAction(const CAction &action) override;
+
+protected:
+  void OnInitWindow() override;
+  void DoProcess(unsigned int currentTime, CDirtyRegionList& dirtyregions) override;
 };

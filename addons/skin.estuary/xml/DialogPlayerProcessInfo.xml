@@ -5,6 +5,7 @@
 	<animation effect="fade" start="0" end="100" time="300">WindowOpen</animation>
 	<animation effect="fade" start="100" end="0" time="200">WindowClose</animation>
 	<onunload>ClearProperty(PlayerInfoDialogFocus,Home)</onunload>
+	<onload>SetFocus(5552)</onload>
 	<controls>
 		<control type="group">
 			<bottom>0</bottom>

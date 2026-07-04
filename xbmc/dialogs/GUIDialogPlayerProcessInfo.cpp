@@ -19,6 +19,19 @@ CGUIDialogPlayerProcessInfo::CGUIDialogPlayerProcessInfo(void)
 
 CGUIDialogPlayerProcessInfo::~CGUIDialogPlayerProcessInfo(void) = default;
 
+void CGUIDialogPlayerProcessInfo::OnInitWindow()
+{
+  CGUIDialog::OnInitWindow();
+  SetInvalid();
+}
+
+void CGUIDialogPlayerProcessInfo::DoProcess(unsigned int currentTime,
+                                            CDirtyRegionList& dirtyregions)
+{
+  SetInvalid();
+  CGUIDialog::DoProcess(currentTime, dirtyregions);
+}
+
 bool CGUIDialogPlayerProcessInfo::OnAction(const CAction &action)
 {
   if (action.GetID() == ACTION_PLAYER_PROCESS_INFO)
