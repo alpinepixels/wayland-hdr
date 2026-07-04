@@ -371,6 +371,7 @@ public:
   EINTERLACEMETHOD GetDeinterlacingMethodDefault() const override;
   bool Supports(ESCALINGMETHOD method) const override;
   bool Supports(ERENDERFEATURE feature) const override;
+  int GetActiveRenderMethod() const override;
 
   unsigned int RenderCaptureAlloc() override;
   void RenderCapture(unsigned int captureId, unsigned int width, unsigned int height, int flags) override;

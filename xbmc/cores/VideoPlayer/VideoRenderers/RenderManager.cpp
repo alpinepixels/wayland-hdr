@@ -192,9 +192,16 @@ bool CRenderManager::Configure()
     CreateRenderer();
     if (!m_pRenderer)
       return false;
+
+    m_pRenderer->SetRenderMethodChangedCallback(
+        [this](int method)
+        {
+          SetActiveRenderMethod(method);
+        });
   }
 
   m_pRenderer->SetVideoSettings(m_playerPort->GetVideoSettings());
+
   bool result = m_pRenderer->Configure(*m_pConfigPicture, m_fps, m_orientation);
   if (result)
   {
@@ -530,6 +537,8 @@ void CRenderManager::DeleteRenderer()
   if (m_pRenderer)
   {
     CLog::Log(LOGDEBUG, "{} - deleting renderer", __FUNCTION__);
+
+    m_activeRenderMethod = RENDER_METHOD_AUTO;
 
     delete m_pRenderer;
     m_pRenderer = NULL;
@@ -1100,6 +1109,17 @@ bool CRenderManager::Supports(ESCALINGMETHOD method) const
     return m_pRenderer->Supports(method);
   else
     return false;
+}
+
+int CRenderManager::GetActiveRenderMethod() const
+{
+  return m_activeRenderMethod;
+}
+
+void CRenderManager::SetActiveRenderMethod(int method)
+{
+  if (m_activeRenderMethod != method)
+    m_activeRenderMethod = method;
 }
 
 int CRenderManager::WaitForBuffer(volatile std::atomic_bool& bStop,

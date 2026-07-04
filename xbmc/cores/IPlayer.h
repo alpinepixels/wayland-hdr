@@ -262,6 +262,7 @@ public:
   }
   virtual bool Supports(ESCALINGMETHOD method) const { return false; }
   virtual bool Supports(ERENDERFEATURE feature) const { return false; }
+  virtual int GetActiveRenderMethod() const { return 0; } // RENDER_METHOD_AUTO
 
   virtual unsigned int RenderCaptureAlloc() { return 0; }
   virtual void RenderCaptureRelease(unsigned int captureId) {}

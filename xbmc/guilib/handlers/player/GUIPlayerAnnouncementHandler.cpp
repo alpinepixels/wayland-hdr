@@ -14,6 +14,7 @@
 #include "guilib/GUIComponent.h"
 #include "guilib/GUIWindowManager.h"
 #include "interfaces/AnnouncementManager.h"
+#include "messaging/ApplicationMessenger.h"
 #include "resources/LocalizeStrings.h"
 #include "resources/ResourcesComponent.h"
 #include "settings/AdvancedSettings.h"
@@ -57,15 +58,19 @@ void CGUIPlayerAnnouncementHandler::Announce(ANNOUNCEMENT::AnnouncementFlag flag
         CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(data.asBoolean() ? 25013
                                                                                           : 25012));
   }
+
   else if (message == "OnProcessInfo")
   {
     if (CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow() !=
         WINDOW_DIALOG_PLAYER_PROCESS_INFO)
     {
-      CServiceBroker::GetGUI()->GetWindowManager().ActivateWindow(
-          WINDOW_DIALOG_PLAYER_PROCESS_INFO);
+      CServiceBroker::GetAppMessenger()->PostMsg(TMSG_GUI_ACTIVATE_WINDOW,
+                                                 WINDOW_DIALOG_PLAYER_PROCESS_INFO,
+                                                 0,
+                                                 nullptr);
     }
   }
+
   else if (message == "OnPlaybackFailed")
   {
     CGUIDialogKaiToast::QueueNotification(

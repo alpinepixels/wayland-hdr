@@ -65,8 +65,11 @@ public:
   bool HasVisibleOverlay() const;
   bool Supports(EINTERLACEMETHOD method) const;
   EINTERLACEMETHOD GetDeinterlacingMethodDefault() const;
+
   bool Supports(ESCALINGMETHOD method) const;
   bool Supports(ERENDERFEATURE feature) const;
+  int GetActiveRenderMethod() const;
+
   unsigned int RenderCaptureAlloc();
   void RenderCapture(unsigned int captureId, unsigned int width, unsigned int height, int flags = 0);
   void RenderCaptureRelease(unsigned int captureId);

@@ -599,13 +599,12 @@ void CLinuxRendererGL::RenderUpdate(int index, int index2, bool clear, unsigned 
   if (m_pVideoFilterShader)
     m_pVideoFilterShader->SetAlpha(alpha/255);
 
-  const bool renderWithLibplacebo = ShouldRenderWithLibplacebo(m_buffers[m_iYUVRenderBuffer]);
   const bool rendered = Render(flags, m_iYUVRenderBuffer);
   if (!rendered && clear)
     ClearBackBuffer();
 
   const auto* winSystem = CServiceBroker::GetWinSystem();
-  if (rendered && !renderWithLibplacebo && alpha == 255 && winSystem && winSystem->IsHdrComposite())
+  if (rendered && alpha == 255 && winSystem && winSystem->IsHdrComposite())
   {
     GLint oldScissorBox[4] = {};
     GLfloat oldClearColor[4] = {};
@@ -1274,11 +1273,13 @@ void CLinuxRendererGL::RenderSinglePass(int index, int field)
   if (ShouldRenderWithLibplacebo(buf) && RenderWithLibplacebo(buf, planes) && m_plTargetTex)
   {
     RenderLibplaceboTarget();
+    ReportRenderMethodChanged(RENDER_METHOD_LIBPLACEBO);
     return;
   }
 #endif
 
   RenderSinglePassLegacy(index, field);
+  ReportRenderMethodChanged(RENDER_METHOD_GLSL);
 }
 
 void CLinuxRendererGL::RenderSinglePassLegacy(int index, int field)
@@ -1837,7 +1838,6 @@ void CLinuxRendererGL::RenderLibplaceboTarget()
   glGenBuffers(1, &indexVBO);
   glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, indexVBO);
   glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(idx), idx, GL_STATIC_DRAW);
-
   glDrawElements(GL_TRIANGLE_STRIP, 4, GL_UNSIGNED_BYTE, nullptr);
 
   glDisableVertexAttribArray(loc);
@@ -2160,12 +2160,7 @@ bool CLinuxRendererGL::CreatePlanarYUVTexture(int index)
   // avoiding a parallel per-pix_fmt switch. Works for any planar YUV pix_fmt
   // (4:2:0 / 4:2:2 / 4:4:4 at any supported bit depth).
   const AVPixFmtDescriptor* desc = av_pix_fmt_desc_get(m_format);
-  CLog::Log(LOGINFO,
-          "RendererGL: PixelFormat={} depth={} chroma={}x{}",
-          av_get_pix_fmt_name(static_cast<AVPixelFormat>(m_format)),
-          desc ? desc->comp[0].depth : -1,
-          desc ? desc->log2_chroma_w : -1,
-          desc ? desc->log2_chroma_h : -1);
+
   im.cshift_x = desc ? desc->log2_chroma_w : 1;
   im.cshift_y = desc ? desc->log2_chroma_h : 1;
   buf.m_srcTextureBits = desc ? desc->comp[0].depth : 8;

@@ -982,6 +982,15 @@ bool CApplicationPlayer::Supports(ESCALINGMETHOD method) const
     return false;
 }
 
+int CApplicationPlayer::GetActiveRenderMethod() const
+{
+  const std::shared_ptr<const IPlayer> player = GetInternal();
+  if (player)
+    return player->GetActiveRenderMethod();
+  else
+    return RENDER_METHOD_AUTO;
+}
+
 bool CApplicationPlayer::Supports(ERENDERFEATURE feature) const
 {
   const std::shared_ptr<const IPlayer> player = GetInternal();

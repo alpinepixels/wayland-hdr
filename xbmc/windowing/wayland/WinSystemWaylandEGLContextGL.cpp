@@ -279,22 +279,26 @@ bool CWinSystemWaylandEGLContextGL::BeginGuiComposite(bool guiWillRender)
 }
 
   if (!guiWillRender)
-  return true;
+    return true;
 
   if (!m_guiFbo.BeginRender())
-{
-  CLog::Log(LOGINFO, "WAYLAND EGL GL: GUI FBO BeginRender FAILED");
-  return false;
-}
+  {
+    CLog::Log(LOGINFO, "WAYLAND EGL GL: GUI FBO BeginRender FAILED");
+    return false;
+  }
+
+  glViewport(0, 0, static_cast<GLsizei>(m_guiFboWidth), static_cast<GLsizei>(m_guiFboHeight));
+  glScissor(0, 0, static_cast<GLsizei>(m_guiFboWidth), static_cast<GLsizei>(m_guiFboHeight));
+  glDisable(GL_SCISSOR_TEST);
 
   if (!m_guiFboClean)
   {
-  glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
-  glClear(GL_COLOR_BUFFER_BIT);
-  m_guiFboClean = true;
- }
+    glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    m_guiFboClean = true;
+  }
 
-return true;
+  return true;
 }
 
 void CWinSystemWaylandEGLContextGL::EndGuiComposite()
@@ -312,7 +316,7 @@ void CWinSystemWaylandEGLContextGL::EndGuiComposite()
 void CWinSystemWaylandEGLContextGL::CompositeGui()
 {
   if (!m_guiFbo.IsValid() || !m_compositeShader)
-     return;
+    return;
 
   if (m_guiWillRender)
   {
@@ -327,6 +331,17 @@ void CWinSystemWaylandEGLContextGL::CompositeGui()
   {
     return;
   }
+
+  GLint previousViewport[4] = {};
+  glGetIntegerv(GL_VIEWPORT, previousViewport);
+
+  GLint previousScissorBox[4] = {};
+  glGetIntegerv(GL_SCISSOR_BOX, previousScissorBox);
+  const GLboolean previousScissorEnabled = glIsEnabled(GL_SCISSOR_TEST);
+
+  glViewport(0, 0, static_cast<GLsizei>(m_guiFboWidth), static_cast<GLsizei>(m_guiFboHeight));
+  glScissor(0, 0, static_cast<GLsizei>(m_guiFboWidth), static_cast<GLsizei>(m_guiFboHeight));
+  glDisable(GL_SCISSOR_TEST);
 
   glActiveTexture(GL_TEXTURE0);
   glBindTexture(GL_TEXTURE_2D, m_guiFbo.Texture());
@@ -400,5 +415,23 @@ m_compositeShader->Disable();
 
 glDisable(GL_BLEND);
 glBindTexture(GL_TEXTURE_2D, 0);
+
+if (previousScissorEnabled == GL_TRUE)
+{
+  glEnable(GL_SCISSOR_TEST);
+  glScissor(previousScissorBox[0],
+            previousScissorBox[1],
+            previousScissorBox[2],
+            previousScissorBox[3]);
+}
+else
+{
+  glDisable(GL_SCISSOR_TEST);
+}
+
+glViewport(previousViewport[0],
+           previousViewport[1],
+           previousViewport[2],
+           previousViewport[3]);
 }
 

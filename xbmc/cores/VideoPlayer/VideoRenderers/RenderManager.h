@@ -93,6 +93,7 @@ public:
   // Functions called from GUI
   bool Supports(ERENDERFEATURE feature) const;
   bool Supports(ESCALINGMETHOD method) const;
+  int GetActiveRenderMethod() const;
 
   int GetSkippedFrames()  { return m_QueueSkip; }
 
@@ -150,11 +151,13 @@ protected:
   void CreateRenderer();
   void DeleteRenderer();
   void ManageCaptures();
+  void SetActiveRenderMethod(int method);
 
   void UpdateLatencyTweak();
   void CheckEnableClockSync();
 
   CBaseRenderer *m_pRenderer = nullptr;
+  std::atomic_int m_activeRenderMethod = RENDER_METHOD_AUTO;
   OVERLAY::CRenderer m_overlays;
   CDebugRenderer m_debugRenderer;
   mutable CCriticalSection m_statelock;

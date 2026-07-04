@@ -5689,6 +5689,12 @@ bool CVideoPlayer::Supports(ESCALINGMETHOD method) const
   return m_renderManager.Supports(method);
 }
 
+
+int CVideoPlayer::GetActiveRenderMethod() const
+{
+  return m_renderManager.GetActiveRenderMethod();
+}
+
 bool CVideoPlayer::Supports(ERENDERFEATURE feature) const
 {
 #ifndef HAVE_LIBPOSTPROC

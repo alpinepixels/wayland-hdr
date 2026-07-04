@@ -42,7 +42,7 @@ public:
   // Implementation of CWinSystemBase via CWinSystemWaylandEGLContext
   CRenderSystemBase *GetRenderSystem() override { return this; }
   bool InitWindowSystem() override;
-   bool SetGuiCompositing(int colorTransfer) override;
+  bool SetGuiCompositing(int colorTransfer) override;
   bool BeginGuiComposite(bool guiWillRender) override;
   void EndGuiComposite() override;
   void CompositeGui() override;

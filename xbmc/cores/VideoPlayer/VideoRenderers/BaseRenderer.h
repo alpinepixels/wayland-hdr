@@ -15,6 +15,7 @@
 #include "cores/IPlayer.h"
 #include "cores/VideoPlayer/Buffers/VideoBuffer.h"
 #include "utils/Geometry.h"
+#include <functional>
 
 #include <utility>
 #include <vector>
@@ -75,9 +76,13 @@ public:
   virtual bool SupportsMultiPassRendering() = 0;
   virtual bool Supports(ERENDERFEATURE feature) const { return false; }
   virtual bool Supports(ESCALINGMETHOD method) const = 0;
+  using RenderMethodChangedCallback = std::function<void(int)>;
 
+  void SetRenderMethodChangedCallback(RenderMethodChangedCallback callback)
+  {
+    m_renderMethodChangedCallback = std::move(callback);
+  }
   virtual bool WantsDoublePass() { return false; }
-
   void SetFps(float fps) { m_fps = fps; }
   void SetViewMode(int viewMode);
 
@@ -143,6 +148,14 @@ protected:
   // rendering flags
   unsigned m_iFlags = 0;
   AVPixelFormat m_format = AV_PIX_FMT_NONE;
+
+  void ReportRenderMethodChanged(int method)
+  {
+    if (m_renderMethodChangedCallback)
+      m_renderMethodChangedCallback(method);
+  }
+
+  RenderMethodChangedCallback m_renderMethodChangedCallback;
 
   CVideoSettings m_videoSettings;
 
