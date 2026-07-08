@@ -20,6 +20,7 @@
 #include "utils/Geometry.h"
 #include <libavutil/dovi_meta.h>
 #include <libplacebo/colorspace.h>
+#include <libplacebo/renderer.h>
 
 extern "C" {
 #include <libavutil/mastering_display_metadata.h>
@@ -55,12 +56,6 @@ enum RenderQuality
 #define FIELD_FULL 0
 #define FIELD_TOP 1
 #define FIELD_BOT 2
-
-#ifdef HAVE_LIBPLACEBO
-struct pl_frame;
-struct pl_tex_t;
-using pl_tex = const pl_tex_t*;
-#endif
 
 class CLinuxRendererGL : public CBaseRenderer
 {
@@ -233,6 +228,9 @@ protected:
   };
 
   LibplaceboRenderMode GetLibplaceboRenderMode() const;
+  virtual bool UseLibplaceboVUChroma() const { return false; }
+  virtual int GetLibplaceboSourcePlanes() const { return 3; }
+  virtual int GetLibplaceboBitShift(const CPictureBuffer& buf) const { return 0; }
   bool ShouldRenderWithLibplacebo(const CPictureBuffer& buf) const;
   void BuildLibplaceboSourceFrame(CPictureBuffer& buf,
                                   CYuvPlane (&planes)[YuvImage::MAX_PLANES],
@@ -244,6 +242,7 @@ protected:
   bool RenderWithLibplacebo(CPictureBuffer& buf,
                              CYuvPlane (&planes)[YuvImage::MAX_PLANES]);
   void RenderLibplaceboTarget();
+
   GLuint m_plTargetTex = 0;
   GLuint m_plTargetFbo = 0;
   int m_plTargetWidth = 0;

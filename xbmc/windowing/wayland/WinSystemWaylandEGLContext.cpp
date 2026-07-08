@@ -16,6 +16,11 @@
 #include "windowing/GraphicContext.h"
 
 #include <EGL/eglext.h>
+
+extern "C" {
+#include <libavutil/pixfmt.h>
+}
+
 #ifdef HAVE_LIBPLACEBO
 #include <libplacebo/opengl.h>
 #include <libplacebo/log.h>
@@ -134,9 +139,11 @@ bool CWinSystemWaylandEGLContext::HasContext()
 bool CWinSystemWaylandEGLContext::SetVideoOutput(const VideoPicture* videoPicture)
 {
   const int bitDepth = videoPicture ? videoPicture->colorBits : 8;
-  const bool hdr = bitDepth > 8;
+  const int transfer = videoPicture ? videoPicture->color_transfer : AVCOL_TRC_UNSPECIFIED;
+  const bool hdr = transfer == AVCOL_TRC_SMPTE2084 || transfer == AVCOL_TRC_ARIB_STD_B67;
 
-  CLog::Log(LOGINFO, "WAYLAND EGL: SetVideoOutput called, bitDepth={}", bitDepth);
+  CLog::Log(LOGINFO, "WAYLAND EGL: SetVideoOutput called, bitDepth={}, transfer={}, hdr={}",
+            bitDepth, transfer, hdr ? "true" : "false");
 
   const bool ok =
       hdr ? m_eglContext.ChooseConfig(EGL_OPENGL_BIT, 0, true, 8)

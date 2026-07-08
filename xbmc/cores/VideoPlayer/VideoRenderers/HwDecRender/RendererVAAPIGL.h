@@ -40,6 +40,15 @@ public:
   bool Supports(ESCALINGMETHOD method) const override;
 
 protected:
+#ifdef HAVE_LIBPLACEBO
+  bool UseLibplaceboVUChroma() const override { return false; }
+  int GetLibplaceboSourcePlanes() const override { return 2; }
+  int GetLibplaceboBitShift(const CPictureBuffer& buf) const override
+  {
+    return buf.m_srcBits > 8 ? 6 : 0;
+  }
+#endif
+
   bool LoadShadersHook() override;
   bool RenderHook(int idx) override;
   void AfterRenderHook(int idx) override;

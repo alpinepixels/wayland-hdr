@@ -1852,8 +1852,7 @@ void CLinuxRendererGL::RenderLibplaceboTarget()
   m_pVideoFilterShader->Disable();
 
   glBindTexture(GL_TEXTURE_2D, 0);
-
-  }
+}
 #endif
 
 void CLinuxRendererGL::RenderProgressiveWeave(int index, int field)
@@ -3109,26 +3108,58 @@ void CLinuxRendererGL::BuildLibplaceboSourceFrame(CPictureBuffer& buf,
                                                   pl_frame& image) const
 {
   image = {};
-  image.num_planes = 2;
+  image.num_planes = GetLibplaceboSourcePlanes();
 
   image.planes[0].texture = wrapped[0];
   image.planes[0].components = 1;
   image.planes[0].component_mapping[0] = PL_CHANNEL_Y;
 
   image.planes[1].texture = wrapped[1];
-  image.planes[1].components = 2;
-  image.planes[1].component_mapping[0] = PL_CHANNEL_CB;
-  image.planes[1].component_mapping[1] = PL_CHANNEL_CR;
+
+  if (image.num_planes == 2)
+  {
+    image.planes[1].components = 2;
+
+    if (UseLibplaceboVUChroma())
+    {
+      image.planes[1].component_mapping[0] = PL_CHANNEL_CR;
+      image.planes[1].component_mapping[1] = PL_CHANNEL_CB;
+    }
+    else
+    {
+      image.planes[1].component_mapping[0] = PL_CHANNEL_CB;
+      image.planes[1].component_mapping[1] = PL_CHANNEL_CR;
+    }
+  }
+  else
+  {
+    image.planes[1].components = 1;
+    image.planes[1].component_mapping[0] = PL_CHANNEL_CB;
+
+    image.planes[2].texture = wrapped[2];
+    image.planes[2].components = 1;
+    image.planes[2].component_mapping[0] = PL_CHANNEL_CR;
+  }
 
   image.repr.sys = KODI::VIDEO::LIBPLACEBO::AvToPlColorSystem(buf.m_srcColSpace);
   image.repr.levels = buf.m_srcFullRange ? PL_COLOR_LEVELS_FULL : PL_COLOR_LEVELS_LIMITED;
   image.repr.alpha = PL_ALPHA_NONE;
   image.repr.bits.sample_depth = (buf.m_srcBits > 8) ? 16 : 8;
   image.repr.bits.color_depth = buf.m_srcBits;
-  image.repr.bits.bit_shift = (buf.m_srcBits > 8) ? 6 : 0;
+  image.repr.bits.bit_shift = GetLibplaceboBitShift(buf);
 
   image.color.primaries = KODI::VIDEO::LIBPLACEBO::AvToPlPrimaries(buf.m_srcPrimaries);
   image.color.transfer = KODI::VIDEO::LIBPLACEBO::AvToPlTransfer(buf.m_srcColTransfer);
+
+  if (buf.m_srcColSpace == AVCOL_SPC_UNSPECIFIED)
+    image.repr.sys = PL_COLOR_SYSTEM_BT_709;
+
+  if (buf.m_srcPrimaries == AVCOL_PRI_UNSPECIFIED)
+    image.color.primaries = PL_COLOR_PRIM_BT_709;
+
+  if (buf.m_srcColTransfer == AVCOL_TRC_UNSPECIFIED)
+    image.color.transfer = PL_COLOR_TRC_BT_1886;
+
   image.color.hdr.max_pq_y = buf.doviMaxPqY;
 
 #ifdef PL_HAVE_LAV_DOLBY_VISION
@@ -3236,31 +3267,18 @@ bool CLinuxRendererGL::RenderWithLibplacebo(CPictureBuffer& buf,
   static bool loggedFrameProbe = false;
   static bool loggedMissingPlane = false;
 
-  static bool loggedGlInfo = false;
-  if (!loggedGlInfo)
-  {
-    CLog::Log(LOGINFO, "LIBPLACEBO: GL_VENDOR={}",
-              reinterpret_cast<const char*>(glGetString(GL_VENDOR)));
-    CLog::Log(LOGINFO, "LIBPLACEBO: GL_RENDERER={}",
-              reinterpret_cast<const char*>(glGetString(GL_RENDERER)));
-    CLog::Log(LOGINFO, "LIBPLACEBO: GL_VERSION={}",
-              reinterpret_cast<const char*>(glGetString(GL_VERSION)));
-    CLog::Log(LOGINFO, "LIBPLACEBO: GLSL_VERSION={}",
-              reinterpret_cast<const char*>(glGetString(GL_SHADING_LANGUAGE_VERSION)));
-    loggedGlInfo = true;
-  }
-
   pl_tex wrapped[3] = {};
   bool rendered = false;
+  const int sourcePlanes = GetLibplaceboSourcePlanes();
 
-  for (int p = 0; p < 2; ++p)
+  for (int p = 0; p < sourcePlanes; ++p)
   {
     const CYuvPlane& plane = planes[p];
     if (!plane.id || !plane.texwidth || !plane.texheight)
     {
       if (!loggedMissingPlane)
       {
-        CLog::Log(LOGINFO, "LIBPLACEBO: missing plane {} id={} texwidth={} texheight={}", p,
+        CLog::Log(LOGERROR, "LIBPLACEBO: missing plane {} id={} texwidth={} texheight={}", p,
                   plane.id, plane.texwidth, plane.texheight);
         loggedMissingPlane = true;
       }
@@ -3268,8 +3286,10 @@ bool CLinuxRendererGL::RenderWithLibplacebo(CPictureBuffer& buf,
     }
 
     const bool highBitDepth = buf.m_srcBits > 8;
+    const bool interleavedChroma = sourcePlanes == 2 && p == 1;
     const GLint iformat =
-        (p == 1) ? (highBitDepth ? GL_RG16 : GL_RG8) : (highBitDepth ? GL_R16 : GL_R8);
+        interleavedChroma ? (highBitDepth ? GL_RG16 : GL_RG8) :
+                            (highBitDepth ? GL_R16 : GL_R8);
 
     pl_opengl_wrap_params params = {};
     params.texture = plane.id;
@@ -3282,13 +3302,20 @@ bool CLinuxRendererGL::RenderWithLibplacebo(CPictureBuffer& buf,
 
     wrapped[p] = pl_opengl_wrap(gpu, &params);
 
-    if (!loggedFrameProbe)
+    if (!wrapped[p])
     {
-      CLog::Log(LOGINFO, "LIBPLACEBO: plane {} wrap {}", p, wrapped[p] ? "SUCCESS" : "FAILED");
+      while (glGetError() != GL_NO_ERROR)
+      {
+      }
+
+      wrapped[p] = pl_opengl_wrap(gpu, &params);
     }
   }
 
-  if (wrapped[0] && wrapped[1])
+  const bool haveSourcePlanes =
+      sourcePlanes == 2 ? wrapped[0] && wrapped[1] : wrapped[0] && wrapped[1] && wrapped[2];
+
+  if (haveSourcePlanes)
   {
     pl_frame image = {};
     BuildLibplaceboSourceFrame(buf, planes, wrapped, image);
@@ -3296,23 +3323,6 @@ bool CLinuxRendererGL::RenderWithLibplacebo(CPictureBuffer& buf,
     image.crop = {0.0f, 0.0f, static_cast<float>(planes[0].texwidth),
                   static_cast<float>(planes[0].texheight)};
 
-    if (!loggedFrameProbe)
-    {
-      CLog::Log(LOGINFO,
-                "LIBPLACEBO: pl_frame probe "
-                "planes={} avColSpace={} avRangeFull={} avPrim={} avTransfer={} "
-                "plSys={} plLevels={} plPrim={} plTransfer={} "
-                "colorBits={} textureBits={} sampleDepth={} colorDepth={} bitShift={} maxPQY={} "
-                "plReprSys={} hasPlDovi={} plColorPrim={} plColorTransfer={}",
-                image.num_planes, static_cast<int>(buf.m_srcColSpace), buf.m_srcFullRange,
-                static_cast<int>(buf.m_srcPrimaries), static_cast<int>(buf.m_srcColTransfer),
-                static_cast<int>(image.repr.sys), static_cast<int>(image.repr.levels),
-                static_cast<int>(image.color.primaries), static_cast<int>(image.color.transfer),
-                buf.m_srcBits, buf.m_srcTextureBits, image.repr.bits.sample_depth,
-                image.repr.bits.color_depth, image.repr.bits.bit_shift, image.color.hdr.max_pq_y,
-                static_cast<int>(image.repr.sys), image.repr.dovi != nullptr,
-                static_cast<int>(image.color.primaries), static_cast<int>(image.color.transfer));
-    }
     GLint oldFbo = 0;
     GLint oldTexture = 0;
     GLint oldActiveTexture = 0;
@@ -3411,26 +3421,10 @@ bool CLinuxRendererGL::RenderWithLibplacebo(CPictureBuffer& buf,
         pl_render_params params = pl_render_default_params;
         params.skip_target_clearing = true;
 
-        if (!loggedFrameProbe)
-        {
-          CLog::Log(
-              LOGINFO,
-              "LIBPLACEBO: about to render image planes={} target_planes={} target={}x{} "
-              "passthroughHDR={} targetSys={} targetLevels={} targetPrim={} targetTransfer={} "
-              "targetSampleDepth={} targetColorDepth={}",
-              image.num_planes, target.num_planes, planes[0].texwidth, planes[0].texheight,
-              m_passthroughHDR, static_cast<int>(target.repr.sys),
-              static_cast<int>(target.repr.levels), static_cast<int>(target.color.primaries),
-              static_cast<int>(target.color.transfer), target.repr.bits.sample_depth,
-              target.repr.bits.color_depth);
-        }
-
         const bool renderOk = pl_render_image(renderer, &image, &target, &params);
 
-        if (!renderOk || !loggedFrameProbe)
-        {
-          CLog::Log(LOGINFO, "LIBPLACEBO: pl_render_image result={}", renderOk ? "OK" : "FAIL");
-        }
+        if (!renderOk)
+          CLog::Log(LOGERROR, "LIBPLACEBO: pl_render_image failed");
 
         rendered = renderOk;
 
