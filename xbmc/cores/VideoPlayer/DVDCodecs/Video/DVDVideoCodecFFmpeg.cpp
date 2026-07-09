@@ -1070,17 +1070,17 @@ bool CDVDVideoCodecFFmpeg::GetPictureCommon(VideoPicture* pVideoPicture)
       pl_hdr_metadata_from_dovi_rpu(&hdr, doviRpu->data, doviRpu->size);
       pVideoPicture->doviMaxPqY = hdr.max_pq_y;
 
-    CLog::Log(LOGDEBUG,
+      CLog::Log(LOGDEBUG,
                 "LIBPLACEBO: dovi_rpu maxCLL={} maxFALL={} maxPQY={}",
-               hdr.max_cll,
-               hdr.max_fall,
-               hdr.max_pq_y);
+                hdr.max_cll,
+                hdr.max_fall,
+                hdr.max_pq_y);
     }
 
     pVideoPicture->hdrType = StreamHdrType::HDR_TYPE_DOLBYVISION;
     pVideoPicture->color_transfer = AVCOL_TRC_SMPTE2084;
     pVideoPicture->color_primaries = AVCOL_PRI_BT2020;
-    pVideoPicture->hasDoviMetadata = true;
+    pVideoPicture->hasDoviMetadata = doviMeta != nullptr;
   }
   // sw_pix_fmt always describes the actual pixel layout (pix_fmt is opaque
   // for hwaccel paths like AV_PIX_FMT_VAAPI). libavutil api covers every
@@ -1104,7 +1104,8 @@ bool CDVDVideoCodecFFmpeg::GetPictureCommon(VideoPicture* pVideoPicture)
   pVideoPicture->qstride = 0;
   pVideoPicture->qscale_type = 0;
 
-  pVideoPicture->hdrType = m_hints.hdrType;
+  if (pVideoPicture->hdrType == StreamHdrType::HDR_TYPE_NONE)
+    pVideoPicture->hdrType = m_hints.hdrType;
 
   AVFrameSideData* sd;
 
