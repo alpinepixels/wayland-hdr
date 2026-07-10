@@ -1050,10 +1050,13 @@ CDVDVideoCodec::VCReturn CDecoder::Decode(AVCodecContext* avctx, AVFrame* pFrame
       break;
   }
 
+  m_bufferStats.Get(decoded, processed, render, vpp);
+
   CLog::Log(LOGERROR,
-            "VAAPI::{} - timed out waiting for output message - decoded: {}, proc: {}, has free "
-            "surface: {}",
-            __FUNCTION__, decoded, processed, m_videoSurfaces.HasFree() ? "yes" : "no");
+            "VAAPI::{} - timed out waiting for output message - decoded: {}, processed: {}, "
+            "render: {}, has free surface: {}",
+            __FUNCTION__, decoded, processed, render,
+            m_videoSurfaces.HasFree() ? "yes" : "no");
   m_DisplayState = VAAPI_ERROR;
 
   return CDVDVideoCodec::VC_ERROR;
@@ -1082,7 +1085,14 @@ CDVDVideoCodec::VCReturn CDecoder::Check(AVCodecContext* avctx)
       state = m_DisplayState;
     }
   }
-  if (state == VAAPI_RESET || state == VAAPI_ERROR)
+  if (state == VAAPI_ERROR)
+  {
+    CLog::Log(LOGERROR,
+              "VAAPI::Check - unrecoverable decoder error, requesting complete codec reopen");
+    return CDVDVideoCodec::VC_REOPEN;
+  }
+
+  if (state == VAAPI_RESET)
   {
     std::unique_lock lock(m_DecoderSection);
 
@@ -1097,10 +1107,7 @@ CDVDVideoCodec::VCReturn CDecoder::Check(AVCodecContext* avctx)
       m_DisplayState = VAAPI_OPEN;
     }
 
-    if (state == VAAPI_RESET)
-      return CDVDVideoCodec::VC_FLUSHED;
-    else
-      return CDVDVideoCodec::VC_ERROR;
+    return CDVDVideoCodec::VC_FLUSHED;
   }
 
   if (m_getBufferError > 0 && m_getBufferError < 5)

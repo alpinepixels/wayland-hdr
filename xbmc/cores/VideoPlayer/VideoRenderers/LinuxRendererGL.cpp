@@ -326,6 +326,11 @@ void CLinuxRendererGL::AddVideoPicture(const VideoPicture &picture, int index)
   buf.videoBuffer = picture.videoBuffer;
   buf.videoBuffer->Acquire();
   buf.loaded = false;
+
+#ifdef HAVE_LIBPLACEBO
+  m_plTargetValid[index] = false;
+#endif
+
   buf.m_srcPrimaries = picture.color_primaries;
   buf.m_srcColSpace = picture.color_space;
   buf.m_srcColTransfer = picture.color_transfer;
@@ -557,7 +562,6 @@ void CLinuxRendererGL::Update()
   ManageRenderArea();
   ValidateRenderTarget();
 }
-
 void CLinuxRendererGL::RenderUpdate(int index, int index2, bool clear, unsigned int flags, unsigned int alpha)
 {
   if (index2 >= 0)
@@ -1219,6 +1223,10 @@ bool CLinuxRendererGL::IsGuiLayer()
 
 bool CLinuxRendererGL::Render(unsigned int flags, int renderBuffer)
 {
+#ifdef HAVE_LIBPLACEBO
+  m_sourceTextureReadThisRender[renderBuffer] = false;
+#endif
+
   // obtain current field, if interlaced
   if( flags & RENDER_FLAG_TOP)
     m_currentField = FIELD_TOP;
@@ -1270,12 +1278,30 @@ void CLinuxRendererGL::RenderSinglePass(int index, int field)
   CPictureBuffer& buf = m_buffers[index];
   CYuvPlane (&planes)[YuvImage::MAX_PLANES] = m_buffers[index].fields[field];
 
-  if (ShouldRenderWithLibplacebo(buf) && RenderWithLibplacebo(buf, planes) && m_plTargetTex)
+  if (ShouldRenderWithLibplacebo(buf))
   {
-    RenderLibplaceboTarget();
-    ReportRenderMethodChanged(RENDER_METHOD_LIBPLACEBO);
-    return;
+    if (m_plTargetValid[index] && m_plTargetTex[index])
+    {
+      RenderLibplaceboTarget(index);
+      ReportRenderMethodChanged(RENDER_METHOD_LIBPLACEBO);
+      return;
+    }
+
+    if (RenderWithLibplacebo(index, buf, planes) && m_plTargetTex[index])
+    {
+      m_plTargetValid[index] = true;
+      m_sourceTextureReadThisRender[index] = true;
+      RenderLibplaceboTarget(index);
+      ReportRenderMethodChanged(RENDER_METHOD_LIBPLACEBO);
+      return;
+    }
+
+    m_plTargetValid[index] = false;
   }
+#endif
+
+#ifdef HAVE_LIBPLACEBO
+  m_sourceTextureReadThisRender[index] = true;
 #endif
 
   RenderSinglePassLegacy(index, field);
@@ -1772,13 +1798,24 @@ void CLinuxRendererGL::RenderFromFBO()
 }
 
 #ifdef HAVE_LIBPLACEBO
-void CLinuxRendererGL::RenderLibplaceboTarget()
+void CLinuxRendererGL::RenderLibplaceboTarget(int index)
 {
-  if (!m_plTargetTex || !m_pVideoFilterShader)
+  static bool loggedTargetDrawError = false;
+
+  if (!m_plTargetTex[index] || !m_pVideoFilterShader)
+  {
+    if (!loggedTargetDrawError)
+    {
+      CLog::Log(LOGERROR,
+                "LIBPLACEBO: RenderLibplaceboTarget missing index={} targetTex={} shader={}",
+                index, m_plTargetTex[index], m_pVideoFilterShader != nullptr);
+      loggedTargetDrawError = true;
+    }
     return;
+  }
 
   glActiveTexture(GL_TEXTURE0);
-  glBindTexture(GL_TEXTURE_2D, m_plTargetTex);
+  glBindTexture(GL_TEXTURE_2D, m_plTargetTex[index]);
 
   GLint filter = GL_LINEAR;
 
@@ -1786,13 +1823,27 @@ void CLinuxRendererGL::RenderLibplaceboTarget()
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
 
   m_pVideoFilterShader->SetSourceTexture(0);
-  m_pVideoFilterShader->SetWidth(m_plTargetWidth);
-  m_pVideoFilterShader->SetHeight(m_plTargetHeight);
+  m_pVideoFilterShader->SetWidth(m_plTargetWidth[index]);
+  m_pVideoFilterShader->SetHeight(m_plTargetHeight[index]);
   m_pVideoFilterShader->SetNonLinStretch(1.0);
   m_pVideoFilterShader->SetMatrices(glMatrixProject.Get(), glMatrixModview.Get());
 
-  if (!m_pVideoFilterShader->Enable())
+  while (glGetError() != GL_NO_ERROR)
+  {
+  }
+
+  const bool shaderEnabled = m_pVideoFilterShader->Enable();
+
+  if (!shaderEnabled)
+  {
+    if (!loggedTargetDrawError)
+    {
+      CLog::Log(LOGERROR, "LIBPLACEBO: RenderLibplaceboTarget shader enable FAILED");
+      loggedTargetDrawError = true;
+    }
+    glBindTexture(GL_TEXTURE_2D, 0);
     return;
+  }
 
   GLubyte idx[4] = {0, 1, 3, 2};
 
@@ -1839,6 +1890,14 @@ void CLinuxRendererGL::RenderLibplaceboTarget()
   glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, indexVBO);
   glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(idx), idx, GL_STATIC_DRAW);
   glDrawElements(GL_TRIANGLE_STRIP, 4, GL_UNSIGNED_BYTE, nullptr);
+
+  const GLenum drawError = glGetError();
+
+  if (drawError != GL_NO_ERROR && !loggedTargetDrawError)
+  {
+    CLog::Log(LOGERROR, "LIBPLACEBO: RenderLibplaceboTarget draw GL error={:#x}", drawError);
+    loggedTargetDrawError = true;
+  }
 
   glDisableVertexAttribArray(loc);
   glDisableVertexAttribArray(vertLoc);
@@ -2078,8 +2137,37 @@ bool CLinuxRendererGL::CreateTexture(int index)
     return CreatePlanarYUVTexture(index);
 }
 
+#ifdef HAVE_LIBPLACEBO
+void CLinuxRendererGL::DeleteLibplaceboTarget(int index)
+{
+  if (m_plTargetFbo[index])
+  {
+    glDeleteFramebuffers(1, &m_plTargetFbo[index]);
+    m_plTargetFbo[index] = 0;
+  }
+
+  if (m_plTargetTex[index])
+  {
+    glDeleteTextures(1, &m_plTargetTex[index]);
+    m_plTargetTex[index] = 0;
+  }
+
+  m_plTargetWidth[index] = 0;
+  m_plTargetHeight[index] = 0;
+  m_plTargetValid[index] = false;
+  m_plTargetSourceTex[index][0] = 0;
+  m_plTargetSourceTex[index][1] = 0;
+  m_plTargetSourceTex[index][2] = 0;
+  m_plTargetSourcePlanes[index] = 0;
+}
+#endif
+
 void CLinuxRendererGL::DeleteTexture(int index)
 {
+#ifdef HAVE_LIBPLACEBO
+  DeleteLibplaceboTarget(index);
+#endif
+
   CPictureBuffer& buf = m_buffers[index];
   buf.loaded = false;
 
@@ -3240,8 +3328,9 @@ void CLinuxRendererGL::BuildLibplaceboTargetFrame(CYuvPlane (&planes)[YuvImage::
                  static_cast<float>(planes[0].texheight)};
 }
 
-bool CLinuxRendererGL::RenderWithLibplacebo(CPictureBuffer& buf,
-                                             CYuvPlane (&planes)[YuvImage::MAX_PLANES])
+bool CLinuxRendererGL::RenderWithLibplacebo(int index,
+                                            CPictureBuffer& buf,
+                                            CYuvPlane (&planes)[YuvImage::MAX_PLANES])
 {
   auto* winSystem = dynamic_cast<KODI::WINDOWING::WAYLAND::CWinSystemWaylandEGLContextGL*>(
       CServiceBroker::GetWinSystem());
@@ -3264,12 +3353,13 @@ bool CLinuxRendererGL::RenderWithLibplacebo(CPictureBuffer& buf,
     return false;
   }
 
-  static bool loggedFrameProbe = false;
   static bool loggedMissingPlane = false;
 
   pl_tex wrapped[3] = {};
   bool rendered = false;
   const int sourcePlanes = GetLibplaceboSourcePlanes();
+
+  // Always render the current source frame. VAAPI may reuse GL texture IDs for new content.
 
   for (int p = 0; p < sourcePlanes; ++p)
   {
@@ -3288,8 +3378,7 @@ bool CLinuxRendererGL::RenderWithLibplacebo(CPictureBuffer& buf,
     const bool highBitDepth = buf.m_srcBits > 8;
     const bool interleavedChroma = sourcePlanes == 2 && p == 1;
     const GLint iformat =
-        interleavedChroma ? (highBitDepth ? GL_RG16 : GL_RG8) :
-                            (highBitDepth ? GL_R16 : GL_R8);
+        interleavedChroma ? (highBitDepth ? GL_RG16 : GL_RG8) : (highBitDepth ? GL_R16 : GL_R8);
 
     pl_opengl_wrap_params params = {};
     params.texture = plane.id;
@@ -3300,15 +3389,33 @@ bool CLinuxRendererGL::RenderWithLibplacebo(CPictureBuffer& buf,
     params.target = m_textureTarget;
     params.iformat = iformat;
 
+    while (glGetError() != GL_NO_ERROR)
+    {
+    }
+
     wrapped[p] = pl_opengl_wrap(gpu, &params);
 
     if (!wrapped[p])
     {
+      const GLenum sourceWrapError = glGetError();
+      CLog::Log(LOGERROR,
+                "LIBPLACEBO: source plane {} wrap FAILED texture={} size={}x{} target={:#x} "
+                "iformat={:#x} sourcePlanes={} srcBits={} wrapError={:#x}",
+                p, params.texture, params.width, params.height, params.target, params.iformat,
+                sourcePlanes, buf.m_srcBits, sourceWrapError);
+
       while (glGetError() != GL_NO_ERROR)
       {
       }
 
       wrapped[p] = pl_opengl_wrap(gpu, &params);
+
+      if (!wrapped[p])
+      {
+        const GLenum sourceRetryError = glGetError();
+        CLog::Log(LOGERROR, "LIBPLACEBO: source plane {} retry wrap FAILED wrapError={:#x}", p,
+                  sourceRetryError);
+      }
     }
   }
 
@@ -3354,23 +3461,27 @@ bool CLinuxRendererGL::RenderWithLibplacebo(CPictureBuffer& buf,
     glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &oldArrayBuffer);
     glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &oldElementArrayBuffer);
 
-    GLuint& targetTex = m_plTargetTex;
-    GLuint& targetFbo = m_plTargetFbo;
+    GLuint& targetTex = m_plTargetTex[index];
+    GLuint& targetFbo = m_plTargetFbo[index];
 
     if (!targetTex)
       glGenTextures(1, &targetTex);
 
+    while (glGetError() != GL_NO_ERROR)
+    {
+    }
+
     glBindTexture(GL_TEXTURE_2D, targetTex);
 
-    if (m_plTargetWidth != static_cast<int>(planes[0].texwidth) ||
-        m_plTargetHeight != static_cast<int>(planes[0].texheight))
+    if (m_plTargetWidth[index] != static_cast<int>(planes[0].texwidth) ||
+        m_plTargetHeight[index] != static_cast<int>(planes[0].texheight))
     {
 
       glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, planes[0].texwidth, planes[0].texheight, 0,
                    GL_RGBA, GL_HALF_FLOAT, nullptr);
 
-      m_plTargetWidth = static_cast<int>(planes[0].texwidth);
-      m_plTargetHeight = static_cast<int>(planes[0].texheight);
+      m_plTargetWidth[index] = static_cast<int>(planes[0].texwidth);
+      m_plTargetHeight[index] = static_cast<int>(planes[0].texheight);
     }
 
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
@@ -3386,6 +3497,10 @@ bool CLinuxRendererGL::RenderWithLibplacebo(CPictureBuffer& buf,
     const GLenum fboStatus = glCheckFramebufferStatus(GL_FRAMEBUFFER);
     if (fboStatus == GL_FRAMEBUFFER_COMPLETE)
     {
+      while (glGetError() != GL_NO_ERROR)
+      {
+      }
+
       pl_opengl_wrap_params targetParams = {};
       targetParams.texture = targetTex;
       targetParams.framebuffer = targetFbo;
@@ -3427,6 +3542,14 @@ bool CLinuxRendererGL::RenderWithLibplacebo(CPictureBuffer& buf,
           CLog::Log(LOGERROR, "LIBPLACEBO: pl_render_image failed");
 
         rendered = renderOk;
+
+        if (renderOk)
+        {
+          m_plTargetSourcePlanes[index] = sourcePlanes;
+          m_plTargetSourceTex[index][0] = planes[0].id;
+          m_plTargetSourceTex[index][1] = planes[1].id;
+          m_plTargetSourceTex[index][2] = sourcePlanes >= 3 ? planes[2].id : 0;
+        }
 
         // Restore Kodi GL state after libplacebo render
         glUseProgram(beforeProgram);
@@ -3484,8 +3607,6 @@ bool CLinuxRendererGL::RenderWithLibplacebo(CPictureBuffer& buf,
     if (tex)
       pl_tex_destroy(gpu, &tex);
   }
-
-  loggedFrameProbe = true;
   return rendered;
 }
 #endif

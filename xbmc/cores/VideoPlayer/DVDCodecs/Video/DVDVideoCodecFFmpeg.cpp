@@ -682,6 +682,11 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::GetPicture(VideoPicture* pVideoPi
       else
         return VC_ERROR;
     }
+    else if (ret == VC_REOPEN)
+    {
+      m_decoderState = STATE_NONE;
+      return ret;
+    }
     else if (ret == VC_BUFFER)
       ;
     else
@@ -855,6 +860,11 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::GetPicture(VideoPicture* pVideoPi
     {
       m_decoderState = STATE_HW_FAILED;
       return VC_REOPEN;
+    }
+    else if (ret == VC_REOPEN)
+    {
+      m_decoderState = STATE_NONE;
+      return ret;
     }
     else if (ret == VC_PICTURE)
     {

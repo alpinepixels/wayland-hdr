@@ -878,10 +878,13 @@ CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture(const VideoPict
   int orientation = sorient != 0 ? (sorient + m_hints.orientation) % 360
                                  : m_hints.orientation;
 
+  const int codecReferences = m_pVideoCodec->GetAllowedReferences();
+  const int renderReferences = std::min(codecReferences + 2, 8);
+
   if (!m_renderManager.Configure(*pPicture,
                                 static_cast<float>(config_framerate),
                                 orientation,
-                                m_pVideoCodec->GetAllowedReferences()))
+                                renderReferences))
   {
     CLog::Log(LOGERROR, "{} - failed to configure renderer", __FUNCTION__);
     return OUTPUT_ABORT;

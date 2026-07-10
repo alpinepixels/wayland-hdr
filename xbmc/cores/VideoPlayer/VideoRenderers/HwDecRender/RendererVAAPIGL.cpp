@@ -198,6 +198,10 @@ bool CRendererVAAPIGL::CreateTexture(int index)
 
 void CRendererVAAPIGL::DeleteTexture(int index)
 {
+#ifdef HAVE_LIBPLACEBO
+  DeleteLibplaceboTarget(index);
+#endif
+
   ReleaseBuffer(index);
 
   if (!m_isVAAPIBuffer)
@@ -206,7 +210,8 @@ void CRendererVAAPIGL::DeleteTexture(int index)
     return;
   }
 
-  CPictureBuffer &buf = m_buffers[index];
+  CPictureBuffer& buf = m_buffers[index];
+  buf.loaded = false;
   buf.fields[FIELD_FULL][0].id = 0;
   buf.fields[FIELD_FULL][1].id = 0;
   buf.fields[FIELD_FULL][2].id = 0;
@@ -214,8 +219,14 @@ void CRendererVAAPIGL::DeleteTexture(int index)
 
 bool CRendererVAAPIGL::UploadTexture(int index)
 {
-  CPictureBuffer &buf = m_buffers[index];
-  CVaapiRenderPicture *pic = dynamic_cast<CVaapiRenderPicture*>(buf.videoBuffer);
+  CPictureBuffer& buf = m_buffers[index];
+
+#ifdef HAVE_LIBPLACEBO
+  if (m_plTargetValid[index] && m_plTargetTex[index] && ShouldRenderWithLibplacebo(buf))
+    return true;
+#endif
+
+  CVaapiRenderPicture* pic = dynamic_cast<CVaapiRenderPicture*>(buf.videoBuffer);
 
   if (!pic || !pic->valid)
   {
@@ -281,11 +292,17 @@ bool CRendererVAAPIGL::UploadTexture(int index)
 
 void CRendererVAAPIGL::AfterRenderHook(int idx)
 {
+#ifdef HAVE_LIBPLACEBO
+  if (!m_sourceTextureReadThisRender[idx])
+    return;
+#endif
+
   if (glIsSync(m_fences[idx]))
   {
     glDeleteSync(m_fences[idx]);
     m_fences[idx] = {};
   }
+
   m_fences[idx] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
 }
 
@@ -317,6 +334,7 @@ void CRendererVAAPIGL::ReleaseBuffer(int idx)
     glDeleteSync(m_fences[idx]);
     m_fences[idx] = {};
   }
+
   if (m_isVAAPIBuffer)
   {
     m_vaapiTextures[idx]->Unmap();

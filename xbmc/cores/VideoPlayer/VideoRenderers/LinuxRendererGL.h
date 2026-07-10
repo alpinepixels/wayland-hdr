@@ -231,6 +231,7 @@ protected:
   virtual bool UseLibplaceboVUChroma() const { return false; }
   virtual int GetLibplaceboSourcePlanes() const { return 3; }
   virtual int GetLibplaceboBitShift(const CPictureBuffer& buf) const { return 0; }
+  void DeleteLibplaceboTarget(int index);
   bool ShouldRenderWithLibplacebo(const CPictureBuffer& buf) const;
   void BuildLibplaceboSourceFrame(CPictureBuffer& buf,
                                   CYuvPlane (&planes)[YuvImage::MAX_PLANES],
@@ -239,14 +240,19 @@ protected:
   void BuildLibplaceboTargetFrame(CYuvPlane (&planes)[YuvImage::MAX_PLANES],
                                   pl_tex targetWrapped,
                                   pl_frame& target) const;
-  bool RenderWithLibplacebo(CPictureBuffer& buf,
-                             CYuvPlane (&planes)[YuvImage::MAX_PLANES]);
-  void RenderLibplaceboTarget();
+  bool RenderWithLibplacebo(int index,
+                            CPictureBuffer& buf,
+                            CYuvPlane (&planes)[YuvImage::MAX_PLANES]);
+  void RenderLibplaceboTarget(int index);
 
-  GLuint m_plTargetTex = 0;
-  GLuint m_plTargetFbo = 0;
-  int m_plTargetWidth = 0;
-  int m_plTargetHeight = 0;
+  GLuint m_plTargetTex[NUM_BUFFERS] = {};
+  GLuint m_plTargetFbo[NUM_BUFFERS] = {};
+  int m_plTargetWidth[NUM_BUFFERS] = {};
+  int m_plTargetHeight[NUM_BUFFERS] = {};
+  bool m_plTargetValid[NUM_BUFFERS] = {};
+  bool m_sourceTextureReadThisRender[NUM_BUFFERS] = {};
+  GLuint m_plTargetSourceTex[NUM_BUFFERS][3] = {};
+  int m_plTargetSourcePlanes[NUM_BUFFERS] = {};
 #endif
 
   // YUV decoder textures
