@@ -208,10 +208,13 @@ protected:
 
   struct SPresent
   {
-    double         pts;
-    EFIELDSYNC     presentfield;
-    EPRESENTMETHOD presentmethod;
+    uint64_t generation{0};
+    double pts{DVD_NOPTS_VALUE};
+    EFIELDSYNC presentfield{FS_NONE};
+    EPRESENTMETHOD presentmethod{PRESENT_METHOD_SINGLE};
   } m_Queue[NUM_BUFFERS]{};
+
+  uint64_t m_nextPictureGeneration{1};
 
   std::deque<int> m_free;
   std::deque<int> m_queued;
