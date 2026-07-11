@@ -1202,6 +1202,14 @@ int CRenderManager::WaitForBuffer(volatile std::atomic_bool& bStop,
     m_presentevent.wait(lock, std::min(50ms, timeout));
     if (endtime.IsTimePast() || bStop)
     {
+      if (!bStop)
+      {
+        CLog::LogF(LOGWARNING,
+                   "timeout after {} ms: {}",
+                   timeout.count(),
+                   GetRenderBufferState());
+      }
+
       return -1;
     }
   }
@@ -1365,6 +1373,49 @@ bool CRenderManager::IsCurrentFrame(const RenderFrameHandle& frame) const
 
   return frame.HasGeneration() &&
          m_Queue[frame.index].generation == frame.generation;
+}
+
+std::string CRenderManager::GetRenderBufferState() const
+{
+  std::string free{"["};
+  for (auto it = m_free.cbegin(); it != m_free.cend(); ++it)
+  {
+    if (it != m_free.cbegin())
+      free += ", ";
+
+    free += StringUtils::Format("{}", *it);
+  }
+  free += "]";
+
+  std::string queued{"["};
+  for (auto it = m_queued.cbegin(); it != m_queued.cend(); ++it)
+  {
+    if (it != m_queued.cbegin())
+      queued += ", ";
+
+    queued += it->ToString();
+  }
+  queued += "]";
+
+  std::string discard{"["};
+  for (auto it = m_discard.cbegin(); it != m_discard.cend(); ++it)
+  {
+    if (it != m_discard.cbegin())
+      discard += ", ";
+
+    discard += it->ToString();
+  }
+  discard += "]";
+
+  return StringUtils::Format(
+      "free={} queued={} discard={} present={} past={} step={} gui={}",
+      free,
+      queued,
+      discard,
+      m_presentsource.ToString(),
+      m_presentsourcePast.ToString(),
+      static_cast<int>(m_presentstep),
+      m_bRenderGUI);
 }
 
 bool CRenderManager::GetStats(int &lateframes, double &pts, int &queued, int &discard)
