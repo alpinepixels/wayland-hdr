@@ -251,6 +251,7 @@ protected:
   GLuint m_plTargetFbo[NUM_BUFFERS] = {};
   int m_plTargetWidth[NUM_BUFFERS] = {};
   int m_plTargetHeight[NUM_BUFFERS] = {};
+  uint64_t m_plTargetGeneration[NUM_BUFFERS] = {};
   bool m_plTargetValid[NUM_BUFFERS] = {};
   bool m_sourceTextureReadThisRender[NUM_BUFFERS] = {};
   GLuint m_plTargetSourceTex[NUM_BUFFERS][3] = {};

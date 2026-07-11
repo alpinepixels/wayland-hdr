@@ -336,6 +336,7 @@ void CLinuxRendererGL::AddVideoPicture(const VideoPicture& picture,
   buf.loaded = false;
 
 #ifdef HAVE_LIBPLACEBO
+  m_plTargetGeneration[index] = 0;
   m_plTargetValid[index] = false;
 #endif
 
@@ -1288,7 +1289,9 @@ void CLinuxRendererGL::RenderSinglePass(int index, int field)
 
   if (ShouldRenderWithLibplacebo(buf))
   {
-    if (m_plTargetValid[index] && m_plTargetTex[index])
+    if (m_plTargetValid[index] &&
+        m_plTargetTex[index] &&
+        m_plTargetGeneration[index] == buf.generation)
     {
       RenderLibplaceboTarget(index);
       ReportRenderMethodChanged(RENDER_METHOD_LIBPLACEBO);
@@ -1297,6 +1300,7 @@ void CLinuxRendererGL::RenderSinglePass(int index, int field)
 
     if (RenderWithLibplacebo(index, buf, planes) && m_plTargetTex[index])
     {
+      m_plTargetGeneration[index] = buf.generation;
       m_plTargetValid[index] = true;
       m_sourceTextureReadThisRender[index] = true;
       RenderLibplaceboTarget(index);
@@ -1304,6 +1308,7 @@ void CLinuxRendererGL::RenderSinglePass(int index, int field)
       return;
     }
 
+    m_plTargetGeneration[index] = 0;
     m_plTargetValid[index] = false;
   }
 #endif
@@ -2162,6 +2167,7 @@ void CLinuxRendererGL::DeleteLibplaceboTarget(int index)
 
   m_plTargetWidth[index] = 0;
   m_plTargetHeight[index] = 0;
+  m_plTargetGeneration[index] = 0;
   m_plTargetValid[index] = false;
   m_plTargetSourceTex[index][0] = 0;
   m_plTargetSourceTex[index][1] = 0;
