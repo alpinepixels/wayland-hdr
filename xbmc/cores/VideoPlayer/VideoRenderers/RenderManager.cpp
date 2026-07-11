@@ -1274,6 +1274,11 @@ void CRenderManager::PrepareNextRender()
     m_dvdClock.SetVsyncAdjust(0);
   }
 
+  ++m_prepareNextCount;
+  m_lastFrameOnScreen = frameOnScreen;
+  m_lastRenderPts = renderPts;
+  m_lastNextFramePts = nextFramePts;
+
   CLog::LogFC(LOGDEBUG, LOGAVTIMING,
               "frameOnScreen: {:f} renderPts: {:f} nextFramePts: {:f} -> diff: {:f}  render: {} "
               "forceNext: {}",
@@ -1411,7 +1416,8 @@ std::string CRenderManager::GetRenderBufferState() const
 
   return StringUtils::Format(
       "free={} queued={} discard={} present={} past={} step={} gui={} show={} force={} "
-      "frameMoves={}",
+      "frameMoves={} prepareNext={} frameOnScreen={:.0f} renderPts={:.0f} nextFramePts={:.0f} "
+      "diff={:.0f} diffMs={:.3f}",
       free,
       queued,
       discard,
@@ -1421,7 +1427,13 @@ std::string CRenderManager::GetRenderBufferState() const
       m_bRenderGUI,
       static_cast<bool>(m_showVideo),
       m_forceNext,
-      m_frameMoveCount);
+      m_frameMoveCount,
+      m_prepareNextCount,
+      m_lastFrameOnScreen,
+      m_lastRenderPts,
+      m_lastNextFramePts,
+      m_lastRenderPts - m_lastNextFramePts,
+      DVD_TIME_TO_MSEC(m_lastRenderPts - m_lastNextFramePts));
 }
 
 bool CRenderManager::GetStats(int &lateframes, double &pts, int &queued, int &discard)

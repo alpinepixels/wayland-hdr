@@ -260,6 +260,10 @@ protected:
   XbmcThreads::EndTime<> m_presentTimer;
   bool m_forceNext = false;
   uint64_t m_frameMoveCount{0};
+  uint64_t m_prepareNextCount{0};
+  double m_lastFrameOnScreen{DVD_NOPTS_VALUE};
+  double m_lastRenderPts{DVD_NOPTS_VALUE};
+  double m_lastNextFramePts{DVD_NOPTS_VALUE};
   RenderFrameHandle m_presentsource{RenderFrameHandle::ReservedPresentation()};
   RenderFrameHandle m_presentsourcePast;
   bool IsCurrentFrame(const RenderFrameHandle& frame) const;
