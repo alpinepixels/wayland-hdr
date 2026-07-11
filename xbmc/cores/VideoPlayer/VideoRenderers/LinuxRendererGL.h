@@ -70,6 +70,7 @@ public:
   bool Configure(const VideoPicture &picture, float fps, unsigned int orientation) override;
   bool IsConfigured() override { return m_bConfigured; }
   void AddVideoPicture(const VideoPicture &picture, int index) override;
+  void AddVideoPicture(const VideoPicture& picture, int index, uint64_t generation) override;
   void UnInit() override;
   bool Flush(bool saveBuffers) override;
   void SetBufferSize(int numBuffers) override { m_NumYUVBuffers = numBuffers; }
@@ -198,6 +199,7 @@ protected:
     GLuint pbo[3]; // one pbo for 3 planes
 
     CVideoBuffer *videoBuffer;
+    uint64_t generation{0};
     bool loaded;
 
     AVColorPrimaries m_srcPrimaries;

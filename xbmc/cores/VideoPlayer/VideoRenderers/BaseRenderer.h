@@ -57,6 +57,12 @@ public:
   virtual bool Configure(const VideoPicture &picture, float fps, unsigned int orientation) = 0;
   virtual bool IsConfigured() = 0;
   virtual void AddVideoPicture(const VideoPicture &picture, int index) = 0;
+  virtual void AddVideoPicture(const VideoPicture& picture,
+                               int index,
+                               uint64_t /*generation*/)
+  {
+    AddVideoPicture(picture, index);
+  }
   virtual bool IsPictureHW(const VideoPicture& picture) { return false; }
   virtual void UnInit() = 0;
   virtual bool Flush(bool saveBuffers) { return false; }

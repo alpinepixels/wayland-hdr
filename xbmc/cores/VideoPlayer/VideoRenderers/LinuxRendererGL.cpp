@@ -315,7 +315,14 @@ bool CLinuxRendererGL::ConfigChanged(const VideoPicture &picture)
   return false;
 }
 
-void CLinuxRendererGL::AddVideoPicture(const VideoPicture &picture, int index)
+void CLinuxRendererGL::AddVideoPicture(const VideoPicture& picture, int index)
+{
+  AddVideoPicture(picture, index, 0);
+}
+
+void CLinuxRendererGL::AddVideoPicture(const VideoPicture& picture,
+                                       int index,
+                                       uint64_t generation)
 {
   CPictureBuffer &buf = m_buffers[index];
   if (buf.videoBuffer)
@@ -325,6 +332,7 @@ void CLinuxRendererGL::AddVideoPicture(const VideoPicture &picture, int index)
   }
   buf.videoBuffer = picture.videoBuffer;
   buf.videoBuffer->Acquire();
+  buf.generation = generation;
   buf.loaded = false;
 
 #ifdef HAVE_LIBPLACEBO

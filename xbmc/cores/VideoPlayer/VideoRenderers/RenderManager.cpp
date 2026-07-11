@@ -993,15 +993,16 @@ bool CRenderManager::AddVideoPicture(const VideoPicture& picture, volatile std::
     return false;
 
   int index = m_free.front();
+  uint64_t generation;
 
   {
     std::unique_lock lock(m_datalock);
     if (!m_pRenderer)
       return false;
 
-    m_pRenderer->AddVideoPicture(picture, index);
+    generation = m_nextPictureGeneration++;
+    m_pRenderer->AddVideoPicture(picture, index, generation);
   }
-
 
   // set fieldsync if picture is interlaced
   EFIELDSYNC displayField = FS_NONE;
@@ -1044,7 +1045,7 @@ bool CRenderManager::AddVideoPicture(const VideoPicture& picture, volatile std::
 
 
   SPresent& m = m_Queue[index];
-  m.generation = m_nextPictureGeneration++;
+  m.generation = generation;
   m.presentfield = displayField;
   m.presentmethod = presentmethod;
   m.pts = picture.pts;
