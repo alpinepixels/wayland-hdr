@@ -243,6 +243,7 @@ protected:
   bool m_forceNext = false;
   RenderFrameHandle m_presentsource{0, 0};
   RenderFrameHandle m_presentsourcePast;
+  bool IsCurrentFrame(const RenderFrameHandle& frame) const;
   XbmcThreads::ConditionVariable m_presentevent;
   CEvent m_flushEvent;
   CEvent m_initEvent;

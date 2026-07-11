@@ -344,13 +344,24 @@ void CRenderManager::FrameMove()
     {
       const RenderFrameHandle& frame = *it;
 
-      if (m_Queue[frame.index].generation != frame.generation)
+      if (!IsCurrentFrame(frame))
       {
-        CLog::LogF(LOGERROR,
-                   "stale render frame handle index={} generation={} currentGeneration={}",
-                   frame.index,
-                   frame.generation,
-                   m_Queue[frame.index].generation);
+        if (frame.index >= 0 && frame.index < m_QueueSize)
+        {
+          CLog::LogF(LOGERROR,
+                     "stale render frame handle index={} generation={} currentGeneration={}",
+                     frame.index,
+                     frame.generation,
+                     m_Queue[frame.index].generation);
+        }
+        else
+        {
+          CLog::LogF(LOGERROR,
+                     "invalid render frame handle index={} generation={}",
+                     frame.index,
+                     frame.generation);
+        }
+
         it = m_discard.erase(it);
         continue;
       }
@@ -1336,6 +1347,13 @@ void CRenderManager::DiscardBuffer()
   if(m_presentstep == PRESENT_READY)
     m_presentstep = PRESENT_IDLE;
   m_presentevent.notifyAll();
+}
+
+bool CRenderManager::IsCurrentFrame(const RenderFrameHandle& frame) const
+{
+  return frame.index >= 0 &&
+         frame.index < m_QueueSize &&
+         m_Queue[frame.index].generation == frame.generation;
 }
 
 bool CRenderManager::GetStats(int &lateframes, double &pts, int &queued, int &discard)
