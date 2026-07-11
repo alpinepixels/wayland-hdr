@@ -25,6 +25,7 @@
 #include <list>
 #include <map>
 #include <string>
+#include <string_view>
 
 #include "PlatformDefs.h"
 
@@ -268,6 +269,9 @@ protected:
   RenderFrameHandle m_presentsourcePast;
   bool IsCurrentFrame(const RenderFrameHandle& frame) const;
   std::string GetRenderBufferState() const;
+  void TracePresentStep(EPRESENTSTEP oldStep,
+                        EPRESENTSTEP newStep,
+                        std::string_view reason) const;
   XbmcThreads::ConditionVariable m_presentevent;
   CEvent m_flushEvent;
   CEvent m_initEvent;
