@@ -215,7 +215,13 @@ protected:
     int index{-1};
     uint64_t generation{0};
 
-    bool Valid() const { return index >= 0 && generation != 0; }
+    static RenderFrameHandle ReservedPresentation() { return {0, 0}; }
+
+    bool QueueIndexValid(int queueSize) const { return index >= 0 && index < queueSize; }
+
+    bool HasGeneration() const { return generation != 0; }
+
+    bool IsReservedPresentation() const { return index == 0 && generation == 0; }
 
     bool operator==(const RenderFrameHandle& other) const
     {
@@ -253,7 +259,7 @@ protected:
   EPRESENTSTEP m_presentstep = PRESENT_IDLE;
   XbmcThreads::EndTime<> m_presentTimer;
   bool m_forceNext = false;
-  RenderFrameHandle m_presentsource{0, 0};
+  RenderFrameHandle m_presentsource{RenderFrameHandle::ReservedPresentation()};
   RenderFrameHandle m_presentsourcePast;
   bool IsCurrentFrame(const RenderFrameHandle& frame) const;
   XbmcThreads::ConditionVariable m_presentevent;

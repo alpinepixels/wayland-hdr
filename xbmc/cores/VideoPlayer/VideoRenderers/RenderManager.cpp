@@ -233,7 +233,7 @@ bool CRenderManager::Configure()
     m_queued.clear();
     m_discard.clear();
     m_free.clear();
-    m_presentsource = {0, 0};
+    m_presentsource = RenderFrameHandle::ReservedPresentation();
     m_presentsourcePast = {};
     for (int i=1; i < m_QueueSize; i++)
       m_free.push_back(i);
@@ -351,7 +351,7 @@ void CRenderManager::FrameMove()
 
       if (!IsCurrentFrame(frame))
       {
-        if (frame.index >= 0 && frame.index < m_QueueSize)
+        if (frame.QueueIndexValid(m_QueueSize))
         {
           CLog::LogF(LOGERROR,
                      "stale render frame handle {} currentGeneration={}",
@@ -490,7 +490,7 @@ bool CRenderManager::Flush(bool wait, bool saveBuffers)
         m_queued.clear();
         m_discard.clear();
         m_free.clear();
-        m_presentsource = {0, 0};
+        m_presentsource = RenderFrameHandle::ReservedPresentation();
         m_presentsourcePast = {};
         m_presentstep = PRESENT_IDLE;
         for (int i = 1; i < m_QueueSize; i++)
