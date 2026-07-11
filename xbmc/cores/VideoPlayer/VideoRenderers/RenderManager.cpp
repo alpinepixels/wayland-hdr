@@ -354,17 +354,13 @@ void CRenderManager::FrameMove()
         if (frame.index >= 0 && frame.index < m_QueueSize)
         {
           CLog::LogF(LOGERROR,
-                     "stale render frame handle index={} generation={} currentGeneration={}",
-                     frame.index,
-                     frame.generation,
+                     "stale render frame handle {} currentGeneration={}",
+                     frame.ToString(),
                      m_Queue[frame.index].generation);
         }
         else
         {
-          CLog::LogF(LOGERROR,
-                     "invalid render frame handle index={} generation={}",
-                     frame.index,
-                     frame.generation);
+          CLog::LogF(LOGERROR, "invalid render frame handle {}", frame.ToString());
         }
 
         it = m_discard.erase(it);
