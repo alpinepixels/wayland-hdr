@@ -1357,8 +1357,13 @@ void CRenderManager::DiscardBuffer()
 
 bool CRenderManager::IsCurrentFrame(const RenderFrameHandle& frame) const
 {
-  return frame.index >= 0 &&
-         frame.index < m_QueueSize &&
+  if (!frame.QueueIndexValid(m_QueueSize))
+    return false;
+
+  if (frame.IsReservedPresentation())
+    return true;
+
+  return frame.HasGeneration() &&
          m_Queue[frame.index].generation == frame.generation;
 }
 
