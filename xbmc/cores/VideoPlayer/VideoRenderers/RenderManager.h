@@ -110,7 +110,10 @@ public:
    *  Must be called after CRenderManager::FrameMove has run this frame
    *  (which calls PrepareOverlays). Reads cached state; cheap.
    */
-  bool HasVisibleOverlay() const { return m_overlays.HasVisibleOverlay(m_presentsource); }
+  bool HasVisibleOverlay() const
+  {
+    return m_overlays.HasVisibleOverlay(m_presentsource.index);
+  }
 
   /**
    * If player uses buffering it has to wait for a buffer before it calls
@@ -238,8 +241,8 @@ protected:
   EPRESENTSTEP m_presentstep = PRESENT_IDLE;
   XbmcThreads::EndTime<> m_presentTimer;
   bool m_forceNext = false;
-  int m_presentsource = 0;
-  int m_presentsourcePast = -1;
+  RenderFrameHandle m_presentsource{0, 0};
+  RenderFrameHandle m_presentsourcePast;
   XbmcThreads::ConditionVariable m_presentevent;
   CEvent m_flushEvent;
   CEvent m_initEvent;

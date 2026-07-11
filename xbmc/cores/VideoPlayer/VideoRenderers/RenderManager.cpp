@@ -228,8 +228,8 @@ bool CRenderManager::Configure()
     m_queued.clear();
     m_discard.clear();
     m_free.clear();
-    m_presentsource = 0;
-    m_presentsourcePast = -1;
+    m_presentsource = {0, 0};
+    m_presentsourcePast = {};
     for (int i=1; i < m_QueueSize; i++)
       m_free.push_back(i);
 
@@ -378,7 +378,7 @@ void CRenderManager::FrameMove()
   // Run libass for the current PTS and cache the output for ConvertLibass
   // to use during the render pass. PrepareOverlays MarkDirty's on libass
   // changes and on PGS/DVB/SPU arrival/disappearance.
-  m_overlays.PrepareOverlays(m_presentsource);
+  m_overlays.PrepareOverlays(m_presentsource.index);
 
   ManageCaptures();
 }
@@ -473,8 +473,8 @@ bool CRenderManager::Flush(bool wait, bool saveBuffers)
         m_queued.clear();
         m_discard.clear();
         m_free.clear();
-        m_presentsource = 0;
-        m_presentsourcePast = -1;
+        m_presentsource = {0, 0};
+        m_presentsourcePast = {};
         m_presentstep = PRESENT_IDLE;
         for (int i = 1; i < m_QueueSize; i++)
           m_free.push_back(i);
@@ -710,7 +710,7 @@ void CRenderManager::ManageCaptures()
 
 void CRenderManager::RenderCapture(CRenderCapture* capture)
 {
-  if (!m_pRenderer || !m_pRenderer->RenderCapture(m_presentsource, capture))
+  if (!m_pRenderer || !m_pRenderer->RenderCapture(m_presentsource.index, capture))
     capture->SetState(CAPTURESTATE_FAILED);
 }
 
@@ -773,7 +773,7 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
 
   if (!gui || m_pRenderer->IsGuiLayer())
   {
-    SPresent& m = m_Queue[m_presentsource];
+    SPresent& m = m_Queue[m_presentsource.index];
 
     if( m.presentmethod == PRESENT_METHOD_BOB )
       PresentFields(clear, flags, alpha);
@@ -791,13 +791,13 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
     CRect src, dst, view;
     m_pRenderer->GetVideoRect(src, dst, view);
     m_overlays.SetVideoRect(src, dst, view);
-    m_overlays.Render(m_presentsource);
+    m_overlays.Render(m_presentsource.index);
 
     if (m_renderDebug)
     {
       if (m_renderDebugVideo)
       {
-        DEBUG_INFO_VIDEO video = m_pRenderer->GetDebugInfo(m_presentsource);
+        DEBUG_INFO_VIDEO video = m_pRenderer->GetDebugInfo(m_presentsource.index);
         DEBUG_INFO_RENDER render = CServiceBroker::GetWinSystem()->GetDebugInfo();
 
         m_debugRenderer.SetInfo(video, render);
@@ -829,7 +829,7 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
     }
   }
 
-  const SPresent& m = m_Queue[m_presentsource];
+  const SPresent& m = m_Queue[m_presentsource.index];
 
   {
     std::unique_lock lock(m_presentlock);
@@ -863,7 +863,7 @@ bool CRenderManager::IsGuiLayer()
       return false;
 
     if ((m_pRenderer->IsGuiLayer() && IsPresenting()) || m_renderedDebugOverlay ||
-        m_overlays.HasVisibleOverlay(m_presentsource))
+        m_overlays.HasVisibleOverlay(m_presentsource.index))
       return true;
 
     if (m_renderDebug && m_debugTimer.IsTimePast())
@@ -875,51 +875,62 @@ bool CRenderManager::IsGuiLayer()
 /* simple present method */
 void CRenderManager::PresentSingle(bool clear, DWORD flags, DWORD alpha)
 {
-  const SPresent& m = m_Queue[m_presentsource];
+  const SPresent& m = m_Queue[m_presentsource.index];
 
   if (m.presentfield == FS_BOT)
-    m_pRenderer->RenderUpdate(m_presentsource, m_presentsourcePast, clear, flags | RENDER_FLAG_BOT, alpha);
+    m_pRenderer->RenderUpdate(m_presentsource.index, m_presentsourcePast.index, clear,
+                              flags | RENDER_FLAG_BOT, alpha);
   else if (m.presentfield == FS_TOP)
-    m_pRenderer->RenderUpdate(m_presentsource, m_presentsourcePast, clear, flags | RENDER_FLAG_TOP, alpha);
+    m_pRenderer->RenderUpdate(m_presentsource.index, m_presentsourcePast.index, clear,
+                              flags | RENDER_FLAG_TOP, alpha);
   else
-    m_pRenderer->RenderUpdate(m_presentsource, m_presentsourcePast, clear, flags, alpha);
+    m_pRenderer->RenderUpdate(m_presentsource.index, m_presentsourcePast.index, clear, flags,
+                              alpha);
 }
 
 /* new simpler method of handling interlaced material, *
  * we just render the two fields right after each other */
 void CRenderManager::PresentFields(bool clear, DWORD flags, DWORD alpha)
 {
-  const SPresent& m = m_Queue[m_presentsource];
+  const SPresent& m = m_Queue[m_presentsource.index];
 
   if(m_presentstep == PRESENT_FRAME)
   {
     if( m.presentfield == FS_BOT)
-      m_pRenderer->RenderUpdate(m_presentsource, m_presentsourcePast, clear, flags | RENDER_FLAG_BOT | RENDER_FLAG_FIELD0, alpha);
+      m_pRenderer->RenderUpdate(m_presentsource.index, m_presentsourcePast.index, clear,
+                                flags | RENDER_FLAG_BOT | RENDER_FLAG_FIELD0, alpha);
     else
-      m_pRenderer->RenderUpdate(m_presentsource, m_presentsourcePast, clear, flags | RENDER_FLAG_TOP | RENDER_FLAG_FIELD0, alpha);
+      m_pRenderer->RenderUpdate(m_presentsource.index, m_presentsourcePast.index, clear,
+                                flags | RENDER_FLAG_TOP | RENDER_FLAG_FIELD0, alpha);
   }
   else
   {
     if( m.presentfield == FS_TOP)
-      m_pRenderer->RenderUpdate(m_presentsource, m_presentsourcePast, clear, flags | RENDER_FLAG_BOT | RENDER_FLAG_FIELD1, alpha);
+      m_pRenderer->RenderUpdate(m_presentsource.index, m_presentsourcePast.index, clear,
+                                flags | RENDER_FLAG_BOT | RENDER_FLAG_FIELD1, alpha);
     else
-      m_pRenderer->RenderUpdate(m_presentsource, m_presentsourcePast, clear, flags | RENDER_FLAG_TOP | RENDER_FLAG_FIELD1, alpha);
+      m_pRenderer->RenderUpdate(m_presentsource.index, m_presentsourcePast.index, clear,
+                                flags | RENDER_FLAG_TOP | RENDER_FLAG_FIELD1, alpha);
   }
 }
 
 void CRenderManager::PresentBlend(bool clear, DWORD flags, DWORD alpha)
 {
-  const SPresent& m = m_Queue[m_presentsource];
+  const SPresent& m = m_Queue[m_presentsource.index];
 
   if( m.presentfield == FS_BOT )
   {
-    m_pRenderer->RenderUpdate(m_presentsource, m_presentsourcePast, clear, flags | RENDER_FLAG_BOT | RENDER_FLAG_NOOSD, alpha);
-    m_pRenderer->RenderUpdate(m_presentsource, m_presentsourcePast, false, flags | RENDER_FLAG_TOP, alpha / 2);
+    m_pRenderer->RenderUpdate(m_presentsource.index, m_presentsourcePast.index, clear,
+                              flags | RENDER_FLAG_BOT | RENDER_FLAG_NOOSD, alpha);
+    m_pRenderer->RenderUpdate(m_presentsource.index, m_presentsourcePast.index, false,
+                              flags | RENDER_FLAG_TOP, alpha / 2);
   }
   else
   {
-    m_pRenderer->RenderUpdate(m_presentsource, m_presentsourcePast, clear, flags | RENDER_FLAG_TOP | RENDER_FLAG_NOOSD, alpha);
-    m_pRenderer->RenderUpdate(m_presentsource, m_presentsourcePast, false, flags | RENDER_FLAG_BOT, alpha / 2);
+    m_pRenderer->RenderUpdate(m_presentsource.index, m_presentsourcePast.index, clear,
+                              flags | RENDER_FLAG_TOP | RENDER_FLAG_NOOSD, alpha);
+    m_pRenderer->RenderUpdate(m_presentsource.index, m_presentsourcePast.index, false,
+                              flags | RENDER_FLAG_BOT, alpha / 2);
   }
 }
 
@@ -1243,11 +1254,10 @@ void CRenderManager::PrepareNextRender()
               renderPts >= nextFramePts, m_forceNext);
 
   bool combined = false;
-  if (m_presentsourcePast >= 0)
+  if (m_presentsourcePast.index >= 0)
   {
-    m_discard.push_back(
-        {m_presentsourcePast, m_Queue[m_presentsourcePast].generation});
-    m_presentsourcePast = -1;
+    m_discard.push_back(m_presentsourcePast);
+    m_presentsourcePast = {};
     combined = true;
   }
 
@@ -1275,13 +1285,12 @@ void CRenderManager::PrepareNextRender()
     // skip late frames
     while (m_queued.front().index != idx)
     {
-      if (m_presentsourcePast >= 0)
+      if (m_presentsourcePast.index >= 0)
       {
-        m_discard.push_back(
-            {m_presentsourcePast, m_Queue[m_presentsourcePast].generation});
+        m_discard.push_back(m_presentsourcePast);
         m_QueueSkip++;
       }
-      m_presentsourcePast = m_queued.front().index;
+      m_presentsourcePast = m_queued.front();
       m_queued.pop_front();
     }
 
@@ -1293,10 +1302,10 @@ void CRenderManager::PrepareNextRender()
       m_lateframes = 0;
 
     m_presentstep = PRESENT_FLIP;
-    m_discard.push_back({m_presentsource, m_Queue[m_presentsource].generation});
-    m_presentsource = idx;
+    m_discard.push_back(m_presentsource);
+    m_presentsource = frame;
     m_queued.pop_front();
-    m_presentpts = m_Queue[idx].pts - m_displayLatency;
+    m_presentpts = m_Queue[m_presentsource.index].pts - m_displayLatency;
     m_presentevent.notifyAll();
 
     m_playerPort->UpdateRenderBuffers(m_queued.size(), m_discard.size(), m_free.size());
@@ -1306,9 +1315,10 @@ void CRenderManager::PrepareNextRender()
     m_lateframes = 0;
     m_presentstep = PRESENT_FLIP;
     m_presentsourcePast = m_presentsource;
-    m_presentsource = m_queued.front().index;
+    m_presentsource = m_queued.front();
     m_queued.pop_front();
-    m_presentpts = m_Queue[m_presentsource].pts - m_displayLatency - frametime / 2;
+    m_presentpts =
+        m_Queue[m_presentsource.index].pts - m_displayLatency - frametime / 2;
     m_presentevent.notifyAll();
   }
 }
