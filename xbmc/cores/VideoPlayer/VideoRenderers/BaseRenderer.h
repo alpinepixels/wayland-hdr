@@ -68,7 +68,16 @@ public:
   virtual bool Flush(bool saveBuffers) { return false; }
   virtual void SetBufferSize(int numBuffers) { }
   virtual void ReleaseBuffer(int idx) { }
+  virtual bool ReleaseBuffer(int idx, uint64_t /*generation*/)
+  {
+    ReleaseBuffer(idx);
+    return true;
+  }
   virtual bool NeedBuffer(int idx) { return false; }
+  virtual bool NeedBuffer(int idx, uint64_t /*generation*/)
+  {
+    return NeedBuffer(idx);
+  }
   virtual bool IsGuiLayer() { return true; }
   virtual bool HasVideoPlane() { return !IsGuiLayer(); }
   // Render info, can be called before configure

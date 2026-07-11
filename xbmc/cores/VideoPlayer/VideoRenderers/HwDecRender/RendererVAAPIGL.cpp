@@ -327,6 +327,31 @@ bool CRendererVAAPIGL::NeedBuffer(int idx)
   return false;
 }
 
+bool CRendererVAAPIGL::NeedBuffer(int idx, uint64_t generation)
+{
+  if (idx < 0 || idx >= NUM_BUFFERS)
+  {
+    CLog::LogF(LOGERROR,
+               "invalid VAAPI buffer retention request index={} generation={}",
+               idx,
+               generation);
+    return true;
+  }
+
+  const CPictureBuffer& buf = m_buffers[idx];
+  if (buf.generation != generation)
+  {
+    CLog::LogF(LOGERROR,
+               "stale VAAPI buffer retention request index={} generation={} currentGeneration={}",
+               idx,
+               generation,
+               buf.generation);
+    return true;
+  }
+
+  return NeedBuffer(idx);
+}
+
 void CRendererVAAPIGL::ReleaseBuffer(int idx)
 {
   if (glIsSync(m_fences[idx]))
@@ -340,4 +365,30 @@ void CRendererVAAPIGL::ReleaseBuffer(int idx)
     m_vaapiTextures[idx]->Unmap();
   }
   CLinuxRendererGL::ReleaseBuffer(idx);
+}
+
+bool CRendererVAAPIGL::ReleaseBuffer(int idx, uint64_t generation)
+{
+  if (idx < 0 || idx >= NUM_BUFFERS)
+  {
+    CLog::LogF(LOGERROR,
+               "refusing invalid VAAPI buffer release index={} generation={}",
+               idx,
+               generation);
+    return false;
+  }
+
+  const CPictureBuffer& buf = m_buffers[idx];
+  if (buf.generation != generation)
+  {
+    CLog::LogF(LOGERROR,
+               "refusing stale VAAPI buffer release index={} generation={} currentGeneration={}",
+               idx,
+               generation,
+               buf.generation);
+    return false;
+  }
+
+  ReleaseBuffer(idx);
+  return true;
 }

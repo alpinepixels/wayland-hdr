@@ -367,9 +367,14 @@ void CRenderManager::FrameMove()
       }
 
       // renderer may want to keep the frame for postprocessing
-      if (!m_pRenderer->NeedBuffer(frame.index) || !m_bRenderGUI)
+      if (!m_pRenderer->NeedBuffer(frame.index, frame.generation) || !m_bRenderGUI)
       {
-        m_pRenderer->ReleaseBuffer(frame.index);
+        if (!m_pRenderer->ReleaseBuffer(frame.index, frame.generation))
+        {
+          ++it;
+          continue;
+        }
+
         m_overlays.Release(frame.index);
         m_free.push_back(frame.index);
         it = m_discard.erase(it);

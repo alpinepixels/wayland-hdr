@@ -358,12 +358,40 @@ void CLinuxRendererGL::AddVideoPicture(const VideoPicture& picture,
 
 void CLinuxRendererGL::ReleaseBuffer(int idx)
 {
-  CPictureBuffer &buf = m_buffers[idx];
+  CPictureBuffer& buf = m_buffers[idx];
   if (buf.videoBuffer)
   {
     buf.videoBuffer->Release();
     buf.videoBuffer = nullptr;
   }
+
+  buf.generation = 0;
+}
+
+bool CLinuxRendererGL::ReleaseBuffer(int idx, uint64_t generation)
+{
+  if (idx < 0 || idx >= NUM_BUFFERS)
+  {
+    CLog::LogF(LOGERROR,
+               "refusing invalid buffer release index={} generation={}",
+               idx,
+               generation);
+    return false;
+  }
+
+  const CPictureBuffer& buf = m_buffers[idx];
+  if (buf.generation != generation)
+  {
+    CLog::LogF(LOGERROR,
+               "refusing stale buffer release index={} generation={} currentGeneration={}",
+               idx,
+               generation,
+               buf.generation);
+    return false;
+  }
+
+  ReleaseBuffer(idx);
+  return true;
 }
 
 void CLinuxRendererGL::GetPlaneTextureSize(CYuvPlane& plane)
