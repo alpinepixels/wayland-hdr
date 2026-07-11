@@ -326,6 +326,8 @@ void CRenderManager::FrameMove()
   {
     std::unique_lock lock2(m_presentlock);
 
+    ++m_frameMoveCount;
+
     if (m_queued.empty())
     {
       m_presentstep = PRESENT_IDLE;
@@ -1408,14 +1410,18 @@ std::string CRenderManager::GetRenderBufferState() const
   discard += "]";
 
   return StringUtils::Format(
-      "free={} queued={} discard={} present={} past={} step={} gui={}",
+      "free={} queued={} discard={} present={} past={} step={} gui={} show={} force={} "
+      "frameMoves={}",
       free,
       queued,
       discard,
       m_presentsource.ToString(),
       m_presentsourcePast.ToString(),
       static_cast<int>(m_presentstep),
-      m_bRenderGUI);
+      m_bRenderGUI,
+      static_cast<bool>(m_showVideo),
+      m_forceNext,
+      m_frameMoveCount);
 }
 
 bool CRenderManager::GetStats(int &lateframes, double &pts, int &queued, int &discard)

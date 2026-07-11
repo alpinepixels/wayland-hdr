@@ -259,6 +259,7 @@ protected:
   EPRESENTSTEP m_presentstep = PRESENT_IDLE;
   XbmcThreads::EndTime<> m_presentTimer;
   bool m_forceNext = false;
+  uint64_t m_frameMoveCount{0};
   RenderFrameHandle m_presentsource{RenderFrameHandle::ReservedPresentation()};
   RenderFrameHandle m_presentsourcePast;
   bool IsCurrentFrame(const RenderFrameHandle& frame) const;
