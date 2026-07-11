@@ -349,46 +349,6 @@ void CLinuxRendererGL::AddVideoPicture(const VideoPicture& picture,
   buf.doviMaxPqY = picture.doviMaxPqY;
   buf.doviRpuData = picture.doviRpuData;
   buf.doviMetadataBlob = picture.doviMetadataBlob;
-  if (picture.hasDoviMetadata)
-  {
-  const AVDOVIMetadata* pictureDovi =
-      picture.doviMetadataBlob.empty() ? nullptr :
-      reinterpret_cast<const AVDOVIMetadata*>(picture.doviMetadataBlob.data());
-
-  const AVDOVIRpuDataHeader* picHdr =
-      pictureDovi ? av_dovi_get_header(pictureDovi) : nullptr;
-
-  const AVDOVIColorMetadata* picColor =
-      pictureDovi ? av_dovi_get_color(pictureDovi) : nullptr;
-
-    CLog::LogF(LOGDEBUG,
-               "DOVI: AddVideoPicture picture rpuType={} rpuFormat={} disableResidual={} sourceMinPQ={} sourceMaxPQ={} sourceDiagonal={}",
-               picHdr ? picHdr->rpu_type : -1,
-               picHdr ? picHdr->rpu_format : -1,
-               picHdr ? picHdr->disable_residual_flag : -1,
-               picColor ? picColor->source_min_pq : -1,
-               picColor ? picColor->source_max_pq : -1,
-               picColor ? picColor->source_diagonal : -1);
-
-  const AVDOVIMetadata* bufferDovi =
-      buf.doviMetadataBlob.empty() ? nullptr :
-      reinterpret_cast<const AVDOVIMetadata*>(buf.doviMetadataBlob.data());
-
-  const AVDOVIRpuDataHeader* bufHdr =
-      bufferDovi ? av_dovi_get_header(bufferDovi) : nullptr;
-
-  const AVDOVIColorMetadata* bufColor =
-      bufferDovi ? av_dovi_get_color(bufferDovi) : nullptr;
-
-    CLog::LogF(LOGDEBUG,
-               "DOVI: AddVideoPicture buffer rpuType={} rpuFormat={} disableResidual={} sourceMinPQ={} sourceMaxPQ={} sourceDiagonal={}",
-               bufHdr ? bufHdr->rpu_type : -1,
-               bufHdr ? bufHdr->rpu_format : -1,
-               bufHdr ? bufHdr->disable_residual_flag : -1,
-               bufColor ? bufColor->source_min_pq : -1,
-               bufColor ? bufColor->source_max_pq : -1,
-               bufColor ? bufColor->source_diagonal : -1);
-  }
   buf.hasDisplayMetadata = picture.hasDisplayMetadata;
   buf.displayMetadata = picture.displayMetadata;
   buf.lightMetadata = picture.lightMetadata;
@@ -3267,47 +3227,19 @@ void CLinuxRendererGL::BuildLibplaceboSourceFrame(CPictureBuffer& buf,
 #ifdef PL_HAVE_LAV_DOLBY_VISION
   if (buf.hasDoviMetadata)
   {
-   const auto* dovi =
-      reinterpret_cast<const AVDOVIMetadata*>(buf.doviMetadataBlob.data());
+    const auto* dovi =
+        reinterpret_cast<const AVDOVIMetadata*>(buf.doviMetadataBlob.data());
 
     const auto* header = av_dovi_get_header(dovi);
-    const auto* color  = av_dovi_get_color(dovi);
-
-        CLog::LogF(LOGDEBUG,
-               "LIBPLACEBO: DoVi frame rpuType={} rpuFormat={} vdrProfile={} vdrLevel={} "
-               "blFullRange={} blBitDepth={} elBitDepth={} vdrBitDepth={} "
-               "spatialResample={} elSpatialResample={} disableResidual={} "
-               "sourceMinPQ={} sourceMaxPQ={} sourceDiagonal={}",
-               header ? header->rpu_type : -1,
-               header ? header->rpu_format : -1,
-               header ? header->vdr_rpu_profile : -1,
-               header ? header->vdr_rpu_level : -1,
-               header ? header->bl_video_full_range_flag : -1,
-               header ? header->bl_bit_depth : -1,
-               header ? header->el_bit_depth : -1,
-               header ? header->vdr_bit_depth : -1,
-               header ? header->spatial_resampling_filter_flag : -1,
-               header ? header->el_spatial_resampling_filter_flag : -1,
-               header ? header->disable_residual_flag : -1,
-               color ? color->source_min_pq : -1,
-               color ? color->source_max_pq : -1,
-               color ? color->source_diagonal : -1);
 
     if (header && header->disable_residual_flag)
     {
       buf.plDoviMetadata = {};
-      pl_map_avdovi_metadata(&image.color, &image.repr,
-                       &buf.plDoviMetadata, dovi);
-
-      CLog::LogF(LOGDEBUG, "LIBPLACEBO: Dolby Vision reshape enabled");
-    }
-    else
-    {
-      CLog::LogF(LOGDEBUG,
-                 "LIBPLACEBO: Dolby Vision metadata present, reshape skipped");
+      pl_map_avdovi_metadata(&image.color, &image.repr, &buf.plDoviMetadata, dovi);
     }
   }
 #endif
+
   image.crop = {0.0f, 0.0f,
                 static_cast<float>(planes[0].texwidth),
                 static_cast<float>(planes[0].texheight)};

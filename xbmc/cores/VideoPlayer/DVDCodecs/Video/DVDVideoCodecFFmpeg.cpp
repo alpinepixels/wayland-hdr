@@ -1065,26 +1065,12 @@ bool CDVDVideoCodecFFmpeg::GetPictureCommon(VideoPicture* pVideoPicture)
 
   if (doviMeta || doviRpu)
   {
-    CLog::Log(LOGDEBUG,
-              "DOVI: frame side data detected metadata={} rpu={} color_trc={} hints_trc={} picture_trc={}",
-              doviMeta ? "yes" : "no",
-              doviRpu ? "yes" : "no",
-              static_cast<int>(m_pCodecContext->color_trc),
-              static_cast<int>(m_hints.colorTransferCharacteristic),
-              static_cast<int>(pVideoPicture->color_transfer));
-
     if (doviRpu)
     {
       pVideoPicture->doviRpuData.assign(doviRpu->data, doviRpu->data + doviRpu->size);
       pl_hdr_metadata hdr = {};
       pl_hdr_metadata_from_dovi_rpu(&hdr, doviRpu->data, doviRpu->size);
       pVideoPicture->doviMaxPqY = hdr.max_pq_y;
-
-      CLog::Log(LOGDEBUG,
-                "LIBPLACEBO: dovi_rpu maxCLL={} maxFALL={} maxPQY={}",
-                hdr.max_cll,
-                hdr.max_fall,
-                hdr.max_pq_y);
     }
 
     pVideoPicture->hdrType = StreamHdrType::HDR_TYPE_DOLBYVISION;
@@ -1176,26 +1162,6 @@ bool CDVDVideoCodecFFmpeg::GetPictureCommon(VideoPicture* pVideoPicture)
     if (sd)
     {
       AVDOVIMetadata* dovi = (AVDOVIMetadata*)sd->data;
-        const AVDOVIRpuDataHeader* doviHdr = av_dovi_get_header(dovi);
-        const AVDOVIColorMetadata* doviColor = av_dovi_get_color(dovi);
-
-        CLog::LogF(LOGDEBUG,
-                   "DOVI: codec frame rpuType={} rpuFormat={} vdrProfile={} vdrLevel={} "
-                   "blBitDepth={} elBitDepth={} vdrBitDepth={} elSpatialResample={} "
-                   "disableResidual={} sourceMinPQ={} sourceMaxPQ={} sourceDiagonal={}",
-                   doviHdr ? doviHdr->rpu_type : -1,
-                   doviHdr ? doviHdr->rpu_format : -1,
-                   doviHdr ? doviHdr->vdr_rpu_profile : -1,
-                   doviHdr ? doviHdr->vdr_rpu_level : -1,
-                   doviHdr ? doviHdr->bl_bit_depth : -1,
-                   doviHdr ? doviHdr->el_bit_depth : -1,
-                   doviHdr ? doviHdr->vdr_bit_depth : -1,
-                   doviHdr ? doviHdr->el_spatial_resampling_filter_flag : -1,
-                   doviHdr ? doviHdr->disable_residual_flag : -1,
-                   doviColor ? doviColor->source_min_pq : -1,
-                   doviColor ? doviColor->source_max_pq : -1,
-                   doviColor ? doviColor->source_diagonal : -1);
-
       pVideoPicture->doviMetadataBlob.assign(sd->data, sd->data + sd->size);
 
       const AVDOVIRpuDataHeader* hdr = av_dovi_get_header(dovi);

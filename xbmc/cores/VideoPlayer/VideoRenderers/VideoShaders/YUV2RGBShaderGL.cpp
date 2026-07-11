@@ -144,7 +144,6 @@ void BaseYUV2RGBGLSLShader::OnCompiledAndLinked()
   m_hToneP1 = glGetUniformLocation(ProgramHandle(), "m_toneP1");
   m_hLuminance = glGetUniformLocation(ProgramHandle(), "m_luminance");
   m_hDoviMaxPqY = glGetUniformLocation(ProgramHandle(), "m_doviMaxPqY");
-  CLog::Log(LOGDEBUG, "DOVI: m_hDoviMaxPqY={}", m_hDoviMaxPqY); 
   VerifyGLState();
 
   if (m_glslOutput)
