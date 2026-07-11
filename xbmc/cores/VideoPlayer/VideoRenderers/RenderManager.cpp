@@ -340,18 +340,33 @@ void CRenderManager::FrameMove()
     }
 
     // release all previous
-    for (std::deque<int>::iterator it = m_discard.begin(); it != m_discard.end(); )
+    for (auto it = m_discard.begin(); it != m_discard.end();)
     {
-      // renderer may want to keep the frame for postprocessing
-      if (!m_pRenderer->NeedBuffer(*it) || !m_bRenderGUI)
+      const RenderFrameHandle& frame = *it;
+
+      if (m_Queue[frame.index].generation != frame.generation)
       {
-        m_pRenderer->ReleaseBuffer(*it);
-        m_overlays.Release(*it);
-        m_free.push_back(*it);
+        CLog::LogF(LOGERROR,
+                   "stale render frame handle index={} generation={} currentGeneration={}",
+                   frame.index,
+                   frame.generation,
+                   m_Queue[frame.index].generation);
+        it = m_discard.erase(it);
+        continue;
+      }
+
+      // renderer may want to keep the frame for postprocessing
+      if (!m_pRenderer->NeedBuffer(frame.index) || !m_bRenderGUI)
+      {
+        m_pRenderer->ReleaseBuffer(frame.index);
+        m_overlays.Release(frame.index);
+        m_free.push_back(frame.index);
         it = m_discard.erase(it);
       }
       else
+      {
         ++it;
+      }
     }
 
     m_playerPort->UpdateRenderBuffers(m_queued.size(), m_discard.size(), m_free.size());
@@ -1049,7 +1064,7 @@ bool CRenderManager::AddVideoPicture(const VideoPicture& picture, volatile std::
   m.presentfield = displayField;
   m.presentmethod = presentmethod;
   m.pts = picture.pts;
-  m_queued.push_back(index);
+  m_queued.push_back({index, generation});
   m_free.pop_front();
   m_playerPort->UpdateRenderBuffers(m_queued.size(), m_discard.size(), m_free.size());
 
@@ -1138,7 +1153,7 @@ int CRenderManager::WaitForBuffer(volatile std::atomic_bool& bStop,
     double clock = m_dvdClock.GetClock();
     if (!m_queued.empty())
     {
-      int idx = m_queued.front();
+      int idx = m_queued.front().index;
       presenttime = m_Queue[idx].pts;
     }
     else
@@ -1196,7 +1211,7 @@ void CRenderManager::PrepareNextRender()
 
   double renderPts = frameOnScreen + m_displayLatency;
 
-  double nextFramePts = m_Queue[m_queued.front()].pts;
+  double nextFramePts = m_Queue[m_queued.front().index].pts;
   if (m_dvdClock.GetClockSpeed() < 0)
     nextFramePts = renderPts;
 
@@ -1230,7 +1245,8 @@ void CRenderManager::PrepareNextRender()
   bool combined = false;
   if (m_presentsourcePast >= 0)
   {
-    m_discard.push_back(m_presentsourcePast);
+    m_discard.push_back(
+        {m_presentsourcePast, m_Queue[m_presentsourcePast].generation});
     m_presentsourcePast = -1;
     combined = true;
   }
@@ -1239,7 +1255,7 @@ void CRenderManager::PrepareNextRender()
   {
     // see if any future queued frames are already due
     auto iter = m_queued.begin();
-    int idx = *iter;
+    RenderFrameHandle frame = *iter;
     ++iter;
     while (iter != m_queued.end())
     {
@@ -1248,21 +1264,24 @@ void CRenderManager::PrepareNextRender()
       // we are really late. The likelihood that we recover decreases the greater m_lateframes
       // get. Skipping a frame is easier than having decoder dropping one (lateframes > 10)
       double x = (m_lateframes <= 6) ? 0.98 : 0;
-      if (renderPts < m_Queue[*iter].pts + x * frametime)
+      if (renderPts < m_Queue[iter->index].pts + x * frametime)
         break;
-      idx = *iter;
+      frame = *iter;
       ++iter;
     }
 
+    const int idx = frame.index;
+
     // skip late frames
-    while (m_queued.front() != idx)
+    while (m_queued.front().index != idx)
     {
       if (m_presentsourcePast >= 0)
       {
-        m_discard.push_back(m_presentsourcePast);
+        m_discard.push_back(
+            {m_presentsourcePast, m_Queue[m_presentsourcePast].generation});
         m_QueueSkip++;
       }
-      m_presentsourcePast = m_queued.front();
+      m_presentsourcePast = m_queued.front().index;
       m_queued.pop_front();
     }
 
@@ -1274,7 +1293,7 @@ void CRenderManager::PrepareNextRender()
       m_lateframes = 0;
 
     m_presentstep = PRESENT_FLIP;
-    m_discard.push_back(m_presentsource);
+    m_discard.push_back({m_presentsource, m_Queue[m_presentsource].generation});
     m_presentsource = idx;
     m_queued.pop_front();
     m_presentpts = m_Queue[idx].pts - m_displayLatency;
@@ -1287,7 +1306,7 @@ void CRenderManager::PrepareNextRender()
     m_lateframes = 0;
     m_presentstep = PRESENT_FLIP;
     m_presentsourcePast = m_presentsource;
-    m_presentsource = m_queued.front();
+    m_presentsource = m_queued.front().index;
     m_queued.pop_front();
     m_presentpts = m_Queue[m_presentsource].pts - m_displayLatency - frametime / 2;
     m_presentevent.notifyAll();

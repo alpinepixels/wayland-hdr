@@ -206,6 +206,12 @@ protected:
   int m_QueueSize = 2;
   int m_QueueSkip = 0;
 
+  struct RenderFrameHandle
+  {
+    int index{-1};
+    uint64_t generation{0};
+  };
+
   struct SPresent
   {
     uint64_t generation{0};
@@ -217,8 +223,8 @@ protected:
   uint64_t m_nextPictureGeneration{1};
 
   std::deque<int> m_free;
-  std::deque<int> m_queued;
-  std::deque<int> m_discard;
+  std::deque<RenderFrameHandle> m_queued;
+  std::deque<RenderFrameHandle> m_discard;
 
   std::unique_ptr<VideoPicture> m_pConfigPicture;
 
