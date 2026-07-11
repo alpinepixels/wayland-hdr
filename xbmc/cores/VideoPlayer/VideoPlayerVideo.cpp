@@ -617,6 +617,12 @@ void CVideoPlayerVideo::UpdatePlayerInfo()
   m_processInfo.SetVideoQueueDataLevel(std::min(99, m_messageQueue.GetLevel(true)));
 }
 
+void CVideoPlayerVideo::AssignPictureIdentity(VideoPicture& picture)
+{
+  picture.identity.epoch = m_pictureEpoch;
+  picture.identity.sequence = ++m_pictureSequence;
+}
+
 bool CVideoPlayerVideo::ProcessDecoderOutput(double &frametime, double &pts)
 {
   CDVDVideoCodec::VCReturn decoderState = m_pVideoCodec->GetPicture(&m_picture);
@@ -684,6 +690,8 @@ bool CVideoPlayerVideo::ProcessDecoderOutput(double &frametime, double &pts)
   // check for a new picture
   if (decoderState == CDVDVideoCodec::VC_PICTURE)
   {
+    AssignPictureIdentity(m_picture);
+
     bool hasTimestamp = true;
 
     m_picture.iDuration = frametime;

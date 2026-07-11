@@ -19,9 +19,10 @@ extern "C" {
 #include <libavutil/mastering_display_metadata.h>
 }
 
-#include <vector>
-#include <string>
+#include <cstdint>
 #include <map>
+#include <string>
+#include <vector>
 
 class CSetting;
 
@@ -32,6 +33,22 @@ class CSetting;
 #define FRAME_TYPE_B     3
 #define FRAME_TYPE_D     4
 
+struct VideoPictureIdentity
+{
+  uint32_t epoch{0};
+  uint64_t sequence{0};
+
+  bool IsValid() const
+  {
+    return epoch != 0 && sequence != 0;
+  }
+
+  void Reset()
+  {
+    epoch = 0;
+    sequence = 0;
+  }
+};
 
 // should be entirely filled by all codecs
 struct VideoPicture
@@ -45,6 +62,7 @@ public:
   bool IsSameParams(const VideoPicture& pic) const;
 
   CVideoBuffer *videoBuffer = nullptr;
+  VideoPictureIdentity identity;
 
   double pts; // timestamp in seconds, used in the CVideoPlayer class to keep track of pts
   double dts;
