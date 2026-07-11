@@ -43,6 +43,11 @@ void CRenderManager::CClockSync::Reset()
 
 unsigned int CRenderManager::m_nextCaptureId = 0;
 
+std::string CRenderManager::RenderFrameHandle::ToString() const
+{
+  return StringUtils::Format("frame {}:{}", index, generation);
+}
+
 CRenderManager::CRenderManager(CDVDClock &clock, IRenderMsg *player) :
   m_dvdClock(clock),
   m_playerPort(player)

@@ -24,6 +24,7 @@
 #include <deque>
 #include <list>
 #include <map>
+#include <string>
 
 #include "PlatformDefs.h"
 
@@ -213,6 +214,17 @@ protected:
   {
     int index{-1};
     uint64_t generation{0};
+
+    bool Valid() const { return index >= 0 && generation != 0; }
+
+    bool operator==(const RenderFrameHandle& other) const
+    {
+      return index == other.index && generation == other.generation;
+    }
+
+    bool operator!=(const RenderFrameHandle& other) const { return !(*this == other); }
+
+    std::string ToString() const;
   };
 
   struct SPresent
