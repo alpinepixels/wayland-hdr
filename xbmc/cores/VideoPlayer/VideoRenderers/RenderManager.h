@@ -276,6 +276,8 @@ protected:
       frame.handle = RenderFrameHandle::ReservedPresentation();
       return frame;
     }
+
+    std::string ToString() const;
   };
 
   RenderFrameHandle m_backendHandles[NUM_BUFFERS]{};

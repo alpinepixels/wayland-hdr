@@ -45,7 +45,16 @@ unsigned int CRenderManager::m_nextCaptureId = 0;
 
 std::string CRenderManager::RenderFrameHandle::ToString() const
 {
-  return StringUtils::Format("frame {}:{}", index, generation);
+  return StringUtils::Format("slot {}:{}", index, generation);
+}
+
+std::string CRenderManager::PresentationFrame::ToString() const
+{
+  if (!identity.IsValid())
+    return StringUtils::Format("invalid frame -> {}", handle.ToString());
+
+  return StringUtils::Format(
+      "frame {}:{} -> {}", identity.epoch, identity.sequence, handle.ToString());
 }
 
 CRenderManager::CRenderManager(CDVDClock &clock, IRenderMsg *player) :
@@ -358,12 +367,14 @@ void CRenderManager::FrameMove()
         {
           CLog::LogF(LOGERROR,
                      "stale retiring presentation {} currentGeneration={}",
-                     handle.ToString(),
+                     retiringFrame.ToString(),
                      m_backendHandles[handle.index].generation);
         }
         else
         {
-          CLog::LogF(LOGERROR, "invalid retiring presentation {}", handle.ToString());
+          CLog::LogF(LOGERROR,
+                     "invalid retiring presentation {}",
+                     retiringFrame.ToString());
         }
 
         it = m_retiring.erase(it);
@@ -1279,7 +1290,7 @@ void CRenderManager::PrepareNextRender()
   {
     CLog::LogF(LOGERROR,
                "queued presentation frame is no longer current: {}",
-               nextFrame.handle.ToString());
+               nextFrame.ToString());
 
     m_retiring.emplace_back(nextFrame);
     m_queued.pop_front();
@@ -1347,7 +1358,7 @@ void CRenderManager::PrepareNextRender()
       {
         CLog::LogF(LOGERROR,
                    "queued presentation frame is no longer current: {}",
-                   iter->handle.ToString());
+                   iter->ToString());
 
         m_retiring.emplace_back(*iter);
         m_queued.erase(iter);
@@ -1465,7 +1476,7 @@ std::string CRenderManager::GetRenderBufferState() const
     if (it != m_queued.cbegin())
       queued += ", ";
 
-    queued += it->handle.ToString();
+    queued += it->ToString();
   }
   queued += "]";
 
@@ -1475,7 +1486,7 @@ std::string CRenderManager::GetRenderBufferState() const
     if (it != m_retiring.cbegin())
       retiring += ", ";
 
-    retiring += it->frame.handle.ToString();
+    retiring += it->frame.ToString();
   }
   retiring += "]";
 
@@ -1486,8 +1497,8 @@ std::string CRenderManager::GetRenderBufferState() const
       free,
       queued,
       retiring,
-      m_presentsource.handle.ToString(),
-      m_presentsourcePast.handle.ToString(),
+      m_presentsource.ToString(),
+      m_presentsourcePast.ToString(),
       static_cast<int>(m_presentstep),
       m_bRenderGUI,
       static_cast<bool>(m_showVideo),
