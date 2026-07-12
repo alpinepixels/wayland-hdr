@@ -350,7 +350,7 @@ void CRenderManager::FrameMove()
     {
       const RenderFrameHandle& frame = *it;
 
-      if (!IsCurrentFrame(frame))
+      if (!GetPresentationFrame(frame))
       {
         if (frame.QueueIndexValid(m_QueueSize))
         {
@@ -1270,7 +1270,21 @@ void CRenderManager::PrepareNextRender()
 
   double renderPts = frameOnScreen + m_displayLatency;
 
-  double nextFramePts = m_Queue[m_queued.front().index].pts;
+  const PresentationFrame* nextFrame = GetPresentationFrame(m_queued.front());
+  if (!nextFrame)
+  {
+    CLog::LogF(LOGERROR,
+               "queued presentation frame is no longer current: {}",
+               m_queued.front().ToString());
+
+    m_discard.push_back(m_queued.front());
+    m_queued.pop_front();
+    m_presentstep = m_queued.empty() ? PRESENT_IDLE : PRESENT_READY;
+    m_presentevent.notifyAll();
+    return;
+  }
+
+  double nextFramePts = nextFrame->pts;
   if (m_dvdClock.GetClockSpeed() < 0)
     nextFramePts = renderPts;
 
@@ -1315,6 +1329,7 @@ void CRenderManager::PrepareNextRender()
     // see if any future queued frames are already due
     auto iter = m_queued.begin();
     RenderFrameHandle frame = *iter;
+    const PresentationFrame* selectedFrame = nextFrame;
     ++iter;
     while (iter != m_queued.end())
     {
@@ -1323,13 +1338,29 @@ void CRenderManager::PrepareNextRender()
       // we are really late. The likelihood that we recover decreases the greater m_lateframes
       // get. Skipping a frame is easier than having decoder dropping one (lateframes > 10)
       double x = (m_lateframes <= 6) ? 0.98 : 0;
-      if (renderPts < m_Queue[iter->index].pts + x * frametime)
+      const PresentationFrame* queuedFrame = GetPresentationFrame(*iter);
+      if (!queuedFrame)
+      {
+        CLog::LogF(LOGERROR,
+                   "queued presentation frame is no longer current: {}",
+                   iter->ToString());
+
+        m_discard.push_back(*iter);
+        m_queued.erase(iter);
+        m_presentstep = PRESENT_READY;
+        m_presentevent.notifyAll();
+        return;
+      }
+
+      if (renderPts < queuedFrame->pts + x * frametime)
         break;
+
       frame = *iter;
+      selectedFrame = queuedFrame;
       ++iter;
     }
 
-    const int idx = frame.index;
+    const int idx = selectedFrame->handle.index;
 
     // skip late frames
     while (m_queued.front().index != idx)
@@ -1346,7 +1377,7 @@ void CRenderManager::PrepareNextRender()
       m_queued.pop_front();
     }
 
-    int lateframes = static_cast<int>((renderPts - m_Queue[idx].pts) *
+    int lateframes = static_cast<int>((renderPts - selectedFrame->pts) *
                                       static_cast<double>(m_fps / DVD_TIME_BASE));
     if (lateframes)
       m_lateframes += lateframes;
@@ -1357,9 +1388,9 @@ void CRenderManager::PrepareNextRender()
 
     m_presentstep = PRESENT_FLIP;
     m_discard.push_back(previousFrame);
-    m_presentsource = frame;
+    m_presentsource = selectedFrame->handle;
     m_queued.pop_front();
-    m_presentpts = m_Queue[m_presentsource.index].pts - m_displayLatency;
+    m_presentpts = selectedFrame->pts - m_displayLatency;
 
     m_presentevent.notifyAll();
 
@@ -1372,10 +1403,9 @@ void CRenderManager::PrepareNextRender()
 
     m_presentstep = PRESENT_FLIP;
     m_presentsourcePast = previousFrame;
-    m_presentsource = m_queued.front();
+    m_presentsource = nextFrame->handle;
     m_queued.pop_front();
-    m_presentpts =
-        m_Queue[m_presentsource.index].pts - m_displayLatency - frametime / 2;
+    m_presentpts = nextFrame->pts - m_displayLatency - frametime / 2;
 
     m_presentevent.notifyAll();
   }
@@ -1396,15 +1426,21 @@ void CRenderManager::DiscardBuffer()
   m_presentevent.notifyAll();
 }
 
-bool CRenderManager::IsCurrentFrame(const RenderFrameHandle& frame) const
+const CRenderManager::PresentationFrame* CRenderManager::GetPresentationFrame(
+    const RenderFrameHandle& handle) const
 {
-  if (!frame.QueueIndexValid(m_QueueSize))
-    return false;
+  if (!handle.QueueIndexValid(m_QueueSize))
+    return nullptr;
 
-  if (frame.IsReservedPresentation())
-    return true;
+  const PresentationFrame& frame = m_Queue[handle.index];
 
-  return frame.HasGeneration() && m_Queue[frame.index].handle == frame;
+  if (handle.IsReservedPresentation())
+    return &frame;
+
+  if (!handle.HasGeneration() || frame.handle != handle)
+    return nullptr;
+
+  return &frame;
 }
 
 std::string CRenderManager::GetRenderBufferState() const

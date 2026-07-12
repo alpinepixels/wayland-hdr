@@ -276,7 +276,7 @@ protected:
   bool m_forceNext = false;
   RenderFrameHandle m_presentsource{RenderFrameHandle::ReservedPresentation()};
   RenderFrameHandle m_presentsourcePast;
-  bool IsCurrentFrame(const RenderFrameHandle& frame) const;
+  const PresentationFrame* GetPresentationFrame(const RenderFrameHandle& handle) const;
   std::string GetRenderBufferState() const;
   XbmcThreads::ConditionVariable m_presentevent;
   CEvent m_flushEvent;
