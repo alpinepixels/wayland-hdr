@@ -1328,7 +1328,6 @@ void CRenderManager::PrepareNextRender()
   {
     // see if any future queued frames are already due
     auto iter = m_queued.begin();
-    RenderFrameHandle frame = *iter;
     const PresentationFrame* selectedFrame = nextFrame;
     ++iter;
     while (iter != m_queued.end())
@@ -1355,7 +1354,6 @@ void CRenderManager::PrepareNextRender()
       if (renderPts < queuedFrame->pts + x * frametime)
         break;
 
-      frame = *iter;
       selectedFrame = queuedFrame;
       ++iter;
     }
