@@ -1195,9 +1195,12 @@ bool CVideoPlayer::ReadPacket(DemuxPacket*& packet, CDemuxStream*& stream)
 
     if(packet)
     {
-      UpdateCorrection(packet, m_offset_pts);
-      if(packet->iStreamId < 0)
-        return true;
+    packet->m_sourcePts = packet->pts;
+    packet->m_sourceDts = packet->dts;
+    UpdateCorrection(packet, m_offset_pts);
+
+    if(packet->iStreamId < 0)
+      return true;
 
       stream = m_pSubtitleDemuxer->GetStream(packet->demuxerId, packet->iStreamId);
       if (!stream)
@@ -1240,6 +1243,8 @@ bool CVideoPlayer::ReadPacket(DemuxPacket*& packet, CDemuxStream*& stream)
       return true;
     }
 
+    packet->m_sourcePts = packet->pts;
+    packet->m_sourceDts = packet->dts;
     UpdateCorrection(packet, m_offset_pts);
 
     if(packet->iStreamId < 0)

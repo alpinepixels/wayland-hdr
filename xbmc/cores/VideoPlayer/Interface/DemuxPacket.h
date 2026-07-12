@@ -41,6 +41,12 @@ extern "C"
       cryptoInfo = nullptr;
     }
 
+    //! @brief Original PTS supplied by the demuxer before VideoPlayer timeline correction.
+    double m_sourcePts{DVD_NOPTS_VALUE};
+
+    //! @brief Original DTS supplied by the demuxer before VideoPlayer timeline correction.
+    double m_sourceDts{DVD_NOPTS_VALUE};
+
     //! @brief PTS offset correction applied to the PTS and DTS.
     double m_ptsOffsetCorrection{0};
   };
