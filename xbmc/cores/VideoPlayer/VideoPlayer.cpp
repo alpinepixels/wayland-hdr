@@ -2465,16 +2465,20 @@ bool CVideoPlayer::CheckPlayerInit(CCurrentStream& current)
 void CVideoPlayer::TimelineNormalizer::Reset()
 {
   m_offset = 0.0;
+  ++m_generation;
 }
 
 void CVideoPlayer::TimelineNormalizer::Apply(DemuxPacket* packet) const
 {
+  packet->m_timelineGeneration = m_generation;
   ApplyCorrection(packet, m_offset);
 }
 
 void CVideoPlayer::TimelineNormalizer::AddCorrection(DemuxPacket* packet, double correction)
 {
   m_offset += correction;
+  ++m_generation;
+  packet->m_timelineGeneration = m_generation;
   ApplyCorrection(packet, correction);
 }
 

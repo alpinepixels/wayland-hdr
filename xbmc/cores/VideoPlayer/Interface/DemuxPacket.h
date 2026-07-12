@@ -47,6 +47,9 @@ extern "C"
     //! @brief Original DTS supplied by the demuxer before VideoPlayer timeline correction.
     double m_sourceDts{DVD_NOPTS_VALUE};
 
+    //! @brief Identity of the timeline normalization context that produced PTS and DTS.
+    uint64_t m_timelineGeneration{0};
+
     //! @brief Total PTS offset correction applied to the PTS and DTS.
     double m_ptsOffsetCorrection{0};
   };

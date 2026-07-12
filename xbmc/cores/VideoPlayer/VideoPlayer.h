@@ -577,10 +577,16 @@ protected:
     void AddCorrection(DemuxPacket* packet, double correction);
     double ToSource(double timestamp) const;
 
+    uint64_t Generation() const
+    {
+      return m_generation;
+    }
+
   private:
     static void ApplyCorrection(DemuxPacket* packet, double correction);
 
     double m_offset{0.0};
+    uint64_t m_generation{1};
   } m_timeline;
 
   CDVDMessageQueue m_messenger;
