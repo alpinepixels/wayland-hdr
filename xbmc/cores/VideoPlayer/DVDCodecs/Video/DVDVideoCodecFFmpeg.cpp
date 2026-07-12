@@ -32,6 +32,15 @@
 #include <memory>
 #include <mutex>
 
+namespace
+{
+struct VideoPacketIdentity
+{
+  uint32_t pictureEpoch{0};
+  uint64_t timelineGeneration{0};
+};
+}
+
 extern "C" {
 #include <libavcodec/defs.h>
 #include <libavfilter/avfilter.h>
@@ -610,7 +619,7 @@ bool CDVDVideoCodecFFmpeg::AddData(const DemuxPacket &packet)
   }
 
 #if LIBAVCODEC_VERSION_MAJOR >= 60
-  avpkt->opaque_ref = av_buffer_alloc(sizeof(m_pictureEpoch));
+  avpkt->opaque_ref = av_buffer_alloc(sizeof(VideoPacketIdentity));
   if (!avpkt->opaque_ref)
   {
     CLog::Log(LOGERROR, "CDVDVideoCodecFFmpeg::{} - opaque_ref allocation failed", __FUNCTION__);
@@ -618,7 +627,9 @@ bool CDVDVideoCodecFFmpeg::AddData(const DemuxPacket &packet)
     return false;
   }
 
-  *reinterpret_cast<uint32_t*>(avpkt->opaque_ref->data) = m_pictureEpoch;
+  auto* packetIdentity = reinterpret_cast<VideoPacketIdentity*>(avpkt->opaque_ref->data);
+  packetIdentity->pictureEpoch = m_pictureEpoch;
+  packetIdentity->timelineGeneration = packet.m_timelineGeneration;
 #endif
 
   avpkt->data = packet.pData;
@@ -1005,11 +1016,15 @@ bool CDVDVideoCodecFFmpeg::GetPictureCommon(VideoPicture* pVideoPicture)
     return false;
 
   uint32_t pictureEpoch = m_pictureEpoch;
+  uint64_t timelineGeneration = 0;
 
 #if LIBAVCODEC_VERSION_MAJOR >= 60
-  if (m_pFrame->opaque_ref && m_pFrame->opaque_ref->size == sizeof(uint32_t))
+  if (m_pFrame->opaque_ref && m_pFrame->opaque_ref->size == sizeof(VideoPacketIdentity))
   {
-    pictureEpoch = *reinterpret_cast<const uint32_t*>(m_pFrame->opaque_ref->data);
+    const auto* packetIdentity =
+        reinterpret_cast<const VideoPacketIdentity*>(m_pFrame->opaque_ref->data);
+    pictureEpoch = packetIdentity->pictureEpoch;
+    timelineGeneration = packetIdentity->timelineGeneration;
   }
 #endif
 
@@ -1019,6 +1034,7 @@ bool CDVDVideoCodecFFmpeg::GetPictureCommon(VideoPicture* pVideoPicture)
 
   pVideoPicture->identity.epoch = pictureEpoch;
   pVideoPicture->identity.sequence = m_pictureSequence;
+  pVideoPicture->identity.timelineGeneration = timelineGeneration;
 
   pVideoPicture->iWidth = m_pFrame->width;
   pVideoPicture->iHeight = m_pFrame->height;

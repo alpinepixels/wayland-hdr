@@ -37,6 +37,7 @@ struct VideoPictureIdentity
 {
   uint32_t epoch{0};
   uint64_t sequence{0};
+  uint64_t timelineGeneration{0};
 
   bool IsValid() const
   {
@@ -47,6 +48,7 @@ struct VideoPictureIdentity
   {
     epoch = 0;
     sequence = 0;
+    timelineGeneration = 0;
   }
 };
 
