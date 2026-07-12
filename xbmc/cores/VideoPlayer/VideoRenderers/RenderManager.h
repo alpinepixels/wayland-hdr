@@ -247,27 +247,33 @@ protected:
     std::string ToString() const;
   };
 
-  struct PresentationFrame
-  {
-    RenderFrameHandle handle;
-    VideoPictureIdentity pictureIdentity;
-    double pts{DVD_NOPTS_VALUE};
-    EFIELDSYNC presentField{FS_NONE};
-    EPRESENTMETHOD presentMethod{PRESENT_METHOD_SINGLE};
-
-    static PresentationFrame ReservedPresentation()
+    struct PresentationFrame
     {
-      PresentationFrame frame;
-      frame.handle = RenderFrameHandle::ReservedPresentation();
-      return frame;
-    }
-  } m_Queue[NUM_BUFFERS]{};
+      RenderFrameHandle handle;
+      double pts{DVD_NOPTS_VALUE};
+      EFIELDSYNC presentField{FS_NONE};
+      EPRESENTMETHOD presentMethod{PRESENT_METHOD_SINGLE};
+
+      static PresentationFrame ReservedPresentation()
+      {
+        PresentationFrame frame;
+        frame.handle = RenderFrameHandle::ReservedPresentation();
+        return frame;
+      }
+    } m_backendSlots[NUM_BUFFERS]{};
+
+  struct RetiringPresentation
+  {
+    explicit RetiringPresentation(const PresentationFrame& presentation) : frame(presentation) {}
+
+    PresentationFrame frame;
+  };
 
   uint64_t m_nextPictureGeneration{1};
 
   std::deque<int> m_free;
   std::deque<PresentationFrame> m_queued;
-  std::deque<RenderFrameHandle> m_discard;
+  std::deque<RetiringPresentation> m_retiring;
 
   std::unique_ptr<VideoPicture> m_pConfigPicture;
 
@@ -278,12 +284,19 @@ protected:
   int m_NumberBuffers = 0;
   int m_lateframes = -1;
   double m_presentpts = 0.0;
+  double m_lastRenderPts{DVD_NOPTS_VALUE};
+  double m_lastNextFramePts{DVD_NOPTS_VALUE};
   EPRESENTSTEP m_presentstep = PRESENT_IDLE;
+  uint64_t m_frameMoveCount{0};
+  uint64_t m_prepareNextRenderCount{0};
+  uint64_t m_presentFlipCount{0};
+  uint64_t m_renderCount{0};
   XbmcThreads::EndTime<> m_presentTimer;
   bool m_forceNext = false;
+  bool m_forceNextFrame = false;
   PresentationFrame m_presentsource{PresentationFrame::ReservedPresentation()};
   PresentationFrame m_presentsourcePast;
-  const PresentationFrame* GetPresentationFrame(const RenderFrameHandle& handle) const;
+  bool IsPresentationHandleCurrent(const RenderFrameHandle& handle) const;
   std::string GetRenderBufferState() const;
   XbmcThreads::ConditionVariable m_presentevent;
   CEvent m_flushEvent;
