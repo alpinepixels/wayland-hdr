@@ -720,9 +720,10 @@ bool CVideoPlayerVideo::ProcessDecoderOutput(double &frametime, double &pts)
     {
       CLog::Log(LOGERROR,
                 "CVideoPlayerVideo - decoder returned picture with invalid identity epoch={} "
-                "sequence={}",
+                "sequence={} timeline={}",
                 m_picture.identity.epoch,
-                m_picture.identity.sequence);
+                m_picture.identity.sequence,
+                m_picture.identity.timelineGeneration);
 
       if (m_picture.videoBuffer)
       {
@@ -735,11 +736,14 @@ bool CVideoPlayerVideo::ProcessDecoderOutput(double &frametime, double &pts)
 
     if (m_picture.identity.epoch != m_pictureEpoch)
     {
-      CLog::Log(LOGWARNING,
-                "CVideoPlayerVideo - dropping stale decoder picture frame={}:{} currentEpoch={}",
-                m_picture.identity.epoch,
-                m_picture.identity.sequence,
-                m_pictureEpoch);
+      CLog::Log(
+          LOGWARNING,
+          "CVideoPlayerVideo - dropping stale decoder picture frame={}:{} timeline={} "
+          "currentEpoch={}",
+          m_picture.identity.epoch,
+          m_picture.identity.sequence,
+          m_picture.identity.timelineGeneration,
+          m_pictureEpoch);
 
       if (m_picture.videoBuffer)
       {

@@ -51,10 +51,16 @@ std::string CRenderManager::RenderFrameHandle::ToString() const
 std::string CRenderManager::PresentationFrame::ToString() const
 {
   if (!identity.IsValid())
-    return StringUtils::Format("invalid frame -> {}", handle.ToString());
+  {
+    return StringUtils::Format(
+        "invalid frame timeline={} -> {}", identity.timelineGeneration, handle.ToString());
+  }
 
-  return StringUtils::Format(
-      "frame {}:{} -> {}", identity.epoch, identity.sequence, handle.ToString());
+  return StringUtils::Format("frame {}:{} timeline={} -> {}",
+                             identity.epoch,
+                             identity.sequence,
+                             identity.timelineGeneration,
+                             handle.ToString());
 }
 
 CRenderManager::CRenderManager(CDVDClock &clock, IRenderMsg *player) :
