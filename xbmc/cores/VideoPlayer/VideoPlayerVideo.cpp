@@ -86,7 +86,7 @@ CVideoPlayerVideo::CVideoPlayerVideo(CDVDClock* pClock,
 
 CVideoPlayerVideo::~CVideoPlayerVideo()
 {
-  m_bAbortOutput = true;
+  AbortOutput();
   StopThread();
 }
 
@@ -253,7 +253,7 @@ void CVideoPlayerVideo::CloseStream(bool bWaitForBuffers)
   // wait for decode_video thread to end
   CLog::Log(LOGINFO, "waiting for video thread to exit");
 
-  m_bAbortOutput = true;
+  AbortOutput();
   StopThread();
 
   m_messageQueue.End();
@@ -284,16 +284,28 @@ bool CVideoPlayerVideo::IsInited() const
   return m_messageQueue.IsInited();
 }
 
+inline void CVideoPlayerVideo::AbortOutput()
+{
+  m_bAbortOutput = true;
+  m_renderManager.NotifyWaitForBuffer();
+}
+
 inline void CVideoPlayerVideo::SendMessage(std::shared_ptr<CDVDMsg> pMsg, int priority)
 {
-  m_messageQueue.Put(pMsg, priority);
+  const MsgQueueReturnCode result = m_messageQueue.Put(pMsg, priority);
   m_processInfo.SetLevelVQ(m_messageQueue.GetLevel());
+
+  if (result == MSGQ_OK && priority > 0)
+    m_renderManager.NotifyWaitForBuffer();
 }
 
 inline void CVideoPlayerVideo::SendMessageBack(const std::shared_ptr<CDVDMsg>& pMsg, int priority)
 {
-  m_messageQueue.PutBack(pMsg, priority);
+  const MsgQueueReturnCode result = m_messageQueue.PutBack(pMsg, priority);
   m_processInfo.SetLevelVQ(m_messageQueue.GetLevel());
+
+  if (result == MSGQ_OK && priority > 0)
+    m_renderManager.NotifyWaitForBuffer();
 }
 
 inline void CVideoPlayerVideo::FlushMessages()
@@ -816,7 +828,7 @@ void CVideoPlayerVideo::Flush(bool sync)
   /* and any demux packet that has been taken out of queue need to */
   /* be disposed of before we flush */
   SendMessage(std::make_shared<CDVDMsgBool>(CDVDMsg::GENERAL_FLUSH, sync), 1);
-  m_bAbortOutput = true;
+  AbortOutput();
 }
 
 void CVideoPlayerVideo::ProcessOverlays(const VideoPicture* pSource, double pts)
@@ -948,12 +960,20 @@ CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture(const VideoPict
   // don't wait when going ff
   if (m_speed > DVD_PLAYSPEED_NORMAL)
     maxWaitTime = std::max(timeToDisplay, 0ms);
-  int buffer = m_renderManager.WaitForBuffer(m_bAbortOutput, maxWaitTime);
-  if (buffer < 0)
+  const CRenderManager::BufferWaitResult waitResult = m_renderManager.WaitForBuffer(
+      m_bAbortOutput,
+      maxWaitTime,
+      [this]() { return m_messageQueue.HasPriorityMessages(); });
+
+  switch (waitResult)
   {
-    if (m_speed != DVD_PLAYSPEED_PAUSE && !m_bAbortOutput)
-      CLog::Log(LOGWARNING, "{} - timeout waiting for buffer", __FUNCTION__);
-    return OUTPUT_AGAIN;
+    case CRenderManager::BufferWaitResult::AVAILABLE:
+      break;
+
+    case CRenderManager::BufferWaitResult::TIMEOUT:
+    case CRenderManager::BufferWaitResult::INTERRUPTED:
+    case CRenderManager::BufferWaitResult::ABORTED:
+      return OUTPUT_AGAIN;
   }
 
   ProcessOverlays(pPicture, pPicture->pts);

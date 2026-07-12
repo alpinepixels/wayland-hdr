@@ -326,11 +326,9 @@ void CRenderManager::FrameMove()
   {
     std::unique_lock lock2(m_presentlock);
 
-    ++m_frameMoveCount;
 
     if (m_queued.empty())
     {
-      TracePresentStep(m_presentstep, PRESENT_IDLE, "FrameMove queue empty");
       m_presentstep = PRESENT_IDLE;
     }
     else
@@ -343,7 +341,6 @@ void CRenderManager::FrameMove()
 
     if (m_presentstep == PRESENT_FLIP)
     {
-      TracePresentStep(m_presentstep, PRESENT_FRAME, "FrameMove begin presentation");
       m_presentstep = PRESENT_FRAME;
       m_presentevent.notifyAll();
     }
@@ -794,11 +791,11 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
 
   if (!gui || m_pRenderer->IsGuiLayer())
   {
-    SPresent& m = m_Queue[m_presentsource.index];
+    const SPresent& m = m_Queue[m_presentsource.index];
 
-    if( m.presentmethod == PRESENT_METHOD_BOB )
+    if (m.presentmethod == PRESENT_METHOD_BOB)
       PresentFields(clear, flags, alpha);
-    else if( m.presentmethod == PRESENT_METHOD_BLEND )
+    else if (m.presentmethod == PRESENT_METHOD_BLEND)
       PresentBlend(clear, flags, alpha);
     else
       PresentSingle(clear, flags, alpha);
@@ -859,24 +856,20 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
     {
       if (m.presentmethod == PRESENT_METHOD_BOB)
       {
-        TracePresentStep(m_presentstep, PRESENT_FRAME2, "Render first field complete");
         m_presentstep = PRESENT_FRAME2;
       }
       else
       {
-        TracePresentStep(m_presentstep, PRESENT_IDLE, "Render frame complete");
         m_presentstep = PRESENT_IDLE;
       }
     }
     else if (m_presentstep == PRESENT_FRAME2)
     {
-      TracePresentStep(m_presentstep, PRESENT_IDLE, "Render second field complete");
       m_presentstep = PRESENT_IDLE;
     }
 
     if (m_presentstep == PRESENT_IDLE && !m_queued.empty())
     {
-      TracePresentStep(m_presentstep, PRESENT_READY, "Render queued frame available");
       m_presentstep = PRESENT_READY;
     }
 
@@ -1057,6 +1050,7 @@ bool CRenderManager::AddVideoPicture(const VideoPicture& picture, volatile std::
       return false;
 
     generation = m_nextPictureGeneration++;
+
     m_pRenderer->AddVideoPicture(picture, index, generation);
   }
 
@@ -1101,6 +1095,7 @@ bool CRenderManager::AddVideoPicture(const VideoPicture& picture, volatile std::
 
 
   SPresent& m = m_Queue[index];
+  m.pictureIdentity = picture.identity;
   m.generation = generation;
   m.presentfield = displayField;
   m.presentmethod = presentmethod;
@@ -1112,7 +1107,6 @@ bool CRenderManager::AddVideoPicture(const VideoPicture& picture, volatile std::
   // signal to any waiters to check state
   if (m_presentstep == PRESENT_IDLE)
   {
-    TracePresentStep(m_presentstep, PRESENT_READY, "AddVideoPicture queued frame");
     m_presentstep = PRESENT_READY;
     m_presentevent.notifyAll();
   }
@@ -1181,8 +1175,15 @@ void CRenderManager::SetActiveRenderMethod(int method)
     m_activeRenderMethod = method;
 }
 
-int CRenderManager::WaitForBuffer(volatile std::atomic_bool& bStop,
-                                  std::chrono::milliseconds timeout)
+void CRenderManager::NotifyWaitForBuffer()
+{
+  m_presentevent.notifyAll();
+}
+
+CRenderManager::BufferWaitResult CRenderManager::WaitForBuffer(
+    volatile std::atomic_bool& bStop,
+    std::chrono::milliseconds timeout,
+    const std::function<bool()>& interrupt)
 {
   std::unique_lock lock(m_presentlock);
 
@@ -1199,7 +1200,9 @@ int CRenderManager::WaitForBuffer(volatile std::atomic_bool& bStop,
       presenttime = m_Queue[idx].pts;
     }
     else
+    {
       presenttime = clock + 0.02;
+    }
 
     auto sleeptime = std::chrono::milliseconds(static_cast<int>((presenttime - clock) * 1000));
     if (sleeptime < 0ms)
@@ -1207,32 +1210,37 @@ int CRenderManager::WaitForBuffer(volatile std::atomic_bool& bStop,
     sleeptime = std::min(sleeptime, 20ms);
     m_presentevent.wait(lock, sleeptime);
     DiscardBuffer();
-    return 0;
+    return BufferWaitResult::AVAILABLE;
   }
 
   XbmcThreads::EndTime<> endtime{timeout};
-  while(m_free.empty())
+  while (m_free.empty())
   {
-    m_presentevent.wait(lock, std::min(50ms, timeout));
-    if (endtime.IsTimePast() || bStop)
-    {
-      if (!bStop)
-      {
-        CLog::LogF(LOGWARNING,
-                   "timeout after {} ms: {}",
-                   timeout.count(),
-                   GetRenderBufferState());
-      }
+    if (interrupt && interrupt())
+      return BufferWaitResult::INTERRUPTED;
 
-      return -1;
+    if (bStop)
+      return BufferWaitResult::ABORTED;
+
+    if (endtime.IsTimePast())
+    {
+      CLog::LogF(LOGWARNING,
+                 "timed out after {} ms waiting for a render buffer: {}",
+                 timeout.count(),
+                 GetRenderBufferState());
+
+      return BufferWaitResult::TIMEOUT;
     }
+
+    m_presentevent.wait(lock, endtime.GetTimeLeft(), [&]() {
+      return !m_free.empty() || bStop || (interrupt && interrupt());
+    });
   }
 
   // make sure overlay buffer is released, this won't happen on AddOverlay
   m_overlays.Release(m_free.front());
 
-  // return buffer level
-  return m_queued.size() + m_discard.size();
+  return BufferWaitResult::AVAILABLE;
 }
 
 void CRenderManager::PrepareNextRender()
@@ -1240,7 +1248,6 @@ void CRenderManager::PrepareNextRender()
   if (m_queued.empty())
   {
     CLog::Log(LOGERROR, "CRenderManager::PrepareNextRender - asked to prepare with nothing available");
-    TracePresentStep(m_presentstep, PRESENT_IDLE, "PrepareNextRender queue empty");
     m_presentstep = PRESENT_IDLE;
     m_presentevent.notifyAll();
     return;
@@ -1287,10 +1294,6 @@ void CRenderManager::PrepareNextRender()
     m_dvdClock.SetVsyncAdjust(0);
   }
 
-  ++m_prepareNextCount;
-  m_lastFrameOnScreen = frameOnScreen;
-  m_lastRenderPts = renderPts;
-  m_lastNextFramePts = nextFramePts;
 
   CLog::LogFC(LOGDEBUG, LOGAVTIMING,
               "frameOnScreen: {:f} renderPts: {:f} nextFramePts: {:f} -> diff: {:f}  render: {} "
@@ -1330,12 +1333,15 @@ void CRenderManager::PrepareNextRender()
     // skip late frames
     while (m_queued.front().index != idx)
     {
+      const RenderFrameHandle skippedFrame = m_queued.front();
+
       if (m_presentsourcePast.index >= 0)
       {
         m_discard.push_back(m_presentsourcePast);
         m_QueueSkip++;
       }
-      m_presentsourcePast = m_queued.front();
+
+      m_presentsourcePast = skippedFrame;
       m_queued.pop_front();
     }
 
@@ -1346,12 +1352,14 @@ void CRenderManager::PrepareNextRender()
     else
       m_lateframes = 0;
 
-    TracePresentStep(m_presentstep, PRESENT_FLIP, "PrepareNextRender frame due");
+    const RenderFrameHandle previousFrame = m_presentsource;
+
     m_presentstep = PRESENT_FLIP;
-    m_discard.push_back(m_presentsource);
+    m_discard.push_back(previousFrame);
     m_presentsource = frame;
     m_queued.pop_front();
     m_presentpts = m_Queue[m_presentsource.index].pts - m_displayLatency;
+
     m_presentevent.notifyAll();
 
     m_playerPort->UpdateRenderBuffers(m_queued.size(), m_discard.size(), m_free.size());
@@ -1359,13 +1367,15 @@ void CRenderManager::PrepareNextRender()
   else if (!combined && renderPts > (nextFramePts - frametime))
   {
     m_lateframes = 0;
-    TracePresentStep(m_presentstep, PRESENT_FLIP, "PrepareNextRender blend window");
+    const RenderFrameHandle previousFrame = m_presentsource;
+
     m_presentstep = PRESENT_FLIP;
-    m_presentsourcePast = m_presentsource;
+    m_presentsourcePast = previousFrame;
     m_presentsource = m_queued.front();
     m_queued.pop_front();
     m_presentpts =
         m_Queue[m_presentsource.index].pts - m_displayLatency - frametime / 2;
+
     m_presentevent.notifyAll();
   }
 }
@@ -1430,9 +1440,7 @@ std::string CRenderManager::GetRenderBufferState() const
   discard += "]";
 
   return StringUtils::Format(
-      "free={} queued={} discard={} present={} past={} step={} gui={} show={} force={} "
-      "frameMoves={} prepareNext={} frameOnScreen={:.0f} renderPts={:.0f} nextFramePts={:.0f} "
-      "diff={:.0f} diffMs={:.3f}",
+      "free={} queued={} discard={} present={} past={} step={} gui={} show={} force={}",
       free,
       queued,
       discard,
@@ -1441,36 +1449,7 @@ std::string CRenderManager::GetRenderBufferState() const
       static_cast<int>(m_presentstep),
       m_bRenderGUI,
       static_cast<bool>(m_showVideo),
-      m_forceNext,
-      m_frameMoveCount,
-      m_prepareNextCount,
-      m_lastFrameOnScreen,
-      m_lastRenderPts,
-      m_lastNextFramePts,
-      m_lastRenderPts - m_lastNextFramePts,
-      DVD_TIME_TO_MSEC(m_lastRenderPts - m_lastNextFramePts));
-}
-
-void CRenderManager::TracePresentStep(EPRESENTSTEP oldStep,
-                                      EPRESENTSTEP newStep,
-                                      std::string_view reason) const
-{
-  if (oldStep == newStep)
-    return;
-
-  CLog::LogF(LOGDEBUG,
-             "PresentStep {} -> {} ({}) present={} past={} queued={} discard={} free={} "
-             "frameMoves={} prepareNext={}",
-             static_cast<int>(oldStep),
-             static_cast<int>(newStep),
-             reason,
-             m_presentsource.ToString(),
-             m_presentsourcePast.ToString(),
-             m_queued.size(),
-             m_discard.size(),
-             m_free.size(),
-             m_frameMoveCount,
-             m_prepareNextCount);
+      m_forceNext);
 }
 
 bool CRenderManager::GetStats(int &lateframes, double &pts, int &queued, int &discard)

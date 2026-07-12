@@ -22,6 +22,7 @@
 
 #include <atomic>
 #include <deque>
+#include <functional>
 #include <list>
 #include <map>
 #include <string>
@@ -57,6 +58,14 @@ protected:
 class CRenderManager
 {
 public:
+  enum class BufferWaitResult
+  {
+    AVAILABLE,
+    TIMEOUT,
+    INTERRUPTED,
+    ABORTED,
+  };
+
   CRenderManager(CDVDClock &clock, IRenderMsg *player);
   virtual ~CRenderManager();
 
@@ -103,6 +112,7 @@ public:
   bool AddVideoPicture(const VideoPicture& picture, volatile std::atomic_bool& bStop, EINTERLACEMETHOD deintMethod, bool wait);
   void AddOverlay(std::shared_ptr<CDVDOverlay> o, double pts);
   void ShowVideo(bool enable);
+  void NotifyWaitForBuffer();
 
   /*!
    * \brief True if any subtitle/overlay is visible on the current presented
@@ -119,12 +129,14 @@ public:
 
   /**
    * If player uses buffering it has to wait for a buffer before it calls
-   * AddVideoPicture and AddOverlay. It waits for max 50 ms before it returns -1
-   * in case no buffer is available. Player may call this in a loop and decides
-   * by itself when it wants to drop a frame.
+   * AddVideoPicture and AddOverlay. The result explicitly describes whether
+   * a buffer became available, the wait timed out, priority work interrupted
+   * the wait, or output was aborted.
    */
-  int WaitForBuffer(volatile std::atomic_bool& bStop,
-                    std::chrono::milliseconds timeout = std::chrono::milliseconds(100));
+  BufferWaitResult WaitForBuffer(
+      volatile std::atomic_bool& bStop,
+      std::chrono::milliseconds timeout = std::chrono::milliseconds(100),
+      const std::function<bool()>& interrupt = {});
 
   /**
    * Can be called by player for lateness detection. This is done best by
@@ -198,6 +210,7 @@ protected:
     STATE_CONFIGURING,
     STATE_CONFIGURED,
   };
+
   ERENDERSTATE m_renderState = STATE_UNCONFIGURED;
   CEvent m_stateEvent;
 
@@ -236,6 +249,7 @@ protected:
 
   struct SPresent
   {
+    VideoPictureIdentity pictureIdentity;
     uint64_t generation{0};
     double pts{DVD_NOPTS_VALUE};
     EFIELDSYNC presentfield{FS_NONE};
@@ -260,18 +274,10 @@ protected:
   EPRESENTSTEP m_presentstep = PRESENT_IDLE;
   XbmcThreads::EndTime<> m_presentTimer;
   bool m_forceNext = false;
-  uint64_t m_frameMoveCount{0};
-  uint64_t m_prepareNextCount{0};
-  double m_lastFrameOnScreen{DVD_NOPTS_VALUE};
-  double m_lastRenderPts{DVD_NOPTS_VALUE};
-  double m_lastNextFramePts{DVD_NOPTS_VALUE};
   RenderFrameHandle m_presentsource{RenderFrameHandle::ReservedPresentation()};
   RenderFrameHandle m_presentsourcePast;
   bool IsCurrentFrame(const RenderFrameHandle& frame) const;
   std::string GetRenderBufferState() const;
-  void TracePresentStep(EPRESENTSTEP oldStep,
-                        EPRESENTSTEP newStep,
-                        std::string_view reason) const;
   XbmcThreads::ConditionVariable m_presentevent;
   CEvent m_flushEvent;
   CEvent m_initEvent;

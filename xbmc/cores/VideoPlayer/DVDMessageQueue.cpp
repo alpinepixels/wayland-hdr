@@ -289,6 +289,13 @@ unsigned CDVDMessageQueue::GetPacketCount(CDVDMsg::Message type)
   return count;
 }
 
+bool CDVDMessageQueue::HasPriorityMessages() const
+{
+  std::unique_lock lock(m_section);
+
+  return m_bInitialized && !m_prioMessages.empty();
+}
+
 void CDVDMessageQueue::WaitUntilEmpty()
 {
   {
