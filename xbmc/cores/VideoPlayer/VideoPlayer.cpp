@@ -750,7 +750,7 @@ CVideoPlayer::CVideoPlayer(IPlayerCallback& callback)
   m_State.Clear();
 
   m_bAbortRequest = false;
-  m_offset_pts = 0.0;
+  m_timeline.Reset();
   m_playSpeed = DVD_PLAYSPEED_NORMAL;
   m_streamPlayerSpeed = DVD_PLAYSPEED_NORMAL;
   m_caching = CACHESTATE_DONE;
@@ -994,7 +994,7 @@ bool CVideoPlayer::OpenDemuxStream()
   if (len > 0 && tim > 0)
     m_pInputStream->SetReadRate(static_cast<uint32_t>(len * 1000 / tim));
 
-  m_offset_pts = 0;
+  m_timeline.Reset();
 
   if (m_updateStreamDetails)
   {
@@ -1195,12 +1195,11 @@ bool CVideoPlayer::ReadPacket(DemuxPacket*& packet, CDemuxStream*& stream)
 
     if(packet)
     {
-    packet->m_sourcePts = packet->pts;
-    packet->m_sourceDts = packet->dts;
-    UpdateCorrection(packet, m_offset_pts);
-
-    if(packet->iStreamId < 0)
-      return true;
+      packet->m_sourcePts = packet->pts;
+      packet->m_sourceDts = packet->dts;
+      m_timeline.Apply(packet);
+      if(packet->iStreamId < 0)
+        return true;
 
       stream = m_pSubtitleDemuxer->GetStream(packet->demuxerId, packet->iStreamId);
       if (!stream)
@@ -1245,7 +1244,7 @@ bool CVideoPlayer::ReadPacket(DemuxPacket*& packet, CDemuxStream*& stream)
 
     packet->m_sourcePts = packet->pts;
     packet->m_sourceDts = packet->dts;
-    UpdateCorrection(packet, m_offset_pts);
+    m_timeline.Apply(packet);
 
     if(packet->iStreamId < 0)
       return true;
@@ -1395,7 +1394,7 @@ void CVideoPlayer::Prepare()
   m_CurrentRadioRDS.hint.Clear();
   m_CurrentAudioID3.hint.Clear();
   m_SpeedState.Reset(DVD_NOPTS_VALUE);
-  m_offset_pts = 0;
+  m_timeline.Reset();
   m_CurrentAudio.lastdts = DVD_NOPTS_VALUE;
   m_CurrentVideo.lastdts = DVD_NOPTS_VALUE;
 
@@ -1901,8 +1900,8 @@ void CVideoPlayer::ProcessAudioData(CDemuxStream* pStream, DemuxPacket* pPacket)
   }
   else
   {
-    const auto hasEdit = m_Edl.InEdit(
-        std::chrono::milliseconds(DVD_TIME_TO_MSEC(m_CurrentAudio.dts + m_offset_pts)));
+    const auto hasEdit = m_Edl.InEdit(std::chrono::milliseconds(
+        DVD_TIME_TO_MSEC(m_timeline.ToSource(m_CurrentAudio.dts))));
     if (hasEdit && hasEdit.value()->action == EDL::Action::MUTE)
       drop = true;
   }
@@ -2463,14 +2462,35 @@ bool CVideoPlayer::CheckPlayerInit(CCurrentStream& current)
   return false;
 }
 
-void CVideoPlayer::UpdateCorrection(DemuxPacket* pkt, double correction)
+void CVideoPlayer::TimelineNormalizer::Reset()
 {
-  pkt->m_ptsOffsetCorrection += correction;
+  m_offset = 0.0;
+}
 
-  if (pkt->dts != DVD_NOPTS_VALUE)
-    pkt->dts -= correction;
-  if (pkt->pts != DVD_NOPTS_VALUE)
-    pkt->pts -= correction;
+void CVideoPlayer::TimelineNormalizer::Apply(DemuxPacket* packet) const
+{
+  ApplyCorrection(packet, m_offset);
+}
+
+void CVideoPlayer::TimelineNormalizer::AddCorrection(DemuxPacket* packet, double correction)
+{
+  m_offset += correction;
+  ApplyCorrection(packet, correction);
+}
+
+double CVideoPlayer::TimelineNormalizer::ToSource(double timestamp) const
+{
+  return timestamp + m_offset;
+}
+
+void CVideoPlayer::TimelineNormalizer::ApplyCorrection(DemuxPacket* packet, double correction)
+{
+  packet->m_ptsOffsetCorrection += correction;
+
+  if (packet->dts != DVD_NOPTS_VALUE)
+    packet->dts -= correction;
+  if (packet->pts != DVD_NOPTS_VALUE)
+    packet->pts -= correction;
 }
 
 void CVideoPlayer::UpdateTimestamps(CCurrentStream& current, DemuxPacket* pPacket)
@@ -2556,8 +2576,7 @@ bool CVideoPlayer::CheckContinuity(CCurrentStream& current, DemuxPacket* pPacket
        current.lastdts == DVD_NOPTS_VALUE ||
        fabs(this_dts - that_dts) < DVD_MSEC_TO_TIME(1000))
     {
-      m_offset_pts += correction;
-      UpdateCorrection(pPacket, correction);
+      m_timeline.AddCorrection(pPacket, correction);
       lastdts = pPacket->dts;
       CLog::Log(LOGDEBUG, "CVideoPlayer::CheckContinuity - update correction: {:f}", correction);
       if (current.avsync == CCurrentStream::AV_SYNC_CHECK)
@@ -2590,8 +2609,8 @@ bool CVideoPlayer::CheckSceneSkip(const CCurrentStream& current)
   if(current.inited == false)
     return false;
 
-  const auto hasEdit =
-      m_Edl.InEdit(std::chrono::milliseconds(DVD_TIME_TO_MSEC(current.dts + m_offset_pts)));
+  const auto hasEdit = m_Edl.InEdit(
+      std::chrono::milliseconds(DVD_TIME_TO_MSEC(m_timeline.ToSource(current.dts))));
   return hasEdit && hasEdit.value()->action == EDL::Action::CUT;
 }
 
@@ -3996,7 +4015,7 @@ bool CVideoPlayer::OpenStream(CCurrentStream& current, int64_t demuxerId, int iS
       pts = m_CurrentVideo.dts;
     if(pts == DVD_NOPTS_VALUE)
       pts = 0;
-    pts += m_offset_pts;
+    pts = m_timeline.ToSource(pts);
     if (!m_pSubtitleDemuxer->SeekTime((int)(1000.0 * pts / (double)DVD_TIME_BASE)))
       CLog::Log(LOGDEBUG, "{} - failed to start subtitle demuxing from: {:f}", __FUNCTION__, pts);
     stream = m_pSubtitleDemuxer->GetStream(demuxerId, iStream);
@@ -4426,9 +4445,9 @@ void CVideoPlayer::FlushBuffers(double pts, bool accurate, bool sync)
     m_CurrentTeletext.inited = false;
     m_CurrentRadioRDS.inited  = false;
 
-    // Reset offset_pts to prevent accumulation of timestamp corrections across seeks
-    // This fixes desync issues with external subtitles after multiple seeks (issue #26647)
-    m_offset_pts = 0.0;
+    // Reset timeline normalization to prevent timestamp corrections accumulating across seeks.
+    // This fixes desync issues with external subtitles after multiple seeks (issue #26647).
+    m_timeline.Reset();
   }
 
   m_CurrentAudio.dts         = DVD_NOPTS_VALUE;

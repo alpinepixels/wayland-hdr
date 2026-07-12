@@ -484,7 +484,6 @@ protected:
   bool CheckContinuity(CCurrentStream& current, DemuxPacket* pPacket);
   bool CheckSceneSkip(const CCurrentStream& current);
   bool CheckPlayerInit(CCurrentStream& current);
-  void UpdateCorrection(DemuxPacket* pkt, double correction);
   void UpdateTimestamps(CCurrentStream& current, DemuxPacket* pPacket);
   IDVDStreamPlayer* GetStreamPlayer(unsigned int player);
   void SendPlayerMessage(std::shared_ptr<CDVDMsg> pMsg, unsigned int target);
@@ -571,7 +570,18 @@ protected:
     }
   } m_SpeedState;
 
-  double m_offset_pts;
+  struct TimelineNormalizer
+  {
+    void Reset();
+    void Apply(DemuxPacket* packet) const;
+    void AddCorrection(DemuxPacket* packet, double correction);
+    double ToSource(double timestamp) const;
+
+  private:
+    static void ApplyCorrection(DemuxPacket* packet, double correction);
+
+    double m_offset{0.0};
+  } m_timeline;
 
   CDVDMessageQueue m_messenger;
   std::unique_ptr<CJobQueue> m_outboundEvents;
