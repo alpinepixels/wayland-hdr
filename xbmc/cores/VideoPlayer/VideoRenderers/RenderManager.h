@@ -247,20 +247,35 @@ protected:
     std::string ToString() const;
   };
 
-    struct PresentationFrame
-    {
-      RenderFrameHandle handle;
-      double pts{DVD_NOPTS_VALUE};
-      EFIELDSYNC presentField{FS_NONE};
-      EPRESENTMETHOD presentMethod{PRESENT_METHOD_SINGLE};
+  struct PresentationFrame
+  {
+    RenderFrameHandle handle;
+    double pts{DVD_NOPTS_VALUE};
+    EFIELDSYNC presentField{FS_NONE};
+    EPRESENTMETHOD presentMethod{PRESENT_METHOD_SINGLE};
 
-      static PresentationFrame ReservedPresentation()
-      {
-        PresentationFrame frame;
-        frame.handle = RenderFrameHandle::ReservedPresentation();
-        return frame;
-      }
-    } m_backendSlots[NUM_BUFFERS]{};
+    static PresentationFrame Create(const RenderFrameHandle& handle,
+                                    double pts,
+                                    EFIELDSYNC presentField,
+                                    EPRESENTMETHOD presentMethod)
+    {
+      PresentationFrame frame;
+      frame.handle = handle;
+      frame.pts = pts;
+      frame.presentField = presentField;
+      frame.presentMethod = presentMethod;
+      return frame;
+    }
+
+    static PresentationFrame ReservedPresentation()
+    {
+      PresentationFrame frame;
+      frame.handle = RenderFrameHandle::ReservedPresentation();
+      return frame;
+    }
+  };
+
+  RenderFrameHandle m_backendHandles[NUM_BUFFERS]{};
 
   struct RetiringPresentation
   {

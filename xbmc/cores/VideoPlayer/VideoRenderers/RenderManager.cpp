@@ -359,7 +359,7 @@ void CRenderManager::FrameMove()
           CLog::LogF(LOGERROR,
                      "stale retiring presentation {} currentGeneration={}",
                      handle.ToString(),
-                     m_backendSlots[handle.index].handle.generation);
+                     m_backendHandles[handle.index].generation);
         }
         else
         {
@@ -1098,13 +1098,13 @@ bool CRenderManager::AddVideoPicture(const VideoPicture& picture, volatile std::
   }
 
 
-  PresentationFrame& frame = m_backendSlots[index];
-  frame.handle = {index, generation};
-  frame.pts = picture.pts;
-  frame.presentField = displayField;
-  frame.presentMethod = presentmethod;
+  m_backendHandles[index] = {index, generation};
 
-  m_queued.push_back(frame);
+  m_queued.push_back(PresentationFrame::Create(
+      m_backendHandles[index],
+      picture.pts,
+      displayField,
+      presentmethod));
   m_free.pop_front();
   m_playerPort->UpdateRenderBuffers(m_queued.size(), m_retiring.size(), m_free.size());
 
@@ -1438,12 +1438,12 @@ bool CRenderManager::IsPresentationHandleCurrent(
   if (!handle.QueueIndexValid(m_QueueSize))
     return false;
 
-  const PresentationFrame& frame = m_backendSlots[handle.index];
+  const RenderFrameHandle& currentHandle = m_backendHandles[handle.index];
 
   if (handle.IsReservedPresentation())
     return true;
 
-  return handle.HasGeneration() && frame.handle == handle;
+  return handle.HasGeneration() && currentHandle == handle;
 }
 
 std::string CRenderManager::GetRenderBufferState() const
