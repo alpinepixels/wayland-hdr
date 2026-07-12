@@ -2477,7 +2477,6 @@ void CVideoPlayer::TimelineNormalizer::Apply(DemuxPacket* packet) const
 void CVideoPlayer::TimelineNormalizer::AddCorrection(DemuxPacket* packet, double correction)
 {
   m_offset += correction;
-  ++m_generation;
   packet->m_timelineGeneration = m_generation;
   ApplyCorrection(packet, correction);
 }
