@@ -716,12 +716,38 @@ bool CVideoPlayerVideo::ProcessDecoderOutput(double &frametime, double &pts)
   // check for a new picture
   if (decoderState == CDVDVideoCodec::VC_PICTURE)
   {
-    if (m_picture.identity.epoch != 0 && m_picture.identity.epoch != m_pictureEpoch)
+    if (!m_picture.identity.IsValid())
+    {
+      CLog::Log(LOGERROR,
+                "CVideoPlayerVideo - decoder returned picture with invalid identity epoch={} "
+                "sequence={}",
+                m_picture.identity.epoch,
+                m_picture.identity.sequence);
+
+      if (m_picture.videoBuffer)
+      {
+        m_picture.videoBuffer->Release();
+        m_picture.videoBuffer = nullptr;
+      }
+
+      return true;
+    }
+
+    if (m_picture.identity.epoch != m_pictureEpoch)
     {
       CLog::Log(LOGWARNING,
-                "CVideoPlayerVideo - stale decoder picture epoch={} currentEpoch={}",
+                "CVideoPlayerVideo - dropping stale decoder picture frame={}:{} currentEpoch={}",
                 m_picture.identity.epoch,
+                m_picture.identity.sequence,
                 m_pictureEpoch);
+
+      if (m_picture.videoBuffer)
+      {
+        m_picture.videoBuffer->Release();
+        m_picture.videoBuffer = nullptr;
+      }
+
+      return true;
     }
 
     bool hasTimestamp = true;
