@@ -42,6 +42,82 @@ public:
   double m_lastPts;
 };
 
+class CDecoderRecoveryState
+{
+public:
+  enum class Phase
+  {
+    IDLE,
+    COLLECTING,
+    REPLAYING,
+    REOPENING,
+    CONVERGING
+  };
+
+  void Reset()
+  {
+    m_packets.clear();
+    m_phase = Phase::IDLE;
+  }
+
+  void RetainPacket(const std::shared_ptr<CDVDMsg>& message,
+                    unsigned int convergeCount,
+                    double frametime)
+  {
+    if (convergeCount == 0)
+      return;
+
+    m_packets.emplace_back(message, 0);
+
+    if (m_packets.size() > convergeCount ||
+        m_packets.size() * frametime > DVD_SEC_TO_TIME(10))
+    {
+      m_packets.pop_front();
+    }
+
+    if (m_phase == Phase::IDLE)
+      m_phase = Phase::COLLECTING;
+  }
+
+  std::size_t PacketCount() const
+  {
+    return m_packets.size();
+  }
+
+  std::list<DVDMessageListItem> BeginReplay()
+  {
+    m_phase = Phase::REPLAYING;
+    return std::move(m_packets);
+  }
+
+  void BeginReopen()
+  {
+    m_phase = Phase::REOPENING;
+  }
+
+  void BeginConvergence()
+  {
+    m_phase = Phase::CONVERGING;
+  }
+
+  void CompleteConvergence()
+  {
+    if (m_phase != Phase::CONVERGING)
+      return;
+
+    m_phase = m_packets.empty() ? Phase::IDLE : Phase::COLLECTING;
+  }
+
+  Phase GetPhase() const
+  {
+    return m_phase;
+  }
+
+private:
+  Phase m_phase{Phase::IDLE};
+  std::list<DVDMessageListItem> m_packets;
+};
+
 class CVideoPlayerVideo : public CThread, public IDVDStreamPlayerVideo
 {
 public:
@@ -139,7 +215,7 @@ protected:
   CDVDStreamInfo m_hints;
   std::unique_ptr<CDVDVideoCodec> m_pVideoCodec;
   CPtsTracker m_ptsTracker;
-  std::list<DVDMessageListItem> m_packets;
+  CDecoderRecoveryState m_recovery;
   CDroppingStats m_droppingStats;
   CRenderManager& m_renderManager;
   VideoPicture m_picture;

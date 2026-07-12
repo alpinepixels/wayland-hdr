@@ -234,7 +234,7 @@ void CVideoPlayerVideo::OpenStream(CDVDStreamInfo& hint, std::unique_ptr<CDVDVid
   m_hints = hint;
   m_stalled = m_messageQueue.GetPacketCount(CDVDMsg::DEMUXER_PACKET) == 0;
   m_rewindStalled = false;
-  m_packets.clear();
+  m_recovery.Reset();
   m_syncState = IDVDStreamPlayer::SYNC_STARTING;
   m_renderManager.ShowVideo(false);
 }
@@ -464,7 +464,7 @@ void CVideoPlayerVideo::Process()
         m_picture.videoBuffer->Release();
         m_picture.videoBuffer = nullptr;
       }
-      m_packets.clear();
+      m_recovery.Reset();
       m_droppingStats.Reset();
       m_syncState = IDVDStreamPlayer::SYNC_STARTING;
       m_renderManager.ShowVideo(false);
@@ -483,7 +483,7 @@ void CVideoPlayerVideo::Process()
         m_picture.videoBuffer->Release();
         m_picture.videoBuffer = nullptr;
       }
-      m_packets.clear();
+      m_recovery.Reset();
       pts = 0;
       m_rewindStalled = false;
 
@@ -604,14 +604,8 @@ void CVideoPlayerVideo::Process()
 
       if (m_pVideoCodec->AddData(*pPacket))
       {
-        // buffer packets so we can recover should decoder flush for some reason
-        if (m_pVideoCodec->GetConvergeCount() > 0)
-        {
-          m_packets.emplace_back(pMsg, 0);
-          if (m_packets.size() > m_pVideoCodec->GetConvergeCount() ||
-              m_packets.size() * frametime > DVD_SEC_TO_TIME(10))
-            m_packets.pop_front();
-        }
+        // Retain decoder input so recovery can replay the current convergence window.
+        m_recovery.RetainPacket(pMsg, m_pVideoCodec->GetConvergeCount(), frametime);
 
         m_videoStats.AddSampleBytes(pPacket->iSize);
         UpdatePlayerInfo();
@@ -660,17 +654,17 @@ bool CVideoPlayerVideo::ProcessDecoderOutput(double &frametime, double &pts)
   if (decoderState == CDVDVideoCodec::VC_FLUSHED)
   {
     CLog::Log(LOGDEBUG, "CVideoPlayerVideo - video decoder was flushed");
-    while (!m_packets.empty())
-    {
-      auto msg = std::static_pointer_cast<CDVDMsgDemuxerPacket>(m_packets.front().message);
-      m_packets.pop_front();
 
+    auto replayPackets = m_recovery.BeginReplay();
+    for (auto& packet : replayPackets)
+    {
+      auto msg = std::static_pointer_cast<CDVDMsgDemuxerPacket>(packet.message);
       SendMessage(msg, 10);
     }
 
     m_pVideoCodec->Reset();
     StartNewDecoderGeneration();
-    m_packets.clear();
+    m_recovery.BeginConvergence();
     //picture.iFlags &= ~DVP_FLAG_ALLOCATED;
     m_renderManager.DiscardBuffer();
     return false;
@@ -678,17 +672,42 @@ bool CVideoPlayerVideo::ProcessDecoderOutput(double &frametime, double &pts)
 
   if (decoderState == CDVDVideoCodec::VC_REOPEN)
   {
-    while (!m_packets.empty())
+    CLog::Log(LOGWARNING,
+              "VIDEORECOVERY begin VC_REOPEN epoch={} replayPackets={}",
+              m_pictureEpoch,
+              m_recovery.PacketCount());
+
+    auto replayPackets = m_recovery.BeginReplay();
+    for (auto& packet : replayPackets)
     {
-      auto msg = std::static_pointer_cast<CDVDMsgDemuxerPacket>(m_packets.front().message);
-      m_packets.pop_front();
+      auto msg = std::static_pointer_cast<CDVDMsgDemuxerPacket>(packet.message);
       SendMessage(msg, 10);
     }
 
+    CLog::Log(LOGWARNING,
+              "VIDEORECOVERY packets requeued epoch={}",
+              m_pictureEpoch);
+
+    m_recovery.BeginReopen();
     m_pVideoCodec->Reopen();
+
+    CLog::Log(LOGWARNING,
+              "VIDEORECOVERY codec reopened oldEpoch={}",
+              m_pictureEpoch);
+
     StartNewDecoderGeneration();
-    m_packets.clear();
+
+    CLog::Log(LOGWARNING,
+              "VIDEORECOVERY decoder generation started newEpoch={}",
+              m_pictureEpoch);
+
+    m_recovery.BeginConvergence();
     m_renderManager.DiscardBuffer();
+
+    CLog::Log(LOGWARNING,
+              "VIDEORECOVERY render buffer discarded epoch={}",
+              m_pictureEpoch);
+
     return false;
   }
 
@@ -753,6 +772,8 @@ bool CVideoPlayerVideo::ProcessDecoderOutput(double &frametime, double &pts)
 
       return true;
     }
+
+    m_recovery.CompleteConvergence();
 
     bool hasTimestamp = true;
 
@@ -820,6 +841,21 @@ bool CVideoPlayerVideo::ProcessDecoderOutput(double &frametime, double &pts)
     }
 
     m_picture.pts = pts + extraDelay;
+
+    if (m_forceNextPicture)
+    {
+      const double clock = m_pClock->GetClock();
+      CLog::Log(LOGDEBUG,
+                "VIDEOTIMING recovered decoder frame={}:{} timeline={} pts={:.3f} "
+                "clock={:.3f} diffMs={:.3f}",
+                m_picture.identity.epoch,
+                m_picture.identity.sequence,
+                m_picture.identity.timelineGeneration,
+                m_picture.pts,
+                clock,
+                static_cast<double>(DVD_TIME_TO_MSEC(m_picture.pts - clock)));
+    }
+
     // guess next frame pts. iDuration is always valid
     if (m_speed != 0)
       pts += m_picture.iDuration * m_speed / abs(m_speed);
@@ -973,6 +1009,20 @@ CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture(const VideoPict
   double iPlayingClock, iCurrentClock;
 
   iPlayingClock = m_pClock->GetClock(iCurrentClock, false); // snapshot current clock
+
+  if (m_forceNextPicture)
+  {
+    CLog::Log(LOGDEBUG,
+              "VIDEOTIMING output frame={}:{} timeline={} pts={:.3f} "
+              "playingClock={:.3f} currentClock={:.3f} diffMs={:.3f}",
+              pPicture->identity.epoch,
+              pPicture->identity.sequence,
+              pPicture->identity.timelineGeneration,
+              pPicture->pts,
+              iPlayingClock,
+              iCurrentClock,
+              static_cast<double>(DVD_TIME_TO_MSEC(pPicture->pts - iPlayingClock)));
+  }
 
   if (m_speed < 0)
   {
