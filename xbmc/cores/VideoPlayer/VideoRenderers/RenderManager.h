@@ -249,17 +249,20 @@ protected:
 
   struct PresentationFrame
   {
+    VideoPictureIdentity identity;
     RenderFrameHandle handle;
     double pts{DVD_NOPTS_VALUE};
     EFIELDSYNC presentField{FS_NONE};
     EPRESENTMETHOD presentMethod{PRESENT_METHOD_SINGLE};
 
-    static PresentationFrame Create(const RenderFrameHandle& handle,
+    static PresentationFrame Create(const VideoPictureIdentity& identity,
+                                    const RenderFrameHandle& handle,
                                     double pts,
                                     EFIELDSYNC presentField,
                                     EPRESENTMETHOD presentMethod)
     {
       PresentationFrame frame;
+      frame.identity = identity;
       frame.handle = handle;
       frame.pts = pts;
       frame.presentField = presentField;

@@ -1101,6 +1101,7 @@ bool CRenderManager::AddVideoPicture(const VideoPicture& picture, volatile std::
   m_backendHandles[index] = {index, generation};
 
   m_queued.push_back(PresentationFrame::Create(
+      picture.identity,
       m_backendHandles[index],
       picture.pts,
       displayField,
