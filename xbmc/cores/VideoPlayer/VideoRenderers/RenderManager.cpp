@@ -1101,7 +1101,7 @@ bool CRenderManager::AddVideoPicture(const VideoPicture& picture, volatile std::
   frame.presentField = displayField;
   frame.presentMethod = presentmethod;
 
-  m_queued.push_back(frame.handle);
+  m_queued.push_back(frame);
   m_free.pop_front();
   m_playerPort->UpdateRenderBuffers(m_queued.size(), m_discard.size(), m_free.size());
 
@@ -1197,8 +1197,7 @@ CRenderManager::BufferWaitResult CRenderManager::WaitForBuffer(
     double clock = m_dvdClock.GetClock();
     if (!m_queued.empty())
     {
-      int idx = m_queued.front().index;
-      presenttime = m_Queue[idx].pts;
+      presenttime = m_queued.front().pts;
     }
     else
     {
@@ -1270,21 +1269,21 @@ void CRenderManager::PrepareNextRender()
 
   double renderPts = frameOnScreen + m_displayLatency;
 
-  const PresentationFrame* nextFrame = GetPresentationFrame(m_queued.front());
-  if (!nextFrame)
+  const PresentationFrame nextFrame = m_queued.front();
+  if (!GetPresentationFrame(nextFrame.handle))
   {
     CLog::LogF(LOGERROR,
                "queued presentation frame is no longer current: {}",
-               m_queued.front().ToString());
+               nextFrame.handle.ToString());
 
-    m_discard.push_back(m_queued.front());
+    m_discard.push_back(nextFrame.handle);
     m_queued.pop_front();
     m_presentstep = m_queued.empty() ? PRESENT_IDLE : PRESENT_READY;
     m_presentevent.notifyAll();
     return;
   }
 
-  double nextFramePts = nextFrame->pts;
+  double nextFramePts = nextFrame.pts;
   if (m_dvdClock.GetClockSpeed() < 0)
     nextFramePts = renderPts;
 
@@ -1327,8 +1326,8 @@ void CRenderManager::PrepareNextRender()
   if (renderPts >= nextFramePts || m_forceNext)
   {
     // see if any future queued frames are already due
-    auto iter = m_queued.begin();
-    const PresentationFrame* selectedFrame = nextFrame;
+    auto selected = m_queued.begin();
+    auto iter = selected;
     ++iter;
     while (iter != m_queued.end())
     {
@@ -1337,33 +1336,33 @@ void CRenderManager::PrepareNextRender()
       // we are really late. The likelihood that we recover decreases the greater m_lateframes
       // get. Skipping a frame is easier than having decoder dropping one (lateframes > 10)
       double x = (m_lateframes <= 6) ? 0.98 : 0;
-      const PresentationFrame* queuedFrame = GetPresentationFrame(*iter);
-      if (!queuedFrame)
+      if (!GetPresentationFrame(iter->handle))
       {
         CLog::LogF(LOGERROR,
                    "queued presentation frame is no longer current: {}",
-                   iter->ToString());
+                   iter->handle.ToString());
 
-        m_discard.push_back(*iter);
+        m_discard.push_back(iter->handle);
         m_queued.erase(iter);
         m_presentstep = PRESENT_READY;
         m_presentevent.notifyAll();
         return;
       }
 
-      if (renderPts < queuedFrame->pts + x * frametime)
+      if (renderPts < iter->pts + x * frametime)
         break;
 
-      selectedFrame = queuedFrame;
+      selected = iter;
       ++iter;
     }
 
-    const int idx = selectedFrame->handle.index;
+    const PresentationFrame selectedFrame = *selected;
+    const int idx = selectedFrame.handle.index;
 
     // skip late frames
-    while (m_queued.front().index != idx)
+    while (m_queued.front().handle.index != idx)
     {
-      const RenderFrameHandle skippedFrame = m_queued.front();
+      const RenderFrameHandle skippedFrame = m_queued.front().handle;
 
       if (m_presentsourcePast.index >= 0)
       {
@@ -1375,7 +1374,7 @@ void CRenderManager::PrepareNextRender()
       m_queued.pop_front();
     }
 
-    int lateframes = static_cast<int>((renderPts - selectedFrame->pts) *
+    int lateframes = static_cast<int>((renderPts - selectedFrame.pts) *
                                       static_cast<double>(m_fps / DVD_TIME_BASE));
     if (lateframes)
       m_lateframes += lateframes;
@@ -1386,9 +1385,9 @@ void CRenderManager::PrepareNextRender()
 
     m_presentstep = PRESENT_FLIP;
     m_discard.push_back(previousFrame);
-    m_presentsource = selectedFrame->handle;
+    m_presentsource = selectedFrame.handle;
     m_queued.pop_front();
-    m_presentpts = selectedFrame->pts - m_displayLatency;
+    m_presentpts = selectedFrame.pts - m_displayLatency;
 
     m_presentevent.notifyAll();
 
@@ -1401,9 +1400,9 @@ void CRenderManager::PrepareNextRender()
 
     m_presentstep = PRESENT_FLIP;
     m_presentsourcePast = previousFrame;
-    m_presentsource = nextFrame->handle;
+    m_presentsource = nextFrame.handle;
     m_queued.pop_front();
-    m_presentpts = nextFrame->pts - m_displayLatency - frametime / 2;
+    m_presentpts = nextFrame.pts - m_displayLatency - frametime / 2;
 
     m_presentevent.notifyAll();
   }
@@ -1415,7 +1414,7 @@ void CRenderManager::DiscardBuffer()
 
   while(!m_queued.empty())
   {
-    m_discard.push_back(m_queued.front());
+    m_discard.push_back(m_queued.front().handle);
     m_queued.pop_front();
   }
 
@@ -1459,7 +1458,7 @@ std::string CRenderManager::GetRenderBufferState() const
     if (it != m_queued.cbegin())
       queued += ", ";
 
-    queued += it->ToString();
+    queued += it->handle.ToString();
   }
   queued += "]";
 

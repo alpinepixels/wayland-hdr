@@ -259,7 +259,7 @@ protected:
   uint64_t m_nextPictureGeneration{1};
 
   std::deque<int> m_free;
-  std::deque<RenderFrameHandle> m_queued;
+  std::deque<PresentationFrame> m_queued;
   std::deque<RenderFrameHandle> m_discard;
 
   std::unique_ptr<VideoPicture> m_pConfigPicture;
