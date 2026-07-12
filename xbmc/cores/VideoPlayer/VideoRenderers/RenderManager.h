@@ -124,7 +124,7 @@ public:
    */
   bool HasVisibleOverlay() const
   {
-    return m_overlays.HasVisibleOverlay(m_presentsource.index);
+    return m_overlays.HasVisibleOverlay(m_presentsource.handle.index);
   }
 
   /**
@@ -254,6 +254,13 @@ protected:
     double pts{DVD_NOPTS_VALUE};
     EFIELDSYNC presentField{FS_NONE};
     EPRESENTMETHOD presentMethod{PRESENT_METHOD_SINGLE};
+
+    static PresentationFrame ReservedPresentation()
+    {
+      PresentationFrame frame;
+      frame.handle = RenderFrameHandle::ReservedPresentation();
+      return frame;
+    }
   } m_Queue[NUM_BUFFERS]{};
 
   uint64_t m_nextPictureGeneration{1};
@@ -274,8 +281,8 @@ protected:
   EPRESENTSTEP m_presentstep = PRESENT_IDLE;
   XbmcThreads::EndTime<> m_presentTimer;
   bool m_forceNext = false;
-  RenderFrameHandle m_presentsource{RenderFrameHandle::ReservedPresentation()};
-  RenderFrameHandle m_presentsourcePast;
+  PresentationFrame m_presentsource{PresentationFrame::ReservedPresentation()};
+  PresentationFrame m_presentsourcePast;
   const PresentationFrame* GetPresentationFrame(const RenderFrameHandle& handle) const;
   std::string GetRenderBufferState() const;
   XbmcThreads::ConditionVariable m_presentevent;
