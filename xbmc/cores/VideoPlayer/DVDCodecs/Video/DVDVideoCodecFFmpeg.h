@@ -35,6 +35,7 @@ public:
   ~CDVDVideoCodecFFmpeg() override;
   bool Open(CDVDStreamInfo &hints, CDVDCodecOptions &options) override;
   bool AddData(const DemuxPacket &packet) override;
+  void SetPictureEpoch(uint32_t epoch) override { m_pictureEpoch = epoch; }
   void Reset() override;
   void Reopen() override;
   CDVDVideoCodec::VCReturn GetPicture(VideoPicture* pVideoPicture) override;
@@ -92,6 +93,8 @@ protected:
   bool m_startedInput = false;
   std::vector<AVPixelFormat> m_formats;
   double m_decoderPts = DVD_NOPTS_VALUE;
+  uint32_t m_pictureEpoch{0};
+  uint64_t m_pictureSequence{0};
   int m_skippedDeint = 0;
   int m_droppedFrames = 0;
   bool m_requestSkipDeint = false;

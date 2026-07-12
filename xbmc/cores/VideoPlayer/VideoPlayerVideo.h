@@ -92,7 +92,7 @@ protected:
   void Process() override;
 
   bool ProcessDecoderOutput(double &frametime, double &pts);
-  void AssignPictureIdentity(VideoPicture& picture);
+  void StartNewDecoderGeneration();
   void UpdatePlayerInfo();
   void AbortOutput();
   void SendMessageBack(const std::shared_ptr<CDVDMsg>& pMsg, int priority = 0);
@@ -144,7 +144,7 @@ protected:
   CRenderManager& m_renderManager;
   VideoPicture m_picture;
   uint32_t m_pictureEpoch{1};
-  uint64_t m_pictureSequence{0};
+  bool m_forceNextPicture{true};
 
   EOutputState m_outputSate{OUTPUT_NORMAL};
 };

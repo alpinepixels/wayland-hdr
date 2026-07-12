@@ -457,6 +457,8 @@ void CVideoPlayerVideo::Process()
       if(m_pVideoCodec)
         m_pVideoCodec->Reset();
 
+      StartNewDecoderGeneration();
+
       if (m_picture.videoBuffer)
       {
         m_picture.videoBuffer->Release();
@@ -473,6 +475,8 @@ void CVideoPlayerVideo::Process()
       bool sync = std::static_pointer_cast<CDVDMsgBool>(pMsg)->m_value;
       if(m_pVideoCodec)
         m_pVideoCodec->Reset();
+
+      StartNewDecoderGeneration();
 
       if (m_picture.videoBuffer)
       {
@@ -522,6 +526,9 @@ void CVideoPlayerVideo::Process()
 
       OpenStream(msg->m_hints, std::move(msg->m_codec));
       msg->m_codec = NULL;
+
+      StartNewDecoderGeneration();
+
       if (m_picture.videoBuffer)
       {
         m_picture.videoBuffer->Release();
@@ -593,6 +600,7 @@ void CVideoPlayerVideo::Process()
       if (!m_renderManager.Supports(RENDERFEATURE_ROTATION))
         codecControl |= DVD_CODEC_CTRL_ROTATE;
       m_pVideoCodec->SetCodecControl(codecControl);
+      m_pVideoCodec->SetPictureEpoch(m_pictureEpoch);
 
       if (m_pVideoCodec->AddData(*pPacket))
       {
@@ -629,10 +637,14 @@ void CVideoPlayerVideo::UpdatePlayerInfo()
   m_processInfo.SetVideoQueueDataLevel(std::min(99, m_messageQueue.GetLevel(true)));
 }
 
-void CVideoPlayerVideo::AssignPictureIdentity(VideoPicture& picture)
+void CVideoPlayerVideo::StartNewDecoderGeneration()
 {
-  picture.identity.epoch = m_pictureEpoch;
-  picture.identity.sequence = ++m_pictureSequence;
+  ++m_pictureEpoch;
+
+  if (m_pictureEpoch == 0)
+    ++m_pictureEpoch;
+
+  m_forceNextPicture = true;
 }
 
 bool CVideoPlayerVideo::ProcessDecoderOutput(double &frametime, double &pts)
@@ -657,6 +669,7 @@ bool CVideoPlayerVideo::ProcessDecoderOutput(double &frametime, double &pts)
     }
 
     m_pVideoCodec->Reset();
+    StartNewDecoderGeneration();
     m_packets.clear();
     //picture.iFlags &= ~DVP_FLAG_ALLOCATED;
     m_renderManager.DiscardBuffer();
@@ -673,6 +686,7 @@ bool CVideoPlayerVideo::ProcessDecoderOutput(double &frametime, double &pts)
     }
 
     m_pVideoCodec->Reopen();
+    StartNewDecoderGeneration();
     m_packets.clear();
     m_renderManager.DiscardBuffer();
     return false;
@@ -702,7 +716,13 @@ bool CVideoPlayerVideo::ProcessDecoderOutput(double &frametime, double &pts)
   // check for a new picture
   if (decoderState == CDVDVideoCodec::VC_PICTURE)
   {
-    AssignPictureIdentity(m_picture);
+    if (m_picture.identity.epoch != 0 && m_picture.identity.epoch != m_pictureEpoch)
+    {
+      CLog::Log(LOGWARNING,
+                "CVideoPlayerVideo - stale decoder picture epoch={} currentEpoch={}",
+                m_picture.identity.epoch,
+                m_pictureEpoch);
+    }
 
     bool hasTimestamp = true;
 
@@ -983,11 +1003,14 @@ CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture(const VideoPict
   if (!m_processInfo.Supports(deintMethod))
     deintMethod = m_processInfo.GetDeinterlacingMethodDefault();
 
-  if (!m_renderManager.AddVideoPicture(*pPicture, m_bAbortOutput, deintMethod, (m_syncState == ESyncState::SYNC_STARTING)))
+  if (!m_renderManager.AddVideoPicture(
+          *pPicture, m_bAbortOutput, deintMethod, m_forceNextPicture))
   {
     m_droppingStats.AddOutputDropGain(pPicture->pts, 1);
     return OUTPUT_DROPPED;
   }
+
+  m_forceNextPicture = false;
 
   return OUTPUT_NORMAL;
 }

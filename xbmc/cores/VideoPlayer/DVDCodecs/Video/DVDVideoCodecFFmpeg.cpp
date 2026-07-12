@@ -609,6 +609,18 @@ bool CDVDVideoCodecFFmpeg::AddData(const DemuxPacket &packet)
     return false;
   }
 
+#if LIBAVCODEC_VERSION_MAJOR >= 60
+  avpkt->opaque_ref = av_buffer_alloc(sizeof(m_pictureEpoch));
+  if (!avpkt->opaque_ref)
+  {
+    CLog::Log(LOGERROR, "CDVDVideoCodecFFmpeg::{} - opaque_ref allocation failed", __FUNCTION__);
+    av_packet_free(&avpkt);
+    return false;
+  }
+
+  *reinterpret_cast<uint32_t*>(avpkt->opaque_ref->data) = m_pictureEpoch;
+#endif
+
   avpkt->data = packet.pData;
   avpkt->size = packet.iSize;
   avpkt->dts = (packet.dts == DVD_NOPTS_VALUE)
@@ -626,6 +638,9 @@ bool CDVDVideoCodecFFmpeg::AddData(const DemuxPacket &packet)
   // as we pass pointers to ffmpeg allocated memory for the side_data. we should really be allocating
   // and storing our own AVPacket. This will require some extensive changes.
   av_buffer_unref(&avpkt->buf);
+#if LIBAVCODEC_VERSION_MAJOR >= 60
+  av_buffer_unref(&avpkt->opaque_ref);
+#endif
   av_free(avpkt);
 
   // try again
@@ -988,6 +1003,22 @@ bool CDVDVideoCodecFFmpeg::GetPictureCommon(VideoPicture* pVideoPicture)
 {
   if (!m_pFrame)
     return false;
+
+  uint32_t pictureEpoch = m_pictureEpoch;
+
+#if LIBAVCODEC_VERSION_MAJOR >= 60
+  if (m_pFrame->opaque_ref && m_pFrame->opaque_ref->size == sizeof(uint32_t))
+  {
+    pictureEpoch = *reinterpret_cast<const uint32_t*>(m_pFrame->opaque_ref->data);
+  }
+#endif
+
+  ++m_pictureSequence;
+  if (m_pictureSequence == 0)
+    ++m_pictureSequence;
+
+  pVideoPicture->identity.epoch = pictureEpoch;
+  pVideoPicture->identity.sequence = m_pictureSequence;
 
   pVideoPicture->iWidth = m_pFrame->width;
   pVideoPicture->iHeight = m_pFrame->height;

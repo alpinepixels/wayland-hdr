@@ -178,6 +178,7 @@ public:
    * returns true if the packet was consumed or if resubmitting it is useless
    */
   virtual bool AddData(const DemuxPacket &packet) = 0;
+  virtual void SetPictureEpoch(uint32_t epoch) {}
 
   /**
    * Reset the decoder.
