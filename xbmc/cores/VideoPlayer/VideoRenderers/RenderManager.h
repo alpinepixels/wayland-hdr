@@ -247,13 +247,13 @@ protected:
     std::string ToString() const;
   };
 
-  struct SPresent
+  struct PresentationFrame
   {
+    RenderFrameHandle handle;
     VideoPictureIdentity pictureIdentity;
-    uint64_t generation{0};
     double pts{DVD_NOPTS_VALUE};
-    EFIELDSYNC presentfield{FS_NONE};
-    EPRESENTMETHOD presentmethod{PRESENT_METHOD_SINGLE};
+    EFIELDSYNC presentField{FS_NONE};
+    EPRESENTMETHOD presentMethod{PRESENT_METHOD_SINGLE};
   } m_Queue[NUM_BUFFERS]{};
 
   uint64_t m_nextPictureGeneration{1};

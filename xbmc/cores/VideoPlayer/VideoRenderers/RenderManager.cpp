@@ -357,7 +357,7 @@ void CRenderManager::FrameMove()
           CLog::LogF(LOGERROR,
                      "stale render frame handle {} currentGeneration={}",
                      frame.ToString(),
-                     m_Queue[frame.index].generation);
+                     m_Queue[frame.index].handle.generation);
         }
         else
         {
@@ -791,11 +791,11 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
 
   if (!gui || m_pRenderer->IsGuiLayer())
   {
-    const SPresent& m = m_Queue[m_presentsource.index];
+    const PresentationFrame& frame = m_Queue[m_presentsource.index];
 
-    if (m.presentmethod == PRESENT_METHOD_BOB)
+    if (frame.presentMethod == PRESENT_METHOD_BOB)
       PresentFields(clear, flags, alpha);
-    else if (m.presentmethod == PRESENT_METHOD_BLEND)
+    else if (frame.presentMethod == PRESENT_METHOD_BLEND)
       PresentBlend(clear, flags, alpha);
     else
       PresentSingle(clear, flags, alpha);
@@ -847,14 +847,14 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
     }
   }
 
-  const SPresent& m = m_Queue[m_presentsource.index];
+  const PresentationFrame& frame = m_Queue[m_presentsource.index];
 
   {
     std::unique_lock lock(m_presentlock);
 
     if (m_presentstep == PRESENT_FRAME)
     {
-      if (m.presentmethod == PRESENT_METHOD_BOB)
+      if (frame.presentMethod == PRESENT_METHOD_BOB)
       {
         m_presentstep = PRESENT_FRAME2;
       }
@@ -898,12 +898,12 @@ bool CRenderManager::IsGuiLayer()
 /* simple present method */
 void CRenderManager::PresentSingle(bool clear, DWORD flags, DWORD alpha)
 {
-  const SPresent& m = m_Queue[m_presentsource.index];
+  const PresentationFrame& frame = m_Queue[m_presentsource.index];
 
-  if (m.presentfield == FS_BOT)
+  if (frame.presentField == FS_BOT)
     m_pRenderer->RenderUpdate(m_presentsource.index, m_presentsourcePast.index, clear,
                               flags | RENDER_FLAG_BOT, alpha);
-  else if (m.presentfield == FS_TOP)
+  else if (frame.presentField == FS_TOP)
     m_pRenderer->RenderUpdate(m_presentsource.index, m_presentsourcePast.index, clear,
                               flags | RENDER_FLAG_TOP, alpha);
   else
@@ -915,11 +915,11 @@ void CRenderManager::PresentSingle(bool clear, DWORD flags, DWORD alpha)
  * we just render the two fields right after each other */
 void CRenderManager::PresentFields(bool clear, DWORD flags, DWORD alpha)
 {
-  const SPresent& m = m_Queue[m_presentsource.index];
+  const PresentationFrame& frame = m_Queue[m_presentsource.index];
 
   if(m_presentstep == PRESENT_FRAME)
   {
-    if( m.presentfield == FS_BOT)
+    if( frame.presentField == FS_BOT)
       m_pRenderer->RenderUpdate(m_presentsource.index, m_presentsourcePast.index, clear,
                                 flags | RENDER_FLAG_BOT | RENDER_FLAG_FIELD0, alpha);
     else
@@ -928,7 +928,7 @@ void CRenderManager::PresentFields(bool clear, DWORD flags, DWORD alpha)
   }
   else
   {
-    if( m.presentfield == FS_TOP)
+    if( frame.presentField == FS_TOP)
       m_pRenderer->RenderUpdate(m_presentsource.index, m_presentsourcePast.index, clear,
                                 flags | RENDER_FLAG_BOT | RENDER_FLAG_FIELD1, alpha);
     else
@@ -939,9 +939,9 @@ void CRenderManager::PresentFields(bool clear, DWORD flags, DWORD alpha)
 
 void CRenderManager::PresentBlend(bool clear, DWORD flags, DWORD alpha)
 {
-  const SPresent& m = m_Queue[m_presentsource.index];
+  const PresentationFrame& frame = m_Queue[m_presentsource.index];
 
-  if( m.presentfield == FS_BOT )
+  if( frame.presentField == FS_BOT )
   {
     m_pRenderer->RenderUpdate(m_presentsource.index, m_presentsourcePast.index, clear,
                               flags | RENDER_FLAG_BOT | RENDER_FLAG_NOOSD, alpha);
@@ -1094,13 +1094,14 @@ bool CRenderManager::AddVideoPicture(const VideoPicture& picture, volatile std::
   }
 
 
-  SPresent& m = m_Queue[index];
-  m.pictureIdentity = picture.identity;
-  m.generation = generation;
-  m.presentfield = displayField;
-  m.presentmethod = presentmethod;
-  m.pts = picture.pts;
-  m_queued.push_back({index, generation});
+  PresentationFrame& frame = m_Queue[index];
+  frame.handle = {index, generation};
+  frame.pictureIdentity = picture.identity;
+  frame.pts = picture.pts;
+  frame.presentField = displayField;
+  frame.presentMethod = presentmethod;
+
+  m_queued.push_back(frame.handle);
   m_free.pop_front();
   m_playerPort->UpdateRenderBuffers(m_queued.size(), m_discard.size(), m_free.size());
 
@@ -1403,8 +1404,7 @@ bool CRenderManager::IsCurrentFrame(const RenderFrameHandle& frame) const
   if (frame.IsReservedPresentation())
     return true;
 
-  return frame.HasGeneration() &&
-         m_Queue[frame.index].generation == frame.generation;
+  return frame.HasGeneration() && m_Queue[frame.index].handle == frame;
 }
 
 std::string CRenderManager::GetRenderBufferState() const
