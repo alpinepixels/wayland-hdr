@@ -11,6 +11,7 @@
 #include "DVDResource.h"
 #include "cores/VideoPlayer/Buffers/VideoBuffer.h"
 #include "cores/VideoPlayer/Interface/DemuxPacket.h"
+#include "cores/VideoPlayer/DVDCodecs/Video/VideoFrameIdentity.h"
 #include "cores/VideoPlayer/Process/ProcessInfo.h"
 
 extern "C" {
@@ -32,25 +33,6 @@ class CSetting;
 #define FRAME_TYPE_P     2
 #define FRAME_TYPE_B     3
 #define FRAME_TYPE_D     4
-
-struct VideoPictureIdentity
-{
-  uint32_t epoch{0};
-  uint64_t sequence{0};
-  uint64_t timelineGeneration{0};
-
-  bool IsValid() const
-  {
-    return epoch != 0 && sequence != 0;
-  }
-
-  void Reset()
-  {
-    epoch = 0;
-    sequence = 0;
-    timelineGeneration = 0;
-  }
-};
 
 // should be entirely filled by all codecs
 struct VideoPicture

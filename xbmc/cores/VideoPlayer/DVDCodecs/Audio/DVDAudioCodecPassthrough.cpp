@@ -85,6 +85,10 @@ bool CDVDAudioCodecPassthrough::Open(CDVDStreamInfo &hints, CDVDCodecOptions &op
   m_backlogSize = 0;
   m_currentPts = DVD_NOPTS_VALUE;
   m_nextPts = DVD_NOPTS_VALUE;
+  m_currentPacketSequence = 0;
+  m_nextPacketSequence = 0;
+  m_currentTimelineGeneration = 0;
+  m_nextTimelineGeneration = 0;
   return true;
 }
 
@@ -127,16 +131,24 @@ bool CDVDAudioCodecPassthrough::AddData(const DemuxPacket &packet)
       if (m_nextPts != DVD_NOPTS_VALUE)
       {
         m_currentPts = m_nextPts;
+        m_currentPacketSequence = m_nextPacketSequence;
+        m_currentTimelineGeneration = m_nextTimelineGeneration;
         m_nextPts = packet.pts;
+        m_nextPacketSequence = packet.m_packetSequence;
+        m_nextTimelineGeneration = packet.m_timelineGeneration;
       }
       else if (packet.pts != DVD_NOPTS_VALUE)
       {
         m_currentPts = packet.pts;
+        m_currentPacketSequence = packet.m_packetSequence;
+        m_currentTimelineGeneration = packet.m_timelineGeneration;
       }
     }
     else
     {
       m_nextPts = packet.pts;
+      m_nextPacketSequence = packet.m_packetSequence;
+      m_nextTimelineGeneration = packet.m_timelineGeneration;
     }
   }
 
@@ -251,7 +263,11 @@ void CDVDAudioCodecPassthrough::GetData(DVDAudioFrame &frame)
   frame.bits_per_sample = 8;
   frame.duration = DVD_MSEC_TO_TIME(frame.format.m_streamInfo.GetDuration());
   frame.pts = m_currentPts;
+  frame.packetSequence = m_currentPacketSequence;
+  frame.timelineGeneration = m_currentTimelineGeneration;
   m_currentPts = DVD_NOPTS_VALUE;
+  m_currentPacketSequence = 0;
+  m_currentTimelineGeneration = 0;
 }
 
 int CDVDAudioCodecPassthrough::GetData(uint8_t** dst)
@@ -277,6 +293,10 @@ void CDVDAudioCodecPassthrough::Reset()
   m_backlogSize = 0;
   m_currentPts = DVD_NOPTS_VALUE;
   m_nextPts = DVD_NOPTS_VALUE;
+  m_currentPacketSequence = 0;
+  m_nextPacketSequence = 0;
+  m_currentTimelineGeneration = 0;
+  m_nextTimelineGeneration = 0;
   m_parser.Reset();
 }
 

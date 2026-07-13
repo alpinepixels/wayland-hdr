@@ -72,6 +72,19 @@ struct SStateMsg
 
 class CDVDVideoCodec;
 
+enum class VideoFlushPolicy
+{
+  INVALIDATE,
+  PRESERVE
+};
+
+struct SVideoFlushMsg
+{
+  bool sync;
+  VideoFlushPolicy policy;
+  double boundaryPts;
+};
+
 class IDVDStreamPlayerVideo : public IDVDStreamPlayer
 {
 public:
@@ -79,7 +92,7 @@ public:
   ~IDVDStreamPlayerVideo() override = default;
   bool OpenStream(CDVDStreamInfo hint) override = 0;
   void CloseStream(bool bWaitForBuffers) override = 0;
-  virtual void Flush(bool sync) = 0;
+  virtual void Flush(bool sync, VideoFlushPolicy policy, double boundaryPts) = 0;
   bool AcceptsData() const override = 0;
   virtual bool HasData() const = 0;
   bool IsInited() const override = 0;

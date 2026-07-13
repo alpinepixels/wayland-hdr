@@ -101,6 +101,13 @@ unsigned int CAudioSinkAE::AddPackets(const DVDAudioFrame &audioframe)
   if (!m_pAudioStream)
     return 0;
 
+    CLog::Log(LOGDEBUG,
+              "AUDIOSINK begin sequence={} generation={} pts={:f} totalFrames={} "
+              "framesOut={} passthrough={} delay={:f} cache={:f}",
+              audioframe.packetSequence, audioframe.timelineGeneration, audioframe.pts,
+              audioframe.nb_frames, audioframe.framesOut, audioframe.passthrough,
+              m_pAudioStream->GetDelay(), m_pAudioStream->GetCacheTime());
+
   CAESyncInfo info = m_pAudioStream->GetSyncInfo();
   if (info.state == CAESyncInfo::SYNC_INSYNC)
   {
@@ -144,6 +151,11 @@ unsigned int CAudioSinkAE::AddPackets(const DVDAudioFrame &audioframe)
       ext.centerMixLevel = audioframe.centerMixLevel;
     }
     unsigned int copied = m_pAudioStream->AddData(audioframe.data, offset, frames, &ext);
+    CLog::Log(LOGDEBUG,
+              "AUDIOSINK write sequence={} generation={} requested={} copied={} "
+              "offsetBefore={} abort={} delay={:f} cache={:f}",
+              audioframe.packetSequence, audioframe.timelineGeneration, frames, copied, offset,
+              m_bAbort, m_pAudioStream->GetDelay(), m_pAudioStream->GetCacheTime());
     offset += copied;
     frames -= copied;
     if (frames <= 0)
@@ -162,6 +174,13 @@ unsigned int CAudioSinkAE::AddPackets(const DVDAudioFrame &audioframe)
 
   m_playingPts = audioframe.pts + audioframe.duration - GetDelay();
   m_timeOfPts = m_pClock->GetAbsoluteClock();
+
+  CLog::Log(LOGDEBUG,
+            "AUDIOSINK end sequence={} generation={} accepted={} requested={} remaining={} "
+            "abort={} playingPts={:f} delay={:f} cache={:f}",
+            audioframe.packetSequence, audioframe.timelineGeneration, total - frames, total,
+            frames, m_bAbort, m_playingPts, m_pAudioStream->GetDelay(),
+            m_pAudioStream->GetCacheTime());
 
   return total - frames;
 }

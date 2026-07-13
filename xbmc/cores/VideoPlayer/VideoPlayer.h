@@ -473,7 +473,11 @@ protected:
   double GetQueueTime();
   CacheInfo GetCachingTimes();
 
-  void FlushBuffers(double pts, bool accurate, bool sync);
+  void FlushBuffers(
+      double pts,
+      bool accurate,
+      bool sync,
+      VideoFlushPolicy videoPolicy = VideoFlushPolicy::INVALIDATE);
 
   void HandleMessages();
   void HandlePlaySpeed();
@@ -586,8 +590,10 @@ protected:
     static void ApplyCorrection(DemuxPacket* packet, double correction);
 
     double m_offset{0.0};
-    uint64_t m_generation{1};
+    uint64_t m_generation{0};
   } m_timeline;
+
+  uint64_t m_packetSequence{0};
 
   CDVDMessageQueue m_messenger;
   std::unique_ptr<CJobQueue> m_outboundEvents;

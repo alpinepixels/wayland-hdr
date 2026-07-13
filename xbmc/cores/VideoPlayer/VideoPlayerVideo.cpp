@@ -234,6 +234,9 @@ void CVideoPlayerVideo::OpenStream(CDVDStreamInfo& hint, std::unique_ptr<CDVDVid
   m_hints = hint;
   m_stalled = m_messageQueue.GetPacketCount(CDVDMsg::DEMUXER_PACKET) == 0;
   m_rewindStalled = false;
+  CLog::Log(LOGWARNING,
+            "RECOVERYSTATE owner-event=OpenStream epoch={}",
+            m_pictureEpoch);
   m_recovery.Reset();
   m_syncState = IDVDStreamPlayer::SYNC_STARTING;
   m_renderManager.ShowVideo(false);
@@ -454,7 +457,7 @@ void CVideoPlayerVideo::Process()
     }
     else if (pMsg->IsType(CDVDMsg::GENERAL_RESET))
     {
-      if(m_pVideoCodec)
+      if (m_pVideoCodec)
         m_pVideoCodec->Reset();
 
       StartNewDecoderGeneration();
@@ -464,26 +467,46 @@ void CVideoPlayerVideo::Process()
         m_picture.videoBuffer->Release();
         m_picture.videoBuffer = nullptr;
       }
+
+      CLog::Log(LOGWARNING,
+                "RECOVERYSTATE owner-event=GENERAL_RESET epoch={}",
+                m_pictureEpoch);
       m_recovery.Reset();
       m_droppingStats.Reset();
       m_syncState = IDVDStreamPlayer::SYNC_STARTING;
       m_renderManager.ShowVideo(false);
       m_rewindStalled = false;
     }
+
     else if (pMsg->IsType(CDVDMsg::GENERAL_FLUSH)) // private message sent by (CVideoPlayerVideo::Flush())
     {
-      bool sync = std::static_pointer_cast<CDVDMsgBool>(pMsg)->m_value;
-      if(m_pVideoCodec)
-        m_pVideoCodec->Reset();
+      const SVideoFlushMsg flush =
+          std::static_pointer_cast<CDVDMsgType<SVideoFlushMsg>>(pMsg)->m_value;
+        const bool sync = flush.sync;
+        m_recoveryBoundaryPts = flush.boundaryPts;
 
-      StartNewDecoderGeneration();
+      if (m_pVideoCodec)
+        m_pVideoCodec->Reset();
 
       if (m_picture.videoBuffer)
       {
         m_picture.videoBuffer->Release();
         m_picture.videoBuffer = nullptr;
       }
-      m_recovery.Reset();
+
+        StartNewDecoderGeneration();
+
+      CLog::Log(LOGWARNING,
+                "RECOVERYSTATE owner-event=GENERAL_FLUSH epoch={} policy={} "
+                "packets={} hasBoundary={}",
+                m_pictureEpoch,
+                flush.policy == VideoFlushPolicy::PRESERVE ? "preserve" : "invalidate",
+                m_recovery.PacketCount(),
+                m_recovery.HasRecoveryBoundary());
+
+      if (flush.policy == VideoFlushPolicy::INVALIDATE)
+        m_recovery.Reset();
+
       pts = 0;
       m_rewindStalled = false;
 
@@ -562,6 +585,30 @@ void CVideoPlayerVideo::Process()
       DemuxPacket* pPacket = std::static_pointer_cast<CDVDMsgDemuxerPacket>(pMsg)->GetPacket();
       bool bPacketDrop = std::static_pointer_cast<CDVDMsgDemuxerPacket>(pMsg)->GetPacketDrop();
 
+      CLog::Log(LOGDEBUG,
+                "VIDEOPACKET receive sequence={} generation={} pictureEpoch={} stream={} "
+                "demuxer={} pts={:f} dts={:f} boundary={} replay={} drop={}",
+                pPacket->m_packetSequence, pPacket->m_timelineGeneration, m_pictureEpoch,
+                pPacket->iStreamId, pPacket->demuxerId, pPacket->pts, pPacket->dts,
+                pPacket->m_recoveryBoundary, pPacket->m_recoveryReplay, bPacketDrop);
+
+      if (m_recovery.IsWaitingForBoundary())
+    {
+        if (!pPacket->m_recoveryBoundary)
+        {
+          m_recovery.DiscardDependentPacket();
+          continue;
+        }
+
+        CLog::Log(LOGWARNING,
+                  "VIDEORECOVERY boundary acquired epoch={} discardedPackets={} pts={:.3f}",
+                  m_pictureEpoch,
+                  m_recovery.DiscardedPacketCount(),
+                  pPacket->pts);
+
+        m_recovery.BeginConvergence();
+      }
+
       if (m_stalled)
       {
         CLog::Log(LOGDEBUG, "CVideoPlayerVideo - Stillframe left, switching to normal playback");
@@ -602,10 +649,32 @@ void CVideoPlayerVideo::Process()
       m_pVideoCodec->SetCodecControl(codecControl);
       m_pVideoCodec->SetPictureEpoch(m_pictureEpoch);
 
+      if (pPacket->m_recoveryReplay)
+      {
+        CLog::Log(LOGWARNING,
+                  "RECOVERYINPUT attempt epoch={} sequence={} pts={:.3f} boundary={} "
+                  "recoveryPoint={}",
+                  m_pictureEpoch,
+                  pPacket->m_recoveryReplaySequence,
+                  pPacket->pts,
+                  pPacket->m_recoveryBoundary,
+                  pPacket->recoveryPoint);
+      }
+
       if (m_pVideoCodec->AddData(*pPacket))
       {
-        // Retain decoder input so recovery can replay the current convergence window.
-        m_recovery.RetainPacket(pMsg, m_pVideoCodec->GetConvergeCount(), frametime);
+        if (pPacket->m_recoveryReplay)
+        {
+          CLog::Log(LOGWARNING,
+                    "RECOVERYINPUT accepted epoch={} sequence={} pts={:.3f}",
+                    m_pictureEpoch,
+                    pPacket->m_recoveryReplaySequence,
+                    pPacket->pts);
+        }
+
+        // Retain decoder input from the latest known random-access boundary.
+        m_recovery.RetainPacket(
+            pMsg, pPacket->m_recoveryBoundary, m_pVideoCodec->GetConvergeCount(), frametime);
 
         m_videoStats.AddSampleBytes(pPacket->iSize);
         UpdatePlayerInfo();
@@ -617,6 +686,15 @@ void CVideoPlayerVideo::Process()
       }
       else
       {
+        if (pPacket->m_recoveryReplay)
+        {
+          CLog::Log(LOGWARNING,
+                    "RECOVERYINPUT deferred epoch={} sequence={} pts={:.3f}",
+                    m_pictureEpoch,
+                    pPacket->m_recoveryReplaySequence,
+                    pPacket->pts);
+        }
+
         SendMessageBack(pMsg);
         onlyPrioMsgs = true;
       }
@@ -637,7 +715,10 @@ void CVideoPlayerVideo::StartNewDecoderGeneration()
 
   if (m_pictureEpoch == 0)
     ++m_pictureEpoch;
+}
 
+void CVideoPlayerVideo::RequestPresentationRecovery()
+{
   m_forceNextPicture = true;
 }
 
@@ -650,63 +731,119 @@ bool CVideoPlayerVideo::ProcessDecoderOutput(double &frametime, double &pts)
     return false;
   }
 
-  // if decoder was flushed, we need to seek back again to resume rendering
+  // if decoder was flushed, restore from an owned recovery segment or wait for one
   if (decoderState == CDVDVideoCodec::VC_FLUSHED)
   {
-    CLog::Log(LOGDEBUG, "CVideoPlayerVideo - video decoder was flushed");
+    const bool hasRecoveryBoundary = m_recovery.HasRecoveryBoundary();
 
-    auto replayPackets = m_recovery.BeginReplay();
-    for (auto& packet : replayPackets)
+    CLog::Log(LOGWARNING,
+              "VIDEORECOVERY begin VC_FLUSHED epoch={} replayPackets={} recoveryBoundary={}",
+              m_pictureEpoch,
+              m_recovery.PacketCount(),
+              hasRecoveryBoundary);
+
+    if (hasRecoveryBoundary)
     {
-      auto msg = std::static_pointer_cast<CDVDMsgDemuxerPacket>(packet.message);
-      SendMessage(msg, 10);
+      auto replayPackets = m_recovery.BeginReplay();
+      uint64_t replaySequence = 0;
+
+      for (auto it = replayPackets.rbegin(); it != replayPackets.rend(); ++it)
+      {
+        auto msg = std::static_pointer_cast<CDVDMsgDemuxerPacket>(it->message);
+        DemuxPacket* replayPacket = msg->GetPacket();
+
+        replayPacket->m_recoveryReplay = true;
+        replayPacket->m_recoveryReplaySequence = replaySequence++;
+
+        CLog::Log(LOGWARNING,
+                  "RECOVERYQUEUE type=flush sequence={} pts={:.3f} boundary={} recoveryPoint={}",
+                  replayPacket->m_recoveryReplaySequence,
+                  replayPacket->pts,
+                  replayPacket->m_recoveryBoundary,
+                  replayPacket->recoveryPoint);
+
+        SendMessage(msg, 10);
+      }
     }
 
     m_pVideoCodec->Reset();
     StartNewDecoderGeneration();
-    m_recovery.BeginConvergence();
+
+    if (hasRecoveryBoundary)
+      m_recovery.BeginConvergence();
+    else
+      m_recovery.BeginWaitingForBoundary();
+
     //picture.iFlags &= ~DVP_FLAG_ALLOCATED;
-    m_renderManager.DiscardBuffer();
+    m_renderManager.ResetPresentation();
+
+    CLog::Log(LOGWARNING,
+              "VIDEORECOVERY VC_FLUSHED ready epoch={} waitingForBoundary={}",
+              m_pictureEpoch,
+              m_recovery.IsWaitingForBoundary());
+
     return false;
   }
 
   if (decoderState == CDVDVideoCodec::VC_REOPEN)
   {
-    CLog::Log(LOGWARNING,
-              "VIDEORECOVERY begin VC_REOPEN epoch={} replayPackets={}",
-              m_pictureEpoch,
-              m_recovery.PacketCount());
+    const bool hasRecoveryBoundary = m_recovery.HasRecoveryBoundary();
 
-    auto replayPackets = m_recovery.BeginReplay();
-    for (auto& packet : replayPackets)
+    CLog::Log(LOGWARNING,
+              "VIDEORECOVERY begin VC_REOPEN epoch={} replayPackets={} recoveryBoundary={}",
+              m_pictureEpoch,
+              m_recovery.PacketCount(),
+              hasRecoveryBoundary);
+
+    if (hasRecoveryBoundary)
     {
-      auto msg = std::static_pointer_cast<CDVDMsgDemuxerPacket>(packet.message);
-      SendMessage(msg, 10);
+      auto replayPackets = m_recovery.BeginReplay();
+      uint64_t replaySequence = 0;
+
+      for (auto it = replayPackets.rbegin(); it != replayPackets.rend(); ++it)
+      {
+        auto msg = std::static_pointer_cast<CDVDMsgDemuxerPacket>(it->message);
+        DemuxPacket* replayPacket = msg->GetPacket();
+
+        replayPacket->m_recoveryReplay = true;
+        replayPacket->m_recoveryReplaySequence = replaySequence++;
+
+        CLog::Log(LOGWARNING,
+                  "RECOVERYQUEUE type=reopen sequence={} pts={:.3f} boundary={} recoveryPoint={}",
+                  replayPacket->m_recoveryReplaySequence,
+                  replayPacket->pts,
+                  replayPacket->m_recoveryBoundary,
+                  replayPacket->recoveryPoint);
+
+        SendMessage(msg, 10);
+      }
+
+      CLog::Log(LOGWARNING,
+                "VIDEORECOVERY packets requeued epoch={}",
+                m_pictureEpoch);
     }
 
-    CLog::Log(LOGWARNING,
-              "VIDEORECOVERY packets requeued epoch={}",
-              m_pictureEpoch);
+      m_recovery.BeginReopen();
+      m_pVideoCodec->Reopen();
 
-    m_recovery.BeginReopen();
-    m_pVideoCodec->Reopen();
+      StartNewDecoderGeneration();
+      RequestPresentationRecovery();
 
-    CLog::Log(LOGWARNING,
-              "VIDEORECOVERY codec reopened oldEpoch={}",
-              m_pictureEpoch);
+CLog::Log(LOGWARNING,
+          "VIDEORECOVERY codec reopened epoch={}",
+          m_pictureEpoch);
 
-    StartNewDecoderGeneration();
+    if (hasRecoveryBoundary)
+      m_recovery.BeginConvergence();
+    else
+      m_recovery.BeginWaitingForBoundary();
 
-    CLog::Log(LOGWARNING,
-              "VIDEORECOVERY decoder generation started newEpoch={}",
-              m_pictureEpoch);
-
-    m_recovery.BeginConvergence();
-    m_renderManager.DiscardBuffer();
+    m_renderManager.ResetPresentation();
 
     CLog::Log(LOGWARNING,
-              "VIDEORECOVERY render buffer discarded epoch={}",
-              m_pictureEpoch);
+              "VIDEORECOVERY render buffer discarded epoch={} waitingForBoundary={}",
+              m_pictureEpoch,
+              m_recovery.IsWaitingForBoundary());
 
     return false;
   }
@@ -908,12 +1045,18 @@ void CVideoPlayerVideo::SetSpeed(int speed)
     m_speed = speed;
 }
 
-void CVideoPlayerVideo::Flush(bool sync)
+void CVideoPlayerVideo::Flush(bool sync,
+                              VideoFlushPolicy policy,
+                              double boundaryPts)
 {
   /* flush using message as this gets called from VideoPlayer thread */
   /* and any demux packet that has been taken out of queue need to */
   /* be disposed of before we flush */
-  SendMessage(std::make_shared<CDVDMsgBool>(CDVDMsg::GENERAL_FLUSH, sync), 1);
+  SendMessage(
+      std::make_shared<CDVDMsgType<SVideoFlushMsg>>(
+          CDVDMsg::GENERAL_FLUSH,
+          SVideoFlushMsg{sync, policy, boundaryPts}),
+      1);
   AbortOutput();
 }
 
@@ -1008,6 +1151,36 @@ CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture(const VideoPict
   // calculate the time we need to delay this picture before displaying
   double iPlayingClock, iCurrentClock;
 
+  const bool forceNextPicture = m_forceNextPicture;
+
+  if (forceNextPicture &&
+      m_recoveryBoundaryPts != DVD_NOPTS_VALUE &&
+      pPicture->pts < m_recoveryBoundaryPts)
+  {
+    CLog::Log(LOGWARNING,
+              "VIDEORECOVERY reject stale frame pts={} boundary={} epoch={} sequence={}",
+              pPicture->pts,
+              m_recoveryBoundaryPts,
+              pPicture->identity.epoch,
+              pPicture->identity.sequence);
+
+    return OUTPUT_DROPPED;
+  }
+
+  if (forceNextPicture)
+  {
+    m_pClock->Discontinuity(pPicture->pts);
+    m_renderManager.ShowVideo(true);
+
+    CLog::Log(LOGWARNING,
+              "VIDEORECOVERY clock reset pts={} epoch={} sequence={}",
+              pPicture->pts,
+              pPicture->identity.epoch,
+              pPicture->identity.sequence);
+
+    m_forceNextPicture = false;
+  }
+
   iPlayingClock = m_pClock->GetClock(iCurrentClock, false); // snapshot current clock
 
   if (m_forceNextPicture)
@@ -1084,15 +1257,11 @@ CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture(const VideoPict
     deintMethod = m_processInfo.GetDeinterlacingMethodDefault();
 
   if (!m_renderManager.AddVideoPicture(
-          *pPicture, m_bAbortOutput, deintMethod, m_forceNextPicture))
+          *pPicture, m_bAbortOutput, deintMethod, forceNextPicture))
   {
     m_droppingStats.AddOutputDropGain(pPicture->pts, 1);
     return OUTPUT_DROPPED;
   }
-
-  m_forceNextPicture = false;
-
-  return OUTPUT_NORMAL;
 }
 
 std::string CVideoPlayerVideo::GetPlayerInfo()

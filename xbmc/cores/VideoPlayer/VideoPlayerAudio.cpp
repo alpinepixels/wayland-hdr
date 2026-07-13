@@ -90,6 +90,15 @@ bool CVideoPlayerAudio::OpenStream(CDVDStreamInfo hints)
       m_audioSink.GetPassthroughStreamType(hints.codec, hints.samplerate, hints.profile);
   std::unique_ptr<CDVDAudioCodec> codec = CDVDFactoryCodec::CreateAudioCodec(
       hints, m_processInfo, allowpassthrough, m_processInfo.AllowDTSHDDecode(), streamType);
+
+  if (codec)
+  {
+    CLog::Log(LOGWARNING,
+              "AUDIOCODEC selected name={} passthrough={} streamType={} allowPassthrough={}",
+              codec->GetName(), codec->NeedPassthrough(), static_cast<int>(streamType),
+              allowpassthrough);
+  }
+
   if(!codec)
   {
     CLog::Log(LOGERROR, "Unsupported audio codec");
@@ -396,52 +405,69 @@ void CVideoPlayerAudio::Process()
       m_paused = std::static_pointer_cast<CDVDMsgBool>(pMsg)->m_value;
       CLog::Log(LOGDEBUG, "CVideoPlayerAudio - CDVDMsg::GENERAL_PAUSE: {}", m_paused);
     }
-    else if (pMsg->IsType(CDVDMsg::PLAYER_REQUEST_STATE))
-    {
-      SStateMsg msg;
-      msg.player = VideoPlayer_AUDIO;
-      msg.syncState = m_syncState;
-      m_messageParent.Put(
-          std::make_shared<CDVDMsgType<SStateMsg>>(CDVDMsg::PLAYER_REPORT_STATE, msg));
-    }
-    else if (pMsg->IsType(CDVDMsg::DEMUXER_PACKET))
-    {
-      DemuxPacket* pPacket = std::static_pointer_cast<CDVDMsgDemuxerPacket>(pMsg)->GetPacket();
-      bool bPacketDrop = std::static_pointer_cast<CDVDMsgDemuxerPacket>(pMsg)->GetPacketDrop();
-
-      if (bPacketDrop)
+      else if (pMsg->IsType(CDVDMsg::PLAYER_REQUEST_STATE))
       {
-        if (m_syncState != IDVDStreamPlayer::SYNC_STARTING)
+        SStateMsg msg;
+        msg.player = VideoPlayer_AUDIO;
+        msg.syncState = m_syncState;
+        m_messageParent.Put(
+            std::make_shared<CDVDMsgType<SStateMsg>>(CDVDMsg::PLAYER_REPORT_STATE, msg));
+      }
+      else if (pMsg->IsType(CDVDMsg::DEMUXER_PACKET))
+      {
+        DemuxPacket* pPacket =
+            std::static_pointer_cast<CDVDMsgDemuxerPacket>(pMsg)->GetPacket();
+        bool bPacketDrop =
+            std::static_pointer_cast<CDVDMsgDemuxerPacket>(pMsg)->GetPacketDrop();
+
+        CLog::Log(LOGDEBUG,
+                  "AUDIOPACKET receive sequence={} generation={} stream={} demuxer={} "
+                  "sourcePts={:f} sourceDts={:f} pts={:f} dts={:f} drop={}",
+                  pPacket->m_packetSequence, pPacket->m_timelineGeneration, pPacket->iStreamId,
+                  pPacket->demuxerId, pPacket->m_sourcePts, pPacket->m_sourceDts, pPacket->pts,
+                  pPacket->dts, bPacketDrop);
+
+        if (bPacketDrop)
         {
-          m_audioSink.Drain();
-          m_audioSink.Flush();
-          audioframe.nb_frames = 0;
+          if (m_syncState != IDVDStreamPlayer::SYNC_STARTING)
+          {
+            m_audioSink.Drain();
+            m_audioSink.Flush();
+            audioframe.nb_frames = 0;
+          }
+          m_syncState = IDVDStreamPlayer::SYNC_STARTING;
+          continue;
         }
-        m_syncState = IDVDStreamPlayer::SYNC_STARTING;
-        continue;
-      }
 
-      if (!m_processInfo.IsTempoAllowed(static_cast<float>(m_speed) / DVD_PLAYSPEED_NORMAL) &&
-          m_syncState == IDVDStreamPlayer::SYNC_INSYNC)
-      {
-        continue;
-      }
+        if (!m_processInfo.IsTempoAllowed(static_cast<float>(m_speed) / DVD_PLAYSPEED_NORMAL) &&
+            m_syncState == IDVDStreamPlayer::SYNC_INSYNC)
+        {
+          continue;
+        }
 
-      if (!m_pAudioCodec->AddData(*pPacket))
-      {
-        m_messageQueue.PutBack(pMsg);
-        onlyPrioMsgs = true;
-        continue;
-      }
+        if (!m_pAudioCodec->AddData(*pPacket))
+        {
+          CLog::Log(LOGDEBUG,
+                    "AUDIOPACKET codec-input sequence={} generation={} action=put-back",
+                    pPacket->m_packetSequence, pPacket->m_timelineGeneration);
 
-      m_audioStats.AddSampleBytes(pPacket->iSize);
-      UpdatePlayerInfo();
+          m_messageQueue.PutBack(pMsg);
+          onlyPrioMsgs = true;
+          continue;
+        }
 
-      if (ProcessDecoderOutput(audioframe))
-      {
-        onlyPrioMsgs = true;
+        CLog::Log(LOGDEBUG,
+                  "AUDIOPACKET codec-input sequence={} generation={} action=accepted",
+                  pPacket->m_packetSequence, pPacket->m_timelineGeneration);
+
+        m_audioStats.AddSampleBytes(pPacket->iSize);
+        UpdatePlayerInfo();
+
+        if (ProcessDecoderOutput(audioframe))
+        {
+          onlyPrioMsgs = true;
+        }
       }
-    }
     else if (pMsg->IsType(CDVDMsg::PLAYER_DISPLAY_RESET))
     {
       m_displayReset = true;
@@ -461,6 +487,11 @@ bool CVideoPlayerAudio::ProcessDecoderOutput(DVDAudioFrame &audioframe)
     {
       return false;
     }
+
+    CLog::Log(LOGDEBUG,
+              "AUDIOFRAME decoded sequence={} generation={} pts={:f} frames={} framesOut={}",
+              audioframe.packetSequence, audioframe.timelineGeneration, audioframe.pts,
+              audioframe.nb_frames, audioframe.framesOut);
 
     audioframe.hasTimestamp = true;
     if (audioframe.pts == DVD_NOPTS_VALUE)

@@ -837,6 +837,195 @@ bool CBitstreamConverter::BitstreamConvertInitHEVC(void* in_extradata, int in_ex
   return true;
 }
 
+bool CBitstreamConverter::IsRecoveryBoundary(AVCodecID codec,
+                                                const uint8_t* data,
+                                                int size,
+                                                const uint8_t* extradata,
+                                                int extrasize)
+{
+  if (!data || size <= 0)
+    return false;
+
+  static thread_local unsigned int recoveryProbePacket{0};
+  const unsigned int probePacket = recoveryProbePacket++;
+  const bool probe = codec == AV_CODEC_ID_HEVC && probePacket < 128;
+
+  if (probe)
+  {
+    CLog::Log(LOGDEBUG,
+              "RECOVERYPROBE packet={} size={} extrasize={} firstBytes="
+              "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+              probePacket,
+              size,
+              extrasize,
+              size > 0 ? static_cast<unsigned int>(data[0]) : 0,
+              size > 1 ? static_cast<unsigned int>(data[1]) : 0,
+              size > 2 ? static_cast<unsigned int>(data[2]) : 0,
+              size > 3 ? static_cast<unsigned int>(data[3]) : 0,
+              size > 4 ? static_cast<unsigned int>(data[4]) : 0,
+              size > 5 ? static_cast<unsigned int>(data[5]) : 0,
+              size > 6 ? static_cast<unsigned int>(data[6]) : 0,
+              size > 7 ? static_cast<unsigned int>(data[7]) : 0);
+  }
+
+  const auto isRecoveryNal = [codec](uint8_t unitType) {
+    switch (codec)
+    {
+      case AV_CODEC_ID_H264:
+        return unitType == AVC_NAL_IDR_SLICE;
+
+      case AV_CODEC_ID_HEVC:
+        return unitType == HEVC_NAL_BLA_W_LP || unitType == HEVC_NAL_BLA_W_RADL ||
+               unitType == HEVC_NAL_BLA_N_LP || unitType == HEVC_NAL_IDR_W_RADL ||
+               unitType == HEVC_NAL_IDR_N_LP || unitType == HEVC_NAL_CRA_NUT;
+
+      default:
+        return false;
+    }
+  };
+
+  const auto isRecoverySei = [codec](uint8_t unitType) {
+    if (codec == AV_CODEC_ID_H264)
+      return unitType == AVC_NAL_SEI;
+
+    if (codec == AV_CODEC_ID_HEVC)
+      return unitType == HEVC_NAL_SEI_PREFIX;
+
+    return false;
+  };
+
+  const auto getUnitType = [codec](const uint8_t* nal, int nalSize, uint8_t& unitType) {
+    if (!nal || nalSize <= 0)
+      return false;
+
+    if (codec == AV_CODEC_ID_H264)
+    {
+      unitType = nal[0] & 0x1f;
+      return true;
+    }
+
+    if (codec == AV_CODEC_ID_HEVC && nalSize >= 2)
+    {
+      unitType = (nal[0] >> 1) & 0x3f;
+      return true;
+    }
+
+    return false;
+  };
+
+  const auto isRecoveryUnit = [&](const uint8_t* nal, int nalSize) {
+    uint8_t unitType{0};
+    if (!getUnitType(nal, nalSize, unitType))
+      return false;
+
+    if (probe)
+    {
+      CLog::Log(LOGDEBUG,
+                "RECOVERYPROBE packet={} nalType={} nalSize={}",
+                probePacket,
+                static_cast<unsigned int>(unitType),
+                nalSize);
+    }
+
+    if (isRecoveryNal(unitType))
+      return true;
+
+    return isRecoverySei(unitType) && has_sei_recovery_point(nal, nal + nalSize);
+  };
+
+  const auto findStartCode = [data, size](int offset) {
+    for (int index = offset; index + 3 < size; ++index)
+    {
+      if (data[index] != 0 || data[index + 1] != 0)
+        continue;
+
+      if (data[index + 2] == 1)
+        return index;
+
+      if (index + 3 < size && data[index + 2] == 0 && data[index + 3] == 1)
+        return index;
+    }
+
+    return -1;
+  };
+
+  int startCode = findStartCode(0);
+  if (startCode >= 0)
+  {
+    if (probe)
+    {
+      CLog::Log(LOGDEBUG,
+                "RECOVERYPROBE packet={} framing=annexb firstStartCode={}",
+                probePacket,
+                startCode);
+    }
+
+    while (startCode >= 0)
+    {
+      const int prefixSize = data[startCode + 2] == 1 ? 3 : 4;
+      const int nalStart = startCode + prefixSize;
+      const int nextStartCode = findStartCode(nalStart);
+      const int nalEnd = nextStartCode >= 0 ? nextStartCode : size;
+
+      if (nalEnd > nalStart && isRecoveryUnit(data + nalStart, nalEnd - nalStart))
+        return true;
+
+      startCode = nextStartCode;
+    }
+
+    return false;
+  }
+
+  int lengthSize{0};
+
+  if (codec == AV_CODEC_ID_H264 && extradata && extrasize >= 5 && extradata[0] == 1)
+    lengthSize = (extradata[4] & 0x03) + 1;
+  else if (codec == AV_CODEC_ID_HEVC && extradata && extrasize >= 22)
+    lengthSize = (extradata[21] & 0x03) + 1;
+
+  if (lengthSize <= 0)
+  {
+    if (probe)
+    {
+      CLog::Log(LOGDEBUG,
+                "RECOVERYPROBE packet={} framing=unknown lengthSize=0",
+                probePacket);
+    }
+
+    return false;
+  }
+
+  if (probe)
+  {
+    CLog::Log(LOGDEBUG,
+              "RECOVERYPROBE packet={} framing=length-prefixed lengthSize={}",
+              probePacket,
+              lengthSize);
+  }
+
+  int offset{0};
+
+  while (offset + lengthSize <= size)
+  {
+    int nalSize{0};
+
+    for (int index = 0; index < lengthSize; ++index)
+      nalSize = (nalSize << 8) | data[offset + index];
+
+    offset += lengthSize;
+
+    if (nalSize <= 0 || nalSize > size - offset)
+      return false;
+
+    if (isRecoveryUnit(data + offset, nalSize))
+      return true;
+
+    offset += nalSize;
+  }
+
+  return false;
+}
+
 bool CBitstreamConverter::IsIDR(uint8_t unit_type)
 {
   switch (m_codec)

@@ -104,6 +104,11 @@ public:
   int GetExtraSize() const;
   void ResetStartDecode();
   bool CanStartDecode() const;
+  static bool IsRecoveryBoundary(AVCodecID codec,
+                                 const uint8_t* data,
+                                 int size,
+                                 const uint8_t* extradata,
+                                 int extrasize);
   void SetConvertDovi(bool value) { m_convert_dovi = value; }
   void SetRemoveDovi(bool value) { m_removeDovi = value; }
   void SetRemoveHdr10Plus(bool value) { m_removeHdr10Plus = value; }

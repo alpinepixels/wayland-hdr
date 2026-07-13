@@ -1,0 +1,30 @@
+/*
+ *  Copyright (C) 2005-2026 Team Kodi
+ *  This file is part of Kodi - https://kodi.tv
+ *
+ *  SPDX-License-Identifier: GPL-2.0-or-later
+ *  See LICENSES/README.md for more information.
+ */
+
+#pragma once
+
+#include <cstdint>
+
+struct VideoPictureIdentity
+{
+  uint32_t epoch{0};
+  uint64_t sequence{0};
+  uint64_t timelineGeneration{0};
+
+  bool IsValid() const
+  {
+    return epoch != 0 && sequence != 0;
+  }
+
+  void Reset()
+  {
+    epoch = 0;
+    sequence = 0;
+    timelineGeneration = 0;
+  }
+};

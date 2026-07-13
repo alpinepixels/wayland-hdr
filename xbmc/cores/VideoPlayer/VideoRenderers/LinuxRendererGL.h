@@ -21,6 +21,7 @@
 #include <libavutil/dovi_meta.h>
 #include <libplacebo/colorspace.h>
 #include <libplacebo/renderer.h>
+#include "cores/VideoPlayer/DVDCodecs/Video/VideoFrameIdentity.h"
 
 extern "C" {
 #include <libavutil/mastering_display_metadata.h>
@@ -76,6 +77,8 @@ public:
   void SetBufferSize(int numBuffers) override { m_NumYUVBuffers = numBuffers; }
   void ReleaseBuffer(int idx) override;
   bool ReleaseBuffer(int idx, uint64_t generation) override;
+  bool IsPictureIdentityCurrent(int idx,
+                                const VideoPictureIdentity& identity) const override;
   void RenderUpdate(int index, int index2, bool clear, unsigned int flags, unsigned int alpha) override;
   void Update() override;
   bool RenderCapture(int index, CRenderCapture* capture) override;
@@ -200,6 +203,7 @@ protected:
     GLuint pbo[3]; // one pbo for 3 planes
 
     CVideoBuffer *videoBuffer;
+    VideoPictureIdentity identity;
     uint64_t generation{0};
     bool loaded;
 

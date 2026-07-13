@@ -39,6 +39,9 @@ public:
 
   double GetClockSpeed(); /**< get the current speed of the clock relative normal system time */
 
+  void SetTimelineGeneration(uint64_t generation);
+  uint64_t GetTimelineGeneration() const;
+
   /* tells clock at what framerate video is, to  *
    * allow it to adjust speed for a better match */
   int UpdateFramerate(double fps, double* interval = NULL);
@@ -60,7 +63,7 @@ protected:
   int64_t AbsoluteToSystem(double absolute);
   double SystemToPlaying(int64_t system);
 
-  CCriticalSection m_critSection;
+  mutable CCriticalSection m_critSection;
   int64_t m_systemUsed;
   int64_t m_startClock;
   int64_t m_pauseClock;
@@ -80,6 +83,9 @@ protected:
   double m_vSyncAdjust;
   double m_frameTime;
 
+  uint64_t m_timelineGeneration{0};
+
   double m_maxspeedadjust;
+
   CCriticalSection m_speedsection;
 };

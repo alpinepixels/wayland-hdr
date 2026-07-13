@@ -306,13 +306,16 @@ void CRendererVAAPIGL::AfterRenderHook(int idx)
   m_fences[idx] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
 }
 
-bool CRendererVAAPIGL::NeedBuffer(int idx)
+bool CRendererVAAPIGL::HasBufferOwnership(int idx)
 {
+  bool busy = false;
+
   if (glIsSync(m_fences[idx]))
   {
     GLint state;
     GLsizei length;
     glGetSynciv(m_fences[idx], GL_SYNC_STATUS, 1, &length, &state);
+
     if (state == GL_SIGNALED)
     {
       glDeleteSync(m_fences[idx]);
@@ -320,14 +323,19 @@ bool CRendererVAAPIGL::NeedBuffer(int idx)
     }
     else
     {
-      return true;
+      busy = true;
     }
   }
 
-  return false;
+  CLog::LogF(LOGDEBUG,
+             "FRAMEOWNER VAAPI ownership slot={} owned={}",
+             idx,
+             busy);
+
+  return busy;
 }
 
-bool CRendererVAAPIGL::NeedBuffer(int idx, uint64_t generation)
+bool CRendererVAAPIGL::HasBufferOwnership(int idx, uint64_t generation)
 {
   if (idx < 0 || idx >= NUM_BUFFERS)
   {
@@ -349,7 +357,7 @@ bool CRendererVAAPIGL::NeedBuffer(int idx, uint64_t generation)
     return true;
   }
 
-  return NeedBuffer(idx);
+  return HasBufferOwnership(idx);
 }
 
 void CRendererVAAPIGL::ReleaseBuffer(int idx)

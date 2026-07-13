@@ -751,6 +751,7 @@ CVideoPlayer::CVideoPlayer(IPlayerCallback& callback)
 
   m_bAbortRequest = false;
   m_timeline.Reset();
+  m_clock.SetTimelineGeneration(m_timeline.Generation());
   m_playSpeed = DVD_PLAYSPEED_NORMAL;
   m_streamPlayerSpeed = DVD_PLAYSPEED_NORMAL;
   m_caching = CACHESTATE_DONE;
@@ -995,6 +996,7 @@ bool CVideoPlayer::OpenDemuxStream()
     m_pInputStream->SetReadRate(static_cast<uint32_t>(len * 1000 / tim));
 
   m_timeline.Reset();
+  m_clock.SetTimelineGeneration(m_timeline.Generation());
 
   if (m_updateStreamDetails)
   {
@@ -1195,6 +1197,7 @@ bool CVideoPlayer::ReadPacket(DemuxPacket*& packet, CDemuxStream*& stream)
 
     if(packet)
     {
+      packet->m_packetSequence = ++m_packetSequence;
       packet->m_sourcePts = packet->pts;
       packet->m_sourceDts = packet->dts;
       m_timeline.Apply(packet);
@@ -1224,6 +1227,8 @@ bool CVideoPlayer::ReadPacket(DemuxPacket*& packet, CDemuxStream*& stream)
 
   if (packet)
   {
+    packet->m_packetSequence = ++m_packetSequence;
+
     // stream changed, update and open defaults
     if (packet->iStreamId == DMX_SPECIALID_STREAMCHANGE)
     {
@@ -1395,6 +1400,7 @@ void CVideoPlayer::Prepare()
   m_CurrentAudioID3.hint.Clear();
   m_SpeedState.Reset(DVD_NOPTS_VALUE);
   m_timeline.Reset();
+  m_clock.SetTimelineGeneration(m_timeline.Generation());
   m_CurrentAudio.lastdts = DVD_NOPTS_VALUE;
   m_CurrentVideo.lastdts = DVD_NOPTS_VALUE;
 
@@ -2149,7 +2155,8 @@ void CVideoPlayer::HandlePlaySpeed()
             if (m_VideoPlayerAudio->AcceptsData() && m_VideoPlayerVideo->AcceptsData())
               SetCaching(CACHESTATE_FULL);
             else
-              FlushBuffers(DVD_NOPTS_VALUE, false, true);
+              FlushBuffers(
+                  DVD_NOPTS_VALUE, false, true, VideoFlushPolicy::PRESERVE);
           }
         }
         else
@@ -2165,7 +2172,8 @@ void CVideoPlayer::HandlePlaySpeed()
                    m_VideoPlayerAudio->GetLevel() == 0)
           {
             CLog::Log(LOGDEBUG,"CVideoPlayer::HandlePlaySpeed - audio stream stalled, triggering re-sync");
-            FlushBuffers(DVD_NOPTS_VALUE, true, true);
+            FlushBuffers(
+                DVD_NOPTS_VALUE, true, true, VideoFlushPolicy::PRESERVE);
             CDVDMsgPlayerSeek::CMode mode;
             mode.time = (int)GetUpdatedTime();
             mode.backward = false;
@@ -2324,7 +2332,7 @@ void CVideoPlayer::HandlePlaySpeed()
       {
         m_VideoPlayerAudio->AcceptsData();
         CLog::Log(LOGWARNING, "VideoPlayer::Sync - stream player video does not start, flushing buffers");
-        FlushBuffers(DVD_NOPTS_VALUE, true, true);
+        FlushBuffers(DVD_NOPTS_VALUE, true, true, VideoFlushPolicy::PRESERVE);
       }
     }
   }
@@ -4424,9 +4432,17 @@ bool CVideoPlayer::CloseStream(CCurrentStream& current, bool bWaitForBuffers)
   return true;
 }
 
-void CVideoPlayer::FlushBuffers(double pts, bool accurate, bool sync)
+void CVideoPlayer::FlushBuffers(double pts,
+                                bool accurate,
+                                bool sync,
+                                VideoFlushPolicy videoPolicy)
 {
-  CLog::Log(LOGDEBUG, "CVideoPlayer::FlushBuffers - flushing buffers");
+  CLog::Log(LOGWARNING,
+            "VIDEOFLUSH owner=CVideoPlayer pts={:.3f} accurate={} sync={} policy={}",
+            pts,
+            accurate,
+            sync,
+            videoPolicy == VideoFlushPolicy::PRESERVE ? "preserve" : "invalidate");
 
   double startpts;
   if (accurate)
@@ -4451,6 +4467,7 @@ void CVideoPlayer::FlushBuffers(double pts, bool accurate, bool sync)
     // Reset timeline normalization to prevent timestamp corrections accumulating across seeks.
     // This fixes desync issues with external subtitles after multiple seeks (issue #26647).
     m_timeline.Reset();
+    m_clock.SetTimelineGeneration(m_timeline.Generation());
   }
 
   m_CurrentAudio.dts         = DVD_NOPTS_VALUE;
@@ -4478,7 +4495,7 @@ void CVideoPlayer::FlushBuffers(double pts, bool accurate, bool sync)
   m_CurrentAudioID3.packets = 0;
 
   m_VideoPlayerAudio->Flush(sync);
-  m_VideoPlayerVideo->Flush(sync);
+  m_VideoPlayerVideo->Flush(sync, videoPolicy, pts);
   m_VideoPlayerSubtitle->Flush();
   m_VideoPlayerTeletext->Flush();
   m_VideoPlayerRadioRDS->Flush();

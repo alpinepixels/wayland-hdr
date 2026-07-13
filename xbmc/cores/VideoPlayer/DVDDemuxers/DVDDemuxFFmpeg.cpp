@@ -28,6 +28,7 @@
 #include "settings/Settings.h"
 #include "settings/SettingsComponent.h"
 #include "threads/SystemClock.h"
+#include "utils/BitstreamConverter.h"
 #include "utils/FontUtils.h"
 #include "utils/LangCodeExpander.h"
 #include "utils/StreamUtils.h"
@@ -1106,6 +1107,28 @@ DemuxPacket* CDVDDemuxFFmpeg::ReadInternal(bool keep)
           pPacket->duration = DVD_SEC_TO_TIME((double)m_pkt.pkt.duration * stream->time_base.num /
                                               stream->time_base.den);
 
+          const bool containerKey = (m_pkt.pkt.flags & AV_PKT_FLAG_KEY) != 0;
+          const bool bitstreamBoundary = CBitstreamConverter::IsRecoveryBoundary(
+              stream->codecpar->codec_id, m_pkt.pkt.data, m_pkt.pkt.size,
+              stream->codecpar->extradata, stream->codecpar->extradata_size);
+
+          pPacket->m_recoveryBoundary = containerKey || bitstreamBoundary;
+
+          if (stream->codecpar->codec_type == AVMEDIA_TYPE_VIDEO)
+          {
+            CLog::Log(LOGDEBUG,
+                      "RECOVERYBOUNDARY stream={} codec={} pts={} size={} flags=0x{:x} "
+                      "containerKey={} bitstreamBoundary={} result={}",
+                      m_pkt.pkt.stream_index,
+                      static_cast<int>(stream->codecpar->codec_id),
+                      m_pkt.pkt.pts,
+                      m_pkt.pkt.size,
+                      m_pkt.pkt.flags,
+                      containerKey,
+                      bitstreamBoundary,
+                      pPacket->m_recoveryBoundary);
+          }
+
           CDVDDemuxUtils::StoreSideData(pPacket, &m_pkt.pkt);
 
           CDVDInputStream::IDisplayTime* inputStream = m_pInput->GetIDisplayTime();
@@ -1186,8 +1209,17 @@ DemuxPacket* CDVDDemuxFFmpeg::ReadInternal(bool keep)
         // content has changed
         stream = AddStream(pPacket->iStreamId);
       }
-      if (stream && stream->codec == AV_CODEC_ID_H264)
-        pPacket->recoveryPoint = m_seekToKeyFrame;
+      if (stream)
+      {
+        // Expose intrinsic random-access provenance through the decoder start contract.
+        pPacket->recoveryPoint = pPacket->m_recoveryBoundary;
+
+        // Preserve the legacy H.264 post-seek start permission until seek recovery
+        // is fully driven by explicit packet boundaries.
+        if (stream->codec == AV_CODEC_ID_H264 && m_seekToKeyFrame)
+          pPacket->recoveryPoint = true;
+      }
+
       m_seekToKeyFrame = false;
     }
     if (!stream)

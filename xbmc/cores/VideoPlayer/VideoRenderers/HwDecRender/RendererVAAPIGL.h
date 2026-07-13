@@ -33,8 +33,8 @@ public:
   bool ConfigChanged(const VideoPicture &picture) override;
   void ReleaseBuffer(int idx) override;
   bool ReleaseBuffer(int idx, uint64_t generation) override;
-  bool NeedBuffer(int idx) override;
-  bool NeedBuffer(int idx, uint64_t generation) override;
+  bool HasBufferOwnership(int idx) override;
+  bool HasBufferOwnership(int idx, uint64_t generation) override;
   bool Flush(bool saveBuffers) override;
 
   // Feature support

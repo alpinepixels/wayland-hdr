@@ -14,6 +14,8 @@
 #include "VideoShaders/ShaderFormats.h"
 #include "cores/IPlayer.h"
 #include "cores/VideoPlayer/Buffers/VideoBuffer.h"
+#include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h"
+#include "cores/VideoPlayer/DVDCodecs/Video/VideoFrameIdentity.h"
 #include "utils/Geometry.h"
 #include <functional>
 
@@ -63,7 +65,14 @@ public:
   {
     AddVideoPicture(picture, index);
   }
-  virtual bool IsPictureHW(const VideoPicture& picture) { return false; }
+
+  virtual bool IsPictureIdentityCurrent(
+      int /*idx*/,
+      const VideoPictureIdentity& /*identity*/) const
+  {
+    return false;
+  }
+
   virtual void UnInit() = 0;
   virtual bool Flush(bool saveBuffers) { return false; }
   virtual void SetBufferSize(int numBuffers) { }
@@ -73,10 +82,10 @@ public:
     ReleaseBuffer(idx);
     return true;
   }
-  virtual bool NeedBuffer(int idx) { return false; }
-  virtual bool NeedBuffer(int idx, uint64_t /*generation*/)
+  virtual bool HasBufferOwnership(int idx) { return false; }
+  virtual bool HasBufferOwnership(int idx, uint64_t /*generation*/)
   {
-    return NeedBuffer(idx);
+    return HasBufferOwnership(idx);
   }
   virtual bool IsGuiLayer() { return true; }
   virtual bool HasVideoPlane() { return !IsGuiLayer(); }

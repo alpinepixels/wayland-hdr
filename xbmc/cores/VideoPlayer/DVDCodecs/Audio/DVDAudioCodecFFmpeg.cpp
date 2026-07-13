@@ -22,6 +22,15 @@ extern "C" {
 #include <libavutil/opt.h>
 }
 
+namespace
+{
+struct AudioPacketIdentity
+{
+  uint64_t packetSequence{0};
+  uint64_t timelineGeneration{0};
+};
+}
+
 CDVDAudioCodecFFmpeg::CDVDAudioCodecFFmpeg(CProcessInfo &processInfo) : CDVDAudioCodec(processInfo)
 {
   m_pCodecContext = NULL;
@@ -119,6 +128,10 @@ bool CDVDAudioCodecFFmpeg::Open(CDVDStreamInfo &hints, CDVDCodecOptions &options
     av_opt_set_double(m_pCodecContext, "drc_scale", static_cast<double>(applyDrc),
                       AV_OPT_SEARCH_CHILDREN);
 
+#if LIBAVCODEC_VERSION_MAJOR >= 60
+  m_pCodecContext->flags |= AV_CODEC_FLAG_COPY_OPAQUE;
+#endif
+
   if (avcodec_open2(m_pCodecContext, pCodec, NULL) < 0)
   {
     CLog::Log(LOGDEBUG,"CDVDAudioCodecFFmpeg::Open() Unable to open codec");
@@ -169,6 +182,20 @@ bool CDVDAudioCodecFFmpeg::AddData(const DemuxPacket &packet)
     return false;
   }
 
+#if LIBAVCODEC_VERSION_MAJOR >= 60
+  avpkt->opaque_ref = av_buffer_alloc(sizeof(AudioPacketIdentity));
+  if (!avpkt->opaque_ref)
+  {
+    CLog::Log(LOGERROR, "CDVDAudioCodecFFmpeg::{} - opaque_ref allocation failed", __FUNCTION__);
+    av_packet_free(&avpkt);
+    return false;
+  }
+
+  auto* packetIdentity = reinterpret_cast<AudioPacketIdentity*>(avpkt->opaque_ref->data);
+  packetIdentity->packetSequence = packet.m_packetSequence;
+  packetIdentity->timelineGeneration = packet.m_timelineGeneration;
+#endif
+
   avpkt->data = packet.pData;
   avpkt->size = packet.iSize;
   avpkt->dts = (packet.dts == DVD_NOPTS_VALUE)
@@ -186,6 +213,9 @@ bool CDVDAudioCodecFFmpeg::AddData(const DemuxPacket &packet)
   // as we pass pointers to ffmpeg allocated memory for the side_data. we should really be allocating
   // and storing our own AVPacket. This will require some extensive changes.
   av_buffer_unref(&avpkt->buf);
+#if LIBAVCODEC_VERSION_MAJOR >= 60
+  av_buffer_unref(&avpkt->opaque_ref);
+#endif
   av_free(avpkt);
 
   // try again
@@ -200,6 +230,8 @@ bool CDVDAudioCodecFFmpeg::AddData(const DemuxPacket &packet)
 void CDVDAudioCodecFFmpeg::GetData(DVDAudioFrame &frame)
 {
   frame.nb_frames = 0;
+  frame.packetSequence = 0;
+  frame.timelineGeneration = 0;
 
   uint8_t* data[16]{};
   int bytes = GetData(data);
@@ -207,6 +239,16 @@ void CDVDAudioCodecFFmpeg::GetData(DVDAudioFrame &frame)
   {
     return;
   }
+
+#if LIBAVCODEC_VERSION_MAJOR >= 60
+  if (m_pFrame->opaque_ref && m_pFrame->opaque_ref->size == sizeof(AudioPacketIdentity))
+  {
+    const auto* packetIdentity =
+        reinterpret_cast<const AudioPacketIdentity*>(m_pFrame->opaque_ref->data);
+    frame.packetSequence = packetIdentity->packetSequence;
+    frame.timelineGeneration = packetIdentity->timelineGeneration;
+  }
+#endif
 
   frame.passthrough = false;
   frame.format.m_dataFormat = m_format.m_dataFormat;
@@ -251,6 +293,27 @@ int CDVDAudioCodecFFmpeg::GetData(uint8_t** dst)
   int ret = avcodec_receive_frame(m_pCodecContext, m_pFrame);
   if (!ret)
   {
+#if LIBAVCODEC_VERSION_MAJOR >= 60
+    if (m_pFrame->opaque_ref)
+    {
+      CLog::Log(LOGDEBUG,
+                "AUDIOOPAQUE frame-present size={} expected={} sequence={} generation={}",
+                m_pFrame->opaque_ref->size, sizeof(AudioPacketIdentity),
+                m_pFrame->opaque_ref->size == sizeof(AudioPacketIdentity)
+                    ? reinterpret_cast<const AudioPacketIdentity*>(m_pFrame->opaque_ref->data)
+                          ->packetSequence
+                    : 0,
+                m_pFrame->opaque_ref->size == sizeof(AudioPacketIdentity)
+                    ? reinterpret_cast<const AudioPacketIdentity*>(m_pFrame->opaque_ref->data)
+                          ->timelineGeneration
+                    : 0);
+    }
+    else
+    {
+      CLog::Log(LOGDEBUG, "AUDIOOPAQUE frame-missing");
+    }
+#endif
+
     if (m_pFrame->nb_side_data)
     {
       for (int i = 0; i < m_pFrame->nb_side_data; i++)

@@ -340,7 +340,14 @@ void CRenderManager::FrameMove()
   }
   {
     std::unique_lock lock2(m_presentlock);
-
+      CLog::LogF(LOGDEBUG,
+                 "FRAMEOWNER state queued={} retiring={} free={} current={} past={} step={}",
+                 m_queued.size(),
+                 m_retiring.size(),
+                 m_free.size(),
+                 m_presentsource.handle.ToString(),
+                 m_presentsourcePast.handle.ToString(),
+                 m_presentstep);
     ++m_frameMoveCount;
 
     if (m_queued.empty())
@@ -352,13 +359,44 @@ void CRenderManager::FrameMove()
       m_presentTimer.Set(1000ms);
     }
 
+      CLog::LogF(LOGDEBUG,
+                 "FRAMEOWNER framemove queued={} retiring={} free={} presentstep={}",
+                 m_queued.size(),
+                 m_retiring.size(),
+                 m_free.size(),
+                 static_cast<int>(m_presentstep));
+
     if (m_presentstep == PRESENT_READY)
+    {
+      CLog::LogF(LOGDEBUG,
+                 "FRAMEOWNER READY_TO_PREPARE current={} queued={} retiring={} free={}",
+                 m_presentsource.handle.ToString(),
+                 m_queued.size(),
+                 m_retiring.size(),
+                 m_free.size());
+
       PrepareNextRender();
+    }
 
     if (m_presentstep == PRESENT_FLIP)
     {
+      CLog::LogF(LOGDEBUG,
+                 "FRAMEOWNER FLIP_CONSUMED current={} past={} queued={} retiring={} free={}",
+                 m_presentsource.handle.ToString(),
+                 m_presentsourcePast.handle.ToString(),
+                 m_queued.size(),
+                 m_retiring.size(),
+                 m_free.size());
+
       m_presentstep = PRESENT_FRAME;
       m_presentevent.notifyAll();
+    }
+
+    if (m_presentstep == PRESENT_IDLE &&
+        m_presentsourcePast.handle.index >= 0)
+    {
+      m_retiring.emplace_back(m_presentsourcePast);
+      m_presentsourcePast = {};
     }
 
     // retire presentations once their backend resources are no longer needed
@@ -367,28 +405,32 @@ void CRenderManager::FrameMove()
       const PresentationFrame& retiringFrame = it->frame;
       const RenderFrameHandle& handle = retiringFrame.handle;
 
-      if (!IsPresentationHandleCurrent(handle))
+      if (!handle.QueueIndexValid(m_QueueSize) ||
+          !handle.HasGeneration() ||
+          m_backendHandles[handle.index] != handle)
       {
-        if (handle.QueueIndexValid(m_QueueSize))
-        {
-          CLog::LogF(LOGERROR,
-                     "stale retiring presentation {} currentGeneration={}",
-                     retiringFrame.ToString(),
-                     m_backendHandles[handle.index].generation);
-        }
-        else
-        {
-          CLog::LogF(LOGERROR,
-                     "invalid retiring presentation {}",
-                     retiringFrame.ToString());
-        }
+        CLog::LogF(LOGERROR,
+                   "stale retiring ownership {} currentGeneration={}",
+                   retiringFrame.ToString(),
+                   handle.QueueIndexValid(m_QueueSize)
+                       ? m_backendHandles[handle.index].generation
+                       : 0);
 
         it = m_retiring.erase(it);
         continue;
       }
 
       // renderer may want to keep the frame for postprocessing
-      if (!m_pRenderer->NeedBuffer(handle.index, handle.generation) || !m_bRenderGUI)
+      const bool rendererOwnsBuffer =
+      m_pRenderer->HasBufferOwnership(handle.index, handle.generation);
+
+      CLog::LogF(LOGDEBUG,
+                "FRAMEOWNER release-check-result slot={} generation={} rendererOwnsBuffer={}",
+                 handle.index,
+                 handle.generation,
+                 rendererOwnsBuffer);
+
+      if (!rendererOwnsBuffer || !m_bRenderGUI)
       {
         if (!m_pRenderer->ReleaseBuffer(handle.index, handle.generation))
         {
@@ -797,6 +839,16 @@ RESOLUTION CRenderManager::GetResolution()
 
 void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
 {
+  CLog::LogF(LOGDEBUG,
+             "FRAMEOWNER RENDER_ENTER step={} gui={} current={} past={} queued={} retiring={} free={}",
+             static_cast<int>(m_presentstep),
+             gui,
+             m_presentsource.handle.ToString(),
+             m_presentsourcePast.handle.ToString(),
+             m_queued.size(),
+             m_retiring.size(),
+             m_free.size());
+
   CSingleExit exitLock(CServiceBroker::GetWinSystem()->GetGfxContext());
 
   {
@@ -882,6 +934,13 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
       else
       {
         m_presentstep = PRESENT_IDLE;
+
+        if (m_presentsourcePast.handle.QueueIndexValid(m_QueueSize) &&
+            m_presentsourcePast.handle.HasGeneration())
+        {
+          m_retiring.emplace_back(m_presentsourcePast);
+          m_presentsourcePast = {};
+        }
       }
     }
     else if (m_presentstep == PRESENT_FRAME2)
@@ -896,6 +955,14 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
 
     m_presentevent.notifyAll();
   }
+  CLog::LogF(LOGDEBUG,
+             "FRAMEOWNER RENDER_EXIT step={} current={} past={} queued={} retiring={} free={}",
+             static_cast<int>(m_presentstep),
+             m_presentsource.handle.ToString(),
+             m_presentsourcePast.handle.ToString(),
+             m_queued.size(),
+             m_retiring.size(),
+             m_free.size());
 }
 
 bool CRenderManager::IsGuiLayer()
@@ -1117,6 +1184,23 @@ bool CRenderManager::AddVideoPicture(const VideoPicture& picture, volatile std::
 
   m_backendHandles[index] = {index, generation};
 
+  if (wait)
+  {
+    const double clock = m_dvdClock.GetClock();
+    CLog::Log(LOGDEBUG,
+              "VIDEOTIMING queued frame={}:{} timeline={} slot={}:{} pts={:.3f} "
+              "clock={:.3f} diffMs={:.3f} queuedBefore={}",
+              picture.identity.epoch,
+              picture.identity.sequence,
+              picture.identity.timelineGeneration,
+              index,
+              generation,
+              picture.pts,
+              clock,
+              static_cast<double>(DVD_TIME_TO_MSEC(picture.pts - clock)),
+              m_queued.size());
+  }
+
   m_queued.push_back(PresentationFrame::Create(
       picture.identity,
       m_backendHandles[index],
@@ -1263,9 +1347,26 @@ CRenderManager::BufferWaitResult CRenderManager::WaitForBuffer(
   return BufferWaitResult::AVAILABLE;
 }
 
-void CRenderManager::PrepareNextRender()
-{
-  ++m_prepareNextRenderCount;
+  void CRenderManager::PrepareNextRender()
+  {
+
+  CLog::LogF(LOGDEBUG,
+             "FRAMEOWNER PREPARE_ENTER queued={} step={} current={} free={} retiring={}",
+             m_queued.size(),
+             m_presentstep,
+             m_presentsource.handle.ToString(),
+             m_free.size(),
+             m_retiring.size());
+
+    CLog::LogF(LOGDEBUG,
+               "FRAMEOWNER PrepareNextRender ENTER step={} queued={} showVideo={} forceNext={} forceNextFrame={}",
+               m_presentstep,
+               m_queued.size(),
+               m_showVideo,
+               m_forceNext,
+               m_forceNextFrame);
+
+    ++m_prepareNextRenderCount;
 
   if (m_queued.empty())
   {
@@ -1292,7 +1393,7 @@ void CRenderManager::PrepareNextRender()
   double renderPts = frameOnScreen + m_displayLatency;
 
   const PresentationFrame nextFrame = m_queued.front();
-  if (!IsPresentationHandleCurrent(nextFrame.handle))
+  if (!IsPresentationHandleCurrent(nextFrame))
   {
     CLog::LogF(LOGERROR,
                "queued presentation frame is no longer current: {}",
@@ -1347,8 +1448,24 @@ void CRenderManager::PrepareNextRender()
     combined = true;
   }
 
+    CLog::LogF(LOGDEBUG,
+               "FRAMEOWNER DECISION render={} next={} diff={} due={} force={} forceFrame={}",
+               renderPts,
+               nextFramePts,
+               renderPts - nextFramePts,
+               renderPts >= nextFramePts,
+               m_forceNext,
+               m_forceNextFrame);
+
   if (renderPts >= nextFramePts || m_forceNext || m_forceNextFrame)
   {
+    CLog::LogF(LOGDEBUG,
+               "FRAMEOWNER selecting next frame queued={} next={} render={} force={} forceFrame={}",
+               m_queued.size(),
+               nextFramePts,
+               renderPts,
+               m_forceNext,
+               m_forceNextFrame);
     // see if any future queued frames are already due
     auto selected = m_queued.begin();
     auto iter = selected;
@@ -1360,7 +1477,7 @@ void CRenderManager::PrepareNextRender()
       // we are really late. The likelihood that we recover decreases the greater m_lateframes
       // get. Skipping a frame is easier than having decoder dropping one (lateframes > 10)
       double x = (m_lateframes <= 6) ? 0.98 : 0;
-      if (!IsPresentationHandleCurrent(iter->handle))
+      if (!IsPresentationHandleCurrent(*iter))
       {
         CLog::LogF(LOGERROR,
                    "queued presentation frame is no longer current: {}",
@@ -1380,11 +1497,11 @@ void CRenderManager::PrepareNextRender()
       ++iter;
     }
 
-    const PresentationFrame selectedFrame = *selected;
-    const int idx = selectedFrame.handle.index;
+      const PresentationFrame selectedFrame = *selected;
+      const RenderFrameHandle selectedHandle = selectedFrame.handle;
 
-    // skip late frames
-    while (m_queued.front().handle.index != idx)
+      // skip late frames
+      while (m_queued.front().handle != selectedHandle)
     {
       const PresentationFrame skippedFrame = m_queued.front();
 
@@ -1407,18 +1524,45 @@ void CRenderManager::PrepareNextRender()
 
     const PresentationFrame previousFrame = m_presentsource;
 
-    m_presentstep = PRESENT_FLIP;
-    ++m_presentFlipCount;
-    m_forceNextFrame = false;
-    m_retiring.emplace_back(previousFrame);
-    m_presentsource = selectedFrame;
-    m_queued.pop_front();
-    m_presentpts = selectedFrame.pts - m_displayLatency;
+     CLog::LogF(LOGDEBUG,
+                 "FRAMEOWNER SET_FLIP current={} queued={} retiring={} free={}",
+                 m_presentsource.handle.ToString(),
+                 m_queued.size(),
+                 m_retiring.size(),
+                 m_free.size());
 
-    m_presentevent.notifyAll();
+     m_presentstep = PRESENT_FLIP;
+     ++m_presentFlipCount;
+     m_forceNextFrame = false;
 
-    m_playerPort->UpdateRenderBuffers(m_queued.size(), m_retiring.size(), m_free.size());
-  }
+     CLog::LogF(LOGDEBUG,
+                "FRAMEOWNER retire-add slot={} generation={} epoch={} sequence={} timeline={} pts={:.3f}",
+                previousFrame.handle.index,
+                previousFrame.handle.generation,
+                previousFrame.identity.epoch,
+                previousFrame.identity.sequence,
+                previousFrame.identity.timelineGeneration,
+                previousFrame.pts);
+
+     m_retiring.emplace_back(previousFrame);
+     m_presentsource = selectedFrame;
+
+     CLog::LogF(LOGDEBUG,
+               "FRAMEOWNER present slot={} generation={} epoch={} sequence={} timeline={} pts={:.3f}",
+               selectedFrame.handle.index,
+               selectedFrame.handle.generation,
+               selectedFrame.identity.epoch,
+               selectedFrame.identity.sequence,
+               selectedFrame.identity.timelineGeneration,
+               selectedFrame.pts);
+
+     m_queued.pop_front();
+     m_presentpts = selectedFrame.pts - m_displayLatency;
+
+     m_presentevent.notifyAll();
+
+     m_playerPort->UpdateRenderBuffers(m_queued.size(), m_retiring.size(), m_free.size());
+   }
   else if (!combined && renderPts > (nextFramePts - frametime))
   {
     m_lateframes = 0;
@@ -1433,6 +1577,22 @@ void CRenderManager::PrepareNextRender()
 
     m_presentevent.notifyAll();
   }
+
+  CLog::LogF(LOGDEBUG,
+             "FRAMEOWNER PrepareNextRender EXIT step={} queued={} retiring={} free={} current={}",
+             m_presentstep,
+             m_queued.size(),
+             m_retiring.size(),
+             m_free.size(),
+             m_presentsource.handle.ToString());
+  CLog::LogF(LOGDEBUG,
+             "FRAMEOWNER PREPARE_EXIT step={} queued={} retiring={} free={} current={} past={}",
+             static_cast<int>(m_presentstep),
+             m_queued.size(),
+             m_retiring.size(),
+             m_free.size(),
+             m_presentsource.handle.ToString(),
+             m_presentsourcePast.handle.ToString());
 }
 
 void CRenderManager::DiscardBuffer()
@@ -1450,18 +1610,69 @@ void CRenderManager::DiscardBuffer()
   m_presentevent.notifyAll();
 }
 
-bool CRenderManager::IsPresentationHandleCurrent(
-    const RenderFrameHandle& handle) const
+void CRenderManager::ResetPresentation()
 {
+  std::unique_lock lock2(m_presentlock);
+
+  CLog::LogF(LOGWARNING,
+             "FRAMEOWNER ResetPresentation queued={} retiring={} free={} current={} past={}",
+             m_queued.size(),
+             m_retiring.size(),
+             m_free.size(),
+             m_presentsource.handle.ToString(),
+             m_presentsourcePast.handle.ToString());
+
+  m_queued.clear();
+  // Preserve retiring ownership across reset. Renderer-owned frames must complete release.
+
+  if (m_presentsource.handle.QueueIndexValid(m_QueueSize) &&
+      m_presentsource.handle.HasGeneration())
+  {
+    m_retiring.emplace_back(m_presentsource);
+  }
+
+  if (m_presentsourcePast.handle.QueueIndexValid(m_QueueSize) &&
+      m_presentsourcePast.handle.HasGeneration())
+  {
+    m_retiring.emplace_back(m_presentsourcePast);
+  }
+
+  m_presentsource = PresentationFrame::ReservedPresentation();
+  m_presentsourcePast = {};
+
+  m_presentstep = PRESENT_IDLE;
+
+  m_presentevent.notifyAll();
+}
+
+bool CRenderManager::IsPresentationHandleCurrent(
+    const PresentationFrame& frame) const
+{
+  const RenderFrameHandle& handle = frame.handle;
+
   if (!handle.QueueIndexValid(m_QueueSize))
     return false;
-
-  const RenderFrameHandle& currentHandle = m_backendHandles[handle.index];
 
   if (handle.IsReservedPresentation())
     return true;
 
-  return handle.HasGeneration() && currentHandle == handle;
+  const RenderFrameHandle& currentHandle = m_backendHandles[handle.index];
+
+  if (!handle.HasGeneration() || currentHandle != handle)
+    return false;
+
+  if (!m_pRenderer)
+    return false;
+
+  if (!m_pRenderer->IsPictureIdentityCurrent(handle.index, frame.identity))
+  {
+    CLog::LogF(LOGERROR,
+               "presentation identity mismatch: {}",
+               handle.ToString());
+    return false;
+  }
+
+  return true;
 }
 
 std::string CRenderManager::GetRenderBufferState() const

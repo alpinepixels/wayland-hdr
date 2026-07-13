@@ -325,6 +325,14 @@ void CLinuxRendererGL::AddVideoPicture(const VideoPicture& picture,
                                        uint64_t generation)
 {
   CPictureBuffer &buf = m_buffers[index];
+    CLog::LogF(LOGDEBUG,
+               "FRAMEOWNER renderer-add slot={} generation={} epoch={} sequence={} timeline={}",
+               index,
+               generation,
+               picture.identity.epoch,
+               picture.identity.sequence,
+               picture.identity.timelineGeneration);
+
   if (buf.videoBuffer)
   {
     CLog::LogF(LOGERROR, "unreleased video buffer");
@@ -332,6 +340,7 @@ void CLinuxRendererGL::AddVideoPicture(const VideoPicture& picture,
   }
   buf.videoBuffer = picture.videoBuffer;
   buf.videoBuffer->Acquire();
+  buf.identity = picture.identity;
   buf.generation = generation;
   buf.loaded = false;
 
@@ -365,8 +374,9 @@ void CLinuxRendererGL::ReleaseBuffer(int idx)
     buf.videoBuffer = nullptr;
   }
 
-  buf.generation = 0;
-}
+    buf.generation = 0;
+    buf.identity.Reset();
+  }
 
 bool CLinuxRendererGL::ReleaseBuffer(int idx, uint64_t generation)
 {
@@ -380,6 +390,14 @@ bool CLinuxRendererGL::ReleaseBuffer(int idx, uint64_t generation)
   }
 
   const CPictureBuffer& buf = m_buffers[idx];
+    CLog::LogF(LOGDEBUG,
+           "FRAMEOWNER release-check slot={} generation={} epoch={} sequence={} timeline={}",
+           idx,
+           generation,
+           buf.identity.epoch,
+           buf.identity.sequence,
+           buf.identity.timelineGeneration);
+
   if (buf.generation != generation)
   {
     CLog::LogF(LOGERROR,
@@ -393,6 +411,20 @@ bool CLinuxRendererGL::ReleaseBuffer(int idx, uint64_t generation)
   ReleaseBuffer(idx);
   return true;
 }
+
+bool CLinuxRendererGL::IsPictureIdentityCurrent(
+    int idx,
+    const VideoPictureIdentity& identity) const
+  {
+    if (idx < 0 || idx >= NUM_BUFFERS)
+      return false;
+
+    const CPictureBuffer& buf = m_buffers[idx];
+
+    return buf.identity.epoch == identity.epoch &&
+           buf.identity.sequence == identity.sequence &&
+           buf.identity.timelineGeneration == identity.timelineGeneration;
+  }
 
 void CLinuxRendererGL::GetPlaneTextureSize(CYuvPlane& plane)
 {

@@ -51,26 +51,54 @@ public:
     COLLECTING,
     REPLAYING,
     REOPENING,
+    WAITING_FOR_BOUNDARY,
     CONVERGING
   };
 
   void Reset()
   {
+    CLog::Log(LOGWARNING,
+              "RECOVERYSTATE reset packets={} hasBoundary={} phase={}",
+              m_packets.size(),
+              m_hasRecoveryBoundary,
+              static_cast<int>(m_phase));
+
     m_packets.clear();
+    m_hasRecoveryBoundary = false;
+    m_discardedPackets = 0;
     m_phase = Phase::IDLE;
   }
 
   void RetainPacket(const std::shared_ptr<CDVDMsg>& message,
+                    bool recoveryBoundary,
                     unsigned int convergeCount,
                     double frametime)
   {
-    if (convergeCount == 0)
+    const std::size_t packetsBefore = m_packets.size();
+
+    if (recoveryBoundary)
+    {
+      m_packets.clear();
+      m_hasRecoveryBoundary = true;
+    }
+
+    if (!m_hasRecoveryBoundary && convergeCount == 0)
       return;
 
     m_packets.emplace_back(message, 0);
 
-    if (m_packets.size() > convergeCount ||
-        m_packets.size() * frametime > DVD_SEC_TO_TIME(10))
+    CLog::Log(LOGDEBUG,
+              "RECOVERYRETAIN boundary={} packetsBefore={} packetsAfter={} "
+              "hasBoundary={} convergeCount={}",
+              recoveryBoundary,
+              packetsBefore,
+              m_packets.size(),
+              m_hasRecoveryBoundary,
+              convergeCount);
+
+    if (!m_hasRecoveryBoundary &&
+        (m_packets.size() > convergeCount ||
+         m_packets.size() * frametime > DVD_SEC_TO_TIME(10)))
     {
       m_packets.pop_front();
     }
@@ -84,15 +112,60 @@ public:
     return m_packets.size();
   }
 
+  bool HasRecoveryBoundary() const
+  {
+    return m_hasRecoveryBoundary;
+  }
+
+  bool IsWaitingForBoundary() const
+  {
+    return m_phase == Phase::WAITING_FOR_BOUNDARY;
+  }
+
+  std::size_t DiscardedPacketCount() const
+  {
+    return m_discardedPackets;
+  }
+
   std::list<DVDMessageListItem> BeginReplay()
   {
+    CLog::Log(LOGWARNING,
+              "RECOVERYSTATE begin-replay packets={} hasBoundary={} phase={}",
+              m_packets.size(),
+              m_hasRecoveryBoundary,
+              static_cast<int>(m_phase));
+
     m_phase = Phase::REPLAYING;
+    m_hasRecoveryBoundary = false;
+
+    m_packets.reverse();
+
     return std::move(m_packets);
   }
 
   void BeginReopen()
   {
     m_phase = Phase::REOPENING;
+  }
+
+  void BeginWaitingForBoundary()
+  {
+    CLog::Log(LOGWARNING,
+              "RECOVERYSTATE begin-waiting packets={} hasBoundary={} phase={}",
+              m_packets.size(),
+              m_hasRecoveryBoundary,
+              static_cast<int>(m_phase));
+
+    m_packets.clear();
+    m_hasRecoveryBoundary = false;
+    m_discardedPackets = 0;
+    m_phase = Phase::WAITING_FOR_BOUNDARY;
+  }
+
+  void DiscardDependentPacket()
+  {
+    if (m_phase == Phase::WAITING_FOR_BOUNDARY)
+      ++m_discardedPackets;
   }
 
   void BeginConvergence()
@@ -105,6 +178,7 @@ public:
     if (m_phase != Phase::CONVERGING)
       return;
 
+    m_discardedPackets = 0;
     m_phase = m_packets.empty() ? Phase::IDLE : Phase::COLLECTING;
   }
 
@@ -115,6 +189,8 @@ public:
 
 private:
   Phase m_phase{Phase::IDLE};
+  bool m_hasRecoveryBoundary{false};
+  std::size_t m_discardedPackets{0};
   std::list<DVDMessageListItem> m_packets;
 };
 
@@ -131,7 +207,7 @@ public:
 
   bool OpenStream(CDVDStreamInfo hint) override;
   void CloseStream(bool bWaitForBuffers) override;
-  void Flush(bool sync) override;
+  void Flush(bool sync, VideoFlushPolicy policy, double boundaryPts) override;
   bool AcceptsData() const override;
   bool HasData() const override;
   bool IsInited() const override;
@@ -169,6 +245,7 @@ protected:
 
   bool ProcessDecoderOutput(double &frametime, double &pts);
   void StartNewDecoderGeneration();
+  void RequestPresentationRecovery();
   void UpdatePlayerInfo();
   void AbortOutput();
   void SendMessageBack(const std::shared_ptr<CDVDMsg>& pMsg, int priority = 0);
@@ -215,12 +292,14 @@ protected:
   CDVDStreamInfo m_hints;
   std::unique_ptr<CDVDVideoCodec> m_pVideoCodec;
   CPtsTracker m_ptsTracker;
-  CDecoderRecoveryState m_recovery;
   CDroppingStats m_droppingStats;
   CRenderManager& m_renderManager;
   VideoPicture m_picture;
+  CDecoderRecoveryState m_recovery;
   uint32_t m_pictureEpoch{1};
   bool m_forceNextPicture{true};
+  double m_recoveryBoundaryPts{DVD_NOPTS_VALUE};
+
 
   EOutputState m_outputSate{OUTPUT_NORMAL};
 };

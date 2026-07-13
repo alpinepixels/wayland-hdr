@@ -47,8 +47,20 @@ extern "C"
     //! @brief Original DTS supplied by the demuxer before VideoPlayer timeline correction.
     double m_sourceDts{DVD_NOPTS_VALUE};
 
+    //! @brief Monotonic identity assigned when this packet enters VideoPlayer.
+    uint64_t m_packetSequence{0};
+
     //! @brief Identity of the timeline normalization context that produced PTS and DTS.
     uint64_t m_timelineGeneration{0};
+
+    //! @brief True when a decoder recreated before this packet may begin convergence here.
+    bool m_recoveryBoundary{false};
+
+    //! @brief True when this packet is being replayed into a recreated decoder.
+    bool m_recoveryReplay{false};
+
+    //! @brief Original ordering of this packet within the recovery replay segment.
+    uint64_t m_recoveryReplaySequence{0};
 
     //! @brief Total PTS offset correction applied to the PTS and DTS.
     double m_ptsOffsetCorrection{0};

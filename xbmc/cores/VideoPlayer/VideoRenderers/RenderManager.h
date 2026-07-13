@@ -149,6 +149,12 @@ public:
    */
   void DiscardBuffer();
 
+  /**
+   * Reset presentation ownership after a decoder generation change.
+   * Invalidates queued, retiring, and presented frame ownership.
+   */
+  void ResetPresentation();
+
   void SetDelay(int delay) { m_videoDelay = delay; }
   int GetDelay() { return m_videoDelay; }
 
@@ -316,7 +322,7 @@ protected:
   bool m_forceNextFrame = false;
   PresentationFrame m_presentsource{PresentationFrame::ReservedPresentation()};
   PresentationFrame m_presentsourcePast;
-  bool IsPresentationHandleCurrent(const RenderFrameHandle& handle) const;
+  bool IsPresentationHandleCurrent(const PresentationFrame& frame) const;
   std::string GetRenderBufferState() const;
   XbmcThreads::ConditionVariable m_presentevent;
   CEvent m_flushEvent;

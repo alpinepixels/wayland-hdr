@@ -35,6 +35,9 @@ typedef struct stDVDAudioFrame
   unsigned int framesize;
   unsigned int planes;
 
+  uint64_t packetSequence{0};
+  uint64_t timelineGeneration{0};
+
   AEAudioFormat format;
   int bits_per_sample;
   bool passthrough;

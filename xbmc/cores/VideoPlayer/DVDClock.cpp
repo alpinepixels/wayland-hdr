@@ -211,6 +211,11 @@ double CDVDClock::ErrorAdjust(double error, const char* log)
 void CDVDClock::Discontinuity(double clock, double absolute)
 {
   std::unique_lock lock(m_critSection);
+
+  CLog::Log(LOGWARNING,
+            "CLOCK discontinuity pts={} timeline={}",
+            clock,
+            m_timelineGeneration);
   m_startClock = AbsoluteToSystem(absolute);
   if(m_pauseClock)
     m_pauseClock = m_startClock;
@@ -299,6 +304,17 @@ double CDVDClock::SystemToPlaying(int64_t system)
     current = system;
 
   return DVD_TIME_BASE * (double)(current - m_startClock + m_systemAdjust) / m_systemUsed + m_iDisc;
+}
+void CDVDClock::SetTimelineGeneration(uint64_t generation)
+{
+  std::unique_lock lock(m_critSection);
+  m_timelineGeneration = generation;
+}
+
+uint64_t CDVDClock::GetTimelineGeneration() const
+{
+  std::unique_lock lock(m_critSection);
+  return m_timelineGeneration;
 }
 
 double CDVDClock::GetClockSpeed()
