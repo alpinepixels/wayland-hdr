@@ -8,6 +8,7 @@ set(SOURCES TestAutoSwitch.cpp
             TestGuiSdrPeakLuminance.cpp
             TestLangInfo.cpp
             TestMediaSource.cpp
+            TestPasswordManager.cpp
             TestURL.cpp
             TestUtil.cpp
             TestUtils.cpp)
