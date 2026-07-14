@@ -560,14 +560,30 @@ void CLinuxRendererGL::LoadPlane(CYuvPlane& plane, int type,
 
 RendererFlushResult CLinuxRendererGL::Flush(bool saveBuffers)
 {
-  bool safe = saveBuffers && CanSaveBuffers();
+  const bool safe = saveBuffers && CanSaveBuffers();
+
+  RendererFlushResult result;
+  result.success = safe;
+
   glFinish();
 
   for (int i = 0; i < m_NumYUVBuffers; i++)
   {
+    RendererFlushSlotDisposition disposition;
+    disposition.index = i;
+    disposition.generation = m_buffers[i].generation;
+    disposition.bufferPreserved = safe;
+    disposition.texturePreserved = false;
+    disposition.mappingPreserved = false;
+
     if (!safe)
+    {
       ReleaseBuffer(i);
-    DeleteTexture(i);
+      DeleteTexture(i);
+    }
+
+    disposition.gpuComplete = true;
+    result.slots.emplace_back(disposition);
   }
 
   delete m_pYUVShader;
@@ -580,8 +596,6 @@ RendererFlushResult CLinuxRendererGL::Flush(bool saveBuffers)
   m_fbo.fbo.Cleanup();
   m_iYUVRenderBuffer = 0;
 
-  RendererFlushResult result;
-  result.success = safe;
   result.gpuIdle = true;
   return result;
 }

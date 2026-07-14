@@ -292,9 +292,11 @@ bool CRenderManager::IsConfigured() const
 
 void CRenderManager::ShowVideo(bool enable)
 {
+  CLog::LogF(LOGDEBUG,
+             "FRAMEOWNER ShowVideo enable={}",
+             enable);
+
   m_showVideo = enable;
-  if (!enable)
-    DiscardBuffer();
 }
 
 void CRenderManager::FrameWait(std::chrono::milliseconds duration)
@@ -553,17 +555,54 @@ bool CRenderManager::Flush(bool wait, bool saveBuffers)
 
       const RendererFlushResult flushResult = m_pRenderer->Flush(saveBuffers);
 
+      CLog::LogF(LOGDEBUG,
+                 "FLUSHRESULT success={} gpuIdle={} slots={}",
+                 flushResult.success,
+                 flushResult.gpuIdle,
+                 flushResult.slots.size());
+
+      for (const auto& slot : flushResult.slots)
+      {
+        CLog::LogF(LOGDEBUG,
+                   "FLUSHSLOT index={} generation={} buffer={} texture={} mapping={} gpu={}",
+                   slot.index,
+                   slot.generation,
+                   slot.bufferPreserved,
+                   slot.texturePreserved,
+                   slot.mappingPreserved,
+                   slot.gpuComplete);
+      }
+
+      ApplyRendererFlushResult(flushResult);
+
       if (!flushResult.success)
       {
-        m_queued.clear();
-        m_retiring.clear();
-        m_free.clear();
-        InvalidateAllBackendHandles();
-        m_presentsource = PresentationFrame::ReservedPresentation();
-        m_presentsourcePast = {};
+        CLog::LogF(LOGWARNING,
+                   "FRAMEOWNER flush failed preserving ownership reconciliation queued={} retiring={}",
+                   m_queued.size(),
+                   m_retiring.size());
+
+        while (!m_queued.empty())
+        {
+          RetirePresentationFrame(m_queued.front());
+          m_queued.pop_front();
+        }
+
+        if (m_presentsource.handle.QueueIndexValid(m_QueueSize) &&
+            m_presentsource.handle.HasGeneration())
+        {
+          RetirePresentationFrame(m_presentsource);
+          m_presentsource = PresentationFrame::ReservedPresentation();
+        }
+
+        if (m_presentsourcePast.handle.QueueIndexValid(m_QueueSize) &&
+            m_presentsourcePast.handle.HasGeneration())
+        {
+          RetirePresentationFrame(m_presentsourcePast);
+          m_presentsourcePast = {};
+        }
+
         m_presentstep = PRESENT_IDLE;
-        for (int i = 1; i < m_QueueSize; i++)
-          m_free.push_back(i);
       }
 
       m_flushEvent.Set();
@@ -996,13 +1035,13 @@ void CRenderManager::PresentSingle(bool clear, DWORD flags, DWORD alpha)
   const PresentationFrame& frame = m_presentsource;
 
   if (frame.presentField == FS_BOT)
-    m_pRenderer->RenderUpdate(m_presentsource.handle.index, m_presentsourcePast.handle.index, clear,
+    m_pRenderer->RenderUpdate(m_presentsource.handle, m_presentsourcePast.handle, clear,
                               flags | RENDER_FLAG_BOT, alpha);
   else if (frame.presentField == FS_TOP)
-    m_pRenderer->RenderUpdate(m_presentsource.handle.index, m_presentsourcePast.handle.index, clear,
+    m_pRenderer->RenderUpdate(m_presentsource.handle, m_presentsourcePast.handle, clear,
                               flags | RENDER_FLAG_TOP, alpha);
   else
-    m_pRenderer->RenderUpdate(m_presentsource.handle.index, m_presentsourcePast.handle.index, clear, flags,
+    m_pRenderer->RenderUpdate(m_presentsource.handle, m_presentsourcePast.handle, clear, flags,
                               alpha);
 }
 
@@ -1015,19 +1054,19 @@ void CRenderManager::PresentFields(bool clear, DWORD flags, DWORD alpha)
   if(m_presentstep == PRESENT_FRAME)
   {
     if (frame.presentField == FS_BOT)
-      m_pRenderer->RenderUpdate(m_presentsource.handle.index, m_presentsourcePast.handle.index, clear,
+      m_pRenderer->RenderUpdate(m_presentsource.handle, m_presentsourcePast.handle, clear,
                                 flags | RENDER_FLAG_BOT | RENDER_FLAG_FIELD0, alpha);
     else
-      m_pRenderer->RenderUpdate(m_presentsource.handle.index, m_presentsourcePast.handle.index, clear,
+      m_pRenderer->RenderUpdate(m_presentsource.handle, m_presentsourcePast.handle, clear,
                                 flags | RENDER_FLAG_TOP | RENDER_FLAG_FIELD0, alpha);
   }
   else
   {
     if (frame.presentField == FS_TOP)
-      m_pRenderer->RenderUpdate(m_presentsource.handle.index, m_presentsourcePast.handle.index, clear,
+      m_pRenderer->RenderUpdate(m_presentsource.handle, m_presentsourcePast.handle, clear,
                                 flags | RENDER_FLAG_BOT | RENDER_FLAG_FIELD1, alpha);
     else
-      m_pRenderer->RenderUpdate(m_presentsource.handle.index, m_presentsourcePast.handle.index, clear,
+      m_pRenderer->RenderUpdate(m_presentsource.handle, m_presentsourcePast.handle, clear,
                                 flags | RENDER_FLAG_TOP | RENDER_FLAG_FIELD1, alpha);
   }
 }
@@ -1038,16 +1077,16 @@ void CRenderManager::PresentBlend(bool clear, DWORD flags, DWORD alpha)
 
   if (frame.presentField == FS_BOT)
   {
-    m_pRenderer->RenderUpdate(m_presentsource.handle.index, m_presentsourcePast.handle.index, clear,
+    m_pRenderer->RenderUpdate(m_presentsource.handle, m_presentsourcePast.handle, clear,
                               flags | RENDER_FLAG_BOT | RENDER_FLAG_NOOSD, alpha);
-    m_pRenderer->RenderUpdate(m_presentsource.handle.index, m_presentsourcePast.handle.index, false,
+    m_pRenderer->RenderUpdate(m_presentsource.handle, m_presentsourcePast.handle, false,
                               flags | RENDER_FLAG_TOP, alpha / 2);
   }
   else
   {
-    m_pRenderer->RenderUpdate(m_presentsource.handle.index, m_presentsourcePast.handle.index, clear,
+    m_pRenderer->RenderUpdate(m_presentsource.handle, m_presentsourcePast.handle, clear,
                               flags | RENDER_FLAG_TOP | RENDER_FLAG_NOOSD, alpha);
-    m_pRenderer->RenderUpdate(m_presentsource.handle.index, m_presentsourcePast.handle.index, false,
+    m_pRenderer->RenderUpdate(m_presentsource.handle, m_presentsourcePast.handle, false,
                               flags | RENDER_FLAG_BOT, alpha / 2);
   }
 }
@@ -1320,7 +1359,7 @@ CRenderManager::BufferWaitResult CRenderManager::WaitForBuffer(
       sleeptime = 0ms;
     sleeptime = std::min(sleeptime, 20ms);
     m_presentevent.wait(lock, sleeptime);
-    DiscardBuffer();
+    DiscardBuffer(RenderDiscardReason::BUFFER_STARVATION);
     return BufferWaitResult::AVAILABLE;
   }
 
@@ -1382,9 +1421,6 @@ CRenderManager::BufferWaitResult CRenderManager::WaitForBuffer(
     m_presentevent.notifyAll();
     return;
   }
-
-  if (!m_showVideo && !m_forceNext && !m_forceNextFrame)
-    return;
 
   double frameOnScreen = m_dvdClock.GetClock();
   double frametime = 1.0 /
@@ -1604,7 +1640,7 @@ CRenderManager::BufferWaitResult CRenderManager::WaitForBuffer(
              m_presentsourcePast.handle.ToString());
 }
 
-void CRenderManager::DiscardBuffer()
+void CRenderManager::DiscardBuffer(RenderDiscardReason reason)
 {
   std::unique_lock lock2(m_presentlock);
 
@@ -1612,6 +1648,25 @@ void CRenderManager::DiscardBuffer()
   {
     RetirePresentationFrame(m_queued.front());
     m_queued.pop_front();
+  }
+
+  if (reason == RenderDiscardReason::TIMELINE_INVALIDATION)
+  {
+    if (m_presentsource.handle.QueueIndexValid(m_QueueSize) &&
+        m_presentsource.handle.HasGeneration())
+    {
+      RetirePresentationFrame(m_presentsource);
+      LogFrameTransition("CURRENT", "RETIRING", m_presentsource);
+      m_presentsource = PresentationFrame::ReservedPresentation();
+    }
+
+    if (m_presentsourcePast.handle.QueueIndexValid(m_QueueSize) &&
+        m_presentsourcePast.handle.HasGeneration())
+    {
+      RetirePresentationFrame(m_presentsourcePast);
+      LogFrameTransition("PAST", "RETIRING", m_presentsourcePast);
+      m_presentsourcePast = {};
+    }
   }
 
   if(m_presentstep == PRESENT_READY)
@@ -1737,6 +1792,92 @@ bool CRenderManager::IsPresentationHandleCurrent(
   }
 
   return true;
+}
+
+bool CRenderManager::IsFlushSlotPreserved(
+    const RendererFlushResult& result,
+    const RenderFrameHandle& handle) const
+{
+  if (!handle.QueueIndexValid(m_QueueSize) ||
+      !handle.HasGeneration())
+  {
+    return false;
+  }
+
+  for (const auto& slot : result.slots)
+  {
+    if (slot.index == handle.index &&
+        slot.generation == handle.generation)
+    {
+      return slot.bufferPreserved;
+    }
+  }
+
+  return false;
+}
+
+void CRenderManager::ApplyRendererFlushResult(
+    const RendererFlushResult& result)
+{
+  CLog::LogF(LOGDEBUG,
+             "FLUSHRECONCILE begin current={} past={} retiring={}",
+             m_presentsource.ToString(),
+             m_presentsourcePast.ToString(),
+             m_retiring.size());
+
+  auto apply = [&](PresentationFrame& frame, const char* state, bool restoreReserved) {
+    const RenderFrameHandle handle = frame.handle;
+
+    if (!handle.QueueIndexValid(m_QueueSize) ||
+        !handle.HasGeneration())
+    {
+      return;
+    }
+
+    if (IsFlushSlotPreserved(result, handle))
+    {
+      CLog::LogF(LOGDEBUG,
+                 "FLUSHRECONCILE preserved state={} frame={}",
+                 state,
+                 frame.ToString());
+      return;
+    }
+
+    LogFrameTransition(state, "RETIRING", frame);
+
+    RetirePresentationFrame(frame);
+    InvalidateBackendHandle(handle);
+
+    if (restoreReserved)
+      frame = PresentationFrame::ReservedPresentation();
+    else
+      frame = {};
+  };
+
+  apply(m_presentsource, "CURRENT", true);
+  apply(m_presentsourcePast, "PAST", false);
+
+  for (auto it = m_retiring.begin(); it != m_retiring.end();)
+  {
+    const RenderFrameHandle handle = it->frame.handle;
+
+    if (IsFlushSlotPreserved(result, handle))
+    {
+      CLog::LogF(LOGDEBUG,
+                 "FLUSHRECONCILE preserved RETIRING frame={}",
+                 it->frame.ToString());
+
+      ++it;
+      continue;
+    }
+
+    CLog::LogF(LOGWARNING,
+               "FLUSHRECONCILE invalidated RETIRING frame={}",
+               it->frame.ToString());
+
+    InvalidateBackendHandle(handle);
+    it = m_retiring.erase(it);
+  }
 }
 
 void CRenderManager::InvalidateBackendHandle(const RenderFrameHandle& handle)

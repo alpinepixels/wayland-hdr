@@ -292,11 +292,6 @@ bool CRendererVAAPIGL::UploadTexture(int index)
 
 void CRendererVAAPIGL::AfterRenderHook(int idx)
 {
-#ifdef HAVE_LIBPLACEBO
-  if (!m_sourceTextureReadThisRender[idx])
-    return;
-#endif
-
   if (glIsSync(m_fences[idx]))
   {
     glDeleteSync(m_fences[idx]);
@@ -344,7 +339,7 @@ bool CRendererVAAPIGL::HasBufferOwnership(int idx, uint64_t generation)
                "invalid VAAPI buffer retention request index={} generation={}",
                idx,
                generation);
-    return true;
+    return false;
   }
 
   const CPictureBuffer& buf = m_buffers[idx];
@@ -360,12 +355,12 @@ bool CRendererVAAPIGL::HasBufferOwnership(int idx, uint64_t generation)
 
   if (m_fenceGenerations[idx] != generation)
   {
-    CLog::LogF(LOGERROR,
+    CLog::LogF(LOGDEBUG,
                "stale VAAPI fence ownership request index={} generation={} fenceGeneration={}",
                idx,
                generation,
                m_fenceGenerations[idx]);
-    return true;
+    return false;
   }
 
   return HasBufferOwnership(idx);

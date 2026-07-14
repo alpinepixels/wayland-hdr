@@ -115,6 +115,14 @@ public:
   virtual CRenderInfo GetRenderInfo() { return CRenderInfo(); }
   virtual void Update() = 0;
   virtual void RenderUpdate(int index, int index2, bool clear, unsigned int flags, unsigned int alpha) = 0;
+  virtual void RenderUpdate(const RenderFrameHandle& handle,
+                            const RenderFrameHandle& handle2,
+                            bool clear,
+                            unsigned int flags,
+                            unsigned int alpha)
+  {
+    RenderUpdate(handle.index, handle2.index, clear, flags, alpha);
+  }
   virtual bool RenderCapture(int index, CRenderCapture* capture) = 0;
   virtual bool ConfigChanged(const VideoPicture &picture) = 0;
 

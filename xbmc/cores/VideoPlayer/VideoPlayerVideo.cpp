@@ -523,7 +523,8 @@ void CVideoPlayerVideo::Process()
         m_renderManager.ShowVideo(false);
       }
 
-      m_renderManager.DiscardBuffer();
+      m_renderManager.DiscardBuffer(
+          CRenderManager::RenderDiscardReason::TIMELINE_INVALIDATION);
       FlushMessages();
     }
     else if (pMsg->IsType(CDVDMsg::PLAYER_SETSPEED))

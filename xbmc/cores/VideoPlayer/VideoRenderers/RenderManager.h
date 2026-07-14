@@ -66,6 +66,12 @@ public:
     ABORTED,
   };
 
+  enum class RenderDiscardReason
+  {
+    BUFFER_STARVATION,
+    TIMELINE_INVALIDATION,
+  };
+
   CRenderManager(CDVDClock &clock, IRenderMsg *player);
   virtual ~CRenderManager();
 
@@ -147,7 +153,7 @@ public:
   /**
    * Video player call this on flush in order to discard any queued frames
    */
-  void DiscardBuffer();
+  void DiscardBuffer(RenderDiscardReason reason);
 
   /**
    * Reset presentation ownership after a decoder generation change.
@@ -323,6 +329,9 @@ protected:
   PresentationFrame m_presentsource{PresentationFrame::ReservedPresentation()};
   PresentationFrame m_presentsourcePast;
   bool IsPresentationHandleCurrent(const PresentationFrame& frame) const;
+  bool IsFlushSlotPreserved(const RendererFlushResult& result,
+                            const RenderFrameHandle& handle) const;
+  void ApplyRendererFlushResult(const RendererFlushResult& result);
   void LogFrameTransition(const char* from,
                           const char* to,
                           const PresentationFrame& frame) const;
