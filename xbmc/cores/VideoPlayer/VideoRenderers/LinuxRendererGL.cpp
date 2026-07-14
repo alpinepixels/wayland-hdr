@@ -608,6 +608,37 @@ void CLinuxRendererGL::Update()
   ManageRenderArea();
   ValidateRenderTarget();
 }
+void CLinuxRendererGL::RenderUpdate(const RenderFrameHandle& handle,
+                                    const RenderFrameHandle& handle2,
+                                    bool clear,
+                                    unsigned int flags,
+                                    unsigned int alpha)
+{
+  if (!handle.QueueIndexValid(m_NumYUVBuffers) ||
+      handle.generation == 0)
+  {
+    CLog::LogF(LOGERROR,
+               "FRAMEOWNER refusing invalid render handle={}",
+               handle.ToString());
+    return;
+  }
+
+  if (m_buffers[handle.index].generation != handle.generation)
+  {
+    CLog::LogF(LOGERROR,
+               "FRAMEOWNER refusing stale render handle={} currentGeneration={}",
+               handle.ToString(),
+               m_buffers[handle.index].generation);
+    return;
+  }
+
+  RenderUpdate(handle.index,
+               handle2.QueueIndexValid(m_NumYUVBuffers) ? handle2.index : -1,
+               clear,
+               flags,
+               alpha);
+}
+
 void CLinuxRendererGL::RenderUpdate(int index, int index2, bool clear, unsigned int flags, unsigned int alpha)
 {
   if (index2 >= 0)
