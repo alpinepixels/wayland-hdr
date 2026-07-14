@@ -10,7 +10,7 @@ struct RenderFrameHandle
 
   static RenderFrameHandle ReservedPresentation()
   {
-    return {0, 0};
+    return {-1, 0};
   }
 
   bool QueueIndexValid(int queueSize) const
@@ -25,7 +25,7 @@ struct RenderFrameHandle
 
   bool IsReservedPresentation() const
   {
-    return index == 0 && generation == 0;
+    return index < 0 && generation == 0;
   }
 
   bool operator==(const RenderFrameHandle& other) const

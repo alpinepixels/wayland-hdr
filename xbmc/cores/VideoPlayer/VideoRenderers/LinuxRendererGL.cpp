@@ -632,6 +632,16 @@ void CLinuxRendererGL::RenderUpdate(const RenderFrameHandle& handle,
     return;
   }
 
+  if (handle2.QueueIndexValid(m_NumYUVBuffers) &&
+      m_buffers[handle2.index].generation != handle2.generation)
+  {
+    CLog::LogF(LOGERROR,
+               "FRAMEOWNER refusing stale past render handle={} currentGeneration={}",
+               handle2.ToString(),
+               m_buffers[handle2.index].generation);
+    return;
+  }
+
   RenderUpdate(handle.index,
                handle2.QueueIndexValid(m_NumYUVBuffers) ? handle2.index : -1,
                clear,

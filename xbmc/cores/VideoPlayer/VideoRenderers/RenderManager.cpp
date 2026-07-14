@@ -464,7 +464,8 @@ void CRenderManager::FrameMove()
   // Run libass for the current PTS and cache the output for ConvertLibass
   // to use during the render pass. PrepareOverlays MarkDirty's on libass
   // changes and on PGS/DVB/SPU arrival/disappearance.
-  m_overlays.PrepareOverlays(m_presentsource.handle.index);
+  if (m_presentsource.handle.QueueIndexValid(m_QueueSize))
+    m_overlays.PrepareOverlays(m_presentsource.handle.index);
 
   ManageCaptures();
 }
@@ -822,8 +823,12 @@ void CRenderManager::ManageCaptures()
 
 void CRenderManager::RenderCapture(CRenderCapture* capture)
 {
-  if (!m_pRenderer || !m_pRenderer->RenderCapture(m_presentsource.handle.index, capture))
+  if (!m_pRenderer ||
+      !m_presentsource.handle.QueueIndexValid(m_QueueSize) ||
+      !m_pRenderer->RenderCapture(m_presentsource.handle.index, capture))
+  {
     capture->SetState(CAPTURESTATE_FAILED);
+  }
 }
 
 void CRenderManager::RemoveCaptures()
@@ -913,16 +918,20 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
     CRect src, dst, view;
     m_pRenderer->GetVideoRect(src, dst, view);
     m_overlays.SetVideoRect(src, dst, view);
-    m_overlays.Render(m_presentsource.handle.index);
+    if (m_presentsource.handle.QueueIndexValid(m_QueueSize))
+      m_overlays.Render(m_presentsource.handle.index);
 
     if (m_renderDebug)
     {
       if (m_renderDebugVideo)
       {
-        DEBUG_INFO_VIDEO video = m_pRenderer->GetDebugInfo(m_presentsource.handle.index);
-        DEBUG_INFO_RENDER render = CServiceBroker::GetWinSystem()->GetDebugInfo();
+        if (m_presentsource.handle.QueueIndexValid(m_QueueSize))
+        {
+          DEBUG_INFO_VIDEO video = m_pRenderer->GetDebugInfo(m_presentsource.handle.index);
+          DEBUG_INFO_RENDER render = CServiceBroker::GetWinSystem()->GetDebugInfo();
 
-        m_debugRenderer.SetInfo(video, render);
+          m_debugRenderer.SetInfo(video, render);
+        }
       }
       else
       {
@@ -1007,7 +1016,8 @@ bool CRenderManager::IsGuiLayer()
       return false;
 
     if ((m_pRenderer->IsGuiLayer() && IsPresenting()) || m_renderedDebugOverlay ||
-        m_overlays.HasVisibleOverlay(m_presentsource.handle.index))
+        (m_presentsource.handle.QueueIndexValid(m_QueueSize) &&
+         m_overlays.HasVisibleOverlay(m_presentsource.handle.index)))
       return true;
 
     if (m_renderDebug && m_debugTimer.IsTimePast())
