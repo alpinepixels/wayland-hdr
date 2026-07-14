@@ -499,7 +499,9 @@ bool CEGLContextUtils::CreateSurface(EGLNativeWindowType nativeWindow, EGLint HD
   return true;
 }
 
-bool CEGLContextUtils::CreatePlatformSurface(void* nativeWindow, EGLNativeWindowType nativeWindowLegacy)
+bool CEGLContextUtils::CreatePlatformSurface(void* nativeWindow,
+                                             EGLNativeWindowType nativeWindowLegacy,
+                                             EGLint HDRcolorSpace)
 {
   if (m_eglDisplay == EGL_NO_DISPLAY)
   {
@@ -513,10 +515,13 @@ bool CEGLContextUtils::CreatePlatformSurface(void* nativeWindow, EGLNativeWindow
 #if defined(EGL_EXT_platform_base)
   if (IsPlatformSupported())
   {
-    auto createPlatformWindowSurfaceEXT = CEGLUtils::GetRequiredProcAddress<PFNEGLCREATEPLATFORMWINDOWSURFACEEXTPROC>("eglCreatePlatformWindowSurfaceEXT");
+    auto createPlatformWindowSurfaceEXT =
+        CEGLUtils::GetRequiredProcAddress<PFNEGLCREATEPLATFORMWINDOWSURFACEEXTPROC>(
+            "eglCreatePlatformWindowSurfaceEXT");
+
     m_eglSurface = createPlatformWindowSurfaceEXT(
         m_eglDisplay,
-        m_eglHDRConfig ? m_eglHDRConfig : m_eglConfig,
+        HDRcolorSpace != EGL_NONE ? m_eglHDRConfig : m_eglConfig,
         nativeWindow,
         nullptr);
 
@@ -525,6 +530,12 @@ bool CEGLContextUtils::CreatePlatformSurface(void* nativeWindow, EGLNativeWindow
       CEGLUtils::Log(LOGERROR, "failed to create platform window surface");
       return false;
     }
+
+    CLog::Log(LOGINFO,
+              "EGL platform surface created: HDRcolorSpace={:#x} config={}",
+              HDRcolorSpace,
+              HDRcolorSpace != EGL_NONE ? "HDR" : "SDR");
+
   }
 #endif
 

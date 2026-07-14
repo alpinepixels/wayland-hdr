@@ -160,7 +160,9 @@ bool CWinSystemWaylandEGLContext::SetVideoOutput(const VideoPicture* videoPictur
   m_eglContext.DestroySurface();
 
   if (!m_eglContext.CreatePlatformSurface(
-          m_nativeWindow.c_ptr(), reinterpret_cast<khronos_uintptr_t>(m_nativeWindow.c_ptr())))
+          m_nativeWindow.c_ptr(),
+          reinterpret_cast<khronos_uintptr_t>(m_nativeWindow.c_ptr()),
+          hdr ? EGL_GL_COLORSPACE_BT2020_PQ_EXT : EGL_NONE))
   {
     CLog::Log(LOGERROR, "WAYLAND EGL: failed to create {} platform surface", hdr ? "HDR" : "SDR");
     return false;

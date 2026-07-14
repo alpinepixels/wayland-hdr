@@ -1367,6 +1367,14 @@ void CLinuxRendererGL::RenderSinglePass(int index, int field)
 
   if (ShouldRenderWithLibplacebo(buf))
   {
+    CLog::Log(LOGINFO,
+              "LIBPLACEBO: branch entered index={} generation={} targetValid={} targetTex={} targetGen={}",
+              index,
+              buf.generation,
+              m_plTargetValid[index],
+              m_plTargetTex[index],
+              m_plTargetGeneration[index]);
+
     if (m_plTargetValid[index] &&
         m_plTargetTex[index] &&
         m_plTargetGeneration[index] == buf.generation)
@@ -1891,6 +1899,12 @@ void CLinuxRendererGL::RenderFromFBO()
 #ifdef HAVE_LIBPLACEBO
 void CLinuxRendererGL::RenderLibplaceboTarget(int index)
 {
+  CLog::Log(LOGINFO,
+            "LIBPLACEBO: RenderLibplaceboTarget index={} tex={} generation={} valid={}",
+            index,
+            m_plTargetTex[index],
+            m_plTargetGeneration[index],
+            m_plTargetValid[index]);
   static bool loggedTargetDrawError = false;
 
   if (!m_plTargetTex[index] || !m_pVideoFilterShader)
@@ -3266,21 +3280,46 @@ CLinuxRendererGL::LibplaceboRenderMode CLinuxRendererGL::GetLibplaceboRenderMode
 
 bool CLinuxRendererGL::ShouldRenderWithLibplacebo(const CPictureBuffer& buf) const
 {
-  switch (GetLibplaceboRenderMode())
+  CLog::Log(LOGINFO,
+            "LIBPLACEBO: decision dovi={} transfer={} primaries={} space={} bits={} generation={}",
+            buf.hasDoviMetadata ? "true" : "false",
+            buf.m_srcColTransfer,
+            buf.m_srcPrimaries,
+            buf.m_srcColSpace,
+            buf.m_srcBits,
+            buf.generation);
+
+  const auto renderMode = GetLibplaceboRenderMode();
+
+  CLog::Log(LOGINFO,
+            "LIBPLACEBO: render mode={} generation={}",
+            static_cast<int>(renderMode),
+            buf.generation);
+
+  bool result = false;
+
+  switch (renderMode)
   {
     case LibplaceboRenderMode::ForceLegacy:
-      return false;
+      result = false;
+      break;
 
     case LibplaceboRenderMode::ForceLibplacebo:
-      return true;
+      result = true;
+      break;
 
     case LibplaceboRenderMode::Auto:
     default:
-      return buf.hasDoviMetadata ||
-             (buf.m_srcColTransfer == AVCOL_TRC_SMPTE2084 &&
-              buf.m_srcPrimaries == AVCOL_PRI_BT2020);
-   }
+      result = buf.hasDoviMetadata ||
+               (buf.m_srcColTransfer == AVCOL_TRC_SMPTE2084 &&
+                buf.m_srcPrimaries == AVCOL_PRI_BT2020);
+      break;
+  }
+
+
+  return result;
 }
+
 
 void CLinuxRendererGL::BuildLibplaceboSourceFrame(CPictureBuffer& buf,
                                                   CYuvPlane (&planes)[YuvImage::MAX_PLANES],
@@ -3396,6 +3435,22 @@ bool CLinuxRendererGL::RenderWithLibplacebo(int index,
                                             CPictureBuffer& buf,
                                             CYuvPlane (&planes)[YuvImage::MAX_PLANES])
 {
+  CLog::Log(LOGINFO,
+            "LIBPLACEBO: RenderWithLibplacebo ENTER index={} generation={} dovi={} plane0={}x{}",
+            index,
+            buf.generation,
+            buf.hasDoviMetadata ? "true" : "false",
+            planes[0].texwidth,
+            planes[0].texheight);
+
+  CLog::Log(LOGINFO,
+            "LIBPLACEBO: RenderWithLibplacebo ENTER index={} generation={} dovi={} planes0={}x{}",
+            index,
+            buf.generation,
+            buf.hasDoviMetadata ? "true" : "false",
+            planes[0].texwidth,
+            planes[0].texheight);
+
   auto* winSystem = dynamic_cast<KODI::WINDOWING::WAYLAND::CWinSystemWaylandEGLContextGL*>(
       CServiceBroker::GetWinSystem());
 
@@ -3601,6 +3656,14 @@ bool CLinuxRendererGL::RenderWithLibplacebo(int index,
         params.skip_target_clearing = true;
 
         const bool renderOk = pl_render_image(renderer, &image, &target, &params);
+
+        CLog::Log(LOGINFO,
+                  "LIBPLACEBO: pl_render_image result={} index={} generation={} targetTex={} fbo={}",
+                  renderOk ? "SUCCESS" : "FAILED",
+                  index,
+                  buf.generation,
+                  targetTex,
+                  targetFbo);
 
         if (!renderOk)
           CLog::Log(LOGERROR, "LIBPLACEBO: pl_render_image failed");

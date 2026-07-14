@@ -294,12 +294,23 @@ void CRendererVAAPIGL::AfterRenderHook(int idx, uint64_t generation)
 {
   if (glIsSync(m_fences[idx]))
   {
+    CLog::LogF(LOGDEBUG,
+               "FRAMEOWNER FENCE_DELETE idx={} generation={}",
+               idx,
+               m_fenceGenerations[idx]);
+
     glDeleteSync(m_fences[idx]);
     m_fences[idx] = {};
   }
 
   m_fences[idx] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
   m_fenceGenerations[idx] = generation;
+
+  CLog::LogF(LOGDEBUG,
+             "FRAMEOWNER FENCE_CREATE idx={} generation={} valid={}",
+             idx,
+             generation,
+             glIsSync(m_fences[idx]));
 }
 
 bool CRendererVAAPIGL::HasBufferOwnership(int idx)
@@ -350,6 +361,15 @@ bool CRendererVAAPIGL::HasBufferOwnership(int idx, uint64_t generation)
                idx,
                generation,
                buf.generation);
+    return false;
+  }
+
+  if (!glIsSync(m_fences[idx]))
+  {
+    CLog::LogF(LOGDEBUG,
+               "FRAMEOWNER VAAPI buffer has no GPU fence index={} generation={}",
+               idx,
+               generation);
     return false;
   }
 

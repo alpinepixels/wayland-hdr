@@ -45,12 +45,18 @@ void CBaseRenderer::RenderUpdate(const RenderFrameHandle& handle,
                                  unsigned int flags,
                                  unsigned int alpha)
 {
+  CLog::LogF(LOGERROR,
+             "FRAMEOWNER RenderUpdate current={} past={}",
+             handle.ToString(),
+             handle2.ToString());
+
   RenderUpdate(handle.index,
                handle2.index,
                clear,
                flags,
                alpha);
 }
+
 float CBaseRenderer::GetAspectRatio() const
 {
   return m_sourceFrameRatio;

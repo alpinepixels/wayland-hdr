@@ -1780,7 +1780,15 @@ void CRenderManager::ValidateOwnershipState() const
 
   for (const auto& [index, states] : ownership)
   {
-    if (states.size() != 1)
+    int frameOwners = 0;
+
+    for (const auto& state : states)
+    {
+      if (state != "FREE")
+        ++frameOwners;
+    }
+
+    if (frameOwners > 1)
     {
       CLog::LogF(LOGERROR,
                  "FRAMEOWNER violation slot={} owners={}",
@@ -1806,6 +1814,11 @@ void CRenderManager::ReleaseRetiringFrame(const PresentationFrame& frame)
 void CRenderManager::RetirePresentationFrame(const PresentationFrame& frame)
 {
   const RenderFrameHandle& handle = frame.handle;
+
+  CLog::LogF(LOGERROR,
+             "FRAMEOWNER RETIRE REQUEST index={} generation={}",
+             handle.index,
+             handle.generation);
 
   if (handle.IsReservedPresentation())
     return;
