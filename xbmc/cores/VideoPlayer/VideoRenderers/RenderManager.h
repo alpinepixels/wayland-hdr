@@ -313,6 +313,7 @@ protected:
   void LogFrameTransition(const char* from,
                           const char* to,
                           const PresentationFrame& frame) const;
+  void ValidateOwnershipState() const;
   void RetirePresentationFrame(const PresentationFrame& frame);
   void InvalidateBackendHandle(const RenderFrameHandle& handle);
   void InvalidateAllBackendHandles();

@@ -447,6 +447,7 @@ void CRenderManager::FrameMove()
         LogFrameTransition("RETIRING", "FREE", retiringFrame);
         m_free.push_back(handle.index);
         it = m_retiring.erase(it);
+          ValidateOwnershipState();
       }
       else
       {
@@ -1575,6 +1576,7 @@ CRenderManager::BufferWaitResult CRenderManager::WaitForBuffer(
 
      RetirePresentationFrame(previousFrame);
      LogFrameTransition("QUEUED", "CURRENT", selectedFrame);
+     ValidateOwnershipState();
      m_presentsource = selectedFrame;
 
      CLog::LogF(LOGDEBUG,
@@ -1718,6 +1720,60 @@ void CRenderManager::LogFrameTransition(
              m_free.size(),
              m_presentsource.handle.ToString(),
              m_presentsourcePast.handle.ToString());
+}
+
+void CRenderManager::ValidateOwnershipState() const
+{
+  std::map<int, std::vector<std::string>> ownership;
+
+  for (const auto index : m_free)
+  {
+    ownership[index].emplace_back("FREE");
+  }
+
+  for (const auto& frame : m_queued)
+  {
+    if (frame.handle.QueueIndexValid(m_QueueSize))
+    {
+      ownership[frame.handle.index].emplace_back(
+          StringUtils::Format("QUEUED {}", frame.handle.ToString()));
+    }
+  }
+
+  if (m_presentsource.handle.QueueIndexValid(m_QueueSize) &&
+      m_presentsource.handle.HasGeneration())
+  {
+    ownership[m_presentsource.handle.index].emplace_back(
+        StringUtils::Format("CURRENT {}", m_presentsource.handle.ToString()));
+  }
+
+  if (m_presentsourcePast.handle.QueueIndexValid(m_QueueSize) &&
+      m_presentsourcePast.handle.HasGeneration())
+  {
+    ownership[m_presentsourcePast.handle.index].emplace_back(
+        StringUtils::Format("PAST {}", m_presentsourcePast.handle.ToString()));
+  }
+
+  for (const auto& retiring : m_retiring)
+  {
+    if (retiring.frame.handle.QueueIndexValid(m_QueueSize))
+    {
+      ownership[retiring.frame.handle.index].emplace_back(
+          StringUtils::Format("RETIRING {}",
+                              retiring.frame.handle.ToString()));
+    }
+  }
+
+  for (const auto& [index, states] : ownership)
+  {
+    if (states.size() != 1)
+    {
+      CLog::LogF(LOGERROR,
+                 "FRAMEOWNER violation slot={} owners={}",
+                 index,
+                 StringUtils::Join(states, ", "));
+    }
+  }
 }
 
 void CRenderManager::RetirePresentationFrame(const PresentationFrame& frame)
