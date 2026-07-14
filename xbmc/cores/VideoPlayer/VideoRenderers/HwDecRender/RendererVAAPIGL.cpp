@@ -345,22 +345,23 @@ bool CRendererVAAPIGL::HasBufferOwnership(int idx, uint64_t generation)
   const CPictureBuffer& buf = m_buffers[idx];
   if (buf.generation != generation)
   {
-    CLog::LogF(LOGERROR,
-               "stale VAAPI buffer retention request index={} generation={} currentGeneration={}",
+    CLog::LogF(LOGWARNING,
+               "FRAMEOWNER VAAPI logical ownership mismatch index={} generation={} currentGeneration={}",
                idx,
                generation,
                buf.generation);
-    return true;
+    return false;
   }
 
   if (m_fenceGenerations[idx] != generation)
   {
-    CLog::LogF(LOGDEBUG,
-               "stale VAAPI fence ownership request index={} generation={} fenceGeneration={}",
+    CLog::LogF(LOGERROR,
+               "FRAMEOWNER VAAPI physical ownership mismatch index={} generation={} fenceGeneration={} bufferGeneration={}",
                idx,
                generation,
-               m_fenceGenerations[idx]);
-    return true;
+               m_fenceGenerations[idx],
+               buf.generation);
+    return false;
   }
 
   return HasBufferOwnership(idx);

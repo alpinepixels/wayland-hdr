@@ -314,6 +314,7 @@ protected:
                           const char* to,
                           const PresentationFrame& frame) const;
   void ValidateOwnershipState() const;
+  void ReleaseRetiringFrame(const PresentationFrame& frame);
   void RetirePresentationFrame(const PresentationFrame& frame);
   void InvalidateBackendHandle(const RenderFrameHandle& handle);
   void InvalidateAllBackendHandles();

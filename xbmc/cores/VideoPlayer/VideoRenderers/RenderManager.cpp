@@ -437,17 +437,17 @@ void CRenderManager::FrameMove()
       {
         if (!m_pRenderer->ReleaseBuffer(handle.index, handle.generation))
         {
-          ++it;
+          CLog::LogF(LOGWARNING,
+                     "FRAMEOWNER renderer rejected release, forcing logical reconciliation slot={}",
+                     handle.ToString());
+
+          ReleaseRetiringFrame(retiringFrame);
+          it = m_retiring.erase(it);
           continue;
         }
 
-        InvalidateBackendHandle(handle);
-
-        m_overlays.Release(handle.index);
-        LogFrameTransition("RETIRING", "FREE", retiringFrame);
-        m_free.push_back(handle.index);
+        ReleaseRetiringFrame(retiringFrame);
         it = m_retiring.erase(it);
-          ValidateOwnershipState();
       }
       else
       {
@@ -1172,6 +1172,8 @@ bool CRenderManager::AddVideoPicture(const VideoPicture& picture, volatile std::
 
     generation = m_nextPictureGeneration++;
 
+    m_backendHandles[index] = {index, generation};
+
     m_pRenderer->AddVideoPicture(picture, index, generation);
   }
 
@@ -1215,7 +1217,6 @@ bool CRenderManager::AddVideoPicture(const VideoPicture& picture, volatile std::
   }
 
 
-  m_backendHandles[index] = {index, generation};
 
   if (wait)
   {
@@ -1774,6 +1775,19 @@ void CRenderManager::ValidateOwnershipState() const
                  StringUtils::Join(states, ", "));
     }
   }
+}
+
+void CRenderManager::ReleaseRetiringFrame(const PresentationFrame& frame)
+{
+  const RenderFrameHandle& handle = frame.handle;
+
+  InvalidateBackendHandle(handle);
+
+  m_overlays.Release(handle.index);
+  LogFrameTransition("RETIRING", "FREE", frame);
+  m_free.push_back(handle.index);
+
+  ValidateOwnershipState();
 }
 
 void CRenderManager::RetirePresentationFrame(const PresentationFrame& frame)
