@@ -558,7 +558,7 @@ void CLinuxRendererGL::LoadPlane(CYuvPlane& plane, int type,
     glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
 }
 
-bool CLinuxRendererGL::Flush(bool saveBuffers)
+RendererFlushResult CLinuxRendererGL::Flush(bool saveBuffers)
 {
   bool safe = saveBuffers && CanSaveBuffers();
   glFinish();
@@ -580,7 +580,10 @@ bool CLinuxRendererGL::Flush(bool saveBuffers)
   m_fbo.fbo.Cleanup();
   m_iYUVRenderBuffer = 0;
 
-  return safe;
+  RendererFlushResult result;
+  result.success = safe;
+  result.gpuIdle = true;
+  return result;
 }
 
 void CLinuxRendererGL::Update()

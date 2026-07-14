@@ -28,6 +28,25 @@
 class CSetting;
 struct IntegerSettingOption;
 
+struct RendererFlushSlotDisposition
+{
+  int index = -1;
+  uint64_t generation = 0;
+
+  bool bufferPreserved = false;
+  bool texturePreserved = false;
+  bool mappingPreserved = false;
+  bool gpuComplete = false;
+};
+
+struct RendererFlushResult
+{
+  bool success = true;
+  bool gpuIdle = true;
+
+  std::vector<RendererFlushSlotDisposition> slots;
+};
+
 enum EFIELDSYNC
 {
   FS_NONE,
@@ -74,7 +93,10 @@ public:
   }
 
   virtual void UnInit() = 0;
-  virtual bool Flush(bool saveBuffers) { return false; }
+  virtual RendererFlushResult Flush(bool saveBuffers)
+  {
+    return {};
+  }
   virtual void SetBufferSize(int numBuffers) { }
   virtual void ReleaseBuffer(int idx) { }
   virtual bool ReleaseBuffer(int idx, uint64_t /*generation*/)

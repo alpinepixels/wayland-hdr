@@ -248,6 +248,7 @@ bool CRenderManager::Configure()
     m_queued.clear();
     m_retiring.clear();
     m_free.clear();
+    InvalidateAllBackendHandles();
     m_presentsource = PresentationFrame::ReservedPresentation();
     m_presentsourcePast = {};
     for (int i=1; i < m_QueueSize; i++)
@@ -395,7 +396,7 @@ void CRenderManager::FrameMove()
     if (m_presentstep == PRESENT_IDLE &&
         m_presentsourcePast.handle.index >= 0)
     {
-      m_retiring.emplace_back(m_presentsourcePast);
+      RetirePresentationFrame(m_presentsourcePast);
       m_presentsourcePast = {};
     }
 
@@ -437,6 +438,8 @@ void CRenderManager::FrameMove()
           ++it;
           continue;
         }
+
+        InvalidateBackendHandle(handle);
 
         m_overlays.Release(handle.index);
         m_free.push_back(handle.index);
@@ -547,11 +550,14 @@ bool CRenderManager::Flush(bool wait, bool saveBuffers)
       m_overlays.Flush();
       m_debugRenderer.Flush();
 
-      if (!m_pRenderer->Flush(saveBuffers))
+      const RendererFlushResult flushResult = m_pRenderer->Flush(saveBuffers);
+
+      if (!flushResult.success)
       {
         m_queued.clear();
         m_retiring.clear();
         m_free.clear();
+        InvalidateAllBackendHandles();
         m_presentsource = PresentationFrame::ReservedPresentation();
         m_presentsourcePast = {};
         m_presentstep = PRESENT_IDLE;
@@ -938,7 +944,7 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
         if (m_presentsourcePast.handle.QueueIndexValid(m_QueueSize) &&
             m_presentsourcePast.handle.HasGeneration())
         {
-          m_retiring.emplace_back(m_presentsourcePast);
+          RetirePresentationFrame(m_presentsourcePast);
           m_presentsourcePast = {};
         }
       }
@@ -1399,7 +1405,7 @@ CRenderManager::BufferWaitResult CRenderManager::WaitForBuffer(
                "queued presentation frame is no longer current: {}",
                nextFrame.ToString());
 
-    m_retiring.emplace_back(nextFrame);
+    RetirePresentationFrame(nextFrame);
     m_queued.pop_front();
     m_presentstep = m_queued.empty() ? PRESENT_IDLE : PRESENT_READY;
     m_presentevent.notifyAll();
@@ -1443,7 +1449,7 @@ CRenderManager::BufferWaitResult CRenderManager::WaitForBuffer(
   bool combined = false;
   if (m_presentsourcePast.handle.index >= 0)
   {
-    m_retiring.emplace_back(m_presentsourcePast);
+    RetirePresentationFrame(m_presentsourcePast);
     m_presentsourcePast = {};
     combined = true;
   }
@@ -1483,7 +1489,7 @@ CRenderManager::BufferWaitResult CRenderManager::WaitForBuffer(
                    "queued presentation frame is no longer current: {}",
                    iter->ToString());
 
-        m_retiring.emplace_back(*iter);
+        RetirePresentationFrame(*iter);
         m_queued.erase(iter);
         m_presentstep = PRESENT_READY;
         m_presentevent.notifyAll();
@@ -1507,7 +1513,7 @@ CRenderManager::BufferWaitResult CRenderManager::WaitForBuffer(
 
       if (m_presentsourcePast.handle.index >= 0)
       {
-        m_retiring.emplace_back(m_presentsourcePast);
+        RetirePresentationFrame(m_presentsourcePast);
         m_QueueSkip++;
       }
 
@@ -1544,7 +1550,7 @@ CRenderManager::BufferWaitResult CRenderManager::WaitForBuffer(
                 previousFrame.identity.timelineGeneration,
                 previousFrame.pts);
 
-     m_retiring.emplace_back(previousFrame);
+     RetirePresentationFrame(previousFrame);
      m_presentsource = selectedFrame;
 
      CLog::LogF(LOGDEBUG,
@@ -1601,7 +1607,7 @@ void CRenderManager::DiscardBuffer()
 
   while(!m_queued.empty())
   {
-    m_retiring.emplace_back(m_queued.front());
+    RetirePresentationFrame(m_queued.front());
     m_queued.pop_front();
   }
 
@@ -1622,19 +1628,24 @@ void CRenderManager::ResetPresentation()
              m_presentsource.handle.ToString(),
              m_presentsourcePast.handle.ToString());
 
-  m_queued.clear();
+  while (!m_queued.empty())
+  {
+    RetirePresentationFrame(m_queued.front());
+    m_queued.pop_front();
+  }
+
   // Preserve retiring ownership across reset. Renderer-owned frames must complete release.
 
   if (m_presentsource.handle.QueueIndexValid(m_QueueSize) &&
       m_presentsource.handle.HasGeneration())
   {
-    m_retiring.emplace_back(m_presentsource);
+    RetirePresentationFrame(m_presentsource);
   }
 
   if (m_presentsourcePast.handle.QueueIndexValid(m_QueueSize) &&
       m_presentsourcePast.handle.HasGeneration())
   {
-    m_retiring.emplace_back(m_presentsourcePast);
+    RetirePresentationFrame(m_presentsourcePast);
   }
 
   m_presentsource = PresentationFrame::ReservedPresentation();
@@ -1643,6 +1654,35 @@ void CRenderManager::ResetPresentation()
   m_presentstep = PRESENT_IDLE;
 
   m_presentevent.notifyAll();
+}
+
+void CRenderManager::RetirePresentationFrame(const PresentationFrame& frame)
+{
+  const RenderFrameHandle& handle = frame.handle;
+
+  if (handle.IsReservedPresentation())
+    return;
+
+  if (!handle.QueueIndexValid(m_QueueSize) || !handle.HasGeneration())
+  {
+    CLog::LogF(LOGWARNING,
+               "FRAMEOWNER ignoring invalid retirement frame={}",
+               frame.ToString());
+    return;
+  }
+
+  for (const auto& retiring : m_retiring)
+  {
+    if (retiring.frame.handle == handle)
+    {
+      CLog::LogF(LOGWARNING,
+                 "FRAMEOWNER duplicate retirement ignored frame={}",
+                 frame.ToString());
+      return;
+    }
+  }
+
+  m_retiring.emplace_back(frame);
 }
 
 bool CRenderManager::IsPresentationHandleCurrent(
@@ -1673,6 +1713,21 @@ bool CRenderManager::IsPresentationHandleCurrent(
   }
 
   return true;
+}
+
+void CRenderManager::InvalidateBackendHandle(const RenderFrameHandle& handle)
+{
+  if (!handle.QueueIndexValid(m_QueueSize))
+    return;
+
+  if (m_backendHandles[handle.index] == handle)
+    m_backendHandles[handle.index] = {};
+}
+
+void CRenderManager::InvalidateAllBackendHandles()
+{
+  for (auto& handle : m_backendHandles)
+    handle = {};
 }
 
 std::string CRenderManager::GetRenderBufferState() const

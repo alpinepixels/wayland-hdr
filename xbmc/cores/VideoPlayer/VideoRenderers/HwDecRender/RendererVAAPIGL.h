@@ -35,7 +35,7 @@ public:
   bool ReleaseBuffer(int idx, uint64_t generation) override;
   bool HasBufferOwnership(int idx) override;
   bool HasBufferOwnership(int idx, uint64_t generation) override;
-  bool Flush(bool saveBuffers) override;
+  RendererFlushResult Flush(bool saveBuffers) override;
 
   // Feature support
   bool Supports(ERENDERFEATURE feature) const override;
@@ -66,5 +66,6 @@ protected:
   std::unique_ptr<VAAPI::CVaapiTexture> m_vaapiTextures[NUM_BUFFERS];
   unsigned int m_vaapiFourcc = 0;
   GLsync m_fences[NUM_BUFFERS];
+  uint64_t m_fenceGenerations[NUM_BUFFERS]{};
   static VAAPI::IVaapiWinSystem *m_pWinSystem;
 };

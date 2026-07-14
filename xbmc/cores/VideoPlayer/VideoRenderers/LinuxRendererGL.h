@@ -73,7 +73,7 @@ public:
   void AddVideoPicture(const VideoPicture &picture, int index) override;
   void AddVideoPicture(const VideoPicture& picture, int index, uint64_t generation) override;
   void UnInit() override;
-  bool Flush(bool saveBuffers) override;
+  RendererFlushResult Flush(bool saveBuffers) override;
   void SetBufferSize(int numBuffers) override { m_NumYUVBuffers = numBuffers; }
   void ReleaseBuffer(int idx) override;
   bool ReleaseBuffer(int idx, uint64_t generation) override;

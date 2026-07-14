@@ -108,7 +108,7 @@ bool CRendererVAAPIGL::Configure(const VideoPicture& picture, float fps, unsigne
   return CLinuxRendererGL::Configure(picture, fps, orientation);
 }
 
-bool CRendererVAAPIGL::Flush(bool saveBuffers)
+RendererFlushResult CRendererVAAPIGL::Flush(bool saveBuffers)
 {
   for (auto &vaapiTexture : m_vaapiTextures)
   {
@@ -304,6 +304,7 @@ void CRendererVAAPIGL::AfterRenderHook(int idx)
   }
 
   m_fences[idx] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+  m_fenceGenerations[idx] = m_buffers[idx].generation;
 }
 
 bool CRendererVAAPIGL::HasBufferOwnership(int idx)
@@ -357,6 +358,16 @@ bool CRendererVAAPIGL::HasBufferOwnership(int idx, uint64_t generation)
     return true;
   }
 
+  if (m_fenceGenerations[idx] != generation)
+  {
+    CLog::LogF(LOGERROR,
+               "stale VAAPI fence ownership request index={} generation={} fenceGeneration={}",
+               idx,
+               generation,
+               m_fenceGenerations[idx]);
+    return true;
+  }
+
   return HasBufferOwnership(idx);
 }
 
@@ -367,6 +378,8 @@ void CRendererVAAPIGL::ReleaseBuffer(int idx)
     glDeleteSync(m_fences[idx]);
     m_fences[idx] = {};
   }
+
+  m_fenceGenerations[idx] = 0;
 
   if (m_isVAAPIBuffer)
   {
