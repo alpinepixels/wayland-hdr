@@ -43,7 +43,7 @@ void CRenderManager::CClockSync::Reset()
 
 unsigned int CRenderManager::m_nextCaptureId = 0;
 
-std::string CRenderManager::RenderFrameHandle::ToString() const
+std::string RenderFrameHandle::ToString() const
 {
   return StringUtils::Format("slot {}:{}", index, generation);
 }
@@ -586,20 +586,6 @@ bool CRenderManager::Flush(bool wait, bool saveBuffers)
         {
           RetirePresentationFrame(m_queued.front());
           m_queued.pop_front();
-        }
-
-        if (m_presentsource.handle.QueueIndexValid(m_QueueSize) &&
-            m_presentsource.handle.HasGeneration())
-        {
-          RetirePresentationFrame(m_presentsource);
-          m_presentsource = PresentationFrame::ReservedPresentation();
-        }
-
-        if (m_presentsourcePast.handle.QueueIndexValid(m_QueueSize) &&
-            m_presentsourcePast.handle.HasGeneration())
-        {
-          RetirePresentationFrame(m_presentsourcePast);
-          m_presentsourcePast = {};
         }
 
         m_presentstep = PRESENT_IDLE;
@@ -1809,7 +1795,8 @@ bool CRenderManager::IsFlushSlotPreserved(
     if (slot.index == handle.index &&
         slot.generation == handle.generation)
     {
-      return slot.bufferPreserved;
+      return slot.bufferPreserved &&
+             slot.gpuComplete;
     }
   }
 

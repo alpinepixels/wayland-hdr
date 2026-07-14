@@ -39,7 +39,18 @@ CBaseRenderer::CBaseRenderer()
 }
 
 CBaseRenderer::~CBaseRenderer() = default;
-
+void CBaseRenderer::RenderUpdate(const RenderFrameHandle& handle,
+                                 const RenderFrameHandle& handle2,
+                                 bool clear,
+                                 unsigned int flags,
+                                 unsigned int alpha)
+{
+  RenderUpdate(handle.index,
+               handle2.index,
+               clear,
+               flags,
+               alpha);
+}
 float CBaseRenderer::GetAspectRatio() const
 {
   return m_sourceFrameRatio;

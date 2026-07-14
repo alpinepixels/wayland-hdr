@@ -16,6 +16,7 @@
 #include "cores/VideoPlayer/Buffers/VideoBuffer.h"
 #include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h"
 #include "cores/VideoPlayer/DVDCodecs/Video/VideoFrameIdentity.h"
+#include "RenderFrameHandle.h"
 #include "utils/Geometry.h"
 #include <functional>
 
@@ -119,10 +120,7 @@ public:
                             const RenderFrameHandle& handle2,
                             bool clear,
                             unsigned int flags,
-                            unsigned int alpha)
-  {
-    RenderUpdate(handle.index, handle2.index, clear, flags, alpha);
-  }
+                            unsigned int alpha);
   virtual bool RenderCapture(int index, CRenderCapture* capture) = 0;
   virtual bool ConfigChanged(const VideoPicture &picture) = 0;
 
