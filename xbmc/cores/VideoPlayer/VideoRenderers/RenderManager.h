@@ -323,6 +323,9 @@ protected:
   PresentationFrame m_presentsource{PresentationFrame::ReservedPresentation()};
   PresentationFrame m_presentsourcePast;
   bool IsPresentationHandleCurrent(const PresentationFrame& frame) const;
+  void LogFrameTransition(const char* from,
+                          const char* to,
+                          const PresentationFrame& frame) const;
   void RetirePresentationFrame(const PresentationFrame& frame);
   void InvalidateBackendHandle(const RenderFrameHandle& handle);
   void InvalidateAllBackendHandles();

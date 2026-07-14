@@ -442,6 +442,7 @@ void CRenderManager::FrameMove()
         InvalidateBackendHandle(handle);
 
         m_overlays.Release(handle.index);
+        LogFrameTransition("RETIRING", "FREE", retiringFrame);
         m_free.push_back(handle.index);
         it = m_retiring.erase(it);
       }
@@ -1551,6 +1552,7 @@ CRenderManager::BufferWaitResult CRenderManager::WaitForBuffer(
                 previousFrame.pts);
 
      RetirePresentationFrame(previousFrame);
+     LogFrameTransition("QUEUED", "CURRENT", selectedFrame);
      m_presentsource = selectedFrame;
 
      CLog::LogF(LOGDEBUG,
@@ -1576,6 +1578,7 @@ CRenderManager::BufferWaitResult CRenderManager::WaitForBuffer(
 
     m_presentstep = PRESENT_FLIP;
     ++m_presentFlipCount;
+    LogFrameTransition("CURRENT", "PAST", previousFrame);
     m_presentsourcePast = previousFrame;
     m_presentsource = nextFrame;
     m_queued.pop_front();
@@ -1656,6 +1659,26 @@ void CRenderManager::ResetPresentation()
   m_presentevent.notifyAll();
 }
 
+void CRenderManager::LogFrameTransition(
+    const char* from,
+    const char* to,
+    const PresentationFrame& frame) const
+{
+  CLog::LogF(LOGDEBUG,
+             "FRAMESTATE {}->{} frame={} epoch={} sequence={} timeline={} queued={} retiring={} free={} current={} past={}",
+             from,
+             to,
+             frame.handle.ToString(),
+             frame.identity.epoch,
+             frame.identity.sequence,
+             frame.identity.timelineGeneration,
+             m_queued.size(),
+             m_retiring.size(),
+             m_free.size(),
+             m_presentsource.handle.ToString(),
+             m_presentsourcePast.handle.ToString());
+}
+
 void CRenderManager::RetirePresentationFrame(const PresentationFrame& frame)
 {
   const RenderFrameHandle& handle = frame.handle;
@@ -1682,6 +1705,7 @@ void CRenderManager::RetirePresentationFrame(const PresentationFrame& frame)
     }
   }
 
+  LogFrameTransition("ACTIVE", "RETIRING", frame);
   m_retiring.emplace_back(frame);
 }
 
