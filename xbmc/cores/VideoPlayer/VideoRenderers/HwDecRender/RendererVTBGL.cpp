@@ -196,7 +196,7 @@ bool CRendererVTB::UploadTexture(int index)
   return true;
 }
 
-void CRendererVTB::AfterRenderHook(int idx)
+void CRendererVTB::AfterRenderHook(int idx, uint64_t generation)
 {
   CPictureBuffer &buf = m_buffers[idx];
   VTB::CVideoBufferVTB *vb = dynamic_cast<VTB::CVideoBufferVTB*>(buf.videoBuffer);

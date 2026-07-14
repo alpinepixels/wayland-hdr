@@ -290,7 +290,7 @@ bool CRendererVAAPIGL::UploadTexture(int index)
   return true;
 }
 
-void CRendererVAAPIGL::AfterRenderHook(int idx)
+void CRendererVAAPIGL::AfterRenderHook(int idx, uint64_t generation)
 {
   if (glIsSync(m_fences[idx]))
   {
@@ -299,7 +299,7 @@ void CRendererVAAPIGL::AfterRenderHook(int idx)
   }
 
   m_fences[idx] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
-  m_fenceGenerations[idx] = m_buffers[idx].generation;
+  m_fenceGenerations[idx] = generation;
 }
 
 bool CRendererVAAPIGL::HasBufferOwnership(int idx)

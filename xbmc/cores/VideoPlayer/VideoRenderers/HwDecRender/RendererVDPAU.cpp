@@ -240,7 +240,7 @@ bool CRendererVDPAU::RenderHook(int idx)
   return true;
 }
 
-void CRendererVDPAU::AfterRenderHook(int idx)
+void CRendererVDPAU::AfterRenderHook(int idx, uint64_t generation)
 {
   if (glIsSync(m_fences[idx]))
   {

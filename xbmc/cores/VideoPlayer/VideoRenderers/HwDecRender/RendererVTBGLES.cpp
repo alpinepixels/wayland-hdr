@@ -242,7 +242,7 @@ bool CRendererVTB::UploadTexture(int index)
   return true;
 }
 
-void CRendererVTB::AfterRenderHook(int idx)
+void CRendererVTB::AfterRenderHook(int idx, uint64_t generation)
 {
   CRenderBuffer &renderBuf = m_vtbBuffers[idx];
   if (renderBuf.m_fence && glIsSyncAPPLE(renderBuf.m_fence))

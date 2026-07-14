@@ -1345,7 +1345,7 @@ bool CLinuxRendererGL::Render(unsigned int flags, int renderBuffer)
     return false;
   }
 
-  AfterRenderHook(renderBuffer);
+  AfterRenderHook(renderBuffer, m_buffers[renderBuffer].generation);
   return true;
 }
 

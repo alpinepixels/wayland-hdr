@@ -1576,9 +1576,11 @@ CRenderManager::BufferWaitResult CRenderManager::WaitForBuffer(
                 previousFrame.pts);
 
      RetirePresentationFrame(previousFrame);
+     m_presentsource = selectedFrame;
+     m_queued.pop_front();
+
      LogFrameTransition("QUEUED", "CURRENT", selectedFrame);
      ValidateOwnershipState();
-     m_presentsource = selectedFrame;
 
      CLog::LogF(LOGDEBUG,
                "FRAMEOWNER present slot={} generation={} epoch={} sequence={} timeline={} pts={:.3f}",
@@ -1589,7 +1591,6 @@ CRenderManager::BufferWaitResult CRenderManager::WaitForBuffer(
                selectedFrame.identity.timelineGeneration,
                selectedFrame.pts);
 
-     m_queued.pop_front();
      m_presentpts = selectedFrame.pts - m_displayLatency;
 
      m_presentevent.notifyAll();
@@ -1603,10 +1604,12 @@ CRenderManager::BufferWaitResult CRenderManager::WaitForBuffer(
 
     m_presentstep = PRESENT_FLIP;
     ++m_presentFlipCount;
-    LogFrameTransition("CURRENT", "PAST", previousFrame);
     m_presentsourcePast = previousFrame;
     m_presentsource = nextFrame;
     m_queued.pop_front();
+
+    LogFrameTransition("CURRENT", "PAST", previousFrame);
+    ValidateOwnershipState();
     m_presentpts = nextFrame.pts - m_displayLatency - frametime / 2;
 
     m_presentevent.notifyAll();

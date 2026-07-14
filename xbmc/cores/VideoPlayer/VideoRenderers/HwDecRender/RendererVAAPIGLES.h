@@ -49,7 +49,7 @@ public:
 protected:
   bool LoadShadersHook() override;
   bool RenderHook(int idx) override;
-  void AfterRenderHook(int idx) override;
+  void AfterRenderHook(int idx, uint64_t generation) override;
 
   // textures
   bool UploadTexture(int index) override;

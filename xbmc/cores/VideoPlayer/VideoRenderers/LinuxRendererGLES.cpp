@@ -1184,7 +1184,7 @@ bool CLinuxRendererGLES::Render(unsigned int flags, int index)
     return false;
   }
 
-  AfterRenderHook(index);
+  AfterRenderHook(index, m_buffers[index].generation);
   return true;
 }
 

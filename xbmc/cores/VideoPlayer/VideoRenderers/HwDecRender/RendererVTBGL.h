@@ -26,7 +26,7 @@ public:
 
 protected:
   bool LoadShadersHook() override;
-  void AfterRenderHook(int idx) override;
+  void AfterRenderHook(int idx, uint64_t generation) override;
   EShaderFormat GetShaderFormat() override;
 
   // textures

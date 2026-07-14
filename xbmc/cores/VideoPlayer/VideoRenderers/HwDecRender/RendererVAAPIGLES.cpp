@@ -315,7 +315,7 @@ bool CRendererVAAPIGLES::UploadTexture(int index)
   return true;
 }
 
-void CRendererVAAPIGLES::AfterRenderHook(int index)
+void CRendererVAAPIGLES::AfterRenderHook(int index, uint64_t generation)
 {
   if (m_fences[index])
     m_fences[index]->CreateFence();

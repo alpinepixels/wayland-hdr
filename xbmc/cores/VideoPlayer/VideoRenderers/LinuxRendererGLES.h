@@ -136,7 +136,7 @@ protected:
   // hooks for HwDec rendering
   virtual bool LoadShadersHook() { return false; }
   virtual bool RenderHook(int idx) { return false; }
-  virtual void AfterRenderHook(int idx) {}
+  virtual void AfterRenderHook(int idx, uint64_t generation) {}
 
   struct
   {
