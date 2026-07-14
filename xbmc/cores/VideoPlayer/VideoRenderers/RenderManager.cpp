@@ -425,7 +425,7 @@ void CRenderManager::FrameMove()
 
       // renderer may want to keep the frame for postprocessing
       const bool rendererOwnsBuffer =
-      m_pRenderer->HasBufferOwnership(handle.index, handle.generation);
+          m_pRenderer->HasBufferOwnership(handle.index, handle.generation);
 
       CLog::LogF(LOGDEBUG,
                 "FRAMEOWNER release-check-result slot={} generation={} rendererOwnsBuffer={}",
@@ -433,7 +433,7 @@ void CRenderManager::FrameMove()
                  handle.generation,
                  rendererOwnsBuffer);
 
-      if (!rendererOwnsBuffer || !m_bRenderGUI)
+      if (!rendererOwnsBuffer)
       {
         if (!m_pRenderer->ReleaseBuffer(handle.index, handle.generation))
         {

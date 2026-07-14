@@ -360,7 +360,7 @@ bool CRendererVAAPIGL::HasBufferOwnership(int idx, uint64_t generation)
                idx,
                generation,
                m_fenceGenerations[idx]);
-    return false;
+    return true;
   }
 
   return HasBufferOwnership(idx);

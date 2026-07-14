@@ -80,6 +80,11 @@ public:
   bool IsPictureIdentityCurrent(int idx,
                                 const VideoPictureIdentity& identity) const override;
   void RenderUpdate(int index, int index2, bool clear, unsigned int flags, unsigned int alpha) override;
+  void RenderUpdate(const RenderFrameHandle& handle,
+                    const RenderFrameHandle& handle2,
+                    bool clear,
+                    unsigned int flags,
+                    unsigned int alpha) override;
   void Update() override;
   bool RenderCapture(int index, CRenderCapture* capture) override;
   CRenderInfo GetRenderInfo() override;
