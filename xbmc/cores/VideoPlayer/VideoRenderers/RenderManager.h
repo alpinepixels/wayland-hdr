@@ -69,6 +69,13 @@ public:
     ABORTED,
   };
 
+  enum class PresentationRequestType
+  {
+    NORMAL,
+    RECOVERY,
+  };
+
+
   enum class RenderDiscardReason
   {
     BUFFER_STARVATION,
@@ -118,9 +125,11 @@ public:
   int GetSkippedFrames()  { return m_QueueSkip; }
 
   bool Configure(const VideoPicture& picture, float fps, unsigned int orientation, int buffers = 0);
-  bool AddVideoPicture(const VideoPicture& picture, volatile std::atomic_bool& bStop, EINTERLACEMETHOD deintMethod, bool wait);
+  bool AddVideoPicture(const VideoPicture& picture, volatile std::atomic_bool& bStop, EINTERLACEMETHOD deintMethod,
+                       PresentationRequestType request);
   void AddOverlay(std::shared_ptr<CDVDOverlay> o, double pts);
   void ShowVideo(bool enable);
+  void LogPresentationState(const char* reason);
   void NotifyWaitForBuffer();
 
   /*!
@@ -144,8 +153,10 @@ public:
    */
   BufferWaitResult WaitForBuffer(
       volatile std::atomic_bool& bStop,
-      std::chrono::milliseconds timeout = std::chrono::milliseconds(100),
-      const std::function<bool()>& interrupt = {});
+      std::chrono::milliseconds timeout,
+      const std::function<bool()>& interrupt,
+      const VideoPictureIdentity& identity,
+      PresentationRequestType request);
 
   /**
    * Can be called by player for lateness detection. This is done best by
@@ -334,6 +345,10 @@ protected:
                           const char* to,
                           const PresentationFrame& frame) const;
   std::optional<int> FindFreeSlotIndex() const;
+  bool IsPausedPresentationSatisfied(
+      const VideoPictureIdentity& identity,
+      PresentationRequestType request) const;
+
   bool TransitionSlot(const PresentationFrame& frame,
                       RenderSlotState expected,
                       RenderSlotState next,

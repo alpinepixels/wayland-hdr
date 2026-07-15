@@ -3384,6 +3384,16 @@ void CVideoPlayer::HandleMessages()
 
       m_processInfo->SetFrameAdvance(false);
 
+      CLog::Log(LOGWARNING,
+                "PLAYSPEED command old={} requested={} tempo={} caching={} "
+                "streamSpeed={} clockPaused={}",
+                m_playSpeed,
+                speed,
+                isTempoSpeed,
+                static_cast<int>(m_caching),
+                m_streamPlayerSpeed,
+                m_clock.IsPlaybackClockPaused());
+
       m_playSpeed = speed;
 
       m_caching = CACHESTATE_DONE;
@@ -3391,6 +3401,20 @@ void CVideoPlayer::HandleMessages()
       m_VideoPlayerAudio->SetSpeed(speed);
       m_VideoPlayerVideo->SetSpeed(speed);
       m_streamPlayerSpeed = speed;
+
+      CLog::Log(LOGWARNING,
+                "PLAYSPEED applied current={} caching={} streamSpeed={} "
+                "clockPaused={} clockSpeed={:.6f}",
+                m_playSpeed,
+                static_cast<int>(m_caching),
+                m_streamPlayerSpeed,
+                m_clock.IsPlaybackClockPaused(),
+                m_clock.GetClockSpeed());
+
+        m_VideoPlayerVideo->LogPresentationState(
+            speed == DVD_PLAYSPEED_PAUSE
+                ? "play-speed paused"
+                : "play-speed resumed");
     }
     else if (pMsg->IsType(CDVDMsg::PLAYER_FRAME_ADVANCE))
     {
@@ -3485,7 +3509,13 @@ void CVideoPlayer::SetCaching(ECacheState state)
   if(m_caching == state)
     return;
 
-  CLog::Log(LOGDEBUG, "CVideoPlayer::SetCaching - caching state {}", state);
+  CLog::Log(LOGWARNING,
+            "CACHESTATE transition old={} new={} playSpeed={} streamSpeed={} clockPaused={}",
+            static_cast<int>(m_caching),
+            static_cast<int>(state),
+            m_playSpeed,
+            m_streamPlayerSpeed,
+            m_clock.IsPlaybackClockPaused());
   if (state == CACHESTATE_FULL ||
       state == CACHESTATE_INIT)
   {
@@ -3509,6 +3539,17 @@ void CVideoPlayer::SetCaching(ECacheState state)
   m_caching = state;
 
   m_clock.SetSpeedAdjust(0);
+
+  CLog::Log(LOGWARNING,
+            "CACHESTATE applied state={} playSpeed={} streamSpeed={} clockPaused={} clockSpeed={:.6f}",
+            static_cast<int>(m_caching),
+            m_playSpeed,
+            m_streamPlayerSpeed,
+            m_clock.IsPlaybackClockPaused(),
+            m_clock.GetClockSpeed());
+
+  if (state == CACHESTATE_PLAY || state == CACHESTATE_DONE)
+    m_VideoPlayerVideo->LogPresentationState("cache resumed");
 }
 
 void CVideoPlayer::SetPlaySpeed(int speed)
@@ -3931,6 +3972,15 @@ int64_t CVideoPlayer::GetTime()
 
 void CVideoPlayer::SetSpeed(float speed)
 {
+  CLog::Log(LOGWARNING,
+            "PLAYSPEED request external={} current={} caching={} streamSpeed={} "
+            "clockPaused={}",
+            speed,
+            m_playSpeed,
+            static_cast<int>(m_caching),
+            m_streamPlayerSpeed,
+            m_clock.IsPlaybackClockPaused());
+
   // can't rewind in menu as seeking isn't possible
   // forward is fine
   if (speed < 0 && IsInMenu())

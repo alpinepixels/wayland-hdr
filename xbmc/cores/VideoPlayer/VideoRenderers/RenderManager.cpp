@@ -1175,9 +1175,25 @@ void CRenderManager::SetSubtitleVerticalPosition(int value, bool save)
   m_overlays.SetSubtitleVerticalPosition(value, save);
 }
 
-bool CRenderManager::AddVideoPicture(const VideoPicture& picture, volatile std::atomic_bool& bStop, EINTERLACEMETHOD deintMethod, bool wait)
+bool CRenderManager::AddVideoPicture(
+    const VideoPicture& picture,
+    volatile std::atomic_bool& bStop,
+    EINTERLACEMETHOD deintMethod,
+    PresentationRequestType request)
 {
   std::unique_lock lock(m_presentlock);
+
+  if (IsPausedPresentationSatisfied(picture.identity, request))
+  {
+    CLog::LogF(
+        LOGDEBUG,
+        "SLOTREGISTRY paused presentation already satisfied "
+        "epoch={} timeline={}",
+        picture.identity.epoch,
+        picture.identity.timelineGeneration);
+
+    return true;
+  }
 
   const std::optional<int> freeSlot = FindFreeSlotIndex();
   if (!freeSlot.has_value())
@@ -1251,7 +1267,7 @@ bool CRenderManager::AddVideoPicture(const VideoPicture& picture, volatile std::
 
 
 
-  if (wait)
+  if (request == PresentationRequestType::RECOVERY)
   {
     const double clock = m_dvdClock.GetClock();
     CLog::Log(LOGDEBUG,
@@ -1303,7 +1319,7 @@ bool CRenderManager::AddVideoPicture(const VideoPicture& picture, volatile std::
     m_presentevent.notifyAll();
   }
 
-  if (wait)
+  if (request == PresentationRequestType::RECOVERY)
   {
     m_forceNextFrame = true;
     XbmcThreads::EndTime<> endtime(200ms);
@@ -1373,12 +1389,76 @@ void CRenderManager::NotifyWaitForBuffer()
   m_presentevent.notifyAll();
 }
 
+bool CRenderManager::IsPausedPresentationSatisfied(
+    const VideoPictureIdentity& identity,
+    PresentationRequestType request) const
+{
+  if (!m_dvdClock.IsPlaybackClockPaused() ||
+      !identity.IsValid())
+  {
+    return false;
+  }
+
+  for (int index = 1; index < m_QueueSize; ++index)
+  {
+    const RenderSlotRecord& slot = m_slots[index];
+
+    const bool presentationPendingOrCurrent =
+        slot.state == RenderSlotState::SUBMITTING ||
+        slot.state == RenderSlotState::QUEUED ||
+        slot.state == RenderSlotState::PRESENT_CURRENT;
+
+    if (!presentationPendingOrCurrent ||
+        !slot.presentation.has_value())
+    {
+      continue;
+    }
+
+    const VideoPictureIdentity& activeIdentity =
+        slot.presentation->identity;
+
+    const bool sameTimeline =
+        activeIdentity.epoch == identity.epoch &&
+        activeIdentity.timelineGeneration ==
+            identity.timelineGeneration;
+
+    if (!sameTimeline)
+      continue;
+
+    // Ordinary paused output is satisfied by any presentation from the same
+    // epoch and timeline. Recovery is narrower: only a retry of the exact
+    // recovery picture is satisfied. A genuinely new seek preview therefore
+    // remains eligible even while playback is paused.
+    if (request == PresentationRequestType::NORMAL ||
+        activeIdentity.sequence == identity.sequence)
+    {
+      return true;
+    }
+  }
+
+  return false;
+}
+
 CRenderManager::BufferWaitResult CRenderManager::WaitForBuffer(
     volatile std::atomic_bool& bStop,
     std::chrono::milliseconds timeout,
-    const std::function<bool()>& interrupt)
+    const std::function<bool()>& interrupt,
+    const VideoPictureIdentity& identity,
+    PresentationRequestType request)
 {
   std::unique_lock lock(m_presentlock);
+
+  if (IsPausedPresentationSatisfied(identity, request))
+  {
+    CLog::LogF(
+        LOGDEBUG,
+        "SLOTREGISTRY paused admission already satisfied "
+        "epoch={} timeline={}",
+        identity.epoch,
+        identity.timelineGeneration);
+
+    return BufferWaitResult::AVAILABLE;
+  }
 
   // check if gui is active and discard buffer if not
   // this keeps videoplayer going
@@ -2764,6 +2844,16 @@ void CRenderManager::InvalidateAllBackendHandles()
     handle = {};
 }
 
+void CRenderManager::LogPresentationState(const char* reason)
+{
+  std::unique_lock lock(m_presentlock);
+
+  CLog::LogF(LOGWARNING,
+             "PRESENTATIONSTATE reason={} {}",
+             reason,
+             GetRenderBufferState());
+}
+
 std::string CRenderManager::GetRenderBufferState() const
 {
   std::string free{"["};
@@ -2796,9 +2886,18 @@ std::string CRenderManager::GetRenderBufferState() const
   }
   retiring += "]";
 
+  const double dvdClock = m_dvdClock.GetClock();
+  const double absoluteClock = m_dvdClock.GetAbsoluteClock();
+  const double clockSpeed = m_dvdClock.GetClockSpeed();
+  const bool playbackClockPaused = m_dvdClock.IsPlaybackClockPaused();
+  const double vsyncAdjust = m_dvdClock.GetVsyncAdjust();
+  const bool clockSyncEnabled = m_clockSync.m_enabled;
+
   return StringUtils::Format(
       "free={} queued={} retiring={} present={} past={} step={} gui={} show={} force={} "
       "forceFrame={} renderPts={:.3f} nextPts={:.3f} diff={:.3f} "
+      "dvdClock={:.3f} absoluteClock={:.3f} clockSpeed={:.6f} clockPaused={} "
+      "vsyncAdjust={:.3f} clockSync={} "
       "frameMove={} prepare={} flip={} render={}",
       free,
       queued,
@@ -2813,6 +2912,12 @@ std::string CRenderManager::GetRenderBufferState() const
       m_lastRenderPts,
       m_lastNextFramePts,
       m_lastRenderPts - m_lastNextFramePts,
+      dvdClock,
+      absoluteClock,
+      clockSpeed,
+      playbackClockPaused,
+      vsyncAdjust,
+      clockSyncEnabled,
       m_frameMoveCount,
       m_prepareNextRenderCount,
       m_presentFlipCount,

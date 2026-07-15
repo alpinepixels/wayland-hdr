@@ -1651,7 +1651,11 @@ void CMediaPipelineWebOS::PlayerCallback(int32_t type, const int64_t numValue, c
       m_picture.dts = pts;
       m_picture.pts = pts;
       std::atomic<bool> stop(false);
-      m_renderManager.AddVideoPicture(m_picture, stop, VS_INTERLACEMETHOD_AUTO, false);
+      m_renderManager.AddVideoPicture(
+          m_picture,
+          stop,
+          VS_INTERLACEMETHOD_AUTO,
+          CRenderManager::PresentationRequestType::NORMAL);
       m_clock.Discontinuity(pts);
       break;
     }

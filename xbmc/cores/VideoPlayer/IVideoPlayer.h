@@ -108,6 +108,7 @@ public:
   virtual std::string GetPlayerInfo() = 0;
   virtual int GetVideoBitrate() = 0;
   virtual void SetSpeed(int iSpeed) = 0;
+  virtual void LogPresentationState(const char* reason) { (void)reason; }
   virtual bool IsEOS() { return false; }
 };
 

@@ -137,6 +137,11 @@ void CDVDClock::SetSpeed(int iSpeed)
   {
     if (!m_pauseClock)
       m_pauseClock = m_videoRefClock->GetTime();
+
+    CLog::Log(LOGWARNING,
+              "CLOCKSPEED applied requested={} paused=true pauseClock={}",
+              iSpeed,
+              m_pauseClock);
     return;
   }
 
@@ -150,8 +155,17 @@ void CDVDClock::SetSpeed(int iSpeed)
     m_pauseClock = 0;
   }
 
-  m_startClock = current - (int64_t)((double)(current - m_startClock) * newfreq / m_systemUsed);
+  m_startClock =
+      current -
+      static_cast<int64_t>(
+          static_cast<double>(current - m_startClock) * newfreq / m_systemUsed);
   m_systemUsed = newfreq;
+
+  CLog::Log(LOGWARNING,
+            "CLOCKSPEED applied requested={} paused=false pauseClock={} systemUsed={}",
+            iSpeed,
+            m_pauseClock,
+            m_systemUsed);
 }
 
 void CDVDClock::SetSpeedAdjust(double adjust)
@@ -323,4 +337,10 @@ double CDVDClock::GetClockSpeed()
 
   double speed = (double)m_systemFrequency / m_systemUsed;
   return m_videoRefClock->GetSpeed() * speed + m_speedAdjust;
+}
+
+bool CDVDClock::IsPlaybackClockPaused()
+{
+  std::unique_lock lock(m_critSection);
+  return m_pauseClock != 0;
 }

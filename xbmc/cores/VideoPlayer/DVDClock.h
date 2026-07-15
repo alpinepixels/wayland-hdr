@@ -38,6 +38,7 @@ public:
   double GetSpeedAdjust();
 
   double GetClockSpeed(); /**< get the current speed of the clock relative normal system time */
+  bool IsPlaybackClockPaused();
 
   void SetTimelineGeneration(uint64_t generation);
   uint64_t GetTimelineGeneration() const;

@@ -494,7 +494,8 @@ void CVideoPlayerVideo::Process()
         m_picture.videoBuffer = nullptr;
       }
 
-        StartNewDecoderGeneration();
+      m_outputSate = OUTPUT_NORMAL;
+      StartNewDecoderGeneration();
 
       CLog::Log(LOGWARNING,
                 "RECOVERYSTATE owner-event=GENERAL_FLUSH epoch={} policy={} "
@@ -520,6 +521,7 @@ void CVideoPlayerVideo::Process()
       if (sync)
       {
         m_syncState = IDVDStreamPlayer::SYNC_STARTING;
+        RequestPresentationRecovery();
         m_renderManager.ShowVideo(false);
       }
 
@@ -1234,10 +1236,17 @@ CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture(const VideoPict
   // don't wait when going ff
   if (m_speed > DVD_PLAYSPEED_NORMAL)
     maxWaitTime = std::max(timeToDisplay, 0ms);
+  const CRenderManager::PresentationRequestType presentationRequest =
+      forceNextPicture
+          ? CRenderManager::PresentationRequestType::RECOVERY
+          : CRenderManager::PresentationRequestType::NORMAL;
+
   const CRenderManager::BufferWaitResult waitResult = m_renderManager.WaitForBuffer(
       m_bAbortOutput,
       maxWaitTime,
-      [this]() { return m_messageQueue.HasPriorityMessages(); });
+      [this]() { return m_messageQueue.HasPriorityMessages(); },
+      pPicture->identity,
+      presentationRequest);
 
   switch (waitResult)
   {
@@ -1258,7 +1267,7 @@ CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture(const VideoPict
     deintMethod = m_processInfo.GetDeinterlacingMethodDefault();
 
   if (!m_renderManager.AddVideoPicture(
-          *pPicture, m_bAbortOutput, deintMethod, forceNextPicture))
+          *pPicture, m_bAbortOutput, deintMethod, presentationRequest))
   {
     m_droppingStats.AddOutputDropGain(pPicture->pts, 1);
     return OUTPUT_DROPPED;
@@ -1299,6 +1308,11 @@ void CVideoPlayerVideo::ResetFrameRateCalc()
   m_iFrameRateLength = 1;
   m_iFrameRateErr = 0;
   m_bAllowDrop = CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_videoFpsDetect == 0;
+}
+
+void CVideoPlayerVideo::LogPresentationState(const char* reason)
+{
+  m_renderManager.LogPresentationState(reason);
 }
 
 double CVideoPlayerVideo::GetCurrentPts()

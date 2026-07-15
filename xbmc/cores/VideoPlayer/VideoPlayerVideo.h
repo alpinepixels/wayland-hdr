@@ -221,6 +221,7 @@ public:
   bool IsStalled() const override { return m_stalled; }
   bool IsRewindStalled() const override { return m_rewindStalled; }
   double GetCurrentPts() override;
+  void LogPresentationState(const char* reason) override;
   double GetOutputDelay() override; /* returns the expected delay, from that a packet is put in queue */
   std::string GetPlayerInfo() override;
   int GetVideoBitrate() override;
@@ -295,6 +296,9 @@ protected:
   CDroppingStats m_droppingStats;
   CRenderManager& m_renderManager;
   VideoPicture m_picture;
+
+  VideoPictureIdentity m_lastSubmittedIdentity{};
+  uint64_t m_duplicateSubmissionCount{0};
   CDecoderRecoveryState m_recovery;
   uint32_t m_pictureEpoch{1};
   bool m_forceNextPicture{true};
