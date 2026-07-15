@@ -21,11 +21,13 @@
 #include "utils/Geometry.h"
 #include "windowing/Resolution.h"
 
+#include <array>
 #include <atomic>
 #include <deque>
 #include <functional>
 #include <list>
 #include <map>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -270,6 +272,24 @@ protected:
     std::string ToString() const;
   };
 
+  enum class RenderSlotState
+  {
+    UNAVAILABLE,
+    FREE,
+    SUBMITTING,
+    QUEUED,
+    PRESENT_CURRENT,
+    PRESENT_PAST,
+    RETIRING,
+  };
+
+  struct RenderSlotRecord
+  {
+    RenderSlotState state{RenderSlotState::UNAVAILABLE};
+    std::optional<PresentationFrame> presentation;
+  };
+
+  std::array<RenderSlotRecord, NUM_BUFFERS> m_slots{};
   RenderFrameHandle m_backendHandles[NUM_BUFFERS]{};
 
   struct RetiringPresentation

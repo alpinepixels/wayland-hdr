@@ -251,8 +251,15 @@ bool CRenderManager::Configure()
     InvalidateAllBackendHandles();
     m_presentsource = PresentationFrame::ReservedPresentation();
     m_presentsourcePast = {};
-    for (int i=1; i < m_QueueSize; i++)
+
+    for (auto& slot : m_slots)
+      slot = {};
+
+    for (int i = 1; i < m_QueueSize; ++i)
+    {
+      m_slots[i].state = RenderSlotState::FREE;
       m_free.push_back(i);
+    }
 
     m_bRenderGUI = true;
     m_bTriggerUpdateResolution = true;
