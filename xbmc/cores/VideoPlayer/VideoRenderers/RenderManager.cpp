@@ -1624,6 +1624,18 @@ CRenderManager::BufferWaitResult CRenderManager::WaitForBuffer(
                  m_retiring.size(),
                  m_free.size());
 
+     if (!ReplaceCurrentWithQueued(previousFrame,
+                                   selectedFrame,
+                                   "select due frame for presentation"))
+     {
+       CLog::LogF(LOGERROR,
+                  "SLOTREGISTRY presentation replacement refused current={} queued={}",
+                  previousFrame.ToString(),
+                  selectedFrame.ToString());
+       m_presentevent.notifyAll();
+       return;
+     }
+
      m_presentstep = PRESENT_FLIP;
      ++m_presentFlipCount;
      m_forceNextFrame = false;
