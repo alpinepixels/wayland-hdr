@@ -1191,7 +1191,19 @@ bool CRenderManager::AddVideoPicture(const VideoPicture& picture, volatile std::
 
     generation = m_nextPictureGeneration++;
 
-    m_backendHandles[index] = {index, generation};
+    const RenderFrameHandle handle{index, generation};
+    const PresentationFrame submittingFrame = PresentationFrame::Create(
+        picture.identity,
+        handle,
+        picture.pts,
+        FS_NONE,
+        PRESENT_METHOD_SINGLE);
+
+    m_backendHandles[index] = handle;
+    ObserveSlotTransition(submittingFrame,
+                          RenderSlotState::FREE,
+                          RenderSlotState::SUBMITTING,
+                          "renderer submission");
 
     m_pRenderer->AddVideoPicture(picture, index, generation);
   }
@@ -1254,13 +1266,21 @@ bool CRenderManager::AddVideoPicture(const VideoPicture& picture, volatile std::
               m_queued.size());
   }
 
-  m_queued.push_back(PresentationFrame::Create(
+  const PresentationFrame queuedFrame = PresentationFrame::Create(
       picture.identity,
       m_backendHandles[index],
       picture.pts,
       displayField,
-      presentmethod));
+      presentmethod);
+
+  m_queued.push_back(queuedFrame);
   m_free.pop_front();
+
+  ObserveSlotTransition(queuedFrame,
+                        RenderSlotState::SUBMITTING,
+                        RenderSlotState::QUEUED,
+                        "renderer submission accepted");
+
   m_playerPort->UpdateRenderBuffers(m_queued.size(), m_retiring.size(), m_free.size());
 
   // signal to any waiters to check state
@@ -1743,6 +1763,70 @@ void CRenderManager::LogFrameTransition(
              m_free.size(),
              m_presentsource.handle.ToString(),
              m_presentsourcePast.handle.ToString());
+}
+
+void CRenderManager::ObserveSlotTransition(const PresentationFrame& frame,
+                                                   RenderSlotState expected,
+                                                   RenderSlotState next,
+                                                   const char* reason)
+{
+  const RenderFrameHandle& handle = frame.handle;
+
+  if (!handle.QueueIndexValid(m_QueueSize) || !handle.HasGeneration())
+  {
+    CLog::LogF(LOGERROR,
+               "SLOTREGISTRY transition rejected invalid frame={} reason={}",
+               frame.ToString(),
+               reason);
+    return;
+  }
+
+  RenderSlotRecord& slot = m_slots[handle.index];
+
+  if (slot.state != expected)
+  {
+    CLog::LogF(LOGERROR,
+               "SLOTREGISTRY transition source mismatch slot={} generation={} expected={} actual={} next={} reason={}",
+               handle.index,
+               handle.generation,
+               static_cast<int>(expected),
+               static_cast<int>(slot.state),
+               static_cast<int>(next),
+               reason);
+    return;
+  }
+
+  if (slot.presentation.has_value() &&
+      slot.presentation->handle != handle)
+  {
+    CLog::LogF(LOGERROR,
+               "SLOTREGISTRY transition stale generation slot={} incoming={} existing={} reason={}",
+               handle.index,
+               handle.ToString(),
+               slot.presentation->handle.ToString(),
+               reason);
+    return;
+  }
+
+  slot.state = next;
+
+  if (next == RenderSlotState::FREE ||
+      next == RenderSlotState::UNAVAILABLE)
+  {
+    slot.presentation.reset();
+  }
+  else
+  {
+    slot.presentation = frame;
+  }
+
+  CLog::LogF(LOGDEBUG,
+             "SLOTREGISTRY transition slot={} generation={} {}->{} reason={}",
+             handle.index,
+             handle.generation,
+             static_cast<int>(expected),
+             static_cast<int>(next),
+             reason);
 }
 
 void CRenderManager::RebuildSlotRegistryFromLegacyState()
