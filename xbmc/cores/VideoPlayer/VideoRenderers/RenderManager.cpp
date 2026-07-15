@@ -1595,18 +1595,33 @@ CRenderManager::BufferWaitResult CRenderManager::WaitForBuffer(
 
       // skip late frames
       while (m_queued.front().handle != selectedHandle)
-    {
-      const PresentationFrame skippedFrame = m_queued.front();
-
-      if (m_presentsourcePast.handle.index >= 0)
       {
-        RetirePresentationFrame(m_presentsourcePast);
-        m_QueueSkip++;
-      }
+        const PresentationFrame skippedFrame = m_queued.front();
+        const PresentationFrame previousPast = m_presentsourcePast;
 
-      m_presentsourcePast = skippedFrame;
-      m_queued.pop_front();
-    }
+        if (!RetainSkippedQueuedFrame(previousPast,
+                                      skippedFrame,
+                                      "retain skipped late frame"))
+        {
+          CLog::LogF(
+              LOGERROR,
+              "SLOTREGISTRY skipped-frame retention refused previousPast={} skipped={}",
+              previousPast.ToString(),
+              skippedFrame.ToString());
+          m_presentevent.notifyAll();
+          return;
+        }
+
+        if (previousPast.handle.QueueIndexValid(m_QueueSize) &&
+            previousPast.handle.HasGeneration())
+        {
+          RetirePresentationFrame(previousPast);
+          m_QueueSkip++;
+        }
+
+        m_presentsourcePast = skippedFrame;
+        m_queued.pop_front();
+      }
 
     int lateframes = static_cast<int>((renderPts - selectedFrame.pts) *
                                       static_cast<double>(m_fps / DVD_TIME_BASE));
@@ -1654,7 +1669,8 @@ CRenderManager::BufferWaitResult CRenderManager::WaitForBuffer(
      m_queued.pop_front();
 
      LogFrameTransition("QUEUED", "CURRENT", selectedFrame);
-     ValidateOwnershipState();
+     ValidateSlotRegistry();
+     ValidateCompatibilityViews();
 
      CLog::LogF(LOGDEBUG,
                "FRAMEOWNER present slot={} generation={} epoch={} sequence={} timeline={} pts={:.3f}",
@@ -1708,7 +1724,8 @@ CRenderManager::BufferWaitResult CRenderManager::WaitForBuffer(
     m_queued.pop_front();
 
     LogFrameTransition("CURRENT", "PAST", previousFrame);
-    ValidateOwnershipState();
+    ValidateSlotRegistry();
+    ValidateCompatibilityViews();
     m_presentpts = nextFrame.pts - m_displayLatency - frametime / 2;
 
     m_presentevent.notifyAll();
@@ -2107,6 +2124,105 @@ bool CRenderManager::RetainCurrentAndPresentQueued(
   return true;
 }
 
+bool CRenderManager::RetainSkippedQueuedFrame(
+    const PresentationFrame& previousPast,
+    const PresentationFrame& skipped,
+    const char* reason)
+{
+  const RenderFrameHandle& skippedHandle = skipped.handle;
+
+  if (!skippedHandle.QueueIndexValid(m_QueueSize) ||
+      !skippedHandle.HasGeneration())
+  {
+    CLog::LogF(LOGERROR,
+               "SLOTREGISTRY skipped retention rejected invalid queued frame={} reason={}",
+               skipped.ToString(),
+               reason);
+    return false;
+  }
+
+  RenderSlotRecord& skippedSlot = m_slots[skippedHandle.index];
+
+  if (skippedSlot.state != RenderSlotState::QUEUED ||
+      !skippedSlot.presentation.has_value() ||
+      skippedSlot.presentation->handle != skippedHandle)
+  {
+    CLog::LogF(LOGERROR,
+               "SLOTREGISTRY skipped queued mismatch frame={} state={} reason={}",
+               skipped.ToString(),
+               static_cast<int>(skippedSlot.state),
+               reason);
+    return false;
+  }
+
+  const bool hasPreviousPast =
+      previousPast.handle.QueueIndexValid(m_QueueSize) &&
+      previousPast.handle.HasGeneration();
+
+  RenderSlotRecord* previousPastSlot = nullptr;
+
+  if (hasPreviousPast)
+  {
+    const RenderFrameHandle& previousPastHandle = previousPast.handle;
+
+    if (previousPastHandle == skippedHandle)
+    {
+      CLog::LogF(LOGERROR,
+                 "SLOTREGISTRY skipped frame matches previous past frame={} reason={}",
+                 skipped.ToString(),
+                 reason);
+      return false;
+    }
+
+    previousPastSlot = &m_slots[previousPastHandle.index];
+
+    if (previousPastSlot->state != RenderSlotState::PRESENT_PAST ||
+        !previousPastSlot->presentation.has_value() ||
+        previousPastSlot->presentation->handle != previousPastHandle)
+    {
+      CLog::LogF(LOGERROR,
+                 "SLOTREGISTRY previous past mismatch frame={} state={} reason={}",
+                 previousPast.ToString(),
+                 static_cast<int>(previousPastSlot->state),
+                 reason);
+      return false;
+    }
+  }
+
+  for (int index = 1; index < m_QueueSize; ++index)
+  {
+    const RenderSlotRecord& slot = m_slots[index];
+
+    if (slot.state == RenderSlotState::PRESENT_PAST &&
+        (!hasPreviousPast || index != previousPast.handle.index))
+    {
+      CLog::LogF(LOGERROR,
+                 "SLOTREGISTRY skipped retention found unexpected past slot={} incoming={} reason={}",
+                 index,
+                 skipped.ToString(),
+                 reason);
+      return false;
+    }
+  }
+
+  if (previousPastSlot)
+  {
+    previousPastSlot->state = RenderSlotState::RETIRING;
+    previousPastSlot->presentation = previousPast;
+  }
+
+  skippedSlot.state = RenderSlotState::PRESENT_PAST;
+  skippedSlot.presentation = skipped;
+
+  CLog::LogF(LOGDEBUG,
+             "SLOTREGISTRY retain skipped previousPast={} skipped={} reason={}",
+             previousPast.handle.ToString(),
+             skippedHandle.ToString(),
+             reason);
+
+  return true;
+}
+
 void CRenderManager::RebuildSlotRegistryFromLegacyState()
 {
   for (auto& slot : m_slots)
@@ -2184,9 +2300,10 @@ void CRenderManager::RebuildSlotRegistryFromLegacyState()
     assign(retiring.frame, RenderSlotState::RETIRING, "RETIRING");
 }
 
-void CRenderManager::ValidateOwnershipState()
+void CRenderManager::ValidateSlotRegistry() const
 {
-  RebuildSlotRegistryFromLegacyState();
+  int currentCount = 0;
+  int pastCount = 0;
 
   for (int index = 0; index < NUM_BUFFERS; ++index)
   {
@@ -2197,6 +2314,12 @@ void CRenderManager::ValidateOwnershipState()
         slot.state == RenderSlotState::PRESENT_CURRENT ||
         slot.state == RenderSlotState::PRESENT_PAST ||
         slot.state == RenderSlotState::RETIRING;
+
+    if (slot.state == RenderSlotState::PRESENT_CURRENT)
+      ++currentCount;
+
+    if (slot.state == RenderSlotState::PRESENT_PAST)
+      ++pastCount;
 
     if (active && !slot.presentation.has_value())
     {
@@ -2232,15 +2355,221 @@ void CRenderManager::ValidateOwnershipState()
                  static_cast<int>(slot.state));
     }
 
-    if (slot.presentation.has_value() &&
-        slot.presentation->handle.index != index)
+    if (slot.presentation.has_value())
     {
-      CLog::LogF(LOGERROR,
-                 "SLOTREGISTRY handle index mismatch slot={} frame={}",
-                 index,
-                 slot.presentation->ToString());
+      const PresentationFrame& frame = *slot.presentation;
+
+      if (frame.handle.index != index)
+      {
+        CLog::LogF(LOGERROR,
+                   "SLOTREGISTRY handle index mismatch slot={} frame={}",
+                   index,
+                   frame.ToString());
+      }
+
+      if (!frame.handle.HasGeneration())
+      {
+        CLog::LogF(LOGERROR,
+                   "SLOTREGISTRY active presentation missing generation slot={} frame={}",
+                   index,
+                   frame.ToString());
+      }
     }
   }
+
+  if (currentCount > 1)
+  {
+    CLog::LogF(LOGERROR,
+               "SLOTREGISTRY multiple current presentations count={}",
+               currentCount);
+  }
+
+  if (pastCount > 1)
+  {
+    CLog::LogF(LOGERROR,
+               "SLOTREGISTRY multiple past presentations count={}",
+               pastCount);
+  }
+}
+
+void CRenderManager::ValidateCompatibilityViews() const
+{
+  std::array<int, NUM_BUFFERS> freeReferences{};
+  std::array<int, NUM_BUFFERS> queuedReferences{};
+  std::array<int, NUM_BUFFERS> retiringReferences{};
+
+  for (const int index : m_free)
+  {
+    if (index <= 0 || index >= m_QueueSize)
+    {
+      CLog::LogF(LOGERROR,
+                 "SLOTVIEW invalid FREE reference slot={} queueSize={}",
+                 index,
+                 m_QueueSize);
+      continue;
+    }
+
+    ++freeReferences[index];
+
+    if (m_slots[index].state != RenderSlotState::FREE)
+    {
+      CLog::LogF(LOGERROR,
+                 "SLOTVIEW FREE mismatch slot={} registryState={}",
+                 index,
+                 static_cast<int>(m_slots[index].state));
+    }
+  }
+
+  for (const PresentationFrame& frame : m_queued)
+  {
+    const RenderFrameHandle& handle = frame.handle;
+
+    if (!handle.QueueIndexValid(m_QueueSize) ||
+        !handle.HasGeneration())
+    {
+      CLog::LogF(LOGERROR,
+                 "SLOTVIEW invalid QUEUED reference frame={}",
+                 frame.ToString());
+      continue;
+    }
+
+    ++queuedReferences[handle.index];
+
+    const RenderSlotRecord& slot = m_slots[handle.index];
+
+    if (slot.state != RenderSlotState::QUEUED ||
+        !slot.presentation.has_value() ||
+        slot.presentation->handle != handle)
+    {
+      CLog::LogF(LOGERROR,
+                 "SLOTVIEW QUEUED mismatch frame={} registryState={}",
+                 frame.ToString(),
+                 static_cast<int>(slot.state));
+    }
+  }
+
+  for (const RetiringPresentation& retiring : m_retiring)
+  {
+    const PresentationFrame& frame = retiring.frame;
+    const RenderFrameHandle& handle = frame.handle;
+
+    if (!handle.QueueIndexValid(m_QueueSize) ||
+        !handle.HasGeneration())
+    {
+      CLog::LogF(LOGERROR,
+                 "SLOTVIEW invalid RETIRING reference frame={}",
+                 frame.ToString());
+      continue;
+    }
+
+    ++retiringReferences[handle.index];
+
+    const RenderSlotRecord& slot = m_slots[handle.index];
+
+    if (slot.state != RenderSlotState::RETIRING ||
+        !slot.presentation.has_value() ||
+        slot.presentation->handle != handle)
+    {
+      CLog::LogF(LOGERROR,
+                 "SLOTVIEW RETIRING mismatch frame={} registryState={}",
+                 frame.ToString(),
+                 static_cast<int>(slot.state));
+    }
+  }
+
+  const auto validateRole =
+      [this](const PresentationFrame& frame,
+             RenderSlotState expected,
+             const char* role)
+  {
+    const RenderFrameHandle& handle = frame.handle;
+
+    if (!handle.QueueIndexValid(m_QueueSize) ||
+        !handle.HasGeneration())
+      return;
+
+    const RenderSlotRecord& slot = m_slots[handle.index];
+
+    if (slot.state != expected ||
+        !slot.presentation.has_value() ||
+        slot.presentation->handle != handle)
+    {
+      CLog::LogF(LOGERROR,
+                 "SLOTVIEW {} mismatch frame={} registryState={}",
+                 role,
+                 frame.ToString(),
+                 static_cast<int>(slot.state));
+    }
+  };
+
+  validateRole(m_presentsource,
+               RenderSlotState::PRESENT_CURRENT,
+               "CURRENT");
+  validateRole(m_presentsourcePast,
+               RenderSlotState::PRESENT_PAST,
+               "PAST");
+
+  for (int index = 1; index < m_QueueSize; ++index)
+  {
+    const RenderSlotRecord& slot = m_slots[index];
+
+    if (freeReferences[index] > 1)
+    {
+      CLog::LogF(LOGERROR,
+                 "SLOTVIEW duplicate FREE references slot={} count={}",
+                 index,
+                 freeReferences[index]);
+    }
+
+    if (queuedReferences[index] > 1)
+    {
+      CLog::LogF(LOGERROR,
+                 "SLOTVIEW duplicate QUEUED references slot={} count={}",
+                 index,
+                 queuedReferences[index]);
+    }
+
+    if (retiringReferences[index] > 1)
+    {
+      CLog::LogF(LOGERROR,
+                 "SLOTVIEW duplicate RETIRING references slot={} count={}",
+                 index,
+                 retiringReferences[index]);
+    }
+
+    if (slot.state == RenderSlotState::FREE &&
+        freeReferences[index] != 1)
+    {
+      CLog::LogF(LOGERROR,
+                 "SLOTVIEW registry FREE missing compatibility reference slot={} count={}",
+                 index,
+                 freeReferences[index]);
+    }
+
+    if (slot.state == RenderSlotState::QUEUED &&
+        queuedReferences[index] != 1)
+    {
+      CLog::LogF(LOGERROR,
+                 "SLOTVIEW registry QUEUED missing compatibility reference slot={} count={}",
+                 index,
+                 queuedReferences[index]);
+    }
+
+    if (slot.state == RenderSlotState::RETIRING &&
+        retiringReferences[index] != 1)
+    {
+      CLog::LogF(LOGERROR,
+                 "SLOTVIEW registry RETIRING missing compatibility reference slot={} count={}",
+                 index,
+                 retiringReferences[index]);
+    }
+  }
+}
+
+void CRenderManager::ValidateOwnershipState()
+{
+  RebuildSlotRegistryFromLegacyState();
+  ValidateSlotRegistry();
 }
 
 void CRenderManager::ReleaseRetiringFrame(const PresentationFrame& frame)

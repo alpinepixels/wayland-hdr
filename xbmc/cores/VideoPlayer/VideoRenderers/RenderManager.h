@@ -344,7 +344,12 @@ protected:
   bool RetainCurrentAndPresentQueued(const PresentationFrame& current,
                                      const PresentationFrame& queued,
                                      const char* reason);
+  bool RetainSkippedQueuedFrame(const PresentationFrame& previousPast,
+                                const PresentationFrame& skipped,
+                                const char* reason);
   void RebuildSlotRegistryFromLegacyState();
+  void ValidateSlotRegistry() const;
+  void ValidateCompatibilityViews() const;
   void ValidateOwnershipState();
   void ReleaseRetiringFrame(const PresentationFrame& frame);
   void RetirePresentationFrame(const PresentationFrame& frame);
