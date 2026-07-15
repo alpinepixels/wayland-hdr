@@ -333,6 +333,7 @@ protected:
   void LogFrameTransition(const char* from,
                           const char* to,
                           const PresentationFrame& frame) const;
+  std::optional<int> FindFreeSlotIndex() const;
   void ObserveSlotTransition(const PresentationFrame& frame,
                              RenderSlotState expected,
                              RenderSlotState next,

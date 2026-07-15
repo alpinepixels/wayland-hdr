@@ -28,6 +28,7 @@
 #include "windowing/WinSystem.h"
 #include <typeinfo>
 
+#include <algorithm>
 #include <memory>
 #include <mutex>
 
@@ -1178,10 +1179,11 @@ bool CRenderManager::AddVideoPicture(const VideoPicture& picture, volatile std::
 {
   std::unique_lock lock(m_presentlock);
 
-  if (m_free.empty())
+  const std::optional<int> freeSlot = FindFreeSlotIndex();
+  if (!freeSlot.has_value())
     return false;
 
-  int index = m_free.front();
+  const int index = *freeSlot;
   uint64_t generation;
 
   {
@@ -1274,7 +1276,18 @@ bool CRenderManager::AddVideoPicture(const VideoPicture& picture, volatile std::
       presentmethod);
 
   m_queued.push_back(queuedFrame);
-  m_free.pop_front();
+
+  const auto freeIt = std::find(m_free.begin(), m_free.end(), index);
+  if (freeIt == m_free.end())
+  {
+    CLog::LogF(LOGERROR,
+               "SLOTREGISTRY compatibility view missing allocated FREE slot={}",
+               index);
+  }
+  else
+  {
+    m_free.erase(freeIt);
+  }
 
   ObserveSlotTransition(queuedFrame,
                         RenderSlotState::SUBMITTING,
@@ -1316,9 +1329,11 @@ void CRenderManager::AddOverlay(std::shared_ptr<CDVDOverlay> o, double pts)
   int idx;
   {
     std::unique_lock lock(m_presentlock);
-    if (m_free.empty())
+    const std::optional<int> freeSlot = FindFreeSlotIndex();
+    if (!freeSlot.has_value())
       return;
-    idx = m_free.front();
+
+    idx = *freeSlot;
   }
   std::unique_lock lock(m_datalock);
   m_overlays.AddOverlay(std::move(o), pts, idx);
@@ -1391,7 +1406,7 @@ CRenderManager::BufferWaitResult CRenderManager::WaitForBuffer(
   }
 
   XbmcThreads::EndTime<> endtime{timeout};
-  while (m_free.empty())
+  while (!FindFreeSlotIndex().has_value())
   {
     if (interrupt && interrupt())
       return BufferWaitResult::INTERRUPTED;
@@ -1410,12 +1425,20 @@ CRenderManager::BufferWaitResult CRenderManager::WaitForBuffer(
     }
 
     m_presentevent.wait(lock, endtime.GetTimeLeft(), [&]() {
-      return !m_free.empty() || bStop || (interrupt && interrupt());
+      return FindFreeSlotIndex().has_value() || bStop || (interrupt && interrupt());
     });
   }
 
   // make sure overlay buffer is released, this won't happen on AddOverlay
-  m_overlays.Release(m_free.front());
+  const std::optional<int> freeSlot = FindFreeSlotIndex();
+  if (!freeSlot.has_value())
+  {
+    CLog::LogF(LOGERROR,
+               "SLOTREGISTRY free slot disappeared after buffer wait");
+    return BufferWaitResult::TIMEOUT;
+  }
+
+  m_overlays.Release(*freeSlot);
 
   return BufferWaitResult::AVAILABLE;
 }
@@ -1763,6 +1786,17 @@ void CRenderManager::LogFrameTransition(
              m_free.size(),
              m_presentsource.handle.ToString(),
              m_presentsourcePast.handle.ToString());
+}
+
+std::optional<int> CRenderManager::FindFreeSlotIndex() const
+{
+  for (int index = 1; index < m_QueueSize; ++index)
+  {
+    if (m_slots[index].state == RenderSlotState::FREE)
+      return index;
+  }
+
+  return std::nullopt;
 }
 
 void CRenderManager::ObserveSlotTransition(const PresentationFrame& frame,
