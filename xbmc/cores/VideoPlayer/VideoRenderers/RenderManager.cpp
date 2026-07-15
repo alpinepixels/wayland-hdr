@@ -1743,64 +1743,138 @@ void CRenderManager::LogFrameTransition(
              m_presentsourcePast.handle.ToString());
 }
 
-void CRenderManager::ValidateOwnershipState() const
+void CRenderManager::RebuildSlotRegistryFromLegacyState()
 {
-  std::map<int, std::vector<std::string>> ownership;
+  for (auto& slot : m_slots)
+    slot = {};
 
-  for (const auto index : m_free)
+  for (int index = 1; index < m_QueueSize; ++index)
+    m_slots[index].state = RenderSlotState::FREE;
+
+  std::array<bool, NUM_BUFFERS> freeOwners{};
+
+  for (const int index : m_free)
   {
-    ownership[index].emplace_back("FREE");
-  }
-
-  for (const auto& frame : m_queued)
-  {
-    if (frame.handle.QueueIndexValid(m_QueueSize))
-    {
-      ownership[frame.handle.index].emplace_back(
-          StringUtils::Format("QUEUED {}", frame.handle.ToString()));
-    }
-  }
-
-  if (m_presentsource.handle.QueueIndexValid(m_QueueSize) &&
-      m_presentsource.handle.HasGeneration())
-  {
-    ownership[m_presentsource.handle.index].emplace_back(
-        StringUtils::Format("CURRENT {}", m_presentsource.handle.ToString()));
-  }
-
-  if (m_presentsourcePast.handle.QueueIndexValid(m_QueueSize) &&
-      m_presentsourcePast.handle.HasGeneration())
-  {
-    ownership[m_presentsourcePast.handle.index].emplace_back(
-        StringUtils::Format("PAST {}", m_presentsourcePast.handle.ToString()));
-  }
-
-  for (const auto& retiring : m_retiring)
-  {
-    if (retiring.frame.handle.QueueIndexValid(m_QueueSize))
-    {
-      ownership[retiring.frame.handle.index].emplace_back(
-          StringUtils::Format("RETIRING {}",
-                              retiring.frame.handle.ToString()));
-    }
-  }
-
-  for (const auto& [index, states] : ownership)
-  {
-    int frameOwners = 0;
-
-    for (const auto& state : states)
-    {
-      if (state != "FREE")
-        ++frameOwners;
-    }
-
-    if (frameOwners > 1)
+    if (index <= 0 || index >= m_QueueSize)
     {
       CLog::LogF(LOGERROR,
-                 "FRAMEOWNER violation slot={} owners={}",
+                 "SLOTREGISTRY invalid FREE slot={} queueSize={}",
                  index,
-                 StringUtils::Join(states, ", "));
+                 m_QueueSize);
+      continue;
+    }
+
+    if (freeOwners[index])
+    {
+      CLog::LogF(LOGERROR,
+                 "SLOTREGISTRY duplicate FREE ownership slot={}",
+                 index);
+    }
+
+    freeOwners[index] = true;
+  }
+
+  const auto assign = [this, &freeOwners](const PresentationFrame& frame,
+                                          RenderSlotState state,
+                                          const char* stateName)
+  {
+    const RenderFrameHandle& handle = frame.handle;
+
+    if (!handle.QueueIndexValid(m_QueueSize) || !handle.HasGeneration())
+      return;
+
+    RenderSlotRecord& slot = m_slots[handle.index];
+
+    if (freeOwners[handle.index])
+    {
+      CLog::LogF(LOGERROR,
+                 "SLOTREGISTRY conflicting ownership slot={} free=true active={} frame={}",
+                 handle.index,
+                 stateName,
+                 frame.ToString());
+    }
+
+    if (slot.presentation.has_value())
+    {
+      CLog::LogF(LOGERROR,
+                 "SLOTREGISTRY duplicate active ownership slot={} existingState={} incomingState={} existingFrame={} incomingFrame={}",
+                 handle.index,
+                 static_cast<int>(slot.state),
+                 stateName,
+                 slot.presentation->ToString(),
+                 frame.ToString());
+      return;
+    }
+
+    slot.state = state;
+    slot.presentation = frame;
+  };
+
+  for (const auto& frame : m_queued)
+    assign(frame, RenderSlotState::QUEUED, "QUEUED");
+
+  assign(m_presentsource, RenderSlotState::PRESENT_CURRENT, "PRESENT_CURRENT");
+  assign(m_presentsourcePast, RenderSlotState::PRESENT_PAST, "PRESENT_PAST");
+
+  for (const auto& retiring : m_retiring)
+    assign(retiring.frame, RenderSlotState::RETIRING, "RETIRING");
+}
+
+void CRenderManager::ValidateOwnershipState()
+{
+  RebuildSlotRegistryFromLegacyState();
+
+  for (int index = 0; index < NUM_BUFFERS; ++index)
+  {
+    const RenderSlotRecord& slot = m_slots[index];
+    const bool active =
+        slot.state == RenderSlotState::SUBMITTING ||
+        slot.state == RenderSlotState::QUEUED ||
+        slot.state == RenderSlotState::PRESENT_CURRENT ||
+        slot.state == RenderSlotState::PRESENT_PAST ||
+        slot.state == RenderSlotState::RETIRING;
+
+    if (active && !slot.presentation.has_value())
+    {
+      CLog::LogF(LOGERROR,
+                 "SLOTREGISTRY active slot missing presentation slot={} state={}",
+                 index,
+                 static_cast<int>(slot.state));
+    }
+
+    if (!active && slot.presentation.has_value())
+    {
+      CLog::LogF(LOGERROR,
+                 "SLOTREGISTRY inactive slot owns presentation slot={} state={} frame={}",
+                 index,
+                 static_cast<int>(slot.state),
+                 slot.presentation->ToString());
+    }
+
+    if (index == 0 && slot.state != RenderSlotState::UNAVAILABLE)
+    {
+      CLog::LogF(LOGERROR,
+                 "SLOTREGISTRY reserved slot zero has state={}",
+                 static_cast<int>(slot.state));
+    }
+
+    if (index >= m_QueueSize &&
+        slot.state != RenderSlotState::UNAVAILABLE)
+    {
+      CLog::LogF(LOGERROR,
+                 "SLOTREGISTRY out-of-pool slot={} queueSize={} state={}",
+                 index,
+                 m_QueueSize,
+                 static_cast<int>(slot.state));
+    }
+
+    if (slot.presentation.has_value() &&
+        slot.presentation->handle.index != index)
+    {
+      CLog::LogF(LOGERROR,
+                 "SLOTREGISTRY handle index mismatch slot={} frame={}",
+                 index,
+                 slot.presentation->ToString());
     }
   }
 }

@@ -333,7 +333,8 @@ protected:
   void LogFrameTransition(const char* from,
                           const char* to,
                           const PresentationFrame& frame) const;
-  void ValidateOwnershipState() const;
+  void RebuildSlotRegistryFromLegacyState();
+  void ValidateOwnershipState();
   void ReleaseRetiringFrame(const PresentationFrame& frame);
   void RetirePresentationFrame(const PresentationFrame& frame);
   void InvalidateBackendHandle(const RenderFrameHandle& handle);
