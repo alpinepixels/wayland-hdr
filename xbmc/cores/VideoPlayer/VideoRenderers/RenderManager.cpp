@@ -1865,6 +1865,106 @@ bool CRenderManager::TransitionSlot(const PresentationFrame& frame,
   return true;
 }
 
+bool CRenderManager::ReplaceCurrentWithQueued(
+    const PresentationFrame& current,
+    const PresentationFrame& queued,
+    const char* reason)
+{
+  const RenderFrameHandle& queuedHandle = queued.handle;
+
+  if (!queuedHandle.QueueIndexValid(m_QueueSize) ||
+      !queuedHandle.HasGeneration())
+  {
+    CLog::LogF(LOGERROR,
+               "SLOTREGISTRY replace rejected invalid queued frame={} reason={}",
+               queued.ToString(),
+               reason);
+    return false;
+  }
+
+  RenderSlotRecord& queuedSlot = m_slots[queuedHandle.index];
+
+  if (queuedSlot.state != RenderSlotState::QUEUED ||
+      !queuedSlot.presentation.has_value() ||
+      queuedSlot.presentation->handle != queuedHandle)
+  {
+    CLog::LogF(LOGERROR,
+               "SLOTREGISTRY replace queued mismatch frame={} state={} reason={}",
+               queued.ToString(),
+               static_cast<int>(queuedSlot.state),
+               reason);
+    return false;
+  }
+
+  const bool hasCurrent =
+      current.handle.QueueIndexValid(m_QueueSize) &&
+      current.handle.HasGeneration();
+
+  RenderSlotRecord* currentSlot = nullptr;
+
+  if (hasCurrent)
+  {
+    const RenderFrameHandle& currentHandle = current.handle;
+    currentSlot = &m_slots[currentHandle.index];
+
+    if (currentHandle == queuedHandle)
+    {
+      CLog::LogF(LOGERROR,
+                 "SLOTREGISTRY replace current and queued are identical frame={} reason={}",
+                 queued.ToString(),
+                 reason);
+      return false;
+    }
+
+    if (currentSlot->state != RenderSlotState::PRESENT_CURRENT ||
+        !currentSlot->presentation.has_value() ||
+        currentSlot->presentation->handle != currentHandle)
+    {
+      CLog::LogF(LOGERROR,
+                 "SLOTREGISTRY replace current mismatch frame={} state={} reason={}",
+                 current.ToString(),
+                 static_cast<int>(currentSlot->state),
+                 reason);
+      return false;
+    }
+  }
+
+  for (int index = 1; index < m_QueueSize; ++index)
+  {
+    const RenderSlotRecord& slot = m_slots[index];
+
+    if (slot.state != RenderSlotState::PRESENT_CURRENT)
+      continue;
+
+    if (!hasCurrent || index != current.handle.index)
+    {
+      CLog::LogF(LOGERROR,
+                 "SLOTREGISTRY replace found unexpected current slot={} incoming={} reason={}",
+                 index,
+                 queued.ToString(),
+                 reason);
+      return false;
+    }
+  }
+
+  if (currentSlot)
+  {
+    currentSlot->state = RenderSlotState::RETIRING;
+    currentSlot->presentation = current;
+  }
+
+  queuedSlot.state = RenderSlotState::PRESENT_CURRENT;
+  queuedSlot.presentation = queued;
+
+  CLog::LogF(LOGDEBUG,
+             "SLOTREGISTRY replace current={} queued={} reason={}",
+             current.handle.ToString(),
+             queued.handle.ToString(),
+             reason);
+
+  return true;
+}
+
 void CRenderManager::RebuildSlotRegistryFromLegacyState()
 {
   for (auto& slot : m_slots)
