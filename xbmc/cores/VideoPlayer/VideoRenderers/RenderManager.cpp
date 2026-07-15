@@ -1676,9 +1676,34 @@ CRenderManager::BufferWaitResult CRenderManager::WaitForBuffer(
     m_lateframes = 0;
     const PresentationFrame previousFrame = m_presentsource;
 
+    const bool hasCurrent =
+        previousFrame.handle.QueueIndexValid(m_QueueSize) &&
+        previousFrame.handle.HasGeneration();
+
+    const bool transitionAccepted =
+        hasCurrent
+            ? RetainCurrentAndPresentQueued(
+                  previousFrame,
+                  nextFrame,
+                  "retain current for near-due presentation")
+            : ReplaceCurrentWithQueued(
+                  previousFrame,
+                  nextFrame,
+                  "select first near-due presentation");
+
+    if (!transitionAccepted)
+    {
+      CLog::LogF(LOGERROR,
+                 "SLOTREGISTRY retained presentation replacement refused current={} queued={}",
+                 previousFrame.ToString(),
+                 nextFrame.ToString());
+      m_presentevent.notifyAll();
+      return;
+    }
+
     m_presentstep = PRESENT_FLIP;
     ++m_presentFlipCount;
-    m_presentsourcePast = previousFrame;
+    m_presentsourcePast = hasCurrent ? previousFrame : PresentationFrame{};
     m_presentsource = nextFrame;
     m_queued.pop_front();
 
