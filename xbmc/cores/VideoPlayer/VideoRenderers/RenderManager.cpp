@@ -2585,24 +2585,84 @@ void CRenderManager::ReleaseRetiringFrame(const PresentationFrame& frame)
   ValidateOwnershipState();
 }
 
-void CRenderManager::RetirePresentationFrame(const PresentationFrame& frame)
+bool CRenderManager::RetirePresentationFrame(
+    const PresentationFrame& frame)
 {
   const RenderFrameHandle& handle = frame.handle;
 
-  CLog::LogF(LOGERROR,
+  CLog::LogF(LOGDEBUG,
              "FRAMEOWNER RETIRE REQUEST index={} generation={}",
              handle.index,
              handle.generation);
 
   if (handle.IsReservedPresentation())
-    return;
+    return true;
 
-  if (!handle.QueueIndexValid(m_QueueSize) || !handle.HasGeneration())
+  if (!handle.QueueIndexValid(m_QueueSize) ||
+      !handle.HasGeneration())
   {
     CLog::LogF(LOGWARNING,
                "FRAMEOWNER ignoring invalid retirement frame={}",
                frame.ToString());
-    return;
+    return false;
+  }
+
+  RenderSlotRecord& slot = m_slots[handle.index];
+
+  if (!slot.presentation.has_value() ||
+      slot.presentation->handle != handle)
+  {
+    CLog::LogF(LOGERROR,
+               "SLOTREGISTRY retirement stale or unowned frame={} state={}",
+               frame.ToString(),
+               static_cast<int>(slot.state));
+    return false;
+  }
+
+  switch (slot.state)
+  {
+    case RenderSlotState::QUEUED:
+      if (!TransitionSlot(frame,
+                          RenderSlotState::QUEUED,
+                          RenderSlotState::RETIRING,
+                          "retire queued presentation"))
+      {
+        return false;
+      }
+      break;
+
+    case RenderSlotState::PRESENT_CURRENT:
+      if (!TransitionSlot(frame,
+                          RenderSlotState::PRESENT_CURRENT,
+                          RenderSlotState::RETIRING,
+                          "retire current presentation"))
+      {
+        return false;
+      }
+      break;
+
+    case RenderSlotState::PRESENT_PAST:
+      if (!TransitionSlot(frame,
+                          RenderSlotState::PRESENT_PAST,
+                          RenderSlotState::RETIRING,
+                          "retire past presentation"))
+      {
+        return false;
+      }
+      break;
+
+    case RenderSlotState::RETIRING:
+      // The atomic presentation helpers may have already authorised retirement.
+      break;
+
+    case RenderSlotState::UNAVAILABLE:
+    case RenderSlotState::FREE:
+    case RenderSlotState::SUBMITTING:
+      CLog::LogF(LOGERROR,
+                 "SLOTREGISTRY illegal retirement source frame={} state={}",
+                 frame.ToString(),
+                 static_cast<int>(slot.state));
+      return false;
   }
 
   for (const auto& retiring : m_retiring)
@@ -2612,12 +2672,14 @@ void CRenderManager::RetirePresentationFrame(const PresentationFrame& frame)
       CLog::LogF(LOGWARNING,
                  "FRAMEOWNER duplicate retirement ignored frame={}",
                  frame.ToString());
-      return;
+      return true;
     }
   }
 
   LogFrameTransition("ACTIVE", "RETIRING", frame);
   m_retiring.emplace_back(frame);
+
+  return true;
 }
 
 bool CRenderManager::IsPresentationHandleCurrent(

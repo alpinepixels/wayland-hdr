@@ -352,7 +352,7 @@ protected:
   void ValidateCompatibilityViews() const;
   void ValidateOwnershipState();
   void ReleaseRetiringFrame(const PresentationFrame& frame);
-  void RetirePresentationFrame(const PresentationFrame& frame);
+  bool RetirePresentationFrame(const PresentationFrame& frame);
   void InvalidateBackendHandle(const RenderFrameHandle& handle);
   void InvalidateAllBackendHandles();
   std::string GetRenderBufferState() const;
