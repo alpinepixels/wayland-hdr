@@ -334,10 +334,10 @@ protected:
                           const char* to,
                           const PresentationFrame& frame) const;
   std::optional<int> FindFreeSlotIndex() const;
-  void ObserveSlotTransition(const PresentationFrame& frame,
-                             RenderSlotState expected,
-                             RenderSlotState next,
-                             const char* reason);
+  bool TransitionSlot(const PresentationFrame& frame,
+                      RenderSlotState expected,
+                      RenderSlotState next,
+                      const char* reason);
   void RebuildSlotRegistryFromLegacyState();
   void ValidateOwnershipState();
   void ReleaseRetiringFrame(const PresentationFrame& frame);

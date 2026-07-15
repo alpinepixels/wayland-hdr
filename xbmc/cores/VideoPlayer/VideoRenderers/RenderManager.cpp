@@ -1202,7 +1202,7 @@ bool CRenderManager::AddVideoPicture(const VideoPicture& picture, volatile std::
         PRESENT_METHOD_SINGLE);
 
     m_backendHandles[index] = handle;
-    ObserveSlotTransition(submittingFrame,
+    TransitionSlot(submittingFrame,
                           RenderSlotState::FREE,
                           RenderSlotState::SUBMITTING,
                           "renderer submission");
@@ -1289,7 +1289,7 @@ bool CRenderManager::AddVideoPicture(const VideoPicture& picture, volatile std::
     m_free.erase(freeIt);
   }
 
-  ObserveSlotTransition(queuedFrame,
+  TransitionSlot(queuedFrame,
                         RenderSlotState::SUBMITTING,
                         RenderSlotState::QUEUED,
                         "renderer submission accepted");
@@ -1799,10 +1799,10 @@ std::optional<int> CRenderManager::FindFreeSlotIndex() const
   return std::nullopt;
 }
 
-void CRenderManager::ObserveSlotTransition(const PresentationFrame& frame,
-                                                   RenderSlotState expected,
-                                                   RenderSlotState next,
-                                                   const char* reason)
+bool CRenderManager::TransitionSlot(const PresentationFrame& frame,
+                                    RenderSlotState expected,
+                                    RenderSlotState next,
+                                    const char* reason)
 {
   const RenderFrameHandle& handle = frame.handle;
 
@@ -1812,7 +1812,7 @@ void CRenderManager::ObserveSlotTransition(const PresentationFrame& frame,
                "SLOTREGISTRY transition rejected invalid frame={} reason={}",
                frame.ToString(),
                reason);
-    return;
+    return false;
   }
 
   RenderSlotRecord& slot = m_slots[handle.index];
@@ -1827,7 +1827,7 @@ void CRenderManager::ObserveSlotTransition(const PresentationFrame& frame,
                static_cast<int>(slot.state),
                static_cast<int>(next),
                reason);
-    return;
+    return false;
   }
 
   if (slot.presentation.has_value() &&
@@ -1839,7 +1839,7 @@ void CRenderManager::ObserveSlotTransition(const PresentationFrame& frame,
                handle.ToString(),
                slot.presentation->handle.ToString(),
                reason);
-    return;
+    return false;
   }
 
   slot.state = next;
@@ -1861,6 +1861,8 @@ void CRenderManager::ObserveSlotTransition(const PresentationFrame& frame,
              static_cast<int>(expected),
              static_cast<int>(next),
              reason);
+
+  return true;
 }
 
 void CRenderManager::RebuildSlotRegistryFromLegacyState()
