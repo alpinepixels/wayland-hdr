@@ -448,13 +448,15 @@ void CRenderManager::FrameMove()
                      "FRAMEOWNER renderer rejected release, forcing logical reconciliation slot={}",
                      handle.ToString());
 
-          ReleaseRetiringFrame(retiringFrame);
+          const PresentationFrame releasedFrame = retiringFrame;
           it = m_retiring.erase(it);
+          ReleaseRetiringFrame(releasedFrame);
           continue;
         }
 
-        ReleaseRetiringFrame(retiringFrame);
+        const PresentationFrame releasedFrame = retiringFrame;
         it = m_retiring.erase(it);
+        ReleaseRetiringFrame(releasedFrame);
       }
       else
       {
