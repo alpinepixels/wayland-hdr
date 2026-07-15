@@ -2223,83 +2223,6 @@ bool CRenderManager::RetainSkippedQueuedFrame(
   return true;
 }
 
-void CRenderManager::RebuildSlotRegistryFromLegacyState()
-{
-  for (auto& slot : m_slots)
-    slot = {};
-
-  for (int index = 1; index < m_QueueSize; ++index)
-    m_slots[index].state = RenderSlotState::FREE;
-
-  std::array<bool, NUM_BUFFERS> freeOwners{};
-
-  for (const int index : m_free)
-  {
-    if (index <= 0 || index >= m_QueueSize)
-    {
-      CLog::LogF(LOGERROR,
-                 "SLOTREGISTRY invalid FREE slot={} queueSize={}",
-                 index,
-                 m_QueueSize);
-      continue;
-    }
-
-    if (freeOwners[index])
-    {
-      CLog::LogF(LOGERROR,
-                 "SLOTREGISTRY duplicate FREE ownership slot={}",
-                 index);
-    }
-
-    freeOwners[index] = true;
-  }
-
-  const auto assign = [this, &freeOwners](const PresentationFrame& frame,
-                                          RenderSlotState state,
-                                          const char* stateName)
-  {
-    const RenderFrameHandle& handle = frame.handle;
-
-    if (!handle.QueueIndexValid(m_QueueSize) || !handle.HasGeneration())
-      return;
-
-    RenderSlotRecord& slot = m_slots[handle.index];
-
-    if (freeOwners[handle.index])
-    {
-      CLog::LogF(LOGERROR,
-                 "SLOTREGISTRY conflicting ownership slot={} free=true active={} frame={}",
-                 handle.index,
-                 stateName,
-                 frame.ToString());
-    }
-
-    if (slot.presentation.has_value())
-    {
-      CLog::LogF(LOGERROR,
-                 "SLOTREGISTRY duplicate active ownership slot={} existingState={} incomingState={} existingFrame={} incomingFrame={}",
-                 handle.index,
-                 static_cast<int>(slot.state),
-                 stateName,
-                 slot.presentation->ToString(),
-                 frame.ToString());
-      return;
-    }
-
-    slot.state = state;
-    slot.presentation = frame;
-  };
-
-  for (const auto& frame : m_queued)
-    assign(frame, RenderSlotState::QUEUED, "QUEUED");
-
-  assign(m_presentsource, RenderSlotState::PRESENT_CURRENT, "PRESENT_CURRENT");
-  assign(m_presentsourcePast, RenderSlotState::PRESENT_PAST, "PRESENT_PAST");
-
-  for (const auto& retiring : m_retiring)
-    assign(retiring.frame, RenderSlotState::RETIRING, "RETIRING");
-}
-
 void CRenderManager::ValidateSlotRegistry() const
 {
   int currentCount = 0;
@@ -2566,23 +2489,50 @@ void CRenderManager::ValidateCompatibilityViews() const
   }
 }
 
-void CRenderManager::ValidateOwnershipState()
-{
-  RebuildSlotRegistryFromLegacyState();
-  ValidateSlotRegistry();
-}
-
-void CRenderManager::ReleaseRetiringFrame(const PresentationFrame& frame)
+bool CRenderManager::ReleaseRetiringFrame(
+    const PresentationFrame& frame)
 {
   const RenderFrameHandle& handle = frame.handle;
 
-  InvalidateBackendHandle(handle);
+  if (!handle.QueueIndexValid(m_QueueSize) ||
+      !handle.HasGeneration())
+  {
+    CLog::LogF(LOGERROR,
+               "SLOTREGISTRY terminal release rejected invalid frame={}",
+               frame.ToString());
+    return false;
+  }
 
+  const auto freeIt = std::find(m_free.begin(), m_free.end(), handle.index);
+  if (freeIt != m_free.end())
+  {
+    CLog::LogF(LOGERROR,
+               "SLOTVIEW duplicate FREE compatibility reference slot={}",
+               handle.index);
+    return false;
+  }
+
+  if (!TransitionSlot(frame,
+                      RenderSlotState::RETIRING,
+                      RenderSlotState::FREE,
+                      "backend retirement complete"))
+  {
+    CLog::LogF(LOGERROR,
+               "SLOTREGISTRY terminal release refused frame={}",
+               frame.ToString());
+    return false;
+  }
+
+  InvalidateBackendHandle(handle);
   m_overlays.Release(handle.index);
+
   LogFrameTransition("RETIRING", "FREE", frame);
   m_free.push_back(handle.index);
 
-  ValidateOwnershipState();
+  ValidateSlotRegistry();
+  ValidateCompatibilityViews();
+
+  return true;
 }
 
 bool CRenderManager::RetirePresentationFrame(

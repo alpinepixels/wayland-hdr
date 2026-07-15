@@ -347,11 +347,9 @@ protected:
   bool RetainSkippedQueuedFrame(const PresentationFrame& previousPast,
                                 const PresentationFrame& skipped,
                                 const char* reason);
-  void RebuildSlotRegistryFromLegacyState();
   void ValidateSlotRegistry() const;
   void ValidateCompatibilityViews() const;
-  void ValidateOwnershipState();
-  void ReleaseRetiringFrame(const PresentationFrame& frame);
+  bool ReleaseRetiringFrame(const PresentationFrame& frame);
   bool RetirePresentationFrame(const PresentationFrame& frame);
   void InvalidateBackendHandle(const RenderFrameHandle& handle);
   void InvalidateAllBackendHandles();
