@@ -341,6 +341,9 @@ protected:
   bool ReplaceCurrentWithQueued(const PresentationFrame& current,
                                 const PresentationFrame& queued,
                                 const char* reason);
+  bool RetainCurrentAndPresentQueued(const PresentationFrame& current,
+                                     const PresentationFrame& queued,
+                                     const char* reason);
   void RebuildSlotRegistryFromLegacyState();
   void ValidateOwnershipState();
   void ReleaseRetiringFrame(const PresentationFrame& frame);
