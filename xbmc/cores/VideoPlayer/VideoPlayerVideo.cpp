@@ -1263,6 +1263,8 @@ CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture(const VideoPict
     m_droppingStats.AddOutputDropGain(pPicture->pts, 1);
     return OUTPUT_DROPPED;
   }
+
+  return OUTPUT_NORMAL;
 }
 
 std::string CVideoPlayerVideo::GetPlayerInfo()
