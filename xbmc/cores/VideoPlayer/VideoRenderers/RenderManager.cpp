@@ -250,7 +250,7 @@ bool CRenderManager::Configure()
     m_retiring.clear();
     InvalidateAllBackendHandles();
     m_current = RenderFrameHandle::ReservedPresentation();
-    m_presentsourcePast = {};
+    m_past = {};
 
     for (auto& slot : m_slots)
       slot = {};
@@ -353,7 +353,7 @@ void CRenderManager::FrameMove()
                  m_retiring.size(),
                  CountSlots(RenderSlotState::FREE),
                  m_current.ToString(),
-                 m_presentsourcePast.handle.ToString(),
+                 m_past.ToString(),
                  m_presentstep);
     ++m_frameMoveCount;
 
@@ -390,7 +390,7 @@ void CRenderManager::FrameMove()
       CLog::LogF(LOGDEBUG,
                  "FRAMEOWNER FLIP_CONSUMED current={} past={} queued={} retiring={} free={}",
                  m_current.ToString(),
-                 m_presentsourcePast.handle.ToString(),
+                 m_past.ToString(),
                  m_queued.size(),
                  m_retiring.size(),
                  CountSlots(RenderSlotState::FREE));
@@ -400,10 +400,13 @@ void CRenderManager::FrameMove()
     }
 
     if (m_presentstep == PRESENT_IDLE &&
-        m_presentsourcePast.handle.index >= 0)
+        m_past.index >= 0)
     {
-      RetirePresentationFrame(m_presentsourcePast);
-      m_presentsourcePast = {};
+      const PresentationFrame past = GetPastPresentation();
+      if (past.handle.HasGeneration())
+        RetirePresentationFrame(past);
+
+      m_past = {};
     }
 
     // retire presentations once their backend resources are no longer needed
@@ -840,11 +843,19 @@ CRenderManager::GetCurrentPresentation() const
   return current.value_or(PresentationFrame::ReservedPresentation());
 }
 
+CRenderManager::PresentationFrame
+CRenderManager::GetPastPresentation() const
+{
+  const auto past =
+      GetSlotPresentation(m_past, RenderSlotState::PRESENT_PAST);
+  return past.value_or(PresentationFrame{});
+}
+
 CRenderManager::PresentationSnapshot
 CRenderManager::GetPresentationSnapshot() const
 {
   std::unique_lock lock(m_presentlock);
-  return {GetCurrentPresentation(), m_presentsourcePast.handle, m_presentstep};
+  return {GetCurrentPresentation(), m_past, m_presentstep};
 }
 
 bool CRenderManager::HasVisibleOverlay() const
@@ -1012,11 +1023,14 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
         {
           m_presentstep = PRESENT_IDLE;
 
-          if (m_presentsourcePast.handle.QueueIndexValid(m_QueueSize) &&
-              m_presentsourcePast.handle.HasGeneration())
+          if (m_past.QueueIndexValid(m_QueueSize) &&
+              m_past.HasGeneration())
           {
-            RetirePresentationFrame(m_presentsourcePast);
-            m_presentsourcePast = {};
+            const PresentationFrame past = GetPastPresentation();
+            if (past.handle.HasGeneration())
+              RetirePresentationFrame(past);
+
+            m_past = {};
           }
         }
       }
@@ -1653,10 +1667,13 @@ CRenderManager::BufferWaitResult CRenderManager::WaitForBuffer(
               renderPts >= nextFramePts, m_forceNext);
 
   bool combined = false;
-  if (m_presentsourcePast.handle.index >= 0)
+  if (m_past.index >= 0)
   {
-    RetirePresentationFrame(m_presentsourcePast);
-    m_presentsourcePast = {};
+    const PresentationFrame past = GetPastPresentation();
+    if (past.handle.HasGeneration())
+      RetirePresentationFrame(past);
+
+    m_past = {};
     combined = true;
   }
 
@@ -1757,7 +1774,7 @@ CRenderManager::BufferWaitResult CRenderManager::WaitForBuffer(
         }
 
         const PresentationFrame skippedFrame = *skippedPresentation;
-        const PresentationFrame previousPast = m_presentsourcePast;
+        const PresentationFrame previousPast = GetPastPresentation();
 
         if (!RetainSkippedQueuedFrame(previousPast,
                                       skippedFrame,
@@ -1779,7 +1796,7 @@ CRenderManager::BufferWaitResult CRenderManager::WaitForBuffer(
           m_QueueSkip++;
         }
 
-        m_presentsourcePast = skippedFrame;
+        m_past = skippedFrame.handle;
         m_queued.pop_front();
       }
 
@@ -1879,7 +1896,7 @@ CRenderManager::BufferWaitResult CRenderManager::WaitForBuffer(
 
     m_presentstep = PRESENT_FLIP;
     ++m_presentFlipCount;
-    m_presentsourcePast = hasCurrent ? previousFrame : PresentationFrame{};
+    m_past = hasCurrent ? previousFrame.handle : RenderFrameHandle{};
     m_current = nextFrame.handle;
     m_queued.pop_front();
 
@@ -1905,7 +1922,7 @@ CRenderManager::BufferWaitResult CRenderManager::WaitForBuffer(
              m_retiring.size(),
              CountSlots(RenderSlotState::FREE),
              m_current.ToString(),
-             m_presentsourcePast.handle.ToString());
+             m_past.ToString());
 }
 
 void CRenderManager::DiscardBuffer(RenderDiscardReason reason)
@@ -1938,12 +1955,17 @@ void CRenderManager::DiscardBuffer(RenderDiscardReason reason)
       m_current = RenderFrameHandle::ReservedPresentation();
     }
 
-    if (m_presentsourcePast.handle.QueueIndexValid(m_QueueSize) &&
-        m_presentsourcePast.handle.HasGeneration())
+    if (m_past.QueueIndexValid(m_QueueSize) &&
+        m_past.HasGeneration())
     {
-      RetirePresentationFrame(m_presentsourcePast);
-      LogFrameTransition("PAST", "RETIRING", m_presentsourcePast);
-      m_presentsourcePast = {};
+      const PresentationFrame past = GetPastPresentation();
+      if (past.handle.HasGeneration())
+      {
+        RetirePresentationFrame(past);
+        LogFrameTransition("PAST", "RETIRING", past);
+      }
+
+      m_past = {};
     }
   }
 
@@ -1962,7 +1984,7 @@ void CRenderManager::ResetPresentation()
              m_retiring.size(),
              CountSlots(RenderSlotState::FREE),
              m_current.ToString(),
-             m_presentsourcePast.handle.ToString());
+             m_past.ToString());
 
   while (!m_queued.empty())
   {
@@ -1985,14 +2007,16 @@ void CRenderManager::ResetPresentation()
       RetirePresentationFrame(*current);
   }
 
-  if (m_presentsourcePast.handle.QueueIndexValid(m_QueueSize) &&
-      m_presentsourcePast.handle.HasGeneration())
+  if (m_past.QueueIndexValid(m_QueueSize) &&
+      m_past.HasGeneration())
   {
-    RetirePresentationFrame(m_presentsourcePast);
+    const PresentationFrame past = GetPastPresentation();
+    if (past.handle.HasGeneration())
+      RetirePresentationFrame(past);
   }
 
   m_current = RenderFrameHandle::ReservedPresentation();
-  m_presentsourcePast = {};
+  m_past = {};
 
   m_presentstep = PRESENT_IDLE;
 
@@ -2016,7 +2040,7 @@ void CRenderManager::LogFrameTransition(
              m_retiring.size(),
              CountSlots(RenderSlotState::FREE),
              m_current.ToString(),
-             m_presentsourcePast.handle.ToString());
+             m_past.ToString());
 }
 
 std::optional<int> CRenderManager::FindFreeSlotIndex() const
@@ -2616,7 +2640,7 @@ void CRenderManager::ValidateCompatibilityViews() const
   validateRole(GetCurrentPresentation(),
                RenderSlotState::PRESENT_CURRENT,
                "CURRENT");
-  validateRole(m_presentsourcePast,
+  validateRole(GetPastPresentation(),
                RenderSlotState::PRESENT_PAST,
                "PAST");
 
@@ -2852,7 +2876,7 @@ void CRenderManager::ApplyRendererFlushResult(
   CLog::LogF(LOGDEBUG,
              "FLUSHRECONCILE begin current={} past={} retiring={}",
              GetCurrentPresentation().ToString(),
-             m_presentsourcePast.ToString(),
+             GetPastPresentation().ToString(),
              m_retiring.size());
 
   auto apply = [&](PresentationFrame& frame, const char* state, bool restoreReserved) {
@@ -2888,7 +2912,9 @@ void CRenderManager::ApplyRendererFlushResult(
   apply(current, "CURRENT", true);
   m_current = current.handle;
 
-  apply(m_presentsourcePast, "PAST", false);
+  PresentationFrame past = GetPastPresentation();
+  apply(past, "PAST", false);
+  m_past = past.handle;
 
   for (auto it = m_retiring.begin(); it != m_retiring.end();)
   {
@@ -2992,7 +3018,7 @@ std::string CRenderManager::GetRenderBufferState() const
       queued,
       retiring,
       GetCurrentPresentation().ToString(),
-      m_presentsourcePast.ToString(),
+      GetPastPresentation().ToString(),
       static_cast<int>(m_presentstep),
       m_bRenderGUI,
       static_cast<bool>(m_showVideo),

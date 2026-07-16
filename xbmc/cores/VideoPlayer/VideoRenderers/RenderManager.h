@@ -350,8 +350,9 @@ protected:
   bool m_forceNext = false;
   bool m_forceNextFrame = false;
   RenderFrameHandle m_current{RenderFrameHandle::ReservedPresentation()};
-  PresentationFrame m_presentsourcePast;
+  RenderFrameHandle m_past;
   PresentationFrame GetCurrentPresentation() const;
+  PresentationFrame GetPastPresentation() const;
   PresentationSnapshot GetPresentationSnapshot() const;
   bool IsPresentationHandleCurrent(const PresentationFrame& frame) const;
   bool IsFlushSlotPreserved(const RendererFlushResult& result,
