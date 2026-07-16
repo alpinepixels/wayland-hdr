@@ -140,10 +140,7 @@ public:
    *  Must be called after CRenderManager::FrameMove has run this frame
    *  (which calls PrepareOverlays). Reads cached state; cheap.
    */
-  bool HasVisibleOverlay() const
-  {
-    return m_overlays.HasVisibleOverlay(m_presentsource.handle.index);
-  }
+  bool HasVisibleOverlay() const;
 
   /**
    * If player uses buffering it has to wait for a buffer before it calls
@@ -182,9 +179,20 @@ public:
 
 protected:
 
-  void PresentSingle(bool clear, DWORD flags, DWORD alpha);
-  void PresentFields(bool clear, DWORD flags, DWORD alpha);
-  void PresentBlend(bool clear, DWORD flags, DWORD alpha);
+  struct PresentationSnapshot;
+
+  void PresentSingle(const PresentationSnapshot& snapshot,
+                     bool clear,
+                     DWORD flags,
+                     DWORD alpha);
+  void PresentFields(const PresentationSnapshot& snapshot,
+                     bool clear,
+                     DWORD flags,
+                     DWORD alpha);
+  void PresentBlend(const PresentationSnapshot& snapshot,
+                    bool clear,
+                    DWORD flags,
+                    DWORD alpha);
 
   void PrepareNextRender();
   bool IsPresenting();
@@ -204,7 +212,7 @@ protected:
   OVERLAY::CRenderer m_overlays;
   CDebugRenderer m_debugRenderer;
   mutable CCriticalSection m_statelock;
-  CCriticalSection m_presentlock;
+  mutable CCriticalSection m_presentlock;
   CCriticalSection m_datalock;
   bool m_bTriggerUpdateResolution = false;
   bool m_bRenderGUI = true;
@@ -283,6 +291,13 @@ protected:
     std::string ToString() const;
   };
 
+  struct PresentationSnapshot
+  {
+    PresentationFrame current{PresentationFrame::ReservedPresentation()};
+    RenderFrameHandle past;
+    EPRESENTSTEP step{PRESENT_IDLE};
+  };
+
   enum class RenderSlotState
   {
     UNAVAILABLE,
@@ -336,6 +351,7 @@ protected:
   bool m_forceNextFrame = false;
   PresentationFrame m_presentsource{PresentationFrame::ReservedPresentation()};
   PresentationFrame m_presentsourcePast;
+  PresentationSnapshot GetPresentationSnapshot() const;
   bool IsPresentationHandleCurrent(const PresentationFrame& frame) const;
   bool IsFlushSlotPreserved(const RendererFlushResult& result,
                             const RenderFrameHandle& handle) const;

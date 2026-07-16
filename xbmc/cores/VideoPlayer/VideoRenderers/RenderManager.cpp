@@ -470,8 +470,9 @@ void CRenderManager::FrameMove()
   // Run libass for the current PTS and cache the output for ConvertLibass
   // to use during the render pass. PrepareOverlays MarkDirty's on libass
   // changes and on PGS/DVB/SPU arrival/disappearance.
-  if (m_presentsource.handle.QueueIndexValid(m_QueueSize))
-    m_overlays.PrepareOverlays(m_presentsource.handle.index);
+  const PresentationSnapshot snapshot = GetPresentationSnapshot();
+  if (snapshot.current.handle.QueueIndexValid(m_QueueSize))
+    m_overlays.PrepareOverlays(snapshot.current.handle.index);
 
   ManageCaptures();
 }
@@ -831,11 +832,28 @@ void CRenderManager::ManageCaptures()
     m_hasCaptures = false;
 }
 
+CRenderManager::PresentationSnapshot
+CRenderManager::GetPresentationSnapshot() const
+{
+  std::unique_lock lock(m_presentlock);
+  return {m_presentsource, m_presentsourcePast.handle, m_presentstep};
+}
+
+bool CRenderManager::HasVisibleOverlay() const
+{
+  const PresentationSnapshot snapshot = GetPresentationSnapshot();
+
+  return snapshot.current.handle.QueueIndexValid(m_QueueSize) &&
+         m_overlays.HasVisibleOverlay(snapshot.current.handle.index);
+}
+
 void CRenderManager::RenderCapture(CRenderCapture* capture)
 {
+  const PresentationSnapshot snapshot = GetPresentationSnapshot();
+
   if (!m_pRenderer ||
-      !m_presentsource.handle.QueueIndexValid(m_QueueSize) ||
-      !m_pRenderer->RenderCapture(m_presentsource.handle.index, capture))
+      !snapshot.current.handle.QueueIndexValid(m_QueueSize) ||
+      !m_pRenderer->RenderCapture(snapshot.current.handle.index, capture))
   {
     capture->SetState(CAPTURESTATE_FAILED);
   }
@@ -887,15 +905,14 @@ RESOLUTION CRenderManager::GetResolution()
 
 void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
 {
+  const PresentationSnapshot snapshot = GetPresentationSnapshot();
+
   CLog::LogF(LOGDEBUG,
-             "FRAMEOWNER RENDER_ENTER step={} gui={} current={} past={} queued={} retiring={} free={}",
-             static_cast<int>(m_presentstep),
+             "FRAMEOWNER RENDER_ENTER step={} gui={} current={} past={}",
+             static_cast<int>(snapshot.step),
              gui,
-             m_presentsource.handle.ToString(),
-             m_presentsourcePast.handle.ToString(),
-             m_queued.size(),
-             m_retiring.size(),
-             CountSlots(RenderSlotState::FREE));
+             snapshot.current.handle.ToString(),
+             snapshot.past.ToString());
 
   CSingleExit exitLock(CServiceBroker::GetWinSystem()->GetGfxContext());
 
@@ -908,16 +925,15 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
   if (!gui && m_pRenderer->IsGuiLayer())
     return;
 
-  if (!gui || m_pRenderer->IsGuiLayer())
+  if ((!gui || m_pRenderer->IsGuiLayer()) &&
+      snapshot.current.handle.QueueIndexValid(m_QueueSize))
   {
-    const PresentationFrame& frame = m_presentsource;
-
-    if (frame.presentMethod == PRESENT_METHOD_BOB)
-      PresentFields(clear, flags, alpha);
-    else if (frame.presentMethod == PRESENT_METHOD_BLEND)
-      PresentBlend(clear, flags, alpha);
+    if (snapshot.current.presentMethod == PRESENT_METHOD_BOB)
+      PresentFields(snapshot, clear, flags, alpha);
+    else if (snapshot.current.presentMethod == PRESENT_METHOD_BLEND)
+      PresentBlend(snapshot, clear, flags, alpha);
     else
-      PresentSingle(clear, flags, alpha);
+      PresentSingle(snapshot, clear, flags, alpha);
   }
 
   if (gui)
@@ -928,16 +944,17 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
     CRect src, dst, view;
     m_pRenderer->GetVideoRect(src, dst, view);
     m_overlays.SetVideoRect(src, dst, view);
-    if (m_presentsource.handle.QueueIndexValid(m_QueueSize))
-      m_overlays.Render(m_presentsource.handle.index);
+    if (snapshot.current.handle.QueueIndexValid(m_QueueSize))
+      m_overlays.Render(snapshot.current.handle.index);
 
     if (m_renderDebug)
     {
       if (m_renderDebugVideo)
       {
-        if (m_presentsource.handle.QueueIndexValid(m_QueueSize))
+        if (snapshot.current.handle.QueueIndexValid(m_QueueSize))
         {
-          DEBUG_INFO_VIDEO video = m_pRenderer->GetDebugInfo(m_presentsource.handle.index);
+          DEBUG_INFO_VIDEO video =
+              m_pRenderer->GetDebugInfo(snapshot.current.handle.index);
           DEBUG_INFO_RENDER render = CServiceBroker::GetWinSystem()->GetDebugInfo();
 
           m_debugRenderer.SetInfo(video, render);
@@ -970,51 +987,56 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
     }
   }
 
-  const PresentationFrame& frame = m_presentsource;
-
   {
     std::unique_lock lock(m_presentlock);
 
     ++m_renderCount;
 
-    if (m_presentstep == PRESENT_FRAME)
+    if (m_presentsource.handle == snapshot.current.handle)
     {
-      if (frame.presentMethod == PRESENT_METHOD_BOB)
+      if (m_presentstep == PRESENT_FRAME)
       {
-        m_presentstep = PRESENT_FRAME2;
-      }
-      else
-      {
-        m_presentstep = PRESENT_IDLE;
-
-        if (m_presentsourcePast.handle.QueueIndexValid(m_QueueSize) &&
-            m_presentsourcePast.handle.HasGeneration())
+        if (snapshot.current.presentMethod == PRESENT_METHOD_BOB)
         {
-          RetirePresentationFrame(m_presentsourcePast);
-          m_presentsourcePast = {};
+          m_presentstep = PRESENT_FRAME2;
+        }
+        else
+        {
+          m_presentstep = PRESENT_IDLE;
+
+          if (m_presentsourcePast.handle.QueueIndexValid(m_QueueSize) &&
+              m_presentsourcePast.handle.HasGeneration())
+          {
+            RetirePresentationFrame(m_presentsourcePast);
+            m_presentsourcePast = {};
+          }
         }
       }
-    }
-    else if (m_presentstep == PRESENT_FRAME2)
-    {
-      m_presentstep = PRESENT_IDLE;
-    }
+      else if (m_presentstep == PRESENT_FRAME2)
+      {
+        m_presentstep = PRESENT_IDLE;
+      }
 
-    if (m_presentstep == PRESENT_IDLE && !m_queued.empty())
+      if (m_presentstep == PRESENT_IDLE && !m_queued.empty())
+        m_presentstep = PRESENT_READY;
+    }
+    else
     {
-      m_presentstep = PRESENT_READY;
+      CLog::LogF(LOGDEBUG,
+                 "FRAMEOWNER render snapshot superseded rendered={} current={}",
+                 snapshot.current.handle.ToString(),
+                 m_presentsource.handle.ToString());
     }
 
     m_presentevent.notifyAll();
   }
+
+  const PresentationSnapshot exitSnapshot = GetPresentationSnapshot();
   CLog::LogF(LOGDEBUG,
-             "FRAMEOWNER RENDER_EXIT step={} current={} past={} queued={} retiring={} free={}",
-             static_cast<int>(m_presentstep),
-             m_presentsource.handle.ToString(),
-             m_presentsourcePast.handle.ToString(),
-             m_queued.size(),
-             m_retiring.size(),
-             CountSlots(RenderSlotState::FREE));
+             "FRAMEOWNER RENDER_EXIT step={} current={} past={}",
+             static_cast<int>(exitSnapshot.step),
+             exitSnapshot.current.handle.ToString(),
+             exitSnapshot.past.ToString());
 }
 
 bool CRenderManager::IsGuiLayer()
@@ -1025,9 +1047,11 @@ bool CRenderManager::IsGuiLayer()
     if (!m_pRenderer)
       return false;
 
+    const PresentationSnapshot snapshot = GetPresentationSnapshot();
+
     if ((m_pRenderer->IsGuiLayer() && IsPresenting()) || m_renderedDebugOverlay ||
-        (m_presentsource.handle.QueueIndexValid(m_QueueSize) &&
-         m_overlays.HasVisibleOverlay(m_presentsource.handle.index)))
+        (snapshot.current.handle.QueueIndexValid(m_QueueSize) &&
+         m_overlays.HasVisibleOverlay(snapshot.current.handle.index)))
       return true;
 
     if (m_renderDebug && m_debugTimer.IsTimePast())
@@ -1037,63 +1061,65 @@ bool CRenderManager::IsGuiLayer()
 }
 
 /* simple present method */
-void CRenderManager::PresentSingle(bool clear, DWORD flags, DWORD alpha)
+void CRenderManager::PresentSingle(const PresentationSnapshot& snapshot,
+                                       bool clear,
+                                       DWORD flags,
+                                       DWORD alpha)
 {
-  const PresentationFrame& frame = m_presentsource;
-
-  if (frame.presentField == FS_BOT)
-    m_pRenderer->RenderUpdate(m_presentsource.handle, m_presentsourcePast.handle, clear,
+  if (snapshot.current.presentField == FS_BOT)
+    m_pRenderer->RenderUpdate(snapshot.current.handle, snapshot.past, clear,
                               flags | RENDER_FLAG_BOT, alpha);
-  else if (frame.presentField == FS_TOP)
-    m_pRenderer->RenderUpdate(m_presentsource.handle, m_presentsourcePast.handle, clear,
+  else if (snapshot.current.presentField == FS_TOP)
+    m_pRenderer->RenderUpdate(snapshot.current.handle, snapshot.past, clear,
                               flags | RENDER_FLAG_TOP, alpha);
   else
-    m_pRenderer->RenderUpdate(m_presentsource.handle, m_presentsourcePast.handle, clear, flags,
-                              alpha);
+    m_pRenderer->RenderUpdate(snapshot.current.handle, snapshot.past, clear, flags, alpha);
 }
 
 /* new simpler method of handling interlaced material, *
  * we just render the two fields right after each other */
-void CRenderManager::PresentFields(bool clear, DWORD flags, DWORD alpha)
+void CRenderManager::PresentFields(const PresentationSnapshot& snapshot,
+                                       bool clear,
+                                       DWORD flags,
+                                       DWORD alpha)
 {
-  const PresentationFrame& frame = m_presentsource;
-
-  if(m_presentstep == PRESENT_FRAME)
+  if (snapshot.step == PRESENT_FRAME)
   {
-    if (frame.presentField == FS_BOT)
-      m_pRenderer->RenderUpdate(m_presentsource.handle, m_presentsourcePast.handle, clear,
+    if (snapshot.current.presentField == FS_BOT)
+      m_pRenderer->RenderUpdate(snapshot.current.handle, snapshot.past, clear,
                                 flags | RENDER_FLAG_BOT | RENDER_FLAG_FIELD0, alpha);
     else
-      m_pRenderer->RenderUpdate(m_presentsource.handle, m_presentsourcePast.handle, clear,
+      m_pRenderer->RenderUpdate(snapshot.current.handle, snapshot.past, clear,
                                 flags | RENDER_FLAG_TOP | RENDER_FLAG_FIELD0, alpha);
   }
   else
   {
-    if (frame.presentField == FS_TOP)
-      m_pRenderer->RenderUpdate(m_presentsource.handle, m_presentsourcePast.handle, clear,
+    if (snapshot.current.presentField == FS_TOP)
+      m_pRenderer->RenderUpdate(snapshot.current.handle, snapshot.past, clear,
                                 flags | RENDER_FLAG_BOT | RENDER_FLAG_FIELD1, alpha);
     else
-      m_pRenderer->RenderUpdate(m_presentsource.handle, m_presentsourcePast.handle, clear,
+      m_pRenderer->RenderUpdate(snapshot.current.handle, snapshot.past, clear,
                                 flags | RENDER_FLAG_TOP | RENDER_FLAG_FIELD1, alpha);
   }
 }
 
-void CRenderManager::PresentBlend(bool clear, DWORD flags, DWORD alpha)
+void CRenderManager::PresentBlend(const PresentationSnapshot& snapshot,
+                                      bool clear,
+                                      DWORD flags,
+                                      DWORD alpha)
 {
-  const PresentationFrame& frame = m_presentsource;
-
-  if (frame.presentField == FS_BOT)
+  if (snapshot.current.presentField == FS_BOT)
   {
-    m_pRenderer->RenderUpdate(m_presentsource.handle, m_presentsourcePast.handle, clear,
+    m_pRenderer->RenderUpdate(snapshot.current.handle, snapshot.past, clear,
                               flags | RENDER_FLAG_BOT | RENDER_FLAG_NOOSD, alpha);
-    m_pRenderer->RenderUpdate(m_presentsource.handle, m_presentsourcePast.handle, false,
+    m_pRenderer->RenderUpdate(snapshot.current.handle, snapshot.past, false,
                               flags | RENDER_FLAG_TOP, alpha / 2);
   }
   else
   {
-    m_pRenderer->RenderUpdate(m_presentsource.handle, m_presentsourcePast.handle, clear,
+    m_pRenderer->RenderUpdate(snapshot.current.handle, snapshot.past, clear,
                               flags | RENDER_FLAG_TOP | RENDER_FLAG_NOOSD, alpha);
-    m_pRenderer->RenderUpdate(m_presentsource.handle, m_presentsourcePast.handle, false,
+    m_pRenderer->RenderUpdate(snapshot.current.handle, snapshot.past, false,
                               flags | RENDER_FLAG_BOT, alpha / 2);
   }
 }
