@@ -592,7 +592,11 @@ bool CRenderManager::Flush(bool wait, bool saveBuffers)
 
         while (!m_queued.empty())
         {
-          RetirePresentationFrame(m_queued.front());
+          const auto frame = GetSlotPresentation(
+              m_queued.front(), RenderSlotState::QUEUED);
+          if (frame.has_value())
+            RetirePresentationFrame(*frame);
+
           m_queued.pop_front();
         }
 
@@ -1287,7 +1291,7 @@ bool CRenderManager::AddVideoPicture(
       displayField,
       presentmethod);
 
-  m_queued.push_back(queuedFrame);
+  m_queued.push_back(queuedFrame.handle);
 
   TransitionSlot(queuedFrame,
                         RenderSlotState::SUBMITTING,
@@ -1453,7 +1457,9 @@ CRenderManager::BufferWaitResult CRenderManager::WaitForBuffer(
     double clock = m_dvdClock.GetClock();
     if (!m_queued.empty())
     {
-      presenttime = m_queued.front().pts;
+      const auto frame = GetSlotPresentation(
+          m_queued.front(), RenderSlotState::QUEUED);
+      presenttime = frame.has_value() ? frame->pts : clock + 0.02;
     }
     else
     {
@@ -1549,7 +1555,22 @@ CRenderManager::BufferWaitResult CRenderManager::WaitForBuffer(
 
   double renderPts = frameOnScreen + m_displayLatency;
 
-  const PresentationFrame nextFrame = m_queued.front();
+  const RenderFrameHandle nextHandle = m_queued.front();
+  const auto nextPresentation =
+      GetSlotPresentation(nextHandle, RenderSlotState::QUEUED);
+  if (!nextPresentation.has_value())
+  {
+    CLog::LogF(LOGERROR,
+               "stale queued presentation reference removed: {}",
+               nextHandle.ToString());
+
+    m_queued.pop_front();
+    m_presentstep = m_queued.empty() ? PRESENT_IDLE : PRESENT_READY;
+    m_presentevent.notifyAll();
+    return;
+  }
+
+  const PresentationFrame nextFrame = *nextPresentation;
   if (!IsPresentationHandleCurrent(nextFrame))
   {
     CLog::LogF(LOGERROR,
@@ -1634,33 +1655,74 @@ CRenderManager::BufferWaitResult CRenderManager::WaitForBuffer(
       // we are really late. The likelihood that we recover decreases the greater m_lateframes
       // get. Skipping a frame is easier than having decoder dropping one (lateframes > 10)
       double x = (m_lateframes <= 6) ? 0.98 : 0;
-      if (!IsPresentationHandleCurrent(*iter))
+      const auto iterPresentation =
+          GetSlotPresentation(*iter, RenderSlotState::QUEUED);
+      if (!iterPresentation.has_value())
       {
         CLog::LogF(LOGERROR,
-                   "queued presentation frame is no longer current: {}",
+                   "stale queued presentation reference removed: {}",
                    iter->ToString());
 
-        RetirePresentationFrame(*iter);
         m_queued.erase(iter);
         m_presentstep = PRESENT_READY;
         m_presentevent.notifyAll();
         return;
       }
 
-      if (renderPts < iter->pts + x * frametime)
+      const PresentationFrame iterFrame = *iterPresentation;
+      if (!IsPresentationHandleCurrent(iterFrame))
+      {
+        CLog::LogF(LOGERROR,
+                   "queued presentation frame is no longer current: {}",
+                   iterFrame.ToString());
+
+        RetirePresentationFrame(iterFrame);
+        m_queued.erase(iter);
+        m_presentstep = PRESENT_READY;
+        m_presentevent.notifyAll();
+        return;
+      }
+
+      if (renderPts < iterFrame.pts + x * frametime)
         break;
 
       selected = iter;
       ++iter;
     }
 
-      const PresentationFrame selectedFrame = *selected;
-      const RenderFrameHandle selectedHandle = selectedFrame.handle;
+      const RenderFrameHandle selectedHandle = *selected;
+      const auto selectedPresentation =
+          GetSlotPresentation(selectedHandle, RenderSlotState::QUEUED);
+      if (!selectedPresentation.has_value())
+      {
+        CLog::LogF(LOGERROR,
+                   "selected queued presentation reference became stale: {}",
+                   selectedHandle.ToString());
+
+        m_queued.erase(selected);
+        m_presentstep = m_queued.empty() ? PRESENT_IDLE : PRESENT_READY;
+        m_presentevent.notifyAll();
+        return;
+      }
+
+      const PresentationFrame selectedFrame = *selectedPresentation;
 
       // skip late frames
-      while (m_queued.front().handle != selectedHandle)
+      while (m_queued.front() != selectedHandle)
       {
-        const PresentationFrame skippedFrame = m_queued.front();
+        const RenderFrameHandle skippedHandle = m_queued.front();
+        const auto skippedPresentation =
+            GetSlotPresentation(skippedHandle, RenderSlotState::QUEUED);
+        if (!skippedPresentation.has_value())
+        {
+          CLog::LogF(LOGERROR,
+                     "stale skipped presentation reference removed: {}",
+                     skippedHandle.ToString());
+          m_queued.pop_front();
+          continue;
+        }
+
+        const PresentationFrame skippedFrame = *skippedPresentation;
         const PresentationFrame previousPast = m_presentsourcePast;
 
         if (!RetainSkippedQueuedFrame(previousPast,
@@ -1818,7 +1880,11 @@ void CRenderManager::DiscardBuffer(RenderDiscardReason reason)
 
   while(!m_queued.empty())
   {
-    RetirePresentationFrame(m_queued.front());
+    const auto frame = GetSlotPresentation(
+        m_queued.front(), RenderSlotState::QUEUED);
+    if (frame.has_value())
+      RetirePresentationFrame(*frame);
+
     m_queued.pop_front();
   }
 
@@ -1860,7 +1926,11 @@ void CRenderManager::ResetPresentation()
 
   while (!m_queued.empty())
   {
-    RetirePresentationFrame(m_queued.front());
+    const auto frame = GetSlotPresentation(
+        m_queued.front(), RenderSlotState::QUEUED);
+    if (frame.has_value())
+      RetirePresentationFrame(*frame);
+
     m_queued.pop_front();
   }
 
@@ -1915,6 +1985,29 @@ std::optional<int> CRenderManager::FindFreeSlotIndex() const
   }
 
   return std::nullopt;
+}
+
+std::optional<CRenderManager::PresentationFrame>
+CRenderManager::GetSlotPresentation(
+    const RenderFrameHandle& handle,
+    RenderSlotState expected) const
+{
+  if (!handle.QueueIndexValid(m_QueueSize) ||
+      !handle.HasGeneration())
+  {
+    return std::nullopt;
+  }
+
+  const RenderSlotRecord& slot = m_slots[handle.index];
+
+  if (slot.state != expected ||
+      !slot.presentation.has_value() ||
+      slot.presentation->handle != handle)
+  {
+    return std::nullopt;
+  }
+
+  return slot.presentation;
 }
 
 int CRenderManager::CountSlots(RenderSlotState state) const
@@ -2397,16 +2490,14 @@ void CRenderManager::ValidateCompatibilityViews() const
   std::array<int, NUM_BUFFERS> queuedReferences{};
   std::array<int, NUM_BUFFERS> retiringReferences{};
 
-  for (const PresentationFrame& frame : m_queued)
+  for (const RenderFrameHandle& handle : m_queued)
   {
-    const RenderFrameHandle& handle = frame.handle;
-
     if (!handle.QueueIndexValid(m_QueueSize) ||
         !handle.HasGeneration())
     {
       CLog::LogF(LOGERROR,
-                 "SLOTVIEW invalid QUEUED reference frame={}",
-                 frame.ToString());
+                 "SLOTVIEW invalid QUEUED reference handle={}",
+                 handle.ToString());
       continue;
     }
 
@@ -2419,8 +2510,8 @@ void CRenderManager::ValidateCompatibilityViews() const
         slot.presentation->handle != handle)
     {
       CLog::LogF(LOGERROR,
-                 "SLOTVIEW QUEUED mismatch frame={} registryState={}",
-                 frame.ToString(),
+                 "SLOTVIEW QUEUED mismatch handle={} registryState={}",
+                 handle.ToString(),
                  static_cast<int>(slot.state));
     }
   }
