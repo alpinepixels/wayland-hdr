@@ -248,7 +248,6 @@ bool CRenderManager::Configure()
 
     m_queued.clear();
     m_retiring.clear();
-    m_free.clear();
     InvalidateAllBackendHandles();
     m_presentsource = PresentationFrame::ReservedPresentation();
     m_presentsourcePast = {};
@@ -257,10 +256,7 @@ bool CRenderManager::Configure()
       slot = {};
 
     for (int i = 1; i < m_QueueSize; ++i)
-    {
       m_slots[i].state = RenderSlotState::FREE;
-      m_free.push_back(i);
-    }
 
     m_bRenderGUI = true;
     m_bTriggerUpdateResolution = true;
@@ -355,7 +351,7 @@ void CRenderManager::FrameMove()
                  "FRAMEOWNER state queued={} retiring={} free={} current={} past={} step={}",
                  m_queued.size(),
                  m_retiring.size(),
-                 m_free.size(),
+                 CountSlots(RenderSlotState::FREE),
                  m_presentsource.handle.ToString(),
                  m_presentsourcePast.handle.ToString(),
                  m_presentstep);
@@ -374,7 +370,7 @@ void CRenderManager::FrameMove()
                  "FRAMEOWNER framemove queued={} retiring={} free={} presentstep={}",
                  m_queued.size(),
                  m_retiring.size(),
-                 m_free.size(),
+                 CountSlots(RenderSlotState::FREE),
                  static_cast<int>(m_presentstep));
 
     if (m_presentstep == PRESENT_READY)
@@ -384,7 +380,7 @@ void CRenderManager::FrameMove()
                  m_presentsource.handle.ToString(),
                  m_queued.size(),
                  m_retiring.size(),
-                 m_free.size());
+                 CountSlots(RenderSlotState::FREE));
 
       PrepareNextRender();
     }
@@ -397,7 +393,7 @@ void CRenderManager::FrameMove()
                  m_presentsourcePast.handle.ToString(),
                  m_queued.size(),
                  m_retiring.size(),
-                 m_free.size());
+                 CountSlots(RenderSlotState::FREE));
 
       m_presentstep = PRESENT_FRAME;
       m_presentevent.notifyAll();
@@ -465,7 +461,7 @@ void CRenderManager::FrameMove()
       }
     }
 
-    m_playerPort->UpdateRenderBuffers(m_queued.size(), m_retiring.size(), m_free.size());
+    m_playerPort->UpdateRenderBuffers(m_queued.size(), m_retiring.size(), CountSlots(RenderSlotState::FREE));
     m_bRenderGUI = true;
   }
 
@@ -895,7 +891,7 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
              m_presentsourcePast.handle.ToString(),
              m_queued.size(),
              m_retiring.size(),
-             m_free.size());
+             CountSlots(RenderSlotState::FREE));
 
   CSingleExit exitLock(CServiceBroker::GetWinSystem()->GetGfxContext());
 
@@ -1014,7 +1010,7 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
              m_presentsourcePast.handle.ToString(),
              m_queued.size(),
              m_retiring.size(),
-             m_free.size());
+             CountSlots(RenderSlotState::FREE));
 }
 
 bool CRenderManager::IsGuiLayer()
@@ -1293,24 +1289,12 @@ bool CRenderManager::AddVideoPicture(
 
   m_queued.push_back(queuedFrame);
 
-  const auto freeIt = std::find(m_free.begin(), m_free.end(), index);
-  if (freeIt == m_free.end())
-  {
-    CLog::LogF(LOGERROR,
-               "SLOTREGISTRY compatibility view missing allocated FREE slot={}",
-               index);
-  }
-  else
-  {
-    m_free.erase(freeIt);
-  }
-
   TransitionSlot(queuedFrame,
                         RenderSlotState::SUBMITTING,
                         RenderSlotState::QUEUED,
                         "renderer submission accepted");
 
-  m_playerPort->UpdateRenderBuffers(m_queued.size(), m_retiring.size(), m_free.size());
+  m_playerPort->UpdateRenderBuffers(m_queued.size(), m_retiring.size(), CountSlots(RenderSlotState::FREE));
 
   // signal to any waiters to check state
   if (m_presentstep == PRESENT_IDLE)
@@ -1531,7 +1515,7 @@ CRenderManager::BufferWaitResult CRenderManager::WaitForBuffer(
              m_queued.size(),
              m_presentstep,
              m_presentsource.handle.ToString(),
-             m_free.size(),
+             CountSlots(RenderSlotState::FREE),
              m_retiring.size());
 
     CLog::LogF(LOGDEBUG,
@@ -1717,7 +1701,7 @@ CRenderManager::BufferWaitResult CRenderManager::WaitForBuffer(
                  m_presentsource.handle.ToString(),
                  m_queued.size(),
                  m_retiring.size(),
-                 m_free.size());
+                 CountSlots(RenderSlotState::FREE));
 
      if (!ReplaceCurrentWithQueued(previousFrame,
                                    selectedFrame,
@@ -1765,7 +1749,7 @@ CRenderManager::BufferWaitResult CRenderManager::WaitForBuffer(
 
      m_presentevent.notifyAll();
 
-     m_playerPort->UpdateRenderBuffers(m_queued.size(), m_retiring.size(), m_free.size());
+     m_playerPort->UpdateRenderBuffers(m_queued.size(), m_retiring.size(), CountSlots(RenderSlotState::FREE));
    }
   else if (!combined && renderPts > (nextFramePts - frametime))
   {
@@ -1816,14 +1800,14 @@ CRenderManager::BufferWaitResult CRenderManager::WaitForBuffer(
              m_presentstep,
              m_queued.size(),
              m_retiring.size(),
-             m_free.size(),
+             CountSlots(RenderSlotState::FREE),
              m_presentsource.handle.ToString());
   CLog::LogF(LOGDEBUG,
              "FRAMEOWNER PREPARE_EXIT step={} queued={} retiring={} free={} current={} past={}",
              static_cast<int>(m_presentstep),
              m_queued.size(),
              m_retiring.size(),
-             m_free.size(),
+             CountSlots(RenderSlotState::FREE),
              m_presentsource.handle.ToString(),
              m_presentsourcePast.handle.ToString());
 }
@@ -1870,7 +1854,7 @@ void CRenderManager::ResetPresentation()
              "FRAMEOWNER ResetPresentation queued={} retiring={} free={} current={} past={}",
              m_queued.size(),
              m_retiring.size(),
-             m_free.size(),
+             CountSlots(RenderSlotState::FREE),
              m_presentsource.handle.ToString(),
              m_presentsourcePast.handle.ToString());
 
@@ -1917,7 +1901,7 @@ void CRenderManager::LogFrameTransition(
              frame.identity.timelineGeneration,
              m_queued.size(),
              m_retiring.size(),
-             m_free.size(),
+             CountSlots(RenderSlotState::FREE),
              m_presentsource.handle.ToString(),
              m_presentsourcePast.handle.ToString());
 }
@@ -1931,6 +1915,19 @@ std::optional<int> CRenderManager::FindFreeSlotIndex() const
   }
 
   return std::nullopt;
+}
+
+int CRenderManager::CountSlots(RenderSlotState state) const
+{
+  int count = 0;
+
+  for (int index = 1; index < m_QueueSize; ++index)
+  {
+    if (m_slots[index].state == state)
+      ++count;
+  }
+
+  return count;
 }
 
 bool CRenderManager::TransitionSlot(const PresentationFrame& frame,
@@ -2397,31 +2394,8 @@ void CRenderManager::ValidateSlotRegistry() const
 
 void CRenderManager::ValidateCompatibilityViews() const
 {
-  std::array<int, NUM_BUFFERS> freeReferences{};
   std::array<int, NUM_BUFFERS> queuedReferences{};
   std::array<int, NUM_BUFFERS> retiringReferences{};
-
-  for (const int index : m_free)
-  {
-    if (index <= 0 || index >= m_QueueSize)
-    {
-      CLog::LogF(LOGERROR,
-                 "SLOTVIEW invalid FREE reference slot={} queueSize={}",
-                 index,
-                 m_QueueSize);
-      continue;
-    }
-
-    ++freeReferences[index];
-
-    if (m_slots[index].state != RenderSlotState::FREE)
-    {
-      CLog::LogF(LOGERROR,
-                 "SLOTVIEW FREE mismatch slot={} registryState={}",
-                 index,
-                 static_cast<int>(m_slots[index].state));
-    }
-  }
 
   for (const PresentationFrame& frame : m_queued)
   {
@@ -2516,14 +2490,6 @@ void CRenderManager::ValidateCompatibilityViews() const
   {
     const RenderSlotRecord& slot = m_slots[index];
 
-    if (freeReferences[index] > 1)
-    {
-      CLog::LogF(LOGERROR,
-                 "SLOTVIEW duplicate FREE references slot={} count={}",
-                 index,
-                 freeReferences[index]);
-    }
-
     if (queuedReferences[index] > 1)
     {
       CLog::LogF(LOGERROR,
@@ -2538,15 +2504,6 @@ void CRenderManager::ValidateCompatibilityViews() const
                  "SLOTVIEW duplicate RETIRING references slot={} count={}",
                  index,
                  retiringReferences[index]);
-    }
-
-    if (slot.state == RenderSlotState::FREE &&
-        freeReferences[index] != 1)
-    {
-      CLog::LogF(LOGERROR,
-                 "SLOTVIEW registry FREE missing compatibility reference slot={} count={}",
-                 index,
-                 freeReferences[index]);
     }
 
     if (slot.state == RenderSlotState::QUEUED &&
@@ -2583,15 +2540,6 @@ bool CRenderManager::ReleaseRetiringFrame(
     return false;
   }
 
-  const auto freeIt = std::find(m_free.begin(), m_free.end(), handle.index);
-  if (freeIt != m_free.end())
-  {
-    CLog::LogF(LOGERROR,
-               "SLOTVIEW duplicate FREE compatibility reference slot={}",
-               handle.index);
-    return false;
-  }
-
   if (!TransitionSlot(frame,
                       RenderSlotState::RETIRING,
                       RenderSlotState::FREE,
@@ -2607,7 +2555,6 @@ bool CRenderManager::ReleaseRetiringFrame(
   m_overlays.Release(handle.index);
 
   LogFrameTransition("RETIRING", "FREE", frame);
-  m_free.push_back(handle.index);
 
   ValidateSlotRegistry();
   ValidateCompatibilityViews();
@@ -2857,12 +2804,17 @@ void CRenderManager::LogPresentationState(const char* reason)
 std::string CRenderManager::GetRenderBufferState() const
 {
   std::string free{"["};
-  for (auto it = m_free.cbegin(); it != m_free.cend(); ++it)
+  bool firstFree = true;
+  for (int index = 1; index < m_QueueSize; ++index)
   {
-    if (it != m_free.cbegin())
+    if (m_slots[index].state != RenderSlotState::FREE)
+      continue;
+
+    if (!firstFree)
       free += ", ";
 
-    free += StringUtils::Format("{}", *it);
+    free += StringUtils::Format("{}", index);
+    firstFree = false;
   }
   free += "]";
 

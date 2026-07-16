@@ -312,7 +312,6 @@ protected:
 
   uint64_t m_nextPictureGeneration{1};
 
-  std::deque<int> m_free;
   std::deque<PresentationFrame> m_queued;
   std::deque<RetiringPresentation> m_retiring;
 
@@ -345,6 +344,7 @@ protected:
                           const char* to,
                           const PresentationFrame& frame) const;
   std::optional<int> FindFreeSlotIndex() const;
+  int CountSlots(RenderSlotState state) const;
   bool IsPausedPresentationSatisfied(
       const VideoPictureIdentity& identity,
       PresentationRequestType request) const;
