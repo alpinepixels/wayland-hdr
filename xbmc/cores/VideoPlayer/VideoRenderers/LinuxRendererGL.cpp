@@ -563,7 +563,7 @@ RendererFlushResult CLinuxRendererGL::FlushWithDisposition(bool saveBuffers)
   const bool safe = saveBuffers && CanSaveBuffers();
 
   RendererFlushResult result;
-  result.success = safe;
+  result.buffersPreserved = safe;
 
   glFinish();
 

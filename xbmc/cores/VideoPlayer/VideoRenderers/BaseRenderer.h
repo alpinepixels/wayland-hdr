@@ -42,8 +42,8 @@ struct RendererFlushSlotDisposition
 
 struct RendererFlushResult
 {
-  bool success = true;
-  bool gpuIdle = true;
+  bool buffersPreserved = false;
+  bool gpuIdle = false;
 
   std::vector<RendererFlushSlotDisposition> slots;
 };
@@ -98,8 +98,7 @@ public:
   virtual RendererFlushResult FlushWithDisposition(bool saveBuffers)
   {
     RendererFlushResult result;
-    result.success = Flush(saveBuffers);
-    result.gpuIdle = false;
+    result.buffersPreserved = Flush(saveBuffers);
     return result;
   }
   virtual void SetBufferSize(int numBuffers) { }

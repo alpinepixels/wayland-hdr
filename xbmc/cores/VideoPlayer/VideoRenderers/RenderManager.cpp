@@ -569,8 +569,8 @@ bool CRenderManager::Flush(bool wait, bool saveBuffers)
         m_pRenderer->FlushWithDisposition(saveBuffers);
 
       CLog::LogF(LOGDEBUG,
-                 "FLUSHRESULT success={} gpuIdle={} slots={}",
-                 flushResult.success,
+                 "FLUSHRESULT buffersPreserved={} gpuIdle={} slots={}",
+                 flushResult.buffersPreserved,
                  flushResult.gpuIdle,
                  flushResult.slots.size());
 
@@ -588,10 +588,10 @@ bool CRenderManager::Flush(bool wait, bool saveBuffers)
 
       ApplyRendererFlushResult(flushResult);
 
-      if (!flushResult.success)
+      if (!saveBuffers || !flushResult.buffersPreserved)
       {
         CLog::LogF(LOGWARNING,
-                   "FRAMEOWNER flush failed preserving ownership reconciliation queued={} retiring={}",
+                   "FRAMEOWNER flush did not preserve presentations queued={} retiring={}",
                    m_queued.size(),
                    m_retiring.size());
 
@@ -2863,12 +2863,11 @@ bool CRenderManager::IsFlushSlotPreserved(
     if (slot.index == handle.index &&
         slot.generation == handle.generation)
     {
-      return slot.bufferPreserved &&
-             slot.gpuComplete;
+      return slot.bufferPreserved;
     }
   }
 
-  return false;
+  return result.buffersPreserved;
 }
 
 void CRenderManager::ApplyRendererFlushResult(
