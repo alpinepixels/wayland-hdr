@@ -349,8 +349,9 @@ protected:
   XbmcThreads::EndTime<> m_presentTimer;
   bool m_forceNext = false;
   bool m_forceNextFrame = false;
-  PresentationFrame m_presentsource{PresentationFrame::ReservedPresentation()};
+  RenderFrameHandle m_current{RenderFrameHandle::ReservedPresentation()};
   PresentationFrame m_presentsourcePast;
+  PresentationFrame GetCurrentPresentation() const;
   PresentationSnapshot GetPresentationSnapshot() const;
   bool IsPresentationHandleCurrent(const PresentationFrame& frame) const;
   bool IsFlushSlotPreserved(const RendererFlushResult& result,
