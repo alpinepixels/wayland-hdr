@@ -318,17 +318,9 @@ protected:
   std::array<RenderSlotRecord, NUM_BUFFERS> m_slots{};
   RenderFrameHandle m_backendHandles[NUM_BUFFERS]{};
 
-  struct RetiringPresentation
-  {
-    explicit RetiringPresentation(const PresentationFrame& presentation) : frame(presentation) {}
-
-    PresentationFrame frame;
-  };
-
   uint64_t m_nextPictureGeneration{1};
 
   std::deque<RenderFrameHandle> m_queued;
-  std::deque<RetiringPresentation> m_retiring;
 
   std::unique_ptr<VideoPicture> m_pConfigPicture;
 

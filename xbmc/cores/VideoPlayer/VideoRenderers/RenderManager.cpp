@@ -247,7 +247,6 @@ bool CRenderManager::Configure()
     m_playerPort->UpdateVideoRender(m_pRenderer->HasVideoPlane());
 
     m_queued.clear();
-    m_retiring.clear();
     InvalidateAllBackendHandles();
     m_current = RenderFrameHandle::ReservedPresentation();
     m_past = {};
@@ -350,7 +349,7 @@ void CRenderManager::FrameMove()
       CLog::LogF(LOGDEBUG,
                  "FRAMEOWNER state queued={} retiring={} free={} current={} past={} step={}",
                  m_queued.size(),
-                 m_retiring.size(),
+                 CountSlots(RenderSlotState::RETIRING),
                  CountSlots(RenderSlotState::FREE),
                  m_current.ToString(),
                  m_past.ToString(),
@@ -369,7 +368,7 @@ void CRenderManager::FrameMove()
       CLog::LogF(LOGDEBUG,
                  "FRAMEOWNER framemove queued={} retiring={} free={} presentstep={}",
                  m_queued.size(),
-                 m_retiring.size(),
+                 CountSlots(RenderSlotState::RETIRING),
                  CountSlots(RenderSlotState::FREE),
                  static_cast<int>(m_presentstep));
 
@@ -379,7 +378,7 @@ void CRenderManager::FrameMove()
                  "FRAMEOWNER READY_TO_PREPARE current={} queued={} retiring={} free={}",
                  m_current.ToString(),
                  m_queued.size(),
-                 m_retiring.size(),
+                 CountSlots(RenderSlotState::RETIRING),
                  CountSlots(RenderSlotState::FREE));
 
       PrepareNextRender();
@@ -392,7 +391,7 @@ void CRenderManager::FrameMove()
                  m_current.ToString(),
                  m_past.ToString(),
                  m_queued.size(),
-                 m_retiring.size(),
+                 CountSlots(RenderSlotState::RETIRING),
                  CountSlots(RenderSlotState::FREE));
 
       m_presentstep = PRESENT_FRAME;
@@ -410,9 +409,21 @@ void CRenderManager::FrameMove()
     }
 
     // retire presentations once their backend resources are no longer needed
-    for (auto it = m_retiring.begin(); it != m_retiring.end();)
+    for (int index = 1; index < m_QueueSize; ++index)
     {
-      const PresentationFrame& retiringFrame = it->frame;
+      const RenderSlotRecord& slot = m_slots[index];
+      if (slot.state != RenderSlotState::RETIRING)
+        continue;
+
+      if (!slot.presentation.has_value())
+      {
+        CLog::LogF(LOGERROR,
+                   "SLOTREGISTRY retiring slot missing presentation slot={}",
+                   index);
+        continue;
+      }
+
+      const PresentationFrame retiringFrame = *slot.presentation;
       const RenderFrameHandle& handle = retiringFrame.handle;
 
       if (!handle.QueueIndexValid(m_QueueSize) ||
@@ -425,8 +436,6 @@ void CRenderManager::FrameMove()
                    handle.QueueIndexValid(m_QueueSize)
                        ? m_backendHandles[handle.index].generation
                        : 0);
-
-        it = m_retiring.erase(it);
         continue;
       }
 
@@ -435,36 +444,25 @@ void CRenderManager::FrameMove()
           m_pRenderer->HasBufferOwnership(handle.index, handle.generation);
 
       CLog::LogF(LOGDEBUG,
-                "FRAMEOWNER release-check-result slot={} generation={} rendererOwnsBuffer={}",
+                 "FRAMEOWNER release-check-result slot={} generation={} rendererOwnsBuffer={}",
                  handle.index,
                  handle.generation,
                  rendererOwnsBuffer);
 
-      if (!rendererOwnsBuffer)
-      {
-        if (!m_pRenderer->ReleaseBuffer(handle.index, handle.generation))
-        {
-          CLog::LogF(LOGWARNING,
-                     "FRAMEOWNER renderer rejected release, forcing logical reconciliation slot={}",
-                     handle.ToString());
+      if (rendererOwnsBuffer)
+        continue;
 
-          const PresentationFrame releasedFrame = retiringFrame;
-          it = m_retiring.erase(it);
-          ReleaseRetiringFrame(releasedFrame);
-          continue;
-        }
-
-        const PresentationFrame releasedFrame = retiringFrame;
-        it = m_retiring.erase(it);
-        ReleaseRetiringFrame(releasedFrame);
-      }
-      else
+      if (!m_pRenderer->ReleaseBuffer(handle.index, handle.generation))
       {
-        ++it;
+        CLog::LogF(LOGWARNING,
+                   "FRAMEOWNER renderer rejected release, forcing logical reconciliation slot={}",
+                   handle.ToString());
       }
+
+      ReleaseRetiringFrame(retiringFrame);
     }
 
-    m_playerPort->UpdateRenderBuffers(m_queued.size(), m_retiring.size(), CountSlots(RenderSlotState::FREE));
+    m_playerPort->UpdateRenderBuffers(m_queued.size(), CountSlots(RenderSlotState::RETIRING), CountSlots(RenderSlotState::FREE));
     m_bRenderGUI = true;
   }
 
@@ -591,7 +589,7 @@ bool CRenderManager::Flush(bool wait, bool saveBuffers)
         CLog::LogF(LOGWARNING,
                    "FRAMEOWNER flush did not preserve presentations queued={} retiring={}",
                    m_queued.size(),
-                   m_retiring.size());
+                   CountSlots(RenderSlotState::RETIRING));
 
         while (!m_queued.empty())
         {
@@ -1348,7 +1346,7 @@ bool CRenderManager::AddVideoPicture(
                         RenderSlotState::QUEUED,
                         "renderer submission accepted");
 
-  m_playerPort->UpdateRenderBuffers(m_queued.size(), m_retiring.size(), CountSlots(RenderSlotState::FREE));
+  m_playerPort->UpdateRenderBuffers(m_queued.size(), CountSlots(RenderSlotState::RETIRING), CountSlots(RenderSlotState::FREE));
 
   // signal to any waiters to check state
   if (m_presentstep == PRESENT_IDLE)
@@ -1572,7 +1570,7 @@ CRenderManager::BufferWaitResult CRenderManager::WaitForBuffer(
              m_presentstep,
              m_current.ToString(),
              CountSlots(RenderSlotState::FREE),
-             m_retiring.size());
+             CountSlots(RenderSlotState::RETIRING));
 
     CLog::LogF(LOGDEBUG,
                "FRAMEOWNER PrepareNextRender ENTER step={} queued={} showVideo={} forceNext={} forceNextFrame={}",
@@ -1794,7 +1792,6 @@ CRenderManager::BufferWaitResult CRenderManager::WaitForBuffer(
         if (previousPast.handle.QueueIndexValid(m_QueueSize) &&
             previousPast.handle.HasGeneration())
         {
-          RetirePresentationFrame(previousPast);
           m_QueueSkip++;
         }
 
@@ -1815,7 +1812,7 @@ CRenderManager::BufferWaitResult CRenderManager::WaitForBuffer(
                  "FRAMEOWNER SET_FLIP current={} queued={} retiring={} free={}",
                  m_current.ToString(),
                  m_queued.size(),
-                 m_retiring.size(),
+                 CountSlots(RenderSlotState::RETIRING),
                  CountSlots(RenderSlotState::FREE));
 
      if (!ReplaceCurrentWithQueued(previousFrame,
@@ -1835,7 +1832,7 @@ CRenderManager::BufferWaitResult CRenderManager::WaitForBuffer(
      m_forceNextFrame = false;
 
      CLog::LogF(LOGDEBUG,
-                "FRAMEOWNER retire-add slot={} generation={} epoch={} sequence={} timeline={} pts={:.3f}",
+                "FRAMEOWNER retire-authorized slot={} generation={} epoch={} sequence={} timeline={} pts={:.3f}",
                 previousFrame.handle.index,
                 previousFrame.handle.generation,
                 previousFrame.identity.epoch,
@@ -1843,7 +1840,6 @@ CRenderManager::BufferWaitResult CRenderManager::WaitForBuffer(
                 previousFrame.identity.timelineGeneration,
                 previousFrame.pts);
 
-     RetirePresentationFrame(previousFrame);
      m_current = selectedFrame.handle;
      m_queued.pop_front();
 
@@ -1864,7 +1860,7 @@ CRenderManager::BufferWaitResult CRenderManager::WaitForBuffer(
 
      m_presentevent.notifyAll();
 
-     m_playerPort->UpdateRenderBuffers(m_queued.size(), m_retiring.size(), CountSlots(RenderSlotState::FREE));
+     m_playerPort->UpdateRenderBuffers(m_queued.size(), CountSlots(RenderSlotState::RETIRING), CountSlots(RenderSlotState::FREE));
    }
   else if (!combined && renderPts > (nextFramePts - frametime))
   {
@@ -1914,14 +1910,14 @@ CRenderManager::BufferWaitResult CRenderManager::WaitForBuffer(
              "FRAMEOWNER PrepareNextRender EXIT step={} queued={} retiring={} free={} current={}",
              m_presentstep,
              m_queued.size(),
-             m_retiring.size(),
+             CountSlots(RenderSlotState::RETIRING),
              CountSlots(RenderSlotState::FREE),
              m_current.ToString());
   CLog::LogF(LOGDEBUG,
              "FRAMEOWNER PREPARE_EXIT step={} queued={} retiring={} free={} current={} past={}",
              static_cast<int>(m_presentstep),
              m_queued.size(),
-             m_retiring.size(),
+             CountSlots(RenderSlotState::RETIRING),
              CountSlots(RenderSlotState::FREE),
              m_current.ToString(),
              m_past.ToString());
@@ -1983,7 +1979,7 @@ void CRenderManager::ResetPresentation()
   CLog::LogF(LOGWARNING,
              "FRAMEOWNER ResetPresentation queued={} retiring={} free={} current={} past={}",
              m_queued.size(),
-             m_retiring.size(),
+             CountSlots(RenderSlotState::RETIRING),
              CountSlots(RenderSlotState::FREE),
              m_current.ToString(),
              m_past.ToString());
@@ -2039,7 +2035,7 @@ void CRenderManager::LogFrameTransition(
              frame.identity.sequence,
              frame.identity.timelineGeneration,
              m_queued.size(),
-             m_retiring.size(),
+             CountSlots(RenderSlotState::RETIRING),
              CountSlots(RenderSlotState::FREE),
              m_current.ToString(),
              m_past.ToString());
@@ -2557,7 +2553,6 @@ void CRenderManager::ValidateSlotRegistry() const
 void CRenderManager::ValidateCompatibilityViews() const
 {
   std::array<int, NUM_BUFFERS> queuedReferences{};
-  std::array<int, NUM_BUFFERS> retiringReferences{};
 
   for (const RenderFrameHandle& handle : m_queued)
   {
@@ -2581,35 +2576,6 @@ void CRenderManager::ValidateCompatibilityViews() const
       CLog::LogF(LOGERROR,
                  "SLOTVIEW QUEUED mismatch handle={} registryState={}",
                  handle.ToString(),
-                 static_cast<int>(slot.state));
-    }
-  }
-
-  for (const RetiringPresentation& retiring : m_retiring)
-  {
-    const PresentationFrame& frame = retiring.frame;
-    const RenderFrameHandle& handle = frame.handle;
-
-    if (!handle.QueueIndexValid(m_QueueSize) ||
-        !handle.HasGeneration())
-    {
-      CLog::LogF(LOGERROR,
-                 "SLOTVIEW invalid RETIRING reference frame={}",
-                 frame.ToString());
-      continue;
-    }
-
-    ++retiringReferences[handle.index];
-
-    const RenderSlotRecord& slot = m_slots[handle.index];
-
-    if (slot.state != RenderSlotState::RETIRING ||
-        !slot.presentation.has_value() ||
-        slot.presentation->handle != handle)
-    {
-      CLog::LogF(LOGERROR,
-                 "SLOTVIEW RETIRING mismatch frame={} registryState={}",
-                 frame.ToString(),
                  static_cast<int>(slot.state));
     }
   }
@@ -2658,14 +2624,6 @@ void CRenderManager::ValidateCompatibilityViews() const
                  queuedReferences[index]);
     }
 
-    if (retiringReferences[index] > 1)
-    {
-      CLog::LogF(LOGERROR,
-                 "SLOTVIEW duplicate RETIRING references slot={} count={}",
-                 index,
-                 retiringReferences[index]);
-    }
-
     if (slot.state == RenderSlotState::QUEUED &&
         queuedReferences[index] != 1)
     {
@@ -2675,14 +2633,6 @@ void CRenderManager::ValidateCompatibilityViews() const
                  queuedReferences[index]);
     }
 
-    if (slot.state == RenderSlotState::RETIRING &&
-        retiringReferences[index] != 1)
-    {
-      CLog::LogF(LOGERROR,
-                 "SLOTVIEW registry RETIRING missing compatibility reference slot={} count={}",
-                 index,
-                 retiringReferences[index]);
-    }
   }
 }
 
@@ -2789,8 +2739,10 @@ bool CRenderManager::RetirePresentationFrame(
       break;
 
     case RenderSlotState::RETIRING:
-      // The atomic presentation helpers may have already authorised retirement.
-      break;
+      CLog::LogF(LOGWARNING,
+                 "FRAMEOWNER duplicate retirement ignored frame={}",
+                 frame.ToString());
+      return true;
 
     case RenderSlotState::UNAVAILABLE:
     case RenderSlotState::FREE:
@@ -2802,19 +2754,7 @@ bool CRenderManager::RetirePresentationFrame(
       return false;
   }
 
-  for (const auto& retiring : m_retiring)
-  {
-    if (retiring.frame.handle == handle)
-    {
-      CLog::LogF(LOGWARNING,
-                 "FRAMEOWNER duplicate retirement ignored frame={}",
-                 frame.ToString());
-      return true;
-    }
-  }
-
   LogFrameTransition("ACTIVE", "RETIRING", frame);
-  m_retiring.emplace_back(frame);
 
   return true;
 }
@@ -2900,7 +2840,7 @@ void CRenderManager::ApplyRendererFlushResult(
              "FLUSHRECONCILE begin current={} past={} retiring={}",
              GetCurrentPresentation().ToString(),
              GetPastPresentation().ToString(),
-             m_retiring.size());
+             CountSlots(RenderSlotState::RETIRING));
 
   auto apply = [&](PresentationFrame& frame, const char* state, bool restoreReserved) {
     const RenderFrameHandle handle = frame.handle;
@@ -2938,9 +2878,21 @@ void CRenderManager::ApplyRendererFlushResult(
   apply(past, "PAST", false);
   m_past = past.handle;
 
-  for (auto it = m_retiring.begin(); it != m_retiring.end();)
+  for (int index = 1; index < m_QueueSize; ++index)
   {
-    const PresentationFrame retiringFrame = it->frame;
+    const RenderSlotRecord& slot = m_slots[index];
+    if (slot.state != RenderSlotState::RETIRING)
+      continue;
+
+    if (!slot.presentation.has_value())
+    {
+      CLog::LogF(LOGERROR,
+                 "SLOTREGISTRY flush found RETIRING slot without presentation slot={}",
+                 index);
+      continue;
+    }
+
+    const PresentationFrame retiringFrame = *slot.presentation;
     const RenderFrameHandle handle = retiringFrame.handle;
 
     if (IsFlushSlotPreserved(result, handle))
@@ -2948,8 +2900,6 @@ void CRenderManager::ApplyRendererFlushResult(
       CLog::LogF(LOGDEBUG,
                  "FLUSHRECONCILE preserved RETIRING frame={}",
                  retiringFrame.ToString());
-
-      ++it;
       continue;
     }
 
@@ -2958,8 +2908,6 @@ void CRenderManager::ApplyRendererFlushResult(
       CLog::LogF(LOGWARNING,
                  "FLUSHRECONCILE retained incomplete RETIRING frame={}",
                  retiringFrame.ToString());
-
-      ++it;
       continue;
     }
 
@@ -2967,7 +2915,6 @@ void CRenderManager::ApplyRendererFlushResult(
                "FLUSHRECONCILE completed RETIRING frame={}",
                retiringFrame.ToString());
 
-    it = m_retiring.erase(it);
     ReleaseRetiringFrame(retiringFrame);
   }
 }
@@ -3025,12 +2972,21 @@ std::string CRenderManager::GetRenderBufferState() const
   queued += "]";
 
   std::string retiring{"["};
-  for (auto it = m_retiring.cbegin(); it != m_retiring.cend(); ++it)
+  bool firstRetiring = true;
+  for (int index = 1; index < m_QueueSize; ++index)
   {
-    if (it != m_retiring.cbegin())
+    const RenderSlotRecord& slot = m_slots[index];
+    if (slot.state != RenderSlotState::RETIRING ||
+        !slot.presentation.has_value())
+    {
+      continue;
+    }
+
+    if (!firstRetiring)
       retiring += ", ";
 
-    retiring += it->frame.ToString();
+    retiring += slot.presentation->ToString();
+    firstRetiring = false;
   }
   retiring += "]";
 
@@ -3078,7 +3034,7 @@ bool CRenderManager::GetStats(int &lateframes, double &pts, int &queued, int &di
   lateframes = m_lateframes / 10;
   pts = m_presentpts;
   queued = m_queued.size();
-  discard = m_retiring.size();
+  discard = CountSlots(RenderSlotState::RETIRING);
   return true;
 }
 
