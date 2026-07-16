@@ -94,9 +94,13 @@ public:
   }
 
   virtual void UnInit() = 0;
-  virtual RendererFlushResult Flush(bool saveBuffers)
+  virtual bool Flush(bool /*saveBuffers*/) { return false; }
+  virtual RendererFlushResult FlushWithDisposition(bool saveBuffers)
   {
-    return {};
+    RendererFlushResult result;
+    result.success = Flush(saveBuffers);
+    result.gpuIdle = false;
+    return result;
   }
   virtual void SetBufferSize(int numBuffers) { }
   virtual void ReleaseBuffer(int idx) { }

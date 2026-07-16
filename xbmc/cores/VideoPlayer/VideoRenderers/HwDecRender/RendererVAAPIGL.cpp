@@ -108,7 +108,7 @@ bool CRendererVAAPIGL::Configure(const VideoPicture& picture, float fps, unsigne
   return CLinuxRendererGL::Configure(picture, fps, orientation);
 }
 
-RendererFlushResult CRendererVAAPIGL::Flush(bool saveBuffers)
+RendererFlushResult CRendererVAAPIGL::FlushWithDisposition(bool saveBuffers)
 {
   for (auto &vaapiTexture : m_vaapiTextures)
   {
@@ -117,7 +117,7 @@ RendererFlushResult CRendererVAAPIGL::Flush(bool saveBuffers)
       vaapiTexture->Unmap();
     }
   }
-  return CLinuxRendererGL::Flush(saveBuffers);
+  return CLinuxRendererGL::FlushWithDisposition(saveBuffers);
 }
 
 bool CRendererVAAPIGL::ConfigChanged(const VideoPicture& picture)

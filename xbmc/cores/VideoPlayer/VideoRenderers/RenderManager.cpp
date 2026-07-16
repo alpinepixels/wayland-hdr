@@ -565,7 +565,8 @@ bool CRenderManager::Flush(bool wait, bool saveBuffers)
       m_overlays.Flush();
       m_debugRenderer.Flush();
 
-      const RendererFlushResult flushResult = m_pRenderer->Flush(saveBuffers);
+      const RendererFlushResult flushResult =
+        m_pRenderer->FlushWithDisposition(saveBuffers);
 
       CLog::LogF(LOGDEBUG,
                  "FLUSHRESULT success={} gpuIdle={} slots={}",

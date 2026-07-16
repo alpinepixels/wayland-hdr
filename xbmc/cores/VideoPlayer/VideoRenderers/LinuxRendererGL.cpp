@@ -558,7 +558,7 @@ void CLinuxRendererGL::LoadPlane(CYuvPlane& plane, int type,
     glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
 }
 
-RendererFlushResult CLinuxRendererGL::Flush(bool saveBuffers)
+RendererFlushResult CLinuxRendererGL::FlushWithDisposition(bool saveBuffers)
 {
   const bool safe = saveBuffers && CanSaveBuffers();
 
