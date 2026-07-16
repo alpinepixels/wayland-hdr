@@ -357,6 +357,8 @@ protected:
   bool IsPresentationHandleCurrent(const PresentationFrame& frame) const;
   bool IsFlushSlotPreserved(const RendererFlushResult& result,
                             const RenderFrameHandle& handle) const;
+  bool IsFlushSlotComplete(const RendererFlushResult& result,
+                           const RenderFrameHandle& handle) const;
   void ApplyRendererFlushResult(const RendererFlushResult& result);
   void LogFrameTransition(const char* from,
                           const char* to,

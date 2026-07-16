@@ -5714,9 +5714,9 @@ void CVideoPlayer::Render(bool clear, uint32_t alpha, bool gui)
   m_renderManager.Render(clear, 0, alpha, gui);
 }
 
-void CVideoPlayer::FlushRenderer()
+void CVideoPlayer::FlushRenderer(bool saveBuffers)
 {
-  m_renderManager.Flush(true, true);
+  m_renderManager.Flush(true, saveBuffers);
 }
 
 void CVideoPlayer::SetRenderViewMode(int mode, float zoom, float par, float shift, bool stretch)

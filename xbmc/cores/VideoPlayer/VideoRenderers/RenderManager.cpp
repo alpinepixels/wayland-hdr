@@ -586,8 +586,6 @@ bool CRenderManager::Flush(bool wait, bool saveBuffers)
                    slot.gpuComplete);
       }
 
-      ApplyRendererFlushResult(flushResult);
-
       if (!saveBuffers || !flushResult.buffersPreserved)
       {
         CLog::LogF(LOGWARNING,
@@ -608,13 +606,16 @@ bool CRenderManager::Flush(bool wait, bool saveBuffers)
         m_presentstep = PRESENT_IDLE;
       }
 
+      ApplyRendererFlushResult(flushResult);
+
       m_flushEvent.Set();
     }
   }
   else
   {
     m_flushEvent.Reset();
-    CServiceBroker::GetAppMessenger()->PostMsg(TMSG_RENDERER_FLUSH);
+    CServiceBroker::GetAppMessenger()->PostMsg(
+        TMSG_RENDERER_FLUSH, saveBuffers ? 1 : 0);
     if (wait)
     {
       if (!m_flushEvent.Wait(1000ms))
@@ -2870,6 +2871,28 @@ bool CRenderManager::IsFlushSlotPreserved(
   return result.buffersPreserved;
 }
 
+bool CRenderManager::IsFlushSlotComplete(
+    const RendererFlushResult& result,
+    const RenderFrameHandle& handle) const
+{
+  if (!handle.QueueIndexValid(m_QueueSize) ||
+      !handle.HasGeneration())
+  {
+    return false;
+  }
+
+  for (const auto& slot : result.slots)
+  {
+    if (slot.index == handle.index &&
+        slot.generation == handle.generation)
+    {
+      return slot.gpuComplete;
+    }
+  }
+
+  return result.gpuIdle;
+}
+
 void CRenderManager::ApplyRendererFlushResult(
     const RendererFlushResult& result)
 {
@@ -2900,7 +2923,6 @@ void CRenderManager::ApplyRendererFlushResult(
     LogFrameTransition(state, "RETIRING", frame);
 
     RetirePresentationFrame(frame);
-    InvalidateBackendHandle(handle);
 
     if (restoreReserved)
       frame = PresentationFrame::ReservedPresentation();
@@ -2918,24 +2940,35 @@ void CRenderManager::ApplyRendererFlushResult(
 
   for (auto it = m_retiring.begin(); it != m_retiring.end();)
   {
-    const RenderFrameHandle handle = it->frame.handle;
+    const PresentationFrame retiringFrame = it->frame;
+    const RenderFrameHandle handle = retiringFrame.handle;
 
     if (IsFlushSlotPreserved(result, handle))
     {
       CLog::LogF(LOGDEBUG,
                  "FLUSHRECONCILE preserved RETIRING frame={}",
-                 it->frame.ToString());
+                 retiringFrame.ToString());
 
       ++it;
       continue;
     }
 
-    CLog::LogF(LOGWARNING,
-               "FLUSHRECONCILE invalidated RETIRING frame={}",
-               it->frame.ToString());
+    if (!IsFlushSlotComplete(result, handle))
+    {
+      CLog::LogF(LOGWARNING,
+                 "FLUSHRECONCILE retained incomplete RETIRING frame={}",
+                 retiringFrame.ToString());
 
-    InvalidateBackendHandle(handle);
+      ++it;
+      continue;
+    }
+
+    CLog::LogF(LOGDEBUG,
+               "FLUSHRECONCILE completed RETIRING frame={}",
+               retiringFrame.ToString());
+
     it = m_retiring.erase(it);
+    ReleaseRetiringFrame(retiringFrame);
   }
 }
 

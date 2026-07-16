@@ -868,11 +868,11 @@ void CApplicationPlayer::Render(bool clear, uint32_t alpha, bool gui)
     player->Render(clear, alpha, gui);
 }
 
-void CApplicationPlayer::FlushRenderer()
+void CApplicationPlayer::FlushRenderer(bool saveBuffers)
 {
   std::shared_ptr<IPlayer> player = GetInternal();
   if (player)
-    player->FlushRenderer();
+    player->FlushRenderer(saveBuffers);
 }
 
 void CApplicationPlayer::SetRenderViewMode(int mode, float zoom, float par, float shift, bool stretch)
