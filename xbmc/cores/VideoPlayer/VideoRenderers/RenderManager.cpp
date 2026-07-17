@@ -2088,6 +2088,24 @@ int CRenderManager::CountSlots(RenderSlotState state) const
   return count;
 }
 
+void CRenderManager::CommitSlotTransition(
+    const PresentationFrame& frame,
+    RenderSlotState next)
+{
+  RenderSlotRecord& slot = m_slots[frame.handle.index];
+  slot.state = next;
+
+  if (next == RenderSlotState::FREE ||
+      next == RenderSlotState::UNAVAILABLE)
+  {
+    slot.presentation.reset();
+  }
+  else
+  {
+    slot.presentation = frame;
+  }
+}
+
 bool CRenderManager::TransitionSlot(const PresentationFrame& frame,
                                     RenderSlotState expected,
                                     RenderSlotState next,
@@ -2131,17 +2149,7 @@ bool CRenderManager::TransitionSlot(const PresentationFrame& frame,
     return false;
   }
 
-  slot.state = next;
-
-  if (next == RenderSlotState::FREE ||
-      next == RenderSlotState::UNAVAILABLE)
-  {
-    slot.presentation.reset();
-  }
-  else
-  {
-    slot.presentation = frame;
-  }
+  CommitSlotTransition(frame, next);
 
   CLog::LogF(LOGDEBUG,
              "SLOTREGISTRY transition slot={} generation={} {}->{} reason={}",
@@ -2237,13 +2245,9 @@ bool CRenderManager::ReplaceCurrentWithQueued(
   }
 
   if (currentSlot)
-  {
-    currentSlot->state = RenderSlotState::RETIRING;
-    currentSlot->presentation = current;
-  }
+    CommitSlotTransition(current, RenderSlotState::RETIRING);
 
-  queuedSlot.state = RenderSlotState::PRESENT_CURRENT;
-  queuedSlot.presentation = queued;
+  CommitSlotTransition(queued, RenderSlotState::PRESENT_CURRENT);
 
   CLog::LogF(LOGDEBUG,
              "SLOTREGISTRY replace current={} queued={} reason={}",
@@ -2344,11 +2348,8 @@ bool CRenderManager::RetainCurrentAndPresentQueued(
     }
   }
 
-  currentSlot.state = RenderSlotState::PRESENT_PAST;
-  currentSlot.presentation = current;
-
-  queuedSlot.state = RenderSlotState::PRESENT_CURRENT;
-  queuedSlot.presentation = queued;
+  CommitSlotTransition(current, RenderSlotState::PRESENT_PAST);
+  CommitSlotTransition(queued, RenderSlotState::PRESENT_CURRENT);
 
   CLog::LogF(LOGDEBUG,
              "SLOTREGISTRY retain current={} queued={} reason={}",
@@ -2441,13 +2442,9 @@ bool CRenderManager::RetainSkippedQueuedFrame(
   }
 
   if (previousPastSlot)
-  {
-    previousPastSlot->state = RenderSlotState::RETIRING;
-    previousPastSlot->presentation = previousPast;
-  }
+    CommitSlotTransition(previousPast, RenderSlotState::RETIRING);
 
-  skippedSlot.state = RenderSlotState::PRESENT_PAST;
-  skippedSlot.presentation = skipped;
+  CommitSlotTransition(skipped, RenderSlotState::PRESENT_PAST);
 
   CLog::LogF(LOGDEBUG,
              "SLOTREGISTRY retain skipped previousPast={} skipped={} reason={}",

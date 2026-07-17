@@ -364,6 +364,8 @@ protected:
       const VideoPictureIdentity& identity,
       PresentationRequestType request) const;
 
+  void CommitSlotTransition(const PresentationFrame& frame,
+                            RenderSlotState next);
   bool TransitionSlot(const PresentationFrame& frame,
                       RenderSlotState expected,
                       RenderSlotState next,
