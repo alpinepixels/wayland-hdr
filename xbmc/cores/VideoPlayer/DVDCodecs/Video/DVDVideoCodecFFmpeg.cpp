@@ -842,6 +842,32 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::GetPicture(VideoPicture* pVideoPi
     return VC_ERROR;
   }
 
+#if LIBAVCODEC_VERSION_MAJOR >= 60
+  if (m_pDecodedFrame->opaque_ref &&
+      m_pDecodedFrame->opaque_ref->size == sizeof(VideoPacketIdentity))
+  {
+    const auto* packetIdentity =
+        reinterpret_cast<const VideoPacketIdentity*>(
+            m_pDecodedFrame->opaque_ref->data);
+    CLog::Log(
+        LOGDEBUG,
+        "VIDEOPACKET codec-frame sequence={} generation={} pictureEpoch={} "
+        "opaqueSize={} recovered=true",
+        packetIdentity->packetSequence,
+        packetIdentity->timelineGeneration,
+        packetIdentity->pictureEpoch,
+        m_pDecodedFrame->opaque_ref->size);
+  }
+  else
+  {
+    CLog::Log(
+        LOGDEBUG,
+        "VIDEOPACKET codec-frame sequence=0 generation=0 pictureEpoch=0 "
+        "opaqueSize={} recovered=false",
+        m_pDecodedFrame->opaque_ref ? m_pDecodedFrame->opaque_ref->size : 0);
+  }
+#endif
+
   // here we got a frame
   int64_t framePTS = m_pDecodedFrame->best_effort_timestamp;
 
@@ -1041,7 +1067,9 @@ bool CDVDVideoCodecFFmpeg::GetPictureCommon(VideoPicture* pVideoPicture)
     return false;
 
   uint32_t pictureEpoch = m_pictureEpoch;
+  uint64_t packetSequence = 0;
   uint64_t timelineGeneration = 0;
+  bool packetIdentityRecovered = false;
 
 #if LIBAVCODEC_VERSION_MAJOR >= 60
   if (m_pFrame->opaque_ref && m_pFrame->opaque_ref->size == sizeof(VideoPacketIdentity))
@@ -1049,7 +1077,9 @@ bool CDVDVideoCodecFFmpeg::GetPictureCommon(VideoPicture* pVideoPicture)
     const auto* packetIdentity =
         reinterpret_cast<const VideoPacketIdentity*>(m_pFrame->opaque_ref->data);
     pictureEpoch = packetIdentity->pictureEpoch;
+    packetSequence = packetIdentity->packetSequence;
     timelineGeneration = packetIdentity->timelineGeneration;
+    packetIdentityRecovered = true;
   }
 #endif
 
@@ -1060,6 +1090,16 @@ bool CDVDVideoCodecFFmpeg::GetPictureCommon(VideoPicture* pVideoPicture)
   pVideoPicture->identity.epoch = pictureEpoch;
   pVideoPicture->identity.sequence = m_pictureSequence;
   pVideoPicture->identity.timelineGeneration = timelineGeneration;
+
+  CLog::Log(
+      LOGDEBUG,
+      "VIDEOPACKET picture-output packetSequence={} decodedSequence={} "
+      "generation={} pictureEpoch={} recovered={}",
+      packetSequence,
+      m_pictureSequence,
+      timelineGeneration,
+      pictureEpoch,
+      packetIdentityRecovered);
 
   pVideoPicture->iWidth = m_pFrame->width;
   pVideoPicture->iHeight = m_pFrame->height;
