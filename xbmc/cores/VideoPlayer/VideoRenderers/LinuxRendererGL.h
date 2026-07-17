@@ -91,6 +91,8 @@ public:
                      CRenderCapture* capture) override;
   CRenderInfo GetRenderInfo() override;
   DEBUG_INFO_VIDEO GetDebugInfo(int idx) override;
+  DEBUG_INFO_VIDEO GetDebugInfo(
+      const RenderFrameHandle& handle) override;
   bool ConfigChanged(const VideoPicture &picture) override;
 
   // Feature support

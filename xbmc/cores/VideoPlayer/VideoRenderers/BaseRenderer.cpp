@@ -63,6 +63,12 @@ bool CBaseRenderer::RenderCapture(const RenderFrameHandle& handle,
   return RenderCapture(handle.index, capture);
 }
 
+DEBUG_INFO_VIDEO CBaseRenderer::GetDebugInfo(
+    const RenderFrameHandle& handle)
+{
+  return GetDebugInfo(handle.index);
+}
+
 float CBaseRenderer::GetAspectRatio() const
 {
   return m_sourceFrameRatio;

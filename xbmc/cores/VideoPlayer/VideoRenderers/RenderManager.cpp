@@ -973,7 +973,7 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
         if (snapshot.current.handle.QueueIndexValid(m_QueueSize))
         {
           DEBUG_INFO_VIDEO video =
-              m_pRenderer->GetDebugInfo(snapshot.current.handle.index);
+              m_pRenderer->GetDebugInfo(snapshot.current.handle);
           DEBUG_INFO_RENDER render = CServiceBroker::GetWinSystem()->GetDebugInfo();
 
           m_debugRenderer.SetInfo(video, render);

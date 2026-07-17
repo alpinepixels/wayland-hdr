@@ -160,6 +160,7 @@ public:
 
   // Gets debug info from render buffer
   virtual DEBUG_INFO_VIDEO GetDebugInfo(int idx) { return {}; }
+  virtual DEBUG_INFO_VIDEO GetDebugInfo(const RenderFrameHandle& handle);
 
   virtual CRenderCapture* GetRenderCapture() { return nullptr; }
 

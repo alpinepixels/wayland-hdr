@@ -3185,6 +3185,30 @@ CRenderInfo CLinuxRendererGL::GetRenderInfo()
   return info;
 }
 
+DEBUG_INFO_VIDEO CLinuxRendererGL::GetDebugInfo(
+    const RenderFrameHandle& handle)
+{
+  if (!handle.QueueIndexValid(m_NumYUVBuffers) ||
+      !handle.HasGeneration())
+  {
+    CLog::LogF(LOGERROR,
+               "FRAMEOWNER refusing invalid debug handle={}",
+               handle.ToString());
+    return {};
+  }
+
+  if (m_buffers[handle.index].generation != handle.generation)
+  {
+    CLog::LogF(LOGERROR,
+               "FRAMEOWNER refusing stale debug handle={} currentGeneration={}",
+               handle.ToString(),
+               m_buffers[handle.index].generation);
+    return {};
+  }
+
+  return GetDebugInfo(handle.index);
+}
+
 DEBUG_INFO_VIDEO CLinuxRendererGL::GetDebugInfo(int idx)
 {
   DEBUG_INFO_VIDEO info;
