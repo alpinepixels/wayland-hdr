@@ -2088,6 +2088,40 @@ int CRenderManager::CountSlots(RenderSlotState state) const
   return count;
 }
 
+bool CRenderManager::IsSlotTransitionAllowed(
+    RenderSlotState from,
+    RenderSlotState to)
+{
+  switch (from)
+  {
+    case RenderSlotState::FREE:
+      return to == RenderSlotState::SUBMITTING;
+
+    case RenderSlotState::SUBMITTING:
+      return to == RenderSlotState::QUEUED;
+
+    case RenderSlotState::QUEUED:
+      return to == RenderSlotState::PRESENT_CURRENT ||
+             to == RenderSlotState::PRESENT_PAST ||
+             to == RenderSlotState::RETIRING;
+
+    case RenderSlotState::PRESENT_CURRENT:
+      return to == RenderSlotState::PRESENT_PAST ||
+             to == RenderSlotState::RETIRING;
+
+    case RenderSlotState::PRESENT_PAST:
+      return to == RenderSlotState::RETIRING;
+
+    case RenderSlotState::RETIRING:
+      return to == RenderSlotState::FREE;
+
+    case RenderSlotState::UNAVAILABLE:
+      return false;
+  }
+
+  return false;
+}
+
 void CRenderManager::CommitSlotTransition(
     const PresentationFrame& frame,
     RenderSlotState next)
@@ -2132,6 +2166,18 @@ bool CRenderManager::TransitionSlot(const PresentationFrame& frame,
                handle.generation,
                static_cast<int>(expected),
                static_cast<int>(slot.state),
+               static_cast<int>(next),
+               reason);
+    return false;
+  }
+
+  if (!IsSlotTransitionAllowed(expected, next))
+  {
+    CLog::LogF(LOGERROR,
+               "SLOTREGISTRY transition rejected illegal edge slot={} generation={} from={} to={} reason={}",
+               handle.index,
+               handle.generation,
+               static_cast<int>(expected),
                static_cast<int>(next),
                reason);
     return false;
