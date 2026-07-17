@@ -893,6 +893,15 @@ CLog::Log(LOGWARNING,
       return true;
     }
 
+    CLog::Log(
+        LOGDEBUG,
+        "VIDEOPACKET player-picture packetSequence={} decodedSequence={} "
+        "generation={} pictureEpoch={}",
+        m_picture.sourcePacketSequence,
+        m_picture.identity.sequence,
+        m_picture.identity.timelineGeneration,
+        m_picture.identity.epoch);
+
     if (m_picture.identity.epoch != m_pictureEpoch)
     {
       CLog::Log(

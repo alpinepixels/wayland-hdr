@@ -47,6 +47,7 @@ public:
 
   CVideoBuffer *videoBuffer = nullptr;
   VideoPictureIdentity identity;
+  uint64_t sourcePacketSequence{0};
 
   double pts; // timestamp in seconds, used in the CVideoPlayer class to keep track of pts
   double dts;

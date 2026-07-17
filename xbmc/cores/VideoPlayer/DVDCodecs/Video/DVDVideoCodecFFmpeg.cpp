@@ -1090,6 +1090,7 @@ bool CDVDVideoCodecFFmpeg::GetPictureCommon(VideoPicture* pVideoPicture)
   pVideoPicture->identity.epoch = pictureEpoch;
   pVideoPicture->identity.sequence = m_pictureSequence;
   pVideoPicture->identity.timelineGeneration = timelineGeneration;
+  pVideoPicture->sourcePacketSequence = packetSequence;
 
   CLog::Log(
       LOGDEBUG,

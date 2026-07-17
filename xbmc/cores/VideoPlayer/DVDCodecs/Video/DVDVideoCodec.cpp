@@ -30,6 +30,7 @@ void VideoPicture::Reset()
     videoBuffer->Release();
   videoBuffer = nullptr;
   identity.Reset();
+  sourcePacketSequence = 0;
   pts = DVD_NOPTS_VALUE;
   dts = DVD_NOPTS_VALUE;
   iFlags = 0;
