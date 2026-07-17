@@ -4613,7 +4613,9 @@ void CVideoPlayer::FlushBuffers(double pts,
   m_CurrentAudioID3.packets = 0;
 
   m_VideoPlayerAudio->Flush(sync);
-  m_VideoPlayerVideo->Flush(sync, videoPolicy, pts);
+  // Accurate seeks converge on the requested timestamp. Inaccurate
+  // seeks may resume from the first valid picture after demux recovery.
+  m_VideoPlayerVideo->Flush(sync, videoPolicy, startpts);
   m_VideoPlayerSubtitle->Flush();
   m_VideoPlayerTeletext->Flush();
   m_VideoPlayerRadioRDS->Flush();
