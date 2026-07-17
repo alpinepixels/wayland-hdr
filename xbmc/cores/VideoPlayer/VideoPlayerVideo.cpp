@@ -1131,7 +1131,10 @@ CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture(const VideoPict
                                  : m_hints.orientation;
 
   const int codecReferences = m_pVideoCodec->GetAllowedReferences();
-  const int renderReferences = std::min(codecReferences + 2, 8);
+  // Slot zero is reserved, so the renderer needs at least three total
+  // slots to provide two usable presentation buffers.
+  const int renderReferences =
+      std::min(std::max(codecReferences + 2, 3), 8);
 
   if (!m_renderManager.Configure(*pPicture,
                                 static_cast<float>(config_framerate),
