@@ -387,13 +387,16 @@ void CRenderManager::FrameMove()
 
     if (m_presentstep == PRESENT_FLIP)
     {
-      CLog::LogF(LOGDEBUG,
-                 "FRAMEOWNER FLIP_CONSUMED current={} past={} queued={} retiring={} free={}",
-                 m_current.ToString(),
-                 m_past.ToString(),
-                 m_queued.size(),
-                 CountSlots(RenderSlotState::RETIRING),
-                 CountSlots(RenderSlotState::FREE));
+      const PresentationFrame flipFrame = GetCurrentPresentation();
+
+      CLog::LogF(
+          LOGDEBUG,
+          "VIDEOPRESENT flip-consumed frame={} past={} queued={} retiring={} free={}",
+          flipFrame.ToString(),
+          m_past.ToString(),
+          m_queued.size(),
+          CountSlots(RenderSlotState::RETIRING),
+          CountSlots(RenderSlotState::FREE));
 
       m_presentstep = PRESENT_FRAME;
       m_presentevent.notifyAll();
@@ -948,6 +951,13 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
   if ((!gui || m_pRenderer->IsGuiLayer()) &&
       snapshot.current.handle.QueueIndexValid(m_QueueSize))
   {
+    CLog::LogF(LOGDEBUG,
+               "VIDEOPRESENT renderer-draw frame={} step={} gui={} method={}",
+               snapshot.current.ToString(),
+               static_cast<int>(snapshot.step),
+               gui,
+               static_cast<int>(snapshot.current.presentMethod));
+
     if (snapshot.current.presentMethod == PRESENT_METHOD_BOB)
       PresentFields(snapshot, clear, flags, alpha);
     else if (snapshot.current.presentMethod == PRESENT_METHOD_BLEND)
@@ -1886,13 +1896,9 @@ CRenderManager::BufferWaitResult CRenderManager::WaitForBuffer(
      ValidateCompatibilityViews();
 
      CLog::LogF(LOGDEBUG,
-               "FRAMEOWNER present slot={} generation={} epoch={} sequence={} timeline={} pts={:.3f}",
-               selectedFrame.handle.index,
-               selectedFrame.handle.generation,
-               selectedFrame.identity.epoch,
-               selectedFrame.identity.sequence,
-               selectedFrame.identity.timelineGeneration,
-               selectedFrame.pts);
+                "VIDEOPRESENT selected frame={} pts={:.3f} mode=due",
+                selectedFrame.ToString(),
+                selectedFrame.pts);
 
      m_presentpts = selectedFrame.pts - m_displayLatency;
 
@@ -1935,6 +1941,11 @@ CRenderManager::BufferWaitResult CRenderManager::WaitForBuffer(
     m_past = hasCurrent ? previousFrame.handle : RenderFrameHandle{};
     m_current = nextFrame.handle;
     m_queued.pop_front();
+
+    CLog::LogF(LOGDEBUG,
+               "VIDEOPRESENT selected frame={} pts={:.3f} mode=near-due",
+               nextFrame.ToString(),
+               nextFrame.pts);
 
     LogFrameTransition("CURRENT", "PAST", previousFrame);
     ValidateSlotRegistry();
