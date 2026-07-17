@@ -37,6 +37,7 @@ namespace
 struct VideoPacketIdentity
 {
   uint32_t pictureEpoch{0};
+  uint64_t packetSequence{0};
   uint64_t timelineGeneration{0};
 };
 }
@@ -629,6 +630,7 @@ bool CDVDVideoCodecFFmpeg::AddData(const DemuxPacket &packet)
 
   auto* packetIdentity = reinterpret_cast<VideoPacketIdentity*>(avpkt->opaque_ref->data);
   packetIdentity->pictureEpoch = m_pictureEpoch;
+  packetIdentity->packetSequence = packet.m_packetSequence;
   packetIdentity->timelineGeneration = packet.m_timelineGeneration;
 #endif
 
@@ -643,7 +645,30 @@ bool CDVDVideoCodecFFmpeg::AddData(const DemuxPacket &packet)
   avpkt->side_data = static_cast<AVPacketSideData*>(packet.pSideData);
   avpkt->side_data_elems = packet.iSideDataElems;
 
+  CLog::Log(
+      LOGDEBUG,
+      "VIDEOPACKET codec-send sequence={} generation={} pictureEpoch={} "
+      "sourcePts={:f} sourceDts={:f} pts={:f} dts={:f} correction={:f} "
+      "boundary={} replay={}",
+      packet.m_packetSequence,
+      packet.m_timelineGeneration,
+      m_pictureEpoch,
+      packet.m_sourcePts,
+      packet.m_sourceDts,
+      packet.pts,
+      packet.dts,
+      packet.m_ptsOffsetCorrection,
+      packet.m_recoveryBoundary,
+      packet.m_recoveryReplay);
+
   int ret = avcodec_send_packet(m_pCodecContext, avpkt);
+
+  CLog::Log(LOGDEBUG,
+            "VIDEOPACKET codec-send-result sequence={} generation={} pictureEpoch={} result={}",
+            packet.m_packetSequence,
+            packet.m_timelineGeneration,
+            m_pictureEpoch,
+            ret);
 
   //! @todo: properly handle avpkt side_data. this works around our improper use of the side_data
   // as we pass pointers to ffmpeg allocated memory for the side_data. we should really be allocating
