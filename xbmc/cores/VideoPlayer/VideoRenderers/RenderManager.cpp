@@ -441,7 +441,7 @@ void CRenderManager::FrameMove()
 
       // renderer may want to keep the frame for postprocessing
       const bool rendererOwnsBuffer =
-          m_pRenderer->HasBufferOwnership(handle.index, handle.generation);
+          m_pRenderer->HasBufferOwnership(handle);
 
       CLog::LogF(LOGDEBUG,
                  "FRAMEOWNER release-check-result slot={} generation={} rendererOwnsBuffer={}",
@@ -452,7 +452,7 @@ void CRenderManager::FrameMove()
       if (rendererOwnsBuffer)
         continue;
 
-      if (!m_pRenderer->ReleaseBuffer(handle.index, handle.generation))
+      if (!m_pRenderer->ReleaseBuffer(handle))
       {
         CLog::LogF(LOGWARNING,
                    "FRAMEOWNER renderer rejected release, forcing logical reconciliation slot={}",
@@ -1355,7 +1355,7 @@ bool CRenderManager::AddVideoPicture(
     {
       std::unique_lock lock(m_datalock);
       if (m_pRenderer)
-        m_pRenderer->ReleaseBuffer(index, generation);
+        m_pRenderer->ReleaseBuffer(handle);
     }
 
     InvalidateBackendHandle(handle);
@@ -2890,7 +2890,7 @@ bool CRenderManager::IsPresentationHandleCurrent(
   if (!m_pRenderer)
     return false;
 
-  if (!m_pRenderer->IsPictureIdentityCurrent(handle.index, frame.identity))
+  if (!m_pRenderer->IsPictureIdentityCurrent(handle, frame.identity))
   {
     CLog::LogF(LOGERROR,
                "presentation identity mismatch: {}",

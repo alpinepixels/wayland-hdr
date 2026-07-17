@@ -92,6 +92,12 @@ public:
   {
     return false;
   }
+  virtual bool IsPictureIdentityCurrent(
+      const RenderFrameHandle& handle,
+      const VideoPictureIdentity& identity) const
+  {
+    return IsPictureIdentityCurrent(handle.index, identity);
+  }
 
   virtual void UnInit() = 0;
   virtual bool Flush(bool /*saveBuffers*/) { return false; }
@@ -108,10 +114,18 @@ public:
     ReleaseBuffer(idx);
     return true;
   }
+  virtual bool ReleaseBuffer(const RenderFrameHandle& handle)
+  {
+    return ReleaseBuffer(handle.index, handle.generation);
+  }
   virtual bool HasBufferOwnership(int idx) { return false; }
   virtual bool HasBufferOwnership(int idx, uint64_t /*generation*/)
   {
     return HasBufferOwnership(idx);
+  }
+  virtual bool HasBufferOwnership(const RenderFrameHandle& handle)
+  {
+    return HasBufferOwnership(handle.index, handle.generation);
   }
   virtual bool IsGuiLayer() { return true; }
   virtual bool HasVideoPlane() { return !IsGuiLayer(); }
