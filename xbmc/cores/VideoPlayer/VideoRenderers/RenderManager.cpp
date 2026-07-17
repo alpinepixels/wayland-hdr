@@ -1249,6 +1249,7 @@ bool CRenderManager::AddVideoPicture(
 
   const int index = *freeSlot;
   uint64_t generation;
+  RenderFrameHandle handle;
 
   {
     std::unique_lock lock(m_datalock);
@@ -1257,7 +1258,7 @@ bool CRenderManager::AddVideoPicture(
 
     generation = m_nextPictureGeneration++;
 
-    const RenderFrameHandle handle{index, generation};
+    handle = {index, generation};
     const PresentationFrame submittingFrame = PresentationFrame::Create(
         picture.identity,
         handle,
@@ -1265,12 +1266,15 @@ bool CRenderManager::AddVideoPicture(
         FS_NONE,
         PRESENT_METHOD_SINGLE);
 
-    m_backendHandles[index] = handle;
-    TransitionSlot(submittingFrame,
-                          RenderSlotState::FREE,
-                          RenderSlotState::SUBMITTING,
-                          "renderer submission");
+    if (!TransitionSlot(submittingFrame,
+                        RenderSlotState::FREE,
+                        RenderSlotState::SUBMITTING,
+                        "renderer submission reservation"))
+    {
+      return false;
+    }
 
+    m_backendHandles[index] = handle;
     m_pRenderer->AddVideoPicture(picture, index, generation);
   }
 
@@ -1334,17 +1338,48 @@ bool CRenderManager::AddVideoPicture(
 
   const PresentationFrame queuedFrame = PresentationFrame::Create(
       picture.identity,
-      m_backendHandles[index],
+      handle,
       picture.pts,
       displayField,
       presentmethod);
 
-  m_queued.push_back(queuedFrame.handle);
+  if (!TransitionSlot(queuedFrame,
+                      RenderSlotState::SUBMITTING,
+                      RenderSlotState::QUEUED,
+                      "renderer submission accepted"))
+  {
+    CLog::LogF(LOGERROR,
+               "SLOTREGISTRY renderer submission commit failed frame={}",
+               queuedFrame.ToString());
 
-  TransitionSlot(queuedFrame,
-                        RenderSlotState::SUBMITTING,
-                        RenderSlotState::QUEUED,
-                        "renderer submission accepted");
+    {
+      std::unique_lock lock(m_datalock);
+      if (m_pRenderer)
+        m_pRenderer->ReleaseBuffer(index, generation);
+    }
+
+    InvalidateBackendHandle(handle);
+
+    const RenderSlotRecord& slot = m_slots[index];
+    if (slot.state == RenderSlotState::SUBMITTING &&
+        slot.presentation.has_value() &&
+        slot.presentation->handle == handle)
+    {
+      if (!TransitionSlot(queuedFrame,
+                          RenderSlotState::SUBMITTING,
+                          RenderSlotState::FREE,
+                          "renderer submission cancellation"))
+      {
+        CLog::LogF(LOGERROR,
+                   "SLOTREGISTRY renderer submission cancellation failed frame={}",
+                   queuedFrame.ToString());
+      }
+    }
+
+    return false;
+  }
+
+  m_queued.push_back(queuedFrame.handle);
 
   m_playerPort->UpdateRenderBuffers(m_queued.size(), CountSlots(RenderSlotState::RETIRING), CountSlots(RenderSlotState::FREE));
 
@@ -2098,7 +2133,8 @@ bool CRenderManager::IsSlotTransitionAllowed(
       return to == RenderSlotState::SUBMITTING;
 
     case RenderSlotState::SUBMITTING:
-      return to == RenderSlotState::QUEUED;
+      return to == RenderSlotState::QUEUED ||
+             to == RenderSlotState::FREE;
 
     case RenderSlotState::QUEUED:
       return to == RenderSlotState::PRESENT_CURRENT ||
