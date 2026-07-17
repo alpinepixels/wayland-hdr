@@ -2155,6 +2155,35 @@ void CLinuxRendererGL::RenderRGB(int index, int field)
   glBindTexture(m_textureTarget, 0);
 }
 
+bool CLinuxRendererGL::RenderCapture(
+    const RenderFrameHandle& handle,
+    CRenderCapture* capture)
+{
+  if (!handle.QueueIndexValid(m_NumYUVBuffers) ||
+      !handle.HasGeneration())
+  {
+    CLog::LogF(LOGERROR,
+               "FRAMEOWNER refusing invalid capture handle={}",
+               handle.ToString());
+    return false;
+  }
+
+  if (m_buffers[handle.index].generation != handle.generation)
+  {
+    CLog::LogF(LOGERROR,
+               "FRAMEOWNER refusing stale capture handle={} currentGeneration={}",
+               handle.ToString(),
+               m_buffers[handle.index].generation);
+    return false;
+  }
+
+  CLog::LogF(LOGDEBUG,
+             "FRAMEOWNER capture handle validated={}",
+             handle.ToString());
+
+  return RenderCapture(handle.index, capture);
+}
+
 bool CLinuxRendererGL::RenderCapture(int index, CRenderCapture* capture)
 {
   if (!m_bValidated)

@@ -872,7 +872,7 @@ void CRenderManager::RenderCapture(CRenderCapture* capture)
 
   if (!m_pRenderer ||
       !snapshot.current.handle.QueueIndexValid(m_QueueSize) ||
-      !m_pRenderer->RenderCapture(snapshot.current.handle.index, capture))
+      !m_pRenderer->RenderCapture(snapshot.current.handle, capture))
   {
     capture->SetState(CAPTURESTATE_FAILED);
   }

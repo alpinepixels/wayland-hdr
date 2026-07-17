@@ -125,6 +125,8 @@ public:
                             unsigned int flags,
                             unsigned int alpha);
   virtual bool RenderCapture(int index, CRenderCapture* capture) = 0;
+  virtual bool RenderCapture(const RenderFrameHandle& handle,
+                             CRenderCapture* capture);
   virtual bool ConfigChanged(const VideoPicture &picture) = 0;
 
   // Feature support

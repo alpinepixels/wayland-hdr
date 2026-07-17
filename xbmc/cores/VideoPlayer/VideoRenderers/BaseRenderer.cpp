@@ -57,6 +57,12 @@ void CBaseRenderer::RenderUpdate(const RenderFrameHandle& handle,
                alpha);
 }
 
+bool CBaseRenderer::RenderCapture(const RenderFrameHandle& handle,
+                                  CRenderCapture* capture)
+{
+  return RenderCapture(handle.index, capture);
+}
+
 float CBaseRenderer::GetAspectRatio() const
 {
   return m_sourceFrameRatio;
