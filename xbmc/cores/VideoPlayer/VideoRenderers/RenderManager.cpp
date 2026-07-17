@@ -1266,10 +1266,10 @@ bool CRenderManager::AddVideoPicture(
         FS_NONE,
         PRESENT_METHOD_SINGLE);
 
-    if (!TransitionSlot(submittingFrame,
+    if (TransitionSlot(submittingFrame,
                         RenderSlotState::FREE,
                         RenderSlotState::SUBMITTING,
-                        RenderSlotTransitionReason::SUBMISSION_RESERVATION))
+                        RenderSlotTransitionReason::SUBMISSION_RESERVATION) != RenderSlotTransitionResult::SUCCESS)
     {
       return false;
     }
@@ -1343,10 +1343,10 @@ bool CRenderManager::AddVideoPicture(
       displayField,
       presentmethod);
 
-  if (!TransitionSlot(queuedFrame,
+  if (TransitionSlot(queuedFrame,
                       RenderSlotState::SUBMITTING,
                       RenderSlotState::QUEUED,
-                      RenderSlotTransitionReason::SUBMISSION_ACCEPTED))
+                      RenderSlotTransitionReason::SUBMISSION_ACCEPTED) != RenderSlotTransitionResult::SUCCESS)
   {
     CLog::LogF(LOGERROR,
                "SLOTREGISTRY renderer submission commit failed frame={}",
@@ -1365,10 +1365,10 @@ bool CRenderManager::AddVideoPicture(
         slot.presentation.has_value() &&
         slot.presentation->handle == handle)
     {
-      if (!TransitionSlot(queuedFrame,
+      if (TransitionSlot(queuedFrame,
                           RenderSlotState::SUBMITTING,
                           RenderSlotState::FREE,
-                          RenderSlotTransitionReason::SUBMISSION_CANCELLATION))
+                          RenderSlotTransitionReason::SUBMISSION_CANCELLATION) != RenderSlotTransitionResult::SUCCESS)
       {
         CLog::LogF(LOGERROR,
                    "SLOTREGISTRY renderer submission cancellation failed frame={}",
@@ -2208,7 +2208,7 @@ void CRenderManager::CommitSlotTransition(
   }
 }
 
-bool CRenderManager::TransitionSlot(
+CRenderManager::RenderSlotTransitionResult CRenderManager::TransitionSlot(
     const PresentationFrame& frame,
     RenderSlotState expected,
     RenderSlotState next,
@@ -2222,7 +2222,7 @@ bool CRenderManager::TransitionSlot(
                "SLOTREGISTRY transition rejected invalid frame={} reason={}",
                frame.ToString(),
                SlotTransitionReasonName(reason));
-    return false;
+    return RenderSlotTransitionResult::INVALID_FRAME;
   }
 
   RenderSlotRecord& slot = m_slots[handle.index];
@@ -2237,7 +2237,7 @@ bool CRenderManager::TransitionSlot(
                static_cast<int>(slot.state),
                static_cast<int>(next),
                SlotTransitionReasonName(reason));
-    return false;
+    return RenderSlotTransitionResult::SOURCE_MISMATCH;
   }
 
   if (!IsSlotTransitionAllowed(expected, next))
@@ -2249,7 +2249,7 @@ bool CRenderManager::TransitionSlot(
                static_cast<int>(expected),
                static_cast<int>(next),
                SlotTransitionReasonName(reason));
-    return false;
+    return RenderSlotTransitionResult::ILLEGAL_EDGE;
   }
 
   if (slot.presentation.has_value() &&
@@ -2261,7 +2261,7 @@ bool CRenderManager::TransitionSlot(
                handle.ToString(),
                slot.presentation->handle.ToString(),
                SlotTransitionReasonName(reason));
-    return false;
+    return RenderSlotTransitionResult::STALE_GENERATION;
   }
 
   CommitSlotTransition(frame, next);
@@ -2274,7 +2274,7 @@ bool CRenderManager::TransitionSlot(
              static_cast<int>(next),
              SlotTransitionReasonName(reason));
 
-  return true;
+  return RenderSlotTransitionResult::SUCCESS;
 }
 
 bool CRenderManager::ReplaceCurrentWithQueued(
@@ -2762,10 +2762,10 @@ bool CRenderManager::ReleaseRetiringFrame(
     return false;
   }
 
-  if (!TransitionSlot(frame,
+  if (TransitionSlot(frame,
                       RenderSlotState::RETIRING,
                       RenderSlotState::FREE,
-                      RenderSlotTransitionReason::BACKEND_RETIREMENT_COMPLETE))
+                      RenderSlotTransitionReason::BACKEND_RETIREMENT_COMPLETE) != RenderSlotTransitionResult::SUCCESS)
   {
     CLog::LogF(LOGERROR,
                "SLOTREGISTRY terminal release refused frame={}",
@@ -2821,30 +2821,30 @@ bool CRenderManager::RetirePresentationFrame(
   switch (slot.state)
   {
     case RenderSlotState::QUEUED:
-      if (!TransitionSlot(frame,
+      if (TransitionSlot(frame,
                           RenderSlotState::QUEUED,
                           RenderSlotState::RETIRING,
-                          RenderSlotTransitionReason::RETIRE_QUEUED_PRESENTATION))
+                          RenderSlotTransitionReason::RETIRE_QUEUED_PRESENTATION) != RenderSlotTransitionResult::SUCCESS)
       {
         return false;
       }
       break;
 
     case RenderSlotState::PRESENT_CURRENT:
-      if (!TransitionSlot(frame,
+      if (TransitionSlot(frame,
                           RenderSlotState::PRESENT_CURRENT,
                           RenderSlotState::RETIRING,
-                          RenderSlotTransitionReason::RETIRE_CURRENT_PRESENTATION))
+                          RenderSlotTransitionReason::RETIRE_CURRENT_PRESENTATION) != RenderSlotTransitionResult::SUCCESS)
       {
         return false;
       }
       break;
 
     case RenderSlotState::PRESENT_PAST:
-      if (!TransitionSlot(frame,
+      if (TransitionSlot(frame,
                           RenderSlotState::PRESENT_PAST,
                           RenderSlotState::RETIRING,
-                          RenderSlotTransitionReason::RETIRE_PAST_PRESENTATION))
+                          RenderSlotTransitionReason::RETIRE_PAST_PRESENTATION) != RenderSlotTransitionResult::SUCCESS)
       {
         return false;
       }

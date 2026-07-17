@@ -324,6 +324,15 @@ protected:
     RETIRE_PAST_PRESENTATION,
   };
 
+  enum class RenderSlotTransitionResult
+  {
+    SUCCESS,
+    INVALID_FRAME,
+    SOURCE_MISMATCH,
+    ILLEGAL_EDGE,
+    STALE_GENERATION,
+  };
+
   struct RenderSlotRecord
   {
     RenderSlotState state{RenderSlotState::UNAVAILABLE};
@@ -385,10 +394,11 @@ protected:
                                       RenderSlotState to);
   void CommitSlotTransition(const PresentationFrame& frame,
                             RenderSlotState next);
-  bool TransitionSlot(const PresentationFrame& frame,
-                      RenderSlotState expected,
-                      RenderSlotState next,
-                      RenderSlotTransitionReason reason);
+  RenderSlotTransitionResult TransitionSlot(
+      const PresentationFrame& frame,
+      RenderSlotState expected,
+      RenderSlotState next,
+      RenderSlotTransitionReason reason);
   bool ReplaceCurrentWithQueued(const PresentationFrame& current,
                                 const PresentationFrame& queued,
                                 RenderSlotTransitionReason reason);
