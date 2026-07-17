@@ -57,9 +57,10 @@ std::string CRenderManager::PresentationFrame::ToString() const
         "invalid frame timeline={} -> {}", identity.timelineGeneration, handle.ToString());
   }
 
-  return StringUtils::Format("frame {}:{} timeline={} -> {}",
+  return StringUtils::Format("frame {}:{} packet={} timeline={} -> {}",
                              identity.epoch,
                              identity.sequence,
+                             sourcePacketSequence,
                              identity.timelineGeneration,
                              handle.ToString());
 }
@@ -1261,6 +1262,7 @@ bool CRenderManager::AddVideoPicture(
     handle = {index, generation};
     const PresentationFrame submittingFrame = PresentationFrame::Create(
         picture.identity,
+        picture.sourcePacketSequence,
         handle,
         picture.pts,
         FS_NONE,
@@ -1338,6 +1340,7 @@ bool CRenderManager::AddVideoPicture(
 
   const PresentationFrame queuedFrame = PresentationFrame::Create(
       picture.identity,
+      picture.sourcePacketSequence,
       handle,
       picture.pts,
       displayField,

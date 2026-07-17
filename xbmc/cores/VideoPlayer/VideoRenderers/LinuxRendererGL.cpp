@@ -333,11 +333,13 @@ void CLinuxRendererGL::AddVideoPicture(const VideoPicture& picture,
 {
   CPictureBuffer &buf = m_buffers[index];
     CLog::LogF(LOGDEBUG,
-               "FRAMEOWNER renderer-add slot={} generation={} epoch={} sequence={} timeline={}",
+               "FRAMEOWNER renderer-add slot={} generation={} epoch={} sequence={} "
+               "packet={} timeline={}",
                index,
                generation,
                picture.identity.epoch,
                picture.identity.sequence,
+               picture.sourcePacketSequence,
                picture.identity.timelineGeneration);
 
   if (buf.videoBuffer)
@@ -348,6 +350,7 @@ void CLinuxRendererGL::AddVideoPicture(const VideoPicture& picture,
   buf.videoBuffer = picture.videoBuffer;
   buf.videoBuffer->Acquire();
   buf.identity = picture.identity;
+  buf.sourcePacketSequence = picture.sourcePacketSequence;
   buf.generation = generation;
   buf.loaded = false;
 
@@ -383,6 +386,7 @@ void CLinuxRendererGL::ReleaseBuffer(int idx)
 
     buf.generation = 0;
     buf.identity.Reset();
+    buf.sourcePacketSequence = 0;
   }
 
 bool CLinuxRendererGL::ReleaseBuffer(

@@ -219,6 +219,7 @@ protected:
 
     CVideoBuffer *videoBuffer;
     VideoPictureIdentity identity;
+    uint64_t sourcePacketSequence{0};
     uint64_t generation{0};
     bool loaded;
 
