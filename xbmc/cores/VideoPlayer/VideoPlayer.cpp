@@ -3003,6 +3003,19 @@ void CVideoPlayer::HandleMessages()
     {
       CDVDMsgPlayerSeek& msg(*std::static_pointer_cast<CDVDMsgPlayerSeek>(pMsg));
 
+      CLog::Log(
+          LOGWARNING,
+          "SEEKTRACE request targetMs={} backward={} accurate={} sync={} trickplay={} "
+          "relative={} timeline={} clock={:.3f}",
+          msg.GetTime(),
+          msg.GetBackward(),
+          msg.GetAccurate(),
+          msg.GetSync(),
+          msg.GetTrickPlay(),
+          msg.GetRelative(),
+          m_clock.GetTimelineGeneration(),
+          m_clock.GetClock());
+
       if (!m_State.canseek)
       {
         m_processInfo->SetStateSeeking(false);
@@ -3065,7 +3078,24 @@ void CVideoPlayer::HandleMessages()
         m_State.dts = start;
         m_State.lastSeek = m_clock.GetAbsoluteClock();
 
+        CLog::Log(
+            LOGWARNING,
+            "SEEKTRACE demux-complete targetMs={} startPts={:.3f} backward={} "
+            "accurate={} sync={} timelineBeforeFlush={}",
+            time,
+            start,
+            msg.GetBackward(),
+            msg.GetAccurate(),
+            msg.GetSync(),
+            m_clock.GetTimelineGeneration());
+
         FlushBuffers(start, msg.GetAccurate(), msg.GetSync());
+
+        CLog::Log(LOGWARNING,
+                  "SEEKTRACE flush-complete targetMs={} startPts={:.3f} timeline={}",
+                  time,
+                  start,
+                  m_clock.GetTimelineGeneration());
       }
       else if (m_pDemuxer)
       {
@@ -3076,7 +3106,21 @@ void CVideoPlayer::HandleMessages()
 
         m_State.dts = start;
 
+        CLog::Log(
+            LOGWARNING,
+            "SEEKTRACE demux-fallback targetMs={} startPts={:.3f} timelineBeforeFlush={}",
+            time,
+            start,
+            m_clock.GetTimelineGeneration());
+
         FlushBuffers(start, false, true);
+
+        CLog::Log(LOGWARNING,
+                  "SEEKTRACE fallback-flush-complete targetMs={} startPts={:.3f} timeline={}",
+                  time,
+                  start,
+                  m_clock.GetTimelineGeneration());
+
         if (m_playSpeed != DVD_PLAYSPEED_PAUSE)
         {
           SetPlaySpeed(DVD_PLAYSPEED_NORMAL);
