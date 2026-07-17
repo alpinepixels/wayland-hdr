@@ -85,6 +85,11 @@ public:
   {
     AddVideoPicture(picture, index);
   }
+  virtual void AddVideoPicture(const VideoPicture& picture,
+                               const RenderFrameHandle& handle)
+  {
+    AddVideoPicture(picture, handle.index, handle.generation);
+  }
 
   virtual bool IsPictureIdentityCurrent(
       int /*idx*/,

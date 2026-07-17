@@ -1275,7 +1275,7 @@ bool CRenderManager::AddVideoPicture(
     }
 
     m_backendHandles[index] = handle;
-    m_pRenderer->AddVideoPicture(picture, index, generation);
+    m_pRenderer->AddVideoPicture(picture, handle);
   }
 
   // set fieldsync if picture is interlaced
