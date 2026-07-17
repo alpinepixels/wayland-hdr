@@ -1551,6 +1551,10 @@ void CVideoPlayer::Prepare()
                   starttime.count());
     }
 
+    CLog::Log(LOGWARNING,
+              "CLOCKOWNER request reason=startup-position pts={} timeline={}",
+              DVD_MSEC_TO_TIME(starttime.count()),
+              m_clock.GetTimelineGeneration());
     m_clock.Discontinuity(DVD_MSEC_TO_TIME(starttime.count()));
   }
 
@@ -1816,6 +1820,10 @@ void CVideoPlayer::Process()
       }
       if (m_dvd.syncClock)
       {
+        CLog::Log(LOGWARNING,
+                  "CLOCKOWNER request reason=dvd-menu-sync pts={} timeline={}",
+                  pPacket->dts,
+                  m_clock.GetTimelineGeneration());
         m_clock.Discontinuity(pPacket->dts);
         m_dvd.syncClock = false;
       }
@@ -2288,6 +2296,22 @@ void CVideoPlayer::HandlePlaySpeed()
         clock = m_CurrentVideo.starttime - m_CurrentVideo.cachetotal;
       }
 
+      CLog::Log(
+          LOGWARNING,
+          "CLOCKOWNER request reason=stream-sync pts={} timeline={} "
+          "audioStart={} audioCache={} audioTotal={} audioPackets={} "
+          "videoStart={} videoCache={} videoTotal={} videoPackets={} paused={}",
+          clock,
+          m_clock.GetTimelineGeneration(),
+          m_CurrentAudio.starttime,
+          m_CurrentAudio.cachetime,
+          m_CurrentAudio.cachetotal,
+          m_CurrentAudio.packets,
+          m_CurrentVideo.starttime,
+          m_CurrentVideo.cachetime,
+          m_CurrentVideo.cachetotal,
+          m_CurrentVideo.packets,
+          m_playSpeed == DVD_PLAYSPEED_PAUSE);
       m_clock.Discontinuity(clock);
       m_CurrentAudio.syncState = IDVDStreamPlayer::SYNC_INSYNC;
       m_CurrentAudio.avsync = CCurrentStream::AV_SYNC_NONE;
@@ -4572,8 +4596,17 @@ void CVideoPlayer::FlushBuffers(double pts,
     }
   }
 
-  if(pts != DVD_NOPTS_VALUE && sync)
+  if (pts != DVD_NOPTS_VALUE && sync)
+  {
+    CLog::Log(LOGWARNING,
+              "CLOCKOWNER request reason=flush-target pts={} timeline={} accurate={} "
+              "policy={}",
+              pts,
+              m_clock.GetTimelineGeneration(),
+              accurate,
+              videoPolicy == VideoFlushPolicy::PRESERVE ? "preserve" : "invalidate");
     m_clock.Discontinuity(pts);
+  }
   UpdatePlayState(0);
 
   m_demuxerSpeed = DVD_PLAYSPEED_NORMAL;

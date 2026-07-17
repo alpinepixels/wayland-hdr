@@ -579,7 +579,20 @@ bool CVideoPlayerAudio::ProcessDecoderOutput(DVDAudioFrame &audioframe)
 
     if (std::abs(syncerror) > DVD_MSEC_TO_TIME(m_disconAdjustTimeMs))
     {
+      CLog::Log(LOGWARNING,
+                "CLOCKOWNER request reason=audio-error-adjust error={} thresholdMs={} "
+                "timeline={}",
+                syncerror,
+                m_disconAdjustTimeMs,
+                m_pClock->GetTimelineGeneration());
+
       double correction = m_pClock->ErrorAdjust(syncerror, "CVideoPlayerAudio::OutputPacket");
+
+      CLog::Log(LOGWARNING,
+                "CLOCKOWNER result reason=audio-error-adjust correction={} timeline={}",
+                correction,
+                m_pClock->GetTimelineGeneration());
+
       if (correction != 0)
       {
         m_audioSink.SetSyncErrorCorrection(-correction);

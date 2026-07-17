@@ -1184,6 +1184,17 @@ CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture(const VideoPict
 
   if (forceNextPicture)
   {
+    CLog::Log(
+        LOGWARNING,
+        "CLOCKOWNER request reason=recovery-picture pts={} timeline={} "
+        "epoch={} decodedSequence={} packetSequence={} boundary={}",
+        pPicture->pts,
+        m_pClock->GetTimelineGeneration(),
+        pPicture->identity.epoch,
+        pPicture->identity.sequence,
+        pPicture->sourcePacketSequence,
+        m_recoveryBoundaryPts);
+
     m_pClock->Discontinuity(pPicture->pts);
     m_renderManager.ShowVideo(true);
 
@@ -1198,7 +1209,7 @@ CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture(const VideoPict
 
   iPlayingClock = m_pClock->GetClock(iCurrentClock, false); // snapshot current clock
 
-  if (m_forceNextPicture)
+  if (forceNextPicture)
   {
     CLog::Log(LOGDEBUG,
               "VIDEOTIMING output frame={}:{} timeline={} pts={:.3f} "
