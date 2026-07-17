@@ -309,6 +309,21 @@ protected:
     RETIRING,
   };
 
+  enum class RenderSlotTransitionReason
+  {
+    SUBMISSION_RESERVATION,
+    SUBMISSION_ACCEPTED,
+    SUBMISSION_CANCELLATION,
+    RETAIN_SKIPPED_LATE_FRAME,
+    SELECT_DUE_FRAME,
+    RETAIN_CURRENT_NEAR_DUE,
+    SELECT_FIRST_NEAR_DUE,
+    BACKEND_RETIREMENT_COMPLETE,
+    RETIRE_QUEUED_PRESENTATION,
+    RETIRE_CURRENT_PRESENTATION,
+    RETIRE_PAST_PRESENTATION,
+  };
+
   struct RenderSlotRecord
   {
     RenderSlotState state{RenderSlotState::UNAVAILABLE};
@@ -364,6 +379,8 @@ protected:
       const VideoPictureIdentity& identity,
       PresentationRequestType request) const;
 
+  static const char* SlotTransitionReasonName(
+      RenderSlotTransitionReason reason);
   static bool IsSlotTransitionAllowed(RenderSlotState from,
                                       RenderSlotState to);
   void CommitSlotTransition(const PresentationFrame& frame,
@@ -371,16 +388,16 @@ protected:
   bool TransitionSlot(const PresentationFrame& frame,
                       RenderSlotState expected,
                       RenderSlotState next,
-                      const char* reason);
+                      RenderSlotTransitionReason reason);
   bool ReplaceCurrentWithQueued(const PresentationFrame& current,
                                 const PresentationFrame& queued,
-                                const char* reason);
+                                RenderSlotTransitionReason reason);
   bool RetainCurrentAndPresentQueued(const PresentationFrame& current,
                                      const PresentationFrame& queued,
-                                     const char* reason);
+                                     RenderSlotTransitionReason reason);
   bool RetainSkippedQueuedFrame(const PresentationFrame& previousPast,
                                 const PresentationFrame& skipped,
-                                const char* reason);
+                                RenderSlotTransitionReason reason);
   void ValidateSlotRegistry() const;
   void ValidateCompatibilityViews() const;
   bool ReleaseRetiringFrame(const PresentationFrame& frame);

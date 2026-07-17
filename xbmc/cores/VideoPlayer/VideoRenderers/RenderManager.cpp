@@ -1269,7 +1269,7 @@ bool CRenderManager::AddVideoPicture(
     if (!TransitionSlot(submittingFrame,
                         RenderSlotState::FREE,
                         RenderSlotState::SUBMITTING,
-                        "renderer submission reservation"))
+                        RenderSlotTransitionReason::SUBMISSION_RESERVATION))
     {
       return false;
     }
@@ -1346,7 +1346,7 @@ bool CRenderManager::AddVideoPicture(
   if (!TransitionSlot(queuedFrame,
                       RenderSlotState::SUBMITTING,
                       RenderSlotState::QUEUED,
-                      "renderer submission accepted"))
+                      RenderSlotTransitionReason::SUBMISSION_ACCEPTED))
   {
     CLog::LogF(LOGERROR,
                "SLOTREGISTRY renderer submission commit failed frame={}",
@@ -1368,7 +1368,7 @@ bool CRenderManager::AddVideoPicture(
       if (!TransitionSlot(queuedFrame,
                           RenderSlotState::SUBMITTING,
                           RenderSlotState::FREE,
-                          "renderer submission cancellation"))
+                          RenderSlotTransitionReason::SUBMISSION_CANCELLATION))
       {
         CLog::LogF(LOGERROR,
                    "SLOTREGISTRY renderer submission cancellation failed frame={}",
@@ -1813,7 +1813,7 @@ CRenderManager::BufferWaitResult CRenderManager::WaitForBuffer(
 
         if (!RetainSkippedQueuedFrame(previousPast,
                                       skippedFrame,
-                                      "retain skipped late frame"))
+                                      RenderSlotTransitionReason::RETAIN_SKIPPED_LATE_FRAME))
         {
           CLog::LogF(
               LOGERROR,
@@ -1852,7 +1852,7 @@ CRenderManager::BufferWaitResult CRenderManager::WaitForBuffer(
 
      if (!ReplaceCurrentWithQueued(previousFrame,
                                    selectedFrame,
-                                   "select due frame for presentation"))
+                                   RenderSlotTransitionReason::SELECT_DUE_FRAME))
      {
        CLog::LogF(LOGERROR,
                   "SLOTREGISTRY presentation replacement refused current={} queued={}",
@@ -1911,11 +1911,11 @@ CRenderManager::BufferWaitResult CRenderManager::WaitForBuffer(
             ? RetainCurrentAndPresentQueued(
                   previousFrame,
                   nextFrame,
-                  "retain current for near-due presentation")
+                  RenderSlotTransitionReason::RETAIN_CURRENT_NEAR_DUE)
             : ReplaceCurrentWithQueued(
                   previousFrame,
                   nextFrame,
-                  "select first near-due presentation");
+                  RenderSlotTransitionReason::SELECT_FIRST_NEAR_DUE);
 
     if (!transitionAccepted)
     {
@@ -2123,6 +2123,38 @@ int CRenderManager::CountSlots(RenderSlotState state) const
   return count;
 }
 
+const char* CRenderManager::SlotTransitionReasonName(
+    RenderSlotTransitionReason reason)
+{
+  switch (reason)
+  {
+    case RenderSlotTransitionReason::SUBMISSION_RESERVATION:
+      return "renderer submission reservation";
+    case RenderSlotTransitionReason::SUBMISSION_ACCEPTED:
+      return "renderer submission accepted";
+    case RenderSlotTransitionReason::SUBMISSION_CANCELLATION:
+      return "renderer submission cancellation";
+    case RenderSlotTransitionReason::RETAIN_SKIPPED_LATE_FRAME:
+      return "retain skipped late frame";
+    case RenderSlotTransitionReason::SELECT_DUE_FRAME:
+      return "select due frame for presentation";
+    case RenderSlotTransitionReason::RETAIN_CURRENT_NEAR_DUE:
+      return "retain current for near-due presentation";
+    case RenderSlotTransitionReason::SELECT_FIRST_NEAR_DUE:
+      return "select first near-due presentation";
+    case RenderSlotTransitionReason::BACKEND_RETIREMENT_COMPLETE:
+      return "backend retirement complete";
+    case RenderSlotTransitionReason::RETIRE_QUEUED_PRESENTATION:
+      return "retire queued presentation";
+    case RenderSlotTransitionReason::RETIRE_CURRENT_PRESENTATION:
+      return "retire current presentation";
+    case RenderSlotTransitionReason::RETIRE_PAST_PRESENTATION:
+      return "retire past presentation";
+  }
+
+  return "unknown";
+}
+
 bool CRenderManager::IsSlotTransitionAllowed(
     RenderSlotState from,
     RenderSlotState to)
@@ -2176,10 +2208,11 @@ void CRenderManager::CommitSlotTransition(
   }
 }
 
-bool CRenderManager::TransitionSlot(const PresentationFrame& frame,
-                                    RenderSlotState expected,
-                                    RenderSlotState next,
-                                    const char* reason)
+bool CRenderManager::TransitionSlot(
+    const PresentationFrame& frame,
+    RenderSlotState expected,
+    RenderSlotState next,
+    RenderSlotTransitionReason reason)
 {
   const RenderFrameHandle& handle = frame.handle;
 
@@ -2188,7 +2221,7 @@ bool CRenderManager::TransitionSlot(const PresentationFrame& frame,
     CLog::LogF(LOGERROR,
                "SLOTREGISTRY transition rejected invalid frame={} reason={}",
                frame.ToString(),
-               reason);
+               SlotTransitionReasonName(reason));
     return false;
   }
 
@@ -2203,7 +2236,7 @@ bool CRenderManager::TransitionSlot(const PresentationFrame& frame,
                static_cast<int>(expected),
                static_cast<int>(slot.state),
                static_cast<int>(next),
-               reason);
+               SlotTransitionReasonName(reason));
     return false;
   }
 
@@ -2215,7 +2248,7 @@ bool CRenderManager::TransitionSlot(const PresentationFrame& frame,
                handle.generation,
                static_cast<int>(expected),
                static_cast<int>(next),
-               reason);
+               SlotTransitionReasonName(reason));
     return false;
   }
 
@@ -2227,7 +2260,7 @@ bool CRenderManager::TransitionSlot(const PresentationFrame& frame,
                handle.index,
                handle.ToString(),
                slot.presentation->handle.ToString(),
-               reason);
+               SlotTransitionReasonName(reason));
     return false;
   }
 
@@ -2239,7 +2272,7 @@ bool CRenderManager::TransitionSlot(const PresentationFrame& frame,
              handle.generation,
              static_cast<int>(expected),
              static_cast<int>(next),
-             reason);
+             SlotTransitionReasonName(reason));
 
   return true;
 }
@@ -2247,7 +2280,7 @@ bool CRenderManager::TransitionSlot(const PresentationFrame& frame,
 bool CRenderManager::ReplaceCurrentWithQueued(
     const PresentationFrame& current,
     const PresentationFrame& queued,
-    const char* reason)
+    RenderSlotTransitionReason reason)
 {
   const RenderFrameHandle& queuedHandle = queued.handle;
 
@@ -2257,7 +2290,7 @@ bool CRenderManager::ReplaceCurrentWithQueued(
     CLog::LogF(LOGERROR,
                "SLOTREGISTRY replace rejected invalid queued frame={} reason={}",
                queued.ToString(),
-               reason);
+               SlotTransitionReasonName(reason));
     return false;
   }
 
@@ -2271,7 +2304,7 @@ bool CRenderManager::ReplaceCurrentWithQueued(
                "SLOTREGISTRY replace queued mismatch frame={} state={} reason={}",
                queued.ToString(),
                static_cast<int>(queuedSlot.state),
-               reason);
+               SlotTransitionReasonName(reason));
     return false;
   }
 
@@ -2291,7 +2324,7 @@ bool CRenderManager::ReplaceCurrentWithQueued(
       CLog::LogF(LOGERROR,
                  "SLOTREGISTRY replace current and queued are identical frame={} reason={}",
                  queued.ToString(),
-                 reason);
+                 SlotTransitionReasonName(reason));
       return false;
     }
 
@@ -2303,7 +2336,7 @@ bool CRenderManager::ReplaceCurrentWithQueued(
                  "SLOTREGISTRY replace current mismatch frame={} state={} reason={}",
                  current.ToString(),
                  static_cast<int>(currentSlot->state),
-                 reason);
+                 SlotTransitionReasonName(reason));
       return false;
     }
   }
@@ -2321,7 +2354,7 @@ bool CRenderManager::ReplaceCurrentWithQueued(
                  "SLOTREGISTRY replace found unexpected current slot={} incoming={} reason={}",
                  index,
                  queued.ToString(),
-                 reason);
+                 SlotTransitionReasonName(reason));
       return false;
     }
   }
@@ -2335,7 +2368,7 @@ bool CRenderManager::ReplaceCurrentWithQueued(
              "SLOTREGISTRY replace current={} queued={} reason={}",
              current.handle.ToString(),
              queued.handle.ToString(),
-             reason);
+             SlotTransitionReasonName(reason));
 
   return true;
 }
@@ -2343,7 +2376,7 @@ bool CRenderManager::ReplaceCurrentWithQueued(
 bool CRenderManager::RetainCurrentAndPresentQueued(
     const PresentationFrame& current,
     const PresentationFrame& queued,
-    const char* reason)
+    RenderSlotTransitionReason reason)
 {
   const RenderFrameHandle& currentHandle = current.handle;
   const RenderFrameHandle& queuedHandle = queued.handle;
@@ -2354,7 +2387,7 @@ bool CRenderManager::RetainCurrentAndPresentQueued(
     CLog::LogF(LOGERROR,
                "SLOTREGISTRY retain rejected invalid current frame={} reason={}",
                current.ToString(),
-               reason);
+               SlotTransitionReasonName(reason));
     return false;
   }
 
@@ -2364,7 +2397,7 @@ bool CRenderManager::RetainCurrentAndPresentQueued(
     CLog::LogF(LOGERROR,
                "SLOTREGISTRY retain rejected invalid queued frame={} reason={}",
                queued.ToString(),
-               reason);
+               SlotTransitionReasonName(reason));
     return false;
   }
 
@@ -2373,7 +2406,7 @@ bool CRenderManager::RetainCurrentAndPresentQueued(
     CLog::LogF(LOGERROR,
                "SLOTREGISTRY retain current and queued are identical frame={} reason={}",
                queued.ToString(),
-               reason);
+               SlotTransitionReasonName(reason));
     return false;
   }
 
@@ -2388,7 +2421,7 @@ bool CRenderManager::RetainCurrentAndPresentQueued(
                "SLOTREGISTRY retain current mismatch frame={} state={} reason={}",
                current.ToString(),
                static_cast<int>(currentSlot.state),
-               reason);
+               SlotTransitionReasonName(reason));
     return false;
   }
 
@@ -2400,7 +2433,7 @@ bool CRenderManager::RetainCurrentAndPresentQueued(
                "SLOTREGISTRY retain queued mismatch frame={} state={} reason={}",
                queued.ToString(),
                static_cast<int>(queuedSlot.state),
-               reason);
+               SlotTransitionReasonName(reason));
     return false;
   }
 
@@ -2415,7 +2448,7 @@ bool CRenderManager::RetainCurrentAndPresentQueued(
                  "SLOTREGISTRY retain found unexpected current slot={} incoming={} reason={}",
                  index,
                  queued.ToString(),
-                 reason);
+                 SlotTransitionReasonName(reason));
       return false;
     }
 
@@ -2425,7 +2458,7 @@ bool CRenderManager::RetainCurrentAndPresentQueued(
                  "SLOTREGISTRY retain found occupied past slot={} incoming={} reason={}",
                  index,
                  queued.ToString(),
-                 reason);
+                 SlotTransitionReasonName(reason));
       return false;
     }
   }
@@ -2437,7 +2470,7 @@ bool CRenderManager::RetainCurrentAndPresentQueued(
              "SLOTREGISTRY retain current={} queued={} reason={}",
              currentHandle.ToString(),
              queuedHandle.ToString(),
-             reason);
+             SlotTransitionReasonName(reason));
 
   return true;
 }
@@ -2445,7 +2478,7 @@ bool CRenderManager::RetainCurrentAndPresentQueued(
 bool CRenderManager::RetainSkippedQueuedFrame(
     const PresentationFrame& previousPast,
     const PresentationFrame& skipped,
-    const char* reason)
+    RenderSlotTransitionReason reason)
 {
   const RenderFrameHandle& skippedHandle = skipped.handle;
 
@@ -2455,7 +2488,7 @@ bool CRenderManager::RetainSkippedQueuedFrame(
     CLog::LogF(LOGERROR,
                "SLOTREGISTRY skipped retention rejected invalid queued frame={} reason={}",
                skipped.ToString(),
-               reason);
+               SlotTransitionReasonName(reason));
     return false;
   }
 
@@ -2469,7 +2502,7 @@ bool CRenderManager::RetainSkippedQueuedFrame(
                "SLOTREGISTRY skipped queued mismatch frame={} state={} reason={}",
                skipped.ToString(),
                static_cast<int>(skippedSlot.state),
-               reason);
+               SlotTransitionReasonName(reason));
     return false;
   }
 
@@ -2488,7 +2521,7 @@ bool CRenderManager::RetainSkippedQueuedFrame(
       CLog::LogF(LOGERROR,
                  "SLOTREGISTRY skipped frame matches previous past frame={} reason={}",
                  skipped.ToString(),
-                 reason);
+                 SlotTransitionReasonName(reason));
       return false;
     }
 
@@ -2502,7 +2535,7 @@ bool CRenderManager::RetainSkippedQueuedFrame(
                  "SLOTREGISTRY previous past mismatch frame={} state={} reason={}",
                  previousPast.ToString(),
                  static_cast<int>(previousPastSlot->state),
-                 reason);
+                 SlotTransitionReasonName(reason));
       return false;
     }
   }
@@ -2518,7 +2551,7 @@ bool CRenderManager::RetainSkippedQueuedFrame(
                  "SLOTREGISTRY skipped retention found unexpected past slot={} incoming={} reason={}",
                  index,
                  skipped.ToString(),
-                 reason);
+                 SlotTransitionReasonName(reason));
       return false;
     }
   }
@@ -2532,7 +2565,7 @@ bool CRenderManager::RetainSkippedQueuedFrame(
              "SLOTREGISTRY retain skipped previousPast={} skipped={} reason={}",
              previousPast.handle.ToString(),
              skippedHandle.ToString(),
-             reason);
+             SlotTransitionReasonName(reason));
 
   return true;
 }
@@ -2732,7 +2765,7 @@ bool CRenderManager::ReleaseRetiringFrame(
   if (!TransitionSlot(frame,
                       RenderSlotState::RETIRING,
                       RenderSlotState::FREE,
-                      "backend retirement complete"))
+                      RenderSlotTransitionReason::BACKEND_RETIREMENT_COMPLETE))
   {
     CLog::LogF(LOGERROR,
                "SLOTREGISTRY terminal release refused frame={}",
@@ -2791,7 +2824,7 @@ bool CRenderManager::RetirePresentationFrame(
       if (!TransitionSlot(frame,
                           RenderSlotState::QUEUED,
                           RenderSlotState::RETIRING,
-                          "retire queued presentation"))
+                          RenderSlotTransitionReason::RETIRE_QUEUED_PRESENTATION))
       {
         return false;
       }
@@ -2801,7 +2834,7 @@ bool CRenderManager::RetirePresentationFrame(
       if (!TransitionSlot(frame,
                           RenderSlotState::PRESENT_CURRENT,
                           RenderSlotState::RETIRING,
-                          "retire current presentation"))
+                          RenderSlotTransitionReason::RETIRE_CURRENT_PRESENTATION))
       {
         return false;
       }
@@ -2811,7 +2844,7 @@ bool CRenderManager::RetirePresentationFrame(
       if (!TransitionSlot(frame,
                           RenderSlotState::PRESENT_PAST,
                           RenderSlotState::RETIRING,
-                          "retire past presentation"))
+                          RenderSlotTransitionReason::RETIRE_PAST_PRESENTATION))
       {
         return false;
       }
