@@ -72,13 +72,19 @@ public:
   bool IsConfigured() override { return m_bConfigured; }
   void AddVideoPicture(const VideoPicture &picture, int index) override;
   void AddVideoPicture(const VideoPicture& picture, int index, uint64_t generation) override;
+  void AddVideoPicture(const VideoPicture& picture,
+                       const RenderFrameHandle& handle) override;
   void UnInit() override;
   RendererFlushResult FlushWithDisposition(bool saveBuffers) override;
   void SetBufferSize(int numBuffers) override { m_NumYUVBuffers = numBuffers; }
   void ReleaseBuffer(int idx) override;
   bool ReleaseBuffer(int idx, uint64_t generation) override;
+  bool ReleaseBuffer(const RenderFrameHandle& handle) override;
   bool IsPictureIdentityCurrent(int idx,
                                 const VideoPictureIdentity& identity) const override;
+  bool IsPictureIdentityCurrent(
+      const RenderFrameHandle& handle,
+      const VideoPictureIdentity& identity) const override;
   void RenderUpdate(int index, int index2, bool clear, unsigned int flags, unsigned int alpha) override;
   void RenderUpdate(const RenderFrameHandle& handle,
                     const RenderFrameHandle& handle2,

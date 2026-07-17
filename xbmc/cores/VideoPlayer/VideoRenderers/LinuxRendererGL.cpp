@@ -320,6 +320,13 @@ void CLinuxRendererGL::AddVideoPicture(const VideoPicture& picture, int index)
   AddVideoPicture(picture, index, 0);
 }
 
+void CLinuxRendererGL::AddVideoPicture(
+    const VideoPicture& picture,
+    const RenderFrameHandle& handle)
+{
+  AddVideoPicture(picture, handle.index, handle.generation);
+}
+
 void CLinuxRendererGL::AddVideoPicture(const VideoPicture& picture,
                                        int index,
                                        uint64_t generation)
@@ -378,6 +385,12 @@ void CLinuxRendererGL::ReleaseBuffer(int idx)
     buf.identity.Reset();
   }
 
+bool CLinuxRendererGL::ReleaseBuffer(
+    const RenderFrameHandle& handle)
+{
+  return ReleaseBuffer(handle.index, handle.generation);
+}
+
 bool CLinuxRendererGL::ReleaseBuffer(int idx, uint64_t generation)
 {
   if (idx < 0 || idx >= NUM_BUFFERS)
@@ -425,6 +438,32 @@ bool CLinuxRendererGL::IsPictureIdentityCurrent(
            buf.identity.sequence == identity.sequence &&
            buf.identity.timelineGeneration == identity.timelineGeneration;
   }
+
+bool CLinuxRendererGL::IsPictureIdentityCurrent(
+    const RenderFrameHandle& handle,
+    const VideoPictureIdentity& identity) const
+{
+  if (!handle.QueueIndexValid(m_NumYUVBuffers) ||
+      !handle.HasGeneration())
+  {
+    CLog::LogF(LOGERROR,
+               "FRAMEOWNER refusing invalid identity handle={}",
+               handle.ToString());
+    return false;
+  }
+
+  const CPictureBuffer& buf = m_buffers[handle.index];
+  if (buf.generation != handle.generation)
+  {
+    CLog::LogF(LOGERROR,
+               "FRAMEOWNER refusing stale identity handle={} currentGeneration={}",
+               handle.ToString(),
+               buf.generation);
+    return false;
+  }
+
+  return IsPictureIdentityCurrent(handle.index, identity);
+}
 
 void CLinuxRendererGL::GetPlaneTextureSize(CYuvPlane& plane)
 {
