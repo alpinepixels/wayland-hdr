@@ -15,6 +15,8 @@
 #include "utils/log.h"
 #include "windowing/wayland/WinSystemWaylandWebOS.h"
 
+#include <iterator>
+
 #include <appswitching-control-block/AcbAPI.h>
 
 CRendererStarfish::CRendererStarfish()
@@ -162,8 +164,110 @@ void CRendererStarfish::AddVideoPicture(const VideoPicture& picture, int index)
 {
 }
 
+RendererSubmissionResult CRendererStarfish::SubmitVideoPicture(const VideoPicture& picture,
+                                                               const RenderFrameHandle& handle)
+{
+  constexpr int slotCount = static_cast<int>(std::size(m_slots));
+
+  if (!handle.QueueIndexValid(slotCount) || !handle.HasGeneration())
+  {
+    CLog::LogF(LOGERROR, "FRAMEOWNER refusing invalid Starfish submission handle={}",
+               handle.ToString());
+    return {RendererSubmissionStatus::INVALID_HANDLE, handle};
+  }
+
+  if (!picture.videoBuffer || !dynamic_cast<CStarfishVideoBuffer*>(picture.videoBuffer))
+  {
+    CLog::LogF(LOGERROR, "FRAMEOWNER refusing unsupported Starfish resource handle={}",
+               handle.ToString());
+    return {RendererSubmissionStatus::UNSUPPORTED_RESOURCE, handle};
+  }
+
+  PresentationSlot& slot = m_slots[handle.index];
+  if (slot.generation != 0)
+  {
+    CLog::LogF(LOGERROR,
+               "FRAMEOWNER refusing Starfish submission into occupied slot "
+               "handle={} currentGeneration={}",
+               handle.ToString(), slot.generation);
+    return {RendererSubmissionStatus::STALE_HANDLE, handle};
+  }
+
+  slot.identity = picture.identity;
+  slot.sourcePacketSequence = picture.sourcePacketSequence;
+  slot.generation = handle.generation;
+
+  CLog::LogF(LOGDEBUG,
+             "FRAMEOWNER Starfish submission accepted handle={} "
+             "epoch={} sequence={} packet={} timeline={}",
+             handle.ToString(), picture.identity.epoch, picture.identity.sequence,
+             picture.sourcePacketSequence, picture.identity.timelineGeneration);
+
+  return {RendererSubmissionStatus::ACCEPTED, handle};
+}
+
 void CRendererStarfish::ReleaseBuffer(int idx)
 {
+  PresentationSlot& slot = m_slots[idx];
+  slot.identity.Reset();
+  slot.sourcePacketSequence = 0;
+  slot.generation = 0;
+}
+
+bool CRendererStarfish::ReleaseBuffer(const RenderFrameHandle& handle)
+{
+  constexpr int slotCount = static_cast<int>(std::size(m_slots));
+
+  if (!handle.QueueIndexValid(slotCount) || !handle.HasGeneration())
+  {
+    CLog::LogF(LOGERROR, "FRAMEOWNER refusing invalid Starfish release handle={}",
+               handle.ToString());
+    return false;
+  }
+
+  const PresentationSlot& slot = m_slots[handle.index];
+  if (slot.generation != handle.generation)
+  {
+    CLog::LogF(LOGERROR,
+               "FRAMEOWNER refusing stale Starfish release handle={} "
+               "currentGeneration={}",
+               handle.ToString(), slot.generation);
+    return false;
+  }
+
+  ReleaseBuffer(handle.index);
+  return true;
+}
+
+RendererReleaseStatus CRendererStarfish::TryReleaseBuffer(const RenderFrameHandle& handle)
+{
+  constexpr int slotCount = static_cast<int>(std::size(m_slots));
+
+  if (!handle.QueueIndexValid(slotCount) || !handle.HasGeneration())
+    return RendererReleaseStatus::INVALID_HANDLE;
+
+  const PresentationSlot& slot = m_slots[handle.index];
+  if (slot.generation != handle.generation)
+    return RendererReleaseStatus::STALE_HANDLE;
+
+  // Starfish presentation is owned by the external webOS media pipeline.
+  // Kodi's renderer slot retains only presentation identity.
+  return ReleaseBuffer(handle) ? RendererReleaseStatus::RELEASED
+                               : RendererReleaseStatus::BACKEND_ERROR;
+}
+
+bool CRendererStarfish::IsPictureIdentityCurrent(const RenderFrameHandle& handle,
+                                                 const VideoPictureIdentity& identity) const
+{
+  constexpr int slotCount = static_cast<int>(std::size(m_slots));
+
+  if (!handle.QueueIndexValid(slotCount) || !handle.HasGeneration())
+    return false;
+
+  const PresentationSlot& slot = m_slots[handle.index];
+  return slot.generation == handle.generation && slot.identity.epoch == identity.epoch &&
+         slot.identity.sequence == identity.sequence &&
+         slot.identity.timelineGeneration == identity.timelineGeneration;
 }
 
 CRenderInfo CRendererStarfish::GetRenderInfo()
@@ -185,6 +289,9 @@ bool CRendererStarfish::RenderCapture(int index, CRenderCapture* capture)
 
 void CRendererStarfish::UnInit()
 {
+  for (int i = 0; i < static_cast<int>(std::size(m_slots)); ++i)
+    ReleaseBuffer(i);
+
   m_configured = false;
 }
 
@@ -195,10 +302,41 @@ void CRendererStarfish::Update()
 void CRendererStarfish::RenderUpdate(
     int index, int index2, bool clear, unsigned int flags, unsigned int alpha)
 {
-  if (!m_configured)
+  constexpr int slotCount = static_cast<int>(std::size(m_slots));
+
+  if (index < 0 || index >= slotCount)
+    return;
+
+  RenderUpdate({index, m_slots[index].generation}, {}, clear, flags, alpha);
+}
+
+void CRendererStarfish::RenderUpdate(const RenderFrameHandle& handle,
+                                     const RenderFrameHandle& handle2,
+                                     bool clear,
+                                     unsigned int flags,
+                                     unsigned int alpha)
+{
+  constexpr int slotCount = static_cast<int>(std::size(m_slots));
+
+  if (!handle.QueueIndexValid(slotCount) || !handle.HasGeneration())
   {
+    CLog::LogF(LOGERROR, "FRAMEOWNER refusing invalid Starfish render handle={}",
+               handle.ToString());
     return;
   }
+
+  const PresentationSlot& slot = m_slots[handle.index];
+  if (slot.generation != handle.generation)
+  {
+    CLog::LogF(LOGERROR,
+               "FRAMEOWNER refusing stale Starfish render handle={} "
+               "currentGeneration={}",
+               handle.ToString(), slot.generation);
+    return;
+  }
+
+  if (!m_configured)
+    return;
 
   ManageRenderArea();
 }
