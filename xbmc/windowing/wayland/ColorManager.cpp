@@ -12,6 +12,7 @@
 #include "DVDCodecs/Video/DVDVideoCodec.h"
 #include "Registry.h"
 #include "ServiceBroker.h"
+#include "WinEventsWayland.h"
 #include "commons/ilog.h"
 #include "utils/Map.h"
 #include "utils/log.h"
@@ -223,7 +224,7 @@ public:
 
 using namespace KODI::WINDOWING::WAYLAND;
 
-CColorManager::CColorManager(CConnection& connection)
+CColorManager::CColorManager(CConnection& connection) : m_connection(connection)
 {
   CRegistry registry{connection};
   registry.RequestSingleton(m_colorManager, 1, 1, false);
@@ -288,10 +289,11 @@ bool CColorManager::SetHDR(const VideoPicture* videoPicture)
     return false;
   }
 
-  m_colorManagementSurface.unset_image_description();
-
   if (!videoPicture)
+  {
+    m_colorManagementSurface.unset_image_description();
     return false;
+  }
 
   if (!CServiceBroker::GetWinSystem()->IsHDRDisplaySettingEnabled())
   {
@@ -302,8 +304,21 @@ bool CColorManager::SetHDR(const VideoPicture* videoPicture)
   if (!m_compositorFeatures.IsSupported(wayland::color_manager_v1_feature::parametric))
     return false;
 
+  constexpr auto renderIntent = wayland::color_manager_v1_render_intent::perceptual;
+  if (!m_compositorIntents.IsSupported(renderIntent))
+  {
+    CLog::Log(LOGINFO, "Compositor doesn't support perceptual rendering intent, HDR disabled");
+    return false;
+  }
+
+  // Keep creation events off the default queue until their handlers are
+  // installed. Runtime Wayland dispatch otherwise races object construction.
+  auto descriptionQueue = m_connection.GetDisplay().create_queue();
+  auto colorManagerProxy = m_colorManager.proxy_create_wrapper();
+  colorManagerProxy.set_queue(descriptionQueue);
+
   wayland::image_description_creator_params_v1_t descriptionCreator =
-      m_colorManager.create_parametric_creator();
+      colorManagerProxy.create_parametric_creator();
 
   const auto transferFunction = ffmpegToWaylandTFMap.get(videoPicture->color_transfer);
   if (transferFunction)
@@ -349,8 +364,38 @@ bool CColorManager::SetHDR(const VideoPicture* videoPicture)
   SetDisplayMetadata(descriptionCreator, videoPicture);
   SetLightMetadata(descriptionCreator, videoPicture);
 
-  m_colorManagementSurface.set_image_description(
-      descriptionCreator.create(), wayland::color_manager_v1_render_intent::perceptual);
+  wayland::image_description_v1_t imageDescription = descriptionCreator.create();
+
+  bool ready = false;
+  bool failed = false;
+
+  imageDescription.on_ready() = [&](uint32_t)
+  {
+    ready = true;
+  };
+  imageDescription.on_failed() =
+      [&](wayland::image_description_v1_cause cause, const std::string& message)
+  {
+    failed = true;
+    CLog::Log(LOGERROR,
+              "Failed to create Wayland image description: cause={} message={}",
+              static_cast<uint32_t>(cause), message);
+  };
+
+  // The protocol forbids attaching an image description before its ready
+  // event. Dispatch the private queue on the established Wayland event thread.
+  CWinEventsWayland::RoundtripQueue(descriptionQueue);
+
+  if (!ready || failed)
+  {
+    if (!failed)
+      CLog::Log(LOGERROR, "Wayland image description did not become ready");
+    return false;
+  }
+
+  // set_image_description replaces the pending surface state and has copy
+  // semantics, so the ready description may be released after this request.
+  m_colorManagementSurface.set_image_description(imageDescription, renderIntent);
 
   return true;
 }

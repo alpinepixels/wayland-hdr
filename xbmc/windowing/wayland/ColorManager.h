@@ -55,6 +55,8 @@ private:
   Supported<wayland::color_manager_v1_transfer_function> m_compositorTFs;
   Supported<wayland::color_manager_v1_primaries> m_compositorPrimaries;
 
+  CConnection& m_connection;
+
   wayland::color_manager_v1_t m_colorManager;
   wayland::color_management_surface_v1_t m_colorManagementSurface;
   wayland::color_management_output_v1_t m_output;
