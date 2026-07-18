@@ -43,8 +43,7 @@ struct render_details
   }
 };
 
-static std::vector<render_details> RenderMethodDetails =
-{
+static std::vector<render_details> RenderMethodDetails = {
   render_details::get<CRendererSoftware>(RENDER_SW, "Software"),
   render_details::get<CRendererShaders>(RENDER_PS, "Pixel Shaders"),
   render_details::get<CRendererDXVA>(RENDER_DXVA, "DXVA"),
@@ -74,7 +73,8 @@ CWinRenderer::~CWinRenderer()
 
 CRendererBase* CWinRenderer::SelectRenderer(const VideoPicture& picture)
 {
-  int iRequestedMethod = CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(CSettings::SETTING_VIDEOPLAYER_RENDERMETHOD);
+  int iRequestedMethod = CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(
+      CSettings::SETTING_VIDEOPLAYER_RENDERMETHOD);
   CLog::LogF(LOGDEBUG, "requested render method: {}", iRequestedMethod);
 
   std::map<RenderMethod, int> weights;
@@ -163,10 +163,10 @@ bool CWinRenderer::Configure(const VideoPicture &picture, float fps, unsigned in
   m_sourceHeight      = picture.iHeight;
   m_renderOrientation = orientation;
   m_fps = fps;
-  m_iFlags = GetFlagsChromaPosition(picture.chroma_position)
-           | GetFlagsColorMatrix(picture.color_space, picture.iWidth, picture.iHeight)
-           | GetFlagsColorPrimaries(picture.color_primaries)
-           | GetFlagsStereoMode(picture.stereoMode);
+  m_iFlags = GetFlagsChromaPosition(picture.chroma_position) |
+             GetFlagsColorMatrix(picture.color_space, picture.iWidth, picture.iHeight) |
+             GetFlagsColorPrimaries(picture.color_primaries) |
+             GetFlagsStereoMode(picture.stereoMode);
   m_format = picture.videoBuffer->GetFormat();
 
   // calculate the input frame aspect ratio
@@ -195,6 +195,53 @@ void CWinRenderer::AddVideoPicture(const VideoPicture &picture, int index)
   m_renderer->AddVideoPicture(picture, index);
 }
 
+RendererSubmissionResult CWinRenderer::SubmitVideoPicture(const VideoPicture& picture,
+                                                          const RenderFrameHandle& handle)
+{
+  if (!handle.QueueIndexValid(NUM_BUFFERS) || !handle.HasGeneration())
+  {
+    CLog::LogF(LOGERROR, "FRAMEOWNER refusing invalid Windows submission handle={}",
+               handle.ToString());
+    return {RendererSubmissionStatus::INVALID_HANDLE, handle};
+  }
+
+  if (!m_bConfigured || !m_renderer || !picture.videoBuffer)
+  {
+    CLog::LogF(LOGERROR, "FRAMEOWNER refusing unsupported Windows submission handle={}",
+               handle.ToString());
+    return {RendererSubmissionStatus::UNSUPPORTED_RESOURCE, handle};
+  }
+
+  BUFFER& slot = m_buffers[handle.index];
+  if (slot.generation != 0)
+  {
+    CLog::LogF(LOGERROR,
+               "FRAMEOWNER refusing Windows submission into occupied slot "
+               "handle={} currentGeneration={}",
+               handle.ToString(), slot.generation);
+    return {RendererSubmissionStatus::STALE_HANDLE, handle};
+  }
+
+  if (!m_renderer->SubmitVideoPicture(picture, handle.index))
+  {
+    CLog::LogF(LOGERROR, "FRAMEOWNER Windows backend rejected submission handle={}",
+               handle.ToString());
+    return {RendererSubmissionStatus::UNSUPPORTED_RESOURCE, handle};
+  }
+
+  slot.identity = picture.identity;
+  slot.sourcePacketSequence = picture.sourcePacketSequence;
+  slot.generation = handle.generation;
+
+  CLog::LogF(LOGDEBUG,
+             "FRAMEOWNER Windows submission accepted handle={} "
+             "epoch={} sequence={} packet={} timeline={}",
+             handle.ToString(), picture.identity.epoch, picture.identity.sequence,
+             picture.sourcePacketSequence, picture.identity.timelineGeneration);
+
+  return {RendererSubmissionStatus::ACCEPTED, handle};
+}
+
 void CWinRenderer::Update()
 {
   if (!m_bConfigured)
@@ -204,9 +251,36 @@ void CWinRenderer::Update()
   m_renderer->ManageTextures();
 }
 
-void CWinRenderer::RenderUpdate(int index, int index2, bool clear, unsigned int flags, unsigned int alpha)
+void CWinRenderer::RenderUpdate(
+    int index, int index2, bool clear, unsigned int flags, unsigned int alpha)
 {
-  if (!m_bConfigured)
+  if (index < 0 || index >= NUM_BUFFERS)
+    return;
+
+  RenderUpdate({index, m_buffers[index].generation}, {}, clear, flags, alpha);
+}
+
+void CWinRenderer::RenderUpdate(const RenderFrameHandle& handle,
+                                const RenderFrameHandle& handle2,
+                                bool clear,
+                                unsigned int flags,
+                                unsigned int alpha)
+{
+  if (!handle.QueueIndexValid(NUM_BUFFERS) || !handle.HasGeneration())
+  {
+    CLog::LogF(LOGERROR, "FRAMEOWNER refusing invalid Windows render handle={}", handle.ToString());
+    return;
+  }
+
+  const BUFFER& slot = m_buffers[handle.index];
+  if (slot.generation != handle.generation)
+  {
+    CLog::LogF(LOGERROR, "FRAMEOWNER refusing stale Windows render handle={} currentGeneration={}",
+               handle.ToString(), slot.generation);
+    return;
+  }
+
+  if (!m_bConfigured || !m_renderer)
     return;
 
   if (clear)
@@ -215,8 +289,8 @@ void CWinRenderer::RenderUpdate(int index, int index2, bool clear, unsigned int 
   DX::Windowing()->SetAlphaBlendEnable(alpha < 255);
 
   ManageRenderArea();
-  m_renderer->Render(index, index2, DX::Windowing()->GetBackBuffer(), m_sourceRect, m_destRect,
-                     GetScreenRect(), flags);
+  m_renderer->Render(handle.index, handle2.index, DX::Windowing()->GetBackBuffer(), m_sourceRect,
+                     m_destRect, GetScreenRect(), flags);
   DX::Windowing()->SetAlphaBlendEnable(true);
 }
 
@@ -228,7 +302,8 @@ bool CWinRenderer::RenderCapture(int index, CRenderCapture* capture)
   capture->BeginRender();
   if (capture->GetState() != CAPTURESTATE_FAILED)
   {
-    const CRect destRect(0, 0, static_cast<float>(capture->GetWidth()), static_cast<float>(capture->GetHeight()));
+    const CRect destRect(0, 0, static_cast<float>(capture->GetWidth()),
+                         static_cast<float>(capture->GetHeight()));
 
     auto cap = static_cast<CRenderCaptureDX*>(capture);
 
@@ -261,15 +336,32 @@ void CWinRenderer::UnInit()
   std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
 
   m_renderer.reset();
+  for (BUFFER& slot : m_buffers)
+  {
+    slot.identity.Reset();
+    slot.sourcePacketSequence = 0;
+    slot.generation = 0;
+  }
   m_bConfigured = false;
 }
 
 bool CWinRenderer::Flush(bool saveBuffers)
 {
-  if (!m_bConfigured)
+  if (!m_bConfigured || !m_renderer)
     return false;
 
-  return m_renderer->Flush(saveBuffers);
+  const bool flushed = m_renderer->Flush(saveBuffers);
+  if (!saveBuffers)
+  {
+    for (BUFFER& slot : m_buffers)
+    {
+      slot.identity.Reset();
+      slot.sourcePacketSequence = 0;
+      slot.generation = 0;
+    }
+  }
+
+  return flushed && saveBuffers;
 }
 
 bool CWinRenderer::Supports(ERENDERFEATURE feature) const
@@ -314,18 +406,73 @@ CRenderInfo CWinRenderer::GetRenderInfo()
 
 void CWinRenderer::ReleaseBuffer(int idx)
 {
-  if (!m_bConfigured)
+  if (idx < 0 || idx >= NUM_BUFFERS)
     return;
 
-  m_renderer->ReleaseBuffer(idx);
+  if (m_renderer)
+    m_renderer->ReleaseBuffer(idx);
+
+  BUFFER& slot = m_buffers[idx];
+  slot.identity.Reset();
+  slot.sourcePacketSequence = 0;
+  slot.generation = 0;
+}
+
+bool CWinRenderer::ReleaseBuffer(const RenderFrameHandle& handle)
+{
+  if (!handle.QueueIndexValid(NUM_BUFFERS) || !handle.HasGeneration())
+  {
+    CLog::LogF(LOGERROR, "FRAMEOWNER refusing invalid Windows release handle={}",
+               handle.ToString());
+    return false;
+  }
+
+  const BUFFER& slot = m_buffers[handle.index];
+  if (slot.generation != handle.generation)
+  {
+    CLog::LogF(LOGERROR, "FRAMEOWNER refusing stale Windows release handle={} currentGeneration={}",
+               handle.ToString(), slot.generation);
+    return false;
+  }
+
+  ReleaseBuffer(handle.index);
+  return true;
 }
 
 bool CWinRenderer::NeedBuffer(int idx)
 {
-  if (!m_bConfigured)
+  if (!m_bConfigured || !m_renderer || idx < 0 || idx >= NUM_BUFFERS)
     return false;
 
   return m_renderer->NeedBuffer(idx);
+}
+
+RendererReleaseStatus CWinRenderer::TryReleaseBuffer(const RenderFrameHandle& handle)
+{
+  if (!handle.QueueIndexValid(NUM_BUFFERS) || !handle.HasGeneration())
+    return RendererReleaseStatus::INVALID_HANDLE;
+
+  const BUFFER& slot = m_buffers[handle.index];
+  if (slot.generation != handle.generation)
+    return RendererReleaseStatus::STALE_HANDLE;
+
+  if (NeedBuffer(handle.index))
+    return RendererReleaseStatus::PENDING;
+
+  return ReleaseBuffer(handle) ? RendererReleaseStatus::RELEASED
+                               : RendererReleaseStatus::BACKEND_ERROR;
+}
+
+bool CWinRenderer::IsPictureIdentityCurrent(const RenderFrameHandle& handle,
+                                            const VideoPictureIdentity& identity) const
+{
+  if (!handle.QueueIndexValid(NUM_BUFFERS) || !handle.HasGeneration())
+    return false;
+
+  const BUFFER& slot = m_buffers[handle.index];
+  return slot.generation == handle.generation && slot.identity.epoch == identity.epoch &&
+         slot.identity.sequence == identity.sequence &&
+         slot.identity.timelineGeneration == identity.timelineGeneration;
 }
 
 DEBUG_INFO_VIDEO CWinRenderer::GetDebugInfo(int idx)

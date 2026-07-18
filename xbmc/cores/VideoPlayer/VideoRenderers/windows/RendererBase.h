@@ -18,7 +18,8 @@
 
 #include <d3d11_4.h>
 #include <dxgi1_5.h>
-extern "C" {
+extern "C"
+{
 #include <libavutil/mastering_display_metadata.h>
 #include <libavutil/pixdesc.h>
 }
@@ -122,6 +123,7 @@ public:
   virtual bool NeedBuffer(int idx) { return false; }
 
   void AddVideoPicture(const VideoPicture &picture, int index);
+  bool SubmitVideoPicture(const VideoPicture& picture, int index);
   void Render(int index, int index2, CD3DTexture& target, const CRect& sourceRect, 
               const CRect& destRect, const CRect& viewRect, unsigned flags);
   void Render(CD3DTexture& target, const CRect& sourceRect, const CRect& destRect, 
@@ -168,8 +170,14 @@ protected:
     return m_HdrType == HDR_TYPE::HDR_HDR10 || m_HdrType == HDR_TYPE::HDR_HLG;
   }
 
-  virtual void RenderImpl(CD3DTexture& target, CRect& sourceRect, CPoint (&destPoints)[4], uint32_t flags) = 0;
-  virtual void FinalOutput(CD3DTexture& source, CD3DTexture& target, const CRect& sourceRect, const CPoint(&destPoints)[4]);
+  virtual void RenderImpl(CD3DTexture& target,
+                          CRect& sourceRect,
+                          CPoint (&destPoints)[4],
+                          uint32_t flags) = 0;
+  virtual void FinalOutput(CD3DTexture& source,
+                           CD3DTexture& target,
+                           const CRect& sourceRect,
+                           const CPoint (&destPoints)[4]);
 
   virtual CRenderBuffer* CreateBuffer() = 0;
   virtual void UpdateVideoFilters();

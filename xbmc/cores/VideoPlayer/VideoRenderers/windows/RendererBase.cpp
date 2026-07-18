@@ -54,7 +54,11 @@ void CRenderBuffer::ReleasePicture()
 }
 
 CRenderBuffer::CRenderBuffer(AVPixelFormat av_pix_format, unsigned width, unsigned height)
-  : av_format(av_pix_format) , m_width(width) , m_height(height), m_widthTex(width), m_heightTex(height)
+  : av_format(av_pix_format),
+    m_width(width),
+    m_height(height),
+    m_widthTex(width),
+    m_heightTex(height)
 {
 }
 
@@ -130,9 +134,7 @@ void CRenderBuffer::QueueCopyFromGPU()
   }
 }
 
-
-CRendererBase::CRendererBase(CVideoSettings& videoSettings)
-  : m_videoSettings(videoSettings)
+CRendererBase::CRendererBase(CVideoSettings& videoSettings) : m_videoSettings(videoSettings)
 {
   m_colorManager.reset(new CColorManager());
 }
@@ -163,16 +165,9 @@ CRendererBase::~CRendererBase()
 CRenderInfo CRendererBase::GetRenderInfo()
 {
   CRenderInfo info;
-  info.formats =
-  {
-    AV_PIX_FMT_D3D11VA_VLD,
-    AV_PIX_FMT_NV12,
-    AV_PIX_FMT_P010,
-    AV_PIX_FMT_P016,
-    AV_PIX_FMT_YUV420P,
-    AV_PIX_FMT_YUV420P10,
-    AV_PIX_FMT_YUV420P16
-  };
+  info.formats = {AV_PIX_FMT_D3D11VA_VLD, AV_PIX_FMT_NV12,    AV_PIX_FMT_P010,
+                  AV_PIX_FMT_P016,        AV_PIX_FMT_YUV420P, AV_PIX_FMT_YUV420P10,
+                  AV_PIX_FMT_YUV420P16};
   info.max_buffer_size = NUM_BUFFERS;
 
   return info;
@@ -217,12 +212,26 @@ bool CRendererBase::Configure(const VideoPicture& picture, float fps, unsigned o
 
 void CRendererBase::AddVideoPicture(const VideoPicture& picture, int index)
 {
-  if (m_renderBuffers[index])
-  {
-    m_renderBuffers[index]->AppendPicture(picture);
-    m_renderBuffers[index]->frameIdx = m_frameIdx;
-    m_frameIdx += 2;
-  }
+  SubmitVideoPicture(picture, index);
+}
+
+bool CRendererBase::SubmitVideoPicture(const VideoPicture& picture, int index)
+{
+  if (!picture.videoBuffer || index < 0 || index >= NUM_BUFFERS)
+    return false;
+
+  const auto it = m_renderBuffers.find(index);
+  if (it == m_renderBuffers.end() || !it->second || it->second->videoBuffer)
+    return false;
+
+  CRenderBuffer* buffer = it->second;
+  buffer->AppendPicture(picture);
+  if (buffer->videoBuffer != picture.videoBuffer)
+    return false;
+
+  buffer->frameIdx = m_frameIdx;
+  m_frameIdx += 2;
+  return true;
 }
 
 void CRendererBase::Render(int index,
@@ -238,7 +247,11 @@ void CRendererBase::Render(int index,
   Render(target, sourceRect, destRect, viewRect, flags);
 }
 
-void CRendererBase::Render(CD3DTexture& target, const CRect& sourceRect, const CRect& destRect, const CRect& viewRect, unsigned flags)
+void CRendererBase::Render(CD3DTexture& target,
+                           const CRect& sourceRect,
+                           const CRect& destRect,
+                           const CRect& viewRect,
+                           unsigned flags)
 {
   if (m_iNumBuffers == 0)
     return;
@@ -272,7 +285,8 @@ void CRendererBase::Render(CD3DTexture& target, const CRect& sourceRect, const C
 
   if (m_toneMapping)
   {
-    m_outputShader->SetDisplayMetadata(buf->hasDisplayMetadata, buf->displayMetadata, buf->hasLightMetadata, buf->lightMetadata);
+    m_outputShader->SetDisplayMetadata(buf->hasDisplayMetadata, buf->displayMetadata,
+                                       buf->hasLightMetadata, buf->lightMetadata);
     m_outputShader->SetToneMapParam(m_toneMapMethod, m_videoSettings.m_ToneMapParam);
   }
 
@@ -283,7 +297,10 @@ void CRendererBase::Render(CD3DTexture& target, const CRect& sourceRect, const C
   DX::Windowing()->ApplyStateBlock();
 }
 
-void CRendererBase::FinalOutput(CD3DTexture& source, CD3DTexture& target, const CRect& src, const CPoint(&destPoints)[4])
+void CRendererBase::FinalOutput(CD3DTexture& source,
+                                CD3DTexture& target,
+                                const CRect& src,
+                                const CPoint (&destPoints)[4])
 {
   if (m_outputShader)
     m_outputShader->Render(source, src, destPoints, target);
@@ -384,7 +401,9 @@ void CRendererBase::OnCMSConfigChanged(AVColorPrimaries srcPrimaries)
   m_lutSize = 0;
   m_lutIsLoading = true;
 
-  auto loadLutTask = Concurrency::create_task([this, srcPrimaries] {
+  auto loadLutTask = Concurrency::create_task(
+      [this, srcPrimaries]
+      {
     // load 3DLUT data
     int lutSize, dataSize;
     if (!CColorManager::Get3dLutSize(CMS_DATA_FMT_RGBA, &lutSize, &dataSize))
@@ -395,10 +414,12 @@ void CRendererBase::OnCMSConfigChanged(AVColorPrimaries srcPrimaries)
                                                  lutSize, lutData);
     if (success)
     {
-      success = COutputShader::CreateLUTView(lutSize, lutData, false, m_pLUTView.ReleaseAndGetAddressOf());
+          success = COutputShader::CreateLUTView(lutSize, lutData, false,
+                                                 m_pLUTView.ReleaseAndGetAddressOf());
     }
     else
-      CLog::Log(LOGERROR, "CRendererBase::OnCMSConfigChanged: unable to loading the 3dlut data.");
+          CLog::Log(LOGERROR,
+                    "CRendererBase::OnCMSConfigChanged: unable to loading the 3dlut data.");
 
     KODI::MEMORY::AlignedFree(lutData);
     if (!success)
@@ -407,7 +428,9 @@ void CRendererBase::OnCMSConfigChanged(AVColorPrimaries srcPrimaries)
     return lutSize;
   });
 
-  loadLutTask.then([&](const int lutSize) {
+  loadLutTask.then(
+      [&](const int lutSize)
+      {
     m_lutSize = lutSize;
     if (m_outputShader)
       m_outputShader->SetLUT(m_lutSize, m_pLUTView.Get());

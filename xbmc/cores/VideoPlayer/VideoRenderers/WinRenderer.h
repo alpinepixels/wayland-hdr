@@ -29,14 +29,25 @@ public:
   // Player functions
   bool Configure(const VideoPicture &picture, float fps, unsigned int orientation) override;
   void AddVideoPicture(const VideoPicture &picture, int index) override;
+  RendererSubmissionResult SubmitVideoPicture(const VideoPicture& picture,
+                                              const RenderFrameHandle& handle) override;
   void UnInit() override;
   bool IsConfigured() override { return m_bConfigured; }
   bool Flush(bool saveBuffers) override;
   CRenderInfo GetRenderInfo() override;
   void RenderUpdate(int index, int index2, bool clear, unsigned int flags, unsigned int alpha) override;
+  void RenderUpdate(const RenderFrameHandle& handle,
+                    const RenderFrameHandle& handle2,
+                    bool clear,
+                    unsigned int flags,
+                    unsigned int alpha) override;
   void SetBufferSize(int numBuffers) override;
   void ReleaseBuffer(int idx) override;
+  bool ReleaseBuffer(const RenderFrameHandle& handle) override;
   bool NeedBuffer(int idx) override;
+  RendererReleaseStatus TryReleaseBuffer(const RenderFrameHandle& handle) override;
+  bool IsPictureIdentityCurrent(const RenderFrameHandle& handle,
+                                const VideoPictureIdentity& identity) const override;
 
   // Feature support
   bool SupportsMultiPassRendering() override { return false; }
@@ -61,4 +72,11 @@ protected:
 
   bool m_bConfigured = false;
   std::unique_ptr<CRendererBase> m_renderer;
+
+  struct BUFFER
+  {
+    VideoPictureIdentity identity;
+    uint64_t sourcePacketSequence{0};
+    uint64_t generation{0};
+  } m_buffers[NUM_BUFFERS];
 };
