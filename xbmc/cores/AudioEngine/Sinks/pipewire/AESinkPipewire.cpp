@@ -26,6 +26,7 @@
 #include <spa/param/audio/format-utils.h>
 #include <spa/param/audio/raw.h>
 #include <spa/pod/builder.h>
+#include <spa/utils/result.h>
 
 using namespace std::chrono_literals;
 
@@ -506,10 +507,11 @@ bool CAESinkPipewire::Initialize(AEAudioFormat& format, std::string& device)
     CLog::Log(LOGDEBUG, "CAESinkPipewire::{} - waiting", __FUNCTION__);
 
     int ret = loop.Wait(5s);
-    if (ret == -ETIMEDOUT)
+    if (ret < 0)
     {
-      CLog::Log(LOGDEBUG, "CAESinkPipewire::{} - timed out waiting for stream to be paused",
-                __FUNCTION__);
+      CLog::Log(LOGERROR,
+                "CAESinkPipewire::{} - failed waiting for stream to pause: {}",
+                __FUNCTION__, spa_strerror(ret));
       return false;
     }
   } while (state != PW_STREAM_STATE_PAUSED);
@@ -562,7 +564,12 @@ unsigned int CAESinkPipewire::AddPackets(uint8_t** data,
     {
       int ret = loop.Wait(1s);
       if (ret < 0)
-        return 0;
+      {
+        CLog::Log(LOGWARNING,
+                  "CAESinkPipewire::{} - failed waiting for stream data: {}",
+                  __FUNCTION__, spa_strerror(ret));
+        return frames_in - frames;
+      }
     }
 
     // Fill in exactly the requested number of frames. If we don't have enough,
@@ -570,11 +577,22 @@ unsigned int CAESinkPipewire::AddPackets(uint8_t** data,
     // since we didn't request extra buffers when creating stream.
     pw_buffer* buffer = m_stream->GetBuffer();
     if (!buffer)
-      return 0;
+    {
+      CLog::Log(LOGWARNING, "CAESinkPipewire::{} - failed to dequeue stream buffer",
+                __FUNCTION__);
+      return frames_in - frames;
+    }
 
     spa_buffer* spaBuffer = buffer->buffer;
     spa_data* spaData = &spaBuffer->datas[0];
     unsigned int max_frames = spaData->maxsize / m_format.m_frameSize;
+    if (max_frames == 0)
+    {
+      CLog::Log(LOGERROR,
+                "CAESinkPipewire::{} - stream buffer cannot hold one audio frame",
+                __FUNCTION__);
+      return frames_in - frames;
+    }
     unsigned int requested = buffer->requested ? buffer->requested : frames;
     unsigned int target = std::min(requested, max_frames);
 

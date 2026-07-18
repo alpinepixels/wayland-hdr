@@ -68,7 +68,7 @@ bool CPipewireStream::Connect(uint32_t id,
   int ret = pw_stream_connect(m_stream.get(), direction, id, flags, params.data(), params.size());
   if (ret < 0)
   {
-    CLog::Log(LOGERROR, "CPipewireStream: failed to connect stream: {}", spa_strerror(errno));
+    CLog::Log(LOGERROR, "CPipewireStream: failed to connect stream: {}", spa_strerror(ret));
     return false;
   }
 
