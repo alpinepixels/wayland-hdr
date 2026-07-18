@@ -422,10 +422,10 @@ void CLinuxRendererGL::ReleaseBuffer(int idx)
     buf.videoBuffer = nullptr;
   }
 
-    buf.generation = 0;
-    buf.identity.Reset();
-    buf.sourcePacketSequence = 0;
-  }
+  buf.generation = 0;
+  buf.identity.Reset();
+  buf.sourcePacketSequence = 0;
+}
 
 bool CLinuxRendererGL::ReleaseBuffer(
     const RenderFrameHandle& handle)
@@ -445,13 +445,13 @@ bool CLinuxRendererGL::ReleaseBuffer(int idx, uint64_t generation)
   }
 
   const CPictureBuffer& buf = m_buffers[idx];
-    CLog::LogF(LOGDEBUG,
-           "FRAMEOWNER release-check slot={} generation={} epoch={} sequence={} timeline={}",
-           idx,
-           generation,
-           buf.identity.epoch,
-           buf.identity.sequence,
-           buf.identity.timelineGeneration);
+  CLog::LogF(LOGDEBUG,
+             "FRAMEOWNER release-check slot={} generation={} epoch={} sequence={} timeline={}",
+             idx,
+             generation,
+             buf.identity.epoch,
+             buf.identity.sequence,
+             buf.identity.timelineGeneration);
 
   if (buf.generation != generation)
   {
@@ -467,19 +467,46 @@ bool CLinuxRendererGL::ReleaseBuffer(int idx, uint64_t generation)
   return true;
 }
 
+RendererReleaseStatus CLinuxRendererGL::TryReleaseBuffer(
+    const RenderFrameHandle& handle)
+{
+  if (!handle.QueueIndexValid(m_NumYUVBuffers) || !handle.HasGeneration())
+  {
+    CLog::LogF(LOGERROR, "FRAMEOWNER invalid GL terminal-release handle={}",
+               handle.ToString());
+    return RendererReleaseStatus::INVALID_HANDLE;
+  }
+
+  const CPictureBuffer& buf = m_buffers[handle.index];
+  if (buf.generation != handle.generation)
+  {
+    CLog::LogF(LOGERROR,
+               "FRAMEOWNER stale GL terminal-release handle={} currentGeneration={}",
+               handle.ToString(), buf.generation);
+    return RendererReleaseStatus::STALE_HANDLE;
+  }
+
+  // Derived GL backends may retain GPU or decoder references through NeedBuffer().
+  if (NeedBuffer(handle.index))
+    return RendererReleaseStatus::PENDING;
+
+  return ReleaseBuffer(handle) ? RendererReleaseStatus::RELEASED
+                               : RendererReleaseStatus::BACKEND_ERROR;
+}
+
 bool CLinuxRendererGL::IsPictureIdentityCurrent(
     int idx,
     const VideoPictureIdentity& identity) const
-  {
-    if (idx < 0 || idx >= NUM_BUFFERS)
-      return false;
+{
+  if (idx < 0 || idx >= NUM_BUFFERS)
+    return false;
 
-    const CPictureBuffer& buf = m_buffers[idx];
+  const CPictureBuffer& buf = m_buffers[idx];
 
-    return buf.identity.epoch == identity.epoch &&
-           buf.identity.sequence == identity.sequence &&
-           buf.identity.timelineGeneration == identity.timelineGeneration;
-  }
+  return buf.identity.epoch == identity.epoch &&
+         buf.identity.sequence == identity.sequence &&
+         buf.identity.timelineGeneration == identity.timelineGeneration;
+}
 
 bool CLinuxRendererGL::IsPictureIdentityCurrent(
     const RenderFrameHandle& handle,

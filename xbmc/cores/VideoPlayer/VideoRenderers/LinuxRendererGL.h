@@ -83,6 +83,7 @@ public:
   void ReleaseBuffer(int idx) override;
   bool ReleaseBuffer(int idx, uint64_t generation) override;
   bool ReleaseBuffer(const RenderFrameHandle& handle) override;
+  RendererReleaseStatus TryReleaseBuffer(const RenderFrameHandle& handle) override;
   bool IsPictureIdentityCurrent(int idx,
                                 const VideoPictureIdentity& identity) const override;
   bool IsPictureIdentityCurrent(
