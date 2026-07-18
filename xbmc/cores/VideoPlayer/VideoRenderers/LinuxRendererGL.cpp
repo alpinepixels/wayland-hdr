@@ -409,8 +409,8 @@ void CLinuxRendererGL::AddVideoPicture(const VideoPicture& picture,
   buf.hasDisplayMetadata = picture.hasDisplayMetadata;
   buf.displayMetadata = picture.displayMetadata;
   buf.lightMetadata = picture.lightMetadata;
-  if (picture.hasLightMetadata && picture.lightMetadata.MaxCLL)
-    buf.hasLightMetadata = picture.hasLightMetadata;
+  buf.hasLightMetadata =
+      picture.hasLightMetadata && picture.lightMetadata.MaxCLL;
 }
 
 void CLinuxRendererGL::ReleaseBuffer(int idx)

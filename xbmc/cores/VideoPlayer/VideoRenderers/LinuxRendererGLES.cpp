@@ -259,10 +259,8 @@ void CLinuxRendererGLES::AddVideoPicture(const VideoPicture &picture, int index)
   buf.hasDisplayMetadata = picture.hasDisplayMetadata;
   buf.displayMetadata = picture.displayMetadata;
   buf.lightMetadata = picture.lightMetadata;
-  if (picture.hasLightMetadata && picture.lightMetadata.MaxCLL)
-  {
-    buf.hasLightMetadata = picture.hasLightMetadata;
-  }
+  buf.hasLightMetadata =
+      picture.hasLightMetadata && picture.lightMetadata.MaxCLL;
 }
 
 RendererSubmissionResult CLinuxRendererGLES::SubmitVideoPicture(
