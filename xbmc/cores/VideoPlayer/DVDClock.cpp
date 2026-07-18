@@ -83,6 +83,12 @@ double CDVDClock::GetClock(double& absolute, bool interpolated /*= true*/)
   return SystemToPlaying(current);
 }
 
+double CDVDClock::GetClockWithVsyncAdjust(bool interpolated /*= true*/)
+{
+  std::unique_lock lock(m_critSection);
+  return GetClock(interpolated) + m_vSyncAdjust;
+}
+
 void CDVDClock::Reset()
 {
   std::unique_lock lock(m_critSection);
@@ -124,6 +130,12 @@ void CDVDClock::Pause(bool pause)
 
 void CDVDClock::Advance(double time)
 {
+  if (!std::isfinite(time))
+  {
+    CLog::Log(LOGERROR, "CDVDClock::Advance - refusing non-finite adjustment");
+    return;
+  }
+
   std::unique_lock lock(m_critSection);
 
   if (m_pauseClock)
@@ -262,30 +274,38 @@ void CDVDClock::SetMaxSpeedAdjust(double speed)
 //returns the refreshrate if the videoreferenceclock is running, -1 otherwise
 int CDVDClock::UpdateFramerate(double fps, double* interval /*= NULL*/)
 {
-  //sent with fps of 0 means we are not playing video
-  if(fps == 0.0)
+  // A non-positive or non-finite rate cannot define a frame interval.
+  if (fps <= 0.0 || !std::isfinite(fps))
     return -1;
 
-  m_frameTime = 1/fps * DVD_TIME_BASE;
+  {
+    std::unique_lock lock(m_critSection);
+    m_frameTime = DVD_TIME_BASE / fps;
+  }
 
   //check if the videoreferenceclock is running, will return -1 if not
   double rate = m_videoRefClock->GetRefreshRate(interval);
 
-  if (rate <= 0)
+  if (rate <= 0.0 || !std::isfinite(rate))
     return -1;
 
   std::unique_lock lock(m_speedsection);
 
-  double weight = (rate * 2) / fps;
+  double weight = (rate * 2.0) / fps;
 
-  //set the speed of the videoreferenceclock based on fps, refreshrate and maximum speed adjust set by user
-  if (m_maxspeedadjust > 0.05)
+  // Set the speed of the video reference clock based on fps, refresh rate,
+  // and the maximum speed adjustment allowed by the user.
+  const int roundedWeight = MathUtils::round_int(weight);
+  if (m_maxspeedadjust > 0.05 && roundedWeight > 0)
   {
-    if (weight / MathUtils::round_int(weight) < 1.0 + m_maxspeedadjust / 100.0 &&
-      weight / MathUtils::round_int(weight) > 1.0 - m_maxspeedadjust / 100.0)
-      weight = MathUtils::round_int(weight);
+    const double weightRatio = weight / roundedWeight;
+    if (weightRatio < 1.0 + m_maxspeedadjust / 100.0 &&
+        weightRatio > 1.0 - m_maxspeedadjust / 100.0)
+    {
+      weight = roundedWeight;
+    }
   }
-  double speed = (rate * 2.0 ) / (fps * weight);
+  const double speed = (rate * 2.0) / (fps * weight);
   lock.unlock();
 
   m_videoRefClock->SetSpeed(speed);

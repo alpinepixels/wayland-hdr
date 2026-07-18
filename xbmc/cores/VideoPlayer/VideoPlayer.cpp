@@ -3488,10 +3488,19 @@ void CVideoPlayer::HandleMessages()
     {
       if (m_playSpeed == DVD_PLAYSPEED_PAUSE)
       {
-        int frames = std::static_pointer_cast<CDVDMsgInt>(pMsg)->m_value;
-        double time = DVD_TIME_BASE / static_cast<double>(m_processInfo->GetVideoFps()) * frames;
-        m_processInfo->SetFrameAdvance(true);
-        m_clock.Advance(time);
+        const int frames = std::static_pointer_cast<CDVDMsgInt>(pMsg)->m_value;
+        const double fps = m_processInfo->GetVideoFps();
+        if (fps <= 0.0 || !std::isfinite(fps))
+        {
+          CLog::Log(LOGWARNING,
+                    "CVideoPlayer - ignoring frame advance with unavailable video frame rate");
+        }
+        else
+        {
+          const double time = DVD_TIME_BASE / fps * frames;
+          m_processInfo->SetFrameAdvance(true);
+          m_clock.Advance(time);
+        }
       }
     }
     else if (pMsg->IsType(CDVDMsg::GENERAL_GUI_ACTION))
