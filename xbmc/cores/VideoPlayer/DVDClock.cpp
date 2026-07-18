@@ -68,15 +68,25 @@ double CDVDClock::GetClock(bool interpolated /*= true*/)
 
 double CDVDClock::GetClock(double& absolute, bool interpolated /*= true*/)
 {
-  int64_t current = m_videoRefClock->GetTime(interpolated);
+  std::unique_lock lock(m_critSection);
 
-  std::unique_lock lock(m_systemsection);
-  absolute = SystemToAbsolute(current);
+  const int64_t current = m_videoRefClock->GetTime(interpolated);
+
+  {
+    std::unique_lock systemLock(m_systemsection);
+    absolute = SystemToAbsolute(current);
+  }
 
   m_systemAdjust += m_speedAdjust * (current - m_lastSystemTime);
   m_lastSystemTime = current;
 
   return SystemToPlaying(current);
+}
+
+void CDVDClock::Reset()
+{
+  std::unique_lock lock(m_critSection);
+  m_bReset = true;
 }
 
 void CDVDClock::SetVsyncAdjust(double adjustment)
@@ -170,10 +180,13 @@ void CDVDClock::SetSpeed(int iSpeed)
 
 void CDVDClock::SetSpeedAdjust(double adjust)
 {
-  CLog::Log(LOGDEBUG, "CDVDClock::SetSpeedAdjust - adjusted:{:f}", adjust);
-
   std::unique_lock lock(m_critSection);
+
+  // Commit elapsed time using the previous adjustment before changing rate.
+  GetClock();
   m_speedAdjust = adjust;
+
+  CLog::Log(LOGDEBUG, "CDVDClock::SetSpeedAdjust - adjusted:{:f}", adjust);
 }
 
 double CDVDClock::GetSpeedAdjust()
@@ -191,7 +204,7 @@ double CDVDClock::ErrorAdjust(double error, const char* log)
 
   // skip minor updates while speed adjust is active
   // -> adjusting buffer levels
-  if (m_speedAdjust != 0 && error < DVD_MSEC_TO_TIME(100))
+  if (m_speedAdjust != 0 && std::abs(error) < DVD_MSEC_TO_TIME(100))
   {
     return 0;
   }
