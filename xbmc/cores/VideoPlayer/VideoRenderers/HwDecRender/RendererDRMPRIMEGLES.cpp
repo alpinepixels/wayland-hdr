@@ -282,6 +282,57 @@ void CRendererDRMPRIMEGLES::AddVideoPicture(const VideoPicture& picture, int ind
   buf.videoBuffer->Acquire();
 }
 
+RendererSubmissionResult CRendererDRMPRIMEGLES::SubmitVideoPicture(const VideoPicture& picture,
+                                                                   const RenderFrameHandle& handle)
+{
+  if (!handle.QueueIndexValid(NUM_BUFFERS) || !handle.HasGeneration())
+  {
+    CLog::LogF(LOGERROR, "FRAMEOWNER refusing invalid DRMPRIME GLES submission handle={}",
+               handle.ToString());
+    return {RendererSubmissionStatus::INVALID_HANDLE, handle};
+  }
+
+  if (!picture.videoBuffer)
+  {
+    CLog::LogF(LOGERROR,
+               "FRAMEOWNER refusing DRMPRIME GLES submission without video buffer handle={}",
+               handle.ToString());
+    return {RendererSubmissionStatus::UNSUPPORTED_RESOURCE, handle};
+  }
+
+  BUFFER& buf = m_buffers[handle.index];
+  if (buf.generation != 0 || buf.videoBuffer)
+  {
+    CLog::LogF(LOGERROR,
+               "FRAMEOWNER refusing DRMPRIME GLES submission into occupied slot handle={} "
+               "currentGeneration={} hasVideoBuffer={}",
+               handle.ToString(), buf.generation, buf.videoBuffer != nullptr);
+    return {RendererSubmissionStatus::STALE_HANDLE, handle};
+  }
+
+  AddVideoPicture(picture, handle.index);
+
+  if (buf.videoBuffer != picture.videoBuffer)
+  {
+    CLog::LogF(LOGERROR, "FRAMEOWNER DRMPRIME GLES backend rejected submission resource handle={}",
+               handle.ToString());
+    ReleaseBuffer(handle.index);
+    return {RendererSubmissionStatus::UNSUPPORTED_RESOURCE, handle};
+  }
+
+  buf.identity = picture.identity;
+  buf.sourcePacketSequence = picture.sourcePacketSequence;
+  buf.generation = handle.generation;
+
+  CLog::LogF(LOGDEBUG,
+             "FRAMEOWNER DRMPRIME GLES submission accepted handle={} epoch={} sequence={} "
+             "packet={} timeline={}",
+             handle.ToString(), picture.identity.epoch, picture.identity.sequence,
+             picture.sourcePacketSequence, picture.identity.timelineGeneration);
+
+  return {RendererSubmissionStatus::ACCEPTED, handle};
+}
+
 bool CRendererDRMPRIMEGLES::Flush(bool saveBuffers)
 {
   if (!saveBuffers)
@@ -306,11 +357,83 @@ void CRendererDRMPRIMEGLES::ReleaseBuffer(int index)
     buf.videoBuffer->Release();
     buf.videoBuffer = nullptr;
   }
+
+  buf.identity.Reset();
+  buf.sourcePacketSequence = 0;
+  buf.generation = 0;
+}
+
+bool CRendererDRMPRIMEGLES::ReleaseBuffer(const RenderFrameHandle& handle)
+{
+  if (!handle.QueueIndexValid(NUM_BUFFERS) || !handle.HasGeneration())
+  {
+    CLog::LogF(LOGERROR, "FRAMEOWNER refusing invalid DRMPRIME GLES release handle={}",
+               handle.ToString());
+    return false;
+  }
+
+  const BUFFER& buf = m_buffers[handle.index];
+  if (buf.generation != handle.generation)
+  {
+    CLog::LogF(LOGERROR,
+               "FRAMEOWNER refusing stale DRMPRIME GLES release handle={} "
+               "currentGeneration={}",
+               handle.ToString(), buf.generation);
+    return false;
+  }
+
+  ReleaseBuffer(handle.index);
+  return true;
 }
 
 bool CRendererDRMPRIMEGLES::NeedBuffer(int index)
 {
   return !m_buffers[index].fence->IsSignaled();
+}
+
+RendererReleaseStatus CRendererDRMPRIMEGLES::TryReleaseBuffer(const RenderFrameHandle& handle)
+{
+  if (!handle.QueueIndexValid(NUM_BUFFERS) || !handle.HasGeneration())
+  {
+    CLog::LogF(LOGERROR, "FRAMEOWNER invalid DRMPRIME GLES terminal-release handle={}",
+               handle.ToString());
+    return RendererReleaseStatus::INVALID_HANDLE;
+  }
+
+  const BUFFER& buf = m_buffers[handle.index];
+  if (buf.generation != handle.generation)
+  {
+    CLog::LogF(LOGERROR,
+               "FRAMEOWNER stale DRMPRIME GLES terminal-release handle={} "
+               "currentGeneration={}",
+               handle.ToString(), buf.generation);
+    return RendererReleaseStatus::STALE_HANDLE;
+  }
+
+  if (!buf.fence)
+  {
+    CLog::LogF(LOGERROR, "FRAMEOWNER DRMPRIME GLES terminal-release missing fence handle={}",
+               handle.ToString());
+    return RendererReleaseStatus::BACKEND_ERROR;
+  }
+
+  if (NeedBuffer(handle.index))
+    return RendererReleaseStatus::PENDING;
+
+  return ReleaseBuffer(handle) ? RendererReleaseStatus::RELEASED
+                               : RendererReleaseStatus::BACKEND_ERROR;
+}
+
+bool CRendererDRMPRIMEGLES::IsPictureIdentityCurrent(const RenderFrameHandle& handle,
+                                                     const VideoPictureIdentity& identity) const
+{
+  if (!handle.QueueIndexValid(NUM_BUFFERS) || !handle.HasGeneration())
+    return false;
+
+  const BUFFER& buf = m_buffers[handle.index];
+  return buf.generation == handle.generation && buf.identity.epoch == identity.epoch &&
+         buf.identity.sequence == identity.sequence &&
+         buf.identity.timelineGeneration == identity.timelineGeneration;
 }
 
 CRenderInfo CRendererDRMPRIMEGLES::GetRenderInfo()

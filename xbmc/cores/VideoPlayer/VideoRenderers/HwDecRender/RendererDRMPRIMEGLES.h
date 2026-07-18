@@ -48,10 +48,16 @@ public:
   bool IsGuiLayer() override;
   bool HasVideoPlane() override { return false; }
   void AddVideoPicture(const VideoPicture& picture, int index) override;
+  RendererSubmissionResult SubmitVideoPicture(const VideoPicture& picture,
+                                              const RenderFrameHandle& handle) override;
   void UnInit() override;
   bool Flush(bool saveBuffers) override;
   void ReleaseBuffer(int idx) override;
+  bool ReleaseBuffer(const RenderFrameHandle& handle) override;
   bool NeedBuffer(int idx) override;
+  RendererReleaseStatus TryReleaseBuffer(const RenderFrameHandle& handle) override;
+  bool IsPictureIdentityCurrent(const RenderFrameHandle& handle,
+                                const VideoPictureIdentity& identity) const override;
   CRenderInfo GetRenderInfo() override;
   void Update() override;
   void RenderUpdate(
@@ -82,6 +88,9 @@ private:
   struct BUFFER
   {
     CVideoBuffer* videoBuffer = nullptr;
+    VideoPictureIdentity identity;
+    uint64_t sourcePacketSequence{0};
+    uint64_t generation{0};
     std::unique_ptr<KODI::UTILS::EGL::CEGLFence> fence;
     CDRMPRIMETexture texture;
     CDRMPRIMETextureYUV yuvTexture;
