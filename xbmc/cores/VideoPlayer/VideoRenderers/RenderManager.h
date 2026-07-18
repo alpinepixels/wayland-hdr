@@ -342,6 +342,8 @@ protected:
     std::optional<PresentationFrame> presentation;
   };
 
+  // Slot 0 is a long-standing RenderManager reservation. Allocatable renderer
+  // slots begin at 1, so m_QueueSize includes one permanently unavailable slot.
   std::array<RenderSlotRecord, NUM_BUFFERS> m_slots{};
   RenderFrameHandle m_backendHandles[NUM_BUFFERS]{};
 
