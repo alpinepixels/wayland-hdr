@@ -82,26 +82,73 @@ VideoPicture& VideoPicture::SetParams(const VideoPicture &pic)
 
 bool VideoPicture::CompareDisplayMetadata(const VideoPicture& pic) const
 {
-  if (this->hasDisplayMetadata != pic.hasDisplayMetadata)
+  if (hasDisplayMetadata != pic.hasDisplayMetadata)
     return false;
 
-  // both this and pic not has display metadata (e.g. SDR video)
-  // returns true because it is equal and there is no need to compare
-  if (!pic.hasDisplayMetadata)
+  if (!hasDisplayMetadata)
     return true;
 
-  // both this and pic has display metadata
-  return this->displayMetadata.max_luminance.num == pic.displayMetadata.max_luminance.num &&
-         this->displayMetadata.max_luminance.den == pic.displayMetadata.max_luminance.den &&
-         this->displayMetadata.min_luminance.num == pic.displayMetadata.min_luminance.num &&
-         this->displayMetadata.min_luminance.den == pic.displayMetadata.min_luminance.den;
+  if (displayMetadata.has_primaries != pic.displayMetadata.has_primaries ||
+      displayMetadata.has_luminance != pic.displayMetadata.has_luminance)
+  {
+    return false;
+  }
+
+  if (displayMetadata.has_primaries)
+  {
+    for (int primary = 0; primary < 3; ++primary)
+    {
+      for (int coordinate = 0; coordinate < 2; ++coordinate)
+      {
+        const AVRational& lhs = displayMetadata.display_primaries[primary][coordinate];
+        const AVRational& rhs = pic.displayMetadata.display_primaries[primary][coordinate];
+        if (lhs.num != rhs.num || lhs.den != rhs.den)
+          return false;
+      }
+    }
+
+    for (int coordinate = 0; coordinate < 2; ++coordinate)
+    {
+      const AVRational& lhs = displayMetadata.white_point[coordinate];
+      const AVRational& rhs = pic.displayMetadata.white_point[coordinate];
+      if (lhs.num != rhs.num || lhs.den != rhs.den)
+        return false;
+    }
+  }
+
+  if (displayMetadata.has_luminance)
+  {
+    if (displayMetadata.max_luminance.num != pic.displayMetadata.max_luminance.num ||
+        displayMetadata.max_luminance.den != pic.displayMetadata.max_luminance.den ||
+        displayMetadata.min_luminance.num != pic.displayMetadata.min_luminance.num ||
+        displayMetadata.min_luminance.den != pic.displayMetadata.min_luminance.den)
+    {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+bool VideoPicture::CompareLightMetadata(const VideoPicture& pic) const
+{
+  if (hasLightMetadata != pic.hasLightMetadata)
+    return false;
+
+  if (!hasLightMetadata)
+    return true;
+
+  return lightMetadata.MaxCLL == pic.lightMetadata.MaxCLL &&
+         lightMetadata.MaxFALL == pic.lightMetadata.MaxFALL;
 }
 
 bool VideoPicture::IsSameParams(const VideoPicture& pic) const
 {
-  return this->iWidth == pic.iWidth && this->iHeight == pic.iHeight &&
-         this->iDisplayWidth == pic.iDisplayWidth && this->iDisplayHeight == pic.iDisplayHeight &&
-         this->stereoMode == pic.stereoMode && this->color_primaries == pic.color_primaries &&
-         this->color_transfer == pic.color_transfer && this->hdrType == pic.hdrType &&
-         CompareDisplayMetadata(pic);
+  return iWidth == pic.iWidth && iHeight == pic.iHeight &&
+         iDisplayWidth == pic.iDisplayWidth && iDisplayHeight == pic.iDisplayHeight &&
+         stereoMode == pic.stereoMode && color_space == pic.color_space &&
+         color_range == pic.color_range && chroma_position == pic.chroma_position &&
+         color_primaries == pic.color_primaries && color_transfer == pic.color_transfer &&
+         colorBits == pic.colorBits && hdrType == pic.hdrType &&
+         CompareDisplayMetadata(pic) && CompareLightMetadata(pic);
 }
