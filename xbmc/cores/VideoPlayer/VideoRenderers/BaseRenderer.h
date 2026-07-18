@@ -57,6 +57,22 @@ enum class RendererReleaseStatus
   BACKEND_ERROR,
 };
 
+enum class RendererSubmissionStatus
+{
+  ACCEPTED,
+  RETRY_LATER,
+  INVALID_HANDLE,
+  UNSUPPORTED_RESOURCE,
+  STALE_HANDLE,
+  BACKEND_ERROR,
+};
+
+struct RendererSubmissionResult
+{
+  RendererSubmissionStatus status{RendererSubmissionStatus::BACKEND_ERROR};
+  RenderFrameHandle handle;
+};
+
 enum EFIELDSYNC
 {
   FS_NONE,
@@ -98,6 +114,13 @@ public:
                                const RenderFrameHandle& handle)
   {
     AddVideoPicture(picture, handle.index, handle.generation);
+  }
+  virtual RendererSubmissionResult SubmitVideoPicture(
+      const VideoPicture& picture,
+      const RenderFrameHandle& handle)
+  {
+    AddVideoPicture(picture, handle);
+    return {RendererSubmissionStatus::ACCEPTED, handle};
   }
 
   virtual bool IsPictureIdentityCurrent(

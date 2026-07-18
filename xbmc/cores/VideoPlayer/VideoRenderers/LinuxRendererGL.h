@@ -74,6 +74,9 @@ public:
   void AddVideoPicture(const VideoPicture& picture, int index, uint64_t generation) override;
   void AddVideoPicture(const VideoPicture& picture,
                        const RenderFrameHandle& handle) override;
+  RendererSubmissionResult SubmitVideoPicture(
+      const VideoPicture& picture,
+      const RenderFrameHandle& handle) override;
   void UnInit() override;
   RendererFlushResult FlushWithDisposition(bool saveBuffers) override;
   void SetBufferSize(int numBuffers) override { m_NumYUVBuffers = numBuffers; }

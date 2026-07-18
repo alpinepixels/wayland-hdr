@@ -1302,7 +1302,48 @@ bool CRenderManager::AddVideoPicture(
     }
 
     m_backendHandles[index] = handle;
-    m_pRenderer->AddVideoPicture(picture, handle);
+
+    const RendererSubmissionResult submission =
+        m_pRenderer->SubmitVideoPicture(picture, handle);
+
+    if (submission.status != RendererSubmissionStatus::ACCEPTED)
+    {
+      CLog::LogF(
+          LOGERROR,
+          "FRAMEOWNER renderer submission rejected handle={} status={}",
+          handle.ToString(),
+          static_cast<int>(submission.status));
+
+      InvalidateBackendHandle(handle);
+
+      if (TransitionSlot(
+              submittingFrame,
+              RenderSlotState::SUBMITTING,
+              RenderSlotState::FREE,
+              RenderSlotTransitionReason::SUBMISSION_CANCELLATION) !=
+          RenderSlotTransitionResult::SUCCESS)
+      {
+        CLog::LogF(
+            LOGERROR,
+            "SLOTREGISTRY renderer submission rejection rollback failed frame={}",
+            submittingFrame.ToString());
+      }
+
+      return false;
+    }
+
+    if (submission.handle != handle)
+    {
+      CLog::LogF(
+          LOGERROR,
+          "FRAMEOWNER renderer accepted mismatched submission expected={} actual={}",
+          handle.ToString(),
+          submission.handle.ToString());
+
+      // The renderer claims ownership under an unexpected lifetime.
+      // Keep the slot quarantined in SUBMITTING until controlled teardown.
+      return false;
+    }
   }
 
   // set fieldsync if picture is interlaced
@@ -1380,30 +1421,20 @@ bool CRenderManager::AddVideoPicture(
                "SLOTREGISTRY renderer submission commit failed frame={}",
                queuedFrame.ToString());
 
+    if (TransitionSlot(
+            queuedFrame,
+            RenderSlotState::SUBMITTING,
+            RenderSlotState::RETIRING,
+            RenderSlotTransitionReason::SUBMISSION_CANCELLATION) !=
+        RenderSlotTransitionResult::SUCCESS)
     {
-      std::unique_lock lock(m_datalock);
-      if (m_pRenderer)
-        m_pRenderer->ReleaseBuffer(handle);
+      CLog::LogF(
+          LOGERROR,
+          "SLOTREGISTRY accepted submission quarantine failed frame={}",
+          queuedFrame.ToString());
     }
 
-    InvalidateBackendHandle(handle);
-
-    const RenderSlotRecord& slot = m_slots[index];
-    if (slot.state == RenderSlotState::SUBMITTING &&
-        slot.presentation.has_value() &&
-        slot.presentation->handle == handle)
-    {
-      if (TransitionSlot(queuedFrame,
-                          RenderSlotState::SUBMITTING,
-                          RenderSlotState::FREE,
-                          RenderSlotTransitionReason::SUBMISSION_CANCELLATION) != RenderSlotTransitionResult::SUCCESS)
-      {
-        CLog::LogF(LOGERROR,
-                   "SLOTREGISTRY renderer submission cancellation failed frame={}",
-                   queuedFrame.ToString());
-      }
-    }
-
+    m_presentevent.notifyAll();
     return false;
   }
 
@@ -2195,6 +2226,7 @@ bool CRenderManager::IsSlotTransitionAllowed(
 
     case RenderSlotState::SUBMITTING:
       return to == RenderSlotState::QUEUED ||
+             to == RenderSlotState::RETIRING ||
              to == RenderSlotState::FREE;
 
     case RenderSlotState::QUEUED:
