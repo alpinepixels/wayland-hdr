@@ -101,12 +101,12 @@ unsigned int CAudioSinkAE::AddPackets(const DVDAudioFrame &audioframe)
   if (!m_pAudioStream)
     return 0;
 
-    CLog::Log(LOGDEBUG,
-              "AUDIOSINK begin sequence={} generation={} pts={:f} totalFrames={} "
-              "framesOut={} passthrough={} delay={:f} cache={:f}",
-              audioframe.packetSequence, audioframe.timelineGeneration, audioframe.pts,
-              audioframe.nb_frames, audioframe.framesOut, audioframe.passthrough,
-              m_pAudioStream->GetDelay(), m_pAudioStream->GetCacheTime());
+  CLog::Log(LOGDEBUG,
+            "AUDIOSINK begin sequence={} generation={} pts={:f} totalFrames={} "
+            "framesOut={} passthrough={} delay={:f} cache={:f}",
+            audioframe.packetSequence, audioframe.timelineGeneration, audioframe.pts,
+            audioframe.nb_frames, audioframe.framesOut, audioframe.passthrough,
+            m_pAudioStream->GetDelay(), m_pAudioStream->GetCacheTime());
 
   CAESyncInfo info = m_pAudioStream->GetSyncInfo();
   if (info.state == CAESyncInfo::SYNC_INSYNC)
@@ -172,17 +172,25 @@ unsigned int CAudioSinkAE::AddPackets(const DVDAudioFrame &audioframe)
     lock.lock();
   } while (!m_bAbort);
 
-  m_playingPts = audioframe.pts + audioframe.duration - GetDelay();
-  m_timeOfPts = m_pClock->GetAbsoluteClock();
+  const unsigned int accepted = total - frames;
+  if (accepted > 0)
+  {
+    const unsigned int cumulativeAccepted = audioframe.framesOut + accepted;
+    const double acceptedDuration =
+        audioframe.duration * static_cast<double>(cumulativeAccepted) / audioframe.nb_frames;
+
+    m_playingPts = audioframe.pts + acceptedDuration - GetDelay();
+    m_timeOfPts = m_pClock->GetAbsoluteClock();
+  }
 
   CLog::Log(LOGDEBUG,
             "AUDIOSINK end sequence={} generation={} accepted={} requested={} remaining={} "
             "abort={} playingPts={:f} delay={:f} cache={:f}",
-            audioframe.packetSequence, audioframe.timelineGeneration, total - frames, total,
-            frames, m_bAbort, m_playingPts, m_pAudioStream->GetDelay(),
+            audioframe.packetSequence, audioframe.timelineGeneration, accepted, total, frames,
+            m_bAbort, m_playingPts, m_pAudioStream->GetDelay(),
             m_pAudioStream->GetCacheTime());
 
-  return total - frames;
+  return accepted;
 }
 
 void CAudioSinkAE::Drain()

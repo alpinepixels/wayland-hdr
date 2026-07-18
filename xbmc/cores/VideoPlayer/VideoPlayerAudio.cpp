@@ -553,7 +553,10 @@ bool CVideoPlayerAudio::ProcessDecoderOutput(DVDAudioFrame &audioframe)
       m_audioSink.Destroy(false);
 
       if (!m_audioSink.Create(audioframe, m_streaminfo.codec, m_synctype == SYNC_RESAMPLE))
+      {
         CLog::Log(LOGERROR, "{} - failed to create audio renderer", __FUNCTION__);
+        return false;
+      }
 
       m_prevsynctype = -1;
 
