@@ -1182,32 +1182,12 @@ CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture(const VideoPict
     return OUTPUT_DROPPED;
   }
 
-  if (forceNextPicture)
-  {
-    CLog::Log(
-        LOGWARNING,
-        "CLOCKOWNER request reason=recovery-picture pts={} timeline={} "
-        "epoch={} decodedSequence={} packetSequence={} boundary={}",
-        pPicture->pts,
-        m_pClock->GetTimelineGeneration(),
-        pPicture->identity.epoch,
-        pPicture->identity.sequence,
-        pPicture->sourcePacketSequence,
-        m_recoveryBoundaryPts);
-
-    m_pClock->Discontinuity(pPicture->pts);
-    m_renderManager.ShowVideo(true);
-
-    CLog::Log(LOGWARNING,
-              "VIDEORECOVERY clock reset pts={} epoch={} sequence={}",
-              pPicture->pts,
-              pPicture->identity.epoch,
-              pPicture->identity.sequence);
-
-    m_forceNextPicture = false;
-  }
-
   iPlayingClock = m_pClock->GetClock(iCurrentClock, false); // snapshot current clock
+
+  // Recovery timing is provisional until the renderer accepts the picture.
+  // Schedule the candidate as if its PTS were current without mutating clock ownership.
+  if (forceNextPicture)
+    iPlayingClock = pPicture->pts;
 
   if (forceNextPicture)
   {
@@ -1294,6 +1274,30 @@ CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture(const VideoPict
   {
     m_droppingStats.AddOutputDropGain(pPicture->pts, 1);
     return OUTPUT_DROPPED;
+  }
+
+  if (forceNextPicture)
+  {
+    CLog::Log(
+        LOGWARNING,
+        "CLOCKOWNER request reason=recovery-picture pts={} timeline={} "
+        "epoch={} decodedSequence={} packetSequence={} boundary={}",
+        pPicture->pts,
+        m_pClock->GetTimelineGeneration(),
+        pPicture->identity.epoch,
+        pPicture->identity.sequence,
+        pPicture->sourcePacketSequence,
+        m_recoveryBoundaryPts);
+
+    m_pClock->Discontinuity(pPicture->pts);
+    m_renderManager.ShowVideo(true);
+    m_forceNextPicture = false;
+
+    CLog::Log(LOGWARNING,
+              "VIDEORECOVERY accepted and committed pts={} epoch={} sequence={}",
+              pPicture->pts,
+              pPicture->identity.epoch,
+              pPicture->identity.sequence);
   }
 
   return OUTPUT_NORMAL;
