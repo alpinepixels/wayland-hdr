@@ -155,6 +155,10 @@ public:
   {
     return ReleaseBuffer(handle.index, handle.generation);
   }
+  // Compatibility completion query for renderers not yet migrated to
+  // generation-qualified terminal release.
+  virtual bool NeedBuffer(int idx) { return false; }
+
   virtual bool HasBufferOwnership(int idx) { return false; }
   virtual bool HasBufferOwnership(int idx, uint64_t /*generation*/)
   {
@@ -167,8 +171,11 @@ public:
   virtual RendererReleaseStatus TryReleaseBuffer(
       const RenderFrameHandle& handle)
   {
-    if (HasBufferOwnership(handle))
+    if (NeedBuffer(handle.index) ||
+        HasBufferOwnership(handle))
+    {
       return RendererReleaseStatus::PENDING;
+    }
 
     return ReleaseBuffer(handle)
                ? RendererReleaseStatus::RELEASED

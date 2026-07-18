@@ -265,6 +265,70 @@ void CLinuxRendererGLES::AddVideoPicture(const VideoPicture &picture, int index)
   }
 }
 
+RendererSubmissionResult CLinuxRendererGLES::SubmitVideoPicture(
+    const VideoPicture& picture,
+    const RenderFrameHandle& handle)
+{
+  if (!handle.QueueIndexValid(m_NumYUVBuffers) ||
+      !handle.HasGeneration())
+  {
+    CLog::LogF(LOGERROR,
+               "FRAMEOWNER refusing invalid GLES submission handle={}",
+               handle.ToString());
+    return {RendererSubmissionStatus::INVALID_HANDLE, handle};
+  }
+
+  if (!picture.videoBuffer)
+  {
+    CLog::LogF(LOGERROR,
+               "FRAMEOWNER refusing GLES submission without video buffer handle={}",
+               handle.ToString());
+    return {RendererSubmissionStatus::UNSUPPORTED_RESOURCE, handle};
+  }
+
+  CPictureBuffer& buf = m_buffers[handle.index];
+  if (buf.generation != 0 || buf.videoBuffer)
+  {
+    CLog::LogF(LOGERROR,
+               "FRAMEOWNER refusing GLES submission into occupied slot handle={} "
+               "currentGeneration={} hasVideoBuffer={}",
+               handle.ToString(),
+               buf.generation,
+               buf.videoBuffer != nullptr);
+    return {RendererSubmissionStatus::STALE_HANDLE, handle};
+  }
+
+  // Preserve backend-specific acquisition through virtual dispatch.
+  AddVideoPicture(picture, handle.index);
+
+  if (buf.videoBuffer != picture.videoBuffer)
+  {
+    CLog::LogF(LOGERROR,
+               "FRAMEOWNER GLES backend rejected submission resource handle={}",
+               handle.ToString());
+
+    if (buf.videoBuffer)
+      ReleaseBuffer(handle.index);
+
+    return {RendererSubmissionStatus::UNSUPPORTED_RESOURCE, handle};
+  }
+
+  buf.identity = picture.identity;
+  buf.sourcePacketSequence = picture.sourcePacketSequence;
+  buf.generation = handle.generation;
+
+  CLog::LogF(LOGDEBUG,
+             "FRAMEOWNER GLES submission accepted handle={} epoch={} sequence={} "
+             "packet={} timeline={}",
+             handle.ToString(),
+             picture.identity.epoch,
+             picture.identity.sequence,
+             picture.sourcePacketSequence,
+             picture.identity.timelineGeneration);
+
+  return {RendererSubmissionStatus::ACCEPTED, handle};
+}
+
 void CLinuxRendererGLES::ReleaseBuffer(int idx)
 {
   CPictureBuffer &buf = m_buffers[idx];
@@ -273,6 +337,87 @@ void CLinuxRendererGLES::ReleaseBuffer(int idx)
     buf.videoBuffer->Release();
     buf.videoBuffer = nullptr;
   }
+}
+
+bool CLinuxRendererGLES::ReleaseBuffer(
+    const RenderFrameHandle& handle)
+{
+  if (!handle.QueueIndexValid(m_NumYUVBuffers) ||
+      !handle.HasGeneration())
+  {
+    CLog::LogF(LOGERROR,
+               "FRAMEOWNER refusing invalid GLES release handle={}",
+               handle.ToString());
+    return false;
+  }
+
+  CPictureBuffer& buf = m_buffers[handle.index];
+  if (buf.generation != handle.generation)
+  {
+    CLog::LogF(LOGERROR,
+               "FRAMEOWNER refusing stale GLES release handle={} "
+               "currentGeneration={}",
+               handle.ToString(),
+               buf.generation);
+    return false;
+  }
+
+  // Preserve backend-specific fence, mapping and surface cleanup.
+  ReleaseBuffer(handle.index);
+
+  buf.identity.Reset();
+  buf.sourcePacketSequence = 0;
+  buf.generation = 0;
+  return true;
+}
+
+RendererReleaseStatus CLinuxRendererGLES::TryReleaseBuffer(
+    const RenderFrameHandle& handle)
+{
+  if (!handle.QueueIndexValid(m_NumYUVBuffers) ||
+      !handle.HasGeneration())
+  {
+    CLog::LogF(LOGERROR,
+               "FRAMEOWNER invalid GLES terminal-release handle={}",
+               handle.ToString());
+    return RendererReleaseStatus::INVALID_HANDLE;
+  }
+
+  const CPictureBuffer& buf = m_buffers[handle.index];
+  if (buf.generation != handle.generation)
+  {
+    CLog::LogF(LOGERROR,
+               "FRAMEOWNER stale GLES terminal-release handle={} "
+               "currentGeneration={}",
+               handle.ToString(),
+               buf.generation);
+    return RendererReleaseStatus::STALE_HANDLE;
+  }
+
+  // Derived GLES backends use NeedBuffer() for GPU fences and retained references.
+  if (NeedBuffer(handle.index))
+    return RendererReleaseStatus::PENDING;
+
+  return ReleaseBuffer(handle)
+             ? RendererReleaseStatus::RELEASED
+             : RendererReleaseStatus::BACKEND_ERROR;
+}
+
+bool CLinuxRendererGLES::IsPictureIdentityCurrent(
+    const RenderFrameHandle& handle,
+    const VideoPictureIdentity& identity) const
+{
+  if (!handle.QueueIndexValid(m_NumYUVBuffers) ||
+      !handle.HasGeneration())
+  {
+    return false;
+  }
+
+  const CPictureBuffer& buf = m_buffers[handle.index];
+  return buf.generation == handle.generation &&
+         buf.identity.epoch == identity.epoch &&
+         buf.identity.sequence == identity.sequence &&
+         buf.identity.timelineGeneration == identity.timelineGeneration;
 }
 
 void CLinuxRendererGLES::CalculateTextureSourceRects(int source, int num_planes)
@@ -416,6 +561,12 @@ bool CLinuxRendererGLES::Flush(bool saveBuffers)
   for (int i = 0; i < m_NumYUVBuffers; i++)
   {
     DeleteTexture(i);
+
+    // Flush destroys the physical slot lifetime even when a backend released
+    // its decoder buffer earlier during texture import.
+    m_buffers[i].identity.Reset();
+    m_buffers[i].sourcePacketSequence = 0;
+    m_buffers[i].generation = 0;
   }
 
   glFinish();
