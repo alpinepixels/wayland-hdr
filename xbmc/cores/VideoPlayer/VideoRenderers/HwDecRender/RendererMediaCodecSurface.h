@@ -18,19 +18,31 @@ public:
   CRendererMediaCodecSurface();
   ~CRendererMediaCodecSurface() override;
 
-  static CBaseRenderer* Create(CVideoBuffer *buffer);
+  static CBaseRenderer* Create(CVideoBuffer* buffer);
   static bool Register();
 
   bool RenderCapture(int index, CRenderCapture* capture) override;
   void AddVideoPicture(const VideoPicture& picture, int index) override;
+  RendererSubmissionResult SubmitVideoPicture(const VideoPicture& picture,
+                                              const RenderFrameHandle& handle) override;
   void ReleaseBuffer(int idx) override;
+  bool ReleaseBuffer(const RenderFrameHandle& handle) override;
+  RendererReleaseStatus TryReleaseBuffer(const RenderFrameHandle& handle) override;
+  bool IsPictureIdentityCurrent(const RenderFrameHandle& handle,
+                                const VideoPictureIdentity& identity) const override;
   bool Configure(const VideoPicture& picture, float fps, unsigned int orientation) override;
   bool IsConfigured() override { return m_bConfigured; }
   bool ConfigChanged(const VideoPicture& picture) override { return false; }
   CRenderInfo GetRenderInfo() override;
-  void UnInit() override{};
-  void Update() override{};
-  void RenderUpdate(int index, int index2, bool clear, unsigned int flags, unsigned int alpha) override;
+  void UnInit() override {};
+  void Update() override {};
+  void RenderUpdate(
+      int index, int index2, bool clear, unsigned int flags, unsigned int alpha) override;
+  void RenderUpdate(const RenderFrameHandle& handle,
+                    const RenderFrameHandle& handle2,
+                    bool clear,
+                    unsigned int flags,
+                    unsigned int alpha) override;
   bool SupportsMultiPassRendering() override { return false; }
 
   // Player functions
@@ -49,10 +61,13 @@ private:
 
   bool m_bConfigured = false;
   CRect m_surfDestRect;
-  int m_lastIndex = -1;
+  RenderFrameHandle m_lastRenderBuffer;
 
   struct BUFFER
   {
-    CVideoBuffer *videoBuffer = nullptr;
+    CVideoBuffer* videoBuffer{nullptr};
+    VideoPictureIdentity identity;
+    uint64_t sourcePacketSequence{0};
+    uint64_t generation{0};
   } m_buffers[4];
 };

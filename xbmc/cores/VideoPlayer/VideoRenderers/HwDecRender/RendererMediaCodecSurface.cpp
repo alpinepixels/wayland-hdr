@@ -23,6 +23,7 @@
 #include "platform/android/activity/XBMCApp.h"
 
 #include <chrono>
+#include <iterator>
 #include <thread>
 
 CRendererMediaCodecSurface::CRendererMediaCodecSurface()
@@ -35,20 +36,24 @@ CRendererMediaCodecSurface::~CRendererMediaCodecSurface()
   Reset();
 }
 
-CBaseRenderer* CRendererMediaCodecSurface::Create(CVideoBuffer *buffer)
+CBaseRenderer* CRendererMediaCodecSurface::Create(CVideoBuffer* buffer)
 {
-  if (buffer && dynamic_cast<CMediaCodecVideoBuffer*>(buffer) && !dynamic_cast<CMediaCodecVideoBuffer*>(buffer)->HasSurfaceTexture())
+  if (buffer && dynamic_cast<CMediaCodecVideoBuffer*>(buffer) &&
+      !dynamic_cast<CMediaCodecVideoBuffer*>(buffer)->HasSurfaceTexture())
     return new CRendererMediaCodecSurface();
   return nullptr;
 }
 
 bool CRendererMediaCodecSurface::Register()
 {
-  VIDEOPLAYER::CRendererFactory::RegisterRenderer("mediacodec_surface", CRendererMediaCodecSurface::Create);
+  VIDEOPLAYER::CRendererFactory::RegisterRenderer("mediacodec_surface",
+                                                  CRendererMediaCodecSurface::Create);
   return true;
 }
 
-bool CRendererMediaCodecSurface::Configure(const VideoPicture &picture, float fps, unsigned int orientation)
+bool CRendererMediaCodecSurface::Configure(const VideoPicture& picture,
+                                           float fps,
+                                           unsigned int orientation)
 {
   CLog::Log(LOGINFO, "CRendererMediaCodecSurface::Configure");
 
@@ -94,11 +99,11 @@ bool CRendererMediaCodecSurface::RenderCapture(int index, CRenderCapture* captur
   return true;
 }
 
-void CRendererMediaCodecSurface::AddVideoPicture(const VideoPicture &picture, int index)
+void CRendererMediaCodecSurface::AddVideoPicture(const VideoPicture& picture, int index)
 {
   ReleaseBuffer(index);
 
-  BUFFER &buf(m_buffers[index]);
+  BUFFER& buf = m_buffers[index];
   if (picture.videoBuffer)
   {
     buf.videoBuffer = picture.videoBuffer;
@@ -106,12 +111,64 @@ void CRendererMediaCodecSurface::AddVideoPicture(const VideoPicture &picture, in
   }
 }
 
+RendererSubmissionResult CRendererMediaCodecSurface::SubmitVideoPicture(
+    const VideoPicture& picture, const RenderFrameHandle& handle)
+{
+  constexpr int bufferCount = static_cast<int>(std::size(m_buffers));
+
+  if (!handle.QueueIndexValid(bufferCount) || !handle.HasGeneration())
+  {
+    CLog::LogF(LOGERROR, "FRAMEOWNER refusing invalid MediaCodec Surface submission handle={}",
+               handle.ToString());
+    return {RendererSubmissionStatus::INVALID_HANDLE, handle};
+  }
+
+  if (!picture.videoBuffer || !dynamic_cast<CMediaCodecVideoBuffer*>(picture.videoBuffer))
+  {
+    CLog::LogF(LOGERROR, "FRAMEOWNER refusing unsupported MediaCodec Surface resource handle={}",
+               handle.ToString());
+    return {RendererSubmissionStatus::UNSUPPORTED_RESOURCE, handle};
+  }
+
+  BUFFER& buf = m_buffers[handle.index];
+  if (buf.generation != 0 || buf.videoBuffer)
+  {
+    CLog::LogF(LOGERROR,
+               "FRAMEOWNER refusing MediaCodec Surface submission into occupied slot "
+               "handle={} currentGeneration={} hasVideoBuffer={}",
+               handle.ToString(), buf.generation, buf.videoBuffer != nullptr);
+    return {RendererSubmissionStatus::STALE_HANDLE, handle};
+  }
+
+  AddVideoPicture(picture, handle.index);
+
+  if (buf.videoBuffer != picture.videoBuffer)
+  {
+    CLog::LogF(LOGERROR, "FRAMEOWNER MediaCodec Surface backend rejected submission handle={}",
+               handle.ToString());
+    ReleaseBuffer(handle.index);
+    return {RendererSubmissionStatus::UNSUPPORTED_RESOURCE, handle};
+  }
+
+  buf.identity = picture.identity;
+  buf.sourcePacketSequence = picture.sourcePacketSequence;
+  buf.generation = handle.generation;
+
+  CLog::LogF(LOGDEBUG,
+             "FRAMEOWNER MediaCodec Surface submission accepted handle={} "
+             "epoch={} sequence={} packet={} timeline={}",
+             handle.ToString(), picture.identity.epoch, picture.identity.sequence,
+             picture.sourcePacketSequence, picture.identity.timelineGeneration);
+
+  return {RendererSubmissionStatus::ACCEPTED, handle};
+}
+
 void CRendererMediaCodecSurface::ReleaseVideoBuffer(int idx, bool render)
 {
-  BUFFER &buf(m_buffers[idx]);
+  BUFFER& buf(m_buffers[idx]);
   if (buf.videoBuffer)
   {
-    CMediaCodecVideoBuffer *mcvb(dynamic_cast<CMediaCodecVideoBuffer*>(buf.videoBuffer));
+    CMediaCodecVideoBuffer* mcvb(dynamic_cast<CMediaCodecVideoBuffer*>(buf.videoBuffer));
     if (mcvb)
     {
       if (render && m_bConfigured)
@@ -126,7 +183,72 @@ void CRendererMediaCodecSurface::ReleaseVideoBuffer(int idx, bool render)
 
 void CRendererMediaCodecSurface::ReleaseBuffer(int idx)
 {
+  BUFFER& buf = m_buffers[idx];
+
   ReleaseVideoBuffer(idx, false);
+
+  buf.identity.Reset();
+  buf.sourcePacketSequence = 0;
+  buf.generation = 0;
+
+  if (m_lastRenderBuffer.index == idx)
+    m_lastRenderBuffer = {};
+}
+
+bool CRendererMediaCodecSurface::ReleaseBuffer(const RenderFrameHandle& handle)
+{
+  constexpr int bufferCount = static_cast<int>(std::size(m_buffers));
+
+  if (!handle.QueueIndexValid(bufferCount) || !handle.HasGeneration())
+  {
+    CLog::LogF(LOGERROR, "FRAMEOWNER refusing invalid MediaCodec Surface release handle={}",
+               handle.ToString());
+    return false;
+  }
+
+  const BUFFER& buf = m_buffers[handle.index];
+  if (buf.generation != handle.generation)
+  {
+    CLog::LogF(LOGERROR,
+               "FRAMEOWNER refusing stale MediaCodec Surface release handle={} "
+               "currentGeneration={}",
+               handle.ToString(), buf.generation);
+    return false;
+  }
+
+  ReleaseBuffer(handle.index);
+  return true;
+}
+
+RendererReleaseStatus CRendererMediaCodecSurface::TryReleaseBuffer(const RenderFrameHandle& handle)
+{
+  constexpr int bufferCount = static_cast<int>(std::size(m_buffers));
+
+  if (!handle.QueueIndexValid(bufferCount) || !handle.HasGeneration())
+    return RendererReleaseStatus::INVALID_HANDLE;
+
+  const BUFFER& buf = m_buffers[handle.index];
+  if (buf.generation != handle.generation)
+    return RendererReleaseStatus::STALE_HANDLE;
+
+  // Once presented, ReleaseVideoBuffer() has transferred the decoder buffer
+  // to Android's surface. Kodi retains only the slot identity until retirement.
+  return ReleaseBuffer(handle) ? RendererReleaseStatus::RELEASED
+                               : RendererReleaseStatus::BACKEND_ERROR;
+}
+
+bool CRendererMediaCodecSurface::IsPictureIdentityCurrent(
+    const RenderFrameHandle& handle, const VideoPictureIdentity& identity) const
+{
+  constexpr int bufferCount = static_cast<int>(std::size(m_buffers));
+
+  if (!handle.QueueIndexValid(bufferCount) || !handle.HasGeneration())
+    return false;
+
+  const BUFFER& buf = m_buffers[handle.index];
+  return buf.generation == handle.generation && buf.identity.epoch == identity.epoch &&
+         buf.identity.sequence == identity.sequence &&
+         buf.identity.timelineGeneration == identity.timelineGeneration;
 }
 
 bool CRendererMediaCodecSurface::Supports(ERENDERFEATURE feature) const
@@ -141,29 +263,64 @@ bool CRendererMediaCodecSurface::Supports(ERENDERFEATURE feature) const
 
 void CRendererMediaCodecSurface::Reset()
 {
-  for (int i = 0 ; i < 4 ; ++i)
-    ReleaseVideoBuffer(i, false);
-  m_lastIndex = -1;
+  for (int i = 0; i < static_cast<int>(std::size(m_buffers)); ++i)
+    ReleaseBuffer(i);
+
+  m_lastRenderBuffer = {};
 
   CServiceBroker::GetWinSystem()->GetGfxContext().SetTransferPQ(false);
 }
 
-void CRendererMediaCodecSurface::RenderUpdate(int index, int index2, bool clear, unsigned int flags, unsigned int alpha)
+void CRendererMediaCodecSurface::RenderUpdate(
+    int index, int index2, bool clear, unsigned int flags, unsigned int alpha)
 {
+  constexpr int bufferCount = static_cast<int>(std::size(m_buffers));
+
+  if (index < 0 || index >= bufferCount)
+    return;
+
+  RenderUpdate({index, m_buffers[index].generation}, {}, clear, flags, alpha);
+}
+
+void CRendererMediaCodecSurface::RenderUpdate(const RenderFrameHandle& handle,
+                                              const RenderFrameHandle& handle2,
+                                              bool clear,
+                                              unsigned int flags,
+                                              unsigned int alpha)
+{
+  constexpr int bufferCount = static_cast<int>(std::size(m_buffers));
+
+  if (!handle.QueueIndexValid(bufferCount) || !handle.HasGeneration())
+  {
+    CLog::LogF(LOGERROR, "FRAMEOWNER refusing invalid MediaCodec Surface render handle={}",
+               handle.ToString());
+    return;
+  }
+
+  const BUFFER& buf = m_buffers[handle.index];
+  if (buf.generation != handle.generation)
+  {
+    CLog::LogF(LOGERROR,
+               "FRAMEOWNER refusing stale MediaCodec Surface render handle={} "
+               "currentGeneration={}",
+               handle.ToString(), buf.generation);
+    return;
+  }
+
   m_bConfigured = true;
 
   // this hack is needed to get the 2D mode of a 3D movie going
-  RenderStereoMode stereo_mode = CServiceBroker::GetWinSystem()->GetGfxContext().GetStereoMode();
-  if (stereo_mode != RenderStereoMode::OFF)
+  RenderStereoMode stereoMode = CServiceBroker::GetWinSystem()->GetGfxContext().GetStereoMode();
+  if (stereoMode != RenderStereoMode::OFF)
     CServiceBroker::GetWinSystem()->GetGfxContext().SetStereoView(RenderStereoView::LEFT);
 
   ManageRenderArea();
 
-  if (stereo_mode != RenderStereoMode::OFF)
+  if (stereoMode != RenderStereoMode::OFF)
     CServiceBroker::GetWinSystem()->GetGfxContext().SetStereoView(RenderStereoView::OFF);
 
   m_surfDestRect = m_destRect;
-  switch (stereo_mode)
+  switch (stereoMode)
   {
     case RenderStereoMode::SPLIT_HORIZONTAL:
       m_surfDestRect.y2 *= 2.0;
@@ -173,18 +330,27 @@ void CRendererMediaCodecSurface::RenderUpdate(int index, int index2, bool clear,
       break;
     case RenderStereoMode::MONO:
       if (CONF_FLAGS_STEREO_MODE_MASK(m_iFlags) == CONF_FLAGS_STEREO_MODE_TAB)
-        m_surfDestRect.y2 = m_surfDestRect.y2 * 2.0f;
+        m_surfDestRect.y2 *= 2.0f;
       else
-        m_surfDestRect.x2 = m_surfDestRect.x2 * 2.0f;
+        m_surfDestRect.x2 *= 2.0f;
       break;
     default:
       break;
   }
 
-  if (index != m_lastIndex)
+  if (handle != m_lastRenderBuffer)
   {
-    ReleaseVideoBuffer(index, true);
-    m_lastIndex = index;
+    if (!buf.videoBuffer)
+    {
+      CLog::LogF(LOGERROR,
+                 "FRAMEOWNER refusing MediaCodec Surface render without resource "
+                 "handle={}",
+                 handle.ToString());
+      return;
+    }
+
+    ReleaseVideoBuffer(handle.index, true);
+    m_lastRenderBuffer = handle;
   }
 }
 
@@ -202,7 +368,8 @@ void CRendererMediaCodecSurface::ReorderDrawPoints()
       int diff = static_cast<int>(static_cast<double>(m_surfDestRect.Height()) * scale -
                                   static_cast<double>(m_surfDestRect.Width())) /
                  2;
-      m_surfDestRect = CRect(m_surfDestRect.x1 - diff, m_surfDestRect.y1, m_surfDestRect.x2 + diff, m_surfDestRect.y2);
+      m_surfDestRect = CRect(m_surfDestRect.x1 - diff, m_surfDestRect.y1, m_surfDestRect.x2 + diff,
+                             m_surfDestRect.y2);
     }
     default:
       break;
