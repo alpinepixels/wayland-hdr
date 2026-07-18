@@ -185,13 +185,57 @@ void CRendererDRMPRIME::AddVideoPicture(const VideoPicture& picture, int index)
   buf.videoBuffer->Acquire();
 }
 
+RendererSubmissionResult CRendererDRMPRIME::SubmitVideoPicture(const VideoPicture& picture,
+                                                               const RenderFrameHandle& handle)
+{
+  if (!handle.QueueIndexValid(NUM_BUFFERS) || !handle.HasGeneration())
+  {
+    CLog::LogF(LOGERROR, "FRAMEOWNER refusing invalid DRMPRIME submission handle={}",
+               handle.ToString());
+    return {RendererSubmissionStatus::INVALID_HANDLE, handle};
+  }
+
+  if (!picture.videoBuffer)
+  {
+    CLog::LogF(LOGERROR, "FRAMEOWNER refusing DRMPRIME submission without video buffer handle={}",
+               handle.ToString());
+    return {RendererSubmissionStatus::UNSUPPORTED_RESOURCE, handle};
+  }
+
+  BUFFER& buf = m_buffers[handle.index];
+  if (buf.generation != 0 || buf.videoBuffer)
+  {
+    CLog::LogF(LOGERROR,
+               "FRAMEOWNER refusing DRMPRIME submission into occupied slot handle={} "
+               "currentGeneration={} hasVideoBuffer={}",
+               handle.ToString(), buf.generation, buf.videoBuffer != nullptr);
+    return {RendererSubmissionStatus::STALE_HANDLE, handle};
+  }
+
+  AddVideoPicture(picture, handle.index);
+
+  if (buf.videoBuffer != picture.videoBuffer)
+  {
+    CLog::LogF(LOGERROR, "FRAMEOWNER DRMPRIME backend rejected submission handle={}",
+               handle.ToString());
+    ReleaseBuffer(handle.index);
+    return {RendererSubmissionStatus::UNSUPPORTED_RESOURCE, handle};
+  }
+
+  buf.identity = picture.identity;
+  buf.sourcePacketSequence = picture.sourcePacketSequence;
+  buf.generation = handle.generation;
+
+  return {RendererSubmissionStatus::ACCEPTED, handle};
+}
+
 bool CRendererDRMPRIME::Flush(bool saveBuffers)
 {
   if (!saveBuffers)
     for (int i = 0; i < NUM_BUFFERS; i++)
       ReleaseBuffer(i);
 
-  m_iLastRenderBuffer = -1;
+  m_lastRenderBuffer = {};
   return saveBuffers;
 }
 
@@ -203,14 +247,74 @@ void CRendererDRMPRIME::ReleaseBuffer(int index)
     buf.videoBuffer->Release();
     buf.videoBuffer = nullptr;
   }
+
+  buf.identity.Reset();
+  buf.sourcePacketSequence = 0;
+  buf.generation = 0;
+}
+
+bool CRendererDRMPRIME::ReleaseBuffer(const RenderFrameHandle& handle)
+{
+  if (!handle.QueueIndexValid(NUM_BUFFERS) || !handle.HasGeneration())
+  {
+    CLog::LogF(LOGERROR, "FRAMEOWNER refusing invalid DRMPRIME release handle={}",
+               handle.ToString());
+    return false;
+  }
+
+  const BUFFER& buf = m_buffers[handle.index];
+  if (buf.generation != handle.generation)
+  {
+    CLog::LogF(LOGERROR,
+               "FRAMEOWNER refusing stale DRMPRIME release handle={} currentGeneration={}",
+               handle.ToString(), buf.generation);
+    return false;
+  }
+
+  ReleaseBuffer(handle.index);
+  return true;
 }
 
 bool CRendererDRMPRIME::NeedBuffer(int index)
 {
-  if (m_iLastRenderBuffer == index)
-    return true;
+  return m_lastRenderBuffer.index == index;
+}
 
-  return false;
+RendererReleaseStatus CRendererDRMPRIME::TryReleaseBuffer(const RenderFrameHandle& handle)
+{
+  if (!handle.QueueIndexValid(NUM_BUFFERS) || !handle.HasGeneration())
+  {
+    CLog::LogF(LOGERROR, "FRAMEOWNER invalid DRMPRIME terminal-release handle={}",
+               handle.ToString());
+    return RendererReleaseStatus::INVALID_HANDLE;
+  }
+
+  const BUFFER& buf = m_buffers[handle.index];
+  if (buf.generation != handle.generation)
+  {
+    CLog::LogF(LOGERROR,
+               "FRAMEOWNER stale DRMPRIME terminal-release handle={} currentGeneration={}",
+               handle.ToString(), buf.generation);
+    return RendererReleaseStatus::STALE_HANDLE;
+  }
+
+  if (m_lastRenderBuffer == handle)
+    return RendererReleaseStatus::PENDING;
+
+  return ReleaseBuffer(handle) ? RendererReleaseStatus::RELEASED
+                               : RendererReleaseStatus::BACKEND_ERROR;
+}
+
+bool CRendererDRMPRIME::IsPictureIdentityCurrent(const RenderFrameHandle& handle,
+                                                 const VideoPictureIdentity& identity) const
+{
+  if (!handle.QueueIndexValid(NUM_BUFFERS) || !handle.HasGeneration())
+    return false;
+
+  const BUFFER& buf = m_buffers[handle.index];
+  return buf.generation == handle.generation && buf.identity.epoch == identity.epoch &&
+         buf.identity.sequence == identity.sequence &&
+         buf.identity.timelineGeneration == identity.timelineGeneration;
 }
 
 CRenderInfo CRendererDRMPRIME::GetRenderInfo()
@@ -231,13 +335,40 @@ void CRendererDRMPRIME::Update()
 void CRendererDRMPRIME::RenderUpdate(
     int index, int index2, bool clear, unsigned int flags, unsigned int alpha)
 {
-  if (m_iLastRenderBuffer == index && m_videoLayerBridge)
+  if (index < 0 || index >= NUM_BUFFERS)
+    return;
+
+  RenderUpdate({index, m_buffers[index].generation}, {}, clear, flags, alpha);
+}
+
+void CRendererDRMPRIME::RenderUpdate(const RenderFrameHandle& handle,
+                                     const RenderFrameHandle& handle2,
+                                     bool clear,
+                                     unsigned int flags,
+                                     unsigned int alpha)
+{
+  if (!handle.QueueIndexValid(NUM_BUFFERS) || !handle.HasGeneration())
+  {
+    CLog::LogF(LOGERROR, "FRAMEOWNER refusing invalid DRMPRIME render handle={}",
+               handle.ToString());
+    return;
+  }
+
+  const BUFFER& slot = m_buffers[handle.index];
+  if (slot.generation != handle.generation)
+  {
+    CLog::LogF(LOGERROR, "FRAMEOWNER refusing stale DRMPRIME render handle={} currentGeneration={}",
+               handle.ToString(), slot.generation);
+    return;
+  }
+
+  if (m_lastRenderBuffer == handle && m_videoLayerBridge)
   {
     m_videoLayerBridge->UpdateVideoPlane();
     return;
   }
 
-  CVideoBufferDRMPRIME* buffer = dynamic_cast<CVideoBufferDRMPRIME*>(m_buffers[index].videoBuffer);
+  auto* buffer = dynamic_cast<CVideoBufferDRMPRIME*>(slot.videoBuffer);
   if (!buffer || !buffer->IsValid())
     return;
 
@@ -252,12 +383,11 @@ void CRendererDRMPRIME::RenderUpdate(
     winSystem->RegisterVideoLayerBridge(m_videoLayerBridge);
   }
 
-  if (m_iLastRenderBuffer == -1)
+  if (!m_lastRenderBuffer.QueueIndexValid(NUM_BUFFERS))
     m_videoLayerBridge->Configure(buffer);
 
   m_videoLayerBridge->SetVideoPlane(buffer, m_planeDestRect);
-
-  m_iLastRenderBuffer = index;
+  m_lastRenderBuffer = handle;
 }
 
 bool CRendererDRMPRIME::RenderCapture(int index, CRenderCapture* capture)
