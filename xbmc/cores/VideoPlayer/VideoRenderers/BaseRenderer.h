@@ -48,6 +48,15 @@ struct RendererFlushResult
   std::vector<RendererFlushSlotDisposition> slots;
 };
 
+enum class RendererReleaseStatus
+{
+  PENDING,
+  RELEASED,
+  STALE_HANDLE,
+  INVALID_HANDLE,
+  BACKEND_ERROR,
+};
+
 enum EFIELDSYNC
 {
   FS_NONE,
@@ -131,6 +140,16 @@ public:
   virtual bool HasBufferOwnership(const RenderFrameHandle& handle)
   {
     return HasBufferOwnership(handle.index, handle.generation);
+  }
+  virtual RendererReleaseStatus TryReleaseBuffer(
+      const RenderFrameHandle& handle)
+  {
+    if (HasBufferOwnership(handle))
+      return RendererReleaseStatus::PENDING;
+
+    return ReleaseBuffer(handle)
+               ? RendererReleaseStatus::RELEASED
+               : RendererReleaseStatus::BACKEND_ERROR;
   }
   virtual bool IsGuiLayer() { return true; }
   virtual bool HasVideoPlane() { return !IsGuiLayer(); }

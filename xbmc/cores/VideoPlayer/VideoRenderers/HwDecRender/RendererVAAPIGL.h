@@ -35,6 +35,8 @@ public:
   bool ReleaseBuffer(int idx, uint64_t generation) override;
   bool HasBufferOwnership(int idx) override;
   bool HasBufferOwnership(int idx, uint64_t generation) override;
+  RendererReleaseStatus TryReleaseBuffer(
+      const RenderFrameHandle& handle) override;
   RendererFlushResult FlushWithDisposition(bool saveBuffers) override;
 
   // Feature support

@@ -443,27 +443,42 @@ void CRenderManager::FrameMove()
         continue;
       }
 
-      // renderer may want to keep the frame for postprocessing
-      const bool rendererOwnsBuffer =
-          m_pRenderer->HasBufferOwnership(handle);
+      const RendererReleaseStatus releaseStatus =
+          m_pRenderer->TryReleaseBuffer(handle);
 
-      CLog::LogF(LOGDEBUG,
-                 "FRAMEOWNER release-check-result slot={} generation={} rendererOwnsBuffer={}",
-                 handle.index,
-                 handle.generation,
-                 rendererOwnsBuffer);
-
-      if (rendererOwnsBuffer)
-        continue;
-
-      if (!m_pRenderer->ReleaseBuffer(handle))
+      switch (releaseStatus)
       {
-        CLog::LogF(LOGWARNING,
-                   "FRAMEOWNER renderer rejected release, forcing logical reconciliation slot={}",
-                   handle.ToString());
-      }
+        case RendererReleaseStatus::PENDING:
+          CLog::LogF(LOGDEBUG,
+                     "FRAMEOWNER terminal release pending slot={}",
+                     handle.ToString());
+          continue;
 
-      ReleaseRetiringFrame(retiringFrame);
+        case RendererReleaseStatus::RELEASED:
+          CLog::LogF(LOGDEBUG,
+                     "FRAMEOWNER terminal release completed slot={}",
+                     handle.ToString());
+          ReleaseRetiringFrame(retiringFrame);
+          break;
+
+        case RendererReleaseStatus::STALE_HANDLE:
+          CLog::LogF(LOGERROR,
+                     "FRAMEOWNER terminal release refused stale handle slot={}",
+                     handle.ToString());
+          continue;
+
+        case RendererReleaseStatus::INVALID_HANDLE:
+          CLog::LogF(LOGERROR,
+                     "FRAMEOWNER terminal release refused invalid handle slot={}",
+                     handle.ToString());
+          continue;
+
+        case RendererReleaseStatus::BACKEND_ERROR:
+          CLog::LogF(LOGERROR,
+                     "FRAMEOWNER terminal release backend error slot={}",
+                     handle.ToString());
+          continue;
+      }
     }
 
     m_playerPort->UpdateRenderBuffers(m_queued.size(), CountSlots(RenderSlotState::RETIRING), CountSlots(RenderSlotState::FREE));

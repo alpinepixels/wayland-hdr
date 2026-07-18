@@ -387,6 +387,66 @@ bool CRendererVAAPIGL::HasBufferOwnership(int idx, uint64_t generation)
   return HasBufferOwnership(idx);
 }
 
+RendererReleaseStatus CRendererVAAPIGL::TryReleaseBuffer(
+    const RenderFrameHandle& handle)
+{
+  if (!handle.QueueIndexValid(NUM_BUFFERS) ||
+      !handle.HasGeneration())
+  {
+    CLog::LogF(LOGERROR,
+               "FRAMEOWNER invalid VAAPI terminal-release handle={}",
+               handle.ToString());
+    return RendererReleaseStatus::INVALID_HANDLE;
+  }
+
+  const int idx = handle.index;
+  const CPictureBuffer& buf = m_buffers[idx];
+
+  if (buf.generation != handle.generation)
+  {
+    CLog::LogF(LOGERROR,
+               "FRAMEOWNER stale VAAPI terminal-release handle={} currentGeneration={}",
+               handle.ToString(),
+               buf.generation);
+    return RendererReleaseStatus::STALE_HANDLE;
+  }
+
+  if (glIsSync(m_fences[idx]))
+  {
+    if (m_fenceGenerations[idx] != handle.generation)
+    {
+      CLog::LogF(
+          LOGERROR,
+          "FRAMEOWNER VAAPI terminal-release fence mismatch handle={} "
+          "fenceGeneration={} bufferGeneration={}",
+          handle.ToString(),
+          m_fenceGenerations[idx],
+          buf.generation);
+      return RendererReleaseStatus::BACKEND_ERROR;
+    }
+
+    GLint state;
+    GLsizei length;
+    glGetSynciv(m_fences[idx], GL_SYNC_STATUS, 1, &length, &state);
+
+    if (state != GL_SIGNALED)
+      return RendererReleaseStatus::PENDING;
+  }
+  else if (m_fenceGenerations[idx] != 0)
+  {
+    CLog::LogF(
+        LOGERROR,
+        "FRAMEOWNER VAAPI terminal-release missing fence handle={} "
+        "fenceGeneration={}",
+        handle.ToString(),
+        m_fenceGenerations[idx]);
+    return RendererReleaseStatus::BACKEND_ERROR;
+  }
+
+  ReleaseBuffer(idx);
+  return RendererReleaseStatus::RELEASED;
+}
+
 void CRendererVAAPIGL::ReleaseBuffer(int idx)
 {
   if (glIsSync(m_fences[idx]))
