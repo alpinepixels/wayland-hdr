@@ -59,6 +59,9 @@ void CVideoPlayerSubtitle::SendMessage(std::shared_ptr<CDVDMsg> pMsg, int priori
   if (pMsg->IsType(CDVDMsg::DEMUXER_PACKET))
   {
     auto pMsgDemuxerPacket = std::static_pointer_cast<CDVDMsgDemuxerPacket>(pMsg);
+    if (pMsgDemuxerPacket->GetPacketDrop())
+      return;
+
     DemuxPacket* pPacket = pMsgDemuxerPacket->GetPacket();
 
     if (m_pOverlayCodec)
