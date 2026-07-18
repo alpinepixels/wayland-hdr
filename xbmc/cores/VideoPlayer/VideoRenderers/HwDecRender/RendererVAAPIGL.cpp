@@ -327,6 +327,7 @@ bool CRendererVAAPIGL::HasBufferOwnership(int idx)
     {
       glDeleteSync(m_fences[idx]);
       m_fences[idx] = {};
+      m_fenceGenerations[idx] = 0;
     }
     else
     {
