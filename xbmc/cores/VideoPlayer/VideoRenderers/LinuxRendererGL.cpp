@@ -337,7 +337,7 @@ RendererSubmissionResult CLinuxRendererGL::SubmitVideoPicture(
     CLog::LogF(LOGERROR,
                "FRAMEOWNER refusing invalid submission handle={}",
                handle.ToString());
-    return {RendererSubmissionStatus::INVALID_HANDLE, handle};
+    return {RendererSubmissionStatus::INVALID_HANDLE};
   }
 
   if (!picture.videoBuffer)
@@ -345,7 +345,7 @@ RendererSubmissionResult CLinuxRendererGL::SubmitVideoPicture(
     CLog::LogF(LOGERROR,
                "FRAMEOWNER refusing submission without video buffer handle={}",
                handle.ToString());
-    return {RendererSubmissionStatus::UNSUPPORTED_RESOURCE, handle};
+    return {RendererSubmissionStatus::UNSUPPORTED_RESOURCE};
   }
 
   const CPictureBuffer& buf = m_buffers[handle.index];
@@ -358,11 +358,11 @@ RendererSubmissionResult CLinuxRendererGL::SubmitVideoPicture(
         handle.ToString(),
         buf.generation,
         buf.videoBuffer != nullptr);
-    return {RendererSubmissionStatus::STALE_HANDLE, handle};
+    return {RendererSubmissionStatus::STALE_HANDLE};
   }
 
   AddVideoPicture(picture, handle);
-  return {RendererSubmissionStatus::ACCEPTED, handle};
+  return {RendererSubmissionStatus::ACCEPTED};
 }
 
 void CLinuxRendererGL::AddVideoPicture(const VideoPicture& picture,
