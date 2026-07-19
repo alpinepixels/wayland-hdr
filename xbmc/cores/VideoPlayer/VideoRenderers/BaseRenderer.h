@@ -70,7 +70,6 @@ enum class RendererSubmissionStatus
 struct RendererSubmissionResult
 {
   RendererSubmissionStatus status{RendererSubmissionStatus::BACKEND_ERROR};
-  RenderFrameHandle handle;
 };
 
 enum EFIELDSYNC
@@ -120,7 +119,7 @@ public:
       const RenderFrameHandle& handle)
   {
     AddVideoPicture(picture, handle);
-    return {RendererSubmissionStatus::ACCEPTED, handle};
+    return {RendererSubmissionStatus::ACCEPTED};
   }
 
   virtual bool IsPictureIdentityCurrent(
