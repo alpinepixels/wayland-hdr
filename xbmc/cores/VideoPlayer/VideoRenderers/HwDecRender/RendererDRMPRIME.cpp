@@ -229,14 +229,34 @@ RendererSubmissionResult CRendererDRMPRIME::SubmitVideoPicture(const VideoPictur
   return {RendererSubmissionStatus::ACCEPTED, handle};
 }
 
-bool CRendererDRMPRIME::Flush(bool saveBuffers)
+RendererFlushResult CRendererDRMPRIME::FlushWithDisposition(bool saveBuffers)
 {
-  if (!saveBuffers)
-    for (int i = 0; i < NUM_BUFFERS; i++)
+  RendererFlushResult result;
+  result.buffersPreserved = saveBuffers;
+
+  for (int i = 0; i < NUM_BUFFERS; ++i)
+  {
+    RendererFlushSlotDisposition disposition;
+    disposition.index = i;
+    disposition.generation = m_buffers[i].generation;
+    disposition.bufferPreserved = saveBuffers;
+    disposition.texturePreserved = saveBuffers;
+    disposition.mappingPreserved = saveBuffers;
+
+    if (!saveBuffers)
+    {
+      // DRM PRIME has no outstanding asynchronous work once its current
+      // render handle is cleared and the buffer reference is released.
       ReleaseBuffer(i);
+      disposition.gpuComplete = true;
+    }
+
+    result.slots.emplace_back(disposition);
+  }
 
   m_lastRenderBuffer = {};
-  return saveBuffers;
+  result.gpuIdle = !saveBuffers;
+  return result;
 }
 
 void CRendererDRMPRIME::ReleaseBuffer(int index)
