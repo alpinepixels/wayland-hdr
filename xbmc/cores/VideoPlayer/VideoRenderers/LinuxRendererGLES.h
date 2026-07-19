@@ -73,7 +73,7 @@ public:
       const VideoPicture& picture,
       const RenderFrameHandle& handle) override;
   void UnInit() override;
-  bool Flush(bool saveBuffers) override;
+  RendererFlushResult FlushWithDisposition(bool saveBuffers) override;
   void SetBufferSize(int numBuffers) override { m_NumYUVBuffers = numBuffers; }
   bool IsGuiLayer() override;
   bool HasVideoPlane() override { return false; }
