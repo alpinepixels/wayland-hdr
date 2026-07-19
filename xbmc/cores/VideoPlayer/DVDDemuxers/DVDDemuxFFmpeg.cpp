@@ -225,7 +225,7 @@ CDVDDemuxFFmpeg::~CDVDDemuxFFmpeg()
 
 bool CDVDDemuxFFmpeg::Aborted()
 {
-  if (m_timeout.IsTimePast())
+  if (m_abortRequested.load(std::memory_order_acquire) || m_timeout.IsTimePast())
     return true;
 
   std::shared_ptr<CDVDInputStreamFFmpeg> input = std::dynamic_pointer_cast<CDVDInputStreamFFmpeg>(m_pInput);
@@ -237,6 +237,8 @@ bool CDVDDemuxFFmpeg::Aborted()
 
 bool CDVDDemuxFFmpeg::Open(const std::shared_ptr<CDVDInputStream>& pInput, bool fileinfo)
 {
+  m_abortRequested.store(false, std::memory_order_release);
+
   const AVInputFormat* iformat = nullptr;
   std::string strFile;
   m_streaminfo = !pInput->IsRealtime() && !m_reopen;
@@ -689,7 +691,7 @@ void CDVDDemuxFFmpeg::Flush()
 
 void CDVDDemuxFFmpeg::Abort()
 {
-  m_timeout.SetExpired();
+  m_abortRequested.store(true, std::memory_order_release);
 }
 
 void CDVDDemuxFFmpeg::SetSpeed(int iSpeed)
