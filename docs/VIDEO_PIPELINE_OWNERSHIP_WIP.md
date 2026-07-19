@@ -132,7 +132,9 @@ non-sanitized runs.
 - Commits: `7e7ea32f964d8e06506babf3b6b32889bd61a008`,
   `f2ba387ae10ef14334183360850033b4fe5a2b4e`,
   `c6ed5401edd7a809eeaa247e27a9cca0a9159815`,
-  `9ef19e5ce22ef32377bb6d61ade70dcf7e2f174a`.
+  `9ef19e5ce22ef32377bb6d61ade70dcf7e2f174a`,
+  `c70eb8d50def0aa210bc5b692d601fd737475cab`,
+  `dcb8373815888f5c7d5bb4c9966b3f47149af3b5`.
 
 #### Validation plan
 
