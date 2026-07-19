@@ -376,7 +376,9 @@ private:
    * @brief Render subtitle and overlay graphics at given timestamp.
    * @param pts Presentation timestamp in seconds.
    */
-  void ProcessOverlays(double pts) const;
+  void ProcessOverlays(
+      double pts,
+      const CRenderManager::PresentationReservation& reservation) const;
 
   /**
    * @brief Feed an audio packet to the media API.
