@@ -552,19 +552,28 @@ void CLinuxRendererGLES::LoadPlane(CYuvPlane& plane, int type,
   glBindTexture(m_textureTarget, 0);
 }
 
-bool CLinuxRendererGLES::Flush(bool saveBuffers)
+RendererFlushResult CLinuxRendererGLES::FlushWithDisposition(bool saveBuffers)
 {
-  glFinish();
+  RendererFlushResult result;
 
+  // GLES flush destroys textures and imported buffers regardless of saveBuffers.
+  // Capture the generation before releasing it so RenderManager can retire the
+  // exact lifetime that reached physical completion.
+  glFinish();
   for (int i = 0; i < m_NumYUVBuffers; i++)
   {
+    RendererFlushSlotDisposition disposition;
+    disposition.index = i;
+    disposition.generation = m_buffers[i].generation;
+    disposition.gpuComplete = true;
+
     DeleteTexture(i);
 
-    // Flush destroys the physical slot lifetime even when a backend released
-    // its decoder buffer earlier during texture import.
     m_buffers[i].identity.Reset();
     m_buffers[i].sourcePacketSequence = 0;
     m_buffers[i].generation = 0;
+
+    result.slots.emplace_back(disposition);
   }
 
   glFinish();
@@ -572,7 +581,8 @@ bool CLinuxRendererGLES::Flush(bool saveBuffers)
   m_fbo.fbo.Cleanup();
   m_iYUVRenderBuffer = 0;
 
-  return false;
+  result.gpuIdle = true;
+  return result;
 }
 
 void CLinuxRendererGLES::Update()
