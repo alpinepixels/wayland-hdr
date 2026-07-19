@@ -34,6 +34,11 @@ jobs:
         run: |
           call tools\buildsteps\windows\x64\download-dependencies.bat
 
+      - name: Initialize Kodi x64 MSYS2
+        shell: cmd
+        run: |
+          call tools\buildsteps\windows\x64\download-msys2.bat
+
       - name: Configure
         shell: cmd
         run: |
