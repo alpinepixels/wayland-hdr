@@ -57,6 +57,30 @@ public:
     return manager.CancelSubmission(frame);
   }
 
+  static bool CancelReservation(
+      CRenderManager& manager,
+      const CRenderManager::PresentationReservation& reservation)
+  {
+    const auto frame =
+        manager.GetSlotPresentation(reservation.handle,
+                                    CRenderManager::RenderSlotState::SUBMITTING);
+    return frame.has_value() && manager.CancelSubmission(*frame);
+  }
+
+  static bool IsSubmitting(
+      const CRenderManager& manager,
+      const CRenderManager::PresentationReservation& reservation)
+  {
+    const auto& slot = manager.m_slots[reservation.handle.index];
+    return slot.state == CRenderManager::RenderSlotState::SUBMITTING &&
+           slot.presentation.has_value() &&
+           slot.presentation->handle == reservation.handle &&
+           slot.presentation->identity.epoch == reservation.identity.epoch &&
+           slot.presentation->identity.sequence == reservation.identity.sequence &&
+           slot.presentation->identity.timelineGeneration ==
+               reservation.identity.timelineGeneration;
+  }
+
   static void SetRetiring(CRenderManager& manager,
                           const CRenderManager::PresentationFrame& frame)
   {
@@ -122,6 +146,47 @@ public:
     return manager.IsPausedPresentationSatisfied(identity, request);
   }
 };
+
+TEST(TestRenderManagerReservation, SuccessfulReservationExcludesSlotFromOtherProducer)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+
+  const VideoPictureIdentity firstIdentity{1, 1, 1};
+  const VideoPictureIdentity secondIdentity{1, 2, 1};
+  const auto first = manager.ReservePresentation(firstIdentity);
+  const auto second = manager.ReservePresentation(secondIdentity);
+
+  ASSERT_TRUE(first.has_value());
+  ASSERT_TRUE(second.has_value());
+  EXPECT_NE(first->handle, second->handle);
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsSubmitting(manager, *first));
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsSubmitting(manager, *second));
+
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::CancelReservation(manager, *first));
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::CancelReservation(manager, *second));
+  EXPECT_EQ(CTestRenderManagerFlushAccess::CountTransient(manager), 0);
+}
+
+TEST(TestRenderManagerReservation, ExhaustedPoolCannotIssueObservationOnlyReservation)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 3);
+
+  const auto first = manager.ReservePresentation({1, 1, 1});
+  const auto second = manager.ReservePresentation({1, 2, 1});
+  const auto exhausted = manager.ReservePresentation({1, 3, 1});
+
+  ASSERT_TRUE(first.has_value());
+  ASSERT_TRUE(second.has_value());
+  EXPECT_FALSE(exhausted.has_value());
+
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::CancelReservation(manager, *first));
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::CancelReservation(manager, *second));
+  EXPECT_EQ(CTestRenderManagerFlushAccess::CountTransient(manager), 0);
+}
 
 TEST(TestRenderManagerSubmission, RejectionReturnsReservedSlotToFree)
 {
