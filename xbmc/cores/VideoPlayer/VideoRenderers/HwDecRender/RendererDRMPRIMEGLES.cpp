@@ -289,7 +289,7 @@ RendererSubmissionResult CRendererDRMPRIMEGLES::SubmitVideoPicture(const VideoPi
   {
     CLog::LogF(LOGERROR, "FRAMEOWNER refusing invalid DRMPRIME GLES submission handle={}",
                handle.ToString());
-    return {RendererSubmissionStatus::INVALID_HANDLE, handle};
+    return {RendererSubmissionStatus::INVALID_HANDLE};
   }
 
   if (!picture.videoBuffer)
@@ -297,7 +297,7 @@ RendererSubmissionResult CRendererDRMPRIMEGLES::SubmitVideoPicture(const VideoPi
     CLog::LogF(LOGERROR,
                "FRAMEOWNER refusing DRMPRIME GLES submission without video buffer handle={}",
                handle.ToString());
-    return {RendererSubmissionStatus::UNSUPPORTED_RESOURCE, handle};
+    return {RendererSubmissionStatus::UNSUPPORTED_RESOURCE};
   }
 
   BUFFER& buf = m_buffers[handle.index];
@@ -307,7 +307,7 @@ RendererSubmissionResult CRendererDRMPRIMEGLES::SubmitVideoPicture(const VideoPi
                "FRAMEOWNER refusing DRMPRIME GLES submission into occupied slot handle={} "
                "currentGeneration={} hasVideoBuffer={}",
                handle.ToString(), buf.generation, buf.videoBuffer != nullptr);
-    return {RendererSubmissionStatus::STALE_HANDLE, handle};
+    return {RendererSubmissionStatus::STALE_HANDLE};
   }
 
   AddVideoPicture(picture, handle.index);
@@ -317,7 +317,7 @@ RendererSubmissionResult CRendererDRMPRIMEGLES::SubmitVideoPicture(const VideoPi
     CLog::LogF(LOGERROR, "FRAMEOWNER DRMPRIME GLES backend rejected submission resource handle={}",
                handle.ToString());
     ReleaseBuffer(handle.index);
-    return {RendererSubmissionStatus::UNSUPPORTED_RESOURCE, handle};
+    return {RendererSubmissionStatus::UNSUPPORTED_RESOURCE};
   }
 
   buf.identity = picture.identity;
@@ -330,7 +330,7 @@ RendererSubmissionResult CRendererDRMPRIMEGLES::SubmitVideoPicture(const VideoPi
              handle.ToString(), picture.identity.epoch, picture.identity.sequence,
              picture.sourcePacketSequence, picture.identity.timelineGeneration);
 
-  return {RendererSubmissionStatus::ACCEPTED, handle};
+  return {RendererSubmissionStatus::ACCEPTED};
 }
 
 bool CRendererDRMPRIMEGLES::Flush(bool saveBuffers)
