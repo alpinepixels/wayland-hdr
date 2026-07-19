@@ -728,8 +728,10 @@ void CVideoPlayerVideo::RequestPresentationRecovery()
 
 bool CVideoPlayerVideo::ProcessDecoderOutput(double &frametime, double &pts)
 {
-  m_picture.ResetFrameMetadata();
-  CDVDVideoCodec::VCReturn decoderState = m_pVideoCodec->GetPicture(&m_picture);
+  // Decode into a fresh production object. m_picture remains the retained
+  // presentation candidate while OutputPicture retries or repeats a still frame.
+  m_decodePicture.Reset();
+  CDVDVideoCodec::VCReturn decoderState = m_pVideoCodec->GetPicture(&m_decodePicture);
 
   if (decoderState == CDVDVideoCodec::VC_BUFFER)
   {
@@ -877,6 +879,11 @@ CLog::Log(LOGWARNING,
   // check for a new picture
   if (decoderState == CDVDVideoCodec::VC_PICTURE)
   {
+    // Publish a complete, freshly reset decoder result atomically to the
+    // presentation path. CopyRef retains the decoder buffer for m_picture.
+    m_picture.CopyRef(m_decodePicture);
+    m_decodePicture.Reset();
+
     if (!AssignDecodedPictureIdentity(
             m_picture.identity, m_pictureEpoch, m_pictureSequence))
     {
