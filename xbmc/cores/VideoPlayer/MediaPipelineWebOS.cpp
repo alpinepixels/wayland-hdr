@@ -1267,7 +1267,9 @@ bool CMediaPipelineWebOS::FeedVideoData(const std::shared_ptr<CDVDMsg>& msg)
   return true;
 }
 
-void CMediaPipelineWebOS::ProcessOverlays(const double pts) const
+void CMediaPipelineWebOS::ProcessOverlays(
+    const double pts,
+    const CRenderManager::PresentationReservation& reservation) const
 {
   // remove any overlays that are out of time
   m_overlayContainer.CleanUp(pts - m_subtitleDelay);
@@ -1298,7 +1300,7 @@ void CMediaPipelineWebOS::ProcessOverlays(const double pts) const
   for (const std::shared_ptr<CDVDOverlay>& overlay : overlays)
   {
     const double pts2 = overlay->bForced ? pts : pts - m_subtitleDelay;
-    m_renderManager.AddOverlay(overlay, pts2);
+    m_renderManager.AddOverlay(overlay, pts2, reservation);
   }
 }
 
@@ -1683,9 +1685,18 @@ void CMediaPipelineWebOS::PlayerCallback(int32_t type, const int64_t numValue, c
         break;
       }
 
+      const std::optional<CRenderManager::PresentationReservation> reservation =
+          m_renderManager.ReservePresentation(m_picture.identity);
+      if (!reservation.has_value())
+      {
+        CLog::LogF(LOGDEBUG,
+                   "SLOTREGISTRY dropping WebOS frame-ready callback without free reservation");
+        break;
+      }
+
       m_pts = std::chrono::nanoseconds(numValue);
       const double pts = GetCurrentPts();
-      ProcessOverlays(pts);
+      ProcessOverlays(pts, *reservation);
       if (!m_flushed)
         m_started = true;
       m_picture.dts = pts;
@@ -1695,7 +1706,8 @@ void CMediaPipelineWebOS::PlayerCallback(int32_t type, const int64_t numValue, c
           m_picture,
           stop,
           VS_INTERLACEMETHOD_AUTO,
-          CRenderManager::PresentationRequestType::NORMAL);
+          CRenderManager::PresentationRequestType::NORMAL,
+          *reservation);
       m_clock.Discontinuity(pts);
       break;
     }
