@@ -12,6 +12,7 @@
 #include "DVDMessageQueue.h"
 #include "DVDStreamInfo.h"
 #include "IVideoPlayer.h"
+#include "VideoRenderers/RenderManager.h"
 #include "cores/AudioEngine/Utils/AELimiter.h"
 #include "threads/Thread.h"
 #include "utils/BitstreamStats.h"
@@ -39,7 +40,6 @@ struct PipelineGStreamerElements;
 
 class CAEEncoderFFmpeg;
 class CBitstreamConverter;
-class CRenderManager;
 class CDVDOverlayContainer;
 class CDVDAudioCodec;
 class StarfishMediaAPIs;
