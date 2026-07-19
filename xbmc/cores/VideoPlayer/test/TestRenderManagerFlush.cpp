@@ -98,6 +98,14 @@ public:
     return manager.CountSlots(CRenderManager::RenderSlotState::SUBMITTING) +
            manager.CountSlots(CRenderManager::RenderSlotState::RETIRING);
   }
+
+  static bool PausedPresentationSatisfied(
+      const CRenderManager& manager,
+      const VideoPictureIdentity& identity,
+      CRenderManager::PresentationRequestType request)
+  {
+    return manager.IsPausedPresentationSatisfied(identity, request);
+  }
 };
 
 TEST(TestRenderManagerFlush, IncompletePhysicalReleaseRemainsRetiring)
@@ -177,4 +185,51 @@ TEST(TestRenderManagerFlush, CompletionForStaleGenerationDoesNotReleaseCurrentOw
 
   EXPECT_TRUE(CTestRenderManagerFlushAccess::IsFree(manager, 1));
   EXPECT_EQ(CTestRenderManagerFlushAccess::CountTransient(manager), 0);
+}
+
+
+TEST(TestRenderManagerFrameAdvance, NormalPausedRepeatIsSatisfiedByCurrentTimeline)
+{
+  CDVDClock clock;
+  clock.Pause(true);
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+
+  const auto current = CTestRenderManagerFlushAccess::MakeFrame(1, 41);
+  CTestRenderManagerFlushAccess::SetCurrent(manager, current);
+
+  const VideoPictureIdentity next{1, 42, 1};
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::PausedPresentationSatisfied(
+      manager, next, CRenderManager::PresentationRequestType::NORMAL));
+}
+
+TEST(TestRenderManagerFrameAdvance, NewSequenceIsNotSuppressedAsPausedRepeat)
+{
+  CDVDClock clock;
+  clock.Pause(true);
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+
+  const auto current = CTestRenderManagerFlushAccess::MakeFrame(1, 51);
+  CTestRenderManagerFlushAccess::SetCurrent(manager, current);
+
+  const VideoPictureIdentity next{1, 52, 1};
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::PausedPresentationSatisfied(
+      manager, next, CRenderManager::PresentationRequestType::FRAME_ADVANCE));
+}
+
+TEST(TestRenderManagerFrameAdvance, RetryOfSameAdvanceSequenceIsSuppressed)
+{
+  CDVDClock clock;
+  clock.Pause(true);
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+
+  const auto current = CTestRenderManagerFlushAccess::MakeFrame(1, 61);
+  CTestRenderManagerFlushAccess::SetCurrent(manager, current);
+
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::PausedPresentationSatisfied(
+      manager,
+      current.identity,
+      CRenderManager::PresentationRequestType::FRAME_ADVANCE));
 }
