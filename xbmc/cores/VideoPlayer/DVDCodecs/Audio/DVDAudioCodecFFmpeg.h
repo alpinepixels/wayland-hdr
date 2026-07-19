@@ -47,6 +47,7 @@ public:
   }
 
 protected:
+  void ResetPacketProvenanceDiagnostics() noexcept;
   int GetData(uint8_t** dst);
   enum AEDataFormat GetDataFormat();
   int GetSampleRate();
@@ -68,4 +69,8 @@ protected:
   uint64_t m_layout;
   std::string m_codecName;
   uint64_t m_hint_layout;
+  uint64_t m_validPacketProvenanceFrames{0};
+  uint64_t m_missingPacketProvenanceFrames{0};
+  uint64_t m_malformedPacketProvenanceFrames{0};
+  uint64_t m_invalidPacketProvenanceFrames{0};
 };

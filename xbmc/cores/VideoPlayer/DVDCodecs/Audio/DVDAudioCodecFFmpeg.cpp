@@ -9,6 +9,7 @@
 #include "DVDAudioCodecFFmpeg.h"
 
 #include "../../DVDStreamInfo.h"
+#include "AudioPacketProvenance.h"
 #include "DVDCodecs/DVDCodecs.h"
 #include "ServiceBroker.h"
 #include "cores/AudioEngine/Utils/AEUtil.h"
@@ -40,6 +41,8 @@ CDVDAudioCodecFFmpeg::~CDVDAudioCodecFFmpeg()
 
 bool CDVDAudioCodecFFmpeg::Open(CDVDStreamInfo &hints, CDVDCodecOptions &options)
 {
+  ResetPacketProvenanceDiagnostics();
+
   if (hints.cryptoSession)
   {
     CLog::Log(LOGERROR,"CDVDAudioCodecFFmpeg::Open() CryptoSessions unsupported!");
@@ -231,11 +234,40 @@ void CDVDAudioCodecFFmpeg::GetData(DVDAudioFrame &frame)
   }
 
 #if LIBAVCODEC_VERSION_MAJOR >= 60
-  if (m_pFrame->opaque_ref && m_pFrame->opaque_ref->size == sizeof(AudioPacketIdentity))
+  const bool hasOpaqueMetadata = m_pFrame->opaque_ref != nullptr;
+  const std::size_t opaquePayloadSize = hasOpaqueMetadata ? m_pFrame->opaque_ref->size : 0;
+  const auto* packetIdentity =
+      hasOpaqueMetadata && opaquePayloadSize == sizeof(AudioPacketIdentity)
+          ? reinterpret_cast<const AudioPacketIdentity*>(m_pFrame->opaque_ref->data)
+          : nullptr;
+
+  switch (GetAudioPacketProvenanceResult(hasOpaqueMetadata, packetIdentity, opaquePayloadSize))
   {
-    const auto* packetIdentity =
-        reinterpret_cast<const AudioPacketIdentity*>(m_pFrame->opaque_ref->data);
-    frame.packetIdentity = *packetIdentity;
+    case AudioPacketProvenanceResult::VALID:
+      ++m_validPacketProvenanceFrames;
+      frame.packetIdentity = *packetIdentity;
+      break;
+    case AudioPacketProvenanceResult::MISSING:
+      if (++m_missingPacketProvenanceFrames == 1)
+      {
+        CLog::Log(LOGWARNING, "AUDIOOPAQUE provenance-missing codec={}", m_codecName);
+      }
+      break;
+    case AudioPacketProvenanceResult::MALFORMED:
+      if (++m_malformedPacketProvenanceFrames == 1)
+      {
+        CLog::Log(LOGWARNING,
+                  "AUDIOOPAQUE provenance-malformed codec={} opaqueSize={} expectedSize={}",
+                  m_codecName, opaquePayloadSize, sizeof(AudioPacketIdentity));
+      }
+      break;
+    case AudioPacketProvenanceResult::INVALID_IDENTITY:
+      if (++m_invalidPacketProvenanceFrames == 1)
+      {
+        CLog::Log(LOGWARNING, "AUDIOOPAQUE provenance-invalid codec={} sequence={} generation={}",
+                  m_codecName, packetIdentity->packetSequence, packetIdentity->timelineGeneration);
+      }
+      break;
   }
 #endif
 
@@ -282,27 +314,6 @@ int CDVDAudioCodecFFmpeg::GetData(uint8_t** dst)
   int ret = avcodec_receive_frame(m_pCodecContext, m_pFrame);
   if (!ret)
   {
-#if LIBAVCODEC_VERSION_MAJOR >= 60
-    if (m_pFrame->opaque_ref)
-    {
-      CLog::Log(LOGDEBUG,
-                "AUDIOOPAQUE frame-present size={} expected={} sequence={} generation={}",
-                m_pFrame->opaque_ref->size, sizeof(AudioPacketIdentity),
-                m_pFrame->opaque_ref->size == sizeof(AudioPacketIdentity)
-                    ? reinterpret_cast<const AudioPacketIdentity*>(m_pFrame->opaque_ref->data)
-                          ->packetSequence
-                    : 0,
-                m_pFrame->opaque_ref->size == sizeof(AudioPacketIdentity)
-                    ? reinterpret_cast<const AudioPacketIdentity*>(m_pFrame->opaque_ref->data)
-                          ->timelineGeneration
-                    : 0);
-    }
-    else
-    {
-      CLog::Log(LOGDEBUG, "AUDIOOPAQUE frame-missing");
-    }
-#endif
-
     if (m_pFrame->nb_side_data)
     {
       for (int i = 0; i < m_pFrame->nb_side_data; i++)
@@ -345,6 +356,15 @@ void CDVDAudioCodecFFmpeg::Reset()
 {
   if (m_pCodecContext) avcodec_flush_buffers(m_pCodecContext);
   m_eof = false;
+  ResetPacketProvenanceDiagnostics();
+}
+
+void CDVDAudioCodecFFmpeg::ResetPacketProvenanceDiagnostics() noexcept
+{
+  m_validPacketProvenanceFrames = 0;
+  m_missingPacketProvenanceFrames = 0;
+  m_malformedPacketProvenanceFrames = 0;
+  m_invalidPacketProvenanceFrames = 0;
 }
 
 int CDVDAudioCodecFFmpeg::GetChannels()

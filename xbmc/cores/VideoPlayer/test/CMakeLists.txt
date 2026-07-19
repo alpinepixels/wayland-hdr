@@ -1,5 +1,6 @@
 set(SOURCES TestAudioFrameAdmission.cpp
             TestAudioPacketIdentity.cpp
+            TestAudioPacketProvenance.cpp
             TestRenderManagerFlush.cpp
             TestVideoPicture.cpp
             TestVideoPlayer.cpp
