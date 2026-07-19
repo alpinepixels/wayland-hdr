@@ -71,6 +71,23 @@ public:
     ABORTED,
   };
 
+  struct PresentationReservation
+  {
+    RenderFrameHandle handle;
+    VideoPictureIdentity identity;
+
+    bool IsValid() const
+    {
+      return handle.HasGeneration() && identity.IsValid();
+    }
+  };
+
+  struct BufferWaitOutcome
+  {
+    BufferWaitResult result{BufferWaitResult::ABORTED};
+    PresentationReservation reservation;
+  };
+
   enum class PresentationRequestType
   {
     NORMAL,
@@ -128,9 +145,16 @@ public:
   int GetSkippedFrames()  { return m_QueueSkip; }
 
   bool Configure(const VideoPicture& picture, float fps, unsigned int orientation, int buffers = 0);
-  bool AddVideoPicture(const VideoPicture& picture, volatile std::atomic_bool& bStop, EINTERLACEMETHOD deintMethod,
-                       PresentationRequestType request);
-  void AddOverlay(std::shared_ptr<CDVDOverlay> o, double pts);
+  bool AddVideoPicture(const VideoPicture& picture,
+                       volatile std::atomic_bool& bStop,
+                       EINTERLACEMETHOD deintMethod,
+                       PresentationRequestType request,
+                       const PresentationReservation& reservation);
+  void AddOverlay(std::shared_ptr<CDVDOverlay> o,
+                  double pts,
+                  const PresentationReservation& reservation);
+  std::optional<PresentationReservation> ReservePresentation(
+      const VideoPictureIdentity& identity);
   void ShowVideo(bool enable);
   void LogPresentationState(const char* reason);
   void NotifyWaitForBuffer();
@@ -151,7 +175,7 @@ public:
    * a buffer became available, the wait timed out, priority work interrupted
    * the wait, or output was aborted.
    */
-  BufferWaitResult WaitForBuffer(
+  BufferWaitOutcome WaitForBuffer(
       volatile std::atomic_bool& bStop,
       std::chrono::milliseconds timeout,
       const std::function<bool()>& interrupt,
@@ -421,6 +445,8 @@ protected:
   bool ReleaseRetiringFrame(const PresentationFrame& frame);
   bool RetirePresentationFrame(const PresentationFrame& frame);
   bool CancelSubmission(const PresentationFrame& frame);
+  std::optional<PresentationReservation> ReservePresentationLocked(
+      const VideoPictureIdentity& identity);
   void InvalidateBackendHandle(const RenderFrameHandle& handle);
   void InvalidateAllBackendHandles();
   std::string GetRenderBufferState() const;
