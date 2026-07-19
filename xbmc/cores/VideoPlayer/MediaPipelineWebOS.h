@@ -492,6 +492,9 @@ private:
   std::atomic<bool> m_needsTranscode{false};
   std::atomic<std::chrono::nanoseconds> m_pts{std::chrono::nanoseconds(0)};
   VideoPicture m_picture{};
+  std::mutex m_pictureIdentityMutex;
+  uint32_t m_pictureEpoch{1};
+  uint64_t m_pictureSequence{0};
   std::unique_ptr<StarfishMediaAPIs> m_mediaAPIs;
   CDVDStreamInfo m_audioHint;
   CDVDStreamInfo m_videoHint;
