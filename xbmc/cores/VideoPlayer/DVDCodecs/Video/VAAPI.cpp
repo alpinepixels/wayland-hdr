@@ -961,6 +961,7 @@ CDVDVideoCodec::VCReturn CDecoder::Decode(AVCodecContext* avctx, AVFrame* pFrame
 
   if (pFrame)
   { // we have a new frame from decoder
+    m_outputWaitTimeouts = 0;
 
     VASurfaceID surf = (VASurfaceID)(uintptr_t)pFrame->data[3];
     // ffmpeg vc-1 decoder does not flush, make sure the data buffer is still valid
@@ -1011,6 +1012,7 @@ CDVDVideoCodec::VCReturn CDecoder::Decode(AVCodecContext* avctx, AVFrame* pFrame
     }
     else if (m_vaapiOutput.m_dataPort.ReceiveInMessage(&msg))
     {
+      m_outputWaitTimeouts = 0;
       if (msg->signal == COutputDataProtocol::PICTURE)
       {
         if (m_presentPicture)
@@ -1029,6 +1031,7 @@ CDVDVideoCodec::VCReturn CDecoder::Decode(AVCodecContext* avctx, AVFrame* pFrame
     }
     else if (m_vaapiOutput.m_controlPort.ReceiveInMessage(&msg))
     {
+      m_outputWaitTimeouts = 0;
       if (msg->signal == COutputControlProtocol::STATS)
       {
         msg->Release();
@@ -1046,12 +1049,31 @@ CDVDVideoCodec::VCReturn CDecoder::Decode(AVCodecContext* avctx, AVFrame* pFrame
       }
     }
 
-    if (!m_inMsgEvent.Wait(2000ms))
+    if (!m_inMsgEvent.Wait(250ms))
       break;
   }
 
   m_bufferStats.Get(decoded, processed, render, vpp);
 
+  // Yield back to VideoPlayer between polls. Priority reset/flush messages are
+  // handled by the video thread, so treating one long synchronous wait as a
+  // fatal decoder error prevents the very operation that would unblock the
+  // pipeline. Preserve the existing two-second fault budget across eight
+  // bounded polls and escalate only if no output-side progress occurs.
+  if (++m_outputWaitTimeouts < 8)
+  {
+    CLog::Log(LOGDEBUG,
+              "VAAPI::{} - output wait poll {} decoded={} processed={} render={} free={}",
+              __FUNCTION__,
+              m_outputWaitTimeouts,
+              decoded,
+              processed,
+              render,
+              m_videoSurfaces.HasFree());
+    return CDVDVideoCodec::VC_BUFFER;
+  }
+
+  m_outputWaitTimeouts = 0;
   CLog::Log(LOGERROR,
             "VAAPI::{} - timed out waiting for output message - decoded: {}, processed: {}, "
             "render: {}, has free surface: {}",
@@ -1169,6 +1191,7 @@ void CDecoder::Reset()
     {
       m_bufferStats.Reset();
       m_getBufferError = 0;
+      m_outputWaitTimeouts = 0;
     }
   }
   else
