@@ -136,6 +136,23 @@ non-sanitized runs.
   `c70eb8d50def0aa210bc5b692d601fd737475cab`,
   `dcb8373815888f5c7d5bb4c9966b3f47149af3b5`.
 
+#### Renderer submission handle contract (F-10)
+
+- `RendererSubmissionResult` previously returned both a status and a handle even though
+  RenderManager exclusively owns slot reservation and handle generation.
+- An accepted result containing a different handle left the original reservation quarantined in
+  `SUBMITTING`, permanently reducing the available render pool until teardown.
+- Submission results are now status-only. A backend can accept or reject the exact reservation it
+  was given, but can no longer express ownership under a substituted handle.
+- All GL, GLES, Windows, DRMPRIME, MediaCodec Surface, and Starfish implementations use the
+  status-only contract.
+- Rejected submissions now pass through one `CancelSubmission()` boundary, which invalidates the
+  backend handle and transitions the reservation from `SUBMITTING` to `FREE`.
+- `TestRenderManagerSubmission.RejectionReturnsReservedSlotToFree` verifies that cancellation
+  leaves no transient slot behind.
+- Commits: `2591b9264c504797a4a3767990034ce8f2094761` through
+  `265cc683f03677cb0fd07a066db12f209ab8c640`.
+
 #### Validation plan
 
 - Build `kodi-test` and the TSan `kodi-wayland` target.
