@@ -100,12 +100,12 @@ bool CRendererVDPAU::NeedBuffer(int idx)
   return false;
 }
 
-bool CRendererVDPAU::Flush(bool saveBuffers)
+RendererFlushResult CRendererVDPAU::FlushWithDisposition(bool saveBuffers)
 {
-  for (int i = 0; i < NUM_BUFFERS; i++)
-      m_vdpauTextures[i].Unmap();
-
-  return CLinuxRendererGL::Flush(saveBuffers);
+  // CLinuxRendererGL waits for GPU completion and snapshots each generation
+  // before releasing it. Its virtual ReleaseBuffer() dispatch performs the
+  // VDPAU fence and texture unmap cleanup for every completed slot.
+  return CLinuxRendererGL::FlushWithDisposition(saveBuffers);
 }
 
 
