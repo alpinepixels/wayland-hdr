@@ -1109,7 +1109,10 @@ void CVideoPlayerVideo::Flush(bool sync,
   AbortOutput();
 }
 
-void CVideoPlayerVideo::ProcessOverlays(const VideoPicture* pSource, double pts)
+void CVideoPlayerVideo::ProcessOverlays(
+    const VideoPicture* pSource,
+    double pts,
+    const CRenderManager::PresentationReservation& reservation)
 {
   // remove any overlays that are out of time
   if (m_syncState == IDVDStreamPlayer::SYNC_INSYNC)
@@ -1147,7 +1150,7 @@ void CVideoPlayerVideo::ProcessOverlays(const VideoPicture* pSource, double pts)
     for(it = overlays.begin(); it != overlays.end(); ++it)
     {
       double pts2 = (*it)->bForced ? pts : pts - m_iSubtitleDelay;
-      m_renderManager.AddOverlay(*it, pts2);
+      m_renderManager.AddOverlay(*it, pts2, reservation);
     }
   }
 }
@@ -1284,14 +1287,14 @@ CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture(const VideoPict
                 ? CRenderManager::PresentationRequestType::FRAME_ADVANCE
                 : CRenderManager::PresentationRequestType::NORMAL;
 
-  const CRenderManager::BufferWaitResult waitResult = m_renderManager.WaitForBuffer(
+  const CRenderManager::BufferWaitOutcome waitOutcome = m_renderManager.WaitForBuffer(
       m_bAbortOutput,
       maxWaitTime,
       [this]() { return m_messageQueue.HasPriorityMessages(); },
       pPicture->identity,
       presentationRequest);
 
-  switch (waitResult)
+  switch (waitOutcome.result)
   {
     case CRenderManager::BufferWaitResult::AVAILABLE:
       break;
@@ -1302,7 +1305,7 @@ CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture(const VideoPict
       return OUTPUT_AGAIN;
   }
 
-  ProcessOverlays(pPicture, pPicture->pts);
+  ProcessOverlays(pPicture, pPicture->pts, waitOutcome.reservation);
 
   EINTERLACEMETHOD deintMethod = EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE;
   deintMethod = m_processInfo.GetVideoSettings().m_InterlaceMethod;
@@ -1310,7 +1313,11 @@ CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture(const VideoPict
     deintMethod = m_processInfo.GetDeinterlacingMethodDefault();
 
   if (!m_renderManager.AddVideoPicture(
-          *pPicture, m_bAbortOutput, deintMethod, presentationRequest))
+          *pPicture,
+          m_bAbortOutput,
+          deintMethod,
+          presentationRequest,
+          waitOutcome.reservation))
   {
     m_droppingStats.AddOutputDropGain(pPicture->pts, 1);
     return OUTPUT_DROPPED;
