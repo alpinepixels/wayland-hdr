@@ -345,23 +345,40 @@ void CWinRenderer::UnInit()
   m_bConfigured = false;
 }
 
-bool CWinRenderer::Flush(bool saveBuffers)
+RendererFlushResult CWinRenderer::FlushWithDisposition(bool saveBuffers)
 {
+  RendererFlushResult result;
   if (!m_bConfigured || !m_renderer)
-    return false;
+    return result;
 
   const bool flushed = m_renderer->Flush(saveBuffers);
-  if (!saveBuffers)
+  result.buffersPreserved = flushed && saveBuffers;
+  result.gpuIdle = flushed;
+
+  for (int index = 0; index < NUM_BUFFERS; ++index)
   {
-    for (BUFFER& slot : m_buffers)
+    BUFFER& slot = m_buffers[index];
+    RendererFlushSlotDisposition disposition;
+    disposition.index = index;
+    disposition.generation = slot.generation;
+    disposition.bufferPreserved = result.buffersPreserved;
+    disposition.texturePreserved = result.buffersPreserved;
+    disposition.mappingPreserved = result.buffersPreserved;
+    disposition.gpuComplete = flushed && !saveBuffers;
+
+    // Do not erase ownership after a failed backend flush. RenderManager must
+    // retain that generation and retry terminal release instead.
+    if (disposition.gpuComplete)
     {
       slot.identity.Reset();
       slot.sourcePacketSequence = 0;
       slot.generation = 0;
     }
+
+    result.slots.emplace_back(disposition);
   }
 
-  return flushed && saveBuffers;
+  return result;
 }
 
 bool CWinRenderer::Supports(ERENDERFEATURE feature) const
