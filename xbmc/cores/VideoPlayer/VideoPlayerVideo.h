@@ -244,8 +244,24 @@ protected:
   void OnExit() override;
   void Process() override;
 
+  enum class DecoderGenerationReason
+  {
+    STARTUP,
+    RESET,
+    FLUSH,
+    STREAM_CHANGE,
+    DECODER_FLUSH,
+    DECODER_REOPEN,
+  };
+
+  enum class LastFramePolicy
+  {
+    PRESERVE,
+    INVALIDATE,
+  };
+
   bool ProcessDecoderOutput(double &frametime, double &pts);
-  void StartNewDecoderGeneration();
+  void StartNewDecoderGeneration(DecoderGenerationReason reason, LastFramePolicy lastFramePolicy);
   void RequestPresentationRecovery();
   void UpdatePlayerInfo();
   void AbortOutput();
@@ -256,7 +272,9 @@ protected:
 
   EOutputState OutputPicture(const VideoPicture* src);
   void ProcessOverlays(const VideoPicture* pSource, double pts);
-  void OpenStream(CDVDStreamInfo& hint, std::unique_ptr<CDVDVideoCodec> codec);
+  void OpenStream(CDVDStreamInfo& hint,
+                  std::unique_ptr<CDVDVideoCodec> codec,
+                  DecoderGenerationReason reason);
 
   void ResetFrameRateCalc();
   void CalcFrameRate();
