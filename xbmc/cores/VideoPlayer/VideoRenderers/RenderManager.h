@@ -420,6 +420,7 @@ protected:
   void ValidateCompatibilityViews() const;
   bool ReleaseRetiringFrame(const PresentationFrame& frame);
   bool RetirePresentationFrame(const PresentationFrame& frame);
+  bool CancelSubmission(const PresentationFrame& frame);
   void InvalidateBackendHandle(const RenderFrameHandle& handle);
   void InvalidateAllBackendHandles();
   std::string GetRenderBufferState() const;
