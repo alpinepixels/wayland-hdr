@@ -338,15 +338,24 @@ void CServiceBroker::UnregisterResourcesComponent()
 // audio
 IAE* CServiceBroker::GetActiveAE()
 {
+  std::scoped_lock lock(g_serviceBroker.m_activeAEMutex);
   return g_serviceBroker.m_pActiveAE;
 }
 void CServiceBroker::RegisterAE(IAE* ae)
 {
+  std::scoped_lock lock(g_serviceBroker.m_activeAEMutex);
   g_serviceBroker.m_pActiveAE = ae;
 }
 void CServiceBroker::UnregisterAE()
 {
+  std::scoped_lock lock(g_serviceBroker.m_activeAEMutex);
   g_serviceBroker.m_pActiveAE = nullptr;
+}
+void CServiceBroker::NotifyAEDeviceCountChange(const char* driver)
+{
+  std::scoped_lock lock(g_serviceBroker.m_activeAEMutex);
+  if (g_serviceBroker.m_pActiveAE)
+    g_serviceBroker.m_pActiveAE->DeviceCountChange(driver);
 }
 
 // application
