@@ -42,6 +42,21 @@ public:
       manager.m_slots[index].state = CRenderManager::RenderSlotState::FREE;
   }
 
+  static void SetSubmitting(CRenderManager& manager,
+                            const CRenderManager::PresentationFrame& frame)
+  {
+    manager.m_slots[frame.handle.index].state =
+        CRenderManager::RenderSlotState::SUBMITTING;
+    manager.m_slots[frame.handle.index].presentation = frame;
+    manager.m_backendHandles[frame.handle.index] = frame.handle;
+  }
+
+  static bool CancelSubmission(CRenderManager& manager,
+                               const CRenderManager::PresentationFrame& frame)
+  {
+    return manager.CancelSubmission(frame);
+  }
+
   static void SetRetiring(CRenderManager& manager,
                           const CRenderManager::PresentationFrame& frame)
   {
@@ -107,6 +122,20 @@ public:
     return manager.IsPausedPresentationSatisfied(identity, request);
   }
 };
+
+TEST(TestRenderManagerSubmission, RejectionReturnsReservedSlotToFree)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+
+  const auto frame = CTestRenderManagerFlushAccess::MakeFrame(1, 7);
+  CTestRenderManagerFlushAccess::SetSubmitting(manager, frame);
+
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::CancelSubmission(manager, frame));
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsFree(manager, 1));
+  EXPECT_EQ(CTestRenderManagerFlushAccess::CountTransient(manager), 0);
+}
 
 TEST(TestRenderManagerFlush, IncompletePhysicalReleaseRemainsRetiring)
 {
