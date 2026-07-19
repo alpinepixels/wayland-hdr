@@ -156,7 +156,7 @@ bool CVideoPlayerVideo::OpenStream(CDVDStreamInfo hint)
       return false;
     }
 
-    OpenStream(hint, std::move(codec));
+    OpenStream(hint, std::move(codec), DecoderGenerationReason::STARTUP);
     CLog::Log(LOGINFO, "Creating video thread");
     m_messageQueue.Init();
     m_processInfo.SetLevelVQ(0);
@@ -165,13 +165,15 @@ bool CVideoPlayerVideo::OpenStream(CDVDStreamInfo hint)
   return true;
 }
 
-void CVideoPlayerVideo::OpenStream(CDVDStreamInfo& hint, std::unique_ptr<CDVDVideoCodec> codec)
+void CVideoPlayerVideo::OpenStream(CDVDStreamInfo& hint,
+                                   std::unique_ptr<CDVDVideoCodec> codec,
+                                   DecoderGenerationReason reason)
 {
   CLog::Log(LOGDEBUG, "CVideoPlayerVideo::OpenStream - open stream with codec: {}",
             avcodec_get_name(hint.codec));
 
-  // Every newly opened stream starts a decoder generation before it can admit output.
-  StartNewDecoderGeneration();
+  // A new or replacement codec cannot inherit presentation ownership.
+  StartNewDecoderGeneration(reason, LastFramePolicy::INVALIDATE);
 
   m_processInfo.GetVideoBufferManager().ReleasePools();
 
@@ -463,7 +465,8 @@ void CVideoPlayerVideo::Process()
       if (m_pVideoCodec)
         m_pVideoCodec->Reset();
 
-      StartNewDecoderGeneration();
+      StartNewDecoderGeneration(DecoderGenerationReason::RESET,
+                                LastFramePolicy::INVALIDATE);
 
       if (m_picture.videoBuffer)
       {
@@ -498,7 +501,11 @@ void CVideoPlayerVideo::Process()
       }
 
       m_outputSate = OUTPUT_NORMAL;
-      StartNewDecoderGeneration();
+      StartNewDecoderGeneration(
+          DecoderGenerationReason::FLUSH,
+          flush.policy == VideoFlushPolicy::PRESERVE
+              ? LastFramePolicy::PRESERVE
+              : LastFramePolicy::INVALIDATE);
 
       CLog::Log(LOGWARNING,
                 "RECOVERYSTATE owner-event=GENERAL_FLUSH epoch={} policy={} "
@@ -528,8 +535,6 @@ void CVideoPlayerVideo::Process()
         m_renderManager.ShowVideo(false);
       }
 
-      m_renderManager.DiscardBuffer(
-          CRenderManager::RenderDiscardReason::TIMELINE_INVALIDATION);
       FlushMessages();
     }
     else if (pMsg->IsType(CDVDMsg::PLAYER_SETSPEED))
@@ -553,7 +558,9 @@ void CVideoPlayerVideo::Process()
           break;
       }
 
-      OpenStream(msg->m_hints, std::move(msg->m_codec));
+      OpenStream(msg->m_hints,
+                 std::move(msg->m_codec),
+                 DecoderGenerationReason::STREAM_CHANGE);
       msg->m_codec = NULL;
 
       if (m_picture.videoBuffer)
@@ -713,12 +720,52 @@ void CVideoPlayerVideo::UpdatePlayerInfo()
   m_processInfo.SetVideoQueueDataLevel(std::min(99, m_messageQueue.GetLevel(true)));
 }
 
-void CVideoPlayerVideo::StartNewDecoderGeneration()
+void CVideoPlayerVideo::StartNewDecoderGeneration(
+    DecoderGenerationReason reason,
+    LastFramePolicy lastFramePolicy)
 {
   ++m_pictureEpoch;
 
   if (m_pictureEpoch == 0)
     ++m_pictureEpoch;
+
+  // Sequence numbers are scoped to an epoch. Resetting here makes the
+  // generation boundary the sole authority for decoded picture identity.
+  m_pictureSequence = 0;
+
+  if (lastFramePolicy == LastFramePolicy::INVALIDATE)
+    m_renderManager.ResetPresentation();
+  else
+    m_renderManager.DiscardBuffer(CRenderManager::RenderDiscardReason::BUFFER_STARVATION);
+
+  const char* reasonName = "unknown";
+  switch (reason)
+  {
+    case DecoderGenerationReason::STARTUP:
+      reasonName = "startup";
+      break;
+    case DecoderGenerationReason::RESET:
+      reasonName = "reset";
+      break;
+    case DecoderGenerationReason::FLUSH:
+      reasonName = "flush";
+      break;
+    case DecoderGenerationReason::STREAM_CHANGE:
+      reasonName = "stream-change";
+      break;
+    case DecoderGenerationReason::DECODER_FLUSH:
+      reasonName = "decoder-flush";
+      break;
+    case DecoderGenerationReason::DECODER_REOPEN:
+      reasonName = "decoder-reopen";
+      break;
+  }
+
+  CLog::Log(LOGWARNING,
+            "DECODERGEN reason={} epoch={} lastFramePolicy={}",
+            reasonName,
+            m_pictureEpoch,
+            lastFramePolicy == LastFramePolicy::INVALIDATE ? "invalidate" : "preserve");
 }
 
 void CVideoPlayerVideo::RequestPresentationRecovery()
@@ -774,7 +821,8 @@ bool CVideoPlayerVideo::ProcessDecoderOutput(double &frametime, double &pts)
     }
 
     m_pVideoCodec->Reset();
-    StartNewDecoderGeneration();
+    StartNewDecoderGeneration(DecoderGenerationReason::DECODER_FLUSH,
+                              LastFramePolicy::INVALIDATE);
 
     if (hasRecoveryBoundary)
       m_recovery.BeginConvergence();
@@ -782,7 +830,6 @@ bool CVideoPlayerVideo::ProcessDecoderOutput(double &frametime, double &pts)
       m_recovery.BeginWaitingForBoundary();
 
     //picture.iFlags &= ~DVP_FLAG_ALLOCATED;
-    m_renderManager.ResetPresentation();
 
     CLog::Log(LOGWARNING,
               "VIDEORECOVERY VC_FLUSHED ready epoch={} waitingForBoundary={}",
@@ -833,7 +880,8 @@ bool CVideoPlayerVideo::ProcessDecoderOutput(double &frametime, double &pts)
       m_recovery.BeginReopen();
       m_pVideoCodec->Reopen();
 
-      StartNewDecoderGeneration();
+      StartNewDecoderGeneration(DecoderGenerationReason::DECODER_REOPEN,
+                                LastFramePolicy::INVALIDATE);
       RequestPresentationRecovery();
 
 CLog::Log(LOGWARNING,
@@ -844,8 +892,6 @@ CLog::Log(LOGWARNING,
       m_recovery.BeginConvergence();
     else
       m_recovery.BeginWaitingForBoundary();
-
-    m_renderManager.ResetPresentation();
 
     CLog::Log(LOGWARNING,
               "VIDEORECOVERY render buffer discarded epoch={} waitingForBoundary={}",
