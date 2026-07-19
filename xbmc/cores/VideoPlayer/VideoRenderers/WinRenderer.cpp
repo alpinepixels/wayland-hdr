@@ -202,14 +202,14 @@ RendererSubmissionResult CWinRenderer::SubmitVideoPicture(const VideoPicture& pi
   {
     CLog::LogF(LOGERROR, "FRAMEOWNER refusing invalid Windows submission handle={}",
                handle.ToString());
-    return {RendererSubmissionStatus::INVALID_HANDLE, handle};
+    return {RendererSubmissionStatus::INVALID_HANDLE};
   }
 
   if (!m_bConfigured || !m_renderer || !picture.videoBuffer)
   {
     CLog::LogF(LOGERROR, "FRAMEOWNER refusing unsupported Windows submission handle={}",
                handle.ToString());
-    return {RendererSubmissionStatus::UNSUPPORTED_RESOURCE, handle};
+    return {RendererSubmissionStatus::UNSUPPORTED_RESOURCE};
   }
 
   BUFFER& slot = m_buffers[handle.index];
@@ -219,14 +219,14 @@ RendererSubmissionResult CWinRenderer::SubmitVideoPicture(const VideoPicture& pi
                "FRAMEOWNER refusing Windows submission into occupied slot "
                "handle={} currentGeneration={}",
                handle.ToString(), slot.generation);
-    return {RendererSubmissionStatus::STALE_HANDLE, handle};
+    return {RendererSubmissionStatus::STALE_HANDLE};
   }
 
   if (!m_renderer->SubmitVideoPicture(picture, handle.index))
   {
     CLog::LogF(LOGERROR, "FRAMEOWNER Windows backend rejected submission handle={}",
                handle.ToString());
-    return {RendererSubmissionStatus::UNSUPPORTED_RESOURCE, handle};
+    return {RendererSubmissionStatus::UNSUPPORTED_RESOURCE};
   }
 
   slot.identity = picture.identity;
@@ -239,7 +239,7 @@ RendererSubmissionResult CWinRenderer::SubmitVideoPicture(const VideoPicture& pi
              handle.ToString(), picture.identity.epoch, picture.identity.sequence,
              picture.sourcePacketSequence, picture.identity.timelineGeneration);
 
-  return {RendererSubmissionStatus::ACCEPTED, handle};
+  return {RendererSubmissionStatus::ACCEPTED};
 }
 
 void CWinRenderer::Update()
