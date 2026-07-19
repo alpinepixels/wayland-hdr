@@ -237,8 +237,6 @@ bool CDVDDemuxFFmpeg::Aborted()
 
 bool CDVDDemuxFFmpeg::Open(const std::shared_ptr<CDVDInputStream>& pInput, bool fileinfo)
 {
-  m_abortRequested.store(false, std::memory_order_release);
-
   const AVInputFormat* iformat = nullptr;
   std::string strFile;
   m_streaminfo = !pInput->IsRealtime() && !m_reopen;
@@ -665,6 +663,8 @@ void CDVDDemuxFFmpeg::Dispose()
 
 bool CDVDDemuxFFmpeg::Reset()
 {
+  m_abortRequested.store(false, std::memory_order_release);
+
   std::shared_ptr<CDVDInputStream> pInputStream = m_pInput;
   Dispose();
   return Open(pInputStream, false);
