@@ -1334,7 +1334,11 @@ bool CRenderManager::AddVideoPicture(
     return false;
   }
 
-  if (IsPausedPresentationSatisfied(picture.identity, request))
+  // WaitForBuffer returns an invalid reservation only when an already queued
+  // or current paused presentation satisfies this request. A valid reservation
+  // is itself SUBMITTING and must not be mistaken for completed admission.
+  if (!reservation.IsValid() &&
+      IsPausedPresentationSatisfied(picture.identity, request))
   {
     CLog::LogF(
         LOGDEBUG,
@@ -1544,26 +1548,26 @@ void CRenderManager::AddOverlay(
     double pts,
     const PresentationReservation& reservation)
 {
-  {
-    std::unique_lock lock(m_presentlock);
-    if (!reservation.IsValid())
-      return;
+  std::unique_lock presentLock(m_presentlock);
+  if (!reservation.IsValid())
+    return;
 
-    const std::optional<PresentationFrame> reservedFrame =
-        GetSlotPresentation(reservation.handle, RenderSlotState::SUBMITTING);
-    if (!reservedFrame.has_value() ||
-        reservedFrame->identity.epoch != reservation.identity.epoch ||
-        reservedFrame->identity.sequence != reservation.identity.sequence ||
-        reservedFrame->identity.timelineGeneration != reservation.identity.timelineGeneration)
-    {
-      CLog::LogF(LOGERROR,
-                 "SLOTREGISTRY refusing overlay for stale reservation handle={}",
-                 reservation.handle.ToString());
-      return;
-    }
+  const std::optional<PresentationFrame> reservedFrame =
+      GetSlotPresentation(reservation.handle, RenderSlotState::SUBMITTING);
+  if (!reservedFrame.has_value() ||
+      reservedFrame->identity.epoch != reservation.identity.epoch ||
+      reservedFrame->identity.sequence != reservation.identity.sequence ||
+      reservedFrame->identity.timelineGeneration != reservation.identity.timelineGeneration)
+  {
+    CLog::LogF(LOGERROR,
+               "SLOTREGISTRY refusing overlay for stale reservation handle={}",
+               reservation.handle.ToString());
+    return;
   }
 
-  std::unique_lock lock(m_datalock);
+  // Keep presentation ownership stable until the overlay is attached to the
+  // exact reserved slot. AddVideoPicture uses the same present -> data order.
+  std::unique_lock dataLock(m_datalock);
   m_overlays.AddOverlay(std::move(o), pts, reservation.handle.index);
 }
 
