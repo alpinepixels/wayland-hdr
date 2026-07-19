@@ -1257,6 +1257,17 @@ bool CRenderManager::AddVideoPicture(
 {
   std::unique_lock lock(m_presentlock);
 
+  if (!picture.identity.IsValid())
+  {
+    CLog::LogF(LOGERROR,
+               "FRAMEOWNER refusing picture with invalid identity epoch={} "
+               "sequence={} timeline={}",
+               picture.identity.epoch,
+               picture.identity.sequence,
+               picture.identity.timelineGeneration);
+    return false;
+  }
+
   if (IsPausedPresentationSatisfied(picture.identity, request))
   {
     CLog::LogF(

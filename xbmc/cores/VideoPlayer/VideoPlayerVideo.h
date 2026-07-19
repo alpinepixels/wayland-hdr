@@ -301,6 +301,7 @@ protected:
   uint64_t m_duplicateSubmissionCount{0};
   CDecoderRecoveryState m_recovery;
   uint32_t m_pictureEpoch{1};
+  uint64_t m_pictureSequence{0};
   bool m_forceNextPicture{true};
   double m_recoveryBoundaryPts{DVD_NOPTS_VALUE};
 

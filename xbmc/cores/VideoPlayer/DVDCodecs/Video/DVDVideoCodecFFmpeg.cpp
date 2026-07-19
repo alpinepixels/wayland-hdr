@@ -1083,21 +1083,16 @@ bool CDVDVideoCodecFFmpeg::GetPictureCommon(VideoPicture* pVideoPicture)
   }
 #endif
 
-  ++m_pictureSequence;
-  if (m_pictureSequence == 0)
-    ++m_pictureSequence;
-
+  pVideoPicture->identity.Reset();
   pVideoPicture->identity.epoch = pictureEpoch;
-  pVideoPicture->identity.sequence = m_pictureSequence;
   pVideoPicture->identity.timelineGeneration = timelineGeneration;
   pVideoPicture->sourcePacketSequence = packetSequence;
 
   CLog::Log(
       LOGDEBUG,
-      "VIDEOPACKET picture-output packetSequence={} decodedSequence={} "
-      "generation={} pictureEpoch={} recovered={}",
+      "VIDEOPACKET picture-output packetSequence={} generation={} "
+      "pictureEpoch={} recovered={}",
       packetSequence,
-      m_pictureSequence,
       timelineGeneration,
       pictureEpoch,
       packetIdentityRecovered);

@@ -7,8 +7,36 @@
  */
 
 #include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h"
+#include "cores/VideoPlayer/DVDCodecs/Video/VideoFrameIdentity.h"
 
 #include <gtest/gtest.h>
+
+TEST(TestVideoPicture, AssignDecodedPictureIdentity)
+{
+  VideoPictureIdentity identity;
+  identity.timelineGeneration = 9;
+  uint64_t sequence = 0;
+
+  ASSERT_TRUE(AssignDecodedPictureIdentity(identity, 3, sequence));
+  EXPECT_EQ(identity.epoch, 3U);
+  EXPECT_EQ(identity.sequence, 1U);
+  EXPECT_EQ(identity.timelineGeneration, 9U);
+
+  identity.sequence = 42;
+  ASSERT_TRUE(AssignDecodedPictureIdentity(identity, 3, sequence));
+  EXPECT_EQ(identity.sequence, 2U);
+
+  const VideoPictureIdentity current = identity;
+  identity.epoch = 2;
+  EXPECT_FALSE(AssignDecodedPictureIdentity(identity, 3, sequence));
+  EXPECT_EQ(sequence, 2U);
+  EXPECT_EQ(identity.epoch, 2U);
+
+  identity = current;
+  sequence = UINT64_MAX;
+  ASSERT_TRUE(AssignDecodedPictureIdentity(identity, 3, sequence));
+  EXPECT_EQ(identity.sequence, 1U);
+}
 
 TEST(TestVideoPicture, ResetFrameMetadata)
 {

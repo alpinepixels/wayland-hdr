@@ -727,6 +727,7 @@ void CVideoPlayerVideo::RequestPresentationRecovery()
 
 bool CVideoPlayerVideo::ProcessDecoderOutput(double &frametime, double &pts)
 {
+  m_picture.ResetFrameMetadata();
   CDVDVideoCodec::VCReturn decoderState = m_pVideoCodec->GetPicture(&m_picture);
 
   if (decoderState == CDVDVideoCodec::VC_BUFFER)
@@ -875,14 +876,16 @@ CLog::Log(LOGWARNING,
   // check for a new picture
   if (decoderState == CDVDVideoCodec::VC_PICTURE)
   {
-    if (!m_picture.identity.IsValid())
+    if (!AssignDecodedPictureIdentity(
+            m_picture.identity, m_pictureEpoch, m_pictureSequence))
     {
-      CLog::Log(LOGERROR,
-                "CVideoPlayerVideo - decoder returned picture with invalid identity epoch={} "
-                "sequence={} timeline={}",
+      CLog::Log(LOGWARNING,
+                "CVideoPlayerVideo - dropping stale decoder picture epoch={} "
+                "sequence={} timeline={} currentEpoch={}",
                 m_picture.identity.epoch,
                 m_picture.identity.sequence,
-                m_picture.identity.timelineGeneration);
+                m_picture.identity.timelineGeneration,
+                m_pictureEpoch);
 
       if (m_picture.videoBuffer)
       {
@@ -901,26 +904,6 @@ CLog::Log(LOGWARNING,
         m_picture.identity.sequence,
         m_picture.identity.timelineGeneration,
         m_picture.identity.epoch);
-
-    if (m_picture.identity.epoch != m_pictureEpoch)
-    {
-      CLog::Log(
-          LOGWARNING,
-          "CVideoPlayerVideo - dropping stale decoder picture frame={}:{} timeline={} "
-          "currentEpoch={}",
-          m_picture.identity.epoch,
-          m_picture.identity.sequence,
-          m_picture.identity.timelineGeneration,
-          m_pictureEpoch);
-
-      if (m_picture.videoBuffer)
-      {
-        m_picture.videoBuffer->Release();
-        m_picture.videoBuffer = nullptr;
-      }
-
-      return true;
-    }
 
     m_recovery.CompleteConvergence();
 

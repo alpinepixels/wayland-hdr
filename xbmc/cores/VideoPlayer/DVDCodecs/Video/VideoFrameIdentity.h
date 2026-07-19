@@ -28,3 +28,19 @@ struct VideoPictureIdentity
     timelineGeneration = 0;
   }
 };
+
+inline bool AssignDecodedPictureIdentity(VideoPictureIdentity& identity,
+                                         uint32_t currentEpoch,
+                                         uint64_t& nextSequence)
+{
+  if (currentEpoch == 0 || (identity.epoch != 0 && identity.epoch != currentEpoch))
+    return false;
+
+  ++nextSequence;
+  if (nextSequence == 0)
+    ++nextSequence;
+
+  identity.epoch = currentEpoch;
+  identity.sequence = nextSequence;
+  return true;
+}

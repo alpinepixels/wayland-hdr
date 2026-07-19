@@ -94,7 +94,6 @@ protected:
   std::vector<AVPixelFormat> m_formats;
   double m_decoderPts = DVD_NOPTS_VALUE;
   uint32_t m_pictureEpoch{0};
-  uint64_t m_pictureSequence{0};
   int m_skippedDeint = 0;
   int m_droppedFrames = 0;
   bool m_requestSkipDeint = false;
