@@ -70,7 +70,7 @@ public:
   {
     return manager.m_slots[index].state == CRenderManager::RenderSlotState::FREE &&
            !manager.m_slots[index].presentation.has_value() &&
-           !manager.m_backendHandles[index].IsValid();
+           manager.m_backendHandles[index] == RenderFrameHandle{};
   }
 
   static bool IsRetiring(const CRenderManager& manager,
