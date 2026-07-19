@@ -604,6 +604,8 @@ bool CDVDAudioCodecAndroidMediaCodec::ConfigureMediaCodec(void)
 
 void CDVDAudioCodecAndroidMediaCodec::GetData(DVDAudioFrame &frame)
 {
+  frame.ResetPacketIdentity();
+
   if (m_decryptCodec)
   {
     m_decryptCodec->GetData(frame);

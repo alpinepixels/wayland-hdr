@@ -245,6 +245,7 @@ unsigned int CDVDAudioCodecPassthrough::PackTrueHD()
 
 void CDVDAudioCodecPassthrough::GetData(DVDAudioFrame &frame)
 {
+  frame.ResetPacketIdentity();
   frame.nb_frames = GetData(frame.data);
   frame.framesOut = 0;
 

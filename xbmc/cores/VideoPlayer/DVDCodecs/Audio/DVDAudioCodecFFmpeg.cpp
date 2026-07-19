@@ -221,7 +221,7 @@ bool CDVDAudioCodecFFmpeg::AddData(const DemuxPacket &packet)
 void CDVDAudioCodecFFmpeg::GetData(DVDAudioFrame &frame)
 {
   frame.nb_frames = 0;
-  frame.packetIdentity = {};
+  frame.ResetPacketIdentity();
 
   uint8_t* data[16]{};
   int bytes = GetData(data);

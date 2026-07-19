@@ -55,3 +55,51 @@ TEST(TestAudioPacketIdentity, DVDAudioFrameOwnsIdentity)
 
   EXPECT_EQ(frame.packetIdentity, (AudioPacketIdentity{11, 13}));
 }
+
+TEST(TestDVDAudioFrame, DefaultIdentityIsInvalid)
+{
+  const DVDAudioFrame frame{};
+
+  EXPECT_FALSE(frame.packetIdentity.IsValid());
+}
+
+TEST(TestDVDAudioFrame, ResetPacketIdentityClearsBothFields)
+{
+  DVDAudioFrame frame{};
+  frame.packetIdentity = {11, 13};
+
+  frame.ResetPacketIdentity();
+
+  EXPECT_EQ(frame.packetIdentity.packetSequence, 0U);
+  EXPECT_EQ(frame.packetIdentity.timelineGeneration, 0U);
+}
+
+TEST(TestDVDAudioFrame, ResetPacketIdentityPreservesAudioData)
+{
+  uint8_t sample{42};
+  DVDAudioFrame frame{};
+  frame.data[0] = &sample;
+  frame.pts = 17.0;
+  frame.nb_frames = 19;
+  frame.framesOut = 3;
+  frame.packetIdentity = {11, 13};
+
+  frame.ResetPacketIdentity();
+
+  EXPECT_EQ(frame.data[0], &sample);
+  EXPECT_EQ(frame.pts, 17.0);
+  EXPECT_EQ(frame.nb_frames, 19U);
+  EXPECT_EQ(frame.framesOut, 3U);
+}
+
+TEST(TestDVDAudioFrame, ReuseCannotRetainPreviousIdentity)
+{
+  DVDAudioFrame frame{};
+  frame.packetIdentity = {11, 13};
+
+  frame.ResetPacketIdentity();
+  frame.packetIdentity = {17, 19};
+
+  EXPECT_EQ(frame.packetIdentity, (AudioPacketIdentity{17, 19}));
+  EXPECT_NE(frame.packetIdentity, (AudioPacketIdentity{11, 13}));
+}

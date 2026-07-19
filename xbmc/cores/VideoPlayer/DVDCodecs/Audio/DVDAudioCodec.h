@@ -38,6 +38,11 @@ typedef struct stDVDAudioFrame
 
   AudioPacketIdentity packetIdentity{};
 
+  void ResetPacketIdentity() noexcept
+  {
+    packetIdentity.Reset();
+  }
+
   AEAudioFormat format;
   int bits_per_sample;
   bool passthrough;

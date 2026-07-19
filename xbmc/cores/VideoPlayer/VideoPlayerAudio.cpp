@@ -245,6 +245,7 @@ void CVideoPlayerAudio::Process()
   DVDAudioFrame audioframe;
   audioframe.nb_frames = 0;
   audioframe.framesOut = 0;
+  audioframe.ResetPacketIdentity();
   m_audioStats.Start();
   m_disconAdjustCounter = 0;
 
@@ -350,6 +351,7 @@ void CVideoPlayerAudio::Process()
       m_stalled = true;
       m_audioClock = 0;
       audioframe.nb_frames = 0;
+      audioframe.ResetPacketIdentity();
       m_syncState = IDVDStreamPlayer::SYNC_STARTING;
     }
     else if (pMsg->IsType(CDVDMsg::GENERAL_FLUSH))
@@ -359,6 +361,7 @@ void CVideoPlayerAudio::Process()
       m_stalled = true;
       m_audioClock = 0;
       audioframe.nb_frames = 0;
+      audioframe.ResetPacketIdentity();
 
       if (sync)
       {
@@ -434,6 +437,7 @@ void CVideoPlayerAudio::Process()
             m_audioSink.Drain();
             m_audioSink.Flush();
             audioframe.nb_frames = 0;
+            audioframe.ResetPacketIdentity();
           }
           m_syncState = IDVDStreamPlayer::SYNC_STARTING;
           continue;
@@ -480,6 +484,7 @@ bool CVideoPlayerAudio::ProcessDecoderOutput(DVDAudioFrame &audioframe)
   if (audioframe.nb_frames <= audioframe.framesOut)
   {
     audioframe.hasDownmix = false;
+    audioframe.ResetPacketIdentity();
 
     m_pAudioCodec->GetData(audioframe);
 
@@ -514,6 +519,7 @@ bool CVideoPlayerAudio::ProcessDecoderOutput(DVDAudioFrame &audioframe)
       if (SwitchCodecIfNeeded())
       {
         audioframe.nb_frames = 0;
+        audioframe.ResetPacketIdentity();
         return false;
       }
     }
@@ -526,6 +532,7 @@ bool CVideoPlayerAudio::ProcessDecoderOutput(DVDAudioFrame &audioframe)
       if (SwitchCodecIfNeeded())
       {
         audioframe.nb_frames = 0;
+        audioframe.ResetPacketIdentity();
         return false;
       }
     }
@@ -537,6 +544,7 @@ bool CVideoPlayerAudio::ProcessDecoderOutput(DVDAudioFrame &audioframe)
       if (SwitchCodecIfNeeded())
       {
         audioframe.nb_frames = 0;
+        audioframe.ResetPacketIdentity();
         return false;
       }
     }
