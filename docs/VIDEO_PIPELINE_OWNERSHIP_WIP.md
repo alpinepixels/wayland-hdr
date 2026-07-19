@@ -41,6 +41,9 @@ Ownership transitions:
 FREE
  |
  v
+SUBMITTING
+ |
+ v
 QUEUED
  |
  v
@@ -152,6 +155,29 @@ non-sanitized runs.
   leaves no transient slot behind.
 - Commits: `2591b9264c504797a4a3767990034ce8f2094761` through
   `265cc683f03677cb0fd07a066db12f209ab8c640`.
+
+#### Producer reservation coverage (F-09)
+
+- Buffer admission previously only observed that a free slot existed. Overlay processing and
+  picture submission then selected a slot independently, so concurrent producers or a flush could
+  make one decoded picture span different slot lifetimes.
+- `WaitForBuffer()` now returns a generation-qualified `PresentationReservation` and changes
+  the selected slot from `FREE` to `SUBMITTING` before releasing the presentation lock.
+- Overlay attachment and backend picture admission require that same reservation and validate its
+  picture epoch, sequence, timeline generation, slot index, and slot generation.
+- The webOS Starfish callback path obtains the same nonblocking reservation before processing
+  overlays or submitting its callback picture.
+- Rejection and cancellation return the exact `SUBMITTING` generation to `FREE`; accepted
+  admission changes that same generation to `QUEUED`.
+- Paused playback may return an invalid reservation only when an existing pending/current
+  presentation already satisfies the request. A valid reservation can never satisfy its own
+  paused-admission check.
+- Presentation ownership remains locked through overlay attachment, preventing a flush from
+  invalidating the reservation between validation and overlay insertion.
+- Tests cover mutually exclusive producer reservations and complete pool exhaustion without an
+  observation-only admission.
+- Commits: `2aa57f902691a63ccbfec403c0d38d502dc57371` through
+  `e0bde10acb41720e2f99aba588ad05918f454074`.
 
 #### Validation plan
 
