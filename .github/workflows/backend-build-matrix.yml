@@ -39,12 +39,7 @@ jobs:
         run: |
           cmake -S . -B kodi-build -G "Visual Studio 17 2022" -A x64
 
-      - name: Compile Windows renderer
-        shell: cmd
-        run: |
-          cmake --build kodi-build --config Release --target videorenderers --parallel 2
-
-      - name: Link Kodi
+      - name: Compile and link Kodi
         shell: cmd
         run: |
           cmake --build kodi-build --config Release --target kodi --parallel 2
