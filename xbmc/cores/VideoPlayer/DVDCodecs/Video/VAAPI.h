@@ -598,6 +598,7 @@ protected:
   CVaapiRenderPicture *m_presentPicture = nullptr;
 
   int m_codecControl;
+  unsigned int m_outputWaitTimeouts{0};
   CProcessInfo& m_processInfo;
 
   static CCapabilities m_capFormats;
