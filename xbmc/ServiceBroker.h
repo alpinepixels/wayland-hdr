@@ -11,6 +11,7 @@
 #include "utils/GlobalsHandling.h"
 
 #include <memory>
+#include <mutex>
 
 namespace ADDON
 {
@@ -208,6 +209,7 @@ public:
   static IAE* GetActiveAE();
   static void RegisterAE(IAE* ae);
   static void UnregisterAE();
+  static void NotifyAEDeviceCountChange(const char* driver);
 
   static std::shared_ptr<CAppInboundProtocol> GetAppPort();
   static void RegisterAppPort(std::shared_ptr<CAppInboundProtocol> port);
@@ -258,6 +260,7 @@ private:
   CGUIComponent* m_pGUI = nullptr;
   std::unique_ptr<CResourcesComponent> m_pResourcesComponent;
   CWinSystemBase* m_pWinSystem = nullptr;
+  mutable std::recursive_mutex m_activeAEMutex;
   IAE* m_pActiveAE = nullptr;
   std::shared_ptr<CAppInboundProtocol> m_pAppPort;
   std::shared_ptr<CSettingsComponent> m_pSettingsComponent;
