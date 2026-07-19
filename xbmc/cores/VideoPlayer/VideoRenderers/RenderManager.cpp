@@ -1267,6 +1267,16 @@ void CRenderManager::SetSubtitleVerticalPosition(int value, bool save)
   m_overlays.SetSubtitleVerticalPosition(value, save);
 }
 
+bool CRenderManager::CancelSubmission(const PresentationFrame& frame)
+{
+  InvalidateBackendHandle(frame.handle);
+  return TransitionSlot(frame,
+                        RenderSlotState::SUBMITTING,
+                        RenderSlotState::FREE,
+                        RenderSlotTransitionReason::SUBMISSION_CANCELLATION) ==
+         RenderSlotTransitionResult::SUCCESS;
+}
+
 bool CRenderManager::AddVideoPicture(
     const VideoPicture& picture,
     volatile std::atomic_bool& bStop,
@@ -1343,14 +1353,7 @@ bool CRenderManager::AddVideoPicture(
           handle.ToString(),
           static_cast<int>(submission.status));
 
-      InvalidateBackendHandle(handle);
-
-      if (TransitionSlot(
-              submittingFrame,
-              RenderSlotState::SUBMITTING,
-              RenderSlotState::FREE,
-              RenderSlotTransitionReason::SUBMISSION_CANCELLATION) !=
-          RenderSlotTransitionResult::SUCCESS)
+      if (!CancelSubmission(submittingFrame))
       {
         CLog::LogF(
             LOGERROR,
@@ -1358,19 +1361,6 @@ bool CRenderManager::AddVideoPicture(
             submittingFrame.ToString());
       }
 
-      return false;
-    }
-
-    if (submission.handle != handle)
-    {
-      CLog::LogF(
-          LOGERROR,
-          "FRAMEOWNER renderer accepted mismatched submission expected={} actual={}",
-          handle.ToString(),
-          submission.handle.ToString());
-
-      // The renderer claims ownership under an unexpected lifetime.
-      // Keep the slot quarantined in SUBMITTING until controlled teardown.
       return false;
     }
   }
