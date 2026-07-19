@@ -33,7 +33,7 @@ public:
                                               const RenderFrameHandle& handle) override;
   void UnInit() override;
   bool IsConfigured() override { return m_bConfigured; }
-  bool Flush(bool saveBuffers) override;
+  RendererFlushResult FlushWithDisposition(bool saveBuffers) override;
   CRenderInfo GetRenderInfo() override;
   void RenderUpdate(int index, int index2, bool clear, unsigned int flags, unsigned int alpha) override;
   void RenderUpdate(const RenderFrameHandle& handle,
