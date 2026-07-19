@@ -1180,13 +1180,6 @@ CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture(const VideoPict
   if (forceNextPicture)
     iPlayingClock = pPicture->pts;
 
-  if (frameAdvance)
-  {
-    // The intent admits one new decoded sequence while paused. Consume it
-    // only after renderer submission succeeds so retries retain the intent.
-    m_processInfo.SetFrameAdvance(false);
-  }
-
   if (forceNextPicture)
   {
     CLog::Log(LOGDEBUG,
@@ -1275,6 +1268,13 @@ CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture(const VideoPict
   {
     m_droppingStats.AddOutputDropGain(pPicture->pts, 1);
     return OUTPUT_DROPPED;
+  }
+
+  if (frameAdvance)
+  {
+    // The intent admits one new decoded sequence while paused. Consume it
+    // only after renderer submission succeeds so retries retain the intent.
+    m_processInfo.SetFrameAdvance(false);
   }
 
   if (forceNextPicture)
