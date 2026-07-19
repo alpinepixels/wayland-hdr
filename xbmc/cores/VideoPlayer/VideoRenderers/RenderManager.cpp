@@ -544,12 +544,30 @@ void CRenderManager::UnInit()
     }
   }
 
+  // Reconcile every live presentation while the backend still exists.
+  // A non-preserving flush snapshots the generations it physically completed.
+  Flush(true, false);
+
   std::unique_lock lock(m_statelock);
+  std::unique_lock lock2(m_presentlock);
+  std::unique_lock lock3(m_datalock);
 
   m_overlays.UnInit();
   m_debugRenderer.Dispose();
 
   DeleteRenderer();
+
+  // Backend destruction is the terminal ownership boundary. No producer or
+  // codec output thread is alive when UnInit is called, so no handle can be
+  // admitted after this reset.
+  m_queued.clear();
+  InvalidateAllBackendHandles();
+  m_current = RenderFrameHandle::ReservedPresentation();
+  m_past = {};
+  for (auto& slot : m_slots)
+    slot = {};
+  m_presentstep = PRESENT_IDLE;
+  m_presentevent.notifyAll();
 
   m_renderState = STATE_UNCONFIGURED;
   m_picture.Reset();
