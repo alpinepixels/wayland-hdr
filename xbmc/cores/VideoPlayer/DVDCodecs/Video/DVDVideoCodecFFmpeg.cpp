@@ -26,8 +26,10 @@
 #include "utils/StringUtils.h"
 #include "utils/XTimeUtils.h"
 #include "utils/log.h"
+#ifdef HAVE_LIBPLACEBO
 #include <libplacebo/colorspace.h>
 #include <libplacebo/utils/dolbyvision.h>
+#endif
 
 #include <memory>
 #include <mutex>
@@ -1176,9 +1178,11 @@ bool CDVDVideoCodecFFmpeg::GetPictureCommon(VideoPicture* pVideoPicture)
     if (doviRpu)
     {
       pVideoPicture->doviRpuData.assign(doviRpu->data, doviRpu->data + doviRpu->size);
+#ifdef HAVE_LIBPLACEBO
       pl_hdr_metadata hdr = {};
       pl_hdr_metadata_from_dovi_rpu(&hdr, doviRpu->data, doviRpu->size);
       pVideoPicture->doviMaxPqY = hdr.max_pq_y;
+#endif
     }
 
     pVideoPicture->hdrType = StreamHdrType::HDR_TYPE_DOLBYVISION;
