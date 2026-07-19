@@ -845,13 +845,12 @@ bool CVideoPlayer::CloseFile(bool reopen)
   if(m_pInputStream)
     m_pInputStream->Abort();
 
-  m_renderManager.UnInit();
-
   CLog::Log(LOGINFO, "VideoPlayer: waiting for threads to exit");
 
-  // wait for the main thread to finish up
-  // since this main thread cleans up all other resources and threads
-  // we are done after the StopThread call
+  // OnExit closes the stream players, joins their worker/output threads, and
+  // destroys the codecs. Keep the renderer alive until that ownership has
+  // quiesced: hardware output threads may still return render pictures while
+  // the player thread is shutting down.
   if (auto system = CServiceBroker::GetWinSystem(); system != nullptr)
   {
     CSingleExit exitlock(system->GetGfxContext());
@@ -861,6 +860,10 @@ bool CVideoPlayer::CloseFile(bool reopen)
   {
     StopThread();
   }
+
+  // No decoder or codec output thread can admit or return pictures beyond
+  // this point. Renderer destruction is therefore the final teardown edge.
+  m_renderManager.UnInit();
 
   m_Edl.Clear();
   CServiceBroker::GetDataCacheCore().Reset();
