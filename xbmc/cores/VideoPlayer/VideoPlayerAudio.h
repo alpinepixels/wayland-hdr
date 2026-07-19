@@ -10,6 +10,8 @@
 
 #include "AudioSinkAE.h"
 #include "DVDClock.h"
+#include "DVDCodecs/Audio/AudioFrameAdmission.h"
+#include "DVDCodecs/Audio/DVDAudioCodec.h"
 #include "DVDMessageQueue.h"
 #include "DVDStreamInfo.h"
 #include "IVideoPlayer.h"
@@ -24,8 +26,37 @@
 
 
 class CVideoPlayer;
-class CDVDAudioCodec;
-class CDVDAudioCodec;
+enum class VideoPlayerAudioFrameAdmissionResult
+{
+  ADMITTED,
+  LEGACY_UNQUALIFIED,
+  INVALID_IDENTITY,
+  STALE_TIMELINE,
+};
+
+[[nodiscard]] constexpr VideoPlayerAudioFrameAdmissionResult
+GetVideoPlayerAudioFrameAdmissionResult(
+    AudioFrameAdmissionResult identityResult,
+    CDVDAudioCodec::AudioPacketIdentityCapability capability) noexcept
+{
+  if (identityResult == AudioFrameAdmissionResult::ADMITTED)
+    return VideoPlayerAudioFrameAdmissionResult::ADMITTED;
+
+  if (identityResult == AudioFrameAdmissionResult::STALE_TIMELINE)
+    return VideoPlayerAudioFrameAdmissionResult::STALE_TIMELINE;
+
+  if (capability == CDVDAudioCodec::AudioPacketIdentityCapability::UNAVAILABLE)
+    return VideoPlayerAudioFrameAdmissionResult::LEGACY_UNQUALIFIED;
+
+  return VideoPlayerAudioFrameAdmissionResult::INVALID_IDENTITY;
+}
+
+inline void DiscardInadmissibleDecodedAudioFrame(DVDAudioFrame& audioframe) noexcept
+{
+  audioframe.nb_frames = 0;
+  audioframe.framesOut = 0;
+  audioframe.ResetPacketIdentity();
+}
 
 class CVideoPlayerAudio : public CThread, public IDVDStreamPlayerAudio
 {
@@ -75,6 +106,8 @@ protected:
   void Process() override;
 
   bool ProcessDecoderOutput(DVDAudioFrame &audioframe);
+  bool AdmitDecodedAudioFrame(DVDAudioFrame& audioframe);
+  void ResetAudioFrameAdmissionDiagnostics() noexcept;
   void UpdatePlayerInfo();
   void OpenStream(CDVDStreamInfo& hints, std::unique_ptr<CDVDAudioCodec> codec);
   //! Switch codec if needed. Called when the sample rate gotten from the
@@ -120,5 +153,11 @@ protected:
   bool m_displayReset = false;
   unsigned int m_disconAdjustTimeMs = 50; // maximum sync-off before adjusting
   int m_disconAdjustCounter = 0;
-};
 
+  struct AudioFrameAdmissionDiagnostics
+  {
+    uint64_t invalidIdentityDiscards{0};
+    uint64_t staleTimelineDiscards{0};
+    uint64_t legacyUnqualifiedAdmissions{0};
+  } m_audioFrameAdmissionDiagnostics;
+};

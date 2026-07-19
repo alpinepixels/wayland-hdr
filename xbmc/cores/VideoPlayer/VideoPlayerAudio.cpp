@@ -120,6 +120,7 @@ bool CVideoPlayerAudio::OpenStream(CDVDStreamInfo hints)
 void CVideoPlayerAudio::OpenStream(CDVDStreamInfo& hints, std::unique_ptr<CDVDAudioCodec> codec)
 {
   m_pAudioCodec = std::move(codec);
+  ResetAudioFrameAdmissionDiagnostics();
 
   m_processInfo.ResetAudioCodecInfo();
 
@@ -493,6 +494,9 @@ bool CVideoPlayerAudio::ProcessDecoderOutput(DVDAudioFrame &audioframe)
       return false;
     }
 
+    if (!AdmitDecodedAudioFrame(audioframe))
+      return false;
+
     CLog::Log(LOGDEBUG,
               "AUDIOFRAME decoded sequence={} generation={} pts={:f} frames={} framesOut={}",
               audioframe.packetIdentity.packetSequence,
@@ -648,6 +652,72 @@ bool CVideoPlayerAudio::ProcessDecoderOutput(DVDAudioFrame &audioframe)
   return true;
 }
 
+bool CVideoPlayerAudio::AdmitDecodedAudioFrame(DVDAudioFrame& audioframe)
+{
+  const uint64_t activeTimelineGeneration = m_pClock->GetTimelineGeneration();
+  const auto capability = m_pAudioCodec->GetPacketIdentityCapability();
+  const auto identityResult =
+      GetAudioFrameAdmissionResult(audioframe.packetIdentity, activeTimelineGeneration);
+  const auto admissionResult = GetVideoPlayerAudioFrameAdmissionResult(identityResult, capability);
+
+  if (admissionResult == VideoPlayerAudioFrameAdmissionResult::ADMITTED)
+    return true;
+
+  const uint64_t packetSequence = audioframe.packetIdentity.packetSequence;
+  const uint64_t frameTimelineGeneration = audioframe.packetIdentity.timelineGeneration;
+  const double pts = audioframe.pts;
+  const unsigned int frameCount = audioframe.nb_frames;
+  const unsigned int framesOut = audioframe.framesOut;
+  const std::string codecName = m_pAudioCodec->GetName();
+  const char* capabilityName =
+      capability == CDVDAudioCodec::AudioPacketIdentityCapability::AVAILABLE ? "available"
+                                                                            : "unavailable";
+
+  if (admissionResult == VideoPlayerAudioFrameAdmissionResult::LEGACY_UNQUALIFIED)
+  {
+    if (++m_audioFrameAdmissionDiagnostics.legacyUnqualifiedAdmissions == 1)
+    {
+      CLog::Log(LOGWARNING,
+                "AUDIOFRAME admission reason=legacy-unqualified packetSequence={} "
+                "frameTimeline={} activeTimeline={} pts={:f} codec={} capability={} frames={} "
+                "framesOut={}",
+                packetSequence, frameTimelineGeneration, activeTimelineGeneration, pts, codecName,
+                capabilityName, frameCount, framesOut);
+    }
+    return true;
+  }
+
+  const char* reason;
+  uint64_t* count;
+  if (admissionResult == VideoPlayerAudioFrameAdmissionResult::INVALID_IDENTITY)
+  {
+    reason = "invalid-identity-discard";
+    count = &m_audioFrameAdmissionDiagnostics.invalidIdentityDiscards;
+  }
+  else
+  {
+    reason = "stale-timeline-discard";
+    count = &m_audioFrameAdmissionDiagnostics.staleTimelineDiscards;
+  }
+
+  if (++(*count) == 1)
+  {
+    CLog::Log(LOGWARNING,
+              "AUDIOFRAME admission reason={} packetSequence={} frameTimeline={} activeTimeline={} "
+              "pts={:f} codec={} capability={} frames={} framesOut={}",
+              reason, packetSequence, frameTimelineGeneration, activeTimelineGeneration, pts,
+              codecName, capabilityName, frameCount, framesOut);
+  }
+
+  DiscardInadmissibleDecodedAudioFrame(audioframe);
+  return false;
+}
+
+void CVideoPlayerAudio::ResetAudioFrameAdmissionDiagnostics() noexcept
+{
+  m_audioFrameAdmissionDiagnostics = {};
+}
+
 void CVideoPlayerAudio::SetSyncType(bool passthrough)
 {
   if (passthrough && m_synctype == SYNC_RESAMPLE)
@@ -730,6 +800,7 @@ bool CVideoPlayerAudio::SwitchCodecIfNeeded()
   }
 
   m_pAudioCodec = std::move(codec);
+  ResetAudioFrameAdmissionDiagnostics();
 
   return true;
 }
