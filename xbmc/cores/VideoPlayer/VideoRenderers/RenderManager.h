@@ -60,6 +60,8 @@ protected:
 
 class CRenderManager
 {
+  friend class CTestRenderManagerFlushAccess;
+
 public:
   enum class BufferWaitResult
   {
