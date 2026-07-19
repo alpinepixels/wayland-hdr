@@ -170,6 +170,9 @@ void CVideoPlayerVideo::OpenStream(CDVDStreamInfo& hint, std::unique_ptr<CDVDVid
   CLog::Log(LOGDEBUG, "CVideoPlayerVideo::OpenStream - open stream with codec: {}",
             avcodec_get_name(hint.codec));
 
+  // Every newly opened stream starts a decoder generation before it can admit output.
+  StartNewDecoderGeneration();
+
   m_processInfo.GetVideoBufferManager().ReleasePools();
 
   //reported fps is usually not completely correct
@@ -552,8 +555,6 @@ void CVideoPlayerVideo::Process()
 
       OpenStream(msg->m_hints, std::move(msg->m_codec));
       msg->m_codec = NULL;
-
-      StartNewDecoderGeneration();
 
       if (m_picture.videoBuffer)
       {
