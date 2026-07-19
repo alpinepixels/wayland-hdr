@@ -1180,6 +1180,13 @@ CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture(const VideoPict
   if (forceNextPicture)
     iPlayingClock = pPicture->pts;
 
+  if (frameAdvance)
+  {
+    // The intent admits one new decoded sequence while paused. Consume it
+    // only after renderer submission succeeds so retries retain the intent.
+    m_processInfo.SetFrameAdvance(false);
+  }
+
   if (forceNextPicture)
   {
     CLog::Log(LOGDEBUG,
@@ -1230,10 +1237,13 @@ CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture(const VideoPict
   // don't wait when going ff
   if (m_speed > DVD_PLAYSPEED_NORMAL)
     maxWaitTime = std::max(timeToDisplay, 0ms);
+  const bool frameAdvance = m_processInfo.IsFrameAdvance();
   const CRenderManager::PresentationRequestType presentationRequest =
       forceNextPicture
           ? CRenderManager::PresentationRequestType::RECOVERY
-          : CRenderManager::PresentationRequestType::NORMAL;
+          : frameAdvance
+                ? CRenderManager::PresentationRequestType::FRAME_ADVANCE
+                : CRenderManager::PresentationRequestType::NORMAL;
 
   const CRenderManager::BufferWaitResult waitResult = m_renderManager.WaitForBuffer(
       m_bAbortOutput,
