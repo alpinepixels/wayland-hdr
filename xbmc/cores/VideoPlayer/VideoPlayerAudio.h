@@ -58,6 +58,24 @@ inline void DiscardInadmissibleDecodedAudioFrame(DVDAudioFrame& audioframe) noex
   audioframe.ResetPacketIdentity();
 }
 
+[[nodiscard]] inline bool IsPendingDecodedAudioFrame(const DVDAudioFrame& audioframe) noexcept
+{
+  return audioframe.framesOut < audioframe.nb_frames;
+}
+
+inline bool ApplyDecodedAudioFrameAdmissionResult(
+    DVDAudioFrame& audioframe, VideoPlayerAudioFrameAdmissionResult admissionResult) noexcept
+{
+  if (admissionResult == VideoPlayerAudioFrameAdmissionResult::ADMITTED ||
+      admissionResult == VideoPlayerAudioFrameAdmissionResult::LEGACY_UNQUALIFIED)
+  {
+    return true;
+  }
+
+  DiscardInadmissibleDecodedAudioFrame(audioframe);
+  return false;
+}
+
 class CVideoPlayerAudio : public CThread, public IDVDStreamPlayerAudio
 {
 public:
@@ -107,6 +125,7 @@ protected:
 
   bool ProcessDecoderOutput(DVDAudioFrame &audioframe);
   bool AdmitDecodedAudioFrame(DVDAudioFrame& audioframe);
+  bool RevalidatePendingDecodedAudioFrame(DVDAudioFrame& audioframe);
   void ResetAudioFrameAdmissionDiagnostics() noexcept;
   void UpdatePlayerInfo();
   void OpenStream(CDVDStreamInfo& hints, std::unique_ptr<CDVDAudioCodec> codec);
@@ -159,5 +178,7 @@ protected:
     uint64_t invalidIdentityDiscards{0};
     uint64_t staleTimelineDiscards{0};
     uint64_t legacyUnqualifiedAdmissions{0};
+    uint64_t pendingInvalidIdentityDiscards{0};
+    uint64_t pendingStaleTimelineDiscards{0};
   } m_audioFrameAdmissionDiagnostics;
 };

@@ -75,3 +75,90 @@ TEST(TestVideoPlayerAudioTimelineAdmission, CompatibilityAdmissionDoesNotFabrica
             VideoPlayerAudioFrameAdmissionResult::LEGACY_UNQUALIFIED);
   EXPECT_FALSE(audioframe.packetIdentity.IsValid());
 }
+
+TEST(TestVideoPlayerAudioTimelineAdmission, CurrentPartiallyWrittenFrameContinues)
+{
+  DVDAudioFrame audioframe{};
+  audioframe.nb_frames = 17;
+  audioframe.framesOut = 3;
+  audioframe.packetIdentity = {11, 13};
+
+  const auto result = Classify(audioframe.packetIdentity, 13, Capability::AVAILABLE);
+
+  EXPECT_TRUE(IsPendingDecodedAudioFrame(audioframe));
+  EXPECT_TRUE(ApplyDecodedAudioFrameAdmissionResult(audioframe, result));
+}
+
+TEST(TestVideoPlayerAudioTimelineAdmission, StalePartiallyWrittenFrameIsDiscarded)
+{
+  DVDAudioFrame audioframe{};
+  audioframe.nb_frames = 17;
+  audioframe.framesOut = 3;
+  audioframe.packetIdentity = {11, 12};
+
+  const auto result = Classify(audioframe.packetIdentity, 13, Capability::AVAILABLE);
+
+  EXPECT_FALSE(ApplyDecodedAudioFrameAdmissionResult(audioframe, result));
+}
+
+TEST(TestVideoPlayerAudioTimelineAdmission, InvalidCapablePartialFrameIsDiscarded)
+{
+  DVDAudioFrame audioframe{};
+  audioframe.nb_frames = 17;
+  audioframe.framesOut = 3;
+
+  const auto result = Classify(audioframe.packetIdentity, 13, Capability::AVAILABLE);
+
+  EXPECT_FALSE(ApplyDecodedAudioFrameAdmissionResult(audioframe, result));
+}
+
+TEST(TestVideoPlayerAudioTimelineAdmission, InvalidUnavailablePartialFrameUsesLegacyCompatibility)
+{
+  DVDAudioFrame audioframe{};
+  audioframe.nb_frames = 17;
+  audioframe.framesOut = 3;
+
+  const auto result = Classify(audioframe.packetIdentity, 13, Capability::UNAVAILABLE);
+
+  EXPECT_TRUE(ApplyDecodedAudioFrameAdmissionResult(audioframe, result));
+  EXPECT_EQ(result, VideoPlayerAudioFrameAdmissionResult::LEGACY_UNQUALIFIED);
+  EXPECT_FALSE(audioframe.packetIdentity.IsValid());
+}
+
+TEST(TestVideoPlayerAudioTimelineAdmission, ValidContinuationPreservesFramesOutAndIdentity)
+{
+  DVDAudioFrame audioframe{};
+  audioframe.nb_frames = 17;
+  audioframe.framesOut = 3;
+  audioframe.packetIdentity = {11, 13};
+
+  const auto result = Classify(audioframe.packetIdentity, 13, Capability::AVAILABLE);
+
+  ASSERT_TRUE(ApplyDecodedAudioFrameAdmissionResult(audioframe, result));
+  EXPECT_EQ(audioframe.framesOut, 3U);
+  EXPECT_EQ(audioframe.packetIdentity, (AudioPacketIdentity{11, 13}));
+}
+
+TEST(TestVideoPlayerAudioTimelineAdmission, StaleDiscardResetsFrameAndIdentity)
+{
+  DVDAudioFrame audioframe{};
+  audioframe.nb_frames = 17;
+  audioframe.framesOut = 3;
+  audioframe.packetIdentity = {11, 12};
+
+  const auto result = Classify(audioframe.packetIdentity, 13, Capability::AVAILABLE);
+
+  ASSERT_FALSE(ApplyDecodedAudioFrameAdmissionResult(audioframe, result));
+  EXPECT_EQ(audioframe.nb_frames, 0U);
+  EXPECT_EQ(audioframe.framesOut, 0U);
+  EXPECT_FALSE(audioframe.packetIdentity.IsValid());
+}
+
+TEST(TestVideoPlayerAudioTimelineAdmission, PartialContinuationDoesNotRequestNewFrameSetup)
+{
+  DVDAudioFrame audioframe{};
+  audioframe.nb_frames = 17;
+  audioframe.framesOut = 3;
+
+  EXPECT_TRUE(IsPendingDecodedAudioFrame(audioframe));
+}
