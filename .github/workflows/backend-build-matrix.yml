@@ -27,7 +27,7 @@ jobs:
 
     steps:
       - name: Check out source
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Download Kodi Windows dependencies
         shell: cmd
@@ -37,7 +37,7 @@ jobs:
       - name: Configure
         shell: cmd
         run: |
-          cmake -S . -B kodi-build -G "Visual Studio 17 2022" -A x64 -DCMAKE_BUILD_TYPE=Release
+          cmake -S . -B kodi-build -G "Visual Studio 17 2022" -A x64
 
       - name: Compile Windows renderer
         shell: cmd
