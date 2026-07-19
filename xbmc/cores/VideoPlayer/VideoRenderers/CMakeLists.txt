@@ -6,9 +6,7 @@ set(SOURCES BaseRenderer.cpp
             RenderFactory.cpp
             RenderFlags.cpp
             RenderManager.cpp
-            DebugRenderer.cpp
-            LibPlacebo/LibPlaceboUtils.cpp
-            LibPlaceboLibav.c)
+            DebugRenderer.cpp)
 
 set(HEADERS BaseRenderer.h
             ColorManager.h
@@ -20,8 +18,13 @@ set(HEADERS BaseRenderer.h
             RenderFlags.h
             RenderInfo.h
             RenderManager.h
-            DebugRenderer.h
-            LibPlacebo/LibPlaceboUtils.h)
+            DebugRenderer.h)
+
+if(TARGET ${APP_NAME_LC}::LibPlacebo)
+  list(APPEND SOURCES LibPlacebo/LibPlaceboUtils.cpp
+                      LibPlaceboLibav.c)
+  list(APPEND HEADERS LibPlacebo/LibPlaceboUtils.h)
+endif()
 
 if(CORE_SYSTEM_NAME STREQUAL windows OR CORE_SYSTEM_NAME STREQUAL windowsstore)
   list(APPEND SOURCES WinRenderer.cpp
