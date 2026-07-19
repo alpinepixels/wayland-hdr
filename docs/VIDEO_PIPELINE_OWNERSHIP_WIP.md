@@ -118,6 +118,22 @@ non-sanitized runs.
   `f64e7fc39b0f85506506c5d9b9659ea1ae7182a8`,
   `45af83cec850e0a6e1c318c6d12bb107feb18928`.
 
+#### webOS callback picture generations (F-07)
+
+- Starfish `FRAMEREADY` callbacks reused the pipeline's member `VideoPicture` and passed it
+  to `CRenderManager::AddVideoPicture()` without assigning a valid epoch/sequence identity.
+- The webOS media pipeline now owns a callback-picture epoch and monotonic sequence. Video
+  open, flush, close, and destruction advance the epoch and reset the sequence.
+- Callback admission is serialized with generation changes. Frame-ready events are rejected
+  while the pipeline is flushed or the video stream is closed, preventing callbacks from
+  repopulating RenderManager during invalidation.
+- Every admitted callback resets the reused picture identity and assigns a fresh identity before
+  overlays, submission, and clock discontinuity processing.
+- Commits: `7e7ea32f964d8e06506babf3b6b32889bd61a008`,
+  `f2ba387ae10ef14334183360850033b4fe5a2b4e`,
+  `c6ed5401edd7a809eeaa247e27a9cca0a9159815`,
+  `9ef19e5ce22ef32377bb6d61ade70dcf7e2f174a`.
+
 #### Validation plan
 
 - Build `kodi-test` and the TSan `kodi-wayland` target.
