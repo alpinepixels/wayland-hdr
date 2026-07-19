@@ -10,6 +10,7 @@
 
 #include "ServiceManager.h"
 #include "application/Application.h"
+#include "cores/AudioEngine/Interfaces/AE.h"
 #include "profiles/ProfileManager.h"
 #include "resources/ResourcesComponent.h"
 #include "settings/SettingsComponent.h"
