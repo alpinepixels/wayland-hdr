@@ -3428,6 +3428,13 @@ CLinuxRendererGL::LibplaceboRenderMode CLinuxRendererGL::GetLibplaceboRenderMode
 
 bool CLinuxRendererGL::ShouldRenderWithLibplacebo(const CPictureBuffer& buf) const
 {
+  // The current libplacebo source-frame mapping describes a full progressive
+  // frame. It does not yet preserve Kodi's selected field or field-specific
+  // crop coordinates, so using it for TOP/BOT output can render the wrong
+  // field. Keep all interlaced field output on the field-aware legacy path,
+  // including when libplacebo is explicitly selected.
+  if (m_currentField != FIELD_FULL)
+    return false;
 
   const auto renderMode = GetLibplaceboRenderMode();
 
