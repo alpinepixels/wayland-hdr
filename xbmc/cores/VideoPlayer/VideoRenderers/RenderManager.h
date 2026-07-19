@@ -75,6 +75,7 @@ public:
   {
     NORMAL,
     RECOVERY,
+    FRAME_ADVANCE,
   };
 
 
