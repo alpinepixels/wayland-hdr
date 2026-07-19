@@ -192,14 +192,14 @@ RendererSubmissionResult CRendererDRMPRIME::SubmitVideoPicture(const VideoPictur
   {
     CLog::LogF(LOGERROR, "FRAMEOWNER refusing invalid DRMPRIME submission handle={}",
                handle.ToString());
-    return {RendererSubmissionStatus::INVALID_HANDLE, handle};
+    return {RendererSubmissionStatus::INVALID_HANDLE};
   }
 
   if (!picture.videoBuffer)
   {
     CLog::LogF(LOGERROR, "FRAMEOWNER refusing DRMPRIME submission without video buffer handle={}",
                handle.ToString());
-    return {RendererSubmissionStatus::UNSUPPORTED_RESOURCE, handle};
+    return {RendererSubmissionStatus::UNSUPPORTED_RESOURCE};
   }
 
   BUFFER& buf = m_buffers[handle.index];
@@ -209,7 +209,7 @@ RendererSubmissionResult CRendererDRMPRIME::SubmitVideoPicture(const VideoPictur
                "FRAMEOWNER refusing DRMPRIME submission into occupied slot handle={} "
                "currentGeneration={} hasVideoBuffer={}",
                handle.ToString(), buf.generation, buf.videoBuffer != nullptr);
-    return {RendererSubmissionStatus::STALE_HANDLE, handle};
+    return {RendererSubmissionStatus::STALE_HANDLE};
   }
 
   AddVideoPicture(picture, handle.index);
@@ -219,14 +219,14 @@ RendererSubmissionResult CRendererDRMPRIME::SubmitVideoPicture(const VideoPictur
     CLog::LogF(LOGERROR, "FRAMEOWNER DRMPRIME backend rejected submission handle={}",
                handle.ToString());
     ReleaseBuffer(handle.index);
-    return {RendererSubmissionStatus::UNSUPPORTED_RESOURCE, handle};
+    return {RendererSubmissionStatus::UNSUPPORTED_RESOURCE};
   }
 
   buf.identity = picture.identity;
   buf.sourcePacketSequence = picture.sourcePacketSequence;
   buf.generation = handle.generation;
 
-  return {RendererSubmissionStatus::ACCEPTED, handle};
+  return {RendererSubmissionStatus::ACCEPTED};
 }
 
 RendererFlushResult CRendererDRMPRIME::FlushWithDisposition(bool saveBuffers)
