@@ -355,6 +355,11 @@ protected:
 
 private:
   /**
+   * @brief Invalidate callback picture identity and start a new video generation.
+   */
+  void AdvanceVideoPictureGeneration();
+
+  /**
    * @brief Send HDR metadata to media pipeline.
    * @param hint Stream information containing HDR details.
    */
