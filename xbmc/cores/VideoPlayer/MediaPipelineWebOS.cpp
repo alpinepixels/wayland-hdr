@@ -211,6 +211,8 @@ CMediaPipelineWebOS::CMediaPipelineWebOS(CProcessInfo& processInfo,
 
 CMediaPipelineWebOS::~CMediaPipelineWebOS()
 {
+  m_videoClosed.store(true, std::memory_order_release);
+  m_flushed.store(true, std::memory_order_release);
   AdvanceVideoPictureGeneration();
   Unload(false);
   if (const auto buffer = static_cast<CStarfishVideoBuffer*>(m_picture.videoBuffer))
@@ -441,6 +443,7 @@ void CMediaPipelineWebOS::Flush(bool sync)
   CWorkerGate::Lock videoLock(m_videoGate);
   CWorkerGate::Lock audioLock(m_audioGate);
 
+  m_flushed.store(true, std::memory_order_release);
   AdvanceVideoPictureGeneration();
 
   if (!m_mediaAPIs->flush())
@@ -452,7 +455,6 @@ void CMediaPipelineWebOS::Flush(bool sync)
   m_fedAudioPts = NO_PTS;
   m_fedVideoPts = NO_PTS;
   m_started = false;
-  m_flushed = true;
 }
 
 bool CMediaPipelineWebOS::AcceptsAudioData() const
