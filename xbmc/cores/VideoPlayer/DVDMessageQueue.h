@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <atomic>
 #include <list>
+#include <mutex>
 #include <string>
 
 struct DVDMessageListItem
