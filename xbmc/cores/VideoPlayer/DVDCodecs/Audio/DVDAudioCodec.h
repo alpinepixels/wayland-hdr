@@ -56,6 +56,11 @@ typedef struct stDVDAudioFrame
 class CDVDAudioCodec
 {
 public:
+  enum class AudioPacketIdentityCapability
+  {
+    UNAVAILABLE,
+    AVAILABLE,
+  };
 
   explicit CDVDAudioCodec(CProcessInfo &processInfo) : m_processInfo(processInfo) {}
   virtual ~CDVDAudioCodec() = default;
@@ -125,6 +130,11 @@ public:
    * should return the ffmpeg profile value
    */
   virtual int GetProfile() { return 0; }
+
+  virtual AudioPacketIdentityCapability GetPacketIdentityCapability() const
+  {
+    return AudioPacketIdentityCapability::UNAVAILABLE;
+  }
 
 protected:
   CProcessInfo &m_processInfo;

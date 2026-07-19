@@ -35,6 +35,10 @@ public:
   bool NeedPassthrough() override { return true; }
   std::string GetName() override { return m_codecName; }
   int GetBufferSize() override;
+  AudioPacketIdentityCapability GetPacketIdentityCapability() const override
+  {
+    return AudioPacketIdentityCapability::AVAILABLE;
+  }
 
 private:
   int GetData(uint8_t** dst);

@@ -43,6 +43,10 @@ public:
   void Reset() override;
   AEAudioFormat GetFormat() override;
   std::string GetName() override;
+  AudioPacketIdentityCapability GetPacketIdentityCapability() const override
+  {
+    return AudioPacketIdentityCapability::UNAVAILABLE;
+  }
 
 protected:
   int GetData(uint8_t** dst);

@@ -37,6 +37,14 @@ public:
   enum AVMatrixEncoding GetMatrixEncoding() override;
   enum AVAudioServiceType GetAudioServiceType() override;
   int GetProfile() override;
+  AudioPacketIdentityCapability GetPacketIdentityCapability() const override
+  {
+#if LIBAVCODEC_VERSION_MAJOR >= 60
+    return AudioPacketIdentityCapability::AVAILABLE;
+#else
+    return AudioPacketIdentityCapability::UNAVAILABLE;
+#endif
+  }
 
 protected:
   int GetData(uint8_t** dst);
@@ -61,4 +69,3 @@ protected:
   std::string m_codecName;
   uint64_t m_hint_layout;
 };
-
