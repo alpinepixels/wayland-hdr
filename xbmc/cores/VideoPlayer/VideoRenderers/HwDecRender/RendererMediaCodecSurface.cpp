@@ -120,14 +120,14 @@ RendererSubmissionResult CRendererMediaCodecSurface::SubmitVideoPicture(
   {
     CLog::LogF(LOGERROR, "FRAMEOWNER refusing invalid MediaCodec Surface submission handle={}",
                handle.ToString());
-    return {RendererSubmissionStatus::INVALID_HANDLE, handle};
+    return {RendererSubmissionStatus::INVALID_HANDLE};
   }
 
   if (!picture.videoBuffer || !dynamic_cast<CMediaCodecVideoBuffer*>(picture.videoBuffer))
   {
     CLog::LogF(LOGERROR, "FRAMEOWNER refusing unsupported MediaCodec Surface resource handle={}",
                handle.ToString());
-    return {RendererSubmissionStatus::UNSUPPORTED_RESOURCE, handle};
+    return {RendererSubmissionStatus::UNSUPPORTED_RESOURCE};
   }
 
   BUFFER& buf = m_buffers[handle.index];
@@ -137,7 +137,7 @@ RendererSubmissionResult CRendererMediaCodecSurface::SubmitVideoPicture(
                "FRAMEOWNER refusing MediaCodec Surface submission into occupied slot "
                "handle={} currentGeneration={} hasVideoBuffer={}",
                handle.ToString(), buf.generation, buf.videoBuffer != nullptr);
-    return {RendererSubmissionStatus::STALE_HANDLE, handle};
+    return {RendererSubmissionStatus::STALE_HANDLE};
   }
 
   AddVideoPicture(picture, handle.index);
@@ -147,7 +147,7 @@ RendererSubmissionResult CRendererMediaCodecSurface::SubmitVideoPicture(
     CLog::LogF(LOGERROR, "FRAMEOWNER MediaCodec Surface backend rejected submission handle={}",
                handle.ToString());
     ReleaseBuffer(handle.index);
-    return {RendererSubmissionStatus::UNSUPPORTED_RESOURCE, handle};
+    return {RendererSubmissionStatus::UNSUPPORTED_RESOURCE};
   }
 
   buf.identity = picture.identity;
@@ -160,7 +160,7 @@ RendererSubmissionResult CRendererMediaCodecSurface::SubmitVideoPicture(
              handle.ToString(), picture.identity.epoch, picture.identity.sequence,
              picture.sourcePacketSequence, picture.identity.timelineGeneration);
 
-  return {RendererSubmissionStatus::ACCEPTED, handle};
+  return {RendererSubmissionStatus::ACCEPTED};
 }
 
 void CRendererMediaCodecSurface::ReleaseVideoBuffer(int idx, bool render)
