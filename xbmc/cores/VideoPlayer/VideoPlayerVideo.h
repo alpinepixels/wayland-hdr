@@ -271,7 +271,10 @@ protected:
                                 int& priority);
 
   EOutputState OutputPicture(const VideoPicture* src);
-  void ProcessOverlays(const VideoPicture* pSource, double pts);
+  void ProcessOverlays(
+      const VideoPicture* pSource,
+      double pts,
+      const CRenderManager::PresentationReservation& reservation);
   void OpenStream(CDVDStreamInfo& hint,
                   std::unique_ptr<CDVDVideoCodec> codec,
                   DecoderGenerationReason reason);
