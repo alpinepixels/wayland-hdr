@@ -295,6 +295,8 @@ protected:
   CPtsTracker m_ptsTracker;
   CDroppingStats m_droppingStats;
   CRenderManager& m_renderManager;
+  // Decoder production is separate from the retained presentation candidate.
+  VideoPicture m_decodePicture;
   VideoPicture m_picture;
 
   VideoPictureIdentity m_lastSubmittedIdentity{};
