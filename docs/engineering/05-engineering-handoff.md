@@ -201,3 +201,45 @@ TSan:    /home/dana/kodi-wayland-hdr-tsan
 Treat /home/dana/kodi-tsan-full.415193 as the broad baseline report and /home/dana/kodi-tsan-lifecycle.434529 as the post-fix targeted verification report.
 Separate Kodi-owned findings from third-party driver/library findings.
 Preserve the current Git history locally and create a bundle before significant work:
+
+Release build verification
+
+Verified: 20 July 2026
+
+Source:
+  /home/dana/kodi-wayland-hdr
+
+Build directory:
+  /home/dana/kodi-wayland-hdr-build
+
+Configuration:
+  Build type: Release
+  Platform: Wayland
+  Generator: Unix Makefiles
+
+Build command:
+  cmake --build /home/dana/kodi-wayland-hdr-build --parallel 2
+
+Result:
+  Build completed successfully against the current local source checkout.
+
+Focused ownership test command:
+  /home/dana/kodi-wayland-hdr-build/kodi-test \
+    --gtest_filter='TestRenderManagerReservation.*:TestRenderManagerSubmission.*:TestRenderManagerFlush.*:TestRenderManagerFrameAdvance.*'
+
+Focused test result:
+  10 tests run
+  10 passed
+  0 failed
+
+Verified behaviours:
+  - exclusive producer reservation;
+  - exhausted-pool rejection;
+  - rejected-submission rollback;
+  - incomplete physical release remaining RETIRING;
+  - bounded terminal completion;
+  - preservation across flush;
+  - stale-generation completion rejection;
+  - paused-repeat handling;
+  - admission of a new frame-advance sequence;
+  - duplicate frame-advance suppression.
