@@ -30,7 +30,7 @@ public:
   RendererSubmissionResult SubmitVideoPicture(const VideoPicture& picture,
                                               const RenderFrameHandle& handle) override;
   void UnInit() override {}
-  bool Flush(bool saveBuffers) override;
+  RendererFlushResult FlushWithDisposition(bool saveBuffers) override;
   void ReleaseBuffer(int idx) override;
   bool ReleaseBuffer(const RenderFrameHandle& handle) override;
   bool NeedBuffer(int idx) override;
