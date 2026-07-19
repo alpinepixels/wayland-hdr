@@ -13,6 +13,7 @@
 #include "cores/VideoPlayer/Interface/DemuxPacket.h"
 #include "cores/VideoPlayer/Process/ProcessInfo.h"
 
+#include <algorithm>
 #include <array>
 #include <memory>
 
@@ -62,6 +63,32 @@ bool SubmitAndReceive(CDVDAudioCodecFFmpeg& codec,
     codec.GetData(frame);
 
   return frame.nb_frames > 0;
+}
+
+CDVDStreamInfo MakeWmaV2Hints()
+{
+  constexpr std::array<uint8_t, 10> extradata{0x00, 0x00, 0x00, 0x00, 0x01,
+                                               0x00, 0x00, 0x00, 0x00, 0x00};
+  CDVDStreamInfo hints;
+  hints.codec = AV_CODEC_ID_WMAV2;
+  hints.channels = 1;
+  hints.samplerate = 16000;
+  hints.bitrate = 32000;
+  hints.blockalign = 128;
+  hints.bitspersample = 16;
+  hints.channellayout = AV_CH_LAYOUT_MONO;
+  hints.extradata = FFmpegExtraData{extradata.data(), extradata.size()};
+  return hints;
+}
+
+std::array<uint8_t, 128> MakeWmaV2SilencePacket()
+{
+  // Generated with FFmpeg's wmav2 encoder from 16 kHz mono silence at 32 kbit/s.
+  std::array<uint8_t, 128> packet;
+  packet.fill(0x4e);
+  std::copy_n(std::array<uint8_t, 7>{0x80, 0x0f, 0xf4, 0x00, 0x00, 0x03, 0xc0}.begin(), 7,
+              packet.begin());
+  return packet;
 }
 } // unnamed namespace
 
@@ -197,5 +224,48 @@ TEST(TestDVDAudioCodecFFmpeg, NoOutputLeavesPacketIdentityInvalid)
 
   EXPECT_EQ(frame.nb_frames, 0u);
   EXPECT_FALSE(frame.packetIdentity.IsValid());
+#endif
+}
+
+TEST(TestDVDAudioCodecFFmpeg, DelayedOutputPreservesPacketIdentity)
+{
+#if LIBAVCODEC_VERSION_MAJOR < 60
+  GTEST_SKIP() << "FFmpeg COPY_OPAQUE is unavailable";
+#else
+  std::unique_ptr<CProcessInfo> processInfo{CProcessInfo::CreateInstance()};
+  CDVDAudioCodecFFmpeg codec{*processInfo};
+  CDVDStreamInfo hints = MakeWmaV2Hints();
+  CDVDCodecOptions options;
+  ASSERT_TRUE(codec.Open(hints, options));
+
+  auto encodedPacket = MakeWmaV2SilencePacket();
+  constexpr std::array<AudioPacketIdentity, 3> identities{
+      AudioPacketIdentity{61, 11}, AudioPacketIdentity{62, 11}, AudioPacketIdentity{63, 11}};
+
+  for (std::size_t packetIndex = 0; packetIndex < identities.size(); ++packetIndex)
+  {
+    DemuxPacket packet;
+    packet.pData = encodedPacket.data();
+    packet.iSize = encodedPacket.size();
+    packet.pts = DVD_NOPTS_VALUE;
+    packet.dts = DVD_NOPTS_VALUE;
+    packet.m_packetSequence = identities[packetIndex].packetSequence;
+    packet.m_timelineGeneration = identities[packetIndex].timelineGeneration;
+    ASSERT_TRUE(codec.AddData(packet)) << "WMA packet submission failed at index " << packetIndex;
+
+    DVDAudioFrame frame{};
+    codec.GetData(frame);
+    if (packetIndex < 2)
+    {
+      EXPECT_EQ(frame.nb_frames, 0u) << "WMA decoder emitted before its deterministic delay";
+      EXPECT_FALSE(frame.packetIdentity.IsValid())
+          << "No-output frame retained identity at packet index " << packetIndex;
+      continue;
+    }
+
+    ASSERT_GT(frame.nb_frames, 0u) << "WMA decoder produced no frame after three packets";
+    EXPECT_EQ(frame.packetIdentity, identities[packetIndex]);
+    EXPECT_EQ(frame.pts, DVD_NOPTS_VALUE);
+  }
 #endif
 }
