@@ -73,7 +73,11 @@ public:
     return Get(pMsg, timeout, priority);
   }
 
-  int GetDataSize() const { return m_iDataSize; }
+  int GetDataSize() const
+  {
+    std::unique_lock lock(m_section);
+    return m_iDataSize;
+  }
   double GetTimeSize() const;
   unsigned GetPacketCount(CDVDMsg::Message type);
   bool HasPriorityMessages() const;
@@ -121,4 +125,3 @@ private:
   std::list<DVDMessageListItem> m_messages;
   std::list<DVDMessageListItem> m_prioMessages;
 };
-
