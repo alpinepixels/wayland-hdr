@@ -14,6 +14,7 @@
 #include "DVDCodecs/Audio/DVDAudioCodecPassthrough.h"
 #include "DVDCodecs/DVDCodecs.h"
 #include "DVDCodecs/DVDFactoryCodec.h"
+#include "DVDCodecs/Video/VideoFrameIdentity.h"
 #include "DVDDemuxers/DVDDemuxUtils.h"
 #include "DVDOverlayContainer.h"
 #include "Interface/TimingConstants.h"
@@ -210,9 +211,21 @@ CMediaPipelineWebOS::CMediaPipelineWebOS(CProcessInfo& processInfo,
 
 CMediaPipelineWebOS::~CMediaPipelineWebOS()
 {
+  AdvanceVideoPictureGeneration();
   Unload(false);
   if (const auto buffer = static_cast<CStarfishVideoBuffer*>(m_picture.videoBuffer))
     buffer->ResetAcbHandle();
+}
+
+void CMediaPipelineWebOS::AdvanceVideoPictureGeneration()
+{
+  std::unique_lock lock(m_pictureIdentityMutex);
+  ++m_pictureEpoch;
+  if (m_pictureEpoch == 0)
+    ++m_pictureEpoch;
+
+  m_pictureSequence = 0;
+  m_picture.identity.Reset();
 }
 
 int CMediaPipelineWebOS::GetVideoBitrate() const
@@ -354,6 +367,8 @@ bool CMediaPipelineWebOS::OpenVideoStream(CDVDStreamInfo hint)
     return false;
   }
 
+  AdvanceVideoPictureGeneration();
+
   if (m_loaded)
   {
     m_fedVideoPts = NO_PTS;
@@ -410,6 +425,7 @@ void CMediaPipelineWebOS::CloseAudioStream(const bool waitForBuffers)
 void CMediaPipelineWebOS::CloseVideoStream(const bool waitForBuffers)
 {
   m_videoClosed = true;
+  AdvanceVideoPictureGeneration();
   m_fedVideoPts = NO_PTS;
   if (m_videoClosed && m_audioClosed)
   {
@@ -424,6 +440,8 @@ void CMediaPipelineWebOS::Flush(bool sync)
 {
   CWorkerGate::Lock videoLock(m_videoGate);
   CWorkerGate::Lock audioLock(m_audioGate);
+
+  AdvanceVideoPictureGeneration();
 
   if (!m_mediaAPIs->flush())
     CLog::LogF(LOGDEBUG, "Failed to flush media APIs");
@@ -1643,6 +1661,23 @@ void CMediaPipelineWebOS::PlayerCallback(int32_t type, const int64_t numValue, c
   {
     case PF_EVENT_TYPE_FRAMEREADY:
     {
+      std::unique_lock identityLock(m_pictureIdentityMutex);
+      if (m_flushed.load(std::memory_order_acquire) ||
+          m_videoClosed.load(std::memory_order_acquire))
+      {
+        CLog::LogF(LOGDEBUG,
+                   "FRAMEOWNER dropping WebOS frame-ready callback during invalidation");
+        break;
+      }
+
+      m_picture.identity.Reset();
+      if (!AssignDecodedPictureIdentity(m_picture.identity, m_pictureEpoch, m_pictureSequence))
+      {
+        CLog::LogF(LOGERROR, "FRAMEOWNER failed to assign WebOS picture identity epoch={}",
+                   m_pictureEpoch);
+        break;
+      }
+
       m_pts = std::chrono::nanoseconds(numValue);
       const double pts = GetCurrentPts();
       ProcessOverlays(pts);
