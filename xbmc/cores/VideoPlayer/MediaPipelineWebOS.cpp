@@ -758,8 +758,10 @@ bool CMediaPipelineWebOS::Load(CDVDStreamInfo videoHint, CDVDStreamInfo audioHin
   SetHDR(videoHint);
 
   double fps = 0.0;
-  if (videoHint.fpsrate && videoHint.fpsscale)
   {
+    std::unique_lock pictureLock(m_pictureIdentityMutex);
+    if (videoHint.fpsrate && videoHint.fpsscale)
+    {
     fps = static_cast<double>(videoHint.fpsrate) / static_cast<double>(videoHint.fpsscale);
     m_clock.UpdateFramerate(fps);
     m_picture.iDuration = 1000.0 / fps;
@@ -787,11 +789,12 @@ bool CMediaPipelineWebOS::Load(CDVDStreamInfo videoHint, CDVDStreamInfo audioHin
   const int orientation =
       sorient != 0 ? (sorient + videoHint.orientation) % 360 : videoHint.orientation;
 
-  if (!m_renderManager.Configure(m_picture, static_cast<float>(fps), orientation))
-  {
-    CLog::LogF(LOGERROR, "RenderManager configure failed");
-    m_messageQueueParent.Put(std::make_shared<CDVDMsg>(CDVDMsg::PLAYER_ABORT));
-    return false;
+    if (!m_renderManager.Configure(m_picture, static_cast<float>(fps), orientation))
+    {
+      CLog::LogF(LOGERROR, "RenderManager configure failed");
+      m_messageQueueParent.Put(std::make_shared<CDVDMsg>(CDVDMsg::PLAYER_ABORT));
+      return false;
+    }
   }
 
   std::unique_lock lock(m_eventMutex);
