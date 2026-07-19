@@ -2077,6 +2077,13 @@ bool COutput::Uninit()
 
 void COutput::Flush()
 {
+  // The postprocessor can retain decoded surfaces that are no longer present
+  // in the output queues. Release those producer-held references first so the
+  // subsequent queue and pool reconciliation observes physical ownership
+  // accurately and cannot leave a surface referenced across the flush.
+  if (m_pp)
+    m_pp->Flush();
+
   Message *msg;
   while (m_dataPort.ReceiveOutMessage(&msg))
   {
@@ -2122,8 +2129,6 @@ void COutput::Flush()
   }
   m_bufferPool->processedPics.clear();
 
-  if (m_pp)
-    m_pp->Flush();
 }
 
 bool COutput::HasWork()
