@@ -1637,10 +1637,15 @@ COutput::~COutput()
 
 void COutput::Dispose()
 {
-  std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
+  // Stop admission and join the output thread before taking the graphics
+  // lock. The worker may need that lock while unwinding; waiting for it while
+  // holding the lock creates a shutdown deadlock and permits renderer
+  // resources to be destroyed before physical output completion.
   m_bStop = true;
   m_outMsgEvent.Set();
   StopThread();
+
+  std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
   m_controlPort.Purge();
   m_dataPort.Purge();
 }
