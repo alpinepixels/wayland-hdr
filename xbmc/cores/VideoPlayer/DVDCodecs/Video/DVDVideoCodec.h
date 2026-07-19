@@ -38,10 +38,11 @@ class CSetting;
 struct VideoPicture
 {
 public:
-  VideoPicture() = default;
+  VideoPicture() { ResetFrameMetadata(); }
   ~VideoPicture();
   VideoPicture& CopyRef(const VideoPicture &pic);
   VideoPicture& SetParams(const VideoPicture &pic);
+  void ResetFrameMetadata(); // reset per-picture state without releasing videoBuffer
   void Reset(); // reinitialize members, videoBuffer will be released if set!
   bool IsSameParams(const VideoPicture& pic) const;
 

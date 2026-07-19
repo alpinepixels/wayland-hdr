@@ -29,6 +29,12 @@ void VideoPicture::Reset()
   if (videoBuffer)
     videoBuffer->Release();
   videoBuffer = nullptr;
+
+  ResetFrameMetadata();
+}
+
+void VideoPicture::ResetFrameMetadata()
+{
   identity.Reset();
   sourcePacketSequence = 0;
   pts = DVD_NOPTS_VALUE;
@@ -41,6 +47,7 @@ void VideoPicture::Reset()
   color_range = 0;
   chroma_position = AVCHROMA_LOC_UNSPECIFIED;
   color_primaries = AVColorPrimaries::AVCOL_PRI_UNSPECIFIED;
+  m_originalColorPrimaries = AVColorPrimaries::AVCOL_PRI_UNSPECIFIED;
   color_transfer = AVCOL_TRC_UNSPECIFIED;
   colorBits = 8;
   stereoMode.clear();
@@ -51,9 +58,19 @@ void VideoPicture::Reset()
   pict_type = 0;
 
   hdrType = StreamHdrType::HDR_TYPE_NONE;
+  hdrTypeAlt = StreamHdrType::HDR_TYPE_NONE;
+  strDVELType.clear();
+  hasDoviMetadata = false;
+  doviMaxPqY = 0.0f;
+  doviRpuData.clear();
+  doviMetadataBlob.clear();
 
   hasDisplayMetadata = false;
+  displayMetadata = {};
   hasLightMetadata = false;
+  lightMetadata = {};
+
+  pixelFormat = AV_PIX_FMT_NONE;
 
   iWidth = 0;
   iHeight = 0;
