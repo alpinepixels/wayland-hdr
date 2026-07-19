@@ -1267,6 +1267,43 @@ void CRenderManager::SetSubtitleVerticalPosition(int value, bool save)
   m_overlays.SetSubtitleVerticalPosition(value, save);
 }
 
+std::optional<CRenderManager::PresentationReservation>
+CRenderManager::ReservePresentationLocked(const VideoPictureIdentity& identity)
+{
+  if (!identity.IsValid())
+    return std::nullopt;
+
+  const std::optional<int> freeSlot = FindFreeSlotIndex();
+  if (!freeSlot.has_value())
+    return std::nullopt;
+
+  uint64_t generation = m_nextPictureGeneration++;
+  if (generation == 0)
+    generation = m_nextPictureGeneration++;
+
+  const RenderFrameHandle handle{*freeSlot, generation};
+  const PresentationFrame reservedFrame = PresentationFrame::Create(
+      identity, 0, handle, DVD_NOPTS_VALUE, FS_NONE, PRESENT_METHOD_SINGLE);
+
+  if (TransitionSlot(reservedFrame,
+                     RenderSlotState::FREE,
+                     RenderSlotState::SUBMITTING,
+                     RenderSlotTransitionReason::SUBMISSION_RESERVATION) !=
+      RenderSlotTransitionResult::SUCCESS)
+  {
+    return std::nullopt;
+  }
+
+  return PresentationReservation{handle, identity};
+}
+
+std::optional<CRenderManager::PresentationReservation>
+CRenderManager::ReservePresentation(const VideoPictureIdentity& identity)
+{
+  std::unique_lock lock(m_presentlock);
+  return ReservePresentationLocked(identity);
+}
+
 bool CRenderManager::CancelSubmission(const PresentationFrame& frame)
 {
   InvalidateBackendHandle(frame.handle);
@@ -1281,7 +1318,8 @@ bool CRenderManager::AddVideoPicture(
     const VideoPicture& picture,
     volatile std::atomic_bool& bStop,
     EINTERLACEMETHOD deintMethod,
-    PresentationRequestType request)
+    PresentationRequestType request,
+    const PresentationReservation& reservation)
 {
   std::unique_lock lock(m_presentlock);
 
@@ -1308,35 +1346,47 @@ bool CRenderManager::AddVideoPicture(
     return true;
   }
 
-  const std::optional<int> freeSlot = FindFreeSlotIndex();
-  if (!freeSlot.has_value())
+  if (!reservation.IsValid() || reservation.identity.epoch != picture.identity.epoch ||
+      reservation.identity.sequence != picture.identity.sequence ||
+      reservation.identity.timelineGeneration != picture.identity.timelineGeneration)
+  {
+    CLog::LogF(LOGERROR,
+               "SLOTREGISTRY refusing picture without matching reservation "
+               "handle={} picture={}:{} timeline={}",
+               reservation.handle.ToString(), picture.identity.epoch,
+               picture.identity.sequence, picture.identity.timelineGeneration);
     return false;
+  }
 
-  const int index = *freeSlot;
-  uint64_t generation;
-  RenderFrameHandle handle;
+  const RenderFrameHandle handle = reservation.handle;
+  const int index = handle.index;
+  const uint64_t generation = handle.generation;
+  const std::optional<PresentationFrame> reservedFrame =
+      GetSlotPresentation(handle, RenderSlotState::SUBMITTING);
+  if (!reservedFrame.has_value() || reservedFrame->identity.epoch != picture.identity.epoch ||
+      reservedFrame->identity.sequence != picture.identity.sequence ||
+      reservedFrame->identity.timelineGeneration != picture.identity.timelineGeneration)
+  {
+    CLog::LogF(LOGERROR,
+               "SLOTREGISTRY refusing stale presentation reservation handle={}",
+               handle.ToString());
+    return false;
+  }
+
+  const PresentationFrame submittingFrame = PresentationFrame::Create(
+      picture.identity,
+      picture.sourcePacketSequence,
+      handle,
+      picture.pts,
+      FS_NONE,
+      PRESENT_METHOD_SINGLE);
+  m_slots[index].presentation = submittingFrame;
 
   {
     std::unique_lock lock(m_datalock);
     if (!m_pRenderer)
-      return false;
-
-    generation = m_nextPictureGeneration++;
-
-    handle = {index, generation};
-    const PresentationFrame submittingFrame = PresentationFrame::Create(
-        picture.identity,
-        picture.sourcePacketSequence,
-        handle,
-        picture.pts,
-        FS_NONE,
-        PRESENT_METHOD_SINGLE);
-
-    if (TransitionSlot(submittingFrame,
-                        RenderSlotState::FREE,
-                        RenderSlotState::SUBMITTING,
-                        RenderSlotTransitionReason::SUBMISSION_RESERVATION) != RenderSlotTransitionResult::SUCCESS)
     {
+      CancelSubmission(submittingFrame);
       return false;
     }
 
@@ -1489,19 +1539,32 @@ bool CRenderManager::AddVideoPicture(
   return true;
 }
 
-void CRenderManager::AddOverlay(std::shared_ptr<CDVDOverlay> o, double pts)
+void CRenderManager::AddOverlay(
+    std::shared_ptr<CDVDOverlay> o,
+    double pts,
+    const PresentationReservation& reservation)
 {
-  int idx;
   {
     std::unique_lock lock(m_presentlock);
-    const std::optional<int> freeSlot = FindFreeSlotIndex();
-    if (!freeSlot.has_value())
+    if (!reservation.IsValid())
       return;
 
-    idx = *freeSlot;
+    const std::optional<PresentationFrame> reservedFrame =
+        GetSlotPresentation(reservation.handle, RenderSlotState::SUBMITTING);
+    if (!reservedFrame.has_value() ||
+        reservedFrame->identity.epoch != reservation.identity.epoch ||
+        reservedFrame->identity.sequence != reservation.identity.sequence ||
+        reservedFrame->identity.timelineGeneration != reservation.identity.timelineGeneration)
+    {
+      CLog::LogF(LOGERROR,
+                 "SLOTREGISTRY refusing overlay for stale reservation handle={}",
+                 reservation.handle.ToString());
+      return;
+    }
   }
+
   std::unique_lock lock(m_datalock);
-  m_overlays.AddOverlay(std::move(o), pts, idx);
+  m_overlays.AddOverlay(std::move(o), pts, reservation.handle.index);
 }
 
 bool CRenderManager::Supports(ERENDERFEATURE feature) const
@@ -1588,7 +1651,7 @@ bool CRenderManager::IsPausedPresentationSatisfied(
   return false;
 }
 
-CRenderManager::BufferWaitResult CRenderManager::WaitForBuffer(
+CRenderManager::BufferWaitOutcome CRenderManager::WaitForBuffer(
     volatile std::atomic_bool& bStop,
     std::chrono::milliseconds timeout,
     const std::function<bool()>& interrupt,
@@ -1606,7 +1669,7 @@ CRenderManager::BufferWaitResult CRenderManager::WaitForBuffer(
         identity.epoch,
         identity.timelineGeneration);
 
-    return BufferWaitResult::AVAILABLE;
+    return {BufferWaitResult::AVAILABLE, {}};
   }
 
   // check if gui is active and discard buffer if not
@@ -1633,17 +1696,16 @@ CRenderManager::BufferWaitResult CRenderManager::WaitForBuffer(
     sleeptime = std::min(sleeptime, 20ms);
     m_presentevent.wait(lock, sleeptime);
     DiscardBuffer(RenderDiscardReason::BUFFER_STARVATION);
-    return BufferWaitResult::AVAILABLE;
   }
 
   XbmcThreads::EndTime<> endtime{timeout};
   while (!FindFreeSlotIndex().has_value())
   {
     if (interrupt && interrupt())
-      return BufferWaitResult::INTERRUPTED;
+      return {BufferWaitResult::INTERRUPTED, {}};
 
     if (bStop)
-      return BufferWaitResult::ABORTED;
+      return {BufferWaitResult::ABORTED, {}};
 
     if (endtime.IsTimePast())
     {
@@ -1652,7 +1714,7 @@ CRenderManager::BufferWaitResult CRenderManager::WaitForBuffer(
                  timeout.count(),
                  GetRenderBufferState());
 
-      return BufferWaitResult::TIMEOUT;
+      return {BufferWaitResult::TIMEOUT, {}};
     }
 
     m_presentevent.wait(lock, endtime.GetTimeLeft(), [&]() {
@@ -1660,18 +1722,19 @@ CRenderManager::BufferWaitResult CRenderManager::WaitForBuffer(
     });
   }
 
-  // make sure overlay buffer is released, this won't happen on AddOverlay
-  const std::optional<int> freeSlot = FindFreeSlotIndex();
-  if (!freeSlot.has_value())
+  const std::optional<PresentationReservation> reservation =
+      ReservePresentationLocked(identity);
+  if (!reservation.has_value())
   {
     CLog::LogF(LOGERROR,
-               "SLOTREGISTRY free slot disappeared after buffer wait");
-    return BufferWaitResult::TIMEOUT;
+               "SLOTREGISTRY free slot disappeared before presentation reservation");
+    return {BufferWaitResult::TIMEOUT, {}};
   }
 
-  m_overlays.Release(*freeSlot);
+  // The reservation makes this overlay index stable through picture submission.
+  m_overlays.Release(reservation->handle.index);
 
-  return BufferWaitResult::AVAILABLE;
+  return {BufferWaitResult::AVAILABLE, *reservation};
 }
 
   void CRenderManager::PrepareNextRender()
