@@ -8,6 +8,7 @@
 
 #pragma once
 
+#include "AudioPacketIdentity.h"
 #include "cores/AudioEngine/Utils/AEAudioFormat.h"
 #include "cores/VideoPlayer/Interface/DemuxPacket.h"
 #include "cores/VideoPlayer/Process/ProcessInfo.h"
@@ -35,8 +36,7 @@ typedef struct stDVDAudioFrame
   unsigned int framesize;
   unsigned int planes;
 
-  uint64_t packetSequence{0};
-  uint64_t timelineGeneration{0};
+  AudioPacketIdentity packetIdentity{};
 
   AEAudioFormat format;
   int bits_per_sample;

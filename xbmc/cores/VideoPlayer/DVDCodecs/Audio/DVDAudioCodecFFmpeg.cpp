@@ -22,15 +22,6 @@ extern "C" {
 #include <libavutil/opt.h>
 }
 
-namespace
-{
-struct AudioPacketIdentity
-{
-  uint64_t packetSequence{0};
-  uint64_t timelineGeneration{0};
-};
-}
-
 CDVDAudioCodecFFmpeg::CDVDAudioCodecFFmpeg(CProcessInfo &processInfo) : CDVDAudioCodec(processInfo)
 {
   m_pCodecContext = NULL;
@@ -230,8 +221,7 @@ bool CDVDAudioCodecFFmpeg::AddData(const DemuxPacket &packet)
 void CDVDAudioCodecFFmpeg::GetData(DVDAudioFrame &frame)
 {
   frame.nb_frames = 0;
-  frame.packetSequence = 0;
-  frame.timelineGeneration = 0;
+  frame.packetIdentity = {};
 
   uint8_t* data[16]{};
   int bytes = GetData(data);
@@ -245,8 +235,7 @@ void CDVDAudioCodecFFmpeg::GetData(DVDAudioFrame &frame)
   {
     const auto* packetIdentity =
         reinterpret_cast<const AudioPacketIdentity*>(m_pFrame->opaque_ref->data);
-    frame.packetSequence = packetIdentity->packetSequence;
-    frame.timelineGeneration = packetIdentity->timelineGeneration;
+    frame.packetIdentity = *packetIdentity;
   }
 #endif
 

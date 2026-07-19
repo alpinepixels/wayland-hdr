@@ -490,7 +490,8 @@ bool CVideoPlayerAudio::ProcessDecoderOutput(DVDAudioFrame &audioframe)
 
     CLog::Log(LOGDEBUG,
               "AUDIOFRAME decoded sequence={} generation={} pts={:f} frames={} framesOut={}",
-              audioframe.packetSequence, audioframe.timelineGeneration, audioframe.pts,
+              audioframe.packetIdentity.packetSequence,
+              audioframe.packetIdentity.timelineGeneration, audioframe.pts,
               audioframe.nb_frames, audioframe.framesOut);
 
     audioframe.hasTimestamp = true;

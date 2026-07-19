@@ -104,7 +104,8 @@ unsigned int CAudioSinkAE::AddPackets(const DVDAudioFrame &audioframe)
   CLog::Log(LOGDEBUG,
             "AUDIOSINK begin sequence={} generation={} pts={:f} totalFrames={} "
             "framesOut={} passthrough={} delay={:f} cache={:f}",
-            audioframe.packetSequence, audioframe.timelineGeneration, audioframe.pts,
+            audioframe.packetIdentity.packetSequence,
+            audioframe.packetIdentity.timelineGeneration, audioframe.pts,
             audioframe.nb_frames, audioframe.framesOut, audioframe.passthrough,
             m_pAudioStream->GetDelay(), m_pAudioStream->GetCacheTime());
 
@@ -154,8 +155,9 @@ unsigned int CAudioSinkAE::AddPackets(const DVDAudioFrame &audioframe)
     CLog::Log(LOGDEBUG,
               "AUDIOSINK write sequence={} generation={} requested={} copied={} "
               "offsetBefore={} abort={} delay={:f} cache={:f}",
-              audioframe.packetSequence, audioframe.timelineGeneration, frames, copied, offset,
-              m_bAbort, m_pAudioStream->GetDelay(), m_pAudioStream->GetCacheTime());
+              audioframe.packetIdentity.packetSequence,
+              audioframe.packetIdentity.timelineGeneration, frames, copied, offset, m_bAbort,
+              m_pAudioStream->GetDelay(), m_pAudioStream->GetCacheTime());
     offset += copied;
     frames -= copied;
     if (frames <= 0)
@@ -186,8 +188,9 @@ unsigned int CAudioSinkAE::AddPackets(const DVDAudioFrame &audioframe)
   CLog::Log(LOGDEBUG,
             "AUDIOSINK end sequence={} generation={} accepted={} requested={} remaining={} "
             "abort={} playingPts={:f} delay={:f} cache={:f}",
-            audioframe.packetSequence, audioframe.timelineGeneration, accepted, total, frames,
-            m_bAbort, m_playingPts, m_pAudioStream->GetDelay(),
+            audioframe.packetIdentity.packetSequence,
+            audioframe.packetIdentity.timelineGeneration, accepted, total, frames, m_bAbort,
+            m_playingPts, m_pAudioStream->GetDelay(),
             m_pAudioStream->GetCacheTime());
 
   return accepted;

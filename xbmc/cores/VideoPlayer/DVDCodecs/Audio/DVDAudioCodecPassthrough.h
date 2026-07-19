@@ -49,10 +49,8 @@ private:
   unsigned int m_backlogSize = 0;
   double m_currentPts = DVD_NOPTS_VALUE;
   double m_nextPts = DVD_NOPTS_VALUE;
-  uint64_t m_currentPacketSequence{0};
-  uint64_t m_nextPacketSequence{0};
-  uint64_t m_currentTimelineGeneration{0};
-  uint64_t m_nextTimelineGeneration{0};
+  AudioPacketIdentity m_currentPacketIdentity{};
+  AudioPacketIdentity m_nextPacketIdentity{};
   std::string m_codecName;
 
   // TrueHD specifics
