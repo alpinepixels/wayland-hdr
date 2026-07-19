@@ -11,6 +11,8 @@
 #include "DVDDemux.h"
 #include "threads/CriticalSection.h"
 #include "threads/SystemClock.h"
+
+#include <atomic>
 #include <map>
 #include <memory>
 #include <vector>
@@ -162,6 +164,7 @@ protected:
   int m_seekStream;
 
   XbmcThreads::EndTime<> m_timeout;
+  std::atomic_bool m_abortRequested{false};
 
   // Due to limitations of ffmpeg, we only can detect a program change
   // with a packet. This struct saves the packet for the next read and
