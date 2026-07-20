@@ -16,6 +16,7 @@ set(SOURCES AudioSinkAE.cpp
             Edl/EdlParsers/VideoReDoParser.cpp
             PTSTracker.cpp
             VideoColorReconfiguration.cpp
+            VideoColorRenderExecution.cpp
             VideoColorPolicy.cpp
             VideoColorPolicySnapshots.cpp
             VideoColorState.cpp
@@ -50,6 +51,7 @@ set(HEADERS AudioSinkAE.h
             PTSTracker.h
             VideoColorReconfiguration.h
             VideoColorRenderRequest.h
+            VideoColorRenderExecution.h
             VideoColorPolicy.h
             VideoColorPolicySnapshots.h
             VideoColorState.h

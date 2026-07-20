@@ -1,0 +1,66 @@
+/*
+ *  Copyright (C) 2026 Team Kodi
+ *  SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#pragma once
+
+#include "VideoColorRenderRequest.h"
+
+#include <cstdint>
+
+namespace KODI::VIDEO
+{
+
+struct VideoColorBackendLayout
+{
+  VideoSourceLayoutKind kind{VideoSourceLayoutKind::UNKNOWN};
+  uint32_t lumaWidth{0};
+  uint32_t lumaHeight{0};
+  uint8_t planeCount{0};
+  uint8_t sampleDepth{0};
+  uint8_t storageDepth{0};
+  uint8_t bitShift{0};
+};
+
+struct VideoColorCropRectangle
+{
+  uint32_t x0{0};
+  uint32_t y0{0};
+  uint32_t x1{0};
+  uint32_t y1{0};
+};
+
+struct VideoColorTargetCacheKey
+{
+  RenderFrameHandle handle;
+  VideoPictureIdentity identity;
+  VideoSourceLayout layout;
+  VideoVisibleCrop crop;
+  VideoProcessingColorState processing;
+  VideoOutputColorState output;
+  uint64_t rendererGeneration{0};
+  uint64_t displayGeneration{0};
+  uint64_t settingsGeneration{0};
+  uint64_t contextGeneration{0};
+  uint32_t targetWidth{0};
+  uint32_t targetHeight{0};
+  uint32_t targetFormat{0};
+};
+
+[[nodiscard]] bool IsVideoColorProcessingStateValid(const VideoProcessingColorState& state);
+[[nodiscard]] bool IsVideoColorOutputStateValid(const VideoOutputColorState& state);
+[[nodiscard]] bool ValidateVideoColorRenderRequest(const VideoColorRenderRequest& request,
+                                                   const RenderFrameHandle& slotHandle,
+                                                   const VideoPictureIdentity& slotIdentity);
+[[nodiscard]] bool ResolveVideoColorCrop(const VideoColorRenderRequest& request,
+                                         const VideoColorBackendLayout& backend,
+                                         VideoColorCropRectangle& crop);
+[[nodiscard]] bool HasSameVideoColorTargetCacheKey(const VideoColorTargetCacheKey& left,
+                                                   const VideoColorTargetCacheKey& right);
+[[nodiscard]] bool IsVideoColorFallbackAllowed(const VideoColorRenderRequest& request,
+                                               VideoColorRenderStatus failure);
+[[nodiscard]] VideoColorRenderResult MakeVideoColorRenderResult(
+    const VideoColorRenderRequest& request, VideoColorRenderStatus status);
+
+} // namespace KODI::VIDEO

@@ -34,7 +34,11 @@
 #include "windowing/GraphicContext.h"
 #include "windowing/WinSystem.h"
 #include "LibPlacebo/LibPlaceboUtils.h"
+extern "C"
+{
 #include <libavutil/dovi_meta.h>
+#include <libavutil/hdr_dynamic_metadata.h>
+}
 #include <libplacebo/utils/dolbyvision.h>
 #define PL_LIBAV_IMPLEMENTATION 0
 #include <libplacebo/utils/libav.h>
@@ -227,10 +231,15 @@ bool CLinuxRendererGL::ValidateRenderTarget()
 {
   if (!m_bValidated)
   {
+#ifdef HAVE_LIBPLACEBO
+    ++m_plExecutionContextGeneration;
+    if (m_plExecutionContextGeneration == 0)
+      m_plExecutionContextGeneration = 1;
+#endif
     // function pointer for texture might change in
     // call to LoadShaders
     glFinish();
-    for (int i = 0 ; i < NUM_BUFFERS ; i++)
+    for (int i = 0; i < NUM_BUFFERS; i++)
     {
       DeleteTexture(i);
     }
@@ -238,7 +247,7 @@ bool CLinuxRendererGL::ValidateRenderTarget()
     // trigger update of video filters
     m_scalingMethodGui = (ESCALINGMETHOD)-1;
 
-     // create the yuv textures
+    // create the yuv textures
     UpdateVideoFilter();
     LoadShaders();
     if (m_renderMethod < 0)
@@ -260,6 +269,23 @@ bool CLinuxRendererGL::ValidateRenderTarget()
 
 bool CLinuxRendererGL::Configure(const VideoPicture &picture, float fps, unsigned int orientation)
 {
+#if defined(HAVE_LIBPLACEBO) && defined(HAVE_WAYLAND)
+  if (auto* winSystem =
+          dynamic_cast<KODI::WINDOWING::WAYLAND::CWinSystemWaylandEGLContextGL*>(
+              CServiceBroker::GetWinSystem()))
+  {
+    const pl_gpu gpu = winSystem->GetPlaceboGpu();
+    const pl_renderer renderer = winSystem->GetPlaceboRenderer();
+    if (gpu != m_plQualifiedGpu || renderer != m_plQualifiedRenderer)
+    {
+      ++m_plExecutionContextGeneration;
+      if (m_plExecutionContextGeneration == 0)
+        m_plExecutionContextGeneration = 1;
+      m_plQualifiedGpu = gpu;
+      m_plQualifiedRenderer = renderer;
+    }
+  }
+#endif
   m_format = picture.videoBuffer->GetFormat();
   m_sourceWidth = picture.iWidth;
   m_sourceHeight = picture.iHeight;
@@ -423,9 +449,8 @@ RendererSubmissionResult CLinuxRendererGL::SubmitVideoPicture(
   return result;
 }
 
-bool CLinuxRendererGL::IsColorRenderRequestCurrent(
-    const RenderFrameHandle& handle,
-    const VideoPictureIdentity& identity) const
+bool CLinuxRendererGL::IsColorRenderRequestCurrent(const RenderFrameHandle& handle,
+                                                   const VideoPictureIdentity& identity) const
 {
   if (!handle.QueueIndexValid(m_NumYUVBuffers) || !handle.HasGeneration())
     return false;
@@ -439,24 +464,27 @@ bool CLinuxRendererGL::IsColorRenderRequestCurrent(
 
   const auto& request = *buffer.colorRequest;
   return request.IsGenerationQualified() && request.handle == handle &&
-         request.identity.epoch == identity.epoch && request.identity.sequence == identity.sequence &&
+         request.identity.epoch == identity.epoch &&
+         request.identity.sequence == identity.sequence &&
          request.identity.timelineGeneration == identity.timelineGeneration;
 }
 
-void CLinuxRendererGL::AddVideoPicture(const VideoPicture& picture,
-                                       int index,
-                                       uint64_t generation)
+std::optional<KODI::VIDEO::VideoColorRenderResult> CLinuxRendererGL::GetColorRenderResult(
+    const RenderFrameHandle& handle, const VideoPictureIdentity& identity) const
 {
-  CPictureBuffer &buf = m_buffers[index];
-    CLog::LogF(LOGDEBUG,
-               "FRAMEOWNER renderer-add slot={} generation={} epoch={} sequence={} "
-               "packet={} timeline={}",
-               index,
-               generation,
-               picture.identity.epoch,
-               picture.identity.sequence,
-               picture.sourcePacketSequence,
-               picture.identity.timelineGeneration);
+  if (!IsColorRenderRequestCurrent(handle, identity))
+    return std::nullopt;
+  return m_buffers[handle.index].colorRenderResult;
+}
+
+void CLinuxRendererGL::AddVideoPicture(const VideoPicture& picture, int index, uint64_t generation)
+{
+  CPictureBuffer& buf = m_buffers[index];
+  CLog::LogF(LOGDEBUG,
+             "FRAMEOWNER renderer-add slot={} generation={} epoch={} sequence={} "
+             "packet={} timeline={}",
+             index, generation, picture.identity.epoch, picture.identity.sequence,
+             picture.sourcePacketSequence, picture.identity.timelineGeneration);
 
   if (buf.videoBuffer)
   {
@@ -469,10 +497,13 @@ void CLinuxRendererGL::AddVideoPicture(const VideoPicture& picture,
   buf.sourcePacketSequence = picture.sourcePacketSequence;
   buf.generation = generation;
   buf.loaded = false;
+  buf.colorRenderResult.reset();
 
 #ifdef HAVE_LIBPLACEBO
   m_plTargetGeneration[index] = 0;
   m_plTargetValid[index] = false;
+  m_plTargetCacheKey[index].reset();
+  m_plTargetCacheKey[index].reset();
 #endif
 
   CopyFrameMetadata(buf, picture);
@@ -491,6 +522,10 @@ void CLinuxRendererGL::ReleaseBuffer(int idx)
   buf.identity.Reset();
   buf.sourcePacketSequence = 0;
   buf.colorRequest.reset();
+  buf.colorRenderResult.reset();
+#ifdef HAVE_LIBPLACEBO
+  m_plTargetCacheKey[idx].reset();
+#endif
 }
 
 bool CLinuxRendererGL::ReleaseBuffer(
@@ -715,16 +750,12 @@ void CLinuxRendererGL::LoadPlane(CYuvPlane& plane, int type,
 
   /* check if we need to load any border pixels */
   if (height < plane.texheight)
-    glTexSubImage2D( m_textureTarget, 0
-                   , 0, height, width, 1
-                   , type, datatype
-                   , (unsigned char*)data + stride * (height-1));
+    glTexSubImage2D(m_textureTarget, 0, 0, height, width, 1, type, datatype,
+                    (unsigned char*)data + stride * (height - 1));
 
-  if (width  < plane.texwidth)
-    glTexSubImage2D( m_textureTarget, 0
-                   , width, 0, 1, height
-                   , type, datatype
-                   , (unsigned char*)data + bps * (width-1));
+  if (width < plane.texwidth)
+    glTexSubImage2D(m_textureTarget, 0, width, 0, 1, height, type, datatype,
+                    (unsigned char*)data + bps * (width - 1));
 
   glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
   glBindTexture(m_textureTarget, 0);
@@ -755,6 +786,12 @@ RendererFlushResult CLinuxRendererGL::FlushWithDisposition(bool saveBuffers)
       ReleaseBuffer(i);
       DeleteTexture(i);
     }
+
+#ifdef HAVE_LIBPLACEBO
+    m_plTargetCacheKey[i].reset();
+    m_plTargetValid[i] = false;
+    m_plTargetGeneration[i] = 0;
+#endif
 
     disposition.gpuComplete = true;
     result.slots.emplace_back(disposition);
@@ -1473,6 +1510,10 @@ void CLinuxRendererGL::UnInit()
 
   // cleanup framebuffer object if it was in use
   m_fbo.fbo.Cleanup();
+#ifdef HAVE_LIBPLACEBO
+  m_plQualifiedGpu = nullptr;
+  m_plQualifiedRenderer = nullptr;
+#endif
   m_bValidated = false;
   m_bConfigured = false;
 }
@@ -1509,19 +1550,19 @@ bool CLinuxRendererGL::Render(unsigned int flags, int renderBuffer)
   else if (m_renderMethod & RENDER_GLSL)
   {
     UpdateVideoFilter();
-    switch(m_renderQuality)
+    switch (m_renderQuality)
     {
-    case RQ_LOW:
-    case RQ_SINGLEPASS:
-      RenderSinglePass(renderBuffer, m_currentField);
-      VerifyGLState();
-      break;
+      case RQ_LOW:
+      case RQ_SINGLEPASS:
+        RenderSinglePass(renderBuffer, m_currentField);
+        VerifyGLState();
+        break;
 
-    case RQ_MULTIPASS:
-      RenderToFBO(renderBuffer, m_currentField);
-      RenderFromFBO();
-      VerifyGLState();
-      break;
+      case RQ_MULTIPASS:
+        RenderToFBO(renderBuffer, m_currentField);
+        RenderFromFBO();
+        VerifyGLState();
+        break;
     }
   }
   else
@@ -1537,13 +1578,50 @@ void CLinuxRendererGL::RenderSinglePass(int index, int field)
 {
 #ifdef HAVE_LIBPLACEBO
   CPictureBuffer& buf = m_buffers[index];
-  CYuvPlane (&planes)[YuvImage::MAX_PLANES] = m_buffers[index].fields[field];
+  CYuvPlane(&planes)[YuvImage::MAX_PLANES] = m_buffers[index].fields[field];
+
+  if (ShouldExecuteQualifiedColorRequest(buf) && field == FIELD_FULL)
+  {
+    const auto request = *buf.colorRequest;
+    const RenderFrameHandle slotHandle{index, buf.generation};
+    if (!KODI::VIDEO::ValidateVideoColorRenderRequest(request, slotHandle, buf.identity) ||
+        field != FIELD_FULL)
+    {
+      buf.colorRenderResult = KODI::VIDEO::MakeVideoColorRenderResult(
+          request, KODI::VIDEO::VideoColorRenderStatus::STALE_PRESENTATION);
+      return;
+    }
+
+    buf.colorRenderResult = ExecuteColorRenderRequest(index, buf, planes);
+    if (buf.colorRenderResult->status != KODI::VIDEO::VideoColorRenderStatus::SUCCESS &&
+        buf.colorRenderResult->status != KODI::VIDEO::VideoColorRenderStatus::SAFE_FALLBACK_USED &&
+        request.processing.fallback.mode == KODI::VIDEO::VideoColorFallbackMode::LEGACY_DIRECT &&
+        KODI::VIDEO::IsVideoColorFallbackAllowed(request, buf.colorRenderResult->status))
+    {
+      RenderSinglePassLegacy(index, field);
+      buf.colorRenderResult = KODI::VIDEO::MakeVideoColorRenderResult(
+          request, KODI::VIDEO::VideoColorRenderStatus::SAFE_FALLBACK_USED);
+      ReportRenderMethodChanged(RENDER_METHOD_GLSL);
+      return;
+    }
+    if (buf.colorRenderResult->status == KODI::VIDEO::VideoColorRenderStatus::SUCCESS ||
+        buf.colorRenderResult->status == KODI::VIDEO::VideoColorRenderStatus::SAFE_FALLBACK_USED)
+    {
+      if (m_plTargetTex[index] && m_plTargetValid[index])
+      {
+        RenderLibplaceboTarget(index);
+        ReportRenderMethodChanged(RENDER_METHOD_LIBPLACEBO);
+      }
+      else
+        ReportRenderMethodChanged(RENDER_METHOD_GLSL);
+    }
+    return;
+  }
 
   if (ShouldRenderWithLibplacebo(buf))
   {
 
-    if (m_plTargetValid[index] &&
-        m_plTargetTex[index] &&
+    if (m_plTargetValid[index] && m_plTargetTex[index] &&
         m_plTargetGeneration[index] == buf.generation)
     {
       RenderLibplaceboTarget(index);
@@ -1572,6 +1650,13 @@ void CLinuxRendererGL::RenderSinglePass(int index, int field)
 
   RenderSinglePassLegacy(index, field);
   ReportRenderMethodChanged(RENDER_METHOD_GLSL);
+}
+
+bool CLinuxRendererGL::ShouldExecuteQualifiedColorRequest(const CPictureBuffer& buf) const
+{
+  return buf.colorRequest &&
+         buf.colorRequest->scanMode == KODI::VIDEO::SourceScanMode::PROGRESSIVE &&
+         m_currentField == FIELD_FULL;
 }
 
 void CLinuxRendererGL::RenderSinglePassLegacy(int index, int field)
@@ -3446,6 +3531,8 @@ void CLinuxRendererGL::DeleteCLUT()
 void CLinuxRendererGL::CheckVideoParameters(int index)
 {
   const CPictureBuffer& buf = m_buffers[index];
+  if (buf.colorRequest && buf.colorRequest->scanMode == KODI::VIDEO::SourceScanMode::PROGRESSIVE)
+    return;
   const ETONEMAPMETHOD& toneMapMethod = m_videoSettings.m_ToneMapMethod;
 
   if (buf.m_srcPrimaries != m_srcPrimaries)
@@ -3504,7 +3591,6 @@ bool CLinuxRendererGL::ShouldRenderWithLibplacebo(const CPictureBuffer& buf) con
 
   const auto renderMode = GetLibplaceboRenderMode();
 
-
   bool result = false;
 
   switch (renderMode)
@@ -3519,18 +3605,15 @@ bool CLinuxRendererGL::ShouldRenderWithLibplacebo(const CPictureBuffer& buf) con
 
     case LibplaceboRenderMode::Auto:
     default:
-      result = buf.hasDoviMetadata ||
-               (buf.m_srcColTransfer == AVCOL_TRC_SMPTE2084 &&
-                buf.m_srcPrimaries == AVCOL_PRI_BT2020);
+      result = buf.hasDoviMetadata || (buf.m_srcColTransfer == AVCOL_TRC_SMPTE2084 &&
+                                       buf.m_srcPrimaries == AVCOL_PRI_BT2020);
       break;
   }
-
 
   return result;
 }
 
-
-void CLinuxRendererGL::BuildLibplaceboSourceFrame(CPictureBuffer& buf,
+bool CLinuxRendererGL::BuildLibplaceboSourceFrame(CPictureBuffer& buf,
                                                   CYuvPlane (&planes)[YuvImage::MAX_PLANES],
                                                   pl_tex (&wrapped)[3],
                                                   pl_frame& image) const
@@ -3569,32 +3652,151 @@ void CLinuxRendererGL::BuildLibplaceboSourceFrame(CPictureBuffer& buf,
     image.planes[2].component_mapping[0] = PL_CHANNEL_CR;
   }
 
-  image.repr.sys = KODI::VIDEO::LIBPLACEBO::AvToPlColorSystem(buf.m_srcColSpace);
-  image.repr.levels = buf.m_srcFullRange ? PL_COLOR_LEVELS_FULL : PL_COLOR_LEVELS_LIMITED;
+  const auto* request = buf.colorRequest ? &*buf.colorRequest : nullptr;
+  const auto matrix = request ? request->source.encoding.matrix : buf.m_srcColSpace;
+  const auto primaries = request ? request->source.encoding.primaries : buf.m_srcPrimaries;
+  const auto transfer = request ? request->source.encoding.transfer : buf.m_srcColTransfer;
+  image.repr.sys = KODI::VIDEO::LIBPLACEBO::AvToPlColorSystem(matrix);
+  image.repr.levels = request
+                          ? (request->source.encoding.range == KODI::VIDEO::VideoColorRange::FULL
+                                 ? PL_COLOR_LEVELS_FULL
+                                 : PL_COLOR_LEVELS_LIMITED)
+                          : (buf.m_srcFullRange ? PL_COLOR_LEVELS_FULL : PL_COLOR_LEVELS_LIMITED);
   image.repr.alpha = PL_ALPHA_NONE;
-  image.repr.bits.sample_depth = (buf.m_srcBits > 8) ? 16 : 8;
-  image.repr.bits.color_depth = buf.m_srcBits;
-  image.repr.bits.bit_shift = GetLibplaceboBitShift(buf);
+  image.repr.bits.sample_depth =
+      request ? request->source.layout.packing.storageDepth : (buf.m_srcBits > 8 ? 16 : 8);
+  image.repr.bits.color_depth =
+      request ? request->source.layout.packing.sampleDepth : buf.m_srcBits;
+  image.repr.bits.bit_shift =
+      request ? request->source.layout.packing.bitShift : GetLibplaceboBitShift(buf);
 
-  image.color.primaries = KODI::VIDEO::LIBPLACEBO::AvToPlPrimaries(buf.m_srcPrimaries);
-  image.color.transfer = KODI::VIDEO::LIBPLACEBO::AvToPlTransfer(buf.m_srcColTransfer);
+  image.color.primaries = KODI::VIDEO::LIBPLACEBO::AvToPlPrimaries(primaries);
+  image.color.transfer = KODI::VIDEO::LIBPLACEBO::AvToPlTransfer(transfer);
 
-  if (buf.m_srcColSpace == AVCOL_SPC_UNSPECIFIED)
+  if (matrix == AVCOL_SPC_UNSPECIFIED)
     image.repr.sys = PL_COLOR_SYSTEM_BT_709;
 
-  if (buf.m_srcPrimaries == AVCOL_PRI_UNSPECIFIED)
+  if (primaries == AVCOL_PRI_UNSPECIFIED)
     image.color.primaries = PL_COLOR_PRIM_BT_709;
 
-  if (buf.m_srcColTransfer == AVCOL_TRC_UNSPECIFIED)
+  if (transfer == AVCOL_TRC_UNSPECIFIED)
     image.color.transfer = PL_COLOR_TRC_BT_1886;
 
-  image.color.hdr.max_pq_y = buf.doviMaxPqY;
+  if (request)
+  {
+    const auto rational = [](const KODI::VIDEO::VideoColorRational& value)
+    { return static_cast<float>(value.numerator) / value.denominator; };
+    if (request->source.staticMetadata.masteringDisplay)
+    {
+      const auto& mastering = *request->source.staticMetadata.masteringDisplay;
+      if (mastering.primaries)
+      {
+        const auto point = [&](const KODI::VIDEO::VideoChromaticity& value)
+        { return pl_cie_xy{rational(value.x), rational(value.y)}; };
+        image.color.hdr.prim = {point(mastering.primaries->red), point(mastering.primaries->green),
+                                point(mastering.primaries->blue),
+                                point(mastering.primaries->whitePoint)};
+      }
+      if (mastering.luminance)
+      {
+        image.color.hdr.min_luma = rational(mastering.luminance->minimum);
+        image.color.hdr.max_luma = rational(mastering.luminance->maximum);
+      }
+    }
+    if (request->source.staticMetadata.contentLight)
+    {
+      image.color.hdr.max_cll = request->source.staticMetadata.contentLight->maxCll;
+      image.color.hdr.max_fall = request->source.staticMetadata.contentLight->maxFall;
+    }
+
+    const bool reshapeRequested =
+        request->processing.dolbyVisionReshape == KODI::VIDEO::DolbyVisionReshapeMode::REQUIRED ||
+        request->processing.dolbyVisionReshape ==
+            KODI::VIDEO::DolbyVisionReshapeMode::OPTIONAL_APPLY;
+    if (reshapeRequested)
+    {
+      const auto& reshape = request->source.dolbyVisionReshape;
+      if (!reshape.IsComplete())
+        return false;
+      buf.plDoviMetadata = {};
+      std::copy(reshape.nonlinearOffsets.begin(), reshape.nonlinearOffsets.end(),
+                buf.plDoviMetadata.nonlinear_offset);
+      std::copy(reshape.nonlinearMatrix.begin(), reshape.nonlinearMatrix.end(),
+                &buf.plDoviMetadata.nonlinear.m[0][0]);
+      std::copy(reshape.linearMatrix.begin(), reshape.linearMatrix.end(),
+                &buf.plDoviMetadata.linear.m[0][0]);
+      for (size_t component = 0; component < reshape.components.size(); ++component)
+      {
+        const auto& source = reshape.components[component];
+        auto& destination = buf.plDoviMetadata.comp[component];
+        destination.num_pivots = source.pivots.size();
+        std::copy(source.pivots.begin(), source.pivots.end(), destination.pivots);
+        for (size_t piece = 0; piece < source.pieces.size(); ++piece)
+        {
+          const auto& mapping = source.pieces[piece];
+          destination.method[piece] =
+              mapping.method == KODI::VIDEO::DolbyVisionMappingMethod::MMR ? 1 : 0;
+          std::copy(mapping.polynomial.coefficients.begin(), mapping.polynomial.coefficients.end(),
+                    destination.poly_coeffs[piece]);
+          destination.mmr_order[piece] = mapping.mmr.order;
+          destination.mmr_constant[piece] = mapping.mmr.constant;
+          for (size_t order = 0; order < mapping.mmr.coefficients.size(); ++order)
+            std::copy(mapping.mmr.coefficients[order].begin(),
+                      mapping.mmr.coefficients[order].end(), destination.mmr_coeffs[piece][order]);
+        }
+      }
+      image.repr.sys = PL_COLOR_SYSTEM_DOLBYVISION;
+      image.repr.dovi = &buf.plDoviMetadata;
+    }
+
+#ifdef PL_HAVE_LAV_HDR
+    if (request->processing.dynamicMetadata == KODI::VIDEO::DynamicMetadataMode::PROCESS &&
+        request->source.classification == KODI::VIDEO::VideoSourceClassification::HDR10_PLUS)
+    {
+      const auto& metadata = request->source.dynamicMetadata.hdr10Plus;
+      if (!metadata.HasUsableDynamicMetadata())
+        return false;
+      AVDynamicHDRPlus parsed{};
+      if (av_dynamic_hdr_plus_from_t35(&parsed, metadata.payload.data(), metadata.payload.size()) <
+          0)
+        return false;
+      const pl_av_hdr_metadata mapped{nullptr, nullptr, &parsed};
+      pl_map_hdr_metadata(&image.color.hdr, &mapped);
+    }
+#endif
+    pl_chroma_location chromaLocation = PL_CHROMA_UNKNOWN;
+    switch (request->source.encoding.chromaLocation)
+    {
+      case AVCHROMA_LOC_LEFT:
+        chromaLocation = PL_CHROMA_LEFT;
+        break;
+      case AVCHROMA_LOC_CENTER:
+        chromaLocation = PL_CHROMA_CENTER;
+        break;
+      case AVCHROMA_LOC_TOPLEFT:
+        chromaLocation = PL_CHROMA_TOP_LEFT;
+        break;
+      case AVCHROMA_LOC_TOP:
+        chromaLocation = PL_CHROMA_TOP_CENTER;
+        break;
+      case AVCHROMA_LOC_BOTTOMLEFT:
+        chromaLocation = PL_CHROMA_BOTTOM_LEFT;
+        break;
+      case AVCHROMA_LOC_BOTTOM:
+        chromaLocation = PL_CHROMA_BOTTOM_CENTER;
+        break;
+      default:
+        break;
+    }
+    pl_frame_set_chroma_location(&image, chromaLocation);
+  }
+  else
+    image.color.hdr.max_pq_y = buf.doviMaxPqY;
 
 #ifdef PL_HAVE_LAV_DOLBY_VISION
-  if (buf.hasDoviMetadata)
+  if (!request && buf.hasDoviMetadata)
   {
-    const auto* dovi =
-        reinterpret_cast<const AVDOVIMetadata*>(buf.doviMetadataBlob.data());
+    const auto* dovi = reinterpret_cast<const AVDOVIMetadata*>(buf.doviMetadataBlob.data());
 
     const auto* header = av_dovi_get_header(dovi);
 
@@ -3606,12 +3808,30 @@ void CLinuxRendererGL::BuildLibplaceboSourceFrame(CPictureBuffer& buf,
   }
 #endif
 
-  image.crop = {0.0f, 0.0f,
-                static_cast<float>(planes[0].texwidth),
-                static_cast<float>(planes[0].texheight)};
+  if (request)
+  {
+    KODI::VIDEO::VideoColorBackendLayout backend{
+        request->source.layout.kind,
+        planes[0].texwidth,
+        planes[0].texheight,
+        static_cast<uint8_t>(image.num_planes),
+        static_cast<uint8_t>(buf.m_srcTextureBits),
+        static_cast<uint8_t>(buf.m_srcTextureBits > 8 ? 16 : 8),
+        static_cast<uint8_t>(GetLibplaceboBitShift(buf))};
+    KODI::VIDEO::VideoColorCropRectangle crop;
+    if (!KODI::VIDEO::ResolveVideoColorCrop(*request, backend, crop))
+      return false;
+    image.crop = {static_cast<float>(crop.x0), static_cast<float>(crop.y0),
+                  static_cast<float>(crop.x1), static_cast<float>(crop.y1)};
+  }
+  else
+    image.crop = {0.0f, 0.0f, static_cast<float>(planes[0].texwidth),
+                  static_cast<float>(planes[0].texheight)};
+  return true;
 }
 
-void CLinuxRendererGL::BuildLibplaceboTargetFrame(CYuvPlane (&planes)[YuvImage::MAX_PLANES],
+bool CLinuxRendererGL::BuildLibplaceboTargetFrame(const CPictureBuffer& buf,
+                                                  CYuvPlane (&planes)[YuvImage::MAX_PLANES],
                                                   pl_tex targetWrapped,
                                                   pl_frame& target) const
 {
@@ -3630,30 +3850,81 @@ void CLinuxRendererGL::BuildLibplaceboTargetFrame(CYuvPlane (&planes)[YuvImage::
   target.repr.bits.sample_depth = 16;
   target.repr.bits.color_depth = 16;
 
-  target.color.primaries =
-      m_passthroughHDR ? PL_COLOR_PRIM_BT_2020 : PL_COLOR_PRIM_BT_709;
-  target.color.transfer =
-      m_passthroughHDR ? PL_COLOR_TRC_PQ : PL_COLOR_TRC_BT_1886;
+  if (buf.colorRequest)
+  {
+    switch (buf.colorRequest->desiredOutput.encoding)
+    {
+      case KODI::VIDEO::OutputEncoding::PQ_BT2020:
+        target.color.primaries = PL_COLOR_PRIM_BT_2020;
+        target.color.transfer = PL_COLOR_TRC_PQ;
+        break;
+      case KODI::VIDEO::OutputEncoding::SDR_BT709:
+        target.color.primaries = PL_COLOR_PRIM_BT_709;
+        target.color.transfer = PL_COLOR_TRC_BT_1886;
+        break;
+      default:
+        return false;
+    }
+    if (buf.colorRequest->desiredOutput.targetPeakLuminanceNits)
+      target.color.hdr.max_luma = *buf.colorRequest->desiredOutput.targetPeakLuminanceNits;
+    const auto& metadata = buf.colorRequest->desiredOutput.staticMetadata;
+    const auto rational = [](const KODI::VIDEO::VideoColorRational& value)
+    { return static_cast<float>(value.numerator) / value.denominator; };
+    if (metadata.masteringDisplay)
+    {
+      if (metadata.masteringDisplay->primaries)
+      {
+        const auto point = [&](const KODI::VIDEO::VideoChromaticity& value)
+        { return pl_cie_xy{rational(value.x), rational(value.y)}; };
+        target.color.hdr.prim = {point(metadata.masteringDisplay->primaries->red),
+                                 point(metadata.masteringDisplay->primaries->green),
+                                 point(metadata.masteringDisplay->primaries->blue),
+                                 point(metadata.masteringDisplay->primaries->whitePoint)};
+      }
+      if (metadata.masteringDisplay->luminance)
+      {
+        target.color.hdr.min_luma = rational(metadata.masteringDisplay->luminance->minimum);
+        if (!buf.colorRequest->desiredOutput.targetPeakLuminanceNits)
+          target.color.hdr.max_luma = rational(metadata.masteringDisplay->luminance->maximum);
+      }
+    }
+    if (metadata.contentLight)
+    {
+      target.color.hdr.max_cll = metadata.contentLight->maxCll;
+      target.color.hdr.max_fall = metadata.contentLight->maxFall;
+    }
+  }
+  else
+  {
+    target.color.primaries = m_passthroughHDR ? PL_COLOR_PRIM_BT_2020 : PL_COLOR_PRIM_BT_709;
+    target.color.transfer = m_passthroughHDR ? PL_COLOR_TRC_PQ : PL_COLOR_TRC_BT_1886;
+  }
 
   target.crop = {0.0f, 0.0f,
-                 static_cast<float>(planes[0].texwidth),
-                 static_cast<float>(planes[0].texheight)};
+                 static_cast<float>(buf.colorRequest ? buf.colorRequest->source.layout.visibleWidth
+                                                     : planes[0].texwidth),
+                 static_cast<float>(buf.colorRequest ? buf.colorRequest->source.layout.visibleHeight
+                                                     : planes[0].texheight)};
+  return true;
 }
 
 bool CLinuxRendererGL::RenderWithLibplacebo(int index,
                                             CPictureBuffer& buf,
                                             CYuvPlane (&planes)[YuvImage::MAX_PLANES])
 {
+  m_lastColorRenderFailure = KODI::VIDEO::VideoColorRenderStatus::SOURCE_IMPORT_FAILURE;
 
-
-  auto* winSystem = dynamic_cast<KODI::WINDOWING::WAYLAND::CWinSystemWaylandEGLContextGL*>(
-      CServiceBroker::GetWinSystem());
-
-  if (!winSystem)
-    return false;
-
-  pl_gpu gpu = winSystem->GetPlaceboGpu();
-  pl_renderer renderer = winSystem->GetPlaceboRenderer();
+  pl_gpu gpu = m_plQualifiedGpu;
+  pl_renderer renderer = m_plQualifiedRenderer;
+  if (!buf.colorRequest)
+  {
+    auto* winSystem = dynamic_cast<KODI::WINDOWING::WAYLAND::CWinSystemWaylandEGLContextGL*>(
+        CServiceBroker::GetWinSystem());
+    if (!winSystem)
+      return false;
+    gpu = winSystem->GetPlaceboGpu();
+    renderer = winSystem->GetPlaceboRenderer();
+  }
 
   if (!gpu)
   {
@@ -3739,10 +4010,18 @@ bool CLinuxRendererGL::RenderWithLibplacebo(int index,
   if (haveSourcePlanes)
   {
     pl_frame image = {};
-    BuildLibplaceboSourceFrame(buf, planes, wrapped, image);
+    if (!BuildLibplaceboSourceFrame(buf, planes, wrapped, image))
+    {
+      m_lastColorRenderFailure = KODI::VIDEO::VideoColorRenderStatus::METADATA_MAPPING_FAILURE;
+      for (pl_tex& tex : wrapped)
+        if (tex)
+          pl_tex_destroy(gpu, &tex);
+      return false;
+    }
 
-    image.crop = {0.0f, 0.0f, static_cast<float>(planes[0].texwidth),
-                  static_cast<float>(planes[0].texheight)};
+    if (!buf.colorRequest)
+      image.crop = {0.0f, 0.0f, static_cast<float>(planes[0].texwidth),
+                    static_cast<float>(planes[0].texheight)};
 
     GLint oldFbo = 0;
     GLint oldTexture = 0;
@@ -3780,6 +4059,8 @@ bool CLinuxRendererGL::RenderWithLibplacebo(int index,
 
     if (!targetTex)
       glGenTextures(1, &targetTex);
+    if (!targetTex)
+      m_lastColorRenderFailure = KODI::VIDEO::VideoColorRenderStatus::TARGET_RESOURCE_FAILURE;
 
     while (glGetError() != GL_NO_ERROR)
     {
@@ -3787,15 +4068,18 @@ bool CLinuxRendererGL::RenderWithLibplacebo(int index,
 
     glBindTexture(GL_TEXTURE_2D, targetTex);
 
-    if (m_plTargetWidth[index] != static_cast<int>(planes[0].texwidth) ||
-        m_plTargetHeight[index] != static_cast<int>(planes[0].texheight))
+    const int targetWidth =
+        buf.colorRequest ? buf.colorRequest->source.layout.visibleWidth : planes[0].texwidth;
+    const int targetHeight =
+        buf.colorRequest ? buf.colorRequest->source.layout.visibleHeight : planes[0].texheight;
+    if (m_plTargetWidth[index] != targetWidth || m_plTargetHeight[index] != targetHeight)
     {
 
-      glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, planes[0].texwidth, planes[0].texheight, 0,
-                   GL_RGBA, GL_HALF_FLOAT, nullptr);
+      glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, targetWidth, targetHeight, 0, GL_RGBA,
+                   GL_HALF_FLOAT, nullptr);
 
-      m_plTargetWidth[index] = static_cast<int>(planes[0].texwidth);
-      m_plTargetHeight[index] = static_cast<int>(planes[0].texheight);
+      m_plTargetWidth[index] = targetWidth;
+      m_plTargetHeight[index] = targetHeight;
     }
 
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
@@ -3818,8 +4102,8 @@ bool CLinuxRendererGL::RenderWithLibplacebo(int index,
       pl_opengl_wrap_params targetParams = {};
       targetParams.texture = targetTex;
       targetParams.framebuffer = targetFbo;
-      targetParams.width = planes[0].texwidth;
-      targetParams.height = planes[0].texheight;
+      targetParams.width = targetWidth;
+      targetParams.height = targetHeight;
       targetParams.depth = 0;
       targetParams.target = GL_TEXTURE_2D;
       targetParams.iformat = GL_RGBA16F;
@@ -3829,7 +4113,12 @@ bool CLinuxRendererGL::RenderWithLibplacebo(int index,
       if (targetWrapped)
       {
         pl_frame target = {};
-        BuildLibplaceboTargetFrame(planes, targetWrapped, target);
+        if (!BuildLibplaceboTargetFrame(buf, planes, targetWrapped, target))
+        {
+          m_lastColorRenderFailure = KODI::VIDEO::VideoColorRenderStatus::METADATA_MAPPING_FAILURE;
+          pl_tex_destroy(gpu, &targetWrapped);
+          goto restore;
+        }
 
         GLint beforeProgram = 0;
         GLint beforeVao = 0;
@@ -3849,12 +4138,34 @@ bool CLinuxRendererGL::RenderWithLibplacebo(int index,
 
         pl_render_params params = pl_render_default_params;
         params.skip_target_clearing = true;
+        pl_color_map_params colorMap = pl_color_map_default_params;
+        if (buf.colorRequest &&
+            buf.colorRequest->processing.toneMap != KODI::VIDEO::ToneMapMode::NONE)
+        {
+          switch (buf.colorRequest->processing.toneMapMethod)
+          {
+            case KODI::VIDEO::VideoToneMapMethod::REINHARD:
+              colorMap.tone_mapping_function = &pl_tone_map_reinhard;
+              colorMap.tone_constants.reinhard_contrast =
+                  buf.colorRequest->processing.toneMapParameter;
+              break;
+            case KODI::VIDEO::VideoToneMapMethod::HABLE:
+              colorMap.tone_mapping_function = &pl_tone_map_hable;
+              break;
+            default:
+              pl_tex_destroy(gpu, &targetWrapped);
+              goto restore;
+          }
+          params.color_map_params = &colorMap;
+        }
 
         const bool renderOk = pl_render_image(renderer, &image, &target, &params);
 
-
         if (!renderOk)
+        {
+          m_lastColorRenderFailure = KODI::VIDEO::VideoColorRenderStatus::RENDER_FAILURE;
           CLog::Log(LOGERROR, "LIBPLACEBO: pl_render_image failed");
+        }
 
         rendered = renderOk;
 
@@ -3894,14 +4205,17 @@ bool CLinuxRendererGL::RenderWithLibplacebo(int index,
       }
       else
       {
+        m_lastColorRenderFailure = KODI::VIDEO::VideoColorRenderStatus::TARGET_RESOURCE_FAILURE;
         CLog::Log(LOGERROR, "LIBPLACEBO: target wrap FAILED");
       }
     }
     else
     {
+      m_lastColorRenderFailure = KODI::VIDEO::VideoColorRenderStatus::TARGET_RESOURCE_FAILURE;
       CLog::Log(LOGERROR, "LIBPLACEBO: target FBO incomplete status={:#x}", fboStatus);
     }
 
+  restore:
     glBindFramebuffer(GL_FRAMEBUFFER, oldFbo);
     glBindVertexArray(oldVao);
     glBindBuffer(GL_ARRAY_BUFFER, oldArrayBuffer);
@@ -3923,6 +4237,104 @@ bool CLinuxRendererGL::RenderWithLibplacebo(int index,
       pl_tex_destroy(gpu, &tex);
   }
   return rendered;
+}
+
+KODI::VIDEO::VideoColorRenderResult CLinuxRendererGL::ExecuteColorRenderRequest(
+    int index, CPictureBuffer& buf, CYuvPlane (&planes)[YuvImage::MAX_PLANES])
+{
+  const auto request = *buf.colorRequest;
+  const auto result = [&](KODI::VIDEO::VideoColorRenderStatus status)
+  {
+    if (request.processing.dolbyVisionReshape == KODI::VIDEO::DolbyVisionReshapeMode::REQUIRED &&
+        status != KODI::VIDEO::VideoColorRenderStatus::SUCCESS)
+      status = KODI::VIDEO::VideoColorRenderStatus::UNSUPPORTED_MANDATORY_PROCESSING;
+    return KODI::VIDEO::MakeVideoColorRenderResult(request, status);
+  };
+
+  if (request.processing.path == KODI::VIDEO::ProcessingPath::NATIVE_PLATFORM ||
+      request.desiredOutput.encoding == KODI::VIDEO::OutputEncoding::NATIVE_DOLBY_VISION ||
+      request.desiredOutput.encoding == KODI::VIDEO::OutputEncoding::HLG_BT2020 ||
+      request.processing.dynamicMetadata == KODI::VIDEO::DynamicMetadataMode::NATIVE_OUTPUT ||
+      request.processing.toneMapMethod == KODI::VIDEO::VideoToneMapMethod::ACES ||
+      (request.processing.toneMapMethod == KODI::VIDEO::VideoToneMapMethod::HABLE &&
+       request.processing.toneMapParameter != 1.0) ||
+      (request.processing.toneMapMethod == KODI::VIDEO::VideoToneMapMethod::REINHARD &&
+       request.processing.toneMapParameter >= 1.0))
+    return result(KODI::VIDEO::VideoColorRenderStatus::METADATA_MAPPING_FAILURE);
+
+  const int sourcePlanes = GetLibplaceboSourcePlanes();
+  KODI::VIDEO::VideoColorBackendLayout backend{
+      request.source.layout.kind,
+      planes[0].texwidth,
+      planes[0].texheight,
+      static_cast<uint8_t>(sourcePlanes),
+      static_cast<uint8_t>(buf.m_srcTextureBits),
+      static_cast<uint8_t>(buf.m_srcTextureBits > 8 ? 16 : 8),
+      static_cast<uint8_t>(GetLibplaceboBitShift(buf))};
+  KODI::VIDEO::VideoColorCropRectangle crop;
+  if (!KODI::VIDEO::ResolveVideoColorCrop(request, backend, crop))
+    return result(KODI::VIDEO::VideoColorRenderStatus::SOURCE_IMPORT_FAILURE);
+
+  const KODI::VIDEO::VideoColorTargetCacheKey key{request.handle,
+                                                  request.identity,
+                                                  request.source.layout,
+                                                  request.visibleCrop,
+                                                  request.processing,
+                                                  request.desiredOutput,
+                                                  request.rendererGeneration,
+                                                  request.displayGeneration,
+                                                  request.settingsGeneration,
+                                                  m_plExecutionContextGeneration,
+                                                  request.source.layout.visibleWidth,
+                                                  request.source.layout.visibleHeight,
+                                                  GL_RGBA16F};
+  if (m_plTargetValid[index] && m_plTargetCacheKey[index] &&
+      KODI::VIDEO::HasSameVideoColorTargetCacheKey(*m_plTargetCacheKey[index], key))
+    return result(buf.colorRenderResult &&
+                          buf.colorRenderResult->status ==
+                              KODI::VIDEO::VideoColorRenderStatus::SAFE_FALLBACK_USED
+                      ? KODI::VIDEO::VideoColorRenderStatus::SAFE_FALLBACK_USED
+                      : KODI::VIDEO::VideoColorRenderStatus::SUCCESS);
+
+  m_plTargetValid[index] = false;
+  m_plTargetCacheKey[index].reset();
+  if (RenderWithLibplacebo(index, buf, planes))
+  {
+    m_plTargetValid[index] = true;
+    m_plTargetGeneration[index] = request.handle.generation;
+    m_plTargetCacheKey[index] = key;
+    m_sourceTextureReadThisRender[index] = true;
+    return result(KODI::VIDEO::VideoColorRenderStatus::SUCCESS);
+  }
+
+  const auto failure = m_lastColorRenderFailure;
+  if (!KODI::VIDEO::IsVideoColorFallbackAllowed(request, failure) ||
+      request.processing.fallback.mode == KODI::VIDEO::VideoColorFallbackMode::LEGACY_DIRECT)
+    return result(failure);
+
+  auto fallbackRequest = request;
+  if (request.processing.fallback.mode == KODI::VIDEO::VideoColorFallbackMode::COMPATIBLE_DV_BASE)
+  {
+    fallbackRequest.processing.dolbyVisionReshape =
+        KODI::VIDEO::DolbyVisionReshapeMode::OPTIONAL_SKIP;
+    fallbackRequest.processing.dynamicMetadata = KODI::VIDEO::DynamicMetadataMode::NONE;
+  }
+  else if (request.processing.fallback.mode == KODI::VIDEO::VideoColorFallbackMode::STATIC_HDR10)
+    fallbackRequest.processing.dynamicMetadata = KODI::VIDEO::DynamicMetadataMode::NONE;
+  else
+    return result(failure);
+
+  buf.colorRequest = fallbackRequest;
+  const bool fallbackSucceeded = RenderWithLibplacebo(index, buf, planes);
+  buf.colorRequest = request;
+  if (!fallbackSucceeded)
+    return result(m_lastColorRenderFailure);
+
+  m_plTargetValid[index] = true;
+  m_plTargetGeneration[index] = request.handle.generation;
+  m_plTargetCacheKey[index] = key;
+  m_sourceTextureReadThisRender[index] = true;
+  return result(KODI::VIDEO::VideoColorRenderStatus::SAFE_FALLBACK_USED);
 }
 #endif
 

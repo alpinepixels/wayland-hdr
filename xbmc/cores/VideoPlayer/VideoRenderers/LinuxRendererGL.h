@@ -8,22 +8,25 @@
 
 #pragma once
 
-#include <vector>
-
-#include "system_gl.h"
-
-#include "FrameBufferObject.h"
-#include "cores/VideoSettings.h"
-#include "RenderInfo.h"
 #include "BaseRenderer.h"
 #include "ColorManager.h"
+#include "FrameBufferObject.h"
+#include "RenderInfo.h"
+#include "cores/VideoPlayer/DVDCodecs/Video/VideoFrameIdentity.h"
+#include "cores/VideoPlayer/VideoColorRenderExecution.h"
+#include "cores/VideoSettings.h"
 #include "utils/Geometry.h"
+
+#include <vector>
+
 #include <libavutil/dovi_meta.h>
 #include <libplacebo/colorspace.h>
 #include <libplacebo/renderer.h>
-#include "cores/VideoPlayer/DVDCodecs/Video/VideoFrameIdentity.h"
 
-extern "C" {
+#include "system_gl.h"
+
+extern "C"
+{
 #include <libavutil/mastering_display_metadata.h>
 #include <libavutil/pixdesc.h>
 }
@@ -76,16 +79,16 @@ public:
   void AddVideoPicture(const VideoPicture& picture, int index, uint64_t generation) override;
   void AddVideoPicture(const VideoPicture& picture,
                        const RenderFrameHandle& handle) override;
-  RendererSubmissionResult SubmitVideoPicture(
-      const VideoPicture& picture,
-      const RenderFrameHandle& handle) override;
+  RendererSubmissionResult SubmitVideoPicture(const VideoPicture& picture,
+                                              const RenderFrameHandle& handle) override;
   RendererSubmissionResult SubmitVideoPicture(
       const VideoPicture& picture,
       const RenderFrameHandle& handle,
       const KODI::VIDEO::VideoColorRenderRequest& colorRequest) override;
-  bool IsColorRenderRequestCurrent(
-      const RenderFrameHandle& handle,
-      const VideoPictureIdentity& identity) const;
+  bool IsColorRenderRequestCurrent(const RenderFrameHandle& handle,
+                                   const VideoPictureIdentity& identity) const;
+  std::optional<KODI::VIDEO::VideoColorRenderResult> GetColorRenderResult(
+      const RenderFrameHandle& handle, const VideoPictureIdentity& identity) const;
   void UnInit() override;
   RendererFlushResult FlushWithDisposition(bool saveBuffers) override;
   void SetBufferSize(int numBuffers) override { m_NumYUVBuffers = numBuffers; }
@@ -93,8 +96,7 @@ public:
   bool ReleaseBuffer(int idx, uint64_t generation) override;
   bool ReleaseBuffer(const RenderFrameHandle& handle) override;
   RendererReleaseStatus TryReleaseBuffer(const RenderFrameHandle& handle) override;
-  bool IsPictureIdentityCurrent(int idx,
-                                const VideoPictureIdentity& identity) const override;
+  bool IsPictureIdentityCurrent(int idx, const VideoPictureIdentity& identity) const override;
   bool IsPictureIdentityCurrent(
       const RenderFrameHandle& handle,
       const VideoPictureIdentity& identity) const override;
@@ -253,6 +255,7 @@ protected:
     std::vector<uint8_t> doviRpuData;
     std::vector<uint8_t> doviMetadataBlob;
     std::optional<KODI::VIDEO::VideoColorRenderRequest> colorRequest;
+    std::optional<KODI::VIDEO::VideoColorRenderResult> colorRenderResult;
     pl_dovi_metadata plDoviMetadata{};
   };
 
@@ -272,16 +275,20 @@ protected:
   virtual int GetLibplaceboBitShift(const CPictureBuffer& buf) const { return 0; }
   void DeleteLibplaceboTarget(int index);
   bool ShouldRenderWithLibplacebo(const CPictureBuffer& buf) const;
-  void BuildLibplaceboSourceFrame(CPictureBuffer& buf,
+  bool ShouldExecuteQualifiedColorRequest(const CPictureBuffer& buf) const;
+  bool BuildLibplaceboSourceFrame(CPictureBuffer& buf,
                                   CYuvPlane (&planes)[YuvImage::MAX_PLANES],
                                   pl_tex (&wrapped)[3],
                                   pl_frame& image) const;
-  void BuildLibplaceboTargetFrame(CYuvPlane (&planes)[YuvImage::MAX_PLANES],
+  bool BuildLibplaceboTargetFrame(const CPictureBuffer& buf,
+                                  CYuvPlane (&planes)[YuvImage::MAX_PLANES],
                                   pl_tex targetWrapped,
                                   pl_frame& target) const;
   bool RenderWithLibplacebo(int index,
                             CPictureBuffer& buf,
                             CYuvPlane (&planes)[YuvImage::MAX_PLANES]);
+  KODI::VIDEO::VideoColorRenderResult ExecuteColorRenderRequest(
+      int index, CPictureBuffer& buf, CYuvPlane (&planes)[YuvImage::MAX_PLANES]);
   void RenderLibplaceboTarget(int index);
 
   GLuint m_plTargetTex[NUM_BUFFERS] = {};
@@ -289,10 +296,16 @@ protected:
   int m_plTargetWidth[NUM_BUFFERS] = {};
   int m_plTargetHeight[NUM_BUFFERS] = {};
   uint64_t m_plTargetGeneration[NUM_BUFFERS] = {};
+  std::optional<KODI::VIDEO::VideoColorTargetCacheKey> m_plTargetCacheKey[NUM_BUFFERS];
   bool m_plTargetValid[NUM_BUFFERS] = {};
   bool m_sourceTextureReadThisRender[NUM_BUFFERS] = {};
   GLuint m_plTargetSourceTex[NUM_BUFFERS][3] = {};
   int m_plTargetSourcePlanes[NUM_BUFFERS] = {};
+  uint64_t m_plExecutionContextGeneration{1};
+  pl_gpu m_plQualifiedGpu{nullptr};
+  pl_renderer m_plQualifiedRenderer{nullptr};
+  KODI::VIDEO::VideoColorRenderStatus m_lastColorRenderFailure{
+      KODI::VIDEO::VideoColorRenderStatus::RENDER_FAILURE};
 #endif
 
   // YUV decoder textures

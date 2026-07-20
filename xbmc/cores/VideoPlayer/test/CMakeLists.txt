@@ -8,6 +8,7 @@ set(SOURCES TestAudioFrameAdmission.cpp
             TestRenderManagerFlush.cpp
             TestVideoColorReconfiguration.cpp
             TestVideoColorRenderRequest.cpp
+            TestVideoColorRenderExecution.cpp
             TestVideoColorPolicy.cpp
             TestVideoColorPolicySnapshots.cpp
             TestVideoColorState.cpp
