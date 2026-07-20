@@ -232,6 +232,8 @@ protected:
   bool Configure();
   void CreateRenderer();
   void DeleteRenderer();
+  bool ReconcileRendererForReplacement(const RendererFlushResult& result);
+  void SetConfigurationResult(bool configured);
   void ManageCaptures();
   void SetActiveRenderMethod(int method);
 

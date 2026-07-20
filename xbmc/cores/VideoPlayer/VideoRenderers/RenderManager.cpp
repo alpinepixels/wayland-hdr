@@ -120,7 +120,8 @@ bool CRenderManager::Configure(const VideoPicture& picture, float fps, unsigned 
     if (!m_bRenderGUI)
       return true;
 
-    if (m_pRenderer != nullptr && m_picture.IsSameParams(picture) && m_orientation == orientation &&
+    if (m_renderState == STATE_CONFIGURED && m_pRenderer != nullptr &&
+        m_picture.IsSameParams(picture) && m_orientation == orientation &&
         m_NumberBuffers == buffers && !m_pRenderer->ConfigChanged(picture))
     {
       if (m_fps != fps)
@@ -184,6 +185,7 @@ bool CRenderManager::Configure(const VideoPicture& picture, float fps, unsigned 
   {
     CLog::Log(LOGWARNING, "CRenderManager::Configure - timeout waiting for configure");
     std::unique_lock lock(m_statelock);
+    SetConfigurationResult(false);
     return false;
   }
 
@@ -206,6 +208,17 @@ bool CRenderManager::Configure()
 
   if (m_pRenderer)
   {
+    const RenderFlushRequest request{RenderFlushReason::RECONFIGURE};
+    const RendererFlushResult flushResult = m_pRenderer->FlushWithDisposition(request);
+    if (!ReconcileRendererForReplacement(flushResult))
+    {
+      CLog::Log(LOGERROR,
+                "CRenderManager::Configure - renderer replacement deferred: physical release "
+                "is incomplete");
+      SetConfigurationResult(false);
+      return false;
+    }
+
     DeleteRenderer();
   }
 
@@ -213,7 +226,10 @@ bool CRenderManager::Configure()
   {
     CreateRenderer();
     if (!m_pRenderer)
+    {
+      SetConfigurationResult(false);
       return false;
+    }
 
     m_pRenderer->SetRenderMethodChangedCallback(
         [this](int method)
@@ -271,18 +287,29 @@ bool CRenderManager::Configure()
     m_overlays.Reset();
     m_overlays.SetStereoMode(m_picture.stereoMode);
 
-    m_renderState = STATE_CONFIGURED;
+    SetConfigurationResult(true);
 
     CLog::Log(LOGDEBUG, "CRenderManager::Configure - {}", m_QueueSize);
   }
   else
-    m_renderState = STATE_UNCONFIGURED;
+    SetConfigurationResult(false);
 
-  m_pConfigPicture.reset();
-
-  m_stateEvent.Set();
   m_playerPort->VideoParamsChange();
   return result;
+}
+
+bool CRenderManager::ReconcileRendererForReplacement(const RendererFlushResult& result)
+{
+  const RenderFlushRequest request{RenderFlushReason::RECONFIGURE};
+  ApplyRendererFlushResult(request, result);
+  return CountSlots(RenderSlotState::RETIRING) == 0;
+}
+
+void CRenderManager::SetConfigurationResult(bool configured)
+{
+  m_renderState = configured ? STATE_CONFIGURED : STATE_UNCONFIGURED;
+  m_pConfigPicture.reset();
+  m_stateEvent.Set();
 }
 
 bool CRenderManager::IsConfigured() const

@@ -176,7 +176,91 @@ public:
   {
     return manager.m_nextPictureGeneration;
   }
+
+  static bool ReconcileForReplacement(CRenderManager& manager,
+                                      const RendererFlushResult& result)
+  {
+    return manager.ReconcileRendererForReplacement(result);
+  }
+
+  static void SetConfigurationResult(CRenderManager& manager, bool configured)
+  {
+    manager.SetConfigurationResult(configured);
+  }
+
+  static bool IsUnconfigured(const CRenderManager& manager)
+  {
+    return manager.m_renderState == CRenderManager::STATE_UNCONFIGURED;
+  }
 };
+
+TEST(TestRenderManagerReconfigure, RetiresAllLogicalOwnersBeforeReplacement)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 5);
+  const auto queued = CTestRenderManagerFlushAccess::MakeFrame(1, 71);
+  const auto current = CTestRenderManagerFlushAccess::MakeFrame(2, 72);
+  const auto past = CTestRenderManagerFlushAccess::MakeFrame(3, 73);
+  CTestRenderManagerFlushAccess::SetQueued(manager, queued);
+  CTestRenderManagerFlushAccess::SetCurrent(manager, current);
+  CTestRenderManagerFlushAccess::SetPast(manager, past);
+
+  RendererFlushResult complete;
+  complete.slots = {{1, 71, false, false, false, true},
+                    {2, 72, false, false, false, true},
+                    {3, 73, false, false, false, true}};
+
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::ReconcileForReplacement(manager, complete));
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::HasPresentationReferences(manager));
+  EXPECT_EQ(CTestRenderManagerFlushAccess::CountTransient(manager), 0);
+}
+
+TEST(TestRenderManagerReconfigure, NeverRequestsBufferReuse)
+{
+  EXPECT_FALSE(RenderFlushRequest{RenderFlushReason::RECONFIGURE}.AllowsBufferReuse());
+}
+
+TEST(TestRenderManagerReconfigure, IncompletePhysicalReleaseBlocksReplacement)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+  const auto current = CTestRenderManagerFlushAccess::MakeFrame(1, 81);
+  CTestRenderManagerFlushAccess::SetCurrent(manager, current);
+
+  RendererFlushResult incomplete;
+  incomplete.slots.push_back({1, 81, false, false, false, false});
+
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::ReconcileForReplacement(manager, incomplete));
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsRetiring(manager, current.handle));
+}
+
+TEST(TestRenderManagerReconfigure, StaleCompletionCannotFreeNewerLifetime)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+  const auto current = CTestRenderManagerFlushAccess::MakeFrame(1, 91);
+  CTestRenderManagerFlushAccess::SetCurrent(manager, current);
+
+  RendererFlushResult stale;
+  stale.slots.push_back({1, 90, false, false, false, true});
+
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::ReconcileForReplacement(manager, stale));
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsRetiring(manager, current.handle));
+}
+
+TEST(TestRenderManagerReconfigure, FailedReplacementLeavesExplicitUnconfiguredState)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+
+  CTestRenderManagerFlushAccess::SetConfigurationResult(manager, false);
+
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsUnconfigured(manager));
+  EXPECT_FALSE(manager.IsConfigured());
+}
 
 TEST(TestRenderManagerShutdownAdmission, ClosureRejectsReservationWithoutAllocatingGeneration)
 {
