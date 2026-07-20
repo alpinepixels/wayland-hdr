@@ -24,6 +24,7 @@ public:
 
   bool Map(CVideoBufferDRMPRIME* buffer);
   void Unmap();
+  void DeleteTexture();
   void Init(EGLDisplay eglDisplay);
 
   GLuint GetTexture() { return m_texture; }
@@ -65,6 +66,7 @@ public:
   void Init(EGLDisplay eglDisplay);
   bool Map(CVideoBufferDRMPRIME* buffer);
   void Unmap();
+  void DeleteTextures();
 
   GLuint GetTexture(int plane) const { return m_textures[plane]; }
   int GetNumPlanes() const { return m_numPlanes; }

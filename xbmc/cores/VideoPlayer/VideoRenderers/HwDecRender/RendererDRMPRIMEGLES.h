@@ -52,6 +52,7 @@ public:
                                               const RenderFrameHandle& handle) override;
   void UnInit() override;
   bool Flush(bool saveBuffers) override;
+  RendererFlushResult FlushWithDisposition(const RenderFlushRequest& request) override;
   void ReleaseBuffer(int idx) override;
   bool ReleaseBuffer(const RenderFrameHandle& handle) override;
   bool NeedBuffer(int idx) override;
@@ -91,6 +92,7 @@ private:
     VideoPictureIdentity identity;
     uint64_t sourcePacketSequence{0};
     uint64_t generation{0};
+    uint64_t fenceGeneration{0};
     std::unique_ptr<KODI::UTILS::EGL::CEGLFence> fence;
     CDRMPRIMETexture texture;
     CDRMPRIMETextureYUV yuvTexture;

@@ -26,8 +26,8 @@ CVideoLayerBridgeDRMPRIME::CVideoLayerBridgeDRMPRIME(std::shared_ptr<CDRMAtomic>
 
 CVideoLayerBridgeDRMPRIME::~CVideoLayerBridgeDRMPRIME()
 {
-  Release(m_prev_buffer);
-  Release(m_buffer);
+  Release(m_prev_buffer, m_prevBufferHandle);
+  Release(m_buffer, m_bufferHandle);
 }
 
 void CVideoLayerBridgeDRMPRIME::Disable()
@@ -41,32 +41,48 @@ void CVideoLayerBridgeDRMPRIME::Disable()
   m_DRM->AddProperty(plane, "CRTC_ID", 0);
 }
 
-void CVideoLayerBridgeDRMPRIME::Acquire(CVideoBufferDRMPRIME* buffer)
+void CVideoLayerBridgeDRMPRIME::DisableComplete()
+{
+  Release(m_prev_buffer, m_prevBufferHandle);
+  Release(m_buffer, m_bufferHandle);
+}
+
+void CVideoLayerBridgeDRMPRIME::Acquire(CVideoBufferDRMPRIME* buffer,
+                                        const RenderFrameHandle& handle)
 {
   // release the buffer that is no longer presented on screen
-  Release(m_prev_buffer);
+  Release(m_prev_buffer, m_prevBufferHandle);
 
   // release the buffer currently being presented next call
   m_prev_buffer = m_buffer;
+  m_prevBufferHandle = m_bufferHandle;
 
   // reference count the buffer that is going to be presented on screen
   m_buffer = buffer;
+  m_bufferHandle = handle;
   m_buffer->Acquire();
 }
 
-void CVideoLayerBridgeDRMPRIME::Release(CVideoBufferDRMPRIME* buffer)
+void CVideoLayerBridgeDRMPRIME::Release(CVideoBufferDRMPRIME*& buffer,
+                                        RenderFrameHandle& handle)
 {
   if (!buffer)
+  {
+    handle = {};
     return;
+  }
 
   Unmap(buffer);
   buffer->Release();
+  buffer = nullptr;
+  handle = {};
 }
 
-bool CVideoLayerBridgeDRMPRIME::Map(CVideoBufferDRMPRIME* buffer)
+bool CVideoLayerBridgeDRMPRIME::Map(CVideoBufferDRMPRIME* buffer,
+                                    const RenderFrameHandle& handle)
 {
   if (buffer->m_fb_id)
-    return true;
+    return m_bufferHandle == handle || m_prevBufferHandle == handle;
 
   if (!buffer->AcquireDescriptor())
   {
@@ -124,7 +140,7 @@ bool CVideoLayerBridgeDRMPRIME::Map(CVideoBufferDRMPRIME* buffer)
     return false;
   }
 
-  Acquire(buffer);
+  Acquire(buffer, handle);
   return true;
 }
 
@@ -169,13 +185,15 @@ void CVideoLayerBridgeDRMPRIME::Configure(CVideoBufferDRMPRIME* buffer)
     m_DRM->AddProperty(plane, "COLOR_RANGE", colorRange.value());
 }
 
-void CVideoLayerBridgeDRMPRIME::SetVideoPlane(CVideoBufferDRMPRIME* buffer, const CRect& destRect)
+void CVideoLayerBridgeDRMPRIME::SetVideoPlane(CVideoBufferDRMPRIME* buffer,
+                                              const RenderFrameHandle& handle,
+                                              const CRect& destRect)
 {
   auto plane = m_DRM->GetVideoPlane();
   if (!plane)
     return;
 
-  if (!Map(buffer))
+  if (!Map(buffer, handle))
   {
     Unmap(buffer);
     return;
@@ -191,6 +209,12 @@ void CVideoLayerBridgeDRMPRIME::SetVideoPlane(CVideoBufferDRMPRIME* buffer, cons
   m_DRM->AddProperty(plane, "CRTC_Y", static_cast<int32_t>(destRect.y1) & ~1);
   m_DRM->AddProperty(plane, "CRTC_W", (static_cast<uint32_t>(destRect.Width()) + 1) & ~1);
   m_DRM->AddProperty(plane, "CRTC_H", (static_cast<uint32_t>(destRect.Height()) + 1) & ~1);
+}
+
+bool CVideoLayerBridgeDRMPRIME::HasBufferOwnership(const RenderFrameHandle& handle) const
+{
+  return handle.HasGeneration() &&
+         (m_bufferHandle == handle || m_prevBufferHandle == handle);
 }
 
 void CVideoLayerBridgeDRMPRIME::UpdateVideoPlane()

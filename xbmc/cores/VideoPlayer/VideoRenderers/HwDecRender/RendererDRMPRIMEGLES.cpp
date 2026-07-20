@@ -8,6 +8,8 @@
 
 #include "RendererDRMPRIMEGLES.h"
 
+#include "DRMPRIMEFlush.h"
+
 #include "ServiceBroker.h"
 #include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderCapture.h"
@@ -335,11 +337,46 @@ RendererSubmissionResult CRendererDRMPRIMEGLES::SubmitVideoPicture(const VideoPi
 
 bool CRendererDRMPRIMEGLES::Flush(bool saveBuffers)
 {
-  if (!saveBuffers)
-    for (int i = 0; i < NUM_BUFFERS; i++)
-      ReleaseBuffer(i);
+  const RendererFlushResult result = FlushWithDisposition(
+      {saveBuffers ? RenderFlushReason::TIMELINE_INVALIDATION
+                   : RenderFlushReason::RECONFIGURE});
+  return result.buffersPreserved;
+}
 
-  return saveBuffers;
+RendererFlushResult CRendererDRMPRIMEGLES::FlushWithDisposition(
+    const RenderFlushRequest& request)
+{
+  RendererFlushResult result;
+  result.buffersPreserved = DRMPRIME::AllowsFlushReuse(request);
+  bool allComplete = true;
+
+  for (int i = 0; i < NUM_BUFFERS; ++i)
+  {
+    BUFFER& buffer = m_buffers[i];
+    RendererFlushSlotDisposition disposition;
+    disposition.index = i;
+    disposition.generation = buffer.generation;
+
+    const bool hasFence = buffer.fence != nullptr;
+    const bool fenceSignaled = hasFence && buffer.fence->IsSignaled();
+    if (DRMPRIME::GLESReleaseComplete(buffer.generation, buffer.fenceGeneration,
+                                     hasFence, fenceSignaled))
+    {
+      ReleaseBuffer(i);
+      disposition.gpuComplete = true;
+    }
+    else
+    {
+      // Keep the import, descriptor, retained buffer, fence, and generation
+      // intact until this exact generation's EGL fence proves GPU completion.
+      allComplete = false;
+    }
+
+    result.slots.emplace_back(disposition);
+  }
+
+  result.gpuIdle = allComplete;
+  return result;
 }
 
 void CRendererDRMPRIMEGLES::ReleaseBuffer(int index)
@@ -348,9 +385,10 @@ void CRendererDRMPRIMEGLES::ReleaseBuffer(int index)
 
   if (buf.fence)
     buf.fence->DestroyFence();
+  buf.fenceGeneration = 0;
 
-  buf.texture.Unmap();
-  buf.yuvTexture.Unmap();
+  buf.texture.DeleteTexture();
+  buf.yuvTexture.DeleteTextures();
 
   if (buf.videoBuffer)
   {
@@ -388,7 +426,9 @@ bool CRendererDRMPRIMEGLES::ReleaseBuffer(const RenderFrameHandle& handle)
 
 bool CRendererDRMPRIMEGLES::NeedBuffer(int index)
 {
-  return !m_buffers[index].fence->IsSignaled();
+  const BUFFER& buffer = m_buffers[index];
+  return buffer.fenceGeneration != 0 &&
+         (!buffer.fence || !buffer.fence->IsSignaled());
 }
 
 RendererReleaseStatus CRendererDRMPRIMEGLES::TryReleaseBuffer(const RenderFrameHandle& handle)
@@ -410,10 +450,16 @@ RendererReleaseStatus CRendererDRMPRIMEGLES::TryReleaseBuffer(const RenderFrameH
     return RendererReleaseStatus::STALE_HANDLE;
   }
 
-  if (!buf.fence)
+  if (buf.fenceGeneration == 0)
+    return ReleaseBuffer(handle) ? RendererReleaseStatus::RELEASED
+                                 : RendererReleaseStatus::BACKEND_ERROR;
+
+  if (buf.fenceGeneration != handle.generation || !buf.fence)
   {
-    CLog::LogF(LOGERROR, "FRAMEOWNER DRMPRIME GLES terminal-release missing fence handle={}",
-               handle.ToString());
+    CLog::LogF(LOGERROR,
+               "FRAMEOWNER DRMPRIME GLES terminal-release fence mismatch handle={} "
+               "fenceGeneration={}",
+               handle.ToString(), buf.fenceGeneration);
     return RendererReleaseStatus::BACKEND_ERROR;
   }
 
@@ -675,6 +721,7 @@ void CRendererDRMPRIMEGLES::Render(unsigned int flags, int index)
 
     buf.fence->DestroyFence();
     buf.fence->CreateFence();
+    buf.fenceGeneration = buf.generation;
     return;
   }
 
@@ -764,6 +811,7 @@ void CRendererDRMPRIMEGLES::Render(unsigned int flags, int index)
 
   buf.fence->DestroyFence();
   buf.fence->CreateFence();
+  buf.fenceGeneration = buf.generation;
 }
 
 bool CRendererDRMPRIMEGLES::Supports(ERENDERFEATURE feature) const

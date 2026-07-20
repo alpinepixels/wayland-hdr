@@ -9,6 +9,7 @@
 #pragma once
 
 #include "cores/VideoPlayer/Interface/StreamInfo.h"
+#include "cores/VideoPlayer/VideoRenderers/RenderFrameHandle.h"
 #include "windowing/gbm/VideoLayerBridge.h"
 
 #include <memory>
@@ -34,20 +35,26 @@ public:
   CVideoLayerBridgeDRMPRIME(std::shared_ptr<KODI::WINDOWING::GBM::CDRMAtomic> drm);
   ~CVideoLayerBridgeDRMPRIME() override;
   void Disable() override;
+  void DisableComplete() override;
 
   virtual void Configure(CVideoBufferDRMPRIME* buffer);
-  virtual void SetVideoPlane(CVideoBufferDRMPRIME* buffer, const CRect& destRect);
+  virtual void SetVideoPlane(CVideoBufferDRMPRIME* buffer,
+                             const RenderFrameHandle& handle,
+                             const CRect& destRect);
   virtual void UpdateVideoPlane();
+  bool HasBufferOwnership(const RenderFrameHandle& handle) const;
 
 protected:
   std::shared_ptr<KODI::WINDOWING::GBM::CDRMAtomic> m_DRM;
 
 private:
-  void Acquire(CVideoBufferDRMPRIME* buffer);
-  void Release(CVideoBufferDRMPRIME* buffer);
-  bool Map(CVideoBufferDRMPRIME* buffer);
+  void Acquire(CVideoBufferDRMPRIME* buffer, const RenderFrameHandle& handle);
+  void Release(CVideoBufferDRMPRIME*& buffer, RenderFrameHandle& handle);
+  bool Map(CVideoBufferDRMPRIME* buffer, const RenderFrameHandle& handle);
   void Unmap(CVideoBufferDRMPRIME* buffer);
 
   CVideoBufferDRMPRIME* m_buffer = nullptr;
   CVideoBufferDRMPRIME* m_prev_buffer = nullptr;
+  RenderFrameHandle m_bufferHandle;
+  RenderFrameHandle m_prevBufferHandle;
 };

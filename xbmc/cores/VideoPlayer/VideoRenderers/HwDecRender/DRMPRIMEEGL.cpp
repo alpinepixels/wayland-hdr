@@ -52,7 +52,7 @@ int GetEGLColorRange(const VideoPicture& picture)
 
 CDRMPRIMETexture::~CDRMPRIMETexture()
 {
-  glDeleteTextures(1, &m_texture);
+  DeleteTexture();
 }
 
 void CDRMPRIMETexture::Init(EGLDisplay eglDisplay)
@@ -134,6 +134,16 @@ void CDRMPRIMETexture::Unmap()
   m_primebuffer = nullptr;
 }
 
+void CDRMPRIMETexture::DeleteTexture()
+{
+  Unmap();
+  if (m_texture)
+  {
+    glDeleteTextures(1, &m_texture);
+    m_texture = 0;
+  }
+}
+
 namespace
 {
 
@@ -193,13 +203,19 @@ bool CDRMPRIMETextureYUV::SupportsFormat(uint32_t fourcc)
 // extended to the per-plane texture array.
 CDRMPRIMETextureYUV::~CDRMPRIMETextureYUV()
 {
-  // Release any active mapping (EGL images, descriptor, buffer ref).
+  DeleteTextures();
+}
+
+void CDRMPRIMETextureYUV::DeleteTextures()
+{
   Unmap();
-  // Delete the GL texture objects that Map() may have generated.
   for (int i = 0; i < MAX_PLANES; i++)
   {
     if (m_textures[i])
+    {
       glDeleteTextures(1, &m_textures[i]);
+      m_textures[i] = 0;
+    }
   }
 }
 

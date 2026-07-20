@@ -8,6 +8,8 @@
 
 #include "RendererDRMPRIME.h"
 
+#include "DRMPRIMEFlush.h"
+
 #include "ServiceBroker.h"
 #include "cores/VideoPlayer/Buffers/VideoBufferDRMPRIME.h"
 #include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h"
@@ -231,31 +233,45 @@ RendererSubmissionResult CRendererDRMPRIME::SubmitVideoPicture(const VideoPictur
 
 RendererFlushResult CRendererDRMPRIME::FlushWithDisposition(bool saveBuffers)
 {
+  return FlushWithDisposition(
+      {saveBuffers ? RenderFlushReason::TIMELINE_INVALIDATION
+                   : RenderFlushReason::RECONFIGURE});
+}
+
+RendererFlushResult CRendererDRMPRIME::FlushWithDisposition(
+    const RenderFlushRequest& request)
+{
   RendererFlushResult result;
-  result.buffersPreserved = saveBuffers;
+  result.buffersPreserved = DRMPRIME::AllowsFlushReuse(request);
+  bool allComplete = true;
 
   for (int i = 0; i < NUM_BUFFERS; ++i)
   {
     RendererFlushSlotDisposition disposition;
     disposition.index = i;
     disposition.generation = m_buffers[i].generation;
-    disposition.bufferPreserved = saveBuffers;
-    disposition.texturePreserved = saveBuffers;
-    disposition.mappingPreserved = saveBuffers;
 
-    if (!saveBuffers)
+    const RenderFrameHandle handle{i, disposition.generation};
+    const bool retainedByScanout =
+        m_videoLayerBridge && m_videoLayerBridge->HasBufferOwnership(handle);
+    if (DRMPRIME::DirectReleaseComplete(handle, retainedByScanout))
     {
-      // DRM PRIME has no outstanding asynchronous work once its current
-      // render handle is cleared and the buffer reference is released.
       ReleaseBuffer(i);
       disposition.gpuComplete = true;
+    }
+    else
+    {
+      // The video-layer bridge owns the framebuffer, GEM handles, descriptor,
+      // and buffer reference until KMS scanout completion is established.
+      // There is no generation-qualified page-flip completion callback here,
+      // so keep the exact current lifetime pending rather than guessing.
+      allComplete = false;
     }
 
     result.slots.emplace_back(disposition);
   }
 
-  m_lastRenderBuffer = {};
-  result.gpuIdle = !saveBuffers;
+  result.gpuIdle = allComplete;
   return result;
 }
 
@@ -318,7 +334,8 @@ RendererReleaseStatus CRendererDRMPRIME::TryReleaseBuffer(const RenderFrameHandl
     return RendererReleaseStatus::STALE_HANDLE;
   }
 
-  if (m_lastRenderBuffer == handle)
+  if ((m_videoLayerBridge && m_videoLayerBridge->HasBufferOwnership(handle)) ||
+      m_lastRenderBuffer == handle)
     return RendererReleaseStatus::PENDING;
 
   return ReleaseBuffer(handle) ? RendererReleaseStatus::RELEASED
@@ -406,7 +423,7 @@ void CRendererDRMPRIME::RenderUpdate(const RenderFrameHandle& handle,
   if (!m_lastRenderBuffer.QueueIndexValid(NUM_BUFFERS))
     m_videoLayerBridge->Configure(buffer);
 
-  m_videoLayerBridge->SetVideoPlane(buffer, m_planeDestRect);
+  m_videoLayerBridge->SetVideoPlane(buffer, handle, m_planeDestRect);
   m_lastRenderBuffer = handle;
 }
 

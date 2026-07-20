@@ -295,10 +295,12 @@ bool CWinSystemGbm::SetFullScreen(bool fullScreen, RESOLUTION_INFO& res, bool bl
 
 void CWinSystemGbm::FlipPage(bool rendered, bool videoLayer, bool async)
 {
-  if (m_videoLayerBridge && !videoLayer)
+  const auto videoLayerBridge = m_videoLayerBridge;
+  const bool disablingVideoLayer = videoLayerBridge && !videoLayer;
+  if (disablingVideoLayer)
   {
     // disable video plane when video layer no longer is active
-    m_videoLayerBridge->Disable();
+    videoLayerBridge->Disable();
   }
 
   struct gbm_bo* bo = nullptr;
@@ -308,12 +310,17 @@ void CWinSystemGbm::FlipPage(bool rendered, bool videoLayer, bool async)
     bo = m_GBM->GetDevice().GetSurface().LockFrontBuffer().Get();
   }
 
-  m_DRM->FlipPage(bo, rendered, videoLayer, async);
+  // The bridge resources cannot be released until the plane-disable commit is
+  // complete. Keep this one transition blocking even if GUI presentation
+  // otherwise requested an asynchronous atomic commit.
+  m_DRM->FlipPage(bo, rendered, videoLayer, async && !disablingVideoLayer);
 
-  if (m_videoLayerBridge && !videoLayer)
+  if (disablingVideoLayer)
   {
-    // delete video layer bridge when video layer no longer is active
-    m_videoLayerBridge.reset();
+    // The blocking plane-disable commit is terminal after FlipPage returns.
+    videoLayerBridge->DisableComplete();
+    if (m_videoLayerBridge == videoLayerBridge)
+      m_videoLayerBridge.reset();
   }
 }
 

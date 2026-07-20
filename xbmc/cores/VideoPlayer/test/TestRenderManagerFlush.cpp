@@ -7,6 +7,7 @@
  */
 
 #include "cores/VideoPlayer/VideoRenderers/RenderManager.h"
+#include "cores/VideoPlayer/VideoRenderers/HwDecRender/DRMPRIMEFlush.h"
 
 #include <gtest/gtest.h>
 
@@ -193,6 +194,30 @@ public:
     return manager.m_renderState == CRenderManager::STATE_UNCONFIGURED;
   }
 };
+
+TEST(TestRendererDRMPRIMEFlush, TypedRequestsNeverPreserveGenerationBoundImports)
+{
+  EXPECT_FALSE(DRMPRIME::AllowsFlushReuse({RenderFlushReason::TIMELINE_INVALIDATION}));
+  EXPECT_FALSE(DRMPRIME::AllowsFlushReuse({RenderFlushReason::RECONFIGURE}));
+  EXPECT_FALSE(DRMPRIME::AllowsFlushReuse({RenderFlushReason::SHUTDOWN}));
+}
+
+TEST(TestRendererDRMPRIMEFlush, DirectScanoutRemainsIncompleteUntilGenerationChanges)
+{
+  EXPECT_FALSE(DRMPRIME::DirectReleaseComplete({2, 41}, true));
+  EXPECT_TRUE(DRMPRIME::DirectReleaseComplete({}, true));
+  EXPECT_TRUE(DRMPRIME::DirectReleaseComplete({2, 42}, false));
+}
+
+TEST(TestRendererDRMPRIMEFlush, GLESRequiresExactFenceCompletion)
+{
+  EXPECT_TRUE(DRMPRIME::GLESReleaseComplete(0, 0, false, false));
+  EXPECT_TRUE(DRMPRIME::GLESReleaseComplete(41, 0, false, false));
+  EXPECT_FALSE(DRMPRIME::GLESReleaseComplete(41, 40, true, true));
+  EXPECT_FALSE(DRMPRIME::GLESReleaseComplete(41, 41, false, false));
+  EXPECT_FALSE(DRMPRIME::GLESReleaseComplete(41, 41, true, false));
+  EXPECT_TRUE(DRMPRIME::GLESReleaseComplete(41, 41, true, true));
+}
 
 TEST(TestRenderManagerReconfigure, RetiresAllLogicalOwnersBeforeReplacement)
 {
