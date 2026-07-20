@@ -51,9 +51,32 @@
 - Status: ACTIVE
 - Dependencies: P3-00.
 - Goal: Define pure scheduler inputs, outputs, states, decisions, and reason codes.
-- Evidence: Pending table-driven fake-time and fixed-seed model tests.
-- Validation: Pending Release/ASan/TSan and Linux compile.
-- Risks: Accidental codification of incidental legacy behavior.
+- Evidence: Added the side-effect-free `EvaluatePresentation(snapshot)` boundary with
+  typed immutable timing, intent, lifecycle, resource, queue/current/past, real
+  `VideoPictureIdentity`, and generation-qualified `RenderFrameHandle` inputs. Its
+  typed states, decisions, reasons, skipped/selected units, and clock-correction
+  requests are policy data only; metadata capability facts remain opaque and no
+  production scheduler call sites were added. Characterization covers the legacy
+  early/due/late, pause, frame-advance, reverse, starvation, recovery,
+  discontinuity, draining, reconfigure, and shutdown branches. The input is now
+  explicitly named `PresentationSchedulerSnapshot`; its queue must already be in
+  intended presentation order (nondecreasing PTS forward, nonincreasing reverse),
+  and malformed ordering produces a non-mutating `INVALID_INPUT` decision. Renderer
+  field/method vocabulary requires explicit adapters at the P3-03 cutover boundary.
+- Tests: 19 table-driven and bounded model tests cover fake-time early/due/late,
+  empty queues, pause/current retention, frame advance without intent consumption,
+  stale timelines and observed generations, forward/reverse selection and skipping,
+  equal PTS, malformed ordering, starvation, unavailable
+  logical slots, pending physical retirement, recovery boundaries, discontinuity,
+  reconfigure, shutdown, opaque metadata transport, repeated determinism, and 256
+  fixed-seed snapshots.
+- Validation: Release 19/19, ASan 19/19, and TSan 19/19 passed; the Linux
+  `videorenderers` production library and `kodi-test` compiled. CMake regenerated
+  only to register the new source and test files.
+- Risks: P3-02/P3-03 must resolve exact legacy near-due thresholds and lateness
+  history, reverse queue/stall policy, sync-to-display correction averaging,
+  resource-fact snapshot construction, stale-snapshot rejection during decision
+  application, and current/past interlaced-field progression before cutover.
 
 ## P3-02 Immutable clock and timing snapshot
 

@@ -3,6 +3,7 @@ set(SOURCES TestAudioFrameAdmission.cpp
             TestAudioPacketProvenance.cpp
             TestDVDAudioCodecFFmpeg.cpp
             TestDVDAudioCodecPassthrough.cpp
+            TestPresentationScheduler.cpp
             TestRenderManagerFlush.cpp
             TestVideoPicture.cpp
             TestVideoPlayer.cpp
