@@ -1,7 +1,7 @@
 # Phase 2 Ledger
 
-- Current HEAD: `858c6bbdc9`
-- Active slice: P2-04
+- Current HEAD: `b2d78abf7f`
+- Active slice: P2-05
 
 ## P2-01 Typed renderer flush requests
 
@@ -29,19 +29,20 @@
 
 ## P2-04 VAAPI release/GPU completion ordering
 
-- Status: ACTIVE
-- Commit: —
+- Status: COMPLETE
+- Commit: `b2d78abf7f`
 - Goal: Prove or correct VAAPI imported-texture unmap ordering relative to GL/GPU completion and produce generation-qualified release disposition.
-- Tests: Pending.
-- Remaining risks: Backend-specific completion semantics and asynchronous GPU ownership.
+- Tests: Release focused passed; ASan focused passed; TSan focused passed; complete Release build passed.
+- Result: VAAPI now performs GPU completion before fence deletion, import unmap, EGL/GL teardown, picture release, and generation clearing. VAAPI declines timeline-invalidation reuse because its existing import and backend generation cannot safely transfer to a newer logical lifetime.
+- Remaining risks: Hardware-backed VAAPI/EGL smoke validation and terminal destructor behavior remain deferred.
 
 ## P2-05 DRM PRIME/GLES completion contracts
 
-- Status: PENDING
+- Status: ACTIVE
 - Commit: —
-- Goal: Define explicit DRM PRIME and GLES resource-release and completion contracts.
-- Tests: Pending platform-focused ownership and completion tests.
-- Remaining risks: Imported buffers, mappings, textures, and callbacks may have different completion boundaries.
+- Goal: Define generation-qualified physical-completion contracts for DRM PRIME and DRM PRIME GLES, replacing legacy boolean completion assumptions where needed.
+- Tests: Pending.
+- Remaining risks: Imported buffer/reference lifetime, mapping teardown, and synchronous versus asynchronous completion semantics.
 
 ## P2-06 Windows completion contract
 
