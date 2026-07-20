@@ -1,0 +1,238 @@
+/*
+ *  Copyright (C) 2026 Team Kodi
+ *  This file is part of Kodi - https://kodi.tv
+ *
+ *  SPDX-License-Identifier: GPL-2.0-or-later
+ *  See LICENSES/README.md for more information.
+ */
+
+#pragma once
+
+#include "DVDCodecs/Video/VideoFrameIdentity.h"
+
+extern "C"
+{
+#include <libavutil/pixfmt.h>
+}
+
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace KODI::VIDEO
+{
+
+enum class VideoSourceClassification
+{
+  UNKNOWN,
+  SDR,
+  HDR10,
+  HLG,
+  HDR10_PLUS,
+  DOLBY_VISION_PROFILE_5,
+  DOLBY_VISION_PROFILE_7,
+  DOLBY_VISION_PROFILE_8_1,
+  DOLBY_VISION_UNSUPPORTED,
+};
+
+enum class VideoColorRange
+{
+  UNKNOWN,
+  LIMITED,
+  FULL,
+};
+
+enum class DynamicMetadataStatus
+{
+  ABSENT,
+  VALID,
+  MALFORMED,
+  UNSUPPORTED,
+};
+
+enum class DolbyVisionResidualRequirement
+{
+  NONE,
+  REQUIRED,
+};
+
+struct VideoSourceColorEncoding
+{
+  AVColorPrimaries primaries{AVCOL_PRI_UNSPECIFIED};
+  AVColorTransferCharacteristic transfer{AVCOL_TRC_UNSPECIFIED};
+  AVColorSpace matrix{AVCOL_SPC_UNSPECIFIED};
+  VideoColorRange range{VideoColorRange::UNKNOWN};
+  AVChromaLocation chromaLocation{AVCHROMA_LOC_UNSPECIFIED};
+
+  // UNKNOWN sources may preserve unspecified fields. Classified HDR sources
+  // require a coherent transfer function, without imposing output policy.
+  [[nodiscard]] bool IsStructurallyValid(VideoSourceClassification classification) const;
+};
+
+struct VideoSourceLayout
+{
+  // Visible dimensions describe the displayed picture; coded dimensions
+  // describe the decoded plane/resource extent before cropping.
+  uint32_t visibleWidth{0};
+  uint32_t visibleHeight{0};
+  uint32_t codedWidth{0};
+  uint32_t codedHeight{0};
+
+  // This is the normalized format of the planes consumed by the renderer. A
+  // hardware-wrapper format is insufficient when it hides NV12/P010/etc.;
+  // HDRDV-02 must populate the normalized resource format.
+  AVPixelFormat pixelFormat{AV_PIX_FMT_NONE};
+  uint8_t planeCount{0};
+  uint8_t sampleDepth{0};
+  uint8_t storageDepth{0};
+
+  [[nodiscard]] bool IsStructurallyValid() const;
+};
+
+struct VideoColorRational
+{
+  // Matches AVRational's signed 32-bit component range without conversion to
+  // floating point or loss of the encoded rational representation.
+  int32_t numerator{0};
+  int32_t denominator{1};
+
+  [[nodiscard]] bool IsStructurallyValid() const { return denominator > 0; }
+  [[nodiscard]] bool IsNonNegative() const { return IsStructurallyValid() && numerator >= 0; }
+};
+
+struct VideoChromaticity
+{
+  VideoColorRational x;
+  VideoColorRational y;
+};
+
+struct VideoMasteringDisplayPrimaries
+{
+  VideoChromaticity red;
+  VideoChromaticity green;
+  VideoChromaticity blue;
+  VideoChromaticity whitePoint;
+
+  [[nodiscard]] bool IsStructurallyValid() const;
+};
+
+struct VideoMasteringDisplayLuminance
+{
+  VideoColorRational minimum;
+  VideoColorRational maximum;
+
+  [[nodiscard]] bool IsStructurallyValid() const;
+};
+
+struct VideoMasteringDisplayMetadata
+{
+  // Partial mastering metadata is legal, but an engaged value must contain at
+  // least one of these meaningful components.
+  std::optional<VideoMasteringDisplayPrimaries> primaries;
+  std::optional<VideoMasteringDisplayLuminance> luminance;
+
+  [[nodiscard]] bool IsStructurallyValid() const;
+};
+
+struct VideoContentLightMetadata
+{
+  // Owned integer representation. Zero is retained when explicitly supplied
+  // as unknown; when both values are known MaxFALL cannot exceed MaxCLL.
+  uint32_t maxCll{0};
+  uint32_t maxFall{0};
+
+  [[nodiscard]] bool IsStructurallyValid() const;
+};
+
+struct VideoStaticHdrMetadata
+{
+  // A disengaged optional means that metadata block was absent.
+  std::optional<VideoMasteringDisplayMetadata> masteringDisplay;
+  std::optional<VideoContentLightMetadata> contentLight;
+
+  [[nodiscard]] bool IsStructurallyValid() const;
+};
+
+struct OwnedDynamicMetadata
+{
+  DynamicMetadataStatus status{DynamicMetadataStatus::ABSENT};
+  bool sideDataPresent{false};
+  std::vector<uint8_t> payload;
+
+  [[nodiscard]] bool IsStructurallyValid() const;
+  [[nodiscard]] bool HasUsableDynamicMetadata() const;
+};
+
+struct VideoDynamicHdrMetadata
+{
+  OwnedDynamicMetadata hdr10Plus;
+  OwnedDynamicMetadata dolbyVisionRpu;
+
+  [[nodiscard]] bool IsStructurallyValid() const;
+};
+
+struct DolbyVisionSourceDescription
+{
+  uint8_t profile{0};
+  uint8_t level{0};
+  uint8_t compatibilityId{0};
+  bool baseLayerPresent{false};
+  bool enhancementLayerPresent{false};
+
+  // This is an immutable source/decode fact, not a metadata validity or
+  // processing-policy decision.
+  DolbyVisionResidualRequirement residualRequirement{DolbyVisionResidualRequirement::NONE};
+
+  [[nodiscard]] bool IsStructurallyValid() const;
+};
+
+struct VideoSourceColorState
+{
+  VideoSourceClassification classification{VideoSourceClassification::UNKNOWN};
+  VideoSourceColorEncoding encoding;
+  VideoSourceLayout layout;
+  VideoStaticHdrMetadata staticMetadata;
+  VideoDynamicHdrMetadata dynamicMetadata;
+  std::optional<DolbyVisionSourceDescription> dolbyVision;
+
+  void Reset();
+  [[nodiscard]] bool IsStructurallyValid() const;
+
+  // Reports only metadata appropriate to this source classification. It does
+  // not express processing, reshape, tone-map, or output eligibility.
+  [[nodiscard]] bool HasUsableDynamicMetadata() const;
+};
+
+struct QualifiedVideoSourceColorState
+{
+  VideoSourceColorState source;
+  VideoPictureIdentity identity;
+
+  [[nodiscard]] bool IsIdentityQualified() const;
+  [[nodiscard]] bool IsQualifiedForTransport() const;
+};
+
+[[nodiscard]] bool HasSameSourceLayout(const VideoSourceLayout& left,
+                                       const VideoSourceLayout& right);
+[[nodiscard]] bool HasSameSourceColorEncoding(const VideoSourceColorEncoding& left,
+                                              const VideoSourceColorEncoding& right);
+[[nodiscard]] bool HasSameStaticHdrMetadata(const VideoStaticHdrMetadata& left,
+                                            const VideoStaticHdrMetadata& right);
+[[nodiscard]] bool HasSameDynamicHdrMetadata(const VideoDynamicHdrMetadata& left,
+                                             const VideoDynamicHdrMetadata& right);
+[[nodiscard]] bool HasSameSemanticSourceState(const VideoSourceColorState& left,
+                                              const VideoSourceColorState& right);
+[[nodiscard]] bool HasSamePictureQualification(const QualifiedVideoSourceColorState& left,
+                                               const QualifiedVideoSourceColorState& right);
+[[nodiscard]] bool HasSameQualifiedSourceState(const QualifiedVideoSourceColorState& left,
+                                               const QualifiedVideoSourceColorState& right);
+
+[[nodiscard]] const char* ToString(VideoSourceClassification classification);
+[[nodiscard]] const char* ToString(VideoColorRange range);
+[[nodiscard]] const char* ToString(DynamicMetadataStatus status);
+[[nodiscard]] const char* ToString(DolbyVisionResidualRequirement requirement);
+[[nodiscard]] std::string ToString(const VideoSourceColorState& state);
+[[nodiscard]] std::string ToString(const QualifiedVideoSourceColorState& state);
+
+} // namespace KODI::VIDEO

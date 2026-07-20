@@ -1,0 +1,451 @@
+/*
+ *  Copyright (C) 2026 Team Kodi
+ *  This file is part of Kodi - https://kodi.tv
+ *
+ *  SPDX-License-Identifier: GPL-2.0-or-later
+ *  See LICENSES/README.md for more information.
+ */
+
+#include "VideoColorState.h"
+
+extern "C"
+{
+#include <libavutil/pixdesc.h>
+}
+
+#include <tuple>
+
+#include <fmt/format.h>
+
+namespace KODI::VIDEO
+{
+namespace
+{
+bool IsDolbyVisionClassification(VideoSourceClassification classification)
+{
+  switch (classification)
+  {
+    case VideoSourceClassification::DOLBY_VISION_PROFILE_5:
+    case VideoSourceClassification::DOLBY_VISION_PROFILE_7:
+    case VideoSourceClassification::DOLBY_VISION_PROFILE_8_1:
+    case VideoSourceClassification::DOLBY_VISION_UNSUPPORTED:
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool MatchesDolbyVisionDescription(VideoSourceClassification classification,
+                                   const DolbyVisionSourceDescription& description)
+{
+  switch (classification)
+  {
+    case VideoSourceClassification::DOLBY_VISION_PROFILE_5:
+      return description.profile == 5;
+    case VideoSourceClassification::DOLBY_VISION_PROFILE_7:
+      return description.profile == 7;
+    case VideoSourceClassification::DOLBY_VISION_PROFILE_8_1:
+      return description.profile == 8 && description.compatibilityId == 1;
+    case VideoSourceClassification::DOLBY_VISION_UNSUPPORTED:
+      return description.profile != 0;
+    default:
+      return false;
+  }
+}
+
+bool IsPqTransfer(AVColorTransferCharacteristic transfer)
+{
+  return transfer == AVCOL_TRC_SMPTE2084;
+}
+
+bool IsHlgTransfer(AVColorTransferCharacteristic transfer)
+{
+  return transfer == AVCOL_TRC_ARIB_STD_B67;
+}
+
+bool HasSameRational(const VideoColorRational& left, const VideoColorRational& right)
+{
+  return left.numerator == right.numerator && left.denominator == right.denominator;
+}
+
+bool IsLessThanOrEqual(const VideoColorRational& left, const VideoColorRational& right)
+{
+  return static_cast<int64_t>(left.numerator) * right.denominator <=
+         static_cast<int64_t>(right.numerator) * left.denominator;
+}
+
+bool HasSameChromaticity(const VideoChromaticity& left, const VideoChromaticity& right)
+{
+  return HasSameRational(left.x, right.x) && HasSameRational(left.y, right.y);
+}
+
+bool HasSameMasteringPrimaries(const VideoMasteringDisplayPrimaries& left,
+                               const VideoMasteringDisplayPrimaries& right)
+{
+  return HasSameChromaticity(left.red, right.red) && HasSameChromaticity(left.green, right.green) &&
+         HasSameChromaticity(left.blue, right.blue) &&
+         HasSameChromaticity(left.whitePoint, right.whitePoint);
+}
+
+bool HasSameMasteringLuminance(const VideoMasteringDisplayLuminance& left,
+                               const VideoMasteringDisplayLuminance& right)
+{
+  return HasSameRational(left.minimum, right.minimum) &&
+         HasSameRational(left.maximum, right.maximum);
+}
+
+bool HasSameMasteringMetadata(const VideoMasteringDisplayMetadata& left,
+                              const VideoMasteringDisplayMetadata& right)
+{
+  if (left.primaries.has_value() != right.primaries.has_value() ||
+      left.luminance.has_value() != right.luminance.has_value())
+    return false;
+
+  if (left.primaries && !HasSameMasteringPrimaries(*left.primaries, *right.primaries))
+    return false;
+
+  return !left.luminance || HasSameMasteringLuminance(*left.luminance, *right.luminance);
+}
+
+bool HasSameOwnedDynamicMetadata(const OwnedDynamicMetadata& left,
+                                 const OwnedDynamicMetadata& right)
+{
+  return left.status == right.status && left.sideDataPresent == right.sideDataPresent &&
+         left.payload == right.payload;
+}
+
+bool HasSameDolbyVisionDescription(const std::optional<DolbyVisionSourceDescription>& left,
+                                   const std::optional<DolbyVisionSourceDescription>& right)
+{
+  if (left.has_value() != right.has_value())
+    return false;
+  if (!left)
+    return true;
+
+  return std::tie(left->profile, left->level, left->compatibilityId, left->baseLayerPresent,
+                  left->enhancementLayerPresent, left->residualRequirement) ==
+         std::tie(right->profile, right->level, right->compatibilityId, right->baseLayerPresent,
+                  right->enhancementLayerPresent, right->residualRequirement);
+}
+} // unnamed namespace
+
+bool VideoSourceColorEncoding::IsStructurallyValid(VideoSourceClassification classification) const
+{
+  switch (classification)
+  {
+    case VideoSourceClassification::UNKNOWN:
+      return true;
+    case VideoSourceClassification::SDR:
+      return !IsPqTransfer(transfer) && !IsHlgTransfer(transfer);
+    case VideoSourceClassification::HDR10:
+    case VideoSourceClassification::HDR10_PLUS:
+      return IsPqTransfer(transfer);
+    case VideoSourceClassification::HLG:
+      return IsHlgTransfer(transfer);
+    case VideoSourceClassification::DOLBY_VISION_PROFILE_5:
+    case VideoSourceClassification::DOLBY_VISION_PROFILE_7:
+    case VideoSourceClassification::DOLBY_VISION_PROFILE_8_1:
+    case VideoSourceClassification::DOLBY_VISION_UNSUPPORTED:
+      // Dolby Vision ingestion currently exposes PQ for known base layers, but
+      // UNKNOWN remains structurally valid until HDRDV-02 normalizes exact
+      // decoder metadata. No processing decision is inferred here.
+      return transfer == AVCOL_TRC_UNSPECIFIED || IsPqTransfer(transfer);
+  }
+
+  return false;
+}
+
+bool VideoSourceLayout::IsStructurallyValid() const
+{
+  return visibleWidth > 0 && visibleHeight > 0 && codedWidth >= visibleWidth &&
+         codedHeight >= visibleHeight && pixelFormat != AV_PIX_FMT_NONE && planeCount > 0 &&
+         sampleDepth > 0 && storageDepth >= sampleDepth;
+}
+
+bool VideoMasteringDisplayPrimaries::IsStructurallyValid() const
+{
+  const auto valid = [](const VideoChromaticity& value)
+  { return value.x.IsNonNegative() && value.y.IsNonNegative(); };
+  return valid(red) && valid(green) && valid(blue) && valid(whitePoint);
+}
+
+bool VideoMasteringDisplayLuminance::IsStructurallyValid() const
+{
+  return minimum.IsNonNegative() && maximum.IsNonNegative() && IsLessThanOrEqual(minimum, maximum);
+}
+
+bool VideoMasteringDisplayMetadata::IsStructurallyValid() const
+{
+  if (!primaries && !luminance)
+    return false;
+
+  return (!primaries || primaries->IsStructurallyValid()) &&
+         (!luminance || luminance->IsStructurallyValid());
+}
+
+bool VideoContentLightMetadata::IsStructurallyValid() const
+{
+  return maxCll == 0 || maxFall == 0 || maxFall <= maxCll;
+}
+
+bool VideoStaticHdrMetadata::IsStructurallyValid() const
+{
+  return (!masteringDisplay || masteringDisplay->IsStructurallyValid()) &&
+         (!contentLight || contentLight->IsStructurallyValid());
+}
+
+bool OwnedDynamicMetadata::IsStructurallyValid() const
+{
+  switch (status)
+  {
+    case DynamicMetadataStatus::ABSENT:
+      return !sideDataPresent && payload.empty();
+    case DynamicMetadataStatus::VALID:
+      return sideDataPresent && !payload.empty();
+    case DynamicMetadataStatus::MALFORMED:
+      return sideDataPresent;
+    case DynamicMetadataStatus::UNSUPPORTED:
+      return sideDataPresent || payload.empty();
+  }
+
+  return false;
+}
+
+bool OwnedDynamicMetadata::HasUsableDynamicMetadata() const
+{
+  return IsStructurallyValid() && status == DynamicMetadataStatus::VALID;
+}
+
+bool VideoDynamicHdrMetadata::IsStructurallyValid() const
+{
+  return hdr10Plus.IsStructurallyValid() && dolbyVisionRpu.IsStructurallyValid();
+}
+
+bool DolbyVisionSourceDescription::IsStructurallyValid() const
+{
+  return baseLayerPresent && profile != 0;
+}
+
+void VideoSourceColorState::Reset()
+{
+  *this = {};
+}
+
+bool VideoSourceColorState::IsStructurallyValid() const
+{
+  if (!layout.IsStructurallyValid() || !encoding.IsStructurallyValid(classification) ||
+      !staticMetadata.IsStructurallyValid() || !dynamicMetadata.IsStructurallyValid())
+    return false;
+
+  const bool isDolbyVision = IsDolbyVisionClassification(classification);
+  if (isDolbyVision != dolbyVision.has_value())
+    return false;
+
+  if (dolbyVision && (!dolbyVision->IsStructurallyValid() ||
+                      !MatchesDolbyVisionDescription(classification, *dolbyVision)))
+    return false;
+
+  if (!isDolbyVision && dynamicMetadata.dolbyVisionRpu.status != DynamicMetadataStatus::ABSENT)
+    return false;
+
+  if (classification == VideoSourceClassification::HDR10_PLUS)
+    return dynamicMetadata.hdr10Plus.HasUsableDynamicMetadata();
+
+  // Valid HDR10+ metadata would make this a frame-level HDR10+ source.
+  // Malformed/unsupported metadata may remain attached solely for diagnostic
+  // transport and explicit fallback in later policy.
+  return dynamicMetadata.hdr10Plus.status != DynamicMetadataStatus::VALID;
+}
+
+bool VideoSourceColorState::HasUsableDynamicMetadata() const
+{
+  if (!IsStructurallyValid())
+    return false;
+
+  if (classification == VideoSourceClassification::HDR10_PLUS)
+    return dynamicMetadata.hdr10Plus.HasUsableDynamicMetadata();
+
+  if (IsDolbyVisionClassification(classification))
+    return dynamicMetadata.dolbyVisionRpu.HasUsableDynamicMetadata();
+
+  return false;
+}
+
+bool QualifiedVideoSourceColorState::IsIdentityQualified() const
+{
+  return identity.IsValid() && identity.timelineGeneration != 0;
+}
+
+bool QualifiedVideoSourceColorState::IsQualifiedForTransport() const
+{
+  return source.IsStructurallyValid() && IsIdentityQualified();
+}
+
+bool HasSameSourceLayout(const VideoSourceLayout& left, const VideoSourceLayout& right)
+{
+  return std::tie(left.visibleWidth, left.visibleHeight, left.codedWidth, left.codedHeight,
+                  left.pixelFormat, left.planeCount, left.sampleDepth, left.storageDepth) ==
+         std::tie(right.visibleWidth, right.visibleHeight, right.codedWidth, right.codedHeight,
+                  right.pixelFormat, right.planeCount, right.sampleDepth, right.storageDepth);
+}
+
+bool HasSameSourceColorEncoding(const VideoSourceColorEncoding& left,
+                                const VideoSourceColorEncoding& right)
+{
+  return std::tie(left.primaries, left.transfer, left.matrix, left.range, left.chromaLocation) ==
+         std::tie(right.primaries, right.transfer, right.matrix, right.range, right.chromaLocation);
+}
+
+bool HasSameStaticHdrMetadata(const VideoStaticHdrMetadata& left,
+                              const VideoStaticHdrMetadata& right)
+{
+  if (left.masteringDisplay.has_value() != right.masteringDisplay.has_value() ||
+      left.contentLight.has_value() != right.contentLight.has_value())
+    return false;
+
+  if (left.masteringDisplay &&
+      !HasSameMasteringMetadata(*left.masteringDisplay, *right.masteringDisplay))
+    return false;
+
+  return !left.contentLight ||
+         std::tie(left.contentLight->maxCll, left.contentLight->maxFall) ==
+             std::tie(right.contentLight->maxCll, right.contentLight->maxFall);
+}
+
+bool HasSameDynamicHdrMetadata(const VideoDynamicHdrMetadata& left,
+                               const VideoDynamicHdrMetadata& right)
+{
+  return HasSameOwnedDynamicMetadata(left.hdr10Plus, right.hdr10Plus) &&
+         HasSameOwnedDynamicMetadata(left.dolbyVisionRpu, right.dolbyVisionRpu);
+}
+
+bool HasSameSemanticSourceState(const VideoSourceColorState& left,
+                                const VideoSourceColorState& right)
+{
+  return left.classification == right.classification &&
+         HasSameSourceLayout(left.layout, right.layout) &&
+         HasSameSourceColorEncoding(left.encoding, right.encoding) &&
+         HasSameStaticHdrMetadata(left.staticMetadata, right.staticMetadata) &&
+         HasSameDynamicHdrMetadata(left.dynamicMetadata, right.dynamicMetadata) &&
+         HasSameDolbyVisionDescription(left.dolbyVision, right.dolbyVision);
+}
+
+bool HasSamePictureQualification(const QualifiedVideoSourceColorState& left,
+                                 const QualifiedVideoSourceColorState& right)
+{
+  return std::tie(left.identity.epoch, left.identity.sequence, left.identity.timelineGeneration) ==
+         std::tie(right.identity.epoch, right.identity.sequence, right.identity.timelineGeneration);
+}
+
+bool HasSameQualifiedSourceState(const QualifiedVideoSourceColorState& left,
+                                 const QualifiedVideoSourceColorState& right)
+{
+  return HasSamePictureQualification(left, right) &&
+         HasSameSemanticSourceState(left.source, right.source);
+}
+
+const char* ToString(VideoSourceClassification classification)
+{
+  switch (classification)
+  {
+    case VideoSourceClassification::UNKNOWN:
+      return "UNKNOWN";
+    case VideoSourceClassification::SDR:
+      return "SDR";
+    case VideoSourceClassification::HDR10:
+      return "HDR10";
+    case VideoSourceClassification::HLG:
+      return "HLG";
+    case VideoSourceClassification::HDR10_PLUS:
+      return "HDR10_PLUS";
+    case VideoSourceClassification::DOLBY_VISION_PROFILE_5:
+      return "DV_P5";
+    case VideoSourceClassification::DOLBY_VISION_PROFILE_7:
+      return "DV_P7";
+    case VideoSourceClassification::DOLBY_VISION_PROFILE_8_1:
+      return "DV_P8_1";
+    case VideoSourceClassification::DOLBY_VISION_UNSUPPORTED:
+      return "DV_UNSUPPORTED";
+  }
+
+  return "UNKNOWN";
+}
+
+const char* ToString(VideoColorRange range)
+{
+  switch (range)
+  {
+    case VideoColorRange::UNKNOWN:
+      return "UNKNOWN";
+    case VideoColorRange::LIMITED:
+      return "LIMITED";
+    case VideoColorRange::FULL:
+      return "FULL";
+  }
+
+  return "UNKNOWN";
+}
+
+const char* ToString(DynamicMetadataStatus status)
+{
+  switch (status)
+  {
+    case DynamicMetadataStatus::ABSENT:
+      return "ABSENT";
+    case DynamicMetadataStatus::VALID:
+      return "VALID";
+    case DynamicMetadataStatus::MALFORMED:
+      return "MALFORMED";
+    case DynamicMetadataStatus::UNSUPPORTED:
+      return "UNSUPPORTED";
+  }
+
+  return "UNSUPPORTED";
+}
+
+const char* ToString(DolbyVisionResidualRequirement requirement)
+{
+  switch (requirement)
+  {
+    case DolbyVisionResidualRequirement::NONE:
+      return "NONE";
+    case DolbyVisionResidualRequirement::REQUIRED:
+      return "REQUIRED";
+  }
+
+  return "NONE";
+}
+
+std::string ToString(const VideoSourceColorState& state)
+{
+  const char* pixelFormat = av_get_pix_fmt_name(state.layout.pixelFormat);
+  return fmt::format(
+      "source={} visible={}x{} coded={}x{} pixfmt={} planes={} depth={}/{} prim={} trc={} "
+      "matrix={} range={} chroma={} mastering={} light={} hdr10plus={}:{}:{} "
+      "doviRpu={}:{}:{} dovi={} residual={}",
+      ToString(state.classification), state.layout.visibleWidth, state.layout.visibleHeight,
+      state.layout.codedWidth, state.layout.codedHeight, pixelFormat ? pixelFormat : "none",
+      state.layout.planeCount, state.layout.sampleDepth, state.layout.storageDepth,
+      static_cast<int>(state.encoding.primaries), static_cast<int>(state.encoding.transfer),
+      static_cast<int>(state.encoding.matrix), ToString(state.encoding.range),
+      static_cast<int>(state.encoding.chromaLocation),
+      state.staticMetadata.masteringDisplay.has_value(),
+      state.staticMetadata.contentLight.has_value(),
+      ToString(state.dynamicMetadata.hdr10Plus.status),
+      state.dynamicMetadata.hdr10Plus.sideDataPresent,
+      state.dynamicMetadata.hdr10Plus.payload.size(),
+      ToString(state.dynamicMetadata.dolbyVisionRpu.status),
+      state.dynamicMetadata.dolbyVisionRpu.sideDataPresent,
+      state.dynamicMetadata.dolbyVisionRpu.payload.size(), state.dolbyVision.has_value(),
+      state.dolbyVision ? ToString(state.dolbyVision->residualRequirement) : "N/A");
+}
+
+std::string ToString(const QualifiedVideoSourceColorState& state)
+{
+  return fmt::format("{} identity={}/{}/{} identityQualified={} transportQualified={}",
+                     ToString(state.source), state.identity.epoch, state.identity.sequence,
+                     state.identity.timelineGeneration, state.IsIdentityQualified(),
+                     state.IsQualifiedForTransport());
+}
+
+} // namespace KODI::VIDEO

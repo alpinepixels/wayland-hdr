@@ -1,0 +1,294 @@
+/*
+ *  Copyright (C) 2026 Team Kodi
+ *  This file is part of Kodi - https://kodi.tv
+ *
+ *  SPDX-License-Identifier: GPL-2.0-or-later
+ *  See LICENSES/README.md for more information.
+ */
+
+#include "cores/VideoPlayer/VideoColorState.h"
+
+#include <gtest/gtest.h>
+
+using namespace KODI::VIDEO;
+
+namespace
+{
+VideoSourceLayout P010Layout()
+{
+  return {3840, 2160, 3840, 2160, AV_PIX_FMT_P010LE, 2, 10, 16};
+}
+
+VideoSourceColorState ValidHdr10State()
+{
+  VideoSourceColorState state;
+  state.classification = VideoSourceClassification::HDR10;
+  state.encoding = {AVCOL_PRI_BT2020, AVCOL_TRC_SMPTE2084, AVCOL_SPC_BT2020_NCL,
+                    VideoColorRange::LIMITED, AVCHROMA_LOC_LEFT};
+  state.layout = P010Layout();
+  state.staticMetadata.contentLight = VideoContentLightMetadata{1000, 400};
+  return state;
+}
+
+VideoSourceColorState ValidDolbyVisionState(DynamicMetadataStatus status)
+{
+  VideoSourceColorState state = ValidHdr10State();
+  state.classification = VideoSourceClassification::DOLBY_VISION_PROFILE_5;
+  state.dynamicMetadata.dolbyVisionRpu.status = status;
+  state.dynamicMetadata.dolbyVisionRpu.sideDataPresent = true;
+  if (status != DynamicMetadataStatus::MALFORMED)
+    state.dynamicMetadata.dolbyVisionRpu.payload = {1, 2, 3};
+  state.dolbyVision =
+      DolbyVisionSourceDescription{5, 9, 0, true, false, DolbyVisionResidualRequirement::NONE};
+  return state;
+}
+
+VideoMasteringDisplayPrimaries ValidPrimaries()
+{
+  VideoMasteringDisplayPrimaries primaries;
+  primaries.red = {{68000, 100000}, {32000, 100000}};
+  primaries.green = {{26500, 100000}, {69000, 100000}};
+  primaries.blue = {{15000, 100000}, {6000, 100000}};
+  primaries.whitePoint = {{31270, 100000}, {32900, 100000}};
+  return primaries;
+}
+} // unnamed namespace
+
+TEST(TestVideoColorState, DefaultAndResetAreStructurallyInvalid)
+{
+  VideoSourceColorState state;
+  EXPECT_EQ(state.classification, VideoSourceClassification::UNKNOWN);
+  EXPECT_FALSE(state.IsStructurallyValid());
+
+  state = ValidHdr10State();
+  ASSERT_TRUE(state.IsStructurallyValid());
+  state.Reset();
+  EXPECT_EQ(state.classification, VideoSourceClassification::UNKNOWN);
+  EXPECT_FALSE(state.IsStructurallyValid());
+  EXPECT_EQ(state.dynamicMetadata.hdr10Plus.status, DynamicMetadataStatus::ABSENT);
+  EXPECT_EQ(state.dynamicMetadata.dolbyVisionRpu.status, DynamicMetadataStatus::ABSENT);
+}
+
+TEST(TestVideoColorState, SameLayoutWithChangedMaxCllOnlyChangesStaticMetadata)
+{
+  VideoSourceColorState left = ValidHdr10State();
+  VideoSourceColorState right = left;
+  right.staticMetadata.contentLight->maxCll = 4000;
+
+  EXPECT_TRUE(HasSameSourceLayout(left.layout, right.layout));
+  EXPECT_TRUE(HasSameSourceColorEncoding(left.encoding, right.encoding));
+  EXPECT_FALSE(HasSameStaticHdrMetadata(left.staticMetadata, right.staticMetadata));
+  EXPECT_FALSE(HasSameSemanticSourceState(left, right));
+}
+
+TEST(TestVideoColorState, SameEncodingWithChangedRpuOnlyChangesDynamicMetadata)
+{
+  VideoSourceColorState left = ValidDolbyVisionState(DynamicMetadataStatus::VALID);
+  VideoSourceColorState right = left;
+  right.dynamicMetadata.dolbyVisionRpu.payload = {4, 5, 6};
+
+  EXPECT_TRUE(HasSameSourceColorEncoding(left.encoding, right.encoding));
+  EXPECT_TRUE(HasSameSourceLayout(left.layout, right.layout));
+  EXPECT_FALSE(HasSameDynamicHdrMetadata(left.dynamicMetadata, right.dynamicMetadata));
+  EXPECT_FALSE(HasSameSemanticSourceState(left, right));
+}
+
+TEST(TestVideoColorState, P010AndNv12LayoutsAreDifferent)
+{
+  VideoSourceLayout p010{1920, 1080, 1920, 1088, AV_PIX_FMT_P010LE, 2, 10, 16};
+  VideoSourceLayout nv12{1920, 1080, 1920, 1088, AV_PIX_FMT_NV12, 2, 8, 8};
+  EXPECT_TRUE(p010.IsStructurallyValid());
+  EXPECT_TRUE(nv12.IsStructurallyValid());
+  EXPECT_FALSE(HasSameSourceLayout(p010, nv12));
+}
+
+TEST(TestVideoColorState, PqAndHlgEncodingsAreDifferent)
+{
+  VideoSourceColorEncoding pq{AVCOL_PRI_BT2020, AVCOL_TRC_SMPTE2084, AVCOL_SPC_BT2020_NCL,
+                              VideoColorRange::LIMITED, AVCHROMA_LOC_LEFT};
+  VideoSourceColorEncoding hlg = pq;
+  hlg.transfer = AVCOL_TRC_ARIB_STD_B67;
+  EXPECT_FALSE(HasSameSourceColorEncoding(pq, hlg));
+}
+
+TEST(TestVideoColorState, DynamicMetadataPresenceAndStatusAreExplicit)
+{
+  OwnedDynamicMetadata absent;
+  EXPECT_TRUE(absent.IsStructurallyValid());
+  EXPECT_FALSE(absent.HasUsableDynamicMetadata());
+
+  OwnedDynamicMetadata presentEmpty{DynamicMetadataStatus::VALID, true, {}};
+  EXPECT_FALSE(presentEmpty.IsStructurallyValid());
+
+  OwnedDynamicMetadata malformedEmpty{DynamicMetadataStatus::MALFORMED, true, {}};
+  EXPECT_TRUE(malformedEmpty.IsStructurallyValid());
+  EXPECT_FALSE(malformedEmpty.HasUsableDynamicMetadata());
+
+  OwnedDynamicMetadata unsupportedWithoutBytes{DynamicMetadataStatus::UNSUPPORTED, true, {}};
+  EXPECT_TRUE(unsupportedWithoutBytes.IsStructurallyValid());
+  EXPECT_FALSE(unsupportedWithoutBytes.HasUsableDynamicMetadata());
+
+  OwnedDynamicMetadata retainedWithoutSideData{DynamicMetadataStatus::UNSUPPORTED, false, {1}};
+  EXPECT_FALSE(retainedWithoutSideData.IsStructurallyValid());
+}
+
+TEST(TestVideoColorState, MalformedAndUnsupportedMetadataCanTravelButAreNotUsable)
+{
+  for (const DynamicMetadataStatus status :
+       {DynamicMetadataStatus::MALFORMED, DynamicMetadataStatus::UNSUPPORTED})
+  {
+    VideoSourceColorState source = ValidDolbyVisionState(status);
+    QualifiedVideoSourceColorState qualified{source, {1, 2, 3}};
+    EXPECT_TRUE(source.IsStructurallyValid());
+    EXPECT_FALSE(source.HasUsableDynamicMetadata());
+    EXPECT_TRUE(qualified.IsQualifiedForTransport());
+  }
+}
+
+TEST(TestVideoColorState, DolbyVisionProfile81RequiresCompatibilityIdOne)
+{
+  VideoSourceColorState state = ValidDolbyVisionState(DynamicMetadataStatus::VALID);
+  state.classification = VideoSourceClassification::DOLBY_VISION_PROFILE_8_1;
+  state.dolbyVision->profile = 8;
+  state.dolbyVision->compatibilityId = 1;
+  EXPECT_TRUE(state.IsStructurallyValid());
+
+  state.dolbyVision->compatibilityId = 0;
+  EXPECT_FALSE(state.IsStructurallyValid());
+  state.dolbyVision->compatibilityId = 2;
+  EXPECT_FALSE(state.IsStructurallyValid());
+}
+
+TEST(TestVideoColorState, NonDolbyVisionCannotCarryRpuMetadata)
+{
+  VideoSourceColorState state = ValidHdr10State();
+  state.dynamicMetadata.dolbyVisionRpu = {DynamicMetadataStatus::MALFORMED, true, {1}};
+  EXPECT_FALSE(state.IsStructurallyValid());
+}
+
+TEST(TestVideoColorState, Hdr10PlusClassificationRequiresUsablePayload)
+{
+  VideoSourceColorState state = ValidHdr10State();
+  state.classification = VideoSourceClassification::HDR10_PLUS;
+  EXPECT_FALSE(state.IsStructurallyValid());
+
+  state.dynamicMetadata.hdr10Plus = {DynamicMetadataStatus::VALID, true, {1, 2, 3}};
+  EXPECT_TRUE(state.IsStructurallyValid());
+  EXPECT_TRUE(state.HasUsableDynamicMetadata());
+
+  VideoSourceColorState same = state;
+  EXPECT_TRUE(HasSameDynamicHdrMetadata(state.dynamicMetadata, same.dynamicMetadata));
+  same.dynamicMetadata.hdr10Plus.payload[2] = 4;
+  EXPECT_FALSE(HasSameDynamicHdrMetadata(state.dynamicMetadata, same.dynamicMetadata));
+}
+
+TEST(TestVideoColorState, NonHdr10PlusMayRetainOnlyUnusableHdr10PlusMetadata)
+{
+  VideoSourceColorState state = ValidHdr10State();
+  state.dynamicMetadata.hdr10Plus = {DynamicMetadataStatus::MALFORMED, true, {}};
+  EXPECT_TRUE(state.IsStructurallyValid());
+  EXPECT_FALSE(state.HasUsableDynamicMetadata());
+
+  state.dynamicMetadata.hdr10Plus = {DynamicMetadataStatus::VALID, true, {1}};
+  EXPECT_FALSE(state.IsStructurallyValid());
+}
+
+TEST(TestVideoColorState, MasteringMetadataRequiresMeaningfulValidComponents)
+{
+  VideoMasteringDisplayMetadata empty;
+  EXPECT_FALSE(empty.IsStructurallyValid());
+
+  VideoMasteringDisplayMetadata primariesOnly;
+  primariesOnly.primaries = ValidPrimaries();
+  EXPECT_TRUE(primariesOnly.IsStructurallyValid());
+
+  VideoMasteringDisplayMetadata luminanceOnly;
+  luminanceOnly.luminance = VideoMasteringDisplayLuminance{{1, 10000}, {1000, 1}};
+  EXPECT_TRUE(luminanceOnly.IsStructurallyValid());
+
+  luminanceOnly.luminance = VideoMasteringDisplayLuminance{{1001, 1}, {1000, 1}};
+  EXPECT_FALSE(luminanceOnly.IsStructurallyValid());
+}
+
+TEST(TestVideoColorState, NegativeMasteringValuesAreRejected)
+{
+  VideoMasteringDisplayMetadata metadata;
+  metadata.luminance = VideoMasteringDisplayLuminance{{-1, 10000}, {1000, 1}};
+  EXPECT_FALSE(metadata.IsStructurallyValid());
+
+  metadata.luminance.reset();
+  metadata.primaries = ValidPrimaries();
+  metadata.primaries->red.x.numerator = -1;
+  EXPECT_FALSE(metadata.IsStructurallyValid());
+}
+
+TEST(TestVideoColorState, ClassifiedTransferFunctionsMustBeCoherent)
+{
+  VideoSourceColorState state = ValidHdr10State();
+  state.encoding.transfer = AVCOL_TRC_BT709;
+  EXPECT_FALSE(state.IsStructurallyValid());
+
+  state.classification = VideoSourceClassification::HLG;
+  EXPECT_FALSE(state.IsStructurallyValid());
+  state.encoding.transfer = AVCOL_TRC_ARIB_STD_B67;
+  EXPECT_TRUE(state.IsStructurallyValid());
+
+  state.classification = VideoSourceClassification::SDR;
+  EXPECT_FALSE(state.IsStructurallyValid());
+  state.encoding.transfer = AVCOL_TRC_BT709;
+  EXPECT_TRUE(state.IsStructurallyValid());
+}
+
+TEST(TestVideoColorState, UnknownClassificationPermitsUnspecifiedEncoding)
+{
+  VideoSourceColorState state;
+  state.classification = VideoSourceClassification::UNKNOWN;
+  state.layout = P010Layout();
+  EXPECT_TRUE(state.IsStructurallyValid());
+}
+
+TEST(TestVideoColorState, IdentityAndSemanticComparisonsAreIndependent)
+{
+  QualifiedVideoSourceColorState left{ValidHdr10State(), {3, 7, 11}};
+  QualifiedVideoSourceColorState differentIdentity{left.source, {3, 8, 11}};
+  QualifiedVideoSourceColorState differentSource = left;
+  differentSource.source.staticMetadata.contentLight->maxCll = 4000;
+
+  EXPECT_TRUE(HasSameSemanticSourceState(left.source, differentIdentity.source));
+  EXPECT_FALSE(HasSamePictureQualification(left, differentIdentity));
+  EXPECT_TRUE(HasSamePictureQualification(left, differentSource));
+  EXPECT_FALSE(HasSameQualifiedSourceState(left, differentSource));
+}
+
+TEST(TestVideoColorState, StructurallyInvalidStateCannotQualifyForTransport)
+{
+  QualifiedVideoSourceColorState qualified{ValidHdr10State(), {1, 2, 3}};
+  EXPECT_TRUE(qualified.IsIdentityQualified());
+  EXPECT_TRUE(qualified.IsQualifiedForTransport());
+
+  qualified.source.encoding.transfer = AVCOL_TRC_BT709;
+  EXPECT_TRUE(qualified.IsIdentityQualified());
+  EXPECT_FALSE(qualified.IsQualifiedForTransport());
+}
+
+TEST(TestVideoColorState, ZeroIdentityComponentsAreNotQualified)
+{
+  const VideoSourceColorState source = ValidHdr10State();
+  EXPECT_FALSE((QualifiedVideoSourceColorState{source, {0, 1, 1}}).IsIdentityQualified());
+  EXPECT_FALSE((QualifiedVideoSourceColorState{source, {1, 0, 1}}).IsIdentityQualified());
+  EXPECT_FALSE((QualifiedVideoSourceColorState{source, {1, 1, 0}}).IsIdentityQualified());
+  EXPECT_TRUE((QualifiedVideoSourceColorState{source, {1, 1, 1}}).IsIdentityQualified());
+}
+
+TEST(TestVideoColorState, FormattingIsExactAndDoesNotDumpMalformedPayload)
+{
+  VideoSourceColorState state = ValidDolbyVisionState(DynamicMetadataStatus::MALFORMED);
+  state.dynamicMetadata.dolbyVisionRpu.payload = {0xde, 0xad, 0xbe, 0xef};
+
+  EXPECT_EQ(ToString(state),
+            "source=DV_P5 visible=3840x2160 coded=3840x2160 pixfmt=p010le planes=2 "
+            "depth=10/16 prim=9 trc=16 matrix=9 range=LIMITED chroma=1 mastering=false "
+            "light=true hdr10plus=ABSENT:false:0 doviRpu=MALFORMED:true:4 dovi=true "
+            "residual=NONE");
+  EXPECT_EQ(ToString(state).find("deadbeef"), std::string::npos);
+}
