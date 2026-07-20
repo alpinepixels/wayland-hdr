@@ -30,12 +30,14 @@ class CAESinkPipewire : public IAESink
 {
 public:
   CAESinkPipewire() = default;
-  ~CAESinkPipewire() override = default;
+  ~CAESinkPipewire() override;
 
   static bool Register();
   static std::unique_ptr<IAESink> Create(std::string& device, AEAudioFormat& desiredFormat);
   static void EnumerateDevicesEx(AEDeviceInfoList& list, bool force = false);
   static void Destroy();
+  static bool SupportsRawFormat(const AEAudioFormat& format,
+                                const AEDataTypeList& streamTypes);
 
   // overrides via IAESink
   const char* GetName() override { return "PIPEWIRE"; }

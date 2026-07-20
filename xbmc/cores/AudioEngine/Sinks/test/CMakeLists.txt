@@ -1,3 +1,9 @@
+set(SOURCES TestActiveAESinkPassthrough.cpp)
+
+if(TARGET ${APP_NAME_LC}::Pipewire)
+  list(APPEND SOURCES TestAESinkPipewire.cpp)
+endif()
+
 if(MACOSX)
   list(APPEND SOURCES TestAESinkDARWINOSX.cpp)
 endif()

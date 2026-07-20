@@ -9,9 +9,11 @@
 #pragma once
 
 #include <memory>
+#include <string>
 #include <vector>
 
 #include <pipewire/core.h>
+#include <pipewire/properties.h>
 #include <pipewire/stream.h>
 
 namespace KODI
@@ -21,10 +23,19 @@ namespace PIPEWIRE
 
 class CPipewireCore;
 
+struct PipewireStreamPolicy
+{
+  bool passthrough{false};
+  std::string targetObject;
+};
+
+pw_properties* CreatePipewireStreamProperties(const PipewireStreamPolicy& policy);
+pw_stream_flags GetPipewireStreamFlags(bool passthrough);
+
 class CPipewireStream
 {
 public:
-  explicit CPipewireStream(CPipewireCore& core);
+  CPipewireStream(CPipewireCore& core, const PipewireStreamPolicy& policy);
   CPipewireStream() = delete;
   ~CPipewireStream();
 
@@ -37,8 +48,8 @@ public:
                std::vector<const spa_pod*>& params,
                const pw_stream_flags& flags);
 
-  pw_stream_state GetState();
-  void SetActive(bool active);
+  pw_stream_state GetState() const;
+  bool SetActive(bool active);
 
   pw_buffer* GetBuffer();
   pw_buffer* PeekBuffer();
@@ -53,12 +64,18 @@ public:
   pw_time GetTime() const;
 
   bool NeedsData() const;
+  bool IsWritable() const;
+  static bool IsWritableState(bool running, pw_stream_state state, bool needsData);
 
 private:
   static void StateChanged(void* userdata,
                            enum pw_stream_state old,
                            enum pw_stream_state state,
                            const char* error);
+  static void IoChanged(void* userdata, uint32_t id, void* area, uint32_t size);
+  static void ParamChanged(void* userdata, uint32_t id, const spa_pod* param);
+  static void AddBuffer(void* userdata, pw_buffer* buffer);
+  static void RemoveBuffer(void* userdata, pw_buffer* buffer);
   static void Process(void* userdata);
   static void Drained(void* userdata);
   void Stop();
@@ -75,6 +92,7 @@ private:
 
   bool m_waiting;
   bool m_running;
+  bool m_processLogged{false};
 
   struct PipewireStreamDeleter
   {
