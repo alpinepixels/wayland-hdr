@@ -50,7 +50,8 @@ if(TARGET ${APP_NAME_LC}::OpenGl)
                       RenderCaptureGL.cpp)
   list(APPEND HEADERS LinuxRendererGL.h
                       OverlayRendererGL.h
-                      RenderCaptureGL.h)
+                      RenderCaptureGL.h
+                      VideoColorRenderDiagnostics.h)
 endif()
 
 if(TARGET ${APP_NAME_LC}::OpenGLES AND ("android" IN_LIST CORE_PLATFORM_NAME_LC OR

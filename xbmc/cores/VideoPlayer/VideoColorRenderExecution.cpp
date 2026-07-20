@@ -119,6 +119,70 @@ bool HasSameVideoColorTargetCacheKey(const VideoColorTargetCacheKey& left,
                       right.targetFormat);
 }
 
+VideoColorTargetCacheMismatch GetVideoColorTargetCacheMismatch(
+    const VideoColorTargetCacheKey& left, const VideoColorTargetCacheKey& right)
+{
+  if (left.handle != right.handle)
+    return VideoColorTargetCacheMismatch::HANDLE;
+  if (!SameIdentity(left.identity, right.identity))
+    return VideoColorTargetCacheMismatch::IDENTITY;
+  if (!HasSameSourceLayout(left.layout, right.layout))
+    return VideoColorTargetCacheMismatch::SOURCE_LAYOUT;
+  if (!SameCrop(left.crop, right.crop))
+    return VideoColorTargetCacheMismatch::VISIBLE_CROP;
+  if (!SameProcessing(left.processing, right.processing))
+    return VideoColorTargetCacheMismatch::PROCESSING;
+  if (!SameOutput(left.output, right.output))
+    return VideoColorTargetCacheMismatch::DESIRED_OUTPUT;
+  if (left.rendererGeneration != right.rendererGeneration)
+    return VideoColorTargetCacheMismatch::RENDERER_GENERATION;
+  if (left.displayGeneration != right.displayGeneration)
+    return VideoColorTargetCacheMismatch::DISPLAY_GENERATION;
+  if (left.settingsGeneration != right.settingsGeneration)
+    return VideoColorTargetCacheMismatch::SETTINGS_GENERATION;
+  if (left.contextGeneration != right.contextGeneration)
+    return VideoColorTargetCacheMismatch::CONTEXT_GENERATION;
+  if (left.targetWidth != right.targetWidth || left.targetHeight != right.targetHeight)
+    return VideoColorTargetCacheMismatch::TARGET_DIMENSIONS;
+  if (left.targetFormat != right.targetFormat)
+    return VideoColorTargetCacheMismatch::TARGET_FORMAT;
+  return VideoColorTargetCacheMismatch::NONE;
+}
+
+const char* ToString(VideoColorTargetCacheMismatch mismatch)
+{
+  switch (mismatch)
+  {
+    case VideoColorTargetCacheMismatch::NONE:
+      return "none";
+    case VideoColorTargetCacheMismatch::HANDLE:
+      return "handle";
+    case VideoColorTargetCacheMismatch::IDENTITY:
+      return "identity";
+    case VideoColorTargetCacheMismatch::SOURCE_LAYOUT:
+      return "source-layout";
+    case VideoColorTargetCacheMismatch::VISIBLE_CROP:
+      return "visible-crop";
+    case VideoColorTargetCacheMismatch::PROCESSING:
+      return "processing";
+    case VideoColorTargetCacheMismatch::DESIRED_OUTPUT:
+      return "desired-output";
+    case VideoColorTargetCacheMismatch::RENDERER_GENERATION:
+      return "renderer-generation";
+    case VideoColorTargetCacheMismatch::DISPLAY_GENERATION:
+      return "display-generation";
+    case VideoColorTargetCacheMismatch::SETTINGS_GENERATION:
+      return "settings-generation";
+    case VideoColorTargetCacheMismatch::CONTEXT_GENERATION:
+      return "context-generation";
+    case VideoColorTargetCacheMismatch::TARGET_DIMENSIONS:
+      return "target-dimensions";
+    case VideoColorTargetCacheMismatch::TARGET_FORMAT:
+      return "target-format";
+  }
+  return "unknown";
+}
+
 bool IsVideoColorFallbackAllowed(const VideoColorRenderRequest& request,
                                  VideoColorRenderStatus failure)
 {

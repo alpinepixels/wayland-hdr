@@ -4,6 +4,7 @@
  */
 
 #include "cores/VideoPlayer/VideoColorRenderExecution.h"
+#include "cores/VideoPlayer/VideoRenderers/VideoColorRenderDiagnostics.h"
 
 #include <gtest/gtest.h>
 
@@ -139,6 +140,9 @@ TEST(TestVideoColorRenderExecution, CacheKeyTracksExecutionButIgnoresFrameMetada
   changed = original;
   ++changed.handle.generation;
   EXPECT_FALSE(HasSameVideoColorTargetCacheKey(original, changed));
+  EXPECT_EQ(GetVideoColorTargetCacheMismatch(original, changed),
+            VideoColorTargetCacheMismatch::HANDLE);
+  EXPECT_STREQ(ToString(GetVideoColorTargetCacheMismatch(original, changed)), "handle");
 }
 
 TEST(TestVideoColorRenderExecution, ResultCopiesExactQualification)
@@ -151,4 +155,66 @@ TEST(TestVideoColorRenderExecution, ResultCopiesExactQualification)
   EXPECT_EQ(result.rendererGeneration, request.rendererGeneration);
   EXPECT_EQ(result.displayGeneration, request.displayGeneration);
   EXPECT_EQ(result.settingsGeneration, request.settingsGeneration);
+}
+
+TEST(TestVideoColorRenderExecution, DiagnosticsAreTransitionOnlyAndGenerationQualified)
+{
+  auto request = MakeRequest();
+  RENDERER::ColorRenderDiagnosticState state;
+  EXPECT_TRUE(RENDERER::BeginColorRequestDiagnostics(state, request));
+  EXPECT_FALSE(RENDERER::BeginColorRequestDiagnostics(state, request));
+
+  const RENDERER::ColorExecutionDiagnostic success{VideoColorRenderStatus::SUCCESS,
+                                                   RENDERER::ColorExecutionReason::NONE,
+                                                   RENDERER::ColorExecutionStage::TARGET_DRAW};
+  EXPECT_TRUE(RENDERER::RecordColorExecutionDiagnostic(state, request, success));
+  EXPECT_FALSE(RENDERER::RecordColorExecutionDiagnostic(state, request, success));
+
+  auto stale = request;
+  ++stale.handle.generation;
+  EXPECT_FALSE(RENDERER::RecordColorExecutionDiagnostic(
+      state, stale,
+      {VideoColorRenderStatus::RENDER_FAILURE,
+       RENDERER::ColorExecutionReason::PL_RENDER_IMAGE_FAILED,
+       RENDERER::ColorExecutionStage::LIBPLACEBO_RENDER}));
+  EXPECT_EQ(state.execution, success);
+}
+
+TEST(TestVideoColorRenderExecution, DiagnosticsDistinguishCacheAndFinalDrawStages)
+{
+  const auto request = MakeRequest();
+  RENDERER::ColorRenderDiagnosticState state;
+  ASSERT_TRUE(RENDERER::BeginColorRequestDiagnostics(state, request));
+  EXPECT_TRUE(
+      RENDERER::RecordColorCacheDiagnostic(state, request, RENDERER::ColorCacheEvent::CREATE));
+  EXPECT_TRUE(
+      RENDERER::RecordColorCacheDiagnostic(state, request, RENDERER::ColorCacheEvent::REUSE_FIRST));
+  EXPECT_FALSE(
+      RENDERER::RecordColorCacheDiagnostic(state, request, RENDERER::ColorCacheEvent::REUSE_FIRST));
+  EXPECT_TRUE(RENDERER::RecordColorCompositeDiagnostic(
+      state, request, RENDERER::ColorCompositeStage::TARGET_SELECTED));
+  EXPECT_TRUE(RENDERER::RecordColorCompositeDiagnostic(
+      state, request, RENDERER::ColorCompositeStage::TARGET_BOUND));
+  EXPECT_TRUE(RENDERER::RecordColorCompositeDiagnostic(
+      state, request, RENDERER::ColorCompositeStage::QUAD_DRAW_EXECUTED));
+  EXPECT_TRUE(RENDERER::RecordColorCompositeDiagnostic(
+      state, request, RENDERER::ColorCompositeStage::TARGET_DRAW_SUCCEEDED));
+  EXPECT_TRUE(RENDERER::RecordColorCompositeDiagnostic(
+      state, request, RENDERER::ColorCompositeStage::RENDER_UPDATE_COMPLETE));
+  EXPECT_FALSE(RENDERER::RecordColorCompositeDiagnostic(
+      state, request, RENDERER::ColorCompositeStage::RENDER_UPDATE_COMPLETE));
+}
+
+TEST(TestVideoColorRenderExecution, MandatoryP5HasNoFallbackAttempt)
+{
+  auto request = MakeRequest();
+  request.source.classification = VideoSourceClassification::DOLBY_VISION_PROFILE_5;
+  request.processing.dolbyVisionReshape = DolbyVisionReshapeMode::REQUIRED;
+  request.processing.fallback = {};
+  EXPECT_FALSE(IsVideoColorFallbackAllowed(request, VideoColorRenderStatus::SOURCE_IMPORT_FAILURE));
+  EXPECT_FALSE(
+      IsVideoColorFallbackAllowed(request, VideoColorRenderStatus::METADATA_MAPPING_FAILURE));
+  EXPECT_FALSE(IsVideoColorFallbackAllowed(request, VideoColorRenderStatus::RENDER_FAILURE));
+  EXPECT_FALSE(
+      IsVideoColorFallbackAllowed(request, VideoColorRenderStatus::TARGET_RESOURCE_FAILURE));
 }

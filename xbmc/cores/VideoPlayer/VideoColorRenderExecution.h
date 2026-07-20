@@ -48,6 +48,23 @@ struct VideoColorTargetCacheKey
   uint32_t targetFormat{0};
 };
 
+enum class VideoColorTargetCacheMismatch
+{
+  NONE,
+  HANDLE,
+  IDENTITY,
+  SOURCE_LAYOUT,
+  VISIBLE_CROP,
+  PROCESSING,
+  DESIRED_OUTPUT,
+  RENDERER_GENERATION,
+  DISPLAY_GENERATION,
+  SETTINGS_GENERATION,
+  CONTEXT_GENERATION,
+  TARGET_DIMENSIONS,
+  TARGET_FORMAT,
+};
+
 [[nodiscard]] bool IsVideoColorProcessingStateValid(const VideoProcessingColorState& state);
 [[nodiscard]] bool IsVideoColorOutputStateValid(const VideoOutputColorState& state);
 [[nodiscard]] bool ValidateVideoColorRenderRequest(const VideoColorRenderRequest& request,
@@ -58,6 +75,9 @@ struct VideoColorTargetCacheKey
                                          VideoColorCropRectangle& crop);
 [[nodiscard]] bool HasSameVideoColorTargetCacheKey(const VideoColorTargetCacheKey& left,
                                                    const VideoColorTargetCacheKey& right);
+[[nodiscard]] VideoColorTargetCacheMismatch GetVideoColorTargetCacheMismatch(
+    const VideoColorTargetCacheKey& left, const VideoColorTargetCacheKey& right);
+[[nodiscard]] const char* ToString(VideoColorTargetCacheMismatch mismatch);
 [[nodiscard]] bool IsVideoColorFallbackAllowed(const VideoColorRenderRequest& request,
                                                VideoColorRenderStatus failure);
 [[nodiscard]] VideoColorRenderResult MakeVideoColorRenderResult(

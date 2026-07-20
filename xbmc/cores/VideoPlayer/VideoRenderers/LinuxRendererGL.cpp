@@ -498,11 +498,11 @@ void CLinuxRendererGL::AddVideoPicture(const VideoPicture& picture, int index, u
   buf.generation = generation;
   buf.loaded = false;
   buf.colorRenderResult.reset();
+  buf.colorDiagnostics = {};
 
 #ifdef HAVE_LIBPLACEBO
   m_plTargetGeneration[index] = 0;
   m_plTargetValid[index] = false;
-  m_plTargetCacheKey[index].reset();
   m_plTargetCacheKey[index].reset();
 #endif
 
@@ -512,6 +512,10 @@ void CLinuxRendererGL::AddVideoPicture(const VideoPicture& picture, int index, u
 void CLinuxRendererGL::ReleaseBuffer(int idx)
 {
   CPictureBuffer& buf = m_buffers[idx];
+#ifdef HAVE_LIBPLACEBO
+  if (m_plTargetCacheKey[idx])
+    LogColorCache(buf, KODI::VIDEO::RENDERER::ColorCacheEvent::INVALIDATE, "terminal-release");
+#endif
   if (buf.videoBuffer)
   {
     buf.videoBuffer->Release();
@@ -523,6 +527,7 @@ void CLinuxRendererGL::ReleaseBuffer(int idx)
   buf.sourcePacketSequence = 0;
   buf.colorRequest.reset();
   buf.colorRenderResult.reset();
+  buf.colorDiagnostics = {};
 #ifdef HAVE_LIBPLACEBO
   m_plTargetCacheKey[idx].reset();
 #endif
@@ -862,6 +867,7 @@ void CLinuxRendererGL::RenderUpdate(const RenderFrameHandle& handle,
 
 void CLinuxRendererGL::RenderUpdate(int index, int index2, bool clear, unsigned int flags, unsigned int alpha)
 {
+  bool laterRendered = false;
   if (index2 >= 0)
     m_iYUVRenderBuffer = index2;
   else
@@ -975,12 +981,32 @@ void CLinuxRendererGL::RenderUpdate(int index, int index2, bool clear, unsigned 
     if (m_pVideoFilterShader)
       m_pVideoFilterShader->SetAlpha(alpha/255/2);
 
-    Render(flags, m_iYUVRenderBuffer);
+    laterRendered = Render(flags, m_iYUVRenderBuffer);
   }
 
   VerifyGLState();
   glEnable(GL_BLEND);
   glFlush();
+
+#ifdef HAVE_LIBPLACEBO
+  CPictureBuffer& diagnosticBuffer = m_buffers[index];
+  if (diagnosticBuffer.colorRequest &&
+      KODI::VIDEO::RENDERER::RecordColorCompositeDiagnostic(
+          diagnosticBuffer.colorDiagnostics, *diagnosticBuffer.colorRequest,
+          KODI::VIDEO::RENDERER::ColorCompositeStage::RENDER_UPDATE_COMPLETE))
+  {
+    const auto& request = *diagnosticBuffer.colorRequest;
+    CLog::Log(LOGDEBUG,
+              "COLOR-COMPOSITE stage=render-update-complete rendered={} clear={} alpha={} "
+              "flags={:#x} guiLayer={} hdrComposite={} laterPastDraw={} identity={}:{}:{} "
+              "handle={} generations={}/{}/{}",
+              index2 >= 0 ? laterRendered : rendered, clear, alpha, flags, IsGuiLayer(),
+              winSystem && winSystem->IsHdrComposite(), index2 >= 0, request.identity.epoch,
+              request.identity.sequence, request.identity.timelineGeneration,
+              request.handle.ToString(), request.rendererGeneration, request.displayGeneration,
+              request.settingsGeneration);
+  }
+#endif
 }
 
 void CLinuxRendererGL::ClearBackBuffer()
@@ -1583,16 +1609,35 @@ void CLinuxRendererGL::RenderSinglePass(int index, int field)
   if (ShouldExecuteQualifiedColorRequest(buf) && field == FIELD_FULL)
   {
     const auto request = *buf.colorRequest;
+    LogColorRequest(buf);
     const RenderFrameHandle slotHandle{index, buf.generation};
-    if (!KODI::VIDEO::ValidateVideoColorRenderRequest(request, slotHandle, buf.identity) ||
-        field != FIELD_FULL)
+    if (!KODI::VIDEO::ValidateVideoColorRenderRequest(request, slotHandle, buf.identity))
     {
       buf.colorRenderResult = KODI::VIDEO::MakeVideoColorRenderResult(
           request, KODI::VIDEO::VideoColorRenderStatus::STALE_PRESENTATION);
+      using namespace KODI::VIDEO::RENDERER;
+      ColorExecutionReason reason = ColorExecutionReason::REQUEST_NOT_CURRENT;
+      if (request.scanMode != KODI::VIDEO::SourceScanMode::PROGRESSIVE)
+        reason = ColorExecutionReason::NON_PROGRESSIVE;
+      else if (!request.source.IsStructurallyValid())
+        reason = ColorExecutionReason::INVALID_SOURCE_STATE;
+      else if (!KODI::VIDEO::IsVideoColorProcessingStateValid(request.processing))
+        reason = ColorExecutionReason::INVALID_PROCESSING_STATE;
+      else if (!KODI::VIDEO::IsVideoColorOutputStateValid(request.desiredOutput))
+        reason = ColorExecutionReason::INVALID_OUTPUT_STATE;
+      LogColorExecution(buf, buf.colorRenderResult->status, reason,
+                        ColorExecutionStage::REQUEST_VALIDATION);
       return;
     }
 
     buf.colorRenderResult = ExecuteColorRenderRequest(index, buf, planes);
+    LogColorExecution(buf, buf.colorRenderResult->status,
+                      buf.colorRenderResult->status == KODI::VIDEO::VideoColorRenderStatus::SUCCESS
+                          ? KODI::VIDEO::RENDERER::ColorExecutionReason::NONE
+                          : m_lastColorExecutionReason,
+                      buf.colorRenderResult->status == KODI::VIDEO::VideoColorRenderStatus::SUCCESS
+                          ? KODI::VIDEO::RENDERER::ColorExecutionStage::LIBPLACEBO_RENDER
+                          : m_lastColorExecutionStage);
     if (buf.colorRenderResult->status != KODI::VIDEO::VideoColorRenderStatus::SUCCESS &&
         buf.colorRenderResult->status != KODI::VIDEO::VideoColorRenderStatus::SAFE_FALLBACK_USED &&
         request.processing.fallback.mode == KODI::VIDEO::VideoColorFallbackMode::LEGACY_DIRECT &&
@@ -1601,6 +1646,22 @@ void CLinuxRendererGL::RenderSinglePass(int index, int field)
       RenderSinglePassLegacy(index, field);
       buf.colorRenderResult = KODI::VIDEO::MakeVideoColorRenderResult(
           request, KODI::VIDEO::VideoColorRenderStatus::SAFE_FALLBACK_USED);
+      if (KODI::VIDEO::RENDERER::RecordColorFallbackDiagnostic(buf.colorDiagnostics, request, true,
+                                                               true))
+        CLog::Log(LOGDEBUG,
+                  "COLOR-FALLBACK originalStatus={} reason={} mode={} trigger={} authorised=yes "
+                  "attempted=yes succeeded=yes identity={}:{}:{} handle={} generations={}/{}/{}",
+                  KODI::VIDEO::RENDERER::ToString(m_lastColorRenderFailure),
+                  KODI::VIDEO::RENDERER::ToString(m_lastColorExecutionReason),
+                  static_cast<int>(request.processing.fallback.mode),
+                  static_cast<unsigned int>(request.processing.fallback.allowedTriggers),
+                  request.identity.epoch, request.identity.sequence,
+                  request.identity.timelineGeneration, request.handle.ToString(),
+                  request.rendererGeneration, request.displayGeneration,
+                  request.settingsGeneration);
+      LogColorExecution(buf, buf.colorRenderResult->status,
+                        KODI::VIDEO::RENDERER::ColorExecutionReason::NONE,
+                        KODI::VIDEO::RENDERER::ColorExecutionStage::FALLBACK_EXECUTION);
       ReportRenderMethodChanged(RENDER_METHOD_GLSL);
       return;
     }
@@ -1609,11 +1670,20 @@ void CLinuxRendererGL::RenderSinglePass(int index, int field)
     {
       if (m_plTargetTex[index] && m_plTargetValid[index])
       {
-        RenderLibplaceboTarget(index);
+        LogColorComposite(buf, KODI::VIDEO::RENDERER::ColorCompositeStage::TARGET_SELECTED);
+        if (!RenderLibplaceboTarget(index))
+          LogColorExecution(buf, KODI::VIDEO::VideoColorRenderStatus::RENDER_FAILURE,
+                            KODI::VIDEO::RENDERER::ColorExecutionReason::FINAL_TARGET_DRAW_FAILED,
+                            KODI::VIDEO::RENDERER::ColorExecutionStage::TARGET_DRAW);
         ReportRenderMethodChanged(RENDER_METHOD_LIBPLACEBO);
       }
       else
+      {
+        LogColorExecution(buf, KODI::VIDEO::VideoColorRenderStatus::TARGET_RESOURCE_FAILURE,
+                          KODI::VIDEO::RENDERER::ColorExecutionReason::TARGET_NOT_VALID,
+                          KODI::VIDEO::RENDERER::ColorExecutionStage::TARGET_SELECTION);
         ReportRenderMethodChanged(RENDER_METHOD_GLSL);
+      }
     }
     return;
   }
@@ -2149,7 +2219,7 @@ void CLinuxRendererGL::RenderFromFBO()
 }
 
 #ifdef HAVE_LIBPLACEBO
-void CLinuxRendererGL::RenderLibplaceboTarget(int index)
+bool CLinuxRendererGL::RenderLibplaceboTarget(int index)
 {
   static bool loggedTargetDrawError = false;
 
@@ -2162,11 +2232,17 @@ void CLinuxRendererGL::RenderLibplaceboTarget(int index)
                 index, m_plTargetTex[index], m_pVideoFilterShader != nullptr);
       loggedTargetDrawError = true;
     }
-    return;
+    if (m_buffers[index].colorRequest)
+      LogColorExecution(m_buffers[index], KODI::VIDEO::VideoColorRenderStatus::RENDER_FAILURE,
+                        KODI::VIDEO::RENDERER::ColorExecutionReason::FINAL_TARGET_DRAW_SKIPPED,
+                        KODI::VIDEO::RENDERER::ColorExecutionStage::TARGET_SELECTION);
+    return false;
   }
 
   glActiveTexture(GL_TEXTURE0);
   glBindTexture(GL_TEXTURE_2D, m_plTargetTex[index]);
+  if (m_buffers[index].colorRequest)
+    LogColorComposite(m_buffers[index], KODI::VIDEO::RENDERER::ColorCompositeStage::TARGET_BOUND);
 
   GLint filter = GL_LINEAR;
 
@@ -2193,7 +2269,11 @@ void CLinuxRendererGL::RenderLibplaceboTarget(int index)
       loggedTargetDrawError = true;
     }
     glBindTexture(GL_TEXTURE_2D, 0);
-    return;
+    if (m_buffers[index].colorRequest)
+      LogColorExecution(m_buffers[index], KODI::VIDEO::VideoColorRenderStatus::RENDER_FAILURE,
+                        KODI::VIDEO::RENDERER::ColorExecutionReason::FINAL_TARGET_DRAW_FAILED,
+                        KODI::VIDEO::RENDERER::ColorExecutionStage::TARGET_BIND);
+    return false;
   }
 
   GLubyte idx[4] = {0, 1, 3, 2};
@@ -2241,6 +2321,9 @@ void CLinuxRendererGL::RenderLibplaceboTarget(int index)
   glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, indexVBO);
   glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(idx), idx, GL_STATIC_DRAW);
   glDrawElements(GL_TRIANGLE_STRIP, 4, GL_UNSIGNED_BYTE, nullptr);
+  if (m_buffers[index].colorRequest)
+    LogColorComposite(m_buffers[index],
+                      KODI::VIDEO::RENDERER::ColorCompositeStage::QUAD_DRAW_EXECUTED);
 
   const GLenum drawError = glGetError();
 
@@ -2262,6 +2345,10 @@ void CLinuxRendererGL::RenderLibplaceboTarget(int index)
   m_pVideoFilterShader->Disable();
 
   glBindTexture(GL_TEXTURE_2D, 0);
+  if (drawError == GL_NO_ERROR && m_buffers[index].colorRequest)
+    LogColorComposite(m_buffers[index],
+                      KODI::VIDEO::RENDERER::ColorCompositeStage::TARGET_DRAW_SUCCEEDED);
+  return drawError == GL_NO_ERROR;
 }
 #endif
 
@@ -2520,6 +2607,9 @@ bool CLinuxRendererGL::CreateTexture(int index)
 #ifdef HAVE_LIBPLACEBO
 void CLinuxRendererGL::DeleteLibplaceboTarget(int index)
 {
+  if (m_plTargetCacheKey[index])
+    LogColorCache(m_buffers[index], KODI::VIDEO::RENDERER::ColorCacheEvent::INVALIDATE,
+                  "target-delete");
   if (m_plTargetFbo[index])
   {
     glDeleteFramebuffers(1, &m_plTargetFbo[index]);
@@ -3558,6 +3648,94 @@ void CLinuxRendererGL::CheckVideoParameters(int index)
   }
 }
 #ifdef HAVE_LIBPLACEBO
+void CLinuxRendererGL::LogColorRequest(CPictureBuffer& buf)
+{
+  if (!buf.colorRequest ||
+      !KODI::VIDEO::RENDERER::BeginColorRequestDiagnostics(buf.colorDiagnostics, *buf.colorRequest))
+    return;
+
+  const auto& request = *buf.colorRequest;
+  const auto& layout = request.source.layout;
+  const auto& packing = layout.packing;
+  CLog::Log(LOGDEBUG,
+            "COLOR-REQUEST identity={}:{}:{} handle={} source={} dvProfile={} processing={} "
+            "reshape={} dynamic={} toneMap={}/{}/{} fallback={}/{} layout={}:{}x{} planes={} "
+            "packing={}/{}/{} alignment={} crop={},{},{},{} output={} generations={}/{}/{}",
+            request.identity.epoch, request.identity.sequence, request.identity.timelineGeneration,
+            request.handle.ToString(), KODI::VIDEO::ToString(request.source.classification),
+            request.source.dolbyVision ? request.source.dolbyVision->profile : 0,
+            static_cast<int>(request.processing.path),
+            static_cast<int>(request.processing.dolbyVisionReshape),
+            static_cast<int>(request.processing.dynamicMetadata),
+            static_cast<int>(request.processing.toneMap),
+            static_cast<int>(request.processing.toneMapMethod), request.processing.toneMapParameter,
+            static_cast<int>(request.processing.fallback.mode),
+            static_cast<unsigned int>(request.processing.fallback.allowedTriggers),
+            KODI::VIDEO::ToString(layout.kind), layout.decodedWidth, layout.decodedHeight,
+            layout.planeCount, packing.sampleDepth, packing.storageDepth, packing.bitShift,
+            static_cast<int>(packing.alignment), request.visibleCrop.left, request.visibleCrop.top,
+            request.visibleCrop.right, request.visibleCrop.bottom,
+            static_cast<int>(request.desiredOutput.encoding), request.rendererGeneration,
+            request.displayGeneration, request.settingsGeneration);
+}
+
+void CLinuxRendererGL::LogColorExecution(CPictureBuffer& buf,
+                                         KODI::VIDEO::VideoColorRenderStatus status,
+                                         KODI::VIDEO::RENDERER::ColorExecutionReason reason,
+                                         KODI::VIDEO::RENDERER::ColorExecutionStage stage)
+{
+  if (!buf.colorRequest)
+    return;
+  const auto& request = *buf.colorRequest;
+  if (!KODI::VIDEO::RENDERER::RecordColorExecutionDiagnostic(buf.colorDiagnostics, request,
+                                                             {status, reason, stage}))
+    return;
+  const auto level = status == KODI::VIDEO::VideoColorRenderStatus::SUCCESS ? LOGDEBUG : LOGWARNING;
+  CLog::Log(level,
+            "COLOR-EXECUTION status={} reason={} stage={} identity={}:{}:{} handle={} "
+            "generations={}/{}/{} targetValid={}",
+            KODI::VIDEO::RENDERER::ToString(status), KODI::VIDEO::RENDERER::ToString(reason),
+            KODI::VIDEO::RENDERER::ToString(stage), request.identity.epoch,
+            request.identity.sequence, request.identity.timelineGeneration,
+            request.handle.ToString(), request.rendererGeneration, request.displayGeneration,
+            request.settingsGeneration,
+            request.handle.QueueIndexValid(NUM_BUFFERS) && m_plTargetValid[request.handle.index]);
+}
+
+void CLinuxRendererGL::LogColorCache(CPictureBuffer& buf,
+                                     KODI::VIDEO::RENDERER::ColorCacheEvent event,
+                                     const char* mismatch)
+{
+  if (!buf.colorRequest || !KODI::VIDEO::RENDERER::RecordColorCacheDiagnostic(
+                               buf.colorDiagnostics, *buf.colorRequest, event))
+    return;
+  const auto& request = *buf.colorRequest;
+  CLog::Log(LOGDEBUG,
+            "COLOR-CACHE event={} mismatch={} contextGeneration={} identity={}:{}:{} handle={} "
+            "generations={}/{}/{}",
+            KODI::VIDEO::RENDERER::ToString(event), mismatch, m_plExecutionContextGeneration,
+            request.identity.epoch, request.identity.sequence, request.identity.timelineGeneration,
+            request.handle.ToString(), request.rendererGeneration, request.displayGeneration,
+            request.settingsGeneration);
+}
+
+void CLinuxRendererGL::LogColorComposite(CPictureBuffer& buf,
+                                         KODI::VIDEO::RENDERER::ColorCompositeStage stage)
+{
+  if (!buf.colorRequest || !KODI::VIDEO::RENDERER::RecordColorCompositeDiagnostic(
+                               buf.colorDiagnostics, *buf.colorRequest, stage))
+    return;
+  const auto& request = *buf.colorRequest;
+  CLog::Log(LOGDEBUG,
+            "COLOR-COMPOSITE stage={} configured={} validated={} targetValid={} targetTex={} "
+            "identity={}:{}:{} handle={} generations={}/{}/{}",
+            KODI::VIDEO::RENDERER::ToString(stage), m_bConfigured, m_bValidated,
+            m_plTargetValid[request.handle.index], m_plTargetTex[request.handle.index],
+            request.identity.epoch, request.identity.sequence, request.identity.timelineGeneration,
+            request.handle.ToString(), request.rendererGeneration, request.displayGeneration,
+            request.settingsGeneration);
+}
+
 CLinuxRendererGL::LibplaceboRenderMode CLinuxRendererGL::GetLibplaceboRenderMode() const
 {
   const int method =
@@ -3616,7 +3794,7 @@ bool CLinuxRendererGL::ShouldRenderWithLibplacebo(const CPictureBuffer& buf) con
 bool CLinuxRendererGL::BuildLibplaceboSourceFrame(CPictureBuffer& buf,
                                                   CYuvPlane (&planes)[YuvImage::MAX_PLANES],
                                                   pl_tex (&wrapped)[3],
-                                                  pl_frame& image) const
+                                                  pl_frame& image)
 {
   image = {};
   image.num_planes = GetLibplaceboSourcePlanes();
@@ -3717,7 +3895,14 @@ bool CLinuxRendererGL::BuildLibplaceboSourceFrame(CPictureBuffer& buf,
     {
       const auto& reshape = request->source.dolbyVisionReshape;
       if (!reshape.IsComplete())
+      {
+        m_lastColorExecutionReason =
+            reshape.status == KODI::VIDEO::DolbyVisionReshapeStatus::ABSENT
+                ? KODI::VIDEO::RENDERER::ColorExecutionReason::DV_RESHAPE_ABSENT
+                : KODI::VIDEO::RENDERER::ColorExecutionReason::DV_RESHAPE_INVALID;
+        m_lastColorExecutionStage = KODI::VIDEO::RENDERER::ColorExecutionStage::DV_MAPPING;
         return false;
+      }
       buf.plDoviMetadata = {};
       std::copy(reshape.nonlinearOffsets.begin(), reshape.nonlinearOffsets.end(),
                 buf.plDoviMetadata.nonlinear_offset);
@@ -3755,11 +3940,21 @@ bool CLinuxRendererGL::BuildLibplaceboSourceFrame(CPictureBuffer& buf,
     {
       const auto& metadata = request->source.dynamicMetadata.hdr10Plus;
       if (!metadata.HasUsableDynamicMetadata())
+      {
+        m_lastColorExecutionReason =
+            KODI::VIDEO::RENDERER::ColorExecutionReason::HDR10PLUS_PARSE_FAILED;
+        m_lastColorExecutionStage = KODI::VIDEO::RENDERER::ColorExecutionStage::HDR10PLUS_MAPPING;
         return false;
+      }
       AVDynamicHDRPlus parsed{};
       if (av_dynamic_hdr_plus_from_t35(&parsed, metadata.payload.data(), metadata.payload.size()) <
           0)
+      {
+        m_lastColorExecutionReason =
+            KODI::VIDEO::RENDERER::ColorExecutionReason::HDR10PLUS_PARSE_FAILED;
+        m_lastColorExecutionStage = KODI::VIDEO::RENDERER::ColorExecutionStage::HDR10PLUS_MAPPING;
         return false;
+      }
       const pl_av_hdr_metadata mapped{nullptr, nullptr, &parsed};
       pl_map_hdr_metadata(&image.color.hdr, &mapped);
     }
@@ -3820,7 +4015,11 @@ bool CLinuxRendererGL::BuildLibplaceboSourceFrame(CPictureBuffer& buf,
         static_cast<uint8_t>(GetLibplaceboBitShift(buf))};
     KODI::VIDEO::VideoColorCropRectangle crop;
     if (!KODI::VIDEO::ResolveVideoColorCrop(*request, backend, crop))
+    {
+      m_lastColorExecutionReason = KODI::VIDEO::RENDERER::ColorExecutionReason::INVALID_CROP;
+      m_lastColorExecutionStage = KODI::VIDEO::RENDERER::ColorExecutionStage::CROP_VALIDATION;
       return false;
+    }
     image.crop = {static_cast<float>(crop.x0), static_cast<float>(crop.y0),
                   static_cast<float>(crop.x1), static_cast<float>(crop.y1)};
   }
@@ -3913,6 +4112,9 @@ bool CLinuxRendererGL::RenderWithLibplacebo(int index,
                                             CYuvPlane (&planes)[YuvImage::MAX_PLANES])
 {
   m_lastColorRenderFailure = KODI::VIDEO::VideoColorRenderStatus::SOURCE_IMPORT_FAILURE;
+  m_lastColorExecutionReason =
+      KODI::VIDEO::RENDERER::ColorExecutionReason::SOURCE_TEXTURE_WRAP_FAILED;
+  m_lastColorExecutionStage = KODI::VIDEO::RENDERER::ColorExecutionStage::SOURCE_TEXTURE_WRAP;
 
   pl_gpu gpu = m_plQualifiedGpu;
   pl_renderer renderer = m_plQualifiedRenderer;
@@ -4060,7 +4262,12 @@ bool CLinuxRendererGL::RenderWithLibplacebo(int index,
     if (!targetTex)
       glGenTextures(1, &targetTex);
     if (!targetTex)
+    {
       m_lastColorRenderFailure = KODI::VIDEO::VideoColorRenderStatus::TARGET_RESOURCE_FAILURE;
+      m_lastColorExecutionReason =
+          KODI::VIDEO::RENDERER::ColorExecutionReason::TARGET_TEXTURE_CREATE_FAILED;
+      m_lastColorExecutionStage = KODI::VIDEO::RENDERER::ColorExecutionStage::TARGET_TEXTURE;
+    }
 
     while (glGetError() != GL_NO_ERROR)
     {
@@ -4116,6 +4323,10 @@ bool CLinuxRendererGL::RenderWithLibplacebo(int index,
         if (!BuildLibplaceboTargetFrame(buf, planes, targetWrapped, target))
         {
           m_lastColorRenderFailure = KODI::VIDEO::VideoColorRenderStatus::METADATA_MAPPING_FAILURE;
+          m_lastColorExecutionReason =
+              KODI::VIDEO::RENDERER::ColorExecutionReason::INVALID_OUTPUT_STATE;
+          m_lastColorExecutionStage =
+              KODI::VIDEO::RENDERER::ColorExecutionStage::SOURCE_TRANSLATION;
           pl_tex_destroy(gpu, &targetWrapped);
           goto restore;
         }
@@ -4153,6 +4364,12 @@ bool CLinuxRendererGL::RenderWithLibplacebo(int index,
               colorMap.tone_mapping_function = &pl_tone_map_hable;
               break;
             default:
+              m_lastColorRenderFailure =
+                  KODI::VIDEO::VideoColorRenderStatus::METADATA_MAPPING_FAILURE;
+              m_lastColorExecutionReason =
+                  KODI::VIDEO::RENDERER::ColorExecutionReason::INVALID_PROCESSING_STATE;
+              m_lastColorExecutionStage =
+                  KODI::VIDEO::RENDERER::ColorExecutionStage::SOURCE_TRANSLATION;
               pl_tex_destroy(gpu, &targetWrapped);
               goto restore;
           }
@@ -4164,6 +4381,9 @@ bool CLinuxRendererGL::RenderWithLibplacebo(int index,
         if (!renderOk)
         {
           m_lastColorRenderFailure = KODI::VIDEO::VideoColorRenderStatus::RENDER_FAILURE;
+          m_lastColorExecutionReason =
+              KODI::VIDEO::RENDERER::ColorExecutionReason::PL_RENDER_IMAGE_FAILED;
+          m_lastColorExecutionStage = KODI::VIDEO::RENDERER::ColorExecutionStage::LIBPLACEBO_RENDER;
           CLog::Log(LOGERROR, "LIBPLACEBO: pl_render_image failed");
         }
 
@@ -4206,12 +4426,17 @@ bool CLinuxRendererGL::RenderWithLibplacebo(int index,
       else
       {
         m_lastColorRenderFailure = KODI::VIDEO::VideoColorRenderStatus::TARGET_RESOURCE_FAILURE;
+        m_lastColorExecutionReason =
+            KODI::VIDEO::RENDERER::ColorExecutionReason::TARGET_TEXTURE_WRAP_FAILED;
+        m_lastColorExecutionStage = KODI::VIDEO::RENDERER::ColorExecutionStage::TARGET_TEXTURE_WRAP;
         CLog::Log(LOGERROR, "LIBPLACEBO: target wrap FAILED");
       }
     }
     else
     {
       m_lastColorRenderFailure = KODI::VIDEO::VideoColorRenderStatus::TARGET_RESOURCE_FAILURE;
+      m_lastColorExecutionReason = KODI::VIDEO::RENDERER::ColorExecutionReason::TARGET_FBO_FAILED;
+      m_lastColorExecutionStage = KODI::VIDEO::RENDERER::ColorExecutionStage::TARGET_FBO;
       CLog::Log(LOGERROR, "LIBPLACEBO: target FBO incomplete status={:#x}", fboStatus);
     }
 
@@ -4260,7 +4485,12 @@ KODI::VIDEO::VideoColorRenderResult CLinuxRendererGL::ExecuteColorRenderRequest(
        request.processing.toneMapParameter != 1.0) ||
       (request.processing.toneMapMethod == KODI::VIDEO::VideoToneMapMethod::REINHARD &&
        request.processing.toneMapParameter >= 1.0))
+  {
+    m_lastColorExecutionReason =
+        KODI::VIDEO::RENDERER::ColorExecutionReason::INVALID_PROCESSING_STATE;
+    m_lastColorExecutionStage = KODI::VIDEO::RENDERER::ColorExecutionStage::SOURCE_VALIDATION;
     return result(KODI::VIDEO::VideoColorRenderStatus::METADATA_MAPPING_FAILURE);
+  }
 
   const int sourcePlanes = GetLibplaceboSourcePlanes();
   KODI::VIDEO::VideoColorBackendLayout backend{
@@ -4273,7 +4503,26 @@ KODI::VIDEO::VideoColorRenderResult CLinuxRendererGL::ExecuteColorRenderRequest(
       static_cast<uint8_t>(GetLibplaceboBitShift(buf))};
   KODI::VIDEO::VideoColorCropRectangle crop;
   if (!KODI::VIDEO::ResolveVideoColorCrop(request, backend, crop))
+  {
+    if (backend.kind != request.source.layout.kind)
+      m_lastColorExecutionReason =
+          KODI::VIDEO::RENDERER::ColorExecutionReason::BACKEND_LAYOUT_MISMATCH;
+    else if (backend.planeCount != request.source.layout.planeCount)
+      m_lastColorExecutionReason =
+          KODI::VIDEO::RENDERER::ColorExecutionReason::PLANE_COUNT_MISMATCH;
+    else if (backend.sampleDepth != request.source.layout.packing.sampleDepth ||
+             backend.storageDepth != request.source.layout.packing.storageDepth ||
+             backend.bitShift != request.source.layout.packing.bitShift)
+      m_lastColorExecutionReason = KODI::VIDEO::RENDERER::ColorExecutionReason::PACKING_MISMATCH;
+    else if (backend.lumaWidth < request.source.layout.decodedWidth ||
+             backend.lumaHeight < request.source.layout.decodedHeight)
+      m_lastColorExecutionReason =
+          KODI::VIDEO::RENDERER::ColorExecutionReason::LUMA_ALLOCATION_TOO_SMALL;
+    else
+      m_lastColorExecutionReason = KODI::VIDEO::RENDERER::ColorExecutionReason::INVALID_CROP;
+    m_lastColorExecutionStage = KODI::VIDEO::RENDERER::ColorExecutionStage::CROP_VALIDATION;
     return result(KODI::VIDEO::VideoColorRenderStatus::SOURCE_IMPORT_FAILURE);
+  }
 
   const KODI::VIDEO::VideoColorTargetCacheKey key{request.handle,
                                                   request.identity,
@@ -4290,12 +4539,23 @@ KODI::VIDEO::VideoColorRenderResult CLinuxRendererGL::ExecuteColorRenderRequest(
                                                   GL_RGBA16F};
   if (m_plTargetValid[index] && m_plTargetCacheKey[index] &&
       KODI::VIDEO::HasSameVideoColorTargetCacheKey(*m_plTargetCacheKey[index], key))
+  {
+    LogColorCache(buf, KODI::VIDEO::RENDERER::ColorCacheEvent::REUSE_FIRST, "none");
     return result(buf.colorRenderResult &&
                           buf.colorRenderResult->status ==
                               KODI::VIDEO::VideoColorRenderStatus::SAFE_FALLBACK_USED
                       ? KODI::VIDEO::VideoColorRenderStatus::SAFE_FALLBACK_USED
                       : KODI::VIDEO::VideoColorRenderStatus::SUCCESS);
+  }
 
+  const bool replacingCache = m_plTargetCacheKey[index].has_value() || m_plTargetValid[index];
+  const char* cacheMismatch =
+      m_plTargetCacheKey[index]
+          ? KODI::VIDEO::ToString(
+                KODI::VIDEO::GetVideoColorTargetCacheMismatch(*m_plTargetCacheKey[index], key))
+          : "missing-key";
+  if (replacingCache)
+    LogColorCache(buf, KODI::VIDEO::RENDERER::ColorCacheEvent::INVALIDATE, cacheMismatch);
   m_plTargetValid[index] = false;
   m_plTargetCacheKey[index].reset();
   if (RenderWithLibplacebo(index, buf, planes))
@@ -4304,13 +4564,32 @@ KODI::VIDEO::VideoColorRenderResult CLinuxRendererGL::ExecuteColorRenderRequest(
     m_plTargetGeneration[index] = request.handle.generation;
     m_plTargetCacheKey[index] = key;
     m_sourceTextureReadThisRender[index] = true;
+    LogColorCache(buf,
+                  replacingCache ? KODI::VIDEO::RENDERER::ColorCacheEvent::REBUILD
+                                 : KODI::VIDEO::RENDERER::ColorCacheEvent::CREATE,
+                  replacingCache ? cacheMismatch : "none");
     return result(KODI::VIDEO::VideoColorRenderStatus::SUCCESS);
   }
 
   const auto failure = m_lastColorRenderFailure;
-  if (!KODI::VIDEO::IsVideoColorFallbackAllowed(request, failure) ||
+  const bool fallbackAllowed = KODI::VIDEO::IsVideoColorFallbackAllowed(request, failure);
+  if (!fallbackAllowed ||
       request.processing.fallback.mode == KODI::VIDEO::VideoColorFallbackMode::LEGACY_DIRECT)
+  {
+    if (KODI::VIDEO::RENDERER::RecordColorFallbackDiagnostic(buf.colorDiagnostics, request, false,
+                                                             false))
+      CLog::Log(LOGDEBUG,
+                "COLOR-FALLBACK originalStatus={} reason={} mode={} trigger={} authorised={} "
+                "attempted=no succeeded=no identity={}:{}:{} handle={} generations={}/{}/{}",
+                KODI::VIDEO::RENDERER::ToString(failure),
+                KODI::VIDEO::RENDERER::ToString(m_lastColorExecutionReason),
+                static_cast<int>(request.processing.fallback.mode),
+                static_cast<unsigned int>(request.processing.fallback.allowedTriggers),
+                fallbackAllowed, request.identity.epoch, request.identity.sequence,
+                request.identity.timelineGeneration, request.handle.ToString(),
+                request.rendererGeneration, request.displayGeneration, request.settingsGeneration);
     return result(failure);
+  }
 
   auto fallbackRequest = request;
   if (request.processing.fallback.mode == KODI::VIDEO::VideoColorFallbackMode::COMPATIBLE_DV_BASE)
@@ -4322,18 +4601,51 @@ KODI::VIDEO::VideoColorRenderResult CLinuxRendererGL::ExecuteColorRenderRequest(
   else if (request.processing.fallback.mode == KODI::VIDEO::VideoColorFallbackMode::STATIC_HDR10)
     fallbackRequest.processing.dynamicMetadata = KODI::VIDEO::DynamicMetadataMode::NONE;
   else
+  {
+    m_lastColorExecutionReason =
+        KODI::VIDEO::RENDERER::ColorExecutionReason::FALLBACK_NOT_AUTHORIZED;
+    m_lastColorExecutionStage = KODI::VIDEO::RENDERER::ColorExecutionStage::FALLBACK_CLASSIFICATION;
     return result(failure);
+  }
 
   buf.colorRequest = fallbackRequest;
   const bool fallbackSucceeded = RenderWithLibplacebo(index, buf, planes);
   buf.colorRequest = request;
   if (!fallbackSucceeded)
+  {
+    if (KODI::VIDEO::RENDERER::RecordColorFallbackDiagnostic(buf.colorDiagnostics, request, true,
+                                                             false))
+      CLog::Log(LOGWARNING,
+                "COLOR-FALLBACK originalStatus={} reason={} mode={} trigger={} authorised=yes "
+                "attempted=yes succeeded=no identity={}:{}:{} handle={} generations={}/{}/{}",
+                KODI::VIDEO::RENDERER::ToString(failure),
+                KODI::VIDEO::RENDERER::ToString(m_lastColorExecutionReason),
+                static_cast<int>(request.processing.fallback.mode),
+                static_cast<unsigned int>(request.processing.fallback.allowedTriggers),
+                request.identity.epoch, request.identity.sequence,
+                request.identity.timelineGeneration, request.handle.ToString(),
+                request.rendererGeneration, request.displayGeneration, request.settingsGeneration);
+    m_lastColorExecutionReason = KODI::VIDEO::RENDERER::ColorExecutionReason::FALLBACK_FAILED;
+    m_lastColorExecutionStage = KODI::VIDEO::RENDERER::ColorExecutionStage::FALLBACK_EXECUTION;
     return result(m_lastColorRenderFailure);
+  }
 
   m_plTargetValid[index] = true;
   m_plTargetGeneration[index] = request.handle.generation;
   m_plTargetCacheKey[index] = key;
   m_sourceTextureReadThisRender[index] = true;
+  if (KODI::VIDEO::RENDERER::RecordColorFallbackDiagnostic(buf.colorDiagnostics, request, true,
+                                                           true))
+    CLog::Log(LOGDEBUG,
+              "COLOR-FALLBACK originalStatus={} reason={} mode={} trigger={} authorised=yes "
+              "attempted=yes succeeded=yes identity={}:{}:{} handle={} generations={}/{}/{}",
+              KODI::VIDEO::RENDERER::ToString(failure),
+              KODI::VIDEO::RENDERER::ToString(m_lastColorExecutionReason),
+              static_cast<int>(request.processing.fallback.mode),
+              static_cast<unsigned int>(request.processing.fallback.allowedTriggers),
+              request.identity.epoch, request.identity.sequence,
+              request.identity.timelineGeneration, request.handle.ToString(),
+              request.rendererGeneration, request.displayGeneration, request.settingsGeneration);
   return result(KODI::VIDEO::VideoColorRenderStatus::SAFE_FALLBACK_USED);
 }
 #endif

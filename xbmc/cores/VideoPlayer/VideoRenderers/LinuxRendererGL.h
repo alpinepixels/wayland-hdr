@@ -12,6 +12,7 @@
 #include "ColorManager.h"
 #include "FrameBufferObject.h"
 #include "RenderInfo.h"
+#include "VideoColorRenderDiagnostics.h"
 #include "cores/VideoPlayer/DVDCodecs/Video/VideoFrameIdentity.h"
 #include "cores/VideoPlayer/VideoColorRenderExecution.h"
 #include "cores/VideoSettings.h"
@@ -256,6 +257,7 @@ protected:
     std::vector<uint8_t> doviMetadataBlob;
     std::optional<KODI::VIDEO::VideoColorRenderRequest> colorRequest;
     std::optional<KODI::VIDEO::VideoColorRenderResult> colorRenderResult;
+    KODI::VIDEO::RENDERER::ColorRenderDiagnosticState colorDiagnostics;
     pl_dovi_metadata plDoviMetadata{};
   };
 
@@ -279,7 +281,7 @@ protected:
   bool BuildLibplaceboSourceFrame(CPictureBuffer& buf,
                                   CYuvPlane (&planes)[YuvImage::MAX_PLANES],
                                   pl_tex (&wrapped)[3],
-                                  pl_frame& image) const;
+                                  pl_frame& image);
   bool BuildLibplaceboTargetFrame(const CPictureBuffer& buf,
                                   CYuvPlane (&planes)[YuvImage::MAX_PLANES],
                                   pl_tex targetWrapped,
@@ -289,7 +291,16 @@ protected:
                             CYuvPlane (&planes)[YuvImage::MAX_PLANES]);
   KODI::VIDEO::VideoColorRenderResult ExecuteColorRenderRequest(
       int index, CPictureBuffer& buf, CYuvPlane (&planes)[YuvImage::MAX_PLANES]);
-  void RenderLibplaceboTarget(int index);
+  bool RenderLibplaceboTarget(int index);
+  void LogColorRequest(CPictureBuffer& buf);
+  void LogColorExecution(CPictureBuffer& buf,
+                         KODI::VIDEO::VideoColorRenderStatus status,
+                         KODI::VIDEO::RENDERER::ColorExecutionReason reason,
+                         KODI::VIDEO::RENDERER::ColorExecutionStage stage);
+  void LogColorCache(CPictureBuffer& buf,
+                     KODI::VIDEO::RENDERER::ColorCacheEvent event,
+                     const char* mismatch);
+  void LogColorComposite(CPictureBuffer& buf, KODI::VIDEO::RENDERER::ColorCompositeStage stage);
 
   GLuint m_plTargetTex[NUM_BUFFERS] = {};
   GLuint m_plTargetFbo[NUM_BUFFERS] = {};
@@ -306,6 +317,10 @@ protected:
   pl_renderer m_plQualifiedRenderer{nullptr};
   KODI::VIDEO::VideoColorRenderStatus m_lastColorRenderFailure{
       KODI::VIDEO::VideoColorRenderStatus::RENDER_FAILURE};
+  KODI::VIDEO::RENDERER::ColorExecutionReason m_lastColorExecutionReason{
+      KODI::VIDEO::RENDERER::ColorExecutionReason::NONE};
+  KODI::VIDEO::RENDERER::ColorExecutionStage m_lastColorExecutionStage{
+      KODI::VIDEO::RENDERER::ColorExecutionStage::LIBPLACEBO_RENDER};
 #endif
 
   // YUV decoder textures
