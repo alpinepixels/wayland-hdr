@@ -13,6 +13,7 @@
 //
 
 #include "DVDVideoCodecAndroidMediaCodec.h"
+#include "VideoColorStateFFmpeg.h"
 
 #include "DVDCodecs/DVDFactoryCodec.h"
 #include "ServiceBroker.h"
@@ -1268,6 +1269,8 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecAndroidMediaCodec::GetPicture(VideoPictur
 
     if (retgp > 0)
     {
+      m_videobuffer.sourceColorState = KODI::VIDEO::BuildOpaqueVideoSourceColorState(
+          m_videobuffer.iWidth, m_videobuffer.iHeight, m_hints);
       pVideoPicture->videoBuffer = nullptr;
       pVideoPicture->SetParams(m_videobuffer);
       pVideoPicture->videoBuffer = m_videobuffer.videoBuffer;

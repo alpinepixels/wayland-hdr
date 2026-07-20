@@ -16,10 +16,7 @@ struct VideoPictureIdentity
   uint64_t sequence{0};
   uint64_t timelineGeneration{0};
 
-  bool IsValid() const
-  {
-    return epoch != 0 && sequence != 0;
-  }
+  bool IsValid() const { return epoch != 0 && sequence != 0; }
 
   void Reset()
   {
@@ -42,5 +39,21 @@ inline bool AssignDecodedPictureIdentity(VideoPictureIdentity& identity,
 
   identity.epoch = currentEpoch;
   identity.sequence = nextSequence;
+  return true;
+}
+
+inline bool AssignDecodedPictureIdentity(VideoPictureIdentity& identity,
+                                         uint32_t currentEpoch,
+                                         uint64_t currentTimelineGeneration,
+                                         uint64_t& nextSequence)
+{
+  if (currentTimelineGeneration == 0 || (identity.timelineGeneration != 0 &&
+                                         identity.timelineGeneration != currentTimelineGeneration))
+    return false;
+
+  if (!AssignDecodedPictureIdentity(identity, currentEpoch, nextSequence))
+    return false;
+
+  identity.timelineGeneration = currentTimelineGeneration;
   return true;
 }

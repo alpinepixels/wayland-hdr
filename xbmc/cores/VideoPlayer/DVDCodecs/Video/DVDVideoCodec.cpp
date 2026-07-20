@@ -37,6 +37,7 @@ void VideoPicture::ResetFrameMetadata()
 {
   identity.Reset();
   sourcePacketSequence = 0;
+  sourceColorState.Reset();
   pts = DVD_NOPTS_VALUE;
   dts = DVD_NOPTS_VALUE;
   iFlags = 0;
@@ -78,7 +79,7 @@ void VideoPicture::ResetFrameMetadata()
   iDisplayHeight = 0;
 }
 
-VideoPicture& VideoPicture::CopyRef(const VideoPicture &pic)
+VideoPicture& VideoPicture::CopyRef(const VideoPicture& pic)
 {
   if (videoBuffer)
     videoBuffer->Release();
@@ -88,7 +89,7 @@ VideoPicture& VideoPicture::CopyRef(const VideoPicture &pic)
   return *this;
 }
 
-VideoPicture& VideoPicture::SetParams(const VideoPicture &pic)
+VideoPicture& VideoPicture::SetParams(const VideoPicture& pic)
 {
   if (videoBuffer)
     videoBuffer->Release();
@@ -161,11 +162,10 @@ bool VideoPicture::CompareLightMetadata(const VideoPicture& pic) const
 
 bool VideoPicture::IsSameParams(const VideoPicture& pic) const
 {
-  return iWidth == pic.iWidth && iHeight == pic.iHeight &&
-         iDisplayWidth == pic.iDisplayWidth && iDisplayHeight == pic.iDisplayHeight &&
-         stereoMode == pic.stereoMode && color_space == pic.color_space &&
-         color_range == pic.color_range && chroma_position == pic.chroma_position &&
-         color_primaries == pic.color_primaries && color_transfer == pic.color_transfer &&
-         colorBits == pic.colorBits && hdrType == pic.hdrType &&
-         CompareDisplayMetadata(pic) && CompareLightMetadata(pic);
+  return iWidth == pic.iWidth && iHeight == pic.iHeight && iDisplayWidth == pic.iDisplayWidth &&
+         iDisplayHeight == pic.iDisplayHeight && stereoMode == pic.stereoMode &&
+         color_space == pic.color_space && color_range == pic.color_range &&
+         chroma_position == pic.chroma_position && color_primaries == pic.color_primaries &&
+         color_transfer == pic.color_transfer && colorBits == pic.colorBits &&
+         hdrType == pic.hdrType && CompareDisplayMetadata(pic) && CompareLightMetadata(pic);
 }

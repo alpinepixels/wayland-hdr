@@ -15,6 +15,7 @@
 #include "DVDCodecs/DVDCodecs.h"
 #include "DVDCodecs/DVDFactoryCodec.h"
 #include "DVDCodecs/Video/VideoFrameIdentity.h"
+#include "DVDCodecs/Video/VideoColorStateFFmpeg.h"
 #include "DVDDemuxers/DVDDemuxUtils.h"
 #include "DVDOverlayContainer.h"
 #include "Interface/TimingConstants.h"
@@ -773,6 +774,8 @@ bool CMediaPipelineWebOS::Load(CDVDStreamInfo videoHint, CDVDStreamInfo audioHin
     m_picture.stereoMode = videoHint.stereo_mode;
     m_picture.hdrType = videoHint.hdrType;
     m_picture.color_transfer = videoHint.colorTransferCharacteristic;
+    m_picture.sourceColorState = KODI::VIDEO::BuildOpaqueVideoSourceColorState(
+        videoHint.width, videoHint.height, videoHint);
 
     // apply forced aspect
     if (videoHint.forced_aspect && videoHint.aspect > 0.0)
@@ -1678,7 +1681,10 @@ void CMediaPipelineWebOS::PlayerCallback(int32_t type, const int64_t numValue, c
       }
 
       m_picture.identity.Reset();
-      if (!AssignDecodedPictureIdentity(m_picture.identity, m_pictureEpoch, m_pictureSequence))
+      m_picture.sourceColorState = KODI::VIDEO::BuildOpaqueVideoSourceColorState(
+          m_picture.iWidth, m_picture.iHeight, m_videoHint);
+      if (!AssignDecodedPictureIdentity(m_picture.identity, m_pictureEpoch,
+                                        m_clock.GetTimelineGeneration(), m_pictureSequence))
       {
         CLog::LogF(LOGERROR, "FRAMEOWNER failed to assign WebOS picture identity epoch={}",
                    m_pictureEpoch);

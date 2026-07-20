@@ -13,6 +13,7 @@
 #include "cores/VideoPlayer/Buffers/VideoBufferDRMPRIME.h"
 #include "cores/VideoPlayer/DVDCodecs/DVDCodecs.h"
 #include "cores/VideoPlayer/DVDCodecs/DVDFactoryCodec.h"
+#include "cores/VideoPlayer/DVDCodecs/Video/VideoColorStateFFmpeg.h"
 #include "settings/Settings.h"
 #include "settings/SettingsComponent.h"
 #include "settings/lib/Setting.h"
@@ -331,8 +332,8 @@ bool CDVDVideoCodecDRMPRIME::Open(CDVDStreamInfo& hints, CDVDCodecOptions& optio
               "CDVDVideoCodecDRMPRIME::{} - creating {} hwdevice context using device: {}",
               __FUNCTION__, type ? type : "unknown", device ? device : "(null)");
 
-    if (av_hwdevice_ctx_create(&m_pCodecContext->hw_device_ctx, pConfig->device_type,
-                               device, nullptr, 0) < 0)
+    if (av_hwdevice_ctx_create(&m_pCodecContext->hw_device_ctx, pConfig->device_type, device,
+                               nullptr, 0) < 0)
     {
       CLog::Log(
           LOGERROR,
@@ -504,10 +505,15 @@ void CDVDVideoCodecDRMPRIME::Drain()
   av_packet_free(&avpkt);
 }
 
-void CDVDVideoCodecDRMPRIME::SetPictureParams(VideoPicture* pVideoPicture)
+bool CDVDVideoCodecDRMPRIME::SetPictureParams(VideoPicture* pVideoPicture)
 {
-  pVideoPicture->iWidth = m_pFrame->width;
-  pVideoPicture->iHeight = m_pFrame->height;
+  const KODI::VIDEO::VideoSourceColorState sourceColorState =
+      KODI::VIDEO::BuildVideoSourceColorState(*m_pFrame, *m_pCodecContext, m_hints);
+  if (!sourceColorState.IsStructurallyValid())
+    return false;
+
+  pVideoPicture->iWidth = sourceColorState.layout.visibleWidth;
+  pVideoPicture->iHeight = sourceColorState.layout.visibleHeight;
 
   double aspect_ratio = 0;
   AVRational pixel_aspect = m_pFrame->sample_aspect_ratio;
@@ -535,36 +541,25 @@ void CDVDVideoCodecDRMPRIME::SetPictureParams(VideoPicture* pVideoPicture)
   }
 
   pVideoPicture->color_range =
-      m_pFrame->color_range == AVCOL_RANGE_JPEG || m_pFrame->format == AV_PIX_FMT_YUVJ420P ||
-      m_pFrame->format == AV_PIX_FMT_YUVJ422P || m_pFrame->format == AV_PIX_FMT_YUVJ444P ||
-      m_hints.colorRange == AVCOL_RANGE_JPEG;
-  pVideoPicture->color_primaries = m_pFrame->color_primaries == AVCOL_PRI_UNSPECIFIED
-                                       ? m_hints.colorPrimaries
-                                       : m_pFrame->color_primaries;
-  pVideoPicture->color_transfer = m_pFrame->color_trc == AVCOL_TRC_UNSPECIFIED
-                                      ? m_hints.colorTransferCharacteristic
-                                      : m_pFrame->color_trc;
-  pVideoPicture->color_space =
-      m_pFrame->colorspace == AVCOL_SPC_UNSPECIFIED ? m_hints.colorSpace : m_pFrame->colorspace;
-  pVideoPicture->chroma_position = m_pFrame->chroma_location;
-
-  pVideoPicture->colorBits = 8;
-  if (m_pCodecContext->codec_id == AV_CODEC_ID_HEVC &&
-      m_pCodecContext->profile == AV_PROFILE_HEVC_MAIN_10)
-    pVideoPicture->colorBits = 10;
-  else if (m_pCodecContext->codec_id == AV_CODEC_ID_H264 &&
-           (m_pCodecContext->profile == AV_PROFILE_H264_HIGH_10 ||
-            m_pCodecContext->profile == AV_PROFILE_H264_HIGH_10_INTRA))
-    pVideoPicture->colorBits = 10;
+      sourceColorState.encoding.range == KODI::VIDEO::VideoColorRange::FULL;
+  pVideoPicture->color_primaries = sourceColorState.encoding.primaries;
+  pVideoPicture->color_transfer = sourceColorState.encoding.transfer;
+  pVideoPicture->color_space = sourceColorState.encoding.matrix;
+  pVideoPicture->chroma_position = sourceColorState.encoding.chromaLocation;
+  pVideoPicture->colorBits = sourceColorState.layout.sampleDepth;
 
   pVideoPicture->hasDisplayMetadata = false;
   AVFrameSideData* sd = av_frame_get_side_data(m_pFrame, AV_FRAME_DATA_MASTERING_DISPLAY_METADATA);
   if (sd)
   {
-    pVideoPicture->displayMetadata = *reinterpret_cast<AVMasteringDisplayMetadata*>(sd->data);
-    pVideoPicture->hasDisplayMetadata = true;
+    if (KODI::VIDEO::IsMasteringDisplaySideDataStructurallyValid(*sd) &&
+        sourceColorState.staticMetadata.masteringDisplay)
+    {
+      pVideoPicture->displayMetadata = *reinterpret_cast<AVMasteringDisplayMetadata*>(sd->data);
+      pVideoPicture->hasDisplayMetadata = true;
+    }
   }
-  else if (m_hints.masteringMetadata)
+  else if (m_hints.masteringMetadata && sourceColorState.staticMetadata.masteringDisplay)
   {
     pVideoPicture->displayMetadata = *m_hints.masteringMetadata.get();
     pVideoPicture->hasDisplayMetadata = true;
@@ -574,10 +569,14 @@ void CDVDVideoCodecDRMPRIME::SetPictureParams(VideoPicture* pVideoPicture)
   sd = av_frame_get_side_data(m_pFrame, AV_FRAME_DATA_CONTENT_LIGHT_LEVEL);
   if (sd)
   {
-    pVideoPicture->lightMetadata = *reinterpret_cast<AVContentLightMetadata*>(sd->data);
-    pVideoPicture->hasLightMetadata = true;
+    if (KODI::VIDEO::IsContentLightSideDataStructurallyValid(*sd) &&
+        sourceColorState.staticMetadata.contentLight)
+    {
+      pVideoPicture->lightMetadata = *reinterpret_cast<AVContentLightMetadata*>(sd->data);
+      pVideoPicture->hasLightMetadata = true;
+    }
   }
-  else if (m_hints.contentLightMetadata)
+  else if (m_hints.contentLightMetadata && sourceColorState.staticMetadata.contentLight)
   {
     pVideoPicture->lightMetadata = *m_hints.contentLightMetadata.get();
     pVideoPicture->hasLightMetadata = true;
@@ -600,6 +599,8 @@ void CDVDVideoCodecDRMPRIME::SetPictureParams(VideoPicture* pVideoPicture)
                            ? DVD_NOPTS_VALUE
                            : static_cast<double>(pts) * DVD_TIME_BASE / AV_TIME_BASE;
   pVideoPicture->dts = DVD_NOPTS_VALUE;
+  pVideoPicture->sourceColorState = sourceColorState;
+  return true;
 }
 
 CDVDVideoCodec::VCReturn CDVDVideoCodecDRMPRIME::GetPicture(VideoPicture* pVideoPicture)
@@ -629,7 +630,11 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecDRMPRIME::GetPicture(VideoPicture* pVideo
     return VC_ERROR;
   }
 
-  SetPictureParams(pVideoPicture);
+  if (!SetPictureParams(pVideoPicture))
+  {
+    av_frame_unref(m_pFrame);
+    return VC_ERROR;
+  }
 
   if (pVideoPicture->videoBuffer)
   {

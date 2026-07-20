@@ -26,6 +26,7 @@ namespace KODI::VIDEO
 enum class VideoSourceClassification
 {
   UNKNOWN,
+  CONTRADICTORY,
   SDR,
   HDR10,
   HLG,
@@ -47,8 +48,23 @@ enum class DynamicMetadataStatus
 {
   ABSENT,
   VALID,
+  UNVALIDATED,
   MALFORMED,
   UNSUPPORTED,
+};
+
+enum class DynamicMetadataRole
+{
+  PRIMARY,
+  SECONDARY_DIAGNOSTIC,
+};
+
+enum class VideoSourceLayoutKind
+{
+  UNKNOWN,
+  SOFTWARE_PLANES,
+  HARDWARE_PLANES,
+  PLATFORM_OPAQUE,
 };
 
 enum class DolbyVisionResidualRequirement
@@ -72,16 +88,25 @@ struct VideoSourceColorEncoding
 
 struct VideoSourceLayout
 {
-  // Visible dimensions describe the displayed picture; coded dimensions
-  // describe the decoded plane/resource extent before cropping.
+  // Decoded dimensions describe the AVFrame/native decoded image before crop.
+  // Coded dimensions describe the coded/allocation extent when known. Crop is
+  // expressed as edge counts within the decoded image; visible dimensions are
+  // derived from it and do not include sample aspect, rotation, or GUI scaling.
+  VideoSourceLayoutKind kind{VideoSourceLayoutKind::UNKNOWN};
+  uint32_t decodedWidth{0};
+  uint32_t decodedHeight{0};
+  uint32_t cropLeft{0};
+  uint32_t cropTop{0};
+  uint32_t cropRight{0};
+  uint32_t cropBottom{0};
   uint32_t visibleWidth{0};
   uint32_t visibleHeight{0};
   uint32_t codedWidth{0};
   uint32_t codedHeight{0};
 
-  // This is the normalized format of the planes consumed by the renderer. A
-  // hardware-wrapper format is insufficient when it hides NV12/P010/etc.;
-  // HDRDV-02 must populate the normalized resource format.
+  // This is the normalized decoded plane format before optional post-process.
+  // It is not a renderer-input/resource-lifetime contract. Opaque platform
+  // sources intentionally expose no AVPixelFormat or plane description.
   AVPixelFormat pixelFormat{AV_PIX_FMT_NONE};
   uint8_t planeCount{0};
   uint8_t sampleDepth{0};
@@ -157,6 +182,7 @@ struct VideoStaticHdrMetadata
 struct OwnedDynamicMetadata
 {
   DynamicMetadataStatus status{DynamicMetadataStatus::ABSENT};
+  DynamicMetadataRole role{DynamicMetadataRole::PRIMARY};
   bool sideDataPresent{false};
   std::vector<uint8_t> payload;
 
@@ -231,6 +257,8 @@ struct QualifiedVideoSourceColorState
 [[nodiscard]] const char* ToString(VideoSourceClassification classification);
 [[nodiscard]] const char* ToString(VideoColorRange range);
 [[nodiscard]] const char* ToString(DynamicMetadataStatus status);
+[[nodiscard]] const char* ToString(DynamicMetadataRole role);
+[[nodiscard]] const char* ToString(VideoSourceLayoutKind kind);
 [[nodiscard]] const char* ToString(DolbyVisionResidualRequirement requirement);
 [[nodiscard]] std::string ToString(const VideoSourceColorState& state);
 [[nodiscard]] std::string ToString(const QualifiedVideoSourceColorState& state);

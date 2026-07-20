@@ -1,0 +1,643 @@
+/*
+ *  Copyright (C) 2026 Team Kodi
+ *  This file is part of Kodi - https://kodi.tv
+ *
+ *  SPDX-License-Identifier: GPL-2.0-or-later
+ *  See LICENSES/README.md for more information.
+ */
+
+#include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h"
+#include "cores/VideoPlayer/DVDCodecs/Video/VideoColorStateFFmpeg.h"
+#include "cores/VideoPlayer/DVDStreamInfo.h"
+
+extern "C"
+{
+#include <libavutil/dovi_meta.h>
+#include <libavutil/hdr_dynamic_metadata.h>
+#include <libavutil/mastering_display_metadata.h>
+#include <libavutil/mem.h>
+#include <libavutil/video_enc_params.h>
+}
+
+#include <cstring>
+#include <limits>
+
+#include <gtest/gtest.h>
+
+using namespace KODI::VIDEO;
+
+namespace
+{
+class FrameContext
+{
+public:
+  FrameContext()
+  {
+    frame = av_frame_alloc();
+    codec = avcodec_alloc_context3(nullptr);
+    frame->width = 1920;
+    frame->height = 1080;
+    frame->format = AV_PIX_FMT_P010LE;
+    codec->coded_width = 1920;
+    codec->coded_height = 1088;
+    codec->sw_pix_fmt = AV_PIX_FMT_P010LE;
+  }
+
+  ~FrameContext()
+  {
+    av_frame_free(&frame);
+    avcodec_free_context(&codec);
+  }
+
+  void SetPq()
+  {
+    frame->color_primaries = AVCOL_PRI_BT2020;
+    frame->color_trc = AVCOL_TRC_SMPTE2084;
+    frame->colorspace = AVCOL_SPC_BT2020_NCL;
+    frame->color_range = AVCOL_RANGE_MPEG;
+    frame->chroma_location = AVCHROMA_LOC_LEFT;
+  }
+
+  AVFrame* frame{nullptr};
+  AVCodecContext* codec{nullptr};
+  CDVDStreamInfo stream;
+};
+
+AVFrameSideData* AddSideData(AVFrame& frame, AVFrameSideDataType type, size_t size)
+{
+  return av_frame_new_side_data(&frame, type, size);
+}
+
+void SetDoviConfig(CDVDStreamInfo& stream, uint8_t profile, uint8_t compatibilityId)
+{
+  stream.dovi.dv_profile = profile;
+  stream.dovi.dv_level = 6;
+  stream.dovi.dv_bl_signal_compatibility_id = compatibilityId;
+  stream.dovi.bl_present_flag = 1;
+  stream.dovi.rpu_present_flag = 1;
+}
+
+void AddRpu(AVFrame& frame, std::initializer_list<uint8_t> bytes)
+{
+  AVFrameSideData* sideData = AddSideData(frame, AV_FRAME_DATA_DOVI_RPU_BUFFER, bytes.size());
+  ASSERT_NE(sideData, nullptr);
+  std::copy(bytes.begin(), bytes.end(), sideData->data);
+}
+
+void AddValidHdr10Plus(AVFrame& frame)
+{
+  AVDynamicHDRPlus* metadata = av_dynamic_hdr_plus_create_side_data(&frame);
+  ASSERT_NE(metadata, nullptr);
+  metadata->itu_t_t35_country_code = 0xb5;
+  metadata->application_version = 0;
+  metadata->num_windows = 1;
+  metadata->targeted_system_display_maximum_luminance = {1000, 1};
+  for (AVRational& maxScl : metadata->params[0].maxscl)
+    maxScl = {0, 1};
+  metadata->params[0].average_maxrgb = {0, 1};
+  metadata->params[0].fraction_bright_pixels = {0, 1};
+}
+
+void AddParsedDoviMetadata(AVFrame& frame)
+{
+  size_t size = 0;
+  AVDOVIMetadata* metadata = av_dovi_metadata_alloc(&size);
+  ASSERT_NE(metadata, nullptr);
+  AVFrameSideData* sideData = AddSideData(frame, AV_FRAME_DATA_DOVI_METADATA, size);
+  ASSERT_NE(sideData, nullptr);
+  std::memcpy(sideData->data, metadata, size);
+  av_free(metadata);
+}
+} // unnamed namespace
+
+TEST(TestVideoColorStateFFmpeg, FrameColorFieldsOverrideCodecAndStreamDefaults)
+{
+  FrameContext input;
+  input.SetPq();
+  input.codec->color_primaries = AVCOL_PRI_BT709;
+  input.codec->color_trc = AVCOL_TRC_BT709;
+  input.codec->colorspace = AVCOL_SPC_BT709;
+  input.codec->color_range = AVCOL_RANGE_JPEG;
+  input.stream.colorPrimaries = AVCOL_PRI_BT470BG;
+
+  const VideoSourceColorState state =
+      BuildVideoSourceColorState(*input.frame, *input.codec, input.stream);
+  EXPECT_EQ(state.encoding.primaries, AVCOL_PRI_BT2020);
+  EXPECT_EQ(state.encoding.transfer, AVCOL_TRC_SMPTE2084);
+  EXPECT_EQ(state.encoding.matrix, AVCOL_SPC_BT2020_NCL);
+  EXPECT_EQ(state.encoding.range, VideoColorRange::LIMITED);
+  EXPECT_EQ(state.classification, VideoSourceClassification::HDR10);
+}
+
+TEST(TestVideoColorStateFFmpeg, CodecThenStreamFillOnlyUnspecifiedFrameFields)
+{
+  FrameContext input;
+  input.codec->color_primaries = AVCOL_PRI_BT2020;
+  input.codec->color_trc = AVCOL_TRC_UNSPECIFIED;
+  input.codec->colorspace = AVCOL_SPC_BT2020_NCL;
+  input.stream.colorTransferCharacteristic = AVCOL_TRC_SMPTE2084;
+  input.stream.colorRange = AVCOL_RANGE_MPEG;
+
+  const VideoSourceColorState state =
+      BuildVideoSourceColorState(*input.frame, *input.codec, input.stream);
+  EXPECT_EQ(state.encoding.primaries, AVCOL_PRI_BT2020);
+  EXPECT_EQ(state.encoding.transfer, AVCOL_TRC_SMPTE2084);
+  EXPECT_EQ(state.encoding.matrix, AVCOL_SPC_BT2020_NCL);
+  EXPECT_EQ(state.encoding.range, VideoColorRange::LIMITED);
+}
+
+TEST(TestVideoColorStateFFmpeg, ClassifiesPqHlgSdrAndUnknown)
+{
+  FrameContext input;
+  input.SetPq();
+  EXPECT_EQ(BuildVideoSourceColorState(*input.frame, *input.codec, input.stream).classification,
+            VideoSourceClassification::HDR10);
+
+  input.frame->color_trc = AVCOL_TRC_ARIB_STD_B67;
+  EXPECT_EQ(BuildVideoSourceColorState(*input.frame, *input.codec, input.stream).classification,
+            VideoSourceClassification::HLG);
+
+  input.frame->color_trc = AVCOL_TRC_BT709;
+  EXPECT_EQ(BuildVideoSourceColorState(*input.frame, *input.codec, input.stream).classification,
+            VideoSourceClassification::SDR);
+
+  input.frame->color_trc = AVCOL_TRC_UNSPECIFIED;
+  input.codec->color_trc = AVCOL_TRC_UNSPECIFIED;
+  input.stream.colorTransferCharacteristic = AVCOL_TRC_UNSPECIFIED;
+  EXPECT_EQ(BuildVideoSourceColorState(*input.frame, *input.codec, input.stream).classification,
+            VideoSourceClassification::UNKNOWN);
+}
+
+TEST(TestVideoColorStateFFmpeg, ClassifiesDolbyVisionProfilesAndMissingRpu)
+{
+  FrameContext input;
+  input.SetPq();
+
+  SetDoviConfig(input.stream, 5, 0);
+  VideoSourceColorState state =
+      BuildVideoSourceColorState(*input.frame, *input.codec, input.stream);
+  EXPECT_EQ(state.classification, VideoSourceClassification::DOLBY_VISION_PROFILE_5);
+  EXPECT_EQ(state.dynamicMetadata.dolbyVisionRpu.status, DynamicMetadataStatus::ABSENT);
+  EXPECT_FALSE(state.HasUsableDynamicMetadata());
+
+  SetDoviConfig(input.stream, 8, 1);
+  state = BuildVideoSourceColorState(*input.frame, *input.codec, input.stream);
+  EXPECT_EQ(state.classification, VideoSourceClassification::DOLBY_VISION_PROFILE_8_1);
+
+  SetDoviConfig(input.stream, 7, 0);
+  state = BuildVideoSourceColorState(*input.frame, *input.codec, input.stream);
+  EXPECT_EQ(state.classification, VideoSourceClassification::DOLBY_VISION_PROFILE_7);
+
+  SetDoviConfig(input.stream, 8, 2);
+  state = BuildVideoSourceColorState(*input.frame, *input.codec, input.stream);
+  EXPECT_EQ(state.classification, VideoSourceClassification::DOLBY_VISION_UNSUPPORTED);
+
+  SetDoviConfig(input.stream, 9, 0);
+  state = BuildVideoSourceColorState(*input.frame, *input.codec, input.stream);
+  EXPECT_EQ(state.classification, VideoSourceClassification::DOLBY_VISION_UNSUPPORTED);
+}
+
+TEST(TestVideoColorStateFFmpeg, ReusedPictureTransitionsFromDoviToHdr10ThenSdr)
+{
+  FrameContext input;
+  input.SetPq();
+  SetDoviConfig(input.stream, 5, 0);
+  AddRpu(*input.frame, {1, 2, 3});
+
+  VideoPicture picture;
+  picture.sourceColorState = BuildVideoSourceColorState(*input.frame, *input.codec, input.stream);
+  ASSERT_EQ(picture.sourceColorState.classification,
+            VideoSourceClassification::DOLBY_VISION_PROFILE_5);
+  ASSERT_TRUE(picture.sourceColorState.dynamicMetadata.dolbyVisionRpu.sideDataPresent);
+
+  picture.ResetFrameMetadata();
+  input.stream.dovi = {};
+  av_frame_remove_side_data(input.frame, AV_FRAME_DATA_DOVI_RPU_BUFFER);
+  picture.sourceColorState = BuildVideoSourceColorState(*input.frame, *input.codec, input.stream);
+  EXPECT_EQ(picture.sourceColorState.classification, VideoSourceClassification::HDR10);
+  EXPECT_EQ(picture.sourceColorState.dynamicMetadata.dolbyVisionRpu.status,
+            DynamicMetadataStatus::ABSENT);
+
+  picture.ResetFrameMetadata();
+  input.frame->color_primaries = AVCOL_PRI_BT709;
+  input.frame->color_trc = AVCOL_TRC_BT709;
+  input.frame->colorspace = AVCOL_SPC_BT709;
+  input.frame->format = AV_PIX_FMT_NV12;
+  picture.sourceColorState = BuildVideoSourceColorState(*input.frame, *input.codec, input.stream);
+  EXPECT_EQ(picture.sourceColorState.classification, VideoSourceClassification::SDR);
+  EXPECT_FALSE(picture.sourceColorState.HasUsableDynamicMetadata());
+}
+
+TEST(TestVideoColorStateFFmpeg, OwnsRpuAndRejectsTruncatedParsedDoviMetadata)
+{
+  FrameContext input;
+  input.SetPq();
+  SetDoviConfig(input.stream, 5, 0);
+  AddRpu(*input.frame, {1, 2, 3});
+  AVFrameSideData* malformed = AddSideData(*input.frame, AV_FRAME_DATA_DOVI_METADATA, 1);
+  ASSERT_NE(malformed, nullptr);
+  malformed->data[0] = 0xaa;
+
+  VideoSourceColorState state =
+      BuildVideoSourceColorState(*input.frame, *input.codec, input.stream);
+  EXPECT_EQ(state.dynamicMetadata.dolbyVisionRpu.status, DynamicMetadataStatus::MALFORMED);
+  EXPECT_EQ(state.dynamicMetadata.dolbyVisionRpu.payload, (std::vector<uint8_t>{1, 2, 3}));
+  EXPECT_FALSE(state.HasUsableDynamicMetadata());
+
+  input.frame->side_data[0]->data[0] = 9;
+  EXPECT_EQ(state.dynamicMetadata.dolbyVisionRpu.payload.front(), 1);
+}
+
+TEST(TestVideoColorStateFFmpeg, TruncatedDoviMetadataWithoutRpuRemainsMalformed)
+{
+  FrameContext input;
+  input.SetPq();
+  SetDoviConfig(input.stream, 5, 0);
+  AVFrameSideData* malformed = AddSideData(*input.frame, AV_FRAME_DATA_DOVI_METADATA, 1);
+  ASSERT_NE(malformed, nullptr);
+
+  const VideoSourceColorState state =
+      BuildVideoSourceColorState(*input.frame, *input.codec, input.stream);
+  EXPECT_EQ(state.classification, VideoSourceClassification::DOLBY_VISION_PROFILE_5);
+  EXPECT_EQ(state.dynamicMetadata.dolbyVisionRpu.status, DynamicMetadataStatus::MALFORMED);
+  EXPECT_TRUE(state.dynamicMetadata.dolbyVisionRpu.sideDataPresent);
+  EXPECT_FALSE(state.HasUsableDynamicMetadata());
+  EXPECT_TRUE(state.IsStructurallyValid());
+}
+
+TEST(TestVideoColorStateFFmpeg, Hdr10PlusIsOwnedAndAbsentOnFollowingFrame)
+{
+  FrameContext input;
+  input.SetPq();
+  AddValidHdr10Plus(*input.frame);
+
+  VideoSourceColorState withMetadata =
+      BuildVideoSourceColorState(*input.frame, *input.codec, input.stream);
+  ASSERT_EQ(withMetadata.classification, VideoSourceClassification::HDR10_PLUS);
+  ASSERT_TRUE(withMetadata.dynamicMetadata.hdr10Plus.HasUsableDynamicMetadata());
+  ASSERT_FALSE(withMetadata.dynamicMetadata.hdr10Plus.payload.empty());
+  const uint8_t ownedFirstByte = withMetadata.dynamicMetadata.hdr10Plus.payload.front();
+
+  av_frame_remove_side_data(input.frame, AV_FRAME_DATA_DYNAMIC_HDR_PLUS);
+  VideoSourceColorState withoutMetadata =
+      BuildVideoSourceColorState(*input.frame, *input.codec, input.stream);
+  EXPECT_EQ(withoutMetadata.classification, VideoSourceClassification::HDR10);
+  EXPECT_EQ(withoutMetadata.dynamicMetadata.hdr10Plus.status, DynamicMetadataStatus::ABSENT);
+  EXPECT_EQ(withMetadata.dynamicMetadata.hdr10Plus.payload.front(), ownedFirstByte);
+}
+
+TEST(TestVideoColorStateFFmpeg, TruncatedHdr10PlusIsMalformedAndNotUsable)
+{
+  FrameContext input;
+  input.SetPq();
+  AVFrameSideData* malformed = AddSideData(*input.frame, AV_FRAME_DATA_DYNAMIC_HDR_PLUS, 2);
+  ASSERT_NE(malformed, nullptr);
+  malformed->data[0] = 0xde;
+  malformed->data[1] = 0xad;
+
+  const VideoSourceColorState state =
+      BuildVideoSourceColorState(*input.frame, *input.codec, input.stream);
+  EXPECT_EQ(state.classification, VideoSourceClassification::HDR10);
+  EXPECT_EQ(state.dynamicMetadata.hdr10Plus.status, DynamicMetadataStatus::MALFORMED);
+  EXPECT_EQ(state.dynamicMetadata.hdr10Plus.payload, (std::vector<uint8_t>{0xde, 0xad}));
+  EXPECT_FALSE(state.HasUsableDynamicMetadata());
+}
+
+TEST(TestVideoColorStateFFmpeg, UnknownHdr10PlusApplicationIsRetainedAsUnsupported)
+{
+  FrameContext input;
+  input.SetPq();
+  AddValidHdr10Plus(*input.frame);
+  auto* metadata = reinterpret_cast<AVDynamicHDRPlus*>(
+      av_frame_get_side_data(input.frame, AV_FRAME_DATA_DYNAMIC_HDR_PLUS)->data);
+  metadata->application_version = 2;
+
+  const VideoSourceColorState state =
+      BuildVideoSourceColorState(*input.frame, *input.codec, input.stream);
+  EXPECT_EQ(state.classification, VideoSourceClassification::HDR10);
+  EXPECT_EQ(state.dynamicMetadata.hdr10Plus.status, DynamicMetadataStatus::UNSUPPORTED);
+  EXPECT_FALSE(state.dynamicMetadata.hdr10Plus.payload.empty());
+  EXPECT_FALSE(state.HasUsableDynamicMetadata());
+}
+
+TEST(TestVideoColorStateFFmpeg, StaticMetadataUsesFrameThenStreamAndPreservesAbsence)
+{
+  FrameContext input;
+  input.SetPq();
+  input.stream.contentLightMetadata =
+      std::make_shared<AVContentLightMetadata>(AVContentLightMetadata{1000, 400});
+
+  AVFrameSideData* light =
+      AddSideData(*input.frame, AV_FRAME_DATA_CONTENT_LIGHT_LEVEL, sizeof(AVContentLightMetadata));
+  ASSERT_NE(light, nullptr);
+  auto* frameLight = reinterpret_cast<AVContentLightMetadata*>(light->data);
+  *frameLight = {4000, 1000};
+
+  VideoSourceColorState state =
+      BuildVideoSourceColorState(*input.frame, *input.codec, input.stream);
+  ASSERT_TRUE(state.staticMetadata.contentLight);
+  EXPECT_EQ(state.staticMetadata.contentLight->maxCll, 4000U);
+
+  av_frame_remove_side_data(input.frame, AV_FRAME_DATA_CONTENT_LIGHT_LEVEL);
+  state = BuildVideoSourceColorState(*input.frame, *input.codec, input.stream);
+  ASSERT_TRUE(state.staticMetadata.contentLight);
+  EXPECT_EQ(state.staticMetadata.contentLight->maxCll, 1000U);
+
+  input.stream.contentLightMetadata.reset();
+  state = BuildVideoSourceColorState(*input.frame, *input.codec, input.stream);
+  EXPECT_FALSE(state.staticMetadata.contentLight);
+}
+
+TEST(TestVideoColorStateFFmpeg, PartialMasteringMetadataIsCopiedExactly)
+{
+  FrameContext input;
+  input.SetPq();
+  AVFrameSideData* sideData = AddSideData(*input.frame, AV_FRAME_DATA_MASTERING_DISPLAY_METADATA,
+                                          sizeof(AVMasteringDisplayMetadata));
+  ASSERT_NE(sideData, nullptr);
+  auto* mastering = reinterpret_cast<AVMasteringDisplayMetadata*>(sideData->data);
+  *mastering = {};
+  mastering->has_luminance = 1;
+  mastering->min_luminance = {1, 10000};
+  mastering->max_luminance = {1000, 1};
+
+  const VideoSourceColorState state =
+      BuildVideoSourceColorState(*input.frame, *input.codec, input.stream);
+  ASSERT_TRUE(state.staticMetadata.masteringDisplay);
+  EXPECT_FALSE(state.staticMetadata.masteringDisplay->primaries);
+  ASSERT_TRUE(state.staticMetadata.masteringDisplay->luminance);
+  EXPECT_EQ(state.staticMetadata.masteringDisplay->luminance->minimum.numerator, 1);
+  EXPECT_EQ(state.staticMetadata.masteringDisplay->luminance->minimum.denominator, 10000);
+}
+
+TEST(TestVideoColorStateFFmpeg, LayoutUsesVisibleCodedAndNormalizedSoftwareFormats)
+{
+  FrameContext input;
+  input.frame->width = 1918;
+  input.frame->height = 1080;
+  input.codec->coded_width = 1920;
+  input.codec->coded_height = 1088;
+  input.frame->format = AV_PIX_FMT_NV12;
+
+  VideoSourceColorState state =
+      BuildVideoSourceColorState(*input.frame, *input.codec, input.stream);
+  EXPECT_EQ(state.layout.visibleWidth, 1918U);
+  EXPECT_EQ(state.layout.codedWidth, 1920U);
+  EXPECT_EQ(state.layout.codedHeight, 1088U);
+  EXPECT_EQ(state.layout.pixelFormat, AV_PIX_FMT_NV12);
+  EXPECT_EQ(state.layout.planeCount, 2);
+  EXPECT_EQ(state.layout.sampleDepth, 8);
+  EXPECT_EQ(state.layout.storageDepth, 8);
+
+  input.frame->format = AV_PIX_FMT_P010LE;
+  state = BuildVideoSourceColorState(*input.frame, *input.codec, input.stream);
+  EXPECT_EQ(state.layout.pixelFormat, AV_PIX_FMT_P010LE);
+  EXPECT_EQ(state.layout.sampleDepth, 10);
+  EXPECT_EQ(state.layout.storageDepth, 16);
+}
+
+TEST(TestVideoColorStateFFmpeg, HardwareWrapperUsesUnderlyingFormatAndNeverGuesses)
+{
+  FrameContext input;
+  input.frame->format = AV_PIX_FMT_VAAPI;
+  input.codec->sw_pix_fmt = AV_PIX_FMT_P010LE;
+  EXPECT_EQ(ResolveNormalizedResourceFormat(*input.frame, *input.codec), AV_PIX_FMT_P010LE);
+
+  input.codec->sw_pix_fmt = AV_PIX_FMT_NONE;
+  EXPECT_EQ(ResolveNormalizedResourceFormat(*input.frame, *input.codec), AV_PIX_FMT_NONE);
+  const VideoSourceColorState unknown =
+      BuildVideoSourceColorState(*input.frame, *input.codec, input.stream);
+  EXPECT_EQ(unknown.layout.kind, VideoSourceLayoutKind::UNKNOWN);
+  EXPECT_TRUE(unknown.IsStructurallyValid());
+}
+
+TEST(TestVideoColorStateFFmpeg, NonFfmpegProducerGetsDeterministicUnknownState)
+{
+  const VideoSourceColorState state =
+      BuildUnknownVideoSourceColorState(1280, 720, 1280, 720, AV_PIX_FMT_NV12,
+                                        {AVCOL_PRI_BT709, AVCOL_TRC_BT709, AVCOL_SPC_BT709,
+                                         VideoColorRange::LIMITED, AVCHROMA_LOC_LEFT});
+  EXPECT_EQ(state.classification, VideoSourceClassification::UNKNOWN);
+  EXPECT_TRUE(state.IsStructurallyValid());
+  EXPECT_EQ(state.dynamicMetadata.hdr10Plus.status, DynamicMetadataStatus::ABSENT);
+  EXPECT_EQ(state.dynamicMetadata.dolbyVisionRpu.status, DynamicMetadataStatus::ABSENT);
+}
+
+TEST(TestVideoColorStateFFmpeg, ReusedPictureResetPreservesBufferAndClearsSourceState)
+{
+  VideoPicture picture;
+  picture.sourceColorState =
+      BuildUnknownVideoSourceColorState(1280, 720, 1280, 720, AV_PIX_FMT_NV12);
+  auto* sentinel = reinterpret_cast<CVideoBuffer*>(static_cast<uintptr_t>(0x1000));
+  picture.videoBuffer = sentinel;
+
+  picture.ResetFrameMetadata();
+  EXPECT_EQ(picture.videoBuffer, sentinel);
+  EXPECT_FALSE(picture.sourceColorState.IsStructurallyValid());
+
+  picture.videoBuffer = nullptr;
+}
+
+TEST(TestVideoColorStateFFmpeg, ReorderedPicturesKeepIdentityAndExactMetadataTogether)
+{
+  VideoPicture frameA;
+  frameA.identity = {1, 1, 7};
+  frameA.sourceColorState = BuildUnknownVideoSourceColorState(720, 480, 720, 480, AV_PIX_FMT_NV12);
+  VideoPicture frameB;
+  frameB.identity = {1, 2, 7};
+  frameB.sourceColorState =
+      BuildUnknownVideoSourceColorState(1920, 1080, 1920, 1088, AV_PIX_FMT_P010LE);
+
+  VideoPicture output;
+  output.CopyRef(frameB);
+  EXPECT_EQ(output.identity.sequence, 2U);
+  EXPECT_EQ(output.sourceColorState.layout.pixelFormat, AV_PIX_FMT_P010LE);
+  output.CopyRef(frameA);
+  EXPECT_EQ(output.identity.sequence, 1U);
+  EXPECT_EQ(output.sourceColorState.layout.pixelFormat, AV_PIX_FMT_NV12);
+}
+
+TEST(TestVideoColorStateFFmpeg, IngestedFormattingRemainsConcise)
+{
+  FrameContext input;
+  input.SetPq();
+  SetDoviConfig(input.stream, 5, 0);
+  AddRpu(*input.frame, {0xde, 0xad, 0xbe, 0xef});
+  const std::string formatted =
+      ToString(BuildVideoSourceColorState(*input.frame, *input.codec, input.stream));
+  EXPECT_NE(formatted.find("source=DV_P5"), std::string::npos);
+  EXPECT_NE(formatted.find("doviRpu=UNVALIDATED:true:4"), std::string::npos);
+  EXPECT_EQ(formatted.find("deadbeef"), std::string::npos);
+}
+
+TEST(TestVideoColorStateFFmpeg, TypedSideDataGuardsRejectNullAndTruncation)
+{
+  AVFrameSideData sideData{};
+  sideData.size = sizeof(AVMasteringDisplayMetadata);
+  EXPECT_FALSE(IsMasteringDisplaySideDataStructurallyValid(sideData));
+  sideData.size = sizeof(AVContentLightMetadata);
+  EXPECT_FALSE(IsContentLightSideDataStructurallyValid(sideData));
+  sideData.size = sizeof(AVVideoEncParams);
+  EXPECT_FALSE(IsVideoEncParamsSideDataStructurallyValid(sideData));
+
+  std::vector<uint8_t> bytes(sizeof(AVMasteringDisplayMetadata));
+  sideData.data = bytes.data();
+  sideData.size = sizeof(AVMasteringDisplayMetadata) - 1;
+  EXPECT_FALSE(IsMasteringDisplaySideDataStructurallyValid(sideData));
+  sideData.size = sizeof(AVContentLightMetadata) - 1;
+  EXPECT_FALSE(IsContentLightSideDataStructurallyValid(sideData));
+  sideData.size = sizeof(AVVideoEncParams) - 1;
+  EXPECT_FALSE(IsVideoEncParamsSideDataStructurallyValid(sideData));
+}
+
+TEST(TestVideoColorStateFFmpeg, EncoderParameterGuardValidatesCompleteBlockTable)
+{
+  size_t size = 0;
+  AVVideoEncParams* params = av_video_enc_params_alloc(AV_VIDEO_ENC_PARAMS_MPEG2, 2, &size);
+  ASSERT_NE(params, nullptr);
+  AVFrameSideData sideData{};
+  sideData.data = reinterpret_cast<uint8_t*>(params);
+  sideData.size = size;
+  EXPECT_TRUE(IsVideoEncParamsSideDataStructurallyValid(sideData));
+
+  sideData.size = size - 1;
+  EXPECT_FALSE(IsVideoEncParamsSideDataStructurallyValid(sideData));
+  sideData.size = size;
+  params->blocks_offset = 1;
+  EXPECT_FALSE(IsVideoEncParamsSideDataStructurallyValid(sideData));
+  params->blocks_offset = sizeof(AVVideoEncParams);
+  params->nb_blocks = std::numeric_limits<unsigned int>::max();
+  params->block_size = std::numeric_limits<size_t>::max();
+  EXPECT_FALSE(IsVideoEncParamsSideDataStructurallyValid(sideData));
+  av_free(params);
+}
+
+TEST(TestVideoColorStateFFmpeg, InvalidPresentStaticMetadataDoesNotUseStreamFallback)
+{
+  FrameContext input;
+  input.SetPq();
+  input.stream.masteringMetadata =
+      std::make_shared<AVMasteringDisplayMetadata>(AVMasteringDisplayMetadata{});
+  input.stream.masteringMetadata->has_luminance = 1;
+  input.stream.masteringMetadata->min_luminance = {1, 10000};
+  input.stream.masteringMetadata->max_luminance = {1000, 1};
+  input.stream.contentLightMetadata =
+      std::make_shared<AVContentLightMetadata>(AVContentLightMetadata{1000, 400});
+
+  ASSERT_NE(AddSideData(*input.frame, AV_FRAME_DATA_MASTERING_DISPLAY_METADATA,
+                        sizeof(AVMasteringDisplayMetadata) - 1),
+            nullptr);
+  ASSERT_NE(AddSideData(*input.frame, AV_FRAME_DATA_CONTENT_LIGHT_LEVEL,
+                        sizeof(AVContentLightMetadata) - 1),
+            nullptr);
+  const VideoSourceColorState state =
+      BuildVideoSourceColorState(*input.frame, *input.codec, input.stream);
+  EXPECT_FALSE(state.staticMetadata.masteringDisplay);
+  EXPECT_FALSE(state.staticMetadata.contentLight);
+}
+
+TEST(TestVideoColorStateFFmpeg, DoviAndHdr10PlusRemainTransportable)
+{
+  FrameContext input;
+  input.SetPq();
+  SetDoviConfig(input.stream, 5, 0);
+  AddRpu(*input.frame, {1, 2, 3});
+  AddParsedDoviMetadata(*input.frame);
+  AddValidHdr10Plus(*input.frame);
+
+  const VideoSourceColorState state =
+      BuildVideoSourceColorState(*input.frame, *input.codec, input.stream);
+  EXPECT_EQ(state.classification, VideoSourceClassification::DOLBY_VISION_PROFILE_5);
+  EXPECT_EQ(state.dynamicMetadata.dolbyVisionRpu.status, DynamicMetadataStatus::VALID);
+  EXPECT_EQ(state.dynamicMetadata.hdr10Plus.status, DynamicMetadataStatus::VALID);
+  EXPECT_EQ(state.dynamicMetadata.hdr10Plus.role, DynamicMetadataRole::SECONDARY_DIAGNOSTIC);
+  EXPECT_TRUE(state.IsStructurallyValid());
+  EXPECT_TRUE(state.HasUsableDynamicMetadata());
+}
+
+TEST(TestVideoColorStateFFmpeg, RawRpuRequiresAuthoritativeParsedAssociation)
+{
+  FrameContext input;
+  input.SetPq();
+  SetDoviConfig(input.stream, 5, 0);
+  AddRpu(*input.frame, {0xff});
+  VideoSourceColorState state =
+      BuildVideoSourceColorState(*input.frame, *input.codec, input.stream);
+  EXPECT_EQ(state.dynamicMetadata.dolbyVisionRpu.status, DynamicMetadataStatus::UNVALIDATED);
+  EXPECT_FALSE(state.HasUsableDynamicMetadata());
+
+  AddParsedDoviMetadata(*input.frame);
+  state = BuildVideoSourceColorState(*input.frame, *input.codec, input.stream);
+  EXPECT_EQ(state.dynamicMetadata.dolbyVisionRpu.status, DynamicMetadataStatus::VALID);
+}
+
+TEST(TestVideoColorStateFFmpeg, OwnedRpuSurvivesFrameDestruction)
+{
+  VideoSourceColorState state;
+  {
+    FrameContext input;
+    input.SetPq();
+    SetDoviConfig(input.stream, 5, 0);
+    AddRpu(*input.frame, {4, 5, 6});
+    state = BuildVideoSourceColorState(*input.frame, *input.codec, input.stream);
+  }
+  EXPECT_EQ(state.dynamicMetadata.dolbyVisionRpu.payload, (std::vector<uint8_t>{4, 5, 6}));
+}
+
+TEST(TestVideoColorStateFFmpeg, CropAndOpaqueLayoutsAreExplicit)
+{
+  FrameContext input;
+  input.frame->crop_left = 2;
+  input.frame->crop_right = 4;
+  input.frame->crop_top = 6;
+  input.frame->crop_bottom = 8;
+  VideoSourceColorState state =
+      BuildVideoSourceColorState(*input.frame, *input.codec, input.stream);
+  EXPECT_EQ(state.layout.decodedWidth, 1920U);
+  EXPECT_EQ(state.layout.visibleWidth, 1914U);
+  EXPECT_EQ(state.layout.visibleHeight, 1066U);
+  EXPECT_TRUE(state.IsStructurallyValid());
+
+  input.frame->crop_left = 1920;
+  state = BuildVideoSourceColorState(*input.frame, *input.codec, input.stream);
+  EXPECT_FALSE(state.IsStructurallyValid());
+
+  const VideoSourceColorState opaque = BuildOpaqueVideoSourceColorState(3840, 2160, input.stream);
+  EXPECT_EQ(opaque.layout.kind, VideoSourceLayoutKind::PLATFORM_OPAQUE);
+  EXPECT_EQ(opaque.layout.pixelFormat, AV_PIX_FMT_NONE);
+  EXPECT_TRUE(opaque.IsStructurallyValid());
+}
+
+TEST(TestVideoColorStateFFmpeg, DolbyVisionBaseLayerFactsComeOnlyFromConfiguration)
+{
+  FrameContext input;
+  input.SetPq();
+  SetDoviConfig(input.stream, 5, 0);
+  input.stream.dovi.bl_present_flag = 0;
+  const VideoSourceColorState state =
+      BuildVideoSourceColorState(*input.frame, *input.codec, input.stream);
+  ASSERT_TRUE(state.dolbyVision);
+  EXPECT_FALSE(state.dolbyVision->baseLayerPresent);
+  EXPECT_EQ(state.classification, VideoSourceClassification::DOLBY_VISION_UNSUPPORTED);
+  EXPECT_TRUE(state.IsStructurallyValid());
+}
+
+TEST(TestVideoColorStateFFmpeg, ContradictoryEncodingFactsRemainTransportable)
+{
+  FrameContext input;
+  input.frame->color_trc = AVCOL_TRC_BT709;
+  input.stream.contentLightMetadata =
+      std::make_shared<AVContentLightMetadata>(AVContentLightMetadata{1000, 400});
+  VideoSourceColorState state =
+      BuildVideoSourceColorState(*input.frame, *input.codec, input.stream);
+  EXPECT_EQ(state.classification, VideoSourceClassification::CONTRADICTORY);
+  EXPECT_TRUE(state.IsStructurallyValid());
+
+  input.frame->color_trc = AVCOL_TRC_ARIB_STD_B67;
+  AddValidHdr10Plus(*input.frame);
+  state = BuildVideoSourceColorState(*input.frame, *input.codec, input.stream);
+  EXPECT_EQ(state.classification, VideoSourceClassification::CONTRADICTORY);
+  EXPECT_EQ(state.dynamicMetadata.hdr10Plus.role, DynamicMetadataRole::SECONDARY_DIAGNOSTIC);
+  EXPECT_FALSE(state.HasUsableDynamicMetadata());
+  EXPECT_TRUE(state.IsStructurallyValid());
+}

@@ -7,6 +7,7 @@ set(SOURCES TestAudioFrameAdmission.cpp
             TestPresentationTimingSnapshot.cpp
             TestRenderManagerFlush.cpp
             TestVideoColorState.cpp
+            TestVideoColorStateFFmpeg.cpp
             TestVideoPicture.cpp
             TestVideoPlayer.cpp
             TestVideoPlayerAudioTimelineAdmission.cpp)

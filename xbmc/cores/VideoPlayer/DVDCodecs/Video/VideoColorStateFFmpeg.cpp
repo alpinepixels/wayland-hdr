@@ -1,0 +1,640 @@
+/*
+ *  Copyright (C) 2026 Team Kodi
+ *  This file is part of Kodi - https://kodi.tv
+ *
+ *  SPDX-License-Identifier: GPL-2.0-or-later
+ *  See LICENSES/README.md for more information.
+ */
+
+#include "VideoColorStateFFmpeg.h"
+
+#include "cores/VideoPlayer/DVDStreamInfo.h"
+
+extern "C"
+{
+#include <libavutil/dovi_meta.h>
+#include <libavutil/hdr_dynamic_metadata.h>
+#include <libavutil/mastering_display_metadata.h>
+#include <libavutil/mem.h>
+#include <libavutil/pixdesc.h>
+#include <libavutil/video_enc_params.h>
+}
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+
+namespace KODI::VIDEO
+{
+namespace
+{
+template<typename T>
+bool SideDataContains(const AVFrameSideData& sideData)
+{
+  return sideData.data != nullptr && sideData.size >= sizeof(T);
+}
+
+bool RangeContains(size_t allocationSize, size_t offset, size_t objectSize)
+{
+  return offset <= allocationSize && objectSize <= allocationSize - offset;
+}
+
+bool IsHdr10PlusStructurallyValid(const AVDynamicHDRPlus& metadata)
+{
+  const auto validRational = [](AVRational value) { return value.den > 0; };
+  if (metadata.num_windows < 1 || metadata.num_windows > 3 ||
+      !validRational(metadata.targeted_system_display_maximum_luminance))
+    return false;
+
+  for (int window = 0; window < metadata.num_windows; ++window)
+  {
+    const AVHDRPlusColorTransformParams& params = metadata.params[window];
+    for (const AVRational maxScl : params.maxscl)
+    {
+      if (!validRational(maxScl))
+        return false;
+    }
+    if (!validRational(params.average_maxrgb) || !validRational(params.fraction_bright_pixels) ||
+        params.num_distribution_maxrgb_percentiles > 15)
+      return false;
+    for (int index = 0; index < params.num_distribution_maxrgb_percentiles; ++index)
+    {
+      if (!validRational(params.distribution_maxrgb[index].percentile))
+        return false;
+    }
+    if (params.tone_mapping_flag)
+    {
+      if (!validRational(params.knee_point_x) || !validRational(params.knee_point_y) ||
+          params.num_bezier_curve_anchors > 15)
+        return false;
+      for (int index = 0; index < params.num_bezier_curve_anchors; ++index)
+      {
+        if (!validRational(params.bezier_curve_anchors[index]))
+          return false;
+      }
+      if (params.color_saturation_mapping_flag && !validRational(params.color_saturation_weight))
+        return false;
+    }
+  }
+  return true;
+}
+
+AVColorPrimaries ResolvePrimaries(const AVFrame& frame,
+                                  const AVCodecContext& codecContext,
+                                  const CDVDStreamInfo& streamInfo)
+{
+  if (frame.color_primaries != AVCOL_PRI_UNSPECIFIED)
+    return frame.color_primaries;
+  if (codecContext.color_primaries != AVCOL_PRI_UNSPECIFIED)
+    return codecContext.color_primaries;
+  return streamInfo.colorPrimaries;
+}
+
+AVColorTransferCharacteristic ResolveTransfer(const AVFrame& frame,
+                                              const AVCodecContext& codecContext,
+                                              const CDVDStreamInfo& streamInfo)
+{
+  if (frame.color_trc != AVCOL_TRC_UNSPECIFIED)
+    return frame.color_trc;
+  if (codecContext.color_trc != AVCOL_TRC_UNSPECIFIED)
+    return codecContext.color_trc;
+  return streamInfo.colorTransferCharacteristic;
+}
+
+AVColorSpace ResolveMatrix(const AVFrame& frame,
+                           const AVCodecContext& codecContext,
+                           const CDVDStreamInfo& streamInfo)
+{
+  if (frame.colorspace != AVCOL_SPC_UNSPECIFIED)
+    return frame.colorspace;
+  if (codecContext.colorspace != AVCOL_SPC_UNSPECIFIED)
+    return codecContext.colorspace;
+  return streamInfo.colorSpace;
+}
+
+AVColorRange ResolveRange(const AVFrame& frame,
+                          const AVCodecContext& codecContext,
+                          const CDVDStreamInfo& streamInfo)
+{
+  if (frame.color_range != AVCOL_RANGE_UNSPECIFIED)
+    return frame.color_range;
+  if (codecContext.color_range != AVCOL_RANGE_UNSPECIFIED)
+    return codecContext.color_range;
+  return streamInfo.colorRange;
+}
+
+AVChromaLocation ResolveChromaLocation(const AVFrame& frame, const AVCodecContext& codecContext)
+{
+  if (frame.chroma_location != AVCHROMA_LOC_UNSPECIFIED)
+    return frame.chroma_location;
+  return codecContext.chroma_sample_location;
+}
+
+VideoColorRange ConvertRange(AVColorRange range)
+{
+  if (range == AVCOL_RANGE_JPEG)
+    return VideoColorRange::FULL;
+  if (range == AVCOL_RANGE_MPEG)
+    return VideoColorRange::LIMITED;
+  return VideoColorRange::UNKNOWN;
+}
+
+VideoColorRational CopyRational(AVRational value)
+{
+  return {value.num, value.den};
+}
+
+std::optional<VideoMasteringDisplayMetadata> CopyMasteringMetadata(
+    const AVMasteringDisplayMetadata& source)
+{
+  VideoMasteringDisplayMetadata result;
+  if (source.has_primaries)
+  {
+    VideoMasteringDisplayPrimaries primaries;
+    primaries.red = {CopyRational(source.display_primaries[0][0]),
+                     CopyRational(source.display_primaries[0][1])};
+    primaries.green = {CopyRational(source.display_primaries[1][0]),
+                       CopyRational(source.display_primaries[1][1])};
+    primaries.blue = {CopyRational(source.display_primaries[2][0]),
+                      CopyRational(source.display_primaries[2][1])};
+    primaries.whitePoint = {CopyRational(source.white_point[0]),
+                            CopyRational(source.white_point[1])};
+    result.primaries = primaries;
+  }
+  if (source.has_luminance)
+  {
+    result.luminance = VideoMasteringDisplayLuminance{CopyRational(source.min_luminance),
+                                                      CopyRational(source.max_luminance)};
+  }
+
+  if (!result.IsStructurallyValid())
+    return std::nullopt;
+  return result;
+}
+
+OwnedDynamicMetadata CopyHdr10PlusMetadata(const AVFrameSideData* sideData)
+{
+  if (!sideData)
+    return {};
+
+  OwnedDynamicMetadata result;
+  result.sideDataPresent = true;
+  if (!SideDataContains<AVDynamicHDRPlus>(*sideData))
+  {
+    result.status = DynamicMetadataStatus::MALFORMED;
+    if (sideData->data && sideData->size)
+      result.payload.assign(sideData->data, sideData->data + sideData->size);
+    return result;
+  }
+
+  const auto* metadata = reinterpret_cast<const AVDynamicHDRPlus*>(sideData->data);
+  if (!IsHdr10PlusStructurallyValid(*metadata))
+  {
+    result.status = DynamicMetadataStatus::MALFORMED;
+    result.payload.assign(sideData->data, sideData->data + sideData->size);
+    return result;
+  }
+
+  if (metadata->itu_t_t35_country_code != 0xb5 || metadata->application_version != 0)
+  {
+    result.status = DynamicMetadataStatus::UNSUPPORTED;
+    result.payload.assign(sideData->data, sideData->data + sideData->size);
+    return result;
+  }
+
+  uint8_t* serialized = nullptr;
+  size_t serializedSize = 0;
+  const int conversionResult = av_dynamic_hdr_plus_to_t35(metadata, &serialized, &serializedSize);
+  if (conversionResult < 0 || !serialized || serializedSize == 0)
+  {
+    result.status = DynamicMetadataStatus::UNSUPPORTED;
+    result.payload.assign(sideData->data, sideData->data + sideData->size);
+  }
+  else
+  {
+    result.status = DynamicMetadataStatus::VALID;
+    result.payload.assign(serialized, serialized + serializedSize);
+  }
+  av_free(serialized);
+  return result;
+}
+
+OwnedDynamicMetadata CopyDoviRpuMetadata(const AVFrameSideData* rpuSideData,
+                                         const AVFrameSideData* metadataSideData,
+                                         bool streamDeclaresRpu)
+{
+  if (!rpuSideData)
+  {
+    if (metadataSideData && !IsDoviMetadataSideDataStructurallyValid(*metadataSideData))
+      return {DynamicMetadataStatus::MALFORMED, DynamicMetadataRole::PRIMARY, true, {}};
+    return {};
+  }
+
+  OwnedDynamicMetadata result;
+  result.sideDataPresent = true;
+  if (rpuSideData->data && rpuSideData->size)
+    result.payload.assign(rpuSideData->data, rpuSideData->data + rpuSideData->size);
+
+  if (!rpuSideData->data || rpuSideData->size == 0 ||
+      (metadataSideData && !IsDoviMetadataSideDataStructurallyValid(*metadataSideData)))
+  {
+    result.status = DynamicMetadataStatus::MALFORMED;
+  }
+  else if (!streamDeclaresRpu)
+  {
+    result.status = DynamicMetadataStatus::UNSUPPORTED;
+  }
+  else if (!metadataSideData)
+  {
+    // FFmpeg supplied raw bytes but no authoritative parse result for this
+    // frame. Preserve them without authorizing a consumer to interpret them.
+    result.status = DynamicMetadataStatus::UNVALIDATED;
+  }
+  else
+  {
+    result.status = DynamicMetadataStatus::VALID;
+  }
+  return result;
+}
+
+bool HasDoviConfiguration(const AVDOVIDecoderConfigurationRecord& config)
+{
+  return config.dv_profile != 0 || config.rpu_present_flag != 0 || config.el_present_flag != 0 ||
+         config.bl_present_flag != 0;
+}
+
+VideoSourceClassification ClassifySource(const VideoSourceColorEncoding& encoding,
+                                         const VideoDynamicHdrMetadata& dynamicMetadata,
+                                         const std::optional<DolbyVisionSourceDescription>& dovi,
+                                         bool hasDoviFacts)
+{
+  if (hasDoviFacts)
+  {
+    if (encoding.transfer != AVCOL_TRC_UNSPECIFIED && encoding.transfer != AVCOL_TRC_SMPTE2084)
+      return VideoSourceClassification::DOLBY_VISION_UNSUPPORTED;
+    if (!dovi)
+      return VideoSourceClassification::DOLBY_VISION_UNSUPPORTED;
+    if (!dovi->baseLayerPresent)
+      return VideoSourceClassification::DOLBY_VISION_UNSUPPORTED;
+    if (dovi->profile == 5)
+      return VideoSourceClassification::DOLBY_VISION_PROFILE_5;
+    if (dovi->profile == 7)
+      return VideoSourceClassification::DOLBY_VISION_PROFILE_7;
+    if (dovi->profile == 8 && dovi->compatibilityId == 1)
+      return VideoSourceClassification::DOLBY_VISION_PROFILE_8_1;
+    return VideoSourceClassification::DOLBY_VISION_UNSUPPORTED;
+  }
+
+  if (dynamicMetadata.hdr10Plus.HasUsableDynamicMetadata() &&
+      encoding.transfer == AVCOL_TRC_SMPTE2084)
+    return VideoSourceClassification::HDR10_PLUS;
+  if (encoding.transfer == AVCOL_TRC_ARIB_STD_B67)
+    return VideoSourceClassification::HLG;
+  if (encoding.transfer == AVCOL_TRC_SMPTE2084)
+    return VideoSourceClassification::HDR10;
+  if (encoding.transfer != AVCOL_TRC_UNSPECIFIED)
+    return VideoSourceClassification::SDR;
+  return VideoSourceClassification::UNKNOWN;
+}
+} // unnamed namespace
+
+AVPixelFormat ResolveNormalizedResourceFormat(const AVFrame& frame,
+                                              const AVCodecContext& codecContext,
+                                              AVPixelFormat decoderProvidedFormat)
+{
+  const auto isResourceFormat = [](AVPixelFormat format)
+  {
+    const AVPixFmtDescriptor* descriptor = av_pix_fmt_desc_get(format);
+    return descriptor && !(descriptor->flags & AV_PIX_FMT_FLAG_HWACCEL);
+  };
+
+  if (isResourceFormat(decoderProvidedFormat))
+    return decoderProvidedFormat;
+
+  const AVPixelFormat frameFormat = static_cast<AVPixelFormat>(frame.format);
+  if (isResourceFormat(frameFormat))
+    return frameFormat;
+
+  if (isResourceFormat(codecContext.sw_pix_fmt))
+    return codecContext.sw_pix_fmt;
+
+  return AV_PIX_FMT_NONE;
+}
+
+bool IsDoviMetadataSideDataStructurallyValid(const AVFrameSideData& sideData)
+{
+  if (!SideDataContains<AVDOVIMetadata>(sideData))
+    return false;
+
+  const auto* metadata = reinterpret_cast<const AVDOVIMetadata*>(sideData.data);
+  if (!RangeContains(sideData.size, metadata->header_offset, sizeof(AVDOVIRpuDataHeader)) ||
+      !RangeContains(sideData.size, metadata->mapping_offset, sizeof(AVDOVIDataMapping)) ||
+      !RangeContains(sideData.size, metadata->color_offset, sizeof(AVDOVIColorMetadata)))
+    return false;
+
+  if (metadata->num_ext_blocks < 0 || metadata->num_ext_blocks > AV_DOVI_MAX_EXT_BLOCKS)
+    return false;
+  if (metadata->num_ext_blocks == 0)
+    return true;
+  if (metadata->ext_block_size == 0 ||
+      static_cast<size_t>(metadata->num_ext_blocks) >
+          std::numeric_limits<size_t>::max() / metadata->ext_block_size)
+    return false;
+
+  return RangeContains(sideData.size, metadata->ext_block_offset,
+                       static_cast<size_t>(metadata->num_ext_blocks) * metadata->ext_block_size);
+}
+
+bool IsVideoEncParamsSideDataStructurallyValid(const AVFrameSideData& sideData)
+{
+  if (!SideDataContains<AVVideoEncParams>(sideData))
+    return false;
+
+  const auto* params = reinterpret_cast<const AVVideoEncParams*>(sideData.data);
+  if (params->nb_blocks == 0)
+    return true;
+  if (params->blocks_offset < sizeof(AVVideoEncParams) ||
+      params->block_size < sizeof(AVVideoBlockParams) ||
+      params->nb_blocks > std::numeric_limits<size_t>::max() / params->block_size)
+    return false;
+  return RangeContains(sideData.size, params->blocks_offset,
+                       static_cast<size_t>(params->nb_blocks) * params->block_size);
+}
+
+bool IsMasteringDisplaySideDataStructurallyValid(const AVFrameSideData& sideData)
+{
+  return SideDataContains<AVMasteringDisplayMetadata>(sideData);
+}
+
+bool IsContentLightSideDataStructurallyValid(const AVFrameSideData& sideData)
+{
+  return SideDataContains<AVContentLightMetadata>(sideData);
+}
+
+VideoSourceColorState BuildVideoSourceColorState(const AVFrame& frame,
+                                                 const AVCodecContext& codecContext,
+                                                 const CDVDStreamInfo& streamInfo,
+                                                 AVPixelFormat decoderProvidedFormat)
+{
+  VideoSourceColorState state;
+  state.encoding = {ResolvePrimaries(frame, codecContext, streamInfo),
+                    ResolveTransfer(frame, codecContext, streamInfo),
+                    ResolveMatrix(frame, codecContext, streamInfo),
+                    ConvertRange(ResolveRange(frame, codecContext, streamInfo)),
+                    ResolveChromaLocation(frame, codecContext)};
+
+  state.layout.visibleWidth = std::max(frame.width, 0);
+  state.layout.visibleHeight = std::max(frame.height, 0);
+  state.layout.decodedWidth = std::max(frame.width, 0);
+  state.layout.decodedHeight = std::max(frame.height, 0);
+  uint32_t kodiCropRight = 0;
+  uint32_t kodiCropBottom = 0;
+  if (codecContext.coded_width > 0 && codecContext.coded_width < frame.width &&
+      codecContext.coded_width > frame.width - 10)
+    kodiCropRight = frame.width - codecContext.coded_width;
+  if (codecContext.coded_height > 0 && codecContext.coded_height < frame.height &&
+      codecContext.coded_height > frame.height - 10)
+    kodiCropBottom = frame.height - codecContext.coded_height;
+
+  const uint64_t horizontalCrop =
+      static_cast<uint64_t>(frame.crop_left) + frame.crop_right + kodiCropRight;
+  const uint64_t verticalCrop =
+      static_cast<uint64_t>(frame.crop_top) + frame.crop_bottom + kodiCropBottom;
+  if (horizontalCrop < state.layout.decodedWidth && verticalCrop < state.layout.decodedHeight)
+  {
+    state.layout.cropLeft = frame.crop_left;
+    state.layout.cropTop = frame.crop_top;
+    state.layout.cropRight = frame.crop_right + kodiCropRight;
+    state.layout.cropBottom = frame.crop_bottom + kodiCropBottom;
+    state.layout.visibleWidth = state.layout.decodedWidth - horizontalCrop;
+    state.layout.visibleHeight = state.layout.decodedHeight - verticalCrop;
+  }
+  else
+  {
+    // Retain decoded dimensions while making an invalid crop explicit through
+    // an invalid visible extent; no stream/global fallback hides the defect.
+    state.layout.visibleWidth = 0;
+    state.layout.visibleHeight = 0;
+  }
+  state.layout.codedWidth = std::max(state.layout.decodedWidth,
+                                     static_cast<uint32_t>(std::max(codecContext.coded_width, 0)));
+  state.layout.codedHeight = std::max(
+      state.layout.decodedHeight, static_cast<uint32_t>(std::max(codecContext.coded_height, 0)));
+  state.layout.pixelFormat =
+      ResolveNormalizedResourceFormat(frame, codecContext, decoderProvidedFormat);
+
+  if (const AVPixFmtDescriptor* descriptor = av_pix_fmt_desc_get(state.layout.pixelFormat))
+  {
+    const AVPixFmtDescriptor* frameDescriptor =
+        av_pix_fmt_desc_get(static_cast<AVPixelFormat>(frame.format));
+    state.layout.kind = frameDescriptor && (frameDescriptor->flags & AV_PIX_FMT_FLAG_HWACCEL)
+                            ? VideoSourceLayoutKind::HARDWARE_PLANES
+                            : VideoSourceLayoutKind::SOFTWARE_PLANES;
+    int highestPlane = -1;
+    int sampleDepth = 0;
+    for (int component = 0; component < descriptor->nb_components; ++component)
+    {
+      highestPlane = std::max(highestPlane, static_cast<int>(descriptor->comp[component].plane));
+      sampleDepth = std::max(sampleDepth, static_cast<int>(descriptor->comp[component].depth));
+    }
+    state.layout.planeCount = static_cast<uint8_t>(highestPlane + 1);
+    state.layout.sampleDepth = static_cast<uint8_t>(sampleDepth);
+    state.layout.storageDepth = static_cast<uint8_t>(sampleDepth <= 8 ? 8 : 16);
+  }
+
+  const AVFrameSideData* mastering =
+      av_frame_get_side_data(&frame, AV_FRAME_DATA_MASTERING_DISPLAY_METADATA);
+  if (mastering)
+  {
+    if (IsMasteringDisplaySideDataStructurallyValid(*mastering))
+      state.staticMetadata.masteringDisplay = CopyMasteringMetadata(
+          *reinterpret_cast<const AVMasteringDisplayMetadata*>(mastering->data));
+  }
+  else if (streamInfo.masteringMetadata)
+  {
+    state.staticMetadata.masteringDisplay = CopyMasteringMetadata(*streamInfo.masteringMetadata);
+  }
+
+  const AVFrameSideData* contentLight =
+      av_frame_get_side_data(&frame, AV_FRAME_DATA_CONTENT_LIGHT_LEVEL);
+  if (contentLight)
+  {
+    if (IsContentLightSideDataStructurallyValid(*contentLight))
+    {
+      const auto* metadata = reinterpret_cast<const AVContentLightMetadata*>(contentLight->data);
+      VideoContentLightMetadata value{metadata->MaxCLL, metadata->MaxFALL};
+      if (value.IsStructurallyValid())
+        state.staticMetadata.contentLight = value;
+    }
+  }
+  else if (streamInfo.contentLightMetadata)
+  {
+    VideoContentLightMetadata value{streamInfo.contentLightMetadata->MaxCLL,
+                                    streamInfo.contentLightMetadata->MaxFALL};
+    if (value.IsStructurallyValid())
+      state.staticMetadata.contentLight = value;
+  }
+
+  const AVFrameSideData* hdr10Plus = av_frame_get_side_data(&frame, AV_FRAME_DATA_DYNAMIC_HDR_PLUS);
+  state.dynamicMetadata.hdr10Plus = CopyHdr10PlusMetadata(hdr10Plus);
+
+  const AVFrameSideData* doviMetadata = av_frame_get_side_data(&frame, AV_FRAME_DATA_DOVI_METADATA);
+  const AVFrameSideData* doviRpu = av_frame_get_side_data(&frame, AV_FRAME_DATA_DOVI_RPU_BUFFER);
+  const bool hasDoviConfig = HasDoviConfiguration(streamInfo.dovi);
+  const bool hasDoviFacts = hasDoviConfig || doviMetadata || doviRpu;
+  state.dynamicMetadata.dolbyVisionRpu =
+      CopyDoviRpuMetadata(doviRpu, doviMetadata, streamInfo.dovi.rpu_present_flag != 0);
+
+  if (hasDoviFacts)
+  {
+    DolbyVisionSourceDescription description;
+    description.profile = streamInfo.dovi.dv_profile;
+    description.level = streamInfo.dovi.dv_level;
+    description.compatibilityId = streamInfo.dovi.dv_bl_signal_compatibility_id;
+    description.baseLayerPresent = streamInfo.dovi.bl_present_flag != 0;
+    description.enhancementLayerPresent = streamInfo.dovi.el_present_flag != 0;
+
+    if (doviMetadata && IsDoviMetadataSideDataStructurallyValid(*doviMetadata))
+    {
+      const auto* metadata = reinterpret_cast<const AVDOVIMetadata*>(doviMetadata->data);
+      const AVDOVIRpuDataHeader* header = av_dovi_get_header(metadata);
+      if (header->disable_residual_flag == 0)
+        description.residualRequirement = DolbyVisionResidualRequirement::REQUIRED;
+    }
+    state.dolbyVision = description;
+  }
+
+  state.classification =
+      ClassifySource(state.encoding, state.dynamicMetadata, state.dolbyVision, hasDoviFacts);
+
+  if (state.dolbyVision && state.dynamicMetadata.hdr10Plus.status == DynamicMetadataStatus::VALID)
+    state.dynamicMetadata.hdr10Plus.role = DynamicMetadataRole::SECONDARY_DIAGNOSTIC;
+  else if (!state.dolbyVision && state.encoding.transfer == AVCOL_TRC_ARIB_STD_B67 &&
+           state.dynamicMetadata.hdr10Plus.status != DynamicMetadataStatus::ABSENT)
+  {
+    state.dynamicMetadata.hdr10Plus.role = DynamicMetadataRole::SECONDARY_DIAGNOSTIC;
+    state.classification = VideoSourceClassification::CONTRADICTORY;
+  }
+
+  const bool hasStaticHdrMetadata = state.staticMetadata.masteringDisplay.has_value() ||
+                                    state.staticMetadata.contentLight.has_value();
+  if (!state.dolbyVision && state.encoding.transfer != AVCOL_TRC_UNSPECIFIED &&
+      state.encoding.transfer != AVCOL_TRC_SMPTE2084 &&
+      state.encoding.transfer != AVCOL_TRC_ARIB_STD_B67 && hasStaticHdrMetadata)
+    state.classification = VideoSourceClassification::CONTRADICTORY;
+  return state;
+}
+
+VideoSourceColorState BuildUnknownVideoSourceColorState(uint32_t visibleWidth,
+                                                        uint32_t visibleHeight,
+                                                        uint32_t codedWidth,
+                                                        uint32_t codedHeight,
+                                                        AVPixelFormat resourceFormat,
+                                                        const VideoSourceColorEncoding& encoding)
+{
+  VideoSourceColorState state;
+  state.classification = VideoSourceClassification::UNKNOWN;
+  state.encoding = encoding;
+  state.layout.decodedWidth = visibleWidth;
+  state.layout.decodedHeight = visibleHeight;
+  state.layout.visibleWidth = visibleWidth;
+  state.layout.visibleHeight = visibleHeight;
+  state.layout.codedWidth = std::max(visibleWidth, codedWidth);
+  state.layout.codedHeight = std::max(visibleHeight, codedHeight);
+  state.layout.pixelFormat = resourceFormat;
+
+  if (const AVPixFmtDescriptor* descriptor = av_pix_fmt_desc_get(resourceFormat);
+      descriptor && !(descriptor->flags & AV_PIX_FMT_FLAG_HWACCEL))
+  {
+    state.layout.kind = VideoSourceLayoutKind::SOFTWARE_PLANES;
+    int highestPlane = -1;
+    int sampleDepth = 0;
+    for (int component = 0; component < descriptor->nb_components; ++component)
+    {
+      highestPlane = std::max(highestPlane, static_cast<int>(descriptor->comp[component].plane));
+      sampleDepth = std::max(sampleDepth, static_cast<int>(descriptor->comp[component].depth));
+    }
+    state.layout.planeCount = static_cast<uint8_t>(highestPlane + 1);
+    state.layout.sampleDepth = static_cast<uint8_t>(sampleDepth);
+    state.layout.storageDepth = static_cast<uint8_t>(sampleDepth <= 8 ? 8 : 16);
+  }
+  return state;
+}
+
+VideoSourceColorState BuildOpaqueVideoSourceColorState(uint32_t decodedWidth,
+                                                       uint32_t decodedHeight,
+                                                       const VideoSourceColorEncoding& encoding,
+                                                       VideoSourceClassification classification)
+{
+  VideoSourceColorState state;
+  state.classification = classification;
+  state.encoding = encoding;
+  state.layout.kind = VideoSourceLayoutKind::PLATFORM_OPAQUE;
+  state.layout.decodedWidth = decodedWidth;
+  state.layout.decodedHeight = decodedHeight;
+  state.layout.visibleWidth = decodedWidth;
+  state.layout.visibleHeight = decodedHeight;
+  state.layout.codedWidth = decodedWidth;
+  state.layout.codedHeight = decodedHeight;
+  return state;
+}
+
+VideoSourceColorState BuildOpaqueVideoSourceColorState(uint32_t decodedWidth,
+                                                       uint32_t decodedHeight,
+                                                       const CDVDStreamInfo& streamInfo)
+{
+  VideoSourceClassification classification = VideoSourceClassification::UNKNOWN;
+  std::optional<DolbyVisionSourceDescription> dovi;
+  if (HasDoviConfiguration(streamInfo.dovi) ||
+      streamInfo.hdrType == StreamHdrType::HDR_TYPE_DOLBYVISION)
+  {
+    DolbyVisionSourceDescription description;
+    description.profile = streamInfo.dovi.dv_profile;
+    description.level = streamInfo.dovi.dv_level;
+    description.compatibilityId = streamInfo.dovi.dv_bl_signal_compatibility_id;
+    description.baseLayerPresent = streamInfo.dovi.bl_present_flag != 0;
+    description.enhancementLayerPresent = streamInfo.dovi.el_present_flag != 0;
+    dovi = description;
+    if (!description.baseLayerPresent)
+      classification = VideoSourceClassification::DOLBY_VISION_UNSUPPORTED;
+    else if (description.profile == 5)
+      classification = VideoSourceClassification::DOLBY_VISION_PROFILE_5;
+    else if (description.profile == 7)
+      classification = VideoSourceClassification::DOLBY_VISION_PROFILE_7;
+    else if (description.profile == 8 && description.compatibilityId == 1)
+      classification = VideoSourceClassification::DOLBY_VISION_PROFILE_8_1;
+    else
+      classification = VideoSourceClassification::DOLBY_VISION_UNSUPPORTED;
+  }
+  else if (streamInfo.colorTransferCharacteristic == AVCOL_TRC_ARIB_STD_B67)
+    classification = VideoSourceClassification::HLG;
+  else if (streamInfo.colorTransferCharacteristic == AVCOL_TRC_SMPTE2084)
+    classification = VideoSourceClassification::HDR10;
+  else if (streamInfo.colorTransferCharacteristic != AVCOL_TRC_UNSPECIFIED)
+    classification = VideoSourceClassification::SDR;
+
+  VideoSourceColorState state = BuildOpaqueVideoSourceColorState(
+      decodedWidth, decodedHeight,
+      {streamInfo.colorPrimaries, streamInfo.colorTransferCharacteristic, streamInfo.colorSpace,
+       ConvertRange(streamInfo.colorRange), AVCHROMA_LOC_UNSPECIFIED},
+      classification);
+  state.dolbyVision = dovi;
+  if (streamInfo.masteringMetadata)
+    state.staticMetadata.masteringDisplay = CopyMasteringMetadata(*streamInfo.masteringMetadata);
+  if (streamInfo.contentLightMetadata)
+  {
+    VideoContentLightMetadata contentLight{streamInfo.contentLightMetadata->MaxCLL,
+                                           streamInfo.contentLightMetadata->MaxFALL};
+    if (contentLight.IsStructurallyValid())
+      state.staticMetadata.contentLight = contentLight;
+  }
+  if (!state.dolbyVision && state.encoding.transfer != AVCOL_TRC_UNSPECIFIED &&
+      state.encoding.transfer != AVCOL_TRC_SMPTE2084 &&
+      state.encoding.transfer != AVCOL_TRC_ARIB_STD_B67 &&
+      (state.staticMetadata.masteringDisplay || state.staticMetadata.contentLight))
+    state.classification = VideoSourceClassification::CONTRADICTORY;
+  return state;
+}
+
+} // namespace KODI::VIDEO

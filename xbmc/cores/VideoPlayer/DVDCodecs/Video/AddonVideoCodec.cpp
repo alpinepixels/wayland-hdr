@@ -11,6 +11,7 @@
 #include "addons/addoninfo/AddonInfo.h"
 #include "cores/VideoPlayer/Buffers/VideoBuffer.h"
 #include "cores/VideoPlayer/DVDCodecs/DVDCodecs.h"
+#include "cores/VideoPlayer/DVDCodecs/Video/VideoColorStateFFmpeg.h"
 #include "cores/VideoPlayer/DVDStreamInfo.h"
 #include "cores/VideoPlayer/Interface/DemuxCrypto.h"
 #include "cores/VideoPlayer/Interface/StreamInfo.h"
@@ -375,7 +376,7 @@ CDVDVideoCodec::VCReturn CAddonVideoCodec::GetPicture(VideoPicture* pVideoPictur
     return CDVDVideoCodec::VC_ERROR;
   case VIDEOCODEC_RETVAL::VC_BUFFER:
     return CDVDVideoCodec::VC_BUFFER;
-  case VIDEOCODEC_RETVAL::VC_PICTURE:
+    case VIDEOCODEC_RETVAL::VC_PICTURE:
     pVideoPicture->iWidth = picture.width;
     pVideoPicture->iHeight = picture.height;
     pVideoPicture->pts = static_cast<double>(picture.pts);
@@ -434,6 +435,15 @@ CDVDVideoCodec::VCReturn CAddonVideoCodec::GetPicture(VideoPicture* pVideoPictur
 
     pVideoPicture->videoBuffer->SetPixelFormat(ConvertToPixelFormat(picture.videoFormat));
     pVideoPicture->videoBuffer->SetDimensions(picture.width, picture.height, strides, planeOffsets);
+
+    pVideoPicture->sourceColorState = KODI::VIDEO::BuildUnknownVideoSourceColorState(
+        picture.width, picture.height, picture.width, picture.height,
+        ConvertToPixelFormat(picture.videoFormat),
+        {pVideoPicture->color_primaries, pVideoPicture->color_transfer,
+         pVideoPicture->color_space,
+         pVideoPicture->color_range ? KODI::VIDEO::VideoColorRange::FULL
+                                    : KODI::VIDEO::VideoColorRange::LIMITED,
+         pVideoPicture->chroma_position});
 
     pVideoPicture->iDisplayWidth = pVideoPicture->iWidth;
     pVideoPicture->iDisplayHeight = pVideoPicture->iHeight;

@@ -933,7 +933,8 @@ CLog::Log(LOGWARNING,
     m_decodePicture.Reset();
 
     if (!AssignDecodedPictureIdentity(
-            m_picture.identity, m_pictureEpoch, m_pictureSequence))
+            m_picture.identity, m_pictureEpoch, m_pClock->GetTimelineGeneration(),
+            m_pictureSequence))
     {
       CLog::Log(LOGWARNING,
                 "CVideoPlayerVideo - dropping stale decoder picture epoch={} "

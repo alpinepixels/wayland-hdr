@@ -13,6 +13,7 @@
 #include "cores/VideoPlayer/Interface/DemuxPacket.h"
 #include "cores/VideoPlayer/DVDCodecs/Video/VideoFrameIdentity.h"
 #include "cores/VideoPlayer/Process/ProcessInfo.h"
+#include "cores/VideoPlayer/VideoColorState.h"
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -49,6 +50,7 @@ public:
   CVideoBuffer *videoBuffer = nullptr;
   VideoPictureIdentity identity;
   uint64_t sourcePacketSequence{0};
+  KODI::VIDEO::VideoSourceColorState sourceColorState;
 
   double pts; // timestamp in seconds, used in the CVideoPlayer class to keep track of pts
   double dts;

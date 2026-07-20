@@ -41,13 +41,14 @@ bool MatchesDolbyVisionDescription(VideoSourceClassification classification,
   switch (classification)
   {
     case VideoSourceClassification::DOLBY_VISION_PROFILE_5:
-      return description.profile == 5;
+      return description.profile == 5 && description.baseLayerPresent;
     case VideoSourceClassification::DOLBY_VISION_PROFILE_7:
-      return description.profile == 7;
+      return description.profile == 7 && description.baseLayerPresent;
     case VideoSourceClassification::DOLBY_VISION_PROFILE_8_1:
-      return description.profile == 8 && description.compatibilityId == 1;
+      return description.profile == 8 && description.compatibilityId == 1 &&
+             description.baseLayerPresent;
     case VideoSourceClassification::DOLBY_VISION_UNSUPPORTED:
-      return description.profile != 0;
+      return true;
     default:
       return false;
   }
@@ -111,7 +112,7 @@ bool HasSameOwnedDynamicMetadata(const OwnedDynamicMetadata& left,
                                  const OwnedDynamicMetadata& right)
 {
   return left.status == right.status && left.sideDataPresent == right.sideDataPresent &&
-         left.payload == right.payload;
+         left.role == right.role && left.payload == right.payload;
 }
 
 bool HasSameDolbyVisionDescription(const std::optional<DolbyVisionSourceDescription>& left,
@@ -134,6 +135,7 @@ bool VideoSourceColorEncoding::IsStructurallyValid(VideoSourceClassification cla
   switch (classification)
   {
     case VideoSourceClassification::UNKNOWN:
+    case VideoSourceClassification::CONTRADICTORY:
       return true;
     case VideoSourceClassification::SDR:
       return !IsPqTransfer(transfer) && !IsHlgTransfer(transfer);
@@ -145,11 +147,14 @@ bool VideoSourceColorEncoding::IsStructurallyValid(VideoSourceClassification cla
     case VideoSourceClassification::DOLBY_VISION_PROFILE_5:
     case VideoSourceClassification::DOLBY_VISION_PROFILE_7:
     case VideoSourceClassification::DOLBY_VISION_PROFILE_8_1:
-    case VideoSourceClassification::DOLBY_VISION_UNSUPPORTED:
       // Dolby Vision ingestion currently exposes PQ for known base layers, but
       // UNKNOWN remains structurally valid until HDRDV-02 normalizes exact
       // decoder metadata. No processing decision is inferred here.
       return transfer == AVCOL_TRC_UNSPECIFIED || IsPqTransfer(transfer);
+    case VideoSourceClassification::DOLBY_VISION_UNSUPPORTED:
+      // Preserve contradictory encoding facts for explicit later fallback;
+      // unsupported does not authorize a processing interpretation.
+      return true;
   }
 
   return false;
@@ -157,9 +162,25 @@ bool VideoSourceColorEncoding::IsStructurallyValid(VideoSourceClassification cla
 
 bool VideoSourceLayout::IsStructurallyValid() const
 {
-  return visibleWidth > 0 && visibleHeight > 0 && codedWidth >= visibleWidth &&
-         codedHeight >= visibleHeight && pixelFormat != AV_PIX_FMT_NONE && planeCount > 0 &&
-         sampleDepth > 0 && storageDepth >= sampleDepth;
+  if (decodedWidth == 0 || decodedHeight == 0 || codedWidth < decodedWidth ||
+      codedHeight < decodedHeight || static_cast<uint64_t>(cropLeft) + cropRight >= decodedWidth ||
+      static_cast<uint64_t>(cropTop) + cropBottom >= decodedHeight ||
+      visibleWidth != decodedWidth - cropLeft - cropRight ||
+      visibleHeight != decodedHeight - cropTop - cropBottom)
+    return false;
+
+  switch (kind)
+  {
+    case VideoSourceLayoutKind::UNKNOWN:
+    case VideoSourceLayoutKind::PLATFORM_OPAQUE:
+      return pixelFormat == AV_PIX_FMT_NONE && planeCount == 0 && sampleDepth == 0 &&
+             storageDepth == 0;
+    case VideoSourceLayoutKind::SOFTWARE_PLANES:
+    case VideoSourceLayoutKind::HARDWARE_PLANES:
+      return pixelFormat != AV_PIX_FMT_NONE && planeCount > 0 && sampleDepth > 0 &&
+             storageDepth >= sampleDepth;
+  }
+  return false;
 }
 
 bool VideoMasteringDisplayPrimaries::IsStructurallyValid() const
@@ -199,8 +220,10 @@ bool OwnedDynamicMetadata::IsStructurallyValid() const
   switch (status)
   {
     case DynamicMetadataStatus::ABSENT:
-      return !sideDataPresent && payload.empty();
+      return role == DynamicMetadataRole::PRIMARY && !sideDataPresent && payload.empty();
     case DynamicMetadataStatus::VALID:
+      return sideDataPresent && !payload.empty();
+    case DynamicMetadataStatus::UNVALIDATED:
       return sideDataPresent && !payload.empty();
     case DynamicMetadataStatus::MALFORMED:
       return sideDataPresent;
@@ -213,7 +236,8 @@ bool OwnedDynamicMetadata::IsStructurallyValid() const
 
 bool OwnedDynamicMetadata::HasUsableDynamicMetadata() const
 {
-  return IsStructurallyValid() && status == DynamicMetadataStatus::VALID;
+  return IsStructurallyValid() && status == DynamicMetadataStatus::VALID &&
+         role == DynamicMetadataRole::PRIMARY;
 }
 
 bool VideoDynamicHdrMetadata::IsStructurallyValid() const
@@ -223,7 +247,7 @@ bool VideoDynamicHdrMetadata::IsStructurallyValid() const
 
 bool DolbyVisionSourceDescription::IsStructurallyValid() const
 {
-  return baseLayerPresent && profile != 0;
+  return true;
 }
 
 void VideoSourceColorState::Reset()
@@ -254,7 +278,8 @@ bool VideoSourceColorState::IsStructurallyValid() const
   // Valid HDR10+ metadata would make this a frame-level HDR10+ source.
   // Malformed/unsupported metadata may remain attached solely for diagnostic
   // transport and explicit fallback in later policy.
-  return dynamicMetadata.hdr10Plus.status != DynamicMetadataStatus::VALID;
+  return dynamicMetadata.hdr10Plus.status != DynamicMetadataStatus::VALID ||
+         dynamicMetadata.hdr10Plus.role == DynamicMetadataRole::SECONDARY_DIAGNOSTIC;
 }
 
 bool VideoSourceColorState::HasUsableDynamicMetadata() const
@@ -283,10 +308,14 @@ bool QualifiedVideoSourceColorState::IsQualifiedForTransport() const
 
 bool HasSameSourceLayout(const VideoSourceLayout& left, const VideoSourceLayout& right)
 {
-  return std::tie(left.visibleWidth, left.visibleHeight, left.codedWidth, left.codedHeight,
-                  left.pixelFormat, left.planeCount, left.sampleDepth, left.storageDepth) ==
-         std::tie(right.visibleWidth, right.visibleHeight, right.codedWidth, right.codedHeight,
-                  right.pixelFormat, right.planeCount, right.sampleDepth, right.storageDepth);
+  return std::tie(left.kind, left.decodedWidth, left.decodedHeight, left.cropLeft, left.cropTop,
+                  left.cropRight, left.cropBottom, left.visibleWidth, left.visibleHeight,
+                  left.codedWidth, left.codedHeight, left.pixelFormat, left.planeCount,
+                  left.sampleDepth, left.storageDepth) ==
+         std::tie(right.kind, right.decodedWidth, right.decodedHeight, right.cropLeft,
+                  right.cropTop, right.cropRight, right.cropBottom, right.visibleWidth,
+                  right.visibleHeight, right.codedWidth, right.codedHeight, right.pixelFormat,
+                  right.planeCount, right.sampleDepth, right.storageDepth);
 }
 
 bool HasSameSourceColorEncoding(const VideoSourceColorEncoding& left,
@@ -350,6 +379,8 @@ const char* ToString(VideoSourceClassification classification)
   {
     case VideoSourceClassification::UNKNOWN:
       return "UNKNOWN";
+    case VideoSourceClassification::CONTRADICTORY:
+      return "CONTRADICTORY";
     case VideoSourceClassification::SDR:
       return "SDR";
     case VideoSourceClassification::HDR10:
@@ -394,6 +425,8 @@ const char* ToString(DynamicMetadataStatus status)
       return "ABSENT";
     case DynamicMetadataStatus::VALID:
       return "VALID";
+    case DynamicMetadataStatus::UNVALIDATED:
+      return "UNVALIDATED";
     case DynamicMetadataStatus::MALFORMED:
       return "MALFORMED";
     case DynamicMetadataStatus::UNSUPPORTED:
@@ -401,6 +434,34 @@ const char* ToString(DynamicMetadataStatus status)
   }
 
   return "UNSUPPORTED";
+}
+
+const char* ToString(DynamicMetadataRole role)
+{
+  switch (role)
+  {
+    case DynamicMetadataRole::PRIMARY:
+      return "PRIMARY";
+    case DynamicMetadataRole::SECONDARY_DIAGNOSTIC:
+      return "SECONDARY";
+  }
+  return "PRIMARY";
+}
+
+const char* ToString(VideoSourceLayoutKind kind)
+{
+  switch (kind)
+  {
+    case VideoSourceLayoutKind::UNKNOWN:
+      return "UNKNOWN";
+    case VideoSourceLayoutKind::SOFTWARE_PLANES:
+      return "SOFTWARE_PLANES";
+    case VideoSourceLayoutKind::HARDWARE_PLANES:
+      return "HARDWARE_PLANES";
+    case VideoSourceLayoutKind::PLATFORM_OPAQUE:
+      return "PLATFORM_OPAQUE";
+  }
+  return "UNKNOWN";
 }
 
 const char* ToString(DolbyVisionResidualRequirement requirement)
@@ -420,23 +481,28 @@ std::string ToString(const VideoSourceColorState& state)
 {
   const char* pixelFormat = av_get_pix_fmt_name(state.layout.pixelFormat);
   return fmt::format(
-      "source={} visible={}x{} coded={}x{} pixfmt={} planes={} depth={}/{} prim={} trc={} "
+      "source={} layout={} decoded={}x{} crop={}/{}/{}/{} visible={}x{} coded={}x{} "
+      "pixfmt={} planes={} depth={}/{} prim={} trc={} "
       "matrix={} range={} chroma={} mastering={} light={} hdr10plus={}:{}:{} "
-      "doviRpu={}:{}:{} dovi={} residual={}",
-      ToString(state.classification), state.layout.visibleWidth, state.layout.visibleHeight,
-      state.layout.codedWidth, state.layout.codedHeight, pixelFormat ? pixelFormat : "none",
-      state.layout.planeCount, state.layout.sampleDepth, state.layout.storageDepth,
-      static_cast<int>(state.encoding.primaries), static_cast<int>(state.encoding.transfer),
-      static_cast<int>(state.encoding.matrix), ToString(state.encoding.range),
-      static_cast<int>(state.encoding.chromaLocation),
+      "hdr10plusRole={} doviRpu={}:{}:{} doviRpuRole={} dovi={} residual={}",
+      ToString(state.classification), ToString(state.layout.kind), state.layout.decodedWidth,
+      state.layout.decodedHeight, state.layout.cropLeft, state.layout.cropTop,
+      state.layout.cropRight, state.layout.cropBottom, state.layout.visibleWidth,
+      state.layout.visibleHeight, state.layout.codedWidth, state.layout.codedHeight,
+      pixelFormat ? pixelFormat : "none", state.layout.planeCount, state.layout.sampleDepth,
+      state.layout.storageDepth, static_cast<int>(state.encoding.primaries),
+      static_cast<int>(state.encoding.transfer), static_cast<int>(state.encoding.matrix),
+      ToString(state.encoding.range), static_cast<int>(state.encoding.chromaLocation),
       state.staticMetadata.masteringDisplay.has_value(),
       state.staticMetadata.contentLight.has_value(),
       ToString(state.dynamicMetadata.hdr10Plus.status),
       state.dynamicMetadata.hdr10Plus.sideDataPresent,
       state.dynamicMetadata.hdr10Plus.payload.size(),
+      ToString(state.dynamicMetadata.hdr10Plus.role),
       ToString(state.dynamicMetadata.dolbyVisionRpu.status),
       state.dynamicMetadata.dolbyVisionRpu.sideDataPresent,
-      state.dynamicMetadata.dolbyVisionRpu.payload.size(), state.dolbyVision.has_value(),
+      state.dynamicMetadata.dolbyVisionRpu.payload.size(),
+      ToString(state.dynamicMetadata.dolbyVisionRpu.role), state.dolbyVision.has_value(),
       state.dolbyVision ? ToString(state.dolbyVision->residualRequirement) : "N/A");
 }
 

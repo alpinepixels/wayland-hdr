@@ -38,12 +38,10 @@ public:
   {
     CPictureBuffer buffer;
     CopyFrameMetadata(buffer, picture);
-    return {buffer.m_srcPrimaries,      buffer.m_srcColSpace,
-            buffer.m_srcColTransfer,   buffer.m_srcFullRange,
-            buffer.m_srcBits,          buffer.hasDisplayMetadata,
-            buffer.displayMetadata,    buffer.hasLightMetadata,
-            buffer.lightMetadata,      buffer.hasDoviMetadata,
-            buffer.doviMaxPqY,         buffer.doviRpuData,
+    return {buffer.m_srcPrimaries,  buffer.m_srcColSpace,    buffer.m_srcColTransfer,
+            buffer.m_srcFullRange,  buffer.m_srcBits,        buffer.hasDisplayMetadata,
+            buffer.displayMetadata, buffer.hasLightMetadata, buffer.lightMetadata,
+            buffer.hasDoviMetadata, buffer.doviMaxPqY,       buffer.doviRpuData,
             buffer.doviMetadataBlob};
   }
 };
@@ -102,6 +100,23 @@ TEST(TestVideoPicture, AssignDecodedPictureIdentity)
   EXPECT_EQ(identity.sequence, 1U);
 }
 
+TEST(TestVideoPicture, AssignDecodedPictureIdentityRequiresCurrentTimeline)
+{
+  VideoPictureIdentity identity;
+  uint64_t sequence = 0;
+  EXPECT_FALSE(AssignDecodedPictureIdentity(identity, 3, 0, sequence));
+  EXPECT_FALSE(identity.IsValid());
+
+  ASSERT_TRUE(AssignDecodedPictureIdentity(identity, 3, 9, sequence));
+  EXPECT_EQ(identity.epoch, 3U);
+  EXPECT_EQ(identity.sequence, 1U);
+  EXPECT_EQ(identity.timelineGeneration, 9U);
+
+  identity = {3, 0, 8};
+  EXPECT_FALSE(AssignDecodedPictureIdentity(identity, 3, 9, sequence));
+  EXPECT_EQ(sequence, 1U);
+}
+
 TEST(TestVideoPicture, ResetFrameMetadata)
 {
   VideoPicture picture;
@@ -118,6 +133,8 @@ TEST(TestVideoPicture, ResetFrameMetadata)
   picture.hasLightMetadata = true;
   picture.pixelFormat = AV_PIX_FMT_YUV420P;
   picture.m_originalColorPrimaries = AVCOL_PRI_BT2020;
+  picture.sourceColorState.classification =
+      KODI::VIDEO::VideoSourceClassification::DOLBY_VISION_PROFILE_5;
 
   picture.ResetFrameMetadata();
 
@@ -134,6 +151,8 @@ TEST(TestVideoPicture, ResetFrameMetadata)
   EXPECT_FALSE(picture.hasLightMetadata);
   EXPECT_EQ(picture.pixelFormat, AV_PIX_FMT_NONE);
   EXPECT_EQ(picture.m_originalColorPrimaries, AVCOL_PRI_UNSPECIFIED);
+  EXPECT_EQ(picture.sourceColorState.classification,
+            KODI::VIDEO::VideoSourceClassification::UNKNOWN);
 }
 
 TEST(TestVideoPicture, ConsecutiveCopyAndReusePreserveExactFrameMetadata)

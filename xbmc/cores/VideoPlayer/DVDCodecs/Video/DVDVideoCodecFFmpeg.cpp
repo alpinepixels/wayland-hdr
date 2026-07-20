@@ -11,6 +11,7 @@
 #include "DVDCodecs/DVDCodecs.h"
 #include "DVDCodecs/DVDFactoryCodec.h"
 #include "DVDStreamInfo.h"
+#include "VideoColorStateFFmpeg.h"
 #ifdef HAVE_LIBPOSTPROC
 #include "DVDVideoPPFFmpeg.h"
 #endif
@@ -42,9 +43,10 @@ struct VideoPacketIdentity
   uint64_t packetSequence{0};
   uint64_t timelineGeneration{0};
 };
-}
+} // namespace
 
-extern "C" {
+extern "C"
+{
 #include <libavcodec/defs.h>
 #include <libavfilter/avfilter.h>
 #include <libavfilter/buffersink.h>
@@ -71,13 +73,14 @@ enum DecoderState
   STATE_SW_MULTI
 };
 
-enum EFilterFlags {
-  FILTER_NONE                =  0x0,
-  FILTER_DEINTERLACE_BWDIF   =  0x1,  //< use first deinterlace mode
-  FILTER_DEINTERLACE_ANY     =  0xf,  //< use any deinterlace mode
-  FILTER_DEINTERLACE_FLAGGED = 0x10,  //< only deinterlace flagged frames
-  FILTER_DEINTERLACE_HALFED  = 0x20,  //< do half rate deinterlacing
-  FILTER_ROTATE              = 0x40,  //< rotate image according to the codec hints
+enum EFilterFlags
+{
+  FILTER_NONE = 0x0,
+  FILTER_DEINTERLACE_BWDIF = 0x1, //< use first deinterlace mode
+  FILTER_DEINTERLACE_ANY = 0xf, //< use any deinterlace mode
+  FILTER_DEINTERLACE_FLAGGED = 0x10, //< only deinterlace flagged frames
+  FILTER_DEINTERLACE_HALFED = 0x20, //< do half rate deinterlacing
+  FILTER_ROTATE = 0x40, //< rotate image according to the codec hints
 };
 
 //------------------------------------------------------------------------------
@@ -87,20 +90,19 @@ enum EFilterFlags {
 class CVideoBufferFFmpeg : public CVideoBuffer
 {
 public:
-  CVideoBufferFFmpeg(IVideoBufferPool &pool, int id);
+  CVideoBufferFFmpeg(IVideoBufferPool& pool, int id);
   ~CVideoBufferFFmpeg() override;
-  void GetPlanes(uint8_t*(&planes)[YuvImage::MAX_PLANES]) override;
-  void GetStrides(int(&strides)[YuvImage::MAX_PLANES]) override;
+  void GetPlanes(uint8_t* (&planes)[YuvImage::MAX_PLANES]) override;
+  void GetStrides(int (&strides)[YuvImage::MAX_PLANES]) override;
 
-  void SetRef(AVFrame *frame);
+  void SetRef(AVFrame* frame);
   void Unref();
 
 protected:
   AVFrame* m_pFrame;
 };
 
-CVideoBufferFFmpeg::CVideoBufferFFmpeg(IVideoBufferPool &pool, int id)
-: CVideoBuffer(id)
+CVideoBufferFFmpeg::CVideoBufferFFmpeg(IVideoBufferPool& pool, int id) : CVideoBuffer(id)
 {
   m_pFrame = av_frame_alloc();
 }
@@ -110,21 +112,21 @@ CVideoBufferFFmpeg::~CVideoBufferFFmpeg()
   av_frame_free(&m_pFrame);
 }
 
-void CVideoBufferFFmpeg::GetPlanes(uint8_t*(&planes)[YuvImage::MAX_PLANES])
+void CVideoBufferFFmpeg::GetPlanes(uint8_t* (&planes)[YuvImage::MAX_PLANES])
 {
   planes[0] = m_pFrame->data[0];
   planes[1] = m_pFrame->data[1];
   planes[2] = m_pFrame->data[2];
 }
 
-void CVideoBufferFFmpeg::GetStrides(int(&strides)[YuvImage::MAX_PLANES])
+void CVideoBufferFFmpeg::GetStrides(int (&strides)[YuvImage::MAX_PLANES])
 {
   strides[0] = m_pFrame->linesize[0];
   strides[1] = m_pFrame->linesize[1];
   strides[2] = m_pFrame->linesize[2];
 }
 
-void CVideoBufferFFmpeg::SetRef(AVFrame *frame)
+void CVideoBufferFFmpeg::SetRef(AVFrame* frame)
 {
   av_frame_unref(m_pFrame);
   av_frame_move_ref(m_pFrame, frame);
@@ -164,7 +166,7 @@ CVideoBuffer* CVideoBufferPoolFFmpeg::Get()
 {
   std::unique_lock lock(m_critSection);
 
-  CVideoBufferFFmpeg *buf = nullptr;
+  CVideoBufferFFmpeg* buf = nullptr;
   if (!m_free.empty())
   {
     int idx = m_free.front();
@@ -262,10 +264,11 @@ void CDVDVideoCodecFFmpeg::CDropControl::Process(int64_t pts, bool drop)
   m_lastPTS = pts;
 }
 
-enum AVPixelFormat CDVDVideoCodecFFmpeg::GetFormat(struct AVCodecContext * avctx, const AVPixelFormat * fmt)
+enum AVPixelFormat CDVDVideoCodecFFmpeg::GetFormat(struct AVCodecContext* avctx,
+                                                   const AVPixelFormat* fmt)
 {
-  ICallbackHWAccel *cb = static_cast<ICallbackHWAccel*>(avctx->opaque);
-  CDVDVideoCodecFFmpeg* ctx  = dynamic_cast<CDVDVideoCodecFFmpeg*>(cb);
+  ICallbackHWAccel* cb = static_cast<ICallbackHWAccel*>(avctx->opaque);
+  CDVDVideoCodecFFmpeg* ctx = dynamic_cast<CDVDVideoCodecFFmpeg*>(cb);
 
   const char* pixFmtName = av_get_pix_fmt_name(*fmt);
 
@@ -294,16 +297,16 @@ enum AVPixelFormat CDVDVideoCodecFFmpeg::GetFormat(struct AVCodecContext * avctx
     av_buffer_unref(&avctx->hw_frames_ctx);
   }
 
-  const AVPixelFormat * cur = fmt;
+  const AVPixelFormat* cur = fmt;
   while (*cur != AV_PIX_FMT_NONE)
   {
     pixFmtName = av_get_pix_fmt_name(*cur);
 
     auto hwaccels = CDVDFactoryCodec::GetHWAccels();
-    for (auto &hwaccel : hwaccels)
+    for (auto& hwaccel : hwaccels)
     {
-      IHardwareDecoder *pDecoder(CDVDFactoryCodec::CreateVideoCodecHWAccel(hwaccel, ctx->m_hints,
-                                                                           ctx->m_processInfo, *cur));
+      IHardwareDecoder* pDecoder(CDVDFactoryCodec::CreateVideoCodecHWAccel(
+          hwaccel, ctx->m_hints, ctx->m_processInfo, *cur));
       if (pDecoder)
       {
         if (pDecoder->Open(avctx, ctx->m_pCodecContext, *cur))
@@ -339,11 +342,11 @@ CDVDVideoCodecFFmpeg::~CDVDVideoCodecFFmpeg()
   Dispose();
 }
 
-bool CDVDVideoCodecFFmpeg::Open(CDVDStreamInfo &hints, CDVDCodecOptions &options)
+bool CDVDVideoCodecFFmpeg::Open(CDVDStreamInfo& hints, CDVDCodecOptions& options)
 {
   if (hints.cryptoSession)
   {
-    CLog::Log(LOGERROR,"CDVDVideoCodecFFmpeg::Open() CryptoSessions unsupported!");
+    CLog::Log(LOGERROR, "CDVDVideoCodecFFmpeg::Open() CryptoSessions unsupported!");
     return false;
   }
 
@@ -357,7 +360,8 @@ bool CDVDVideoCodecFFmpeg::Open(CDVDStreamInfo &hints, CDVDCodecOptions &options
   m_formats.clear();
   m_formats = m_processInfo.GetPixFormats();
 #if LIBAVFILTER_BUILD < AV_VERSION_INT(10, 6, 100)
-  m_formats.push_back(AV_PIX_FMT_NONE); /* always add none to get a terminated list in ffmpeg world */
+  m_formats.push_back(
+      AV_PIX_FMT_NONE); /* always add none to get a terminated list in ffmpeg world */
 #endif
   m_processInfo.SetSwDeinterlacingMethods();
   m_processInfo.SetVideoInterlaced(false);
@@ -374,7 +378,7 @@ bool CDVDVideoCodecFFmpeg::Open(CDVDStreamInfo &hints, CDVDCodecOptions &options
   if (!pCodec)
     pCodec = avcodec_find_decoder(hints.codec);
 
-  if(pCodec == NULL)
+  if (pCodec == NULL)
   {
     CLog::Log(LOGDEBUG, "CDVDVideoCodecFFmpeg::Open() Unable to find codec {}", hints.codec);
     return false;
@@ -436,21 +440,23 @@ bool CDVDVideoCodecFFmpeg::Open(CDVDStreamInfo &hints, CDVDCodecOptions &options
 
   // advanced setting override for skip loop filter (see avcodec.h for valid options)
   //! @todo allow per video setting?
-  int iSkipLoopFilter = CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_iSkipLoopFilter;
+  int iSkipLoopFilter =
+      CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_iSkipLoopFilter;
   if (iSkipLoopFilter != 0)
   {
     m_pCodecContext->skip_loop_filter = static_cast<AVDiscard>(iSkipLoopFilter);
   }
 
   // set any special options
-  for(std::vector<CDVDCodecOption>::iterator it = options.m_keys.begin(); it != options.m_keys.end(); ++it)
+  for (std::vector<CDVDCodecOption>::iterator it = options.m_keys.begin();
+       it != options.m_keys.end(); ++it)
   {
     av_opt_set(m_pCodecContext, it->m_name.c_str(), it->m_value.c_str(), 0);
   }
 
   if (avcodec_open2(m_pCodecContext, pCodec, nullptr) < 0)
   {
-    CLog::Log(LOGDEBUG,"CDVDVideoCodecFFmpeg::Open() Unable to open codec");
+    CLog::Log(LOGDEBUG, "CDVDVideoCodecFFmpeg::Open() Unable to open codec");
     avcodec_free_context(&m_pCodecContext);
     return false;
   }
@@ -533,7 +539,7 @@ void CDVDVideoCodecFFmpeg::SetFilters()
 
   if (filters & FILTER_ROTATE)
   {
-    switch(m_iOrientation)
+    switch (m_iOrientation)
     {
       case 90:
         m_filters_next += "transpose=1";
@@ -546,7 +552,7 @@ void CDVDVideoCodecFFmpeg::SetFilters()
         break;
       default:
         break;
-      }
+    }
   }
 
   if (filters & FILTER_DEINTERLACE_BWDIF)
@@ -563,12 +569,12 @@ void CDVDVideoCodecFFmpeg::SetFilters()
 
 void CDVDVideoCodecFFmpeg::UpdateName()
 {
-  if(m_pCodecContext->codec->name)
+  if (m_pCodecContext->codec->name)
     m_name = std::string("ff-") + m_pCodecContext->codec->name;
   else
     m_name = "ffmpeg";
 
-  if(m_pHardware)
+  if (m_pHardware)
     m_name += "-" + m_pHardware->Name();
 
   m_processInfo.SetVideoDecoderName(m_name, m_pHardware ? true : false);
@@ -591,7 +597,7 @@ static int64_t pts_dtoi(double pts)
 }
 #endif
 
-bool CDVDVideoCodecFFmpeg::AddData(const DemuxPacket &packet)
+bool CDVDVideoCodecFFmpeg::AddData(const DemuxPacket& packet)
 {
   if (!m_pCodecContext)
     return true;
@@ -647,30 +653,19 @@ bool CDVDVideoCodecFFmpeg::AddData(const DemuxPacket &packet)
   avpkt->side_data = static_cast<AVPacketSideData*>(packet.pSideData);
   avpkt->side_data_elems = packet.iSideDataElems;
 
-  CLog::Log(
-      LOGDEBUG,
-      "VIDEOPACKET codec-send sequence={} generation={} pictureEpoch={} "
-      "sourcePts={:f} sourceDts={:f} pts={:f} dts={:f} correction={:f} "
-      "boundary={} replay={}",
-      packet.m_packetSequence,
-      packet.m_timelineGeneration,
-      m_pictureEpoch,
-      packet.m_sourcePts,
-      packet.m_sourceDts,
-      packet.pts,
-      packet.dts,
-      packet.m_ptsOffsetCorrection,
-      packet.m_recoveryBoundary,
-      packet.m_recoveryReplay);
+  CLog::Log(LOGDEBUG,
+            "VIDEOPACKET codec-send sequence={} generation={} pictureEpoch={} "
+            "sourcePts={:f} sourceDts={:f} pts={:f} dts={:f} correction={:f} "
+            "boundary={} replay={}",
+            packet.m_packetSequence, packet.m_timelineGeneration, m_pictureEpoch,
+            packet.m_sourcePts, packet.m_sourceDts, packet.pts, packet.dts,
+            packet.m_ptsOffsetCorrection, packet.m_recoveryBoundary, packet.m_recoveryReplay);
 
   int ret = avcodec_send_packet(m_pCodecContext, avpkt);
 
   CLog::Log(LOGDEBUG,
             "VIDEOPACKET codec-send-result sequence={} generation={} pictureEpoch={} result={}",
-            packet.m_packetSequence,
-            packet.m_timelineGeneration,
-            m_pictureEpoch,
-            ret);
+            packet.m_packetSequence, packet.m_timelineGeneration, m_pictureEpoch, ret);
 
   //! @todo: properly handle avpkt side_data. this works around our improper use of the side_data
   // as we pass pointers to ffmpeg allocated memory for the side_data. we should really be allocating
@@ -784,7 +779,7 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::GetPicture(VideoPicture* pVideoPi
   if (m_decoderState == STATE_HW_FAILED && !m_pHardware)
     return VC_REOPEN;
 
-  if(m_iLastKeyframe < m_pCodecContext->has_b_frames + 2)
+  if (m_iLastKeyframe < m_pCodecContext->has_b_frames + 2)
     m_iLastKeyframe = m_pCodecContext->has_b_frames + 2;
 
   if (ret == AVERROR_EOF)
@@ -849,24 +844,19 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::GetPicture(VideoPicture* pVideoPi
       m_pDecodedFrame->opaque_ref->size == sizeof(VideoPacketIdentity))
   {
     const auto* packetIdentity =
-        reinterpret_cast<const VideoPacketIdentity*>(
-            m_pDecodedFrame->opaque_ref->data);
-    CLog::Log(
-        LOGDEBUG,
-        "VIDEOPACKET codec-frame sequence={} generation={} pictureEpoch={} "
-        "opaqueSize={} recovered=true",
-        packetIdentity->packetSequence,
-        packetIdentity->timelineGeneration,
-        packetIdentity->pictureEpoch,
-        m_pDecodedFrame->opaque_ref->size);
+        reinterpret_cast<const VideoPacketIdentity*>(m_pDecodedFrame->opaque_ref->data);
+    CLog::Log(LOGDEBUG,
+              "VIDEOPACKET codec-frame sequence={} generation={} pictureEpoch={} "
+              "opaqueSize={} recovered=true",
+              packetIdentity->packetSequence, packetIdentity->timelineGeneration,
+              packetIdentity->pictureEpoch, m_pDecodedFrame->opaque_ref->size);
   }
   else
   {
-    CLog::Log(
-        LOGDEBUG,
-        "VIDEOPACKET codec-frame sequence=0 generation=0 pictureEpoch=0 "
-        "opaqueSize={} recovered=false",
-        m_pDecodedFrame->opaque_ref ? m_pDecodedFrame->opaque_ref->size : 0);
+    CLog::Log(LOGDEBUG,
+              "VIDEOPACKET codec-frame sequence=0 generation=0 pictureEpoch=0 "
+              "opaqueSize={} recovered=false",
+              m_pDecodedFrame->opaque_ref ? m_pDecodedFrame->opaque_ref->size : 0);
   }
 #endif
 
@@ -875,8 +865,7 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::GetPicture(VideoPicture* pVideoPi
 
   if (m_pCodecContext->skip_frame > AVDISCARD_DEFAULT)
   {
-    if (m_dropCtrl.m_state == CDropControl::VALID &&
-        m_dropCtrl.m_lastPTS != AV_NOPTS_VALUE &&
+    if (m_dropCtrl.m_state == CDropControl::VALID && m_dropCtrl.m_lastPTS != AV_NOPTS_VALUE &&
         framePTS != AV_NOPTS_VALUE &&
         framePTS > (m_dropCtrl.m_lastPTS + m_dropCtrl.m_diffPTS * 1.5))
     {
@@ -1018,7 +1007,7 @@ bool CDVDVideoCodecFFmpeg::SetPictureParams(VideoPicture* pVideoPicture)
     pVideoPicture->videoBuffer->Release();
   pVideoPicture->videoBuffer = nullptr;
 
-  CVideoBufferFFmpeg *buffer = dynamic_cast<CVideoBufferFFmpeg*>(m_videoBufferPool->Get());
+  CVideoBufferFFmpeg* buffer = dynamic_cast<CVideoBufferFFmpeg*>(m_videoBufferPool->Get());
   buffer->SetRef(m_pFrame);
   pVideoPicture->videoBuffer = buffer;
 
@@ -1068,6 +1057,11 @@ bool CDVDVideoCodecFFmpeg::GetPictureCommon(VideoPicture* pVideoPicture)
   if (!m_pFrame)
     return false;
 
+  const KODI::VIDEO::VideoSourceColorState sourceColorState =
+      KODI::VIDEO::BuildVideoSourceColorState(*m_pFrame, *m_pCodecContext, m_hints);
+  if (!sourceColorState.IsStructurallyValid())
+    return false;
+
   uint32_t pictureEpoch = m_pictureEpoch;
   uint64_t packetSequence = 0;
   uint64_t timelineGeneration = 0;
@@ -1090,25 +1084,22 @@ bool CDVDVideoCodecFFmpeg::GetPictureCommon(VideoPicture* pVideoPicture)
   pVideoPicture->identity.timelineGeneration = timelineGeneration;
   pVideoPicture->sourcePacketSequence = packetSequence;
 
-  CLog::Log(
-      LOGDEBUG,
-      "VIDEOPACKET picture-output packetSequence={} generation={} "
-      "pictureEpoch={} recovered={}",
-      packetSequence,
-      timelineGeneration,
-      pictureEpoch,
-      packetIdentityRecovered);
+  CLog::Log(LOGDEBUG,
+            "VIDEOPACKET picture-output packetSequence={} generation={} "
+            "pictureEpoch={} recovered={}",
+            packetSequence, timelineGeneration, pictureEpoch, packetIdentityRecovered);
 
-  pVideoPicture->iWidth = m_pFrame->width;
-  pVideoPicture->iHeight = m_pFrame->height;
+  pVideoPicture->iWidth = sourceColorState.layout.visibleWidth;
+  pVideoPicture->iHeight = sourceColorState.layout.visibleHeight;
 
   /* crop of 10 pixels if demuxer asked it */
-  if(m_pCodecContext->coded_width  && m_pCodecContext->coded_width  < (int)pVideoPicture->iWidth
-                                   && m_pCodecContext->coded_width  > (int)pVideoPicture->iWidth  - 10)
+  if (m_pCodecContext->coded_width && m_pCodecContext->coded_width < (int)pVideoPicture->iWidth &&
+      m_pCodecContext->coded_width > (int)pVideoPicture->iWidth - 10)
     pVideoPicture->iWidth = m_pCodecContext->coded_width;
 
-  if(m_pCodecContext->coded_height && m_pCodecContext->coded_height < (int)pVideoPicture->iHeight
-                                   && m_pCodecContext->coded_height > (int)pVideoPicture->iHeight - 10)
+  if (m_pCodecContext->coded_height &&
+      m_pCodecContext->coded_height < (int)pVideoPicture->iHeight &&
+      m_pCodecContext->coded_height > (int)pVideoPicture->iHeight - 10)
     pVideoPicture->iHeight = m_pCodecContext->coded_height;
 
   double aspect_ratio;
@@ -1132,18 +1123,17 @@ bool CDVDVideoCodecFFmpeg::GetPictureCommon(VideoPicture* pVideoPicture)
 
   /* XXX: we suppose the screen has a 1.0 pixel ratio */ // CDVDVideo will compensate it.
   pVideoPicture->iDisplayHeight = pVideoPicture->iHeight;
-  pVideoPicture->iDisplayWidth  = ((int)RINT(pVideoPicture->iHeight * aspect_ratio)) & -3;
+  pVideoPicture->iDisplayWidth = ((int)RINT(pVideoPicture->iHeight * aspect_ratio)) & -3;
   if (pVideoPicture->iDisplayWidth > pVideoPicture->iWidth)
   {
-    pVideoPicture->iDisplayWidth  = pVideoPicture->iWidth;
+    pVideoPicture->iDisplayWidth = pVideoPicture->iWidth;
     pVideoPicture->iDisplayHeight = ((int)RINT(pVideoPicture->iWidth / aspect_ratio)) & -3;
   }
 
-
   pVideoPicture->pts = DVD_NOPTS_VALUE;
 
-  AVDictionaryEntry * entry = av_dict_get(m_pFrame->metadata, "stereo_mode", NULL, 0);
-  if(entry && entry->value)
+  AVDictionaryEntry* entry = av_dict_get(m_pFrame->metadata, "stereo_mode", NULL, 0);
+  if (entry && entry->value)
   {
     pVideoPicture->stereoMode = (const char*)entry->value;
   }
@@ -1161,46 +1151,39 @@ bool CDVDVideoCodecFFmpeg::GetPictureCommon(VideoPicture* pVideoPicture)
     pVideoPicture->iFlags |= DVP_FLAG_DROPPED;
   }
 
-  pVideoPicture->pixelFormat = m_pCodecContext->sw_pix_fmt;
-
-  pVideoPicture->chroma_position = m_pCodecContext->chroma_sample_location;
-  pVideoPicture->color_primaries = m_pCodecContext->color_primaries == AVCOL_PRI_UNSPECIFIED ? m_hints.colorPrimaries : m_pCodecContext->color_primaries;
+  pVideoPicture->pixelFormat = sourceColorState.layout.pixelFormat;
+  pVideoPicture->chroma_position = sourceColorState.encoding.chromaLocation;
+  pVideoPicture->color_primaries = sourceColorState.encoding.primaries;
   pVideoPicture->m_originalColorPrimaries = pVideoPicture->color_primaries;
-  pVideoPicture->color_transfer = m_pCodecContext->color_trc == AVCOL_TRC_UNSPECIFIED ? m_hints.colorTransferCharacteristic : m_pCodecContext->color_trc;
-  pVideoPicture->color_space = m_pCodecContext->colorspace == AVCOL_SPC_UNSPECIFIED ? m_hints.colorSpace : m_pCodecContext->colorspace;
-  const AVFrameSideData* doviMeta =
-      av_frame_get_side_data(m_pFrame, AV_FRAME_DATA_DOVI_METADATA);
-  const AVFrameSideData* doviRpu =
-      av_frame_get_side_data(m_pFrame, AV_FRAME_DATA_DOVI_RPU_BUFFER);
-
-  if (doviMeta || doviRpu)
+  pVideoPicture->color_transfer = sourceColorState.encoding.transfer;
+  pVideoPicture->color_space = sourceColorState.encoding.matrix;
+  const AVFrameSideData* doviMeta = av_frame_get_side_data(m_pFrame, AV_FRAME_DATA_DOVI_METADATA);
+  if (sourceColorState.dolbyVision)
   {
-    if (doviRpu)
+    const auto& ownedRpu = sourceColorState.dynamicMetadata.dolbyVisionRpu;
+    if (ownedRpu.sideDataPresent)
     {
-      pVideoPicture->doviRpuData.assign(doviRpu->data, doviRpu->data + doviRpu->size);
+      pVideoPicture->doviRpuData = ownedRpu.payload;
 #ifdef HAVE_LIBPLACEBO
-      pl_hdr_metadata hdr = {};
-      pl_hdr_metadata_from_dovi_rpu(&hdr, doviRpu->data, doviRpu->size);
-      pVideoPicture->doviMaxPqY = hdr.max_pq_y;
+      if (!ownedRpu.payload.empty())
+      {
+        pl_hdr_metadata hdr = {};
+        pl_hdr_metadata_from_dovi_rpu(&hdr, ownedRpu.payload.data(), ownedRpu.payload.size());
+        pVideoPicture->doviMaxPqY = hdr.max_pq_y;
+      }
 #endif
     }
 
     pVideoPicture->hdrType = StreamHdrType::HDR_TYPE_DOLBYVISION;
-    pVideoPicture->color_transfer = AVCOL_TRC_SMPTE2084;
-    pVideoPicture->color_primaries = AVCOL_PRI_BT2020;
-    pVideoPicture->hasDoviMetadata = doviMeta != nullptr;
+    pVideoPicture->hasDoviMetadata =
+        doviMeta && KODI::VIDEO::IsDoviMetadataSideDataStructurallyValid(*doviMeta);
   }
   // sw_pix_fmt always describes the actual pixel layout (pix_fmt is opaque
   // for hwaccel paths like AV_PIX_FMT_VAAPI). libavutil api covers every
   // codec, chroma layout, and bit depth without per-profile enumeration.
-  const AVPixFmtDescriptor* desc = av_pix_fmt_desc_get(m_pCodecContext->sw_pix_fmt);
-  pVideoPicture->colorBits = desc ? desc->comp[0].depth : 8;
-
-  if (m_pCodecContext->color_range == AVCOL_RANGE_JPEG ||
-    m_pCodecContext->pix_fmt == AV_PIX_FMT_YUVJ420P)
-    pVideoPicture->color_range = 1;
-  else
-    pVideoPicture->color_range = m_hints.colorRange == AVCOL_RANGE_JPEG ? 1 : 0;
+  pVideoPicture->colorBits = sourceColorState.layout.sampleDepth;
+  pVideoPicture->color_range =
+      sourceColorState.encoding.range == KODI::VIDEO::VideoColorRange::FULL;
 
   //! @todo: ffmpeg doesn't seem like they know how they want to handle this.
   // av_frame_get_qp_table is deprecated but there doesn't seem to be a valid
@@ -1212,14 +1195,33 @@ bool CDVDVideoCodecFFmpeg::GetPictureCommon(VideoPicture* pVideoPicture)
   pVideoPicture->qstride = 0;
   pVideoPicture->qscale_type = 0;
 
-  if (pVideoPicture->hdrType == StreamHdrType::HDR_TYPE_NONE)
-    pVideoPicture->hdrType = m_hints.hdrType;
+  switch (sourceColorState.classification)
+  {
+    case KODI::VIDEO::VideoSourceClassification::HDR10:
+      pVideoPicture->hdrType = StreamHdrType::HDR_TYPE_HDR10;
+      break;
+    case KODI::VIDEO::VideoSourceClassification::HDR10_PLUS:
+      pVideoPicture->hdrType = StreamHdrType::HDR_TYPE_HDR10PLUS;
+      break;
+    case KODI::VIDEO::VideoSourceClassification::DOLBY_VISION_PROFILE_5:
+    case KODI::VIDEO::VideoSourceClassification::DOLBY_VISION_PROFILE_7:
+    case KODI::VIDEO::VideoSourceClassification::DOLBY_VISION_PROFILE_8_1:
+    case KODI::VIDEO::VideoSourceClassification::DOLBY_VISION_UNSUPPORTED:
+      pVideoPicture->hdrType = StreamHdrType::HDR_TYPE_DOLBYVISION;
+      break;
+    default:
+      pVideoPicture->hdrType = StreamHdrType::HDR_TYPE_NONE;
+      break;
+  }
+  if (sourceColorState.dynamicMetadata.hdr10Plus.sideDataPresent &&
+      sourceColorState.dolbyVision)
+    pVideoPicture->hdrTypeAlt = StreamHdrType::HDR_TYPE_HDR10PLUS;
 
   AVFrameSideData* sd;
 
   // https://github.com/FFmpeg/FFmpeg/blob/991d417692/doc/APIchanges#L18-L20
   sd = av_frame_get_side_data(m_pFrame, AV_FRAME_DATA_VIDEO_ENC_PARAMS);
-  if (sd)
+  if (sd && KODI::VIDEO::IsVideoEncParamsSideDataStructurallyValid(*sd))
   {
     unsigned int mb_h = (m_pFrame->height + 15) / 16;
     unsigned int mb_w = (m_pFrame->width + 15) / 16;
@@ -1227,7 +1229,7 @@ bool CDVDVideoCodecFFmpeg::GetPictureCommon(VideoPicture* pVideoPicture)
     unsigned int block_idx;
 
     auto par = reinterpret_cast<AVVideoEncParams*>(sd->data);
-    if (par->type == AV_VIDEO_ENC_PARAMS_MPEG2 && (par->nb_blocks == 0 || par->nb_blocks == nb_mb))
+    if (par->type == AV_VIDEO_ENC_PARAMS_MPEG2 && par->nb_blocks == nb_mb)
     {
       pVideoPicture->qstride = mb_w;
       pVideoPicture->qscale_type = par->type;
@@ -1246,32 +1248,50 @@ bool CDVDVideoCodecFFmpeg::GetPictureCommon(VideoPicture* pVideoPicture)
   pVideoPicture->hasDisplayMetadata = false;
   pVideoPicture->hasLightMetadata = false;
   sd = av_frame_get_side_data(m_pFrame, AV_FRAME_DATA_MASTERING_DISPLAY_METADATA);
-  if (sd)
+  if (sourceColorState.staticMetadata.masteringDisplay)
   {
-    pVideoPicture->displayMetadata = *(AVMasteringDisplayMetadata *)sd->data;
-    pVideoPicture->hasDisplayMetadata = true;
-  }
-  else if (m_hints.masteringMetadata)
-  {
-    pVideoPicture->displayMetadata = *m_hints.masteringMetadata.get();
+    const auto& metadata = *sourceColorState.staticMetadata.masteringDisplay;
+    pVideoPicture->displayMetadata = {};
+    if (metadata.primaries)
+    {
+      const auto copyChromaticity = [](const KODI::VIDEO::VideoChromaticity& source,
+                                      AVRational (&destination)[2])
+      {
+        destination[0] = {source.x.numerator, source.x.denominator};
+        destination[1] = {source.y.numerator, source.y.denominator};
+      };
+      copyChromaticity(metadata.primaries->red,
+                       pVideoPicture->displayMetadata.display_primaries[0]);
+      copyChromaticity(metadata.primaries->green,
+                       pVideoPicture->displayMetadata.display_primaries[1]);
+      copyChromaticity(metadata.primaries->blue,
+                       pVideoPicture->displayMetadata.display_primaries[2]);
+      copyChromaticity(metadata.primaries->whitePoint,
+                       pVideoPicture->displayMetadata.white_point);
+      pVideoPicture->displayMetadata.has_primaries = 1;
+    }
+    if (metadata.luminance)
+    {
+      pVideoPicture->displayMetadata.min_luminance = {
+          metadata.luminance->minimum.numerator, metadata.luminance->minimum.denominator};
+      pVideoPicture->displayMetadata.max_luminance = {
+          metadata.luminance->maximum.numerator, metadata.luminance->maximum.denominator};
+      pVideoPicture->displayMetadata.has_luminance = 1;
+    }
     pVideoPicture->hasDisplayMetadata = true;
   }
   sd = av_frame_get_side_data(m_pFrame, AV_FRAME_DATA_CONTENT_LIGHT_LEVEL);
-  if (sd)
+  if (sourceColorState.staticMetadata.contentLight)
   {
-    pVideoPicture->lightMetadata = *(AVContentLightMetadata *)sd->data;
-    pVideoPicture->hasLightMetadata = true;
-  }
-  else if (m_hints.contentLightMetadata)
-  {
-    pVideoPicture->lightMetadata = *m_hints.contentLightMetadata.get();
+    pVideoPicture->lightMetadata.MaxCLL = sourceColorState.staticMetadata.contentLight->maxCll;
+    pVideoPicture->lightMetadata.MaxFALL = sourceColorState.staticMetadata.contentLight->maxFall;
     pVideoPicture->hasLightMetadata = true;
   }
 
   if (pVideoPicture->hdrType == StreamHdrType::HDR_TYPE_DOLBYVISION)
   {
     sd = av_frame_get_side_data(m_pFrame, AV_FRAME_DATA_DOVI_METADATA);
-    if (sd)
+    if (sd && KODI::VIDEO::IsDoviMetadataSideDataStructurallyValid(*sd))
     {
       AVDOVIMetadata* dovi = (AVDOVIMetadata*)sd->data;
       pVideoPicture->doviMetadataBlob.assign(sd->data, sd->data + sd->size);
@@ -1295,19 +1315,6 @@ bool CDVDVideoCodecFFmpeg::GetPictureCommon(VideoPicture* pVideoPicture)
           }
         }
       }
-    }
-  }
-
-  if (pVideoPicture->hdrType == StreamHdrType::HDR_TYPE_HDR10 ||
-      pVideoPicture->hdrType == StreamHdrType::HDR_TYPE_DOLBYVISION)
-  {
-    sd = av_frame_get_side_data(m_pFrame, AV_FRAME_DATA_DYNAMIC_HDR_PLUS);
-    if (sd)
-    {
-      if (pVideoPicture->hdrType == StreamHdrType::HDR_TYPE_HDR10)
-        pVideoPicture->hdrType = StreamHdrType::HDR_TYPE_HDR10PLUS;
-      else
-        pVideoPicture->hdrTypeAlt = StreamHdrType::HDR_TYPE_HDR10PLUS;
     }
   }
 
@@ -1352,6 +1359,10 @@ bool CDVDVideoCodecFFmpeg::GetPictureCommon(VideoPicture* pVideoPicture)
       pVideoPicture->color_primaries = AVCOL_PRI_BT470BG;
   }
 
+  // Publish the complete semantic state once; no downstream consumer needs
+  // mutable decoder globals to classify this exact reordered frame.
+  pVideoPicture->sourceColorState = sourceColorState;
+
   return true;
 }
 
@@ -1367,7 +1378,8 @@ int CDVDVideoCodecFFmpeg::FilterOpen(const std::string& filters, bool scale)
 
   if (m_pHardware)
   {
-    CLog::Log(LOGWARNING, "CDVDVideoCodecFFmpeg::FilterOpen - skipped opening filters on hardware decode");
+    CLog::Log(LOGWARNING,
+              "CDVDVideoCodecFFmpeg::FilterOpen - skipped opening filters on hardware decode");
     return 0;
   }
 
@@ -1378,7 +1390,8 @@ int CDVDVideoCodecFFmpeg::FilterOpen(const std::string& filters, bool scale)
   }
 
   const AVFilter* srcFilter = avfilter_get_by_name("buffer");
-  const AVFilter* outFilter = avfilter_get_by_name("buffersink"); // should be last filter in the graph for now
+  const AVFilter* outFilter =
+      avfilter_get_by_name("buffersink"); // should be last filter in the graph for now
 
   std::string args = StringUtils::Format(
       "video_size={}x{}:pix_fmt={}:time_base={}/{}:pixel_aspect={}/{}", m_pCodecContext->width,
@@ -1423,7 +1436,7 @@ int CDVDVideoCodecFFmpeg::FilterOpen(const std::string& filters, bool scale)
   if (!filters.empty())
   {
     AVFilterInOut* outputs = avfilter_inout_alloc();
-    AVFilterInOut* inputs  = avfilter_inout_alloc();
+    AVFilterInOut* inputs = avfilter_inout_alloc();
 
     outputs->name = av_strdup("in");
     outputs->filter_ctx = m_pFilterIn;
@@ -1445,7 +1458,7 @@ int CDVDVideoCodecFFmpeg::FilterOpen(const std::string& filters, bool scale)
       return result;
     }
 
-    if (filters.compare(0,5,"bwdif") == 0)
+    if (filters.compare(0, 5, "bwdif") == 0)
     {
       m_processInfo.SetVideoDeintMethod(filters);
     }
@@ -1465,7 +1478,7 @@ int CDVDVideoCodecFFmpeg::FilterOpen(const std::string& filters, bool scale)
     m_processInfo.SetVideoDeintMethod("none");
   }
 
-  if ((result = avfilter_graph_config(m_pFilterGraph,  nullptr)) < 0)
+  if ((result = avfilter_graph_config(m_pFilterGraph, nullptr)) < 0)
   {
     CLog::Log(LOGERROR, "CDVDVideoCodecFFmpeg::FilterOpen - avfilter_graph_config");
     return result;
@@ -1514,7 +1527,7 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::FilterProcess(AVFrame* frame)
 
   result = av_buffersink_get_frame(m_pFilterOut, m_pFilterFrame);
 
-  if (result  == AVERROR(EAGAIN))
+  if (result == AVERROR(EAGAIN))
     return VC_BUFFER;
   else if (result == AVERROR_EOF)
   {
@@ -1542,13 +1555,13 @@ unsigned CDVDVideoCodecFFmpeg::GetConvergeCount()
 
 unsigned CDVDVideoCodecFFmpeg::GetAllowedReferences()
 {
-  if(m_pHardware)
+  if (m_pHardware)
     return m_pHardware->GetAllowedReferences();
   else
     return 0;
 }
 
-bool CDVDVideoCodecFFmpeg::GetCodecStats(double &pts, int &droppedFrames, int &skippedPics)
+bool CDVDVideoCodecFFmpeg::GetCodecStats(double& pts, int& droppedFrames, int& skippedPics)
 {
   if (m_decoderPts != DVD_NOPTS_VALUE)
     pts = m_decoderPts;
@@ -1615,4 +1628,3 @@ IHardwareDecoder* CDVDVideoCodecFFmpeg::GetHWAccel()
 {
   return m_pHardware;
 }
-

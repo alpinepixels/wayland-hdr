@@ -16,7 +16,23 @@ namespace
 {
 VideoSourceLayout P010Layout()
 {
-  return {3840, 2160, 3840, 2160, AV_PIX_FMT_P010LE, 2, 10, 16};
+  VideoSourceLayout layout;
+  layout.kind = VideoSourceLayoutKind::SOFTWARE_PLANES;
+  layout.decodedWidth = layout.visibleWidth = layout.codedWidth = 3840;
+  layout.decodedHeight = layout.visibleHeight = layout.codedHeight = 2160;
+  layout.pixelFormat = AV_PIX_FMT_P010LE;
+  layout.planeCount = 2;
+  layout.sampleDepth = 10;
+  layout.storageDepth = 16;
+  return layout;
+}
+
+OwnedDynamicMetadata Metadata(DynamicMetadataStatus status,
+                              bool present,
+                              std::vector<uint8_t> payload,
+                              DynamicMetadataRole role = DynamicMetadataRole::PRIMARY)
+{
+  return {status, role, present, std::move(payload)};
 }
 
 VideoSourceColorState ValidHdr10State()
@@ -95,8 +111,14 @@ TEST(TestVideoColorState, SameEncodingWithChangedRpuOnlyChangesDynamicMetadata)
 
 TEST(TestVideoColorState, P010AndNv12LayoutsAreDifferent)
 {
-  VideoSourceLayout p010{1920, 1080, 1920, 1088, AV_PIX_FMT_P010LE, 2, 10, 16};
-  VideoSourceLayout nv12{1920, 1080, 1920, 1088, AV_PIX_FMT_NV12, 2, 8, 8};
+  VideoSourceLayout p010 = P010Layout();
+  p010.decodedWidth = p010.visibleWidth = 1920;
+  p010.decodedHeight = p010.visibleHeight = 1080;
+  p010.codedWidth = 1920;
+  p010.codedHeight = 1088;
+  VideoSourceLayout nv12 = p010;
+  nv12.pixelFormat = AV_PIX_FMT_NV12;
+  nv12.sampleDepth = nv12.storageDepth = 8;
   EXPECT_TRUE(p010.IsStructurallyValid());
   EXPECT_TRUE(nv12.IsStructurallyValid());
   EXPECT_FALSE(HasSameSourceLayout(p010, nv12));
@@ -117,18 +139,20 @@ TEST(TestVideoColorState, DynamicMetadataPresenceAndStatusAreExplicit)
   EXPECT_TRUE(absent.IsStructurallyValid());
   EXPECT_FALSE(absent.HasUsableDynamicMetadata());
 
-  OwnedDynamicMetadata presentEmpty{DynamicMetadataStatus::VALID, true, {}};
+  OwnedDynamicMetadata presentEmpty = Metadata(DynamicMetadataStatus::VALID, true, {});
   EXPECT_FALSE(presentEmpty.IsStructurallyValid());
 
-  OwnedDynamicMetadata malformedEmpty{DynamicMetadataStatus::MALFORMED, true, {}};
+  OwnedDynamicMetadata malformedEmpty = Metadata(DynamicMetadataStatus::MALFORMED, true, {});
   EXPECT_TRUE(malformedEmpty.IsStructurallyValid());
   EXPECT_FALSE(malformedEmpty.HasUsableDynamicMetadata());
 
-  OwnedDynamicMetadata unsupportedWithoutBytes{DynamicMetadataStatus::UNSUPPORTED, true, {}};
+  OwnedDynamicMetadata unsupportedWithoutBytes =
+      Metadata(DynamicMetadataStatus::UNSUPPORTED, true, {});
   EXPECT_TRUE(unsupportedWithoutBytes.IsStructurallyValid());
   EXPECT_FALSE(unsupportedWithoutBytes.HasUsableDynamicMetadata());
 
-  OwnedDynamicMetadata retainedWithoutSideData{DynamicMetadataStatus::UNSUPPORTED, false, {1}};
+  OwnedDynamicMetadata retainedWithoutSideData =
+      Metadata(DynamicMetadataStatus::UNSUPPORTED, false, {1});
   EXPECT_FALSE(retainedWithoutSideData.IsStructurallyValid());
 }
 
@@ -162,7 +186,7 @@ TEST(TestVideoColorState, DolbyVisionProfile81RequiresCompatibilityIdOne)
 TEST(TestVideoColorState, NonDolbyVisionCannotCarryRpuMetadata)
 {
   VideoSourceColorState state = ValidHdr10State();
-  state.dynamicMetadata.dolbyVisionRpu = {DynamicMetadataStatus::MALFORMED, true, {1}};
+  state.dynamicMetadata.dolbyVisionRpu = Metadata(DynamicMetadataStatus::MALFORMED, true, {1});
   EXPECT_FALSE(state.IsStructurallyValid());
 }
 
@@ -172,7 +196,7 @@ TEST(TestVideoColorState, Hdr10PlusClassificationRequiresUsablePayload)
   state.classification = VideoSourceClassification::HDR10_PLUS;
   EXPECT_FALSE(state.IsStructurallyValid());
 
-  state.dynamicMetadata.hdr10Plus = {DynamicMetadataStatus::VALID, true, {1, 2, 3}};
+  state.dynamicMetadata.hdr10Plus = Metadata(DynamicMetadataStatus::VALID, true, {1, 2, 3});
   EXPECT_TRUE(state.IsStructurallyValid());
   EXPECT_TRUE(state.HasUsableDynamicMetadata());
 
@@ -185,11 +209,11 @@ TEST(TestVideoColorState, Hdr10PlusClassificationRequiresUsablePayload)
 TEST(TestVideoColorState, NonHdr10PlusMayRetainOnlyUnusableHdr10PlusMetadata)
 {
   VideoSourceColorState state = ValidHdr10State();
-  state.dynamicMetadata.hdr10Plus = {DynamicMetadataStatus::MALFORMED, true, {}};
+  state.dynamicMetadata.hdr10Plus = Metadata(DynamicMetadataStatus::MALFORMED, true, {});
   EXPECT_TRUE(state.IsStructurallyValid());
   EXPECT_FALSE(state.HasUsableDynamicMetadata());
 
-  state.dynamicMetadata.hdr10Plus = {DynamicMetadataStatus::VALID, true, {1}};
+  state.dynamicMetadata.hdr10Plus = Metadata(DynamicMetadataStatus::VALID, true, {1});
   EXPECT_FALSE(state.IsStructurallyValid());
 }
 
@@ -286,9 +310,10 @@ TEST(TestVideoColorState, FormattingIsExactAndDoesNotDumpMalformedPayload)
   state.dynamicMetadata.dolbyVisionRpu.payload = {0xde, 0xad, 0xbe, 0xef};
 
   EXPECT_EQ(ToString(state),
-            "source=DV_P5 visible=3840x2160 coded=3840x2160 pixfmt=p010le planes=2 "
+            "source=DV_P5 layout=SOFTWARE_PLANES decoded=3840x2160 crop=0/0/0/0 "
+            "visible=3840x2160 coded=3840x2160 pixfmt=p010le planes=2 "
             "depth=10/16 prim=9 trc=16 matrix=9 range=LIMITED chroma=1 mastering=false "
-            "light=true hdr10plus=ABSENT:false:0 doviRpu=MALFORMED:true:4 dovi=true "
-            "residual=NONE");
+            "light=true hdr10plus=ABSENT:false:0 hdr10plusRole=PRIMARY "
+            "doviRpu=MALFORMED:true:4 doviRpuRole=PRIMARY dovi=true residual=NONE");
   EXPECT_EQ(ToString(state).find("deadbeef"), std::string::npos);
 }
