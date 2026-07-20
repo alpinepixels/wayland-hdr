@@ -479,6 +479,11 @@ void CVideoPlayerAudio::Process()
     {
       m_displayReset = true;
     }
+    else if (pMsg->IsType(CDVDMsg::PLAYER_AUDIO_OUTPUT_CHANGED))
+    {
+      if (SwitchCodecIfNeeded())
+        DiscardInadmissibleDecodedAudioFrame(audioframe);
+    }
   }
 }
 
@@ -574,6 +579,11 @@ bool CVideoPlayerAudio::ProcessDecoderOutput(DVDAudioFrame &audioframe)
       if (!m_audioSink.Create(audioframe, m_streaminfo.codec, m_synctype == SYNC_RESAMPLE))
       {
         CLog::Log(LOGERROR, "{} - failed to create audio renderer", __FUNCTION__);
+        if (audioframe.passthrough && SwitchCodecIfNeeded())
+        {
+          audioframe.nb_frames = 0;
+          audioframe.ResetPacketIdentity();
+        }
         return false;
       }
 

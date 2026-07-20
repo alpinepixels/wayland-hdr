@@ -9,6 +9,7 @@
 #include "cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecPassthrough.h"
 
 #include "cores/VideoPlayer/DVDCodecs/DVDCodecs.h"
+#include "cores/VideoPlayer/DVDCodecs/DVDFactoryCodec.h"
 #include "cores/VideoPlayer/DVDStreamInfo.h"
 #include "cores/VideoPlayer/Interface/DemuxPacket.h"
 #include "cores/VideoPlayer/Process/ProcessInfo.h"
@@ -102,6 +103,21 @@ TEST(TestDVDAudioCodecPassthrough, SplitFramePreservesFirstContributingPacketIde
   ASSERT_GT(output.nb_frames, 0u);
   EXPECT_EQ(output.packetIdentity, firstIdentity);
   EXPECT_EQ(output.pts, DVD_NOPTS_VALUE);
+}
+
+TEST(TestDVDAudioCodecPassthrough, UnsupportedRawCapabilityFallsBackToDecodedPcm)
+{
+  std::unique_ptr<CProcessInfo> processInfo{CProcessInfo::CreateInstance()};
+  CDVDStreamInfo hints;
+  hints.codec = AV_CODEC_ID_EAC3;
+  hints.samplerate = 48000;
+
+  auto codec = CDVDFactoryCodec::CreateAudioCodec(
+      hints, *processInfo, true, true, CAEStreamInfo::STREAM_TYPE_NULL);
+
+  ASSERT_NE(codec, nullptr);
+  EXPECT_FALSE(codec->NeedPassthrough());
+  EXPECT_EQ(codec->GetName(), "ff-eac3");
 }
 
 TEST(TestDVDAudioCodecPassthrough, ResetClearsBufferedPacketIdentity)
