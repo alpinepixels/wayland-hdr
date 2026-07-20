@@ -16,18 +16,39 @@
 
 ## P3-00 Metadata integrity baseline
 
-- Status: ACTIVE
+- Status: COMPLETE
 - Dependencies: Phase 1 identity and Phase 2 ownership contracts.
 - Goal: Prove exact-frame metadata propagation and clearing from decoder output through
   renderer/backend consumption, including the historical F-06 dynamic HDR/DV reset case.
-- Evidence: Pending boundary audit and A/B/C synthetic-frame characterization tests.
-- Validation: Pending focused Release/ASan/TSan, Linux renderer targets, and complete
-  Release build if runtime interfaces change.
-- Risks: Backend-specific conversions and unavailable HDR/DV hardware signalling.
+- Audited paths: FFmpeg and DRM PRIME decoder output; `VideoPicture` reset/copy;
+  VideoPlayerVideo fresh decode publication; RenderManager reservation, submission,
+  queued/current/past handles; Linux OpenGL per-slot storage; VAAPI import; legacy GL
+  shader and libplacebo consumption.
+- Fields confirmed: primaries, transfer, matrix, range, mastering display, content
+  light, Dolby Vision payload/state, source bit depth, libplacebo sample depth/bit
+  shift derivation, chroma location configuration, and interlace/field selection.
+- Result: The existing frame-local metadata integrity path is confirmed from decoded
+  picture production through generation-qualified renderer-slot consumption.
+- Defects found: Linux OpenGL treated content-light metadata as absent when `MaxCLL`
+  was zero, losing an explicitly present record and possible `MaxFALL`.
+- Fixes made: OpenGL now preserves the authoritative `hasLightMetadata` flag in its
+  generation-owned picture buffer.
+- Tests added: A/B/C copy/reuse clearing, independent OpenGL slot metadata, and
+  explicit content-light presence with zero `MaxCLL`.
+- Validation: Focused metadata tests passed Release 5/5, ASan 5/5, and TSan 5/5;
+  `LinuxRendererGL.cpp`, VAAPI renderer dependencies, `kodi-test`, and the complete
+  Release `kodi-wayland` target compiled successfully.
+- Limitation: `VideoPicture` currently retains an HDR10+ type indication but not the
+  full dynamic HDR10+ payload. The Phase 3 interfaces must accommodate that payload
+  capability before the P3-08 interface freeze; full HDR rendering and output policy
+  is outside P3-00.
+- Risks: Chroma siting and output HDR/DV signalling remain configuration or hardware
+  dependent. Hardware-backed VAAPI/EGL, DRM/KMS, and display signalling remain
+  runtime gaps.
 
 ## P3-01 Scheduler vocabulary and pure decision kernel
 
-- Status: PENDING
+- Status: ACTIVE
 - Dependencies: P3-00.
 - Goal: Define pure scheduler inputs, outputs, states, decisions, and reason codes.
 - Evidence: Pending table-driven fake-time and fixed-seed model tests.

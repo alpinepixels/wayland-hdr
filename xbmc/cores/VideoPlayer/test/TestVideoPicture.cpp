@@ -8,8 +8,72 @@
 
 #include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h"
 #include "cores/VideoPlayer/DVDCodecs/Video/VideoFrameIdentity.h"
+#include "cores/VideoPlayer/VideoRenderers/LinuxRendererGL.h"
 
 #include <gtest/gtest.h>
+
+namespace
+{
+class CTestLinuxRendererGL : public CLinuxRendererGL
+{
+public:
+  struct MetadataSnapshot
+  {
+    AVColorPrimaries primaries;
+    AVColorSpace colorSpace;
+    AVColorTransferCharacteristic transfer;
+    bool fullRange;
+    int bits;
+    bool hasDisplay;
+    AVMasteringDisplayMetadata display;
+    bool hasLight;
+    AVContentLightMetadata light;
+    bool hasDovi;
+    float doviMaxPqY;
+    std::vector<uint8_t> doviRpu;
+    std::vector<uint8_t> doviBlob;
+  };
+
+  static MetadataSnapshot CopyMetadata(const VideoPicture& picture)
+  {
+    CPictureBuffer buffer;
+    CopyFrameMetadata(buffer, picture);
+    return {buffer.m_srcPrimaries,      buffer.m_srcColSpace,
+            buffer.m_srcColTransfer,   buffer.m_srcFullRange,
+            buffer.m_srcBits,          buffer.hasDisplayMetadata,
+            buffer.displayMetadata,    buffer.hasLightMetadata,
+            buffer.lightMetadata,      buffer.hasDoviMetadata,
+            buffer.doviMaxPqY,         buffer.doviRpuData,
+            buffer.doviMetadataBlob};
+  }
+};
+
+void PopulateHdrPicture(VideoPicture& picture, uint64_t sequence, int metadataSeed)
+{
+  picture.ResetFrameMetadata();
+  picture.identity = {7, sequence, 11};
+  picture.color_primaries = AVCOL_PRI_BT2020;
+  picture.color_transfer = AVCOL_TRC_SMPTE2084;
+  picture.color_space = AVCOL_SPC_BT2020_NCL;
+  picture.color_range = 1;
+  picture.chroma_position = AVCHROMA_LOC_TOPLEFT;
+  picture.colorBits = 10;
+  picture.iFlags = DVP_FLAG_INTERLACED | DVP_FLAG_TOP_FIELD_FIRST;
+  picture.hdrType = StreamHdrType::HDR_TYPE_DOLBYVISION;
+  picture.hdrTypeAlt = StreamHdrType::HDR_TYPE_HDR10PLUS;
+  picture.strDVELType = "MEL";
+  picture.hasDoviMetadata = true;
+  picture.doviMaxPqY = 0.5f + static_cast<float>(metadataSeed) / 100.0f;
+  picture.doviRpuData = {static_cast<uint8_t>(metadataSeed), 2, 3};
+  picture.doviMetadataBlob = {static_cast<uint8_t>(metadataSeed), 5, 6};
+  picture.hasDisplayMetadata = true;
+  picture.displayMetadata.has_primaries = 1;
+  picture.displayMetadata.display_primaries[0][0] = {metadataSeed, 100};
+  picture.hasLightMetadata = true;
+  picture.lightMetadata.MaxCLL = metadataSeed;
+  picture.lightMetadata.MaxFALL = metadataSeed + 1;
+}
+} // namespace
 
 TEST(TestVideoPicture, AssignDecodedPictureIdentity)
 {
@@ -70,4 +134,75 @@ TEST(TestVideoPicture, ResetFrameMetadata)
   EXPECT_FALSE(picture.hasLightMetadata);
   EXPECT_EQ(picture.pixelFormat, AV_PIX_FMT_NONE);
   EXPECT_EQ(picture.m_originalColorPrimaries, AVCOL_PRI_UNSPECIFIED);
+}
+
+TEST(TestVideoPicture, ConsecutiveCopyAndReusePreserveExactFrameMetadata)
+{
+  VideoPicture frameA;
+  PopulateHdrPicture(frameA, 1, 1000);
+  VideoPicture frameB;
+  frameB.identity = {7, 2, 11};
+  VideoPicture frameC;
+  PopulateHdrPicture(frameC, 3, 4000);
+
+  VideoPicture reused;
+  reused.CopyRef(frameA);
+  EXPECT_TRUE(reused.hasDoviMetadata);
+  EXPECT_EQ(reused.lightMetadata.MaxCLL, 1000U);
+
+  reused.ResetFrameMetadata();
+  reused.CopyRef(frameB);
+  EXPECT_EQ(reused.identity.sequence, 2U);
+  EXPECT_EQ(reused.hdrType, StreamHdrType::HDR_TYPE_NONE);
+  EXPECT_FALSE(reused.hasDisplayMetadata);
+  EXPECT_FALSE(reused.hasLightMetadata);
+  EXPECT_FALSE(reused.hasDoviMetadata);
+  EXPECT_TRUE(reused.doviRpuData.empty());
+  EXPECT_TRUE(reused.doviMetadataBlob.empty());
+
+  reused.ResetFrameMetadata();
+  reused.CopyRef(frameC);
+  EXPECT_EQ(reused.identity.sequence, 3U);
+  EXPECT_EQ(reused.lightMetadata.MaxCLL, 4000U);
+  EXPECT_EQ(reused.doviRpuData.front(), 4000U & 0xffU);
+}
+
+TEST(TestLinuxRendererGLMetadata, ConsecutiveSlotsRetainIndependentFrameMetadata)
+{
+  VideoPicture frameA;
+  PopulateHdrPicture(frameA, 1, 1000);
+  VideoPicture frameB;
+  frameB.identity = {7, 2, 11};
+  VideoPicture frameC;
+  PopulateHdrPicture(frameC, 3, 4000);
+
+  const auto slotA = CTestLinuxRendererGL::CopyMetadata(frameA);
+  const auto slotB = CTestLinuxRendererGL::CopyMetadata(frameB);
+  const auto slotC = CTestLinuxRendererGL::CopyMetadata(frameC);
+
+  EXPECT_TRUE(slotA.hasDisplay);
+  EXPECT_TRUE(slotA.hasLight);
+  EXPECT_TRUE(slotA.hasDovi);
+  EXPECT_EQ(slotA.light.MaxCLL, 1000U);
+  EXPECT_FALSE(slotB.hasDisplay);
+  EXPECT_FALSE(slotB.hasLight);
+  EXPECT_FALSE(slotB.hasDovi);
+  EXPECT_TRUE(slotB.doviRpu.empty());
+  EXPECT_TRUE(slotB.doviBlob.empty());
+  EXPECT_EQ(slotC.light.MaxCLL, 4000U);
+  EXPECT_NE(slotA.doviRpu, slotC.doviRpu);
+}
+
+TEST(TestLinuxRendererGLMetadata, ExplicitContentLightPresenceDoesNotDependOnMaxCll)
+{
+  VideoPicture picture;
+  picture.identity = {7, 4, 11};
+  picture.hasLightMetadata = true;
+  picture.lightMetadata.MaxCLL = 0;
+  picture.lightMetadata.MaxFALL = 321;
+
+  const auto slot = CTestLinuxRendererGL::CopyMetadata(picture);
+  EXPECT_TRUE(slot.hasLight);
+  EXPECT_EQ(slot.light.MaxCLL, 0U);
+  EXPECT_EQ(slot.light.MaxFALL, 321U);
 }

@@ -244,7 +244,9 @@ protected:
     std::vector<uint8_t> doviRpuData;
     std::vector<uint8_t> doviMetadataBlob;
     pl_dovi_metadata plDoviMetadata{};
-};
+  };
+
+  static void CopyFrameMetadata(CPictureBuffer& buffer, const VideoPicture& picture);
 
 #ifdef HAVE_LIBPLACEBO
   enum class LibplaceboRenderMode

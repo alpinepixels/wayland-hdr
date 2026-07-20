@@ -117,6 +117,24 @@ CLinuxRendererGL::CPictureBuffer::CPictureBuffer()
   loaded = false;
 }
 
+void CLinuxRendererGL::CopyFrameMetadata(CPictureBuffer& buffer,
+                                         const VideoPicture& picture)
+{
+  buffer.m_srcPrimaries = picture.color_primaries;
+  buffer.m_srcColSpace = picture.color_space;
+  buffer.m_srcColTransfer = picture.color_transfer;
+  buffer.m_srcFullRange = picture.color_range == 1;
+  buffer.m_srcBits = picture.colorBits;
+  buffer.hasDoviMetadata = picture.hasDoviMetadata;
+  buffer.doviMaxPqY = picture.doviMaxPqY;
+  buffer.doviRpuData = picture.doviRpuData;
+  buffer.doviMetadataBlob = picture.doviMetadataBlob;
+  buffer.hasDisplayMetadata = picture.hasDisplayMetadata;
+  buffer.displayMetadata = picture.displayMetadata;
+  buffer.hasLightMetadata = picture.hasLightMetadata;
+  buffer.lightMetadata = picture.lightMetadata;
+}
+
 CBaseRenderer* CLinuxRendererGL::Create(CVideoBuffer *buffer)
 {
   return new CLinuxRendererGL();
@@ -397,20 +415,7 @@ void CLinuxRendererGL::AddVideoPicture(const VideoPicture& picture,
   m_plTargetValid[index] = false;
 #endif
 
-  buf.m_srcPrimaries = picture.color_primaries;
-  buf.m_srcColSpace = picture.color_space;
-  buf.m_srcColTransfer = picture.color_transfer;
-  buf.m_srcFullRange = picture.color_range == 1;
-  buf.m_srcBits = picture.colorBits;
-  buf.hasDoviMetadata = picture.hasDoviMetadata;
-  buf.doviMaxPqY = picture.doviMaxPqY;
-  buf.doviRpuData = picture.doviRpuData;
-  buf.doviMetadataBlob = picture.doviMetadataBlob;
-  buf.hasDisplayMetadata = picture.hasDisplayMetadata;
-  buf.displayMetadata = picture.displayMetadata;
-  buf.lightMetadata = picture.lightMetadata;
-  buf.hasLightMetadata =
-      picture.hasLightMetadata && picture.lightMetadata.MaxCLL;
+  CopyFrameMetadata(buf, picture);
 }
 
 void CLinuxRendererGL::ReleaseBuffer(int idx)
