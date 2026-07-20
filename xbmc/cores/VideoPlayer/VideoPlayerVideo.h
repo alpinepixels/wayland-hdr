@@ -15,6 +15,7 @@
 #include "DVDStreamInfo.h"
 #include "IVideoPlayer.h"
 #include "PTSTracker.h"
+#include "PlaybackOutputAdmission.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderManager.h"
 #include "threads/Thread.h"
 #include "utils/BitstreamStats.h"
@@ -202,7 +203,8 @@ public:
                     CDVDMessageQueue& parent,
                     CRenderManager& renderManager,
                     CProcessInfo& processInfo,
-                    double messageQueueTimeSize);
+                    double messageQueueTimeSize,
+                    CPlaybackOutputAdmission& outputAdmission);
   ~CVideoPlayerVideo() override;
 
   bool OpenStream(CDVDStreamInfo hint) override;
@@ -270,7 +272,7 @@ protected:
                                 std::chrono::milliseconds timeout,
                                 int& priority);
 
-  EOutputState OutputPicture(const VideoPicture* src);
+  EOutputState OutputPicture(VideoPicture* src);
   void ProcessOverlays(
       const VideoPicture* pSource,
       double pts,
@@ -316,6 +318,7 @@ protected:
   CPtsTracker m_ptsTracker;
   CDroppingStats m_droppingStats;
   CRenderManager& m_renderManager;
+  CPlaybackOutputAdmission& m_outputAdmission;
   // Decoder production is separate from the retained presentation candidate.
   VideoPicture m_decodePicture;
   VideoPicture m_picture;

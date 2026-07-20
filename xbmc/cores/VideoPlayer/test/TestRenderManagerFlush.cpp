@@ -171,7 +171,48 @@ public:
   {
     return manager.IsPausedPresentationSatisfied(identity, request);
   }
+
+  static uint64_t NextGeneration(const CRenderManager& manager)
+  {
+    return manager.m_nextPictureGeneration;
+  }
 };
+
+TEST(TestRenderManagerShutdownAdmission, ClosureRejectsReservationWithoutAllocatingGeneration)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+  const uint64_t nextGeneration = CTestRenderManagerFlushAccess::NextGeneration(manager);
+
+  manager.ClosePresentationAdmission();
+
+  EXPECT_FALSE(manager.ReservePresentation({1, 1, 1}).has_value());
+  EXPECT_EQ(CTestRenderManagerFlushAccess::NextGeneration(manager), nextGeneration);
+  EXPECT_EQ(CTestRenderManagerFlushAccess::CountTransient(manager), 0);
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::HasPresentationReferences(manager));
+}
+
+TEST(TestRenderManagerShutdownAdmission, LateReservedPictureIsCancelledWithoutSubmission)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+  VideoPicture picture{};
+  picture.identity = {1, 7, 1};
+  const auto reservation = manager.ReservePresentation(picture.identity);
+  ASSERT_TRUE(reservation.has_value());
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::IsSubmitting(manager, *reservation));
+
+  manager.ClosePresentationAdmission();
+  volatile std::atomic_bool stop{false};
+  EXPECT_FALSE(manager.AddVideoPicture(
+      picture, stop, EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE,
+      CRenderManager::PresentationRequestType::NORMAL, *reservation));
+
+  EXPECT_EQ(CTestRenderManagerFlushAccess::CountTransient(manager), 0);
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::HasPresentationReferences(manager));
+}
 
 TEST(TestRenderManagerReservation, SuccessfulReservationExcludesSlotFromOtherProducer)
 {

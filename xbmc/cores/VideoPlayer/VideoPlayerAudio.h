@@ -15,6 +15,7 @@
 #include "DVDMessageQueue.h"
 #include "DVDStreamInfo.h"
 #include "IVideoPlayer.h"
+#include "PlaybackOutputAdmission.h"
 #include "cores/VideoPlayer/Interface/TimingConstants.h"
 #include "threads/SystemClock.h"
 #include "threads/Thread.h"
@@ -76,13 +77,25 @@ inline bool ApplyDecodedAudioFrameAdmissionResult(
   return false;
 }
 
+inline bool ApplyPlaybackOutputAdmission(
+    const CPlaybackOutputAdmission::Admission& admission,
+    DVDAudioFrame& audioframe) noexcept
+{
+  if (admission)
+    return true;
+
+  DiscardInadmissibleDecodedAudioFrame(audioframe);
+  return false;
+}
+
 class CVideoPlayerAudio : public CThread, public IDVDStreamPlayerAudio
 {
 public:
   CVideoPlayerAudio(CDVDClock* pClock,
                     CDVDMessageQueue& parent,
                     CProcessInfo& processInfo,
-                    double messageQueueTimeSize);
+                    double messageQueueTimeSize,
+                    CPlaybackOutputAdmission& outputAdmission);
   ~CVideoPlayerAudio() override;
 
   bool OpenStream(CDVDStreamInfo hints) override;
@@ -136,6 +149,7 @@ protected:
 
   CDVDMessageQueue m_messageQueue;
   CDVDMessageQueue& m_messageParent;
+  CPlaybackOutputAdmission& m_outputAdmission;
 
   // holds stream information for current playing stream
   CDVDStreamInfo m_streaminfo;

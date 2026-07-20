@@ -63,9 +63,9 @@ void CVideoPlayerWebOS::CreatePlayers()
     m_mediaPipelineWebOS = nullptr;
     m_VideoPlayerVideo = std::make_unique<CVideoPlayerVideo>(
         &m_clock, &m_overlayContainer, m_messenger, m_renderManager, *m_processInfo,
-        m_messageQueueTimeSize);
-    m_VideoPlayerAudio = std::make_unique<CVideoPlayerAudio>(&m_clock, m_messenger, *m_processInfo,
-                                                             m_messageQueueTimeSize);
+        m_messageQueueTimeSize, m_outputAdmission);
+    m_VideoPlayerAudio = std::make_unique<CVideoPlayerAudio>(
+        &m_clock, m_messenger, *m_processInfo, m_messageQueueTimeSize, m_outputAdmission);
   }
 
   if (m_players_created)

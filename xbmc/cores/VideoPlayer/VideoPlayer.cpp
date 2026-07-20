@@ -701,9 +701,11 @@ void CVideoPlayer::CreatePlayers()
 
   m_VideoPlayerVideo =
       std::make_unique<CVideoPlayerVideo>(&m_clock, &m_overlayContainer, m_messenger,
-                                          m_renderManager, *m_processInfo, m_messageQueueTimeSize);
+                                          m_renderManager, *m_processInfo, m_messageQueueTimeSize,
+                                          m_outputAdmission);
   m_VideoPlayerAudio = std::make_unique<CVideoPlayerAudio>(&m_clock, m_messenger, *m_processInfo,
-                                                           m_messageQueueTimeSize);
+                                                           m_messageQueueTimeSize,
+                                                           m_outputAdmission);
   m_VideoPlayerSubtitle =
       std::make_unique<CVideoPlayerSubtitle>(&m_overlayContainer, *m_processInfo);
   m_VideoPlayerTeletext = std::make_unique<CDVDTeletextData>(*m_processInfo);
@@ -817,6 +819,7 @@ bool CVideoPlayer::OpenFile(const CFileItem& file, const CPlayerOptions &options
   m_bAbortRequest = false;
   m_error = false;
   m_bCloseRequest = false;
+  m_outputAdmission.Open();
   m_renderManager.PreInit();
 
   Create();
@@ -830,6 +833,10 @@ bool CVideoPlayer::OpenFile(const CFileItem& file, const CPlayerOptions &options
 bool CVideoPlayer::CloseFile(bool reopen)
 {
   CLog::Log(LOGINFO, "CVideoPlayer::CloseFile()");
+
+  // Linearize shutdown before asking producers to stop. Close waits for any
+  // final admitted sink/renderer operation and rejects all later output.
+  m_outputAdmission.Close([this]() { m_renderManager.ClosePresentationAdmission(); });
 
   // set the abort request so that other threads can finish up
   m_bAbortRequest = true;

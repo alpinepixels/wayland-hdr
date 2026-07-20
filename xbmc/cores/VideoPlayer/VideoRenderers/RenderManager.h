@@ -156,9 +156,12 @@ public:
                   const PresentationReservation& reservation);
   std::optional<PresentationReservation> ReservePresentation(
       const VideoPictureIdentity& identity);
+  bool CancelPresentation(const PresentationReservation& reservation);
   void ShowVideo(bool enable);
   void LogPresentationState(const char* reason);
   void NotifyWaitForBuffer();
+  //! Final defensive boundary for producer output during player shutdown.
+  void ClosePresentationAdmission();
 
   /*!
    * \brief True if any subtitle/overlay is visible on the current presented

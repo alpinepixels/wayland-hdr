@@ -13,6 +13,7 @@
 #include "Edl.h"
 #include "FileItem.h"
 #include "IVideoPlayer.h"
+#include "PlaybackOutputAdmission.h"
 #include "VideoPlayerAudioID3.h"
 #include "VideoPlayerRadioRDS.h"
 #include "VideoPlayerSubtitle.h"
@@ -594,6 +595,8 @@ protected:
   } m_timeline;
 
   uint64_t m_packetSequence{0};
+
+  CPlaybackOutputAdmission m_outputAdmission;
 
   CDVDMessageQueue m_messenger;
   std::unique_ptr<CJobQueue> m_outboundEvents;

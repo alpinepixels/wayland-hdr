@@ -7,6 +7,7 @@
  */
 
 #include "cores/VideoPlayer/VideoPlayerAudio.h"
+#include "cores/VideoPlayer/PlaybackOutputAdmission.h"
 
 #include <gtest/gtest.h>
 
@@ -204,4 +205,87 @@ TEST(TestVideoPlayerAudioTimelineAdmission, TimelineAdvanceRejectsOldOutputBefor
   EXPECT_DOUBLE_EQ(errorAdjustment, 0.0);
   EXPECT_EQ(currentFrame.packetIdentity,
             (AudioPacketIdentity{202, activeTimelineGeneration}));
+}
+
+TEST(TestVideoPlayerAudioTimelineAdmission, ShutdownRejectsDecodedFrameBeforeSideEffects)
+{
+  CPlaybackOutputAdmission admission;
+  admission.Open();
+
+  DVDAudioFrame frame{};
+  frame.nb_frames = 19;
+  frame.packetIdentity = {301, 41};
+  admission.Close();
+
+  unsigned int sinkSubmissions{0};
+  unsigned int syncAdjustments{0};
+  auto guard = admission.TryAdmit();
+  if (ApplyPlaybackOutputAdmission(guard, frame))
+  {
+    ++sinkSubmissions;
+    ++syncAdjustments;
+  }
+
+  EXPECT_EQ(sinkSubmissions, 0u);
+  EXPECT_EQ(syncAdjustments, 0u);
+  EXPECT_EQ(frame.nb_frames, 0u);
+  EXPECT_EQ(frame.framesOut, 0u);
+  EXPECT_FALSE(frame.packetIdentity.IsValid());
+}
+
+TEST(TestVideoPlayerAudioTimelineAdmission, ShutdownDiscardsPartialFrameWithoutContinuation)
+{
+  CPlaybackOutputAdmission admission;
+  admission.Open();
+  DVDAudioFrame frame{};
+  frame.nb_frames = 19;
+  frame.framesOut = 7;
+  frame.packetIdentity = {302, 41};
+
+  admission.Close();
+  auto guard = admission.TryAdmit();
+  ASSERT_FALSE(ApplyPlaybackOutputAdmission(guard, frame));
+
+  EXPECT_EQ(frame.nb_frames, 0u);
+  EXPECT_EQ(frame.framesOut, 0u);
+  EXPECT_FALSE(frame.packetIdentity.IsValid());
+}
+
+TEST(TestVideoPlayerAudioTimelineAdmission, ShutdownRejectsDelayedDrainOutput)
+{
+  CPlaybackOutputAdmission admission;
+  admission.Open();
+  admission.Close();
+
+  DVDAudioFrame delayedFrame{};
+  delayedFrame.nb_frames = 11;
+  delayedFrame.packetIdentity = {303, 41};
+  auto guard = admission.TryAdmit();
+  ASSERT_FALSE(ApplyPlaybackOutputAdmission(guard, delayedFrame));
+
+  EXPECT_EQ(delayedFrame.nb_frames, 0u);
+  EXPECT_FALSE(delayedFrame.packetIdentity.IsValid());
+}
+
+TEST(TestVideoPlayerAudioTimelineAdmission, NewPlaybackExplicitlyReopensOutputAdmission)
+{
+  CPlaybackOutputAdmission admission;
+  EXPECT_FALSE(admission.TryAdmit());
+  admission.Open();
+  EXPECT_TRUE(admission.TryAdmit());
+  admission.Close();
+  EXPECT_FALSE(admission.TryAdmit());
+  admission.Open();
+  EXPECT_TRUE(admission.TryAdmit());
+}
+
+TEST(TestVideoPlayerAudioTimelineAdmission, MovingAdmissionInvalidatesSourceGuard)
+{
+  CPlaybackOutputAdmission admission;
+  admission.Open();
+  auto original = admission.TryAdmit();
+  auto moved = std::move(original);
+
+  EXPECT_FALSE(original);
+  EXPECT_TRUE(moved);
 }

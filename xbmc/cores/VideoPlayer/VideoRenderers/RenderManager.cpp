@@ -1299,6 +1299,23 @@ CRenderManager::ReservePresentation(const VideoPictureIdentity& identity)
   return ReservePresentationLocked(identity);
 }
 
+bool CRenderManager::CancelPresentation(const PresentationReservation& reservation)
+{
+  std::unique_lock lock(m_presentlock);
+  if (!reservation.IsValid())
+    return false;
+
+  const auto frame = GetSlotPresentation(reservation.handle, RenderSlotState::SUBMITTING);
+  if (!frame.has_value() || frame->identity.epoch != reservation.identity.epoch ||
+      frame->identity.sequence != reservation.identity.sequence ||
+      frame->identity.timelineGeneration != reservation.identity.timelineGeneration)
+  {
+    return false;
+  }
+
+  return CancelSubmission(*frame);
+}
+
 bool CRenderManager::CancelSubmission(const PresentationFrame& frame)
 {
   InvalidateBackendHandle(frame.handle);
@@ -1317,6 +1334,17 @@ bool CRenderManager::AddVideoPicture(
     const PresentationReservation& reservation)
 {
   std::unique_lock lock(m_presentlock);
+
+  if (!m_acceptingPresentations)
+  {
+    if (reservation.IsValid())
+    {
+      const auto frame = GetSlotPresentation(reservation.handle, RenderSlotState::SUBMITTING);
+      if (frame.has_value())
+        CancelSubmission(*frame);
+    }
+    return false;
+  }
 
   if (!picture.identity.IsValid())
   {
@@ -1600,6 +1628,13 @@ void CRenderManager::NotifyWaitForBuffer()
   m_presentevent.notifyAll();
 }
 
+void CRenderManager::ClosePresentationAdmission()
+{
+  std::unique_lock lock(m_presentlock);
+  m_acceptingPresentations = false;
+  m_presentevent.notifyAll();
+}
+
 bool CRenderManager::IsPausedPresentationSatisfied(
     const VideoPictureIdentity& identity,
     PresentationRequestType request) const
@@ -1659,6 +1694,9 @@ CRenderManager::BufferWaitOutcome CRenderManager::WaitForBuffer(
 {
   std::unique_lock lock(m_presentlock);
 
+  if (!m_acceptingPresentations)
+    return {BufferWaitResult::ABORTED, {}};
+
   if (IsPausedPresentationSatisfied(identity, request))
   {
     CLog::LogF(
@@ -1700,6 +1738,8 @@ CRenderManager::BufferWaitOutcome CRenderManager::WaitForBuffer(
   XbmcThreads::EndTime<> endtime{timeout};
   while (!FindFreeSlotIndex().has_value())
   {
+    if (!m_acceptingPresentations)
+      return {BufferWaitResult::ABORTED, {}};
     if (interrupt && interrupt())
       return {BufferWaitResult::INTERRUPTED, {}};
 
@@ -1717,7 +1757,8 @@ CRenderManager::BufferWaitOutcome CRenderManager::WaitForBuffer(
     }
 
     m_presentevent.wait(lock, endtime.GetTimeLeft(), [&]() {
-      return FindFreeSlotIndex().has_value() || bStop || (interrupt && interrupt());
+      return !m_acceptingPresentations || FindFreeSlotIndex().has_value() || bStop ||
+             (interrupt && interrupt());
     });
   }
 

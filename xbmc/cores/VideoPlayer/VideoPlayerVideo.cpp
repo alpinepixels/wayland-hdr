@@ -49,12 +49,14 @@ CVideoPlayerVideo::CVideoPlayerVideo(CDVDClock* pClock,
                                      CDVDMessageQueue& parent,
                                      CRenderManager& renderManager,
                                      CProcessInfo& processInfo,
-                                     double messageQueueTimeSize)
+                                     double messageQueueTimeSize,
+                                     CPlaybackOutputAdmission& outputAdmission)
   : CThread("VideoPlayerVideo"),
     IDVDStreamPlayerVideo(processInfo),
     m_messageQueue("video"),
     m_messageParent(parent),
-    m_renderManager(renderManager)
+    m_renderManager(renderManager),
+    m_outputAdmission(outputAdmission)
 {
   m_pClock = pClock;
   m_pOverlayContainer = pOverlayContainer;
@@ -1155,8 +1157,15 @@ void CVideoPlayerVideo::ProcessOverlays(
   }
 }
 
-CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture(const VideoPicture* pPicture)
+CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture(VideoPicture* pPicture)
 {
+  auto outputAdmission = m_outputAdmission.TryAdmit();
+  if (!outputAdmission)
+  {
+    pPicture->Reset();
+    return OUTPUT_DROPPED;
+  }
+
   m_bAbortOutput = false;
 
   if (m_processInfo.GetVideoStereoMode() != pPicture->stereoMode)
@@ -1293,6 +1302,14 @@ CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture(const VideoPict
       [this]() { return m_messageQueue.HasPriorityMessages(); },
       pPicture->identity,
       presentationRequest);
+
+  if (!outputAdmission)
+  {
+    if (waitOutcome.reservation.IsValid())
+      m_renderManager.CancelPresentation(waitOutcome.reservation);
+    pPicture->Reset();
+    return OUTPUT_DROPPED;
+  }
 
   switch (waitOutcome.result)
   {

@@ -46,11 +46,13 @@ public:
 CVideoPlayerAudio::CVideoPlayerAudio(CDVDClock* pClock,
                                      CDVDMessageQueue& parent,
                                      CProcessInfo& processInfo,
-                                     double messageQueueTimeSize)
+                                     double messageQueueTimeSize,
+                                     CPlaybackOutputAdmission& outputAdmission)
   : CThread("VideoPlayerAudio"),
     IDVDStreamPlayerAudio(processInfo),
     m_messageQueue("audio"),
     m_messageParent(parent),
+    m_outputAdmission(outputAdmission),
     m_audioSink(pClock)
 {
   m_pClock = pClock;
@@ -482,6 +484,10 @@ void CVideoPlayerAudio::Process()
 
 bool CVideoPlayerAudio::ProcessDecoderOutput(DVDAudioFrame &audioframe)
 {
+  auto outputAdmission = m_outputAdmission.TryAdmit();
+  if (!ApplyPlaybackOutputAdmission(outputAdmission, audioframe))
+    return false;
+
   if (!IsPendingDecodedAudioFrame(audioframe))
   {
     audioframe.hasDownmix = false;
@@ -592,6 +598,11 @@ bool CVideoPlayerAudio::ProcessDecoderOutput(DVDAudioFrame &audioframe)
   {
     return false;
   }
+
+  // Close() changes the atomic state before waiting for admitted producers.
+  // Recheck at the side-effect boundary so shutdown discards decoded output.
+  if (!ApplyPlaybackOutputAdmission(outputAdmission, audioframe))
+    return false;
 
   if (m_synctype == SYNC_DISCON)
   {
