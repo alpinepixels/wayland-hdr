@@ -80,10 +80,12 @@ uint32_t CSettingsManager::ParseVersion(const TiXmlElement* root) const
 
 bool CSettingsManager::Initialize(const TiXmlElement *root)
 {
-  std::unique_lock lock(m_critical);
-  std::unique_lock settingsLock(m_settingsCritical);
-  if (m_initialized || !root)
-    return false;
+  std::unique_lock lifecycleLock(m_lifecycleCritical);
+  {
+    std::shared_lock settingsLock(m_settingsCritical);
+    if (m_initialized || !root)
+      return false;
+  }
 
   if (!StringUtils::EqualsNoCase(root->ValueStr(), SETTING_XML_ROOT))
   {
@@ -117,13 +119,18 @@ bool CSettingsManager::Initialize(const TiXmlElement *root)
     if (CSettingSection::DeserializeIdentification(sectionNode, sectionId))
     {
       SettingSectionPtr section = nullptr;
-      const auto itSection = m_sections.find(sectionId);
-      bool update = (itSection != m_sections.end());
+      {
+        std::shared_lock lock(m_critical);
+        const auto itSection = m_sections.find(sectionId);
+        if (itSection != m_sections.end())
+          section = itSection->second;
+      }
+      bool update = (section != nullptr);
       if (!update)
         section = std::make_shared<CSettingSection>(sectionId, this);
-      else
-        section = itSection->second;
 
+      // Deserialization acquires per-setting locks and may call back into the manager.
+      // Keep manager registry locks out of that operation to maintain a single lock order.
       if (section->Deserialize(sectionNode, update))
         AddSection(section);
       else
@@ -143,10 +150,12 @@ bool CSettingsManager::Load(const TiXmlElement* root,
                             bool triggerEvents /* = true */,
                             LoadedSettings* loadedSettings /* = nullptr */)
 {
-  std::shared_lock lock(m_critical);
-  std::unique_lock settingsLock(m_settingsCritical);
-  if (m_loaded || !root)
-    return false;
+  std::unique_lock lifecycleLock(m_lifecycleCritical);
+  {
+    std::shared_lock settingsLock(m_settingsCritical);
+    if (m_loaded || !root)
+      return false;
+  }
 
   if (triggerEvents && !OnSettingsLoading())
     return false;
@@ -184,10 +193,12 @@ bool CSettingsManager::Save(
   if (!serializer)
     return false;
 
-  std::shared_lock lock(m_critical);
-  std::shared_lock settingsLock(m_settingsCritical);
-  if (!m_initialized)
-    return false;
+  std::unique_lock lifecycleLock(m_lifecycleCritical);
+  {
+    std::shared_lock settingsLock(m_settingsCritical);
+    if (!m_initialized)
+      return false;
+  }
 
   if (!OnSettingsSaving())
     return false;
@@ -201,6 +212,8 @@ bool CSettingsManager::Save(
 
 void CSettingsManager::Unload()
 {
+  std::unique_lock lifecycleLock(m_lifecycleCritical);
+  std::vector<SettingPtr> settings;
   std::unique_lock lock(m_settingsCritical);
   if (!m_loaded)
     return;
@@ -209,23 +222,31 @@ void CSettingsManager::Unload()
   // OnSettingChanging() and OnSettingChanged()
   m_loaded = false;
 
+  settings.reserve(m_settings.size());
   for (const auto& [_, setting] : m_settings)
-    setting.setting->Reset();
+    settings.emplace_back(setting.setting);
+  lock.unlock();
+
+  for (const auto& setting : settings)
+    setting->Reset();
 
   OnSettingsUnloaded();
 }
 
 void CSettingsManager::Clear()
 {
-  std::unique_lock lock(m_critical);
+  std::unique_lock lifecycleLock(m_lifecycleCritical);
   Unload();
 
-  m_settings.clear();
-  m_sections.clear();
+  {
+    std::unique_lock lock(m_critical);
+    std::unique_lock settingsLock(m_settingsCritical);
+    m_settings.clear();
+    m_sections.clear();
+    m_initialized = false;
+  }
 
   OnSettingsCleared();
-
-  m_initialized = false;
 }
 
 bool CSettingsManager::LoadSetting(const TiXmlNode *node, const std::string &settingId)
@@ -250,6 +271,7 @@ bool CSettingsManager::LoadSetting(const TiXmlNode *node, const std::string &set
 
 void CSettingsManager::SetInitialized()
 {
+  std::unique_lock lifecycleLock(m_lifecycleCritical);
   std::unique_lock lock(m_settingsCritical);
   if (m_initialized)
     return;
@@ -273,6 +295,7 @@ void CSettingsManager::AddSection(const SettingSectionPtr& section)
   if (!section)
     return;
 
+  std::unique_lock lifecycleLock(m_lifecycleCritical);
   std::unique_lock lock(m_critical);
   std::unique_lock settingsLock(m_settingsCritical);
 
@@ -318,6 +341,7 @@ bool CSettingsManager::AddSetting(const std::shared_ptr<CSetting>& setting,
   if (!setting || !section || !category || !group)
     return false;
 
+  std::unique_lock lifecycleLock(m_lifecycleCritical);
   std::unique_lock lock(m_critical);
   std::unique_lock settingsLock(m_settingsCritical);
 
@@ -599,7 +623,6 @@ SettingDependencyMap CSettingsManager::GetDependencies(const SettingConstPtr& se
 
 bool CSettingsManager::GetBool(const std::string &id) const
 {
-  std::shared_lock lock(m_settingsCritical);
   SettingPtr setting = GetSetting(id);
   if (!setting || setting->GetType() != SettingType::Boolean)
     return false;
@@ -609,7 +632,6 @@ bool CSettingsManager::GetBool(const std::string &id) const
 
 bool CSettingsManager::SetBool(const std::string &id, bool value)
 {
-  std::shared_lock lock(m_settingsCritical);
   SettingPtr setting = GetSetting(id);
   if (!setting || setting->GetType() != SettingType::Boolean)
     return false;
@@ -619,17 +641,16 @@ bool CSettingsManager::SetBool(const std::string &id, bool value)
 
 bool CSettingsManager::ToggleBool(const std::string &id)
 {
-  std::shared_lock lock(m_settingsCritical);
   SettingPtr setting = GetSetting(id);
   if (!setting || setting->GetType() != SettingType::Boolean)
     return false;
 
-  return SetBool(id, !std::static_pointer_cast<CSettingBool>(setting)->GetValue());
+  auto boolSetting = std::static_pointer_cast<CSettingBool>(setting);
+  return boolSetting->SetValue(!boolSetting->GetValue());
 }
 
 int CSettingsManager::GetInt(const std::string &id) const
 {
-  std::shared_lock lock(m_settingsCritical);
   SettingPtr setting = GetSetting(id);
   if (!setting || setting->GetType() != SettingType::Integer)
     return 0;
@@ -639,7 +660,6 @@ int CSettingsManager::GetInt(const std::string &id) const
 
 bool CSettingsManager::SetInt(const std::string &id, int value)
 {
-  std::shared_lock lock(m_settingsCritical);
   SettingPtr setting = GetSetting(id);
   if (!setting || setting->GetType() != SettingType::Integer)
     return false;
@@ -649,7 +669,6 @@ bool CSettingsManager::SetInt(const std::string &id, int value)
 
 double CSettingsManager::GetNumber(const std::string &id) const
 {
-  std::shared_lock lock(m_settingsCritical);
   SettingPtr setting = GetSetting(id);
   if (!setting || setting->GetType() != SettingType::Number)
     return 0.0;
@@ -659,7 +678,6 @@ double CSettingsManager::GetNumber(const std::string &id) const
 
 bool CSettingsManager::SetNumber(const std::string &id, double value)
 {
-  std::shared_lock lock(m_settingsCritical);
   SettingPtr setting = GetSetting(id);
   if (!setting || setting->GetType() != SettingType::Number)
     return false;
@@ -669,7 +687,6 @@ bool CSettingsManager::SetNumber(const std::string &id, double value)
 
 std::string CSettingsManager::GetString(const std::string &id) const
 {
-  std::shared_lock lock(m_settingsCritical);
   SettingPtr setting = GetSetting(id);
   if (!setting || setting->GetType() != SettingType::String)
     return "";
@@ -679,7 +696,6 @@ std::string CSettingsManager::GetString(const std::string &id) const
 
 bool CSettingsManager::SetString(const std::string &id, const std::string &value)
 {
-  std::shared_lock lock(m_settingsCritical);
   SettingPtr setting = GetSetting(id);
   if (!setting || setting->GetType() != SettingType::String)
     return false;
@@ -689,7 +705,6 @@ bool CSettingsManager::SetString(const std::string &id, const std::string &value
 
 std::vector< std::shared_ptr<CSetting> > CSettingsManager::GetList(const std::string &id) const
 {
-  std::shared_lock lock(m_settingsCritical);
   SettingPtr setting = GetSetting(id);
   if (!setting || setting->GetType() != SettingType::List)
     return std::vector< std::shared_ptr<CSetting> >();
@@ -699,7 +714,6 @@ std::vector< std::shared_ptr<CSetting> > CSettingsManager::GetList(const std::st
 
 bool CSettingsManager::SetList(const std::string &id, const std::vector< std::shared_ptr<CSetting> > &value)
 {
-  std::shared_lock lock(m_settingsCritical);
   SettingPtr setting = GetSetting(id);
   if (!setting || setting->GetType() != SettingType::List)
     return false;
@@ -709,7 +723,6 @@ bool CSettingsManager::SetList(const std::string &id, const std::vector< std::sh
 
 bool CSettingsManager::SetDefault(const std::string &id)
 {
-  std::shared_lock lock(m_settingsCritical);
   SettingPtr setting = GetSetting(id);
   if (!setting)
     return false;
@@ -720,9 +733,15 @@ bool CSettingsManager::SetDefault(const std::string &id)
 
 void CSettingsManager::SetDefaults()
 {
+  std::vector<SettingPtr> settings;
   std::shared_lock lock(m_settingsCritical);
+  settings.reserve(m_settings.size());
   for (const auto& [_, setting] : m_settings)
-    setting.setting->Reset();
+    settings.emplace_back(setting.setting);
+  lock.unlock();
+
+  for (const auto& setting : settings)
+    setting->Reset();
 }
 
 void CSettingsManager::AddCondition(const std::string &condition)
@@ -758,28 +777,34 @@ bool CSettingsManager::Serialize(TiXmlNode *parent) const
   if (!parent)
     return false;
 
-  std::shared_lock lock(m_settingsCritical);
-
-  for (const auto& [_, setting] : m_settings)
+  std::vector<SettingPtr> settings;
   {
-    if (setting.setting->IsReference() || setting.setting->GetType() == SettingType::Action)
+    std::shared_lock lock(m_settingsCritical);
+    settings.reserve(m_settings.size());
+    for (const auto& [_, setting] : m_settings)
+      settings.emplace_back(setting.setting);
+  }
+
+  for (const auto& setting : settings)
+  {
+    if (setting->IsReference() || setting->GetType() == SettingType::Action)
       continue;
 
     TiXmlElement settingElement(SETTING_XML_ELM_SETTING);
-    settingElement.SetAttribute(SETTING_XML_ATTR_ID, setting.setting->GetId());
+    settingElement.SetAttribute(SETTING_XML_ATTR_ID, setting->GetId());
 
     // add the default attribute
-    if (setting.setting->IsDefault())
+    if (setting->IsDefault())
       settingElement.SetAttribute(SETTING_XML_ELM_DEFAULT, "true");
 
     // add the value
-    const TiXmlText value(setting.setting->ToString());
+    const TiXmlText value(setting->ToString());
     settingElement.InsertEndChild(value);
 
     if (!parent->InsertEndChild(settingElement))
     {
       m_logger->warn(StringUtils::Format("unable to write <{} id=\"{}\"> tag",
-                                         SETTING_XML_ELM_SETTING, setting.setting->GetId()));
+                                         SETTING_XML_ELM_SETTING, setting->GetId()));
       continue;
     }
   }
@@ -796,18 +821,24 @@ bool CSettingsManager::Deserialize(const TiXmlNode* node,
   if (!node)
     return false;
 
-  std::shared_lock lock(m_settingsCritical);
+  std::vector<std::pair<std::string, SettingPtr>> settings;
+  {
+    std::shared_lock lock(m_settingsCritical);
+    settings.reserve(m_settings.size());
+    for (const auto& [settingName, setting] : m_settings)
+      settings.emplace_back(settingName, setting.setting);
+  }
 
   // TODO: ideally this would be done by going through all <setting> elements
   // in node but as long as we have to support the v1- format that's not possible
-  for (const auto& [settingname, setting] : m_settings)
+  for (const auto& [settingName, setting] : settings)
   {
     bool settingUpdated = false;
-    if (LoadSetting(node, setting.setting, settingUpdated))
+    if (LoadSetting(node, setting, settingUpdated))
     {
       updated |= settingUpdated;
       if (loadedSettings)
-        loadedSettings->try_emplace(settingname, setting.setting);
+        loadedSettings->try_emplace(settingName, setting);
     }
   }
 

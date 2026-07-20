@@ -21,6 +21,7 @@
 #include "utils/logtypes.h"
 
 #include <map>
+#include <mutex>
 #include <set>
 #include <string_view>
 #include <unordered_set>
@@ -30,6 +31,7 @@ class CSettingCategory;
 class CSettingGroup;
 class CSettingSection;
 class CSettingUpdate;
+class CSettingsManagerTestAccess;
 
 class TiXmlElement;
 class TiXmlNode;
@@ -487,6 +489,8 @@ public:
   void RemoveDynamicCondition(const std::string &identifier);
 
 private:
+  friend class CSettingsManagerTestAccess;
+
   // implementation of ISettingCallback
   bool OnSettingChanging(const std::shared_ptr<const CSetting>& setting) override;
   void OnSettingChanged(const std::shared_ptr<const CSetting>& setting) override;
@@ -580,6 +584,8 @@ private:
   using SettingOptionsFillerMap = std::map<std::string, SettingOptionsFiller, std::less<>>;
   SettingOptionsFillerMap m_optionsFillers;
 
+  // Serializes definition and lifecycle transactions without participating in value callbacks.
+  mutable std::recursive_mutex m_lifecycleCritical;
   mutable CSharedSection m_critical;
   mutable CSharedSection m_settingsCritical;
 
