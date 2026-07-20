@@ -1,7 +1,7 @@
 # Phase 2 Ledger
 
-- Current HEAD: `b2d78abf7f`
-- Active slice: P2-05
+- Current HEAD: `8db7055097`
+- Active slice: P2-06
 
 ## P2-01 Typed renderer flush requests
 
@@ -38,19 +38,20 @@
 
 ## P2-05 DRM PRIME/GLES completion contracts
 
-- Status: ACTIVE
-- Commit: —
+- Status: COMPLETE
+- Commit: `8db7055097`
 - Goal: Define generation-qualified physical-completion contracts for DRM PRIME and DRM PRIME GLES, replacing legacy boolean completion assumptions where needed.
-- Tests: Pending.
-- Remaining risks: Imported buffer/reference lifetime, mapping teardown, and synchronous versus asynchronous completion semantics.
+- Tests: Release focused 16/16; ASan focused 16/16; TSan focused 16/16; complete Release build passed; GBM/GLES production targets `videorenderers_hwdec` and `windowing_gbm` compiled.
+- Result: Direct DRM PRIME scanout now tracks generation-qualified bridge ownership; active scanout remains incomplete until advance or blocking disable; DRM PRIME GLES requires exact-generation fence completion; terminal release destroys fences, EGL images, GL textures, descriptors, retained buffers, identities, and generations; all DRM PRIME dispositions decline allocation reuse.
+- Remaining risks: Terminal destruction with outstanding scanout or fences remains deferred to P2-07.
 
 ## P2-06 Windows completion contract
 
-- Status: PENDING
+- Status: ACTIVE
 - Commit: —
-- Goal: Define the Windows renderer's synchronous or asynchronous release-completion contract.
-- Tests: Pending Windows build and renderer lifecycle coverage.
-- Remaining risks: Platform behavior is unavailable in the current Linux build trees.
+- Goal: Replace Windows renderer-wrapper boolean completion assumptions with generation-qualified physical dispositions.
+- Tests: Pending.
+- Remaining risks: D3D resource lifetime, decoder-surface ownership, GPU query/fence semantics, and Windows build availability.
 
 ## P2-07 Terminal retirement and renderer destruction
 
