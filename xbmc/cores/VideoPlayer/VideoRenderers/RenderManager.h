@@ -119,6 +119,7 @@ public:
     ALREADY_SATISFIED,
     ADMISSION_CLOSED,
     INVALID_IDENTITY,
+    INVALID_SOURCE_COLOR_STATE,
     STALE_RESERVATION,
     BACKEND_CAPACITY_BLOCKED,
     BACKEND_REJECTED,
@@ -428,24 +429,27 @@ protected:
     VideoPictureIdentity identity;
     uint64_t sourcePacketSequence{0};
     RenderFrameHandle handle;
+    KODI::VIDEO::VideoSourceColorState sourceColorState;
     double pts{DVD_NOPTS_VALUE};
     EFIELDSYNC presentField{FS_NONE};
     EPRESENTMETHOD presentMethod{PRESENT_METHOD_SINGLE};
     PresentationRequestType request{PresentationRequestType::NORMAL};
 
-    static PresentationFrame Create(const VideoPictureIdentity& identity,
-                                    uint64_t sourcePacketSequence,
-                                    const RenderFrameHandle& handle,
-                                    double pts,
-                                    EFIELDSYNC presentField,
-                                    EPRESENTMETHOD presentMethod,
-                                    PresentationRequestType request =
-                                        PresentationRequestType::NORMAL)
+    static PresentationFrame Create(
+        const VideoPictureIdentity& identity,
+        uint64_t sourcePacketSequence,
+        const RenderFrameHandle& handle,
+        const KODI::VIDEO::VideoSourceColorState& sourceColorState,
+        double pts,
+        EFIELDSYNC presentField,
+        EPRESENTMETHOD presentMethod,
+        PresentationRequestType request = PresentationRequestType::NORMAL)
     {
       PresentationFrame frame;
       frame.identity = identity;
       frame.sourcePacketSequence = sourcePacketSequence;
       frame.handle = handle;
+      frame.sourceColorState = sourceColorState;
       frame.pts = pts;
       frame.presentField = presentField;
       frame.presentMethod = presentMethod;

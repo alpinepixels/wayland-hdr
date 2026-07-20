@@ -1489,7 +1489,7 @@ CRenderManager::ReservePresentationLocked(const VideoPictureIdentity& identity)
 
   const RenderFrameHandle handle{*freeSlot, generation};
   const PresentationFrame reservedFrame = PresentationFrame::Create(
-      identity, 0, handle, DVD_NOPTS_VALUE, FS_NONE, PRESENT_METHOD_SINGLE);
+      identity, 0, handle, {}, DVD_NOPTS_VALUE, FS_NONE, PRESENT_METHOD_SINGLE);
 
   if (TransitionSlot(reservedFrame,
                      RenderSlotState::FREE,
@@ -1616,13 +1616,20 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
     return {PictureSubmissionResult::STALE_RESERVATION, GetResourceSnapshotLocked()};
   }
 
+  if (!picture.sourceColorState.IsStructurallyValid())
+  {
+    CLog::LogF(LOGERROR,
+               "FRAMEOWNER refusing picture with structurally invalid source color state "
+               "handle={} epoch={} sequence={} timeline={}",
+               handle.ToString(), picture.identity.epoch, picture.identity.sequence,
+               picture.identity.timelineGeneration);
+    CancelSubmission(*reservedFrame);
+    return {PictureSubmissionResult::INVALID_SOURCE_COLOR_STATE, GetResourceSnapshotLocked()};
+  }
+
   const PresentationFrame submittingFrame = PresentationFrame::Create(
-      picture.identity,
-      picture.sourcePacketSequence,
-      handle,
-      picture.pts,
-      FS_NONE,
-      PRESENT_METHOD_SINGLE);
+      picture.identity, picture.sourcePacketSequence, handle, picture.sourceColorState, picture.pts,
+      FS_NONE, PRESENT_METHOD_SINGLE);
   m_slots[index].presentation = submittingFrame;
 
   {
@@ -1718,13 +1725,8 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
   }
 
   const PresentationFrame queuedFrame = PresentationFrame::Create(
-      picture.identity,
-      picture.sourcePacketSequence,
-      handle,
-      picture.pts,
-      displayField,
-      presentmethod,
-      request);
+      submittingFrame.identity, submittingFrame.sourcePacketSequence, submittingFrame.handle,
+      submittingFrame.sourceColorState, submittingFrame.pts, displayField, presentmethod, request);
 
   if (TransitionSlot(queuedFrame,
                       RenderSlotState::SUBMITTING,

@@ -15,6 +15,19 @@
 
 using namespace std::chrono_literals;
 
+class CTestRenderMsg final : public IRenderMsg
+{
+protected:
+  void VideoParamsChange() override {}
+  void GetDebugInfo(std::string&, std::string&, std::string&) override {}
+  void UpdateClockSync(bool) override {}
+  void UpdateRenderInfo(CRenderInfo&) override {}
+  void UpdateRenderBuffers(int, int, int) override {}
+  void UpdateGuiRender(bool) override {}
+  void UpdateVideoRender(bool) override {}
+  CVideoSettings GetVideoSettings() const override { return {}; }
+};
+
 class CTestSubmissionRenderer final : public CBaseRenderer
 {
 public:
@@ -49,6 +62,23 @@ private:
 class CTestRenderManagerFlushAccess
 {
 public:
+  static KODI::VIDEO::VideoSourceColorState SourceState(
+      KODI::VIDEO::VideoSourceClassification classification =
+          KODI::VIDEO::VideoSourceClassification::UNKNOWN,
+      KODI::VIDEO::VideoSourceLayoutKind layoutKind = KODI::VIDEO::VideoSourceLayoutKind::UNKNOWN)
+  {
+    KODI::VIDEO::VideoSourceColorState state;
+    state.classification = classification;
+    state.layout.kind = layoutKind;
+    state.layout.decodedWidth = 1920;
+    state.layout.decodedHeight = 1080;
+    state.layout.visibleWidth = 1920;
+    state.layout.visibleHeight = 1080;
+    state.layout.codedWidth = 1920;
+    state.layout.codedHeight = 1080;
+    return state;
+  }
+
   static CRenderManager::PresentationFrame MakeFrame(
       int index,
       uint64_t generation,
@@ -56,17 +86,13 @@ public:
       EFIELDSYNC field = FS_NONE,
       int method = CRenderManager::PRESENT_METHOD_SINGLE,
       CRenderManager::PresentationRequestType request =
-          CRenderManager::PresentationRequestType::NORMAL)
+          CRenderManager::PresentationRequestType::NORMAL,
+      const KODI::VIDEO::VideoSourceColorState& sourceColorState = SourceState())
   {
     VideoPictureIdentity identity{1, generation, 1};
     return CRenderManager::PresentationFrame::Create(
-        identity,
-        generation,
-        {index, generation},
-        pts,
-        field,
-        static_cast<CRenderManager::EPRESENTMETHOD>(method),
-        request);
+        identity, generation, {index, generation}, sourceColorState, pts, field,
+        static_cast<CRenderManager::EPRESENTMETHOD>(method), request);
   }
 
   static void ConfigurePool(CRenderManager& manager, int size)
@@ -373,6 +399,26 @@ public:
         .has_value();
   }
 
+  static std::optional<CRenderManager::PresentationFrame> Presentation(
+      const CRenderManager& manager,
+      const RenderFrameHandle& handle,
+      CRenderManager::RenderSlotState expected)
+  {
+    return manager.GetSlotPresentation(handle, expected);
+  }
+
+  static std::optional<CRenderManager::PresentationFrame> Queued(const CRenderManager& manager,
+                                                                 const RenderFrameHandle& handle)
+  {
+    return Presentation(manager, handle, CRenderManager::RenderSlotState::QUEUED);
+  }
+
+  static std::optional<CRenderManager::PresentationFrame> Retiring(const CRenderManager& manager,
+                                                                   const RenderFrameHandle& handle)
+  {
+    return Presentation(manager, handle, CRenderManager::RenderSlotState::RETIRING);
+  }
+
   static void AliasCurrentTo(CRenderManager& manager, const RenderFrameHandle& handle)
   {
     manager.m_current = handle;
@@ -666,6 +712,149 @@ TEST(TestRenderManagerSubmission, RejectionReturnsReservedSlotToFree)
   ASSERT_TRUE(CTestRenderManagerFlushAccess::CancelSubmission(manager, frame));
   EXPECT_TRUE(CTestRenderManagerFlushAccess::IsFree(manager, 1));
   EXPECT_EQ(CTestRenderManagerFlushAccess::CountTransient(manager), 0);
+}
+
+TEST(TestRenderManagerColorState, SuccessfulSubmissionBindsExactOwnedSourceState)
+{
+  CDVDClock clock;
+  CTestRenderMsg renderMsg;
+  CRenderManager manager(clock, &renderMsg);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+  CTestSubmissionRenderer renderer(RendererSubmissionStatus::ACCEPTED,
+                                   RendererSubmissionCapacity::AVAILABLE);
+  CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer);
+
+  VideoPicture picture;
+  picture.identity = {1, 7, 1};
+  picture.sourceColorState = CTestRenderManagerFlushAccess::SourceState();
+  picture.sourceColorState.dynamicMetadata.hdr10Plus = {
+      KODI::VIDEO::DynamicMetadataStatus::MALFORMED,
+      KODI::VIDEO::DynamicMetadataRole::SECONDARY_DIAGNOSTIC,
+      true,
+      {1, 2, 3, 4}};
+  ASSERT_TRUE(picture.sourceColorState.IsStructurallyValid());
+  const auto expected = picture.sourceColorState;
+  const auto reservation = manager.ReservePresentation(picture.identity);
+  ASSERT_TRUE(reservation.has_value());
+
+  volatile std::atomic_bool stop{false};
+  const auto outcome =
+      manager.AddVideoPicture(picture, stop, EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE,
+                              CRenderManager::PresentationRequestType::NORMAL, *reservation);
+  ASSERT_EQ(outcome.result, CRenderManager::PictureSubmissionResult::ACCEPTED);
+
+  const auto queued = CTestRenderManagerFlushAccess::Queued(manager, reservation->handle);
+  ASSERT_TRUE(queued.has_value());
+  EXPECT_EQ(queued->identity.sequence, picture.identity.sequence);
+  EXPECT_EQ(queued->handle, reservation->handle);
+  EXPECT_TRUE(KODI::VIDEO::HasSameSemanticSourceState(queued->sourceColorState, expected));
+  EXPECT_EQ(queued->sourceColorState.dynamicMetadata.hdr10Plus.payload,
+            (std::vector<uint8_t>{1, 2, 3, 4}));
+
+  picture.sourceColorState.Reset();
+  EXPECT_TRUE(KODI::VIDEO::HasSameSemanticSourceState(queued->sourceColorState, expected));
+  CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
+}
+
+TEST(TestRenderManagerColorState, InvalidSourceStateCancelsExactReservation)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 3);
+  VideoPicture picture;
+  picture.identity = {1, 8, 1};
+  ASSERT_FALSE(picture.sourceColorState.IsStructurallyValid());
+  const auto reservation = manager.ReservePresentation(picture.identity);
+  ASSERT_TRUE(reservation.has_value());
+
+  volatile std::atomic_bool stop{false};
+  const auto outcome =
+      manager.AddVideoPicture(picture, stop, EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE,
+                              CRenderManager::PresentationRequestType::NORMAL, *reservation);
+
+  EXPECT_EQ(outcome.result, CRenderManager::PictureSubmissionResult::INVALID_SOURCE_COLOR_STATE);
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsFree(manager, reservation->handle.index));
+}
+
+TEST(TestRenderManagerColorState, OpaqueAndUnknownStatesRemainTransportable)
+{
+  const auto unknown = CTestRenderManagerFlushAccess::SourceState();
+  const auto opaque = CTestRenderManagerFlushAccess::SourceState(
+      KODI::VIDEO::VideoSourceClassification::UNKNOWN,
+      KODI::VIDEO::VideoSourceLayoutKind::PLATFORM_OPAQUE);
+  ASSERT_TRUE(unknown.IsStructurallyValid());
+  ASSERT_TRUE(opaque.IsStructurallyValid());
+
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+  const auto unknownFrame = CTestRenderManagerFlushAccess::MakeFrame(
+      1, 9, 0.0, FS_NONE, CTestRenderManagerFlushAccess::BobMethod(),
+      CRenderManager::PresentationRequestType::NORMAL, unknown);
+  const auto opaqueFrame = CTestRenderManagerFlushAccess::MakeFrame(
+      2, 10, 0.0, FS_NONE, CTestRenderManagerFlushAccess::BobMethod(),
+      CRenderManager::PresentationRequestType::NORMAL, opaque);
+  CTestRenderManagerFlushAccess::SetCurrent(manager, unknownFrame);
+  CTestRenderManagerFlushAccess::SetQueued(manager, opaqueFrame);
+
+  EXPECT_TRUE(KODI::VIDEO::HasSameSemanticSourceState(
+      CTestRenderManagerFlushAccess::Current(manager).sourceColorState, unknown));
+  EXPECT_TRUE(KODI::VIDEO::HasSameSemanticSourceState(
+      CTestRenderManagerFlushAccess::Queued(manager, opaqueFrame.handle)->sourceColorState,
+      opaque));
+}
+
+TEST(TestRenderManagerColorState, ResetRetainsPayloadUntilTerminalRelease)
+{
+  auto source = CTestRenderManagerFlushAccess::SourceState();
+  source.dynamicMetadata.hdr10Plus = {KODI::VIDEO::DynamicMetadataStatus::UNSUPPORTED,
+                                      KODI::VIDEO::DynamicMetadataRole::SECONDARY_DIAGNOSTIC,
+                                      true,
+                                      {5, 6, 7}};
+  ASSERT_TRUE(source.IsStructurallyValid());
+
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 3);
+  const auto frame = CTestRenderManagerFlushAccess::MakeFrame(
+      1, 11, 0.0, FS_NONE, CTestRenderManagerFlushAccess::BobMethod(),
+      CRenderManager::PresentationRequestType::RECOVERY, source);
+  CTestRenderManagerFlushAccess::SetCurrent(manager, frame);
+
+  manager.ResetPresentation();
+  const auto retiring = CTestRenderManagerFlushAccess::Retiring(manager, frame.handle);
+  ASSERT_TRUE(retiring.has_value());
+  EXPECT_TRUE(KODI::VIDEO::HasSameSemanticSourceState(retiring->sourceColorState, source));
+  EXPECT_EQ(retiring->request, CRenderManager::PresentationRequestType::RECOVERY);
+
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::CompleteRetirement(manager, *retiring));
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsFree(manager, frame.handle.index));
+}
+
+TEST(TestRenderManagerColorState, StaleAccessorAndCompletionCannotAlterNewPayload)
+{
+  auto oldSource = CTestRenderManagerFlushAccess::SourceState();
+  auto newSource = oldSource;
+  newSource.layout.decodedWidth = 3840;
+  newSource.layout.visibleWidth = 3840;
+  newSource.layout.codedWidth = 3840;
+
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 3);
+  const auto oldFrame = CTestRenderManagerFlushAccess::MakeFrame(
+      1, 12, 0.0, FS_NONE, CTestRenderManagerFlushAccess::BobMethod(),
+      CRenderManager::PresentationRequestType::NORMAL, oldSource);
+  const auto newFrame = CTestRenderManagerFlushAccess::MakeFrame(
+      1, 13, 0.0, FS_NONE, CTestRenderManagerFlushAccess::BobMethod(),
+      CRenderManager::PresentationRequestType::NORMAL, newSource);
+  CTestRenderManagerFlushAccess::SetRetiring(manager, newFrame);
+
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::Retiring(manager, oldFrame.handle).has_value());
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::CompleteRetirement(manager, oldFrame));
+  const auto current = CTestRenderManagerFlushAccess::Retiring(manager, newFrame.handle);
+  ASSERT_TRUE(current.has_value());
+  EXPECT_TRUE(KODI::VIDEO::HasSameSemanticSourceState(current->sourceColorState, newSource));
 }
 
 TEST(TestRenderManagerFlush, IncompletePhysicalReleaseRemainsRetiring)
@@ -1834,6 +2023,7 @@ TEST(TestRenderManagerResources, AdmissionClosureCancelsOnlyExactReservation)
 
   VideoPicture picture;
   picture.identity = identity;
+  picture.sourceColorState = CTestRenderManagerFlushAccess::SourceState();
   volatile std::atomic_bool stop{false};
   const auto outcome = manager.AddVideoPicture(
       picture, stop, EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE,
@@ -1857,6 +2047,7 @@ TEST(TestRenderManagerResources, RetryableBackendBlockRestoresLogicalCapacity)
 
   VideoPicture picture;
   picture.identity = identity;
+  picture.sourceColorState = CTestRenderManagerFlushAccess::SourceState();
   volatile std::atomic_bool stop{false};
   const auto outcome = manager.AddVideoPicture(
       picture, stop, EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE,
