@@ -130,7 +130,7 @@ void CApplicationMessageHandling::OnApplicationMessage(MESSAGING::ThreadMessage*
       break;
 
     case TMSG_RENDERER_FLUSH:
-      appPlayer->FlushRenderer(pMsg->param1 != 0);
+      appPlayer->FlushRenderer({static_cast<RenderFlushReason>(pMsg->param1)});
       break;
 
     case TMSG_HIBERNATE:

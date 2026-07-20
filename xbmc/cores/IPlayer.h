@@ -13,6 +13,7 @@
 #include "Interface/StreamInfo.h"
 #include "MenuType.h"
 #include "VideoSettings.h"
+#include "VideoPlayer/VideoRenderers/RenderFlushRequest.h"
 
 #include <chrono>
 #include <memory>
@@ -236,7 +237,7 @@ public:
    \brief hook into render loop of render thread
    */
   virtual void Render(bool clear, uint32_t alpha = 255, bool gui = true) {}
-  virtual void FlushRenderer(bool saveBuffers = true) {}
+  virtual void FlushRenderer(const RenderFlushRequest& request) {}
   virtual void SetRenderViewMode(int mode, float zoom, float par, float shift, bool stretch) {}
   virtual float GetRenderAspectRatio() const { return 1.0; }
   virtual void TriggerUpdateResolution() {}

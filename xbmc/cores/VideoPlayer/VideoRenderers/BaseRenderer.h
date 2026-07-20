@@ -17,6 +17,7 @@
 #include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h"
 #include "cores/VideoPlayer/DVDCodecs/Video/VideoFrameIdentity.h"
 #include "RenderFrameHandle.h"
+#include "RenderFlushRequest.h"
 #include "utils/Geometry.h"
 #include <functional>
 
@@ -137,6 +138,12 @@ public:
 
   virtual void UnInit() = 0;
   virtual bool Flush(bool /*saveBuffers*/) { return false; }
+  virtual RendererFlushResult FlushWithDisposition(const RenderFlushRequest& request)
+  {
+    return FlushWithDisposition(request.AllowsBufferReuse());
+  }
+  // Legacy backend adapter. A true result permits physical allocation reuse;
+  // it never authorizes RenderManager to preserve logical presentation ownership.
   virtual RendererFlushResult FlushWithDisposition(bool saveBuffers)
   {
     RendererFlushResult result;

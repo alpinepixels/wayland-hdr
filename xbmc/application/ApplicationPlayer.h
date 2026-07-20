@@ -54,6 +54,7 @@ public:
   void FrameMove();
   void Render(bool clear, uint32_t alpha = 255, bool gui = true);
   void FlushRenderer(bool saveBuffers = true);
+  void FlushRenderer(const RenderFlushRequest& request);
   void SetRenderViewMode(int mode, float zoom, float par, float shift, bool stretch);
   float GetRenderAspectRatio() const;
   bool GetRects(CRect& source, CRect& dest, CRect& view) const;

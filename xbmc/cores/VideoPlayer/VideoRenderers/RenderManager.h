@@ -14,6 +14,7 @@
 #include "cores/VideoPlayer/VideoRenderers/BaseRenderer.h"
 #include "cores/VideoPlayer/VideoRenderers/OverlayRenderer.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderFrameHandle.h"
+#include "cores/VideoPlayer/VideoRenderers/RenderFlushRequest.h"
 #include "cores/VideoSettings.h"
 #include "threads/CriticalSection.h"
 #include "threads/Event.h"
@@ -119,7 +120,7 @@ public:
   void SetViewMode(int iViewMode);
   void PreInit();
   void UnInit();
-  bool Flush(bool wait, bool saveBuffers);
+  bool Flush(bool wait, const RenderFlushRequest& request);
   bool IsConfigured() const;
   void ToggleDebug();
   void ToggleDebugVideo();
@@ -273,6 +274,7 @@ protected:
   };
 
   ERENDERSTATE m_renderState = STATE_UNCONFIGURED;
+  bool m_acceptingPresentations{true};
   CEvent m_stateEvent;
 
   /// Display latency tweak value from AdvancedSettings for the current refresh rate
@@ -403,11 +405,10 @@ protected:
   PresentationFrame GetPastPresentation() const;
   PresentationSnapshot GetPresentationSnapshot() const;
   bool IsPresentationHandleCurrent(const PresentationFrame& frame) const;
-  bool IsFlushSlotPreserved(const RendererFlushResult& result,
-                            const RenderFrameHandle& handle) const;
   bool IsFlushSlotComplete(const RendererFlushResult& result,
                            const RenderFrameHandle& handle) const;
-  void ApplyRendererFlushResult(const RendererFlushResult& result);
+  void ApplyRendererFlushResult(const RenderFlushRequest& request,
+                                const RendererFlushResult& result);
   void LogFrameTransition(const char* from,
                           const char* to,
                           const PresentationFrame& frame) const;

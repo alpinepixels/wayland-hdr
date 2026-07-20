@@ -870,9 +870,15 @@ void CApplicationPlayer::Render(bool clear, uint32_t alpha, bool gui)
 
 void CApplicationPlayer::FlushRenderer(bool saveBuffers)
 {
+  FlushRenderer({saveBuffers ? RenderFlushReason::TIMELINE_INVALIDATION
+                             : RenderFlushReason::RECONFIGURE});
+}
+
+void CApplicationPlayer::FlushRenderer(const RenderFlushRequest& request)
+{
   std::shared_ptr<IPlayer> player = GetInternal();
   if (player)
-    player->FlushRenderer(saveBuffers);
+    player->FlushRenderer(request);
 }
 
 void CApplicationPlayer::SetRenderViewMode(int mode, float zoom, float par, float shift, bool stretch)

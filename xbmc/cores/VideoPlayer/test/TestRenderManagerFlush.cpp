@@ -100,9 +100,29 @@ public:
     manager.m_current = frame.handle;
   }
 
-  static void Apply(CRenderManager& manager, const RendererFlushResult& result)
+  static void SetPast(CRenderManager& manager,
+                      const CRenderManager::PresentationFrame& frame)
   {
-    manager.ApplyRendererFlushResult(result);
+    manager.m_slots[frame.handle.index].state = CRenderManager::RenderSlotState::PRESENT_PAST;
+    manager.m_slots[frame.handle.index].presentation = frame;
+    manager.m_backendHandles[frame.handle.index] = frame.handle;
+    manager.m_past = frame.handle;
+  }
+
+  static void SetQueued(CRenderManager& manager,
+                        const CRenderManager::PresentationFrame& frame)
+  {
+    manager.m_slots[frame.handle.index].state = CRenderManager::RenderSlotState::QUEUED;
+    manager.m_slots[frame.handle.index].presentation = frame;
+    manager.m_backendHandles[frame.handle.index] = frame.handle;
+    manager.m_queued.push_back(frame.handle);
+  }
+
+  static void Apply(CRenderManager& manager,
+                    const RenderFlushRequest& request,
+                    const RendererFlushResult& result)
+  {
+    manager.ApplyRendererFlushResult(request, result);
   }
 
   static bool IsFree(const CRenderManager& manager, int index)
@@ -136,6 +156,12 @@ public:
   {
     return manager.CountSlots(CRenderManager::RenderSlotState::SUBMITTING) +
            manager.CountSlots(CRenderManager::RenderSlotState::RETIRING);
+  }
+
+  static bool HasPresentationReferences(const CRenderManager& manager)
+  {
+    return !manager.m_queued.empty() || manager.m_current.HasGeneration() ||
+           manager.m_past.HasGeneration();
   }
 
   static bool PausedPresentationSatisfied(
@@ -213,7 +239,8 @@ TEST(TestRenderManagerFlush, IncompletePhysicalReleaseRemainsRetiring)
 
   RendererFlushResult result;
   result.slots.push_back({1, 11, false, false, false, false});
-  CTestRenderManagerFlushAccess::Apply(manager, result);
+  CTestRenderManagerFlushAccess::Apply(
+      manager, {RenderFlushReason::TIMELINE_INVALIDATION}, result);
 
   EXPECT_TRUE(CTestRenderManagerFlushAccess::IsRetiring(manager, frame.handle));
 }
@@ -229,33 +256,85 @@ TEST(TestRenderManagerFlush, BoundedPhysicalCompletionFreesRetiringGeneration)
 
   RendererFlushResult incomplete;
   incomplete.slots.push_back({1, 12, false, false, false, false});
-  CTestRenderManagerFlushAccess::Apply(manager, incomplete);
+  CTestRenderManagerFlushAccess::Apply(
+      manager, {RenderFlushReason::TIMELINE_INVALIDATION}, incomplete);
   ASSERT_TRUE(CTestRenderManagerFlushAccess::IsRetiring(manager, frame.handle));
 
   RendererFlushResult complete;
   complete.slots.push_back({1, 12, false, false, false, true});
-  CTestRenderManagerFlushAccess::Apply(manager, complete);
+  CTestRenderManagerFlushAccess::Apply(
+      manager, {RenderFlushReason::TIMELINE_INVALIDATION}, complete);
 
   EXPECT_TRUE(CTestRenderManagerFlushAccess::IsFree(manager, 1));
   EXPECT_EQ(CTestRenderManagerFlushAccess::CountTransient(manager), 0);
 }
 
-TEST(TestRenderManagerFlush, PreservedCurrentGenerationSurvivesFlush)
+TEST(TestRenderManagerFlush, TimelineInvalidationRetiresLogicalOwnersWhileAllocationIsReusable)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 5);
+
+  const auto queued = CTestRenderManagerFlushAccess::MakeFrame(1, 20);
+  const auto current = CTestRenderManagerFlushAccess::MakeFrame(2, 21);
+  const auto past = CTestRenderManagerFlushAccess::MakeFrame(3, 22);
+  CTestRenderManagerFlushAccess::SetQueued(manager, queued);
+  CTestRenderManagerFlushAccess::SetCurrent(manager, current);
+  CTestRenderManagerFlushAccess::SetPast(manager, past);
+
+  RendererFlushResult result;
+  result.buffersPreserved = true;
+  result.slots.push_back({1, 20, true, true, true, false});
+  result.slots.push_back({2, 21, true, true, true, false});
+  result.slots.push_back({3, 22, true, true, true, false});
+  CTestRenderManagerFlushAccess::Apply(
+      manager, {RenderFlushReason::TIMELINE_INVALIDATION}, result);
+
+  EXPECT_TRUE(
+      RenderFlushRequest{RenderFlushReason::TIMELINE_INVALIDATION}.AllowsBufferReuse());
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::HasPresentationReferences(manager));
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsRetiring(manager, queued.handle));
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsRetiring(manager, current.handle));
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsRetiring(manager, past.handle));
+  EXPECT_EQ(CTestRenderManagerFlushAccess::CountTransient(manager), 3);
+}
+
+TEST(TestRenderManagerFlush, ReconfigureRetiresOwnersAndRequiresPhysicalCompletion)
 {
   CDVDClock clock;
   CRenderManager manager(clock, nullptr);
   CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
 
-  const auto frame = CTestRenderManagerFlushAccess::MakeFrame(2, 21);
-  CTestRenderManagerFlushAccess::SetCurrent(manager, frame);
+  const auto current = CTestRenderManagerFlushAccess::MakeFrame(1, 25);
+  CTestRenderManagerFlushAccess::SetCurrent(manager, current);
 
   RendererFlushResult result;
-  result.buffersPreserved = true;
-  result.slots.push_back({2, 21, true, true, true, false});
-  CTestRenderManagerFlushAccess::Apply(manager, result);
+  result.slots.push_back({1, 25, false, false, false, true});
+  CTestRenderManagerFlushAccess::Apply(
+      manager, {RenderFlushReason::RECONFIGURE}, result);
 
-  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsCurrent(manager, frame.handle));
-  EXPECT_EQ(CTestRenderManagerFlushAccess::CountTransient(manager), 0);
+  EXPECT_FALSE(RenderFlushRequest{RenderFlushReason::RECONFIGURE}.AllowsBufferReuse());
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::HasPresentationReferences(manager));
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsFree(manager, 1));
+}
+
+TEST(TestRenderManagerFlush, ShutdownClosesAdmissionAndReconcilesAllOwners)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+
+  const auto current = CTestRenderManagerFlushAccess::MakeFrame(1, 27);
+  CTestRenderManagerFlushAccess::SetCurrent(manager, current);
+
+  RendererFlushResult result;
+  result.slots.push_back({1, 27, false, false, false, true});
+  CTestRenderManagerFlushAccess::Apply(manager, {RenderFlushReason::SHUTDOWN}, result);
+
+  EXPECT_FALSE(RenderFlushRequest{RenderFlushReason::SHUTDOWN}.AllowsBufferReuse());
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::HasPresentationReferences(manager));
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsFree(manager, 1));
+  EXPECT_FALSE(manager.ReservePresentation({1, 28, 1}).has_value());
 }
 
 TEST(TestRenderManagerFlush, CompletionForStaleGenerationDoesNotReleaseCurrentOwner)
@@ -269,13 +348,15 @@ TEST(TestRenderManagerFlush, CompletionForStaleGenerationDoesNotReleaseCurrentOw
 
   RendererFlushResult stale;
   stale.slots.push_back({1, 30, false, false, false, true});
-  CTestRenderManagerFlushAccess::Apply(manager, stale);
+  CTestRenderManagerFlushAccess::Apply(
+      manager, {RenderFlushReason::TIMELINE_INVALIDATION}, stale);
 
   EXPECT_TRUE(CTestRenderManagerFlushAccess::IsRetiring(manager, frame.handle));
 
   RendererFlushResult complete;
   complete.slots.push_back({1, 31, false, false, false, true});
-  CTestRenderManagerFlushAccess::Apply(manager, complete);
+  CTestRenderManagerFlushAccess::Apply(
+      manager, {RenderFlushReason::TIMELINE_INVALIDATION}, complete);
 
   EXPECT_TRUE(CTestRenderManagerFlushAccess::IsFree(manager, 1));
   EXPECT_EQ(CTestRenderManagerFlushAccess::CountTransient(manager), 0);

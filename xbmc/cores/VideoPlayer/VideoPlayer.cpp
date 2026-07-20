@@ -2915,7 +2915,7 @@ void CVideoPlayer::OnExit()
   });
 
   // destroy objects
-  m_renderManager.Flush(false, false);
+  m_renderManager.Flush(false, {RenderFlushReason::SHUTDOWN});
   m_pDemuxer.reset();
   m_pSubtitleDemuxer.reset();
   m_subtitleDemuxerMap.clear();
@@ -2987,7 +2987,7 @@ void CVideoPlayer::HandleMessages()
       });
 
       FlushBuffers(DVD_NOPTS_VALUE, true, true);
-      m_renderManager.Flush(false, false);
+      m_renderManager.Flush(false, {RenderFlushReason::RECONFIGURE});
       m_pDemuxer.reset();
       m_pSubtitleDemuxer.reset();
       m_subtitleDemuxerMap.clear();
@@ -5805,9 +5805,9 @@ void CVideoPlayer::Render(bool clear, uint32_t alpha, bool gui)
   m_renderManager.Render(clear, 0, alpha, gui);
 }
 
-void CVideoPlayer::FlushRenderer(bool saveBuffers)
+void CVideoPlayer::FlushRenderer(const RenderFlushRequest& request)
 {
-  m_renderManager.Flush(true, saveBuffers);
+  m_renderManager.Flush(true, request);
 }
 
 void CVideoPlayer::SetRenderViewMode(int mode, float zoom, float par, float shift, bool stretch)
@@ -5956,7 +5956,7 @@ void CVideoPlayer::OnLostDisplay()
     m_VideoPlayerVideo->SendMessage(std::make_shared<CDVDMsgBool>(CDVDMsg::GENERAL_PAUSE, true), 1);
   m_clock.Pause(true);
   m_displayLost = true;
-  FlushRenderer();
+  FlushRenderer({RenderFlushReason::TIMELINE_INVALIDATION});
 }
 
 void CVideoPlayer::OnResetDisplay()

@@ -528,6 +528,10 @@ void CRenderManager::PreInit()
   m_QueueSkip   = 0;
   m_presentstep = PRESENT_IDLE;
   m_bRenderGUI = true;
+  {
+    std::unique_lock presentLock(m_presentlock);
+    m_acceptingPresentations = true;
+  }
 
   m_initEvent.Set();
 }
@@ -546,7 +550,7 @@ void CRenderManager::UnInit()
 
   // Reconcile every live presentation while the backend still exists.
   // A non-preserving flush snapshots the generations it physically completed.
-  Flush(true, false);
+  Flush(true, {RenderFlushReason::SHUTDOWN});
 
   std::unique_lock lock(m_statelock);
   std::unique_lock lock2(m_presentlock);
@@ -577,8 +581,14 @@ void CRenderManager::UnInit()
   m_initEvent.Set();
 }
 
-bool CRenderManager::Flush(bool wait, bool saveBuffers)
+bool CRenderManager::Flush(bool wait, const RenderFlushRequest& request)
 {
+  if (request.reason == RenderFlushReason::SHUTDOWN)
+  {
+    std::unique_lock lock(m_presentlock);
+    m_acceptingPresentations = false;
+  }
+
   if (!m_pRenderer)
     return true;
 
@@ -601,7 +611,7 @@ bool CRenderManager::Flush(bool wait, bool saveBuffers)
       m_debugRenderer.Flush();
 
       const RendererFlushResult flushResult =
-        m_pRenderer->FlushWithDisposition(saveBuffers);
+          m_pRenderer->FlushWithDisposition(request);
 
       CLog::LogF(LOGDEBUG,
                  "FLUSHRESULT buffersPreserved={} gpuIdle={} slots={}",
@@ -621,27 +631,12 @@ bool CRenderManager::Flush(bool wait, bool saveBuffers)
                    slot.gpuComplete);
       }
 
-      if (!saveBuffers || !flushResult.buffersPreserved)
-      {
-        CLog::LogF(LOGWARNING,
-                   "FRAMEOWNER flush did not preserve presentations queued={} retiring={}",
-                   m_queued.size(),
-                   CountSlots(RenderSlotState::RETIRING));
+      CLog::LogF(LOGDEBUG,
+                 "FLUSHREQUEST reason={} reuse={}",
+                 static_cast<int>(request.reason),
+                 request.AllowsBufferReuse());
 
-        while (!m_queued.empty())
-        {
-          const auto frame = GetSlotPresentation(
-              m_queued.front(), RenderSlotState::QUEUED);
-          if (frame.has_value())
-            RetirePresentationFrame(*frame);
-
-          m_queued.pop_front();
-        }
-
-        m_presentstep = PRESENT_IDLE;
-      }
-
-      ApplyRendererFlushResult(flushResult);
+      ApplyRendererFlushResult(request, flushResult);
 
       m_flushEvent.Set();
     }
@@ -650,7 +645,7 @@ bool CRenderManager::Flush(bool wait, bool saveBuffers)
   {
     m_flushEvent.Reset();
     CServiceBroker::GetAppMessenger()->PostMsg(
-        TMSG_RENDERER_FLUSH, saveBuffers ? 1 : 0);
+        TMSG_RENDERER_FLUSH, static_cast<int>(request.reason));
     if (wait)
     {
       if (!m_flushEvent.Wait(1000ms))
@@ -1270,7 +1265,7 @@ void CRenderManager::SetSubtitleVerticalPosition(int value, bool save)
 std::optional<CRenderManager::PresentationReservation>
 CRenderManager::ReservePresentationLocked(const VideoPictureIdentity& identity)
 {
-  if (!identity.IsValid())
+  if (!m_acceptingPresentations || !identity.IsValid())
     return std::nullopt;
 
   const std::optional<int> freeSlot = FindFreeSlotIndex();
@@ -3048,28 +3043,6 @@ bool CRenderManager::IsPresentationHandleCurrent(
   return true;
 }
 
-bool CRenderManager::IsFlushSlotPreserved(
-    const RendererFlushResult& result,
-    const RenderFrameHandle& handle) const
-{
-  if (!handle.QueueIndexValid(m_QueueSize) ||
-      !handle.HasGeneration())
-  {
-    return false;
-  }
-
-  for (const auto& slot : result.slots)
-  {
-    if (slot.index == handle.index &&
-        slot.generation == handle.generation)
-    {
-      return slot.bufferPreserved;
-    }
-  }
-
-  return result.buffersPreserved;
-}
-
 bool CRenderManager::IsFlushSlotComplete(
     const RendererFlushResult& result,
     const RenderFrameHandle& handle) const
@@ -3093,8 +3066,22 @@ bool CRenderManager::IsFlushSlotComplete(
 }
 
 void CRenderManager::ApplyRendererFlushResult(
+    const RenderFlushRequest& request,
     const RendererFlushResult& result)
 {
+  if (request.reason == RenderFlushReason::SHUTDOWN)
+    m_acceptingPresentations = false;
+
+  while (!m_queued.empty())
+  {
+    const auto frame = GetSlotPresentation(m_queued.front(), RenderSlotState::QUEUED);
+    if (frame.has_value())
+      RetirePresentationFrame(*frame);
+
+    m_queued.pop_front();
+  }
+  m_presentstep = PRESENT_IDLE;
+
   CLog::LogF(LOGDEBUG,
              "FLUSHRECONCILE begin current={} past={} retiring={}",
              GetCurrentPresentation().ToString(),
@@ -3107,15 +3094,6 @@ void CRenderManager::ApplyRendererFlushResult(
     if (!handle.QueueIndexValid(m_QueueSize) ||
         !handle.HasGeneration())
     {
-      return;
-    }
-
-    if (IsFlushSlotPreserved(result, handle))
-    {
-      CLog::LogF(LOGDEBUG,
-                 "FLUSHRECONCILE preserved state={} frame={}",
-                 state,
-                 frame.ToString());
       return;
     }
 
@@ -3153,14 +3131,6 @@ void CRenderManager::ApplyRendererFlushResult(
 
     const PresentationFrame retiringFrame = *slot.presentation;
     const RenderFrameHandle handle = retiringFrame.handle;
-
-    if (IsFlushSlotPreserved(result, handle))
-    {
-      CLog::LogF(LOGDEBUG,
-                 "FLUSHRECONCILE preserved RETIRING frame={}",
-                 retiringFrame.ToString());
-      continue;
-    }
 
     if (!IsFlushSlotComplete(result, handle))
     {
