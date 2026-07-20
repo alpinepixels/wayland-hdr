@@ -55,7 +55,11 @@ public:
   CAEStreamParser();
   ~CAEStreamParser() = default;
 
-  int AddData(uint8_t *data, unsigned int size, uint8_t **buffer = NULL, unsigned int *bufferSize = 0);
+  int AddData(uint8_t* data,
+              unsigned int size,
+              uint8_t** buffer = NULL,
+              unsigned int* bufferSize = 0,
+              uint64_t* packetStartOffset = nullptr);
 
   void SetCoreOnly(bool value) { m_coreOnly = value; }
   unsigned int IsValid() const { return m_hasSync; }
@@ -68,6 +72,7 @@ public:
   enum CAEStreamInfo::DataType GetDataType() const { return m_info.m_type; }
   bool IsLittleEndian() const { return m_info.m_dataIsLE; }
   unsigned int GetBufferSize() const { return m_bufferSize; }
+  uint64_t GetStreamOffset() const { return m_streamOffset; }
   CAEStreamInfo& GetStreamInfo() { return m_info; }
   void Reset();
 
@@ -87,10 +92,11 @@ private:
   unsigned int m_coreSize = 0;         /* core size for dtsHD */
   unsigned int m_dtsBlocks = 0;
   unsigned int m_fsize = 0;
+  uint64_t m_streamOffset = 0;
   int m_substreams = 0;       /* used for TrueHD  */
   AVCRC m_crcTrueHD[1024];  /* TrueHD crc table */
 
-  void GetPacket(uint8_t **buffer, unsigned int *bufferSize);
+  void GetPacket(uint8_t** buffer, unsigned int* bufferSize, uint64_t* packetStartOffset);
   unsigned int DetectType(uint8_t *data, unsigned int size);
   bool TrySyncAC3(uint8_t *data, unsigned int size, bool resyncing, bool wantEAC3dependent);
   unsigned int SyncAC3(uint8_t *data, unsigned int size);
@@ -99,4 +105,3 @@ private:
 
   static unsigned int GetTrueHDChannels(const uint16_t chanmap);
 };
-

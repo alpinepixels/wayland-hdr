@@ -13,8 +13,10 @@
 #include "cores/AudioEngine/Utils/AEBitstreamPacker.h"
 #include "cores/AudioEngine/Utils/AEStreamInfo.h"
 
+#include <deque>
 #include <list>
 #include <memory>
+#include <optional>
 #include <vector>
 
 class CProcessInfo;
@@ -41,8 +43,17 @@ public:
   }
 
 private:
+  struct PacketSpan
+  {
+    uint64_t endOffset{0};
+    AudioPacketIdentity identity{};
+  };
+
   int GetData(uint8_t** dst);
   unsigned int PackTrueHD();
+  void RecordPacketSpan(const DemuxPacket& packet);
+  AudioPacketIdentity GetPacketIdentity(uint64_t packetStartOffset);
+  void PrunePacketSpans();
   CAEStreamParser m_parser;
   uint8_t* m_buffer = nullptr;
   unsigned int m_bufferSize = 0;
@@ -53,8 +64,9 @@ private:
   unsigned int m_backlogSize = 0;
   double m_currentPts = DVD_NOPTS_VALUE;
   double m_nextPts = DVD_NOPTS_VALUE;
-  AudioPacketIdentity m_currentPacketIdentity{};
-  AudioPacketIdentity m_nextPacketIdentity{};
+  std::deque<PacketSpan> m_packetSpans;
+  uint64_t m_submittedBytes{0};
+  AudioPacketIdentity m_outputPacketIdentity{};
   std::string m_codecName;
 
   // TrueHD specifics
@@ -62,5 +74,6 @@ private:
   std::vector<uint8_t> m_trueHDBuffer;
   unsigned int m_trueHDoffset = 0;
   unsigned int m_trueHDframes = 0;
+  std::optional<AudioPacketIdentity> m_trueHDPacketIdentity;
   bool m_deviceIsRAW{false};
 };

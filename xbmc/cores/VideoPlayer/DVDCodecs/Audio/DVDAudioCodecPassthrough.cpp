@@ -47,6 +47,7 @@ CDVDAudioCodecPassthrough::~CDVDAudioCodecPassthrough(void)
 
 bool CDVDAudioCodecPassthrough::Open(CDVDStreamInfo &hints, CDVDCodecOptions &options)
 {
+  m_parser.Reset();
   m_parser.SetCoreOnly(false);
   switch (m_format.m_streamInfo.m_type)
   {
@@ -85,8 +86,12 @@ bool CDVDAudioCodecPassthrough::Open(CDVDStreamInfo &hints, CDVDCodecOptions &op
   m_backlogSize = 0;
   m_currentPts = DVD_NOPTS_VALUE;
   m_nextPts = DVD_NOPTS_VALUE;
-  m_currentPacketIdentity = {};
-  m_nextPacketIdentity = {};
+  m_packetSpans.clear();
+  m_submittedBytes = 0;
+  m_outputPacketIdentity = {};
+  m_trueHDPacketIdentity.reset();
+  m_trueHDoffset = 0;
+  m_trueHDframes = 0;
   return true;
 }
 
@@ -103,14 +108,32 @@ void CDVDAudioCodecPassthrough::Dispose()
   m_backlogBufferSize = 0;
 
   m_bufferSize = 0;
+  m_packetSpans.clear();
+  m_submittedBytes = 0;
+  m_outputPacketIdentity = {};
+  m_trueHDPacketIdentity.reset();
+  m_trueHDoffset = 0;
+  m_trueHDframes = 0;
+  m_dataSize = 0;
+  m_backlogSize = 0;
+  m_currentPts = DVD_NOPTS_VALUE;
+  m_nextPts = DVD_NOPTS_VALUE;
+  m_parser.Reset();
 }
 
 bool CDVDAudioCodecPassthrough::AddData(const DemuxPacket &packet)
 {
+  RecordPacketSpan(packet);
+
   if (m_backlogSize)
   {
     m_dataSize = m_bufferSize;
-    unsigned int consumed = m_parser.AddData(m_backlogBuffer, m_backlogSize, &m_buffer, &m_dataSize);
+    uint64_t packetStartOffset{0};
+    unsigned int consumed = m_parser.AddData(m_backlogBuffer, m_backlogSize, &m_buffer,
+                                             &m_dataSize, &packetStartOffset);
+    if (m_dataSize)
+      m_outputPacketIdentity = GetPacketIdentity(packetStartOffset);
+    PrunePacketSpans();
     m_bufferSize = std::max(m_bufferSize, m_dataSize);
     if (consumed != m_backlogSize)
     {
@@ -129,30 +152,30 @@ bool CDVDAudioCodecPassthrough::AddData(const DemuxPacket &packet)
       if (m_nextPts != DVD_NOPTS_VALUE)
       {
         m_currentPts = m_nextPts;
-        m_currentPacketIdentity = m_nextPacketIdentity;
         m_nextPts = packet.pts;
-        m_nextPacketIdentity = {packet.m_packetSequence, packet.m_timelineGeneration};
       }
       else if (packet.pts != DVD_NOPTS_VALUE)
       {
         m_currentPts = packet.pts;
-        m_currentPacketIdentity = {packet.m_packetSequence, packet.m_timelineGeneration};
       }
     }
     else
     {
       m_nextPts = packet.pts;
-      m_nextPacketIdentity = {packet.m_packetSequence, packet.m_timelineGeneration};
     }
   }
 
-  if (pData && !m_backlogSize)
+  if (pData && !m_backlogSize && !m_dataSize)
   {
     if (iSize <= 0)
       return true;
 
     m_dataSize = m_bufferSize;
-    int used = m_parser.AddData(pData, iSize, &m_buffer, &m_dataSize);
+    uint64_t packetStartOffset{0};
+    int used = m_parser.AddData(pData, iSize, &m_buffer, &m_dataSize, &packetStartOffset);
+    if (m_dataSize)
+      m_outputPacketIdentity = GetPacketIdentity(packetStartOffset);
+    PrunePacketSpans();
     m_bufferSize = std::max(m_bufferSize, m_dataSize);
 
     if (used != iSize)
@@ -193,6 +216,9 @@ bool CDVDAudioCodecPassthrough::AddData(const DemuxPacket &packet)
 
   if (m_format.m_streamInfo.m_type == CAEStreamInfo::STREAM_TYPE_TRUEHD)
   {
+    if (!m_trueHDPacketIdentity.has_value())
+      m_trueHDPacketIdentity = m_outputPacketIdentity;
+
     if (m_trueHDBuffer.empty())
     {
       m_trueHDBuffer.resize(TRUEHD_BUF_SIZE);
@@ -215,6 +241,14 @@ bool CDVDAudioCodecPassthrough::AddData(const DemuxPacket &packet)
       else
         m_dataSize = 0;
     }
+
+    if (m_dataSize)
+      m_outputPacketIdentity = *m_trueHDPacketIdentity;
+    else
+      m_outputPacketIdentity = {};
+
+    if (m_dataSize)
+      m_trueHDPacketIdentity.reset();
   }
 
   return true;
@@ -258,9 +292,9 @@ void CDVDAudioCodecPassthrough::GetData(DVDAudioFrame &frame)
   frame.bits_per_sample = 8;
   frame.duration = DVD_MSEC_TO_TIME(frame.format.m_streamInfo.GetDuration());
   frame.pts = m_currentPts;
-  frame.packetIdentity = m_currentPacketIdentity;
+  frame.packetIdentity = m_outputPacketIdentity;
   m_currentPts = DVD_NOPTS_VALUE;
-  m_currentPacketIdentity = {};
+  m_outputPacketIdentity = {};
 }
 
 int CDVDAudioCodecPassthrough::GetData(uint8_t** dst)
@@ -281,14 +315,44 @@ int CDVDAudioCodecPassthrough::GetData(uint8_t** dst)
 void CDVDAudioCodecPassthrough::Reset()
 {
   m_trueHDoffset = 0;
+  m_trueHDframes = 0;
   m_dataSize = 0;
   m_bufferSize = 0;
   m_backlogSize = 0;
   m_currentPts = DVD_NOPTS_VALUE;
   m_nextPts = DVD_NOPTS_VALUE;
-  m_currentPacketIdentity = {};
-  m_nextPacketIdentity = {};
+  m_packetSpans.clear();
+  m_submittedBytes = 0;
+  m_outputPacketIdentity = {};
+  m_trueHDPacketIdentity.reset();
   m_parser.Reset();
+}
+
+void CDVDAudioCodecPassthrough::RecordPacketSpan(const DemuxPacket& packet)
+{
+  if (!packet.pData || packet.iSize <= 0)
+    return;
+
+  m_submittedBytes += static_cast<uint64_t>(packet.iSize);
+  m_packetSpans.push_back(
+      {m_submittedBytes, {packet.m_packetSequence, packet.m_timelineGeneration}});
+}
+
+AudioPacketIdentity CDVDAudioCodecPassthrough::GetPacketIdentity(uint64_t packetStartOffset)
+{
+  while (!m_packetSpans.empty() && m_packetSpans.front().endOffset <= packetStartOffset)
+    m_packetSpans.pop_front();
+
+  if (m_packetSpans.empty())
+    return {};
+
+  return m_packetSpans.front().identity;
+}
+
+void CDVDAudioCodecPassthrough::PrunePacketSpans()
+{
+  while (!m_packetSpans.empty() && m_packetSpans.front().endOffset <= m_parser.GetStreamOffset())
+    m_packetSpans.pop_front();
 }
 
 int CDVDAudioCodecPassthrough::GetBufferSize()

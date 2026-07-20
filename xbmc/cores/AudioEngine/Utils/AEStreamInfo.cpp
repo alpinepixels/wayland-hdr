@@ -100,13 +100,18 @@ void CAEStreamParser::Reset()
   m_bufferSize = 0;
   m_needBytes = 0;
   m_hasSync = false;
+  m_streamOffset = 0;
 }
 
 int CAEStreamParser::AddData(uint8_t* data,
                              unsigned int size,
                              uint8_t** buffer,
-                             unsigned int* bufferSize)
+                             unsigned int* bufferSize,
+                             uint64_t* packetStartOffset)
 {
+  if (packetStartOffset)
+    *packetStartOffset = 0;
+
   if (size == 0)
   {
     if (bufferSize)
@@ -131,7 +136,7 @@ int CAEStreamParser::AddData(uint8_t* data,
       return copy;
     }
 
-    GetPacket(buffer, bufferSize);
+    GetPacket(buffer, bufferSize, packetStartOffset);
     return copy;
   }
   else
@@ -177,6 +182,7 @@ int CAEStreamParser::AddData(uint8_t* data,
           m_bufferSize -= offset;
           room += offset;
           memmove(m_buffer, m_buffer + offset, m_bufferSize);
+          m_streamOffset += offset;
         }
       }
     }
@@ -188,6 +194,7 @@ int CAEStreamParser::AddData(uint8_t* data,
     {
       m_bufferSize -= offset;
       memmove(m_buffer, m_buffer + offset, m_bufferSize);
+      m_streamOffset += offset;
     }
 
     // bytes to skip until the next packet
@@ -200,7 +207,7 @@ int CAEStreamParser::AddData(uint8_t* data,
     }
 
     if (!m_needBytes)
-      GetPacket(buffer, bufferSize);
+      GetPacket(buffer, bufferSize, packetStartOffset);
     else if (bufferSize)
       *bufferSize = 0;
 
@@ -208,8 +215,13 @@ int CAEStreamParser::AddData(uint8_t* data,
   }
 }
 
-void CAEStreamParser::GetPacket(uint8_t** buffer, unsigned int* bufferSize)
+void CAEStreamParser::GetPacket(uint8_t** buffer,
+                                unsigned int* bufferSize,
+                                uint64_t* packetStartOffset)
 {
+  if (packetStartOffset)
+    *packetStartOffset = m_streamOffset;
+
   // if the caller wants the packet
   if (buffer)
   {
@@ -234,6 +246,7 @@ void CAEStreamParser::GetPacket(uint8_t** buffer, unsigned int* bufferSize)
   // remove the parsed data from the buffer
   m_bufferSize -= m_fsize;
   memmove(m_buffer, m_buffer + m_fsize, m_bufferSize);
+  m_streamOffset += m_fsize;
   m_fsize = 0;
   m_coreSize = 0;
 }
