@@ -108,16 +108,12 @@ bool CRendererVAAPIGL::Configure(const VideoPicture& picture, float fps, unsigne
   return CLinuxRendererGL::Configure(picture, fps, orientation);
 }
 
-RendererFlushResult CRendererVAAPIGL::FlushWithDisposition(bool saveBuffers)
+RendererFlushResult CRendererVAAPIGL::FlushWithDisposition(bool /*saveBuffers*/)
 {
-  for (auto &vaapiTexture : m_vaapiTextures)
-  {
-    if (m_isVAAPIBuffer)
-    {
-      vaapiTexture->Unmap();
-    }
-  }
-  return CLinuxRendererGL::FlushWithDisposition(saveBuffers);
+  // A VAAPI import is tied to the submitted picture and slot generation, so it
+  // cannot be carried into a new logical lifetime. The base flush calls
+  // glFinish() before dispatching ReleaseBuffer/DeleteTexture virtually.
+  return CLinuxRendererGL::FlushWithDisposition(false);
 }
 
 bool CRendererVAAPIGL::ConfigChanged(const VideoPicture& picture)
