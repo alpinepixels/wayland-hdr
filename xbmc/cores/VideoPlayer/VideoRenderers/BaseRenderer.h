@@ -8,6 +8,8 @@
 
 #pragma once
 
+#include "cores/VideoPlayer/VideoColorRenderRequest.h"
+
 #include "DebugInfo.h"
 #include "RenderCapture.h"
 #include "RenderInfo.h"
@@ -130,6 +132,15 @@ public:
   {
     AddVideoPicture(picture, handle);
     return {RendererSubmissionStatus::ACCEPTED};
+  }
+  virtual RendererSubmissionResult SubmitVideoPicture(
+      const VideoPicture& picture,
+      const RenderFrameHandle& handle,
+      const KODI::VIDEO::VideoColorRenderRequest& /*colorRequest*/)
+  {
+    // Compatibility renderers retain their existing behavior until they are
+    // migrated to execute the immutable request.
+    return SubmitVideoPicture(picture, handle);
   }
   virtual RendererSubmissionCapacity GetSubmissionCapacity() const
   {

@@ -50,6 +50,14 @@ public:
     ++submissionCalls;
     return {m_status};
   }
+  RendererSubmissionResult SubmitVideoPicture(
+      const VideoPicture& picture,
+      const RenderFrameHandle& handle,
+      const KODI::VIDEO::VideoColorRenderRequest& colorRequest) override
+  {
+    submittedColorRequest = colorRequest;
+    return SubmitVideoPicture(picture, handle);
+  }
   RendererSubmissionCapacity GetSubmissionCapacity() const override { return m_capacity; }
   RendererFlushResult FlushWithDisposition(const RenderFlushRequest&) override
   {
@@ -72,6 +80,7 @@ public:
   int configChangedCalls{0};
   int flushCalls{0};
   int submissionCalls{0};
+  std::optional<KODI::VIDEO::VideoColorRenderRequest> submittedColorRequest;
 
 private:
   const RendererSubmissionStatus m_status;
@@ -430,6 +439,12 @@ public:
                                                                  const RenderFrameHandle& handle)
   {
     return Presentation(manager, handle, CRenderManager::RenderSlotState::QUEUED);
+  }
+
+  static std::optional<CRenderManager::PresentationFrame> Submitting(
+      const CRenderManager& manager, const RenderFrameHandle& handle)
+  {
+    return Presentation(manager, handle, CRenderManager::RenderSlotState::SUBMITTING);
   }
 
   static std::optional<CRenderManager::PresentationFrame> Retiring(const CRenderManager& manager,
@@ -806,11 +821,16 @@ TEST(TestRenderManagerColorState, SuccessfulSubmissionBindsExactOwnedSourceState
   const auto expected = picture.sourceColorState;
   const auto reservation = manager.ReservePresentation(picture.identity);
   ASSERT_TRUE(reservation.has_value());
+  const auto placeholder =
+      CTestRenderManagerFlushAccess::Submitting(manager, reservation->handle);
+  ASSERT_TRUE(placeholder.has_value());
+  EXPECT_EQ(placeholder->colorPolicy.rendererGeneration, 0U);
 
   volatile std::atomic_bool stop{false};
+  const auto policy = manager.ResolveColorPolicy(picture);
   const auto outcome =
       manager.AddVideoPicture(picture, stop, EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE,
-                              CRenderManager::PresentationRequestType::NORMAL, *reservation);
+                              CRenderManager::PresentationRequestType::NORMAL, *reservation, policy);
   ASSERT_EQ(outcome.result, CRenderManager::PictureSubmissionResult::ACCEPTED);
 
   const auto queued = CTestRenderManagerFlushAccess::Queued(manager, reservation->handle);
@@ -820,9 +840,21 @@ TEST(TestRenderManagerColorState, SuccessfulSubmissionBindsExactOwnedSourceState
   EXPECT_TRUE(KODI::VIDEO::HasSameSemanticSourceState(queued->sourceColorState, expected));
   EXPECT_EQ(queued->sourceColorState.dynamicMetadata.hdr10Plus.payload,
             (std::vector<uint8_t>{1, 2, 3, 4}));
+  EXPECT_EQ(queued->colorPolicy.rendererGeneration, policy.rendererGeneration);
+  EXPECT_EQ(queued->colorPolicy.displayGeneration, policy.displayGeneration);
+  EXPECT_EQ(queued->colorPolicy.settingsGeneration, policy.settingsGeneration);
+  ASSERT_TRUE(renderer.submittedColorRequest.has_value());
+  EXPECT_EQ(renderer.submittedColorRequest->identity.sequence, picture.identity.sequence);
+  EXPECT_EQ(renderer.submittedColorRequest->handle, reservation->handle);
+  EXPECT_EQ(renderer.submittedColorRequest->rendererGeneration, policy.rendererGeneration);
+  EXPECT_EQ(renderer.submittedColorRequest->visibleCrop.left, 0U);
+  EXPECT_EQ(renderer.submittedColorRequest->source.dynamicMetadata.hdr10Plus.payload,
+            (std::vector<uint8_t>{1, 2, 3, 4}));
 
   picture.sourceColorState.Reset();
   EXPECT_TRUE(KODI::VIDEO::HasSameSemanticSourceState(queued->sourceColorState, expected));
+  EXPECT_EQ(renderer.submittedColorRequest->source.dynamicMetadata.hdr10Plus.payload,
+            (std::vector<uint8_t>{1, 2, 3, 4}));
   CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
 }
 

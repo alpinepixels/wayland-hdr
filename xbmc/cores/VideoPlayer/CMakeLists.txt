@@ -48,6 +48,7 @@ set(HEADERS AudioSinkAE.h
             IVideoPlayer.h
             PTSTracker.h
             VideoColorReconfiguration.h
+            VideoColorRenderRequest.h
             VideoColorPolicy.h
             VideoColorState.h
             VideoPlayer.h

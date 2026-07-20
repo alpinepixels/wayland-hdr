@@ -11,6 +11,7 @@
 #include "DVDClock.h"
 #include "DebugRenderer.h"
 #include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h"
+#include "cores/VideoPlayer/VideoColorRenderRequest.h"
 #include "cores/VideoPlayer/VideoRenderers/BaseRenderer.h"
 #include "cores/VideoPlayer/VideoRenderers/OverlayRenderer.h"
 #include "cores/VideoPlayer/VideoRenderers/PresentationScheduler.h"
@@ -207,6 +208,13 @@ public:
                                            EINTERLACEMETHOD deintMethod,
                                            PresentationRequestType request,
                                            const PresentationReservation& reservation);
+  PictureSubmissionOutcome AddVideoPicture(const VideoPicture& picture,
+                                           volatile std::atomic_bool& bStop,
+                                           EINTERLACEMETHOD deintMethod,
+                                           PresentationRequestType request,
+                                           const PresentationReservation& reservation,
+                                           const KODI::VIDEO::VideoColorPolicyResult& colorPolicy);
+  KODI::VIDEO::VideoColorPolicyResult ResolveColorPolicy(const VideoPicture& picture) const;
   void AddOverlay(std::shared_ptr<CDVDOverlay> o,
                   double pts,
                   const PresentationReservation& reservation);
@@ -430,6 +438,7 @@ protected:
     uint64_t sourcePacketSequence{0};
     RenderFrameHandle handle;
     KODI::VIDEO::VideoSourceColorState sourceColorState;
+    KODI::VIDEO::VideoColorPolicyResult colorPolicy;
     double pts{DVD_NOPTS_VALUE};
     EFIELDSYNC presentField{FS_NONE};
     EPRESENTMETHOD presentMethod{PRESENT_METHOD_SINGLE};
@@ -443,13 +452,15 @@ protected:
         double pts,
         EFIELDSYNC presentField,
         EPRESENTMETHOD presentMethod,
-        PresentationRequestType request = PresentationRequestType::NORMAL)
+        PresentationRequestType request = PresentationRequestType::NORMAL,
+        const KODI::VIDEO::VideoColorPolicyResult& colorPolicy = {})
     {
       PresentationFrame frame;
       frame.identity = identity;
       frame.sourcePacketSequence = sourcePacketSequence;
       frame.handle = handle;
       frame.sourceColorState = sourceColorState;
+      frame.colorPolicy = colorPolicy;
       frame.pts = pts;
       frame.presentField = presentField;
       frame.presentMethod = presentMethod;
@@ -466,6 +477,24 @@ protected:
 
     std::string ToString() const;
   };
+
+  KODI::VIDEO::RendererColorCapabilities m_rendererColorCapabilities{
+      1,
+      KODI::VIDEO::SourceImportCapability::UNSUPPORTED,
+      KODI::VIDEO::DolbyVisionProcessingCapability::NONE,
+      KODI::VIDEO::HlgProcessingCapability::NONE,
+      KODI::VIDEO::Hdr10PlusCapability::NONE,
+      false,
+      false};
+  KODI::VIDEO::DisplayColorCapabilities m_displayColorCapabilities{
+      1, false, false, KODI::VIDEO::HlgOutputCapability::NONE, false, false, std::nullopt};
+  KODI::VIDEO::VideoColorPolicySettings m_colorPolicySettings{
+      1,
+      KODI::VIDEO::RendererPreference::AUTO,
+      KODI::VIDEO::HdrOutputPreference::AUTO,
+      KODI::VIDEO::DolbyVisionReshapePreference::AUTO,
+      KODI::VIDEO::VideoToneMapMethod::OFF,
+      1.0F};
 
   struct PresentationSnapshot
   {

@@ -77,6 +77,13 @@ public:
   RendererSubmissionResult SubmitVideoPicture(
       const VideoPicture& picture,
       const RenderFrameHandle& handle) override;
+  RendererSubmissionResult SubmitVideoPicture(
+      const VideoPicture& picture,
+      const RenderFrameHandle& handle,
+      const KODI::VIDEO::VideoColorRenderRequest& colorRequest) override;
+  bool IsColorRenderRequestCurrent(
+      const RenderFrameHandle& handle,
+      const VideoPictureIdentity& identity) const;
   void UnInit() override;
   RendererFlushResult FlushWithDisposition(bool saveBuffers) override;
   void SetBufferSize(int numBuffers) override { m_NumYUVBuffers = numBuffers; }
@@ -243,6 +250,7 @@ protected:
     float doviMaxPqY{0.0f};
     std::vector<uint8_t> doviRpuData;
     std::vector<uint8_t> doviMetadataBlob;
+    std::optional<KODI::VIDEO::VideoColorRenderRequest> colorRequest;
     pl_dovi_metadata plDoviMetadata{};
   };
 

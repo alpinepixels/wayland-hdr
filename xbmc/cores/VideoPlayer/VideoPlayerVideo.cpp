@@ -1297,6 +1297,9 @@ CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture(VideoPicture* p
                 ? CRenderManager::PresentationRequestType::FRAME_ADVANCE
                 : CRenderManager::PresentationRequestType::NORMAL;
 
+  const KODI::VIDEO::VideoColorPolicyResult colorPolicy =
+      m_renderManager.ResolveColorPolicy(*pPicture);
+
   m_renderManager.HandleGUIRenderStarvation();
   const CRenderManager::BufferWaitOutcome waitOutcome = m_renderManager.WaitForBuffer(
       m_bAbortOutput,
@@ -1335,7 +1338,7 @@ CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture(VideoPicture* p
 
   const CRenderManager::PictureSubmissionOutcome submission =
       m_renderManager.AddVideoPicture(*pPicture, m_bAbortOutput, deintMethod,
-                                      presentationRequest, waitOutcome.reservation);
+                                      presentationRequest, waitOutcome.reservation, colorPolicy);
   if (!submission.Accepted())
   {
     m_droppingStats.AddOutputDropGain(pPicture->pts, 1);

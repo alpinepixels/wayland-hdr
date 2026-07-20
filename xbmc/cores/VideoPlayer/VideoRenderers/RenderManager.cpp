@@ -1510,6 +1510,19 @@ CRenderManager::ReservePresentation(const VideoPictureIdentity& identity)
   return ReservePresentationLocked(identity);
 }
 
+KODI::VIDEO::VideoColorPolicyResult CRenderManager::ResolveColorPolicy(
+    const VideoPicture& picture) const
+{
+  std::unique_lock lock(m_presentlock);
+  const auto scanMode = (picture.iFlags & DVP_FLAG_INTERLACED)
+                            ? KODI::VIDEO::SourceScanMode::INTERLACED
+                            : KODI::VIDEO::SourceScanMode::PROGRESSIVE;
+  return KODI::VIDEO::ResolveVideoColorPolicy({picture.sourceColorState, scanMode},
+                                               m_rendererColorCapabilities,
+                                               m_displayColorCapabilities,
+                                               m_colorPolicySettings);
+}
+
 bool CRenderManager::CancelPresentation(const PresentationReservation& reservation)
 {
   std::unique_lock lock(m_presentlock);
@@ -1547,6 +1560,18 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
     EINTERLACEMETHOD deintMethod,
     PresentationRequestType request,
     const PresentationReservation& reservation)
+{
+  return AddVideoPicture(picture, bStop, deintMethod, request, reservation,
+                         ResolveColorPolicy(picture));
+}
+
+CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
+    const VideoPicture& picture,
+    volatile std::atomic_bool& bStop,
+    EINTERLACEMETHOD deintMethod,
+    PresentationRequestType request,
+    const PresentationReservation& reservation,
+    const KODI::VIDEO::VideoColorPolicyResult& colorPolicy)
 {
   std::unique_lock lock(m_presentlock);
 
@@ -1627,9 +1652,18 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
     return {PictureSubmissionResult::INVALID_SOURCE_COLOR_STATE, GetResourceSnapshotLocked()};
   }
 
+  if (colorPolicy.rendererGeneration != m_rendererColorCapabilities.generation ||
+      colorPolicy.displayGeneration != m_displayColorCapabilities.generation ||
+      colorPolicy.settingsGeneration != m_colorPolicySettings.generation)
+  {
+    CLog::LogF(LOGERROR, "FRAMEOWNER refusing stale color policy handle={}", handle.ToString());
+    CancelSubmission(*reservedFrame);
+    return {PictureSubmissionResult::STALE_RESERVATION, GetResourceSnapshotLocked()};
+  }
+
   const PresentationFrame submittingFrame = PresentationFrame::Create(
       picture.identity, picture.sourcePacketSequence, handle, picture.sourceColorState, picture.pts,
-      FS_NONE, PRESENT_METHOD_SINGLE);
+      FS_NONE, PRESENT_METHOD_SINGLE, PresentationRequestType::NORMAL, colorPolicy);
   m_slots[index].presentation = submittingFrame;
 
   {
@@ -1643,7 +1677,25 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
     m_backendHandles[index] = handle;
 
     const RendererSubmissionResult submission =
-        m_pRenderer->SubmitVideoPicture(picture, handle);
+        m_pRenderer->SubmitVideoPicture(
+            picture, handle,
+            KODI::VIDEO::VideoColorRenderRequest{
+                submittingFrame.identity,
+                submittingFrame.handle,
+                submittingFrame.sourceColorState,
+                submittingFrame.colorPolicy.processing,
+                submittingFrame.colorPolicy.desiredOutput,
+                submittingFrame.colorPolicy.disposition,
+                submittingFrame.colorPolicy.reason,
+                submittingFrame.colorPolicy.rendererGeneration,
+                submittingFrame.colorPolicy.displayGeneration,
+                submittingFrame.colorPolicy.settingsGeneration,
+                (picture.iFlags & DVP_FLAG_INTERLACED) ? KODI::VIDEO::SourceScanMode::INTERLACED
+                                                       : KODI::VIDEO::SourceScanMode::PROGRESSIVE,
+                {submittingFrame.sourceColorState.layout.cropLeft,
+                 submittingFrame.sourceColorState.layout.cropTop,
+                 submittingFrame.sourceColorState.layout.cropRight,
+                 submittingFrame.sourceColorState.layout.cropBottom}});
 
     if (submission.status != RendererSubmissionStatus::ACCEPTED)
     {
@@ -1726,7 +1778,8 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
 
   const PresentationFrame queuedFrame = PresentationFrame::Create(
       submittingFrame.identity, submittingFrame.sourcePacketSequence, submittingFrame.handle,
-      submittingFrame.sourceColorState, submittingFrame.pts, displayField, presentmethod, request);
+      submittingFrame.sourceColorState, submittingFrame.pts, displayField, presentmethod, request,
+      submittingFrame.colorPolicy);
 
   if (TransitionSlot(queuedFrame,
                       RenderSlotState::SUBMITTING,

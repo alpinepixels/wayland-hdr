@@ -383,6 +383,43 @@ RendererSubmissionResult CLinuxRendererGL::SubmitVideoPicture(
   return {RendererSubmissionStatus::ACCEPTED};
 }
 
+RendererSubmissionResult CLinuxRendererGL::SubmitVideoPicture(
+    const VideoPicture& picture,
+    const RenderFrameHandle& handle,
+    const KODI::VIDEO::VideoColorRenderRequest& colorRequest)
+{
+  if (!colorRequest.IsGenerationQualified() || colorRequest.handle != handle ||
+      colorRequest.identity.epoch != picture.identity.epoch ||
+      colorRequest.identity.sequence != picture.identity.sequence ||
+      colorRequest.identity.timelineGeneration != picture.identity.timelineGeneration)
+    return {RendererSubmissionStatus::STALE_HANDLE};
+
+  const RendererSubmissionResult result = SubmitVideoPicture(picture, handle);
+  if (result.status == RendererSubmissionStatus::ACCEPTED)
+    m_buffers[handle.index].colorRequest = colorRequest;
+  return result;
+}
+
+bool CLinuxRendererGL::IsColorRenderRequestCurrent(
+    const RenderFrameHandle& handle,
+    const VideoPictureIdentity& identity) const
+{
+  if (!handle.QueueIndexValid(m_NumYUVBuffers) || !handle.HasGeneration())
+    return false;
+
+  const CPictureBuffer& buffer = m_buffers[handle.index];
+  if (buffer.generation != handle.generation || buffer.identity.epoch != identity.epoch ||
+      buffer.identity.sequence != identity.sequence ||
+      buffer.identity.timelineGeneration != identity.timelineGeneration ||
+      !buffer.colorRequest.has_value())
+    return false;
+
+  const auto& request = *buffer.colorRequest;
+  return request.IsGenerationQualified() && request.handle == handle &&
+         request.identity.epoch == identity.epoch && request.identity.sequence == identity.sequence &&
+         request.identity.timelineGeneration == identity.timelineGeneration;
+}
+
 void CLinuxRendererGL::AddVideoPicture(const VideoPicture& picture,
                                        int index,
                                        uint64_t generation)
@@ -430,6 +467,7 @@ void CLinuxRendererGL::ReleaseBuffer(int idx)
   buf.generation = 0;
   buf.identity.Reset();
   buf.sourcePacketSequence = 0;
+  buf.colorRequest.reset();
 }
 
 bool CLinuxRendererGL::ReleaseBuffer(
