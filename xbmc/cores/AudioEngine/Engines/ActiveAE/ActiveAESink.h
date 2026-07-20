@@ -31,8 +31,9 @@ class CEngineStats;
 struct SinkConfig
 {
   AEAudioFormat format;
-  CEngineStats *stats;
-  const std::string *device;
+  CEngineStats* stats{nullptr};
+  std::string device;
+  uint64_t requestId{0};
 };
 
 struct SinkReply
@@ -148,6 +149,7 @@ protected:
 
   std::string m_deviceFriendlyName;
   std::string m_device;
+  mutable CCriticalSection m_sinkInfoLock;
   std::vector<AE::AESinkInfo> m_sinkInfoList;
   std::unique_ptr<IAESink> m_sink;
   AEAudioFormat m_sinkFormat, m_requestedFormat;

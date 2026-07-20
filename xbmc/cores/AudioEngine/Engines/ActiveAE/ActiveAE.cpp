@@ -42,6 +42,54 @@ constexpr float BUFFER_LEVEL_INCREMENT = 0.0001f; // increment step for ramp-up
 constexpr double MAX_BUFFER_TIME = 0.1; // max time of a buffer in seconds;
 } // unnamed namespace
 
+bool ActiveAE::IsPassthroughStreamEnabled(const AudioSettings& settings,
+                                          CAEStreamInfo::DataType streamType)
+{
+  switch (streamType)
+  {
+    case CAEStreamInfo::STREAM_TYPE_AC3:
+      return settings.ac3passthrough;
+    case CAEStreamInfo::STREAM_TYPE_DTS_512:
+    case CAEStreamInfo::STREAM_TYPE_DTS_1024:
+    case CAEStreamInfo::STREAM_TYPE_DTS_2048:
+    case CAEStreamInfo::STREAM_TYPE_DTSHD_CORE:
+      return settings.dtspassthrough;
+    case CAEStreamInfo::STREAM_TYPE_EAC3:
+      return settings.eac3passthrough;
+    case CAEStreamInfo::STREAM_TYPE_TRUEHD:
+      return settings.truehdpassthrough;
+    case CAEStreamInfo::STREAM_TYPE_DTSHD:
+    case CAEStreamInfo::STREAM_TYPE_DTSHD_MA:
+      return settings.dtshdpassthrough;
+    default:
+      return false;
+  }
+}
+
+ActiveAE::SinkOutputContract ActiveAE::MakeSinkOutputContract(const AEAudioFormat& format,
+                                                              const std::string& device)
+{
+  const AESinkDevice parsed = CAESinkFactory::ParseDevice(device);
+  return {parsed.driver, parsed.name, format.m_dataFormat,
+          format.m_dataFormat == AE_FMT_RAW ? format.m_streamInfo.m_type
+                                            : CAEStreamInfo::STREAM_TYPE_NULL};
+}
+
+void ActiveAE::NormalizeStreamOutputContract(AEAudioFormat& format)
+{
+  if (format.m_dataFormat != AE_FMT_RAW)
+    format.m_streamInfo = {};
+}
+
+ActiveAE::ProvisionalStreamResolution ActiveAE::ResolveProvisionalStream(
+    bool activationSucceeded, bool rollbackSucceeded)
+{
+  if (activationSucceeded)
+    return ProvisionalStreamResolution::COMMITTED;
+  return rollbackSucceeded ? ProvisionalStreamResolution::ROLLED_BACK
+                           : ProvisionalStreamResolution::ROLLBACK_FAILED;
+}
+
 void CEngineStats::Reset(unsigned int sampleRate, bool pcm)
 {
   std::unique_lock lock(m_lock);
@@ -49,7 +97,23 @@ void CEngineStats::Reset(unsigned int sampleRate, bool pcm)
   m_sinkSampleRate = sampleRate;
   m_bufferedSamples = 0;
   m_suspended = false;
+  m_sinkAvailable = true;
   m_pcmOutput = pcm;
+}
+
+void CEngineStats::InvalidateSink()
+{
+  std::unique_lock lock(m_lock);
+  m_sinkDelay.SetDelay(0.0);
+  m_sinkSampleRate = 0;
+  m_bufferedSamples = 0;
+  m_sinkCacheTotal = 0;
+  m_sinkLatency = 0;
+  m_sinkAvailable = false;
+  m_pcmOutput = true;
+  m_sinkNeedIecPack = false;
+  m_sinkFormat = {};
+  m_sinkFormat.m_dataFormat = AE_FMT_INVALID;
 }
 
 void CEngineStats::UpdateSinkDelay(const AEDelayStatus& status, int samples)
@@ -79,6 +143,8 @@ void CEngineStats::GetDelay(AEDelayStatus& status)
 {
   std::unique_lock lock(m_lock);
   status = m_sinkDelay;
+  if (!m_sinkAvailable)
+    return;
   if (m_pcmOutput)
     status.delay += (double)m_bufferedSamples / m_sinkSampleRate;
   else
@@ -133,6 +199,8 @@ void CEngineStats::UpdateStream(CActiveAEStream *stream)
       std::deque<CSampleBuffer*>::iterator itBuf;
       for(itBuf=stream->m_processingSamples.begin(); itBuf!=stream->m_processingSamples.end(); ++itBuf)
       {
+        if (!m_sinkAvailable)
+          break;
         if (m_pcmOutput)
           delay += (float)(*itBuf)->pkt->nb_samples / (*itBuf)->pkt->config.sample_rate;
         else
@@ -151,6 +219,8 @@ void CEngineStats::GetDelay(AEDelayStatus& status, CActiveAEStream *stream)
   std::unique_lock lock(m_lock);
   status = m_sinkDelay;
   status.delay += static_cast<double>(m_sinkLatency);
+  if (!m_sinkAvailable)
+    return;
   if (m_pcmOutput)
     status.delay += (double)m_bufferedSamples / m_sinkSampleRate;
   else
@@ -175,6 +245,11 @@ void CEngineStats::GetSyncInfo(CAESyncInfo& info, CActiveAEStream *stream)
   std::unique_lock lock(m_lock);
   AEDelayStatus status;
   status = m_sinkDelay;
+  if (!m_sinkAvailable)
+  {
+    info.delay = status.GetDelay();
+    return;
+  }
   if (m_pcmOutput)
     status.delay += (double)m_bufferedSamples / m_sinkSampleRate;
   else
@@ -231,6 +306,8 @@ float CEngineStats::GetMaxDelay() const
 float CEngineStats::GetWaterLevel()
 {
   std::unique_lock lock(m_lock);
+  if (!m_sinkAvailable)
+    return 0.0f;
   if (m_pcmOutput)
     return static_cast<float>(m_bufferedSamples) / m_sinkSampleRate;
   else
@@ -678,6 +755,13 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
               m_extTimeout = 500ms;
             }
           }
+          else
+          {
+            // Enumeration may change the selected raw endpoint's advertised
+            // stream types without removing the active PCM endpoint.
+            LoadSettings();
+            ValidateOutputDevices(false);
+          }
           return;
         case CActiveAEControlProtocol::PAUSESTREAM:
           CActiveAEStream *stream;
@@ -776,9 +860,33 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
           stream = CreateStream(streamMsg);
           if(stream)
           {
-            msg->Reply(CActiveAEDataProtocol::ACC, &stream, sizeof(CActiveAEStream*));
             LoadSettings();
             Configure();
+            if (streamMsg->format.m_dataFormat == AE_FMT_RAW && m_extError)
+            {
+              const bool rollbackComplete = RollbackProvisionalStream(stream);
+              msg->Reply(CActiveAEDataProtocol::ERR);
+              switch (ResolveProvisionalStream(false, rollbackComplete))
+              {
+                case ProvisionalStreamResolution::ROLLED_BACK:
+                  m_state = AE_TOP_CONFIGURED_PLAY;
+                  m_extTimeout = 0ms;
+                  break;
+                case ProvisionalStreamResolution::ROLLBACK_FAILED:
+                  m_state = AE_TOP_ERROR;
+                  m_extTimeout = 500ms;
+                  break;
+                case ProvisionalStreamResolution::COMMITTED:
+                  CLog::Log(LOGERROR,
+                            "CActiveAE::{} - invalid committed result for failed raw activation",
+                            __FUNCTION__);
+                  m_state = AE_TOP_ERROR;
+                  m_extTimeout = 500ms;
+                  break;
+              }
+              return;
+            }
+            msg->Reply(CActiveAEDataProtocol::ACC, &stream, sizeof(CActiveAEStream*));
             if (!m_extError)
             {
               m_state = AE_TOP_CONFIGURED_PLAY;
@@ -1179,7 +1287,7 @@ void CActiveAE::Configure(AEAudioFormat *desiredFmt)
 
   AEAudioFormat sinkInputFormat, inputFormat;
   AEAudioFormat oldInternalFormat = m_internalFormat;
-  AEAudioFormat oldSinkRequestFormat = m_sinkRequestFormat;
+  const bool activeSinkPcm = m_mode == MODE_PCM;
 
   inputFormat = GetInputFormat(desiredFmt);
 
@@ -1190,16 +1298,22 @@ void CActiveAE::Configure(AEAudioFormat *desiredFmt)
   std::string device = (m_sinkRequestFormat.m_dataFormat == AE_FMT_RAW) ? m_settings.passthroughdevice : m_settings.device;
 
   const AESinkDevice dev = CAESinkFactory::ParseDevice(device);
+  const SinkOutputContract requestedContract = MakeSinkOutputContract(m_sinkRequestFormat, device);
 
-  if ((!CompareFormat(m_sinkRequestFormat, m_sinkFormat) &&
-       !CompareFormat(m_sinkRequestFormat, oldSinkRequestFormat)) ||
-      m_currDevice.compare(dev.name) != 0 || m_settings.driver.compare(dev.driver) != 0)
+  if (!m_activeSinkContract || *m_activeSinkContract != requestedContract)
   {
-    FlushEngine();
+    // ApplySettingsToFormat has already selected the requested mode. Retire
+    // accounting using the output contract active before this replacement.
+    FlushEngine(activeSinkPcm);
+    // The old sink is retired by CONFIGURE before the replacement is opened.
+    // Do not leave its contract published if replacement activation fails.
+    m_activeSinkContract.reset();
+    m_stats.InvalidateSink();
     if (!InitSink())
       return;
     m_settings.driver = dev.driver;
     m_currDevice = dev.name;
+    m_activeSinkContract = requestedContract;
     initSink = true;
     m_stats.Reset(m_sinkFormat.m_sampleRate, m_mode == MODE_PCM);
     m_sink.m_controlPort.SendOutMessage(CSinkControlProtocol::VOLUME, &m_volume, sizeof(float));
@@ -1526,12 +1640,16 @@ void CActiveAE::DiscardStream(CActiveAEStream *stream)
         (*it)->m_processingSamples.pop_front();
       }
       if ((*it)->m_inputBuffers)
+      {
         m_discardBufferPools.push_back(std::move((*it)->m_inputBuffers));
+      }
       if ((*it)->m_processingBuffers)
       {
         (*it)->m_processingBuffers->Flush();
-        m_discardBufferPools.push_back((*it)->m_processingBuffers->GetResampleBuffers());
-        m_discardBufferPools.push_back((*it)->m_processingBuffers->GetAtempoBuffers());
+        auto resample = (*it)->m_processingBuffers->GetResampleBuffers();
+        auto atempo = (*it)->m_processingBuffers->GetAtempoBuffers();
+        m_discardBufferPools.push_back(std::move(resample));
+        m_discardBufferPools.push_back(std::move(atempo));
       }
       CLog::Log(LOGDEBUG, "CActiveAE::DiscardStream - audio stream deleted");
       m_stats.RemoveStream((*it)->m_id);
@@ -1543,6 +1661,28 @@ void CActiveAE::DiscardStream(CActiveAEStream *stream)
   }
 
   ClearDiscardedBuffers();
+}
+
+bool CActiveAE::RollbackProvisionalStream(CActiveAEStream* stream)
+{
+  // NEWSTREAM publishes the provisional stream before sink configuration so
+  // Configure() can derive its format. If raw activation fails, remove that
+  // lifetime first and synchronously restore the configuration represented by
+  // the remaining streams (or the ordinary idle PCM configuration). The raw
+  // NEWSTREAM reply is not sent until this transaction has terminated.
+  DiscardStream(stream);
+  m_extError = false;
+  Configure();
+
+  if (m_extError)
+  {
+    CLog::Log(LOGERROR,
+              "CActiveAE::{} - failed to restore audio output after provisional stream failure",
+              __FUNCTION__);
+    return false;
+  }
+
+  return true;
 }
 
 void CActiveAE::SFlushStream(CActiveAEStream *stream)
@@ -1584,6 +1724,11 @@ void CActiveAE::SFlushStream(CActiveAEStream *stream)
 
 void CActiveAE::FlushEngine()
 {
+  FlushEngine(m_mode == MODE_PCM);
+}
+
+void CActiveAE::FlushEngine(bool pcm)
+{
   if (m_sinkBuffers)
     m_sinkBuffers->Flush();
   if (m_vizBuffers)
@@ -1606,7 +1751,7 @@ void CActiveAE::FlushEngine()
     CLog::Log(LOGERROR, "ActiveAE::{} - failed to flush", __FUNCTION__);
     m_extError = true;
   }
-  m_stats.Reset(m_sinkFormat.m_sampleRate, m_mode == MODE_PCM);
+  m_stats.Reset(m_sinkFormat.m_sampleRate, pcm);
 }
 
 void CActiveAE::ClearDiscardedBuffers()
@@ -1622,7 +1767,6 @@ void CActiveAE::ClearDiscardedBuffers()
     // if all buffers have returned, we can delete the buffer pool
     if ((*it)->m_allSamples.size() == (*it)->m_freeSamples.size())
     {
-      CLog::Log(LOGDEBUG, "CActiveAE::ClearDiscardedBuffers - buffer pool deleted");
       it = m_discardBufferPools.erase(it);
     }
     else
@@ -1842,10 +1986,8 @@ bool CActiveAE::NeedReconfigureSink()
 
   std::string device = (newFormat.m_dataFormat == AE_FMT_RAW) ? m_settings.passthroughdevice : m_settings.device;
 
-  const AESinkDevice dev = CAESinkFactory::ParseDevice(device);
-
-  return !CompareFormat(newFormat, m_sinkFormat) || m_currDevice.compare(dev.name) != 0 ||
-         m_settings.driver.compare(dev.driver) != 0;
+  const SinkOutputContract requestedContract = MakeSinkOutputContract(newFormat, device);
+  return !m_activeSinkContract || *m_activeSinkContract != requestedContract;
 }
 
 bool CActiveAE::InitSink()
@@ -1853,8 +1995,13 @@ bool CActiveAE::InitSink()
   SinkConfig config;
   config.format = m_sinkRequestFormat;
   config.stats = &m_stats;
-  config.device = (m_sinkRequestFormat.m_dataFormat == AE_FMT_RAW) ? &m_settings.passthroughdevice :
-                                                                     &m_settings.device;
+  config.device = (m_sinkRequestFormat.m_dataFormat == AE_FMT_RAW) ? m_settings.passthroughdevice
+                                                                   : m_settings.device;
+  config.requestId = ++m_sinkRequestId;
+  CLog::Log(LOGWARNING,
+            "AESINKREQUEST submit id={} format={} streamType={} device={}", config.requestId,
+            CAEUtil::DataFormatToStr(config.format.m_dataFormat),
+            static_cast<int>(config.format.m_streamInfo.m_type), config.device);
 
   // send message to sink
   m_sink.m_controlPort.SendOutMessage(CSinkControlProtocol::SETNOISETYPE, &m_settings.streamNoise, sizeof(bool));
@@ -1862,14 +2009,17 @@ bool CActiveAE::InitSink()
                                       &m_settings.silenceTimeoutMinutes, sizeof(int));
 
   Message *reply;
-  if (m_sink.m_controlPort.SendOutMessageSync(CSinkControlProtocol::CONFIGURE, &reply, 5s, &config,
-                                              sizeof(config)))
+  if (m_sink.m_controlPort.SendOutMessageSync(
+          CSinkControlProtocol::CONFIGURE, &reply, SINK_CONFIGURE_REPLY_TIMEOUT,
+          new CPayloadWrap<SinkConfig>(config)))
   {
     bool success = reply->signal == CSinkControlProtocol::ACC;
     if (!success)
     {
       reply->Release();
       CLog::Log(LOGERROR, "ActiveAE::{} - returned error", __FUNCTION__);
+      if (config.format.m_dataFormat == AE_FMT_RAW)
+        RejectPassthroughContract(MakeSinkOutputContract(config.format, config.device));
       m_extError = true;
       return false;
     }
@@ -1888,12 +2038,11 @@ bool CActiveAE::InitSink()
   }
   else
   {
-    CLog::Log(LOGERROR, "ActiveAE::{} - failed to init", __FUNCTION__);
-    m_stats.SetSinkCacheTotal(0);
-    m_stats.SetSinkLatency(0);
-    AEAudioFormat invalidFormat;
-    invalidFormat.m_dataFormat = AE_FMT_INVALID;
-    m_stats.SetCurrentSinkFormat(invalidFormat);
+    CLog::Log(LOGERROR, "ActiveAE::{} - failed to init request={}", __FUNCTION__,
+              config.requestId);
+    if (config.format.m_dataFormat == AE_FMT_RAW)
+      RejectPassthroughContract(MakeSinkOutputContract(config.format, config.device));
+    m_stats.InvalidateSink();
     m_extError = true;
     return false;
   }
@@ -1948,6 +2097,7 @@ void CActiveAE::UnconfigureSink()
 
   // make sure we open sink on next configure
   m_currDevice = "";
+  m_activeSinkContract.reset();
 
   m_inMsgEvent.Reset();
 }
@@ -2720,6 +2870,7 @@ void CActiveAE::Deamplify(CSoundPacket &dstSample)
 
 void CActiveAE::LoadSettings()
 {
+  InvalidatePassthroughCapability();
   const std::shared_ptr<CSettings> settings = CServiceBroker::GetSettingsComponent()->GetSettings();
 
   m_settings.device = settings->GetString(CSettings::SETTING_AUDIOOUTPUT_AUDIODEVICE);
@@ -2751,6 +2902,29 @@ void CActiveAE::LoadSettings()
   m_settings.silenceTimeoutMinutes = settings->GetInt(CSettings::SETTING_AUDIOOUTPUT_STREAMSILENCE);
   m_settings.mixSubLevel = settings->GetInt(CSettings::SETTING_AUDIOOUTPUT_MIXSUBLEVEL) / 100.0;
   m_settings.lowLatencyMode = settings->GetBool(CSettings::SETTING_AUDIOOUTPUT_LOWLATENCY);
+  PublishPassthroughCapability();
+}
+
+void CActiveAE::InvalidatePassthroughCapability()
+{
+  std::unique_lock lock(m_passthroughCapabilityLock);
+  m_passthroughCapabilityCurrent = false;
+  ++m_passthroughCapabilityGeneration;
+}
+
+void CActiveAE::PublishPassthroughCapability()
+{
+  std::unique_lock lock(m_passthroughCapabilityLock);
+  m_passthroughCapabilitySettings = m_settings;
+  m_passthroughCapabilityCurrent = true;
+  ++m_passthroughCapabilityGeneration;
+}
+
+void CActiveAE::RejectPassthroughContract(const SinkOutputContract& contract)
+{
+  std::unique_lock lock(m_passthroughCapabilityLock);
+  m_rejectedPassthroughContract = contract;
+  ++m_passthroughCapabilityGeneration;
 }
 
 void CActiveAE::ValidateOutputDevices(bool saveChanges)
@@ -2803,6 +2977,7 @@ void CActiveAE::ValidateOutputDevices(bool saveChanges)
       }
     }
   }
+  PublishPassthroughCapability();
 }
 
 void CActiveAE::Start()
@@ -2833,41 +3008,43 @@ void CActiveAE::EnumerateOutputDevices(AEDeviceList &devices, bool passthrough)
 
 void CActiveAE::OnSettingsChange()
 {
+  // The settings callback precedes asynchronous RECONFIGURE processing. Close
+  // raw eligibility immediately so no caller can combine new global settings
+  // with the previous loaded device/capability snapshot.
+  {
+    std::unique_lock lock(m_passthroughCapabilityLock);
+    m_passthroughCapabilityCurrent = false;
+    m_rejectedPassthroughContract.reset();
+    ++m_passthroughCapabilityGeneration;
+  }
   m_controlPort.SendOutMessage(CActiveAEControlProtocol::RECONFIGURE);
 }
 
 bool CActiveAE::SupportsRaw(AEAudioFormat &format)
 {
-  // check if passthrough is enabled
-  if (!CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(CSettings::SETTING_AUDIOOUTPUT_PASSTHROUGH))
+  AudioSettings settings;
+  uint64_t capabilityGeneration;
+  {
+    std::unique_lock lock(m_passthroughCapabilityLock);
+    if (!m_passthroughCapabilityCurrent)
+      return false;
+    settings = m_passthroughCapabilitySettings;
+    capabilityGeneration = m_passthroughCapabilityGeneration;
+  }
+
+  if (!settings.passthrough || settings.config == AE_CONFIG_FIXED ||
+      !IsPassthroughStreamEnabled(settings, format.m_streamInfo.m_type) ||
+      !m_sink.SupportsFormat(settings.passthroughdevice, format))
     return false;
 
-  // fixed config disabled passthrough
-  if (CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(CSettings::SETTING_AUDIOOUTPUT_CONFIG) == AE_CONFIG_FIXED)
-    return false;
-
-  // check if the format is enabled in settings
-  if (format.m_streamInfo.m_type == CAEStreamInfo::STREAM_TYPE_AC3 && !m_settings.ac3passthrough)
-    return false;
-  if (format.m_streamInfo.m_type == CAEStreamInfo::STREAM_TYPE_DTS_512 && !m_settings.dtspassthrough)
-    return false;
-  if (format.m_streamInfo.m_type == CAEStreamInfo::STREAM_TYPE_DTS_1024 && !m_settings.dtspassthrough)
-    return false;
-  if (format.m_streamInfo.m_type == CAEStreamInfo::STREAM_TYPE_DTS_2048 && !m_settings.dtspassthrough)
-    return false;
-  if (format.m_streamInfo.m_type == CAEStreamInfo::STREAM_TYPE_DTSHD_CORE && !m_settings.dtspassthrough)
-    return false;
-  if (format.m_streamInfo.m_type == CAEStreamInfo::STREAM_TYPE_EAC3 && !m_settings.eac3passthrough)
-    return false;
-  if (format.m_streamInfo.m_type == CAEStreamInfo::STREAM_TYPE_TRUEHD && !m_settings.truehdpassthrough)
-    return false;
-  if (format.m_streamInfo.m_type == CAEStreamInfo::STREAM_TYPE_DTSHD && !m_settings.dtshdpassthrough)
-    return false;
-  if (format.m_streamInfo.m_type == CAEStreamInfo::STREAM_TYPE_DTSHD_MA && !m_settings.dtshdpassthrough)
-    return false;
-
-  if (!m_sink.SupportsFormat(CServiceBroker::GetSettingsComponent()->GetSettings()->GetString(CSettings::SETTING_AUDIOOUTPUT_PASSTHROUGHDEVICE), format))
-    return false;
+  const SinkOutputContract contract = MakeSinkOutputContract(format, settings.passthroughdevice);
+  {
+    std::unique_lock lock(m_passthroughCapabilityLock);
+    if (!m_passthroughCapabilityCurrent ||
+        m_passthroughCapabilityGeneration != capabilityGeneration ||
+        (m_rejectedPassthroughContract && *m_rejectedPassthroughContract == contract))
+      return false;
+  }
 
   return true;
 }
@@ -3055,11 +3232,23 @@ void CActiveAE::KeepConfiguration(unsigned int millis)
 
 void CActiveAE::DeviceChange()
 {
+  {
+    std::unique_lock lock(m_passthroughCapabilityLock);
+    m_passthroughCapabilityCurrent = false;
+    m_rejectedPassthroughContract.reset();
+    ++m_passthroughCapabilityGeneration;
+  }
   m_controlPort.SendOutMessage(CActiveAEControlProtocol::DEVICECHANGE);
 }
 
 void CActiveAE::DeviceCountChange(const std::string& driver)
 {
+  {
+    std::unique_lock lock(m_passthroughCapabilityLock);
+    m_passthroughCapabilityCurrent = false;
+    m_rejectedPassthroughContract.reset();
+    ++m_passthroughCapabilityGeneration;
+  }
   const char* name = driver.c_str();
   m_controlPort.SendOutMessage(CActiveAEControlProtocol::DEVICECOUNTCHANGE, name,
                                driver.length() + 1);
@@ -3437,6 +3626,7 @@ IAE::StreamPtr CActiveAE::MakeStream(AEAudioFormat& audioFormat,
   //! @todo pass number of samples in audio packet
 
   AEAudioFormat format = audioFormat;
+  NormalizeStreamOutputContract(format);
   format.m_frames = format.m_sampleRate / 10;
 
   if (format.m_dataFormat != AE_FMT_RAW)
@@ -3453,8 +3643,9 @@ IAE::StreamPtr CActiveAE::MakeStream(AEAudioFormat& audioFormat,
   msg.clock = clock;
 
   Message *reply;
-  if (m_dataPort.SendOutMessageSync(CActiveAEDataProtocol::NEWSTREAM, &reply, 10s, &msg,
-                                    sizeof(MsgStreamNew)))
+  static_assert(STREAM_CREATE_REPLY_TIMEOUT > SINK_CONFIGURE_REPLY_TIMEOUT);
+  if (m_dataPort.SendOutMessageSync(CActiveAEDataProtocol::NEWSTREAM, &reply,
+                                    STREAM_CREATE_REPLY_TIMEOUT, &msg, sizeof(MsgStreamNew)))
   {
     bool success = reply->signal == CActiveAEControlProtocol::ACC;
     if (success)

@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <new> // for std::bad_alloc
+#include <optional>
 #include <sstream>
 
 using namespace AE;
@@ -73,6 +74,7 @@ void CActiveAESink::Dispose()
 
 AEDeviceType CActiveAESink::GetDeviceType(const std::string &device)
 {
+  std::unique_lock lock(m_sinkInfoLock);
   const AESinkDevice dev = CAESinkFactory::ParseDevice(device);
 
   for (auto itt = m_sinkInfoList.begin(); itt != m_sinkInfoList.end(); ++itt)
@@ -89,6 +91,7 @@ AEDeviceType CActiveAESink::GetDeviceType(const std::string &device)
 
 bool CActiveAESink::HasPassthroughDevice()
 {
+  std::unique_lock lock(m_sinkInfoLock);
   for (auto itt = m_sinkInfoList.begin(); itt != m_sinkInfoList.end(); ++itt)
   {
     for (AEDeviceInfoList::iterator itt2 = itt->m_deviceInfoList.begin(); itt2 != itt->m_deviceInfoList.end(); ++itt2)
@@ -103,6 +106,7 @@ bool CActiveAESink::HasPassthroughDevice()
 
 bool CActiveAESink::SupportsFormat(const std::string &device, AEAudioFormat &format)
 {
+  std::unique_lock lock(m_sinkInfoLock);
   const AESinkDevice dev = CAESinkFactory::ParseDevice(device);
 
   for (auto itt = m_sinkInfoList.begin(); itt != m_sinkInfoList.end(); ++itt)
@@ -181,6 +185,7 @@ bool CActiveAESink::SupportsFormat(const std::string &device, AEAudioFormat &for
 
 bool CActiveAESink::NeedIECPacking()
 {
+  std::unique_lock lock(m_sinkInfoLock);
   const AESinkDevice dev = CAESinkFactory::ParseDevice(m_device);
 
   for (auto itt = m_sinkInfoList.begin(); itt != m_sinkInfoList.end(); ++itt)
@@ -202,6 +207,7 @@ bool CActiveAESink::NeedIECPacking()
 
 bool CActiveAESink::DeviceExist(std::string driver, const std::string& device)
 {
+  std::unique_lock lock(m_sinkInfoLock);
   if (driver.empty() && m_sink)
     driver = m_sink->GetName();
 
@@ -252,13 +258,15 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
         switch (signal)
         {
         case CSinkControlProtocol::CONFIGURE:
+        {
           SinkConfig *data;
-          data = reinterpret_cast<SinkConfig*>(msg->data);
+          auto* payload = static_cast<CPayloadWrap<SinkConfig>*>(msg->payloadObj.get());
+          data = payload ? payload->GetPlayload() : nullptr;
           if (data)
           {
             m_requestedFormat = data->format;
             m_stats = data->stats;
-            m_device = *(data->device);
+            m_device = data->device;
           }
           m_extError = false;
           m_extSilenceTimer.Set(0ms);
@@ -285,13 +293,20 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
             m_extTimeout = 10s;
             m_sinkLatency = (int64_t)(reply.latency * 1000);
             msg->Reply(CSinkControlProtocol::ACC, &reply, sizeof(SinkReply));
+            CLog::Log(LOGWARNING,
+                      "AESINKREQUEST complete id={} result=accepted callerTimedOut={}",
+                      data ? data->requestId : 0, msg->isSyncTimeout);
           }
           else
           {
             m_state = S_TOP_UNCONFIGURED;
             msg->Reply(CSinkControlProtocol::ERR);
+            CLog::Log(LOGWARNING,
+                      "AESINKREQUEST complete id={} result=rejected callerTimedOut={}",
+                      data ? data->requestId : 0, msg->isSyncTimeout);
           }
           return;
+        }
 
         case CSinkControlProtocol::UNCONFIGURE:
           ReturnBuffers();
@@ -684,6 +699,7 @@ void CActiveAESink::OnExit()
 
 void CActiveAESink::EnumerateSinkList(bool force, std::string driver)
 {
+  std::unique_lock lock(m_sinkInfoLock);
   if (!m_sinkInfoList.empty() && !force)
     return;
 
@@ -740,6 +756,7 @@ void CActiveAESink::PrintSinks(std::string& driver)
 
 std::string CActiveAESink::ValidateOuputDevice(const std::string& device, bool passthrough) const
 {
+  std::unique_lock lock(m_sinkInfoLock);
   if (m_sinkInfoList.empty())
     return {};
 
@@ -755,9 +772,6 @@ std::string CActiveAESink::ValidateOuputDevice(const std::string& device, bool p
 
       for (const auto& d : sink.m_deviceInfoList)
       {
-        if (passthrough && (d.m_deviceType == AE_DEVTYPE_PCM || d.m_onlyPCM))
-          continue;
-
         if (!passthrough && d.m_onlyPassthrough)
           continue;
 
@@ -765,6 +779,25 @@ std::string CActiveAESink::ValidateOuputDevice(const std::string& device, bool p
           return d.ToDeviceString(sink.m_sinkName);
       }
     }
+  }
+
+  // Passthrough is authorized only by the explicitly selected raw endpoint.
+  // Canonicalize an unqualified Default when it exists, but never replace an
+  // incapable or missing endpoint with a different enumerated device.
+  if (passthrough)
+  {
+    if (dev.driver.empty() && dev.name == "Default")
+    {
+      for (const auto& sink : m_sinkInfoList)
+      {
+        for (const auto& d : sink.m_deviceInfoList)
+        {
+          if (d.m_deviceName == dev.name)
+            return d.ToDeviceString(sink.m_sinkName);
+        }
+      }
+    }
+    return {};
   }
 
   // find same friendly name on other device in same driver
@@ -851,6 +884,7 @@ std::string CActiveAESink::ValidateOuputDevice(const std::string& device, bool p
 void CActiveAESink::EnumerateOutputDevices(AEDeviceList &devices, bool passthrough)
 {
   EnumerateSinkList(false, "");
+  std::unique_lock lock(m_sinkInfoLock);
 
   for (auto itt = m_sinkInfoList.begin(); itt != m_sinkInfoList.end(); ++itt)
   {
@@ -889,6 +923,7 @@ void CActiveAESink::EnumerateOutputDevices(AEDeviceList &devices, bool passthrou
 
 void CActiveAESink::GetDeviceFriendlyName(const std::string& device)
 {
+  std::unique_lock lock(m_sinkInfoLock);
   m_deviceFriendlyName = "Device not found";
   /* Match the device and find its friendly name */
   for (auto itt = m_sinkInfoList.begin(); itt != m_sinkInfoList.end(); ++itt)
@@ -947,11 +982,19 @@ void CActiveAESink::OpenSink()
   CLog::Log(LOGDEBUG, "CActiveAESink::OpenSink - trying to open device {}", device);
   m_sink = CAESinkFactory::Create(device, m_sinkFormat);
 
-  // try first device in out list
-  if (!m_sink && !m_sinkInfoList.empty())
+  // PCM retains the legacy last-resort fallback. A raw request is tied to its
+  // exact validated endpoint and must never migrate to another sink.
+  std::optional<AESinkDevice> fallback;
+  if (!passthrough && !m_sink)
   {
-    dev.driver = m_sinkInfoList.front().m_sinkName;
-    dev.name = m_sinkInfoList.front().m_deviceInfoList.front().m_deviceName;
+    std::unique_lock lock(m_sinkInfoLock);
+    if (!m_sinkInfoList.empty() && !m_sinkInfoList.front().m_deviceInfoList.empty())
+      fallback = AESinkDevice{m_sinkInfoList.front().m_sinkName,
+                              m_sinkInfoList.front().m_deviceInfoList.front().m_deviceName, {}};
+  }
+  if (fallback.has_value())
+  {
+    dev = *fallback;
     GetDeviceFriendlyName(dev.name);
     device = dev.driver.empty() ? dev.name : dev.driver + ":" + dev.name;
     m_sinkFormat = m_requestedFormat;

@@ -16,8 +16,10 @@
 #include "threads/SystemClock.h"
 #include "threads/Thread.h"
 
+#include <chrono>
 #include <list>
 #include <memory>
+#include <optional>
 #include <queue>
 #include <string>
 #include <utility>
@@ -35,6 +37,9 @@ class IAEEncoder;
 
 namespace ActiveAE
 {
+
+constexpr std::chrono::milliseconds SINK_CONFIGURE_REPLY_TIMEOUT{7000};
+constexpr std::chrono::milliseconds STREAM_CREATE_REPLY_TIMEOUT{10000};
 
 class CActiveAESound;
 class CActiveAEStream;
@@ -66,6 +71,38 @@ struct AudioSettings
   float mixSubLevel;
   bool lowLatencyMode;
 };
+
+bool IsPassthroughStreamEnabled(const AudioSettings& settings,
+                                CAEStreamInfo::DataType streamType);
+
+struct SinkOutputContract
+{
+  std::string driver;
+  std::string device;
+  AEDataFormat dataFormat{AE_FMT_INVALID};
+  CAEStreamInfo::DataType streamType{CAEStreamInfo::STREAM_TYPE_NULL};
+
+  bool operator==(const SinkOutputContract& other) const
+  {
+    return driver == other.driver && device == other.device && dataFormat == other.dataFormat &&
+           streamType == other.streamType;
+  }
+  bool operator!=(const SinkOutputContract& other) const { return !(*this == other); }
+};
+
+SinkOutputContract MakeSinkOutputContract(const AEAudioFormat& format,
+                                          const std::string& device);
+void NormalizeStreamOutputContract(AEAudioFormat& format);
+
+enum class ProvisionalStreamResolution
+{
+  COMMITTED,
+  ROLLED_BACK,
+  ROLLBACK_FAILED,
+};
+
+ProvisionalStreamResolution ResolveProvisionalStream(bool activationSucceeded,
+                                                     bool rollbackSucceeded);
 
 class CActiveAEControlProtocol : public Protocol
 {
@@ -185,6 +222,7 @@ class CEngineStats
 {
 public:
   void Reset(unsigned int sampleRate, bool pcm);
+  void InvalidateSink();
   void UpdateSinkDelay(const AEDelayStatus& status, int samples);
   void AddSamples(int samples, const std::list<CActiveAEStream*>& streams);
   void GetDelay(AEDelayStatus& status);
@@ -212,6 +250,7 @@ protected:
   AEDelayStatus m_sinkDelay;
   bool m_suspended;
   AEAudioFormat m_sinkFormat;
+  bool m_sinkAvailable{false};
   bool m_pcmOutput;
   bool m_sinkNeedIecPack{false};
   CCriticalSection m_lock;
@@ -310,6 +349,9 @@ protected:
   void UnconfigureSink();
   void Dispose();
   void LoadSettings();
+  void InvalidatePassthroughCapability();
+  void PublishPassthroughCapability();
+  void RejectPassthroughContract(const SinkOutputContract& contract);
   void ValidateOutputDevices(bool saveChanges);
   bool NeedReconfigureBuffers();
   bool NeedReconfigureSink();
@@ -317,11 +359,13 @@ protected:
                              const AudioSettings& settings,
                              int* mode = NULL);
   void Configure(AEAudioFormat *desiredFmt = NULL);
+  bool RollbackProvisionalStream(CActiveAEStream* stream);
   AEAudioFormat GetInputFormat(AEAudioFormat *desiredFmt = NULL);
   CActiveAEStream* CreateStream(MsgStreamNew *streamMsg);
   void DiscardStream(CActiveAEStream *stream);
   void SFlushStream(CActiveAEStream *stream);
   void FlushEngine();
+  void FlushEngine(bool pcm);
   void ClearDiscardedBuffers();
   void SStopSound(CActiveAESound *sound);
   void DiscardSound(CActiveAESound *sound);
@@ -369,9 +413,16 @@ protected:
   AEAudioFormat m_internalFormat;
   AEAudioFormat m_inputFormat;
   AudioSettings m_settings;
+  CCriticalSection m_passthroughCapabilityLock;
+  AudioSettings m_passthroughCapabilitySettings;
+  bool m_passthroughCapabilityCurrent{false};
+  uint64_t m_passthroughCapabilityGeneration{0};
+  std::optional<SinkOutputContract> m_rejectedPassthroughContract;
   CEngineStats m_stats;
   IAEEncoder *m_encoder;
   std::string m_currDevice;
+  std::optional<SinkOutputContract> m_activeSinkContract;
+  uint64_t m_sinkRequestId{0};
   std::unique_ptr<CActiveAESettings> m_settingsHandler;
 
   // buffers
