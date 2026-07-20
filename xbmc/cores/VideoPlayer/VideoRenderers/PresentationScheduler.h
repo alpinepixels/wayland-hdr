@@ -9,10 +9,12 @@
 #pragma once
 
 #include "RenderFrameHandle.h"
+#include "PresentationTimingSnapshot.h"
 #include "cores/VideoPlayer/DVDCodecs/Video/VideoFrameIdentity.h"
 
 #include <cstdint>
 #include <optional>
+#include <utility>
 #include <vector>
 
 namespace KODI::VIDEO
@@ -62,12 +64,6 @@ enum class PresentationDecisionReason
   INVALID_QUEUE_ORDER,
 };
 
-enum class PresentationDirection
-{
-  FORWARD,
-  REVERSE,
-};
-
 enum class PresentationLifecycleState
 {
   RUNNING,
@@ -91,25 +87,6 @@ enum class PresentationMethod
   SINGLE,
   BLEND,
   BOB,
-};
-
-enum class ClockCorrectionType
-{
-  NONE,
-  DISCONTINUITY,
-  ADJUST,
-};
-
-struct PresentationTimingFacts
-{
-  double mediaTime{0.0};
-  double absoluteTime{0.0};
-  double frameDuration{0.0};
-  double displayLatency{0.0};
-  double playbackSpeed{1.0};
-  int lateFrameHistory{0};
-  uint64_t timelineGeneration{0};
-  bool discontinuity{false};
 };
 
 // Metadata remains attached to the selected presentation unit. Only transport
@@ -159,20 +136,18 @@ struct PresentationResourceFacts
 // Equal PTS retains input order. The kernel never sorts or otherwise reorders it.
 struct PresentationSchedulerSnapshot
 {
-  PresentationTimingFacts timing;
-  PresentationDirection direction{PresentationDirection::FORWARD};
+  explicit PresentationSchedulerSnapshot(PresentationTimingSnapshot timingSnapshot)
+    : timing(std::move(timingSnapshot))
+  {
+  }
+
+  PresentationTimingSnapshot timing;
   PresentationLifecycleState lifecycle{PresentationLifecycleState::RUNNING};
   PresentationIntent intent;
   PresentationResourceFacts resources;
   std::vector<PresentationUnit> queue;
   std::optional<PresentationUnit> current;
   std::optional<PresentationUnit> past;
-};
-
-struct ClockCorrectionRequest
-{
-  ClockCorrectionType type{ClockCorrectionType::NONE};
-  double targetMediaTime{0.0};
 };
 
 struct PresentationDecision

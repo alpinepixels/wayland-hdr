@@ -84,9 +84,32 @@
 - Dependencies: P3-01.
 - Goal: Supply one immutable, generation-qualified media/display timing snapshot before
   scheduler cutover.
-- Evidence: Pending fake-clock characterization.
-- Validation: Pending clock/scheduler Release/ASan/TSan and complete Release build.
-- Risks: Sync-to-display precision and clock-lock behavior.
+- Evidence: Added value-only `PresentationTimingSnapshot`, constructed from an
+  adapter-owned `PresentationTimingSample` with media/absolute time, speed, direction,
+  pause, timeline and playback-state generations, display latency, vsync adjustment,
+  frame duration, lateness facts, discontinuity, and recovery. Scheduler evaluation
+  reads only this snapshot and has no `CDVDClock` or renderer dependency. Default
+  construction is deleted; a validating factory requires nonzero generations, finite
+  timing values, positive frame duration, and Kodi-consistent speed/direction/pause
+  facts without normalization. `PresentationTimingSample` is adapter input and neither
+  owns nor increments generations. Explicit correction requests remain data only.
+  Timeline and playback-state generations are the normal invalidation authorities;
+  changed speed, direction, pause, discontinuity, or recovery without a state-generation
+  advance is classified as a typed generation-contract violation.
+- Tests: Deterministic construction, pause/resume, forward/reverse, speed and timeline
+  invalidation, state-generation invalidation, exact double precision for latency,
+  vsync and frame duration, recovery/discontinuity separation, correction-as-data,
+  unchanged-snapshot validity, impossible unqualified construction, zero generations,
+  contradictory direction/speed, NaN/infinity, invalid duration, authoritative speed
+  invalidation, broken-generation detection, and valid paused semantics.
+- Validation: Release 34/34, ASan 34/34, and TSan 34/34 passed across timing and
+  scheduler tests; `videorenderers` and `kodi-test` compiled in all three trees.
+  CMake regenerated only to register the isolated source and test. No shared clock
+  interface changed, so a complete Release application rebuild was not required.
+- Risks: P3-03 must define the synchronized production sampling adapter, authoritative
+  playback-state generation increments, evaluate/apply revalidation point, and exact
+  mapping of existing sync-to-display accumulators. Existing lateness thresholds and
+  correction averaging remain intentionally unchanged and outside this package.
 
 ## P3-03 Authoritative presentation decision boundary
 

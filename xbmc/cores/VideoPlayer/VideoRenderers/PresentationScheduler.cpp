@@ -28,8 +28,8 @@ PresentationDecision Reject(const PresentationUnit& unit,
 
 bool IsDue(const PresentationSchedulerSnapshot& snapshot, const PresentationUnit& unit)
 {
-  const double presentationTime = snapshot.timing.mediaTime + snapshot.timing.displayLatency;
-  if (snapshot.direction == PresentationDirection::REVERSE)
+  const double presentationTime = snapshot.timing.MediaTime() + snapshot.timing.DisplayLatency();
+  if (snapshot.timing.Direction() == PresentationDirection::REVERSE)
     return unit.pts >= presentationTime;
 
   return unit.pts <= presentationTime;
@@ -41,8 +41,8 @@ bool IsQueueOrdered(const PresentationSchedulerSnapshot& snapshot)
   {
     const double previousPts = snapshot.queue[index - 1].pts;
     const double currentPts = snapshot.queue[index].pts;
-    if (snapshot.direction == PresentationDirection::REVERSE ? previousPts < currentPts
-                                                              : previousPts > currentPts)
+    if (snapshot.timing.Direction() == PresentationDirection::REVERSE ? previousPts < currentPts
+                                                                       : previousPts > currentPts)
       return false;
   }
   return true;
@@ -85,7 +85,7 @@ PresentationDecision EvaluatePresentation(const PresentationSchedulerSnapshot& s
     return decision;
   }
 
-  if (snapshot.timing.discontinuity && !snapshot.intent.recovery)
+  if (snapshot.timing.HasDiscontinuity() && !snapshot.intent.recovery)
   {
     decision.state = PresentationSchedulerState::RECOVERING;
     decision.type = PresentationDecisionType::WAIT;
@@ -130,7 +130,7 @@ PresentationDecision EvaluatePresentation(const PresentationSchedulerSnapshot& s
   {
     if (!unit.IsActionable() || !unit.observedGenerationCurrent)
       return Reject(unit, PresentationDecisionReason::SUPERSEDED);
-    if (unit.identity.timelineGeneration != snapshot.timing.timelineGeneration)
+    if (unit.identity.timelineGeneration != snapshot.timing.TimelineGeneration())
       return Reject(unit, PresentationDecisionReason::STALE_TIMELINE);
   }
 
@@ -150,7 +150,7 @@ PresentationDecision EvaluatePresentation(const PresentationSchedulerSnapshot& s
       if (!snapshot.current->IsActionable() ||
           !snapshot.current->observedGenerationCurrent)
         return Reject(*snapshot.current, PresentationDecisionReason::SUPERSEDED);
-      if (snapshot.current->identity.timelineGeneration != snapshot.timing.timelineGeneration)
+      if (snapshot.current->identity.timelineGeneration != snapshot.timing.TimelineGeneration())
         return Reject(*snapshot.current, PresentationDecisionReason::STALE_TIMELINE);
     }
 
@@ -182,7 +182,7 @@ PresentationDecision EvaluatePresentation(const PresentationSchedulerSnapshot& s
   {
     decision.state = PresentationSchedulerState::WAITING_FOR_TIME;
     decision.type = PresentationDecisionType::WAIT;
-    decision.reason = snapshot.direction == PresentationDirection::REVERSE
+    decision.reason = snapshot.timing.Direction() == PresentationDirection::REVERSE
                           ? PresentationDecisionReason::REVERSE_PLAYBACK
                           : PresentationDecisionReason::EARLY;
     decision.selected = first;
@@ -198,7 +198,7 @@ PresentationDecision EvaluatePresentation(const PresentationSchedulerSnapshot& s
 
   decision.state = PresentationSchedulerState::READY;
   decision.selected = snapshot.queue[selectedIndex];
-  decision.reason = snapshot.direction == PresentationDirection::REVERSE
+  decision.reason = snapshot.timing.Direction() == PresentationDirection::REVERSE
                         ? PresentationDecisionReason::REVERSE_PLAYBACK
                         : PresentationDecisionReason::DUE;
 

@@ -27,12 +27,22 @@ PresentationUnit Frame(uint64_t sequence, double pts, int index = 1)
   return unit;
 }
 
-PresentationSchedulerSnapshot Snapshot(double mediaTime, std::vector<PresentationUnit> queue)
+PresentationSchedulerSnapshot Snapshot(
+    double mediaTime,
+    std::vector<PresentationUnit> queue,
+    PresentationDirection direction = PresentationDirection::FORWARD,
+    bool discontinuity = false)
 {
-  PresentationSchedulerSnapshot snapshot;
-  snapshot.timing.mediaTime = mediaTime;
-  snapshot.timing.frameDuration = 40.0;
-  snapshot.timing.timelineGeneration = 9;
+  PresentationTimingSample timing;
+  timing.mediaTime = mediaTime;
+  timing.frameDuration = 40.0;
+  timing.timelineGeneration = 9;
+  timing.playbackStateGeneration = 1;
+  timing.direction = direction;
+  timing.playbackSpeed = direction == PresentationDirection::REVERSE ? -1.0 : 1.0;
+  timing.discontinuity = discontinuity;
+  auto construction = CreatePresentationTimingSnapshot(timing);
+  PresentationSchedulerSnapshot snapshot(*construction.snapshot);
   snapshot.queue = std::move(queue);
   return snapshot;
 }
@@ -134,9 +144,8 @@ TEST(TestPresentationScheduler, RejectsStaleTimelineAndGeneration)
 
 TEST(TestPresentationScheduler, ReversePlaybackUsesReverseEligibility)
 {
-  auto snapshot = Snapshot(100.0, {Frame(1, 120.0), Frame(2, 80.0, 2)});
-  snapshot.direction = PresentationDirection::REVERSE;
-  snapshot.timing.playbackSpeed = -1.0;
+  auto snapshot = Snapshot(100.0, {Frame(1, 120.0), Frame(2, 80.0, 2)},
+                           PresentationDirection::REVERSE);
   const auto decision = EvaluatePresentation(snapshot);
   EXPECT_EQ(decision.type, PresentationDecisionType::PRESENT);
   EXPECT_EQ(decision.reason, PresentationDecisionReason::REVERSE_PLAYBACK);
@@ -158,11 +167,9 @@ TEST(TestPresentationScheduler, OrderedForwardQueueSelectsAndSkipsWithoutReorder
 
 TEST(TestPresentationScheduler, OrderedReverseQueueSelectsAndSkipsWithoutReordering)
 {
-  auto snapshot =
-      Snapshot(180.0,
-               {Frame(1, 240.0), Frame(2, 200.0, 2), Frame(3, 160.0, 3)});
-  snapshot.direction = PresentationDirection::REVERSE;
-  snapshot.timing.playbackSpeed = -1.0;
+  auto snapshot = Snapshot(
+      180.0, {Frame(1, 240.0), Frame(2, 200.0, 2), Frame(3, 160.0, 3)},
+      PresentationDirection::REVERSE);
   const auto decision = EvaluatePresentation(snapshot);
   ASSERT_EQ(decision.type, PresentationDecisionType::SKIP);
   ASSERT_TRUE(decision.selected.has_value());
@@ -191,8 +198,8 @@ TEST(TestPresentationScheduler, RejectsMalformedQueueOrderConservatively)
   EXPECT_FALSE(forward.selected.has_value());
   EXPECT_TRUE(forward.skipped.empty());
 
-  auto reverse = Snapshot(100.0, {Frame(1, 80.0), Frame(2, 120.0, 2)});
-  reverse.direction = PresentationDirection::REVERSE;
+  auto reverse = Snapshot(100.0, {Frame(1, 80.0), Frame(2, 120.0, 2)},
+                          PresentationDirection::REVERSE);
   const auto reverseDecision = EvaluatePresentation(reverse);
   EXPECT_EQ(reverseDecision.type, PresentationDecisionType::INVALID_INPUT);
   EXPECT_EQ(reverseDecision.reason, PresentationDecisionReason::INVALID_QUEUE_ORDER);
@@ -234,8 +241,7 @@ TEST(TestPresentationScheduler, RecoveryBoundaryRejectsThenRequestsClockCorrecti
 
 TEST(TestPresentationScheduler, DiscontinuityWaitsForExplicitRecoveryPolicy)
 {
-  auto snapshot = Snapshot(100.0, {Frame(1, 100.0)});
-  snapshot.timing.discontinuity = true;
+  auto snapshot = Snapshot(100.0, {Frame(1, 100.0)}, PresentationDirection::FORWARD, true);
   const auto decision = EvaluatePresentation(snapshot);
   EXPECT_EQ(decision.state, PresentationSchedulerState::RECOVERING);
   EXPECT_EQ(decision.type, PresentationDecisionType::WAIT);
@@ -303,9 +309,9 @@ TEST(TestPresentationScheduler, FixedSeedModelAlwaysSelectsQualifiedQueuedUnit)
       pts += reverse ? -deltaDistribution(generator) : deltaDistribution(generator);
     }
 
-    auto snapshot = Snapshot(1000.0, queue);
-    snapshot.direction = reverse ? PresentationDirection::REVERSE
-                                 : PresentationDirection::FORWARD;
+    auto snapshot = Snapshot(1000.0, queue,
+                             reverse ? PresentationDirection::REVERSE
+                                     : PresentationDirection::FORWARD);
     const auto first = EvaluatePresentation(snapshot);
     const auto second = EvaluatePresentation(snapshot);
     EXPECT_EQ(first.type, second.type);
@@ -315,7 +321,7 @@ TEST(TestPresentationScheduler, FixedSeedModelAlwaysSelectsQualifiedQueuedUnit)
     {
       EXPECT_TRUE(first.selected->IsActionable());
       EXPECT_EQ(first.selected->identity.timelineGeneration,
-                snapshot.timing.timelineGeneration);
+                snapshot.timing.TimelineGeneration());
       EXPECT_EQ(first.selected->handle, second.selected->handle);
     }
   }

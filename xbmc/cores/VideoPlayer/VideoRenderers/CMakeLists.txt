@@ -3,6 +3,7 @@ set(SOURCES BaseRenderer.cpp
             OverlayRenderer.cpp
             OverlayRendererUtil.cpp
             PresentationScheduler.cpp
+            PresentationTimingSnapshot.cpp
             RenderCapture.cpp
             RenderFactory.cpp
             RenderFlags.cpp
@@ -15,6 +16,7 @@ set(HEADERS BaseRenderer.h
             OverlayRenderer.h
             OverlayRendererUtil.h
             PresentationScheduler.h
+            PresentationTimingSnapshot.h
             RenderCapture.h
             RenderFactory.h
             RenderFlags.h
