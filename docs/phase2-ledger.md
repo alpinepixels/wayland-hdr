@@ -1,7 +1,7 @@
 # Phase 2 Ledger
 
-- Current HEAD: `bd3ca80cf2`
-- Active slice: P2-07
+- Current HEAD: `6b343810d1`
+- Active work: Phase 3 deterministic presentation scheduler / ATC architecture
 
 ## P2-01 Typed renderer flush requests
 
@@ -57,11 +57,11 @@
 
 ## P2-07 Terminal retirement and renderer destruction
 
-- Status: ACTIVE
-- Commit: —
+- Status: COMPLETE
+- Commit: `6b343810d1`
 - Goal: Ensure terminal shutdown waits for producer quiescence and every physical owner to reach terminal disposition before renderer/backend destruction.
-- Tests: Pending.
-- Remaining risks: Outstanding `RETIRING` generations, scanout/fences, destructor fallback paths, and bounded shutdown behavior.
+- Tests: Focused shutdown tests: Release 10/10; ASan 10/10; TSan 10/10. The complete Release `kodi`/`kodi-wayland` build passed before the final focused correction.
+- Remaining risks: VAAPI/EGL and DRM/KMS hardware-backed terminal-completion smoke validation.
 
 ## P2-08 Stress, sanitizer and platform validation
 
@@ -69,4 +69,5 @@
 - Commit: —
 - Goal: Validate the completed lifecycle contract under stress, sanitizers, and supported platforms.
 - Tests: Pending repeated seek/reconfigure/shutdown stress, ASan, TSan, LeakSanitizer, and platform smoke tests.
-- Remaining risks: Unavailable hardware and platform paths require external validation.
+- Validation plan: Expensive foreign-platform validation is deferred until after Phase 3 and interface freeze. Cheap Linux-native compile, runtime, and sanitizer validation continues during Phase 3.
+- Remaining risks: Unavailable hardware and platform paths require external validation. The P2-06 Windows implementation remains preserved on branch `p2-windows-completion-pending-build`.
