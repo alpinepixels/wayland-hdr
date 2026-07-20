@@ -112,7 +112,9 @@ int CAEStreamParser::AddData(uint8_t* data,
   if (packetStartOffset)
     *packetStartOffset = 0;
 
-  if (size == 0)
+  bool processBufferedData =
+      size == 0 && !m_skipBytes && m_bufferSize > 0 && m_needBytes <= m_bufferSize;
+  if (size == 0 && !processBufferedData)
   {
     if (bufferSize)
       *bufferSize = 0;
@@ -146,20 +148,24 @@ int CAEStreamParser::AddData(uint8_t* data,
     unsigned int room = sizeof(m_buffer) - m_bufferSize;
     while (true)
     {
-      if (!size)
+      if (!size && !processBufferedData)
       {
         if (bufferSize)
           *bufferSize = 0;
         return consumed;
       }
 
-      unsigned int copy = std::min(room, size);
-      memcpy(m_buffer + m_bufferSize, data, copy);
-      m_bufferSize += copy;
-      consumed += copy;
-      data += copy;
-      size -= copy;
-      room -= copy;
+      if (size)
+      {
+        unsigned int copy = std::min(room, size);
+        memcpy(m_buffer + m_bufferSize, data, copy);
+        m_bufferSize += copy;
+        consumed += copy;
+        data += copy;
+        size -= copy;
+        room -= copy;
+      }
+      processBufferedData = false;
 
       if (m_needBytes > m_bufferSize)
         continue;

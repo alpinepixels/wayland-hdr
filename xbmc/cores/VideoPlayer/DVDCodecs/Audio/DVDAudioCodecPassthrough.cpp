@@ -199,6 +199,16 @@ bool CDVDAudioCodecPassthrough::AddData(const DemuxPacket &packet)
     memcpy(m_backlogBuffer + m_backlogSize, pData, iSize);
     m_backlogSize += iSize;
   }
+  else if (!m_dataSize)
+  {
+    m_dataSize = m_bufferSize;
+    uint64_t packetStartOffset{0};
+    m_parser.AddData(nullptr, 0, &m_buffer, &m_dataSize, &packetStartOffset);
+    if (m_dataSize)
+      m_outputPacketIdentity = GetPacketIdentity(packetStartOffset);
+    PrunePacketSpans();
+    m_bufferSize = std::max(m_bufferSize, m_dataSize);
+  }
 
   if (!m_dataSize)
     return true;

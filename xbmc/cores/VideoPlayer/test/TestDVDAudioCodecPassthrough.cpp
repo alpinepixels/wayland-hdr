@@ -46,6 +46,32 @@ std::array<uint8_t, 16> MakeEac3Frame(uint8_t marker)
   frame[8] = marker;
   return frame;
 }
+
+std::array<uint8_t, 40> MakeTrueHdMajorSyncFrame(uint16_t frameTime)
+{
+  std::array<uint8_t, 40> frame{};
+  frame[1] = 20; // 40-byte access unit, encoded as 16-bit words.
+  frame[2] = static_cast<uint8_t>(frameTime >> 8);
+  frame[3] = static_cast<uint8_t>(frameTime);
+  frame[4] = 0xf8;
+  frame[5] = 0x72;
+  frame[6] = 0x6f;
+  frame[7] = 0xba;
+  frame[9] = 1; // Two-channel presentation through the fallback channel map.
+
+  AVCRC crcTable[1024];
+  EXPECT_EQ(av_crc_init(crcTable, 0, 16, 0x2d, sizeof(crcTable)), 0);
+  const uint16_t crc = av_crc(crcTable, 0, frame.data() + 4, 24);
+  frame[30] = static_cast<uint8_t>(crc);
+  frame[31] = static_cast<uint8_t>(crc >> 8);
+  return frame;
+}
+
+class CRawPassthroughProcessInfo : public CProcessInfo
+{
+public:
+  bool WantsRawPassthrough() override { return true; }
+};
 } // unnamed namespace
 
 TEST(TestDVDAudioCodecPassthrough, SplitFramePreservesFirstContributingPacketIdentity)
@@ -202,4 +228,127 @@ TEST(TestDVDAudioCodecPassthrough, BacklogOutputIsNotOverwrittenByNewerInput)
     break;
   }
   EXPECT_TRUE(foundNewerOutput);
+}
+
+TEST(TestDVDAudioCodecPassthrough, MultipleFramesPreservePacketIdentity)
+{
+  std::unique_ptr<CProcessInfo> processInfo{CProcessInfo::CreateInstance()};
+  CDVDAudioCodecPassthrough codec{*processInfo, CAEStreamInfo::STREAM_TYPE_EAC3};
+  CDVDStreamInfo hints;
+  CDVDCodecOptions options;
+  ASSERT_TRUE(codec.Open(hints, options));
+
+  std::vector<uint8_t> packetData;
+  const auto firstFrame = MakeEac3Frame(0xa1);
+  const auto secondFrame = MakeEac3Frame(0xa2);
+  const auto followingHeader = MakeEac3Frame(0xa3);
+  packetData.insert(packetData.end(), firstFrame.begin(), firstFrame.end());
+  packetData.insert(packetData.end(), secondFrame.begin(), secondFrame.end());
+  packetData.insert(packetData.end(), followingHeader.begin(), followingHeader.begin() + 8);
+
+  constexpr AudioPacketIdentity identity{111, 18};
+  DemuxPacket packet = MakePacket(packetData.data(), packetData.size(), identity);
+  ASSERT_TRUE(codec.AddData(packet));
+
+  for (const uint8_t marker : {0xa1, 0xa2})
+  {
+    DVDAudioFrame output{};
+    codec.GetData(output);
+    ASSERT_GT(output.nb_frames, 0u);
+    ASSERT_NE(output.data[0], nullptr);
+    EXPECT_EQ(output.data[0][8], marker);
+    EXPECT_EQ(output.packetIdentity, identity);
+  }
+}
+
+TEST(TestDVDAudioCodecPassthrough, TrueHdRawBurstPreservesFirstContributorIdentity)
+{
+  CRawPassthroughProcessInfo processInfo;
+  CDVDAudioCodecPassthrough codec{processInfo, CAEStreamInfo::STREAM_TYPE_TRUEHD};
+  CDVDStreamInfo hints;
+  CDVDCodecOptions options;
+  ASSERT_TRUE(codec.Open(hints, options));
+
+  constexpr AudioPacketIdentity firstIdentity{121, 19};
+  constexpr AudioPacketIdentity laterIdentity{122, 19};
+  for (unsigned int index = 0; index < 24; ++index)
+  {
+    auto accessUnit = MakeTrueHdMajorSyncFrame(static_cast<uint16_t>(index * 40));
+    DemuxPacket packet = MakePacket(accessUnit.data(), accessUnit.size(),
+                                    index == 0 ? firstIdentity : laterIdentity);
+    ASSERT_TRUE(codec.AddData(packet));
+
+    DVDAudioFrame output{};
+    codec.GetData(output);
+    if (index < 23)
+    {
+      EXPECT_EQ(output.nb_frames, 0u);
+      EXPECT_FALSE(output.packetIdentity.IsValid());
+      continue;
+    }
+
+    ASSERT_GT(output.nb_frames, 0u);
+    EXPECT_EQ(output.packetIdentity, firstIdentity);
+  }
+}
+
+TEST(TestDVDAudioCodecPassthrough, TrueHdRawBurstPreservesInvalidFirstContributor)
+{
+  CRawPassthroughProcessInfo processInfo;
+  CDVDAudioCodecPassthrough codec{processInfo, CAEStreamInfo::STREAM_TYPE_TRUEHD};
+  CDVDStreamInfo hints;
+  CDVDCodecOptions options;
+  ASSERT_TRUE(codec.Open(hints, options));
+
+  constexpr AudioPacketIdentity laterIdentity{132, 20};
+  for (unsigned int index = 0; index < 24; ++index)
+  {
+    auto accessUnit = MakeTrueHdMajorSyncFrame(static_cast<uint16_t>(index * 40));
+    DemuxPacket packet =
+        MakePacket(accessUnit.data(), accessUnit.size(), index == 0 ? AudioPacketIdentity{}
+                                                                   : laterIdentity);
+    ASSERT_TRUE(codec.AddData(packet));
+
+    DVDAudioFrame output{};
+    codec.GetData(output);
+    if (index < 23)
+      continue;
+
+    ASSERT_GT(output.nb_frames, 0u);
+    EXPECT_FALSE(output.packetIdentity.IsValid());
+    EXPECT_NE(output.packetIdentity, laterIdentity);
+  }
+}
+
+TEST(TestDVDAudioCodecPassthrough, TrueHdMatBurstPreservesFirstContributorIdentity)
+{
+  std::unique_ptr<CProcessInfo> processInfo{CProcessInfo::CreateInstance()};
+  CDVDAudioCodecPassthrough codec{*processInfo, CAEStreamInfo::STREAM_TYPE_TRUEHD};
+  CDVDStreamInfo hints;
+  CDVDCodecOptions options;
+  ASSERT_TRUE(codec.Open(hints, options));
+
+  constexpr AudioPacketIdentity firstIdentity{151, 22};
+  constexpr AudioPacketIdentity laterIdentity{152, 22};
+  bool emitted{false};
+  for (unsigned int index = 0; index < 32 && !emitted; ++index)
+  {
+    auto accessUnit = MakeTrueHdMajorSyncFrame(static_cast<uint16_t>(index * 40));
+    DemuxPacket packet = MakePacket(accessUnit.data(), accessUnit.size(),
+                                    index == 0 ? firstIdentity : laterIdentity);
+    ASSERT_TRUE(codec.AddData(packet));
+
+    DVDAudioFrame output{};
+    codec.GetData(output);
+    if (output.nb_frames == 0)
+    {
+      EXPECT_FALSE(output.packetIdentity.IsValid());
+      continue;
+    }
+
+    EXPECT_EQ(output.nb_frames, 61440u);
+    EXPECT_EQ(output.packetIdentity, firstIdentity);
+    emitted = true;
+  }
+  EXPECT_TRUE(emitted);
 }

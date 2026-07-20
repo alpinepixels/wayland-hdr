@@ -162,3 +162,46 @@ TEST(TestVideoPlayerAudioTimelineAdmission, PartialContinuationDoesNotRequestNew
 
   EXPECT_TRUE(IsPendingDecodedAudioFrame(audioframe));
 }
+
+TEST(TestVideoPlayerAudioTimelineAdmission, TimelineAdvanceRejectsOldOutputBeforeSideEffects)
+{
+  uint64_t activeTimelineGeneration{29};
+  DVDAudioFrame oldPendingFrame{};
+  oldPendingFrame.nb_frames = 17;
+  oldPendingFrame.framesOut = 3;
+  oldPendingFrame.packetIdentity = {201, activeTimelineGeneration};
+  ASSERT_TRUE(ApplyDecodedAudioFrameAdmissionResult(
+      oldPendingFrame,
+      Classify(oldPendingFrame.packetIdentity, activeTimelineGeneration, Capability::AVAILABLE)));
+
+  ++activeTimelineGeneration;
+  unsigned int sinkSubmissions{0};
+  unsigned int syncTransitions{0};
+  double errorAdjustment{7.5};
+
+  ASSERT_FALSE(ApplyDecodedAudioFrameAdmissionResult(
+      oldPendingFrame,
+      Classify(oldPendingFrame.packetIdentity, activeTimelineGeneration, Capability::AVAILABLE)));
+  EXPECT_EQ(oldPendingFrame.nb_frames, 0u);
+  EXPECT_EQ(oldPendingFrame.framesOut, 0u);
+  EXPECT_FALSE(oldPendingFrame.packetIdentity.IsValid());
+  EXPECT_EQ(sinkSubmissions, 0u);
+  EXPECT_EQ(syncTransitions, 0u);
+  EXPECT_DOUBLE_EQ(errorAdjustment, 7.5);
+
+  DVDAudioFrame currentFrame{};
+  currentFrame.nb_frames = 19;
+  currentFrame.packetIdentity = {202, activeTimelineGeneration};
+  ASSERT_TRUE(ApplyDecodedAudioFrameAdmissionResult(
+      currentFrame,
+      Classify(currentFrame.packetIdentity, activeTimelineGeneration, Capability::AVAILABLE)));
+
+  ++sinkSubmissions;
+  ++syncTransitions;
+  errorAdjustment = 0.0;
+  EXPECT_EQ(sinkSubmissions, 1u);
+  EXPECT_EQ(syncTransitions, 1u);
+  EXPECT_DOUBLE_EQ(errorAdjustment, 0.0);
+  EXPECT_EQ(currentFrame.packetIdentity,
+            (AudioPacketIdentity{202, activeTimelineGeneration}));
+}

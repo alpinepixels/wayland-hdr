@@ -269,3 +269,56 @@ TEST(TestDVDAudioCodecFFmpeg, DelayedOutputPreservesPacketIdentity)
   }
 #endif
 }
+
+TEST(TestDVDAudioCodecFFmpeg, DrainPreservesDelayedPacketIdentityAndResetClearsState)
+{
+#if LIBAVCODEC_VERSION_MAJOR < 60
+  GTEST_SKIP() << "FFmpeg COPY_OPAQUE is unavailable";
+#else
+  std::unique_ptr<CProcessInfo> processInfo{CProcessInfo::CreateInstance()};
+  CDVDAudioCodecFFmpeg codec{*processInfo};
+  CDVDStreamInfo hints = MakeWmaV2Hints();
+  CDVDCodecOptions options;
+  ASSERT_TRUE(codec.Open(hints, options));
+
+  auto encodedPacket = MakeWmaV2SilencePacket();
+  constexpr std::array<AudioPacketIdentity, 2> identities{
+      AudioPacketIdentity{141, 21}, AudioPacketIdentity{142, 21}};
+  for (const auto& identity : identities)
+  {
+    DemuxPacket packet;
+    packet.pData = encodedPacket.data();
+    packet.iSize = encodedPacket.size();
+    packet.pts = DVD_NOPTS_VALUE;
+    packet.dts = DVD_NOPTS_VALUE;
+    packet.m_packetSequence = identity.packetSequence;
+    packet.m_timelineGeneration = identity.timelineGeneration;
+    ASSERT_TRUE(codec.AddData(packet));
+
+    DVDAudioFrame noOutput{};
+    codec.GetData(noOutput);
+    EXPECT_EQ(noOutput.nb_frames, 0u);
+    EXPECT_FALSE(noOutput.packetIdentity.IsValid());
+  }
+
+  DemuxPacket drainPacket;
+  ASSERT_TRUE(codec.AddData(drainPacket));
+
+  DVDAudioFrame drainedOutput{};
+  for (unsigned int attempt = 0; attempt < 4 && drainedOutput.nb_frames == 0; ++attempt)
+    codec.GetData(drainedOutput);
+  ASSERT_GT(drainedOutput.nb_frames, 0u);
+  EXPECT_EQ(drainedOutput.packetIdentity, identities.back());
+
+  DVDAudioFrame exhaustedDrain{};
+  codec.GetData(exhaustedDrain);
+  EXPECT_EQ(exhaustedDrain.nb_frames, 0u);
+  EXPECT_FALSE(exhaustedDrain.packetIdentity.IsValid());
+
+  codec.Reset();
+  DVDAudioFrame afterReset{};
+  codec.GetData(afterReset);
+  EXPECT_EQ(afterReset.nb_frames, 0u);
+  EXPECT_FALSE(afterReset.packetIdentity.IsValid());
+#endif
+}
