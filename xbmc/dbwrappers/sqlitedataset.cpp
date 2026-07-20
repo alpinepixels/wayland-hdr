@@ -19,6 +19,7 @@
 #include "utils/log.h"
 
 #include <chrono>
+#include <memory>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -338,7 +339,9 @@ int SqliteDatabase::connect(bool create)
     int flags = SQLITE_OPEN_READWRITE;
     if (create)
       flags |= SQLITE_OPEN_CREATE;
-    int errorCode = sqlite3_open_v2(db_fullpath.c_str(), &conn, flags, nullptr);
+    sqlite3* handle{nullptr};
+    int errorCode = sqlite3_open_v2(db_fullpath.c_str(), &handle, flags, nullptr);
+    std::unique_ptr<sqlite3, decltype(&sqlite3_close)> provisionalConnection(handle, sqlite3_close);
     if (errorCode == SQLITE_CANTOPEN)
     {
       if (create)
@@ -353,24 +356,27 @@ int SqliteDatabase::connect(bool create)
     }
     else if (errorCode == SQLITE_OK)
     {
-      sqlite3_extended_result_codes(conn, 1);
-      sqlite3_busy_handler(conn, busy_callback, nullptr);
+      sqlite3_extended_result_codes(provisionalConnection.get(), 1);
+      sqlite3_busy_handler(provisionalConnection.get(), busy_callback, nullptr);
       static const char* sqlcmd{"PRAGMA empty_result_callbacks=ON"};
-      if (setErr(sqlite3_exec(getHandle(), sqlcmd, nullptr, nullptr, nullptr), sqlcmd) != SQLITE_OK)
+      if (setErr(sqlite3_exec(provisionalConnection.get(), sqlcmd, nullptr, nullptr, nullptr),
+                 sqlcmd) != SQLITE_OK)
       {
         throw DbErrors("%s", getErrorMsg());
       }
-      else if (sqlite3_db_readonly(conn, nullptr) == 1)
+      else if (sqlite3_db_readonly(provisionalConnection.get(), nullptr) == 1)
       {
         CLog::Log(LOGFATAL, "SqliteDatabase: {} is read only", db_fullpath);
         throw std::runtime_error("SqliteDatabase: " + db_fullpath + " is read only");
       }
-      errorCode = sqlite3_create_collation(conn, "ALPHANUM", SQLITE_UTF8, 0, AlphaNumericCollation);
+      errorCode = sqlite3_create_collation(provisionalConnection.get(), "ALPHANUM", SQLITE_UTF8, 0,
+                                           AlphaNumericCollation);
       if (errorCode != SQLITE_OK)
       {
         CLog::Log(LOGFATAL, "SqliteDatabase: can not register collation");
         throw std::runtime_error("SqliteDatabase: can not register collation " + db_fullpath);
       }
+      conn = provisionalConnection.release();
       active = true;
       return DB_CONNECTION_OK;
     }
@@ -378,9 +384,6 @@ int SqliteDatabase::connect(bool create)
   catch (const DbErrors&)
   {
   }
-
-  sqlite3_close(conn);
-
   return DB_CONNECTION_NONE;
 }
 
