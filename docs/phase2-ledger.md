@@ -1,5 +1,8 @@
 # Phase 2 Ledger
 
+- Current HEAD: `858c6bbdc9`
+- Active slice: P2-04
+
 ## P2-01 Typed renderer flush requests
 
 - Status: COMPLETE
@@ -18,19 +21,19 @@
 
 ## P2-03 Configure reconfiguration transaction
 
-- Status: ACTIVE
-- Commit: —
+- Status: COMPLETE
+- Commit: `858c6bbdc9`
 - Goal: Define a generation-safe transaction for renderer configuration changes without admitting stale work or conflating logical retirement with physical completion.
-- Tests: Pending deterministic configure-overlap, rejection, cancellation, and generation tests.
-- Remaining risks: Current `Configure()` call chains may overlap producer admission and backend replacement.
+- Tests: Release 13/13; ASan 13/13; TSan 13/13; complete Release build passed.
+- Remaining risks: Legacy backends may defer renderer replacement when they cannot provide generation-qualified physical completion.
 
 ## P2-04 VAAPI release/GPU completion ordering
 
-- Status: PENDING
+- Status: ACTIVE
 - Commit: —
-- Goal: Make VAAPI release request and GPU completion ordering explicit and generation-qualified.
-- Tests: Pending VAAPI release/completion and stale-callback coverage.
-- Remaining risks: Logical retirement may precede demonstrable GPU completion.
+- Goal: Prove or correct VAAPI imported-texture unmap ordering relative to GL/GPU completion and produce generation-qualified release disposition.
+- Tests: Pending.
+- Remaining risks: Backend-specific completion semantics and asynchronous GPU ownership.
 
 ## P2-05 DRM PRIME/GLES completion contracts
 
