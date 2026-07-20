@@ -124,9 +124,11 @@ bool HasSameDolbyVisionDescription(const std::optional<DolbyVisionSourceDescript
     return true;
 
   return std::tie(left->profile, left->level, left->compatibilityId, left->baseLayerPresent,
-                  left->enhancementLayerPresent, left->residualRequirement) ==
+                  left->enhancementLayerPresent, left->residualRequirement,
+                  left->baseLayerCompatibility) ==
          std::tie(right->profile, right->level, right->compatibilityId, right->baseLayerPresent,
-                  right->enhancementLayerPresent, right->residualRequirement);
+                  right->enhancementLayerPresent, right->residualRequirement,
+                  right->baseLayerCompatibility);
 }
 } // unnamed namespace
 
@@ -247,7 +249,8 @@ bool VideoDynamicHdrMetadata::IsStructurallyValid() const
 
 bool DolbyVisionSourceDescription::IsStructurallyValid() const
 {
-  return true;
+  return baseLayerCompatibility != DolbyVisionBaseLayerCompatibility::HDR10_COMPATIBLE ||
+         (baseLayerPresent && residualRequirement == DolbyVisionResidualRequirement::NONE);
 }
 
 void VideoSourceColorState::Reset()
@@ -267,6 +270,12 @@ bool VideoSourceColorState::IsStructurallyValid() const
 
   if (dolbyVision && (!dolbyVision->IsStructurallyValid() ||
                       !MatchesDolbyVisionDescription(classification, *dolbyVision)))
+    return false;
+
+  if (dolbyVision &&
+      dolbyVision->baseLayerCompatibility == DolbyVisionBaseLayerCompatibility::HDR10_COMPATIBLE &&
+      (dolbyVision->enhancementLayerPresent || encoding.primaries != AVCOL_PRI_BT2020 ||
+       encoding.transfer != AVCOL_TRC_SMPTE2084 || encoding.matrix != AVCOL_SPC_BT2020_NCL))
     return false;
 
   if (!isDolbyVision && dynamicMetadata.dolbyVisionRpu.status != DynamicMetadataStatus::ABSENT)
@@ -477,6 +486,19 @@ const char* ToString(DolbyVisionResidualRequirement requirement)
   return "NONE";
 }
 
+const char* ToString(DolbyVisionBaseLayerCompatibility compatibility)
+{
+  switch (compatibility)
+  {
+    case DolbyVisionBaseLayerCompatibility::UNPROVEN:
+      return "UNPROVEN";
+    case DolbyVisionBaseLayerCompatibility::HDR10_COMPATIBLE:
+      return "HDR10_COMPATIBLE";
+  }
+
+  return "UNPROVEN";
+}
+
 std::string ToString(const VideoSourceColorState& state)
 {
   const char* pixelFormat = av_get_pix_fmt_name(state.layout.pixelFormat);
@@ -484,7 +506,7 @@ std::string ToString(const VideoSourceColorState& state)
       "source={} layout={} decoded={}x{} crop={}/{}/{}/{} visible={}x{} coded={}x{} "
       "pixfmt={} planes={} depth={}/{} prim={} trc={} "
       "matrix={} range={} chroma={} mastering={} light={} hdr10plus={}:{}:{} "
-      "hdr10plusRole={} doviRpu={}:{}:{} doviRpuRole={} dovi={} residual={}",
+      "hdr10plusRole={} doviRpu={}:{}:{} doviRpuRole={} dovi={} residual={} doviBase={}",
       ToString(state.classification), ToString(state.layout.kind), state.layout.decodedWidth,
       state.layout.decodedHeight, state.layout.cropLeft, state.layout.cropTop,
       state.layout.cropRight, state.layout.cropBottom, state.layout.visibleWidth,
@@ -503,7 +525,8 @@ std::string ToString(const VideoSourceColorState& state)
       state.dynamicMetadata.dolbyVisionRpu.sideDataPresent,
       state.dynamicMetadata.dolbyVisionRpu.payload.size(),
       ToString(state.dynamicMetadata.dolbyVisionRpu.role), state.dolbyVision.has_value(),
-      state.dolbyVision ? ToString(state.dolbyVision->residualRequirement) : "N/A");
+      state.dolbyVision ? ToString(state.dolbyVision->residualRequirement) : "N/A",
+      state.dolbyVision ? ToString(state.dolbyVision->baseLayerCompatibility) : "N/A");
 }
 
 std::string ToString(const QualifiedVideoSourceColorState& state)

@@ -54,8 +54,13 @@ VideoSourceColorState ValidDolbyVisionState(DynamicMetadataStatus status)
   state.dynamicMetadata.dolbyVisionRpu.sideDataPresent = true;
   if (status != DynamicMetadataStatus::MALFORMED)
     state.dynamicMetadata.dolbyVisionRpu.payload = {1, 2, 3};
-  state.dolbyVision =
-      DolbyVisionSourceDescription{5, 9, 0, true, false, DolbyVisionResidualRequirement::NONE};
+  state.dolbyVision = DolbyVisionSourceDescription{5,
+                                                   9,
+                                                   0,
+                                                   true,
+                                                   false,
+                                                   DolbyVisionResidualRequirement::NONE,
+                                                   DolbyVisionBaseLayerCompatibility::UNPROVEN};
   return state;
 }
 
@@ -172,6 +177,8 @@ TEST(TestVideoColorState, MalformedAndUnsupportedMetadataCanTravelButAreNotUsabl
 TEST(TestVideoColorState, DolbyVisionProfile81RequiresCompatibilityIdOne)
 {
   VideoSourceColorState state = ValidDolbyVisionState(DynamicMetadataStatus::VALID);
+  state.classification = VideoSourceClassification::DOLBY_VISION_PROFILE_7;
+  state.dolbyVision->profile = 7;
   state.classification = VideoSourceClassification::DOLBY_VISION_PROFILE_8_1;
   state.dolbyVision->profile = 8;
   state.dolbyVision->compatibilityId = 1;
@@ -180,6 +187,21 @@ TEST(TestVideoColorState, DolbyVisionProfile81RequiresCompatibilityIdOne)
   state.dolbyVision->compatibilityId = 0;
   EXPECT_FALSE(state.IsStructurallyValid());
   state.dolbyVision->compatibilityId = 2;
+  EXPECT_FALSE(state.IsStructurallyValid());
+}
+
+TEST(TestVideoColorState, Hdr10CompatibleBaseRequiresCompleteEncodingContract)
+{
+  VideoSourceColorState state = ValidDolbyVisionState(DynamicMetadataStatus::VALID);
+  state.dolbyVision->baseLayerCompatibility = DolbyVisionBaseLayerCompatibility::HDR10_COMPATIBLE;
+  EXPECT_TRUE(state.IsStructurallyValid());
+
+  state.encoding.primaries = AVCOL_PRI_BT709;
+  EXPECT_FALSE(state.IsStructurallyValid());
+
+  state = ValidDolbyVisionState(DynamicMetadataStatus::VALID);
+  state.dolbyVision->baseLayerCompatibility = DolbyVisionBaseLayerCompatibility::HDR10_COMPATIBLE;
+  state.dolbyVision->enhancementLayerPresent = true;
   EXPECT_FALSE(state.IsStructurallyValid());
 }
 
@@ -314,6 +336,7 @@ TEST(TestVideoColorState, FormattingIsExactAndDoesNotDumpMalformedPayload)
             "visible=3840x2160 coded=3840x2160 pixfmt=p010le planes=2 "
             "depth=10/16 prim=9 trc=16 matrix=9 range=LIMITED chroma=1 mastering=false "
             "light=true hdr10plus=ABSENT:false:0 hdr10plusRole=PRIMARY "
-            "doviRpu=MALFORMED:true:4 doviRpuRole=PRIMARY dovi=true residual=NONE");
+            "doviRpu=MALFORMED:true:4 doviRpuRole=PRIMARY dovi=true residual=NONE "
+            "doviBase=UNPROVEN");
   EXPECT_EQ(ToString(state).find("deadbeef"), std::string::npos);
 }

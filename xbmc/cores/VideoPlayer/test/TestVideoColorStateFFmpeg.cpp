@@ -177,24 +177,58 @@ TEST(TestVideoColorStateFFmpeg, ClassifiesDolbyVisionProfilesAndMissingRpu)
   VideoSourceColorState state =
       BuildVideoSourceColorState(*input.frame, *input.codec, input.stream);
   EXPECT_EQ(state.classification, VideoSourceClassification::DOLBY_VISION_PROFILE_5);
+  ASSERT_TRUE(state.dolbyVision);
+  EXPECT_EQ(state.dolbyVision->baseLayerCompatibility, DolbyVisionBaseLayerCompatibility::UNPROVEN);
   EXPECT_EQ(state.dynamicMetadata.dolbyVisionRpu.status, DynamicMetadataStatus::ABSENT);
   EXPECT_FALSE(state.HasUsableDynamicMetadata());
 
   SetDoviConfig(input.stream, 8, 1);
   state = BuildVideoSourceColorState(*input.frame, *input.codec, input.stream);
   EXPECT_EQ(state.classification, VideoSourceClassification::DOLBY_VISION_PROFILE_8_1);
+  ASSERT_TRUE(state.dolbyVision);
+  EXPECT_EQ(state.dolbyVision->baseLayerCompatibility,
+            DolbyVisionBaseLayerCompatibility::HDR10_COMPATIBLE);
 
   SetDoviConfig(input.stream, 7, 0);
   state = BuildVideoSourceColorState(*input.frame, *input.codec, input.stream);
   EXPECT_EQ(state.classification, VideoSourceClassification::DOLBY_VISION_PROFILE_7);
+  ASSERT_TRUE(state.dolbyVision);
+  EXPECT_EQ(state.dolbyVision->baseLayerCompatibility,
+            DolbyVisionBaseLayerCompatibility::HDR10_COMPATIBLE);
 
   SetDoviConfig(input.stream, 8, 2);
   state = BuildVideoSourceColorState(*input.frame, *input.codec, input.stream);
   EXPECT_EQ(state.classification, VideoSourceClassification::DOLBY_VISION_UNSUPPORTED);
+  ASSERT_TRUE(state.dolbyVision);
+  EXPECT_EQ(state.dolbyVision->baseLayerCompatibility, DolbyVisionBaseLayerCompatibility::UNPROVEN);
 
   SetDoviConfig(input.stream, 9, 0);
   state = BuildVideoSourceColorState(*input.frame, *input.codec, input.stream);
   EXPECT_EQ(state.classification, VideoSourceClassification::DOLBY_VISION_UNSUPPORTED);
+}
+
+TEST(TestVideoColorStateFFmpeg, BaseLayerCompatibilityRequiresCompleteNormalizedContract)
+{
+  FrameContext input;
+  input.SetPq();
+  SetDoviConfig(input.stream, 8, 1);
+
+  VideoSourceColorState state =
+      BuildVideoSourceColorState(*input.frame, *input.codec, input.stream);
+  ASSERT_TRUE(state.dolbyVision);
+  EXPECT_EQ(state.dolbyVision->baseLayerCompatibility,
+            DolbyVisionBaseLayerCompatibility::HDR10_COMPATIBLE);
+
+  input.frame->color_primaries = AVCOL_PRI_BT709;
+  state = BuildVideoSourceColorState(*input.frame, *input.codec, input.stream);
+  ASSERT_TRUE(state.dolbyVision);
+  EXPECT_EQ(state.dolbyVision->baseLayerCompatibility, DolbyVisionBaseLayerCompatibility::UNPROVEN);
+
+  input.frame->color_primaries = AVCOL_PRI_BT2020;
+  input.stream.dovi.el_present_flag = 1;
+  state = BuildVideoSourceColorState(*input.frame, *input.codec, input.stream);
+  ASSERT_TRUE(state.dolbyVision);
+  EXPECT_EQ(state.dolbyVision->baseLayerCompatibility, DolbyVisionBaseLayerCompatibility::UNPROVEN);
 }
 
 TEST(TestVideoColorStateFFmpeg, ReusedPictureTransitionsFromDoviToHdr10ThenSdr)

@@ -264,6 +264,22 @@ bool HasDoviConfiguration(const AVDOVIDecoderConfigurationRecord& config)
          config.bl_present_flag != 0;
 }
 
+DolbyVisionBaseLayerCompatibility ResolveDoviBaseLayerCompatibility(
+    const VideoSourceColorEncoding& encoding, const DolbyVisionSourceDescription& description)
+{
+  if (!description.baseLayerPresent || description.enhancementLayerPresent ||
+      description.residualRequirement != DolbyVisionResidualRequirement::NONE ||
+      encoding.primaries != AVCOL_PRI_BT2020 || encoding.transfer != AVCOL_TRC_SMPTE2084 ||
+      encoding.matrix != AVCOL_SPC_BT2020_NCL)
+    return DolbyVisionBaseLayerCompatibility::UNPROVEN;
+
+  if (description.profile == 7 || (description.profile == 8 && description.compatibilityId == 1) ||
+      description.compatibilityId == 1)
+    return DolbyVisionBaseLayerCompatibility::HDR10_COMPATIBLE;
+
+  return DolbyVisionBaseLayerCompatibility::UNPROVEN;
+}
+
 VideoSourceClassification ClassifySource(const VideoSourceColorEncoding& encoding,
                                          const VideoDynamicHdrMetadata& dynamicMetadata,
                                          const std::optional<DolbyVisionSourceDescription>& dovi,
@@ -502,6 +518,8 @@ VideoSourceColorState BuildVideoSourceColorState(const AVFrame& frame,
       if (header->disable_residual_flag == 0)
         description.residualRequirement = DolbyVisionResidualRequirement::REQUIRED;
     }
+    description.baseLayerCompatibility =
+        ResolveDoviBaseLayerCompatibility(state.encoding, description);
     state.dolbyVision = description;
   }
 
@@ -595,6 +613,10 @@ VideoSourceColorState BuildOpaqueVideoSourceColorState(uint32_t decodedWidth,
     description.compatibilityId = streamInfo.dovi.dv_bl_signal_compatibility_id;
     description.baseLayerPresent = streamInfo.dovi.bl_present_flag != 0;
     description.enhancementLayerPresent = streamInfo.dovi.el_present_flag != 0;
+    description.baseLayerCompatibility = ResolveDoviBaseLayerCompatibility(
+        {streamInfo.colorPrimaries, streamInfo.colorTransferCharacteristic, streamInfo.colorSpace,
+         ConvertRange(streamInfo.colorRange), AVCHROMA_LOC_UNSPECIFIED},
+        description);
     dovi = description;
     if (!description.baseLayerPresent)
       classification = VideoSourceClassification::DOLBY_VISION_UNSUPPORTED;

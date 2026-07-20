@@ -73,6 +73,12 @@ enum class DolbyVisionResidualRequirement
   REQUIRED,
 };
 
+enum class DolbyVisionBaseLayerCompatibility
+{
+  UNPROVEN,
+  HDR10_COMPATIBLE,
+};
+
 struct VideoSourceColorEncoding
 {
   AVColorPrimaries primaries{AVCOL_PRI_UNSPECIFIED};
@@ -209,6 +215,8 @@ struct DolbyVisionSourceDescription
   // This is an immutable source/decode fact, not a metadata validity or
   // processing-policy decision.
   DolbyVisionResidualRequirement residualRequirement{DolbyVisionResidualRequirement::NONE};
+  DolbyVisionBaseLayerCompatibility baseLayerCompatibility{
+      DolbyVisionBaseLayerCompatibility::UNPROVEN};
 
   [[nodiscard]] bool IsStructurallyValid() const;
 };
@@ -260,6 +268,7 @@ struct QualifiedVideoSourceColorState
 [[nodiscard]] const char* ToString(DynamicMetadataRole role);
 [[nodiscard]] const char* ToString(VideoSourceLayoutKind kind);
 [[nodiscard]] const char* ToString(DolbyVisionResidualRequirement requirement);
+[[nodiscard]] const char* ToString(DolbyVisionBaseLayerCompatibility compatibility);
 [[nodiscard]] std::string ToString(const VideoSourceColorState& state);
 [[nodiscard]] std::string ToString(const QualifiedVideoSourceColorState& state);
 

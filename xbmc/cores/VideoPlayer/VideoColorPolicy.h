@@ -1,0 +1,247 @@
+/*
+ *  Copyright (C) 2026 Team Kodi
+ *  This file is part of Kodi - https://kodi.tv
+ *
+ *  SPDX-License-Identifier: GPL-2.0-or-later
+ *  See LICENSES/README.md for more information.
+ */
+
+#pragma once
+
+#include "VideoColorState.h"
+
+#include <cstdint>
+#include <optional>
+
+class CHDRCapabilities;
+
+namespace KODI::VIDEO
+{
+
+enum class SourceImportCapability
+{
+  UNSUPPORTED,
+  OPAQUE_NATIVE_ONLY,
+  PROGRESSIVE_IMPORTABLE,
+  FIELD_AWARE_IMPORTABLE,
+};
+
+enum class DolbyVisionProcessingCapability
+{
+  NONE,
+  SINGLE_LAYER_NO_RESIDUAL,
+  NATIVE_PLATFORM,
+};
+
+enum class HlgProcessingCapability
+{
+  NONE,
+  CONVERT_TO_PQ,
+  CONVERT_TO_SDR,
+  CONVERT_TO_PQ_OR_SDR,
+};
+
+enum class HlgOutputCapability
+{
+  NONE,
+  NATIVE_END_TO_END,
+};
+
+enum class Hdr10PlusCapability
+{
+  NONE,
+  RETAIN_ONLY,
+  PROCESS,
+  NATIVE_OUTPUT,
+};
+
+enum class SourceScanMode
+{
+  PROGRESSIVE,
+  INTERLACED,
+};
+
+enum class RendererPreference
+{
+  AUTO,
+  DIRECT,
+  COLOR_PROCESSOR,
+  NATIVE_PLATFORM,
+};
+
+enum class HdrOutputPreference
+{
+  AUTO,
+  FORCE_HDR,
+  FORCE_SDR,
+};
+
+enum class DolbyVisionReshapePreference
+{
+  AUTO,
+  APPLY,
+  SKIP,
+};
+
+enum class VideoToneMapMethod
+{
+  OFF,
+  REINHARD,
+  ACES,
+  HABLE,
+};
+
+enum class ProcessingPath
+{
+  DIRECT,
+  COLOR_PROCESSOR,
+  NATIVE_PLATFORM,
+  NONE,
+};
+
+enum class DolbyVisionReshapeMode
+{
+  NONE,
+  REQUIRED,
+  OPTIONAL_APPLY,
+  OPTIONAL_SKIP,
+};
+
+enum class ToneMapMode
+{
+  NONE,
+  HDR_TO_SDR,
+  HLG_TO_PQ,
+  HLG_TO_SDR,
+};
+
+enum class DynamicMetadataMode
+{
+  NONE,
+  RETAIN_ONLY,
+  PROCESS,
+  NATIVE_OUTPUT,
+};
+
+enum class OutputEncoding
+{
+  SDR_BT709,
+  PQ_BT2020,
+  HLG_BT2020,
+  NATIVE_DOLBY_VISION,
+  INVALID,
+};
+
+enum class PolicyDisposition
+{
+  SUPPORTED,
+  SAFE_FALLBACK,
+  UNSUPPORTED,
+  INVALID_INPUT,
+};
+
+enum class PolicyReason
+{
+  NONE,
+  INVALID_SOURCE,
+  INVALID_CAPABILITY_GENERATION,
+  INVALID_SETTINGS_GENERATION,
+  UNKNOWN_SOURCE,
+  CONTRADICTORY_SOURCE,
+  SOURCE_IMPORT_UNAVAILABLE,
+  MANDATORY_DV_RESHAPE_UNAVAILABLE,
+  DV_RPU_ABSENT,
+  DV_RPU_UNVALIDATED,
+  DV_RPU_MALFORMED,
+  DV_RPU_UNSUPPORTED,
+  DV_RESIDUAL_REQUIRED,
+  DV_BASE_LAYER_NOT_PROVEN,
+  DV_BASE_LAYER_FALLBACK,
+  DV_OPTIONAL_RESHAPE_SKIPPED,
+  HDR_DISPLAY_UNAVAILABLE,
+  TONE_MAPPING_UNAVAILABLE,
+  HLG_NATIVE_OUTPUT_UNAVAILABLE,
+  HDR10_PLUS_PROCESSING_UNAVAILABLE,
+  HDR10_PLUS_OUTPUT_UNAVAILABLE,
+  NATIVE_PLATFORM_REQUIRED,
+  INTERLACED_PROCESSING_UNAVAILABLE,
+};
+
+struct RendererColorCapabilities
+{
+  uint64_t generation{0};
+  SourceImportCapability sourceImport{SourceImportCapability::UNSUPPORTED};
+  DolbyVisionProcessingCapability dolbyVision{DolbyVisionProcessingCapability::NONE};
+  HlgProcessingCapability hlg{HlgProcessingCapability::NONE};
+  Hdr10PlusCapability hdr10Plus{Hdr10PlusCapability::NONE};
+  bool pqToneMapping{false};
+  bool nativePlatformPresentation{false};
+};
+
+struct VideoColorPolicyInput
+{
+  const VideoSourceColorState& source;
+  SourceScanMode scanMode{SourceScanMode::PROGRESSIVE};
+};
+
+struct DisplayColorCapabilities
+{
+  uint64_t generation{0};
+  bool hdrEnabled{false};
+  bool pqBt2020{false};
+  HlgOutputCapability hlg{HlgOutputCapability::NONE};
+  bool hdr10Plus{false};
+  bool nativeDolbyVision{false};
+  std::optional<float> peakLuminanceNits;
+};
+
+struct VideoColorPolicySettings
+{
+  uint64_t generation{0};
+  RendererPreference rendererPreference{RendererPreference::AUTO};
+  HdrOutputPreference hdrOutputPreference{HdrOutputPreference::AUTO};
+  DolbyVisionReshapePreference p81ReshapePreference{DolbyVisionReshapePreference::AUTO};
+  VideoToneMapMethod toneMapMethod{VideoToneMapMethod::OFF};
+  float toneMapParameter{1.0F};
+};
+
+struct VideoProcessingColorState
+{
+  ProcessingPath path{ProcessingPath::NONE};
+  DolbyVisionReshapeMode dolbyVisionReshape{DolbyVisionReshapeMode::NONE};
+  ToneMapMode toneMap{ToneMapMode::NONE};
+  DynamicMetadataMode dynamicMetadata{DynamicMetadataMode::NONE};
+};
+
+struct VideoOutputColorState
+{
+  OutputEncoding encoding{OutputEncoding::INVALID};
+  std::optional<float> targetPeakLuminanceNits;
+  VideoStaticHdrMetadata staticMetadata;
+};
+
+struct VideoColorPolicyResult
+{
+  PolicyDisposition disposition{PolicyDisposition::INVALID_INPUT};
+  PolicyReason reason{PolicyReason::INVALID_SOURCE};
+  VideoProcessingColorState processing;
+  VideoOutputColorState desiredOutput;
+  uint64_t rendererGeneration{0};
+  uint64_t displayGeneration{0};
+  uint64_t settingsGeneration{0};
+};
+
+[[nodiscard]] VideoColorPolicyResult ResolveVideoColorPolicy(
+    const VideoColorPolicyInput& input,
+    const RendererColorCapabilities& renderer,
+    const DisplayColorCapabilities& display,
+    const VideoColorPolicySettings& settings);
+
+[[nodiscard]] DisplayColorCapabilities MakeDisplayColorCapabilities(
+    const CHDRCapabilities& capabilities,
+    uint64_t generation,
+    bool hdrEnabled,
+    HlgOutputCapability verifiedHlgOutput = HlgOutputCapability::NONE,
+    std::optional<float> peakLuminanceNits = std::nullopt);
+
+} // namespace KODI::VIDEO

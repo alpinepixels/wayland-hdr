@@ -1,0 +1,468 @@
+/*
+ *  Copyright (C) 2026 Team Kodi
+ *  This file is part of Kodi - https://kodi.tv
+ *
+ *  SPDX-License-Identifier: GPL-2.0-or-later
+ *  See LICENSES/README.md for more information.
+ */
+
+#include "cores/VideoPlayer/VideoColorPolicy.h"
+#include "utils/HDRCapabilities.h"
+
+#include <gtest/gtest.h>
+
+using namespace KODI::VIDEO;
+
+namespace
+{
+VideoSourceLayout Layout(VideoSourceLayoutKind kind = VideoSourceLayoutKind::SOFTWARE_PLANES)
+{
+  VideoSourceLayout layout;
+  layout.kind = kind;
+  layout.decodedWidth = layout.visibleWidth = layout.codedWidth = 3840;
+  layout.decodedHeight = layout.visibleHeight = layout.codedHeight = 2160;
+  if (kind != VideoSourceLayoutKind::PLATFORM_OPAQUE && kind != VideoSourceLayoutKind::UNKNOWN)
+  {
+    layout.pixelFormat = AV_PIX_FMT_P010LE;
+    layout.planeCount = 2;
+    layout.sampleDepth = 10;
+    layout.storageDepth = 16;
+  }
+  return layout;
+}
+
+OwnedDynamicMetadata Metadata(DynamicMetadataStatus status)
+{
+  OwnedDynamicMetadata metadata;
+  metadata.status = status;
+  metadata.sideDataPresent = status != DynamicMetadataStatus::ABSENT;
+  if (status == DynamicMetadataStatus::VALID || status == DynamicMetadataStatus::UNVALIDATED)
+    metadata.payload = {1, 2, 3};
+  return metadata;
+}
+
+VideoSourceColorState Source(VideoSourceClassification classification)
+{
+  VideoSourceColorState source;
+  source.classification = classification;
+  source.layout = Layout();
+  source.encoding = {AVCOL_PRI_BT709, AVCOL_TRC_BT709, AVCOL_SPC_BT709, VideoColorRange::LIMITED,
+                     AVCHROMA_LOC_LEFT};
+
+  switch (classification)
+  {
+    case VideoSourceClassification::HDR10:
+      source.encoding = {AVCOL_PRI_BT2020, AVCOL_TRC_SMPTE2084, AVCOL_SPC_BT2020_NCL,
+                         VideoColorRange::LIMITED, AVCHROMA_LOC_LEFT};
+      break;
+    case VideoSourceClassification::HDR10_PLUS:
+      source.encoding = {AVCOL_PRI_BT2020, AVCOL_TRC_SMPTE2084, AVCOL_SPC_BT2020_NCL,
+                         VideoColorRange::LIMITED, AVCHROMA_LOC_LEFT};
+      source.dynamicMetadata.hdr10Plus = Metadata(DynamicMetadataStatus::VALID);
+      break;
+    case VideoSourceClassification::HLG:
+      source.encoding = {AVCOL_PRI_BT2020, AVCOL_TRC_ARIB_STD_B67, AVCOL_SPC_BT2020_NCL,
+                         VideoColorRange::LIMITED, AVCHROMA_LOC_LEFT};
+      break;
+    case VideoSourceClassification::DOLBY_VISION_PROFILE_5:
+    case VideoSourceClassification::DOLBY_VISION_PROFILE_7:
+    case VideoSourceClassification::DOLBY_VISION_PROFILE_8_1:
+    case VideoSourceClassification::DOLBY_VISION_UNSUPPORTED:
+    {
+      source.encoding = {AVCOL_PRI_BT2020, AVCOL_TRC_SMPTE2084, AVCOL_SPC_BT2020_NCL,
+                         VideoColorRange::LIMITED, AVCHROMA_LOC_LEFT};
+      const uint8_t profile =
+          classification == VideoSourceClassification::DOLBY_VISION_PROFILE_5     ? 5
+          : classification == VideoSourceClassification::DOLBY_VISION_PROFILE_7   ? 7
+          : classification == VideoSourceClassification::DOLBY_VISION_PROFILE_8_1 ? 8
+                                                                                  : 9;
+      const uint8_t compatibilityId =
+          classification == VideoSourceClassification::DOLBY_VISION_PROFILE_8_1 ? 1 : 0;
+      source.dolbyVision =
+          DolbyVisionSourceDescription{profile,
+                                       9,
+                                       compatibilityId,
+                                       true,
+                                       false,
+                                       DolbyVisionResidualRequirement::NONE,
+                                       DolbyVisionBaseLayerCompatibility::UNPROVEN};
+      if (classification == VideoSourceClassification::DOLBY_VISION_PROFILE_7 ||
+          classification == VideoSourceClassification::DOLBY_VISION_PROFILE_8_1)
+      {
+        source.dolbyVision->baseLayerCompatibility =
+            DolbyVisionBaseLayerCompatibility::HDR10_COMPATIBLE;
+      }
+      source.dynamicMetadata.dolbyVisionRpu = Metadata(DynamicMetadataStatus::VALID);
+      break;
+    }
+    case VideoSourceClassification::UNKNOWN:
+      source.encoding = {};
+      break;
+    case VideoSourceClassification::CONTRADICTORY:
+    case VideoSourceClassification::SDR:
+      break;
+  }
+  return source;
+}
+
+RendererColorCapabilities Renderer()
+{
+  RendererColorCapabilities renderer;
+  renderer.generation = 11;
+  renderer.sourceImport = SourceImportCapability::PROGRESSIVE_IMPORTABLE;
+  renderer.dolbyVision = DolbyVisionProcessingCapability::SINGLE_LAYER_NO_RESIDUAL;
+  renderer.hlg = HlgProcessingCapability::CONVERT_TO_PQ_OR_SDR;
+  renderer.hdr10Plus = Hdr10PlusCapability::PROCESS;
+  renderer.pqToneMapping = true;
+  return renderer;
+}
+
+DisplayColorCapabilities HdrDisplay()
+{
+  DisplayColorCapabilities display;
+  display.generation = 12;
+  display.hdrEnabled = true;
+  display.pqBt2020 = true;
+  display.peakLuminanceNits = 1000.0F;
+  return display;
+}
+
+DisplayColorCapabilities SdrDisplay()
+{
+  DisplayColorCapabilities display;
+  display.generation = 12;
+  return display;
+}
+
+VideoColorPolicySettings Settings()
+{
+  VideoColorPolicySettings settings;
+  settings.generation = 13;
+  settings.toneMapMethod = VideoToneMapMethod::REINHARD;
+  return settings;
+}
+
+VideoColorPolicyResult Resolve(VideoSourceColorState source,
+                               RendererColorCapabilities renderer = Renderer(),
+                               DisplayColorCapabilities display = HdrDisplay(),
+                               VideoColorPolicySettings settings = Settings(),
+                               SourceScanMode scanMode = SourceScanMode::PROGRESSIVE)
+{
+  EXPECT_TRUE(source.IsStructurallyValid());
+  const auto result = ResolveVideoColorPolicy({source, scanMode}, renderer, display, settings);
+  EXPECT_EQ(result.rendererGeneration, renderer.generation);
+  EXPECT_EQ(result.displayGeneration, display.generation);
+  EXPECT_EQ(result.settingsGeneration, settings.generation);
+  if (result.disposition == PolicyDisposition::UNSUPPORTED ||
+      result.disposition == PolicyDisposition::INVALID_INPUT)
+  {
+    EXPECT_EQ(result.processing.path, ProcessingPath::NONE);
+    EXPECT_EQ(result.desiredOutput.encoding, OutputEncoding::INVALID);
+  }
+  return result;
+}
+} // unnamed namespace
+
+TEST(TestVideoColorPolicy, RepeatedResolutionIsDeterministicAndGenerationQualified)
+{
+  const auto source = Source(VideoSourceClassification::HDR10);
+  const auto first = Resolve(source);
+  const auto second = Resolve(source);
+  EXPECT_EQ(first.disposition, second.disposition);
+  EXPECT_EQ(first.reason, second.reason);
+  EXPECT_EQ(first.processing.path, second.processing.path);
+  EXPECT_EQ(first.desiredOutput.encoding, second.desiredOutput.encoding);
+  EXPECT_EQ(first.rendererGeneration, 11U);
+  EXPECT_EQ(first.displayGeneration, 12U);
+  EXPECT_EQ(first.settingsGeneration, 13U);
+  EXPECT_TRUE(HasSameSemanticSourceState(source, Source(VideoSourceClassification::HDR10)));
+}
+
+TEST(TestVideoColorPolicy, InvalidInputsAreTyped)
+{
+  auto source = Source(VideoSourceClassification::HDR10);
+  source.layout.decodedWidth = 0;
+  const auto invalidSource = ResolveVideoColorPolicy({source, SourceScanMode::PROGRESSIVE},
+                                                     Renderer(), HdrDisplay(), Settings());
+  EXPECT_EQ(invalidSource.reason, PolicyReason::INVALID_SOURCE);
+  EXPECT_EQ(invalidSource.processing.path, ProcessingPath::NONE);
+  EXPECT_EQ(invalidSource.desiredOutput.encoding, OutputEncoding::INVALID);
+  EXPECT_EQ(invalidSource.rendererGeneration, Renderer().generation);
+  EXPECT_EQ(invalidSource.displayGeneration, HdrDisplay().generation);
+  EXPECT_EQ(invalidSource.settingsGeneration, Settings().generation);
+
+  auto renderer = Renderer();
+  renderer.generation = 0;
+  EXPECT_EQ(Resolve(Source(VideoSourceClassification::HDR10), renderer).reason,
+            PolicyReason::INVALID_CAPABILITY_GENERATION);
+
+  auto display = HdrDisplay();
+  display.generation = 0;
+  EXPECT_EQ(Resolve(Source(VideoSourceClassification::HDR10), Renderer(), display).reason,
+            PolicyReason::INVALID_CAPABILITY_GENERATION);
+
+  auto settings = Settings();
+  settings.generation = 0;
+  EXPECT_EQ(
+      Resolve(Source(VideoSourceClassification::HDR10), Renderer(), HdrDisplay(), settings).reason,
+      PolicyReason::INVALID_SETTINGS_GENERATION);
+}
+
+TEST(TestVideoColorPolicy, UnknownAndContradictoryAreUnsupported)
+{
+  EXPECT_EQ(Resolve(Source(VideoSourceClassification::UNKNOWN)).reason,
+            PolicyReason::UNKNOWN_SOURCE);
+  EXPECT_EQ(Resolve(Source(VideoSourceClassification::CONTRADICTORY)).reason,
+            PolicyReason::CONTRADICTORY_SOURCE);
+}
+
+TEST(TestVideoColorPolicy, SdrIsDirectAndNeverPromotedToHdr)
+{
+  const auto result = Resolve(Source(VideoSourceClassification::SDR));
+  EXPECT_EQ(result.disposition, PolicyDisposition::SUPPORTED);
+  EXPECT_EQ(result.processing.path, ProcessingPath::DIRECT);
+  EXPECT_EQ(result.desiredOutput.encoding, OutputEncoding::SDR_BT709);
+}
+
+TEST(TestVideoColorPolicy, Hdr10DirectToneMappedAndUnsupportedPathsAreDistinct)
+{
+  auto result = Resolve(Source(VideoSourceClassification::HDR10));
+  EXPECT_EQ(result.desiredOutput.encoding, OutputEncoding::PQ_BT2020);
+  EXPECT_EQ(result.processing.path, ProcessingPath::DIRECT);
+
+  auto settings = Settings();
+  settings.hdrOutputPreference = HdrOutputPreference::FORCE_SDR;
+  result = Resolve(Source(VideoSourceClassification::HDR10), Renderer(), HdrDisplay(), settings);
+  EXPECT_EQ(result.processing.toneMap, ToneMapMode::HDR_TO_SDR);
+  EXPECT_EQ(result.desiredOutput.encoding, OutputEncoding::SDR_BT709);
+
+  auto renderer = Renderer();
+  renderer.pqToneMapping = false;
+  result = Resolve(Source(VideoSourceClassification::HDR10), renderer, SdrDisplay());
+  EXPECT_EQ(result.disposition, PolicyDisposition::UNSUPPORTED);
+  EXPECT_EQ(result.reason, PolicyReason::TONE_MAPPING_UNAVAILABLE);
+}
+
+TEST(TestVideoColorPolicy, Hdr10PlusProcessingNativeAndStaticFallbackAreExplicit)
+{
+  auto source = Source(VideoSourceClassification::HDR10_PLUS);
+  auto result = Resolve(source);
+  EXPECT_EQ(result.processing.dynamicMetadata, DynamicMetadataMode::PROCESS);
+
+  auto renderer = Renderer();
+  renderer.hdr10Plus = Hdr10PlusCapability::NATIVE_OUTPUT;
+  renderer.nativePlatformPresentation = true;
+  auto display = HdrDisplay();
+  display.hdr10Plus = true;
+  result = Resolve(source, renderer, display);
+  EXPECT_EQ(result.processing.dynamicMetadata, DynamicMetadataMode::NATIVE_OUTPUT);
+
+  renderer.hdr10Plus = Hdr10PlusCapability::RETAIN_ONLY;
+  renderer.nativePlatformPresentation = false;
+  result = Resolve(source, renderer, HdrDisplay());
+  EXPECT_EQ(result.disposition, PolicyDisposition::SAFE_FALLBACK);
+  EXPECT_EQ(result.processing.dynamicMetadata, DynamicMetadataMode::RETAIN_ONLY);
+  EXPECT_NE(result.processing.dynamicMetadata, DynamicMetadataMode::PROCESS);
+  EXPECT_NE(result.processing.dynamicMetadata, DynamicMetadataMode::NATIVE_OUTPUT);
+}
+
+TEST(TestVideoColorPolicy, HlgRequiresAProvenNativeOrConversionPath)
+{
+  auto source = Source(VideoSourceClassification::HLG);
+  auto display = HdrDisplay();
+  display.hlg = HlgOutputCapability::NATIVE_END_TO_END;
+  auto result = Resolve(source, Renderer(), display);
+  EXPECT_EQ(result.desiredOutput.encoding, OutputEncoding::HLG_BT2020);
+  EXPECT_EQ(result.processing.path, ProcessingPath::DIRECT);
+
+  result = Resolve(source);
+  EXPECT_EQ(result.processing.toneMap, ToneMapMode::HLG_TO_PQ);
+  EXPECT_EQ(result.desiredOutput.encoding, OutputEncoding::PQ_BT2020);
+
+  result = Resolve(source, Renderer(), SdrDisplay());
+  EXPECT_EQ(result.processing.toneMap, ToneMapMode::HLG_TO_SDR);
+
+  auto renderer = Renderer();
+  renderer.hlg = HlgProcessingCapability::NONE;
+  result = Resolve(source, renderer);
+  EXPECT_EQ(result.disposition, PolicyDisposition::UNSUPPORTED);
+  EXPECT_EQ(result.reason, PolicyReason::HLG_NATIVE_OUTPUT_UNAVAILABLE);
+}
+
+TEST(TestVideoColorPolicy, Profile5RequiresUsableRpuAndMandatoryReshape)
+{
+  auto source = Source(VideoSourceClassification::DOLBY_VISION_PROFILE_5);
+  auto result = Resolve(source);
+  EXPECT_EQ(result.processing.path, ProcessingPath::COLOR_PROCESSOR);
+  EXPECT_EQ(result.processing.dolbyVisionReshape, DolbyVisionReshapeMode::REQUIRED);
+  EXPECT_NE(result.desiredOutput.encoding, OutputEncoding::NATIVE_DOLBY_VISION);
+
+  for (const auto [status, reason] :
+       {std::pair{DynamicMetadataStatus::ABSENT, PolicyReason::DV_RPU_ABSENT},
+        std::pair{DynamicMetadataStatus::UNVALIDATED, PolicyReason::DV_RPU_UNVALIDATED},
+        std::pair{DynamicMetadataStatus::MALFORMED, PolicyReason::DV_RPU_MALFORMED},
+        std::pair{DynamicMetadataStatus::UNSUPPORTED, PolicyReason::DV_RPU_UNSUPPORTED}})
+  {
+    source.dynamicMetadata.dolbyVisionRpu = Metadata(status);
+    result = Resolve(source);
+    EXPECT_EQ(result.disposition, PolicyDisposition::UNSUPPORTED);
+    EXPECT_EQ(result.reason, reason);
+    EXPECT_EQ(result.desiredOutput.encoding, OutputEncoding::INVALID);
+  }
+
+  source = Source(VideoSourceClassification::DOLBY_VISION_PROFILE_5);
+  auto renderer = Renderer();
+  renderer.dolbyVision = DolbyVisionProcessingCapability::NONE;
+  result = Resolve(source, renderer);
+  EXPECT_EQ(result.reason, PolicyReason::MANDATORY_DV_RESHAPE_UNAVAILABLE);
+}
+
+TEST(TestVideoColorPolicy, Profile5NativePathIsExplicit)
+{
+  auto source = Source(VideoSourceClassification::DOLBY_VISION_PROFILE_5);
+  source.layout = Layout(VideoSourceLayoutKind::PLATFORM_OPAQUE);
+  auto renderer = Renderer();
+  renderer.sourceImport = SourceImportCapability::OPAQUE_NATIVE_ONLY;
+  renderer.dolbyVision = DolbyVisionProcessingCapability::NATIVE_PLATFORM;
+  renderer.nativePlatformPresentation = true;
+  auto display = HdrDisplay();
+  display.nativeDolbyVision = true;
+  const auto result = Resolve(source, renderer, display);
+  EXPECT_EQ(result.processing.path, ProcessingPath::NATIVE_PLATFORM);
+  EXPECT_EQ(result.desiredOutput.encoding, OutputEncoding::NATIVE_DOLBY_VISION);
+}
+
+TEST(TestVideoColorPolicy, Profile7NeverMergesResidualAndNeedsProvenBase)
+{
+  auto source = Source(VideoSourceClassification::DOLBY_VISION_PROFILE_7);
+  source.dolbyVision->residualRequirement = DolbyVisionResidualRequirement::REQUIRED;
+  source.dolbyVision->baseLayerCompatibility = DolbyVisionBaseLayerCompatibility::UNPROVEN;
+  EXPECT_EQ(Resolve(source).reason, PolicyReason::DV_RESIDUAL_REQUIRED);
+
+  source = Source(VideoSourceClassification::DOLBY_VISION_PROFILE_7);
+  auto result = Resolve(source);
+  EXPECT_EQ(result.disposition, PolicyDisposition::SAFE_FALLBACK);
+  EXPECT_EQ(result.desiredOutput.encoding, OutputEncoding::PQ_BT2020);
+
+  source.encoding.transfer = AVCOL_TRC_UNSPECIFIED;
+  source.dolbyVision->baseLayerCompatibility = DolbyVisionBaseLayerCompatibility::UNPROVEN;
+  EXPECT_EQ(Resolve(source).reason, PolicyReason::DV_BASE_LAYER_NOT_PROVEN);
+}
+
+TEST(TestVideoColorPolicy, Profile81RecordsApplyAndSkip)
+{
+  const auto source = Source(VideoSourceClassification::DOLBY_VISION_PROFILE_8_1);
+  auto result = Resolve(source);
+  EXPECT_EQ(result.processing.dolbyVisionReshape, DolbyVisionReshapeMode::OPTIONAL_APPLY);
+
+  auto settings = Settings();
+  settings.p81ReshapePreference = DolbyVisionReshapePreference::APPLY;
+  result = Resolve(source, Renderer(), HdrDisplay(), settings);
+  EXPECT_EQ(result.processing.dolbyVisionReshape, DolbyVisionReshapeMode::OPTIONAL_APPLY);
+
+  settings.p81ReshapePreference = DolbyVisionReshapePreference::SKIP;
+  result = Resolve(source, Renderer(), HdrDisplay(), settings);
+  EXPECT_EQ(result.disposition, PolicyDisposition::SAFE_FALLBACK);
+  EXPECT_EQ(result.processing.dolbyVisionReshape, DolbyVisionReshapeMode::OPTIONAL_SKIP);
+
+  auto renderer = Renderer();
+  renderer.dolbyVision = DolbyVisionProcessingCapability::NONE;
+  result = Resolve(source, renderer);
+  EXPECT_EQ(result.processing.dolbyVisionReshape, DolbyVisionReshapeMode::OPTIONAL_SKIP);
+  EXPECT_EQ(result.desiredOutput.encoding, OutputEncoding::PQ_BT2020);
+
+  settings = Settings();
+  settings.p81ReshapePreference = DolbyVisionReshapePreference::APPLY;
+  result = Resolve(source, renderer, HdrDisplay(), settings);
+  EXPECT_EQ(result.disposition, PolicyDisposition::UNSUPPORTED);
+  EXPECT_EQ(result.reason, PolicyReason::MANDATORY_DV_RESHAPE_UNAVAILABLE);
+
+  for (const auto status : {DynamicMetadataStatus::ABSENT, DynamicMetadataStatus::MALFORMED})
+  {
+    auto missingSource = source;
+    missingSource.dynamicMetadata.dolbyVisionRpu = Metadata(status);
+    result = Resolve(missingSource);
+    EXPECT_EQ(result.disposition, PolicyDisposition::SAFE_FALLBACK);
+    EXPECT_EQ(result.processing.dolbyVisionReshape, DolbyVisionReshapeMode::OPTIONAL_SKIP);
+
+    result = Resolve(missingSource, Renderer(), HdrDisplay(), settings);
+    EXPECT_EQ(result.disposition, PolicyDisposition::UNSUPPORTED);
+  }
+}
+
+TEST(TestVideoColorPolicy, UnsupportedDolbyVisionNeedsExplicitCompatibleBase)
+{
+  auto source = Source(VideoSourceClassification::DOLBY_VISION_UNSUPPORTED);
+  EXPECT_EQ(Resolve(source).reason, PolicyReason::DV_BASE_LAYER_NOT_PROVEN);
+  source.dolbyVision->baseLayerCompatibility = DolbyVisionBaseLayerCompatibility::HDR10_COMPATIBLE;
+  const auto result = Resolve(source);
+  EXPECT_EQ(result.disposition, PolicyDisposition::SAFE_FALLBACK);
+  EXPECT_EQ(result.desiredOutput.encoding, OutputEncoding::PQ_BT2020);
+}
+
+TEST(TestVideoColorPolicy, OpaqueSourcesRequireExplicitNativePresentation)
+{
+  auto source = Source(VideoSourceClassification::SDR);
+  source.layout = Layout(VideoSourceLayoutKind::PLATFORM_OPAQUE);
+  EXPECT_EQ(Resolve(source).reason, PolicyReason::NATIVE_PLATFORM_REQUIRED);
+
+  auto renderer = Renderer();
+  renderer.sourceImport = SourceImportCapability::OPAQUE_NATIVE_ONLY;
+  renderer.nativePlatformPresentation = true;
+  const auto result = Resolve(source, renderer);
+  EXPECT_EQ(result.processing.path, ProcessingPath::NATIVE_PLATFORM);
+}
+
+TEST(TestVideoColorPolicy, InterlacedRejectsProgressiveOnlyProcessing)
+{
+  auto renderer = Renderer();
+  auto result = Resolve(Source(VideoSourceClassification::DOLBY_VISION_PROFILE_5), renderer,
+                        HdrDisplay(), Settings(), SourceScanMode::INTERLACED);
+  EXPECT_EQ(result.reason, PolicyReason::INTERLACED_PROCESSING_UNAVAILABLE);
+
+  renderer.sourceImport = SourceImportCapability::FIELD_AWARE_IMPORTABLE;
+  result = Resolve(Source(VideoSourceClassification::DOLBY_VISION_PROFILE_5), renderer,
+                   HdrDisplay(), Settings(), SourceScanMode::INTERLACED);
+  EXPECT_EQ(result.processing.dolbyVisionReshape, DolbyVisionReshapeMode::REQUIRED);
+}
+
+TEST(TestVideoColorPolicy, CapabilityAdapterDoesNotInferNativeHlg)
+{
+  CHDRCapabilities capabilities;
+  capabilities.SetHDR10();
+  capabilities.SetHLG();
+  capabilities.SetHDR10Plus();
+  capabilities.SetDolbyVision();
+
+  auto snapshot = MakeDisplayColorCapabilities(capabilities, 42, true);
+  EXPECT_TRUE(snapshot.pqBt2020);
+  EXPECT_EQ(snapshot.hlg, HlgOutputCapability::NONE);
+  EXPECT_TRUE(snapshot.hdr10Plus);
+  EXPECT_TRUE(snapshot.nativeDolbyVision);
+
+  snapshot = MakeDisplayColorCapabilities(capabilities, 43, true,
+                                          HlgOutputCapability::NATIVE_END_TO_END, 750.0F);
+  EXPECT_EQ(snapshot.hlg, HlgOutputCapability::NATIVE_END_TO_END);
+  EXPECT_EQ(snapshot.generation, 43U);
+  ASSERT_TRUE(snapshot.peakLuminanceNits);
+  EXPECT_FLOAT_EQ(*snapshot.peakLuminanceNits, 750.0F);
+}
+
+TEST(TestVideoColorPolicy, GenerationChangesAreReflectedWithoutChangingPolicy)
+{
+  const auto source = Source(VideoSourceClassification::HDR10);
+  auto renderer = Renderer();
+  auto display = HdrDisplay();
+  auto settings = Settings();
+  const auto baseline = Resolve(source, renderer, display, settings);
+
+  ++renderer.generation;
+  ++display.generation;
+  ++settings.generation;
+  const auto changed = Resolve(source, renderer, display, settings);
+  EXPECT_EQ(changed.disposition, baseline.disposition);
+  EXPECT_EQ(changed.desiredOutput.encoding, baseline.desiredOutput.encoding);
+  EXPECT_EQ(changed.rendererGeneration, baseline.rendererGeneration + 1);
+  EXPECT_EQ(changed.displayGeneration, baseline.displayGeneration + 1);
+  EXPECT_EQ(changed.settingsGeneration, baseline.settingsGeneration + 1);
+}
