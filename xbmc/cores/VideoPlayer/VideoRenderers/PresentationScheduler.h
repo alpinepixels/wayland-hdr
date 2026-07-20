@@ -195,6 +195,9 @@ struct PresentationSchedulerSnapshot
 
   PresentationTimingSnapshot timing;
   PresentationLifecycleState lifecycle{PresentationLifecycleState::RUNNING};
+  // RenderManager-owned lifecycle observation. Decision application must
+  // revalidate it before any ownership transition.
+  uint64_t observedLifecycleGeneration{0};
   PresentationPlaybackIntent playback;
   PresentationResourceFacts resources;
   std::vector<PresentationUnit> queue;

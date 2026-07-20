@@ -233,13 +233,35 @@
 
 ## P3-07 Lifecycle integration
 
-- Status: PENDING
+- Status: COMPLETE
 - Dependencies: P3-06.
 - Goal: Integrate seek, timeline invalidation, reconfigure, shutdown, and reopen with
   deterministic scheduler state transitions.
-- Evidence: Pending evaluate/apply race and lifecycle model tests.
-- Validation: Pending Phase 1, Phase 2, and scheduler suites in all builds.
-- Risks: Cross-thread ordering and bounded retry behavior.
+- Evidence: RenderManager now owns a generation-qualified scheduler lifecycle fact under
+  the presentation lock. Reconfigure and shutdown advance that authority only when the
+  effective lifecycle state changes; repeated state requests are idempotent. Timeline
+  generation remains the separate DVDClock authority for seek/resync, while queue/reset
+  mutation independently makes old presentation snapshots stale. Successful
+  initialization/configuration is the only return to `RUNNING`. Snapshot application
+  revalidates lifecycle state and generation before mutation. Reservation, final
+  submission, and resource snapshots all require `RUNNING`, so a pre-reconfigure or
+  pre-shutdown reservation is cancelled without backend work.
+  Existing typed flush transitions remain the sole logical retirement authority, exact
+  backend dispositions remain the sole physical-completion authority, and terminal
+  shutdown still gates reopen through `m_terminalShutdownPending`.
+- Tests: Seek/reset between evaluate/apply, reconfigure no-work policy and reservation
+  rejection, final submission after reconfigure, repeated reset ownership idempotence,
+  intent retention with its retiring owner, typed flush retirement, shutdown timeout and
+  reopen gating, exact-generation completion, and authoritative completion wake paths.
+- Validation: Release 90/90, ASan 90/90 with leak detection disabled, and TSan 90/90
+  passed across lifecycle, flush, reconfigure, shutdown, scheduler/application, resource,
+  playback-mode, and frame-advance suites. `kodi-test` compiled in all three trees, the
+  complete Release `kodi-wayland` build passed, and `git diff --check` passed.
+- Risks: P3-08 still owns cross-package fixed-seed lifecycle stress, live/low-latency
+  runtime evidence, reason-coded diagnostics, compatibility classification, and deferred
+  hardware/foreign-platform validation. End-of-stream decoder draining remains existing
+  playback behavior until shutdown closes producer admission; no new drain policy was
+  introduced here.
 
 ## P3-08 Interface freeze, diagnostics, compatibility ledger, and Linux stress
 

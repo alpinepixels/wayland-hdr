@@ -319,6 +319,7 @@ protected:
   static bool RequiresTerminalDestructorFailure(bool hasRenderer,
                                                 bool hasUnresolvedOwnership);
   void SetConfigurationResult(bool configured);
+  void SetSchedulerLifecycleLocked(KODI::VIDEO::PresentationLifecycleState state);
   void ManageCaptures();
   void SetActiveRenderMethod(int method);
 
@@ -367,6 +368,9 @@ protected:
 
   ERENDERSTATE m_renderState = STATE_UNCONFIGURED;
   bool m_acceptingPresentations{true};
+  KODI::VIDEO::PresentationLifecycleState m_schedulerLifecycle{
+      KODI::VIDEO::PresentationLifecycleState::SHUTDOWN};
+  uint64_t m_schedulerLifecycleGeneration{1};
   CEvent m_stateEvent;
 
   /// Display latency tweak value from AdvancedSettings for the current refresh rate

@@ -140,13 +140,28 @@ bool CRenderManager::Configure(const VideoPicture& picture, float fps, unsigned 
     if (m_terminalShutdownPending)
       return false;
 
+    {
+      std::unique_lock presentationLock(m_presentlock);
+      if (m_schedulerLifecycle == KODI::VIDEO::PresentationLifecycleState::SHUTDOWN)
+        return false;
+    }
+
     if (!m_bRenderGUI)
       return true;
 
-    if (m_renderState == STATE_CONFIGURED && m_pRenderer != nullptr &&
+    if (m_renderState == STATE_CONFIGURED &&
+        m_schedulerLifecycle == KODI::VIDEO::PresentationLifecycleState::RUNNING &&
+        m_pRenderer != nullptr &&
         m_picture.IsSameParams(picture) && m_orientation == orientation &&
         m_NumberBuffers == buffers && !m_pRenderer->ConfigChanged(picture))
     {
+      std::unique_lock presentationLock(m_presentlock);
+      if (!m_acceptingPresentations ||
+          m_schedulerLifecycle != KODI::VIDEO::PresentationLifecycleState::RUNNING)
+      {
+        return false;
+      }
+
       if (m_fps != fps)
       {
         CLog::Log(LOGDEBUG, "CRenderManager::Configure - framerate changed from {:4.2f} to {:4.2f}",
@@ -188,6 +203,13 @@ bool CRenderManager::Configure(const VideoPicture& picture, float fps, unsigned 
 
   {
     std::unique_lock lock(m_statelock);
+    std::unique_lock lock2(m_presentlock);
+    if (m_schedulerLifecycle == KODI::VIDEO::PresentationLifecycleState::SHUTDOWN ||
+        !m_acceptingPresentations)
+    {
+      return false;
+    }
+
     m_picture.SetParams(picture);
     m_fps = fps;
     m_orientation = orientation;
@@ -199,7 +221,7 @@ bool CRenderManager::Configure(const VideoPicture& picture, float fps, unsigned 
     m_pConfigPicture = std::make_unique<VideoPicture>();
     m_pConfigPicture->CopyRef(picture);
 
-    std::unique_lock lock2(m_presentlock);
+    SetSchedulerLifecycleLocked(KODI::VIDEO::PresentationLifecycleState::RECONFIGURING);
     m_presentstep = PRESENT_READY;
     m_presentevent.notifyAll();
   }
@@ -232,6 +254,13 @@ bool CRenderManager::Configure()
   std::unique_lock lock3(m_datalock);
 
   if (m_terminalShutdownPending)
+  {
+    SetConfigurationResult(false);
+    return false;
+  }
+
+  if (m_schedulerLifecycle == KODI::VIDEO::PresentationLifecycleState::SHUTDOWN ||
+      !m_acceptingPresentations)
   {
     SetConfigurationResult(false);
     return false;
@@ -318,6 +347,7 @@ bool CRenderManager::Configure()
     m_overlays.Reset();
     m_overlays.SetStereoMode(m_picture.stereoMode);
 
+    SetSchedulerLifecycleLocked(KODI::VIDEO::PresentationLifecycleState::RUNNING);
     SetConfigurationResult(true);
 
     CLog::Log(LOGDEBUG, "CRenderManager::Configure - {}", m_QueueSize);
@@ -600,6 +630,7 @@ bool CRenderManager::PreInit()
   {
     std::unique_lock presentLock(m_presentlock);
     m_acceptingPresentations = true;
+    SetSchedulerLifecycleLocked(KODI::VIDEO::PresentationLifecycleState::RUNNING);
   }
 
   m_initEvent.Set();
@@ -1443,7 +1474,9 @@ void CRenderManager::SetSubtitleVerticalPosition(int value, bool save)
 std::optional<CRenderManager::PresentationReservation>
 CRenderManager::ReservePresentationLocked(const VideoPictureIdentity& identity)
 {
-  if (!m_acceptingPresentations || !identity.IsValid())
+  if (!m_acceptingPresentations ||
+      m_schedulerLifecycle != KODI::VIDEO::PresentationLifecycleState::RUNNING ||
+      !identity.IsValid())
     return std::nullopt;
 
   const std::optional<int> freeSlot = FindFreeSlotIndex();
@@ -1517,7 +1550,8 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
 {
   std::unique_lock lock(m_presentlock);
 
-  if (!m_acceptingPresentations)
+  if (!m_acceptingPresentations ||
+      m_schedulerLifecycle != KODI::VIDEO::PresentationLifecycleState::RUNNING)
   {
     if (reservation.IsValid())
     {
@@ -1841,6 +1875,7 @@ void CRenderManager::ClosePresentationAdmission()
 {
   std::unique_lock lock(m_presentlock);
   m_acceptingPresentations = false;
+  SetSchedulerLifecycleLocked(KODI::VIDEO::PresentationLifecycleState::SHUTDOWN);
   m_presentevent.notifyAll();
 }
 
@@ -2029,9 +2064,8 @@ CRenderManager::BuildPresentationSchedulerSnapshot(
     return std::nullopt;
 
   PresentationSchedulerSnapshot snapshot(*construction.snapshot);
-  snapshot.lifecycle = m_acceptingPresentations
-                           ? PresentationLifecycleState::RUNNING
-                           : PresentationLifecycleState::SHUTDOWN;
+  snapshot.lifecycle = m_schedulerLifecycle;
+  snapshot.observedLifecycleGeneration = m_schedulerLifecycleGeneration;
   snapshot.playback.mode = playbackMode;
   snapshot.playback.clockCorrection = correction;
   const PresentationResourceSnapshot resources = GetResourceSnapshotLocked();
@@ -2287,9 +2321,8 @@ CRenderManager::SchedulerApplicationResult CRenderManager::ApplySchedulerDecisio
     }
   }
 
-  if (snapshot.lifecycle !=
-      (m_acceptingPresentations ? PresentationLifecycleState::RUNNING
-                                : PresentationLifecycleState::SHUTDOWN))
+  if (snapshot.lifecycle != m_schedulerLifecycle ||
+      snapshot.observedLifecycleGeneration != m_schedulerLifecycleGeneration)
   {
     return SchedulerApplicationResult::STALE_PRESENTATION_STATE;
   }
@@ -2669,6 +2702,17 @@ void CRenderManager::ResetPresentation()
   m_presentevent.notifyAll();
 }
 
+void CRenderManager::SetSchedulerLifecycleLocked(
+    KODI::VIDEO::PresentationLifecycleState state)
+{
+  if (m_schedulerLifecycle == state)
+    return;
+
+  m_schedulerLifecycle = state;
+  if (++m_schedulerLifecycleGeneration == 0)
+    ++m_schedulerLifecycleGeneration;
+}
+
 void CRenderManager::LogFrameTransition(
     const char* from,
     const char* to,
@@ -2706,7 +2750,9 @@ CRenderManager::PresentationResourceSnapshot CRenderManager::GetResourceSnapshot
   snapshot.logicalFreeSlots = static_cast<size_t>(CountSlots(RenderSlotState::FREE));
   snapshot.physicalRetirements =
       static_cast<size_t>(CountSlots(RenderSlotState::RETIRING));
-  snapshot.admissionOpen = m_acceptingPresentations;
+  snapshot.admissionOpen =
+      m_acceptingPresentations &&
+      m_schedulerLifecycle == KODI::VIDEO::PresentationLifecycleState::RUNNING;
   snapshot.reservationSlots = snapshot.admissionOpen ? snapshot.logicalFreeSlots : 0;
   snapshot.backendCapacity =
       m_pRenderer ? m_pRenderer->GetSubmissionCapacity()
@@ -3594,8 +3640,18 @@ void CRenderManager::ApplyRendererFlushResult(
     const RenderFlushRequest& request,
     const RendererFlushResult& result)
 {
-  if (request.reason == RenderFlushReason::SHUTDOWN)
-    m_acceptingPresentations = false;
+  switch (request.reason)
+  {
+    case RenderFlushReason::TIMELINE_INVALIDATION:
+      break;
+    case RenderFlushReason::RECONFIGURE:
+      SetSchedulerLifecycleLocked(KODI::VIDEO::PresentationLifecycleState::RECONFIGURING);
+      break;
+    case RenderFlushReason::SHUTDOWN:
+      m_acceptingPresentations = false;
+      SetSchedulerLifecycleLocked(KODI::VIDEO::PresentationLifecycleState::SHUTDOWN);
+      break;
+  }
 
   if (request.reason == RenderFlushReason::SHUTDOWN)
   {
