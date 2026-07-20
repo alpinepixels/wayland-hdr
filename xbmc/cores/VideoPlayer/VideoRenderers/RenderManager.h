@@ -12,6 +12,7 @@
 #include "DebugRenderer.h"
 #include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h"
 #include "cores/VideoPlayer/VideoColorRenderRequest.h"
+#include "cores/VideoPlayer/VideoColorPolicySnapshots.h"
 #include "cores/VideoPlayer/VideoRenderers/BaseRenderer.h"
 #include "cores/VideoPlayer/VideoRenderers/OverlayRenderer.h"
 #include "cores/VideoPlayer/VideoRenderers/PresentationScheduler.h"
@@ -121,6 +122,7 @@ public:
     ADMISSION_CLOSED,
     INVALID_IDENTITY,
     INVALID_SOURCE_COLOR_STATE,
+    STALE_COLOR_POLICY,
     STALE_RESERVATION,
     BACKEND_CAPACITY_BLOCKED,
     BACKEND_REJECTED,
@@ -214,7 +216,7 @@ public:
                                            PresentationRequestType request,
                                            const PresentationReservation& reservation,
                                            const KODI::VIDEO::VideoColorPolicyResult& colorPolicy);
-  KODI::VIDEO::VideoColorPolicyResult ResolveColorPolicy(const VideoPicture& picture) const;
+  KODI::VIDEO::VideoColorPolicyResult ResolveColorPolicy(const VideoPicture& picture);
   void AddOverlay(std::shared_ptr<CDVDOverlay> o,
                   double pts,
                   const PresentationReservation& reservation);
@@ -478,23 +480,8 @@ protected:
     std::string ToString() const;
   };
 
-  KODI::VIDEO::RendererColorCapabilities m_rendererColorCapabilities{
-      1,
-      KODI::VIDEO::SourceImportCapability::UNSUPPORTED,
-      KODI::VIDEO::DolbyVisionProcessingCapability::NONE,
-      KODI::VIDEO::HlgProcessingCapability::NONE,
-      KODI::VIDEO::Hdr10PlusCapability::NONE,
-      false,
-      false};
-  KODI::VIDEO::DisplayColorCapabilities m_displayColorCapabilities{
-      1, false, false, KODI::VIDEO::HlgOutputCapability::NONE, false, false, std::nullopt};
-  KODI::VIDEO::VideoColorPolicySettings m_colorPolicySettings{
-      1,
-      KODI::VIDEO::RendererPreference::AUTO,
-      KODI::VIDEO::HdrOutputPreference::AUTO,
-      KODI::VIDEO::DolbyVisionReshapePreference::AUTO,
-      KODI::VIDEO::VideoToneMapMethod::OFF,
-      1.0F};
+  KODI::VIDEO::VideoColorPolicySnapshots BuildColorPolicySnapshotCandidate();
+  KODI::VIDEO::VideoColorPolicySnapshotOwner m_colorPolicySnapshotOwner;
 
   struct PresentationSnapshot
   {

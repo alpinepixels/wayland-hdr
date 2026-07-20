@@ -146,6 +146,10 @@ public:
   {
     return RendererSubmissionCapacity::UNKNOWN;
   }
+  virtual KODI::VIDEO::RendererColorCapabilities GetColorCapabilities() const
+  {
+    return {};
+  }
 
   virtual bool IsPictureIdentityCurrent(
       int /*idx*/,

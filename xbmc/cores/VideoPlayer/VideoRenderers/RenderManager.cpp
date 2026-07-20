@@ -1510,17 +1510,83 @@ CRenderManager::ReservePresentation(const VideoPictureIdentity& identity)
   return ReservePresentationLocked(identity);
 }
 
-KODI::VIDEO::VideoColorPolicyResult CRenderManager::ResolveColorPolicy(
-    const VideoPicture& picture) const
+KODI::VIDEO::VideoColorPolicySnapshots CRenderManager::BuildColorPolicySnapshotCandidate()
 {
+  KODI::VIDEO::VideoColorPolicySnapshots candidate;
+
+  auto* winSystem = CServiceBroker::GetWinSystem();
+  if (winSystem)
+  {
+    const CHDRCapabilities capabilities = winSystem->GetDisplayHDRCapabilities();
+    candidate.display = KODI::VIDEO::MakeConservativeDisplayColorCapabilities(
+        capabilities, winSystem->GetOSHDRStatus() == HDR_STATUS::HDR_ON);
+  }
+
+  const int renderMethod = CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(
+      CSettings::SETTING_VIDEOPLAYER_RENDERMETHOD);
+  switch (renderMethod)
+  {
+    case RENDER_METHOD_GLSL:
+    case RENDER_METHOD_SOFTWARE:
+      candidate.settings.rendererPreference = KODI::VIDEO::RendererPreference::DIRECT;
+      break;
+    case RENDER_METHOD_LIBPLACEBO:
+      candidate.settings.rendererPreference = KODI::VIDEO::RendererPreference::COLOR_PROCESSOR;
+      break;
+    case RENDER_METHOD_AUTO:
+    default:
+      candidate.settings.rendererPreference = KODI::VIDEO::RendererPreference::AUTO;
+      break;
+  }
+
+  const CVideoSettings videoSettings = m_playerPort ? m_playerPort->GetVideoSettings()
+                                                    : CVideoSettings{};
+  switch (videoSettings.m_ToneMapMethod)
+  {
+    case VS_TONEMAPMETHOD_REINHARD:
+      candidate.settings.toneMapMethod = KODI::VIDEO::VideoToneMapMethod::REINHARD;
+      break;
+    case VS_TONEMAPMETHOD_ACES:
+      candidate.settings.toneMapMethod = KODI::VIDEO::VideoToneMapMethod::ACES;
+      break;
+    case VS_TONEMAPMETHOD_HABLE:
+      candidate.settings.toneMapMethod = KODI::VIDEO::VideoToneMapMethod::HABLE;
+      break;
+    case VS_TONEMAPMETHOD_OFF:
+    default:
+      candidate.settings.toneMapMethod = KODI::VIDEO::VideoToneMapMethod::OFF;
+      break;
+  }
+  candidate.settings.toneMapParameter = videoSettings.m_ToneMapParam;
+  return candidate;
+}
+
+KODI::VIDEO::VideoColorPolicyResult CRenderManager::ResolveColorPolicy(
+    const VideoPicture& picture)
+{
+  const KODI::VIDEO::VideoColorPolicySnapshots candidate = BuildColorPolicySnapshotCandidate();
   std::unique_lock lock(m_presentlock);
+  KODI::VIDEO::VideoColorPolicySnapshots coherentCandidate = candidate;
+  {
+    std::unique_lock dataLock(m_datalock);
+    if (m_pRenderer)
+      coherentCandidate.renderer = m_pRenderer->GetColorCapabilities();
+  }
+  const auto previous = m_colorPolicySnapshotOwner.GetPublished();
+  const KODI::VIDEO::VideoColorPolicySnapshots snapshots =
+      m_colorPolicySnapshotOwner.Publish(coherentCandidate);
+  if (!previous || previous->renderer.generation != snapshots.renderer.generation ||
+      previous->display.generation != snapshots.display.generation ||
+      previous->settings.generation != snapshots.settings.generation)
+  {
+    CLog::LogF(LOGDEBUG, "VIDEOCOLOR published {}", KODI::VIDEO::ToString(snapshots));
+  }
   const auto scanMode = (picture.iFlags & DVP_FLAG_INTERLACED)
                             ? KODI::VIDEO::SourceScanMode::INTERLACED
                             : KODI::VIDEO::SourceScanMode::PROGRESSIVE;
   return KODI::VIDEO::ResolveVideoColorPolicy({picture.sourceColorState, scanMode},
-                                               m_rendererColorCapabilities,
-                                               m_displayColorCapabilities,
-                                               m_colorPolicySettings);
+                                               snapshots.renderer, snapshots.display,
+                                               snapshots.settings);
 }
 
 bool CRenderManager::CancelPresentation(const PresentationReservation& reservation)
@@ -1652,13 +1718,21 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
     return {PictureSubmissionResult::INVALID_SOURCE_COLOR_STATE, GetResourceSnapshotLocked()};
   }
 
-  if (colorPolicy.rendererGeneration != m_rendererColorCapabilities.generation ||
-      colorPolicy.displayGeneration != m_displayColorCapabilities.generation ||
-      colorPolicy.settingsGeneration != m_colorPolicySettings.generation)
+  const auto publishedSnapshots = m_colorPolicySnapshotOwner.GetPublished();
+  if (!publishedSnapshots ||
+      colorPolicy.rendererGeneration != publishedSnapshots->renderer.generation ||
+      colorPolicy.displayGeneration != publishedSnapshots->display.generation ||
+      colorPolicy.settingsGeneration != publishedSnapshots->settings.generation)
   {
-    CLog::LogF(LOGERROR, "FRAMEOWNER refusing stale color policy handle={}", handle.ToString());
+    CLog::LogF(LOGERROR,
+               "FRAMEOWNER refusing stale color policy handle={} supplied={}/{}/{} current={}/{}/{}",
+               handle.ToString(), colorPolicy.rendererGeneration, colorPolicy.displayGeneration,
+               colorPolicy.settingsGeneration,
+               publishedSnapshots ? publishedSnapshots->renderer.generation : 0,
+               publishedSnapshots ? publishedSnapshots->display.generation : 0,
+               publishedSnapshots ? publishedSnapshots->settings.generation : 0);
     CancelSubmission(*reservedFrame);
-    return {PictureSubmissionResult::STALE_RESERVATION, GetResourceSnapshotLocked()};
+    return {PictureSubmissionResult::STALE_COLOR_POLICY, GetResourceSnapshotLocked()};
   }
 
   const PresentationFrame submittingFrame = PresentationFrame::Create(

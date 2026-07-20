@@ -304,3 +304,25 @@ TEST(TestLinuxRendererGLMetadata, ExplicitContentLightPresenceDoesNotDependOnMax
   EXPECT_EQ(slot.light.MaxCLL, 0U);
   EXPECT_EQ(slot.light.MaxFALL, 321U);
 }
+
+TEST(TestLinuxRendererGLColorCapabilities, AdvertisesOnlyProgressiveProcessing)
+{
+  const auto capabilities = CLinuxRendererGL::GetProgressiveColorCapabilities();
+#ifdef HAVE_LIBPLACEBO
+  EXPECT_EQ(capabilities.sourceImport,
+            KODI::VIDEO::SourceImportCapability::PROGRESSIVE_IMPORTABLE);
+  EXPECT_EQ(capabilities.dolbyVision,
+            KODI::VIDEO::DolbyVisionProcessingCapability::SINGLE_LAYER_NO_RESIDUAL);
+  EXPECT_EQ(capabilities.hlg, KODI::VIDEO::HlgProcessingCapability::CONVERT_TO_PQ_OR_SDR);
+  EXPECT_TRUE(capabilities.pqToneMapping);
+  EXPECT_EQ(capabilities.hdr10Plus, KODI::VIDEO::Hdr10PlusCapability::PROCESS);
+#else
+  EXPECT_EQ(capabilities.sourceImport, KODI::VIDEO::SourceImportCapability::UNSUPPORTED);
+#endif
+  EXPECT_FALSE(capabilities.nativePlatformPresentation);
+  EXPECT_NE(capabilities.sourceImport,
+            KODI::VIDEO::SourceImportCapability::FIELD_AWARE_IMPORTABLE);
+  EXPECT_NE(capabilities.dolbyVision,
+            KODI::VIDEO::DolbyVisionProcessingCapability::NATIVE_PLATFORM);
+  EXPECT_NE(capabilities.hdr10Plus, KODI::VIDEO::Hdr10PlusCapability::NATIVE_OUTPUT);
+}

@@ -9,6 +9,7 @@ set(SOURCES TestAudioFrameAdmission.cpp
             TestVideoColorReconfiguration.cpp
             TestVideoColorRenderRequest.cpp
             TestVideoColorPolicy.cpp
+            TestVideoColorPolicySnapshots.cpp
             TestVideoColorState.cpp
             TestVideoColorStateFFmpeg.cpp
             TestVideoPicture.cpp

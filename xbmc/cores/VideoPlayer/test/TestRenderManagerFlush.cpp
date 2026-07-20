@@ -59,6 +59,10 @@ public:
     return SubmitVideoPicture(picture, handle);
   }
   RendererSubmissionCapacity GetSubmissionCapacity() const override { return m_capacity; }
+  KODI::VIDEO::RendererColorCapabilities GetColorCapabilities() const override
+  {
+    return colorCapabilities;
+  }
   RendererFlushResult FlushWithDisposition(const RenderFlushRequest&) override
   {
     ++flushCalls;
@@ -81,6 +85,7 @@ public:
   int flushCalls{0};
   int submissionCalls{0};
   std::optional<KODI::VIDEO::VideoColorRenderRequest> submittedColorRequest;
+  KODI::VIDEO::RendererColorCapabilities colorCapabilities;
 
 private:
   const RendererSubmissionStatus m_status;
@@ -180,6 +185,18 @@ public:
            slot.presentation->identity.sequence == reservation.identity.sequence &&
            slot.presentation->identity.timelineGeneration ==
                reservation.identity.timelineGeneration;
+  }
+
+  static KODI::VIDEO::VideoColorPolicySnapshots PublishedColorSnapshots(
+      const CRenderManager& manager)
+  {
+    return *manager.m_colorPolicySnapshotOwner.GetPublished();
+  }
+
+  static KODI::VIDEO::VideoColorPolicySnapshots PublishColorSnapshots(
+      CRenderManager& manager, KODI::VIDEO::VideoColorPolicySnapshots candidate)
+  {
+    return manager.m_colorPolicySnapshotOwner.Publish(std::move(candidate));
   }
 
   static void SetRetiring(CRenderManager& manager,
@@ -949,6 +966,138 @@ TEST(TestRenderManagerColorState, InvalidSourceStateCancelsExactReservation)
 
   EXPECT_EQ(outcome.result, CRenderManager::PictureSubmissionResult::INVALID_SOURCE_COLOR_STATE);
   EXPECT_TRUE(CTestRenderManagerFlushAccess::IsFree(manager, reservation->handle.index));
+}
+
+TEST(TestRenderManagerColorPolicySnapshots, RendererChangeRejectsStalePolicyAndRetrySucceeds)
+{
+  CDVDClock clock;
+  CTestRenderMsg renderMsg;
+  CRenderManager manager(clock, &renderMsg);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+  CTestSubmissionRenderer renderer(RendererSubmissionStatus::ACCEPTED,
+                                   RendererSubmissionCapacity::AVAILABLE);
+  CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer);
+
+  VideoPicture picture;
+  picture.identity = {1, 301, 1};
+  picture.sourceColorState = CTestRenderManagerFlushAccess::SourceState();
+  const auto stalePolicy = manager.ResolveColorPolicy(picture);
+  const auto staleReservation = manager.ReservePresentation(picture.identity);
+  ASSERT_TRUE(staleReservation.has_value());
+
+  renderer.colorCapabilities.sourceImport =
+      KODI::VIDEO::SourceImportCapability::PROGRESSIVE_IMPORTABLE;
+  const auto currentPolicy = manager.ResolveColorPolicy(picture);
+  EXPECT_EQ(currentPolicy.rendererGeneration, stalePolicy.rendererGeneration + 1);
+  EXPECT_EQ(currentPolicy.displayGeneration, stalePolicy.displayGeneration);
+  EXPECT_EQ(currentPolicy.settingsGeneration, stalePolicy.settingsGeneration);
+
+  volatile std::atomic_bool stop{false};
+  const auto staleOutcome = manager.AddVideoPicture(
+      picture, stop, EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE,
+      CRenderManager::PresentationRequestType::NORMAL, *staleReservation, stalePolicy);
+  EXPECT_EQ(staleOutcome.result, CRenderManager::PictureSubmissionResult::STALE_COLOR_POLICY);
+  EXPECT_TRUE(
+      CTestRenderManagerFlushAccess::IsFree(manager, staleReservation->handle.index));
+  EXPECT_EQ(renderer.submissionCalls, 0);
+
+  picture.identity.sequence++;
+  const auto retryPolicy = manager.ResolveColorPolicy(picture);
+  EXPECT_EQ(retryPolicy.rendererGeneration, currentPolicy.rendererGeneration);
+  const auto retryReservation = manager.ReservePresentation(picture.identity);
+  ASSERT_TRUE(retryReservation.has_value());
+  EXPECT_TRUE(manager
+                  .AddVideoPicture(picture, stop, EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE,
+                                   CRenderManager::PresentationRequestType::NORMAL,
+                                   *retryReservation, retryPolicy)
+                  .Accepted());
+  EXPECT_EQ(renderer.submissionCalls, 1);
+  EXPECT_EQ(renderer.configureCalls, 0);
+  EXPECT_EQ(renderer.flushCalls, 0);
+  CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
+}
+
+TEST(TestRenderManagerColorPolicySnapshots, IdenticalPublicationDoesNotRejectAdmission)
+{
+  CDVDClock clock;
+  CTestRenderMsg renderMsg;
+  CRenderManager manager(clock, &renderMsg);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 3);
+  CTestSubmissionRenderer renderer(RendererSubmissionStatus::ACCEPTED,
+                                   RendererSubmissionCapacity::AVAILABLE);
+  CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer);
+
+  VideoPicture picture;
+  picture.identity = {1, 311, 1};
+  picture.sourceColorState = CTestRenderManagerFlushAccess::SourceState();
+  const auto policy = manager.ResolveColorPolicy(picture);
+  const auto repeated = manager.ResolveColorPolicy(picture);
+  EXPECT_EQ(repeated.rendererGeneration, policy.rendererGeneration);
+  EXPECT_EQ(repeated.displayGeneration, policy.displayGeneration);
+  EXPECT_EQ(repeated.settingsGeneration, policy.settingsGeneration);
+
+  const auto reservation = manager.ReservePresentation(picture.identity);
+  ASSERT_TRUE(reservation.has_value());
+  volatile std::atomic_bool stop{false};
+  EXPECT_TRUE(manager
+                  .AddVideoPicture(picture, stop, EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE,
+                                   CRenderManager::PresentationRequestType::NORMAL, *reservation,
+                                   policy)
+                  .Accepted());
+  CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
+}
+
+TEST(TestRenderManagerColorPolicySnapshots, DisplayAndSettingsChangesRejectStalePolicies)
+{
+  CDVDClock clock;
+  CTestRenderMsg renderMsg;
+  CRenderManager manager(clock, &renderMsg);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+  CTestSubmissionRenderer renderer(RendererSubmissionStatus::ACCEPTED,
+                                   RendererSubmissionCapacity::AVAILABLE);
+  CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer);
+
+  VideoPicture picture;
+  picture.identity = {1, 321, 1};
+  picture.sourceColorState = CTestRenderManagerFlushAccess::SourceState();
+  const auto displayStalePolicy = manager.ResolveColorPolicy(picture);
+  auto reservation = manager.ReservePresentation(picture.identity);
+  ASSERT_TRUE(reservation.has_value());
+
+  auto candidate = CTestRenderManagerFlushAccess::PublishedColorSnapshots(manager);
+  candidate.display.pqBt2020 = !candidate.display.pqBt2020;
+  const auto displayChanged =
+      CTestRenderManagerFlushAccess::PublishColorSnapshots(manager, candidate);
+  EXPECT_EQ(displayChanged.display.generation, displayStalePolicy.displayGeneration + 1);
+
+  volatile std::atomic_bool stop{false};
+  EXPECT_EQ(manager
+                .AddVideoPicture(picture, stop, EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE,
+                                 CRenderManager::PresentationRequestType::NORMAL, *reservation,
+                                 displayStalePolicy)
+                .result,
+            CRenderManager::PictureSubmissionResult::STALE_COLOR_POLICY);
+
+  picture.identity.sequence++;
+  const auto settingsStalePolicy = manager.ResolveColorPolicy(picture);
+  reservation = manager.ReservePresentation(picture.identity);
+  ASSERT_TRUE(reservation.has_value());
+  candidate = CTestRenderManagerFlushAccess::PublishedColorSnapshots(manager);
+  candidate.settings.rendererPreference =
+      candidate.settings.rendererPreference == KODI::VIDEO::RendererPreference::AUTO
+          ? KODI::VIDEO::RendererPreference::DIRECT
+          : KODI::VIDEO::RendererPreference::AUTO;
+  const auto settingsChanged =
+      CTestRenderManagerFlushAccess::PublishColorSnapshots(manager, candidate);
+  EXPECT_EQ(settingsChanged.settings.generation, settingsStalePolicy.settingsGeneration + 1);
+  EXPECT_EQ(manager
+                .AddVideoPicture(picture, stop, EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE,
+                                 CRenderManager::PresentationRequestType::NORMAL, *reservation,
+                                 settingsStalePolicy)
+                .result,
+            CRenderManager::PictureSubmissionResult::STALE_COLOR_POLICY);
+  EXPECT_EQ(renderer.submissionCalls, 0);
+  CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
 }
 
 TEST(TestRenderManagerColorState, OpaqueAndUnknownStatesRemainTransportable)

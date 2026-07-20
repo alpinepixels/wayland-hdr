@@ -333,6 +333,29 @@ bool CLinuxRendererGL::ConfigChanged(const VideoPicture &picture)
   return false;
 }
 
+KODI::VIDEO::RendererColorCapabilities CLinuxRendererGL::GetColorCapabilities() const
+{
+  return GetProgressiveColorCapabilities();
+}
+
+KODI::VIDEO::RendererColorCapabilities CLinuxRendererGL::GetProgressiveColorCapabilities()
+{
+  KODI::VIDEO::RendererColorCapabilities capabilities;
+#ifdef HAVE_LIBPLACEBO
+  // These are processing capabilities of the existing progressive GL import
+  // path. Native output signaling and interlaced processing remain unsupported.
+  capabilities.sourceImport = KODI::VIDEO::SourceImportCapability::PROGRESSIVE_IMPORTABLE;
+  capabilities.dolbyVision =
+      KODI::VIDEO::DolbyVisionProcessingCapability::SINGLE_LAYER_NO_RESIDUAL;
+  capabilities.hlg = KODI::VIDEO::HlgProcessingCapability::CONVERT_TO_PQ_OR_SDR;
+#ifdef PL_HAVE_LAV_HDR
+  capabilities.hdr10Plus = KODI::VIDEO::Hdr10PlusCapability::PROCESS;
+#endif
+  capabilities.pqToneMapping = true;
+#endif
+  return capabilities;
+}
+
 void CLinuxRendererGL::AddVideoPicture(const VideoPicture& picture, int index)
 {
   AddVideoPicture(picture, index, 0);

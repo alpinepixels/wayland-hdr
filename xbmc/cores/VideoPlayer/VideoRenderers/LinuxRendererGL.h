@@ -66,10 +66,12 @@ public:
 
   static CBaseRenderer* Create(CVideoBuffer *buffer);
   static bool Register();
+  static KODI::VIDEO::RendererColorCapabilities GetProgressiveColorCapabilities();
 
   // Player functions
   bool Configure(const VideoPicture &picture, float fps, unsigned int orientation) override;
   bool IsConfigured() override { return m_bConfigured; }
+  KODI::VIDEO::RendererColorCapabilities GetColorCapabilities() const override;
   void AddVideoPicture(const VideoPicture &picture, int index) override;
   void AddVideoPicture(const VideoPicture& picture, int index, uint64_t generation) override;
   void AddVideoPicture(const VideoPicture& picture,
