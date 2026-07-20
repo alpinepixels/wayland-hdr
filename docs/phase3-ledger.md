@@ -206,12 +206,30 @@
 
 ## P3-06 Late-frame and starvation policy
 
-- Status: PENDING
+- Status: COMPLETE
 - Dependencies: P3-05.
 - Goal: Make frame selection, skipping, holding, and starvation reason-coded decisions.
-- Evidence: Pending threshold, overdue-frame, live, and starvation tests.
-- Validation: Pending focused Release/ASan/TSan and complete Release build.
-- Risks: Smoothness and low-latency regressions.
+- Evidence: The pure scheduler now names the exact legacy lateness policy constants:
+  a strict one-frame near-due window, a `0.98 * frameDuration` stable-history skip
+  threshold, and late-history cutoff `6` (history above it uses zero skip threshold).
+  Decisions explicitly distinguish early, near-due, due, late with the exact selected
+  frame and skipped prefix; empty input, logical exhaustion, physical retirement, and
+  backend capacity remain separate. Forward prefix skipping preserves equal-PTS input
+  order, and reverse playback cannot enter the forward skip path. Late history is
+  immutable observed input. One-shot boundaries reject action rather than permitting a
+  cross-boundary skip. GUI-disabled starvation remains an explicit pre-wait RenderManager
+  policy outside generic waiting.
+- Tests: Exact near-due and skip boundaries on both sides, history cutoff `6/7`, exact
+  skipped prefix, equal-PTS stability, one-shot boundary rejection, reverse compatibility,
+  empty/logical/retirement/backend starvation distinctions, queued presentation while
+  producer capacity is blocked, stale atomic multi-skip application, and fixed-seed
+  deterministic evaluation.
+- Validation: Release 58/58, ASan 58/58 with leak detection disabled, and TSan 58/58
+  passed across scheduler policy, validated application, playback-mode, resource, and
+  frame-advance suites. `kodi-test` compiled in all three trees, the complete Release
+  `kodi-wayland` build passed, and `git diff --check` passed.
+- Risks: P3-07 still owns seek/reconfigure/shutdown integration. Live/low-latency and
+  GUI-disabled starvation runtime smoothness remain P3-08 stress evidence.
 
 ## P3-07 Lifecycle integration
 

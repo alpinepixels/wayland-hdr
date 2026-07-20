@@ -10,6 +10,8 @@
 
 #include <gtest/gtest.h>
 
+#include <cmath>
+#include <limits>
 #include <random>
 
 using namespace KODI::VIDEO;
@@ -33,7 +35,8 @@ PresentationSchedulerSnapshot Snapshot(
     PresentationDirection direction = PresentationDirection::FORWARD,
     bool discontinuity = false,
     bool paused = false,
-    double speedMagnitude = 1.0)
+    double speedMagnitude = 1.0,
+    int lateFrameHistory = 0)
 {
   PresentationTimingSample timing;
   timing.mediaTime = mediaTime;
@@ -45,6 +48,8 @@ PresentationSchedulerSnapshot Snapshot(
                                                                       : speedMagnitude;
   timing.discontinuity = discontinuity;
   timing.paused = paused;
+  timing.lateFrameCount = lateFrameHistory;
+  timing.lateFrameHistory = lateFrameHistory;
   auto construction = CreatePresentationTimingSnapshot(timing);
   PresentationSchedulerSnapshot snapshot(*construction.snapshot);
   snapshot.playback.mode = direction == PresentationDirection::REVERSE
@@ -101,6 +106,65 @@ TEST(TestPresentationScheduler, EmptyQueueRequestsBuffer)
   const auto decision = EvaluatePresentation(Snapshot(0.0, {}));
   EXPECT_EQ(decision.state, PresentationSchedulerState::EMPTY);
   EXPECT_EQ(decision.type, PresentationDecisionType::REQUEST_BUFFER);
+}
+
+TEST(TestPresentationScheduler, NearDueBoundaryPreservesStrictLegacyComparison)
+{
+  const double frameDuration = 40.0;
+  const double framePts = 100.0;
+  const double boundary = framePts - frameDuration;
+  const auto atBoundary =
+      EvaluatePresentation(Snapshot(boundary, {Frame(1, framePts)}));
+  EXPECT_EQ(atBoundary.type, PresentationDecisionType::WAIT);
+  EXPECT_EQ(atBoundary.reason, PresentationDecisionReason::EARLY);
+
+  const double firstInside = std::nextafter(boundary, std::numeric_limits<double>::infinity());
+  const auto insideBoundary =
+      EvaluatePresentation(Snapshot(firstInside, {Frame(1, framePts)}));
+  EXPECT_EQ(insideBoundary.type, PresentationDecisionType::PRESENT);
+  EXPECT_EQ(insideBoundary.reason, PresentationDecisionReason::NEAR_DUE);
+
+  const auto due = EvaluatePresentation(Snapshot(framePts, {Frame(1, framePts)}));
+  EXPECT_EQ(due.reason, PresentationDecisionReason::DUE);
+}
+
+TEST(TestPresentationScheduler, LateSkipBoundaryAndHistoryCutoffAreExact)
+{
+  const std::vector<PresentationUnit> queue{Frame(1, 0.0), Frame(2, 100.0, 2)};
+  const double stableThreshold =
+      100.0 + PresentationLatenessPolicy::STABLE_HISTORY_SKIP_FACTOR * 40.0;
+  const double immediatelyBelow =
+      std::nextafter(stableThreshold, -std::numeric_limits<double>::infinity());
+
+  const auto before = EvaluatePresentation(
+      Snapshot(immediatelyBelow, queue, PresentationDirection::FORWARD,
+               false, false, 1.0, PresentationLatenessPolicy::LATE_HISTORY_CUTOFF));
+  EXPECT_EQ(before.type, PresentationDecisionType::PRESENT);
+  EXPECT_EQ(before.selected->identity.sequence, 1U);
+
+  const auto at = EvaluatePresentation(
+      Snapshot(stableThreshold, queue, PresentationDirection::FORWARD,
+               false, false, 1.0, PresentationLatenessPolicy::LATE_HISTORY_CUTOFF));
+  EXPECT_EQ(at.type, PresentationDecisionType::SKIP);
+  EXPECT_EQ(at.selected->identity.sequence, 2U);
+
+  const auto unstable = EvaluatePresentation(
+      Snapshot(100.0, queue, PresentationDirection::FORWARD, false, false, 1.0,
+               PresentationLatenessPolicy::LATE_HISTORY_CUTOFF + 1));
+  EXPECT_EQ(unstable.type, PresentationDecisionType::SKIP);
+  EXPECT_EQ(unstable.selected->identity.sequence, 2U);
+}
+
+TEST(TestPresentationScheduler, LateSelectionReturnsExactSkippedPrefix)
+{
+  const auto decision = EvaluatePresentation(
+      Snapshot(119.2, {Frame(1, 0.0), Frame(2, 40.0, 2), Frame(3, 80.0, 3),
+                       Frame(4, 160.0, 4)}));
+  ASSERT_EQ(decision.type, PresentationDecisionType::SKIP);
+  ASSERT_TRUE(decision.selected.has_value());
+  EXPECT_EQ(decision.selected->identity.sequence, 3U);
+  EXPECT_EQ(decision.skipped,
+            (std::vector<RenderFrameHandle>{{1, 101}, {2, 102}}));
 }
 
 TEST(TestPresentationScheduler, PauseHoldsCurrent)
@@ -206,14 +270,19 @@ TEST(TestPresentationScheduler, RejectsContradictoryPlaybackModeFacts)
 
 TEST(TestPresentationScheduler, RefusesToSkipOrTransferLaterOneShotIntent)
 {
-  auto snapshot = Snapshot(
-      180.0, {Frame(1, 100.0), Frame(2, 140.0, 2), Frame(3, 220.0, 3)});
-  snapshot.queue[1].oneShotIntent = PresentationOneShotIntent::FRAME_ADVANCE;
-  const auto decision = EvaluatePresentation(snapshot);
-  EXPECT_EQ(decision.type, PresentationDecisionType::INVALID_INPUT);
-  EXPECT_EQ(decision.reason, PresentationDecisionReason::INVALID_PLAYBACK_INTENT);
-  EXPECT_FALSE(decision.selected.has_value());
-  EXPECT_TRUE(decision.skipped.empty());
+  for (const size_t position : {0U, 1U, 2U})
+  {
+    auto snapshot = Snapshot(
+        220.0, {Frame(1, 100.0), Frame(2, 140.0, 2), Frame(3, 180.0, 3),
+                Frame(4, 260.0, 4)});
+    snapshot.queue[position].oneShotIntent = PresentationOneShotIntent::FRAME_ADVANCE;
+    const auto decision = EvaluatePresentation(snapshot);
+    EXPECT_EQ(decision.type, PresentationDecisionType::INVALID_INPUT) << position;
+    EXPECT_EQ(decision.reason, PresentationDecisionReason::INVALID_PLAYBACK_INTENT)
+        << position;
+    EXPECT_FALSE(decision.selected.has_value()) << position;
+    EXPECT_TRUE(decision.skipped.empty()) << position;
+  }
 }
 
 TEST(TestPresentationScheduler, RejectsStaleTimelineAndGeneration)
@@ -264,14 +333,32 @@ TEST(TestPresentationScheduler, OrderedReverseQueuePreservesLegacyFirstSelection
   EXPECT_TRUE(decision.skipped.empty());
 }
 
-TEST(TestPresentationScheduler, EqualPtsRetainsInputOrderWithoutPrematureSkip)
+TEST(TestPresentationScheduler, ReverseMultipleDueFramesNeverUseForwardPrefixSkipping)
 {
-  const auto decision =
-      EvaluatePresentation(Snapshot(100.0, {Frame(1, 100.0), Frame(2, 100.0, 2)}));
-  ASSERT_EQ(decision.type, PresentationDecisionType::PRESENT);
+  auto snapshot = Snapshot(
+      200.0, {Frame(1, 240.0), Frame(2, 200.0, 2), Frame(3, 160.0, 3)},
+      PresentationDirection::REVERSE, false, false, 1.0,
+      PresentationLatenessPolicy::LATE_HISTORY_CUTOFF + 1);
+  const auto decision = EvaluatePresentation(snapshot);
+  EXPECT_EQ(decision.type, PresentationDecisionType::PRESENT);
   ASSERT_TRUE(decision.selected.has_value());
   EXPECT_EQ(decision.selected->identity.sequence, 1U);
   EXPECT_TRUE(decision.skipped.empty());
+}
+
+TEST(TestPresentationScheduler, EqualPtsRetainsInputOrderWithoutPrematureSkip)
+{
+  for (const int history : {PresentationLatenessPolicy::LATE_HISTORY_CUTOFF,
+                            PresentationLatenessPolicy::LATE_HISTORY_CUTOFF + 1})
+  {
+    const auto decision = EvaluatePresentation(
+        Snapshot(100.0, {Frame(1, 100.0), Frame(2, 100.0, 2)},
+                 PresentationDirection::FORWARD, false, false, 1.0, history));
+    ASSERT_EQ(decision.type, PresentationDecisionType::PRESENT) << history;
+    ASSERT_TRUE(decision.selected.has_value()) << history;
+    EXPECT_EQ(decision.selected->identity.sequence, 1U) << history;
+    EXPECT_TRUE(decision.skipped.empty()) << history;
+  }
 }
 
 TEST(TestPresentationScheduler, RejectsMalformedQueueOrderConservatively)
@@ -305,6 +392,15 @@ TEST(TestPresentationScheduler, DistinguishesStarvationAndResourceBlocking)
   queuedWhileBackendBlocked.resources.producerBlock =
       PresentationResourceFacts::ProducerBlock::BACKEND_CAPACITY;
   EXPECT_EQ(EvaluatePresentation(queuedWhileBackendBlocked).type,
+            PresentationDecisionType::PRESENT);
+
+  auto queuedWhileOwnershipBlocked = Snapshot(100.0, {Frame(1, 80.0)});
+  queuedWhileOwnershipBlocked.resources.logicalFreeSlots = 0;
+  queuedWhileOwnershipBlocked.resources.reservationSlots = 0;
+  queuedWhileOwnershipBlocked.resources.physicalRetirements = 1;
+  queuedWhileOwnershipBlocked.resources.producerBlock =
+      PresentationResourceFacts::ProducerBlock::LOGICAL_OWNERSHIP;
+  EXPECT_EQ(EvaluatePresentation(queuedWhileOwnershipBlocked).type,
             PresentationDecisionType::PRESENT);
 
   auto noSlot = Snapshot(0.0, {});

@@ -174,6 +174,15 @@ struct PresentationResourceFacts
   bool PhysicalRetirementPending() const { return physicalRetirements > 0; }
 };
 
+// Legacy RenderManager timing policy, expressed in frame-duration units. The
+// observed late-frame history selects a threshold; it is never mutated here.
+struct PresentationLatenessPolicy
+{
+  static constexpr double NEAR_DUE_FRAME_WINDOW{1.0};
+  static constexpr double STABLE_HISTORY_SKIP_FACTOR{0.98};
+  static constexpr int LATE_HISTORY_CUTOFF{6};
+};
+
 // queue is ordered by intended presentation order before evaluation. Forward
 // playback uses nondecreasing PTS; reverse playback uses nonincreasing PTS.
 // Equal PTS retains input order. The kernel never sorts or otherwise reorders it.

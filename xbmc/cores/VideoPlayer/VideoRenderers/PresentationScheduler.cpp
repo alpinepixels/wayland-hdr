@@ -250,7 +250,9 @@ PresentationDecision EvaluatePresentation(const PresentationSchedulerSnapshot& s
     const double presentationTime = snapshot.timing.MediaTime() + snapshot.timing.DisplayLatency();
     if (!snapshot.past.has_value() &&
         snapshot.timing.Direction() == PresentationDirection::FORWARD &&
-        presentationTime > first.pts - snapshot.timing.FrameDuration())
+        presentationTime >
+            first.pts - PresentationLatenessPolicy::NEAR_DUE_FRAME_WINDOW *
+                            snapshot.timing.FrameDuration())
     {
       decision.state = PresentationSchedulerState::READY;
       decision.type = PresentationDecisionType::PRESENT;
@@ -271,8 +273,13 @@ PresentationDecision EvaluatePresentation(const PresentationSchedulerSnapshot& s
   size_t selectedIndex = 0;
   const double presentationTime = snapshot.timing.MediaTime() + snapshot.timing.DisplayLatency();
   const double lateThreshold =
-      snapshot.timing.LateFrameHistory() <= 6 ? 0.98 * snapshot.timing.FrameDuration() : 0.0;
-  while (selectedIndex + 1 < snapshot.queue.size() &&
+      snapshot.timing.LateFrameHistory() <= PresentationLatenessPolicy::LATE_HISTORY_CUTOFF
+          ? PresentationLatenessPolicy::STABLE_HISTORY_SKIP_FACTOR *
+                snapshot.timing.FrameDuration()
+          : 0.0;
+  while (snapshot.timing.Direction() == PresentationDirection::FORWARD &&
+         selectedIndex + 1 < snapshot.queue.size() &&
+         snapshot.queue[selectedIndex].pts != snapshot.queue[selectedIndex + 1].pts &&
          presentationTime >= snapshot.queue[selectedIndex + 1].pts + lateThreshold)
   {
     ++selectedIndex;
