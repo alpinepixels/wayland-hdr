@@ -146,13 +146,33 @@
 
 ## P3-04 Resource availability and back-pressure separation
 
-- Status: PENDING
+- Status: COMPLETE
 - Dependencies: P3-03.
 - Goal: Separate logical availability, waiting policy, backend capacity, and exact
   physical completion.
-- Evidence: Pending fake-renderer completion and reservation tests.
-- Validation: Pending focused Release/ASan/TSan and complete Release build.
-- Risks: Wake ordering, deadlock, and decoder throughput.
+- Evidence: Added value-only resource facts for logical FREE slots, reservable slots,
+  backend submission capacity (`UNKNOWN`, `AVAILABLE`, or `BLOCKED`), exact physical
+  retirement count, admission state, and typed producer blocking reason. Buffer waits
+  now distinguish reservation, already-satisfied paused work, timeout, interruption,
+  producer stop, and admission closure; picture submission distinguishes backend
+  capacity from rejection and stale ownership. `WaitForBuffer()` only observes, waits,
+  and reserves. Legacy GUI-disabled starvation retirement is explicitly invoked as
+  presentation policy before waiting. Only generation-qualified terminal retirement
+  transitions create FREE capacity, and that transition is the authoritative producer
+  wake point. Backend capacity never blocks already queued presentation policy.
+- Tests: Logical/backend blocking combinations, retirement versus starvation,
+  unknown backend capacity, admission closure between reservation and submission,
+  stale reservation rejection, retryable backend block rollback, authoritative
+  completion-created capacity, mutation-free timeout across queued/current/past,
+  spurious versus completion wake, repeated idempotent observation, and queued
+  presentation while backend submission is blocked. Successful generation-qualified
+  reservation cancellation now wakes producers after restoring logical capacity.
+- Validation: Release 52/52, ASan 52/52 with leak detection disabled, and TSan 52/52
+  passed; `kodi-test` compiled in all three trees, the complete Release
+  `kodi-wayland` build passed, and `git diff --check` passed.
+- Risks: Existing backends default submission capacity to `UNKNOWN` until they expose
+  an authoritative preflight signal. P3-05 still owns playback-mode intent and retry
+  policy; timeout durations and backend completion contracts remain unchanged.
 
 ## P3-05 Playback-mode policy
 

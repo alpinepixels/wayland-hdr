@@ -1497,14 +1497,18 @@ bool CRenderManager::CancelPresentation(const PresentationReservation& reservati
 bool CRenderManager::CancelSubmission(const PresentationFrame& frame)
 {
   InvalidateBackendHandle(frame.handle);
-  return TransitionSlot(frame,
-                        RenderSlotState::SUBMITTING,
-                        RenderSlotState::FREE,
-                        RenderSlotTransitionReason::SUBMISSION_CANCELLATION) ==
-         RenderSlotTransitionResult::SUCCESS;
+  const bool cancelled =
+      TransitionSlot(frame,
+                     RenderSlotState::SUBMITTING,
+                     RenderSlotState::FREE,
+                     RenderSlotTransitionReason::SUBMISSION_CANCELLATION) ==
+      RenderSlotTransitionResult::SUCCESS;
+  if (cancelled)
+    m_presentevent.notifyAll();
+  return cancelled;
 }
 
-bool CRenderManager::AddVideoPicture(
+CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
     const VideoPicture& picture,
     volatile std::atomic_bool& bStop,
     EINTERLACEMETHOD deintMethod,
@@ -1521,7 +1525,7 @@ bool CRenderManager::AddVideoPicture(
       if (frame.has_value())
         CancelSubmission(*frame);
     }
-    return false;
+    return {PictureSubmissionResult::ADMISSION_CLOSED, GetResourceSnapshotLocked()};
   }
 
   if (!picture.identity.IsValid())
@@ -1532,7 +1536,7 @@ bool CRenderManager::AddVideoPicture(
                picture.identity.epoch,
                picture.identity.sequence,
                picture.identity.timelineGeneration);
-    return false;
+    return {PictureSubmissionResult::INVALID_IDENTITY, GetResourceSnapshotLocked()};
   }
 
   // WaitForBuffer returns an invalid reservation only when an already queued
@@ -1548,7 +1552,7 @@ bool CRenderManager::AddVideoPicture(
         picture.identity.epoch,
         picture.identity.timelineGeneration);
 
-    return true;
+    return {PictureSubmissionResult::ALREADY_SATISFIED, GetResourceSnapshotLocked()};
   }
 
   if (!reservation.IsValid() || reservation.identity.epoch != picture.identity.epoch ||
@@ -1560,7 +1564,7 @@ bool CRenderManager::AddVideoPicture(
                "handle={} picture={}:{} timeline={}",
                reservation.handle.ToString(), picture.identity.epoch,
                picture.identity.sequence, picture.identity.timelineGeneration);
-    return false;
+    return {PictureSubmissionResult::STALE_RESERVATION, GetResourceSnapshotLocked()};
   }
 
   const RenderFrameHandle handle = reservation.handle;
@@ -1575,7 +1579,7 @@ bool CRenderManager::AddVideoPicture(
     CLog::LogF(LOGERROR,
                "SLOTREGISTRY refusing stale presentation reservation handle={}",
                handle.ToString());
-    return false;
+    return {PictureSubmissionResult::STALE_RESERVATION, GetResourceSnapshotLocked()};
   }
 
   const PresentationFrame submittingFrame = PresentationFrame::Create(
@@ -1592,7 +1596,7 @@ bool CRenderManager::AddVideoPicture(
     if (!m_pRenderer)
     {
       CancelSubmission(submittingFrame);
-      return false;
+      return {PictureSubmissionResult::BACKEND_REJECTED, GetResourceSnapshotLocked()};
     }
 
     m_backendHandles[index] = handle;
@@ -1616,7 +1620,8 @@ bool CRenderManager::AddVideoPicture(
             submittingFrame.ToString());
       }
 
-      return false;
+      return {ClassifySubmissionResult(submission.status),
+              GetResourceSnapshotLocked()};
     }
   }
 
@@ -1709,7 +1714,8 @@ bool CRenderManager::AddVideoPicture(
     }
 
     m_presentevent.notifyAll();
-    return false;
+    return {PictureSubmissionResult::OWNERSHIP_TRANSITION_REJECTED,
+            GetResourceSnapshotLocked()};
   }
 
   m_queued.push_back(queuedFrame.handle);
@@ -1741,7 +1747,7 @@ bool CRenderManager::AddVideoPicture(
     }
   }
 
-  return true;
+  return {PictureSubmissionResult::ACCEPTED, GetResourceSnapshotLocked()};
 }
 
 void CRenderManager::AddOverlay(
@@ -1804,6 +1810,31 @@ void CRenderManager::SetActiveRenderMethod(int method)
 void CRenderManager::NotifyWaitForBuffer()
 {
   m_presentevent.notifyAll();
+}
+
+void CRenderManager::HandleGUIRenderStarvation()
+{
+  std::unique_lock lock(m_presentlock);
+  if (m_bRenderGUI && g_application.GetRenderGUI())
+    return;
+
+  // This is presentation policy, not buffer-wait authority. Keep the legacy
+  // pacing and discard behavior explicit and outside WaitForBuffer().
+  m_bRenderGUI = false;
+  const double clock = m_dvdClock.GetClock();
+  double presenttime = clock + 0.02;
+  if (!m_queued.empty())
+  {
+    const auto frame = GetSlotPresentation(m_queued.front(), RenderSlotState::QUEUED);
+    if (frame.has_value())
+      presenttime = frame->pts;
+  }
+
+  auto sleeptime =
+      std::chrono::milliseconds(static_cast<int>((presenttime - clock) * 1000));
+  sleeptime = std::clamp(sleeptime, 0ms, 20ms);
+  m_presentevent.wait(lock, sleeptime);
+  DiscardBuffer(RenderDiscardReason::BUFFER_STARVATION);
 }
 
 void CRenderManager::ClosePresentationAdmission()
@@ -1873,7 +1904,7 @@ CRenderManager::BufferWaitOutcome CRenderManager::WaitForBuffer(
   std::unique_lock lock(m_presentlock);
 
   if (!m_acceptingPresentations)
-    return {BufferWaitResult::ABORTED, {}};
+    return {BufferWaitResult::ADMISSION_CLOSED, {}, GetResourceSnapshotLocked()};
 
   if (IsPausedPresentationSatisfied(identity, request))
   {
@@ -1884,45 +1915,19 @@ CRenderManager::BufferWaitOutcome CRenderManager::WaitForBuffer(
         identity.epoch,
         identity.timelineGeneration);
 
-    return {BufferWaitResult::AVAILABLE, {}};
-  }
-
-  // check if gui is active and discard buffer if not
-  // this keeps videoplayer going
-  if (!m_bRenderGUI || !g_application.GetRenderGUI())
-  {
-    m_bRenderGUI = false;
-    double presenttime = 0;
-    double clock = m_dvdClock.GetClock();
-    if (!m_queued.empty())
-    {
-      const auto frame = GetSlotPresentation(
-          m_queued.front(), RenderSlotState::QUEUED);
-      presenttime = frame.has_value() ? frame->pts : clock + 0.02;
-    }
-    else
-    {
-      presenttime = clock + 0.02;
-    }
-
-    auto sleeptime = std::chrono::milliseconds(static_cast<int>((presenttime - clock) * 1000));
-    if (sleeptime < 0ms)
-      sleeptime = 0ms;
-    sleeptime = std::min(sleeptime, 20ms);
-    m_presentevent.wait(lock, sleeptime);
-    DiscardBuffer(RenderDiscardReason::BUFFER_STARVATION);
+    return {BufferWaitResult::ALREADY_SATISFIED, {}, GetResourceSnapshotLocked()};
   }
 
   XbmcThreads::EndTime<> endtime{timeout};
   while (!FindFreeSlotIndex().has_value())
   {
     if (!m_acceptingPresentations)
-      return {BufferWaitResult::ABORTED, {}};
+      return {BufferWaitResult::ADMISSION_CLOSED, {}, GetResourceSnapshotLocked()};
     if (interrupt && interrupt())
-      return {BufferWaitResult::INTERRUPTED, {}};
+      return {BufferWaitResult::INTERRUPTED, {}, GetResourceSnapshotLocked()};
 
     if (bStop)
-      return {BufferWaitResult::ABORTED, {}};
+      return {BufferWaitResult::STOPPED, {}, GetResourceSnapshotLocked()};
 
     if (endtime.IsTimePast())
     {
@@ -1931,7 +1936,7 @@ CRenderManager::BufferWaitOutcome CRenderManager::WaitForBuffer(
                  timeout.count(),
                  GetRenderBufferState());
 
-      return {BufferWaitResult::TIMEOUT, {}};
+      return {BufferWaitResult::TIMEOUT, {}, GetResourceSnapshotLocked()};
     }
 
     m_presentevent.wait(lock, endtime.GetTimeLeft(), [&]() {
@@ -1946,13 +1951,13 @@ CRenderManager::BufferWaitOutcome CRenderManager::WaitForBuffer(
   {
     CLog::LogF(LOGERROR,
                "SLOTREGISTRY free slot disappeared before presentation reservation");
-    return {BufferWaitResult::TIMEOUT, {}};
+    return {BufferWaitResult::TIMEOUT, {}, GetResourceSnapshotLocked()};
   }
 
   // The reservation makes this overlay index stable through picture submission.
   m_overlays.Release(reservation->handle.index);
 
-  return {BufferWaitResult::AVAILABLE, *reservation};
+  return {BufferWaitResult::AVAILABLE, *reservation, GetResourceSnapshotLocked()};
 }
 
 std::optional<KODI::VIDEO::PresentationSchedulerSnapshot>
@@ -1998,9 +2003,40 @@ CRenderManager::BuildPresentationSchedulerSnapshot(
                                  timing.direction == PresentationDirection::REVERSE;
   snapshot.intent.recovery = m_forceNextFrame;
   snapshot.intent.clockCorrection = correction;
-  snapshot.resources.logicalSlotAvailable = CountSlots(RenderSlotState::FREE) > 0;
-  snapshot.resources.physicalRetirementPending =
-      CountSlots(RenderSlotState::RETIRING) > 0;
+  const PresentationResourceSnapshot resources = GetResourceSnapshotLocked();
+  snapshot.resources.logicalFreeSlots = resources.logicalFreeSlots;
+  snapshot.resources.reservationSlots = resources.reservationSlots;
+  snapshot.resources.physicalRetirements = resources.physicalRetirements;
+  switch (resources.backendCapacity)
+  {
+    case RendererSubmissionCapacity::AVAILABLE:
+      snapshot.resources.backendCapacity = PresentationResourceFacts::BackendCapacity::AVAILABLE;
+      break;
+    case RendererSubmissionCapacity::BLOCKED:
+      snapshot.resources.backendCapacity = PresentationResourceFacts::BackendCapacity::BLOCKED;
+      break;
+    case RendererSubmissionCapacity::UNKNOWN:
+      snapshot.resources.backendCapacity = PresentationResourceFacts::BackendCapacity::UNKNOWN;
+      break;
+  }
+  switch (resources.producerBlock)
+  {
+    case ProducerBlockReason::LOGICAL_OWNERSHIP:
+      snapshot.resources.producerBlock =
+          PresentationResourceFacts::ProducerBlock::LOGICAL_OWNERSHIP;
+      break;
+    case ProducerBlockReason::BACKEND_CAPACITY:
+      snapshot.resources.producerBlock =
+          PresentationResourceFacts::ProducerBlock::BACKEND_CAPACITY;
+      break;
+    case ProducerBlockReason::ADMISSION_CLOSED:
+      snapshot.resources.producerBlock =
+          PresentationResourceFacts::ProducerBlock::ADMISSION_CLOSED;
+      break;
+    case ProducerBlockReason::NONE:
+      snapshot.resources.producerBlock = PresentationResourceFacts::ProducerBlock::NONE;
+      break;
+  }
 
   const auto adaptField = [](EFIELDSYNC field)
   {
@@ -2596,6 +2632,46 @@ std::optional<int> CRenderManager::FindFreeSlotIndex() const
   }
 
   return std::nullopt;
+}
+
+CRenderManager::PresentationResourceSnapshot CRenderManager::GetResourceSnapshotLocked() const
+{
+  PresentationResourceSnapshot snapshot;
+  snapshot.logicalFreeSlots = static_cast<size_t>(CountSlots(RenderSlotState::FREE));
+  snapshot.physicalRetirements =
+      static_cast<size_t>(CountSlots(RenderSlotState::RETIRING));
+  snapshot.admissionOpen = m_acceptingPresentations;
+  snapshot.reservationSlots = snapshot.admissionOpen ? snapshot.logicalFreeSlots : 0;
+  snapshot.backendCapacity =
+      m_pRenderer ? m_pRenderer->GetSubmissionCapacity()
+                  : RendererSubmissionCapacity::UNKNOWN;
+
+  snapshot.producerBlock = ClassifyProducerBlock(
+      snapshot.admissionOpen, snapshot.reservationSlots, snapshot.backendCapacity);
+
+  return snapshot;
+}
+
+CRenderManager::ProducerBlockReason CRenderManager::ClassifyProducerBlock(
+    bool admissionOpen,
+    size_t reservationSlots,
+    RendererSubmissionCapacity backendCapacity)
+{
+  if (!admissionOpen)
+    return ProducerBlockReason::ADMISSION_CLOSED;
+  if (reservationSlots == 0)
+    return ProducerBlockReason::LOGICAL_OWNERSHIP;
+  if (backendCapacity == RendererSubmissionCapacity::BLOCKED)
+    return ProducerBlockReason::BACKEND_CAPACITY;
+  return ProducerBlockReason::NONE;
+}
+
+CRenderManager::PictureSubmissionResult CRenderManager::ClassifySubmissionResult(
+    RendererSubmissionStatus status)
+{
+  return status == RendererSubmissionStatus::RETRY_LATER
+             ? PictureSubmissionResult::BACKEND_CAPACITY_BLOCKED
+             : PictureSubmissionResult::BACKEND_REJECTED;
 }
 
 std::optional<CRenderManager::PresentationFrame>
@@ -3294,6 +3370,7 @@ bool CRenderManager::ReleaseRetiringFrame(
 
   ValidateSlotRegistry();
   ValidateCompatibilityViews();
+  m_presentevent.notifyAll();
 
   return true;
 }

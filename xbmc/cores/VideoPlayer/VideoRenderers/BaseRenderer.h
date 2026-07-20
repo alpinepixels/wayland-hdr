@@ -68,6 +68,15 @@ enum class RendererSubmissionStatus
   BACKEND_ERROR,
 };
 
+// A pre-submission observation only. UNKNOWN means the backend has no
+// authoritative capacity query; it must not be treated as AVAILABLE.
+enum class RendererSubmissionCapacity
+{
+  UNKNOWN,
+  AVAILABLE,
+  BLOCKED,
+};
+
 struct RendererSubmissionResult
 {
   RendererSubmissionStatus status{RendererSubmissionStatus::BACKEND_ERROR};
@@ -121,6 +130,10 @@ public:
   {
     AddVideoPicture(picture, handle);
     return {RendererSubmissionStatus::ACCEPTED};
+  }
+  virtual RendererSubmissionCapacity GetSubmissionCapacity() const
+  {
+    return RendererSubmissionCapacity::UNKNOWN;
   }
 
   virtual bool IsPictureIdentityCurrent(

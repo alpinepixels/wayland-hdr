@@ -206,17 +206,34 @@ TEST(TestPresentationScheduler, RejectsMalformedQueueOrderConservatively)
 TEST(TestPresentationScheduler, DistinguishesStarvationAndResourceBlocking)
 {
   auto starved = Snapshot(0.0, {});
-  starved.resources.starved = true;
   EXPECT_EQ(EvaluatePresentation(starved).reason, PresentationDecisionReason::STARVATION);
 
+  auto backendBlocked = Snapshot(0.0, {});
+  backendBlocked.resources.producerBlock =
+      PresentationResourceFacts::ProducerBlock::BACKEND_CAPACITY;
+  EXPECT_EQ(EvaluatePresentation(backendBlocked).reason,
+            PresentationDecisionReason::BACKEND_CAPACITY);
+
+  auto queuedWhileBackendBlocked = Snapshot(100.0, {Frame(1, 80.0)});
+  queuedWhileBackendBlocked.resources.producerBlock =
+      PresentationResourceFacts::ProducerBlock::BACKEND_CAPACITY;
+  EXPECT_EQ(EvaluatePresentation(queuedWhileBackendBlocked).type,
+            PresentationDecisionType::PRESENT);
+
   auto noSlot = Snapshot(0.0, {});
-  noSlot.resources.logicalSlotAvailable = false;
+  noSlot.resources.logicalFreeSlots = 0;
+  noSlot.resources.reservationSlots = 0;
+  noSlot.resources.producerBlock =
+      PresentationResourceFacts::ProducerBlock::LOGICAL_OWNERSHIP;
   EXPECT_EQ(EvaluatePresentation(noSlot).reason,
             PresentationDecisionReason::NO_LOGICAL_SLOT);
 
   auto retiring = Snapshot(0.0, {});
-  retiring.resources.logicalSlotAvailable = false;
-  retiring.resources.physicalRetirementPending = true;
+  retiring.resources.logicalFreeSlots = 0;
+  retiring.resources.reservationSlots = 0;
+  retiring.resources.physicalRetirements = 1;
+  retiring.resources.producerBlock =
+      PresentationResourceFacts::ProducerBlock::LOGICAL_OWNERSHIP;
   EXPECT_EQ(EvaluatePresentation(retiring).reason,
             PresentationDecisionReason::PHYSICAL_RETIREMENT_PENDING);
 }

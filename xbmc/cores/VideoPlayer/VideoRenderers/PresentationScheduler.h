@@ -12,6 +12,7 @@
 #include "PresentationTimingSnapshot.h"
 #include "cores/VideoPlayer/DVDCodecs/Video/VideoFrameIdentity.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <utility>
@@ -63,6 +64,7 @@ enum class PresentationDecisionReason
   DRAINING,
   INVALID_QUEUE_ORDER,
   NEAR_DUE,
+  BACKEND_CAPACITY,
 };
 
 enum class PresentationLifecycleState
@@ -129,9 +131,29 @@ struct PresentationIntent
 
 struct PresentationResourceFacts
 {
-  bool logicalSlotAvailable{true};
-  bool physicalRetirementPending{false};
-  bool starved{false};
+  enum class BackendCapacity
+  {
+    UNKNOWN,
+    AVAILABLE,
+    BLOCKED,
+  };
+
+  enum class ProducerBlock
+  {
+    NONE,
+    LOGICAL_OWNERSHIP,
+    BACKEND_CAPACITY,
+    ADMISSION_CLOSED,
+  };
+
+  size_t logicalFreeSlots{1};
+  size_t reservationSlots{1};
+  size_t physicalRetirements{0};
+  BackendCapacity backendCapacity{BackendCapacity::UNKNOWN};
+  ProducerBlock producerBlock{ProducerBlock::NONE};
+
+  bool LogicalSlotAvailable() const { return logicalFreeSlots > 0; }
+  bool PhysicalRetirementPending() const { return physicalRetirements > 0; }
 };
 
 // queue is ordered by intended presentation order before evaluation. Forward

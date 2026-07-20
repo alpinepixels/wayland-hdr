@@ -69,9 +69,29 @@ public:
   enum class BufferWaitResult
   {
     AVAILABLE,
+    ALREADY_SATISFIED,
     TIMEOUT,
     INTERRUPTED,
-    ABORTED,
+    STOPPED,
+    ADMISSION_CLOSED,
+  };
+
+  enum class ProducerBlockReason
+  {
+    NONE,
+    LOGICAL_OWNERSHIP,
+    BACKEND_CAPACITY,
+    ADMISSION_CLOSED,
+  };
+
+  struct PresentationResourceSnapshot
+  {
+    size_t logicalFreeSlots{0};
+    size_t reservationSlots{0};
+    size_t physicalRetirements{0};
+    RendererSubmissionCapacity backendCapacity{RendererSubmissionCapacity::UNKNOWN};
+    ProducerBlockReason producerBlock{ProducerBlockReason::NONE};
+    bool admissionOpen{false};
   };
 
   struct PresentationReservation
@@ -87,8 +107,33 @@ public:
 
   struct BufferWaitOutcome
   {
-    BufferWaitResult result{BufferWaitResult::ABORTED};
+    BufferWaitResult result{BufferWaitResult::STOPPED};
     PresentationReservation reservation;
+    PresentationResourceSnapshot resources;
+  };
+
+  enum class PictureSubmissionResult
+  {
+    ACCEPTED,
+    ALREADY_SATISFIED,
+    ADMISSION_CLOSED,
+    INVALID_IDENTITY,
+    STALE_RESERVATION,
+    BACKEND_CAPACITY_BLOCKED,
+    BACKEND_REJECTED,
+    OWNERSHIP_TRANSITION_REJECTED,
+  };
+
+  struct PictureSubmissionOutcome
+  {
+    PictureSubmissionResult result{PictureSubmissionResult::BACKEND_REJECTED};
+    PresentationResourceSnapshot resources;
+
+    bool Accepted() const
+    {
+      return result == PictureSubmissionResult::ACCEPTED ||
+             result == PictureSubmissionResult::ALREADY_SATISFIED;
+    }
   };
 
   enum class PresentationRequestType
@@ -155,11 +200,11 @@ public:
   int GetSkippedFrames()  { return m_QueueSkip; }
 
   bool Configure(const VideoPicture& picture, float fps, unsigned int orientation, int buffers = 0);
-  bool AddVideoPicture(const VideoPicture& picture,
-                       volatile std::atomic_bool& bStop,
-                       EINTERLACEMETHOD deintMethod,
-                       PresentationRequestType request,
-                       const PresentationReservation& reservation);
+  PictureSubmissionOutcome AddVideoPicture(const VideoPicture& picture,
+                                           volatile std::atomic_bool& bStop,
+                                           EINTERLACEMETHOD deintMethod,
+                                           PresentationRequestType request,
+                                           const PresentationReservation& reservation);
   void AddOverlay(std::shared_ptr<CDVDOverlay> o,
                   double pts,
                   const PresentationReservation& reservation);
@@ -169,6 +214,7 @@ public:
   void ShowVideo(bool enable);
   void LogPresentationState(const char* reason);
   void NotifyWaitForBuffer();
+  void HandleGUIRenderStarvation();
   //! Final defensive boundary for producer output during player shutdown.
   void ClosePresentationAdmission();
 
@@ -461,6 +507,13 @@ protected:
                           const char* to,
                           const PresentationFrame& frame) const;
   std::optional<int> FindFreeSlotIndex() const;
+  PresentationResourceSnapshot GetResourceSnapshotLocked() const;
+  static ProducerBlockReason ClassifyProducerBlock(
+      bool admissionOpen,
+      size_t reservationSlots,
+      RendererSubmissionCapacity backendCapacity);
+  static PictureSubmissionResult ClassifySubmissionResult(
+      RendererSubmissionStatus status);
   std::optional<PresentationFrame> GetSlotPresentation(
       const RenderFrameHandle& handle,
       RenderSlotState expected) const;

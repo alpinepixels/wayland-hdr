@@ -78,14 +78,6 @@ PresentationDecision EvaluatePresentation(const PresentationSchedulerSnapshot& s
     return decision;
   }
 
-  if (snapshot.resources.starved)
-  {
-    decision.state = PresentationSchedulerState::STARVED;
-    decision.type = PresentationDecisionType::REQUEST_BUFFER;
-    decision.reason = PresentationDecisionReason::STARVATION;
-    return decision;
-  }
-
   if (snapshot.timing.HasDiscontinuity() && !snapshot.intent.recovery)
   {
     decision.state = PresentationSchedulerState::RECOVERING;
@@ -96,17 +88,31 @@ PresentationDecision EvaluatePresentation(const PresentationSchedulerSnapshot& s
 
   if (snapshot.queue.empty())
   {
-    if (snapshot.resources.physicalRetirementPending)
+    if (snapshot.resources.producerBlock ==
+        PresentationResourceFacts::ProducerBlock::ADMISSION_CLOSED)
+    {
+      decision.state = PresentationSchedulerState::STOPPED;
+      decision.type = PresentationDecisionType::BLOCKED_RESOURCE;
+      decision.reason = PresentationDecisionReason::SHUTDOWN;
+    }
+    else if (snapshot.resources.PhysicalRetirementPending())
     {
       decision.state = PresentationSchedulerState::STARVED;
       decision.type = PresentationDecisionType::BLOCKED_RESOURCE;
       decision.reason = PresentationDecisionReason::PHYSICAL_RETIREMENT_PENDING;
     }
-    else if (!snapshot.resources.logicalSlotAvailable)
+    else if (!snapshot.resources.LogicalSlotAvailable())
     {
       decision.state = PresentationSchedulerState::STARVED;
       decision.type = PresentationDecisionType::BLOCKED_RESOURCE;
       decision.reason = PresentationDecisionReason::NO_LOGICAL_SLOT;
+    }
+    else if (snapshot.resources.producerBlock ==
+             PresentationResourceFacts::ProducerBlock::BACKEND_CAPACITY)
+    {
+      decision.state = PresentationSchedulerState::STARVED;
+      decision.type = PresentationDecisionType::BLOCKED_RESOURCE;
+      decision.reason = PresentationDecisionReason::BACKEND_CAPACITY;
     }
     else
     {

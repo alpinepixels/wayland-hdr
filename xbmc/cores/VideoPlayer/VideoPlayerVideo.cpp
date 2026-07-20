@@ -1296,6 +1296,7 @@ CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture(VideoPicture* p
                 ? CRenderManager::PresentationRequestType::FRAME_ADVANCE
                 : CRenderManager::PresentationRequestType::NORMAL;
 
+  m_renderManager.HandleGUIRenderStarvation();
   const CRenderManager::BufferWaitOutcome waitOutcome = m_renderManager.WaitForBuffer(
       m_bAbortOutput,
       maxWaitTime,
@@ -1314,11 +1315,13 @@ CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture(VideoPicture* p
   switch (waitOutcome.result)
   {
     case CRenderManager::BufferWaitResult::AVAILABLE:
+    case CRenderManager::BufferWaitResult::ALREADY_SATISFIED:
       break;
 
     case CRenderManager::BufferWaitResult::TIMEOUT:
     case CRenderManager::BufferWaitResult::INTERRUPTED:
-    case CRenderManager::BufferWaitResult::ABORTED:
+    case CRenderManager::BufferWaitResult::STOPPED:
+    case CRenderManager::BufferWaitResult::ADMISSION_CLOSED:
       return OUTPUT_AGAIN;
   }
 
@@ -1329,12 +1332,10 @@ CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture(VideoPicture* p
   if (!m_processInfo.Supports(deintMethod))
     deintMethod = m_processInfo.GetDeinterlacingMethodDefault();
 
-  if (!m_renderManager.AddVideoPicture(
-          *pPicture,
-          m_bAbortOutput,
-          deintMethod,
-          presentationRequest,
-          waitOutcome.reservation))
+  const CRenderManager::PictureSubmissionOutcome submission =
+      m_renderManager.AddVideoPicture(*pPicture, m_bAbortOutput, deintMethod,
+                                      presentationRequest, waitOutcome.reservation);
+  if (!submission.Accepted())
   {
     m_droppingStats.AddOutputDropGain(pPicture->pts, 1);
     return OUTPUT_DROPPED;
