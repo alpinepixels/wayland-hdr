@@ -12,7 +12,17 @@
 #include "settings/lib/ISettingCallback.h"
 #include "settings/lib/ISettingsHandler.h"
 
+#include <string_view>
+
 class TiXmlNode;
+
+enum class PlaybackSettingChangeAction
+{
+  NONE,
+  REEVALUATE_AUDIO_OUTPUT,
+};
+
+[[nodiscard]] PlaybackSettingChangeAction ClassifyPlaybackSettingChange(std::string_view settingId);
 
 /*!
  * \brief Class handling application support for settings.

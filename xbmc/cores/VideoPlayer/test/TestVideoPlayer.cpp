@@ -7,9 +7,11 @@
  */
 
 #include "ServiceBroker.h"
+#include "application/ApplicationSettingsHandling.h"
 #include "cores/IPlayerCallback.h"
 #include "cores/VideoPlayer/VideoPlayer.h"
 #include "jobs/JobManager.h"
+#include "settings/Settings.h"
 
 #include <gtest/gtest.h>
 
@@ -50,6 +52,22 @@ protected:
   }
   static void TearDownTestSuite() { CServiceBroker::UnregisterJobManager(); }
 };
+
+TEST(TestVideoPlayerAudioOutputSettings, PassthroughContractChangesAreAudioOnly)
+{
+  EXPECT_EQ(ClassifyPlaybackSettingChange(CSettings::SETTING_AUDIOOUTPUT_PASSTHROUGH),
+            PlaybackSettingChangeAction::REEVALUATE_AUDIO_OUTPUT);
+  EXPECT_EQ(ClassifyPlaybackSettingChange(CSettings::SETTING_AUDIOOUTPUT_PASSTHROUGHDEVICE),
+            PlaybackSettingChangeAction::REEVALUATE_AUDIO_OUTPUT);
+  EXPECT_EQ(ClassifyPlaybackSettingChange(CSettings::SETTING_AUDIOOUTPUT_EAC3PASSTHROUGH),
+            PlaybackSettingChangeAction::REEVALUATE_AUDIO_OUTPUT);
+}
+
+TEST(TestVideoPlayerAudioOutputSettings, VideoAndSeekSettingsDoNotUseAudioOnlyRoute)
+{
+  EXPECT_EQ(ClassifyPlaybackSettingChange(CSettings::SETTING_VIDEOPLAYER_USEDISPLAYASCLOCK),
+            PlaybackSettingChangeAction::NONE);
+}
 
 TEST_F(TestVideoPlayer, GetPreviousBookmark)
 {

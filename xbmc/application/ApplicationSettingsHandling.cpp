@@ -19,7 +19,6 @@
 #include "application/ApplicationVolumeHandling.h"
 #include "guilib/GUIComponent.h"
 #include "guilib/GUIWindowManager.h"
-#include "messaging/ApplicationMessenger.h"
 #include "settings/Settings.h"
 #include "settings/SettingsComponent.h"
 #include "settings/lib/Setting.h"
@@ -50,6 +49,13 @@ void CApplicationSettingsHandling::RegisterSettings()
   settingsMgr->RegisterSettingsHandler(this);
 
   settingsMgr->RegisterCallback(this, {CSettings::SETTING_AUDIOOUTPUT_PASSTHROUGH,
+                                       CSettings::SETTING_AUDIOOUTPUT_AUDIODEVICE,
+                                       CSettings::SETTING_AUDIOOUTPUT_PASSTHROUGHDEVICE,
+                                       CSettings::SETTING_AUDIOOUTPUT_AC3PASSTHROUGH,
+                                       CSettings::SETTING_AUDIOOUTPUT_EAC3PASSTHROUGH,
+                                       CSettings::SETTING_AUDIOOUTPUT_DTSPASSTHROUGH,
+                                       CSettings::SETTING_AUDIOOUTPUT_TRUEHDPASSTHROUGH,
+                                       CSettings::SETTING_AUDIOOUTPUT_DTSHDPASSTHROUGH,
                                        CSettings::SETTING_LOOKANDFEEL_SKIN,
                                        CSettings::SETTING_LOOKANDFEEL_SKINSETTINGS,
                                        CSettings::SETTING_LOOKANDFEEL_FONT,
@@ -133,9 +139,12 @@ void CApplicationSettingsHandling::OnSettingChanged(const std::shared_ptr<const 
       CServiceBroker::GetWinSystem()->GetGfxContext().SetVideoResolution(
           CServiceBroker::GetWinSystem()->GetGfxContext().GetVideoResolution(), true);
   }
-  else if (settingId == CSettings::SETTING_AUDIOOUTPUT_PASSTHROUGH)
+  else if (ClassifyPlaybackSettingChange(settingId) ==
+           PlaybackSettingChangeAction::REEVALUATE_AUDIO_OUTPUT)
   {
-    CServiceBroker::GetAppMessenger()->PostMsg(TMSG_MEDIA_RESTART);
+    const auto appPlayer = components.GetComponent<CApplicationPlayer>();
+    if (appPlayer)
+      appPlayer->OnAudioOutputSettingsChanged();
   }
 }
 
@@ -215,4 +224,19 @@ bool CApplicationSettingsHandling::Save(TiXmlNode* settings) const
   const auto& components = CServiceBroker::GetAppComponents();
   const auto appVolume = components.GetComponent<CApplicationVolumeHandling>();
   return appVolume->Save(settings);
+}
+
+PlaybackSettingChangeAction ClassifyPlaybackSettingChange(std::string_view settingId)
+{
+  if (settingId == CSettings::SETTING_AUDIOOUTPUT_PASSTHROUGH ||
+      settingId == CSettings::SETTING_AUDIOOUTPUT_AUDIODEVICE ||
+      settingId == CSettings::SETTING_AUDIOOUTPUT_PASSTHROUGHDEVICE ||
+      settingId == CSettings::SETTING_AUDIOOUTPUT_AC3PASSTHROUGH ||
+      settingId == CSettings::SETTING_AUDIOOUTPUT_EAC3PASSTHROUGH ||
+      settingId == CSettings::SETTING_AUDIOOUTPUT_DTSPASSTHROUGH ||
+      settingId == CSettings::SETTING_AUDIOOUTPUT_TRUEHDPASSTHROUGH ||
+      settingId == CSettings::SETTING_AUDIOOUTPUT_DTSHDPASSTHROUGH)
+    return PlaybackSettingChangeAction::REEVALUATE_AUDIO_OUTPUT;
+
+  return PlaybackSettingChangeAction::NONE;
 }

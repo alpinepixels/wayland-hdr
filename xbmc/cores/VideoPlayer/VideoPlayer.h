@@ -347,6 +347,7 @@ public:
   void SeekTime(int64_t iTime) override;
   bool SeekTimeRelative(int64_t iTime) override;
   void SetSpeed(float speed) override;
+  void OnAudioOutputSettingsChanged() override;
   void SetTempo(float tempo) override;
   bool SupportsTempo() const override;
   void FrameAdvance(int frames) override;

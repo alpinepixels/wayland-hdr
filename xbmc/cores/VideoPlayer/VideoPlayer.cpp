@@ -5985,6 +5985,13 @@ void CVideoPlayer::OnResetDisplay()
   m_VideoPlayerAudio->SendMessage(std::make_shared<CDVDMsg>(CDVDMsg::PLAYER_DISPLAY_RESET), 1);
 }
 
+void CVideoPlayer::OnAudioOutputSettingsChanged()
+{
+  if (m_VideoPlayerAudio->IsInited())
+    m_VideoPlayerAudio->SendMessage(
+        std::make_shared<CDVDMsg>(CDVDMsg::PLAYER_AUDIO_OUTPUT_CHANGED), 1);
+}
+
 void CVideoPlayer::UpdateFileItemStreamDetails(CFileItem& item, UpdateStreamDetails update)
 {
   if (update == UpdateStreamDetails::UPDATE_IF_FLAGGED)
