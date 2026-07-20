@@ -31,8 +31,12 @@ bool HasSameDolbyVisionDescription(const std::optional<DolbyVisionSourceDescript
 bool HasSameProcessingState(const VideoProcessingColorState& left,
                             const VideoProcessingColorState& right)
 {
-  return std::tie(left.path, left.dolbyVisionReshape, left.toneMap, left.dynamicMetadata) ==
-         std::tie(right.path, right.dolbyVisionReshape, right.toneMap, right.dynamicMetadata);
+  return std::tie(left.path, left.dolbyVisionReshape, left.toneMap, left.dynamicMetadata,
+                  left.toneMapMethod, left.toneMapParameter, left.fallback.mode,
+                  left.fallback.allowedTriggers) ==
+         std::tie(right.path, right.dolbyVisionReshape, right.toneMap, right.dynamicMetadata,
+                  right.toneMapMethod, right.toneMapParameter, right.fallback.mode,
+                  right.fallback.allowedTriggers);
 }
 
 bool HasSameOutputState(const VideoOutputColorState& left, const VideoOutputColorState& right)
@@ -84,26 +88,40 @@ VideoSourceLayoutKey MakeVideoSourceLayoutKey(const VideoSourceLayout& layout,
       sampleDepthSensitivity == SampleDepthResourceSensitivity::PHYSICAL_REPRESENTATION
           ? std::optional<uint8_t>{layout.sampleDepth}
           : std::nullopt;
-  return {layout.kind,        resourceClass,     width,       height,
-          layout.pixelFormat, layout.planeCount, sampleDepth, layout.storageDepth};
+  return {layout.kind,
+          resourceClass,
+          width,
+          height,
+          layout.pixelFormat,
+          layout.planeCount,
+          sampleDepth,
+          layout.storageDepth,
+          layout.packing.bitShift,
+          layout.packing.alignment};
 }
 
 VideoFrameColorMetadataKey MakeVideoFrameColorMetadataKey(const VideoSourceColorState& source,
                                                           SourceScanMode scanMode)
 {
-  return {source.classification,   source.encoding,       source.staticMetadata,
-          source.dynamicMetadata,  source.dolbyVision,    scanMode,
-          source.layout.cropLeft,  source.layout.cropTop, source.layout.cropRight,
+  return {source.classification,
+          source.encoding,
+          source.staticMetadata,
+          source.dynamicMetadata,
+          source.dolbyVisionReshape,
+          source.dolbyVision,
+          scanMode,
+          source.layout.cropLeft,
+          source.layout.cropTop,
+          source.layout.cropRight,
           source.layout.cropBottom};
 }
 
 VideoProcessingKey MakeVideoProcessingKey(const VideoColorPolicyResult& policy,
-                                          const VideoColorPolicySettings& settings,
+                                          const VideoColorPolicySettings& /*settings*/,
                                           RenderTargetResourceClass renderTarget)
 {
-  return {
-      policy.processing,         settings.toneMapMethod,   settings.toneMapParameter, renderTarget,
-      policy.rendererGeneration, policy.displayGeneration, policy.settingsGeneration};
+  return {policy.processing, renderTarget, policy.rendererGeneration, policy.displayGeneration,
+          policy.settingsGeneration};
 }
 
 VideoOutputContractKey MakeVideoOutputContractKey(const VideoColorPolicyResult& policy)
@@ -121,9 +139,10 @@ bool HasSameVideoSourceLayoutKey(const VideoSourceLayoutKey& left,
 {
   return std::tie(left.layoutKind, left.resourceClass, left.allocationWidth, left.allocationHeight,
                   left.pixelFormat, left.planeCount, left.resourceSampleDepth, left.storageDepth) ==
-         std::tie(right.layoutKind, right.resourceClass, right.allocationWidth,
-                  right.allocationHeight, right.pixelFormat, right.planeCount,
-                  right.resourceSampleDepth, right.storageDepth);
+             std::tie(right.layoutKind, right.resourceClass, right.allocationWidth,
+                      right.allocationHeight, right.pixelFormat, right.planeCount,
+                      right.resourceSampleDepth, right.storageDepth) &&
+         std::tie(left.bitShift, left.alignment) == std::tie(right.bitShift, right.alignment);
 }
 
 bool HasSameVideoFrameColorMetadataKey(const VideoFrameColorMetadataKey& left,
@@ -133,6 +152,7 @@ bool HasSameVideoFrameColorMetadataKey(const VideoFrameColorMetadataKey& left,
          HasSameSourceColorEncoding(left.encoding, right.encoding) &&
          HasSameStaticHdrMetadata(left.staticMetadata, right.staticMetadata) &&
          HasSameDynamicHdrMetadata(left.dynamicMetadata, right.dynamicMetadata) &&
+         HasSameDolbyVisionReshapeState(left.dolbyVisionReshape, right.dolbyVisionReshape) &&
          HasSameDolbyVisionDescription(left.dolbyVision, right.dolbyVision) &&
          std::tie(left.scanMode, left.cropLeft, left.cropTop, left.cropRight, left.cropBottom) ==
              std::tie(right.scanMode, right.cropLeft, right.cropTop, right.cropRight,
@@ -142,10 +162,10 @@ bool HasSameVideoFrameColorMetadataKey(const VideoFrameColorMetadataKey& left,
 bool HasSameVideoProcessingKey(const VideoProcessingKey& left, const VideoProcessingKey& right)
 {
   return HasSameProcessingState(left.state, right.state) &&
-         std::tie(left.toneMapMethod, left.toneMapParameter, left.renderTarget,
-                  left.rendererGeneration, left.displayGeneration, left.settingsGeneration) ==
-             std::tie(right.toneMapMethod, right.toneMapParameter, right.renderTarget,
-                      right.rendererGeneration, right.displayGeneration, right.settingsGeneration);
+         std::tie(left.renderTarget, left.rendererGeneration, left.displayGeneration,
+                  left.settingsGeneration) == std::tie(right.renderTarget, right.rendererGeneration,
+                                                       right.displayGeneration,
+                                                       right.settingsGeneration);
 }
 
 bool HasSameVideoOutputContractKey(const VideoOutputContractKey& left,

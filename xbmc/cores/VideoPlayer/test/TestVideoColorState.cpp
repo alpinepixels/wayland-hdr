@@ -129,6 +129,44 @@ TEST(TestVideoColorState, P010AndNv12LayoutsAreDifferent)
   EXPECT_FALSE(HasSameSourceLayout(p010, nv12));
 }
 
+TEST(TestVideoColorState, StoragePackingValidationIsExplicit)
+{
+  EXPECT_TRUE(
+      (VideoStoragePacking{8, 8, 0, VideoSamplePacking::LSB_ALIGNED}).IsStructurallyValid());
+  EXPECT_TRUE(
+      (VideoStoragePacking{10, 16, 6, VideoSamplePacking::MSB_ALIGNED}).IsStructurallyValid());
+  EXPECT_FALSE(
+      (VideoStoragePacking{10, 8, 0, VideoSamplePacking::LSB_ALIGNED}).IsStructurallyValid());
+  EXPECT_FALSE(
+      (VideoStoragePacking{10, 16, 5, VideoSamplePacking::MSB_ALIGNED}).IsStructurallyValid());
+  EXPECT_FALSE(
+      (VideoStoragePacking{10, 16, 1, VideoSamplePacking::LSB_ALIGNED}).IsStructurallyValid());
+}
+
+TEST(TestVideoColorState, DolbyVisionReshapeRejectsMalformedOwnedMappings)
+{
+  DolbyVisionReshapeState reshape;
+  reshape.status = DolbyVisionReshapeStatus::COMPLETE;
+  reshape.baseLayerBitDepth = 10;
+  reshape.enhancementLayerBitDepth = 10;
+  reshape.outputBitDepth = 12;
+  for (auto& component : reshape.components)
+  {
+    component.pivots = {0.0, 1.0};
+    DolbyVisionReshapePiece piece;
+    piece.polynomial.order = 1;
+    component.pieces.emplace_back(piece);
+  }
+  EXPECT_TRUE(reshape.IsComplete());
+
+  reshape.components[0].pivots = {0.5, 0.5};
+  EXPECT_FALSE(reshape.IsComplete());
+  reshape.components[0].pivots = {0.0, 1.0};
+  reshape.components[1].pieces[0].method = DolbyVisionMappingMethod::MMR;
+  reshape.components[1].pieces[0].mmr.order = 4;
+  EXPECT_FALSE(reshape.IsComplete());
+}
+
 TEST(TestVideoColorState, PqAndHlgEncodingsAreDifferent)
 {
   VideoSourceColorEncoding pq{AVCOL_PRI_BT2020, AVCOL_TRC_SMPTE2084, AVCOL_SPC_BT2020_NCL,

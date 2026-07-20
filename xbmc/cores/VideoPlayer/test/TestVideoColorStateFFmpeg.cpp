@@ -98,11 +98,35 @@ void AddValidHdr10Plus(AVFrame& frame)
   metadata->params[0].fraction_bright_pixels = {0, 1};
 }
 
-void AddParsedDoviMetadata(AVFrame& frame)
+void AddParsedDoviMetadata(AVFrame& frame, int64_t linearCoefficient = 2)
 {
   size_t size = 0;
   AVDOVIMetadata* metadata = av_dovi_metadata_alloc(&size);
   ASSERT_NE(metadata, nullptr);
+  AVDOVIRpuDataHeader* header = av_dovi_get_header(metadata);
+  header->bl_bit_depth = 10;
+  header->el_bit_depth = 10;
+  header->vdr_bit_depth = 12;
+  header->coef_log2_denom = 1;
+  header->disable_residual_flag = 1;
+  AVDOVIDataMapping* mapping = av_dovi_get_mapping(metadata);
+  mapping->nlq_method_idc = AV_DOVI_NLQ_NONE;
+  for (AVDOVIReshapingCurve& curve : mapping->curves)
+  {
+    curve.num_pivots = 2;
+    curve.pivots[0] = 0;
+    curve.pivots[1] = 1023;
+    curve.mapping_idc[0] = AV_DOVI_MAPPING_POLYNOMIAL;
+    curve.poly_order[0] = 1;
+    curve.poly_coef[0][1] = linearCoefficient;
+  }
+  AVDOVIColorMetadata* color = av_dovi_get_color(metadata);
+  for (AVRational& coefficient : color->ycc_to_rgb_matrix)
+    coefficient = {0, 1};
+  for (AVRational& coefficient : color->ycc_to_rgb_offset)
+    coefficient = {0, 1};
+  for (AVRational& coefficient : color->rgb_to_lms_matrix)
+    coefficient = {0, 1};
   AVFrameSideData* sideData = AddSideData(frame, AV_FRAME_DATA_DOVI_METADATA, size);
   ASSERT_NE(sideData, nullptr);
   std::memcpy(sideData->data, metadata, size);
@@ -616,6 +640,64 @@ TEST(TestVideoColorStateFFmpeg, OwnedRpuSurvivesFrameDestruction)
     state = BuildVideoSourceColorState(*input.frame, *input.codec, input.stream);
   }
   EXPECT_EQ(state.dynamicMetadata.dolbyVisionRpu.payload, (std::vector<uint8_t>{4, 5, 6}));
+}
+
+TEST(TestVideoColorStateFFmpeg, NormalizesOwnedDolbyVisionReshapeAndStoragePacking)
+{
+  VideoSourceColorState state;
+  {
+    FrameContext input;
+    input.SetPq();
+    input.frame->format = AV_PIX_FMT_P010LE;
+    input.codec->sw_pix_fmt = AV_PIX_FMT_P010LE;
+    SetDoviConfig(input.stream, 5, 0);
+    AddRpu(*input.frame, {1, 2, 3, 4});
+    AddParsedDoviMetadata(*input.frame);
+    state = BuildVideoSourceColorState(*input.frame, *input.codec, input.stream);
+  }
+
+  EXPECT_EQ(state.layout.packing.sampleDepth, 10);
+  EXPECT_EQ(state.layout.packing.storageDepth, 16);
+  EXPECT_EQ(state.layout.packing.bitShift, 6);
+  EXPECT_EQ(state.layout.packing.alignment, VideoSamplePacking::MSB_ALIGNED);
+  ASSERT_TRUE(state.dolbyVisionReshape.IsComplete());
+  EXPECT_EQ(state.dolbyVisionReshape.baseLayerBitDepth, 10);
+  EXPECT_EQ(state.dolbyVisionReshape.outputBitDepth, 12);
+  ASSERT_EQ(state.dolbyVisionReshape.components[0].pivots.size(), 2U);
+  EXPECT_DOUBLE_EQ(state.dolbyVisionReshape.components[0].pivots.back(), 1.0);
+  EXPECT_EQ(state.dynamicMetadata.dolbyVisionRpu.payload, (std::vector<uint8_t>{1, 2, 3, 4}));
+
+  auto copy = state;
+  copy.dolbyVisionReshape.components[0].pivots[0] = 0.25;
+  EXPECT_DOUBLE_EQ(state.dolbyVisionReshape.components[0].pivots[0], 0.0);
+  state.Reset();
+  EXPECT_EQ(state.dolbyVisionReshape.status, DolbyVisionReshapeStatus::ABSENT);
+}
+
+TEST(TestVideoColorStateFFmpeg, ConsecutiveDolbyVisionFramesOwnIndependentReshapeMappings)
+{
+  FrameContext firstInput;
+  firstInput.SetPq();
+  SetDoviConfig(firstInput.stream, 8, 1);
+  AddRpu(*firstInput.frame, {1, 2, 3});
+  AddParsedDoviMetadata(*firstInput.frame, 2);
+  const auto first =
+      BuildVideoSourceColorState(*firstInput.frame, *firstInput.codec, firstInput.stream);
+
+  FrameContext secondInput;
+  secondInput.SetPq();
+  SetDoviConfig(secondInput.stream, 8, 1);
+  AddRpu(*secondInput.frame, {4, 5, 6});
+  AddParsedDoviMetadata(*secondInput.frame, 4);
+  const auto second =
+      BuildVideoSourceColorState(*secondInput.frame, *secondInput.codec, secondInput.stream);
+
+  ASSERT_TRUE(first.dolbyVisionReshape.IsComplete());
+  ASSERT_TRUE(second.dolbyVisionReshape.IsComplete());
+  EXPECT_NE(first.dynamicMetadata.dolbyVisionRpu.payload,
+            second.dynamicMetadata.dolbyVisionRpu.payload);
+  EXPECT_NE(first.dolbyVisionReshape.components[0].pieces[0].polynomial.coefficients[1],
+            second.dolbyVisionReshape.components[0].pieces[0].polynomial.coefficients[1]);
 }
 
 TEST(TestVideoColorStateFFmpeg, CropAndOpaqueLayoutsAreExplicit)

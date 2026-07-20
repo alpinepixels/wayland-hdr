@@ -101,7 +101,7 @@ TEST(TestVideoColorReconfiguration, AxesAreIndependent)
              ColorReconfigurationClass::NONE, ColorReconfigurationClass::NONE);
 
   auto processing = current;
-  processing.processing.toneMapParameter = 2.0F;
+  processing.processing.state.toneMapParameter = 2.0;
   ExpectOnly(ClassifyVideoColorReconfiguration(current, processing),
              ColorReconfigurationClass::NONE,
              ColorReconfigurationClass::PROCESSING_PARAMETER_UPDATE,
@@ -195,6 +195,31 @@ TEST(TestVideoColorReconfiguration, DolbyVisionRpuIsFrameMetadataAndReshapeIsPro
              ColorReconfigurationClass::NONE, ColorReconfigurationClass::NONE);
 }
 
+TEST(TestVideoColorReconfiguration, FallbackAuthorityIsProcessingPolicy)
+{
+  const auto current = State();
+  auto proposed = current;
+  proposed.processing.state.fallback = {VideoColorFallbackMode::STATIC_HDR10,
+                                        VideoColorFallbackTrigger::RENDER_FAILURE};
+  const auto plan = ClassifyVideoColorReconfiguration(current, proposed);
+  EXPECT_EQ(plan.frameAction, ColorReconfigurationClass::NONE);
+  EXPECT_EQ(plan.processingAction, ColorReconfigurationClass::PROCESSING_PARAMETER_UPDATE);
+  EXPECT_EQ(plan.rendererAction, ColorReconfigurationClass::NONE);
+  EXPECT_EQ(plan.outputAction, ColorReconfigurationClass::NONE);
+}
+
+TEST(TestVideoColorReconfiguration, ReshapePayloadIsFrameMetadataNotProcessingPolicy)
+{
+  auto current = State();
+  current.frameMetadata.dolbyVisionReshape.status = DolbyVisionReshapeStatus::INVALID;
+  auto proposed = current;
+  proposed.frameMetadata.dolbyVisionReshape.baseLayerBitDepth = 10;
+  const auto plan = ClassifyVideoColorReconfiguration(current, proposed);
+  EXPECT_EQ(plan.frameAction, ColorReconfigurationClass::FRAME_METADATA_UPDATE);
+  EXPECT_EQ(plan.processingAction, ColorReconfigurationClass::NONE);
+  EXPECT_EQ(plan.rendererAction, ColorReconfigurationClass::NONE);
+}
+
 TEST(TestVideoColorReconfiguration, ColorEncodingAndScanModeAreFrameAndProcessingFacts)
 {
   const auto current = State();
@@ -249,6 +274,12 @@ TEST(TestVideoColorReconfiguration, PhysicalLayoutDifferencesReconfigure)
   expectReconfigure(layout);
   layout = current.sourceLayout;
   layout.storageDepth = 10;
+  expectReconfigure(layout);
+  layout = current.sourceLayout;
+  ++layout.bitShift;
+  expectReconfigure(layout);
+  layout = current.sourceLayout;
+  layout.alignment = VideoSamplePacking::MSB_ALIGNED;
   expectReconfigure(layout);
 }
 

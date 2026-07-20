@@ -29,17 +29,29 @@ TEST(TestVideoColorRenderRequest, OwnsDynamicPayloadsAndCrop)
 {
   VideoSourceColorState source;
   source.dynamicMetadata.hdr10Plus.payload = {1, 2, 3};
+  source.dolbyVisionReshape.status = DolbyVisionReshapeStatus::INVALID;
+  source.dolbyVisionReshape.components[0].pivots = {0.0, 0.5, 1.0};
 
   VideoColorRenderRequest request;
   request.source = source;
+  request.processing.toneMap = ToneMapMode::HDR_TO_SDR;
+  request.processing.toneMapMethod = VideoToneMapMethod::HABLE;
+  request.processing.toneMapParameter = 1.75;
+  request.processing.fallback = {VideoColorFallbackMode::LEGACY_DIRECT,
+                                 VideoColorFallbackTrigger::RENDER_FAILURE};
   request.visibleCrop = {4, 6, 8, 10};
 
   source.dynamicMetadata.hdr10Plus.payload.clear();
+  source.dolbyVisionReshape.components[0].pivots.clear();
   EXPECT_EQ(request.source.dynamicMetadata.hdr10Plus.payload, (std::vector<uint8_t>{1, 2, 3}));
   EXPECT_EQ(request.visibleCrop.left, 4U);
   EXPECT_EQ(request.visibleCrop.top, 6U);
   EXPECT_EQ(request.visibleCrop.right, 8U);
   EXPECT_EQ(request.visibleCrop.bottom, 10U);
+  EXPECT_EQ(request.source.dolbyVisionReshape.components[0].pivots.size(), 3U);
+  EXPECT_EQ(request.processing.toneMapMethod, VideoToneMapMethod::HABLE);
+  EXPECT_DOUBLE_EQ(request.processing.toneMapParameter, 1.75);
+  EXPECT_EQ(request.processing.fallback.mode, VideoColorFallbackMode::LEGACY_DIRECT);
 }
 
 TEST(TestVideoColorRenderRequest, ResultDoesNotDefaultToFabricatedSuccess)

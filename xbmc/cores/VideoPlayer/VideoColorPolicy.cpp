@@ -16,6 +16,11 @@ namespace KODI::VIDEO
 {
 namespace
 {
+constexpr VideoColorFallbackTrigger ALL_EXECUTION_FAILURES =
+    VideoColorFallbackTrigger::SOURCE_IMPORT_FAILURE |
+    VideoColorFallbackTrigger::METADATA_MAPPING_FAILURE |
+    VideoColorFallbackTrigger::RENDER_FAILURE | VideoColorFallbackTrigger::TARGET_RESOURCE_FAILURE;
+
 VideoColorPolicyResult Result(const VideoSourceColorState& source,
                               const RendererColorCapabilities& renderer,
                               const DisplayColorCapabilities& display,
@@ -29,6 +34,16 @@ VideoColorPolicyResult Result(const VideoSourceColorState& source,
   result.disposition = disposition;
   result.reason = reason;
   result.processing = processing;
+  if (result.processing.toneMap == ToneMapMode::NONE)
+  {
+    result.processing.toneMapMethod = VideoToneMapMethod::OFF;
+    result.processing.toneMapParameter = 1.0;
+  }
+  else
+  {
+    result.processing.toneMapMethod = settings.toneMapMethod;
+    result.processing.toneMapParameter = settings.toneMapParameter;
+  }
   result.desiredOutput.encoding = output;
   if (output == OutputEncoding::PQ_BT2020 || output == OutputEncoding::HLG_BT2020 ||
       output == OutputEncoding::NATIVE_DOLBY_VISION)
@@ -143,6 +158,8 @@ VideoColorPolicyResult ResolvePqOutput(const VideoSourceColorState& source,
   {
     processing.path = ProcessingPath::COLOR_PROCESSOR;
     processing.toneMap = ToneMapMode::HDR_TO_SDR;
+    if (processing.fallback.mode == VideoColorFallbackMode::LEGACY_DIRECT)
+      processing.fallback = {};
     const PolicyDisposition mappedDisposition =
         disposition == PolicyDisposition::SUPPORTED ? PolicyDisposition::SUPPORTED : disposition;
     return Result(source, renderer, display, settings, mappedDisposition, reason, processing,
@@ -224,7 +241,11 @@ VideoColorPolicyResult ResolveVideoColorPolicy(const VideoColorPolicyInput& inpu
         return Result(source, renderer, display, settings, PolicyDisposition::UNSUPPORTED,
                       PolicyReason::HDR_DISPLAY_UNAVAILABLE);
       }
-      return ResolvePqOutput(source, renderer, display, settings, scanMode, {});
+      {
+        VideoProcessingColorState processing;
+        processing.fallback = {VideoColorFallbackMode::LEGACY_DIRECT, ALL_EXECUTION_FAILURES};
+        return ResolvePqOutput(source, renderer, display, settings, scanMode, processing);
+      }
 
     case VideoSourceClassification::HDR10_PLUS:
     {
@@ -255,6 +276,7 @@ VideoColorPolicyResult ResolveVideoColorPolicy(const VideoColorPolicyInput& inpu
         VideoProcessingColorState processing{ProcessingPath::COLOR_PROCESSOR,
                                              DolbyVisionReshapeMode::NONE, ToneMapMode::NONE,
                                              DynamicMetadataMode::PROCESS};
+        processing.fallback = {VideoColorFallbackMode::STATIC_HDR10, ALL_EXECUTION_FAILURES};
         return ResolvePqOutput(source, renderer, display, settings, scanMode, processing);
       }
 
@@ -319,9 +341,6 @@ VideoColorPolicyResult ResolveVideoColorPolicy(const VideoColorPolicyInput& inpu
 
     case VideoSourceClassification::DOLBY_VISION_PROFILE_5:
     {
-      if (!HasUsableRpu(source))
-        return Result(source, renderer, display, settings, PolicyDisposition::UNSUPPORTED,
-                      RpuFailureReason(source.dynamicMetadata.dolbyVisionRpu.status));
       if (NativePresentationAvailable(renderer) && display.hdrEnabled &&
           display.nativeDolbyVision &&
           (opaque || settings.rendererPreference == RendererPreference::NATIVE_PLATFORM))
@@ -330,6 +349,12 @@ VideoColorPolicyResult ResolveVideoColorPolicy(const VideoColorPolicyInput& inpu
                       {ProcessingPath::NATIVE_PLATFORM, DolbyVisionReshapeMode::NONE,
                        ToneMapMode::NONE, DynamicMetadataMode::NATIVE_OUTPUT},
                       OutputEncoding::NATIVE_DOLBY_VISION);
+
+      if (!HasUsableRpu(source) || !source.dolbyVisionReshape.IsComplete())
+        return Result(source, renderer, display, settings, PolicyDisposition::UNSUPPORTED,
+                      HasUsableRpu(source)
+                          ? PolicyReason::DV_RPU_MALFORMED
+                          : RpuFailureReason(source.dynamicMetadata.dolbyVisionRpu.status));
 
       if (!IsImportable(renderer, scanMode) ||
           renderer.dolbyVision != DolbyVisionProcessingCapability::SINGLE_LAYER_NO_RESIDUAL ||
@@ -377,14 +402,17 @@ VideoColorPolicyResult ResolveVideoColorPolicy(const VideoColorPolicyInput& inpu
 
       const bool apply =
           settings.p81ReshapePreference != DolbyVisionReshapePreference::SKIP &&
-          HasUsableRpu(source) && IsImportable(renderer, scanMode) &&
-          CanUseColorProcessor(settings) &&
+          HasUsableRpu(source) && source.dolbyVisionReshape.IsComplete() &&
+          IsImportable(renderer, scanMode) && CanUseColorProcessor(settings) &&
           renderer.dolbyVision == DolbyVisionProcessingCapability::SINGLE_LAYER_NO_RESIDUAL;
       if (apply)
       {
         VideoProcessingColorState processing{ProcessingPath::COLOR_PROCESSOR,
                                              DolbyVisionReshapeMode::OPTIONAL_APPLY,
                                              ToneMapMode::NONE, DynamicMetadataMode::PROCESS};
+        if (settings.p81ReshapePreference == DolbyVisionReshapePreference::AUTO)
+          processing.fallback = {VideoColorFallbackMode::COMPATIBLE_DV_BASE,
+                                 ALL_EXECUTION_FAILURES};
         return ResolvePqOutput(source, renderer, display, settings, scanMode, processing);
       }
 

@@ -13,6 +13,8 @@ extern "C"
 #include <libavutil/pixdesc.h>
 }
 
+#include <algorithm>
+#include <cmath>
 #include <tuple>
 
 #include <fmt/format.h>
@@ -180,9 +182,22 @@ bool VideoSourceLayout::IsStructurallyValid() const
     case VideoSourceLayoutKind::SOFTWARE_PLANES:
     case VideoSourceLayoutKind::HARDWARE_PLANES:
       return pixelFormat != AV_PIX_FMT_NONE && planeCount > 0 && sampleDepth > 0 &&
-             storageDepth >= sampleDepth;
+             storageDepth >= sampleDepth &&
+             (packing.sampleDepth == 0 ||
+              (packing.IsStructurallyValid() && packing.sampleDepth == sampleDepth &&
+               packing.storageDepth == storageDepth));
   }
   return false;
+}
+
+bool VideoStoragePacking::IsStructurallyValid() const
+{
+  if (sampleDepth == 0 || storageDepth < sampleDepth || bitShift > storageDepth - sampleDepth)
+    return false;
+  if (alignment == VideoSamplePacking::UNKNOWN)
+    return false;
+  return alignment == VideoSamplePacking::MSB_ALIGNED ? bitShift == storageDepth - sampleDepth
+                                                      : bitShift == 0;
 }
 
 bool VideoMasteringDisplayPrimaries::IsStructurallyValid() const
@@ -247,6 +262,63 @@ bool VideoDynamicHdrMetadata::IsStructurallyValid() const
   return hdr10Plus.IsStructurallyValid() && dolbyVisionRpu.IsStructurallyValid();
 }
 
+bool DolbyVisionReshapeState::IsStructurallyValid() const
+{
+  if (status == DolbyVisionReshapeStatus::ABSENT)
+    return baseLayerBitDepth == 0 && enhancementLayerBitDepth == 0 && outputBitDepth == 0 &&
+           components[0].pivots.empty() && components[1].pivots.empty() &&
+           components[2].pivots.empty();
+  if (status == DolbyVisionReshapeStatus::INVALID)
+    return true;
+  if (baseLayerBitDepth < 8 || baseLayerBitDepth > 16 || enhancementLayerBitDepth < 8 ||
+      enhancementLayerBitDepth > 16 || outputBitDepth < 8 || outputBitDepth > 16 ||
+      coefficientLog2Denominator > 63)
+    return false;
+  if (hasNlq &&
+      (horizontalPartitions == 0 || verticalPartitions == 0 || nlqPivots[0] >= nlqPivots[1]))
+    return false;
+  const auto finite = [](double value) { return std::isfinite(value); };
+  if (!std::all_of(nonlinearOffsets.begin(), nonlinearOffsets.end(), finite) ||
+      !std::all_of(nonlinearMatrix.begin(), nonlinearMatrix.end(), finite) ||
+      !std::all_of(linearMatrix.begin(), linearMatrix.end(), finite))
+    return false;
+  for (const auto& component : components)
+  {
+    if (component.pivots.size() < 2 || component.pivots.size() > 9 ||
+        component.pieces.size() + 1 != component.pivots.size() ||
+        !std::is_sorted(component.pivots.begin(), component.pivots.end(), std::less<>()) ||
+        component.pivots.front() < 0.0 || component.pivots.back() > 1.0)
+      return false;
+    for (size_t index = 1; index < component.pivots.size(); ++index)
+      if (component.pivots[index - 1] >= component.pivots[index])
+        return false;
+    for (const auto& piece : component.pieces)
+    {
+      if (piece.method == DolbyVisionMappingMethod::POLYNOMIAL)
+      {
+        if (piece.polynomial.order < 1 || piece.polynomial.order > 2 ||
+            !std::all_of(piece.polynomial.coefficients.begin(), piece.polynomial.coefficients.end(),
+                         finite))
+          return false;
+      }
+      else
+      {
+        if (piece.mmr.order < 1 || piece.mmr.order > 3 || !finite(piece.mmr.constant))
+          return false;
+        for (const auto& order : piece.mmr.coefficients)
+          if (!std::all_of(order.begin(), order.end(), finite))
+            return false;
+      }
+    }
+  }
+  return true;
+}
+
+bool DolbyVisionReshapeState::IsComplete() const
+{
+  return status == DolbyVisionReshapeStatus::COMPLETE && IsStructurallyValid();
+}
+
 bool DolbyVisionSourceDescription::IsStructurallyValid() const
 {
   return baseLayerCompatibility != DolbyVisionBaseLayerCompatibility::HDR10_COMPATIBLE ||
@@ -261,7 +333,8 @@ void VideoSourceColorState::Reset()
 bool VideoSourceColorState::IsStructurallyValid() const
 {
   if (!layout.IsStructurallyValid() || !encoding.IsStructurallyValid(classification) ||
-      !staticMetadata.IsStructurallyValid() || !dynamicMetadata.IsStructurallyValid())
+      !staticMetadata.IsStructurallyValid() || !dynamicMetadata.IsStructurallyValid() ||
+      !dolbyVisionReshape.IsStructurallyValid())
     return false;
 
   const bool isDolbyVision = IsDolbyVisionClassification(classification);
@@ -272,6 +345,12 @@ bool VideoSourceColorState::IsStructurallyValid() const
                       !MatchesDolbyVisionDescription(classification, *dolbyVision)))
     return false;
 
+  if (dolbyVisionReshape.IsComplete() &&
+      (!dynamicMetadata.dolbyVisionRpu.HasUsableDynamicMetadata() ||
+       dolbyVisionReshape.residualDisabled !=
+           (dolbyVision->residualRequirement == DolbyVisionResidualRequirement::NONE)))
+    return false;
+
   if (dolbyVision &&
       dolbyVision->baseLayerCompatibility == DolbyVisionBaseLayerCompatibility::HDR10_COMPATIBLE &&
       (dolbyVision->enhancementLayerPresent || encoding.primaries != AVCOL_PRI_BT2020 ||
@@ -279,6 +358,8 @@ bool VideoSourceColorState::IsStructurallyValid() const
     return false;
 
   if (!isDolbyVision && dynamicMetadata.dolbyVisionRpu.status != DynamicMetadataStatus::ABSENT)
+    return false;
+  if (!isDolbyVision && dolbyVisionReshape.status != DolbyVisionReshapeStatus::ABSENT)
     return false;
 
   if (classification == VideoSourceClassification::HDR10_PLUS)
@@ -320,11 +401,14 @@ bool HasSameSourceLayout(const VideoSourceLayout& left, const VideoSourceLayout&
   return std::tie(left.kind, left.decodedWidth, left.decodedHeight, left.cropLeft, left.cropTop,
                   left.cropRight, left.cropBottom, left.visibleWidth, left.visibleHeight,
                   left.codedWidth, left.codedHeight, left.pixelFormat, left.planeCount,
-                  left.sampleDepth, left.storageDepth) ==
+                  left.sampleDepth, left.storageDepth, left.packing.sampleDepth,
+                  left.packing.storageDepth, left.packing.bitShift, left.packing.alignment) ==
          std::tie(right.kind, right.decodedWidth, right.decodedHeight, right.cropLeft,
                   right.cropTop, right.cropRight, right.cropBottom, right.visibleWidth,
                   right.visibleHeight, right.codedWidth, right.codedHeight, right.pixelFormat,
-                  right.planeCount, right.sampleDepth, right.storageDepth);
+                  right.planeCount, right.sampleDepth, right.storageDepth,
+                  right.packing.sampleDepth, right.packing.storageDepth, right.packing.bitShift,
+                  right.packing.alignment);
 }
 
 bool HasSameSourceColorEncoding(const VideoSourceColorEncoding& left,
@@ -357,6 +441,24 @@ bool HasSameDynamicHdrMetadata(const VideoDynamicHdrMetadata& left,
          HasSameOwnedDynamicMetadata(left.dolbyVisionRpu, right.dolbyVisionRpu);
 }
 
+bool HasSameDolbyVisionReshapeState(const DolbyVisionReshapeState& left,
+                                    const DolbyVisionReshapeState& right)
+{
+  return left.status == right.status && left.baseLayerBitDepth == right.baseLayerBitDepth &&
+         left.enhancementLayerBitDepth == right.enhancementLayerBitDepth &&
+         left.outputBitDepth == right.outputBitDepth &&
+         left.coefficientLog2Denominator == right.coefficientLog2Denominator &&
+         left.mappingColorSpace == right.mappingColorSpace &&
+         left.mappingChromaFormat == right.mappingChromaFormat &&
+         left.horizontalPartitions == right.horizontalPartitions &&
+         left.verticalPartitions == right.verticalPartitions &&
+         left.residualDisabled == right.residualDisabled &&
+         left.nonlinearOffsets == right.nonlinearOffsets &&
+         left.nonlinearMatrix == right.nonlinearMatrix && left.linearMatrix == right.linearMatrix &&
+         left.components == right.components && left.hasNlq == right.hasNlq &&
+         left.nlqPivots == right.nlqPivots && left.nlq == right.nlq;
+}
+
 bool HasSameSemanticSourceState(const VideoSourceColorState& left,
                                 const VideoSourceColorState& right)
 {
@@ -365,6 +467,7 @@ bool HasSameSemanticSourceState(const VideoSourceColorState& left,
          HasSameSourceColorEncoding(left.encoding, right.encoding) &&
          HasSameStaticHdrMetadata(left.staticMetadata, right.staticMetadata) &&
          HasSameDynamicHdrMetadata(left.dynamicMetadata, right.dynamicMetadata) &&
+         HasSameDolbyVisionReshapeState(left.dolbyVisionReshape, right.dolbyVisionReshape) &&
          HasSameDolbyVisionDescription(left.dolbyVision, right.dolbyVision);
 }
 

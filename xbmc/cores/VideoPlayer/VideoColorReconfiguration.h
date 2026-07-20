@@ -57,6 +57,8 @@ struct VideoSourceLayoutKey
   uint8_t planeCount{0};
   std::optional<uint8_t> resourceSampleDepth;
   uint8_t storageDepth{0};
+  uint8_t bitShift{0};
+  VideoSamplePacking alignment{VideoSamplePacking::UNKNOWN};
 };
 
 struct VideoFrameColorMetadataKey
@@ -65,6 +67,7 @@ struct VideoFrameColorMetadataKey
   VideoSourceColorEncoding encoding;
   VideoStaticHdrMetadata staticMetadata;
   VideoDynamicHdrMetadata dynamicMetadata;
+  DolbyVisionReshapeState dolbyVisionReshape;
   std::optional<DolbyVisionSourceDescription> dolbyVision;
   SourceScanMode scanMode{SourceScanMode::PROGRESSIVE};
   uint32_t cropLeft{0};
@@ -76,8 +79,6 @@ struct VideoFrameColorMetadataKey
 struct VideoProcessingKey
 {
   VideoProcessingColorState state;
-  VideoToneMapMethod toneMapMethod{VideoToneMapMethod::OFF};
-  float toneMapParameter{1.0F};
   RenderTargetResourceClass renderTarget{RenderTargetResourceClass::DEFAULT};
   uint64_t rendererGeneration{0};
   uint64_t displayGeneration{0};

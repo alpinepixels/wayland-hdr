@@ -27,6 +27,7 @@ VideoSourceLayout Layout(VideoSourceLayoutKind kind = VideoSourceLayoutKind::SOF
     layout.planeCount = 2;
     layout.sampleDepth = 10;
     layout.storageDepth = 16;
+    layout.packing = {10, 16, 6, VideoSamplePacking::MSB_ALIGNED};
   }
   return layout;
 }
@@ -93,6 +94,19 @@ VideoSourceColorState Source(VideoSourceClassification classification)
             DolbyVisionBaseLayerCompatibility::HDR10_COMPATIBLE;
       }
       source.dynamicMetadata.dolbyVisionRpu = Metadata(DynamicMetadataStatus::VALID);
+      source.dolbyVisionReshape.status = DolbyVisionReshapeStatus::COMPLETE;
+      source.dolbyVisionReshape.baseLayerBitDepth = 10;
+      source.dolbyVisionReshape.enhancementLayerBitDepth = 10;
+      source.dolbyVisionReshape.outputBitDepth = 12;
+      source.dolbyVisionReshape.residualDisabled = true;
+      for (auto& component : source.dolbyVisionReshape.components)
+      {
+        component.pivots = {0.0, 1.0};
+        DolbyVisionReshapePiece piece;
+        piece.polynomial.order = 1;
+        piece.polynomial.coefficients = {0.0, 1.0, 0.0};
+        component.pieces.emplace_back(piece);
+      }
       break;
     }
     case VideoSourceClassification::UNKNOWN:
@@ -232,8 +246,12 @@ TEST(TestVideoColorPolicy, Hdr10DirectToneMappedAndUnsupportedPathsAreDistinct)
 
   auto settings = Settings();
   settings.hdrOutputPreference = HdrOutputPreference::FORCE_SDR;
+  settings.toneMapMethod = VideoToneMapMethod::HABLE;
+  settings.toneMapParameter = 2.25F;
   result = Resolve(Source(VideoSourceClassification::HDR10), Renderer(), HdrDisplay(), settings);
   EXPECT_EQ(result.processing.toneMap, ToneMapMode::HDR_TO_SDR);
+  EXPECT_EQ(result.processing.toneMapMethod, VideoToneMapMethod::HABLE);
+  EXPECT_DOUBLE_EQ(result.processing.toneMapParameter, 2.25);
   EXPECT_EQ(result.desiredOutput.encoding, OutputEncoding::SDR_BT709);
 
   auto renderer = Renderer();
@@ -248,6 +266,11 @@ TEST(TestVideoColorPolicy, Hdr10PlusProcessingNativeAndStaticFallbackAreExplicit
   auto source = Source(VideoSourceClassification::HDR10_PLUS);
   auto result = Resolve(source);
   EXPECT_EQ(result.processing.dynamicMetadata, DynamicMetadataMode::PROCESS);
+  EXPECT_EQ(result.processing.fallback.mode, VideoColorFallbackMode::STATIC_HDR10);
+  EXPECT_TRUE(HasFallbackTrigger(result.processing.fallback.allowedTriggers,
+                                 VideoColorFallbackTrigger::METADATA_MAPPING_FAILURE));
+  EXPECT_TRUE(HasFallbackTrigger(result.processing.fallback.allowedTriggers,
+                                 VideoColorFallbackTrigger::RENDER_FAILURE));
 
   auto renderer = Renderer();
   renderer.hdr10Plus = Hdr10PlusCapability::NATIVE_OUTPUT;
@@ -295,6 +318,7 @@ TEST(TestVideoColorPolicy, Profile5RequiresUsableRpuAndMandatoryReshape)
   auto result = Resolve(source);
   EXPECT_EQ(result.processing.path, ProcessingPath::COLOR_PROCESSOR);
   EXPECT_EQ(result.processing.dolbyVisionReshape, DolbyVisionReshapeMode::REQUIRED);
+  EXPECT_EQ(result.processing.fallback.mode, VideoColorFallbackMode::NONE);
   EXPECT_NE(result.desiredOutput.encoding, OutputEncoding::NATIVE_DOLBY_VISION);
 
   for (const auto [status, reason] :
@@ -304,6 +328,9 @@ TEST(TestVideoColorPolicy, Profile5RequiresUsableRpuAndMandatoryReshape)
         std::pair{DynamicMetadataStatus::UNSUPPORTED, PolicyReason::DV_RPU_UNSUPPORTED}})
   {
     source.dynamicMetadata.dolbyVisionRpu = Metadata(status);
+    source.dolbyVisionReshape = {};
+    if (status != DynamicMetadataStatus::ABSENT)
+      source.dolbyVisionReshape.status = DolbyVisionReshapeStatus::INVALID;
     result = Resolve(source);
     EXPECT_EQ(result.disposition, PolicyDisposition::UNSUPPORTED);
     EXPECT_EQ(result.reason, reason);
@@ -337,12 +364,14 @@ TEST(TestVideoColorPolicy, Profile7NeverMergesResidualAndNeedsProvenBase)
   auto source = Source(VideoSourceClassification::DOLBY_VISION_PROFILE_7);
   source.dolbyVision->residualRequirement = DolbyVisionResidualRequirement::REQUIRED;
   source.dolbyVision->baseLayerCompatibility = DolbyVisionBaseLayerCompatibility::UNPROVEN;
+  source.dolbyVisionReshape.residualDisabled = false;
   EXPECT_EQ(Resolve(source).reason, PolicyReason::DV_RESIDUAL_REQUIRED);
 
   source = Source(VideoSourceClassification::DOLBY_VISION_PROFILE_7);
   auto result = Resolve(source);
   EXPECT_EQ(result.disposition, PolicyDisposition::SAFE_FALLBACK);
   EXPECT_EQ(result.desiredOutput.encoding, OutputEncoding::PQ_BT2020);
+  EXPECT_EQ(result.processing.fallback.mode, VideoColorFallbackMode::NONE);
 
   source.encoding.transfer = AVCOL_TRC_UNSPECIFIED;
   source.dolbyVision->baseLayerCompatibility = DolbyVisionBaseLayerCompatibility::UNPROVEN;
@@ -354,16 +383,19 @@ TEST(TestVideoColorPolicy, Profile81RecordsApplyAndSkip)
   const auto source = Source(VideoSourceClassification::DOLBY_VISION_PROFILE_8_1);
   auto result = Resolve(source);
   EXPECT_EQ(result.processing.dolbyVisionReshape, DolbyVisionReshapeMode::OPTIONAL_APPLY);
+  EXPECT_EQ(result.processing.fallback.mode, VideoColorFallbackMode::COMPATIBLE_DV_BASE);
 
   auto settings = Settings();
   settings.p81ReshapePreference = DolbyVisionReshapePreference::APPLY;
   result = Resolve(source, Renderer(), HdrDisplay(), settings);
   EXPECT_EQ(result.processing.dolbyVisionReshape, DolbyVisionReshapeMode::OPTIONAL_APPLY);
+  EXPECT_EQ(result.processing.fallback.mode, VideoColorFallbackMode::NONE);
 
   settings.p81ReshapePreference = DolbyVisionReshapePreference::SKIP;
   result = Resolve(source, Renderer(), HdrDisplay(), settings);
   EXPECT_EQ(result.disposition, PolicyDisposition::SAFE_FALLBACK);
   EXPECT_EQ(result.processing.dolbyVisionReshape, DolbyVisionReshapeMode::OPTIONAL_SKIP);
+  EXPECT_EQ(result.processing.fallback.mode, VideoColorFallbackMode::NONE);
 
   auto renderer = Renderer();
   renderer.dolbyVision = DolbyVisionProcessingCapability::NONE;
@@ -381,6 +413,9 @@ TEST(TestVideoColorPolicy, Profile81RecordsApplyAndSkip)
   {
     auto missingSource = source;
     missingSource.dynamicMetadata.dolbyVisionRpu = Metadata(status);
+    missingSource.dolbyVisionReshape = {};
+    if (status != DynamicMetadataStatus::ABSENT)
+      missingSource.dolbyVisionReshape.status = DolbyVisionReshapeStatus::INVALID;
     result = Resolve(missingSource);
     EXPECT_EQ(result.disposition, PolicyDisposition::SAFE_FALLBACK);
     EXPECT_EQ(result.processing.dolbyVisionReshape, DolbyVisionReshapeMode::OPTIONAL_SKIP);

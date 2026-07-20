@@ -844,7 +844,12 @@ TEST(TestRenderManagerColorState, SuccessfulSubmissionBindsExactOwnedSourceState
   EXPECT_EQ(placeholder->colorPolicy.rendererGeneration, 0U);
 
   volatile std::atomic_bool stop{false};
-  const auto policy = manager.ResolveColorPolicy(picture);
+  auto policy = manager.ResolveColorPolicy(picture);
+  policy.processing.toneMap = KODI::VIDEO::ToneMapMode::HDR_TO_SDR;
+  policy.processing.toneMapMethod = KODI::VIDEO::VideoToneMapMethod::HABLE;
+  policy.processing.toneMapParameter = 1.5;
+  policy.processing.fallback = {KODI::VIDEO::VideoColorFallbackMode::LEGACY_DIRECT,
+                                KODI::VIDEO::VideoColorFallbackTrigger::RENDER_FAILURE};
   const auto outcome =
       manager.AddVideoPicture(picture, stop, EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE,
                               CRenderManager::PresentationRequestType::NORMAL, *reservation, policy);
@@ -864,9 +869,16 @@ TEST(TestRenderManagerColorState, SuccessfulSubmissionBindsExactOwnedSourceState
   EXPECT_EQ(renderer.submittedColorRequest->identity.sequence, picture.identity.sequence);
   EXPECT_EQ(renderer.submittedColorRequest->handle, reservation->handle);
   EXPECT_EQ(renderer.submittedColorRequest->rendererGeneration, policy.rendererGeneration);
+  EXPECT_EQ(renderer.submittedColorRequest->processing.toneMapMethod,
+            KODI::VIDEO::VideoToneMapMethod::HABLE);
+  EXPECT_DOUBLE_EQ(renderer.submittedColorRequest->processing.toneMapParameter, 1.5);
+  EXPECT_EQ(renderer.submittedColorRequest->processing.fallback.mode,
+            KODI::VIDEO::VideoColorFallbackMode::LEGACY_DIRECT);
   EXPECT_EQ(renderer.submittedColorRequest->visibleCrop.left, 0U);
   EXPECT_EQ(renderer.submittedColorRequest->source.dynamicMetadata.hdr10Plus.payload,
             (std::vector<uint8_t>{1, 2, 3, 4}));
+  EXPECT_EQ(renderer.configureCalls, 0);
+  EXPECT_EQ(renderer.flushCalls, 0);
 
   picture.sourceColorState.Reset();
   EXPECT_TRUE(KODI::VIDEO::HasSameSemanticSourceState(queued->sourceColorState, expected));

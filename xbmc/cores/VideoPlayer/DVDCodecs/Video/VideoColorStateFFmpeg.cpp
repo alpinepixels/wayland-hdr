@@ -21,9 +21,11 @@ extern "C"
 }
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <utility>
 
 namespace KODI::VIDEO
 {
@@ -78,6 +80,126 @@ bool IsHdr10PlusStructurallyValid(const AVDynamicHDRPlus& metadata)
     }
   }
   return true;
+}
+
+VideoStoragePacking ResolveStoragePacking(AVPixelFormat format,
+                                          uint8_t sampleDepth,
+                                          uint8_t storageDepth)
+{
+  if (sampleDepth == 0 || storageDepth == 0)
+    return {};
+
+  const bool msbAligned = format == AV_PIX_FMT_P010LE || format == AV_PIX_FMT_P010BE ||
+                          format == AV_PIX_FMT_P016LE || format == AV_PIX_FMT_P016BE;
+  return {sampleDepth, storageDepth,
+          static_cast<uint8_t>(msbAligned ? storageDepth - sampleDepth : 0),
+          msbAligned ? VideoSamplePacking::MSB_ALIGNED : VideoSamplePacking::LSB_ALIGNED};
+}
+
+DolbyVisionReshapeState CopyDoviReshapeState(const AVFrameSideData* sideData)
+{
+  DolbyVisionReshapeState result;
+  if (!sideData)
+    return result;
+  if (!IsDoviMetadataSideDataStructurallyValid(*sideData))
+  {
+    result.status = DolbyVisionReshapeStatus::INVALID;
+    return result;
+  }
+
+  const auto* metadata = reinterpret_cast<const AVDOVIMetadata*>(sideData->data);
+  const AVDOVIRpuDataHeader* header = av_dovi_get_header(metadata);
+  const AVDOVIDataMapping* mapping = av_dovi_get_mapping(metadata);
+  const AVDOVIColorMetadata* color = av_dovi_get_color(metadata);
+  if (!header || !mapping || !color || header->coef_log2_denom > 63)
+  {
+    result.status = DolbyVisionReshapeStatus::INVALID;
+    return result;
+  }
+
+  result.status = DolbyVisionReshapeStatus::COMPLETE;
+  result.baseLayerBitDepth = header->bl_bit_depth;
+  result.enhancementLayerBitDepth = header->el_bit_depth;
+  result.outputBitDepth = header->vdr_bit_depth;
+  result.coefficientLog2Denominator = header->coef_log2_denom;
+  result.mappingColorSpace = mapping->mapping_color_space;
+  result.mappingChromaFormat = mapping->mapping_chroma_format_idc;
+  result.horizontalPartitions = mapping->num_x_partitions;
+  result.verticalPartitions = mapping->num_y_partitions;
+  result.residualDisabled = header->disable_residual_flag != 0;
+  const double coefficientScale = std::ldexp(1.0, -header->coef_log2_denom);
+  const double pivotScale = 1.0 / (std::ldexp(1.0, header->bl_bit_depth) - 1.0);
+
+  for (size_t index = 0; index < result.nonlinearOffsets.size(); ++index)
+    result.nonlinearOffsets[index] = av_q2d(color->ycc_to_rgb_offset[index]);
+  for (size_t index = 0; index < result.nonlinearMatrix.size(); ++index)
+  {
+    result.nonlinearMatrix[index] = av_q2d(color->ycc_to_rgb_matrix[index]);
+    result.linearMatrix[index] = av_q2d(color->rgb_to_lms_matrix[index]);
+  }
+
+  for (size_t componentIndex = 0; componentIndex < result.components.size(); ++componentIndex)
+  {
+    const AVDOVIReshapingCurve& source = mapping->curves[componentIndex];
+    auto& destination = result.components[componentIndex];
+    if (source.num_pivots < 2 || source.num_pivots > AV_DOVI_MAX_PIECES + 1)
+    {
+      result.status = DolbyVisionReshapeStatus::INVALID;
+      return result;
+    }
+    destination.pivots.reserve(source.num_pivots);
+    destination.pieces.reserve(source.num_pivots - 1);
+    for (uint8_t index = 0; index < source.num_pivots; ++index)
+      destination.pivots.emplace_back(source.pivots[index] * pivotScale);
+    for (uint8_t index = 0; index + 1 < source.num_pivots; ++index)
+    {
+      DolbyVisionReshapePiece piece;
+      if (source.mapping_idc[index] == AV_DOVI_MAPPING_POLYNOMIAL)
+      {
+        piece.method = DolbyVisionMappingMethod::POLYNOMIAL;
+        piece.polynomial.order = source.poly_order[index];
+        for (size_t coefficient = 0; coefficient < piece.polynomial.coefficients.size();
+             ++coefficient)
+          piece.polynomial.coefficients[coefficient] =
+              coefficient <= piece.polynomial.order
+                  ? source.poly_coef[index][coefficient] * coefficientScale
+                  : 0.0;
+      }
+      else if (source.mapping_idc[index] == AV_DOVI_MAPPING_MMR)
+      {
+        piece.method = DolbyVisionMappingMethod::MMR;
+        piece.mmr.order = source.mmr_order[index];
+        piece.mmr.constant = source.mmr_constant[index] * coefficientScale;
+        for (size_t order = 0; order < piece.mmr.order && order < 3; ++order)
+          for (size_t coefficient = 0; coefficient < 7; ++coefficient)
+            piece.mmr.coefficients[order][coefficient] =
+                source.mmr_coef[index][order][coefficient] * coefficientScale;
+      }
+      else
+      {
+        result.status = DolbyVisionReshapeStatus::INVALID;
+        return result;
+      }
+      destination.pieces.emplace_back(std::move(piece));
+    }
+  }
+
+  if (mapping->nlq_method_idc == AV_DOVI_NLQ_LINEAR_DZ)
+  {
+    result.hasNlq = true;
+    result.nlqPivots = {mapping->nlq_pivots[0], mapping->nlq_pivots[1]};
+    for (size_t component = 0; component < result.nlq.size(); ++component)
+      result.nlq[component] = {mapping->nlq[component].nlq_offset,
+                               mapping->nlq[component].vdr_in_max,
+                               mapping->nlq[component].linear_deadzone_slope,
+                               mapping->nlq[component].linear_deadzone_threshold};
+  }
+  else if (mapping->nlq_method_idc != AV_DOVI_NLQ_NONE)
+    result.status = DolbyVisionReshapeStatus::INVALID;
+
+  if (!result.IsStructurallyValid())
+    result.status = DolbyVisionReshapeStatus::INVALID;
+  return result;
 }
 
 AVColorPrimaries ResolvePrimaries(const AVFrame& frame,
@@ -457,6 +579,8 @@ VideoSourceColorState BuildVideoSourceColorState(const AVFrame& frame,
     state.layout.planeCount = static_cast<uint8_t>(highestPlane + 1);
     state.layout.sampleDepth = static_cast<uint8_t>(sampleDepth);
     state.layout.storageDepth = static_cast<uint8_t>(sampleDepth <= 8 ? 8 : 16);
+    state.layout.packing = ResolveStoragePacking(state.layout.pixelFormat, state.layout.sampleDepth,
+                                                 state.layout.storageDepth);
   }
 
   const AVFrameSideData* mastering =
@@ -501,6 +625,7 @@ VideoSourceColorState BuildVideoSourceColorState(const AVFrame& frame,
   const bool hasDoviFacts = hasDoviConfig || doviMetadata || doviRpu;
   state.dynamicMetadata.dolbyVisionRpu =
       CopyDoviRpuMetadata(doviRpu, doviMetadata, streamInfo.dovi.rpu_present_flag != 0);
+  state.dolbyVisionReshape = CopyDoviReshapeState(doviMetadata);
 
   if (hasDoviFacts)
   {
@@ -576,6 +701,8 @@ VideoSourceColorState BuildUnknownVideoSourceColorState(uint32_t visibleWidth,
     state.layout.planeCount = static_cast<uint8_t>(highestPlane + 1);
     state.layout.sampleDepth = static_cast<uint8_t>(sampleDepth);
     state.layout.storageDepth = static_cast<uint8_t>(sampleDepth <= 8 ? 8 : 16);
+    state.layout.packing = ResolveStoragePacking(state.layout.pixelFormat, state.layout.sampleDepth,
+                                                 state.layout.storageDepth);
   }
   return state;
 }

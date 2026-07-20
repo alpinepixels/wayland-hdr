@@ -123,6 +123,42 @@ enum class DynamicMetadataMode
   NATIVE_OUTPUT,
 };
 
+enum class VideoColorFallbackMode
+{
+  NONE,
+  LEGACY_DIRECT,
+  COMPATIBLE_DV_BASE,
+  STATIC_HDR10,
+};
+
+enum class VideoColorFallbackTrigger : uint32_t
+{
+  NONE = 0,
+  SOURCE_IMPORT_FAILURE = 1U << 0,
+  METADATA_MAPPING_FAILURE = 1U << 1,
+  RENDER_FAILURE = 1U << 2,
+  TARGET_RESOURCE_FAILURE = 1U << 3,
+};
+
+constexpr VideoColorFallbackTrigger operator|(VideoColorFallbackTrigger left,
+                                              VideoColorFallbackTrigger right)
+{
+  return static_cast<VideoColorFallbackTrigger>(static_cast<uint32_t>(left) |
+                                                static_cast<uint32_t>(right));
+}
+
+constexpr bool HasFallbackTrigger(VideoColorFallbackTrigger value,
+                                  VideoColorFallbackTrigger trigger)
+{
+  return (static_cast<uint32_t>(value) & static_cast<uint32_t>(trigger)) != 0;
+}
+
+struct VideoColorFallbackPolicy
+{
+  VideoColorFallbackMode mode{VideoColorFallbackMode::NONE};
+  VideoColorFallbackTrigger allowedTriggers{VideoColorFallbackTrigger::NONE};
+};
+
 enum class OutputEncoding
 {
   SDR_BT709,
@@ -207,10 +243,26 @@ struct VideoColorPolicySettings
 
 struct VideoProcessingColorState
 {
+  constexpr VideoProcessingColorState() = default;
+  constexpr VideoProcessingColorState(
+      ProcessingPath processingPath,
+      DolbyVisionReshapeMode reshapeMode = DolbyVisionReshapeMode::NONE,
+      ToneMapMode toneMapMode = ToneMapMode::NONE,
+      DynamicMetadataMode metadataMode = DynamicMetadataMode::NONE)
+    : path(processingPath),
+      dolbyVisionReshape(reshapeMode),
+      toneMap(toneMapMode),
+      dynamicMetadata(metadataMode)
+  {
+  }
+
   ProcessingPath path{ProcessingPath::NONE};
   DolbyVisionReshapeMode dolbyVisionReshape{DolbyVisionReshapeMode::NONE};
   ToneMapMode toneMap{ToneMapMode::NONE};
   DynamicMetadataMode dynamicMetadata{DynamicMetadataMode::NONE};
+  VideoToneMapMethod toneMapMethod{VideoToneMapMethod::OFF};
+  double toneMapParameter{1.0};
+  VideoColorFallbackPolicy fallback;
 };
 
 struct VideoOutputColorState

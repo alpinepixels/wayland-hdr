@@ -15,6 +15,7 @@ extern "C"
 #include <libavutil/pixfmt.h>
 }
 
+#include <array>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -67,6 +68,23 @@ enum class VideoSourceLayoutKind
   PLATFORM_OPAQUE,
 };
 
+enum class VideoSamplePacking
+{
+  UNKNOWN,
+  LSB_ALIGNED,
+  MSB_ALIGNED,
+};
+
+struct VideoStoragePacking
+{
+  uint8_t sampleDepth{0};
+  uint8_t storageDepth{0};
+  uint8_t bitShift{0};
+  VideoSamplePacking alignment{VideoSamplePacking::UNKNOWN};
+
+  [[nodiscard]] bool IsStructurallyValid() const;
+};
+
 enum class DolbyVisionResidualRequirement
 {
   NONE,
@@ -117,6 +135,7 @@ struct VideoSourceLayout
   uint8_t planeCount{0};
   uint8_t sampleDepth{0};
   uint8_t storageDepth{0};
+  VideoStoragePacking packing;
 
   [[nodiscard]] bool IsStructurallyValid() const;
 };
@@ -204,6 +223,99 @@ struct VideoDynamicHdrMetadata
   [[nodiscard]] bool IsStructurallyValid() const;
 };
 
+enum class DolbyVisionReshapeStatus
+{
+  ABSENT,
+  COMPLETE,
+  INVALID,
+};
+
+enum class DolbyVisionMappingMethod
+{
+  POLYNOMIAL,
+  MMR,
+};
+
+struct DolbyVisionPolynomial
+{
+  uint8_t order{0};
+  std::array<double, 3> coefficients{};
+  bool operator==(const DolbyVisionPolynomial& other) const
+  {
+    return order == other.order && coefficients == other.coefficients;
+  }
+};
+
+struct DolbyVisionMmr
+{
+  uint8_t order{0};
+  double constant{0.0};
+  std::array<std::array<double, 7>, 3> coefficients{};
+  bool operator==(const DolbyVisionMmr& other) const
+  {
+    return order == other.order && constant == other.constant && coefficients == other.coefficients;
+  }
+};
+
+struct DolbyVisionReshapePiece
+{
+  DolbyVisionMappingMethod method{DolbyVisionMappingMethod::POLYNOMIAL};
+  DolbyVisionPolynomial polynomial;
+  DolbyVisionMmr mmr;
+  bool operator==(const DolbyVisionReshapePiece& other) const
+  {
+    return method == other.method && polynomial == other.polynomial && mmr == other.mmr;
+  }
+};
+
+struct DolbyVisionReshapeComponent
+{
+  std::vector<double> pivots;
+  std::vector<DolbyVisionReshapePiece> pieces;
+  bool operator==(const DolbyVisionReshapeComponent& other) const
+  {
+    return pivots == other.pivots && pieces == other.pieces;
+  }
+};
+
+struct DolbyVisionNlqComponent
+{
+  uint16_t offset{0};
+  uint64_t inputMaximum{0};
+  uint64_t linearDeadzoneSlope{0};
+  uint64_t linearDeadzoneThreshold{0};
+  bool operator==(const DolbyVisionNlqComponent& other) const
+  {
+    return offset == other.offset && inputMaximum == other.inputMaximum &&
+           linearDeadzoneSlope == other.linearDeadzoneSlope &&
+           linearDeadzoneThreshold == other.linearDeadzoneThreshold;
+  }
+};
+
+struct DolbyVisionReshapeState
+{
+  DolbyVisionReshapeStatus status{DolbyVisionReshapeStatus::ABSENT};
+  uint8_t baseLayerBitDepth{0};
+  uint8_t enhancementLayerBitDepth{0};
+  uint8_t outputBitDepth{0};
+  uint8_t coefficientLog2Denominator{0};
+  uint8_t mappingColorSpace{0};
+  uint8_t mappingChromaFormat{0};
+  uint32_t horizontalPartitions{0};
+  uint32_t verticalPartitions{0};
+  bool residualDisabled{false};
+  std::array<double, 3> nonlinearOffsets{};
+  std::array<double, 9> nonlinearMatrix{};
+  std::array<double, 9> linearMatrix{};
+  std::array<DolbyVisionReshapeComponent, 3> components;
+  bool hasNlq{false};
+  std::array<uint16_t, 2> nlqPivots{};
+  std::array<DolbyVisionNlqComponent, 3> nlq;
+
+  [[nodiscard]] bool IsStructurallyValid() const;
+  [[nodiscard]] bool IsComplete() const;
+};
+
 struct DolbyVisionSourceDescription
 {
   uint8_t profile{0};
@@ -228,6 +340,7 @@ struct VideoSourceColorState
   VideoSourceLayout layout;
   VideoStaticHdrMetadata staticMetadata;
   VideoDynamicHdrMetadata dynamicMetadata;
+  DolbyVisionReshapeState dolbyVisionReshape;
   std::optional<DolbyVisionSourceDescription> dolbyVision;
 
   void Reset();
@@ -255,6 +368,8 @@ struct QualifiedVideoSourceColorState
                                             const VideoStaticHdrMetadata& right);
 [[nodiscard]] bool HasSameDynamicHdrMetadata(const VideoDynamicHdrMetadata& left,
                                              const VideoDynamicHdrMetadata& right);
+[[nodiscard]] bool HasSameDolbyVisionReshapeState(const DolbyVisionReshapeState& left,
+                                                  const DolbyVisionReshapeState& right);
 [[nodiscard]] bool HasSameSemanticSourceState(const VideoSourceColorState& left,
                                               const VideoSourceColorState& right);
 [[nodiscard]] bool HasSamePictureQualification(const QualifiedVideoSourceColorState& left,
