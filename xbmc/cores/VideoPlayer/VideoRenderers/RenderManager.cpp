@@ -151,9 +151,9 @@ bool CRenderManager::Configure(const VideoPicture& picture, float fps, unsigned 
 
     if (m_renderState == STATE_CONFIGURED &&
         m_schedulerLifecycle == KODI::VIDEO::PresentationLifecycleState::RUNNING &&
-        m_pRenderer != nullptr &&
-        m_picture.IsSameParams(picture) && m_orientation == orientation &&
-        m_NumberBuffers == buffers && !m_pRenderer->ConfigChanged(picture))
+        m_pRenderer != nullptr && m_picture.HasSameSourceResourceLayout(picture) &&
+        m_orientation == orientation && m_NumberBuffers == buffers &&
+        !m_pRenderer->ConfigChanged(picture))
     {
       std::unique_lock presentationLock(m_presentlock);
       if (!m_acceptingPresentations ||

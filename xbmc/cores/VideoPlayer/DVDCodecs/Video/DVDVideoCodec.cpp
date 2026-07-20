@@ -169,3 +169,15 @@ bool VideoPicture::IsSameParams(const VideoPicture& pic) const
          color_transfer == pic.color_transfer && colorBits == pic.colorBits &&
          hdrType == pic.hdrType && CompareDisplayMetadata(pic) && CompareLightMetadata(pic);
 }
+
+bool VideoPicture::HasSameSourceResourceLayout(const VideoPicture& pic) const
+{
+  const auto& layout = sourceColorState.layout;
+  const auto& otherLayout = pic.sourceColorState.layout;
+
+  return iWidth == pic.iWidth && iHeight == pic.iHeight &&
+         std::tie(layout.kind, layout.codedWidth, layout.codedHeight, layout.pixelFormat,
+                  layout.planeCount, layout.storageDepth) ==
+             std::tie(otherLayout.kind, otherLayout.codedWidth, otherLayout.codedHeight,
+                      otherLayout.pixelFormat, otherLayout.planeCount, otherLayout.storageDepth);
+}

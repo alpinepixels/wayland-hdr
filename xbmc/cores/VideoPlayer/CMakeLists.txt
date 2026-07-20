@@ -15,6 +15,7 @@ set(SOURCES AudioSinkAE.cpp
             Edl/EdlParsers/PvrEdlParser.cpp
             Edl/EdlParsers/VideoReDoParser.cpp
             PTSTracker.cpp
+            VideoColorReconfiguration.cpp
             VideoColorPolicy.cpp
             VideoColorState.cpp
             VideoPlayer.cpp
@@ -46,6 +47,7 @@ set(HEADERS AudioSinkAE.h
             Edl/EdlParsers/VideoReDoParser.h
             IVideoPlayer.h
             PTSTracker.h
+            VideoColorReconfiguration.h
             VideoColorPolicy.h
             VideoColorState.h
             VideoPlayer.h

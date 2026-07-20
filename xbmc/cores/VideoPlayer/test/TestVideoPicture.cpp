@@ -71,6 +71,29 @@ void PopulateHdrPicture(VideoPicture& picture, uint64_t sequence, int metadataSe
   picture.lightMetadata.MaxCLL = metadataSeed;
   picture.lightMetadata.MaxFALL = metadataSeed + 1;
 }
+
+KODI::VIDEO::VideoSourceLayout MakeSourceLayout(KODI::VIDEO::VideoSourceLayoutKind kind,
+                                                uint32_t width,
+                                                uint32_t height,
+                                                AVPixelFormat pixelFormat,
+                                                uint8_t planeCount,
+                                                uint8_t sampleDepth,
+                                                uint8_t storageDepth)
+{
+  KODI::VIDEO::VideoSourceLayout layout;
+  layout.kind = kind;
+  layout.decodedWidth = width;
+  layout.decodedHeight = height;
+  layout.visibleWidth = width;
+  layout.visibleHeight = height;
+  layout.codedWidth = width;
+  layout.codedHeight = height;
+  layout.pixelFormat = pixelFormat;
+  layout.planeCount = planeCount;
+  layout.sampleDepth = sampleDepth;
+  layout.storageDepth = storageDepth;
+  return layout;
+}
 } // namespace
 
 TEST(TestVideoPicture, AssignDecodedPictureIdentity)
@@ -184,6 +207,62 @@ TEST(TestVideoPicture, ConsecutiveCopyAndReusePreserveExactFrameMetadata)
   EXPECT_EQ(reused.identity.sequence, 3U);
   EXPECT_EQ(reused.lightMetadata.MaxCLL, 4000U);
   EXPECT_EQ(reused.doviRpuData.front(), 4000U & 0xffU);
+}
+
+TEST(TestVideoPicture, SourceResourceLayoutIgnoresColorAndDisplayMetadata)
+{
+  VideoPicture current;
+  current.iWidth = 1920;
+  current.iHeight = 1080;
+  current.iDisplayWidth = 1920;
+  current.iDisplayHeight = 1080;
+  current.sourceColorState.layout =
+      MakeSourceLayout(KODI::VIDEO::VideoSourceLayoutKind::SOFTWARE_PLANES, 1920, 1080,
+                       AV_PIX_FMT_YUV420P10LE, 3, 10, 16);
+  VideoPicture proposed;
+  proposed.SetParams(current);
+  proposed.iDisplayWidth = 1280;
+  proposed.iDisplayHeight = 720;
+  proposed.color_space = AVCOL_SPC_BT2020_NCL;
+  proposed.color_range = 1;
+  proposed.color_primaries = AVCOL_PRI_BT2020;
+  proposed.color_transfer = AVCOL_TRC_SMPTE2084;
+  proposed.chroma_position = AVCHROMA_LOC_TOPLEFT;
+  proposed.colorBits = 12;
+  proposed.hdrType = StreamHdrType::HDR_TYPE_DOLBYVISION;
+  proposed.hasDisplayMetadata = true;
+  proposed.hasLightMetadata = true;
+  proposed.sourceColorState.classification =
+      KODI::VIDEO::VideoSourceClassification::DOLBY_VISION_PROFILE_8_1;
+  proposed.sourceColorState.layout.cropLeft = 4;
+  proposed.sourceColorState.layout.visibleWidth = 1916;
+
+  EXPECT_TRUE(current.HasSameSourceResourceLayout(proposed));
+  EXPECT_FALSE(current.IsSameParams(proposed));
+}
+
+TEST(TestVideoPicture, SourceResourceLayoutDetectsPhysicalDifferences)
+{
+  VideoPicture current;
+  current.iWidth = 1920;
+  current.iHeight = 1080;
+  current.sourceColorState.layout =
+      MakeSourceLayout(KODI::VIDEO::VideoSourceLayoutKind::SOFTWARE_PLANES, 1920, 1080,
+                       AV_PIX_FMT_YUV420P10LE, 3, 10, 16);
+
+  VideoPicture proposed;
+  proposed.SetParams(current);
+  ++proposed.sourceColorState.layout.planeCount;
+  EXPECT_FALSE(current.HasSameSourceResourceLayout(proposed));
+  proposed.SetParams(current);
+  proposed.sourceColorState.layout.pixelFormat = AV_PIX_FMT_NV12;
+  EXPECT_FALSE(current.HasSameSourceResourceLayout(proposed));
+  proposed.SetParams(current);
+  ++proposed.sourceColorState.layout.storageDepth;
+  EXPECT_FALSE(current.HasSameSourceResourceLayout(proposed));
+  proposed.SetParams(current);
+  ++proposed.iWidth;
+  EXPECT_FALSE(current.HasSameSourceResourceLayout(proposed));
 }
 
 TEST(TestLinuxRendererGLMetadata, ConsecutiveSlotsRetainIndependentFrameMetadata)

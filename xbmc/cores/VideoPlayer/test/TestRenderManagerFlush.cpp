@@ -37,22 +37,41 @@ public:
   {
   }
 
-  bool Configure(const VideoPicture&, float, unsigned int) override { return true; }
+  bool Configure(const VideoPicture&, float, unsigned int) override
+  {
+    ++configureCalls;
+    return true;
+  }
   bool IsConfigured() override { return true; }
   void AddVideoPicture(const VideoPicture&, int) override {}
   RendererSubmissionResult SubmitVideoPicture(const VideoPicture&,
                                                const RenderFrameHandle&) override
   {
+    ++submissionCalls;
     return {m_status};
   }
   RendererSubmissionCapacity GetSubmissionCapacity() const override { return m_capacity; }
+  RendererFlushResult FlushWithDisposition(const RenderFlushRequest&) override
+  {
+    ++flushCalls;
+    return {};
+  }
   void UnInit() override {}
   void Update() override {}
   void RenderUpdate(int, int, bool, unsigned int, unsigned int) override {}
   bool RenderCapture(int, CRenderCapture*) override { return false; }
-  bool ConfigChanged(const VideoPicture&) override { return false; }
+  bool ConfigChanged(const VideoPicture&) override
+  {
+    ++configChangedCalls;
+    return false;
+  }
   bool SupportsMultiPassRendering() override { return false; }
   bool Supports(ESCALINGMETHOD) const override { return false; }
+
+  int configureCalls{0};
+  int configChangedCalls{0};
+  int flushCalls{0};
+  int submissionCalls{0};
 
 private:
   const RendererSubmissionStatus m_status;
@@ -505,6 +524,27 @@ public:
     manager.m_pRenderer = renderer;
   }
 
+  static bool UsesRenderer(const CRenderManager& manager, const CBaseRenderer* renderer)
+  {
+    return manager.m_pRenderer == renderer;
+  }
+
+  static void ConfigureFastPath(CRenderManager& manager,
+                                CBaseRenderer* renderer,
+                                const VideoPicture& picture,
+                                unsigned int orientation,
+                                int buffers)
+  {
+    manager.m_pRenderer = renderer;
+    manager.m_picture.SetParams(picture);
+    manager.m_orientation = orientation;
+    manager.m_NumberBuffers = buffers;
+    manager.m_renderState = CRenderManager::STATE_CONFIGURED;
+    manager.m_bRenderGUI = true;
+    manager.m_acceptingPresentations = true;
+    manager.SetSchedulerLifecycleLocked(KODI::VIDEO::PresentationLifecycleState::RUNNING);
+  }
+
   static CRenderManager::ProducerBlockReason ClassifyProducerBlock(
       bool admissionOpen,
       size_t reservationSlots,
@@ -572,6 +612,36 @@ TEST(TestRenderManagerReconfigure, RetiresAllLogicalOwnersBeforeReplacement)
   EXPECT_TRUE(CTestRenderManagerFlushAccess::ReconcileForReplacement(manager, complete));
   EXPECT_FALSE(CTestRenderManagerFlushAccess::HasPresentationReferences(manager));
   EXPECT_EQ(CTestRenderManagerFlushAccess::CountTransient(manager), 0);
+}
+
+TEST(TestRenderManagerConfigure, MetadataOnlyDifferenceUsesExistingRenderer)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestSubmissionRenderer renderer(RendererSubmissionStatus::ACCEPTED,
+                                   RendererSubmissionCapacity::AVAILABLE);
+  VideoPicture configured;
+  configured.iWidth = 1920;
+  configured.iHeight = 1080;
+  configured.sourceColorState = CTestRenderManagerFlushAccess::SourceState();
+  configured.color_transfer = AVCOL_TRC_BT709;
+  VideoPicture metadataOnly;
+  metadataOnly.SetParams(configured);
+  metadataOnly.color_transfer = AVCOL_TRC_SMPTE2084;
+  metadataOnly.color_primaries = AVCOL_PRI_BT2020;
+  metadataOnly.hdrType = StreamHdrType::HDR_TYPE_HDR10;
+  metadataOnly.hasDisplayMetadata = true;
+  metadataOnly.hasLightMetadata = true;
+  metadataOnly.lightMetadata.MaxCLL = 1000;
+  metadataOnly.sourceColorState.classification = KODI::VIDEO::VideoSourceClassification::HDR10;
+
+  CTestRenderManagerFlushAccess::ConfigureFastPath(manager, &renderer, configured, 0, 4);
+  EXPECT_TRUE(manager.Configure(metadataOnly, 0.0F, 0, 4));
+  EXPECT_EQ(renderer.configChangedCalls, 1);
+  EXPECT_EQ(renderer.configureCalls, 0);
+  EXPECT_EQ(renderer.flushCalls, 0);
+
+  CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
 }
 
 TEST(TestRenderManagerReconfigure, NeverRequestsBufferReuse)
@@ -753,6 +823,79 @@ TEST(TestRenderManagerColorState, SuccessfulSubmissionBindsExactOwnedSourceState
 
   picture.sourceColorState.Reset();
   EXPECT_TRUE(KODI::VIDEO::HasSameSemanticSourceState(queued->sourceColorState, expected));
+  CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
+}
+
+TEST(TestRenderManagerColorState, AlternatingHdr10PlusPayloadsPreserveRendererAndPresentations)
+{
+  CDVDClock clock;
+  CTestRenderMsg renderMsg;
+  CRenderManager manager(clock, &renderMsg);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 5);
+  CTestSubmissionRenderer renderer(RendererSubmissionStatus::ACCEPTED,
+                                   RendererSubmissionCapacity::AVAILABLE);
+
+  const auto populatePicture =
+      [](VideoPicture& picture, uint64_t sequence, std::vector<uint8_t> payload)
+  {
+    picture.identity = {1, sequence, 1};
+    picture.iWidth = 1920;
+    picture.iHeight = 1080;
+    picture.sourceColorState = CTestRenderManagerFlushAccess::SourceState(
+        KODI::VIDEO::VideoSourceClassification::HDR10_PLUS);
+    picture.sourceColorState.encoding.primaries = AVCOL_PRI_BT2020;
+    picture.sourceColorState.encoding.transfer = AVCOL_TRC_SMPTE2084;
+    picture.sourceColorState.encoding.matrix = AVCOL_SPC_BT2020_NCL;
+    picture.sourceColorState.encoding.range = KODI::VIDEO::VideoColorRange::LIMITED;
+    picture.sourceColorState.dynamicMetadata.hdr10Plus = {KODI::VIDEO::DynamicMetadataStatus::VALID,
+                                                          KODI::VIDEO::DynamicMetadataRole::PRIMARY,
+                                                          true, std::move(payload)};
+  };
+
+  VideoPicture first;
+  VideoPicture second;
+  populatePicture(first, 20, {1, 2, 3});
+  populatePicture(second, 21, {4, 5, 6, 7});
+  ASSERT_TRUE(first.sourceColorState.IsStructurallyValid());
+  ASSERT_TRUE(second.sourceColorState.IsStructurallyValid());
+  CTestRenderManagerFlushAccess::ConfigureFastPath(manager, &renderer, first, 0, 5);
+
+  volatile std::atomic_bool stop{false};
+  ASSERT_TRUE(manager.Configure(first, 0.0F, 0, 5));
+  const auto firstReservation = manager.ReservePresentation(first.identity);
+  ASSERT_TRUE(firstReservation.has_value());
+  ASSERT_TRUE(manager
+                  .AddVideoPicture(first, stop, EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE,
+                                   CRenderManager::PresentationRequestType::NORMAL,
+                                   *firstReservation)
+                  .Accepted());
+
+  ASSERT_TRUE(manager.Configure(second, 0.0F, 0, 5));
+  const auto secondReservation = manager.ReservePresentation(second.identity);
+  ASSERT_TRUE(secondReservation.has_value());
+  ASSERT_TRUE(manager
+                  .AddVideoPicture(second, stop, EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE,
+                                   CRenderManager::PresentationRequestType::NORMAL,
+                                   *secondReservation)
+                  .Accepted());
+
+  const auto firstQueued = CTestRenderManagerFlushAccess::Queued(manager, firstReservation->handle);
+  const auto secondQueued =
+      CTestRenderManagerFlushAccess::Queued(manager, secondReservation->handle);
+  ASSERT_TRUE(firstQueued.has_value());
+  ASSERT_TRUE(secondQueued.has_value());
+  EXPECT_NE(firstQueued->handle, secondQueued->handle);
+  EXPECT_TRUE(firstQueued->handle.HasGeneration());
+  EXPECT_TRUE(secondQueued->handle.HasGeneration());
+  EXPECT_EQ(firstQueued->sourceColorState.dynamicMetadata.hdr10Plus.payload,
+            (std::vector<uint8_t>{1, 2, 3}));
+  EXPECT_EQ(secondQueued->sourceColorState.dynamicMetadata.hdr10Plus.payload,
+            (std::vector<uint8_t>{4, 5, 6, 7}));
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::UsesRenderer(manager, &renderer));
+  EXPECT_EQ(renderer.submissionCalls, 2);
+  EXPECT_EQ(renderer.configureCalls, 0);
+  EXPECT_EQ(renderer.flushCalls, 0);
+
   CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
 }
 
