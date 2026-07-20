@@ -13,6 +13,7 @@
 #include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h"
 #include "cores/VideoPlayer/VideoRenderers/BaseRenderer.h"
 #include "cores/VideoPlayer/VideoRenderers/OverlayRenderer.h"
+#include "cores/VideoPlayer/VideoRenderers/PresentationScheduler.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderFrameHandle.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderFlushRequest.h"
 #include "cores/VideoSettings.h"
@@ -218,6 +219,16 @@ public:
 
 protected:
 
+  enum class SchedulerApplicationResult
+  {
+    APPLIED,
+    NO_ACTION,
+    STALE_TIMING,
+    STALE_PRESENTATION_STATE,
+    STALE_HANDLE,
+    TRANSITION_REJECTED,
+  };
+
   struct PresentationSnapshot;
 
   void PresentSingle(const PresentationSnapshot& snapshot,
@@ -234,6 +245,16 @@ protected:
                     DWORD alpha);
 
   void PrepareNextRender();
+  std::optional<KODI::VIDEO::PresentationSchedulerSnapshot>
+  BuildPresentationSchedulerSnapshot(const DVDClockTimingSnapshot& clock,
+                                     double frameDuration,
+                                     double displayLatency,
+                                     const KODI::VIDEO::ClockCorrectionRequest& correction) const;
+  SchedulerApplicationResult ApplySchedulerDecision(
+      const KODI::VIDEO::PresentationSchedulerSnapshot& snapshot,
+      const KODI::VIDEO::PresentationDecision& decision);
+  SchedulerApplicationResult EvaluateAndApplySchedulerSnapshot(
+      const KODI::VIDEO::PresentationSchedulerSnapshot& snapshot);
   bool IsPresenting();
   bool IsGuiLayer();
 
@@ -420,6 +441,7 @@ protected:
   EPRESENTSTEP m_presentstep = PRESENT_IDLE;
   uint64_t m_frameMoveCount{0};
   uint64_t m_prepareNextRenderCount{0};
+  uint64_t m_schedulerEvaluationCount{0};
   uint64_t m_presentFlipCount{0};
   uint64_t m_renderCount{0};
   XbmcThreads::EndTime<> m_presentTimer;

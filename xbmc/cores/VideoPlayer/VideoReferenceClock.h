@@ -23,7 +23,7 @@ class CVideoReferenceClock : CThread
     ~CVideoReferenceClock() override;
 
     int64_t GetTime(bool interpolated = true);
-    void    SetSpeed(double Speed);
+    bool SetSpeed(double speed);
     double  GetSpeed();
     double  GetRefreshRate(double* interval = nullptr);
     bool    GetClockInfo(int& MissedVblanks, double& ClockSpeed, double& RefreshRate) const;

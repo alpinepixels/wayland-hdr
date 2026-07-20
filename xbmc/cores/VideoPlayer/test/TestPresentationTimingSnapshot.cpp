@@ -6,6 +6,8 @@
  *  See LICENSES/README.md for more information.
  */
 
+#include "cores/VideoPlayer/DVDClock.h"
+#include "cores/VideoPlayer/Interface/TimingConstants.h"
 #include "cores/VideoPlayer/VideoRenderers/PresentationTimingSnapshot.h"
 #include "cores/VideoPlayer/VideoRenderers/PresentationScheduler.h"
 
@@ -16,6 +18,21 @@
 #include <type_traits>
 
 using namespace KODI::VIDEO;
+
+class CTestDVDClockPlaybackGenerationAccess
+{
+public:
+  static uint64_t Generation(CDVDClock& clock)
+  {
+    std::unique_lock lock(clock.m_critSection);
+    return clock.m_playbackStateGeneration;
+  }
+
+  static void RecordReferenceClockSpeedChange(CDVDClock& clock, bool changed)
+  {
+    clock.RecordReferenceClockSpeedChange(changed);
+  }
+};
 
 namespace
 {
@@ -268,4 +285,136 @@ TEST(TestPresentationTimingSnapshot, AcceptsKodiPausedSpeedSemantics)
   zeroSpeed.direction = PresentationDirection::FORWARD;
   EXPECT_EQ(CreatePresentationTimingSnapshot(zeroSpeed).validity,
             PresentationTimingSampleValidity::VALID);
+}
+
+TEST(TestDVDClockPlaybackGeneration, IdempotentSpeedRequestsDoNotAdvance)
+{
+  CDVDClock clock;
+  clock.GetTimingSnapshot();
+  const uint64_t initial = CTestDVDClockPlaybackGenerationAccess::Generation(clock);
+
+  clock.SetSpeed(DVD_PLAYSPEED_NORMAL);
+  EXPECT_EQ(CTestDVDClockPlaybackGenerationAccess::Generation(clock), initial);
+
+  clock.SetSpeed(DVD_PLAYSPEED_NORMAL * 2);
+  EXPECT_EQ(CTestDVDClockPlaybackGenerationAccess::Generation(clock), initial + 1);
+  clock.SetSpeed(DVD_PLAYSPEED_NORMAL * 2);
+  EXPECT_EQ(CTestDVDClockPlaybackGenerationAccess::Generation(clock), initial + 1);
+}
+
+TEST(TestDVDClockPlaybackGeneration, PauseAndPostPauseSpeedAdvanceOncePerChange)
+{
+  CDVDClock clock;
+  clock.GetTimingSnapshot();
+  const uint64_t initial = CTestDVDClockPlaybackGenerationAccess::Generation(clock);
+
+  clock.Pause(true);
+  EXPECT_EQ(CTestDVDClockPlaybackGenerationAccess::Generation(clock), initial + 1);
+  clock.Pause(true);
+  EXPECT_EQ(CTestDVDClockPlaybackGenerationAccess::Generation(clock), initial + 1);
+
+  clock.SetSpeed(DVD_PLAYSPEED_NORMAL * 2);
+  EXPECT_EQ(CTestDVDClockPlaybackGenerationAccess::Generation(clock), initial + 2);
+  clock.SetSpeed(DVD_PLAYSPEED_NORMAL * 2);
+  EXPECT_EQ(CTestDVDClockPlaybackGenerationAccess::Generation(clock), initial + 2);
+
+  clock.Pause(false);
+  EXPECT_EQ(CTestDVDClockPlaybackGenerationAccess::Generation(clock), initial + 3);
+  clock.Pause(false);
+  EXPECT_EQ(CTestDVDClockPlaybackGenerationAccess::Generation(clock), initial + 3);
+}
+
+TEST(TestDVDClockPlaybackGeneration, SpeedAndVsyncAdjustmentsAdvanceOnlyWhenChanged)
+{
+  CDVDClock clock;
+  clock.GetTimingSnapshot();
+  const uint64_t initial = CTestDVDClockPlaybackGenerationAccess::Generation(clock);
+
+  clock.SetSpeedAdjust(0.01);
+  EXPECT_EQ(CTestDVDClockPlaybackGenerationAccess::Generation(clock), initial + 1);
+  clock.SetSpeedAdjust(0.01);
+  EXPECT_EQ(CTestDVDClockPlaybackGenerationAccess::Generation(clock), initial + 1);
+  clock.SetSpeedAdjust(0.0);
+  EXPECT_EQ(CTestDVDClockPlaybackGenerationAccess::Generation(clock), initial + 2);
+
+  clock.SetVsyncAdjust(125.0);
+  EXPECT_EQ(CTestDVDClockPlaybackGenerationAccess::Generation(clock), initial + 3);
+  clock.SetVsyncAdjust(125.0);
+  EXPECT_EQ(CTestDVDClockPlaybackGenerationAccess::Generation(clock), initial + 3);
+}
+
+TEST(TestDVDClockPlaybackGeneration, ResetAdvanceAndDiscontinuityTrackEffectiveChanges)
+{
+  CDVDClock clock;
+  clock.GetTimingSnapshot();
+  const uint64_t initial = CTestDVDClockPlaybackGenerationAccess::Generation(clock);
+
+  clock.Reset();
+  EXPECT_EQ(CTestDVDClockPlaybackGenerationAccess::Generation(clock), initial + 1);
+  clock.Reset();
+  EXPECT_EQ(CTestDVDClockPlaybackGenerationAccess::Generation(clock), initial + 1);
+  clock.GetTimingSnapshot();
+
+  clock.Pause(true);
+  const uint64_t paused = CTestDVDClockPlaybackGenerationAccess::Generation(clock);
+  clock.Advance(0.0);
+  EXPECT_EQ(CTestDVDClockPlaybackGenerationAccess::Generation(clock), paused);
+  clock.Advance(1000.0);
+  EXPECT_EQ(CTestDVDClockPlaybackGenerationAccess::Generation(clock), paused + 1);
+
+  clock.Pause(false);
+  const uint64_t resumed = CTestDVDClockPlaybackGenerationAccess::Generation(clock);
+  clock.Discontinuity(100.0, 200.0);
+  EXPECT_EQ(CTestDVDClockPlaybackGenerationAccess::Generation(clock), resumed + 1);
+  clock.Discontinuity(100.0, 200.0);
+  EXPECT_EQ(CTestDVDClockPlaybackGenerationAccess::Generation(clock), resumed + 1);
+}
+
+TEST(TestDVDClockPlaybackGeneration, TimelineGenerationRemainsIndependentAuthority)
+{
+  CDVDClock clock;
+  clock.GetTimingSnapshot();
+  const uint64_t initial = CTestDVDClockPlaybackGenerationAccess::Generation(clock);
+
+  clock.SetTimelineGeneration(7);
+  clock.SetTimelineGeneration(7);
+  EXPECT_EQ(clock.GetTimelineGeneration(), 7U);
+  EXPECT_EQ(CTestDVDClockPlaybackGenerationAccess::Generation(clock), initial);
+}
+
+TEST(TestDVDClockPlaybackGeneration, ReferenceClockReportsAuthoritativeEffectiveChanges)
+{
+  CDVDClock clock;
+  clock.GetTimingSnapshot();
+  const uint64_t initial = CTestDVDClockPlaybackGenerationAccess::Generation(clock);
+
+  CTestDVDClockPlaybackGenerationAccess::RecordReferenceClockSpeedChange(clock, false);
+  EXPECT_EQ(CTestDVDClockPlaybackGenerationAccess::Generation(clock), initial);
+  CTestDVDClockPlaybackGenerationAccess::RecordReferenceClockSpeedChange(clock, true);
+  EXPECT_EQ(CTestDVDClockPlaybackGenerationAccess::Generation(clock), initial + 1);
+}
+
+TEST(TestDVDClockPlaybackGeneration, EffectiveReferenceRateChangeInvalidatesOldSnapshot)
+{
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  const DVDClockTimingSnapshot oldClock = clock.GetTimingSnapshot();
+  PresentationTimingSample oldSample;
+  oldSample.mediaTime = oldClock.mediaTime;
+  oldSample.absoluteTime = oldClock.absoluteTime;
+  oldSample.playbackSpeed = oldClock.playbackSpeed;
+  oldSample.timelineGeneration = oldClock.timelineGeneration;
+  oldSample.playbackStateGeneration = oldClock.playbackStateGeneration;
+  oldSample.frameDuration = 40000.0;
+  const PresentationTimingSnapshot oldSnapshot = Snapshot(oldSample);
+
+  CTestDVDClockPlaybackGenerationAccess::RecordReferenceClockSpeedChange(clock, true);
+  const DVDClockTimingSnapshot currentClock = clock.GetTimingSnapshot();
+  auto currentSample = oldSample;
+  currentSample.mediaTime = currentClock.mediaTime;
+  currentSample.absoluteTime = currentClock.absoluteTime;
+  currentSample.playbackSpeed = currentClock.playbackSpeed;
+  currentSample.playbackStateGeneration = currentClock.playbackStateGeneration;
+  EXPECT_EQ(ValidatePresentationTimingSnapshot(oldSnapshot, currentSample),
+            PresentationTimingValidity::STALE_PLAYBACK_STATE);
 }

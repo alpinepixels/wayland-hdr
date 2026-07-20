@@ -113,13 +113,36 @@
 
 ## P3-03 Authoritative presentation decision boundary
 
-- Status: PENDING
+- Status: COMPLETE
 - Dependencies: P3-02.
 - Goal: Establish `EvaluatePresentation(snapshot)` and generation-checked
   `ApplySchedulerDecision(snapshot, decision)` as the conceptual boundaries.
-- Evidence: Pending queue-generation and stale-snapshot tests.
-- Validation: Pending RenderManager/scheduler Release/ASan/TSan and complete Release.
-- Risks: Interlaced progression and GUI cadence.
+- Evidence: `PrepareNextRender()` now constructs one synchronized immutable scheduler
+  snapshot, evaluates it once, and applies the resulting policy through an explicit
+  RenderManager boundary. Both snapshot and application boundaries hold the recursive
+  presentation lock; application immediately revalidates timing generations,
+  lifecycle admission, the complete queue/current/past snapshot, decision shape and
+  uniqueness, and every authoritative identity, slot, backend handle, and renderer
+  generation before mutation. Existing RenderManager transition
+  helpers remain the only ownership mutation path; clock correction is applied by the
+  owner only after validation. Explicit adapters preserve existing field and
+  presentation-method types. Tests cover unchanged one-shot application, queue and
+  timing mutation rejection, stale generations, atomic multi-skip failure, duplicate
+  and aliased handles, serialized concurrent queue mutation, correction suppression
+  on failure, authoritative skipped-frame retirement, force-intent
+  preservation/consumption, interlaced current/past progression, lifecycle rejection
+  without work, and exactly one evaluation per decision cycle. DVDClock playback-state
+  generation now advances only for committed changes to effective speed, pause,
+  post-pause speed, speed/vsync adjustment, reset, paused advance, discontinuity, or
+  authoritative reference-clock rate. Idempotent calls do not churn the generation;
+  reference-rate publication and generation invalidation are sampled atomically.
+- Validation: Release 64/64, ASan 64/64 with leak detection disabled, and TSan 64/64
+  passed across scheduler, timing, RenderManager flush, frame-advance, and boundary
+  tests. `kodi-test` compiled in all three trees and the complete Release
+  `kodi-wayland` build passed. `git diff --check` passed.
+- Risks: P3-04 still owns separation of logical availability from backend capacity and
+  physical retirement. `WaitForBuffer()` and `OutputPicture()` policy, late-frame
+  thresholds, GUI cadence, and backend completion behavior remain unchanged.
 
 ## P3-04 Resource availability and back-pressure separation
 

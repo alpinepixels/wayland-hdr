@@ -81,7 +81,7 @@ TEST_P(TestPresentationSchedulerTiming, EvaluatesFakeTimeDeterministically)
 INSTANTIATE_TEST_SUITE_P(
     FakeTime,
     TestPresentationSchedulerTiming,
-    testing::Values(TimingCase{"early", 80.0, {100.0}, PresentationDecisionType::WAIT,
+    testing::Values(TimingCase{"early", 40.0, {100.0}, PresentationDecisionType::WAIT,
                                PresentationDecisionReason::EARLY, 1, 0},
                     TimingCase{"due", 100.0, {100.0}, PresentationDecisionType::PRESENT,
                                PresentationDecisionReason::DUE, 1, 0},
@@ -165,28 +165,26 @@ TEST(TestPresentationScheduler, OrderedForwardQueueSelectsAndSkipsWithoutReorder
   EXPECT_EQ(decision.skipped.front(), (RenderFrameHandle{1, 101}));
 }
 
-TEST(TestPresentationScheduler, OrderedReverseQueueSelectsAndSkipsWithoutReordering)
+TEST(TestPresentationScheduler, OrderedReverseQueuePreservesLegacyFirstSelectionThreshold)
 {
   auto snapshot = Snapshot(
       180.0, {Frame(1, 240.0), Frame(2, 200.0, 2), Frame(3, 160.0, 3)},
       PresentationDirection::REVERSE);
   const auto decision = EvaluatePresentation(snapshot);
-  ASSERT_EQ(decision.type, PresentationDecisionType::SKIP);
+  ASSERT_EQ(decision.type, PresentationDecisionType::PRESENT);
   ASSERT_TRUE(decision.selected.has_value());
-  EXPECT_EQ(decision.selected->identity.sequence, 2U);
-  ASSERT_EQ(decision.skipped.size(), 1U);
-  EXPECT_EQ(decision.skipped.front(), (RenderFrameHandle{1, 101}));
+  EXPECT_EQ(decision.selected->identity.sequence, 1U);
+  EXPECT_TRUE(decision.skipped.empty());
 }
 
-TEST(TestPresentationScheduler, EqualPtsRetainsInputOrderAndSelectsLastDueUnit)
+TEST(TestPresentationScheduler, EqualPtsRetainsInputOrderWithoutPrematureSkip)
 {
   const auto decision =
       EvaluatePresentation(Snapshot(100.0, {Frame(1, 100.0), Frame(2, 100.0, 2)}));
-  ASSERT_EQ(decision.type, PresentationDecisionType::SKIP);
+  ASSERT_EQ(decision.type, PresentationDecisionType::PRESENT);
   ASSERT_TRUE(decision.selected.has_value());
-  EXPECT_EQ(decision.selected->identity.sequence, 2U);
-  ASSERT_EQ(decision.skipped.size(), 1U);
-  EXPECT_EQ(decision.skipped.front(), (RenderFrameHandle{1, 101}));
+  EXPECT_EQ(decision.selected->identity.sequence, 1U);
+  EXPECT_TRUE(decision.skipped.empty());
 }
 
 TEST(TestPresentationScheduler, RejectsMalformedQueueOrderConservatively)

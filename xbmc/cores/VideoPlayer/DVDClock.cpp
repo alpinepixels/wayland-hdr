@@ -89,16 +89,43 @@ double CDVDClock::GetClockWithVsyncAdjust(bool interpolated /*= true*/)
   return GetClock(interpolated) + m_vSyncAdjust;
 }
 
+DVDClockTimingSnapshot CDVDClock::GetTimingSnapshot(bool interpolated /*= true*/)
+{
+  std::unique_lock lock(m_critSection);
+  const int64_t current = m_videoRefClock->GetTime(interpolated);
+
+  double absolute;
+  {
+    std::unique_lock systemLock(m_systemsection);
+    absolute = SystemToAbsolute(current);
+  }
+
+  m_systemAdjust += m_speedAdjust * (current - m_lastSystemTime);
+  m_lastSystemTime = current;
+
+  const double speed = m_videoRefClock->GetSpeed() *
+                           (static_cast<double>(m_systemFrequency) / m_systemUsed) +
+                       m_speedAdjust;
+  return {SystemToPlaying(current), absolute, speed, m_vSyncAdjust, m_timelineGeneration,
+          m_playbackStateGeneration, m_pauseClock != 0};
+}
+
 void CDVDClock::Reset()
 {
   std::unique_lock lock(m_critSection);
+  if (m_bReset)
+    return;
   m_bReset = true;
+  ++m_playbackStateGeneration;
 }
 
 void CDVDClock::SetVsyncAdjust(double adjustment)
 {
   std::unique_lock lock(m_critSection);
+  if (m_vSyncAdjust == adjustment)
+    return;
   m_vSyncAdjust = adjustment;
+  ++m_playbackStateGeneration;
 }
 
 double CDVDClock::GetVsyncAdjust()
@@ -118,13 +145,15 @@ void CDVDClock::Pause(bool pause)
     else
       m_speedAfterPause = DVD_PLAYSPEED_PAUSE;
 
-    SetSpeed(DVD_PLAYSPEED_PAUSE);
+    SetSpeedLocked(DVD_PLAYSPEED_PAUSE);
     m_paused = true;
+    ++m_playbackStateGeneration;
   }
   else if (!pause && m_paused)
   {
     m_paused = false;
-    SetSpeed(m_speedAfterPause);
+    SetSpeedLocked(m_speedAfterPause);
+    ++m_playbackStateGeneration;
   }
 }
 
@@ -140,35 +169,41 @@ void CDVDClock::Advance(double time)
 
   if (m_pauseClock)
   {
+    if (time == 0.0)
+      return;
     m_pauseClock += time / DVD_TIME_BASE * m_systemFrequency;
+    ++m_playbackStateGeneration;
   }
 }
 
-void CDVDClock::SetSpeed(int iSpeed)
+bool CDVDClock::SetSpeedLocked(int iSpeed)
 {
-  // this will sometimes be a little bit of due to rounding errors, ie clock might jump a bit when changing speed
-  std::unique_lock lock(m_critSection);
-
   if (m_paused)
   {
+    if (m_speedAfterPause == iSpeed)
+      return false;
     m_speedAfterPause = iSpeed;
-    return;
+    return true;
   }
 
   if (iSpeed == DVD_PLAYSPEED_PAUSE)
   {
-    if (!m_pauseClock)
-      m_pauseClock = m_videoRefClock->GetTime();
+    if (m_pauseClock)
+      return false;
+    m_pauseClock = m_videoRefClock->GetTime();
 
     CLog::Log(LOGWARNING,
               "CLOCKSPEED applied requested={} paused=true pauseClock={}",
               iSpeed,
               m_pauseClock);
-    return;
+    return true;
   }
 
   int64_t current;
   int64_t newfreq = m_systemFrequency * DVD_PLAYSPEED_NORMAL / iSpeed;
+
+  if (!m_pauseClock && newfreq == m_systemUsed)
+    return false;
 
   current = m_videoRefClock->GetTime();
   if (m_pauseClock)
@@ -188,15 +223,29 @@ void CDVDClock::SetSpeed(int iSpeed)
             iSpeed,
             m_pauseClock,
             m_systemUsed);
+  return true;
+}
+
+void CDVDClock::SetSpeed(int iSpeed)
+{
+  // this will sometimes be a little bit off due to rounding errors, ie clock might jump a
+  // bit when changing speed
+  std::unique_lock lock(m_critSection);
+  if (SetSpeedLocked(iSpeed))
+    ++m_playbackStateGeneration;
 }
 
 void CDVDClock::SetSpeedAdjust(double adjust)
 {
   std::unique_lock lock(m_critSection);
 
+  if (m_speedAdjust == adjust)
+    return;
+
   // Commit elapsed time using the previous adjustment before changing rate.
   GetClock();
   m_speedAdjust = adjust;
+  ++m_playbackStateGeneration;
 
   CLog::Log(LOGDEBUG, "CDVDClock::SetSpeedAdjust - adjusted:{:f}", adjust);
 }
@@ -251,17 +300,25 @@ void CDVDClock::Discontinuity(double clock, double absolute)
 {
   std::unique_lock lock(m_critSection);
 
+  const int64_t startClock = AbsoluteToSystem(absolute);
+  const int64_t pauseClock = m_pauseClock ? startClock : 0;
+  const bool changed = m_startClock != startClock || m_pauseClock != pauseClock ||
+                       m_iDisc != clock || m_bReset || m_systemAdjust != 0 ||
+                       m_speedAdjust != 0;
+
   CLog::Log(LOGWARNING,
             "CLOCK discontinuity pts={} timeline={}",
             clock,
             m_timelineGeneration);
-  m_startClock = AbsoluteToSystem(absolute);
+  m_startClock = startClock;
   if(m_pauseClock)
     m_pauseClock = m_startClock;
   m_iDisc = clock;
   m_bReset = false;
   m_systemAdjust = 0;
   m_speedAdjust = 0;
+  if (changed)
+    ++m_playbackStateGeneration;
 }
 
 void CDVDClock::SetMaxSpeedAdjust(double speed)
@@ -308,9 +365,23 @@ int CDVDClock::UpdateFramerate(double fps, double* interval /*= NULL*/)
   const double speed = (rate * 2.0) / (fps * weight);
   lock.unlock();
 
-  m_videoRefClock->SetSpeed(speed);
+  {
+    // Publish the reference-clock rate and its invalidation generation as one
+    // timing-snapshot transaction.
+    std::unique_lock stateLock(m_critSection);
+    RecordReferenceClockSpeedChange(m_videoRefClock->SetSpeed(speed));
+  }
 
   return rate;
+}
+
+void CDVDClock::RecordReferenceClockSpeedChange(bool effectiveSpeedChanged)
+{
+  if (!effectiveSpeedChanged)
+    return;
+
+  std::unique_lock stateLock(m_critSection);
+  ++m_playbackStateGeneration;
 }
 
 bool CDVDClock::GetClockInfo(int& MissedVblanks, double& ClockSpeed, double& RefreshRate) const

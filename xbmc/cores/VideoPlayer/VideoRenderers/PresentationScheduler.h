@@ -62,6 +62,7 @@ enum class PresentationDecisionReason
   DISCONTINUITY,
   DRAINING,
   INVALID_QUEUE_ORDER,
+  NEAR_DUE,
 };
 
 enum class PresentationLifecycleState
@@ -121,7 +122,9 @@ struct PresentationIntent
   bool paused{false};
   bool frameAdvance{false};
   bool recovery{false};
+  bool forcePresent{false};
   std::optional<double> recoveryBoundaryPts;
+  ClockCorrectionRequest clockCorrection;
 };
 
 struct PresentationResourceFacts

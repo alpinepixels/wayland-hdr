@@ -1955,369 +1955,520 @@ CRenderManager::BufferWaitOutcome CRenderManager::WaitForBuffer(
   return {BufferWaitResult::AVAILABLE, *reservation};
 }
 
-  void CRenderManager::PrepareNextRender()
+std::optional<KODI::VIDEO::PresentationSchedulerSnapshot>
+CRenderManager::BuildPresentationSchedulerSnapshot(
+    const DVDClockTimingSnapshot& clock,
+    double frameDuration,
+    double displayLatency,
+    const KODI::VIDEO::ClockCorrectionRequest& correction) const
+{
+  using namespace KODI::VIDEO;
+
+  // FrameMove already owns this recursive lock. Taking it here makes the
+  // snapshot boundary safe for every caller and keeps queue, slot, backend
+  // handle, admission, and presentation views in one observation region.
+  std::unique_lock presentationLock(m_presentlock);
+
+  PresentationTimingSample timing;
+  timing.mediaTime = clock.mediaTime;
+  timing.absoluteTime = clock.absoluteTime;
+  timing.playbackSpeed = clock.playbackSpeed;
+  timing.direction =
+      clock.playbackSpeed < 0.0 ? PresentationDirection::REVERSE
+                                : PresentationDirection::FORWARD;
+  timing.paused = clock.paused;
+  timing.timelineGeneration = clock.timelineGeneration;
+  timing.playbackStateGeneration = clock.playbackStateGeneration;
+  timing.displayLatency = displayLatency;
+  timing.vsyncAdjustment = clock.vsyncAdjustment;
+  timing.frameDuration = frameDuration;
+  timing.lateFrameCount = m_lateframes;
+  timing.lateFrameHistory = m_lateframes;
+  timing.recovering = m_forceNextFrame;
+
+  auto construction = CreatePresentationTimingSnapshot(timing);
+  if (!construction.snapshot.has_value())
+    return std::nullopt;
+
+  PresentationSchedulerSnapshot snapshot(*construction.snapshot);
+  snapshot.lifecycle = m_acceptingPresentations
+                           ? PresentationLifecycleState::RUNNING
+                           : PresentationLifecycleState::SHUTDOWN;
+  snapshot.intent.forcePresent = m_forceNext || m_forceNextFrame ||
+                                 timing.direction == PresentationDirection::REVERSE;
+  snapshot.intent.recovery = m_forceNextFrame;
+  snapshot.intent.clockCorrection = correction;
+  snapshot.resources.logicalSlotAvailable = CountSlots(RenderSlotState::FREE) > 0;
+  snapshot.resources.physicalRetirementPending =
+      CountSlots(RenderSlotState::RETIRING) > 0;
+
+  const auto adaptField = [](EFIELDSYNC field)
   {
+    switch (field)
+    {
+      case FS_TOP:
+        return PresentationField::TOP;
+      case FS_BOT:
+        return PresentationField::BOTTOM;
+      case FS_NONE:
+      default:
+        return PresentationField::NONE;
+    }
+  };
+  const auto adaptMethod = [](EPRESENTMETHOD method)
+  {
+    switch (method)
+    {
+      case PRESENT_METHOD_BLEND:
+        return PresentationMethod::BLEND;
+      case PRESENT_METHOD_BOB:
+        return PresentationMethod::BOB;
+      case PRESENT_METHOD_SINGLE:
+      default:
+        return PresentationMethod::SINGLE;
+    }
+  };
+  const auto adaptFrame = [&](const PresentationFrame& frame)
+  {
+    PresentationUnit unit;
+    unit.identity = frame.identity;
+    unit.handle = frame.handle;
+    unit.pts = frame.pts;
+    unit.duration = frameDuration;
+    unit.field = adaptField(frame.presentField);
+    unit.method = adaptMethod(frame.presentMethod);
+    const bool slotCurrent =
+        frame.handle.QueueIndexValid(m_QueueSize) && frame.handle.HasGeneration() &&
+        m_backendHandles[frame.handle.index] == frame.handle &&
+        m_slots[frame.handle.index].presentation.has_value() &&
+        m_slots[frame.handle.index].presentation->handle == frame.handle;
+    unit.observedGenerationCurrent =
+        slotCurrent &&
+        (!m_pRenderer || m_pRenderer->IsPictureIdentityCurrent(frame.handle, frame.identity));
+    return unit;
+  };
 
-  CLog::LogF(LOGDEBUG,
-             "FRAMEOWNER PREPARE_ENTER queued={} step={} current={} free={} retiring={}",
-             m_queued.size(),
-             m_presentstep,
-             m_current.ToString(),
-             CountSlots(RenderSlotState::FREE),
-             CountSlots(RenderSlotState::RETIRING));
+  for (const RenderFrameHandle& handle : m_queued)
+  {
+    const auto frame = GetSlotPresentation(handle, RenderSlotState::QUEUED);
+    if (!frame.has_value())
+      return std::nullopt;
+    snapshot.queue.emplace_back(adaptFrame(*frame));
+  }
 
-    CLog::LogF(LOGDEBUG,
-               "FRAMEOWNER PrepareNextRender ENTER step={} queued={} showVideo={} forceNext={} forceNextFrame={}",
-               m_presentstep,
-               m_queued.size(),
-               m_showVideo,
-               m_forceNext,
-               m_forceNextFrame);
+  const PresentationFrame current = GetCurrentPresentation();
+  if (current.handle.HasGeneration())
+    snapshot.current = adaptFrame(current);
 
-    ++m_prepareNextRenderCount;
+  const PresentationFrame past = GetPastPresentation();
+  if (past.handle.HasGeneration())
+    snapshot.past = adaptFrame(past);
+
+  return snapshot;
+}
+
+CRenderManager::SchedulerApplicationResult CRenderManager::ApplySchedulerDecision(
+    const KODI::VIDEO::PresentationSchedulerSnapshot& snapshot,
+    const KODI::VIDEO::PresentationDecision& decision)
+{
+  using namespace KODI::VIDEO;
+
+  // Serialize revalidation and every authoritative transition. FrameMove
+  // normally owns this recursive lock already; other callers cannot race a
+  // reservation, submission, flush, or completion into the apply region.
+  std::unique_lock presentationLock(m_presentlock);
+
+  const DVDClockTimingSnapshot clock = m_dvdClock.GetTimingSnapshot();
+  PresentationTimingSample currentTiming;
+  currentTiming.mediaTime = clock.mediaTime;
+  currentTiming.absoluteTime = clock.absoluteTime;
+  currentTiming.playbackSpeed = clock.playbackSpeed;
+  currentTiming.direction =
+      clock.playbackSpeed < 0.0 ? PresentationDirection::REVERSE
+                                : PresentationDirection::FORWARD;
+  currentTiming.paused = clock.paused;
+  currentTiming.timelineGeneration = clock.timelineGeneration;
+  currentTiming.playbackStateGeneration = clock.playbackStateGeneration;
+  currentTiming.displayLatency = snapshot.timing.DisplayLatency();
+  currentTiming.vsyncAdjustment = clock.vsyncAdjustment;
+  currentTiming.frameDuration = snapshot.timing.FrameDuration();
+  currentTiming.lateFrameCount = m_lateframes;
+  currentTiming.lateFrameHistory = m_lateframes;
+  currentTiming.recovering = m_forceNextFrame;
+
+  if (ValidatePresentationTimingSnapshot(snapshot.timing, currentTiming) !=
+      PresentationTimingValidity::CURRENT)
+  {
+    return SchedulerApplicationResult::STALE_TIMING;
+  }
+
+  if (snapshot.queue.size() != m_queued.size())
+    return SchedulerApplicationResult::STALE_PRESENTATION_STATE;
+
+  const auto sameIdentity = [](const VideoPictureIdentity& left,
+                               const VideoPictureIdentity& right)
+  {
+    return left.epoch == right.epoch && left.sequence == right.sequence &&
+           left.timelineGeneration == right.timelineGeneration;
+  };
+  const auto containsHandle = [](const std::vector<RenderFrameHandle>& handles,
+                                 const RenderFrameHandle& candidate)
+  {
+    return std::find(handles.begin(), handles.end(), candidate) != handles.end();
+  };
+  const auto frameIsCurrent = [&](const PresentationUnit& unit, RenderSlotState state)
+  {
+    if (!unit.identity.IsValid() || !unit.handle.QueueIndexValid(m_QueueSize) ||
+        !unit.handle.HasGeneration() || !unit.observedGenerationCurrent)
+    {
+      return false;
+    }
+
+    const auto frame = GetSlotPresentation(unit.handle, state);
+    return frame.has_value() && sameIdentity(frame->identity, unit.identity) &&
+           m_backendHandles[unit.handle.index] == unit.handle &&
+           (!m_pRenderer ||
+            m_pRenderer->IsPictureIdentityCurrent(frame->handle, frame->identity));
+  };
+
+  std::vector<RenderFrameHandle> authoritativeHandles;
+  authoritativeHandles.reserve(snapshot.queue.size() + 2);
+  for (size_t index = 0; index < snapshot.queue.size(); ++index)
+  {
+    const PresentationUnit& unit = snapshot.queue[index];
+    if (unit.handle != m_queued[index] || containsHandle(authoritativeHandles, unit.handle))
+      return SchedulerApplicationResult::STALE_PRESENTATION_STATE;
+
+    if (!frameIsCurrent(unit, RenderSlotState::QUEUED))
+      return SchedulerApplicationResult::STALE_HANDLE;
+    authoritativeHandles.emplace_back(unit.handle);
+  }
+
+  const RenderFrameHandle snapshotCurrent =
+      snapshot.current.has_value() ? snapshot.current->handle
+                                   : RenderFrameHandle::ReservedPresentation();
+  const RenderFrameHandle snapshotPast =
+      snapshot.past.has_value() ? snapshot.past->handle : RenderFrameHandle{};
+  if (snapshotCurrent != m_current || snapshotPast != m_past)
+    return SchedulerApplicationResult::STALE_PRESENTATION_STATE;
+
+  if (snapshot.current.has_value())
+  {
+    if (containsHandle(authoritativeHandles, snapshot.current->handle) ||
+        !frameIsCurrent(*snapshot.current, RenderSlotState::PRESENT_CURRENT))
+    {
+      return SchedulerApplicationResult::STALE_HANDLE;
+    }
+    authoritativeHandles.emplace_back(snapshot.current->handle);
+  }
+
+  if (snapshot.past.has_value())
+  {
+    if (containsHandle(authoritativeHandles, snapshot.past->handle) ||
+        !frameIsCurrent(*snapshot.past, RenderSlotState::PRESENT_PAST))
+    {
+      return SchedulerApplicationResult::STALE_HANDLE;
+    }
+    authoritativeHandles.emplace_back(snapshot.past->handle);
+  }
+
+  for (int index = 1; index < m_QueueSize; ++index)
+  {
+    const RenderSlotRecord& slot = m_slots[index];
+    if (slot.state != RenderSlotState::QUEUED &&
+        slot.state != RenderSlotState::PRESENT_CURRENT &&
+        slot.state != RenderSlotState::PRESENT_PAST)
+    {
+      continue;
+    }
+
+    if (!slot.presentation.has_value() ||
+        !containsHandle(authoritativeHandles, slot.presentation->handle))
+    {
+      return SchedulerApplicationResult::STALE_PRESENTATION_STATE;
+    }
+  }
+
+  if (snapshot.lifecycle !=
+      (m_acceptingPresentations ? PresentationLifecycleState::RUNNING
+                                : PresentationLifecycleState::SHUTDOWN))
+  {
+    return SchedulerApplicationResult::STALE_PRESENTATION_STATE;
+  }
+
+  const bool actionableDecision = decision.type == PresentationDecisionType::PRESENT ||
+                                  decision.type == PresentationDecisionType::SKIP;
+  if ((decision.type == PresentationDecisionType::PRESENT && !decision.skipped.empty()) ||
+      (decision.type == PresentationDecisionType::SKIP && decision.skipped.empty()) ||
+      (!actionableDecision && !decision.skipped.empty()))
+  {
+    return SchedulerApplicationResult::STALE_PRESENTATION_STATE;
+  }
+  if (actionableDecision)
+  {
+    if (!decision.selected.has_value())
+      return SchedulerApplicationResult::TRANSITION_REJECTED;
+
+    const auto snapshotSelected = std::find_if(
+        snapshot.queue.begin(), snapshot.queue.end(), [&](const PresentationUnit& unit)
+        { return unit.handle == decision.selected->handle; });
+    if (snapshotSelected == snapshot.queue.end() ||
+        !sameIdentity(snapshotSelected->identity, decision.selected->identity))
+    {
+      return SchedulerApplicationResult::STALE_HANDLE;
+    }
+  }
+  else if (decision.type == PresentationDecisionType::WAIT)
+  {
+    if (!decision.selected.has_value() || snapshot.queue.empty() ||
+        decision.selected->handle != snapshot.queue.front().handle ||
+        !sameIdentity(decision.selected->identity, snapshot.queue.front().identity))
+    {
+      return SchedulerApplicationResult::STALE_PRESENTATION_STATE;
+    }
+  }
+  else if (decision.type == PresentationDecisionType::HOLD_CURRENT)
+  {
+    if (decision.selected.has_value() != snapshot.current.has_value() ||
+        (decision.selected.has_value() &&
+         (decision.selected->handle != snapshot.current->handle ||
+          !sameIdentity(decision.selected->identity, snapshot.current->identity))))
+    {
+      return SchedulerApplicationResult::STALE_PRESENTATION_STATE;
+    }
+  }
+
+  if (decision.skipped.size() > m_queued.size())
+    return SchedulerApplicationResult::STALE_PRESENTATION_STATE;
+
+  for (size_t index = 0; index < decision.skipped.size(); ++index)
+  {
+    const RenderFrameHandle& skippedHandle = decision.skipped[index];
+    if (m_queued[index] != skippedHandle ||
+        std::find(decision.skipped.begin(), decision.skipped.begin() + index,
+                  skippedHandle) != decision.skipped.begin() + index ||
+        (decision.selected.has_value() && decision.selected->handle == skippedHandle))
+      return SchedulerApplicationResult::STALE_PRESENTATION_STATE;
+  }
+
+  if (decision.selected.has_value() &&
+      (decision.skipped.size() >= m_queued.size() ||
+       m_queued[decision.skipped.size()] != decision.selected->handle))
+  {
+    return SchedulerApplicationResult::STALE_PRESENTATION_STATE;
+  }
+
+  if (decision.type == PresentationDecisionType::REJECT_STALE ||
+      decision.type == PresentationDecisionType::INVALID_INPUT ||
+      decision.type == PresentationDecisionType::BLOCKED_RESOURCE)
+  {
+    return SchedulerApplicationResult::NO_ACTION;
+  }
+
+  const auto applyClockCorrection = [&]()
+  {
+    if (decision.clockCorrection.type == ClockCorrectionType::ADJUST)
+      m_dvdClock.SetVsyncAdjust(decision.clockCorrection.targetMediaTime);
+    else if (decision.clockCorrection.type == ClockCorrectionType::DISCONTINUITY)
+      m_dvdClock.Discontinuity(decision.clockCorrection.targetMediaTime);
+  };
+
+  bool hadPast = false;
+  if (m_past.HasGeneration())
+  {
+    const PresentationFrame past = GetPastPresentation();
+    if (!past.handle.HasGeneration() || !RetirePresentationFrame(past))
+      return SchedulerApplicationResult::TRANSITION_REJECTED;
+    m_past = {};
+    hadPast = true;
+  }
+
+  if (decision.type == PresentationDecisionType::WAIT ||
+      decision.type == PresentationDecisionType::REQUEST_BUFFER ||
+      decision.type == PresentationDecisionType::HOLD_CURRENT)
+  {
+    applyClockCorrection();
+    return SchedulerApplicationResult::NO_ACTION;
+  }
+
+  if (!decision.selected.has_value())
+    return SchedulerApplicationResult::TRANSITION_REJECTED;
+
+  for (const RenderFrameHandle& skippedHandle : decision.skipped)
+  {
+    if (m_queued.empty() || m_queued.front() != skippedHandle)
+      return SchedulerApplicationResult::STALE_PRESENTATION_STATE;
+
+    const auto skipped = GetSlotPresentation(skippedHandle, RenderSlotState::QUEUED);
+    if (!skipped.has_value())
+      return SchedulerApplicationResult::STALE_HANDLE;
+
+    const PresentationFrame previousPast = GetPastPresentation();
+    if (!RetainSkippedQueuedFrame(previousPast, *skipped,
+                                  RenderSlotTransitionReason::RETAIN_SKIPPED_LATE_FRAME))
+    {
+      return SchedulerApplicationResult::TRANSITION_REJECTED;
+    }
+
+    if (previousPast.handle.HasGeneration())
+      ++m_QueueSkip;
+    m_past = skipped->handle;
+    m_queued.pop_front();
+  }
+
+  if (m_queued.empty() || m_queued.front() != decision.selected->handle)
+    return SchedulerApplicationResult::STALE_PRESENTATION_STATE;
+
+  const auto selected =
+      GetSlotPresentation(decision.selected->handle, RenderSlotState::QUEUED);
+  if (!selected.has_value())
+    return SchedulerApplicationResult::STALE_HANDLE;
+
+  const PresentationFrame previous = GetCurrentPresentation();
+  const bool hasCurrent = previous.handle.HasGeneration();
+  bool transitioned = false;
+  if (decision.reason == PresentationDecisionReason::NEAR_DUE && !hadPast)
+  {
+    transitioned =
+        hasCurrent
+            ? RetainCurrentAndPresentQueued(
+                  previous, *selected, RenderSlotTransitionReason::RETAIN_CURRENT_NEAR_DUE)
+            : ReplaceCurrentWithQueued(
+                  previous, *selected, RenderSlotTransitionReason::SELECT_FIRST_NEAR_DUE);
+  }
+  else
+  {
+    transitioned = ReplaceCurrentWithQueued(
+        previous, *selected, RenderSlotTransitionReason::SELECT_DUE_FRAME);
+  }
+
+  if (!transitioned)
+    return SchedulerApplicationResult::TRANSITION_REJECTED;
+
+  if (decision.reason == PresentationDecisionReason::NEAR_DUE)
+  {
+    m_lateframes = 0;
+    m_past = hasCurrent ? previous.handle : RenderFrameHandle{};
+    m_presentpts =
+        selected->pts - m_displayLatency - snapshot.timing.FrameDuration() / 2.0;
+  }
+  else
+  {
+    const int lateframes = static_cast<int>(
+        (snapshot.timing.MediaTime() + snapshot.timing.DisplayLatency() - selected->pts) *
+        static_cast<double>(m_fps / DVD_TIME_BASE));
+    m_lateframes = lateframes ? m_lateframes + lateframes : 0;
+    m_presentpts = selected->pts - m_displayLatency;
+  }
+
+  m_current = selected->handle;
+  m_queued.pop_front();
+  m_presentstep = PRESENT_FLIP;
+  ++m_presentFlipCount;
+  m_forceNextFrame = false;
+
+  applyClockCorrection();
+  LogFrameTransition("QUEUED", "CURRENT", *selected);
+  ValidateSlotRegistry();
+  ValidateCompatibilityViews();
+  m_presentevent.notifyAll();
+  if (m_playerPort)
+  {
+    m_playerPort->UpdateRenderBuffers(m_queued.size(),
+                                      CountSlots(RenderSlotState::RETIRING),
+                                      CountSlots(RenderSlotState::FREE));
+  }
+  return SchedulerApplicationResult::APPLIED;
+}
+
+CRenderManager::SchedulerApplicationResult CRenderManager::EvaluateAndApplySchedulerSnapshot(
+    const KODI::VIDEO::PresentationSchedulerSnapshot& snapshot)
+{
+  const KODI::VIDEO::PresentationDecision decision =
+      KODI::VIDEO::EvaluatePresentation(snapshot);
+  ++m_schedulerEvaluationCount;
+  return ApplySchedulerDecision(snapshot, decision);
+}
+
+void CRenderManager::PrepareNextRender()
+{
+  ++m_prepareNextRenderCount;
 
   if (m_queued.empty())
   {
-    CLog::Log(LOGERROR, "CRenderManager::PrepareNextRender - asked to prepare with nothing available");
+    CLog::Log(LOGERROR,
+              "CRenderManager::PrepareNextRender - asked to prepare with nothing available");
     m_presentstep = PRESENT_IDLE;
     m_presentevent.notifyAll();
     return;
   }
 
-  double frameOnScreen = m_dvdClock.GetClock();
-  double frametime = 1.0 /
-                     static_cast<double>(CServiceBroker::GetWinSystem()->GetGfxContext().GetFPS()) *
-                     DVD_TIME_BASE;
+  const DVDClockTimingSnapshot clock = m_dvdClock.GetTimingSnapshot();
+  const double frameDuration =
+      DVD_TIME_BASE /
+      static_cast<double>(CServiceBroker::GetWinSystem()->GetGfxContext().GetFPS());
 
   m_displayLatency = DVD_MSEC_TO_TIME(
       m_latencyTweak +
       static_cast<double>(CServiceBroker::GetWinSystem()->GetGfxContext().GetDisplayLatency()) -
       m_videoDelay -
-      static_cast<double>(CServiceBroker::GetWinSystem()->GetFrameLatencyAdjustment()));
+      static_cast<double>(
+          CServiceBroker::GetWinSystem()->GetFrameLatencyAdjustment()));
 
-  double renderPts = frameOnScreen + m_displayLatency;
-
-  const RenderFrameHandle nextHandle = m_queued.front();
-  const auto nextPresentation =
-      GetSlotPresentation(nextHandle, RenderSlotState::QUEUED);
-  if (!nextPresentation.has_value())
-  {
-    CLog::LogF(LOGERROR,
-               "stale queued presentation reference removed: {}",
-               nextHandle.ToString());
-
-    m_queued.pop_front();
-    m_presentstep = m_queued.empty() ? PRESENT_IDLE : PRESENT_READY;
-    m_presentevent.notifyAll();
-    return;
-  }
-
-  const PresentationFrame nextFrame = *nextPresentation;
-  if (!IsPresentationHandleCurrent(nextFrame))
-  {
-    CLog::LogF(LOGERROR,
-               "queued presentation frame is no longer current: {}",
-               nextFrame.ToString());
-
-    RetirePresentationFrame(nextFrame);
-    m_queued.pop_front();
-    m_presentstep = m_queued.empty() ? PRESENT_IDLE : PRESENT_READY;
-    m_presentevent.notifyAll();
-    return;
-  }
-
-  double nextFramePts = nextFrame.pts;
-  if (m_dvdClock.GetClockSpeed() < 0)
-    nextFramePts = renderPts;
-
+  double renderPts = clock.mediaTime + m_displayLatency;
+  KODI::VIDEO::ClockCorrectionRequest correction;
   if (m_clockSync.m_enabled)
   {
-    double err = fmod(renderPts - nextFramePts, frametime);
-    m_clockSync.m_error += err;
-    m_clockSync.m_errCount ++;
+    const auto first = GetSlotPresentation(m_queued.front(), RenderSlotState::QUEUED);
+    if (!first.has_value())
+      return;
+
+    const double nextPts = clock.playbackSpeed < 0.0 ? renderPts : first->pts;
+    const double error = fmod(renderPts - nextPts, frameDuration);
+    m_clockSync.m_error += error;
+    ++m_clockSync.m_errCount;
     if (m_clockSync.m_errCount > 30)
     {
-      double average = m_clockSync.m_error / m_clockSync.m_errCount;
+      const double average = m_clockSync.m_error / m_clockSync.m_errCount;
       m_clockSync.m_syncOffset = average;
-      m_clockSync.m_error = 0;
+      m_clockSync.m_error = 0.0;
       m_clockSync.m_errCount = 0;
-
-      m_dvdClock.SetVsyncAdjust(-average);
+      correction = {KODI::VIDEO::ClockCorrectionType::ADJUST, -average};
     }
-    renderPts += frametime / 2 - m_clockSync.m_syncOffset;
+    renderPts += frameDuration / 2.0 - m_clockSync.m_syncOffset;
   }
   else
   {
-    m_dvdClock.SetVsyncAdjust(0);
+    correction = {KODI::VIDEO::ClockCorrectionType::ADJUST, 0.0};
   }
 
   m_lastRenderPts = renderPts;
-  m_lastNextFramePts = nextFramePts;
+  const auto first = GetSlotPresentation(m_queued.front(), RenderSlotState::QUEUED);
+  m_lastNextFramePts =
+      first.has_value() ? (clock.playbackSpeed < 0.0 ? renderPts : first->pts)
+                        : DVD_NOPTS_VALUE;
 
-  CLog::LogFC(LOGDEBUG, LOGAVTIMING,
-              "frameOnScreen: {:f} renderPts: {:f} nextFramePts: {:f} -> diff: {:f}  render: {} "
-              "forceNext: {}",
-              frameOnScreen, renderPts, nextFramePts, (renderPts - nextFramePts),
-              renderPts >= nextFramePts, m_forceNext);
+  // The adjusted media time is a sampled policy fact. The clock itself is not
+  // mutated until a generation-checked decision is successfully applied.
+  DVDClockTimingSnapshot adjustedClock = clock;
+  adjustedClock.mediaTime = renderPts - m_displayLatency;
 
-  bool combined = false;
-  if (m_past.index >= 0)
+  auto snapshot =
+      BuildPresentationSchedulerSnapshot(adjustedClock, frameDuration, m_displayLatency, correction);
+  if (!snapshot.has_value())
   {
-    const PresentationFrame past = GetPastPresentation();
-    if (past.handle.HasGeneration())
-      RetirePresentationFrame(past);
-
-    m_past = {};
-    combined = true;
+    CLog::LogF(LOGERROR, "failed to construct qualified presentation scheduler snapshot");
+    return;
   }
 
-    CLog::LogF(LOGDEBUG,
-               "FRAMEOWNER DECISION render={} next={} diff={} due={} force={} forceFrame={}",
-               renderPts,
-               nextFramePts,
-               renderPts - nextFramePts,
-               renderPts >= nextFramePts,
-               m_forceNext,
-               m_forceNextFrame);
-
-  if (renderPts >= nextFramePts || m_forceNext || m_forceNextFrame)
+  const SchedulerApplicationResult result = EvaluateAndApplySchedulerSnapshot(*snapshot);
+  if (result == SchedulerApplicationResult::STALE_TIMING ||
+      result == SchedulerApplicationResult::STALE_PRESENTATION_STATE ||
+      result == SchedulerApplicationResult::STALE_HANDLE)
   {
-    CLog::LogF(LOGDEBUG,
-               "FRAMEOWNER selecting next frame queued={} next={} render={} force={} forceFrame={}",
-               m_queued.size(),
-               nextFramePts,
-               renderPts,
-               m_forceNext,
-               m_forceNextFrame);
-    // see if any future queued frames are already due
-    auto selected = m_queued.begin();
-    auto iter = selected;
-    ++iter;
-    while (iter != m_queued.end())
-    {
-      // the slot for rendering in time is [pts .. (pts +  x * frametime)]
-      // renderer/drivers have internal queues, being slightly late here does not mean that
-      // we are really late. The likelihood that we recover decreases the greater m_lateframes
-      // get. Skipping a frame is easier than having decoder dropping one (lateframes > 10)
-      double x = (m_lateframes <= 6) ? 0.98 : 0;
-      const auto iterPresentation =
-          GetSlotPresentation(*iter, RenderSlotState::QUEUED);
-      if (!iterPresentation.has_value())
-      {
-        CLog::LogF(LOGERROR,
-                   "stale queued presentation reference removed: {}",
-                   iter->ToString());
-
-        m_queued.erase(iter);
-        m_presentstep = PRESENT_READY;
-        m_presentevent.notifyAll();
-        return;
-      }
-
-      const PresentationFrame iterFrame = *iterPresentation;
-      if (!IsPresentationHandleCurrent(iterFrame))
-      {
-        CLog::LogF(LOGERROR,
-                   "queued presentation frame is no longer current: {}",
-                   iterFrame.ToString());
-
-        RetirePresentationFrame(iterFrame);
-        m_queued.erase(iter);
-        m_presentstep = PRESENT_READY;
-        m_presentevent.notifyAll();
-        return;
-      }
-
-      if (renderPts < iterFrame.pts + x * frametime)
-        break;
-
-      selected = iter;
-      ++iter;
-    }
-
-      const RenderFrameHandle selectedHandle = *selected;
-      const auto selectedPresentation =
-          GetSlotPresentation(selectedHandle, RenderSlotState::QUEUED);
-      if (!selectedPresentation.has_value())
-      {
-        CLog::LogF(LOGERROR,
-                   "selected queued presentation reference became stale: {}",
-                   selectedHandle.ToString());
-
-        m_queued.erase(selected);
-        m_presentstep = m_queued.empty() ? PRESENT_IDLE : PRESENT_READY;
-        m_presentevent.notifyAll();
-        return;
-      }
-
-      const PresentationFrame selectedFrame = *selectedPresentation;
-
-      // skip late frames
-      while (m_queued.front() != selectedHandle)
-      {
-        const RenderFrameHandle skippedHandle = m_queued.front();
-        const auto skippedPresentation =
-            GetSlotPresentation(skippedHandle, RenderSlotState::QUEUED);
-        if (!skippedPresentation.has_value())
-        {
-          CLog::LogF(LOGERROR,
-                     "stale skipped presentation reference removed: {}",
-                     skippedHandle.ToString());
-          m_queued.pop_front();
-          continue;
-        }
-
-        const PresentationFrame skippedFrame = *skippedPresentation;
-        const PresentationFrame previousPast = GetPastPresentation();
-
-        if (!RetainSkippedQueuedFrame(previousPast,
-                                      skippedFrame,
-                                      RenderSlotTransitionReason::RETAIN_SKIPPED_LATE_FRAME))
-        {
-          CLog::LogF(
-              LOGERROR,
-              "SLOTREGISTRY skipped-frame retention refused previousPast={} skipped={}",
-              previousPast.ToString(),
-              skippedFrame.ToString());
-          m_presentevent.notifyAll();
-          return;
-        }
-
-        if (previousPast.handle.QueueIndexValid(m_QueueSize) &&
-            previousPast.handle.HasGeneration())
-        {
-          m_QueueSkip++;
-        }
-
-        m_past = skippedFrame.handle;
-        m_queued.pop_front();
-      }
-
-    int lateframes = static_cast<int>((renderPts - selectedFrame.pts) *
-                                      static_cast<double>(m_fps / DVD_TIME_BASE));
-    if (lateframes)
-      m_lateframes += lateframes;
-    else
-      m_lateframes = 0;
-
-    const PresentationFrame previousFrame = GetCurrentPresentation();
-
-     CLog::LogF(LOGDEBUG,
-                 "FRAMEOWNER SET_FLIP current={} queued={} retiring={} free={}",
-                 m_current.ToString(),
-                 m_queued.size(),
-                 CountSlots(RenderSlotState::RETIRING),
-                 CountSlots(RenderSlotState::FREE));
-
-     if (!ReplaceCurrentWithQueued(previousFrame,
-                                   selectedFrame,
-                                   RenderSlotTransitionReason::SELECT_DUE_FRAME))
-     {
-       CLog::LogF(LOGERROR,
-                  "SLOTREGISTRY presentation replacement refused current={} queued={}",
-                  previousFrame.ToString(),
-                  selectedFrame.ToString());
-       m_presentevent.notifyAll();
-       return;
-     }
-
-     m_presentstep = PRESENT_FLIP;
-     ++m_presentFlipCount;
-     m_forceNextFrame = false;
-
-     CLog::LogF(LOGDEBUG,
-                "FRAMEOWNER retire-authorized slot={} generation={} epoch={} sequence={} timeline={} pts={:.3f}",
-                previousFrame.handle.index,
-                previousFrame.handle.generation,
-                previousFrame.identity.epoch,
-                previousFrame.identity.sequence,
-                previousFrame.identity.timelineGeneration,
-                previousFrame.pts);
-
-     m_current = selectedFrame.handle;
-     m_queued.pop_front();
-
-     LogFrameTransition("QUEUED", "CURRENT", selectedFrame);
-     ValidateSlotRegistry();
-     ValidateCompatibilityViews();
-
-     CLog::LogF(LOGDEBUG,
-                "VIDEOPRESENT selected frame={} pts={:.3f} mode=due",
-                selectedFrame.ToString(),
-                selectedFrame.pts);
-
-     m_presentpts = selectedFrame.pts - m_displayLatency;
-
-     m_presentevent.notifyAll();
-
-     m_playerPort->UpdateRenderBuffers(m_queued.size(), CountSlots(RenderSlotState::RETIRING), CountSlots(RenderSlotState::FREE));
-   }
-  else if (!combined && renderPts > (nextFramePts - frametime))
-  {
-    m_lateframes = 0;
-    const PresentationFrame previousFrame = GetCurrentPresentation();
-
-    const bool hasCurrent =
-        previousFrame.handle.QueueIndexValid(m_QueueSize) &&
-        previousFrame.handle.HasGeneration();
-
-    const bool transitionAccepted =
-        hasCurrent
-            ? RetainCurrentAndPresentQueued(
-                  previousFrame,
-                  nextFrame,
-                  RenderSlotTransitionReason::RETAIN_CURRENT_NEAR_DUE)
-            : ReplaceCurrentWithQueued(
-                  previousFrame,
-                  nextFrame,
-                  RenderSlotTransitionReason::SELECT_FIRST_NEAR_DUE);
-
-    if (!transitionAccepted)
-    {
-      CLog::LogF(LOGERROR,
-                 "SLOTREGISTRY retained presentation replacement refused current={} queued={}",
-                 previousFrame.ToString(),
-                 nextFrame.ToString());
-      m_presentevent.notifyAll();
-      return;
-    }
-
-    m_presentstep = PRESENT_FLIP;
-    ++m_presentFlipCount;
-    m_past = hasCurrent ? previousFrame.handle : RenderFrameHandle{};
-    m_current = nextFrame.handle;
-    m_queued.pop_front();
-
-    CLog::LogF(LOGDEBUG,
-               "VIDEOPRESENT selected frame={} pts={:.3f} mode=near-due",
-               nextFrame.ToString(),
-               nextFrame.pts);
-
-    LogFrameTransition("CURRENT", "PAST", previousFrame);
-    ValidateSlotRegistry();
-    ValidateCompatibilityViews();
-    m_presentpts = nextFrame.pts - m_displayLatency - frametime / 2;
-
-    m_presentevent.notifyAll();
+    CLog::LogF(LOGDEBUG, "presentation scheduler decision rejected as stale");
   }
-
-  CLog::LogF(LOGDEBUG,
-             "FRAMEOWNER PrepareNextRender EXIT step={} queued={} retiring={} free={} current={}",
-             m_presentstep,
-             m_queued.size(),
-             CountSlots(RenderSlotState::RETIRING),
-             CountSlots(RenderSlotState::FREE),
-             m_current.ToString());
-  CLog::LogF(LOGDEBUG,
-             "FRAMEOWNER PREPARE_EXIT step={} queued={} retiring={} free={} current={} past={}",
-             static_cast<int>(m_presentstep),
-             m_queued.size(),
-             CountSlots(RenderSlotState::RETIRING),
-             CountSlots(RenderSlotState::FREE),
-             m_current.ToString(),
-             m_past.ToString());
 }
-
 void CRenderManager::DiscardBuffer(RenderDiscardReason reason)
 {
   std::unique_lock lock2(m_presentlock);

@@ -14,6 +14,18 @@
 #include <stdint.h>
 
 class CVideoReferenceClock;
+class CTestDVDClockPlaybackGenerationAccess;
+
+struct DVDClockTimingSnapshot
+{
+  double mediaTime{0.0};
+  double absoluteTime{0.0};
+  double playbackSpeed{1.0};
+  double vsyncAdjustment{0.0};
+  uint64_t timelineGeneration{0};
+  uint64_t playbackStateGeneration{0};
+  bool paused{false};
+};
 
 class CDVDClock
 {
@@ -25,6 +37,7 @@ public:
   double GetClock(bool interpolated = true);
   double GetClock(double& absolute, bool interpolated = true);
   double GetClockWithVsyncAdjust(bool interpolated = true);
+  DVDClockTimingSnapshot GetTimingSnapshot(bool interpolated = true);
 
   double ErrorAdjust(double error, const char* log);
   void Discontinuity(double clock, double absolute);
@@ -61,6 +74,10 @@ public:
   void Advance(double time);
 
 protected:
+  friend class CTestDVDClockPlaybackGenerationAccess;
+
+  bool SetSpeedLocked(int speed);
+  void RecordReferenceClockSpeedChange(bool effectiveSpeedChanged);
   double SystemToAbsolute(int64_t system);
   int64_t AbsoluteToSystem(double absolute);
   double SystemToPlaying(int64_t system);
@@ -86,6 +103,7 @@ protected:
   double m_frameTime;
 
   uint64_t m_timelineGeneration{0};
+  uint64_t m_playbackStateGeneration{1};
 
   double m_maxspeedadjust;
 

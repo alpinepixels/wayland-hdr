@@ -203,18 +203,17 @@ int64_t CVideoReferenceClock::GetTime(bool interpolated /* = true*/)
   }
 }
 
-void CVideoReferenceClock::SetSpeed(double Speed)
+bool CVideoReferenceClock::SetSpeed(double speed)
 {
   std::unique_lock SingleLock(m_CritSection);
   //VideoPlayer can change the speed to fit the rereshrate
-  if (m_UseVblank)
+  if (m_UseVblank && speed != m_ClockSpeed)
   {
-    if (Speed != m_ClockSpeed)
-    {
-      m_ClockSpeed = Speed;
-      CLog::Log(LOGDEBUG, "CVideoReferenceClock: Clock speed {:0.2f} %", m_ClockSpeed * 100.0);
-    }
+    m_ClockSpeed = speed;
+    CLog::Log(LOGDEBUG, "CVideoReferenceClock: Clock speed {:0.2f} %", m_ClockSpeed * 100.0);
+    return true;
   }
+  return false;
 }
 
 double CVideoReferenceClock::GetSpeed()

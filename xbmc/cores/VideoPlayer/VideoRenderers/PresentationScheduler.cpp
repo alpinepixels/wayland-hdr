@@ -52,6 +52,7 @@ bool IsQueueOrdered(const PresentationSchedulerSnapshot& snapshot)
 PresentationDecision EvaluatePresentation(const PresentationSchedulerSnapshot& snapshot)
 {
   PresentationDecision decision;
+  decision.clockCorrection = snapshot.intent.clockCorrection;
 
   if (snapshot.lifecycle == PresentationLifecycleState::SHUTDOWN)
   {
@@ -170,7 +171,8 @@ PresentationDecision EvaluatePresentation(const PresentationSchedulerSnapshot& s
                           ? PresentationDecisionReason::RECOVERY_BOUNDARY
                           : PresentationDecisionReason::FRAME_ADVANCE;
     decision.selected = first;
-    if (snapshot.intent.recovery)
+    if (snapshot.intent.recovery &&
+        decision.clockCorrection.type == ClockCorrectionType::NONE)
     {
       decision.clockCorrection.type = ClockCorrectionType::DISCONTINUITY;
       decision.clockCorrection.targetMediaTime = first.pts;
@@ -178,8 +180,21 @@ PresentationDecision EvaluatePresentation(const PresentationSchedulerSnapshot& s
     return decision;
   }
 
-  if (!IsDue(snapshot, first))
+  const bool firstDue = IsDue(snapshot, first) || snapshot.intent.forcePresent;
+  if (!firstDue)
   {
+    const double presentationTime = snapshot.timing.MediaTime() + snapshot.timing.DisplayLatency();
+    if (!snapshot.past.has_value() &&
+        snapshot.timing.Direction() == PresentationDirection::FORWARD &&
+        presentationTime > first.pts - snapshot.timing.FrameDuration())
+    {
+      decision.state = PresentationSchedulerState::READY;
+      decision.type = PresentationDecisionType::PRESENT;
+      decision.reason = PresentationDecisionReason::NEAR_DUE;
+      decision.selected = first;
+      return decision;
+    }
+
     decision.state = PresentationSchedulerState::WAITING_FOR_TIME;
     decision.type = PresentationDecisionType::WAIT;
     decision.reason = snapshot.timing.Direction() == PresentationDirection::REVERSE
@@ -190,8 +205,11 @@ PresentationDecision EvaluatePresentation(const PresentationSchedulerSnapshot& s
   }
 
   size_t selectedIndex = 0;
+  const double presentationTime = snapshot.timing.MediaTime() + snapshot.timing.DisplayLatency();
+  const double lateThreshold =
+      snapshot.timing.LateFrameHistory() <= 6 ? 0.98 * snapshot.timing.FrameDuration() : 0.0;
   while (selectedIndex + 1 < snapshot.queue.size() &&
-         IsDue(snapshot, snapshot.queue[selectedIndex + 1]))
+         presentationTime >= snapshot.queue[selectedIndex + 1].pts + lateThreshold)
   {
     ++selectedIndex;
   }
