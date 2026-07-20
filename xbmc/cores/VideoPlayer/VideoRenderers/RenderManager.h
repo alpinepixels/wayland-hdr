@@ -387,13 +387,16 @@ protected:
     double pts{DVD_NOPTS_VALUE};
     EFIELDSYNC presentField{FS_NONE};
     EPRESENTMETHOD presentMethod{PRESENT_METHOD_SINGLE};
+    PresentationRequestType request{PresentationRequestType::NORMAL};
 
     static PresentationFrame Create(const VideoPictureIdentity& identity,
                                     uint64_t sourcePacketSequence,
                                     const RenderFrameHandle& handle,
                                     double pts,
                                     EFIELDSYNC presentField,
-                                    EPRESENTMETHOD presentMethod)
+                                    EPRESENTMETHOD presentMethod,
+                                    PresentationRequestType request =
+                                        PresentationRequestType::NORMAL)
     {
       PresentationFrame frame;
       frame.identity = identity;
@@ -402,6 +405,7 @@ protected:
       frame.pts = pts;
       frame.presentField = presentField;
       frame.presentMethod = presentMethod;
+      frame.request = request;
       return frame;
     }
 
@@ -492,7 +496,6 @@ protected:
   uint64_t m_renderCount{0};
   XbmcThreads::EndTime<> m_presentTimer;
   bool m_forceNext = false;
-  bool m_forceNextFrame = false;
   RenderFrameHandle m_current{RenderFrameHandle::ReservedPresentation()};
   RenderFrameHandle m_past;
   PresentationFrame GetCurrentPresentation() const;
@@ -508,6 +511,8 @@ protected:
                           const PresentationFrame& frame) const;
   std::optional<int> FindFreeSlotIndex() const;
   PresentationResourceSnapshot GetResourceSnapshotLocked() const;
+  KODI::VIDEO::PresentationPlaybackMode GetPlaybackModeLocked(
+      const DVDClockTimingSnapshot& clock) const;
   static ProducerBlockReason ClassifyProducerBlock(
       bool admissionOpen,
       size_t reservationSlots,

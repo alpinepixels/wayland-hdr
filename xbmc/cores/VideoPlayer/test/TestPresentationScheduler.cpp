@@ -31,7 +31,9 @@ PresentationSchedulerSnapshot Snapshot(
     double mediaTime,
     std::vector<PresentationUnit> queue,
     PresentationDirection direction = PresentationDirection::FORWARD,
-    bool discontinuity = false)
+    bool discontinuity = false,
+    bool paused = false,
+    double speedMagnitude = 1.0)
 {
   PresentationTimingSample timing;
   timing.mediaTime = mediaTime;
@@ -39,10 +41,15 @@ PresentationSchedulerSnapshot Snapshot(
   timing.timelineGeneration = 9;
   timing.playbackStateGeneration = 1;
   timing.direction = direction;
-  timing.playbackSpeed = direction == PresentationDirection::REVERSE ? -1.0 : 1.0;
+  timing.playbackSpeed = direction == PresentationDirection::REVERSE ? -speedMagnitude
+                                                                      : speedMagnitude;
   timing.discontinuity = discontinuity;
+  timing.paused = paused;
   auto construction = CreatePresentationTimingSnapshot(timing);
   PresentationSchedulerSnapshot snapshot(*construction.snapshot);
+  snapshot.playback.mode = direction == PresentationDirection::REVERSE
+                               ? PresentationPlaybackMode::REVERSE
+                               : PresentationPlaybackMode::NORMAL_FORWARD;
   snapshot.queue = std::move(queue);
   return snapshot;
 }
@@ -98,9 +105,10 @@ TEST(TestPresentationScheduler, EmptyQueueRequestsBuffer)
 
 TEST(TestPresentationScheduler, PauseHoldsCurrent)
 {
-  auto snapshot = Snapshot(100.0, {Frame(2, 100.0, 2)});
+  auto snapshot = Snapshot(100.0, {Frame(2, 100.0, 2)},
+                           PresentationDirection::FORWARD, false, true);
   snapshot.current = Frame(1, 60.0);
-  snapshot.intent.paused = true;
+  snapshot.playback.mode = PresentationPlaybackMode::PAUSED_HOLD;
   const auto decision = EvaluatePresentation(snapshot);
   EXPECT_EQ(decision.state, PresentationSchedulerState::PAUSED);
   EXPECT_EQ(decision.type, PresentationDecisionType::HOLD_CURRENT);
@@ -110,23 +118,102 @@ TEST(TestPresentationScheduler, PauseHoldsCurrent)
 
 TEST(TestPresentationScheduler, PauseRejectsStaleCurrentGeneration)
 {
-  auto snapshot = Snapshot(100.0, {Frame(2, 100.0, 2)});
+  auto snapshot = Snapshot(100.0, {Frame(2, 100.0, 2)},
+                           PresentationDirection::FORWARD, false, true);
   snapshot.current = Frame(1, 60.0);
   snapshot.current->observedGenerationCurrent = false;
-  snapshot.intent.paused = true;
+  snapshot.playback.mode = PresentationPlaybackMode::PAUSED_HOLD;
   const auto decision = EvaluatePresentation(snapshot);
   EXPECT_EQ(decision.type, PresentationDecisionType::REJECT_STALE);
   EXPECT_EQ(decision.reason, PresentationDecisionReason::SUPERSEDED);
 }
 
+TEST(TestPresentationScheduler, PausedInterlacedPolicyKeepsCurrentAndPastUnchanged)
+{
+  auto snapshot = Snapshot(100.0, {Frame(3, 140.0, 3)},
+                           PresentationDirection::FORWARD, false, true);
+  snapshot.current = Frame(2, 100.0, 2);
+  snapshot.current->field = PresentationField::TOP;
+  snapshot.current->method = PresentationMethod::BOB;
+  snapshot.past = Frame(1, 60.0, 1);
+  snapshot.past->field = PresentationField::BOTTOM;
+  snapshot.past->method = PresentationMethod::BOB;
+  snapshot.playback.mode = PresentationPlaybackMode::PAUSED_HOLD;
+
+  const auto decision = EvaluatePresentation(snapshot);
+  EXPECT_EQ(decision.type, PresentationDecisionType::HOLD_CURRENT);
+  ASSERT_TRUE(decision.selected.has_value());
+  EXPECT_EQ(decision.selected->handle, snapshot.current->handle);
+  EXPECT_EQ(decision.selected->field, PresentationField::TOP);
+  EXPECT_TRUE(decision.skipped.empty());
+  EXPECT_EQ(snapshot.past->field, PresentationField::BOTTOM);
+}
+
 TEST(TestPresentationScheduler, FrameAdvanceIsEligibleButIntentIsNotConsumed)
 {
-  auto snapshot = Snapshot(0.0, {Frame(2, 1000.0)});
-  snapshot.intent.paused = true;
-  snapshot.intent.frameAdvance = true;
+  auto snapshot = Snapshot(0.0, {Frame(2, 1000.0)},
+                           PresentationDirection::FORWARD, false, true);
+  snapshot.playback.mode = PresentationPlaybackMode::FRAME_ADVANCE;
+  snapshot.queue.front().oneShotIntent = PresentationOneShotIntent::FRAME_ADVANCE;
   const auto decision = EvaluatePresentation(snapshot);
   EXPECT_EQ(decision.type, PresentationDecisionType::PRESENT);
   EXPECT_EQ(decision.reason, PresentationDecisionReason::FRAME_ADVANCE);
+}
+
+TEST(TestPresentationScheduler, ForcedPresentationIsDeterministicPolicyOnly)
+{
+  auto snapshot = Snapshot(0.0, {Frame(2, 1000.0)});
+  snapshot.playback.mode = PresentationPlaybackMode::FORCED_PRESENTATION;
+  const auto first = EvaluatePresentation(snapshot);
+  const auto second = EvaluatePresentation(snapshot);
+  EXPECT_EQ(first.type, PresentationDecisionType::PRESENT);
+  EXPECT_EQ(first.selected->handle, second.selected->handle);
+}
+
+TEST(TestPresentationScheduler, TrickPlayModesPreserveDirectionPolicy)
+{
+  auto forward = Snapshot(100.0, {Frame(1, 100.0)}, PresentationDirection::FORWARD,
+                          false, false, 2.0);
+  forward.playback.mode = PresentationPlaybackMode::TRICK_PLAY_FORWARD;
+  EXPECT_EQ(EvaluatePresentation(forward).reason, PresentationDecisionReason::DUE);
+
+  auto reverse = Snapshot(100.0, {Frame(1, 120.0)}, PresentationDirection::REVERSE,
+                          false, false, 2.0);
+  reverse.playback.mode = PresentationPlaybackMode::TRICK_PLAY_REVERSE;
+  const auto decision = EvaluatePresentation(reverse);
+  EXPECT_EQ(decision.type, PresentationDecisionType::PRESENT);
+  EXPECT_EQ(decision.reason, PresentationDecisionReason::REVERSE_PLAYBACK);
+}
+
+TEST(TestPresentationScheduler, RejectsContradictoryPlaybackModeFacts)
+{
+  auto reverseAsForward =
+      Snapshot(100.0, {Frame(1, 120.0)}, PresentationDirection::REVERSE);
+  reverseAsForward.playback.mode = PresentationPlaybackMode::NORMAL_FORWARD;
+  EXPECT_EQ(EvaluatePresentation(reverseAsForward).reason,
+            PresentationDecisionReason::INVALID_PLAYBACK_INTENT);
+
+  auto unpausedHold = Snapshot(100.0, {Frame(1, 100.0)});
+  unpausedHold.playback.mode = PresentationPlaybackMode::PAUSED_HOLD;
+  EXPECT_EQ(EvaluatePresentation(unpausedHold).type,
+            PresentationDecisionType::INVALID_INPUT);
+
+  auto normalSpeedTrick = Snapshot(100.0, {Frame(1, 100.0)});
+  normalSpeedTrick.playback.mode = PresentationPlaybackMode::TRICK_PLAY_FORWARD;
+  EXPECT_EQ(EvaluatePresentation(normalSpeedTrick).reason,
+            PresentationDecisionReason::INVALID_PLAYBACK_INTENT);
+}
+
+TEST(TestPresentationScheduler, RefusesToSkipOrTransferLaterOneShotIntent)
+{
+  auto snapshot = Snapshot(
+      180.0, {Frame(1, 100.0), Frame(2, 140.0, 2), Frame(3, 220.0, 3)});
+  snapshot.queue[1].oneShotIntent = PresentationOneShotIntent::FRAME_ADVANCE;
+  const auto decision = EvaluatePresentation(snapshot);
+  EXPECT_EQ(decision.type, PresentationDecisionType::INVALID_INPUT);
+  EXPECT_EQ(decision.reason, PresentationDecisionReason::INVALID_PLAYBACK_INTENT);
+  EXPECT_FALSE(decision.selected.has_value());
+  EXPECT_TRUE(decision.skipped.empty());
 }
 
 TEST(TestPresentationScheduler, RejectsStaleTimelineAndGeneration)
@@ -241,13 +328,15 @@ TEST(TestPresentationScheduler, DistinguishesStarvationAndResourceBlocking)
 TEST(TestPresentationScheduler, RecoveryBoundaryRejectsThenRequestsClockCorrectionAsData)
 {
   auto rejected = Snapshot(100.0, {Frame(1, 80.0)});
-  rejected.intent.recovery = true;
-  rejected.intent.recoveryBoundaryPts = 90.0;
+  rejected.playback.mode = PresentationPlaybackMode::RECOVERY;
+  rejected.queue.front().oneShotIntent = PresentationOneShotIntent::RECOVERY;
+  rejected.playback.recoveryBoundaryPts = 90.0;
   EXPECT_EQ(EvaluatePresentation(rejected).type, PresentationDecisionType::REJECT_STALE);
 
   auto accepted = Snapshot(100.0, {Frame(2, 100.0)});
-  accepted.intent.recovery = true;
-  accepted.intent.recoveryBoundaryPts = 90.0;
+  accepted.playback.mode = PresentationPlaybackMode::RECOVERY;
+  accepted.queue.front().oneShotIntent = PresentationOneShotIntent::RECOVERY;
+  accepted.playback.recoveryBoundaryPts = 90.0;
   const auto decision = EvaluatePresentation(accepted);
   EXPECT_EQ(decision.type, PresentationDecisionType::PRESENT);
   EXPECT_EQ(decision.clockCorrection.type, ClockCorrectionType::DISCONTINUITY);

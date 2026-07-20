@@ -47,12 +47,58 @@ bool IsQueueOrdered(const PresentationSchedulerSnapshot& snapshot)
   }
   return true;
 }
+
+bool IsPlaybackModeConsistent(const PresentationSchedulerSnapshot& snapshot)
+{
+  const PresentationPlaybackMode mode = snapshot.playback.mode;
+  const PresentationDirection direction = snapshot.timing.Direction();
+  const double speed = snapshot.timing.PlaybackSpeed();
+  const bool paused = snapshot.timing.IsPaused();
+
+  switch (mode)
+  {
+    case PresentationPlaybackMode::NORMAL_FORWARD:
+      return !paused && direction == PresentationDirection::FORWARD && speed == 1.0;
+    case PresentationPlaybackMode::TRICK_PLAY_FORWARD:
+      return !paused && direction == PresentationDirection::FORWARD && speed != 1.0;
+    case PresentationPlaybackMode::REVERSE:
+      return !paused && direction == PresentationDirection::REVERSE && speed == -1.0;
+    case PresentationPlaybackMode::TRICK_PLAY_REVERSE:
+      return !paused && direction == PresentationDirection::REVERSE && speed != -1.0;
+    case PresentationPlaybackMode::PAUSED_HOLD:
+    case PresentationPlaybackMode::FRAME_ADVANCE:
+      return paused;
+    case PresentationPlaybackMode::RECOVERY:
+    case PresentationPlaybackMode::FORCED_PRESENTATION:
+      return true;
+  }
+  return false;
+}
+
+bool HasConsistentOneShotIntent(const PresentationSchedulerSnapshot& snapshot)
+{
+  if (snapshot.queue.empty())
+    return true;
+
+  for (size_t index = 1; index < snapshot.queue.size(); ++index)
+  {
+    if (snapshot.queue[index].oneShotIntent != PresentationOneShotIntent::NONE)
+      return false;
+  }
+
+  const PresentationOneShotIntent first = snapshot.queue.front().oneShotIntent;
+  if (snapshot.playback.mode == PresentationPlaybackMode::FRAME_ADVANCE)
+    return first == PresentationOneShotIntent::FRAME_ADVANCE;
+  if (snapshot.playback.mode == PresentationPlaybackMode::RECOVERY)
+    return first == PresentationOneShotIntent::RECOVERY;
+  return first == PresentationOneShotIntent::NONE;
+}
 } // namespace
 
 PresentationDecision EvaluatePresentation(const PresentationSchedulerSnapshot& snapshot)
 {
   PresentationDecision decision;
-  decision.clockCorrection = snapshot.intent.clockCorrection;
+  decision.clockCorrection = snapshot.playback.clockCorrection;
 
   if (snapshot.lifecycle == PresentationLifecycleState::SHUTDOWN)
   {
@@ -78,7 +124,10 @@ PresentationDecision EvaluatePresentation(const PresentationSchedulerSnapshot& s
     return decision;
   }
 
-  if (snapshot.timing.HasDiscontinuity() && !snapshot.intent.recovery)
+  const PresentationPlaybackMode mode = snapshot.playback.mode;
+  const bool recovery = mode == PresentationPlaybackMode::RECOVERY;
+
+  if (snapshot.timing.HasDiscontinuity() && !recovery)
   {
     decision.state = PresentationSchedulerState::RECOVERING;
     decision.type = PresentationDecisionType::WAIT;
@@ -133,6 +182,14 @@ PresentationDecision EvaluatePresentation(const PresentationSchedulerSnapshot& s
     return decision;
   }
 
+  if (!IsPlaybackModeConsistent(snapshot) || !HasConsistentOneShotIntent(snapshot))
+  {
+    decision.state = PresentationSchedulerState::WAITING_FOR_TIME;
+    decision.type = PresentationDecisionType::INVALID_INPUT;
+    decision.reason = PresentationDecisionReason::INVALID_PLAYBACK_INTENT;
+    return decision;
+  }
+
   for (const PresentationUnit& unit : snapshot.queue)
   {
     if (!unit.IsActionable() || !unit.observedGenerationCurrent)
@@ -143,14 +200,14 @@ PresentationDecision EvaluatePresentation(const PresentationSchedulerSnapshot& s
 
   const PresentationUnit& first = snapshot.queue.front();
 
-  if (snapshot.intent.recovery && snapshot.intent.recoveryBoundaryPts.has_value() &&
-      first.pts < *snapshot.intent.recoveryBoundaryPts)
+  if (recovery && snapshot.playback.recoveryBoundaryPts.has_value() &&
+      first.pts < *snapshot.playback.recoveryBoundaryPts)
   {
     return Reject(first, PresentationDecisionReason::RECOVERY_BOUNDARY,
                   PresentationSchedulerState::RECOVERING);
   }
 
-  if (snapshot.intent.paused && !snapshot.intent.frameAdvance && !snapshot.intent.recovery)
+  if (mode == PresentationPlaybackMode::PAUSED_HOLD)
   {
     if (snapshot.current.has_value())
     {
@@ -168,17 +225,15 @@ PresentationDecision EvaluatePresentation(const PresentationSchedulerSnapshot& s
     return decision;
   }
 
-  if (snapshot.intent.frameAdvance || snapshot.intent.recovery)
+  if (mode == PresentationPlaybackMode::FRAME_ADVANCE || recovery)
   {
-    decision.state = snapshot.intent.recovery ? PresentationSchedulerState::RECOVERING
-                                              : PresentationSchedulerState::READY;
+    decision.state = recovery ? PresentationSchedulerState::RECOVERING
+                              : PresentationSchedulerState::READY;
     decision.type = PresentationDecisionType::PRESENT;
-    decision.reason = snapshot.intent.recovery
-                          ? PresentationDecisionReason::RECOVERY_BOUNDARY
-                          : PresentationDecisionReason::FRAME_ADVANCE;
+    decision.reason = recovery ? PresentationDecisionReason::RECOVERY_BOUNDARY
+                               : PresentationDecisionReason::FRAME_ADVANCE;
     decision.selected = first;
-    if (snapshot.intent.recovery &&
-        decision.clockCorrection.type == ClockCorrectionType::NONE)
+    if (recovery && decision.clockCorrection.type == ClockCorrectionType::NONE)
     {
       decision.clockCorrection.type = ClockCorrectionType::DISCONTINUITY;
       decision.clockCorrection.targetMediaTime = first.pts;
@@ -186,7 +241,10 @@ PresentationDecision EvaluatePresentation(const PresentationSchedulerSnapshot& s
     return decision;
   }
 
-  const bool firstDue = IsDue(snapshot, first) || snapshot.intent.forcePresent;
+  const bool forcePresent = mode == PresentationPlaybackMode::FORCED_PRESENTATION ||
+                            mode == PresentationPlaybackMode::REVERSE ||
+                            mode == PresentationPlaybackMode::TRICK_PLAY_REVERSE;
+  const bool firstDue = IsDue(snapshot, first) || forcePresent;
   if (!firstDue)
   {
     const double presentationTime = snapshot.timing.MediaTime() + snapshot.timing.DisplayLatency();

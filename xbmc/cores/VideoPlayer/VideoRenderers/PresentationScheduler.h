@@ -63,6 +63,7 @@ enum class PresentationDecisionReason
   DISCONTINUITY,
   DRAINING,
   INVALID_QUEUE_ORDER,
+  INVALID_PLAYBACK_INTENT,
   NEAR_DUE,
   BACKEND_CAPACITY,
 };
@@ -100,6 +101,13 @@ struct PresentationMetadataCapabilities
   bool hasDynamicMetadataPayload{false};
 };
 
+enum class PresentationOneShotIntent
+{
+  NONE,
+  FRAME_ADVANCE,
+  RECOVERY,
+};
+
 struct PresentationUnit
 {
   VideoPictureIdentity identity;
@@ -109,6 +117,7 @@ struct PresentationUnit
   PresentationField field{PresentationField::NONE};
   PresentationMethod method{PresentationMethod::SINGLE};
   PresentationMetadataCapabilities metadata;
+  PresentationOneShotIntent oneShotIntent{PresentationOneShotIntent::NONE};
   // Observed when the immutable scheduler snapshot is built. Decision
   // application must revalidate the authoritative handle generation.
   bool observedGenerationCurrent{true};
@@ -119,12 +128,21 @@ struct PresentationUnit
   }
 };
 
-struct PresentationIntent
+enum class PresentationPlaybackMode
 {
-  bool paused{false};
-  bool frameAdvance{false};
-  bool recovery{false};
-  bool forcePresent{false};
+  NORMAL_FORWARD,
+  PAUSED_HOLD,
+  FRAME_ADVANCE,
+  REVERSE,
+  RECOVERY,
+  FORCED_PRESENTATION,
+  TRICK_PLAY_FORWARD,
+  TRICK_PLAY_REVERSE,
+};
+
+struct PresentationPlaybackIntent
+{
+  PresentationPlaybackMode mode{PresentationPlaybackMode::NORMAL_FORWARD};
   std::optional<double> recoveryBoundaryPts;
   ClockCorrectionRequest clockCorrection;
 };
@@ -168,7 +186,7 @@ struct PresentationSchedulerSnapshot
 
   PresentationTimingSnapshot timing;
   PresentationLifecycleState lifecycle{PresentationLifecycleState::RUNNING};
-  PresentationIntent intent;
+  PresentationPlaybackIntent playback;
   PresentationResourceFacts resources;
   std::vector<PresentationUnit> queue;
   std::optional<PresentationUnit> current;

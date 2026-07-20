@@ -1689,7 +1689,8 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
       handle,
       picture.pts,
       displayField,
-      presentmethod);
+      presentmethod,
+      request);
 
   if (TransitionSlot(queuedFrame,
                       RenderSlotState::SUBMITTING,
@@ -1731,7 +1732,6 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
 
   if (request == PresentationRequestType::RECOVERY)
   {
-    m_forceNextFrame = true;
     XbmcThreads::EndTime<> endtime(200ms);
     while (m_presentstep == PRESENT_READY)
     {
@@ -1960,6 +1960,38 @@ CRenderManager::BufferWaitOutcome CRenderManager::WaitForBuffer(
   return {BufferWaitResult::AVAILABLE, *reservation, GetResourceSnapshotLocked()};
 }
 
+KODI::VIDEO::PresentationPlaybackMode CRenderManager::GetPlaybackModeLocked(
+    const DVDClockTimingSnapshot& clock) const
+{
+  using KODI::VIDEO::PresentationPlaybackMode;
+
+  PresentationRequestType request = PresentationRequestType::NORMAL;
+  if (!m_queued.empty())
+  {
+    const auto first = GetSlotPresentation(m_queued.front(), RenderSlotState::QUEUED);
+    if (first.has_value())
+      request = first->request;
+  }
+
+  if (request == PresentationRequestType::RECOVERY)
+    return PresentationPlaybackMode::RECOVERY;
+  if (request == PresentationRequestType::FRAME_ADVANCE)
+    return PresentationPlaybackMode::FRAME_ADVANCE;
+  if (m_forceNext)
+    return PresentationPlaybackMode::FORCED_PRESENTATION;
+  if (clock.paused)
+    return PresentationPlaybackMode::PAUSED_HOLD;
+
+  const bool trickPlay = std::abs(clock.playbackSpeed) != 1.0;
+  if (clock.playbackSpeed < 0.0)
+  {
+    return trickPlay ? PresentationPlaybackMode::TRICK_PLAY_REVERSE
+                     : PresentationPlaybackMode::REVERSE;
+  }
+  return trickPlay ? PresentationPlaybackMode::TRICK_PLAY_FORWARD
+                   : PresentationPlaybackMode::NORMAL_FORWARD;
+}
+
 std::optional<KODI::VIDEO::PresentationSchedulerSnapshot>
 CRenderManager::BuildPresentationSchedulerSnapshot(
     const DVDClockTimingSnapshot& clock,
@@ -1989,7 +2021,8 @@ CRenderManager::BuildPresentationSchedulerSnapshot(
   timing.frameDuration = frameDuration;
   timing.lateFrameCount = m_lateframes;
   timing.lateFrameHistory = m_lateframes;
-  timing.recovering = m_forceNextFrame;
+  const PresentationPlaybackMode playbackMode = GetPlaybackModeLocked(clock);
+  timing.recovering = playbackMode == PresentationPlaybackMode::RECOVERY;
 
   auto construction = CreatePresentationTimingSnapshot(timing);
   if (!construction.snapshot.has_value())
@@ -1999,10 +2032,8 @@ CRenderManager::BuildPresentationSchedulerSnapshot(
   snapshot.lifecycle = m_acceptingPresentations
                            ? PresentationLifecycleState::RUNNING
                            : PresentationLifecycleState::SHUTDOWN;
-  snapshot.intent.forcePresent = m_forceNext || m_forceNextFrame ||
-                                 timing.direction == PresentationDirection::REVERSE;
-  snapshot.intent.recovery = m_forceNextFrame;
-  snapshot.intent.clockCorrection = correction;
+  snapshot.playback.mode = playbackMode;
+  snapshot.playback.clockCorrection = correction;
   const PresentationResourceSnapshot resources = GetResourceSnapshotLocked();
   snapshot.resources.logicalFreeSlots = resources.logicalFreeSlots;
   snapshot.resources.reservationSlots = resources.reservationSlots;
@@ -2073,6 +2104,18 @@ CRenderManager::BuildPresentationSchedulerSnapshot(
     unit.duration = frameDuration;
     unit.field = adaptField(frame.presentField);
     unit.method = adaptMethod(frame.presentMethod);
+    switch (frame.request)
+    {
+      case PresentationRequestType::FRAME_ADVANCE:
+        unit.oneShotIntent = PresentationOneShotIntent::FRAME_ADVANCE;
+        break;
+      case PresentationRequestType::RECOVERY:
+        unit.oneShotIntent = PresentationOneShotIntent::RECOVERY;
+        break;
+      case PresentationRequestType::NORMAL:
+        unit.oneShotIntent = PresentationOneShotIntent::NONE;
+        break;
+    }
     const bool slotCurrent =
         frame.handle.QueueIndexValid(m_QueueSize) && frame.handle.HasGeneration() &&
         m_backendHandles[frame.handle.index] == frame.handle &&
@@ -2130,13 +2173,17 @@ CRenderManager::SchedulerApplicationResult CRenderManager::ApplySchedulerDecisio
   currentTiming.frameDuration = snapshot.timing.FrameDuration();
   currentTiming.lateFrameCount = m_lateframes;
   currentTiming.lateFrameHistory = m_lateframes;
-  currentTiming.recovering = m_forceNextFrame;
+  const PresentationPlaybackMode currentPlaybackMode = GetPlaybackModeLocked(clock);
+  currentTiming.recovering = currentPlaybackMode == PresentationPlaybackMode::RECOVERY;
 
   if (ValidatePresentationTimingSnapshot(snapshot.timing, currentTiming) !=
       PresentationTimingValidity::CURRENT)
   {
     return SchedulerApplicationResult::STALE_TIMING;
   }
+
+  if (snapshot.playback.mode != currentPlaybackMode)
+    return SchedulerApplicationResult::STALE_PRESENTATION_STATE;
 
   if (snapshot.queue.size() != m_queued.size())
     return SchedulerApplicationResult::STALE_PRESENTATION_STATE;
@@ -2152,6 +2199,20 @@ CRenderManager::SchedulerApplicationResult CRenderManager::ApplySchedulerDecisio
   {
     return std::find(handles.begin(), handles.end(), candidate) != handles.end();
   };
+  const auto requestMatches = [](PresentationRequestType request,
+                                 PresentationOneShotIntent intent)
+  {
+    switch (request)
+    {
+      case PresentationRequestType::FRAME_ADVANCE:
+        return intent == PresentationOneShotIntent::FRAME_ADVANCE;
+      case PresentationRequestType::RECOVERY:
+        return intent == PresentationOneShotIntent::RECOVERY;
+      case PresentationRequestType::NORMAL:
+        return intent == PresentationOneShotIntent::NONE;
+    }
+    return false;
+  };
   const auto frameIsCurrent = [&](const PresentationUnit& unit, RenderSlotState state)
   {
     if (!unit.identity.IsValid() || !unit.handle.QueueIndexValid(m_QueueSize) ||
@@ -2162,6 +2223,7 @@ CRenderManager::SchedulerApplicationResult CRenderManager::ApplySchedulerDecisio
 
     const auto frame = GetSlotPresentation(unit.handle, state);
     return frame.has_value() && sameIdentity(frame->identity, unit.identity) &&
+           requestMatches(frame->request, unit.oneShotIntent) &&
            m_backendHandles[unit.handle.index] == unit.handle &&
            (!m_pRenderer ||
             m_pRenderer->IsPictureIdentityCurrent(frame->handle, frame->identity));
@@ -2398,12 +2460,16 @@ CRenderManager::SchedulerApplicationResult CRenderManager::ApplySchedulerDecisio
   }
 
   m_current = selected->handle;
-  m_queued.pop_front();
   m_presentstep = PRESENT_FLIP;
   ++m_presentFlipCount;
-  m_forceNextFrame = false;
-
+  // Clock correction is an owner action and currently has no failure result.
+  // Keep the selected frame's one-shot request queued until that action has
+  // completed, then consume it by removing exactly this generation.
   applyClockCorrection();
+  m_queued.pop_front();
+  if (snapshot.playback.mode == PresentationPlaybackMode::FORCED_PRESENTATION)
+    m_forceNext = false;
+
   LogFrameTransition("QUEUED", "CURRENT", *selected);
   ValidateSlotRegistry();
   ValidateCompatibilityViews();
@@ -3697,7 +3763,7 @@ std::string CRenderManager::GetRenderBufferState() const
 
   return StringUtils::Format(
       "free={} queued={} retiring={} present={} past={} step={} gui={} show={} force={} "
-      "forceFrame={} renderPts={:.3f} nextPts={:.3f} diff={:.3f} "
+      "renderPts={:.3f} nextPts={:.3f} diff={:.3f} "
       "dvdClock={:.3f} absoluteClock={:.3f} clockSpeed={:.6f} clockPaused={} "
       "vsyncAdjust={:.3f} clockSync={} "
       "frameMove={} prepare={} flip={} render={}",
@@ -3710,7 +3776,6 @@ std::string CRenderManager::GetRenderBufferState() const
       m_bRenderGUI,
       static_cast<bool>(m_showVideo),
       m_forceNext,
-      m_forceNextFrame,
       m_lastRenderPts,
       m_lastNextFramePts,
       m_lastRenderPts - m_lastNextFramePts,

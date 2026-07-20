@@ -54,7 +54,9 @@ public:
       uint64_t generation,
       double pts = 0.0,
       EFIELDSYNC field = FS_NONE,
-      int method = CRenderManager::PRESENT_METHOD_SINGLE)
+      int method = CRenderManager::PRESENT_METHOD_SINGLE,
+      CRenderManager::PresentationRequestType request =
+          CRenderManager::PresentationRequestType::NORMAL)
   {
     VideoPictureIdentity identity{1, generation, 1};
     return CRenderManager::PresentationFrame::Create(
@@ -63,7 +65,8 @@ public:
         {index, generation},
         pts,
         field,
-        static_cast<CRenderManager::EPRESENTMETHOD>(method));
+        static_cast<CRenderManager::EPRESENTMETHOD>(method),
+        request);
   }
 
   static void ConfigurePool(CRenderManager& manager, int size)
@@ -325,14 +328,38 @@ public:
         CRenderManager::SchedulerApplicationResult::TRANSITION_REJECTED);
   }
 
-  static void SetForceNextFrame(CRenderManager& manager, bool force)
+  static void SetRecoveryIntent(CRenderManager& manager, bool recovery)
   {
-    manager.m_forceNextFrame = force;
+    if (manager.m_queued.empty())
+      return;
+    auto& slot = manager.m_slots[manager.m_queued.front().index];
+    if (slot.presentation.has_value())
+    {
+      slot.presentation->request = recovery ? CRenderManager::PresentationRequestType::RECOVERY
+                                            : CRenderManager::PresentationRequestType::NORMAL;
+    }
   }
 
-  static bool ForceNextFrame(const CRenderManager& manager)
+  static void SetForceNext(CRenderManager& manager, bool force)
   {
-    return manager.m_forceNextFrame;
+    manager.m_forceNext = force;
+  }
+
+  static bool ForceNext(const CRenderManager& manager) { return manager.m_forceNext; }
+
+  static bool HasRecoveryIntent(const CRenderManager& manager)
+  {
+    if (manager.m_queued.empty())
+      return false;
+    const auto& slot = manager.m_slots[manager.m_queued.front().index];
+    return slot.presentation.has_value() &&
+           slot.presentation->request == CRenderManager::PresentationRequestType::RECOVERY;
+  }
+
+  static CRenderManager::PresentationRequestType Request(
+      const CRenderManager& manager, const RenderFrameHandle& handle)
+  {
+    return manager.m_slots[handle.index].presentation->request;
   }
 
   static size_t QueuedCount(const CRenderManager& manager) { return manager.m_queued.size(); }
@@ -1118,15 +1145,17 @@ TEST(TestRenderManagerSchedulerBoundary, FailedApplicationPreservesForceIntent)
   CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
   CTestRenderManagerFlushAccess::SetQueued(
       manager, CTestRenderManagerFlushAccess::MakeFrame(1, 121));
-  CTestRenderManagerFlushAccess::SetForceNextFrame(manager, true);
+  CTestRenderManagerFlushAccess::SetRecoveryIntent(manager, true);
   auto snapshot = CTestRenderManagerFlushAccess::SchedulerSnapshot(manager);
   ASSERT_TRUE(snapshot.has_value());
   auto decision = KODI::VIDEO::EvaluatePresentation(*snapshot);
+  const uint64_t timingGeneration = clock.GetTimingSnapshot().playbackStateGeneration;
   decision.selected->handle.generation++;
 
   EXPECT_EQ(CTestRenderManagerFlushAccess::ApplySchedulerDecision(manager, *snapshot, decision),
             CTestRenderManagerFlushAccess::StaleHandle());
-  EXPECT_TRUE(CTestRenderManagerFlushAccess::ForceNextFrame(manager));
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::HasRecoveryIntent(manager));
+  EXPECT_EQ(clock.GetTimingSnapshot().playbackStateGeneration, timingGeneration);
 }
 
 TEST(TestRenderManagerSchedulerBoundary, SuccessfulApplicationConsumesForceIntentOnce)
@@ -1137,14 +1166,113 @@ TEST(TestRenderManagerSchedulerBoundary, SuccessfulApplicationConsumesForceInten
   CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
   CTestRenderManagerFlushAccess::SetQueued(
       manager, CTestRenderManagerFlushAccess::MakeFrame(1, 131));
-  CTestRenderManagerFlushAccess::SetForceNextFrame(manager, true);
+  CTestRenderManagerFlushAccess::SetRecoveryIntent(manager, true);
   auto snapshot = CTestRenderManagerFlushAccess::SchedulerSnapshot(manager);
   ASSERT_TRUE(snapshot.has_value());
   const auto decision = KODI::VIDEO::EvaluatePresentation(*snapshot);
+  const auto duplicateDecision = KODI::VIDEO::EvaluatePresentation(*snapshot);
 
   EXPECT_EQ(CTestRenderManagerFlushAccess::ApplySchedulerDecision(manager, *snapshot, decision),
             CTestRenderManagerFlushAccess::Applied());
-  EXPECT_FALSE(CTestRenderManagerFlushAccess::ForceNextFrame(manager));
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::HasRecoveryIntent(manager));
+  EXPECT_EQ(CTestRenderManagerFlushAccess::ApplySchedulerDecision(
+                manager, *snapshot, duplicateDecision),
+            CTestRenderManagerFlushAccess::StaleTiming());
+}
+
+TEST(TestRenderManagerPlaybackPolicy, FrameAdvanceIntentLivesUntilSuccessfulApplication)
+{
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  clock.Pause(true);
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+  const auto frame = CTestRenderManagerFlushAccess::MakeFrame(
+      1, 135, 1000.0, FS_NONE, CTestRenderManagerFlushAccess::BobMethod(),
+      CRenderManager::PresentationRequestType::FRAME_ADVANCE);
+  CTestRenderManagerFlushAccess::SetQueued(manager, frame);
+  auto snapshot = CTestRenderManagerFlushAccess::SchedulerSnapshot(manager);
+  ASSERT_TRUE(snapshot.has_value());
+  EXPECT_EQ(snapshot->playback.mode,
+            KODI::VIDEO::PresentationPlaybackMode::FRAME_ADVANCE);
+  auto decision = KODI::VIDEO::EvaluatePresentation(*snapshot);
+  ASSERT_TRUE(decision.selected.has_value());
+  decision.selected->handle.generation++;
+  EXPECT_EQ(CTestRenderManagerFlushAccess::ApplySchedulerDecision(manager, *snapshot, decision),
+            CTestRenderManagerFlushAccess::StaleHandle());
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsQueued(manager, frame.handle));
+
+  decision = KODI::VIDEO::EvaluatePresentation(*snapshot);
+  EXPECT_EQ(CTestRenderManagerFlushAccess::ApplySchedulerDecision(manager, *snapshot, decision),
+            CTestRenderManagerFlushAccess::Applied());
+  EXPECT_EQ(CTestRenderManagerFlushAccess::ApplySchedulerDecision(manager, *snapshot, decision),
+            CTestRenderManagerFlushAccess::StalePresentationState());
+}
+
+TEST(TestRenderManagerPlaybackPolicy, ForcedPresentationIsConsumedAfterApplication)
+{
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 3);
+  CTestRenderManagerFlushAccess::SetQueued(
+      manager, CTestRenderManagerFlushAccess::MakeFrame(1, 136, 1000.0));
+  CTestRenderManagerFlushAccess::SetForceNext(manager, true);
+  auto snapshot = CTestRenderManagerFlushAccess::SchedulerSnapshot(manager);
+  ASSERT_TRUE(snapshot.has_value());
+  EXPECT_EQ(snapshot->playback.mode,
+            KODI::VIDEO::PresentationPlaybackMode::FORCED_PRESENTATION);
+  const auto decision = KODI::VIDEO::EvaluatePresentation(*snapshot);
+  EXPECT_EQ(decision.type, KODI::VIDEO::PresentationDecisionType::PRESENT);
+  EXPECT_EQ(CTestRenderManagerFlushAccess::ApplySchedulerDecision(manager, *snapshot, decision),
+            CTestRenderManagerFlushAccess::Applied());
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::ForceNext(manager));
+}
+
+TEST(TestRenderManagerPlaybackPolicy, SpeedChangeInvalidatesPriorIntentSnapshot)
+{
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 3);
+  CTestRenderManagerFlushAccess::SetQueued(
+      manager, CTestRenderManagerFlushAccess::MakeFrame(1, 137));
+  auto snapshot = CTestRenderManagerFlushAccess::SchedulerSnapshot(manager);
+  ASSERT_TRUE(snapshot.has_value());
+  clock.SetSpeed(DVD_PLAYSPEED_NORMAL * 2);
+  const auto decision = KODI::VIDEO::EvaluatePresentation(*snapshot);
+  EXPECT_EQ(CTestRenderManagerFlushAccess::ApplySchedulerDecision(manager, *snapshot, decision),
+            CTestRenderManagerFlushAccess::StaleTiming());
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsQueued(
+      manager, snapshot->queue.front().handle));
+}
+
+TEST(TestRenderManagerPlaybackPolicy, RetiredIntentCannotTransferAcrossSlotReuse)
+{
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  clock.Pause(true);
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 3);
+  const auto oldFrame = CTestRenderManagerFlushAccess::MakeFrame(
+      1, 138, 0.0, FS_NONE, CTestRenderManagerFlushAccess::BobMethod(),
+      CRenderManager::PresentationRequestType::FRAME_ADVANCE);
+  CTestRenderManagerFlushAccess::SetQueued(manager, oldFrame);
+
+  manager.ResetPresentation();
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsRetiring(manager, oldFrame.handle));
+  EXPECT_EQ(CTestRenderManagerFlushAccess::Request(manager, oldFrame.handle),
+            CRenderManager::PresentationRequestType::FRAME_ADVANCE);
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::CompleteRetirement(manager, oldFrame));
+
+  const auto newFrame = CTestRenderManagerFlushAccess::MakeFrame(1, 139);
+  CTestRenderManagerFlushAccess::SetQueued(manager, newFrame);
+  const auto snapshot = CTestRenderManagerFlushAccess::SchedulerSnapshot(manager);
+  ASSERT_TRUE(snapshot.has_value());
+  EXPECT_EQ(snapshot->playback.mode,
+            KODI::VIDEO::PresentationPlaybackMode::PAUSED_HOLD);
+  EXPECT_EQ(snapshot->queue.front().oneShotIntent,
+            KODI::VIDEO::PresentationOneShotIntent::NONE);
 }
 
 TEST(TestRenderManagerSchedulerBoundary, NearDueInterlacedProgressionRetainsCurrentAsPast)

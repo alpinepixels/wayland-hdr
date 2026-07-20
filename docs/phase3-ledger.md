@@ -176,13 +176,33 @@
 
 ## P3-05 Playback-mode policy
 
-- Status: PENDING
+- Status: COMPLETE
 - Dependencies: P3-04.
 - Goal: Centralize normal, pause, frame advance, seek, recovery, reverse, and
   discontinuity policy while retaining frame-advance intent until submission succeeds.
-- Evidence: Pending deterministic playback-mode sequences.
-- Validation: Pending scheduler, admission, and provenance suites in all three builds.
-- Risks: Menu playback and trick-play compatibility.
+- Evidence: Replaced scheduler-facing combinations of pause, frame-advance, recovery,
+  force, direction, and speed booleans with one immutable typed playback mode per
+  decision cycle: normal forward, paused hold, frame advance, reverse, recovery,
+  forced presentation, and forward/reverse trick play. Frame-advance and recovery
+  intent is retained only on the generation-qualified queued presentation; the former
+  duplicate global recovery flag was removed. Forced intent remains manager-owned.
+  Application revalidates the authoritative current mode and timing generation before
+  mutation. Contradictory mode/timing facts and non-front one-shot intent are rejected.
+  One-shot intent remains queued through recovery clock correction and is consumed only
+  by successful application; stale or failed application leaves it intact. Lifecycle
+  and resource facts remain separate, and existing timing/skip thresholds are unchanged.
+- Tests: Paused hold, frame-advance success and retry preservation, forced one-shot
+  presentation, recovery boundary, reverse and trick-play compatibility, speed-change
+  invalidation, contradictory mode facts, non-front intent rejection, slot reuse after
+  retirement/reset, draining/shutdown no-work decisions, duplicate evaluation with
+  one application, deterministic repeated evaluation, and unchanged paused/interlaced
+  current/past policy.
+- Validation: Release 66/66, ASan 66/66 with leak detection disabled, and TSan 66/66
+  passed across playback policy, scheduler/application, timing, frame-advance, and
+  resource suites. `kodi-test` compiled in all three trees, the complete Release
+  `kodi-wayland` build passed, and `git diff --check` passed.
+- Risks: P3-06 still owns late-frame thresholds, starvation, and skip policy. Menu and
+  unusual trick-play runtime compatibility remain for P3-08 stress evidence.
 
 ## P3-06 Late-frame and starvation policy
 
