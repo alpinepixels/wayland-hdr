@@ -10,6 +10,8 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
 #include <random>
@@ -36,7 +38,8 @@ PresentationSchedulerSnapshot Snapshot(
     bool discontinuity = false,
     bool paused = false,
     double speedMagnitude = 1.0,
-    int lateFrameHistory = 0)
+    int lateFrameHistory = 0,
+    bool recovering = false)
 {
   PresentationTimingSample timing;
   timing.mediaTime = mediaTime;
@@ -50,6 +53,7 @@ PresentationSchedulerSnapshot Snapshot(
   timing.paused = paused;
   timing.lateFrameCount = lateFrameHistory;
   timing.lateFrameHistory = lateFrameHistory;
+  timing.recovering = recovering;
   auto construction = CreatePresentationTimingSnapshot(timing);
   PresentationSchedulerSnapshot snapshot(*construction.snapshot);
   snapshot.playback.mode = direction == PresentationDirection::REVERSE
@@ -525,4 +529,136 @@ TEST(TestPresentationScheduler, FixedSeedModelAlwaysSelectsQualifiedQueuedUnit)
       EXPECT_EQ(first.selected->handle, second.selected->handle);
     }
   }
+}
+
+TEST(TestPresentationScheduler, FixedSeedAdversarialLifecycleAndResourceModelIsPure)
+{
+  constexpr uint32_t seed{0x50333038U};
+  std::mt19937 generator(seed);
+  std::uniform_int_distribution<int> countDistribution(0, 8);
+  std::uniform_int_distribution<int> deltaDistribution(1, 80);
+  std::array<bool, 8> modesSeen{};
+  std::array<bool, 4> lifecyclesSeen{};
+  std::array<bool, 5> resourcesSeen{};
+  std::array<bool, 8> decisionsSeen{};
+  std::array<bool, 3> staleClassesSeen{};
+
+  for (int iteration = 0; iteration < 1024; ++iteration)
+  {
+    const auto mode = static_cast<PresentationPlaybackMode>(iteration % modesSeen.size());
+    const auto lifecycle =
+        static_cast<PresentationLifecycleState>((iteration / modesSeen.size()) %
+                                                lifecyclesSeen.size());
+    const size_t resourceCase = (iteration / 32) % resourcesSeen.size();
+    const size_t staleCase = (iteration / 160) % staleClassesSeen.size();
+    const bool reverse = mode == PresentationPlaybackMode::REVERSE ||
+                         mode == PresentationPlaybackMode::TRICK_PLAY_REVERSE;
+    const bool paused = mode == PresentationPlaybackMode::PAUSED_HOLD ||
+                        mode == PresentationPlaybackMode::FRAME_ADVANCE;
+    const bool recovering = mode == PresentationPlaybackMode::RECOVERY;
+    const int count = (mode == PresentationPlaybackMode::FRAME_ADVANCE || recovering)
+                          ? std::max(1, countDistribution(generator))
+                          : countDistribution(generator);
+    std::vector<PresentationUnit> queue;
+    double pts = 1000.0;
+    for (int index = 0; index < count; ++index)
+    {
+      queue.push_back(Frame(index + 1, pts, index + 1));
+      pts += reverse ? -deltaDistribution(generator) : deltaDistribution(generator);
+    }
+
+    auto snapshot = Snapshot(1000.0 + static_cast<double>(iteration % 161), queue,
+                             reverse ? PresentationDirection::REVERSE
+                                     : PresentationDirection::FORWARD,
+                             false, paused,
+                             mode == PresentationPlaybackMode::TRICK_PLAY_FORWARD ||
+                                     mode == PresentationPlaybackMode::TRICK_PLAY_REVERSE
+                                 ? 2.0
+                                 : 1.0,
+                             0, recovering);
+    snapshot.observedLifecycleGeneration = static_cast<uint64_t>(iteration + 1);
+    snapshot.lifecycle = lifecycle;
+    snapshot.playback.mode = mode;
+    modesSeen[static_cast<size_t>(mode)] = true;
+    lifecyclesSeen[static_cast<size_t>(lifecycle)] = true;
+
+    switch (resourceCase)
+    {
+      case 0:
+        snapshot.resources.logicalFreeSlots = 0;
+        snapshot.resources.reservationSlots = 0;
+        snapshot.resources.producerBlock =
+            PresentationResourceFacts::ProducerBlock::LOGICAL_OWNERSHIP;
+        break;
+      case 1:
+        snapshot.resources.physicalRetirements = 2;
+        break;
+      case 2:
+        snapshot.resources.backendCapacity =
+            PresentationResourceFacts::BackendCapacity::BLOCKED;
+        snapshot.resources.producerBlock =
+            PresentationResourceFacts::ProducerBlock::BACKEND_CAPACITY;
+        break;
+      case 3:
+        snapshot.resources.producerBlock =
+            PresentationResourceFacts::ProducerBlock::ADMISSION_CLOSED;
+        break;
+      default:
+        break;
+    }
+    resourcesSeen[resourceCase] = true;
+
+    if (!snapshot.queue.empty() && mode == PresentationPlaybackMode::FRAME_ADVANCE)
+      snapshot.queue.front().oneShotIntent = PresentationOneShotIntent::FRAME_ADVANCE;
+    else if (!snapshot.queue.empty() && recovering)
+      snapshot.queue.front().oneShotIntent = PresentationOneShotIntent::RECOVERY;
+
+    // These are observed stale facts only. Authoritative slot-reuse rejection
+    // remains covered at the RenderManager application boundary.
+    if (!snapshot.queue.empty() && lifecycle == PresentationLifecycleState::RUNNING)
+    {
+      if (staleCase == 1)
+        snapshot.queue.front().identity.timelineGeneration -= 1;
+      else if (staleCase == 2)
+        snapshot.queue.front().observedGenerationCurrent = false;
+      staleClassesSeen[staleCase] = true;
+    }
+    if (snapshot.queue.size() > 1 && lifecycle == PresentationLifecycleState::RUNNING &&
+        iteration % 31 == 0)
+    {
+      std::swap(snapshot.queue[0], snapshot.queue[1]);
+    }
+
+    const auto queueBefore = snapshot.queue;
+    const PresentationDecision first = EvaluatePresentation(snapshot);
+    const PresentationDecision second = EvaluatePresentation(snapshot);
+    EXPECT_EQ(first.type, second.type);
+    EXPECT_EQ(first.reason, second.reason);
+    EXPECT_EQ(first.skipped, second.skipped);
+    EXPECT_EQ(first.selected.has_value(), second.selected.has_value());
+    decisionsSeen[static_cast<size_t>(first.type)] = true;
+    EXPECT_EQ(snapshot.queue.size(), queueBefore.size());
+    for (size_t index = 0; index < snapshot.queue.size(); ++index)
+    {
+      EXPECT_EQ(snapshot.queue[index].handle, queueBefore[index].handle);
+      EXPECT_EQ(snapshot.queue[index].oneShotIntent, queueBefore[index].oneShotIntent);
+    }
+    if (first.selected.has_value())
+    {
+      const auto selected = std::find_if(
+          snapshot.queue.begin(), snapshot.queue.end(), [&](const PresentationUnit& unit)
+          { return unit.handle == first.selected->handle; });
+      EXPECT_NE(selected, snapshot.queue.end());
+    }
+  }
+
+  EXPECT_TRUE(std::all_of(modesSeen.begin(), modesSeen.end(), [](bool seen) { return seen; }));
+  EXPECT_TRUE(std::all_of(lifecyclesSeen.begin(), lifecyclesSeen.end(),
+                          [](bool seen) { return seen; }));
+  EXPECT_TRUE(std::all_of(resourcesSeen.begin(), resourcesSeen.end(),
+                          [](bool seen) { return seen; }));
+  EXPECT_TRUE(std::all_of(decisionsSeen.begin(), decisionsSeen.end(),
+                          [](bool seen) { return seen; }));
+  EXPECT_TRUE(std::all_of(staleClassesSeen.begin(), staleClassesSeen.end(),
+                          [](bool seen) { return seen; }));
 }

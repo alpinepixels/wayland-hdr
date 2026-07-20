@@ -402,6 +402,21 @@ public:
     return manager.m_schedulerEvaluationCount;
   }
 
+  static CRenderManager::SchedulerCycleDiagnostic Diagnostic(
+      const CRenderManager& manager,
+      const KODI::VIDEO::PresentationSchedulerSnapshot& snapshot,
+      const KODI::VIDEO::PresentationDecision& decision)
+  {
+    return manager.BuildSchedulerCycleDiagnostic(
+        snapshot, decision, CRenderManager::SchedulerApplicationResult::NO_ACTION);
+  }
+
+  static int DiagnosticApplicationResult(
+      const CRenderManager::SchedulerCycleDiagnostic& diagnostic)
+  {
+    return static_cast<int>(diagnostic.applicationResult);
+  }
+
   static uint64_t LifecycleGeneration(const CRenderManager& manager)
   {
     return manager.m_schedulerLifecycleGeneration;
@@ -1676,6 +1691,47 @@ TEST(TestRenderManagerSchedulerBoundary, PrepareEvaluatesExactlyOnce)
                 manager, *snapshot),
             CTestRenderManagerFlushAccess::Applied());
   EXPECT_EQ(CTestRenderManagerFlushAccess::SchedulerEvaluationCount(manager), 1U);
+}
+
+TEST(TestRenderManagerSchedulerBoundary, StructuredDiagnosticIsCompleteAndReadOnly)
+{
+  CDVDClock clock;
+  clock.SetTimelineGeneration(7);
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+  const auto queued = CTestRenderManagerFlushAccess::MakeFrame(1, 211);
+  const auto retiring = CTestRenderManagerFlushAccess::MakeFrame(2, 212);
+  CTestRenderManagerFlushAccess::SetQueued(manager, queued);
+  CTestRenderManagerFlushAccess::SetRetiring(manager, retiring);
+  const auto snapshot = CTestRenderManagerFlushAccess::SchedulerSnapshot(manager);
+  ASSERT_TRUE(snapshot.has_value());
+  const auto decision = KODI::VIDEO::EvaluatePresentation(*snapshot);
+  const uint64_t clockGeneration = clock.GetTimingSnapshot().playbackStateGeneration;
+
+  const auto diagnostic =
+      CTestRenderManagerFlushAccess::Diagnostic(manager, *snapshot, decision);
+
+  EXPECT_EQ(diagnostic.observedLifecycle, snapshot->lifecycle);
+  EXPECT_EQ(diagnostic.currentLifecycle, KODI::VIDEO::PresentationLifecycleState::RUNNING);
+  EXPECT_EQ(diagnostic.observedLifecycleGeneration, snapshot->observedLifecycleGeneration);
+  EXPECT_EQ(diagnostic.timelineGeneration, 7U);
+  EXPECT_EQ(diagnostic.playbackStateGeneration, clockGeneration);
+  ASSERT_EQ(diagnostic.observedQueue.size(), 1U);
+  EXPECT_EQ(diagnostic.observedQueue.front(), queued.handle);
+  ASSERT_EQ(diagnostic.currentQueue.size(), 1U);
+  EXPECT_EQ(diagnostic.currentQueue.front(), queued.handle);
+  EXPECT_EQ(diagnostic.observedQueueOmitted, 0U);
+  EXPECT_EQ(diagnostic.currentQueueOmitted, 0U);
+  EXPECT_EQ(diagnostic.skippedOmitted, 0U);
+  EXPECT_EQ(diagnostic.observedResources.physicalRetirements, 1U);
+  EXPECT_EQ(diagnostic.decision, decision.type);
+  EXPECT_EQ(diagnostic.reason, decision.reason);
+  EXPECT_EQ(CTestRenderManagerFlushAccess::DiagnosticApplicationResult(diagnostic),
+            CTestRenderManagerFlushAccess::NoAction());
+  EXPECT_EQ(diagnostic.slots.size(), 3U);
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsQueued(manager, queued.handle));
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsRetiring(manager, retiring.handle));
+  EXPECT_EQ(clock.GetTimingSnapshot().playbackStateGeneration, clockGeneration);
 }
 
 TEST(TestRenderManagerResources, DistinguishesLogicalAndBackendCapacity)

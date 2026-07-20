@@ -265,19 +265,68 @@
 
 ## P3-08 Interface freeze, diagnostics, compatibility ledger, and Linux stress
 
-- Status: PENDING
+- Status: ACTIVE — interfaces frozen; remaining evidence is environment/platform bound.
 - Dependencies: P3-07.
 - Goal: Freeze shared interfaces, add reason-coded diagnostics, complete Linux stress,
   and classify behavior before expensive platform validation.
-- Evidence: Pending fixed-seed model/stress tests and compatibility classifications for
-  sync-to-display, interlaced fields, menu and reverse playback, paused repeat, frame
-  advance, accurate/inaccurate seek, live/low-latency playback, decoder back-pressure,
-  reconfigure, and shutdown.
+- Frozen boundary: The value-only timing, lifecycle, playback-intent, resource,
+  presentation-unit, decision/reason types and pure `EvaluatePresentation()` are the
+  shared policy interface. RenderManager snapshot construction, validated application,
+  slot transitions, clock actions, and backend reconciliation remain private owner
+  adapters. Platform work must not add ownership or completion behavior to the policy API.
+- Diagnostics: Replaced the generic stale-decision message with a structured, read-only
+  failure record that labels observed snapshot resources/queue separately from current
+  authoritative lifecycle, queue/current/past, and logical/backend slot generations. It
+  also records timing generations, decision/reason, selected/skipped handles, and the
+  application result. Handle vectors are deterministically ordered and bounded by slot
+  storage, with omitted counts reported. Normal successful cycles perform no diagnostic
+  formatting and diagnostics are never behavior or timing input.
+- Model/stress: Added a 1,024-case fixed-seed adversarial pure-policy model spanning
+  every playback mode, lifecycle state, resource condition and decision type, ordered
+  forward/reverse queues, malformed input, timeline/generation staleness, logical
+  exhaustion, physical retirement, backend blocking, one-shot boundaries, slot-reuse
+  observations, selection, skipping, and empty input. Repeated evaluation is checked for
+  identical results and no snapshot mutation; authoritative slot reuse remains covered by
+  the generation-checked RenderManager application tests.
+  Release focused 107/107 passed for 20 consecutive runs; ASan and TSan focused 107/107
+  each passed for 10 consecutive runs. The complete Release application build passed.
+- Full-test evidence: `ctest --output-on-failure --parallel 2` in the Release tree ran all
+  1,095 registered tests; 974 passed and 121 failed or crashed outside the focused Phase 3
+  set. Many visible failures require unavailable media/XML/archive/web fixtures or network
+  services, but the 121 were not individually adjudicated and therefore are not all
+  classified as fixture-only. The exact inventory is
+  `Testing/Temporary/LastTestsFailed.log` in the Release tree. All 107 focused Phase 3
+  tests passed. Direct unfiltered `kodi-test` is likewise not a clean full-suite signal in
+  this environment.
+- Linux runtime: `kodi-wayland --version` passed. Isolated GUI startup reached Wayland
+  initialization and shut down cleanly after the sandbox denied connection to the existing
+  Wayland socket; playback and hardware presentation were therefore not exercised.
 - Compatibility states: `PRESERVED`, `INTENTIONALLY_CHANGED`, `UNCERTAIN`,
   `HARDWARE_DEPENDENT`.
-- Validation: Pending full Linux Release/runtime, Release/ASan/TSan stress,
-  GBM/GLES/VAAPI compile checks, and normal-terminal LeakSanitizer.
-- Risks: Hardware-only behavior and premature interface freeze.
+- Behavioral compatibility: sync-to-display `PRESERVED`; interlaced progression
+  `PRESERVED`; reverse, paused repeat, frame advance, reconfigure, and shutdown
+  `PRESERVED`; decoder back-pressure `PRESERVED`; menu playback, accurate/inaccurate seek,
+  and live/low-latency playback `UNCERTAIN` pending runtime stress; hardware HDR/DV and
+  direct scanout `HARDWARE_DEPENDENT`.
+- Platform evidence: Wayland/GL `compile-only` (full link and loader/version smoke; GUI
+  socket blocked); VAAPI `deferred hardware`; GBM/KMS `compile-only`; DRM PRIME
+  `compile-only`; GLES `compile-only`; VDPAU `blocked` (disabled in available builds and
+  the isolated configuration could not reproduce the established dependency setup);
+  Windows, macOS, Android, and webOS `deferred platform`. Current GBM/GLES builds compiled
+  `videorenderers_hwdec` and `windowing_gbm`, including DRM PRIME, DRM PRIME GLES, and
+  VAAPI GLES production units.
+- Closure requirements: fixture-backed clean CTest; real Wayland playback covering seek,
+  pause, frame advance, menu, and live/low-latency behavior; available VAAPI/HDR runtime;
+  and the final foreign-platform campaign. P3-08 remains active until that evidence exists.
+- Validation: Focused stress loops used fail-fast command chains so a failed iteration or
+  nonzero sanitizer exit terminated the run. Release/ASan/TSan stress and the complete
+  Release build passed; `git diff --check` passed. Full fixture-backed CTest and hardware
+  runtime remain open.
+- Final campaign order: restore full test fixtures/services; Wayland/GL playback smoke;
+  VAAPI/EGL and HDR/DV; GBM/KMS direct scanout and DRM PRIME/GLES; VDPAU compile/runtime;
+  Windows/MSVC plus the preserved P2-06 branch; macOS; Android; webOS.
+- Risks: Sandbox fixture/service failures, unavailable Wayland connection, hardware-only
+  completion/signalling behavior, and deferred foreign-platform builds.
 
 ## Final foreign-platform campaign
 

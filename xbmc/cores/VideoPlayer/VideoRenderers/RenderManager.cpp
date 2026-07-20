@@ -2522,7 +2522,120 @@ CRenderManager::SchedulerApplicationResult CRenderManager::EvaluateAndApplySched
   const KODI::VIDEO::PresentationDecision decision =
       KODI::VIDEO::EvaluatePresentation(snapshot);
   ++m_schedulerEvaluationCount;
-  return ApplySchedulerDecision(snapshot, decision);
+  const SchedulerApplicationResult result = ApplySchedulerDecision(snapshot, decision);
+  // Keep the normal frame path free of diagnostic formatting. Failures retain
+  // a complete, read-only snapshot without becoming timing input.
+  if (result != SchedulerApplicationResult::APPLIED &&
+      result != SchedulerApplicationResult::NO_ACTION)
+  {
+    LogSchedulerCycleDiagnostic(BuildSchedulerCycleDiagnostic(snapshot, decision, result));
+  }
+  return result;
+}
+
+CRenderManager::SchedulerCycleDiagnostic CRenderManager::BuildSchedulerCycleDiagnostic(
+    const KODI::VIDEO::PresentationSchedulerSnapshot& snapshot,
+    const KODI::VIDEO::PresentationDecision& decision,
+    SchedulerApplicationResult result) const
+{
+  std::unique_lock lock(m_presentlock);
+  SchedulerCycleDiagnostic diagnostic;
+  diagnostic.observedLifecycle = snapshot.lifecycle;
+  diagnostic.currentLifecycle = m_schedulerLifecycle;
+  diagnostic.observedLifecycleGeneration = snapshot.observedLifecycleGeneration;
+  diagnostic.currentLifecycleGeneration = m_schedulerLifecycleGeneration;
+  diagnostic.timelineGeneration = snapshot.timing.TimelineGeneration();
+  diagnostic.playbackStateGeneration = snapshot.timing.PlaybackStateGeneration();
+  diagnostic.observedResources = snapshot.resources;
+  const size_t maximumHandles = m_slots.size();
+  const size_t observedCount = std::min(snapshot.queue.size(), maximumHandles);
+  diagnostic.observedQueue.reserve(observedCount);
+  for (size_t index = 0; index < observedCount; ++index)
+    diagnostic.observedQueue.push_back(snapshot.queue[index].handle);
+  diagnostic.observedQueueOmitted = snapshot.queue.size() - observedCount;
+  const size_t currentCount = std::min(m_queued.size(), maximumHandles);
+  diagnostic.currentQueue.assign(m_queued.begin(), std::next(m_queued.begin(), currentCount));
+  diagnostic.currentQueueOmitted = m_queued.size() - currentCount;
+  diagnostic.current = m_current;
+  diagnostic.past = m_past;
+  diagnostic.decision = decision.type;
+  diagnostic.reason = decision.reason;
+  diagnostic.applicationResult = result;
+  const size_t skippedCount = std::min(decision.skipped.size(), maximumHandles);
+  diagnostic.skipped.assign(decision.skipped.begin(), decision.skipped.begin() + skippedCount);
+  diagnostic.skippedOmitted = decision.skipped.size() - skippedCount;
+  if (decision.selected.has_value())
+    diagnostic.selected = decision.selected->handle;
+
+  for (size_t index = 1; index < m_slots.size(); ++index)
+  {
+    const RenderSlotRecord& slot = m_slots[index];
+    const RenderFrameHandle backend = m_backendHandles[index];
+    if (slot.state == RenderSlotState::UNAVAILABLE && !backend.HasGeneration())
+      continue;
+
+    diagnostic.slots.push_back(
+        {static_cast<int>(index), static_cast<int>(slot.state),
+         slot.presentation.has_value() ? slot.presentation->handle.generation : 0,
+         backend.generation});
+  }
+  return diagnostic;
+}
+
+void CRenderManager::LogSchedulerCycleDiagnostic(
+    const SchedulerCycleDiagnostic& diagnostic) const
+{
+  const auto formatHandles = [](const std::vector<RenderFrameHandle>& handles)
+  {
+    std::string output;
+    for (const RenderFrameHandle& handle : handles)
+    {
+      if (!output.empty())
+        output += ',';
+      output += handle.ToString();
+    }
+    return output;
+  };
+  const std::string observedQueue = formatHandles(diagnostic.observedQueue);
+  const std::string currentQueue = formatHandles(diagnostic.currentQueue);
+
+  std::string slots;
+  for (const SchedulerSlotDiagnostic& slot : diagnostic.slots)
+  {
+    if (!slots.empty())
+      slots += ',';
+    slots += StringUtils::Format("{}:{}:{}/{}", slot.index, slot.state,
+                                 slot.logicalGeneration, slot.backendGeneration);
+  }
+
+  CLog::LogF(LOGDEBUG,
+             "SCHEDULER lifecycle={}/{} lifecycleGeneration={}/{} timeline={} "
+             "playbackState={} observedQueue=[{}]+{} currentQueue=[{}]+{} "
+             "current={} past={} slots=[{}] observedResources={}/{}/{}/{} "
+             "decision={}/{} selected={} skipped={}+{} apply={}",
+             static_cast<int>(diagnostic.observedLifecycle),
+             static_cast<int>(diagnostic.currentLifecycle),
+             diagnostic.observedLifecycleGeneration,
+             diagnostic.currentLifecycleGeneration,
+             diagnostic.timelineGeneration,
+             diagnostic.playbackStateGeneration,
+             observedQueue,
+             diagnostic.observedQueueOmitted,
+             currentQueue,
+             diagnostic.currentQueueOmitted,
+             diagnostic.current.ToString(),
+             diagnostic.past.ToString(),
+             slots,
+             diagnostic.observedResources.logicalFreeSlots,
+             diagnostic.observedResources.reservationSlots,
+             diagnostic.observedResources.physicalRetirements,
+             static_cast<int>(diagnostic.observedResources.backendCapacity),
+             static_cast<int>(diagnostic.decision),
+             static_cast<int>(diagnostic.reason),
+             diagnostic.selected.has_value() ? diagnostic.selected->ToString() : "none",
+             diagnostic.skipped.size(),
+             diagnostic.skippedOmitted,
+             static_cast<int>(diagnostic.applicationResult));
 }
 
 void CRenderManager::PrepareNextRender()
@@ -2596,13 +2709,7 @@ void CRenderManager::PrepareNextRender()
     return;
   }
 
-  const SchedulerApplicationResult result = EvaluateAndApplySchedulerSnapshot(*snapshot);
-  if (result == SchedulerApplicationResult::STALE_TIMING ||
-      result == SchedulerApplicationResult::STALE_PRESENTATION_STATE ||
-      result == SchedulerApplicationResult::STALE_HANDLE)
-  {
-    CLog::LogF(LOGDEBUG, "presentation scheduler decision rejected as stale");
-  }
+  EvaluateAndApplySchedulerSnapshot(*snapshot);
 }
 void CRenderManager::DiscardBuffer(RenderDiscardReason reason)
 {

@@ -32,6 +32,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "PlatformDefs.h"
 
@@ -275,6 +276,40 @@ protected:
     TRANSITION_REJECTED,
   };
 
+  // Private observation boundary for stable diagnostics. It is a value-only
+  // post-application view and is never consulted by scheduler or ownership code.
+  struct SchedulerSlotDiagnostic
+  {
+    int index{-1};
+    int state{0};
+    uint64_t logicalGeneration{0};
+    uint64_t backendGeneration{0};
+  };
+
+  struct SchedulerCycleDiagnostic
+  {
+    KODI::VIDEO::PresentationLifecycleState observedLifecycle;
+    KODI::VIDEO::PresentationLifecycleState currentLifecycle;
+    uint64_t observedLifecycleGeneration{0};
+    uint64_t currentLifecycleGeneration{0};
+    uint64_t timelineGeneration{0};
+    uint64_t playbackStateGeneration{0};
+    KODI::VIDEO::PresentationResourceFacts observedResources;
+    std::vector<RenderFrameHandle> observedQueue;
+    size_t observedQueueOmitted{0};
+    std::vector<RenderFrameHandle> currentQueue;
+    size_t currentQueueOmitted{0};
+    RenderFrameHandle current;
+    RenderFrameHandle past;
+    std::vector<SchedulerSlotDiagnostic> slots;
+    KODI::VIDEO::PresentationDecisionType decision;
+    KODI::VIDEO::PresentationDecisionReason reason;
+    std::optional<RenderFrameHandle> selected;
+    std::vector<RenderFrameHandle> skipped;
+    size_t skippedOmitted{0};
+    SchedulerApplicationResult applicationResult;
+  };
+
   struct PresentationSnapshot;
 
   void PresentSingle(const PresentationSnapshot& snapshot,
@@ -301,6 +336,11 @@ protected:
       const KODI::VIDEO::PresentationDecision& decision);
   SchedulerApplicationResult EvaluateAndApplySchedulerSnapshot(
       const KODI::VIDEO::PresentationSchedulerSnapshot& snapshot);
+  SchedulerCycleDiagnostic BuildSchedulerCycleDiagnostic(
+      const KODI::VIDEO::PresentationSchedulerSnapshot& snapshot,
+      const KODI::VIDEO::PresentationDecision& decision,
+      SchedulerApplicationResult result) const;
+  void LogSchedulerCycleDiagnostic(const SchedulerCycleDiagnostic& diagnostic) const;
   bool IsPresenting();
   bool IsGuiLayer();
 

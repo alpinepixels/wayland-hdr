@@ -20,6 +20,10 @@
 
 namespace KODI::VIDEO
 {
+// Phase 3 frozen policy boundary. These value types and
+// EvaluatePresentation() contain no RenderManager, renderer, or clock owner
+// references. Future platform adapters may populate them but must not add
+// ownership mutation or backend-completion behavior to this interface.
 enum class PresentationSchedulerState
 {
   EMPTY,
