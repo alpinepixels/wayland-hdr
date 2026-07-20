@@ -1,7 +1,7 @@
 # Phase 2 Ledger
 
-- Current HEAD: `8db7055097`
-- Active slice: P2-06
+- Current HEAD: `bd3ca80cf2`
+- Active slice: P2-07
 
 ## P2-01 Typed renderer flush requests
 
@@ -47,19 +47,21 @@
 
 ## P2-06 Windows completion contract
 
-- Status: ACTIVE
+- Status: DEFERRED TO P2-08
 - Commit: —
-- Goal: Replace Windows renderer-wrapper boolean completion assumptions with generation-qualified physical dispositions.
-- Tests: Pending.
-- Remaining risks: D3D resource lifetime, decoder-surface ownership, GPU query/fence semantics, and Windows build availability.
+- Implementation branch: `p2-windows-completion-pending-build`
+- Goal: Generation-qualified Windows completion contract implemented, pending the authoritative MSVC/Windows SDK build and runtime validation.
+- Tests: Linux-side focused Release/ASan/TSan 17/17 passed.
+- Build evidence: Fedora MinGW invoked `WinRenderer.cpp` and `windows/RendererBase.cpp` but stopped in unsupported Windows dependencies before the modified implementation: missing FXC, Kodi Windows dependency bundle, Effects11 `d3dx11effect.h`, and compatible Windows SDK environment.
+- Remaining risks: MSVC compile, full Windows link, D3D runtime behavior, and integration of the holding branch.
 
 ## P2-07 Terminal retirement and renderer destruction
 
-- Status: PENDING
+- Status: ACTIVE
 - Commit: —
-- Goal: Reconcile all retiring ownership before terminal renderer/backend destruction.
-- Tests: Pending shutdown-state matrix and stale-completion-after-destruction tests.
-- Remaining risks: Late backend completion and callback lifetime remain unresolved.
+- Goal: Ensure terminal shutdown waits for producer quiescence and every physical owner to reach terminal disposition before renderer/backend destruction.
+- Tests: Pending.
+- Remaining risks: Outstanding `RETIRING` generations, scanout/fences, destructor fallback paths, and bounded shutdown behavior.
 
 ## P2-08 Stress, sanitizer and platform validation
 
