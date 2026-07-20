@@ -29,6 +29,7 @@
 #include <typeinfo>
 
 #include <algorithm>
+#include <exception>
 #include <memory>
 #include <mutex>
 
@@ -73,7 +74,26 @@ CRenderManager::CRenderManager(CDVDClock &clock, IRenderMsg *player) :
 
 CRenderManager::~CRenderManager()
 {
+  EnforceTerminalDestructorPolicy(m_pRenderer != nullptr, HasUnresolvedPhysicalOwnership());
   delete m_pRenderer;
+}
+
+void CRenderManager::EnforceTerminalDestructorPolicy(bool hasRenderer,
+                                                      bool hasUnresolvedOwnership)
+{
+  if (!RequiresTerminalDestructorFailure(hasRenderer, hasUnresolvedOwnership))
+    return;
+
+  CLog::Log(LOGFATAL,
+            "CRenderManager destroyed with unresolved physical ownership; "
+            "terminating before renderer dependencies can be destroyed");
+  std::terminate();
+}
+
+bool CRenderManager::RequiresTerminalDestructorFailure(bool hasRenderer,
+                                                       bool hasUnresolvedOwnership)
+{
+  return hasRenderer && hasUnresolvedOwnership;
 }
 
 void CRenderManager::GetVideoRect(CRect& source, CRect& dest, CRect& view) const
@@ -116,6 +136,9 @@ bool CRenderManager::Configure(const VideoPicture& picture, float fps, unsigned 
   // check if something has changed
   {
     std::unique_lock lock(m_statelock);
+
+    if (m_terminalShutdownPending)
+      return false;
 
     if (!m_bRenderGUI)
       return true;
@@ -201,10 +224,18 @@ bool CRenderManager::Configure(const VideoPicture& picture, float fps, unsigned 
 
 bool CRenderManager::Configure()
 {
+  std::unique_lock lifecycleLock(m_rendererLifecycleMutex);
+
   // lock all interfaces
   std::unique_lock lock(m_statelock);
   std::unique_lock lock2(m_presentlock);
   std::unique_lock lock3(m_datalock);
+
+  if (m_terminalShutdownPending)
+  {
+    SetConfigurationResult(false);
+    return false;
+  }
 
   if (m_pRenderer)
   {
@@ -524,12 +555,19 @@ void CRenderManager::FrameMove()
   ManageCaptures();
 }
 
-void CRenderManager::PreInit()
+bool CRenderManager::PreInit()
 {
+  if (!IsPlaybackStartAllowed())
+  {
+    CLog::Log(LOGERROR,
+              "CRenderManager::PreInit refused while terminal shutdown is incomplete");
+    return false;
+  }
+
   {
     std::unique_lock lock(m_statelock);
     if (m_renderState != STATE_UNCONFIGURED)
-      return;
+      return true;
   }
 
   if (!CServiceBroker::GetAppMessenger()->IsProcessThread())
@@ -542,7 +580,11 @@ void CRenderManager::PreInit()
     }
   }
 
+  std::unique_lock lifecycleLock(m_rendererLifecycleMutex);
+
   std::unique_lock lock(m_statelock);
+  if (m_terminalShutdownPending)
+    return false;
 
   if (!m_pRenderer)
   {
@@ -561,9 +603,10 @@ void CRenderManager::PreInit()
   }
 
   m_initEvent.Set();
+  return true;
 }
 
-void CRenderManager::UnInit()
+bool CRenderManager::UnInit(ProducersQuiesced /*prerequisite*/)
 {
   if (!CServiceBroker::GetAppMessenger()->IsProcessThread())
   {
@@ -575,9 +618,44 @@ void CRenderManager::UnInit()
     }
   }
 
-  // Reconcile every live presentation while the backend still exists.
-  // A non-preserving flush snapshots the generations it physically completed.
-  Flush(true, {RenderFlushReason::SHUTDOWN});
+  constexpr size_t MAX_SHUTDOWN_ATTEMPTS = 101;
+  constexpr auto SHUTDOWN_RETRY_INTERVAL = 10ms;
+
+  // CVideoPlayer closes shared output admission and joins producers before
+  // calling UnInit(). Keep the RenderManager gate closed as the final edge.
+  ClosePresentationAdmission();
+  {
+    std::unique_lock lock(m_statelock);
+    m_terminalShutdownPending = true;
+    m_renderState = STATE_UNCONFIGURED;
+    m_bRenderGUI = false;
+  }
+
+  const bool reconciled = ReconcileRendererShutdown(
+      MAX_SHUTDOWN_ATTEMPTS,
+      [this]()
+      {
+        if (!m_pRenderer)
+          return RendererFlushResult{};
+        return m_pRenderer->FlushWithDisposition({RenderFlushReason::SHUTDOWN});
+      },
+      [this]()
+      {
+        XbmcThreads::EndTime<> retryWait(SHUTDOWN_RETRY_INTERVAL);
+        std::unique_lock lock(m_presentlock);
+        m_presentevent.wait(lock, retryWait.GetTimeLeft());
+        return true;
+      });
+
+  if (!reconciled)
+  {
+    CLog::LogF(LOGERROR,
+               "renderer shutdown timed out with {} retiring generations; "
+               "renderer retained for a later shutdown retry",
+               CountSlots(RenderSlotState::RETIRING));
+    m_initEvent.Set();
+    return false;
+  }
 
   std::unique_lock lock(m_statelock);
   std::unique_lock lock2(m_presentlock);
@@ -586,7 +664,13 @@ void CRenderManager::UnInit()
   m_overlays.UnInit();
   m_debugRenderer.Dispose();
 
-  DeleteRenderer();
+  if (!DeleteRenderer())
+  {
+    m_renderState = STATE_UNCONFIGURED;
+    m_bRenderGUI = false;
+    m_initEvent.Set();
+    return false;
+  }
 
   // Backend destruction is the terminal ownership boundary. No producer or
   // codec output thread is alive when UnInit is called, so no handle can be
@@ -601,11 +685,68 @@ void CRenderManager::UnInit()
   m_presentevent.notifyAll();
 
   m_renderState = STATE_UNCONFIGURED;
+  m_terminalShutdownPending = false;
   m_picture.Reset();
   m_bRenderGUI = false;
   RemoveCaptures();
 
   m_initEvent.Set();
+  return true;
+}
+
+bool CRenderManager::ReconcileRendererShutdown(
+    size_t maxAttempts,
+    const std::function<RendererFlushResult()>& flush,
+    const std::function<bool()>& waitForRetry)
+{
+  if (maxAttempts == 0)
+    return false;
+
+  // This mutex keeps the renderer alive without holding RenderManager state,
+  // presentation, or data locks across backend completion polling.
+  std::unique_lock lifecycleLock(m_rendererLifecycleMutex);
+  const RenderFlushRequest request{RenderFlushReason::SHUTDOWN};
+  for (size_t attempt = 0; attempt < maxAttempts; ++attempt)
+  {
+    const RendererFlushResult result = flush();
+    {
+      std::unique_lock lock(m_statelock);
+      std::unique_lock lock2(m_presentlock);
+      std::unique_lock lock3(m_datalock);
+
+      ApplyRendererFlushResult(request, result);
+      if (!HasUnresolvedPhysicalOwnership())
+        return true;
+    }
+
+    if (attempt + 1 == maxAttempts || !waitForRetry())
+      break;
+  }
+
+  return false;
+}
+
+bool CRenderManager::IsPlaybackStartAllowed() const
+{
+  std::unique_lock lock(m_statelock);
+  return !m_terminalShutdownPending;
+}
+
+bool CRenderManager::HasUnresolvedPhysicalOwnership() const
+{
+  for (size_t index = 1; index < m_slots.size(); ++index)
+  {
+    if (m_slots[index].state != RenderSlotState::FREE &&
+        m_slots[index].state != RenderSlotState::UNAVAILABLE)
+    {
+      return true;
+    }
+
+    if (m_backendHandles[index].HasGeneration())
+      return true;
+  }
+
+  return false;
 }
 
 bool CRenderManager::Flush(bool wait, const RenderFlushRequest& request)
@@ -733,8 +874,16 @@ void CRenderManager::CreateRenderer()
   }
 }
 
-void CRenderManager::DeleteRenderer()
+bool CRenderManager::DeleteRenderer()
 {
+  if (HasUnresolvedPhysicalOwnership())
+  {
+    CLog::LogF(LOGERROR,
+               "renderer deletion refused with {} retiring generations",
+               CountSlots(RenderSlotState::RETIRING));
+    return false;
+  }
+
   if (m_pRenderer)
   {
     CLog::Log(LOGDEBUG, "{} - deleting renderer", __FUNCTION__);
@@ -744,6 +893,8 @@ void CRenderManager::DeleteRenderer()
     delete m_pRenderer;
     m_pRenderer = NULL;
   }
+
+  return true;
 }
 
 unsigned int CRenderManager::AllocRenderCapture()
@@ -2353,6 +2504,8 @@ const char* CRenderManager::SlotTransitionReasonName(
       return "select first near-due presentation";
     case RenderSlotTransitionReason::BACKEND_RETIREMENT_COMPLETE:
       return "backend retirement complete";
+    case RenderSlotTransitionReason::RETIRE_SUBMISSION:
+      return "retire submitted reservation during shutdown";
     case RenderSlotTransitionReason::RETIRE_QUEUED_PRESENTATION:
       return "retire queued presentation";
     case RenderSlotTransitionReason::RETIRE_CURRENT_PRESENTATION:
@@ -3066,9 +3219,19 @@ bool CRenderManager::RetirePresentationFrame(
                  frame.ToString());
       return true;
 
+    case RenderSlotState::SUBMITTING:
+      if (TransitionSlot(frame,
+                         RenderSlotState::SUBMITTING,
+                         RenderSlotState::RETIRING,
+                         RenderSlotTransitionReason::RETIRE_SUBMISSION) !=
+          RenderSlotTransitionResult::SUCCESS)
+      {
+        return false;
+      }
+      break;
+
     case RenderSlotState::UNAVAILABLE:
     case RenderSlotState::FREE:
-    case RenderSlotState::SUBMITTING:
       CLog::LogF(LOGERROR,
                  "SLOTREGISTRY illegal retirement source frame={} state={}",
                  frame.ToString(),
@@ -3139,6 +3302,16 @@ void CRenderManager::ApplyRendererFlushResult(
 {
   if (request.reason == RenderFlushReason::SHUTDOWN)
     m_acceptingPresentations = false;
+
+  if (request.reason == RenderFlushReason::SHUTDOWN)
+  {
+    for (int index = 1; index < m_QueueSize; ++index)
+    {
+      const RenderSlotRecord& slot = m_slots[index];
+      if (slot.state == RenderSlotState::SUBMITTING && slot.presentation.has_value())
+        RetirePresentationFrame(*slot.presentation);
+    }
+  }
 
   while (!m_queued.empty())
   {

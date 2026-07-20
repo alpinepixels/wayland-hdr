@@ -9,7 +9,9 @@
 #include "cores/VideoPlayer/VideoRenderers/RenderManager.h"
 #include "cores/VideoPlayer/VideoRenderers/HwDecRender/DRMPRIMEFlush.h"
 
+#include <future>
 #include <gtest/gtest.h>
+#include <thread>
 
 class CTestRenderManagerFlushAccess
 {
@@ -187,6 +189,48 @@ public:
   static void SetConfigurationResult(CRenderManager& manager, bool configured)
   {
     manager.SetConfigurationResult(configured);
+  }
+
+  static bool ReconcileShutdown(
+      CRenderManager& manager,
+      size_t maxAttempts,
+      const std::function<RendererFlushResult()>& flush,
+      const std::function<bool()>& waitForRetry)
+  {
+    return manager.ReconcileRendererShutdown(maxAttempts, flush, waitForRetry);
+  }
+
+  static bool HasUnresolvedPhysicalOwnership(const CRenderManager& manager)
+  {
+    return manager.HasUnresolvedPhysicalOwnership();
+  }
+
+  static bool DeleteRenderer(CRenderManager& manager)
+  {
+    return manager.DeleteRenderer();
+  }
+
+  static void SetTerminalShutdownPending(CRenderManager& manager, bool pending)
+  {
+    manager.m_terminalShutdownPending = pending;
+  }
+
+  static bool IsPlaybackStartAllowed(const CRenderManager& manager)
+  {
+    return manager.IsPlaybackStartAllowed();
+  }
+
+  static void EnforceTerminalDestructorPolicy(bool hasRenderer,
+                                              bool hasUnresolvedOwnership)
+  {
+    CRenderManager::EnforceTerminalDestructorPolicy(hasRenderer, hasUnresolvedOwnership);
+  }
+
+  static bool RequiresTerminalDestructorFailure(bool hasRenderer,
+                                                bool hasUnresolvedOwnership)
+  {
+    return CRenderManager::RequiresTerminalDestructorFailure(hasRenderer,
+                                                             hasUnresolvedOwnership);
   }
 
   static bool IsUnconfigured(const CRenderManager& manager)
@@ -510,6 +554,224 @@ TEST(TestRenderManagerFlush, CompletionForStaleGenerationDoesNotReleaseCurrentOw
 
   EXPECT_TRUE(CTestRenderManagerFlushAccess::IsFree(manager, 1));
   EXPECT_EQ(CTestRenderManagerFlushAccess::CountTransient(manager), 0);
+}
+
+TEST(TestRenderManagerShutdown, BoundedPollingCompletesBeforeRendererDeletion)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+  const auto frame = CTestRenderManagerFlushAccess::MakeFrame(1, 101);
+  CTestRenderManagerFlushAccess::SetCurrent(manager, frame);
+
+  size_t attempts = 0;
+  size_t waits = 0;
+  const bool complete = CTestRenderManagerFlushAccess::ReconcileShutdown(
+      manager, 3,
+      [&]()
+      {
+        RendererFlushResult result;
+        result.slots.push_back({1, 101, false, false, false, ++attempts == 3});
+        return result;
+      },
+      [&]()
+      {
+        ++waits;
+        return true;
+      });
+
+  EXPECT_TRUE(complete);
+  EXPECT_EQ(attempts, 3);
+  EXPECT_EQ(waits, 2);
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::HasUnresolvedPhysicalOwnership(manager));
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::DeleteRenderer(manager));
+}
+
+TEST(TestRenderManagerShutdown, TimeoutLeavesRetiringGenerationExplicit)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+  const auto frame = CTestRenderManagerFlushAccess::MakeFrame(1, 111);
+  CTestRenderManagerFlushAccess::SetCurrent(manager, frame);
+
+  size_t attempts = 0;
+  const bool complete = CTestRenderManagerFlushAccess::ReconcileShutdown(
+      manager, 2,
+      [&]()
+      {
+        ++attempts;
+        RendererFlushResult result;
+        result.slots.push_back({1, 111, false, false, false, false});
+        return result;
+      }, []() { return true; });
+
+  EXPECT_FALSE(complete);
+  EXPECT_EQ(attempts, 2);
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsRetiring(manager, frame.handle));
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::HasUnresolvedPhysicalOwnership(manager));
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::DeleteRenderer(manager));
+}
+
+TEST(TestRenderManagerShutdown, WaitInterruptionLeavesOwnershipExplicit)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+  const auto frame = CTestRenderManagerFlushAccess::MakeFrame(1, 121);
+  CTestRenderManagerFlushAccess::SetRetiring(manager, frame);
+
+  size_t attempts = 0;
+  const bool complete = CTestRenderManagerFlushAccess::ReconcileShutdown(
+      manager, 5,
+      [&]()
+      {
+        ++attempts;
+        RendererFlushResult result;
+        result.slots.push_back({1, 121, false, false, false, false});
+        return result;
+      }, []() { return false; });
+
+  EXPECT_FALSE(complete);
+  EXPECT_EQ(attempts, 1);
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsRetiring(manager, frame.handle));
+}
+
+TEST(TestRenderManagerShutdown, SubmissionIsRetiredAfterAdmissionCloses)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+  const auto frame = CTestRenderManagerFlushAccess::MakeFrame(1, 131);
+  CTestRenderManagerFlushAccess::SetSubmitting(manager, frame);
+
+  RendererFlushResult result;
+  result.slots.push_back({1, 131, false, false, false, true});
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::ReconcileShutdown(
+      manager, 1, [result]() { return result; }, []() { return true; }));
+
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsFree(manager, 1));
+  EXPECT_FALSE(manager.ReservePresentation({1, 132, 1}).has_value());
+}
+
+TEST(TestRenderManagerShutdown, StaleCompletionCannotFinishNewerGeneration)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+  const auto frame = CTestRenderManagerFlushAccess::MakeFrame(1, 141);
+  CTestRenderManagerFlushAccess::SetRetiring(manager, frame);
+
+  RendererFlushResult stale;
+  stale.slots.push_back({1, 140, false, false, false, true});
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::ReconcileShutdown(
+      manager, 1, [stale]() { return stale; }, []() { return true; }));
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsRetiring(manager, frame.handle));
+
+  RendererFlushResult exact;
+  exact.slots.push_back({1, 141, false, false, false, true});
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::ReconcileShutdown(
+      manager, 1, [exact]() { return exact; }, []() { return true; }));
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsFree(manager, 1));
+}
+
+TEST(TestRenderManagerShutdown, RepeatedCompletedShutdownIsSafe)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+  RendererFlushResult terminal;
+  terminal.gpuIdle = true;
+
+  const auto reconcile = [&]()
+  {
+    return CTestRenderManagerFlushAccess::ReconcileShutdown(
+        manager, 1, [terminal]() { return terminal; }, []() { return true; });
+  };
+
+  EXPECT_TRUE(reconcile());
+  EXPECT_TRUE(reconcile());
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::HasUnresolvedPhysicalOwnership(manager));
+}
+
+TEST(TestRenderManagerShutdown, BackendPollingAllowsCompletionThreadToAcquirePresentationLock)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+  const auto frame = CTestRenderManagerFlushAccess::MakeFrame(1, 151);
+  CTestRenderManagerFlushAccess::SetRetiring(manager, frame);
+
+  std::promise<void> lockAcquired;
+  std::future<void> acquired = lockAcquired.get_future();
+  std::thread completionThread;
+  bool progressedWhileFlushWasRunning = false;
+
+  const bool complete = CTestRenderManagerFlushAccess::ReconcileShutdown(
+      manager, 1,
+      [&]()
+      {
+        completionThread = std::thread(
+            [&]()
+            {
+              manager.ClosePresentationAdmission();
+              lockAcquired.set_value();
+            });
+        progressedWhileFlushWasRunning = acquired.wait_for(std::chrono::seconds(1)) ==
+                                         std::future_status::ready;
+        RendererFlushResult result;
+        result.slots.push_back({1, 151, false, false, false, true});
+        return result;
+      },
+      []() { return true; });
+
+  completionThread.join();
+  EXPECT_TRUE(progressedWhileFlushWasRunning);
+  EXPECT_TRUE(complete);
+}
+
+TEST(TestRenderManagerShutdown, TimeoutBlocksSubsequentPlaybackStart)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+  CTestRenderManagerFlushAccess::SetTerminalShutdownPending(manager, true);
+  const auto frame = CTestRenderManagerFlushAccess::MakeFrame(1, 161);
+  CTestRenderManagerFlushAccess::SetRetiring(manager, frame);
+
+  RendererFlushResult pending;
+  pending.slots.push_back({1, 161, false, false, false, false});
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::ReconcileShutdown(
+      manager, 1, [pending]() { return pending; }, []() { return true; }));
+
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::IsPlaybackStartAllowed(manager));
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsRetiring(manager, frame.handle));
+}
+
+TEST(TestRenderManagerShutdown, TerminalDestructorPolicyIsFailFast)
+{
+  EXPECT_NO_FATAL_FAILURE(
+      CTestRenderManagerFlushAccess::EnforceTerminalDestructorPolicy(false, true));
+  EXPECT_NO_FATAL_FAILURE(
+      CTestRenderManagerFlushAccess::EnforceTerminalDestructorPolicy(true, false));
+  EXPECT_TRUE(
+      CTestRenderManagerFlushAccess::RequiresTerminalDestructorFailure(true, true));
+}
+
+TEST(TestRenderManagerShutdown, OwnershipBeyondConfiguredQueueBlocksTerminalDestruction)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 3);
+  const auto retained = CTestRenderManagerFlushAccess::MakeFrame(5, 171);
+  CTestRenderManagerFlushAccess::SetRetiring(manager, retained);
+
+  const bool unresolved =
+      CTestRenderManagerFlushAccess::HasUnresolvedPhysicalOwnership(manager);
+  EXPECT_TRUE(unresolved);
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::DeleteRenderer(manager));
+  EXPECT_TRUE(
+      CTestRenderManagerFlushAccess::RequiresTerminalDestructorFailure(true, unresolved));
 }
 
 

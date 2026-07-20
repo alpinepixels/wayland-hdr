@@ -820,7 +820,12 @@ bool CVideoPlayer::OpenFile(const CFileItem& file, const CPlayerOptions &options
   m_error = false;
   m_bCloseRequest = false;
   m_outputAdmission.Open();
-  m_renderManager.PreInit();
+  if (!m_renderManager.PreInit())
+  {
+    m_outputAdmission.Close(
+        [this]() { m_renderManager.ClosePresentationAdmission(); });
+    return false;
+  }
 
   Create();
   m_messenger.Init();
@@ -858,19 +863,20 @@ bool CVideoPlayer::CloseFile(bool reopen)
   // destroys the codecs. Keep the renderer alive until that ownership has
   // quiesced: hardware output threads may still return render pictures while
   // the player thread is shutting down.
+  bool rendererShutdownComplete;
   if (auto system = CServiceBroker::GetWinSystem(); system != nullptr)
   {
+    // Completion producers may require the graphics context while renderer
+    // shutdown polls. Keep it released through both thread join and UnInit().
     CSingleExit exitlock(system->GetGfxContext());
     StopThread();
+    rendererShutdownComplete = m_renderManager.UnInit(CRenderManager::ProducersQuiesced{});
   }
   else
   {
     StopThread();
+    rendererShutdownComplete = m_renderManager.UnInit(CRenderManager::ProducersQuiesced{});
   }
-
-  // No decoder or codec output thread can admit or return pictures beyond
-  // this point. Renderer destruction is therefore the final teardown edge.
-  m_renderManager.UnInit();
 
   m_Edl.Clear();
   CServiceBroker::GetDataCacheCore().Reset();
@@ -880,7 +886,7 @@ bool CVideoPlayer::CloseFile(bool reopen)
   m_HasAudio = false;
 
   CLog::Log(LOGINFO, "VideoPlayer: finished waiting");
-  return true;
+  return rendererShutdownComplete;
 }
 
 bool CVideoPlayer::IsPlaying() const

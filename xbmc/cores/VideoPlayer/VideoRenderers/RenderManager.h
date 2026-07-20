@@ -62,6 +62,7 @@ protected:
 class CRenderManager
 {
   friend class CTestRenderManagerFlushAccess;
+  friend class CVideoPlayer;
 
 public:
   enum class BufferWaitResult
@@ -103,6 +104,13 @@ public:
     TIMELINE_INVALIDATION,
   };
 
+  class ProducersQuiesced
+  {
+  private:
+    ProducersQuiesced() = default;
+    friend class CVideoPlayer;
+  };
+
   CRenderManager(CDVDClock &clock, IRenderMsg *player);
   virtual ~CRenderManager();
 
@@ -118,8 +126,8 @@ public:
   void UpdateResolution();
   void TriggerUpdateResolution(float fps, int width, int height, std::string &stereomode);
   void SetViewMode(int iViewMode);
-  void PreInit();
-  void UnInit();
+  bool PreInit();
+  bool UnInit(ProducersQuiesced prerequisite);
   bool Flush(bool wait, const RenderFlushRequest& request);
   bool IsConfigured() const;
   void ToggleDebug();
@@ -231,8 +239,18 @@ protected:
 
   bool Configure();
   void CreateRenderer();
-  void DeleteRenderer();
+  bool DeleteRenderer();
   bool ReconcileRendererForReplacement(const RendererFlushResult& result);
+  bool ReconcileRendererShutdown(
+      size_t maxAttempts,
+      const std::function<RendererFlushResult()>& flush,
+      const std::function<bool()>& waitForRetry);
+  bool HasUnresolvedPhysicalOwnership() const;
+  bool IsPlaybackStartAllowed() const;
+  static void EnforceTerminalDestructorPolicy(bool hasRenderer,
+                                              bool hasUnresolvedOwnership);
+  static bool RequiresTerminalDestructorFailure(bool hasRenderer,
+                                                bool hasUnresolvedOwnership);
   void SetConfigurationResult(bool configured);
   void ManageCaptures();
   void SetActiveRenderMethod(int method);
@@ -247,6 +265,8 @@ protected:
   mutable CCriticalSection m_statelock;
   mutable CCriticalSection m_presentlock;
   CCriticalSection m_datalock;
+  std::mutex m_rendererLifecycleMutex;
+  bool m_terminalShutdownPending{false};
   bool m_bTriggerUpdateResolution = false;
   bool m_bRenderGUI = true;
   bool m_renderedDebugOverlay = false;
@@ -356,6 +376,7 @@ protected:
     RETAIN_CURRENT_NEAR_DUE,
     SELECT_FIRST_NEAR_DUE,
     BACKEND_RETIREMENT_COMPLETE,
+    RETIRE_SUBMISSION,
     RETIRE_QUEUED_PRESENTATION,
     RETIRE_CURRENT_PRESENTATION,
     RETIRE_PAST_PRESENTATION,
