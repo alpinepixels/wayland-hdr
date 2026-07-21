@@ -36,8 +36,9 @@ TEST(TestVideoColorRenderRequest, OwnsDynamicPayloadsAndCrop)
   VideoColorRenderRequest request;
   request.source = source;
   request.processing.toneMap = ToneMapMode::HDR_TO_SDR;
-  request.processing.toneMapMethod = VideoToneMapMethod::HABLE;
-  request.processing.toneMapParameter = 1.75;
+  request.processing.colorMap.mode = VideoColorMapMode::EXPLICIT_TONE_MAP;
+  request.processing.colorMap.toneMapMethod = VideoToneMapMethod::HABLE;
+  request.processing.colorMap.toneMapParameter = 1.75;
   request.processing.fallback = {VideoColorFallbackMode::LEGACY_DIRECT,
                                  VideoColorFallbackTrigger::RENDER_FAILURE};
   request.desiredOutput.encoding = OutputEncoding::PQ_BT2020;
@@ -60,8 +61,10 @@ TEST(TestVideoColorRenderRequest, OwnsDynamicPayloadsAndCrop)
   EXPECT_EQ(request.visibleCrop.right, 8U);
   EXPECT_EQ(request.visibleCrop.bottom, 10U);
   EXPECT_EQ(request.source.dolbyVisionReshape.components[0].pivots.size(), 3U);
-  EXPECT_EQ(request.processing.toneMapMethod, VideoToneMapMethod::HABLE);
-  EXPECT_DOUBLE_EQ(request.processing.toneMapParameter, 1.75);
+  EXPECT_EQ(request.processing.colorMap.toneMapMethod, VideoToneMapMethod::HABLE);
+  EXPECT_DOUBLE_EQ(request.processing.colorMap.toneMapParameter, 1.75);
+  EXPECT_EQ(request.processing.colorMap.mode, VideoColorMapMode::EXPLICIT_TONE_MAP);
+  EXPECT_EQ(request.processing.colorMap.peakDetection, VideoPeakDetectionMode::DISABLED);
   EXPECT_EQ(request.processing.fallback.mode, VideoColorFallbackMode::LEGACY_DIRECT);
   EXPECT_EQ(request.desiredOutput.mode, VideoOutputMode::HDR_PQ);
   ASSERT_TRUE(request.desiredOutput.minimumLuminanceNits);

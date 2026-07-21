@@ -104,7 +104,14 @@ TEST(TestVideoColorReconfiguration, AxesAreIndependent)
              ColorReconfigurationClass::NONE, ColorReconfigurationClass::NONE);
 
   auto processing = current;
-  processing.processing.state.toneMapParameter = 2.0;
+  processing.processing.state.colorMap.toneMapParameter = 2.0;
+  ExpectOnly(ClassifyVideoColorReconfiguration(current, processing),
+             ColorReconfigurationClass::NONE,
+             ColorReconfigurationClass::PROCESSING_PARAMETER_UPDATE,
+             ColorReconfigurationClass::NONE, ColorReconfigurationClass::NONE);
+
+  processing = current;
+  processing.processing.state.colorMap.mode = VideoColorMapMode::DISPLAY_PEAK_ADAPTATION;
   ExpectOnly(ClassifyVideoColorReconfiguration(current, processing),
              ColorReconfigurationClass::NONE,
              ColorReconfigurationClass::PROCESSING_PARAMETER_UPDATE,

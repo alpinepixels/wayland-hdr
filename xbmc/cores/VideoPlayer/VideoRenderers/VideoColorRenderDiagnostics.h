@@ -125,6 +125,14 @@ enum class ColorCompositeStage
       return "DISABLED_TONE_MAP_NOT_CANONICAL";
     case VideoColorProcessingInvalidReason::ENABLED_TONE_MAP_METHOD_OFF:
       return "ENABLED_TONE_MAP_METHOD_OFF";
+    case VideoColorProcessingInvalidReason::INVALID_COLOR_MAP_MODE:
+      return "INVALID_COLOR_MAP_MODE";
+    case VideoColorProcessingInvalidReason::INVALID_PEAK_DETECTION_MODE:
+      return "INVALID_PEAK_DETECTION_MODE";
+    case VideoColorProcessingInvalidReason::INVALID_TONE_MAP_METHOD:
+      return "INVALID_TONE_MAP_METHOD";
+    case VideoColorProcessingInvalidReason::COLOR_MAP_MODE_TONE_MAP_MISMATCH:
+      return "COLOR_MAP_MODE_TONE_MAP_MISMATCH";
     case VideoColorProcessingInvalidReason::FALLBACK_TRIGGERS_WITHOUT_MODE:
       return "FALLBACK_TRIGGERS_WITHOUT_MODE";
   }

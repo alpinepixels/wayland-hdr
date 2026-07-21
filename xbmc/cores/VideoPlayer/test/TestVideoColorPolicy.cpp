@@ -237,6 +237,8 @@ TEST(TestVideoColorPolicy, SdrIsDirectAndNeverPromotedToHdr)
   const auto result = Resolve(Source(VideoSourceClassification::SDR));
   EXPECT_EQ(result.disposition, PolicyDisposition::SUPPORTED);
   EXPECT_EQ(result.processing.path, ProcessingPath::DIRECT);
+  EXPECT_EQ(result.processing.colorMap.mode, VideoColorMapMode::LIBPLACEBO_DEFAULTS);
+  EXPECT_EQ(result.processing.colorMap.peakDetection, VideoPeakDetectionMode::DISABLED);
   EXPECT_EQ(result.desiredOutput.encoding, OutputEncoding::SDR_BT709);
 }
 
@@ -245,6 +247,7 @@ TEST(TestVideoColorPolicy, Hdr10DirectToneMappedAndUnsupportedPathsAreDistinct)
   auto result = Resolve(Source(VideoSourceClassification::HDR10));
   EXPECT_EQ(result.desiredOutput.encoding, OutputEncoding::PQ_BT2020);
   EXPECT_EQ(result.processing.path, ProcessingPath::DIRECT);
+  EXPECT_EQ(result.processing.colorMap.mode, VideoColorMapMode::DISPLAY_PEAK_ADAPTATION);
 
   auto settings = Settings();
   settings.hdrOutputPreference = HdrOutputPreference::FORCE_SDR;
@@ -252,8 +255,9 @@ TEST(TestVideoColorPolicy, Hdr10DirectToneMappedAndUnsupportedPathsAreDistinct)
   settings.toneMapParameter = 2.25F;
   result = Resolve(Source(VideoSourceClassification::HDR10), Renderer(), HdrDisplay(), settings);
   EXPECT_EQ(result.processing.toneMap, ToneMapMode::HDR_TO_SDR);
-  EXPECT_EQ(result.processing.toneMapMethod, VideoToneMapMethod::HABLE);
-  EXPECT_DOUBLE_EQ(result.processing.toneMapParameter, 2.25);
+  EXPECT_EQ(result.processing.colorMap.mode, VideoColorMapMode::EXPLICIT_TONE_MAP);
+  EXPECT_EQ(result.processing.colorMap.toneMapMethod, VideoToneMapMethod::HABLE);
+  EXPECT_DOUBLE_EQ(result.processing.colorMap.toneMapParameter, 2.25);
   EXPECT_EQ(result.desiredOutput.encoding, OutputEncoding::SDR_BT709);
 
   auto renderer = Renderer();
@@ -313,6 +317,7 @@ TEST(TestVideoColorPolicy, Hdr10PlusProcessingNativeAndStaticFallbackAreExplicit
   auto source = Source(VideoSourceClassification::HDR10_PLUS);
   auto result = Resolve(source);
   EXPECT_EQ(result.processing.dynamicMetadata, DynamicMetadataMode::PROCESS);
+  EXPECT_EQ(result.processing.colorMap.mode, VideoColorMapMode::DISPLAY_PEAK_ADAPTATION);
   EXPECT_EQ(result.processing.fallback.mode, VideoColorFallbackMode::STATIC_HDR10);
   EXPECT_TRUE(HasFallbackTrigger(result.processing.fallback.allowedTriggers,
                                  VideoColorFallbackTrigger::METADATA_MAPPING_FAILURE));
@@ -423,6 +428,13 @@ TEST(TestVideoColorPolicy, Profile5RequiresUsableRpuAndMandatoryReshape)
   result = Resolve(source, Renderer(), SdrDisplay(), noP5ToneMap);
   EXPECT_EQ(result.disposition, PolicyDisposition::UNSUPPORTED);
   EXPECT_EQ(result.reason, PolicyReason::TONE_MAPPING_UNAVAILABLE);
+
+  result = Resolve(source, Renderer(), SdrDisplay(), Settings());
+  EXPECT_EQ(result.disposition, PolicyDisposition::SUPPORTED);
+  EXPECT_EQ(result.desiredOutput.encoding, OutputEncoding::SDR_BT709);
+  EXPECT_EQ(result.processing.colorMap.mode, VideoColorMapMode::EXPLICIT_TONE_MAP);
+  EXPECT_EQ(result.processing.colorMap.toneMapMethod, VideoToneMapMethod::REINHARD);
+  EXPECT_EQ(result.processing.fallback.mode, VideoColorFallbackMode::NONE);
 }
 
 TEST(TestVideoColorPolicy, Profile5NativePathIsExplicit)
@@ -464,18 +476,21 @@ TEST(TestVideoColorPolicy, Profile81RecordsApplyAndSkip)
   const auto source = Source(VideoSourceClassification::DOLBY_VISION_PROFILE_8_1);
   auto result = Resolve(source);
   EXPECT_EQ(result.processing.dolbyVisionReshape, DolbyVisionReshapeMode::OPTIONAL_APPLY);
+  EXPECT_EQ(result.processing.colorMap.mode, VideoColorMapMode::DISPLAY_PEAK_ADAPTATION);
   EXPECT_EQ(result.processing.fallback.mode, VideoColorFallbackMode::COMPATIBLE_DV_BASE);
 
   auto settings = Settings();
   settings.p81ReshapePreference = DolbyVisionReshapePreference::APPLY;
   result = Resolve(source, Renderer(), HdrDisplay(), settings);
   EXPECT_EQ(result.processing.dolbyVisionReshape, DolbyVisionReshapeMode::OPTIONAL_APPLY);
+  EXPECT_EQ(result.processing.colorMap.mode, VideoColorMapMode::DISPLAY_PEAK_ADAPTATION);
   EXPECT_EQ(result.processing.fallback.mode, VideoColorFallbackMode::NONE);
 
   settings.p81ReshapePreference = DolbyVisionReshapePreference::SKIP;
   result = Resolve(source, Renderer(), HdrDisplay(), settings);
   EXPECT_EQ(result.disposition, PolicyDisposition::SAFE_FALLBACK);
   EXPECT_EQ(result.processing.dolbyVisionReshape, DolbyVisionReshapeMode::OPTIONAL_SKIP);
+  EXPECT_EQ(result.processing.colorMap.mode, VideoColorMapMode::DISPLAY_PEAK_ADAPTATION);
   EXPECT_EQ(result.processing.fallback.mode, VideoColorFallbackMode::NONE);
 
   auto renderer = Renderer();
@@ -504,6 +519,16 @@ TEST(TestVideoColorPolicy, Profile81RecordsApplyAndSkip)
     result = Resolve(missingSource, Renderer(), HdrDisplay(), settings);
     EXPECT_EQ(result.disposition, PolicyDisposition::UNSUPPORTED);
   }
+}
+
+TEST(TestVideoColorPolicy, Profile81SdrUsesExplicitToneMapping)
+{
+  const auto result = Resolve(Source(VideoSourceClassification::DOLBY_VISION_PROFILE_8_1),
+                              Renderer(), SdrDisplay(), Settings());
+  EXPECT_EQ(result.disposition, PolicyDisposition::SUPPORTED);
+  EXPECT_EQ(result.desiredOutput.encoding, OutputEncoding::SDR_BT709);
+  EXPECT_EQ(result.processing.colorMap.mode, VideoColorMapMode::EXPLICIT_TONE_MAP);
+  EXPECT_EQ(result.processing.colorMap.toneMapMethod, VideoToneMapMethod::REINHARD);
 }
 
 TEST(TestVideoColorPolicy, UnsupportedDolbyVisionNeedsExplicitCompatibleBase)

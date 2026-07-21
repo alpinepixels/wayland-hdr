@@ -32,11 +32,12 @@ bool HasSameProcessingState(const VideoProcessingColorState& left,
                             const VideoProcessingColorState& right)
 {
   return std::tie(left.path, left.dolbyVisionReshape, left.toneMap, left.dynamicMetadata,
-                  left.toneMapMethod, left.toneMapParameter, left.fallback.mode,
-                  left.fallback.allowedTriggers) ==
+                  left.colorMap.mode, left.colorMap.toneMapMethod, left.colorMap.toneMapParameter,
+                  left.colorMap.peakDetection, left.fallback.mode, left.fallback.allowedTriggers) ==
          std::tie(right.path, right.dolbyVisionReshape, right.toneMap, right.dynamicMetadata,
-                  right.toneMapMethod, right.toneMapParameter, right.fallback.mode,
-                  right.fallback.allowedTriggers);
+                  right.colorMap.mode, right.colorMap.toneMapMethod,
+                  right.colorMap.toneMapParameter, right.colorMap.peakDetection,
+                  right.fallback.mode, right.fallback.allowedTriggers);
 }
 
 bool HasSameOutputState(const VideoOutputColorState& left, const VideoOutputColorState& right)

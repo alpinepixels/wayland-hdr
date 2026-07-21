@@ -987,8 +987,9 @@ TEST(TestRenderManagerColorState, SuccessfulSubmissionBindsExactOwnedSourceState
   volatile std::atomic_bool stop{false};
   auto policy = manager.ResolveColorPolicy(picture);
   policy.processing.toneMap = KODI::VIDEO::ToneMapMode::HDR_TO_SDR;
-  policy.processing.toneMapMethod = KODI::VIDEO::VideoToneMapMethod::HABLE;
-  policy.processing.toneMapParameter = 1.5;
+  policy.processing.colorMap.mode = KODI::VIDEO::VideoColorMapMode::EXPLICIT_TONE_MAP;
+  policy.processing.colorMap.toneMapMethod = KODI::VIDEO::VideoToneMapMethod::HABLE;
+  policy.processing.colorMap.toneMapParameter = 1.5;
   policy.processing.fallback = {KODI::VIDEO::VideoColorFallbackMode::LEGACY_DIRECT,
                                 KODI::VIDEO::VideoColorFallbackTrigger::RENDER_FAILURE};
   const auto outcome = manager.AddVideoPicture(
@@ -1010,9 +1011,9 @@ TEST(TestRenderManagerColorState, SuccessfulSubmissionBindsExactOwnedSourceState
   EXPECT_EQ(renderer.submittedColorRequest->identity.sequence, picture.identity.sequence);
   EXPECT_EQ(renderer.submittedColorRequest->handle, reservation->handle);
   EXPECT_EQ(renderer.submittedColorRequest->rendererGeneration, policy.rendererGeneration);
-  EXPECT_EQ(renderer.submittedColorRequest->processing.toneMapMethod,
+  EXPECT_EQ(renderer.submittedColorRequest->processing.colorMap.toneMapMethod,
             KODI::VIDEO::VideoToneMapMethod::HABLE);
-  EXPECT_DOUBLE_EQ(renderer.submittedColorRequest->processing.toneMapParameter, 1.5);
+  EXPECT_DOUBLE_EQ(renderer.submittedColorRequest->processing.colorMap.toneMapParameter, 1.5);
   EXPECT_EQ(renderer.submittedColorRequest->processing.fallback.mode,
             KODI::VIDEO::VideoColorFallbackMode::LEGACY_DIRECT);
   EXPECT_EQ(renderer.submittedColorRequest->visibleCrop.left, 0U);

@@ -29,11 +29,12 @@ bool SameCrop(const VideoVisibleCrop& left, const VideoVisibleCrop& right)
 bool SameProcessing(const VideoProcessingColorState& left, const VideoProcessingColorState& right)
 {
   return std::tie(left.path, left.dolbyVisionReshape, left.toneMap, left.dynamicMetadata,
-                  left.toneMapMethod, left.toneMapParameter, left.fallback.mode,
-                  left.fallback.allowedTriggers) ==
+                  left.colorMap.mode, left.colorMap.toneMapMethod, left.colorMap.toneMapParameter,
+                  left.colorMap.peakDetection, left.fallback.mode, left.fallback.allowedTriggers) ==
          std::tie(right.path, right.dolbyVisionReshape, right.toneMap, right.dynamicMetadata,
-                  right.toneMapMethod, right.toneMapParameter, right.fallback.mode,
-                  right.fallback.allowedTriggers);
+                  right.colorMap.mode, right.colorMap.toneMapMethod,
+                  right.colorMap.toneMapParameter, right.colorMap.peakDetection,
+                  right.fallback.mode, right.fallback.allowedTriggers);
 }
 
 bool SameOutput(const VideoOutputColorState& left, const VideoOutputColorState& right)
@@ -53,17 +54,33 @@ bool IsVideoColorProcessingStateValid(const VideoProcessingColorState& state)
 VideoColorProcessingInvalidReason GetVideoColorProcessingInvalidReason(
     const VideoProcessingColorState& state)
 {
-  if (!std::isfinite(state.toneMapParameter))
+  if (!std::isfinite(state.colorMap.toneMapParameter))
     return VideoColorProcessingInvalidReason::NONFINITE_TONE_MAP_PARAMETER;
-  if (state.toneMapParameter <= 0.0)
+  if (state.colorMap.toneMapParameter <= 0.0)
     return VideoColorProcessingInvalidReason::NONPOSITIVE_TONE_MAP_PARAMETER;
   if (state.path == ProcessingPath::NONE)
     return VideoColorProcessingInvalidReason::PROCESSING_PATH_UNSPECIFIED;
-  if (state.toneMap == ToneMapMode::NONE &&
-      (state.toneMapMethod != VideoToneMapMethod::OFF || state.toneMapParameter != 1.0))
+  if (state.colorMap.mode != VideoColorMapMode::LIBPLACEBO_DEFAULTS &&
+      state.colorMap.mode != VideoColorMapMode::DISPLAY_PEAK_ADAPTATION &&
+      state.colorMap.mode != VideoColorMapMode::EXPLICIT_TONE_MAP)
+    return VideoColorProcessingInvalidReason::INVALID_COLOR_MAP_MODE;
+  if (state.colorMap.peakDetection != VideoPeakDetectionMode::DISABLED)
+    return VideoColorProcessingInvalidReason::INVALID_PEAK_DETECTION_MODE;
+  if (state.colorMap.toneMapMethod != VideoToneMapMethod::OFF &&
+      state.colorMap.toneMapMethod != VideoToneMapMethod::REINHARD &&
+      state.colorMap.toneMapMethod != VideoToneMapMethod::ACES &&
+      state.colorMap.toneMapMethod != VideoToneMapMethod::HABLE)
+    return VideoColorProcessingInvalidReason::INVALID_TONE_MAP_METHOD;
+  if (state.colorMap.mode != VideoColorMapMode::EXPLICIT_TONE_MAP &&
+      (state.colorMap.toneMapMethod != VideoToneMapMethod::OFF ||
+       state.colorMap.toneMapParameter != 1.0))
     return VideoColorProcessingInvalidReason::DISABLED_TONE_MAP_NOT_CANONICAL;
-  if (state.toneMap != ToneMapMode::NONE && state.toneMapMethod == VideoToneMapMethod::OFF)
+  if (state.colorMap.mode == VideoColorMapMode::EXPLICIT_TONE_MAP &&
+      state.colorMap.toneMapMethod == VideoToneMapMethod::OFF)
     return VideoColorProcessingInvalidReason::ENABLED_TONE_MAP_METHOD_OFF;
+  if (state.colorMap.mode == VideoColorMapMode::EXPLICIT_TONE_MAP &&
+      state.toneMap == ToneMapMode::NONE)
+    return VideoColorProcessingInvalidReason::COLOR_MAP_MODE_TONE_MAP_MISMATCH;
   if (state.fallback.mode == VideoColorFallbackMode::NONE &&
       state.fallback.allowedTriggers != VideoColorFallbackTrigger::NONE)
     return VideoColorProcessingInvalidReason::FALLBACK_TRIGGERS_WITHOUT_MODE;
@@ -99,6 +116,17 @@ bool ValidateVideoColorRenderRequest(const VideoColorRenderRequest& request,
                                      const RenderFrameHandle& slotHandle,
                                      const VideoPictureIdentity& slotIdentity)
 {
+  const bool validColorMapTarget =
+      (request.desiredOutput.encoding == OutputEncoding::PQ_BT2020 &&
+       request.processing.colorMap.mode == VideoColorMapMode::DISPLAY_PEAK_ADAPTATION) ||
+      (request.desiredOutput.encoding == OutputEncoding::SDR_BT709 &&
+       ((request.source.classification == VideoSourceClassification::SDR &&
+         request.processing.colorMap.mode == VideoColorMapMode::LIBPLACEBO_DEFAULTS) ||
+        (request.source.classification != VideoSourceClassification::SDR &&
+         request.processing.colorMap.mode == VideoColorMapMode::EXPLICIT_TONE_MAP))) ||
+      (request.desiredOutput.encoding != OutputEncoding::PQ_BT2020 &&
+       request.desiredOutput.encoding != OutputEncoding::SDR_BT709);
+
   return request.IsGenerationQualified() && request.handle == slotHandle &&
          SameIdentity(request.identity, slotIdentity) &&
          request.importedLayout.IsStructurallyValid() &&
@@ -106,7 +134,7 @@ bool ValidateVideoColorRenderRequest(const VideoColorRenderRequest& request,
          request.disposition != PolicyDisposition::INVALID_INPUT &&
          request.disposition != PolicyDisposition::UNSUPPORTED &&
          request.source.IsStructurallyValid() &&
-         IsVideoColorProcessingStateValid(request.processing) &&
+         IsVideoColorProcessingStateValid(request.processing) && validColorMapTarget &&
          IsVideoColorOutputStateValid(request.desiredOutput);
 }
 

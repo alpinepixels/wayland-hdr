@@ -261,6 +261,26 @@ struct VideoColorPolicySettings
   float toneMapParameter{1.0F};
 };
 
+enum class VideoColorMapMode
+{
+  LIBPLACEBO_DEFAULTS,
+  DISPLAY_PEAK_ADAPTATION,
+  EXPLICIT_TONE_MAP,
+};
+
+enum class VideoPeakDetectionMode
+{
+  DISABLED,
+};
+
+struct VideoColorMapState
+{
+  VideoColorMapMode mode{VideoColorMapMode::LIBPLACEBO_DEFAULTS};
+  VideoToneMapMethod toneMapMethod{VideoToneMapMethod::OFF};
+  double toneMapParameter{1.0};
+  VideoPeakDetectionMode peakDetection{VideoPeakDetectionMode::DISABLED};
+};
+
 struct VideoProcessingColorState
 {
   constexpr VideoProcessingColorState() = default;
@@ -280,8 +300,7 @@ struct VideoProcessingColorState
   DolbyVisionReshapeMode dolbyVisionReshape{DolbyVisionReshapeMode::NONE};
   ToneMapMode toneMap{ToneMapMode::NONE};
   DynamicMetadataMode dynamicMetadata{DynamicMetadataMode::NONE};
-  VideoToneMapMethod toneMapMethod{VideoToneMapMethod::OFF};
-  double toneMapParameter{1.0};
+  VideoColorMapState colorMap;
   VideoColorFallbackPolicy fallback;
 };
 

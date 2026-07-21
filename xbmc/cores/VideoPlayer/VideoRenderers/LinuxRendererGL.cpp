@@ -3705,7 +3705,8 @@ void CLinuxRendererGL::LogColorRequest(CPictureBuffer& buf)
   const auto& packing = layout.packing;
   CLog::Log(LOGDEBUG,
             "COLOR-REQUEST identity={}:{}:{} handle={} source={} dvProfile={} processing={} "
-            "reshape={} dynamic={} toneMap={}/{}/{} fallback={}/{} layout={}:{}x{} "
+            "reshape={} dynamic={} toneMap={} colorMap={}/{}/{} peakDetect={} fallback={}/{} "
+            "layout={}:{}x{} "
             "semanticPlanes={} importedTextures={} libplaceboPlanes={} disposition={} reason={} "
             "packing={}/{}/{} alignment={} crop={},{},{},{} output={} generations={}/{}/{}",
             request.identity.epoch, request.identity.sequence, request.identity.timelineGeneration,
@@ -3715,15 +3716,17 @@ void CLinuxRendererGL::LogColorRequest(CPictureBuffer& buf)
             static_cast<int>(request.processing.dolbyVisionReshape),
             static_cast<int>(request.processing.dynamicMetadata),
             static_cast<int>(request.processing.toneMap),
-            static_cast<int>(request.processing.toneMapMethod), request.processing.toneMapParameter,
+            static_cast<int>(request.processing.colorMap.mode),
+            static_cast<int>(request.processing.colorMap.toneMapMethod),
+            request.processing.colorMap.toneMapParameter,
+            static_cast<int>(request.processing.colorMap.peakDetection),
             static_cast<int>(request.processing.fallback.mode),
             static_cast<unsigned int>(request.processing.fallback.allowedTriggers),
             KODI::VIDEO::ToString(layout.kind), layout.decodedWidth, layout.decodedHeight,
             layout.planeCount, request.importedLayout.importedTextureCount,
-            request.importedLayout.libplaceboPlaneCount,
-            static_cast<int>(request.disposition), static_cast<int>(request.reason),
-            packing.sampleDepth, packing.storageDepth, packing.bitShift,
-            static_cast<int>(packing.alignment), request.visibleCrop.left,
+            request.importedLayout.libplaceboPlaneCount, static_cast<int>(request.disposition),
+            static_cast<int>(request.reason), packing.sampleDepth, packing.storageDepth,
+            packing.bitShift, static_cast<int>(packing.alignment), request.visibleCrop.left,
             request.visibleCrop.top, request.visibleCrop.right, request.visibleCrop.bottom,
             static_cast<int>(request.desiredOutput.encoding), request.rendererGeneration,
             request.displayGeneration, request.settingsGeneration);
@@ -4598,18 +4601,49 @@ bool CLinuxRendererGL::RenderWithLibplacebo(int index,
         pl_render_params params = pl_render_default_params;
         params.skip_target_clearing = true;
         pl_color_map_params colorMap = pl_color_map_default_params;
-        if (buf.colorRequest &&
-            buf.colorRequest->processing.toneMap != KODI::VIDEO::ToneMapMode::NONE)
+        if (buf.colorRequest)
         {
-          switch (buf.colorRequest->processing.toneMapMethod)
+          const auto& colorMapState = buf.colorRequest->processing.colorMap;
+          switch (colorMapState.mode)
           {
-            case KODI::VIDEO::VideoToneMapMethod::REINHARD:
-              colorMap.tone_mapping_function = &pl_tone_map_reinhard;
-              colorMap.tone_constants.reinhard_contrast =
-                  buf.colorRequest->processing.toneMapParameter;
+            case KODI::VIDEO::VideoColorMapMode::LIBPLACEBO_DEFAULTS:
+            case KODI::VIDEO::VideoColorMapMode::DISPLAY_PEAK_ADAPTATION:
               break;
-            case KODI::VIDEO::VideoToneMapMethod::HABLE:
-              colorMap.tone_mapping_function = &pl_tone_map_hable;
+            case KODI::VIDEO::VideoColorMapMode::EXPLICIT_TONE_MAP:
+              switch (colorMapState.toneMapMethod)
+              {
+                case KODI::VIDEO::VideoToneMapMethod::REINHARD:
+                  colorMap.tone_mapping_function = &pl_tone_map_reinhard;
+                  colorMap.tone_constants.reinhard_contrast = colorMapState.toneMapParameter;
+                  break;
+                case KODI::VIDEO::VideoToneMapMethod::HABLE:
+                  colorMap.tone_mapping_function = &pl_tone_map_hable;
+                  break;
+                default:
+                  m_lastColorRenderFailure =
+                      KODI::VIDEO::VideoColorRenderStatus::METADATA_MAPPING_FAILURE;
+                  m_lastColorExecutionReason =
+                      KODI::VIDEO::RENDERER::ColorExecutionReason::INVALID_PROCESSING_STATE;
+                  m_lastColorExecutionStage =
+                      KODI::VIDEO::RENDERER::ColorExecutionStage::SOURCE_TRANSLATION;
+                  pl_tex_destroy(gpu, &targetWrapped);
+                  goto restore;
+              }
+              break;
+            default:
+              m_lastColorRenderFailure =
+                  KODI::VIDEO::VideoColorRenderStatus::METADATA_MAPPING_FAILURE;
+              m_lastColorExecutionReason =
+                  KODI::VIDEO::RENDERER::ColorExecutionReason::INVALID_PROCESSING_STATE;
+              m_lastColorExecutionStage =
+                  KODI::VIDEO::RENDERER::ColorExecutionStage::SOURCE_TRANSLATION;
+              pl_tex_destroy(gpu, &targetWrapped);
+              goto restore;
+          }
+          switch (colorMapState.peakDetection)
+          {
+            case KODI::VIDEO::VideoPeakDetectionMode::DISABLED:
+              params.peak_detect_params = nullptr;
               break;
             default:
               m_lastColorRenderFailure =
@@ -4729,11 +4763,11 @@ KODI::VIDEO::VideoColorRenderResult CLinuxRendererGL::ExecuteColorRenderRequest(
       request.desiredOutput.encoding == KODI::VIDEO::OutputEncoding::NATIVE_DOLBY_VISION ||
       request.desiredOutput.encoding == KODI::VIDEO::OutputEncoding::HLG_BT2020 ||
       request.processing.dynamicMetadata == KODI::VIDEO::DynamicMetadataMode::NATIVE_OUTPUT ||
-      request.processing.toneMapMethod == KODI::VIDEO::VideoToneMapMethod::ACES ||
-      (request.processing.toneMapMethod == KODI::VIDEO::VideoToneMapMethod::HABLE &&
-       request.processing.toneMapParameter != 1.0) ||
-      (request.processing.toneMapMethod == KODI::VIDEO::VideoToneMapMethod::REINHARD &&
-       request.processing.toneMapParameter >= 1.0))
+      request.processing.colorMap.toneMapMethod == KODI::VIDEO::VideoToneMapMethod::ACES ||
+      (request.processing.colorMap.toneMapMethod == KODI::VIDEO::VideoToneMapMethod::HABLE &&
+       request.processing.colorMap.toneMapParameter != 1.0) ||
+      (request.processing.colorMap.toneMapMethod == KODI::VIDEO::VideoToneMapMethod::REINHARD &&
+       request.processing.colorMap.toneMapParameter >= 1.0))
   {
     m_lastColorExecutionReason =
         KODI::VIDEO::RENDERER::ColorExecutionReason::INVALID_PROCESSING_STATE;

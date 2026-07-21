@@ -62,16 +62,16 @@ VideoColorPolicyResult Result(const VideoSourceColorState& source,
   result.disposition = disposition;
   result.reason = reason;
   result.processing = processing;
-  if (result.processing.toneMap == ToneMapMode::NONE)
+  if (output == OutputEncoding::PQ_BT2020)
+    result.processing.colorMap.mode = VideoColorMapMode::DISPLAY_PEAK_ADAPTATION;
+  else if (result.processing.toneMap != ToneMapMode::NONE)
   {
-    result.processing.toneMapMethod = VideoToneMapMethod::OFF;
-    result.processing.toneMapParameter = 1.0;
+    result.processing.colorMap.mode = VideoColorMapMode::EXPLICIT_TONE_MAP;
+    result.processing.colorMap.toneMapMethod = settings.toneMapMethod;
+    result.processing.colorMap.toneMapParameter = settings.toneMapParameter;
   }
   else
-  {
-    result.processing.toneMapMethod = settings.toneMapMethod;
-    result.processing.toneMapParameter = settings.toneMapParameter;
-  }
+    result.processing.colorMap.mode = VideoColorMapMode::LIBPLACEBO_DEFAULTS;
   result.desiredOutput.encoding = output;
   result.desiredOutput.mode = OutputMode(output);
   if (output == OutputEncoding::PQ_BT2020 || output == OutputEncoding::HLG_BT2020 ||

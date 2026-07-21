@@ -44,8 +44,9 @@ VideoColorRenderRequest MakeRequest()
       2, 2, {{{1, 0, 0}, {2, 1, 1}, {}}}, {10, 16, 6, VideoSamplePacking::MSB_ALIGNED}};
   request.processing.path = ProcessingPath::COLOR_PROCESSOR;
   request.processing.toneMap = ToneMapMode::HDR_TO_SDR;
-  request.processing.toneMapMethod = VideoToneMapMethod::HABLE;
-  request.processing.toneMapParameter = 1.25;
+  request.processing.colorMap.mode = VideoColorMapMode::EXPLICIT_TONE_MAP;
+  request.processing.colorMap.toneMapMethod = VideoToneMapMethod::HABLE;
+  request.processing.colorMap.toneMapParameter = 1.25;
   request.desiredOutput.encoding = OutputEncoding::SDR_BT709;
   request.desiredOutput.mode = VideoOutputMode::SDR;
   return request;
@@ -102,6 +103,8 @@ TEST(TestVideoColorRenderExecution, QualifiedPqOutputRequiresOwnedTargetLuminanc
   auto request = MakeRequest();
   request.desiredOutput.encoding = OutputEncoding::PQ_BT2020;
   request.desiredOutput.mode = VideoOutputMode::HDR_PQ;
+  request.processing.toneMap = ToneMapMode::NONE;
+  request.processing.colorMap = {VideoColorMapMode::DISPLAY_PEAK_ADAPTATION};
   request.desiredOutput.targetPeakLuminanceNits = 1000.0F;
   request.desiredOutput.minimumLuminanceNits = 0.001F;
   request.desiredOutput.luminanceSource = HdrOutputLuminanceSource::PLATFORM_FALLBACK;
@@ -146,6 +149,7 @@ TEST(TestVideoColorRenderExecution, ValidHdr10PassthroughProcessingValidates)
 {
   auto request = MakeRequest();
   request.processing = {ProcessingPath::DIRECT};
+  request.processing.colorMap.mode = VideoColorMapMode::DISPLAY_PEAK_ADAPTATION;
   request.processing.fallback = {VideoColorFallbackMode::LEGACY_DIRECT,
                                  VideoColorFallbackTrigger::RENDER_FAILURE};
   request.desiredOutput.encoding = OutputEncoding::PQ_BT2020;
@@ -155,6 +159,27 @@ TEST(TestVideoColorRenderExecution, ValidHdr10PassthroughProcessingValidates)
   EXPECT_EQ(GetVideoColorProcessingInvalidReason(request.processing),
             VideoColorProcessingInvalidReason::NONE);
   EXPECT_TRUE(ValidateVideoColorRenderRequest(request, request.handle, request.identity));
+}
+
+TEST(TestVideoColorRenderExecution, RejectsContradictoryColorMapStates)
+{
+  auto request = MakeRequest();
+  request.processing.colorMap.mode = VideoColorMapMode::LIBPLACEBO_DEFAULTS;
+  EXPECT_FALSE(IsVideoColorProcessingStateValid(request.processing));
+
+  request.processing.colorMap.mode = VideoColorMapMode::EXPLICIT_TONE_MAP;
+  request.processing.colorMap.toneMapMethod = VideoToneMapMethod::OFF;
+  EXPECT_FALSE(IsVideoColorProcessingStateValid(request.processing));
+
+  request.processing.colorMap.toneMapMethod = VideoToneMapMethod::HABLE;
+  request.processing.colorMap.peakDetection = static_cast<VideoPeakDetectionMode>(1);
+  EXPECT_EQ(GetVideoColorProcessingInvalidReason(request.processing),
+            VideoColorProcessingInvalidReason::INVALID_PEAK_DETECTION_MODE);
+
+  request.processing.colorMap.peakDetection = VideoPeakDetectionMode::DISABLED;
+  request.processing.colorMap.toneMapMethod = static_cast<VideoToneMapMethod>(99);
+  EXPECT_EQ(GetVideoColorProcessingInvalidReason(request.processing),
+            VideoColorProcessingInvalidReason::INVALID_TONE_MAP_METHOD);
 }
 
 TEST(TestVideoColorRenderExecution, DefaultProcessingReportsUnspecifiedPath)
@@ -287,7 +312,7 @@ TEST(TestVideoColorRenderExecution, CacheKeyTracksExecutionButIgnoresFrameMetada
   ++changed.contextGeneration;
   EXPECT_FALSE(HasSameVideoColorTargetCacheKey(original, changed));
   changed = original;
-  changed.processing.toneMapParameter = 2.0;
+  changed.processing.colorMap.toneMapParameter = 2.0;
   EXPECT_FALSE(HasSameVideoColorTargetCacheKey(original, changed));
   changed = original;
   ++changed.handle.generation;
