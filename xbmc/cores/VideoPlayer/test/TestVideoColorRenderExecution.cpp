@@ -281,7 +281,7 @@ TEST(TestVideoColorRenderExecution, CacheKeyTracksExecutionButIgnoresFrameMetada
 
   changed.output.staticMetadata.contentLight = VideoContentLightMetadata{1000, 400};
   EXPECT_TRUE(HasSameVideoColorTargetCacheKey(original, changed));
-  request.source.dolbyVisionLuminance = {true, 7, 3079, 0.75F};
+  request.source.dolbyVisionLuminance = {true, 7, 3079, 0.75F, std::nullopt};
   EXPECT_TRUE(HasSameVideoColorTargetCacheKey(original, MakeKey(request)));
   changed = original;
   ++changed.contextGeneration;
@@ -440,6 +440,8 @@ TEST(TestVideoColorRenderExecution, ColorSpaceContractLogsOnlySemanticChanges)
   first.ownedSourceMinimumPq = 64;
   first.ownedSourceMaximumPq = 3079;
   first.ownedMaximumPqY = 0.75F;
+  first.sourceAveragePqY = 0.25F;
+  first.ownedAveragePqY = 0.25F;
   first.desiredOutput = OutputEncoding::PQ_BT2020;
   first.outputMode = VideoOutputMode::HDR_PQ;
   first.targetMaxLuma = 750.0F;
@@ -453,6 +455,11 @@ TEST(TestVideoColorRenderExecution, ColorSpaceContractLogsOnlySemanticChanges)
 
   auto changed = first;
   changed.sourceMaxPqY = 0.8F;
+  EXPECT_TRUE(RENDERER::RecordColorSpaceContractDiagnostic(recorded, changed));
+  EXPECT_FALSE(RENDERER::RecordColorSpaceContractDiagnostic(recorded, changed));
+
+  changed.sourceAveragePqY = 0.2F;
+  changed.ownedAveragePqY = 0.2F;
   EXPECT_TRUE(RENDERER::RecordColorSpaceContractDiagnostic(recorded, changed));
   EXPECT_FALSE(RENDERER::RecordColorSpaceContractDiagnostic(recorded, changed));
 

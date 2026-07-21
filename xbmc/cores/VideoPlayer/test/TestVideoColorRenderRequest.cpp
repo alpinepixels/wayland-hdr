@@ -29,7 +29,7 @@ TEST(TestVideoColorRenderRequest, OwnsDynamicPayloadsAndCrop)
 {
   VideoSourceColorState source;
   source.dynamicMetadata.hdr10Plus.payload = {1, 2, 3};
-  source.dolbyVisionLuminance = {true, 7, 3079, 0.75F};
+  source.dolbyVisionLuminance = {true, 7, 3079, 0.75F, std::nullopt};
   source.dolbyVisionReshape.status = DolbyVisionReshapeStatus::INVALID;
   source.dolbyVisionReshape.components[0].pivots = {0.0, 0.5, 1.0};
 
@@ -84,7 +84,7 @@ TEST(TestVideoColorRenderRequest, DolbyVisionProfilesRetainOwnedLuminance)
   {
     VideoSourceColorState source;
     source.classification = classification;
-    source.dolbyVisionLuminance = {true, 7, 3079, 0.75F};
+    source.dolbyVisionLuminance = {true, 7, 3079, 0.75F, 0.25F};
 
     VideoColorRenderRequest request;
     request.source = source;
@@ -96,5 +96,7 @@ TEST(TestVideoColorRenderRequest, DolbyVisionProfilesRetainOwnedLuminance)
     EXPECT_EQ(request.source.dolbyVisionLuminance.sourceMaximumPq, 3079);
     ASSERT_TRUE(request.source.dolbyVisionLuminance.maximumPqY);
     EXPECT_FLOAT_EQ(*request.source.dolbyVisionLuminance.maximumPqY, 0.75F);
+    ASSERT_TRUE(request.source.dolbyVisionLuminance.averagePqY);
+    EXPECT_FLOAT_EQ(*request.source.dolbyVisionLuminance.averagePqY, 0.25F);
   }
 }

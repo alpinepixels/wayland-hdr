@@ -171,37 +171,47 @@ TEST(TestVideoColorState, DolbyVisionReshapeRejectsMalformedOwnedMappings)
 
 TEST(TestVideoColorState, DolbyVisionLuminanceValidationAndEqualityAreFrameLocal)
 {
-  DolbyVisionLuminanceState luminance{true, 7, 3079, 0.75F};
+  DolbyVisionLuminanceState luminance{true, 7, 3079, 0.75F, 0.25F};
   EXPECT_TRUE(luminance.IsStructurallyValid());
 
   luminance.sourceMinimumPq = 3080;
   EXPECT_FALSE(luminance.IsStructurallyValid());
-  luminance = {true, 0, 4096, std::nullopt};
+  luminance = {true, 0, 4096, std::nullopt, std::nullopt};
   EXPECT_FALSE(luminance.IsStructurallyValid());
-  luminance = {true, 0, 4095, std::numeric_limits<float>::infinity()};
+  luminance = {true, 0, 4095, std::numeric_limits<float>::infinity(), std::nullopt};
   EXPECT_FALSE(luminance.IsStructurallyValid());
   luminance.maximumPqY = -0.01F;
   EXPECT_FALSE(luminance.IsStructurallyValid());
   luminance.maximumPqY = 1.01F;
   EXPECT_FALSE(luminance.IsStructurallyValid());
+  luminance = {true, 0, 4095, 0.75F, std::numeric_limits<float>::infinity()};
+  EXPECT_FALSE(luminance.IsStructurallyValid());
+  luminance.averagePqY = -0.01F;
+  EXPECT_FALSE(luminance.IsStructurallyValid());
+  luminance.averagePqY = 1.01F;
+  EXPECT_FALSE(luminance.IsStructurallyValid());
 
-  const DolbyVisionLuminanceState original{true, 7, 3079, 0.75F};
+  const DolbyVisionLuminanceState original{true, 7, 3079, 0.75F, 0.25F};
   auto changed = original;
   changed.sourceMaximumPq = 3080;
   EXPECT_FALSE(HasSameDolbyVisionLuminanceState(original, changed));
   changed = original;
   changed.maximumPqY = 0.5F;
   EXPECT_FALSE(HasSameDolbyVisionLuminanceState(original, changed));
+  changed = original;
+  changed.averagePqY = 0.125F;
+  EXPECT_FALSE(HasSameDolbyVisionLuminanceState(original, changed));
 }
 
 TEST(TestVideoColorState, NonDolbyVisionCannotRetainDolbyVisionLuminance)
 {
   VideoSourceColorState state = ValidHdr10State();
-  state.dolbyVisionLuminance = {true, 7, 3079, 0.75F};
+  state.dolbyVisionLuminance = {true, 7, 3079, 0.75F, 0.25F};
   EXPECT_FALSE(state.IsStructurallyValid());
   state.Reset();
   EXPECT_FALSE(state.dolbyVisionLuminance.present);
   EXPECT_FALSE(state.dolbyVisionLuminance.maximumPqY);
+  EXPECT_FALSE(state.dolbyVisionLuminance.averagePqY);
 }
 
 TEST(TestVideoColorState, PqAndHlgEncodingsAreDifferent)

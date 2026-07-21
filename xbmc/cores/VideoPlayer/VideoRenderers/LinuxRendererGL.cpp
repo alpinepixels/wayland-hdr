@@ -3876,9 +3876,11 @@ void CLinuxRendererGL::LogColorSpaceContract(const CPictureBuffer& buf,
       image.color.hdr.max_cll,
       image.color.hdr.max_fall,
       image.color.hdr.max_pq_y,
+      image.color.hdr.avg_pq_y,
       luminance.sourceMinimumPq,
       luminance.sourceMaximumPq,
       luminance.maximumPqY,
+      luminance.averagePqY,
       request.desiredOutput.encoding,
       request.desiredOutput.mode,
       static_cast<int>(target.repr.sys),
@@ -3915,7 +3917,7 @@ void CLinuxRendererGL::LogColorSpaceContract(const CPictureBuffer& buf,
 
   CLog::Log(LOGDEBUG,
             "COLOR-SPACE-CONTRACT source={}/{} repr={}/{}/{}/{}/{} color={}/{} "
-            "hdr={}/{}/{}/{}/{} ownedPq={}/{}/{} targetOutput={}/{} targetRepr={}/{} "
+            "hdr={}/{}/{}/{}/{}/{} ownedPq={}/{}/{}/{} targetOutput={}/{} targetRepr={}/{} "
             "targetColor={}/{} targetHdr={}/{}/{}/{}/{} desiredPeak={} targetMaxSource={} "
             "passthroughHDR={} qualifiedHdrOutput={} displayPeak={} sourceMastering={}/{} "
             "desiredMastering={}/{} "
@@ -3925,8 +3927,9 @@ void CLinuxRendererGL::LogColorSpaceContract(const CPictureBuffer& buf,
             diagnostic.sourceColorDepth, diagnostic.sourceBitShift, diagnostic.sourcePrimaries,
             diagnostic.sourceTransfer, diagnostic.sourceMinLuma, diagnostic.sourceMaxLuma,
             diagnostic.sourceMaxCll, diagnostic.sourceMaxFall, diagnostic.sourceMaxPqY,
-            diagnostic.ownedSourceMinimumPq, diagnostic.ownedSourceMaximumPq,
-            optionalFloat(diagnostic.ownedMaximumPqY), static_cast<int>(diagnostic.desiredOutput),
+            diagnostic.sourceAveragePqY, diagnostic.ownedSourceMinimumPq,
+            diagnostic.ownedSourceMaximumPq, optionalFloat(diagnostic.ownedMaximumPqY),
+            optionalFloat(diagnostic.ownedAveragePqY), static_cast<int>(diagnostic.desiredOutput),
             static_cast<int>(diagnostic.outputMode), diagnostic.targetSystem,
             diagnostic.targetLevels, diagnostic.targetPrimaries, diagnostic.targetTransfer,
             diagnostic.targetMinLuma, diagnostic.targetMaxLuma, diagnostic.targetMaxCll,
@@ -4164,6 +4167,8 @@ bool CLinuxRendererGL::BuildLibplaceboSourceFrame(CPictureBuffer& buf,
           pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, luminance.sourceMaximumPq / 4095.0F);
       if (luminance.maximumPqY)
         image.color.hdr.max_pq_y = *luminance.maximumPqY;
+      if (luminance.averagePqY)
+        image.color.hdr.avg_pq_y = *luminance.averagePqY;
     }
 
 #ifdef PL_HAVE_LAV_HDR

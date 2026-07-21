@@ -322,6 +322,7 @@ struct DolbyVisionLuminanceState
   uint16_t sourceMinimumPq{0};
   uint16_t sourceMaximumPq{0};
   std::optional<float> maximumPqY;
+  std::optional<float> averagePqY;
 
   [[nodiscard]] bool IsStructurallyValid() const;
 };

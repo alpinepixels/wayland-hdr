@@ -324,9 +324,11 @@ struct ColorSpaceContractDiagnostic
   float sourceMaxCll{0.0F};
   float sourceMaxFall{0.0F};
   float sourceMaxPqY{0.0F};
+  float sourceAveragePqY{0.0F};
   uint16_t ownedSourceMinimumPq{0};
   uint16_t ownedSourceMaximumPq{0};
   std::optional<float> ownedMaximumPqY;
+  std::optional<float> ownedAveragePqY;
   OutputEncoding desiredOutput{OutputEncoding::INVALID};
   VideoOutputMode outputMode{VideoOutputMode::INVALID};
   int targetSystem{0};

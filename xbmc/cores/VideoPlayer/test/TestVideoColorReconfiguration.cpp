@@ -226,9 +226,21 @@ TEST(TestVideoColorReconfiguration, ReshapePayloadIsFrameMetadataNotProcessingPo
 TEST(TestVideoColorReconfiguration, DolbyVisionMaximumPqIsFrameMetadataOnly)
 {
   auto current = State();
-  current.frameMetadata.dolbyVisionLuminance = {true, 7, 3079, 0.5F};
+  current.frameMetadata.dolbyVisionLuminance = {true, 7, 3079, 0.5F, std::nullopt};
   auto proposed = current;
   proposed.frameMetadata.dolbyVisionLuminance.maximumPqY = 0.75F;
+
+  ExpectOnly(ClassifyVideoColorReconfiguration(current, proposed),
+             ColorReconfigurationClass::FRAME_METADATA_UPDATE, ColorReconfigurationClass::NONE,
+             ColorReconfigurationClass::NONE, ColorReconfigurationClass::NONE);
+}
+
+TEST(TestVideoColorReconfiguration, DolbyVisionAveragePqIsFrameMetadataOnly)
+{
+  auto current = State();
+  current.frameMetadata.dolbyVisionLuminance = {true, 7, 3079, 0.75F, 0.2F};
+  auto proposed = current;
+  proposed.frameMetadata.dolbyVisionLuminance.averagePqY = 0.25F;
 
   ExpectOnly(ClassifyVideoColorReconfiguration(current, proposed),
              ColorReconfigurationClass::FRAME_METADATA_UPDATE, ColorReconfigurationClass::NONE,

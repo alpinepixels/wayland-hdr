@@ -322,12 +322,14 @@ bool DolbyVisionReshapeState::IsComplete() const
 bool DolbyVisionLuminanceState::IsStructurallyValid() const
 {
   if (!present)
-    return sourceMinimumPq == 0 && sourceMaximumPq == 0 && !maximumPqY;
+    return sourceMinimumPq == 0 && sourceMaximumPq == 0 && !maximumPqY && !averagePqY;
 
   if (sourceMinimumPq > 4095 || sourceMaximumPq > 4095 || sourceMinimumPq > sourceMaximumPq)
     return false;
 
-  return !maximumPqY || (std::isfinite(*maximumPqY) && *maximumPqY >= 0.0F && *maximumPqY <= 1.0F);
+  const auto isValidPq = [](const std::optional<float>& value)
+  { return !value || (std::isfinite(*value) && *value >= 0.0F && *value <= 1.0F); };
+  return isValidPq(maximumPqY) && isValidPq(averagePqY);
 }
 
 bool DolbyVisionSourceDescription::IsStructurallyValid() const
@@ -475,8 +477,10 @@ bool HasSameDolbyVisionReshapeState(const DolbyVisionReshapeState& left,
 bool HasSameDolbyVisionLuminanceState(const DolbyVisionLuminanceState& left,
                                       const DolbyVisionLuminanceState& right)
 {
-  return std::tie(left.present, left.sourceMinimumPq, left.sourceMaximumPq, left.maximumPqY) ==
-         std::tie(right.present, right.sourceMinimumPq, right.sourceMaximumPq, right.maximumPqY);
+  return std::tie(left.present, left.sourceMinimumPq, left.sourceMaximumPq, left.maximumPqY,
+                  left.averagePqY) == std::tie(right.present, right.sourceMinimumPq,
+                                               right.sourceMaximumPq, right.maximumPqY,
+                                               right.averagePqY);
 }
 
 bool HasSameSemanticSourceState(const VideoSourceColorState& left,

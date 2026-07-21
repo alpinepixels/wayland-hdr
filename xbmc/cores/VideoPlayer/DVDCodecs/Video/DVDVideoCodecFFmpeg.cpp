@@ -1174,6 +1174,9 @@ bool CDVDVideoCodecFFmpeg::GetPictureCommon(VideoPicture* pVideoPicture)
         if (sourceColorState.dolbyVisionLuminance.present && std::isfinite(hdr.max_pq_y) &&
             hdr.max_pq_y >= 0.0F && hdr.max_pq_y <= 1.0F)
           sourceColorState.dolbyVisionLuminance.maximumPqY = hdr.max_pq_y;
+        if (sourceColorState.dolbyVisionLuminance.present && std::isfinite(hdr.avg_pq_y) &&
+            hdr.avg_pq_y >= 0.0F && hdr.avg_pq_y <= 1.0F)
+          sourceColorState.dolbyVisionLuminance.averagePqY = hdr.avg_pq_y;
       }
 #endif
     }

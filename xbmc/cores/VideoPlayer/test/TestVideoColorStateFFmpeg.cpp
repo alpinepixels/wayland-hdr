@@ -98,11 +98,22 @@ void AddValidHdr10Plus(AVFrame& frame)
   metadata->params[0].fraction_bright_pixels = {0, 1};
 }
 
-void AddParsedDoviMetadata(AVFrame& frame, int64_t linearCoefficient = 2)
+void AddParsedDoviMetadata(AVFrame& frame,
+                           int64_t linearCoefficient = 2,
+                           uint16_t maximumPq = 3079,
+                           uint16_t averagePq = 1024)
 {
   size_t size = 0;
   AVDOVIMetadata* metadata = av_dovi_metadata_alloc(&size);
   ASSERT_NE(metadata, nullptr);
+  const size_t baseSize = size;
+  metadata = static_cast<AVDOVIMetadata*>(av_realloc_f(metadata, 1, size + sizeof(AVDOVIDmData)));
+  ASSERT_NE(metadata, nullptr);
+  std::memset(reinterpret_cast<uint8_t*>(metadata) + baseSize, 0, sizeof(AVDOVIDmData));
+  metadata->ext_block_offset = baseSize;
+  metadata->ext_block_size = sizeof(AVDOVIDmData);
+  metadata->num_ext_blocks = 1;
+  size += sizeof(AVDOVIDmData);
   AVDOVIRpuDataHeader* header = av_dovi_get_header(metadata);
   header->bl_bit_depth = 10;
   header->el_bit_depth = 10;
@@ -123,6 +134,10 @@ void AddParsedDoviMetadata(AVFrame& frame, int64_t linearCoefficient = 2)
   AVDOVIColorMetadata* color = av_dovi_get_color(metadata);
   color->source_min_pq = 7;
   color->source_max_pq = 3079;
+  AVDOVIDmData* level1 = av_dovi_get_ext(metadata, 0);
+  level1->level = 1;
+  level1->l1.max_pq = maximumPq;
+  level1->l1.avg_pq = averagePq;
   for (AVRational& coefficient : color->ycc_to_rgb_matrix)
     coefficient = {0, 1};
   for (AVRational& coefficient : color->ycc_to_rgb_offset)
@@ -666,6 +681,10 @@ TEST(TestVideoColorStateFFmpeg, NormalizesOwnedDolbyVisionReshapeAndStoragePacki
   ASSERT_TRUE(state.dolbyVisionLuminance.present);
   EXPECT_EQ(state.dolbyVisionLuminance.sourceMinimumPq, 7);
   EXPECT_EQ(state.dolbyVisionLuminance.sourceMaximumPq, 3079);
+  ASSERT_TRUE(state.dolbyVisionLuminance.maximumPqY);
+  EXPECT_FLOAT_EQ(*state.dolbyVisionLuminance.maximumPqY, 3079.0F / 4095.0F);
+  ASSERT_TRUE(state.dolbyVisionLuminance.averagePqY);
+  EXPECT_FLOAT_EQ(*state.dolbyVisionLuminance.averagePqY, 1024.0F / 4095.0F);
   EXPECT_EQ(state.dolbyVisionReshape.baseLayerBitDepth, 10);
   EXPECT_EQ(state.dolbyVisionReshape.outputBitDepth, 12);
   ASSERT_EQ(state.dolbyVisionReshape.components[0].pivots.size(), 2U);
@@ -674,11 +693,15 @@ TEST(TestVideoColorStateFFmpeg, NormalizesOwnedDolbyVisionReshapeAndStoragePacki
 
   auto copy = state;
   copy.dolbyVisionLuminance.sourceMaximumPq = 2048;
+  copy.dolbyVisionLuminance.averagePqY = 0.5F;
   copy.dolbyVisionReshape.components[0].pivots[0] = 0.25;
   EXPECT_EQ(state.dolbyVisionLuminance.sourceMaximumPq, 3079);
+  ASSERT_TRUE(state.dolbyVisionLuminance.averagePqY);
+  EXPECT_FLOAT_EQ(*state.dolbyVisionLuminance.averagePqY, 1024.0F / 4095.0F);
   EXPECT_DOUBLE_EQ(state.dolbyVisionReshape.components[0].pivots[0], 0.0);
   state.Reset();
   EXPECT_FALSE(state.dolbyVisionLuminance.present);
+  EXPECT_FALSE(state.dolbyVisionLuminance.averagePqY);
   EXPECT_EQ(state.dolbyVisionReshape.status, DolbyVisionReshapeStatus::ABSENT);
 }
 
@@ -696,6 +719,25 @@ TEST(TestVideoColorStateFFmpeg, MissingAndMalformedDoviMetadataHaveNoOwnedLumina
   ASSERT_NE(AddSideData(*input.frame, AV_FRAME_DATA_DOVI_METADATA, 1), nullptr);
   state = BuildVideoSourceColorState(*input.frame, *input.codec, input.stream);
   EXPECT_FALSE(state.dolbyVisionLuminance.present);
+}
+
+TEST(TestVideoColorStateFFmpeg, TruncatedDoviLevel1DoesNotProduceOwnedLuminance)
+{
+  FrameContext input;
+  input.SetPq();
+  SetDoviConfig(input.stream, 5, 0);
+  AddRpu(*input.frame, {1, 2, 3});
+  AddParsedDoviMetadata(*input.frame);
+
+  AVFrameSideData* sideData = av_frame_get_side_data(input.frame, AV_FRAME_DATA_DOVI_METADATA);
+  ASSERT_NE(sideData, nullptr);
+  auto* metadata = reinterpret_cast<AVDOVIMetadata*>(sideData->data);
+  metadata->ext_block_size = 1;
+
+  const auto state = BuildVideoSourceColorState(*input.frame, *input.codec, input.stream);
+  EXPECT_FALSE(state.dolbyVisionLuminance.present);
+  EXPECT_EQ(state.dolbyVisionReshape.status, DolbyVisionReshapeStatus::INVALID);
+  EXPECT_EQ(state.dynamicMetadata.dolbyVisionRpu.status, DynamicMetadataStatus::MALFORMED);
 }
 
 TEST(TestVideoColorStateFFmpeg, ConsecutiveDolbyVisionFramesOwnIndependentReshapeMappings)

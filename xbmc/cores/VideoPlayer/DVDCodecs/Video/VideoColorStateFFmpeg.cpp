@@ -110,6 +110,11 @@ DolbyVisionLuminanceState CopyDoviLuminanceState(const AVFrameSideData* sideData
   result.present = true;
   result.sourceMinimumPq = color->source_min_pq;
   result.sourceMaximumPq = color->source_max_pq;
+  if (const AVDOVIDmData* level1 = av_dovi_find_level(metadata, 1))
+  {
+    result.maximumPqY = level1->l1.max_pq / 4095.0F;
+    result.averagePqY = level1->l1.avg_pq / 4095.0F;
+  }
   if (!result.IsStructurallyValid())
     return {};
   return result;
@@ -494,7 +499,7 @@ bool IsDoviMetadataSideDataStructurallyValid(const AVFrameSideData& sideData)
     return false;
   if (metadata->num_ext_blocks == 0)
     return true;
-  if (metadata->ext_block_size == 0 ||
+  if (metadata->ext_block_size < sizeof(AVDOVIDmData) ||
       static_cast<size_t>(metadata->num_ext_blocks) >
           std::numeric_limits<size_t>::max() / metadata->ext_block_size)
     return false;
