@@ -319,6 +319,7 @@ enum class ColorTargetPeakSource
 enum class ColorMapFunctionDiagnostic
 {
   LIBPLACEBO_DEFAULT,
+  SPLINE,
   REINHARD,
   HABLE,
   UNKNOWN,

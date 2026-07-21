@@ -152,6 +152,7 @@ LinuxColorTranslationResult CQualifiedLinuxColorTranslation::Build(
   m_renderParams = pl_render_default_params;
   m_renderParams.border = PL_CLEAR_SKIP;
   m_reshapeHash = 0;
+  m_colorMapFunction = ColorMapFunctionDiagnostic::UNKNOWN;
 
   if (!request.source.IsStructurallyValid() ||
       !IsVideoColorProcessingStateValid(request.processing) ||
@@ -325,16 +326,24 @@ LinuxColorTranslationResult CQualifiedLinuxColorTranslation::Build(
   switch (colorMap.mode)
   {
     case VideoColorMapMode::LIBPLACEBO_DEFAULTS:
+      m_colorMapFunction = ColorMapFunctionDiagnostic::LIBPLACEBO_DEFAULT;
+      break;
     case VideoColorMapMode::DISPLAY_PEAK_ADAPTATION:
+      m_colorMap.tone_mapping_function = &pl_tone_map_spline;
+      m_colorMapFunction = ColorMapFunctionDiagnostic::SPLINE;
       break;
     case VideoColorMapMode::EXPLICIT_TONE_MAP:
       if (colorMap.toneMapMethod == VideoToneMapMethod::REINHARD)
       {
         m_colorMap.tone_mapping_function = &pl_tone_map_reinhard;
         m_colorMap.tone_constants.reinhard_contrast = colorMap.toneMapParameter;
+        m_colorMapFunction = ColorMapFunctionDiagnostic::REINHARD;
       }
       else if (colorMap.toneMapMethod == VideoToneMapMethod::HABLE)
+      {
         m_colorMap.tone_mapping_function = &pl_tone_map_hable;
+        m_colorMapFunction = ColorMapFunctionDiagnostic::HABLE;
+      }
       else
         return Failure(ColorExecutionReason::INVALID_PROCESSING_STATE,
                        ColorExecutionStage::SOURCE_TRANSLATION);
@@ -363,13 +372,7 @@ bool CQualifiedLinuxColorTranslation::Render(pl_renderer renderer, RenderFunctio
 
 ColorMapFunctionDiagnostic CQualifiedLinuxColorTranslation::ColorMapFunction() const
 {
-  if (m_colorMap.tone_mapping_function == pl_color_map_default_params.tone_mapping_function)
-    return ColorMapFunctionDiagnostic::LIBPLACEBO_DEFAULT;
-  if (m_colorMap.tone_mapping_function == &pl_tone_map_reinhard)
-    return ColorMapFunctionDiagnostic::REINHARD;
-  if (m_colorMap.tone_mapping_function == &pl_tone_map_hable)
-    return ColorMapFunctionDiagnostic::HABLE;
-  return ColorMapFunctionDiagnostic::UNKNOWN;
+  return m_colorMapFunction;
 }
 
 } // namespace KODI::VIDEO::RENDERER

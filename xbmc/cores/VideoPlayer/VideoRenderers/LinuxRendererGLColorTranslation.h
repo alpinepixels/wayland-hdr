@@ -65,6 +65,7 @@ private:
   pl_color_map_params m_colorMap{};
   pl_render_params m_renderParams{};
   uint64_t m_reshapeHash{0};
+  ColorMapFunctionDiagnostic m_colorMapFunction{ColorMapFunctionDiagnostic::UNKNOWN};
 };
 
 } // namespace KODI::VIDEO::RENDERER

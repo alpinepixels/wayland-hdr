@@ -203,10 +203,19 @@ TEST(TestLinuxRendererGLColorTranslation, ColorMapAndPeakDetectionFollowQualifie
   CQualifiedLinuxColorTranslation adaptation;
   ASSERT_TRUE(adaptation.Build(Input(request)).success);
   EXPECT_EQ(adaptation.RenderParameters().color_map_params, &adaptation.ColorMapParameters());
-  EXPECT_EQ(adaptation.ColorMapParameters().tone_mapping_function,
-            pl_color_map_default_params.tone_mapping_function);
-  EXPECT_EQ(adaptation.ColorMapFunction(), ColorMapFunctionDiagnostic::LIBPLACEBO_DEFAULT);
+  EXPECT_EQ(adaptation.ColorMapParameters().tone_mapping_function, &pl_tone_map_spline);
+  EXPECT_EQ(adaptation.ColorMapFunction(), ColorMapFunctionDiagnostic::SPLINE);
+  EXPECT_FLOAT_EQ(adaptation.TargetFrame().color.hdr.max_luma, 600.0F);
   EXPECT_EQ(adaptation.RenderParameters().peak_detect_params, nullptr);
+
+  auto defaultsRequest = request;
+  defaultsRequest.processing.colorMap.mode = VideoColorMapMode::LIBPLACEBO_DEFAULTS;
+  CQualifiedLinuxColorTranslation defaults;
+  ASSERT_TRUE(defaults.Build(Input(defaultsRequest)).success);
+  EXPECT_EQ(defaults.ColorMapParameters().tone_mapping_function,
+            pl_color_map_default_params.tone_mapping_function);
+  EXPECT_EQ(defaults.ColorMapFunction(), ColorMapFunctionDiagnostic::LIBPLACEBO_DEFAULT);
+  EXPECT_EQ(defaults.RenderParameters().peak_detect_params, nullptr);
 
   request.desiredOutput = {};
   request.desiredOutput.encoding = OutputEncoding::SDR_BT709;

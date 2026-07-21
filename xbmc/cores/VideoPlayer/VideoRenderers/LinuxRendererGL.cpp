@@ -4406,6 +4406,8 @@ bool CLinuxRendererGL::RenderWithLibplacebo(int index,
         pl_render_params params =
             buf.colorRequest ? qualifiedTranslation.RenderParameters() : pl_render_default_params;
         params.skip_target_clearing = true;
+        // Peak detection is deliberately disabled for both qualified and compatibility rendering.
+        params.peak_detect_params = nullptr;
 
         LogColorSpaceContract(buf, image, target, qualifiedTranslation.DolbyVisionAttached(),
                               qualifiedTranslation.ReshapeHash(),
