@@ -46,9 +46,11 @@ endif()
 
 if(TARGET ${APP_NAME_LC}::OpenGl)
   list(APPEND SOURCES LinuxRendererGL.cpp
+                      LinuxRendererGLColorTranslation.cpp
                       OverlayRendererGL.cpp
                       RenderCaptureGL.cpp)
   list(APPEND HEADERS LinuxRendererGL.h
+                      LinuxRendererGLColorTranslation.h
                       OverlayRendererGL.h
                       RenderCaptureGL.h
                       VideoColorRenderDiagnostics.h)

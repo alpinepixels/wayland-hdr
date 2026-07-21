@@ -305,7 +305,10 @@ protected:
   void LogColorComposite(CPictureBuffer& buf, KODI::VIDEO::RENDERER::ColorCompositeStage stage);
   void LogColorSpaceContract(const CPictureBuffer& buf,
                              const pl_frame& image,
-                             const pl_frame& target);
+                             const pl_frame& target,
+                             bool reshapeAttached,
+                             uint64_t reshapeHash,
+                             KODI::VIDEO::RENDERER::ColorMapFunctionDiagnostic colorMapFunction);
 
   GLuint m_plTargetTex[NUM_BUFFERS] = {};
   GLuint m_plTargetFbo[NUM_BUFFERS] = {};

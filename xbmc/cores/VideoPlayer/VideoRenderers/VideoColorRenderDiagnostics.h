@@ -316,6 +316,14 @@ enum class ColorTargetPeakSource
   PLATFORM_FALLBACK,
 };
 
+enum class ColorMapFunctionDiagnostic
+{
+  LIBPLACEBO_DEFAULT,
+  REINHARD,
+  HABLE,
+  UNKNOWN,
+};
+
 struct ColorSpaceContractDiagnostic
 {
   VideoSourceClassification sourceClassification{VideoSourceClassification::UNKNOWN};
@@ -357,6 +365,11 @@ struct ColorSpaceContractDiagnostic
   std::optional<float> sourceMasteringMaximumLuminance;
   std::optional<float> desiredMasteringMinimumLuminance;
   std::optional<float> desiredMasteringMaximumLuminance;
+  bool dolbyVisionReshapeAttached{false};
+  uint64_t dolbyVisionReshapeHash{0};
+  VideoColorMapMode colorMapMode{VideoColorMapMode::LIBPLACEBO_DEFAULTS};
+  ColorMapFunctionDiagnostic colorMapFunction{ColorMapFunctionDiagnostic::LIBPLACEBO_DEFAULT};
+  VideoPeakDetectionMode peakDetectionMode{VideoPeakDetectionMode::DISABLED};
 
   bool operator==(const ColorSpaceContractDiagnostic&) const = default;
 };
