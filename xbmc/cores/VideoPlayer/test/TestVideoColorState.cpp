@@ -8,6 +8,8 @@
 
 #include "cores/VideoPlayer/VideoColorState.h"
 
+#include <limits>
+
 #include <gtest/gtest.h>
 
 using namespace KODI::VIDEO;
@@ -165,6 +167,41 @@ TEST(TestVideoColorState, DolbyVisionReshapeRejectsMalformedOwnedMappings)
   reshape.components[1].pieces[0].method = DolbyVisionMappingMethod::MMR;
   reshape.components[1].pieces[0].mmr.order = 4;
   EXPECT_FALSE(reshape.IsComplete());
+}
+
+TEST(TestVideoColorState, DolbyVisionLuminanceValidationAndEqualityAreFrameLocal)
+{
+  DolbyVisionLuminanceState luminance{true, 7, 3079, 0.75F};
+  EXPECT_TRUE(luminance.IsStructurallyValid());
+
+  luminance.sourceMinimumPq = 3080;
+  EXPECT_FALSE(luminance.IsStructurallyValid());
+  luminance = {true, 0, 4096, std::nullopt};
+  EXPECT_FALSE(luminance.IsStructurallyValid());
+  luminance = {true, 0, 4095, std::numeric_limits<float>::infinity()};
+  EXPECT_FALSE(luminance.IsStructurallyValid());
+  luminance.maximumPqY = -0.01F;
+  EXPECT_FALSE(luminance.IsStructurallyValid());
+  luminance.maximumPqY = 1.01F;
+  EXPECT_FALSE(luminance.IsStructurallyValid());
+
+  const DolbyVisionLuminanceState original{true, 7, 3079, 0.75F};
+  auto changed = original;
+  changed.sourceMaximumPq = 3080;
+  EXPECT_FALSE(HasSameDolbyVisionLuminanceState(original, changed));
+  changed = original;
+  changed.maximumPqY = 0.5F;
+  EXPECT_FALSE(HasSameDolbyVisionLuminanceState(original, changed));
+}
+
+TEST(TestVideoColorState, NonDolbyVisionCannotRetainDolbyVisionLuminance)
+{
+  VideoSourceColorState state = ValidHdr10State();
+  state.dolbyVisionLuminance = {true, 7, 3079, 0.75F};
+  EXPECT_FALSE(state.IsStructurallyValid());
+  state.Reset();
+  EXPECT_FALSE(state.dolbyVisionLuminance.present);
+  EXPECT_FALSE(state.dolbyVisionLuminance.maximumPqY);
 }
 
 TEST(TestVideoColorState, PqAndHlgEncodingsAreDifferent)

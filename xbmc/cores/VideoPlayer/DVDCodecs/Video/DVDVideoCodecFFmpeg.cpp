@@ -32,6 +32,7 @@
 #include <libplacebo/utils/dolbyvision.h>
 #endif
 
+#include <cmath>
 #include <memory>
 #include <mutex>
 
@@ -1057,7 +1058,7 @@ bool CDVDVideoCodecFFmpeg::GetPictureCommon(VideoPicture* pVideoPicture)
   if (!m_pFrame)
     return false;
 
-  const KODI::VIDEO::VideoSourceColorState sourceColorState =
+  KODI::VIDEO::VideoSourceColorState sourceColorState =
       KODI::VIDEO::BuildVideoSourceColorState(*m_pFrame, *m_pCodecContext, m_hints);
   if (!sourceColorState.IsStructurallyValid())
     return false;
@@ -1170,6 +1171,9 @@ bool CDVDVideoCodecFFmpeg::GetPictureCommon(VideoPicture* pVideoPicture)
         pl_hdr_metadata hdr = {};
         pl_hdr_metadata_from_dovi_rpu(&hdr, ownedRpu.payload.data(), ownedRpu.payload.size());
         pVideoPicture->doviMaxPqY = hdr.max_pq_y;
+        if (sourceColorState.dolbyVisionLuminance.present && std::isfinite(hdr.max_pq_y) &&
+            hdr.max_pq_y >= 0.0F && hdr.max_pq_y <= 1.0F)
+          sourceColorState.dolbyVisionLuminance.maximumPqY = hdr.max_pq_y;
       }
 #endif
     }

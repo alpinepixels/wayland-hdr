@@ -1,0 +1,319 @@
+/*
+ *  Copyright (C) 2026 Team Kodi
+ *  SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#include "cores/VideoPlayer/VideoOutputShadow.h"
+
+#include <limits>
+
+#include <gtest/gtest.h>
+
+using namespace KODI::VIDEO;
+
+namespace KODI::VIDEO
+{
+class VideoOutputShadowTestAccess
+{
+public:
+  static void SetMailboxGenerations(CurrentOutputAuthorizationMailbox& mailbox,
+                                    uint64_t mailboxGeneration,
+                                    uint64_t qualificationGeneration)
+  {
+    mailbox.m_mailboxGeneration = mailboxGeneration;
+    mailbox.m_qualificationGeneration = qualificationGeneration;
+  }
+
+  static void SetObservationGeneration(VideoOutputShadowObserver& observer, uint64_t generation)
+  {
+    observer.m_observationGeneration = generation;
+  }
+};
+} // namespace KODI::VIDEO
+
+namespace
+{
+VideoOutputPolicyContract Policy(OutputEncoding encoding = OutputEncoding::PQ_BT2020)
+{
+  VideoOutputPolicyContract policy;
+  policy.desiredOutput.encoding = encoding;
+  policy.desiredOutput.mode =
+      encoding == OutputEncoding::SDR_BT709 ? VideoOutputMode::SDR : VideoOutputMode::HDR_PQ;
+  if (encoding == OutputEncoding::PQ_BT2020)
+  {
+    policy.desiredOutput.targetPeakLuminanceNits = 1000.0F;
+    policy.desiredOutput.luminanceSource = HdrOutputLuminanceSource::ACTIVE_DISPLAY;
+  }
+  policy.rendererGeneration = 1;
+  policy.displayGeneration = 2;
+  policy.settingsGeneration = 3;
+  return policy;
+}
+
+VideoOutputAdapterPreparation Preparation(OutputEncoding encoding = OutputEncoding::PQ_BT2020)
+{
+  VideoOutputAdapterPreparation preparation;
+  const bool sdr = encoding == OutputEncoding::SDR_BT709;
+  preparation.surface = {4, sdr ? OutputSurfaceEncoding::SDR : OutputSurfaceEncoding::PQ,
+                         static_cast<uint8_t>(sdr ? 8 : 10), OutputColorRange::FULL,
+                         OutputPreparationSupport::UNSUPPORTED};
+  preparation.metadata = {5,
+                          sdr ? OutputSurfaceEncoding::SDR : OutputSurfaceEncoding::PQ,
+                          sdr ? OutputColorPrimaries::BT709 : OutputColorPrimaries::BT2020,
+                          sdr ? OutputColorTransfer::SDR : OutputColorTransfer::PQ,
+                          OutputColorRange::FULL,
+                          OutputPreparationSupport::SUPPORTED,
+                          OutputPreparationSupport::UNSUPPORTED};
+  preparation.target = {6,
+                        7,
+                        encoding,
+                        OutputColorRange::FULL,
+                        1920,
+                        1080,
+                        VideoRenderTargetFormat::RGBA16_FLOAT,
+                        OutputPreparationSupport::UNSUPPORTED};
+  preparation.gui = {8, sdr ? GuiCompositeEncoding::SDR_DIRECT : GuiCompositeEncoding::SDR_IN_PQ,
+                     203.0F, OutputColorRange::FULL, OutputPreparationSupport::UNSUPPORTED};
+  return preparation;
+}
+
+CurrentOutputAuthorizationCommand Command(uint64_t sequence = 1,
+                                          OutputEncoding encoding = OutputEncoding::PQ_BT2020)
+{
+  CurrentOutputAuthorizationCommand command;
+  command.authorization = {
+      OutputAuthorizationOwner::PRESENTATION, {1, sequence, 9}, {1, sequence}, 1, 2, 3};
+  command.policy = Policy(encoding);
+  command.preparation = Preparation(encoding);
+  return command;
+}
+} // namespace
+
+TEST(TestVideoOutputShadow, MailboxQualifiesCommandsAndInvalidatesUndrainedWork)
+{
+  CurrentOutputAuthorizationMailbox mailbox;
+  ASSERT_EQ(mailbox.Publish(Command()), CurrentOutputMailboxResult::PUBLISHED);
+  const auto stale = mailbox.Take();
+  ASSERT_TRUE(stale);
+  ASSERT_EQ(mailbox.Invalidate(), CurrentOutputMailboxResult::INVALIDATED);
+
+  VideoOutputShadowObserver observer;
+  const auto rejected = observer.Observe(*stale, mailbox.QualificationGeneration());
+  EXPECT_EQ(rejected.classification, VideoOutputShadowClassification::REJECTED);
+  EXPECT_EQ(rejected.reason, VideoOutputShadowReason::STALE_MAILBOX_GENERATION);
+  EXPECT_FALSE(observer.Coordinator().GetPending());
+  EXPECT_FALSE(observer.Coordinator().GetActive());
+}
+
+TEST(TestVideoOutputShadow, IdenticalContractsRemainUnchangedWithoutNewPendingGeneration)
+{
+  CurrentOutputAuthorizationMailbox mailbox;
+  VideoOutputShadowObserver observer;
+  ASSERT_EQ(mailbox.Publish(Command(1)), CurrentOutputMailboxResult::PUBLISHED);
+  auto event = mailbox.Take();
+  ASSERT_TRUE(event);
+  const auto first = observer.Observe(*event, mailbox.QualificationGeneration());
+  ASSERT_EQ(first.classification, VideoOutputShadowClassification::NEW_AUTHORIZATION);
+  ASSERT_TRUE(first.transitionGeneration);
+
+  ASSERT_EQ(mailbox.Publish(Command(2)), CurrentOutputMailboxResult::PUBLISHED);
+  event = mailbox.Take();
+  ASSERT_TRUE(event);
+  const auto unchanged = observer.Observe(*event, mailbox.QualificationGeneration());
+  EXPECT_EQ(unchanged.classification, VideoOutputShadowClassification::UNCHANGED);
+  EXPECT_EQ(unchanged.transitionGeneration, first.transitionGeneration);
+  EXPECT_FALSE(unchanged.shouldLog);
+  ASSERT_TRUE(observer.Authorization());
+  EXPECT_EQ(observer.Authorization()->identity.sequence, 2U);
+  ASSERT_TRUE(observer.Coordinator().GetPending());
+  EXPECT_EQ(observer.Coordinator().GetPending()->state, PendingOutputState::REQUESTED);
+  EXPECT_FALSE(observer.Coordinator().GetActive());
+  EXPECT_TRUE(observer.Coordinator().GetRetiring().empty());
+}
+
+TEST(TestVideoOutputShadow, DifferentContractsReplaceOnlyRequestedShadowIntent)
+{
+  CurrentOutputAuthorizationMailbox mailbox;
+  VideoOutputShadowObserver observer;
+  ASSERT_EQ(mailbox.Publish(Command(1)), CurrentOutputMailboxResult::PUBLISHED);
+  auto event = mailbox.Take();
+  ASSERT_TRUE(event);
+  const auto first = observer.Observe(*event, mailbox.QualificationGeneration());
+  ASSERT_TRUE(first.transitionGeneration);
+
+  ASSERT_EQ(mailbox.Publish(Command(2, OutputEncoding::SDR_BT709)),
+            CurrentOutputMailboxResult::PUBLISHED);
+  event = mailbox.Take();
+  ASSERT_TRUE(event);
+  const auto changed = observer.Observe(*event, mailbox.QualificationGeneration());
+  EXPECT_EQ(changed.classification, VideoOutputShadowClassification::CONTRACT_CHANGED);
+  ASSERT_TRUE(changed.transitionGeneration);
+  EXPECT_NE(changed.transitionGeneration, first.transitionGeneration);
+  ASSERT_TRUE(observer.Coordinator().GetPending());
+  EXPECT_EQ(observer.Coordinator().GetPending()->state, PendingOutputState::REQUESTED);
+  EXPECT_FALSE(observer.Coordinator().GetActive());
+  EXPECT_TRUE(observer.Coordinator().GetRetiring().empty());
+  EXPECT_FALSE(observer.Coordinator().GetPending()->preparedResources.surface);
+  EXPECT_FALSE(observer.Coordinator().GetPending()->preparedResources.metadata);
+  EXPECT_FALSE(observer.Coordinator().GetPending()->preparedResources.target);
+  EXPECT_FALSE(observer.Coordinator().GetPending()->preparedResources.gui);
+}
+
+TEST(TestVideoOutputShadow, MissingPreparationIsTypedAndTransitionOnly)
+{
+  CurrentOutputAuthorizationMailbox mailbox;
+  VideoOutputShadowObserver observer;
+  auto command = Command();
+  command.preparation.reset();
+  ASSERT_EQ(mailbox.Publish(command), CurrentOutputMailboxResult::PUBLISHED);
+  auto event = mailbox.Take();
+  ASSERT_TRUE(event);
+  const auto first = observer.Observe(*event, mailbox.QualificationGeneration());
+  EXPECT_EQ(first.reason, VideoOutputShadowReason::MISSING_ADAPTER_PREPARATION);
+  EXPECT_TRUE(first.shouldLog);
+
+  ASSERT_EQ(mailbox.Publish(command), CurrentOutputMailboxResult::PUBLISHED);
+  event = mailbox.Take();
+  ASSERT_TRUE(event);
+  const auto repeated = observer.Observe(*event, mailbox.QualificationGeneration());
+  EXPECT_EQ(repeated.reason, first.reason);
+  EXPECT_FALSE(repeated.shouldLog);
+}
+
+TEST(TestVideoOutputShadow, ThousandsOfPublicationsCoalesceToLatestCommand)
+{
+  CurrentOutputAuthorizationMailbox mailbox;
+  for (uint64_t sequence = 1; sequence <= 10000; ++sequence)
+  {
+    ASSERT_EQ(mailbox.Publish(Command(sequence)), CurrentOutputMailboxResult::PUBLISHED);
+    EXPECT_LE(mailbox.PendingCount(), 1U);
+  }
+
+  const auto event = mailbox.Take();
+  ASSERT_TRUE(event && event->command);
+  EXPECT_EQ(event->command->authorization.identity.sequence, 10000U);
+  EXPECT_TRUE(mailbox.Empty());
+}
+
+TEST(TestVideoOutputShadow, InvalidationOfTakenCommandWinsBeforeObservation)
+{
+  CurrentOutputAuthorizationMailbox mailbox;
+  VideoOutputShadowObserver observer;
+  ASSERT_EQ(mailbox.Publish(Command()), CurrentOutputMailboxResult::PUBLISHED);
+  const auto command = mailbox.Take();
+  ASSERT_TRUE(command);
+  ASSERT_EQ(mailbox.Invalidate(), CurrentOutputMailboxResult::INVALIDATED);
+
+  const auto rejected = observer.Observe(*command, mailbox.QualificationGeneration());
+  EXPECT_EQ(rejected.classification, VideoOutputShadowClassification::REJECTED);
+  EXPECT_EQ(rejected.reason, VideoOutputShadowReason::STALE_MAILBOX_GENERATION);
+  EXPECT_FALSE(observer.Coordinator().GetPending());
+
+  const auto invalidation = mailbox.Take();
+  ASSERT_TRUE(invalidation);
+  const auto cleared = observer.Observe(*invalidation, mailbox.QualificationGeneration());
+  EXPECT_EQ(cleared.classification, VideoOutputShadowClassification::STALE_INVALIDATION);
+}
+
+TEST(TestVideoOutputShadow, StaleInvalidationCannotClearNewerIntent)
+{
+  CurrentOutputAuthorizationMailbox mailbox;
+  VideoOutputShadowObserver observer;
+  ASSERT_EQ(mailbox.Invalidate(), CurrentOutputMailboxResult::INVALIDATED);
+  const auto oldInvalidation = mailbox.Take();
+  ASSERT_TRUE(oldInvalidation);
+  ASSERT_EQ(observer.Observe(*oldInvalidation, mailbox.QualificationGeneration()).classification,
+            VideoOutputShadowClassification::STALE_INVALIDATION);
+
+  ASSERT_EQ(mailbox.Invalidate(), CurrentOutputMailboxResult::INVALIDATED);
+  auto currentInvalidation = mailbox.Take();
+  ASSERT_TRUE(currentInvalidation);
+  ASSERT_EQ(
+      observer.Observe(*currentInvalidation, mailbox.QualificationGeneration()).classification,
+      VideoOutputShadowClassification::STALE_INVALIDATION);
+  ASSERT_EQ(mailbox.Publish(Command(7)), CurrentOutputMailboxResult::PUBLISHED);
+  auto command = mailbox.Take();
+  ASSERT_TRUE(command);
+  ASSERT_EQ(observer.Observe(*command, mailbox.QualificationGeneration()).classification,
+            VideoOutputShadowClassification::NEW_AUTHORIZATION);
+
+  const auto stale = observer.Observe(*oldInvalidation, mailbox.QualificationGeneration());
+  EXPECT_EQ(stale.classification, VideoOutputShadowClassification::REJECTED);
+  EXPECT_EQ(stale.reason, VideoOutputShadowReason::STALE_MAILBOX_GENERATION);
+  ASSERT_TRUE(observer.Coordinator().GetPending());
+  EXPECT_EQ(observer.Authorization()->identity.sequence, 7U);
+}
+
+TEST(TestVideoOutputShadow, GenerationExhaustionIsFailureAtomic)
+{
+  CurrentOutputAuthorizationMailbox mailbox;
+  ASSERT_EQ(mailbox.Publish(Command(1)), CurrentOutputMailboxResult::PUBLISHED);
+  VideoOutputShadowTestAccess::SetMailboxGenerations(
+      mailbox, std::numeric_limits<uint64_t>::max() - 1, std::numeric_limits<uint64_t>::max());
+  const auto pendingBefore = mailbox.PendingCount();
+  EXPECT_EQ(mailbox.Invalidate(), CurrentOutputMailboxResult::GENERATION_EXHAUSTED);
+  EXPECT_EQ(mailbox.QualificationGeneration(), std::numeric_limits<uint64_t>::max());
+  EXPECT_EQ(mailbox.PendingCount(), pendingBefore);
+
+  VideoOutputShadowTestAccess::SetMailboxGenerations(mailbox, std::numeric_limits<uint64_t>::max(),
+                                                     std::numeric_limits<uint64_t>::max() - 1);
+  EXPECT_EQ(mailbox.Publish(Command(2)), CurrentOutputMailboxResult::GENERATION_EXHAUSTED);
+  EXPECT_EQ(mailbox.PendingCount(), pendingBefore);
+}
+
+TEST(TestVideoOutputShadow, ObservationGenerationExhaustionPreservesIntentAndDiagnostics)
+{
+  CurrentOutputAuthorizationMailbox mailbox;
+  VideoOutputShadowObserver observer;
+  ASSERT_EQ(mailbox.Publish(Command()), CurrentOutputMailboxResult::PUBLISHED);
+  auto event = mailbox.Take();
+  ASSERT_TRUE(event);
+  ASSERT_EQ(observer.Observe(*event, mailbox.QualificationGeneration()).classification,
+            VideoOutputShadowClassification::NEW_AUTHORIZATION);
+  const auto authorization = observer.Authorization();
+  const auto transition = observer.Coordinator().GetPending()->transitionGeneration;
+
+  VideoOutputShadowTestAccess::SetObservationGeneration(observer,
+                                                        std::numeric_limits<uint64_t>::max());
+  ASSERT_EQ(mailbox.Publish(Command(2)), CurrentOutputMailboxResult::PUBLISHED);
+  event = mailbox.Peek();
+  ASSERT_TRUE(event);
+  const auto exhausted = observer.Observe(*event, mailbox.QualificationGeneration());
+  EXPECT_EQ(exhausted.reason, VideoOutputShadowReason::GENERATION_EXHAUSTED);
+  EXPECT_FALSE(exhausted.shouldLog);
+  ASSERT_TRUE(observer.Authorization());
+  EXPECT_EQ(observer.Authorization()->identity.sequence, authorization->identity.sequence);
+  EXPECT_EQ(observer.Coordinator().GetPending()->transitionGeneration, transition);
+  EXPECT_EQ(mailbox.PendingCount(), 1U);
+}
+
+TEST(TestVideoOutputShadow, DiagnosticsAreTransitionOnlyAcrossChangeInvalidationAndRecovery)
+{
+  CurrentOutputAuthorizationMailbox mailbox;
+  VideoOutputShadowObserver observer;
+  ASSERT_EQ(mailbox.Publish(Command(1)), CurrentOutputMailboxResult::PUBLISHED);
+  auto event = mailbox.Take();
+  ASSERT_TRUE(event);
+  EXPECT_TRUE(observer.Observe(*event, mailbox.QualificationGeneration()).shouldLog);
+
+  ASSERT_EQ(mailbox.Publish(Command(2)), CurrentOutputMailboxResult::PUBLISHED);
+  event = mailbox.Take();
+  ASSERT_TRUE(event);
+  EXPECT_FALSE(observer.Observe(*event, mailbox.QualificationGeneration()).shouldLog);
+
+  ASSERT_EQ(mailbox.Publish(Command(3, OutputEncoding::SDR_BT709)),
+            CurrentOutputMailboxResult::PUBLISHED);
+  event = mailbox.Take();
+  ASSERT_TRUE(event);
+  EXPECT_TRUE(observer.Observe(*event, mailbox.QualificationGeneration()).shouldLog);
+
+  ASSERT_EQ(mailbox.Invalidate(), CurrentOutputMailboxResult::INVALIDATED);
+  event = mailbox.Take();
+  ASSERT_TRUE(event);
+  EXPECT_TRUE(observer.Observe(*event, mailbox.QualificationGeneration()).shouldLog);
+
+  ASSERT_EQ(mailbox.Publish(Command(4)), CurrentOutputMailboxResult::PUBLISHED);
+  event = mailbox.Take();
+  ASSERT_TRUE(event);
+  EXPECT_TRUE(observer.Observe(*event, mailbox.QualificationGeneration()).shouldLog);
+}

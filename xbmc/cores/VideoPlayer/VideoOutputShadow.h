@@ -1,0 +1,140 @@
+/*
+ *  Copyright (C) 2026 Team Kodi
+ *  SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#pragma once
+
+#include "VideoOutputContractBuilder.h"
+
+#include <cstdint>
+#include <optional>
+
+class CTestRenderManagerFlushAccess;
+
+namespace KODI::VIDEO
+{
+
+struct CurrentOutputAuthorizationCommand
+{
+  OutputPresentationAuthorization authorization;
+  VideoOutputPolicyContract policy;
+  std::optional<VideoOutputAdapterPreparation> preparation;
+  uint64_t mailboxGeneration{0};
+  uint64_t qualificationGeneration{0};
+};
+
+enum class CurrentOutputMailboxEventType
+{
+  COMMAND,
+  INVALIDATION,
+};
+
+struct CurrentOutputMailboxEvent
+{
+  CurrentOutputMailboxEventType type{CurrentOutputMailboxEventType::INVALIDATION};
+  uint64_t qualificationGeneration{0};
+  std::optional<CurrentOutputAuthorizationCommand> command;
+};
+
+enum class CurrentOutputMailboxResult
+{
+  PUBLISHED,
+  INVALIDATED,
+  EMPTY,
+  GENERATION_EXHAUSTED,
+};
+
+class CurrentOutputAuthorizationMailbox
+{
+public:
+  [[nodiscard]] CurrentOutputMailboxResult Publish(CurrentOutputAuthorizationCommand command);
+  [[nodiscard]] CurrentOutputMailboxResult Invalidate();
+  [[nodiscard]] std::optional<CurrentOutputMailboxEvent> Peek() const;
+  [[nodiscard]] bool Matches(const CurrentOutputMailboxEvent& event) const;
+  [[nodiscard]] bool Consume(const CurrentOutputMailboxEvent& event);
+  [[nodiscard]] std::optional<CurrentOutputMailboxEvent> Take();
+  [[nodiscard]] uint64_t QualificationGeneration() const { return m_qualificationGeneration; }
+  [[nodiscard]] bool Empty() const { return !m_pendingInvalidation && !m_latestCommand; }
+  [[nodiscard]] size_t PendingCount() const
+  {
+    return static_cast<size_t>(m_pendingInvalidation.has_value()) +
+           static_cast<size_t>(m_latestCommand.has_value());
+  }
+
+private:
+  friend class VideoOutputShadowTestAccess;
+  friend class ::CTestRenderManagerFlushAccess;
+
+  uint64_t m_mailboxGeneration{0};
+  uint64_t m_qualificationGeneration{1};
+  std::optional<uint64_t> m_pendingInvalidation;
+  std::optional<CurrentOutputAuthorizationCommand> m_latestCommand;
+};
+
+enum class VideoOutputShadowClassification
+{
+  NEW_AUTHORIZATION,
+  UNCHANGED,
+  CONTRACT_CHANGED,
+  REJECTED,
+  STALE_INVALIDATION,
+};
+
+enum class VideoOutputShadowReason
+{
+  NONE,
+  STALE_MAILBOX_GENERATION,
+  MISSING_ADAPTER_PREPARATION,
+  CONTRACT_BUILD_REJECTED,
+  COORDINATOR_REJECTED,
+  GENERATION_EXHAUSTED,
+};
+
+struct VideoOutputShadowObservation
+{
+  VideoOutputShadowClassification classification{VideoOutputShadowClassification::REJECTED};
+  VideoOutputShadowReason reason{VideoOutputShadowReason::NONE};
+  VideoOutputContractBuildStatus buildStatus{VideoOutputContractBuildStatus::VALID};
+  uint64_t observationGeneration{0};
+  std::optional<uint64_t> transitionGeneration;
+  bool shouldLog{false};
+};
+
+struct PreparedVideoOutputShadowEvent
+{
+  CurrentOutputMailboxEvent event;
+  std::optional<VideoOutputContractBuildResult> build;
+};
+
+[[nodiscard]] PreparedVideoOutputShadowEvent PrepareVideoOutputShadowEvent(
+    const CurrentOutputMailboxEvent& event);
+
+class VideoOutputShadowObserver
+{
+public:
+  [[nodiscard]] VideoOutputShadowObservation Observe(const CurrentOutputMailboxEvent& event,
+                                                     uint64_t currentQualificationGeneration);
+  [[nodiscard]] VideoOutputShadowObservation CommitPrepared(
+      const PreparedVideoOutputShadowEvent& prepared, uint64_t currentQualificationGeneration);
+  [[nodiscard]] const VideoOutputCoordinator& Coordinator() const { return m_coordinator; }
+  [[nodiscard]] const std::optional<OutputPresentationAuthorization>& Authorization() const
+  {
+    return m_authorization;
+  }
+
+private:
+  friend class VideoOutputShadowTestAccess;
+  friend class ::CTestRenderManagerFlushAccess;
+
+  [[nodiscard]] uint64_t NextObservationGeneration();
+
+  VideoOutputCoordinator m_coordinator;
+  std::optional<OutputPresentationAuthorization> m_authorization;
+  uint64_t m_qualificationGeneration{1};
+  uint64_t m_observationGeneration{0};
+  std::optional<VideoOutputShadowClassification> m_lastLoggedClassification;
+  std::optional<VideoOutputShadowReason> m_lastLoggedReason;
+};
+
+} // namespace KODI::VIDEO

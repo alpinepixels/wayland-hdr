@@ -15,9 +15,15 @@ namespace KODI::VIDEO
 struct VideoColorBackendLayout
 {
   VideoSourceLayoutKind kind{VideoSourceLayoutKind::UNKNOWN};
-  uint32_t lumaWidth{0};
-  uint32_t lumaHeight{0};
-  uint8_t planeCount{0};
+  struct Plane
+  {
+    uint32_t width{0};
+    uint32_t height{0};
+    uint8_t componentCount{0};
+  };
+  uint8_t importedTextureCount{0};
+  uint8_t libplaceboPlaneCount{0};
+  std::array<Plane, 3> planes{};
   uint8_t sampleDepth{0};
   uint8_t storageDepth{0};
   uint8_t bitShift{0};
@@ -29,6 +35,17 @@ struct VideoColorCropRectangle
   uint32_t y0{0};
   uint32_t x1{0};
   uint32_t y1{0};
+};
+
+enum class VideoColorProcessingInvalidReason
+{
+  NONE,
+  NONFINITE_TONE_MAP_PARAMETER,
+  NONPOSITIVE_TONE_MAP_PARAMETER,
+  PROCESSING_PATH_UNSPECIFIED,
+  DISABLED_TONE_MAP_NOT_CANONICAL,
+  ENABLED_TONE_MAP_METHOD_OFF,
+  FALLBACK_TRIGGERS_WITHOUT_MODE,
 };
 
 struct VideoColorTargetCacheKey
@@ -66,6 +83,8 @@ enum class VideoColorTargetCacheMismatch
 };
 
 [[nodiscard]] bool IsVideoColorProcessingStateValid(const VideoProcessingColorState& state);
+[[nodiscard]] VideoColorProcessingInvalidReason GetVideoColorProcessingInvalidReason(
+    const VideoProcessingColorState& state);
 [[nodiscard]] bool IsVideoColorOutputStateValid(const VideoOutputColorState& state);
 [[nodiscard]] bool ValidateVideoColorRenderRequest(const VideoColorRenderRequest& request,
                                                    const RenderFrameHandle& slotHandle,

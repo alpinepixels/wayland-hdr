@@ -1,0 +1,372 @@
+/*
+ *  Copyright (C) 2026 Team Kodi
+ *  SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#include "cores/VideoPlayer/VideoOutputContractBuilder.h"
+
+#include <limits>
+
+#include <gtest/gtest.h>
+
+using namespace KODI::VIDEO;
+
+namespace
+{
+VideoOutputPolicyContract PqPolicy()
+{
+  VideoOutputPolicyContract policy;
+  policy.desiredOutput.encoding = OutputEncoding::PQ_BT2020;
+  policy.desiredOutput.mode = VideoOutputMode::HDR_PQ;
+  policy.desiredOutput.minimumLuminanceNits = 0.01F;
+  policy.desiredOutput.targetPeakLuminanceNits = 1000.0F;
+  policy.desiredOutput.luminanceSource = HdrOutputLuminanceSource::ACTIVE_DISPLAY;
+  policy.rendererGeneration = 11;
+  policy.displayGeneration = 12;
+  policy.settingsGeneration = 13;
+  return policy;
+}
+
+VideoOutputPolicyContract SdrPolicy()
+{
+  auto policy = PqPolicy();
+  policy.desiredOutput = {};
+  policy.desiredOutput.encoding = OutputEncoding::SDR_BT709;
+  policy.desiredOutput.mode = VideoOutputMode::SDR;
+  return policy;
+}
+
+VideoOutputPolicyContract HlgPolicy()
+{
+  auto policy = PqPolicy();
+  policy.desiredOutput.encoding = OutputEncoding::HLG_BT2020;
+  policy.desiredOutput.mode = VideoOutputMode::HDR_HLG;
+  return policy;
+}
+
+VideoOutputAdapterPreparation PqPreparation()
+{
+  VideoOutputAdapterPreparation preparation;
+  preparation.surface = {21, OutputSurfaceEncoding::PQ, 10, OutputColorRange::FULL,
+                         OutputPreparationSupport::UNSUPPORTED};
+  preparation.metadata = {22,
+                          OutputSurfaceEncoding::PQ,
+                          OutputColorPrimaries::BT2020,
+                          OutputColorTransfer::PQ,
+                          OutputColorRange::FULL,
+                          OutputPreparationSupport::SUPPORTED,
+                          OutputPreparationSupport::UNSUPPORTED};
+  preparation.target = {23,
+                        24,
+                        OutputEncoding::PQ_BT2020,
+                        OutputColorRange::FULL,
+                        3840,
+                        2160,
+                        VideoRenderTargetFormat::RGBA16_FLOAT,
+                        OutputPreparationSupport::UNSUPPORTED};
+  preparation.gui = {25, GuiCompositeEncoding::SDR_IN_PQ, 203.0F, OutputColorRange::FULL,
+                     OutputPreparationSupport::UNSUPPORTED};
+  return preparation;
+}
+
+VideoOutputAdapterPreparation SdrPreparation()
+{
+  auto preparation = PqPreparation();
+  preparation.surface.encoding = OutputSurfaceEncoding::SDR;
+  preparation.surface.channelDepth = 8;
+  preparation.metadata.encoding = OutputSurfaceEncoding::SDR;
+  preparation.metadata.primaries = OutputColorPrimaries::BT709;
+  preparation.metadata.transfer = OutputColorTransfer::SDR;
+  preparation.target.encoding = OutputEncoding::SDR_BT709;
+  preparation.gui.encoding = GuiCompositeEncoding::SDR_DIRECT;
+  return preparation;
+}
+
+VideoOutputAdapterPreparation HlgPreparation()
+{
+  auto preparation = PqPreparation();
+  preparation.surface.encoding = OutputSurfaceEncoding::HLG;
+  preparation.surface.nativeHlg = OutputPreparationSupport::SUPPORTED;
+  preparation.metadata.encoding = OutputSurfaceEncoding::HLG;
+  preparation.metadata.transfer = OutputColorTransfer::HLG;
+  preparation.metadata.nativeHlg = OutputPreparationSupport::SUPPORTED;
+  preparation.target.encoding = OutputEncoding::HLG_BT2020;
+  preparation.target.nativeHlg = OutputPreparationSupport::SUPPORTED;
+  preparation.gui.encoding = GuiCompositeEncoding::SDR_IN_HLG;
+  preparation.gui.nativeHlg = OutputPreparationSupport::SUPPORTED;
+  return preparation;
+}
+} // namespace
+
+TEST(TestVideoOutputContractBuilder, BuildsPqContractsFromIndependentAuthorities)
+{
+  const auto result = BuildVideoOutputContracts(PqPolicy(), PqPreparation());
+  ASSERT_TRUE(result.IsValid());
+  EXPECT_EQ(result.contracts.surface.encoding, OutputSurfaceEncoding::PQ);
+  EXPECT_EQ(result.contracts.metadata.primaries, OutputColorPrimaries::BT2020);
+  EXPECT_EQ(result.contracts.metadata.transfer, OutputColorTransfer::PQ);
+  EXPECT_EQ(result.contracts.target.width, 3840U);
+  EXPECT_EQ(result.contracts.target.height, 2160U);
+  EXPECT_EQ(result.contracts.target.executionContextGeneration, 24U);
+  EXPECT_EQ(result.contracts.gui.sdrReferenceWhiteNits, 203.0F);
+  EXPECT_EQ(result.generations.policyRendererGeneration, 11U);
+  EXPECT_EQ(result.generations.policyDisplayGeneration, 12U);
+  EXPECT_EQ(result.generations.policySettingsGeneration, 13U);
+  EXPECT_EQ(result.generations.surfaceAdapterGeneration, 21U);
+  EXPECT_EQ(result.generations.metadataAdapterGeneration, 22U);
+  EXPECT_EQ(result.generations.renderTargetAdapterGeneration, 23U);
+  EXPECT_EQ(result.generations.executionContextGeneration, 24U);
+  EXPECT_EQ(result.generations.guiAdapterGeneration, 25U);
+}
+
+TEST(TestVideoOutputContractBuilder, BuildsCoherentSdrWithoutHdrLuminance)
+{
+  const auto result = BuildVideoOutputContracts(SdrPolicy(), SdrPreparation());
+  ASSERT_TRUE(result.IsValid());
+  EXPECT_EQ(result.contracts.surface.encoding, OutputSurfaceEncoding::SDR);
+  EXPECT_EQ(result.contracts.metadata.primaries, OutputColorPrimaries::BT709);
+  EXPECT_EQ(result.contracts.target.encoding, OutputEncoding::SDR_BT709);
+  EXPECT_FALSE(result.contracts.target.peakLuminanceNits);
+  EXPECT_EQ(result.contracts.target.luminanceSource, HdrOutputLuminanceSource::NONE);
+}
+
+TEST(TestVideoOutputContractBuilder, RejectsStaticHdrMetadataForSdr)
+{
+  auto policy = SdrPolicy();
+  policy.desiredOutput.staticMetadata.contentLight = VideoContentLightMetadata{1000, 400};
+  EXPECT_EQ(BuildVideoOutputContracts(policy, SdrPreparation()).status,
+            VideoOutputContractBuildStatus::INVALID_OUTPUT_STATE);
+
+  policy = SdrPolicy();
+  VideoMasteringDisplayMetadata mastering;
+  mastering.luminance = VideoMasteringDisplayLuminance{{0, 1}, {1000, 1}};
+  policy.desiredOutput.staticMetadata.masteringDisplay = mastering;
+  EXPECT_EQ(BuildVideoOutputContracts(policy, SdrPreparation()).status,
+            VideoOutputContractBuildStatus::INVALID_OUTPUT_STATE);
+}
+
+TEST(TestVideoOutputContractBuilder, RejectsInvalidPqLuminanceContract)
+{
+  auto expectInvalid = [](VideoOutputPolicyContract policy)
+  {
+    EXPECT_EQ(BuildVideoOutputContracts(policy, PqPreparation()).status,
+              VideoOutputContractBuildStatus::INVALID_OUTPUT_STATE);
+  };
+
+  auto policy = PqPolicy();
+  policy.desiredOutput.targetPeakLuminanceNits.reset();
+  expectInvalid(policy);
+  policy = PqPolicy();
+  policy.desiredOutput.targetPeakLuminanceNits = 0.0F;
+  expectInvalid(policy);
+  policy = PqPolicy();
+  policy.desiredOutput.targetPeakLuminanceNits = -1.0F;
+  expectInvalid(policy);
+  policy = PqPolicy();
+  policy.desiredOutput.targetPeakLuminanceNits = std::numeric_limits<float>::quiet_NaN();
+  expectInvalid(policy);
+  policy = PqPolicy();
+  policy.desiredOutput.targetPeakLuminanceNits = std::numeric_limits<float>::infinity();
+  expectInvalid(policy);
+  policy = PqPolicy();
+  policy.desiredOutput.luminanceSource = HdrOutputLuminanceSource::NONE;
+  expectInvalid(policy);
+
+  policy = PqPolicy();
+  policy.desiredOutput.minimumLuminanceNits = -1.0F;
+  expectInvalid(policy);
+  policy = PqPolicy();
+  policy.desiredOutput.minimumLuminanceNits = std::numeric_limits<float>::quiet_NaN();
+  expectInvalid(policy);
+  policy = PqPolicy();
+  policy.desiredOutput.minimumLuminanceNits = std::numeric_limits<float>::infinity();
+  expectInvalid(policy);
+  policy = PqPolicy();
+  policy.desiredOutput.minimumLuminanceNits = 1001.0F;
+  expectInvalid(policy);
+}
+
+TEST(TestVideoOutputContractBuilder, MissingPersistentTargetFactsAreTyped)
+{
+  auto preparation = PqPreparation();
+  preparation.target.allocationWidth = 0;
+  EXPECT_EQ(BuildVideoOutputContracts(PqPolicy(), preparation).status,
+            VideoOutputContractBuildStatus::MISSING_TARGET_FACTS);
+  preparation = PqPreparation();
+  preparation.target.allocationHeight = 0;
+  EXPECT_EQ(BuildVideoOutputContracts(PqPolicy(), preparation).status,
+            VideoOutputContractBuildStatus::MISSING_TARGET_FACTS);
+  preparation = PqPreparation();
+  preparation.target.executionContextGeneration = 0;
+  EXPECT_EQ(BuildVideoOutputContracts(PqPolicy(), preparation).status,
+            VideoOutputContractBuildStatus::MISSING_TARGET_FACTS);
+}
+
+TEST(TestVideoOutputContractBuilder, TargetUsesActualPreparedAllocationExtent)
+{
+  auto preparation = PqPreparation();
+  preparation.target.allocationWidth = 4096;
+  preparation.target.allocationHeight = 2304;
+  const auto result = BuildVideoOutputContracts(PqPolicy(), preparation);
+  ASSERT_TRUE(result.IsValid());
+  EXPECT_EQ(result.contracts.target.width, 4096U);
+  EXPECT_EQ(result.contracts.target.height, 2304U);
+}
+
+TEST(TestVideoOutputContractBuilder, PromotedStaticMetadataChangesOnlyImageDescription)
+{
+  auto firstPolicy = PqPolicy();
+  auto secondPolicy = firstPolicy;
+  firstPolicy.desiredOutput.staticMetadata.contentLight = VideoContentLightMetadata{1000, 400};
+  secondPolicy.desiredOutput.staticMetadata.contentLight = VideoContentLightMetadata{600, 200};
+  const auto first = BuildVideoOutputContracts(firstPolicy, PqPreparation());
+  const auto second = BuildVideoOutputContracts(secondPolicy, PqPreparation());
+  ASSERT_TRUE(first.IsValid());
+  ASSERT_TRUE(second.IsValid());
+  EXPECT_TRUE(
+      HasSamePhysicalOutputSurfaceContract(first.contracts.surface, second.contracts.surface));
+  EXPECT_TRUE(HasSameVideoRenderTargetContract(first.contracts.target, second.contracts.target));
+  EXPECT_TRUE(HasSameGuiCompositeContract(first.contracts.gui, second.contracts.gui));
+  EXPECT_FALSE(
+      HasSameOutputImageDescriptionContract(first.contracts.metadata, second.contracts.metadata));
+}
+
+TEST(TestVideoOutputContractBuilder, StaticMetadataRequiresExplicitAdapterSupport)
+{
+  auto policy = PqPolicy();
+  policy.desiredOutput.staticMetadata.contentLight = VideoContentLightMetadata{1000, 400};
+  auto preparation = PqPreparation();
+  preparation.metadata.staticMetadata = OutputPreparationSupport::UNSUPPORTED;
+  EXPECT_EQ(BuildVideoOutputContracts(policy, preparation).status,
+            VideoOutputContractBuildStatus::STATIC_METADATA_UNSUPPORTED);
+}
+
+TEST(TestVideoOutputContractBuilder, NativeHlgRequiresEveryPreparedBoundary)
+{
+  auto preparation = HlgPreparation();
+  EXPECT_TRUE(BuildVideoOutputContracts(HlgPolicy(), preparation).IsValid());
+
+  preparation.surface.nativeHlg = OutputPreparationSupport::UNSUPPORTED;
+  EXPECT_EQ(BuildVideoOutputContracts(HlgPolicy(), preparation).status,
+            VideoOutputContractBuildStatus::NATIVE_HLG_PATH_UNPROVEN);
+  preparation = HlgPreparation();
+  preparation.metadata.nativeHlg = OutputPreparationSupport::UNSUPPORTED;
+  EXPECT_EQ(BuildVideoOutputContracts(HlgPolicy(), preparation).status,
+            VideoOutputContractBuildStatus::NATIVE_HLG_PATH_UNPROVEN);
+  preparation = HlgPreparation();
+  preparation.target.nativeHlg = OutputPreparationSupport::UNSUPPORTED;
+  EXPECT_EQ(BuildVideoOutputContracts(HlgPolicy(), preparation).status,
+            VideoOutputContractBuildStatus::NATIVE_HLG_PATH_UNPROVEN);
+  preparation = HlgPreparation();
+  preparation.gui.nativeHlg = OutputPreparationSupport::UNSUPPORTED;
+  EXPECT_EQ(BuildVideoOutputContracts(HlgPolicy(), preparation).status,
+            VideoOutputContractBuildStatus::NATIVE_HLG_PATH_UNPROVEN);
+}
+
+TEST(TestVideoOutputContractBuilder, RejectsMissingIndependentGenerations)
+{
+  auto policy = PqPolicy();
+  policy.rendererGeneration = 0;
+  EXPECT_EQ(BuildVideoOutputContracts(policy, PqPreparation()).status,
+            VideoOutputContractBuildStatus::INVALID_POLICY_GENERATION);
+  policy = PqPolicy();
+  policy.displayGeneration = 0;
+  EXPECT_EQ(BuildVideoOutputContracts(policy, PqPreparation()).status,
+            VideoOutputContractBuildStatus::INVALID_POLICY_GENERATION);
+  policy = PqPolicy();
+  policy.settingsGeneration = 0;
+  EXPECT_EQ(BuildVideoOutputContracts(policy, PqPreparation()).status,
+            VideoOutputContractBuildStatus::INVALID_POLICY_GENERATION);
+
+  auto preparation = PqPreparation();
+  preparation.surface.generation = 0;
+  EXPECT_EQ(BuildVideoOutputContracts(PqPolicy(), preparation).status,
+            VideoOutputContractBuildStatus::MISSING_SURFACE_FACTS);
+  preparation = PqPreparation();
+  preparation.metadata.generation = 0;
+  EXPECT_EQ(BuildVideoOutputContracts(PqPolicy(), preparation).status,
+            VideoOutputContractBuildStatus::MISSING_METADATA_FACTS);
+  preparation = PqPreparation();
+  preparation.target.generation = 0;
+  EXPECT_EQ(BuildVideoOutputContracts(PqPolicy(), preparation).status,
+            VideoOutputContractBuildStatus::MISSING_TARGET_FACTS);
+  preparation = PqPreparation();
+  preparation.target.executionContextGeneration = 0;
+  EXPECT_EQ(BuildVideoOutputContracts(PqPolicy(), preparation).status,
+            VideoOutputContractBuildStatus::MISSING_TARGET_FACTS);
+  preparation = PqPreparation();
+  preparation.gui.generation = 0;
+  EXPECT_EQ(BuildVideoOutputContracts(PqPolicy(), preparation).status,
+            VideoOutputContractBuildStatus::MISSING_GUI_FACTS);
+}
+
+TEST(TestVideoOutputContractBuilder, RejectsIncoherentRangeWithoutNormalization)
+{
+  auto expectInvalid = [](const VideoOutputAdapterPreparation& preparation)
+  {
+    EXPECT_EQ(BuildVideoOutputContracts(PqPolicy(), preparation).status,
+              VideoOutputContractBuildStatus::INCOHERENT_RANGE);
+  };
+
+  auto preparation = PqPreparation();
+  preparation.surface.range = OutputColorRange::LIMITED;
+  expectInvalid(preparation);
+  preparation = PqPreparation();
+  preparation.metadata.range = OutputColorRange::LIMITED;
+  expectInvalid(preparation);
+  preparation = PqPreparation();
+  preparation.target.range = OutputColorRange::LIMITED;
+  expectInvalid(preparation);
+  preparation = PqPreparation();
+  preparation.gui.range = OutputColorRange::LIMITED;
+  expectInvalid(preparation);
+}
+
+TEST(TestVideoOutputContractBuilder, RejectsInvalidAdapterEnums)
+{
+  auto preparation = PqPreparation();
+  const auto invalidRange = static_cast<OutputColorRange>(99);
+  preparation.surface.range = invalidRange;
+  preparation.metadata.range = invalidRange;
+  preparation.target.range = invalidRange;
+  preparation.gui.range = invalidRange;
+  EXPECT_EQ(BuildVideoOutputContracts(PqPolicy(), preparation).status,
+            VideoOutputContractBuildStatus::INVALID_ADAPTER_FACTS);
+
+  preparation = PqPreparation();
+  preparation.target.format = static_cast<VideoRenderTargetFormat>(99);
+  EXPECT_EQ(BuildVideoOutputContracts(PqPolicy(), preparation).status,
+            VideoOutputContractBuildStatus::INVALID_ADAPTER_FACTS);
+}
+
+TEST(TestVideoOutputContractBuilder, RepeatedConstructionIsDeterministic)
+{
+  const auto first = BuildVideoOutputContracts(PqPolicy(), PqPreparation());
+  const auto second = BuildVideoOutputContracts(PqPolicy(), PqPreparation());
+  ASSERT_TRUE(first.IsValid());
+  ASSERT_TRUE(second.IsValid());
+  EXPECT_TRUE(HasSameVideoOutputContracts(first.contracts, second.contracts));
+  EXPECT_EQ(first.generations.policyRendererGeneration,
+            second.generations.policyRendererGeneration);
+  EXPECT_EQ(first.generations.policyDisplayGeneration, second.generations.policyDisplayGeneration);
+  EXPECT_EQ(first.generations.policySettingsGeneration,
+            second.generations.policySettingsGeneration);
+  EXPECT_EQ(first.generations.surfaceAdapterGeneration,
+            second.generations.surfaceAdapterGeneration);
+  EXPECT_EQ(first.generations.metadataAdapterGeneration,
+            second.generations.metadataAdapterGeneration);
+  EXPECT_EQ(first.generations.renderTargetAdapterGeneration,
+            second.generations.renderTargetAdapterGeneration);
+  EXPECT_EQ(first.generations.executionContextGeneration,
+            second.generations.executionContextGeneration);
+  EXPECT_EQ(first.generations.guiAdapterGeneration, second.generations.guiAdapterGeneration);
+}
+
+TEST(TestVideoOutputContractBuilder, DoesNotInventUnsupportedEncoding)
+{
+  auto policy = PqPolicy();
+  policy.desiredOutput.encoding = OutputEncoding::NATIVE_DOLBY_VISION;
+  policy.desiredOutput.mode = VideoOutputMode::NATIVE_DOLBY_VISION;
+  EXPECT_EQ(BuildVideoOutputContracts(policy, PqPreparation()).status,
+            VideoOutputContractBuildStatus::UNSUPPORTED_OUTPUT_ENCODING);
+}

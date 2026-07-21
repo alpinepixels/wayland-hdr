@@ -9,6 +9,10 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
+#include <future>
+#include <thread>
+
 using namespace AE;
 using namespace ActiveAE;
 
@@ -236,4 +240,108 @@ TEST(TestActiveAESinkPassthrough, FailedRawAccountingIsUnavailableUntilPcmRestor
 
   stats.Reset(48000, true);
   EXPECT_FLOAT_EQ(stats.GetWaterLevel(), 0.0f);
+}
+
+TEST(TestActiveAESinkPassthrough, StreamControlPurgeIsExactAndPreservesOrdering)
+{
+  Protocol protocol("stream-control-purge");
+  auto* discarded = reinterpret_cast<CActiveAEStream*>(0x1000);
+  auto* retained = reinterpret_cast<CActiveAEStream*>(0x2000);
+  constexpr std::array signals{
+      CActiveAEControlProtocol::STREAMAMP, CActiveAEControlProtocol::STREAMVOLUME,
+      CActiveAEControlProtocol::STREAMRGAIN, CActiveAEControlProtocol::STREAMRESAMPLERATIO,
+      CActiveAEControlProtocol::STREAMRESAMPLEMODE};
+
+  for (const int signal : signals)
+  {
+    MsgStreamParameter removed{discarded, {}};
+    MsgStreamParameter kept{retained, {}};
+    protocol.SendOutMessage(signal, &removed, sizeof(removed));
+    protocol.SendOutMessage(signal, &kept, sizeof(kept));
+  }
+
+  MsgStreamFFmpegInfo ffmpeg{discarded, 0, AV_MATRIX_ENCODING_NONE, AV_AUDIO_SERVICE_TYPE_MAIN};
+  MsgStreamFade fade{discarded, 1.0f, 0.0f, 10};
+  protocol.SendOutMessage(CActiveAEControlProtocol::STREAMFFMPEGINFO, &ffmpeg, sizeof(ffmpeg));
+  protocol.SendOutMessage(CActiveAEControlProtocol::STREAMFADE, &fade, sizeof(fade));
+  for (const int signal :
+       {CActiveAEControlProtocol::PAUSESTREAM, CActiveAEControlProtocol::RESUMESTREAM,
+        CActiveAEControlProtocol::FLUSHSTREAM})
+    protocol.SendOutMessage(signal, &discarded, sizeof(discarded));
+
+  EXPECT_EQ(protocol.PurgeIf([discarded](const Message& message)
+                             { return ControlMessageReferencesStream(message, discarded); },
+                             CActiveAEControlProtocol::ERR),
+            signals.size() + 5);
+
+  for (const int expectedSignal : signals)
+  {
+    Message* message = nullptr;
+    ASSERT_TRUE(protocol.ReceiveOutMessage(&message));
+    EXPECT_EQ(message->signal, expectedSignal);
+    EXPECT_TRUE(ControlMessageReferencesStream(*message, retained));
+    message->Release();
+  }
+  Message* message = nullptr;
+  EXPECT_FALSE(protocol.ReceiveOutMessage(&message));
+}
+
+TEST(TestActiveAESinkPassthrough, StreamDataPurgeCoversSamplesDrainAndFree)
+{
+  Protocol protocol("stream-data-purge");
+  auto* discarded = reinterpret_cast<CActiveAEStream*>(0x1000);
+  auto* retained = reinterpret_cast<CActiveAEStream*>(0x2000);
+  MsgStreamSample removedSample{nullptr, discarded};
+  MsgStreamSample retainedSample{nullptr, retained};
+  MsgStreamFree removedFree{discarded, false};
+
+  protocol.SendOutMessage(CActiveAEDataProtocol::STREAMSAMPLE, &removedSample,
+                          sizeof(removedSample));
+  protocol.SendOutMessage(CActiveAEDataProtocol::STREAMSAMPLE, &retainedSample,
+                          sizeof(retainedSample));
+  protocol.SendOutMessage(CActiveAEDataProtocol::DRAINSTREAM, &discarded, sizeof(discarded));
+  protocol.SendOutMessage(CActiveAEDataProtocol::FREESTREAM, &removedFree, sizeof(removedFree));
+
+  EXPECT_EQ(protocol.PurgeIf([discarded](const Message& message)
+                             { return DataMessageReferencesStream(message, discarded); },
+                             CActiveAEDataProtocol::ERR),
+            3u);
+
+  Message* message = nullptr;
+  ASSERT_TRUE(protocol.ReceiveOutMessage(&message));
+  EXPECT_EQ(message->signal, CActiveAEDataProtocol::STREAMSAMPLE);
+  EXPECT_TRUE(DataMessageReferencesStream(*message, retained));
+  message->Release();
+  EXPECT_FALSE(protocol.ReceiveOutMessage(&message));
+}
+
+TEST(TestActiveAESinkPassthrough, PurgedSynchronousStreamMessageCompletesWithError)
+{
+  Protocol protocol("stream-sync-purge");
+  auto* discarded = reinterpret_cast<CActiveAEStream*>(0x1000);
+  auto waiter = std::async(std::launch::async,
+                           [&]
+                           {
+                             Message* reply = nullptr;
+                             const bool received = protocol.SendOutMessageSync(
+                                 CActiveAEControlProtocol::FLUSHSTREAM, &reply,
+                                 std::chrono::seconds{5}, &discarded, sizeof(discarded));
+                             const int signal = reply ? reply->signal : -1;
+                             if (reply)
+                               reply->Release();
+                             return std::pair{received, signal};
+                           });
+
+  size_t purged = 0;
+  while (purged == 0)
+  {
+    purged = protocol.PurgeIf([discarded](const Message& message)
+                              { return ControlMessageReferencesStream(message, discarded); },
+                              CActiveAEControlProtocol::ERR);
+    std::this_thread::yield();
+  }
+
+  const auto [received, signal] = waiter.get();
+  EXPECT_TRUE(received);
+  EXPECT_EQ(signal, CActiveAEControlProtocol::ERR);
 }

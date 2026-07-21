@@ -40,17 +40,28 @@ VideoColorRenderRequest MakeRequest()
   request.source.layout.storageDepth = 16;
   request.source.layout.packing = {10, 16, 6, VideoSamplePacking::MSB_ALIGNED};
   request.visibleCrop.bottom = 8;
+  request.importedLayout = {
+      2, 2, {{{1, 0, 0}, {2, 1, 1}, {}}}, {10, 16, 6, VideoSamplePacking::MSB_ALIGNED}};
   request.processing.path = ProcessingPath::COLOR_PROCESSOR;
   request.processing.toneMap = ToneMapMode::HDR_TO_SDR;
   request.processing.toneMapMethod = VideoToneMapMethod::HABLE;
   request.processing.toneMapParameter = 1.25;
   request.desiredOutput.encoding = OutputEncoding::SDR_BT709;
+  request.desiredOutput.mode = VideoOutputMode::SDR;
   return request;
 }
 
 VideoColorBackendLayout MakeBackend()
 {
-  return {VideoSourceLayoutKind::SOFTWARE_PLANES, 2048, 1088, 2, 10, 16, 6};
+  VideoColorBackendLayout backend;
+  backend.kind = VideoSourceLayoutKind::SOFTWARE_PLANES;
+  backend.importedTextureCount = 2;
+  backend.libplaceboPlaneCount = 2;
+  backend.planes = {{{2048, 1088, 1}, {1024, 544, 2}, {}}};
+  backend.sampleDepth = 10;
+  backend.storageDepth = 16;
+  backend.bitShift = 6;
+  return backend;
 }
 
 VideoColorTargetCacheKey MakeKey(const VideoColorRenderRequest& request)
@@ -86,6 +97,74 @@ TEST(TestVideoColorRenderExecution, ValidatesExactQualifiedProgressiveRequest)
   EXPECT_FALSE(ValidateVideoColorRenderRequest(request, request.handle, request.identity));
 }
 
+TEST(TestVideoColorRenderExecution, QualifiedPqOutputRequiresOwnedTargetLuminance)
+{
+  auto request = MakeRequest();
+  request.desiredOutput.encoding = OutputEncoding::PQ_BT2020;
+  request.desiredOutput.mode = VideoOutputMode::HDR_PQ;
+  request.desiredOutput.targetPeakLuminanceNits = 1000.0F;
+  request.desiredOutput.minimumLuminanceNits = 0.001F;
+  request.desiredOutput.luminanceSource = HdrOutputLuminanceSource::PLATFORM_FALLBACK;
+  EXPECT_TRUE(ValidateVideoColorRenderRequest(request, request.handle, request.identity));
+
+  request.desiredOutput.targetPeakLuminanceNits.reset();
+  EXPECT_FALSE(ValidateVideoColorRenderRequest(request, request.handle, request.identity));
+}
+
+TEST(TestVideoColorRenderExecution, SdrOutputRejectsStaticHdrMetadata)
+{
+  auto request = MakeRequest();
+  request.desiredOutput.staticMetadata.contentLight = VideoContentLightMetadata{1000, 400};
+  EXPECT_FALSE(IsVideoColorOutputStateValid(request.desiredOutput));
+
+  request.desiredOutput.staticMetadata = {};
+  VideoMasteringDisplayMetadata mastering;
+  mastering.luminance = VideoMasteringDisplayLuminance{{0, 1}, {1000, 1}};
+  request.desiredOutput.staticMetadata.masteringDisplay = mastering;
+  EXPECT_FALSE(IsVideoColorOutputStateValid(request.desiredOutput));
+}
+
+TEST(TestVideoColorRenderExecution, StableOutputLuminanceDoesNotChangeTargetCacheKey)
+{
+  auto request = MakeRequest();
+  request.desiredOutput.encoding = OutputEncoding::PQ_BT2020;
+  request.desiredOutput.mode = VideoOutputMode::HDR_PQ;
+  request.desiredOutput.targetPeakLuminanceNits = 1000.0F;
+  request.desiredOutput.luminanceSource = HdrOutputLuminanceSource::PLATFORM_FALLBACK;
+  const auto first = MakeKey(request);
+  const auto repeated = MakeKey(request);
+  EXPECT_TRUE(HasSameVideoColorTargetCacheKey(first, repeated));
+
+  auto changed = repeated;
+  ++changed.displayGeneration;
+  EXPECT_FALSE(HasSameVideoColorTargetCacheKey(first, changed));
+  EXPECT_EQ(GetVideoColorTargetCacheMismatch(first, changed),
+            VideoColorTargetCacheMismatch::DISPLAY_GENERATION);
+}
+
+TEST(TestVideoColorRenderExecution, ValidHdr10PassthroughProcessingValidates)
+{
+  auto request = MakeRequest();
+  request.processing = {ProcessingPath::DIRECT};
+  request.processing.fallback = {VideoColorFallbackMode::LEGACY_DIRECT,
+                                 VideoColorFallbackTrigger::RENDER_FAILURE};
+  request.desiredOutput.encoding = OutputEncoding::PQ_BT2020;
+  request.desiredOutput.mode = VideoOutputMode::HDR_PQ;
+  request.desiredOutput.targetPeakLuminanceNits = 1000.0F;
+  request.desiredOutput.luminanceSource = HdrOutputLuminanceSource::PLATFORM_FALLBACK;
+  EXPECT_EQ(GetVideoColorProcessingInvalidReason(request.processing),
+            VideoColorProcessingInvalidReason::NONE);
+  EXPECT_TRUE(ValidateVideoColorRenderRequest(request, request.handle, request.identity));
+}
+
+TEST(TestVideoColorRenderExecution, DefaultProcessingReportsUnspecifiedPath)
+{
+  const VideoProcessingColorState processing;
+  EXPECT_EQ(GetVideoColorProcessingInvalidReason(processing),
+            VideoColorProcessingInvalidReason::PROCESSING_PATH_UNSPECIFIED);
+  EXPECT_FALSE(IsVideoColorProcessingStateValid(processing));
+}
+
 TEST(TestVideoColorRenderExecution, CropExcludesPaddedAllocationAndValidatesPacking)
 {
   const auto request = MakeRequest();
@@ -100,10 +179,81 @@ TEST(TestVideoColorRenderExecution, CropExcludesPaddedAllocationAndValidatesPack
   backend.bitShift = 0;
   EXPECT_FALSE(ResolveVideoColorCrop(request, backend, crop));
   backend = MakeBackend();
-  backend.planeCount = 3;
+  backend.importedTextureCount = 3;
   EXPECT_FALSE(ResolveVideoColorCrop(request, backend, crop));
   backend = MakeBackend();
-  backend.lumaHeight = 1079;
+  backend.planes[0].height = 1079;
+  EXPECT_FALSE(ResolveVideoColorCrop(request, backend, crop));
+}
+
+TEST(TestVideoColorRenderExecution, ImportedPlaneTopologyIsDistinctFromSemanticPlanes)
+{
+  auto request = MakeRequest();
+  auto backend = MakeBackend();
+  VideoColorCropRectangle crop;
+
+  request.source.layout.pixelFormat = AV_PIX_FMT_NV12;
+  request.source.layout.sampleDepth = 8;
+  request.source.layout.storageDepth = 8;
+  request.source.layout.packing = {8, 8, 0, VideoSamplePacking::LSB_ALIGNED};
+  request.importedLayout.packing = request.source.layout.packing;
+  backend.sampleDepth = 8;
+  backend.storageDepth = 8;
+  backend.bitShift = 0;
+  EXPECT_TRUE(ResolveVideoColorCrop(request, backend, crop));
+
+  request.source.layout.pixelFormat = AV_PIX_FMT_P010LE;
+  request.source.layout.sampleDepth = 10;
+  request.source.layout.storageDepth = 16;
+  request.source.layout.packing = {10, 16, 6, VideoSamplePacking::MSB_ALIGNED};
+  request.importedLayout.packing = request.source.layout.packing;
+  backend.sampleDepth = 10;
+  backend.storageDepth = 16;
+  backend.bitShift = 6;
+  EXPECT_TRUE(ResolveVideoColorCrop(request, backend, crop));
+  EXPECT_EQ(request.importedLayout.importedTextureCount, 2);
+  EXPECT_EQ(request.importedLayout.planes[1].componentCount, 2);
+
+  request.source.layout.pixelFormat = AV_PIX_FMT_YUV420P10LE;
+  request.source.layout.planeCount = 3;
+  request.importedLayout = {
+      3, 3, {{{1, 0, 0}, {1, 1, 1}, {1, 1, 1}}}, {10, 16, 6, VideoSamplePacking::MSB_ALIGNED}};
+  backend.importedTextureCount = 3;
+  backend.libplaceboPlaneCount = 3;
+  backend.planes[1].componentCount = 1;
+  backend.planes[2] = {1024, 544, 1};
+  EXPECT_TRUE(ResolveVideoColorCrop(request, backend, crop));
+
+  request.source.layout.pixelFormat = AV_PIX_FMT_RGBA;
+  request.source.layout.planeCount = 1;
+  request.source.layout.sampleDepth = 8;
+  request.source.layout.storageDepth = 8;
+  request.source.layout.packing = {8, 8, 0, VideoSamplePacking::LSB_ALIGNED};
+  request.importedLayout = {
+      1, 1, {{{4, 0, 0}, {}, {}}}, {8, 8, 0, VideoSamplePacking::LSB_ALIGNED}};
+  backend.importedTextureCount = 1;
+  backend.libplaceboPlaneCount = 1;
+  backend.planes = {{{2048, 1088, 4}, {}, {}}};
+  backend.sampleDepth = 8;
+  backend.storageDepth = 8;
+  backend.bitShift = 0;
+  EXPECT_TRUE(ResolveVideoColorCrop(request, backend, crop));
+}
+
+TEST(TestVideoColorRenderExecution, ChromaCropUsesRoundedSubsampledAllocation)
+{
+  auto request = MakeRequest();
+  auto backend = MakeBackend();
+  request.source.layout.decodedWidth = 1919;
+  request.source.layout.decodedHeight = 1081;
+  request.source.layout.visibleWidth = 1919;
+  request.source.layout.visibleHeight = 1081;
+  request.source.layout.cropBottom = 0;
+  request.visibleCrop.bottom = 0;
+  backend.planes[1] = {960, 541, 2};
+  VideoColorCropRectangle crop;
+  EXPECT_TRUE(ResolveVideoColorCrop(request, backend, crop));
+  backend.planes[1].width = 959;
   EXPECT_FALSE(ResolveVideoColorCrop(request, backend, crop));
 }
 
@@ -131,6 +281,8 @@ TEST(TestVideoColorRenderExecution, CacheKeyTracksExecutionButIgnoresFrameMetada
 
   changed.output.staticMetadata.contentLight = VideoContentLightMetadata{1000, 400};
   EXPECT_TRUE(HasSameVideoColorTargetCacheKey(original, changed));
+  request.source.dolbyVisionLuminance = {true, 7, 3079, 0.75F};
+  EXPECT_TRUE(HasSameVideoColorTargetCacheKey(original, MakeKey(request)));
   changed = original;
   ++changed.contextGeneration;
   EXPECT_FALSE(HasSameVideoColorTargetCacheKey(original, changed));
@@ -180,6 +332,78 @@ TEST(TestVideoColorRenderExecution, DiagnosticsAreTransitionOnlyAndGenerationQua
   EXPECT_EQ(state.execution, success);
 }
 
+TEST(TestVideoColorRenderExecution, IdenticalFailuresRateLimitAcrossFrameIdentities)
+{
+  auto request = MakeRequest();
+  RENDERER::ColorExecutionRateState state;
+  const RENDERER::ColorExecutionDiagnostic failure{
+      VideoColorRenderStatus::INVALID_REQUEST,
+      RENDERER::ColorExecutionReason::INVALID_PROCESSING_STATE,
+      RENDERER::ColorExecutionStage::REQUEST_VALIDATION};
+
+  EXPECT_EQ(RENDERER::ObserveColorExecution(state, request, failure, 3).decision,
+            RENDERER::ColorExecutionLogDecision::FIRST);
+  ++request.identity.sequence;
+  ++request.handle.generation;
+  EXPECT_EQ(RENDERER::ObserveColorExecution(state, request, failure, 3).decision,
+            RENDERER::ColorExecutionLogDecision::SUPPRESS);
+  ++request.identity.sequence;
+  ++request.handle.generation;
+  EXPECT_EQ(RENDERER::ObserveColorExecution(state, request, failure, 3).decision,
+            RENDERER::ColorExecutionLogDecision::SUPPRESS);
+  ++request.identity.sequence;
+  ++request.handle.generation;
+  const auto periodic = RENDERER::ObserveColorExecution(state, request, failure, 3);
+  EXPECT_EQ(periodic.decision, RENDERER::ColorExecutionLogDecision::PERIODIC);
+  EXPECT_EQ(periodic.suppressed, 3U);
+  EXPECT_EQ(periodic.firstIdentity.sequence, 3U);
+  EXPECT_EQ(periodic.firstHandle.generation, 5U);
+
+  const RENDERER::ColorExecutionDiagnostic success{
+      VideoColorRenderStatus::SUCCESS, RENDERER::ColorExecutionReason::NONE,
+      RENDERER::ColorExecutionStage::LIBPLACEBO_RENDER};
+  EXPECT_EQ(RENDERER::ObserveColorExecution(state, request, success, 3).decision,
+            RENDERER::ColorExecutionLogDecision::RECOVERY);
+}
+
+TEST(TestVideoColorRenderExecution, FailureAndFallbackDiagnosticsAreRateLimitedIndependently)
+{
+  const auto request = MakeRequest();
+  RENDERER::ColorExecutionRateState rateState;
+  RENDERER::ColorRenderDiagnosticState slotState;
+  ASSERT_TRUE(RENDERER::BeginColorRequestDiagnostics(slotState, request));
+  const RENDERER::ColorExecutionDiagnostic failure{
+      VideoColorRenderStatus::SOURCE_IMPORT_FAILURE,
+      RENDERER::ColorExecutionReason::PLANE_COUNT_MISMATCH,
+      RENDERER::ColorExecutionStage::CROP_VALIDATION};
+  const RENDERER::ColorExecutionDiagnostic fallback{
+      VideoColorRenderStatus::SAFE_FALLBACK_USED, RENDERER::ColorExecutionReason::NONE,
+      RENDERER::ColorExecutionStage::FALLBACK_EXECUTION};
+
+  EXPECT_TRUE(RENDERER::RecordColorExecutionDiagnostic(slotState, request, failure));
+  EXPECT_EQ(RENDERER::ObserveColorExecution(rateState, request, failure).decision,
+            RENDERER::ColorExecutionLogDecision::FIRST);
+  EXPECT_TRUE(RENDERER::RecordColorExecutionDiagnostic(slotState, request, fallback));
+  EXPECT_EQ(RENDERER::ObserveColorExecution(rateState, request, fallback).decision,
+            RENDERER::ColorExecutionLogDecision::FIRST);
+  EXPECT_FALSE(RENDERER::RecordColorExecutionDiagnostic(slotState, request, failure));
+  EXPECT_FALSE(RENDERER::RecordColorExecutionDiagnostic(slotState, request, fallback));
+
+  auto next = request;
+  ++next.identity.sequence;
+  ++next.handle.generation;
+  EXPECT_EQ(RENDERER::ObserveColorExecution(rateState, next, failure).decision,
+            RENDERER::ColorExecutionLogDecision::SUPPRESS);
+  EXPECT_EQ(RENDERER::ObserveColorExecution(rateState, next, fallback).decision,
+            RENDERER::ColorExecutionLogDecision::SUPPRESS);
+
+  const RENDERER::ColorExecutionDiagnostic success{
+      VideoColorRenderStatus::SUCCESS, RENDERER::ColorExecutionReason::NONE,
+      RENDERER::ColorExecutionStage::LIBPLACEBO_RENDER};
+  EXPECT_EQ(RENDERER::ObserveColorExecution(rateState, next, success).decision,
+            RENDERER::ColorExecutionLogDecision::RECOVERY);
+}
+
 TEST(TestVideoColorRenderExecution, DiagnosticsDistinguishCacheAndFinalDrawStages)
 {
   const auto request = MakeRequest();
@@ -203,6 +427,38 @@ TEST(TestVideoColorRenderExecution, DiagnosticsDistinguishCacheAndFinalDrawStage
       state, request, RENDERER::ColorCompositeStage::RENDER_UPDATE_COMPLETE));
   EXPECT_FALSE(RENDERER::RecordColorCompositeDiagnostic(
       state, request, RENDERER::ColorCompositeStage::RENDER_UPDATE_COMPLETE));
+}
+
+TEST(TestVideoColorRenderExecution, ColorSpaceContractLogsOnlySemanticChanges)
+{
+  RENDERER::ColorSpaceContractDiagnostic first;
+  first.sourceClassification = VideoSourceClassification::DOLBY_VISION_PROFILE_5;
+  first.dolbyVisionProfile = 5;
+  first.sourceSystem = 9;
+  first.sourceMinLuma = 0.0001F;
+  first.sourceMaxLuma = 1000.0F;
+  first.ownedSourceMinimumPq = 64;
+  first.ownedSourceMaximumPq = 3079;
+  first.ownedMaximumPqY = 0.75F;
+  first.desiredOutput = OutputEncoding::PQ_BT2020;
+  first.outputMode = VideoOutputMode::HDR_PQ;
+  first.targetMaxLuma = 750.0F;
+  first.desiredTargetPeakLuminanceNits = 750.0F;
+  first.displayPeakLuminanceNits = 750.0F;
+  first.targetPeakSource = RENDERER::ColorTargetPeakSource::ACTIVE_DISPLAY;
+
+  std::optional<RENDERER::ColorSpaceContractDiagnostic> recorded;
+  EXPECT_TRUE(RENDERER::RecordColorSpaceContractDiagnostic(recorded, first));
+  EXPECT_FALSE(RENDERER::RecordColorSpaceContractDiagnostic(recorded, first));
+
+  auto changed = first;
+  changed.sourceMaxPqY = 0.8F;
+  EXPECT_TRUE(RENDERER::RecordColorSpaceContractDiagnostic(recorded, changed));
+  EXPECT_FALSE(RENDERER::RecordColorSpaceContractDiagnostic(recorded, changed));
+
+  changed.targetMaxLuma = 1000.0F;
+  changed.targetPeakSource = RENDERER::ColorTargetPeakSource::PLATFORM_FALLBACK;
+  EXPECT_TRUE(RENDERER::RecordColorSpaceContractDiagnostic(recorded, changed));
 }
 
 TEST(TestVideoColorRenderExecution, MandatoryP5HasNoFallbackAttempt)

@@ -38,34 +38,61 @@ bool SameProcessing(const VideoProcessingColorState& left, const VideoProcessing
 
 bool SameOutput(const VideoOutputColorState& left, const VideoOutputColorState& right)
 {
-  return left.encoding == right.encoding &&
-         left.targetPeakLuminanceNits == right.targetPeakLuminanceNits;
+  return std::tie(left.encoding, left.mode, left.minimumLuminanceNits, left.targetPeakLuminanceNits,
+                  left.luminanceSource) ==
+         std::tie(right.encoding, right.mode, right.minimumLuminanceNits,
+                  right.targetPeakLuminanceNits, right.luminanceSource);
 }
 } // namespace
 
 bool IsVideoColorProcessingStateValid(const VideoProcessingColorState& state)
 {
-  if (!std::isfinite(state.toneMapParameter) || state.toneMapParameter <= 0.0)
-    return false;
+  return GetVideoColorProcessingInvalidReason(state) == VideoColorProcessingInvalidReason::NONE;
+}
+
+VideoColorProcessingInvalidReason GetVideoColorProcessingInvalidReason(
+    const VideoProcessingColorState& state)
+{
+  if (!std::isfinite(state.toneMapParameter))
+    return VideoColorProcessingInvalidReason::NONFINITE_TONE_MAP_PARAMETER;
+  if (state.toneMapParameter <= 0.0)
+    return VideoColorProcessingInvalidReason::NONPOSITIVE_TONE_MAP_PARAMETER;
   if (state.path == ProcessingPath::NONE)
-    return false;
+    return VideoColorProcessingInvalidReason::PROCESSING_PATH_UNSPECIFIED;
   if (state.toneMap == ToneMapMode::NONE &&
       (state.toneMapMethod != VideoToneMapMethod::OFF || state.toneMapParameter != 1.0))
-    return false;
+    return VideoColorProcessingInvalidReason::DISABLED_TONE_MAP_NOT_CANONICAL;
   if (state.toneMap != ToneMapMode::NONE && state.toneMapMethod == VideoToneMapMethod::OFF)
-    return false;
+    return VideoColorProcessingInvalidReason::ENABLED_TONE_MAP_METHOD_OFF;
   if (state.fallback.mode == VideoColorFallbackMode::NONE &&
       state.fallback.allowedTriggers != VideoColorFallbackTrigger::NONE)
-    return false;
-  return true;
+    return VideoColorProcessingInvalidReason::FALLBACK_TRIGGERS_WITHOUT_MODE;
+  return VideoColorProcessingInvalidReason::NONE;
 }
 
 bool IsVideoColorOutputStateValid(const VideoOutputColorState& state)
 {
-  return state.encoding != OutputEncoding::INVALID &&
-         (!state.targetPeakLuminanceNits || (std::isfinite(*state.targetPeakLuminanceNits) &&
-                                             *state.targetPeakLuminanceNits > 0.0F)) &&
-         state.staticMetadata.IsStructurallyValid();
+  if (state.encoding == OutputEncoding::INVALID || state.mode == VideoOutputMode::INVALID ||
+      !state.staticMetadata.IsStructurallyValid())
+    return false;
+
+  const bool hasValidPeak = state.targetPeakLuminanceNits &&
+                            std::isfinite(*state.targetPeakLuminanceNits) &&
+                            *state.targetPeakLuminanceNits > 0.0F;
+  const bool hasValidMinimum =
+      !state.minimumLuminanceNits ||
+      (std::isfinite(*state.minimumLuminanceNits) && *state.minimumLuminanceNits >= 0.0F &&
+       hasValidPeak && *state.minimumLuminanceNits <= *state.targetPeakLuminanceNits);
+
+  if (state.encoding == OutputEncoding::PQ_BT2020)
+    return state.mode == VideoOutputMode::HDR_PQ && hasValidPeak && hasValidMinimum &&
+           state.luminanceSource != HdrOutputLuminanceSource::NONE;
+  if (state.encoding == OutputEncoding::SDR_BT709)
+    return state.mode == VideoOutputMode::SDR && !state.minimumLuminanceNits &&
+           !state.targetPeakLuminanceNits &&
+           state.luminanceSource == HdrOutputLuminanceSource::NONE &&
+           !state.staticMetadata.masteringDisplay && !state.staticMetadata.contentLight;
+  return hasValidMinimum && (!state.targetPeakLuminanceNits || hasValidPeak);
 }
 
 bool ValidateVideoColorRenderRequest(const VideoColorRenderRequest& request,
@@ -74,6 +101,7 @@ bool ValidateVideoColorRenderRequest(const VideoColorRenderRequest& request,
 {
   return request.IsGenerationQualified() && request.handle == slotHandle &&
          SameIdentity(request.identity, slotIdentity) &&
+         request.importedLayout.IsStructurallyValid() &&
          request.scanMode == SourceScanMode::PROGRESSIVE &&
          request.disposition != PolicyDisposition::INVALID_INPUT &&
          request.disposition != PolicyDisposition::UNSUPPORTED &&
@@ -88,16 +116,33 @@ bool ResolveVideoColorCrop(const VideoColorRenderRequest& request,
 {
   const auto& layout = request.source.layout;
   if (!layout.IsStructurallyValid() || !layout.packing.IsStructurallyValid() ||
-      backend.kind != layout.kind || backend.planeCount != layout.planeCount ||
-      backend.sampleDepth != layout.packing.sampleDepth ||
-      backend.storageDepth != layout.packing.storageDepth ||
-      backend.bitShift != layout.packing.bitShift || backend.lumaWidth < layout.decodedWidth ||
-      backend.lumaHeight < layout.decodedHeight || request.visibleCrop.left != layout.cropLeft ||
-      request.visibleCrop.top != layout.cropTop || request.visibleCrop.right != layout.cropRight ||
+      !request.importedLayout.IsStructurallyValid() || backend.kind != layout.kind ||
+      backend.importedTextureCount != request.importedLayout.importedTextureCount ||
+      backend.libplaceboPlaneCount != request.importedLayout.libplaceboPlaneCount ||
+      backend.sampleDepth != request.importedLayout.packing.sampleDepth ||
+      backend.storageDepth != request.importedLayout.packing.storageDepth ||
+      backend.bitShift != request.importedLayout.packing.bitShift ||
+      backend.planes[0].width < layout.decodedWidth ||
+      backend.planes[0].height < layout.decodedHeight ||
+      request.visibleCrop.left != layout.cropLeft || request.visibleCrop.top != layout.cropTop ||
+      request.visibleCrop.right != layout.cropRight ||
       request.visibleCrop.bottom != layout.cropBottom ||
       request.visibleCrop.left + request.visibleCrop.right >= layout.decodedWidth ||
       request.visibleCrop.top + request.visibleCrop.bottom >= layout.decodedHeight)
     return false;
+
+  for (size_t index = 0; index < request.importedLayout.importedTextureCount; ++index)
+  {
+    const auto& expected = request.importedLayout.planes[index];
+    const auto& actual = backend.planes[index];
+    const uint32_t minimumWidth =
+        (layout.decodedWidth + (1U << expected.widthShift) - 1) >> expected.widthShift;
+    const uint32_t minimumHeight =
+        (layout.decodedHeight + (1U << expected.heightShift) - 1) >> expected.heightShift;
+    if (actual.componentCount != expected.componentCount || actual.width < minimumWidth ||
+        actual.height < minimumHeight)
+      return false;
+  }
 
   crop = {request.visibleCrop.left, request.visibleCrop.top,
           layout.decodedWidth - request.visibleCrop.right,

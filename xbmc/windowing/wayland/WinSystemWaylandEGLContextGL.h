@@ -9,15 +9,18 @@
 #pragma once
 
 #include "WinSystemWaylandEGLContext.h"
-#include "rendering/gl/RenderSystemGL.h"
 #include "cores/VideoPlayer/VideoRenderers/FrameBufferObject.h"
-#include "utils/EGLUtils.h"
 #include "rendering/gl/GuiCompositeShaderGL.h"
+#include "rendering/gl/RenderSystemGL.h"
+#include "utils/EGLUtils.h"
+#include "windowing/GuiSdrPeakLuminance.h"
+
+#include <memory>
+#include <optional>
+
 #include <libplacebo/log.h>
 #include <libplacebo/opengl.h>
 #include <libplacebo/renderer.h>
-
-#include <memory>
 #ifdef HAVE_LIBPLACEBO
 #include <libplacebo/log.h>
 #include <libplacebo/opengl.h>
@@ -65,20 +68,19 @@ protected:
   std::unique_ptr<CVaapiProxy, delete_CVaapiProxy> m_vaapiProxy;
 
  private:
-  bool m_guiCompositing{false};
-  CFrameBufferObject m_guiFbo;
-  int m_guiFboWidth{0};
-  int m_guiFboHeight{0};
-  bool m_guiFboClean{false};
-  bool m_guiWillRender{true};
-  std::unique_ptr<CGuiCompositeShaderGL> m_compositeShader;
-  pl_log m_placeboLog{nullptr};
-  pl_opengl m_placeboGL{nullptr};
-  pl_renderer m_placeboRenderer{nullptr};
-
+   bool m_guiCompositing{false};
+   CFrameBufferObject m_guiFbo;
+   int m_guiFboWidth{0};
+   int m_guiFboHeight{0};
+   bool m_guiFboClean{false};
+   bool m_guiWillRender{true};
+   std::unique_ptr<CGuiCompositeShaderGL> m_compositeShader;
+   std::optional<KODI::WINDOWING::GuiSdrPeakLuminance> m_guiSdrPeakDiagnostic;
+   pl_log m_placeboLog{nullptr};
+   pl_opengl m_placeboGL{nullptr};
+   pl_renderer m_placeboRenderer{nullptr};
 };
 
-}
-}
-}
-
+} // namespace WAYLAND
+} // namespace WINDOWING
+} // namespace KODI

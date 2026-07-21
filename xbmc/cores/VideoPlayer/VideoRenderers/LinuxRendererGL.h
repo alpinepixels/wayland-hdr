@@ -42,7 +42,7 @@ namespace GL
 {
 class BaseYUV2RGBGLSLShader;
 class BaseVideoFilterShader;
-}
+} // namespace GL
 } // namespace Shaders
 
 enum RenderMethod
@@ -262,6 +262,8 @@ protected:
   };
 
   static void CopyFrameMetadata(CPictureBuffer& buffer, const VideoPicture& picture);
+  virtual KODI::VIDEO::VideoColorImportedLayout GetColorImportedLayout(
+      const VideoPicture& picture) const;
 
 #ifdef HAVE_LIBPLACEBO
   enum class LibplaceboRenderMode
@@ -301,6 +303,9 @@ protected:
                      KODI::VIDEO::RENDERER::ColorCacheEvent event,
                      const char* mismatch);
   void LogColorComposite(CPictureBuffer& buf, KODI::VIDEO::RENDERER::ColorCompositeStage stage);
+  void LogColorSpaceContract(const CPictureBuffer& buf,
+                             const pl_frame& image,
+                             const pl_frame& target);
 
   GLuint m_plTargetTex[NUM_BUFFERS] = {};
   GLuint m_plTargetFbo[NUM_BUFFERS] = {};
@@ -321,6 +326,8 @@ protected:
       KODI::VIDEO::RENDERER::ColorExecutionReason::NONE};
   KODI::VIDEO::RENDERER::ColorExecutionStage m_lastColorExecutionStage{
       KODI::VIDEO::RENDERER::ColorExecutionStage::LIBPLACEBO_RENDER};
+  KODI::VIDEO::RENDERER::ColorExecutionRateState m_colorExecutionRateState;
+  std::optional<KODI::VIDEO::RENDERER::ColorSpaceContractDiagnostic> m_colorSpaceContractDiagnostic;
 #endif
 
   // YUV decoder textures

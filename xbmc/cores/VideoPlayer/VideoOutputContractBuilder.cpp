@@ -1,0 +1,230 @@
+/*
+ *  Copyright (C) 2026 Team Kodi
+ *  SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#include "VideoOutputContractBuilder.h"
+
+#include "VideoColorRenderExecution.h"
+
+#include <cmath>
+#include <initializer_list>
+
+namespace KODI::VIDEO
+{
+namespace
+{
+struct NormalizedOutputDescription
+{
+  OutputSurfaceEncoding surface;
+  OutputColorPrimaries primaries;
+  OutputColorTransfer transfer;
+  GuiCompositeEncoding gui;
+};
+
+std::optional<NormalizedOutputDescription> NormalizeOutputDescription(
+    const VideoOutputColorState& output)
+{
+  switch (output.encoding)
+  {
+    case OutputEncoding::SDR_BT709:
+      if (output.mode == VideoOutputMode::SDR)
+        return NormalizedOutputDescription{OutputSurfaceEncoding::SDR, OutputColorPrimaries::BT709,
+                                           OutputColorTransfer::SDR,
+                                           GuiCompositeEncoding::SDR_DIRECT};
+      break;
+    case OutputEncoding::PQ_BT2020:
+      if (output.mode == VideoOutputMode::HDR_PQ)
+        return NormalizedOutputDescription{OutputSurfaceEncoding::PQ, OutputColorPrimaries::BT2020,
+                                           OutputColorTransfer::PQ,
+                                           GuiCompositeEncoding::SDR_IN_PQ};
+      break;
+    case OutputEncoding::HLG_BT2020:
+      if (output.mode == VideoOutputMode::HDR_HLG)
+        return NormalizedOutputDescription{OutputSurfaceEncoding::HLG, OutputColorPrimaries::BT2020,
+                                           OutputColorTransfer::HLG,
+                                           GuiCompositeEncoding::SDR_IN_HLG};
+      break;
+    case OutputEncoding::NATIVE_DOLBY_VISION:
+    case OutputEncoding::INVALID:
+      break;
+  }
+  return std::nullopt;
+}
+
+bool HasStaticMetadata(const VideoStaticHdrMetadata& metadata)
+{
+  return metadata.masteringDisplay.has_value() || metadata.contentLight.has_value();
+}
+
+template<typename Enum>
+bool IsOneOf(Enum value, std::initializer_list<Enum> valid)
+{
+  for (const auto candidate : valid)
+  {
+    if (value == candidate)
+      return true;
+  }
+  return false;
+}
+
+bool HasValidAdapterEnums(const VideoOutputAdapterPreparation& preparation)
+{
+  return IsOneOf(
+             preparation.surface.encoding,
+             {OutputSurfaceEncoding::SDR, OutputSurfaceEncoding::PQ, OutputSurfaceEncoding::HLG}) &&
+         IsOneOf(preparation.surface.range, {OutputColorRange::LIMITED, OutputColorRange::FULL}) &&
+         IsOneOf(preparation.surface.nativeHlg,
+                 {OutputPreparationSupport::UNSUPPORTED, OutputPreparationSupport::SUPPORTED}) &&
+         IsOneOf(
+             preparation.metadata.encoding,
+             {OutputSurfaceEncoding::SDR, OutputSurfaceEncoding::PQ, OutputSurfaceEncoding::HLG}) &&
+         IsOneOf(preparation.metadata.primaries,
+                 {OutputColorPrimaries::BT709, OutputColorPrimaries::BT2020}) &&
+         IsOneOf(preparation.metadata.transfer,
+                 {OutputColorTransfer::SDR, OutputColorTransfer::PQ, OutputColorTransfer::HLG}) &&
+         IsOneOf(preparation.metadata.range, {OutputColorRange::LIMITED, OutputColorRange::FULL}) &&
+         IsOneOf(preparation.metadata.staticMetadata,
+                 {OutputPreparationSupport::UNSUPPORTED, OutputPreparationSupport::SUPPORTED}) &&
+         IsOneOf(preparation.metadata.nativeHlg,
+                 {OutputPreparationSupport::UNSUPPORTED, OutputPreparationSupport::SUPPORTED}) &&
+         IsOneOf(preparation.target.encoding,
+                 {OutputEncoding::SDR_BT709, OutputEncoding::PQ_BT2020, OutputEncoding::HLG_BT2020,
+                  OutputEncoding::NATIVE_DOLBY_VISION, OutputEncoding::INVALID}) &&
+         IsOneOf(preparation.target.range, {OutputColorRange::LIMITED, OutputColorRange::FULL}) &&
+         IsOneOf(preparation.target.format,
+                 {VideoRenderTargetFormat::RGBA8, VideoRenderTargetFormat::RGBA16_FLOAT}) &&
+         IsOneOf(preparation.target.nativeHlg,
+                 {OutputPreparationSupport::UNSUPPORTED, OutputPreparationSupport::SUPPORTED}) &&
+         IsOneOf(preparation.gui.encoding,
+                 {GuiCompositeEncoding::SDR_DIRECT, GuiCompositeEncoding::SDR_IN_PQ,
+                  GuiCompositeEncoding::SDR_IN_HLG}) &&
+         IsOneOf(preparation.gui.range, {OutputColorRange::LIMITED, OutputColorRange::FULL}) &&
+         IsOneOf(preparation.gui.nativeHlg,
+                 {OutputPreparationSupport::UNSUPPORTED, OutputPreparationSupport::SUPPORTED});
+}
+} // namespace
+
+VideoOutputContractBuildResult BuildVideoOutputContracts(
+    const VideoOutputPolicyContract& policy, const VideoOutputAdapterPreparation& preparation)
+{
+  VideoOutputContractBuildResult result;
+  result.generations = {policy.rendererGeneration,
+                        policy.displayGeneration,
+                        policy.settingsGeneration,
+                        preparation.surface.generation,
+                        preparation.metadata.generation,
+                        preparation.target.generation,
+                        preparation.target.executionContextGeneration,
+                        preparation.gui.generation};
+
+  if (policy.rendererGeneration == 0 || policy.displayGeneration == 0 ||
+      policy.settingsGeneration == 0)
+  {
+    result.status = VideoOutputContractBuildStatus::INVALID_POLICY_GENERATION;
+    return result;
+  }
+  if (!IsVideoColorOutputStateValid(policy.desiredOutput))
+  {
+    result.status = VideoOutputContractBuildStatus::INVALID_OUTPUT_STATE;
+    return result;
+  }
+  if (!HasValidAdapterEnums(preparation))
+  {
+    result.status = VideoOutputContractBuildStatus::INVALID_ADAPTER_FACTS;
+    return result;
+  }
+
+  const auto normalized = NormalizeOutputDescription(policy.desiredOutput);
+  if (!normalized)
+  {
+    result.status = VideoOutputContractBuildStatus::UNSUPPORTED_OUTPUT_ENCODING;
+    return result;
+  }
+  if (preparation.surface.generation == 0 || preparation.surface.channelDepth == 0)
+  {
+    result.status = VideoOutputContractBuildStatus::MISSING_SURFACE_FACTS;
+    return result;
+  }
+  if (preparation.metadata.generation == 0)
+  {
+    result.status = VideoOutputContractBuildStatus::MISSING_METADATA_FACTS;
+    return result;
+  }
+  if (preparation.target.generation == 0 || preparation.target.executionContextGeneration == 0 ||
+      preparation.target.allocationWidth == 0 || preparation.target.allocationHeight == 0)
+  {
+    result.status = VideoOutputContractBuildStatus::MISSING_TARGET_FACTS;
+    return result;
+  }
+  if (preparation.gui.generation == 0 || !std::isfinite(preparation.gui.sdrReferenceWhiteNits) ||
+      preparation.gui.sdrReferenceWhiteNits <= 0.0F)
+  {
+    result.status = VideoOutputContractBuildStatus::MISSING_GUI_FACTS;
+    return result;
+  }
+
+  if (preparation.surface.encoding != normalized->surface ||
+      preparation.metadata.encoding != normalized->surface ||
+      preparation.metadata.primaries != normalized->primaries ||
+      preparation.metadata.transfer != normalized->transfer ||
+      preparation.target.encoding != policy.desiredOutput.encoding ||
+      preparation.gui.encoding != normalized->gui)
+  {
+    result.status = VideoOutputContractBuildStatus::UNSUPPORTED_OUTPUT_ENCODING;
+    return result;
+  }
+
+  if (preparation.surface.range != preparation.metadata.range ||
+      preparation.surface.range != preparation.target.range ||
+      preparation.surface.range != preparation.gui.range)
+  {
+    result.status = VideoOutputContractBuildStatus::INCOHERENT_RANGE;
+    return result;
+  }
+
+  if (HasStaticMetadata(policy.desiredOutput.staticMetadata) &&
+      preparation.metadata.staticMetadata != OutputPreparationSupport::SUPPORTED)
+  {
+    result.status = VideoOutputContractBuildStatus::STATIC_METADATA_UNSUPPORTED;
+    return result;
+  }
+
+  if (policy.desiredOutput.encoding == OutputEncoding::HLG_BT2020 &&
+      (preparation.surface.nativeHlg != OutputPreparationSupport::SUPPORTED ||
+       preparation.metadata.nativeHlg != OutputPreparationSupport::SUPPORTED ||
+       preparation.target.nativeHlg != OutputPreparationSupport::SUPPORTED ||
+       preparation.gui.nativeHlg != OutputPreparationSupport::SUPPORTED))
+  {
+    result.status = VideoOutputContractBuildStatus::NATIVE_HLG_PATH_UNPROVEN;
+    return result;
+  }
+
+  result.contracts.surface = {normalized->surface, preparation.surface.channelDepth,
+                              preparation.surface.range};
+  result.contracts.metadata = {normalized->surface,
+                               normalized->primaries,
+                               normalized->transfer,
+                               preparation.metadata.range,
+                               policy.desiredOutput.minimumLuminanceNits,
+                               policy.desiredOutput.targetPeakLuminanceNits,
+                               policy.desiredOutput.luminanceSource,
+                               policy.desiredOutput.staticMetadata};
+  result.contracts.target = {policy.desiredOutput.encoding,
+                             normalized->primaries,
+                             normalized->transfer,
+                             preparation.target.range,
+                             policy.desiredOutput.minimumLuminanceNits,
+                             policy.desiredOutput.targetPeakLuminanceNits,
+                             policy.desiredOutput.luminanceSource,
+                             preparation.target.allocationWidth,
+                             preparation.target.allocationHeight,
+                             preparation.target.format,
+                             preparation.target.executionContextGeneration};
+  result.contracts.gui = {normalized->gui, preparation.gui.sdrReferenceWhiteNits,
+                          preparation.gui.range};
+  result.status = VideoOutputContractBuildStatus::VALID;
+  return result;
+}
+
+} // namespace KODI::VIDEO

@@ -316,6 +316,16 @@ struct DolbyVisionReshapeState
   [[nodiscard]] bool IsComplete() const;
 };
 
+struct DolbyVisionLuminanceState
+{
+  bool present{false};
+  uint16_t sourceMinimumPq{0};
+  uint16_t sourceMaximumPq{0};
+  std::optional<float> maximumPqY;
+
+  [[nodiscard]] bool IsStructurallyValid() const;
+};
+
 struct DolbyVisionSourceDescription
 {
   uint8_t profile{0};
@@ -340,6 +350,7 @@ struct VideoSourceColorState
   VideoSourceLayout layout;
   VideoStaticHdrMetadata staticMetadata;
   VideoDynamicHdrMetadata dynamicMetadata;
+  DolbyVisionLuminanceState dolbyVisionLuminance;
   DolbyVisionReshapeState dolbyVisionReshape;
   std::optional<DolbyVisionSourceDescription> dolbyVision;
 
@@ -368,6 +379,8 @@ struct QualifiedVideoSourceColorState
                                             const VideoStaticHdrMetadata& right);
 [[nodiscard]] bool HasSameDynamicHdrMetadata(const VideoDynamicHdrMetadata& left,
                                              const VideoDynamicHdrMetadata& right);
+[[nodiscard]] bool HasSameDolbyVisionLuminanceState(const DolbyVisionLuminanceState& left,
+                                                    const DolbyVisionLuminanceState& right);
 [[nodiscard]] bool HasSameDolbyVisionReshapeState(const DolbyVisionReshapeState& left,
                                                   const DolbyVisionReshapeState& right);
 [[nodiscard]] bool HasSameSemanticSourceState(const VideoSourceColorState& left,

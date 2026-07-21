@@ -1,0 +1,189 @@
+/*
+ *  Copyright (C) 2026 Team Kodi
+ *  SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#pragma once
+
+#include "VideoOutputContractBuilder.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+
+namespace KODI::VIDEO
+{
+
+class TestVideoOutputPreparationCollector_SemanticGenerationExhaustionIsFailureAtomic_Test;
+
+enum class OutputPreparationAvailability
+{
+  AVAILABLE,
+  INCOMPLETE,
+  UNSUPPORTED,
+};
+
+struct OutputSurfacePreparationPublication
+{
+  // Producer-owned monotonic ordering used only to accept or reject publications.
+  uint64_t publicationGeneration{0};
+  OutputPreparationAvailability availability{OutputPreparationAvailability::INCOMPLETE};
+  OutputSurfaceEncoding encoding{OutputSurfaceEncoding::SDR};
+  uint8_t channelDepth{0};
+  std::optional<OutputColorRange> range;
+  OutputPreparationSupport nativeHlg{OutputPreparationSupport::UNSUPPORTED};
+};
+
+struct OutputImageDescriptionPreparationPublication
+{
+  // Producer-owned monotonic ordering used only to accept or reject publications.
+  uint64_t publicationGeneration{0};
+  OutputPreparationAvailability availability{OutputPreparationAvailability::INCOMPLETE};
+  OutputSurfaceEncoding encoding{OutputSurfaceEncoding::SDR};
+  OutputColorPrimaries primaries{OutputColorPrimaries::BT709};
+  OutputColorTransfer transfer{OutputColorTransfer::SDR};
+  std::optional<OutputColorRange> range;
+  OutputPreparationSupport staticMetadata{OutputPreparationSupport::UNSUPPORTED};
+  OutputPreparationSupport nativeHlg{OutputPreparationSupport::UNSUPPORTED};
+};
+
+struct VideoRenderTargetPreparationPublication
+{
+  // Producer-owned monotonic ordering used only to accept or reject publications.
+  uint64_t publicationGeneration{0};
+  OutputPreparationAvailability availability{OutputPreparationAvailability::INCOMPLETE};
+  // Exact presentation qualification only; neither field is a semantic generation.
+  VideoPictureIdentity identity;
+  RenderFrameHandle handle;
+  uint64_t rendererGeneration{0};
+  // Renderer-context qualification only; it is not a semantic generation.
+  uint64_t executionContextGeneration{0};
+  OutputEncoding encoding{OutputEncoding::INVALID};
+  std::optional<OutputColorRange> range;
+  uint32_t allocationWidth{0};
+  uint32_t allocationHeight{0};
+  VideoRenderTargetFormat format{VideoRenderTargetFormat::RGBA16_FLOAT};
+  OutputPreparationSupport nativeHlg{OutputPreparationSupport::UNSUPPORTED};
+};
+
+struct GuiCompositePreparationPublication
+{
+  // Producer-owned monotonic ordering used only to accept or reject publications.
+  uint64_t publicationGeneration{0};
+  OutputPreparationAvailability availability{OutputPreparationAvailability::INCOMPLETE};
+  GuiCompositeEncoding encoding{GuiCompositeEncoding::SDR_DIRECT};
+  float sdrReferenceWhiteNits{0.0F};
+  std::optional<OutputColorRange> range;
+  OutputPreparationSupport nativeHlg{OutputPreparationSupport::UNSUPPORTED};
+};
+
+enum class OutputPreparationPublicationStatus
+{
+  PUBLISHED,
+  UNCHANGED,
+  STALE,
+  INVALID,
+  GENERATION_EXHAUSTED,
+};
+
+struct OutputPreparationPublicationResult
+{
+  OutputPreparationPublicationStatus status{OutputPreparationPublicationStatus::INVALID};
+  // Collector-owned normalized contract identity. This is the generation copied into the final
+  // VideoOutputAdapterPreparation and advances only when semantic facts change.
+  uint64_t semanticGeneration{0};
+};
+
+enum class VideoOutputPreparationStatus
+{
+  VALID,
+  INVALID_AUTHORIZATION,
+  INVALID_OUTPUT_STATE,
+  MISSING_SURFACE,
+  MISSING_IMAGE_DESCRIPTION,
+  MISSING_RENDER_TARGET,
+  MISSING_GUI,
+  INCOMPLETE_SURFACE,
+  INCOMPLETE_IMAGE_DESCRIPTION,
+  INCOMPLETE_RENDER_TARGET,
+  INCOMPLETE_GUI,
+  UNSUPPORTED_SURFACE,
+  UNSUPPORTED_IMAGE_DESCRIPTION,
+  UNSUPPORTED_RENDER_TARGET,
+  UNSUPPORTED_GUI,
+  STALE_RENDER_TARGET,
+  INCOHERENT_FACTS,
+  STATIC_METADATA_UNSUPPORTED,
+  NATIVE_HLG_UNSUPPORTED,
+};
+
+struct VideoOutputPreparationResult
+{
+  VideoOutputPreparationStatus status{VideoOutputPreparationStatus::INCOHERENT_FACTS};
+  VideoOutputAdapterPreparation preparation;
+
+  [[nodiscard]] bool IsValid() const { return status == VideoOutputPreparationStatus::VALID; }
+};
+
+class VideoOutputPreparationCollector
+{
+public:
+  // publicationGeneration orders producer updates; semanticGeneration identifies normalized
+  // contracts; executionContextGeneration qualifies the renderer context; identity and handle
+  // qualify one exact presentation. None of these authorities may substitute for another.
+  [[nodiscard]] OutputPreparationPublicationResult PublishSurface(
+      const OutputSurfacePreparationPublication& publication);
+  [[nodiscard]] OutputPreparationPublicationResult PublishImageDescription(
+      const OutputImageDescriptionPreparationPublication& publication);
+  [[nodiscard]] OutputPreparationPublicationResult PublishRenderTarget(
+      const VideoRenderTargetPreparationPublication& publication);
+  [[nodiscard]] OutputPreparationPublicationResult PublishGui(
+      const GuiCompositePreparationPublication& publication);
+
+  [[nodiscard]] VideoOutputPreparationResult Prepare(
+      const OutputPresentationAuthorization& authorization,
+      const VideoOutputColorState& desiredOutput,
+      uint64_t executionContextGeneration) const;
+
+  [[nodiscard]] size_t StoredComponentCount() const;
+
+private:
+  friend class TestVideoOutputPreparationCollector_SemanticGenerationExhaustionIsFailureAtomic_Test;
+
+  template<typename Publication>
+  struct Record
+  {
+    Publication publication;
+    // Collector-owned normalized contract identity. It advances only for semantic changes and is
+    // the component generation copied into VideoOutputAdapterPreparation.
+    uint64_t semanticGeneration{0};
+  };
+
+  template<typename Publication, typename Equal>
+  [[nodiscard]] OutputPreparationPublicationResult PublishRecord(
+      const Publication& publication,
+      std::optional<Record<Publication>>& record,
+      Equal sameSemantics);
+
+  std::optional<Record<OutputSurfacePreparationPublication>> m_surface;
+  std::optional<Record<OutputImageDescriptionPreparationPublication>> m_metadata;
+  std::optional<Record<VideoRenderTargetPreparationPublication>> m_target;
+  std::optional<Record<GuiCompositePreparationPublication>> m_gui;
+
+  void SetSemanticGenerationsForTest(uint64_t surface,
+                                     uint64_t metadata,
+                                     uint64_t target,
+                                     uint64_t gui)
+  {
+    if (m_surface)
+      m_surface->semanticGeneration = surface;
+    if (m_metadata)
+      m_metadata->semanticGeneration = metadata;
+    if (m_target)
+      m_target->semanticGeneration = target;
+    if (m_gui)
+      m_gui->semanticGeneration = gui;
+  }
+};
+
+} // namespace KODI::VIDEO

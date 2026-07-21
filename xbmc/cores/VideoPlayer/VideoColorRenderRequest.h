@@ -9,6 +9,7 @@
 #include "VideoColorPolicy.h"
 #include "VideoRenderers/RenderFrameHandle.h"
 
+#include <array>
 #include <cstdint>
 
 namespace KODI::VIDEO
@@ -20,6 +21,35 @@ struct VideoVisibleCrop
   unsigned int top{0};
   unsigned int right{0};
   unsigned int bottom{0};
+};
+
+struct VideoColorImportedPlane
+{
+  uint8_t componentCount{0};
+  uint8_t widthShift{0};
+  uint8_t heightShift{0};
+};
+
+struct VideoColorImportedLayout
+{
+  uint8_t importedTextureCount{0};
+  uint8_t libplaceboPlaneCount{0};
+  std::array<VideoColorImportedPlane, 3> planes{};
+  VideoStoragePacking packing;
+
+  [[nodiscard]] bool IsStructurallyValid() const
+  {
+    if (importedTextureCount == 0 || importedTextureCount > planes.size() ||
+        libplaceboPlaneCount != importedTextureCount || !packing.IsStructurallyValid())
+      return false;
+    for (size_t index = 0; index < importedTextureCount; ++index)
+    {
+      if (planes[index].componentCount == 0 || planes[index].componentCount > 4 ||
+          planes[index].widthShift > 2 || planes[index].heightShift > 2)
+        return false;
+    }
+    return true;
+  }
 };
 
 struct VideoColorRenderRequest
@@ -36,6 +66,8 @@ struct VideoColorRenderRequest
   uint64_t settingsGeneration{0};
   SourceScanMode scanMode{SourceScanMode::PROGRESSIVE};
   VideoVisibleCrop visibleCrop;
+  VideoColorImportedLayout importedLayout;
+  std::optional<float> displayPeakLuminanceNits;
 
   [[nodiscard]] bool IsGenerationQualified() const
   {
@@ -54,6 +86,7 @@ enum class VideoColorRenderStatus
   METADATA_MAPPING_FAILURE,
   RENDER_FAILURE,
   TARGET_RESOURCE_FAILURE,
+  INVALID_REQUEST,
 };
 
 struct VideoColorRenderResult

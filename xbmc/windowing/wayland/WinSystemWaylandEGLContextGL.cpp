@@ -9,20 +9,23 @@
 #include "WinSystemWaylandEGLContextGL.h"
 
 #include "OptionalsReg.h"
+#include "ServiceBroker.h"
 #include "cores/RetroPlayer/process/RPProcessInfo.h"
 #include "cores/RetroPlayer/rendering/VideoRenderers/RPRendererDMAOpenGL.h"
 #include "cores/RetroPlayer/rendering/VideoRenderers/RPRendererOpenGL.h"
 #include "cores/VideoPlayer/VideoRenderers/LinuxRendererGL.h"
+#include "rendering/gl/GuiCompositeShaderGL.h"
 #include "rendering/gl/ScreenshotSurfaceGL.h"
+#include "settings/Settings.h"
+#include "settings/SettingsComponent.h"
 #include "utils/BufferObjectFactory.h"
 #include "utils/DMAHeapBufferObject.h"
 #include "utils/UDMABufferObject.h"
 #include "utils/log.h"
 #include "windowing/WindowSystemFactory.h"
-#include "rendering/gl/GuiCompositeShaderGL.h"
-#include "utils/log.h"
 
 #include <chrono>
+
 #include <EGL/eglext.h>
 
 using namespace KODI::WINDOWING::WAYLAND;
@@ -348,82 +351,76 @@ void CWinSystemWaylandEGLContextGL::CompositeGui()
 
   glEnable(GL_BLEND);
   glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-// set up orthographic projection (screen coords, Y-down)
-float w = static_cast<float>(m_guiFboWidth);
-float h = static_cast<float>(m_guiFboHeight);
+  // set up orthographic projection (screen coords, Y-down)
+  float w = static_cast<float>(m_guiFboWidth);
+  float h = static_cast<float>(m_guiFboHeight);
 
-GLfloat proj[16] =
-{
-  2.0f / w, 0, 0, 0,
-  0, -2.0f / h, 0, 0,
-  0, 0, -1, 0,
-  -1.0f, 1.0f, 0, 1
-};
+  GLfloat proj[16] = {2.0f / w, 0, 0, 0, 0, -2.0f / h, 0, 0, 0, 0, -1, 0, -1.0f, 1.0f, 0, 1};
 
-m_compositeShader->SetProjection(proj);
-m_compositeShader->SetSdrPeak(550.0f / 10000.0f);
-m_compositeShader->Enable();
+  m_compositeShader->SetProjection(proj);
+  const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+  const auto guiSdrPeak = KODI::WINDOWING::ResolveGuiSdrPeakLuminance(
+      settings->GetBool(CSettings::SETTING_VIDEOSCREEN_USESYSTEMSDRPEAKLUMINANCE), std::nullopt,
+      settings->GetInt(CSettings::SETTING_VIDEOSCREEN_GUISDRPEAKLUMINANCE));
+  if (!m_guiSdrPeakDiagnostic || *m_guiSdrPeakDiagnostic != guiSdrPeak)
+  {
+    const char* source = guiSdrPeak.source == KODI::WINDOWING::GuiSdrPeakSource::SYSTEM ? "system"
+                         : guiSdrPeak.source == KODI::WINDOWING::GuiSdrPeakSource::USER_SETTING
+                             ? "user-setting"
+                             : "fallback";
+    CLog::Log(LOGDEBUG, "WAYLAND-HDR-GUI-PEAK nits={} normalizedPq={} source={}", guiSdrPeak.nits,
+              guiSdrPeak.normalizedPq, source);
+    m_guiSdrPeakDiagnostic = guiSdrPeak;
+  }
+  m_compositeShader->SetSdrPeak(guiSdrPeak.normalizedPq);
+  m_compositeShader->Enable();
 
-GLint posLoc = m_compositeShader->GetPosLoc();
-GLint texLoc = m_compositeShader->GetTexLoc();
+  GLint posLoc = m_compositeShader->GetPosLoc();
+  GLint texLoc = m_compositeShader->GetTexLoc();
 
-GLfloat vert[4][2] =
-{
-  {0, 0},
-  {w, 0},
-  {w, h},
-  {0, h}
-};
+  GLfloat vert[4][2] = {{0, 0}, {w, 0}, {w, h}, {0, h}};
 
-GLfloat tex[4][2] =
-{
-  {0, 1},
-  {1, 1},
-  {1, 0},
-  {0, 0}
-};
+  GLfloat tex[4][2] = {{0, 1}, {1, 1}, {1, 0}, {0, 0}};
 
-GLubyte idx[4] = {0, 1, 3, 2};
+  GLubyte idx[4] = {0, 1, 3, 2};
 
-GLuint vbo[3];
-glGenBuffers(3, vbo);
+  GLuint vbo[3];
+  glGenBuffers(3, vbo);
 
-glBindBuffer(GL_ARRAY_BUFFER, vbo[0]);
-glBufferData(GL_ARRAY_BUFFER, sizeof(vert), vert, GL_STREAM_DRAW);
-glVertexAttribPointer(posLoc, 2, GL_FLOAT, GL_FALSE, 0, 0);
-glEnableVertexAttribArray(posLoc);
+  glBindBuffer(GL_ARRAY_BUFFER, vbo[0]);
+  glBufferData(GL_ARRAY_BUFFER, sizeof(vert), vert, GL_STREAM_DRAW);
+  glVertexAttribPointer(posLoc, 2, GL_FLOAT, GL_FALSE, 0, 0);
+  glEnableVertexAttribArray(posLoc);
 
-glBindBuffer(GL_ARRAY_BUFFER, vbo[1]);
-glBufferData(GL_ARRAY_BUFFER, sizeof(tex), tex, GL_STREAM_DRAW);
-glVertexAttribPointer(texLoc, 2, GL_FLOAT, GL_FALSE, 0, 0);
-glEnableVertexAttribArray(texLoc);
+  glBindBuffer(GL_ARRAY_BUFFER, vbo[1]);
+  glBufferData(GL_ARRAY_BUFFER, sizeof(tex), tex, GL_STREAM_DRAW);
+  glVertexAttribPointer(texLoc, 2, GL_FLOAT, GL_FALSE, 0, 0);
+  glEnableVertexAttribArray(texLoc);
 
-glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, vbo[2]);
-glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(idx), idx, GL_STREAM_DRAW);
+  glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, vbo[2]);
+  glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(idx), idx, GL_STREAM_DRAW);
 
-glDrawElements(GL_TRIANGLE_STRIP, 4, GL_UNSIGNED_BYTE, 0);
+  glDrawElements(GL_TRIANGLE_STRIP, 4, GL_UNSIGNED_BYTE, 0);
 
-glDisableVertexAttribArray(posLoc);
-glDisableVertexAttribArray(texLoc);
+  glDisableVertexAttribArray(posLoc);
+  glDisableVertexAttribArray(texLoc);
 
-glBindBuffer(GL_ARRAY_BUFFER, 0);
-glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+  glBindBuffer(GL_ARRAY_BUFFER, 0);
+  glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
 
-glDeleteBuffers(3, vbo);
+  glDeleteBuffers(3, vbo);
 
-m_compositeShader->Disable();
+  m_compositeShader->Disable();
 
-glDisable(GL_BLEND);
-glBindTexture(GL_TEXTURE_2D, 0);
+  glDisable(GL_BLEND);
+  glBindTexture(GL_TEXTURE_2D, 0);
 
-if (previousScissorEnabled == GL_TRUE)
-{
-  glEnable(GL_SCISSOR_TEST);
-  glScissor(previousScissorBox[0],
-            previousScissorBox[1],
-            previousScissorBox[2],
-            previousScissorBox[3]);
-}
+  if (previousScissorEnabled == GL_TRUE)
+  {
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(previousScissorBox[0], previousScissorBox[1], previousScissorBox[2],
+              previousScissorBox[3]);
+  }
 else
 {
   glDisable(GL_SCISSOR_TEST);
@@ -434,4 +431,3 @@ glViewport(previousViewport[0],
            previousViewport[2],
            previousViewport[3]);
 }
-

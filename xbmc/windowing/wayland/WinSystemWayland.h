@@ -83,6 +83,7 @@ public:
   std::string GetClipboardText() override;
 
   bool SetHDR(const VideoPicture* videoPicture) override;
+  HDR_STATUS GetOSHDRStatus() override;
   bool IsHDRDisplay() override;
   CHDRCapabilities GetDisplayHDRCapabilities() const override;
 
@@ -322,6 +323,7 @@ private:
   bool m_isInitialSetFullScreen{true};
 
   std::unique_ptr<CColorManager> m_colorManager;
+  bool m_hdrActive{false};
 };
 
 

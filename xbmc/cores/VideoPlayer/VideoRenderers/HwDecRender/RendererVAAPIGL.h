@@ -44,12 +44,22 @@ public:
   bool Supports(ESCALINGMETHOD method) const override;
 
 protected:
+  KODI::VIDEO::VideoColorImportedLayout GetColorImportedLayout(
+      const VideoPicture& picture) const override;
 #ifdef HAVE_LIBPLACEBO
   bool UseLibplaceboVUChroma() const override { return false; }
   int GetLibplaceboSourcePlanes() const override { return 2; }
-  int GetLibplaceboBitShift(const CPictureBuffer& buf) const override
+  int GetLibplaceboBitShift(const CPictureBuffer& /*buf*/) const override
   {
-    return buf.m_srcBits > 8 ? 6 : 0;
+    switch (m_vaapiFourcc)
+    {
+      case VA_FOURCC_P010:
+        return 6;
+      case VA_FOURCC_P012:
+        return 4;
+      default:
+        return 0;
+    }
   }
 #endif
 

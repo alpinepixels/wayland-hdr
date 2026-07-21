@@ -5,7 +5,7 @@
 
 #pragma once
 
-#include "cores/VideoPlayer/VideoColorRenderRequest.h"
+#include "cores/VideoPlayer/VideoColorRenderExecution.h"
 
 #include <optional>
 
@@ -103,6 +103,30 @@ enum class ColorCompositeStage
       return "RENDER_FAILURE";
     case VideoColorRenderStatus::TARGET_RESOURCE_FAILURE:
       return "TARGET_RESOURCE_FAILURE";
+    case VideoColorRenderStatus::INVALID_REQUEST:
+      return "INVALID_REQUEST";
+  }
+  return "UNKNOWN";
+}
+
+[[nodiscard]] inline const char* ToString(VideoColorProcessingInvalidReason reason)
+{
+  switch (reason)
+  {
+    case VideoColorProcessingInvalidReason::NONE:
+      return "NONE";
+    case VideoColorProcessingInvalidReason::NONFINITE_TONE_MAP_PARAMETER:
+      return "NONFINITE_TONE_MAP_PARAMETER";
+    case VideoColorProcessingInvalidReason::NONPOSITIVE_TONE_MAP_PARAMETER:
+      return "NONPOSITIVE_TONE_MAP_PARAMETER";
+    case VideoColorProcessingInvalidReason::PROCESSING_PATH_UNSPECIFIED:
+      return "PROCESSING_PATH_UNSPECIFIED";
+    case VideoColorProcessingInvalidReason::DISABLED_TONE_MAP_NOT_CANONICAL:
+      return "DISABLED_TONE_MAP_NOT_CANONICAL";
+    case VideoColorProcessingInvalidReason::ENABLED_TONE_MAP_METHOD_OFF:
+      return "ENABLED_TONE_MAP_METHOD_OFF";
+    case VideoColorProcessingInvalidReason::FALLBACK_TRIGGERS_WITHOUT_MODE:
+      return "FALLBACK_TRIGGERS_WITHOUT_MODE";
   }
   return "UNKNOWN";
 }
@@ -276,10 +300,150 @@ struct ColorExecutionDiagnostic
   bool operator==(const ColorExecutionDiagnostic&) const = default;
 };
 
+enum class ColorTargetPeakSource
+{
+  ZERO,
+  ACTIVE_DISPLAY,
+  USER_SETTING,
+  PLATFORM_FALLBACK,
+};
+
+struct ColorSpaceContractDiagnostic
+{
+  VideoSourceClassification sourceClassification{VideoSourceClassification::UNKNOWN};
+  uint8_t dolbyVisionProfile{0};
+  int sourceSystem{0};
+  int sourceLevels{0};
+  int sourceSampleDepth{0};
+  int sourceColorDepth{0};
+  int sourceBitShift{0};
+  int sourcePrimaries{0};
+  int sourceTransfer{0};
+  float sourceMinLuma{0.0F};
+  float sourceMaxLuma{0.0F};
+  float sourceMaxCll{0.0F};
+  float sourceMaxFall{0.0F};
+  float sourceMaxPqY{0.0F};
+  uint16_t ownedSourceMinimumPq{0};
+  uint16_t ownedSourceMaximumPq{0};
+  std::optional<float> ownedMaximumPqY;
+  OutputEncoding desiredOutput{OutputEncoding::INVALID};
+  VideoOutputMode outputMode{VideoOutputMode::INVALID};
+  int targetSystem{0};
+  int targetLevels{0};
+  int targetPrimaries{0};
+  int targetTransfer{0};
+  float targetMinLuma{0.0F};
+  float targetMaxLuma{0.0F};
+  float targetMaxCll{0.0F};
+  float targetMaxFall{0.0F};
+  float targetMaxPqY{0.0F};
+  std::optional<float> desiredTargetPeakLuminanceNits;
+  ColorTargetPeakSource targetPeakSource{ColorTargetPeakSource::ZERO};
+  bool qualifiedHdrOutput{false};
+  bool legacyPassthroughHdr{false};
+  std::optional<float> displayPeakLuminanceNits;
+  std::optional<float> sourceMasteringMinimumLuminance;
+  std::optional<float> sourceMasteringMaximumLuminance;
+  std::optional<float> desiredMasteringMinimumLuminance;
+  std::optional<float> desiredMasteringMaximumLuminance;
+
+  bool operator==(const ColorSpaceContractDiagnostic&) const = default;
+};
+
+[[nodiscard]] inline bool RecordColorSpaceContractDiagnostic(
+    std::optional<ColorSpaceContractDiagnostic>& recorded,
+    const ColorSpaceContractDiagnostic& diagnostic)
+{
+  if (recorded && *recorded == diagnostic)
+    return false;
+  recorded = diagnostic;
+  return true;
+}
+
+enum class ColorExecutionLogDecision
+{
+  SUPPRESS,
+  FIRST,
+  PERIODIC,
+  CHANGE,
+  RECOVERY,
+};
+
+struct ColorExecutionRateChannel
+{
+  std::optional<ColorExecutionDiagnostic> diagnostic;
+  uint64_t rendererGeneration{0};
+  uint64_t displayGeneration{0};
+  uint64_t settingsGeneration{0};
+  VideoPictureIdentity firstIdentity;
+  RenderFrameHandle firstHandle;
+  uint64_t suppressed{0};
+  VideoColorProcessingInvalidReason processingInvalid{VideoColorProcessingInvalidReason::NONE};
+};
+
+struct ColorExecutionRateState
+{
+  ColorExecutionRateChannel primary;
+  ColorExecutionRateChannel fallback;
+};
+
+struct ColorExecutionLogObservation
+{
+  ColorExecutionLogDecision decision{ColorExecutionLogDecision::SUPPRESS};
+  uint64_t suppressed{0};
+  VideoPictureIdentity firstIdentity;
+  RenderFrameHandle firstHandle;
+};
+
+[[nodiscard]] inline ColorExecutionLogObservation ObserveColorExecution(
+    ColorExecutionRateState& state,
+    const VideoColorRenderRequest& request,
+    const ColorExecutionDiagnostic& diagnostic,
+    uint64_t periodicInterval = 120)
+{
+  ColorExecutionRateChannel& channel =
+      diagnostic.status == VideoColorRenderStatus::SAFE_FALLBACK_USED ? state.fallback
+                                                                      : state.primary;
+  const auto processingInvalid = GetVideoColorProcessingInvalidReason(request.processing);
+  const bool sameTuple = channel.diagnostic && *channel.diagnostic == diagnostic &&
+                         channel.rendererGeneration == request.rendererGeneration &&
+                         channel.displayGeneration == request.displayGeneration &&
+                         channel.settingsGeneration == request.settingsGeneration &&
+                         channel.processingInvalid == processingInvalid;
+  if (!sameTuple)
+  {
+    const bool recovery = channel.diagnostic &&
+                          channel.diagnostic->status != VideoColorRenderStatus::SUCCESS &&
+                          diagnostic.status == VideoColorRenderStatus::SUCCESS;
+    const bool hadDiagnostic = channel.diagnostic.has_value();
+    channel.diagnostic = diagnostic;
+    channel.rendererGeneration = request.rendererGeneration;
+    channel.displayGeneration = request.displayGeneration;
+    channel.settingsGeneration = request.settingsGeneration;
+    channel.processingInvalid = processingInvalid;
+    channel.firstIdentity = request.identity;
+    channel.firstHandle = request.handle;
+    channel.suppressed = 0;
+    return {recovery        ? ColorExecutionLogDecision::RECOVERY
+            : hadDiagnostic ? ColorExecutionLogDecision::CHANGE
+                            : ColorExecutionLogDecision::FIRST,
+            0, channel.firstIdentity, channel.firstHandle};
+  }
+
+  ++channel.suppressed;
+  if (periodicInterval != 0 && channel.suppressed % periodicInterval == 0)
+    return {ColorExecutionLogDecision::PERIODIC, channel.suppressed, channel.firstIdentity,
+            channel.firstHandle};
+  return {ColorExecutionLogDecision::SUPPRESS, channel.suppressed, channel.firstIdentity,
+          channel.firstHandle};
+}
+
 struct ColorRenderDiagnosticState
 {
   std::optional<ColorDiagnosticKey> key;
   std::optional<ColorExecutionDiagnostic> execution;
+  std::optional<ColorExecutionDiagnostic> fallbackExecution;
   std::optional<ColorCacheEvent> cacheEvent;
   uint32_t compositeStages{0};
   uint8_t fallbackEvents{0};
@@ -315,9 +479,12 @@ struct ColorRenderDiagnosticState
 {
   if (!state.key || *state.key != MakeColorDiagnosticKey(request))
     return false;
-  if (state.execution && *state.execution == diagnostic)
+  auto& recorded = diagnostic.status == VideoColorRenderStatus::SAFE_FALLBACK_USED
+                       ? state.fallbackExecution
+                       : state.execution;
+  if (recorded && *recorded == diagnostic)
     return false;
-  state.execution = diagnostic;
+  recorded = diagnostic;
   return true;
 }
 

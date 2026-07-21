@@ -21,6 +21,34 @@ constexpr VideoColorFallbackTrigger ALL_EXECUTION_FAILURES =
     VideoColorFallbackTrigger::METADATA_MAPPING_FAILURE |
     VideoColorFallbackTrigger::RENDER_FAILURE | VideoColorFallbackTrigger::TARGET_RESOURCE_FAILURE;
 
+bool HasValidHdrTargetLuminance(const DisplayColorCapabilities& display)
+{
+  return display.peakLuminanceNits && std::isfinite(*display.peakLuminanceNits) &&
+         *display.peakLuminanceNits > 0.0F &&
+         (!display.minimumLuminanceNits ||
+          (std::isfinite(*display.minimumLuminanceNits) && *display.minimumLuminanceNits >= 0.0F &&
+           *display.minimumLuminanceNits <= *display.peakLuminanceNits)) &&
+         display.luminanceSource != HdrOutputLuminanceSource::NONE;
+}
+
+VideoOutputMode OutputMode(OutputEncoding encoding)
+{
+  switch (encoding)
+  {
+    case OutputEncoding::SDR_BT709:
+      return VideoOutputMode::SDR;
+    case OutputEncoding::PQ_BT2020:
+      return VideoOutputMode::HDR_PQ;
+    case OutputEncoding::HLG_BT2020:
+      return VideoOutputMode::HDR_HLG;
+    case OutputEncoding::NATIVE_DOLBY_VISION:
+      return VideoOutputMode::NATIVE_DOLBY_VISION;
+    case OutputEncoding::INVALID:
+      return VideoOutputMode::INVALID;
+  }
+  return VideoOutputMode::INVALID;
+}
+
 VideoColorPolicyResult Result(const VideoSourceColorState& source,
                               const RendererColorCapabilities& renderer,
                               const DisplayColorCapabilities& display,
@@ -45,10 +73,13 @@ VideoColorPolicyResult Result(const VideoSourceColorState& source,
     result.processing.toneMapParameter = settings.toneMapParameter;
   }
   result.desiredOutput.encoding = output;
+  result.desiredOutput.mode = OutputMode(output);
   if (output == OutputEncoding::PQ_BT2020 || output == OutputEncoding::HLG_BT2020 ||
       output == OutputEncoding::NATIVE_DOLBY_VISION)
   {
+    result.desiredOutput.minimumLuminanceNits = display.minimumLuminanceNits;
     result.desiredOutput.targetPeakLuminanceNits = display.peakLuminanceNits;
+    result.desiredOutput.luminanceSource = display.luminanceSource;
     result.desiredOutput.staticMetadata = source.staticMetadata;
   }
   result.rendererGeneration = renderer.generation;
@@ -141,7 +172,7 @@ VideoColorPolicyResult ResolvePqOutput(const VideoSourceColorState& source,
                                        PolicyDisposition disposition = PolicyDisposition::SUPPORTED,
                                        PolicyReason reason = PolicyReason::NONE)
 {
-  if (!WantsSdr(display, settings) && display.pqBt2020)
+  if (!WantsSdr(display, settings) && display.pqBt2020 && HasValidHdrTargetLuminance(display))
   {
     if (processing.path == ProcessingPath::NONE)
     {
@@ -166,9 +197,12 @@ VideoColorPolicyResult ResolvePqOutput(const VideoSourceColorState& source,
                   OutputEncoding::SDR_BT709);
   }
 
-  return Result(source, renderer, display, settings, PolicyDisposition::UNSUPPORTED,
-                WantsSdr(display, settings) ? PolicyReason::TONE_MAPPING_UNAVAILABLE
-                                            : PolicyReason::HDR_DISPLAY_UNAVAILABLE);
+  const PolicyReason failureReason = WantsSdr(display, settings)
+                                         ? PolicyReason::TONE_MAPPING_UNAVAILABLE
+                                     : display.pqBt2020 && !HasValidHdrTargetLuminance(display)
+                                         ? PolicyReason::HDR_TARGET_LUMINANCE_UNAVAILABLE
+                                         : PolicyReason::HDR_DISPLAY_UNAVAILABLE;
+  return Result(source, renderer, display, settings, PolicyDisposition::UNSUPPORTED, failureReason);
 }
 
 VideoColorPolicyResult ResolveBaseLayer(const VideoSourceColorState& source,
@@ -329,7 +363,7 @@ VideoColorPolicyResult ResolveVideoColorPolicy(const VideoColorPolicyInput& inpu
                       {ProcessingPath::COLOR_PROCESSOR, DolbyVisionReshapeMode::NONE,
                        ToneMapMode::HLG_TO_SDR},
                       OutputEncoding::SDR_BT709);
-      if (!wantSdr && display.pqBt2020 && canPq)
+      if (!wantSdr && display.pqBt2020 && canPq && HasValidHdrTargetLuminance(display))
         return Result(
             source, renderer, display, settings, PolicyDisposition::SUPPORTED, PolicyReason::NONE,
             {ProcessingPath::COLOR_PROCESSOR, DolbyVisionReshapeMode::NONE, ToneMapMode::HLG_TO_PQ},
@@ -451,7 +485,9 @@ DisplayColorCapabilities MakeDisplayColorCapabilities(const CHDRCapabilities& ca
                                                       uint64_t generation,
                                                       bool hdrEnabled,
                                                       HlgOutputCapability verifiedHlgOutput,
-                                                      std::optional<float> peakLuminanceNits)
+                                                      std::optional<float> peakLuminanceNits,
+                                                      std::optional<float> minimumLuminanceNits,
+                                                      HdrOutputLuminanceSource luminanceSource)
 {
   DisplayColorCapabilities snapshot;
   snapshot.generation = generation;
@@ -460,7 +496,9 @@ DisplayColorCapabilities MakeDisplayColorCapabilities(const CHDRCapabilities& ca
   snapshot.hlg = capabilities.SupportsHLG() ? verifiedHlgOutput : HlgOutputCapability::NONE;
   snapshot.hdr10Plus = capabilities.SupportsHDR10Plus();
   snapshot.nativeDolbyVision = capabilities.SupportsDolbyVision();
+  snapshot.minimumLuminanceNits = minimumLuminanceNits;
   snapshot.peakLuminanceNits = peakLuminanceNits;
+  snapshot.luminanceSource = peakLuminanceNits ? luminanceSource : HdrOutputLuminanceSource::NONE;
   return snapshot;
 }
 

@@ -20,6 +20,10 @@ set(SOURCES AudioSinkAE.cpp
             VideoColorPolicy.cpp
             VideoColorPolicySnapshots.cpp
             VideoColorState.cpp
+            VideoOutputContractBuilder.cpp
+            VideoOutputCoordinator.cpp
+            VideoOutputPreparationCollector.cpp
+            VideoOutputShadow.cpp
             VideoPlayer.cpp
             VideoPlayerAudio.cpp
             VideoPlayerAudioID3.cpp
@@ -55,6 +59,10 @@ set(HEADERS AudioSinkAE.h
             VideoColorPolicy.h
             VideoColorPolicySnapshots.h
             VideoColorState.h
+            VideoOutputContractBuilder.h
+            VideoOutputCoordinator.h
+            VideoOutputPreparationCollector.h
+            VideoOutputShadow.h
             VideoPlayer.h
             VideoPlayerAudio.h
             VideoPlayerAudioID3.h

@@ -15,6 +15,8 @@
 #include "utils/log.h"
 #include "windowing/GraphicContext.h"
 
+#include <vector>
+
 #include <EGL/eglext.h>
 
 extern "C" {
@@ -28,6 +30,56 @@ extern "C" {
 
 using namespace KODI::WINDOWING::WAYLAND;
 using namespace KODI::WINDOWING::LINUX;
+
+namespace
+{
+class CNativeWaylandEglInventoryApi final : public IWaylandEglInventoryApi
+{
+public:
+  explicit CNativeWaylandEglInventoryApi(EGLDisplay display) : m_display(display) {}
+
+  uint32_t GetError() override { return eglGetError(); }
+
+  const char* QueryString(uint32_t name) override
+  {
+    return eglQueryString(m_display, static_cast<EGLint>(name));
+  }
+
+  bool GetConfigs(ConfigHandle* configs, int capacity, int& count) override
+  {
+    EGLint eglCount{count};
+    if (!configs)
+    {
+      const bool success = eglGetConfigs(m_display, nullptr, 0, &eglCount) == EGL_TRUE;
+      count = eglCount;
+      return success;
+    }
+
+    std::vector<EGLConfig> eglConfigs(static_cast<std::size_t>(capacity));
+    const bool success =
+        eglGetConfigs(m_display, eglConfigs.data(), capacity, &eglCount) == EGL_TRUE;
+    count = eglCount;
+    if (success)
+    {
+      for (int index = 0; index < eglCount && index < capacity; ++index)
+        configs[index] = reinterpret_cast<ConfigHandle>(eglConfigs[index]);
+    }
+    return success;
+  }
+
+  bool GetConfigAttrib(ConfigHandle config, uint32_t attribute, int& value) override
+  {
+    EGLint eglValue{0};
+    const bool success = eglGetConfigAttrib(m_display, reinterpret_cast<EGLConfig>(config),
+                                            static_cast<EGLint>(attribute), &eglValue) == EGL_TRUE;
+    value = eglValue;
+    return success;
+  }
+
+private:
+  EGLDisplay m_display{EGL_NO_DISPLAY};
+};
+} // namespace
 
 CWinSystemWaylandEGLContext::CWinSystemWaylandEGLContext()
   : CWinSystemEGL{EGL_PLATFORM_WAYLAND_EXT, "EGL_EXT_platform_wayland"}
@@ -52,8 +104,43 @@ bool CWinSystemWaylandEGLContext::InitWindowSystemEGL(EGLint renderableType, EGL
     return false;
   }
 
+  const auto displayLifetime = m_eglContext.GetDisplayLifetimeSnapshot();
+  const auto lifetime = m_eglSurfaceCapabilities.BeginDisplayLifetime(displayLifetime.generation);
+  if (displayLifetime.status == CEGLContextUtils::DisplayLifetimeStatus::ACTIVE &&
+      lifetime.status == WaylandEglSurfaceCapabilityUpdateStatus::UPDATED)
+  {
+    m_eglDisplayGeneration = lifetime.displayGeneration;
+    WaylandEglSurfaceCapabilityUpdateStatus probeStatus{
+        WaylandEglSurfaceCapabilityUpdateStatus::STALE_DISPLAY};
+    const auto inventory = m_eglContext.QueryDisplay<WaylandEglSurfaceInventory>(
+        m_eglDisplayGeneration,
+        [renderableType](EGLDisplay display)
+        {
+          CNativeWaylandEglInventoryApi api{display};
+          const CWaylandEglInventoryQuery query{api, static_cast<uint32_t>(renderableType),
+                                                EGL_SUCCESS};
+          return query.Query();
+        });
+    if (inventory)
+    {
+      probeStatus = m_eglSurfaceCapabilities.PublishInventory(m_eglDisplayGeneration, *inventory);
+    }
+    if (probeStatus != WaylandEglSurfaceCapabilityUpdateStatus::UPDATED &&
+        probeStatus != WaylandEglSurfaceCapabilityUpdateStatus::UNCHANGED)
+    {
+      const auto publication = m_eglSurfaceCapabilities.GetPublication();
+      CLog::Log(LOGWARNING,
+                "WAYLAND EGL capability inventory failed: status={} operation={} eglError={:#x}",
+                static_cast<int>(probeStatus), static_cast<int>(publication.queryFailure.operation),
+                publication.queryFailure.eglError);
+    }
+  }
+  else if (lifetime.status == WaylandEglSurfaceCapabilityUpdateStatus::WRONG_THREAD)
+    return false;
+
   if (!m_eglContext.ChooseConfig(renderableType))
   {
+    ResetEglSurfaceCapabilities();
     return false;
   }
 
@@ -106,7 +193,8 @@ bool CWinSystemWaylandEGLContext::CreateNewWindow(const std::string& name,
 
 bool CWinSystemWaylandEGLContext::DestroyWindow()
 {
-  m_eglContext.DestroySurface();
+  if (!m_eglContext.DestroySurface())
+    return false;
   m_nativeWindow = {};
 
   return CWinSystemWaylandImpl::DestroyWindow();
@@ -114,11 +202,42 @@ bool CWinSystemWaylandEGLContext::DestroyWindow()
 
 bool CWinSystemWaylandEGLContext::DestroyWindowSystem()
 {
+  if (m_eglContext.GetEGLDisplay() != EGL_NO_DISPLAY && !m_eglSurfaceCapabilities.IsOwnerThread())
+    return false;
+
   OnContextDestroying();
 
-  m_eglContext.Destroy();
+  ResetEglSurfaceCapabilities();
+  const auto destroyStatus = m_eglContext.Destroy();
+  if (!CEGLContextUtils::IsCompleteDestroyResult(destroyStatus))
+    return false;
 
   return CWinSystemWaylandImpl::DestroyWindowSystem();
+}
+
+WaylandEglSurfaceCapabilityPublication CWinSystemWaylandEGLContext::GetEglSurfaceCapabilities()
+    const
+{
+  auto publication = m_eglSurfaceCapabilities.GetPublication();
+  const auto lifetime = m_eglContext.GetDisplayLifetimeSnapshot();
+  if (lifetime.status != CEGLContextUtils::DisplayLifetimeStatus::ACTIVE)
+    publication.fault = WaylandEglSurfaceCapabilityFault::DISPLAY_UNAVAILABLE;
+  else if (publication.activeDisplayGeneration != lifetime.generation)
+    publication.fault = WaylandEglSurfaceCapabilityFault::STALE_DISPLAY_LIFETIME;
+  return publication;
+}
+
+WaylandEglSurfaceCapabilityUpdateStatus CWinSystemWaylandEGLContext::ResetEglSurfaceCapabilities()
+{
+  if (m_eglDisplayGeneration != 0)
+  {
+    const auto status = m_eglSurfaceCapabilities.ResetDisplay(m_eglDisplayGeneration);
+    if (status == WaylandEglSurfaceCapabilityUpdateStatus::UPDATED ||
+        status == WaylandEglSurfaceCapabilityUpdateStatus::UNCHANGED)
+      m_eglDisplayGeneration = 0;
+    return status;
+  }
+  return WaylandEglSurfaceCapabilityUpdateStatus::UNCHANGED;
 }
 
 bool CWinSystemWaylandEGLContext::BindTextureUploadContext()
@@ -153,11 +272,12 @@ bool CWinSystemWaylandEGLContext::SetVideoOutput(const VideoPicture* videoPictur
             ok ? "true" : "false");
 
   if (!ok)
-    return true;
+    return false;
 
   CLog::Log(LOGINFO, "WAYLAND EGL: recreating platform surface for {}", hdr ? "HDR" : "SDR");
 
-  m_eglContext.DestroySurface();
+  if (!m_eglContext.DestroySurface())
+    return false;
 
   if (!m_eglContext.CreatePlatformSurface(
           m_nativeWindow.c_ptr(),

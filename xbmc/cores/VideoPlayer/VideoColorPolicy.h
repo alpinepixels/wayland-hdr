@@ -168,6 +168,23 @@ enum class OutputEncoding
   INVALID,
 };
 
+enum class VideoOutputMode
+{
+  SDR,
+  HDR_PQ,
+  HDR_HLG,
+  NATIVE_DOLBY_VISION,
+  INVALID,
+};
+
+enum class HdrOutputLuminanceSource
+{
+  NONE,
+  ACTIVE_DISPLAY,
+  USER_SETTING,
+  PLATFORM_FALLBACK,
+};
+
 enum class PolicyDisposition
 {
   SUPPORTED,
@@ -195,6 +212,7 @@ enum class PolicyReason
   DV_BASE_LAYER_FALLBACK,
   DV_OPTIONAL_RESHAPE_SKIPPED,
   HDR_DISPLAY_UNAVAILABLE,
+  HDR_TARGET_LUMINANCE_UNAVAILABLE,
   TONE_MAPPING_UNAVAILABLE,
   HLG_NATIVE_OUTPUT_UNAVAILABLE,
   HDR10_PLUS_PROCESSING_UNAVAILABLE,
@@ -228,7 +246,9 @@ struct DisplayColorCapabilities
   HlgOutputCapability hlg{HlgOutputCapability::NONE};
   bool hdr10Plus{false};
   bool nativeDolbyVision{false};
+  std::optional<float> minimumLuminanceNits;
   std::optional<float> peakLuminanceNits;
+  HdrOutputLuminanceSource luminanceSource{HdrOutputLuminanceSource::NONE};
 };
 
 struct VideoColorPolicySettings
@@ -268,7 +288,10 @@ struct VideoProcessingColorState
 struct VideoOutputColorState
 {
   OutputEncoding encoding{OutputEncoding::INVALID};
+  VideoOutputMode mode{VideoOutputMode::INVALID};
+  std::optional<float> minimumLuminanceNits;
   std::optional<float> targetPeakLuminanceNits;
+  HdrOutputLuminanceSource luminanceSource{HdrOutputLuminanceSource::NONE};
   VideoStaticHdrMetadata staticMetadata;
 };
 
@@ -294,6 +317,8 @@ struct VideoColorPolicyResult
     uint64_t generation,
     bool hdrEnabled,
     HlgOutputCapability verifiedHlgOutput = HlgOutputCapability::NONE,
-    std::optional<float> peakLuminanceNits = std::nullopt);
+    std::optional<float> peakLuminanceNits = std::nullopt,
+    std::optional<float> minimumLuminanceNits = std::nullopt,
+    HdrOutputLuminanceSource luminanceSource = HdrOutputLuminanceSource::ACTIVE_DISPLAY);
 
 } // namespace KODI::VIDEO

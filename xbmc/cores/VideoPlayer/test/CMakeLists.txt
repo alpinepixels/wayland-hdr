@@ -13,6 +13,10 @@ set(SOURCES TestAudioFrameAdmission.cpp
             TestVideoColorPolicySnapshots.cpp
             TestVideoColorState.cpp
             TestVideoColorStateFFmpeg.cpp
+            TestVideoOutputContractBuilder.cpp
+            TestVideoOutputCoordinator.cpp
+            TestVideoOutputPreparationCollector.cpp
+            TestVideoOutputShadow.cpp
             TestVideoPicture.cpp
             TestVideoPlayer.cpp
             TestVideoPlayerAudioTimelineAdmission.cpp)

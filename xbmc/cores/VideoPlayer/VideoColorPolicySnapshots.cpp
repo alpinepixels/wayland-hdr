@@ -43,7 +43,9 @@ bool HasSameDisplayColorCapabilities(const DisplayColorCapabilities& left,
   return left.hdrEnabled == right.hdrEnabled && left.pqBt2020 == right.pqBt2020 &&
          left.hlg == right.hlg && left.hdr10Plus == right.hdr10Plus &&
          left.nativeDolbyVision == right.nativeDolbyVision &&
-         SameOptionalFloat(left.peakLuminanceNits, right.peakLuminanceNits);
+         SameOptionalFloat(left.minimumLuminanceNits, right.minimumLuminanceNits) &&
+         SameOptionalFloat(left.peakLuminanceNits, right.peakLuminanceNits) &&
+         left.luminanceSource == right.luminanceSource;
 }
 
 VideoColorPolicySettings NormalizeVideoColorPolicySettings(VideoColorPolicySettings settings)
@@ -61,8 +63,23 @@ DisplayColorCapabilities MakeConservativeDisplayColorCapabilities(
   DisplayColorCapabilities display;
   display.hdrEnabled = hdrEnabled;
   display.pqBt2020 = capabilities.SupportsHDR10();
+  if (display.hdrEnabled && display.pqBt2020)
+  {
+    // The current Wayland colour-management protocol adapter advertises PQ support but does not
+    // expose trustworthy active-output luminance. Publish a conservative generic HDR10 target
+    // explicitly rather than leaving successful qualified HDR requests with an unknown peak.
+    display.peakLuminanceNits = CONSERVATIVE_PLATFORM_HDR10_PEAK_LUMINANCE_NITS;
+    display.luminanceSource = HdrOutputLuminanceSource::PLATFORM_FALLBACK;
+  }
   // Display advertisement alone does not prove an implemented native end-to-end path.
   return display;
+}
+
+bool IsHdrPolicyOutputEnabled(const CHDRCapabilities& capabilities,
+                              bool outputActive,
+                              bool settingEnabled)
+{
+  return outputActive || (settingEnabled && capabilities.SupportsHDR10());
 }
 
 bool HasSameVideoColorPolicySettings(const VideoColorPolicySettings& left,
@@ -118,7 +135,8 @@ std::string ToString(const VideoColorPolicySnapshots& snapshots)
 {
   return StringUtils::Format(
       "rendererGen={} import={} dv={} hlg={} hdr10plus={} pqToneMap={} native={} "
-      "displayGen={} hdr={} pq={} hlg={} hdr10plus={} dv={} settingsGen={} rendererPref={} "
+      "displayGen={} hdr={} pq={} hlg={} hdr10plus={} dv={} min={} peak={} peakSource={} "
+      "settingsGen={} rendererPref={} "
       "hdrPref={} p81={} toneMap={}",
       snapshots.renderer.generation, static_cast<int>(snapshots.renderer.sourceImport),
       static_cast<int>(snapshots.renderer.dolbyVision), static_cast<int>(snapshots.renderer.hlg),
@@ -126,7 +144,9 @@ std::string ToString(const VideoColorPolicySnapshots& snapshots)
       snapshots.renderer.nativePlatformPresentation, snapshots.display.generation,
       snapshots.display.hdrEnabled, snapshots.display.pqBt2020,
       static_cast<int>(snapshots.display.hlg), snapshots.display.hdr10Plus,
-      snapshots.display.nativeDolbyVision, snapshots.settings.generation,
+      snapshots.display.nativeDolbyVision, snapshots.display.minimumLuminanceNits.value_or(0.0F),
+      snapshots.display.peakLuminanceNits.value_or(0.0F),
+      static_cast<int>(snapshots.display.luminanceSource), snapshots.settings.generation,
       static_cast<int>(snapshots.settings.rendererPreference),
       static_cast<int>(snapshots.settings.hdrOutputPreference),
       static_cast<int>(snapshots.settings.p81ReshapePreference),

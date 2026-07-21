@@ -90,6 +90,51 @@ ActiveAE::ProvisionalStreamResolution ActiveAE::ResolveProvisionalStream(
                            : ProvisionalStreamResolution::ROLLBACK_FAILED;
 }
 
+bool ActiveAE::ControlMessageReferencesStream(const Message& message, const CActiveAEStream* stream)
+{
+  switch (message.signal)
+  {
+    case CActiveAEControlProtocol::PAUSESTREAM:
+    case CActiveAEControlProtocol::RESUMESTREAM:
+    case CActiveAEControlProtocol::FLUSHSTREAM:
+      return message.payloadSize == sizeof(CActiveAEStream*) &&
+             *reinterpret_cast<CActiveAEStream* const*>(message.data) == stream;
+    case CActiveAEControlProtocol::STREAMRGAIN:
+    case CActiveAEControlProtocol::STREAMVOLUME:
+    case CActiveAEControlProtocol::STREAMAMP:
+    case CActiveAEControlProtocol::STREAMRESAMPLERATIO:
+    case CActiveAEControlProtocol::STREAMRESAMPLEMODE:
+      return message.payloadSize == sizeof(MsgStreamParameter) &&
+             reinterpret_cast<const MsgStreamParameter*>(message.data)->stream == stream;
+    case CActiveAEControlProtocol::STREAMFADE:
+      return message.payloadSize == sizeof(MsgStreamFade) &&
+             reinterpret_cast<const MsgStreamFade*>(message.data)->stream == stream;
+    case CActiveAEControlProtocol::STREAMFFMPEGINFO:
+      return message.payloadSize == sizeof(MsgStreamFFmpegInfo) &&
+             reinterpret_cast<const MsgStreamFFmpegInfo*>(message.data)->stream == stream;
+    default:
+      return false;
+  }
+}
+
+bool ActiveAE::DataMessageReferencesStream(const Message& message, const CActiveAEStream* stream)
+{
+  switch (message.signal)
+  {
+    case CActiveAEDataProtocol::FREESTREAM:
+      return message.payloadSize == sizeof(MsgStreamFree) &&
+             reinterpret_cast<const MsgStreamFree*>(message.data)->stream == stream;
+    case CActiveAEDataProtocol::STREAMSAMPLE:
+      return message.payloadSize == sizeof(MsgStreamSample) &&
+             reinterpret_cast<const MsgStreamSample*>(message.data)->stream == stream;
+    case CActiveAEDataProtocol::DRAINSTREAM:
+      return message.payloadSize == sizeof(CActiveAEStream*) &&
+             *reinterpret_cast<CActiveAEStream* const*>(message.data) == stream;
+    default:
+      return false;
+  }
+}
+
 void CEngineStats::Reset(unsigned int sampleRate, bool pcm)
 {
   std::unique_lock lock(m_lock);
@@ -1634,6 +1679,10 @@ void CActiveAE::DiscardStream(CActiveAEStream *stream)
   {
     if (stream == (*it))
     {
+      // A stream is named by value in several asynchronous protocol payloads.
+      // Detach and complete every such message before releasing any resource
+      // owned by this lifetime, and before the object address can be reused.
+      PurgeMessagesForStream(stream);
       while (!(*it)->m_processingSamples.empty())
       {
         (*it)->m_processingSamples.front()->Return();
@@ -1661,6 +1710,24 @@ void CActiveAE::DiscardStream(CActiveAEStream *stream)
   }
 
   ClearDiscardedBuffers();
+}
+
+void CActiveAE::PurgeMessagesForStream(CActiveAEStream* stream)
+{
+  m_controlPort.PurgeIf([stream](const Message& message)
+                        { return ControlMessageReferencesStream(message, stream); },
+                        CActiveAEControlProtocol::ERR);
+  m_dataPort.PurgeIf([stream](const Message& message)
+                     { return DataMessageReferencesStream(message, stream); },
+                     CActiveAEDataProtocol::ERR);
+
+  // This protocol belongs exclusively to the stream. Its incoming buffer and
+  // drained notifications do not embed the pointer, but their lifetime still
+  // ends with the same stream and its buffer pools.
+  if (stream->m_streamPort)
+  {
+    stream->m_streamPort->PurgeIf([](const Message&) { return true; }, CActiveAEDataProtocol::ERR);
+  }
 }
 
 bool CActiveAE::RollbackProvisionalStream(CActiveAEStream* stream)

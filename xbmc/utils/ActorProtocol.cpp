@@ -131,6 +131,7 @@ bool Protocol::SendOutMessage(int signal,
 
   msg->signal = signal;
   msg->isOut = true;
+  msg->payloadSize = data ? size : 0;
 
   if (data)
   {
@@ -187,6 +188,7 @@ bool Protocol::SendInMessage(int signal,
 
   msg->signal = signal;
   msg->isOut = false;
+  msg->payloadSize = data ? size : 0;
 
   if (data)
   {
@@ -379,4 +381,48 @@ void Protocol::PurgeOut(int signal)
     msgs.pop();
     outMessages.push(msg);
   }
+}
+
+size_t Protocol::PurgeIf(const std::function<bool(const Message&)>& predicate, int syncReplySignal)
+{
+  std::queue<Message*> removed;
+  size_t count = 0;
+
+  {
+    std::unique_lock lock(criticalSection);
+    const auto filter = [&](std::queue<Message*>& messages)
+    {
+      std::queue<Message*> retained;
+      while (!messages.empty())
+      {
+        Message* message = messages.front();
+        messages.pop();
+        if (predicate(*message))
+        {
+          removed.push(message);
+          ++count;
+        }
+        else
+          retained.push(message);
+      }
+      messages.swap(retained);
+    };
+
+    filter(inMessages);
+    filter(outMessages);
+  }
+
+  // Reply and release outside the queue lock. A synchronous sender owns the
+  // first release; replying wakes it while the receiver-side release completes
+  // the normal two-party ActorProtocol lifetime.
+  while (!removed.empty())
+  {
+    Message* message = removed.front();
+    removed.pop();
+    if (message->isSync)
+      message->Reply(syncReplySignal);
+    message->Release();
+  }
+
+  return count;
 }

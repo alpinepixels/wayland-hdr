@@ -44,6 +44,33 @@ TEST(TestVideoColorPolicySnapshots, InitialAndUnchangedPublicationPreserveGenera
   EXPECT_EQ(repeated.settings.generation, 1U);
 }
 
+TEST(TestVideoColorPolicySnapshots, ConservativePqDisplayPublishesNamedTargetPeak)
+{
+  CHDRCapabilities capabilities;
+  capabilities.SetHDR10();
+  const auto display = MakeConservativeDisplayColorCapabilities(capabilities, true);
+  ASSERT_TRUE(display.peakLuminanceNits);
+  EXPECT_FLOAT_EQ(*display.peakLuminanceNits, CONSERVATIVE_PLATFORM_HDR10_PEAK_LUMINANCE_NITS);
+  EXPECT_FALSE(display.minimumLuminanceNits);
+  EXPECT_EQ(display.luminanceSource, HdrOutputLuminanceSource::PLATFORM_FALLBACK);
+}
+
+TEST(TestVideoColorPolicySnapshots, DisplayLuminanceChangeAdvancesOnlyDisplayGeneration)
+{
+  VideoColorPolicySnapshotOwner owner;
+  auto candidate = Candidate();
+  candidate.display.hdrEnabled = true;
+  candidate.display.peakLuminanceNits = 750.0F;
+  candidate.display.luminanceSource = HdrOutputLuminanceSource::ACTIVE_DISPLAY;
+  const auto initial = owner.Publish(candidate);
+
+  candidate.display.peakLuminanceNits = 1000.0F;
+  const auto changed = owner.Publish(candidate);
+  EXPECT_EQ(changed.renderer.generation, initial.renderer.generation);
+  EXPECT_EQ(changed.display.generation, initial.display.generation + 1);
+  EXPECT_EQ(changed.settings.generation, initial.settings.generation);
+}
+
 TEST(TestVideoColorPolicySnapshots, ComponentsAdvanceIndependentlyAndAtomically)
 {
   VideoColorPolicySnapshotOwner owner;
@@ -132,5 +159,19 @@ TEST(TestVideoColorPolicySnapshots, ConservativeDisplayAdapterDoesNotOverclaimNa
   EXPECT_EQ(display.hlg, HlgOutputCapability::NONE);
   EXPECT_FALSE(display.hdr10Plus);
   EXPECT_FALSE(display.nativeDolbyVision);
-  EXPECT_FALSE(display.peakLuminanceNits.has_value());
+  ASSERT_TRUE(display.peakLuminanceNits);
+  EXPECT_FLOAT_EQ(*display.peakLuminanceNits, CONSERVATIVE_PLATFORM_HDR10_PEAK_LUMINANCE_NITS);
+  EXPECT_EQ(display.luminanceSource, HdrOutputLuminanceSource::PLATFORM_FALLBACK);
+}
+
+TEST(TestVideoColorPolicySnapshots, HdrPolicyCanPrecedeSurfaceActivation)
+{
+  CHDRCapabilities capabilities;
+  capabilities.SetHDR10();
+  EXPECT_TRUE(IsHdrPolicyOutputEnabled(capabilities, false, true));
+  EXPECT_TRUE(IsHdrPolicyOutputEnabled(capabilities, true, false));
+  EXPECT_FALSE(IsHdrPolicyOutputEnabled(capabilities, false, false));
+
+  CHDRCapabilities sdrCapabilities;
+  EXPECT_FALSE(IsHdrPolicyOutputEnabled(sdrCapabilities, false, true));
 }

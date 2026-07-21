@@ -3,7 +3,9 @@ set_source_files_properties(${WAYLAND_EXTRA_PROTOCOL_GENERATED_DIR}/wayland-extr
                             ${WAYLAND_EXTRA_PROTOCOL_GENERATED_DIR}/wayland-extra-protocols.hpp
                             PROPERTIES GENERATED TRUE)
 
-set(SOURCES ColorManager.cpp
+set(SOURCES ColorManagementCapabilities.cpp
+            EglSurfaceCapabilities.cpp
+            ColorManager.cpp
             Connection.cpp
             OptionalsReg.cpp
             Output.cpp
@@ -27,7 +29,9 @@ set(SOURCES ColorManager.cpp
             WinSystemWayland.cpp
             XkbcommonKeymap.cpp)
 
-set(HEADERS ColorManager.h
+set(HEADERS ColorManagementCapabilities.h
+            EglSurfaceCapabilities.h
+            ColorManager.h
             Connection.h
             OptionalsReg.h
             Output.h

@@ -1596,7 +1596,13 @@ std::string CWinSystemWayland::GetClipboardText()
 
 bool CWinSystemWayland::SetHDR(const VideoPicture* videoPicture)
 {
-  return m_colorManager->SetHDR(videoPicture);
+  m_hdrActive = m_colorManager->SetHDR(videoPicture);
+  return m_hdrActive;
+}
+
+HDR_STATUS CWinSystemWayland::GetOSHDRStatus()
+{
+  return m_hdrActive ? HDR_STATUS::HDR_ON : HDR_STATUS::HDR_OFF;
 }
 
 bool CWinSystemWayland::IsHDRDisplay()

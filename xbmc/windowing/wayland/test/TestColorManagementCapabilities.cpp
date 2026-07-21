@@ -1,0 +1,496 @@
+/*
+ *  Copyright (C) 2026 Team Kodi
+ *  SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#include "windowing/wayland/ColorManagementCapabilities.h"
+#include "windowing/wayland/ColorManager.h"
+
+#include <limits>
+#include <memory>
+
+#include <gtest/gtest.h>
+
+namespace KODI::WINDOWING::WAYLAND
+{
+namespace
+{
+uint64_t Begin(CWaylandColorCapabilityState& state, uint32_t globalName = 1)
+{
+  const auto result = state.BeginDiscovery(globalName);
+  EXPECT_EQ(result.status, WaylandColorCapabilityUpdateStatus::UPDATED);
+  EXPECT_NE(result.bindingGeneration, 0U);
+  return result.bindingGeneration;
+}
+} // namespace
+
+TEST(TestWaylandColorManagementCapabilities, InitialUnavailableAndDiscoveryIncompleteAreExplicit)
+{
+  CWaylandColorCapabilityState state;
+  const auto unavailable = state.GetSnapshot();
+  EXPECT_TRUE(unavailable.IsStructurallyValid());
+  EXPECT_EQ(unavailable.status, WaylandColorCapabilityStatus::UNAVAILABLE);
+  EXPECT_EQ(unavailable.generation, 1U);
+
+  Begin(state);
+  const auto incomplete = state.GetSnapshot();
+  EXPECT_EQ(incomplete.status, WaylandColorCapabilityStatus::INCOMPLETE);
+  EXPECT_EQ(incomplete.generation, 2U);
+}
+
+TEST(TestWaylandColorManagementCapabilities, NormalizesNamedTransfersAndPrimaries)
+{
+  CWaylandColorCapabilityState state;
+  const auto binding = Begin(state);
+  EXPECT_EQ(state.AdvertiseTransfer(binding, WaylandColorCapabilityTransfer::SDR),
+            WaylandColorCapabilityUpdateStatus::UPDATED);
+  EXPECT_EQ(state.AdvertiseTransfer(binding, WaylandColorCapabilityTransfer::PQ),
+            WaylandColorCapabilityUpdateStatus::UPDATED);
+  EXPECT_EQ(state.AdvertiseTransfer(binding, WaylandColorCapabilityTransfer::HLG),
+            WaylandColorCapabilityUpdateStatus::UPDATED);
+  EXPECT_EQ(state.AdvertisePrimaries(binding, WaylandColorCapabilityPrimaries::BT709),
+            WaylandColorCapabilityUpdateStatus::UPDATED);
+  EXPECT_EQ(state.AdvertisePrimaries(binding, WaylandColorCapabilityPrimaries::BT2020),
+            WaylandColorCapabilityUpdateStatus::UPDATED);
+  EXPECT_EQ(state.CompleteDiscovery(binding), WaylandColorCapabilityUpdateStatus::UPDATED);
+
+  const auto snapshot = state.GetSnapshot();
+  EXPECT_EQ(snapshot.status, WaylandColorCapabilityStatus::AVAILABLE);
+  EXPECT_TRUE(snapshot.supportsSdrTransfer);
+  EXPECT_TRUE(snapshot.supportsPqTransfer);
+  EXPECT_TRUE(snapshot.advertisesHlgTransfer);
+  EXPECT_TRUE(snapshot.supportsBt709Primaries);
+  EXPECT_TRUE(snapshot.supportsBt2020Primaries);
+  EXPECT_FALSE(snapshot.SupportsNativeHlg());
+  EXPECT_FALSE(snapshot.HasOutputRange());
+}
+
+TEST(TestWaylandColorManagementCapabilities, StaticMetadataFeaturesRemainIndependentFacts)
+{
+  CWaylandColorCapabilityState state;
+  const auto binding = Begin(state);
+  EXPECT_EQ(
+      state.AdvertiseFeature(binding, WaylandColorCapabilityFeature::PARAMETRIC_IMAGE_DESCRIPTION),
+      WaylandColorCapabilityUpdateStatus::UPDATED);
+  auto snapshot = state.GetSnapshot();
+  EXPECT_TRUE(snapshot.supportsParametricImageDescription);
+  EXPECT_TRUE(snapshot.supportsMaxCll);
+  EXPECT_TRUE(snapshot.supportsMaxFall);
+  EXPECT_FALSE(snapshot.supportsMasteringDisplayPrimaries);
+  EXPECT_FALSE(snapshot.supportsMasteringLuminance);
+
+  EXPECT_EQ(
+      state.AdvertiseFeature(binding, WaylandColorCapabilityFeature::MASTERING_DISPLAY_METADATA),
+      WaylandColorCapabilityUpdateStatus::UPDATED);
+  snapshot = state.GetSnapshot();
+  EXPECT_TRUE(snapshot.supportsMasteringDisplayPrimaries);
+  EXPECT_TRUE(snapshot.supportsMasteringLuminance);
+}
+
+TEST(TestWaylandColorManagementCapabilities, MissingAdvertisementsRemainUnsupportedAfterDone)
+{
+  CWaylandColorCapabilityState state;
+  const auto binding = Begin(state);
+  ASSERT_EQ(state.AdvertiseTransfer(binding, WaylandColorCapabilityTransfer::PQ),
+            WaylandColorCapabilityUpdateStatus::UPDATED);
+  ASSERT_EQ(state.AdvertisePrimaries(binding, WaylandColorCapabilityPrimaries::BT2020),
+            WaylandColorCapabilityUpdateStatus::UPDATED);
+  ASSERT_EQ(state.CompleteDiscovery(binding), WaylandColorCapabilityUpdateStatus::UPDATED);
+  const auto snapshot = state.GetSnapshot();
+  EXPECT_FALSE(snapshot.supportsSdrTransfer);
+  EXPECT_TRUE(snapshot.supportsPqTransfer);
+  EXPECT_FALSE(snapshot.advertisesHlgTransfer);
+  EXPECT_FALSE(snapshot.supportsBt709Primaries);
+  EXPECT_TRUE(snapshot.supportsBt2020Primaries);
+  EXPECT_FALSE(snapshot.supportsParametricImageDescription);
+}
+
+TEST(TestWaylandColorManagementCapabilities, IdenticalEventsDoNotAdvanceGeneration)
+{
+  CWaylandColorCapabilityState state;
+  const auto binding = Begin(state);
+  ASSERT_EQ(state.AdvertiseTransfer(binding, WaylandColorCapabilityTransfer::PQ),
+            WaylandColorCapabilityUpdateStatus::UPDATED);
+  const auto generation = state.GetSnapshot().generation;
+  EXPECT_EQ(state.AdvertiseTransfer(binding, WaylandColorCapabilityTransfer::PQ),
+            WaylandColorCapabilityUpdateStatus::UNCHANGED);
+  EXPECT_EQ(state.AdvertiseTransfer(binding, WaylandColorCapabilityTransfer::OTHER),
+            WaylandColorCapabilityUpdateStatus::UNCHANGED);
+  EXPECT_EQ(state.GetSnapshot().generation, generation);
+}
+
+TEST(TestWaylandColorManagementCapabilities, IndependentSemanticChangesAdvanceOnce)
+{
+  CWaylandColorCapabilityState state;
+  const auto binding = Begin(state);
+  const auto initial = state.GetSnapshot().generation;
+  ASSERT_EQ(state.AdvertiseTransfer(binding, WaylandColorCapabilityTransfer::PQ),
+            WaylandColorCapabilityUpdateStatus::UPDATED);
+  EXPECT_EQ(state.GetSnapshot().generation, initial + 1);
+  ASSERT_EQ(state.AdvertisePrimaries(binding, WaylandColorCapabilityPrimaries::BT2020),
+            WaylandColorCapabilityUpdateStatus::UPDATED);
+  EXPECT_EQ(state.GetSnapshot().generation, initial + 2);
+  ASSERT_EQ(
+      state.AdvertiseFeature(binding, WaylandColorCapabilityFeature::PARAMETRIC_IMAGE_DESCRIPTION),
+      WaylandColorCapabilityUpdateStatus::UPDATED);
+  EXPECT_EQ(state.GetSnapshot().generation, initial + 3);
+}
+
+TEST(TestWaylandColorManagementCapabilities, CapabilityLossClearsEverySupportFact)
+{
+  CWaylandColorCapabilityState state;
+  const auto binding = Begin(state);
+  ASSERT_EQ(state.AdvertiseTransfer(binding, WaylandColorCapabilityTransfer::PQ),
+            WaylandColorCapabilityUpdateStatus::UPDATED);
+  ASSERT_EQ(state.AdvertisePrimaries(binding, WaylandColorCapabilityPrimaries::BT2020),
+            WaylandColorCapabilityUpdateStatus::UPDATED);
+  ASSERT_EQ(
+      state.AdvertiseFeature(binding, WaylandColorCapabilityFeature::PARAMETRIC_IMAGE_DESCRIPTION),
+      WaylandColorCapabilityUpdateStatus::UPDATED);
+  const auto before = state.GetSnapshot().generation;
+  ASSERT_EQ(state.ResetUnavailable(1, binding), WaylandColorCapabilityUpdateStatus::UPDATED);
+  const auto reset = state.GetSnapshot();
+  EXPECT_EQ(reset.status, WaylandColorCapabilityStatus::UNAVAILABLE);
+  EXPECT_EQ(reset.generation, before + 1);
+  EXPECT_FALSE(reset.supportsPqTransfer);
+  EXPECT_FALSE(reset.supportsBt2020Primaries);
+  EXPECT_FALSE(reset.supportsParametricImageDescription);
+  EXPECT_FALSE(reset.supportsMaxCll);
+  EXPECT_FALSE(reset.supportsMaxFall);
+}
+
+TEST(TestWaylandColorManagementCapabilities, GenerationZeroIsStructurallyInvalid)
+{
+  WaylandColorCapabilitySnapshot snapshot;
+  EXPECT_FALSE(snapshot.IsStructurallyValid());
+}
+
+TEST(TestWaylandColorManagementCapabilities, GenerationExhaustionIsFailureAtomic)
+{
+  CWaylandColorCapabilityState state;
+  const auto binding = Begin(state);
+  ASSERT_EQ(state.AdvertiseTransfer(binding, WaylandColorCapabilityTransfer::PQ),
+            WaylandColorCapabilityUpdateStatus::UPDATED);
+  state.SetGenerationForTest(std::numeric_limits<uint64_t>::max());
+  const auto before = state.GetSnapshot();
+  EXPECT_EQ(state.AdvertisePrimaries(binding, WaylandColorCapabilityPrimaries::BT2020),
+            WaylandColorCapabilityUpdateStatus::GENERATION_EXHAUSTED);
+  const auto after = state.GetSnapshot();
+  EXPECT_EQ(after.generation, before.generation);
+  EXPECT_EQ(after.status, before.status);
+  EXPECT_EQ(after.supportsPqTransfer, before.supportsPqTransfer);
+  EXPECT_EQ(after.supportsBt2020Primaries, before.supportsBt2020Primaries);
+}
+
+TEST(TestWaylandColorManagementCapabilities, CopiedSnapshotOutlivesProducer)
+{
+  WaylandColorCapabilitySnapshot copied;
+  {
+    auto state = std::make_unique<CWaylandColorCapabilityState>();
+    const auto binding = Begin(*state);
+    ASSERT_EQ(state->AdvertiseTransfer(binding, WaylandColorCapabilityTransfer::PQ),
+              WaylandColorCapabilityUpdateStatus::UPDATED);
+    copied = state->GetSnapshot();
+  }
+  EXPECT_TRUE(copied.IsStructurallyValid());
+  EXPECT_TRUE(copied.supportsPqTransfer);
+}
+
+TEST(TestWaylandColorManagementCapabilities, PurePublicationHasNoCallbacksOrNativeClaims)
+{
+  unsigned int externalCallbackCount = 0;
+  CWaylandColorCapabilityState state;
+  const auto binding = Begin(state);
+  ASSERT_EQ(state.AdvertiseTransfer(binding, WaylandColorCapabilityTransfer::HLG),
+            WaylandColorCapabilityUpdateStatus::UPDATED);
+  ASSERT_EQ(state.CompleteDiscovery(binding), WaylandColorCapabilityUpdateStatus::UPDATED);
+  EXPECT_EQ(externalCallbackCount, 0U);
+  EXPECT_FALSE(state.GetSnapshot().SupportsNativeHlg());
+  EXPECT_FALSE(state.GetSnapshot().HasOutputRange());
+}
+
+TEST(TestWaylandColorManagementCapabilities, ExactRemovalAndUnrelatedRemovalAreQualified)
+{
+  CWaylandColorCapabilityState state;
+  const auto binding = Begin(state, 41);
+  ASSERT_EQ(state.AdvertiseTransfer(binding, WaylandColorCapabilityTransfer::PQ),
+            WaylandColorCapabilityUpdateStatus::UPDATED);
+  const auto before = state.GetPublication();
+
+  EXPECT_EQ(state.ResetUnavailable(99, binding),
+            WaylandColorCapabilityUpdateStatus::UNRELATED_GLOBAL);
+  const auto unrelated = state.GetPublication();
+  EXPECT_EQ(unrelated.snapshot.generation, before.snapshot.generation);
+  EXPECT_TRUE(unrelated.snapshot.supportsPqTransfer);
+  EXPECT_EQ(unrelated.activeGlobalName, 41U);
+  EXPECT_EQ(unrelated.activeBindingGeneration, binding);
+
+  EXPECT_EQ(state.ResetUnavailable(41, binding), WaylandColorCapabilityUpdateStatus::UPDATED);
+  const auto removed = state.GetPublication();
+  EXPECT_TRUE(removed.IsTrustworthy());
+  EXPECT_EQ(removed.snapshot.status, WaylandColorCapabilityStatus::UNAVAILABLE);
+  EXPECT_FALSE(removed.snapshot.supportsPqTransfer);
+  EXPECT_EQ(removed.activeGlobalName, 0U);
+  EXPECT_EQ(removed.activeBindingGeneration, 0U);
+}
+
+TEST(TestWaylandColorManagementCapabilities, RebindingStartsFreshIncompleteDiscovery)
+{
+  CWaylandColorCapabilityState state;
+  const auto first = Begin(state, 12);
+  ASSERT_EQ(state.AdvertiseTransfer(first, WaylandColorCapabilityTransfer::PQ),
+            WaylandColorCapabilityUpdateStatus::UPDATED);
+  ASSERT_EQ(state.CompleteDiscovery(first), WaylandColorCapabilityUpdateStatus::UPDATED);
+  ASSERT_EQ(state.ResetUnavailable(12, first), WaylandColorCapabilityUpdateStatus::UPDATED);
+
+  const auto second = Begin(state, 13);
+  ASSERT_NE(second, first);
+  const auto publication = state.GetPublication();
+  EXPECT_TRUE(publication.IsTrustworthy());
+  EXPECT_EQ(publication.snapshot.status, WaylandColorCapabilityStatus::INCOMPLETE);
+  EXPECT_FALSE(publication.snapshot.supportsPqTransfer);
+  EXPECT_EQ(publication.activeGlobalName, 13U);
+  EXPECT_EQ(publication.activeBindingGeneration, second);
+}
+
+TEST(TestWaylandColorManagementCapabilities, EveryOldBindingCallbackIsAStaleNoOp)
+{
+  CWaylandColorCapabilityState state;
+  const auto first = Begin(state, 21);
+  ASSERT_EQ(state.ResetUnavailable(21, first), WaylandColorCapabilityUpdateStatus::UPDATED);
+  const auto second = Begin(state, 22);
+  const auto before = state.GetSnapshot();
+
+  EXPECT_EQ(
+      state.AdvertiseFeature(first, WaylandColorCapabilityFeature::PARAMETRIC_IMAGE_DESCRIPTION),
+      WaylandColorCapabilityUpdateStatus::STALE_BINDING);
+  EXPECT_EQ(state.AdvertiseTransfer(first, WaylandColorCapabilityTransfer::PQ),
+            WaylandColorCapabilityUpdateStatus::STALE_BINDING);
+  EXPECT_EQ(state.AdvertisePrimaries(first, WaylandColorCapabilityPrimaries::BT2020),
+            WaylandColorCapabilityUpdateStatus::STALE_BINDING);
+  EXPECT_EQ(state.CompleteDiscovery(first), WaylandColorCapabilityUpdateStatus::STALE_BINDING);
+  EXPECT_EQ(state.GetPublication().lastUpdateStatus,
+            WaylandColorCapabilityUpdateStatus::STALE_BINDING);
+  const auto after = state.GetSnapshot();
+  EXPECT_EQ(after.generation, before.generation);
+  EXPECT_EQ(after.status, before.status);
+  EXPECT_FALSE(after.supportsParametricImageDescription);
+  EXPECT_FALSE(after.supportsPqTransfer);
+  EXPECT_FALSE(after.supportsBt2020Primaries);
+
+  EXPECT_EQ(state.AdvertiseTransfer(second, WaylandColorCapabilityTransfer::PQ),
+            WaylandColorCapabilityUpdateStatus::UPDATED);
+  EXPECT_TRUE(state.GetSnapshot().supportsPqTransfer);
+}
+
+TEST(TestWaylandColorManagementCapabilities, InvalidPublicationResultIsCopiedAndExposed)
+{
+  CWaylandColorCapabilityState state;
+  const auto binding = Begin(state, 23);
+  ASSERT_EQ(state.CompleteDiscovery(binding), WaylandColorCapabilityUpdateStatus::UPDATED);
+  EXPECT_EQ(state.AdvertiseTransfer(binding, WaylandColorCapabilityTransfer::PQ),
+            WaylandColorCapabilityUpdateStatus::INVALID_STATE);
+
+  const auto publication = state.GetPublication();
+  EXPECT_EQ(publication.lastUpdateStatus, WaylandColorCapabilityUpdateStatus::INVALID_STATE);
+  EXPECT_TRUE(publication.IsTrustworthy());
+  EXPECT_EQ(publication.snapshot.status, WaylandColorCapabilityStatus::AVAILABLE);
+  EXPECT_FALSE(publication.snapshot.supportsPqTransfer);
+}
+
+TEST(TestWaylandColorManagementCapabilities, BindingGenerationExhaustionIsFailureAtomic)
+{
+  CWaylandColorCapabilityState state;
+  state.SetBindingGenerationForTest(std::numeric_limits<uint64_t>::max());
+  const auto before = state.GetPublication();
+  const auto result = state.BeginDiscovery(30);
+  EXPECT_EQ(result.status, WaylandColorCapabilityUpdateStatus::GENERATION_EXHAUSTED);
+  EXPECT_EQ(result.bindingGeneration, 0U);
+
+  const auto after = state.GetPublication();
+  EXPECT_EQ(after.snapshot.generation, before.snapshot.generation);
+  EXPECT_EQ(after.snapshot.status, before.snapshot.status);
+  EXPECT_EQ(after.activeGlobalName, before.activeGlobalName);
+  EXPECT_EQ(after.activeBindingGeneration, before.activeBindingGeneration);
+  EXPECT_EQ(after.publicationStatus, WaylandColorCapabilityPublicationStatus::TERMINAL_FAULT);
+  EXPECT_EQ(after.terminalFaultStatus, WaylandColorCapabilityUpdateStatus::GENERATION_EXHAUSTED);
+  EXPECT_FALSE(after.IsTrustworthy());
+}
+
+TEST(TestWaylandColorManagementCapabilities, SemanticExhaustionDuringRemovalIsExposed)
+{
+  CWaylandColorCapabilityState state;
+  const auto binding = Begin(state, 31);
+  ASSERT_EQ(state.AdvertiseTransfer(binding, WaylandColorCapabilityTransfer::PQ),
+            WaylandColorCapabilityUpdateStatus::UPDATED);
+  state.SetGenerationForTest(std::numeric_limits<uint64_t>::max());
+  const auto before = state.GetPublication();
+  EXPECT_EQ(state.ResetUnavailable(31, binding),
+            WaylandColorCapabilityUpdateStatus::GENERATION_EXHAUSTED);
+
+  const auto after = state.GetPublication();
+  EXPECT_EQ(after.snapshot.generation, before.snapshot.generation);
+  EXPECT_EQ(after.snapshot.status, before.snapshot.status);
+  EXPECT_TRUE(after.snapshot.supportsPqTransfer);
+  EXPECT_EQ(after.activeGlobalName, before.activeGlobalName);
+  EXPECT_EQ(after.activeBindingGeneration, before.activeBindingGeneration);
+  EXPECT_FALSE(after.IsTrustworthy());
+  EXPECT_EQ(after.terminalFaultStatus, WaylandColorCapabilityUpdateStatus::GENERATION_EXHAUSTED);
+}
+
+TEST(TestWaylandColorManagementCapabilities, SemanticExhaustionDuringRebindingIsExposed)
+{
+  CWaylandColorCapabilityState state;
+  const auto first = Begin(state, 51);
+  ASSERT_EQ(state.CompleteDiscovery(first), WaylandColorCapabilityUpdateStatus::UPDATED);
+  state.SetGenerationForTest(std::numeric_limits<uint64_t>::max());
+  const auto before = state.GetPublication();
+  const auto result = state.BeginDiscovery(52);
+  EXPECT_EQ(result.status, WaylandColorCapabilityUpdateStatus::GENERATION_EXHAUSTED);
+  EXPECT_EQ(result.bindingGeneration, 0U);
+
+  const auto after = state.GetPublication();
+  EXPECT_EQ(after.snapshot.generation, before.snapshot.generation);
+  EXPECT_EQ(after.snapshot.status, before.snapshot.status);
+  EXPECT_EQ(after.activeGlobalName, before.activeGlobalName);
+  EXPECT_EQ(after.activeBindingGeneration, before.activeBindingGeneration);
+  EXPECT_FALSE(after.IsTrustworthy());
+}
+
+TEST(TestWaylandColorManagementCapabilities, SemanticExhaustionDuringEventIsExposed)
+{
+  CWaylandColorCapabilityState state;
+  const auto binding = Begin(state, 61);
+  state.SetGenerationForTest(std::numeric_limits<uint64_t>::max());
+  const auto before = state.GetPublication();
+  EXPECT_EQ(state.AdvertiseTransfer(binding, WaylandColorCapabilityTransfer::PQ),
+            WaylandColorCapabilityUpdateStatus::GENERATION_EXHAUSTED);
+  const auto after = state.GetPublication();
+  EXPECT_EQ(after.snapshot.generation, before.snapshot.generation);
+  EXPECT_FALSE(after.snapshot.supportsPqTransfer);
+  EXPECT_EQ(after.activeBindingGeneration, binding);
+  EXPECT_FALSE(after.IsTrustworthy());
+}
+
+TEST(TestWaylandColorManagementCapabilities, UnrelatedProtocolFeaturesAuthorizeNoMetadata)
+{
+  CWaylandColorCapabilityState state;
+  const auto binding = Begin(state);
+  EXPECT_EQ(state.AdvertiseFeature(binding, WaylandColorCapabilityFeature::SET_LUMINANCES),
+            WaylandColorCapabilityUpdateStatus::UNCHANGED);
+  EXPECT_EQ(state.AdvertiseFeature(binding, WaylandColorCapabilityFeature::EXTENDED_TARGET_VOLUME),
+            WaylandColorCapabilityUpdateStatus::UNCHANGED);
+  const auto snapshot = state.GetSnapshot();
+  EXPECT_FALSE(snapshot.supportsParametricImageDescription);
+  EXPECT_FALSE(snapshot.supportsMasteringDisplayPrimaries);
+  EXPECT_FALSE(snapshot.supportsMasteringLuminance);
+  EXPECT_FALSE(snapshot.supportsMaxCll);
+  EXPECT_FALSE(snapshot.supportsMaxFall);
+}
+
+TEST(TestWaylandColorManagementCapabilities, ProtocolFeatureNormalizationIsExact)
+{
+  EXPECT_EQ(NormalizeCapabilityFeature(wayland::color_manager_v1_feature::parametric),
+            WaylandColorCapabilityFeature::PARAMETRIC_IMAGE_DESCRIPTION);
+  EXPECT_EQ(NormalizeCapabilityFeature(
+                wayland::color_manager_v1_feature::set_mastering_display_primaries),
+            WaylandColorCapabilityFeature::MASTERING_DISPLAY_METADATA);
+  EXPECT_EQ(NormalizeCapabilityFeature(wayland::color_manager_v1_feature::set_luminances),
+            WaylandColorCapabilityFeature::SET_LUMINANCES);
+  EXPECT_EQ(NormalizeCapabilityFeature(wayland::color_manager_v1_feature::extended_target_volume),
+            WaylandColorCapabilityFeature::EXTENDED_TARGET_VOLUME);
+}
+
+TEST(TestWaylandColorManagementCapabilities, ProductionCallbacksQualifyAllLegacyAndCopiedState)
+{
+  auto state = std::make_shared<CWaylandColorCapabilityCallbackState>();
+  const auto firstBinding = state->BeginDiscovery(71).bindingGeneration;
+  auto oldCallbacks = CreateColorManagerCallbackBundle(state, firstBinding);
+
+  ASSERT_EQ(oldCallbacks.supportedIntent(wayland::color_manager_v1_render_intent::perceptual),
+            WaylandColorCapabilityUpdateStatus::UNCHANGED);
+  ASSERT_EQ(oldCallbacks.supportedFeature(wayland::color_manager_v1_feature::parametric),
+            WaylandColorCapabilityUpdateStatus::UPDATED);
+  ASSERT_EQ(oldCallbacks.supportedTransfer(wayland::color_manager_v1_transfer_function::st2084_pq),
+            WaylandColorCapabilityUpdateStatus::UPDATED);
+  ASSERT_EQ(oldCallbacks.supportedPrimaries(wayland::color_manager_v1_primaries::bt2020),
+            WaylandColorCapabilityUpdateStatus::UPDATED);
+  ASSERT_EQ(oldCallbacks.done(), WaylandColorCapabilityUpdateStatus::UPDATED);
+
+  ASSERT_EQ(state->RemoveBinding(71, firstBinding), WaylandColorCapabilityUpdateStatus::UPDATED);
+  const auto secondBinding = state->BeginDiscovery(72).bindingGeneration;
+  auto newCallbacks = CreateColorManagerCallbackBundle(state, secondBinding);
+  const auto before = state->GetPublication();
+
+  EXPECT_EQ(oldCallbacks.supportedIntent(wayland::color_manager_v1_render_intent::relative),
+            WaylandColorCapabilityUpdateStatus::STALE_BINDING);
+  EXPECT_EQ(oldCallbacks.supportedFeature(
+                wayland::color_manager_v1_feature::set_mastering_display_primaries),
+            WaylandColorCapabilityUpdateStatus::STALE_BINDING);
+  EXPECT_EQ(oldCallbacks.supportedTransfer(wayland::color_manager_v1_transfer_function::hlg),
+            WaylandColorCapabilityUpdateStatus::STALE_BINDING);
+  EXPECT_EQ(oldCallbacks.supportedPrimaries(wayland::color_manager_v1_primaries::srgb),
+            WaylandColorCapabilityUpdateStatus::STALE_BINDING);
+  EXPECT_EQ(oldCallbacks.done(), WaylandColorCapabilityUpdateStatus::STALE_BINDING);
+
+  const auto after = state->GetPublication();
+  EXPECT_EQ(after.snapshot.generation, before.snapshot.generation);
+  EXPECT_EQ(after.snapshot.status, before.snapshot.status);
+  EXPECT_FALSE(state->IsIntentSupported(
+      static_cast<uint32_t>(wayland::color_manager_v1_render_intent::relative)));
+  EXPECT_FALSE(state->IsFeatureSupported(
+      static_cast<uint32_t>(wayland::color_manager_v1_feature::set_mastering_display_primaries)));
+  EXPECT_FALSE(state->IsTransferSupported(
+      static_cast<uint32_t>(wayland::color_manager_v1_transfer_function::hlg)));
+  EXPECT_FALSE(state->IsPrimariesSupported(
+      static_cast<uint32_t>(wayland::color_manager_v1_primaries::srgb)));
+
+  EXPECT_EQ(newCallbacks.supportedIntent(wayland::color_manager_v1_render_intent::relative),
+            WaylandColorCapabilityUpdateStatus::UNCHANGED);
+  EXPECT_TRUE(state->IsIntentSupported(
+      static_cast<uint32_t>(wayland::color_manager_v1_render_intent::relative)));
+}
+
+TEST(TestWaylandColorManagementCapabilities, RemovalRequiresExactGlobalAndBindingPair)
+{
+  CWaylandColorCapabilityCallbackState state;
+  const auto binding = state.BeginDiscovery(81).bindingGeneration;
+  ASSERT_NE(binding, 0U);
+  const auto before = state.GetPublication();
+
+  EXPECT_EQ(state.RemoveBinding(82, binding), WaylandColorCapabilityUpdateStatus::UNRELATED_GLOBAL);
+  EXPECT_EQ(state.RemoveBinding(81, binding + 1),
+            WaylandColorCapabilityUpdateStatus::STALE_BINDING);
+  const auto rejected = state.GetPublication();
+  EXPECT_EQ(rejected.snapshot.generation, before.snapshot.generation);
+  EXPECT_EQ(rejected.activeGlobalName, before.activeGlobalName);
+  EXPECT_EQ(rejected.activeBindingGeneration, before.activeBindingGeneration);
+
+  EXPECT_EQ(state.RemoveBinding(81, binding), WaylandColorCapabilityUpdateStatus::UPDATED);
+  const auto removed = state.GetPublication();
+  EXPECT_EQ(removed.snapshot.status, WaylandColorCapabilityStatus::UNAVAILABLE);
+  EXPECT_EQ(removed.activeGlobalName, 0U);
+  EXPECT_EQ(removed.activeBindingGeneration, 0U);
+}
+
+TEST(TestWaylandColorManagementCapabilities, CopiedProductionCallbacksAreSafeAfterOwnerRelease)
+{
+  WaylandColorManagerCallbackBundle callbacks;
+  {
+    auto state = std::make_shared<CWaylandColorCapabilityCallbackState>();
+    const auto binding = state->BeginDiscovery(91).bindingGeneration;
+    callbacks = CreateColorManagerCallbackBundle(state, binding);
+  }
+
+  EXPECT_EQ(callbacks.supportedIntent(wayland::color_manager_v1_render_intent::perceptual),
+            WaylandColorCapabilityUpdateStatus::OWNER_EXPIRED);
+  EXPECT_EQ(callbacks.supportedFeature(wayland::color_manager_v1_feature::parametric),
+            WaylandColorCapabilityUpdateStatus::OWNER_EXPIRED);
+  EXPECT_EQ(callbacks.supportedTransfer(wayland::color_manager_v1_transfer_function::st2084_pq),
+            WaylandColorCapabilityUpdateStatus::OWNER_EXPIRED);
+  EXPECT_EQ(callbacks.supportedPrimaries(wayland::color_manager_v1_primaries::bt2020),
+            WaylandColorCapabilityUpdateStatus::OWNER_EXPIRED);
+  EXPECT_EQ(callbacks.done(), WaylandColorCapabilityUpdateStatus::OWNER_EXPIRED);
+}
+
+} // namespace KODI::WINDOWING::WAYLAND

@@ -73,6 +73,39 @@ CRendererVAAPIGL::~CRendererVAAPIGL()
   }
 }
 
+KODI::VIDEO::VideoColorImportedLayout CRendererVAAPIGL::GetColorImportedLayout(
+    const VideoPicture& picture) const
+{
+  if (!m_isVAAPIBuffer)
+    return CLinuxRendererGL::GetColorImportedLayout(picture);
+
+  switch (m_vaapiFourcc)
+  {
+    case VA_FOURCC_NV12:
+      return {2,
+              2,
+              {{{1, 0, 0}, {2, 1, 1}, {}}},
+              {8, 8, 0, KODI::VIDEO::VideoSamplePacking::LSB_ALIGNED}};
+    case VA_FOURCC_P010:
+      return {2,
+              2,
+              {{{1, 0, 0}, {2, 1, 1}, {}}},
+              {10, 16, 6, KODI::VIDEO::VideoSamplePacking::MSB_ALIGNED}};
+    case VA_FOURCC_P012:
+      return {2,
+              2,
+              {{{1, 0, 0}, {2, 1, 1}, {}}},
+              {12, 16, 4, KODI::VIDEO::VideoSamplePacking::MSB_ALIGNED}};
+    case VA_FOURCC_P016:
+      return {2,
+              2,
+              {{{1, 0, 0}, {2, 1, 1}, {}}},
+              {16, 16, 0, KODI::VIDEO::VideoSamplePacking::LSB_ALIGNED}};
+    default:
+      return {};
+  }
+}
+
 bool CRendererVAAPIGL::Configure(const VideoPicture& picture, float fps, unsigned int orientation)
 {
   CVaapiRenderPicture *pic = dynamic_cast<CVaapiRenderPicture*>(picture.videoBuffer);
@@ -186,6 +219,22 @@ bool CRendererVAAPIGL::CreateTexture(int index)
   im.width  = m_sourceWidth;
   im.cshift_x = 1;
   im.cshift_y = 1;
+
+  switch (m_vaapiFourcc)
+  {
+    case VA_FOURCC_P010:
+      buf.m_srcTextureBits = 10;
+      break;
+    case VA_FOURCC_P012:
+      buf.m_srcTextureBits = 12;
+      break;
+    case VA_FOURCC_P016:
+      buf.m_srcTextureBits = 16;
+      break;
+    default:
+      buf.m_srcTextureBits = 8;
+      break;
+  }
 
   planes[0].id = 1;
 
@@ -373,26 +422,20 @@ bool CRendererVAAPIGL::HasBufferOwnership(int idx, uint64_t generation)
   if (m_fenceGenerations[idx] != generation)
   {
     CLog::LogF(LOGERROR,
-               "FRAMEOWNER VAAPI physical ownership mismatch index={} generation={} fenceGeneration={} bufferGeneration={}",
-               idx,
-               generation,
-               m_fenceGenerations[idx],
-               buf.generation);
+               "FRAMEOWNER VAAPI physical ownership mismatch index={} generation={} "
+               "fenceGeneration={} bufferGeneration={}",
+               idx, generation, m_fenceGenerations[idx], buf.generation);
     return false;
   }
 
   return HasBufferOwnership(idx);
 }
 
-RendererReleaseStatus CRendererVAAPIGL::TryReleaseBuffer(
-    const RenderFrameHandle& handle)
+RendererReleaseStatus CRendererVAAPIGL::TryReleaseBuffer(const RenderFrameHandle& handle)
 {
-  if (!handle.QueueIndexValid(NUM_BUFFERS) ||
-      !handle.HasGeneration())
+  if (!handle.QueueIndexValid(NUM_BUFFERS) || !handle.HasGeneration())
   {
-    CLog::LogF(LOGERROR,
-               "FRAMEOWNER invalid VAAPI terminal-release handle={}",
-               handle.ToString());
+    CLog::LogF(LOGERROR, "FRAMEOWNER invalid VAAPI terminal-release handle={}", handle.ToString());
     return RendererReleaseStatus::INVALID_HANDLE;
   }
 
@@ -412,31 +455,25 @@ RendererReleaseStatus CRendererVAAPIGL::TryReleaseBuffer(
   {
     if (m_fenceGenerations[idx] != handle.generation)
     {
-      CLog::LogF(
-          LOGERROR,
+      CLog::LogF(LOGERROR,
           "FRAMEOWNER VAAPI terminal-release fence mismatch handle={} "
           "fenceGeneration={} bufferGeneration={}",
-          handle.ToString(),
-          m_fenceGenerations[idx],
-          buf.generation);
+                 handle.ToString(), m_fenceGenerations[idx], buf.generation);
       return RendererReleaseStatus::BACKEND_ERROR;
     }
 
-    GLint state;
-    GLsizei length;
-    glGetSynciv(m_fences[idx], GL_SYNC_STATUS, 1, &length, &state);
-
-    if (state != GL_SIGNALED)
+    const GLenum waitResult = glClientWaitSync(m_fences[idx], GL_SYNC_FLUSH_COMMANDS_BIT, 0);
+    if (waitResult == GL_WAIT_FAILED)
+      return RendererReleaseStatus::BACKEND_ERROR;
+    if (waitResult == GL_TIMEOUT_EXPIRED)
       return RendererReleaseStatus::PENDING;
   }
   else if (m_fenceGenerations[idx] != 0)
   {
-    CLog::LogF(
-        LOGERROR,
+    CLog::LogF(LOGERROR,
         "FRAMEOWNER VAAPI terminal-release missing fence handle={} "
         "fenceGeneration={}",
-        handle.ToString(),
-        m_fenceGenerations[idx]);
+               handle.ToString(), m_fenceGenerations[idx]);
     return RendererReleaseStatus::BACKEND_ERROR;
   }
 

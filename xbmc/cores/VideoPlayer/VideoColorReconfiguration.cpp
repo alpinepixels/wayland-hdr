@@ -41,8 +41,10 @@ bool HasSameProcessingState(const VideoProcessingColorState& left,
 
 bool HasSameOutputState(const VideoOutputColorState& left, const VideoOutputColorState& right)
 {
-  return left.encoding == right.encoding &&
-         left.targetPeakLuminanceNits == right.targetPeakLuminanceNits &&
+  return std::tie(left.encoding, left.mode, left.minimumLuminanceNits, left.targetPeakLuminanceNits,
+                  left.luminanceSource) ==
+             std::tie(right.encoding, right.mode, right.minimumLuminanceNits,
+                      right.targetPeakLuminanceNits, right.luminanceSource) &&
          HasSameStaticHdrMetadata(left.staticMetadata, right.staticMetadata);
 }
 
@@ -103,17 +105,12 @@ VideoSourceLayoutKey MakeVideoSourceLayoutKey(const VideoSourceLayout& layout,
 VideoFrameColorMetadataKey MakeVideoFrameColorMetadataKey(const VideoSourceColorState& source,
                                                           SourceScanMode scanMode)
 {
-  return {source.classification,
-          source.encoding,
-          source.staticMetadata,
-          source.dynamicMetadata,
-          source.dolbyVisionReshape,
-          source.dolbyVision,
-          scanMode,
-          source.layout.cropLeft,
-          source.layout.cropTop,
-          source.layout.cropRight,
-          source.layout.cropBottom};
+  return {source.classification,       source.encoding,
+          source.staticMetadata,       source.dynamicMetadata,
+          source.dolbyVisionLuminance, source.dolbyVisionReshape,
+          source.dolbyVision,          scanMode,
+          source.layout.cropLeft,      source.layout.cropTop,
+          source.layout.cropRight,     source.layout.cropBottom};
 }
 
 VideoProcessingKey MakeVideoProcessingKey(const VideoColorPolicyResult& policy,
@@ -152,6 +149,7 @@ bool HasSameVideoFrameColorMetadataKey(const VideoFrameColorMetadataKey& left,
          HasSameSourceColorEncoding(left.encoding, right.encoding) &&
          HasSameStaticHdrMetadata(left.staticMetadata, right.staticMetadata) &&
          HasSameDynamicHdrMetadata(left.dynamicMetadata, right.dynamicMetadata) &&
+         HasSameDolbyVisionLuminanceState(left.dolbyVisionLuminance, right.dolbyVisionLuminance) &&
          HasSameDolbyVisionReshapeState(left.dolbyVisionReshape, right.dolbyVisionReshape) &&
          HasSameDolbyVisionDescription(left.dolbyVision, right.dolbyVision) &&
          std::tie(left.scanMode, left.cropLeft, left.cropTop, left.cropRight, left.cropBottom) ==

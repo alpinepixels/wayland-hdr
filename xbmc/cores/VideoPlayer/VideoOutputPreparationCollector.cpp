@@ -1,0 +1,363 @@
+/*
+ *  Copyright (C) 2026 Team Kodi
+ *  SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#include "VideoOutputPreparationCollector.h"
+
+#include "VideoColorRenderExecution.h"
+
+#include <cmath>
+#include <limits>
+#include <type_traits>
+
+namespace KODI::VIDEO
+{
+namespace
+{
+template<typename Enum>
+bool IsValidEnum(Enum value)
+{
+  if constexpr (std::is_same_v<Enum, OutputPreparationAvailability>)
+    return value == Enum::AVAILABLE || value == Enum::INCOMPLETE || value == Enum::UNSUPPORTED;
+  if constexpr (std::is_same_v<Enum, OutputPreparationSupport>)
+    return value == Enum::SUPPORTED || value == Enum::UNSUPPORTED;
+  if constexpr (std::is_same_v<Enum, OutputSurfaceEncoding>)
+    return value == Enum::SDR || value == Enum::PQ || value == Enum::HLG;
+  if constexpr (std::is_same_v<Enum, OutputColorPrimaries>)
+    return value == Enum::BT709 || value == Enum::BT2020;
+  if constexpr (std::is_same_v<Enum, OutputColorTransfer>)
+    return value == Enum::SDR || value == Enum::PQ || value == Enum::HLG;
+  if constexpr (std::is_same_v<Enum, OutputColorRange>)
+    return value == Enum::LIMITED || value == Enum::FULL;
+  if constexpr (std::is_same_v<Enum, VideoRenderTargetFormat>)
+    return value == Enum::RGBA8 || value == Enum::RGBA16_FLOAT;
+  if constexpr (std::is_same_v<Enum, GuiCompositeEncoding>)
+    return value == Enum::SDR_DIRECT || value == Enum::SDR_IN_PQ || value == Enum::SDR_IN_HLG;
+  if constexpr (std::is_same_v<Enum, OutputEncoding>)
+    return value == Enum::SDR_BT709 || value == Enum::PQ_BT2020 || value == Enum::HLG_BT2020;
+  return false;
+}
+
+bool SameIdentity(const VideoPictureIdentity& left, const VideoPictureIdentity& right)
+{
+  return left.epoch == right.epoch && left.sequence == right.sequence &&
+         left.timelineGeneration == right.timelineGeneration;
+}
+
+bool SameSurfaceSemantics(const OutputSurfacePreparationPublication& left,
+                          const OutputSurfacePreparationPublication& right)
+{
+  return left.availability == right.availability && left.encoding == right.encoding &&
+         left.channelDepth == right.channelDepth && left.range == right.range &&
+         left.nativeHlg == right.nativeHlg;
+}
+
+bool SameMetadataSemantics(const OutputImageDescriptionPreparationPublication& left,
+                           const OutputImageDescriptionPreparationPublication& right)
+{
+  return left.availability == right.availability && left.encoding == right.encoding &&
+         left.primaries == right.primaries && left.transfer == right.transfer &&
+         left.range == right.range && left.staticMetadata == right.staticMetadata &&
+         left.nativeHlg == right.nativeHlg;
+}
+
+bool SameTargetSemantics(const VideoRenderTargetPreparationPublication& left,
+                         const VideoRenderTargetPreparationPublication& right)
+{
+  return left.availability == right.availability && left.encoding == right.encoding &&
+         left.range == right.range && left.allocationWidth == right.allocationWidth &&
+         left.allocationHeight == right.allocationHeight && left.format == right.format &&
+         left.nativeHlg == right.nativeHlg;
+}
+
+bool SameGuiSemantics(const GuiCompositePreparationPublication& left,
+                      const GuiCompositePreparationPublication& right)
+{
+  return left.availability == right.availability && left.encoding == right.encoding &&
+         left.sdrReferenceWhiteNits == right.sdrReferenceWhiteNits && left.range == right.range &&
+         left.nativeHlg == right.nativeHlg;
+}
+
+bool SamePublication(const OutputSurfacePreparationPublication& left,
+                     const OutputSurfacePreparationPublication& right)
+{
+  return SameSurfaceSemantics(left, right);
+}
+
+bool SamePublication(const OutputImageDescriptionPreparationPublication& left,
+                     const OutputImageDescriptionPreparationPublication& right)
+{
+  return SameMetadataSemantics(left, right);
+}
+
+bool SamePublication(const VideoRenderTargetPreparationPublication& left,
+                     const VideoRenderTargetPreparationPublication& right)
+{
+  return SameTargetSemantics(left, right) && SameIdentity(left.identity, right.identity) &&
+         left.handle == right.handle && left.rendererGeneration == right.rendererGeneration &&
+         left.executionContextGeneration == right.executionContextGeneration;
+}
+
+bool SamePublication(const GuiCompositePreparationPublication& left,
+                     const GuiCompositePreparationPublication& right)
+{
+  return SameGuiSemantics(left, right);
+}
+
+template<typename Publication>
+bool HasCommonValidFields(const Publication& publication)
+{
+  return publication.publicationGeneration != 0 && IsValidEnum(publication.availability);
+}
+
+bool IsValid(const OutputSurfacePreparationPublication& value)
+{
+  return HasCommonValidFields(value) && IsValidEnum(value.encoding) &&
+         (!value.range || IsValidEnum(*value.range)) && IsValidEnum(value.nativeHlg) &&
+         (value.availability != OutputPreparationAvailability::AVAILABLE ||
+          value.channelDepth != 0);
+}
+
+bool IsValid(const OutputImageDescriptionPreparationPublication& value)
+{
+  return HasCommonValidFields(value) && IsValidEnum(value.encoding) &&
+         IsValidEnum(value.primaries) && IsValidEnum(value.transfer) &&
+         (!value.range || IsValidEnum(*value.range)) && IsValidEnum(value.staticMetadata) &&
+         IsValidEnum(value.nativeHlg);
+}
+
+bool IsValid(const VideoRenderTargetPreparationPublication& value)
+{
+  return HasCommonValidFields(value) && IsValidEnum(value.encoding) &&
+         (!value.range || IsValidEnum(*value.range)) && IsValidEnum(value.format) &&
+         IsValidEnum(value.nativeHlg) &&
+         (value.availability != OutputPreparationAvailability::AVAILABLE ||
+          (value.identity.IsValid() && value.identity.timelineGeneration != 0 &&
+           value.handle.HasGeneration() && value.handle.index >= 0 &&
+           value.rendererGeneration != 0 && value.executionContextGeneration != 0 &&
+           value.allocationWidth != 0 && value.allocationHeight != 0));
+}
+
+bool IsValid(const GuiCompositePreparationPublication& value)
+{
+  return HasCommonValidFields(value) && IsValidEnum(value.encoding) &&
+         (!value.range || IsValidEnum(*value.range)) && IsValidEnum(value.nativeHlg) &&
+         (value.availability != OutputPreparationAvailability::AVAILABLE ||
+          (std::isfinite(value.sdrReferenceWhiteNits) && value.sdrReferenceWhiteNits > 0.0F));
+}
+
+} // namespace
+
+template<typename Publication, typename Equal>
+OutputPreparationPublicationResult VideoOutputPreparationCollector::PublishRecord(
+    const Publication& publication, std::optional<Record<Publication>>& record, Equal sameSemantics)
+{
+  if (!IsValid(publication))
+    return {OutputPreparationPublicationStatus::INVALID, record ? record->semanticGeneration : 0};
+  if (record && publication.publicationGeneration < record->publication.publicationGeneration)
+    return {OutputPreparationPublicationStatus::STALE, record->semanticGeneration};
+  if (record && publication.publicationGeneration == record->publication.publicationGeneration)
+  {
+    return {SamePublication(publication, record->publication)
+                ? OutputPreparationPublicationStatus::UNCHANGED
+                : OutputPreparationPublicationStatus::STALE,
+            record->semanticGeneration};
+  }
+
+  const bool unchanged = record && sameSemantics(publication, record->publication);
+  uint64_t generation = record ? record->semanticGeneration : 1;
+  if (!unchanged && record)
+  {
+    if (generation == std::numeric_limits<uint64_t>::max())
+      return {OutputPreparationPublicationStatus::GENERATION_EXHAUSTED, generation};
+    ++generation;
+  }
+  record = Record<Publication>{publication, generation};
+  return {unchanged ? OutputPreparationPublicationStatus::UNCHANGED
+                    : OutputPreparationPublicationStatus::PUBLISHED,
+          generation};
+}
+
+namespace
+{
+VideoOutputPreparationStatus MissingStatus(OutputPreparationAvailability availability,
+                                           VideoOutputPreparationStatus incomplete,
+                                           VideoOutputPreparationStatus unsupported)
+{
+  return availability == OutputPreparationAvailability::INCOMPLETE ? incomplete : unsupported;
+}
+} // namespace
+
+OutputPreparationPublicationResult VideoOutputPreparationCollector::PublishSurface(
+    const OutputSurfacePreparationPublication& publication)
+{
+  return PublishRecord(publication, m_surface, SameSurfaceSemantics);
+}
+
+OutputPreparationPublicationResult VideoOutputPreparationCollector::PublishImageDescription(
+    const OutputImageDescriptionPreparationPublication& publication)
+{
+  return PublishRecord(publication, m_metadata, SameMetadataSemantics);
+}
+
+OutputPreparationPublicationResult VideoOutputPreparationCollector::PublishRenderTarget(
+    const VideoRenderTargetPreparationPublication& publication)
+{
+  return PublishRecord(publication, m_target, SameTargetSemantics);
+}
+
+OutputPreparationPublicationResult VideoOutputPreparationCollector::PublishGui(
+    const GuiCompositePreparationPublication& publication)
+{
+  return PublishRecord(publication, m_gui, SameGuiSemantics);
+}
+
+VideoOutputPreparationResult VideoOutputPreparationCollector::Prepare(
+    const OutputPresentationAuthorization& authorization,
+    const VideoOutputColorState& desiredOutput,
+    uint64_t executionContextGeneration) const
+{
+  VideoOutputPreparationResult result;
+  if (!authorization.IsValid())
+  {
+    result.status = VideoOutputPreparationStatus::INVALID_AUTHORIZATION;
+    return result;
+  }
+  if (!IsVideoColorOutputStateValid(desiredOutput))
+  {
+    result.status = VideoOutputPreparationStatus::INVALID_OUTPUT_STATE;
+    return result;
+  }
+  if (!m_surface)
+  {
+    result.status = VideoOutputPreparationStatus::MISSING_SURFACE;
+    return result;
+  }
+  if (!m_metadata)
+  {
+    result.status = VideoOutputPreparationStatus::MISSING_IMAGE_DESCRIPTION;
+    return result;
+  }
+  if (!m_target)
+  {
+    result.status = VideoOutputPreparationStatus::MISSING_RENDER_TARGET;
+    return result;
+  }
+  if (!m_gui)
+  {
+    result.status = VideoOutputPreparationStatus::MISSING_GUI;
+    return result;
+  }
+
+  if (m_surface->publication.availability != OutputPreparationAvailability::AVAILABLE)
+  {
+    result.status = MissingStatus(m_surface->publication.availability,
+                                  VideoOutputPreparationStatus::INCOMPLETE_SURFACE,
+                                  VideoOutputPreparationStatus::UNSUPPORTED_SURFACE);
+    return result;
+  }
+  if (m_metadata->publication.availability != OutputPreparationAvailability::AVAILABLE)
+  {
+    result.status = MissingStatus(m_metadata->publication.availability,
+                                  VideoOutputPreparationStatus::INCOMPLETE_IMAGE_DESCRIPTION,
+                                  VideoOutputPreparationStatus::UNSUPPORTED_IMAGE_DESCRIPTION);
+    return result;
+  }
+  if (m_target->publication.availability != OutputPreparationAvailability::AVAILABLE)
+  {
+    result.status = MissingStatus(m_target->publication.availability,
+                                  VideoOutputPreparationStatus::INCOMPLETE_RENDER_TARGET,
+                                  VideoOutputPreparationStatus::UNSUPPORTED_RENDER_TARGET);
+    return result;
+  }
+  if (m_gui->publication.availability != OutputPreparationAvailability::AVAILABLE)
+  {
+    result.status =
+        MissingStatus(m_gui->publication.availability, VideoOutputPreparationStatus::INCOMPLETE_GUI,
+                      VideoOutputPreparationStatus::UNSUPPORTED_GUI);
+    return result;
+  }
+  if (!m_surface->publication.range)
+  {
+    result.status = VideoOutputPreparationStatus::INCOMPLETE_SURFACE;
+    return result;
+  }
+  if (!m_metadata->publication.range)
+  {
+    result.status = VideoOutputPreparationStatus::INCOMPLETE_IMAGE_DESCRIPTION;
+    return result;
+  }
+  if (!m_target->publication.range)
+  {
+    result.status = VideoOutputPreparationStatus::INCOMPLETE_RENDER_TARGET;
+    return result;
+  }
+  if (!m_gui->publication.range)
+  {
+    result.status = VideoOutputPreparationStatus::INCOMPLETE_GUI;
+    return result;
+  }
+  const auto& target = m_target->publication;
+  if (!SameIdentity(target.identity, authorization.identity) ||
+      target.handle != authorization.handle ||
+      target.rendererGeneration != authorization.rendererGeneration ||
+      executionContextGeneration == 0 ||
+      target.executionContextGeneration != executionContextGeneration)
+  {
+    result.status = VideoOutputPreparationStatus::STALE_RENDER_TARGET;
+    return result;
+  }
+
+  result.preparation.surface = {m_surface->semanticGeneration, m_surface->publication.encoding,
+                                m_surface->publication.channelDepth, *m_surface->publication.range,
+                                m_surface->publication.nativeHlg};
+  result.preparation.metadata = {
+      m_metadata->semanticGeneration,    m_metadata->publication.encoding,
+      m_metadata->publication.primaries, m_metadata->publication.transfer,
+      *m_metadata->publication.range,    m_metadata->publication.staticMetadata,
+      m_metadata->publication.nativeHlg};
+  result.preparation.target = {m_target->semanticGeneration,
+                               target.executionContextGeneration,
+                               target.encoding,
+                               *target.range,
+                               target.allocationWidth,
+                               target.allocationHeight,
+                               target.format,
+                               target.nativeHlg};
+  result.preparation.gui = {m_gui->semanticGeneration, m_gui->publication.encoding,
+                            m_gui->publication.sdrReferenceWhiteNits, *m_gui->publication.range,
+                            m_gui->publication.nativeHlg};
+
+  const VideoOutputPolicyContract policy{desiredOutput, authorization.rendererGeneration,
+                                         authorization.displayGeneration,
+                                         authorization.settingsGeneration};
+  const auto built = BuildVideoOutputContracts(policy, result.preparation);
+  switch (built.status)
+  {
+    case VideoOutputContractBuildStatus::VALID:
+      result.status = VideoOutputPreparationStatus::VALID;
+      break;
+    case VideoOutputContractBuildStatus::STATIC_METADATA_UNSUPPORTED:
+      result.status = VideoOutputPreparationStatus::STATIC_METADATA_UNSUPPORTED;
+      break;
+    case VideoOutputContractBuildStatus::NATIVE_HLG_PATH_UNPROVEN:
+      result.status = VideoOutputPreparationStatus::NATIVE_HLG_UNSUPPORTED;
+      break;
+    case VideoOutputContractBuildStatus::INVALID_OUTPUT_STATE:
+      result.status = VideoOutputPreparationStatus::INVALID_OUTPUT_STATE;
+      break;
+    default:
+      result.status = VideoOutputPreparationStatus::INCOHERENT_FACTS;
+      break;
+  }
+  return result;
+}
+
+size_t VideoOutputPreparationCollector::StoredComponentCount() const
+{
+  return static_cast<size_t>(m_surface.has_value()) + static_cast<size_t>(m_metadata.has_value()) +
+         static_cast<size_t>(m_target.has_value()) + static_cast<size_t>(m_gui.has_value());
+}
+
+} // namespace KODI::VIDEO

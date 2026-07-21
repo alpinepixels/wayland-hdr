@@ -11,6 +11,7 @@
 #include "threads/CriticalSection.h"
 
 #include <cstddef>
+#include <functional>
 #include <memory>
 #include <queue>
 #include <string>
@@ -105,6 +106,7 @@ public:
   void Purge();
   void PurgeIn(int signal);
   void PurgeOut(int signal);
+  size_t PurgeIf(const std::function<bool(const Message&)>& predicate, int syncReplySignal);
   void DeferIn(bool value) { inDefered = value; }
   void DeferOut(bool value) { outDefered = value; }
   void Lock() { criticalSection.lock(); }

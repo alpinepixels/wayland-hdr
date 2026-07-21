@@ -5,6 +5,7 @@ set(SOURCES TestAutoSwitch.cpp
             TestDateTimeSpan.cpp
             TestEpisodeUtils.cpp
             TestFileItem.cpp
+            TestGuiSdrPeakLuminance.cpp
             TestLangInfo.cpp
             TestMediaSource.cpp
             TestURL.cpp
@@ -13,5 +14,10 @@ set(SOURCES TestAutoSwitch.cpp
 
 set(HEADERS TestBasicEnvironment.h
             TestUtils.h)
+
+if("wayland" IN_LIST CORE_PLATFORM_NAME_LC)
+  list(APPEND SOURCES ../windowing/wayland/test/TestColorManagementCapabilities.cpp
+                      ../windowing/wayland/test/TestEglSurfaceCapabilities.cpp)
+endif()
 
 core_add_test_library(xbmc_test)

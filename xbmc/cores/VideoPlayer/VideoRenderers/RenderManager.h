@@ -11,13 +11,14 @@
 #include "DVDClock.h"
 #include "DebugRenderer.h"
 #include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h"
-#include "cores/VideoPlayer/VideoColorRenderRequest.h"
 #include "cores/VideoPlayer/VideoColorPolicySnapshots.h"
+#include "cores/VideoPlayer/VideoColorRenderRequest.h"
+#include "cores/VideoPlayer/VideoOutputShadow.h"
 #include "cores/VideoPlayer/VideoRenderers/BaseRenderer.h"
 #include "cores/VideoPlayer/VideoRenderers/OverlayRenderer.h"
 #include "cores/VideoPlayer/VideoRenderers/PresentationScheduler.h"
-#include "cores/VideoPlayer/VideoRenderers/RenderFrameHandle.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderFlushRequest.h"
+#include "cores/VideoPlayer/VideoRenderers/RenderFrameHandle.h"
 #include "cores/VideoSettings.h"
 #include "threads/CriticalSection.h"
 #include "threads/Event.h"
@@ -50,13 +51,15 @@ class CRenderManager;
 class IRenderMsg
 {
   friend CRenderManager;
+
 public:
   virtual ~IRenderMsg() = default;
+
 protected:
   virtual void VideoParamsChange() = 0;
-  virtual void GetDebugInfo(std::string &audio, std::string &video, std::string &general) = 0;
+  virtual void GetDebugInfo(std::string& audio, std::string& video, std::string& general) = 0;
   virtual void UpdateClockSync(bool enabled) = 0;
-  virtual void UpdateRenderInfo(CRenderInfo &info) = 0;
+  virtual void UpdateRenderInfo(CRenderInfo& info) = 0;
   virtual void UpdateRenderBuffers(int queued, int discard, int free) = 0;
   virtual void UpdateGuiRender(bool gui) = 0;
   virtual void UpdateVideoRender(bool video) = 0;
@@ -102,10 +105,7 @@ public:
     RenderFrameHandle handle;
     VideoPictureIdentity identity;
 
-    bool IsValid() const
-    {
-      return handle.HasGeneration() && identity.IsValid();
-    }
+    bool IsValid() const { return handle.HasGeneration() && identity.IsValid(); }
   };
 
   struct BufferWaitOutcome
@@ -148,7 +148,6 @@ public:
     FRAME_ADVANCE,
   };
 
-
   enum class RenderDiscardReason
   {
     BUFFER_STARVATION,
@@ -162,7 +161,7 @@ public:
     friend class CVideoPlayer;
   };
 
-  CRenderManager(CDVDClock &clock, IRenderMsg *player);
+  CRenderManager(CDVDClock& clock, IRenderMsg* player);
   virtual ~CRenderManager();
 
   // Functions called from render thread
@@ -175,7 +174,7 @@ public:
 
   RESOLUTION GetResolution();
   void UpdateResolution();
-  void TriggerUpdateResolution(float fps, int width, int height, std::string &stereomode);
+  void TriggerUpdateResolution(float fps, int width, int height, std::string& stereomode);
   void SetViewMode(int iViewMode);
   bool PreInit();
   bool UnInit(ProducersQuiesced prerequisite);
@@ -194,15 +193,21 @@ public:
 
   unsigned int AllocRenderCapture();
   void ReleaseRenderCapture(unsigned int captureId);
-  void StartRenderCapture(unsigned int captureId, unsigned int width, unsigned int height, int flags);
-  bool RenderCaptureGetPixels(unsigned int captureId, unsigned int millis, uint8_t *buffer, unsigned int size);
+  void StartRenderCapture(unsigned int captureId,
+                          unsigned int width,
+                          unsigned int height,
+                          int flags);
+  bool RenderCaptureGetPixels(unsigned int captureId,
+                              unsigned int millis,
+                              uint8_t* buffer,
+                              unsigned int size);
 
   // Functions called from GUI
   bool Supports(ERENDERFEATURE feature) const;
   bool Supports(ESCALINGMETHOD method) const;
   int GetActiveRenderMethod() const;
 
-  int GetSkippedFrames()  { return m_QueueSkip; }
+  int GetSkippedFrames() { return m_QueueSkip; }
 
   bool Configure(const VideoPicture& picture, float fps, unsigned int orientation, int buffers = 0);
   PictureSubmissionOutcome AddVideoPicture(const VideoPicture& picture,
@@ -217,11 +222,12 @@ public:
                                            const PresentationReservation& reservation,
                                            const KODI::VIDEO::VideoColorPolicyResult& colorPolicy);
   KODI::VIDEO::VideoColorPolicyResult ResolveColorPolicy(const VideoPicture& picture);
+  void PublishOutputAdapterPreparation(
+      const KODI::VIDEO::VideoOutputAdapterPreparation& preparation);
   void AddOverlay(std::shared_ptr<CDVDOverlay> o,
                   double pts,
                   const PresentationReservation& reservation);
-  std::optional<PresentationReservation> ReservePresentation(
-      const VideoPictureIdentity& identity);
+  std::optional<PresentationReservation> ReservePresentation(const VideoPictureIdentity& identity);
   bool CancelPresentation(const PresentationReservation& reservation);
   void ShowVideo(bool enable);
   void LogPresentationState(const char* reason);
@@ -246,18 +252,17 @@ public:
    * a buffer became available, the wait timed out, priority work interrupted
    * the wait, or output was aborted.
    */
-  BufferWaitOutcome WaitForBuffer(
-      volatile std::atomic_bool& bStop,
-      std::chrono::milliseconds timeout,
-      const std::function<bool()>& interrupt,
-      const VideoPictureIdentity& identity,
-      PresentationRequestType request);
+  BufferWaitOutcome WaitForBuffer(volatile std::atomic_bool& bStop,
+                                  std::chrono::milliseconds timeout,
+                                  const std::function<bool()>& interrupt,
+                                  const VideoPictureIdentity& identity,
+                                  PresentationRequestType request);
 
   /**
    * Can be called by player for lateness detection. This is done best by
    * looking at the end of the queue.
    */
-  bool GetStats(int &lateframes, double &pts, int &queued, int &discard);
+  bool GetStats(int& lateframes, double& pts, int& queued, int& discard);
 
   /**
    * Video player call this on flush in order to discard any queued frames
@@ -276,7 +281,6 @@ public:
   void SetVideoSettings(const CVideoSettings& settings);
 
 protected:
-
   enum class SchedulerApplicationResult
   {
     APPLIED,
@@ -323,25 +327,16 @@ protected:
 
   struct PresentationSnapshot;
 
-  void PresentSingle(const PresentationSnapshot& snapshot,
-                     bool clear,
-                     DWORD flags,
-                     DWORD alpha);
-  void PresentFields(const PresentationSnapshot& snapshot,
-                     bool clear,
-                     DWORD flags,
-                     DWORD alpha);
-  void PresentBlend(const PresentationSnapshot& snapshot,
-                    bool clear,
-                    DWORD flags,
-                    DWORD alpha);
+  void PresentSingle(const PresentationSnapshot& snapshot, bool clear, DWORD flags, DWORD alpha);
+  void PresentFields(const PresentationSnapshot& snapshot, bool clear, DWORD flags, DWORD alpha);
+  void PresentBlend(const PresentationSnapshot& snapshot, bool clear, DWORD flags, DWORD alpha);
 
   void PrepareNextRender();
-  std::optional<KODI::VIDEO::PresentationSchedulerSnapshot>
-  BuildPresentationSchedulerSnapshot(const DVDClockTimingSnapshot& clock,
-                                     double frameDuration,
-                                     double displayLatency,
-                                     const KODI::VIDEO::ClockCorrectionRequest& correction) const;
+  std::optional<KODI::VIDEO::PresentationSchedulerSnapshot> BuildPresentationSchedulerSnapshot(
+      const DVDClockTimingSnapshot& clock,
+      double frameDuration,
+      double displayLatency,
+      const KODI::VIDEO::ClockCorrectionRequest& correction) const;
   SchedulerApplicationResult ApplySchedulerDecision(
       const KODI::VIDEO::PresentationSchedulerSnapshot& snapshot,
       const KODI::VIDEO::PresentationDecision& decision);
@@ -359,16 +354,13 @@ protected:
   void CreateRenderer();
   bool DeleteRenderer();
   bool ReconcileRendererForReplacement(const RendererFlushResult& result);
-  bool ReconcileRendererShutdown(
-      size_t maxAttempts,
-      const std::function<RendererFlushResult()>& flush,
-      const std::function<bool()>& waitForRetry);
+  bool ReconcileRendererShutdown(size_t maxAttempts,
+                                 const std::function<RendererFlushResult()>& flush,
+                                 const std::function<bool()>& waitForRetry);
   bool HasUnresolvedPhysicalOwnership() const;
   bool IsPlaybackStartAllowed() const;
-  static void EnforceTerminalDestructorPolicy(bool hasRenderer,
-                                              bool hasUnresolvedOwnership);
-  static bool RequiresTerminalDestructorFailure(bool hasRenderer,
-                                                bool hasUnresolvedOwnership);
+  static void EnforceTerminalDestructorPolicy(bool hasRenderer, bool hasUnresolvedOwnership);
+  static bool RequiresTerminalDestructorFailure(bool hasRenderer, bool hasUnresolvedOwnership);
   void SetConfigurationResult(bool configured);
   void SetSchedulerLifecycleLocked(KODI::VIDEO::PresentationLifecycleState state);
   void ManageCaptures();
@@ -377,7 +369,7 @@ protected:
   void UpdateLatencyTweak();
   void CheckEnableClockSync();
 
-  CBaseRenderer *m_pRenderer = nullptr;
+  CBaseRenderer* m_pRenderer = nullptr;
   std::atomic_int m_activeRenderMethod = RENDER_METHOD_AUTO;
   OVERLAY::CRenderer m_overlays;
   CDebugRenderer m_debugRenderer;
@@ -396,11 +388,11 @@ protected:
 
   enum EPRESENTSTEP
   {
-    PRESENT_IDLE     = 0
-  , PRESENT_FLIP
-  , PRESENT_FRAME
-  , PRESENT_FRAME2
-  , PRESENT_READY
+    PRESENT_IDLE = 0,
+    PRESENT_FLIP,
+    PRESENT_FRAME,
+    PRESENT_FRAME2,
+    PRESENT_READY
   };
 
   enum EPRESENTMETHOD
@@ -482,6 +474,13 @@ protected:
 
   KODI::VIDEO::VideoColorPolicySnapshots BuildColorPolicySnapshotCandidate();
   KODI::VIDEO::VideoColorPolicySnapshotOwner m_colorPolicySnapshotOwner;
+  std::optional<KODI::VIDEO::VideoOutputAdapterPreparation> m_outputAdapterPreparation;
+  KODI::VIDEO::CurrentOutputAuthorizationMailbox m_outputAuthorizationMailbox;
+  KODI::VIDEO::VideoOutputShadowObserver m_outputShadowObserver;
+  // Lock order is m_presentlock -> m_outputShadowMutex. The shadow drain takes only
+  // m_outputShadowMutex and must never acquire m_presentlock.
+  std::mutex m_outputShadowMutex;
+  uint8_t m_outputShadowDeferredDiagnostics{0};
 
   struct PresentationSnapshot
   {
@@ -530,6 +529,8 @@ protected:
   {
     RenderSlotState state{RenderSlotState::UNAVAILABLE};
     std::optional<PresentationFrame> presentation;
+    bool retireRequestedLogged{false};
+    bool retirePendingLogged{false};
   };
 
   // Slot 0 is a long-standing RenderManager reservation. Allocatable renderer
@@ -570,38 +571,28 @@ protected:
                            const RenderFrameHandle& handle) const;
   void ApplyRendererFlushResult(const RenderFlushRequest& request,
                                 const RendererFlushResult& result);
-  void LogFrameTransition(const char* from,
-                          const char* to,
-                          const PresentationFrame& frame) const;
+  void LogFrameTransition(const char* from, const char* to, const PresentationFrame& frame) const;
   std::optional<int> FindFreeSlotIndex() const;
   PresentationResourceSnapshot GetResourceSnapshotLocked() const;
   KODI::VIDEO::PresentationPlaybackMode GetPlaybackModeLocked(
       const DVDClockTimingSnapshot& clock) const;
-  static ProducerBlockReason ClassifyProducerBlock(
-      bool admissionOpen,
-      size_t reservationSlots,
-      RendererSubmissionCapacity backendCapacity);
-  static PictureSubmissionResult ClassifySubmissionResult(
-      RendererSubmissionStatus status);
-  std::optional<PresentationFrame> GetSlotPresentation(
-      const RenderFrameHandle& handle,
-      RenderSlotState expected) const;
+  static ProducerBlockReason ClassifyProducerBlock(bool admissionOpen,
+                                                   size_t reservationSlots,
+                                                   RendererSubmissionCapacity backendCapacity);
+  static PictureSubmissionResult ClassifySubmissionResult(RendererSubmissionStatus status);
+  std::optional<PresentationFrame> GetSlotPresentation(const RenderFrameHandle& handle,
+                                                       RenderSlotState expected) const;
   int CountSlots(RenderSlotState state) const;
-  bool IsPausedPresentationSatisfied(
-      const VideoPictureIdentity& identity,
-      PresentationRequestType request) const;
+  bool IsPausedPresentationSatisfied(const VideoPictureIdentity& identity,
+                                     PresentationRequestType request) const;
 
-  static const char* SlotTransitionReasonName(
-      RenderSlotTransitionReason reason);
-  static bool IsSlotTransitionAllowed(RenderSlotState from,
-                                      RenderSlotState to);
-  void CommitSlotTransition(const PresentationFrame& frame,
-                            RenderSlotState next);
-  RenderSlotTransitionResult TransitionSlot(
-      const PresentationFrame& frame,
-      RenderSlotState expected,
-      RenderSlotState next,
-      RenderSlotTransitionReason reason);
+  static const char* SlotTransitionReasonName(RenderSlotTransitionReason reason);
+  static bool IsSlotTransitionAllowed(RenderSlotState from, RenderSlotState to);
+  void CommitSlotTransition(const PresentationFrame& frame, RenderSlotState next);
+  RenderSlotTransitionResult TransitionSlot(const PresentationFrame& frame,
+                                            RenderSlotState expected,
+                                            RenderSlotState next,
+                                            RenderSlotTransitionReason reason);
   bool ReplaceCurrentWithQueued(const PresentationFrame& current,
                                 const PresentationFrame& queued,
                                 RenderSlotTransitionReason reason);
@@ -620,12 +611,20 @@ protected:
       const VideoPictureIdentity& identity);
   void InvalidateBackendHandle(const RenderFrameHandle& handle);
   void InvalidateAllBackendHandles();
+  std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommand>
+  BuildCurrentOutputAuthorizationCommandLocked(const PresentationFrame& frame,
+                                               uint64_t timelineGeneration) const;
+  KODI::VIDEO::CurrentOutputMailboxResult PublishOutputShadowCommandLocked(
+      const KODI::VIDEO::CurrentOutputAuthorizationCommand& command);
+  void InvalidateOutputShadowLocked();
+  void DrainOutputShadowMailbox(const std::function<void()>& afterPreparation = {},
+                                const std::function<void()>& beforeDiagnostic = {});
   std::string GetRenderBufferState() const;
   XbmcThreads::ConditionVariable m_presentevent;
   CEvent m_flushEvent;
   CEvent m_initEvent;
-  CDVDClock &m_dvdClock;
-  IRenderMsg *m_playerPort;
+  CDVDClock& m_dvdClock;
+  IRenderMsg* m_playerPort;
 
   struct CClockSync
   {

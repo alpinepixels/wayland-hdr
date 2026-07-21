@@ -12,9 +12,18 @@
 #include "threads/CriticalSection.h"
 
 #include <array>
+#include <condition_variable>
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <thread>
+#include <utility>
 #include <vector>
 
 #include "system_egl.h"
@@ -170,7 +179,95 @@ private:
 
 class CEGLContextUtils final
 {
+  struct DisplayLifetimeState;
+
 public:
+  enum class DisplayLifetimeStatus
+  {
+    INACTIVE,
+    ACTIVE,
+    TERMINATING,
+    TERMINAL_FAULT,
+    STALE_GENERATION,
+    GENERATION_EXHAUSTED,
+  };
+
+  enum class DisplayLifetimeOperationStatus
+  {
+    // Teardown completed and all EGL handles were released.
+    SUCCESS,
+    // No EGL handles were owned. This is a complete, idempotent teardown result.
+    ALREADY_INACTIVE,
+    DISPLAY_UNAVAILABLE,
+    STALE_GENERATION,
+    // The caller owns a query lease. No handles or lifetime state were changed; retry is allowed
+    // after releasing the lease.
+    LEASE_HELD_BY_CALLER,
+    // Another caller owns teardown. No handles were changed by this call.
+    ALREADY_TERMINATING,
+    // The display was terminated, but no later nonzero lifetime can be allocated.
+    GENERATION_EXHAUSTED,
+    // The named EGL operation failed. The failed handle and every later-order handle remain owned
+    // in TERMINAL_FAULT; Destroy() is the sole permitted explicit retry.
+    TERMINATION_FAILED,
+    CONTEXT_CLEANUP_FAILED,
+    SURFACE_CLEANUP_FAILED,
+    TERMINAL_FAULT,
+  };
+
+  [[nodiscard]] static constexpr bool IsCompleteDestroyResult(DisplayLifetimeOperationStatus status)
+  {
+    return status == DisplayLifetimeOperationStatus::SUCCESS ||
+           status == DisplayLifetimeOperationStatus::ALREADY_INACTIVE ||
+           status == DisplayLifetimeOperationStatus::GENERATION_EXHAUSTED;
+  }
+
+  struct DisplayLifetimeSnapshot
+  {
+    DisplayLifetimeStatus status{DisplayLifetimeStatus::INACTIVE};
+    uint64_t generation{0};
+
+    auto operator<=>(const DisplayLifetimeSnapshot&) const = default;
+  };
+
+  class DisplayReadLease
+  {
+  public:
+    DisplayReadLease() = default;
+    DisplayReadLease(DisplayReadLease&& other) noexcept;
+    DisplayReadLease& operator=(DisplayReadLease&& other) noexcept;
+    ~DisplayReadLease();
+    DisplayReadLease(const DisplayReadLease&) = delete;
+    DisplayReadLease& operator=(const DisplayReadLease&) = delete;
+
+    [[nodiscard]] explicit operator bool() const { return m_display != EGL_NO_DISPLAY; }
+    [[nodiscard]] EGLDisplay GetDisplay() const { return m_display; }
+    [[nodiscard]] uint64_t GetGeneration() const { return m_generation; }
+    [[nodiscard]] DisplayLifetimeStatus GetStatus() const { return m_status; }
+
+  private:
+    friend class CEGLContextUtils;
+    DisplayReadLease(std::shared_ptr<DisplayLifetimeState> state,
+                     EGLDisplay display,
+                     uint64_t generation,
+                     DisplayLifetimeStatus status)
+      : m_state(std::move(state)),
+        m_display(display),
+        m_generation(generation),
+        m_status(status),
+        m_ownerThread(std::this_thread::get_id())
+    {
+    }
+
+    void Release();
+
+    std::shared_ptr<DisplayLifetimeState> m_state;
+    EGLDisplay m_display{EGL_NO_DISPLAY};
+    uint64_t m_generation{0};
+    DisplayLifetimeStatus m_status{DisplayLifetimeStatus::INACTIVE};
+    std::thread::id m_ownerThread;
+  };
+
   CEGLContextUtils() = default;
   /**
    * \param platform platform as constant from an extension building on EGL_EXT_platform_base
@@ -201,9 +298,9 @@ public:
   bool ChooseConfig(EGLint renderableType, EGLint visualId = 0, bool hdr = false, int alpha = 8);
   bool CreateContext(CEGLAttributesVec contextAttribs);
   bool BindContext();
-  void Destroy();
-  void DestroySurface();
-  void DestroyContext();
+  [[nodiscard]] DisplayLifetimeOperationStatus Destroy();
+  [[nodiscard]] bool DestroySurface();
+  [[nodiscard]] bool DestroyContext();
   bool SetVSync(bool enable);
   bool TrySwapBuffers();
   void SetDamagedRegions(const CDirtyRegionList& dirtyRegions);
@@ -232,7 +329,27 @@ public:
   bool UnbindTextureUploadContext();
   bool HasContext();
 
+  [[nodiscard]] DisplayLifetimeSnapshot GetDisplayLifetimeSnapshot() const;
+  [[nodiscard]] DisplayLifetimeOperationStatus GetLastDestroyStatus() const;
+
+  template<typename Result, typename Query>
+  [[nodiscard]] std::optional<Result> QueryDisplay(uint64_t expectedGeneration, Query&& query) const
+  {
+    auto lease = AcquireDisplayReadLease(expectedGeneration);
+    if (!lease)
+      return std::nullopt;
+    return std::invoke(std::forward<Query>(query), lease.GetDisplay());
+  }
+
 private:
+  friend struct CEGLContextUtilsTestAccess;
+  bool ActivateDisplayLifetime();
+  [[nodiscard]] DisplayReadLease AcquireDisplayReadLease(uint64_t expectedGeneration) const;
+  [[nodiscard]] bool IsDisplayOperational() const;
+  void RecordCleanupFailure(DisplayLifetimeOperationStatus status);
+  void TransferCleanupOwnership();
+  [[nodiscard]] static std::size_t DeferredCleanupCountForTest();
+  static void RetryDeferredCleanup();
   void SurfaceAttrib();
 
   EGLenum m_platform{EGL_NONE};
@@ -249,4 +366,28 @@ private:
   bool m_partialUpdateSupport{false};
   bool m_bufferAgeSupport{false};
   bool m_damageRegionError{false};
+
+  struct DisplayLifetimeState
+  {
+    mutable std::mutex mutex;
+    std::condition_variable drained;
+    DisplayLifetimeStatus status{DisplayLifetimeStatus::INACTIVE};
+    uint64_t activeGeneration{0};
+    uint64_t lastGeneration{0};
+    std::size_t activeQueries{0};
+    std::map<std::thread::id, std::size_t> threadQueries;
+    DisplayLifetimeOperationStatus lastFailure{DisplayLifetimeOperationStatus::SUCCESS};
+  };
+
+  // Lock order: lifetime state before any caller-owned capability publication lock. The lifetime
+  // mutex is released during native EGL work and while termination dispatch executes.
+  std::shared_ptr<DisplayLifetimeState> m_displayLifetimeState{
+      std::make_shared<DisplayLifetimeState>()};
+  std::function<EGLBoolean(EGLDisplay)> m_terminateDisplay{eglTerminate};
+  std::function<EGLBoolean(EGLDisplay, EGLSurface, EGLSurface, EGLContext)> m_makeCurrent{
+      eglMakeCurrent};
+  std::function<EGLBoolean(EGLDisplay, EGLContext)> m_destroyContext{eglDestroyContext};
+  std::function<EGLBoolean(EGLDisplay, EGLSurface)> m_destroySurface{eglDestroySurface};
+  std::function<EGLBoolean(EGLDisplay, const EGLint*, EGLConfig*, EGLint, EGLint*)> m_chooseConfig{
+      eglChooseConfig};
 };

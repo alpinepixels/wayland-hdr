@@ -16,6 +16,8 @@ class CHDRCapabilities;
 namespace KODI::VIDEO
 {
 
+inline constexpr float CONSERVATIVE_PLATFORM_HDR10_PEAK_LUMINANCE_NITS = 1000.0F;
+
 struct VideoColorPolicySnapshots
 {
   RendererColorCapabilities renderer;
@@ -35,6 +37,9 @@ struct VideoColorPolicySnapshots
     VideoColorPolicySettings settings);
 [[nodiscard]] DisplayColorCapabilities MakeConservativeDisplayColorCapabilities(
     const CHDRCapabilities& capabilities, bool hdrEnabled);
+[[nodiscard]] bool IsHdrPolicyOutputEnabled(const CHDRCapabilities& capabilities,
+                                            bool outputActive,
+                                            bool settingEnabled);
 [[nodiscard]] uint64_t NextSemanticGeneration(uint64_t current);
 [[nodiscard]] std::string ToString(const VideoColorPolicySnapshots& snapshots);
 

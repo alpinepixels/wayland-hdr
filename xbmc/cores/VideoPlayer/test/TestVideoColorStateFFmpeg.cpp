@@ -121,6 +121,8 @@ void AddParsedDoviMetadata(AVFrame& frame, int64_t linearCoefficient = 2)
     curve.poly_coef[0][1] = linearCoefficient;
   }
   AVDOVIColorMetadata* color = av_dovi_get_color(metadata);
+  color->source_min_pq = 7;
+  color->source_max_pq = 3079;
   for (AVRational& coefficient : color->ycc_to_rgb_matrix)
     coefficient = {0, 1};
   for (AVRational& coefficient : color->ycc_to_rgb_offset)
@@ -661,6 +663,9 @@ TEST(TestVideoColorStateFFmpeg, NormalizesOwnedDolbyVisionReshapeAndStoragePacki
   EXPECT_EQ(state.layout.packing.bitShift, 6);
   EXPECT_EQ(state.layout.packing.alignment, VideoSamplePacking::MSB_ALIGNED);
   ASSERT_TRUE(state.dolbyVisionReshape.IsComplete());
+  ASSERT_TRUE(state.dolbyVisionLuminance.present);
+  EXPECT_EQ(state.dolbyVisionLuminance.sourceMinimumPq, 7);
+  EXPECT_EQ(state.dolbyVisionLuminance.sourceMaximumPq, 3079);
   EXPECT_EQ(state.dolbyVisionReshape.baseLayerBitDepth, 10);
   EXPECT_EQ(state.dolbyVisionReshape.outputBitDepth, 12);
   ASSERT_EQ(state.dolbyVisionReshape.components[0].pivots.size(), 2U);
@@ -668,10 +673,29 @@ TEST(TestVideoColorStateFFmpeg, NormalizesOwnedDolbyVisionReshapeAndStoragePacki
   EXPECT_EQ(state.dynamicMetadata.dolbyVisionRpu.payload, (std::vector<uint8_t>{1, 2, 3, 4}));
 
   auto copy = state;
+  copy.dolbyVisionLuminance.sourceMaximumPq = 2048;
   copy.dolbyVisionReshape.components[0].pivots[0] = 0.25;
+  EXPECT_EQ(state.dolbyVisionLuminance.sourceMaximumPq, 3079);
   EXPECT_DOUBLE_EQ(state.dolbyVisionReshape.components[0].pivots[0], 0.0);
   state.Reset();
+  EXPECT_FALSE(state.dolbyVisionLuminance.present);
   EXPECT_EQ(state.dolbyVisionReshape.status, DolbyVisionReshapeStatus::ABSENT);
+}
+
+TEST(TestVideoColorStateFFmpeg, MissingAndMalformedDoviMetadataHaveNoOwnedLuminance)
+{
+  FrameContext input;
+  input.SetPq();
+  SetDoviConfig(input.stream, 5, 0);
+  AddRpu(*input.frame, {1, 2, 3});
+
+  VideoSourceColorState state =
+      BuildVideoSourceColorState(*input.frame, *input.codec, input.stream);
+  EXPECT_FALSE(state.dolbyVisionLuminance.present);
+
+  ASSERT_NE(AddSideData(*input.frame, AV_FRAME_DATA_DOVI_METADATA, 1), nullptr);
+  state = BuildVideoSourceColorState(*input.frame, *input.codec, input.stream);
+  EXPECT_FALSE(state.dolbyVisionLuminance.present);
 }
 
 TEST(TestVideoColorStateFFmpeg, ConsecutiveDolbyVisionFramesOwnIndependentReshapeMappings)

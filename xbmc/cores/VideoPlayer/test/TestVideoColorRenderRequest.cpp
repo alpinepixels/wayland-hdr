@@ -29,6 +29,7 @@ TEST(TestVideoColorRenderRequest, OwnsDynamicPayloadsAndCrop)
 {
   VideoSourceColorState source;
   source.dynamicMetadata.hdr10Plus.payload = {1, 2, 3};
+  source.dolbyVisionLuminance = {true, 7, 3079, 0.75F};
   source.dolbyVisionReshape.status = DolbyVisionReshapeStatus::INVALID;
   source.dolbyVisionReshape.components[0].pivots = {0.0, 0.5, 1.0};
 
@@ -39,11 +40,21 @@ TEST(TestVideoColorRenderRequest, OwnsDynamicPayloadsAndCrop)
   request.processing.toneMapParameter = 1.75;
   request.processing.fallback = {VideoColorFallbackMode::LEGACY_DIRECT,
                                  VideoColorFallbackTrigger::RENDER_FAILURE};
+  request.desiredOutput.encoding = OutputEncoding::PQ_BT2020;
+  request.desiredOutput.mode = VideoOutputMode::HDR_PQ;
+  request.desiredOutput.minimumLuminanceNits = 0.001F;
+  request.desiredOutput.targetPeakLuminanceNits = 1000.0F;
+  request.desiredOutput.luminanceSource = HdrOutputLuminanceSource::PLATFORM_FALLBACK;
   request.visibleCrop = {4, 6, 8, 10};
 
   source.dynamicMetadata.hdr10Plus.payload.clear();
+  source.dolbyVisionLuminance = {};
   source.dolbyVisionReshape.components[0].pivots.clear();
   EXPECT_EQ(request.source.dynamicMetadata.hdr10Plus.payload, (std::vector<uint8_t>{1, 2, 3}));
+  EXPECT_EQ(request.source.dolbyVisionLuminance.sourceMinimumPq, 7);
+  EXPECT_EQ(request.source.dolbyVisionLuminance.sourceMaximumPq, 3079);
+  ASSERT_TRUE(request.source.dolbyVisionLuminance.maximumPqY);
+  EXPECT_FLOAT_EQ(*request.source.dolbyVisionLuminance.maximumPqY, 0.75F);
   EXPECT_EQ(request.visibleCrop.left, 4U);
   EXPECT_EQ(request.visibleCrop.top, 6U);
   EXPECT_EQ(request.visibleCrop.right, 8U);
@@ -52,10 +63,38 @@ TEST(TestVideoColorRenderRequest, OwnsDynamicPayloadsAndCrop)
   EXPECT_EQ(request.processing.toneMapMethod, VideoToneMapMethod::HABLE);
   EXPECT_DOUBLE_EQ(request.processing.toneMapParameter, 1.75);
   EXPECT_EQ(request.processing.fallback.mode, VideoColorFallbackMode::LEGACY_DIRECT);
+  EXPECT_EQ(request.desiredOutput.mode, VideoOutputMode::HDR_PQ);
+  ASSERT_TRUE(request.desiredOutput.minimumLuminanceNits);
+  EXPECT_FLOAT_EQ(*request.desiredOutput.minimumLuminanceNits, 0.001F);
+  ASSERT_TRUE(request.desiredOutput.targetPeakLuminanceNits);
+  EXPECT_FLOAT_EQ(*request.desiredOutput.targetPeakLuminanceNits, 1000.0F);
+  EXPECT_EQ(request.desiredOutput.luminanceSource, HdrOutputLuminanceSource::PLATFORM_FALLBACK);
 }
 
 TEST(TestVideoColorRenderRequest, ResultDoesNotDefaultToFabricatedSuccess)
 {
   const VideoColorRenderResult result;
   EXPECT_EQ(result.status, VideoColorRenderStatus::STALE_PRESENTATION);
+}
+
+TEST(TestVideoColorRenderRequest, DolbyVisionProfilesRetainOwnedLuminance)
+{
+  for (const auto classification : {VideoSourceClassification::DOLBY_VISION_PROFILE_5,
+                                    VideoSourceClassification::DOLBY_VISION_PROFILE_8_1})
+  {
+    VideoSourceColorState source;
+    source.classification = classification;
+    source.dolbyVisionLuminance = {true, 7, 3079, 0.75F};
+
+    VideoColorRenderRequest request;
+    request.source = source;
+    source.dolbyVisionLuminance = {};
+
+    EXPECT_EQ(request.source.classification, classification);
+    EXPECT_TRUE(request.source.dolbyVisionLuminance.present);
+    EXPECT_EQ(request.source.dolbyVisionLuminance.sourceMinimumPq, 7);
+    EXPECT_EQ(request.source.dolbyVisionLuminance.sourceMaximumPq, 3079);
+    ASSERT_TRUE(request.source.dolbyVisionLuminance.maximumPqY);
+    EXPECT_FLOAT_EQ(*request.source.dolbyVisionLuminance.maximumPqY, 0.75F);
+  }
 }

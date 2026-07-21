@@ -31,7 +31,9 @@ bool CWinSystemGbmEGLContext::InitWindowSystemEGL(EGLint renderableType, EGLint 
 
   if (!m_eglContext.InitializeDisplay(apiType))
   {
-    m_eglContext.Destroy();
+    const auto status = m_eglContext.Destroy();
+    if (!CEGLContextUtils::IsCompleteDestroyResult(status))
+      CLog::LogF(LOGERROR, "EGL cleanup failed with status {}", static_cast<int>(status));
     return false;
   }
 
@@ -39,13 +41,17 @@ bool CWinSystemGbmEGLContext::InitWindowSystemEGL(EGLint renderableType, EGLint 
 
   if (!ChooseEGLConfig(renderableType))
   {
-    m_eglContext.Destroy();
+    const auto status = m_eglContext.Destroy();
+    if (!CEGLContextUtils::IsCompleteDestroyResult(status))
+      CLog::LogF(LOGERROR, "EGL cleanup failed with status {}", static_cast<int>(status));
     return false;
   }
 
   if (!CreateContext())
   {
-    m_eglContext.Destroy();
+    const auto status = m_eglContext.Destroy();
+    if (!CEGLContextUtils::IsCompleteDestroyResult(status))
+      CLog::LogF(LOGERROR, "EGL cleanup failed with status {}", static_cast<int>(status));
     return false;
   }
 
@@ -188,7 +194,8 @@ bool CWinSystemGbmEGLContext::CreateNewWindow(const std::string& name,
 
 bool CWinSystemGbmEGLContext::DestroyWindow()
 {
-  m_eglContext.DestroySurface();
+  if (!m_eglContext.DestroySurface())
+    return false;
 
   CLog::Log(LOGDEBUG, "CWinSystemGbmEGLContext::{} - deinitialized GBM", __FUNCTION__);
   return true;
@@ -219,7 +226,8 @@ bool CWinSystemGbmEGLContext::SetVideoOutput(const VideoPicture* videoPicture)
 
   if (format != currentFormat)
   {
-    m_eglContext.DestroySurface();
+    if (!m_eglContext.DestroySurface())
+      return false;
 
     std::vector<uint64_t> fallbackModifiers = {DRM_FORMAT_MOD_LINEAR};
     std::vector<uint64_t>* modifiers = &fallbackModifiers;
@@ -295,7 +303,9 @@ bool CWinSystemGbmEGLContext::DestroyWindowSystem()
 {
   CDVDFactoryCodec::ClearHWAccels();
   VIDEOPLAYER::CRendererFactory::ClearRenderer();
-  m_eglContext.Destroy();
+  const auto status = m_eglContext.Destroy();
+  if (!CEGLContextUtils::IsCompleteDestroyResult(status))
+    return false;
 
   return CWinSystemGbm::DestroyWindowSystem();
 }

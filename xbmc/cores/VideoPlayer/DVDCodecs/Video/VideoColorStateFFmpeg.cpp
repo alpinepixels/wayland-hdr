@@ -96,6 +96,25 @@ VideoStoragePacking ResolveStoragePacking(AVPixelFormat format,
           msbAligned ? VideoSamplePacking::MSB_ALIGNED : VideoSamplePacking::LSB_ALIGNED};
 }
 
+DolbyVisionLuminanceState CopyDoviLuminanceState(const AVFrameSideData* sideData)
+{
+  DolbyVisionLuminanceState result;
+  if (!sideData || !IsDoviMetadataSideDataStructurallyValid(*sideData))
+    return result;
+
+  const auto* metadata = reinterpret_cast<const AVDOVIMetadata*>(sideData->data);
+  const AVDOVIColorMetadata* color = av_dovi_get_color(metadata);
+  if (!color)
+    return result;
+
+  result.present = true;
+  result.sourceMinimumPq = color->source_min_pq;
+  result.sourceMaximumPq = color->source_max_pq;
+  if (!result.IsStructurallyValid())
+    return {};
+  return result;
+}
+
 DolbyVisionReshapeState CopyDoviReshapeState(const AVFrameSideData* sideData)
 {
   DolbyVisionReshapeState result;
@@ -625,6 +644,7 @@ VideoSourceColorState BuildVideoSourceColorState(const AVFrame& frame,
   const bool hasDoviFacts = hasDoviConfig || doviMetadata || doviRpu;
   state.dynamicMetadata.dolbyVisionRpu =
       CopyDoviRpuMetadata(doviRpu, doviMetadata, streamInfo.dovi.rpu_present_flag != 0);
+  state.dolbyVisionLuminance = CopyDoviLuminanceState(doviMetadata);
   state.dolbyVisionReshape = CopyDoviReshapeState(doviMetadata);
 
   if (hasDoviFacts)

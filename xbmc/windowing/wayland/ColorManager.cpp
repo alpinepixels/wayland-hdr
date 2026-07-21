@@ -80,6 +80,109 @@ constexpr double MIN_LUM_FACTOR = 10'000.0;
 
 } // namespace
 
+KODI::WINDOWING::WAYLAND::WaylandColorCapabilityFeature KODI::WINDOWING::WAYLAND::
+    NormalizeCapabilityFeature(wayland::color_manager_v1_feature feature)
+{
+  using KODI::WINDOWING::WAYLAND::WaylandColorCapabilityFeature;
+  switch (feature)
+  {
+    case wayland::color_manager_v1_feature::parametric:
+      return WaylandColorCapabilityFeature::PARAMETRIC_IMAGE_DESCRIPTION;
+    case wayland::color_manager_v1_feature::set_mastering_display_primaries:
+      return WaylandColorCapabilityFeature::MASTERING_DISPLAY_METADATA;
+    case wayland::color_manager_v1_feature::set_luminances:
+      return WaylandColorCapabilityFeature::SET_LUMINANCES;
+    case wayland::color_manager_v1_feature::extended_target_volume:
+      return WaylandColorCapabilityFeature::EXTENDED_TARGET_VOLUME;
+    default:
+      return WaylandColorCapabilityFeature::OTHER;
+  }
+}
+
+KODI::WINDOWING::WAYLAND::WaylandColorCapabilityTransfer KODI::WINDOWING::WAYLAND::
+    NormalizeCapabilityTransfer(wayland::color_manager_v1_transfer_function transfer)
+{
+  using KODI::WINDOWING::WAYLAND::WaylandColorCapabilityTransfer;
+  switch (transfer)
+  {
+    case wayland::color_manager_v1_transfer_function::bt1886:
+    case wayland::color_manager_v1_transfer_function::srgb:
+      return WaylandColorCapabilityTransfer::SDR;
+    case wayland::color_manager_v1_transfer_function::st2084_pq:
+      return WaylandColorCapabilityTransfer::PQ;
+    case wayland::color_manager_v1_transfer_function::hlg:
+      return WaylandColorCapabilityTransfer::HLG;
+    default:
+      return WaylandColorCapabilityTransfer::OTHER;
+  }
+}
+
+KODI::WINDOWING::WAYLAND::WaylandColorCapabilityPrimaries KODI::WINDOWING::WAYLAND::
+    NormalizeCapabilityPrimaries(wayland::color_manager_v1_primaries primaries)
+{
+  using KODI::WINDOWING::WAYLAND::WaylandColorCapabilityPrimaries;
+  switch (primaries)
+  {
+    case wayland::color_manager_v1_primaries::srgb:
+      return WaylandColorCapabilityPrimaries::BT709;
+    case wayland::color_manager_v1_primaries::bt2020:
+      return WaylandColorCapabilityPrimaries::BT2020;
+    default:
+      return WaylandColorCapabilityPrimaries::OTHER;
+  }
+}
+
+KODI::WINDOWING::WAYLAND::WaylandColorManagerCallbackBundle KODI::WINDOWING::WAYLAND::
+    CreateColorManagerCallbackBundle(
+        std::weak_ptr<CWaylandColorCapabilityCallbackState> callbackState,
+        uint64_t bindingGeneration)
+{
+  WaylandColorManagerCallbackBundle callbacks;
+  callbacks.supportedIntent =
+      [callbackState, bindingGeneration](wayland::color_manager_v1_render_intent intent)
+  {
+    const auto state = callbackState.lock();
+    if (!state)
+      return WaylandColorCapabilityUpdateStatus::OWNER_EXPIRED;
+    return state->HandleIntent(bindingGeneration, static_cast<uint32_t>(intent));
+  };
+  callbacks.supportedFeature =
+      [callbackState, bindingGeneration](wayland::color_manager_v1_feature feature)
+  {
+    const auto state = callbackState.lock();
+    if (!state)
+      return WaylandColorCapabilityUpdateStatus::OWNER_EXPIRED;
+    return state->HandleFeature(bindingGeneration, NormalizeCapabilityFeature(feature),
+                                static_cast<uint32_t>(feature));
+  };
+  callbacks.supportedTransfer =
+      [callbackState, bindingGeneration](wayland::color_manager_v1_transfer_function transfer)
+  {
+    const auto state = callbackState.lock();
+    if (!state)
+      return WaylandColorCapabilityUpdateStatus::OWNER_EXPIRED;
+    return state->HandleTransfer(bindingGeneration, NormalizeCapabilityTransfer(transfer),
+                                 static_cast<uint32_t>(transfer));
+  };
+  callbacks.supportedPrimaries =
+      [callbackState, bindingGeneration](wayland::color_manager_v1_primaries primaries)
+  {
+    const auto state = callbackState.lock();
+    if (!state)
+      return WaylandColorCapabilityUpdateStatus::OWNER_EXPIRED;
+    return state->HandlePrimaries(bindingGeneration, NormalizeCapabilityPrimaries(primaries),
+                                  static_cast<uint32_t>(primaries));
+  };
+  callbacks.done = [callbackState, bindingGeneration]()
+  {
+    const auto state = callbackState.lock();
+    if (!state)
+      return WaylandColorCapabilityUpdateStatus::OWNER_EXPIRED;
+    return state->HandleDone(bindingGeneration);
+  };
+  return callbacks;
+}
+
 #define CASE(VAL) \
   case VAL: \
     return std::string_view(#VAL)
@@ -226,41 +329,61 @@ using namespace KODI::WINDOWING::WAYLAND;
 
 CColorManager::CColorManager(CConnection& connection) : m_connection(connection)
 {
-  CRegistry registry{connection};
-  registry.RequestSingleton(m_colorManager, 1, 1, false);
-  registry.Bind();
+  m_registry = std::make_unique<CRegistry>(connection);
+  m_registry->Request<wayland::color_manager_v1_t>(
+      1, 1, [this](uint32_t name, wayland::proxy_t&& proxy)
+      { OnColorManagerAdded(name, std::move(proxy)); },
+      [this](uint32_t name) { OnColorManagerRemoved(name); });
+  m_registry->Bind();
 
   if (!m_colorManager)
   {
     CLog::Log(LOGINFO, "Color management protocol not supported");
     return;
   }
+}
 
-  m_colorManager.on_supported_intent() = [&](wayland::color_manager_v1_render_intent intent)
+void CColorManager::OnColorManagerAdded(uint32_t name, wayland::proxy_t&& proxy)
+{
+  m_colorManager = wayland::color_manager_v1_t(proxy);
+
+  const auto binding = m_callbackState->BeginDiscovery(name);
+  const uint64_t bindingGeneration = binding.bindingGeneration;
+  if (bindingGeneration != 0)
   {
-    CLog::Log(LOGDEBUG, "Supported render intent: {}", intent);
-    m_compositorIntents.SetSupported(intent);
-  };
-  m_colorManager.on_supported_feature() = [&](wayland::color_manager_v1_feature feature)
+    m_colorManagerGlobalName = name;
+    m_colorManagerBindingGeneration = bindingGeneration;
+  }
+
+  auto callbacks = CreateColorManagerCallbackBundle(m_callbackState, bindingGeneration);
+  m_colorManager.on_supported_intent() = std::move(callbacks.supportedIntent);
+  m_colorManager.on_supported_feature() = std::move(callbacks.supportedFeature);
+  m_colorManager.on_supported_tf_named() = std::move(callbacks.supportedTransfer);
+  m_colorManager.on_supported_primaries_named() = std::move(callbacks.supportedPrimaries);
+  m_colorManager.on_done() = std::move(callbacks.done);
+}
+
+void CColorManager::OnColorManagerRemoved(uint32_t name)
+{
+  const auto status = m_callbackState->RemoveBinding(name, m_colorManagerBindingGeneration);
+  if (status == WaylandColorCapabilityUpdateStatus::UPDATED ||
+      status == WaylandColorCapabilityUpdateStatus::UNCHANGED)
   {
-    CLog::Log(LOGDEBUG, "Supported feature: {}", feature);
-    m_compositorFeatures.SetSupported(feature);
-  };
-  m_colorManager.on_supported_tf_named() = [&](wayland::color_manager_v1_transfer_function tf)
-  {
-    CLog::Log(LOGDEBUG, "Supported transfer function: {}", tf);
-    m_compositorTFs.SetSupported(tf);
-  };
-  m_colorManager.on_supported_primaries_named() = [&](wayland::color_manager_v1_primaries primaries)
-  {
-    CLog::Log(LOGDEBUG, "Supported primaries: {}", primaries);
-    m_compositorPrimaries.SetSupported(primaries);
-  };
+    m_colorManagerGlobalName = 0;
+    m_colorManagerBindingGeneration = 0;
+  }
 }
 
 CColorManager::~CColorManager()
 {
   UnsetSurface();
+  m_registry.reset();
+  m_colorManager = {};
+  if (m_colorManagerGlobalName != 0 && m_colorManagerBindingGeneration != 0)
+    (void)m_callbackState->RemoveBinding(m_colorManagerGlobalName, m_colorManagerBindingGeneration);
+  m_colorManagerGlobalName = 0;
+  m_colorManagerBindingGeneration = 0;
+  m_callbackState.reset();
 }
 
 void CColorManager::SetSurface(const wayland::surface_t& surface)
@@ -301,11 +424,12 @@ bool CColorManager::SetHDR(const VideoPicture* videoPicture)
     return false;
   }
 
-  if (!m_compositorFeatures.IsSupported(wayland::color_manager_v1_feature::parametric))
+  if (!m_callbackState->IsFeatureSupported(
+          static_cast<uint32_t>(wayland::color_manager_v1_feature::parametric)))
     return false;
 
   constexpr auto renderIntent = wayland::color_manager_v1_render_intent::perceptual;
-  if (!m_compositorIntents.IsSupported(renderIntent))
+  if (!m_callbackState->IsIntentSupported(static_cast<uint32_t>(renderIntent)))
   {
     CLog::Log(LOGINFO, "Compositor doesn't support perceptual rendering intent, HDR disabled");
     return false;
@@ -323,7 +447,7 @@ bool CColorManager::SetHDR(const VideoPicture* videoPicture)
   const auto transferFunction = ffmpegToWaylandTFMap.get(videoPicture->color_transfer);
   if (transferFunction)
   {
-    if (m_compositorTFs.IsSupported(*transferFunction))
+    if (m_callbackState->IsTransferSupported(static_cast<uint32_t>(*transferFunction)))
     {
       CLog::Log(LOGDEBUG, "Set transfer function {}", *transferFunction);
       descriptionCreator.set_tf_named(*transferFunction);
@@ -344,7 +468,7 @@ bool CColorManager::SetHDR(const VideoPicture* videoPicture)
   const auto primaries = ffmpegToWaylandPrimariesMap.get(videoPicture->color_primaries);
   if (primaries)
   {
-    if (m_compositorPrimaries.IsSupported(*primaries))
+    if (m_callbackState->IsPrimariesSupported(static_cast<uint32_t>(*primaries)))
     {
       CLog::Log(LOGDEBUG, "Set primaries {}", *primaries);
       descriptionCreator.set_primaries_named(*primaries);
@@ -369,16 +493,12 @@ bool CColorManager::SetHDR(const VideoPicture* videoPicture)
   bool ready = false;
   bool failed = false;
 
-  imageDescription.on_ready() = [&](uint32_t)
-  {
-    ready = true;
-  };
+  imageDescription.on_ready() = [&](uint32_t) { ready = true; };
   imageDescription.on_failed() =
       [&](wayland::image_description_v1_cause cause, const std::string& message)
   {
     failed = true;
-    CLog::Log(LOGERROR,
-              "Failed to create Wayland image description: cause={} message={}",
+    CLog::Log(LOGERROR, "Failed to create Wayland image description: cause={} message={}",
               static_cast<uint32_t>(cause), message);
   };
 
@@ -409,16 +529,25 @@ bool CColorManager::IsHDRDisplay() const
 CHDRCapabilities CColorManager::GetDisplayHDRCapabilities() const
 {
   CHDRCapabilities caps;
-  if (m_compositorFeatures.IsSupported(wayland::color_manager_v1_feature::parametric) &&
-      m_compositorPrimaries.IsSupported(wayland::color_manager_v1_primaries::bt2020))
+  if (m_callbackState->IsFeatureSupported(
+          static_cast<uint32_t>(wayland::color_manager_v1_feature::parametric)) &&
+      m_callbackState->IsPrimariesSupported(
+          static_cast<uint32_t>(wayland::color_manager_v1_primaries::bt2020)))
   {
-    if (m_compositorTFs.IsSupported(wayland::color_manager_v1_transfer_function::st2084_pq))
+    if (m_callbackState->IsTransferSupported(
+            static_cast<uint32_t>(wayland::color_manager_v1_transfer_function::st2084_pq)))
       caps.SetHDR10();
 
-    if (m_compositorTFs.IsSupported(wayland::color_manager_v1_transfer_function::hlg))
+    if (m_callbackState->IsTransferSupported(
+            static_cast<uint32_t>(wayland::color_manager_v1_transfer_function::hlg)))
       caps.SetHLG();
   }
   return caps;
+}
+
+WaylandColorCapabilityPublication CColorManager::GetColorCapabilityPublication() const
+{
+  return m_callbackState->GetPublication();
 }
 
 void CColorManager::SetDisplayMetadata(
@@ -426,8 +555,8 @@ void CColorManager::SetDisplayMetadata(
     const VideoPicture* videoPicture)
 {
   if (videoPicture->hasDisplayMetadata &&
-      m_compositorFeatures.IsSupported(
-          wayland::color_manager_v1_feature::set_mastering_display_primaries))
+      m_callbackState->IsFeatureSupported(static_cast<uint32_t>(
+          wayland::color_manager_v1_feature::set_mastering_display_primaries)))
   {
     if (videoPicture->displayMetadata.has_primaries)
     {
@@ -520,6 +649,11 @@ bool CColorManager::IsHDRDisplay() const
 CHDRCapabilities CColorManager::GetDisplayHDRCapabilities() const
 {
   return {};
+}
+
+WaylandColorCapabilityPublication CColorManager::GetColorCapabilityPublication() const
+{
+  return m_callbackState->GetPublication();
 }
 
 #endif

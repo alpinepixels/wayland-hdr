@@ -16,6 +16,7 @@
 #include "ServiceBroker.h"
 #include "application/Application.h"
 #include "cores/VideoPlayer/Interface/TimingConstants.h"
+#include "cores/VideoPlayer/VideoColorRenderExecution.h"
 #include "messaging/ApplicationMessenger.h"
 #include "settings/AdvancedSettings.h"
 #include "settings/Settings.h"
@@ -26,14 +27,20 @@
 #include "utils/log.h"
 #include "windowing/GraphicContext.h"
 #include "windowing/WinSystem.h"
-#include <typeinfo>
 
 #include <algorithm>
 #include <exception>
 #include <memory>
 #include <mutex>
+#include <typeinfo>
 
 using namespace std::chrono_literals;
+
+namespace
+{
+constexpr uint8_t OUTPUT_SHADOW_QUALIFICATION_EXHAUSTED = 1U << 0;
+constexpr uint8_t OUTPUT_SHADOW_MAILBOX_EXHAUSTED = 1U << 1;
+} // namespace
 
 void CRenderManager::CClockSync::Reset()
 {
@@ -54,21 +61,18 @@ std::string CRenderManager::PresentationFrame::ToString() const
 {
   if (!identity.IsValid())
   {
-    return StringUtils::Format(
-        "invalid frame timeline={} -> {}", identity.timelineGeneration, handle.ToString());
+    return StringUtils::Format("invalid frame timeline={} -> {}", identity.timelineGeneration,
+                               handle.ToString());
   }
 
-  return StringUtils::Format("frame {}:{} packet={} timeline={} -> {}",
-                             identity.epoch,
-                             identity.sequence,
-                             sourcePacketSequence,
-                             identity.timelineGeneration,
+  return StringUtils::Format("frame {}:{} packet={} timeline={} -> {}", identity.epoch,
+                             identity.sequence, sourcePacketSequence, identity.timelineGeneration,
                              handle.ToString());
 }
 
-CRenderManager::CRenderManager(CDVDClock &clock, IRenderMsg *player) :
-  m_dvdClock(clock),
-  m_playerPort(player)
+CRenderManager::CRenderManager(CDVDClock& clock, IRenderMsg* player)
+  : m_dvdClock(clock),
+    m_playerPort(player)
 {
 }
 
@@ -78,15 +82,13 @@ CRenderManager::~CRenderManager()
   delete m_pRenderer;
 }
 
-void CRenderManager::EnforceTerminalDestructorPolicy(bool hasRenderer,
-                                                      bool hasUnresolvedOwnership)
+void CRenderManager::EnforceTerminalDestructorPolicy(bool hasRenderer, bool hasUnresolvedOwnership)
 {
   if (!RequiresTerminalDestructorFailure(hasRenderer, hasUnresolvedOwnership))
     return;
 
-  CLog::Log(LOGFATAL,
-            "CRenderManager destroyed with unresolved physical ownership; "
-            "terminating before renderer dependencies can be destroyed");
+  CLog::Log(LOGFATAL, "CRenderManager destroyed with unresolved physical ownership; "
+                      "terminating before renderer dependencies can be destroyed");
   std::terminate();
 }
 
@@ -130,7 +132,21 @@ void CRenderManager::SetVideoSettings(const CVideoSettings& settings)
   }
 }
 
-bool CRenderManager::Configure(const VideoPicture& picture, float fps, unsigned int orientation, int buffers)
+void CRenderManager::PublishOutputAdapterPreparation(
+    const KODI::VIDEO::VideoOutputAdapterPreparation& preparation)
+{
+  {
+    std::unique_lock lock(m_presentlock);
+    m_outputAdapterPreparation = preparation;
+    InvalidateOutputShadowLocked();
+  }
+  DrainOutputShadowMailbox();
+}
+
+bool CRenderManager::Configure(const VideoPicture& picture,
+                               float fps,
+                               unsigned int orientation,
+                               int buffers)
 {
 
   // check if something has changed
@@ -190,7 +206,7 @@ bool CRenderManager::Configure(const VideoPicture& picture, float fps, unsigned 
     m_forceNext = true;
     while (m_presentstep != PRESENT_IDLE)
     {
-      if(endtime.IsTimePast())
+      if (endtime.IsTimePast())
       {
         CLog::Log(LOGWARNING, "CRenderManager::Configure - timeout waiting for state");
         m_forceNext = false;
@@ -213,7 +229,7 @@ bool CRenderManager::Configure(const VideoPicture& picture, float fps, unsigned 
     m_picture.SetParams(picture);
     m_fps = fps;
     m_orientation = orientation;
-    m_NumberBuffers  = buffers;
+    m_NumberBuffers = buffers;
     m_renderState = STATE_CONFIGURING;
     m_stateEvent.Reset();
     m_clockSync.Reset();
@@ -221,10 +237,13 @@ bool CRenderManager::Configure(const VideoPicture& picture, float fps, unsigned 
     m_pConfigPicture = std::make_unique<VideoPicture>();
     m_pConfigPicture->CopyRef(picture);
 
+    InvalidateOutputShadowLocked();
     SetSchedulerLifecycleLocked(KODI::VIDEO::PresentationLifecycleState::RECONFIGURING);
     m_presentstep = PRESENT_READY;
     m_presentevent.notifyAll();
   }
+
+  DrainOutputShadowMailbox();
 
   if (!m_stateEvent.Wait(1000ms))
   {
@@ -291,11 +310,8 @@ bool CRenderManager::Configure()
       return false;
     }
 
-    m_pRenderer->SetRenderMethodChangedCallback(
-        [this](int method)
-        {
-          SetActiveRenderMethod(method);
-        });
+    m_pRenderer->SetRenderMethodChangedCallback([this](int method)
+                                                { SetActiveRenderMethod(method); });
   }
 
   m_pRenderer->SetVideoSettings(m_playerPort->GetVideoSettings());
@@ -309,7 +325,7 @@ bool CRenderManager::Configure()
     if (m_NumberBuffers > 0)
       m_QueueSize = std::min(m_NumberBuffers, renderbuffers);
 
-    if(m_QueueSize < 2)
+    if (m_QueueSize < 2)
     {
       m_QueueSize = 2;
       CLog::Log(LOGWARNING, "CRenderManager::Configure - queue size too small ({}, {}, {})",
@@ -384,9 +400,7 @@ bool CRenderManager::IsConfigured() const
 
 void CRenderManager::ShowVideo(bool enable)
 {
-  CLog::LogF(LOGDEBUG,
-             "FRAMEOWNER ShowVideo enable={}",
-             enable);
+  CLog::LogF(LOGDEBUG, "FRAMEOWNER ShowVideo enable={}", enable);
 
   m_showVideo = enable;
 }
@@ -395,7 +409,7 @@ void CRenderManager::FrameWait(std::chrono::milliseconds duration)
 {
   XbmcThreads::EndTime<> timeout{duration};
   std::unique_lock lock(m_presentlock);
-  while(m_presentstep == PRESENT_IDLE && !timeout.IsTimePast())
+  while (m_presentstep == PRESENT_IDLE && !timeout.IsTimePast())
     m_presentevent.wait(lock, timeout.GetTimeLeft());
 }
 
@@ -435,14 +449,10 @@ void CRenderManager::FrameMove()
   }
   {
     std::unique_lock lock2(m_presentlock);
-      CLog::LogF(LOGDEBUG,
-                 "FRAMEOWNER state queued={} retiring={} free={} current={} past={} step={}",
-                 m_queued.size(),
-                 CountSlots(RenderSlotState::RETIRING),
-                 CountSlots(RenderSlotState::FREE),
-                 m_current.ToString(),
-                 m_past.ToString(),
-                 m_presentstep);
+    CLog::LogF(
+        LOGDEBUG, "FRAMEOWNER state queued={} retiring={} free={} current={} past={} step={}",
+        m_queued.size(), CountSlots(RenderSlotState::RETIRING), CountSlots(RenderSlotState::FREE),
+        m_current.ToString(), m_past.ToString(), m_presentstep);
     ++m_frameMoveCount;
 
     if (m_queued.empty())
@@ -454,20 +464,14 @@ void CRenderManager::FrameMove()
       m_presentTimer.Set(1000ms);
     }
 
-      CLog::LogF(LOGDEBUG,
-                 "FRAMEOWNER framemove queued={} retiring={} free={} presentstep={}",
-                 m_queued.size(),
-                 CountSlots(RenderSlotState::RETIRING),
-                 CountSlots(RenderSlotState::FREE),
-                 static_cast<int>(m_presentstep));
+    CLog::LogF(LOGDEBUG, "FRAMEOWNER framemove queued={} retiring={} free={} presentstep={}",
+               m_queued.size(), CountSlots(RenderSlotState::RETIRING),
+               CountSlots(RenderSlotState::FREE), static_cast<int>(m_presentstep));
 
     if (m_presentstep == PRESENT_READY)
     {
-      CLog::LogF(LOGDEBUG,
-                 "FRAMEOWNER READY_TO_PREPARE current={} queued={} retiring={} free={}",
-                 m_current.ToString(),
-                 m_queued.size(),
-                 CountSlots(RenderSlotState::RETIRING),
+      CLog::LogF(LOGDEBUG, "FRAMEOWNER READY_TO_PREPARE current={} queued={} retiring={} free={}",
+                 m_current.ToString(), m_queued.size(), CountSlots(RenderSlotState::RETIRING),
                  CountSlots(RenderSlotState::FREE));
 
       PrepareNextRender();
@@ -477,21 +481,16 @@ void CRenderManager::FrameMove()
     {
       const PresentationFrame flipFrame = GetCurrentPresentation();
 
-      CLog::LogF(
-          LOGDEBUG,
-          "VIDEOPRESENT flip-consumed frame={} past={} queued={} retiring={} free={}",
-          flipFrame.ToString(),
-          m_past.ToString(),
-          m_queued.size(),
-          CountSlots(RenderSlotState::RETIRING),
-          CountSlots(RenderSlotState::FREE));
+      CLog::LogF(LOGDEBUG,
+                 "VIDEOPRESENT flip-consumed frame={} past={} queued={} retiring={} free={}",
+                 flipFrame.ToString(), m_past.ToString(), m_queued.size(),
+                 CountSlots(RenderSlotState::RETIRING), CountSlots(RenderSlotState::FREE));
 
       m_presentstep = PRESENT_FRAME;
       m_presentevent.notifyAll();
     }
 
-    if (m_presentstep == PRESENT_IDLE &&
-        m_past.index >= 0)
+    if (m_presentstep == PRESENT_IDLE && m_past.index >= 0)
     {
       const PresentationFrame past = GetPastPresentation();
       if (past.handle.HasGeneration())
@@ -503,75 +502,77 @@ void CRenderManager::FrameMove()
     // retire presentations once their backend resources are no longer needed
     for (int index = 1; index < m_QueueSize; ++index)
     {
-      const RenderSlotRecord& slot = m_slots[index];
+      RenderSlotRecord& slot = m_slots[index];
       if (slot.state != RenderSlotState::RETIRING)
         continue;
 
       if (!slot.presentation.has_value())
       {
-        CLog::LogF(LOGERROR,
-                   "SLOTREGISTRY retiring slot missing presentation slot={}",
-                   index);
+        CLog::LogF(LOGERROR, "SLOTREGISTRY retiring slot missing presentation slot={}", index);
         continue;
       }
 
       const PresentationFrame retiringFrame = *slot.presentation;
       const RenderFrameHandle& handle = retiringFrame.handle;
 
-      if (!handle.QueueIndexValid(m_QueueSize) ||
-          !handle.HasGeneration() ||
+      if (!handle.QueueIndexValid(m_QueueSize) || !handle.HasGeneration() ||
           m_backendHandles[handle.index] != handle)
       {
-        CLog::LogF(LOGERROR,
-                   "stale retiring ownership {} currentGeneration={}",
-                   retiringFrame.ToString(),
-                   handle.QueueIndexValid(m_QueueSize)
-                       ? m_backendHandles[handle.index].generation
-                       : 0);
+        CLog::LogF(
+            LOGERROR, "stale retiring ownership {} currentGeneration={}", retiringFrame.ToString(),
+            handle.QueueIndexValid(m_QueueSize) ? m_backendHandles[handle.index].generation : 0);
         continue;
       }
 
-      const RendererReleaseStatus releaseStatus =
-          m_pRenderer->TryReleaseBuffer(handle);
+      const RendererReleaseStatus releaseStatus = m_pRenderer->TryReleaseBuffer(handle);
 
       switch (releaseStatus)
       {
         case RendererReleaseStatus::PENDING:
-          CLog::LogF(LOGDEBUG,
-                     "FRAMEOWNER terminal release pending slot={}",
-                     handle.ToString());
+          if (!slot.retirePendingLogged)
+          {
+            CLog::Log(LOGDEBUG,
+                      "COLOR-RETIRE handle={} identity={}:{}:{} requested=yes "
+                      "rendererRelease=accepted backendComplete=no retained=gpu-fence-pending "
+                      "final=no",
+                      handle.ToString(), retiringFrame.identity.epoch,
+                      retiringFrame.identity.sequence, retiringFrame.identity.timelineGeneration);
+            slot.retirePendingLogged = true;
+          }
           continue;
 
         case RendererReleaseStatus::RELEASED:
-          CLog::LogF(LOGDEBUG,
-                     "FRAMEOWNER terminal release completed slot={}",
-                     handle.ToString());
+          CLog::Log(LOGDEBUG,
+                    "COLOR-RETIRE handle={} identity={}:{}:{} requested=yes "
+                    "rendererRelease=accepted backendComplete=yes retained=none final=yes",
+                    handle.ToString(), retiringFrame.identity.epoch,
+                    retiringFrame.identity.sequence, retiringFrame.identity.timelineGeneration);
           ReleaseRetiringFrame(retiringFrame);
           break;
 
         case RendererReleaseStatus::STALE_HANDLE:
-          CLog::LogF(LOGERROR,
-                     "FRAMEOWNER terminal release refused stale handle slot={}",
+          CLog::LogF(LOGERROR, "FRAMEOWNER terminal release refused stale handle slot={}",
                      handle.ToString());
           continue;
 
         case RendererReleaseStatus::INVALID_HANDLE:
-          CLog::LogF(LOGERROR,
-                     "FRAMEOWNER terminal release refused invalid handle slot={}",
+          CLog::LogF(LOGERROR, "FRAMEOWNER terminal release refused invalid handle slot={}",
                      handle.ToString());
           continue;
 
         case RendererReleaseStatus::BACKEND_ERROR:
-          CLog::LogF(LOGERROR,
-                     "FRAMEOWNER terminal release backend error slot={}",
+          CLog::LogF(LOGERROR, "FRAMEOWNER terminal release backend error slot={}",
                      handle.ToString());
           continue;
       }
     }
 
-    m_playerPort->UpdateRenderBuffers(m_queued.size(), CountSlots(RenderSlotState::RETIRING), CountSlots(RenderSlotState::FREE));
+    m_playerPort->UpdateRenderBuffers(m_queued.size(), CountSlots(RenderSlotState::RETIRING),
+                                      CountSlots(RenderSlotState::FREE));
     m_bRenderGUI = true;
   }
+
+  DrainOutputShadowMailbox();
 
   m_playerPort->UpdateGuiRender(IsGuiLayer() || !m_pRenderer->HasVideoPlane() || firstFrame);
 
@@ -589,8 +590,7 @@ bool CRenderManager::PreInit()
 {
   if (!IsPlaybackStartAllowed())
   {
-    CLog::Log(LOGERROR,
-              "CRenderManager::PreInit refused while terminal shutdown is incomplete");
+    CLog::Log(LOGERROR, "CRenderManager::PreInit refused while terminal shutdown is incomplete");
     return false;
   }
 
@@ -623,8 +623,8 @@ bool CRenderManager::PreInit()
 
   UpdateLatencyTweak();
 
-  m_QueueSize   = 2;
-  m_QueueSkip   = 0;
+  m_QueueSize = 2;
+  m_QueueSkip = 0;
   m_presentstep = PRESENT_IDLE;
   m_bRenderGUI = true;
   {
@@ -725,10 +725,9 @@ bool CRenderManager::UnInit(ProducersQuiesced /*prerequisite*/)
   return true;
 }
 
-bool CRenderManager::ReconcileRendererShutdown(
-    size_t maxAttempts,
-    const std::function<RendererFlushResult()>& flush,
-    const std::function<bool()>& waitForRetry)
+bool CRenderManager::ReconcileRendererShutdown(size_t maxAttempts,
+                                               const std::function<RendererFlushResult()>& flush,
+                                               const std::function<bool()>& waitForRetry)
 {
   if (maxAttempts == 0)
     return false;
@@ -789,7 +788,14 @@ bool CRenderManager::Flush(bool wait, const RenderFlushRequest& request)
   }
 
   if (!m_pRenderer)
+  {
+    {
+      std::unique_lock lock(m_presentlock);
+      InvalidateOutputShadowLocked();
+    }
+    DrainOutputShadowMailbox();
     return true;
+  }
 
   if (CServiceBroker::GetAppMessenger()->IsProcessThread())
   {
@@ -809,30 +815,20 @@ bool CRenderManager::Flush(bool wait, const RenderFlushRequest& request)
       m_overlays.Flush();
       m_debugRenderer.Flush();
 
-      const RendererFlushResult flushResult =
-          m_pRenderer->FlushWithDisposition(request);
+      const RendererFlushResult flushResult = m_pRenderer->FlushWithDisposition(request);
 
-      CLog::LogF(LOGDEBUG,
-                 "FLUSHRESULT buffersPreserved={} gpuIdle={} slots={}",
-                 flushResult.buffersPreserved,
-                 flushResult.gpuIdle,
-                 flushResult.slots.size());
+      CLog::LogF(LOGDEBUG, "FLUSHRESULT buffersPreserved={} gpuIdle={} slots={}",
+                 flushResult.buffersPreserved, flushResult.gpuIdle, flushResult.slots.size());
 
       for (const auto& slot : flushResult.slots)
       {
         CLog::LogF(LOGDEBUG,
                    "FLUSHSLOT index={} generation={} buffer={} texture={} mapping={} gpu={}",
-                   slot.index,
-                   slot.generation,
-                   slot.bufferPreserved,
-                   slot.texturePreserved,
-                   slot.mappingPreserved,
-                   slot.gpuComplete);
+                   slot.index, slot.generation, slot.bufferPreserved, slot.texturePreserved,
+                   slot.mappingPreserved, slot.gpuComplete);
       }
 
-      CLog::LogF(LOGDEBUG,
-                 "FLUSHREQUEST reason={} reuse={}",
-                 static_cast<int>(request.reason),
+      CLog::LogF(LOGDEBUG, "FLUSHREQUEST reason={} reuse={}", static_cast<int>(request.reason),
                  request.AllowsBufferReuse());
 
       ApplyRendererFlushResult(request, flushResult);
@@ -843,8 +839,8 @@ bool CRenderManager::Flush(bool wait, const RenderFlushRequest& request)
   else
   {
     m_flushEvent.Reset();
-    CServiceBroker::GetAppMessenger()->PostMsg(
-        TMSG_RENDERER_FLUSH, static_cast<int>(request.reason));
+    CServiceBroker::GetAppMessenger()->PostMsg(TMSG_RENDERER_FLUSH,
+                                               static_cast<int>(request.reason));
     if (wait)
     {
       if (!m_flushEvent.Wait(1000ms))
@@ -852,10 +848,9 @@ bool CRenderManager::Flush(bool wait, const RenderFlushRequest& request)
         CLog::Log(LOGERROR, "{} - timed out waiting for renderer to flush", __FUNCTION__);
         return false;
       }
-      else
-        return true;
     }
   }
+  DrainOutputShadowMailbox();
   return true;
 }
 
@@ -863,13 +858,11 @@ void CRenderManager::CreateRenderer()
 {
   if (!m_pRenderer)
   {
-    CVideoBuffer *buffer = nullptr;
+    CVideoBuffer* buffer = nullptr;
     if (m_pConfigPicture)
       buffer = m_pConfigPicture->videoBuffer;
 
-    CLog::Log(LOGINFO,
-              "VIDEORENDER: CreateRenderer buffer={} type={}",
-              static_cast<void*>(buffer),
+    CLog::Log(LOGINFO, "VIDEORENDER: CreateRenderer buffer={} type={}", static_cast<void*>(buffer),
               buffer ? typeid(*buffer).name() : "null");
 
     auto renderers = VIDEOPLAYER::CRendererFactory::GetRenderers();
@@ -878,7 +871,7 @@ void CRenderManager::CreateRenderer()
     for (auto& id : renderers)
       CLog::Log(LOGINFO, "VIDEORENDER:   {}", id);
 
-    for (auto &id : renderers)
+    for (auto& id : renderers)
     {
       if (id == "default")
         continue;
@@ -909,8 +902,7 @@ bool CRenderManager::DeleteRenderer()
 {
   if (HasUnresolvedPhysicalOwnership())
   {
-    CLog::LogF(LOGERROR,
-               "renderer deletion refused with {} retiring generations",
+    CLog::LogF(LOGERROR, "renderer deletion refused with {} retiring generations",
                CountSlots(RenderSlotState::RETIRING));
     return false;
   }
@@ -954,7 +946,10 @@ void CRenderManager::ReleaseRenderCapture(unsigned int captureId)
     it->second->SetState(CAPTURESTATE_NEEDSDELETE);
 }
 
-void CRenderManager::StartRenderCapture(unsigned int captureId, unsigned int width, unsigned int height, int flags)
+void CRenderManager::StartRenderCapture(unsigned int captureId,
+                                        unsigned int width,
+                                        unsigned int height,
+                                        int flags)
 {
   std::unique_lock lock(m_captCritSect);
 
@@ -966,7 +961,7 @@ void CRenderManager::StartRenderCapture(unsigned int captureId, unsigned int wid
     return;
   }
 
-  CRenderCapture *capture = it->second;
+  CRenderCapture* capture = it->second;
 
   capture->SetState(CAPTURESTATE_NEEDSRENDER);
   capture->SetUserState(CAPTURESTATE_WORKING);
@@ -990,7 +985,10 @@ void CRenderManager::StartRenderCapture(unsigned int captureId, unsigned int wid
     m_hasCaptures = true;
 }
 
-bool CRenderManager::RenderCaptureGetPixels(unsigned int captureId, unsigned int millis, uint8_t *buffer, unsigned int size)
+bool CRenderManager::RenderCaptureGetPixels(unsigned int captureId,
+                                            unsigned int millis,
+                                            uint8_t* buffer,
+                                            unsigned int size)
 {
   std::unique_lock lock(m_captCritSect);
 
@@ -1076,24 +1074,189 @@ void CRenderManager::ManageCaptures()
     m_hasCaptures = false;
 }
 
-CRenderManager::PresentationFrame
-CRenderManager::GetCurrentPresentation() const
+CRenderManager::PresentationFrame CRenderManager::GetCurrentPresentation() const
 {
-  const auto current =
-      GetSlotPresentation(m_current, RenderSlotState::PRESENT_CURRENT);
+  const auto current = GetSlotPresentation(m_current, RenderSlotState::PRESENT_CURRENT);
   return current.value_or(PresentationFrame::ReservedPresentation());
 }
 
-CRenderManager::PresentationFrame
-CRenderManager::GetPastPresentation() const
+CRenderManager::PresentationFrame CRenderManager::GetPastPresentation() const
 {
-  const auto past =
-      GetSlotPresentation(m_past, RenderSlotState::PRESENT_PAST);
+  const auto past = GetSlotPresentation(m_past, RenderSlotState::PRESENT_PAST);
   return past.value_or(PresentationFrame{});
 }
 
-CRenderManager::PresentationSnapshot
-CRenderManager::GetPresentationSnapshot() const
+std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommand> CRenderManager::
+    BuildCurrentOutputAuthorizationCommandLocked(const PresentationFrame& frame,
+                                                 uint64_t timelineGeneration) const
+{
+  using namespace KODI::VIDEO;
+  if (!frame.identity.IsValid() || frame.identity.timelineGeneration == 0 ||
+      frame.identity.timelineGeneration != timelineGeneration ||
+      !frame.handle.QueueIndexValid(m_QueueSize) || !frame.handle.HasGeneration() ||
+      m_current != frame.handle || m_backendHandles[frame.handle.index] != frame.handle)
+    return std::nullopt;
+
+  const RenderSlotRecord& slot = m_slots[frame.handle.index];
+  if (slot.state != RenderSlotState::PRESENT_CURRENT || !slot.presentation ||
+      slot.presentation->handle != frame.handle ||
+      slot.presentation->identity.epoch != frame.identity.epoch ||
+      slot.presentation->identity.sequence != frame.identity.sequence ||
+      slot.presentation->identity.timelineGeneration != frame.identity.timelineGeneration)
+    return std::nullopt;
+
+  const auto& policy = slot.presentation->colorPolicy;
+  const auto publishedSnapshots = m_colorPolicySnapshotOwner.GetPublished();
+  if ((policy.disposition != PolicyDisposition::SUPPORTED &&
+       policy.disposition != PolicyDisposition::SAFE_FALLBACK) ||
+      policy.rendererGeneration == 0 || policy.displayGeneration == 0 ||
+      policy.settingsGeneration == 0 || !publishedSnapshots ||
+      policy.rendererGeneration != publishedSnapshots->renderer.generation ||
+      policy.displayGeneration != publishedSnapshots->display.generation ||
+      policy.settingsGeneration != publishedSnapshots->settings.generation ||
+      !IsVideoColorOutputStateValid(policy.desiredOutput))
+    return std::nullopt;
+
+  CurrentOutputAuthorizationCommand command;
+  command.authorization = {OutputAuthorizationOwner::PRESENTATION,
+                           slot.presentation->identity,
+                           slot.presentation->handle,
+                           policy.rendererGeneration,
+                           policy.displayGeneration,
+                           policy.settingsGeneration};
+  command.policy = {policy.desiredOutput, policy.rendererGeneration, policy.displayGeneration,
+                    policy.settingsGeneration};
+  command.preparation = m_outputAdapterPreparation;
+  return command;
+}
+
+void CRenderManager::InvalidateOutputShadowLocked()
+{
+  std::unique_lock shadowLock(m_outputShadowMutex);
+  if (m_outputAuthorizationMailbox.Invalidate() ==
+      KODI::VIDEO::CurrentOutputMailboxResult::GENERATION_EXHAUSTED)
+    m_outputShadowDeferredDiagnostics |= OUTPUT_SHADOW_QUALIFICATION_EXHAUSTED;
+}
+
+KODI::VIDEO::CurrentOutputMailboxResult CRenderManager::PublishOutputShadowCommandLocked(
+    const KODI::VIDEO::CurrentOutputAuthorizationCommand& command)
+{
+  std::unique_lock shadowLock(m_outputShadowMutex);
+  const auto result = m_outputAuthorizationMailbox.Publish(command);
+  if (result == KODI::VIDEO::CurrentOutputMailboxResult::GENERATION_EXHAUSTED)
+    m_outputShadowDeferredDiagnostics |= OUTPUT_SHADOW_MAILBOX_EXHAUSTED;
+  return result;
+}
+
+void CRenderManager::DrainOutputShadowMailbox(const std::function<void()>& afterPreparation,
+                                              const std::function<void()>& beforeDiagnostic)
+{
+  while (true)
+  {
+    std::optional<KODI::VIDEO::CurrentOutputMailboxEvent> event;
+    uint64_t qualificationGeneration{0};
+    uint8_t deferredDiagnostics{0};
+    {
+      std::unique_lock shadowLock(m_outputShadowMutex);
+      event = m_outputAuthorizationMailbox.Peek();
+      qualificationGeneration = m_outputAuthorizationMailbox.QualificationGeneration();
+      deferredDiagnostics = m_outputShadowDeferredDiagnostics;
+      m_outputShadowDeferredDiagnostics = 0;
+    }
+
+    if (deferredDiagnostics != 0)
+    {
+      if (beforeDiagnostic)
+        beforeDiagnostic();
+      if ((deferredDiagnostics & OUTPUT_SHADOW_QUALIFICATION_EXHAUSTED) != 0)
+        CLog::LogF(LOGWARNING, "OUTPUT-SHADOW qualification generation exhausted");
+      if ((deferredDiagnostics & OUTPUT_SHADOW_MAILBOX_EXHAUSTED) != 0)
+        CLog::LogF(LOGWARNING, "OUTPUT-SHADOW mailbox generation exhausted");
+    }
+    if (!event)
+      return;
+
+    const auto prepared = KODI::VIDEO::PrepareVideoOutputShadowEvent(*event);
+    if (afterPreparation)
+      afterPreparation();
+
+    KODI::VIDEO::VideoOutputShadowObservation observation;
+    bool committed{false};
+    {
+      std::unique_lock shadowLock(m_outputShadowMutex);
+      if (qualificationGeneration != m_outputAuthorizationMailbox.QualificationGeneration() ||
+          !m_outputAuthorizationMailbox.Matches(*event))
+      {
+        observation.classification = KODI::VIDEO::VideoOutputShadowClassification::REJECTED;
+        observation.reason = KODI::VIDEO::VideoOutputShadowReason::STALE_MAILBOX_GENERATION;
+        observation.shouldLog = true;
+      }
+      else
+      {
+        observation = m_outputShadowObserver.CommitPrepared(prepared, qualificationGeneration);
+        if (observation.reason != KODI::VIDEO::VideoOutputShadowReason::GENERATION_EXHAUSTED)
+          committed = m_outputAuthorizationMailbox.Consume(*event);
+      }
+    }
+
+    if (beforeDiagnostic)
+      beforeDiagnostic();
+    if (observation.reason == KODI::VIDEO::VideoOutputShadowReason::GENERATION_EXHAUSTED)
+    {
+      CLog::LogF(LOGWARNING, "OUTPUT-SHADOW observation generation exhausted");
+      return;
+    }
+    if (!committed &&
+        observation.reason != KODI::VIDEO::VideoOutputShadowReason::STALE_MAILBOX_GENERATION)
+    {
+      CLog::LogF(LOGERROR, "OUTPUT-SHADOW serialized mailbox consume failed");
+      return;
+    }
+    if (!observation.shouldLog)
+      continue;
+
+    if (event->command)
+    {
+      const auto& command = *event->command;
+      const auto& generations = command.policy;
+      const auto adapterGenerations =
+          command.preparation
+              ? KODI::VIDEO::VideoOutputContractGenerations{generations.rendererGeneration,
+                                                            generations.displayGeneration,
+                                                            generations.settingsGeneration,
+                                                            command.preparation->surface.generation,
+                                                            command.preparation->metadata
+                                                                .generation,
+                                                            command.preparation->target.generation,
+                                                            command.preparation->target
+                                                                .executionContextGeneration,
+                                                            command.preparation->gui.generation}
+              : KODI::VIDEO::VideoOutputContractGenerations{};
+      CLog::LogF(
+          LOGDEBUG,
+          "OUTPUT-SHADOW identity={}:{}:{} handle={} policy={}/{}/{} adapters={}/{}/{}/{}/{} "
+          "output={} classification={} reason={} build={}",
+          command.authorization.identity.epoch, command.authorization.identity.sequence,
+          command.authorization.identity.timelineGeneration,
+          command.authorization.handle.ToString(), generations.rendererGeneration,
+          generations.displayGeneration, generations.settingsGeneration,
+          adapterGenerations.surfaceAdapterGeneration, adapterGenerations.metadataAdapterGeneration,
+          adapterGenerations.renderTargetAdapterGeneration,
+          adapterGenerations.executionContextGeneration, adapterGenerations.guiAdapterGeneration,
+          static_cast<int>(generations.desiredOutput.encoding),
+          static_cast<int>(observation.classification), static_cast<int>(observation.reason),
+          static_cast<int>(observation.buildStatus));
+    }
+    else
+    {
+      CLog::LogF(LOGDEBUG, "OUTPUT-SHADOW invalidation={} classification={} reason={}",
+                 event->qualificationGeneration, static_cast<int>(observation.classification),
+                 static_cast<int>(observation.reason));
+    }
+  }
+}
+
+CRenderManager::PresentationSnapshot CRenderManager::GetPresentationSnapshot() const
 {
   std::unique_lock lock(m_presentlock);
   return {GetCurrentPresentation(), m_past, m_presentstep};
@@ -1111,8 +1274,7 @@ void CRenderManager::RenderCapture(CRenderCapture* capture)
 {
   const PresentationSnapshot snapshot = GetPresentationSnapshot();
 
-  if (!m_pRenderer ||
-      !snapshot.current.handle.QueueIndexValid(m_QueueSize) ||
+  if (!m_pRenderer || !snapshot.current.handle.QueueIndexValid(m_QueueSize) ||
       !m_pRenderer->RenderCapture(snapshot.current.handle, capture))
   {
     capture->SetState(CAPTURESTATE_FAILED);
@@ -1156,7 +1318,8 @@ RESOLUTION CRenderManager::GetResolution()
   if (m_renderState == STATE_UNCONFIGURED)
     return res;
 
-  if (CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(CSettings::SETTING_VIDEOPLAYER_ADJUSTREFRESHRATE) != ADJUST_REFRESHRATE_OFF)
+  if (CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(
+          CSettings::SETTING_VIDEOPLAYER_ADJUSTREFRESHRATE) != ADJUST_REFRESHRATE_OFF)
     res = CResolutionUtils::ChooseBestResolution(m_fps, m_picture.iWidth, m_picture.iHeight,
                                                  !m_picture.stereoMode.empty());
 
@@ -1167,11 +1330,8 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
 {
   const PresentationSnapshot snapshot = GetPresentationSnapshot();
 
-  CLog::LogF(LOGDEBUG,
-             "FRAMEOWNER RENDER_ENTER step={} gui={} current={} past={}",
-             static_cast<int>(snapshot.step),
-             gui,
-             snapshot.current.handle.ToString(),
+  CLog::LogF(LOGDEBUG, "FRAMEOWNER RENDER_ENTER step={} gui={} current={} past={}",
+             static_cast<int>(snapshot.step), gui, snapshot.current.handle.ToString(),
              snapshot.past.ToString());
 
   CSingleExit exitLock(CServiceBroker::GetWinSystem()->GetGfxContext());
@@ -1185,14 +1345,10 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
   if (!gui && m_pRenderer->IsGuiLayer())
     return;
 
-  if ((!gui || m_pRenderer->IsGuiLayer()) &&
-      snapshot.current.handle.QueueIndexValid(m_QueueSize))
+  if ((!gui || m_pRenderer->IsGuiLayer()) && snapshot.current.handle.QueueIndexValid(m_QueueSize))
   {
-    CLog::LogF(LOGDEBUG,
-               "VIDEOPRESENT renderer-draw frame={} step={} gui={} method={}",
-               snapshot.current.ToString(),
-               static_cast<int>(snapshot.step),
-               gui,
+    CLog::LogF(LOGDEBUG, "VIDEOPRESENT renderer-draw frame={} step={} gui={} method={}",
+               snapshot.current.ToString(), static_cast<int>(snapshot.step), gui,
                static_cast<int>(snapshot.current.presentMethod));
 
     if (snapshot.current.presentMethod == PRESENT_METHOD_BOB)
@@ -1220,8 +1376,7 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
       {
         if (snapshot.current.handle.QueueIndexValid(m_QueueSize))
         {
-          DEBUG_INFO_VIDEO video =
-              m_pRenderer->GetDebugInfo(snapshot.current.handle);
+          DEBUG_INFO_VIDEO video = m_pRenderer->GetDebugInfo(snapshot.current.handle);
           DEBUG_INFO_RENDER render = CServiceBroker::GetWinSystem()->GetDebugInfo();
 
           m_debugRenderer.SetInfo(video, render);
@@ -1271,8 +1426,7 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
         {
           m_presentstep = PRESENT_IDLE;
 
-          if (m_past.QueueIndexValid(m_QueueSize) &&
-              m_past.HasGeneration())
+          if (m_past.QueueIndexValid(m_QueueSize) && m_past.HasGeneration())
           {
             const PresentationFrame past = GetPastPresentation();
             if (past.handle.HasGeneration())
@@ -1292,20 +1446,16 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
     }
     else
     {
-      CLog::LogF(LOGDEBUG,
-                 "FRAMEOWNER render snapshot superseded rendered={} current={}",
-                 snapshot.current.handle.ToString(),
-                 m_current.ToString());
+      CLog::LogF(LOGDEBUG, "FRAMEOWNER render snapshot superseded rendered={} current={}",
+                 snapshot.current.handle.ToString(), m_current.ToString());
     }
 
     m_presentevent.notifyAll();
   }
 
   const PresentationSnapshot exitSnapshot = GetPresentationSnapshot();
-  CLog::LogF(LOGDEBUG,
-             "FRAMEOWNER RENDER_EXIT step={} current={} past={}",
-             static_cast<int>(exitSnapshot.step),
-             exitSnapshot.current.handle.ToString(),
+  CLog::LogF(LOGDEBUG, "FRAMEOWNER RENDER_EXIT step={} current={} past={}",
+             static_cast<int>(exitSnapshot.step), exitSnapshot.current.handle.ToString(),
              exitSnapshot.past.ToString());
 }
 
@@ -1332,9 +1482,9 @@ bool CRenderManager::IsGuiLayer()
 
 /* simple present method */
 void CRenderManager::PresentSingle(const PresentationSnapshot& snapshot,
-                                       bool clear,
-                                       DWORD flags,
-                                       DWORD alpha)
+                                   bool clear,
+                                   DWORD flags,
+                                   DWORD alpha)
 {
   if (snapshot.current.presentField == FS_BOT)
     m_pRenderer->RenderUpdate(snapshot.current.handle, snapshot.past, clear,
@@ -1349,9 +1499,9 @@ void CRenderManager::PresentSingle(const PresentationSnapshot& snapshot,
 /* new simpler method of handling interlaced material, *
  * we just render the two fields right after each other */
 void CRenderManager::PresentFields(const PresentationSnapshot& snapshot,
-                                       bool clear,
-                                       DWORD flags,
-                                       DWORD alpha)
+                                   bool clear,
+                                   DWORD flags,
+                                   DWORD alpha)
 {
   if (snapshot.step == PRESENT_FRAME)
   {
@@ -1374,9 +1524,9 @@ void CRenderManager::PresentFields(const PresentationSnapshot& snapshot,
 }
 
 void CRenderManager::PresentBlend(const PresentationSnapshot& snapshot,
-                                      bool clear,
-                                      DWORD flags,
-                                      DWORD alpha)
+                                  bool clear,
+                                  DWORD flags,
+                                  DWORD alpha)
 {
   if (snapshot.current.presentField == FS_BOT)
   {
@@ -1411,9 +1561,12 @@ void CRenderManager::UpdateResolution()
 {
   if (m_bTriggerUpdateResolution)
   {
-    if (CServiceBroker::GetWinSystem()->GetGfxContext().IsFullScreenVideo() && CServiceBroker::GetWinSystem()->GetGfxContext().IsFullScreenRoot())
+    if (CServiceBroker::GetWinSystem()->GetGfxContext().IsFullScreenVideo() &&
+        CServiceBroker::GetWinSystem()->GetGfxContext().IsFullScreenRoot())
     {
-      if (CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(CSettings::SETTING_VIDEOPLAYER_ADJUSTREFRESHRATE) != ADJUST_REFRESHRATE_OFF && m_fps > 0.0f)
+      if (CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(
+              CSettings::SETTING_VIDEOPLAYER_ADJUSTREFRESHRATE) != ADJUST_REFRESHRATE_OFF &&
+          m_fps > 0.0f)
       {
         RESOLUTION res = CResolutionUtils::ChooseBestResolution(
             m_fps, m_picture.iWidth, m_picture.iHeight, !m_picture.stereoMode.empty());
@@ -1428,7 +1581,10 @@ void CRenderManager::UpdateResolution()
   }
 }
 
-void CRenderManager::TriggerUpdateResolution(float fps, int width, int height, std::string &stereomode)
+void CRenderManager::TriggerUpdateResolution(float fps,
+                                             int width,
+                                             int height,
+                                             std::string& stereomode)
 {
   if (width)
   {
@@ -1471,8 +1627,8 @@ void CRenderManager::SetSubtitleVerticalPosition(int value, bool save)
   m_overlays.SetSubtitleVerticalPosition(value, save);
 }
 
-std::optional<CRenderManager::PresentationReservation>
-CRenderManager::ReservePresentationLocked(const VideoPictureIdentity& identity)
+std::optional<CRenderManager::PresentationReservation> CRenderManager::ReservePresentationLocked(
+    const VideoPictureIdentity& identity)
 {
   if (!m_acceptingPresentations ||
       m_schedulerLifecycle != KODI::VIDEO::PresentationLifecycleState::RUNNING ||
@@ -1491,9 +1647,7 @@ CRenderManager::ReservePresentationLocked(const VideoPictureIdentity& identity)
   const PresentationFrame reservedFrame = PresentationFrame::Create(
       identity, 0, handle, {}, DVD_NOPTS_VALUE, FS_NONE, PRESENT_METHOD_SINGLE);
 
-  if (TransitionSlot(reservedFrame,
-                     RenderSlotState::FREE,
-                     RenderSlotState::SUBMITTING,
+  if (TransitionSlot(reservedFrame, RenderSlotState::FREE, RenderSlotState::SUBMITTING,
                      RenderSlotTransitionReason::SUBMISSION_RESERVATION) !=
       RenderSlotTransitionResult::SUCCESS)
   {
@@ -1503,8 +1657,8 @@ CRenderManager::ReservePresentationLocked(const VideoPictureIdentity& identity)
   return PresentationReservation{handle, identity};
 }
 
-std::optional<CRenderManager::PresentationReservation>
-CRenderManager::ReservePresentation(const VideoPictureIdentity& identity)
+std::optional<CRenderManager::PresentationReservation> CRenderManager::ReservePresentation(
+    const VideoPictureIdentity& identity)
 {
   std::unique_lock lock(m_presentlock);
   return ReservePresentationLocked(identity);
@@ -1518,8 +1672,11 @@ KODI::VIDEO::VideoColorPolicySnapshots CRenderManager::BuildColorPolicySnapshotC
   if (winSystem)
   {
     const CHDRCapabilities capabilities = winSystem->GetDisplayHDRCapabilities();
-    candidate.display = KODI::VIDEO::MakeConservativeDisplayColorCapabilities(
-        capabilities, winSystem->GetOSHDRStatus() == HDR_STATUS::HDR_ON);
+    const bool hdrPolicyEnabled = KODI::VIDEO::IsHdrPolicyOutputEnabled(
+        capabilities, winSystem->GetOSHDRStatus() == HDR_STATUS::HDR_ON,
+        winSystem->IsHDRDisplaySettingEnabled());
+    candidate.display =
+        KODI::VIDEO::MakeConservativeDisplayColorCapabilities(capabilities, hdrPolicyEnabled);
   }
 
   const int renderMethod = CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(
@@ -1539,8 +1696,8 @@ KODI::VIDEO::VideoColorPolicySnapshots CRenderManager::BuildColorPolicySnapshotC
       break;
   }
 
-  const CVideoSettings videoSettings = m_playerPort ? m_playerPort->GetVideoSettings()
-                                                    : CVideoSettings{};
+  const CVideoSettings videoSettings =
+      m_playerPort ? m_playerPort->GetVideoSettings() : CVideoSettings{};
   switch (videoSettings.m_ToneMapMethod)
   {
     case VS_TONEMAPMETHOD_REINHARD:
@@ -1561,8 +1718,7 @@ KODI::VIDEO::VideoColorPolicySnapshots CRenderManager::BuildColorPolicySnapshotC
   return candidate;
 }
 
-KODI::VIDEO::VideoColorPolicyResult CRenderManager::ResolveColorPolicy(
-    const VideoPicture& picture)
+KODI::VIDEO::VideoColorPolicyResult CRenderManager::ResolveColorPolicy(const VideoPicture& picture)
 {
   const KODI::VIDEO::VideoColorPolicySnapshots candidate = BuildColorPolicySnapshotCandidate();
   std::unique_lock lock(m_presentlock);
@@ -1585,8 +1741,8 @@ KODI::VIDEO::VideoColorPolicyResult CRenderManager::ResolveColorPolicy(
                             ? KODI::VIDEO::SourceScanMode::INTERLACED
                             : KODI::VIDEO::SourceScanMode::PROGRESSIVE;
   return KODI::VIDEO::ResolveVideoColorPolicy({picture.sourceColorState, scanMode},
-                                               snapshots.renderer, snapshots.display,
-                                               snapshots.settings);
+                                              snapshots.renderer, snapshots.display,
+                                              snapshots.settings);
 }
 
 bool CRenderManager::CancelPresentation(const PresentationReservation& reservation)
@@ -1609,12 +1765,9 @@ bool CRenderManager::CancelPresentation(const PresentationReservation& reservati
 bool CRenderManager::CancelSubmission(const PresentationFrame& frame)
 {
   InvalidateBackendHandle(frame.handle);
-  const bool cancelled =
-      TransitionSlot(frame,
-                     RenderSlotState::SUBMITTING,
-                     RenderSlotState::FREE,
-                     RenderSlotTransitionReason::SUBMISSION_CANCELLATION) ==
-      RenderSlotTransitionResult::SUCCESS;
+  const bool cancelled = TransitionSlot(frame, RenderSlotState::SUBMITTING, RenderSlotState::FREE,
+                                        RenderSlotTransitionReason::SUBMISSION_CANCELLATION) ==
+                         RenderSlotTransitionResult::SUCCESS;
   if (cancelled)
     m_presentevent.notifyAll();
   return cancelled;
@@ -1658,8 +1811,7 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
     CLog::LogF(LOGERROR,
                "FRAMEOWNER refusing picture with invalid identity epoch={} "
                "sequence={} timeline={}",
-               picture.identity.epoch,
-               picture.identity.sequence,
+               picture.identity.epoch, picture.identity.sequence,
                picture.identity.timelineGeneration);
     return {PictureSubmissionResult::INVALID_IDENTITY, GetResourceSnapshotLocked()};
   }
@@ -1667,15 +1819,12 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
   // WaitForBuffer returns an invalid reservation only when an already queued
   // or current paused presentation satisfies this request. A valid reservation
   // is itself SUBMITTING and must not be mistaken for completed admission.
-  if (!reservation.IsValid() &&
-      IsPausedPresentationSatisfied(picture.identity, request))
+  if (!reservation.IsValid() && IsPausedPresentationSatisfied(picture.identity, request))
   {
-    CLog::LogF(
-        LOGDEBUG,
-        "SLOTREGISTRY paused presentation already satisfied "
-        "epoch={} timeline={}",
-        picture.identity.epoch,
-        picture.identity.timelineGeneration);
+    CLog::LogF(LOGDEBUG,
+               "SLOTREGISTRY paused presentation already satisfied "
+               "epoch={} timeline={}",
+               picture.identity.epoch, picture.identity.timelineGeneration);
 
     return {PictureSubmissionResult::ALREADY_SATISFIED, GetResourceSnapshotLocked()};
   }
@@ -1687,8 +1836,8 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
     CLog::LogF(LOGERROR,
                "SLOTREGISTRY refusing picture without matching reservation "
                "handle={} picture={}:{} timeline={}",
-               reservation.handle.ToString(), picture.identity.epoch,
-               picture.identity.sequence, picture.identity.timelineGeneration);
+               reservation.handle.ToString(), picture.identity.epoch, picture.identity.sequence,
+               picture.identity.timelineGeneration);
     return {PictureSubmissionResult::STALE_RESERVATION, GetResourceSnapshotLocked()};
   }
 
@@ -1701,8 +1850,7 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
       reservedFrame->identity.sequence != picture.identity.sequence ||
       reservedFrame->identity.timelineGeneration != picture.identity.timelineGeneration)
   {
-    CLog::LogF(LOGERROR,
-               "SLOTREGISTRY refusing stale presentation reservation handle={}",
+    CLog::LogF(LOGERROR, "SLOTREGISTRY refusing stale presentation reservation handle={}",
                handle.ToString());
     return {PictureSubmissionResult::STALE_RESERVATION, GetResourceSnapshotLocked()};
   }
@@ -1724,13 +1872,14 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
       colorPolicy.displayGeneration != publishedSnapshots->display.generation ||
       colorPolicy.settingsGeneration != publishedSnapshots->settings.generation)
   {
-    CLog::LogF(LOGERROR,
-               "FRAMEOWNER refusing stale color policy handle={} supplied={}/{}/{} current={}/{}/{}",
-               handle.ToString(), colorPolicy.rendererGeneration, colorPolicy.displayGeneration,
-               colorPolicy.settingsGeneration,
-               publishedSnapshots ? publishedSnapshots->renderer.generation : 0,
-               publishedSnapshots ? publishedSnapshots->display.generation : 0,
-               publishedSnapshots ? publishedSnapshots->settings.generation : 0);
+    CLog::LogF(
+        LOGERROR,
+        "FRAMEOWNER refusing stale color policy handle={} supplied={}/{}/{} current={}/{}/{}",
+        handle.ToString(), colorPolicy.rendererGeneration, colorPolicy.displayGeneration,
+        colorPolicy.settingsGeneration,
+        publishedSnapshots ? publishedSnapshots->renderer.generation : 0,
+        publishedSnapshots ? publishedSnapshots->display.generation : 0,
+        publishedSnapshots ? publishedSnapshots->settings.generation : 0);
     CancelSubmission(*reservedFrame);
     return {PictureSubmissionResult::STALE_COLOR_POLICY, GetResourceSnapshotLocked()};
   }
@@ -1750,45 +1899,40 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
 
     m_backendHandles[index] = handle;
 
-    const RendererSubmissionResult submission =
-        m_pRenderer->SubmitVideoPicture(
-            picture, handle,
-            KODI::VIDEO::VideoColorRenderRequest{
-                submittingFrame.identity,
-                submittingFrame.handle,
-                submittingFrame.sourceColorState,
-                submittingFrame.colorPolicy.processing,
-                submittingFrame.colorPolicy.desiredOutput,
-                submittingFrame.colorPolicy.disposition,
-                submittingFrame.colorPolicy.reason,
-                submittingFrame.colorPolicy.rendererGeneration,
-                submittingFrame.colorPolicy.displayGeneration,
-                submittingFrame.colorPolicy.settingsGeneration,
-                (picture.iFlags & DVP_FLAG_INTERLACED) ? KODI::VIDEO::SourceScanMode::INTERLACED
-                                                       : KODI::VIDEO::SourceScanMode::PROGRESSIVE,
-                {submittingFrame.sourceColorState.layout.cropLeft,
-                 submittingFrame.sourceColorState.layout.cropTop,
-                 submittingFrame.sourceColorState.layout.cropRight,
-                 submittingFrame.sourceColorState.layout.cropBottom}});
+    const RendererSubmissionResult submission = m_pRenderer->SubmitVideoPicture(
+        picture, handle,
+        KODI::VIDEO::VideoColorRenderRequest{submittingFrame.identity,
+                                             submittingFrame.handle,
+                                             submittingFrame.sourceColorState,
+                                             submittingFrame.colorPolicy.processing,
+                                             submittingFrame.colorPolicy.desiredOutput,
+                                             submittingFrame.colorPolicy.disposition,
+                                             submittingFrame.colorPolicy.reason,
+                                             submittingFrame.colorPolicy.rendererGeneration,
+                                             submittingFrame.colorPolicy.displayGeneration,
+                                             submittingFrame.colorPolicy.settingsGeneration,
+                                             (picture.iFlags & DVP_FLAG_INTERLACED)
+                                                 ? KODI::VIDEO::SourceScanMode::INTERLACED
+                                                 : KODI::VIDEO::SourceScanMode::PROGRESSIVE,
+                                             {submittingFrame.sourceColorState.layout.cropLeft,
+                                              submittingFrame.sourceColorState.layout.cropTop,
+                                              submittingFrame.sourceColorState.layout.cropRight,
+                                              submittingFrame.sourceColorState.layout.cropBottom},
+                                             {},
+                                             publishedSnapshots->display.peakLuminanceNits});
 
     if (submission.status != RendererSubmissionStatus::ACCEPTED)
     {
-      CLog::LogF(
-          LOGERROR,
-          "FRAMEOWNER renderer submission rejected handle={} status={}",
-          handle.ToString(),
-          static_cast<int>(submission.status));
+      CLog::LogF(LOGERROR, "FRAMEOWNER renderer submission rejected handle={} status={}",
+                 handle.ToString(), static_cast<int>(submission.status));
 
       if (!CancelSubmission(submittingFrame))
       {
-        CLog::LogF(
-            LOGERROR,
-            "SLOTREGISTRY renderer submission rejection rollback failed frame={}",
-            submittingFrame.ToString());
+        CLog::LogF(LOGERROR, "SLOTREGISTRY renderer submission rejection rollback failed frame={}",
+                   submittingFrame.ToString());
       }
 
-      return {ClassifySubmissionResult(submission.status),
-              GetResourceSnapshotLocked()};
+      return {ClassifySubmissionResult(submission.status), GetResourceSnapshotLocked()};
     }
   }
 
@@ -1831,23 +1975,15 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
     }
   }
 
-
-
   if (request == PresentationRequestType::RECOVERY)
   {
     const double clock = m_dvdClock.GetClock();
     CLog::Log(LOGDEBUG,
               "VIDEOTIMING queued frame={}:{} timeline={} slot={}:{} pts={:.3f} "
               "clock={:.3f} diffMs={:.3f} queuedBefore={}",
-              picture.identity.epoch,
-              picture.identity.sequence,
-              picture.identity.timelineGeneration,
-              index,
-              generation,
-              picture.pts,
-              clock,
-              static_cast<double>(DVD_TIME_TO_MSEC(picture.pts - clock)),
-              m_queued.size());
+              picture.identity.epoch, picture.identity.sequence,
+              picture.identity.timelineGeneration, index, generation, picture.pts, clock,
+              static_cast<double>(DVD_TIME_TO_MSEC(picture.pts - clock)), m_queued.size());
   }
 
   const PresentationFrame queuedFrame = PresentationFrame::Create(
@@ -1855,36 +1991,29 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
       submittingFrame.sourceColorState, submittingFrame.pts, displayField, presentmethod, request,
       submittingFrame.colorPolicy);
 
-  if (TransitionSlot(queuedFrame,
-                      RenderSlotState::SUBMITTING,
-                      RenderSlotState::QUEUED,
-                      RenderSlotTransitionReason::SUBMISSION_ACCEPTED) != RenderSlotTransitionResult::SUCCESS)
+  if (TransitionSlot(queuedFrame, RenderSlotState::SUBMITTING, RenderSlotState::QUEUED,
+                     RenderSlotTransitionReason::SUBMISSION_ACCEPTED) !=
+      RenderSlotTransitionResult::SUCCESS)
   {
-    CLog::LogF(LOGERROR,
-               "SLOTREGISTRY renderer submission commit failed frame={}",
+    CLog::LogF(LOGERROR, "SLOTREGISTRY renderer submission commit failed frame={}",
                queuedFrame.ToString());
 
-    if (TransitionSlot(
-            queuedFrame,
-            RenderSlotState::SUBMITTING,
-            RenderSlotState::RETIRING,
-            RenderSlotTransitionReason::SUBMISSION_CANCELLATION) !=
+    if (TransitionSlot(queuedFrame, RenderSlotState::SUBMITTING, RenderSlotState::RETIRING,
+                       RenderSlotTransitionReason::SUBMISSION_CANCELLATION) !=
         RenderSlotTransitionResult::SUCCESS)
     {
-      CLog::LogF(
-          LOGERROR,
-          "SLOTREGISTRY accepted submission quarantine failed frame={}",
-          queuedFrame.ToString());
+      CLog::LogF(LOGERROR, "SLOTREGISTRY accepted submission quarantine failed frame={}",
+                 queuedFrame.ToString());
     }
 
     m_presentevent.notifyAll();
-    return {PictureSubmissionResult::OWNERSHIP_TRANSITION_REJECTED,
-            GetResourceSnapshotLocked()};
+    return {PictureSubmissionResult::OWNERSHIP_TRANSITION_REJECTED, GetResourceSnapshotLocked()};
   }
 
   m_queued.push_back(queuedFrame.handle);
 
-  m_playerPort->UpdateRenderBuffers(m_queued.size(), CountSlots(RenderSlotState::RETIRING), CountSlots(RenderSlotState::FREE));
+  m_playerPort->UpdateRenderBuffers(m_queued.size(), CountSlots(RenderSlotState::RETIRING),
+                                    CountSlots(RenderSlotState::FREE));
 
   // signal to any waiters to check state
   if (m_presentstep == PRESENT_IDLE)
@@ -1899,7 +2028,7 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
     while (m_presentstep == PRESENT_READY)
     {
       m_presentevent.wait(lock, 20ms);
-      if(endtime.IsTimePast() || bStop)
+      if (endtime.IsTimePast() || bStop)
       {
         if (!bStop)
         {
@@ -1913,10 +2042,9 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
   return {PictureSubmissionResult::ACCEPTED, GetResourceSnapshotLocked()};
 }
 
-void CRenderManager::AddOverlay(
-    std::shared_ptr<CDVDOverlay> o,
-    double pts,
-    const PresentationReservation& reservation)
+void CRenderManager::AddOverlay(std::shared_ptr<CDVDOverlay> o,
+                                double pts,
+                                const PresentationReservation& reservation)
 {
   std::unique_lock presentLock(m_presentlock);
   if (!reservation.IsValid())
@@ -1924,13 +2052,11 @@ void CRenderManager::AddOverlay(
 
   const std::optional<PresentationFrame> reservedFrame =
       GetSlotPresentation(reservation.handle, RenderSlotState::SUBMITTING);
-  if (!reservedFrame.has_value() ||
-      reservedFrame->identity.epoch != reservation.identity.epoch ||
+  if (!reservedFrame.has_value() || reservedFrame->identity.epoch != reservation.identity.epoch ||
       reservedFrame->identity.sequence != reservation.identity.sequence ||
       reservedFrame->identity.timelineGeneration != reservation.identity.timelineGeneration)
   {
-    CLog::LogF(LOGERROR,
-               "SLOTREGISTRY refusing overlay for stale reservation handle={}",
+    CLog::LogF(LOGERROR, "SLOTREGISTRY refusing overlay for stale reservation handle={}",
                reservation.handle.ToString());
     return;
   }
@@ -1993,8 +2119,7 @@ void CRenderManager::HandleGUIRenderStarvation()
       presenttime = frame->pts;
   }
 
-  auto sleeptime =
-      std::chrono::milliseconds(static_cast<int>((presenttime - clock) * 1000));
+  auto sleeptime = std::chrono::milliseconds(static_cast<int>((presenttime - clock) * 1000));
   sleeptime = std::clamp(sleeptime, 0ms, 20ms);
   m_presentevent.wait(lock, sleeptime);
   DiscardBuffer(RenderDiscardReason::BUFFER_STARVATION);
@@ -2008,12 +2133,10 @@ void CRenderManager::ClosePresentationAdmission()
   m_presentevent.notifyAll();
 }
 
-bool CRenderManager::IsPausedPresentationSatisfied(
-    const VideoPictureIdentity& identity,
-    PresentationRequestType request) const
+bool CRenderManager::IsPausedPresentationSatisfied(const VideoPictureIdentity& identity,
+                                                   PresentationRequestType request) const
 {
-  if (!m_dvdClock.IsPlaybackClockPaused() ||
-      !identity.IsValid())
+  if (!m_dvdClock.IsPlaybackClockPaused() || !identity.IsValid())
   {
     return false;
   }
@@ -2022,24 +2145,19 @@ bool CRenderManager::IsPausedPresentationSatisfied(
   {
     const RenderSlotRecord& slot = m_slots[index];
 
-    const bool presentationPendingOrCurrent =
-        slot.state == RenderSlotState::SUBMITTING ||
-        slot.state == RenderSlotState::QUEUED ||
-        slot.state == RenderSlotState::PRESENT_CURRENT;
+    const bool presentationPendingOrCurrent = slot.state == RenderSlotState::SUBMITTING ||
+                                              slot.state == RenderSlotState::QUEUED ||
+                                              slot.state == RenderSlotState::PRESENT_CURRENT;
 
-    if (!presentationPendingOrCurrent ||
-        !slot.presentation.has_value())
+    if (!presentationPendingOrCurrent || !slot.presentation.has_value())
     {
       continue;
     }
 
-    const VideoPictureIdentity& activeIdentity =
-        slot.presentation->identity;
+    const VideoPictureIdentity& activeIdentity = slot.presentation->identity;
 
-    const bool sameTimeline =
-        activeIdentity.epoch == identity.epoch &&
-        activeIdentity.timelineGeneration ==
-            identity.timelineGeneration;
+    const bool sameTimeline = activeIdentity.epoch == identity.epoch &&
+                              activeIdentity.timelineGeneration == identity.timelineGeneration;
 
     if (!sameTimeline)
       continue;
@@ -2048,8 +2166,7 @@ bool CRenderManager::IsPausedPresentationSatisfied(
     // epoch and timeline. Recovery is narrower: only a retry of the exact
     // recovery picture is satisfied. A genuinely new seek preview therefore
     // remains eligible even while playback is paused.
-    if (request == PresentationRequestType::NORMAL ||
-        activeIdentity.sequence == identity.sequence)
+    if (request == PresentationRequestType::NORMAL || activeIdentity.sequence == identity.sequence)
     {
       return true;
     }
@@ -2072,12 +2189,10 @@ CRenderManager::BufferWaitOutcome CRenderManager::WaitForBuffer(
 
   if (IsPausedPresentationSatisfied(identity, request))
   {
-    CLog::LogF(
-        LOGDEBUG,
-        "SLOTREGISTRY paused admission already satisfied "
-        "epoch={} timeline={}",
-        identity.epoch,
-        identity.timelineGeneration);
+    CLog::LogF(LOGDEBUG,
+               "SLOTREGISTRY paused admission already satisfied "
+               "epoch={} timeline={}",
+               identity.epoch, identity.timelineGeneration);
 
     return {BufferWaitResult::ALREADY_SATISFIED, {}, GetResourceSnapshotLocked()};
   }
@@ -2095,26 +2210,24 @@ CRenderManager::BufferWaitOutcome CRenderManager::WaitForBuffer(
 
     if (endtime.IsTimePast())
     {
-      CLog::LogF(LOGWARNING,
-                 "timed out after {} ms waiting for a render buffer: {}",
-                 timeout.count(),
-                 GetRenderBufferState());
+      CLog::LogF(LOGWARNING, "timed out after {} ms waiting for a render buffer: {}",
+                 timeout.count(), GetRenderBufferState());
 
       return {BufferWaitResult::TIMEOUT, {}, GetResourceSnapshotLocked()};
     }
 
-    m_presentevent.wait(lock, endtime.GetTimeLeft(), [&]() {
-      return !m_acceptingPresentations || FindFreeSlotIndex().has_value() || bStop ||
-             (interrupt && interrupt());
-    });
+    m_presentevent.wait(lock, endtime.GetTimeLeft(),
+                        [&]()
+                        {
+                          return !m_acceptingPresentations || FindFreeSlotIndex().has_value() ||
+                                 bStop || (interrupt && interrupt());
+                        });
   }
 
-  const std::optional<PresentationReservation> reservation =
-      ReservePresentationLocked(identity);
+  const std::optional<PresentationReservation> reservation = ReservePresentationLocked(identity);
   if (!reservation.has_value())
   {
-    CLog::LogF(LOGERROR,
-               "SLOTREGISTRY free slot disappeared before presentation reservation");
+    CLog::LogF(LOGERROR, "SLOTREGISTRY free slot disappeared before presentation reservation");
     return {BufferWaitResult::TIMEOUT, {}, GetResourceSnapshotLocked()};
   }
 
@@ -2156,12 +2269,11 @@ KODI::VIDEO::PresentationPlaybackMode CRenderManager::GetPlaybackModeLocked(
                    : PresentationPlaybackMode::NORMAL_FORWARD;
 }
 
-std::optional<KODI::VIDEO::PresentationSchedulerSnapshot>
-CRenderManager::BuildPresentationSchedulerSnapshot(
-    const DVDClockTimingSnapshot& clock,
-    double frameDuration,
-    double displayLatency,
-    const KODI::VIDEO::ClockCorrectionRequest& correction) const
+std::optional<KODI::VIDEO::PresentationSchedulerSnapshot> CRenderManager::
+    BuildPresentationSchedulerSnapshot(const DVDClockTimingSnapshot& clock,
+                                       double frameDuration,
+                                       double displayLatency,
+                                       const KODI::VIDEO::ClockCorrectionRequest& correction) const
 {
   using namespace KODI::VIDEO;
 
@@ -2175,8 +2287,7 @@ CRenderManager::BuildPresentationSchedulerSnapshot(
   timing.absoluteTime = clock.absoluteTime;
   timing.playbackSpeed = clock.playbackSpeed;
   timing.direction =
-      clock.playbackSpeed < 0.0 ? PresentationDirection::REVERSE
-                                : PresentationDirection::FORWARD;
+      clock.playbackSpeed < 0.0 ? PresentationDirection::REVERSE : PresentationDirection::FORWARD;
   timing.paused = clock.paused;
   timing.timelineGeneration = clock.timelineGeneration;
   timing.playbackStateGeneration = clock.playbackStateGeneration;
@@ -2220,12 +2331,10 @@ CRenderManager::BuildPresentationSchedulerSnapshot(
           PresentationResourceFacts::ProducerBlock::LOGICAL_OWNERSHIP;
       break;
     case ProducerBlockReason::BACKEND_CAPACITY:
-      snapshot.resources.producerBlock =
-          PresentationResourceFacts::ProducerBlock::BACKEND_CAPACITY;
+      snapshot.resources.producerBlock = PresentationResourceFacts::ProducerBlock::BACKEND_CAPACITY;
       break;
     case ProducerBlockReason::ADMISSION_CLOSED:
-      snapshot.resources.producerBlock =
-          PresentationResourceFacts::ProducerBlock::ADMISSION_CLOSED;
+      snapshot.resources.producerBlock = PresentationResourceFacts::ProducerBlock::ADMISSION_CLOSED;
       break;
     case ProducerBlockReason::NONE:
       snapshot.resources.producerBlock = PresentationResourceFacts::ProducerBlock::NONE;
@@ -2279,11 +2388,11 @@ CRenderManager::BuildPresentationSchedulerSnapshot(
         unit.oneShotIntent = PresentationOneShotIntent::NONE;
         break;
     }
-    const bool slotCurrent =
-        frame.handle.QueueIndexValid(m_QueueSize) && frame.handle.HasGeneration() &&
-        m_backendHandles[frame.handle.index] == frame.handle &&
-        m_slots[frame.handle.index].presentation.has_value() &&
-        m_slots[frame.handle.index].presentation->handle == frame.handle;
+    const bool slotCurrent = frame.handle.QueueIndexValid(m_QueueSize) &&
+                             frame.handle.HasGeneration() &&
+                             m_backendHandles[frame.handle.index] == frame.handle &&
+                             m_slots[frame.handle.index].presentation.has_value() &&
+                             m_slots[frame.handle.index].presentation->handle == frame.handle;
     unit.observedGenerationCurrent =
         slotCurrent &&
         (!m_pRenderer || m_pRenderer->IsPictureIdentityCurrent(frame.handle, frame.identity));
@@ -2326,8 +2435,7 @@ CRenderManager::SchedulerApplicationResult CRenderManager::ApplySchedulerDecisio
   currentTiming.absoluteTime = clock.absoluteTime;
   currentTiming.playbackSpeed = clock.playbackSpeed;
   currentTiming.direction =
-      clock.playbackSpeed < 0.0 ? PresentationDirection::REVERSE
-                                : PresentationDirection::FORWARD;
+      clock.playbackSpeed < 0.0 ? PresentationDirection::REVERSE : PresentationDirection::FORWARD;
   currentTiming.paused = clock.paused;
   currentTiming.timelineGeneration = clock.timelineGeneration;
   currentTiming.playbackStateGeneration = clock.playbackStateGeneration;
@@ -2351,19 +2459,15 @@ CRenderManager::SchedulerApplicationResult CRenderManager::ApplySchedulerDecisio
   if (snapshot.queue.size() != m_queued.size())
     return SchedulerApplicationResult::STALE_PRESENTATION_STATE;
 
-  const auto sameIdentity = [](const VideoPictureIdentity& left,
-                               const VideoPictureIdentity& right)
+  const auto sameIdentity = [](const VideoPictureIdentity& left, const VideoPictureIdentity& right)
   {
     return left.epoch == right.epoch && left.sequence == right.sequence &&
            left.timelineGeneration == right.timelineGeneration;
   };
-  const auto containsHandle = [](const std::vector<RenderFrameHandle>& handles,
-                                 const RenderFrameHandle& candidate)
-  {
-    return std::find(handles.begin(), handles.end(), candidate) != handles.end();
-  };
-  const auto requestMatches = [](PresentationRequestType request,
-                                 PresentationOneShotIntent intent)
+  const auto containsHandle =
+      [](const std::vector<RenderFrameHandle>& handles, const RenderFrameHandle& candidate)
+  { return std::find(handles.begin(), handles.end(), candidate) != handles.end(); };
+  const auto requestMatches = [](PresentationRequestType request, PresentationOneShotIntent intent)
   {
     switch (request)
     {
@@ -2388,8 +2492,7 @@ CRenderManager::SchedulerApplicationResult CRenderManager::ApplySchedulerDecisio
     return frame.has_value() && sameIdentity(frame->identity, unit.identity) &&
            requestMatches(frame->request, unit.oneShotIntent) &&
            m_backendHandles[unit.handle.index] == unit.handle &&
-           (!m_pRenderer ||
-            m_pRenderer->IsPictureIdentityCurrent(frame->handle, frame->identity));
+           (!m_pRenderer || m_pRenderer->IsPictureIdentityCurrent(frame->handle, frame->identity));
   };
 
   std::vector<RenderFrameHandle> authoritativeHandles;
@@ -2405,9 +2508,9 @@ CRenderManager::SchedulerApplicationResult CRenderManager::ApplySchedulerDecisio
     authoritativeHandles.emplace_back(unit.handle);
   }
 
-  const RenderFrameHandle snapshotCurrent =
-      snapshot.current.has_value() ? snapshot.current->handle
-                                   : RenderFrameHandle::ReservedPresentation();
+  const RenderFrameHandle snapshotCurrent = snapshot.current.has_value()
+                                                ? snapshot.current->handle
+                                                : RenderFrameHandle::ReservedPresentation();
   const RenderFrameHandle snapshotPast =
       snapshot.past.has_value() ? snapshot.past->handle : RenderFrameHandle{};
   if (snapshotCurrent != m_current || snapshotPast != m_past)
@@ -2436,8 +2539,7 @@ CRenderManager::SchedulerApplicationResult CRenderManager::ApplySchedulerDecisio
   for (int index = 1; index < m_QueueSize; ++index)
   {
     const RenderSlotRecord& slot = m_slots[index];
-    if (slot.state != RenderSlotState::QUEUED &&
-        slot.state != RenderSlotState::PRESENT_CURRENT &&
+    if (slot.state != RenderSlotState::QUEUED && slot.state != RenderSlotState::PRESENT_CURRENT &&
         slot.state != RenderSlotState::PRESENT_PAST)
     {
       continue;
@@ -2469,9 +2571,9 @@ CRenderManager::SchedulerApplicationResult CRenderManager::ApplySchedulerDecisio
     if (!decision.selected.has_value())
       return SchedulerApplicationResult::TRANSITION_REJECTED;
 
-    const auto snapshotSelected = std::find_if(
-        snapshot.queue.begin(), snapshot.queue.end(), [&](const PresentationUnit& unit)
-        { return unit.handle == decision.selected->handle; });
+    const auto snapshotSelected =
+        std::find_if(snapshot.queue.begin(), snapshot.queue.end(), [&](const PresentationUnit& unit)
+                     { return unit.handle == decision.selected->handle; });
     if (snapshotSelected == snapshot.queue.end() ||
         !sameIdentity(snapshotSelected->identity, decision.selected->identity))
     {
@@ -2505,8 +2607,8 @@ CRenderManager::SchedulerApplicationResult CRenderManager::ApplySchedulerDecisio
   {
     const RenderFrameHandle& skippedHandle = decision.skipped[index];
     if (m_queued[index] != skippedHandle ||
-        std::find(decision.skipped.begin(), decision.skipped.begin() + index,
-                  skippedHandle) != decision.skipped.begin() + index ||
+        std::find(decision.skipped.begin(), decision.skipped.begin() + index, skippedHandle) !=
+            decision.skipped.begin() + index ||
         (decision.selected.has_value() && decision.selected->handle == skippedHandle))
       return SchedulerApplicationResult::STALE_PRESENTATION_STATE;
   }
@@ -2579,8 +2681,7 @@ CRenderManager::SchedulerApplicationResult CRenderManager::ApplySchedulerDecisio
   if (m_queued.empty() || m_queued.front() != decision.selected->handle)
     return SchedulerApplicationResult::STALE_PRESENTATION_STATE;
 
-  const auto selected =
-      GetSlotPresentation(decision.selected->handle, RenderSlotState::QUEUED);
+  const auto selected = GetSlotPresentation(decision.selected->handle, RenderSlotState::QUEUED);
   if (!selected.has_value())
     return SchedulerApplicationResult::STALE_HANDLE;
 
@@ -2590,16 +2691,15 @@ CRenderManager::SchedulerApplicationResult CRenderManager::ApplySchedulerDecisio
   if (decision.reason == PresentationDecisionReason::NEAR_DUE && !hadPast)
   {
     transitioned =
-        hasCurrent
-            ? RetainCurrentAndPresentQueued(
-                  previous, *selected, RenderSlotTransitionReason::RETAIN_CURRENT_NEAR_DUE)
-            : ReplaceCurrentWithQueued(
-                  previous, *selected, RenderSlotTransitionReason::SELECT_FIRST_NEAR_DUE);
+        hasCurrent ? RetainCurrentAndPresentQueued(
+                         previous, *selected, RenderSlotTransitionReason::RETAIN_CURRENT_NEAR_DUE)
+                   : ReplaceCurrentWithQueued(previous, *selected,
+                                              RenderSlotTransitionReason::SELECT_FIRST_NEAR_DUE);
   }
   else
   {
-    transitioned = ReplaceCurrentWithQueued(
-        previous, *selected, RenderSlotTransitionReason::SELECT_DUE_FRAME);
+    transitioned =
+        ReplaceCurrentWithQueued(previous, *selected, RenderSlotTransitionReason::SELECT_DUE_FRAME);
   }
 
   if (!transitioned)
@@ -2609,8 +2709,7 @@ CRenderManager::SchedulerApplicationResult CRenderManager::ApplySchedulerDecisio
   {
     m_lateframes = 0;
     m_past = hasCurrent ? previous.handle : RenderFrameHandle{};
-    m_presentpts =
-        selected->pts - m_displayLatency - snapshot.timing.FrameDuration() / 2.0;
+    m_presentpts = selected->pts - m_displayLatency - snapshot.timing.FrameDuration() / 2.0;
   }
   else
   {
@@ -2629,6 +2728,11 @@ CRenderManager::SchedulerApplicationResult CRenderManager::ApplySchedulerDecisio
   // completed, then consume it by removing exactly this generation.
   applyClockCorrection();
   m_queued.pop_front();
+  if (const auto command =
+          BuildCurrentOutputAuthorizationCommandLocked(*selected, currentTiming.timelineGeneration))
+  {
+    static_cast<void>(PublishOutputShadowCommandLocked(*command));
+  }
   if (snapshot.playback.mode == PresentationPlaybackMode::FORCED_PRESENTATION)
     m_forceNext = false;
 
@@ -2638,8 +2742,7 @@ CRenderManager::SchedulerApplicationResult CRenderManager::ApplySchedulerDecisio
   m_presentevent.notifyAll();
   if (m_playerPort)
   {
-    m_playerPort->UpdateRenderBuffers(m_queued.size(),
-                                      CountSlots(RenderSlotState::RETIRING),
+    m_playerPort->UpdateRenderBuffers(m_queued.size(), CountSlots(RenderSlotState::RETIRING),
                                       CountSlots(RenderSlotState::FREE));
   }
   return SchedulerApplicationResult::APPLIED;
@@ -2648,8 +2751,7 @@ CRenderManager::SchedulerApplicationResult CRenderManager::ApplySchedulerDecisio
 CRenderManager::SchedulerApplicationResult CRenderManager::EvaluateAndApplySchedulerSnapshot(
     const KODI::VIDEO::PresentationSchedulerSnapshot& snapshot)
 {
-  const KODI::VIDEO::PresentationDecision decision =
-      KODI::VIDEO::EvaluatePresentation(snapshot);
+  const KODI::VIDEO::PresentationDecision decision = KODI::VIDEO::EvaluatePresentation(snapshot);
   ++m_schedulerEvaluationCount;
   const SchedulerApplicationResult result = ApplySchedulerDecision(snapshot, decision);
   // Keep the normal frame path free of diagnostic formatting. Failures retain
@@ -2711,8 +2813,7 @@ CRenderManager::SchedulerCycleDiagnostic CRenderManager::BuildSchedulerCycleDiag
   return diagnostic;
 }
 
-void CRenderManager::LogSchedulerCycleDiagnostic(
-    const SchedulerCycleDiagnostic& diagnostic) const
+void CRenderManager::LogSchedulerCycleDiagnostic(const SchedulerCycleDiagnostic& diagnostic) const
 {
   const auto formatHandles = [](const std::vector<RenderFrameHandle>& handles)
   {
@@ -2733,8 +2834,8 @@ void CRenderManager::LogSchedulerCycleDiagnostic(
   {
     if (!slots.empty())
       slots += ',';
-    slots += StringUtils::Format("{}:{}:{}/{}", slot.index, slot.state,
-                                 slot.logicalGeneration, slot.backendGeneration);
+    slots += StringUtils::Format("{}:{}:{}/{}", slot.index, slot.state, slot.logicalGeneration,
+                                 slot.backendGeneration);
   }
 
   CLog::LogF(LOGDEBUG,
@@ -2743,27 +2844,17 @@ void CRenderManager::LogSchedulerCycleDiagnostic(
              "current={} past={} slots=[{}] observedResources={}/{}/{}/{} "
              "decision={}/{} selected={} skipped={}+{} apply={}",
              static_cast<int>(diagnostic.observedLifecycle),
-             static_cast<int>(diagnostic.currentLifecycle),
-             diagnostic.observedLifecycleGeneration,
-             diagnostic.currentLifecycleGeneration,
-             diagnostic.timelineGeneration,
-             diagnostic.playbackStateGeneration,
-             observedQueue,
-             diagnostic.observedQueueOmitted,
-             currentQueue,
-             diagnostic.currentQueueOmitted,
-             diagnostic.current.ToString(),
-             diagnostic.past.ToString(),
-             slots,
-             diagnostic.observedResources.logicalFreeSlots,
+             static_cast<int>(diagnostic.currentLifecycle), diagnostic.observedLifecycleGeneration,
+             diagnostic.currentLifecycleGeneration, diagnostic.timelineGeneration,
+             diagnostic.playbackStateGeneration, observedQueue, diagnostic.observedQueueOmitted,
+             currentQueue, diagnostic.currentQueueOmitted, diagnostic.current.ToString(),
+             diagnostic.past.ToString(), slots, diagnostic.observedResources.logicalFreeSlots,
              diagnostic.observedResources.reservationSlots,
              diagnostic.observedResources.physicalRetirements,
              static_cast<int>(diagnostic.observedResources.backendCapacity),
-             static_cast<int>(diagnostic.decision),
-             static_cast<int>(diagnostic.reason),
+             static_cast<int>(diagnostic.decision), static_cast<int>(diagnostic.reason),
              diagnostic.selected.has_value() ? diagnostic.selected->ToString() : "none",
-             diagnostic.skipped.size(),
-             diagnostic.skippedOmitted,
+             diagnostic.skipped.size(), diagnostic.skippedOmitted,
              static_cast<int>(diagnostic.applicationResult));
 }
 
@@ -2782,15 +2873,13 @@ void CRenderManager::PrepareNextRender()
 
   const DVDClockTimingSnapshot clock = m_dvdClock.GetTimingSnapshot();
   const double frameDuration =
-      DVD_TIME_BASE /
-      static_cast<double>(CServiceBroker::GetWinSystem()->GetGfxContext().GetFPS());
+      DVD_TIME_BASE / static_cast<double>(CServiceBroker::GetWinSystem()->GetGfxContext().GetFPS());
 
   m_displayLatency = DVD_MSEC_TO_TIME(
       m_latencyTweak +
       static_cast<double>(CServiceBroker::GetWinSystem()->GetGfxContext().GetDisplayLatency()) -
       m_videoDelay -
-      static_cast<double>(
-          CServiceBroker::GetWinSystem()->GetFrameLatencyAdjustment()));
+      static_cast<double>(CServiceBroker::GetWinSystem()->GetFrameLatencyAdjustment()));
 
   double renderPts = clock.mediaTime + m_displayLatency;
   KODI::VIDEO::ClockCorrectionRequest correction;
@@ -2822,16 +2911,15 @@ void CRenderManager::PrepareNextRender()
   m_lastRenderPts = renderPts;
   const auto first = GetSlotPresentation(m_queued.front(), RenderSlotState::QUEUED);
   m_lastNextFramePts =
-      first.has_value() ? (clock.playbackSpeed < 0.0 ? renderPts : first->pts)
-                        : DVD_NOPTS_VALUE;
+      first.has_value() ? (clock.playbackSpeed < 0.0 ? renderPts : first->pts) : DVD_NOPTS_VALUE;
 
   // The adjusted media time is a sampled policy fact. The clock itself is not
   // mutated until a generation-checked decision is successfully applied.
   DVDClockTimingSnapshot adjustedClock = clock;
   adjustedClock.mediaTime = renderPts - m_displayLatency;
 
-  auto snapshot =
-      BuildPresentationSchedulerSnapshot(adjustedClock, frameDuration, m_displayLatency, correction);
+  auto snapshot = BuildPresentationSchedulerSnapshot(adjustedClock, frameDuration, m_displayLatency,
+                                                     correction);
   if (!snapshot.has_value())
   {
     CLog::LogF(LOGERROR, "failed to construct qualified presentation scheduler snapshot");
@@ -2844,10 +2932,9 @@ void CRenderManager::DiscardBuffer(RenderDiscardReason reason)
 {
   std::unique_lock lock2(m_presentlock);
 
-  while(!m_queued.empty())
+  while (!m_queued.empty())
   {
-    const auto frame = GetSlotPresentation(
-        m_queued.front(), RenderSlotState::QUEUED);
+    const auto frame = GetSlotPresentation(m_queued.front(), RenderSlotState::QUEUED);
     if (frame.has_value())
       RetirePresentationFrame(*frame);
 
@@ -2856,11 +2943,9 @@ void CRenderManager::DiscardBuffer(RenderDiscardReason reason)
 
   if (reason == RenderDiscardReason::TIMELINE_INVALIDATION)
   {
-    if (m_current.QueueIndexValid(m_QueueSize) &&
-        m_current.HasGeneration())
+    if (m_current.QueueIndexValid(m_QueueSize) && m_current.HasGeneration())
     {
-      const auto current =
-          GetSlotPresentation(m_current, RenderSlotState::PRESENT_CURRENT);
+      const auto current = GetSlotPresentation(m_current, RenderSlotState::PRESENT_CURRENT);
       if (current.has_value())
       {
         RetirePresentationFrame(*current);
@@ -2870,8 +2955,7 @@ void CRenderManager::DiscardBuffer(RenderDiscardReason reason)
       m_current = RenderFrameHandle::ReservedPresentation();
     }
 
-    if (m_past.QueueIndexValid(m_QueueSize) &&
-        m_past.HasGeneration())
+    if (m_past.QueueIndexValid(m_QueueSize) && m_past.HasGeneration())
     {
       const PresentationFrame past = GetPastPresentation();
       if (past.handle.HasGeneration())
@@ -2884,7 +2968,7 @@ void CRenderManager::DiscardBuffer(RenderDiscardReason reason)
     }
   }
 
-  if(m_presentstep == PRESENT_READY)
+  if (m_presentstep == PRESENT_READY)
     m_presentstep = PRESENT_IDLE;
   m_presentevent.notifyAll();
 }
@@ -2892,19 +2976,16 @@ void CRenderManager::DiscardBuffer(RenderDiscardReason reason)
 void CRenderManager::ResetPresentation()
 {
   std::unique_lock lock2(m_presentlock);
+  InvalidateOutputShadowLocked();
 
   CLog::LogF(LOGWARNING,
              "FRAMEOWNER ResetPresentation queued={} retiring={} free={} current={} past={}",
-             m_queued.size(),
-             CountSlots(RenderSlotState::RETIRING),
-             CountSlots(RenderSlotState::FREE),
-             m_current.ToString(),
-             m_past.ToString());
+             m_queued.size(), CountSlots(RenderSlotState::RETIRING),
+             CountSlots(RenderSlotState::FREE), m_current.ToString(), m_past.ToString());
 
   while (!m_queued.empty())
   {
-    const auto frame = GetSlotPresentation(
-        m_queued.front(), RenderSlotState::QUEUED);
+    const auto frame = GetSlotPresentation(m_queued.front(), RenderSlotState::QUEUED);
     if (frame.has_value())
       RetirePresentationFrame(*frame);
 
@@ -2913,17 +2994,14 @@ void CRenderManager::ResetPresentation()
 
   // Preserve retiring ownership across reset. Renderer-owned frames must complete release.
 
-  if (m_current.QueueIndexValid(m_QueueSize) &&
-      m_current.HasGeneration())
+  if (m_current.QueueIndexValid(m_QueueSize) && m_current.HasGeneration())
   {
-    const auto current =
-        GetSlotPresentation(m_current, RenderSlotState::PRESENT_CURRENT);
+    const auto current = GetSlotPresentation(m_current, RenderSlotState::PRESENT_CURRENT);
     if (current.has_value())
       RetirePresentationFrame(*current);
   }
 
-  if (m_past.QueueIndexValid(m_QueueSize) &&
-      m_past.HasGeneration())
+  if (m_past.QueueIndexValid(m_QueueSize) && m_past.HasGeneration())
   {
     const PresentationFrame past = GetPastPresentation();
     if (past.handle.HasGeneration())
@@ -2936,10 +3014,11 @@ void CRenderManager::ResetPresentation()
   m_presentstep = PRESENT_IDLE;
 
   m_presentevent.notifyAll();
+  lock2.unlock();
+  DrainOutputShadowMailbox();
 }
 
-void CRenderManager::SetSchedulerLifecycleLocked(
-    KODI::VIDEO::PresentationLifecycleState state)
+void CRenderManager::SetSchedulerLifecycleLocked(KODI::VIDEO::PresentationLifecycleState state)
 {
   if (m_schedulerLifecycle == state)
     return;
@@ -2949,24 +3028,17 @@ void CRenderManager::SetSchedulerLifecycleLocked(
     ++m_schedulerLifecycleGeneration;
 }
 
-void CRenderManager::LogFrameTransition(
-    const char* from,
-    const char* to,
-    const PresentationFrame& frame) const
+void CRenderManager::LogFrameTransition(const char* from,
+                                        const char* to,
+                                        const PresentationFrame& frame) const
 {
   CLog::LogF(LOGDEBUG,
-             "FRAMESTATE {}->{} frame={} epoch={} sequence={} timeline={} queued={} retiring={} free={} current={} past={}",
-             from,
-             to,
-             frame.handle.ToString(),
-             frame.identity.epoch,
-             frame.identity.sequence,
-             frame.identity.timelineGeneration,
-             m_queued.size(),
-             CountSlots(RenderSlotState::RETIRING),
-             CountSlots(RenderSlotState::FREE),
-             m_current.ToString(),
-             m_past.ToString());
+             "FRAMESTATE {}->{} frame={} epoch={} sequence={} timeline={} queued={} retiring={} "
+             "free={} current={} past={}",
+             from, to, frame.handle.ToString(), frame.identity.epoch, frame.identity.sequence,
+             frame.identity.timelineGeneration, m_queued.size(),
+             CountSlots(RenderSlotState::RETIRING), CountSlots(RenderSlotState::FREE),
+             m_current.ToString(), m_past.ToString());
 }
 
 std::optional<int> CRenderManager::FindFreeSlotIndex() const
@@ -2984,26 +3056,21 @@ CRenderManager::PresentationResourceSnapshot CRenderManager::GetResourceSnapshot
 {
   PresentationResourceSnapshot snapshot;
   snapshot.logicalFreeSlots = static_cast<size_t>(CountSlots(RenderSlotState::FREE));
-  snapshot.physicalRetirements =
-      static_cast<size_t>(CountSlots(RenderSlotState::RETIRING));
-  snapshot.admissionOpen =
-      m_acceptingPresentations &&
-      m_schedulerLifecycle == KODI::VIDEO::PresentationLifecycleState::RUNNING;
+  snapshot.physicalRetirements = static_cast<size_t>(CountSlots(RenderSlotState::RETIRING));
+  snapshot.admissionOpen = m_acceptingPresentations &&
+                           m_schedulerLifecycle == KODI::VIDEO::PresentationLifecycleState::RUNNING;
   snapshot.reservationSlots = snapshot.admissionOpen ? snapshot.logicalFreeSlots : 0;
   snapshot.backendCapacity =
-      m_pRenderer ? m_pRenderer->GetSubmissionCapacity()
-                  : RendererSubmissionCapacity::UNKNOWN;
+      m_pRenderer ? m_pRenderer->GetSubmissionCapacity() : RendererSubmissionCapacity::UNKNOWN;
 
-  snapshot.producerBlock = ClassifyProducerBlock(
-      snapshot.admissionOpen, snapshot.reservationSlots, snapshot.backendCapacity);
+  snapshot.producerBlock = ClassifyProducerBlock(snapshot.admissionOpen, snapshot.reservationSlots,
+                                                 snapshot.backendCapacity);
 
   return snapshot;
 }
 
 CRenderManager::ProducerBlockReason CRenderManager::ClassifyProducerBlock(
-    bool admissionOpen,
-    size_t reservationSlots,
-    RendererSubmissionCapacity backendCapacity)
+    bool admissionOpen, size_t reservationSlots, RendererSubmissionCapacity backendCapacity)
 {
   if (!admissionOpen)
     return ProducerBlockReason::ADMISSION_CLOSED;
@@ -3022,21 +3089,17 @@ CRenderManager::PictureSubmissionResult CRenderManager::ClassifySubmissionResult
              : PictureSubmissionResult::BACKEND_REJECTED;
 }
 
-std::optional<CRenderManager::PresentationFrame>
-CRenderManager::GetSlotPresentation(
-    const RenderFrameHandle& handle,
-    RenderSlotState expected) const
+std::optional<CRenderManager::PresentationFrame> CRenderManager::GetSlotPresentation(
+    const RenderFrameHandle& handle, RenderSlotState expected) const
 {
-  if (!handle.QueueIndexValid(m_QueueSize) ||
-      !handle.HasGeneration())
+  if (!handle.QueueIndexValid(m_QueueSize) || !handle.HasGeneration())
   {
     return std::nullopt;
   }
 
   const RenderSlotRecord& slot = m_slots[handle.index];
 
-  if (slot.state != expected ||
-      !slot.presentation.has_value() ||
+  if (slot.state != expected || !slot.presentation.has_value() ||
       slot.presentation->handle != handle)
   {
     return std::nullopt;
@@ -3058,8 +3121,7 @@ int CRenderManager::CountSlots(RenderSlotState state) const
   return count;
 }
 
-const char* CRenderManager::SlotTransitionReasonName(
-    RenderSlotTransitionReason reason)
+const char* CRenderManager::SlotTransitionReasonName(RenderSlotTransitionReason reason)
 {
   switch (reason)
   {
@@ -3092,9 +3154,7 @@ const char* CRenderManager::SlotTransitionReasonName(
   return "unknown";
 }
 
-bool CRenderManager::IsSlotTransitionAllowed(
-    RenderSlotState from,
-    RenderSlotState to)
+bool CRenderManager::IsSlotTransitionAllowed(RenderSlotState from, RenderSlotState to)
 {
   switch (from)
   {
@@ -3102,18 +3162,15 @@ bool CRenderManager::IsSlotTransitionAllowed(
       return to == RenderSlotState::SUBMITTING;
 
     case RenderSlotState::SUBMITTING:
-      return to == RenderSlotState::QUEUED ||
-             to == RenderSlotState::RETIRING ||
+      return to == RenderSlotState::QUEUED || to == RenderSlotState::RETIRING ||
              to == RenderSlotState::FREE;
 
     case RenderSlotState::QUEUED:
-      return to == RenderSlotState::PRESENT_CURRENT ||
-             to == RenderSlotState::PRESENT_PAST ||
+      return to == RenderSlotState::PRESENT_CURRENT || to == RenderSlotState::PRESENT_PAST ||
              to == RenderSlotState::RETIRING;
 
     case RenderSlotState::PRESENT_CURRENT:
-      return to == RenderSlotState::PRESENT_PAST ||
-             to == RenderSlotState::RETIRING;
+      return to == RenderSlotState::PRESENT_PAST || to == RenderSlotState::RETIRING;
 
     case RenderSlotState::PRESENT_PAST:
       return to == RenderSlotState::RETIRING;
@@ -3128,17 +3185,27 @@ bool CRenderManager::IsSlotTransitionAllowed(
   return false;
 }
 
-void CRenderManager::CommitSlotTransition(
-    const PresentationFrame& frame,
-    RenderSlotState next)
+void CRenderManager::CommitSlotTransition(const PresentationFrame& frame, RenderSlotState next)
 {
   RenderSlotRecord& slot = m_slots[frame.handle.index];
   slot.state = next;
 
-  if (next == RenderSlotState::FREE ||
-      next == RenderSlotState::UNAVAILABLE)
+  if (next == RenderSlotState::RETIRING && !slot.retireRequestedLogged)
+  {
+    CLog::Log(LOGDEBUG,
+              "COLOR-RETIRE handle={} identity={}:{}:{} requested=yes rendererRelease=pending "
+              "backendComplete=no retained=awaiting-terminal-release final=no",
+              frame.handle.ToString(), frame.identity.epoch, frame.identity.sequence,
+              frame.identity.timelineGeneration);
+    slot.retireRequestedLogged = true;
+    slot.retirePendingLogged = false;
+  }
+
+  if (next == RenderSlotState::FREE || next == RenderSlotState::UNAVAILABLE)
   {
     slot.presentation.reset();
+    slot.retireRequestedLogged = false;
+    slot.retirePendingLogged = false;
   }
   else
   {
@@ -3156,10 +3223,8 @@ CRenderManager::RenderSlotTransitionResult CRenderManager::TransitionSlot(
 
   if (!handle.QueueIndexValid(m_QueueSize) || !handle.HasGeneration())
   {
-    CLog::LogF(LOGERROR,
-               "SLOTREGISTRY transition rejected invalid frame={} reason={}",
-               frame.ToString(),
-               SlotTransitionReasonName(reason));
+    CLog::LogF(LOGERROR, "SLOTREGISTRY transition rejected invalid frame={} reason={}",
+               frame.ToString(), SlotTransitionReasonName(reason));
     return RenderSlotTransitionResult::INVALID_FRAME;
   }
 
@@ -3168,12 +3233,10 @@ CRenderManager::RenderSlotTransitionResult CRenderManager::TransitionSlot(
   if (slot.state != expected)
   {
     CLog::LogF(LOGERROR,
-               "SLOTREGISTRY transition source mismatch slot={} generation={} expected={} actual={} next={} reason={}",
-               handle.index,
-               handle.generation,
-               static_cast<int>(expected),
-               static_cast<int>(slot.state),
-               static_cast<int>(next),
+               "SLOTREGISTRY transition source mismatch slot={} generation={} expected={} "
+               "actual={} next={} reason={}",
+               handle.index, handle.generation, static_cast<int>(expected),
+               static_cast<int>(slot.state), static_cast<int>(next),
                SlotTransitionReasonName(reason));
     return RenderSlotTransitionResult::SOURCE_MISMATCH;
   }
@@ -3181,74 +3244,57 @@ CRenderManager::RenderSlotTransitionResult CRenderManager::TransitionSlot(
   if (!IsSlotTransitionAllowed(expected, next))
   {
     CLog::LogF(LOGERROR,
-               "SLOTREGISTRY transition rejected illegal edge slot={} generation={} from={} to={} reason={}",
-               handle.index,
-               handle.generation,
-               static_cast<int>(expected),
-               static_cast<int>(next),
+               "SLOTREGISTRY transition rejected illegal edge slot={} generation={} from={} to={} "
+               "reason={}",
+               handle.index, handle.generation, static_cast<int>(expected), static_cast<int>(next),
                SlotTransitionReasonName(reason));
     return RenderSlotTransitionResult::ILLEGAL_EDGE;
   }
 
-  if (slot.presentation.has_value() &&
-      slot.presentation->handle != handle)
+  if (slot.presentation.has_value() && slot.presentation->handle != handle)
   {
     CLog::LogF(LOGERROR,
                "SLOTREGISTRY transition stale generation slot={} incoming={} existing={} reason={}",
-               handle.index,
-               handle.ToString(),
-               slot.presentation->handle.ToString(),
+               handle.index, handle.ToString(), slot.presentation->handle.ToString(),
                SlotTransitionReasonName(reason));
     return RenderSlotTransitionResult::STALE_GENERATION;
   }
 
   CommitSlotTransition(frame, next);
 
-  CLog::LogF(LOGDEBUG,
-             "SLOTREGISTRY transition slot={} generation={} {}->{} reason={}",
-             handle.index,
-             handle.generation,
-             static_cast<int>(expected),
-             static_cast<int>(next),
+  CLog::LogF(LOGDEBUG, "SLOTREGISTRY transition slot={} generation={} {}->{} reason={}",
+             handle.index, handle.generation, static_cast<int>(expected), static_cast<int>(next),
              SlotTransitionReasonName(reason));
 
   return RenderSlotTransitionResult::SUCCESS;
 }
 
-bool CRenderManager::ReplaceCurrentWithQueued(
-    const PresentationFrame& current,
-    const PresentationFrame& queued,
-    RenderSlotTransitionReason reason)
+bool CRenderManager::ReplaceCurrentWithQueued(const PresentationFrame& current,
+                                              const PresentationFrame& queued,
+                                              RenderSlotTransitionReason reason)
 {
   const RenderFrameHandle& queuedHandle = queued.handle;
 
-  if (!queuedHandle.QueueIndexValid(m_QueueSize) ||
-      !queuedHandle.HasGeneration())
+  if (!queuedHandle.QueueIndexValid(m_QueueSize) || !queuedHandle.HasGeneration())
   {
-    CLog::LogF(LOGERROR,
-               "SLOTREGISTRY replace rejected invalid queued frame={} reason={}",
-               queued.ToString(),
-               SlotTransitionReasonName(reason));
+    CLog::LogF(LOGERROR, "SLOTREGISTRY replace rejected invalid queued frame={} reason={}",
+               queued.ToString(), SlotTransitionReasonName(reason));
     return false;
   }
 
   RenderSlotRecord& queuedSlot = m_slots[queuedHandle.index];
 
-  if (queuedSlot.state != RenderSlotState::QUEUED ||
-      !queuedSlot.presentation.has_value() ||
+  if (queuedSlot.state != RenderSlotState::QUEUED || !queuedSlot.presentation.has_value() ||
       queuedSlot.presentation->handle != queuedHandle)
   {
-    CLog::LogF(LOGERROR,
-               "SLOTREGISTRY replace queued mismatch frame={} state={} reason={}",
-               queued.ToString(),
-               static_cast<int>(queuedSlot.state),
+    CLog::LogF(LOGERROR, "SLOTREGISTRY replace queued mismatch frame={} state={} reason={}",
+               queued.ToString(), static_cast<int>(queuedSlot.state),
                SlotTransitionReasonName(reason));
     return false;
   }
 
   const bool hasCurrent =
-      current.handle.QueueIndexValid(m_QueueSize) &&
-      current.handle.HasGeneration();
+      current.handle.QueueIndexValid(m_QueueSize) && current.handle.HasGeneration();
 
   RenderSlotRecord* currentSlot = nullptr;
 
@@ -3261,8 +3307,7 @@ bool CRenderManager::ReplaceCurrentWithQueued(
     {
       CLog::LogF(LOGERROR,
                  "SLOTREGISTRY replace current and queued are identical frame={} reason={}",
-                 queued.ToString(),
-                 SlotTransitionReasonName(reason));
+                 queued.ToString(), SlotTransitionReasonName(reason));
       return false;
     }
 
@@ -3270,10 +3315,8 @@ bool CRenderManager::ReplaceCurrentWithQueued(
         !currentSlot->presentation.has_value() ||
         currentSlot->presentation->handle != currentHandle)
     {
-      CLog::LogF(LOGERROR,
-                 "SLOTREGISTRY replace current mismatch frame={} state={} reason={}",
-                 current.ToString(),
-                 static_cast<int>(currentSlot->state),
+      CLog::LogF(LOGERROR, "SLOTREGISTRY replace current mismatch frame={} state={} reason={}",
+                 current.ToString(), static_cast<int>(currentSlot->state),
                  SlotTransitionReasonName(reason));
       return false;
     }
@@ -3290,9 +3333,7 @@ bool CRenderManager::ReplaceCurrentWithQueued(
     {
       CLog::LogF(LOGERROR,
                  "SLOTREGISTRY replace found unexpected current slot={} incoming={} reason={}",
-                 index,
-                 queued.ToString(),
-                 SlotTransitionReasonName(reason));
+                 index, queued.ToString(), SlotTransitionReasonName(reason));
       return false;
     }
   }
@@ -3302,49 +3343,37 @@ bool CRenderManager::ReplaceCurrentWithQueued(
 
   CommitSlotTransition(queued, RenderSlotState::PRESENT_CURRENT);
 
-  CLog::LogF(LOGDEBUG,
-             "SLOTREGISTRY replace current={} queued={} reason={}",
-             current.handle.ToString(),
-             queued.handle.ToString(),
-             SlotTransitionReasonName(reason));
+  CLog::LogF(LOGDEBUG, "SLOTREGISTRY replace current={} queued={} reason={}",
+             current.handle.ToString(), queued.handle.ToString(), SlotTransitionReasonName(reason));
 
   return true;
 }
 
-bool CRenderManager::RetainCurrentAndPresentQueued(
-    const PresentationFrame& current,
-    const PresentationFrame& queued,
-    RenderSlotTransitionReason reason)
+bool CRenderManager::RetainCurrentAndPresentQueued(const PresentationFrame& current,
+                                                   const PresentationFrame& queued,
+                                                   RenderSlotTransitionReason reason)
 {
   const RenderFrameHandle& currentHandle = current.handle;
   const RenderFrameHandle& queuedHandle = queued.handle;
 
-  if (!currentHandle.QueueIndexValid(m_QueueSize) ||
-      !currentHandle.HasGeneration())
+  if (!currentHandle.QueueIndexValid(m_QueueSize) || !currentHandle.HasGeneration())
   {
-    CLog::LogF(LOGERROR,
-               "SLOTREGISTRY retain rejected invalid current frame={} reason={}",
-               current.ToString(),
-               SlotTransitionReasonName(reason));
+    CLog::LogF(LOGERROR, "SLOTREGISTRY retain rejected invalid current frame={} reason={}",
+               current.ToString(), SlotTransitionReasonName(reason));
     return false;
   }
 
-  if (!queuedHandle.QueueIndexValid(m_QueueSize) ||
-      !queuedHandle.HasGeneration())
+  if (!queuedHandle.QueueIndexValid(m_QueueSize) || !queuedHandle.HasGeneration())
   {
-    CLog::LogF(LOGERROR,
-               "SLOTREGISTRY retain rejected invalid queued frame={} reason={}",
-               queued.ToString(),
-               SlotTransitionReasonName(reason));
+    CLog::LogF(LOGERROR, "SLOTREGISTRY retain rejected invalid queued frame={} reason={}",
+               queued.ToString(), SlotTransitionReasonName(reason));
     return false;
   }
 
   if (currentHandle == queuedHandle)
   {
-    CLog::LogF(LOGERROR,
-               "SLOTREGISTRY retain current and queued are identical frame={} reason={}",
-               queued.ToString(),
-               SlotTransitionReasonName(reason));
+    CLog::LogF(LOGERROR, "SLOTREGISTRY retain current and queued are identical frame={} reason={}",
+               queued.ToString(), SlotTransitionReasonName(reason));
     return false;
   }
 
@@ -3352,25 +3381,19 @@ bool CRenderManager::RetainCurrentAndPresentQueued(
   RenderSlotRecord& queuedSlot = m_slots[queuedHandle.index];
 
   if (currentSlot.state != RenderSlotState::PRESENT_CURRENT ||
-      !currentSlot.presentation.has_value() ||
-      currentSlot.presentation->handle != currentHandle)
+      !currentSlot.presentation.has_value() || currentSlot.presentation->handle != currentHandle)
   {
-    CLog::LogF(LOGERROR,
-               "SLOTREGISTRY retain current mismatch frame={} state={} reason={}",
-               current.ToString(),
-               static_cast<int>(currentSlot.state),
+    CLog::LogF(LOGERROR, "SLOTREGISTRY retain current mismatch frame={} state={} reason={}",
+               current.ToString(), static_cast<int>(currentSlot.state),
                SlotTransitionReasonName(reason));
     return false;
   }
 
-  if (queuedSlot.state != RenderSlotState::QUEUED ||
-      !queuedSlot.presentation.has_value() ||
+  if (queuedSlot.state != RenderSlotState::QUEUED || !queuedSlot.presentation.has_value() ||
       queuedSlot.presentation->handle != queuedHandle)
   {
-    CLog::LogF(LOGERROR,
-               "SLOTREGISTRY retain queued mismatch frame={} state={} reason={}",
-               queued.ToString(),
-               static_cast<int>(queuedSlot.state),
+    CLog::LogF(LOGERROR, "SLOTREGISTRY retain queued mismatch frame={} state={} reason={}",
+               queued.ToString(), static_cast<int>(queuedSlot.state),
                SlotTransitionReasonName(reason));
     return false;
   }
@@ -3379,24 +3402,18 @@ bool CRenderManager::RetainCurrentAndPresentQueued(
   {
     const RenderSlotRecord& slot = m_slots[index];
 
-    if (slot.state == RenderSlotState::PRESENT_CURRENT &&
-        index != currentHandle.index)
+    if (slot.state == RenderSlotState::PRESENT_CURRENT && index != currentHandle.index)
     {
       CLog::LogF(LOGERROR,
                  "SLOTREGISTRY retain found unexpected current slot={} incoming={} reason={}",
-                 index,
-                 queued.ToString(),
-                 SlotTransitionReasonName(reason));
+                 index, queued.ToString(), SlotTransitionReasonName(reason));
       return false;
     }
 
     if (slot.state == RenderSlotState::PRESENT_PAST)
     {
-      CLog::LogF(LOGERROR,
-                 "SLOTREGISTRY retain found occupied past slot={} incoming={} reason={}",
-                 index,
-                 queued.ToString(),
-                 SlotTransitionReasonName(reason));
+      CLog::LogF(LOGERROR, "SLOTREGISTRY retain found occupied past slot={} incoming={} reason={}",
+                 index, queued.ToString(), SlotTransitionReasonName(reason));
       return false;
     }
   }
@@ -3404,49 +3421,39 @@ bool CRenderManager::RetainCurrentAndPresentQueued(
   CommitSlotTransition(current, RenderSlotState::PRESENT_PAST);
   CommitSlotTransition(queued, RenderSlotState::PRESENT_CURRENT);
 
-  CLog::LogF(LOGDEBUG,
-             "SLOTREGISTRY retain current={} queued={} reason={}",
-             currentHandle.ToString(),
-             queuedHandle.ToString(),
-             SlotTransitionReasonName(reason));
+  CLog::LogF(LOGDEBUG, "SLOTREGISTRY retain current={} queued={} reason={}",
+             currentHandle.ToString(), queuedHandle.ToString(), SlotTransitionReasonName(reason));
 
   return true;
 }
 
-bool CRenderManager::RetainSkippedQueuedFrame(
-    const PresentationFrame& previousPast,
-    const PresentationFrame& skipped,
-    RenderSlotTransitionReason reason)
+bool CRenderManager::RetainSkippedQueuedFrame(const PresentationFrame& previousPast,
+                                              const PresentationFrame& skipped,
+                                              RenderSlotTransitionReason reason)
 {
   const RenderFrameHandle& skippedHandle = skipped.handle;
 
-  if (!skippedHandle.QueueIndexValid(m_QueueSize) ||
-      !skippedHandle.HasGeneration())
+  if (!skippedHandle.QueueIndexValid(m_QueueSize) || !skippedHandle.HasGeneration())
   {
     CLog::LogF(LOGERROR,
                "SLOTREGISTRY skipped retention rejected invalid queued frame={} reason={}",
-               skipped.ToString(),
-               SlotTransitionReasonName(reason));
+               skipped.ToString(), SlotTransitionReasonName(reason));
     return false;
   }
 
   RenderSlotRecord& skippedSlot = m_slots[skippedHandle.index];
 
-  if (skippedSlot.state != RenderSlotState::QUEUED ||
-      !skippedSlot.presentation.has_value() ||
+  if (skippedSlot.state != RenderSlotState::QUEUED || !skippedSlot.presentation.has_value() ||
       skippedSlot.presentation->handle != skippedHandle)
   {
-    CLog::LogF(LOGERROR,
-               "SLOTREGISTRY skipped queued mismatch frame={} state={} reason={}",
-               skipped.ToString(),
-               static_cast<int>(skippedSlot.state),
+    CLog::LogF(LOGERROR, "SLOTREGISTRY skipped queued mismatch frame={} state={} reason={}",
+               skipped.ToString(), static_cast<int>(skippedSlot.state),
                SlotTransitionReasonName(reason));
     return false;
   }
 
   const bool hasPreviousPast =
-      previousPast.handle.QueueIndexValid(m_QueueSize) &&
-      previousPast.handle.HasGeneration();
+      previousPast.handle.QueueIndexValid(m_QueueSize) && previousPast.handle.HasGeneration();
 
   RenderSlotRecord* previousPastSlot = nullptr;
 
@@ -3456,10 +3463,8 @@ bool CRenderManager::RetainSkippedQueuedFrame(
 
     if (previousPastHandle == skippedHandle)
     {
-      CLog::LogF(LOGERROR,
-                 "SLOTREGISTRY skipped frame matches previous past frame={} reason={}",
-                 skipped.ToString(),
-                 SlotTransitionReasonName(reason));
+      CLog::LogF(LOGERROR, "SLOTREGISTRY skipped frame matches previous past frame={} reason={}",
+                 skipped.ToString(), SlotTransitionReasonName(reason));
       return false;
     }
 
@@ -3469,10 +3474,8 @@ bool CRenderManager::RetainSkippedQueuedFrame(
         !previousPastSlot->presentation.has_value() ||
         previousPastSlot->presentation->handle != previousPastHandle)
     {
-      CLog::LogF(LOGERROR,
-                 "SLOTREGISTRY previous past mismatch frame={} state={} reason={}",
-                 previousPast.ToString(),
-                 static_cast<int>(previousPastSlot->state),
+      CLog::LogF(LOGERROR, "SLOTREGISTRY previous past mismatch frame={} state={} reason={}",
+                 previousPast.ToString(), static_cast<int>(previousPastSlot->state),
                  SlotTransitionReasonName(reason));
       return false;
     }
@@ -3485,11 +3488,10 @@ bool CRenderManager::RetainSkippedQueuedFrame(
     if (slot.state == RenderSlotState::PRESENT_PAST &&
         (!hasPreviousPast || index != previousPast.handle.index))
     {
-      CLog::LogF(LOGERROR,
-                 "SLOTREGISTRY skipped retention found unexpected past slot={} incoming={} reason={}",
-                 index,
-                 skipped.ToString(),
-                 SlotTransitionReasonName(reason));
+      CLog::LogF(
+          LOGERROR,
+          "SLOTREGISTRY skipped retention found unexpected past slot={} incoming={} reason={}",
+          index, skipped.ToString(), SlotTransitionReasonName(reason));
       return false;
     }
   }
@@ -3499,10 +3501,8 @@ bool CRenderManager::RetainSkippedQueuedFrame(
 
   CommitSlotTransition(skipped, RenderSlotState::PRESENT_PAST);
 
-  CLog::LogF(LOGDEBUG,
-             "SLOTREGISTRY retain skipped previousPast={} skipped={} reason={}",
-             previousPast.handle.ToString(),
-             skippedHandle.ToString(),
+  CLog::LogF(LOGDEBUG, "SLOTREGISTRY retain skipped previousPast={} skipped={} reason={}",
+             previousPast.handle.ToString(), skippedHandle.ToString(),
              SlotTransitionReasonName(reason));
 
   return true;
@@ -3517,11 +3517,9 @@ void CRenderManager::ValidateSlotRegistry() const
   {
     const RenderSlotRecord& slot = m_slots[index];
     const bool active =
-        slot.state == RenderSlotState::SUBMITTING ||
-        slot.state == RenderSlotState::QUEUED ||
+        slot.state == RenderSlotState::SUBMITTING || slot.state == RenderSlotState::QUEUED ||
         slot.state == RenderSlotState::PRESENT_CURRENT ||
-        slot.state == RenderSlotState::PRESENT_PAST ||
-        slot.state == RenderSlotState::RETIRING;
+        slot.state == RenderSlotState::PRESENT_PAST || slot.state == RenderSlotState::RETIRING;
 
     if (slot.state == RenderSlotState::PRESENT_CURRENT)
       ++currentCount;
@@ -3531,36 +3529,26 @@ void CRenderManager::ValidateSlotRegistry() const
 
     if (active && !slot.presentation.has_value())
     {
-      CLog::LogF(LOGERROR,
-                 "SLOTREGISTRY active slot missing presentation slot={} state={}",
-                 index,
+      CLog::LogF(LOGERROR, "SLOTREGISTRY active slot missing presentation slot={} state={}", index,
                  static_cast<int>(slot.state));
     }
 
     if (!active && slot.presentation.has_value())
     {
-      CLog::LogF(LOGERROR,
-                 "SLOTREGISTRY inactive slot owns presentation slot={} state={} frame={}",
-                 index,
-                 static_cast<int>(slot.state),
-                 slot.presentation->ToString());
+      CLog::LogF(LOGERROR, "SLOTREGISTRY inactive slot owns presentation slot={} state={} frame={}",
+                 index, static_cast<int>(slot.state), slot.presentation->ToString());
     }
 
     if (index == 0 && slot.state != RenderSlotState::UNAVAILABLE)
     {
-      CLog::LogF(LOGERROR,
-                 "SLOTREGISTRY reserved slot zero has state={}",
+      CLog::LogF(LOGERROR, "SLOTREGISTRY reserved slot zero has state={}",
                  static_cast<int>(slot.state));
     }
 
-    if (index >= m_QueueSize &&
-        slot.state != RenderSlotState::UNAVAILABLE)
+    if (index >= m_QueueSize && slot.state != RenderSlotState::UNAVAILABLE)
     {
-      CLog::LogF(LOGERROR,
-                 "SLOTREGISTRY out-of-pool slot={} queueSize={} state={}",
-                 index,
-                 m_QueueSize,
-                 static_cast<int>(slot.state));
+      CLog::LogF(LOGERROR, "SLOTREGISTRY out-of-pool slot={} queueSize={} state={}", index,
+                 m_QueueSize, static_cast<int>(slot.state));
     }
 
     if (slot.presentation.has_value())
@@ -3569,34 +3557,26 @@ void CRenderManager::ValidateSlotRegistry() const
 
       if (frame.handle.index != index)
       {
-        CLog::LogF(LOGERROR,
-                   "SLOTREGISTRY handle index mismatch slot={} frame={}",
-                   index,
+        CLog::LogF(LOGERROR, "SLOTREGISTRY handle index mismatch slot={} frame={}", index,
                    frame.ToString());
       }
 
       if (!frame.handle.HasGeneration())
       {
-        CLog::LogF(LOGERROR,
-                   "SLOTREGISTRY active presentation missing generation slot={} frame={}",
-                   index,
-                   frame.ToString());
+        CLog::LogF(LOGERROR, "SLOTREGISTRY active presentation missing generation slot={} frame={}",
+                   index, frame.ToString());
       }
     }
   }
 
   if (currentCount > 1)
   {
-    CLog::LogF(LOGERROR,
-               "SLOTREGISTRY multiple current presentations count={}",
-               currentCount);
+    CLog::LogF(LOGERROR, "SLOTREGISTRY multiple current presentations count={}", currentCount);
   }
 
   if (pastCount > 1)
   {
-    CLog::LogF(LOGERROR,
-               "SLOTREGISTRY multiple past presentations count={}",
-               pastCount);
+    CLog::LogF(LOGERROR, "SLOTREGISTRY multiple past presentations count={}", pastCount);
   }
 }
 
@@ -3606,12 +3586,9 @@ void CRenderManager::ValidateCompatibilityViews() const
 
   for (const RenderFrameHandle& handle : m_queued)
   {
-    if (!handle.QueueIndexValid(m_QueueSize) ||
-        !handle.HasGeneration())
+    if (!handle.QueueIndexValid(m_QueueSize) || !handle.HasGeneration())
     {
-      CLog::LogF(LOGERROR,
-                 "SLOTVIEW invalid QUEUED reference handle={}",
-                 handle.ToString());
+      CLog::LogF(LOGERROR, "SLOTVIEW invalid QUEUED reference handle={}", handle.ToString());
       continue;
     }
 
@@ -3619,48 +3596,34 @@ void CRenderManager::ValidateCompatibilityViews() const
 
     const RenderSlotRecord& slot = m_slots[handle.index];
 
-    if (slot.state != RenderSlotState::QUEUED ||
-        !slot.presentation.has_value() ||
+    if (slot.state != RenderSlotState::QUEUED || !slot.presentation.has_value() ||
         slot.presentation->handle != handle)
     {
-      CLog::LogF(LOGERROR,
-                 "SLOTVIEW QUEUED mismatch handle={} registryState={}",
-                 handle.ToString(),
+      CLog::LogF(LOGERROR, "SLOTVIEW QUEUED mismatch handle={} registryState={}", handle.ToString(),
                  static_cast<int>(slot.state));
     }
   }
 
   const auto validateRole =
-      [this](const PresentationFrame& frame,
-             RenderSlotState expected,
-             const char* role)
+      [this](const PresentationFrame& frame, RenderSlotState expected, const char* role)
   {
     const RenderFrameHandle& handle = frame.handle;
 
-    if (!handle.QueueIndexValid(m_QueueSize) ||
-        !handle.HasGeneration())
+    if (!handle.QueueIndexValid(m_QueueSize) || !handle.HasGeneration())
       return;
 
     const RenderSlotRecord& slot = m_slots[handle.index];
 
-    if (slot.state != expected ||
-        !slot.presentation.has_value() ||
+    if (slot.state != expected || !slot.presentation.has_value() ||
         slot.presentation->handle != handle)
     {
-      CLog::LogF(LOGERROR,
-                 "SLOTVIEW {} mismatch frame={} registryState={}",
-                 role,
-                 frame.ToString(),
+      CLog::LogF(LOGERROR, "SLOTVIEW {} mismatch frame={} registryState={}", role, frame.ToString(),
                  static_cast<int>(slot.state));
     }
   };
 
-  validateRole(GetCurrentPresentation(),
-               RenderSlotState::PRESENT_CURRENT,
-               "CURRENT");
-  validateRole(GetPastPresentation(),
-               RenderSlotState::PRESENT_PAST,
-               "PAST");
+  validateRole(GetCurrentPresentation(), RenderSlotState::PRESENT_CURRENT, "CURRENT");
+  validateRole(GetPastPresentation(), RenderSlotState::PRESENT_PAST, "PAST");
 
   for (int index = 1; index < m_QueueSize; ++index)
   {
@@ -3668,46 +3631,35 @@ void CRenderManager::ValidateCompatibilityViews() const
 
     if (queuedReferences[index] > 1)
     {
-      CLog::LogF(LOGERROR,
-                 "SLOTVIEW duplicate QUEUED references slot={} count={}",
-                 index,
+      CLog::LogF(LOGERROR, "SLOTVIEW duplicate QUEUED references slot={} count={}", index,
                  queuedReferences[index]);
     }
 
-    if (slot.state == RenderSlotState::QUEUED &&
-        queuedReferences[index] != 1)
+    if (slot.state == RenderSlotState::QUEUED && queuedReferences[index] != 1)
     {
       CLog::LogF(LOGERROR,
-                 "SLOTVIEW registry QUEUED missing compatibility reference slot={} count={}",
-                 index,
+                 "SLOTVIEW registry QUEUED missing compatibility reference slot={} count={}", index,
                  queuedReferences[index]);
     }
-
   }
 }
 
-bool CRenderManager::ReleaseRetiringFrame(
-    const PresentationFrame& frame)
+bool CRenderManager::ReleaseRetiringFrame(const PresentationFrame& frame)
 {
   const RenderFrameHandle& handle = frame.handle;
 
-  if (!handle.QueueIndexValid(m_QueueSize) ||
-      !handle.HasGeneration())
+  if (!handle.QueueIndexValid(m_QueueSize) || !handle.HasGeneration())
   {
-    CLog::LogF(LOGERROR,
-               "SLOTREGISTRY terminal release rejected invalid frame={}",
+    CLog::LogF(LOGERROR, "SLOTREGISTRY terminal release rejected invalid frame={}",
                frame.ToString());
     return false;
   }
 
-  if (TransitionSlot(frame,
-                      RenderSlotState::RETIRING,
-                      RenderSlotState::FREE,
-                      RenderSlotTransitionReason::BACKEND_RETIREMENT_COMPLETE) != RenderSlotTransitionResult::SUCCESS)
+  if (TransitionSlot(frame, RenderSlotState::RETIRING, RenderSlotState::FREE,
+                     RenderSlotTransitionReason::BACKEND_RETIREMENT_COMPLETE) !=
+      RenderSlotTransitionResult::SUCCESS)
   {
-    CLog::LogF(LOGERROR,
-               "SLOTREGISTRY terminal release refused frame={}",
-               frame.ToString());
+    CLog::LogF(LOGERROR, "SLOTREGISTRY terminal release refused frame={}", frame.ToString());
     return false;
   }
 
@@ -3723,82 +3675,66 @@ bool CRenderManager::ReleaseRetiringFrame(
   return true;
 }
 
-bool CRenderManager::RetirePresentationFrame(
-    const PresentationFrame& frame)
+bool CRenderManager::RetirePresentationFrame(const PresentationFrame& frame)
 {
   const RenderFrameHandle& handle = frame.handle;
 
-  CLog::LogF(LOGDEBUG,
-             "FRAMEOWNER RETIRE REQUEST index={} generation={}",
-             handle.index,
+  CLog::LogF(LOGDEBUG, "FRAMEOWNER RETIRE REQUEST index={} generation={}", handle.index,
              handle.generation);
 
   if (handle.IsReservedPresentation())
     return true;
 
-  if (!handle.QueueIndexValid(m_QueueSize) ||
-      !handle.HasGeneration())
+  if (!handle.QueueIndexValid(m_QueueSize) || !handle.HasGeneration())
   {
-    CLog::LogF(LOGWARNING,
-               "FRAMEOWNER ignoring invalid retirement frame={}",
-               frame.ToString());
+    CLog::LogF(LOGWARNING, "FRAMEOWNER ignoring invalid retirement frame={}", frame.ToString());
     return false;
   }
 
   RenderSlotRecord& slot = m_slots[handle.index];
 
-  if (!slot.presentation.has_value() ||
-      slot.presentation->handle != handle)
+  if (!slot.presentation.has_value() || slot.presentation->handle != handle)
   {
-    CLog::LogF(LOGERROR,
-               "SLOTREGISTRY retirement stale or unowned frame={} state={}",
-               frame.ToString(),
-               static_cast<int>(slot.state));
+    CLog::LogF(LOGERROR, "SLOTREGISTRY retirement stale or unowned frame={} state={}",
+               frame.ToString(), static_cast<int>(slot.state));
     return false;
   }
 
   switch (slot.state)
   {
     case RenderSlotState::QUEUED:
-      if (TransitionSlot(frame,
-                          RenderSlotState::QUEUED,
-                          RenderSlotState::RETIRING,
-                          RenderSlotTransitionReason::RETIRE_QUEUED_PRESENTATION) != RenderSlotTransitionResult::SUCCESS)
+      if (TransitionSlot(frame, RenderSlotState::QUEUED, RenderSlotState::RETIRING,
+                         RenderSlotTransitionReason::RETIRE_QUEUED_PRESENTATION) !=
+          RenderSlotTransitionResult::SUCCESS)
       {
         return false;
       }
       break;
 
     case RenderSlotState::PRESENT_CURRENT:
-      if (TransitionSlot(frame,
-                          RenderSlotState::PRESENT_CURRENT,
-                          RenderSlotState::RETIRING,
-                          RenderSlotTransitionReason::RETIRE_CURRENT_PRESENTATION) != RenderSlotTransitionResult::SUCCESS)
+      if (TransitionSlot(frame, RenderSlotState::PRESENT_CURRENT, RenderSlotState::RETIRING,
+                         RenderSlotTransitionReason::RETIRE_CURRENT_PRESENTATION) !=
+          RenderSlotTransitionResult::SUCCESS)
       {
         return false;
       }
       break;
 
     case RenderSlotState::PRESENT_PAST:
-      if (TransitionSlot(frame,
-                          RenderSlotState::PRESENT_PAST,
-                          RenderSlotState::RETIRING,
-                          RenderSlotTransitionReason::RETIRE_PAST_PRESENTATION) != RenderSlotTransitionResult::SUCCESS)
+      if (TransitionSlot(frame, RenderSlotState::PRESENT_PAST, RenderSlotState::RETIRING,
+                         RenderSlotTransitionReason::RETIRE_PAST_PRESENTATION) !=
+          RenderSlotTransitionResult::SUCCESS)
       {
         return false;
       }
       break;
 
     case RenderSlotState::RETIRING:
-      CLog::LogF(LOGWARNING,
-                 "FRAMEOWNER duplicate retirement ignored frame={}",
-                 frame.ToString());
+      CLog::LogF(LOGWARNING, "FRAMEOWNER duplicate retirement ignored frame={}", frame.ToString());
       return true;
 
     case RenderSlotState::SUBMITTING:
-      if (TransitionSlot(frame,
-                         RenderSlotState::SUBMITTING,
-                         RenderSlotState::RETIRING,
+      if (TransitionSlot(frame, RenderSlotState::SUBMITTING, RenderSlotState::RETIRING,
                          RenderSlotTransitionReason::RETIRE_SUBMISSION) !=
           RenderSlotTransitionResult::SUCCESS)
       {
@@ -3808,10 +3744,8 @@ bool CRenderManager::RetirePresentationFrame(
 
     case RenderSlotState::UNAVAILABLE:
     case RenderSlotState::FREE:
-      CLog::LogF(LOGERROR,
-                 "SLOTREGISTRY illegal retirement source frame={} state={}",
-                 frame.ToString(),
-                 static_cast<int>(slot.state));
+      CLog::LogF(LOGERROR, "SLOTREGISTRY illegal retirement source frame={} state={}",
+                 frame.ToString(), static_cast<int>(slot.state));
       return false;
   }
 
@@ -3820,8 +3754,7 @@ bool CRenderManager::RetirePresentationFrame(
   return true;
 }
 
-bool CRenderManager::IsPresentationHandleCurrent(
-    const PresentationFrame& frame) const
+bool CRenderManager::IsPresentationHandleCurrent(const PresentationFrame& frame) const
 {
   const RenderFrameHandle& handle = frame.handle;
 
@@ -3841,29 +3774,24 @@ bool CRenderManager::IsPresentationHandleCurrent(
 
   if (!m_pRenderer->IsPictureIdentityCurrent(handle, frame.identity))
   {
-    CLog::LogF(LOGERROR,
-               "presentation identity mismatch: {}",
-               handle.ToString());
+    CLog::LogF(LOGERROR, "presentation identity mismatch: {}", handle.ToString());
     return false;
   }
 
   return true;
 }
 
-bool CRenderManager::IsFlushSlotComplete(
-    const RendererFlushResult& result,
-    const RenderFrameHandle& handle) const
+bool CRenderManager::IsFlushSlotComplete(const RendererFlushResult& result,
+                                         const RenderFrameHandle& handle) const
 {
-  if (!handle.QueueIndexValid(m_QueueSize) ||
-      !handle.HasGeneration())
+  if (!handle.QueueIndexValid(m_QueueSize) || !handle.HasGeneration())
   {
     return false;
   }
 
   for (const auto& slot : result.slots)
   {
-    if (slot.index == handle.index &&
-        slot.generation == handle.generation)
+    if (slot.index == handle.index && slot.generation == handle.generation)
     {
       return slot.gpuComplete;
     }
@@ -3872,10 +3800,10 @@ bool CRenderManager::IsFlushSlotComplete(
   return result.gpuIdle;
 }
 
-void CRenderManager::ApplyRendererFlushResult(
-    const RenderFlushRequest& request,
-    const RendererFlushResult& result)
+void CRenderManager::ApplyRendererFlushResult(const RenderFlushRequest& request,
+                                              const RendererFlushResult& result)
 {
+  InvalidateOutputShadowLocked();
   switch (request.reason)
   {
     case RenderFlushReason::TIMELINE_INVALIDATION:
@@ -3909,17 +3837,15 @@ void CRenderManager::ApplyRendererFlushResult(
   }
   m_presentstep = PRESENT_IDLE;
 
-  CLog::LogF(LOGDEBUG,
-             "FLUSHRECONCILE begin current={} past={} retiring={}",
-             GetCurrentPresentation().ToString(),
-             GetPastPresentation().ToString(),
+  CLog::LogF(LOGDEBUG, "FLUSHRECONCILE begin current={} past={} retiring={}",
+             GetCurrentPresentation().ToString(), GetPastPresentation().ToString(),
              CountSlots(RenderSlotState::RETIRING));
 
-  auto apply = [&](PresentationFrame& frame, const char* state, bool restoreReserved) {
+  auto apply = [&](PresentationFrame& frame, const char* state, bool restoreReserved)
+  {
     const RenderFrameHandle handle = frame.handle;
 
-    if (!handle.QueueIndexValid(m_QueueSize) ||
-        !handle.HasGeneration())
+    if (!handle.QueueIndexValid(m_QueueSize) || !handle.HasGeneration())
     {
       return;
     }
@@ -3950,8 +3876,7 @@ void CRenderManager::ApplyRendererFlushResult(
 
     if (!slot.presentation.has_value())
     {
-      CLog::LogF(LOGERROR,
-                 "SLOTREGISTRY flush found RETIRING slot without presentation slot={}",
+      CLog::LogF(LOGERROR, "SLOTREGISTRY flush found RETIRING slot without presentation slot={}",
                  index);
       continue;
     }
@@ -3961,15 +3886,12 @@ void CRenderManager::ApplyRendererFlushResult(
 
     if (!IsFlushSlotComplete(result, handle))
     {
-      CLog::LogF(LOGWARNING,
-                 "FLUSHRECONCILE retained incomplete RETIRING frame={}",
+      CLog::LogF(LOGWARNING, "FLUSHRECONCILE retained incomplete RETIRING frame={}",
                  retiringFrame.ToString());
       continue;
     }
 
-    CLog::LogF(LOGDEBUG,
-               "FLUSHRECONCILE completed RETIRING frame={}",
-               retiringFrame.ToString());
+    CLog::LogF(LOGDEBUG, "FLUSHRECONCILE completed RETIRING frame={}", retiringFrame.ToString());
 
     ReleaseRetiringFrame(retiringFrame);
   }
@@ -3994,10 +3916,7 @@ void CRenderManager::LogPresentationState(const char* reason)
 {
   std::unique_lock lock(m_presentlock);
 
-  CLog::LogF(LOGWARNING,
-             "PRESENTATIONSTATE reason={} {}",
-             reason,
-             GetRenderBufferState());
+  CLog::LogF(LOGWARNING, "PRESENTATIONSTATE reason={} {}", reason, GetRenderBufferState());
 }
 
 std::string CRenderManager::GetRenderBufferState() const
@@ -4032,8 +3951,7 @@ std::string CRenderManager::GetRenderBufferState() const
   for (int index = 1; index < m_QueueSize; ++index)
   {
     const RenderSlotRecord& slot = m_slots[index];
-    if (slot.state != RenderSlotState::RETIRING ||
-        !slot.presentation.has_value())
+    if (slot.state != RenderSlotState::RETIRING || !slot.presentation.has_value())
     {
       continue;
     }
@@ -4059,31 +3977,14 @@ std::string CRenderManager::GetRenderBufferState() const
       "dvdClock={:.3f} absoluteClock={:.3f} clockSpeed={:.6f} clockPaused={} "
       "vsyncAdjust={:.3f} clockSync={} "
       "frameMove={} prepare={} flip={} render={}",
-      free,
-      queued,
-      retiring,
-      GetCurrentPresentation().ToString(),
-      GetPastPresentation().ToString(),
-      static_cast<int>(m_presentstep),
-      m_bRenderGUI,
-      static_cast<bool>(m_showVideo),
-      m_forceNext,
-      m_lastRenderPts,
-      m_lastNextFramePts,
-      m_lastRenderPts - m_lastNextFramePts,
-      dvdClock,
-      absoluteClock,
-      clockSpeed,
-      playbackClockPaused,
-      vsyncAdjust,
-      clockSyncEnabled,
-      m_frameMoveCount,
-      m_prepareNextRenderCount,
-      m_presentFlipCount,
-      m_renderCount);
+      free, queued, retiring, GetCurrentPresentation().ToString(), GetPastPresentation().ToString(),
+      static_cast<int>(m_presentstep), m_bRenderGUI, static_cast<bool>(m_showVideo), m_forceNext,
+      m_lastRenderPts, m_lastNextFramePts, m_lastRenderPts - m_lastNextFramePts, dvdClock,
+      absoluteClock, clockSpeed, playbackClockPaused, vsyncAdjust, clockSyncEnabled,
+      m_frameMoveCount, m_prepareNextRenderCount, m_presentFlipCount, m_renderCount);
 }
 
-bool CRenderManager::GetStats(int &lateframes, double &pts, int &queued, int &discard)
+bool CRenderManager::GetStats(int& lateframes, double& pts, int& queued, int& discard)
 {
   std::unique_lock lock(m_presentlock);
   lateframes = m_lateframes / 10;

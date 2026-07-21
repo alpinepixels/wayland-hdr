@@ -7,6 +7,7 @@
  */
 
 #include "cores/VideoPlayer/VideoColorPolicy.h"
+#include "cores/VideoPlayer/VideoColorRenderExecution.h"
 #include "utils/HDRCapabilities.h"
 
 #include <gtest/gtest.h>
@@ -138,6 +139,7 @@ DisplayColorCapabilities HdrDisplay()
   display.hdrEnabled = true;
   display.pqBt2020 = true;
   display.peakLuminanceNits = 1000.0F;
+  display.luminanceSource = HdrOutputLuminanceSource::ACTIVE_DISPLAY;
   return display;
 }
 
@@ -261,6 +263,51 @@ TEST(TestVideoColorPolicy, Hdr10DirectToneMappedAndUnsupportedPathsAreDistinct)
   EXPECT_EQ(result.reason, PolicyReason::TONE_MAPPING_UNAVAILABLE);
 }
 
+TEST(TestVideoColorPolicy, QualifiedPqOutputsOwnDisplayLuminanceContract)
+{
+  auto display = HdrDisplay();
+  display.minimumLuminanceNits = 0.001F;
+
+  for (const auto classification :
+       {VideoSourceClassification::HDR10, VideoSourceClassification::DOLBY_VISION_PROFILE_5})
+  {
+    const auto result = Resolve(Source(classification), Renderer(), display);
+    EXPECT_EQ(result.disposition, PolicyDisposition::SUPPORTED);
+    EXPECT_EQ(result.desiredOutput.encoding, OutputEncoding::PQ_BT2020);
+    EXPECT_EQ(result.desiredOutput.mode, VideoOutputMode::HDR_PQ);
+    EXPECT_EQ(result.desiredOutput.luminanceSource, HdrOutputLuminanceSource::ACTIVE_DISPLAY);
+    ASSERT_TRUE(result.desiredOutput.minimumLuminanceNits);
+    EXPECT_FLOAT_EQ(*result.desiredOutput.minimumLuminanceNits, 0.001F);
+    ASSERT_TRUE(result.desiredOutput.targetPeakLuminanceNits);
+    EXPECT_FLOAT_EQ(*result.desiredOutput.targetPeakLuminanceNits, 1000.0F);
+  }
+}
+
+TEST(TestVideoColorPolicy, MissingPqTargetLuminanceIsExplicitlyUnsupported)
+{
+  auto display = HdrDisplay();
+  display.peakLuminanceNits.reset();
+  display.luminanceSource = HdrOutputLuminanceSource::NONE;
+  auto settings = Settings();
+  settings.toneMapMethod = VideoToneMapMethod::OFF;
+
+  const auto result =
+      Resolve(Source(VideoSourceClassification::HDR10), Renderer(), display, settings);
+  EXPECT_EQ(result.disposition, PolicyDisposition::UNSUPPORTED);
+  EXPECT_EQ(result.reason, PolicyReason::HDR_TARGET_LUMINANCE_UNAVAILABLE);
+  EXPECT_EQ(result.desiredOutput.encoding, OutputEncoding::INVALID);
+  EXPECT_EQ(result.desiredOutput.mode, VideoOutputMode::INVALID);
+}
+
+TEST(TestVideoColorPolicy, SdrOutputNeverInheritsHdrDisplayLuminance)
+{
+  const auto result = Resolve(Source(VideoSourceClassification::SDR));
+  EXPECT_EQ(result.desiredOutput.mode, VideoOutputMode::SDR);
+  EXPECT_FALSE(result.desiredOutput.minimumLuminanceNits);
+  EXPECT_FALSE(result.desiredOutput.targetPeakLuminanceNits);
+  EXPECT_EQ(result.desiredOutput.luminanceSource, HdrOutputLuminanceSource::NONE);
+}
+
 TEST(TestVideoColorPolicy, Hdr10PlusProcessingNativeAndStaticFallbackAreExplicit)
 {
   auto source = Source(VideoSourceClassification::HDR10_PLUS);
@@ -302,7 +349,9 @@ TEST(TestVideoColorPolicy, HlgRequiresAProvenNativeOrConversionPath)
   EXPECT_EQ(result.processing.toneMap, ToneMapMode::HLG_TO_PQ);
   EXPECT_EQ(result.desiredOutput.encoding, OutputEncoding::PQ_BT2020);
 
-  result = Resolve(source, Renderer(), SdrDisplay());
+  auto noToneMap = Settings();
+  noToneMap.toneMapMethod = VideoToneMapMethod::OFF;
+  result = Resolve(source, Renderer(), SdrDisplay(), noToneMap);
   EXPECT_EQ(result.processing.toneMap, ToneMapMode::HLG_TO_SDR);
 
   auto renderer = Renderer();
@@ -316,10 +365,35 @@ TEST(TestVideoColorPolicy, Profile5RequiresUsableRpuAndMandatoryReshape)
 {
   auto source = Source(VideoSourceClassification::DOLBY_VISION_PROFILE_5);
   auto result = Resolve(source);
+  EXPECT_EQ(result.disposition, PolicyDisposition::SUPPORTED);
   EXPECT_EQ(result.processing.path, ProcessingPath::COLOR_PROCESSOR);
   EXPECT_EQ(result.processing.dolbyVisionReshape, DolbyVisionReshapeMode::REQUIRED);
+  EXPECT_EQ(result.processing.dynamicMetadata, DynamicMetadataMode::PROCESS);
+  EXPECT_TRUE(IsVideoColorProcessingStateValid(result.processing));
   EXPECT_EQ(result.processing.fallback.mode, VideoColorFallbackMode::NONE);
+  EXPECT_EQ(result.processing.fallback.allowedTriggers, VideoColorFallbackTrigger::NONE);
+  EXPECT_EQ(result.desiredOutput.encoding, OutputEncoding::PQ_BT2020);
   EXPECT_NE(result.desiredOutput.encoding, OutputEncoding::NATIVE_DOLBY_VISION);
+
+  VideoColorRenderRequest request;
+  request.identity = {1, 2, 3};
+  request.handle = {1, 4};
+  request.source = source;
+  request.processing = result.processing;
+  request.desiredOutput = result.desiredOutput;
+  request.disposition = result.disposition;
+  request.reason = result.reason;
+  request.rendererGeneration = result.rendererGeneration;
+  request.displayGeneration = result.displayGeneration;
+  request.settingsGeneration = result.settingsGeneration;
+  request.importedLayout = {
+      2, 2, {{{1, 0, 0}, {2, 1, 1}, {}}}, {10, 16, 6, VideoSamplePacking::MSB_ALIGNED}};
+  EXPECT_TRUE(ValidateVideoColorRenderRequest(request, request.handle, request.identity));
+
+  request.processing = {};
+  EXPECT_EQ(GetVideoColorProcessingInvalidReason(request.processing),
+            VideoColorProcessingInvalidReason::PROCESSING_PATH_UNSPECIFIED);
+  EXPECT_FALSE(ValidateVideoColorRenderRequest(request, request.handle, request.identity));
 
   for (const auto [status, reason] :
        {std::pair{DynamicMetadataStatus::ABSENT, PolicyReason::DV_RPU_ABSENT},
@@ -341,7 +415,14 @@ TEST(TestVideoColorPolicy, Profile5RequiresUsableRpuAndMandatoryReshape)
   auto renderer = Renderer();
   renderer.dolbyVision = DolbyVisionProcessingCapability::NONE;
   result = Resolve(source, renderer);
+  EXPECT_EQ(result.disposition, PolicyDisposition::UNSUPPORTED);
   EXPECT_EQ(result.reason, PolicyReason::MANDATORY_DV_RESHAPE_UNAVAILABLE);
+
+  auto noP5ToneMap = Settings();
+  noP5ToneMap.toneMapMethod = VideoToneMapMethod::OFF;
+  result = Resolve(source, Renderer(), SdrDisplay(), noP5ToneMap);
+  EXPECT_EQ(result.disposition, PolicyDisposition::UNSUPPORTED);
+  EXPECT_EQ(result.reason, PolicyReason::TONE_MAPPING_UNAVAILABLE);
 }
 
 TEST(TestVideoColorPolicy, Profile5NativePathIsExplicit)
@@ -475,12 +556,16 @@ TEST(TestVideoColorPolicy, CapabilityAdapterDoesNotInferNativeHlg)
   EXPECT_TRUE(snapshot.hdr10Plus);
   EXPECT_TRUE(snapshot.nativeDolbyVision);
 
-  snapshot = MakeDisplayColorCapabilities(capabilities, 43, true,
-                                          HlgOutputCapability::NATIVE_END_TO_END, 750.0F);
+  snapshot =
+      MakeDisplayColorCapabilities(capabilities, 43, true, HlgOutputCapability::NATIVE_END_TO_END,
+                                   750.0F, 0.005F, HdrOutputLuminanceSource::ACTIVE_DISPLAY);
   EXPECT_EQ(snapshot.hlg, HlgOutputCapability::NATIVE_END_TO_END);
   EXPECT_EQ(snapshot.generation, 43U);
   ASSERT_TRUE(snapshot.peakLuminanceNits);
   EXPECT_FLOAT_EQ(*snapshot.peakLuminanceNits, 750.0F);
+  ASSERT_TRUE(snapshot.minimumLuminanceNits);
+  EXPECT_FLOAT_EQ(*snapshot.minimumLuminanceNits, 0.005F);
+  EXPECT_EQ(snapshot.luminanceSource, HdrOutputLuminanceSource::ACTIVE_DISPLAY);
 }
 
 TEST(TestVideoColorPolicy, GenerationChangesAreReflectedWithoutChangingPolicy)

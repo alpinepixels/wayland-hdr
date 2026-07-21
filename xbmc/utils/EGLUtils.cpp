@@ -17,7 +17,10 @@
 #include "utils/Geometry.h"
 #include "utils/Map.h"
 
+#include <limits>
+#include <mutex>
 #include <string_view>
+#include <vector>
 
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
@@ -185,11 +188,147 @@ bool CEGLContextUtils::IsPlatformSupported() const
 
 CEGLContextUtils::~CEGLContextUtils()
 {
-  Destroy();
+  const auto status = Destroy();
+  if (!IsCompleteDestroyResult(status))
+  {
+    CLog::Log(LOGERROR, "EGL cleanup deferred after owner destruction, status={}",
+              static_cast<int>(status));
+    TransferCleanupOwnership();
+    // Retry once on the EGL owner thread. Persistent driver failures remain explicitly owned by
+    // the process-lifetime registry instead of being cleared or terminating Kodi.
+    RetryDeferredCleanup();
+  }
+}
+
+namespace
+{
+struct DeferredEglCleanup
+{
+  EGLDisplay display{EGL_NO_DISPLAY};
+  EGLSurface surface{EGL_NO_SURFACE};
+  EGLContext context{EGL_NO_CONTEXT};
+  EGLContext uploadContext{EGL_NO_CONTEXT};
+  std::function<EGLBoolean(EGLDisplay)> terminate;
+  std::function<EGLBoolean(EGLDisplay, EGLSurface, EGLSurface, EGLContext)> makeCurrent;
+  std::function<EGLBoolean(EGLDisplay, EGLContext)> destroyContext;
+  std::function<EGLBoolean(EGLDisplay, EGLSurface)> destroySurface;
+  std::function<bool()> canCleanup;
+};
+
+std::mutex& DeferredEglCleanupMutex()
+{
+  static auto* mutex = new std::mutex;
+  return *mutex;
+}
+
+std::vector<DeferredEglCleanup>& DeferredEglCleanups()
+{
+  // The registry deliberately outlives window-system owners. Entries retain exact EGL ownership
+  // after a driver refuses cleanup; they are never converted into apparent successful teardown.
+  static auto* cleanups = new std::vector<DeferredEglCleanup>;
+  return *cleanups;
+}
+} // namespace
+
+void CEGLContextUtils::TransferCleanupOwnership()
+{
+  if (m_eglDisplay == EGL_NO_DISPLAY && m_eglSurface == EGL_NO_SURFACE &&
+      m_eglContext == EGL_NO_CONTEXT && m_eglUploadContext == EGL_NO_CONTEXT)
+    return;
+
+  std::scoped_lock lock(DeferredEglCleanupMutex());
+  const std::weak_ptr lifetime{m_displayLifetimeState};
+  DeferredEglCleanups().push_back({m_eglDisplay, m_eglSurface, m_eglContext, m_eglUploadContext,
+                                   std::move(m_terminateDisplay), std::move(m_makeCurrent),
+                                   std::move(m_destroyContext), std::move(m_destroySurface),
+                                   [lifetime]
+                                   {
+                                     const auto state = lifetime.lock();
+                                     if (!state)
+                                       return true;
+                                     std::scoped_lock stateLock(state->mutex);
+                                     return state->activeQueries == 0;
+                                   }});
+  m_eglDisplay = EGL_NO_DISPLAY;
+  m_eglSurface = EGL_NO_SURFACE;
+  m_eglContext = EGL_NO_CONTEXT;
+  m_eglUploadContext = EGL_NO_CONTEXT;
+}
+
+void CEGLContextUtils::RetryDeferredCleanup()
+{
+  std::scoped_lock lock(DeferredEglCleanupMutex());
+  auto& cleanups = DeferredEglCleanups();
+  for (auto cleanup = cleanups.begin(); cleanup != cleanups.end();)
+  {
+    if (!cleanup->canCleanup())
+    {
+      ++cleanup;
+      continue;
+    }
+
+    if (cleanup->context != EGL_NO_CONTEXT)
+    {
+      if (cleanup->makeCurrent(cleanup->display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT) !=
+              EGL_TRUE ||
+          cleanup->destroyContext(cleanup->display, cleanup->context) != EGL_TRUE)
+      {
+        ++cleanup;
+        continue;
+      }
+      cleanup->context = EGL_NO_CONTEXT;
+    }
+    if (cleanup->uploadContext != EGL_NO_CONTEXT)
+    {
+      if (cleanup->destroyContext(cleanup->display, cleanup->uploadContext) != EGL_TRUE)
+      {
+        ++cleanup;
+        continue;
+      }
+      cleanup->uploadContext = EGL_NO_CONTEXT;
+    }
+    if (cleanup->surface != EGL_NO_SURFACE)
+    {
+      if (cleanup->makeCurrent(cleanup->display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT) !=
+              EGL_TRUE ||
+          cleanup->destroySurface(cleanup->display, cleanup->surface) != EGL_TRUE)
+      {
+        ++cleanup;
+        continue;
+      }
+      cleanup->surface = EGL_NO_SURFACE;
+    }
+    if (cleanup->display != EGL_NO_DISPLAY && cleanup->terminate(cleanup->display) != EGL_TRUE)
+    {
+      ++cleanup;
+      continue;
+    }
+    cleanup = cleanups.erase(cleanup);
+  }
+}
+
+std::size_t CEGLContextUtils::DeferredCleanupCountForTest()
+{
+  std::scoped_lock lock(DeferredEglCleanupMutex());
+  return DeferredEglCleanups().size();
+}
+
+void CEGLContextUtils::RecordCleanupFailure(DisplayLifetimeOperationStatus status)
+{
+  std::scoped_lock lock(m_displayLifetimeState->mutex);
+  m_displayLifetimeState->status = DisplayLifetimeStatus::TERMINAL_FAULT;
+  m_displayLifetimeState->activeGeneration = 0;
+  m_displayLifetimeState->lastFailure = status;
 }
 
 bool CEGLContextUtils::CreateDisplay(EGLNativeDisplayType nativeDisplay)
 {
+  {
+    std::scoped_lock lock(m_displayLifetimeState->mutex);
+    if (m_displayLifetimeState->status == DisplayLifetimeStatus::TERMINATING ||
+        m_displayLifetimeState->status == DisplayLifetimeStatus::TERMINAL_FAULT)
+      return false;
+  }
   if (m_eglDisplay != EGL_NO_DISPLAY)
   {
     throw std::logic_error("Do not call CreateDisplay when display has already been created");
@@ -207,6 +346,12 @@ bool CEGLContextUtils::CreateDisplay(EGLNativeDisplayType nativeDisplay)
 
 bool CEGLContextUtils::CreatePlatformDisplay(void* nativeDisplay, EGLNativeDisplayType nativeDisplayLegacy)
 {
+  {
+    std::scoped_lock lock(m_displayLifetimeState->mutex);
+    if (m_displayLifetimeState->status == DisplayLifetimeStatus::TERMINATING ||
+        m_displayLifetimeState->status == DisplayLifetimeStatus::TERMINAL_FAULT)
+      return false;
+  }
   if (m_eglDisplay != EGL_NO_DISPLAY)
   {
     throw std::logic_error("Do not call CreateDisplay when display has already been created");
@@ -223,7 +368,8 @@ bool CEGLContextUtils::CreatePlatformDisplay(void* nativeDisplay, EGLNativeDispl
     auto getPlatformDisplayEXT = CEGLUtils::GetRequiredProcAddress<PFNEGLGETPLATFORMDISPLAYEXTPROC>("eglGetPlatformDisplayEXT");
     m_eglDisplay = getPlatformDisplayEXT(m_platform, nativeDisplay, nullptr);
 
-    if (m_eglDisplay == EGL_NO_DISPLAY)
+    if (m_eglDisplay == EGL_NO_DISPLAY && m_eglSurface == EGL_NO_SURFACE &&
+        m_eglContext == EGL_NO_CONTEXT && m_eglUploadContext == EGL_NO_CONTEXT)
     {
       CEGLUtils::Log(LOGERROR, "failed to get platform display");
       return false;
@@ -241,10 +387,20 @@ bool CEGLContextUtils::CreatePlatformDisplay(void* nativeDisplay, EGLNativeDispl
 
 bool CEGLContextUtils::InitializeDisplay(EGLint renderingApi)
 {
+  {
+    std::scoped_lock lock(m_displayLifetimeState->mutex);
+    if (m_displayLifetimeState->status == DisplayLifetimeStatus::ACTIVE ||
+        m_displayLifetimeState->status == DisplayLifetimeStatus::TERMINATING ||
+        m_displayLifetimeState->status == DisplayLifetimeStatus::TERMINAL_FAULT)
+      return false;
+  }
   if (!eglInitialize(m_eglDisplay, nullptr, nullptr))
   {
     CEGLUtils::Log(LOGERROR, "failed to initialize EGL display");
-    Destroy();
+    const auto cleanup = Destroy();
+    if (!IsCompleteDestroyResult(cleanup))
+      CLog::Log(LOGERROR, "EGL initialization cleanup failed, status={}",
+                static_cast<int>(cleanup));
     return false;
   }
 
@@ -264,15 +420,142 @@ bool CEGLContextUtils::InitializeDisplay(EGLint renderingApi)
   if (eglBindAPI(renderingApi) != EGL_TRUE)
   {
     CEGLUtils::Log(LOGERROR, "failed to bind EGL API");
-    Destroy();
+    const auto cleanup = Destroy();
+    if (!IsCompleteDestroyResult(cleanup))
+      CLog::Log(LOGERROR, "EGL API binding cleanup failed, status={}", static_cast<int>(cleanup));
+    return false;
+  }
+
+  if (!ActivateDisplayLifetime())
+  {
+    CEGLUtils::Log(LOGERROR, "failed to allocate EGL display lifetime generation");
+    const auto cleanup = Destroy();
+    if (!IsCompleteDestroyResult(cleanup))
+      CLog::Log(LOGERROR, "EGL lifetime cleanup failed, status={}", static_cast<int>(cleanup));
     return false;
   }
 
   return true;
 }
 
+bool CEGLContextUtils::ActivateDisplayLifetime()
+{
+  std::scoped_lock lock(m_displayLifetimeState->mutex);
+  if (m_eglDisplay == EGL_NO_DISPLAY ||
+      m_displayLifetimeState->status == DisplayLifetimeStatus::ACTIVE ||
+      m_displayLifetimeState->status == DisplayLifetimeStatus::TERMINATING)
+    return false;
+  if (m_displayLifetimeState->lastGeneration == std::numeric_limits<uint64_t>::max())
+  {
+    m_displayLifetimeState->status = DisplayLifetimeStatus::GENERATION_EXHAUSTED;
+    m_displayLifetimeState->lastFailure = DisplayLifetimeOperationStatus::GENERATION_EXHAUSTED;
+    return false;
+  }
+
+  m_displayLifetimeState->activeGeneration = ++m_displayLifetimeState->lastGeneration;
+  m_displayLifetimeState->status = DisplayLifetimeStatus::ACTIVE;
+  m_displayLifetimeState->lastFailure = DisplayLifetimeOperationStatus::SUCCESS;
+  return true;
+}
+
+CEGLContextUtils::DisplayLifetimeSnapshot CEGLContextUtils::GetDisplayLifetimeSnapshot() const
+{
+  std::scoped_lock lock(m_displayLifetimeState->mutex);
+  return {m_displayLifetimeState->status, m_displayLifetimeState->activeGeneration};
+}
+
+CEGLContextUtils::DisplayLifetimeOperationStatus CEGLContextUtils::GetLastDestroyStatus() const
+{
+  std::scoped_lock lock(m_displayLifetimeState->mutex);
+  return m_displayLifetimeState->lastFailure;
+}
+
+bool CEGLContextUtils::IsDisplayOperational() const
+{
+  std::scoped_lock lock(m_displayLifetimeState->mutex);
+  return m_displayLifetimeState->status == DisplayLifetimeStatus::ACTIVE &&
+         m_eglDisplay != EGL_NO_DISPLAY;
+}
+
+CEGLContextUtils::DisplayReadLease CEGLContextUtils::AcquireDisplayReadLease(
+    uint64_t expectedGeneration) const
+{
+  std::scoped_lock lock(m_displayLifetimeState->mutex);
+  if (m_displayLifetimeState->status != DisplayLifetimeStatus::ACTIVE ||
+      m_eglDisplay == EGL_NO_DISPLAY)
+  {
+    return {m_displayLifetimeState, EGL_NO_DISPLAY, 0, m_displayLifetimeState->status};
+  }
+  if (expectedGeneration == 0 || expectedGeneration != m_displayLifetimeState->activeGeneration)
+  {
+    return {m_displayLifetimeState, EGL_NO_DISPLAY, m_displayLifetimeState->activeGeneration,
+            DisplayLifetimeStatus::STALE_GENERATION};
+  }
+  ++m_displayLifetimeState->activeQueries;
+  ++m_displayLifetimeState->threadQueries[std::this_thread::get_id()];
+  return {m_displayLifetimeState, m_eglDisplay, m_displayLifetimeState->activeGeneration,
+          DisplayLifetimeStatus::ACTIVE};
+}
+
+CEGLContextUtils::DisplayReadLease::DisplayReadLease(DisplayReadLease&& other) noexcept
+  : m_state(std::move(other.m_state)),
+    m_display(other.m_display),
+    m_generation(other.m_generation),
+    m_status(other.m_status),
+    m_ownerThread(other.m_ownerThread)
+{
+  other.m_display = EGL_NO_DISPLAY;
+  other.m_generation = 0;
+  other.m_status = DisplayLifetimeStatus::INACTIVE;
+  other.m_ownerThread = {};
+}
+
+CEGLContextUtils::DisplayReadLease& CEGLContextUtils::DisplayReadLease::operator=(
+    DisplayReadLease&& other) noexcept
+{
+  if (this != &other)
+  {
+    Release();
+    m_state = std::move(other.m_state);
+    m_display = other.m_display;
+    m_generation = other.m_generation;
+    m_status = other.m_status;
+    m_ownerThread = other.m_ownerThread;
+    other.m_display = EGL_NO_DISPLAY;
+    other.m_generation = 0;
+    other.m_status = DisplayLifetimeStatus::INACTIVE;
+    other.m_ownerThread = {};
+  }
+  return *this;
+}
+
+CEGLContextUtils::DisplayReadLease::~DisplayReadLease()
+{
+  Release();
+}
+
+void CEGLContextUtils::DisplayReadLease::Release()
+{
+  if (!m_state || m_display == EGL_NO_DISPLAY)
+    return;
+
+  std::scoped_lock lock(m_state->mutex);
+  auto owner = m_state->threadQueries.find(m_ownerThread);
+  if (owner != m_state->threadQueries.end())
+  {
+    if (--owner->second == 0)
+      m_state->threadQueries.erase(owner);
+  }
+  if (m_state->activeQueries > 0 && --m_state->activeQueries == 0)
+    m_state->drained.notify_all();
+  m_display = EGL_NO_DISPLAY;
+  m_generation = 0;
+}
+
 bool CEGLContextUtils::ChooseConfig(EGLint renderableType, EGLint visualId, bool hdr, int alpha)
 {
+  if (!IsDisplayOperational())
+    return false;
   EGLint numMatched{0};
 
   if (m_eglDisplay == EGL_NO_DISPLAY)
@@ -305,11 +588,12 @@ bool CEGLContextUtils::ChooseConfig(EGLint renderableType, EGLint visualId, bool
 
   const char* errorMsg = nullptr;
 
-  if (eglChooseConfig(m_eglDisplay, attribs.Get(), nullptr, 0, &numMatched) != EGL_TRUE)
+  if (m_chooseConfig(m_eglDisplay, attribs.Get(), nullptr, 0, &numMatched) != EGL_TRUE)
     errorMsg = "failed to query number of EGL configs";
 
   std::vector<EGLConfig> eglConfigs(numMatched);
-  if (eglChooseConfig(m_eglDisplay, attribs.Get(), eglConfigs.data(), numMatched, &numMatched) != EGL_TRUE)
+  if (m_chooseConfig(m_eglDisplay, attribs.Get(), eglConfigs.data(), numMatched, &numMatched) !=
+      EGL_TRUE)
     errorMsg = "failed to find EGL configs with appropriate attributes";
 
   if (errorMsg)
@@ -317,7 +601,10 @@ bool CEGLContextUtils::ChooseConfig(EGLint renderableType, EGLint visualId, bool
     if (!hdr)
     {
       CEGLUtils::Log(LOGERROR, errorMsg);
-      Destroy();
+      const auto cleanup = Destroy();
+      if (!IsCompleteDestroyResult(cleanup))
+        CLog::Log(LOGERROR, "EGL config failure cleanup failed, status={}",
+                  static_cast<int>(cleanup));
     }
     else
       CEGLUtils::Log(LOGINFO, errorMsg);
@@ -373,6 +660,8 @@ EGLint CEGLContextUtils::GetConfigAttrib(EGLint attribute) const
 
 bool CEGLContextUtils::CreateContext(CEGLAttributesVec contextAttribs)
 {
+  if (!IsDisplayOperational())
+    return false;
   if (m_eglContext != EGL_NO_CONTEXT)
   {
     throw std::logic_error("Do not call CreateContext when context has already been created");
@@ -433,6 +722,8 @@ bool CEGLContextUtils::CreateContext(CEGLAttributesVec contextAttribs)
 
 bool CEGLContextUtils::BindContext()
 {
+  if (!IsDisplayOperational())
+    return false;
   if (m_eglDisplay == EGL_NO_DISPLAY || m_eglSurface == EGL_NO_SURFACE || m_eglContext == EGL_NO_CONTEXT)
   {
     throw std::logic_error("Activating an EGLContext requires display, surface, and context");
@@ -458,6 +749,8 @@ void CEGLContextUtils::SurfaceAttrib()
 
 void CEGLContextUtils::SurfaceAttrib(EGLint attribute, EGLint value)
 {
+  if (!IsDisplayOperational())
+    return;
   if (eglSurfaceAttrib(m_eglDisplay, m_eglSurface, attribute, value) != EGL_TRUE)
   {
     CEGLUtils::Log(LOGERROR, "failed to set EGL_BUFFER_PRESERVED swap behavior");
@@ -466,6 +759,8 @@ void CEGLContextUtils::SurfaceAttrib(EGLint attribute, EGLint value)
 
 bool CEGLContextUtils::CreateSurface(EGLNativeWindowType nativeWindow, EGLint HDRcolorSpace /* = EGL_NONE */)
 {
+  if (!IsDisplayOperational())
+    return false;
   if (m_eglDisplay == EGL_NO_DISPLAY)
   {
     throw std::logic_error("Creating a surface requires a display");
@@ -503,6 +798,8 @@ bool CEGLContextUtils::CreatePlatformSurface(void* nativeWindow,
                                              EGLNativeWindowType nativeWindowLegacy,
                                              EGLint HDRcolorSpace)
 {
+  if (!IsDisplayOperational())
+    return false;
   if (m_eglDisplay == EGL_NO_DISPLAY)
   {
     throw std::logic_error("Creating a surface requires a display");
@@ -549,48 +846,113 @@ bool CEGLContextUtils::CreatePlatformSurface(void* nativeWindow,
   return true;
 }
 
-void CEGLContextUtils::Destroy()
+CEGLContextUtils::DisplayLifetimeOperationStatus CEGLContextUtils::Destroy()
 {
-  DestroyContext();
-  DestroySurface();
+  bool preserveGenerationExhaustion{false};
+  {
+    std::unique_lock lock(m_displayLifetimeState->mutex);
+    if (m_displayLifetimeState->status == DisplayLifetimeStatus::TERMINATING)
+      return DisplayLifetimeOperationStatus::ALREADY_TERMINATING;
+    if (m_displayLifetimeState->threadQueries.contains(std::this_thread::get_id()))
+      return DisplayLifetimeOperationStatus::LEASE_HELD_BY_CALLER;
+    if (m_eglDisplay == EGL_NO_DISPLAY)
+    {
+      if (m_displayLifetimeState->status != DisplayLifetimeStatus::GENERATION_EXHAUSTED)
+        m_displayLifetimeState->status = DisplayLifetimeStatus::INACTIVE;
+      m_displayLifetimeState->activeGeneration = 0;
+      return DisplayLifetimeOperationStatus::ALREADY_INACTIVE;
+    }
 
+    preserveGenerationExhaustion =
+        m_displayLifetimeState->status == DisplayLifetimeStatus::GENERATION_EXHAUSTED;
+
+    // This transition is the invalidation linearization point. New leases are rejected before
+    // waiting for queries admitted by the preceding ACTIVE generation.
+    m_displayLifetimeState->status = DisplayLifetimeStatus::TERMINATING;
+    m_displayLifetimeState->activeGeneration = 0;
+    m_displayLifetimeState->drained.wait(lock, [state = m_displayLifetimeState]
+                                         { return state->activeQueries == 0; });
+  }
+
+  if (!DestroyContext())
+  {
+    std::scoped_lock lock(m_displayLifetimeState->mutex);
+    m_displayLifetimeState->status = DisplayLifetimeStatus::TERMINAL_FAULT;
+    m_displayLifetimeState->lastFailure = DisplayLifetimeOperationStatus::CONTEXT_CLEANUP_FAILED;
+    return m_displayLifetimeState->lastFailure;
+  }
+  if (!DestroySurface())
+  {
+    std::scoped_lock lock(m_displayLifetimeState->mutex);
+    m_displayLifetimeState->status = DisplayLifetimeStatus::TERMINAL_FAULT;
+    m_displayLifetimeState->lastFailure = DisplayLifetimeOperationStatus::SURFACE_CLEANUP_FAILED;
+    return m_displayLifetimeState->lastFailure;
+  }
+
+  bool terminated{true};
   if (m_eglDisplay != EGL_NO_DISPLAY)
   {
-    eglTerminate(m_eglDisplay);
-    m_eglDisplay = EGL_NO_DISPLAY;
+    terminated = m_terminateDisplay(m_eglDisplay) == EGL_TRUE;
+    if (terminated)
+      m_eglDisplay = EGL_NO_DISPLAY;
   }
+
+  std::scoped_lock lock(m_displayLifetimeState->mutex);
+  m_displayLifetimeState->status = !terminated ? DisplayLifetimeStatus::TERMINAL_FAULT
+                                   : preserveGenerationExhaustion
+                                       ? DisplayLifetimeStatus::GENERATION_EXHAUSTED
+                                       : DisplayLifetimeStatus::INACTIVE;
+  m_displayLifetimeState->lastFailure =
+      !terminated                    ? DisplayLifetimeOperationStatus::TERMINATION_FAILED
+      : preserveGenerationExhaustion ? DisplayLifetimeOperationStatus::GENERATION_EXHAUSTED
+                                     : DisplayLifetimeOperationStatus::SUCCESS;
+  return m_displayLifetimeState->lastFailure;
 }
 
-void CEGLContextUtils::DestroyContext()
+bool CEGLContextUtils::DestroyContext()
 {
   if (m_eglContext != EGL_NO_CONTEXT)
   {
-    eglMakeCurrent(m_eglDisplay, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
-    eglDestroyContext(m_eglDisplay, m_eglContext);
+    if (m_makeCurrent(m_eglDisplay, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT) != EGL_TRUE ||
+        m_destroyContext(m_eglDisplay, m_eglContext) != EGL_TRUE)
+    {
+      RecordCleanupFailure(DisplayLifetimeOperationStatus::CONTEXT_CLEANUP_FAILED);
+      return false;
+    }
     m_eglContext = EGL_NO_CONTEXT;
   }
 
   if (m_eglUploadContext)
   {
-    eglDestroyContext(m_eglDisplay, m_eglUploadContext);
+    if (m_destroyContext(m_eglDisplay, m_eglUploadContext) != EGL_TRUE)
+    {
+      RecordCleanupFailure(DisplayLifetimeOperationStatus::CONTEXT_CLEANUP_FAILED);
+      return false;
+    }
     m_eglUploadContext = EGL_NO_CONTEXT;
   }
+  return true;
 }
 
-void CEGLContextUtils::DestroySurface()
+bool CEGLContextUtils::DestroySurface()
 {
   if (m_eglSurface != EGL_NO_SURFACE)
   {
-    eglMakeCurrent(m_eglDisplay, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
-    eglDestroySurface(m_eglDisplay, m_eglSurface);
+    if (m_makeCurrent(m_eglDisplay, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT) != EGL_TRUE ||
+        m_destroySurface(m_eglDisplay, m_eglSurface) != EGL_TRUE)
+    {
+      RecordCleanupFailure(DisplayLifetimeOperationStatus::SURFACE_CLEANUP_FAILED);
+      return false;
+    }
     m_eglSurface = EGL_NO_SURFACE;
   }
+  return true;
 }
 
 
 bool CEGLContextUtils::SetVSync(bool enable)
 {
-  if (m_eglDisplay == EGL_NO_DISPLAY)
+  if (!IsDisplayOperational())
   {
     return false;
   }
@@ -600,7 +962,7 @@ bool CEGLContextUtils::SetVSync(bool enable)
 
 bool CEGLContextUtils::TrySwapBuffers()
 {
-  if (m_eglDisplay == EGL_NO_DISPLAY || m_eglSurface == EGL_NO_SURFACE)
+  if (!IsDisplayOperational() || m_eglSurface == EGL_NO_SURFACE)
   {
     return false;
   }
@@ -610,7 +972,7 @@ bool CEGLContextUtils::TrySwapBuffers()
 
 bool CEGLContextUtils::BindTextureUploadContext()
 {
-  if (m_eglDisplay == EGL_NO_DISPLAY || m_eglUploadContext == EGL_NO_CONTEXT)
+  if (!IsDisplayOperational() || m_eglUploadContext == EGL_NO_CONTEXT)
   {
     CLog::LogF(LOGERROR, "No texture upload context found.");
     return false;
@@ -656,7 +1018,7 @@ bool CEGLContextUtils::HasContext()
 
 void CEGLContextUtils::SetDamagedRegions(const CDirtyRegionList& dirtyRegions)
 {
-  if (!m_partialUpdateSupport)
+  if (!IsDisplayOperational() || !m_partialUpdateSupport)
     return;
 
   using Rect = std::array<EGLint, 4>;
@@ -699,6 +1061,8 @@ void CEGLContextUtils::SetDamagedRegions(const CDirtyRegionList& dirtyRegions)
 
 int CEGLContextUtils::GetBufferAge()
 {
+  if (!IsDisplayOperational())
+    return 0;
 #ifdef EGL_BUFFER_AGE_KHR
   if (m_partialUpdateSupport)
   {

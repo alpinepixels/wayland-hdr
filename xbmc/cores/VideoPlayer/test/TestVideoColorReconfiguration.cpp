@@ -41,6 +41,9 @@ VideoColorPolicyResult Policy()
   policy.reason = PolicyReason::NONE;
   policy.processing.path = ProcessingPath::DIRECT;
   policy.desiredOutput.encoding = OutputEncoding::PQ_BT2020;
+  policy.desiredOutput.mode = VideoOutputMode::HDR_PQ;
+  policy.desiredOutput.targetPeakLuminanceNits = 1000.0F;
+  policy.desiredOutput.luminanceSource = HdrOutputLuminanceSource::PLATFORM_FALLBACK;
   policy.rendererGeneration = 3;
   policy.displayGeneration = 5;
   policy.settingsGeneration = 7;
@@ -220,6 +223,18 @@ TEST(TestVideoColorReconfiguration, ReshapePayloadIsFrameMetadataNotProcessingPo
   EXPECT_EQ(plan.rendererAction, ColorReconfigurationClass::NONE);
 }
 
+TEST(TestVideoColorReconfiguration, DolbyVisionMaximumPqIsFrameMetadataOnly)
+{
+  auto current = State();
+  current.frameMetadata.dolbyVisionLuminance = {true, 7, 3079, 0.5F};
+  auto proposed = current;
+  proposed.frameMetadata.dolbyVisionLuminance.maximumPqY = 0.75F;
+
+  ExpectOnly(ClassifyVideoColorReconfiguration(current, proposed),
+             ColorReconfigurationClass::FRAME_METADATA_UPDATE, ColorReconfigurationClass::NONE,
+             ColorReconfigurationClass::NONE, ColorReconfigurationClass::NONE);
+}
+
 TEST(TestVideoColorReconfiguration, ColorEncodingAndScanModeAreFrameAndProcessingFacts)
 {
   const auto current = State();
@@ -231,6 +246,9 @@ TEST(TestVideoColorReconfiguration, ColorEncodingAndScanModeAreFrameAndProcessin
   proposed.processing.state.path = ProcessingPath::COLOR_PROCESSOR;
   proposed.processing.state.toneMap = ToneMapMode::HDR_TO_SDR;
   proposed.output.state.encoding = OutputEncoding::SDR_BT709;
+  proposed.output.state.mode = VideoOutputMode::SDR;
+  proposed.output.state.targetPeakLuminanceNits.reset();
+  proposed.output.state.luminanceSource = HdrOutputLuminanceSource::NONE;
 
   ExpectOnly(ClassifyVideoColorReconfiguration(current, proposed),
              ColorReconfigurationClass::FRAME_METADATA_UPDATE,

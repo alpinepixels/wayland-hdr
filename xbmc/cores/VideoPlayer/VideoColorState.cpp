@@ -319,6 +319,17 @@ bool DolbyVisionReshapeState::IsComplete() const
   return status == DolbyVisionReshapeStatus::COMPLETE && IsStructurallyValid();
 }
 
+bool DolbyVisionLuminanceState::IsStructurallyValid() const
+{
+  if (!present)
+    return sourceMinimumPq == 0 && sourceMaximumPq == 0 && !maximumPqY;
+
+  if (sourceMinimumPq > 4095 || sourceMaximumPq > 4095 || sourceMinimumPq > sourceMaximumPq)
+    return false;
+
+  return !maximumPqY || (std::isfinite(*maximumPqY) && *maximumPqY >= 0.0F && *maximumPqY <= 1.0F);
+}
+
 bool DolbyVisionSourceDescription::IsStructurallyValid() const
 {
   return baseLayerCompatibility != DolbyVisionBaseLayerCompatibility::HDR10_COMPATIBLE ||
@@ -334,7 +345,7 @@ bool VideoSourceColorState::IsStructurallyValid() const
 {
   if (!layout.IsStructurallyValid() || !encoding.IsStructurallyValid(classification) ||
       !staticMetadata.IsStructurallyValid() || !dynamicMetadata.IsStructurallyValid() ||
-      !dolbyVisionReshape.IsStructurallyValid())
+      !dolbyVisionLuminance.IsStructurallyValid() || !dolbyVisionReshape.IsStructurallyValid())
     return false;
 
   const bool isDolbyVision = IsDolbyVisionClassification(classification);
@@ -358,6 +369,8 @@ bool VideoSourceColorState::IsStructurallyValid() const
     return false;
 
   if (!isDolbyVision && dynamicMetadata.dolbyVisionRpu.status != DynamicMetadataStatus::ABSENT)
+    return false;
+  if (!isDolbyVision && dolbyVisionLuminance.present)
     return false;
   if (!isDolbyVision && dolbyVisionReshape.status != DolbyVisionReshapeStatus::ABSENT)
     return false;
@@ -459,6 +472,13 @@ bool HasSameDolbyVisionReshapeState(const DolbyVisionReshapeState& left,
          left.nlqPivots == right.nlqPivots && left.nlq == right.nlq;
 }
 
+bool HasSameDolbyVisionLuminanceState(const DolbyVisionLuminanceState& left,
+                                      const DolbyVisionLuminanceState& right)
+{
+  return std::tie(left.present, left.sourceMinimumPq, left.sourceMaximumPq, left.maximumPqY) ==
+         std::tie(right.present, right.sourceMinimumPq, right.sourceMaximumPq, right.maximumPqY);
+}
+
 bool HasSameSemanticSourceState(const VideoSourceColorState& left,
                                 const VideoSourceColorState& right)
 {
@@ -467,6 +487,7 @@ bool HasSameSemanticSourceState(const VideoSourceColorState& left,
          HasSameSourceColorEncoding(left.encoding, right.encoding) &&
          HasSameStaticHdrMetadata(left.staticMetadata, right.staticMetadata) &&
          HasSameDynamicHdrMetadata(left.dynamicMetadata, right.dynamicMetadata) &&
+         HasSameDolbyVisionLuminanceState(left.dolbyVisionLuminance, right.dolbyVisionLuminance) &&
          HasSameDolbyVisionReshapeState(left.dolbyVisionReshape, right.dolbyVisionReshape) &&
          HasSameDolbyVisionDescription(left.dolbyVision, right.dolbyVision);
 }

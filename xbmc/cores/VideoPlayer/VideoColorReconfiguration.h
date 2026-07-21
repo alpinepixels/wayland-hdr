@@ -67,6 +67,7 @@ struct VideoFrameColorMetadataKey
   VideoSourceColorEncoding encoding;
   VideoStaticHdrMetadata staticMetadata;
   VideoDynamicHdrMetadata dynamicMetadata;
+  DolbyVisionLuminanceState dolbyVisionLuminance;
   DolbyVisionReshapeState dolbyVisionReshape;
   std::optional<DolbyVisionSourceDescription> dolbyVision;
   SourceScanMode scanMode{SourceScanMode::PROGRESSIVE};

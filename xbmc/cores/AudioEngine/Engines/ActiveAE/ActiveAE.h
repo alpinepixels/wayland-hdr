@@ -218,6 +218,9 @@ struct MsgStreamFFmpegInfo
   enum AVAudioServiceType audio_service_type;
 };
 
+bool ControlMessageReferencesStream(const Message& message, const CActiveAEStream* stream);
+bool DataMessageReferencesStream(const Message& message, const CActiveAEStream* stream);
+
 class CEngineStats
 {
 public:
@@ -362,6 +365,7 @@ protected:
   bool RollbackProvisionalStream(CActiveAEStream* stream);
   AEAudioFormat GetInputFormat(AEAudioFormat *desiredFmt = NULL);
   CActiveAEStream* CreateStream(MsgStreamNew *streamMsg);
+  void PurgeMessagesForStream(CActiveAEStream* stream);
   void DiscardStream(CActiveAEStream *stream);
   void SFlushStream(CActiveAEStream *stream);
   void FlushEngine();

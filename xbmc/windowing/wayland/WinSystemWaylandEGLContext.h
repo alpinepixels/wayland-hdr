@@ -8,6 +8,7 @@
 
 #pragma once
 
+#include "EglSurfaceCapabilities.h"
 #include "WinSystemWayland.h"
 #ifdef TARGET_WEBOS
 #include "WinSystemWaylandWebOS.h"
@@ -53,6 +54,8 @@ public:
   bool HasContext() override;
   bool SetVideoOutput(const VideoPicture* videoPicture) override;
 
+  [[nodiscard]] WaylandEglSurfaceCapabilityPublication GetEglSurfaceCapabilities() const;
+
 protected:
   /**
    * Inheriting classes should override InitWindowSystem() without parameters
@@ -69,6 +72,12 @@ protected:
   virtual void OnContextDestroying() {}
 
   wayland::egl_window_t m_nativeWindow;
+
+private:
+  WaylandEglSurfaceCapabilityUpdateStatus ResetEglSurfaceCapabilities();
+
+  CWaylandEglSurfaceCapabilityState m_eglSurfaceCapabilities;
+  uint64_t m_eglDisplayGeneration{0};
 };
 
 }
