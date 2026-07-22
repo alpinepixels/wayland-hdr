@@ -173,14 +173,14 @@ RendererSubmissionResult CRendererStarfish::SubmitVideoPicture(const VideoPictur
   {
     CLog::LogF(LOGERROR, "FRAMEOWNER refusing invalid Starfish submission handle={}",
                handle.ToString());
-    return {RendererSubmissionStatus::INVALID_HANDLE};
+    return {RendererSubmissionStatus::INVALID_HANDLE, RendererSubmissionDisposition::CALLER_RETAINED};
   }
 
   if (!picture.videoBuffer || !dynamic_cast<CStarfishVideoBuffer*>(picture.videoBuffer))
   {
     CLog::LogF(LOGERROR, "FRAMEOWNER refusing unsupported Starfish resource handle={}",
                handle.ToString());
-    return {RendererSubmissionStatus::UNSUPPORTED_RESOURCE};
+    return {RendererSubmissionStatus::UNSUPPORTED_RESOURCE, RendererSubmissionDisposition::CALLER_RETAINED};
   }
 
   PresentationSlot& slot = m_slots[handle.index];
@@ -190,7 +190,7 @@ RendererSubmissionResult CRendererStarfish::SubmitVideoPicture(const VideoPictur
                "FRAMEOWNER refusing Starfish submission into occupied slot "
                "handle={} currentGeneration={}",
                handle.ToString(), slot.generation);
-    return {RendererSubmissionStatus::STALE_HANDLE};
+    return {RendererSubmissionStatus::STALE_HANDLE, RendererSubmissionDisposition::CALLER_RETAINED};
   }
 
   slot.identity = picture.identity;
@@ -203,7 +203,7 @@ RendererSubmissionResult CRendererStarfish::SubmitVideoPicture(const VideoPictur
              handle.ToString(), picture.identity.epoch, picture.identity.sequence,
              picture.sourcePacketSequence, picture.identity.timelineGeneration);
 
-  return {RendererSubmissionStatus::ACCEPTED};
+  return {RendererSubmissionStatus::ACCEPTED, RendererSubmissionDisposition::BACKEND_RETAINED};
 }
 
 void CRendererStarfish::ReleaseBuffer(int idx)

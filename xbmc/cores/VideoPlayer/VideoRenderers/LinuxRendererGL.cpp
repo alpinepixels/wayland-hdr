@@ -405,7 +405,7 @@ RendererSubmissionResult CLinuxRendererGL::SubmitVideoPicture(
     CLog::LogF(LOGERROR,
                "FRAMEOWNER refusing invalid submission handle={}",
                handle.ToString());
-    return {RendererSubmissionStatus::INVALID_HANDLE};
+    return {RendererSubmissionStatus::INVALID_HANDLE, RendererSubmissionDisposition::CALLER_RETAINED};
   }
 
   if (!picture.videoBuffer)
@@ -413,7 +413,7 @@ RendererSubmissionResult CLinuxRendererGL::SubmitVideoPicture(
     CLog::LogF(LOGERROR,
                "FRAMEOWNER refusing submission without video buffer handle={}",
                handle.ToString());
-    return {RendererSubmissionStatus::UNSUPPORTED_RESOURCE};
+    return {RendererSubmissionStatus::UNSUPPORTED_RESOURCE, RendererSubmissionDisposition::CALLER_RETAINED};
   }
 
   const CPictureBuffer& buf = m_buffers[handle.index];
@@ -426,11 +426,11 @@ RendererSubmissionResult CLinuxRendererGL::SubmitVideoPicture(
         handle.ToString(),
         buf.generation,
         buf.videoBuffer != nullptr);
-    return {RendererSubmissionStatus::STALE_HANDLE};
+    return {RendererSubmissionStatus::STALE_HANDLE, RendererSubmissionDisposition::CALLER_RETAINED};
   }
 
   AddVideoPicture(picture, handle);
-  return {RendererSubmissionStatus::ACCEPTED};
+  return {RendererSubmissionStatus::ACCEPTED, RendererSubmissionDisposition::BACKEND_RETAINED};
 }
 
 RendererSubmissionResult CLinuxRendererGL::SubmitVideoPicture(
@@ -442,12 +442,12 @@ RendererSubmissionResult CLinuxRendererGL::SubmitVideoPicture(
       colorRequest.identity.epoch != picture.identity.epoch ||
       colorRequest.identity.sequence != picture.identity.sequence ||
       colorRequest.identity.timelineGeneration != picture.identity.timelineGeneration)
-    return {RendererSubmissionStatus::STALE_HANDLE};
+    return {RendererSubmissionStatus::STALE_HANDLE, RendererSubmissionDisposition::CALLER_RETAINED};
 
   KODI::VIDEO::VideoColorRenderRequest qualifiedRequest = colorRequest;
   qualifiedRequest.importedLayout = GetColorImportedLayout(picture);
   if (!qualifiedRequest.importedLayout.IsStructurallyValid())
-    return {RendererSubmissionStatus::UNSUPPORTED_RESOURCE};
+    return {RendererSubmissionStatus::UNSUPPORTED_RESOURCE, RendererSubmissionDisposition::CALLER_RETAINED};
 
   const RendererSubmissionResult result = SubmitVideoPicture(picture, handle);
   if (result.status == RendererSubmissionStatus::ACCEPTED)

@@ -273,7 +273,7 @@ RendererSubmissionResult CLinuxRendererGLES::SubmitVideoPicture(
     CLog::LogF(LOGERROR,
                "FRAMEOWNER refusing invalid GLES submission handle={}",
                handle.ToString());
-    return {RendererSubmissionStatus::INVALID_HANDLE};
+    return {RendererSubmissionStatus::INVALID_HANDLE, RendererSubmissionDisposition::CALLER_RETAINED};
   }
 
   if (!picture.videoBuffer)
@@ -281,7 +281,7 @@ RendererSubmissionResult CLinuxRendererGLES::SubmitVideoPicture(
     CLog::LogF(LOGERROR,
                "FRAMEOWNER refusing GLES submission without video buffer handle={}",
                handle.ToString());
-    return {RendererSubmissionStatus::UNSUPPORTED_RESOURCE};
+    return {RendererSubmissionStatus::UNSUPPORTED_RESOURCE, RendererSubmissionDisposition::CALLER_RETAINED};
   }
 
   CPictureBuffer& buf = m_buffers[handle.index];
@@ -293,7 +293,7 @@ RendererSubmissionResult CLinuxRendererGLES::SubmitVideoPicture(
                handle.ToString(),
                buf.generation,
                buf.videoBuffer != nullptr);
-    return {RendererSubmissionStatus::STALE_HANDLE};
+    return {RendererSubmissionStatus::STALE_HANDLE, RendererSubmissionDisposition::CALLER_RETAINED};
   }
 
   // Preserve backend-specific acquisition through virtual dispatch.
@@ -308,7 +308,7 @@ RendererSubmissionResult CLinuxRendererGLES::SubmitVideoPicture(
     if (buf.videoBuffer)
       ReleaseBuffer(handle.index);
 
-    return {RendererSubmissionStatus::UNSUPPORTED_RESOURCE};
+    return {RendererSubmissionStatus::UNSUPPORTED_RESOURCE, RendererSubmissionDisposition::CALLER_RETAINED};
   }
 
   buf.identity = picture.identity;
@@ -324,7 +324,7 @@ RendererSubmissionResult CLinuxRendererGLES::SubmitVideoPicture(
              picture.sourcePacketSequence,
              picture.identity.timelineGeneration);
 
-  return {RendererSubmissionStatus::ACCEPTED};
+  return {RendererSubmissionStatus::ACCEPTED, RendererSubmissionDisposition::BACKEND_RETAINED};
 }
 
 void CLinuxRendererGLES::ReleaseBuffer(int idx)

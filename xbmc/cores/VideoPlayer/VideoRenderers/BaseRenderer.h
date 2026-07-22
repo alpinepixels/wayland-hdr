@@ -70,6 +70,22 @@ enum class RendererSubmissionStatus
   BACKEND_ERROR,
 };
 
+// Describes ownership of the submitted frame lifetime when
+// SubmitVideoPicture() returns.
+//
+// CALLER_RETAINED:
+//   The backend holds no resource reference or generation-qualified slot
+//   ownership for the submitted frame.
+//
+// BACKEND_RETAINED:
+//   The backend may retain the submitted frame lifetime. The exact handle
+//   must remain authoritative until backend release is reconciled.
+enum class RendererSubmissionDisposition
+{
+  CALLER_RETAINED,
+  BACKEND_RETAINED,
+};
+
 // A pre-submission observation only. UNKNOWN means the backend has no
 // authoritative capacity query; it must not be treated as AVAILABLE.
 enum class RendererSubmissionCapacity
@@ -82,6 +98,11 @@ enum class RendererSubmissionCapacity
 struct RendererSubmissionResult
 {
   RendererSubmissionStatus status{RendererSubmissionStatus::BACKEND_ERROR};
+
+  // Conservative by default: an incompletely initialized result must never
+  // authorize the caller to free a lifetime the backend may still retain.
+  RendererSubmissionDisposition disposition{
+      RendererSubmissionDisposition::BACKEND_RETAINED};
 };
 
 enum EFIELDSYNC
@@ -131,7 +152,8 @@ public:
       const RenderFrameHandle& handle)
   {
     AddVideoPicture(picture, handle);
-    return {RendererSubmissionStatus::ACCEPTED};
+    return {RendererSubmissionStatus::ACCEPTED,
+            RendererSubmissionDisposition::BACKEND_RETAINED};
   }
   virtual RendererSubmissionResult SubmitVideoPicture(
       const VideoPicture& picture,

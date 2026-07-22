@@ -291,7 +291,7 @@ RendererSubmissionResult CRendererDRMPRIMEGLES::SubmitVideoPicture(const VideoPi
   {
     CLog::LogF(LOGERROR, "FRAMEOWNER refusing invalid DRMPRIME GLES submission handle={}",
                handle.ToString());
-    return {RendererSubmissionStatus::INVALID_HANDLE};
+    return {RendererSubmissionStatus::INVALID_HANDLE, RendererSubmissionDisposition::CALLER_RETAINED};
   }
 
   if (!picture.videoBuffer)
@@ -299,7 +299,7 @@ RendererSubmissionResult CRendererDRMPRIMEGLES::SubmitVideoPicture(const VideoPi
     CLog::LogF(LOGERROR,
                "FRAMEOWNER refusing DRMPRIME GLES submission without video buffer handle={}",
                handle.ToString());
-    return {RendererSubmissionStatus::UNSUPPORTED_RESOURCE};
+    return {RendererSubmissionStatus::UNSUPPORTED_RESOURCE, RendererSubmissionDisposition::CALLER_RETAINED};
   }
 
   BUFFER& buf = m_buffers[handle.index];
@@ -309,7 +309,7 @@ RendererSubmissionResult CRendererDRMPRIMEGLES::SubmitVideoPicture(const VideoPi
                "FRAMEOWNER refusing DRMPRIME GLES submission into occupied slot handle={} "
                "currentGeneration={} hasVideoBuffer={}",
                handle.ToString(), buf.generation, buf.videoBuffer != nullptr);
-    return {RendererSubmissionStatus::STALE_HANDLE};
+    return {RendererSubmissionStatus::STALE_HANDLE, RendererSubmissionDisposition::CALLER_RETAINED};
   }
 
   AddVideoPicture(picture, handle.index);
@@ -319,7 +319,7 @@ RendererSubmissionResult CRendererDRMPRIMEGLES::SubmitVideoPicture(const VideoPi
     CLog::LogF(LOGERROR, "FRAMEOWNER DRMPRIME GLES backend rejected submission resource handle={}",
                handle.ToString());
     ReleaseBuffer(handle.index);
-    return {RendererSubmissionStatus::UNSUPPORTED_RESOURCE};
+    return {RendererSubmissionStatus::UNSUPPORTED_RESOURCE, RendererSubmissionDisposition::CALLER_RETAINED};
   }
 
   buf.identity = picture.identity;
@@ -332,7 +332,7 @@ RendererSubmissionResult CRendererDRMPRIMEGLES::SubmitVideoPicture(const VideoPi
              handle.ToString(), picture.identity.epoch, picture.identity.sequence,
              picture.sourcePacketSequence, picture.identity.timelineGeneration);
 
-  return {RendererSubmissionStatus::ACCEPTED};
+  return {RendererSubmissionStatus::ACCEPTED, RendererSubmissionDisposition::BACKEND_RETAINED};
 }
 
 bool CRendererDRMPRIMEGLES::Flush(bool saveBuffers)

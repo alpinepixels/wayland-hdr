@@ -33,9 +33,14 @@ protected:
 class CTestSubmissionRenderer final : public CBaseRenderer
 {
 public:
-  CTestSubmissionRenderer(RendererSubmissionStatus status, RendererSubmissionCapacity capacity)
+  CTestSubmissionRenderer(
+      RendererSubmissionStatus status,
+      RendererSubmissionCapacity capacity,
+      RendererSubmissionDisposition disposition =
+          RendererSubmissionDisposition::CALLER_RETAINED)
     : m_status(status),
-      m_capacity(capacity)
+      m_capacity(capacity),
+      m_disposition(disposition)
   {
   }
 
@@ -50,7 +55,7 @@ public:
                                               const RenderFrameHandle&) override
   {
     ++submissionCalls;
-    return {m_status};
+    return {m_status, m_disposition};
   }
   RendererSubmissionResult SubmitVideoPicture(
       const VideoPicture& picture,
@@ -103,6 +108,7 @@ public:
 private:
   const RendererSubmissionStatus m_status;
   const RendererSubmissionCapacity m_capacity;
+  const RendererSubmissionDisposition m_disposition;
 };
 
 class CTestRenderManagerFlushAccess
