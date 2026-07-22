@@ -433,6 +433,8 @@ protected:
     RenderFrameHandle handle;
     KODI::VIDEO::VideoSourceColorState sourceColorState;
     KODI::VIDEO::VideoColorPolicyResult colorPolicy;
+    RendererSubmissionDisposition submissionDisposition{
+        RendererSubmissionDisposition::BACKEND_RETAINED};
     double pts{DVD_NOPTS_VALUE};
     EFIELDSYNC presentField{FS_NONE};
     EPRESENTMETHOD presentMethod{PRESENT_METHOD_SINGLE};
@@ -447,7 +449,9 @@ protected:
         EFIELDSYNC presentField,
         EPRESENTMETHOD presentMethod,
         PresentationRequestType request = PresentationRequestType::NORMAL,
-        const KODI::VIDEO::VideoColorPolicyResult& colorPolicy = {})
+        const KODI::VIDEO::VideoColorPolicyResult& colorPolicy = {},
+        RendererSubmissionDisposition submissionDisposition =
+            RendererSubmissionDisposition::BACKEND_RETAINED)
     {
       PresentationFrame frame;
       frame.identity = identity;
@@ -455,6 +459,7 @@ protected:
       frame.handle = handle;
       frame.sourceColorState = sourceColorState;
       frame.colorPolicy = colorPolicy;
+      frame.submissionDisposition = submissionDisposition;
       frame.pts = pts;
       frame.presentField = presentField;
       frame.presentMethod = presentMethod;
