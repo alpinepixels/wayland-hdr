@@ -227,7 +227,10 @@ bool CRendererBase::SubmitVideoPicture(const VideoPicture& picture, int index)
   CRenderBuffer* buffer = it->second;
   buffer->AppendPicture(picture);
   if (buffer->videoBuffer != picture.videoBuffer)
+  {
+    buffer->ReleasePicture();
     return false;
+  }
 
   buffer->frameIdx = m_frameIdx;
   m_frameIdx += 2;

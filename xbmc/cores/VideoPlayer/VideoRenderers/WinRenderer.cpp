@@ -226,7 +226,8 @@ RendererSubmissionResult CWinRenderer::SubmitVideoPicture(const VideoPicture& pi
   {
     CLog::LogF(LOGERROR, "FRAMEOWNER Windows backend rejected submission handle={}",
                handle.ToString());
-    return {RendererSubmissionStatus::UNSUPPORTED_RESOURCE, RendererSubmissionDisposition::BACKEND_RETAINED};
+    return {RendererSubmissionStatus::UNSUPPORTED_RESOURCE,
+            RendererSubmissionDisposition::CALLER_RETAINED};
   }
 
   slot.identity = picture.identity;
