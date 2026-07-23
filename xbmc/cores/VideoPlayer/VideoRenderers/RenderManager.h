@@ -105,7 +105,7 @@ public:
     RenderFrameHandle handle;
     VideoPictureIdentity identity;
 
-    bool IsValid() const { return handle.HasGeneration() && identity.IsValid(); }
+    bool IsValid() const { return handle.HasGeneration() && identity.IsPresentationAdmissible(); }
   };
 
   struct BufferWaitOutcome

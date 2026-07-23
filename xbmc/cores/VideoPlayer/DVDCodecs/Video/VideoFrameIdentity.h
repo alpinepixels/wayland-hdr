@@ -16,7 +16,25 @@ struct VideoPictureIdentity
   uint64_t sequence{0};
   uint64_t timelineGeneration{0};
 
-  bool IsValid() const { return epoch != 0 && sequence != 0; }
+  [[nodiscard]] constexpr bool HasDecodedIdentity() const noexcept
+  {
+    return epoch != 0 && sequence != 0;
+  }
+
+  [[nodiscard]] constexpr bool HasTimelineIdentity() const noexcept
+  {
+    return timelineGeneration != 0;
+  }
+
+  [[nodiscard]] constexpr bool IsPresentationAdmissible() const noexcept
+  {
+    return HasDecodedIdentity() && HasTimelineIdentity();
+  }
+
+  [[nodiscard]] constexpr bool IsValid() const noexcept
+  {
+    return HasDecodedIdentity();
+  }
 
   void Reset()
   {

@@ -128,7 +128,7 @@ struct PresentationUnit
 
   bool IsActionable() const
   {
-    return identity.IsValid() && handle.HasGeneration();
+    return identity.IsPresentationAdmissible() && handle.HasGeneration();
   }
 };
 

@@ -4026,6 +4026,70 @@ TEST(TestRenderManagerResources, AuthoritativeCompletionWakesBlockedProducer)
   EXPECT_FALSE(CTestRenderManagerFlushAccess::CompleteRetirement(manager, retiring));
 }
 
+TEST(TestRenderManagerSubmission, TimelineZeroIdentityCannotReserveSubmitOrConsumeGeneration)
+{
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 3);
+
+  CTestSubmissionRenderer renderer(
+      RendererSubmissionStatus::ACCEPTED,
+      RendererSubmissionCapacity::AVAILABLE,
+      RendererSubmissionDisposition::BACKEND_RETAINED);
+  CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer);
+
+  const auto resourcesBefore = CTestRenderManagerFlushAccess::Resources(manager);
+  const uint64_t generationBefore =
+      CTestRenderManagerFlushAccess::NextGeneration(manager);
+
+  VideoPicture picture;
+  picture.identity = {1, 404, 0};
+  picture.sourceColorState = CTestRenderManagerFlushAccess::SourceState();
+
+  EXPECT_TRUE(picture.identity.HasDecodedIdentity());
+  EXPECT_FALSE(picture.identity.HasTimelineIdentity());
+  EXPECT_FALSE(picture.identity.IsPresentationAdmissible());
+
+  const auto reservation = manager.ReservePresentation(picture.identity);
+  EXPECT_FALSE(reservation.has_value());
+
+  const auto resourcesAfterReservation =
+      CTestRenderManagerFlushAccess::Resources(manager);
+  EXPECT_EQ(resourcesAfterReservation.logicalFreeSlots,
+            resourcesBefore.logicalFreeSlots);
+  EXPECT_EQ(resourcesAfterReservation.reservationSlots,
+            resourcesBefore.reservationSlots);
+  EXPECT_EQ(CTestRenderManagerFlushAccess::NextGeneration(manager),
+            generationBefore);
+
+  volatile std::atomic_bool stop{false};
+  const CRenderManager::PresentationReservation invalidReservation;
+  const auto outcome =
+      manager.AddVideoPicture(picture, stop,
+                              EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE,
+                              CRenderManager::PresentationRequestType::NORMAL,
+                              invalidReservation);
+
+  EXPECT_EQ(outcome.result,
+            CRenderManager::PictureSubmissionResult::INVALID_IDENTITY);
+  EXPECT_EQ(renderer.submissionCalls, 0);
+  EXPECT_EQ(CTestRenderManagerFlushAccess::NextGeneration(manager),
+            generationBefore);
+
+  const auto resourcesAfterSubmission =
+      CTestRenderManagerFlushAccess::Resources(manager);
+  EXPECT_EQ(resourcesAfterSubmission.logicalFreeSlots,
+            resourcesBefore.logicalFreeSlots);
+  EXPECT_EQ(resourcesAfterSubmission.reservationSlots,
+            resourcesBefore.reservationSlots);
+  EXPECT_EQ(resourcesAfterSubmission.physicalRetirements,
+            resourcesBefore.physicalRetirements);
+  EXPECT_EQ(CTestRenderManagerFlushAccess::CountTransient(manager), 0);
+
+  CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
+}
+
 TEST(TestRenderManagerResources, RepeatedObservationIsIdempotent)
 {
   CDVDClock clock;

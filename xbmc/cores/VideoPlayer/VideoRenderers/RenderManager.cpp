@@ -1237,7 +1237,7 @@ std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommand> CRenderManager::
                                                  uint64_t timelineGeneration) const
 {
   using namespace KODI::VIDEO;
-  if (!frame.identity.IsValid() || frame.identity.timelineGeneration == 0 ||
+  if (!frame.identity.IsPresentationAdmissible() ||
       frame.identity.timelineGeneration != timelineGeneration ||
       !frame.handle.QueueIndexValid(m_QueueSize) || !frame.handle.HasGeneration() ||
       m_current != frame.handle || m_backendHandles[frame.handle.index] != frame.handle)
@@ -1791,7 +1791,7 @@ std::optional<CRenderManager::PresentationReservation> CRenderManager::ReservePr
 {
   if (!m_acceptingPresentations ||
       m_schedulerLifecycle != KODI::VIDEO::PresentationLifecycleState::RUNNING ||
-      !identity.IsValid())
+      !identity.IsPresentationAdmissible())
     return std::nullopt;
 
   const std::optional<int> freeSlot = FindFreeSlotIndex();
@@ -1999,7 +1999,7 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
     return {PictureSubmissionResult::ADMISSION_CLOSED, GetResourceSnapshotLocked()};
   }
 
-  if (!picture.identity.IsValid())
+  if (!picture.identity.IsPresentationAdmissible())
   {
     CLog::LogF(LOGERROR,
                "FRAMEOWNER refusing picture with invalid identity epoch={} "
@@ -2754,8 +2754,8 @@ CRenderManager::SchedulerApplicationResult CRenderManager::ApplySchedulerDecisio
   };
   const auto frameMatchesOwnership = [&](const PresentationUnit& unit, RenderSlotState state)
   {
-    if (!unit.identity.IsValid() || !unit.handle.QueueIndexValid(m_QueueSize) ||
-        !unit.handle.HasGeneration())
+    if (!unit.identity.IsPresentationAdmissible() ||
+        !unit.handle.QueueIndexValid(m_QueueSize) || !unit.handle.HasGeneration())
     {
       return false;
     }
