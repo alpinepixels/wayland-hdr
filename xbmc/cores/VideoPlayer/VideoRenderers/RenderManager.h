@@ -369,12 +369,24 @@ protected:
   void UpdateLatencyTweak();
   void CheckEnableClockSync();
 
+  // Renderer lifetime is owned by Kodi's process/render thread. A short
+  // m_statelock acquisition protects pointer publication, but does not extend
+  // the lifetime of a raw pointer borrowed after that lock is released.
+  static bool RendererLifecycleMutationAllowed(bool isProcessThread);
+  bool ValidateRendererLifecycleThread() const;
+  bool DeleteRendererWithLifecycleAuthority(bool isProcessThread);
+  bool SetRendererForLifecycleTest(CBaseRenderer* renderer, bool isProcessThread);
+
   CBaseRenderer* m_pRenderer = nullptr;
   std::atomic_int m_activeRenderMethod = RENDER_METHOD_AUTO;
   OVERLAY::CRenderer m_overlays;
   CDebugRenderer m_debugRenderer;
   // Synchronization authorities:
-  // - m_statelock protects renderer configuration state and m_pRenderer.
+  // - renderer creation, replacement, rendering and deletion are confined to
+  //   Kodi's process/render thread;
+  // - m_statelock protects renderer configuration state and publication or
+  //   short observations of m_pRenderer, but does not extend a borrowed raw
+  //   pointer's lifetime;
   // - m_presentlock protects presentation lifecycle, admission, GUI presentation
   //   state, presentation steps, and generation-qualified ownership.
   // When both are required, acquire m_statelock before m_presentlock.

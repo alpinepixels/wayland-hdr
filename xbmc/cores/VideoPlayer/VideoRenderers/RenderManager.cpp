@@ -36,6 +36,7 @@
 #include <mutex>
 #include <typeinfo>
 #include <vector>
+#include <cstdlib>
 
 using namespace std::chrono_literals;
 
@@ -101,9 +102,35 @@ CRenderManager::CRenderManager(CDVDClock& clock, IRenderMsg* player)
 {
 }
 
+bool CRenderManager::RendererLifecycleMutationAllowed(bool isProcessThread)
+{
+  return isProcessThread;
+}
+
+bool CRenderManager::ValidateRendererLifecycleThread() const
+{
+  return RendererLifecycleMutationAllowed(
+      CServiceBroker::GetAppMessenger()->IsProcessThread());
+}
+
+bool CRenderManager::SetRendererForLifecycleTest(CBaseRenderer* renderer,
+                                                 bool isProcessThread)
+{
+  if (!RendererLifecycleMutationAllowed(isProcessThread))
+    return false;
+
+  std::unique_lock lock(m_statelock);
+  m_pRenderer = renderer;
+  return true;
+}
+
 CRenderManager::~CRenderManager()
 {
   EnforceTerminalDestructorPolicy(m_pRenderer != nullptr, HasUnresolvedPhysicalOwnership());
+
+  if (m_pRenderer && !ValidateRendererLifecycleThread())
+    std::abort();
+
   delete m_pRenderer;
 }
 
@@ -957,6 +984,12 @@ bool CRenderManager::Flush(bool wait, const RenderFlushRequest& request)
 
 void CRenderManager::CreateRenderer()
 {
+  if (!ValidateRendererLifecycleThread())
+  {
+    CLog::LogF(LOGERROR, "renderer creation rejected from a non-owner thread");
+    return;
+  }
+
   if (!m_pRenderer)
   {
     CVideoBuffer* buffer = nullptr;
@@ -1001,6 +1034,18 @@ void CRenderManager::CreateRenderer()
 
 bool CRenderManager::DeleteRenderer()
 {
+  return DeleteRendererWithLifecycleAuthority(
+      CServiceBroker::GetAppMessenger()->IsProcessThread());
+}
+
+bool CRenderManager::DeleteRendererWithLifecycleAuthority(bool isProcessThread)
+{
+  if (!RendererLifecycleMutationAllowed(isProcessThread))
+  {
+    CLog::LogF(LOGERROR, "renderer deletion rejected from a non-owner thread");
+    return false;
+  }
+
   if (HasUnresolvedPhysicalOwnership())
   {
     CLog::LogF(LOGERROR, "renderer deletion refused with {} retiring generations",
@@ -1015,7 +1060,7 @@ bool CRenderManager::DeleteRenderer()
     m_activeRenderMethod = RENDER_METHOD_AUTO;
 
     delete m_pRenderer;
-    m_pRenderer = NULL;
+    m_pRenderer = nullptr;
   }
 
   return true;
@@ -1373,6 +1418,13 @@ bool CRenderManager::HasVisibleOverlay() const
 
 void CRenderManager::RenderCapture(CRenderCapture* capture)
 {
+  if (!ValidateRendererLifecycleThread())
+  {
+    CLog::LogF(LOGERROR, "renderer capture rejected from a non-owner thread");
+    capture->SetState(CAPTURESTATE_FAILED);
+    return;
+  }
+
   const PresentationSnapshot snapshot = GetPresentationSnapshot();
 
   if (!m_pRenderer || !snapshot.current.handle.QueueIndexValid(m_QueueSize) ||
@@ -1429,6 +1481,12 @@ RESOLUTION CRenderManager::GetResolution()
 
 void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
 {
+  if (!ValidateRendererLifecycleThread())
+  {
+    CLog::LogF(LOGERROR, "renderer use rejected from a non-owner thread");
+    return;
+  }
+
   const PresentationSnapshot snapshot = GetPresentationSnapshot();
 
   CLog::LogF(LOGDEBUG, "FRAMEOWNER RENDER_ENTER step={} gui={} current={} past={}",

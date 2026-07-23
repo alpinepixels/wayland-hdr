@@ -580,7 +580,10 @@ public:
     return manager.HasUnresolvedPhysicalOwnership();
   }
 
-  static bool DeleteRenderer(CRenderManager& manager) { return manager.DeleteRenderer(); }
+  static bool DeleteRenderer(CRenderManager& manager)
+  {
+    return manager.DeleteRendererWithLifecycleAuthority(true);
+  }
 
   static void SetTerminalShutdownPending(CRenderManager& manager, bool pending)
   {
@@ -798,9 +801,15 @@ public:
     return manager.GetResourceSnapshotLocked();
   }
 
-  static void SetRenderer(CRenderManager& manager, CBaseRenderer* renderer)
+  static bool SetRenderer(CRenderManager& manager, CBaseRenderer* renderer)
   {
-    manager.m_pRenderer = renderer;
+    return manager.SetRendererForLifecycleTest(renderer, true);
+  }
+
+  static bool TrySetRendererOffThread(CRenderManager& manager,
+                                      CBaseRenderer* renderer)
+  {
+    return manager.SetRendererForLifecycleTest(renderer, false);
   }
 
   static bool UsesRenderer(const CRenderManager& manager, const CBaseRenderer* renderer)
@@ -814,9 +823,10 @@ public:
                                 unsigned int orientation,
                                 int buffers)
   {
+    ASSERT_TRUE(SetRenderer(manager, renderer));
+
     std::unique_lock stateLock(manager.m_statelock);
     std::unique_lock presentationLock(manager.m_presentlock);
-    manager.m_pRenderer = renderer;
     manager.m_picture.SetParams(picture);
     manager.m_orientation = orientation;
     manager.m_NumberBuffers = buffers;
@@ -859,6 +869,31 @@ public:
     return manager.ReleaseRetiringFrame(frame);
   }
 };
+
+TEST(TestRenderManagerRendererLifecycle, OffThreadMutationIsRejected)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestSubmissionRenderer renderer(RendererSubmissionStatus::ACCEPTED,
+                                   RendererSubmissionCapacity::AVAILABLE);
+
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer));
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::UsesRenderer(manager, &renderer));
+
+  auto mutation = std::async(
+      std::launch::async,
+      [&manager]()
+      {
+        return CTestRenderManagerFlushAccess::TrySetRendererOffThread(
+            manager, nullptr);
+      });
+
+  EXPECT_FALSE(mutation.get());
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::UsesRenderer(manager, &renderer));
+
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr));
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::UsesRenderer(manager, &renderer));
+}
 
 TEST(TestRenderManagerFlushTransaction, ExactRequestsCompleteIndependently)
 {
