@@ -323,7 +323,6 @@ protected:
   VideoPicture m_decodePicture;
   VideoPicture m_picture;
 
-  VideoPictureIdentity m_lastSubmittedIdentity{};
   uint64_t m_duplicateSubmissionCount{0};
   CDecoderRecoveryState m_recovery;
   uint32_t m_pictureEpoch{1};
