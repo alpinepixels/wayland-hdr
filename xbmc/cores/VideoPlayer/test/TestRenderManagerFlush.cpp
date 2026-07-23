@@ -345,6 +345,46 @@ public:
     manager.m_backendHandles[frame.handle.index] = frame.handle;
   }
 
+  static void SetQueuedState(CRenderManager& manager, int index)
+  {
+    manager.m_slots[index].state = CRenderManager::RenderSlotState::QUEUED;
+  }
+
+  static void SetSlotPresentation(
+      CRenderManager& manager,
+      int index,
+      const std::optional<CRenderManager::PresentationFrame>& frame)
+  {
+    manager.m_slots[index].presentation = frame;
+  }
+
+  static void SetBackendHandle(CRenderManager& manager,
+                               int index,
+                               const RenderFrameHandle& handle)
+  {
+    manager.m_backendHandles[index] = handle;
+  }
+
+  static bool SlotIsQueued(const CRenderManager& manager, int index)
+  {
+    return manager.m_slots[index].state == CRenderManager::RenderSlotState::QUEUED;
+  }
+
+  static std::optional<RenderFrameHandle> SlotPresentationHandle(
+      const CRenderManager& manager,
+      int index)
+  {
+    if (!manager.m_slots[index].presentation.has_value())
+      return std::nullopt;
+
+    return manager.m_slots[index].presentation->handle;
+  }
+
+  static RenderFrameHandle BackendHandle(const CRenderManager& manager, int index)
+  {
+    return manager.m_backendHandles[index];
+  }
+
   static bool CancelSubmission(CRenderManager& manager,
                                const CRenderManager::PresentationFrame& frame)
   {
@@ -1169,6 +1209,94 @@ TEST(TestRenderManagerSubmission, RejectionReturnsReservedSlotToFree)
   ASSERT_TRUE(CTestRenderManagerFlushAccess::CancelSubmission(manager, frame));
   EXPECT_TRUE(CTestRenderManagerFlushAccess::IsFree(manager, 1));
   EXPECT_EQ(CTestRenderManagerFlushAccess::CountTransient(manager), 0);
+}
+
+TEST(TestRenderManagerSubmission, CancellationSourceMismatchPreservesBackendIdentity)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+
+  const auto frame = CTestRenderManagerFlushAccess::MakeFrame(1, 17);
+  CTestRenderManagerFlushAccess::SetSubmitting(manager, frame);
+  CTestRenderManagerFlushAccess::SetQueuedState(manager, frame.handle.index);
+
+  const bool wasQueued =
+      CTestRenderManagerFlushAccess::SlotIsQueued(manager, frame.handle.index);
+  const auto presentationHandleBefore =
+      CTestRenderManagerFlushAccess::SlotPresentationHandle(manager, frame.handle.index);
+  const auto backendBefore =
+      CTestRenderManagerFlushAccess::BackendHandle(manager, frame.handle.index);
+
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::CancelSubmission(manager, frame));
+  EXPECT_EQ(CTestRenderManagerFlushAccess::SlotIsQueued(manager, frame.handle.index), wasQueued);
+  EXPECT_EQ(CTestRenderManagerFlushAccess::SlotPresentationHandle(manager, frame.handle.index),
+            presentationHandleBefore);
+  EXPECT_EQ(CTestRenderManagerFlushAccess::BackendHandle(manager, frame.handle.index),
+            backendBefore);
+}
+
+TEST(TestRenderManagerSubmission, CancellationStaleGenerationPreservesBackendIdentity)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+
+  const auto incoming = CTestRenderManagerFlushAccess::MakeFrame(1, 27);
+  const auto authoritative = CTestRenderManagerFlushAccess::MakeFrame(1, 28);
+  CTestRenderManagerFlushAccess::SetSubmitting(manager, incoming);
+  CTestRenderManagerFlushAccess::SetSlotPresentation(
+      manager, incoming.handle.index, authoritative);
+
+  const auto presentationHandleBefore =
+      CTestRenderManagerFlushAccess::SlotPresentationHandle(manager, incoming.handle.index);
+  const auto backendBefore =
+      CTestRenderManagerFlushAccess::BackendHandle(manager, incoming.handle.index);
+
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::CancelSubmission(manager, incoming));
+  EXPECT_EQ(
+      CTestRenderManagerFlushAccess::SlotPresentationHandle(manager, incoming.handle.index),
+      presentationHandleBefore);
+  EXPECT_EQ(CTestRenderManagerFlushAccess::BackendHandle(manager, incoming.handle.index),
+            backendBefore);
+}
+
+TEST(TestRenderManagerSubmission, CancellationBackendMismatchPreservesBothRecords)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+
+  const auto frame = CTestRenderManagerFlushAccess::MakeFrame(1, 37);
+  const RenderFrameHandle backend{frame.handle.index, 38};
+  CTestRenderManagerFlushAccess::SetSubmitting(manager, frame);
+  CTestRenderManagerFlushAccess::SetBackendHandle(manager, frame.handle.index, backend);
+
+  const auto presentationHandleBefore =
+      CTestRenderManagerFlushAccess::SlotPresentationHandle(manager, frame.handle.index);
+  const auto backendBefore =
+      CTestRenderManagerFlushAccess::BackendHandle(manager, frame.handle.index);
+
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::CancelSubmission(manager, frame));
+  EXPECT_EQ(
+      CTestRenderManagerFlushAccess::SlotPresentationHandle(manager, frame.handle.index),
+      presentationHandleBefore);
+  EXPECT_EQ(CTestRenderManagerFlushAccess::BackendHandle(manager, frame.handle.index),
+            backendBefore);
+}
+
+TEST(TestRenderManagerSubmission, CancellationAllowsAbsentBackendIdentity)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+
+  const auto frame = CTestRenderManagerFlushAccess::MakeFrame(1, 47);
+  CTestRenderManagerFlushAccess::SetSubmitting(manager, frame);
+  CTestRenderManagerFlushAccess::SetBackendHandle(manager, frame.handle.index, {});
+
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::CancelSubmission(manager, frame));
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsFree(manager, frame.handle.index));
 }
 
 TEST(TestRenderManagerColorState, SuccessfulSubmissionBindsExactOwnedSourceState)

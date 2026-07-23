@@ -1800,13 +1800,32 @@ bool CRenderManager::CancelPresentation(const PresentationReservation& reservati
 
 bool CRenderManager::CancelSubmission(const PresentationFrame& frame)
 {
+  const auto validation =
+      ValidateSlotTransition(frame, RenderSlotState::SUBMITTING, RenderSlotState::FREE,
+                             RenderSlotTransitionReason::SUBMISSION_CANCELLATION);
+  if (validation != RenderSlotTransitionResult::SUCCESS)
+    return false;
+
+  const RenderFrameHandle& backendHandle = m_backendHandles[frame.handle.index];
+  if (backendHandle.HasGeneration() && backendHandle != frame.handle)
+  {
+    CLog::LogF(LOGERROR,
+               "SLOTREGISTRY cancellation backend mismatch slot={} incoming={} backend={}",
+               frame.handle.index, frame.handle.ToString(), backendHandle.ToString());
+    return false;
+  }
+
+  CommitSlotTransition(frame, RenderSlotState::FREE);
   InvalidateBackendHandle(frame.handle);
-  const bool cancelled = TransitionSlot(frame, RenderSlotState::SUBMITTING, RenderSlotState::FREE,
-                                        RenderSlotTransitionReason::SUBMISSION_CANCELLATION) ==
-                         RenderSlotTransitionResult::SUCCESS;
-  if (cancelled)
-    m_presentevent.notifyAll();
-  return cancelled;
+
+  CLog::LogF(LOGDEBUG, "SLOTREGISTRY transition slot={} generation={} {}->{} reason={}",
+             frame.handle.index, frame.handle.generation,
+             static_cast<int>(RenderSlotState::SUBMITTING),
+             static_cast<int>(RenderSlotState::FREE),
+             SlotTransitionReasonName(RenderSlotTransitionReason::SUBMISSION_CANCELLATION));
+
+  m_presentevent.notifyAll();
+  return true;
 }
 
 CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
@@ -3473,11 +3492,11 @@ void CRenderManager::CommitSlotTransition(const PresentationFrame& frame, Render
   }
 }
 
-CRenderManager::RenderSlotTransitionResult CRenderManager::TransitionSlot(
+CRenderManager::RenderSlotTransitionResult CRenderManager::ValidateSlotTransition(
     const PresentationFrame& frame,
     RenderSlotState expected,
     RenderSlotState next,
-    RenderSlotTransitionReason reason)
+    RenderSlotTransitionReason reason) const
 {
   const RenderFrameHandle& handle = frame.handle;
 
@@ -3488,7 +3507,7 @@ CRenderManager::RenderSlotTransitionResult CRenderManager::TransitionSlot(
     return RenderSlotTransitionResult::INVALID_FRAME;
   }
 
-  RenderSlotRecord& slot = m_slots[handle.index];
+  const RenderSlotRecord& slot = m_slots[handle.index];
 
   if (slot.state != expected)
   {
@@ -3520,11 +3539,24 @@ CRenderManager::RenderSlotTransitionResult CRenderManager::TransitionSlot(
     return RenderSlotTransitionResult::STALE_GENERATION;
   }
 
+  return RenderSlotTransitionResult::SUCCESS;
+}
+
+CRenderManager::RenderSlotTransitionResult CRenderManager::TransitionSlot(
+    const PresentationFrame& frame,
+    RenderSlotState expected,
+    RenderSlotState next,
+    RenderSlotTransitionReason reason)
+{
+  const auto validation = ValidateSlotTransition(frame, expected, next, reason);
+  if (validation != RenderSlotTransitionResult::SUCCESS)
+    return validation;
+
   CommitSlotTransition(frame, next);
 
   CLog::LogF(LOGDEBUG, "SLOTREGISTRY transition slot={} generation={} {}->{} reason={}",
-             handle.index, handle.generation, static_cast<int>(expected), static_cast<int>(next),
-             SlotTransitionReasonName(reason));
+             frame.handle.index, frame.handle.generation, static_cast<int>(expected),
+             static_cast<int>(next), SlotTransitionReasonName(reason));
 
   return RenderSlotTransitionResult::SUCCESS;
 }

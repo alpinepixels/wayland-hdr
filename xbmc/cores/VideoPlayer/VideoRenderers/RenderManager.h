@@ -598,6 +598,11 @@ protected:
 
   static const char* SlotTransitionReasonName(RenderSlotTransitionReason reason);
   static bool IsSlotTransitionAllowed(RenderSlotState from, RenderSlotState to);
+  RenderSlotTransitionResult ValidateSlotTransition(
+      const PresentationFrame& frame,
+      RenderSlotState expected,
+      RenderSlotState next,
+      RenderSlotTransitionReason reason) const;
   void CommitSlotTransition(const PresentationFrame& frame, RenderSlotState next);
   RenderSlotTransitionResult TransitionSlot(const PresentationFrame& frame,
                                             RenderSlotState expected,
