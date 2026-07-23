@@ -149,35 +149,28 @@ bool CRenderManager::Configure(const VideoPicture& picture,
                                int buffers)
 {
 
-  // check if something has changed
+  // Check renderer configuration and presentation admission as one qualified
+  // snapshot. The global order for these authorities is m_statelock followed
+  // by m_presentlock.
   {
-    std::unique_lock lock(m_statelock);
+    std::unique_lock stateLock(m_statelock);
+    std::unique_lock presentationLock(m_presentlock);
 
-    if (m_terminalShutdownPending)
-      return false;
-
+    if (m_terminalShutdownPending ||
+        m_schedulerLifecycle == KODI::VIDEO::PresentationLifecycleState::SHUTDOWN)
     {
-      std::unique_lock presentationLock(m_presentlock);
-      if (m_schedulerLifecycle == KODI::VIDEO::PresentationLifecycleState::SHUTDOWN)
-        return false;
+      return false;
     }
 
     if (!m_bRenderGUI)
       return true;
 
-    if (m_renderState == STATE_CONFIGURED &&
+    if (m_renderState == STATE_CONFIGURED && m_acceptingPresentations &&
         m_schedulerLifecycle == KODI::VIDEO::PresentationLifecycleState::RUNNING &&
         m_pRenderer != nullptr && m_picture.HasSameSourceResourceLayout(picture) &&
         m_orientation == orientation && m_NumberBuffers == buffers &&
         !m_pRenderer->ConfigChanged(picture))
     {
-      std::unique_lock presentationLock(m_presentlock);
-      if (!m_acceptingPresentations ||
-          m_schedulerLifecycle != KODI::VIDEO::PresentationLifecycleState::RUNNING)
-      {
-        return false;
-      }
-
       if (m_fps != fps)
       {
         CLog::Log(LOGDEBUG, "CRenderManager::Configure - framerate changed from {:4.2f} to {:4.2f}",
@@ -637,10 +630,10 @@ bool CRenderManager::PreInit()
 
   m_QueueSize = 2;
   m_QueueSkip = 0;
-  m_presentstep = PRESENT_IDLE;
-  m_bRenderGUI = true;
   {
     std::unique_lock presentLock(m_presentlock);
+    m_presentstep = PRESENT_IDLE;
+    m_bRenderGUI = true;
     m_acceptingPresentations = true;
     SetSchedulerLifecycleLocked(KODI::VIDEO::PresentationLifecycleState::RUNNING);
   }
@@ -668,7 +661,8 @@ bool CRenderManager::UnInit(ProducersQuiesced /*prerequisite*/)
   // calling UnInit(). Keep the RenderManager gate closed as the final edge.
   ClosePresentationAdmission();
   {
-    std::unique_lock lock(m_statelock);
+    std::unique_lock stateLock(m_statelock);
+    std::unique_lock presentationLock(m_presentlock);
     m_terminalShutdownPending = true;
     m_renderState = STATE_UNCONFIGURED;
     m_bRenderGUI = false;

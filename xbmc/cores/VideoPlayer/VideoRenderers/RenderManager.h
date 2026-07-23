@@ -373,13 +373,18 @@ protected:
   std::atomic_int m_activeRenderMethod = RENDER_METHOD_AUTO;
   OVERLAY::CRenderer m_overlays;
   CDebugRenderer m_debugRenderer;
+  // Synchronization authorities:
+  // - m_statelock protects renderer configuration state and m_pRenderer.
+  // - m_presentlock protects presentation lifecycle, admission, GUI presentation
+  //   state, presentation steps, and generation-qualified ownership.
+  // When both are required, acquire m_statelock before m_presentlock.
   mutable CCriticalSection m_statelock;
   mutable CCriticalSection m_presentlock;
   CCriticalSection m_datalock;
   std::mutex m_rendererLifecycleMutex;
-  bool m_terminalShutdownPending{false};
-  bool m_bTriggerUpdateResolution = false;
-  bool m_bRenderGUI = true;
+  bool m_terminalShutdownPending{false}; // m_statelock
+  bool m_bTriggerUpdateResolution = false; // m_statelock
+  bool m_bRenderGUI = true; // m_presentlock
   bool m_renderedDebugOverlay = false;
   bool m_renderDebug = false;
   bool m_renderDebugVideo = false;
@@ -409,11 +414,11 @@ protected:
     STATE_CONFIGURED,
   };
 
-  ERENDERSTATE m_renderState = STATE_UNCONFIGURED;
-  bool m_acceptingPresentations{true};
+  ERENDERSTATE m_renderState = STATE_UNCONFIGURED; // m_statelock
+  bool m_acceptingPresentations{true}; // m_presentlock
   KODI::VIDEO::PresentationLifecycleState m_schedulerLifecycle{
-      KODI::VIDEO::PresentationLifecycleState::SHUTDOWN};
-  uint64_t m_schedulerLifecycleGeneration{1};
+      KODI::VIDEO::PresentationLifecycleState::SHUTDOWN}; // m_presentlock
+  uint64_t m_schedulerLifecycleGeneration{1}; // m_presentlock
   CEvent m_stateEvent;
 
   /// Display latency tweak value from AdvancedSettings for the current refresh rate
@@ -558,7 +563,7 @@ protected:
   double m_presentpts = 0.0;
   double m_lastRenderPts{DVD_NOPTS_VALUE};
   double m_lastNextFramePts{DVD_NOPTS_VALUE};
-  EPRESENTSTEP m_presentstep = PRESENT_IDLE;
+  EPRESENTSTEP m_presentstep = PRESENT_IDLE; // m_presentlock
   uint64_t m_frameMoveCount{0};
   uint64_t m_prepareNextRenderCount{0};
   uint64_t m_schedulerEvaluationCount{0};

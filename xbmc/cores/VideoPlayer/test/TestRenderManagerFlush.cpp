@@ -724,6 +724,8 @@ public:
                                 unsigned int orientation,
                                 int buffers)
   {
+    std::unique_lock stateLock(manager.m_statelock);
+    std::unique_lock presentationLock(manager.m_presentlock);
     manager.m_pRenderer = renderer;
     manager.m_picture.SetParams(picture);
     manager.m_orientation = orientation;
@@ -732,6 +734,20 @@ public:
     manager.m_bRenderGUI = true;
     manager.m_acceptingPresentations = true;
     manager.SetSchedulerLifecycleLocked(KODI::VIDEO::PresentationLifecycleState::RUNNING);
+  }
+
+  static void SetPresentationLifecycleLocked(
+      CRenderManager& manager,
+      KODI::VIDEO::PresentationLifecycleState lifecycle,
+      bool accepting)
+  {
+    manager.m_acceptingPresentations = accepting;
+    manager.SetSchedulerLifecycleLocked(lifecycle);
+  }
+
+  static void SetRenderGUILocked(CRenderManager& manager, bool renderGUI)
+  {
+    manager.m_bRenderGUI = renderGUI;
   }
 
   static CRenderManager::ProducerBlockReason ClassifyProducerBlock(
@@ -826,6 +842,144 @@ TEST(TestRenderManagerConfigure, MetadataOnlyDifferenceUsesExistingRenderer)
   EXPECT_EQ(renderer.configChangedCalls, 1);
   EXPECT_EQ(renderer.configureCalls, 0);
   EXPECT_EQ(renderer.flushCalls, 0);
+
+  CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
+}
+
+TEST(TestRenderManagerConfigure, FastPathObservesLifecycleUnderPresentationLock)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestSubmissionRenderer renderer(RendererSubmissionStatus::ACCEPTED,
+                                   RendererSubmissionCapacity::AVAILABLE);
+
+  VideoPicture configured;
+  configured.iWidth = 1920;
+  configured.iHeight = 1080;
+  configured.sourceColorState = CTestRenderManagerFlushAccess::SourceState();
+
+  CTestRenderManagerFlushAccess::ConfigureFastPath(manager, &renderer, configured, 0, 4);
+
+  std::promise<void> configureStarted;
+  auto presentationLock = CTestRenderManagerFlushAccess::LockPresentation(manager);
+  auto configure = std::async(std::launch::async,
+                              [&]()
+                              {
+                                configureStarted.set_value();
+                                return manager.Configure(configured, 0.0F, 0, 4);
+                              });
+
+  configureStarted.get_future().wait();
+  EXPECT_EQ(configure.wait_for(0ms), std::future_status::timeout);
+
+  CTestRenderManagerFlushAccess::SetPresentationLifecycleLocked(
+      manager, KODI::VIDEO::PresentationLifecycleState::SHUTDOWN, false);
+  presentationLock.unlock();
+
+  EXPECT_FALSE(configure.get());
+  EXPECT_EQ(renderer.configChangedCalls, 0);
+  CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
+}
+
+TEST(TestRenderManagerConfigure, ConcurrentLifecycleAndGUIUpdatesRejectAfterClosure)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestSubmissionRenderer renderer(RendererSubmissionStatus::ACCEPTED,
+                                   RendererSubmissionCapacity::AVAILABLE);
+
+  VideoPicture configured;
+  configured.iWidth = 1920;
+  configured.iHeight = 1080;
+  configured.sourceColorState = CTestRenderManagerFlushAccess::SourceState();
+
+  CTestRenderManagerFlushAccess::ConfigureFastPath(manager, &renderer, configured, 0, 4);
+
+  constexpr int ITERATIONS = 2000;
+  std::atomic_bool start{false};
+  std::atomic_bool closurePublished{false};
+  std::atomic_int acceptedAfterClosure{0};
+
+  auto configureLoop = std::async(std::launch::async,
+                                  [&]()
+                                  {
+                                    while (!start.load(std::memory_order_acquire))
+                                      std::this_thread::yield();
+
+                                    for (int iteration = 0; iteration < ITERATIONS; ++iteration)
+                                    {
+                                      const bool configuredResult =
+                                          manager.Configure(configured, 0.0F, 0, 4);
+                                      if (closurePublished.load(std::memory_order_acquire) &&
+                                          configuredResult)
+                                      {
+                                        ++acceptedAfterClosure;
+                                      }
+                                    }
+                                  });
+
+  auto lifecycleLoop = std::async(std::launch::async,
+                                  [&]()
+                                  {
+                                    while (!start.load(std::memory_order_acquire))
+                                      std::this_thread::yield();
+
+                                    for (int iteration = 0; iteration < ITERATIONS; ++iteration)
+                                    {
+                                      {
+                                        auto lock =
+                                            CTestRenderManagerFlushAccess::LockPresentation(manager);
+                                        CTestRenderManagerFlushAccess::
+                                            SetPresentationLifecycleLocked(
+                                                manager,
+                                                KODI::VIDEO::PresentationLifecycleState::
+                                                    RECONFIGURING,
+                                                false);
+                                      }
+                                      {
+                                        auto lock =
+                                            CTestRenderManagerFlushAccess::LockPresentation(manager);
+                                        CTestRenderManagerFlushAccess::
+                                            SetPresentationLifecycleLocked(
+                                                manager,
+                                                KODI::VIDEO::PresentationLifecycleState::RUNNING,
+                                                true);
+                                      }
+                                    }
+
+                                    auto lock =
+                                        CTestRenderManagerFlushAccess::LockPresentation(manager);
+                                    CTestRenderManagerFlushAccess::SetPresentationLifecycleLocked(
+                                        manager,
+                                        KODI::VIDEO::PresentationLifecycleState::SHUTDOWN, false);
+                                    closurePublished.store(true, std::memory_order_release);
+                                  });
+
+  auto guiLoop = std::async(std::launch::async,
+                            [&]()
+                            {
+                              while (!start.load(std::memory_order_acquire))
+                                std::this_thread::yield();
+
+                              for (int iteration = 0; iteration < ITERATIONS; ++iteration)
+                              {
+                                auto lock =
+                                    CTestRenderManagerFlushAccess::LockPresentation(manager);
+                                CTestRenderManagerFlushAccess::SetRenderGUILocked(
+                                    manager, (iteration % 2) == 0);
+                              }
+                            });
+
+  start.store(true, std::memory_order_release);
+
+  lifecycleLoop.get();
+  guiLoop.get();
+  configureLoop.get();
+
+  EXPECT_EQ(acceptedAfterClosure.load(), 0);
+  EXPECT_EQ(CTestRenderManagerFlushAccess::Lifecycle(manager),
+            KODI::VIDEO::PresentationLifecycleState::SHUTDOWN);
+  EXPECT_FALSE(manager.Configure(configured, 0.0F, 0, 4));
 
   CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
 }
