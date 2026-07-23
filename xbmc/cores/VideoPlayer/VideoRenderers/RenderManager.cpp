@@ -35,6 +35,7 @@
 #include <memory>
 #include <mutex>
 #include <typeinfo>
+#include <vector>
 
 using namespace std::chrono_literals;
 
@@ -49,10 +50,17 @@ public:
   ScopeExit(const ScopeExit&) = delete;
   ScopeExit& operator=(const ScopeExit&) = delete;
 
-  ~ScopeExit() noexcept { m_action(); }
+  ~ScopeExit() noexcept
+  {
+    if (m_active)
+      m_action();
+  }
+
+  void Release() noexcept { m_active = false; }
 
 private:
   Action m_action;
+  bool m_active{true};
 };
 
 constexpr uint8_t OUTPUT_SHADOW_QUALIFICATION_EXHAUSTED = 1U << 0;
@@ -457,6 +465,15 @@ void CRenderManager::FrameMove()
 
     CheckEnableClockSync();
   }
+  struct RendererReleaseAttempt
+  {
+    PresentationFrame frame;
+    RendererReleaseStatus status{RendererReleaseStatus::BACKEND_ERROR};
+  };
+
+  std::vector<PresentationFrame> backendReleaseCandidates;
+  std::vector<RendererReleaseAttempt> backendReleaseAttempts;
+
   {
     std::unique_lock lock2(m_presentlock);
     CLog::LogF(
@@ -509,7 +526,8 @@ void CRenderManager::FrameMove()
       m_past = {};
     }
 
-    // retire presentations once their backend resources are no longer needed
+    // Snapshot exact backend-retained generations while ownership is stable.
+    // Potentially blocking backend release calls run after m_presentlock is dropped.
     for (int index = 1; index < m_QueueSize; ++index)
     {
       RenderSlotRecord& slot = m_slots[index];
@@ -546,9 +564,57 @@ void CRenderManager::FrameMove()
         continue;
       }
 
-      const RendererReleaseStatus releaseStatus = m_pRenderer->TryReleaseBuffer(handle);
+      backendReleaseCandidates.emplace_back(retiringFrame);
+    }
 
-      switch (releaseStatus)
+    m_playerPort->UpdateRenderBuffers(m_queued.size(), CountSlots(RenderSlotState::RETIRING),
+                                      CountSlots(RenderSlotState::FREE));
+    m_bRenderGUI = true;
+  }
+
+  if (!backendReleaseCandidates.empty())
+  {
+    std::unique_lock lifecycleLock(m_rendererLifecycleMutex);
+
+    CBaseRenderer* renderer{nullptr};
+    {
+      std::unique_lock stateLock(m_statelock);
+      renderer = m_pRenderer;
+    }
+
+    backendReleaseAttempts.reserve(backendReleaseCandidates.size());
+    for (const PresentationFrame& frame : backendReleaseCandidates)
+    {
+      const RendererReleaseStatus status =
+          renderer ? renderer->TryReleaseBuffer(frame.handle)
+                   : RendererReleaseStatus::BACKEND_ERROR;
+      backendReleaseAttempts.push_back({frame, status});
+    }
+  }
+
+  if (!backendReleaseAttempts.empty())
+  {
+    std::unique_lock presentLock(m_presentlock);
+
+    for (const RendererReleaseAttempt& attempt : backendReleaseAttempts)
+    {
+      const RenderFrameHandle& handle = attempt.frame.handle;
+      const auto current = GetSlotPresentation(handle, RenderSlotState::RETIRING);
+
+      if (!current.has_value() || current->handle != handle ||
+          current->identity.epoch != attempt.frame.identity.epoch ||
+          current->identity.sequence != attempt.frame.identity.sequence ||
+          current->identity.timelineGeneration != attempt.frame.identity.timelineGeneration ||
+          m_backendHandles[handle.index] != handle)
+      {
+        CLog::LogF(LOGDEBUG, "FRAMEOWNER ignoring stale backend release result handle={}",
+                   handle.ToString());
+        continue;
+      }
+
+      RenderSlotRecord& slot = m_slots[handle.index];
+
+      switch (attempt.status)
       {
         case RendererReleaseStatus::PENDING:
           if (!slot.retirePendingLogged)
@@ -557,41 +623,40 @@ void CRenderManager::FrameMove()
                       "COLOR-RETIRE handle={} identity={}:{}:{} requested=yes "
                       "rendererRelease=accepted backendComplete=no retained=gpu-fence-pending "
                       "final=no",
-                      handle.ToString(), retiringFrame.identity.epoch,
-                      retiringFrame.identity.sequence, retiringFrame.identity.timelineGeneration);
+                      handle.ToString(), current->identity.epoch, current->identity.sequence,
+                      current->identity.timelineGeneration);
             slot.retirePendingLogged = true;
           }
-          continue;
+          break;
 
         case RendererReleaseStatus::RELEASED:
           CLog::Log(LOGDEBUG,
                     "COLOR-RETIRE handle={} identity={}:{}:{} requested=yes "
                     "rendererRelease=accepted backendComplete=yes retained=none final=yes",
-                    handle.ToString(), retiringFrame.identity.epoch,
-                    retiringFrame.identity.sequence, retiringFrame.identity.timelineGeneration);
-          ReleaseRetiringFrame(retiringFrame);
+                    handle.ToString(), current->identity.epoch, current->identity.sequence,
+                    current->identity.timelineGeneration);
+          ReleaseRetiringFrame(*current);
           break;
 
         case RendererReleaseStatus::STALE_HANDLE:
           CLog::LogF(LOGERROR, "FRAMEOWNER terminal release refused stale handle slot={}",
                      handle.ToString());
-          continue;
+          break;
 
         case RendererReleaseStatus::INVALID_HANDLE:
           CLog::LogF(LOGERROR, "FRAMEOWNER terminal release refused invalid handle slot={}",
                      handle.ToString());
-          continue;
+          break;
 
         case RendererReleaseStatus::BACKEND_ERROR:
           CLog::LogF(LOGERROR, "FRAMEOWNER terminal release backend error slot={}",
                      handle.ToString());
-          continue;
+          break;
       }
     }
 
     m_playerPort->UpdateRenderBuffers(m_queued.size(), CountSlots(RenderSlotState::RETIRING),
                                       CountSlots(RenderSlotState::FREE));
-    m_bRenderGUI = true;
   }
 
   DrainOutputShadowMailbox();
@@ -1865,7 +1930,7 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
 
     return CancelSubmission(*frame);
   };
-  const ScopeExit reservationLease{[&cancelExactReservation] {
+  ScopeExit reservationLease{[&cancelExactReservation] {
     cancelExactReservation();
   }};
 
@@ -1964,82 +2029,117 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
   RendererSubmissionDisposition submissionDisposition{
       RendererSubmissionDisposition::BACKEND_RETAINED};
 
+  const KODI::VIDEO::VideoColorRenderRequest renderRequest{
+      submittingFrame.identity,
+      submittingFrame.handle,
+      submittingFrame.sourceColorState,
+      submittingFrame.colorPolicy.processing,
+      submittingFrame.colorPolicy.desiredOutput,
+      submittingFrame.colorPolicy.disposition,
+      submittingFrame.colorPolicy.reason,
+      submittingFrame.colorPolicy.rendererGeneration,
+      submittingFrame.colorPolicy.displayGeneration,
+      submittingFrame.colorPolicy.settingsGeneration,
+      (picture.iFlags & DVP_FLAG_INTERLACED)
+          ? KODI::VIDEO::SourceScanMode::INTERLACED
+          : KODI::VIDEO::SourceScanMode::PROGRESSIVE,
+      {submittingFrame.sourceColorState.layout.cropLeft,
+       submittingFrame.sourceColorState.layout.cropTop,
+       submittingFrame.sourceColorState.layout.cropRight,
+       submittingFrame.sourceColorState.layout.cropBottom},
+      {},
+      publishedSnapshots->display.peakLuminanceNits};
+
+  m_backendHandles[index] = handle;
+
+  reservationLease.Release();
+  lock.unlock();
+
+  RendererSubmissionResult submission{
+      RendererSubmissionStatus::BACKEND_ERROR,
+      RendererSubmissionDisposition::CALLER_RETAINED};
+  bool wantsDoublePass{false};
+
   {
-    std::unique_lock lock(m_datalock);
-    if (!m_pRenderer)
+    std::unique_lock lifecycleLock(m_rendererLifecycleMutex);
+
+    CBaseRenderer* renderer{nullptr};
     {
-      CancelSubmission(submittingFrame);
-      return {PictureSubmissionResult::BACKEND_REJECTED, GetResourceSnapshotLocked()};
+      std::unique_lock stateLock(m_statelock);
+      renderer = m_pRenderer;
     }
 
-    m_backendHandles[index] = handle;
-
-    const RendererSubmissionResult submission = m_pRenderer->SubmitVideoPicture(
-        picture, handle,
-        KODI::VIDEO::VideoColorRenderRequest{submittingFrame.identity,
-                                             submittingFrame.handle,
-                                             submittingFrame.sourceColorState,
-                                             submittingFrame.colorPolicy.processing,
-                                             submittingFrame.colorPolicy.desiredOutput,
-                                             submittingFrame.colorPolicy.disposition,
-                                             submittingFrame.colorPolicy.reason,
-                                             submittingFrame.colorPolicy.rendererGeneration,
-                                             submittingFrame.colorPolicy.displayGeneration,
-                                             submittingFrame.colorPolicy.settingsGeneration,
-                                             (picture.iFlags & DVP_FLAG_INTERLACED)
-                                                 ? KODI::VIDEO::SourceScanMode::INTERLACED
-                                                 : KODI::VIDEO::SourceScanMode::PROGRESSIVE,
-                                             {submittingFrame.sourceColorState.layout.cropLeft,
-                                              submittingFrame.sourceColorState.layout.cropTop,
-                                              submittingFrame.sourceColorState.layout.cropRight,
-                                              submittingFrame.sourceColorState.layout.cropBottom},
-                                             {},
-                                             publishedSnapshots->display.peakLuminanceNits});
-
-    if (submission.status != RendererSubmissionStatus::ACCEPTED)
+    if (renderer)
     {
-      CLog::LogF(
-          LOGERROR,
-          "FRAMEOWNER renderer submission rejected handle={} status={} disposition={}",
-          handle.ToString(), static_cast<int>(submission.status),
-          submission.disposition == RendererSubmissionDisposition::BACKEND_RETAINED
-              ? "backend-retained"
-              : "caller-retained");
+      wantsDoublePass = renderer->WantsDoublePass();
+      submission = renderer->SubmitVideoPicture(picture, handle, renderRequest);
+    }
+  }
 
-      if (submission.disposition == RendererSubmissionDisposition::BACKEND_RETAINED)
-      {
-        const PresentationFrame retainedFrame = PresentationFrame::Create(
-            submittingFrame.identity, submittingFrame.sourcePacketSequence,
-            submittingFrame.handle, submittingFrame.sourceColorState,
-            submittingFrame.pts, submittingFrame.presentField,
-            submittingFrame.presentMethod, submittingFrame.request,
-            submittingFrame.colorPolicy, submission.disposition);
+  lock.lock();
 
-        if (TransitionSlot(retainedFrame, RenderSlotState::SUBMITTING,
-                           RenderSlotState::RETIRING,
-                           RenderSlotTransitionReason::RETIRE_SUBMISSION) !=
-            RenderSlotTransitionResult::SUCCESS)
-        {
-          CLog::LogF(
-              LOGERROR,
-              "SLOTREGISTRY retained renderer rejection quarantine failed frame={}",
-              retainedFrame.ToString());
-        }
-      }
-      else if (!CancelSubmission(submittingFrame))
+  const auto authoritativeFrame =
+      GetSlotPresentation(handle, RenderSlotState::SUBMITTING);
+  if (!authoritativeFrame.has_value() || authoritativeFrame->handle != handle ||
+      authoritativeFrame->identity.epoch != submittingFrame.identity.epoch ||
+      authoritativeFrame->identity.sequence != submittingFrame.identity.sequence ||
+      authoritativeFrame->identity.timelineGeneration !=
+          submittingFrame.identity.timelineGeneration ||
+      m_backendHandles[index] != handle)
+  {
+    CLog::LogF(LOGERROR,
+               "SLOTREGISTRY backend submission result lost exact ownership handle={}",
+               handle.ToString());
+    m_acceptingPresentations = false;
+    SetSchedulerLifecycleLocked(KODI::VIDEO::PresentationLifecycleState::SHUTDOWN);
+    m_presentevent.notifyAll();
+    return {PictureSubmissionResult::OWNERSHIP_TRANSITION_REJECTED,
+            GetResourceSnapshotLocked()};
+  }
+
+  if (submission.status != RendererSubmissionStatus::ACCEPTED)
+  {
+    CLog::LogF(
+        LOGERROR,
+        "FRAMEOWNER renderer submission rejected handle={} status={} disposition={}",
+        handle.ToString(), static_cast<int>(submission.status),
+        submission.disposition == RendererSubmissionDisposition::BACKEND_RETAINED
+            ? "backend-retained"
+            : "caller-retained");
+
+    if (submission.disposition == RendererSubmissionDisposition::BACKEND_RETAINED)
+    {
+      const PresentationFrame retainedFrame = PresentationFrame::Create(
+          submittingFrame.identity, submittingFrame.sourcePacketSequence,
+          submittingFrame.handle, submittingFrame.sourceColorState,
+          submittingFrame.pts, submittingFrame.presentField,
+          submittingFrame.presentMethod, submittingFrame.request,
+          submittingFrame.colorPolicy, submission.disposition);
+
+      if (TransitionSlot(retainedFrame, RenderSlotState::SUBMITTING,
+                         RenderSlotState::RETIRING,
+                         RenderSlotTransitionReason::RETIRE_SUBMISSION) !=
+          RenderSlotTransitionResult::SUCCESS)
       {
         CLog::LogF(
             LOGERROR,
-            "SLOTREGISTRY renderer submission rejection rollback failed frame={}",
-            submittingFrame.ToString());
+            "SLOTREGISTRY retained renderer rejection quarantine failed frame={}",
+            retainedFrame.ToString());
       }
-
-      return {ClassifySubmissionResult(submission.status),
-              GetResourceSnapshotLocked()};
+    }
+    else if (!CancelSubmission(submittingFrame))
+    {
+      CLog::LogF(
+          LOGERROR,
+          "SLOTREGISTRY renderer submission rejection rollback failed frame={}",
+          submittingFrame.ToString());
     }
 
-    submissionDisposition = submission.disposition;
+    return {ClassifySubmissionResult(submission.status),
+            GetResourceSnapshotLocked()};
   }
+
+  submissionDisposition = submission.disposition;
 
   // set fieldsync if picture is interlaced
   EFIELDSYNC displayField = FS_NONE;
@@ -2072,7 +2172,7 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
         presentmethod = PRESENT_METHOD_BOB;
       else
       {
-        if (!m_pRenderer->WantsDoublePass())
+        if (!wantsDoublePass)
           presentmethod = PRESENT_METHOD_SINGLE;
         else
           presentmethod = PRESENT_METHOD_BOB;

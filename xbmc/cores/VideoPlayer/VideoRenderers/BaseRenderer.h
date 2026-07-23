@@ -147,6 +147,22 @@ public:
   {
     AddVideoPicture(picture, handle.index, handle.generation);
   }
+  /*!
+   * \brief RenderManager ownership-lock renderer contract.
+   *
+   * Methods explicitly identified as bounded ownership queries may be called
+   * while CRenderManager holds presentation ownership state.
+   *
+   * Bounded ownership queries must complete without waiting for GPU, decoder,
+   * display or worker-thread completion; must not synchronously call back into
+   * CRenderManager; must not acquire a lock whose owner may require
+   * RenderManager ownership state; and must not mutate backend ownership.
+   *
+   * Submission and ownership-release operations are external backend
+   * operations. RenderManager must invoke them without holding m_statelock,
+   * m_presentlock or m_datalock, and must apply returned results only after
+   * exact-handle revalidation.
+   */
   virtual RendererSubmissionResult SubmitVideoPicture(
       const VideoPicture& picture,
       const RenderFrameHandle& handle)
@@ -164,15 +180,18 @@ public:
     // migrated to execute the immutable request.
     return SubmitVideoPicture(picture, handle);
   }
+  // Bounded ownership query; see the RenderManager ownership-lock contract above.
   virtual RendererSubmissionCapacity GetSubmissionCapacity() const
   {
     return RendererSubmissionCapacity::UNKNOWN;
   }
+  // Bounded ownership query; see the RenderManager ownership-lock contract above.
   virtual KODI::VIDEO::RendererColorCapabilities GetColorCapabilities() const
   {
     return {};
   }
 
+  // Bounded ownership query; see the RenderManager ownership-lock contract above.
   virtual bool IsPictureIdentityCurrent(
       int /*idx*/,
       const VideoPictureIdentity& /*identity*/) const
@@ -263,6 +282,7 @@ public:
   {
     m_renderMethodChangedCallback = std::move(callback);
   }
+  // Bounded ownership query; see the RenderManager ownership-lock contract above.
   virtual bool WantsDoublePass() { return false; }
   void SetFps(float fps) { m_fps = fps; }
   void SetViewMode(int viewMode);

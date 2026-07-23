@@ -15,6 +15,8 @@
 #include <thread>
 
 #include <gtest/gtest.h>
+#include <condition_variable>
+#include <mutex>
 
 using namespace std::chrono_literals;
 
@@ -56,6 +58,12 @@ public:
                                               const RenderFrameHandle&) override
   {
     ++submissionCalls;
+    {
+      std::unique_lock lock(operationMutex);
+      submissionEntered = true;
+      operationCondition.notify_all();
+      operationCondition.wait(lock, [this] { return !blockSubmission || allowSubmissionReturn; });
+    }
     return {m_status, m_disposition};
   }
   RendererSubmissionResult SubmitVideoPicture(
@@ -70,11 +78,43 @@ public:
   RendererReleaseStatus TryReleaseBuffer(const RenderFrameHandle& handle) override
   {
     releasedHandles.push_back(handle);
+    {
+      std::unique_lock lock(operationMutex);
+      releaseEntered = true;
+      operationCondition.notify_all();
+      operationCondition.wait(lock, [this] { return !blockRelease || allowReleaseReturn; });
+    }
     if (releaseStatuses.empty())
       return RendererReleaseStatus::RELEASED;
     const auto status = releaseStatuses.front();
     releaseStatuses.pop_front();
     return status;
+  }
+
+  bool WaitForSubmissionEntry(std::chrono::milliseconds timeout)
+  {
+    std::unique_lock lock(operationMutex);
+    return operationCondition.wait_for(lock, timeout, [this] { return submissionEntered; });
+  }
+
+  bool WaitForReleaseEntry(std::chrono::milliseconds timeout)
+  {
+    std::unique_lock lock(operationMutex);
+    return operationCondition.wait_for(lock, timeout, [this] { return releaseEntered; });
+  }
+
+  void AllowSubmissionReturn()
+  {
+    std::lock_guard lock(operationMutex);
+    allowSubmissionReturn = true;
+    operationCondition.notify_all();
+  }
+
+  void AllowReleaseReturn()
+  {
+    std::lock_guard lock(operationMutex);
+    allowReleaseReturn = true;
+    operationCondition.notify_all();
   }
   KODI::VIDEO::RendererColorCapabilities GetColorCapabilities() const override
   {
@@ -96,6 +136,15 @@ public:
   }
   bool SupportsMultiPassRendering() override { return false; }
   bool Supports(ESCALINGMETHOD) const override { return false; }
+
+  std::mutex operationMutex;
+  std::condition_variable operationCondition;
+  bool blockSubmission{false};
+  bool submissionEntered{false};
+  bool allowSubmissionReturn{false};
+  bool blockRelease{false};
+  bool releaseEntered{false};
+  bool allowReleaseReturn{false};
 
   int configureCalls{0};
   int configChangedCalls{0};
@@ -3680,6 +3729,83 @@ TEST(TestRenderManagerResources, RetryableBackendBlockRestoresLogicalCapacity)
   EXPECT_TRUE(CTestRenderManagerFlushAccess::IsFree(manager, reservation->handle.index));
   EXPECT_EQ(outcome.resources.backendCapacity, RendererSubmissionCapacity::BLOCKED);
   EXPECT_EQ(outcome.resources.logicalFreeSlots, 2U);
+  CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
+}
+
+TEST(TestRenderManagerBackendBoundary,
+     BackendReleaseAllowsAnotherThreadToAcquirePresentationLock)
+{
+  CDVDClock clock;
+  CTestRenderMsg playerPort;
+  CRenderManager manager(clock, &playerPort);
+  CTestSubmissionRenderer renderer(RendererSubmissionStatus::ACCEPTED,
+                                   RendererSubmissionCapacity::AVAILABLE);
+  renderer.blockRelease = true;
+
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 3);
+  CTestRenderManagerFlushAccess::ConfigureFastPath(manager, &renderer, VideoPicture{}, 0, 3);
+
+  const auto frame = CTestRenderManagerFlushAccess::MakeFrame(1, 391);
+  CTestRenderManagerFlushAccess::SetRetiring(manager, frame);
+
+  auto frameMove = std::async(std::launch::async, [&]() { manager.FrameMove(); });
+  ASSERT_TRUE(renderer.WaitForReleaseEntry(std::chrono::seconds(1)));
+
+  auto admissionClose =
+      std::async(std::launch::async, [&]() { manager.ClosePresentationAdmission(); });
+  EXPECT_EQ(admissionClose.wait_for(std::chrono::seconds(1)), std::future_status::ready);
+
+  renderer.AllowReleaseReturn();
+  frameMove.get();
+  admissionClose.get();
+
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsFree(manager, frame.handle.index));
+  CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
+}
+
+TEST(TestRenderManagerBackendBoundary,
+     BackendSubmissionAllowsAnotherThreadToAcquirePresentationLock)
+{
+  CDVDClock clock;
+  CTestRenderMsg playerPort;
+  CRenderManager manager(clock, &playerPort);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 3);
+
+  CTestSubmissionRenderer renderer(RendererSubmissionStatus::ACCEPTED,
+                                   RendererSubmissionCapacity::AVAILABLE,
+                                   RendererSubmissionDisposition::BACKEND_RETAINED);
+  renderer.blockSubmission = true;
+  CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer);
+
+  VideoPicture picture;
+  picture.identity = {1, 392, 1};
+  picture.sourceColorState = CTestRenderManagerFlushAccess::SourceState();
+
+  const auto reservation = manager.ReservePresentation(picture.identity);
+  ASSERT_TRUE(reservation.has_value());
+
+  volatile std::atomic_bool stop{false};
+  auto submission = std::async(
+      std::launch::async,
+      [&]()
+      {
+        return manager.AddVideoPicture(
+            picture, stop, EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE,
+            CRenderManager::PresentationRequestType::NORMAL, *reservation);
+      });
+
+  ASSERT_TRUE(renderer.WaitForSubmissionEntry(std::chrono::seconds(1)));
+
+  auto admissionClose =
+      std::async(std::launch::async, [&]() { manager.ClosePresentationAdmission(); });
+  EXPECT_EQ(admissionClose.wait_for(std::chrono::seconds(1)), std::future_status::ready);
+
+  renderer.AllowSubmissionReturn();
+  const auto outcome = submission.get();
+  admissionClose.get();
+
+  EXPECT_EQ(outcome.result, CRenderManager::PictureSubmissionResult::ACCEPTED);
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsQueued(manager, reservation->handle));
   CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
 }
 
