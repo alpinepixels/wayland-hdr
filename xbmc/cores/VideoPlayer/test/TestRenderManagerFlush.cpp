@@ -868,7 +868,202 @@ public:
     std::unique_lock lock(manager.m_presentlock);
     return manager.ReleaseRetiringFrame(frame);
   }
+  static bool ValidateOwnershipForTest(CRenderManager& manager, const char* context)
+  {
+    std::unique_lock lock(manager.m_presentlock);
+    return manager.ValidateOwnershipState(context);
+  }
+
+  static bool OwnershipInvariantFailed(const CRenderManager& manager)
+  {
+    return manager.m_ownershipInvariantFailed;
+  }
+
+  static bool AdmissionOpen(const CRenderManager& manager)
+  {
+    return manager.m_acceptingPresentations;
+  }
+
+  static bool HasReusableSlot(const CRenderManager& manager)
+  {
+    return manager.FindFreeSlotIndex().has_value();
+  }
+
+  static void AddQueuedReference(CRenderManager& manager, const RenderFrameHandle& handle)
+  {
+    manager.m_queued.push_back(handle);
+  }
+
+  static void ClearQueuedReferences(CRenderManager& manager)
+  {
+    manager.m_queued.clear();
+  }
+
+  static void SetSecondCurrent(CRenderManager& manager,
+                               const CRenderManager::PresentationFrame& frame)
+  {
+    manager.m_slots[frame.handle.index].state = CRenderManager::RenderSlotState::PRESENT_CURRENT;
+    manager.m_slots[frame.handle.index].presentation = frame;
+    manager.m_backendHandles[frame.handle.index] = frame.handle;
+  }
+
+  static void SetSecondPast(CRenderManager& manager,
+                            const CRenderManager::PresentationFrame& frame)
+  {
+    manager.m_slots[frame.handle.index].state = CRenderManager::RenderSlotState::PRESENT_PAST;
+    manager.m_slots[frame.handle.index].presentation = frame;
+    manager.m_backendHandles[frame.handle.index] = frame.handle;
+  }
+
+  static void ResetAfterOwnershipValidationTest(CRenderManager& manager, int size)
+  {
+    manager.m_ownershipInvariantFailed = false;
+    ConfigurePool(manager, size);
+  }
+
 };
+
+namespace
+{
+void ExpectOwnershipContainment(CRenderManager& manager)
+{
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::OwnershipInvariantFailed(manager));
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::AdmissionOpen(manager));
+  EXPECT_EQ(CTestRenderManagerFlushAccess::Lifecycle(manager),
+            KODI::VIDEO::PresentationLifecycleState::RECONFIGURING);
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::HasReusableSlot(manager));
+  EXPECT_FALSE(manager.ReservePresentation({1, 9000, 1}).has_value());
+}
+} // unnamed namespace
+
+TEST(TestRenderManagerOwnershipValidation, ActiveSlotWithoutPresentationClosesContainment)
+{
+#ifndef NDEBUG
+  GTEST_SKIP() << "Debug builds assert immediately on ownership corruption";
+#else
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+  const auto frame = CTestRenderManagerFlushAccess::MakeFrame(1, 801);
+  CTestRenderManagerFlushAccess::SetSubmitting(manager, frame);
+  CTestRenderManagerFlushAccess::SetSlotPresentation(manager, 1, std::nullopt);
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::ValidateOwnershipForTest(
+      manager, "active-without-frame"));
+  ExpectOwnershipContainment(manager);
+  CTestRenderManagerFlushAccess::ResetAfterOwnershipValidationTest(manager, 4);
+#endif
+}
+
+TEST(TestRenderManagerOwnershipValidation, InactiveSlotWithPresentationClosesContainment)
+{
+#ifndef NDEBUG
+  GTEST_SKIP() << "Debug builds assert immediately on ownership corruption";
+#else
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+  const auto frame = CTestRenderManagerFlushAccess::MakeFrame(1, 802);
+  CTestRenderManagerFlushAccess::SetSlotPresentation(manager, 1, frame);
+  CTestRenderManagerFlushAccess::SetBackendHandle(manager, 1, frame.handle);
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::ValidateOwnershipForTest(
+      manager, "inactive-with-frame"));
+  ExpectOwnershipContainment(manager);
+  CTestRenderManagerFlushAccess::ResetAfterOwnershipValidationTest(manager, 4);
+#endif
+}
+
+TEST(TestRenderManagerOwnershipValidation, DuplicateCurrentOwnersCloseContainment)
+{
+#ifndef NDEBUG
+  GTEST_SKIP() << "Debug builds assert immediately on ownership corruption";
+#else
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 5);
+  const auto first = CTestRenderManagerFlushAccess::MakeFrame(1, 803);
+  const auto second = CTestRenderManagerFlushAccess::MakeFrame(2, 804);
+  CTestRenderManagerFlushAccess::SetCurrent(manager, first);
+  CTestRenderManagerFlushAccess::SetSecondCurrent(manager, second);
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::ValidateOwnershipForTest(
+      manager, "duplicate-current"));
+  ExpectOwnershipContainment(manager);
+  CTestRenderManagerFlushAccess::ResetAfterOwnershipValidationTest(manager, 5);
+#endif
+}
+
+TEST(TestRenderManagerOwnershipValidation, DuplicatePastOwnersCloseContainment)
+{
+#ifndef NDEBUG
+  GTEST_SKIP() << "Debug builds assert immediately on ownership corruption";
+#else
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 5);
+  const auto first = CTestRenderManagerFlushAccess::MakeFrame(1, 805);
+  const auto second = CTestRenderManagerFlushAccess::MakeFrame(2, 806);
+  CTestRenderManagerFlushAccess::SetPast(manager, first);
+  CTestRenderManagerFlushAccess::SetSecondPast(manager, second);
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::ValidateOwnershipForTest(
+      manager, "duplicate-past"));
+  ExpectOwnershipContainment(manager);
+  CTestRenderManagerFlushAccess::ResetAfterOwnershipValidationTest(manager, 5);
+#endif
+}
+
+TEST(TestRenderManagerOwnershipValidation, DuplicateQueueReferenceClosesContainment)
+{
+#ifndef NDEBUG
+  GTEST_SKIP() << "Debug builds assert immediately on ownership corruption";
+#else
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+  const auto frame = CTestRenderManagerFlushAccess::MakeFrame(1, 807);
+  CTestRenderManagerFlushAccess::SetQueued(manager, frame);
+  CTestRenderManagerFlushAccess::AddQueuedReference(manager, frame.handle);
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::ValidateOwnershipForTest(
+      manager, "duplicate-queue-ref"));
+  ExpectOwnershipContainment(manager);
+  CTestRenderManagerFlushAccess::ResetAfterOwnershipValidationTest(manager, 4);
+#endif
+}
+
+TEST(TestRenderManagerOwnershipValidation, QueuedSlotWithoutReferenceClosesContainment)
+{
+#ifndef NDEBUG
+  GTEST_SKIP() << "Debug builds assert immediately on ownership corruption";
+#else
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+  const auto frame = CTestRenderManagerFlushAccess::MakeFrame(1, 808);
+  CTestRenderManagerFlushAccess::SetQueued(manager, frame);
+  CTestRenderManagerFlushAccess::ClearQueuedReferences(manager);
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::ValidateOwnershipForTest(
+      manager, "missing-queue-ref"));
+  ExpectOwnershipContainment(manager);
+  CTestRenderManagerFlushAccess::ResetAfterOwnershipValidationTest(manager, 4);
+#endif
+}
+
+TEST(TestRenderManagerOwnershipValidation, CurrentRoleStateMismatchClosesContainment)
+{
+#ifndef NDEBUG
+  GTEST_SKIP() << "Debug builds assert immediately on ownership corruption";
+#else
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+  const auto frame = CTestRenderManagerFlushAccess::MakeFrame(1, 809);
+  CTestRenderManagerFlushAccess::SetCurrent(manager, frame);
+  CTestRenderManagerFlushAccess::SetQueuedState(manager, 1);
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::ValidateOwnershipForTest(
+      manager, "current-role-mismatch"));
+  ExpectOwnershipContainment(manager);
+  CTestRenderManagerFlushAccess::ResetAfterOwnershipValidationTest(manager, 4);
+#endif
+}
+
 
 TEST(TestRenderManagerRendererLifecycle, OffThreadMutationIsRejected)
 {

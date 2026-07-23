@@ -428,6 +428,7 @@ protected:
 
   ERENDERSTATE m_renderState = STATE_UNCONFIGURED; // m_statelock
   bool m_acceptingPresentations{true}; // m_presentlock
+  bool m_ownershipInvariantFailed{false}; // m_presentlock
   KODI::VIDEO::PresentationLifecycleState m_schedulerLifecycle{
       KODI::VIDEO::PresentationLifecycleState::SHUTDOWN}; // m_presentlock
   uint64_t m_schedulerLifecycleGeneration{1}; // m_presentlock
@@ -629,8 +630,34 @@ protected:
   bool RetainSkippedQueuedFrame(const PresentationFrame& previousPast,
                                 const PresentationFrame& skipped,
                                 RenderSlotTransitionReason reason);
-  void ValidateSlotRegistry() const;
-  void ValidateCompatibilityViews() const;
+
+  enum class OwnershipValidationFailure : uint32_t
+  {
+    NONE = 0,
+    REGISTRY = 1U << 0,
+    COMPATIBILITY_VIEW = 1U << 1,
+  };
+
+  struct OwnershipValidationResult
+  {
+    uint32_t failures{0};
+    size_t violationCount{0};
+
+    bool IsValid() const { return failures == 0; }
+
+    void Record(OwnershipValidationFailure failure)
+    {
+      failures |= static_cast<uint32_t>(failure);
+      ++violationCount;
+    }
+  };
+
+  OwnershipValidationResult ValidateSlotRegistry() const;
+  OwnershipValidationResult ValidateCompatibilityViews() const;
+  bool ValidateOwnershipState(const char* context);
+  void ContainOwnershipCorruption(const char* context,
+                                  const OwnershipValidationResult& registry,
+                                  const OwnershipValidationResult& views);
   bool ReleaseRetiringFrame(const PresentationFrame& frame);
   bool RetirePresentationFrame(const PresentationFrame& frame);
   bool CancelSubmission(const PresentationFrame& frame);

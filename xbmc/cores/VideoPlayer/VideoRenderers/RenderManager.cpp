@@ -10,6 +10,8 @@
 
 #include "RenderFlushTransaction.h"
 
+#include <cassert>
+
 /* to use the same as player */
 #include "../VideoPlayer/DVDClock.h"
 #include "RenderCapture.h"
@@ -408,6 +410,8 @@ bool CRenderManager::Configure()
     m_overlays.Reset();
     m_overlays.SetStereoMode(m_picture.stereoMode);
 
+    // Successful reconfiguration is the reconciliation boundary.
+    m_ownershipInvariantFailed = false;
     SetSchedulerLifecycleLocked(KODI::VIDEO::PresentationLifecycleState::RUNNING);
     SetConfigurationResult(true);
 
@@ -3045,8 +3049,8 @@ CRenderManager::SchedulerApplicationResult CRenderManager::ApplySchedulerDecisio
         return failMalformedStaleDecision();
     }
 
-    ValidateSlotRegistry();
-    ValidateCompatibilityViews();
+    if (!ValidateOwnershipState("scheduler stale disposal"))
+      return SchedulerApplicationResult::TRANSITION_REJECTED;
 
     if (m_playerPort)
     {
@@ -3174,8 +3178,11 @@ CRenderManager::SchedulerApplicationResult CRenderManager::ApplySchedulerDecisio
     m_forceNext = false;
 
   LogFrameTransition("QUEUED", "CURRENT", *selected);
-  ValidateSlotRegistry();
-  ValidateCompatibilityViews();
+
+  if (!ValidateOwnershipState("scheduler presentation transition"))
+
+    return SchedulerApplicationResult::TRANSITION_REJECTED;
+
   m_presentevent.notifyAll();
   if (m_playerPort)
   {
@@ -3480,6 +3487,9 @@ void CRenderManager::LogFrameTransition(const char* from,
 
 std::optional<int> CRenderManager::FindFreeSlotIndex() const
 {
+  if (m_ownershipInvariantFailed)
+    return std::nullopt;
+
   for (int index = 1; index < m_QueueSize; ++index)
   {
     if (m_slots[index].state == RenderSlotState::FREE)
@@ -3958,8 +3968,9 @@ bool CRenderManager::RetainSkippedQueuedFrame(const PresentationFrame& previousP
   return true;
 }
 
-void CRenderManager::ValidateSlotRegistry() const
+CRenderManager::OwnershipValidationResult CRenderManager::ValidateSlotRegistry() const
 {
+  OwnershipValidationResult result;
   int currentCount = 0;
   int pastCount = 0;
 
@@ -3973,7 +3984,6 @@ void CRenderManager::ValidateSlotRegistry() const
 
     if (slot.state == RenderSlotState::PRESENT_CURRENT)
       ++currentCount;
-
     if (slot.state == RenderSlotState::PRESENT_PAST)
       ++pastCount;
 
@@ -3981,40 +3991,44 @@ void CRenderManager::ValidateSlotRegistry() const
     {
       CLog::LogF(LOGERROR, "SLOTREGISTRY active slot missing presentation slot={} state={}", index,
                  static_cast<int>(slot.state));
+      result.Record(OwnershipValidationFailure::REGISTRY);
     }
 
     if (!active && slot.presentation.has_value())
     {
       CLog::LogF(LOGERROR, "SLOTREGISTRY inactive slot owns presentation slot={} state={} frame={}",
                  index, static_cast<int>(slot.state), slot.presentation->ToString());
+      result.Record(OwnershipValidationFailure::REGISTRY);
     }
 
     if (index == 0 && slot.state != RenderSlotState::UNAVAILABLE)
     {
       CLog::LogF(LOGERROR, "SLOTREGISTRY reserved slot zero has state={}",
                  static_cast<int>(slot.state));
+      result.Record(OwnershipValidationFailure::REGISTRY);
     }
 
     if (index >= m_QueueSize && slot.state != RenderSlotState::UNAVAILABLE)
     {
       CLog::LogF(LOGERROR, "SLOTREGISTRY out-of-pool slot={} queueSize={} state={}", index,
                  m_QueueSize, static_cast<int>(slot.state));
+      result.Record(OwnershipValidationFailure::REGISTRY);
     }
 
     if (slot.presentation.has_value())
     {
       const PresentationFrame& frame = *slot.presentation;
-
       if (frame.handle.index != index)
       {
         CLog::LogF(LOGERROR, "SLOTREGISTRY handle index mismatch slot={} frame={}", index,
                    frame.ToString());
+        result.Record(OwnershipValidationFailure::REGISTRY);
       }
-
       if (!frame.handle.HasGeneration())
       {
         CLog::LogF(LOGERROR, "SLOTREGISTRY active presentation missing generation slot={} frame={}",
                    index, frame.ToString());
+        result.Record(OwnershipValidationFailure::REGISTRY);
       }
     }
   }
@@ -4022,16 +4036,20 @@ void CRenderManager::ValidateSlotRegistry() const
   if (currentCount > 1)
   {
     CLog::LogF(LOGERROR, "SLOTREGISTRY multiple current presentations count={}", currentCount);
+    result.Record(OwnershipValidationFailure::REGISTRY);
   }
-
   if (pastCount > 1)
   {
     CLog::LogF(LOGERROR, "SLOTREGISTRY multiple past presentations count={}", pastCount);
+    result.Record(OwnershipValidationFailure::REGISTRY);
   }
+
+  return result;
 }
 
-void CRenderManager::ValidateCompatibilityViews() const
+CRenderManager::OwnershipValidationResult CRenderManager::ValidateCompatibilityViews() const
 {
+  OwnershipValidationResult result;
   std::array<int, NUM_BUFFERS> queuedReferences{};
 
   for (const RenderFrameHandle& handle : m_queued)
@@ -4039,36 +4057,35 @@ void CRenderManager::ValidateCompatibilityViews() const
     if (!handle.QueueIndexValid(m_QueueSize) || !handle.HasGeneration())
     {
       CLog::LogF(LOGERROR, "SLOTVIEW invalid QUEUED reference handle={}", handle.ToString());
+      result.Record(OwnershipValidationFailure::COMPATIBILITY_VIEW);
       continue;
     }
 
     ++queuedReferences[handle.index];
-
     const RenderSlotRecord& slot = m_slots[handle.index];
-
     if (slot.state != RenderSlotState::QUEUED || !slot.presentation.has_value() ||
         slot.presentation->handle != handle)
     {
       CLog::LogF(LOGERROR, "SLOTVIEW QUEUED mismatch handle={} registryState={}", handle.ToString(),
                  static_cast<int>(slot.state));
+      result.Record(OwnershipValidationFailure::COMPATIBILITY_VIEW);
     }
   }
 
   const auto validateRole =
-      [this](const PresentationFrame& frame, RenderSlotState expected, const char* role)
+      [this, &result](const PresentationFrame& frame, RenderSlotState expected, const char* role)
   {
     const RenderFrameHandle& handle = frame.handle;
-
     if (!handle.QueueIndexValid(m_QueueSize) || !handle.HasGeneration())
       return;
 
     const RenderSlotRecord& slot = m_slots[handle.index];
-
     if (slot.state != expected || !slot.presentation.has_value() ||
         slot.presentation->handle != handle)
     {
       CLog::LogF(LOGERROR, "SLOTVIEW {} mismatch frame={} registryState={}", role, frame.ToString(),
                  static_cast<int>(slot.state));
+      result.Record(OwnershipValidationFailure::COMPATIBILITY_VIEW);
     }
   };
 
@@ -4078,20 +4095,87 @@ void CRenderManager::ValidateCompatibilityViews() const
   for (int index = 1; index < m_QueueSize; ++index)
   {
     const RenderSlotRecord& slot = m_slots[index];
-
     if (queuedReferences[index] > 1)
     {
       CLog::LogF(LOGERROR, "SLOTVIEW duplicate QUEUED references slot={} count={}", index,
                  queuedReferences[index]);
+      result.Record(OwnershipValidationFailure::COMPATIBILITY_VIEW);
     }
-
     if (slot.state == RenderSlotState::QUEUED && queuedReferences[index] != 1)
     {
       CLog::LogF(LOGERROR,
                  "SLOTVIEW registry QUEUED missing compatibility reference slot={} count={}", index,
                  queuedReferences[index]);
+      result.Record(OwnershipValidationFailure::COMPATIBILITY_VIEW);
     }
   }
+
+  return result;
+}
+
+bool CRenderManager::ValidateOwnershipState(const char* context)
+{
+  const OwnershipValidationResult registry = ValidateSlotRegistry();
+  const OwnershipValidationResult views = ValidateCompatibilityViews();
+
+  if (registry.IsValid() && views.IsValid())
+    return true;
+
+#ifndef NDEBUG
+  assert(registry.IsValid() && views.IsValid());
+#endif
+
+  ContainOwnershipCorruption(context, registry, views);
+  return false;
+}
+
+void CRenderManager::ContainOwnershipCorruption(
+    const char* context,
+    const OwnershipValidationResult& registry,
+    const OwnershipValidationResult& views)
+{
+  if (m_ownershipInvariantFailed)
+    return;
+
+  m_ownershipInvariantFailed = true;
+  m_acceptingPresentations = false;
+  SetSchedulerLifecycleLocked(KODI::VIDEO::PresentationLifecycleState::RECONFIGURING);
+  InvalidateOutputShadowLocked();
+
+  CLog::LogF(LOGFATAL,
+             "OWNERSHIP INVARIANT FAILURE context={} registryMask={} registryViolations={} "
+             "viewMask={} viewViolations={} state={}",
+             context, registry.failures, registry.violationCount, views.failures,
+             views.violationCount, GetRenderBufferState());
+
+  for (int index = 1; index < m_QueueSize; ++index)
+  {
+    RenderSlotRecord& slot = m_slots[index];
+    if (!slot.presentation.has_value())
+      continue;
+
+    const PresentationFrame frame = *slot.presentation;
+    if (frame.handle.index != index || !frame.handle.HasGeneration())
+      continue;
+
+    switch (slot.state)
+    {
+      case RenderSlotState::SUBMITTING:
+      case RenderSlotState::QUEUED:
+      case RenderSlotState::PRESENT_CURRENT:
+      case RenderSlotState::PRESENT_PAST:
+        static_cast<void>(RetirePresentationFrame(frame));
+        break;
+      default:
+        break;
+    }
+  }
+
+  m_queued.clear();
+  m_current = RenderFrameHandle::ReservedPresentation();
+  m_past = {};
+  m_presentstep = PRESENT_IDLE;
+  m_presentevent.notifyAll();
 }
 
 bool CRenderManager::ReleaseRetiringFrame(const PresentationFrame& frame)
@@ -4118,9 +4202,13 @@ bool CRenderManager::ReleaseRetiringFrame(const PresentationFrame& frame)
 
   LogFrameTransition("RETIRING", "FREE", frame);
 
-  ValidateSlotRegistry();
-  ValidateCompatibilityViews();
+
+  if (!ValidateOwnershipState("backend retirement completion"))
+
+    return false;
+
   m_presentevent.notifyAll();
+
 
   return true;
 }
