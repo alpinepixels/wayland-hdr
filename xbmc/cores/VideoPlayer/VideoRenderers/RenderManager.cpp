@@ -38,6 +38,21 @@ using namespace std::chrono_literals;
 
 namespace
 {
+template<typename Action>
+class ScopeExit
+{
+public:
+  explicit ScopeExit(Action action) : m_action(std::move(action)) {}
+
+  ScopeExit(const ScopeExit&) = delete;
+  ScopeExit& operator=(const ScopeExit&) = delete;
+
+  ~ScopeExit() noexcept { m_action(); }
+
+private:
+  Action m_action;
+};
+
 constexpr uint8_t OUTPUT_SHADOW_QUALIFICATION_EXHAUSTED = 1U << 0;
 constexpr uint8_t OUTPUT_SHADOW_MAILBOX_EXHAUSTED = 1U << 1;
 } // namespace
@@ -1800,15 +1815,30 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
 {
   std::unique_lock lock(m_presentlock);
 
+  const auto cancelExactReservation = [this, &reservation] {
+    if (!reservation.IsValid())
+      return false;
+
+    const auto frame =
+        GetSlotPresentation(reservation.handle, RenderSlotState::SUBMITTING);
+    if (!frame.has_value() ||
+        frame->identity.epoch != reservation.identity.epoch ||
+        frame->identity.sequence != reservation.identity.sequence ||
+        frame->identity.timelineGeneration != reservation.identity.timelineGeneration)
+    {
+      return false;
+    }
+
+    return CancelSubmission(*frame);
+  };
+  const ScopeExit reservationLease{[&cancelExactReservation] {
+    cancelExactReservation();
+  }};
+
   if (!m_acceptingPresentations ||
       m_schedulerLifecycle != KODI::VIDEO::PresentationLifecycleState::RUNNING)
   {
-    if (reservation.IsValid())
-    {
-      const auto frame = GetSlotPresentation(reservation.handle, RenderSlotState::SUBMITTING);
-      if (frame.has_value())
-        CancelSubmission(*frame);
-    }
+    cancelExactReservation();
     return {PictureSubmissionResult::ADMISSION_CLOSED, GetResourceSnapshotLocked()};
   }
 
@@ -1819,6 +1849,7 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
                "sequence={} timeline={}",
                picture.identity.epoch, picture.identity.sequence,
                picture.identity.timelineGeneration);
+    cancelExactReservation();
     return {PictureSubmissionResult::INVALID_IDENTITY, GetResourceSnapshotLocked()};
   }
 
@@ -1844,6 +1875,7 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
                "handle={} picture={}:{} timeline={}",
                reservation.handle.ToString(), picture.identity.epoch, picture.identity.sequence,
                picture.identity.timelineGeneration);
+    cancelExactReservation();
     return {PictureSubmissionResult::STALE_RESERVATION, GetResourceSnapshotLocked()};
   }
 

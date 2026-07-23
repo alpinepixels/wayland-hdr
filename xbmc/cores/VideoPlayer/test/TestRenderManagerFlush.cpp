@@ -1266,6 +1266,56 @@ TEST(TestRenderManagerColorState, AlternatingHdr10PlusPayloadsPreserveRendererAn
   CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
 }
 
+TEST(TestRenderManagerReservation, InvalidPictureIdentityCancelsExactReservation)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 3);
+
+  const VideoPictureIdentity reservedIdentity{1, 71, 1};
+  const auto reservation = manager.ReservePresentation(reservedIdentity);
+  ASSERT_TRUE(reservation.has_value());
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::IsSubmitting(manager, *reservation));
+
+  VideoPicture picture;
+  ASSERT_FALSE(picture.identity.IsValid());
+
+  volatile std::atomic_bool stop{false};
+  const auto outcome =
+      manager.AddVideoPicture(picture, stop, EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE,
+                              CRenderManager::PresentationRequestType::NORMAL, *reservation);
+
+  EXPECT_EQ(outcome.result, CRenderManager::PictureSubmissionResult::INVALID_IDENTITY);
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsFree(manager, reservation->handle.index));
+  EXPECT_EQ(CTestRenderManagerFlushAccess::CountTransient(manager), 0);
+  EXPECT_EQ(outcome.resources.logicalFreeSlots, 2U);
+}
+
+TEST(TestRenderManagerReservation, PictureIdentityMismatchCancelsExactReservation)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 3);
+
+  const VideoPictureIdentity reservedIdentity{1, 72, 1};
+  const auto reservation = manager.ReservePresentation(reservedIdentity);
+  ASSERT_TRUE(reservation.has_value());
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::IsSubmitting(manager, *reservation));
+
+  VideoPicture picture;
+  picture.identity = {1, 73, 1};
+
+  volatile std::atomic_bool stop{false};
+  const auto outcome =
+      manager.AddVideoPicture(picture, stop, EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE,
+                              CRenderManager::PresentationRequestType::NORMAL, *reservation);
+
+  EXPECT_EQ(outcome.result, CRenderManager::PictureSubmissionResult::STALE_RESERVATION);
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsFree(manager, reservation->handle.index));
+  EXPECT_EQ(CTestRenderManagerFlushAccess::CountTransient(manager), 0);
+  EXPECT_EQ(outcome.resources.logicalFreeSlots, 2U);
+}
+
 TEST(TestRenderManagerColorState, InvalidSourceStateCancelsExactReservation)
 {
   CDVDClock clock;
