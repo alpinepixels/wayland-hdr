@@ -172,6 +172,11 @@ int CApplicationMessenger::SendMsg(uint32_t messageId, int param1, int param2, v
       true);
 }
 
+void CApplicationMessenger::PostMsg(ThreadMessage&& message)
+{
+  SendMsg(std::move(message), false);
+}
+
 void CApplicationMessenger::PostMsg(uint32_t messageId)
 {
   SendMsg(ThreadMessage{ messageId }, false);

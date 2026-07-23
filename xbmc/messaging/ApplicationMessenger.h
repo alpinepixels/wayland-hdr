@@ -319,6 +319,9 @@ public:
    *
    * \param [in] messageId defined further up in this file
    */
+  //! Post a fully constructed non-blocking message.
+  void PostMsg(ThreadMessage&& message);
+
   void PostMsg(uint32_t messageId);
 
   /*!

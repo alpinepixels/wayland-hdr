@@ -6,6 +6,7 @@
  *  See LICENSES/README.md for more information.
  */
 
+#include "cores/VideoPlayer/VideoRenderers/RenderFlushTransaction.h"
 #include "ApplicationMessageHandling.h"
 
 #include "FileItemList.h"
@@ -130,8 +131,20 @@ void CApplicationMessageHandling::OnApplicationMessage(MESSAGING::ThreadMessage*
       break;
 
     case TMSG_RENDERER_FLUSH:
-      appPlayer->FlushRenderer({static_cast<RenderFlushReason>(pMsg->param1)});
+    {
+      const auto transaction =
+          std::static_pointer_cast<RenderFlushTransaction>(pMsg->sharedPayload);
+
+      if (!transaction)
+      {
+        CLog::Log(LOGERROR, "renderer flush message has no qualified transaction");
+        break;
+      }
+
+      appPlayer->FlushRenderer(transaction->Request());
+      transaction->Complete(true);
       break;
+    }
 
     case TMSG_HIBERNATE:
       CServiceBroker::GetPowerManager().Hibernate();

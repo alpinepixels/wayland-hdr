@@ -8,6 +8,8 @@
 
 #include "RenderManager.h"
 
+#include "RenderFlushTransaction.h"
+
 /* to use the same as player */
 #include "../VideoPlayer/DVDClock.h"
 #include "RenderCapture.h"
@@ -822,7 +824,7 @@ bool CRenderManager::Flush(bool wait, const RenderFlushRequest& request)
   {
     CLog::Log(LOGDEBUG, "{} - flushing renderer", __FUNCTION__);
 
-// fix deadlock on Windows only when is enabled 'Sync playback to display'
+  // fix deadlock on Windows only when is enabled 'Sync playback to display'
 #ifndef TARGET_WINDOWS
     CSingleExit exitlock(CServiceBroker::GetWinSystem()->GetGfxContext());
 #endif
@@ -853,24 +855,37 @@ bool CRenderManager::Flush(bool wait, const RenderFlushRequest& request)
                  request.AllowsBufferReuse());
 
       ApplyRendererFlushResult(request, flushResult);
-
-      m_flushEvent.Set();
     }
   }
   else
   {
-    m_flushEvent.Reset();
-    CServiceBroker::GetAppMessenger()->PostMsg(TMSG_RENDERER_FLUSH,
-                                               static_cast<int>(request.reason));
-    if (wait)
+    uint64_t requestId = m_nextFlushRequestId.fetch_add(1, std::memory_order_relaxed);
+    if (requestId == 0)
+      requestId = m_nextFlushRequestId.fetch_add(1, std::memory_order_relaxed);
+
+    auto transaction = std::make_shared<RenderFlushTransaction>(requestId, request);
+
+    KODI::MESSAGING::ThreadMessage message{
+        TMSG_RENDERER_FLUSH, static_cast<int>(request.reason), -1, nullptr};
+    message.sharedPayload = transaction;
+
+    CServiceBroker::GetAppMessenger()->PostMsg(std::move(message));
+
+    if (wait && !transaction->Wait(1000ms))
     {
-      if (!m_flushEvent.Wait(1000ms))
-      {
-        CLog::Log(LOGERROR, "{} - timed out waiting for renderer to flush", __FUNCTION__);
-        return false;
-      }
+      CLog::LogF(LOGERROR, "timed out waiting for renderer flush request {} reason={}",
+                 transaction->RequestId(), static_cast<int>(request.reason));
+      return false;
+    }
+
+    if (wait && (!transaction->IsComplete() || !transaction->Succeeded()))
+    {
+      CLog::LogF(LOGERROR, "renderer flush request {} completed unsuccessfully",
+                 transaction->RequestId());
+      return false;
     }
   }
+
   DrainOutputShadowMailbox();
   return true;
 }

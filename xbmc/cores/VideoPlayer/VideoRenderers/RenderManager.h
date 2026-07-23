@@ -631,7 +631,7 @@ protected:
                                 const std::function<void()>& beforeDiagnostic = {});
   std::string GetRenderBufferState() const;
   XbmcThreads::ConditionVariable m_presentevent;
-  CEvent m_flushEvent;
+  std::atomic_uint64_t m_nextFlushRequestId{1};
   CEvent m_initEvent;
   CDVDClock& m_dvdClock;
   IRenderMsg* m_playerPort;

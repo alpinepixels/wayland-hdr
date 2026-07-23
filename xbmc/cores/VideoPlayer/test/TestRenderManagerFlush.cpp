@@ -8,6 +8,7 @@
 
 #include "cores/VideoPlayer/VideoRenderers/HwDecRender/DRMPRIMEFlush.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderManager.h"
+#include "cores/VideoPlayer/VideoRenderers/RenderFlushTransaction.h"
 
 #include <future>
 #include <limits>
@@ -769,6 +770,54 @@ public:
     return manager.ReleaseRetiringFrame(frame);
   }
 };
+
+TEST(TestRenderManagerFlushTransaction, ExactRequestsCompleteIndependently)
+{
+  auto requestA = std::make_shared<RenderFlushTransaction>(
+      101, RenderFlushRequest{RenderFlushReason::TIMELINE_INVALIDATION});
+  auto requestB = std::make_shared<RenderFlushTransaction>(
+      102, RenderFlushRequest{RenderFlushReason::RECONFIGURE});
+
+  ASSERT_NE(requestA->RequestId(), requestB->RequestId());
+
+  auto waiterA =
+      std::async(std::launch::async, [requestA]() { return requestA->Wait(2s); });
+  auto waiterB =
+      std::async(std::launch::async, [requestB]() { return requestB->Wait(2s); });
+
+  EXPECT_TRUE(requestB->Complete(true));
+  EXPECT_EQ(waiterB.wait_for(250ms), std::future_status::ready);
+  EXPECT_TRUE(waiterB.get());
+
+  EXPECT_EQ(waiterA.wait_for(0ms), std::future_status::timeout);
+  EXPECT_FALSE(requestA->IsComplete());
+  EXPECT_TRUE(requestB->IsComplete());
+
+  EXPECT_TRUE(requestA->Complete(true));
+  EXPECT_EQ(waiterA.wait_for(250ms), std::future_status::ready);
+  EXPECT_TRUE(waiterA.get());
+}
+
+TEST(TestRenderManagerFlushTransaction, CompletionCannotBeResetOrReused)
+{
+  auto requestA = std::make_shared<RenderFlushTransaction>(
+      201, RenderFlushRequest{RenderFlushReason::RECONFIGURE});
+  auto requestB = std::make_shared<RenderFlushTransaction>(
+      202, RenderFlushRequest{RenderFlushReason::SHUTDOWN});
+
+  EXPECT_TRUE(requestA->Complete(true));
+  EXPECT_TRUE(requestA->Wait(0ms));
+
+  EXPECT_FALSE(requestB->IsComplete());
+  EXPECT_FALSE(requestB->Wait(0ms));
+
+  EXPECT_FALSE(requestA->Complete(false));
+  EXPECT_TRUE(requestA->Succeeded());
+  EXPECT_FALSE(requestB->IsComplete());
+
+  EXPECT_TRUE(requestB->Complete(true));
+  EXPECT_TRUE(requestB->Wait(0ms));
+}
 
 TEST(TestRendererDRMPRIMEFlush, TypedRequestsNeverPreserveGenerationBoundImports)
 {

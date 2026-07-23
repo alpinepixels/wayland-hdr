@@ -77,6 +77,7 @@ public:
       lpVoid(other.lpVoid),
       strParam(std::move(other.strParam)),
       params(std::move(other.params)),
+      sharedPayload(std::move(other.sharedPayload)),
       waitEvent(std::move(other.waitEvent)),
       result(std::move(other.result))
   {
@@ -93,6 +94,7 @@ public:
     lpVoid = other.lpVoid;
     strParam = other.strParam;
     params = other.params;
+    sharedPayload = other.sharedPayload;
     waitEvent = other.waitEvent;
     result = other.result;
     return *this;
@@ -109,6 +111,7 @@ public:
     lpVoid = other.lpVoid;
     strParam = std::move(other.strParam);
     params = std::move(other.params);
+    sharedPayload = std::move(other.sharedPayload);
     waitEvent = std::move(other.waitEvent);
     result = std::move(other.result);
     return *this;
@@ -121,6 +124,10 @@ public:
   void* lpVoid;
   std::string strParam;
   std::vector<std::string> params;
+
+  // Optional ownership-safe payload retained until message processing
+  // or queue disposal is complete.
+  std::shared_ptr<void> sharedPayload;
 
   /*!
    * \brief set the message return value, will only be returned when
