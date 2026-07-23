@@ -18,6 +18,7 @@
 #include <condition_variable>
 #include <mutex>
 
+#include <random>
 using namespace std::chrono_literals;
 
 class CTestRenderMsg final : public IRenderMsg
@@ -164,6 +165,8 @@ private:
 class CTestRenderManagerFlushAccess
 {
 public:
+  using Frame = CRenderManager::PresentationFrame;
+
   static KODI::VIDEO::VideoSourceColorState SourceState(
       KODI::VIDEO::VideoSourceClassification classification =
           KODI::VIDEO::VideoSourceClassification::UNKNOWN,
@@ -921,6 +924,107 @@ public:
     ConfigurePool(manager, size);
   }
 
+  struct OwnershipModelSnapshot
+  {
+    std::vector<int> states;
+    std::vector<RenderFrameHandle> queued;
+    RenderFrameHandle current;
+    RenderFrameHandle past;
+  };
+
+  static OwnershipModelSnapshot OwnershipSnapshot(const CRenderManager& manager)
+  {
+    OwnershipModelSnapshot snapshot;
+    snapshot.states.reserve(manager.m_QueueSize);
+    for (int index = 0; index < manager.m_QueueSize; ++index)
+      snapshot.states.push_back(static_cast<int>(manager.m_slots[index].state));
+    snapshot.queued.assign(manager.m_queued.begin(), manager.m_queued.end());
+    snapshot.current = manager.m_current;
+    snapshot.past = manager.m_past;
+    return snapshot;
+  }
+
+  static int UnavailableState()
+  {
+    return static_cast<int>(CRenderManager::RenderSlotState::UNAVAILABLE);
+  }
+  static int FreeState() { return static_cast<int>(CRenderManager::RenderSlotState::FREE); }
+  static int SubmittingState()
+  {
+    return static_cast<int>(CRenderManager::RenderSlotState::SUBMITTING);
+  }
+  static int QueuedState() { return static_cast<int>(CRenderManager::RenderSlotState::QUEUED); }
+  static int CurrentState()
+  {
+    return static_cast<int>(CRenderManager::RenderSlotState::PRESENT_CURRENT);
+  }
+  static int PastState()
+  {
+    return static_cast<int>(CRenderManager::RenderSlotState::PRESENT_PAST);
+  }
+  static int RetiringState()
+  {
+    return static_cast<int>(CRenderManager::RenderSlotState::RETIRING);
+  }
+
+  static bool ReserveModelFrame(CRenderManager& manager,
+                                const CRenderManager::PresentationFrame& frame)
+  {
+    manager.m_backendHandles[frame.handle.index] = frame.handle;
+    return manager.TransitionSlot(frame, CRenderManager::RenderSlotState::FREE,
+                                  CRenderManager::RenderSlotState::SUBMITTING,
+                                  CRenderManager::RenderSlotTransitionReason::SUBMISSION_RESERVATION) ==
+           CRenderManager::RenderSlotTransitionResult::SUCCESS;
+  }
+
+  static bool QueueModelFrame(CRenderManager& manager,
+                              const CRenderManager::PresentationFrame& frame)
+  {
+    return manager.TransitionSlot(frame, CRenderManager::RenderSlotState::SUBMITTING,
+                                  CRenderManager::RenderSlotState::QUEUED,
+                                  CRenderManager::RenderSlotTransitionReason::SUBMISSION_ACCEPTED) ==
+           CRenderManager::RenderSlotTransitionResult::SUCCESS;
+  }
+
+  static bool RetireModelFrame(CRenderManager& manager,
+                               const CRenderManager::PresentationFrame& frame)
+  {
+    return manager.RetirePresentationFrame(frame);
+  }
+
+  static bool CompleteModelFrame(CRenderManager& manager,
+                                 const CRenderManager::PresentationFrame& frame)
+  {
+    manager.InvalidateBackendHandle(frame.handle);
+    return manager.ReleaseRetiringFrame(frame);
+  }
+
+  static bool ReplaceModelCurrent(CRenderManager& manager,
+                                  const CRenderManager::PresentationFrame& current,
+                                  const CRenderManager::PresentationFrame& queued)
+  {
+    return manager.ReplaceCurrentWithQueued(
+        current, queued, CRenderManager::RenderSlotTransitionReason::SELECT_DUE_FRAME);
+  }
+
+  static bool RetainModelCurrent(CRenderManager& manager,
+                                 const CRenderManager::PresentationFrame& current,
+                                 const CRenderManager::PresentationFrame& queued)
+  {
+    return manager.RetainCurrentAndPresentQueued(
+        current, queued, CRenderManager::RenderSlotTransitionReason::RETAIN_CURRENT_NEAR_DUE);
+  }
+
+  static bool RetainModelSkipped(CRenderManager& manager,
+                                 const CRenderManager::PresentationFrame& previousPast,
+                                 const CRenderManager::PresentationFrame& skipped)
+  {
+    return manager.RetainSkippedQueuedFrame(
+        previousPast, skipped,
+        CRenderManager::RenderSlotTransitionReason::RETAIN_SKIPPED_LATE_FRAME);
+  }
+
+
 };
 
 namespace
@@ -935,6 +1039,181 @@ void ExpectOwnershipContainment(CRenderManager& manager)
   EXPECT_FALSE(manager.ReservePresentation({1, 9000, 1}).has_value());
 }
 } // unnamed namespace
+
+TEST(TestRenderManagerOwnershipTransaction, RandomizedRegistryMatchesReferenceModel)
+{
+  constexpr int POOL_SIZE = 6;
+  constexpr int OPERATIONS = 10000;
+
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, POOL_SIZE);
+
+  struct ReferenceModel
+  {
+    std::vector<int> states;
+    std::deque<RenderFrameHandle> queued;
+    RenderFrameHandle current{RenderFrameHandle::ReservedPresentation()};
+    RenderFrameHandle past;
+  };
+
+  ReferenceModel model;
+  model.states.assign(POOL_SIZE, CTestRenderManagerFlushAccess::FreeState());
+  model.states[0] = CTestRenderManagerFlushAccess::UnavailableState();
+
+  std::array<uint64_t, POOL_SIZE> generations{};
+  std::array<std::optional<CTestRenderManagerFlushAccess::Frame>, POOL_SIZE> frames{};
+
+  const auto eraseQueued = [&model](const RenderFrameHandle& handle)
+  {
+    const auto found = std::find(model.queued.begin(), model.queued.end(), handle);
+    if (found != model.queued.end())
+      model.queued.erase(found);
+  };
+
+  const auto commitModel = [&](int index, int next)
+  {
+    ASSERT_TRUE(frames[index].has_value());
+    const RenderFrameHandle handle = frames[index]->handle;
+    eraseQueued(handle);
+    model.states[index] = next;
+
+    if (next == CTestRenderManagerFlushAccess::QueuedState())
+      model.queued.push_back(handle);
+    else if (next == CTestRenderManagerFlushAccess::CurrentState())
+      model.current = handle;
+    else if (next == CTestRenderManagerFlushAccess::PastState())
+      model.past = handle;
+
+    if (next != CTestRenderManagerFlushAccess::CurrentState() && model.current == handle)
+      model.current = RenderFrameHandle::ReservedPresentation();
+    if (next != CTestRenderManagerFlushAccess::PastState() && model.past == handle)
+      model.past = {};
+
+    if (next == CTestRenderManagerFlushAccess::FreeState())
+      frames[index].reset();
+  };
+
+  const auto compare = [&]()
+  {
+    const auto production = CTestRenderManagerFlushAccess::OwnershipSnapshot(manager);
+    EXPECT_EQ(production.states, model.states);
+    EXPECT_EQ(production.queued,
+              std::vector<RenderFrameHandle>(model.queued.begin(), model.queued.end()));
+    EXPECT_EQ(production.current, model.current);
+    EXPECT_EQ(production.past, model.past);
+    EXPECT_TRUE(CTestRenderManagerFlushAccess::ValidateOwnershipForTest(
+        manager, "randomized ownership transaction"));
+  };
+
+  std::mt19937_64 random(0xA02A02A02ULL);
+
+  for (int operation = 0; operation < OPERATIONS; ++operation)
+  {
+    std::vector<int> freeSlots;
+    std::vector<int> submittingSlots;
+    std::vector<int> retiringSlots;
+    std::vector<int> logicalOwners;
+
+    for (int index = 1; index < POOL_SIZE; ++index)
+    {
+      const int state = model.states[index];
+      if (state == CTestRenderManagerFlushAccess::FreeState())
+        freeSlots.push_back(index);
+      else if (state == CTestRenderManagerFlushAccess::SubmittingState())
+        submittingSlots.push_back(index);
+      else if (state == CTestRenderManagerFlushAccess::RetiringState())
+        retiringSlots.push_back(index);
+
+      if (state == CTestRenderManagerFlushAccess::QueuedState() ||
+          state == CTestRenderManagerFlushAccess::CurrentState() ||
+          state == CTestRenderManagerFlushAccess::PastState())
+        logicalOwners.push_back(index);
+    }
+
+    std::vector<int> actions;
+    if (!freeSlots.empty())
+      actions.push_back(0);
+    if (!submittingSlots.empty())
+      actions.push_back(1);
+    if (!model.queued.empty())
+      actions.push_back(2);
+    if (!retiringSlots.empty())
+      actions.push_back(3);
+    if (!logicalOwners.empty())
+      actions.push_back(4);
+
+    ASSERT_FALSE(actions.empty());
+    const int action = actions[random() % actions.size()];
+
+    if (action == 0)
+    {
+      const int index = freeSlots[random() % freeSlots.size()];
+      frames[index] = CTestRenderManagerFlushAccess::MakeFrame(
+          index, ++generations[index], static_cast<double>(operation));
+      ASSERT_TRUE(CTestRenderManagerFlushAccess::ReserveModelFrame(manager, *frames[index]));
+      commitModel(index, CTestRenderManagerFlushAccess::SubmittingState());
+    }
+    else if (action == 1)
+    {
+      const int index = submittingSlots[random() % submittingSlots.size()];
+      ASSERT_TRUE(CTestRenderManagerFlushAccess::QueueModelFrame(manager, *frames[index]));
+      commitModel(index, CTestRenderManagerFlushAccess::QueuedState());
+    }
+    else if (action == 2)
+    {
+      const int selectedIndex = model.queued.front().index;
+
+      if (model.current.HasGeneration() && !model.past.HasGeneration() && (random() & 1U))
+      {
+        const int currentIndex = model.current.index;
+        ASSERT_TRUE(CTestRenderManagerFlushAccess::RetainModelCurrent(
+            manager, *frames[currentIndex], *frames[selectedIndex]));
+        commitModel(currentIndex, CTestRenderManagerFlushAccess::PastState());
+        commitModel(selectedIndex, CTestRenderManagerFlushAccess::CurrentState());
+      }
+      else if ((random() % 3U) == 0U)
+      {
+        const int previousPastIndex = model.past.HasGeneration() ? model.past.index : -1;
+        const auto previousPast =
+            previousPastIndex >= 0 ? *frames[previousPastIndex]
+                                   : CTestRenderManagerFlushAccess::Frame::ReservedPresentation();
+        ASSERT_TRUE(CTestRenderManagerFlushAccess::RetainModelSkipped(
+            manager, previousPast, *frames[selectedIndex]));
+        if (previousPastIndex >= 0)
+          commitModel(previousPastIndex, CTestRenderManagerFlushAccess::RetiringState());
+        commitModel(selectedIndex, CTestRenderManagerFlushAccess::PastState());
+      }
+      else
+      {
+        const int currentIndex = model.current.HasGeneration() ? model.current.index : -1;
+        const auto current =
+            currentIndex >= 0 ? *frames[currentIndex]
+                              : CTestRenderManagerFlushAccess::Frame::ReservedPresentation();
+        ASSERT_TRUE(CTestRenderManagerFlushAccess::ReplaceModelCurrent(
+            manager, current, *frames[selectedIndex]));
+        if (currentIndex >= 0)
+          commitModel(currentIndex, CTestRenderManagerFlushAccess::RetiringState());
+        commitModel(selectedIndex, CTestRenderManagerFlushAccess::CurrentState());
+      }
+    }
+    else if (action == 3)
+    {
+      const int index = retiringSlots[random() % retiringSlots.size()];
+      ASSERT_TRUE(CTestRenderManagerFlushAccess::CompleteModelFrame(manager, *frames[index]));
+      commitModel(index, CTestRenderManagerFlushAccess::FreeState());
+    }
+    else
+    {
+      const int index = logicalOwners[random() % logicalOwners.size()];
+      ASSERT_TRUE(CTestRenderManagerFlushAccess::RetireModelFrame(manager, *frames[index]));
+      commitModel(index, CTestRenderManagerFlushAccess::RetiringState());
+    }
+
+    compare();
+  }
+}
+
 
 TEST(TestRenderManagerOwnershipValidation, ActiveSlotWithoutPresentationClosesContainment)
 {

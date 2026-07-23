@@ -553,8 +553,6 @@ void CRenderManager::FrameMove()
       const PresentationFrame past = GetPastPresentation();
       if (past.handle.HasGeneration())
         RetirePresentationFrame(past);
-
-      m_past = {};
     }
 
     // Snapshot exact backend-retained generations while ownership is stable.
@@ -1594,8 +1592,6 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
             const PresentationFrame past = GetPastPresentation();
             if (past.handle.HasGeneration())
               RetirePresentationFrame(past);
-
-            m_past = {};
           }
         }
       }
@@ -2276,8 +2272,6 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
     m_presentevent.notifyAll();
     return {PictureSubmissionResult::OWNERSHIP_TRANSITION_REJECTED, GetResourceSnapshotLocked()};
   }
-
-  m_queued.push_back(queuedFrame.handle);
 
   m_playerPort->UpdateRenderBuffers(m_queued.size(), CountSlots(RenderSlotState::RETIRING),
                                     CountSlots(RenderSlotState::FREE));
@@ -3020,7 +3014,6 @@ CRenderManager::SchedulerApplicationResult CRenderManager::ApplySchedulerDecisio
         if (!RetirePresentationFrame(*stale))
           return SchedulerApplicationResult::TRANSITION_REJECTED;
 
-        m_queued.erase(queued);
         break;
       }
 
@@ -3038,8 +3031,6 @@ CRenderManager::SchedulerApplicationResult CRenderManager::ApplySchedulerDecisio
 
         if (!RetirePresentationFrame(*stale))
           return SchedulerApplicationResult::TRANSITION_REJECTED;
-
-        m_current = RenderFrameHandle::ReservedPresentation();
         m_presentstep = PRESENT_IDLE;
         InvalidateOutputShadowLocked();
         break;
@@ -3082,7 +3073,6 @@ CRenderManager::SchedulerApplicationResult CRenderManager::ApplySchedulerDecisio
     const PresentationFrame past = GetPastPresentation();
     if (!past.handle.HasGeneration() || !RetirePresentationFrame(past))
       return SchedulerApplicationResult::TRANSITION_REJECTED;
-    m_past = {};
     hadPast = true;
   }
 
@@ -3115,8 +3105,6 @@ CRenderManager::SchedulerApplicationResult CRenderManager::ApplySchedulerDecisio
 
     if (previousPast.handle.HasGeneration())
       ++m_QueueSkip;
-    m_past = skipped->handle;
-    m_queued.pop_front();
   }
 
   if (m_queued.empty() || m_queued.front() != decision.selected->handle)
@@ -3149,7 +3137,6 @@ CRenderManager::SchedulerApplicationResult CRenderManager::ApplySchedulerDecisio
   if (decision.reason == PresentationDecisionReason::NEAR_DUE)
   {
     m_lateframes = 0;
-    m_past = hasCurrent ? previous.handle : RenderFrameHandle{};
     m_presentpts = selected->pts - m_displayLatency - snapshot.timing.FrameDuration() / 2.0;
   }
   else
@@ -3161,14 +3148,12 @@ CRenderManager::SchedulerApplicationResult CRenderManager::ApplySchedulerDecisio
     m_presentpts = selected->pts - m_displayLatency;
   }
 
-  m_current = selected->handle;
   m_presentstep = PRESENT_FLIP;
   ++m_presentFlipCount;
   // Clock correction is an owner action and currently has no failure result.
   // Keep the selected frame's one-shot request queued until that action has
   // completed, then consume it by removing exactly this generation.
   applyClockCorrection();
-  m_queued.pop_front();
   if (const auto command =
           BuildCurrentOutputAuthorizationCommandLocked(*selected, currentTiming.timelineGeneration))
   {
@@ -3378,11 +3363,10 @@ void CRenderManager::DiscardBuffer(RenderDiscardReason reason)
 
   while (!m_queued.empty())
   {
-    const auto frame = GetSlotPresentation(m_queued.front(), RenderSlotState::QUEUED);
-    if (frame.has_value())
-      RetirePresentationFrame(*frame);
-
-    m_queued.pop_front();
+    const auto frame =
+        GetSlotPresentation(m_queued.front(), RenderSlotState::QUEUED);
+    if (!frame.has_value() || !RetirePresentationFrame(*frame))
+      break;
   }
 
   if (reason == RenderDiscardReason::TIMELINE_INVALIDATION)
@@ -3396,7 +3380,6 @@ void CRenderManager::DiscardBuffer(RenderDiscardReason reason)
         LogFrameTransition("CURRENT", "RETIRING", *current);
       }
 
-      m_current = RenderFrameHandle::ReservedPresentation();
     }
 
     if (m_past.QueueIndexValid(m_QueueSize) && m_past.HasGeneration())
@@ -3408,7 +3391,6 @@ void CRenderManager::DiscardBuffer(RenderDiscardReason reason)
         LogFrameTransition("PAST", "RETIRING", past);
       }
 
-      m_past = {};
     }
   }
 
@@ -3429,11 +3411,10 @@ void CRenderManager::ResetPresentation()
 
   while (!m_queued.empty())
   {
-    const auto frame = GetSlotPresentation(m_queued.front(), RenderSlotState::QUEUED);
-    if (frame.has_value())
-      RetirePresentationFrame(*frame);
-
-    m_queued.pop_front();
+    const auto frame =
+        GetSlotPresentation(m_queued.front(), RenderSlotState::QUEUED);
+    if (!frame.has_value() || !RetirePresentationFrame(*frame))
+      break;
   }
 
   // Preserve retiring ownership across reset. Renderer-owned frames must complete release.
@@ -3451,9 +3432,6 @@ void CRenderManager::ResetPresentation()
     if (past.handle.HasGeneration())
       RetirePresentationFrame(past);
   }
-
-  m_current = RenderFrameHandle::ReservedPresentation();
-  m_past = {};
 
   m_presentstep = PRESENT_IDLE;
 
@@ -3632,9 +3610,20 @@ bool CRenderManager::IsSlotTransitionAllowed(RenderSlotState from, RenderSlotSta
   return false;
 }
 
-void CRenderManager::CommitSlotTransition(const PresentationFrame& frame, RenderSlotState next)
+void CRenderManager::CommitSlotTransition(const PresentationFrame& frame,
+                                                RenderSlotState next)
 {
   RenderSlotRecord& slot = m_slots[frame.handle.index];
+  const RenderSlotState previous = slot.state;
+  const RenderFrameHandle handle = frame.handle;
+
+  const auto eraseQueued = [this, &handle]()
+  {
+    const auto queued = std::find(m_queued.begin(), m_queued.end(), handle);
+    if (queued != m_queued.end())
+      m_queued.erase(queued);
+  };
+
   slot.state = next;
 
   if (next == RenderSlotState::RETIRING && !slot.retireRequestedLogged)
@@ -3658,6 +3647,49 @@ void CRenderManager::CommitSlotTransition(const PresentationFrame& frame, Render
   {
     slot.presentation = frame;
   }
+
+  switch (next)
+  {
+    case RenderSlotState::QUEUED:
+      eraseQueued();
+      m_queued.push_back(handle);
+      if (m_current == handle)
+        m_current = RenderFrameHandle::ReservedPresentation();
+      if (m_past == handle)
+        m_past = {};
+      break;
+
+    case RenderSlotState::PRESENT_CURRENT:
+      eraseQueued();
+      m_current = handle;
+      if (m_past == handle)
+        m_past = {};
+      break;
+
+    case RenderSlotState::PRESENT_PAST:
+      eraseQueued();
+      if (m_current == handle)
+        m_current = RenderFrameHandle::ReservedPresentation();
+      m_past = handle;
+      break;
+
+    case RenderSlotState::SUBMITTING:
+    case RenderSlotState::RETIRING:
+    case RenderSlotState::FREE:
+    case RenderSlotState::UNAVAILABLE:
+      eraseQueued();
+      if (m_current == handle)
+        m_current = RenderFrameHandle::ReservedPresentation();
+      if (m_past == handle)
+        m_past = {};
+      break;
+  }
+
+  CLog::LogF(LOGDEBUG,
+             "SLOTTRANSACTION commit slot={} generation={} registry={}->{} queued={} current={} "
+             "past={}",
+             handle.index, handle.generation, static_cast<int>(previous), static_cast<int>(next),
+             m_queued.size(), m_current.ToString(), m_past.ToString());
 }
 
 CRenderManager::RenderSlotTransitionResult CRenderManager::ValidateSlotTransition(
@@ -4367,11 +4399,10 @@ void CRenderManager::ApplyRendererFlushResult(const RenderFlushRequest& request,
 
   while (!m_queued.empty())
   {
-    const auto frame = GetSlotPresentation(m_queued.front(), RenderSlotState::QUEUED);
-    if (frame.has_value())
-      RetirePresentationFrame(*frame);
-
-    m_queued.pop_front();
+    const auto frame =
+        GetSlotPresentation(m_queued.front(), RenderSlotState::QUEUED);
+    if (!frame.has_value() || !RetirePresentationFrame(*frame))
+      break;
   }
   m_presentstep = PRESENT_IDLE;
 
@@ -4400,12 +4431,8 @@ void CRenderManager::ApplyRendererFlushResult(const RenderFlushRequest& request,
 
   PresentationFrame current = GetCurrentPresentation();
   apply(current, "CURRENT", true);
-  m_current = current.handle;
-
   PresentationFrame past = GetPastPresentation();
   apply(past, "PAST", false);
-  m_past = past.handle;
-
   for (int index = 1; index < m_QueueSize; ++index)
   {
     const RenderSlotRecord& slot = m_slots[index];
