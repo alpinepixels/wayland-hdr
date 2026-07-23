@@ -2679,7 +2679,7 @@ std::optional<KODI::VIDEO::PresentationSchedulerSnapshot> CRenderManager::
   return snapshot;
 }
 
-CRenderManager::SchedulerApplicationResult CRenderManager::ApplySchedulerDecision(
+CRenderManager::SchedulerApplicationResult CRenderManager::ApplyValidatedSchedulerDecision(
     const KODI::VIDEO::PresentationSchedulerSnapshot& snapshot,
     const KODI::VIDEO::PresentationDecision& decision)
 {
@@ -3177,12 +3177,41 @@ CRenderManager::SchedulerApplicationResult CRenderManager::ApplySchedulerDecisio
   return SchedulerApplicationResult::APPLIED;
 }
 
+CRenderManager::SchedulerApplicationResult CRenderManager::ApplySchedulerDecision(
+    const KODI::VIDEO::PresentationSchedulerSnapshot& snapshot,
+    const KODI::VIDEO::PresentationDecision& decision,
+    const CClockSync* proposedClockSync)
+{
+  using namespace KODI::VIDEO;
+
+  // Keep accepted timing-state publication in the same serialized transaction
+  // as scheduler revalidation and authoritative presentation application.
+  std::unique_lock presentationLock(m_presentlock);
+
+  const SchedulerApplicationResult result = ApplyValidatedSchedulerDecision(snapshot, decision);
+  const bool acceptedNoAction =
+      result == SchedulerApplicationResult::NO_ACTION &&
+      (decision.type == PresentationDecisionType::WAIT ||
+       decision.type == PresentationDecisionType::REQUEST_BUFFER ||
+       decision.type == PresentationDecisionType::HOLD_CURRENT);
+
+  if (proposedClockSync &&
+      (result == SchedulerApplicationResult::APPLIED || acceptedNoAction))
+  {
+    m_clockSync = *proposedClockSync;
+  }
+
+  return result;
+}
+
 CRenderManager::SchedulerApplicationResult CRenderManager::EvaluateAndApplySchedulerSnapshot(
-    const KODI::VIDEO::PresentationSchedulerSnapshot& snapshot)
+    const KODI::VIDEO::PresentationSchedulerSnapshot& snapshot,
+    const CClockSync* proposedClockSync)
 {
   const KODI::VIDEO::PresentationDecision decision = KODI::VIDEO::EvaluatePresentation(snapshot);
   ++m_schedulerEvaluationCount;
-  const SchedulerApplicationResult result = ApplySchedulerDecision(snapshot, decision);
+  const SchedulerApplicationResult result =
+      ApplySchedulerDecision(snapshot, decision, proposedClockSync);
   // Keep the normal frame path free of diagnostic formatting. Failures retain
   // a complete, read-only snapshot without becoming timing input.
   if (result != SchedulerApplicationResult::APPLIED &&
@@ -3311,8 +3340,9 @@ void CRenderManager::PrepareNextRender()
       static_cast<double>(CServiceBroker::GetWinSystem()->GetFrameLatencyAdjustment()));
 
   double renderPts = clock.mediaTime + m_displayLatency;
+  CClockSync proposedClockSync = m_clockSync;
   KODI::VIDEO::ClockCorrectionRequest correction;
-  if (m_clockSync.m_enabled)
+  if (proposedClockSync.m_enabled)
   {
     const auto first = GetSlotPresentation(m_queued.front(), RenderSlotState::QUEUED);
     if (!first.has_value())
@@ -3320,17 +3350,17 @@ void CRenderManager::PrepareNextRender()
 
     const double nextPts = clock.playbackSpeed < 0.0 ? renderPts : first->pts;
     const double error = fmod(renderPts - nextPts, frameDuration);
-    m_clockSync.m_error += error;
-    ++m_clockSync.m_errCount;
-    if (m_clockSync.m_errCount > 30)
+    proposedClockSync.m_error += error;
+    ++proposedClockSync.m_errCount;
+    if (proposedClockSync.m_errCount > 30)
     {
-      const double average = m_clockSync.m_error / m_clockSync.m_errCount;
-      m_clockSync.m_syncOffset = average;
-      m_clockSync.m_error = 0.0;
-      m_clockSync.m_errCount = 0;
+      const double average = proposedClockSync.m_error / proposedClockSync.m_errCount;
+      proposedClockSync.m_syncOffset = average;
+      proposedClockSync.m_error = 0.0;
+      proposedClockSync.m_errCount = 0;
       correction = {KODI::VIDEO::ClockCorrectionType::ADJUST, -average};
     }
-    renderPts += frameDuration / 2.0 - m_clockSync.m_syncOffset;
+    renderPts += frameDuration / 2.0 - proposedClockSync.m_syncOffset;
   }
   else
   {
@@ -3355,7 +3385,7 @@ void CRenderManager::PrepareNextRender()
     return;
   }
 
-  EvaluateAndApplySchedulerSnapshot(*snapshot);
+  EvaluateAndApplySchedulerSnapshot(*snapshot, &proposedClockSync);
 }
 void CRenderManager::DiscardBuffer(RenderDiscardReason reason)
 {

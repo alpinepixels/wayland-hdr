@@ -742,6 +742,40 @@ public:
     SetQueued(manager, frame);
   }
 
+  struct ClockSyncState
+  {
+    double error;
+    int errorCount;
+    double syncOffset;
+    bool enabled;
+  };
+
+  static ClockSyncState GetClockSyncState(const CRenderManager& manager)
+  {
+    return {manager.m_clockSync.m_error, manager.m_clockSync.m_errCount,
+            manager.m_clockSync.m_syncOffset, manager.m_clockSync.m_enabled};
+  }
+
+  static void SetClockSyncState(CRenderManager& manager, const ClockSyncState& state)
+  {
+    manager.m_clockSync.m_error = state.error;
+    manager.m_clockSync.m_errCount = state.errorCount;
+    manager.m_clockSync.m_syncOffset = state.syncOffset;
+    manager.m_clockSync.m_enabled = state.enabled;
+  }
+
+  static int ApplySchedulerDecisionWithClockSyncProposal(
+      CRenderManager& manager,
+      const KODI::VIDEO::PresentationSchedulerSnapshot& snapshot,
+      const KODI::VIDEO::PresentationDecision& decision,
+      const ClockSyncState& proposal)
+  {
+    CRenderManager::CClockSync proposedClockSync{
+        proposal.error, proposal.errorCount, proposal.syncOffset, proposal.enabled};
+    return static_cast<int>(
+        manager.ApplySchedulerDecision(snapshot, decision, &proposedClockSync));
+  }
+
   static int EvaluateAndApplySchedulerSnapshot(
       CRenderManager& manager, const KODI::VIDEO::PresentationSchedulerSnapshot& snapshot)
   {
@@ -4020,6 +4054,72 @@ TEST(TestRenderManagerSchedulerBoundary, FailedApplicationSuppressesClockCorrect
   EXPECT_EQ(CTestRenderManagerFlushAccess::ApplySchedulerDecision(manager, *snapshot, decision),
             CTestRenderManagerFlushAccess::StaleHandle());
   EXPECT_DOUBLE_EQ(clock.GetVsyncAdjust(), 17.0);
+}
+
+TEST(TestRenderManagerSchedulerBoundary,
+     TimingGenerationInvalidationPreservesClockSyncAccumulatorState)
+{
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+  CTestRenderManagerFlushAccess::SetQueued(
+      manager, CTestRenderManagerFlushAccess::MakeFrame(1, 183));
+
+  const CTestRenderManagerFlushAccess::ClockSyncState initial{
+      125.5, 17, -8.25, true};
+  const CTestRenderManagerFlushAccess::ClockSyncState proposal{
+      900.0, 31, 45.0, true};
+  CTestRenderManagerFlushAccess::SetClockSyncState(manager, initial);
+
+  auto snapshot = CTestRenderManagerFlushAccess::SchedulerSnapshot(manager);
+  ASSERT_TRUE(snapshot.has_value());
+  const auto decision = KODI::VIDEO::EvaluatePresentation(*snapshot);
+
+  clock.SetTimelineGeneration(2);
+
+  EXPECT_EQ(
+      CTestRenderManagerFlushAccess::ApplySchedulerDecisionWithClockSyncProposal(
+          manager, *snapshot, decision, proposal),
+      CTestRenderManagerFlushAccess::StaleTiming());
+
+  const auto actual = CTestRenderManagerFlushAccess::GetClockSyncState(manager);
+  EXPECT_DOUBLE_EQ(actual.error, initial.error);
+  EXPECT_EQ(actual.errorCount, initial.errorCount);
+  EXPECT_DOUBLE_EQ(actual.syncOffset, initial.syncOffset);
+  EXPECT_EQ(actual.enabled, initial.enabled);
+}
+
+TEST(TestRenderManagerSchedulerBoundary,
+     SuccessfulApplicationCommitsClockSyncAccumulatorState)
+{
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+  CTestRenderManagerFlushAccess::SetQueued(
+      manager, CTestRenderManagerFlushAccess::MakeFrame(1, 184));
+
+  const CTestRenderManagerFlushAccess::ClockSyncState initial{
+      10.0, 2, -1.0, true};
+  const CTestRenderManagerFlushAccess::ClockSyncState proposal{
+      33.5, 3, 4.25, true};
+  CTestRenderManagerFlushAccess::SetClockSyncState(manager, initial);
+
+  auto snapshot = CTestRenderManagerFlushAccess::SchedulerSnapshot(manager);
+  ASSERT_TRUE(snapshot.has_value());
+  const auto decision = KODI::VIDEO::EvaluatePresentation(*snapshot);
+
+  EXPECT_EQ(
+      CTestRenderManagerFlushAccess::ApplySchedulerDecisionWithClockSyncProposal(
+          manager, *snapshot, decision, proposal),
+      CTestRenderManagerFlushAccess::Applied());
+
+  const auto actual = CTestRenderManagerFlushAccess::GetClockSyncState(manager);
+  EXPECT_DOUBLE_EQ(actual.error, proposal.error);
+  EXPECT_EQ(actual.errorCount, proposal.errorCount);
+  EXPECT_DOUBLE_EQ(actual.syncOffset, proposal.syncOffset);
+  EXPECT_EQ(actual.enabled, proposal.enabled);
 }
 
 TEST(TestRenderManagerSchedulerBoundary, ApplicationLockSerializesQueueMutation)

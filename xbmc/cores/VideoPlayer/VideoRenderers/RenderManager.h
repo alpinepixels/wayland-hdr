@@ -327,6 +327,15 @@ protected:
 
   struct PresentationSnapshot;
 
+  struct CClockSync
+  {
+    void Reset();
+    double m_error;
+    int m_errCount;
+    double m_syncOffset;
+    bool m_enabled;
+  };
+
   void PresentSingle(const PresentationSnapshot& snapshot, bool clear, DWORD flags, DWORD alpha);
   void PresentFields(const PresentationSnapshot& snapshot, bool clear, DWORD flags, DWORD alpha);
   void PresentBlend(const PresentationSnapshot& snapshot, bool clear, DWORD flags, DWORD alpha);
@@ -339,9 +348,14 @@ protected:
       const KODI::VIDEO::ClockCorrectionRequest& correction) const;
   SchedulerApplicationResult ApplySchedulerDecision(
       const KODI::VIDEO::PresentationSchedulerSnapshot& snapshot,
+      const KODI::VIDEO::PresentationDecision& decision,
+      const CClockSync* proposedClockSync = nullptr);
+  SchedulerApplicationResult ApplyValidatedSchedulerDecision(
+      const KODI::VIDEO::PresentationSchedulerSnapshot& snapshot,
       const KODI::VIDEO::PresentationDecision& decision);
   SchedulerApplicationResult EvaluateAndApplySchedulerSnapshot(
-      const KODI::VIDEO::PresentationSchedulerSnapshot& snapshot);
+      const KODI::VIDEO::PresentationSchedulerSnapshot& snapshot,
+      const CClockSync* proposedClockSync = nullptr);
   SchedulerCycleDiagnostic BuildSchedulerCycleDiagnostic(
       const KODI::VIDEO::PresentationSchedulerSnapshot& snapshot,
       const KODI::VIDEO::PresentationDecision& decision,
@@ -680,14 +694,6 @@ protected:
   CDVDClock& m_dvdClock;
   IRenderMsg* m_playerPort;
 
-  struct CClockSync
-  {
-    void Reset();
-    double m_error;
-    int m_errCount;
-    double m_syncOffset;
-    bool m_enabled;
-  };
   CClockSync m_clockSync;
 
   void RenderCapture(CRenderCapture* capture);
