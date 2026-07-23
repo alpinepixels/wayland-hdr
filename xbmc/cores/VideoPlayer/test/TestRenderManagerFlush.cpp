@@ -2093,6 +2093,162 @@ TEST(TestRenderManagerLifecycle, ClosedLifecycleStaleReservationCannotCancelNewL
   EXPECT_TRUE(CTestRenderManagerFlushAccess::IsSubmitting(manager, *newReservation));
 }
 
+TEST(TestRenderManagerSchedulerBoundary,
+     SchedulerIdentifiedStaleQueueFrontRetiresAndUnblocksNextFrame)
+{
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+
+  const auto stale = CTestRenderManagerFlushAccess::MakeFrame(1, 201, 0.0);
+  const auto valid = CTestRenderManagerFlushAccess::MakeFrame(2, 202, 40.0);
+  CTestRenderManagerFlushAccess::SetQueued(manager, stale);
+  CTestRenderManagerFlushAccess::SetQueued(manager, valid);
+
+  auto snapshot = CTestRenderManagerFlushAccess::SchedulerSnapshot(manager);
+  ASSERT_TRUE(snapshot.has_value());
+  ASSERT_EQ(snapshot->queue.size(), 2U);
+  snapshot->queue.front().observedGenerationCurrent = false;
+
+  const auto staleDecision = KODI::VIDEO::EvaluatePresentation(*snapshot);
+  ASSERT_EQ(staleDecision.type, KODI::VIDEO::PresentationDecisionType::REJECT_STALE);
+  ASSERT_TRUE(staleDecision.stale.has_value());
+  EXPECT_EQ(staleDecision.stale->role, KODI::VIDEO::PresentationOwnershipRole::QUEUED);
+  EXPECT_EQ(staleDecision.stale->unit.handle, stale.handle);
+  EXPECT_EQ(staleDecision.stale->unit.identity.sequence, stale.identity.sequence);
+
+  EXPECT_EQ(
+      CTestRenderManagerFlushAccess::ApplySchedulerDecision(manager, *snapshot, staleDecision),
+      CTestRenderManagerFlushAccess::Applied());
+
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsRetiring(manager, stale.handle));
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::IsQueued(manager, stale.handle));
+  EXPECT_EQ(CTestRenderManagerFlushAccess::QueuedCount(manager), 1U);
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsQueued(manager, valid.handle));
+
+  const auto validSnapshot = CTestRenderManagerFlushAccess::SchedulerSnapshot(manager);
+  ASSERT_TRUE(validSnapshot.has_value());
+  ASSERT_EQ(validSnapshot->queue.size(), 1U);
+  EXPECT_EQ(validSnapshot->queue.front().handle, valid.handle);
+
+  const auto validDecision = KODI::VIDEO::EvaluatePresentation(*validSnapshot);
+  EXPECT_EQ(validDecision.type, KODI::VIDEO::PresentationDecisionType::PRESENT);
+  EXPECT_EQ(
+      CTestRenderManagerFlushAccess::ApplySchedulerDecision(manager, *validSnapshot, validDecision),
+      CTestRenderManagerFlushAccess::Applied());
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsCurrent(manager, valid.handle));
+
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::CompleteRetirement(manager, stale));
+
+  const auto reused = CTestRenderManagerFlushAccess::MakeFrame(1, 203, 80.0);
+  CTestRenderManagerFlushAccess::SetQueued(manager, reused);
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsQueued(manager, reused.handle));
+
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::CompleteRetirement(manager, stale));
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsQueued(manager, reused.handle));
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsCurrent(manager, valid.handle));
+}
+
+TEST(TestRenderManagerSchedulerBoundary,
+     SchedulerIdentifiedStaleCurrentRetiresExactCurrentOwnership)
+{
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  clock.Pause(true);
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 5);
+
+  const auto current = CTestRenderManagerFlushAccess::MakeFrame(1, 211, 0.0);
+  const auto queued = CTestRenderManagerFlushAccess::MakeFrame(2, 212, 40.0);
+  CTestRenderManagerFlushAccess::SetCurrent(manager, current);
+  CTestRenderManagerFlushAccess::SetQueued(manager, queued);
+
+  auto snapshot = CTestRenderManagerFlushAccess::SchedulerSnapshot(manager);
+  ASSERT_TRUE(snapshot.has_value());
+  ASSERT_TRUE(snapshot->current.has_value());
+  snapshot->current->observedGenerationCurrent = false;
+
+  const auto decision = KODI::VIDEO::EvaluatePresentation(*snapshot);
+  ASSERT_EQ(decision.type, KODI::VIDEO::PresentationDecisionType::REJECT_STALE);
+  ASSERT_TRUE(decision.stale.has_value());
+  EXPECT_EQ(decision.stale->role, KODI::VIDEO::PresentationOwnershipRole::CURRENT);
+  EXPECT_EQ(decision.stale->unit.handle, current.handle);
+  EXPECT_EQ(decision.stale->unit.identity.sequence, current.identity.sequence);
+
+  EXPECT_EQ(CTestRenderManagerFlushAccess::ApplySchedulerDecision(manager, *snapshot, decision),
+            CTestRenderManagerFlushAccess::Applied());
+
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsRetiring(manager, current.handle));
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::IsCurrent(manager, current.handle));
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::Current(manager).handle.HasGeneration());
+  EXPECT_EQ(CTestRenderManagerFlushAccess::QueuedCount(manager), 1U);
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsQueued(manager, queued.handle));
+
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::CompleteRetirement(manager, current));
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsQueued(manager, queued.handle));
+}
+
+TEST(TestRenderManagerSchedulerBoundary,
+     MalformedStaleDecisionClosesAdmissionWithoutMutatingOwnership)
+{
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+
+  const auto queued = CTestRenderManagerFlushAccess::MakeFrame(1, 221);
+  CTestRenderManagerFlushAccess::SetQueued(manager, queued);
+
+  const auto snapshot = CTestRenderManagerFlushAccess::SchedulerSnapshot(manager);
+  ASSERT_TRUE(snapshot.has_value());
+
+  KODI::VIDEO::PresentationDecision malformed;
+  malformed.type = KODI::VIDEO::PresentationDecisionType::REJECT_STALE;
+  malformed.reason = KODI::VIDEO::PresentationDecisionReason::SUPERSEDED;
+
+  EXPECT_EQ(CTestRenderManagerFlushAccess::ApplySchedulerDecision(manager, *snapshot, malformed),
+            CTestRenderManagerFlushAccess::TransitionRejected());
+
+  EXPECT_EQ(CTestRenderManagerFlushAccess::Lifecycle(manager),
+            KODI::VIDEO::PresentationLifecycleState::SHUTDOWN);
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsQueued(manager, queued.handle));
+  EXPECT_EQ(CTestRenderManagerFlushAccess::QueuedCount(manager), 1U);
+  EXPECT_FALSE(manager.ReservePresentation({1, 222, 1}).has_value());
+}
+
+TEST(TestRenderManagerSchedulerBoundary,
+     ObsoleteMalformedStaleDecisionCannotCloseNewLifecycle)
+{
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+
+  const auto oldFrame = CTestRenderManagerFlushAccess::MakeFrame(1, 231);
+  CTestRenderManagerFlushAccess::SetQueued(manager, oldFrame);
+  const auto oldSnapshot = CTestRenderManagerFlushAccess::SchedulerSnapshot(manager);
+  ASSERT_TRUE(oldSnapshot.has_value());
+
+  manager.ClosePresentationAdmission();
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+
+  const auto newFrame = CTestRenderManagerFlushAccess::MakeFrame(1, 232);
+  CTestRenderManagerFlushAccess::SetQueued(manager, newFrame);
+
+  KODI::VIDEO::PresentationDecision malformed;
+  malformed.type = KODI::VIDEO::PresentationDecisionType::REJECT_STALE;
+  malformed.reason = KODI::VIDEO::PresentationDecisionReason::SUPERSEDED;
+
+  EXPECT_EQ(CTestRenderManagerFlushAccess::ApplySchedulerDecision(manager, *oldSnapshot, malformed),
+            CTestRenderManagerFlushAccess::StalePresentationState());
+
+  EXPECT_EQ(CTestRenderManagerFlushAccess::Lifecycle(manager),
+            KODI::VIDEO::PresentationLifecycleState::RUNNING);
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsQueued(manager, newFrame.handle));
+  EXPECT_TRUE(manager.ReservePresentation({1, 233, 1}).has_value());
+}
+
 TEST(TestRenderManagerSchedulerBoundary, StaleSelectedHandleRejectsWithoutMutation)
 {
   CDVDClock clock;

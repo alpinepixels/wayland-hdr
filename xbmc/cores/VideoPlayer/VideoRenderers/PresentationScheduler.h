@@ -209,12 +209,26 @@ struct PresentationSchedulerSnapshot
   std::optional<PresentationUnit> past;
 };
 
+enum class PresentationOwnershipRole
+{
+  NONE,
+  QUEUED,
+  CURRENT,
+};
+
+struct PresentationStaleOwnership
+{
+  PresentationOwnershipRole role{PresentationOwnershipRole::NONE};
+  PresentationUnit unit;
+};
+
 struct PresentationDecision
 {
   PresentationSchedulerState state{PresentationSchedulerState::EMPTY};
   PresentationDecisionType type{PresentationDecisionType::WAIT};
   PresentationDecisionReason reason{PresentationDecisionReason::EARLY};
   std::optional<PresentationUnit> selected;
+  std::optional<PresentationStaleOwnership> stale;
   std::vector<RenderFrameHandle> skipped;
   ClockCorrectionRequest clockCorrection;
 };

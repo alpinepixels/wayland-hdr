@@ -2504,6 +2504,15 @@ CRenderManager::SchedulerApplicationResult CRenderManager::ApplySchedulerDecisio
   if (snapshot.queue.size() != m_queued.size())
     return SchedulerApplicationResult::STALE_PRESENTATION_STATE;
 
+  // An obsolete scheduler decision must never close admission or mutate a newer
+  // lifecycle. Establish lifecycle authority before interpreting fail-closed
+  // decision payloads.
+  if (snapshot.lifecycle != m_schedulerLifecycle ||
+      snapshot.observedLifecycleGeneration != m_schedulerLifecycleGeneration)
+  {
+    return SchedulerApplicationResult::STALE_PRESENTATION_STATE;
+  }
+
   const auto sameIdentity = [](const VideoPictureIdentity& left, const VideoPictureIdentity& right)
   {
     return left.epoch == right.epoch && left.sequence == right.sequence &&
@@ -2525,10 +2534,10 @@ CRenderManager::SchedulerApplicationResult CRenderManager::ApplySchedulerDecisio
     }
     return false;
   };
-  const auto frameIsCurrent = [&](const PresentationUnit& unit, RenderSlotState state)
+  const auto frameMatchesOwnership = [&](const PresentationUnit& unit, RenderSlotState state)
   {
     if (!unit.identity.IsValid() || !unit.handle.QueueIndexValid(m_QueueSize) ||
-        !unit.handle.HasGeneration() || !unit.observedGenerationCurrent)
+        !unit.handle.HasGeneration())
     {
       return false;
     }
@@ -2536,8 +2545,77 @@ CRenderManager::SchedulerApplicationResult CRenderManager::ApplySchedulerDecisio
     const auto frame = GetSlotPresentation(unit.handle, state);
     return frame.has_value() && sameIdentity(frame->identity, unit.identity) &&
            requestMatches(frame->request, unit.oneShotIntent) &&
-           m_backendHandles[unit.handle.index] == unit.handle &&
+           m_backendHandles[unit.handle.index] == unit.handle;
+  };
+  const auto frameObservationIsCurrent = [&](const PresentationUnit& unit)
+  {
+    if (!unit.observedGenerationCurrent)
+      return false;
+
+    const auto frame = GetSlotPresentation(unit.handle, m_slots[unit.handle.index].state);
+    return frame.has_value() &&
            (!m_pRenderer || m_pRenderer->IsPictureIdentityCurrent(frame->handle, frame->identity));
+  };
+  const auto sameUnit = [&](const PresentationUnit& left, const PresentationUnit& right)
+  {
+    return left.handle == right.handle && sameIdentity(left.identity, right.identity);
+  };
+  const auto failMalformedStaleDecision = [&]()
+  {
+    CLog::LogF(LOGERROR,
+               "malformed scheduler stale decision; closing presentation admission decision={} "
+               "reason={}",
+               static_cast<int>(decision.type), static_cast<int>(decision.reason));
+    m_acceptingPresentations = false;
+    SetSchedulerLifecycleLocked(PresentationLifecycleState::SHUTDOWN);
+    m_presentevent.notifyAll();
+    return SchedulerApplicationResult::TRANSITION_REJECTED;
+  };
+
+  const PresentationUnit* declaredStaleUnit = nullptr;
+  if (decision.type == PresentationDecisionType::REJECT_STALE)
+  {
+    if (!decision.stale.has_value() || decision.selected.has_value() || !decision.skipped.empty() ||
+        decision.stale->role == PresentationOwnershipRole::NONE)
+    {
+      return failMalformedStaleDecision();
+    }
+
+    switch (decision.stale->role)
+    {
+      case PresentationOwnershipRole::QUEUED:
+      {
+        const auto stale =
+            std::find_if(snapshot.queue.begin(), snapshot.queue.end(),
+                         [&](const PresentationUnit& unit)
+                         { return sameUnit(unit, decision.stale->unit); });
+        if (stale == snapshot.queue.end())
+          return failMalformedStaleDecision();
+        declaredStaleUnit = &*stale;
+        break;
+      }
+
+      case PresentationOwnershipRole::CURRENT:
+        if (!snapshot.current.has_value() ||
+            !sameUnit(*snapshot.current, decision.stale->unit))
+        {
+          return failMalformedStaleDecision();
+        }
+        declaredStaleUnit = &*snapshot.current;
+        break;
+
+      case PresentationOwnershipRole::NONE:
+        return failMalformedStaleDecision();
+    }
+  }
+  else if (decision.stale.has_value())
+  {
+    return failMalformedStaleDecision();
+  }
+
+  const auto isDeclaredStaleUnit = [&](const PresentationUnit& unit)
+  {
+    return declaredStaleUnit != nullptr && sameUnit(unit, *declaredStaleUnit);
   };
 
   std::vector<RenderFrameHandle> authoritativeHandles;
@@ -2548,7 +2626,9 @@ CRenderManager::SchedulerApplicationResult CRenderManager::ApplySchedulerDecisio
     if (unit.handle != m_queued[index] || containsHandle(authoritativeHandles, unit.handle))
       return SchedulerApplicationResult::STALE_PRESENTATION_STATE;
 
-    if (!frameIsCurrent(unit, RenderSlotState::QUEUED))
+    if (!frameMatchesOwnership(unit, RenderSlotState::QUEUED))
+      return SchedulerApplicationResult::STALE_HANDLE;
+    if (!isDeclaredStaleUnit(unit) && !frameObservationIsCurrent(unit))
       return SchedulerApplicationResult::STALE_HANDLE;
     authoritativeHandles.emplace_back(unit.handle);
   }
@@ -2564,7 +2644,9 @@ CRenderManager::SchedulerApplicationResult CRenderManager::ApplySchedulerDecisio
   if (snapshot.current.has_value())
   {
     if (containsHandle(authoritativeHandles, snapshot.current->handle) ||
-        !frameIsCurrent(*snapshot.current, RenderSlotState::PRESENT_CURRENT))
+        !frameMatchesOwnership(*snapshot.current, RenderSlotState::PRESENT_CURRENT) ||
+        (!isDeclaredStaleUnit(*snapshot.current) &&
+         !frameObservationIsCurrent(*snapshot.current)))
     {
       return SchedulerApplicationResult::STALE_HANDLE;
     }
@@ -2574,7 +2656,8 @@ CRenderManager::SchedulerApplicationResult CRenderManager::ApplySchedulerDecisio
   if (snapshot.past.has_value())
   {
     if (containsHandle(authoritativeHandles, snapshot.past->handle) ||
-        !frameIsCurrent(*snapshot.past, RenderSlotState::PRESENT_PAST))
+        !frameMatchesOwnership(*snapshot.past, RenderSlotState::PRESENT_PAST) ||
+        !frameObservationIsCurrent(*snapshot.past))
     {
       return SchedulerApplicationResult::STALE_HANDLE;
     }
@@ -2597,10 +2680,37 @@ CRenderManager::SchedulerApplicationResult CRenderManager::ApplySchedulerDecisio
     }
   }
 
-  if (snapshot.lifecycle != m_schedulerLifecycle ||
-      snapshot.observedLifecycleGeneration != m_schedulerLifecycleGeneration)
+  if (decision.type == PresentationDecisionType::REJECT_STALE)
   {
-    return SchedulerApplicationResult::STALE_PRESENTATION_STATE;
+    if (declaredStaleUnit == nullptr)
+      return failMalformedStaleDecision();
+
+    bool reasonMatches = false;
+    switch (decision.reason)
+    {
+      case PresentationDecisionReason::SUPERSEDED:
+        reasonMatches = !declaredStaleUnit->observedGenerationCurrent;
+        break;
+
+      case PresentationDecisionReason::STALE_TIMELINE:
+        reasonMatches =
+            declaredStaleUnit->identity.timelineGeneration != snapshot.timing.TimelineGeneration();
+        break;
+
+      case PresentationDecisionReason::RECOVERY_BOUNDARY:
+        reasonMatches =
+            decision.stale->role == PresentationOwnershipRole::QUEUED &&
+            snapshot.playback.mode == PresentationPlaybackMode::RECOVERY &&
+            snapshot.playback.recoveryBoundaryPts.has_value() &&
+            declaredStaleUnit->pts < *snapshot.playback.recoveryBoundaryPts;
+        break;
+
+      default:
+        break;
+    }
+
+    if (!reasonMatches)
+      return failMalformedStaleDecision();
   }
 
   const bool actionableDecision = decision.type == PresentationDecisionType::PRESENT ||
@@ -2665,8 +2775,72 @@ CRenderManager::SchedulerApplicationResult CRenderManager::ApplySchedulerDecisio
     return SchedulerApplicationResult::STALE_PRESENTATION_STATE;
   }
 
-  if (decision.type == PresentationDecisionType::REJECT_STALE ||
-      decision.type == PresentationDecisionType::INVALID_INPUT ||
+  if (decision.type == PresentationDecisionType::REJECT_STALE)
+  {
+    const RenderFrameHandle staleHandle = declaredStaleUnit->handle;
+
+    switch (decision.stale->role)
+    {
+      case PresentationOwnershipRole::QUEUED:
+      {
+        const auto queued =
+            std::find(m_queued.begin(), m_queued.end(), staleHandle);
+        if (queued == m_queued.end())
+          return SchedulerApplicationResult::STALE_PRESENTATION_STATE;
+
+        const auto stale = GetSlotPresentation(staleHandle, RenderSlotState::QUEUED);
+        if (!stale.has_value())
+          return SchedulerApplicationResult::STALE_HANDLE;
+
+        if (!sameIdentity(stale->identity, declaredStaleUnit->identity))
+          return SchedulerApplicationResult::STALE_HANDLE;
+
+        if (!RetirePresentationFrame(*stale))
+          return SchedulerApplicationResult::TRANSITION_REJECTED;
+
+        m_queued.erase(queued);
+        break;
+      }
+
+      case PresentationOwnershipRole::CURRENT:
+      {
+        if (m_current != staleHandle)
+          return SchedulerApplicationResult::STALE_PRESENTATION_STATE;
+
+        const auto stale = GetSlotPresentation(staleHandle, RenderSlotState::PRESENT_CURRENT);
+        if (!stale.has_value())
+          return SchedulerApplicationResult::STALE_HANDLE;
+
+        if (!sameIdentity(stale->identity, declaredStaleUnit->identity))
+          return SchedulerApplicationResult::STALE_HANDLE;
+
+        if (!RetirePresentationFrame(*stale))
+          return SchedulerApplicationResult::TRANSITION_REJECTED;
+
+        m_current = RenderFrameHandle::ReservedPresentation();
+        m_presentstep = PRESENT_IDLE;
+        InvalidateOutputShadowLocked();
+        break;
+      }
+
+      case PresentationOwnershipRole::NONE:
+        return failMalformedStaleDecision();
+    }
+
+    ValidateSlotRegistry();
+    ValidateCompatibilityViews();
+
+    if (m_playerPort)
+    {
+      m_playerPort->UpdateRenderBuffers(m_queued.size(), CountSlots(RenderSlotState::RETIRING),
+                                        CountSlots(RenderSlotState::FREE));
+    }
+
+    m_presentevent.notifyAll();
+    return SchedulerApplicationResult::APPLIED;
+  }
+
+  if (decision.type == PresentationDecisionType::INVALID_INPUT ||
       decision.type == PresentationDecisionType::BLOCKED_RESOURCE)
   {
     return SchedulerApplicationResult::NO_ACTION;

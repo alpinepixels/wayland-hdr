@@ -15,6 +15,7 @@ namespace KODI::VIDEO
 namespace
 {
 PresentationDecision Reject(const PresentationUnit& unit,
+                            PresentationOwnershipRole role,
                             PresentationDecisionReason reason,
                             PresentationSchedulerState state = PresentationSchedulerState::READY)
 {
@@ -22,7 +23,7 @@ PresentationDecision Reject(const PresentationUnit& unit,
   decision.state = state;
   decision.type = PresentationDecisionType::REJECT_STALE;
   decision.reason = reason;
-  decision.selected = unit;
+  decision.stale = PresentationStaleOwnership{role, unit};
   return decision;
 }
 
@@ -193,9 +194,11 @@ PresentationDecision EvaluatePresentation(const PresentationSchedulerSnapshot& s
   for (const PresentationUnit& unit : snapshot.queue)
   {
     if (!unit.IsActionable() || !unit.observedGenerationCurrent)
-      return Reject(unit, PresentationDecisionReason::SUPERSEDED);
+      return Reject(unit, PresentationOwnershipRole::QUEUED,
+                      PresentationDecisionReason::SUPERSEDED);
     if (unit.identity.timelineGeneration != snapshot.timing.TimelineGeneration())
-      return Reject(unit, PresentationDecisionReason::STALE_TIMELINE);
+      return Reject(unit, PresentationOwnershipRole::QUEUED,
+                      PresentationDecisionReason::STALE_TIMELINE);
   }
 
   const PresentationUnit& first = snapshot.queue.front();
@@ -203,7 +206,8 @@ PresentationDecision EvaluatePresentation(const PresentationSchedulerSnapshot& s
   if (recovery && snapshot.playback.recoveryBoundaryPts.has_value() &&
       first.pts < *snapshot.playback.recoveryBoundaryPts)
   {
-    return Reject(first, PresentationDecisionReason::RECOVERY_BOUNDARY,
+    return Reject(first, PresentationOwnershipRole::QUEUED,
+                  PresentationDecisionReason::RECOVERY_BOUNDARY,
                   PresentationSchedulerState::RECOVERING);
   }
 
@@ -213,9 +217,11 @@ PresentationDecision EvaluatePresentation(const PresentationSchedulerSnapshot& s
     {
       if (!snapshot.current->IsActionable() ||
           !snapshot.current->observedGenerationCurrent)
-        return Reject(*snapshot.current, PresentationDecisionReason::SUPERSEDED);
+        return Reject(*snapshot.current, PresentationOwnershipRole::CURRENT,
+                        PresentationDecisionReason::SUPERSEDED);
       if (snapshot.current->identity.timelineGeneration != snapshot.timing.TimelineGeneration())
-        return Reject(*snapshot.current, PresentationDecisionReason::STALE_TIMELINE);
+        return Reject(*snapshot.current, PresentationOwnershipRole::CURRENT,
+                        PresentationDecisionReason::STALE_TIMELINE);
     }
 
     decision.state = PresentationSchedulerState::PAUSED;

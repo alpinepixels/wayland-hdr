@@ -194,6 +194,10 @@ TEST(TestPresentationScheduler, PauseRejectsStaleCurrentGeneration)
   const auto decision = EvaluatePresentation(snapshot);
   EXPECT_EQ(decision.type, PresentationDecisionType::REJECT_STALE);
   EXPECT_EQ(decision.reason, PresentationDecisionReason::SUPERSEDED);
+  ASSERT_TRUE(decision.stale.has_value());
+  EXPECT_EQ(decision.stale->role, PresentationOwnershipRole::CURRENT);
+  EXPECT_EQ(decision.stale->unit.handle, snapshot.current->handle);
+  EXPECT_EQ(decision.stale->unit.identity.sequence, snapshot.current->identity.sequence);
 }
 
 TEST(TestPresentationScheduler, PausedInterlacedPolicyKeepsCurrentAndPastUnchanged)
@@ -293,13 +297,21 @@ TEST(TestPresentationScheduler, RejectsStaleTimelineAndGeneration)
 {
   auto staleTimeline = Snapshot(100.0, {Frame(1, 100.0)});
   staleTimeline.queue.front().identity.timelineGeneration = 8;
-  EXPECT_EQ(EvaluatePresentation(staleTimeline).reason,
-            PresentationDecisionReason::STALE_TIMELINE);
+  const auto staleTimelineDecision = EvaluatePresentation(staleTimeline);
+  EXPECT_EQ(staleTimelineDecision.reason, PresentationDecisionReason::STALE_TIMELINE);
+  ASSERT_TRUE(staleTimelineDecision.stale.has_value());
+  EXPECT_EQ(staleTimelineDecision.stale->role, PresentationOwnershipRole::QUEUED);
+  EXPECT_EQ(staleTimelineDecision.stale->unit.handle, staleTimeline.queue.front().handle);
+  EXPECT_EQ(staleTimelineDecision.stale->unit.identity.timelineGeneration, 8U);
 
   auto staleGeneration = Snapshot(100.0, {Frame(1, 100.0)});
   staleGeneration.queue.front().observedGenerationCurrent = false;
-  EXPECT_EQ(EvaluatePresentation(staleGeneration).reason,
-            PresentationDecisionReason::SUPERSEDED);
+  const auto staleGenerationDecision = EvaluatePresentation(staleGeneration);
+  EXPECT_EQ(staleGenerationDecision.reason, PresentationDecisionReason::SUPERSEDED);
+  ASSERT_TRUE(staleGenerationDecision.stale.has_value());
+  EXPECT_EQ(staleGenerationDecision.stale->role, PresentationOwnershipRole::QUEUED);
+  EXPECT_EQ(staleGenerationDecision.stale->unit.handle, staleGeneration.queue.front().handle);
+  EXPECT_FALSE(staleGenerationDecision.stale->unit.observedGenerationCurrent);
 }
 
 TEST(TestPresentationScheduler, ReversePlaybackUsesReverseEligibility)
@@ -431,7 +443,12 @@ TEST(TestPresentationScheduler, RecoveryBoundaryRejectsThenRequestsClockCorrecti
   rejected.playback.mode = PresentationPlaybackMode::RECOVERY;
   rejected.queue.front().oneShotIntent = PresentationOneShotIntent::RECOVERY;
   rejected.playback.recoveryBoundaryPts = 90.0;
-  EXPECT_EQ(EvaluatePresentation(rejected).type, PresentationDecisionType::REJECT_STALE);
+  const auto rejectedDecision = EvaluatePresentation(rejected);
+  EXPECT_EQ(rejectedDecision.type, PresentationDecisionType::REJECT_STALE);
+  EXPECT_EQ(rejectedDecision.reason, PresentationDecisionReason::RECOVERY_BOUNDARY);
+  ASSERT_TRUE(rejectedDecision.stale.has_value());
+  EXPECT_EQ(rejectedDecision.stale->role, PresentationOwnershipRole::QUEUED);
+  EXPECT_EQ(rejectedDecision.stale->unit.handle, rejected.queue.front().handle);
 
   auto accepted = Snapshot(100.0, {Frame(2, 100.0)});
   accepted.playback.mode = PresentationPlaybackMode::RECOVERY;
