@@ -4400,7 +4400,11 @@ bool CRenderManager::IsFlushSlotComplete(const RendererFlushResult& result,
     }
   }
 
-  return result.gpuIdle;
+  // Backend-global idle state is not generation-qualified ownership
+  // evidence. A backend-retained RETIRING lifetime may complete only when
+  // the flush result explicitly reports terminal completion for this exact
+  // slot generation.
+  return false;
 }
 
 void CRenderManager::ApplyRendererFlushResult(const RenderFlushRequest& request,

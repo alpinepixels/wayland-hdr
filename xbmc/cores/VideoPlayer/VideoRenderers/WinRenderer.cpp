@@ -292,6 +292,42 @@ void CWinRenderer::RenderUpdate(const RenderFrameHandle& handle,
   ManageRenderArea();
   m_renderer->Render(handle.index, handle2.index, DX::Windowing()->GetBackBuffer(), m_sourceRect,
                      m_destRect, GetScreenRect(), flags);
+
+  BUFFER& renderedSlot = m_buffers[handle.index];
+  auto deviceResources = DX::DeviceResources::Get();
+  auto* device = deviceResources->GetD3DDevice();
+  auto* immediateContext = deviceResources->GetImmediateContext();
+
+  if (!renderedSlot.gpuCompletionQuery)
+  {
+    CD3D11_QUERY_DESC queryDesc(D3D11_QUERY_EVENT);
+    const HRESULT createResult =
+        device->CreateQuery(&queryDesc, renderedSlot.gpuCompletionQuery.ReleaseAndGetAddressOf());
+    if (FAILED(createResult))
+    {
+      CLog::LogF(LOGERROR,
+                 "FRAMEOWNER Windows completion-query creation failed handle={}",
+                 handle.ToString());
+    }
+  }
+
+  if (renderedSlot.gpuCompletionQuery)
+  {
+    // The video renderer records through Kodi's deferred D3D context.
+    // Submit those commands before inserting the completion marker on the
+    // immediate context so the event covers this exact frame's GPU work.
+    deviceResources->FinishCommandList();
+    immediateContext->End(renderedSlot.gpuCompletionQuery.Get());
+    renderedSlot.gpuUseGeneration = handle.generation;
+  }
+  else
+  {
+    // Preserve the generation as requiring synchronization. Retirement will
+    // report SYNC_ERROR rather than incorrectly treating missing evidence as
+    // completion.
+    renderedSlot.gpuUseGeneration = handle.generation;
+  }
+
   DX::Windowing()->SetAlphaBlendEnable(true);
 }
 
@@ -342,6 +378,8 @@ void CWinRenderer::UnInit()
     slot.identity.Reset();
     slot.sourcePacketSequence = 0;
     slot.generation = 0;
+    slot.gpuUseGeneration = 0;
+    slot.gpuCompletionQuery = nullptr;
   }
   m_bConfigured = false;
 }
@@ -352,32 +390,134 @@ RendererFlushResult CWinRenderer::FlushWithDisposition(bool saveBuffers)
   if (!m_bConfigured || !m_renderer)
     return result;
 
-  const bool flushed = m_renderer->Flush(saveBuffers);
-  result.buffersPreserved = flushed && saveBuffers;
-  result.gpuIdle = flushed;
+  /*
+   * Do not destructively flush the inner Windows renderer while an exact
+   * generation may still be referenced by submitted D3D work.
+   *
+   * CRendererBase::Flush(false) deletes CRenderBuffer objects and therefore
+   * releases their VideoPicture references. That is terminal resource
+   * destruction and may only happen after every live outer generation has
+   * exact physical-completion evidence.
+   *
+   * Flush(true) preserves those resources while retirement is reconciled.
+   */
+  const bool preservationAccepted = m_renderer->Flush(true);
+  result.buffersPreserved = preservationAccepted && saveBuffers;
+
+  /*
+   * A terminal flush may occur when no later Present() is going to submit
+   * additional work. Flush the immediate context so already-inserted event
+   * queries can make progress. This is queue submission only: it is not
+   * completion evidence and is intentionally non-blocking.
+   */
+  if (!saveBuffers)
+    DX::DeviceResources::Get()->GetImmediateContext()->Flush();
+
+  bool allLiveGenerationsComplete = true;
 
   for (int index = 0; index < NUM_BUFFERS; ++index)
   {
     BUFFER& slot = m_buffers[index];
+
     RendererFlushSlotDisposition disposition;
     disposition.index = index;
     disposition.generation = slot.generation;
     disposition.bufferPreserved = result.buffersPreserved;
     disposition.texturePreserved = result.buffersPreserved;
     disposition.mappingPreserved = result.buffersPreserved;
-    disposition.gpuComplete = flushed && !saveBuffers;
+    disposition.gpuComplete = false;
 
-    // Do not erase ownership after a failed backend flush. RenderManager must
-    // retain that generation and retry terminal release instead.
-    if (disposition.gpuComplete)
+    if (slot.generation != 0)
     {
-      slot.identity.Reset();
-      slot.sourcePacketSequence = 0;
-      slot.generation = 0;
+      if (saveBuffers)
+      {
+        /*
+         * Buffer preservation is not terminal ownership completion.
+         * Keep the exact generation live.
+         */
+        allLiveGenerationsComplete = false;
+      }
+      else if (slot.gpuUseGeneration == 0)
+      {
+        /*
+         * The generation was accepted by the renderer but never consumed
+         * by D3D. There is no GPU use to wait for.
+         */
+        disposition.gpuComplete = true;
+      }
+      else if (slot.gpuUseGeneration == slot.generation &&
+               slot.gpuCompletionQuery)
+      {
+        const HRESULT queryResult =
+            DX::DeviceResources::Get()->GetImmediateContext()->GetData(
+                slot.gpuCompletionQuery.Get(), nullptr, 0,
+                D3D11_ASYNC_GETDATA_DONOTFLUSH);
+
+        if (queryResult == S_OK)
+        {
+          disposition.gpuComplete = true;
+        }
+        else if (queryResult == S_FALSE)
+        {
+          allLiveGenerationsComplete = false;
+        }
+        else
+        {
+          CLog::LogF(
+              LOGERROR,
+              "FRAMEOWNER Windows flush completion query failed handle={}",
+              RenderFrameHandle{index, slot.generation}.ToString());
+          allLiveGenerationsComplete = false;
+        }
+      }
+      else
+      {
+        /*
+         * Missing or generation-mismatched synchronization state cannot
+         * establish physical completion.
+         */
+        CLog::LogF(
+            LOGERROR,
+            "FRAMEOWNER Windows flush synchronization mismatch "
+            "handle={} gpuGeneration={} query={}",
+            RenderFrameHandle{index, slot.generation}.ToString(),
+            slot.gpuUseGeneration,
+            slot.gpuCompletionQuery ? "present" : "missing");
+        allLiveGenerationsComplete = false;
+      }
+
+      if (disposition.gpuComplete)
+      {
+        /*
+         * Exact GPU completion has now been established. Release the inner
+         * renderer's VideoPicture reference before clearing outer identity.
+         * The CRenderBuffer object itself may remain allocated until the
+         * final destructive inner flush below.
+         */
+        m_renderer->ReleaseBuffer(index);
+
+        slot.identity.Reset();
+        slot.sourcePacketSequence = 0;
+        slot.generation = 0;
+        slot.gpuUseGeneration = 0;
+        slot.gpuCompletionQuery = nullptr;
+      }
     }
 
     result.slots.emplace_back(disposition);
   }
+
+  /*
+   * Only after every live generation has exact completion evidence may
+   * CRendererBase::Flush(false) destroy/reset the inner render-buffer pool.
+   *
+   * gpuIdle is backend-global diagnostic state only. RenderManager no longer
+   * accepts it as generation-qualified retirement evidence.
+   */
+  if (!saveBuffers && allLiveGenerationsComplete)
+    result.gpuIdle = m_renderer->Flush(false);
+  else
+    result.gpuIdle = false;
 
   return result;
 }
@@ -434,6 +574,8 @@ void CWinRenderer::ReleaseBuffer(int idx)
   slot.identity.Reset();
   slot.sourcePacketSequence = 0;
   slot.generation = 0;
+  slot.gpuUseGeneration = 0;
+  slot.gpuCompletionQuery = nullptr;
 }
 
 bool CWinRenderer::ReleaseBuffer(const RenderFrameHandle& handle)
@@ -470,11 +612,47 @@ RendererReleaseStatus CWinRenderer::TryReleaseBuffer(const RenderFrameHandle& ha
   if (!handle.QueueIndexValid(NUM_BUFFERS) || !handle.HasGeneration())
     return RendererReleaseStatus::INVALID_HANDLE;
 
-  const BUFFER& slot = m_buffers[handle.index];
+  BUFFER& slot = m_buffers[handle.index];
   if (slot.generation != handle.generation)
     return RendererReleaseStatus::STALE_HANDLE;
 
   if (NeedBuffer(handle.index))
+    return RendererReleaseStatus::PENDING;
+
+  // A submitted frame that was never consumed by D3D has no outstanding GPU
+  // use. The renderer-owned VideoPicture reference may be released directly.
+  if (slot.gpuUseGeneration == 0)
+  {
+    return ReleaseBuffer(handle) ? RendererReleaseStatus::RELEASED
+                                 : RendererReleaseStatus::BACKEND_ERROR;
+  }
+
+  if (slot.gpuUseGeneration != handle.generation || !slot.gpuCompletionQuery)
+  {
+    CLog::LogF(LOGERROR,
+               "FRAMEOWNER Windows terminal-release synchronization mismatch "
+               "handle={} gpuGeneration={} query={}",
+               handle.ToString(), slot.gpuUseGeneration,
+               slot.gpuCompletionQuery ? "present" : "missing");
+    return RendererReleaseStatus::SYNC_ERROR;
+  }
+
+  const HRESULT queryResult =
+      DX::DeviceResources::Get()->GetImmediateContext()->GetData(
+          slot.gpuCompletionQuery.Get(), nullptr, 0, D3D11_ASYNC_GETDATA_DONOTFLUSH);
+
+  if (queryResult == S_FALSE)
+    return RendererReleaseStatus::PENDING;
+
+  if (FAILED(queryResult))
+  {
+    CLog::LogF(LOGERROR,
+               "FRAMEOWNER Windows terminal-release completion query failed handle={}",
+               handle.ToString());
+    return RendererReleaseStatus::SYNC_ERROR;
+  }
+
+  if (queryResult != S_OK)
     return RendererReleaseStatus::PENDING;
 
   return ReleaseBuffer(handle) ? RendererReleaseStatus::RELEASED

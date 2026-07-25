@@ -78,5 +78,11 @@ protected:
     VideoPictureIdentity identity;
     uint64_t sourcePacketSequence{0};
     uint64_t generation{0};
+
+    // D3D work issued while rendering this exact slot generation.
+    // A non-zero gpuUseGeneration requires exact query completion before
+    // the renderer-owned VideoPicture reference may be released.
+    uint64_t gpuUseGeneration{0};
+    Microsoft::WRL::ComPtr<ID3D11Query> gpuCompletionQuery;
   } m_buffers[NUM_BUFFERS];
 };

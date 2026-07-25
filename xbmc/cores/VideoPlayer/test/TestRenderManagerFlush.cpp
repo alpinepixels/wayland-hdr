@@ -2410,6 +2410,67 @@ TEST(TestRenderManagerFlush, BoundedPhysicalCompletionFreesRetiringGeneration)
   EXPECT_EQ(CTestRenderManagerFlushAccess::CountTransient(manager), 0);
 }
 
+TEST(TestRenderManagerFlush, GlobalGpuIdleCannotCompleteUnreportedRetiringGeneration)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+
+  const auto frame = CTestRenderManagerFlushAccess::MakeFrame(1, 13);
+  CTestRenderManagerFlushAccess::SetRetiring(manager, frame);
+
+  RendererFlushResult globalIdle;
+  globalIdle.gpuIdle = true;
+
+  CTestRenderManagerFlushAccess::Apply(
+      manager, {RenderFlushReason::TIMELINE_INVALIDATION}, globalIdle);
+
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsRetiring(manager, frame.handle));
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::IsFree(manager, frame.handle.index));
+
+  RendererFlushResult exactCompletion;
+  exactCompletion.gpuIdle = true;
+  exactCompletion.slots.push_back({1, 13, false, false, false, true});
+
+  CTestRenderManagerFlushAccess::Apply(
+      manager, {RenderFlushReason::TIMELINE_INVALIDATION}, exactCompletion);
+
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsFree(manager, frame.handle.index));
+  EXPECT_EQ(CTestRenderManagerFlushAccess::CountTransient(manager), 0);
+}
+
+TEST(TestRenderManagerFlush, GlobalGpuIdleCannotCompleteGenerationOmittedFromPartialResult)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+
+  const auto first = CTestRenderManagerFlushAccess::MakeFrame(1, 41);
+  const auto second = CTestRenderManagerFlushAccess::MakeFrame(2, 42);
+  CTestRenderManagerFlushAccess::SetRetiring(manager, first);
+  CTestRenderManagerFlushAccess::SetRetiring(manager, second);
+
+  RendererFlushResult partial;
+  partial.gpuIdle = true;
+  partial.slots.push_back({1, 41, false, false, false, true});
+
+  CTestRenderManagerFlushAccess::Apply(
+      manager, {RenderFlushReason::TIMELINE_INVALIDATION}, partial);
+
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsFree(manager, first.handle.index));
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsRetiring(manager, second.handle));
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::IsFree(manager, second.handle.index));
+
+  RendererFlushResult secondCompletion;
+  secondCompletion.slots.push_back({2, 42, false, false, false, true});
+
+  CTestRenderManagerFlushAccess::Apply(
+      manager, {RenderFlushReason::TIMELINE_INVALIDATION}, secondCompletion);
+
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsFree(manager, second.handle.index));
+  EXPECT_EQ(CTestRenderManagerFlushAccess::CountTransient(manager), 0);
+}
+
 TEST(TestRenderManagerFlush, RepeatedFailedPresentationsRetainTerminalProgress)
 {
   CDVDClock clock;
