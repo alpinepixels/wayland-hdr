@@ -3385,6 +3385,43 @@ TEST(TestRenderManagerOutputShadow, OnlyExactSuccessfulCurrentPromotionAuthorize
   EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowHasActive(manager));
 }
 
+TEST(TestRenderManagerSchedulerBoundary, BackendShadowCannotRevokeAuthoritativePresentation)
+{
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+
+  const auto frame = CTestRenderManagerFlushAccess::MakeFrame(
+      1, 601, 0.0, FS_NONE, CTestRenderManagerFlushAccess::BobMethod(),
+      CRenderManager::PresentationRequestType::NORMAL);
+
+  CTestRenderManagerFlushAccess::SetQueued(manager, frame);
+
+  // Backend correlation is physical bookkeeping only. Deliberately make it
+  // disagree with the authoritative logical slot to verify that scheduler
+  // presentation authority remains exclusively in RenderManager.
+  CTestRenderManagerFlushAccess::SetBackendHandle(
+      manager, frame.handle.index, RenderFrameHandle{frame.handle.index,
+                                                     frame.handle.generation + 1});
+
+  const auto snapshot = CTestRenderManagerFlushAccess::SchedulerSnapshot(manager);
+  ASSERT_TRUE(snapshot.has_value());
+  ASSERT_EQ(snapshot->queue.size(), 1U);
+
+  EXPECT_TRUE(snapshot->queue.front().observedGenerationCurrent);
+  EXPECT_EQ(snapshot->queue.front().handle, frame.handle);
+
+  const auto decision = KODI::VIDEO::EvaluatePresentation(*snapshot);
+  ASSERT_TRUE(decision.selected.has_value());
+  EXPECT_EQ(decision.selected->handle, frame.handle);
+
+  EXPECT_EQ(CTestRenderManagerFlushAccess::ApplySchedulerDecision(manager, *snapshot, decision),
+            CTestRenderManagerFlushAccess::Applied());
+
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsCurrent(manager, frame.handle));
+}
+
 TEST(TestRenderManagerOutputShadow, NonCurrentAndStalePresentationsCannotAuthorize)
 {
   CDVDClock clock;
@@ -3426,6 +3463,40 @@ TEST(TestRenderManagerOutputShadow, NonCurrentAndStalePresentationsCannotAuthori
       CRenderManager::PresentationRequestType::NORMAL, CTestRenderManagerFlushAccess::SourceState(),
       policy);
   EXPECT_FALSE(CTestRenderManagerFlushAccess::OutputAuthorization(manager, freeFrame, 1));
+}
+
+TEST(TestRenderManagerOutputShadow, BackendShadowCannotRevokeCurrentAuthorization)
+{
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+  CTestRenderManagerFlushAccess::SetOutputPreparation(
+      manager, CTestRenderManagerFlushAccess::OutputPreparation());
+
+  const auto frame = CTestRenderManagerFlushAccess::MakeFrame(
+      1, 602, 0.0, FS_NONE, CTestRenderManagerFlushAccess::BobMethod(),
+      CRenderManager::PresentationRequestType::NORMAL,
+      CTestRenderManagerFlushAccess::SourceState(),
+      CTestRenderManagerFlushAccess::OutputPolicy());
+
+  CTestRenderManagerFlushAccess::SetCurrent(manager, frame);
+
+  // Physical/backend correlation must not participate in logical output
+  // authorization once RenderManager owns this exact current presentation.
+  CTestRenderManagerFlushAccess::SetBackendHandle(
+      manager, frame.handle.index, RenderFrameHandle{frame.handle.index,
+                                                     frame.handle.generation + 1});
+
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::OutputAuthorization(manager, frame, 1));
+
+  auto wrongIdentity = frame;
+  ++wrongIdentity.identity.sequence;
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::OutputAuthorization(manager, wrongIdentity, 1));
+
+  auto staleHandle = frame;
+  ++staleHandle.handle.generation;
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::OutputAuthorization(manager, staleHandle, 1));
 }
 
 TEST(TestRenderManagerOutputShadow, InvalidPolicyQualificationCannotAuthorize)

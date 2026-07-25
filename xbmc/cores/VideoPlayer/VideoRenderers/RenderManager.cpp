@@ -1263,7 +1263,7 @@ std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommand> CRenderManager::
   if (!frame.identity.IsPresentationAdmissible() ||
       frame.identity.timelineGeneration != timelineGeneration ||
       !frame.handle.QueueIndexValid(m_QueueSize) || !frame.handle.HasGeneration() ||
-      m_current != frame.handle || m_backendHandles[frame.handle.index] != frame.handle)
+      m_current != frame.handle)
     return std::nullopt;
 
   const RenderSlotRecord& slot = m_slots[frame.handle.index];
@@ -2686,12 +2686,9 @@ std::optional<KODI::VIDEO::PresentationSchedulerSnapshot> CRenderManager::
     }
     const bool slotCurrent = frame.handle.QueueIndexValid(m_QueueSize) &&
                              frame.handle.HasGeneration() &&
-                             m_backendHandles[frame.handle.index] == frame.handle &&
                              m_slots[frame.handle.index].presentation.has_value() &&
                              m_slots[frame.handle.index].presentation->handle == frame.handle;
-    unit.observedGenerationCurrent =
-        slotCurrent &&
-        (!m_pRenderer || m_pRenderer->IsPictureIdentityCurrent(frame.handle, frame.identity));
+    unit.observedGenerationCurrent = slotCurrent;
     return unit;
   };
 
@@ -2795,8 +2792,7 @@ CRenderManager::SchedulerApplicationResult CRenderManager::ApplyValidatedSchedul
 
     const auto frame = GetSlotPresentation(unit.handle, state);
     return frame.has_value() && sameIdentity(frame->identity, unit.identity) &&
-           requestMatches(frame->request, unit.oneShotIntent) &&
-           m_backendHandles[unit.handle.index] == unit.handle;
+           requestMatches(frame->request, unit.oneShotIntent);
   };
   const auto frameObservationIsCurrent = [&](const PresentationUnit& unit)
   {
@@ -2804,8 +2800,7 @@ CRenderManager::SchedulerApplicationResult CRenderManager::ApplyValidatedSchedul
       return false;
 
     const auto frame = GetSlotPresentation(unit.handle, m_slots[unit.handle.index].state);
-    return frame.has_value() &&
-           (!m_pRenderer || m_pRenderer->IsPictureIdentityCurrent(frame->handle, frame->identity));
+    return frame.has_value() && sameIdentity(frame->identity, unit.identity);
   };
   const auto sameUnit = [&](const PresentationUnit& left, const PresentationUnit& right)
   {
@@ -4385,33 +4380,6 @@ bool CRenderManager::RetirePresentationFrame(const PresentationFrame& frame)
   }
 
   LogFrameTransition("ACTIVE", "RETIRING", frame);
-
-  return true;
-}
-
-bool CRenderManager::IsPresentationHandleCurrent(const PresentationFrame& frame) const
-{
-  const RenderFrameHandle& handle = frame.handle;
-
-  if (!handle.QueueIndexValid(m_QueueSize))
-    return false;
-
-  if (handle.IsReservedPresentation())
-    return true;
-
-  const RenderFrameHandle& currentHandle = m_backendHandles[handle.index];
-
-  if (!handle.HasGeneration() || currentHandle != handle)
-    return false;
-
-  if (!m_pRenderer)
-    return false;
-
-  if (!m_pRenderer->IsPictureIdentityCurrent(handle, frame.identity))
-  {
-    CLog::LogF(LOGERROR, "presentation identity mismatch: {}", handle.ToString());
-    return false;
-  }
 
   return true;
 }

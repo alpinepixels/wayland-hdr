@@ -605,7 +605,6 @@ protected:
   PresentationFrame GetCurrentPresentation() const;
   PresentationFrame GetPastPresentation() const;
   PresentationSnapshot GetPresentationSnapshot() const;
-  bool IsPresentationHandleCurrent(const PresentationFrame& frame) const;
   bool IsFlushSlotComplete(const RendererFlushResult& result,
                            const RenderFrameHandle& handle) const;
   void ApplyRendererFlushResult(const RenderFlushRequest& request,
