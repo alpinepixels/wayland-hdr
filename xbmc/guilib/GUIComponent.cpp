@@ -56,13 +56,16 @@ void CGUIComponent::Init()
 
 void CGUIComponent::Deinit()
 {
-  CServiceBroker::UnregisterGUI();
-
+  // GUI-owned objects may access GUI services while releasing resources.
+  // Keep the service registered until window-manager deinitialization has
+  // completed.
   if (m_pWindowManager)
     m_pWindowManager->DeInitialize();
 
   // Now safe to release skin - all windows deinitialized
   m_skinInfo.reset();
+
+  CServiceBroker::UnregisterGUI();
 }
 
 CGUIWindowManager& CGUIComponent::GetWindowManager()

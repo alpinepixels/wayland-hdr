@@ -1691,6 +1691,12 @@ bool CApplication::Cleanup()
     appPower->m_globalScreensaverInhibitor.Release();
     appPower->m_screensaverInhibitor.Release();
 
+    // GUI windows own graphics resources. Complete their destruction,
+    // including windows queued for deferred deletion, before tearing down
+    // the render system or native window they depend on.
+    if (m_pGUI)
+      m_pGUI->GetWindowManager().DestroyWindows();
+
     CRenderSystemBase *renderSystem = CServiceBroker::GetRenderSystem();
     if (renderSystem)
       renderSystem->DestroyRenderSystem();
@@ -1698,9 +1704,6 @@ bool CApplication::Cleanup()
     CWinSystemBase *winSystem = CServiceBroker::GetWinSystem();
     if (winSystem)
       winSystem->DestroyWindow();
-
-    if (m_pGUI)
-      m_pGUI->GetWindowManager().DestroyWindows();
 
     CLog::Log(LOGINFO, "unload sections");
 

@@ -501,6 +501,21 @@ bool CGUIWindowManager::DestroyWindows()
 
     DestroyWindow(WINDOW_DIALOG_PERIPHERALS);
     DestroyWindow(WINDOW_DIALOG_PERIPHERAL_SETTINGS);
+
+    // Window deletion is normally deferred until FrameMove() so that windows
+    // are not destroyed while the window manager is nested in GUI processing.
+    // Once application shutdown has left the main GUI loop there may be no
+    // subsequent FrameMove(), so explicitly complete any pending deletions
+    // while the GUI service and graphics context are still valid.
+    if (!m_deleteWindows.empty())
+    {
+      std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
+
+      for (const auto& window : m_deleteWindows)
+        window->FreeResources(true);
+
+      m_deleteWindows.clear();
+    }
   }
   catch (...)
   {
