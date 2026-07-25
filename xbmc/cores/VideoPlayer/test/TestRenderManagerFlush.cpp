@@ -560,6 +560,11 @@ public:
     return manager.m_nextPictureGeneration;
   }
 
+  static void SetNextGeneration(CRenderManager& manager, uint64_t generation)
+  {
+    manager.m_nextPictureGeneration = generation;
+  }
+
   static bool ReconcileForReplacement(CRenderManager& manager, const RendererFlushResult& result)
   {
     return manager.ReconcileRendererForReplacement(result);
@@ -4245,6 +4250,54 @@ TEST(TestRenderManagerSchedulerBoundary, StructuredDiagnosticIsCompleteAndReadOn
   EXPECT_TRUE(CTestRenderManagerFlushAccess::IsQueued(manager, queued.handle));
   EXPECT_TRUE(CTestRenderManagerFlushAccess::IsRetiring(manager, retiring.handle));
   EXPECT_EQ(clock.GetTimingSnapshot().playbackStateGeneration, clockGeneration);
+}
+
+TEST(TestRenderManagerCapabilities, RenderInfoDefaultsToNoPastFrameRequirement)
+{
+  CRenderInfo info;
+  EXPECT_EQ(info.max_past_frames, 0U);
+}
+
+TEST(TestRenderManagerReservation, PresentationGenerationExhaustionIsFailureAtomic)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 3);
+
+  CTestRenderManagerFlushAccess::SetNextGeneration(
+      manager, std::numeric_limits<uint64_t>::max());
+
+  const VideoPictureIdentity finalIdentity{1, 901, 1};
+  const auto finalReservation = manager.ReservePresentation(finalIdentity);
+
+  ASSERT_TRUE(finalReservation.has_value());
+  EXPECT_EQ(finalReservation->handle.generation,
+            std::numeric_limits<uint64_t>::max());
+  EXPECT_EQ(CTestRenderManagerFlushAccess::NextGeneration(manager), 0U);
+
+  ASSERT_TRUE(manager.CancelPresentation(*finalReservation));
+
+  const VideoPictureIdentity exhaustedIdentity{1, 902, 1};
+  const auto before = CTestRenderManagerFlushAccess::OwnershipSnapshot(manager);
+  const auto exhaustedReservation = manager.ReservePresentation(exhaustedIdentity);
+  const auto after = CTestRenderManagerFlushAccess::OwnershipSnapshot(manager);
+
+  EXPECT_FALSE(exhaustedReservation.has_value());
+  EXPECT_EQ(CTestRenderManagerFlushAccess::NextGeneration(manager), 0U);
+  EXPECT_EQ(after.states, before.states);
+  EXPECT_EQ(after.queued, before.queued);
+  EXPECT_EQ(after.current, before.current);
+  EXPECT_EQ(after.past, before.past);
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::ValidateOwnershipForTest(
+      manager, "presentation generation exhaustion"));
+}
+
+TEST(TestRenderManagerCapabilities, CurrentPresentationModelProvidesOnePastFrame)
+{
+  // The authoritative presentation model intentionally remains CURRENT plus
+  // at most one PAST frame. Renderer capability must not silently imply a
+  // deeper history contract.
+  EXPECT_EQ(CRenderManager::PRESENTATION_PAST_FRAME_CAPACITY, 1U);
 }
 
 TEST(TestRenderManagerResources, DistinguishesLogicalAndBackendCapacity)

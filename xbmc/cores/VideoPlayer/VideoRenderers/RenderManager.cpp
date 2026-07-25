@@ -33,6 +33,7 @@
 #include "windowing/WinSystem.h"
 
 #include <algorithm>
+#include <limits>
 #include <exception>
 #include <memory>
 #include <mutex>
@@ -367,6 +368,19 @@ bool CRenderManager::Configure()
   if (result)
   {
     CRenderInfo info = m_pRenderer->GetRenderInfo();
+
+    // The presentation control plane currently retains at most one prior
+    // presentation frame. Renderer history requirements greater than this
+    // cannot be represented without changing ownership semantics.
+    if (info.max_past_frames > PRESENTATION_PAST_FRAME_CAPACITY)
+    {
+      CLog::LogF(LOGERROR,
+                 "renderer requires unsupported presentation history depth={} supported={}",
+                 info.max_past_frames, PRESENTATION_PAST_FRAME_CAPACITY);
+      SetConfigurationResult(false);
+      return false;
+    }
+
     int renderbuffers = info.max_buffer_size;
     m_QueueSize = renderbuffers;
     if (m_NumberBuffers > 0)
@@ -1805,9 +1819,23 @@ std::optional<CRenderManager::PresentationReservation> CRenderManager::ReservePr
   if (!freeSlot.has_value())
     return std::nullopt;
 
-  uint64_t generation = m_nextPictureGeneration++;
-  if (generation == 0)
-    generation = m_nextPictureGeneration++;
+  // Frame-handle generations qualify physical ownership. Reusing the
+  // generation namespace after uint64_t exhaustion could allow an ancient
+  // completion or backend reference to alias a future presentation.
+  //
+  // Fail atomically before mutating the free slot. UINT64_MAX remains a
+  // valid final generation, but no subsequent reservation may be created.
+  if (m_nextPictureGeneration == 0)
+  {
+    CLog::LogF(LOGERROR, "SLOTREGISTRY presentation generation exhausted");
+    return std::nullopt;
+  }
+
+  const uint64_t generation = m_nextPictureGeneration;
+  if (m_nextPictureGeneration == std::numeric_limits<uint64_t>::max())
+    m_nextPictureGeneration = 0;
+  else
+    ++m_nextPictureGeneration;
 
   const RenderFrameHandle handle{*freeSlot, generation};
   const PresentationFrame reservedFrame = PresentationFrame::Create(

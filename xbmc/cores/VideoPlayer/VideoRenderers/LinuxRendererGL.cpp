@@ -3565,6 +3565,11 @@ CRenderInfo CLinuxRendererGL::GetRenderInfo()
 {
   CRenderInfo info;
   info.max_buffer_size = NUM_BUFFERS;
+
+  // RenderUpdate() may blend one retained past presentation with the
+  // current frame. RenderManager currently supplies exactly one past frame.
+  info.max_past_frames = 1;
+
   return info;
 }
 

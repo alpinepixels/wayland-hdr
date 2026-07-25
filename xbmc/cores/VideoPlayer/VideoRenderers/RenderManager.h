@@ -72,6 +72,8 @@ class CRenderManager
   friend class CVideoPlayer;
 
 public:
+  static constexpr unsigned int PRESENTATION_PAST_FRAME_CAPACITY = 1;
+
   enum class BufferWaitResult
   {
     AVAILABLE,

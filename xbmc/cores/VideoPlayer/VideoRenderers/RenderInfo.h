@@ -26,11 +26,18 @@ struct CRenderInfo
   void Reset()
   {
     max_buffer_size = 0;
+    max_past_frames = 0;
     opaque_pointer = nullptr;
     m_deintMethods.clear();
     formats.clear();
   }
   unsigned int max_buffer_size;
+
+  // Maximum number of prior presentation frames the renderer may require
+  // concurrently with the current frame. Zero means the renderer does not
+  // consume retained presentation history.
+  unsigned int max_past_frames;
+
   // Supported pixel formats, can be called before configure
   std::vector<AVPixelFormat> formats;
   std::vector<EINTERLACEMETHOD> m_deintMethods;
