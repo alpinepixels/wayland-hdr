@@ -51,19 +51,34 @@ struct RendererFlushResult
   std::vector<RendererFlushSlotDisposition> slots;
 };
 
+// Exact generation-qualified physical completion result.
+//
+// Only RELEASED normally establishes terminal physical completion for the
+// requested handle. All other results retain logical ownership until exact
+// completion can be established independently.
 enum class RendererReleaseStatus
 {
+  // The exact handle still owns physical renderer/backend resources.
   PENDING,
+
+  // All physical use belonging to the exact handle has completed.
   RELEASED,
+
+  // The handle is structurally valid, but its generation does not match the
+  // renderer's current resource generation for that slot.
   STALE_HANDLE,
+
+  // The handle itself is structurally invalid, for example because its slot
+  // index is invalid or its generation is zero.
   INVALID_HANDLE,
 
-  // Physical work was expected for the exact handle, but its
-  // synchronization primitive is missing, invalid, generation-mismatched,
-  // or otherwise cannot establish terminal completion. This is not
-  // equivalent to RELEASED.
+  // Physical work was expected for the exact handle, but its synchronization
+  // primitive is missing, invalid, generation-mismatched, or otherwise cannot
+  // establish terminal completion. This is not equivalent to RELEASED.
   SYNC_ERROR,
 
+  // The backend could not inspect or release the exact resource for another
+  // reason. This is not terminal completion.
   BACKEND_ERROR,
 };
 
@@ -277,6 +292,15 @@ public:
   {
   }
 
+  // Legacy compatibility adaptor for renderers that have not yet migrated to
+  // an exact typed physical-completion implementation. NeedBuffer() and
+  // HasBufferOwnership() cannot distinguish every strict release outcome, so
+  // new renderers must override this method directly when synchronization,
+  // importer, presenter, or other physical completion evidence is required.
+  //
+  // In particular, a standalone libplacebo renderer must implement the strict
+  // exact-handle release contract directly rather than relying on these
+  // compatibility booleans.
   virtual RendererReleaseStatus TryReleaseBuffer(
       const RenderFrameHandle& handle)
   {

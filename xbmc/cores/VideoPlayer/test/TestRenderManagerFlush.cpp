@@ -2887,6 +2887,117 @@ TEST(TestRenderManagerFlush, SynchronizationErrorDoesNotCompleteRetirement)
   CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
 }
 
+TEST(TestRenderManagerFlush, StaleReleaseDoesNotCompleteRetirement)
+{
+  CDVDClock clock;
+  CTestRenderMsg playerPort;
+  CRenderManager manager(clock, &playerPort);
+  CTestSubmissionRenderer renderer(RendererSubmissionStatus::ACCEPTED,
+                                   RendererSubmissionCapacity::AVAILABLE);
+  renderer.releaseStatuses = {
+      RendererReleaseStatus::STALE_HANDLE,
+      RendererReleaseStatus::RELEASED};
+
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 3);
+  CTestRenderManagerFlushAccess::ConfigureFastPath(
+      manager, &renderer, VideoPicture{}, 0, 3);
+
+  const auto frame = CTestRenderManagerFlushAccess::MakeFrame(1, 79);
+  CTestRenderManagerFlushAccess::SetRetiring(manager, frame);
+
+  manager.FrameMove();
+
+  EXPECT_TRUE(
+      CTestRenderManagerFlushAccess::IsRetiring(manager, frame.handle));
+  EXPECT_FALSE(
+      CTestRenderManagerFlushAccess::IsFree(manager, frame.handle.index));
+
+  manager.FrameMove();
+
+  EXPECT_TRUE(
+      CTestRenderManagerFlushAccess::IsFree(manager, frame.handle.index));
+
+  ASSERT_EQ(renderer.releasedHandles.size(), 2U);
+  EXPECT_EQ(renderer.releasedHandles[0], frame.handle);
+  EXPECT_EQ(renderer.releasedHandles[1], frame.handle);
+
+  CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
+}
+
+TEST(TestRenderManagerFlush, InvalidReleaseHandleDoesNotCompleteRetirement)
+{
+  CDVDClock clock;
+  CTestRenderMsg playerPort;
+  CRenderManager manager(clock, &playerPort);
+  CTestSubmissionRenderer renderer(RendererSubmissionStatus::ACCEPTED,
+                                   RendererSubmissionCapacity::AVAILABLE);
+  renderer.releaseStatuses = {
+      RendererReleaseStatus::INVALID_HANDLE,
+      RendererReleaseStatus::RELEASED};
+
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 3);
+  CTestRenderManagerFlushAccess::ConfigureFastPath(
+      manager, &renderer, VideoPicture{}, 0, 3);
+
+  const auto frame = CTestRenderManagerFlushAccess::MakeFrame(1, 80);
+  CTestRenderManagerFlushAccess::SetRetiring(manager, frame);
+
+  manager.FrameMove();
+
+  EXPECT_TRUE(
+      CTestRenderManagerFlushAccess::IsRetiring(manager, frame.handle));
+  EXPECT_FALSE(
+      CTestRenderManagerFlushAccess::IsFree(manager, frame.handle.index));
+
+  manager.FrameMove();
+
+  EXPECT_TRUE(
+      CTestRenderManagerFlushAccess::IsFree(manager, frame.handle.index));
+
+  ASSERT_EQ(renderer.releasedHandles.size(), 2U);
+  EXPECT_EQ(renderer.releasedHandles[0], frame.handle);
+  EXPECT_EQ(renderer.releasedHandles[1], frame.handle);
+
+  CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
+}
+
+TEST(TestRenderManagerFlush, BackendErrorDoesNotCompleteRetirement)
+{
+  CDVDClock clock;
+  CTestRenderMsg playerPort;
+  CRenderManager manager(clock, &playerPort);
+  CTestSubmissionRenderer renderer(RendererSubmissionStatus::ACCEPTED,
+                                   RendererSubmissionCapacity::AVAILABLE);
+  renderer.releaseStatuses = {
+      RendererReleaseStatus::BACKEND_ERROR,
+      RendererReleaseStatus::RELEASED};
+
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 3);
+  CTestRenderManagerFlushAccess::ConfigureFastPath(
+      manager, &renderer, VideoPicture{}, 0, 3);
+
+  const auto frame = CTestRenderManagerFlushAccess::MakeFrame(1, 81);
+  CTestRenderManagerFlushAccess::SetRetiring(manager, frame);
+
+  manager.FrameMove();
+
+  EXPECT_TRUE(
+      CTestRenderManagerFlushAccess::IsRetiring(manager, frame.handle));
+  EXPECT_FALSE(
+      CTestRenderManagerFlushAccess::IsFree(manager, frame.handle.index));
+
+  manager.FrameMove();
+
+  EXPECT_TRUE(
+      CTestRenderManagerFlushAccess::IsFree(manager, frame.handle.index));
+
+  ASSERT_EQ(renderer.releasedHandles.size(), 2U);
+  EXPECT_EQ(renderer.releasedHandles[0], frame.handle);
+  EXPECT_EQ(renderer.releasedHandles[1], frame.handle);
+
+  CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
+}
+
 TEST(TestRenderManagerFlush, TimelineInvalidationRetiresLogicalOwnersWhileAllocationIsReusable)
 {
   CDVDClock clock;
