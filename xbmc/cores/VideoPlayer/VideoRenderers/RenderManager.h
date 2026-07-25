@@ -96,7 +96,7 @@ public:
   {
     size_t logicalFreeSlots{0};
     size_t reservationSlots{0};
-    size_t physicalRetirements{0};
+    size_t retiringLifetimes{0};
     RendererSubmissionCapacity backendCapacity{RendererSubmissionCapacity::UNKNOWN};
     ProducerBlockReason producerBlock{ProducerBlockReason::NONE};
     bool admissionOpen{false};
@@ -548,8 +548,7 @@ protected:
     SELECT_DUE_FRAME,
     RETAIN_CURRENT_NEAR_DUE,
     SELECT_FIRST_NEAR_DUE,
-    BACKEND_RETIREMENT_COMPLETE,
-    RETIRE_SUBMISSION,
+    PHYSICAL_COMPLETION,
     RETIRE_QUEUED_PRESENTATION,
     RETIRE_CURRENT_PRESENTATION,
     RETIRE_PAST_PRESENTATION,

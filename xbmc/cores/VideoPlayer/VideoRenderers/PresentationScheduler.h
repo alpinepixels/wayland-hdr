@@ -170,12 +170,12 @@ struct PresentationResourceFacts
 
   size_t logicalFreeSlots{1};
   size_t reservationSlots{1};
-  size_t physicalRetirements{0};
+  size_t retiringLifetimes{0};
   BackendCapacity backendCapacity{BackendCapacity::UNKNOWN};
   ProducerBlock producerBlock{ProducerBlock::NONE};
 
   bool LogicalSlotAvailable() const { return logicalFreeSlots > 0; }
-  bool PhysicalRetirementPending() const { return physicalRetirements > 0; }
+  bool RetirementPending() const { return retiringLifetimes > 0; }
 };
 
 // Legacy RenderManager timing policy, expressed in frame-duration units. The

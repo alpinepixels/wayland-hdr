@@ -4416,7 +4416,7 @@ TEST(TestRenderManagerSchedulerBoundary, StructuredDiagnosticIsCompleteAndReadOn
   EXPECT_EQ(diagnostic.observedQueueOmitted, 0U);
   EXPECT_EQ(diagnostic.currentQueueOmitted, 0U);
   EXPECT_EQ(diagnostic.skippedOmitted, 0U);
-  EXPECT_EQ(diagnostic.observedResources.physicalRetirements, 1U);
+  EXPECT_EQ(diagnostic.observedResources.retiringLifetimes, 1U);
   EXPECT_EQ(diagnostic.decision, decision.type);
   EXPECT_EQ(diagnostic.reason, decision.reason);
   EXPECT_EQ(CTestRenderManagerFlushAccess::DiagnosticApplicationResult(diagnostic),
@@ -4511,13 +4511,13 @@ TEST(TestRenderManagerResources, RetirementIsDistinctAndCompletionCreatesCapacit
 
   const auto blocked = CTestRenderManagerFlushAccess::Resources(manager);
   EXPECT_EQ(blocked.logicalFreeSlots, 0U);
-  EXPECT_EQ(blocked.physicalRetirements, 1U);
+  EXPECT_EQ(blocked.retiringLifetimes, 1U);
   EXPECT_EQ(blocked.producerBlock, CRenderManager::ProducerBlockReason::LOGICAL_OWNERSHIP);
 
   ASSERT_TRUE(CTestRenderManagerFlushAccess::CompleteRetirement(manager, retiring));
   const auto available = CTestRenderManagerFlushAccess::Resources(manager);
   EXPECT_EQ(available.logicalFreeSlots, 1U);
-  EXPECT_EQ(available.physicalRetirements, 0U);
+  EXPECT_EQ(available.retiringLifetimes, 0U);
   EXPECT_EQ(available.producerBlock, CRenderManager::ProducerBlockReason::NONE);
 }
 
@@ -4719,7 +4719,7 @@ TEST(TestRenderManagerSubmission, CallerRetainedBackendRejectionRestoresLogicalC
   EXPECT_TRUE(
       CTestRenderManagerFlushAccess::IsFree(manager, reservation->handle.index));
   EXPECT_EQ(CTestRenderManagerFlushAccess::CountTransient(manager), 0);
-  EXPECT_EQ(outcome.resources.physicalRetirements, 0U);
+  EXPECT_EQ(outcome.resources.retiringLifetimes, 0U);
 
   CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
 }
@@ -4768,7 +4768,7 @@ TEST(TestRenderManagerSubmission, BackendRetainedRejectionRequiresExactRetiremen
   EXPECT_EQ(renderer.submissionCalls, 1);
   EXPECT_TRUE(CTestRenderManagerFlushAccess::IsRetiring(
       manager, reservation->handle));
-  EXPECT_EQ(outcome.resources.physicalRetirements, 1U);
+  EXPECT_EQ(outcome.resources.retiringLifetimes, 1U);
   EXPECT_EQ(outcome.resources.logicalFreeSlots, 1U);
 
   RendererFlushResult staleCompletion;
@@ -4925,8 +4925,8 @@ TEST(TestRenderManagerSubmission, TimelineZeroIdentityCannotReserveSubmitOrConsu
             resourcesBefore.logicalFreeSlots);
   EXPECT_EQ(resourcesAfterSubmission.reservationSlots,
             resourcesBefore.reservationSlots);
-  EXPECT_EQ(resourcesAfterSubmission.physicalRetirements,
-            resourcesBefore.physicalRetirements);
+  EXPECT_EQ(resourcesAfterSubmission.retiringLifetimes,
+            resourcesBefore.retiringLifetimes);
   EXPECT_EQ(CTestRenderManagerFlushAccess::CountTransient(manager), 0);
 
   CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
@@ -4943,7 +4943,7 @@ TEST(TestRenderManagerResources, RepeatedObservationIsIdempotent)
 
   EXPECT_EQ(first.logicalFreeSlots, second.logicalFreeSlots);
   EXPECT_EQ(first.reservationSlots, second.reservationSlots);
-  EXPECT_EQ(first.physicalRetirements, second.physicalRetirements);
+  EXPECT_EQ(first.retiringLifetimes, second.retiringLifetimes);
   EXPECT_EQ(first.backendCapacity, second.backendCapacity);
   EXPECT_EQ(first.producerBlock, second.producerBlock);
   EXPECT_EQ(CTestRenderManagerFlushAccess::NextGeneration(manager), generation);

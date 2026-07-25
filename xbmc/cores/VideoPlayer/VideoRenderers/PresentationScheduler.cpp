@@ -145,7 +145,7 @@ PresentationDecision EvaluatePresentation(const PresentationSchedulerSnapshot& s
       decision.type = PresentationDecisionType::BLOCKED_RESOURCE;
       decision.reason = PresentationDecisionReason::SHUTDOWN;
     }
-    else if (snapshot.resources.PhysicalRetirementPending())
+    else if (snapshot.resources.RetirementPending())
     {
       decision.state = PresentationSchedulerState::STARVED;
       decision.type = PresentationDecisionType::BLOCKED_RESOURCE;

@@ -413,7 +413,7 @@ TEST(TestPresentationScheduler, DistinguishesStarvationAndResourceBlocking)
   auto queuedWhileOwnershipBlocked = Snapshot(100.0, {Frame(1, 80.0)});
   queuedWhileOwnershipBlocked.resources.logicalFreeSlots = 0;
   queuedWhileOwnershipBlocked.resources.reservationSlots = 0;
-  queuedWhileOwnershipBlocked.resources.physicalRetirements = 1;
+  queuedWhileOwnershipBlocked.resources.retiringLifetimes = 1;
   queuedWhileOwnershipBlocked.resources.producerBlock =
       PresentationResourceFacts::ProducerBlock::LOGICAL_OWNERSHIP;
   EXPECT_EQ(EvaluatePresentation(queuedWhileOwnershipBlocked).type,
@@ -430,7 +430,7 @@ TEST(TestPresentationScheduler, DistinguishesStarvationAndResourceBlocking)
   auto retiring = Snapshot(0.0, {});
   retiring.resources.logicalFreeSlots = 0;
   retiring.resources.reservationSlots = 0;
-  retiring.resources.physicalRetirements = 1;
+  retiring.resources.retiringLifetimes = 1;
   retiring.resources.producerBlock =
       PresentationResourceFacts::ProducerBlock::LOGICAL_OWNERSHIP;
   EXPECT_EQ(EvaluatePresentation(retiring).reason,
@@ -608,7 +608,7 @@ TEST(TestPresentationScheduler, FixedSeedAdversarialLifecycleAndResourceModelIsP
             PresentationResourceFacts::ProducerBlock::LOGICAL_OWNERSHIP;
         break;
       case 1:
-        snapshot.resources.physicalRetirements = 2;
+        snapshot.resources.retiringLifetimes = 2;
         break;
       case 2:
         snapshot.resources.backendCapacity =

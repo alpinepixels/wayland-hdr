@@ -2211,7 +2211,7 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
 
       if (TransitionSlot(retainedFrame, RenderSlotState::SUBMITTING,
                          RenderSlotState::RETIRING,
-                         RenderSlotTransitionReason::RETIRE_SUBMISSION) !=
+                         RenderSlotTransitionReason::SUBMISSION_CANCELLATION) !=
           RenderSlotTransitionResult::SUCCESS)
       {
         CLog::LogF(
@@ -2616,7 +2616,7 @@ std::optional<KODI::VIDEO::PresentationSchedulerSnapshot> CRenderManager::
   const PresentationResourceSnapshot resources = GetResourceSnapshotLocked();
   snapshot.resources.logicalFreeSlots = resources.logicalFreeSlots;
   snapshot.resources.reservationSlots = resources.reservationSlots;
-  snapshot.resources.physicalRetirements = resources.physicalRetirements;
+  snapshot.resources.retiringLifetimes = resources.retiringLifetimes;
   switch (resources.backendCapacity)
   {
     case RendererSubmissionCapacity::AVAILABLE:
@@ -3347,7 +3347,7 @@ void CRenderManager::LogSchedulerCycleDiagnostic(const SchedulerCycleDiagnostic&
              currentQueue, diagnostic.currentQueueOmitted, diagnostic.current.ToString(),
              diagnostic.past.ToString(), slots, diagnostic.observedResources.logicalFreeSlots,
              diagnostic.observedResources.reservationSlots,
-             diagnostic.observedResources.physicalRetirements,
+             diagnostic.observedResources.retiringLifetimes,
              static_cast<int>(diagnostic.observedResources.backendCapacity),
              static_cast<int>(diagnostic.decision), static_cast<int>(diagnostic.reason),
              diagnostic.selected.has_value() ? diagnostic.selected->ToString() : "none",
@@ -3550,7 +3550,7 @@ CRenderManager::PresentationResourceSnapshot CRenderManager::GetResourceSnapshot
 {
   PresentationResourceSnapshot snapshot;
   snapshot.logicalFreeSlots = static_cast<size_t>(CountSlots(RenderSlotState::FREE));
-  snapshot.physicalRetirements = static_cast<size_t>(CountSlots(RenderSlotState::RETIRING));
+  snapshot.retiringLifetimes = static_cast<size_t>(CountSlots(RenderSlotState::RETIRING));
   snapshot.admissionOpen = m_acceptingPresentations &&
                            m_schedulerLifecycle == KODI::VIDEO::PresentationLifecycleState::RUNNING;
   snapshot.reservationSlots = snapshot.admissionOpen ? snapshot.logicalFreeSlots : 0;
@@ -3633,10 +3633,8 @@ const char* CRenderManager::SlotTransitionReasonName(RenderSlotTransitionReason 
       return "retain current for near-due presentation";
     case RenderSlotTransitionReason::SELECT_FIRST_NEAR_DUE:
       return "select first near-due presentation";
-    case RenderSlotTransitionReason::BACKEND_RETIREMENT_COMPLETE:
-      return "backend retirement complete";
-    case RenderSlotTransitionReason::RETIRE_SUBMISSION:
-      return "retire submitted reservation";
+    case RenderSlotTransitionReason::PHYSICAL_COMPLETION:
+      return "exact physical completion";
     case RenderSlotTransitionReason::RETIRE_QUEUED_PRESENTATION:
       return "retire queued presentation";
     case RenderSlotTransitionReason::RETIRE_CURRENT_PRESENTATION:
@@ -4291,7 +4289,7 @@ bool CRenderManager::ReleaseRetiringFrame(const PresentationFrame& frame)
   }
 
   if (TransitionSlot(frame, RenderSlotState::RETIRING, RenderSlotState::FREE,
-                     RenderSlotTransitionReason::BACKEND_RETIREMENT_COMPLETE) !=
+                     RenderSlotTransitionReason::PHYSICAL_COMPLETION) !=
       RenderSlotTransitionResult::SUCCESS)
   {
     CLog::LogF(LOGERROR, "SLOTREGISTRY terminal release refused frame={}", frame.ToString());
@@ -4304,7 +4302,7 @@ bool CRenderManager::ReleaseRetiringFrame(const PresentationFrame& frame)
   LogFrameTransition("RETIRING", "FREE", frame);
 
 
-  if (!ValidateOwnershipState("backend retirement completion"))
+  if (!ValidateOwnershipState("terminal release after physical completion"))
 
     return false;
 
@@ -4374,7 +4372,7 @@ bool CRenderManager::RetirePresentationFrame(const PresentationFrame& frame)
 
     case RenderSlotState::SUBMITTING:
       if (TransitionSlot(frame, RenderSlotState::SUBMITTING, RenderSlotState::RETIRING,
-                         RenderSlotTransitionReason::RETIRE_SUBMISSION) !=
+                         RenderSlotTransitionReason::SUBMISSION_CANCELLATION) !=
           RenderSlotTransitionResult::SUCCESS)
       {
         return false;
