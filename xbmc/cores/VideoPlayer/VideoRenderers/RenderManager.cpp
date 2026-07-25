@@ -2296,11 +2296,20 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
     CLog::LogF(LOGERROR, "SLOTREGISTRY renderer submission commit failed frame={}",
                queuedFrame.ToString());
 
-    if (TransitionSlot(queuedFrame, RenderSlotState::SUBMITTING, RenderSlotState::RETIRING,
-                       RenderSlotTransitionReason::SUBMISSION_CANCELLATION) !=
-        RenderSlotTransitionResult::SUCCESS)
+    if (submissionDisposition == RendererSubmissionDisposition::BACKEND_RETAINED)
     {
-      CLog::LogF(LOGERROR, "SLOTREGISTRY accepted submission quarantine failed frame={}",
+      if (TransitionSlot(queuedFrame, RenderSlotState::SUBMITTING, RenderSlotState::RETIRING,
+                         RenderSlotTransitionReason::SUBMISSION_CANCELLATION) !=
+          RenderSlotTransitionResult::SUCCESS)
+      {
+        CLog::LogF(LOGERROR, "SLOTREGISTRY accepted submission quarantine failed frame={}",
+                   queuedFrame.ToString());
+      }
+    }
+    else if (!CancelSubmission(queuedFrame))
+    {
+      CLog::LogF(LOGERROR,
+                 "SLOTREGISTRY accepted caller-retained submission rollback failed frame={}",
                  queuedFrame.ToString());
     }
 

@@ -1038,6 +1038,32 @@ public:
     return manager.ReleaseRetiringFrame(frame);
   }
 
+  static bool RetiringCanRegainPresentationAuthority(
+      CRenderManager& manager,
+      const CRenderManager::PresentationFrame& frame)
+  {
+    const bool queued =
+        manager.TransitionSlot(frame, CRenderManager::RenderSlotState::RETIRING,
+                               CRenderManager::RenderSlotState::QUEUED,
+                               CRenderManager::RenderSlotTransitionReason::SUBMISSION_ACCEPTED) ==
+        CRenderManager::RenderSlotTransitionResult::SUCCESS;
+
+    const bool current =
+        manager.TransitionSlot(frame, CRenderManager::RenderSlotState::RETIRING,
+                               CRenderManager::RenderSlotState::PRESENT_CURRENT,
+                               CRenderManager::RenderSlotTransitionReason::SELECT_DUE_FRAME) ==
+        CRenderManager::RenderSlotTransitionResult::SUCCESS;
+
+    const bool past =
+        manager.TransitionSlot(
+            frame, CRenderManager::RenderSlotState::RETIRING,
+            CRenderManager::RenderSlotState::PRESENT_PAST,
+            CRenderManager::RenderSlotTransitionReason::RETAIN_CURRENT_NEAR_DUE) ==
+        CRenderManager::RenderSlotTransitionResult::SUCCESS;
+
+    return queued || current || past;
+  }
+
   static bool ReplaceModelCurrent(CRenderManager& manager,
                                   const CRenderManager::PresentationFrame& current,
                                   const CRenderManager::PresentationFrame& queued)
@@ -1078,6 +1104,23 @@ void ExpectOwnershipContainment(CRenderManager& manager)
   EXPECT_FALSE(manager.ReservePresentation({1, 9000, 1}).has_value());
 }
 } // unnamed namespace
+
+TEST(TestRenderManagerOwnershipTransaction,
+     RetiringLifetimeCannotRegainPresentationAuthority)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+
+  const auto frame = CTestRenderManagerFlushAccess::MakeFrame(1, 901);
+  CTestRenderManagerFlushAccess::SetRetiring(manager, frame);
+
+  EXPECT_FALSE(
+      CTestRenderManagerFlushAccess::RetiringCanRegainPresentationAuthority(manager, frame));
+
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsRetiring(manager, frame.handle));
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::HasPresentationReferences(manager));
+}
 
 TEST(TestRenderManagerOwnershipTransaction, RandomizedRegistryMatchesReferenceModel)
 {
