@@ -566,7 +566,7 @@ void CRenderManager::FrameMove()
     {
       const PresentationFrame past = GetPastPresentation();
       if (past.handle.HasGeneration())
-        RetirePresentationFrame(past);
+        RetirePresentationFrame(past, RendererRetirementReason::PRESENTATION_SUPERSEDED);
     }
 
     // Snapshot exact backend-retained generations while ownership is stable.
@@ -1612,7 +1612,7 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
           {
             const PresentationFrame past = GetPastPresentation();
             if (past.handle.HasGeneration())
-              RetirePresentationFrame(past);
+              RetirePresentationFrame(past, RendererRetirementReason::PRESENTATION_SUPERSEDED);
           }
         }
       }
@@ -2246,9 +2246,10 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
           submittingFrame.presentMethod, submittingFrame.request,
           submittingFrame.colorPolicy, submission.disposition);
 
-      if (TransitionSlot(retainedFrame, RenderSlotState::SUBMITTING,
-                         RenderSlotState::RETIRING,
-                         RenderSlotTransitionReason::SUBMISSION_CANCELLATION) !=
+      if (TransitionSlotToRetiring(
+              retainedFrame, RenderSlotState::SUBMITTING,
+              RenderSlotTransitionReason::SUBMISSION_CANCELLATION,
+              RendererRetirementReason::SUBMISSION_REJECTED) !=
           RenderSlotTransitionResult::SUCCESS)
       {
         CLog::LogF(
@@ -2290,9 +2291,10 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
     if (submission.disposition == RendererSubmissionDisposition::BACKEND_RETAINED)
     {
       reconciled =
-          TransitionSlot(revokedFrame, RenderSlotState::SUBMITTING,
-                         RenderSlotState::RETIRING,
-                         RenderSlotTransitionReason::SUBMISSION_CANCELLATION) ==
+          TransitionSlotToRetiring(
+              revokedFrame, RenderSlotState::SUBMITTING,
+              RenderSlotTransitionReason::SUBMISSION_CANCELLATION,
+              RendererRetirementReason::SUBMISSION_OVERTAKEN) ==
           RenderSlotTransitionResult::SUCCESS;
     }
     else
@@ -2400,8 +2402,10 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
 
     if (submissionDisposition == RendererSubmissionDisposition::BACKEND_RETAINED)
     {
-      if (TransitionSlot(queuedFrame, RenderSlotState::SUBMITTING, RenderSlotState::RETIRING,
-                         RenderSlotTransitionReason::SUBMISSION_CANCELLATION) !=
+      if (TransitionSlotToRetiring(
+              queuedFrame, RenderSlotState::SUBMITTING,
+              RenderSlotTransitionReason::SUBMISSION_CANCELLATION,
+              RendererRetirementReason::SUBMISSION_COMMIT_FAILED) !=
           RenderSlotTransitionResult::SUCCESS)
       {
         CLog::LogF(LOGERROR, "SLOTREGISTRY accepted submission quarantine failed frame={}",
@@ -3152,7 +3156,7 @@ CRenderManager::SchedulerApplicationResult CRenderManager::ApplyValidatedSchedul
         if (!sameIdentity(stale->identity, declaredStaleUnit->identity))
           return SchedulerApplicationResult::STALE_HANDLE;
 
-        if (!RetirePresentationFrame(*stale))
+        if (!RetirePresentationFrame(*stale, RendererRetirementReason::SCHEDULER_DROPPED))
           return SchedulerApplicationResult::TRANSITION_REJECTED;
 
         break;
@@ -3170,7 +3174,7 @@ CRenderManager::SchedulerApplicationResult CRenderManager::ApplyValidatedSchedul
         if (!sameIdentity(stale->identity, declaredStaleUnit->identity))
           return SchedulerApplicationResult::STALE_HANDLE;
 
-        if (!RetirePresentationFrame(*stale))
+        if (!RetirePresentationFrame(*stale, RendererRetirementReason::SCHEDULER_DROPPED))
           return SchedulerApplicationResult::TRANSITION_REJECTED;
         m_presentstep = PRESENT_IDLE;
         InvalidateOutputShadowLocked();
@@ -3212,7 +3216,8 @@ CRenderManager::SchedulerApplicationResult CRenderManager::ApplyValidatedSchedul
   if (m_past.HasGeneration())
   {
     const PresentationFrame past = GetPastPresentation();
-    if (!past.handle.HasGeneration() || !RetirePresentationFrame(past))
+    if (!past.handle.HasGeneration() ||
+        !RetirePresentationFrame(past, RendererRetirementReason::PRESENTATION_SUPERSEDED))
       return SchedulerApplicationResult::TRANSITION_REJECTED;
     hadPast = true;
   }
@@ -3532,11 +3537,16 @@ void CRenderManager::DiscardBuffer(RenderDiscardReason reason)
 {
   std::unique_lock lock2(m_presentlock);
 
+  const RendererRetirementReason retirementReason =
+      reason == RenderDiscardReason::TIMELINE_INVALIDATION
+          ? RendererRetirementReason::TIMELINE_INVALIDATION
+          : RendererRetirementReason::BUFFER_STARVATION;
+
   while (!m_queued.empty())
   {
     const auto frame =
         GetSlotPresentation(m_queued.front(), RenderSlotState::QUEUED);
-    if (!frame.has_value() || !RetirePresentationFrame(*frame))
+    if (!frame.has_value() || !RetirePresentationFrame(*frame, retirementReason))
       break;
   }
 
@@ -3547,7 +3557,7 @@ void CRenderManager::DiscardBuffer(RenderDiscardReason reason)
       const auto current = GetSlotPresentation(m_current, RenderSlotState::PRESENT_CURRENT);
       if (current.has_value())
       {
-        RetirePresentationFrame(*current);
+        RetirePresentationFrame(*current, retirementReason);
         LogFrameTransition("CURRENT", "RETIRING", *current);
       }
 
@@ -3558,7 +3568,7 @@ void CRenderManager::DiscardBuffer(RenderDiscardReason reason)
       const PresentationFrame past = GetPastPresentation();
       if (past.handle.HasGeneration())
       {
-        RetirePresentationFrame(past);
+        RetirePresentationFrame(past, retirementReason);
         LogFrameTransition("PAST", "RETIRING", past);
       }
 
@@ -3592,7 +3602,7 @@ void CRenderManager::ResetPresentation()
 
     const PresentationFrame submitting = *slot.presentation;
     if (m_backendHandles[index] == submitting.handle)
-      RetirePresentationFrame(submitting);
+      RetirePresentationFrame(submitting, RendererRetirementReason::PRESENTATION_RESET);
     else
       CancelSubmission(submitting);
   }
@@ -3601,7 +3611,7 @@ void CRenderManager::ResetPresentation()
   {
     const auto frame =
         GetSlotPresentation(m_queued.front(), RenderSlotState::QUEUED);
-    if (!frame.has_value() || !RetirePresentationFrame(*frame))
+    if (!frame.has_value() || !RetirePresentationFrame(*frame, RendererRetirementReason::PRESENTATION_RESET))
       break;
   }
 
@@ -3611,14 +3621,14 @@ void CRenderManager::ResetPresentation()
   {
     const auto current = GetSlotPresentation(m_current, RenderSlotState::PRESENT_CURRENT);
     if (current.has_value())
-      RetirePresentationFrame(*current);
+      RetirePresentationFrame(*current, RendererRetirementReason::PRESENTATION_RESET);
   }
 
   if (m_past.QueueIndexValid(m_QueueSize) && m_past.HasGeneration())
   {
     const PresentationFrame past = GetPastPresentation();
     if (past.handle.HasGeneration())
-      RetirePresentationFrame(past);
+      RetirePresentationFrame(past, RendererRetirementReason::PRESENTATION_RESET);
   }
 
   m_presentstep = PRESENT_IDLE;
@@ -3765,6 +3775,39 @@ const char* CRenderManager::SlotTransitionReasonName(RenderSlotTransitionReason 
   return "unknown";
 }
 
+const char* CRenderManager::RetirementReasonName(RendererRetirementReason reason)
+{
+  switch (reason)
+  {
+    case RendererRetirementReason::NONE:
+      return "none";
+    case RendererRetirementReason::SUBMISSION_REJECTED:
+      return "submission rejected";
+    case RendererRetirementReason::SUBMISSION_COMMIT_FAILED:
+      return "submission commit failed";
+    case RendererRetirementReason::SUBMISSION_OVERTAKEN:
+      return "submission overtaken";
+    case RendererRetirementReason::PRESENTATION_SUPERSEDED:
+      return "presentation superseded";
+    case RendererRetirementReason::SCHEDULER_DROPPED:
+      return "scheduler dropped";
+    case RendererRetirementReason::BUFFER_STARVATION:
+      return "buffer starvation";
+    case RendererRetirementReason::TIMELINE_INVALIDATION:
+      return "timeline invalidation";
+    case RendererRetirementReason::PRESENTATION_RESET:
+      return "presentation reset";
+    case RendererRetirementReason::RENDERER_RECONFIGURE:
+      return "renderer reconfigure";
+    case RendererRetirementReason::SHUTDOWN:
+      return "shutdown";
+    case RendererRetirementReason::OWNERSHIP_CONTAINMENT:
+      return "ownership containment";
+  }
+
+  return "unknown";
+}
+
 bool CRenderManager::IsSlotTransitionAllowed(RenderSlotState from, RenderSlotState to)
 {
   switch (from)
@@ -3815,10 +3858,11 @@ void CRenderManager::CommitSlotTransition(const PresentationFrame& frame,
   if (next == RenderSlotState::RETIRING && !slot.retireRequestedLogged)
   {
     CLog::Log(LOGDEBUG,
-              "COLOR-RETIRE handle={} identity={}:{}:{} requested=yes rendererRelease=pending "
-              "backendComplete=no retained=awaiting-terminal-release final=no",
+              "COLOR-RETIRE handle={} identity={}:{}:{} reason={} requested=yes "
+              "rendererRelease=pending backendComplete=no "
+              "retained=awaiting-terminal-release final=no",
               frame.handle.ToString(), frame.identity.epoch, frame.identity.sequence,
-              frame.identity.timelineGeneration);
+              frame.identity.timelineGeneration, RetirementReasonName(slot.retirementReason));
     slot.retireRequestedLogged = true;
     slot.retirePendingLogged = false;
   }
@@ -3826,6 +3870,7 @@ void CRenderManager::CommitSlotTransition(const PresentationFrame& frame,
   if (next == RenderSlotState::FREE || next == RenderSlotState::UNAVAILABLE)
   {
     slot.presentation.reset();
+    slot.retirementReason = RendererRetirementReason::NONE;
     slot.retireRequestedLogged = false;
     slot.retirePendingLogged = false;
   }
@@ -3876,6 +3921,38 @@ void CRenderManager::CommitSlotTransition(const PresentationFrame& frame,
              "past={}",
              handle.index, handle.generation, static_cast<int>(previous), static_cast<int>(next),
              m_queued.size(), m_current.ToString(), m_past.ToString());
+}
+
+void CRenderManager::CommitSlotRetirement(const PresentationFrame& frame,
+                                          RendererRetirementReason reason)
+{
+  RenderSlotRecord& slot = m_slots[frame.handle.index];
+
+  if (reason == RendererRetirementReason::NONE)
+  {
+    CLog::LogF(LOGERROR,
+               "SLOTREGISTRY retirement commit missing reason slot={} generation={} "
+               "identity={}:{}:{} state={}",
+               frame.handle.index, frame.handle.generation, frame.identity.epoch,
+               frame.identity.sequence, frame.identity.timelineGeneration,
+               static_cast<int>(slot.state));
+    return;
+  }
+
+  slot.retirementReason = reason;
+
+  CLog::LogF(LOGDEBUG,
+             "FRAMEOWNER retirement slot={} generation={} identity={}:{}:{} state={}->{} "
+             "reason={} timeline={} rendererGeneration={} displayGeneration={} "
+             "settingsGeneration={}",
+             frame.handle.index, frame.handle.generation, frame.identity.epoch,
+             frame.identity.sequence, frame.identity.timelineGeneration,
+             static_cast<int>(slot.state), static_cast<int>(RenderSlotState::RETIRING),
+             RetirementReasonName(reason), frame.identity.timelineGeneration,
+             frame.colorPolicy.rendererGeneration, frame.colorPolicy.displayGeneration,
+             frame.colorPolicy.settingsGeneration);
+
+  CommitSlotTransition(frame, RenderSlotState::RETIRING);
 }
 
 CRenderManager::RenderSlotTransitionResult CRenderManager::ValidateSlotTransition(
@@ -3943,6 +4020,40 @@ CRenderManager::RenderSlotTransitionResult CRenderManager::TransitionSlot(
   CLog::LogF(LOGDEBUG, "SLOTREGISTRY transition slot={} generation={} {}->{} reason={}",
              frame.handle.index, frame.handle.generation, static_cast<int>(expected),
              static_cast<int>(next), SlotTransitionReasonName(reason));
+
+  return RenderSlotTransitionResult::SUCCESS;
+}
+
+CRenderManager::RenderSlotTransitionResult CRenderManager::TransitionSlotToRetiring(
+    const PresentationFrame& frame,
+    RenderSlotState expected,
+    RenderSlotTransitionReason transitionReason,
+    RendererRetirementReason retirementReason)
+{
+  if (retirementReason == RendererRetirementReason::NONE)
+  {
+    CLog::LogF(LOGERROR,
+               "SLOTREGISTRY retirement transition missing reason slot={} generation={} "
+               "identity={}:{}:{} from={}",
+               frame.handle.index, frame.handle.generation, frame.identity.epoch,
+               frame.identity.sequence, frame.identity.timelineGeneration,
+               static_cast<int>(expected));
+    return RenderSlotTransitionResult::ILLEGAL_EDGE;
+  }
+
+  const auto validation =
+      ValidateSlotTransition(frame, expected, RenderSlotState::RETIRING, transitionReason);
+  if (validation != RenderSlotTransitionResult::SUCCESS)
+    return validation;
+
+  CommitSlotRetirement(frame, retirementReason);
+
+  CLog::LogF(LOGDEBUG,
+             "SLOTREGISTRY transition slot={} generation={} {}->{} reason={} retirement={}",
+             frame.handle.index, frame.handle.generation, static_cast<int>(expected),
+             static_cast<int>(RenderSlotState::RETIRING),
+             SlotTransitionReasonName(transitionReason),
+             RetirementReasonName(retirementReason));
 
   return RenderSlotTransitionResult::SUCCESS;
 }
@@ -4017,7 +4128,7 @@ bool CRenderManager::ReplaceCurrentWithQueued(const PresentationFrame& current,
   }
 
   if (currentSlot)
-    CommitSlotTransition(current, RenderSlotState::RETIRING);
+    CommitSlotRetirement(current, RendererRetirementReason::PRESENTATION_SUPERSEDED);
 
   CommitSlotTransition(queued, RenderSlotState::PRESENT_CURRENT);
 
@@ -4175,7 +4286,7 @@ bool CRenderManager::RetainSkippedQueuedFrame(const PresentationFrame& previousP
   }
 
   if (previousPastSlot)
-    CommitSlotTransition(previousPast, RenderSlotState::RETIRING);
+    CommitSlotRetirement(previousPast, RendererRetirementReason::PRESENTATION_SUPERSEDED);
 
   CommitSlotTransition(skipped, RenderSlotState::PRESENT_PAST);
 
@@ -4195,6 +4306,21 @@ CRenderManager::OwnershipValidationResult CRenderManager::ValidateSlotRegistry()
   for (int index = 0; index < NUM_BUFFERS; ++index)
   {
     const RenderSlotRecord& slot = m_slots[index];
+
+    const bool retiring = slot.state == RenderSlotState::RETIRING;
+    const bool hasRetirementReason =
+        slot.retirementReason != RendererRetirementReason::NONE;
+
+    if (retiring != hasRetirementReason)
+    {
+      CLog::LogF(LOGERROR,
+                 "SLOTREGISTRY retirement reason invariant failed slot={} state={} "
+                 "retirementReason={}",
+                 index, static_cast<int>(slot.state),
+                 RetirementReasonName(slot.retirementReason));
+      result.Record(OwnershipValidationFailure::REGISTRY);
+    }
+
     const bool active =
         slot.state == RenderSlotState::SUBMITTING || slot.state == RenderSlotState::QUEUED ||
         slot.state == RenderSlotState::PRESENT_CURRENT ||
@@ -4382,7 +4508,8 @@ void CRenderManager::ContainOwnershipCorruption(
       case RenderSlotState::QUEUED:
       case RenderSlotState::PRESENT_CURRENT:
       case RenderSlotState::PRESENT_PAST:
-        static_cast<void>(RetirePresentationFrame(frame));
+        static_cast<void>(
+            RetirePresentationFrame(frame, RendererRetirementReason::OWNERSHIP_CONTAINMENT));
         break;
       default:
         break;
@@ -4431,12 +4558,15 @@ bool CRenderManager::ReleaseRetiringFrame(const PresentationFrame& frame)
   return true;
 }
 
-bool CRenderManager::RetirePresentationFrame(const PresentationFrame& frame)
+bool CRenderManager::RetirePresentationFrame(const PresentationFrame& frame,
+                                             RendererRetirementReason reason)
 {
   const RenderFrameHandle& handle = frame.handle;
 
-  CLog::LogF(LOGDEBUG, "FRAMEOWNER RETIRE REQUEST index={} generation={}", handle.index,
-             handle.generation);
+  CLog::LogF(LOGDEBUG,
+             "FRAMEOWNER RETIRE REQUEST slot={} generation={} identity={}:{}:{} reason={}",
+             handle.index, handle.generation, frame.identity.epoch, frame.identity.sequence,
+             frame.identity.timelineGeneration, RetirementReasonName(reason));
 
   if (handle.IsReservedPresentation())
     return true;
@@ -4459,8 +4589,9 @@ bool CRenderManager::RetirePresentationFrame(const PresentationFrame& frame)
   switch (slot.state)
   {
     case RenderSlotState::QUEUED:
-      if (TransitionSlot(frame, RenderSlotState::QUEUED, RenderSlotState::RETIRING,
-                         RenderSlotTransitionReason::RETIRE_QUEUED_PRESENTATION) !=
+      if (TransitionSlotToRetiring(
+              frame, RenderSlotState::QUEUED,
+              RenderSlotTransitionReason::RETIRE_QUEUED_PRESENTATION, reason) !=
           RenderSlotTransitionResult::SUCCESS)
       {
         return false;
@@ -4468,8 +4599,9 @@ bool CRenderManager::RetirePresentationFrame(const PresentationFrame& frame)
       break;
 
     case RenderSlotState::PRESENT_CURRENT:
-      if (TransitionSlot(frame, RenderSlotState::PRESENT_CURRENT, RenderSlotState::RETIRING,
-                         RenderSlotTransitionReason::RETIRE_CURRENT_PRESENTATION) !=
+      if (TransitionSlotToRetiring(
+              frame, RenderSlotState::PRESENT_CURRENT,
+              RenderSlotTransitionReason::RETIRE_CURRENT_PRESENTATION, reason) !=
           RenderSlotTransitionResult::SUCCESS)
       {
         return false;
@@ -4477,8 +4609,9 @@ bool CRenderManager::RetirePresentationFrame(const PresentationFrame& frame)
       break;
 
     case RenderSlotState::PRESENT_PAST:
-      if (TransitionSlot(frame, RenderSlotState::PRESENT_PAST, RenderSlotState::RETIRING,
-                         RenderSlotTransitionReason::RETIRE_PAST_PRESENTATION) !=
+      if (TransitionSlotToRetiring(
+              frame, RenderSlotState::PRESENT_PAST,
+              RenderSlotTransitionReason::RETIRE_PAST_PRESENTATION, reason) !=
           RenderSlotTransitionResult::SUCCESS)
       {
         return false;
@@ -4486,12 +4619,17 @@ bool CRenderManager::RetirePresentationFrame(const PresentationFrame& frame)
       break;
 
     case RenderSlotState::RETIRING:
-      CLog::LogF(LOGWARNING, "FRAMEOWNER duplicate retirement ignored frame={}", frame.ToString());
+      CLog::LogF(LOGWARNING,
+                 "FRAMEOWNER duplicate retirement ignored frame={} existingReason={} "
+                 "requestedReason={} action=preserve-original",
+                 frame.ToString(), RetirementReasonName(slot.retirementReason),
+                 RetirementReasonName(reason));
       return true;
 
     case RenderSlotState::SUBMITTING:
-      if (TransitionSlot(frame, RenderSlotState::SUBMITTING, RenderSlotState::RETIRING,
-                         RenderSlotTransitionReason::SUBMISSION_CANCELLATION) !=
+      if (TransitionSlotToRetiring(
+              frame, RenderSlotState::SUBMITTING,
+              RenderSlotTransitionReason::SUBMISSION_CANCELLATION, reason) !=
           RenderSlotTransitionResult::SUCCESS)
       {
         return false;
@@ -4537,14 +4675,19 @@ void CRenderManager::ApplyRendererFlushResult(const RenderFlushRequest& request,
                                               const RendererFlushResult& result)
 {
   InvalidateOutputShadowLocked();
+
+  RendererRetirementReason retirementReason{RendererRetirementReason::TIMELINE_INVALIDATION};
   switch (request.reason)
   {
     case RenderFlushReason::TIMELINE_INVALIDATION:
+      retirementReason = RendererRetirementReason::TIMELINE_INVALIDATION;
       break;
     case RenderFlushReason::RECONFIGURE:
+      retirementReason = RendererRetirementReason::RENDERER_RECONFIGURE;
       SetSchedulerLifecycleLocked(KODI::VIDEO::PresentationLifecycleState::RECONFIGURING);
       break;
     case RenderFlushReason::SHUTDOWN:
+      retirementReason = RendererRetirementReason::SHUTDOWN;
       m_acceptingPresentations = false;
       SetSchedulerLifecycleLocked(KODI::VIDEO::PresentationLifecycleState::SHUTDOWN);
       break;
@@ -4564,7 +4707,7 @@ void CRenderManager::ApplyRendererFlushResult(const RenderFlushRequest& request,
 
     const PresentationFrame submitting = *slot.presentation;
     if (m_backendHandles[index] == submitting.handle)
-      RetirePresentationFrame(submitting);
+      RetirePresentationFrame(submitting, retirementReason);
     else
       CancelSubmission(submitting);
   }
@@ -4573,7 +4716,7 @@ void CRenderManager::ApplyRendererFlushResult(const RenderFlushRequest& request,
   {
     const auto frame =
         GetSlotPresentation(m_queued.front(), RenderSlotState::QUEUED);
-    if (!frame.has_value() || !RetirePresentationFrame(*frame))
+    if (!frame.has_value() || !RetirePresentationFrame(*frame, retirementReason))
       break;
   }
   m_presentstep = PRESENT_IDLE;
@@ -4593,7 +4736,7 @@ void CRenderManager::ApplyRendererFlushResult(const RenderFlushRequest& request,
 
     LogFrameTransition(state, "RETIRING", frame);
 
-    RetirePresentationFrame(frame);
+    RetirePresentationFrame(frame, retirementReason);
 
     if (restoreReserved)
       frame = PresentationFrame::ReservedPresentation();

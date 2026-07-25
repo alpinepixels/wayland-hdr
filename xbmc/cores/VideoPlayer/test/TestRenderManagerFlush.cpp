@@ -479,6 +479,8 @@ public:
   {
     manager.m_slots[frame.handle.index].state = CRenderManager::RenderSlotState::RETIRING;
     manager.m_slots[frame.handle.index].presentation = frame;
+    manager.m_slots[frame.handle.index].retirementReason =
+        CRenderManager::RendererRetirementReason::PRESENTATION_SUPERSEDED;
     manager.m_backendHandles[frame.handle.index] = frame.handle;
   }
 
@@ -1028,7 +1030,49 @@ public:
   static bool RetireModelFrame(CRenderManager& manager,
                                const CRenderManager::PresentationFrame& frame)
   {
-    return manager.RetirePresentationFrame(frame);
+    return manager.RetirePresentationFrame(
+        frame, CRenderManager::RendererRetirementReason::PRESENTATION_SUPERSEDED);
+  }
+
+  static bool RetireModelFrameForShutdown(
+      CRenderManager& manager,
+      const CRenderManager::PresentationFrame& frame)
+  {
+    return manager.RetirePresentationFrame(
+        frame, CRenderManager::RendererRetirementReason::SHUTDOWN);
+  }
+
+  static int RetirementReason(const CRenderManager& manager, int index)
+  {
+    return static_cast<int>(manager.m_slots[index].retirementReason);
+  }
+
+  static int NoRetirementReason()
+  {
+    return static_cast<int>(CRenderManager::RendererRetirementReason::NONE);
+  }
+
+  static int SupersededRetirementReason()
+  {
+    return static_cast<int>(
+        CRenderManager::RendererRetirementReason::PRESENTATION_SUPERSEDED);
+  }
+
+  static int ShutdownRetirementReason()
+  {
+    return static_cast<int>(CRenderManager::RendererRetirementReason::SHUTDOWN);
+  }
+
+  static void SetNoRetirementReason(CRenderManager& manager, int index)
+  {
+    manager.m_slots[index].retirementReason =
+        CRenderManager::RendererRetirementReason::NONE;
+  }
+
+  static void SetSupersededRetirementReason(CRenderManager& manager, int index)
+  {
+    manager.m_slots[index].retirementReason =
+        CRenderManager::RendererRetirementReason::PRESENTATION_SUPERSEDED;
   }
 
   static bool CompleteModelFrame(CRenderManager& manager,
@@ -1120,6 +1164,71 @@ TEST(TestRenderManagerOwnershipTransaction,
 
   EXPECT_TRUE(CTestRenderManagerFlushAccess::IsRetiring(manager, frame.handle));
   EXPECT_FALSE(CTestRenderManagerFlushAccess::HasPresentationReferences(manager));
+}
+
+TEST(TestRenderManagerOwnershipTransaction, RetirementEntryRecordsCause)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+
+  const auto frame = CTestRenderManagerFlushAccess::MakeFrame(1, 902);
+  CTestRenderManagerFlushAccess::SetQueued(manager, frame);
+
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::RetireModelFrame(manager, frame));
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::IsRetiring(manager, frame.handle));
+
+  EXPECT_EQ(
+      CTestRenderManagerFlushAccess::RetirementReason(manager, frame.handle.index),
+      CTestRenderManagerFlushAccess::SupersededRetirementReason());
+}
+
+TEST(TestRenderManagerOwnershipTransaction, DuplicateRetirementPreservesOriginalCause)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+
+  const auto frame = CTestRenderManagerFlushAccess::MakeFrame(1, 903);
+  CTestRenderManagerFlushAccess::SetQueued(manager, frame);
+
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::RetireModelFrame(manager, frame));
+  ASSERT_EQ(
+      CTestRenderManagerFlushAccess::RetirementReason(manager, frame.handle.index),
+      CTestRenderManagerFlushAccess::SupersededRetirementReason());
+
+  ASSERT_TRUE(
+      CTestRenderManagerFlushAccess::RetireModelFrameForShutdown(manager, frame));
+
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsRetiring(manager, frame.handle));
+  EXPECT_EQ(
+      CTestRenderManagerFlushAccess::RetirementReason(manager, frame.handle.index),
+      CTestRenderManagerFlushAccess::SupersededRetirementReason());
+  EXPECT_NE(
+      CTestRenderManagerFlushAccess::RetirementReason(manager, frame.handle.index),
+      CTestRenderManagerFlushAccess::ShutdownRetirementReason());
+}
+
+TEST(TestRenderManagerOwnershipTransaction, PhysicalCompletionClearsRetirementCause)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+
+  const auto frame = CTestRenderManagerFlushAccess::MakeFrame(1, 904);
+  CTestRenderManagerFlushAccess::SetQueued(manager, frame);
+
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::RetireModelFrame(manager, frame));
+  ASSERT_EQ(
+      CTestRenderManagerFlushAccess::RetirementReason(manager, frame.handle.index),
+      CTestRenderManagerFlushAccess::SupersededRetirementReason());
+
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::CompleteModelFrame(manager, frame));
+
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsFree(manager, frame.handle.index));
+  EXPECT_EQ(
+      CTestRenderManagerFlushAccess::RetirementReason(manager, frame.handle.index),
+      CTestRenderManagerFlushAccess::NoRetirementReason());
 }
 
 TEST(TestRenderManagerOwnershipTransaction, RandomizedRegistryMatchesReferenceModel)
@@ -1420,6 +1529,48 @@ TEST(TestRenderManagerOwnershipValidation, CurrentRoleStateMismatchClosesContain
   CTestRenderManagerFlushAccess::SetQueuedState(manager, 1);
   EXPECT_FALSE(CTestRenderManagerFlushAccess::ValidateOwnershipForTest(
       manager, "current-role-mismatch"));
+  ExpectOwnershipContainment(manager);
+  CTestRenderManagerFlushAccess::ResetAfterOwnershipValidationTest(manager, 4);
+#endif
+}
+
+
+TEST(TestRenderManagerOwnershipValidation, RetiringWithoutReasonClosesContainment)
+{
+#ifndef NDEBUG
+  GTEST_SKIP() << "Debug builds assert immediately on ownership corruption";
+#else
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+
+  const auto frame = CTestRenderManagerFlushAccess::MakeFrame(1, 810);
+  CTestRenderManagerFlushAccess::SetRetiring(manager, frame);
+  CTestRenderManagerFlushAccess::SetNoRetirementReason(manager, frame.handle.index);
+
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::ValidateOwnershipForTest(
+      manager, "retiring-without-reason"));
+  ExpectOwnershipContainment(manager);
+  CTestRenderManagerFlushAccess::ResetAfterOwnershipValidationTest(manager, 4);
+#endif
+}
+
+TEST(TestRenderManagerOwnershipValidation, NonRetiringWithReasonClosesContainment)
+{
+#ifndef NDEBUG
+  GTEST_SKIP() << "Debug builds assert immediately on ownership corruption";
+#else
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+
+  const auto frame = CTestRenderManagerFlushAccess::MakeFrame(1, 811);
+  CTestRenderManagerFlushAccess::SetQueued(manager, frame);
+  CTestRenderManagerFlushAccess::SetSupersededRetirementReason(
+      manager, frame.handle.index);
+
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::ValidateOwnershipForTest(
+      manager, "non-retiring-with-reason"));
   ExpectOwnershipContainment(manager);
   CTestRenderManagerFlushAccess::ResetAfterOwnershipValidationTest(manager, 4);
 #endif

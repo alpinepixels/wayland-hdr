@@ -564,10 +564,27 @@ protected:
     STALE_GENERATION,
   };
 
+  enum class RendererRetirementReason
+  {
+    NONE,
+    SUBMISSION_REJECTED,
+    SUBMISSION_COMMIT_FAILED,
+    SUBMISSION_OVERTAKEN,
+    PRESENTATION_SUPERSEDED,
+    SCHEDULER_DROPPED,
+    BUFFER_STARVATION,
+    TIMELINE_INVALIDATION,
+    PRESENTATION_RESET,
+    RENDERER_RECONFIGURE,
+    SHUTDOWN,
+    OWNERSHIP_CONTAINMENT,
+  };
+
   struct RenderSlotRecord
   {
     RenderSlotState state{RenderSlotState::UNAVAILABLE};
     std::optional<PresentationFrame> presentation;
+    RendererRetirementReason retirementReason{RendererRetirementReason::NONE};
     bool retireRequestedLogged{false};
     bool retirePendingLogged{false};
   };
@@ -625,6 +642,7 @@ protected:
                                      PresentationRequestType request) const;
 
   static const char* SlotTransitionReasonName(RenderSlotTransitionReason reason);
+  static const char* RetirementReasonName(RendererRetirementReason reason);
   static bool IsSlotTransitionAllowed(RenderSlotState from, RenderSlotState to);
   RenderSlotTransitionResult ValidateSlotTransition(
       const PresentationFrame& frame,
@@ -632,10 +650,16 @@ protected:
       RenderSlotState next,
       RenderSlotTransitionReason reason) const;
   void CommitSlotTransition(const PresentationFrame& frame, RenderSlotState next);
+  void CommitSlotRetirement(const PresentationFrame& frame, RendererRetirementReason reason);
   RenderSlotTransitionResult TransitionSlot(const PresentationFrame& frame,
                                             RenderSlotState expected,
                                             RenderSlotState next,
                                             RenderSlotTransitionReason reason);
+  RenderSlotTransitionResult TransitionSlotToRetiring(
+      const PresentationFrame& frame,
+      RenderSlotState expected,
+      RenderSlotTransitionReason transitionReason,
+      RendererRetirementReason retirementReason);
   bool ReplaceCurrentWithQueued(const PresentationFrame& current,
                                 const PresentationFrame& queued,
                                 RenderSlotTransitionReason reason);
@@ -674,7 +698,8 @@ protected:
                                   const OwnershipValidationResult& registry,
                                   const OwnershipValidationResult& views);
   bool ReleaseRetiringFrame(const PresentationFrame& frame);
-  bool RetirePresentationFrame(const PresentationFrame& frame);
+  bool RetirePresentationFrame(const PresentationFrame& frame,
+                               RendererRetirementReason reason);
   bool CancelSubmission(const PresentationFrame& frame);
   std::optional<PresentationReservation> ReservePresentationLocked(
       const VideoPictureIdentity& identity);
