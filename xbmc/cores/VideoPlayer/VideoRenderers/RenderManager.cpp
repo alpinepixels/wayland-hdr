@@ -677,6 +677,13 @@ void CRenderManager::FrameMove()
                      handle.ToString());
           break;
 
+        case RendererReleaseStatus::SYNC_ERROR:
+          CLog::LogF(LOGERROR,
+                     "FRAMEOWNER terminal release synchronization error handle={} "
+                     "state=RETIRING action=retain",
+                     handle.ToString());
+          break;
+
         case RendererReleaseStatus::BACKEND_ERROR:
           CLog::LogF(LOGERROR, "FRAMEOWNER terminal release backend error slot={}",
                      handle.ToString());

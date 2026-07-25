@@ -57,6 +57,13 @@ enum class RendererReleaseStatus
   RELEASED,
   STALE_HANDLE,
   INVALID_HANDLE,
+
+  // Physical work was expected for the exact handle, but its
+  // synchronization primitive is missing, invalid, generation-mismatched,
+  // or otherwise cannot establish terminal completion. This is not
+  // equivalent to RELEASED.
+  SYNC_ERROR,
+
   BACKEND_ERROR,
 };
 

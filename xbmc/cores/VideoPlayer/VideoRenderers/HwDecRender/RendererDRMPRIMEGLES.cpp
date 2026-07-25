@@ -460,7 +460,7 @@ RendererReleaseStatus CRendererDRMPRIMEGLES::TryReleaseBuffer(const RenderFrameH
                "FRAMEOWNER DRMPRIME GLES terminal-release fence mismatch handle={} "
                "fenceGeneration={}",
                handle.ToString(), buf.fenceGeneration);
-    return RendererReleaseStatus::BACKEND_ERROR;
+    return RendererReleaseStatus::SYNC_ERROR;
   }
 
   if (NeedBuffer(handle.index))

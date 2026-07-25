@@ -459,12 +459,12 @@ RendererReleaseStatus CRendererVAAPIGL::TryReleaseBuffer(const RenderFrameHandle
           "FRAMEOWNER VAAPI terminal-release fence mismatch handle={} "
           "fenceGeneration={} bufferGeneration={}",
                  handle.ToString(), m_fenceGenerations[idx], buf.generation);
-      return RendererReleaseStatus::BACKEND_ERROR;
+      return RendererReleaseStatus::SYNC_ERROR;
     }
 
     const GLenum waitResult = glClientWaitSync(m_fences[idx], GL_SYNC_FLUSH_COMMANDS_BIT, 0);
     if (waitResult == GL_WAIT_FAILED)
-      return RendererReleaseStatus::BACKEND_ERROR;
+      return RendererReleaseStatus::SYNC_ERROR;
     if (waitResult == GL_TIMEOUT_EXPIRED)
       return RendererReleaseStatus::PENDING;
   }
@@ -474,7 +474,7 @@ RendererReleaseStatus CRendererVAAPIGL::TryReleaseBuffer(const RenderFrameHandle
         "FRAMEOWNER VAAPI terminal-release missing fence handle={} "
         "fenceGeneration={}",
                handle.ToString(), m_fenceGenerations[idx]);
-    return RendererReleaseStatus::BACKEND_ERROR;
+    return RendererReleaseStatus::SYNC_ERROR;
   }
 
   ReleaseBuffer(idx);
