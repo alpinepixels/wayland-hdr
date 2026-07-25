@@ -2144,6 +2144,7 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
       publishedSnapshots->display.peakLuminanceNits};
 
   m_backendHandles[index] = handle;
+  const uint64_t submissionLifecycleGeneration = m_schedulerLifecycleGeneration;
 
   reservationLease.Release();
   lock.unlock();
@@ -2171,13 +2172,20 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
 
   lock.lock();
 
-  const auto authoritativeFrame =
-      GetSlotPresentation(handle, RenderSlotState::SUBMITTING);
-  if (!authoritativeFrame.has_value() || authoritativeFrame->handle != handle ||
-      authoritativeFrame->identity.epoch != submittingFrame.identity.epoch ||
-      authoritativeFrame->identity.sequence != submittingFrame.identity.sequence ||
-      authoritativeFrame->identity.timelineGeneration !=
-          submittingFrame.identity.timelineGeneration ||
+  const auto sameSubmissionLifetime =
+      [&submittingFrame](const std::optional<PresentationFrame>& frame)
+  {
+    return frame.has_value() && frame->handle == submittingFrame.handle &&
+           frame->identity.epoch == submittingFrame.identity.epoch &&
+           frame->identity.sequence == submittingFrame.identity.sequence &&
+           frame->identity.timelineGeneration == submittingFrame.identity.timelineGeneration;
+  };
+
+  auto authoritativeFrame = GetSlotPresentation(handle, RenderSlotState::SUBMITTING);
+  auto retiringFrame = GetSlotPresentation(handle, RenderSlotState::RETIRING);
+
+  if ((!sameSubmissionLifetime(authoritativeFrame) &&
+       !sameSubmissionLifetime(retiringFrame)) ||
       m_backendHandles[index] != handle)
   {
     CLog::LogF(LOGERROR,
@@ -2187,6 +2195,35 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
     SetSchedulerLifecycleLocked(KODI::VIDEO::PresentationLifecycleState::SHUTDOWN);
     m_presentevent.notifyAll();
     return {PictureSubmissionResult::OWNERSHIP_TRANSITION_REJECTED,
+            GetResourceSnapshotLocked()};
+  }
+
+  // An exact lifetime may already be RETIRING if presentation authorisation
+  // was revoked while the renderer call was outside m_presentlock. A late
+  // renderer result must reconcile physical ownership only; it must never
+  // restore presentation authority.
+  if (sameSubmissionLifetime(retiringFrame))
+  {
+    PresentationFrame reconciled = *retiringFrame;
+    reconciled.submissionDisposition = submission.disposition;
+    m_slots[index].presentation = reconciled;
+
+    if (submission.disposition == RendererSubmissionDisposition::CALLER_RETAINED &&
+        !ReleaseRetiringFrame(reconciled))
+    {
+      return {PictureSubmissionResult::OWNERSHIP_TRANSITION_REJECTED,
+              GetResourceSnapshotLocked()};
+    }
+
+    CLog::LogF(LOGDEBUG,
+               "FRAMEOWNER presentation authorisation already revoked during renderer "
+               "submission handle={} disposition={}",
+               handle.ToString(),
+               submission.disposition == RendererSubmissionDisposition::BACKEND_RETAINED
+                   ? "backend-retained"
+                   : "caller-retained");
+
+    return {PictureSubmissionResult::PRESENTATION_AUTHORIZATION_REVOKED,
             GetResourceSnapshotLocked()};
   }
 
@@ -2229,6 +2266,71 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
     }
 
     return {ClassifySubmissionResult(submission.status),
+            GetResourceSnapshotLocked()};
+  }
+
+  const uint64_t currentTimelineGeneration = m_dvdClock.GetTimelineGeneration();
+  const auto currentSnapshots = m_colorPolicySnapshotOwner.GetPublished();
+  const bool presentationAuthorized =
+      m_acceptingPresentations &&
+      m_schedulerLifecycle == KODI::VIDEO::PresentationLifecycleState::RUNNING &&
+      m_schedulerLifecycleGeneration == submissionLifecycleGeneration &&
+      submittingFrame.identity.timelineGeneration == currentTimelineGeneration &&
+      currentSnapshots &&
+      submittingFrame.colorPolicy.rendererGeneration == currentSnapshots->renderer.generation &&
+      submittingFrame.colorPolicy.displayGeneration == currentSnapshots->display.generation &&
+      submittingFrame.colorPolicy.settingsGeneration == currentSnapshots->settings.generation;
+
+  if (!presentationAuthorized)
+  {
+    PresentationFrame revokedFrame = submittingFrame;
+    revokedFrame.submissionDisposition = submission.disposition;
+
+    bool reconciled{false};
+    if (submission.disposition == RendererSubmissionDisposition::BACKEND_RETAINED)
+    {
+      reconciled =
+          TransitionSlot(revokedFrame, RenderSlotState::SUBMITTING,
+                         RenderSlotState::RETIRING,
+                         RenderSlotTransitionReason::SUBMISSION_CANCELLATION) ==
+          RenderSlotTransitionResult::SUCCESS;
+    }
+    else
+    {
+      reconciled = CancelSubmission(revokedFrame);
+    }
+
+    if (!reconciled)
+    {
+      CLog::LogF(LOGERROR,
+                 "SLOTREGISTRY failed to reconcile revoked presentation authorisation "
+                 "handle={}",
+                 handle.ToString());
+      return {PictureSubmissionResult::OWNERSHIP_TRANSITION_REJECTED,
+              GetResourceSnapshotLocked()};
+    }
+
+    CLog::LogF(
+        LOGDEBUG,
+        "FRAMEOWNER presentation authorisation revoked during renderer submission "
+        "handle={} admission={} lifecycle={} lifecycleGeneration={}/{} timeline={}/{} "
+        "policy={}/{}/{} current={}/{}/{} disposition={}",
+        handle.ToString(), m_acceptingPresentations,
+        static_cast<int>(m_schedulerLifecycle), submissionLifecycleGeneration,
+        m_schedulerLifecycleGeneration, submittingFrame.identity.timelineGeneration,
+        currentTimelineGeneration,
+        submittingFrame.colorPolicy.rendererGeneration,
+        submittingFrame.colorPolicy.displayGeneration,
+        submittingFrame.colorPolicy.settingsGeneration,
+        currentSnapshots ? currentSnapshots->renderer.generation : 0,
+        currentSnapshots ? currentSnapshots->display.generation : 0,
+        currentSnapshots ? currentSnapshots->settings.generation : 0,
+        submission.disposition == RendererSubmissionDisposition::BACKEND_RETAINED
+            ? "backend-retained"
+            : "caller-retained");
+
+    m_presentevent.notifyAll();
+    return {PictureSubmissionResult::PRESENTATION_AUTHORIZATION_REVOKED,
             GetResourceSnapshotLocked()};
   }
 
@@ -3478,6 +3580,23 @@ void CRenderManager::ResetPresentation()
              m_queued.size(), CountSlots(RenderSlotState::RETIRING),
              CountSlots(RenderSlotState::FREE), m_current.ToString(), m_past.ToString());
 
+  // Reset revokes provisional presentations too. Reservation-only lifetimes
+  // have not crossed the renderer boundary and can return directly to FREE.
+  // An exact published backend handle means submission may already be in
+  // flight, so preserve that lifetime in RETIRING until terminal release.
+  for (int index = 1; index < m_QueueSize; ++index)
+  {
+    const RenderSlotRecord& slot = m_slots[index];
+    if (slot.state != RenderSlotState::SUBMITTING || !slot.presentation.has_value())
+      continue;
+
+    const PresentationFrame submitting = *slot.presentation;
+    if (m_backendHandles[index] == submitting.handle)
+      RetirePresentationFrame(submitting);
+    else
+      CancelSubmission(submitting);
+  }
+
   while (!m_queued.empty())
   {
     const auto frame =
@@ -4431,14 +4550,23 @@ void CRenderManager::ApplyRendererFlushResult(const RenderFlushRequest& request,
       break;
   }
 
-  if (request.reason == RenderFlushReason::SHUTDOWN)
+  // A flush revokes every provisional presentation. A reservation that has
+  // not crossed the renderer boundary owns no backend resource and can be
+  // cancelled directly. Once the exact backend handle has been published,
+  // renderer submission may be in flight outside m_presentlock, so quarantine
+  // that lifetime in RETIRING until disposition and physical completion are
+  // reconciled.
+  for (int index = 1; index < m_QueueSize; ++index)
   {
-    for (int index = 1; index < m_QueueSize; ++index)
-    {
-      const RenderSlotRecord& slot = m_slots[index];
-      if (slot.state == RenderSlotState::SUBMITTING && slot.presentation.has_value())
-        RetirePresentationFrame(*slot.presentation);
-    }
+    const RenderSlotRecord& slot = m_slots[index];
+    if (slot.state != RenderSlotState::SUBMITTING || !slot.presentation.has_value())
+      continue;
+
+    const PresentationFrame submitting = *slot.presentation;
+    if (m_backendHandles[index] == submitting.handle)
+      RetirePresentationFrame(submitting);
+    else
+      CancelSubmission(submitting);
   }
 
   while (!m_queued.empty())

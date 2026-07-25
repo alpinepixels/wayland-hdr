@@ -1942,6 +1942,7 @@ TEST(TestRenderManagerSubmission, CancellationAllowsAbsentBackendIdentity)
 TEST(TestRenderManagerColorState, SuccessfulSubmissionBindsExactOwnedSourceState)
 {
   CDVDClock clock;
+  clock.SetTimelineGeneration(1);
   CTestRenderMsg renderMsg;
   CRenderManager manager(clock, &renderMsg);
   CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
@@ -2013,6 +2014,7 @@ TEST(TestRenderManagerColorState, SuccessfulSubmissionBindsExactOwnedSourceState
 TEST(TestRenderManagerColorState, AlternatingHdr10PlusPayloadsPreserveRendererAndPresentations)
 {
   CDVDClock clock;
+  clock.SetTimelineGeneration(1);
   CTestRenderMsg renderMsg;
   CRenderManager manager(clock, &renderMsg);
   CTestRenderManagerFlushAccess::ConfigurePool(manager, 5);
@@ -2156,6 +2158,7 @@ TEST(TestRenderManagerColorState, InvalidSourceStateCancelsExactReservation)
 TEST(TestRenderManagerColorPolicySnapshots, RendererChangeRejectsStalePolicyAndRetrySucceeds)
 {
   CDVDClock clock;
+  clock.SetTimelineGeneration(1);
   CTestRenderMsg renderMsg;
   CRenderManager manager(clock, &renderMsg);
   CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
@@ -2204,6 +2207,7 @@ TEST(TestRenderManagerColorPolicySnapshots, RendererChangeRejectsStalePolicyAndR
 TEST(TestRenderManagerColorPolicySnapshots, IdenticalPublicationDoesNotRejectAdmission)
 {
   CDVDClock clock;
+  clock.SetTimelineGeneration(1);
   CTestRenderMsg renderMsg;
   CRenderManager manager(clock, &renderMsg);
   CTestRenderManagerFlushAccess::ConfigurePool(manager, 3);
@@ -4641,7 +4645,7 @@ TEST(TestRenderManagerBackendBoundary,
 }
 
 TEST(TestRenderManagerBackendBoundary,
-     BackendSubmissionAllowsAnotherThreadToAcquirePresentationLock)
+     AdmissionClosureRevokesInFlightSubmissionAuthorization)
 {
   CDVDClock clock;
   CTestRenderMsg playerPort;
@@ -4681,8 +4685,278 @@ TEST(TestRenderManagerBackendBoundary,
   const auto outcome = submission.get();
   admissionClose.get();
 
-  EXPECT_EQ(outcome.result, CRenderManager::PictureSubmissionResult::ACCEPTED);
-  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsQueued(manager, reservation->handle));
+  EXPECT_EQ(outcome.result,
+            CRenderManager::PictureSubmissionResult::PRESENTATION_AUTHORIZATION_REVOKED);
+  EXPECT_TRUE(
+      CTestRenderManagerFlushAccess::IsRetiring(manager, reservation->handle));
+  EXPECT_EQ(CTestRenderManagerFlushAccess::QueuedCount(manager), 0U);
+  EXPECT_FALSE(
+      CTestRenderManagerFlushAccess::HasPresentationReferences(manager));
+
+  RendererFlushResult completion;
+  completion.slots.push_back(
+      {reservation->handle.index, reservation->handle.generation,
+       false, false, false, true});
+  CTestRenderManagerFlushAccess::Apply(
+      manager, {RenderFlushReason::TIMELINE_INVALIDATION}, completion);
+
+  EXPECT_TRUE(
+      CTestRenderManagerFlushAccess::IsFree(manager, reservation->handle.index));
+  CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
+}
+
+TEST(TestRenderManagerBackendBoundary,
+     TimelineChangeRevokesInFlightSubmissionAuthorization)
+{
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CTestRenderMsg playerPort;
+  CRenderManager manager(clock, &playerPort);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 3);
+
+  CTestSubmissionRenderer renderer(RendererSubmissionStatus::ACCEPTED,
+                                   RendererSubmissionCapacity::AVAILABLE,
+                                   RendererSubmissionDisposition::BACKEND_RETAINED);
+  renderer.blockSubmission = true;
+  CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer);
+
+  VideoPicture picture;
+  picture.identity = {1, 393, 1};
+  picture.sourceColorState = CTestRenderManagerFlushAccess::SourceState();
+
+  const auto reservation = manager.ReservePresentation(picture.identity);
+  ASSERT_TRUE(reservation.has_value());
+
+  volatile std::atomic_bool stop{false};
+  auto submission = std::async(
+      std::launch::async,
+      [&]()
+      {
+        return manager.AddVideoPicture(
+            picture, stop, EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE,
+            CRenderManager::PresentationRequestType::NORMAL, *reservation);
+      });
+
+  ASSERT_TRUE(renderer.WaitForSubmissionEntry(std::chrono::seconds(1)));
+
+  clock.SetTimelineGeneration(2);
+  renderer.AllowSubmissionReturn();
+  const auto outcome = submission.get();
+
+  EXPECT_EQ(outcome.result,
+            CRenderManager::PictureSubmissionResult::PRESENTATION_AUTHORIZATION_REVOKED);
+  EXPECT_TRUE(
+      CTestRenderManagerFlushAccess::IsRetiring(manager, reservation->handle));
+  EXPECT_EQ(CTestRenderManagerFlushAccess::QueuedCount(manager), 0U);
+  EXPECT_FALSE(
+      CTestRenderManagerFlushAccess::HasPresentationReferences(manager));
+
+  RendererFlushResult completion;
+  completion.slots.push_back(
+      {reservation->handle.index, reservation->handle.generation,
+       false, false, false, true});
+  CTestRenderManagerFlushAccess::Apply(
+      manager, {RenderFlushReason::TIMELINE_INVALIDATION}, completion);
+
+  EXPECT_TRUE(
+      CTestRenderManagerFlushAccess::IsFree(manager, reservation->handle.index));
+  CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
+}
+
+TEST(TestRenderManagerBackendBoundary,
+     ReconfigureRetiresInFlightSubmissionBeforeBackendReturns)
+{
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CTestRenderMsg playerPort;
+  CRenderManager manager(clock, &playerPort);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 3);
+
+  CTestSubmissionRenderer renderer(RendererSubmissionStatus::ACCEPTED,
+                                   RendererSubmissionCapacity::AVAILABLE,
+                                   RendererSubmissionDisposition::BACKEND_RETAINED);
+  renderer.blockSubmission = true;
+  CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer);
+
+  VideoPicture picture;
+  picture.identity = {1, 395, 1};
+  picture.sourceColorState = CTestRenderManagerFlushAccess::SourceState();
+
+  const auto reservation = manager.ReservePresentation(picture.identity);
+  ASSERT_TRUE(reservation.has_value());
+
+  volatile std::atomic_bool stop{false};
+  auto submission = std::async(
+      std::launch::async,
+      [&]()
+      {
+        return manager.AddVideoPicture(
+            picture, stop, EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE,
+            CRenderManager::PresentationRequestType::NORMAL, *reservation);
+      });
+
+  ASSERT_TRUE(renderer.WaitForSubmissionEntry(std::chrono::seconds(1)));
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::IsSubmitting(manager, *reservation));
+
+  RendererFlushResult incomplete;
+  incomplete.slots.push_back(
+      {reservation->handle.index, reservation->handle.generation,
+       false, false, false, false});
+  CTestRenderManagerFlushAccess::Apply(
+      manager, {RenderFlushReason::RECONFIGURE}, incomplete);
+
+  EXPECT_TRUE(
+      CTestRenderManagerFlushAccess::IsRetiring(manager, reservation->handle));
+  EXPECT_EQ(CTestRenderManagerFlushAccess::QueuedCount(manager), 0U);
+
+  renderer.AllowSubmissionReturn();
+  const auto outcome = submission.get();
+
+  EXPECT_EQ(outcome.result,
+            CRenderManager::PictureSubmissionResult::PRESENTATION_AUTHORIZATION_REVOKED);
+  EXPECT_TRUE(
+      CTestRenderManagerFlushAccess::IsRetiring(manager, reservation->handle));
+  EXPECT_EQ(CTestRenderManagerFlushAccess::QueuedCount(manager), 0U);
+  EXPECT_FALSE(
+      CTestRenderManagerFlushAccess::HasPresentationReferences(manager));
+
+  RendererFlushResult completion;
+  completion.slots.push_back(
+      {reservation->handle.index, reservation->handle.generation,
+       false, false, false, true});
+  CTestRenderManagerFlushAccess::Apply(
+      manager, {RenderFlushReason::RECONFIGURE}, completion);
+
+  EXPECT_TRUE(
+      CTestRenderManagerFlushAccess::IsFree(manager, reservation->handle.index));
+  CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
+}
+
+TEST(TestRenderManagerBackendBoundary,
+     ResetPresentationRetiresInFlightSubmission)
+{
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CTestRenderMsg playerPort;
+  CRenderManager manager(clock, &playerPort);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 3);
+
+  CTestSubmissionRenderer renderer(RendererSubmissionStatus::ACCEPTED,
+                                   RendererSubmissionCapacity::AVAILABLE,
+                                   RendererSubmissionDisposition::BACKEND_RETAINED);
+  renderer.blockSubmission = true;
+  CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer);
+
+  VideoPicture picture;
+  picture.identity = {1, 396, 1};
+  picture.sourceColorState = CTestRenderManagerFlushAccess::SourceState();
+
+  const auto reservation = manager.ReservePresentation(picture.identity);
+  ASSERT_TRUE(reservation.has_value());
+
+  volatile std::atomic_bool stop{false};
+  auto submission = std::async(
+      std::launch::async,
+      [&]()
+      {
+        return manager.AddVideoPicture(
+            picture, stop, EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE,
+            CRenderManager::PresentationRequestType::NORMAL, *reservation);
+      });
+
+  ASSERT_TRUE(renderer.WaitForSubmissionEntry(std::chrono::seconds(1)));
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::IsSubmitting(manager, *reservation));
+
+  manager.ResetPresentation();
+
+  EXPECT_TRUE(
+      CTestRenderManagerFlushAccess::IsRetiring(manager, reservation->handle));
+  EXPECT_EQ(CTestRenderManagerFlushAccess::QueuedCount(manager), 0U);
+
+  renderer.AllowSubmissionReturn();
+  const auto outcome = submission.get();
+
+  EXPECT_EQ(outcome.result,
+            CRenderManager::PictureSubmissionResult::PRESENTATION_AUTHORIZATION_REVOKED);
+  EXPECT_TRUE(
+      CTestRenderManagerFlushAccess::IsRetiring(manager, reservation->handle));
+  EXPECT_EQ(CTestRenderManagerFlushAccess::QueuedCount(manager), 0U);
+
+  RendererFlushResult completion;
+  completion.slots.push_back(
+      {reservation->handle.index, reservation->handle.generation,
+       false, false, false, true});
+  CTestRenderManagerFlushAccess::Apply(
+      manager, {RenderFlushReason::TIMELINE_INVALIDATION}, completion);
+
+  EXPECT_TRUE(
+      CTestRenderManagerFlushAccess::IsFree(manager, reservation->handle.index));
+  CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
+}
+
+TEST(TestRenderManagerBackendBoundary,
+     ColorPolicyGenerationChangeRevokesInFlightSubmissionAuthorization)
+{
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CTestRenderMsg playerPort;
+  CRenderManager manager(clock, &playerPort);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 3);
+
+  CTestSubmissionRenderer renderer(RendererSubmissionStatus::ACCEPTED,
+                                   RendererSubmissionCapacity::AVAILABLE,
+                                   RendererSubmissionDisposition::BACKEND_RETAINED);
+  renderer.blockSubmission = true;
+  CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer);
+
+  VideoPicture picture;
+  picture.identity = {1, 394, 1};
+  picture.sourceColorState = CTestRenderManagerFlushAccess::SourceState();
+
+  const auto policy = manager.ResolveColorPolicy(picture);
+  const auto reservation = manager.ReservePresentation(picture.identity);
+  ASSERT_TRUE(reservation.has_value());
+
+  volatile std::atomic_bool stop{false};
+  auto submission = std::async(
+      std::launch::async,
+      [&]()
+      {
+        return manager.AddVideoPicture(
+            picture, stop, EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE,
+            CRenderManager::PresentationRequestType::NORMAL, *reservation, policy);
+      });
+
+  ASSERT_TRUE(renderer.WaitForSubmissionEntry(std::chrono::seconds(1)));
+
+  auto candidate = CTestRenderManagerFlushAccess::PublishedColorSnapshots(manager);
+  candidate.display.pqBt2020 = !candidate.display.pqBt2020;
+  const auto changed =
+      CTestRenderManagerFlushAccess::PublishColorSnapshots(manager, candidate);
+
+  ASSERT_GT(changed.display.generation, policy.displayGeneration);
+
+  renderer.AllowSubmissionReturn();
+  const auto outcome = submission.get();
+
+  EXPECT_EQ(outcome.result,
+            CRenderManager::PictureSubmissionResult::PRESENTATION_AUTHORIZATION_REVOKED);
+  EXPECT_TRUE(
+      CTestRenderManagerFlushAccess::IsRetiring(manager, reservation->handle));
+  EXPECT_EQ(CTestRenderManagerFlushAccess::QueuedCount(manager), 0U);
+  EXPECT_FALSE(
+      CTestRenderManagerFlushAccess::HasPresentationReferences(manager));
+
+  RendererFlushResult completion;
+  completion.slots.push_back(
+      {reservation->handle.index, reservation->handle.generation,
+       false, false, false, true});
+  CTestRenderManagerFlushAccess::Apply(
+      manager, {RenderFlushReason::TIMELINE_INVALIDATION}, completion);
+
+  EXPECT_TRUE(
+      CTestRenderManagerFlushAccess::IsFree(manager, reservation->handle.index));
+
   CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
 }
 
