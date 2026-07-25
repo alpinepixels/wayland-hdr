@@ -33,5 +33,9 @@ protected:
   bool UploadTexture(int index) override;
   void DeleteTexture(int index) override;
   bool CreateTexture(int index) override;
+
+  // VTB texture storage is rebound to the submitted frame's IOSurface and is
+  // therefore generation-bound rather than reusable allocation.
+  bool CanSaveBuffers() override { return false; }
 };
 

@@ -810,6 +810,11 @@ RendererFlushResult CLinuxRendererGL::FlushWithDisposition(bool saveBuffers)
   RendererFlushResult result;
   result.buffersPreserved = safe;
 
+  /*
+   * Complete outstanding GL use before relinquishing any exact frame
+   * lifetime. This is GPU synchronization only; logical retirement remains
+   * owned by RenderManager.
+   */
   glFinish();
 
   for (int i = 0; i < m_NumYUVBuffers; i++)
@@ -818,14 +823,19 @@ RendererFlushResult CLinuxRendererGL::FlushWithDisposition(bool saveBuffers)
     disposition.index = i;
     disposition.generation = m_buffers[i].generation;
     disposition.bufferPreserved = safe;
-    disposition.texturePreserved = false;
+    disposition.texturePreserved = safe;
     disposition.mappingPreserved = false;
 
+    /*
+     * Buffer reuse may preserve renderer allocation, but it must never
+     * preserve the old generation-qualified frame lifetime. Release the
+     * submitted VideoBuffer, identity and frame-specific state after GL use
+     * has completed. Keep only reusable texture allocation when permitted.
+     */
+    ReleaseBuffer(i);
+
     if (!safe)
-    {
-      ReleaseBuffer(i);
       DeleteTexture(i);
-    }
 
 #ifdef HAVE_LIBPLACEBO
     m_plTargetCacheKey[i].reset();

@@ -47,21 +47,22 @@ CRendererVTB::~CRendererVTB()
 
 void CRendererVTB::ReleaseBuffer(int idx)
 {
-  CPictureBuffer &buf = m_buffers[idx];
+  CPictureBuffer& buf = m_buffers[idx];
   if (buf.videoBuffer)
   {
-    VTB::CVideoBufferVTB *vb = dynamic_cast<VTB::CVideoBufferVTB*>(buf.videoBuffer);
-    if (vb)
+    VTB::CVideoBufferVTB* vb =
+        dynamic_cast<VTB::CVideoBufferVTB*>(buf.videoBuffer);
+    if (vb && vb->m_fence && glIsFenceAPPLE(vb->m_fence))
     {
-      if (vb->m_fence && glIsFenceAPPLE(vb->m_fence))
-      {
-        glDeleteFencesAPPLE(1, &vb->m_fence);
-        vb->m_fence = 0;
-      }
+      glDeleteFencesAPPLE(1, &vb->m_fence);
+      vb->m_fence = 0;
     }
-    vb->Release();
-    buf.videoBuffer = nullptr;
   }
+
+  // The VTB fence is backend-specific physical state. The base release owns
+  // the exact frame lifetime and clears the retained VideoBuffer, generation,
+  // identity and frame-specific renderer state.
+  CLinuxRendererGL::ReleaseBuffer(idx);
 }
 
 EShaderFormat CRendererVTB::GetShaderFormat()
