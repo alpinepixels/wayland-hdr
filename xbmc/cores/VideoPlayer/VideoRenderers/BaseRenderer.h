@@ -67,6 +67,25 @@ enum class RendererReleaseStatus
   BACKEND_ERROR,
 };
 
+// Describes why an exact generation-qualified frame lifetime has permanently
+// lost presentation authorisation. Retirement is logical only: it does not
+// imply that backend resources are physically complete or reusable.
+enum class RendererRetirementReason
+{
+  NONE,
+  SUBMISSION_REJECTED,
+  SUBMISSION_COMMIT_FAILED,
+  SUBMISSION_OVERTAKEN,
+  PRESENTATION_SUPERSEDED,
+  SCHEDULER_DROPPED,
+  BUFFER_STARVATION,
+  TIMELINE_INVALIDATION,
+  PRESENTATION_RESET,
+  RENDERER_RECONFIGURE,
+  SHUTDOWN,
+  OWNERSHIP_CONTAINMENT,
+};
+
 enum class RendererSubmissionStatus
 {
   ACCEPTED,
@@ -165,10 +184,10 @@ public:
    * CRenderManager; must not acquire a lock whose owner may require
    * RenderManager ownership state; and must not mutate backend ownership.
    *
-   * Submission and ownership-release operations are external backend
-   * operations. RenderManager must invoke them without holding m_statelock,
-   * m_presentlock or m_datalock, and must apply returned results only after
-   * exact-handle revalidation.
+   * Submission, logical-retirement, and ownership-release operations are
+   * external backend operations. RenderManager must invoke them without holding
+   * m_statelock, m_presentlock or m_datalock, and must apply returned results
+   * only after exact-handle revalidation.
    */
   virtual RendererSubmissionResult SubmitVideoPicture(
       const VideoPicture& picture,
@@ -250,6 +269,14 @@ public:
   {
     return HasBufferOwnership(handle.index, handle.generation);
   }
+  // Logical retirement notification for an exact frame lifetime. Compatibility
+  // renderers may ignore it. This must never be interpreted as physical
+  // completion or permission to reuse the underlying backend resource.
+  virtual void RetireFrame(const RenderFrameHandle& /*handle*/,
+                           RendererRetirementReason /*reason*/)
+  {
+  }
+
   virtual RendererReleaseStatus TryReleaseBuffer(
       const RenderFrameHandle& handle)
   {

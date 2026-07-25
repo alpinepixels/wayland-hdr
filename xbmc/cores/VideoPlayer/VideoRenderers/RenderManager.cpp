@@ -335,9 +335,27 @@ bool CRenderManager::Configure()
 
   if (m_pRenderer)
   {
+    CBaseRenderer* const renderer = m_pRenderer;
     const RenderFlushRequest request{RenderFlushReason::RECONFIGURE};
-    const RendererFlushResult flushResult = m_pRenderer->FlushWithDisposition(request);
-    if (!ReconcileRendererForReplacement(flushResult))
+
+    // Renderer flush and logical-retirement notification are external backend
+    // operations. Keep renderer lifetime authority, but drop all manager locks
+    // before crossing the renderer boundary.
+    lock3.unlock();
+    lock2.unlock();
+    lock.unlock();
+
+    const RendererFlushResult flushResult =
+        renderer->FlushWithDisposition(request);
+    const bool reconciled = ReconcileRendererForReplacement(flushResult);
+
+    // Restore the established manager lock order before mutating configuration
+    // state or deleting the old renderer.
+    lock.lock();
+    lock2.lock();
+    lock3.lock();
+
+    if (!reconciled)
     {
       CLog::Log(LOGERROR,
                 "CRenderManager::Configure - renderer replacement deferred: physical release "
@@ -441,8 +459,36 @@ bool CRenderManager::Configure()
 bool CRenderManager::ReconcileRendererForReplacement(const RendererFlushResult& result)
 {
   const RenderFlushRequest request{RenderFlushReason::RECONFIGURE};
-  ApplyRendererFlushResult(request, result);
-  return CountSlots(RenderSlotState::RETIRING) == 0;
+
+  {
+    std::unique_lock stateLock(m_statelock);
+    std::unique_lock presentationLock(m_presentlock);
+    std::unique_lock dataLock(m_datalock);
+
+    ApplyRendererFlushResult(request, result);
+
+    if (!HasUnresolvedPhysicalOwnership())
+      return true;
+  }
+
+  CBaseRenderer* renderer{nullptr};
+  {
+    std::unique_lock stateLock(m_statelock);
+    renderer = m_pRenderer;
+  }
+
+  // The caller holds m_rendererLifecycleMutex. No manager state,
+  // presentation or data lock is held across this renderer operation.
+  DrainRendererRetirementNotifications(renderer);
+
+  {
+    std::unique_lock stateLock(m_statelock);
+    std::unique_lock presentationLock(m_presentlock);
+    std::unique_lock dataLock(m_datalock);
+
+    CompleteRetiringFramesFromFlushResult(result);
+    return !HasUnresolvedPhysicalOwnership();
+  }
 }
 
 void CRenderManager::SetConfigurationResult(bool configured)
@@ -518,6 +564,7 @@ void CRenderManager::FrameMove()
 
   std::vector<PresentationFrame> backendReleaseCandidates;
   std::vector<RendererReleaseAttempt> backendReleaseAttempts;
+  bool hasRetirementNotifications{false};
 
   {
     std::unique_lock lock2(m_presentlock);
@@ -595,9 +642,15 @@ void CRenderManager::FrameMove()
         continue;
       }
 
+      if (slot.retirementNotificationPending)
+        hasRetirementNotifications = true;
+
       if (retiringFrame.submissionDisposition ==
           RendererSubmissionDisposition::CALLER_RETAINED)
       {
+        if (slot.retirementNotificationPending)
+          continue;
+
         CLog::Log(LOGDEBUG,
                   "COLOR-RETIRE handle={} identity={}:{}:{} requested=yes "
                   "rendererRelease=not-required backendComplete=yes retained=none final=yes",
@@ -615,7 +668,7 @@ void CRenderManager::FrameMove()
     m_bRenderGUI = true;
   }
 
-  if (!backendReleaseCandidates.empty())
+  if (hasRetirementNotifications || !backendReleaseCandidates.empty())
   {
     std::unique_lock lifecycleLock(m_rendererLifecycleMutex);
 
@@ -625,12 +678,34 @@ void CRenderManager::FrameMove()
       renderer = m_pRenderer;
     }
 
+    DrainRendererRetirementNotifications(renderer);
+
     backendReleaseAttempts.reserve(backendReleaseCandidates.size());
     for (const PresentationFrame& frame : backendReleaseCandidates)
     {
+      bool releaseAuthorized{false};
+
+      {
+        std::unique_lock presentLock(m_presentlock);
+
+        const auto current =
+            GetSlotPresentation(frame.handle, RenderSlotState::RETIRING);
+
+        if (current.has_value() &&
+            !m_slots[frame.handle.index].retirementNotificationPending &&
+            m_backendHandles[frame.handle.index] == frame.handle)
+        {
+          releaseAuthorized = true;
+        }
+      }
+
+      if (!releaseAuthorized)
+        continue;
+
       const RendererReleaseStatus status =
           renderer ? renderer->TryReleaseBuffer(frame.handle)
                    : RendererReleaseStatus::BACKEND_ERROR;
+
       backendReleaseAttempts.push_back({frame, status});
     }
   }
@@ -887,6 +962,25 @@ bool CRenderManager::ReconcileRendererShutdown(size_t maxAttempts,
         return true;
     }
 
+    CBaseRenderer* renderer{nullptr};
+    {
+      std::unique_lock stateLock(m_statelock);
+      renderer = m_pRenderer;
+    }
+
+    DrainRendererRetirementNotifications(renderer);
+
+    {
+      std::unique_lock stateLock(m_statelock);
+      std::unique_lock presentationLock(m_presentlock);
+      std::unique_lock dataLock(m_datalock);
+
+      CompleteRetiringFramesFromFlushResult(result);
+
+      if (!HasUnresolvedPhysicalOwnership())
+        return true;
+    }
+
     if (attempt + 1 == maxAttempts || !waitForRetry())
       break;
   }
@@ -939,6 +1033,10 @@ bool CRenderManager::Flush(bool wait, const RenderFlushRequest& request)
   {
     CLog::Log(LOGDEBUG, "{} - flushing renderer", __FUNCTION__);
 
+    std::optional<RendererFlushResult> completedFlushResult;
+
+    {
+
   // fix deadlock on Windows only when is enabled 'Sync playback to display'
 #ifndef TARGET_WINDOWS
     CSingleExit exitlock(CServiceBroker::GetWinSystem()->GetGfxContext());
@@ -970,6 +1068,32 @@ bool CRenderManager::Flush(bool wait, const RenderFlushRequest& request)
                  request.AllowsBufferReuse());
 
       ApplyRendererFlushResult(request, flushResult);
+      completedFlushResult = flushResult;
+    }
+    }
+
+    // RetireFrame() is an external renderer operation. The state,
+    // presentation and data locks used above have now left scope.
+    if (completedFlushResult.has_value())
+    {
+      std::unique_lock lifecycleLock(m_rendererLifecycleMutex);
+
+      CBaseRenderer* renderer{nullptr};
+      {
+        std::unique_lock stateLock(m_statelock);
+        renderer = m_pRenderer;
+      }
+
+      DrainRendererRetirementNotifications(renderer);
+
+      // The flush result already contains generation-qualified physical
+      // completion evidence. Reconcile it only after logical retirement
+      // notification delivery has been acknowledged.
+      std::unique_lock stateLock(m_statelock);
+      std::unique_lock presentationLock(m_presentlock);
+      std::unique_lock dataLock(m_datalock);
+
+      CompleteRetiringFramesFromFlushResult(*completedFlushResult);
     }
   }
   else
@@ -3871,6 +3995,7 @@ void CRenderManager::CommitSlotTransition(const PresentationFrame& frame,
   {
     slot.presentation.reset();
     slot.retirementReason = RendererRetirementReason::NONE;
+    slot.retirementNotificationPending = false;
     slot.retireRequestedLogged = false;
     slot.retirePendingLogged = false;
   }
@@ -3940,6 +4065,7 @@ void CRenderManager::CommitSlotRetirement(const PresentationFrame& frame,
   }
 
   slot.retirementReason = reason;
+  slot.retirementNotificationPending = true;
 
   CLog::LogF(LOGDEBUG,
              "FRAMEOWNER retirement slot={} generation={} identity={}:{}:{} state={}->{} "
@@ -4648,6 +4774,113 @@ bool CRenderManager::RetirePresentationFrame(const PresentationFrame& frame,
   return true;
 }
 
+void CRenderManager::DrainRendererRetirementNotifications(CBaseRenderer* renderer)
+{
+  if (!renderer)
+    return;
+
+  struct RetirementNotification
+  {
+    PresentationFrame frame;
+    RendererRetirementReason reason{RendererRetirementReason::NONE};
+  };
+
+  std::vector<RetirementNotification> notifications;
+
+  {
+    std::unique_lock presentLock(m_presentlock);
+
+    for (int index = 1; index < m_QueueSize; ++index)
+    {
+      const RenderSlotRecord& slot = m_slots[index];
+
+      if (slot.state != RenderSlotState::RETIRING ||
+          !slot.retirementNotificationPending ||
+          !slot.presentation.has_value())
+      {
+        continue;
+      }
+
+      const PresentationFrame& frame = *slot.presentation;
+      const RenderFrameHandle& handle = frame.handle;
+
+      if (!handle.QueueIndexValid(m_QueueSize) ||
+          !handle.HasGeneration() ||
+          slot.retirementReason == RendererRetirementReason::NONE ||
+          m_backendHandles[index] != handle)
+      {
+        CLog::LogF(LOGERROR,
+                   "FRAMEOWNER invalid pending renderer retirement frame={} reason={}",
+                   frame.ToString(),
+                   RetirementReasonName(slot.retirementReason));
+        continue;
+      }
+
+      notifications.push_back({frame, slot.retirementReason});
+    }
+  }
+
+  // External renderer operation. The caller protects renderer lifetime,
+  // while no RenderManager state, presentation, or data lock is held.
+  for (const RetirementNotification& notification : notifications)
+    renderer->RetireFrame(notification.frame.handle, notification.reason);
+
+  if (notifications.empty())
+    return;
+
+  std::unique_lock presentLock(m_presentlock);
+
+  for (const RetirementNotification& notification : notifications)
+  {
+    const RenderFrameHandle& handle = notification.frame.handle;
+    const auto current =
+        GetSlotPresentation(handle, RenderSlotState::RETIRING);
+
+    if (!current.has_value() ||
+        current->handle != handle ||
+        current->identity.epoch != notification.frame.identity.epoch ||
+        current->identity.sequence != notification.frame.identity.sequence ||
+        current->identity.timelineGeneration !=
+            notification.frame.identity.timelineGeneration ||
+        m_backendHandles[handle.index] != handle)
+    {
+      CLog::LogF(LOGDEBUG,
+                 "FRAMEOWNER ignoring stale renderer retirement acknowledgement handle={}",
+                 handle.ToString());
+      continue;
+    }
+
+    RenderSlotRecord& slot = m_slots[handle.index];
+
+    if (!slot.retirementNotificationPending ||
+        slot.retirementReason != notification.reason)
+    {
+      continue;
+    }
+
+    slot.retirementNotificationPending = false;
+
+    CLog::LogF(LOGDEBUG,
+               "FRAMEOWNER renderer retirement notified handle={} reason={}",
+               handle.ToString(),
+               RetirementReasonName(notification.reason));
+
+    if (current->submissionDisposition ==
+        RendererSubmissionDisposition::CALLER_RETAINED)
+    {
+      CLog::Log(LOGDEBUG,
+                "COLOR-RETIRE handle={} identity={}:{}:{} requested=yes "
+                "rendererRelease=not-required backendComplete=yes retained=none final=yes",
+                handle.ToString(),
+                current->identity.epoch,
+                current->identity.sequence,
+                current->identity.timelineGeneration);
+
+      ReleaseRetiringFrame(*current);
+    }
+  }
+}
+
 bool CRenderManager::IsFlushSlotComplete(const RendererFlushResult& result,
                                          const RenderFrameHandle& handle) const
 {
@@ -4669,6 +4902,59 @@ bool CRenderManager::IsFlushSlotComplete(const RendererFlushResult& result,
   // the flush result explicitly reports terminal completion for this exact
   // slot generation.
   return false;
+}
+
+void CRenderManager::CompleteRetiringFramesFromFlushResult(
+    const RendererFlushResult& result)
+{
+  for (int index = 1; index < m_QueueSize; ++index)
+  {
+    const RenderSlotRecord& slot = m_slots[index];
+
+    if (slot.state != RenderSlotState::RETIRING)
+      continue;
+
+    if (!slot.presentation.has_value())
+    {
+      CLog::LogF(LOGERROR,
+                 "SLOTREGISTRY flush found RETIRING slot without presentation slot={}",
+                 index);
+      continue;
+    }
+
+    const PresentationFrame retiringFrame = *slot.presentation;
+    const RenderFrameHandle handle = retiringFrame.handle;
+
+    if (slot.retirementNotificationPending)
+    {
+      CLog::LogF(
+          LOGDEBUG,
+          "FLUSHRECONCILE awaiting renderer retirement notification frame={}",
+          retiringFrame.ToString());
+      continue;
+    }
+
+    if (retiringFrame.submissionDisposition ==
+            RendererSubmissionDisposition::BACKEND_RETAINED &&
+        !IsFlushSlotComplete(result, handle))
+    {
+      CLog::LogF(LOGWARNING,
+                 "FLUSHRECONCILE retained incomplete RETIRING frame={}",
+                 retiringFrame.ToString());
+      continue;
+    }
+
+    CLog::LogF(
+        LOGDEBUG,
+        "FLUSHRECONCILE completed RETIRING frame={} ownership={}",
+        retiringFrame.ToString(),
+        retiringFrame.submissionDisposition ==
+                RendererSubmissionDisposition::BACKEND_RETAINED
+            ? "backend-retained"
+            : "caller-retained");
+
+    ReleaseRetiringFrame(retiringFrame);
+  }
 }
 
 void CRenderManager::ApplyRendererFlushResult(const RenderFlushRequest& request,
@@ -4748,40 +5034,7 @@ void CRenderManager::ApplyRendererFlushResult(const RenderFlushRequest& request,
   apply(current, "CURRENT", true);
   PresentationFrame past = GetPastPresentation();
   apply(past, "PAST", false);
-  for (int index = 1; index < m_QueueSize; ++index)
-  {
-    const RenderSlotRecord& slot = m_slots[index];
-    if (slot.state != RenderSlotState::RETIRING)
-      continue;
-
-    if (!slot.presentation.has_value())
-    {
-      CLog::LogF(LOGERROR, "SLOTREGISTRY flush found RETIRING slot without presentation slot={}",
-                 index);
-      continue;
-    }
-
-    const PresentationFrame retiringFrame = *slot.presentation;
-    const RenderFrameHandle handle = retiringFrame.handle;
-
-    if (retiringFrame.submissionDisposition ==
-            RendererSubmissionDisposition::BACKEND_RETAINED &&
-        !IsFlushSlotComplete(result, handle))
-    {
-      CLog::LogF(LOGWARNING, "FLUSHRECONCILE retained incomplete RETIRING frame={}",
-                 retiringFrame.ToString());
-      continue;
-    }
-
-    CLog::LogF(LOGDEBUG, "FLUSHRECONCILE completed RETIRING frame={} ownership={}",
-               retiringFrame.ToString(),
-               retiringFrame.submissionDisposition ==
-                       RendererSubmissionDisposition::BACKEND_RETAINED
-                   ? "backend-retained"
-                   : "caller-retained");
-
-    ReleaseRetiringFrame(retiringFrame);
-  }
+  CompleteRetiringFramesFromFlushResult(result);
 }
 
 void CRenderManager::InvalidateBackendHandle(const RenderFrameHandle& handle)

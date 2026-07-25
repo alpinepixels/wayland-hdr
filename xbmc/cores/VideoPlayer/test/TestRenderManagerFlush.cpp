@@ -37,6 +37,12 @@ protected:
 class CTestSubmissionRenderer final : public CBaseRenderer
 {
 public:
+  struct RetirementNotification
+  {
+    RenderFrameHandle handle;
+    RendererRetirementReason reason{RendererRetirementReason::NONE};
+  };
+
   CTestSubmissionRenderer(
       RendererSubmissionStatus status,
       RendererSubmissionCapacity capacity,
@@ -76,6 +82,18 @@ public:
     return SubmitVideoPicture(picture, handle);
   }
   RendererSubmissionCapacity GetSubmissionCapacity() const override { return m_capacity; }
+
+  void RetireFrame(const RenderFrameHandle& handle,
+                   RendererRetirementReason reason) override
+  {
+    std::unique_lock lock(operationMutex);
+    retirementNotifications.push_back({handle, reason});
+    retirementEntered = true;
+    operationCondition.notify_all();
+    operationCondition.wait(
+        lock, [this] { return !blockRetirement || allowRetirementReturn; });
+  }
+
   RendererReleaseStatus TryReleaseBuffer(const RenderFrameHandle& handle) override
   {
     releasedHandles.push_back(handle);
@@ -104,6 +122,13 @@ public:
     return operationCondition.wait_for(lock, timeout, [this] { return releaseEntered; });
   }
 
+  bool WaitForRetirementEntry(std::chrono::milliseconds timeout)
+  {
+    std::unique_lock lock(operationMutex);
+    return operationCondition.wait_for(
+        lock, timeout, [this] { return retirementEntered; });
+  }
+
   void AllowSubmissionReturn()
   {
     std::lock_guard lock(operationMutex);
@@ -115,6 +140,13 @@ public:
   {
     std::lock_guard lock(operationMutex);
     allowReleaseReturn = true;
+    operationCondition.notify_all();
+  }
+
+  void AllowRetirementReturn()
+  {
+    std::lock_guard lock(operationMutex);
+    allowRetirementReturn = true;
     operationCondition.notify_all();
   }
   KODI::VIDEO::RendererColorCapabilities GetColorCapabilities() const override
@@ -146,6 +178,9 @@ public:
   bool blockRelease{false};
   bool releaseEntered{false};
   bool allowReleaseReturn{false};
+  bool blockRetirement{false};
+  bool retirementEntered{false};
+  bool allowRetirementReturn{false};
 
   int configureCalls{0};
   int configChangedCalls{0};
@@ -155,6 +190,7 @@ public:
   KODI::VIDEO::RendererColorCapabilities colorCapabilities;
   std::deque<RendererReleaseStatus> releaseStatuses;
   std::vector<RenderFrameHandle> releasedHandles;
+  std::vector<RetirementNotification> retirementNotifications;
 
 private:
   const RendererSubmissionStatus m_status;
@@ -515,6 +551,39 @@ public:
     manager.ApplyRendererFlushResult(request, result);
   }
 
+  static void DrainRetirements(CRenderManager& manager, CBaseRenderer* renderer)
+  {
+    std::unique_lock lifecycleLock(manager.m_rendererLifecycleMutex);
+    manager.DrainRendererRetirementNotifications(renderer);
+  }
+
+  static void CompleteFlushRetirements(CRenderManager& manager,
+                                       const RendererFlushResult& result)
+  {
+    manager.CompleteRetiringFramesFromFlushResult(result);
+  }
+
+  static bool RetirePresentation(
+      CRenderManager& manager,
+      const CRenderManager::PresentationFrame& frame,
+      CRenderManager::RendererRetirementReason reason)
+  {
+    std::unique_lock lock(manager.m_presentlock);
+    return manager.RetirePresentationFrame(frame, reason);
+  }
+
+  static bool RetirementNotificationPending(
+      const CRenderManager& manager,
+      const RenderFrameHandle& handle)
+  {
+    const auto& slot = manager.m_slots[handle.index];
+
+    return slot.state == CRenderManager::RenderSlotState::RETIRING &&
+           slot.presentation.has_value() &&
+           slot.presentation->handle == handle &&
+           slot.retirementNotificationPending;
+  }
+
   static bool IsFree(const CRenderManager& manager, int index)
   {
     return manager.m_slots[index].state == CRenderManager::RenderSlotState::FREE &&
@@ -567,8 +636,10 @@ public:
     manager.m_nextPictureGeneration = generation;
   }
 
-  static bool ReconcileForReplacement(CRenderManager& manager, const RendererFlushResult& result)
+  static bool ReconcileForReplacement(CRenderManager& manager,
+                                      const RendererFlushResult& result)
   {
+    std::unique_lock lifecycleLock(manager.m_rendererLifecycleMutex);
     return manager.ReconcileRendererForReplacement(result);
   }
 
@@ -1678,7 +1749,12 @@ TEST(TestRenderManagerReconfigure, RetiresAllLogicalOwnersBeforeReplacement)
 {
   CDVDClock clock;
   CRenderManager manager(clock, nullptr);
+  CTestSubmissionRenderer renderer(
+      RendererSubmissionStatus::ACCEPTED,
+      RendererSubmissionCapacity::AVAILABLE,
+      RendererSubmissionDisposition::BACKEND_RETAINED);
   CTestRenderManagerFlushAccess::ConfigurePool(manager, 5);
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer));
   const auto queued = CTestRenderManagerFlushAccess::MakeFrame(1, 71);
   const auto current = CTestRenderManagerFlushAccess::MakeFrame(2, 72);
   const auto past = CTestRenderManagerFlushAccess::MakeFrame(3, 73);
@@ -1694,6 +1770,13 @@ TEST(TestRenderManagerReconfigure, RetiresAllLogicalOwnersBeforeReplacement)
   EXPECT_TRUE(CTestRenderManagerFlushAccess::ReconcileForReplacement(manager, complete));
   EXPECT_FALSE(CTestRenderManagerFlushAccess::HasPresentationReferences(manager));
   EXPECT_EQ(CTestRenderManagerFlushAccess::CountTransient(manager), 0);
+
+  ASSERT_EQ(renderer.retirementNotifications.size(), 3U);
+  EXPECT_EQ(renderer.retirementNotifications[0].handle, queued.handle);
+  EXPECT_EQ(renderer.retirementNotifications[1].handle, current.handle);
+  EXPECT_EQ(renderer.retirementNotifications[2].handle, past.handle);
+
+  CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
 }
 
 TEST(TestRenderManagerConfigure, MetadataOnlyDifferenceUsesExistingRenderer)
@@ -2546,6 +2629,55 @@ TEST(TestRenderManagerFlush, CallerRetainedRetirementBypassesBackendRelease)
   CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
 }
 
+TEST(TestRenderManagerFlush, LogicalRetirementNotifiesExactHandleAndReasonOnce)
+{
+  CDVDClock clock;
+  CTestRenderMsg playerPort;
+  CRenderManager manager(clock, &playerPort);
+  CTestSubmissionRenderer renderer(RendererSubmissionStatus::ACCEPTED,
+                                   RendererSubmissionCapacity::AVAILABLE,
+                                   RendererSubmissionDisposition::CALLER_RETAINED);
+
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 3);
+  CTestRenderManagerFlushAccess::ConfigureFastPath(
+      manager, &renderer, VideoPicture{}, 0, 3);
+
+  const auto frame = CTestRenderManagerFlushAccess::MakeFrame(
+      1, 10, 0.0, FS_NONE, CTestRenderManagerFlushAccess::SingleMethod(),
+      CRenderManager::PresentationRequestType::NORMAL,
+      CTestRenderManagerFlushAccess::SourceState(), {},
+      RendererSubmissionDisposition::CALLER_RETAINED);
+
+  CTestRenderManagerFlushAccess::SetQueued(manager, frame);
+
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::RetirePresentation(
+      manager, frame, RendererRetirementReason::PRESENTATION_RESET));
+
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::IsRetiring(manager, frame.handle));
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::RetirementNotificationPending(
+      manager, frame.handle));
+
+  manager.FrameMove();
+
+  ASSERT_EQ(renderer.retirementNotifications.size(), 1U);
+  EXPECT_EQ(renderer.retirementNotifications[0].handle, frame.handle);
+  EXPECT_EQ(renderer.retirementNotifications[0].reason,
+            RendererRetirementReason::PRESENTATION_RESET);
+
+  EXPECT_TRUE(renderer.releasedHandles.empty());
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsFree(
+      manager, frame.handle.index));
+
+  // Terminal completion removed the lifetime, so another frame move cannot
+  // duplicate the logical renderer notification.
+  manager.FrameMove();
+
+  EXPECT_EQ(renderer.retirementNotifications.size(), 1U);
+  EXPECT_TRUE(renderer.releasedHandles.empty());
+
+  CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
+}
+
 TEST(TestRenderManagerFlush, CallerRetainedFlushDoesNotRequireGpuCompletion)
 {
   CDVDClock clock;
@@ -2786,8 +2918,13 @@ TEST(TestRenderManagerFlush, TimelineInvalidationRetiresLogicalOwnersWhileAlloca
 TEST(TestRenderManagerFlush, ReconfigureRetiresOwnersAndRequiresPhysicalCompletion)
 {
   CDVDClock clock;
+  CTestSubmissionRenderer renderer(
+      RendererSubmissionStatus::ACCEPTED,
+      RendererSubmissionCapacity::AVAILABLE,
+      RendererSubmissionDisposition::BACKEND_RETAINED);
   CRenderManager manager(clock, nullptr);
   CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer));
 
   const auto current = CTestRenderManagerFlushAccess::MakeFrame(1, 25);
   CTestRenderManagerFlushAccess::SetCurrent(manager, current);
@@ -2798,14 +2935,35 @@ TEST(TestRenderManagerFlush, ReconfigureRetiresOwnersAndRequiresPhysicalCompleti
 
   EXPECT_FALSE(RenderFlushRequest{RenderFlushReason::RECONFIGURE}.AllowsBufferReuse());
   EXPECT_FALSE(CTestRenderManagerFlushAccess::HasPresentationReferences(manager));
+
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsRetiring(manager, current.handle));
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::RetirementNotificationPending(
+      manager, current.handle));
+
+  CTestRenderManagerFlushAccess::DrainRetirements(manager, &renderer);
+
+  ASSERT_EQ(renderer.retirementNotifications.size(), 1U);
+  EXPECT_EQ(renderer.retirementNotifications[0].handle, current.handle);
+  EXPECT_EQ(renderer.retirementNotifications[0].reason,
+            RendererRetirementReason::RENDERER_RECONFIGURE);
+
+  CTestRenderManagerFlushAccess::CompleteFlushRetirements(manager, result);
+
   EXPECT_TRUE(CTestRenderManagerFlushAccess::IsFree(manager, 1));
+
+  CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
 }
 
 TEST(TestRenderManagerFlush, ShutdownClosesAdmissionAndReconcilesAllOwners)
 {
   CDVDClock clock;
+  CTestSubmissionRenderer renderer(
+      RendererSubmissionStatus::ACCEPTED,
+      RendererSubmissionCapacity::AVAILABLE,
+      RendererSubmissionDisposition::BACKEND_RETAINED);
   CRenderManager manager(clock, nullptr);
   CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer));
 
   const auto current = CTestRenderManagerFlushAccess::MakeFrame(1, 27);
   CTestRenderManagerFlushAccess::SetCurrent(manager, current);
@@ -2816,8 +2974,24 @@ TEST(TestRenderManagerFlush, ShutdownClosesAdmissionAndReconcilesAllOwners)
 
   EXPECT_FALSE(RenderFlushRequest{RenderFlushReason::SHUTDOWN}.AllowsBufferReuse());
   EXPECT_FALSE(CTestRenderManagerFlushAccess::HasPresentationReferences(manager));
+
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsRetiring(manager, current.handle));
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::RetirementNotificationPending(
+      manager, current.handle));
+
+  CTestRenderManagerFlushAccess::DrainRetirements(manager, &renderer);
+
+  ASSERT_EQ(renderer.retirementNotifications.size(), 1U);
+  EXPECT_EQ(renderer.retirementNotifications[0].handle, current.handle);
+  EXPECT_EQ(renderer.retirementNotifications[0].reason,
+            RendererRetirementReason::SHUTDOWN);
+
+  CTestRenderManagerFlushAccess::CompleteFlushRetirements(manager, result);
+
   EXPECT_TRUE(CTestRenderManagerFlushAccess::IsFree(manager, 1));
   EXPECT_FALSE(manager.ReservePresentation({1, 28, 1}).has_value());
+
+  CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
 }
 
 TEST(TestRenderManagerFlush, CompletionForStaleGenerationDoesNotReleaseCurrentOwner)
@@ -2848,7 +3022,12 @@ TEST(TestRenderManagerShutdown, BoundedPollingCompletesBeforeRendererDeletion)
 {
   CDVDClock clock;
   CRenderManager manager(clock, nullptr);
+  auto* renderer = new CTestSubmissionRenderer(
+      RendererSubmissionStatus::ACCEPTED,
+      RendererSubmissionCapacity::AVAILABLE,
+      RendererSubmissionDisposition::BACKEND_RETAINED);
   CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, renderer));
   const auto frame = CTestRenderManagerFlushAccess::MakeFrame(1, 101);
   CTestRenderManagerFlushAccess::SetCurrent(manager, frame);
 
@@ -2931,7 +3110,12 @@ TEST(TestRenderManagerShutdown, SubmissionIsRetiredAfterAdmissionCloses)
 {
   CDVDClock clock;
   CRenderManager manager(clock, nullptr);
+  CTestSubmissionRenderer renderer(
+      RendererSubmissionStatus::ACCEPTED,
+      RendererSubmissionCapacity::AVAILABLE,
+      RendererSubmissionDisposition::BACKEND_RETAINED);
   CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer));
   const auto frame = CTestRenderManagerFlushAccess::MakeFrame(1, 131);
   CTestRenderManagerFlushAccess::SetSubmitting(manager, frame);
 
@@ -2942,6 +3126,13 @@ TEST(TestRenderManagerShutdown, SubmissionIsRetiredAfterAdmissionCloses)
 
   EXPECT_TRUE(CTestRenderManagerFlushAccess::IsFree(manager, 1));
   EXPECT_FALSE(manager.ReservePresentation({1, 132, 1}).has_value());
+
+  ASSERT_EQ(renderer.retirementNotifications.size(), 1U);
+  EXPECT_EQ(renderer.retirementNotifications[0].handle, frame.handle);
+  EXPECT_EQ(renderer.retirementNotifications[0].reason,
+            RendererRetirementReason::SHUTDOWN);
+
+  CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
 }
 
 TEST(TestRenderManagerShutdown, StaleCompletionCannotFinishNewerGeneration)
@@ -4796,6 +4987,60 @@ TEST(TestRenderManagerBackendBoundary,
 }
 
 TEST(TestRenderManagerBackendBoundary,
+     RendererRetirementAllowsAnotherThreadToAcquirePresentationLock)
+{
+  CDVDClock clock;
+  CTestRenderMsg playerPort;
+  CRenderManager manager(clock, &playerPort);
+  CTestSubmissionRenderer renderer(RendererSubmissionStatus::ACCEPTED,
+                                   RendererSubmissionCapacity::AVAILABLE,
+                                   RendererSubmissionDisposition::CALLER_RETAINED);
+  renderer.blockRetirement = true;
+
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 3);
+  CTestRenderManagerFlushAccess::ConfigureFastPath(
+      manager, &renderer, VideoPicture{}, 0, 3);
+
+  const auto frame = CTestRenderManagerFlushAccess::MakeFrame(
+      1, 390, 0.0, FS_NONE, CTestRenderManagerFlushAccess::SingleMethod(),
+      CRenderManager::PresentationRequestType::NORMAL,
+      CTestRenderManagerFlushAccess::SourceState(), {},
+      RendererSubmissionDisposition::CALLER_RETAINED);
+
+  CTestRenderManagerFlushAccess::SetQueued(manager, frame);
+
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::RetirePresentation(
+      manager, frame, RendererRetirementReason::PRESENTATION_RESET));
+
+  auto frameMove =
+      std::async(std::launch::async, [&]() { manager.FrameMove(); });
+
+  ASSERT_TRUE(renderer.WaitForRetirementEntry(std::chrono::seconds(1)));
+
+  auto admissionClose =
+      std::async(std::launch::async,
+                 [&]() { manager.ClosePresentationAdmission(); });
+
+  EXPECT_EQ(admissionClose.wait_for(std::chrono::seconds(1)),
+            std::future_status::ready);
+
+  renderer.AllowRetirementReturn();
+
+  frameMove.get();
+  admissionClose.get();
+
+  ASSERT_EQ(renderer.retirementNotifications.size(), 1U);
+  EXPECT_EQ(renderer.retirementNotifications[0].handle, frame.handle);
+  EXPECT_EQ(renderer.retirementNotifications[0].reason,
+            RendererRetirementReason::PRESENTATION_RESET);
+
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsFree(
+      manager, frame.handle.index));
+
+  CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
+}
+
+TEST(TestRenderManagerBackendBoundary,
      AdmissionClosureRevokesInFlightSubmissionAuthorization)
 {
   CDVDClock clock;
@@ -4843,6 +5088,12 @@ TEST(TestRenderManagerBackendBoundary,
   EXPECT_EQ(CTestRenderManagerFlushAccess::QueuedCount(manager), 0U);
   EXPECT_FALSE(
       CTestRenderManagerFlushAccess::HasPresentationReferences(manager));
+
+  CTestRenderManagerFlushAccess::DrainRetirements(manager, &renderer);
+
+  ASSERT_FALSE(renderer.retirementNotifications.empty());
+  EXPECT_EQ(renderer.retirementNotifications.back().handle,
+            reservation->handle);
 
   RendererFlushResult completion;
   completion.slots.push_back(
@@ -4901,6 +5152,12 @@ TEST(TestRenderManagerBackendBoundary,
   EXPECT_EQ(CTestRenderManagerFlushAccess::QueuedCount(manager), 0U);
   EXPECT_FALSE(
       CTestRenderManagerFlushAccess::HasPresentationReferences(manager));
+
+  CTestRenderManagerFlushAccess::DrainRetirements(manager, &renderer);
+
+  ASSERT_FALSE(renderer.retirementNotifications.empty());
+  EXPECT_EQ(renderer.retirementNotifications.back().handle,
+            reservation->handle);
 
   RendererFlushResult completion;
   completion.slots.push_back(
@@ -4971,6 +5228,12 @@ TEST(TestRenderManagerBackendBoundary,
   EXPECT_FALSE(
       CTestRenderManagerFlushAccess::HasPresentationReferences(manager));
 
+  CTestRenderManagerFlushAccess::DrainRetirements(manager, &renderer);
+
+  ASSERT_FALSE(renderer.retirementNotifications.empty());
+  EXPECT_EQ(renderer.retirementNotifications.back().handle,
+            reservation->handle);
+
   RendererFlushResult completion;
   completion.slots.push_back(
       {reservation->handle.index, reservation->handle.generation,
@@ -5032,6 +5295,12 @@ TEST(TestRenderManagerBackendBoundary,
   EXPECT_TRUE(
       CTestRenderManagerFlushAccess::IsRetiring(manager, reservation->handle));
   EXPECT_EQ(CTestRenderManagerFlushAccess::QueuedCount(manager), 0U);
+
+  CTestRenderManagerFlushAccess::DrainRetirements(manager, &renderer);
+
+  ASSERT_FALSE(renderer.retirementNotifications.empty());
+  EXPECT_EQ(renderer.retirementNotifications.back().handle,
+            reservation->handle);
 
   RendererFlushResult completion;
   completion.slots.push_back(
@@ -5097,6 +5366,12 @@ TEST(TestRenderManagerBackendBoundary,
   EXPECT_EQ(CTestRenderManagerFlushAccess::QueuedCount(manager), 0U);
   EXPECT_FALSE(
       CTestRenderManagerFlushAccess::HasPresentationReferences(manager));
+
+  CTestRenderManagerFlushAccess::DrainRetirements(manager, &renderer);
+
+  ASSERT_FALSE(renderer.retirementNotifications.empty());
+  EXPECT_EQ(renderer.retirementNotifications.back().handle,
+            reservation->handle);
 
   RendererFlushResult completion;
   completion.slots.push_back(
@@ -5195,6 +5470,14 @@ TEST(TestRenderManagerSubmission, BackendRetainedRejectionRequiresExactRetiremen
       manager, reservation->handle));
   EXPECT_EQ(outcome.resources.retiringLifetimes, 1U);
   EXPECT_EQ(outcome.resources.logicalFreeSlots, 1U);
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::RetirementNotificationPending(
+      manager, reservation->handle));
+
+  CTestRenderManagerFlushAccess::DrainRetirements(manager, &renderer);
+
+  ASSERT_EQ(renderer.retirementNotifications.size(), 1U);
+  EXPECT_EQ(renderer.retirementNotifications[0].handle,
+            reservation->handle);
 
   RendererFlushResult staleCompletion;
   staleCompletion.slots.push_back(

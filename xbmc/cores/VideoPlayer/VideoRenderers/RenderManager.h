@@ -564,27 +564,16 @@ protected:
     STALE_GENERATION,
   };
 
-  enum class RendererRetirementReason
-  {
-    NONE,
-    SUBMISSION_REJECTED,
-    SUBMISSION_COMMIT_FAILED,
-    SUBMISSION_OVERTAKEN,
-    PRESENTATION_SUPERSEDED,
-    SCHEDULER_DROPPED,
-    BUFFER_STARVATION,
-    TIMELINE_INVALIDATION,
-    PRESENTATION_RESET,
-    RENDERER_RECONFIGURE,
-    SHUTDOWN,
-    OWNERSHIP_CONTAINMENT,
-  };
+  // Compatibility alias for existing RenderManager callers and tests. The
+  // renderer-facing contract owns the canonical retirement-reason type.
+  using RendererRetirementReason = ::RendererRetirementReason;
 
   struct RenderSlotRecord
   {
     RenderSlotState state{RenderSlotState::UNAVAILABLE};
     std::optional<PresentationFrame> presentation;
     RendererRetirementReason retirementReason{RendererRetirementReason::NONE};
+    bool retirementNotificationPending{false};
     bool retireRequestedLogged{false};
     bool retirePendingLogged{false};
   };
@@ -624,6 +613,8 @@ protected:
   PresentationSnapshot GetPresentationSnapshot() const;
   bool IsFlushSlotComplete(const RendererFlushResult& result,
                            const RenderFrameHandle& handle) const;
+  void DrainRendererRetirementNotifications(CBaseRenderer* renderer);
+  void CompleteRetiringFramesFromFlushResult(const RendererFlushResult& result);
   void ApplyRendererFlushResult(const RenderFlushRequest& request,
                                 const RendererFlushResult& result);
   void LogFrameTransition(const char* from, const char* to, const PresentationFrame& frame) const;
