@@ -26,6 +26,8 @@ public:
   void ReleaseBuffer(int idx) override;
   bool ConfigChanged(const VideoPicture &picture) override;
   bool NeedBuffer(int idx) override;
+  RendererReleaseStatus TryReleaseBuffer(
+      const RenderFrameHandle& handle) override;
   RendererFlushResult FlushWithDisposition(bool saveBuffers) override;
 
   // Feature support
@@ -59,4 +61,5 @@ protected:
   VDPAU::CInteropState m_interopState;
   VDPAU::CVdpauTexture m_vdpauTextures[NUM_BUFFERS];
   GLsync m_fences[NUM_BUFFERS];
+  uint64_t m_fenceGenerations[NUM_BUFFERS]{};
 };

@@ -24,6 +24,8 @@ public:
   // Player functions
   void ReleaseBuffer(int idx) override;
   bool NeedBuffer(int idx) override;
+  RendererReleaseStatus TryReleaseBuffer(
+      const RenderFrameHandle& handle) override;
 
 protected:
   // hooks for hw dec renderer
@@ -43,6 +45,7 @@ protected:
     CVOpenGLESTextureRef m_textureUV;
     CVBufferRef m_videoBuffer;
     GLsync m_fence;
+    uint64_t m_fenceGeneration{0};
   };
   CRenderBuffer m_vtbBuffers[NUM_BUFFERS];
   CVEAGLContext m_glContext;

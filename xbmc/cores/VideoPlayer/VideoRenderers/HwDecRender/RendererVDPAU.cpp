@@ -63,6 +63,10 @@ bool CRendererVDPAU::Configure(const VideoPicture &picture, float fps, unsigned 
   {
     fence = {};
   }
+  for (auto& generation : m_fenceGenerations)
+  {
+    generation = 0;
+  }
 
   return CLinuxRendererGL::Configure(picture, fps, orientation);
 }
@@ -90,6 +94,7 @@ bool CRendererVDPAU::NeedBuffer(int idx)
     {
       glDeleteSync(m_fences[idx]);
       m_fences[idx] = {};
+      m_fenceGenerations[idx] = 0;
     }
     else
     {
@@ -98,6 +103,46 @@ bool CRendererVDPAU::NeedBuffer(int idx)
   }
 
   return false;
+}
+
+RendererReleaseStatus CRendererVDPAU::TryReleaseBuffer(
+    const RenderFrameHandle& handle)
+{
+  if (!handle.QueueIndexValid(NUM_BUFFERS) || !handle.HasGeneration())
+    return RendererReleaseStatus::INVALID_HANDLE;
+
+  const int idx = handle.index;
+  const CPictureBuffer& buf = m_buffers[idx];
+
+  if (buf.generation != handle.generation)
+    return RendererReleaseStatus::STALE_HANDLE;
+
+  if (m_fenceGenerations[idx] == 0)
+  {
+    if (glIsSync(m_fences[idx]))
+      return RendererReleaseStatus::SYNC_ERROR;
+
+    ReleaseBuffer(idx);
+    return RendererReleaseStatus::RELEASED;
+  }
+
+  if (m_fenceGenerations[idx] != handle.generation ||
+      !glIsSync(m_fences[idx]))
+  {
+    CLog::LogF(LOGERROR,
+               "FRAMEOWNER VDPAU terminal-release fence mismatch handle={} "
+               "fenceGeneration={} fenceValid={}",
+               handle.ToString(),
+               m_fenceGenerations[idx],
+               glIsSync(m_fences[idx]));
+    return RendererReleaseStatus::SYNC_ERROR;
+  }
+
+  if (NeedBuffer(idx))
+    return RendererReleaseStatus::PENDING;
+
+  ReleaseBuffer(idx);
+  return RendererReleaseStatus::RELEASED;
 }
 
 RendererFlushResult CRendererVDPAU::FlushWithDisposition(bool saveBuffers)
@@ -116,6 +161,7 @@ void CRendererVDPAU::ReleaseBuffer(int idx)
     glDeleteSync(m_fences[idx]);
     m_fences[idx] = {};
   }
+  m_fenceGenerations[idx] = 0;
   m_vdpauTextures[idx].Unmap();
   CLinuxRendererGL::ReleaseBuffer(idx);
 }
@@ -245,9 +291,12 @@ void CRendererVDPAU::AfterRenderHook(int idx, uint64_t generation)
   if (glIsSync(m_fences[idx]))
   {
     glDeleteSync(m_fences[idx]);
-    m_fences[idx] = None;
+    m_fences[idx] = {};
   }
+
+  m_fenceGenerations[idx] = 0;
   m_fences[idx] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+  m_fenceGenerations[idx] = generation;
 }
 
 bool CRendererVDPAU::CreateTexture(int index)

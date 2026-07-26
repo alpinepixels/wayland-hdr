@@ -45,6 +45,8 @@ public:
   bool ConfigChanged(const VideoPicture &picture) override;
   void ReleaseBuffer(int idx) override;
   bool NeedBuffer(int idx) override;
+  RendererReleaseStatus TryReleaseBuffer(
+      const RenderFrameHandle& handle) override;
 
 protected:
   bool LoadShadersHook() override;
@@ -66,5 +68,6 @@ protected:
   std::int32_t m_vaapiFourcc{};
   std::unique_ptr<VAAPI::CVaapiTexture> m_vaapiTextures[NUM_BUFFERS];
   std::array<std::unique_ptr<KODI::UTILS::EGL::CEGLFence>, NUM_BUFFERS> m_fences;
+  uint64_t m_fenceGenerations[NUM_BUFFERS]{};
   static VAAPI::IVaapiWinSystem *m_pWinSystem;
 };

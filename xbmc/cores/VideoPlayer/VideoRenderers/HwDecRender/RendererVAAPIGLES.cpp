@@ -318,7 +318,10 @@ bool CRendererVAAPIGLES::UploadTexture(int index)
 void CRendererVAAPIGLES::AfterRenderHook(int index, uint64_t generation)
 {
   if (m_fences[index])
+  {
     m_fences[index]->CreateFence();
+    m_fenceGenerations[index] = generation;
+  }
 }
 
 bool CRendererVAAPIGLES::NeedBuffer(int index)
@@ -329,10 +332,50 @@ bool CRendererVAAPIGLES::NeedBuffer(int index)
   return false;
 }
 
+RendererReleaseStatus CRendererVAAPIGLES::TryReleaseBuffer(
+    const RenderFrameHandle& handle)
+{
+  if (!handle.QueueIndexValid(NUM_BUFFERS) || !handle.HasGeneration())
+    return RendererReleaseStatus::INVALID_HANDLE;
+
+  const int idx = handle.index;
+  const CPictureBuffer& buf = m_buffers[idx];
+
+  if (buf.generation != handle.generation)
+    return RendererReleaseStatus::STALE_HANDLE;
+
+  if (m_fenceGenerations[idx] == 0)
+  {
+    return CLinuxRendererGLES::ReleaseBuffer(handle)
+               ? RendererReleaseStatus::RELEASED
+               : RendererReleaseStatus::BACKEND_ERROR;
+  }
+
+  if (m_fenceGenerations[idx] != handle.generation || !m_fences[idx])
+  {
+    CLog::LogF(LOGERROR,
+               "FRAMEOWNER VAAPI GLES terminal-release fence mismatch "
+               "handle={} fenceGeneration={} fence={}",
+               handle.ToString(),
+               m_fenceGenerations[idx],
+               m_fences[idx] ? "present" : "missing");
+    return RendererReleaseStatus::SYNC_ERROR;
+  }
+
+  if (NeedBuffer(idx))
+    return RendererReleaseStatus::PENDING;
+
+  return CLinuxRendererGLES::ReleaseBuffer(handle)
+             ? RendererReleaseStatus::RELEASED
+             : RendererReleaseStatus::BACKEND_ERROR;
+}
+
 void CRendererVAAPIGLES::ReleaseBuffer(int index)
 {
   if (m_fences[index])
     m_fences[index]->DestroyFence();
+
+  m_fenceGenerations[index] = 0;
 
   if (m_isVAAPIBuffer)
   {

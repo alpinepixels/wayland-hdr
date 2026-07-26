@@ -62,6 +62,7 @@ CRendererVTB::CRendererVTB()
     buf.m_textureUV = nullptr;
     buf.m_videoBuffer = nullptr;
     buf.m_fence = nullptr;
+    buf.m_fenceGeneration = 0;
   }
 }
 
@@ -80,13 +81,16 @@ void CRendererVTB::ReleaseBuffer(int idx)
 {
   CPictureBuffer &buf = m_buffers[idx];
   CRenderBuffer &renderBuf = m_vtbBuffers[idx];
+
+  if (renderBuf.m_fence && glIsSyncAPPLE(renderBuf.m_fence))
+  {
+    glDeleteSyncAPPLE(renderBuf.m_fence);
+    renderBuf.m_fence = 0;
+  }
+  renderBuf.m_fenceGeneration = 0;
+
   if (buf.videoBuffer)
   {
-    if (renderBuf.m_fence && glIsSyncAPPLE(renderBuf.m_fence))
-    {
-      glDeleteSyncAPPLE(renderBuf.m_fence);
-      renderBuf.m_fence = 0;
-    }
     buf.videoBuffer->Release();
     buf.videoBuffer = nullptr;
   }
@@ -249,7 +253,11 @@ void CRendererVTB::AfterRenderHook(int idx, uint64_t generation)
   {
     glDeleteSyncAPPLE(renderBuf.m_fence);
   }
+
+  renderBuf.m_fence = 0;
+  renderBuf.m_fenceGeneration = 0;
   renderBuf.m_fence = glFenceSyncAPPLE(GL_SYNC_GPU_COMMANDS_COMPLETE_APPLE, 0);
+  renderBuf.m_fenceGeneration = generation;
 }
 
 bool CRendererVTB::NeedBuffer(int idx)
@@ -264,5 +272,46 @@ bool CRendererVTB::NeedBuffer(int idx)
   }
 
   return false;
+}
+
+RendererReleaseStatus CRendererVTB::TryReleaseBuffer(
+    const RenderFrameHandle& handle)
+{
+  if (!handle.QueueIndexValid(NUM_BUFFERS) || !handle.HasGeneration())
+    return RendererReleaseStatus::INVALID_HANDLE;
+
+  const int idx = handle.index;
+  const CPictureBuffer& buf = m_buffers[idx];
+  const CRenderBuffer& renderBuf = m_vtbBuffers[idx];
+
+  if (buf.generation != handle.generation)
+    return RendererReleaseStatus::STALE_HANDLE;
+
+  if (renderBuf.m_fenceGeneration == 0)
+  {
+    return CLinuxRendererGLES::ReleaseBuffer(handle)
+               ? RendererReleaseStatus::RELEASED
+               : RendererReleaseStatus::BACKEND_ERROR;
+  }
+
+  if (renderBuf.m_fenceGeneration != handle.generation ||
+      !renderBuf.m_fence ||
+      !glIsSyncAPPLE(renderBuf.m_fence))
+  {
+    CLog::LogF(LOGERROR,
+               "FRAMEOWNER VTB GLES terminal-release fence mismatch "
+               "handle={} fenceGeneration={} fenceValid={}",
+               handle.ToString(),
+               renderBuf.m_fenceGeneration,
+               renderBuf.m_fence && glIsSyncAPPLE(renderBuf.m_fence));
+    return RendererReleaseStatus::SYNC_ERROR;
+  }
+
+  if (NeedBuffer(idx))
+    return RendererReleaseStatus::PENDING;
+
+  return CLinuxRendererGLES::ReleaseBuffer(handle)
+             ? RendererReleaseStatus::RELEASED
+             : RendererReleaseStatus::BACKEND_ERROR;
 }
 
