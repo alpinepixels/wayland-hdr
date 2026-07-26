@@ -48,6 +48,7 @@ CRendererVTB::~CRendererVTB()
 void CRendererVTB::ReleaseBuffer(int idx)
 {
   CPictureBuffer& buf = m_buffers[idx];
+  m_fenceGenerations[idx] = 0;
   if (buf.videoBuffer)
   {
     VTB::CVideoBufferVTB* vb =
@@ -199,19 +200,25 @@ bool CRendererVTB::UploadTexture(int index)
 
 void CRendererVTB::AfterRenderHook(int idx, uint64_t generation)
 {
-  CPictureBuffer &buf = m_buffers[idx];
-  VTB::CVideoBufferVTB *vb = dynamic_cast<VTB::CVideoBufferVTB*>(buf.videoBuffer);
+  CPictureBuffer& buf = m_buffers[idx];
+
+  // This exact renderer generation reached GPU submission. Preserve that fact
+  // independently of whether APPLE fence creation succeeds.
+  m_fenceGenerations[idx] = generation;
+
+  VTB::CVideoBufferVTB* vb =
+      dynamic_cast<VTB::CVideoBufferVTB*>(buf.videoBuffer);
   if (!vb)
-  {
     return;
-  }
 
   if (vb->m_fence && glIsFenceAPPLE(vb->m_fence))
-  {
     glDeleteFencesAPPLE(1, &vb->m_fence);
-  }
+
+  vb->m_fence = 0;
   glGenFencesAPPLE(1, &vb->m_fence);
-  glSetFenceAPPLE(vb->m_fence);
+
+  if (vb->m_fence)
+    glSetFenceAPPLE(vb->m_fence);
 }
 
 bool CRendererVTB::NeedBuffer(int idx)
@@ -230,4 +237,55 @@ bool CRendererVTB::NeedBuffer(int idx)
   }
 
   return false;
+}
+
+RendererReleaseStatus CRendererVTB::TryReleaseBuffer(
+    const RenderFrameHandle& handle)
+{
+  if (!handle.QueueIndexValid(NUM_BUFFERS) || !handle.HasGeneration())
+    return RendererReleaseStatus::INVALID_HANDLE;
+
+  const int idx = handle.index;
+  const CPictureBuffer& buf = m_buffers[idx];
+
+  if (buf.generation != handle.generation)
+    return RendererReleaseStatus::STALE_HANDLE;
+
+  if (m_fenceGenerations[idx] == 0)
+  {
+    return CLinuxRendererGL::ReleaseBuffer(handle)
+               ? RendererReleaseStatus::RELEASED
+               : RendererReleaseStatus::BACKEND_ERROR;
+  }
+
+  if (m_fenceGenerations[idx] != handle.generation)
+  {
+    CLog::LogF(LOGERROR,
+               "FRAMEOWNER VTB GL terminal-release fence-generation mismatch "
+               "handle={} fenceGeneration={}",
+               handle.ToString(),
+               m_fenceGenerations[idx]);
+    return RendererReleaseStatus::SYNC_ERROR;
+  }
+
+  VTB::CVideoBufferVTB* vb =
+      dynamic_cast<VTB::CVideoBufferVTB*>(buf.videoBuffer);
+
+  if (!vb || !vb->m_fence || !glIsFenceAPPLE(vb->m_fence))
+  {
+    CLog::LogF(LOGERROR,
+               "FRAMEOWNER VTB GL terminal-release missing expected fence "
+               "handle={} fenceGeneration={} fenceValid={}",
+               handle.ToString(),
+               m_fenceGenerations[idx],
+               vb && vb->m_fence && glIsFenceAPPLE(vb->m_fence));
+    return RendererReleaseStatus::SYNC_ERROR;
+  }
+
+  if (!glTestFenceAPPLE(vb->m_fence))
+    return RendererReleaseStatus::PENDING;
+
+  return CLinuxRendererGL::ReleaseBuffer(handle)
+             ? RendererReleaseStatus::RELEASED
+             : RendererReleaseStatus::BACKEND_ERROR;
 }

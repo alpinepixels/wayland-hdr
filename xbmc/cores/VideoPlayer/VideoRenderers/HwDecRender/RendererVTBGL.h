@@ -24,6 +24,8 @@ public:
   void ReleaseBuffer(int idx) override;
   bool NeedBuffer(int idx) override;
 
+  RendererReleaseStatus TryReleaseBuffer(
+      const RenderFrameHandle& handle) override;
 protected:
   bool LoadShadersHook() override;
   void AfterRenderHook(int idx, uint64_t generation) override;
@@ -37,5 +39,8 @@ protected:
   // VTB texture storage is rebound to the submitted frame's IOSurface and is
   // therefore generation-bound rather than reusable allocation.
   bool CanSaveBuffers() override { return false; }
+
+  uint64_t m_fenceGenerations[NUM_BUFFERS]{};
+
 };
 

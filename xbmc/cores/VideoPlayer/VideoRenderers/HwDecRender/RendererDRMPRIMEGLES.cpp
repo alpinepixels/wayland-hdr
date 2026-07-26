@@ -357,7 +357,7 @@ RendererFlushResult CRendererDRMPRIMEGLES::FlushWithDisposition(
     disposition.index = i;
     disposition.generation = buffer.generation;
 
-    const bool hasFence = buffer.fence != nullptr;
+    const bool hasFence = buffer.fence && buffer.fence->IsValid();
     const bool fenceSignaled = hasFence && buffer.fence->IsSignaled();
     if (DRMPRIME::GLESReleaseComplete(buffer.generation, buffer.fenceGeneration,
                                      hasFence, fenceSignaled))
@@ -427,8 +427,10 @@ bool CRendererDRMPRIMEGLES::ReleaseBuffer(const RenderFrameHandle& handle)
 bool CRendererDRMPRIMEGLES::NeedBuffer(int index)
 {
   const BUFFER& buffer = m_buffers[index];
+
   return buffer.fenceGeneration != 0 &&
-         (!buffer.fence || !buffer.fence->IsSignaled());
+         (!buffer.fence || !buffer.fence->IsValid() ||
+          !buffer.fence->IsSignaled());
 }
 
 RendererReleaseStatus CRendererDRMPRIMEGLES::TryReleaseBuffer(const RenderFrameHandle& handle)
@@ -454,7 +456,9 @@ RendererReleaseStatus CRendererDRMPRIMEGLES::TryReleaseBuffer(const RenderFrameH
     return ReleaseBuffer(handle) ? RendererReleaseStatus::RELEASED
                                  : RendererReleaseStatus::BACKEND_ERROR;
 
-  if (buf.fenceGeneration != handle.generation || !buf.fence)
+  if (buf.fenceGeneration != handle.generation ||
+      !buf.fence ||
+      !buf.fence->IsValid())
   {
     CLog::LogF(LOGERROR,
                "FRAMEOWNER DRMPRIME GLES terminal-release fence mismatch handle={} "
@@ -719,9 +723,32 @@ void CRendererDRMPRIMEGLES::Render(unsigned int flags, int index)
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, 0);
 
-    buf.fence->DestroyFence();
-    buf.fence->CreateFence();
+    // Record the requirement before attempting fence creation. If creation
+    // fails, terminal release must retain this generation as SYNC_ERROR.
     buf.fenceGeneration = buf.generation;
+
+    if (!buf.fence)
+    {
+      CLog::LogF(LOGERROR,
+                 "FRAMEOWNER DRMPRIME GLES missing fence wrapper handle={}:{}",
+                 index,
+                 buf.generation);
+    }
+    else
+    {
+      buf.fence->DestroyFence();
+      try
+      {
+        buf.fence->CreateFence();
+      }
+      catch (...)
+      {
+        CLog::LogF(LOGERROR,
+                   "FRAMEOWNER DRMPRIME GLES fence creation failed handle={}:{}",
+                   index,
+                   buf.generation);
+      }
+    }
     return;
   }
 
@@ -809,9 +836,32 @@ void CRendererDRMPRIMEGLES::Render(unsigned int flags, int index)
 
   glBindTexture(GL_TEXTURE_EXTERNAL_OES, 0);
 
-  buf.fence->DestroyFence();
-  buf.fence->CreateFence();
+  // Record the requirement before attempting fence creation. If creation
+  // fails, terminal release must retain this generation as SYNC_ERROR.
   buf.fenceGeneration = buf.generation;
+
+  if (!buf.fence)
+  {
+    CLog::LogF(LOGERROR,
+               "FRAMEOWNER DRMPRIME GLES missing fence wrapper handle={}:{}",
+               index,
+               buf.generation);
+  }
+  else
+  {
+    buf.fence->DestroyFence();
+    try
+    {
+      buf.fence->CreateFence();
+    }
+    catch (...)
+    {
+      CLog::LogF(LOGERROR,
+                 "FRAMEOWNER DRMPRIME GLES fence creation failed handle={}:{}",
+                 index,
+                 buf.generation);
+    }
+  }
 }
 
 bool CRendererDRMPRIMEGLES::Supports(ERENDERFEATURE feature) const

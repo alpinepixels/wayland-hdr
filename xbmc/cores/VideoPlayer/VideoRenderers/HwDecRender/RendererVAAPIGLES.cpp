@@ -317,19 +317,43 @@ bool CRendererVAAPIGLES::UploadTexture(int index)
 
 void CRendererVAAPIGLES::AfterRenderHook(int index, uint64_t generation)
 {
-  if (m_fences[index])
+  // A non-zero generation means this exact frame submitted GPU work and
+  // therefore requires valid synchronization evidence before release.
+  m_fenceGenerations[index] = generation;
+
+  if (!m_fences[index])
+  {
+    CLog::LogF(LOGERROR,
+               "FRAMEOWNER VAAPI GLES missing fence wrapper handle={}:{}",
+               index,
+               generation);
+    return;
+  }
+
+  m_fences[index]->DestroyFence();
+
+  try
   {
     m_fences[index]->CreateFence();
-    m_fenceGenerations[index] = generation;
+  }
+  catch (...)
+  {
+    // Keep m_fenceGenerations set. Terminal release must report SYNC_ERROR,
+    // not reinterpret failed fence creation as "no GPU work submitted".
+    CLog::LogF(LOGERROR,
+               "FRAMEOWNER VAAPI GLES fence creation failed handle={}:{}",
+               index,
+               generation);
   }
 }
 
 bool CRendererVAAPIGLES::NeedBuffer(int index)
 {
-  if (m_fences[index])
-    return !m_fences[index]->IsSignaled();
+  if (m_fenceGenerations[index] == 0)
+    return false;
 
-  return false;
+  return !m_fences[index] || !m_fences[index]->IsValid() ||
+         !m_fences[index]->IsSignaled();
 }
 
 RendererReleaseStatus CRendererVAAPIGLES::TryReleaseBuffer(
@@ -351,7 +375,9 @@ RendererReleaseStatus CRendererVAAPIGLES::TryReleaseBuffer(
                : RendererReleaseStatus::BACKEND_ERROR;
   }
 
-  if (m_fenceGenerations[idx] != handle.generation || !m_fences[idx])
+  if (m_fenceGenerations[idx] != handle.generation ||
+      !m_fences[idx] ||
+      !m_fences[idx]->IsValid())
   {
     CLog::LogF(LOGERROR,
                "FRAMEOWNER VAAPI GLES terminal-release fence mismatch "
