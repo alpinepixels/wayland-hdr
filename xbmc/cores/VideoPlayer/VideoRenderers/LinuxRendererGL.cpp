@@ -1765,12 +1765,14 @@ void CLinuxRendererGL::RenderSinglePass(int index, int field)
   ReportRenderMethodChanged(RENDER_METHOD_GLSL);
 }
 
+#ifdef HAVE_LIBPLACEBO
 bool CLinuxRendererGL::ShouldExecuteQualifiedColorRequest(const CPictureBuffer& buf) const
 {
   return buf.colorRequest &&
          buf.colorRequest->scanMode == KODI::VIDEO::SourceScanMode::PROGRESSIVE &&
          m_currentField == FIELD_FULL;
 }
+#endif
 
 void CLinuxRendererGL::RenderSinglePassLegacy(int index, int field)
 {

@@ -26,8 +26,10 @@ set(HEADERS BaseRenderer.h
 
 if(TARGET ${APP_NAME_LC}::LibPlacebo)
   list(APPEND SOURCES LibPlacebo/LibPlaceboUtils.cpp
-                      LibPlaceboLibav.c)
-  list(APPEND HEADERS LibPlacebo/LibPlaceboUtils.h)
+                      LibPlaceboLibav.c
+                      LinuxRendererGLColorTranslation.cpp)
+  list(APPEND HEADERS LibPlacebo/LibPlaceboUtils.h
+                      LinuxRendererGLColorTranslation.h)
 endif()
 
 if(CORE_SYSTEM_NAME STREQUAL windows OR CORE_SYSTEM_NAME STREQUAL windowsstore)
@@ -46,11 +48,9 @@ endif()
 
 if(TARGET ${APP_NAME_LC}::OpenGl)
   list(APPEND SOURCES LinuxRendererGL.cpp
-                      LinuxRendererGLColorTranslation.cpp
                       OverlayRendererGL.cpp
                       RenderCaptureGL.cpp)
   list(APPEND HEADERS LinuxRendererGL.h
-                      LinuxRendererGLColorTranslation.h
                       OverlayRendererGL.h
                       RenderCaptureGL.h
                       VideoColorRenderDiagnostics.h)
