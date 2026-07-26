@@ -515,12 +515,6 @@ std::optional<KODI::VIDEO::VideoColorRenderResult> CLinuxRendererGL::GetColorRen
 void CLinuxRendererGL::AddVideoPicture(const VideoPicture& picture, int index, uint64_t generation)
 {
   CPictureBuffer& buf = m_buffers[index];
-  CLog::LogF(LOGDEBUG,
-             "FRAMEOWNER renderer-add slot={} generation={} epoch={} sequence={} "
-             "packet={} timeline={}",
-             index, generation, picture.identity.epoch, picture.identity.sequence,
-             picture.sourcePacketSequence, picture.identity.timelineGeneration);
-
   if (buf.videoBuffer)
   {
     CLog::LogF(LOGERROR, "unreleased video buffer");
@@ -586,14 +580,6 @@ bool CLinuxRendererGL::ReleaseBuffer(int idx, uint64_t generation)
   }
 
   const CPictureBuffer& buf = m_buffers[idx];
-  CLog::LogF(LOGDEBUG,
-             "FRAMEOWNER release-check slot={} generation={} epoch={} sequence={} timeline={}",
-             idx,
-             generation,
-             buf.identity.epoch,
-             buf.identity.sequence,
-             buf.identity.timelineGeneration);
-
   if (buf.generation != generation)
   {
     CLog::LogF(LOGERROR,
@@ -2566,10 +2552,6 @@ bool CLinuxRendererGL::RenderCapture(
                m_buffers[handle.index].generation);
     return false;
   }
-
-  CLog::LogF(LOGDEBUG,
-             "FRAMEOWNER capture handle validated={}",
-             handle.ToString());
 
   return RenderCapture(handle.index, capture);
 }

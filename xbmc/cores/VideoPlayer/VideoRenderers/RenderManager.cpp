@@ -649,10 +649,6 @@ void CRenderManager::FrameMove()
 
   {
     std::unique_lock lock2(m_presentlock);
-    CLog::LogF(
-        LOGDEBUG, "FRAMEOWNER state queued={} retiring={} free={} current={} past={} step={}",
-        m_queued.size(), CountSlots(RenderSlotState::RETIRING), CountSlots(RenderSlotState::FREE),
-        m_current.ToString(), m_past.ToString(), m_presentstep);
     ++m_frameMoveCount;
 
     if (m_queued.empty())
@@ -664,16 +660,8 @@ void CRenderManager::FrameMove()
       m_presentTimer.Set(1000ms);
     }
 
-    CLog::LogF(LOGDEBUG, "FRAMEOWNER framemove queued={} retiring={} free={} presentstep={}",
-               m_queued.size(), CountSlots(RenderSlotState::RETIRING),
-               CountSlots(RenderSlotState::FREE), static_cast<int>(m_presentstep));
-
     if (m_presentstep == PRESENT_READY)
     {
-      CLog::LogF(LOGDEBUG, "FRAMEOWNER READY_TO_PREPARE current={} queued={} retiring={} free={}",
-                 m_current.ToString(), m_queued.size(), CountSlots(RenderSlotState::RETIRING),
-                 CountSlots(RenderSlotState::FREE));
-
       PrepareNextRender();
     }
 
@@ -813,50 +801,43 @@ void CRenderManager::FrameMove()
 
       RenderSlotRecord& slot = m_slots[handle.index];
 
+      const auto logRelease =
+          [&](int level, const char* action)
+          {
+            CLog::Log(
+                level,
+                "FRAMEOWNER lifecycle operation=terminal-release handle={} "
+                "identity={}:{}:{} state={} retirementReason={} "
+                "rendererGeneration={} releaseResult={} action={}",
+                handle.ToString(), current->identity.epoch,
+                current->identity.sequence,
+                current->identity.timelineGeneration,
+                RenderSlotStateName(slot.state),
+                RetirementReasonName(slot.retirementReason),
+                current->colorPolicy.rendererGeneration,
+                RendererReleaseStatusName(attempt.status), action);
+          };
+
       switch (attempt.status)
       {
         case RendererReleaseStatus::PENDING:
           if (!slot.retirePendingLogged)
           {
-            CLog::Log(LOGDEBUG,
-                      "COLOR-RETIRE handle={} identity={}:{}:{} requested=yes "
-                      "rendererRelease=accepted backendComplete=no retained=gpu-fence-pending "
-                      "final=no",
-                      handle.ToString(), current->identity.epoch, current->identity.sequence,
-                      current->identity.timelineGeneration);
+            logRelease(LOGDEBUG, "retain");
             slot.retirePendingLogged = true;
           }
           break;
 
         case RendererReleaseStatus::RELEASED:
-          CLog::Log(LOGDEBUG,
-                    "COLOR-RETIRE handle={} identity={}:{}:{} requested=yes "
-                    "rendererRelease=accepted backendComplete=yes retained=none final=yes",
-                    handle.ToString(), current->identity.epoch, current->identity.sequence,
-                    current->identity.timelineGeneration);
+          logRelease(LOGDEBUG, "release");
           ReleaseRetiringFrame(*current);
           break;
 
         case RendererReleaseStatus::STALE_HANDLE:
-          CLog::LogF(LOGERROR, "FRAMEOWNER terminal release refused stale handle slot={}",
-                     handle.ToString());
-          break;
-
         case RendererReleaseStatus::INVALID_HANDLE:
-          CLog::LogF(LOGERROR, "FRAMEOWNER terminal release refused invalid handle slot={}",
-                     handle.ToString());
-          break;
-
         case RendererReleaseStatus::SYNC_ERROR:
-          CLog::LogF(LOGERROR,
-                     "FRAMEOWNER terminal release synchronization error handle={} "
-                     "state=RETIRING action=retain",
-                     handle.ToString());
-          break;
-
         case RendererReleaseStatus::BACKEND_ERROR:
-          CLog::LogF(LOGERROR, "FRAMEOWNER terminal release backend error slot={}",
-                     handle.ToString());
+          logRelease(LOGERROR, "retain");
           break;
       }
     }
@@ -1778,10 +1759,6 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
 
   const PresentationSnapshot snapshot = GetPresentationSnapshot();
 
-  CLog::LogF(LOGDEBUG, "FRAMEOWNER RENDER_ENTER step={} gui={} current={} past={}",
-             static_cast<int>(snapshot.step), gui, snapshot.current.handle.ToString(),
-             snapshot.past.ToString());
-
   CSingleExit exitLock(CServiceBroker::GetWinSystem()->GetGfxContext());
 
   {
@@ -1899,10 +1876,6 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
     m_presentevent.notifyAll();
   }
 
-  const PresentationSnapshot exitSnapshot = GetPresentationSnapshot();
-  CLog::LogF(LOGDEBUG, "FRAMEOWNER RENDER_EXIT step={} current={} past={}",
-             static_cast<int>(exitSnapshot.step), exitSnapshot.current.handle.ToString(),
-             exitSnapshot.past.ToString());
 }
 
 bool CRenderManager::IsGuiLayer()
@@ -4069,6 +4042,51 @@ const char* CRenderManager::RetirementReasonName(RendererRetirementReason reason
   return "unknown";
 }
 
+const char* CRenderManager::RenderSlotStateName(RenderSlotState state)
+{
+  switch (state)
+  {
+    case RenderSlotState::UNAVAILABLE:
+      return "UNAVAILABLE";
+    case RenderSlotState::FREE:
+      return "FREE";
+    case RenderSlotState::SUBMITTING:
+      return "SUBMITTING";
+    case RenderSlotState::QUEUED:
+      return "QUEUED";
+    case RenderSlotState::PRESENT_CURRENT:
+      return "PRESENT_CURRENT";
+    case RenderSlotState::PRESENT_PAST:
+      return "PRESENT_PAST";
+    case RenderSlotState::RETIRING:
+      return "RETIRING";
+  }
+
+  return "UNKNOWN";
+}
+
+const char* CRenderManager::RendererReleaseStatusName(
+    RendererReleaseStatus status)
+{
+  switch (status)
+  {
+    case RendererReleaseStatus::PENDING:
+      return "PENDING";
+    case RendererReleaseStatus::RELEASED:
+      return "RELEASED";
+    case RendererReleaseStatus::STALE_HANDLE:
+      return "STALE_HANDLE";
+    case RendererReleaseStatus::INVALID_HANDLE:
+      return "INVALID_HANDLE";
+    case RendererReleaseStatus::SYNC_ERROR:
+      return "SYNC_ERROR";
+    case RendererReleaseStatus::BACKEND_ERROR:
+      return "BACKEND_ERROR";
+  }
+
+  return "UNKNOWN";
+}
+
 bool CRenderManager::IsSlotTransitionAllowed(RenderSlotState from, RenderSlotState to)
 {
   switch (from)
@@ -4204,16 +4222,15 @@ void CRenderManager::CommitSlotRetirement(const PresentationFrame& frame,
   slot.retirementReason = reason;
   slot.retirementNotificationPending = true;
 
-  CLog::LogF(LOGDEBUG,
-             "FRAMEOWNER retirement slot={} generation={} identity={}:{}:{} state={}->{} "
-             "reason={} timeline={} rendererGeneration={} displayGeneration={} "
-             "settingsGeneration={}",
-             frame.handle.index, frame.handle.generation, frame.identity.epoch,
-             frame.identity.sequence, frame.identity.timelineGeneration,
-             static_cast<int>(slot.state), static_cast<int>(RenderSlotState::RETIRING),
-             RetirementReasonName(reason), frame.identity.timelineGeneration,
-             frame.colorPolicy.rendererGeneration, frame.colorPolicy.displayGeneration,
-             frame.colorPolicy.settingsGeneration);
+  CLog::LogF(
+      LOGDEBUG,
+      "FRAMEOWNER lifecycle operation=retire handle={} identity={}:{}:{} "
+      "state={}->{} retirementReason={} rendererGeneration={} "
+      "releaseResult=not-requested action=retain",
+      frame.handle.ToString(), frame.identity.epoch, frame.identity.sequence,
+      frame.identity.timelineGeneration, RenderSlotStateName(slot.state),
+      RenderSlotStateName(RenderSlotState::RETIRING), RetirementReasonName(reason),
+      frame.colorPolicy.rendererGeneration);
 
   CommitSlotTransition(frame, RenderSlotState::RETIRING);
 }

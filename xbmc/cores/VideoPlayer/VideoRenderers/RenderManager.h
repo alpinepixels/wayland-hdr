@@ -642,6 +642,8 @@ protected:
 
   static const char* SlotTransitionReasonName(RenderSlotTransitionReason reason);
   static const char* RetirementReasonName(RendererRetirementReason reason);
+  static const char* RenderSlotStateName(RenderSlotState state);
+  static const char* RendererReleaseStatusName(RendererReleaseStatus status);
   static bool IsSlotTransitionAllowed(RenderSlotState from, RenderSlotState to);
   RenderSlotTransitionResult ValidateSlotTransition(
       const PresentationFrame& frame,
