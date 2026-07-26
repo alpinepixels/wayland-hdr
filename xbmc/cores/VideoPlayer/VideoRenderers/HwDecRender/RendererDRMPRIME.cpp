@@ -257,14 +257,16 @@ RendererFlushResult CRendererDRMPRIME::FlushWithDisposition(
     if (DRMPRIME::DirectReleaseComplete(handle, retainedByScanout))
     {
       ReleaseBuffer(i);
-      disposition.gpuComplete = true;
+      disposition.releaseStatus = RendererReleaseStatus::RELEASED;
     }
     else
     {
       // The video-layer bridge owns the framebuffer, GEM handles, descriptor,
       // and buffer reference until KMS scanout completion is established.
-      // There is no generation-qualified page-flip completion callback here,
-      // so keep the exact current lifetime pending rather than guessing.
+      // Retain exact asynchronous retirement responsibility rather than
+      // guessing that physical completion has occurred.
+      disposition.releaseStatus = RendererReleaseStatus::PENDING;
+      disposition.asynchronousRetirementAccepted = true;
       allComplete = false;
     }
 

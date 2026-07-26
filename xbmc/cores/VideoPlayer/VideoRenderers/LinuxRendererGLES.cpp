@@ -565,7 +565,7 @@ RendererFlushResult CLinuxRendererGLES::FlushWithDisposition(bool saveBuffers)
     RendererFlushSlotDisposition disposition;
     disposition.index = i;
     disposition.generation = m_buffers[i].generation;
-    disposition.gpuComplete = true;
+    disposition.releaseStatus = RendererReleaseStatus::RELEASED;
 
     DeleteTexture(i);
 

@@ -363,12 +363,25 @@ RendererFlushResult CRendererDRMPRIMEGLES::FlushWithDisposition(
                                      hasFence, fenceSignaled))
     {
       ReleaseBuffer(i);
-      disposition.gpuComplete = true;
+      disposition.releaseStatus = RendererReleaseStatus::RELEASED;
     }
     else
     {
-      // Keep the import, descriptor, retained buffer, fence, and generation
-      // intact until this exact generation's EGL fence proves GPU completion.
+      // A valid fence qualified by this exact generation is legitimate
+      // asynchronous retirement while it remains unsignaled. If physical
+      // work was expected but the fence is missing, invalid, or generation
+      // mismatched, report an explicit synchronization error instead.
+      if (buffer.generation != 0 &&
+          buffer.fenceGeneration == buffer.generation && hasFence)
+      {
+        disposition.releaseStatus = RendererReleaseStatus::PENDING;
+        disposition.asynchronousRetirementAccepted = true;
+      }
+      else
+      {
+        disposition.releaseStatus = RendererReleaseStatus::SYNC_ERROR;
+      }
+
       allComplete = false;
     }
 

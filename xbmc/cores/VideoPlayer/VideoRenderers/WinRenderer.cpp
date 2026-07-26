@@ -425,7 +425,6 @@ RendererFlushResult CWinRenderer::FlushWithDisposition(bool saveBuffers)
     disposition.bufferPreserved = result.buffersPreserved;
     disposition.texturePreserved = result.buffersPreserved;
     disposition.mappingPreserved = result.buffersPreserved;
-    disposition.gpuComplete = false;
 
     if (slot.generation != 0)
     {
@@ -433,8 +432,11 @@ RendererFlushResult CWinRenderer::FlushWithDisposition(bool saveBuffers)
       {
         /*
          * Buffer preservation is not terminal ownership completion.
-         * Keep the exact generation live.
+         * The renderer retains exact responsibility for this generation
+         * so completion may be established asynchronously later.
          */
+        disposition.releaseStatus = RendererReleaseStatus::PENDING;
+        disposition.asynchronousRetirementAccepted = true;
         allLiveGenerationsComplete = false;
       }
       else if (slot.gpuUseGeneration == 0)
@@ -443,7 +445,7 @@ RendererFlushResult CWinRenderer::FlushWithDisposition(bool saveBuffers)
          * The generation was accepted by the renderer but never consumed
          * by D3D. There is no GPU use to wait for.
          */
-        disposition.gpuComplete = true;
+        disposition.releaseStatus = RendererReleaseStatus::RELEASED;
       }
       else if (slot.gpuUseGeneration == slot.generation &&
                slot.gpuCompletionQuery)
@@ -455,18 +457,27 @@ RendererFlushResult CWinRenderer::FlushWithDisposition(bool saveBuffers)
 
         if (queryResult == S_OK)
         {
-          disposition.gpuComplete = true;
+          disposition.releaseStatus = RendererReleaseStatus::RELEASED;
         }
         else if (queryResult == S_FALSE)
         {
+          disposition.releaseStatus = RendererReleaseStatus::PENDING;
+          disposition.asynchronousRetirementAccepted = true;
           allLiveGenerationsComplete = false;
         }
-        else
+        else if (FAILED(queryResult))
         {
           CLog::LogF(
               LOGERROR,
               "FRAMEOWNER Windows flush completion query failed handle={}",
               RenderFrameHandle{index, slot.generation}.ToString());
+          disposition.releaseStatus = RendererReleaseStatus::SYNC_ERROR;
+          allLiveGenerationsComplete = false;
+        }
+        else
+        {
+          disposition.releaseStatus = RendererReleaseStatus::PENDING;
+          disposition.asynchronousRetirementAccepted = true;
           allLiveGenerationsComplete = false;
         }
       }
@@ -483,10 +494,11 @@ RendererFlushResult CWinRenderer::FlushWithDisposition(bool saveBuffers)
             RenderFrameHandle{index, slot.generation}.ToString(),
             slot.gpuUseGeneration,
             slot.gpuCompletionQuery ? "present" : "missing");
+        disposition.releaseStatus = RendererReleaseStatus::SYNC_ERROR;
         allLiveGenerationsComplete = false;
       }
 
-      if (disposition.gpuComplete)
+      if (disposition.releaseStatus == RendererReleaseStatus::RELEASED)
       {
         /*
          * Exact GPU completion has now been established. Release the inner
@@ -511,8 +523,8 @@ RendererFlushResult CWinRenderer::FlushWithDisposition(bool saveBuffers)
    * Only after every live generation has exact completion evidence may
    * CRendererBase::Flush(false) destroy/reset the inner render-buffer pool.
    *
-   * gpuIdle is backend-global diagnostic state only. RenderManager no longer
-   * accepts it as generation-qualified retirement evidence.
+   * gpuIdle is backend-global diagnostic state only. RenderManager does not
+   * accept it as generation-qualified retirement evidence.
    */
   if (!saveBuffers && allLiveGenerationsComplete)
     result.gpuIdle = m_renderer->Flush(false);

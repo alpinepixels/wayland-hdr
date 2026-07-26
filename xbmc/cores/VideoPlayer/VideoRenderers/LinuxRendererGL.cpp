@@ -843,7 +843,7 @@ RendererFlushResult CLinuxRendererGL::FlushWithDisposition(bool saveBuffers)
     m_plTargetGeneration[i] = 0;
 #endif
 
-    disposition.gpuComplete = true;
+    disposition.releaseStatus = RendererReleaseStatus::RELEASED;
     result.slots.emplace_back(disposition);
   }
 

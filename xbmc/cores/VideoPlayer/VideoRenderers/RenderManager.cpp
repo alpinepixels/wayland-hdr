@@ -1209,18 +1209,20 @@ bool CRenderManager::Flush(bool wait, const RenderFlushRequest& request)
           renderer->FlushWithDisposition(request);
 
       CLog::LogF(LOGDEBUG,
-                 "FLUSHRESULT buffersPreserved={} gpuIdle={} slots={}",
+                 "FLUSHRESULT buffersPreserved={} gpuIdle={} backendError={} slots={}",
                  flushResult.buffersPreserved, flushResult.gpuIdle,
-                 flushResult.slots.size());
+                 flushResult.backendError, flushResult.slots.size());
 
       for (const auto& slot : flushResult.slots)
       {
         CLog::LogF(
             LOGDEBUG,
-            "FLUSHSLOT index={} generation={} buffer={} texture={} mapping={} gpu={}",
+            "FLUSHSLOT index={} generation={} buffer={} texture={} mapping={} "
+            "releaseStatus={} asyncRetirement={}",
             slot.index, slot.generation, slot.bufferPreserved,
             slot.texturePreserved, slot.mappingPreserved,
-            slot.gpuComplete);
+            static_cast<int>(slot.releaseStatus),
+            slot.asynchronousRetirementAccepted);
       }
 
       CLog::LogF(LOGDEBUG, "FLUSHREQUEST reason={} reuse={}",
@@ -5032,7 +5034,7 @@ bool CRenderManager::IsFlushSlotComplete(const RendererFlushResult& result,
   {
     if (slot.index == handle.index && slot.generation == handle.generation)
     {
-      return slot.gpuComplete;
+      return slot.releaseStatus == RendererReleaseStatus::RELEASED;
     }
   }
 

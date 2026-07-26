@@ -32,25 +32,6 @@
 class CSetting;
 struct IntegerSettingOption;
 
-struct RendererFlushSlotDisposition
-{
-  int index = -1;
-  uint64_t generation = 0;
-
-  bool bufferPreserved = false;
-  bool texturePreserved = false;
-  bool mappingPreserved = false;
-  bool gpuComplete = false;
-};
-
-struct RendererFlushResult
-{
-  bool buffersPreserved = false;
-  bool gpuIdle = false;
-
-  std::vector<RendererFlushSlotDisposition> slots;
-};
-
 // Exact generation-qualified physical completion result.
 //
 // Only RELEASED normally establishes terminal physical completion for the
@@ -81,6 +62,41 @@ enum class RendererReleaseStatus
   // reason. This is not terminal completion.
   BACKEND_ERROR,
 };
+
+struct RendererFlushSlotDisposition
+{
+  int index = -1;
+  uint64_t generation = 0;
+
+  // Physical allocation disposition only. These flags never preserve
+  // RenderManager logical presentation ownership.
+  bool bufferPreserved = false;
+  bool texturePreserved = false;
+  bool mappingPreserved = false;
+
+  // Exact generation-qualified physical release state.
+  RendererReleaseStatus releaseStatus{RendererReleaseStatus::PENDING};
+
+  // True only when the renderer retained responsibility and sufficient
+  // exact-handle state to establish terminal completion asynchronously.
+  bool asynchronousRetirementAccepted = false;
+};
+
+struct RendererFlushResult
+{
+  // Physical allocation reuse only. This never preserves logical ownership.
+  bool buffersPreserved = false;
+
+  // Backend-global state is diagnostic only and is never sufficient to
+  // complete a generation-qualified retiring lifetime.
+  bool gpuIdle = false;
+
+  // Operation-wide backend failure not attributable solely to one slot.
+  bool backendError = false;
+
+  std::vector<RendererFlushSlotDisposition> slots;
+};
+
 
 // Describes why an exact generation-qualified frame lifetime has permanently
 // lost presentation authorisation. Retirement is logical only: it does not
