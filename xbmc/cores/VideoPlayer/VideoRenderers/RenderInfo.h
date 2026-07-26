@@ -27,16 +27,25 @@ struct CRenderInfo
   {
     max_buffer_size = 0;
     max_past_frames = 0;
+    max_future_frames = 0;
     opaque_pointer = nullptr;
     m_deintMethods.clear();
     formats.clear();
   }
   unsigned int max_buffer_size;
 
+  // Temporal presentation history consists of ordered, distinct presentation
+  // frames around the current frame. Each history record represents a
+  // different immutable decoded-frame identity and its own generation-qualified
+  // render handle; history is not multiple generations of one frame identity.
+  //
   // Maximum number of prior presentation frames the renderer may require
-  // concurrently with the current frame. Zero means the renderer does not
-  // consume retained presentation history.
+  // concurrently with the current frame. Zero means no past-frame requirement.
   unsigned int max_past_frames;
+
+  // Maximum number of future presentation frames the renderer may require
+  // concurrently with the current frame. Zero means no future-frame requirement.
+  unsigned int max_future_frames;
 
   // Supported pixel formats, can be called before configure
   std::vector<AVPixelFormat> formats;

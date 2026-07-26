@@ -626,6 +626,11 @@ public:
     return manager.IsPausedPresentationSatisfied(identity, request);
   }
 
+  static bool SupportsPresentationHistory(const CRenderInfo& info)
+  {
+    return CRenderManager::SupportsPresentationHistory(info);
+  }
+
   static uint64_t NextGeneration(const CRenderManager& manager)
   {
     return manager.m_nextPictureGeneration;
@@ -5111,10 +5116,13 @@ TEST(TestRenderManagerSchedulerBoundary, StructuredDiagnosticIsCompleteAndReadOn
   EXPECT_EQ(clock.GetTimingSnapshot().playbackStateGeneration, clockGeneration);
 }
 
-TEST(TestRenderManagerCapabilities, RenderInfoDefaultsToNoPastFrameRequirement)
+TEST(TestRenderManagerCapabilities, RenderInfoDefaultsToNoTemporalHistoryRequirement)
 {
   CRenderInfo info;
   EXPECT_EQ(info.max_past_frames, 0U);
+  EXPECT_EQ(info.max_future_frames, 0U);
+  EXPECT_TRUE(
+      CTestRenderManagerFlushAccess::SupportsPresentationHistory(info));
 }
 
 TEST(TestRenderManagerReservation, PresentationGenerationExhaustionIsFailureAtomic)
@@ -5154,9 +5162,34 @@ TEST(TestRenderManagerReservation, PresentationGenerationExhaustionIsFailureAtom
 TEST(TestRenderManagerCapabilities, CurrentPresentationModelProvidesOnePastFrame)
 {
   // The authoritative presentation model intentionally remains CURRENT plus
-  // at most one PAST frame. Renderer capability must not silently imply a
-  // deeper history contract.
+  // at most one PAST frame and no FUTURE presentation frame. Temporal history
+  // is a sequence of distinct PresentationFrame identities and handles, not
+  // multiple generations belonging to one decoded-frame identity.
   EXPECT_EQ(CRenderManager::PRESENTATION_PAST_FRAME_CAPACITY, 1U);
+  EXPECT_EQ(CRenderManager::PRESENTATION_FUTURE_FRAME_CAPACITY, 0U);
+
+  CRenderInfo supported;
+  supported.max_past_frames = 1;
+  supported.max_future_frames = 0;
+  EXPECT_TRUE(
+      CTestRenderManagerFlushAccess::SupportsPresentationHistory(supported));
+}
+
+TEST(TestRenderManagerCapabilities, UnsupportedTemporalHistoryIsRejected)
+{
+  CRenderInfo excessivePast;
+  excessivePast.max_past_frames = 2;
+  excessivePast.max_future_frames = 0;
+  EXPECT_FALSE(
+      CTestRenderManagerFlushAccess::SupportsPresentationHistory(
+          excessivePast));
+
+  CRenderInfo futureRequired;
+  futureRequired.max_past_frames = 1;
+  futureRequired.max_future_frames = 1;
+  EXPECT_FALSE(
+      CTestRenderManagerFlushAccess::SupportsPresentationHistory(
+          futureRequired));
 }
 
 TEST(TestRenderManagerResources, DistinguishesLogicalAndBackendCapacity)

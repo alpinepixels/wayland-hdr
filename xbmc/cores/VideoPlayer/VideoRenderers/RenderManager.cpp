@@ -435,8 +435,7 @@ bool CRenderManager::Configure()
     {
       info = configuredRenderer->GetRenderInfo();
 
-      historySupported =
-          info.max_past_frames <= PRESENTATION_PAST_FRAME_CAPACITY;
+      historySupported = SupportsPresentationHistory(info);
 
       if (historySupported)
       {
@@ -502,8 +501,10 @@ bool CRenderManager::Configure()
   {
     CLog::LogF(
         LOGERROR,
-        "renderer requires unsupported presentation history depth={} supported={}",
-        info.max_past_frames, PRESENTATION_PAST_FRAME_CAPACITY);
+        "renderer requires unsupported presentation history "
+        "requestedPast={} requestedFuture={} supportedPast={} supportedFuture={}",
+        info.max_past_frames, info.max_future_frames,
+        PRESENTATION_PAST_FRAME_CAPACITY, PRESENTATION_FUTURE_FRAME_CAPACITY);
     SetConfigurationResult(false);
     return false;
   }
@@ -2807,6 +2808,12 @@ void CRenderManager::ClosePresentationAdmission()
   m_acceptingPresentations = false;
   SetSchedulerLifecycleLocked(KODI::VIDEO::PresentationLifecycleState::SHUTDOWN);
   m_presentevent.notifyAll();
+}
+
+bool CRenderManager::SupportsPresentationHistory(const CRenderInfo& info)
+{
+  return info.max_past_frames <= PRESENTATION_PAST_FRAME_CAPACITY &&
+         info.max_future_frames <= PRESENTATION_FUTURE_FRAME_CAPACITY;
 }
 
 bool CRenderManager::IsPausedPresentationSatisfied(const VideoPictureIdentity& identity,

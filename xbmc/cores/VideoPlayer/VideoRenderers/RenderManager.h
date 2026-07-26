@@ -73,6 +73,7 @@ class CRenderManager
 
 public:
   static constexpr unsigned int PRESENTATION_PAST_FRAME_CAPACITY = 1;
+  static constexpr unsigned int PRESENTATION_FUTURE_FRAME_CAPACITY = 0;
 
   enum class BufferWaitResult
   {
@@ -632,6 +633,7 @@ protected:
   std::optional<PresentationFrame> GetSlotPresentation(const RenderFrameHandle& handle,
                                                        RenderSlotState expected) const;
   int CountSlots(RenderSlotState state) const;
+  static bool SupportsPresentationHistory(const CRenderInfo& info);
   bool IsPausedPresentationSatisfied(const VideoPictureIdentity& identity,
                                      PresentationRequestType request) const;
 
