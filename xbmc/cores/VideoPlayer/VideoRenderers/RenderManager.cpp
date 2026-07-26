@@ -1185,18 +1185,22 @@ bool CRenderManager::Flush(bool wait, const RenderFlushRequest& request)
       renderer = m_pRenderer;
       if (renderer)
       {
-        m_overlays.Flush();
-        m_debugRenderer.Flush();
-
-        // Revoke presentation authority before any external backend
-        // operation. Exact affected lifetimes remain RETIRING until
-        // generation-qualified physical completion is observed.
+        // Revoke presentation authority before any external helper or
+        // backend operation. Exact affected lifetimes remain RETIRING
+        // until generation-qualified physical completion is observed.
         PrepareRendererFlushLocked(request);
       }
     }
 
     if (renderer)
     {
+      // Overlay flushing may release GL/GLES-backed cached overlays and
+      // acquires the overlay renderer's own lock. Debug subtitle flushing
+      // is auxiliary renderer work. Neither belongs under authoritative
+      // RenderManager locks.
+      m_overlays.Flush();
+      m_debugRenderer.Flush();
+
       // Renderer lifetime remains stable through lifecycleLock, while
       // no RenderManager state, presentation, or data lock is held.
       DrainRendererRetirementNotifications(renderer);
