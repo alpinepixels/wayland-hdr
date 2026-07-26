@@ -4801,26 +4801,48 @@ bool CRenderManager::ReleaseRetiringFrame(const PresentationFrame& frame)
     return false;
   }
 
-  if (TransitionSlot(frame, RenderSlotState::RETIRING, RenderSlotState::FREE,
-                     RenderSlotTransitionReason::PHYSICAL_COMPLETION) !=
-      RenderSlotTransitionResult::SUCCESS)
+  const auto validation =
+      ValidateSlotTransition(frame, RenderSlotState::RETIRING, RenderSlotState::FREE,
+                             RenderSlotTransitionReason::PHYSICAL_COMPLETION);
+  if (validation != RenderSlotTransitionResult::SUCCESS)
   {
     CLog::LogF(LOGERROR, "SLOTREGISTRY terminal release refused frame={}", frame.ToString());
     return false;
   }
 
-  InvalidateBackendHandle(handle);
+  if (m_backendHandles[handle.index] != handle)
+  {
+    CLog::LogF(LOGERROR,
+               "SLOTREGISTRY terminal release backend mismatch slot={} incoming={} backend={}",
+               handle.index, handle.ToString(),
+               m_backendHandles[handle.index].ToString());
+    return false;
+  }
+
+  if (std::find(m_queued.begin(), m_queued.end(), handle) != m_queued.end() ||
+      m_current == handle || m_past == handle)
+  {
+    CLog::LogF(LOGERROR,
+               "SLOTREGISTRY terminal release still has presentation membership frame={}",
+               frame.ToString());
+    return false;
+  }
+
+  // Exact physical completion is committed as one authoritative ownership
+  // transaction. A slot must never become reusable while compatibility
+  // backend identity still names the retiring generation.
+  m_backendHandles[handle.index] = {};
+  CommitSlotTransition(frame, RenderSlotState::FREE);
+
   m_overlays.Release(handle.index);
 
   LogFrameTransition("RETIRING", "FREE", frame);
 
-
   if (!ValidateOwnershipState("terminal release after physical completion"))
-
     return false;
 
+  // Wake producers only after the exact terminal transaction has committed.
   m_presentevent.notifyAll();
-
 
   return true;
 }

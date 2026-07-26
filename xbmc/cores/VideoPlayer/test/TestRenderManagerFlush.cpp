@@ -1171,7 +1171,6 @@ public:
   static bool CompleteModelFrame(CRenderManager& manager,
                                  const CRenderManager::PresentationFrame& frame)
   {
-    manager.InvalidateBackendHandle(frame.handle);
     return manager.ReleaseRetiringFrame(frame);
   }
 
@@ -1374,6 +1373,46 @@ TEST(TestRenderManagerOwnershipTransaction,
       CTestRenderManagerFlushAccess::RetirementReason(
           manager, frame.handle.index),
       CTestRenderManagerFlushAccess::SupersededRetirementReason());
+}
+
+TEST(TestRenderManagerOwnershipTransaction,
+     BackendHandleMismatchCannotFreeRetiringGeneration)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+
+  const auto frame = CTestRenderManagerFlushAccess::MakeFrame(1, 908);
+  CTestRenderManagerFlushAccess::SetRetiring(manager, frame);
+
+  const RenderFrameHandle mismatchedBackend{1, 909};
+  CTestRenderManagerFlushAccess::SetBackendHandle(
+      manager, frame.handle.index, mismatchedBackend);
+
+  EXPECT_FALSE(
+      CTestRenderManagerFlushAccess::CompleteModelFrame(manager, frame));
+
+  EXPECT_EQ(
+      CTestRenderManagerFlushAccess::BackendHandle(
+          manager, frame.handle.index),
+      mismatchedBackend);
+  EXPECT_TRUE(
+      CTestRenderManagerFlushAccess::Retiring(manager, frame.handle)
+          .has_value());
+  EXPECT_FALSE(
+      CTestRenderManagerFlushAccess::IsFree(
+          manager, frame.handle.index));
+
+  // Restoring the exact physical identity permits the same retirement record
+  // to complete normally.
+  CTestRenderManagerFlushAccess::SetBackendHandle(
+      manager, frame.handle.index, frame.handle);
+
+  EXPECT_TRUE(
+      CTestRenderManagerFlushAccess::CompleteModelFrame(manager, frame));
+  EXPECT_TRUE(
+      CTestRenderManagerFlushAccess::IsFree(
+          manager, frame.handle.index));
 }
 
 TEST(TestRenderManagerOwnershipTransaction,
