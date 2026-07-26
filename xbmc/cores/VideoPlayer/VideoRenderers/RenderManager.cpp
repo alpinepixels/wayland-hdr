@@ -338,25 +338,32 @@ bool CRenderManager::Configure()
     CBaseRenderer* const renderer = m_pRenderer;
     const RenderFlushRequest request{RenderFlushReason::RECONFIGURE};
 
-    // Renderer flush and logical-retirement notification are external backend
-    // operations. Keep renderer lifetime authority, but drop all manager locks
-    // before crossing the renderer boundary.
+    // Revoke presentation authority before crossing the renderer boundary.
+    // This establishes the exact RETIRING set while m_presentlock is
+    // authoritative.
+    PrepareRendererFlushLocked(request);
+
     lock3.unlock();
     lock2.unlock();
     lock.unlock();
 
+    // Renderer lifetime remains stable through lifecycleLock. No manager
+    // state, presentation, or data lock is held across these backend calls.
+    DrainRendererRetirementNotifications(renderer);
+
     const RendererFlushResult flushResult =
         renderer->FlushWithDisposition(request);
-    const bool reconciled = ReconcileRendererForReplacement(flushResult);
 
-    // Restore the established manager lock order before mutating configuration
-    // state or deleting the old renderer.
+    const bool reconciled =
+        ReconcileRendererForReplacement(flushResult);
+
     lock.lock();
     lock2.lock();
     lock3.lock();
 
     if (!reconciled)
     {
+
       CLog::Log(LOGERROR,
                 "CRenderManager::Configure - renderer replacement deferred: physical release "
                 "is incomplete");
@@ -364,59 +371,150 @@ bool CRenderManager::Configure()
       return false;
     }
 
-    DeleteRenderer();
+    // Physical ownership is fully reconciled. Detach renderer publication
+    // while manager locks are authoritative, but perform backend
+    // destruction only after all manager locks have been released.
+    CBaseRenderer* rendererToDelete = m_pRenderer;
+    m_pRenderer = nullptr;
+    m_activeRenderMethod = RENDER_METHOD_AUTO;
+
+    lock3.unlock();
+    lock2.unlock();
+    lock.unlock();
+
+    delete rendererToDelete;
+
+    lock.lock();
+    lock2.lock();
+    lock3.lock();
   }
+
+  // Snapshot every input needed by backend configuration before dropping
+  // manager locks. The waiting caller may time out and clear
+  // m_pConfigPicture while renderer configuration is in progress.
+  if (!m_pConfigPicture)
+  {
+    SetConfigurationResult(false);
+    return false;
+  }
+
+  VideoPicture configPicture;
+  configPicture.CopyRef(*m_pConfigPicture);
+  const float configFps = m_fps;
+  const auto configOrientation = m_orientation;
+  const int configNumberBuffers = m_NumberBuffers;
+  const auto videoSettings = m_playerPort->GetVideoSettings();
+
+  lock3.unlock();
+  lock2.unlock();
+  lock.unlock();
+
+  // Renderer construction and configuration are backend operations.
+  // m_rendererLifecycleMutex remains held, but no RenderManager
+  // state/presentation/data lock crosses this boundary.
+  CBaseRenderer* configuredRenderer =
+      CreateRenderer(configPicture.videoBuffer);
+
+  bool result{false};
+  CRenderInfo info{};
+  int queueSize{0};
+  bool historySupported{true};
+  bool hasVideoPlane{false};
+
+  if (configuredRenderer)
+  {
+    configuredRenderer->SetRenderMethodChangedCallback(
+        [this](int method) { SetActiveRenderMethod(method); });
+    configuredRenderer->SetVideoSettings(videoSettings);
+
+    result =
+        configuredRenderer->Configure(configPicture, configFps,
+                                      configOrientation);
+
+    if (result)
+    {
+      info = configuredRenderer->GetRenderInfo();
+
+      historySupported =
+          info.max_past_frames <= PRESENTATION_PAST_FRAME_CAPACITY;
+
+      if (historySupported)
+      {
+        const int renderbuffers = info.max_buffer_size;
+        queueSize = renderbuffers;
+
+        if (configNumberBuffers > 0)
+          queueSize = std::min(configNumberBuffers, renderbuffers);
+
+        if (queueSize < 2)
+        {
+          queueSize = 2;
+          CLog::Log(
+              LOGWARNING,
+              "CRenderManager::Configure - queue size too small ({}, {}, {})",
+              queueSize, renderbuffers, configNumberBuffers);
+        }
+
+        configuredRenderer->SetBufferSize(queueSize);
+        configuredRenderer->Update();
+        hasVideoPlane = configuredRenderer->HasVideoPlane();
+      }
+    }
+  }
+
+  lock.lock();
+  lock2.lock();
+  lock3.lock();
+
+  // Revalidate the configuration transaction before publishing the
+  // renderer. A caller timeout, shutdown, or other lifecycle change may
+  // have invalidated this request while backend work was in progress.
+  const bool configurationStillCurrent =
+      m_renderState == STATE_CONFIGURING &&
+      !m_terminalShutdownPending &&
+      m_schedulerLifecycle ==
+          KODI::VIDEO::PresentationLifecycleState::RECONFIGURING &&
+      m_acceptingPresentations && m_pRenderer == nullptr;
+
+  if (!configurationStillCurrent)
+  {
+    lock3.unlock();
+    lock2.unlock();
+    lock.unlock();
+
+    delete configuredRenderer;
+    return false;
+  }
+
+  // m_statelock is the publication authority for m_pRenderer.
+  // Preserve the previous behavior of retaining a renderer object even
+  // when its Configure() call reports failure for the current request.
+  m_pRenderer = configuredRenderer;
+  configuredRenderer = nullptr;
 
   if (!m_pRenderer)
   {
-    CreateRenderer();
-    if (!m_pRenderer)
-    {
-      SetConfigurationResult(false);
-      return false;
-    }
-
-    m_pRenderer->SetRenderMethodChangedCallback([this](int method)
-                                                { SetActiveRenderMethod(method); });
+    SetConfigurationResult(false);
+    return false;
   }
 
-  m_pRenderer->SetVideoSettings(m_playerPort->GetVideoSettings());
+  if (result && !historySupported)
+  {
+    CLog::LogF(
+        LOGERROR,
+        "renderer requires unsupported presentation history depth={} supported={}",
+        info.max_past_frames, PRESENTATION_PAST_FRAME_CAPACITY);
+    SetConfigurationResult(false);
+    return false;
+  }
 
-  bool result = m_pRenderer->Configure(*m_pConfigPicture, m_fps, m_orientation);
   if (result)
   {
-    CRenderInfo info = m_pRenderer->GetRenderInfo();
-
-    // The presentation control plane currently retains at most one prior
-    // presentation frame. Renderer history requirements greater than this
-    // cannot be represented without changing ownership semantics.
-    if (info.max_past_frames > PRESENTATION_PAST_FRAME_CAPACITY)
-    {
-      CLog::LogF(LOGERROR,
-                 "renderer requires unsupported presentation history depth={} supported={}",
-                 info.max_past_frames, PRESENTATION_PAST_FRAME_CAPACITY);
-      SetConfigurationResult(false);
-      return false;
-    }
-
-    int renderbuffers = info.max_buffer_size;
-    m_QueueSize = renderbuffers;
-    if (m_NumberBuffers > 0)
-      m_QueueSize = std::min(m_NumberBuffers, renderbuffers);
-
-    if (m_QueueSize < 2)
-    {
-      m_QueueSize = 2;
-      CLog::Log(LOGWARNING, "CRenderManager::Configure - queue size too small ({}, {}, {})",
-                m_QueueSize, renderbuffers, m_NumberBuffers);
-    }
-
-    m_pRenderer->SetBufferSize(m_QueueSize);
-    m_pRenderer->Update();
+    m_QueueSize = queueSize;
 
     m_playerPort->UpdateRenderInfo(info);
     m_playerPort->UpdateGuiRender(true);
-    m_playerPort->UpdateVideoRender(m_pRenderer->HasVideoPlane());
+    m_playerPort->UpdateVideoRender(hasVideoPlane);
 
     m_queued.clear();
     InvalidateAllBackendHandles();
@@ -444,51 +542,33 @@ bool CRenderManager::Configure()
 
     // Successful reconfiguration is the reconciliation boundary.
     m_ownershipInvariantFailed = false;
-    SetSchedulerLifecycleLocked(KODI::VIDEO::PresentationLifecycleState::RUNNING);
+    SetSchedulerLifecycleLocked(
+        KODI::VIDEO::PresentationLifecycleState::RUNNING);
     SetConfigurationResult(true);
 
     CLog::Log(LOGDEBUG, "CRenderManager::Configure - {}", m_QueueSize);
   }
   else
+  {
     SetConfigurationResult(false);
+  }
 
   m_playerPort->VideoParamsChange();
   return result;
 }
 
-bool CRenderManager::ReconcileRendererForReplacement(const RendererFlushResult& result)
+bool CRenderManager::ReconcileRendererForReplacement(
+    const RendererFlushResult& result)
 {
-  const RenderFlushRequest request{RenderFlushReason::RECONFIGURE};
+  // Logical retirement and renderer notification have already completed
+  // before the backend flush. This phase consumes only exact physical
+  // completion evidence.
+  std::unique_lock stateLock(m_statelock);
+  std::unique_lock presentationLock(m_presentlock);
+  std::unique_lock dataLock(m_datalock);
 
-  {
-    std::unique_lock stateLock(m_statelock);
-    std::unique_lock presentationLock(m_presentlock);
-    std::unique_lock dataLock(m_datalock);
-
-    ApplyRendererFlushResult(request, result);
-
-    if (!HasUnresolvedPhysicalOwnership())
-      return true;
-  }
-
-  CBaseRenderer* renderer{nullptr};
-  {
-    std::unique_lock stateLock(m_statelock);
-    renderer = m_pRenderer;
-  }
-
-  // The caller holds m_rendererLifecycleMutex. No manager state,
-  // presentation or data lock is held across this renderer operation.
-  DrainRendererRetirementNotifications(renderer);
-
-  {
-    std::unique_lock stateLock(m_statelock);
-    std::unique_lock presentationLock(m_presentlock);
-    std::unique_lock dataLock(m_datalock);
-
-    CompleteRetiringFramesFromFlushResult(result);
-    return !HasUnresolvedPhysicalOwnership();
-  }
+  CompleteRetiringFramesFromFlushResult(result);
+  return !HasUnresolvedPhysicalOwnership();
 }
 
 void CRenderManager::SetConfigurationResult(bool configured)
@@ -830,7 +910,39 @@ bool CRenderManager::PreInit()
 
   if (!m_pRenderer)
   {
-    CreateRenderer();
+    // Renderer construction may enter backend/GL/EGL code. Keep
+    // lifecycle authority, but do not hold a manager state lock while
+    // constructing the unpublished renderer.
+    lock.unlock();
+
+    CBaseRenderer* renderer = CreateRenderer(nullptr);
+
+    lock.lock();
+
+    // Revalidate before publishing. A terminal transition that became
+    // visible while construction was in progress invalidates this
+    // candidate.
+    if (m_terminalShutdownPending)
+    {
+      lock.unlock();
+      delete renderer;
+      return false;
+    }
+
+    if (!m_pRenderer)
+    {
+      m_pRenderer = renderer;
+      renderer = nullptr;
+    }
+
+    if (renderer)
+    {
+      // Another publication won the revalidation race. Destroy the
+      // unpublished candidate outside m_statelock.
+      lock.unlock();
+      delete renderer;
+      lock.lock();
+    }
   }
 
   UpdateLatencyTweak();
@@ -877,11 +989,13 @@ bool CRenderManager::UnInit(ProducersQuiesced /*prerequisite*/)
 
   const bool reconciled = ReconcileRendererShutdown(
       MAX_SHUTDOWN_ATTEMPTS,
-      [this]()
+      [](CBaseRenderer* renderer)
       {
-        if (!m_pRenderer)
+        if (!renderer)
           return RendererFlushResult{};
-        return m_pRenderer->FlushWithDisposition({RenderFlushReason::SHUTDOWN});
+
+        return renderer->FlushWithDisposition(
+            {RenderFlushReason::SHUTDOWN});
       },
       [this]()
       {
@@ -905,16 +1019,32 @@ bool CRenderManager::UnInit(ProducersQuiesced /*prerequisite*/)
   std::unique_lock lock2(m_presentlock);
   std::unique_lock lock3(m_datalock);
 
-  m_overlays.UnInit();
-  m_debugRenderer.Dispose();
-
-  if (!DeleteRenderer())
+  // Exact physical ownership has already been reconciled. Detach
+  // renderer publication while manager locks are authoritative, then
+  // perform backend/GL teardown outside those locks.
+  if (HasUnresolvedPhysicalOwnership())
   {
     m_renderState = STATE_UNCONFIGURED;
     m_bRenderGUI = false;
     m_initEvent.Set();
     return false;
   }
+
+  CBaseRenderer* rendererToDelete = m_pRenderer;
+  m_pRenderer = nullptr;
+  m_activeRenderMethod = RENDER_METHOD_AUTO;
+
+  lock3.unlock();
+  lock2.unlock();
+  lock.unlock();
+
+  m_overlays.UnInit();
+  m_debugRenderer.Dispose();
+  delete rendererToDelete;
+
+  lock.lock();
+  lock2.lock();
+  lock3.lock();
 
   // Backend destruction is the terminal ownership boundary. No producer or
   // codec output thread is alive when UnInit is called, so no handle can be
@@ -938,43 +1068,49 @@ bool CRenderManager::UnInit(ProducersQuiesced /*prerequisite*/)
   return true;
 }
 
-bool CRenderManager::ReconcileRendererShutdown(size_t maxAttempts,
-                                               const std::function<RendererFlushResult()>& flush,
-                                               const std::function<bool()>& waitForRetry)
+bool CRenderManager::ReconcileRendererShutdown(
+    size_t maxAttempts,
+    const std::function<RendererFlushResult(CBaseRenderer*)>& flush,
+    const std::function<bool()>& waitForRetry)
 {
   if (maxAttempts == 0)
     return false;
 
-  // This mutex keeps the renderer alive without holding RenderManager state,
-  // presentation, or data locks across backend completion polling.
+  // Keep renderer lifetime stable while shutdown retirement is prepared,
+  // notified, and physically reconciled.
   std::unique_lock lifecycleLock(m_rendererLifecycleMutex);
   const RenderFlushRequest request{RenderFlushReason::SHUTDOWN};
+
+  CBaseRenderer* renderer{nullptr};
+
+  {
+    std::unique_lock stateLock(m_statelock);
+    std::unique_lock presentationLock(m_presentlock);
+    std::unique_lock dataLock(m_datalock);
+
+    // Logical shutdown happens once, before the first backend flush/poll.
+    // Every affected exact lifetime is removed from presentation authority
+    // and remains RETIRING until qualified physical completion arrives.
+    PrepareRendererFlushLocked(request);
+    renderer = m_pRenderer;
+  }
+
+  // Retirement notification is an external renderer operation and must not
+  // run while any manager state/presentation/data lock is held.
+  DrainRendererRetirementNotifications(renderer);
+
   for (size_t attempt = 0; attempt < maxAttempts; ++attempt)
   {
-    const RendererFlushResult result = flush();
-    {
-      std::unique_lock lock(m_statelock);
-      std::unique_lock lock2(m_presentlock);
-      std::unique_lock lock3(m_datalock);
-
-      ApplyRendererFlushResult(request, result);
-      if (!HasUnresolvedPhysicalOwnership())
-        return true;
-    }
-
-    CBaseRenderer* renderer{nullptr};
-    {
-      std::unique_lock stateLock(m_statelock);
-      renderer = m_pRenderer;
-    }
-
-    DrainRendererRetirementNotifications(renderer);
+    // Backend polling is likewise outside all manager locks.
+    const RendererFlushResult result = flush(renderer);
 
     {
       std::unique_lock stateLock(m_statelock);
       std::unique_lock presentationLock(m_presentlock);
       std::unique_lock dataLock(m_datalock);
 
+      // Only exact generation-qualified completion evidence may release
+      // RETIRING ownership.
       CompleteRetiringFramesFromFlushResult(result);
 
       if (!HasUnresolvedPhysicalOwnership())
@@ -1033,67 +1169,67 @@ bool CRenderManager::Flush(bool wait, const RenderFlushRequest& request)
   {
     CLog::Log(LOGDEBUG, "{} - flushing renderer", __FUNCTION__);
 
-    std::optional<RendererFlushResult> completedFlushResult;
+    std::unique_lock lifecycleLock(m_rendererLifecycleMutex);
+    CBaseRenderer* renderer{nullptr};
 
     {
-
-  // fix deadlock on Windows only when is enabled 'Sync playback to display'
 #ifndef TARGET_WINDOWS
-    CSingleExit exitlock(CServiceBroker::GetWinSystem()->GetGfxContext());
+      // fix deadlock on Windows only when is enabled 'Sync playback to display'
+      CSingleExit exitlock(CServiceBroker::GetWinSystem()->GetGfxContext());
 #endif
 
-    std::unique_lock lock(m_statelock);
-    std::unique_lock lock2(m_presentlock);
-    std::unique_lock lock3(m_datalock);
-
-    if (m_pRenderer)
-    {
-      m_overlays.Flush();
-      m_debugRenderer.Flush();
-
-      const RendererFlushResult flushResult = m_pRenderer->FlushWithDisposition(request);
-
-      CLog::LogF(LOGDEBUG, "FLUSHRESULT buffersPreserved={} gpuIdle={} slots={}",
-                 flushResult.buffersPreserved, flushResult.gpuIdle, flushResult.slots.size());
-
-      for (const auto& slot : flushResult.slots)
-      {
-        CLog::LogF(LOGDEBUG,
-                   "FLUSHSLOT index={} generation={} buffer={} texture={} mapping={} gpu={}",
-                   slot.index, slot.generation, slot.bufferPreserved, slot.texturePreserved,
-                   slot.mappingPreserved, slot.gpuComplete);
-      }
-
-      CLog::LogF(LOGDEBUG, "FLUSHREQUEST reason={} reuse={}", static_cast<int>(request.reason),
-                 request.AllowsBufferReuse());
-
-      ApplyRendererFlushResult(request, flushResult);
-      completedFlushResult = flushResult;
-    }
-    }
-
-    // RetireFrame() is an external renderer operation. The state,
-    // presentation and data locks used above have now left scope.
-    if (completedFlushResult.has_value())
-    {
-      std::unique_lock lifecycleLock(m_rendererLifecycleMutex);
-
-      CBaseRenderer* renderer{nullptr};
-      {
-        std::unique_lock stateLock(m_statelock);
-        renderer = m_pRenderer;
-      }
-
-      DrainRendererRetirementNotifications(renderer);
-
-      // The flush result already contains generation-qualified physical
-      // completion evidence. Reconcile it only after logical retirement
-      // notification delivery has been acknowledged.
       std::unique_lock stateLock(m_statelock);
       std::unique_lock presentationLock(m_presentlock);
       std::unique_lock dataLock(m_datalock);
 
-      CompleteRetiringFramesFromFlushResult(*completedFlushResult);
+      renderer = m_pRenderer;
+      if (renderer)
+      {
+        m_overlays.Flush();
+        m_debugRenderer.Flush();
+
+        // Revoke presentation authority before any external backend
+        // operation. Exact affected lifetimes remain RETIRING until
+        // generation-qualified physical completion is observed.
+        PrepareRendererFlushLocked(request);
+      }
+    }
+
+    if (renderer)
+    {
+      // Renderer lifetime remains stable through lifecycleLock, while
+      // no RenderManager state, presentation, or data lock is held.
+      DrainRendererRetirementNotifications(renderer);
+
+      const RendererFlushResult flushResult =
+          renderer->FlushWithDisposition(request);
+
+      CLog::LogF(LOGDEBUG,
+                 "FLUSHRESULT buffersPreserved={} gpuIdle={} slots={}",
+                 flushResult.buffersPreserved, flushResult.gpuIdle,
+                 flushResult.slots.size());
+
+      for (const auto& slot : flushResult.slots)
+      {
+        CLog::LogF(
+            LOGDEBUG,
+            "FLUSHSLOT index={} generation={} buffer={} texture={} mapping={} gpu={}",
+            slot.index, slot.generation, slot.bufferPreserved,
+            slot.texturePreserved, slot.mappingPreserved,
+            slot.gpuComplete);
+      }
+
+      CLog::LogF(LOGDEBUG, "FLUSHREQUEST reason={} reuse={}",
+                 static_cast<int>(request.reason),
+                 request.AllowsBufferReuse());
+
+      // Commit only exact completion evidence after the renderer
+      // operation has returned.
+      std::unique_lock stateLock(m_statelock);
+      std::unique_lock presentationLock(m_presentlock);
+      std::unique_lock dataLock(m_datalock);
+
+      CompleteRetiringFramesFromFlushResult(flushResult);
     }
   }
   else
@@ -1129,54 +1265,53 @@ bool CRenderManager::Flush(bool wait, const RenderFlushRequest& request)
   return true;
 }
 
-void CRenderManager::CreateRenderer()
+CBaseRenderer* CRenderManager::CreateRenderer(CVideoBuffer* buffer)
 {
   if (!ValidateRendererLifecycleThread())
   {
     CLog::LogF(LOGERROR, "renderer creation rejected from a non-owner thread");
-    return;
+    return nullptr;
   }
 
-  if (!m_pRenderer)
+  CLog::Log(LOGINFO, "VIDEORENDER: CreateRenderer buffer={} type={}",
+            static_cast<void*>(buffer),
+            buffer ? typeid(*buffer).name() : "null");
+
+  auto renderers = VIDEOPLAYER::CRendererFactory::GetRenderers();
+
+  CLog::Log(LOGINFO, "VIDEORENDER: available renderers:");
+  for (auto& id : renderers)
+    CLog::Log(LOGINFO, "VIDEORENDER:   {}", id);
+
+  for (auto& id : renderers)
   {
-    CVideoBuffer* buffer = nullptr;
-    if (m_pConfigPicture)
-      buffer = m_pConfigPicture->videoBuffer;
+    if (id == "default")
+      continue;
 
-    CLog::Log(LOGINFO, "VIDEORENDER: CreateRenderer buffer={} type={}", static_cast<void*>(buffer),
-              buffer ? typeid(*buffer).name() : "null");
+    CLog::Log(LOGINFO, "VIDEORENDER: trying renderer '{}'", id);
 
-    auto renderers = VIDEOPLAYER::CRendererFactory::GetRenderers();
-
-    CLog::Log(LOGINFO, "VIDEORENDER: available renderers:");
-    for (auto& id : renderers)
-      CLog::Log(LOGINFO, "VIDEORENDER:   {}", id);
-
-    for (auto& id : renderers)
+    CBaseRenderer* renderer =
+        VIDEOPLAYER::CRendererFactory::CreateRenderer(id, buffer);
+    if (renderer)
     {
-      if (id == "default")
-        continue;
-
-      CLog::Log(LOGINFO, "VIDEORENDER: trying renderer '{}'", id);
-
-      m_pRenderer = VIDEOPLAYER::CRendererFactory::CreateRenderer(id, buffer);
-      if (m_pRenderer)
-      {
-        CLog::Log(LOGINFO, "VIDEORENDER: selected renderer '{}'", id);
-        return;
-      }
-
-      CLog::Log(LOGINFO, "VIDEORENDER: renderer '{}' not usable", id);
+      CLog::Log(LOGINFO, "VIDEORENDER: selected renderer '{}'", id);
+      return renderer;
     }
 
-    CLog::Log(LOGINFO, "VIDEORENDER: trying fallback renderer 'default'");
-    m_pRenderer = VIDEOPLAYER::CRendererFactory::CreateRenderer("default", buffer);
-
-    if (m_pRenderer)
-      CLog::Log(LOGINFO, "VIDEORENDER: selected renderer 'default'");
-    else
-      CLog::Log(LOGERROR, "VIDEORENDER: failed to create any renderer");
+    CLog::Log(LOGINFO, "VIDEORENDER: renderer '{}' not usable", id);
   }
+
+  CLog::Log(LOGINFO, "VIDEORENDER: trying fallback renderer 'default'");
+
+  CBaseRenderer* renderer =
+      VIDEOPLAYER::CRendererFactory::CreateRenderer("default", buffer);
+
+  if (renderer)
+    CLog::Log(LOGINFO, "VIDEORENDER: selected renderer 'default'");
+  else
+    CLog::Log(LOGERROR, "VIDEORENDER: failed to create any renderer");
+
+  return renderer;
 }
 
 bool CRenderManager::DeleteRenderer()
@@ -4957,8 +5092,8 @@ void CRenderManager::CompleteRetiringFramesFromFlushResult(
   }
 }
 
-void CRenderManager::ApplyRendererFlushResult(const RenderFlushRequest& request,
-                                              const RendererFlushResult& result)
+void CRenderManager::PrepareRendererFlushLocked(
+    const RenderFlushRequest& request)
 {
   InvalidateOutputShadowLocked();
 
@@ -5034,6 +5169,13 @@ void CRenderManager::ApplyRendererFlushResult(const RenderFlushRequest& request,
   apply(current, "CURRENT", true);
   PresentationFrame past = GetPastPresentation();
   apply(past, "PAST", false);
+}
+
+void CRenderManager::ApplyRendererFlushResult(
+    const RenderFlushRequest& request,
+    const RendererFlushResult& result)
+{
+  PrepareRendererFlushLocked(request);
   CompleteRetiringFramesFromFlushResult(result);
 }
 

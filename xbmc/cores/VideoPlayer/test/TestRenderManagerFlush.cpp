@@ -640,6 +640,24 @@ public:
                                       const RendererFlushResult& result)
   {
     std::unique_lock lifecycleLock(manager.m_rendererLifecycleMutex);
+
+    {
+      std::unique_lock stateLock(manager.m_statelock);
+      std::unique_lock presentationLock(manager.m_presentlock);
+      std::unique_lock dataLock(manager.m_datalock);
+
+      manager.PrepareRendererFlushLocked(
+          {RenderFlushReason::RECONFIGURE});
+    }
+
+    CBaseRenderer* renderer{nullptr};
+    {
+      std::unique_lock stateLock(manager.m_statelock);
+      renderer = manager.m_pRenderer;
+    }
+
+    manager.DrainRendererRetirementNotifications(renderer);
+
     return manager.ReconcileRendererForReplacement(result);
   }
 
@@ -648,12 +666,16 @@ public:
     manager.SetConfigurationResult(configured);
   }
 
-  static bool ReconcileShutdown(CRenderManager& manager,
-                                size_t maxAttempts,
-                                const std::function<RendererFlushResult()>& flush,
-                                const std::function<bool()>& waitForRetry)
+  static bool ReconcileShutdown(
+      CRenderManager& manager,
+      size_t maxAttempts,
+      const std::function<RendererFlushResult()>& flush,
+      const std::function<bool()>& waitForRetry)
   {
-    return manager.ReconcileRendererShutdown(maxAttempts, flush, waitForRetry);
+    return manager.ReconcileRendererShutdown(
+        maxAttempts,
+        [&flush](CBaseRenderer*) { return flush(); },
+        waitForRetry);
   }
 
   static bool HasUnresolvedPhysicalOwnership(const CRenderManager& manager)

@@ -368,12 +368,13 @@ protected:
   bool IsGuiLayer();
 
   bool Configure();
-  void CreateRenderer();
+  CBaseRenderer* CreateRenderer(CVideoBuffer* buffer);
   bool DeleteRenderer();
   bool ReconcileRendererForReplacement(const RendererFlushResult& result);
-  bool ReconcileRendererShutdown(size_t maxAttempts,
-                                 const std::function<RendererFlushResult()>& flush,
-                                 const std::function<bool()>& waitForRetry);
+  bool ReconcileRendererShutdown(
+      size_t maxAttempts,
+      const std::function<RendererFlushResult(CBaseRenderer*)>& flush,
+      const std::function<bool()>& waitForRetry);
   bool HasUnresolvedPhysicalOwnership() const;
   bool IsPlaybackStartAllowed() const;
   static void EnforceTerminalDestructorPolicy(bool hasRenderer, bool hasUnresolvedOwnership);
@@ -615,6 +616,8 @@ protected:
                            const RenderFrameHandle& handle) const;
   void DrainRendererRetirementNotifications(CBaseRenderer* renderer);
   void CompleteRetiringFramesFromFlushResult(const RendererFlushResult& result);
+  void PrepareRendererFlushLocked(const RenderFlushRequest& request);
+
   void ApplyRendererFlushResult(const RenderFlushRequest& request,
                                 const RendererFlushResult& result);
   void LogFrameTransition(const char* from, const char* to, const PresentationFrame& frame) const;
