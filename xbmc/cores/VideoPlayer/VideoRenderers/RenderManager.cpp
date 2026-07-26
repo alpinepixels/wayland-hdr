@@ -2085,23 +2085,12 @@ std::optional<CRenderManager::PresentationReservation> CRenderManager::ReservePr
   if (!freeSlot.has_value())
     return std::nullopt;
 
-  // Frame-handle generations qualify physical ownership. Reusing the
-  // generation namespace after uint64_t exhaustion could allow an ancient
-  // completion or backend reference to alias a future presentation.
-  //
-  // Fail atomically before mutating the free slot. UINT64_MAX remains a
-  // valid final generation, but no subsequent reservation may be created.
-  if (m_nextPictureGeneration == 0)
-  {
-    CLog::LogF(LOGERROR, "SLOTREGISTRY presentation generation exhausted");
-    return std::nullopt;
-  }
-
-  const uint64_t generation = m_nextPictureGeneration;
-  if (m_nextPictureGeneration == std::numeric_limits<uint64_t>::max())
-    m_nextPictureGeneration = 0;
-  else
-    ++m_nextPictureGeneration;
+  // Allocate a 64-bit ownership incarnation independently of the slot index.
+  // Zero is reserved for invalid/special handles, so wrap must consume and
+  // skip zero rather than publish it as an ownership generation.
+  uint64_t generation = m_nextPictureGeneration++;
+  if (generation == 0)
+    generation = m_nextPictureGeneration++;
 
   const RenderFrameHandle handle{*freeSlot, generation};
   const PresentationFrame reservedFrame = PresentationFrame::Create(

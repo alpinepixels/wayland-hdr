@@ -6,6 +6,11 @@
 struct RenderFrameHandle
 {
   int index{-1};
+
+  // 64-bit ownership incarnation for this slot. Zero is reserved for invalid
+  // or special handles and must never identify an allocated frame lifetime.
+  // Ownership identity is the exact (index, generation) tuple; generation
+  // must never be narrowed to a slot-sized or 32-bit type.
   uint64_t generation{0};
 
   static RenderFrameHandle ReservedPresentation()

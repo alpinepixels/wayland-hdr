@@ -6,6 +6,7 @@
  *  See LICENSES/README.md for more information.
  */
 
+#include <type_traits>
 #include "cores/VideoPlayer/VideoRenderers/HwDecRender/DRMPRIMEFlush.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderManager.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderFlushTransaction.h"
@@ -5125,11 +5126,33 @@ TEST(TestRenderManagerCapabilities, RenderInfoDefaultsToNoTemporalHistoryRequire
       CTestRenderManagerFlushAccess::SupportsPresentationHistory(info));
 }
 
-TEST(TestRenderManagerReservation, PresentationGenerationExhaustionIsFailureAtomic)
+TEST(TestRenderManagerReservation, FrameHandleGenerationIsExact64BitIncarnation)
+{
+  static_assert(
+      std::is_same_v<decltype(RenderFrameHandle{}.generation), uint64_t>,
+      "frame ownership generation must remain uint64_t");
+
+  const RenderFrameHandle generationOne{2, 1};
+  const RenderFrameHandle generationTwo{2, 2};
+  const RenderFrameHandle otherSlot{3, 1};
+
+  EXPECT_TRUE(generationOne.HasGeneration());
+  EXPECT_FALSE((RenderFrameHandle{2, 0}.HasGeneration()));
+
+  // Exact ownership comparison requires both slot and generation.
+  EXPECT_NE(generationOne, generationTwo);
+  EXPECT_NE(generationOne, otherSlot);
+  EXPECT_EQ(generationOne, (RenderFrameHandle{2, 1}));
+}
+
+TEST(TestRenderManagerReservation, PresentationGenerationWrapSkipsZero)
 {
   CDVDClock clock;
   CRenderManager manager(clock, nullptr);
-  CTestRenderManagerFlushAccess::ConfigurePool(manager, 3);
+
+  // One allocatable slot forces physical slot reuse while generation identity
+  // continues independently.
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 2);
 
   CTestRenderManagerFlushAccess::SetNextGeneration(
       manager, std::numeric_limits<uint64_t>::max());
@@ -5138,25 +5161,26 @@ TEST(TestRenderManagerReservation, PresentationGenerationExhaustionIsFailureAtom
   const auto finalReservation = manager.ReservePresentation(finalIdentity);
 
   ASSERT_TRUE(finalReservation.has_value());
+  EXPECT_EQ(finalReservation->handle.index, 1);
   EXPECT_EQ(finalReservation->handle.generation,
             std::numeric_limits<uint64_t>::max());
+  EXPECT_NE(finalReservation->handle.generation, 0U);
   EXPECT_EQ(CTestRenderManagerFlushAccess::NextGeneration(manager), 0U);
 
   ASSERT_TRUE(manager.CancelPresentation(*finalReservation));
 
-  const VideoPictureIdentity exhaustedIdentity{1, 902, 1};
-  const auto before = CTestRenderManagerFlushAccess::OwnershipSnapshot(manager);
-  const auto exhaustedReservation = manager.ReservePresentation(exhaustedIdentity);
-  const auto after = CTestRenderManagerFlushAccess::OwnershipSnapshot(manager);
+  const VideoPictureIdentity wrappedIdentity{1, 902, 1};
+  const auto wrappedReservation = manager.ReservePresentation(wrappedIdentity);
 
-  EXPECT_FALSE(exhaustedReservation.has_value());
-  EXPECT_EQ(CTestRenderManagerFlushAccess::NextGeneration(manager), 0U);
-  EXPECT_EQ(after.states, before.states);
-  EXPECT_EQ(after.queued, before.queued);
-  EXPECT_EQ(after.current, before.current);
-  EXPECT_EQ(after.past, before.past);
+  ASSERT_TRUE(wrappedReservation.has_value());
+  EXPECT_EQ(wrappedReservation->handle.index, finalReservation->handle.index);
+  EXPECT_EQ(wrappedReservation->handle.generation, 1U);
+  EXPECT_NE(wrappedReservation->handle.generation, 0U);
+  EXPECT_NE(wrappedReservation->handle, finalReservation->handle);
+  EXPECT_EQ(CTestRenderManagerFlushAccess::NextGeneration(manager), 2U);
+
   EXPECT_TRUE(CTestRenderManagerFlushAccess::ValidateOwnershipForTest(
-      manager, "presentation generation exhaustion"));
+      manager, "presentation generation wrap"));
 }
 
 TEST(TestRenderManagerCapabilities, CurrentPresentationModelProvidesOnePastFrame)

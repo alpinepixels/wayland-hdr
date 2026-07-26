@@ -585,6 +585,9 @@ protected:
   std::array<RenderSlotRecord, NUM_BUFFERS> m_slots{};
   RenderFrameHandle m_backendHandles[NUM_BUFFERS]{};
 
+  // Next 64-bit frame-ownership incarnation. Zero is reserved and skipped
+  // after wrap. This counter survives seek, flush, reconfigure, and renderer
+  // recreation for the lifetime of this RenderManager.
   uint64_t m_nextPictureGeneration{1};
 
   std::deque<RenderFrameHandle> m_queued;
