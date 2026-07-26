@@ -334,10 +334,10 @@ protected:
   struct CClockSync
   {
     void Reset();
-    double m_error;
-    int m_errCount;
-    double m_syncOffset;
-    bool m_enabled;
+    double m_error{0.0};
+    int m_errCount{0};
+    double m_syncOffset{0.0};
+    bool m_enabled{false};
   };
 
   void PresentSingle(const PresentationSnapshot& snapshot, bool clear, DWORD flags, DWORD alpha);
