@@ -1323,6 +1323,102 @@ TEST(TestRenderManagerOwnershipTransaction, DuplicateRetirementPreservesOriginal
       CTestRenderManagerFlushAccess::ShutdownRetirementReason());
 }
 
+TEST(TestRenderManagerOwnershipTransaction,
+     DuplicateExactRetirementNotifiesRendererOnce)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestSubmissionRenderer renderer(
+      RendererSubmissionStatus::ACCEPTED,
+      RendererSubmissionCapacity::AVAILABLE,
+      RendererSubmissionDisposition::BACKEND_RETAINED);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+
+  const auto frame = CTestRenderManagerFlushAccess::MakeFrame(1, 905);
+  CTestRenderManagerFlushAccess::SetQueued(manager, frame);
+
+  ASSERT_TRUE(
+      CTestRenderManagerFlushAccess::RetireModelFrame(manager, frame));
+  ASSERT_TRUE(
+      CTestRenderManagerFlushAccess::RetireModelFrameForShutdown(manager, frame));
+
+  EXPECT_TRUE(
+      CTestRenderManagerFlushAccess::RetirementNotificationPending(
+          manager, frame.handle));
+
+  CTestRenderManagerFlushAccess::DrainRetirements(manager, &renderer);
+
+  ASSERT_EQ(renderer.retirementNotifications.size(), 1U);
+  EXPECT_EQ(renderer.retirementNotifications[0].handle, frame.handle);
+  EXPECT_EQ(
+      renderer.retirementNotifications[0].reason,
+      RendererRetirementReason::PRESENTATION_SUPERSEDED);
+  EXPECT_FALSE(
+      CTestRenderManagerFlushAccess::RetirementNotificationPending(
+          manager, frame.handle));
+
+  // Repeating retirement after renderer acknowledgement must remain a no-op:
+  // preserve the original record and do not re-arm notification.
+  ASSERT_TRUE(
+      CTestRenderManagerFlushAccess::RetireModelFrameForShutdown(manager, frame));
+  EXPECT_FALSE(
+      CTestRenderManagerFlushAccess::RetirementNotificationPending(
+          manager, frame.handle));
+
+  CTestRenderManagerFlushAccess::DrainRetirements(manager, &renderer);
+
+  EXPECT_EQ(renderer.retirementNotifications.size(), 1U);
+  EXPECT_TRUE(
+      CTestRenderManagerFlushAccess::IsRetiring(manager, frame.handle));
+  EXPECT_EQ(
+      CTestRenderManagerFlushAccess::RetirementReason(
+          manager, frame.handle.index),
+      CTestRenderManagerFlushAccess::SupersededRetirementReason());
+}
+
+TEST(TestRenderManagerOwnershipTransaction,
+     OldCompletionCannotReleaseReusedGeneration)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+
+  const auto oldFrame = CTestRenderManagerFlushAccess::MakeFrame(1, 906);
+  CTestRenderManagerFlushAccess::SetQueued(manager, oldFrame);
+
+  ASSERT_TRUE(
+      CTestRenderManagerFlushAccess::RetireModelFrame(manager, oldFrame));
+  ASSERT_TRUE(
+      CTestRenderManagerFlushAccess::CompleteModelFrame(manager, oldFrame));
+  ASSERT_TRUE(
+      CTestRenderManagerFlushAccess::IsFree(manager, oldFrame.handle.index));
+
+  const auto newFrame = CTestRenderManagerFlushAccess::MakeFrame(1, 907);
+
+  ASSERT_TRUE(
+      CTestRenderManagerFlushAccess::ReserveModelFrame(manager, newFrame));
+  ASSERT_TRUE(
+      CTestRenderManagerFlushAccess::QueueModelFrame(manager, newFrame));
+  ASSERT_TRUE(
+      CTestRenderManagerFlushAccess::IsQueued(manager, newFrame.handle));
+
+  // A duplicate completion for the old generation must fail exact transition
+  // validation and leave the newer lifetime completely untouched.
+  EXPECT_FALSE(
+      CTestRenderManagerFlushAccess::CompleteModelFrame(manager, oldFrame));
+
+  EXPECT_TRUE(
+      CTestRenderManagerFlushAccess::IsQueued(manager, newFrame.handle));
+  EXPECT_FALSE(
+      CTestRenderManagerFlushAccess::IsFree(manager, newFrame.handle.index));
+
+  // The newer generation remains independently retireable.
+  EXPECT_TRUE(
+      CTestRenderManagerFlushAccess::RetireModelFrame(manager, newFrame));
+  EXPECT_TRUE(
+      CTestRenderManagerFlushAccess::IsRetiring(manager, newFrame.handle));
+}
+
 TEST(TestRenderManagerOwnershipTransaction, PhysicalCompletionClearsRetirementCause)
 {
   CDVDClock clock;
