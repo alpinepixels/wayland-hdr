@@ -3011,6 +3011,42 @@ TEST(TestRenderManagerFlush, RepeatedFailedPresentationsRetainTerminalProgress)
   CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
 }
 
+TEST(TestRenderManagerFlush, TerminalReleaseIsNotPolledAgain)
+{
+  CDVDClock clock;
+  CTestRenderMsg playerPort;
+  CRenderManager manager(clock, &playerPort);
+  CTestSubmissionRenderer renderer(
+      RendererSubmissionStatus::ACCEPTED,
+      RendererSubmissionCapacity::AVAILABLE,
+      RendererSubmissionDisposition::BACKEND_RETAINED);
+
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 3);
+  CTestRenderManagerFlushAccess::ConfigureFastPath(
+      manager, &renderer, VideoPicture{}, 0, 3);
+
+  const auto frame =
+      CTestRenderManagerFlushAccess::MakeFrame(1, 76);
+  CTestRenderManagerFlushAccess::SetRetiring(manager, frame);
+
+  manager.FrameMove();
+
+  ASSERT_TRUE(
+      CTestRenderManagerFlushAccess::IsFree(manager, frame.handle.index));
+  ASSERT_EQ(renderer.releasedHandles.size(), 1U);
+  EXPECT_EQ(renderer.releasedHandles[0], frame.handle);
+
+  // Once exact terminal completion has removed the retirement lifetime,
+  // subsequent polling must not ask the renderer to release it again.
+  manager.FrameMove();
+
+  EXPECT_TRUE(
+      CTestRenderManagerFlushAccess::IsFree(manager, frame.handle.index));
+  EXPECT_EQ(renderer.releasedHandles.size(), 1U);
+
+  CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
+}
+
 TEST(TestRenderManagerFlush, PendingRetirementCompletesOnlyAfterBackendAcknowledgement)
 {
   CDVDClock clock;
@@ -5145,6 +5181,38 @@ TEST(TestRenderManagerReservation, FrameHandleGenerationIsExact64BitIncarnation)
   EXPECT_EQ(generationOne, (RenderFrameHandle{2, 1}));
 }
 
+TEST(TestRenderManagerReservation,
+     PresentationGenerationSurvivesLifecycleInvalidation)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+
+  const auto first = manager.ReservePresentation({1, 910, 1});
+  ASSERT_TRUE(first.has_value());
+  ASSERT_TRUE(manager.CancelPresentation(*first));
+
+  const uint64_t generationAfterReservation =
+      CTestRenderManagerFlushAccess::NextGeneration(manager);
+
+  manager.ResetPresentation();
+
+  EXPECT_EQ(CTestRenderManagerFlushAccess::NextGeneration(manager),
+            generationAfterReservation);
+
+  CTestRenderManagerFlushAccess::Apply(
+      manager, {RenderFlushReason::TIMELINE_INVALIDATION}, {});
+
+  EXPECT_EQ(CTestRenderManagerFlushAccess::NextGeneration(manager),
+            generationAfterReservation);
+
+  CTestRenderManagerFlushAccess::Apply(
+      manager, {RenderFlushReason::RECONFIGURE}, {});
+
+  EXPECT_EQ(CTestRenderManagerFlushAccess::NextGeneration(manager),
+            generationAfterReservation);
+}
+
 TEST(TestRenderManagerReservation, PresentationGenerationWrapSkipsZero)
 {
   CDVDClock clock;
@@ -5197,6 +5265,35 @@ TEST(TestRenderManagerCapabilities, CurrentPresentationModelProvidesOnePastFrame
   supported.max_future_frames = 0;
   EXPECT_TRUE(
       CTestRenderManagerFlushAccess::SupportsPresentationHistory(supported));
+}
+
+TEST(TestRenderManagerCapabilities,
+     TemporalHistoryUsesDistinctIdentitiesAndHandles)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+
+  const auto past =
+      CTestRenderManagerFlushAccess::MakeFrame(1, 920);
+  const auto current =
+      CTestRenderManagerFlushAccess::MakeFrame(2, 921);
+
+  ASSERT_NE(past.handle, current.handle);
+  EXPECT_NE(past.identity.sequence, current.identity.sequence);
+
+  CTestRenderManagerFlushAccess::SetPast(manager, past);
+  CTestRenderManagerFlushAccess::SetCurrent(manager, current);
+
+  const auto observedPast =
+      CTestRenderManagerFlushAccess::Past(manager);
+  const auto observedCurrent =
+      CTestRenderManagerFlushAccess::Current(manager);
+
+  EXPECT_EQ(observedPast.handle, past.handle);
+  EXPECT_EQ(observedCurrent.handle, current.handle);
+  EXPECT_NE(observedPast.handle, observedCurrent.handle);
+  EXPECT_NE(observedPast.identity.sequence, observedCurrent.identity.sequence);
 }
 
 TEST(TestRenderManagerCapabilities, UnsupportedTemporalHistoryIsRejected)
