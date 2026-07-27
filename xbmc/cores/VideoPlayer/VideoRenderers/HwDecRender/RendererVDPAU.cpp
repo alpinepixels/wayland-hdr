@@ -39,6 +39,7 @@ CRendererVDPAU::~CRendererVDPAU()
 {
   for (int i = 0; i < NUM_BUFFERS; ++i)
   {
+    ReleaseBuffer(i);
     DeleteTexture(i);
   }
   m_interopState.Finish();
@@ -309,8 +310,6 @@ bool CRendererVDPAU::CreateTexture(int index)
 
 void CRendererVDPAU::DeleteTexture(int index)
 {
-  ReleaseBuffer(index);
-
   if (!m_isYuv)
     DeleteVDPAUTexture(index);
   else

@@ -69,6 +69,7 @@ CRendererVAAPIGL::~CRendererVAAPIGL()
 {
   for (int i = 0; i < NUM_BUFFERS; ++i)
   {
+    ReleaseBuffer(i);
     DeleteTexture(i);
   }
 }
@@ -246,8 +247,6 @@ void CRendererVAAPIGL::DeleteTexture(int index)
 #ifdef HAVE_LIBPLACEBO
   DeleteLibplaceboTarget(index);
 #endif
-
-  ReleaseBuffer(index);
 
   if (!m_isVAAPIBuffer)
   {
