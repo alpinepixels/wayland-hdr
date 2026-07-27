@@ -567,6 +567,7 @@ RendererFlushResult CLinuxRendererGLES::FlushWithDisposition(bool saveBuffers)
     disposition.generation = m_buffers[i].generation;
     disposition.releaseStatus = RendererReleaseStatus::RELEASED;
 
+    ReleaseBuffer(i);
     DeleteTexture(i);
 
     m_buffers[i].identity.Reset();
@@ -1208,6 +1209,7 @@ void CLinuxRendererGLES::UnInit()
   // YUV textures
   for (int i = 0; i < NUM_BUFFERS; ++i)
   {
+    ReleaseBuffer(i);
     DeleteTexture(i);
   }
 
@@ -1239,8 +1241,6 @@ bool CLinuxRendererGLES::CreateTexture(int index)
 
 void CLinuxRendererGLES::DeleteTexture(int index)
 {
-  ReleaseBuffer(index);
-
   if (m_format == AV_PIX_FMT_NV12)
     DeleteNV12Texture(index);
   else if (m_format == AV_PIX_FMT_YUYV422 || m_format == AV_PIX_FMT_UYVY422)

@@ -73,6 +73,7 @@ CRendererVTB::~CRendererVTB()
 
   for (int i = 0; i < NUM_BUFFERS; ++i)
   {
+    ReleaseBuffer(i);
     DeleteTexture(i);
   }
 }
@@ -167,8 +168,6 @@ void CRendererVTB::DeleteTexture(int index)
   if (renderBuf.m_textureUV)
     CFRelease(renderBuf.m_textureUV);
   renderBuf.m_textureUV = nullptr;
-
-  ReleaseBuffer(index);
 
   planes[0].id = 0;
   planes[1].id = 0;

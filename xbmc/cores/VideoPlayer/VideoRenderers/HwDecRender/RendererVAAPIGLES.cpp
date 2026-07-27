@@ -74,6 +74,7 @@ CRendererVAAPIGLES::~CRendererVAAPIGLES()
 {
   for (int i = 0; i < NUM_BUFFERS; ++i)
   {
+    ReleaseBuffer(i);
     DeleteTexture(i);
   }
 }
@@ -210,8 +211,6 @@ bool CRendererVAAPIGLES::CreateTexture(int index)
 
 void CRendererVAAPIGLES::DeleteTexture(int index)
 {
-  ReleaseBuffer(index);
-
   if (!m_isVAAPIBuffer)
   {
     if (m_nv12Allocated[index])
