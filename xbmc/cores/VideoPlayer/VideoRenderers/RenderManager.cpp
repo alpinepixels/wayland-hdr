@@ -2394,7 +2394,16 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
     if (renderer)
     {
       wantsDoublePass = renderer->WantsDoublePass();
-      submission = renderer->SubmitVideoPicture(picture, handle, renderRequest);
+
+      if (submittingFrame.colorPolicy.reason ==
+          KODI::VIDEO::PolicyReason::UNKNOWN_SOURCE)
+      {
+        submission = renderer->SubmitVideoPicture(picture, handle);
+      }
+      else
+      {
+        submission = renderer->SubmitVideoPicture(picture, handle, renderRequest);
+      }
     }
   }
 
