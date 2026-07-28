@@ -3968,7 +3968,7 @@ void CLinuxRendererGL::LogColorSpaceContract(
       "hdr={}/{}/{}/{}/{}/{} ownedPq={}/{}/{}/{} targetOutput={}/{} targetRepr={}/{} "
       "targetColor={}/{} targetHdr={}/{}/{}/{}/{} desiredPeak={} targetMaxSource={} "
       "passthroughHDR={} qualifiedHdrOutput={} displayPeak={} sourceMastering={}/{} "
-      "desiredMastering={}/{} reshapeAttached={} reshapeHash={:#x} "
+      "outputSignalMastering={}/{} reshapeAttached={} reshapeHash={:#x} "
       "colorMap={}/{} peakDetect={} "
       "generations={}/{}/{}",
       KODI::VIDEO::ToString(diagnostic.sourceClassification), diagnostic.dolbyVisionProfile,
