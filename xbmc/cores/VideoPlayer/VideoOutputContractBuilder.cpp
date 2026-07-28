@@ -183,7 +183,7 @@ VideoOutputContractBuildResult BuildVideoOutputContracts(
     return result;
   }
 
-  if (HasStaticMetadata(policy.desiredOutput.staticMetadata) &&
+  if (HasStaticMetadata(policy.desiredOutput.outputSignal.staticMetadata) &&
       preparation.metadata.staticMetadata != OutputPreparationSupport::SUPPORTED)
   {
     result.status = VideoOutputContractBuildStatus::STATIC_METADATA_UNSUPPORTED;
@@ -206,17 +206,14 @@ VideoOutputContractBuildResult BuildVideoOutputContracts(
                                normalized->primaries,
                                normalized->transfer,
                                preparation.metadata.range,
-                               policy.desiredOutput.minimumLuminanceNits,
-                               policy.desiredOutput.targetPeakLuminanceNits,
-                               policy.desiredOutput.luminanceSource,
-                               policy.desiredOutput.staticMetadata};
+                               policy.desiredOutput.outputSignal.staticMetadata};
   result.contracts.target = {policy.desiredOutput.encoding,
                              normalized->primaries,
                              normalized->transfer,
                              preparation.target.range,
-                             policy.desiredOutput.minimumLuminanceNits,
-                             policy.desiredOutput.targetPeakLuminanceNits,
-                             policy.desiredOutput.luminanceSource,
+                             policy.desiredOutput.renderTarget.minimumLuminanceNits,
+                             policy.desiredOutput.renderTarget.peakLuminanceNits,
+                             policy.desiredOutput.renderTarget.luminanceSource,
                              preparation.target.allocationWidth,
                              preparation.target.allocationHeight,
                              preparation.target.format,

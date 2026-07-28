@@ -257,8 +257,9 @@ public:
                                     : KODI::VIDEO::VideoOutputMode::HDR_PQ;
     if (encoding == KODI::VIDEO::OutputEncoding::PQ_BT2020)
     {
-      policy.desiredOutput.targetPeakLuminanceNits = 1000.0F;
-      policy.desiredOutput.luminanceSource = KODI::VIDEO::HdrOutputLuminanceSource::ACTIVE_DISPLAY;
+      policy.desiredOutput.renderTarget.peakLuminanceNits = 1000.0F;
+      policy.desiredOutput.renderTarget.luminanceSource =
+          KODI::VIDEO::HdrOutputLuminanceSource::ACTIVE_DISPLAY;
     }
     policy.rendererGeneration = 1;
     policy.displayGeneration = 1;
@@ -276,8 +277,8 @@ public:
     policy.processing.dynamicMetadata = KODI::VIDEO::DynamicMetadataMode::RETAIN_ONLY;
     policy.desiredOutput.encoding = KODI::VIDEO::OutputEncoding::PQ_BT2020;
     policy.desiredOutput.mode = KODI::VIDEO::VideoOutputMode::HDR_PQ;
-    policy.desiredOutput.targetPeakLuminanceNits = 1000.0F;
-    policy.desiredOutput.luminanceSource =
+    policy.desiredOutput.renderTarget.peakLuminanceNits = 1000.0F;
+    policy.desiredOutput.renderTarget.luminanceSource =
         KODI::VIDEO::HdrOutputLuminanceSource::PLATFORM_FALLBACK;
     return policy;
   }
@@ -2483,8 +2484,8 @@ TEST(TestRenderManagerColorTransport, DirectHdr10UsesOrdinarySubmissionRegardles
   policy.processing = {KODI::VIDEO::ProcessingPath::DIRECT};
   policy.desiredOutput.encoding = KODI::VIDEO::OutputEncoding::PQ_BT2020;
   policy.desiredOutput.mode = KODI::VIDEO::VideoOutputMode::HDR_PQ;
-  policy.desiredOutput.targetPeakLuminanceNits = 1000.0F;
-  policy.desiredOutput.luminanceSource =
+  policy.desiredOutput.renderTarget.peakLuminanceNits = 1000.0F;
+  policy.desiredOutput.renderTarget.luminanceSource =
       KODI::VIDEO::HdrOutputLuminanceSource::PLATFORM_FALLBACK;
   policy.reason = KODI::VIDEO::PolicyReason::NONE;
   const auto reservation = manager.ReservePresentation(picture.identity);

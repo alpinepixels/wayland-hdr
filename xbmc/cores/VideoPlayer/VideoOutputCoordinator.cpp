@@ -29,8 +29,6 @@ bool ValidContracts(const VideoOutputContracts& contracts)
       contracts.target.height == 0 || contracts.target.executionContextGeneration == 0 ||
       !std::isfinite(contracts.gui.sdrReferenceWhiteNits) ||
       contracts.gui.sdrReferenceWhiteNits <= 0.0F ||
-      !ValidOptionalNonNegative(contracts.metadata.minimumLuminanceNits) ||
-      !ValidOptionalNonNegative(contracts.metadata.peakLuminanceNits) ||
       !ValidOptionalNonNegative(contracts.target.minimumLuminanceNits) ||
       !ValidOptionalNonNegative(contracts.target.peakLuminanceNits) ||
       !contracts.metadata.staticMetadata.IsStructurallyValid())
@@ -39,9 +37,7 @@ bool ValidContracts(const VideoOutputContracts& contracts)
   const auto orderedLuminance =
       [](const std::optional<float>& minimum, const std::optional<float>& peak)
   { return !minimum || !peak || *minimum <= *peak; };
-  if (!orderedLuminance(contracts.metadata.minimumLuminanceNits,
-                        contracts.metadata.peakLuminanceNits) ||
-      !orderedLuminance(contracts.target.minimumLuminanceNits,
+  if (!orderedLuminance(contracts.target.minimumLuminanceNits,
                         contracts.target.peakLuminanceNits) ||
       contracts.surface.range != contracts.metadata.range ||
       contracts.surface.range != contracts.target.range ||
@@ -71,8 +67,6 @@ bool ValidContracts(const VideoOutputContracts& contracts)
                contracts.target.primaries == OutputColorPrimaries::BT709 &&
                contracts.target.transfer == OutputColorTransfer::SDR &&
                contracts.gui.encoding == GuiCompositeEncoding::SDR_DIRECT &&
-               !contracts.metadata.minimumLuminanceNits && !contracts.metadata.peakLuminanceNits &&
-               contracts.metadata.luminanceSource == HdrOutputLuminanceSource::NONE &&
                !contracts.metadata.staticMetadata.masteringDisplay &&
                !contracts.metadata.staticMetadata.contentLight &&
                !contracts.target.minimumLuminanceNits && !contracts.target.peakLuminanceNits &&
@@ -83,9 +77,6 @@ bool ValidContracts(const VideoOutputContracts& contracts)
                contracts.target.primaries == OutputColorPrimaries::BT2020 &&
                contracts.target.transfer == OutputColorTransfer::PQ &&
                contracts.gui.encoding == GuiCompositeEncoding::SDR_IN_PQ &&
-               contracts.metadata.peakLuminanceNits &&
-               *contracts.metadata.peakLuminanceNits > 0.0F &&
-               contracts.metadata.luminanceSource != HdrOutputLuminanceSource::NONE &&
                contracts.target.peakLuminanceNits && *contracts.target.peakLuminanceNits > 0.0F &&
                contracts.target.luminanceSource != HdrOutputLuminanceSource::NONE;
       case OutputSurfaceEncoding::HLG:
@@ -198,9 +189,6 @@ bool HasSameOutputImageDescriptionContract(const OutputImageDescriptionContract&
 {
   return left.encoding == right.encoding && left.primaries == right.primaries &&
          left.transfer == right.transfer && left.range == right.range &&
-         SameOptionalFloat(left.minimumLuminanceNits, right.minimumLuminanceNits) &&
-         SameOptionalFloat(left.peakLuminanceNits, right.peakLuminanceNits) &&
-         left.luminanceSource == right.luminanceSource &&
          HasSameStaticHdrMetadata(left.staticMetadata, right.staticMetadata);
 }
 

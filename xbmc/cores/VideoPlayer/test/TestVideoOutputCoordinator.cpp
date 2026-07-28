@@ -42,8 +42,6 @@ VideoOutputContracts Pq()
   contracts.metadata.encoding = OutputSurfaceEncoding::PQ;
   contracts.metadata.primaries = OutputColorPrimaries::BT2020;
   contracts.metadata.transfer = OutputColorTransfer::PQ;
-  contracts.metadata.peakLuminanceNits = 1000.0F;
-  contracts.metadata.luminanceSource = HdrOutputLuminanceSource::PLATFORM_FALLBACK;
   contracts.target.encoding = OutputEncoding::PQ_BT2020;
   contracts.target.primaries = OutputColorPrimaries::BT2020;
   contracts.target.transfer = OutputColorTransfer::PQ;
@@ -418,7 +416,7 @@ TEST(TestVideoOutputCoordinator, ActivationTransfersUnchangedTokensAndRetiresOnl
   VideoOutputCoordinator coordinator;
   const ActiveOutputRecord old = Activate(coordinator, Presentation(), Pq(), 10);
   auto metadataOnly = Pq();
-  metadataOnly.metadata.peakLuminanceNits = 900.0F;
+  metadataOnly.metadata.staticMetadata.contentLight = VideoContentLightMetadata{900, 300};
   const auto request = coordinator.Request(Presentation(2, 2), metadataOnly, 200);
   OutputResourceTokens prerequisites;
   prerequisites.metadata = OutputResourceToken{21};
@@ -448,7 +446,7 @@ TEST(TestVideoOutputCoordinator, PreparedTokenCannotAliasActiveOwnership)
   VideoOutputCoordinator coordinator;
   const ActiveOutputRecord old = Activate(coordinator, Presentation(), Pq(), 10);
   auto metadataOnly = Pq();
-  metadataOnly.metadata.peakLuminanceNits = 900.0F;
+  metadataOnly.metadata.staticMetadata.contentLight = VideoContentLightMetadata{900, 300};
   const auto request = coordinator.Request(Presentation(2, 2), metadataOnly, 200);
   OutputResourceTokens prerequisites;
   prerequisites.metadata = old.resources.metadata;
@@ -672,7 +670,7 @@ TEST(TestVideoOutputCoordinator, ContractChangesClassifyIndependently)
 {
   const auto active = Pq();
   auto changed = active;
-  changed.metadata.peakLuminanceNits = 900.0F;
+  changed.metadata.staticMetadata.contentLight = VideoContentLightMetadata{900, 300};
   auto plan = ClassifyVideoOutputContractChange(active, changed);
   EXPECT_EQ(plan.surface, OutputContractAction::NONE);
   EXPECT_EQ(plan.metadata, OutputContractAction::UPDATE_IMAGE_DESCRIPTION);
@@ -787,7 +785,7 @@ TEST(TestVideoOutputCoordinator, InvalidContractsRejectWithoutMutation)
   invalid.target.peakLuminanceNits = 0.0F;
   expectInvalid(invalid);
   invalid = Pq();
-  invalid.metadata.luminanceSource = HdrOutputLuminanceSource::NONE;
+  invalid.metadata.staticMetadata.contentLight = VideoContentLightMetadata{100, 200};
   expectInvalid(invalid);
   invalid = Pq();
   invalid.target.minimumLuminanceNits = 1001.0F;

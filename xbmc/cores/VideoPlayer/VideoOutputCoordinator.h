@@ -74,9 +74,6 @@ struct OutputImageDescriptionContract
   OutputColorPrimaries primaries{OutputColorPrimaries::BT709};
   OutputColorTransfer transfer{OutputColorTransfer::SDR};
   OutputColorRange range{OutputColorRange::FULL};
-  std::optional<float> minimumLuminanceNits;
-  std::optional<float> peakLuminanceNits;
-  HdrOutputLuminanceSource luminanceSource{HdrOutputLuminanceSource::NONE};
   VideoStaticHdrMetadata staticMetadata;
 };
 

@@ -333,14 +333,47 @@ struct VideoProcessingColorState
   VideoColorFallbackPolicy fallback;
 };
 
+enum class OutputStaticMetadataDecision
+{
+  PRESERVE_EQUIVALENT_SOURCE,
+  DERIVE,
+  OMIT,
+};
+
+enum class OutputMetadataEquivalence
+{
+  NOT_PROVEN,
+  PROVEN_SOURCE,
+  PROVEN_COMPATIBLE_BASE,
+};
+
+enum class ColorOutputSignalSubmissionStatus
+{
+  ACCEPTED,
+  UNSUPPORTED_COMPATIBILITY_PATH,
+  REJECTED,
+};
+
+struct VideoRenderTargetColorState
+{
+  std::optional<float> minimumLuminanceNits;
+  std::optional<float> peakLuminanceNits;
+  HdrOutputLuminanceSource luminanceSource{HdrOutputLuminanceSource::NONE};
+};
+
+struct VideoOutputSignalMetadata
+{
+  OutputStaticMetadataDecision decision{OutputStaticMetadataDecision::OMIT};
+  OutputMetadataEquivalence equivalence{OutputMetadataEquivalence::NOT_PROVEN};
+  VideoStaticHdrMetadata staticMetadata;
+};
+
 struct VideoOutputColorState
 {
   OutputEncoding encoding{OutputEncoding::INVALID};
   VideoOutputMode mode{VideoOutputMode::INVALID};
-  std::optional<float> minimumLuminanceNits;
-  std::optional<float> targetPeakLuminanceNits;
-  HdrOutputLuminanceSource luminanceSource{HdrOutputLuminanceSource::NONE};
-  VideoStaticHdrMetadata staticMetadata;
+  VideoRenderTargetColorState renderTarget;
+  VideoOutputSignalMetadata outputSignal;
 };
 
 struct VideoColorPolicyResult

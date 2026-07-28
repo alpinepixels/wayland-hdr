@@ -39,10 +39,11 @@ bool SameProcessing(const VideoProcessingColorState& left, const VideoProcessing
 
 bool SameOutput(const VideoOutputColorState& left, const VideoOutputColorState& right)
 {
-  return std::tie(left.encoding, left.mode, left.minimumLuminanceNits, left.targetPeakLuminanceNits,
-                  left.luminanceSource) ==
-         std::tie(right.encoding, right.mode, right.minimumLuminanceNits,
-                  right.targetPeakLuminanceNits, right.luminanceSource);
+  return std::tie(left.encoding, left.mode, left.renderTarget.minimumLuminanceNits,
+                  left.renderTarget.peakLuminanceNits, left.renderTarget.luminanceSource) ==
+             std::tie(right.encoding, right.mode, right.renderTarget.minimumLuminanceNits,
+                      right.renderTarget.peakLuminanceNits,
+                      right.renderTarget.luminanceSource);
 }
 } // namespace
 
@@ -90,26 +91,37 @@ VideoColorProcessingInvalidReason GetVideoColorProcessingInvalidReason(
 bool IsVideoColorOutputStateValid(const VideoOutputColorState& state)
 {
   if (state.encoding == OutputEncoding::INVALID || state.mode == VideoOutputMode::INVALID ||
-      !state.staticMetadata.IsStructurallyValid())
+      !state.outputSignal.staticMetadata.IsStructurallyValid())
     return false;
 
-  const bool hasValidPeak = state.targetPeakLuminanceNits &&
-                            std::isfinite(*state.targetPeakLuminanceNits) &&
-                            *state.targetPeakLuminanceNits > 0.0F;
+  const auto& target = state.renderTarget;
+  const auto& signal = state.outputSignal;
+  const bool hasStaticMetadata =
+      signal.staticMetadata.masteringDisplay || signal.staticMetadata.contentLight;
+  if (signal.decision == OutputStaticMetadataDecision::DERIVE ||
+      (signal.decision == OutputStaticMetadataDecision::OMIT &&
+       (signal.equivalence != OutputMetadataEquivalence::NOT_PROVEN || hasStaticMetadata)) ||
+      (signal.decision == OutputStaticMetadataDecision::PRESERVE_EQUIVALENT_SOURCE &&
+       (signal.equivalence == OutputMetadataEquivalence::NOT_PROVEN || !hasStaticMetadata)))
+    return false;
+
+  const bool hasValidPeak =
+      target.peakLuminanceNits && std::isfinite(*target.peakLuminanceNits) &&
+      *target.peakLuminanceNits > 0.0F;
   const bool hasValidMinimum =
-      !state.minimumLuminanceNits ||
-      (std::isfinite(*state.minimumLuminanceNits) && *state.minimumLuminanceNits >= 0.0F &&
-       hasValidPeak && *state.minimumLuminanceNits <= *state.targetPeakLuminanceNits);
+      !target.minimumLuminanceNits ||
+      (std::isfinite(*target.minimumLuminanceNits) && *target.minimumLuminanceNits >= 0.0F &&
+       hasValidPeak && *target.minimumLuminanceNits <= *target.peakLuminanceNits);
 
   if (state.encoding == OutputEncoding::PQ_BT2020)
     return state.mode == VideoOutputMode::HDR_PQ && hasValidPeak && hasValidMinimum &&
-           state.luminanceSource != HdrOutputLuminanceSource::NONE;
+           target.luminanceSource != HdrOutputLuminanceSource::NONE;
   if (state.encoding == OutputEncoding::SDR_BT709)
-    return state.mode == VideoOutputMode::SDR && !state.minimumLuminanceNits &&
-           !state.targetPeakLuminanceNits &&
-           state.luminanceSource == HdrOutputLuminanceSource::NONE &&
-           !state.staticMetadata.masteringDisplay && !state.staticMetadata.contentLight;
-  return hasValidMinimum && (!state.targetPeakLuminanceNits || hasValidPeak);
+    return state.mode == VideoOutputMode::SDR && !target.minimumLuminanceNits &&
+           !target.peakLuminanceNits &&
+           target.luminanceSource == HdrOutputLuminanceSource::NONE &&
+           signal.decision == OutputStaticMetadataDecision::OMIT && !hasStaticMetadata;
+  return hasValidMinimum && (!target.peakLuminanceNits || hasValidPeak);
 }
 
 bool ValidateVideoColorRenderRequest(const VideoColorRenderRequest& request,
@@ -150,6 +162,8 @@ bool ValidateVideoColorRenderRequestTransport(const VideoColorRenderRequest& req
          request.scanMode == SourceScanMode::PROGRESSIVE &&
          request.source.IsStructurallyValid() &&
          IsVideoColorProcessingStateValid(request.processing) && validColorMapTarget &&
+         request.desiredOutput.outputSignal.decision ==
+             OutputStaticMetadataDecision::OMIT &&
          IsVideoColorOutputStateValid(request.desiredOutput);
 }
 

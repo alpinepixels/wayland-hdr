@@ -3866,7 +3866,7 @@ void CLinuxRendererGL::LogColorSpaceContract(
 
   KODI::VIDEO::RENDERER::ColorTargetPeakSource peakSource =
       KODI::VIDEO::RENDERER::ColorTargetPeakSource::ZERO;
-  switch (request.desiredOutput.luminanceSource)
+  switch (request.desiredOutput.renderTarget.luminanceSource)
   {
     case KODI::VIDEO::HdrOutputLuminanceSource::ACTIVE_DISPLAY:
       peakSource = KODI::VIDEO::RENDERER::ColorTargetPeakSource::ACTIVE_DISPLAY;
@@ -3912,15 +3912,15 @@ void CLinuxRendererGL::LogColorSpaceContract(
       target.color.hdr.max_cll,
       target.color.hdr.max_fall,
       target.color.hdr.max_pq_y,
-      request.desiredOutput.targetPeakLuminanceNits,
+      request.desiredOutput.renderTarget.peakLuminanceNits,
       peakSource,
       request.desiredOutput.mode == KODI::VIDEO::VideoOutputMode::HDR_PQ,
       m_passthroughHDR,
       request.displayPeakLuminanceNits,
       masteringLuminance(request.source.staticMetadata, false),
       masteringLuminance(request.source.staticMetadata, true),
-      masteringLuminance(request.desiredOutput.staticMetadata, false),
-      masteringLuminance(request.desiredOutput.staticMetadata, true),
+      masteringLuminance(request.desiredOutput.outputSignal.staticMetadata, false),
+      masteringLuminance(request.desiredOutput.outputSignal.staticMetadata, true),
       reshapeAttached,
       reshapeHash,
       request.processing.colorMap.mode,

@@ -32,9 +32,10 @@ VideoColorRenderRequest Request(VideoSourceColorState classification,
   request.processing.colorMap.mode = VideoColorMapMode::DISPLAY_PEAK_ADAPTATION;
   request.desiredOutput.encoding = OutputEncoding::PQ_BT2020;
   request.desiredOutput.mode = VideoOutputMode::HDR_PQ;
-  request.desiredOutput.minimumLuminanceNits = 0.005F;
-  request.desiredOutput.targetPeakLuminanceNits = 600.0F;
-  request.desiredOutput.luminanceSource = HdrOutputLuminanceSource::ACTIVE_DISPLAY;
+  request.desiredOutput.renderTarget.minimumLuminanceNits = 0.005F;
+  request.desiredOutput.renderTarget.peakLuminanceNits = 600.0F;
+  request.desiredOutput.renderTarget.luminanceSource =
+      HdrOutputLuminanceSource::ACTIVE_DISPLAY;
   request.visibleCrop.bottom = 8;
   request.importedLayout = {
       2, 2, {{{1, 0, 0}, {2, 1, 1}, {}}}, {10, 16, 6, VideoSamplePacking::MSB_ALIGNED}};
@@ -231,4 +232,18 @@ TEST(TestLinuxRendererGLColorTranslation, ColorMapAndPeakDetectionFollowQualifie
   EXPECT_EQ(explicitMap.ColorMapFunction(), ColorMapFunctionDiagnostic::REINHARD);
   EXPECT_FLOAT_EQ(explicitMap.ColorMapParameters().tone_constants.reinhard_contrast, 0.42F);
   EXPECT_EQ(explicitMap.RenderParameters().peak_detect_params, nullptr);
+}
+
+TEST(TestLinuxRendererGLColorTranslation, SourceStaticMetadataNeverBecomesQualifiedTargetMetadata)
+{
+  auto source = DolbyVisionSource(5);
+  source.staticMetadata.contentLight = VideoContentLightMetadata{1400, 500};
+  const auto request = Request(std::move(source), DolbyVisionReshapeMode::REQUIRED);
+  CQualifiedLinuxColorTranslation translation;
+  ASSERT_TRUE(translation.Build(Input(request)).success);
+  EXPECT_FLOAT_EQ(translation.SourceFrame().color.hdr.max_cll, 1400.0F);
+  EXPECT_FLOAT_EQ(translation.SourceFrame().color.hdr.max_fall, 500.0F);
+  EXPECT_FLOAT_EQ(translation.TargetFrame().color.hdr.max_luma, 600.0F);
+  EXPECT_FLOAT_EQ(translation.TargetFrame().color.hdr.max_cll, 0.0F);
+  EXPECT_FLOAT_EQ(translation.TargetFrame().color.hdr.max_fall, 0.0F);
 }

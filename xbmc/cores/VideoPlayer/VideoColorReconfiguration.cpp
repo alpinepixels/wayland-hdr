@@ -42,11 +42,14 @@ bool HasSameProcessingState(const VideoProcessingColorState& left,
 
 bool HasSameOutputState(const VideoOutputColorState& left, const VideoOutputColorState& right)
 {
-  return std::tie(left.encoding, left.mode, left.minimumLuminanceNits, left.targetPeakLuminanceNits,
-                  left.luminanceSource) ==
-             std::tie(right.encoding, right.mode, right.minimumLuminanceNits,
-                      right.targetPeakLuminanceNits, right.luminanceSource) &&
-         HasSameStaticHdrMetadata(left.staticMetadata, right.staticMetadata);
+  return std::tie(left.encoding, left.mode, left.renderTarget.minimumLuminanceNits,
+                  left.renderTarget.peakLuminanceNits, left.renderTarget.luminanceSource,
+                  left.outputSignal.decision, left.outputSignal.equivalence) ==
+             std::tie(right.encoding, right.mode, right.renderTarget.minimumLuminanceNits,
+                      right.renderTarget.peakLuminanceNits, right.renderTarget.luminanceSource,
+                      right.outputSignal.decision, right.outputSignal.equivalence) &&
+         HasSameStaticHdrMetadata(left.outputSignal.staticMetadata,
+                                  right.outputSignal.staticMetadata);
 }
 
 bool HasValidGenerations(const VideoColorReconfigurationState& state)

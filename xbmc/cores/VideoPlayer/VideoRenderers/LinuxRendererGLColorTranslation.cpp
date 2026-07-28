@@ -312,13 +312,12 @@ LinuxColorTranslationResult CQualifiedLinuxColorTranslation::Build(
       return Failure(ColorExecutionReason::INVALID_OUTPUT_STATE,
                      ColorExecutionStage::SOURCE_TRANSLATION);
   }
-  if (request.desiredOutput.minimumLuminanceNits)
-    m_target.color.hdr.min_luma = *request.desiredOutput.minimumLuminanceNits == 0.0F
+  if (request.desiredOutput.renderTarget.minimumLuminanceNits)
+    m_target.color.hdr.min_luma = *request.desiredOutput.renderTarget.minimumLuminanceNits == 0.0F
                                       ? PL_COLOR_HDR_BLACK
-                                      : *request.desiredOutput.minimumLuminanceNits;
-  if (request.desiredOutput.targetPeakLuminanceNits)
-    m_target.color.hdr.max_luma = *request.desiredOutput.targetPeakLuminanceNits;
-  MapStaticMetadata(request.desiredOutput.staticMetadata, m_target.color.hdr);
+                                      : *request.desiredOutput.renderTarget.minimumLuminanceNits;
+  if (request.desiredOutput.renderTarget.peakLuminanceNits)
+    m_target.color.hdr.max_luma = *request.desiredOutput.renderTarget.peakLuminanceNits;
   m_target.crop = {0.0F, 0.0F, static_cast<float>(request.source.layout.visibleWidth),
                    static_cast<float>(request.source.layout.visibleHeight)};
 

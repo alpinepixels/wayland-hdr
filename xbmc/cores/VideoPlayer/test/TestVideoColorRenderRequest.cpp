@@ -43,9 +43,10 @@ TEST(TestVideoColorRenderRequest, OwnsDynamicPayloadsAndCrop)
                                  VideoColorFallbackTrigger::RENDER_FAILURE};
   request.desiredOutput.encoding = OutputEncoding::PQ_BT2020;
   request.desiredOutput.mode = VideoOutputMode::HDR_PQ;
-  request.desiredOutput.minimumLuminanceNits = 0.001F;
-  request.desiredOutput.targetPeakLuminanceNits = 1000.0F;
-  request.desiredOutput.luminanceSource = HdrOutputLuminanceSource::PLATFORM_FALLBACK;
+  request.desiredOutput.renderTarget.minimumLuminanceNits = 0.001F;
+  request.desiredOutput.renderTarget.peakLuminanceNits = 1000.0F;
+  request.desiredOutput.renderTarget.luminanceSource =
+      HdrOutputLuminanceSource::PLATFORM_FALLBACK;
   request.visibleCrop = {4, 6, 8, 10};
 
   source.dynamicMetadata.hdr10Plus.payload.clear();
@@ -67,11 +68,12 @@ TEST(TestVideoColorRenderRequest, OwnsDynamicPayloadsAndCrop)
   EXPECT_EQ(request.processing.colorMap.peakDetection, VideoPeakDetectionMode::DISABLED);
   EXPECT_EQ(request.processing.fallback.mode, VideoColorFallbackMode::LEGACY_DIRECT);
   EXPECT_EQ(request.desiredOutput.mode, VideoOutputMode::HDR_PQ);
-  ASSERT_TRUE(request.desiredOutput.minimumLuminanceNits);
-  EXPECT_FLOAT_EQ(*request.desiredOutput.minimumLuminanceNits, 0.001F);
-  ASSERT_TRUE(request.desiredOutput.targetPeakLuminanceNits);
-  EXPECT_FLOAT_EQ(*request.desiredOutput.targetPeakLuminanceNits, 1000.0F);
-  EXPECT_EQ(request.desiredOutput.luminanceSource, HdrOutputLuminanceSource::PLATFORM_FALLBACK);
+  ASSERT_TRUE(request.desiredOutput.renderTarget.minimumLuminanceNits);
+  EXPECT_FLOAT_EQ(*request.desiredOutput.renderTarget.minimumLuminanceNits, 0.001F);
+  ASSERT_TRUE(request.desiredOutput.renderTarget.peakLuminanceNits);
+  EXPECT_FLOAT_EQ(*request.desiredOutput.renderTarget.peakLuminanceNits, 1000.0F);
+  EXPECT_EQ(request.desiredOutput.renderTarget.luminanceSource,
+            HdrOutputLuminanceSource::PLATFORM_FALLBACK);
 }
 
 TEST(TestVideoColorRenderRequest, ResultDoesNotDefaultToFabricatedSuccess)

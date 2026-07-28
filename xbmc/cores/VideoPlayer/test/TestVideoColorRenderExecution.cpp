@@ -142,25 +142,33 @@ TEST(TestVideoColorRenderExecution, QualifiedPqOutputRequiresOwnedTargetLuminanc
   request.desiredOutput.mode = VideoOutputMode::HDR_PQ;
   request.processing.toneMap = ToneMapMode::NONE;
   request.processing.colorMap = {VideoColorMapMode::DISPLAY_PEAK_ADAPTATION};
-  request.desiredOutput.targetPeakLuminanceNits = 1000.0F;
-  request.desiredOutput.minimumLuminanceNits = 0.001F;
-  request.desiredOutput.luminanceSource = HdrOutputLuminanceSource::PLATFORM_FALLBACK;
+  request.desiredOutput.renderTarget.peakLuminanceNits = 1000.0F;
+  request.desiredOutput.renderTarget.minimumLuminanceNits = 0.001F;
+  request.desiredOutput.renderTarget.luminanceSource =
+      HdrOutputLuminanceSource::PLATFORM_FALLBACK;
   EXPECT_TRUE(ValidateVideoColorRenderRequest(request, request.handle, request.identity));
 
-  request.desiredOutput.targetPeakLuminanceNits.reset();
+  request.desiredOutput.renderTarget.peakLuminanceNits.reset();
   EXPECT_FALSE(ValidateVideoColorRenderRequest(request, request.handle, request.identity));
 }
 
 TEST(TestVideoColorRenderExecution, SdrOutputRejectsStaticHdrMetadata)
 {
   auto request = MakeRequest();
-  request.desiredOutput.staticMetadata.contentLight = VideoContentLightMetadata{1000, 400};
+  request.desiredOutput.outputSignal.staticMetadata.contentLight =
+      VideoContentLightMetadata{1000, 400};
+  request.desiredOutput.outputSignal.decision =
+      OutputStaticMetadataDecision::PRESERVE_EQUIVALENT_SOURCE;
+  request.desiredOutput.outputSignal.equivalence = OutputMetadataEquivalence::PROVEN_SOURCE;
   EXPECT_FALSE(IsVideoColorOutputStateValid(request.desiredOutput));
 
-  request.desiredOutput.staticMetadata = {};
+  request.desiredOutput.outputSignal = {};
   VideoMasteringDisplayMetadata mastering;
   mastering.luminance = VideoMasteringDisplayLuminance{{0, 1}, {1000, 1}};
-  request.desiredOutput.staticMetadata.masteringDisplay = mastering;
+  request.desiredOutput.outputSignal.staticMetadata.masteringDisplay = mastering;
+  request.desiredOutput.outputSignal.decision =
+      OutputStaticMetadataDecision::PRESERVE_EQUIVALENT_SOURCE;
+  request.desiredOutput.outputSignal.equivalence = OutputMetadataEquivalence::PROVEN_SOURCE;
   EXPECT_FALSE(IsVideoColorOutputStateValid(request.desiredOutput));
 }
 
@@ -169,8 +177,9 @@ TEST(TestVideoColorRenderExecution, StableOutputLuminanceDoesNotChangeTargetCach
   auto request = MakeRequest();
   request.desiredOutput.encoding = OutputEncoding::PQ_BT2020;
   request.desiredOutput.mode = VideoOutputMode::HDR_PQ;
-  request.desiredOutput.targetPeakLuminanceNits = 1000.0F;
-  request.desiredOutput.luminanceSource = HdrOutputLuminanceSource::PLATFORM_FALLBACK;
+  request.desiredOutput.renderTarget.peakLuminanceNits = 1000.0F;
+  request.desiredOutput.renderTarget.luminanceSource =
+      HdrOutputLuminanceSource::PLATFORM_FALLBACK;
   const auto first = MakeKey(request);
   const auto repeated = MakeKey(request);
   EXPECT_TRUE(HasSameVideoColorTargetCacheKey(first, repeated));
@@ -191,8 +200,9 @@ TEST(TestVideoColorRenderExecution, DirectHdr10ProcessingCannotFormExecutableReq
                                  VideoColorFallbackTrigger::RENDER_FAILURE};
   request.desiredOutput.encoding = OutputEncoding::PQ_BT2020;
   request.desiredOutput.mode = VideoOutputMode::HDR_PQ;
-  request.desiredOutput.targetPeakLuminanceNits = 1000.0F;
-  request.desiredOutput.luminanceSource = HdrOutputLuminanceSource::PLATFORM_FALLBACK;
+  request.desiredOutput.renderTarget.peakLuminanceNits = 1000.0F;
+  request.desiredOutput.renderTarget.luminanceSource =
+      HdrOutputLuminanceSource::PLATFORM_FALLBACK;
   EXPECT_EQ(GetVideoColorProcessingInvalidReason(request.processing),
             VideoColorProcessingInvalidReason::NONE);
   EXPECT_FALSE(ValidateVideoColorRenderRequest(request, request.handle, request.identity));
@@ -341,7 +351,10 @@ TEST(TestVideoColorRenderExecution, CacheKeyTracksExecutionButIgnoresFrameMetada
   changed.layout = request.source.layout;
   EXPECT_TRUE(HasSameVideoColorTargetCacheKey(original, changed));
 
-  changed.output.staticMetadata.contentLight = VideoContentLightMetadata{1000, 400};
+  changed.output.outputSignal = {
+      OutputStaticMetadataDecision::PRESERVE_EQUIVALENT_SOURCE,
+      OutputMetadataEquivalence::PROVEN_SOURCE,
+      {{}, VideoContentLightMetadata{1000, 400}}};
   EXPECT_TRUE(HasSameVideoColorTargetCacheKey(original, changed));
   request.source.dolbyVisionLuminance = {true, 7, 3079, 0.75F, std::nullopt};
   EXPECT_TRUE(HasSameVideoColorTargetCacheKey(original, MakeKey(request)));

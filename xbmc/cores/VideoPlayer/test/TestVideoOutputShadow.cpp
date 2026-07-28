@@ -41,8 +41,9 @@ VideoOutputPolicyContract Policy(OutputEncoding encoding = OutputEncoding::PQ_BT
       encoding == OutputEncoding::SDR_BT709 ? VideoOutputMode::SDR : VideoOutputMode::HDR_PQ;
   if (encoding == OutputEncoding::PQ_BT2020)
   {
-    policy.desiredOutput.targetPeakLuminanceNits = 1000.0F;
-    policy.desiredOutput.luminanceSource = HdrOutputLuminanceSource::ACTIVE_DISPLAY;
+    policy.desiredOutput.renderTarget.peakLuminanceNits = 1000.0F;
+    policy.desiredOutput.renderTarget.luminanceSource =
+        HdrOutputLuminanceSource::ACTIVE_DISPLAY;
   }
   policy.rendererGeneration = 1;
   policy.displayGeneration = 2;

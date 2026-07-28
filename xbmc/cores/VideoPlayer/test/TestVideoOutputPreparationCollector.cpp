@@ -25,9 +25,9 @@ VideoOutputColorState PqOutput()
   VideoOutputColorState output;
   output.encoding = OutputEncoding::PQ_BT2020;
   output.mode = VideoOutputMode::HDR_PQ;
-  output.minimumLuminanceNits = 0.01F;
-  output.targetPeakLuminanceNits = 1000.0F;
-  output.luminanceSource = HdrOutputLuminanceSource::ACTIVE_DISPLAY;
+  output.renderTarget.minimumLuminanceNits = 0.01F;
+  output.renderTarget.peakLuminanceNits = 1000.0F;
+  output.renderTarget.luminanceSource = HdrOutputLuminanceSource::ACTIVE_DISPLAY;
   return output;
 }
 
@@ -501,7 +501,9 @@ TEST(TestVideoOutputPreparationCollector, RejectsStaticMetadataCapabilityMismatc
   ASSERT_EQ(collector.PublishImageDescription(metadata).status,
             OutputPreparationPublicationStatus::PUBLISHED);
   auto pq = PqOutput();
-  pq.staticMetadata.contentLight = VideoContentLightMetadata{1000, 400};
+  pq.outputSignal = {OutputStaticMetadataDecision::PRESERVE_EQUIVALENT_SOURCE,
+                     OutputMetadataEquivalence::PROVEN_SOURCE,
+                     {{}, VideoContentLightMetadata{1000, 400}}};
   EXPECT_EQ(collector.Prepare(Authorization(), pq, 9).status,
             VideoOutputPreparationStatus::STATIC_METADATA_UNSUPPORTED);
 }

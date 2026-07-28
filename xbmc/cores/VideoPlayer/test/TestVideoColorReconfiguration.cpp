@@ -42,8 +42,9 @@ VideoColorPolicyResult Policy()
   policy.processing.path = ProcessingPath::DIRECT;
   policy.desiredOutput.encoding = OutputEncoding::PQ_BT2020;
   policy.desiredOutput.mode = VideoOutputMode::HDR_PQ;
-  policy.desiredOutput.targetPeakLuminanceNits = 1000.0F;
-  policy.desiredOutput.luminanceSource = HdrOutputLuminanceSource::PLATFORM_FALLBACK;
+  policy.desiredOutput.renderTarget.peakLuminanceNits = 1000.0F;
+  policy.desiredOutput.renderTarget.luminanceSource =
+      HdrOutputLuminanceSource::PLATFORM_FALLBACK;
   policy.rendererGeneration = 3;
   policy.displayGeneration = 5;
   policy.settingsGeneration = 7;
@@ -124,7 +125,7 @@ TEST(TestVideoColorReconfiguration, AxesAreIndependent)
              ColorReconfigurationClass::NONE);
 
   auto output = current;
-  output.output.state.targetPeakLuminanceNits = 500.0F;
+  output.output.state.renderTarget.peakLuminanceNits = 500.0F;
   ExpectOnly(ClassifyVideoColorReconfiguration(current, output), ColorReconfigurationClass::NONE,
              ColorReconfigurationClass::NONE, ColorReconfigurationClass::NONE,
              ColorReconfigurationClass::OUTPUT_CONTRACT_CHANGE);
@@ -266,8 +267,8 @@ TEST(TestVideoColorReconfiguration, ColorEncodingAndScanModeAreFrameAndProcessin
   proposed.processing.state.toneMap = ToneMapMode::HDR_TO_SDR;
   proposed.output.state.encoding = OutputEncoding::SDR_BT709;
   proposed.output.state.mode = VideoOutputMode::SDR;
-  proposed.output.state.targetPeakLuminanceNits.reset();
-  proposed.output.state.luminanceSource = HdrOutputLuminanceSource::NONE;
+  proposed.output.state.renderTarget.peakLuminanceNits.reset();
+  proposed.output.state.renderTarget.luminanceSource = HdrOutputLuminanceSource::NONE;
 
   ExpectOnly(ClassifyVideoColorReconfiguration(current, proposed),
              ColorReconfigurationClass::FRAME_METADATA_UPDATE,

@@ -85,10 +85,48 @@ VideoColorPolicyResult Result(const VideoSourceColorState& source,
   if (output == OutputEncoding::PQ_BT2020 || output == OutputEncoding::HLG_BT2020 ||
       output == OutputEncoding::NATIVE_DOLBY_VISION)
   {
-    result.desiredOutput.minimumLuminanceNits = display.minimumLuminanceNits;
-    result.desiredOutput.targetPeakLuminanceNits = display.peakLuminanceNits;
-    result.desiredOutput.luminanceSource = display.luminanceSource;
-    result.desiredOutput.staticMetadata = source.staticMetadata;
+    result.desiredOutput.renderTarget.minimumLuminanceNits = display.minimumLuminanceNits;
+    result.desiredOutput.renderTarget.peakLuminanceNits = display.peakLuminanceNits;
+    result.desiredOutput.renderTarget.luminanceSource = display.luminanceSource;
+  }
+
+  const bool directPresentation =
+      execution == ColorExecutionDisposition::DIRECT ||
+      (execution == ColorExecutionDisposition::SAFE_FALLBACK &&
+       safeFallbackExecution == SafeFallbackExecution::DIRECT_PRESENTATION);
+  const bool unchangedProcessing =
+      processing.path == ProcessingPath::DIRECT && processing.toneMap == ToneMapMode::NONE &&
+      processing.dolbyVisionReshape != DolbyVisionReshapeMode::REQUIRED &&
+      processing.dolbyVisionReshape != DolbyVisionReshapeMode::OPTIONAL_APPLY &&
+      processing.dynamicMetadata != DynamicMetadataMode::PROCESS &&
+      processing.colorMap.mode == VideoColorMapMode::LIBPLACEBO_DEFAULTS &&
+      processing.colorMap.peakDetection == VideoPeakDetectionMode::DISABLED;
+  const bool completeHdr10Signal =
+      source.layout.IsStructurallyValid() && source.layout.sampleDepth >= 10 &&
+      source.encoding.primaries == AVCOL_PRI_BT2020 &&
+      source.encoding.transfer == AVCOL_TRC_SMPTE2084 &&
+      source.encoding.matrix == AVCOL_SPC_BT2020_NCL &&
+      source.encoding.range != VideoColorRange::UNKNOWN && output == OutputEncoding::PQ_BT2020;
+  const bool hasStaticMetadata =
+      source.staticMetadata.masteringDisplay || source.staticMetadata.contentLight;
+  const bool directHdr10 =
+      source.classification == VideoSourceClassification::HDR10 &&
+      execution == ColorExecutionDisposition::DIRECT;
+  const bool unchangedHdr10PlusBase =
+      source.classification == VideoSourceClassification::HDR10_PLUS &&
+      execution == ColorExecutionDisposition::SAFE_FALLBACK &&
+      safeFallbackExecution == SafeFallbackExecution::DIRECT_PRESENTATION &&
+      (processing.dynamicMetadata == DynamicMetadataMode::NONE ||
+       processing.dynamicMetadata == DynamicMetadataMode::RETAIN_ONLY);
+  if (directPresentation && unchangedProcessing && completeHdr10Signal && hasStaticMetadata &&
+      (directHdr10 || unchangedHdr10PlusBase))
+  {
+    result.desiredOutput.outputSignal.decision =
+        OutputStaticMetadataDecision::PRESERVE_EQUIVALENT_SOURCE;
+    result.desiredOutput.outputSignal.equivalence =
+        directHdr10 ? OutputMetadataEquivalence::PROVEN_SOURCE
+                    : OutputMetadataEquivalence::PROVEN_COMPATIBLE_BASE;
+    result.desiredOutput.outputSignal.staticMetadata = source.staticMetadata;
   }
   result.rendererGeneration = renderer.generation;
   result.displayGeneration = display.generation;
@@ -209,26 +247,37 @@ bool HasNoDirectExecutionFallback(const VideoProcessingColorState& processing)
 bool IsDirectOutputSignalingCoherent(const VideoOutputColorState& output)
 {
   if (output.encoding == OutputEncoding::INVALID || output.mode == VideoOutputMode::INVALID ||
-      !output.staticMetadata.IsStructurallyValid())
+      !output.outputSignal.staticMetadata.IsStructurallyValid())
     return false;
 
-  const bool hasValidPeak = output.targetPeakLuminanceNits &&
-                            std::isfinite(*output.targetPeakLuminanceNits) &&
-                            *output.targetPeakLuminanceNits > 0.0F;
+  const auto& target = output.renderTarget;
+  const auto& signal = output.outputSignal;
+  const bool hasStaticMetadata =
+      signal.staticMetadata.masteringDisplay || signal.staticMetadata.contentLight;
+  if (signal.decision == OutputStaticMetadataDecision::DERIVE ||
+      (signal.decision == OutputStaticMetadataDecision::OMIT &&
+       (signal.equivalence != OutputMetadataEquivalence::NOT_PROVEN || hasStaticMetadata)) ||
+      (signal.decision == OutputStaticMetadataDecision::PRESERVE_EQUIVALENT_SOURCE &&
+       (signal.equivalence == OutputMetadataEquivalence::NOT_PROVEN || !hasStaticMetadata)))
+    return false;
+
+  const bool hasValidPeak =
+      target.peakLuminanceNits && std::isfinite(*target.peakLuminanceNits) &&
+      *target.peakLuminanceNits > 0.0F;
   const bool hasValidMinimum =
-      !output.minimumLuminanceNits ||
-      (std::isfinite(*output.minimumLuminanceNits) && *output.minimumLuminanceNits >= 0.0F &&
-       hasValidPeak && *output.minimumLuminanceNits <= *output.targetPeakLuminanceNits);
+      !target.minimumLuminanceNits ||
+      (std::isfinite(*target.minimumLuminanceNits) && *target.minimumLuminanceNits >= 0.0F &&
+       hasValidPeak && *target.minimumLuminanceNits <= *target.peakLuminanceNits);
 
   if (output.encoding == OutputEncoding::PQ_BT2020)
     return output.mode == VideoOutputMode::HDR_PQ && hasValidPeak && hasValidMinimum &&
-           output.luminanceSource != HdrOutputLuminanceSource::NONE;
+           target.luminanceSource != HdrOutputLuminanceSource::NONE;
   if (output.encoding == OutputEncoding::SDR_BT709)
-    return output.mode == VideoOutputMode::SDR && !output.minimumLuminanceNits &&
-           !output.targetPeakLuminanceNits &&
-           output.luminanceSource == HdrOutputLuminanceSource::NONE &&
-           !output.staticMetadata.masteringDisplay && !output.staticMetadata.contentLight;
-  return hasValidMinimum && (!output.targetPeakLuminanceNits || hasValidPeak);
+    return output.mode == VideoOutputMode::SDR && !target.minimumLuminanceNits &&
+           !target.peakLuminanceNits &&
+           target.luminanceSource == HdrOutputLuminanceSource::NONE &&
+           signal.decision == OutputStaticMetadataDecision::OMIT && !hasStaticMetadata;
+  return hasValidMinimum && (!target.peakLuminanceNits || hasValidPeak);
 }
 
 bool IsDirectSignalEquivalent(const VideoSourceColorState& source,
@@ -378,9 +427,21 @@ VideoColorPolicyResult ResolveBaseLayer(const VideoSourceColorState& source,
 ColorPolicyTransportStatus ValidateColorPolicyTransport(
     const VideoSourceColorState& source, const VideoColorPolicyResult& policy)
 {
+  const auto& signal = policy.desiredOutput.outputSignal;
+  if (signal.decision == OutputStaticMetadataDecision::PRESERVE_EQUIVALENT_SOURCE &&
+      (!HasSameStaticHdrMetadata(signal.staticMetadata, source.staticMetadata) ||
+       (signal.equivalence == OutputMetadataEquivalence::PROVEN_SOURCE &&
+        source.classification != VideoSourceClassification::HDR10) ||
+       (signal.equivalence == OutputMetadataEquivalence::PROVEN_COMPATIBLE_BASE &&
+        source.classification != VideoSourceClassification::HDR10_PLUS)))
+    return ColorPolicyTransportStatus::INVALID_OUTPUT_EQUIVALENCE;
+
   if (policy.execution != ColorExecutionDisposition::REJECT &&
       (source.classification == VideoSourceClassification::UNKNOWN ||
        source.classification == VideoSourceClassification::CONTRADICTORY))
+    return ColorPolicyTransportStatus::INVALID_OUTPUT_EQUIVALENCE;
+  if (policy.execution != ColorExecutionDisposition::REJECT &&
+      !IsDirectOutputSignalingCoherent(policy.desiredOutput))
     return ColorPolicyTransportStatus::INVALID_OUTPUT_EQUIVALENCE;
 
   switch (policy.execution)
@@ -409,7 +470,8 @@ ColorPolicyTransportStatus ValidateColorPolicyTransport(
       if (policy.disposition != PolicyDisposition::SUPPORTED ||
           policy.safeFallbackExecution != SafeFallbackExecution::NONE)
         return ColorPolicyTransportStatus::INVALID_SEMANTIC_DISPOSITION;
-      return policy.processing.path == ProcessingPath::COLOR_PROCESSOR
+      return policy.processing.path == ProcessingPath::COLOR_PROCESSOR &&
+                     signal.decision == OutputStaticMetadataDecision::OMIT
                  ? ColorPolicyTransportStatus::VALID_QUALIFIED
                  : ColorPolicyTransportStatus::INVALID_PROCESSING_PATH;
 
@@ -428,7 +490,8 @@ ColorPolicyTransportStatus ValidateColorPolicyTransport(
       }
       if (policy.safeFallbackExecution == SafeFallbackExecution::QUALIFIED_PROCESSING)
       {
-        return policy.processing.path == ProcessingPath::COLOR_PROCESSOR
+        return policy.processing.path == ProcessingPath::COLOR_PROCESSOR &&
+                       signal.decision == OutputStaticMetadataDecision::OMIT
                    ? ColorPolicyTransportStatus::VALID_SAFE_FALLBACK_QUALIFIED
                    : ColorPolicyTransportStatus::INVALID_PROCESSING_PATH;
       }

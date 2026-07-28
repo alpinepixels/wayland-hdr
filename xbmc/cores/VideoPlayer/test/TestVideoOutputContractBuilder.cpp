@@ -18,9 +18,10 @@ VideoOutputPolicyContract PqPolicy()
   VideoOutputPolicyContract policy;
   policy.desiredOutput.encoding = OutputEncoding::PQ_BT2020;
   policy.desiredOutput.mode = VideoOutputMode::HDR_PQ;
-  policy.desiredOutput.minimumLuminanceNits = 0.01F;
-  policy.desiredOutput.targetPeakLuminanceNits = 1000.0F;
-  policy.desiredOutput.luminanceSource = HdrOutputLuminanceSource::ACTIVE_DISPLAY;
+  policy.desiredOutput.renderTarget.minimumLuminanceNits = 0.01F;
+  policy.desiredOutput.renderTarget.peakLuminanceNits = 1000.0F;
+  policy.desiredOutput.renderTarget.luminanceSource =
+      HdrOutputLuminanceSource::ACTIVE_DISPLAY;
   policy.rendererGeneration = 11;
   policy.displayGeneration = 12;
   policy.settingsGeneration = 13;
@@ -105,6 +106,10 @@ TEST(TestVideoOutputContractBuilder, BuildsPqContractsFromIndependentAuthorities
   EXPECT_EQ(result.contracts.surface.encoding, OutputSurfaceEncoding::PQ);
   EXPECT_EQ(result.contracts.metadata.primaries, OutputColorPrimaries::BT2020);
   EXPECT_EQ(result.contracts.metadata.transfer, OutputColorTransfer::PQ);
+  EXPECT_FALSE(result.contracts.metadata.staticMetadata.masteringDisplay);
+  EXPECT_FALSE(result.contracts.metadata.staticMetadata.contentLight);
+  ASSERT_TRUE(result.contracts.target.peakLuminanceNits);
+  EXPECT_FLOAT_EQ(*result.contracts.target.peakLuminanceNits, 1000.0F);
   EXPECT_EQ(result.contracts.target.width, 3840U);
   EXPECT_EQ(result.contracts.target.height, 2160U);
   EXPECT_EQ(result.contracts.target.executionContextGeneration, 24U);
@@ -133,14 +138,15 @@ TEST(TestVideoOutputContractBuilder, BuildsCoherentSdrWithoutHdrLuminance)
 TEST(TestVideoOutputContractBuilder, RejectsStaticHdrMetadataForSdr)
 {
   auto policy = SdrPolicy();
-  policy.desiredOutput.staticMetadata.contentLight = VideoContentLightMetadata{1000, 400};
+  policy.desiredOutput.outputSignal.staticMetadata.contentLight =
+      VideoContentLightMetadata{1000, 400};
   EXPECT_EQ(BuildVideoOutputContracts(policy, SdrPreparation()).status,
             VideoOutputContractBuildStatus::INVALID_OUTPUT_STATE);
 
   policy = SdrPolicy();
   VideoMasteringDisplayMetadata mastering;
   mastering.luminance = VideoMasteringDisplayLuminance{{0, 1}, {1000, 1}};
-  policy.desiredOutput.staticMetadata.masteringDisplay = mastering;
+  policy.desiredOutput.outputSignal.staticMetadata.masteringDisplay = mastering;
   EXPECT_EQ(BuildVideoOutputContracts(policy, SdrPreparation()).status,
             VideoOutputContractBuildStatus::INVALID_OUTPUT_STATE);
 }
@@ -154,35 +160,39 @@ TEST(TestVideoOutputContractBuilder, RejectsInvalidPqLuminanceContract)
   };
 
   auto policy = PqPolicy();
-  policy.desiredOutput.targetPeakLuminanceNits.reset();
+  policy.desiredOutput.renderTarget.peakLuminanceNits.reset();
   expectInvalid(policy);
   policy = PqPolicy();
-  policy.desiredOutput.targetPeakLuminanceNits = 0.0F;
+  policy.desiredOutput.renderTarget.peakLuminanceNits = 0.0F;
   expectInvalid(policy);
   policy = PqPolicy();
-  policy.desiredOutput.targetPeakLuminanceNits = -1.0F;
+  policy.desiredOutput.renderTarget.peakLuminanceNits = -1.0F;
   expectInvalid(policy);
   policy = PqPolicy();
-  policy.desiredOutput.targetPeakLuminanceNits = std::numeric_limits<float>::quiet_NaN();
+  policy.desiredOutput.renderTarget.peakLuminanceNits =
+      std::numeric_limits<float>::quiet_NaN();
   expectInvalid(policy);
   policy = PqPolicy();
-  policy.desiredOutput.targetPeakLuminanceNits = std::numeric_limits<float>::infinity();
+  policy.desiredOutput.renderTarget.peakLuminanceNits =
+      std::numeric_limits<float>::infinity();
   expectInvalid(policy);
   policy = PqPolicy();
-  policy.desiredOutput.luminanceSource = HdrOutputLuminanceSource::NONE;
+  policy.desiredOutput.renderTarget.luminanceSource = HdrOutputLuminanceSource::NONE;
   expectInvalid(policy);
 
   policy = PqPolicy();
-  policy.desiredOutput.minimumLuminanceNits = -1.0F;
+  policy.desiredOutput.renderTarget.minimumLuminanceNits = -1.0F;
   expectInvalid(policy);
   policy = PqPolicy();
-  policy.desiredOutput.minimumLuminanceNits = std::numeric_limits<float>::quiet_NaN();
+  policy.desiredOutput.renderTarget.minimumLuminanceNits =
+      std::numeric_limits<float>::quiet_NaN();
   expectInvalid(policy);
   policy = PqPolicy();
-  policy.desiredOutput.minimumLuminanceNits = std::numeric_limits<float>::infinity();
+  policy.desiredOutput.renderTarget.minimumLuminanceNits =
+      std::numeric_limits<float>::infinity();
   expectInvalid(policy);
   policy = PqPolicy();
-  policy.desiredOutput.minimumLuminanceNits = 1001.0F;
+  policy.desiredOutput.renderTarget.minimumLuminanceNits = 1001.0F;
   expectInvalid(policy);
 }
 
@@ -217,8 +227,14 @@ TEST(TestVideoOutputContractBuilder, PromotedStaticMetadataChangesOnlyImageDescr
 {
   auto firstPolicy = PqPolicy();
   auto secondPolicy = firstPolicy;
-  firstPolicy.desiredOutput.staticMetadata.contentLight = VideoContentLightMetadata{1000, 400};
-  secondPolicy.desiredOutput.staticMetadata.contentLight = VideoContentLightMetadata{600, 200};
+  firstPolicy.desiredOutput.outputSignal = {
+      OutputStaticMetadataDecision::PRESERVE_EQUIVALENT_SOURCE,
+      OutputMetadataEquivalence::PROVEN_SOURCE,
+      {{}, VideoContentLightMetadata{1000, 400}}};
+  secondPolicy.desiredOutput.outputSignal = {
+      OutputStaticMetadataDecision::PRESERVE_EQUIVALENT_SOURCE,
+      OutputMetadataEquivalence::PROVEN_SOURCE,
+      {{}, VideoContentLightMetadata{600, 200}}};
   const auto first = BuildVideoOutputContracts(firstPolicy, PqPreparation());
   const auto second = BuildVideoOutputContracts(secondPolicy, PqPreparation());
   ASSERT_TRUE(first.IsValid());
@@ -234,7 +250,10 @@ TEST(TestVideoOutputContractBuilder, PromotedStaticMetadataChangesOnlyImageDescr
 TEST(TestVideoOutputContractBuilder, StaticMetadataRequiresExplicitAdapterSupport)
 {
   auto policy = PqPolicy();
-  policy.desiredOutput.staticMetadata.contentLight = VideoContentLightMetadata{1000, 400};
+  policy.desiredOutput.outputSignal = {
+      OutputStaticMetadataDecision::PRESERVE_EQUIVALENT_SOURCE,
+      OutputMetadataEquivalence::PROVEN_SOURCE,
+      {{}, VideoContentLightMetadata{1000, 400}}};
   auto preparation = PqPreparation();
   preparation.metadata.staticMetadata = OutputPreparationSupport::UNSUPPORTED;
   EXPECT_EQ(BuildVideoOutputContracts(policy, preparation).status,
