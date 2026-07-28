@@ -193,6 +193,35 @@ enum class PolicyDisposition
   INVALID_INPUT,
 };
 
+enum class ColorExecutionDisposition
+{
+  DIRECT,
+  QUALIFIED,
+  SAFE_FALLBACK,
+  REJECT,
+};
+
+enum class SafeFallbackExecution
+{
+  NONE,
+  DIRECT_PRESENTATION,
+  QUALIFIED_PROCESSING,
+};
+
+enum class ColorPolicyTransportStatus
+{
+  VALID_DIRECT,
+  VALID_QUALIFIED,
+  VALID_SAFE_FALLBACK_DIRECT,
+  VALID_SAFE_FALLBACK_QUALIFIED,
+  VALID_REJECT,
+  INVALID_SEMANTIC_DISPOSITION,
+  INVALID_PROCESSING_PATH,
+  INVALID_FALLBACK_ROUTE,
+  MANDATORY_PROCESSING_UNSATISFIED,
+  INVALID_OUTPUT_EQUIVALENCE,
+};
+
 enum class PolicyReason
 {
   NONE,
@@ -317,6 +346,8 @@ struct VideoOutputColorState
 struct VideoColorPolicyResult
 {
   PolicyDisposition disposition{PolicyDisposition::INVALID_INPUT};
+  ColorExecutionDisposition execution{ColorExecutionDisposition::REJECT};
+  SafeFallbackExecution safeFallbackExecution{SafeFallbackExecution::NONE};
   PolicyReason reason{PolicyReason::INVALID_SOURCE};
   VideoProcessingColorState processing;
   VideoOutputColorState desiredOutput;
@@ -330,6 +361,9 @@ struct VideoColorPolicyResult
     const RendererColorCapabilities& renderer,
     const DisplayColorCapabilities& display,
     const VideoColorPolicySettings& settings);
+
+[[nodiscard]] ColorPolicyTransportStatus ValidateColorPolicyTransport(
+    const VideoSourceColorState& source, const VideoColorPolicyResult& policy);
 
 [[nodiscard]] DisplayColorCapabilities MakeDisplayColorCapabilities(
     const CHDRCapabilities& capabilities,
