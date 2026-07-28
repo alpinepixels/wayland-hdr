@@ -5699,6 +5699,7 @@ TEST(TestRenderManagerResources, AdmissionClosureCancelsOnlyExactReservation)
 TEST(TestRenderManagerResources, RetryableBackendBlockRestoresLogicalCapacity)
 {
   CDVDClock clock;
+  clock.SetTimelineGeneration(1);
   CRenderManager manager(clock, nullptr);
   CTestRenderManagerFlushAccess::ConfigurePool(manager, 3);
   CTestSubmissionRenderer renderer(RendererSubmissionStatus::RETRY_LATER,
@@ -5710,11 +5711,26 @@ TEST(TestRenderManagerResources, RetryableBackendBlockRestoresLogicalCapacity)
 
   VideoPicture picture;
   picture.identity = identity;
-  picture.sourceColorState = CTestRenderManagerFlushAccess::SourceState();
+  picture.sourceColorState = CTestRenderManagerFlushAccess::SourceState(
+      KODI::VIDEO::VideoSourceClassification::HDR10);
+  picture.sourceColorState.encoding = {
+      AVCOL_PRI_BT2020, AVCOL_TRC_SMPTE2084, AVCOL_SPC_BT2020_NCL,
+      KODI::VIDEO::VideoColorRange::LIMITED, AVCHROMA_LOC_LEFT};
+  auto policy = manager.ResolveColorPolicy(picture);
+  policy.disposition = KODI::VIDEO::PolicyDisposition::SUPPORTED;
+  policy.execution = KODI::VIDEO::ColorExecutionDisposition::DIRECT;
+  policy.processing = {KODI::VIDEO::ProcessingPath::DIRECT};
+  policy.desiredOutput.encoding = KODI::VIDEO::OutputEncoding::PQ_BT2020;
+  policy.desiredOutput.mode = KODI::VIDEO::VideoOutputMode::HDR_PQ;
+  policy.desiredOutput.renderTarget.peakLuminanceNits = 1000.0F;
+  policy.desiredOutput.renderTarget.luminanceSource =
+      KODI::VIDEO::HdrOutputLuminanceSource::PLATFORM_FALLBACK;
+  policy.reason = KODI::VIDEO::PolicyReason::NONE;
   volatile std::atomic_bool stop{false};
   const auto outcome =
       manager.AddVideoPicture(picture, stop, EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE,
-                              CRenderManager::PresentationRequestType::NORMAL, *reservation);
+                              CRenderManager::PresentationRequestType::NORMAL, *reservation,
+                              policy);
 
   EXPECT_EQ(outcome.result, CRenderManager::PictureSubmissionResult::BACKEND_CAPACITY_BLOCKED);
   EXPECT_TRUE(CTestRenderManagerFlushAccess::IsFree(manager, reservation->handle.index));
@@ -5812,6 +5828,7 @@ TEST(TestRenderManagerBackendBoundary,
      AdmissionClosureRevokesInFlightSubmissionAuthorization)
 {
   CDVDClock clock;
+  clock.SetTimelineGeneration(1);
   CTestRenderMsg playerPort;
   CRenderManager manager(clock, &playerPort);
   CTestRenderManagerFlushAccess::ConfigurePool(manager, 3);
@@ -5824,7 +5841,21 @@ TEST(TestRenderManagerBackendBoundary,
 
   VideoPicture picture;
   picture.identity = {1, 392, 1};
-  picture.sourceColorState = CTestRenderManagerFlushAccess::SourceState();
+  picture.sourceColorState = CTestRenderManagerFlushAccess::SourceState(
+      KODI::VIDEO::VideoSourceClassification::HDR10);
+  picture.sourceColorState.encoding = {
+      AVCOL_PRI_BT2020, AVCOL_TRC_SMPTE2084, AVCOL_SPC_BT2020_NCL,
+      KODI::VIDEO::VideoColorRange::LIMITED, AVCHROMA_LOC_LEFT};
+  auto policy = manager.ResolveColorPolicy(picture);
+  policy.disposition = KODI::VIDEO::PolicyDisposition::SUPPORTED;
+  policy.execution = KODI::VIDEO::ColorExecutionDisposition::DIRECT;
+  policy.processing = {KODI::VIDEO::ProcessingPath::DIRECT};
+  policy.desiredOutput.encoding = KODI::VIDEO::OutputEncoding::PQ_BT2020;
+  policy.desiredOutput.mode = KODI::VIDEO::VideoOutputMode::HDR_PQ;
+  policy.desiredOutput.renderTarget.peakLuminanceNits = 1000.0F;
+  policy.desiredOutput.renderTarget.luminanceSource =
+      KODI::VIDEO::HdrOutputLuminanceSource::PLATFORM_FALLBACK;
+  policy.reason = KODI::VIDEO::PolicyReason::NONE;
 
   const auto reservation = manager.ReservePresentation(picture.identity);
   ASSERT_TRUE(reservation.has_value());
@@ -5836,7 +5867,7 @@ TEST(TestRenderManagerBackendBoundary,
       {
         return manager.AddVideoPicture(
             picture, stop, EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE,
-            CRenderManager::PresentationRequestType::NORMAL, *reservation);
+            CRenderManager::PresentationRequestType::NORMAL, *reservation, policy);
       });
 
   ASSERT_TRUE(renderer.WaitForSubmissionEntry(std::chrono::seconds(1)));
@@ -5890,7 +5921,21 @@ TEST(TestRenderManagerBackendBoundary,
 
   VideoPicture picture;
   picture.identity = {1, 393, 1};
-  picture.sourceColorState = CTestRenderManagerFlushAccess::SourceState();
+  picture.sourceColorState = CTestRenderManagerFlushAccess::SourceState(
+      KODI::VIDEO::VideoSourceClassification::HDR10);
+  picture.sourceColorState.encoding = {
+      AVCOL_PRI_BT2020, AVCOL_TRC_SMPTE2084, AVCOL_SPC_BT2020_NCL,
+      KODI::VIDEO::VideoColorRange::LIMITED, AVCHROMA_LOC_LEFT};
+  auto policy = manager.ResolveColorPolicy(picture);
+  policy.disposition = KODI::VIDEO::PolicyDisposition::SUPPORTED;
+  policy.execution = KODI::VIDEO::ColorExecutionDisposition::DIRECT;
+  policy.processing = {KODI::VIDEO::ProcessingPath::DIRECT};
+  policy.desiredOutput.encoding = KODI::VIDEO::OutputEncoding::PQ_BT2020;
+  policy.desiredOutput.mode = KODI::VIDEO::VideoOutputMode::HDR_PQ;
+  policy.desiredOutput.renderTarget.peakLuminanceNits = 1000.0F;
+  policy.desiredOutput.renderTarget.luminanceSource =
+      KODI::VIDEO::HdrOutputLuminanceSource::PLATFORM_FALLBACK;
+  policy.reason = KODI::VIDEO::PolicyReason::NONE;
 
   const auto reservation = manager.ReservePresentation(picture.identity);
   ASSERT_TRUE(reservation.has_value());
@@ -5902,7 +5947,7 @@ TEST(TestRenderManagerBackendBoundary,
       {
         return manager.AddVideoPicture(
             picture, stop, EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE,
-            CRenderManager::PresentationRequestType::NORMAL, *reservation);
+            CRenderManager::PresentationRequestType::NORMAL, *reservation, policy);
       });
 
   ASSERT_TRUE(renderer.WaitForSubmissionEntry(std::chrono::seconds(1)));
@@ -5952,7 +5997,21 @@ TEST(TestRenderManagerBackendBoundary,
 
   VideoPicture picture;
   picture.identity = {1, 395, 1};
-  picture.sourceColorState = CTestRenderManagerFlushAccess::SourceState();
+  picture.sourceColorState = CTestRenderManagerFlushAccess::SourceState(
+      KODI::VIDEO::VideoSourceClassification::HDR10);
+  picture.sourceColorState.encoding = {
+      AVCOL_PRI_BT2020, AVCOL_TRC_SMPTE2084, AVCOL_SPC_BT2020_NCL,
+      KODI::VIDEO::VideoColorRange::LIMITED, AVCHROMA_LOC_LEFT};
+  auto policy = manager.ResolveColorPolicy(picture);
+  policy.disposition = KODI::VIDEO::PolicyDisposition::SUPPORTED;
+  policy.execution = KODI::VIDEO::ColorExecutionDisposition::DIRECT;
+  policy.processing = {KODI::VIDEO::ProcessingPath::DIRECT};
+  policy.desiredOutput.encoding = KODI::VIDEO::OutputEncoding::PQ_BT2020;
+  policy.desiredOutput.mode = KODI::VIDEO::VideoOutputMode::HDR_PQ;
+  policy.desiredOutput.renderTarget.peakLuminanceNits = 1000.0F;
+  policy.desiredOutput.renderTarget.luminanceSource =
+      KODI::VIDEO::HdrOutputLuminanceSource::PLATFORM_FALLBACK;
+  policy.reason = KODI::VIDEO::PolicyReason::NONE;
 
   const auto reservation = manager.ReservePresentation(picture.identity);
   ASSERT_TRUE(reservation.has_value());
@@ -5964,7 +6023,7 @@ TEST(TestRenderManagerBackendBoundary,
       {
         return manager.AddVideoPicture(
             picture, stop, EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE,
-            CRenderManager::PresentationRequestType::NORMAL, *reservation);
+            CRenderManager::PresentationRequestType::NORMAL, *reservation, policy);
       });
 
   ASSERT_TRUE(renderer.WaitForSubmissionEntry(std::chrono::seconds(1)));
@@ -6023,7 +6082,21 @@ TEST(TestRenderManagerBackendBoundary,
 
   VideoPicture picture;
   picture.identity = {1, 396, 1};
-  picture.sourceColorState = CTestRenderManagerFlushAccess::SourceState();
+  picture.sourceColorState = CTestRenderManagerFlushAccess::SourceState(
+      KODI::VIDEO::VideoSourceClassification::HDR10);
+  picture.sourceColorState.encoding = {
+      AVCOL_PRI_BT2020, AVCOL_TRC_SMPTE2084, AVCOL_SPC_BT2020_NCL,
+      KODI::VIDEO::VideoColorRange::LIMITED, AVCHROMA_LOC_LEFT};
+  auto policy = manager.ResolveColorPolicy(picture);
+  policy.disposition = KODI::VIDEO::PolicyDisposition::SUPPORTED;
+  policy.execution = KODI::VIDEO::ColorExecutionDisposition::DIRECT;
+  policy.processing = {KODI::VIDEO::ProcessingPath::DIRECT};
+  policy.desiredOutput.encoding = KODI::VIDEO::OutputEncoding::PQ_BT2020;
+  policy.desiredOutput.mode = KODI::VIDEO::VideoOutputMode::HDR_PQ;
+  policy.desiredOutput.renderTarget.peakLuminanceNits = 1000.0F;
+  policy.desiredOutput.renderTarget.luminanceSource =
+      KODI::VIDEO::HdrOutputLuminanceSource::PLATFORM_FALLBACK;
+  policy.reason = KODI::VIDEO::PolicyReason::NONE;
 
   const auto reservation = manager.ReservePresentation(picture.identity);
   ASSERT_TRUE(reservation.has_value());
@@ -6035,7 +6108,7 @@ TEST(TestRenderManagerBackendBoundary,
       {
         return manager.AddVideoPicture(
             picture, stop, EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE,
-            CRenderManager::PresentationRequestType::NORMAL, *reservation);
+            CRenderManager::PresentationRequestType::NORMAL, *reservation, policy);
       });
 
   ASSERT_TRUE(renderer.WaitForSubmissionEntry(std::chrono::seconds(1)));
@@ -6089,9 +6162,21 @@ TEST(TestRenderManagerBackendBoundary,
 
   VideoPicture picture;
   picture.identity = {1, 394, 1};
-  picture.sourceColorState = CTestRenderManagerFlushAccess::SourceState();
-
-  const auto policy = manager.ResolveColorPolicy(picture);
+  picture.sourceColorState = CTestRenderManagerFlushAccess::SourceState(
+      KODI::VIDEO::VideoSourceClassification::HDR10);
+  picture.sourceColorState.encoding = {
+      AVCOL_PRI_BT2020, AVCOL_TRC_SMPTE2084, AVCOL_SPC_BT2020_NCL,
+      KODI::VIDEO::VideoColorRange::LIMITED, AVCHROMA_LOC_LEFT};
+  auto policy = manager.ResolveColorPolicy(picture);
+  policy.disposition = KODI::VIDEO::PolicyDisposition::SUPPORTED;
+  policy.execution = KODI::VIDEO::ColorExecutionDisposition::DIRECT;
+  policy.processing = {KODI::VIDEO::ProcessingPath::DIRECT};
+  policy.desiredOutput.encoding = KODI::VIDEO::OutputEncoding::PQ_BT2020;
+  policy.desiredOutput.mode = KODI::VIDEO::VideoOutputMode::HDR_PQ;
+  policy.desiredOutput.renderTarget.peakLuminanceNits = 1000.0F;
+  policy.desiredOutput.renderTarget.luminanceSource =
+      KODI::VIDEO::HdrOutputLuminanceSource::PLATFORM_FALLBACK;
+  policy.reason = KODI::VIDEO::PolicyReason::NONE;
   const auto reservation = manager.ReservePresentation(picture.identity);
   ASSERT_TRUE(reservation.has_value());
 
@@ -6145,6 +6230,7 @@ TEST(TestRenderManagerBackendBoundary,
 TEST(TestRenderManagerSubmission, CallerRetainedBackendRejectionRestoresLogicalCapacity)
 {
   CDVDClock clock;
+  clock.SetTimelineGeneration(1);
   CRenderManager manager(clock, nullptr);
   CTestRenderManagerFlushAccess::ConfigurePool(manager, 3);
 
@@ -6156,7 +6242,21 @@ TEST(TestRenderManagerSubmission, CallerRetainedBackendRejectionRestoresLogicalC
 
   VideoPicture picture;
   picture.identity = {1, 401, 1};
-  picture.sourceColorState = CTestRenderManagerFlushAccess::SourceState();
+  picture.sourceColorState = CTestRenderManagerFlushAccess::SourceState(
+      KODI::VIDEO::VideoSourceClassification::HDR10);
+  picture.sourceColorState.encoding = {
+      AVCOL_PRI_BT2020, AVCOL_TRC_SMPTE2084, AVCOL_SPC_BT2020_NCL,
+      KODI::VIDEO::VideoColorRange::LIMITED, AVCHROMA_LOC_LEFT};
+  auto policy = manager.ResolveColorPolicy(picture);
+  policy.disposition = KODI::VIDEO::PolicyDisposition::SUPPORTED;
+  policy.execution = KODI::VIDEO::ColorExecutionDisposition::DIRECT;
+  policy.processing = {KODI::VIDEO::ProcessingPath::DIRECT};
+  policy.desiredOutput.encoding = KODI::VIDEO::OutputEncoding::PQ_BT2020;
+  policy.desiredOutput.mode = KODI::VIDEO::VideoOutputMode::HDR_PQ;
+  policy.desiredOutput.renderTarget.peakLuminanceNits = 1000.0F;
+  policy.desiredOutput.renderTarget.luminanceSource =
+      KODI::VIDEO::HdrOutputLuminanceSource::PLATFORM_FALLBACK;
+  policy.reason = KODI::VIDEO::PolicyReason::NONE;
 
   const auto reservation = manager.ReservePresentation(picture.identity);
   ASSERT_TRUE(reservation.has_value());
@@ -6167,7 +6267,7 @@ TEST(TestRenderManagerSubmission, CallerRetainedBackendRejectionRestoresLogicalC
       manager.AddVideoPicture(picture, stop,
                               EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE,
                               CRenderManager::PresentationRequestType::NORMAL,
-                              *reservation);
+                              *reservation, policy);
 
   EXPECT_EQ(outcome.result,
             CRenderManager::PictureSubmissionResult::BACKEND_REJECTED);
@@ -6183,6 +6283,7 @@ TEST(TestRenderManagerSubmission, CallerRetainedBackendRejectionRestoresLogicalC
 TEST(TestRenderManagerSubmission, BackendRetainedRejectionRequiresExactRetirementCompletion)
 {
   CDVDClock clock;
+  clock.SetTimelineGeneration(1);
   CRenderManager manager(clock, nullptr);
   CTestRenderManagerFlushAccess::ConfigurePool(manager, 3);
 
@@ -6203,7 +6304,21 @@ TEST(TestRenderManagerSubmission, BackendRetainedRejectionRequiresExactRetiremen
 
   VideoPicture picture;
   picture.identity = {1, 403, 1};
-  picture.sourceColorState = CTestRenderManagerFlushAccess::SourceState();
+  picture.sourceColorState = CTestRenderManagerFlushAccess::SourceState(
+      KODI::VIDEO::VideoSourceClassification::HDR10);
+  picture.sourceColorState.encoding = {
+      AVCOL_PRI_BT2020, AVCOL_TRC_SMPTE2084, AVCOL_SPC_BT2020_NCL,
+      KODI::VIDEO::VideoColorRange::LIMITED, AVCHROMA_LOC_LEFT};
+  auto policy = manager.ResolveColorPolicy(picture);
+  policy.disposition = KODI::VIDEO::PolicyDisposition::SUPPORTED;
+  policy.execution = KODI::VIDEO::ColorExecutionDisposition::DIRECT;
+  policy.processing = {KODI::VIDEO::ProcessingPath::DIRECT};
+  policy.desiredOutput.encoding = KODI::VIDEO::OutputEncoding::PQ_BT2020;
+  policy.desiredOutput.mode = KODI::VIDEO::VideoOutputMode::HDR_PQ;
+  policy.desiredOutput.renderTarget.peakLuminanceNits = 1000.0F;
+  policy.desiredOutput.renderTarget.luminanceSource =
+      KODI::VIDEO::HdrOutputLuminanceSource::PLATFORM_FALLBACK;
+  policy.reason = KODI::VIDEO::PolicyReason::NONE;
 
   const auto reservation = manager.ReservePresentation(picture.identity);
   ASSERT_TRUE(reservation.has_value());
@@ -6217,7 +6332,7 @@ TEST(TestRenderManagerSubmission, BackendRetainedRejectionRequiresExactRetiremen
       manager.AddVideoPicture(picture, stop,
                               EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE,
                               CRenderManager::PresentationRequestType::NORMAL,
-                              *reservation);
+                              *reservation, policy);
 
   EXPECT_EQ(outcome.result,
             CRenderManager::PictureSubmissionResult::BACKEND_REJECTED);
