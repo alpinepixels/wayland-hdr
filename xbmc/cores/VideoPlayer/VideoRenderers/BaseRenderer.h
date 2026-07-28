@@ -247,6 +247,11 @@ public:
   {
     return {};
   }
+  virtual KODI::VIDEO::ColorOutputSignalSubmissionStatus SubmitColorOutputSignal(
+      const KODI::VIDEO::VideoOutputColorState& /*output*/)
+  {
+    return KODI::VIDEO::ColorOutputSignalSubmissionStatus::UNSUPPORTED_COMPATIBILITY_PATH;
+  }
 
   // Bounded ownership query; see the RenderManager ownership-lock contract above.
   virtual bool IsPictureIdentityCurrent(

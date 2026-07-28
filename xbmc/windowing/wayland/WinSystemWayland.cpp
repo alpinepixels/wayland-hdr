@@ -8,6 +8,7 @@
 
 #include "WinSystemWayland.h"
 
+#include "cores/VideoPlayer/VideoColorRenderExecution.h"
 #include "CompileInfo.h"
 #include "Connection.h"
 #include "OSScreenSaverIdleInhibitUnstableV1.h"
@@ -1598,6 +1599,17 @@ bool CWinSystemWayland::SetHDR(const VideoPicture* videoPicture)
 {
   m_hdrActive = m_colorManager->SetHDR(videoPicture);
   return m_hdrActive;
+}
+
+KODI::VIDEO::ColorOutputSignalSubmissionStatus CWinSystemWayland::SetColorOutputSignal(
+    const KODI::VIDEO::VideoOutputColorState& output)
+{
+  if (!KODI::VIDEO::IsVideoColorOutputStateValid(output))
+    return KODI::VIDEO::ColorOutputSignalSubmissionStatus::REJECTED;
+  m_hdrActive = m_colorManager->SetColorOutputSignal(output);
+  return m_hdrActive || output.encoding == KODI::VIDEO::OutputEncoding::SDR_BT709
+             ? KODI::VIDEO::ColorOutputSignalSubmissionStatus::ACCEPTED
+             : KODI::VIDEO::ColorOutputSignalSubmissionStatus::REJECTED;
 }
 
 HDR_STATUS CWinSystemWayland::GetOSHDRStatus()

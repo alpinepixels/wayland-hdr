@@ -9,6 +9,7 @@
 #pragma once
 
 #include "ColorManagementCapabilities.h"
+#include "cores/VideoPlayer/VideoColorPolicy.h"
 #include "Connection.h"
 #include "utils/HDRCapabilities.h"
 
@@ -58,6 +59,7 @@ public:
   void UnsetSurface();
 
   bool SetHDR(const VideoPicture* videoPicture);
+  bool SetColorOutputSignal(const KODI::VIDEO::VideoOutputColorState& output);
   bool IsHDRDisplay() const;
   CHDRCapabilities GetDisplayHDRCapabilities() const;
   WaylandColorCapabilityPublication GetColorCapabilityPublication() const;

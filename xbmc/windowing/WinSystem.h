@@ -22,6 +22,12 @@
 #include <string>
 #include <vector>
 
+namespace KODI::VIDEO
+{
+enum class ColorOutputSignalSubmissionStatus;
+struct VideoOutputColorState;
+}
+
 struct RESOLUTION_WHR
 {
   // user-defined ctor required for XCode 15.2 and emplace_back
@@ -239,6 +245,8 @@ public:
    *
    */
   virtual bool SetHDR(const VideoPicture* videoPicture) { return false; }
+  virtual KODI::VIDEO::ColorOutputSignalSubmissionStatus SetColorOutputSignal(
+      const KODI::VIDEO::VideoOutputColorState& output);
   virtual bool IsHDRDisplay() { return false; }
   virtual HDR_STATUS ToggleHDR() { return HDR_STATUS::HDR_UNSUPPORTED; }
   virtual HDR_STATUS GetOSHDRStatus() { return HDR_STATUS::HDR_UNSUPPORTED; }

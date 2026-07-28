@@ -9,6 +9,7 @@
 #include "WinSystem.h"
 
 #include "ServiceBroker.h"
+#include "cores/VideoPlayer/VideoColorPolicy.h"
 #include "guilib/DispResource.h"
 #if HAS_GLES
 #include "guilib/GUIFontTTFGL.h"
@@ -25,6 +26,12 @@
 #include <mutex>
 
 const char* CWinSystemBase::SETTING_WINSYSTEM_IS_HDR_DISPLAY = "winsystem.ishdrdisplay";
+
+KODI::VIDEO::ColorOutputSignalSubmissionStatus CWinSystemBase::SetColorOutputSignal(
+    const KODI::VIDEO::VideoOutputColorState& /*output*/)
+{
+  return KODI::VIDEO::ColorOutputSignalSubmissionStatus::UNSUPPORTED_COMPATIBILITY_PATH;
+}
 
 RESOLUTION_WHR::RESOLUTION_WHR(int newWidth,
                                int newHeight,

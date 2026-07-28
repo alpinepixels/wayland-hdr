@@ -84,6 +84,12 @@ public:
     return SubmitVideoPicture(picture, handle);
   }
   RendererSubmissionCapacity GetSubmissionCapacity() const override { return m_capacity; }
+  KODI::VIDEO::ColorOutputSignalSubmissionStatus SubmitColorOutputSignal(
+      const KODI::VIDEO::VideoOutputColorState& output) override
+  {
+    submittedColorOutput = output;
+    return colorOutputStatus;
+  }
 
   void RetireFrame(const RenderFrameHandle& handle,
                    RendererRetirementReason reason) override
@@ -190,6 +196,9 @@ public:
   int submissionCalls{0};
   int qualifiedSubmissionCalls{0};
   std::optional<KODI::VIDEO::VideoColorRenderRequest> submittedColorRequest;
+  std::optional<KODI::VIDEO::VideoOutputColorState> submittedColorOutput;
+  KODI::VIDEO::ColorOutputSignalSubmissionStatus colorOutputStatus{
+      KODI::VIDEO::ColorOutputSignalSubmissionStatus::ACCEPTED};
   KODI::VIDEO::RendererColorCapabilities colorCapabilities;
   std::deque<RendererReleaseStatus> releaseStatuses;
   std::vector<RenderFrameHandle> releasedHandles;
@@ -2544,6 +2553,9 @@ TEST(TestRenderManagerColorTransport, QualifiedDispositionUsesQualifiedSubmissio
   EXPECT_EQ(renderer.submissionCalls, 1);
   EXPECT_EQ(renderer.qualifiedSubmissionCalls, 1);
   ASSERT_TRUE(renderer.submittedColorRequest.has_value());
+  ASSERT_TRUE(renderer.submittedColorOutput.has_value());
+  EXPECT_EQ(renderer.submittedColorOutput->outputSignal.decision,
+            KODI::VIDEO::OutputStaticMetadataDecision::OMIT);
   EXPECT_EQ(renderer.submittedColorRequest->execution,
             KODI::VIDEO::ColorExecutionDisposition::QUALIFIED);
 
@@ -2566,6 +2578,50 @@ TEST(TestRenderManagerColorTransport, QualifiedDispositionUsesQualifiedSubmissio
             KODI::VIDEO::ColorExecutionDisposition::SAFE_FALLBACK);
   EXPECT_EQ(renderer.submittedColorRequest->safeFallbackExecution,
             KODI::VIDEO::SafeFallbackExecution::QUALIFIED_PROCESSING);
+  CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
+}
+
+TEST(TestRenderManagerColorTransport, QualifiedSignalRejectionStopsBeforeBackendSubmission)
+{
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CTestRenderMsg renderMsg;
+  CRenderManager manager(clock, &renderMsg);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+  CTestSubmissionRenderer renderer(RendererSubmissionStatus::ACCEPTED,
+                                   RendererSubmissionCapacity::AVAILABLE);
+  renderer.colorOutputStatus = KODI::VIDEO::ColorOutputSignalSubmissionStatus::REJECTED;
+  CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer);
+
+  VideoPicture picture;
+  picture.identity = {1, 403, 1};
+  picture.sourceColorState = CTestRenderManagerFlushAccess::SourceState(
+      KODI::VIDEO::VideoSourceClassification::HDR10);
+  picture.sourceColorState.encoding = {
+      AVCOL_PRI_BT2020, AVCOL_TRC_SMPTE2084, AVCOL_SPC_BT2020_NCL,
+      KODI::VIDEO::VideoColorRange::LIMITED, AVCHROMA_LOC_LEFT};
+  auto policy = manager.ResolveColorPolicy(picture);
+  policy.disposition = KODI::VIDEO::PolicyDisposition::SUPPORTED;
+  policy.execution = KODI::VIDEO::ColorExecutionDisposition::QUALIFIED;
+  policy.processing.path = KODI::VIDEO::ProcessingPath::COLOR_PROCESSOR;
+  policy.processing.toneMap = KODI::VIDEO::ToneMapMode::HDR_TO_SDR;
+  policy.processing.colorMap.mode = KODI::VIDEO::VideoColorMapMode::EXPLICIT_TONE_MAP;
+  policy.processing.colorMap.toneMapMethod = KODI::VIDEO::VideoToneMapMethod::HABLE;
+  policy.desiredOutput = {};
+  policy.desiredOutput.encoding = KODI::VIDEO::OutputEncoding::SDR_BT709;
+  policy.desiredOutput.mode = KODI::VIDEO::VideoOutputMode::SDR;
+  const auto reservation = manager.ReservePresentation(picture.identity);
+  ASSERT_TRUE(reservation.has_value());
+
+  volatile std::atomic_bool stop{false};
+  EXPECT_FALSE(manager
+                   .AddVideoPicture(picture, stop, EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE,
+                                    CRenderManager::PresentationRequestType::NORMAL, *reservation,
+                                    policy)
+                   .Accepted());
+  EXPECT_EQ(renderer.submissionCalls, 0);
+  EXPECT_EQ(renderer.qualifiedSubmissionCalls, 0);
+  EXPECT_TRUE(renderer.submittedColorOutput.has_value());
   CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
 }
 

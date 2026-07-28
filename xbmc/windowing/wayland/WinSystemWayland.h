@@ -83,6 +83,8 @@ public:
   std::string GetClipboardText() override;
 
   bool SetHDR(const VideoPicture* videoPicture) override;
+  KODI::VIDEO::ColorOutputSignalSubmissionStatus SetColorOutputSignal(
+      const KODI::VIDEO::VideoOutputColorState& output) override;
   HDR_STATUS GetOSHDRStatus() override;
   bool IsHDRDisplay() override;
   CHDRCapabilities GetDisplayHDRCapabilities() const override;

@@ -2428,10 +2428,26 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
     {
       wantsDoublePass = renderer->WantsDoublePass();
 
-      if (directColorTransport)
-        submission = renderer->SubmitVideoPicture(picture, handle);
+      const auto signalSubmission =
+          renderer->SubmitColorOutputSignal(submittingFrame.colorPolicy.desiredOutput);
+      const bool signalAccepted =
+          signalSubmission == KODI::VIDEO::ColorOutputSignalSubmissionStatus::ACCEPTED;
+      const bool legacyDirectCompatibility =
+          directColorTransport &&
+          signalSubmission ==
+              KODI::VIDEO::ColorOutputSignalSubmissionStatus::UNSUPPORTED_COMPATIBILITY_PATH;
+      if (signalAccepted || legacyDirectCompatibility)
+      {
+        if (directColorTransport)
+          submission = renderer->SubmitVideoPicture(picture, handle);
+        else
+          submission = renderer->SubmitVideoPicture(picture, handle, *renderRequest);
+      }
       else
-        submission = renderer->SubmitVideoPicture(picture, handle, *renderRequest);
+      {
+        submission = {RendererSubmissionStatus::UNSUPPORTED_RESOURCE,
+                      RendererSubmissionDisposition::CALLER_RETAINED};
+      }
     }
   }
 

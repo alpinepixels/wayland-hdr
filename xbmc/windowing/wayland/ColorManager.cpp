@@ -520,6 +520,65 @@ bool CColorManager::SetHDR(const VideoPicture* videoPicture)
   return true;
 }
 
+bool CColorManager::SetColorOutputSignal(const KODI::VIDEO::VideoOutputColorState& output)
+{
+  if (output.encoding == KODI::VIDEO::OutputEncoding::SDR_BT709)
+  {
+    if (!m_colorManagementSurface)
+      return false;
+    m_colorManagementSurface.unset_image_description();
+    return true;
+  }
+
+  VideoPicture signal;
+  signal.color_primaries = AVCOL_PRI_BT2020;
+  if (output.encoding == KODI::VIDEO::OutputEncoding::PQ_BT2020)
+    signal.color_transfer = AVCOL_TRC_SMPTE2084;
+  else if (output.encoding == KODI::VIDEO::OutputEncoding::HLG_BT2020)
+    signal.color_transfer = AVCOL_TRC_ARIB_STD_B67;
+  else
+    return false;
+
+  const auto& metadata = output.outputSignal.staticMetadata;
+  if (metadata.masteringDisplay)
+  {
+    signal.hasDisplayMetadata = true;
+    const auto rational = [](const KODI::VIDEO::VideoColorRational& value)
+    { return AVRational{value.numerator, value.denominator}; };
+    if (metadata.masteringDisplay->primaries)
+    {
+      signal.displayMetadata.has_primaries = 1;
+      const auto& source = *metadata.masteringDisplay->primaries;
+      const KODI::VIDEO::VideoChromaticity colors[] = {source.red, source.green, source.blue};
+      for (size_t color = 0; color < 3; ++color)
+      {
+        signal.displayMetadata.display_primaries[color][0] = rational(colors[color].x);
+        signal.displayMetadata.display_primaries[color][1] = rational(colors[color].y);
+      }
+      signal.displayMetadata.white_point[0] = rational(source.whitePoint.x);
+      signal.displayMetadata.white_point[1] = rational(source.whitePoint.y);
+    }
+    if (metadata.masteringDisplay->luminance)
+    {
+      signal.displayMetadata.has_luminance = 1;
+      signal.displayMetadata.min_luminance =
+          rational(metadata.masteringDisplay->luminance->minimum);
+      signal.displayMetadata.max_luminance =
+          rational(metadata.masteringDisplay->luminance->maximum);
+    }
+  }
+  if (metadata.contentLight)
+  {
+    signal.hasLightMetadata = true;
+    signal.lightMetadata.MaxCLL = metadata.contentLight->maxCll;
+    signal.lightMetadata.MaxFALL = metadata.contentLight->maxFall;
+  }
+  // This local compatibility adapter contains output-signal facts only. Raw
+  // decoded-picture metadata remains available to legacy renderer paths but
+  // cannot override policy-owned Linux GL signaling.
+  return SetHDR(&signal);
+}
+
 bool CColorManager::IsHDRDisplay() const
 {
   const CHDRCapabilities caps = GetDisplayHDRCapabilities();
@@ -637,6 +696,12 @@ void CColorManager::UnsetSurface()
 }
 
 bool CColorManager::SetHDR(const VideoPicture* /*videoPicture*/)
+{
+  return false;
+}
+
+bool CColorManager::SetColorOutputSignal(
+    const KODI::VIDEO::VideoOutputColorState& /*output*/)
 {
   return false;
 }

@@ -86,6 +86,8 @@ public:
       const VideoPicture& picture,
       const RenderFrameHandle& handle,
       const KODI::VIDEO::VideoColorRenderRequest& colorRequest) override;
+  KODI::VIDEO::ColorOutputSignalSubmissionStatus SubmitColorOutputSignal(
+      const KODI::VIDEO::VideoOutputColorState& output) override;
   bool IsColorRenderRequestCurrent(const RenderFrameHandle& handle,
                                    const VideoPictureIdentity& identity) const;
   std::optional<KODI::VIDEO::VideoColorRenderResult> GetColorRenderResult(

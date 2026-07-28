@@ -456,6 +456,28 @@ RendererSubmissionResult CLinuxRendererGL::SubmitVideoPicture(
   return result;
 }
 
+KODI::VIDEO::ColorOutputSignalSubmissionStatus CLinuxRendererGL::SubmitColorOutputSignal(
+    const KODI::VIDEO::VideoOutputColorState& output)
+{
+  if (!KODI::VIDEO::IsVideoColorOutputStateValid(output))
+    return KODI::VIDEO::ColorOutputSignalSubmissionStatus::REJECTED;
+  const auto status = CServiceBroker::GetWinSystem()->SetColorOutputSignal(output);
+  if (status != KODI::VIDEO::ColorOutputSignalSubmissionStatus::ACCEPTED)
+    return status;
+
+  int transfer = 0;
+  if (output.encoding == KODI::VIDEO::OutputEncoding::PQ_BT2020)
+    transfer = AVCOL_TRC_SMPTE2084;
+  else if (output.encoding == KODI::VIDEO::OutputEncoding::HLG_BT2020)
+    transfer = AVCOL_TRC_ARIB_STD_B67;
+  m_passthroughHDR = output.encoding != KODI::VIDEO::OutputEncoding::SDR_BT709;
+  m_hdrFboActive =
+      m_passthroughHDR && CServiceBroker::GetWinSystem()->SetGuiCompositing(transfer);
+  if (!m_passthroughHDR)
+    CServiceBroker::GetWinSystem()->SetGuiCompositing(0);
+  return status;
+}
+
 KODI::VIDEO::VideoColorImportedLayout CLinuxRendererGL::GetColorImportedLayout(
     const VideoPicture& picture) const
 {
