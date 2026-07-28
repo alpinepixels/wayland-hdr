@@ -79,6 +79,7 @@ public:
       const RenderFrameHandle& handle,
       const KODI::VIDEO::VideoColorRenderRequest& colorRequest) override
   {
+    ++qualifiedSubmissionCalls;
     submittedColorRequest = colorRequest;
     return SubmitVideoPicture(picture, handle);
   }
@@ -187,6 +188,7 @@ public:
   int configChangedCalls{0};
   int flushCalls{0};
   int submissionCalls{0};
+  int qualifiedSubmissionCalls{0};
   std::optional<KODI::VIDEO::VideoColorRenderRequest> submittedColorRequest;
   KODI::VIDEO::RendererColorCapabilities colorCapabilities;
   std::deque<RendererReleaseStatus> releaseStatuses;
@@ -246,6 +248,7 @@ public:
   {
     KODI::VIDEO::VideoColorPolicyResult policy;
     policy.disposition = KODI::VIDEO::PolicyDisposition::SUPPORTED;
+    policy.execution = KODI::VIDEO::ColorExecutionDisposition::DIRECT;
     policy.reason = KODI::VIDEO::PolicyReason::NONE;
     policy.processing.path = KODI::VIDEO::ProcessingPath::DIRECT;
     policy.desiredOutput.encoding = encoding;
@@ -260,6 +263,22 @@ public:
     policy.rendererGeneration = 1;
     policy.displayGeneration = 1;
     policy.settingsGeneration = 1;
+    return policy;
+  }
+
+  static KODI::VIDEO::VideoColorPolicyResult StaticHdrDirectFallbackPolicy(
+      KODI::VIDEO::VideoColorPolicyResult policy)
+  {
+    policy.disposition = KODI::VIDEO::PolicyDisposition::SAFE_FALLBACK;
+    policy.execution = KODI::VIDEO::ColorExecutionDisposition::SAFE_FALLBACK;
+    policy.safeFallbackExecution = KODI::VIDEO::SafeFallbackExecution::DIRECT_PRESENTATION;
+    policy.processing = {KODI::VIDEO::ProcessingPath::DIRECT};
+    policy.processing.dynamicMetadata = KODI::VIDEO::DynamicMetadataMode::RETAIN_ONLY;
+    policy.desiredOutput.encoding = KODI::VIDEO::OutputEncoding::PQ_BT2020;
+    policy.desiredOutput.mode = KODI::VIDEO::VideoOutputMode::HDR_PQ;
+    policy.desiredOutput.targetPeakLuminanceNits = 1000.0F;
+    policy.desiredOutput.luminanceSource =
+        KODI::VIDEO::HdrOutputLuminanceSource::PLATFORM_FALLBACK;
     return policy;
   }
 
@@ -2372,7 +2391,11 @@ TEST(TestRenderManagerColorState, SuccessfulSubmissionBindsExactOwnedSourceState
 
   VideoPicture picture;
   picture.identity = {1, 7, 1};
-  picture.sourceColorState = CTestRenderManagerFlushAccess::SourceState();
+  picture.sourceColorState = CTestRenderManagerFlushAccess::SourceState(
+      KODI::VIDEO::VideoSourceClassification::HDR10);
+  picture.sourceColorState.encoding = {
+      AVCOL_PRI_BT2020, AVCOL_TRC_SMPTE2084, AVCOL_SPC_BT2020_NCL,
+      KODI::VIDEO::VideoColorRange::LIMITED, AVCHROMA_LOC_LEFT};
   picture.sourceColorState.dynamicMetadata.hdr10Plus = {
       KODI::VIDEO::DynamicMetadataStatus::MALFORMED,
       KODI::VIDEO::DynamicMetadataRole::SECONDARY_DIAGNOSTIC,
@@ -2388,12 +2411,17 @@ TEST(TestRenderManagerColorState, SuccessfulSubmissionBindsExactOwnedSourceState
 
   volatile std::atomic_bool stop{false};
   auto policy = manager.ResolveColorPolicy(picture);
+  policy.disposition = KODI::VIDEO::PolicyDisposition::SUPPORTED;
+  policy.execution = KODI::VIDEO::ColorExecutionDisposition::QUALIFIED;
+  policy.processing.path = KODI::VIDEO::ProcessingPath::COLOR_PROCESSOR;
   policy.processing.toneMap = KODI::VIDEO::ToneMapMode::HDR_TO_SDR;
   policy.processing.colorMap.mode = KODI::VIDEO::VideoColorMapMode::EXPLICIT_TONE_MAP;
   policy.processing.colorMap.toneMapMethod = KODI::VIDEO::VideoToneMapMethod::HABLE;
   policy.processing.colorMap.toneMapParameter = 1.5;
   policy.processing.fallback = {KODI::VIDEO::VideoColorFallbackMode::LEGACY_DIRECT,
                                 KODI::VIDEO::VideoColorFallbackTrigger::RENDER_FAILURE};
+  policy.desiredOutput.encoding = KODI::VIDEO::OutputEncoding::SDR_BT709;
+  policy.desiredOutput.mode = KODI::VIDEO::VideoOutputMode::SDR;
   const auto outcome = manager.AddVideoPicture(
       picture, stop, EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE,
       CRenderManager::PresentationRequestType::NORMAL, *reservation, policy);
@@ -2428,6 +2456,184 @@ TEST(TestRenderManagerColorState, SuccessfulSubmissionBindsExactOwnedSourceState
   EXPECT_TRUE(KODI::VIDEO::HasSameSemanticSourceState(queued->sourceColorState, expected));
   EXPECT_EQ(renderer.submittedColorRequest->source.dynamicMetadata.hdr10Plus.payload,
             (std::vector<uint8_t>{1, 2, 3, 4}));
+  CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
+}
+
+TEST(TestRenderManagerColorTransport, DirectHdr10UsesOrdinarySubmissionRegardlessOfReason)
+{
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CTestRenderMsg renderMsg;
+  CRenderManager manager(clock, &renderMsg);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+  CTestSubmissionRenderer renderer(RendererSubmissionStatus::ACCEPTED,
+                                   RendererSubmissionCapacity::AVAILABLE);
+  CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer);
+
+  VideoPicture picture;
+  picture.identity = {1, 401, 1};
+  picture.sourceColorState = CTestRenderManagerFlushAccess::SourceState(
+      KODI::VIDEO::VideoSourceClassification::HDR10);
+  picture.sourceColorState.encoding = {
+      AVCOL_PRI_BT2020, AVCOL_TRC_SMPTE2084, AVCOL_SPC_BT2020_NCL,
+      KODI::VIDEO::VideoColorRange::LIMITED, AVCHROMA_LOC_LEFT};
+  auto policy = manager.ResolveColorPolicy(picture);
+  policy.disposition = KODI::VIDEO::PolicyDisposition::SUPPORTED;
+  policy.execution = KODI::VIDEO::ColorExecutionDisposition::DIRECT;
+  policy.processing = {KODI::VIDEO::ProcessingPath::DIRECT};
+  policy.desiredOutput.encoding = KODI::VIDEO::OutputEncoding::PQ_BT2020;
+  policy.desiredOutput.mode = KODI::VIDEO::VideoOutputMode::HDR_PQ;
+  policy.desiredOutput.targetPeakLuminanceNits = 1000.0F;
+  policy.desiredOutput.luminanceSource =
+      KODI::VIDEO::HdrOutputLuminanceSource::PLATFORM_FALLBACK;
+  policy.reason = KODI::VIDEO::PolicyReason::NONE;
+  const auto reservation = manager.ReservePresentation(picture.identity);
+  ASSERT_TRUE(reservation.has_value());
+
+  volatile std::atomic_bool stop{false};
+  EXPECT_TRUE(manager
+                  .AddVideoPicture(picture, stop, EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE,
+                                   CRenderManager::PresentationRequestType::NORMAL, *reservation,
+                                   policy)
+                  .Accepted());
+  EXPECT_EQ(renderer.submissionCalls, 1);
+  EXPECT_EQ(renderer.qualifiedSubmissionCalls, 0);
+  EXPECT_FALSE(renderer.submittedColorRequest.has_value());
+  CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
+}
+
+TEST(TestRenderManagerColorTransport, QualifiedDispositionUsesQualifiedSubmissionDespiteReason)
+{
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CTestRenderMsg renderMsg;
+  CRenderManager manager(clock, &renderMsg);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+  CTestSubmissionRenderer renderer(RendererSubmissionStatus::ACCEPTED,
+                                   RendererSubmissionCapacity::AVAILABLE);
+  CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer);
+
+  VideoPicture picture;
+  picture.identity = {1, 402, 1};
+  picture.sourceColorState = CTestRenderManagerFlushAccess::SourceState(
+      KODI::VIDEO::VideoSourceClassification::HDR10);
+  picture.sourceColorState.encoding = {
+      AVCOL_PRI_BT2020, AVCOL_TRC_SMPTE2084, AVCOL_SPC_BT2020_NCL,
+      KODI::VIDEO::VideoColorRange::LIMITED, AVCHROMA_LOC_LEFT};
+  auto policy = manager.ResolveColorPolicy(picture);
+  policy.disposition = KODI::VIDEO::PolicyDisposition::SUPPORTED;
+  policy.execution = KODI::VIDEO::ColorExecutionDisposition::QUALIFIED;
+  policy.reason = KODI::VIDEO::PolicyReason::UNKNOWN_SOURCE;
+  policy.processing.path = KODI::VIDEO::ProcessingPath::COLOR_PROCESSOR;
+  policy.processing.toneMap = KODI::VIDEO::ToneMapMode::HDR_TO_SDR;
+  policy.processing.colorMap.mode = KODI::VIDEO::VideoColorMapMode::EXPLICIT_TONE_MAP;
+  policy.processing.colorMap.toneMapMethod = KODI::VIDEO::VideoToneMapMethod::HABLE;
+  policy.processing.colorMap.toneMapParameter = 1.0;
+  policy.desiredOutput.encoding = KODI::VIDEO::OutputEncoding::SDR_BT709;
+  policy.desiredOutput.mode = KODI::VIDEO::VideoOutputMode::SDR;
+  const auto reservation = manager.ReservePresentation(picture.identity);
+  ASSERT_TRUE(reservation.has_value());
+
+  volatile std::atomic_bool stop{false};
+  EXPECT_TRUE(manager
+                  .AddVideoPicture(picture, stop, EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE,
+                                   CRenderManager::PresentationRequestType::NORMAL, *reservation,
+                                   policy)
+                  .Accepted());
+  EXPECT_EQ(renderer.submissionCalls, 1);
+  EXPECT_EQ(renderer.qualifiedSubmissionCalls, 1);
+  ASSERT_TRUE(renderer.submittedColorRequest.has_value());
+  EXPECT_EQ(renderer.submittedColorRequest->execution,
+            KODI::VIDEO::ColorExecutionDisposition::QUALIFIED);
+
+  ++picture.identity.sequence;
+  policy.disposition = KODI::VIDEO::PolicyDisposition::SAFE_FALLBACK;
+  policy.execution = KODI::VIDEO::ColorExecutionDisposition::SAFE_FALLBACK;
+  policy.safeFallbackExecution =
+      KODI::VIDEO::SafeFallbackExecution::QUALIFIED_PROCESSING;
+  const auto fallbackReservation = manager.ReservePresentation(picture.identity);
+  ASSERT_TRUE(fallbackReservation.has_value());
+  EXPECT_TRUE(manager
+                  .AddVideoPicture(picture, stop, EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE,
+                                   CRenderManager::PresentationRequestType::NORMAL,
+                                   *fallbackReservation, policy)
+                  .Accepted());
+  EXPECT_EQ(renderer.submissionCalls, 2);
+  EXPECT_EQ(renderer.qualifiedSubmissionCalls, 2);
+  ASSERT_TRUE(renderer.submittedColorRequest.has_value());
+  EXPECT_EQ(renderer.submittedColorRequest->execution,
+            KODI::VIDEO::ColorExecutionDisposition::SAFE_FALLBACK);
+  EXPECT_EQ(renderer.submittedColorRequest->safeFallbackExecution,
+            KODI::VIDEO::SafeFallbackExecution::QUALIFIED_PROCESSING);
+  CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
+}
+
+TEST(TestRenderManagerColorTransport, RejectAndInconsistentOutcomesStopBeforeBackend)
+{
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CTestRenderMsg renderMsg;
+  CRenderManager manager(clock, &renderMsg);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+  CTestSubmissionRenderer renderer(RendererSubmissionStatus::ACCEPTED,
+                                   RendererSubmissionCapacity::AVAILABLE);
+  CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer);
+
+  VideoPicture picture;
+  picture.identity = {1, 403, 1};
+  picture.sourceColorState = CTestRenderManagerFlushAccess::SourceState();
+  auto policy = manager.ResolveColorPolicy(picture);
+  policy.disposition = KODI::VIDEO::PolicyDisposition::UNSUPPORTED;
+  policy.execution = KODI::VIDEO::ColorExecutionDisposition::REJECT;
+  policy.processing = {};
+  policy.desiredOutput = {};
+  auto reservation = manager.ReservePresentation(picture.identity);
+  ASSERT_TRUE(reservation.has_value());
+
+  volatile std::atomic_bool stop{false};
+  auto outcome = manager.AddVideoPicture(
+      picture, stop, EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE,
+      CRenderManager::PresentationRequestType::NORMAL, *reservation, policy);
+  EXPECT_EQ(outcome.result, CRenderManager::PictureSubmissionResult::COLOR_POLICY_REJECTED);
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsFree(manager, reservation->handle.index));
+  EXPECT_EQ(renderer.submissionCalls, 0);
+
+  ++picture.identity.sequence;
+  policy = manager.ResolveColorPolicy(picture);
+  policy.execution = KODI::VIDEO::ColorExecutionDisposition::QUALIFIED;
+  reservation = manager.ReservePresentation(picture.identity);
+  ASSERT_TRUE(reservation.has_value());
+  outcome = manager.AddVideoPicture(
+      picture, stop, EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE,
+      CRenderManager::PresentationRequestType::NORMAL, *reservation, policy);
+  EXPECT_EQ(outcome.result, CRenderManager::PictureSubmissionResult::INCONSISTENT_COLOR_POLICY);
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsFree(manager, reservation->handle.index));
+  EXPECT_EQ(renderer.submissionCalls, 0);
+
+  ++picture.identity.sequence;
+  picture.sourceColorState = CTestRenderManagerFlushAccess::SourceState(
+      KODI::VIDEO::VideoSourceClassification::HDR10);
+  picture.sourceColorState.encoding = {
+      AVCOL_PRI_BT2020, AVCOL_TRC_SMPTE2084, AVCOL_SPC_BT2020_NCL,
+      KODI::VIDEO::VideoColorRange::LIMITED, AVCHROMA_LOC_LEFT};
+  picture.iFlags = DVP_FLAG_INTERLACED;
+  policy = manager.ResolveColorPolicy(picture);
+  policy.disposition = KODI::VIDEO::PolicyDisposition::SUPPORTED;
+  policy.execution = KODI::VIDEO::ColorExecutionDisposition::QUALIFIED;
+  policy.processing.path = KODI::VIDEO::ProcessingPath::COLOR_PROCESSOR;
+  policy.processing.toneMap = KODI::VIDEO::ToneMapMode::HDR_TO_SDR;
+  policy.processing.colorMap.mode = KODI::VIDEO::VideoColorMapMode::EXPLICIT_TONE_MAP;
+  policy.processing.colorMap.toneMapMethod = KODI::VIDEO::VideoToneMapMethod::HABLE;
+  policy.desiredOutput.encoding = KODI::VIDEO::OutputEncoding::SDR_BT709;
+  policy.desiredOutput.mode = KODI::VIDEO::VideoOutputMode::SDR;
+  reservation = manager.ReservePresentation(picture.identity);
+  ASSERT_TRUE(reservation.has_value());
+  outcome = manager.AddVideoPicture(
+      picture, stop, EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE,
+      CRenderManager::PresentationRequestType::NORMAL, *reservation, policy);
+  EXPECT_EQ(outcome.result, CRenderManager::PictureSubmissionResult::INVALID_COLOR_RENDER_REQUEST);
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsFree(manager, reservation->handle.index));
+  EXPECT_EQ(renderer.submissionCalls, 0);
   CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
 }
 
@@ -2470,19 +2676,23 @@ TEST(TestRenderManagerColorState, AlternatingHdr10PlusPayloadsPreserveRendererAn
   ASSERT_TRUE(manager.Configure(first, 0.0F, 0, 5));
   const auto firstReservation = manager.ReservePresentation(first.identity);
   ASSERT_TRUE(firstReservation.has_value());
+  const auto firstPolicy = CTestRenderManagerFlushAccess::StaticHdrDirectFallbackPolicy(
+      manager.ResolveColorPolicy(first));
   ASSERT_TRUE(manager
                   .AddVideoPicture(first, stop, EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE,
                                    CRenderManager::PresentationRequestType::NORMAL,
-                                   *firstReservation)
+                                   *firstReservation, firstPolicy)
                   .Accepted());
 
   ASSERT_TRUE(manager.Configure(second, 0.0F, 0, 5));
   const auto secondReservation = manager.ReservePresentation(second.identity);
   ASSERT_TRUE(secondReservation.has_value());
+  const auto secondPolicy = CTestRenderManagerFlushAccess::StaticHdrDirectFallbackPolicy(
+      manager.ResolveColorPolicy(second));
   ASSERT_TRUE(manager
                   .AddVideoPicture(second, stop, EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE,
                                    CRenderManager::PresentationRequestType::NORMAL,
-                                   *secondReservation)
+                                   *secondReservation, secondPolicy)
                   .Accepted());
 
   const auto firstQueued = CTestRenderManagerFlushAccess::Queued(manager, firstReservation->handle);
@@ -2499,6 +2709,8 @@ TEST(TestRenderManagerColorState, AlternatingHdr10PlusPayloadsPreserveRendererAn
             (std::vector<uint8_t>{4, 5, 6, 7}));
   EXPECT_TRUE(CTestRenderManagerFlushAccess::UsesRenderer(manager, &renderer));
   EXPECT_EQ(renderer.submissionCalls, 2);
+  EXPECT_EQ(renderer.qualifiedSubmissionCalls, 0);
+  EXPECT_FALSE(renderer.submittedColorRequest.has_value());
   EXPECT_EQ(renderer.configureCalls, 0);
   EXPECT_EQ(renderer.flushCalls, 0);
 
@@ -2588,7 +2800,8 @@ TEST(TestRenderManagerColorPolicySnapshots, RendererChangeRejectsStalePolicyAndR
 
   VideoPicture picture;
   picture.identity = {1, 301, 1};
-  picture.sourceColorState = CTestRenderManagerFlushAccess::SourceState();
+  picture.sourceColorState = CTestRenderManagerFlushAccess::SourceState(
+      KODI::VIDEO::VideoSourceClassification::SDR);
   const auto stalePolicy = manager.ResolveColorPolicy(picture);
   const auto staleReservation = manager.ReservePresentation(picture.identity);
   ASSERT_TRUE(staleReservation.has_value());
@@ -2633,11 +2846,14 @@ TEST(TestRenderManagerColorPolicySnapshots, IdenticalPublicationDoesNotRejectAdm
   CTestRenderManagerFlushAccess::ConfigurePool(manager, 3);
   CTestSubmissionRenderer renderer(RendererSubmissionStatus::ACCEPTED,
                                    RendererSubmissionCapacity::AVAILABLE);
+  renderer.colorCapabilities.sourceImport =
+      KODI::VIDEO::SourceImportCapability::PROGRESSIVE_IMPORTABLE;
   CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer);
 
   VideoPicture picture;
   picture.identity = {1, 311, 1};
-  picture.sourceColorState = CTestRenderManagerFlushAccess::SourceState();
+  picture.sourceColorState = CTestRenderManagerFlushAccess::SourceState(
+      KODI::VIDEO::VideoSourceClassification::SDR);
   const auto policy = manager.ResolveColorPolicy(picture);
   const auto repeated = manager.ResolveColorPolicy(picture);
   EXPECT_EQ(repeated.rendererGeneration, policy.rendererGeneration);
@@ -2663,11 +2879,14 @@ TEST(TestRenderManagerColorPolicySnapshots, DisplayAndSettingsChangesRejectStale
   CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
   CTestSubmissionRenderer renderer(RendererSubmissionStatus::ACCEPTED,
                                    RendererSubmissionCapacity::AVAILABLE);
+  renderer.colorCapabilities.sourceImport =
+      KODI::VIDEO::SourceImportCapability::PROGRESSIVE_IMPORTABLE;
   CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer);
 
   VideoPicture picture;
   picture.identity = {1, 321, 1};
-  picture.sourceColorState = CTestRenderManagerFlushAccess::SourceState();
+  picture.sourceColorState = CTestRenderManagerFlushAccess::SourceState(
+      KODI::VIDEO::VideoSourceClassification::SDR);
   const auto displayStalePolicy = manager.ResolveColorPolicy(picture);
   auto reservation = manager.ReservePresentation(picture.identity);
   ASSERT_TRUE(reservation.has_value());

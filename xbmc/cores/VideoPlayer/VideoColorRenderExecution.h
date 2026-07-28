@@ -90,6 +90,10 @@ enum class VideoColorTargetCacheMismatch
 [[nodiscard]] VideoColorProcessingInvalidReason GetVideoColorProcessingInvalidReason(
     const VideoProcessingColorState& state);
 [[nodiscard]] bool IsVideoColorOutputStateValid(const VideoOutputColorState& state);
+[[nodiscard]] bool ValidateVideoColorRenderRequestTransport(
+    const VideoColorRenderRequest& request,
+    const RenderFrameHandle& slotHandle,
+    const VideoPictureIdentity& slotIdentity);
 [[nodiscard]] bool ValidateVideoColorRenderRequest(const VideoColorRenderRequest& request,
                                                    const RenderFrameHandle& slotHandle,
                                                    const VideoPictureIdentity& slotIdentity);

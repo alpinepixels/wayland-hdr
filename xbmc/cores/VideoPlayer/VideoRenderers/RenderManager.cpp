@@ -2342,6 +2342,26 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
     return {PictureSubmissionResult::STALE_COLOR_POLICY, GetResourceSnapshotLocked()};
   }
 
+  const auto colorTransport =
+      KODI::VIDEO::ValidateColorPolicyTransport(picture.sourceColorState, colorPolicy);
+  if (colorTransport == KODI::VIDEO::ColorPolicyTransportStatus::VALID_REJECT)
+  {
+    CancelSubmission(*reservedFrame);
+    return {PictureSubmissionResult::COLOR_POLICY_REJECTED, GetResourceSnapshotLocked()};
+  }
+
+  const bool directColorTransport =
+      colorTransport == KODI::VIDEO::ColorPolicyTransportStatus::VALID_DIRECT ||
+      colorTransport == KODI::VIDEO::ColorPolicyTransportStatus::VALID_SAFE_FALLBACK_DIRECT;
+  const bool qualifiedColorTransport =
+      colorTransport == KODI::VIDEO::ColorPolicyTransportStatus::VALID_QUALIFIED ||
+      colorTransport == KODI::VIDEO::ColorPolicyTransportStatus::VALID_SAFE_FALLBACK_QUALIFIED;
+  if (!directColorTransport && !qualifiedColorTransport)
+  {
+    CancelSubmission(*reservedFrame);
+    return {PictureSubmissionResult::INCONSISTENT_COLOR_POLICY, GetResourceSnapshotLocked()};
+  }
+
   const PresentationFrame submittingFrame = PresentationFrame::Create(
       picture.identity, picture.sourcePacketSequence, handle, picture.sourceColorState, picture.pts,
       FS_NONE, PRESENT_METHOD_SINGLE, PresentationRequestType::NORMAL, colorPolicy);
@@ -2350,26 +2370,39 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
   RendererSubmissionDisposition submissionDisposition{
       RendererSubmissionDisposition::BACKEND_RETAINED};
 
-  const KODI::VIDEO::VideoColorRenderRequest renderRequest{
-      submittingFrame.identity,
-      submittingFrame.handle,
-      submittingFrame.sourceColorState,
-      submittingFrame.colorPolicy.processing,
-      submittingFrame.colorPolicy.desiredOutput,
-      submittingFrame.colorPolicy.disposition,
-      submittingFrame.colorPolicy.reason,
-      submittingFrame.colorPolicy.rendererGeneration,
-      submittingFrame.colorPolicy.displayGeneration,
-      submittingFrame.colorPolicy.settingsGeneration,
-      (picture.iFlags & DVP_FLAG_INTERLACED)
-          ? KODI::VIDEO::SourceScanMode::INTERLACED
-          : KODI::VIDEO::SourceScanMode::PROGRESSIVE,
-      {submittingFrame.sourceColorState.layout.cropLeft,
-       submittingFrame.sourceColorState.layout.cropTop,
-       submittingFrame.sourceColorState.layout.cropRight,
-       submittingFrame.sourceColorState.layout.cropBottom},
-      {},
-      publishedSnapshots->display.peakLuminanceNits};
+  std::optional<KODI::VIDEO::VideoColorRenderRequest> renderRequest;
+  if (qualifiedColorTransport)
+  {
+    renderRequest.emplace(KODI::VIDEO::VideoColorRenderRequest{
+        submittingFrame.identity,
+        submittingFrame.handle,
+        submittingFrame.sourceColorState,
+        submittingFrame.colorPolicy.processing,
+        submittingFrame.colorPolicy.desiredOutput,
+        submittingFrame.colorPolicy.disposition,
+        submittingFrame.colorPolicy.execution,
+        submittingFrame.colorPolicy.safeFallbackExecution,
+        submittingFrame.colorPolicy.reason,
+        submittingFrame.colorPolicy.rendererGeneration,
+        submittingFrame.colorPolicy.displayGeneration,
+        submittingFrame.colorPolicy.settingsGeneration,
+        (picture.iFlags & DVP_FLAG_INTERLACED)
+            ? KODI::VIDEO::SourceScanMode::INTERLACED
+            : KODI::VIDEO::SourceScanMode::PROGRESSIVE,
+        {submittingFrame.sourceColorState.layout.cropLeft,
+         submittingFrame.sourceColorState.layout.cropTop,
+         submittingFrame.sourceColorState.layout.cropRight,
+         submittingFrame.sourceColorState.layout.cropBottom},
+        {},
+        publishedSnapshots->display.peakLuminanceNits});
+    if (!KODI::VIDEO::ValidateVideoColorRenderRequestTransport(
+            *renderRequest, submittingFrame.handle, submittingFrame.identity))
+    {
+      CancelSubmission(*reservedFrame);
+      return {PictureSubmissionResult::INVALID_COLOR_RENDER_REQUEST,
+              GetResourceSnapshotLocked()};
+    }
+  }
 
   m_backendHandles[index] = handle;
   const uint64_t submissionLifecycleGeneration = m_schedulerLifecycleGeneration;
@@ -2395,15 +2428,10 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
     {
       wantsDoublePass = renderer->WantsDoublePass();
 
-      if (submittingFrame.colorPolicy.reason ==
-          KODI::VIDEO::PolicyReason::UNKNOWN_SOURCE)
-      {
+      if (directColorTransport)
         submission = renderer->SubmitVideoPicture(picture, handle);
-      }
       else
-      {
-        submission = renderer->SubmitVideoPicture(picture, handle, renderRequest);
-      }
+        submission = renderer->SubmitVideoPicture(picture, handle, *renderRequest);
     }
   }
 

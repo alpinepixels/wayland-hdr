@@ -116,6 +116,14 @@ bool ValidateVideoColorRenderRequest(const VideoColorRenderRequest& request,
                                      const RenderFrameHandle& slotHandle,
                                      const VideoPictureIdentity& slotIdentity)
 {
+  return ValidateVideoColorRenderRequestTransport(request, slotHandle, slotIdentity) &&
+         request.importedLayout.IsStructurallyValid();
+}
+
+bool ValidateVideoColorRenderRequestTransport(const VideoColorRenderRequest& request,
+                                              const RenderFrameHandle& slotHandle,
+                                              const VideoPictureIdentity& slotIdentity)
+{
   const bool validColorMapTarget =
       (request.desiredOutput.encoding == OutputEncoding::PQ_BT2020 &&
        request.processing.colorMap.mode == VideoColorMapMode::DISPLAY_PEAK_ADAPTATION) ||
@@ -127,12 +135,19 @@ bool ValidateVideoColorRenderRequest(const VideoColorRenderRequest& request,
       (request.desiredOutput.encoding != OutputEncoding::PQ_BT2020 &&
        request.desiredOutput.encoding != OutputEncoding::SDR_BT709);
 
-  return request.IsGenerationQualified() && request.handle == slotHandle &&
+  const bool executionAuthorized =
+      (request.execution == ColorExecutionDisposition::QUALIFIED &&
+       request.disposition == PolicyDisposition::SUPPORTED &&
+       request.safeFallbackExecution == SafeFallbackExecution::NONE &&
+       request.processing.path == ProcessingPath::COLOR_PROCESSOR) ||
+      (request.execution == ColorExecutionDisposition::SAFE_FALLBACK &&
+       request.disposition == PolicyDisposition::SAFE_FALLBACK &&
+       request.safeFallbackExecution == SafeFallbackExecution::QUALIFIED_PROCESSING &&
+       request.processing.path == ProcessingPath::COLOR_PROCESSOR);
+
+  return executionAuthorized && request.IsGenerationQualified() && request.handle == slotHandle &&
          SameIdentity(request.identity, slotIdentity) &&
-         request.importedLayout.IsStructurallyValid() &&
          request.scanMode == SourceScanMode::PROGRESSIVE &&
-         request.disposition != PolicyDisposition::INVALID_INPUT &&
-         request.disposition != PolicyDisposition::UNSUPPORTED &&
          request.source.IsStructurallyValid() &&
          IsVideoColorProcessingStateValid(request.processing) && validColorMapTarget &&
          IsVideoColorOutputStateValid(request.desiredOutput);

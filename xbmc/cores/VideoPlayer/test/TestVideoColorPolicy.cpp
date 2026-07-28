@@ -175,9 +175,107 @@ VideoColorPolicyResult Resolve(VideoSourceColorState source,
     EXPECT_EQ(result.processing.path, ProcessingPath::NONE);
     EXPECT_EQ(result.desiredOutput.encoding, OutputEncoding::INVALID);
   }
+  const auto transport = ValidateColorPolicyTransport(source, result);
+  EXPECT_TRUE(transport == ColorPolicyTransportStatus::VALID_DIRECT ||
+              transport == ColorPolicyTransportStatus::VALID_QUALIFIED ||
+              transport == ColorPolicyTransportStatus::VALID_SAFE_FALLBACK_DIRECT ||
+              transport == ColorPolicyTransportStatus::VALID_SAFE_FALLBACK_QUALIFIED ||
+              transport == ColorPolicyTransportStatus::VALID_REJECT);
   return result;
 }
 } // unnamed namespace
+
+TEST(TestVideoColorPolicyTransport, RejectIsFailClosedByDefault)
+{
+  const VideoColorPolicyResult policy;
+  EXPECT_EQ(ValidateColorPolicyTransport(Source(VideoSourceClassification::HDR10), policy),
+            ColorPolicyTransportStatus::VALID_REJECT);
+}
+
+TEST(TestVideoColorPolicyTransport, DirectRequiresEquivalentSignalAndNoProcessing)
+{
+  VideoColorPolicyResult policy;
+  policy.disposition = PolicyDisposition::SUPPORTED;
+  policy.execution = ColorExecutionDisposition::DIRECT;
+  policy.processing.path = ProcessingPath::DIRECT;
+  policy.desiredOutput.encoding = OutputEncoding::PQ_BT2020;
+  policy.desiredOutput.mode = VideoOutputMode::HDR_PQ;
+  policy.desiredOutput.targetPeakLuminanceNits = 1000.0F;
+  policy.desiredOutput.luminanceSource = HdrOutputLuminanceSource::PLATFORM_FALLBACK;
+
+  const auto source = Source(VideoSourceClassification::HDR10);
+  EXPECT_EQ(ValidateColorPolicyTransport(source, policy),
+            ColorPolicyTransportStatus::VALID_DIRECT);
+
+  policy.processing.toneMap = ToneMapMode::HDR_TO_SDR;
+  EXPECT_EQ(ValidateColorPolicyTransport(source, policy),
+            ColorPolicyTransportStatus::MANDATORY_PROCESSING_UNSATISFIED);
+
+  policy.processing.toneMap = ToneMapMode::NONE;
+  policy.processing.colorMap.mode = VideoColorMapMode::DISPLAY_PEAK_ADAPTATION;
+  EXPECT_EQ(ValidateColorPolicyTransport(source, policy),
+            ColorPolicyTransportStatus::MANDATORY_PROCESSING_UNSATISFIED);
+
+  policy.processing.colorMap = {};
+  policy.processing.toneMap = ToneMapMode::HLG_TO_PQ;
+  EXPECT_EQ(ValidateColorPolicyTransport(source, policy),
+            ColorPolicyTransportStatus::MANDATORY_PROCESSING_UNSATISFIED);
+
+  policy.processing.toneMap = ToneMapMode::NONE;
+  policy.desiredOutput.targetPeakLuminanceNits.reset();
+  EXPECT_EQ(ValidateColorPolicyTransport(source, policy),
+            ColorPolicyTransportStatus::INVALID_OUTPUT_EQUIVALENCE);
+
+  policy.desiredOutput.targetPeakLuminanceNits = 1000.0F;
+  policy.desiredOutput.encoding = OutputEncoding::SDR_BT709;
+  policy.desiredOutput.mode = VideoOutputMode::SDR;
+  EXPECT_EQ(ValidateColorPolicyTransport(source, policy),
+            ColorPolicyTransportStatus::INVALID_OUTPUT_EQUIVALENCE);
+}
+
+TEST(TestVideoColorPolicyTransport, UnknownSourceCannotProveDirectSignaling)
+{
+  auto source = Source(VideoSourceClassification::UNKNOWN);
+  VideoColorPolicyResult policy;
+  policy.disposition = PolicyDisposition::SUPPORTED;
+  policy.execution = ColorExecutionDisposition::DIRECT;
+  policy.processing.path = ProcessingPath::DIRECT;
+  EXPECT_EQ(ValidateColorPolicyTransport(source, policy),
+            ColorPolicyTransportStatus::INVALID_OUTPUT_EQUIVALENCE);
+
+  policy.desiredOutput.encoding = OutputEncoding::SDR_BT709;
+  policy.desiredOutput.mode = VideoOutputMode::SDR;
+  EXPECT_EQ(ValidateColorPolicyTransport(source, policy),
+            ColorPolicyTransportStatus::INVALID_OUTPUT_EQUIVALENCE);
+
+  source.encoding.transfer = AVCOL_TRC_UNSPECIFIED;
+  EXPECT_EQ(ValidateColorPolicyTransport(source, policy),
+            ColorPolicyTransportStatus::INVALID_OUTPUT_EQUIVALENCE);
+}
+
+TEST(TestVideoColorPolicyTransport, QualifiedAndFallbackRoutesAreExplicit)
+{
+  const auto source = Source(VideoSourceClassification::HDR10_PLUS);
+  VideoColorPolicyResult policy;
+  policy.disposition = PolicyDisposition::SUPPORTED;
+  policy.execution = ColorExecutionDisposition::QUALIFIED;
+  policy.processing.path = ProcessingPath::COLOR_PROCESSOR;
+  EXPECT_EQ(ValidateColorPolicyTransport(source, policy),
+            ColorPolicyTransportStatus::VALID_QUALIFIED);
+
+  policy.disposition = PolicyDisposition::SAFE_FALLBACK;
+  policy.execution = ColorExecutionDisposition::SAFE_FALLBACK;
+  EXPECT_EQ(ValidateColorPolicyTransport(source, policy),
+            ColorPolicyTransportStatus::INVALID_FALLBACK_ROUTE);
+
+  policy.safeFallbackExecution = SafeFallbackExecution::QUALIFIED_PROCESSING;
+  EXPECT_EQ(ValidateColorPolicyTransport(source, policy),
+            ColorPolicyTransportStatus::VALID_SAFE_FALLBACK_QUALIFIED);
+
+  policy.safeFallbackExecution = SafeFallbackExecution::DIRECT_PRESENTATION;
+  EXPECT_EQ(ValidateColorPolicyTransport(source, policy),
+            ColorPolicyTransportStatus::INVALID_PROCESSING_PATH);
+}
 
 TEST(TestVideoColorPolicy, RepeatedResolutionIsDeterministicAndGenerationQualified)
 {
@@ -226,8 +324,10 @@ TEST(TestVideoColorPolicy, InvalidInputsAreTyped)
 
 TEST(TestVideoColorPolicy, UnknownAndContradictoryAreUnsupported)
 {
-  EXPECT_EQ(Resolve(Source(VideoSourceClassification::UNKNOWN)).reason,
-            PolicyReason::UNKNOWN_SOURCE);
+  const auto unknown = Resolve(Source(VideoSourceClassification::UNKNOWN));
+  EXPECT_EQ(unknown.disposition, PolicyDisposition::UNSUPPORTED);
+  EXPECT_EQ(unknown.execution, ColorExecutionDisposition::REJECT);
+  EXPECT_EQ(unknown.reason, PolicyReason::UNKNOWN_SOURCE);
   EXPECT_EQ(Resolve(Source(VideoSourceClassification::CONTRADICTORY)).reason,
             PolicyReason::CONTRADICTORY_SOURCE);
 }
@@ -236,6 +336,7 @@ TEST(TestVideoColorPolicy, SdrIsDirectAndNeverPromotedToHdr)
 {
   const auto result = Resolve(Source(VideoSourceClassification::SDR));
   EXPECT_EQ(result.disposition, PolicyDisposition::SUPPORTED);
+  EXPECT_EQ(result.execution, ColorExecutionDisposition::DIRECT);
   EXPECT_EQ(result.processing.path, ProcessingPath::DIRECT);
   EXPECT_EQ(result.processing.colorMap.mode, VideoColorMapMode::LIBPLACEBO_DEFAULTS);
   EXPECT_EQ(result.processing.colorMap.peakDetection, VideoPeakDetectionMode::DISABLED);
@@ -245,15 +346,17 @@ TEST(TestVideoColorPolicy, SdrIsDirectAndNeverPromotedToHdr)
 TEST(TestVideoColorPolicy, Hdr10DirectToneMappedAndUnsupportedPathsAreDistinct)
 {
   auto result = Resolve(Source(VideoSourceClassification::HDR10));
+  EXPECT_EQ(result.execution, ColorExecutionDisposition::DIRECT);
   EXPECT_EQ(result.desiredOutput.encoding, OutputEncoding::PQ_BT2020);
   EXPECT_EQ(result.processing.path, ProcessingPath::DIRECT);
-  EXPECT_EQ(result.processing.colorMap.mode, VideoColorMapMode::DISPLAY_PEAK_ADAPTATION);
+  EXPECT_EQ(result.processing.colorMap.mode, VideoColorMapMode::LIBPLACEBO_DEFAULTS);
 
   auto settings = Settings();
   settings.hdrOutputPreference = HdrOutputPreference::FORCE_SDR;
   settings.toneMapMethod = VideoToneMapMethod::HABLE;
   settings.toneMapParameter = 2.25F;
   result = Resolve(Source(VideoSourceClassification::HDR10), Renderer(), HdrDisplay(), settings);
+  EXPECT_EQ(result.execution, ColorExecutionDisposition::QUALIFIED);
   EXPECT_EQ(result.processing.toneMap, ToneMapMode::HDR_TO_SDR);
   EXPECT_EQ(result.processing.colorMap.mode, VideoColorMapMode::EXPLICIT_TONE_MAP);
   EXPECT_EQ(result.processing.colorMap.toneMapMethod, VideoToneMapMethod::HABLE);
@@ -316,6 +419,7 @@ TEST(TestVideoColorPolicy, Hdr10PlusProcessingNativeAndStaticFallbackAreExplicit
 {
   auto source = Source(VideoSourceClassification::HDR10_PLUS);
   auto result = Resolve(source);
+  EXPECT_EQ(result.execution, ColorExecutionDisposition::QUALIFIED);
   EXPECT_EQ(result.processing.dynamicMetadata, DynamicMetadataMode::PROCESS);
   EXPECT_EQ(result.processing.colorMap.mode, VideoColorMapMode::DISPLAY_PEAK_ADAPTATION);
   EXPECT_EQ(result.processing.fallback.mode, VideoColorFallbackMode::STATIC_HDR10);
@@ -336,6 +440,8 @@ TEST(TestVideoColorPolicy, Hdr10PlusProcessingNativeAndStaticFallbackAreExplicit
   renderer.nativePlatformPresentation = false;
   result = Resolve(source, renderer, HdrDisplay());
   EXPECT_EQ(result.disposition, PolicyDisposition::SAFE_FALLBACK);
+  EXPECT_EQ(result.execution, ColorExecutionDisposition::SAFE_FALLBACK);
+  EXPECT_EQ(result.safeFallbackExecution, SafeFallbackExecution::DIRECT_PRESENTATION);
   EXPECT_EQ(result.processing.dynamicMetadata, DynamicMetadataMode::RETAIN_ONLY);
   EXPECT_NE(result.processing.dynamicMetadata, DynamicMetadataMode::PROCESS);
   EXPECT_NE(result.processing.dynamicMetadata, DynamicMetadataMode::NATIVE_OUTPUT);
@@ -371,6 +477,7 @@ TEST(TestVideoColorPolicy, Profile5RequiresUsableRpuAndMandatoryReshape)
   auto source = Source(VideoSourceClassification::DOLBY_VISION_PROFILE_5);
   auto result = Resolve(source);
   EXPECT_EQ(result.disposition, PolicyDisposition::SUPPORTED);
+  EXPECT_EQ(result.execution, ColorExecutionDisposition::QUALIFIED);
   EXPECT_EQ(result.processing.path, ProcessingPath::COLOR_PROCESSOR);
   EXPECT_EQ(result.processing.dolbyVisionReshape, DolbyVisionReshapeMode::REQUIRED);
   EXPECT_EQ(result.processing.dynamicMetadata, DynamicMetadataMode::PROCESS);
@@ -387,6 +494,8 @@ TEST(TestVideoColorPolicy, Profile5RequiresUsableRpuAndMandatoryReshape)
   request.processing = result.processing;
   request.desiredOutput = result.desiredOutput;
   request.disposition = result.disposition;
+  request.execution = result.execution;
+  request.safeFallbackExecution = result.safeFallbackExecution;
   request.reason = result.reason;
   request.rendererGeneration = result.rendererGeneration;
   request.displayGeneration = result.displayGeneration;
@@ -463,6 +572,8 @@ TEST(TestVideoColorPolicy, Profile7NeverMergesResidualAndNeedsProvenBase)
   source = Source(VideoSourceClassification::DOLBY_VISION_PROFILE_7);
   auto result = Resolve(source);
   EXPECT_EQ(result.disposition, PolicyDisposition::SAFE_FALLBACK);
+  EXPECT_EQ(result.execution, ColorExecutionDisposition::SAFE_FALLBACK);
+  EXPECT_EQ(result.safeFallbackExecution, SafeFallbackExecution::DIRECT_PRESENTATION);
   EXPECT_EQ(result.desiredOutput.encoding, OutputEncoding::PQ_BT2020);
   EXPECT_EQ(result.processing.fallback.mode, VideoColorFallbackMode::NONE);
 
@@ -490,7 +601,7 @@ TEST(TestVideoColorPolicy, Profile81RecordsApplyAndSkip)
   result = Resolve(source, Renderer(), HdrDisplay(), settings);
   EXPECT_EQ(result.disposition, PolicyDisposition::SAFE_FALLBACK);
   EXPECT_EQ(result.processing.dolbyVisionReshape, DolbyVisionReshapeMode::OPTIONAL_SKIP);
-  EXPECT_EQ(result.processing.colorMap.mode, VideoColorMapMode::DISPLAY_PEAK_ADAPTATION);
+  EXPECT_EQ(result.processing.colorMap.mode, VideoColorMapMode::LIBPLACEBO_DEFAULTS);
   EXPECT_EQ(result.processing.fallback.mode, VideoColorFallbackMode::NONE);
 
   auto renderer = Renderer();

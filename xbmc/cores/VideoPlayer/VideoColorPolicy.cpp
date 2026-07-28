@@ -54,17 +54,25 @@ VideoColorPolicyResult Result(const VideoSourceColorState& source,
                               const DisplayColorCapabilities& display,
                               const VideoColorPolicySettings& settings,
                               PolicyDisposition disposition,
+                              ColorExecutionDisposition execution,
+                              SafeFallbackExecution safeFallbackExecution,
                               PolicyReason reason,
                               VideoProcessingColorState processing = {},
                               OutputEncoding output = OutputEncoding::INVALID)
 {
   VideoColorPolicyResult result;
   result.disposition = disposition;
+  result.execution = execution;
+  result.safeFallbackExecution = safeFallbackExecution;
   result.reason = reason;
   result.processing = processing;
-  if (output == OutputEncoding::PQ_BT2020)
+  const bool qualifiedExecution =
+      execution == ColorExecutionDisposition::QUALIFIED ||
+      (execution == ColorExecutionDisposition::SAFE_FALLBACK &&
+       safeFallbackExecution == SafeFallbackExecution::QUALIFIED_PROCESSING);
+  if (qualifiedExecution && output == OutputEncoding::PQ_BT2020)
     result.processing.colorMap.mode = VideoColorMapMode::DISPLAY_PEAK_ADAPTATION;
-  else if (result.processing.toneMap != ToneMapMode::NONE)
+  else if (qualifiedExecution && result.processing.toneMap != ToneMapMode::NONE)
   {
     result.processing.colorMap.mode = VideoColorMapMode::EXPLICIT_TONE_MAP;
     result.processing.colorMap.toneMapMethod = settings.toneMapMethod;
@@ -86,6 +94,17 @@ VideoColorPolicyResult Result(const VideoSourceColorState& source,
   result.displayGeneration = display.generation;
   result.settingsGeneration = settings.generation;
   return result;
+}
+
+VideoColorPolicyResult RejectResult(const VideoSourceColorState& source,
+                                    const RendererColorCapabilities& renderer,
+                                    const DisplayColorCapabilities& display,
+                                    const VideoColorPolicySettings& settings,
+                                    PolicyDisposition disposition,
+                                    PolicyReason reason)
+{
+  return Result(source, renderer, display, settings, disposition,
+                ColorExecutionDisposition::REJECT, SafeFallbackExecution::NONE, reason);
 }
 
 bool IsOpaque(const VideoSourceColorState& source)
@@ -163,6 +182,125 @@ bool HasProvenBaseLayer(const VideoSourceColorState& source)
                                    DolbyVisionBaseLayerCompatibility::HDR10_COMPATIBLE;
 }
 
+bool HasNoQualifiedProcessing(const VideoProcessingColorState& processing)
+{
+  return processing.dolbyVisionReshape == DolbyVisionReshapeMode::NONE &&
+         processing.toneMap == ToneMapMode::NONE &&
+         processing.dynamicMetadata == DynamicMetadataMode::NONE &&
+         processing.colorMap.mode == VideoColorMapMode::LIBPLACEBO_DEFAULTS &&
+         processing.colorMap.toneMapMethod == VideoToneMapMethod::OFF &&
+         processing.colorMap.toneMapParameter == 1.0 &&
+         processing.colorMap.peakDetection == VideoPeakDetectionMode::DISABLED &&
+         processing.fallback.mode == VideoColorFallbackMode::NONE &&
+         processing.fallback.allowedTriggers == VideoColorFallbackTrigger::NONE;
+}
+
+bool HasNoDirectExecutionFallback(const VideoProcessingColorState& processing)
+{
+  return processing.toneMap == ToneMapMode::NONE &&
+         processing.colorMap.mode == VideoColorMapMode::LIBPLACEBO_DEFAULTS &&
+         processing.colorMap.toneMapMethod == VideoToneMapMethod::OFF &&
+         processing.colorMap.toneMapParameter == 1.0 &&
+         processing.colorMap.peakDetection == VideoPeakDetectionMode::DISABLED &&
+         processing.fallback.mode == VideoColorFallbackMode::NONE &&
+         processing.fallback.allowedTriggers == VideoColorFallbackTrigger::NONE;
+}
+
+bool IsDirectOutputSignalingCoherent(const VideoOutputColorState& output)
+{
+  if (output.encoding == OutputEncoding::INVALID || output.mode == VideoOutputMode::INVALID ||
+      !output.staticMetadata.IsStructurallyValid())
+    return false;
+
+  const bool hasValidPeak = output.targetPeakLuminanceNits &&
+                            std::isfinite(*output.targetPeakLuminanceNits) &&
+                            *output.targetPeakLuminanceNits > 0.0F;
+  const bool hasValidMinimum =
+      !output.minimumLuminanceNits ||
+      (std::isfinite(*output.minimumLuminanceNits) && *output.minimumLuminanceNits >= 0.0F &&
+       hasValidPeak && *output.minimumLuminanceNits <= *output.targetPeakLuminanceNits);
+
+  if (output.encoding == OutputEncoding::PQ_BT2020)
+    return output.mode == VideoOutputMode::HDR_PQ && hasValidPeak && hasValidMinimum &&
+           output.luminanceSource != HdrOutputLuminanceSource::NONE;
+  if (output.encoding == OutputEncoding::SDR_BT709)
+    return output.mode == VideoOutputMode::SDR && !output.minimumLuminanceNits &&
+           !output.targetPeakLuminanceNits &&
+           output.luminanceSource == HdrOutputLuminanceSource::NONE &&
+           !output.staticMetadata.masteringDisplay && !output.staticMetadata.contentLight;
+  return hasValidMinimum && (!output.targetPeakLuminanceNits || hasValidPeak);
+}
+
+bool IsDirectSignalEquivalent(const VideoSourceColorState& source,
+                              const VideoColorPolicyResult& policy)
+{
+  if (source.classification == VideoSourceClassification::UNKNOWN)
+    return false;
+
+  switch (source.classification)
+  {
+    case VideoSourceClassification::SDR:
+      return policy.desiredOutput.encoding == OutputEncoding::SDR_BT709 &&
+             policy.desiredOutput.mode == VideoOutputMode::SDR;
+    case VideoSourceClassification::HDR10:
+      return policy.desiredOutput.encoding == OutputEncoding::PQ_BT2020 &&
+             policy.desiredOutput.mode == VideoOutputMode::HDR_PQ;
+    case VideoSourceClassification::HLG:
+      return policy.desiredOutput.encoding == OutputEncoding::HLG_BT2020 &&
+             policy.desiredOutput.mode == VideoOutputMode::HDR_HLG;
+    case VideoSourceClassification::DOLBY_VISION_PROFILE_5:
+    case VideoSourceClassification::DOLBY_VISION_PROFILE_7:
+    case VideoSourceClassification::DOLBY_VISION_PROFILE_8_1:
+    case VideoSourceClassification::DOLBY_VISION_UNSUPPORTED:
+      return policy.processing.path == ProcessingPath::NATIVE_PLATFORM &&
+             policy.desiredOutput.encoding == OutputEncoding::NATIVE_DOLBY_VISION &&
+             policy.desiredOutput.mode == VideoOutputMode::NATIVE_DOLBY_VISION;
+    case VideoSourceClassification::HDR10_PLUS:
+      return policy.processing.path == ProcessingPath::NATIVE_PLATFORM &&
+             policy.desiredOutput.encoding == OutputEncoding::PQ_BT2020 &&
+             policy.desiredOutput.mode == VideoOutputMode::HDR_PQ;
+    case VideoSourceClassification::UNKNOWN:
+      break;
+    case VideoSourceClassification::CONTRADICTORY:
+      return false;
+  }
+  return false;
+}
+
+bool IsSafeFallbackDirectValid(const VideoSourceColorState& source,
+                               const VideoColorPolicyResult& policy)
+{
+  if (policy.processing.path != ProcessingPath::DIRECT ||
+      !HasNoDirectExecutionFallback(policy.processing) ||
+      policy.desiredOutput.encoding != OutputEncoding::PQ_BT2020 ||
+      policy.desiredOutput.mode != VideoOutputMode::HDR_PQ)
+    return false;
+
+  switch (source.classification)
+  {
+    case VideoSourceClassification::HDR10_PLUS:
+      return policy.processing.dynamicMetadata == DynamicMetadataMode::NONE ||
+             policy.processing.dynamicMetadata == DynamicMetadataMode::RETAIN_ONLY;
+    case VideoSourceClassification::DOLBY_VISION_PROFILE_7:
+    case VideoSourceClassification::DOLBY_VISION_PROFILE_8_1:
+    case VideoSourceClassification::DOLBY_VISION_UNSUPPORTED:
+      return source.dolbyVision &&
+             source.dolbyVision->baseLayerCompatibility ==
+                 DolbyVisionBaseLayerCompatibility::HDR10_COMPATIBLE &&
+             (policy.processing.dolbyVisionReshape == DolbyVisionReshapeMode::NONE ||
+              policy.processing.dolbyVisionReshape == DolbyVisionReshapeMode::OPTIONAL_SKIP) &&
+             policy.processing.dynamicMetadata != DynamicMetadataMode::PROCESS;
+    case VideoSourceClassification::UNKNOWN:
+    case VideoSourceClassification::CONTRADICTORY:
+    case VideoSourceClassification::SDR:
+    case VideoSourceClassification::HDR10:
+    case VideoSourceClassification::HLG:
+    case VideoSourceClassification::DOLBY_VISION_PROFILE_5:
+      return false;
+  }
+  return false;
+}
+
 VideoColorPolicyResult ResolvePqOutput(const VideoSourceColorState& source,
                                        const RendererColorCapabilities& renderer,
                                        const DisplayColorCapabilities& display,
@@ -177,12 +315,22 @@ VideoColorPolicyResult ResolvePqOutput(const VideoSourceColorState& source,
     if (processing.path == ProcessingPath::NONE)
     {
       if (!IsImportable(renderer, scanMode))
-        return Result(source, renderer, display, settings, PolicyDisposition::UNSUPPORTED,
-                      ImportFailureReason(scanMode));
+        return RejectResult(source, renderer, display, settings, PolicyDisposition::UNSUPPORTED,
+                            ImportFailureReason(scanMode));
       processing.path = ProcessingPath::DIRECT;
     }
-    return Result(source, renderer, display, settings, disposition, reason, processing,
-                  OutputEncoding::PQ_BT2020);
+    if (disposition == PolicyDisposition::SAFE_FALLBACK)
+      return Result(source, renderer, display, settings, disposition,
+                    ColorExecutionDisposition::SAFE_FALLBACK,
+                    processing.path == ProcessingPath::COLOR_PROCESSOR
+                        ? SafeFallbackExecution::QUALIFIED_PROCESSING
+                        : SafeFallbackExecution::DIRECT_PRESENTATION,
+                    reason, processing, OutputEncoding::PQ_BT2020);
+    return Result(source, renderer, display, settings, disposition,
+                  processing.path == ProcessingPath::COLOR_PROCESSOR
+                      ? ColorExecutionDisposition::QUALIFIED
+                      : ColorExecutionDisposition::DIRECT,
+                  SafeFallbackExecution::NONE, reason, processing, OutputEncoding::PQ_BT2020);
   }
 
   if (CanToneMap(renderer, scanMode, settings))
@@ -193,8 +341,14 @@ VideoColorPolicyResult ResolvePqOutput(const VideoSourceColorState& source,
       processing.fallback = {};
     const PolicyDisposition mappedDisposition =
         disposition == PolicyDisposition::SUPPORTED ? PolicyDisposition::SUPPORTED : disposition;
-    return Result(source, renderer, display, settings, mappedDisposition, reason, processing,
-                  OutputEncoding::SDR_BT709);
+    return Result(source, renderer, display, settings, mappedDisposition,
+                  mappedDisposition == PolicyDisposition::SAFE_FALLBACK
+                      ? ColorExecutionDisposition::SAFE_FALLBACK
+                      : ColorExecutionDisposition::QUALIFIED,
+                  mappedDisposition == PolicyDisposition::SAFE_FALLBACK
+                      ? SafeFallbackExecution::QUALIFIED_PROCESSING
+                      : SafeFallbackExecution::NONE,
+                  reason, processing, OutputEncoding::SDR_BT709);
   }
 
   const PolicyReason failureReason = WantsSdr(display, settings)
@@ -202,7 +356,8 @@ VideoColorPolicyResult ResolvePqOutput(const VideoSourceColorState& source,
                                      : display.pqBt2020 && !HasValidHdrTargetLuminance(display)
                                          ? PolicyReason::HDR_TARGET_LUMINANCE_UNAVAILABLE
                                          : PolicyReason::HDR_DISPLAY_UNAVAILABLE;
-  return Result(source, renderer, display, settings, PolicyDisposition::UNSUPPORTED, failureReason);
+  return RejectResult(source, renderer, display, settings, PolicyDisposition::UNSUPPORTED,
+                      failureReason);
 }
 
 VideoColorPolicyResult ResolveBaseLayer(const VideoSourceColorState& source,
@@ -220,6 +375,76 @@ VideoColorPolicyResult ResolveBaseLayer(const VideoSourceColorState& source,
 }
 } // unnamed namespace
 
+ColorPolicyTransportStatus ValidateColorPolicyTransport(
+    const VideoSourceColorState& source, const VideoColorPolicyResult& policy)
+{
+  if (policy.execution != ColorExecutionDisposition::REJECT &&
+      (source.classification == VideoSourceClassification::UNKNOWN ||
+       source.classification == VideoSourceClassification::CONTRADICTORY))
+    return ColorPolicyTransportStatus::INVALID_OUTPUT_EQUIVALENCE;
+
+  switch (policy.execution)
+  {
+    case ColorExecutionDisposition::DIRECT:
+      if (policy.disposition != PolicyDisposition::SUPPORTED ||
+          policy.safeFallbackExecution != SafeFallbackExecution::NONE)
+        return ColorPolicyTransportStatus::INVALID_SEMANTIC_DISPOSITION;
+      if (policy.processing.path != ProcessingPath::DIRECT &&
+          policy.processing.path != ProcessingPath::NATIVE_PLATFORM)
+        return ColorPolicyTransportStatus::INVALID_PROCESSING_PATH;
+      if (policy.processing.path == ProcessingPath::DIRECT &&
+          !HasNoQualifiedProcessing(policy.processing))
+        return ColorPolicyTransportStatus::MANDATORY_PROCESSING_UNSATISFIED;
+      if (policy.processing.path == ProcessingPath::NATIVE_PLATFORM &&
+          (!HasNoDirectExecutionFallback(policy.processing) ||
+           (policy.processing.dynamicMetadata != DynamicMetadataMode::NONE &&
+            policy.processing.dynamicMetadata != DynamicMetadataMode::NATIVE_OUTPUT)))
+        return ColorPolicyTransportStatus::MANDATORY_PROCESSING_UNSATISFIED;
+      return IsDirectSignalEquivalent(source, policy) &&
+                     IsDirectOutputSignalingCoherent(policy.desiredOutput)
+                 ? ColorPolicyTransportStatus::VALID_DIRECT
+                 : ColorPolicyTransportStatus::INVALID_OUTPUT_EQUIVALENCE;
+
+    case ColorExecutionDisposition::QUALIFIED:
+      if (policy.disposition != PolicyDisposition::SUPPORTED ||
+          policy.safeFallbackExecution != SafeFallbackExecution::NONE)
+        return ColorPolicyTransportStatus::INVALID_SEMANTIC_DISPOSITION;
+      return policy.processing.path == ProcessingPath::COLOR_PROCESSOR
+                 ? ColorPolicyTransportStatus::VALID_QUALIFIED
+                 : ColorPolicyTransportStatus::INVALID_PROCESSING_PATH;
+
+    case ColorExecutionDisposition::SAFE_FALLBACK:
+      if (policy.disposition != PolicyDisposition::SAFE_FALLBACK)
+        return ColorPolicyTransportStatus::INVALID_SEMANTIC_DISPOSITION;
+      if (policy.safeFallbackExecution == SafeFallbackExecution::DIRECT_PRESENTATION)
+      {
+        if (policy.processing.path != ProcessingPath::DIRECT &&
+            policy.processing.path != ProcessingPath::NATIVE_PLATFORM)
+          return ColorPolicyTransportStatus::INVALID_PROCESSING_PATH;
+        return IsSafeFallbackDirectValid(source, policy) &&
+                       IsDirectOutputSignalingCoherent(policy.desiredOutput)
+                   ? ColorPolicyTransportStatus::VALID_SAFE_FALLBACK_DIRECT
+                   : ColorPolicyTransportStatus::INVALID_OUTPUT_EQUIVALENCE;
+      }
+      if (policy.safeFallbackExecution == SafeFallbackExecution::QUALIFIED_PROCESSING)
+      {
+        return policy.processing.path == ProcessingPath::COLOR_PROCESSOR
+                   ? ColorPolicyTransportStatus::VALID_SAFE_FALLBACK_QUALIFIED
+                   : ColorPolicyTransportStatus::INVALID_PROCESSING_PATH;
+      }
+      return ColorPolicyTransportStatus::INVALID_FALLBACK_ROUTE;
+
+    case ColorExecutionDisposition::REJECT:
+      if (policy.safeFallbackExecution != SafeFallbackExecution::NONE)
+        return ColorPolicyTransportStatus::INVALID_FALLBACK_ROUTE;
+      return policy.disposition == PolicyDisposition::UNSUPPORTED ||
+                     policy.disposition == PolicyDisposition::INVALID_INPUT
+                 ? ColorPolicyTransportStatus::VALID_REJECT
+                 : ColorPolicyTransportStatus::INVALID_SEMANTIC_DISPOSITION;
+  }
+  return ColorPolicyTransportStatus::INVALID_SEMANTIC_DISPOSITION;
+}
+
 VideoColorPolicyResult ResolveVideoColorPolicy(const VideoColorPolicyInput& input,
                                                const RendererColorCapabilities& renderer,
                                                const DisplayColorCapabilities& display,
@@ -228,39 +453,40 @@ VideoColorPolicyResult ResolveVideoColorPolicy(const VideoColorPolicyInput& inpu
   const VideoSourceColorState& source = input.source;
   const SourceScanMode scanMode = input.scanMode;
   if (!source.IsStructurallyValid())
-    return Result(source, renderer, display, settings, PolicyDisposition::INVALID_INPUT,
-                  PolicyReason::INVALID_SOURCE);
+    return RejectResult(source, renderer, display, settings, PolicyDisposition::INVALID_INPUT,
+                        PolicyReason::INVALID_SOURCE);
   if (renderer.generation == 0 || display.generation == 0)
-    return Result(source, renderer, display, settings, PolicyDisposition::INVALID_INPUT,
-                  PolicyReason::INVALID_CAPABILITY_GENERATION);
+    return RejectResult(source, renderer, display, settings, PolicyDisposition::INVALID_INPUT,
+                        PolicyReason::INVALID_CAPABILITY_GENERATION);
   if (settings.generation == 0 || !std::isfinite(settings.toneMapParameter) ||
       settings.toneMapParameter <= 0.0F)
-    return Result(source, renderer, display, settings, PolicyDisposition::INVALID_INPUT,
-                  PolicyReason::INVALID_SETTINGS_GENERATION);
+    return RejectResult(source, renderer, display, settings, PolicyDisposition::INVALID_INPUT,
+                        PolicyReason::INVALID_SETTINGS_GENERATION);
 
   if (source.classification == VideoSourceClassification::CONTRADICTORY)
-    return Result(source, renderer, display, settings, PolicyDisposition::UNSUPPORTED,
-                  PolicyReason::CONTRADICTORY_SOURCE);
+    return RejectResult(source, renderer, display, settings, PolicyDisposition::UNSUPPORTED,
+                        PolicyReason::CONTRADICTORY_SOURCE);
 
   const bool opaque = IsOpaque(source);
   if (opaque && !renderer.nativePlatformPresentation)
-    return Result(source, renderer, display, settings, PolicyDisposition::UNSUPPORTED,
-                  PolicyReason::NATIVE_PLATFORM_REQUIRED);
+    return RejectResult(source, renderer, display, settings, PolicyDisposition::UNSUPPORTED,
+                        PolicyReason::NATIVE_PLATFORM_REQUIRED);
 
   switch (source.classification)
   {
     case VideoSourceClassification::UNKNOWN:
-      return Result(source, renderer, display, settings, PolicyDisposition::UNSUPPORTED,
-                    PolicyReason::UNKNOWN_SOURCE);
+      return RejectResult(source, renderer, display, settings, PolicyDisposition::UNSUPPORTED,
+                          PolicyReason::UNKNOWN_SOURCE);
 
     case VideoSourceClassification::CONTRADICTORY:
       break;
 
     case VideoSourceClassification::SDR:
       if (!opaque && !IsImportable(renderer, scanMode))
-        return Result(source, renderer, display, settings, PolicyDisposition::UNSUPPORTED,
-                      ImportFailureReason(scanMode));
+        return RejectResult(source, renderer, display, settings, PolicyDisposition::UNSUPPORTED,
+                            ImportFailureReason(scanMode));
       return Result(source, renderer, display, settings, PolicyDisposition::SUPPORTED,
+                    ColorExecutionDisposition::DIRECT, SafeFallbackExecution::NONE,
                     PolicyReason::NONE,
                     {opaque ? ProcessingPath::NATIVE_PLATFORM : ProcessingPath::DIRECT},
                     OutputEncoding::SDR_BT709);
@@ -270,14 +496,14 @@ VideoColorPolicyResult ResolveVideoColorPolicy(const VideoColorPolicyInput& inpu
       {
         if (display.hdrEnabled && display.pqBt2020)
           return Result(source, renderer, display, settings, PolicyDisposition::SUPPORTED,
+                        ColorExecutionDisposition::DIRECT, SafeFallbackExecution::NONE,
                         PolicyReason::NONE, {ProcessingPath::NATIVE_PLATFORM},
                         OutputEncoding::PQ_BT2020);
-        return Result(source, renderer, display, settings, PolicyDisposition::UNSUPPORTED,
-                      PolicyReason::HDR_DISPLAY_UNAVAILABLE);
+        return RejectResult(source, renderer, display, settings, PolicyDisposition::UNSUPPORTED,
+                            PolicyReason::HDR_DISPLAY_UNAVAILABLE);
       }
       {
         VideoProcessingColorState processing;
-        processing.fallback = {VideoColorFallbackMode::LEGACY_DIRECT, ALL_EXECUTION_FAILURES};
         return ResolvePqOutput(source, renderer, display, settings, scanMode, processing);
       }
 
@@ -288,17 +514,19 @@ VideoColorPolicyResult ResolveVideoColorPolicy(const VideoColorPolicyInput& inpu
         if (renderer.hdr10Plus == Hdr10PlusCapability::NATIVE_OUTPUT && display.hdrEnabled &&
             display.pqBt2020 && display.hdr10Plus)
           return Result(source, renderer, display, settings, PolicyDisposition::SUPPORTED,
+                        ColorExecutionDisposition::DIRECT, SafeFallbackExecution::NONE,
                         PolicyReason::NONE,
                         {ProcessingPath::NATIVE_PLATFORM, DolbyVisionReshapeMode::NONE,
                          ToneMapMode::NONE, DynamicMetadataMode::NATIVE_OUTPUT},
                         OutputEncoding::PQ_BT2020);
-        return Result(source, renderer, display, settings, PolicyDisposition::UNSUPPORTED,
-                      PolicyReason::HDR10_PLUS_OUTPUT_UNAVAILABLE);
+        return RejectResult(source, renderer, display, settings, PolicyDisposition::UNSUPPORTED,
+                            PolicyReason::HDR10_PLUS_OUTPUT_UNAVAILABLE);
       }
 
       if (renderer.hdr10Plus == Hdr10PlusCapability::NATIVE_OUTPUT && display.hdrEnabled &&
           display.pqBt2020 && display.hdr10Plus && renderer.nativePlatformPresentation)
         return Result(source, renderer, display, settings, PolicyDisposition::SUPPORTED,
+                      ColorExecutionDisposition::DIRECT, SafeFallbackExecution::NONE,
                       PolicyReason::NONE,
                       {ProcessingPath::NATIVE_PLATFORM, DolbyVisionReshapeMode::NONE,
                        ToneMapMode::NONE, DynamicMetadataMode::NATIVE_OUTPUT},
@@ -331,26 +559,29 @@ VideoColorPolicyResult ResolveVideoColorPolicy(const VideoColorPolicyInput& inpu
       {
         if (display.hdrEnabled && display.hlg == HlgOutputCapability::NATIVE_END_TO_END)
           return Result(source, renderer, display, settings, PolicyDisposition::SUPPORTED,
+                        ColorExecutionDisposition::DIRECT, SafeFallbackExecution::NONE,
                         PolicyReason::NONE, {ProcessingPath::NATIVE_PLATFORM},
                         OutputEncoding::HLG_BT2020);
-        return Result(source, renderer, display, settings, PolicyDisposition::UNSUPPORTED,
-                      PolicyReason::HLG_NATIVE_OUTPUT_UNAVAILABLE);
+        return RejectResult(source, renderer, display, settings, PolicyDisposition::UNSUPPORTED,
+                            PolicyReason::HLG_NATIVE_OUTPUT_UNAVAILABLE);
       }
 
       if (display.hdrEnabled && display.hlg == HlgOutputCapability::NATIVE_END_TO_END &&
           settings.hdrOutputPreference != HdrOutputPreference::FORCE_SDR)
       {
         if (!IsImportable(renderer, scanMode))
-          return Result(source, renderer, display, settings, PolicyDisposition::UNSUPPORTED,
-                        ImportFailureReason(scanMode));
+          return RejectResult(source, renderer, display, settings, PolicyDisposition::UNSUPPORTED,
+                              ImportFailureReason(scanMode));
         return Result(source, renderer, display, settings, PolicyDisposition::SUPPORTED,
+                      ColorExecutionDisposition::DIRECT, SafeFallbackExecution::NONE,
                       PolicyReason::NONE, {ProcessingPath::DIRECT}, OutputEncoding::HLG_BT2020);
       }
 
       if (!IsImportable(renderer, scanMode) || !CanUseColorProcessor(settings))
-        return Result(source, renderer, display, settings, PolicyDisposition::UNSUPPORTED,
-                      IsImportable(renderer, scanMode) ? PolicyReason::HLG_NATIVE_OUTPUT_UNAVAILABLE
-                                                       : ImportFailureReason(scanMode));
+        return RejectResult(
+            source, renderer, display, settings, PolicyDisposition::UNSUPPORTED,
+            IsImportable(renderer, scanMode) ? PolicyReason::HLG_NATIVE_OUTPUT_UNAVAILABLE
+                                             : ImportFailureReason(scanMode));
 
       const bool wantSdr = WantsSdr(display, settings);
       const bool canSdr = renderer.hlg == HlgProcessingCapability::CONVERT_TO_SDR ||
@@ -359,18 +590,20 @@ VideoColorPolicyResult ResolveVideoColorPolicy(const VideoColorPolicyInput& inpu
                          renderer.hlg == HlgProcessingCapability::CONVERT_TO_PQ_OR_SDR;
       if (wantSdr && canSdr)
         return Result(source, renderer, display, settings, PolicyDisposition::SUPPORTED,
+                      ColorExecutionDisposition::QUALIFIED, SafeFallbackExecution::NONE,
                       PolicyReason::NONE,
                       {ProcessingPath::COLOR_PROCESSOR, DolbyVisionReshapeMode::NONE,
                        ToneMapMode::HLG_TO_SDR},
                       OutputEncoding::SDR_BT709);
       if (!wantSdr && display.pqBt2020 && canPq && HasValidHdrTargetLuminance(display))
         return Result(
-            source, renderer, display, settings, PolicyDisposition::SUPPORTED, PolicyReason::NONE,
+            source, renderer, display, settings, PolicyDisposition::SUPPORTED,
+            ColorExecutionDisposition::QUALIFIED, SafeFallbackExecution::NONE, PolicyReason::NONE,
             {ProcessingPath::COLOR_PROCESSOR, DolbyVisionReshapeMode::NONE, ToneMapMode::HLG_TO_PQ},
             OutputEncoding::PQ_BT2020);
-      return Result(source, renderer, display, settings, PolicyDisposition::UNSUPPORTED,
-                    wantSdr ? PolicyReason::TONE_MAPPING_UNAVAILABLE
-                            : PolicyReason::HLG_NATIVE_OUTPUT_UNAVAILABLE);
+      return RejectResult(source, renderer, display, settings, PolicyDisposition::UNSUPPORTED,
+                          wantSdr ? PolicyReason::TONE_MAPPING_UNAVAILABLE
+                                  : PolicyReason::HLG_NATIVE_OUTPUT_UNAVAILABLE);
     }
 
     case VideoSourceClassification::DOLBY_VISION_PROFILE_5:
@@ -379,24 +612,26 @@ VideoColorPolicyResult ResolveVideoColorPolicy(const VideoColorPolicyInput& inpu
           display.nativeDolbyVision &&
           (opaque || settings.rendererPreference == RendererPreference::NATIVE_PLATFORM))
         return Result(source, renderer, display, settings, PolicyDisposition::SUPPORTED,
+                      ColorExecutionDisposition::DIRECT, SafeFallbackExecution::NONE,
                       PolicyReason::NONE,
                       {ProcessingPath::NATIVE_PLATFORM, DolbyVisionReshapeMode::NONE,
                        ToneMapMode::NONE, DynamicMetadataMode::NATIVE_OUTPUT},
                       OutputEncoding::NATIVE_DOLBY_VISION);
 
       if (!HasUsableRpu(source) || !source.dolbyVisionReshape.IsComplete())
-        return Result(source, renderer, display, settings, PolicyDisposition::UNSUPPORTED,
-                      HasUsableRpu(source)
-                          ? PolicyReason::DV_RPU_MALFORMED
-                          : RpuFailureReason(source.dynamicMetadata.dolbyVisionRpu.status));
+        return RejectResult(
+            source, renderer, display, settings, PolicyDisposition::UNSUPPORTED,
+            HasUsableRpu(source)
+                ? PolicyReason::DV_RPU_MALFORMED
+                : RpuFailureReason(source.dynamicMetadata.dolbyVisionRpu.status));
 
       if (!IsImportable(renderer, scanMode) ||
           renderer.dolbyVision != DolbyVisionProcessingCapability::SINGLE_LAYER_NO_RESIDUAL ||
           !CanUseColorProcessor(settings))
-        return Result(source, renderer, display, settings, PolicyDisposition::UNSUPPORTED,
-                      IsImportable(renderer, scanMode)
-                          ? PolicyReason::MANDATORY_DV_RESHAPE_UNAVAILABLE
-                          : ImportFailureReason(scanMode));
+        return RejectResult(source, renderer, display, settings, PolicyDisposition::UNSUPPORTED,
+                            IsImportable(renderer, scanMode)
+                                ? PolicyReason::MANDATORY_DV_RESHAPE_UNAVAILABLE
+                                : ImportFailureReason(scanMode));
 
       VideoProcessingColorState processing{ProcessingPath::COLOR_PROCESSOR,
                                            DolbyVisionReshapeMode::REQUIRED, ToneMapMode::NONE,
@@ -408,16 +643,17 @@ VideoColorPolicyResult ResolveVideoColorPolicy(const VideoColorPolicyInput& inpu
       if (NativePresentationAvailable(renderer) && display.hdrEnabled &&
           display.nativeDolbyVision && opaque)
         return Result(source, renderer, display, settings, PolicyDisposition::SUPPORTED,
+                      ColorExecutionDisposition::DIRECT, SafeFallbackExecution::NONE,
                       PolicyReason::NONE,
                       {ProcessingPath::NATIVE_PLATFORM, DolbyVisionReshapeMode::NONE,
                        ToneMapMode::NONE, DynamicMetadataMode::NATIVE_OUTPUT},
                       OutputEncoding::NATIVE_DOLBY_VISION);
       if (source.dolbyVision->residualRequirement == DolbyVisionResidualRequirement::REQUIRED)
-        return Result(source, renderer, display, settings, PolicyDisposition::UNSUPPORTED,
-                      PolicyReason::DV_RESIDUAL_REQUIRED);
+        return RejectResult(source, renderer, display, settings, PolicyDisposition::UNSUPPORTED,
+                            PolicyReason::DV_RESIDUAL_REQUIRED);
       if (!HasProvenBaseLayer(source))
-        return Result(source, renderer, display, settings, PolicyDisposition::UNSUPPORTED,
-                      PolicyReason::DV_BASE_LAYER_NOT_PROVEN);
+        return RejectResult(source, renderer, display, settings, PolicyDisposition::UNSUPPORTED,
+                            PolicyReason::DV_BASE_LAYER_NOT_PROVEN);
       return ResolveBaseLayer(source, renderer, display, settings, scanMode,
                               DolbyVisionReshapeMode::NONE, PolicyReason::DV_BASE_LAYER_FALLBACK);
 
@@ -426,13 +662,14 @@ VideoColorPolicyResult ResolveVideoColorPolicy(const VideoColorPolicyInput& inpu
       if (NativePresentationAvailable(renderer) && display.hdrEnabled &&
           display.nativeDolbyVision && opaque)
         return Result(source, renderer, display, settings, PolicyDisposition::SUPPORTED,
+                      ColorExecutionDisposition::DIRECT, SafeFallbackExecution::NONE,
                       PolicyReason::NONE,
                       {ProcessingPath::NATIVE_PLATFORM, DolbyVisionReshapeMode::NONE,
                        ToneMapMode::NONE, DynamicMetadataMode::NATIVE_OUTPUT},
                       OutputEncoding::NATIVE_DOLBY_VISION);
       if (!HasProvenBaseLayer(source))
-        return Result(source, renderer, display, settings, PolicyDisposition::UNSUPPORTED,
-                      PolicyReason::DV_BASE_LAYER_NOT_PROVEN);
+        return RejectResult(source, renderer, display, settings, PolicyDisposition::UNSUPPORTED,
+                            PolicyReason::DV_BASE_LAYER_NOT_PROVEN);
 
       const bool apply =
           settings.p81ReshapePreference != DolbyVisionReshapePreference::SKIP &&
@@ -456,7 +693,8 @@ VideoColorPolicyResult ResolveVideoColorPolicy(const VideoColorPolicyInput& inpu
       if (!HasUsableRpu(source))
         reason = RpuFailureReason(source.dynamicMetadata.dolbyVisionRpu.status);
       if (settings.p81ReshapePreference == DolbyVisionReshapePreference::APPLY)
-        return Result(source, renderer, display, settings, PolicyDisposition::UNSUPPORTED, reason);
+        return RejectResult(source, renderer, display, settings, PolicyDisposition::UNSUPPORTED,
+                            reason);
 
       return ResolveBaseLayer(source, renderer, display, settings, scanMode,
                               DolbyVisionReshapeMode::OPTIONAL_SKIP, reason);
@@ -466,19 +704,20 @@ VideoColorPolicyResult ResolveVideoColorPolicy(const VideoColorPolicyInput& inpu
       if (NativePresentationAvailable(renderer) && display.hdrEnabled &&
           display.nativeDolbyVision && opaque)
         return Result(source, renderer, display, settings, PolicyDisposition::SUPPORTED,
+                      ColorExecutionDisposition::DIRECT, SafeFallbackExecution::NONE,
                       PolicyReason::NONE,
                       {ProcessingPath::NATIVE_PLATFORM, DolbyVisionReshapeMode::NONE,
                        ToneMapMode::NONE, DynamicMetadataMode::NATIVE_OUTPUT},
                       OutputEncoding::NATIVE_DOLBY_VISION);
       if (!HasProvenBaseLayer(source))
-        return Result(source, renderer, display, settings, PolicyDisposition::UNSUPPORTED,
-                      PolicyReason::DV_BASE_LAYER_NOT_PROVEN);
+        return RejectResult(source, renderer, display, settings, PolicyDisposition::UNSUPPORTED,
+                            PolicyReason::DV_BASE_LAYER_NOT_PROVEN);
       return ResolveBaseLayer(source, renderer, display, settings, scanMode,
                               DolbyVisionReshapeMode::NONE, PolicyReason::DV_BASE_LAYER_FALLBACK);
   }
 
-  return Result(source, renderer, display, settings, PolicyDisposition::UNSUPPORTED,
-                PolicyReason::INVALID_SOURCE);
+  return RejectResult(source, renderer, display, settings, PolicyDisposition::UNSUPPORTED,
+                      PolicyReason::INVALID_SOURCE);
 }
 
 DisplayColorCapabilities MakeDisplayColorCapabilities(const CHDRCapabilities& capabilities,

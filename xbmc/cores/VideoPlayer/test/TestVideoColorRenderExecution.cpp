@@ -21,6 +21,7 @@ VideoColorRenderRequest MakeRequest()
   request.displayGeneration = 7;
   request.settingsGeneration = 8;
   request.disposition = PolicyDisposition::SUPPORTED;
+  request.execution = ColorExecutionDisposition::QUALIFIED;
   request.reason = PolicyReason::NONE;
   request.scanMode = SourceScanMode::PROGRESSIVE;
   request.source.classification = VideoSourceClassification::HDR10;
@@ -98,6 +99,42 @@ TEST(TestVideoColorRenderExecution, ValidatesExactQualifiedProgressiveRequest)
   EXPECT_FALSE(ValidateVideoColorRenderRequest(request, request.handle, request.identity));
 }
 
+TEST(TestVideoColorRenderExecution, RejectsNonExecutableDispositionsAndDirectProcessing)
+{
+  auto request = MakeRequest();
+  EXPECT_TRUE(ValidateVideoColorRenderRequestTransport(
+      request, request.handle, request.identity));
+
+  request.execution = ColorExecutionDisposition::DIRECT;
+  EXPECT_FALSE(ValidateVideoColorRenderRequestTransport(
+      request, request.handle, request.identity));
+
+  request.execution = ColorExecutionDisposition::REJECT;
+  request.disposition = PolicyDisposition::UNSUPPORTED;
+  EXPECT_FALSE(ValidateVideoColorRenderRequestTransport(
+      request, request.handle, request.identity));
+
+  request.execution = ColorExecutionDisposition::QUALIFIED;
+  request.disposition = PolicyDisposition::SUPPORTED;
+  request.processing.path = ProcessingPath::DIRECT;
+  EXPECT_FALSE(ValidateVideoColorRenderRequestTransport(
+      request, request.handle, request.identity));
+}
+
+TEST(TestVideoColorRenderExecution, AcceptsOnlyDefinedQualifiedSafeFallback)
+{
+  auto request = MakeRequest();
+  request.execution = ColorExecutionDisposition::SAFE_FALLBACK;
+  request.disposition = PolicyDisposition::SAFE_FALLBACK;
+  request.safeFallbackExecution = SafeFallbackExecution::QUALIFIED_PROCESSING;
+  EXPECT_TRUE(ValidateVideoColorRenderRequestTransport(
+      request, request.handle, request.identity));
+
+  request.safeFallbackExecution = SafeFallbackExecution::DIRECT_PRESENTATION;
+  EXPECT_FALSE(ValidateVideoColorRenderRequestTransport(
+      request, request.handle, request.identity));
+}
+
 TEST(TestVideoColorRenderExecution, QualifiedPqOutputRequiresOwnedTargetLuminance)
 {
   auto request = MakeRequest();
@@ -145,7 +182,7 @@ TEST(TestVideoColorRenderExecution, StableOutputLuminanceDoesNotChangeTargetCach
             VideoColorTargetCacheMismatch::DISPLAY_GENERATION);
 }
 
-TEST(TestVideoColorRenderExecution, ValidHdr10PassthroughProcessingValidates)
+TEST(TestVideoColorRenderExecution, DirectHdr10ProcessingCannotFormExecutableRequest)
 {
   auto request = MakeRequest();
   request.processing = {ProcessingPath::DIRECT};
@@ -158,7 +195,7 @@ TEST(TestVideoColorRenderExecution, ValidHdr10PassthroughProcessingValidates)
   request.desiredOutput.luminanceSource = HdrOutputLuminanceSource::PLATFORM_FALLBACK;
   EXPECT_EQ(GetVideoColorProcessingInvalidReason(request.processing),
             VideoColorProcessingInvalidReason::NONE);
-  EXPECT_TRUE(ValidateVideoColorRenderRequest(request, request.handle, request.identity));
+  EXPECT_FALSE(ValidateVideoColorRenderRequest(request, request.handle, request.identity));
 }
 
 TEST(TestVideoColorRenderExecution, RejectsContradictoryColorMapStates)

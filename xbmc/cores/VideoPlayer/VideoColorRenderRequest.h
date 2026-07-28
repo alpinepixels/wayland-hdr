@@ -60,6 +60,8 @@ struct VideoColorRenderRequest
   VideoProcessingColorState processing;
   VideoOutputColorState desiredOutput;
   PolicyDisposition disposition{PolicyDisposition::INVALID_INPUT};
+  ColorExecutionDisposition execution{ColorExecutionDisposition::REJECT};
+  SafeFallbackExecution safeFallbackExecution{SafeFallbackExecution::NONE};
   PolicyReason reason{PolicyReason::INVALID_SOURCE};
   uint64_t rendererGeneration{0};
   uint64_t displayGeneration{0};
