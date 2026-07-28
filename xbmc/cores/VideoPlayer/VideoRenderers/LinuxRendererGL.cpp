@@ -446,7 +446,8 @@ RendererSubmissionResult CLinuxRendererGL::SubmitVideoPicture(
 
   KODI::VIDEO::VideoColorRenderRequest qualifiedRequest = colorRequest;
   qualifiedRequest.importedLayout = GetColorImportedLayout(picture);
-  if (!qualifiedRequest.importedLayout.IsStructurallyValid())
+  if (!KODI::VIDEO::ValidateVideoColorRenderRequest(
+          qualifiedRequest, handle, picture.identity))
     return {RendererSubmissionStatus::UNSUPPORTED_RESOURCE, RendererSubmissionDisposition::CALLER_RETAINED};
 
   const RendererSubmissionResult result = SubmitVideoPicture(picture, handle);
@@ -1768,7 +1769,16 @@ void CLinuxRendererGL::RenderSinglePass(int index, int field)
 #ifdef HAVE_LIBPLACEBO
 bool CLinuxRendererGL::ShouldExecuteQualifiedColorRequest(const CPictureBuffer& buf) const
 {
-  return buf.colorRequest &&
+  const bool executionAuthorized =
+      buf.colorRequest &&
+      ((buf.colorRequest->execution == KODI::VIDEO::ColorExecutionDisposition::QUALIFIED &&
+        buf.colorRequest->disposition == KODI::VIDEO::PolicyDisposition::SUPPORTED &&
+        buf.colorRequest->safeFallbackExecution == KODI::VIDEO::SafeFallbackExecution::NONE) ||
+       (buf.colorRequest->execution == KODI::VIDEO::ColorExecutionDisposition::SAFE_FALLBACK &&
+        buf.colorRequest->disposition == KODI::VIDEO::PolicyDisposition::SAFE_FALLBACK &&
+        buf.colorRequest->safeFallbackExecution ==
+            KODI::VIDEO::SafeFallbackExecution::QUALIFIED_PROCESSING));
+  return executionAuthorized &&
          buf.colorRequest->scanMode == KODI::VIDEO::SourceScanMode::PROGRESSIVE &&
          m_currentField == FIELD_FULL;
 }
@@ -3707,7 +3717,8 @@ void CLinuxRendererGL::LogColorRequest(CPictureBuffer& buf)
             "COLOR-REQUEST identity={}:{}:{} handle={} source={} dvProfile={} processing={} "
             "reshape={} dynamic={} toneMap={} colorMap={}/{}/{} peakDetect={} fallback={}/{} "
             "layout={}:{}x{} "
-            "semanticPlanes={} importedTextures={} libplaceboPlanes={} disposition={} reason={} "
+            "semanticPlanes={} importedTextures={} libplaceboPlanes={} "
+            "disposition={}/{}/{} reason={} "
             "packing={}/{}/{} alignment={} crop={},{},{},{} output={} generations={}/{}/{}",
             request.identity.epoch, request.identity.sequence, request.identity.timelineGeneration,
             request.handle.ToString(), KODI::VIDEO::ToString(request.source.classification),
@@ -3725,9 +3736,11 @@ void CLinuxRendererGL::LogColorRequest(CPictureBuffer& buf)
             KODI::VIDEO::ToString(layout.kind), layout.decodedWidth, layout.decodedHeight,
             layout.planeCount, request.importedLayout.importedTextureCount,
             request.importedLayout.libplaceboPlaneCount, static_cast<int>(request.disposition),
-            static_cast<int>(request.reason), packing.sampleDepth, packing.storageDepth,
-            packing.bitShift, static_cast<int>(packing.alignment), request.visibleCrop.left,
-            request.visibleCrop.top, request.visibleCrop.right, request.visibleCrop.bottom,
+            static_cast<int>(request.execution),
+            static_cast<int>(request.safeFallbackExecution), static_cast<int>(request.reason),
+            packing.sampleDepth, packing.storageDepth, packing.bitShift,
+            static_cast<int>(packing.alignment), request.visibleCrop.left, request.visibleCrop.top,
+            request.visibleCrop.right, request.visibleCrop.bottom,
             static_cast<int>(request.desiredOutput.encoding), request.rendererGeneration,
             request.displayGeneration, request.settingsGeneration);
 }

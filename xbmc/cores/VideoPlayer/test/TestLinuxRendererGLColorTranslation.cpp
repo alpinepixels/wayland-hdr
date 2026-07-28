@@ -22,6 +22,7 @@ VideoColorRenderRequest Request(VideoSourceColorState classification,
   request.displayGeneration = 6;
   request.settingsGeneration = 7;
   request.disposition = PolicyDisposition::SUPPORTED;
+  request.execution = ColorExecutionDisposition::QUALIFIED;
   request.reason = PolicyReason::NONE;
   request.scanMode = SourceScanMode::PROGRESSIVE;
   request.source = std::move(classification);
