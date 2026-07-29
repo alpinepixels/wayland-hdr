@@ -5,6 +5,7 @@
 
 #include "windowing/wayland/ColorManagementCapabilities.h"
 #include "windowing/wayland/ColorManager.h"
+#include "windowing/wayland/Signals.h"
 
 #include <limits>
 #include <memory>
@@ -23,6 +24,61 @@ uint64_t Begin(CWaylandColorCapabilityState& state, uint32_t globalName = 1)
   return result.bindingGeneration;
 }
 } // namespace
+
+TEST(TestWaylandColorManagementCapabilities, CapabilityLossRequiresAvailableRemovalEdge)
+{
+  CWaylandColorCapabilityState state;
+  EXPECT_FALSE(IsWaylandColorCapabilityLoss(
+      state.GetPublication(), WaylandColorCapabilityUpdateStatus::UPDATED));
+
+  const auto binding = state.BeginDiscovery(91);
+  ASSERT_NE(binding.bindingGeneration, 0U);
+  ASSERT_EQ(state.AdvertiseFeature(
+                binding.bindingGeneration,
+                WaylandColorCapabilityFeature::PARAMETRIC_IMAGE_DESCRIPTION),
+            WaylandColorCapabilityUpdateStatus::UPDATED);
+  ASSERT_EQ(state.AdvertiseTransfer(binding.bindingGeneration,
+                                    WaylandColorCapabilityTransfer::PQ),
+            WaylandColorCapabilityUpdateStatus::UPDATED);
+  ASSERT_EQ(state.AdvertisePrimaries(binding.bindingGeneration,
+                                     WaylandColorCapabilityPrimaries::BT2020),
+            WaylandColorCapabilityUpdateStatus::UPDATED);
+  ASSERT_EQ(state.CompleteDiscovery(binding.bindingGeneration),
+            WaylandColorCapabilityUpdateStatus::UPDATED);
+  const auto available = state.GetPublication();
+
+  EXPECT_TRUE(IsWaylandColorCapabilityLoss(
+      available, WaylandColorCapabilityUpdateStatus::UPDATED));
+  EXPECT_FALSE(IsWaylandColorCapabilityLoss(
+      available, WaylandColorCapabilityUpdateStatus::UNCHANGED));
+  EXPECT_FALSE(IsWaylandColorCapabilityLoss(
+      available, WaylandColorCapabilityUpdateStatus::STALE_BINDING));
+}
+
+TEST(TestWaylandOutputAuthorityInvalidationSignal, RegistrationDestructionPreventsDelivery)
+{
+  using Handler = std::function<void(int)>;
+  CSignalHandlerList<Handler> handlers;
+  int deliveries{0};
+  {
+    auto registration = handlers.Register([&](int) { ++deliveries; });
+    handlers.Invoke(1);
+  }
+  handlers.Invoke(2);
+
+  EXPECT_EQ(deliveries, 1);
+}
+
+TEST(TestWaylandOutputAuthorityInvalidationSignal, ListDestructionMakesRegistrationHarmless)
+{
+  CSignalRegistration registration;
+  {
+    CSignalHandlerList<std::function<void()>> handlers;
+    registration = handlers.Register([] {});
+  }
+
+  registration.Unregister();
+}
 
 TEST(TestWaylandColorManagementCapabilities, InitialUnavailableAndDiscoveryIncompleteAreExplicit)
 {

@@ -397,6 +397,7 @@ public:
 
 protected:
   friend class CSelectionStreams;
+  struct PlatformAuthorityInvalidationRegistration;
 
   void OnStartup() override;
   void OnExit() override;
@@ -619,6 +620,8 @@ protected:
   std::unique_ptr<CDVDDemuxCC> m_pCCDemuxer;
 
   CRenderManager m_renderManager;
+  std::unique_ptr<PlatformAuthorityInvalidationRegistration>
+      m_platformAuthorityInvalidationRegistration;
 
   struct SDVDInfo
   {

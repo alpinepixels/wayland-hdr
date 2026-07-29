@@ -51,6 +51,15 @@ class CWinSystemWayland : public CWinSystemBase,
                           public IShellSurfaceHandler
 {
 public:
+  enum class OutputAuthorityInvalidation
+  {
+    PLATFORM_CAPABILITY_LOSS,
+    SURFACE_REPLACEMENT,
+  };
+
+  using OutputAuthorityInvalidationHandler =
+      std::function<void(OutputAuthorityInvalidation)>;
+
   CWinSystemWayland();
   ~CWinSystemWayland() noexcept override;
 
@@ -99,6 +108,8 @@ public:
 
   using PresentationFeedbackHandler = std::function<void(timespec /* tv */, std::uint32_t /* refresh */, std::uint32_t /* sync output id */, float /* sync output fps */, std::uint64_t /* msc */)>;
   CSignalRegistration RegisterOnPresentationFeedback(const PresentationFeedbackHandler& handler);
+  CSignalRegistration RegisterOnOutputAuthorityInvalidation(
+      const OutputAuthorityInvalidationHandler& handler);
 
   std::vector<std::string> GetConnectedOutputs() override;
 
@@ -106,6 +117,7 @@ public:
   bool MessagePump() override;
 
 protected:
+  void QueueOutputAuthorityInvalidation(OutputAuthorityInvalidation event);
   std::unique_ptr<KODI::WINDOWING::IOSScreenSaver> GetOSScreenSaverImpl() override;
   CSizeInt GetBufferSize() const
   {
@@ -272,6 +284,7 @@ private:
   static constexpr int LATENCY_MOVING_AVERAGE_SIZE{30};
   std::atomic<float> m_latencyMovingAverage;
   CSignalHandlerList<PresentationFeedbackHandler> m_presentationFeedbackHandlers;
+  CSignalHandlerList<OutputAuthorityInvalidationHandler> m_outputAuthorityInvalidationHandlers;
 
   std::chrono::steady_clock::time_point m_frameStartTime{};
 

@@ -63,6 +63,13 @@
 #include "video/VideoInfoTag.h"
 #include "windowing/GraphicContext.h"
 #include "windowing/WinSystem.h"
+#include "windowing/wayland/Signals.h"
+#include "windowing/wayland/WinSystemWayland.h"
+
+struct CVideoPlayer::PlatformAuthorityInvalidationRegistration
+{
+  KODI::CSignalRegistration registration;
+};
 
 #include <algorithm>
 #include <cassert>
@@ -780,11 +787,33 @@ CVideoPlayer::CVideoPlayer(IPlayerCallback& callback)
   m_error = false;
   m_bCloseRequest = false;
   if (auto system = CServiceBroker::GetWinSystem(); system != nullptr)
+  {
     system->Register(this);
+    if (auto* waylandSystem =
+            dynamic_cast<KODI::WINDOWING::WAYLAND::CWinSystemWayland*>(system))
+    {
+      m_platformAuthorityInvalidationRegistration =
+          std::make_unique<PlatformAuthorityInvalidationRegistration>();
+      m_platformAuthorityInvalidationRegistration->registration =
+          waylandSystem->RegisterOnOutputAuthorityInvalidation(
+              [this](KODI::WINDOWING::WAYLAND::CWinSystemWayland::
+                         OutputAuthorityInvalidation event)
+              {
+                using Event = KODI::WINDOWING::WAYLAND::CWinSystemWayland::
+                    OutputAuthorityInvalidation;
+                if (event == Event::PLATFORM_CAPABILITY_LOSS)
+                  m_renderManager.NotifyPlatformCapabilityLoss();
+                else if (event == Event::SURFACE_REPLACEMENT)
+                  m_renderManager.NotifySurfaceReplacement();
+              });
+    }
+  }
 }
 
 CVideoPlayer::~CVideoPlayer()
 {
+  m_platformAuthorityInvalidationRegistration.reset();
+
   if (auto system = CServiceBroker::GetWinSystem(); system != nullptr)
     system->Unregister(this);
 

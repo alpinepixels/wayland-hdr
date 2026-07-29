@@ -199,6 +199,36 @@ void CRenderManager::PublishOutputAdapterPreparation(
     ExecuteAuthorityRevocationFanoutUnlocked(*revocation);
 }
 
+void CRenderManager::NotifyPlatformCapabilityLoss()
+{
+  std::optional<AuthorityRevocationSnapshot> revocation;
+  {
+    std::unique_lock lock(m_presentlock);
+    revocation = BeginAuthorityRevocationLocked(
+        {KODI::VIDEO::VideoAuthorityRevocationEvent::PLATFORM_CAPABILITY_LOSS,
+         KODI::VIDEO::VideoAuthorityRevocationScope::CURRENT_OUTPUT |
+             KODI::VIDEO::VideoAuthorityRevocationScope::OUTPUT_SHADOW |
+             KODI::VIDEO::VideoAuthorityRevocationScope::PLATFORM_PREPARATION});
+  }
+  if (revocation)
+    ExecuteAuthorityRevocationFanoutUnlocked(*revocation);
+}
+
+void CRenderManager::NotifySurfaceReplacement()
+{
+  std::optional<AuthorityRevocationSnapshot> revocation;
+  {
+    std::unique_lock lock(m_presentlock);
+    revocation = BeginAuthorityRevocationLocked(
+        {KODI::VIDEO::VideoAuthorityRevocationEvent::SURFACE_REPLACEMENT,
+         KODI::VIDEO::VideoAuthorityRevocationScope::CURRENT_OUTPUT |
+             KODI::VIDEO::VideoAuthorityRevocationScope::OUTPUT_SHADOW |
+             KODI::VIDEO::VideoAuthorityRevocationScope::PLATFORM_PREPARATION});
+  }
+  if (revocation)
+    ExecuteAuthorityRevocationFanoutUnlocked(*revocation);
+}
+
 bool CRenderManager::Configure(const VideoPicture& picture,
                                float fps,
                                unsigned int orientation,

@@ -116,7 +116,13 @@ enum OutMessage
 {
   CONFIGURE,
   OUTPUT_HOTPLUG,
-  BUFFER_SCALE
+  BUFFER_SCALE,
+  OUTPUT_AUTHORITY_INVALIDATION
+};
+
+struct MsgOutputAuthorityInvalidation
+{
+  CWinSystemWayland::OutputAuthorityInvalidation event;
 };
 
 struct MsgConfigure
@@ -210,7 +216,12 @@ bool CWinSystemWayland::InitWindowSystem()
       ->GetSetting(CSettings::SETTING_VIDEOSCREEN_LIMITEDRANGE)
       ->SetVisible(true);
 
-  m_colorManager = std::make_unique<CColorManager>(*m_connection);
+  m_colorManager = std::make_unique<CColorManager>(
+      *m_connection, [this]
+      {
+        QueueOutputAuthorityInvalidation(
+            OutputAuthorityInvalidation::PLATFORM_CAPABILITY_LOSS);
+      });
   return CWinSystemBase::InitWindowSystem();
 }
 
@@ -418,6 +429,8 @@ IShellSurface* CWinSystemWayland::CreateShellSurface(const std::string& name)
 
 bool CWinSystemWayland::DestroyWindow()
 {
+  const bool replacedSurface = static_cast<bool>(m_surface);
+
   // Make sure no more events get processed when we kill the instances
   CWinEventsWayland::SetDisplay(nullptr);
 
@@ -426,6 +439,8 @@ bool CWinSystemWayland::DestroyWindow()
   m_viewport = wayland::viewport_t();
   m_fractionalScale = wayland::fractional_scale_v1_t();
   m_surface = wayland::surface_t();
+  if (replacedSurface)
+    QueueOutputAuthorityInvalidation(OutputAuthorityInvalidation::SURFACE_REPLACEMENT);
   m_windowDecorator.reset();
   m_seats.clear();
   m_lastSetOutput.proxy_release();
@@ -765,6 +780,15 @@ void CWinSystemWayland::ProcessMessages()
           newScale = (reinterpret_cast<WinSystemWaylandProtocol::MsgBufferScale*> (message->data))->scale;
         }
         break;
+      case WinSystemWaylandProtocol::OUTPUT_AUTHORITY_INVALIDATION:
+      {
+        const auto event =
+            reinterpret_cast<WinSystemWaylandProtocol::MsgOutputAuthorityInvalidation*>(
+                message->data)
+                ->event;
+        m_outputAuthorityInvalidationHandlers.Invoke(event);
+        break;
+      }
     }
   }
 
@@ -1536,6 +1560,19 @@ KODI::CSignalRegistration CWinSystemWayland::RegisterOnPresentationFeedback(
     const PresentationFeedbackHandler& handler)
 {
   return m_presentationFeedbackHandlers.Register(handler);
+}
+
+KODI::CSignalRegistration CWinSystemWayland::RegisterOnOutputAuthorityInvalidation(
+    const OutputAuthorityInvalidationHandler& handler)
+{
+  return m_outputAuthorityInvalidationHandlers.Register(handler);
+}
+
+void CWinSystemWayland::QueueOutputAuthorityInvalidation(OutputAuthorityInvalidation event)
+{
+  const WinSystemWaylandProtocol::MsgOutputAuthorityInvalidation message{event};
+  m_protocol.SendOutMessage(WinSystemWaylandProtocol::OUTPUT_AUTHORITY_INVALIDATION, &message,
+                            sizeof(message));
 }
 
 std::unique_ptr<CVideoSync> CWinSystemWayland::GetVideoSync(CVideoReferenceClock* clock)

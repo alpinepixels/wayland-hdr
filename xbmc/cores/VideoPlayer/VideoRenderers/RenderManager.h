@@ -232,6 +232,8 @@ public:
   KODI::VIDEO::VideoColorPolicyResult ResolveColorPolicy(const VideoPicture& picture);
   void PublishOutputAdapterPreparation(
       const KODI::VIDEO::VideoOutputAdapterPreparation& preparation);
+  void NotifyPlatformCapabilityLoss();
+  void NotifySurfaceReplacement();
   void AddOverlay(std::shared_ptr<CDVDOverlay> o,
                   double pts,
                   const PresentationReservation& reservation);

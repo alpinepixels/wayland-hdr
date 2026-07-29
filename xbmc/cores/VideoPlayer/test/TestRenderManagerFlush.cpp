@@ -5121,6 +5121,32 @@ TEST(TestRenderManagerOutputShadow, AdapterPublicationInvalidatesUndrainedAuthor
   EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowAuthorization(manager));
 }
 
+TEST(TestRenderManagerOutputShadow, PlatformCapabilityLossRevokesOutputWithoutRetiringFrame)
+{
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CRenderManager manager(clock, nullptr);
+  const auto frame = AuthorizeCurrentOutputForRevocationTest(manager, 709);
+
+  manager.NotifyPlatformCapabilityLoss();
+
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowAuthorization(manager));
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsCurrent(manager, frame.handle));
+}
+
+TEST(TestRenderManagerOutputShadow, SurfaceReplacementRevokesOutputWithoutRetiringFrame)
+{
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CRenderManager manager(clock, nullptr);
+  const auto frame = AuthorizeCurrentOutputForRevocationTest(manager, 710);
+
+  manager.NotifySurfaceReplacement();
+
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowAuthorization(manager));
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsCurrent(manager, frame.handle));
+}
+
 TEST(TestRenderManagerOutputShadow, AdapterPublicationUsesExactRevocationTransaction)
 {
   using Event = KODI::VIDEO::VideoAuthorityRevocationEvent;

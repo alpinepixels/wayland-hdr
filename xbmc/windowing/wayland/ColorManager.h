@@ -48,11 +48,17 @@ struct WaylandColorManagerCallbackBundle
 
 [[nodiscard]] WaylandColorManagerCallbackBundle CreateColorManagerCallbackBundle(
     std::weak_ptr<CWaylandColorCapabilityCallbackState> callbackState, uint64_t bindingGeneration);
+[[nodiscard]] bool IsWaylandColorCapabilityLoss(
+    const WaylandColorCapabilityPublication& previous,
+    WaylandColorCapabilityUpdateStatus removalStatus);
 
 class CColorManager
 {
 public:
-  explicit CColorManager(CConnection& connection);
+  using CapabilityLossHandler = std::function<void()>;
+
+  explicit CColorManager(CConnection& connection,
+                         CapabilityLossHandler capabilityLossHandler = {});
   ~CColorManager();
 
   void SetSurface(const wayland::surface_t& surface);
@@ -67,6 +73,7 @@ public:
 private:
   std::shared_ptr<CWaylandColorCapabilityCallbackState> m_callbackState{
       std::make_shared<CWaylandColorCapabilityCallbackState>()};
+  CapabilityLossHandler m_capabilityLossHandler;
 
 #ifdef HAS_WAYLAND_COLOR_MANAGEMENT
   void OnColorManagerAdded(uint32_t name, wayland::proxy_t&& proxy);

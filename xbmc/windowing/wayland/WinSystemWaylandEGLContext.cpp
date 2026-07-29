@@ -279,6 +279,8 @@ bool CWinSystemWaylandEGLContext::SetVideoOutput(const VideoPicture* videoPictur
   if (!m_eglContext.DestroySurface())
     return false;
 
+  QueueOutputAuthorityInvalidation(OutputAuthorityInvalidation::SURFACE_REPLACEMENT);
+
   if (!m_eglContext.CreatePlatformSurface(
           m_nativeWindow.c_ptr(),
           reinterpret_cast<khronos_uintptr_t>(m_nativeWindow.c_ptr()),

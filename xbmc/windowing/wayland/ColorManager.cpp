@@ -327,7 +327,21 @@ public:
 
 using namespace KODI::WINDOWING::WAYLAND;
 
-CColorManager::CColorManager(CConnection& connection) : m_connection(connection)
+bool KODI::WINDOWING::WAYLAND::IsWaylandColorCapabilityLoss(
+    const WaylandColorCapabilityPublication& previous,
+    WaylandColorCapabilityUpdateStatus removalStatus)
+{
+  return removalStatus == WaylandColorCapabilityUpdateStatus::UPDATED &&
+         previous.IsTrustworthy() &&
+         previous.snapshot.status == WaylandColorCapabilityStatus::AVAILABLE &&
+         previous.snapshot.supportsParametricImageDescription &&
+         previous.snapshot.supportsPqTransfer &&
+         previous.snapshot.supportsBt2020Primaries;
+}
+
+CColorManager::CColorManager(CConnection& connection,
+                             CapabilityLossHandler capabilityLossHandler)
+  : m_capabilityLossHandler(std::move(capabilityLossHandler)), m_connection(connection)
 {
   m_registry = std::make_unique<CRegistry>(connection);
   m_registry->Request<wayland::color_manager_v1_t>(
@@ -365,6 +379,7 @@ void CColorManager::OnColorManagerAdded(uint32_t name, wayland::proxy_t&& proxy)
 
 void CColorManager::OnColorManagerRemoved(uint32_t name)
 {
+  const auto previous = m_callbackState->GetPublication();
   const auto status = m_callbackState->RemoveBinding(name, m_colorManagerBindingGeneration);
   if (status == WaylandColorCapabilityUpdateStatus::UPDATED ||
       status == WaylandColorCapabilityUpdateStatus::UNCHANGED)
@@ -372,6 +387,9 @@ void CColorManager::OnColorManagerRemoved(uint32_t name)
     m_colorManagerGlobalName = 0;
     m_colorManagerBindingGeneration = 0;
   }
+
+  if (IsWaylandColorCapabilityLoss(previous, status) && m_capabilityLossHandler)
+    m_capabilityLossHandler();
 }
 
 CColorManager::~CColorManager()
