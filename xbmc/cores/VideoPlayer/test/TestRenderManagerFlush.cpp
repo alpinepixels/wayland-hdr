@@ -221,11 +221,20 @@ public:
     KODI::VIDEO::VideoAuthorityRevocationEvent event;
     KODI::VIDEO::VideoAuthorityRevocationScope scopes;
     bool drainOutputShadowMailbox{false};
+    bool drainRendererRetirementNotifications{false};
+    RendererRetirementReason retirementReason{RendererRetirementReason::NONE};
+    size_t retirementCount{0};
   };
 
   struct PolicyPublication
   {
     KODI::VIDEO::VideoColorPolicySnapshots snapshots;
+    std::optional<RevocationFacts> revocation;
+  };
+
+  struct SchedulerApplication
+  {
+    int result;
     std::optional<RevocationFacts> revocation;
   };
 
@@ -240,7 +249,7 @@ public:
   {
   };
 
-  static_assert(std::is_trivially_copyable_v<CRenderManager::AuthorityRevocationSnapshot>);
+  static_assert(std::is_copy_constructible_v<CRenderManager::AuthorityRevocationSnapshot>);
   static_assert(!HasGenerationMember<CRenderManager::AuthorityRevocationSnapshot>::value);
 
   static KODI::VIDEO::VideoSourceColorState SourceState(
@@ -420,6 +429,14 @@ public:
     manager.DrainOutputShadowMailbox(afterPreparation, beforeDiagnostic);
   }
 
+  static RevocationFacts Facts(
+      const CRenderManager::AuthorityRevocationSnapshot& snapshot)
+  {
+    return {snapshot.event, snapshot.scopes, snapshot.drainOutputShadowMailbox,
+            !snapshot.rendererRetirementNotifications.empty(), snapshot.retirementReason,
+            snapshot.rendererRetirementNotifications.size()};
+  }
+
   static std::optional<RevocationFacts> RevokeAuthority(
       CRenderManager& manager,
       const KODI::VIDEO::VideoAuthorityRevocationRequest& request)
@@ -432,8 +449,7 @@ public:
     if (!snapshot)
       return std::nullopt;
 
-    const RevocationFacts facts{snapshot->event, snapshot->scopes,
-                                snapshot->drainOutputShadowMailbox};
+    const RevocationFacts facts = Facts(*snapshot);
     manager.ExecuteAuthorityRevocationFanoutUnlocked(*snapshot);
     return facts;
   }
@@ -451,8 +467,7 @@ public:
     }
     if (snapshot)
     {
-      result.revocation = RevocationFacts{snapshot->event, snapshot->scopes,
-                                          snapshot->drainOutputShadowMailbox};
+      result.revocation = Facts(*snapshot);
       manager.ExecuteAuthorityRevocationFanoutUnlocked(*snapshot);
     }
     return result;
@@ -470,8 +485,7 @@ public:
     if (!snapshot)
       return std::nullopt;
 
-    const RevocationFacts facts{snapshot->event, snapshot->scopes,
-                                snapshot->drainOutputShadowMailbox};
+    const RevocationFacts facts = Facts(*snapshot);
     manager.ExecuteAuthorityRevocationFanoutUnlocked(*snapshot);
     return facts;
   }
@@ -488,6 +502,52 @@ public:
       CRenderManager& manager, const CRenderManager::AuthorityRevocationSnapshot& snapshot)
   {
     manager.ExecuteAuthorityRevocationFanoutUnlocked(snapshot);
+  }
+
+  static std::optional<RevocationFacts> PreparePresentationReset(CRenderManager& manager)
+  {
+    std::optional<CRenderManager::AuthorityRevocationSnapshot> snapshot;
+    {
+      std::unique_lock lock(manager.m_presentlock);
+      snapshot = manager.PreparePresentationResetLocked();
+    }
+    if (!snapshot)
+      return std::nullopt;
+    const RevocationFacts facts = Facts(*snapshot);
+    manager.ExecuteAuthorityRevocationFanoutUnlocked(*snapshot);
+    return facts;
+  }
+
+  static std::optional<RevocationFacts> PrepareRendererFlush(
+      CRenderManager& manager, RenderFlushReason reason)
+  {
+    std::optional<CRenderManager::AuthorityRevocationSnapshot> snapshot;
+    {
+      std::unique_lock lock(manager.m_presentlock);
+      snapshot = manager.PrepareRendererFlushLocked({reason});
+    }
+    if (!snapshot)
+      return std::nullopt;
+    const RevocationFacts facts = Facts(*snapshot);
+    manager.ExecuteAuthorityRevocationFanoutUnlocked(*snapshot);
+    return facts;
+  }
+
+  static std::optional<RevocationFacts> ContainOwnership(CRenderManager& manager)
+  {
+    std::optional<CRenderManager::AuthorityRevocationSnapshot> snapshot;
+    {
+      std::unique_lock lock(manager.m_presentlock);
+      CRenderManager::OwnershipValidationResult registry;
+      registry.Record(CRenderManager::OwnershipValidationFailure::REGISTRY);
+      snapshot =
+          manager.ContainOwnershipCorruption("revocation transaction test", registry, {});
+    }
+    if (!snapshot)
+      return std::nullopt;
+    const RevocationFacts facts = Facts(*snapshot);
+    manager.ExecuteAuthorityRevocationFanoutUnlocked(*snapshot);
+    return facts;
   }
 
   static void InvalidateOutputShadow(CRenderManager& manager)
@@ -539,6 +599,12 @@ public:
   {
     std::unique_lock lock(manager.m_outputShadowMutex);
     return manager.m_outputShadowObserver.m_observationGeneration;
+  }
+
+  static uint64_t OutputShadowQualificationGeneration(CRenderManager& manager)
+  {
+    std::unique_lock lock(manager.m_outputShadowMutex);
+    return manager.m_outputAuthorizationMailbox.QualificationGeneration();
   }
 
   static void ConfigurePool(CRenderManager& manager, int size)
@@ -682,7 +748,21 @@ public:
                     const RenderFlushRequest& request,
                     const RendererFlushResult& result)
   {
-    manager.ApplyRendererFlushResult(request, result);
+    std::optional<CRenderManager::AuthorityRevocationSnapshot> revocation;
+    {
+      std::unique_lock stateLock(manager.m_statelock);
+      std::unique_lock presentationLock(manager.m_presentlock);
+      std::unique_lock dataLock(manager.m_datalock);
+      revocation = manager.PrepareRendererFlushLocked(request);
+    }
+    ASSERT_TRUE(revocation);
+    manager.ExecuteAuthorityRevocationFanoutUnlocked(*revocation);
+    {
+      std::unique_lock stateLock(manager.m_statelock);
+      std::unique_lock presentationLock(manager.m_presentlock);
+      std::unique_lock dataLock(manager.m_datalock);
+      manager.ApplyRendererFlushResult(result);
+    }
   }
 
   static void DrainRetirements(CRenderManager& manager, CBaseRenderer* renderer)
@@ -694,7 +774,10 @@ public:
   static void CompleteFlushRetirements(CRenderManager& manager,
                                        const RendererFlushResult& result)
   {
-    manager.CompleteRetiringFramesFromFlushResult(result);
+    std::unique_lock stateLock(manager.m_statelock);
+    std::unique_lock presentationLock(manager.m_presentlock);
+    std::unique_lock dataLock(manager.m_datalock);
+    manager.ApplyRendererFlushResult(result);
   }
 
   static bool RetirePresentation(
@@ -779,23 +862,22 @@ public:
                                       const RendererFlushResult& result)
   {
     std::unique_lock lifecycleLock(manager.m_rendererLifecycleMutex);
+    std::optional<CRenderManager::AuthorityRevocationSnapshot> revocation;
+    CBaseRenderer* renderer{nullptr};
 
     {
       std::unique_lock stateLock(manager.m_statelock);
       std::unique_lock presentationLock(manager.m_presentlock);
       std::unique_lock dataLock(manager.m_datalock);
 
-      manager.PrepareRendererFlushLocked(
-          {RenderFlushReason::RECONFIGURE});
-    }
-
-    CBaseRenderer* renderer{nullptr};
-    {
-      std::unique_lock stateLock(manager.m_statelock);
       renderer = manager.m_pRenderer;
+      revocation =
+          manager.PrepareRendererFlushLocked({RenderFlushReason::RECONFIGURE});
     }
 
-    manager.DrainRendererRetirementNotifications(renderer);
+    if (!revocation)
+      return false;
+    manager.ExecuteAuthorityRevocationFanoutUnlocked(*revocation, renderer);
 
     return manager.ReconcileRendererForReplacement(result);
   }
@@ -868,6 +950,27 @@ public:
     const int result = static_cast<int>(manager.ApplySchedulerDecision(snapshot, decision));
     manager.DrainOutputShadowMailbox();
     return result;
+  }
+
+  static SchedulerApplication ApplyValidatedSchedulerDecision(
+      CRenderManager& manager,
+      const KODI::VIDEO::PresentationSchedulerSnapshot& snapshot,
+      const KODI::VIDEO::PresentationDecision& decision)
+  {
+    std::optional<CRenderManager::AuthorityRevocationSnapshot> revocation;
+    int result;
+    {
+      std::unique_lock lock(manager.m_presentlock);
+      result =
+          static_cast<int>(manager.ApplyValidatedSchedulerDecision(snapshot, decision, revocation));
+    }
+    SchedulerApplication application{result, std::nullopt};
+    if (revocation)
+    {
+      application.revocation = Facts(*revocation);
+      manager.ExecuteAuthorityRevocationFanoutUnlocked(*revocation);
+    }
+    return application;
   }
 
   static int Applied()
@@ -3284,6 +3387,69 @@ TEST(TestRenderManagerColorState, StaleAccessorAndCompletionCannotAlterNewPayloa
   EXPECT_TRUE(KODI::VIDEO::HasSameSemanticSourceState(current->sourceColorState, newSource));
 }
 
+TEST(TestRenderManagerFlush, FrameRevocationTransactionsUseExactEventsAndScopes)
+{
+  using Event = KODI::VIDEO::VideoAuthorityRevocationEvent;
+  using Scope = KODI::VIDEO::VideoAuthorityRevocationScope;
+
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 3);
+
+  const auto reset = CTestRenderManagerFlushAccess::PreparePresentationReset(manager);
+  ASSERT_TRUE(reset);
+  EXPECT_EQ(reset->event, Event::PRESENTATION_RESET);
+  EXPECT_EQ(reset->scopes, Scope::PRESENTATION | Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW);
+  EXPECT_EQ(reset->retirementReason, RendererRetirementReason::PRESENTATION_RESET);
+
+  const auto timeline = CTestRenderManagerFlushAccess::PrepareRendererFlush(
+      manager, RenderFlushReason::TIMELINE_INVALIDATION);
+  ASSERT_TRUE(timeline);
+  EXPECT_EQ(timeline->event, Event::TIMELINE_INVALIDATION);
+  EXPECT_EQ(timeline->scopes,
+            Scope::PRESENTATION | Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW);
+  EXPECT_EQ(timeline->retirementReason, RendererRetirementReason::TIMELINE_INVALIDATION);
+
+  const auto reconfigure = CTestRenderManagerFlushAccess::PrepareRendererFlush(
+      manager, RenderFlushReason::RECONFIGURE);
+  ASSERT_TRUE(reconfigure);
+  EXPECT_EQ(reconfigure->event, Event::RENDERER_RECONFIGURE);
+  EXPECT_EQ(reconfigure->scopes,
+            Scope::PRESENTATION | Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW |
+                Scope::POLICY_QUALIFICATION);
+  EXPECT_EQ(reconfigure->retirementReason, RendererRetirementReason::RENDERER_RECONFIGURE);
+
+  const auto shutdown =
+      CTestRenderManagerFlushAccess::PrepareRendererFlush(manager, RenderFlushReason::SHUTDOWN);
+  ASSERT_TRUE(shutdown);
+  EXPECT_EQ(shutdown->event, Event::SHUTDOWN);
+  EXPECT_EQ(shutdown->scopes,
+            Scope::ADMISSION | Scope::PRESENTATION | Scope::CURRENT_OUTPUT |
+                Scope::OUTPUT_SHADOW);
+  EXPECT_EQ(shutdown->retirementReason, RendererRetirementReason::SHUTDOWN);
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::AdmissionOpen(manager));
+}
+
+TEST(TestRenderManagerOwnershipValidation, ContainmentUsesExactRevocationTransaction)
+{
+  using Event = KODI::VIDEO::VideoAuthorityRevocationEvent;
+  using Scope = KODI::VIDEO::VideoAuthorityRevocationScope;
+
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 3);
+
+  const auto containment = CTestRenderManagerFlushAccess::ContainOwnership(manager);
+
+  ASSERT_TRUE(containment);
+  EXPECT_EQ(containment->event, Event::OWNERSHIP_CONTAINMENT);
+  EXPECT_EQ(containment->scopes,
+            Scope::ADMISSION | Scope::PRESENTATION | Scope::CURRENT_OUTPUT |
+                Scope::OUTPUT_SHADOW);
+  EXPECT_EQ(containment->retirementReason, RendererRetirementReason::OWNERSHIP_CONTAINMENT);
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::AdmissionOpen(manager));
+}
+
 TEST(TestRenderManagerFlush, CallerRetainedRetirementBypassesBackendRelease)
 {
   CDVDClock clock;
@@ -3379,6 +3545,53 @@ TEST(TestRenderManagerFlush, CallerRetainedFlushDoesNotRequireGpuCompletion)
 
   EXPECT_TRUE(CTestRenderManagerFlushAccess::IsFree(manager, frame.handle.index));
   EXPECT_EQ(CTestRenderManagerFlushAccess::CountTransient(manager), 0);
+}
+
+TEST(TestRenderManagerFlush, PhysicalReconciliationDoesNotRepeatLogicalRevocation)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+  CTestSubmissionRenderer renderer(RendererSubmissionStatus::ACCEPTED,
+                                   RendererSubmissionCapacity::AVAILABLE,
+                                   RendererSubmissionDisposition::BACKEND_RETAINED);
+  CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer);
+  const auto frame = CTestRenderManagerFlushAccess::MakeFrame(
+      1, 14, 0.0, FS_NONE, CTestRenderManagerFlushAccess::SingleMethod(),
+      CRenderManager::PresentationRequestType::NORMAL,
+      CTestRenderManagerFlushAccess::SourceState(), {},
+      RendererSubmissionDisposition::BACKEND_RETAINED);
+  CTestRenderManagerFlushAccess::SetCurrent(manager, frame);
+
+  const uint64_t before =
+      CTestRenderManagerFlushAccess::OutputShadowQualificationGeneration(manager);
+  RendererFlushResult pending;
+  pending.slots.push_back(
+      MakeFlushSlot(1, 14, false, false, false, RendererReleaseStatus::PENDING));
+  CTestRenderManagerFlushAccess::Apply(
+      manager, {RenderFlushReason::TIMELINE_INVALIDATION}, pending);
+  CTestRenderManagerFlushAccess::DrainRetirements(manager, &renderer);
+  const uint64_t afterRevocation =
+      CTestRenderManagerFlushAccess::OutputShadowQualificationGeneration(manager);
+
+  EXPECT_EQ(afterRevocation, before + 1);
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsRetiring(manager, frame.handle));
+
+  CTestRenderManagerFlushAccess::CompleteFlushRetirements(manager, pending);
+  EXPECT_EQ(CTestRenderManagerFlushAccess::OutputShadowQualificationGeneration(manager),
+            afterRevocation);
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsRetiring(manager, frame.handle));
+  EXPECT_EQ(renderer.retirementNotifications.size(), 1U);
+
+  RendererFlushResult released;
+  released.slots.push_back(
+      MakeFlushSlot(1, 14, false, false, false, RendererReleaseStatus::RELEASED));
+  CTestRenderManagerFlushAccess::CompleteFlushRetirements(manager, released);
+  EXPECT_EQ(CTestRenderManagerFlushAccess::OutputShadowQualificationGeneration(manager),
+            afterRevocation);
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsFree(manager, frame.handle.index));
+  EXPECT_EQ(renderer.retirementNotifications.size(), 1U);
+  CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
 }
 
 TEST(TestRenderManagerFlush, IncompletePhysicalReleaseRemainsRetiring)
@@ -4519,8 +4732,18 @@ TEST(TestRenderManagerSchedulerBoundary,
   EXPECT_EQ(decision.stale->unit.handle, current.handle);
   EXPECT_EQ(decision.stale->unit.identity.sequence, current.identity.sequence);
 
-  EXPECT_EQ(CTestRenderManagerFlushAccess::ApplySchedulerDecision(manager, *snapshot, decision),
-            CTestRenderManagerFlushAccess::Applied());
+  const auto application = CTestRenderManagerFlushAccess::ApplyValidatedSchedulerDecision(
+      manager, *snapshot, decision);
+  EXPECT_EQ(application.result, CTestRenderManagerFlushAccess::Applied());
+  ASSERT_TRUE(application.revocation);
+  EXPECT_EQ(application.revocation->event,
+            KODI::VIDEO::VideoAuthorityRevocationEvent::CURRENT_PRESENTATION_LOST);
+  EXPECT_EQ(application.revocation->scopes,
+            KODI::VIDEO::VideoAuthorityRevocationScope::PRESENTATION |
+                KODI::VIDEO::VideoAuthorityRevocationScope::CURRENT_OUTPUT |
+                KODI::VIDEO::VideoAuthorityRevocationScope::OUTPUT_SHADOW);
+  EXPECT_EQ(application.revocation->retirementReason,
+            RendererRetirementReason::SCHEDULER_DROPPED);
 
   EXPECT_TRUE(CTestRenderManagerFlushAccess::IsRetiring(manager, current.handle));
   EXPECT_FALSE(CTestRenderManagerFlushAccess::IsCurrent(manager, current.handle));
@@ -5130,8 +5353,16 @@ TEST(TestRenderManagerOutputShadow, ReplacementObservesOnlyNewestCurrentAuthoriz
   snapshot = CTestRenderManagerFlushAccess::SchedulerSnapshot(manager);
   ASSERT_TRUE(snapshot);
   decision = KODI::VIDEO::EvaluatePresentation(*snapshot);
-  ASSERT_EQ(CTestRenderManagerFlushAccess::ApplySchedulerDecision(manager, *snapshot, decision),
-            CTestRenderManagerFlushAccess::Applied());
+  const auto replacement = CTestRenderManagerFlushAccess::ApplyValidatedSchedulerDecision(
+      manager, *snapshot, decision);
+  ASSERT_EQ(replacement.result, CTestRenderManagerFlushAccess::Applied());
+  ASSERT_TRUE(replacement.revocation);
+  EXPECT_EQ(replacement.revocation->event,
+            KODI::VIDEO::VideoAuthorityRevocationEvent::NEWER_OUTPUT_AUTHORIZATION);
+  EXPECT_EQ(replacement.revocation->scopes,
+            KODI::VIDEO::VideoAuthorityRevocationScope::CURRENT_OUTPUT |
+                KODI::VIDEO::VideoAuthorityRevocationScope::OUTPUT_SHADOW |
+                KODI::VIDEO::VideoAuthorityRevocationScope::OUTPUT_TRANSITION);
 
   ASSERT_TRUE(CTestRenderManagerFlushAccess::ShadowAuthorization(manager));
   EXPECT_EQ(CTestRenderManagerFlushAccess::ShadowAuthorization(manager)->handle, second.handle);

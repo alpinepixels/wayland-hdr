@@ -248,6 +248,8 @@ bool CRenderManager::Configure(const VideoPicture& picture,
             "{:4.2f}.",
             picture.iWidth, picture.iHeight, picture.iDisplayWidth, picture.iDisplayHeight, fps);
 
+  std::optional<AuthorityRevocationSnapshot> revocation;
+
   // make sure any queued frame was fully presented
   {
     std::unique_lock lock(m_presentlock);
@@ -286,13 +288,19 @@ bool CRenderManager::Configure(const VideoPicture& picture,
     m_pConfigPicture = std::make_unique<VideoPicture>();
     m_pConfigPicture->CopyRef(picture);
 
-    InvalidateOutputShadowLocked();
+    revocation = BeginAuthorityRevocationLocked(
+        {KODI::VIDEO::VideoAuthorityRevocationEvent::RENDERER_RECONFIGURE,
+         KODI::VIDEO::VideoAuthorityRevocationScope::PRESENTATION |
+             KODI::VIDEO::VideoAuthorityRevocationScope::CURRENT_OUTPUT |
+             KODI::VIDEO::VideoAuthorityRevocationScope::OUTPUT_SHADOW |
+             KODI::VIDEO::VideoAuthorityRevocationScope::POLICY_QUALIFICATION});
     SetSchedulerLifecycleLocked(KODI::VIDEO::PresentationLifecycleState::RECONFIGURING);
     m_presentstep = PRESENT_READY;
     m_presentevent.notifyAll();
   }
 
-  DrainOutputShadowMailbox();
+  if (revocation)
+    ExecuteAuthorityRevocationFanoutUnlocked(*revocation);
 
   if (!m_stateEvent.Wait(1000ms))
   {
@@ -342,7 +350,7 @@ bool CRenderManager::Configure()
     // Revoke presentation authority before crossing the renderer boundary.
     // This establishes the exact RETIRING set while m_presentlock is
     // authoritative.
-    PrepareRendererFlushLocked(request);
+    const auto revocation = PrepareRendererFlushLocked(request);
 
     lock3.unlock();
     lock2.unlock();
@@ -350,7 +358,8 @@ bool CRenderManager::Configure()
 
     // Renderer lifetime remains stable through lifecycleLock. No manager
     // state, presentation, or data lock is held across these backend calls.
-    DrainRendererRetirementNotifications(renderer);
+    if (revocation)
+      ExecuteAuthorityRevocationFanoutUnlocked(*revocation, renderer);
 
     const RendererFlushResult flushResult =
         renderer->FlushWithDisposition(request);
@@ -1065,6 +1074,7 @@ bool CRenderManager::ReconcileRendererShutdown(
   const RenderFlushRequest request{RenderFlushReason::SHUTDOWN};
 
   CBaseRenderer* renderer{nullptr};
+  std::optional<AuthorityRevocationSnapshot> revocation;
 
   {
     std::unique_lock stateLock(m_statelock);
@@ -1074,13 +1084,14 @@ bool CRenderManager::ReconcileRendererShutdown(
     // Logical shutdown happens once, before the first backend flush/poll.
     // Every affected exact lifetime is removed from presentation authority
     // and remains RETIRING until qualified physical completion arrives.
-    PrepareRendererFlushLocked(request);
+    revocation = PrepareRendererFlushLocked(request);
     renderer = m_pRenderer;
   }
 
   // Retirement notification is an external renderer operation and must not
   // run while any manager state/presentation/data lock is held.
-  DrainRendererRetirementNotifications(renderer);
+  if (revocation)
+    ExecuteAuthorityRevocationFanoutUnlocked(*revocation, renderer);
 
   for (size_t attempt = 0; attempt < maxAttempts; ++attempt)
   {
@@ -1140,11 +1151,13 @@ bool CRenderManager::Flush(bool wait, const RenderFlushRequest& request)
 
   if (!m_pRenderer)
   {
+    std::optional<AuthorityRevocationSnapshot> revocation;
     {
       std::unique_lock lock(m_presentlock);
-      InvalidateOutputShadowLocked();
+      revocation = PrepareRendererFlushLocked(request);
     }
-    DrainOutputShadowMailbox();
+    if (revocation)
+      ExecuteAuthorityRevocationFanoutUnlocked(*revocation);
     return true;
   }
 
@@ -1154,6 +1167,7 @@ bool CRenderManager::Flush(bool wait, const RenderFlushRequest& request)
 
     std::unique_lock lifecycleLock(m_rendererLifecycleMutex);
     CBaseRenderer* renderer{nullptr};
+    std::optional<AuthorityRevocationSnapshot> revocation;
 
     {
 #ifndef TARGET_WINDOWS
@@ -1171,7 +1185,7 @@ bool CRenderManager::Flush(bool wait, const RenderFlushRequest& request)
         // Revoke presentation authority before any external helper or
         // backend operation. Exact affected lifetimes remain RETIRING
         // until generation-qualified physical completion is observed.
-        PrepareRendererFlushLocked(request);
+        revocation = PrepareRendererFlushLocked(request);
       }
     }
 
@@ -1186,7 +1200,8 @@ bool CRenderManager::Flush(bool wait, const RenderFlushRequest& request)
 
       // Renderer lifetime remains stable through lifecycleLock, while
       // no RenderManager state, presentation, or data lock is held.
-      DrainRendererRetirementNotifications(renderer);
+      if (revocation)
+        ExecuteAuthorityRevocationFanoutUnlocked(*revocation, renderer);
 
       const RendererFlushResult flushResult =
           renderer->FlushWithDisposition(request);
@@ -1250,7 +1265,6 @@ bool CRenderManager::Flush(bool wait, const RenderFlushRequest& request)
     }
   }
 
-  DrainOutputShadowMailbox();
   return true;
 }
 
@@ -1570,20 +1584,57 @@ CRenderManager::BeginAuthorityRevocationLocked(
   snapshot.scopes = request.scopes;
   snapshot.drainOutputShadowMailbox = KODI::VIDEO::HasVideoAuthorityRevocationScopes(
       request.scopes, KODI::VIDEO::VideoAuthorityRevocationScope::OUTPUT_SHADOW);
+  if (KODI::VIDEO::HasVideoAuthorityRevocationScopes(
+          request.scopes, KODI::VIDEO::VideoAuthorityRevocationScope::PRESENTATION))
+  {
+    for (int index = 1; index < m_QueueSize; ++index)
+    {
+      const RenderSlotRecord& slot = m_slots[index];
+      if (slot.state == RenderSlotState::RETIRING && slot.retirementNotificationPending &&
+          slot.presentation)
+      {
+        snapshot.preexistingRetirementHandles.push_back(slot.presentation->handle);
+      }
+    }
+  }
   if (snapshot.drainOutputShadowMailbox)
     InvalidateOutputShadowLocked();
   return snapshot;
 }
 
 void CRenderManager::ExecuteAuthorityRevocationFanoutUnlocked(
-    const AuthorityRevocationSnapshot& snapshot)
+    const AuthorityRevocationSnapshot& snapshot, CBaseRenderer* renderer)
 {
   if (snapshot.drainOutputShadowMailbox)
     DrainOutputShadowMailbox();
+  DeliverRendererRetirementNotifications(renderer,
+                                          snapshot.rendererRetirementNotifications);
 
-  CLog::LogF(LOGDEBUG, "VIDEOAUTHORITY event={} scopes={} outputShadowDrain={}",
+  CLog::LogF(LOGDEBUG,
+             "VIDEOAUTHORITY event={} scopes={} outputShadowDrain={} retirementReason={} "
+             "retirements={}",
              KODI::VIDEO::ToString(snapshot.event), KODI::VIDEO::ToString(snapshot.scopes),
-             snapshot.drainOutputShadowMailbox);
+             snapshot.drainOutputShadowMailbox, RetirementReasonName(snapshot.retirementReason),
+             snapshot.rendererRetirementNotifications.size());
+}
+
+void CRenderManager::SnapshotRendererRetirementWorkLocked(
+    AuthorityRevocationSnapshot& snapshot, RendererRetirementReason reason)
+{
+  snapshot.retirementReason = reason;
+  for (int index = 1; index < m_QueueSize; ++index)
+  {
+    const RenderSlotRecord& slot = m_slots[index];
+    if (slot.state == RenderSlotState::RETIRING && slot.retirementNotificationPending &&
+        slot.retirementReason == reason && slot.presentation &&
+        std::find(snapshot.preexistingRetirementHandles.begin(),
+                  snapshot.preexistingRetirementHandles.end(),
+                  slot.presentation->handle) == snapshot.preexistingRetirementHandles.end())
+    {
+      snapshot.rendererRetirementNotifications.push_back(
+          {*slot.presentation, slot.retirementReason});
+    }
+  }
 }
 
 KODI::VIDEO::VideoColorPolicySnapshots CRenderManager::PublishColorPolicySnapshotsLocked(
@@ -3180,7 +3231,8 @@ std::optional<KODI::VIDEO::PresentationSchedulerSnapshot> CRenderManager::
 
 CRenderManager::SchedulerApplicationResult CRenderManager::ApplyValidatedSchedulerDecision(
     const KODI::VIDEO::PresentationSchedulerSnapshot& snapshot,
-    const KODI::VIDEO::PresentationDecision& decision)
+    const KODI::VIDEO::PresentationDecision& decision,
+    std::optional<AuthorityRevocationSnapshot>& revocation)
 {
   using namespace KODI::VIDEO;
 
@@ -3526,10 +3578,17 @@ CRenderManager::SchedulerApplicationResult CRenderManager::ApplyValidatedSchedul
         if (!sameIdentity(stale->identity, declaredStaleUnit->identity))
           return SchedulerApplicationResult::STALE_HANDLE;
 
-        if (!RetirePresentationFrame(*stale, RendererRetirementReason::SCHEDULER_DROPPED))
+        revocation = BeginAuthorityRevocationLocked(
+            {KODI::VIDEO::VideoAuthorityRevocationEvent::CURRENT_PRESENTATION_LOST,
+             KODI::VIDEO::VideoAuthorityRevocationScope::PRESENTATION |
+                 KODI::VIDEO::VideoAuthorityRevocationScope::CURRENT_OUTPUT |
+                 KODI::VIDEO::VideoAuthorityRevocationScope::OUTPUT_SHADOW});
+        if (!revocation ||
+            !RetirePresentationFrame(*stale, RendererRetirementReason::SCHEDULER_DROPPED))
           return SchedulerApplicationResult::TRANSITION_REJECTED;
         m_presentstep = PRESENT_IDLE;
-        InvalidateOutputShadowLocked();
+        SnapshotRendererRetirementWorkLocked(*revocation,
+                                             RendererRetirementReason::SCHEDULER_DROPPED);
         break;
       }
 
@@ -3537,7 +3596,7 @@ CRenderManager::SchedulerApplicationResult CRenderManager::ApplyValidatedSchedul
         return failMalformedStaleDecision();
     }
 
-    if (!ValidateOwnershipState("scheduler stale disposal"))
+    if (!ValidateOwnershipState("scheduler stale disposal", &revocation))
       return SchedulerApplicationResult::TRANSITION_REJECTED;
 
     if (m_playerPort)
@@ -3655,6 +3714,14 @@ CRenderManager::SchedulerApplicationResult CRenderManager::ApplyValidatedSchedul
   if (const auto command =
           BuildCurrentOutputAuthorizationCommandLocked(*selected, currentTiming.timelineGeneration))
   {
+    if (hasCurrent)
+    {
+      revocation = BeginAuthorityRevocationLocked(
+          {KODI::VIDEO::VideoAuthorityRevocationEvent::NEWER_OUTPUT_AUTHORIZATION,
+           KODI::VIDEO::VideoAuthorityRevocationScope::CURRENT_OUTPUT |
+               KODI::VIDEO::VideoAuthorityRevocationScope::OUTPUT_SHADOW |
+               KODI::VIDEO::VideoAuthorityRevocationScope::OUTPUT_TRANSITION});
+    }
     static_cast<void>(PublishOutputShadowCommandLocked(*command));
   }
   if (snapshot.playback.mode == PresentationPlaybackMode::FORCED_PRESENTATION)
@@ -3662,7 +3729,7 @@ CRenderManager::SchedulerApplicationResult CRenderManager::ApplyValidatedSchedul
 
   LogFrameTransition("QUEUED", "CURRENT", *selected);
 
-  if (!ValidateOwnershipState("scheduler presentation transition"))
+  if (!ValidateOwnershipState("scheduler presentation transition", &revocation))
 
     return SchedulerApplicationResult::TRANSITION_REJECTED;
 
@@ -3685,8 +3752,10 @@ CRenderManager::SchedulerApplicationResult CRenderManager::ApplySchedulerDecisio
   // Keep accepted timing-state publication in the same serialized transaction
   // as scheduler revalidation and authoritative presentation application.
   std::unique_lock presentationLock(m_presentlock);
+  std::optional<AuthorityRevocationSnapshot> revocation;
 
-  const SchedulerApplicationResult result = ApplyValidatedSchedulerDecision(snapshot, decision);
+  const SchedulerApplicationResult result =
+      ApplyValidatedSchedulerDecision(snapshot, decision, revocation);
   const bool acceptedNoAction =
       result == SchedulerApplicationResult::NO_ACTION &&
       (decision.type == PresentationDecisionType::WAIT ||
@@ -3699,6 +3768,9 @@ CRenderManager::SchedulerApplicationResult CRenderManager::ApplySchedulerDecisio
     m_clockSync = *proposedClockSync;
   }
 
+  presentationLock.unlock();
+  if (revocation)
+    ExecuteAuthorityRevocationFanoutUnlocked(*revocation);
   return result;
 }
 
@@ -3934,8 +4006,21 @@ void CRenderManager::DiscardBuffer(RenderDiscardReason reason)
 
 void CRenderManager::ResetPresentation()
 {
-  std::unique_lock lock2(m_presentlock);
-  InvalidateOutputShadowLocked();
+  std::unique_lock presentationLock(m_presentlock);
+  auto revocation = PreparePresentationResetLocked();
+  presentationLock.unlock();
+  if (revocation)
+    ExecuteAuthorityRevocationFanoutUnlocked(*revocation);
+}
+
+std::optional<CRenderManager::AuthorityRevocationSnapshot>
+CRenderManager::PreparePresentationResetLocked()
+{
+  auto revocation = BeginAuthorityRevocationLocked(
+      {KODI::VIDEO::VideoAuthorityRevocationEvent::PRESENTATION_RESET,
+       KODI::VIDEO::VideoAuthorityRevocationScope::PRESENTATION |
+           KODI::VIDEO::VideoAuthorityRevocationScope::CURRENT_OUTPUT |
+           KODI::VIDEO::VideoAuthorityRevocationScope::OUTPUT_SHADOW});
 
   CLog::LogF(LOGWARNING,
              "FRAMEOWNER ResetPresentation queued={} retiring={} free={} current={} past={}",
@@ -3986,8 +4071,10 @@ void CRenderManager::ResetPresentation()
   m_presentstep = PRESENT_IDLE;
 
   m_presentevent.notifyAll();
-  lock2.unlock();
-  DrainOutputShadowMailbox();
+  if (revocation)
+    SnapshotRendererRetirementWorkLocked(*revocation,
+                                         RendererRetirementReason::PRESENTATION_RESET);
+  return revocation;
 }
 
 void CRenderManager::SetSchedulerLifecycleLocked(KODI::VIDEO::PresentationLifecycleState state)
@@ -4855,7 +4942,8 @@ CRenderManager::OwnershipValidationResult CRenderManager::ValidateCompatibilityV
   return result;
 }
 
-bool CRenderManager::ValidateOwnershipState(const char* context)
+bool CRenderManager::ValidateOwnershipState(
+    const char* context, std::optional<AuthorityRevocationSnapshot>* revocation)
 {
   const OwnershipValidationResult registry = ValidateSlotRegistry();
   const OwnershipValidationResult views = ValidateCompatibilityViews();
@@ -4867,22 +4955,30 @@ bool CRenderManager::ValidateOwnershipState(const char* context)
   assert(registry.IsValid() && views.IsValid());
 #endif
 
-  ContainOwnershipCorruption(context, registry, views);
+  auto containment = ContainOwnershipCorruption(context, registry, views);
+  if (revocation)
+    *revocation = std::move(containment);
   return false;
 }
 
-void CRenderManager::ContainOwnershipCorruption(
+std::optional<CRenderManager::AuthorityRevocationSnapshot>
+CRenderManager::ContainOwnershipCorruption(
     const char* context,
     const OwnershipValidationResult& registry,
     const OwnershipValidationResult& views)
 {
   if (m_ownershipInvariantFailed)
-    return;
+    return std::nullopt;
 
   m_ownershipInvariantFailed = true;
   m_acceptingPresentations = false;
   SetSchedulerLifecycleLocked(KODI::VIDEO::PresentationLifecycleState::RECONFIGURING);
-  InvalidateOutputShadowLocked();
+  auto revocation = BeginAuthorityRevocationLocked(
+      {KODI::VIDEO::VideoAuthorityRevocationEvent::OWNERSHIP_CONTAINMENT,
+       KODI::VIDEO::VideoAuthorityRevocationScope::ADMISSION |
+           KODI::VIDEO::VideoAuthorityRevocationScope::PRESENTATION |
+           KODI::VIDEO::VideoAuthorityRevocationScope::CURRENT_OUTPUT |
+           KODI::VIDEO::VideoAuthorityRevocationScope::OUTPUT_SHADOW});
 
   CLog::LogF(LOGFATAL,
              "OWNERSHIP INVARIANT FAILURE context={} registryMask={} registryViolations={} "
@@ -4919,6 +5015,10 @@ void CRenderManager::ContainOwnershipCorruption(
   m_past = {};
   m_presentstep = PRESENT_IDLE;
   m_presentevent.notifyAll();
+  if (revocation)
+    SnapshotRendererRetirementWorkLocked(*revocation,
+                                         RendererRetirementReason::OWNERSHIP_CONTAINMENT);
+  return revocation;
 }
 
 bool CRenderManager::ReleaseRetiringFrame(const PresentationFrame& frame)
@@ -5073,13 +5173,7 @@ void CRenderManager::DrainRendererRetirementNotifications(CBaseRenderer* rendere
   if (!renderer)
     return;
 
-  struct RetirementNotification
-  {
-    PresentationFrame frame;
-    RendererRetirementReason reason{RendererRetirementReason::NONE};
-  };
-
-  std::vector<RetirementNotification> notifications;
+  std::vector<RendererRetirementNotification> notifications;
 
   {
     std::unique_lock presentLock(m_presentlock);
@@ -5114,9 +5208,19 @@ void CRenderManager::DrainRendererRetirementNotifications(CBaseRenderer* rendere
     }
   }
 
+  DeliverRendererRetirementNotifications(renderer, notifications);
+}
+
+void CRenderManager::DeliverRendererRetirementNotifications(
+    CBaseRenderer* renderer,
+    const std::vector<RendererRetirementNotification>& notifications)
+{
+  if (!renderer)
+    return;
+
   // External renderer operation. The caller protects renderer lifetime,
   // while no RenderManager state, presentation, or data lock is held.
-  for (const RetirementNotification& notification : notifications)
+  for (const RendererRetirementNotification& notification : notifications)
     renderer->RetireFrame(notification.frame.handle, notification.reason);
 
   if (notifications.empty())
@@ -5124,7 +5228,7 @@ void CRenderManager::DrainRendererRetirementNotifications(CBaseRenderer* rendere
 
   std::unique_lock presentLock(m_presentlock);
 
-  for (const RetirementNotification& notification : notifications)
+  for (const RendererRetirementNotification& notification : notifications)
   {
     const RenderFrameHandle& handle = notification.frame.handle;
     const auto current =
@@ -5251,11 +5355,16 @@ void CRenderManager::CompleteRetiringFramesFromFlushResult(
   }
 }
 
-void CRenderManager::PrepareRendererFlushLocked(
+std::optional<CRenderManager::AuthorityRevocationSnapshot>
+CRenderManager::PrepareRendererFlushLocked(
     const RenderFlushRequest& request)
 {
-  InvalidateOutputShadowLocked();
-
+  KODI::VIDEO::VideoAuthorityRevocationEvent event{
+      KODI::VIDEO::VideoAuthorityRevocationEvent::TIMELINE_INVALIDATION};
+  KODI::VIDEO::VideoAuthorityRevocationScope scopes{
+      KODI::VIDEO::VideoAuthorityRevocationScope::PRESENTATION |
+      KODI::VIDEO::VideoAuthorityRevocationScope::CURRENT_OUTPUT |
+      KODI::VIDEO::VideoAuthorityRevocationScope::OUTPUT_SHADOW};
   RendererRetirementReason retirementReason{RendererRetirementReason::TIMELINE_INVALIDATION};
   switch (request.reason)
   {
@@ -5263,15 +5372,23 @@ void CRenderManager::PrepareRendererFlushLocked(
       retirementReason = RendererRetirementReason::TIMELINE_INVALIDATION;
       break;
     case RenderFlushReason::RECONFIGURE:
+      event = KODI::VIDEO::VideoAuthorityRevocationEvent::RENDERER_RECONFIGURE;
+      scopes |= KODI::VIDEO::VideoAuthorityRevocationScope::POLICY_QUALIFICATION;
       retirementReason = RendererRetirementReason::RENDERER_RECONFIGURE;
       SetSchedulerLifecycleLocked(KODI::VIDEO::PresentationLifecycleState::RECONFIGURING);
       break;
     case RenderFlushReason::SHUTDOWN:
+      event = KODI::VIDEO::VideoAuthorityRevocationEvent::SHUTDOWN;
+      scopes |= KODI::VIDEO::VideoAuthorityRevocationScope::ADMISSION;
       retirementReason = RendererRetirementReason::SHUTDOWN;
       m_acceptingPresentations = false;
       SetSchedulerLifecycleLocked(KODI::VIDEO::PresentationLifecycleState::SHUTDOWN);
       break;
   }
+
+  auto revocation = BeginAuthorityRevocationLocked({event, scopes});
+  if (!revocation)
+    return std::nullopt;
 
   // A flush revokes every provisional presentation. A reservation that has
   // not crossed the renderer boundary owns no backend resource and can be
@@ -5328,13 +5445,12 @@ void CRenderManager::PrepareRendererFlushLocked(
   apply(current, "CURRENT", true);
   PresentationFrame past = GetPastPresentation();
   apply(past, "PAST", false);
+  SnapshotRendererRetirementWorkLocked(*revocation, retirementReason);
+  return revocation;
 }
 
-void CRenderManager::ApplyRendererFlushResult(
-    const RenderFlushRequest& request,
-    const RendererFlushResult& result)
+void CRenderManager::ApplyRendererFlushResult(const RendererFlushResult& result)
 {
-  PrepareRendererFlushLocked(request);
   CompleteRetiringFramesFromFlushResult(result);
 }
 

@@ -334,6 +334,7 @@ protected:
   };
 
   struct PresentationSnapshot;
+  struct AuthorityRevocationSnapshot;
 
   struct CClockSync
   {
@@ -360,7 +361,8 @@ protected:
       const CClockSync* proposedClockSync = nullptr);
   SchedulerApplicationResult ApplyValidatedSchedulerDecision(
       const KODI::VIDEO::PresentationSchedulerSnapshot& snapshot,
-      const KODI::VIDEO::PresentationDecision& decision);
+      const KODI::VIDEO::PresentationDecision& decision,
+      std::optional<AuthorityRevocationSnapshot>& revocation);
   SchedulerApplicationResult EvaluateAndApplySchedulerSnapshot(
       const KODI::VIDEO::PresentationSchedulerSnapshot& snapshot,
       const CClockSync* proposedClockSync = nullptr);
@@ -520,6 +522,16 @@ protected:
 
   KODI::VIDEO::VideoColorPolicySnapshots BuildColorPolicySnapshotCandidate();
 
+  // Compatibility alias for existing RenderManager callers and tests. The
+  // renderer-facing contract owns the canonical retirement-reason type.
+  using RendererRetirementReason = ::RendererRetirementReason;
+
+  struct RendererRetirementNotification
+  {
+    PresentationFrame frame;
+    RendererRetirementReason reason{RendererRetirementReason::NONE};
+  };
+
   struct AuthorityRevocationSnapshot
   {
     KODI::VIDEO::VideoAuthorityRevocationEvent event{
@@ -527,6 +539,9 @@ protected:
     KODI::VIDEO::VideoAuthorityRevocationScope scopes{
         KODI::VIDEO::VideoAuthorityRevocationScope::NONE};
     bool drainOutputShadowMailbox{false};
+    RendererRetirementReason retirementReason{RendererRetirementReason::NONE};
+    std::vector<RenderFrameHandle> preexistingRetirementHandles;
+    std::vector<RendererRetirementNotification> rendererRetirementNotifications;
   };
 
   // Requires m_presentlock. This function may take m_outputShadowMutex in the
@@ -534,7 +549,10 @@ protected:
   [[nodiscard]] std::optional<AuthorityRevocationSnapshot> BeginAuthorityRevocationLocked(
       const KODI::VIDEO::VideoAuthorityRevocationRequest& request);
   // Requires all manager ownership locks to be released on entry.
-  void ExecuteAuthorityRevocationFanoutUnlocked(const AuthorityRevocationSnapshot& snapshot);
+  void ExecuteAuthorityRevocationFanoutUnlocked(const AuthorityRevocationSnapshot& snapshot,
+                                                CBaseRenderer* renderer = nullptr);
+  void SnapshotRendererRetirementWorkLocked(AuthorityRevocationSnapshot& snapshot,
+                                            RendererRetirementReason reason);
   KODI::VIDEO::VideoColorPolicySnapshots PublishColorPolicySnapshotsLocked(
       KODI::VIDEO::VideoColorPolicySnapshots candidate,
       std::optional<AuthorityRevocationSnapshot>& revocation);
@@ -593,10 +611,6 @@ protected:
     STALE_GENERATION,
   };
 
-  // Compatibility alias for existing RenderManager callers and tests. The
-  // renderer-facing contract owns the canonical retirement-reason type.
-  using RendererRetirementReason = ::RendererRetirementReason;
-
   struct RenderSlotRecord
   {
     RenderSlotState state{RenderSlotState::UNAVAILABLE};
@@ -646,11 +660,15 @@ protected:
   bool IsFlushSlotComplete(const RendererFlushResult& result,
                            const RenderFrameHandle& handle) const;
   void DrainRendererRetirementNotifications(CBaseRenderer* renderer);
+  void DeliverRendererRetirementNotifications(
+      CBaseRenderer* renderer,
+      const std::vector<RendererRetirementNotification>& notifications);
   void CompleteRetiringFramesFromFlushResult(const RendererFlushResult& result);
-  void PrepareRendererFlushLocked(const RenderFlushRequest& request);
+  std::optional<AuthorityRevocationSnapshot> PreparePresentationResetLocked();
+  std::optional<AuthorityRevocationSnapshot> PrepareRendererFlushLocked(
+      const RenderFlushRequest& request);
 
-  void ApplyRendererFlushResult(const RenderFlushRequest& request,
-                                const RendererFlushResult& result);
+  void ApplyRendererFlushResult(const RendererFlushResult& result);
   void LogFrameTransition(const char* from, const char* to, const PresentationFrame& frame) const;
   std::optional<int> FindFreeSlotIndex() const;
   PresentationResourceSnapshot GetResourceSnapshotLocked() const;
@@ -721,10 +739,13 @@ protected:
 
   OwnershipValidationResult ValidateSlotRegistry() const;
   OwnershipValidationResult ValidateCompatibilityViews() const;
-  bool ValidateOwnershipState(const char* context);
-  void ContainOwnershipCorruption(const char* context,
-                                  const OwnershipValidationResult& registry,
-                                  const OwnershipValidationResult& views);
+  bool ValidateOwnershipState(
+      const char* context,
+      std::optional<AuthorityRevocationSnapshot>* revocation = nullptr);
+  std::optional<AuthorityRevocationSnapshot> ContainOwnershipCorruption(
+      const char* context,
+      const OwnershipValidationResult& registry,
+      const OwnershipValidationResult& views);
   bool ReleaseRetiringFrame(const PresentationFrame& frame);
   bool RetirePresentationFrame(const PresentationFrame& frame,
                                RendererRetirementReason reason);
