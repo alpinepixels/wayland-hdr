@@ -190,12 +190,13 @@ void CRenderManager::SetVideoSettings(const CVideoSettings& settings)
 void CRenderManager::PublishOutputAdapterPreparation(
     const KODI::VIDEO::VideoOutputAdapterPreparation& preparation)
 {
+  std::optional<AuthorityRevocationSnapshot> revocation;
   {
     std::unique_lock lock(m_presentlock);
-    m_outputAdapterPreparation = preparation;
-    InvalidateOutputShadowLocked();
+    revocation = PublishOutputAdapterPreparationLocked(preparation);
   }
-  DrainOutputShadowMailbox();
+  if (revocation)
+    ExecuteAuthorityRevocationFanoutUnlocked(*revocation);
 }
 
 bool CRenderManager::Configure(const VideoPicture& picture,
@@ -1554,6 +1555,69 @@ void CRenderManager::InvalidateOutputShadowLocked()
     m_outputShadowDeferredDiagnostics |= OUTPUT_SHADOW_QUALIFICATION_EXHAUSTED;
 }
 
+std::optional<CRenderManager::AuthorityRevocationSnapshot>
+CRenderManager::BeginAuthorityRevocationLocked(
+    const KODI::VIDEO::VideoAuthorityRevocationRequest& request)
+{
+  if (KODI::VIDEO::ValidateVideoAuthorityRevocationRequest(request) !=
+      KODI::VIDEO::VideoAuthorityRevocationValidationStatus::VALID)
+  {
+    return std::nullopt;
+  }
+
+  AuthorityRevocationSnapshot snapshot;
+  snapshot.event = request.event;
+  snapshot.scopes = request.scopes;
+  snapshot.drainOutputShadowMailbox = KODI::VIDEO::HasVideoAuthorityRevocationScopes(
+      request.scopes, KODI::VIDEO::VideoAuthorityRevocationScope::OUTPUT_SHADOW);
+  if (snapshot.drainOutputShadowMailbox)
+    InvalidateOutputShadowLocked();
+  return snapshot;
+}
+
+void CRenderManager::ExecuteAuthorityRevocationFanoutUnlocked(
+    const AuthorityRevocationSnapshot& snapshot)
+{
+  if (snapshot.drainOutputShadowMailbox)
+    DrainOutputShadowMailbox();
+
+  CLog::LogF(LOGDEBUG, "VIDEOAUTHORITY event={} scopes={} outputShadowDrain={}",
+             KODI::VIDEO::ToString(snapshot.event), KODI::VIDEO::ToString(snapshot.scopes),
+             snapshot.drainOutputShadowMailbox);
+}
+
+KODI::VIDEO::VideoColorPolicySnapshots CRenderManager::PublishColorPolicySnapshotsLocked(
+    KODI::VIDEO::VideoColorPolicySnapshots candidate,
+    std::optional<AuthorityRevocationSnapshot>& revocation)
+{
+  const auto previous = m_colorPolicySnapshotOwner.GetPublished();
+  const auto snapshots = m_colorPolicySnapshotOwner.Publish(std::move(candidate));
+  if (previous &&
+      (previous->renderer.generation != snapshots.renderer.generation ||
+       previous->display.generation != snapshots.display.generation ||
+       previous->settings.generation != snapshots.settings.generation))
+  {
+    revocation = BeginAuthorityRevocationLocked(
+        {KODI::VIDEO::VideoAuthorityRevocationEvent::COLOR_POLICY_CHANGE,
+         KODI::VIDEO::VideoAuthorityRevocationScope::CURRENT_OUTPUT |
+             KODI::VIDEO::VideoAuthorityRevocationScope::OUTPUT_SHADOW |
+             KODI::VIDEO::VideoAuthorityRevocationScope::POLICY_QUALIFICATION});
+  }
+  return snapshots;
+}
+
+std::optional<CRenderManager::AuthorityRevocationSnapshot>
+CRenderManager::PublishOutputAdapterPreparationLocked(
+    const KODI::VIDEO::VideoOutputAdapterPreparation& preparation)
+{
+  m_outputAdapterPreparation = preparation;
+  return BeginAuthorityRevocationLocked(
+      {KODI::VIDEO::VideoAuthorityRevocationEvent::OUTPUT_ADAPTER_CHANGE,
+       KODI::VIDEO::VideoAuthorityRevocationScope::CURRENT_OUTPUT |
+           KODI::VIDEO::VideoAuthorityRevocationScope::OUTPUT_SHADOW |
+           KODI::VIDEO::VideoAuthorityRevocationScope::OUTPUT_TRANSITION});
+}
+
 KODI::VIDEO::CurrentOutputMailboxResult CRenderManager::PublishOutputShadowCommandLocked(
     const KODI::VIDEO::CurrentOutputAuthorizationCommand& command)
 {
@@ -2143,20 +2207,21 @@ KODI::VIDEO::VideoColorPolicySnapshots CRenderManager::BuildColorPolicySnapshotC
 KODI::VIDEO::VideoColorPolicyResult CRenderManager::ResolveColorPolicy(const VideoPicture& picture)
 {
   const KODI::VIDEO::VideoColorPolicySnapshots candidate = BuildColorPolicySnapshotCandidate();
-  std::unique_lock lock(m_presentlock);
   KODI::VIDEO::VideoColorPolicySnapshots coherentCandidate = candidate;
+  KODI::VIDEO::VideoColorPolicySnapshots snapshots;
+  std::optional<AuthorityRevocationSnapshot> revocation;
   {
-    std::unique_lock dataLock(m_datalock);
-    if (m_pRenderer)
-      coherentCandidate.renderer = m_pRenderer->GetColorCapabilities();
+    std::unique_lock lock(m_presentlock);
+    {
+      std::unique_lock dataLock(m_datalock);
+      if (m_pRenderer)
+        coherentCandidate.renderer = m_pRenderer->GetColorCapabilities();
+    }
+    snapshots = PublishColorPolicySnapshotsLocked(std::move(coherentCandidate), revocation);
   }
-  const auto previous = m_colorPolicySnapshotOwner.GetPublished();
-  const KODI::VIDEO::VideoColorPolicySnapshots snapshots =
-      m_colorPolicySnapshotOwner.Publish(coherentCandidate);
-  if (!previous || previous->renderer.generation != snapshots.renderer.generation ||
-      previous->display.generation != snapshots.display.generation ||
-      previous->settings.generation != snapshots.settings.generation)
+  if (revocation)
   {
+    ExecuteAuthorityRevocationFanoutUnlocked(*revocation);
     CLog::LogF(LOGDEBUG, "VIDEOCOLOR published {}", KODI::VIDEO::ToString(snapshots));
   }
   const auto scanMode = (picture.iFlags & DVP_FLAG_INTERLACED)

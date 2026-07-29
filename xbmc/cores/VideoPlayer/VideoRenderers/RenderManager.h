@@ -11,6 +11,7 @@
 #include "DVDClock.h"
 #include "DebugRenderer.h"
 #include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h"
+#include "cores/VideoPlayer/VideoAuthorityRevocation.h"
 #include "cores/VideoPlayer/VideoColorPolicySnapshots.h"
 #include "cores/VideoPlayer/VideoColorRenderRequest.h"
 #include "cores/VideoPlayer/VideoOutputShadow.h"
@@ -518,6 +519,29 @@ protected:
   };
 
   KODI::VIDEO::VideoColorPolicySnapshots BuildColorPolicySnapshotCandidate();
+
+  struct AuthorityRevocationSnapshot
+  {
+    KODI::VIDEO::VideoAuthorityRevocationEvent event{
+        KODI::VIDEO::VideoAuthorityRevocationEvent::TIMELINE_INVALIDATION};
+    KODI::VIDEO::VideoAuthorityRevocationScope scopes{
+        KODI::VIDEO::VideoAuthorityRevocationScope::NONE};
+    bool drainOutputShadowMailbox{false};
+  };
+
+  // Requires m_presentlock. This function may take m_outputShadowMutex in the
+  // established order but performs no fan-out, observer preparation, or diagnostics.
+  [[nodiscard]] std::optional<AuthorityRevocationSnapshot> BeginAuthorityRevocationLocked(
+      const KODI::VIDEO::VideoAuthorityRevocationRequest& request);
+  // Requires all manager ownership locks to be released on entry.
+  void ExecuteAuthorityRevocationFanoutUnlocked(const AuthorityRevocationSnapshot& snapshot);
+  KODI::VIDEO::VideoColorPolicySnapshots PublishColorPolicySnapshotsLocked(
+      KODI::VIDEO::VideoColorPolicySnapshots candidate,
+      std::optional<AuthorityRevocationSnapshot>& revocation);
+  [[nodiscard]] std::optional<AuthorityRevocationSnapshot>
+  PublishOutputAdapterPreparationLocked(
+      const KODI::VIDEO::VideoOutputAdapterPreparation& preparation);
+
   KODI::VIDEO::VideoColorPolicySnapshotOwner m_colorPolicySnapshotOwner;
   std::optional<KODI::VIDEO::VideoOutputAdapterPreparation> m_outputAdapterPreparation;
   KODI::VIDEO::CurrentOutputAuthorizationMailbox m_outputAuthorizationMailbox;

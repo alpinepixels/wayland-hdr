@@ -14,6 +14,7 @@
 #include <future>
 #include <limits>
 #include <thread>
+#include <utility>
 
 #include <gtest/gtest.h>
 #include <condition_variable>
@@ -215,6 +216,33 @@ class CTestRenderManagerFlushAccess
 public:
   using Frame = CRenderManager::PresentationFrame;
 
+  struct RevocationFacts
+  {
+    KODI::VIDEO::VideoAuthorityRevocationEvent event;
+    KODI::VIDEO::VideoAuthorityRevocationScope scopes;
+    bool drainOutputShadowMailbox{false};
+  };
+
+  struct PolicyPublication
+  {
+    KODI::VIDEO::VideoColorPolicySnapshots snapshots;
+    std::optional<RevocationFacts> revocation;
+  };
+
+  template<typename T, typename = void>
+  struct HasGenerationMember : std::false_type
+  {
+  };
+
+  template<typename T>
+  struct HasGenerationMember<T, std::void_t<decltype(std::declval<T>().generation)>>
+    : std::true_type
+  {
+  };
+
+  static_assert(std::is_trivially_copyable_v<CRenderManager::AuthorityRevocationSnapshot>);
+  static_assert(!HasGenerationMember<CRenderManager::AuthorityRevocationSnapshot>::value);
+
   static KODI::VIDEO::VideoSourceColorState SourceState(
       KODI::VIDEO::VideoSourceClassification classification =
           KODI::VIDEO::VideoSourceClassification::UNKNOWN,
@@ -392,6 +420,76 @@ public:
     manager.DrainOutputShadowMailbox(afterPreparation, beforeDiagnostic);
   }
 
+  static std::optional<RevocationFacts> RevokeAuthority(
+      CRenderManager& manager,
+      const KODI::VIDEO::VideoAuthorityRevocationRequest& request)
+  {
+    std::optional<CRenderManager::AuthorityRevocationSnapshot> snapshot;
+    {
+      std::unique_lock lock(manager.m_presentlock);
+      snapshot = manager.BeginAuthorityRevocationLocked(request);
+    }
+    if (!snapshot)
+      return std::nullopt;
+
+    const RevocationFacts facts{snapshot->event, snapshot->scopes,
+                                snapshot->drainOutputShadowMailbox};
+    manager.ExecuteAuthorityRevocationFanoutUnlocked(*snapshot);
+    return facts;
+  }
+
+  static PolicyPublication PublishColorSnapshotsThroughManager(
+      CRenderManager& manager,
+      KODI::VIDEO::VideoColorPolicySnapshots candidate)
+  {
+    std::optional<CRenderManager::AuthorityRevocationSnapshot> snapshot;
+    PolicyPublication result;
+    {
+      std::unique_lock lock(manager.m_presentlock);
+      result.snapshots =
+          manager.PublishColorPolicySnapshotsLocked(std::move(candidate), snapshot);
+    }
+    if (snapshot)
+    {
+      result.revocation = RevocationFacts{snapshot->event, snapshot->scopes,
+                                          snapshot->drainOutputShadowMailbox};
+      manager.ExecuteAuthorityRevocationFanoutUnlocked(*snapshot);
+    }
+    return result;
+  }
+
+  static std::optional<RevocationFacts> PublishOutputPreparationThroughManager(
+      CRenderManager& manager,
+      const KODI::VIDEO::VideoOutputAdapterPreparation& preparation)
+  {
+    std::optional<CRenderManager::AuthorityRevocationSnapshot> snapshot;
+    {
+      std::unique_lock lock(manager.m_presentlock);
+      snapshot = manager.PublishOutputAdapterPreparationLocked(preparation);
+    }
+    if (!snapshot)
+      return std::nullopt;
+
+    const RevocationFacts facts{snapshot->event, snapshot->scopes,
+                                snapshot->drainOutputShadowMailbox};
+    manager.ExecuteAuthorityRevocationFanoutUnlocked(*snapshot);
+    return facts;
+  }
+
+  static std::optional<CRenderManager::AuthorityRevocationSnapshot> BeginAuthorityRevocation(
+      CRenderManager& manager,
+      const KODI::VIDEO::VideoAuthorityRevocationRequest& request)
+  {
+    std::unique_lock lock(manager.m_presentlock);
+    return manager.BeginAuthorityRevocationLocked(request);
+  }
+
+  static void ExecuteAuthorityRevocation(
+      CRenderManager& manager, const CRenderManager::AuthorityRevocationSnapshot& snapshot)
+  {
+    manager.ExecuteAuthorityRevocationFanoutUnlocked(snapshot);
+  }
+
   static void InvalidateOutputShadow(CRenderManager& manager)
   {
     std::unique_lock lock(manager.m_presentlock);
@@ -435,6 +533,12 @@ public:
   {
     std::unique_lock lock(manager.m_outputShadowMutex);
     return manager.m_outputShadowDeferredDiagnostics;
+  }
+
+  static uint64_t OutputShadowObservationGeneration(CRenderManager& manager)
+  {
+    std::unique_lock lock(manager.m_outputShadowMutex);
+    return manager.m_outputShadowObserver.m_observationGeneration;
   }
 
   static void ConfigurePool(CRenderManager& manager, int size)
@@ -1262,6 +1366,23 @@ public:
 
 
 };
+
+CTestRenderManagerFlushAccess::Frame AuthorizeCurrentOutputForRevocationTest(
+    CRenderManager& manager, uint64_t generation)
+{
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+  CTestRenderManagerFlushAccess::SetOutputPreparation(
+      manager, CTestRenderManagerFlushAccess::OutputPreparation());
+  const auto frame = CTestRenderManagerFlushAccess::MakeFrame(
+      1, generation, 0.0, FS_NONE, CTestRenderManagerFlushAccess::BobMethod(),
+      CRenderManager::PresentationRequestType::NORMAL, CTestRenderManagerFlushAccess::SourceState(),
+      CTestRenderManagerFlushAccess::OutputPolicy());
+  EXPECT_TRUE(
+      CTestRenderManagerFlushAccess::SetCurrentAndPublishOutputAuthorization(manager, frame, 1));
+  CTestRenderManagerFlushAccess::DrainOutputShadow(manager);
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::ShadowAuthorization(manager));
+  return frame;
+}
 
 namespace
 {
@@ -2984,6 +3105,104 @@ TEST(TestRenderManagerColorPolicySnapshots, DisplayAndSettingsChangesRejectStale
   CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
 }
 
+TEST(TestRenderManagerColorPolicySnapshots, InitialPublicationDoesNotRevokeOutputAuthority)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+
+  const auto publication =
+      CTestRenderManagerFlushAccess::PublishColorSnapshotsThroughManager(manager, {});
+
+  EXPECT_FALSE(publication.revocation);
+  EXPECT_NE(publication.snapshots.renderer.generation, 0U);
+  EXPECT_NE(publication.snapshots.display.generation, 0U);
+  EXPECT_NE(publication.snapshots.settings.generation, 0U);
+  EXPECT_EQ(CTestRenderManagerFlushAccess::OutputShadowPendingCount(manager), 0U);
+  EXPECT_EQ(CTestRenderManagerFlushAccess::OutputShadowObservationGeneration(manager), 0U);
+}
+
+TEST(TestRenderManagerColorPolicySnapshots, RendererChangeRevokesCurrentOutputNotCurrentFrame)
+{
+  using Event = KODI::VIDEO::VideoAuthorityRevocationEvent;
+  using Scope = KODI::VIDEO::VideoAuthorityRevocationScope;
+
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CRenderManager manager(clock, nullptr);
+  const auto frame = AuthorizeCurrentOutputForRevocationTest(manager, 701);
+
+  auto candidate = CTestRenderManagerFlushAccess::PublishedColorSnapshots(manager);
+  candidate.renderer.sourceImport =
+      candidate.renderer.sourceImport == KODI::VIDEO::SourceImportCapability::UNSUPPORTED
+          ? KODI::VIDEO::SourceImportCapability::PROGRESSIVE_IMPORTABLE
+          : KODI::VIDEO::SourceImportCapability::UNSUPPORTED;
+  const auto publication =
+      CTestRenderManagerFlushAccess::PublishColorSnapshotsThroughManager(manager, candidate);
+
+  ASSERT_TRUE(publication.revocation);
+  EXPECT_EQ(publication.revocation->event, Event::COLOR_POLICY_CHANGE);
+  EXPECT_EQ(publication.revocation->scopes,
+            Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW | Scope::POLICY_QUALIFICATION);
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowAuthorization(manager));
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsCurrent(manager, frame.handle));
+}
+
+TEST(TestRenderManagerColorPolicySnapshots, DisplayChangeRevokesCurrentOutput)
+{
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CRenderManager manager(clock, nullptr);
+  AuthorizeCurrentOutputForRevocationTest(manager, 702);
+
+  auto candidate = CTestRenderManagerFlushAccess::PublishedColorSnapshots(manager);
+  candidate.display.pqBt2020 = !candidate.display.pqBt2020;
+  const auto publication =
+      CTestRenderManagerFlushAccess::PublishColorSnapshotsThroughManager(manager, candidate);
+
+  ASSERT_TRUE(publication.revocation);
+  EXPECT_GT(publication.snapshots.display.generation, candidate.display.generation);
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowAuthorization(manager));
+}
+
+TEST(TestRenderManagerColorPolicySnapshots, SettingsChangeRevokesCurrentOutput)
+{
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CRenderManager manager(clock, nullptr);
+  AuthorizeCurrentOutputForRevocationTest(manager, 703);
+
+  auto candidate = CTestRenderManagerFlushAccess::PublishedColorSnapshots(manager);
+  candidate.settings.rendererPreference =
+      candidate.settings.rendererPreference == KODI::VIDEO::RendererPreference::AUTO
+          ? KODI::VIDEO::RendererPreference::DIRECT
+          : KODI::VIDEO::RendererPreference::AUTO;
+  const auto publication =
+      CTestRenderManagerFlushAccess::PublishColorSnapshotsThroughManager(manager, candidate);
+
+  ASSERT_TRUE(publication.revocation);
+  EXPECT_GT(publication.snapshots.settings.generation, candidate.settings.generation);
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowAuthorization(manager));
+}
+
+TEST(TestRenderManagerColorPolicySnapshots, IdenticalPublicationPreservesCurrentOutput)
+{
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CRenderManager manager(clock, nullptr);
+  AuthorizeCurrentOutputForRevocationTest(manager, 704);
+  const uint64_t observationGeneration =
+      CTestRenderManagerFlushAccess::OutputShadowObservationGeneration(manager);
+
+  const auto candidate = CTestRenderManagerFlushAccess::PublishedColorSnapshots(manager);
+  const auto publication =
+      CTestRenderManagerFlushAccess::PublishColorSnapshotsThroughManager(manager, candidate);
+
+  EXPECT_FALSE(publication.revocation);
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::ShadowAuthorization(manager));
+  EXPECT_EQ(CTestRenderManagerFlushAccess::OutputShadowObservationGeneration(manager),
+            observationGeneration);
+}
+
 TEST(TestRenderManagerColorState, OpaqueAndUnknownStatesRemainTransportable)
 {
   const auto unknown = CTestRenderManagerFlushAccess::SourceState();
@@ -4677,6 +4896,135 @@ TEST(TestRenderManagerOutputShadow, AdapterPublicationInvalidatesUndrainedAuthor
   manager.PublishOutputAdapterPreparation(CTestRenderManagerFlushAccess::OutputPreparation());
   EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowPending(manager));
   EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowAuthorization(manager));
+}
+
+TEST(TestRenderManagerOutputShadow, AdapterPublicationUsesExactRevocationTransaction)
+{
+  using Event = KODI::VIDEO::VideoAuthorityRevocationEvent;
+  using Scope = KODI::VIDEO::VideoAuthorityRevocationScope;
+
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CRenderManager manager(clock, nullptr);
+  AuthorizeCurrentOutputForRevocationTest(manager, 705);
+
+  const auto revocation = CTestRenderManagerFlushAccess::PublishOutputPreparationThroughManager(
+      manager, CTestRenderManagerFlushAccess::OutputPreparation());
+
+  ASSERT_TRUE(revocation);
+  EXPECT_EQ(revocation->event, Event::OUTPUT_ADAPTER_CHANGE);
+  EXPECT_EQ(revocation->scopes,
+            Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW | Scope::OUTPUT_TRANSITION);
+  EXPECT_TRUE(revocation->drainOutputShadowMailbox);
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowAuthorization(manager));
+}
+
+TEST(TestRenderManagerOutputShadow, InvalidRevocationFailsClosedWithoutShadowMutation)
+{
+  using Event = KODI::VIDEO::VideoAuthorityRevocationEvent;
+  using Scope = KODI::VIDEO::VideoAuthorityRevocationScope;
+
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+  CTestRenderManagerFlushAccess::SetOutputPreparation(
+      manager, CTestRenderManagerFlushAccess::OutputPreparation());
+  const auto frame = CTestRenderManagerFlushAccess::MakeFrame(
+      1, 706, 0.0, FS_NONE, CTestRenderManagerFlushAccess::BobMethod(),
+      CRenderManager::PresentationRequestType::NORMAL, CTestRenderManagerFlushAccess::SourceState(),
+      CTestRenderManagerFlushAccess::OutputPolicy());
+  ASSERT_TRUE(
+      CTestRenderManagerFlushAccess::SetCurrentAndPublishOutputAuthorization(manager, frame, 1));
+  ASSERT_EQ(CTestRenderManagerFlushAccess::OutputShadowPendingCount(manager), 1U);
+
+  const auto revocation = CTestRenderManagerFlushAccess::RevokeAuthority(
+      manager, {static_cast<Event>(-1), Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW});
+
+  EXPECT_FALSE(revocation);
+  EXPECT_EQ(CTestRenderManagerFlushAccess::OutputShadowPendingCount(manager), 1U);
+}
+
+TEST(TestRenderManagerOutputShadow, RevocationFanoutHooksRunWithOwnershipLocksAvailable)
+{
+  using Event = KODI::VIDEO::VideoAuthorityRevocationEvent;
+  using Scope = KODI::VIDEO::VideoAuthorityRevocationScope;
+
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CRenderManager manager(clock, nullptr);
+  AuthorizeCurrentOutputForRevocationTest(manager, 707);
+  bool preparationUnlocked{false};
+  bool diagnosticUnlocked{false};
+
+  const auto snapshot = CTestRenderManagerFlushAccess::BeginAuthorityRevocation(
+      manager,
+      {Event::COLOR_POLICY_CHANGE,
+       Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW | Scope::POLICY_QUALIFICATION});
+  ASSERT_TRUE(snapshot);
+
+  CTestRenderManagerFlushAccess::DrainOutputShadow(
+      manager,
+      [&]
+      {
+        preparationUnlocked =
+            CTestRenderManagerFlushAccess::PresentationAndShadowLocksAreAvailable(manager);
+      },
+      [&]
+      {
+        diagnosticUnlocked =
+            CTestRenderManagerFlushAccess::PresentationAndShadowLocksAreAvailable(manager);
+      });
+  CTestRenderManagerFlushAccess::ExecuteAuthorityRevocation(manager, *snapshot);
+
+  EXPECT_TRUE(preparationUnlocked);
+  EXPECT_TRUE(diagnosticUnlocked);
+}
+
+TEST(TestRenderManagerOutputShadow, PolicyRevocationRejectsPreparationCopiedOutsideLocks)
+{
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+  CTestRenderManagerFlushAccess::SetOutputPreparation(
+      manager, CTestRenderManagerFlushAccess::OutputPreparation());
+  const auto frame = CTestRenderManagerFlushAccess::MakeFrame(
+      1, 708, 0.0, FS_NONE, CTestRenderManagerFlushAccess::BobMethod(),
+      CRenderManager::PresentationRequestType::NORMAL, CTestRenderManagerFlushAccess::SourceState(),
+      CTestRenderManagerFlushAccess::OutputPolicy());
+  ASSERT_TRUE(
+      CTestRenderManagerFlushAccess::SetCurrentAndPublishOutputAuthorization(manager, frame, 1));
+
+  std::promise<void> preparationEntered;
+  std::promise<void> releasePreparation;
+  auto releaseFuture = releasePreparation.get_future().share();
+  std::thread drain(
+      [&]
+      {
+        CTestRenderManagerFlushAccess::DrainOutputShadow(
+            manager,
+            [&]
+            {
+              preparationEntered.set_value();
+              releaseFuture.wait();
+            });
+      });
+  preparationEntered.get_future().wait();
+
+  auto candidate = CTestRenderManagerFlushAccess::PublishedColorSnapshots(manager);
+  candidate.settings.rendererPreference =
+      candidate.settings.rendererPreference == KODI::VIDEO::RendererPreference::AUTO
+          ? KODI::VIDEO::RendererPreference::DIRECT
+          : KODI::VIDEO::RendererPreference::AUTO;
+  const auto publication =
+      CTestRenderManagerFlushAccess::PublishColorSnapshotsThroughManager(manager, candidate);
+  ASSERT_TRUE(publication.revocation);
+
+  releasePreparation.set_value();
+  drain.join();
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowAuthorization(manager));
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowPending(manager));
 }
 
 TEST(TestRenderManagerOutputShadow, FailedPromotionProducesNoShadowIntent)
