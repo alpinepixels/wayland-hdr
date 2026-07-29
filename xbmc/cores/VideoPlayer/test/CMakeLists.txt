@@ -7,6 +7,7 @@ set(SOURCES TestAudioFrameAdmission.cpp
             TestPresentationTimingSnapshot.cpp
             TestRenderManagerFlush.cpp
             TestLinuxRendererGLColorTranslation.cpp
+            TestVideoAuthorityRevocation.cpp
             TestVideoColorReconfiguration.cpp
             TestVideoColorRenderRequest.cpp
             TestVideoColorRenderExecution.cpp
