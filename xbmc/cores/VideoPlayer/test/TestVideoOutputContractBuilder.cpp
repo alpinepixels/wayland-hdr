@@ -56,7 +56,8 @@ VideoOutputAdapterPreparation PqPreparation()
                           OutputColorTransfer::PQ,
                           OutputColorRange::FULL,
                           OutputPreparationSupport::SUPPORTED,
-                          OutputPreparationSupport::UNSUPPORTED};
+                          OutputPreparationSupport::UNSUPPORTED,
+                          220};
   preparation.target = {23,
                         24,
                         OutputEncoding::PQ_BT2020,
@@ -119,6 +120,7 @@ TEST(TestVideoOutputContractBuilder, BuildsPqContractsFromIndependentAuthorities
   EXPECT_EQ(result.generations.policySettingsGeneration, 13U);
   EXPECT_EQ(result.generations.surfaceAdapterGeneration, 21U);
   EXPECT_EQ(result.generations.metadataAdapterGeneration, 22U);
+  EXPECT_EQ(result.generations.metadataPreparedResourceGeneration, 220U);
   EXPECT_EQ(result.generations.renderTargetAdapterGeneration, 23U);
   EXPECT_EQ(result.generations.executionContextGeneration, 24U);
   EXPECT_EQ(result.generations.guiAdapterGeneration, 25U);
@@ -303,6 +305,10 @@ TEST(TestVideoOutputContractBuilder, RejectsMissingIndependentGenerations)
             VideoOutputContractBuildStatus::MISSING_SURFACE_FACTS);
   preparation = PqPreparation();
   preparation.metadata.generation = 0;
+  EXPECT_EQ(BuildVideoOutputContracts(PqPolicy(), preparation).status,
+            VideoOutputContractBuildStatus::MISSING_METADATA_FACTS);
+  preparation = PqPreparation();
+  preparation.metadata.preparedResourceGeneration = 0;
   EXPECT_EQ(BuildVideoOutputContracts(PqPolicy(), preparation).status,
             VideoOutputContractBuildStatus::MISSING_METADATA_FACTS);
   preparation = PqPreparation();

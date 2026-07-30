@@ -114,6 +114,7 @@ VideoOutputContractBuildResult BuildVideoOutputContracts(
                         policy.settingsGeneration,
                         preparation.surface.generation,
                         preparation.metadata.generation,
+                        preparation.metadata.preparedResourceGeneration,
                         preparation.target.generation,
                         preparation.target.executionContextGeneration,
                         preparation.gui.generation};
@@ -146,7 +147,8 @@ VideoOutputContractBuildResult BuildVideoOutputContracts(
     result.status = VideoOutputContractBuildStatus::MISSING_SURFACE_FACTS;
     return result;
   }
-  if (preparation.metadata.generation == 0)
+  if (preparation.metadata.generation == 0 ||
+      preparation.metadata.preparedResourceGeneration == 0)
   {
     result.status = VideoOutputContractBuildStatus::MISSING_METADATA_FACTS;
     return result;

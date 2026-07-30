@@ -45,6 +45,9 @@ struct OutputImageDescriptionPreparationPublication
   std::optional<OutputColorRange> range;
   OutputPreparationSupport staticMetadata{OutputPreparationSupport::UNSUPPORTED};
   OutputPreparationSupport nativeHlg{OutputPreparationSupport::UNSUPPORTED};
+  // Producer-owned identity of one concrete physical prepared-resource lifetime.
+  // This is neither publication ordering nor normalized semantic identity.
+  uint64_t preparedResourceGeneration{0};
 };
 
 struct VideoRenderTargetPreparationPublication
@@ -129,8 +132,9 @@ class VideoOutputPreparationCollector
 {
 public:
   // publicationGeneration orders producer updates; semanticGeneration identifies normalized
-  // contracts; executionContextGeneration qualifies the renderer context; identity and handle
-  // qualify one exact presentation. None of these authorities may substitute for another.
+  // contracts; preparedResourceGeneration identifies one exact immutable metadata resource;
+  // executionContextGeneration qualifies the renderer context; identity and handle qualify one
+  // exact presentation. None of these authorities may substitute for another.
   [[nodiscard]] OutputPreparationPublicationResult PublishSurface(
       const OutputSurfacePreparationPublication& publication);
   [[nodiscard]] OutputPreparationPublicationResult PublishImageDescription(

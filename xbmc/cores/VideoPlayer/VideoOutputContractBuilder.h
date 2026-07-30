@@ -29,6 +29,7 @@ struct PhysicalOutputSurfacePreparation
 
 struct OutputImageDescriptionPreparation
 {
+  // Collector-owned normalized semantic generation.
   uint64_t generation{0};
   OutputSurfaceEncoding encoding{OutputSurfaceEncoding::SDR};
   OutputColorPrimaries primaries{OutputColorPrimaries::BT709};
@@ -36,6 +37,8 @@ struct OutputImageDescriptionPreparation
   OutputColorRange range{OutputColorRange::FULL};
   OutputPreparationSupport staticMetadata{OutputPreparationSupport::UNSUPPORTED};
   OutputPreparationSupport nativeHlg{OutputPreparationSupport::UNSUPPORTED};
+  // Producer-owned identity of the concrete prepared metadata resource.
+  uint64_t preparedResourceGeneration{0};
 };
 
 struct VideoRenderTargetPreparation
@@ -82,6 +85,7 @@ struct VideoOutputContractGenerations
   uint64_t policySettingsGeneration{0};
   uint64_t surfaceAdapterGeneration{0};
   uint64_t metadataAdapterGeneration{0};
+  uint64_t metadataPreparedResourceGeneration{0};
   uint64_t renderTargetAdapterGeneration{0};
   uint64_t executionContextGeneration{0};
   uint64_t guiAdapterGeneration{0};

@@ -57,16 +57,18 @@ OutputSurfacePreparationPublication Surface(uint64_t generation = 1)
           OutputPreparationSupport::UNSUPPORTED};
 }
 
-OutputImageDescriptionPreparationPublication Metadata(uint64_t generation = 1)
+OutputImageDescriptionPreparationPublication Metadata(uint64_t publicationGeneration = 1,
+                                                      uint64_t resourceGeneration = 101)
 {
-  return {generation,
+  return {publicationGeneration,
           OutputPreparationAvailability::AVAILABLE,
           OutputSurfaceEncoding::PQ,
           OutputColorPrimaries::BT2020,
           OutputColorTransfer::PQ,
           OutputColorRange::FULL,
           OutputPreparationSupport::SUPPORTED,
-          OutputPreparationSupport::UNSUPPORTED};
+          OutputPreparationSupport::UNSUPPORTED,
+          resourceGeneration};
 }
 
 VideoRenderTargetPreparationPublication Target(uint64_t generation = 1,
@@ -314,6 +316,70 @@ TEST(TestVideoOutputPreparationCollector, EqualRepublicationPreservesSemanticGen
   EXPECT_EQ(collector.PublishSurface(changed).semanticGeneration, 2U);
 }
 
+TEST(TestVideoOutputPreparationCollector,
+     MetadataResourceGenerationIsIndependentAndExactlyPropagated)
+{
+  VideoOutputPreparationCollector collector;
+  PublishComplete(collector);
+
+  const auto first = collector.Prepare(Authorization(), PqOutput(), 9);
+  ASSERT_TRUE(first.IsValid());
+  EXPECT_EQ(first.preparation.metadata.generation, 1U);
+  EXPECT_EQ(first.preparation.metadata.preparedResourceGeneration, 101U);
+
+  const auto replacement = collector.PublishImageDescription(Metadata(7, 9001));
+  EXPECT_EQ(replacement.status, OutputPreparationPublicationStatus::UNCHANGED);
+  EXPECT_EQ(replacement.semanticGeneration, 1U);
+
+  const auto prepared = collector.Prepare(Authorization(), PqOutput(), 9);
+  ASSERT_TRUE(prepared.IsValid());
+  EXPECT_EQ(prepared.preparation.metadata.generation, 1U);
+  EXPECT_EQ(prepared.preparation.metadata.preparedResourceGeneration, 9001U);
+}
+
+TEST(TestVideoOutputPreparationCollector,
+     MetadataResourceGenerationValidationIsFailureAtomic)
+{
+  VideoOutputPreparationCollector collector;
+  ASSERT_EQ(collector.PublishImageDescription(Metadata(5, 500)).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+
+  EXPECT_EQ(collector.PublishImageDescription(Metadata(6, 0)).status,
+            OutputPreparationPublicationStatus::INVALID);
+  EXPECT_EQ(collector.PublishImageDescription(Metadata(4, 400)).status,
+            OutputPreparationPublicationStatus::STALE);
+  EXPECT_EQ(collector.PublishImageDescription(Metadata(5, 501)).status,
+            OutputPreparationPublicationStatus::STALE);
+
+  ASSERT_EQ(collector.PublishSurface(Surface()).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  ASSERT_EQ(collector.PublishRenderTarget(Target()).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  ASSERT_EQ(collector.PublishGui(Gui()).status, OutputPreparationPublicationStatus::PUBLISHED);
+  const auto prepared = collector.Prepare(Authorization(), PqOutput(), 9);
+  ASSERT_TRUE(prepared.IsValid());
+  EXPECT_EQ(prepared.preparation.metadata.generation, 1U);
+  EXPECT_EQ(prepared.preparation.metadata.preparedResourceGeneration, 500U);
+}
+
+TEST(TestVideoOutputPreparationCollector,
+     MetadataSemanticChangeAdvancesIndependentlyOfResourceGeneration)
+{
+  VideoOutputPreparationCollector collector;
+  PublishComplete(collector);
+
+  auto changed = Metadata(41, 7001);
+  changed.staticMetadata = OutputPreparationSupport::UNSUPPORTED;
+  const auto publication = collector.PublishImageDescription(changed);
+  EXPECT_EQ(publication.status, OutputPreparationPublicationStatus::PUBLISHED);
+  EXPECT_EQ(publication.semanticGeneration, 2U);
+
+  const auto prepared = collector.Prepare(Authorization(), PqOutput(), 9);
+  ASSERT_TRUE(prepared.IsValid());
+  EXPECT_EQ(prepared.preparation.metadata.generation, 2U);
+  EXPECT_EQ(prepared.preparation.metadata.preparedResourceGeneration, 7001U);
+}
+
 TEST(TestVideoOutputPreparationCollector, ComponentsAdvanceIndependently)
 {
   VideoOutputPreparationCollector collector;
@@ -382,7 +448,7 @@ TEST(TestVideoOutputPreparationCollector, SemanticGenerationExhaustionIsFailureA
     }
     else if (component == 1)
     {
-      auto changed = Metadata(2);
+      auto changed = Metadata(2, 202);
       changed.staticMetadata = OutputPreparationSupport::UNSUPPORTED;
       exhausted = collector.PublishImageDescription(changed);
     }
@@ -411,6 +477,8 @@ TEST(TestVideoOutputPreparationCollector, SemanticGenerationExhaustionIsFailureA
               before.preparation.gui.sdrReferenceWhiteNits);
     EXPECT_EQ(after.preparation.surface.generation, before.preparation.surface.generation);
     EXPECT_EQ(after.preparation.metadata.generation, before.preparation.metadata.generation);
+    EXPECT_EQ(after.preparation.metadata.preparedResourceGeneration,
+              before.preparation.metadata.preparedResourceGeneration);
     EXPECT_EQ(after.preparation.target.generation, before.preparation.target.generation);
     EXPECT_EQ(after.preparation.gui.generation, before.preparation.gui.generation);
   }

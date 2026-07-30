@@ -1793,6 +1793,8 @@ void CRenderManager::DrainOutputShadowMailbox(const std::function<void()>& after
                                                             command.preparation->surface.generation,
                                                             command.preparation->metadata
                                                                 .generation,
+                                                            command.preparation->metadata
+                                                                .preparedResourceGeneration,
                                                             command.preparation->target.generation,
                                                             command.preparation->target
                                                                 .executionContextGeneration,
@@ -1800,13 +1802,15 @@ void CRenderManager::DrainOutputShadowMailbox(const std::function<void()>& after
               : KODI::VIDEO::VideoOutputContractGenerations{};
       CLog::LogF(
           LOGDEBUG,
-          "OUTPUT-SHADOW identity={}:{}:{} handle={} policy={}/{}/{} adapters={}/{}/{}/{}/{} "
+          "OUTPUT-SHADOW identity={}:{}:{} handle={} policy={}/{}/{} "
+          "adapters={}/{}/{}/{}/{}/{} "
           "output={} classification={} reason={} build={}",
           command.authorization.identity.epoch, command.authorization.identity.sequence,
           command.authorization.identity.timelineGeneration,
           command.authorization.handle.ToString(), generations.rendererGeneration,
           generations.displayGeneration, generations.settingsGeneration,
           adapterGenerations.surfaceAdapterGeneration, adapterGenerations.metadataAdapterGeneration,
+          adapterGenerations.metadataPreparedResourceGeneration,
           adapterGenerations.renderTargetAdapterGeneration,
           adapterGenerations.executionContextGeneration, adapterGenerations.guiAdapterGeneration,
           static_cast<int>(generations.desiredOutput.encoding),

@@ -347,7 +347,8 @@ public:
                             sdr ? OutputColorTransfer::SDR : OutputColorTransfer::PQ,
                             OutputColorRange::FULL,
                             OutputPreparationSupport::SUPPORTED,
-                            OutputPreparationSupport::UNSUPPORTED};
+                            OutputPreparationSupport::UNSUPPORTED,
+                            15};
     preparation.target = {6,
                           7,
                           encoding,

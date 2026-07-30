@@ -88,7 +88,8 @@ bool SamePublication(const OutputSurfacePreparationPublication& left,
 bool SamePublication(const OutputImageDescriptionPreparationPublication& left,
                      const OutputImageDescriptionPreparationPublication& right)
 {
-  return SameMetadataSemantics(left, right);
+  return SameMetadataSemantics(left, right) &&
+         left.preparedResourceGeneration == right.preparedResourceGeneration;
 }
 
 bool SamePublication(const VideoRenderTargetPreparationPublication& left,
@@ -124,7 +125,9 @@ bool IsValid(const OutputImageDescriptionPreparationPublication& value)
   return HasCommonValidFields(value) && IsValidEnum(value.encoding) &&
          IsValidEnum(value.primaries) && IsValidEnum(value.transfer) &&
          (!value.range || IsValidEnum(*value.range)) && IsValidEnum(value.staticMetadata) &&
-         IsValidEnum(value.nativeHlg);
+         IsValidEnum(value.nativeHlg) &&
+         (value.availability != OutputPreparationAvailability::AVAILABLE ||
+          value.preparedResourceGeneration != 0);
 }
 
 bool IsValid(const VideoRenderTargetPreparationPublication& value)
@@ -313,10 +316,14 @@ VideoOutputPreparationResult VideoOutputPreparationCollector::Prepare(
                                 m_surface->publication.channelDepth, *m_surface->publication.range,
                                 m_surface->publication.nativeHlg};
   result.preparation.metadata = {
-      m_metadata->semanticGeneration,    m_metadata->publication.encoding,
-      m_metadata->publication.primaries, m_metadata->publication.transfer,
-      *m_metadata->publication.range,    m_metadata->publication.staticMetadata,
-      m_metadata->publication.nativeHlg};
+      m_metadata->semanticGeneration,
+      m_metadata->publication.encoding,
+      m_metadata->publication.primaries,
+      m_metadata->publication.transfer,
+      *m_metadata->publication.range,
+      m_metadata->publication.staticMetadata,
+      m_metadata->publication.nativeHlg,
+      m_metadata->publication.preparedResourceGeneration};
   result.preparation.target = {m_target->semanticGeneration,
                                target.executionContextGeneration,
                                target.encoding,
