@@ -1168,6 +1168,19 @@ CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture(VideoPicture* p
   }
 
   m_bAbortOutput = false;
+  const bool forceNextPicture = m_forceNextPicture;
+
+  if (IsStaleRecoveryPicture(forceNextPicture, m_recoveryBoundaryPts, pPicture->pts))
+  {
+    CLog::Log(LOGWARNING,
+              "VIDEORECOVERY reject stale frame pts={} boundary={} epoch={} sequence={}",
+              pPicture->pts,
+              m_recoveryBoundaryPts,
+              pPicture->identity.epoch,
+              pPicture->identity.sequence);
+
+    return OUTPUT_DROPPED;
+  }
 
   if (m_processInfo.GetVideoStereoMode() != pPicture->stereoMode)
   {
@@ -1215,22 +1228,6 @@ CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture(VideoPicture* p
 
   // calculate the time we need to delay this picture before displaying
   double iPlayingClock, iCurrentClock;
-
-  const bool forceNextPicture = m_forceNextPicture;
-
-  if (forceNextPicture &&
-      m_recoveryBoundaryPts != DVD_NOPTS_VALUE &&
-      pPicture->pts < m_recoveryBoundaryPts)
-  {
-    CLog::Log(LOGWARNING,
-              "VIDEORECOVERY reject stale frame pts={} boundary={} epoch={} sequence={}",
-              pPicture->pts,
-              m_recoveryBoundaryPts,
-              pPicture->identity.epoch,
-              pPicture->identity.sequence);
-
-    return OUTPUT_DROPPED;
-  }
 
   iPlayingClock = m_pClock->GetClock(iCurrentClock, false); // snapshot current clock
 
@@ -1341,6 +1338,15 @@ CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture(VideoPicture* p
                                       presentationRequest, waitOutcome.reservation, colorPolicy);
   if (!submission.Accepted())
   {
+    CLog::LogF(
+        LOGWARNING,
+        "SUBMISSION-DIAG caller result={} resources=free:{}/reservations:{}/retiring:{} "
+        "backendCapacity:{}/producerBlock:{}/admission:{}",
+        static_cast<int>(submission.result), submission.resources.logicalFreeSlots,
+        submission.resources.reservationSlots, submission.resources.retiringLifetimes,
+        static_cast<int>(submission.resources.backendCapacity),
+        static_cast<int>(submission.resources.producerBlock),
+        submission.resources.admissionOpen);
     m_droppingStats.AddOutputDropGain(pPicture->pts, 1);
     return OUTPUT_DROPPED;
   }

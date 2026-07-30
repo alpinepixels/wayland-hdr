@@ -769,6 +769,9 @@ void CRenderManager::FrameMove()
         continue;
       }
 
+      if (slot.physicallyCompletedGeneration == handle.generation)
+        continue;
+
       backendReleaseCandidates.emplace_back(retiringFrame);
     }
 
@@ -802,6 +805,8 @@ void CRenderManager::FrameMove()
 
         if (current.has_value() &&
             !m_slots[frame.handle.index].retirementNotificationPending &&
+            m_slots[frame.handle.index].physicallyCompletedGeneration !=
+                frame.handle.generation &&
             m_backendHandles[frame.handle.index] == frame.handle)
         {
           releaseAuthorized = true;
@@ -2287,17 +2292,18 @@ KODI::VIDEO::VideoColorPolicySnapshots CRenderManager::BuildColorPolicySnapshotC
 
 KODI::VIDEO::VideoColorPolicyResult CRenderManager::ResolveColorPolicy(const VideoPicture& picture)
 {
-  const KODI::VIDEO::VideoColorPolicySnapshots candidate = BuildColorPolicySnapshotCandidate();
-  KODI::VIDEO::VideoColorPolicySnapshots coherentCandidate = candidate;
+  KODI::VIDEO::VideoColorPolicySnapshots coherentCandidate =
+      BuildColorPolicySnapshotCandidate();
+  {
+    std::unique_lock stateLock(m_statelock);
+    if (m_pRenderer)
+      coherentCandidate.renderer = m_pRenderer->GetColorCapabilities();
+  }
+
   KODI::VIDEO::VideoColorPolicySnapshots snapshots;
   std::optional<AuthorityRevocationSnapshot> revocation;
   {
-    std::unique_lock lock(m_presentlock);
-    {
-      std::unique_lock dataLock(m_datalock);
-      if (m_pRenderer)
-        coherentCandidate.renderer = m_pRenderer->GetColorCapabilities();
-    }
+    std::unique_lock presentLock(m_presentlock);
     snapshots = PublishColorPolicySnapshotsLocked(std::move(coherentCandidate), revocation);
   }
   if (revocation)
@@ -2381,6 +2387,77 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
 {
   std::unique_lock lock(m_presentlock);
 
+  auto colorTransport =
+      KODI::VIDEO::ColorPolicyTransportStatus::INVALID_SEMANTIC_DISPOSITION;
+  bool directColorTransport{false};
+  bool qualifiedColorTransport{false};
+  bool rendererObserved{false};
+  bool rendererPresent{false};
+  bool signalSubmissionCalled{false};
+  auto signalSubmission =
+      KODI::VIDEO::ColorOutputSignalSubmissionStatus::REJECTED;
+  bool submitVideoPictureCalled{false};
+  RendererSubmissionResult submission{
+      RendererSubmissionStatus::BACKEND_ERROR,
+      RendererSubmissionDisposition::CALLER_RETAINED};
+  const uint64_t submissionLifecycleGeneration = m_schedulerLifecycleGeneration;
+  bool presentationAuthorized{false};
+
+  const auto rejectSubmission =
+      [&](PictureSubmissionResult result) -> PictureSubmissionOutcome
+  {
+    const auto currentSnapshots = m_colorPolicySnapshotOwner.GetPublished();
+    const uint64_t currentTimelineGeneration = m_dvdClock.GetTimelineGeneration();
+    const PresentationResourceSnapshot resources = GetResourceSnapshotLocked();
+    CLog::LogF(
+        LOGWARNING,
+        "SUBMISSION-DIAG result={} handle={} identity={}:{} timeline={} "
+        "transport=direct:{}/qualified:{}/status:{} policySupplied={}/{}/{} "
+        "policyCurrent={}/{}/{} output={}/{} rendererObserved={} rendererPresent={} signalCalled={} "
+        "signalResult={} submitCalled={} backendStatus={} backendDisposition={} "
+        "semantic=source:{}/disposition:{}/execution:{}/fallbackExecution:{}/reason:{} "
+        "processing=path:{}/reshape:{}/toneMap:{}/dynamicMetadata:{}/colorMap:{}/peakDetection:{} "
+        "outputSignal=decision:{}/equivalence:{} "
+        "presentationAuthorized={} admission={} lifecycle={}/{} "
+        "submissionLifecycleGeneration={} timelineCurrent={} "
+        "authorizationPolicyCurrent={}/{}/{} resources={}/{}/{}/{}/{}/{}",
+        static_cast<int>(result), reservation.handle.ToString(), picture.identity.epoch,
+        picture.identity.sequence, picture.identity.timelineGeneration, directColorTransport,
+        qualifiedColorTransport, static_cast<int>(colorTransport),
+        colorPolicy.rendererGeneration, colorPolicy.displayGeneration,
+        colorPolicy.settingsGeneration,
+        currentSnapshots ? currentSnapshots->renderer.generation : 0,
+        currentSnapshots ? currentSnapshots->display.generation : 0,
+        currentSnapshots ? currentSnapshots->settings.generation : 0,
+        static_cast<int>(colorPolicy.desiredOutput.encoding),
+        static_cast<int>(colorPolicy.desiredOutput.mode), rendererObserved, rendererPresent,
+        signalSubmissionCalled, static_cast<int>(signalSubmission),
+        submitVideoPictureCalled, static_cast<int>(submission.status),
+        static_cast<int>(submission.disposition),
+        static_cast<int>(picture.sourceColorState.classification),
+        static_cast<int>(colorPolicy.disposition), static_cast<int>(colorPolicy.execution),
+        static_cast<int>(colorPolicy.safeFallbackExecution),
+        static_cast<int>(colorPolicy.reason), static_cast<int>(colorPolicy.processing.path),
+        static_cast<int>(colorPolicy.processing.dolbyVisionReshape),
+        static_cast<int>(colorPolicy.processing.toneMap),
+        static_cast<int>(colorPolicy.processing.dynamicMetadata),
+        static_cast<int>(colorPolicy.processing.colorMap.mode),
+        static_cast<int>(colorPolicy.processing.colorMap.peakDetection),
+        static_cast<int>(colorPolicy.desiredOutput.outputSignal.decision),
+        static_cast<int>(colorPolicy.desiredOutput.outputSignal.equivalence),
+        presentationAuthorized,
+        m_acceptingPresentations, static_cast<int>(m_schedulerLifecycle),
+        m_schedulerLifecycleGeneration, submissionLifecycleGeneration,
+        currentTimelineGeneration,
+        currentSnapshots ? currentSnapshots->renderer.generation : 0,
+        currentSnapshots ? currentSnapshots->display.generation : 0,
+        currentSnapshots ? currentSnapshots->settings.generation : 0,
+        resources.logicalFreeSlots, resources.reservationSlots,
+        resources.retiringLifetimes, static_cast<int>(resources.backendCapacity),
+        static_cast<int>(resources.producerBlock), resources.admissionOpen);
+    return {result, resources};
+  };
+
   const auto cancelExactReservation = [this, &reservation] {
     if (!reservation.IsValid())
       return false;
@@ -2405,7 +2482,7 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
       m_schedulerLifecycle != KODI::VIDEO::PresentationLifecycleState::RUNNING)
   {
     cancelExactReservation();
-    return {PictureSubmissionResult::ADMISSION_CLOSED, GetResourceSnapshotLocked()};
+    return rejectSubmission(PictureSubmissionResult::ADMISSION_CLOSED);
   }
 
   if (!picture.identity.IsPresentationAdmissible())
@@ -2416,7 +2493,7 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
                picture.identity.epoch, picture.identity.sequence,
                picture.identity.timelineGeneration);
     cancelExactReservation();
-    return {PictureSubmissionResult::INVALID_IDENTITY, GetResourceSnapshotLocked()};
+    return rejectSubmission(PictureSubmissionResult::INVALID_IDENTITY);
   }
 
   // WaitForBuffer returns an invalid reservation only when an already queued
@@ -2442,7 +2519,7 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
                reservation.handle.ToString(), picture.identity.epoch, picture.identity.sequence,
                picture.identity.timelineGeneration);
     cancelExactReservation();
-    return {PictureSubmissionResult::STALE_RESERVATION, GetResourceSnapshotLocked()};
+    return rejectSubmission(PictureSubmissionResult::STALE_RESERVATION);
   }
 
   const RenderFrameHandle handle = reservation.handle;
@@ -2456,7 +2533,7 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
   {
     CLog::LogF(LOGERROR, "SLOTREGISTRY refusing stale presentation reservation handle={}",
                handle.ToString());
-    return {PictureSubmissionResult::STALE_RESERVATION, GetResourceSnapshotLocked()};
+    return rejectSubmission(PictureSubmissionResult::STALE_RESERVATION);
   }
 
   if (!picture.sourceColorState.IsStructurallyValid())
@@ -2467,7 +2544,7 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
                handle.ToString(), picture.identity.epoch, picture.identity.sequence,
                picture.identity.timelineGeneration);
     CancelSubmission(*reservedFrame);
-    return {PictureSubmissionResult::INVALID_SOURCE_COLOR_STATE, GetResourceSnapshotLocked()};
+    return rejectSubmission(PictureSubmissionResult::INVALID_SOURCE_COLOR_STATE);
   }
 
   const auto publishedSnapshots = m_colorPolicySnapshotOwner.GetPublished();
@@ -2485,27 +2562,26 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
         publishedSnapshots ? publishedSnapshots->display.generation : 0,
         publishedSnapshots ? publishedSnapshots->settings.generation : 0);
     CancelSubmission(*reservedFrame);
-    return {PictureSubmissionResult::STALE_COLOR_POLICY, GetResourceSnapshotLocked()};
+    return rejectSubmission(PictureSubmissionResult::STALE_COLOR_POLICY);
   }
 
-  const auto colorTransport =
-      KODI::VIDEO::ValidateColorPolicyTransport(picture.sourceColorState, colorPolicy);
+  colorTransport = KODI::VIDEO::ValidateColorPolicyTransport(picture.sourceColorState, colorPolicy);
   if (colorTransport == KODI::VIDEO::ColorPolicyTransportStatus::VALID_REJECT)
   {
     CancelSubmission(*reservedFrame);
-    return {PictureSubmissionResult::COLOR_POLICY_REJECTED, GetResourceSnapshotLocked()};
+    return rejectSubmission(PictureSubmissionResult::COLOR_POLICY_REJECTED);
   }
 
-  const bool directColorTransport =
+  directColorTransport =
       colorTransport == KODI::VIDEO::ColorPolicyTransportStatus::VALID_DIRECT ||
       colorTransport == KODI::VIDEO::ColorPolicyTransportStatus::VALID_SAFE_FALLBACK_DIRECT;
-  const bool qualifiedColorTransport =
+  qualifiedColorTransport =
       colorTransport == KODI::VIDEO::ColorPolicyTransportStatus::VALID_QUALIFIED ||
       colorTransport == KODI::VIDEO::ColorPolicyTransportStatus::VALID_SAFE_FALLBACK_QUALIFIED;
   if (!directColorTransport && !qualifiedColorTransport)
   {
     CancelSubmission(*reservedFrame);
-    return {PictureSubmissionResult::INCONSISTENT_COLOR_POLICY, GetResourceSnapshotLocked()};
+    return rejectSubmission(PictureSubmissionResult::INCONSISTENT_COLOR_POLICY);
   }
 
   const PresentationFrame submittingFrame = PresentationFrame::Create(
@@ -2545,20 +2621,14 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
             *renderRequest, submittingFrame.handle, submittingFrame.identity))
     {
       CancelSubmission(*reservedFrame);
-      return {PictureSubmissionResult::INVALID_COLOR_RENDER_REQUEST,
-              GetResourceSnapshotLocked()};
+      return rejectSubmission(PictureSubmissionResult::INVALID_COLOR_RENDER_REQUEST);
     }
   }
 
   m_backendHandles[index] = handle;
-  const uint64_t submissionLifecycleGeneration = m_schedulerLifecycleGeneration;
-
   reservationLease.Release();
   lock.unlock();
 
-  RendererSubmissionResult submission{
-      RendererSubmissionStatus::BACKEND_ERROR,
-      RendererSubmissionDisposition::CALLER_RETAINED};
   bool wantsDoublePass{false};
 
   {
@@ -2568,13 +2638,16 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
     {
       std::unique_lock stateLock(m_statelock);
       renderer = m_pRenderer;
+      rendererObserved = true;
+      rendererPresent = renderer != nullptr;
     }
 
     if (renderer)
     {
       wantsDoublePass = renderer->WantsDoublePass();
 
-      const auto signalSubmission =
+      signalSubmissionCalled = true;
+      signalSubmission =
           renderer->SubmitColorOutputSignal(submittingFrame.colorPolicy.desiredOutput);
       const bool signalAccepted =
           signalSubmission == KODI::VIDEO::ColorOutputSignalSubmissionStatus::ACCEPTED;
@@ -2585,9 +2658,15 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
       if (signalAccepted || legacyDirectCompatibility)
       {
         if (directColorTransport)
+        {
+          submitVideoPictureCalled = true;
           submission = renderer->SubmitVideoPicture(picture, handle);
+        }
         else
+        {
+          submitVideoPictureCalled = true;
           submission = renderer->SubmitVideoPicture(picture, handle, *renderRequest);
+        }
       }
       else
       {
@@ -2621,8 +2700,7 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
     m_acceptingPresentations = false;
     SetSchedulerLifecycleLocked(KODI::VIDEO::PresentationLifecycleState::SHUTDOWN);
     m_presentevent.notifyAll();
-    return {PictureSubmissionResult::OWNERSHIP_TRANSITION_REJECTED,
-            GetResourceSnapshotLocked()};
+    return rejectSubmission(PictureSubmissionResult::OWNERSHIP_TRANSITION_REJECTED);
   }
 
   // An exact lifetime may already be RETIRING if presentation authorisation
@@ -2638,8 +2716,7 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
     if (submission.disposition == RendererSubmissionDisposition::CALLER_RETAINED &&
         !ReleaseRetiringFrame(reconciled))
     {
-      return {PictureSubmissionResult::OWNERSHIP_TRANSITION_REJECTED,
-              GetResourceSnapshotLocked()};
+      return rejectSubmission(PictureSubmissionResult::OWNERSHIP_TRANSITION_REJECTED);
     }
 
     CLog::LogF(LOGDEBUG,
@@ -2650,8 +2727,7 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
                    ? "backend-retained"
                    : "caller-retained");
 
-    return {PictureSubmissionResult::PRESENTATION_AUTHORIZATION_REVOKED,
-            GetResourceSnapshotLocked()};
+    return rejectSubmission(PictureSubmissionResult::PRESENTATION_AUTHORIZATION_REVOKED);
   }
 
   if (submission.status != RendererSubmissionStatus::ACCEPTED)
@@ -2693,13 +2769,12 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
           submittingFrame.ToString());
     }
 
-    return {ClassifySubmissionResult(submission.status),
-            GetResourceSnapshotLocked()};
+    return rejectSubmission(ClassifySubmissionResult(submission.status));
   }
 
   const uint64_t currentTimelineGeneration = m_dvdClock.GetTimelineGeneration();
   const auto currentSnapshots = m_colorPolicySnapshotOwner.GetPublished();
-  const bool presentationAuthorized =
+  presentationAuthorized =
       m_acceptingPresentations &&
       m_schedulerLifecycle == KODI::VIDEO::PresentationLifecycleState::RUNNING &&
       m_schedulerLifecycleGeneration == submissionLifecycleGeneration &&
@@ -2735,8 +2810,7 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
                  "SLOTREGISTRY failed to reconcile revoked presentation authorisation "
                  "handle={}",
                  handle.ToString());
-      return {PictureSubmissionResult::OWNERSHIP_TRANSITION_REJECTED,
-              GetResourceSnapshotLocked()};
+      return rejectSubmission(PictureSubmissionResult::OWNERSHIP_TRANSITION_REJECTED);
     }
 
     CLog::LogF(
@@ -2759,8 +2833,7 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
             : "caller-retained");
 
     m_presentevent.notifyAll();
-    return {PictureSubmissionResult::PRESENTATION_AUTHORIZATION_REVOKED,
-            GetResourceSnapshotLocked()};
+    return rejectSubmission(PictureSubmissionResult::PRESENTATION_AUTHORIZATION_REVOKED);
   }
 
   submissionDisposition = submission.disposition;
@@ -2847,7 +2920,7 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
     }
 
     m_presentevent.notifyAll();
-    return {PictureSubmissionResult::OWNERSHIP_TRANSITION_REJECTED, GetResourceSnapshotLocked()};
+    return rejectSubmission(PictureSubmissionResult::OWNERSHIP_TRANSITION_REJECTED);
   }
 
   m_playerPort->UpdateRenderBuffers(m_queued.size(), CountSlots(RenderSlotState::RETIRING),
@@ -4386,12 +4459,15 @@ void CRenderManager::CommitSlotTransition(const PresentationFrame& frame,
     slot.presentation.reset();
     slot.retirementReason = RendererRetirementReason::NONE;
     slot.retirementNotificationPending = false;
+    slot.physicallyCompletedGeneration = 0;
     slot.retireRequestedLogged = false;
     slot.retirePendingLogged = false;
   }
   else
   {
     slot.presentation = frame;
+    if (next == RenderSlotState::SUBMITTING)
+      slot.physicallyCompletedGeneration = 0;
   }
 
   switch (next)
@@ -4456,6 +4532,7 @@ void CRenderManager::CommitSlotRetirement(const PresentationFrame& frame,
 
   slot.retirementReason = reason;
   slot.retirementNotificationPending = true;
+  slot.physicallyCompletedGeneration = 0;
 
   CLog::LogF(
       LOGDEBUG,
@@ -4833,6 +4910,23 @@ CRenderManager::OwnershipValidationResult CRenderManager::ValidateSlotRegistry()
                  "retirementReason={}",
                  index, static_cast<int>(slot.state),
                  RetirementReasonName(slot.retirementReason));
+      result.Record(OwnershipValidationFailure::REGISTRY);
+    }
+
+    if (slot.physicallyCompletedGeneration != 0 &&
+        (!retiring || !slot.presentation.has_value() ||
+         slot.presentation->handle.generation !=
+             slot.physicallyCompletedGeneration ||
+         slot.presentation->submissionDisposition !=
+             RendererSubmissionDisposition::BACKEND_RETAINED))
+    {
+      CLog::LogF(
+          LOGERROR,
+          "SLOTREGISTRY physical completion invariant failed slot={} state={} "
+          "completedGeneration={} presentation={}",
+          index, static_cast<int>(slot.state),
+          slot.physicallyCompletedGeneration,
+          slot.presentation.has_value() ? slot.presentation->ToString() : "none");
       result.Record(OwnershipValidationFailure::REGISTRY);
     }
 
@@ -5294,7 +5388,8 @@ void CRenderManager::DeliverRendererRetirementNotifications(
                RetirementReasonName(notification.reason));
 
     if (current->submissionDisposition ==
-        RendererSubmissionDisposition::CALLER_RETAINED)
+            RendererSubmissionDisposition::CALLER_RETAINED ||
+        slot.physicallyCompletedGeneration == handle.generation)
     {
       CLog::Log(LOGDEBUG,
                 "COLOR-RETIRE handle={} identity={}:{}:{} requested=yes "
@@ -5337,7 +5432,7 @@ void CRenderManager::CompleteRetiringFramesFromFlushResult(
 {
   for (int index = 1; index < m_QueueSize; ++index)
   {
-    const RenderSlotRecord& slot = m_slots[index];
+    RenderSlotRecord& slot = m_slots[index];
 
     if (slot.state != RenderSlotState::RETIRING)
       continue;
@@ -5353,6 +5448,13 @@ void CRenderManager::CompleteRetiringFramesFromFlushResult(
     const PresentationFrame retiringFrame = *slot.presentation;
     const RenderFrameHandle handle = retiringFrame.handle;
 
+    if (retiringFrame.submissionDisposition ==
+            RendererSubmissionDisposition::BACKEND_RETAINED &&
+        IsFlushSlotComplete(result, handle))
+    {
+      slot.physicallyCompletedGeneration = handle.generation;
+    }
+
     if (slot.retirementNotificationPending)
     {
       CLog::LogF(
@@ -5364,7 +5466,7 @@ void CRenderManager::CompleteRetiringFramesFromFlushResult(
 
     if (retiringFrame.submissionDisposition ==
             RendererSubmissionDisposition::BACKEND_RETAINED &&
-        !IsFlushSlotComplete(result, handle))
+        slot.physicallyCompletedGeneration != handle.generation)
     {
       CLog::LogF(LOGWARNING,
                  "FLUSHRECONCILE retained incomplete RETIRING frame={}",
@@ -5490,13 +5592,18 @@ void CRenderManager::InvalidateBackendHandle(const RenderFrameHandle& handle)
     return;
 
   if (m_backendHandles[handle.index] == handle)
+  {
     m_backendHandles[handle.index] = {};
+    m_slots[handle.index].physicallyCompletedGeneration = 0;
+  }
 }
 
 void CRenderManager::InvalidateAllBackendHandles()
 {
   for (auto& handle : m_backendHandles)
     handle = {};
+  for (auto& slot : m_slots)
+    slot.physicallyCompletedGeneration = 0;
 }
 
 void CRenderManager::LogPresentationState(const char* reason)

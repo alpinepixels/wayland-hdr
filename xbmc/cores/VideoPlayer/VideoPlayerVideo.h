@@ -26,6 +26,14 @@
 #define DROP_VERYLATE 2
 #define DROP_BUFFER_LEVEL 4
 
+constexpr bool IsStaleRecoveryPicture(bool forceNextPicture,
+                                      double recoveryBoundaryPts,
+                                      double picturePts)
+{
+  return forceNextPicture && recoveryBoundaryPts != DVD_NOPTS_VALUE &&
+         picturePts < recoveryBoundaryPts;
+}
+
 class CDemuxStreamVideo;
 
 class CDroppingStats

@@ -812,6 +812,8 @@ CVideoPlayer::CVideoPlayer(IPlayerCallback& callback)
 
 CVideoPlayer::~CVideoPlayer()
 {
+  if (m_platformAuthorityInvalidationRegistration)
+    CLog::LogF(LOGDEBUG, "WAYLAND-AUTHORITY video registration reset");
   m_platformAuthorityInvalidationRegistration.reset();
 
   if (auto system = CServiceBroker::GetWinSystem(); system != nullptr)

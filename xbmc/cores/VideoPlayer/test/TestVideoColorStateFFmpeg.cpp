@@ -532,6 +532,41 @@ TEST(TestVideoColorStateFFmpeg, ReorderedPicturesKeepIdentityAndExactMetadataTog
   EXPECT_EQ(output.sourceColorState.layout.pixelFormat, AV_PIX_FMT_NV12);
 }
 
+TEST(TestVideoColorStateFFmpeg, UnspecifiedSourceClassificationIsNotLostDuringPictureHandoff)
+{
+  FrameContext input;
+  input.frame->color_primaries = AVCOL_PRI_UNSPECIFIED;
+  input.frame->color_trc = AVCOL_TRC_UNSPECIFIED;
+  input.frame->colorspace = AVCOL_SPC_UNSPECIFIED;
+  input.codec->color_primaries = AVCOL_PRI_UNSPECIFIED;
+  input.codec->color_trc = AVCOL_TRC_UNSPECIFIED;
+  input.codec->colorspace = AVCOL_SPC_UNSPECIFIED;
+  input.stream.colorPrimaries = AVCOL_PRI_UNSPECIFIED;
+  input.stream.colorTransferCharacteristic = AVCOL_TRC_UNSPECIFIED;
+  input.stream.colorSpace = AVCOL_SPC_UNSPECIFIED;
+
+  VideoPicture decoderPicture;
+  decoderPicture.sourceColorState =
+      BuildVideoSourceColorState(*input.frame, *input.codec, input.stream);
+  ASSERT_EQ(decoderPicture.sourceColorState.classification,
+            VideoSourceClassification::UNKNOWN);
+  ASSERT_TRUE(decoderPicture.sourceColorState.IsStructurallyValid());
+
+  VideoPicture playerPicture;
+  playerPicture.CopyRef(decoderPicture);
+  decoderPicture.ResetFrameMetadata();
+  EXPECT_EQ(playerPicture.sourceColorState.classification,
+            VideoSourceClassification::UNKNOWN);
+  EXPECT_TRUE(playerPicture.sourceColorState.IsStructurallyValid());
+
+  VideoPicture hardwarePicture;
+  hardwarePicture.SetParams(playerPicture);
+  playerPicture.ResetFrameMetadata();
+  EXPECT_EQ(hardwarePicture.sourceColorState.classification,
+            VideoSourceClassification::UNKNOWN);
+  EXPECT_TRUE(hardwarePicture.sourceColorState.IsStructurallyValid());
+}
+
 TEST(TestVideoColorStateFFmpeg, IngestedFormattingRemainsConcise)
 {
   FrameContext input;

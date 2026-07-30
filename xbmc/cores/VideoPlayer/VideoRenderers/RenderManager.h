@@ -619,6 +619,7 @@ protected:
     std::optional<PresentationFrame> presentation;
     RendererRetirementReason retirementReason{RendererRetirementReason::NONE};
     bool retirementNotificationPending{false};
+    uint64_t physicallyCompletedGeneration{0};
     bool retireRequestedLogged{false};
     bool retirePendingLogged{false};
   };

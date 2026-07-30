@@ -21,6 +21,7 @@ set(SOURCES TestAudioFrameAdmission.cpp
             TestVideoOutputShadow.cpp
             TestVideoPicture.cpp
             TestVideoPlayer.cpp
-            TestVideoPlayerAudioTimelineAdmission.cpp)
+            TestVideoPlayerAudioTimelineAdmission.cpp
+            TestVideoPlayerVideoRecovery.cpp)
 
 core_add_test_library(videoplayer_test)

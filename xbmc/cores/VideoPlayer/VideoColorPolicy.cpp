@@ -320,26 +320,29 @@ bool IsSafeFallbackDirectValid(const VideoSourceColorState& source,
                                const VideoColorPolicyResult& policy)
 {
   if (policy.processing.path != ProcessingPath::DIRECT ||
-      !HasNoDirectExecutionFallback(policy.processing) ||
-      policy.desiredOutput.encoding != OutputEncoding::PQ_BT2020 ||
-      policy.desiredOutput.mode != VideoOutputMode::HDR_PQ)
+      !HasNoDirectExecutionFallback(policy.processing))
     return false;
 
   switch (source.classification)
   {
+    case VideoSourceClassification::UNKNOWN:
+      return policy.desiredOutput.encoding == OutputEncoding::SDR_BT709 &&
+             policy.desiredOutput.mode == VideoOutputMode::SDR;
     case VideoSourceClassification::HDR10_PLUS:
-      return policy.processing.dynamicMetadata == DynamicMetadataMode::NONE ||
-             policy.processing.dynamicMetadata == DynamicMetadataMode::RETAIN_ONLY;
+      return policy.desiredOutput.encoding == OutputEncoding::PQ_BT2020 &&
+             policy.desiredOutput.mode == VideoOutputMode::HDR_PQ &&
+             (policy.processing.dynamicMetadata == DynamicMetadataMode::NONE ||
+              policy.processing.dynamicMetadata == DynamicMetadataMode::RETAIN_ONLY);
     case VideoSourceClassification::DOLBY_VISION_PROFILE_7:
     case VideoSourceClassification::DOLBY_VISION_PROFILE_8_1:
     case VideoSourceClassification::DOLBY_VISION_UNSUPPORTED:
-      return source.dolbyVision &&
+      return policy.desiredOutput.encoding == OutputEncoding::PQ_BT2020 &&
+             policy.desiredOutput.mode == VideoOutputMode::HDR_PQ && source.dolbyVision &&
              source.dolbyVision->baseLayerCompatibility ==
                  DolbyVisionBaseLayerCompatibility::HDR10_COMPATIBLE &&
              (policy.processing.dolbyVisionReshape == DolbyVisionReshapeMode::NONE ||
               policy.processing.dolbyVisionReshape == DolbyVisionReshapeMode::OPTIONAL_SKIP) &&
              policy.processing.dynamicMetadata != DynamicMetadataMode::PROCESS;
-    case VideoSourceClassification::UNKNOWN:
     case VideoSourceClassification::CONTRADICTORY:
     case VideoSourceClassification::SDR:
     case VideoSourceClassification::HDR10:
@@ -437,8 +440,7 @@ ColorPolicyTransportStatus ValidateColorPolicyTransport(
     return ColorPolicyTransportStatus::INVALID_OUTPUT_EQUIVALENCE;
 
   if (policy.execution != ColorExecutionDisposition::REJECT &&
-      (source.classification == VideoSourceClassification::UNKNOWN ||
-       source.classification == VideoSourceClassification::CONTRADICTORY))
+      source.classification == VideoSourceClassification::CONTRADICTORY)
     return ColorPolicyTransportStatus::INVALID_OUTPUT_EQUIVALENCE;
   if (policy.execution != ColorExecutionDisposition::REJECT &&
       !IsDirectOutputSignalingCoherent(policy.desiredOutput))
@@ -538,8 +540,14 @@ VideoColorPolicyResult ResolveVideoColorPolicy(const VideoColorPolicyInput& inpu
   switch (source.classification)
   {
     case VideoSourceClassification::UNKNOWN:
-      return RejectResult(source, renderer, display, settings, PolicyDisposition::UNSUPPORTED,
-                          PolicyReason::UNKNOWN_SOURCE);
+      if (opaque || !IsImportable(renderer, scanMode))
+        return RejectResult(source, renderer, display, settings, PolicyDisposition::UNSUPPORTED,
+                            opaque ? PolicyReason::NATIVE_PLATFORM_REQUIRED
+                                   : ImportFailureReason(scanMode));
+      return Result(source, renderer, display, settings, PolicyDisposition::SAFE_FALLBACK,
+                    ColorExecutionDisposition::SAFE_FALLBACK,
+                    SafeFallbackExecution::DIRECT_PRESENTATION, PolicyReason::UNKNOWN_SOURCE,
+                    {ProcessingPath::DIRECT}, OutputEncoding::SDR_BT709);
 
     case VideoSourceClassification::CONTRADICTORY:
       break;

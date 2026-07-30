@@ -192,6 +192,25 @@ TEST(TestVideoColorPolicyTransport, RejectIsFailClosedByDefault)
             ColorPolicyTransportStatus::VALID_REJECT);
 }
 
+TEST(TestVideoColorPolicyTransport, NumericDiagnosticsDistinguishRejectFromInvalidSemantics)
+{
+  EXPECT_EQ(static_cast<int>(ColorPolicyTransportStatus::VALID_REJECT), 4);
+  EXPECT_EQ(static_cast<int>(ColorPolicyTransportStatus::INVALID_SEMANTIC_DISPOSITION), 5);
+
+  VideoColorPolicyResult omittedExecution;
+  omittedExecution.disposition = PolicyDisposition::SUPPORTED;
+  omittedExecution.processing.path = ProcessingPath::DIRECT;
+  omittedExecution.desiredOutput.encoding = OutputEncoding::PQ_BT2020;
+  omittedExecution.desiredOutput.mode = VideoOutputMode::HDR_PQ;
+  omittedExecution.desiredOutput.renderTarget.peakLuminanceNits = 1000.0F;
+  omittedExecution.desiredOutput.renderTarget.luminanceSource =
+      HdrOutputLuminanceSource::PLATFORM_FALLBACK;
+
+  EXPECT_EQ(ValidateColorPolicyTransport(
+                Source(VideoSourceClassification::HDR10), omittedExecution),
+            ColorPolicyTransportStatus::INVALID_SEMANTIC_DISPOSITION);
+}
+
 TEST(TestVideoColorPolicyTransport, DirectRequiresEquivalentSignalAndNoProcessing)
 {
   VideoColorPolicyResult policy;
@@ -234,7 +253,7 @@ TEST(TestVideoColorPolicyTransport, DirectRequiresEquivalentSignalAndNoProcessin
             ColorPolicyTransportStatus::INVALID_OUTPUT_EQUIVALENCE);
 }
 
-TEST(TestVideoColorPolicyTransport, UnknownSourceCannotProveDirectSignaling)
+TEST(TestVideoColorPolicyTransport, UnknownSourceUsesOnlyExplicitNonEquivalentSafeFallback)
 {
   auto source = Source(VideoSourceClassification::UNKNOWN);
   VideoColorPolicyResult policy;
@@ -249,7 +268,17 @@ TEST(TestVideoColorPolicyTransport, UnknownSourceCannotProveDirectSignaling)
   EXPECT_EQ(ValidateColorPolicyTransport(source, policy),
             ColorPolicyTransportStatus::INVALID_OUTPUT_EQUIVALENCE);
 
-  source.encoding.transfer = AVCOL_TRC_UNSPECIFIED;
+  policy.disposition = PolicyDisposition::SAFE_FALLBACK;
+  policy.execution = ColorExecutionDisposition::SAFE_FALLBACK;
+  policy.safeFallbackExecution = SafeFallbackExecution::DIRECT_PRESENTATION;
+  policy.reason = PolicyReason::UNKNOWN_SOURCE;
+  EXPECT_EQ(policy.desiredOutput.outputSignal.decision, OutputStaticMetadataDecision::OMIT);
+  EXPECT_EQ(policy.desiredOutput.outputSignal.equivalence,
+            OutputMetadataEquivalence::NOT_PROVEN);
+  EXPECT_EQ(ValidateColorPolicyTransport(source, policy),
+            ColorPolicyTransportStatus::VALID_SAFE_FALLBACK_DIRECT);
+
+  policy.desiredOutput.outputSignal.equivalence = OutputMetadataEquivalence::PROVEN_SOURCE;
   EXPECT_EQ(ValidateColorPolicyTransport(source, policy),
             ColorPolicyTransportStatus::INVALID_OUTPUT_EQUIVALENCE);
 }
@@ -328,12 +357,33 @@ TEST(TestVideoColorPolicy, InvalidInputsAreTyped)
       PolicyReason::INVALID_SETTINGS_GENERATION);
 }
 
-TEST(TestVideoColorPolicy, UnknownAndContradictoryAreUnsupported)
+TEST(TestVideoColorPolicy, UnknownUsesLegacyCompatibleFallbackWithoutSemanticEquivalence)
 {
   const auto unknown = Resolve(Source(VideoSourceClassification::UNKNOWN));
+  EXPECT_EQ(unknown.disposition, PolicyDisposition::SAFE_FALLBACK);
+  EXPECT_EQ(unknown.execution, ColorExecutionDisposition::SAFE_FALLBACK);
+  EXPECT_EQ(unknown.safeFallbackExecution, SafeFallbackExecution::DIRECT_PRESENTATION);
+  EXPECT_EQ(unknown.reason, PolicyReason::UNKNOWN_SOURCE);
+  EXPECT_EQ(unknown.processing.path, ProcessingPath::DIRECT);
+  EXPECT_EQ(unknown.desiredOutput.encoding, OutputEncoding::SDR_BT709);
+  EXPECT_EQ(unknown.desiredOutput.mode, VideoOutputMode::SDR);
+  EXPECT_EQ(unknown.desiredOutput.outputSignal.decision, OutputStaticMetadataDecision::OMIT);
+  EXPECT_EQ(unknown.desiredOutput.outputSignal.equivalence,
+            OutputMetadataEquivalence::NOT_PROVEN);
+}
+
+TEST(TestVideoColorPolicy, UnknownRejectsWhenProgressiveImportIsUnavailable)
+{
+  auto renderer = Renderer();
+  renderer.sourceImport = SourceImportCapability::UNSUPPORTED;
+  const auto unknown = Resolve(Source(VideoSourceClassification::UNKNOWN), renderer);
   EXPECT_EQ(unknown.disposition, PolicyDisposition::UNSUPPORTED);
   EXPECT_EQ(unknown.execution, ColorExecutionDisposition::REJECT);
-  EXPECT_EQ(unknown.reason, PolicyReason::UNKNOWN_SOURCE);
+  EXPECT_EQ(unknown.reason, PolicyReason::SOURCE_IMPORT_UNAVAILABLE);
+}
+
+TEST(TestVideoColorPolicy, ContradictorySourceRemainsUnsupported)
+{
   EXPECT_EQ(Resolve(Source(VideoSourceClassification::CONTRADICTORY)).reason,
             PolicyReason::CONTRADICTORY_SOURCE);
 }
