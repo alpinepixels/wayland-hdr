@@ -1,0 +1,251 @@
+/*
+ *  Copyright (C) 2026 Team Kodi
+ *  SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#pragma once
+
+#include "cores/VideoPlayer/VideoOutputCoordinator.h"
+
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <mutex>
+
+namespace KODI::WINDOWING::WAYLAND
+{
+
+struct WaylandImageDescriptionRequestQualification
+{
+  uint64_t requestGeneration{0};
+  uint64_t qualificationGeneration{0};
+
+  [[nodiscard]] bool IsValid() const
+  {
+    return requestGeneration != 0 && qualificationGeneration != 0;
+  }
+};
+
+struct WaylandImageDescriptionPreparationRequest
+{
+  uint64_t bindingGeneration{0};
+  uint64_t surfaceLifetimeToken{0};
+  KODI::VIDEO::OutputImageDescriptionContract parameters;
+  WaylandImageDescriptionRequestQualification qualification;
+
+  [[nodiscard]] bool IsValid() const;
+};
+
+enum class WaylandImageDescriptionPreparationState
+{
+  ABSENT,
+  PREPARING,
+  READY,
+  FAILED,
+  RETIRING,
+  COMPLETE,
+};
+
+enum class WaylandImageDescriptionCallbackResult
+{
+  ACCEPTED,
+  DUPLICATE,
+  CLEANUP_ONLY,
+  STALE,
+  OWNER_EXPIRED,
+};
+
+enum class WaylandImageDescriptionFailureDisposition
+{
+  CLEANUP_REQUIRED,
+  TERMINAL_PHYSICAL_COMPLETE,
+};
+
+struct WaylandImageDescriptionPreparationSnapshot
+{
+  WaylandImageDescriptionPreparationState state{WaylandImageDescriptionPreparationState::ABSENT};
+  uint64_t preparedResourceGeneration{0};
+  WaylandImageDescriptionPreparationRequest request;
+  uint32_t physicalCompletionCount{0};
+};
+
+struct WaylandImageDescriptionPhysicalCompletionSnapshot
+{
+  uint64_t preparedResourceGeneration{0};
+  bool retirementRequested{false};
+  bool complete{false};
+  uint32_t completionCount{0};
+};
+
+// This record is the observation boundary for physical lifetime completion. It is keyed by the
+// prepared resource generation and may outlive the logical preparation. It owns no activation
+// authority and cannot cancel work.
+class CWaylandImageDescriptionPhysicalCompletionRecord
+{
+public:
+  [[nodiscard]] WaylandImageDescriptionPhysicalCompletionSnapshot GetSnapshot() const;
+
+private:
+  friend class CWaylandImageDescriptionPhysicalLifetime;
+  friend class CWaylandImageDescriptionPreparationFactory;
+
+  explicit CWaylandImageDescriptionPhysicalCompletionRecord(uint64_t generation)
+    : m_preparedResourceGeneration(generation)
+  {
+  }
+
+  void MarkRetirementRequested();
+  [[nodiscard]] bool MarkComplete();
+
+  const uint64_t m_preparedResourceGeneration;
+  mutable std::mutex m_mutex;
+  bool m_retirementRequested{false};
+  bool m_complete{false};
+  uint32_t m_completionCount{0};
+};
+
+class CWaylandImageDescriptionPreparation;
+class CWaylandImageDescriptionPhysicalLifetime;
+
+class CWaylandImageDescriptionPreparationCallback
+{
+public:
+  [[nodiscard]] WaylandImageDescriptionCallbackResult Ready() const;
+  [[nodiscard]] WaylandImageDescriptionCallbackResult Failed(
+      WaylandImageDescriptionFailureDisposition disposition =
+          WaylandImageDescriptionFailureDisposition::CLEANUP_REQUIRED) const;
+
+private:
+  friend class CWaylandImageDescriptionPreparationFactory;
+
+  CWaylandImageDescriptionPreparationCallback(
+      std::weak_ptr<CWaylandImageDescriptionPreparation> owner,
+      std::weak_ptr<CWaylandImageDescriptionPhysicalLifetime> physicalLifetime,
+      uint64_t preparedResourceGeneration)
+    : m_owner(std::move(owner)),
+      m_physicalLifetime(std::move(physicalLifetime)),
+      m_preparedResourceGeneration(preparedResourceGeneration)
+  {
+  }
+
+  std::weak_ptr<CWaylandImageDescriptionPreparation> m_owner;
+  std::weak_ptr<CWaylandImageDescriptionPhysicalLifetime> m_physicalLifetime;
+  uint64_t m_preparedResourceGeneration{0};
+};
+
+// All queued work is executed on the protocol resource's designated event-owner thread.
+class IWaylandImageDescriptionOwnerExecutor
+{
+public:
+  virtual ~IWaylandImageDescriptionOwnerExecutor() = default;
+  virtual void Enqueue(std::function<void()> work) = 0;
+};
+
+// Destruction is deliberately explicit: the physical lifetime control block invokes
+// DestroyOnOwnerThread only from owner-executor work. A terminal failure may bypass retirement
+// only when ReleaseAfterTerminalFailure proves that the backend no longer owns physical state.
+class IWaylandImageDescriptionPreparationResource
+{
+public:
+  virtual ~IWaylandImageDescriptionPreparationResource() = default;
+  virtual void ArmCallbacks() = 0;
+  virtual void DestroyOnOwnerThread() = 0;
+  [[nodiscard]] virtual bool ReleaseAfterTerminalFailure() = 0;
+};
+
+class IWaylandImageDescriptionPreparationBackend
+{
+public:
+  virtual ~IWaylandImageDescriptionPreparationBackend() = default;
+
+  [[nodiscard]] virtual std::shared_ptr<IWaylandImageDescriptionPreparationResource> Create(
+      const WaylandImageDescriptionPreparationSnapshot& preparation,
+      const CWaylandImageDescriptionPreparationCallback& callback) = 0;
+};
+
+enum class WaylandImageDescriptionPreparationCreateStatus
+{
+  CREATED,
+  INVALID_REQUEST,
+  PHYSICAL_CREATE_FAILED,
+  GENERATION_EXHAUSTED,
+};
+
+struct WaylandImageDescriptionPreparationCreateResult
+{
+  WaylandImageDescriptionPreparationCreateStatus status{
+      WaylandImageDescriptionPreparationCreateStatus::INVALID_REQUEST};
+  std::shared_ptr<CWaylandImageDescriptionPreparation> preparation;
+
+  [[nodiscard]] bool IsCreated() const
+  {
+    return status == WaylandImageDescriptionPreparationCreateStatus::CREATED && preparation;
+  }
+};
+
+class CWaylandImageDescriptionPreparation
+  : public std::enable_shared_from_this<CWaylandImageDescriptionPreparation>
+{
+public:
+  // Final logical-owner release abandons observation and authority. The destructor requests
+  // retirement, but the independent physical lifetime retains the resource until owner-executor
+  // destruction and writes the terminal completion record without reacquiring this object.
+  ~CWaylandImageDescriptionPreparation();
+
+  [[nodiscard]] WaylandImageDescriptionPreparationSnapshot GetSnapshot() const;
+  [[nodiscard]] std::shared_ptr<CWaylandImageDescriptionPhysicalCompletionRecord>
+  GetPhysicalCompletionRecord() const;
+  [[nodiscard]] WaylandImageDescriptionCallbackResult Retire();
+
+private:
+  friend class CWaylandImageDescriptionPreparationCallback;
+  friend class CWaylandImageDescriptionPreparationFactory;
+  friend class CWaylandImageDescriptionPhysicalLifetime;
+
+  CWaylandImageDescriptionPreparation(WaylandImageDescriptionPreparationRequest request,
+                                      uint64_t preparedResourceGeneration);
+
+  void AdoptPhysicalLifetime(std::shared_ptr<CWaylandImageDescriptionPhysicalLifetime> lifetime);
+  [[nodiscard]] WaylandImageDescriptionCallbackResult HandleReady(uint64_t generation);
+  [[nodiscard]] WaylandImageDescriptionCallbackResult HandleFailed(uint64_t generation);
+  void HandlePhysicalComplete(uint64_t generation);
+
+  const WaylandImageDescriptionPreparationRequest m_request;
+  const uint64_t m_preparedResourceGeneration;
+  mutable std::mutex m_mutex;
+  WaylandImageDescriptionPreparationState m_state{WaylandImageDescriptionPreparationState::ABSENT};
+  uint32_t m_physicalCompletionCount{0};
+  std::shared_ptr<CWaylandImageDescriptionPhysicalLifetime> m_physicalLifetime;
+  std::shared_ptr<CWaylandImageDescriptionPhysicalCompletionRecord> m_completionRecord;
+};
+
+struct WaylandImageDescriptionPreparationGenerationState
+{
+  uint64_t lastPreparedResourceGeneration{0};
+};
+
+class CWaylandImageDescriptionPreparationFactory
+{
+public:
+  CWaylandImageDescriptionPreparationFactory(
+      IWaylandImageDescriptionPreparationBackend& backend,
+      std::shared_ptr<IWaylandImageDescriptionOwnerExecutor> ownerExecutor,
+      WaylandImageDescriptionPreparationGenerationState generations = {})
+    : m_backend(backend),
+      m_ownerExecutor(std::move(ownerExecutor)),
+      m_lastPreparedResourceGeneration(generations.lastPreparedResourceGeneration)
+  {
+  }
+
+  [[nodiscard]] WaylandImageDescriptionPreparationCreateResult Create(
+      const WaylandImageDescriptionPreparationRequest& request);
+
+private:
+  IWaylandImageDescriptionPreparationBackend& m_backend;
+  // Every physical lifetime retains this handle, so queued cleanup cannot outlive its dispatcher.
+  const std::shared_ptr<IWaylandImageDescriptionOwnerExecutor> m_ownerExecutor;
+  std::mutex m_mutex;
+  uint64_t m_lastPreparedResourceGeneration{0};
+};
+
+} // namespace KODI::WINDOWING::WAYLAND

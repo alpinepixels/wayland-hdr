@@ -17,7 +17,8 @@ set(HEADERS TestBasicEnvironment.h
 
 if("wayland" IN_LIST CORE_PLATFORM_NAME_LC)
   list(APPEND SOURCES ../windowing/wayland/test/TestColorManagementCapabilities.cpp
-                      ../windowing/wayland/test/TestEglSurfaceCapabilities.cpp)
+                      ../windowing/wayland/test/TestEglSurfaceCapabilities.cpp
+                      ../windowing/wayland/test/TestImageDescriptionPreparation.cpp)
 endif()
 
 core_add_test_library(xbmc_test)

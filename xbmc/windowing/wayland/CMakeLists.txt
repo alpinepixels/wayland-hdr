@@ -5,6 +5,7 @@ set_source_files_properties(${WAYLAND_EXTRA_PROTOCOL_GENERATED_DIR}/wayland-extr
 
 set(SOURCES ColorManagementCapabilities.cpp
             EglSurfaceCapabilities.cpp
+            ImageDescriptionPreparation.cpp
             ColorManager.cpp
             Connection.cpp
             OptionalsReg.cpp
@@ -31,6 +32,7 @@ set(SOURCES ColorManagementCapabilities.cpp
 
 set(HEADERS ColorManagementCapabilities.h
             EglSurfaceCapabilities.h
+            ImageDescriptionPreparation.h
             ColorManager.h
             Connection.h
             OptionalsReg.h
