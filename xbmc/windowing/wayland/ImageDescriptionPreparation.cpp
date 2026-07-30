@@ -179,8 +179,9 @@ private:
 
 bool WaylandImageDescriptionPreparationRequest::IsValid() const
 {
-  return bindingGeneration != 0 && surfaceLifetimeToken != 0 && qualification.IsValid() &&
-         IsValidParameters(parameters);
+  return bindingGeneration != 0 && surfaceLifetimeToken != 0 && transitionGeneration != 0 &&
+         rendererGeneration != 0 && displayGeneration != 0 && settingsGeneration != 0 &&
+         revocationGeneration != 0 && qualification.IsValid() && IsValidParameters(parameters);
 }
 
 WaylandImageDescriptionPhysicalCompletionSnapshot CWaylandImageDescriptionPhysicalCompletionRecord::
@@ -327,8 +328,16 @@ WaylandImageDescriptionCallbackResult CWaylandImageDescriptionPreparation::Retir
 WaylandImageDescriptionCallbackResult CWaylandImageDescriptionPreparationCallback::Ready() const
 {
   const auto owner = m_owner.lock();
-  return owner ? owner->HandleReady(m_preparedResourceGeneration)
-               : WaylandImageDescriptionCallbackResult::OWNER_EXPIRED;
+  if (!owner)
+    return WaylandImageDescriptionCallbackResult::OWNER_EXPIRED;
+  const auto result = owner->HandleReady(m_preparedResourceGeneration);
+  if (result == WaylandImageDescriptionCallbackResult::ACCEPTED && m_eventDispatcher)
+  {
+    m_eventDispatcher->Post({WaylandImageDescriptionPreparationEventKind::READY,
+                             m_preparedResourceGeneration, m_request,
+                             WaylandImageDescriptionFailureDisposition::CLEANUP_REQUIRED});
+  }
+  return result;
 }
 
 WaylandImageDescriptionCallbackResult CWaylandImageDescriptionPreparationCallback::Failed(
@@ -344,6 +353,11 @@ WaylandImageDescriptionCallbackResult CWaylandImageDescriptionPreparationCallbac
     const auto lifetime = m_physicalLifetime.lock();
     if (lifetime)
       static_cast<void>(lifetime->CompleteTerminalFailure());
+  }
+  if (result == WaylandImageDescriptionCallbackResult::ACCEPTED && m_eventDispatcher)
+  {
+    m_eventDispatcher->Post({WaylandImageDescriptionPreparationEventKind::FAILED,
+                             m_preparedResourceGeneration, m_request, disposition});
   }
   return result;
 }
@@ -365,7 +379,8 @@ WaylandImageDescriptionPreparationCreateResult CWaylandImageDescriptionPreparati
       generation, m_ownerExecutor, completion);
   auto preparation = std::shared_ptr<CWaylandImageDescriptionPreparation>(
       new CWaylandImageDescriptionPreparation(request, generation));
-  const CWaylandImageDescriptionPreparationCallback callback{preparation, lifetime, generation};
+  const CWaylandImageDescriptionPreparationCallback callback{
+      preparation, lifetime, m_eventDispatcher, request, generation};
   auto resource = m_backend.Create(
       {WaylandImageDescriptionPreparationState::PREPARING, generation, request, 0}, callback);
   if (!resource)

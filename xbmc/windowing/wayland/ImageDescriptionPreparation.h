@@ -30,6 +30,11 @@ struct WaylandImageDescriptionPreparationRequest
 {
   uint64_t bindingGeneration{0};
   uint64_t surfaceLifetimeToken{0};
+  uint64_t transitionGeneration{0};
+  uint64_t rendererGeneration{0};
+  uint64_t displayGeneration{0};
+  uint64_t settingsGeneration{0};
+  uint64_t revocationGeneration{0};
   KODI::VIDEO::OutputImageDescriptionContract parameters;
   WaylandImageDescriptionRequestQualification qualification;
 
@@ -59,6 +64,29 @@ enum class WaylandImageDescriptionFailureDisposition
 {
   CLEANUP_REQUIRED,
   TERMINAL_PHYSICAL_COMPLETE,
+};
+
+enum class WaylandImageDescriptionPreparationEventKind
+{
+  READY,
+  FAILED,
+};
+
+struct WaylandImageDescriptionPreparationEvent
+{
+  WaylandImageDescriptionPreparationEventKind kind{
+      WaylandImageDescriptionPreparationEventKind::FAILED};
+  uint64_t preparedResourceGeneration{0};
+  WaylandImageDescriptionPreparationRequest request;
+  WaylandImageDescriptionFailureDisposition failureDisposition{
+      WaylandImageDescriptionFailureDisposition::CLEANUP_REQUIRED};
+};
+
+class IWaylandImageDescriptionPreparationEventDispatcher
+{
+public:
+  virtual ~IWaylandImageDescriptionPreparationEventDispatcher() = default;
+  virtual void Post(WaylandImageDescriptionPreparationEvent event) = 0;
 };
 
 struct WaylandImageDescriptionPreparationSnapshot
@@ -121,15 +149,21 @@ private:
   CWaylandImageDescriptionPreparationCallback(
       std::weak_ptr<CWaylandImageDescriptionPreparation> owner,
       std::weak_ptr<CWaylandImageDescriptionPhysicalLifetime> physicalLifetime,
+      std::shared_ptr<IWaylandImageDescriptionPreparationEventDispatcher> eventDispatcher,
+      WaylandImageDescriptionPreparationRequest request,
       uint64_t preparedResourceGeneration)
     : m_owner(std::move(owner)),
       m_physicalLifetime(std::move(physicalLifetime)),
+      m_eventDispatcher(std::move(eventDispatcher)),
+      m_request(std::move(request)),
       m_preparedResourceGeneration(preparedResourceGeneration)
   {
   }
 
   std::weak_ptr<CWaylandImageDescriptionPreparation> m_owner;
   std::weak_ptr<CWaylandImageDescriptionPhysicalLifetime> m_physicalLifetime;
+  std::shared_ptr<IWaylandImageDescriptionPreparationEventDispatcher> m_eventDispatcher;
+  WaylandImageDescriptionPreparationRequest m_request;
   uint64_t m_preparedResourceGeneration{0};
 };
 
@@ -230,9 +264,11 @@ public:
   CWaylandImageDescriptionPreparationFactory(
       IWaylandImageDescriptionPreparationBackend& backend,
       std::shared_ptr<IWaylandImageDescriptionOwnerExecutor> ownerExecutor,
+      std::shared_ptr<IWaylandImageDescriptionPreparationEventDispatcher> eventDispatcher = {},
       WaylandImageDescriptionPreparationGenerationState generations = {})
     : m_backend(backend),
       m_ownerExecutor(std::move(ownerExecutor)),
+      m_eventDispatcher(std::move(eventDispatcher)),
       m_lastPreparedResourceGeneration(generations.lastPreparedResourceGeneration)
   {
   }
@@ -244,6 +280,7 @@ private:
   IWaylandImageDescriptionPreparationBackend& m_backend;
   // Every physical lifetime retains this handle, so queued cleanup cannot outlive its dispatcher.
   const std::shared_ptr<IWaylandImageDescriptionOwnerExecutor> m_ownerExecutor;
+  const std::shared_ptr<IWaylandImageDescriptionPreparationEventDispatcher> m_eventDispatcher;
   std::mutex m_mutex;
   uint64_t m_lastPreparedResourceGeneration{0};
 };

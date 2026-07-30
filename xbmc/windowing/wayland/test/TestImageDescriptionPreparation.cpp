@@ -21,6 +21,17 @@ using KODI::VIDEO::OutputColorRange;
 using KODI::VIDEO::OutputColorTransfer;
 using KODI::VIDEO::OutputSurfaceEncoding;
 
+class CRecordingEventDispatcher final : public IWaylandImageDescriptionPreparationEventDispatcher
+{
+public:
+  void Post(WaylandImageDescriptionPreparationEvent event) override
+  {
+    events.emplace_back(std::move(event));
+  }
+
+  std::vector<WaylandImageDescriptionPreparationEvent> events;
+};
+
 class CFakeOwnerExecutor final : public IWaylandImageDescriptionOwnerExecutor
 {
 public:
@@ -135,6 +146,11 @@ WaylandImageDescriptionPreparationRequest Request(uint64_t binding = 11,
   WaylandImageDescriptionPreparationRequest result;
   result.bindingGeneration = binding;
   result.surfaceLifetimeToken = surface;
+  result.transitionGeneration = 15;
+  result.rendererGeneration = 16;
+  result.displayGeneration = 17;
+  result.settingsGeneration = 18;
+  result.revocationGeneration = 19;
   result.parameters.encoding = OutputSurfaceEncoding::PQ;
   result.parameters.primaries = OutputColorPrimaries::BT2020;
   result.parameters.transfer = OutputColorTransfer::PQ;
@@ -406,7 +422,7 @@ TEST(TestWaylandImageDescriptionPreparation, GenerationExhaustionIsFailureAtomic
   constexpr uint64_t maximum = std::numeric_limits<uint64_t>::max();
   auto executor = std::make_shared<CFakeOwnerExecutor>();
   CFakePreparationBackend backend(*executor);
-  CWaylandImageDescriptionPreparationFactory factory(backend, executor, {maximum - 1});
+  CWaylandImageDescriptionPreparationFactory factory(backend, executor, {}, {maximum - 1});
   const auto live = Create(factory);
   ASSERT_EQ(live->GetSnapshot().preparedResourceGeneration, maximum);
   const auto exhausted = factory.Create(Request(31, 32, 33, 34));
@@ -433,6 +449,43 @@ TEST(TestWaylandImageDescriptionPreparation, CapturedQualificationAndSurfaceAreI
   EXPECT_EQ(snapshot.request.qualification.requestGeneration, 303U);
   EXPECT_EQ(snapshot.request.qualification.qualificationGeneration, 404U);
   EXPECT_EQ(snapshot.preparedResourceGeneration, 1U);
+}
+
+TEST(TestWaylandImageDescriptionPreparation, ReadyCallbackPostsCopiedDeferredHandoffEvent)
+{
+  auto executor = std::make_shared<CFakeOwnerExecutor>();
+  CFakePreparationBackend backend(*executor);
+  auto dispatcher = std::make_shared<CRecordingEventDispatcher>();
+  CWaylandImageDescriptionPreparationFactory factory(backend, executor, dispatcher);
+  auto preparation = Create(factory);
+  const auto snapshot = preparation->GetSnapshot();
+
+  EXPECT_EQ(backend.callbacks[0].Ready(), WaylandImageDescriptionCallbackResult::ACCEPTED);
+  ASSERT_EQ(dispatcher->events.size(), 1U);
+  preparation.reset();
+  EXPECT_EQ(dispatcher->events[0].kind, WaylandImageDescriptionPreparationEventKind::READY);
+  EXPECT_EQ(dispatcher->events[0].preparedResourceGeneration, snapshot.preparedResourceGeneration);
+  EXPECT_EQ(dispatcher->events[0].request.qualification.requestGeneration,
+            snapshot.request.qualification.requestGeneration);
+  executor->Drain();
+}
+
+TEST(TestWaylandImageDescriptionPreparation, CopiedReadyEventDoesNotOwnPhysicalCleanup)
+{
+  auto executor = std::make_shared<CFakeOwnerExecutor>();
+  CFakePreparationBackend backend(*executor);
+  auto dispatcher = std::make_shared<CRecordingEventDispatcher>();
+  CWaylandImageDescriptionPreparationFactory factory(backend, executor, dispatcher);
+  const auto preparation = Create(factory);
+  const auto completion = preparation->GetPhysicalCompletionRecord();
+  ASSERT_EQ(backend.callbacks[0].Ready(), WaylandImageDescriptionCallbackResult::ACCEPTED);
+
+  ASSERT_EQ(preparation->Retire(), WaylandImageDescriptionCallbackResult::ACCEPTED);
+  ASSERT_EQ(dispatcher->events.size(), 1U);
+  EXPECT_FALSE(completion->GetSnapshot().complete);
+  executor->Drain();
+  EXPECT_TRUE(completion->GetSnapshot().complete);
+  EXPECT_EQ(completion->GetSnapshot().completionCount, 1U);
 }
 
 } // namespace KODI::WINDOWING::WAYLAND
