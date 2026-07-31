@@ -28,7 +28,7 @@ TEST(TestRssReader, ParseCorrectRss)
   buffer << fstr.rdbuf();
 
   std::vector<std::string> urls{"dummy"};
-  std::vector<int> times{0};
+  std::vector<int> times;
   CRssReader rssReader;
   rssReader.Create(nullptr, urls, times, 0, false);
 
