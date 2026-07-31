@@ -10,8 +10,11 @@
 #include "threads/IRunnable.h"
 #include "threads/test/TestHelpers.h"
 
+#include <atomic>
+#include <initializer_list>
 #include <memory>
 #include <stdio.h>
+#include <vector>
 
 using namespace XbmcThreads;
 using namespace std::chrono_literals;
@@ -44,21 +47,27 @@ class timed_waiter : public IRunnable
   std::chrono::milliseconds waitTime;
 
 public:
-  int& result;
+  std::atomic_int& result;
 
-  volatile bool waiting = false;
+  std::atomic_bool waiting{false};
+  CEvent workerStarted;
+  CEvent waitStarted;
+  CEvent completed;
 
-  timed_waiter(CEvent& o, int& flag, std::chrono::milliseconds waitTimeMillis)
+  timed_waiter(CEvent& o, std::atomic_int& flag, std::chrono::milliseconds waitTimeMillis)
     : event(o), waitTime(waitTimeMillis), result(flag)
   {
   }
 
   void Run() override
   {
-    waiting = true;
-    result = 0;
-    result = event.Wait(waitTime) ? 1 : -1;
-    waiting = false;
+    workerStarted.Set();
+    waiting.store(true);
+    result.store(0);
+    waitStarted.Set();
+    result.store(event.Wait(waitTime) ? 1 : -1);
+    waiting.store(false);
+    completed.Set();
   }
 };
 
@@ -68,25 +77,48 @@ class group_wait : public IRunnable
   std::chrono::milliseconds timeout;
 
 public:
-  CEvent* result;
-  bool waiting;
+  std::atomic<CEvent*> result{nullptr};
+  std::atomic_bool waiting{false};
+  CEvent workerStarted;
+  CEvent waitStarted;
+  CEvent completed;
 
-  group_wait(CEventGroup& o) : event(o), timeout(-1ms), result(NULL), waiting(false) {}
+  group_wait(CEventGroup& o) : event(o), timeout(-1ms) {}
 
   group_wait(CEventGroup& o, std::chrono::milliseconds timeout_)
-    : event(o), timeout(timeout_), result(NULL), waiting(false)
+    : event(o), timeout(timeout_)
   {
   }
 
   void Run() override
   {
-    waiting = true;
+    workerStarted.Set();
+    waiting.store(true);
+    waitStarted.Set();
+    CEvent* waitResult;
     if (timeout == -1ms)
-      result = event.wait();
+      waitResult = event.wait();
     else
-      result = event.wait(timeout);
-    waiting = false;
+      waitResult = event.wait(timeout);
+    result.store(waitResult);
+    waiting.store(false);
+    completed.Set();
   }
+};
+
+class EventSetOnExit
+{
+public:
+  EventSetOnExit(std::initializer_list<CEvent*> events) : m_events(events) {}
+
+  ~EventSetOnExit()
+  {
+    for (CEvent* event : m_events)
+      event->Set();
+  }
+
+private:
+  std::vector<CEvent*> m_events;
 };
 
 //=============================================================================
@@ -137,35 +169,35 @@ TEST(TestEvent, TwoWaits)
 TEST(TestEvent, TimedWaits)
 {
   CEvent event;
-  int result1 = 10;
+  std::atomic_int result1{10};
   timed_waiter w1(event, result1, 100ms);
   thread waitThread1(w1);
 
   EXPECT_TRUE(waitForWaiters(event, 1, 10000ms));
 
-  EXPECT_TRUE(result1 == 0);
+  EXPECT_TRUE(result1.load() == 0);
 
   event.Set();
 
   EXPECT_TRUE(waitThread1.timed_join(10000ms));
 
-  EXPECT_TRUE(result1 == 1);
+  EXPECT_TRUE(result1.load() == 1);
 }
 
 TEST(TestEvent, TimedWaitsTimeout)
 {
   CEvent event;
-  int result1 = 10;
+  std::atomic_int result1{10};
   timed_waiter w1(event, result1, 50ms);
   thread waitThread1(w1);
 
-  EXPECT_TRUE(waitForWaiters(event, 1, 100ms));
+  ASSERT_TRUE(w1.workerStarted.Wait(10000ms));
+  ASSERT_TRUE(w1.waitStarted.Wait(10000ms));
+  ASSERT_TRUE(waitForWaiters(event, 1, 100ms));
+  ASSERT_TRUE(w1.completed.Wait(10000ms));
+  ASSERT_TRUE(waitThread1.timed_join(10000ms));
 
-  EXPECT_TRUE(result1 == 0);
-
-  EXPECT_TRUE(waitThread1.timed_join(10000ms));
-
-  EXPECT_TRUE(result1 == -1);
+  EXPECT_TRUE(result1.load() == -1);
 }
 
 TEST(TestEvent, Group)
@@ -193,8 +225,8 @@ TEST(TestEvent, Group)
   EXPECT_TRUE(!result1);
   EXPECT_TRUE(!result2);
 
-  EXPECT_TRUE(w3.waiting);
-  EXPECT_TRUE(w3.result == NULL);
+  EXPECT_TRUE(w3.waiting.load());
+  EXPECT_TRUE(w3.result.load() == NULL);
 
   event1.Set();
 
@@ -206,8 +238,8 @@ TEST(TestEvent, Group)
   EXPECT_TRUE(!w1.waiting);
   EXPECT_TRUE(!result2);
   EXPECT_TRUE(w2.waiting);
-  EXPECT_TRUE(!w3.waiting);
-  EXPECT_TRUE(w3.result == &event1);
+  EXPECT_TRUE(!w3.waiting.load());
+  EXPECT_TRUE(w3.result.load() == &event1);
 
   event2.Set();
 
@@ -241,8 +273,8 @@ TEST(TestEvent, GroupLimitedGroupScope)
     EXPECT_TRUE(!result1);
     EXPECT_TRUE(!result2);
 
-    EXPECT_TRUE(w3.waiting);
-    EXPECT_TRUE(w3.result == NULL);
+    EXPECT_TRUE(w3.waiting.load());
+    EXPECT_TRUE(w3.result.load() == NULL);
 
     event1.Set();
 
@@ -254,8 +286,8 @@ TEST(TestEvent, GroupLimitedGroupScope)
     EXPECT_TRUE(!w1.waiting);
     EXPECT_TRUE(!result2);
     EXPECT_TRUE(w2.waiting);
-    EXPECT_TRUE(!w3.waiting);
-    EXPECT_TRUE(w3.result == &event1);
+    EXPECT_TRUE(!w3.waiting.load());
+    EXPECT_TRUE(w3.result.load() == &event1);
   }
 
   event2.Set();
@@ -292,10 +324,10 @@ TEST(TestEvent, TwoGroups)
   EXPECT_TRUE(!result1);
   EXPECT_TRUE(!result2);
 
-  EXPECT_TRUE(w3.waiting);
-  EXPECT_EQ(w3.result,(void*)NULL);
-  EXPECT_TRUE(w4.waiting);
-  EXPECT_EQ(w4.result,(void*)NULL);
+  EXPECT_TRUE(w3.waiting.load());
+  EXPECT_EQ(w3.result.load(), (void*)NULL);
+  EXPECT_TRUE(w4.waiting.load());
+  EXPECT_EQ(w4.result.load(), (void*)NULL);
 
   event1.Set();
 
@@ -308,10 +340,10 @@ TEST(TestEvent, TwoGroups)
   EXPECT_TRUE(!w1.waiting);
   EXPECT_TRUE(!result2);
   EXPECT_TRUE(w2.waiting);
-  EXPECT_TRUE(!w3.waiting);
-  EXPECT_TRUE(w3.result == &event1);
-  EXPECT_TRUE(!w4.waiting);
-  EXPECT_TRUE(w4.result == &event1);
+  EXPECT_TRUE(!w3.waiting.load());
+  EXPECT_TRUE(w3.result.load() == &event1);
+  EXPECT_TRUE(!w4.waiting.load());
+  EXPECT_TRUE(w4.result.load() == &event1);
 
   event2.Set();
 
@@ -393,8 +425,8 @@ TEST(TestEvent, GroupChildSet)
   EXPECT_TRUE(result1);
   EXPECT_TRUE(!result2);
 
-  EXPECT_TRUE(!w3.waiting);
-  EXPECT_TRUE(w3.result == &event1);
+  EXPECT_TRUE(!w3.waiting.load());
+  EXPECT_TRUE(w3.result.load() == &event1);
 
   event2.Set();
 
@@ -427,8 +459,8 @@ TEST(TestEvent, GroupChildSet2)
   EXPECT_TRUE(result1);
   EXPECT_TRUE(!result2);
 
-  EXPECT_TRUE(!w3.waiting);
-  EXPECT_TRUE(w3.result == &event1);
+  EXPECT_TRUE(!w3.waiting.load());
+  EXPECT_TRUE(w3.result.load() == &event1);
 
   event2.Set();
 
@@ -448,15 +480,15 @@ TEST(TestEvent, GroupWaitResetsChild)
 
   EXPECT_TRUE(waitForWaiters(group, 1, 10000ms));
 
-  EXPECT_TRUE(w3.waiting);
-  EXPECT_TRUE(w3.result == NULL);
+  EXPECT_TRUE(w3.waiting.load());
+  EXPECT_TRUE(w3.result.load() == NULL);
 
   event2.Set();
 
   EXPECT_TRUE(waitThread3.timed_join(10000ms));
 
-  EXPECT_TRUE(!w3.waiting);
-  EXPECT_TRUE(w3.result == &event2);
+  EXPECT_TRUE(!w3.waiting.load());
+  EXPECT_TRUE(w3.result.load() == &event2);
   // event2 should have been reset.
   EXPECT_TRUE(event2.Wait(1ms) == false);
 }
@@ -475,6 +507,7 @@ TEST(TestEvent, GroupTimedWait)
 
   thread waitThread1(w1);
   thread waitThread2(w2);
+  EventSetOnExit releaseChildWaiters{&event1, &event2};
 
   EXPECT_TRUE(waitForWaiters(event1, 1, 10000ms));
   EXPECT_TRUE(waitForWaiters(event2, 1, 10000ms));
@@ -484,39 +517,45 @@ TEST(TestEvent, GroupTimedWait)
   group_wait w3(group, 50ms);
   thread waitThread3(w3);
 
-  EXPECT_TRUE(waitForWaiters(group, 1, 10000ms));
+  ASSERT_TRUE(w3.workerStarted.Wait(10000ms));
+  ASSERT_TRUE(w3.waitStarted.Wait(10000ms));
+  ASSERT_TRUE(waitForWaiters(group, 1, 10000ms));
 
   EXPECT_TRUE(!result1);
   EXPECT_TRUE(!result2);
 
-  EXPECT_TRUE(w3.waiting);
-  EXPECT_TRUE(w3.result == NULL);
+  EXPECT_TRUE(w3.waiting.load());
+  EXPECT_TRUE(w3.result.load() == NULL);
 
   // this should end given the wait is for only 50 millis
-  EXPECT_TRUE(waitThread3.timed_join(200ms));
+  ASSERT_TRUE(w3.completed.Wait(10000ms));
+  ASSERT_TRUE(waitThread3.timed_join(10000ms));
 
-  EXPECT_TRUE(!w3.waiting);
-  EXPECT_TRUE(w3.result == NULL);
+  EXPECT_FALSE(w3.waiting.load());
+  EXPECT_TRUE(w3.result.load() == NULL);
 
   group_wait w4(group, 50ms);
   thread waitThread4(w4);
+  EventSetOnExit releaseGroupWaiter{&event1};
 
-  EXPECT_TRUE(waitForWaiters(group, 1, 10000ms));
+  ASSERT_TRUE(w4.workerStarted.Wait(10000ms));
+  ASSERT_TRUE(w4.waitStarted.Wait(10000ms));
+  ASSERT_TRUE(waitForWaiters(group, 1, 10000ms));
 
-  EXPECT_TRUE(w4.waiting);
-  EXPECT_TRUE(w4.result == NULL);
+  EXPECT_TRUE(w4.waiting.load());
+  EXPECT_TRUE(w4.result.load() == NULL);
 
   event1.Set();
 
-  EXPECT_TRUE(waitThread1.timed_join(10000ms));
-  EXPECT_TRUE(waitThread4.timed_join(10000ms));
-  std::this_thread::sleep_for(10ms);
+  ASSERT_TRUE(waitThread1.timed_join(10000ms));
+  ASSERT_TRUE(w4.completed.Wait(10000ms));
+  ASSERT_TRUE(waitThread4.timed_join(10000ms));
 
   EXPECT_TRUE(result1);
   EXPECT_TRUE(!result2);
 
-  EXPECT_TRUE(!w4.waiting);
-  EXPECT_TRUE(w4.result == &event1);
+  EXPECT_FALSE(w4.waiting.load());
+  EXPECT_TRUE(w4.result.load() == &event1);
 
   event2.Set();
 
