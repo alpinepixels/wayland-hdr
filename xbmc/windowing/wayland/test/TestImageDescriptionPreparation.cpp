@@ -57,6 +57,24 @@ private:
   bool m_onOwnerThread{false};
 };
 
+class CScopedExecutorDrain
+{
+public:
+  explicit CScopedExecutorDrain(std::shared_ptr<CFakeOwnerExecutor> executor)
+    : m_executor(std::move(executor))
+  {
+  }
+
+  ~CScopedExecutorDrain()
+  {
+    m_executor->Drain();
+    EXPECT_EQ(m_executor->Pending(), 0U);
+  }
+
+private:
+  std::shared_ptr<CFakeOwnerExecutor> m_executor;
+};
+
 struct ResourceFacts
 {
   uint32_t armCount{0};
@@ -173,6 +191,7 @@ std::shared_ptr<CWaylandImageDescriptionPreparation> Create(
 TEST(TestWaylandImageDescriptionPreparation, CreationAllocatesOnePhysicalLifetimeAndPrepares)
 {
   auto executor = std::make_shared<CFakeOwnerExecutor>();
+  CScopedExecutorDrain executorDrain(executor);
   CFakePreparationBackend backend(*executor);
   CWaylandImageDescriptionPreparationFactory factory(backend, executor);
   const auto preparation = Create(factory);
@@ -187,6 +206,7 @@ TEST(TestWaylandImageDescriptionPreparation, CreationAllocatesOnePhysicalLifetim
 TEST(TestWaylandImageDescriptionPreparation, ValidationAndCreateFailureDoNotConsumeGeneration)
 {
   auto executor = std::make_shared<CFakeOwnerExecutor>();
+  CScopedExecutorDrain executorDrain(executor);
   CFakePreparationBackend backend(*executor);
   CWaylandImageDescriptionPreparationFactory factory(backend, executor);
   auto invalid = Request();
@@ -206,6 +226,7 @@ TEST(TestWaylandImageDescriptionPreparation, ValidationAndCreateFailureDoNotCons
 TEST(TestWaylandImageDescriptionPreparation, ReadyAndPlainFailedAreOneWay)
 {
   auto executor = std::make_shared<CFakeOwnerExecutor>();
+  CScopedExecutorDrain executorDrain(executor);
   CFakePreparationBackend backend(*executor);
   CWaylandImageDescriptionPreparationFactory factory(backend, executor);
   const auto ready = Create(factory);
@@ -226,6 +247,7 @@ TEST(TestWaylandImageDescriptionPreparation, ReadyAndPlainFailedAreOneWay)
 TEST(TestWaylandImageDescriptionPreparation, RetirementQueuesOwnerThreadDestructionAndCompletesOnce)
 {
   auto executor = std::make_shared<CFakeOwnerExecutor>();
+  CScopedExecutorDrain executorDrain(executor);
   CFakePreparationBackend backend(*executor);
   CWaylandImageDescriptionPreparationFactory factory(backend, executor);
   const auto preparation = Create(factory);
@@ -251,6 +273,7 @@ TEST(TestWaylandImageDescriptionPreparation, RetirementQueuesOwnerThreadDestruct
 TEST(TestWaylandImageDescriptionPreparation, FinalOwnerReleaseWhilePreparingRetainsPhysicalCleanup)
 {
   auto executor = std::make_shared<CFakeOwnerExecutor>();
+  CScopedExecutorDrain executorDrain(executor);
   CFakePreparationBackend backend(*executor);
   CWaylandImageDescriptionPreparationFactory factory(backend, executor);
   std::shared_ptr<CWaylandImageDescriptionPhysicalCompletionRecord> completion;
@@ -276,6 +299,7 @@ TEST(TestWaylandImageDescriptionPreparation, FinalOwnerReleaseWhilePreparingReta
 TEST(TestWaylandImageDescriptionPreparation, FinalOwnerReleaseWhileReadyRetainsPhysicalCleanup)
 {
   auto executor = std::make_shared<CFakeOwnerExecutor>();
+  CScopedExecutorDrain executorDrain(executor);
   CFakePreparationBackend backend(*executor);
   CWaylandImageDescriptionPreparationFactory factory(backend, executor);
   auto preparation = Create(factory);
@@ -291,6 +315,7 @@ TEST(TestWaylandImageDescriptionPreparation, FinalOwnerReleaseWhileReadyRetainsP
 TEST(TestWaylandImageDescriptionPreparation, FinalOwnerReleaseWhileFailedRetainsPhysicalCleanup)
 {
   auto executor = std::make_shared<CFakeOwnerExecutor>();
+  CScopedExecutorDrain executorDrain(executor);
   CFakePreparationBackend backend(*executor);
   CWaylandImageDescriptionPreparationFactory factory(backend, executor);
   auto preparation = Create(factory);
@@ -307,6 +332,7 @@ TEST(TestWaylandImageDescriptionPreparation, FinalOwnerReleaseWhileFailedRetains
 TEST(TestWaylandImageDescriptionPreparation, TerminalFailureRequiresBackendPhysicalProof)
 {
   auto executor = std::make_shared<CFakeOwnerExecutor>();
+  CScopedExecutorDrain executorDrain(executor);
   CFakePreparationBackend backend(*executor);
   CWaylandImageDescriptionPreparationFactory factory(backend, executor);
   const auto unproved = Create(factory);
@@ -336,6 +362,7 @@ TEST(TestWaylandImageDescriptionPreparation,
      TerminalFailureClaimWinsConcurrentRetirementWhenProofSucceeds)
 {
   auto executor = std::make_shared<CFakeOwnerExecutor>();
+  CScopedExecutorDrain executorDrain(executor);
   CFakePreparationBackend backend(*executor);
   CWaylandImageDescriptionPreparationFactory factory(backend, executor);
   const auto preparation = Create(factory);
@@ -362,6 +389,7 @@ TEST(TestWaylandImageDescriptionPreparation,
 TEST(TestWaylandImageDescriptionPreparation, RetirementDuringFailedTerminalProofQueuesExactCleanup)
 {
   auto executor = std::make_shared<CFakeOwnerExecutor>();
+  CScopedExecutorDrain executorDrain(executor);
   CFakePreparationBackend backend(*executor);
   CWaylandImageDescriptionPreparationFactory factory(backend, executor);
   const auto preparation = Create(factory);
@@ -383,6 +411,7 @@ TEST(TestWaylandImageDescriptionPreparation, RetirementDuringFailedTerminalProof
 TEST(TestWaylandImageDescriptionPreparation, RetirementClaimPreventsTerminalBackendOperation)
 {
   auto executor = std::make_shared<CFakeOwnerExecutor>();
+  CScopedExecutorDrain executorDrain(executor);
   CFakePreparationBackend backend(*executor);
   CWaylandImageDescriptionPreparationFactory factory(backend, executor);
   const auto preparation = Create(factory);
@@ -403,6 +432,7 @@ TEST(TestWaylandImageDescriptionPreparation, RetirementClaimPreventsTerminalBack
 TEST(TestWaylandImageDescriptionPreparation, OldCallbackCannotMutateNewLifetime)
 {
   auto executor = std::make_shared<CFakeOwnerExecutor>();
+  CScopedExecutorDrain executorDrain(executor);
   CFakePreparationBackend backend(*executor);
   CWaylandImageDescriptionPreparationFactory factory(backend, executor);
   auto old = Create(factory);
@@ -421,6 +451,7 @@ TEST(TestWaylandImageDescriptionPreparation, GenerationExhaustionIsFailureAtomic
 {
   constexpr uint64_t maximum = std::numeric_limits<uint64_t>::max();
   auto executor = std::make_shared<CFakeOwnerExecutor>();
+  CScopedExecutorDrain executorDrain(executor);
   CFakePreparationBackend backend(*executor);
   CWaylandImageDescriptionPreparationFactory factory(backend, executor, {}, {maximum - 1});
   const auto live = Create(factory);
@@ -435,6 +466,7 @@ TEST(TestWaylandImageDescriptionPreparation, GenerationExhaustionIsFailureAtomic
 TEST(TestWaylandImageDescriptionPreparation, CapturedQualificationAndSurfaceAreImmutable)
 {
   auto executor = std::make_shared<CFakeOwnerExecutor>();
+  CScopedExecutorDrain executorDrain(executor);
   CFakePreparationBackend backend(*executor);
   CWaylandImageDescriptionPreparationFactory factory(backend, executor);
   auto request = Request(101, 202, 303, 404);
@@ -454,6 +486,7 @@ TEST(TestWaylandImageDescriptionPreparation, CapturedQualificationAndSurfaceAreI
 TEST(TestWaylandImageDescriptionPreparation, ReadyCallbackPostsCopiedDeferredHandoffEvent)
 {
   auto executor = std::make_shared<CFakeOwnerExecutor>();
+  CScopedExecutorDrain executorDrain(executor);
   CFakePreparationBackend backend(*executor);
   auto dispatcher = std::make_shared<CRecordingEventDispatcher>();
   CWaylandImageDescriptionPreparationFactory factory(backend, executor, dispatcher);
@@ -473,6 +506,7 @@ TEST(TestWaylandImageDescriptionPreparation, ReadyCallbackPostsCopiedDeferredHan
 TEST(TestWaylandImageDescriptionPreparation, CopiedReadyEventDoesNotOwnPhysicalCleanup)
 {
   auto executor = std::make_shared<CFakeOwnerExecutor>();
+  CScopedExecutorDrain executorDrain(executor);
   CFakePreparationBackend backend(*executor);
   auto dispatcher = std::make_shared<CRecordingEventDispatcher>();
   CWaylandImageDescriptionPreparationFactory factory(backend, executor, dispatcher);
