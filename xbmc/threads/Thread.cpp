@@ -223,7 +223,7 @@ void CThread::StopThread(bool bWait /*= true*/)
   if (lthread != nullptr && bWait && !IsCurrentThread())
   {
     lock.unlock();
-    if (!Join(std::chrono::milliseconds::max())) // eh?
+    if (!Join())
       lthread->join();
     m_thread = nullptr;
   }
@@ -247,6 +247,29 @@ bool CThread::IsCurrentThread() const
 CThread* CThread::GetCurrentThread()
 {
   return currentThread;
+}
+
+bool CThread::Join()
+{
+  std::unique_lock l(m_CriticalSection);
+  std::thread* lthread = m_thread;
+  if (lthread != nullptr)
+  {
+    if (IsCurrentThread())
+      return false;
+
+    {
+      CSingleExit exit(m_CriticalSection); // don't hold the thread lock while we're waiting
+      m_future.wait();
+    }
+
+    // it's possible it's already joined since we released the lock above.
+    if (lthread->joinable())
+      m_thread->join();
+    return true;
+  }
+  else
+    return false;
 }
 
 bool CThread::Join(std::chrono::milliseconds duration)

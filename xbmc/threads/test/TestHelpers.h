@@ -68,8 +68,9 @@ public:
     cthread->Create();
   }
 
-  void join() { cthread->Join(std::chrono::milliseconds::max()); }
+  bool join() { return cthread->Join(); }
 
   bool timed_join(std::chrono::milliseconds duration) { return cthread->Join(duration); }
-};
 
+  void stop() { cthread->StopThread(); }
+};

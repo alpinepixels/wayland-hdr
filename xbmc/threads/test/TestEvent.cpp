@@ -568,6 +568,72 @@ public:
   }
 };
 
+class join_waiter : public IRunnable
+{
+public:
+  void Run() override
+  {
+    started.Set();
+    release.Wait();
+    completed.Set();
+  }
+
+  CEvent started;
+  CEvent release;
+  CEvent completed;
+};
+
+TEST(TestThreadJoin, UnboundedJoinWaitsUntilCompletion)
+{
+  join_waiter waiter;
+  thread waitThread(waiter);
+  ASSERT_TRUE(waiter.started.Wait(10000ms));
+
+  CEvent joinerStarted;
+  CEvent joinCompleted;
+  bool joinResult = false;
+  std::thread joiner([&]
+  {
+    joinerStarted.Set();
+    joinResult = waitThread.join();
+    joinCompleted.Set();
+  });
+
+  EXPECT_TRUE(joinerStarted.Wait(10000ms));
+  EXPECT_FALSE(joinCompleted.Wait(20ms));
+
+  waiter.release.Set();
+
+  EXPECT_TRUE(waiter.completed.Wait(10000ms));
+  EXPECT_TRUE(joinCompleted.Wait(10000ms));
+  joiner.join();
+  EXPECT_TRUE(joinResult);
+}
+
+TEST(TestThreadJoin, FiniteJoinTimesOutAndThenSucceeds)
+{
+  join_waiter waiter;
+  thread waitThread(waiter);
+  ASSERT_TRUE(waiter.started.Wait(10000ms));
+
+  EXPECT_FALSE(waitThread.timed_join(10ms));
+  waiter.release.Set();
+  EXPECT_TRUE(waitThread.timed_join(10000ms));
+}
+
+TEST(TestThreadJoin, AlreadyCompletedAndRepeatedJoinRemainSafe)
+{
+  join_waiter waiter;
+  waiter.release.Set();
+  thread waitThread(waiter);
+  ASSERT_TRUE(waiter.started.Wait(10000ms));
+
+  EXPECT_TRUE(waitThread.join());
+  EXPECT_TRUE(waitThread.join());
+  waitThread.stop();
+  waitThread.stop();
+}
+
 template <class W> void RunMassEventTest(std::vector<std::shared_ptr<W>>& m, bool canWaitOnEvent)
 {
   std::vector<std::shared_ptr<thread>> t(NUMTHREADS);
@@ -625,4 +691,3 @@ TEST(TestMassEvent, Polling)
   RunMassEventTest(m,false);
   delete g_event;
 }
-
