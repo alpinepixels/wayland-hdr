@@ -25,28 +25,35 @@ template<class L>
 class locker : public IRunnable
 {
   CSharedSection& sec;
-  CEvent* wait;
+  CEvent* mayRelease;
 
-  std::atomic<long>* mutex;
 public:
-  volatile bool haslock;
-  volatile bool obtainedlock;
+  std::atomic_bool haslock{false};
+  std::atomic_bool obtainedlock{false};
+  CEvent workerStarted;
+  CEvent lockAttemptStarted;
+  CEvent lockAcquired;
+  CEvent workerFinished;
 
-  inline locker(CSharedSection& o, std::atomic<long>* mutex_ = NULL, CEvent* wait_ = NULL) :
-    sec(o), wait(wait_), mutex(mutex_), haslock(false), obtainedlock(false) {}
-
-  inline locker(CSharedSection& o, CEvent* wait_ = NULL) :
-    sec(o), wait(wait_), mutex(NULL), haslock(false), obtainedlock(false) {}
+  inline locker(CSharedSection& o, CEvent* mayRelease_ = nullptr)
+    : sec(o), mayRelease(mayRelease_)
+  {
+  }
 
   void Run() override
   {
-    AtomicGuard g(mutex);
-    L lock(sec);
-    haslock = true;
-    obtainedlock = true;
-    if (wait)
-      wait->Wait();
-    haslock = false;
+    workerStarted.Set();
+    lockAttemptStarted.Set();
+    {
+      L lock(sec);
+      haslock.store(true);
+      obtainedlock.store(true);
+      lockAcquired.Set();
+      if (mayRelease)
+        mayRelease->Wait();
+    }
+    haslock.store(false);
+    workerFinished.Set();
   }
 };
 
@@ -68,87 +75,96 @@ TEST(TestSharedSection, General)
 
 TEST(TestSharedSection, GetSharedLockWhileTryingExclusiveLock)
 {
-  std::atomic<long> mutex(0L);
   CEvent event;
 
   CSharedSection sec;
 
   std::shared_lock<CSharedSection> l1(sec); // get a shared lock
 
-  locker<std::unique_lock<CSharedSection>> l2(sec, &mutex);
+  locker<std::unique_lock<CSharedSection>> l2(sec);
   thread waitThread1(l2); // try to get an exclusive lock
 
-  EXPECT_TRUE(waitForThread(mutex, 1, 10000ms));
-  std::this_thread::sleep_for(10ms); // still need to give it a chance to move ahead
+  ASSERT_TRUE(l2.workerStarted.Wait(10000ms));
+  ASSERT_TRUE(l2.lockAttemptStarted.Wait(10000ms));
+  EXPECT_FALSE(l2.lockAcquired.Wait(20ms));
 
-  EXPECT_TRUE(!l2.haslock);  // this thread is waiting ...
-  EXPECT_TRUE(!l2.obtainedlock);  // this thread is waiting ...
+  EXPECT_FALSE(l2.haslock.load());  // this thread is waiting ...
+  EXPECT_FALSE(l2.obtainedlock.load());  // this thread is waiting ...
 
   // now try and get a SharedLock
-  locker<std::shared_lock<CSharedSection>> l3(sec, &mutex, &event);
+  locker<std::shared_lock<CSharedSection>> l3(sec, &event);
   thread waitThread3(l3); // try to get a shared lock
-  EXPECT_TRUE(waitForThread(mutex, 2, 10000ms));
-  std::this_thread::sleep_for(10ms);
-  EXPECT_TRUE(l3.haslock);
+  ASSERT_TRUE(l3.workerStarted.Wait(10000ms));
+  ASSERT_TRUE(l3.lockAttemptStarted.Wait(10000ms));
+  ASSERT_TRUE(l3.lockAcquired.Wait(10000ms));
+  EXPECT_TRUE(l3.haslock.load());
 
   event.Set();
+  ASSERT_TRUE(l3.workerFinished.Wait(10000ms));
   EXPECT_TRUE(waitThread3.timed_join(10000ms));
 
   // l3 should have released.
-  EXPECT_TRUE(!l3.haslock);
+  EXPECT_FALSE(l3.haslock.load());
 
   // but the exclusive lock should still not have happened
-  EXPECT_TRUE(!l2.haslock);  // this thread is waiting ...
-  EXPECT_TRUE(!l2.obtainedlock);  // this thread is waiting ...
+  EXPECT_FALSE(l2.lockAcquired.Wait(20ms));
+  EXPECT_FALSE(l2.haslock.load());  // this thread is waiting ...
+  EXPECT_FALSE(l2.obtainedlock.load());  // this thread is waiting ...
 
   // let it go
   l1.unlock(); // the last shared lock leaves.
 
+  ASSERT_TRUE(l2.lockAcquired.Wait(10000ms));
+  ASSERT_TRUE(l2.workerFinished.Wait(10000ms));
   EXPECT_TRUE(waitThread1.timed_join(10000ms));
 
-  EXPECT_TRUE(l2.obtainedlock);  // the exclusive lock was captured
-  EXPECT_TRUE(!l2.haslock);  // ... but it doesn't have it anymore
+  EXPECT_TRUE(l2.obtainedlock.load());  // the exclusive lock was captured
+  EXPECT_FALSE(l2.haslock.load());  // ... but it doesn't have it anymore
 }
 
 TEST(TestSharedSection, TwoCase)
 {
   CSharedSection sec;
 
-  CEvent event;
-  std::atomic<long> mutex(0L);
+  CEvent firstWorkerMayRelease;
+  CEvent secondWorkerMayRelease;
 
-  locker<std::shared_lock<CSharedSection>> l1(sec, &mutex, &event);
+  locker<std::shared_lock<CSharedSection>> l1(sec, &firstWorkerMayRelease);
 
   {
     std::shared_lock<CSharedSection> lock(sec);
     thread waitThread1(l1);
 
-    EXPECT_TRUE(waitForWaiters(event, 1, 10000ms));
-    EXPECT_TRUE(l1.haslock);
+    ASSERT_TRUE(l1.workerStarted.Wait(10000ms));
+    ASSERT_TRUE(l1.lockAttemptStarted.Wait(10000ms));
+    ASSERT_TRUE(l1.lockAcquired.Wait(10000ms));
+    EXPECT_TRUE(l1.haslock.load());
 
-    event.Set();
+    firstWorkerMayRelease.Set();
 
+    ASSERT_TRUE(l1.workerFinished.Wait(10000ms));
     EXPECT_TRUE(waitThread1.timed_join(10000ms));
   }
 
-  locker<std::shared_lock<CSharedSection>> l2(sec, &mutex, &event);
+  locker<std::shared_lock<CSharedSection>> l2(sec, &secondWorkerMayRelease);
   {
     std::unique_lock<CSharedSection> lock(sec); // get exclusive lock
     thread waitThread2(l2); // thread should block
 
-    EXPECT_TRUE(waitForThread(mutex, 1, 10000ms));
-    std::this_thread::sleep_for(10ms);
+    ASSERT_TRUE(l2.workerStarted.Wait(10000ms));
+    ASSERT_TRUE(l2.lockAttemptStarted.Wait(10000ms));
+    EXPECT_FALSE(l2.lockAcquired.Wait(20ms));
 
-    EXPECT_TRUE(!l2.haslock);
+    EXPECT_FALSE(l2.haslock.load());
 
     lock.unlock();
 
-    EXPECT_TRUE(waitForWaiters(event, 1, 10000ms));
-    std::this_thread::sleep_for(10ms);
-    EXPECT_TRUE(l2.haslock);
+    ASSERT_TRUE(l2.lockAcquired.Wait(10000ms));
+    EXPECT_TRUE(l2.haslock.load());
 
-    event.Set();
+    secondWorkerMayRelease.Set();
 
+    ASSERT_TRUE(l2.workerFinished.Wait(10000ms));
     EXPECT_TRUE(waitThread2.timed_join(10000ms));
   }
 }
@@ -157,29 +173,34 @@ TEST(TestMultipleSharedSection, General)
 {
   CSharedSection sec;
 
-  CEvent event;
-  std::atomic<long> mutex(0L);
+  CEvent firstWorkerMayRelease;
 
-  locker<std::shared_lock<CSharedSection>> l1(sec, &mutex, &event);
+  locker<std::shared_lock<CSharedSection>> l1(sec, &firstWorkerMayRelease);
 
   {
     std::shared_lock<CSharedSection> lock(sec);
     thread waitThread1(l1);
 
-    EXPECT_TRUE(waitForThread(mutex, 1, 10000ms));
-    std::this_thread::sleep_for(10ms);
+    ASSERT_TRUE(l1.workerStarted.Wait(10000ms));
+    ASSERT_TRUE(l1.lockAttemptStarted.Wait(10000ms));
+    ASSERT_TRUE(l1.lockAcquired.Wait(10000ms));
 
-    EXPECT_TRUE(l1.haslock);
+    EXPECT_TRUE(l1.haslock.load());
 
-    event.Set();
+    firstWorkerMayRelease.Set();
 
+    ASSERT_TRUE(l1.workerFinished.Wait(10000ms));
     EXPECT_TRUE(waitThread1.timed_join(10000ms));
   }
 
-  locker<std::shared_lock<CSharedSection>> l2(sec, &mutex, &event);
-  locker<std::shared_lock<CSharedSection>> l3(sec, &mutex, &event);
-  locker<std::shared_lock<CSharedSection>> l4(sec, &mutex, &event);
-  locker<std::shared_lock<CSharedSection>> l5(sec, &mutex, &event);
+  CEvent secondWorkerMayRelease;
+  CEvent thirdWorkerMayRelease;
+  CEvent fourthWorkerMayRelease;
+  CEvent fifthWorkerMayRelease;
+  locker<std::shared_lock<CSharedSection>> l2(sec, &secondWorkerMayRelease);
+  locker<std::shared_lock<CSharedSection>> l3(sec, &thirdWorkerMayRelease);
+  locker<std::shared_lock<CSharedSection>> l4(sec, &fourthWorkerMayRelease);
+  locker<std::shared_lock<CSharedSection>> l5(sec, &fifthWorkerMayRelease);
   {
     std::unique_lock<CSharedSection> lock(sec);
     thread waitThread1(l2);
@@ -187,29 +208,48 @@ TEST(TestMultipleSharedSection, General)
     thread waitThread3(l4);
     thread waitThread4(l5);
 
-    EXPECT_TRUE(waitForThread(mutex, 4, 10000ms));
-    std::this_thread::sleep_for(10ms);
+    ASSERT_TRUE(l2.workerStarted.Wait(10000ms));
+    ASSERT_TRUE(l3.workerStarted.Wait(10000ms));
+    ASSERT_TRUE(l4.workerStarted.Wait(10000ms));
+    ASSERT_TRUE(l5.workerStarted.Wait(10000ms));
+    ASSERT_TRUE(l2.lockAttemptStarted.Wait(10000ms));
+    ASSERT_TRUE(l3.lockAttemptStarted.Wait(10000ms));
+    ASSERT_TRUE(l4.lockAttemptStarted.Wait(10000ms));
+    ASSERT_TRUE(l5.lockAttemptStarted.Wait(10000ms));
+    EXPECT_FALSE(l2.lockAcquired.Wait(20ms));
+    EXPECT_FALSE(l3.lockAcquired.Wait(20ms));
+    EXPECT_FALSE(l4.lockAcquired.Wait(20ms));
+    EXPECT_FALSE(l5.lockAcquired.Wait(20ms));
 
-    EXPECT_TRUE(!l2.haslock);
-    EXPECT_TRUE(!l3.haslock);
-    EXPECT_TRUE(!l4.haslock);
-    EXPECT_TRUE(!l5.haslock);
+    EXPECT_FALSE(l2.haslock.load());
+    EXPECT_FALSE(l3.haslock.load());
+    EXPECT_FALSE(l4.haslock.load());
+    EXPECT_FALSE(l5.haslock.load());
 
     lock.unlock();
 
-    EXPECT_TRUE(waitForWaiters(event, 4, 10000ms));
+    ASSERT_TRUE(l2.lockAcquired.Wait(10000ms));
+    ASSERT_TRUE(l3.lockAcquired.Wait(10000ms));
+    ASSERT_TRUE(l4.lockAcquired.Wait(10000ms));
+    ASSERT_TRUE(l5.lockAcquired.Wait(10000ms));
 
-    EXPECT_TRUE(l2.haslock);
-    EXPECT_TRUE(l3.haslock);
-    EXPECT_TRUE(l4.haslock);
-    EXPECT_TRUE(l5.haslock);
+    EXPECT_TRUE(l2.haslock.load());
+    EXPECT_TRUE(l3.haslock.load());
+    EXPECT_TRUE(l4.haslock.load());
+    EXPECT_TRUE(l5.haslock.load());
 
-    event.Set();
+    secondWorkerMayRelease.Set();
+    thirdWorkerMayRelease.Set();
+    fourthWorkerMayRelease.Set();
+    fifthWorkerMayRelease.Set();
 
+    ASSERT_TRUE(l2.workerFinished.Wait(10000ms));
+    ASSERT_TRUE(l3.workerFinished.Wait(10000ms));
+    ASSERT_TRUE(l4.workerFinished.Wait(10000ms));
+    ASSERT_TRUE(l5.workerFinished.Wait(10000ms));
     EXPECT_TRUE(waitThread1.timed_join(10000ms));
     EXPECT_TRUE(waitThread2.timed_join(10000ms));
     EXPECT_TRUE(waitThread3.timed_join(10000ms));
     EXPECT_TRUE(waitThread4.timed_join(10000ms));
   }
 }
-
