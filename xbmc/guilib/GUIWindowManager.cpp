@@ -1132,7 +1132,8 @@ void CGUIWindowManager::OnApplicationMessage(ThreadMessage* pMsg)
           CLog::Log(LOGWARNING, "Failed to get window with ID {} to send an action to",
                     pMsg->param1);
       }
-      delete action;
+      if (pMsg->sharedPayload.get() != action)
+        delete action;
     }
   }
   break;

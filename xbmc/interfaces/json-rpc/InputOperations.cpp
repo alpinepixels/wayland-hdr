@@ -15,12 +15,15 @@
 #include "guilib/GUIKeyboardFactory.h"
 #include "guilib/GUIWindow.h"
 #include "guilib/GUIWindowManager.h"
+#include "input/actions/Action.h"
 #include "input/actions/ActionIDs.h"
 #include "input/actions/ActionTranslator.h"
 #include "input/keymaps/ButtonTranslator.h"
 #include "messaging/ApplicationMessenger.h"
 #include "utils/Variant.h"
 #include "windowing/XBMC_events.h"
+
+#include <memory>
 
 using namespace KODI;
 using namespace JSONRPC;
@@ -36,13 +39,15 @@ bool CInputOperations::handleScreenSaver()
   return appPower->WakeUpScreenSaverAndDPMS();
 }
 
-JSONRPC_STATUS CInputOperations::SendAction(int actionID, bool wakeScreensaver /* = true */, bool waitResult /* = false */)
+JSONRPC_STATUS CInputOperations::SendAction(
+    int actionID, bool wakeScreensaver /* = true */, bool waitResult /* = false */)
 {
   if (!wakeScreensaver || !handleScreenSaver())
   {
     auto& components = CServiceBroker::GetAppComponents();
     const auto appPower = components.GetComponent<CApplicationPowerHandling>();
     appPower->ResetSystemIdleTimer();
+
     CGUIComponent* gui = CServiceBroker::GetGUI();
     if (gui)
       gui->GetAudioManager().PlayActionSound(actionID);
@@ -51,9 +56,15 @@ JSONRPC_STATUS CInputOperations::SendAction(int actionID, bool wakeScreensaver /
       CServiceBroker::GetAppMessenger()->SendMsg(TMSG_GUI_ACTION, WINDOW_INVALID, -1,
                                                  static_cast<void*>(new CAction(actionID)));
     else
-      CServiceBroker::GetAppMessenger()->PostMsg(TMSG_GUI_ACTION, WINDOW_INVALID, -1,
-                                                 static_cast<void*>(new CAction(actionID)));
+    {
+      auto action = std::make_shared<CAction>(actionID);
+      KODI::MESSAGING::ThreadMessage message{
+          TMSG_GUI_ACTION, WINDOW_INVALID, -1, action.get()};
+      message.sharedPayload = std::move(action);
+      CServiceBroker::GetAppMessenger()->PostMsg(std::move(message));
+    }
   }
+
   return ACK;
 }
 
