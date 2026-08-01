@@ -1253,6 +1253,38 @@ void JSONSchemaTypeDefinition::ResolveReference()
   referencedTypeSet = true;
 }
 
+void JSONSchemaTypeDefinition::BreakReferences(
+    std::unordered_set<JSONSchemaTypeDefinition*>& visited)
+{
+  if (!visited.insert(this).second)
+    return;
+
+  if (referencedType)
+    referencedType->BreakReferences(visited);
+
+  for (const auto& definition : extends)
+    definition->BreakReferences(visited);
+  for (const auto& definition : unionTypes)
+    definition->BreakReferences(visited);
+  for (const auto& definition : items)
+    definition->BreakReferences(visited);
+  for (const auto& definition : additionalItems)
+    definition->BreakReferences(visited);
+  for (const auto& property : properties)
+    property.second->BreakReferences(visited);
+
+  if (additionalProperties)
+    additionalProperties->BreakReferences(visited);
+
+  referencedType.reset();
+  extends.clear();
+  unionTypes.clear();
+  items.clear();
+  additionalItems.clear();
+  properties.clear();
+  additionalProperties.reset();
+}
+
 JSONSchemaTypeDefinition::CJsonSchemaPropertiesMap::CJsonSchemaPropertiesMap() :
    m_propertiesmap(std::map<std::string, JSONSchemaTypeDefinitionPtr>())
 {
@@ -1264,6 +1296,11 @@ void JSONSchemaTypeDefinition::CJsonSchemaPropertiesMap::add(
   std::string name = property->name;
   StringUtils::ToLower(name);
   m_propertiesmap[name] = property;
+}
+
+void JSONSchemaTypeDefinition::CJsonSchemaPropertiesMap::clear()
+{
+  m_propertiesmap.clear();
 }
 
 JSONSchemaTypeDefinition::CJsonSchemaPropertiesMap::JSONSchemaPropertiesIterator JSONSchemaTypeDefinition::CJsonSchemaPropertiesMap::begin() const
@@ -1484,7 +1521,22 @@ void CJSONServiceDescription::ResolveReferences()
 
 void CJSONServiceDescription::Cleanup()
 {
-  // reset all of the static data
+  // Schema definitions form an owning graph and can contain self-references
+  // or mutually-referencing nodes. Break those edges before releasing roots.
+  std::unordered_set<JSONSchemaTypeDefinition*> visited;
+
+  for (const auto& type : m_types)
+    type.second->BreakReferences(visited);
+
+  for (const auto& method : m_actionMap)
+  {
+    for (const auto& parameter : method.second.parameters)
+      parameter->BreakReferences(visited);
+
+    if (method.second.returns)
+      method.second.returns->BreakReferences(visited);
+  }
+
   m_notifications.clear();
   m_actionMap.clear();
   m_types.clear();

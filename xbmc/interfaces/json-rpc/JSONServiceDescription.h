@@ -14,6 +14,7 @@
 #include <limits>
 #include <memory>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace JSONRPC
@@ -40,6 +41,7 @@ namespace JSONRPC
     JSONRPC_STATUS Check(const CVariant& value, CVariant& outputValue, CVariant& errorData) const;
     void Print(bool isParameter, bool isGlobal, bool printDefault, bool printDescriptions, CVariant &output) const;
     void ResolveReference();
+    void BreakReferences(std::unordered_set<JSONSchemaTypeDefinition*>& visited);
 
     std::string missingReference;
 
@@ -185,6 +187,7 @@ namespace JSONRPC
       CJsonSchemaPropertiesMap();
 
       void add(const JSONSchemaTypeDefinitionPtr& property);
+      void clear();
 
       typedef std::map<std::string, JSONSchemaTypeDefinitionPtr>::const_iterator JSONSchemaPropertiesIterator;
       JSONSchemaPropertiesIterator begin() const;
