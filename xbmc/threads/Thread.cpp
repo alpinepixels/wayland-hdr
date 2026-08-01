@@ -71,26 +71,50 @@ CThread::CThread(IRunnable* pRunnable, const char* ThreadName)
 CThread::~CThread()
 {
   StopThread();
-  if (m_thread != nullptr)
+
+  std::shared_ptr<std::thread> thread;
   {
-    m_thread->detach();
-    delete m_thread;
+    std::unique_lock lock(m_CriticalSection);
+    thread = std::move(m_thread);
+  }
+
+  if (thread && thread->joinable())
+  {
+    if (thread->get_id() == std::this_thread::get_id())
+      thread->detach();
+    else
+      thread->join();
   }
 }
 
 void CThread::Create(bool bAutoDelete)
 {
-  if (m_thread != nullptr)
+  std::shared_ptr<std::thread> previousThread;
+  std::shared_future<bool> previousCompletion;
+
   {
-    // if the thread exited on it's own, without a call to StopThread, then we can get here
-    // incorrectly. We should be able to determine this by checking the promise.
-    std::future_status stat = m_future.wait_for(std::chrono::milliseconds(0));
-    // a status of 'ready' means the future contains the value so the thread has exited
-    // since the thread can't exit without setting the future.
-    if (stat == std::future_status::ready) // this is an indication the thread has exited.
-      StopThread(true);  // so let's just clean up
+    std::unique_lock lock(m_CriticalSection);
+    previousThread = m_thread;
+    previousCompletion = m_future;
+  }
+
+  if (previousThread)
+  {
+    // A completed previous lifetime may be retired before starting another.
+    // Capture its wrapper and completion state together under the lock.
+    if (previousCompletion.valid() &&
+        previousCompletion.wait_for(std::chrono::milliseconds(0)) ==
+            std::future_status::ready)
+    {
+      if (!JoinThread(previousThread, previousCompletion))
+      {
+        CLog::Log(LOGERROR, "{} - failed to retire completed thread {}",
+                  __FUNCTION__, m_ThreadName);
+        return;
+      }
+    }
     else
-    { // otherwise we have a problem.
+    {
       CLog::Log(LOGERROR, "{} - fatal error creating thread {} - old thread id not null",
                 __FUNCTION__, m_ThreadName);
       exit(1);
@@ -106,16 +130,16 @@ void CThread::Create(bool bAutoDelete)
   //std::unique_lock l(m_CriticalSection);
 
   std::promise<bool> prom;
-  m_future = prom.get_future();
+  std::shared_future<bool> completion = prom.get_future().share();
 
   {
-    // The std::thread internals must be set prior to the lambda doing
-    //   any work. This will cause the lambda to wait until m_thread
-    //   is fully initialized. Interestingly, using a std::atomic doesn't
-    //   have the appropriate memory barrier behavior to accomplish the
-    //   same thing so a full system mutex needs to be used.
+    // Publish the completion state and thread wrapper as one qualified
+    // lifetime while preventing the new worker from observing partially
+    // initialized thread state.
     std::unique_lock blockLambdaTillDone(m_CriticalSection);
-    m_thread = new std::thread([](CThread* pThread, std::promise<bool> promise)
+    m_future = std::move(completion);
+    m_joined = false;
+    m_thread = std::make_shared<std::thread>([](CThread* pThread, std::promise<bool> promise)
     {
       try
       {
@@ -218,15 +242,9 @@ void CThread::StopThread(bool bWait /*= true*/)
 
   m_bStop = true;
   m_StopEvent.Set();
-  std::unique_lock lock(m_CriticalSection);
-  std::thread* lthread = m_thread;
-  if (lthread != nullptr && bWait && !IsCurrentThread())
-  {
-    lock.unlock();
-    if (!Join())
-      lthread->join();
-    m_thread = nullptr;
-  }
+
+  if (bWait && !IsCurrentThread())
+    Join();
 }
 
 void CThread::Process()
@@ -251,50 +269,100 @@ CThread* CThread::GetCurrentThread()
 
 bool CThread::Join()
 {
-  std::unique_lock l(m_CriticalSection);
-  std::thread* lthread = m_thread;
-  if (lthread != nullptr)
+  std::shared_ptr<std::thread> thread;
+  std::shared_future<bool> completion;
+
   {
+    std::unique_lock lock(m_CriticalSection);
+
+    if (!m_thread)
+      return m_joined;
+
     if (IsCurrentThread())
       return false;
 
-    {
-      CSingleExit exit(m_CriticalSection); // don't hold the thread lock while we're waiting
-      m_future.wait();
-    }
-
-    // it's possible it's already joined since we released the lock above.
-    if (lthread->joinable())
-      m_thread->join();
-    return true;
+    thread = m_thread;
+    completion = m_future;
   }
-  else
-    return false;
+
+  return JoinThread(thread, completion);
 }
 
 bool CThread::Join(std::chrono::milliseconds duration)
 {
-  std::unique_lock l(m_CriticalSection);
-  std::thread* lthread = m_thread;
-  if (lthread != nullptr)
+  std::shared_ptr<std::thread> thread;
+  std::shared_future<bool> completion;
+
   {
+    std::unique_lock lock(m_CriticalSection);
+
+    if (!m_thread)
+      return m_joined;
+
     if (IsCurrentThread())
       return false;
 
-    {
-      CSingleExit exit(m_CriticalSection); // don't hold the thread lock while we're waiting
-      std::future_status stat = m_future.wait_for(duration);
-      if (stat != std::future_status::ready)
-        return false;
-    }
-
-    // it's possible it's already joined since we released the lock above.
-    if (lthread->joinable())
-      m_thread->join();
-    return true;
+    thread = m_thread;
+    completion = m_future;
   }
-  else
+
+  return JoinThread(thread, completion, duration);
+}
+
+bool CThread::JoinThread(const std::shared_ptr<std::thread>& thread,
+                         const std::shared_future<bool>& completion)
+{
+  if (!thread || !completion.valid())
     return false;
+
+  if (thread->get_id() == std::this_thread::get_id())
+    return false;
+
+  completion.wait();
+
+  std::unique_lock lock(m_CriticalSection);
+
+  // Serialize native join for all callers holding this exact wrapper.
+  if (thread->joinable())
+    thread->join();
+
+  // Retire only the exact lifetime supplied by the caller.
+  if (m_thread == thread)
+  {
+    m_thread.reset();
+    m_joined = true;
+  }
+
+  return true;
+}
+
+bool CThread::JoinThread(const std::shared_ptr<std::thread>& thread,
+                         const std::shared_future<bool>& completion,
+                         std::chrono::milliseconds duration)
+{
+  if (!thread || !completion.valid())
+    return false;
+
+  if (thread->get_id() == std::this_thread::get_id())
+    return false;
+
+  if (completion.wait_for(duration) != std::future_status::ready)
+    return false;
+
+  std::unique_lock lock(m_CriticalSection);
+
+  // Serialize native join for all callers holding this exact wrapper.
+  if (thread->joinable())
+    thread->join();
+
+  // A timeout cannot reach this point. Retire only this exact lifetime.
+  if (m_thread == thread)
+  {
+    m_thread.reset();
+    m_joined = true;
+  }
+
+  return true;
 }
 
 void CThread::Action()

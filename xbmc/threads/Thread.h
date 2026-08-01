@@ -16,6 +16,7 @@
 
 #include <atomic>
 #include <future>
+#include <memory>
 #ifdef TARGET_DARWIN
 #include <mach/mach.h>
 #endif
@@ -129,6 +130,11 @@ protected:
 
 private:
   void Action();
+  bool JoinThread(const std::shared_ptr<std::thread>& thread,
+                  const std::shared_future<bool>& completion);
+  bool JoinThread(const std::shared_ptr<std::thread>& thread,
+                  const std::shared_future<bool>& completion,
+                  std::chrono::milliseconds duration);
 
   bool m_bAutoDelete = false;
   CEvent m_StopEvent;
@@ -137,8 +143,9 @@ private:
   IRunnable* m_pRunnable;
 
   std::string m_ThreadName;
-  std::thread* m_thread = nullptr;
-  std::future<bool> m_future;
+  std::shared_ptr<std::thread> m_thread;
+  std::shared_future<bool> m_future;
+  bool m_joined{false};
 
   std::unique_ptr<IThreadImpl> m_impl;
 };

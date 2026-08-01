@@ -673,6 +673,27 @@ TEST(TestThreadJoin, AlreadyCompletedAndRepeatedJoinRemainSafe)
   waitThread.stop();
 }
 
+TEST(TestThreadJoin, RepeatedCreateAndJoinRetiresEachThread)
+{
+  join_waiter waiter;
+  waiter.release.Set();
+  thread waitThread(waiter);
+
+  ASSERT_TRUE(waiter.started.Wait(10000ms));
+  EXPECT_TRUE(waitThread.join());
+  EXPECT_TRUE(waiter.completed.Wait(0ms));
+
+  waiter.started.Reset();
+  waiter.completed.Reset();
+  waitThread.create();
+
+  ASSERT_TRUE(waiter.started.Wait(10000ms));
+  waiter.release.Set();
+  EXPECT_TRUE(waitThread.join());
+  EXPECT_TRUE(waiter.completed.Wait(0ms));
+  waitThread.stop();
+}
+
 template <class W> void RunMassEventTest(std::vector<std::shared_ptr<W>>& m, bool canWaitOnEvent)
 {
   std::vector<std::shared_ptr<thread>> t(NUMTHREADS);

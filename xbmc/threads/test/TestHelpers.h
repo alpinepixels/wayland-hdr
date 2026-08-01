@@ -72,5 +72,7 @@ public:
 
   bool timed_join(std::chrono::milliseconds duration) { return cthread->Join(duration); }
 
+  void create() { cthread->Create(); }
+
   void stop() { cthread->StopThread(); }
 };
