@@ -275,6 +275,32 @@ TEST(TestVideoColorState, DolbyVisionProfile81RequiresCompatibilityIdOne)
   EXPECT_FALSE(state.IsStructurallyValid());
 }
 
+TEST(TestVideoColorState, DolbyVisionProfile84RequiresHlgCompatibleEncoding)
+{
+  VideoSourceColorState state =
+      ValidDolbyVisionState(DynamicMetadataStatus::VALID);
+  state.classification =
+      VideoSourceClassification::DOLBY_VISION_PROFILE_8_4;
+  state.encoding.transfer = AVCOL_TRC_ARIB_STD_B67;
+  state.dolbyVision->profile = 8;
+  state.dolbyVision->compatibilityId = 4;
+  state.dolbyVision->baseLayerCompatibility =
+      DolbyVisionBaseLayerCompatibility::HLG_COMPATIBLE;
+
+  EXPECT_TRUE(state.IsStructurallyValid());
+
+  state.encoding.transfer = AVCOL_TRC_SMPTE2084;
+  EXPECT_FALSE(state.IsStructurallyValid());
+
+  state.encoding.transfer = AVCOL_TRC_ARIB_STD_B67;
+  state.dolbyVision->enhancementLayerPresent = true;
+  EXPECT_FALSE(state.IsStructurallyValid());
+
+  state.dolbyVision->enhancementLayerPresent = false;
+  state.encoding.primaries = AVCOL_PRI_BT709;
+  EXPECT_FALSE(state.IsStructurallyValid());
+}
+
 TEST(TestVideoColorState, Hdr10CompatibleBaseRequiresCompleteEncodingContract)
 {
   VideoSourceColorState state = ValidDolbyVisionState(DynamicMetadataStatus::VALID);

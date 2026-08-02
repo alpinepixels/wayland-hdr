@@ -237,11 +237,26 @@ TEST(TestVideoColorStateFFmpeg, ClassifiesDolbyVisionProfilesAndMissingRpu)
   EXPECT_EQ(state.dolbyVision->baseLayerCompatibility,
             DolbyVisionBaseLayerCompatibility::HDR10_COMPATIBLE);
 
+  SetDoviConfig(input.stream, 8, 4);
+  input.frame->color_trc = AVCOL_TRC_ARIB_STD_B67;
+  input.codec->color_trc = AVCOL_TRC_ARIB_STD_B67;
+  input.stream.colorTransferCharacteristic = AVCOL_TRC_ARIB_STD_B67;
+  state = BuildVideoSourceColorState(*input.frame, *input.codec, input.stream);
+  EXPECT_EQ(state.classification, VideoSourceClassification::DOLBY_VISION_PROFILE_8_4);
+  ASSERT_TRUE(state.dolbyVision);
+  EXPECT_EQ(state.dolbyVision->baseLayerCompatibility,
+            DolbyVisionBaseLayerCompatibility::HLG_COMPATIBLE);
+  EXPECT_TRUE(state.IsStructurallyValid());
+
+  input.frame->color_trc = AVCOL_TRC_SMPTE2084;
+  input.codec->color_trc = AVCOL_TRC_SMPTE2084;
+  input.stream.colorTransferCharacteristic = AVCOL_TRC_SMPTE2084;
   SetDoviConfig(input.stream, 8, 2);
   state = BuildVideoSourceColorState(*input.frame, *input.codec, input.stream);
   EXPECT_EQ(state.classification, VideoSourceClassification::DOLBY_VISION_UNSUPPORTED);
   ASSERT_TRUE(state.dolbyVision);
-  EXPECT_EQ(state.dolbyVision->baseLayerCompatibility, DolbyVisionBaseLayerCompatibility::UNPROVEN);
+  EXPECT_EQ(state.dolbyVision->baseLayerCompatibility,
+            DolbyVisionBaseLayerCompatibility::UNPROVEN);
 
   SetDoviConfig(input.stream, 9, 0);
   state = BuildVideoSourceColorState(*input.frame, *input.codec, input.stream);

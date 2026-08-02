@@ -300,6 +300,7 @@ bool IsDirectSignalEquivalent(const VideoSourceColorState& source,
     case VideoSourceClassification::DOLBY_VISION_PROFILE_5:
     case VideoSourceClassification::DOLBY_VISION_PROFILE_7:
     case VideoSourceClassification::DOLBY_VISION_PROFILE_8_1:
+    case VideoSourceClassification::DOLBY_VISION_PROFILE_8_4:
     case VideoSourceClassification::DOLBY_VISION_UNSUPPORTED:
       return policy.processing.path == ProcessingPath::NATIVE_PLATFORM &&
              policy.desiredOutput.encoding == OutputEncoding::NATIVE_DOLBY_VISION &&
@@ -342,6 +343,13 @@ bool IsSafeFallbackDirectValid(const VideoSourceColorState& source,
                  DolbyVisionBaseLayerCompatibility::HDR10_COMPATIBLE &&
              (policy.processing.dolbyVisionReshape == DolbyVisionReshapeMode::NONE ||
               policy.processing.dolbyVisionReshape == DolbyVisionReshapeMode::OPTIONAL_SKIP) &&
+             policy.processing.dynamicMetadata != DynamicMetadataMode::PROCESS;
+    case VideoSourceClassification::DOLBY_VISION_PROFILE_8_4:
+      return policy.desiredOutput.encoding == OutputEncoding::HLG_BT2020 &&
+             policy.desiredOutput.mode == VideoOutputMode::HDR_HLG && source.dolbyVision &&
+             source.dolbyVision->baseLayerCompatibility ==
+                 DolbyVisionBaseLayerCompatibility::HLG_COMPATIBLE &&
+             policy.processing.dolbyVisionReshape == DolbyVisionReshapeMode::OPTIONAL_SKIP &&
              policy.processing.dynamicMetadata != DynamicMetadataMode::PROCESS;
     case VideoSourceClassification::CONTRADICTORY:
     case VideoSourceClassification::SDR:
@@ -769,6 +777,117 @@ VideoColorPolicyResult ResolveVideoColorPolicy(const VideoColorPolicyInput& inpu
 
       return ResolveBaseLayer(source, renderer, display, settings, scanMode,
                               DolbyVisionReshapeMode::OPTIONAL_SKIP, reason);
+    }
+
+    case VideoSourceClassification::DOLBY_VISION_PROFILE_8_4:
+    {
+      // Profile 8.4 remains HLG-base compatible, but a complete RPU
+      // and reshape description represent the authoritative Dolby Vision
+      // image. Prefer qualified reconstruction and reserve the HLG base for
+      // an explicit compatibility fallback.
+      const bool applyProfile84Reshape =
+          HasUsableRpu(source) && source.dolbyVisionReshape.IsComplete() &&
+          IsImportable(renderer, scanMode) && CanUseColorProcessor(settings) &&
+          renderer.dolbyVision ==
+              DolbyVisionProcessingCapability::SINGLE_LAYER_NO_RESIDUAL;
+
+      if (applyProfile84Reshape)
+      {
+        VideoProcessingColorState processing{
+            ProcessingPath::COLOR_PROCESSOR,
+            DolbyVisionReshapeMode::REQUIRED,
+            ToneMapMode::NONE,
+            DynamicMetadataMode::PROCESS};
+        return ResolvePqOutput(source, renderer, display, settings, scanMode, processing);
+      }
+
+      if (NativePresentationAvailable(renderer) && display.hdrEnabled &&
+          display.nativeDolbyVision && opaque)
+        return Result(source, renderer, display, settings, PolicyDisposition::SUPPORTED,
+                      ColorExecutionDisposition::DIRECT, SafeFallbackExecution::NONE,
+                      PolicyReason::NONE,
+                      {ProcessingPath::NATIVE_PLATFORM, DolbyVisionReshapeMode::NONE,
+                       ToneMapMode::NONE, DynamicMetadataMode::NATIVE_OUTPUT},
+                      OutputEncoding::NATIVE_DOLBY_VISION);
+
+      if (!source.dolbyVision ||
+          source.dolbyVision->baseLayerCompatibility !=
+              DolbyVisionBaseLayerCompatibility::HLG_COMPATIBLE)
+        return RejectResult(source, renderer, display, settings,
+                            PolicyDisposition::UNSUPPORTED,
+                            PolicyReason::DV_BASE_LAYER_NOT_PROVEN);
+
+      if (display.hdrEnabled &&
+          display.hlg == HlgOutputCapability::NATIVE_END_TO_END &&
+          settings.hdrOutputPreference != HdrOutputPreference::FORCE_SDR)
+      {
+        if (!IsImportable(renderer, scanMode))
+          return RejectResult(source, renderer, display, settings,
+                              PolicyDisposition::UNSUPPORTED,
+                              ImportFailureReason(scanMode));
+
+        return Result(
+            source, renderer, display, settings,
+            PolicyDisposition::SAFE_FALLBACK,
+            ColorExecutionDisposition::SAFE_FALLBACK,
+            SafeFallbackExecution::DIRECT_PRESENTATION,
+            PolicyReason::DV_BASE_LAYER_FALLBACK,
+            {ProcessingPath::DIRECT,
+             DolbyVisionReshapeMode::OPTIONAL_SKIP,
+             ToneMapMode::NONE,
+             DynamicMetadataMode::RETAIN_ONLY},
+            OutputEncoding::HLG_BT2020);
+      }
+
+      if (!IsImportable(renderer, scanMode) ||
+          !CanUseColorProcessor(settings))
+        return RejectResult(
+            source, renderer, display, settings,
+            PolicyDisposition::UNSUPPORTED,
+            IsImportable(renderer, scanMode)
+                ? PolicyReason::HLG_NATIVE_OUTPUT_UNAVAILABLE
+                : ImportFailureReason(scanMode));
+
+      const bool wantSdr = WantsSdr(display, settings);
+      const bool canSdr =
+          renderer.hlg == HlgProcessingCapability::CONVERT_TO_SDR ||
+          renderer.hlg == HlgProcessingCapability::CONVERT_TO_PQ_OR_SDR;
+      const bool canPq =
+          renderer.hlg == HlgProcessingCapability::CONVERT_TO_PQ ||
+          renderer.hlg == HlgProcessingCapability::CONVERT_TO_PQ_OR_SDR;
+
+      if (wantSdr && canSdr)
+        return Result(
+            source, renderer, display, settings,
+            PolicyDisposition::SAFE_FALLBACK,
+            ColorExecutionDisposition::SAFE_FALLBACK,
+            SafeFallbackExecution::QUALIFIED_PROCESSING,
+            PolicyReason::DV_BASE_LAYER_FALLBACK,
+            {ProcessingPath::COLOR_PROCESSOR,
+             DolbyVisionReshapeMode::OPTIONAL_SKIP,
+             ToneMapMode::HLG_TO_SDR,
+             DynamicMetadataMode::RETAIN_ONLY},
+            OutputEncoding::SDR_BT709);
+
+      if (!wantSdr && display.pqBt2020 && canPq &&
+          HasValidHdrTargetLuminance(display))
+        return Result(
+            source, renderer, display, settings,
+            PolicyDisposition::SAFE_FALLBACK,
+            ColorExecutionDisposition::SAFE_FALLBACK,
+            SafeFallbackExecution::QUALIFIED_PROCESSING,
+            PolicyReason::DV_BASE_LAYER_FALLBACK,
+            {ProcessingPath::COLOR_PROCESSOR,
+             DolbyVisionReshapeMode::OPTIONAL_SKIP,
+             ToneMapMode::HLG_TO_PQ,
+             DynamicMetadataMode::RETAIN_ONLY},
+            OutputEncoding::PQ_BT2020);
+
+      return RejectResult(
+          source, renderer, display, settings,
+          PolicyDisposition::UNSUPPORTED,
+          wantSdr ? PolicyReason::TONE_MAPPING_UNAVAILABLE
+                  : PolicyReason::HLG_NATIVE_OUTPUT_UNAVAILABLE);
     }
 
     case VideoSourceClassification::DOLBY_VISION_UNSUPPORTED:

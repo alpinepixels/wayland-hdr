@@ -35,6 +35,7 @@ enum class VideoSourceClassification
   DOLBY_VISION_PROFILE_5,
   DOLBY_VISION_PROFILE_7,
   DOLBY_VISION_PROFILE_8_1,
+  DOLBY_VISION_PROFILE_8_4,
   DOLBY_VISION_UNSUPPORTED,
 };
 
@@ -95,6 +96,7 @@ enum class DolbyVisionBaseLayerCompatibility
 {
   UNPROVEN,
   HDR10_COMPATIBLE,
+  HLG_COMPATIBLE,
 };
 
 struct VideoSourceColorEncoding

@@ -415,13 +415,18 @@ DolbyVisionBaseLayerCompatibility ResolveDoviBaseLayerCompatibility(
 {
   if (!description.baseLayerPresent || description.enhancementLayerPresent ||
       description.residualRequirement != DolbyVisionResidualRequirement::NONE ||
-      encoding.primaries != AVCOL_PRI_BT2020 || encoding.transfer != AVCOL_TRC_SMPTE2084 ||
-      encoding.matrix != AVCOL_SPC_BT2020_NCL)
+      encoding.primaries != AVCOL_PRI_BT2020 || encoding.matrix != AVCOL_SPC_BT2020_NCL)
     return DolbyVisionBaseLayerCompatibility::UNPROVEN;
 
-  if (description.profile == 7 || (description.profile == 8 && description.compatibilityId == 1) ||
-      description.compatibilityId == 1)
+  if (encoding.transfer == AVCOL_TRC_SMPTE2084 &&
+      (description.profile == 7 ||
+       (description.profile == 8 && description.compatibilityId == 1) ||
+       description.compatibilityId == 1))
     return DolbyVisionBaseLayerCompatibility::HDR10_COMPATIBLE;
+
+  if (encoding.transfer == AVCOL_TRC_ARIB_STD_B67 && description.profile == 8 &&
+      description.compatibilityId == 4)
+    return DolbyVisionBaseLayerCompatibility::HLG_COMPATIBLE;
 
   return DolbyVisionBaseLayerCompatibility::UNPROVEN;
 }
@@ -433,7 +438,12 @@ VideoSourceClassification ClassifySource(const VideoSourceColorEncoding& encodin
 {
   if (hasDoviFacts)
   {
-    if (encoding.transfer != AVCOL_TRC_UNSPECIFIED && encoding.transfer != AVCOL_TRC_SMPTE2084)
+    const bool supportedDoviTransfer =
+        encoding.transfer == AVCOL_TRC_UNSPECIFIED ||
+        encoding.transfer == AVCOL_TRC_SMPTE2084 ||
+        (encoding.transfer == AVCOL_TRC_ARIB_STD_B67 && dovi && dovi->profile == 8 &&
+         dovi->compatibilityId == 4);
+    if (!supportedDoviTransfer)
       return VideoSourceClassification::DOLBY_VISION_UNSUPPORTED;
     if (!dovi)
       return VideoSourceClassification::DOLBY_VISION_UNSUPPORTED;
@@ -445,6 +455,8 @@ VideoSourceClassification ClassifySource(const VideoSourceColorEncoding& encodin
       return VideoSourceClassification::DOLBY_VISION_PROFILE_7;
     if (dovi->profile == 8 && dovi->compatibilityId == 1)
       return VideoSourceClassification::DOLBY_VISION_PROFILE_8_1;
+    if (dovi->profile == 8 && dovi->compatibilityId == 4)
+      return VideoSourceClassification::DOLBY_VISION_PROFILE_8_4;
     return VideoSourceClassification::DOLBY_VISION_UNSUPPORTED;
   }
 
@@ -778,6 +790,8 @@ VideoSourceColorState BuildOpaqueVideoSourceColorState(uint32_t decodedWidth,
       classification = VideoSourceClassification::DOLBY_VISION_PROFILE_7;
     else if (description.profile == 8 && description.compatibilityId == 1)
       classification = VideoSourceClassification::DOLBY_VISION_PROFILE_8_1;
+    else if (description.profile == 8 && description.compatibilityId == 4)
+      classification = VideoSourceClassification::DOLBY_VISION_PROFILE_8_4;
     else
       classification = VideoSourceClassification::DOLBY_VISION_UNSUPPORTED;
   }

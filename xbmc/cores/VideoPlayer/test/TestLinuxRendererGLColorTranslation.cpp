@@ -199,6 +199,33 @@ TEST(TestLinuxRendererGLColorTranslation, Profile81ApplyAndSkipAttachReshapeExac
   EXPECT_EQ(skip.ReshapeHash(), 0U);
 }
 
+TEST(TestLinuxRendererGLColorTranslation, Profile84RequiredReshapeReachesLibplacebo)
+{
+  auto source = DolbyVisionSource(8);
+  source.classification = VideoSourceClassification::DOLBY_VISION_PROFILE_8_4;
+  source.encoding.transfer = AVCOL_TRC_ARIB_STD_B67;
+  ASSERT_TRUE(source.dolbyVision);
+  source.dolbyVision->compatibilityId = 4;
+  source.dolbyVision->baseLayerCompatibility =
+      DolbyVisionBaseLayerCompatibility::HLG_COMPATIBLE;
+  ASSERT_TRUE(source.IsStructurallyValid());
+
+  const auto request = Request(std::move(source), DolbyVisionReshapeMode::REQUIRED);
+  CQualifiedLinuxColorTranslation translation;
+  ASSERT_TRUE(translation.Build(Input(request)).success);
+
+  EXPECT_TRUE(translation.DolbyVisionAttached());
+  EXPECT_EQ(translation.SourceFrame().repr.sys, PL_COLOR_SYSTEM_DOLBYVISION);
+  EXPECT_EQ(translation.SourceFrame().repr.dovi, &translation.DolbyVisionMetadata());
+  EXPECT_NE(translation.ReshapeHash(), 0U);
+
+  translation.BindTargetTexture(reinterpret_cast<pl_tex>(uintptr_t{3}));
+  g_observation = {};
+  EXPECT_TRUE(translation.Render(nullptr, ObserveRender));
+  EXPECT_TRUE(g_observation.called);
+  EXPECT_EQ(g_observation.dovi, &translation.DolbyVisionMetadata());
+}
+
 TEST(TestLinuxRendererGLColorTranslation, ColorMapAndPeakDetectionFollowQualifiedRequest)
 {
   auto request = Request(DolbyVisionSource(5), DolbyVisionReshapeMode::REQUIRED);

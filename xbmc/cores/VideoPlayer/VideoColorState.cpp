@@ -30,6 +30,7 @@ bool IsDolbyVisionClassification(VideoSourceClassification classification)
     case VideoSourceClassification::DOLBY_VISION_PROFILE_5:
     case VideoSourceClassification::DOLBY_VISION_PROFILE_7:
     case VideoSourceClassification::DOLBY_VISION_PROFILE_8_1:
+    case VideoSourceClassification::DOLBY_VISION_PROFILE_8_4:
     case VideoSourceClassification::DOLBY_VISION_UNSUPPORTED:
       return true;
     default:
@@ -48,6 +49,9 @@ bool MatchesDolbyVisionDescription(VideoSourceClassification classification,
       return description.profile == 7 && description.baseLayerPresent;
     case VideoSourceClassification::DOLBY_VISION_PROFILE_8_1:
       return description.profile == 8 && description.compatibilityId == 1 &&
+             description.baseLayerPresent;
+    case VideoSourceClassification::DOLBY_VISION_PROFILE_8_4:
+      return description.profile == 8 && description.compatibilityId == 4 &&
              description.baseLayerPresent;
     case VideoSourceClassification::DOLBY_VISION_UNSUPPORTED:
       return true;
@@ -151,10 +155,11 @@ bool VideoSourceColorEncoding::IsStructurallyValid(VideoSourceClassification cla
     case VideoSourceClassification::DOLBY_VISION_PROFILE_5:
     case VideoSourceClassification::DOLBY_VISION_PROFILE_7:
     case VideoSourceClassification::DOLBY_VISION_PROFILE_8_1:
-      // Dolby Vision ingestion currently exposes PQ for known base layers, but
-      // UNKNOWN remains structurally valid until HDRDV-02 normalizes exact
-      // decoder metadata. No processing decision is inferred here.
+      // Known HDR10-compatible Dolby Vision base layers use PQ.
       return transfer == AVCOL_TRC_UNSPECIFIED || IsPqTransfer(transfer);
+    case VideoSourceClassification::DOLBY_VISION_PROFILE_8_4:
+      // Profile 8.4 carries an HLG-compatible base layer.
+      return transfer == AVCOL_TRC_UNSPECIFIED || IsHlgTransfer(transfer);
     case VideoSourceClassification::DOLBY_VISION_UNSUPPORTED:
       // Preserve contradictory encoding facts for explicit later fallback;
       // unsupported does not authorize a processing interpretation.
@@ -334,8 +339,9 @@ bool DolbyVisionLuminanceState::IsStructurallyValid() const
 
 bool DolbyVisionSourceDescription::IsStructurallyValid() const
 {
-  return baseLayerCompatibility != DolbyVisionBaseLayerCompatibility::HDR10_COMPATIBLE ||
-         (baseLayerPresent && residualRequirement == DolbyVisionResidualRequirement::NONE);
+  return baseLayerCompatibility == DolbyVisionBaseLayerCompatibility::UNPROVEN ||
+         (baseLayerPresent && !enhancementLayerPresent &&
+          residualRequirement == DolbyVisionResidualRequirement::NONE);
 }
 
 void VideoSourceColorState::Reset()
@@ -368,6 +374,12 @@ bool VideoSourceColorState::IsStructurallyValid() const
       dolbyVision->baseLayerCompatibility == DolbyVisionBaseLayerCompatibility::HDR10_COMPATIBLE &&
       (dolbyVision->enhancementLayerPresent || encoding.primaries != AVCOL_PRI_BT2020 ||
        encoding.transfer != AVCOL_TRC_SMPTE2084 || encoding.matrix != AVCOL_SPC_BT2020_NCL))
+    return false;
+
+  if (dolbyVision &&
+      dolbyVision->baseLayerCompatibility == DolbyVisionBaseLayerCompatibility::HLG_COMPATIBLE &&
+      (dolbyVision->enhancementLayerPresent || encoding.primaries != AVCOL_PRI_BT2020 ||
+       encoding.transfer != AVCOL_TRC_ARIB_STD_B67 || encoding.matrix != AVCOL_SPC_BT2020_NCL))
     return false;
 
   if (!isDolbyVision && dynamicMetadata.dolbyVisionRpu.status != DynamicMetadataStatus::ABSENT)
@@ -532,6 +544,8 @@ const char* ToString(VideoSourceClassification classification)
       return "DV_P7";
     case VideoSourceClassification::DOLBY_VISION_PROFILE_8_1:
       return "DV_P8_1";
+    case VideoSourceClassification::DOLBY_VISION_PROFILE_8_4:
+      return "DV_P8_4";
     case VideoSourceClassification::DOLBY_VISION_UNSUPPORTED:
       return "DV_UNSUPPORTED";
   }
@@ -622,6 +636,8 @@ const char* ToString(DolbyVisionBaseLayerCompatibility compatibility)
       return "UNPROVEN";
     case DolbyVisionBaseLayerCompatibility::HDR10_COMPATIBLE:
       return "HDR10_COMPATIBLE";
+    case DolbyVisionBaseLayerCompatibility::HLG_COMPATIBLE:
+      return "HLG_COMPATIBLE";
   }
 
   return "UNPROVEN";

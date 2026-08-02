@@ -69,17 +69,27 @@ VideoSourceColorState Source(VideoSourceClassification classification)
     case VideoSourceClassification::DOLBY_VISION_PROFILE_5:
     case VideoSourceClassification::DOLBY_VISION_PROFILE_7:
     case VideoSourceClassification::DOLBY_VISION_PROFILE_8_1:
+    case VideoSourceClassification::DOLBY_VISION_PROFILE_8_4:
     case VideoSourceClassification::DOLBY_VISION_UNSUPPORTED:
     {
-      source.encoding = {AVCOL_PRI_BT2020, AVCOL_TRC_SMPTE2084, AVCOL_SPC_BT2020_NCL,
-                         VideoColorRange::LIMITED, AVCHROMA_LOC_LEFT};
+      source.encoding = {
+          AVCOL_PRI_BT2020,
+          classification == VideoSourceClassification::DOLBY_VISION_PROFILE_8_4
+              ? AVCOL_TRC_ARIB_STD_B67
+              : AVCOL_TRC_SMPTE2084,
+          AVCOL_SPC_BT2020_NCL,
+          VideoColorRange::LIMITED,
+          AVCHROMA_LOC_LEFT};
       const uint8_t profile =
           classification == VideoSourceClassification::DOLBY_VISION_PROFILE_5     ? 5
           : classification == VideoSourceClassification::DOLBY_VISION_PROFILE_7   ? 7
           : classification == VideoSourceClassification::DOLBY_VISION_PROFILE_8_1 ? 8
+          : classification == VideoSourceClassification::DOLBY_VISION_PROFILE_8_4 ? 8
                                                                                   : 9;
       const uint8_t compatibilityId =
-          classification == VideoSourceClassification::DOLBY_VISION_PROFILE_8_1 ? 1 : 0;
+          classification == VideoSourceClassification::DOLBY_VISION_PROFILE_8_1 ? 1
+          : classification == VideoSourceClassification::DOLBY_VISION_PROFILE_8_4 ? 4
+                                                                                   : 0;
       source.dolbyVision =
           DolbyVisionSourceDescription{profile,
                                        9,
@@ -94,7 +104,14 @@ VideoSourceColorState Source(VideoSourceClassification classification)
         source.dolbyVision->baseLayerCompatibility =
             DolbyVisionBaseLayerCompatibility::HDR10_COMPATIBLE;
       }
-      source.dynamicMetadata.dolbyVisionRpu = Metadata(DynamicMetadataStatus::VALID);
+      else if (classification ==
+               VideoSourceClassification::DOLBY_VISION_PROFILE_8_4)
+      {
+        source.dolbyVision->baseLayerCompatibility =
+            DolbyVisionBaseLayerCompatibility::HLG_COMPATIBLE;
+      }
+      source.dynamicMetadata.dolbyVisionRpu =
+          Metadata(DynamicMetadataStatus::VALID);
       source.dolbyVisionReshape.status = DolbyVisionReshapeStatus::COMPLETE;
       source.dolbyVisionReshape.baseLayerBitDepth = 10;
       source.dolbyVisionReshape.enhancementLayerBitDepth = 10;
@@ -777,6 +794,86 @@ TEST(TestVideoColorPolicy, Profile81RecordsApplyAndSkip)
     result = Resolve(missingSource, Renderer(), HdrDisplay(), settings);
     EXPECT_EQ(result.disposition, PolicyDisposition::UNSUPPORTED);
   }
+}
+
+TEST(TestVideoColorPolicy, Profile84PrefersReshapeAndUsesProvenHlgBaseFallback)
+{
+  auto source = Source(VideoSourceClassification::DOLBY_VISION_PROFILE_8_4);
+
+  auto result = Resolve(source);
+  EXPECT_EQ(result.disposition, PolicyDisposition::SUPPORTED);
+  EXPECT_EQ(result.execution, ColorExecutionDisposition::QUALIFIED);
+  EXPECT_EQ(result.safeFallbackExecution, SafeFallbackExecution::NONE);
+  EXPECT_EQ(result.reason, PolicyReason::NONE);
+  EXPECT_EQ(result.processing.path, ProcessingPath::COLOR_PROCESSOR);
+  EXPECT_EQ(result.processing.dolbyVisionReshape, DolbyVisionReshapeMode::REQUIRED);
+  EXPECT_EQ(result.processing.toneMap, ToneMapMode::NONE);
+  EXPECT_EQ(result.processing.dynamicMetadata, DynamicMetadataMode::PROCESS);
+  EXPECT_EQ(result.desiredOutput.encoding, OutputEncoding::PQ_BT2020);
+  EXPECT_EQ(result.desiredOutput.mode, VideoOutputMode::HDR_PQ);
+
+  auto fallbackSource = source;
+  fallbackSource.dynamicMetadata.dolbyVisionRpu = {};
+  fallbackSource.dolbyVisionReshape = {};
+  ASSERT_TRUE(fallbackSource.IsStructurallyValid());
+
+  auto display = HdrDisplay();
+  display.hlg = HlgOutputCapability::NATIVE_END_TO_END;
+
+  result = Resolve(fallbackSource, Renderer(), display);
+  EXPECT_EQ(result.disposition, PolicyDisposition::SAFE_FALLBACK);
+  EXPECT_EQ(result.execution, ColorExecutionDisposition::SAFE_FALLBACK);
+  EXPECT_EQ(result.safeFallbackExecution, SafeFallbackExecution::DIRECT_PRESENTATION);
+  EXPECT_EQ(result.reason, PolicyReason::DV_BASE_LAYER_FALLBACK);
+  EXPECT_EQ(result.processing.path, ProcessingPath::DIRECT);
+  EXPECT_EQ(result.processing.dolbyVisionReshape, DolbyVisionReshapeMode::OPTIONAL_SKIP);
+  EXPECT_EQ(result.processing.toneMap, ToneMapMode::NONE);
+  EXPECT_EQ(result.processing.dynamicMetadata, DynamicMetadataMode::RETAIN_ONLY);
+  EXPECT_EQ(result.desiredOutput.encoding, OutputEncoding::HLG_BT2020);
+  EXPECT_EQ(result.desiredOutput.mode, VideoOutputMode::HDR_HLG);
+
+  auto unprovenSource = fallbackSource;
+  unprovenSource.dolbyVision->baseLayerCompatibility =
+      DolbyVisionBaseLayerCompatibility::UNPROVEN;
+  result = Resolve(unprovenSource, Renderer(), display);
+  EXPECT_EQ(result.disposition, PolicyDisposition::UNSUPPORTED);
+  EXPECT_EQ(result.reason, PolicyReason::DV_BASE_LAYER_NOT_PROVEN);
+
+  result = Resolve(fallbackSource);
+  EXPECT_EQ(result.disposition, PolicyDisposition::SAFE_FALLBACK);
+  EXPECT_EQ(result.execution, ColorExecutionDisposition::SAFE_FALLBACK);
+  EXPECT_EQ(result.safeFallbackExecution, SafeFallbackExecution::QUALIFIED_PROCESSING);
+  EXPECT_EQ(result.reason, PolicyReason::DV_BASE_LAYER_FALLBACK);
+  EXPECT_EQ(result.processing.path, ProcessingPath::COLOR_PROCESSOR);
+  EXPECT_EQ(result.processing.dolbyVisionReshape, DolbyVisionReshapeMode::OPTIONAL_SKIP);
+  EXPECT_EQ(result.processing.toneMap, ToneMapMode::HLG_TO_PQ);
+  EXPECT_EQ(result.processing.dynamicMetadata, DynamicMetadataMode::RETAIN_ONLY);
+  EXPECT_EQ(result.desiredOutput.encoding, OutputEncoding::PQ_BT2020);
+  EXPECT_EQ(result.desiredOutput.mode, VideoOutputMode::HDR_PQ);
+
+  result = Resolve(fallbackSource, Renderer(), SdrDisplay(), Settings());
+  EXPECT_EQ(result.disposition, PolicyDisposition::SAFE_FALLBACK);
+  EXPECT_EQ(result.execution, ColorExecutionDisposition::SAFE_FALLBACK);
+  EXPECT_EQ(result.safeFallbackExecution, SafeFallbackExecution::QUALIFIED_PROCESSING);
+  EXPECT_EQ(result.reason, PolicyReason::DV_BASE_LAYER_FALLBACK);
+  EXPECT_EQ(result.processing.path, ProcessingPath::COLOR_PROCESSOR);
+  EXPECT_EQ(result.processing.dolbyVisionReshape, DolbyVisionReshapeMode::OPTIONAL_SKIP);
+  EXPECT_EQ(result.processing.toneMap, ToneMapMode::HLG_TO_SDR);
+  EXPECT_EQ(result.processing.dynamicMetadata, DynamicMetadataMode::RETAIN_ONLY);
+  EXPECT_EQ(result.desiredOutput.encoding, OutputEncoding::SDR_BT709);
+  EXPECT_EQ(result.desiredOutput.mode, VideoOutputMode::SDR);
+
+  auto renderer = Renderer();
+  renderer.hlg = HlgProcessingCapability::NONE;
+  result = Resolve(fallbackSource, renderer);
+  EXPECT_EQ(result.disposition, PolicyDisposition::UNSUPPORTED);
+  EXPECT_EQ(result.reason, PolicyReason::HLG_NATIVE_OUTPUT_UNAVAILABLE);
+
+  renderer = Renderer();
+  renderer.hlg = HlgProcessingCapability::CONVERT_TO_PQ;
+  result = Resolve(fallbackSource, renderer, SdrDisplay(), Settings());
+  EXPECT_EQ(result.disposition, PolicyDisposition::UNSUPPORTED);
+  EXPECT_EQ(result.reason, PolicyReason::TONE_MAPPING_UNAVAILABLE);
 }
 
 TEST(TestVideoColorPolicy, Profile81SdrUsesExplicitToneMapping)
