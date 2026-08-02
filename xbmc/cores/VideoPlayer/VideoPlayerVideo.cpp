@@ -7,6 +7,7 @@
  */
 
 #include "VideoPlayerVideo.h"
+#include "VideoOutputWaitPolicy.h"
 
 #include "DVDCodecs/DVDCodecUtils.h"
 #include "DVDCodecs/DVDFactoryCodec.h"
@@ -1313,17 +1314,11 @@ CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture(VideoPicture* p
     return OUTPUT_DROPPED;
   }
 
-  switch (waitOutcome.result)
+  if (ShouldRetryVideoOutput(waitOutcome.result))
   {
-    case CRenderManager::BufferWaitResult::AVAILABLE:
-    case CRenderManager::BufferWaitResult::ALREADY_SATISFIED:
-      break;
-
-    case CRenderManager::BufferWaitResult::TIMEOUT:
-    case CRenderManager::BufferWaitResult::INTERRUPTED:
-    case CRenderManager::BufferWaitResult::STOPPED:
-    case CRenderManager::BufferWaitResult::ADMISSION_CLOSED:
-      return OUTPUT_AGAIN;
+    // ALREADY_SATISFIED means the held paused presentation satisfies display
+    // output; it does not mean this newly decoded picture was consumed.
+    return OUTPUT_AGAIN;
   }
 
   ProcessOverlays(pPicture, pPicture->pts, waitOutcome.reservation);

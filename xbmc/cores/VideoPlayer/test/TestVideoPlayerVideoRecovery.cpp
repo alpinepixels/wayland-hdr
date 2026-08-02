@@ -4,6 +4,7 @@
  */
 
 #include "cores/VideoPlayer/VideoPlayerVideo.h"
+#include "cores/VideoPlayer/VideoOutputWaitPolicy.h"
 
 #include <gtest/gtest.h>
 
@@ -69,4 +70,28 @@ TEST(TestVideoPlayerVideoRecovery, NormalOutputOrderingIsUnchanged)
   EXPECT_TRUE(stages.policyResolved);
   EXPECT_TRUE(stages.reserved);
   EXPECT_TRUE(stages.submitted);
+}
+
+TEST(TestVideoPlayerVideoRecovery, AvailableBufferPermitsPictureSubmission)
+{
+  EXPECT_FALSE(
+      ShouldRetryVideoOutput(CRenderManager::BufferWaitResult::AVAILABLE));
+}
+
+TEST(TestVideoPlayerVideoRecovery, PausedSatisfiedPictureIsRetainedForResume)
+{
+  EXPECT_TRUE(ShouldRetryVideoOutput(
+      CRenderManager::BufferWaitResult::ALREADY_SATISFIED));
+}
+
+TEST(TestVideoPlayerVideoRecovery, NonAvailableBufferResultsRetainPicture)
+{
+  EXPECT_TRUE(
+      ShouldRetryVideoOutput(CRenderManager::BufferWaitResult::TIMEOUT));
+  EXPECT_TRUE(
+      ShouldRetryVideoOutput(CRenderManager::BufferWaitResult::INTERRUPTED));
+  EXPECT_TRUE(
+      ShouldRetryVideoOutput(CRenderManager::BufferWaitResult::STOPPED));
+  EXPECT_TRUE(ShouldRetryVideoOutput(
+      CRenderManager::BufferWaitResult::ADMISSION_CLOSED));
 }
