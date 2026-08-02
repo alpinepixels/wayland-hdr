@@ -1292,8 +1292,22 @@ public:
   }
   static bool ValidateOwnershipForTest(CRenderManager& manager, const char* context)
   {
-    std::unique_lock lock(manager.m_presentlock);
-    return manager.ValidateOwnershipState(context);
+    std::optional<CRenderManager::AuthorityRevocationSnapshot> revocation;
+    {
+      std::unique_lock lock(manager.m_presentlock);
+      const auto registry = manager.ValidateSlotRegistry();
+      const auto views = manager.ValidateCompatibilityViews();
+
+      if (registry.IsValid() && views.IsValid())
+        return true;
+
+      revocation = manager.ContainOwnershipCorruption(context, registry, views);
+    }
+
+    if (revocation)
+      manager.ExecuteAuthorityRevocationFanoutUnlocked(*revocation);
+
+    return false;
   }
 
   static bool OwnershipInvariantFailed(const CRenderManager& manager)
@@ -1959,9 +1973,6 @@ TEST(TestRenderManagerOwnershipTransaction, RandomizedRegistryMatchesReferenceMo
 
 TEST(TestRenderManagerOwnershipValidation, ActiveSlotWithoutPresentationClosesContainment)
 {
-#ifndef NDEBUG
-  GTEST_SKIP() << "Debug builds assert immediately on ownership corruption";
-#else
   CDVDClock clock;
   CRenderManager manager(clock, nullptr);
   CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
@@ -1972,14 +1983,10 @@ TEST(TestRenderManagerOwnershipValidation, ActiveSlotWithoutPresentationClosesCo
       manager, "active-without-frame"));
   ExpectOwnershipContainment(manager);
   CTestRenderManagerFlushAccess::ResetAfterOwnershipValidationTest(manager, 4);
-#endif
 }
 
 TEST(TestRenderManagerOwnershipValidation, InactiveSlotWithPresentationClosesContainment)
 {
-#ifndef NDEBUG
-  GTEST_SKIP() << "Debug builds assert immediately on ownership corruption";
-#else
   CDVDClock clock;
   CRenderManager manager(clock, nullptr);
   CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
@@ -1990,14 +1997,10 @@ TEST(TestRenderManagerOwnershipValidation, InactiveSlotWithPresentationClosesCon
       manager, "inactive-with-frame"));
   ExpectOwnershipContainment(manager);
   CTestRenderManagerFlushAccess::ResetAfterOwnershipValidationTest(manager, 4);
-#endif
 }
 
 TEST(TestRenderManagerOwnershipValidation, DuplicateCurrentOwnersCloseContainment)
 {
-#ifndef NDEBUG
-  GTEST_SKIP() << "Debug builds assert immediately on ownership corruption";
-#else
   CDVDClock clock;
   CRenderManager manager(clock, nullptr);
   CTestRenderManagerFlushAccess::ConfigurePool(manager, 5);
@@ -2009,14 +2012,10 @@ TEST(TestRenderManagerOwnershipValidation, DuplicateCurrentOwnersCloseContainmen
       manager, "duplicate-current"));
   ExpectOwnershipContainment(manager);
   CTestRenderManagerFlushAccess::ResetAfterOwnershipValidationTest(manager, 5);
-#endif
 }
 
 TEST(TestRenderManagerOwnershipValidation, DuplicatePastOwnersCloseContainment)
 {
-#ifndef NDEBUG
-  GTEST_SKIP() << "Debug builds assert immediately on ownership corruption";
-#else
   CDVDClock clock;
   CRenderManager manager(clock, nullptr);
   CTestRenderManagerFlushAccess::ConfigurePool(manager, 5);
@@ -2028,14 +2027,10 @@ TEST(TestRenderManagerOwnershipValidation, DuplicatePastOwnersCloseContainment)
       manager, "duplicate-past"));
   ExpectOwnershipContainment(manager);
   CTestRenderManagerFlushAccess::ResetAfterOwnershipValidationTest(manager, 5);
-#endif
 }
 
 TEST(TestRenderManagerOwnershipValidation, DuplicateQueueReferenceClosesContainment)
 {
-#ifndef NDEBUG
-  GTEST_SKIP() << "Debug builds assert immediately on ownership corruption";
-#else
   CDVDClock clock;
   CRenderManager manager(clock, nullptr);
   CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
@@ -2046,14 +2041,10 @@ TEST(TestRenderManagerOwnershipValidation, DuplicateQueueReferenceClosesContainm
       manager, "duplicate-queue-ref"));
   ExpectOwnershipContainment(manager);
   CTestRenderManagerFlushAccess::ResetAfterOwnershipValidationTest(manager, 4);
-#endif
 }
 
 TEST(TestRenderManagerOwnershipValidation, QueuedSlotWithoutReferenceClosesContainment)
 {
-#ifndef NDEBUG
-  GTEST_SKIP() << "Debug builds assert immediately on ownership corruption";
-#else
   CDVDClock clock;
   CRenderManager manager(clock, nullptr);
   CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
@@ -2064,14 +2055,10 @@ TEST(TestRenderManagerOwnershipValidation, QueuedSlotWithoutReferenceClosesConta
       manager, "missing-queue-ref"));
   ExpectOwnershipContainment(manager);
   CTestRenderManagerFlushAccess::ResetAfterOwnershipValidationTest(manager, 4);
-#endif
 }
 
 TEST(TestRenderManagerOwnershipValidation, CurrentRoleStateMismatchClosesContainment)
 {
-#ifndef NDEBUG
-  GTEST_SKIP() << "Debug builds assert immediately on ownership corruption";
-#else
   CDVDClock clock;
   CRenderManager manager(clock, nullptr);
   CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
@@ -2082,15 +2069,11 @@ TEST(TestRenderManagerOwnershipValidation, CurrentRoleStateMismatchClosesContain
       manager, "current-role-mismatch"));
   ExpectOwnershipContainment(manager);
   CTestRenderManagerFlushAccess::ResetAfterOwnershipValidationTest(manager, 4);
-#endif
 }
 
 
 TEST(TestRenderManagerOwnershipValidation, RetiringWithoutReasonClosesContainment)
 {
-#ifndef NDEBUG
-  GTEST_SKIP() << "Debug builds assert immediately on ownership corruption";
-#else
   CDVDClock clock;
   CRenderManager manager(clock, nullptr);
   CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
@@ -2103,14 +2086,10 @@ TEST(TestRenderManagerOwnershipValidation, RetiringWithoutReasonClosesContainmen
       manager, "retiring-without-reason"));
   ExpectOwnershipContainment(manager);
   CTestRenderManagerFlushAccess::ResetAfterOwnershipValidationTest(manager, 4);
-#endif
 }
 
 TEST(TestRenderManagerOwnershipValidation, NonRetiringWithReasonClosesContainment)
 {
-#ifndef NDEBUG
-  GTEST_SKIP() << "Debug builds assert immediately on ownership corruption";
-#else
   CDVDClock clock;
   CRenderManager manager(clock, nullptr);
   CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
@@ -2124,7 +2103,6 @@ TEST(TestRenderManagerOwnershipValidation, NonRetiringWithReasonClosesContainmen
       manager, "non-retiring-with-reason"));
   ExpectOwnershipContainment(manager);
   CTestRenderManagerFlushAccess::ResetAfterOwnershipValidationTest(manager, 4);
-#endif
 }
 
 
