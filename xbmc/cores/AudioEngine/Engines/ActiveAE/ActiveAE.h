@@ -94,6 +94,15 @@ SinkOutputContract MakeSinkOutputContract(const AEAudioFormat& format,
                                           const std::string& device);
 void NormalizeStreamOutputContract(AEAudioFormat& format);
 
+bool IsRejectedPassthroughContract(
+    const std::vector<SinkOutputContract>& rejectedContracts,
+    const SinkOutputContract& contract);
+bool RememberRejectedPassthroughContract(
+    std::vector<SinkOutputContract>& rejectedContracts,
+    const SinkOutputContract& contract);
+void ClearRejectedPassthroughContracts(
+    std::vector<SinkOutputContract>& rejectedContracts);
+
 enum class ProvisionalStreamResolution
 {
   COMMITTED,
@@ -421,7 +430,7 @@ protected:
   AudioSettings m_passthroughCapabilitySettings;
   bool m_passthroughCapabilityCurrent{false};
   uint64_t m_passthroughCapabilityGeneration{0};
-  std::optional<SinkOutputContract> m_rejectedPassthroughContract;
+  std::vector<SinkOutputContract> m_rejectedPassthroughContracts;
   CEngineStats m_stats;
   IAEEncoder *m_encoder;
   std::string m_currDevice;

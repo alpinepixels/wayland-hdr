@@ -81,27 +81,6 @@ constexpr uint8_t PWFormatToSampleSize(spa_audio_format format)
   }
 }
 
-const char* PWIEC958CodecToString(spa_audio_iec958_codec codec)
-{
-  switch (codec)
-  {
-    case SPA_AUDIO_IEC958_CODEC_AC3:
-      return "AC3";
-    case SPA_AUDIO_IEC958_CODEC_EAC3:
-      return "EAC3";
-    case SPA_AUDIO_IEC958_CODEC_DTS:
-      return "DTS";
-    case SPA_AUDIO_IEC958_CODEC_TRUEHD:
-      return "TRUEHD";
-    case SPA_AUDIO_IEC958_CODEC_DTSHD:
-      return "DTSHD";
-    case SPA_AUDIO_IEC958_CODEC_PCM:
-      return "PCM";
-    default:
-      return "UNKNOWN";
-  }
-}
-
 constexpr std::string_view PWFormatToString(spa_audio_format format)
 {
   switch (format)
@@ -419,9 +398,6 @@ bool CAESinkPipewire::Initialize(AEAudioFormat& format, std::string& device)
 
   uint32_t id;
   AEDataTypeList streamTypes;
-  std::string targetNodeName;
-  std::string targetObjectPath;
-  std::string targetObjectSerial;
   std::string targetIdentity;
   if (device == "Default")
   {
@@ -439,12 +415,9 @@ bool CAESinkPipewire::Initialize(AEAudioFormat& format, std::string& device)
       return false;
 
     id = target->first;
-    targetNodeName = target->second->Get(PW_KEY_NODE_NAME);
-    targetObjectPath = target->second->Get(PW_KEY_OBJECT_PATH);
-    targetObjectSerial = target->second->Get(PW_KEY_OBJECT_SERIAL);
-    targetIdentity = targetObjectSerial;
+    targetIdentity = target->second->Get(PW_KEY_OBJECT_SERIAL);
     if (targetIdentity.empty())
-      targetIdentity = targetNodeName;
+      targetIdentity = target->second->Get(PW_KEY_NODE_NAME);
     for (const auto& codec : target->second->GetIEC958Codecs())
     {
       auto types = PWIEC958CodecToAEStreamInfoDataTypeList(codec);
@@ -495,14 +468,6 @@ bool CAESinkPipewire::Initialize(AEAudioFormat& format, std::string& device)
   auto properties = SPA_DICT_INIT(items.data(), items.size());
   m_stream->UpdateProperties(&properties);
 
-  CLog::Log(LOGWARNING,
-            "PIPEWIRENEG target globalNodeId={} object.serial='{}' object.path='{}' node.name='{}' "
-            "assigned target.object='{}' media.type=Audio "
-            "media.category=Playback media.role=<unset> node.link-group=<unset> "
-            "node.exclusive={} stream.dont-remix={}",
-            id, targetObjectSerial, targetObjectPath, targetNodeName, targetIdentity, passthrough,
-            passthrough);
-
   auto pwFormat = AEFormatToPWFormat(format.m_dataFormat);
   format.m_dataFormat = PWFormatToAEFormat(pwFormat);
 
@@ -522,12 +487,6 @@ bool CAESinkPipewire::Initialize(AEAudioFormat& format, std::string& device)
           SPA_PARAM_BUFFERS_size, SPA_POD_CHOICE_RANGE_Int(buf_minsize, buf_minsize, INT32_MAX),
           SPA_PARAM_BUFFERS_stride, SPA_POD_Int(pwChannels.size() * PWFormatToSampleSize(pwFormat)))));
   // clang-format on
-
-  CLog::Log(LOGWARNING,
-            "PIPEWIRENEG submitted buffers blocks=1 sizeRange={}:{} stride={} frames={} "
-            "carrierChannels={}",
-            buf_minsize, INT32_MAX, pwChannels.size() * PWFormatToSampleSize(pwFormat), frames,
-            pwChannels.size());
 
   pw_stream_flags flags = PIPEWIRE::GetPipewireStreamFlags(passthrough);
 
@@ -554,15 +513,6 @@ bool CAESinkPipewire::Initialize(AEAudioFormat& format, std::string& device)
 
     params.emplace_back(spa_format_audio_iec958_build(&builder, SPA_PARAM_EnumFormat, &info));
 
-    CLog::Log(LOGWARNING,
-              "PIPEWIRENEG submitted pod mediaType=audio({}) mediaSubtype=iec958({}) "
-              "audioFormat=<absent-iec958-encoded> codec={}({}) rate={} channels=<absent> "
-              "positions=<absent> "
-              "audioFlags={} streamFlags={} targetId={} exclusiveFlag=true",
-              SPA_MEDIA_TYPE_audio, SPA_MEDIA_SUBTYPE_iec958, PWIEC958CodecToString(info.codec),
-              static_cast<uint32_t>(info.codec), info.rate, static_cast<uint32_t>(info.flags),
-              static_cast<uint32_t>(flags), id);
-
     format.m_dataFormat = AE_FMT_S16NE;
   }
 
@@ -583,23 +533,42 @@ bool CAESinkPipewire::Initialize(AEAudioFormat& format, std::string& device)
             format.m_sampleRate, static_cast<double>(frames) / format.m_sampleRate);
 
   pw_stream_state state;
-  do
+  const auto connectionDeadline = std::chrono::steady_clock::now() + 5s;
+  while (true)
   {
     state = m_stream->GetState();
     if (state == PW_STREAM_STATE_PAUSED)
       break;
+    if (m_stream->HasTerminalError() || state == PW_STREAM_STATE_ERROR ||
+        state == PW_STREAM_STATE_UNCONNECTED)
+    {
+      CLog::Log(LOGERROR, "CAESinkPipewire::{} - stream connection failed in state {}",
+                __FUNCTION__, pw_stream_state_as_string(state));
+      m_stream.reset();
+      return false;
+    }
 
-    CLog::Log(LOGDEBUG, "CAESinkPipewire::{} - waiting", __FUNCTION__);
+    const auto remaining = connectionDeadline - std::chrono::steady_clock::now();
+    if (remaining <= 0s)
+    {
+      CLog::Log(LOGERROR, "CAESinkPipewire::{} - timed out waiting for stream to pause",
+                __FUNCTION__);
+      m_stream.reset();
+      return false;
+    }
 
-    int ret = loop.Wait(5s);
-    if (ret < 0)
+    const auto pollInterval =
+        std::chrono::duration_cast<std::chrono::steady_clock::duration>(50ms);
+    const int ret = loop.Wait(std::min(remaining, pollInterval));
+    if (ret < 0 && ret != -ETIMEDOUT)
     {
       CLog::Log(LOGERROR,
                 "CAESinkPipewire::{} - failed waiting for stream to pause: {}",
                 __FUNCTION__, spa_strerror(ret));
+      m_stream.reset();
       return false;
     }
-  } while (state != PW_STREAM_STATE_PAUSED);
+  }
 
   if (!m_stream->SetActive(true))
   {
@@ -611,22 +580,42 @@ bool CAESinkPipewire::Initialize(AEAudioFormat& format, std::string& device)
   // A connected PAUSED stream is not writable. Activation is complete only
   // after PipeWire enters STREAMING and its process callback publishes the
   // first buffer request.
-  do
+  //
+  // Recheck state at short intervals so terminal errors are observed promptly
+  // while retaining the existing five-second overall activation deadline.
+  const auto activationDeadline = std::chrono::steady_clock::now() + 5s;
+  while (!m_stream->IsWritable())
   {
     state = m_stream->GetState();
-    if (m_stream->IsWritable())
-      break;
-    if (state == PW_STREAM_STATE_ERROR || state == PW_STREAM_STATE_UNCONNECTED)
+    if (m_stream->HasTerminalError() || state == PW_STREAM_STATE_ERROR ||
+        state == PW_STREAM_STATE_UNCONNECTED)
     {
-      CLog::Log(LOGERROR, "CAESinkPipewire::{} - stream activation failed in state {}",
-                __FUNCTION__, pw_stream_state_as_string(state));
+      if (m_stream->HasTerminalError())
+        CLog::Log(LOGERROR,
+                  "CAESinkPipewire::{} - stream activation failed after terminal PipeWire error",
+                  __FUNCTION__);
+      else
+        CLog::Log(LOGERROR, "CAESinkPipewire::{} - stream activation failed in state {}",
+                  __FUNCTION__, pw_stream_state_as_string(state));
       m_stream->SetActive(false);
       m_stream.reset();
       return false;
     }
 
-    const int ret = loop.Wait(5s);
-    if (ret < 0)
+    const auto remaining = activationDeadline - std::chrono::steady_clock::now();
+    if (remaining <= 0s)
+    {
+      CLog::Log(LOGERROR, "CAESinkPipewire::{} - timed out waiting for writable stream",
+                __FUNCTION__);
+      m_stream->SetActive(false);
+      m_stream.reset();
+      return false;
+    }
+
+    const auto pollInterval =
+        std::chrono::duration_cast<std::chrono::steady_clock::duration>(50ms);
+    const int ret = loop.Wait(std::min(remaining, pollInterval));
+    if (ret < 0 && ret != -ETIMEDOUT)
     {
       CLog::Log(LOGERROR, "CAESinkPipewire::{} - failed waiting for writable stream: {}",
                 __FUNCTION__, spa_strerror(ret));
@@ -634,7 +623,7 @@ bool CAESinkPipewire::Initialize(AEAudioFormat& format, std::string& device)
       m_stream.reset();
       return false;
     }
-  } while (!m_stream->IsWritable());
+  }
 
   CLog::Log(LOGDEBUG, "CAESinkPipewire::{} - initialized and writable", __FUNCTION__);
 

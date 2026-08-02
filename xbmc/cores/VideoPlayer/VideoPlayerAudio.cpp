@@ -866,9 +866,18 @@ bool CVideoPlayerAudio::SwitchCodecIfNeeded()
   std::unique_ptr<CDVDAudioCodec> codec = CDVDFactoryCodec::CreateAudioCodec(
       m_streaminfo, m_processInfo, allowpassthrough, m_processInfo.AllowDTSHDDecode(), streamType);
 
-  if (!codec || codec->NeedPassthrough() == m_pAudioCodec->NeedPassthrough())
+  if (!codec)
+    return false;
+
+  const bool currentPassthrough = m_pAudioCodec->NeedPassthrough();
+  const bool candidatePassthrough = codec->NeedPassthrough();
+  const auto currentStreamType = m_pAudioCodec->GetFormat().m_streamInfo.m_type;
+  const auto candidateStreamType = codec->GetFormat().m_streamInfo.m_type;
+
+  if (candidatePassthrough == currentPassthrough &&
+      (!candidatePassthrough || candidateStreamType == currentStreamType))
   {
-    // passthrough state has not changed
+    // Neither the decoded/passthrough mode nor the passthrough subtype changed.
     return false;
   }
 

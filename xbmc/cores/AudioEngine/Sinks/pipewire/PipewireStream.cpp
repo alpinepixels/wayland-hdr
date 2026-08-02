@@ -202,95 +202,39 @@ void CPipewireStream::StateChanged(void* userdata,
   auto& stream = *reinterpret_cast<CPipewireStream*>(userdata);
   auto& loop = stream.GetCore().GetContext().GetThreadLoop();
 
-  CLog::Log(LOGWARNING, "PIPEWIRENEG state_changed node={} {} -> {} error='{}'", stream.GetNodeId(),
-            pw_stream_state_as_string(old), pw_stream_state_as_string(state), error ? error : "");
-
   if (state == PW_STREAM_STATE_STREAMING)
     CLog::Log(LOGDEBUG, "CPipewireStream::{} - stream node {}", __FUNCTION__, stream.GetNodeId());
 
-  if (state == PW_STREAM_STATE_ERROR)
-    CLog::Log(LOGERROR, "PIPEWIRENEG node error node={} text='{}'", stream.GetNodeId(),
-              error ? error : "");
+  if (state == PW_STREAM_STATE_ERROR && !stream.m_terminalError)
+  {
+    stream.m_terminalError = true;
+    CLog::Log(LOGERROR, "CPipewireStream::{} - stream node {} failed: {}", __FUNCTION__,
+              stream.GetNodeId(), error ? error : "unknown error");
+  }
 
   loop.Signal(false);
 }
 
 void CPipewireStream::IoChanged(void* userdata, uint32_t id, void* area, uint32_t size)
 {
-  auto& stream = *reinterpret_cast<CPipewireStream*>(userdata);
-  CLog::Log(LOGWARNING, "PIPEWIRENEG io_changed node={} id={} area={} size={}",
-            stream.GetNodeId(), id, area, size);
 }
 
 void CPipewireStream::ParamChanged(void* userdata, uint32_t id, const spa_pod* param)
 {
-  auto& stream = *reinterpret_cast<CPipewireStream*>(userdata);
-  if (!param)
-  {
-    CLog::Log(LOGWARNING, "PIPEWIRENEG param_changed node={} id={} param=null", stream.GetNodeId(),
-              id);
-    return;
-  }
-
-  uint32_t mediaType = SPA_MEDIA_TYPE_unknown;
-  uint32_t mediaSubtype = SPA_MEDIA_SUBTYPE_unknown;
-  const int formatResult = spa_format_parse(param, &mediaType, &mediaSubtype);
-  CLog::Log(LOGWARNING,
-            "PIPEWIRENEG param_changed node={} id={} podType={} podSize={} parse={} mediaType={} "
-            "mediaSubtype={}",
-            stream.GetNodeId(), id, param->type, param->size, formatResult, mediaType,
-            mediaSubtype);
-
-  if (formatResult < 0 || mediaType != SPA_MEDIA_TYPE_audio)
-    return;
-
-  if (mediaSubtype == SPA_MEDIA_SUBTYPE_iec958)
-  {
-    spa_audio_info_iec958 info{};
-    const int result = spa_format_audio_iec958_parse(param, &info);
-    CLog::Log(LOGWARNING,
-              "PIPEWIRENEG negotiated IEC958 parse={} codec={} rate={} flags={}", result,
-              static_cast<uint32_t>(info.codec), info.rate, static_cast<uint32_t>(info.flags));
-  }
-  else if (mediaSubtype == SPA_MEDIA_SUBTYPE_raw)
-  {
-    spa_audio_info_raw info{};
-    const int result = spa_format_audio_raw_parse(param, &info);
-    CLog::Log(LOGWARNING,
-              "PIPEWIRENEG negotiated PCM parse={} format={} rate={} channels={} flags={}", result,
-              static_cast<uint32_t>(info.format), info.rate, info.channels,
-              static_cast<uint32_t>(info.flags));
-  }
 }
 
 void CPipewireStream::AddBuffer(void* userdata, pw_buffer* buffer)
 {
-  auto& stream = *reinterpret_cast<CPipewireStream*>(userdata);
-  const spa_buffer* spaBuffer = buffer ? buffer->buffer : nullptr;
-  CLog::Log(LOGWARNING, "PIPEWIRENEG add_buffer node={} buffer={} spaBuffer={} nDatas={}",
-            stream.GetNodeId(), static_cast<void*>(buffer), static_cast<const void*>(spaBuffer),
-            spaBuffer ? spaBuffer->n_datas : 0);
 }
 
 void CPipewireStream::RemoveBuffer(void* userdata, pw_buffer* buffer)
 {
-  auto& stream = *reinterpret_cast<CPipewireStream*>(userdata);
-  CLog::Log(LOGWARNING, "PIPEWIRENEG remove_buffer node={} buffer={}", stream.GetNodeId(),
-            static_cast<void*>(buffer));
 }
 
 void CPipewireStream::Process(void* userdata)
 {
   auto& stream = *reinterpret_cast<CPipewireStream*>(userdata);
   auto& loop = stream.GetCore().GetContext().GetThreadLoop();
-
-  if (!stream.m_processLogged)
-  {
-    stream.m_processLogged = true;
-    CLog::Log(LOGWARNING, "PIPEWIRENEG first-process node={} running={} state={} waiting={}",
-              stream.GetNodeId(), stream.m_running,
-              pw_stream_state_as_string(stream.GetState()), stream.m_waiting);
-  }
 
   // Block thread loop until there is enough data.
   // This is allowed since we are running without PW_STREAM_FLAG_RT_PROCESS.

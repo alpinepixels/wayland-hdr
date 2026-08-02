@@ -61,14 +61,19 @@ AESinkInfo Sink(std::initializer_list<CAEDeviceInfo> devices)
   return sink;
 }
 
-AEAudioFormat Eac3Format()
+AEAudioFormat RawFormat(CAEStreamInfo::DataType streamType)
 {
   AEAudioFormat format;
   format.m_dataFormat = AE_FMT_RAW;
   format.m_sampleRate = 48000;
-  format.m_streamInfo.m_type = CAEStreamInfo::STREAM_TYPE_EAC3;
+  format.m_streamInfo.m_type = streamType;
   format.m_streamInfo.m_sampleRate = 48000;
   return format;
+}
+
+AEAudioFormat Eac3Format()
+{
+  return RawFormat(CAEStreamInfo::STREAM_TYPE_EAC3);
 }
 } // unnamed namespace
 
@@ -171,6 +176,67 @@ TEST(TestActiveAESinkPassthrough, OutputContractRecreationClassification)
             MakeSinkOutputContract(ac3, "TEST:raw"));
   EXPECT_NE(MakeSinkOutputContract(eac3, "TEST:raw"),
             MakeSinkOutputContract(eac3, "TEST:other"));
+}
+
+TEST(TestActiveAESinkPassthrough, RejectedContractsRemainExact)
+{
+  const auto dtsHdMa =
+      MakeSinkOutputContract(RawFormat(CAEStreamInfo::STREAM_TYPE_DTSHD_MA), "TEST:raw");
+  const auto dtsCore =
+      MakeSinkOutputContract(RawFormat(CAEStreamInfo::STREAM_TYPE_DTSHD_CORE), "TEST:raw");
+
+  std::vector<SinkOutputContract> rejectedContracts;
+  ASSERT_TRUE(RememberRejectedPassthroughContract(rejectedContracts, dtsHdMa));
+
+  EXPECT_TRUE(IsRejectedPassthroughContract(rejectedContracts, dtsHdMa));
+  EXPECT_FALSE(IsRejectedPassthroughContract(rejectedContracts, dtsCore));
+}
+
+TEST(TestActiveAESinkPassthrough, MultipleRejectedContractsRemainUnauthorized)
+{
+  const auto dtsHdMa =
+      MakeSinkOutputContract(RawFormat(CAEStreamInfo::STREAM_TYPE_DTSHD_MA), "TEST:raw");
+  const auto dtsCore =
+      MakeSinkOutputContract(RawFormat(CAEStreamInfo::STREAM_TYPE_DTSHD_CORE), "TEST:raw");
+
+  std::vector<SinkOutputContract> rejectedContracts;
+  ASSERT_TRUE(RememberRejectedPassthroughContract(rejectedContracts, dtsHdMa));
+  ASSERT_TRUE(RememberRejectedPassthroughContract(rejectedContracts, dtsCore));
+
+  EXPECT_EQ(rejectedContracts.size(), 2u);
+  EXPECT_TRUE(IsRejectedPassthroughContract(rejectedContracts, dtsHdMa));
+  EXPECT_TRUE(IsRejectedPassthroughContract(rejectedContracts, dtsCore));
+}
+
+TEST(TestActiveAESinkPassthrough, DuplicateRejectionIsIdempotent)
+{
+  const auto dtsHdMa =
+      MakeSinkOutputContract(RawFormat(CAEStreamInfo::STREAM_TYPE_DTSHD_MA), "TEST:raw");
+
+  std::vector<SinkOutputContract> rejectedContracts;
+  ASSERT_TRUE(RememberRejectedPassthroughContract(rejectedContracts, dtsHdMa));
+  EXPECT_FALSE(RememberRejectedPassthroughContract(rejectedContracts, dtsHdMa));
+
+  ASSERT_EQ(rejectedContracts.size(), 1u);
+  EXPECT_EQ(rejectedContracts.front(), dtsHdMa);
+}
+
+TEST(TestActiveAESinkPassthrough, CapabilityResetClearsAllRejectedContracts)
+{
+  const auto dtsHdMa =
+      MakeSinkOutputContract(RawFormat(CAEStreamInfo::STREAM_TYPE_DTSHD_MA), "TEST:raw");
+  const auto dtsCore =
+      MakeSinkOutputContract(RawFormat(CAEStreamInfo::STREAM_TYPE_DTSHD_CORE), "TEST:raw");
+
+  std::vector<SinkOutputContract> rejectedContracts;
+  ASSERT_TRUE(RememberRejectedPassthroughContract(rejectedContracts, dtsHdMa));
+  ASSERT_TRUE(RememberRejectedPassthroughContract(rejectedContracts, dtsCore));
+
+  ClearRejectedPassthroughContracts(rejectedContracts);
+
+  EXPECT_TRUE(rejectedContracts.empty());
+  EXPECT_FALSE(IsRejectedPassthroughContract(rejectedContracts, dtsHdMa));
+  EXPECT_FALSE(IsRejectedPassthroughContract(rejectedContracts, dtsCore));
 }
 
 TEST(TestActiveAESinkPassthrough, DecodedPcmCannotRetainRawContractIdentity)

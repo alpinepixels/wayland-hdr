@@ -24,6 +24,7 @@
 #include "utils/log.h"
 #include "windowing/WinSystem.h"
 
+#include <algorithm>
 #include <memory>
 #include <mutex>
 
@@ -2065,11 +2066,6 @@ bool CActiveAE::InitSink()
   config.device = (m_sinkRequestFormat.m_dataFormat == AE_FMT_RAW) ? m_settings.passthroughdevice
                                                                    : m_settings.device;
   config.requestId = ++m_sinkRequestId;
-  CLog::Log(LOGWARNING,
-            "AESINKREQUEST submit id={} format={} streamType={} device={}", config.requestId,
-            CAEUtil::DataFormatToStr(config.format.m_dataFormat),
-            static_cast<int>(config.format.m_streamInfo.m_type), config.device);
-
   // send message to sink
   m_sink.m_controlPort.SendOutMessage(CSinkControlProtocol::SETNOISETYPE, &m_settings.streamNoise, sizeof(bool));
   m_sink.m_controlPort.SendOutMessage(CSinkControlProtocol::SETSILENCETIMEOUT,
@@ -2987,10 +2983,38 @@ void CActiveAE::PublishPassthroughCapability()
   ++m_passthroughCapabilityGeneration;
 }
 
+bool ActiveAE::IsRejectedPassthroughContract(
+    const std::vector<SinkOutputContract>& rejectedContracts,
+    const SinkOutputContract& contract)
+{
+  return std::find(rejectedContracts.cbegin(), rejectedContracts.cend(), contract) !=
+         rejectedContracts.cend();
+}
+
+bool ActiveAE::RememberRejectedPassthroughContract(
+    std::vector<SinkOutputContract>& rejectedContracts,
+    const SinkOutputContract& contract)
+{
+  if (IsRejectedPassthroughContract(rejectedContracts, contract))
+    return false;
+
+  rejectedContracts.emplace_back(contract);
+  return true;
+}
+
+void ActiveAE::ClearRejectedPassthroughContracts(
+    std::vector<SinkOutputContract>& rejectedContracts)
+{
+  rejectedContracts.clear();
+}
+
 void CActiveAE::RejectPassthroughContract(const SinkOutputContract& contract)
 {
   std::unique_lock lock(m_passthroughCapabilityLock);
-  m_rejectedPassthroughContract = contract;
+
+  if (!RememberRejectedPassthroughContract(m_rejectedPassthroughContracts, contract))
+    return;
+
   ++m_passthroughCapabilityGeneration;
 }
 
@@ -3081,7 +3105,7 @@ void CActiveAE::OnSettingsChange()
   {
     std::unique_lock lock(m_passthroughCapabilityLock);
     m_passthroughCapabilityCurrent = false;
-    m_rejectedPassthroughContract.reset();
+    ClearRejectedPassthroughContracts(m_rejectedPassthroughContracts);
     ++m_passthroughCapabilityGeneration;
   }
   m_controlPort.SendOutMessage(CActiveAEControlProtocol::RECONFIGURE);
@@ -3107,9 +3131,13 @@ bool CActiveAE::SupportsRaw(AEAudioFormat &format)
   const SinkOutputContract contract = MakeSinkOutputContract(format, settings.passthroughdevice);
   {
     std::unique_lock lock(m_passthroughCapabilityLock);
-    if (!m_passthroughCapabilityCurrent ||
-        m_passthroughCapabilityGeneration != capabilityGeneration ||
-        (m_rejectedPassthroughContract && *m_rejectedPassthroughContract == contract))
+    const bool staleSnapshot =
+        !m_passthroughCapabilityCurrent ||
+        m_passthroughCapabilityGeneration != capabilityGeneration;
+    const bool rejected =
+        IsRejectedPassthroughContract(m_rejectedPassthroughContracts, contract);
+
+    if (staleSnapshot || rejected)
       return false;
   }
 
@@ -3302,7 +3330,7 @@ void CActiveAE::DeviceChange()
   {
     std::unique_lock lock(m_passthroughCapabilityLock);
     m_passthroughCapabilityCurrent = false;
-    m_rejectedPassthroughContract.reset();
+    ClearRejectedPassthroughContracts(m_rejectedPassthroughContracts);
     ++m_passthroughCapabilityGeneration;
   }
   m_controlPort.SendOutMessage(CActiveAEControlProtocol::DEVICECHANGE);
@@ -3313,7 +3341,7 @@ void CActiveAE::DeviceCountChange(const std::string& driver)
   {
     std::unique_lock lock(m_passthroughCapabilityLock);
     m_passthroughCapabilityCurrent = false;
-    m_rejectedPassthroughContract.reset();
+    ClearRejectedPassthroughContracts(m_rejectedPassthroughContracts);
     ++m_passthroughCapabilityGeneration;
   }
   const char* name = driver.c_str();

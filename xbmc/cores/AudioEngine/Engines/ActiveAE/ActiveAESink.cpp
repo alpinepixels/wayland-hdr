@@ -293,17 +293,11 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
             m_extTimeout = 10s;
             m_sinkLatency = (int64_t)(reply.latency * 1000);
             msg->Reply(CSinkControlProtocol::ACC, &reply, sizeof(SinkReply));
-            CLog::Log(LOGWARNING,
-                      "AESINKREQUEST complete id={} result=accepted callerTimedOut={}",
-                      data ? data->requestId : 0, msg->isSyncTimeout);
           }
           else
           {
             m_state = S_TOP_UNCONFIGURED;
             msg->Reply(CSinkControlProtocol::ERR);
-            CLog::Log(LOGWARNING,
-                      "AESINKREQUEST complete id={} result=rejected callerTimedOut={}",
-                      data ? data->requestId : 0, msg->isSyncTimeout);
           }
           return;
         }

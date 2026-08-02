@@ -49,6 +49,7 @@ public:
                const pw_stream_flags& flags);
 
   pw_stream_state GetState() const;
+  bool HasTerminalError() const { return m_terminalError; }
   bool SetActive(bool active);
 
   pw_buffer* GetBuffer();
@@ -92,7 +93,7 @@ private:
 
   bool m_waiting;
   bool m_running;
-  bool m_processLogged{false};
+  bool m_terminalError{false};
 
   struct PipewireStreamDeleter
   {
