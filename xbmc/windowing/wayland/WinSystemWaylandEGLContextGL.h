@@ -15,6 +15,7 @@
 #include "utils/EGLUtils.h"
 #include "windowing/GuiSdrPeakLuminance.h"
 
+#include <atomic>
 #include <memory>
 #include <optional>
 
@@ -49,7 +50,10 @@ public:
   bool BeginGuiComposite(bool guiWillRender) override;
   void EndGuiComposite() override;
   void CompositeGui() override;
-  bool IsHdrComposite() const override { return m_guiCompositing; }
+  bool IsHdrComposite() const override
+  {
+    return m_guiCompositingRequested.load(std::memory_order_acquire);
+  }
   pl_gpu GetPlaceboGpu() const { return m_placeboGL ? m_placeboGL->gpu : nullptr; }
   pl_renderer GetPlaceboRenderer() const { return m_placeboRenderer; }
 
@@ -68,7 +72,15 @@ protected:
   std::unique_ptr<CVaapiProxy, delete_CVaapiProxy> m_vaapiProxy;
 
  private:
+   // SetGuiCompositing may be called by the video thread. It publishes only
+   // the requested contract state; all GL-backed state is applied by the
+   // process/render thread in BeginGuiComposite.
+   std::atomic_bool m_guiCompositingRequested{false};
+
+   // Process/render-thread-owned applied state.
    bool m_guiCompositing{false};
+   bool m_compositeShaderAttempted{false};
+
    CFrameBufferObject m_guiFbo;
    int m_guiFboWidth{0};
    int m_guiFboHeight{0};

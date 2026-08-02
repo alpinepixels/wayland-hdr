@@ -154,9 +154,20 @@ static void LibplaceboLog(void* /*priv*/, enum pl_log_level level, const char* m
   CLog::Log(kodiLevel, "libplacebo: {}", msg);
 }
 
-#ifdef HAVE_LIBPLACEBO
 void CWinSystemWaylandEGLContextGL::OnContextCreated()
 {
+  // The requested compositing contract survives context recreation, but all
+  // applied state belongs to the newly current GL context. Force the render
+  // thread to apply that request again and permit one fresh shader attempt.
+  m_guiCompositing = false;
+  m_compositeShaderAttempted = false;
+  m_guiFboWidth = 0;
+  m_guiFboHeight = 0;
+  m_guiFboClean = false;
+  m_guiWillRender = true;
+  m_guiSdrPeakDiagnostic.reset();
+
+#ifdef HAVE_LIBPLACEBO
   pl_log_params logParams = {};
   logParams.log_cb = LibplaceboLog;
   logParams.log_level = PL_LOG_DEBUG;
@@ -188,10 +199,25 @@ void CWinSystemWaylandEGLContextGL::OnContextCreated()
   CLog::Log(LOGINFO,
             "LIBPLACEBO: pl_renderer_create {}",
             m_placeboRenderer ? "success" : "failed");
+#endif
 }
 
 void CWinSystemWaylandEGLContextGL::OnContextDestroying()
 {
+  // Retire every compositor object while the old context is still current.
+  // Keep m_guiCompositingRequested unchanged: it is the cross-thread contract
+  // and will be reapplied by BeginGuiComposite after context creation.
+  m_guiFbo.Cleanup();
+  m_guiFboWidth = 0;
+  m_guiFboHeight = 0;
+  m_guiFboClean = false;
+  m_guiWillRender = true;
+  m_compositeShader.reset();
+  m_compositeShaderAttempted = false;
+  m_guiCompositing = false;
+  m_guiSdrPeakDiagnostic.reset();
+
+#ifdef HAVE_LIBPLACEBO
   if (m_placeboRenderer)
     pl_renderer_destroy(&m_placeboRenderer);
 
@@ -200,46 +226,80 @@ void CWinSystemWaylandEGLContextGL::OnContextDestroying()
 
   if (m_placeboLog)
     pl_log_destroy(&m_placeboLog);
-}
 #endif
+}
 
 bool CWinSystemWaylandEGLContextGL::SetGuiCompositing(int colorTransfer)
 {
-  m_guiCompositing = (colorTransfer != 0);
+  const bool requested = colorTransfer != 0;
+  const bool previous =
+      m_guiCompositingRequested.exchange(requested, std::memory_order_acq_rel);
 
-  CLog::Log(LOGINFO, "WAYLAND EGL GL: SetGuiCompositing colorTransfer={} enabled={}",
-            colorTransfer, m_guiCompositing ? "true" : "false");
-
-  if (m_guiCompositing)
+  if (previous != requested)
   {
-    if (!m_compositeShader)
-    {
-      std::string defines;
-      if (UseLimitedColor())
-        defines += "#define KODI_LIMITED_RANGE 1\n";
-
-      m_compositeShader = std::make_unique<CGuiCompositeShaderGL>(defines);
-      if (!m_compositeShader->CompileAndLink())
-      {
-        CLog::Log(LOGERROR, "CWinSystemWaylandEGLContextGL: failed to compile GUI composite shader");
-        m_compositeShader.reset();
-        m_guiCompositing = false;
-      }
-    }
-  }
-  else
-  {
-    m_guiFbo.Cleanup();
-    m_guiFboWidth = 0;
-    m_guiFboHeight = 0;
-    m_compositeShader.reset();
+    CLog::Log(LOGINFO,
+              "WAYLAND EGL GL: SetGuiCompositing colorTransfer={} requested={}",
+              colorTransfer,
+              requested ? "true" : "false");
   }
 
-  return m_guiCompositing;
+  // This method may execute on the video thread. Do not create, destroy, or
+  // mutate GL-backed resources here. BeginGuiComposite applies the request on
+  // the process/render thread while the GL context is current.
+  return requested;
 }
 bool CWinSystemWaylandEGLContextGL::BeginGuiComposite(bool guiWillRender)
 {
+  const bool requested =
+      m_guiCompositingRequested.load(std::memory_order_acquire);
+
+  if (requested != m_guiCompositing)
+  {
+    if (!requested)
+    {
+      // All GL-backed compositor retirement occurs on the process/render
+      // thread while its context is current.
+      m_guiFbo.Cleanup();
+      m_guiFboWidth = 0;
+      m_guiFboHeight = 0;
+      m_guiFboClean = false;
+      m_compositeShader.reset();
+      m_compositeShaderAttempted = false;
+    }
+    else
+    {
+      // A new activation receives one compilation attempt. A failed attempt
+      // is latched until a later disable/re-enable or context recreation.
+      m_compositeShaderAttempted = false;
+    }
+
+    m_guiCompositing = requested;
+  }
+
   if (!m_guiCompositing)
+    return false;
+
+  if (!m_compositeShader && !m_compositeShaderAttempted)
+  {
+    m_compositeShaderAttempted = true;
+
+    std::string defines;
+    if (UseLimitedColor())
+      defines += "#define KODI_LIMITED_RANGE 1\n";
+
+    auto shader = std::make_unique<CGuiCompositeShaderGL>(defines);
+    if (!shader->CompileAndLink())
+    {
+      CLog::Log(LOGERROR,
+                "CWinSystemWaylandEGLContextGL: failed to compile GUI composite shader");
+    }
+    else
+    {
+      m_compositeShader = std::move(shader);
+    }
+  }
+
+  if (!m_compositeShader)
     return false;
 
   m_guiWillRender = guiWillRender;
