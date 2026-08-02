@@ -6,7 +6,6 @@ set(SOURCES TestAudioFrameAdmission.cpp
             TestPresentationScheduler.cpp
             TestPresentationTimingSnapshot.cpp
             TestRenderManagerFlush.cpp
-            TestLinuxRendererGLColorTranslation.cpp
             TestVideoAuthorityRevocation.cpp
             TestVideoColorReconfiguration.cpp
             TestVideoColorRenderRequest.cpp
@@ -25,3 +24,15 @@ set(SOURCES TestAudioFrameAdmission.cpp
             TestVideoPlayerVideoRecovery.cpp)
 
 core_add_test_library(videoplayer_test)
+
+# Concrete OpenGL/libplacebo renderer tests require the complete application
+# target's platform definitions and dependencies. Keep them out of the
+# standalone videoplayer_test archive and compile them only as part of kodi-test.
+if(ENABLE_OPENGL AND TARGET ${APP_NAME_LC}::LibPlacebo)
+  foreach(src IN ITEMS
+      TestLinuxRendererGL.cpp
+      TestLinuxRendererGLColorTranslation.cpp)
+    get_filename_component(src_path "${src}" ABSOLUTE)
+    set(test_sources "${src_path}" ${test_sources} CACHE STRING "" FORCE)
+  endforeach()
+endif()

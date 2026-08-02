@@ -8,44 +8,11 @@
 
 #include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h"
 #include "cores/VideoPlayer/DVDCodecs/Video/VideoFrameIdentity.h"
-#include "cores/VideoPlayer/VideoRenderers/LinuxRendererGL.h"
 
 #include <gtest/gtest.h>
 
 namespace
 {
-class CTestLinuxRendererGL : public CLinuxRendererGL
-{
-public:
-  struct MetadataSnapshot
-  {
-    AVColorPrimaries primaries;
-    AVColorSpace colorSpace;
-    AVColorTransferCharacteristic transfer;
-    bool fullRange;
-    int bits;
-    bool hasDisplay;
-    AVMasteringDisplayMetadata display;
-    bool hasLight;
-    AVContentLightMetadata light;
-    bool hasDovi;
-    float doviMaxPqY;
-    std::vector<uint8_t> doviRpu;
-    std::vector<uint8_t> doviBlob;
-  };
-
-  static MetadataSnapshot CopyMetadata(const VideoPicture& picture)
-  {
-    CPictureBuffer buffer;
-    CopyFrameMetadata(buffer, picture);
-    return {buffer.m_srcPrimaries,  buffer.m_srcColSpace,    buffer.m_srcColTransfer,
-            buffer.m_srcFullRange,  buffer.m_srcBits,        buffer.hasDisplayMetadata,
-            buffer.displayMetadata, buffer.hasLightMetadata, buffer.lightMetadata,
-            buffer.hasDoviMetadata, buffer.doviMaxPqY,       buffer.doviRpuData,
-            buffer.doviMetadataBlob};
-  }
-};
-
 void PopulateHdrPicture(VideoPicture& picture, uint64_t sequence, int metadataSeed)
 {
   picture.ResetFrameMetadata();
@@ -263,66 +230,4 @@ TEST(TestVideoPicture, SourceResourceLayoutDetectsPhysicalDifferences)
   proposed.SetParams(current);
   ++proposed.iWidth;
   EXPECT_FALSE(current.HasSameSourceResourceLayout(proposed));
-}
-
-TEST(TestLinuxRendererGLMetadata, ConsecutiveSlotsRetainIndependentFrameMetadata)
-{
-  VideoPicture frameA;
-  PopulateHdrPicture(frameA, 1, 1000);
-  VideoPicture frameB;
-  frameB.identity = {7, 2, 11};
-  VideoPicture frameC;
-  PopulateHdrPicture(frameC, 3, 4000);
-
-  const auto slotA = CTestLinuxRendererGL::CopyMetadata(frameA);
-  const auto slotB = CTestLinuxRendererGL::CopyMetadata(frameB);
-  const auto slotC = CTestLinuxRendererGL::CopyMetadata(frameC);
-
-  EXPECT_TRUE(slotA.hasDisplay);
-  EXPECT_TRUE(slotA.hasLight);
-  EXPECT_TRUE(slotA.hasDovi);
-  EXPECT_EQ(slotA.light.MaxCLL, 1000U);
-  EXPECT_FALSE(slotB.hasDisplay);
-  EXPECT_FALSE(slotB.hasLight);
-  EXPECT_FALSE(slotB.hasDovi);
-  EXPECT_TRUE(slotB.doviRpu.empty());
-  EXPECT_TRUE(slotB.doviBlob.empty());
-  EXPECT_EQ(slotC.light.MaxCLL, 4000U);
-  EXPECT_NE(slotA.doviRpu, slotC.doviRpu);
-}
-
-TEST(TestLinuxRendererGLMetadata, ExplicitContentLightPresenceDoesNotDependOnMaxCll)
-{
-  VideoPicture picture;
-  picture.identity = {7, 4, 11};
-  picture.hasLightMetadata = true;
-  picture.lightMetadata.MaxCLL = 0;
-  picture.lightMetadata.MaxFALL = 321;
-
-  const auto slot = CTestLinuxRendererGL::CopyMetadata(picture);
-  EXPECT_TRUE(slot.hasLight);
-  EXPECT_EQ(slot.light.MaxCLL, 0U);
-  EXPECT_EQ(slot.light.MaxFALL, 321U);
-}
-
-TEST(TestLinuxRendererGLColorCapabilities, AdvertisesOnlyProgressiveProcessing)
-{
-  const auto capabilities = CLinuxRendererGL::GetProgressiveColorCapabilities();
-#ifdef HAVE_LIBPLACEBO
-  EXPECT_EQ(capabilities.sourceImport,
-            KODI::VIDEO::SourceImportCapability::PROGRESSIVE_IMPORTABLE);
-  EXPECT_EQ(capabilities.dolbyVision,
-            KODI::VIDEO::DolbyVisionProcessingCapability::SINGLE_LAYER_NO_RESIDUAL);
-  EXPECT_EQ(capabilities.hlg, KODI::VIDEO::HlgProcessingCapability::CONVERT_TO_PQ_OR_SDR);
-  EXPECT_TRUE(capabilities.pqToneMapping);
-  EXPECT_EQ(capabilities.hdr10Plus, KODI::VIDEO::Hdr10PlusCapability::PROCESS);
-#else
-  EXPECT_EQ(capabilities.sourceImport, KODI::VIDEO::SourceImportCapability::UNSUPPORTED);
-#endif
-  EXPECT_FALSE(capabilities.nativePlatformPresentation);
-  EXPECT_NE(capabilities.sourceImport,
-            KODI::VIDEO::SourceImportCapability::FIELD_AWARE_IMPORTABLE);
-  EXPECT_NE(capabilities.dolbyVision,
-            KODI::VIDEO::DolbyVisionProcessingCapability::NATIVE_PLATFORM);
-  EXPECT_NE(capabilities.hdr10Plus, KODI::VIDEO::Hdr10PlusCapability::NATIVE_OUTPUT);
 }
