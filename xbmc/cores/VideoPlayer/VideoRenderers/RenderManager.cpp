@@ -1128,6 +1128,12 @@ bool CRenderManager::ReconcileRendererShutdown(
   if (revocation)
     ExecuteAuthorityRevocationFanoutUnlocked(*revocation, renderer);
 
+  // Shutdown can begin after the normal render loop has stopped draining
+  // notifications. Deliver any pre-existing RETIRING notifications before
+  // the first backend flush so exact physical completion is not left blocked
+  // behind an undelivered retirement acknowledgement.
+  DrainRendererRetirementNotifications(renderer);
+
   for (size_t attempt = 0; attempt < maxAttempts; ++attempt)
   {
     // Backend polling is likewise outside all manager locks.

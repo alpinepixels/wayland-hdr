@@ -4499,6 +4499,57 @@ TEST(TestRenderManagerShutdown, BoundedPollingCompletesBeforeRendererDeletion)
   EXPECT_TRUE(CTestRenderManagerFlushAccess::DeleteRenderer(manager));
 }
 
+TEST(TestRenderManagerShutdown,
+     PreexistingRetirementNotificationIsDrainedBeforeFirstFlush)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestSubmissionRenderer renderer(
+      RendererSubmissionStatus::ACCEPTED,
+      RendererSubmissionCapacity::AVAILABLE,
+      RendererSubmissionDisposition::BACKEND_RETAINED);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer));
+
+  const auto frame = CTestRenderManagerFlushAccess::MakeFrame(1, 106);
+  CTestRenderManagerFlushAccess::SetCurrent(manager, frame);
+
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::RetirePresentation(
+      manager, frame, RendererRetirementReason::PRESENTATION_RESET));
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::IsRetiring(manager, frame.handle));
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::RetirementNotificationPending(
+      manager, frame.handle));
+
+  bool notificationObservedBeforeFlush = false;
+  RendererFlushResult terminal;
+  terminal.slots.push_back(
+      MakeFlushSlot(frame.handle.index, frame.handle.generation, false, false,
+                    false, RendererReleaseStatus::RELEASED));
+
+  const bool complete = CTestRenderManagerFlushAccess::ReconcileShutdown(
+      manager, 1,
+      [&]()
+      {
+        notificationObservedBeforeFlush =
+            renderer.retirementNotifications.size() == 1U;
+        return terminal;
+      },
+      []() { return true; });
+
+  EXPECT_TRUE(notificationObservedBeforeFlush);
+  ASSERT_EQ(renderer.retirementNotifications.size(), 1U);
+  EXPECT_EQ(renderer.retirementNotifications[0].handle, frame.handle);
+  EXPECT_EQ(renderer.retirementNotifications[0].reason,
+            RendererRetirementReason::PRESENTATION_RESET);
+  EXPECT_TRUE(complete);
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsFree(
+      manager, frame.handle.index));
+  EXPECT_FALSE(
+      CTestRenderManagerFlushAccess::HasUnresolvedPhysicalOwnership(manager));
+
+  CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
+}
+
 TEST(TestRenderManagerShutdown, TimeoutLeavesRetiringGenerationExplicit)
 {
   CDVDClock clock;
