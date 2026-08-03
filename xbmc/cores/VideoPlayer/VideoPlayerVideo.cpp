@@ -891,10 +891,22 @@ CLog::Log(LOGWARNING,
           "VIDEORECOVERY codec reopened epoch={}",
           m_pictureEpoch);
 
-    if (hasRecoveryBoundary)
-      m_recovery.BeginConvergence();
-    else
+    if (ShouldWaitForDecoderRecoveryBoundary(
+            hasRecoveryBoundary,
+            m_syncState == IDVDStreamPlayer::SYNC_STARTING))
+    {
+      // Mid-playback recovery without an owned random-access boundary must
+      // wait until the demuxer supplies one.
       m_recovery.BeginWaitingForBoundary();
+    }
+    else
+    {
+      // A startup decoder fallback has no prior decoding segment against
+      // which it must converge. Let the reopened decoder consume the normal
+      // incoming stream and make its first valid picture the recovery
+      // candidate.
+      m_recovery.BeginConvergence();
+    }
 
     CLog::Log(LOGWARNING,
               "VIDEORECOVERY render buffer discarded epoch={} waitingForBoundary={}",

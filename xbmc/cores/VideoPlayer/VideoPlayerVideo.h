@@ -34,6 +34,12 @@ constexpr bool IsStaleRecoveryPicture(bool forceNextPicture,
          picturePts < recoveryBoundaryPts;
 }
 
+constexpr bool ShouldWaitForDecoderRecoveryBoundary(bool hasRecoveryBoundary,
+                                                    bool playbackStarting)
+{
+  return !hasRecoveryBoundary && !playbackStarting;
+}
+
 class CDemuxStreamVideo;
 
 class CDroppingStats

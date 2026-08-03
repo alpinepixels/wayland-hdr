@@ -95,3 +95,18 @@ TEST(TestVideoPlayerVideoRecovery, NonAvailableBufferResultsRetainPicture)
   EXPECT_TRUE(ShouldRetryVideoOutput(
       CRenderManager::BufferWaitResult::ADMISSION_CLOSED));
 }
+
+TEST(TestVideoPlayerVideoRecovery, StartupReopenWithoutBoundaryContinuesConvergence)
+{
+  EXPECT_FALSE(ShouldWaitForDecoderRecoveryBoundary(false, true));
+}
+
+TEST(TestVideoPlayerVideoRecovery, ReopenWithOwnedBoundaryContinuesConvergence)
+{
+  EXPECT_FALSE(ShouldWaitForDecoderRecoveryBoundary(true, false));
+}
+
+TEST(TestVideoPlayerVideoRecovery, MidPlaybackReopenWithoutBoundaryWaits)
+{
+  EXPECT_TRUE(ShouldWaitForDecoderRecoveryBoundary(false, false));
+}
