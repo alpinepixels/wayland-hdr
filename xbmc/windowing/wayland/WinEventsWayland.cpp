@@ -16,11 +16,13 @@
 
 #include "platform/posix/utils/FileHandle.h"
 
+#include <condition_variable>
 #include <exception>
 #include <memory>
 #include <mutex>
 #include <system_error>
 
+#include <fcntl.h>
 #include <sys/poll.h>
 #include <unistd.h>
 #include <wayland-client.hpp>
@@ -28,8 +30,154 @@
 using namespace KODI::UTILS::POSIX;
 using namespace KODI::WINDOWING::WAYLAND;
 
+CWaylandOwnerTaskExecutor::CWaylandOwnerTaskExecutor(std::function<void()> wakeOwner)
+  : m_wakeOwner(std::move(wakeOwner))
+{
+}
+
+CWaylandOwnerTaskExecutor::~CWaylandOwnerTaskExecutor()
+{
+  std::unique_lock lock(m_mutex);
+  if (m_outstandingTasks != 0 || !m_tasks.empty())
+  {
+    CLog::Log(LOGFATAL, "Destroying Wayland owner-task executor with {} accepted tasks still owned",
+              m_outstandingTasks);
+    std::terminate();
+  }
+}
+
+WaylandOwnerTaskEnqueueResult CWaylandOwnerTaskExecutor::Enqueue(WaylandOwnerTask task)
+{
+  if (!task.execute || !task.reconcile)
+    return WaylandOwnerTaskEnqueueResult::INVALID_TASK;
+  {
+    std::unique_lock lock(m_mutex);
+    if (m_state != WaylandOwnerTaskExecutorState::RUNNING)
+      return WaylandOwnerTaskEnqueueResult::ADMISSION_CLOSED;
+    m_tasks.emplace_back(std::move(task));
+    ++m_outstandingTasks;
+  }
+  WakeOwner();
+  return WaylandOwnerTaskEnqueueResult::ACCEPTED;
+}
+
+void CWaylandOwnerTaskExecutor::CloseAdmission()
+{
+  {
+    std::unique_lock lock(m_mutex);
+    if (m_state != WaylandOwnerTaskExecutorState::RUNNING)
+      return;
+    m_state = m_outstandingTasks == 0 ? WaylandOwnerTaskExecutorState::CLOSED
+                                      : WaylandOwnerTaskExecutorState::CLOSING;
+  }
+  WakeOwner();
+}
+
+size_t CWaylandOwnerTaskExecutor::ExecuteBatch(size_t maximumTasks)
+{
+  const auto reconcile = [](WaylandOwnerTask& task)
+  {
+    if (!task.reconcile)
+      return;
+    try
+    {
+      task.reconcile();
+    }
+    catch (const std::exception& exception)
+    {
+      CLog::Log(LOGERROR, "Wayland owner task reconciliation failed: {}", exception.what());
+    }
+    catch (...)
+    {
+      CLog::Log(LOGERROR, "Wayland owner task reconciliation failed with an unknown exception");
+    }
+  };
+
+  size_t executed{0};
+  while (executed < maximumTasks)
+  {
+    WaylandOwnerTask task;
+    {
+      std::unique_lock lock(m_mutex);
+      if (m_tasks.empty())
+        break;
+      task = std::move(m_tasks.front());
+      m_tasks.pop_front();
+    }
+
+    try
+    {
+      task.execute();
+    }
+    catch (const std::exception& exception)
+    {
+      CLog::Log(LOGERROR, "Wayland owner task failed: {}", exception.what());
+      reconcile(task);
+    }
+    catch (...)
+    {
+      CLog::Log(LOGERROR, "Wayland owner task failed with an unknown exception");
+      reconcile(task);
+    }
+    CompleteOne();
+    ++executed;
+  }
+  return executed;
+}
+
+bool CWaylandOwnerTaskExecutor::HasPendingTasks() const
+{
+  std::unique_lock lock(m_mutex);
+  return !m_tasks.empty();
+}
+
+uint64_t CWaylandOwnerTaskExecutor::OutstandingTaskCount() const
+{
+  std::unique_lock lock(m_mutex);
+  return m_outstandingTasks;
+}
+
+WaylandOwnerTaskExecutorState CWaylandOwnerTaskExecutor::GetState() const
+{
+  std::unique_lock lock(m_mutex);
+  return m_state;
+}
+
+void CWaylandOwnerTaskExecutor::CompleteOne()
+{
+  std::unique_lock lock(m_mutex);
+  if (m_outstandingTasks == 0)
+  {
+    CLog::Log(LOGFATAL, "Wayland owner-task accounting underflow");
+    std::terminate();
+  }
+  --m_outstandingTasks;
+  if (m_state == WaylandOwnerTaskExecutorState::CLOSING && m_outstandingTasks == 0)
+    m_state = WaylandOwnerTaskExecutorState::CLOSED;
+}
+
+void CWaylandOwnerTaskExecutor::WakeOwner() const
+{
+  try
+  {
+    m_wakeOwner();
+  }
+  catch (const std::exception& exception)
+  {
+    CLog::Log(LOGFATAL, "Unable to wake Wayland owner thread: {}", exception.what());
+    std::terminate();
+  }
+  catch (...)
+  {
+    CLog::Log(LOGFATAL, "Unable to wake Wayland owner thread");
+    std::terminate();
+  }
+}
+
 namespace
 {
+constexpr size_t OWNER_TASK_BATCH_SIZE{32};
+
 /**
  * Thread for processing Wayland events
  *
@@ -45,21 +193,32 @@ class CWinEventsWaylandThread : CThread
   CFileHandle m_pipeRead;
   CFileHandle m_pipeWrite;
 
+  CWaylandOwnerTaskExecutor m_ownerTasks;
+
   CCriticalSection m_roundtripQueueMutex;
   std::atomic<wayland::event_queue_t*> m_roundtripQueue{nullptr};
   CEvent m_roundtripQueueEvent;
 
 public:
   CWinEventsWaylandThread(wayland::display_t& display)
-  : CThread("Wayland message pump"), m_display{display}
+    : CThread("Wayland message pump"),
+      m_display{display},
+      m_ownerTasks{[this] { InterruptPoll(); }}
   {
     std::array<int, 2> fds;
     if (pipe(fds.data()) < 0)
     {
-      throw std::system_error(errno, std::generic_category(), "Error creating pipe for Wayland message pump cancellation");
+      throw std::system_error(errno, std::generic_category(),
+                              "Error creating pipe for Wayland message pump cancellation");
     }
     m_pipeRead.attach(fds[0]);
     m_pipeWrite.attach(fds[1]);
+    const int readFlags = fcntl(m_pipeRead, F_GETFL, 0);
+    const int writeFlags = fcntl(m_pipeWrite, F_GETFL, 0);
+    if (readFlags < 0 || writeFlags < 0 || fcntl(m_pipeRead, F_SETFL, readFlags | O_NONBLOCK) < 0 ||
+        fcntl(m_pipeWrite, F_SETFL, writeFlags | O_NONBLOCK) < 0)
+      throw std::system_error(errno, std::generic_category(),
+                              "Making Wayland message-pump pipe nonblocking");
     Create();
   }
 
@@ -73,6 +232,7 @@ public:
   void Stop()
   {
     CLog::Log(LOGDEBUG, "Stopping Wayland message pump");
+    m_ownerTasks.CloseAdmission();
     // Set m_bStop
     StopThread(false);
     InterruptPoll();
@@ -102,17 +262,42 @@ public:
     m_roundtripQueueEvent.Wait();
   }
 
-  wayland::display_t& GetDisplay()
+  wayland::display_t& GetDisplay() { return m_display; }
+
+  WaylandOwnerTaskEnqueueResult EnqueueOwnerTask(WaylandOwnerTask task)
   {
-    return m_display;
+    return m_ownerTasks.Enqueue(std::move(task));
   }
 
 private:
   void InterruptPoll()
   {
     char c = 0;
-    if (write(m_pipeWrite, &c, 1) != 1)
+    while (true)
+    {
+      const ssize_t written = write(m_pipeWrite, &c, 1);
+      if (written == 1 || (written < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)))
+        return;
+      if (written < 0 && errno == EINTR)
+        continue;
       throw std::runtime_error("Failed to write to wayland message pipe");
+    }
+  }
+
+  void DrainPollWakeups()
+  {
+    std::array<char, 64> wakeups;
+    while (true)
+    {
+      const ssize_t received = read(m_pipeRead, wakeups.data(), wakeups.size());
+      if (received > 0)
+        continue;
+      if (received < 0 && errno == EINTR)
+        continue;
+      if (received < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+        return;
+      throw std::runtime_error("Failed to drain Wayland message pipe");
+    }
   }
 
   void Process() override
@@ -133,9 +318,15 @@ private:
 
       CLog::Log(LOGDEBUG, "Starting Wayland message pump");
 
-      // Run until cancelled or error
-      while (!m_bStop)
+      // Tasks accepted before closure are drained before exit. Bounded batches retain regular
+      // Wayland dispatch opportunities while admission is open.
+      while (true)
       {
+        if (m_bStop && m_ownerTasks.GetState() == WaylandOwnerTaskExecutorState::CLOSED)
+          break;
+
+        const bool ownerTasksPending = m_ownerTasks.HasPendingTasks();
+
         // dispatch() provides no way to cancel a blocked read from the socket
         // wl_display_disconnect would just close the socket, leading to problems
         // with the poll() that dispatch() uses internally - so we have to implement
@@ -145,7 +336,8 @@ private:
         wayland::read_intent readIntent = m_display.obtain_read_intent();
         m_display.flush();
 
-        if (poll(pollFds.data(), pollFds.size(), -1) < 0)
+        const int pollResult = poll(pollFds.data(), pollFds.size(), ownerTasksPending ? 0 : -1);
+        if (pollResult < 0)
         {
           if (errno == EINTR)
           {
@@ -153,16 +345,24 @@ private:
           }
           else
           {
-            throw std::system_error(errno, std::generic_category(), "Error polling on Wayland socket");
+            throw std::system_error(errno, std::generic_category(),
+                                    "Error polling on Wayland socket");
           }
         }
+        if (pollResult == 0)
+        {
+          static_cast<void>(m_ownerTasks.ExecuteBatch(OWNER_TASK_BATCH_SIZE));
+          continue;
+        }
 
-        if (cancelPoll.revents & POLLERR || cancelPoll.revents & POLLHUP || cancelPoll.revents & POLLNVAL)
+        if (cancelPoll.revents & POLLERR || cancelPoll.revents & POLLHUP ||
+            cancelPoll.revents & POLLNVAL)
         {
           throw std::runtime_error("poll() signalled error condition on poll interruption socket");
         }
 
-        if (waylandPoll.revents & POLLERR || waylandPoll.revents & POLLHUP || waylandPoll.revents & POLLNVAL)
+        if (waylandPoll.revents & POLLERR || waylandPoll.revents & POLLHUP ||
+            waylandPoll.revents & POLLNVAL)
         {
           throw std::runtime_error("poll() signalled error condition on Wayland socket");
         }
@@ -172,19 +372,15 @@ private:
         // Dispatch default event queue
         m_display.dispatch_pending();
 
+        static_cast<void>(m_ownerTasks.ExecuteBatch(OWNER_TASK_BATCH_SIZE));
+
         if (auto* roundtripQueue = m_roundtripQueue.exchange(nullptr))
         {
           m_display.roundtrip_queue(*roundtripQueue);
           m_roundtripQueueEvent.Set();
         }
         if (cancelPoll.revents & POLLIN)
-        {
-          // Read away the char so we don't get another notification
-          // Independent from m_roundtripQueue so there are no races
-          char c;
-          if (read(m_pipeRead, &c, 1) != 1)
-            throw std::runtime_error("Error reading from wayland message pipe");
-        }
+          DrainPollWakeups();
       }
 
       CLog::Log(LOGDEBUG, "Wayland message pump stopped");
@@ -207,38 +403,100 @@ private:
   }
 };
 
-std::unique_ptr<CWinEventsWaylandThread> g_WlMessagePump{nullptr};
+std::unique_ptr<CWinEventsWaylandThread> g_WlMessagePump;
+std::mutex g_WlMessagePumpMutex;
+std::condition_variable g_WlMessagePumpCallsChanged;
+std::mutex g_WlSetDisplayMutex;
+size_t g_WlMessagePumpActiveCalls{0};
+bool g_WlOwnerAdmissionClosed{false};
 
+class CMessagePumpCall
+{
+public:
+  explicit CMessagePumpCall(CWinEventsWaylandThread* owner) : m_owner(owner) {}
+  CMessagePumpCall(const CMessagePumpCall&) = delete;
+  CMessagePumpCall& operator=(const CMessagePumpCall&) = delete;
+  ~CMessagePumpCall()
+  {
+    if (!m_owner)
+      return;
+    std::unique_lock lock(g_WlMessagePumpMutex);
+    --g_WlMessagePumpActiveCalls;
+    g_WlMessagePumpCallsChanged.notify_all();
+  }
+
+  CWinEventsWaylandThread* Get() const { return m_owner; }
+
+private:
+  CWinEventsWaylandThread* m_owner;
+};
+
+CMessagePumpCall AcquireMessagePumpCall()
+{
+  std::unique_lock lock(g_WlMessagePumpMutex);
+  if (g_WlOwnerAdmissionClosed || !g_WlMessagePump)
+    return CMessagePumpCall{nullptr};
+  ++g_WlMessagePumpActiveCalls;
+  return CMessagePumpCall{g_WlMessagePump.get()};
 }
+
+} // namespace
 
 void CWinEventsWayland::SetDisplay(wayland::display_t* display)
 {
-  if (display && !g_WlMessagePump)
+  // Serialize complete display-owner lifetimes, including close/drain/join. The public-call mutex
+  // remains available while joining so owner tasks can make nested calls and receive rejection.
+  std::unique_lock displayTransitionLock(g_WlSetDisplayMutex);
+  std::unique_ptr<CWinEventsWaylandThread> stoppingThread;
   {
-    // Start message processing as soon as we have a display
-    g_WlMessagePump = std::make_unique<CWinEventsWaylandThread>(*display);
+    std::unique_lock lock(g_WlMessagePumpMutex);
+    if (display && !g_WlMessagePump)
+    {
+      // Start message processing as soon as we have a display. A replacement display receives a
+      // new executor lifetime only after the old thread has been fully drained and joined.
+      g_WlMessagePump = std::make_unique<CWinEventsWaylandThread>(*display);
+      g_WlOwnerAdmissionClosed = false;
+    }
+    else if (!display && g_WlMessagePump)
+    {
+      g_WlOwnerAdmissionClosed = true;
+      g_WlMessagePumpCallsChanged.wait(lock, [] { return g_WlMessagePumpActiveCalls == 0; });
+      stoppingThread = std::move(g_WlMessagePump);
+    }
   }
-  else if (g_WlMessagePump)
-  {
-    // Stop if display is set to nullptr
-    g_WlMessagePump.reset();
-  }
+  // Close, drain and join without holding the global admission mutex. Task bodies may safely
+  // attempt a nested enqueue; it is rejected immediately rather than deadlocking shutdown.
+  stoppingThread.reset();
 }
 
 void CWinEventsWayland::Flush()
 {
-  if (g_WlMessagePump)
-  {
-    g_WlMessagePump->GetDisplay().flush();
-  }
+  auto owner = AcquireMessagePumpCall();
+  if (owner.Get())
+    owner.Get()->GetDisplay().flush();
 }
 
 void CWinEventsWayland::RoundtripQueue(const wayland::event_queue_t& queue)
 {
-  if (g_WlMessagePump)
+  auto owner = AcquireMessagePumpCall();
+  if (owner.Get())
+    owner.Get()->RoundtripQueue(queue);
+}
+
+WaylandOwnerTaskEnqueueResult CWinEventsWayland::EnqueueOwnerTask(WaylandOwnerTask task)
+{
+  CWinEventsWaylandThread* ownerThread{nullptr};
   {
-    g_WlMessagePump->RoundtripQueue(queue);
+    std::unique_lock lock(g_WlMessagePumpMutex);
+    if (g_WlOwnerAdmissionClosed)
+      return WaylandOwnerTaskEnqueueResult::ADMISSION_CLOSED;
+    if (!g_WlMessagePump)
+      return WaylandOwnerTaskEnqueueResult::OWNER_UNAVAILABLE;
+    ++g_WlMessagePumpActiveCalls;
+    ownerThread = g_WlMessagePump.get();
   }
+  CMessagePumpCall owner{ownerThread};
+  return owner.Get()->EnqueueOwnerTask(std::move(task));
 }
 
 bool CWinEventsWayland::MessagePump()

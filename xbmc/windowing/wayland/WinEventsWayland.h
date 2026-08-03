@@ -11,13 +11,17 @@
 #include "../WinEvents.h"
 #include "threads/CriticalSection.h"
 
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <mutex>
 #include <queue>
 
 namespace wayland
 {
 class event_queue_t;
 class display_t;
-}
+} // namespace wayland
 
 namespace KODI
 {
@@ -25,6 +29,56 @@ namespace WINDOWING
 {
 namespace WAYLAND
 {
+
+enum class WaylandOwnerTaskEnqueueResult
+{
+  ACCEPTED,
+  ADMISSION_CLOSED,
+  OWNER_UNAVAILABLE,
+  INVALID_TASK,
+};
+
+enum class WaylandOwnerTaskExecutorState
+{
+  RUNNING,
+  CLOSING,
+  CLOSED,
+};
+
+struct WaylandOwnerTask
+{
+  std::function<void()> execute;
+  // Called after execute throws. Both callables are required: callable destruction is not proof
+  // that an accepted physical-resource obligation reached a terminal boundary.
+  std::function<void()> reconcile;
+};
+
+// Thread-confined execution with concurrent nonblocking admission. The owning Wayland message
+// pump calls ExecuteBatch(); callers may only enqueue or close admission. No task body or
+// reconciliation callback executes while m_mutex is held.
+class CWaylandOwnerTaskExecutor
+{
+public:
+  explicit CWaylandOwnerTaskExecutor(std::function<void()> wakeOwner);
+  ~CWaylandOwnerTaskExecutor();
+
+  [[nodiscard]] WaylandOwnerTaskEnqueueResult Enqueue(WaylandOwnerTask task);
+  void CloseAdmission();
+  [[nodiscard]] size_t ExecuteBatch(size_t maximumTasks);
+  [[nodiscard]] bool HasPendingTasks() const;
+  [[nodiscard]] uint64_t OutstandingTaskCount() const;
+  [[nodiscard]] WaylandOwnerTaskExecutorState GetState() const;
+
+private:
+  void CompleteOne();
+  void WakeOwner() const;
+
+  const std::function<void()> m_wakeOwner;
+  mutable std::mutex m_mutex;
+  std::deque<WaylandOwnerTask> m_tasks;
+  WaylandOwnerTaskExecutorState m_state{WaylandOwnerTaskExecutorState::RUNNING};
+  uint64_t m_outstandingTasks{0};
+};
 
 class CWinEventsWayland : public IWinEvents
 {
@@ -35,6 +89,8 @@ public:
   static void Flush();
   /// Do a roundtrip on the specified queue from the event processing thread
   static void RoundtripQueue(wayland::event_queue_t const& queue);
+  /// Transfer one task to the current display's Wayland owner thread without waiting.
+  [[nodiscard]] static WaylandOwnerTaskEnqueueResult EnqueueOwnerTask(WaylandOwnerTask task);
 
 private:
   friend class CWinSystemWayland;
@@ -44,6 +100,6 @@ private:
   std::queue<XBMC_Event> m_queue;
 };
 
-}
-}
-}
+} // namespace WAYLAND
+} // namespace WINDOWING
+} // namespace KODI
