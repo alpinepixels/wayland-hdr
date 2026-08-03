@@ -214,6 +214,12 @@ bool HasUsableRpu(const VideoSourceColorState& source)
   return source.dynamicMetadata.dolbyVisionRpu.HasUsableDynamicMetadata();
 }
 
+bool HasUsableParsedDolbyVisionMapping(const VideoSourceColorState& source)
+{
+  return source.dolbyVisionReshape.IsComplete() && source.dolbyVisionLuminance.present &&
+         source.dolbyVisionLuminance.IsStructurallyValid();
+}
+
 bool HasProvenBaseLayer(const VideoSourceColorState& source)
 {
   return source.dolbyVision && source.dolbyVision->baseLayerCompatibility ==
@@ -727,12 +733,18 @@ VideoColorPolicyResult ResolveVideoColorPolicy(const VideoColorPolicyInput& inpu
                       {ProcessingPath::NATIVE_PLATFORM, DolbyVisionReshapeMode::NONE,
                        ToneMapMode::NONE, DynamicMetadataMode::NATIVE_OUTPUT},
                       OutputEncoding::NATIVE_DOLBY_VISION);
-      if (source.dolbyVision->residualRequirement == DolbyVisionResidualRequirement::REQUIRED)
-        return RejectResult(source, renderer, display, settings, PolicyDisposition::UNSUPPORTED,
-                            PolicyReason::DV_RESIDUAL_REQUIRED);
       if (!HasProvenBaseLayer(source))
-        return RejectResult(source, renderer, display, settings, PolicyDisposition::UNSUPPORTED,
-                            PolicyReason::DV_BASE_LAYER_NOT_PROVEN);
+      {
+        return RejectResult(
+            source, renderer, display, settings, PolicyDisposition::UNSUPPORTED,
+            source.dolbyVision->residualRequirement == DolbyVisionResidualRequirement::REQUIRED
+                ? PolicyReason::DV_RESIDUAL_REQUIRED
+                : PolicyReason::DV_BASE_LAYER_NOT_PROVEN);
+      }
+
+      // The residual remains mandatory for complete Dolby Vision
+      // reconstruction. It does not invalidate an independently proven
+      // HDR10 base-layer presentation.
       return ResolveBaseLayer(source, renderer, display, settings, scanMode,
                               DolbyVisionReshapeMode::NONE, PolicyReason::DV_BASE_LAYER_FALLBACK);
 
@@ -891,6 +903,7 @@ VideoColorPolicyResult ResolveVideoColorPolicy(const VideoColorPolicyInput& inpu
     }
 
     case VideoSourceClassification::DOLBY_VISION_UNSUPPORTED:
+    {
       if (NativePresentationAvailable(renderer) && display.hdrEnabled &&
           display.nativeDolbyVision && opaque)
         return Result(source, renderer, display, settings, PolicyDisposition::SUPPORTED,
@@ -899,11 +912,32 @@ VideoColorPolicyResult ResolveVideoColorPolicy(const VideoColorPolicyInput& inpu
                       {ProcessingPath::NATIVE_PLATFORM, DolbyVisionReshapeMode::NONE,
                        ToneMapMode::NONE, DynamicMetadataMode::NATIVE_OUTPUT},
                       OutputEncoding::NATIVE_DOLBY_VISION);
+
+      const bool canApplyParsedMapping =
+          HasUsableParsedDolbyVisionMapping(source) &&
+          source.dolbyVision->residualRequirement == DolbyVisionResidualRequirement::NONE &&
+          IsImportable(renderer, scanMode) && CanUseColorProcessor(settings) &&
+          renderer.dolbyVision ==
+              DolbyVisionProcessingCapability::SINGLE_LAYER_NO_RESIDUAL;
+
+      if (canApplyParsedMapping)
+      {
+        VideoProcessingColorState processing{
+            ProcessingPath::COLOR_PROCESSOR,
+            DolbyVisionReshapeMode::REQUIRED,
+            ToneMapMode::NONE,
+            DynamicMetadataMode::PROCESS};
+        return ResolvePqOutput(source, renderer, display, settings, scanMode, processing);
+      }
+
       if (!HasProvenBaseLayer(source))
         return RejectResult(source, renderer, display, settings, PolicyDisposition::UNSUPPORTED,
                             PolicyReason::DV_BASE_LAYER_NOT_PROVEN);
+
       return ResolveBaseLayer(source, renderer, display, settings, scanMode,
-                              DolbyVisionReshapeMode::NONE, PolicyReason::DV_BASE_LAYER_FALLBACK);
+                              DolbyVisionReshapeMode::NONE,
+                              PolicyReason::DV_BASE_LAYER_FALLBACK);
+    }
   }
 
   return RejectResult(source, renderer, display, settings, PolicyDisposition::UNSUPPORTED,

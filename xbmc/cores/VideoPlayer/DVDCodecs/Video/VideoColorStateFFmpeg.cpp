@@ -413,19 +413,28 @@ bool HasDoviConfiguration(const AVDOVIDecoderConfigurationRecord& config)
 DolbyVisionBaseLayerCompatibility ResolveDoviBaseLayerCompatibility(
     const VideoSourceColorEncoding& encoding, const DolbyVisionSourceDescription& description)
 {
-  if (!description.baseLayerPresent || description.enhancementLayerPresent ||
-      description.residualRequirement != DolbyVisionResidualRequirement::NONE ||
-      encoding.primaries != AVCOL_PRI_BT2020 || encoding.matrix != AVCOL_SPC_BT2020_NCL)
+  if (!description.baseLayerPresent || encoding.primaries != AVCOL_PRI_BT2020 ||
+      encoding.matrix != AVCOL_SPC_BT2020_NCL)
     return DolbyVisionBaseLayerCompatibility::UNPROVEN;
 
-  if (encoding.transfer == AVCOL_TRC_SMPTE2084 &&
-      (description.profile == 7 ||
-       (description.profile == 8 && description.compatibilityId == 1) ||
-       description.compatibilityId == 1))
-    return DolbyVisionBaseLayerCompatibility::HDR10_COMPATIBLE;
+  if (encoding.transfer == AVCOL_TRC_SMPTE2084)
+  {
+    // Profile 7 carries an HDR10-compatible base independently of whether
+    // complete Dolby Vision reconstruction also requires its enhancement
+    // layer residual.
+    if (description.profile == 7)
+      return DolbyVisionBaseLayerCompatibility::HDR10_COMPATIBLE;
+
+    if (!description.enhancementLayerPresent &&
+        description.residualRequirement == DolbyVisionResidualRequirement::NONE &&
+        ((description.profile == 8 && description.compatibilityId == 1) ||
+         description.compatibilityId == 1))
+      return DolbyVisionBaseLayerCompatibility::HDR10_COMPATIBLE;
+  }
 
   if (encoding.transfer == AVCOL_TRC_ARIB_STD_B67 && description.profile == 8 &&
-      description.compatibilityId == 4)
+      description.compatibilityId == 4 && !description.enhancementLayerPresent &&
+      description.residualRequirement == DolbyVisionResidualRequirement::NONE)
     return DolbyVisionBaseLayerCompatibility::HLG_COMPATIBLE;
 
   return DolbyVisionBaseLayerCompatibility::UNPROVEN;

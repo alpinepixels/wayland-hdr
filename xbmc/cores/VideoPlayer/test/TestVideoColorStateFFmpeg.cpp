@@ -101,7 +101,8 @@ void AddValidHdr10Plus(AVFrame& frame)
 void AddParsedDoviMetadata(AVFrame& frame,
                            int64_t linearCoefficient = 2,
                            uint16_t maximumPq = 3079,
-                           uint16_t averagePq = 1024)
+                           uint16_t averagePq = 1024,
+                           bool residualDisabled = true)
 {
   size_t size = 0;
   AVDOVIMetadata* metadata = av_dovi_metadata_alloc(&size);
@@ -119,7 +120,7 @@ void AddParsedDoviMetadata(AVFrame& frame,
   header->el_bit_depth = 10;
   header->vdr_bit_depth = 12;
   header->coef_log2_denom = 1;
-  header->disable_residual_flag = 1;
+  header->disable_residual_flag = residualDisabled ? 1 : 0;
   AVDOVIDataMapping* mapping = av_dovi_get_mapping(metadata);
   mapping->nlq_method_idc = AV_DOVI_NLQ_NONE;
   for (AVDOVIReshapingCurve& curve : mapping->curves)
@@ -263,6 +264,34 @@ TEST(TestVideoColorStateFFmpeg, ClassifiesDolbyVisionProfilesAndMissingRpu)
   EXPECT_EQ(state.classification, VideoSourceClassification::DOLBY_VISION_UNSUPPORTED);
 }
 
+TEST(TestVideoColorStateFFmpeg, ParsedProfile10MappingIsTransportableWithoutRawRpu)
+{
+  FrameContext input;
+  input.SetPq();
+  SetDoviConfig(input.stream, 10, 1);
+  AddParsedDoviMetadata(*input.frame);
+
+  const VideoSourceColorState state =
+      BuildVideoSourceColorState(*input.frame, *input.codec, input.stream);
+
+  EXPECT_EQ(state.classification, VideoSourceClassification::DOLBY_VISION_UNSUPPORTED);
+  ASSERT_TRUE(state.dolbyVision);
+  EXPECT_EQ(state.dolbyVision->profile, 10);
+  EXPECT_EQ(state.dolbyVision->compatibilityId, 1);
+  EXPECT_EQ(state.dolbyVision->baseLayerCompatibility,
+            DolbyVisionBaseLayerCompatibility::HDR10_COMPATIBLE);
+
+  EXPECT_EQ(state.dynamicMetadata.dolbyVisionRpu.status, DynamicMetadataStatus::ABSENT);
+  EXPECT_FALSE(state.dynamicMetadata.dolbyVisionRpu.HasUsableDynamicMetadata());
+
+  EXPECT_TRUE(state.dolbyVisionReshape.IsComplete());
+  EXPECT_TRUE(state.dolbyVisionLuminance.present);
+  EXPECT_TRUE(state.IsStructurallyValid());
+
+  // Parsed mapping transport does not fabricate ownership of raw RPU bytes.
+  EXPECT_FALSE(state.HasUsableDynamicMetadata());
+}
+
 TEST(TestVideoColorStateFFmpeg, BaseLayerCompatibilityRequiresCompleteNormalizedContract)
 {
   FrameContext input;
@@ -285,6 +314,30 @@ TEST(TestVideoColorStateFFmpeg, BaseLayerCompatibilityRequiresCompleteNormalized
   state = BuildVideoSourceColorState(*input.frame, *input.codec, input.stream);
   ASSERT_TRUE(state.dolbyVision);
   EXPECT_EQ(state.dolbyVision->baseLayerCompatibility, DolbyVisionBaseLayerCompatibility::UNPROVEN);
+}
+
+TEST(TestVideoColorStateFFmpeg, HybridProfile7RetainsProvenHdr10BaseWithRequiredResidual)
+{
+  FrameContext input;
+  input.SetPq();
+  SetDoviConfig(input.stream, 7, 0);
+  input.stream.dovi.el_present_flag = 1;
+  AddParsedDoviMetadata(*input.frame, 2, 3079, 1024, false);
+
+  const VideoSourceColorState state =
+      BuildVideoSourceColorState(*input.frame, *input.codec, input.stream);
+
+  EXPECT_EQ(state.classification, VideoSourceClassification::DOLBY_VISION_PROFILE_7);
+  ASSERT_TRUE(state.dolbyVision);
+  EXPECT_TRUE(state.dolbyVision->baseLayerPresent);
+  EXPECT_TRUE(state.dolbyVision->enhancementLayerPresent);
+  EXPECT_EQ(state.dolbyVision->residualRequirement,
+            DolbyVisionResidualRequirement::REQUIRED);
+  EXPECT_EQ(state.dolbyVision->baseLayerCompatibility,
+            DolbyVisionBaseLayerCompatibility::HDR10_COMPATIBLE);
+  EXPECT_TRUE(state.dolbyVisionReshape.IsComplete());
+  EXPECT_FALSE(state.dolbyVisionReshape.residualDisabled);
+  EXPECT_TRUE(state.IsStructurallyValid());
 }
 
 TEST(TestVideoColorStateFFmpeg, ReusedPictureTransitionsFromDoviToHdr10ThenSdr)

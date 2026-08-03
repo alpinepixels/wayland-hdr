@@ -339,9 +339,20 @@ bool DolbyVisionLuminanceState::IsStructurallyValid() const
 
 bool DolbyVisionSourceDescription::IsStructurallyValid() const
 {
-  return baseLayerCompatibility == DolbyVisionBaseLayerCompatibility::UNPROVEN ||
-         (baseLayerPresent && !enhancementLayerPresent &&
-          residualRequirement == DolbyVisionResidualRequirement::NONE);
+  if (baseLayerCompatibility == DolbyVisionBaseLayerCompatibility::UNPROVEN)
+    return true;
+  if (!baseLayerPresent)
+    return false;
+
+  // Profile 7 may contain an independently valid HDR10 base while its
+  // enhancement layer still requires residual processing for complete
+  // Dolby Vision reconstruction.
+  if (profile == 7 &&
+      baseLayerCompatibility == DolbyVisionBaseLayerCompatibility::HDR10_COMPATIBLE)
+    return true;
+
+  return !enhancementLayerPresent &&
+         residualRequirement == DolbyVisionResidualRequirement::NONE;
 }
 
 void VideoSourceColorState::Reset()
@@ -364,16 +375,22 @@ bool VideoSourceColorState::IsStructurallyValid() const
                       !MatchesDolbyVisionDescription(classification, *dolbyVision)))
     return false;
 
+  // A complete reshape is an owned, validated representation copied from
+  // AV_FRAME_DATA_DOVI_METADATA. Raw RPU bytes are an alternative metadata
+  // representation and are not required for transport once the parsed mapping
+  // and its luminance contract have been captured.
   if (dolbyVisionReshape.IsComplete() &&
-      (!dynamicMetadata.dolbyVisionRpu.HasUsableDynamicMetadata() ||
+      (!dolbyVisionLuminance.present ||
        dolbyVisionReshape.residualDisabled !=
            (dolbyVision->residualRequirement == DolbyVisionResidualRequirement::NONE)))
     return false;
 
   if (dolbyVision &&
       dolbyVision->baseLayerCompatibility == DolbyVisionBaseLayerCompatibility::HDR10_COMPATIBLE &&
-      (dolbyVision->enhancementLayerPresent || encoding.primaries != AVCOL_PRI_BT2020 ||
-       encoding.transfer != AVCOL_TRC_SMPTE2084 || encoding.matrix != AVCOL_SPC_BT2020_NCL))
+      ((dolbyVision->profile != 7 && dolbyVision->enhancementLayerPresent) ||
+       encoding.primaries != AVCOL_PRI_BT2020 ||
+       encoding.transfer != AVCOL_TRC_SMPTE2084 ||
+       encoding.matrix != AVCOL_SPC_BT2020_NCL))
     return false;
 
   if (dolbyVision &&
