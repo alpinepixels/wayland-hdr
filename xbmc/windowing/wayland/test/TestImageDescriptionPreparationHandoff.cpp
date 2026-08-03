@@ -141,6 +141,7 @@ public:
         return {WaylandImageDescriptionCommitStatus::GENERATION_EXHAUSTED, publicationResult};
       case OutputPreparationPublicationStatus::STALE:
       case OutputPreparationPublicationStatus::INVALID:
+      case OutputPreparationPublicationStatus::LIFECYCLE_CLOSED:
         return {WaylandImageDescriptionCommitStatus::PUBLICATION_REJECTED, publicationResult};
     }
     return {WaylandImageDescriptionCommitStatus::INVALID, publicationResult};

@@ -370,6 +370,27 @@ public:
     manager.PublishOutputAdapterPreparation(preparation);
   }
 
+  static std::optional<KODI::VIDEO::VideoOutputAdapterPreparation> AcceptedOutputPreparation(
+      const CRenderManager& manager)
+  {
+    return manager.m_outputAdapterPreparation;
+  }
+
+  static size_t StoredOutputPreparationComponents(const CRenderManager& manager)
+  {
+    return manager.m_outputPreparationCollector.StoredComponentCount();
+  }
+
+  static void SetOutputPreparationSemanticGenerations(CRenderManager& manager,
+                                                      uint64_t surface,
+                                                      uint64_t metadata,
+                                                      uint64_t target,
+                                                      uint64_t gui)
+  {
+    manager.m_outputPreparationCollector.SetSemanticGenerationsForTest(surface, metadata, target,
+                                                                       gui);
+  }
+
   static std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommand> OutputAuthorization(
       CRenderManager& manager,
       const CRenderManager::PresentationFrame& frame,
@@ -1542,6 +1563,82 @@ CTestRenderManagerFlushAccess::Frame AuthorizeCurrentOutputForRevocationTest(
   CTestRenderManagerFlushAccess::DrainOutputShadow(manager);
   EXPECT_TRUE(CTestRenderManagerFlushAccess::ShadowAuthorization(manager));
   return frame;
+}
+
+struct Stage4APublications
+{
+  KODI::VIDEO::OutputSurfacePreparationPublication surface;
+  KODI::VIDEO::OutputImageDescriptionPreparationPublication metadata;
+  KODI::VIDEO::VideoRenderTargetPreparationPublication target;
+  KODI::VIDEO::GuiCompositePreparationPublication gui;
+};
+
+Stage4APublications MakeStage4APublications(
+    const CTestRenderManagerFlushAccess::Frame& frame)
+{
+  using namespace KODI::VIDEO;
+  return {{1,
+           OutputPreparationAvailability::AVAILABLE,
+           OutputSurfaceEncoding::PQ,
+           10,
+           OutputColorRange::FULL,
+           OutputPreparationSupport::UNSUPPORTED},
+          {1,
+           OutputPreparationAvailability::AVAILABLE,
+           OutputSurfaceEncoding::PQ,
+           OutputColorPrimaries::BT2020,
+           OutputColorTransfer::PQ,
+           OutputColorRange::FULL,
+           OutputPreparationSupport::SUPPORTED,
+           OutputPreparationSupport::UNSUPPORTED,
+           15},
+          {1,
+           OutputPreparationAvailability::AVAILABLE,
+           frame.identity,
+           frame.handle,
+           frame.colorPolicy.rendererGeneration,
+           7,
+           OutputEncoding::PQ_BT2020,
+           OutputColorRange::FULL,
+           1920,
+           1080,
+           VideoRenderTargetFormat::RGBA16_FLOAT,
+           OutputPreparationSupport::UNSUPPORTED},
+          {1,
+           OutputPreparationAvailability::AVAILABLE,
+           GuiCompositeEncoding::SDR_IN_PQ,
+           203.0F,
+           OutputColorRange::FULL,
+           OutputPreparationSupport::UNSUPPORTED}};
+}
+
+CTestRenderManagerFlushAccess::Frame ConfigureStage4ACurrent(CRenderManager& manager,
+                                                             uint64_t sequence = 801)
+{
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+  static_cast<void>(CTestRenderManagerFlushAccess::PublishColorSnapshots(manager, {}));
+  const auto frame = CTestRenderManagerFlushAccess::MakeFrame(
+      1, sequence, 0.0, FS_NONE, CTestRenderManagerFlushAccess::BobMethod(),
+      CRenderManager::PresentationRequestType::NORMAL, CTestRenderManagerFlushAccess::SourceState(),
+      CTestRenderManagerFlushAccess::OutputPolicy());
+  CTestRenderManagerFlushAccess::SetCurrent(manager, frame);
+  return frame;
+}
+
+KODI::VIDEO::OutputPreparationPublicationResult PublishStage4AComponent(
+    CRenderManager& manager, const Stage4APublications& publications, int component)
+{
+  switch (component)
+  {
+    case 0:
+      return manager.PublishOutputSurfacePreparation(publications.surface);
+    case 1:
+      return manager.PublishOutputImageDescriptionPreparation(publications.metadata);
+    case 2:
+      return manager.PublishVideoRenderTargetPreparation(publications.target);
+    default:
+      return manager.PublishGuiCompositePreparation(publications.gui);
+  }
 }
 
 namespace
@@ -4847,6 +4944,50 @@ TEST(TestRenderManagerSchedulerBoundary, TimingGenerationChangeRejectsWithoutMut
   EXPECT_FALSE(CTestRenderManagerFlushAccess::Current(manager).handle.HasGeneration());
 }
 
+TEST(TestRenderManagerLifecycle, PresentationResetImmediatelyDeliversExactRetirement)
+{
+  CDVDClock clock;
+  CTestRenderMsg playerPort;
+  CRenderManager manager(clock, &playerPort);
+  CTestSubmissionRenderer renderer(
+      RendererSubmissionStatus::ACCEPTED,
+      RendererSubmissionCapacity::AVAILABLE,
+      RendererSubmissionDisposition::CALLER_RETAINED);
+
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 3);
+  CTestRenderManagerFlushAccess::ConfigureFastPath(
+      manager, &renderer, VideoPicture{}, 0, 3);
+
+  const auto frame = CTestRenderManagerFlushAccess::MakeFrame(
+      1, 961, 0.0, FS_NONE, CTestRenderManagerFlushAccess::SingleMethod(),
+      CRenderManager::PresentationRequestType::NORMAL,
+      CTestRenderManagerFlushAccess::SourceState(), {},
+      RendererSubmissionDisposition::CALLER_RETAINED);
+  CTestRenderManagerFlushAccess::SetCurrent(manager, frame);
+
+  manager.ResetPresentation();
+
+  ASSERT_EQ(renderer.retirementNotifications.size(), 1U);
+  EXPECT_EQ(renderer.retirementNotifications[0].handle, frame.handle);
+  EXPECT_EQ(renderer.retirementNotifications[0].reason,
+            RendererRetirementReason::PRESENTATION_RESET);
+  EXPECT_TRUE(
+      CTestRenderManagerFlushAccess::IsFree(manager, frame.handle.index));
+  EXPECT_FALSE(
+      CTestRenderManagerFlushAccess::RetirementNotificationPending(
+          manager, frame.handle));
+
+  // The exact lifetime has already completed. A repeated reset must not
+  // duplicate the logical retirement notification.
+  manager.ResetPresentation();
+
+  EXPECT_EQ(renderer.retirementNotifications.size(), 1U);
+  EXPECT_TRUE(
+      CTestRenderManagerFlushAccess::IsFree(manager, frame.handle.index));
+
+  CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
+}
+
 TEST(TestRenderManagerLifecycle, TimelineResetRejectsByOwnershipWithoutChangingLifecycleAuthority)
 {
   CDVDClock clock;
@@ -5307,6 +5448,277 @@ TEST(TestRenderManagerSchedulerBoundary, SuccessfulApplicationConsumesForceInten
   EXPECT_EQ(
       CTestRenderManagerFlushAccess::ApplySchedulerDecision(manager, *snapshot, duplicateDecision),
       CTestRenderManagerFlushAccess::StaleTiming());
+}
+
+TEST(TestRenderManagerOutputPreparation, EveryComponentPublicationOrderPromotesExactly)
+{
+  std::array<int, 4> order{0, 1, 2, 3};
+  size_t permutations{0};
+  do
+  {
+    CDVDClock clock;
+    clock.SetTimelineGeneration(1);
+    CRenderManager manager(clock, nullptr);
+    const auto frame = ConfigureStage4ACurrent(manager, 810 + permutations);
+    const auto publications = MakeStage4APublications(frame);
+
+    for (const int component : order)
+      EXPECT_NE(PublishStage4AComponent(manager, publications, component).status,
+                KODI::VIDEO::OutputPreparationPublicationStatus::INVALID);
+
+    const auto accepted = CTestRenderManagerFlushAccess::AcceptedOutputPreparation(manager);
+    ASSERT_TRUE(accepted);
+    EXPECT_EQ(accepted->surface.generation, 1U);
+    EXPECT_EQ(accepted->metadata.generation, 1U);
+    EXPECT_EQ(accepted->metadata.preparedResourceGeneration, 15U);
+    EXPECT_EQ(accepted->target.generation, 1U);
+    EXPECT_EQ(accepted->target.executionContextGeneration, 7U);
+    EXPECT_EQ(accepted->gui.generation, 1U);
+    EXPECT_EQ(CTestRenderManagerFlushAccess::StoredOutputPreparationComponents(manager), 4U);
+    ++permutations;
+  } while (std::next_permutation(order.begin(), order.end()));
+  EXPECT_EQ(permutations, 24U);
+}
+
+TEST(TestRenderManagerOutputPreparation, StaleAndExactDuplicatePublicationsDoNotRevoke)
+{
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CRenderManager manager(clock, nullptr);
+  const auto frame = ConfigureStage4ACurrent(manager);
+  auto publications = MakeStage4APublications(frame);
+  for (int component = 0; component < 4; ++component)
+    PublishStage4AComponent(manager, publications, component);
+  const auto accepted = CTestRenderManagerFlushAccess::AcceptedOutputPreparation(manager);
+  ASSERT_TRUE(accepted);
+  const uint64_t qualification =
+      CTestRenderManagerFlushAccess::OutputShadowQualificationGeneration(manager);
+
+  auto duplicate = publications.metadata;
+  duplicate.publicationGeneration = 2;
+  const auto duplicateResult = manager.PublishOutputImageDescriptionPreparation(duplicate);
+  EXPECT_EQ(duplicateResult.status, KODI::VIDEO::OutputPreparationPublicationStatus::UNCHANGED);
+  EXPECT_EQ(CTestRenderManagerFlushAccess::OutputShadowQualificationGeneration(manager),
+            qualification);
+
+  auto newerSurface = publications.surface;
+  newerSurface.publicationGeneration = 2;
+  EXPECT_EQ(manager.PublishOutputSurfacePreparation(newerSurface).status,
+            KODI::VIDEO::OutputPreparationPublicationStatus::UNCHANGED);
+  auto staleSurface = publications.surface;
+  staleSurface.channelDepth = 12;
+  EXPECT_EQ(manager.PublishOutputSurfacePreparation(staleSurface).status,
+            KODI::VIDEO::OutputPreparationPublicationStatus::STALE);
+  EXPECT_EQ(CTestRenderManagerFlushAccess::AcceptedOutputPreparation(manager)->surface.channelDepth,
+            accepted->surface.channelDepth);
+}
+
+TEST(TestRenderManagerOutputPreparation, NewMetadataResourceRetainsSemanticGeneration)
+{
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CRenderManager manager(clock, nullptr);
+  const auto frame = ConfigureStage4ACurrent(manager);
+  auto publications = MakeStage4APublications(frame);
+  for (int component = 0; component < 4; ++component)
+    PublishStage4AComponent(manager, publications, component);
+
+  publications.metadata.publicationGeneration = 2;
+  publications.metadata.preparedResourceGeneration = 16;
+  const auto result = manager.PublishOutputImageDescriptionPreparation(publications.metadata);
+  EXPECT_EQ(result.status, KODI::VIDEO::OutputPreparationPublicationStatus::UNCHANGED);
+  EXPECT_EQ(result.semanticGeneration, 1U);
+  const auto accepted = CTestRenderManagerFlushAccess::AcceptedOutputPreparation(manager);
+  ASSERT_TRUE(accepted);
+  EXPECT_EQ(accepted->metadata.generation, 1U);
+  EXPECT_EQ(accepted->metadata.preparedResourceGeneration, 16U);
+}
+
+TEST(TestRenderManagerOutputPreparation, ExactPresentationQualificationsFailClosed)
+{
+  enum class Corruption
+  {
+    HANDLE,
+    IDENTITY,
+    RENDERER,
+    TIMELINE,
+  };
+  for (const Corruption corruption : {Corruption::HANDLE, Corruption::IDENTITY,
+                                      Corruption::RENDERER, Corruption::TIMELINE})
+  {
+    CDVDClock clock;
+    clock.SetTimelineGeneration(1);
+    CRenderManager manager(clock, nullptr);
+    const auto frame = ConfigureStage4ACurrent(manager, 830 + static_cast<int>(corruption));
+    auto publications = MakeStage4APublications(frame);
+    if (corruption == Corruption::HANDLE)
+      ++publications.target.handle.generation;
+    else if (corruption == Corruption::IDENTITY)
+      ++publications.target.identity.sequence;
+    else if (corruption == Corruption::RENDERER)
+      ++publications.target.rendererGeneration;
+    else
+      ++publications.target.identity.timelineGeneration;
+
+    manager.PublishOutputSurfacePreparation(publications.surface);
+    manager.PublishOutputImageDescriptionPreparation(publications.metadata);
+    manager.PublishVideoRenderTargetPreparation(publications.target);
+    manager.PublishGuiCompositePreparation(publications.gui);
+    EXPECT_FALSE(CTestRenderManagerFlushAccess::AcceptedOutputPreparation(manager));
+  }
+}
+
+TEST(TestRenderManagerOutputPreparation, StaleTargetCannotReplaceStoredExecutionContext)
+{
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CRenderManager manager(clock, nullptr);
+  const auto frame = ConfigureStage4ACurrent(manager);
+  auto publications = MakeStage4APublications(frame);
+  publications.target.publicationGeneration = 2;
+  for (int component = 0; component < 4; ++component)
+    PublishStage4AComponent(manager, publications, component);
+  const auto accepted = CTestRenderManagerFlushAccess::AcceptedOutputPreparation(manager);
+  ASSERT_TRUE(accepted);
+
+  auto staleTarget = publications.target;
+  staleTarget.publicationGeneration = 1;
+  staleTarget.executionContextGeneration = 8;
+  const auto result = manager.PublishVideoRenderTargetPreparation(staleTarget);
+  EXPECT_EQ(result.status, KODI::VIDEO::OutputPreparationPublicationStatus::STALE);
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::AcceptedOutputPreparation(manager));
+  EXPECT_EQ(CTestRenderManagerFlushAccess::AcceptedOutputPreparation(manager)
+                ->target.executionContextGeneration,
+            accepted->target.executionContextGeneration);
+}
+
+TEST(TestRenderManagerOutputPreparation, ClosedHighGenerationsCannotPoisonRestartedProducers)
+{
+  using namespace KODI::VIDEO;
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CRenderManager manager(clock, nullptr);
+  const auto frame = ConfigureStage4ACurrent(manager);
+  auto late = MakeStage4APublications(frame);
+  late.surface.publicationGeneration = 1000;
+  late.metadata.publicationGeneration = 1000;
+  late.target.publicationGeneration = 1000;
+  late.gui.publicationGeneration = 1000;
+
+  CTestRenderManagerFlushAccess::SetPresentationLifecycleLocked(
+      manager, PresentationLifecycleState::RECONFIGURING, false);
+  EXPECT_EQ(manager.PublishOutputSurfacePreparation(late.surface).status,
+            OutputPreparationPublicationStatus::LIFECYCLE_CLOSED);
+  EXPECT_EQ(manager.PublishOutputImageDescriptionPreparation(late.metadata).status,
+            OutputPreparationPublicationStatus::LIFECYCLE_CLOSED);
+  EXPECT_EQ(manager.PublishVideoRenderTargetPreparation(late.target).status,
+            OutputPreparationPublicationStatus::LIFECYCLE_CLOSED);
+  EXPECT_EQ(manager.PublishGuiCompositePreparation(late.gui).status,
+            OutputPreparationPublicationStatus::LIFECYCLE_CLOSED);
+  EXPECT_EQ(CTestRenderManagerFlushAccess::StoredOutputPreparationComponents(manager), 0U);
+
+  CTestRenderManagerFlushAccess::SetPresentationLifecycleLocked(
+      manager, PresentationLifecycleState::RUNNING, true);
+  const auto restarted = MakeStage4APublications(frame);
+  EXPECT_EQ(manager.PublishOutputSurfacePreparation(restarted.surface).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  EXPECT_EQ(manager.PublishOutputImageDescriptionPreparation(restarted.metadata).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  EXPECT_EQ(manager.PublishVideoRenderTargetPreparation(restarted.target).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  EXPECT_EQ(manager.PublishGuiCompositePreparation(restarted.gui).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::AcceptedOutputPreparation(manager));
+}
+
+TEST(TestRenderManagerOutputPreparation, PolicyReplacementBeforeCompletionPreventsPromotion)
+{
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CRenderManager manager(clock, nullptr);
+  const auto frame = ConfigureStage4ACurrent(manager);
+  const auto publications = MakeStage4APublications(frame);
+  manager.PublishOutputSurfacePreparation(publications.surface);
+  manager.PublishOutputImageDescriptionPreparation(publications.metadata);
+  manager.PublishVideoRenderTargetPreparation(publications.target);
+
+  auto replacement = CTestRenderManagerFlushAccess::PublishedColorSnapshots(manager);
+  replacement.settings.rendererPreference = KODI::VIDEO::RendererPreference::DIRECT;
+  CTestRenderManagerFlushAccess::PublishColorSnapshotsThroughManager(manager, replacement);
+  manager.PublishGuiCompositePreparation(publications.gui);
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::AcceptedOutputPreparation(manager));
+}
+
+TEST(TestRenderManagerOutputPreparation, ClosedOrInvalidatedAuthorityCannotBeRestoredLate)
+{
+  using Lifecycle = KODI::VIDEO::PresentationLifecycleState;
+  for (const Lifecycle lifecycle : {Lifecycle::SHUTDOWN, Lifecycle::RECONFIGURING})
+  {
+    CDVDClock clock;
+    clock.SetTimelineGeneration(1);
+    CRenderManager manager(clock, nullptr);
+    const auto frame = ConfigureStage4ACurrent(manager, 850 + static_cast<int>(lifecycle));
+    const auto publications = MakeStage4APublications(frame);
+    manager.PublishOutputSurfacePreparation(publications.surface);
+    manager.PublishOutputImageDescriptionPreparation(publications.metadata);
+    manager.PublishVideoRenderTargetPreparation(publications.target);
+    CTestRenderManagerFlushAccess::SetPresentationLifecycleLocked(manager, lifecycle, false);
+    manager.PublishGuiCompositePreparation(publications.gui);
+    EXPECT_FALSE(CTestRenderManagerFlushAccess::AcceptedOutputPreparation(manager));
+  }
+
+  {
+    CDVDClock admissionClock;
+    admissionClock.SetTimelineGeneration(1);
+    CRenderManager admissionManager(admissionClock, nullptr);
+    const auto admissionFrame = ConfigureStage4ACurrent(admissionManager, 859);
+    const auto admissionPublications = MakeStage4APublications(admissionFrame);
+    admissionManager.PublishOutputSurfacePreparation(admissionPublications.surface);
+    admissionManager.PublishOutputImageDescriptionPreparation(admissionPublications.metadata);
+    admissionManager.PublishVideoRenderTargetPreparation(admissionPublications.target);
+    CTestRenderManagerFlushAccess::SetPresentationLifecycleLocked(admissionManager,
+                                                                 Lifecycle::RUNNING, false);
+    admissionManager.PublishGuiCompositePreparation(admissionPublications.gui);
+    EXPECT_FALSE(CTestRenderManagerFlushAccess::AcceptedOutputPreparation(admissionManager));
+  }
+
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CRenderManager manager(clock, nullptr);
+  const auto frame = ConfigureStage4ACurrent(manager, 860);
+  const auto publications = MakeStage4APublications(frame);
+  manager.PublishOutputSurfacePreparation(publications.surface);
+  manager.PublishOutputImageDescriptionPreparation(publications.metadata);
+  manager.PublishVideoRenderTargetPreparation(publications.target);
+  clock.SetTimelineGeneration(2);
+  manager.PublishGuiCompositePreparation(publications.gui);
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::AcceptedOutputPreparation(manager));
+}
+
+TEST(TestRenderManagerOutputPreparation, GenerationExhaustionIsFailureAtomic)
+{
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CRenderManager manager(clock, nullptr);
+  const auto frame = ConfigureStage4ACurrent(manager);
+  auto publications = MakeStage4APublications(frame);
+  for (int component = 0; component < 4; ++component)
+    PublishStage4AComponent(manager, publications, component);
+  const auto accepted = CTestRenderManagerFlushAccess::AcceptedOutputPreparation(manager);
+  ASSERT_TRUE(accepted);
+
+  CTestRenderManagerFlushAccess::SetOutputPreparationSemanticGenerations(
+      manager, 1, std::numeric_limits<uint64_t>::max(), 1, 1);
+  publications.metadata.publicationGeneration = 2;
+  publications.metadata.transfer = KODI::VIDEO::OutputColorTransfer::HLG;
+  const auto result = manager.PublishOutputImageDescriptionPreparation(publications.metadata);
+  EXPECT_EQ(result.status,
+            KODI::VIDEO::OutputPreparationPublicationStatus::GENERATION_EXHAUSTED);
+  const auto after = CTestRenderManagerFlushAccess::AcceptedOutputPreparation(manager);
+  ASSERT_TRUE(after);
+  EXPECT_EQ(after->metadata.preparedResourceGeneration,
+            accepted->metadata.preparedResourceGeneration);
+  EXPECT_EQ(after->metadata.transfer, accepted->metadata.transfer);
 }
 
 TEST(TestRenderManagerOutputShadow, OnlyExactSuccessfulCurrentPromotionAuthorizes)
@@ -7129,14 +7541,11 @@ TEST(TestRenderManagerBackendBoundary,
   ASSERT_TRUE(renderer.WaitForSubmissionEntry(std::chrono::seconds(1)));
   ASSERT_TRUE(CTestRenderManagerFlushAccess::IsSubmitting(manager, *reservation));
 
-  manager.ResetPresentation();
-
-  EXPECT_TRUE(
-      CTestRenderManagerFlushAccess::IsRetiring(manager, reservation->handle));
-  EXPECT_EQ(CTestRenderManagerFlushAccess::QueuedCount(manager), 0U);
-
+  auto reset = std::async(std::launch::async, [&] { manager.ResetPresentation(); });
+  EXPECT_EQ(reset.wait_for(0ms), std::future_status::timeout);
   renderer.AllowSubmissionReturn();
   const auto outcome = submission.get();
+  reset.get();
 
   EXPECT_EQ(outcome.result,
             CRenderManager::PictureSubmissionResult::PRESENTATION_AUTHORIZATION_REVOKED);

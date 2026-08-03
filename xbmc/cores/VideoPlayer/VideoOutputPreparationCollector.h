@@ -11,6 +11,8 @@
 #include <cstdint>
 #include <optional>
 
+class CTestRenderManagerFlushAccess;
+
 namespace KODI::VIDEO
 {
 
@@ -86,6 +88,7 @@ enum class OutputPreparationPublicationStatus
   UNCHANGED,
   STALE,
   INVALID,
+  LIFECYCLE_CLOSED,
   GENERATION_EXHAUSTED,
 };
 
@@ -149,10 +152,12 @@ public:
       const VideoOutputColorState& desiredOutput,
       uint64_t executionContextGeneration) const;
 
+  [[nodiscard]] std::optional<uint64_t> StoredRenderTargetExecutionContextGeneration() const;
   [[nodiscard]] size_t StoredComponentCount() const;
 
 private:
   friend class TestVideoOutputPreparationCollector_SemanticGenerationExhaustionIsFailureAtomic_Test;
+  friend class ::CTestRenderManagerFlushAccess;
 
   template<typename Publication>
   struct Record

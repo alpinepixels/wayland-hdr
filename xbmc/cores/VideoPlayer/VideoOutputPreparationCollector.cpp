@@ -361,6 +361,15 @@ VideoOutputPreparationResult VideoOutputPreparationCollector::Prepare(
   return result;
 }
 
+std::optional<uint64_t>
+VideoOutputPreparationCollector::StoredRenderTargetExecutionContextGeneration() const
+{
+  if (!m_target)
+    return std::nullopt;
+
+  return m_target->publication.executionContextGeneration;
+}
+
 size_t VideoOutputPreparationCollector::StoredComponentCount() const
 {
   return static_cast<size_t>(m_surface.has_value()) + static_cast<size_t>(m_metadata.has_value()) +

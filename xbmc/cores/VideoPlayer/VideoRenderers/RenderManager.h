@@ -14,6 +14,7 @@
 #include "cores/VideoPlayer/VideoAuthorityRevocation.h"
 #include "cores/VideoPlayer/VideoColorPolicySnapshots.h"
 #include "cores/VideoPlayer/VideoColorRenderRequest.h"
+#include "cores/VideoPlayer/VideoOutputPreparationCollector.h"
 #include "cores/VideoPlayer/VideoOutputShadow.h"
 #include "cores/VideoPlayer/VideoRenderers/BaseRenderer.h"
 #include "cores/VideoPlayer/VideoRenderers/OverlayRenderer.h"
@@ -232,6 +233,14 @@ public:
   KODI::VIDEO::VideoColorPolicyResult ResolveColorPolicy(const VideoPicture& picture);
   void PublishOutputAdapterPreparation(
       const KODI::VIDEO::VideoOutputAdapterPreparation& preparation);
+  KODI::VIDEO::OutputPreparationPublicationResult PublishOutputSurfacePreparation(
+      const KODI::VIDEO::OutputSurfacePreparationPublication& publication);
+  KODI::VIDEO::OutputPreparationPublicationResult PublishOutputImageDescriptionPreparation(
+      const KODI::VIDEO::OutputImageDescriptionPreparationPublication& publication);
+  KODI::VIDEO::OutputPreparationPublicationResult PublishVideoRenderTargetPreparation(
+      const KODI::VIDEO::VideoRenderTargetPreparationPublication& publication);
+  KODI::VIDEO::OutputPreparationPublicationResult PublishGuiCompositePreparation(
+      const KODI::VIDEO::GuiCompositePreparationPublication& publication);
   void NotifyPlatformCapabilityLoss();
   void NotifySurfaceReplacement();
   void AddOverlay(std::shared_ptr<CDVDOverlay> o,
@@ -561,8 +570,11 @@ protected:
   [[nodiscard]] std::optional<AuthorityRevocationSnapshot>
   PublishOutputAdapterPreparationLocked(
       const KODI::VIDEO::VideoOutputAdapterPreparation& preparation);
+  [[nodiscard]] std::optional<AuthorityRevocationSnapshot>
+  TryPromoteOutputAdapterPreparationLocked();
 
   KODI::VIDEO::VideoColorPolicySnapshotOwner m_colorPolicySnapshotOwner;
+  KODI::VIDEO::VideoOutputPreparationCollector m_outputPreparationCollector;
   std::optional<KODI::VIDEO::VideoOutputAdapterPreparation> m_outputAdapterPreparation;
   KODI::VIDEO::CurrentOutputAuthorizationMailbox m_outputAuthorizationMailbox;
   KODI::VIDEO::VideoOutputShadowObserver m_outputShadowObserver;

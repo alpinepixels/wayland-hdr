@@ -99,6 +99,19 @@ GuiCompositePreparationPublication Gui(uint64_t generation = 1)
           OutputPreparationSupport::UNSUPPORTED};
 }
 
+TEST(TestVideoOutputPreparationCollector, StoredTargetExecutionContextRequiresTargetPublication)
+{
+  VideoOutputPreparationCollector collector;
+  EXPECT_FALSE(collector.StoredRenderTargetExecutionContextGeneration());
+
+  auto target = Target();
+  target.executionContextGeneration = 42;
+  ASSERT_EQ(collector.PublishRenderTarget(target).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  ASSERT_TRUE(collector.StoredRenderTargetExecutionContextGeneration());
+  EXPECT_EQ(*collector.StoredRenderTargetExecutionContextGeneration(), 42U);
+}
+
 OutputSurfacePreparationPublication HlgSurface(uint64_t generation = 1)
 {
   auto value = Surface(generation);

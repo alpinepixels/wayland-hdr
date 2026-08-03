@@ -321,17 +321,21 @@ bool CLinuxRendererGL::Configure(const VideoPicture &picture, float fps, unsigne
   if (!CServiceBroker::GetWinSystem()->SetVideoOutput(&picture))
     CLog::Log(LOGWARNING, "LinuxRendererGL::Configure: SetVideoOutput failed");
 
-  CServiceBroker::GetWinSystem()->SetColorimetry(&picture);
-
-  m_passthroughHDR = CServiceBroker::GetWinSystem()->SetHDR(&picture);
-  CLog::Log(LOGDEBUG, "LinuxRendererGL::Configure: HDR passthrough: {}",
-            m_passthroughHDR ? "on" : "off");
-
-  m_hdrFboActive =
-      m_passthroughHDR && CServiceBroker::GetWinSystem()->SetGuiCompositing(picture.color_transfer);
-  if (m_passthroughHDR && !m_hdrFboActive)
-    CLog::Log(LOGWARNING, "LinuxRendererGL::Configure: HDR passthrough active but GUI "
-                          "compositing not supported by windowing system");
+  // SetVideoOutput owns surface format and output-role preparation only.
+  // Output colour signalling remains neutral until RenderManager submits a
+  // validated VideoOutputColorState through SubmitColorOutputSignal.
+  KODI::VIDEO::VideoOutputColorState neutralOutput;
+  neutralOutput.encoding = KODI::VIDEO::OutputEncoding::SDR_BT709;
+  neutralOutput.mode = KODI::VIDEO::VideoOutputMode::SDR;
+  const auto neutralStatus = SubmitColorOutputSignal(neutralOutput);
+  if (neutralStatus != KODI::VIDEO::ColorOutputSignalSubmissionStatus::ACCEPTED)
+  {
+    CLog::Log(LOGWARNING,
+              "LinuxRendererGL::Configure: failed to establish neutral SDR output state");
+    m_passthroughHDR = false;
+    m_hdrFboActive = false;
+    CServiceBroker::GetWinSystem()->SetGuiCompositing(false);
+  }
 
   // load 3DLUT
   if (m_ColorManager->IsEnabled())
@@ -1580,11 +1584,19 @@ void CLinuxRendererGL::UnInit()
 
   if (m_bConfigured)
   {
-    m_hdrFboActive = false;
-    CServiceBroker::GetWinSystem()->SetGuiCompositing(false);
-    CServiceBroker::GetWinSystem()->SetHDR(nullptr);
-    m_passthroughHDR = false;
-    CServiceBroker::GetWinSystem()->SetColorimetry(nullptr);
+    KODI::VIDEO::VideoOutputColorState neutralOutput;
+    neutralOutput.encoding = KODI::VIDEO::OutputEncoding::SDR_BT709;
+    neutralOutput.mode = KODI::VIDEO::VideoOutputMode::SDR;
+    const auto neutralStatus = SubmitColorOutputSignal(neutralOutput);
+    if (neutralStatus != KODI::VIDEO::ColorOutputSignalSubmissionStatus::ACCEPTED)
+    {
+      CLog::Log(LOGWARNING,
+                "LinuxRendererGL::UnInit: failed to clear output through explicit SDR state");
+      m_passthroughHDR = false;
+      m_hdrFboActive = false;
+      CServiceBroker::GetWinSystem()->SetGuiCompositing(false);
+    }
+
     CServiceBroker::GetWinSystem()->SetVideoOutput(nullptr);
   }
 
