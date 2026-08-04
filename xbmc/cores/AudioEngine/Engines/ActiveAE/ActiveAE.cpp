@@ -71,9 +71,24 @@ ActiveAE::SinkOutputContract ActiveAE::MakeSinkOutputContract(const AEAudioForma
                                                               const std::string& device)
 {
   const AESinkDevice parsed = CAESinkFactory::ParseDevice(device);
-  return {parsed.driver, parsed.name, format.m_dataFormat,
-          format.m_dataFormat == AE_FMT_RAW ? format.m_streamInfo.m_type
-                                            : CAEStreamInfo::STREAM_TYPE_NULL};
+
+  auto streamType = CAEStreamInfo::STREAM_TYPE_NULL;
+  if (format.m_dataFormat == AE_FMT_RAW)
+  {
+    streamType = format.m_streamInfo.m_type;
+    switch (streamType)
+    {
+      case CAEStreamInfo::STREAM_TYPE_DTS_512:
+      case CAEStreamInfo::STREAM_TYPE_DTS_1024:
+      case CAEStreamInfo::STREAM_TYPE_DTS_2048:
+        streamType = CAEStreamInfo::STREAM_TYPE_DTSHD_CORE;
+        break;
+      default:
+        break;
+    }
+  }
+
+  return {parsed.driver, parsed.name, format.m_dataFormat, streamType};
 }
 
 void ActiveAE::NormalizeStreamOutputContract(AEAudioFormat& format)

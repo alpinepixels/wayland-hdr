@@ -230,12 +230,12 @@ baseline and does not imply that Phase 1 or any later gate is approved.
 | Phase | Entry condition | Status | Exact evidence | Exact missing evidence | Approval | Next permitted action |
 |---|---|---|---|---|---|---|
 | 0 Baseline and ledger | None | `VERIFIED_COMPLETE` | This ledger, exact hashes, topology, environment and missing-evidence register; reviewer accepts the untracked guide by exact SHA-256 | Build, sanitizer, platform and runtime evidence is explicitly carried into Phase 1 and later gates | `APPROVED_PHASE_0` | Phase 1 baseline evidence collection only |
-| 1 Fresh ownership baseline | Phase 0 complete | `INCOMPLETE` | Historical qualified baselines at `f121cbf5f6`, `9dceef4c`, and `cda60d5d`; runtime precursor `74451660a939d4d6d3ea9624cac9e974505b4bd1`; baseline candidate `adfc50d4f87622157ae4e76b9ee34ab709a49300`; final committed source candidate `e79c0bc0e453159a73f027715a35d48ed66c1b10`; Release, ASan, UBSan, and TSan complete suites pass at the qualified baseline; the final committed source builds successfully and passes all 4,011 Release tests from 321 suites; available Linux renderer builds pass; HDR10, Dolby Vision, complete-file HLG fallback, H.264 1080i50, MPEG-2 1080i50, seek, pause/resume, exact-generation shutdown release, GUI compositor activation/deactivation, SDR restoration, and clean exit have runtime evidence | Windows/MSVC unavailable; native end-to-end Wayland HLG signalling is unavailable on the tested compositor and is not claimed | Not granted | Complete remaining Phase 1 platform availability review; Phase 2 is not authorized |
-| 2 Explicit policy transport | Phase 1 green | `PARTIAL` | Production code and tests represented by commits `7e5dadaa` through `fc8f37f4` | Phase 1 entry; all-renderer builds and runtime transport traces | Not granted | Validate only after Phase 1 |
-| 3 Metadata semantic separation | Phase 2 complete | `PARTIAL` | Production structures/tests in `bd454069` and related commits | Phase 2 approval, affected build matrix, representative runtime traces | Not granted | None |
-| 4 Output-control model port | Phases 2-3 complete | `PARTIAL` | Coordinator/shadow models and production shadow owner | Production `VideoOutputPreparationCollector` owner and producer; authoritative adapter-preparation path | Not granted | Architecture review after Phases 1-3 |
-| 5 Central revocation fan-out | Phase 4 model available | `CONTRADICTED` | Typed event/scope model and frame/shadow invalidation | Fan-out to policy, contract, PREPARING, collector, activation mailboxes, active resources and cleanup | Not granted | Correct only after Phase 4 owner boundary |
-| 6 Generation-owned Wayland resources | Phase 5 complete | `MODEL_ONLY` | Independent generation contract, generic lifetime model and fake handoff tests | Real backend, production factory/owner, surface token, owner executor, authority/collector commit, runtime | Not granted | No Slice 4 implementation until Phase 5 is genuinely complete |
+| 1 Fresh ownership baseline | Phase 0 complete | `VERIFIED_COMPLETE` | Historical qualified baselines at `f121cbf5f6`, `9dceef4c`, and `cda60d5d`; runtime precursor `74451660a939d4d6d3ea9624cac9e974505b4bd1`; baseline candidate `adfc50d4f87622157ae4e76b9ee34ab709a49300`; final committed source candidate `e79c0bc0e453159a73f027715a35d48ed66c1b10`; Release, ASan, UBSan, and TSan complete suites pass at the qualified baseline; the final committed source builds successfully and passes all 4,011 Release tests from 321 suites; available Linux renderer builds pass; HDR10, Dolby Vision, complete-file HLG fallback, H.264 1080i50, MPEG-2 1080i50, seek, pause/resume, exact-generation shutdown release, GUI compositor activation/deactivation, SDR restoration, and clean exit have runtime evidence; all nine former sanitizer skips have exact Release/ASan/UBSan/TSan execution; supported Debug Wayland/OpenGL builds pass and 230/230 focused normal-path ownership tests pass at `2f0e20ca6d7ea9fce94a933545eb50ce8f463fca`, with evidence in `/home/dana/kodi-hdr-evidence/phase1-debug-assert-20260803/` | No missing mandatory evidence on available platforms. Windows/MSVC is explicitly unavailable and accepted as unavailable under the guide's conditional action, not counted as passed. Native end-to-end Wayland HLG signalling is unavailable on the tested compositor, is not a Phase 1 requirement, and is not claimed. The nine deliberate-corruption debug/assert cases are excluded rather than counted as passes; their containment paths remain qualified under Release, ASan, UBSan, and TSan. | `APPROVED_PHASE_1` | Phase 2 evidence reconciliation only; no Phase 2 approval is implied |
+| 2 Explicit policy transport | Phase 1 green | `VERIFIED_COMPLETE` | Production code/tests in `7e5dadaa`, `88ef1c00`, `e475076e`, and `fc8f37f4`; current dirty validation candidate at committed HEAD `2f0e20ca6d7ea9fce94a933545eb50ce8f463fca`; cross-platform registration and reset/submission ordering corrections; all available affected renderer builds; 86/86 focused, 7/7 backend-boundary, deterministic 100/100 reset race, 106/106 surrounding, 195/195 ownership, 64/64 lifecycle, 47/47 windowing and 357/357 broader tests; direct, qualified and authorised-fallback production traces; `/home/dana/kodi-hdr-evidence/phase2-final-closure-20260803/` | Windows/MSVC unavailable and not counted as passed. Earlier GBM/X11 build failures and nondeterministic reset race are retained as superseded findings corrected by the current candidate. | `APPROVED_PHASE_2` | Phase 3 evidence reconciliation only; no Phase 3 approval is implied |
+| 3 Metadata semantic separation | Phase 2 complete | `VERIFIED_COMPLETE` | Production separation/tests in `bd454069`, `cd5cf472`, and `71815170`; qualified-candidate observation and HDR10+ ingestion correction on dirty validation candidate at committed HEAD `2f0e20ca6d7ea9fce94a933545eb50ce8f463fca`; genuine ISS application-version-0 production trace reaches `HDR10_PLUS`, qualified processing and `OMITTED_BY_POLICY`; version-1 remains unsupported; Release GL/GLES/GBM/X11 builds; 38/38 FFmpeg-state, 86/86 Phase 2, deterministic 100/100 reset race, 195/195 ownership, 357/357 broader, 47/47 windowing, 64/64 lifecycle, and 38/38 Debug/assert; `/home/dana/kodi-hdr-evidence/phase3-hdr10plus-ingestion-correction-20260803/` | Windows/MSVC unavailable and not counted as passed; interrupted ASan rebuild retained and not counted, with supported Debug/assert lifetime evidence passing | `APPROVED_PHASE_3` | Phase 4 prior gate is now satisfied; no preparation, activation or later-phase claim is implied |
+| 4 Output-control model port | Phases 2-3 complete | `VERIFIED_COMPLETE` | Output model and tests from `c6966079`; production collector ownership and exact current-presentation integration in `3ef8a7b7`; Release Wayland/OpenGL builds; 75/75 pure-model, 33/33 output integration, 195/195 current ownership, 357/357 broader affected, and 4,047/4,047 complete configured tests at `2f0e20ca6d7ea9fce94a933545eb50ce8f463fca`; `/home/dana/Desktop/Kodi-Phase-4-Completion-Evidence.md`; current Phase 3 correction reran the unchanged 195/195 and 357/357 regressions | Production component producers, physical Wayland resources, activation mailboxes and independent renderer execution-context publication remain later-phase work, not Phase 4 requirements | `APPROVED_PHASE_4` | Phase 5 remains independently contradicted; this approval does not authorize Phase 6 |
+| 5 Central revocation fan-out | Phase 4 approved | `VERIFIED_COMPLETE` | Typed target/result model and target-local Slices 5A-5D; deferred-target interfaces and exact registration domains in Slice 5E; Slice 5F manager-owned production registry, exact rule-ordered current/deferred fan-out, typed admission/current-presentation results, callbacks outside manager locks, fail-independent aggregation, validation/summary diagnostics, all eleven production event paths, narrow collector-origin `OUTPUT_ADAPTER_CHANGE` `NO_OBLIGATION`, Release 53/53 focused plus 251/251 regressions plus 4,117/4,117 complete-suite tests, ASan 296/296, TSan 296/296, and relinked runtime target/aggregate diagnostics with five observed production events and zero failed targets | No missing mandatory Phase 5 evidence. Real Phase 6-8 resources, activation mailboxes and active-output owners remain intentionally unbound and report `TARGET_UNAVAILABLE`; they are not Phase 5 requirements. | `APPROVED_PHASE_5` | Phase 6 generation-owned Wayland resource implementation and evidence only; no Phase 6 approval is implied |
+| 6 Generation-owned Wayland resources | Phase 5 complete | `MODEL_ONLY` | Independent generation contract, generic lifetime model and fake handoff tests; Phase 5 now supplies central production registration and revocation fan-out interfaces | Real backend, production factory/owner, surface token, owner executor, authority/collector commit, runtime | Not granted | Phase 6 implementation and evidence collection only; no Phase 7 work or Phase 6 approval is implied |
 | 7 Activation mailboxes | Phase 6 complete | `MODEL_ONLY` | Coordinator activation concepts only | Production surface/image mailboxes and receiver revalidation | Not granted | None |
 | 8 Failure-atomic transitions | Phase 7 complete | `MODEL_ONLY` | Pure coordinator active/restoration concepts | Production activation and last-known-good ownership | Not granted | None |
 | 9 Liveness monitoring | Exact lifecycles in place | `NOT_STARTED` | None | Entire phase | Not granted | None |
@@ -639,3 +639,1008 @@ producer wiring and exact publication handoff into these typed APIs, subject to
 the later phase gates and the existing Wayland physical-ownership boundary.
 It must also establish and expose the real render-target execution-context
 authority before claiming independent execution-context mismatch rejection.
+
+## 15. Phase 4 completion evidence closure
+
+| Field | Record |
+|---|---|
+| Technical status | `VERIFIED_COMPLETE` |
+| Approval status | `APPROVAL_PENDING_PRIOR_GATE_RECONCILIATION` |
+| Validation date | 2026-08-03 AEST |
+| Branch | `kodi-hdr06-o01-submission-ownership` |
+| Validated HEAD | `2f0e20ca6d7ea9fce94a933545eb50ce8f463fca` |
+| Immutable evidence report | `/home/dana/Desktop/Kodi-Phase-4-Completion-Evidence.md` |
+| Raw evidence directory | `/home/dana/kodi-hdr-evidence/phase4-20260803/` |
+
+### Exact Phase 4 gate decision
+
+The official Phase 4 output-control model builds and tests on the current
+ownership HEAD without changing the authoritative presentation lifecycle,
+frame-state names, slot-generation rules, or renderer ownership contract.
+The five overlapping files, non-overlapping model files, and historical HDR
+commit representation/omission/deferment map are recorded in the immutable
+evidence report.
+
+`CRenderManager` owns the production `VideoOutputPreparationCollector` and
+provides the minimum four typed component-publication hooks. Promotion uses an
+exact current `PresentationFrame`, current timeline generation, and
+`BuildCurrentOutputAuthorizationCommandLocked`. Lifecycle-closed publication
+is rejected before collector mutation. Revocation is snapshotted under
+ownership lock and external fan-out occurs after unlock. Output-shadow work
+performed outside ownership locks is revalidated against exact current
+authority before commit. RenderManager owns no physical Wayland resource.
+
+Real component producers, physical Wayland image-description resources,
+activation mailboxes, attachment/activation, production callback cleanup, and
+independent renderer execution-context authority for future producer wiring
+are intentionally excluded from this Phase 4 decision. They remain later-phase
+work and are not recorded as missing Phase 4 evidence.
+
+### Fresh qualified validation
+
+- Release `kodi-test` built successfully in
+  `/home/dana/kodi-wayland-hdr-build`.
+- Release `kodi-wayland` built successfully in the same configured
+  Wayland/OpenGL build tree.
+- Enabled affected targets `VideoPlayer`, `videorenderers`,
+  `videorenderers_hwdec`, `videoshaders`, `rendering_gl`, and
+  `windowing_WAYLAND` built successfully.
+- Ported pure-model tests passed 75/75 from 4 suites.
+- RenderManager output-shadow/preparation integration passed 33/33 from 2
+  suites.
+- The complete current `TestRenderManager*` ownership selection passed 195/195
+  from 23 suites.
+- The broader affected selection passed 357/357 from 35 suites.
+- The qualified complete configured `kodi-test` binary passed 4,047/4,047
+  tests from 324 suites; 750 disabled tests were reported.
+- `git diff --check` passed before validation and after this ledger update.
+- Windows/MSVC was unavailable in the Linux environment. VDPAU was disabled in
+  the configured tree. Neither unavailable target is counted as passed.
+
+An initial complete-suite invocation without the required `KODI_HOME` test
+environment failed in unrelated test-data discovery and exited 139. The raw
+log is retained. The corrected, qualified invocation using
+`KODI_HOME=/home/dana/kodi-wayland-hdr-build` passed all 4,047 registered tests.
+
+### Entry and approval boundary
+
+Ledger sections 12 and 13 record technical Phase 2 and Phase 3 validation, but
+the phase register still withholds their formal approvals because earlier gate
+decisions remain unresolved. This evidence therefore proves Phase 4 technical
+completion but does not silently waive its entry condition and does not grant
+`APPROVED_PHASE_4`. Phase 5's substantive status remains unchanged.
+
+## 16. Phases 1–4 approval-chain reconciliation
+
+| Field | Record |
+|---|---|
+| Reconciliation date | 2026-08-03 AEST |
+| Committed HEAD inspected | `2f0e20ca6d7ea9fce94a933545eb50ce8f463fca` |
+| Report | `/home/dana/Desktop/Kodi-Phases-1-4-Approval-Reconciliation.md` |
+| Phase 1 | `VERIFIED_COMPLETE`; `APPROVED_PHASE_1` |
+| Phase 2 | `TECHNICALLY_COMPLETE — EVIDENCE_RECONCILIATION_PENDING`; approval not granted |
+| Phase 3 | `TECHNICALLY_COMPLETE — EVIDENCE_RECONCILIATION_PENDING`; approval not granted |
+| Phase 4 | `VERIFIED_COMPLETE — APPROVAL_PENDING_PRIOR_GATE_RECONCILIATION`; approval not granted |
+
+### Phase 1 unavailable and sanitizer decisions
+
+The guide requires a Windows compile only when the environment is available
+and otherwise requires the missing platform to be recorded. Windows/MSVC is
+unavailable locally, is not counted as passed, and does not by itself block the
+Phase 1 completion gate. Native end-to-end Wayland HLG signalling is not an
+official Phase 1 runtime requirement. It is unavailable on the tested
+compositor and remains explicitly unclaimed; the retained complete-file HLG
+fallback run does not manufacture native-HLG evidence.
+
+The nine former ownership-corruption sanitizer skips do not require an
+acceptance waiver. Later retained evidence executes all nine production
+validation/containment paths through narrow test access under Release, ASan,
+UBSan and TSan while preserving the production debug assertion. Those results
+supersede the earlier skip record.
+
+The supported Wayland/OpenGL Debug configuration is now qualified at full HEAD
+`2f0e20ca6d7ea9fce94a933545eb50ce8f463fca`. The dedicated build used
+`CMAKE_BUILD_TYPE=Debug`, retained `-g -D_DEBUG`, contained no `NDEBUG` in the
+generated Ninja rules, built `kodi-test`, `kodi-wayland`, and all enabled
+ownership-related targets, and passed 230/230 focused normal-path ownership
+tests from 26 suites. The full configure, environment, cache, build, test and
+exclusion records are retained under
+`/home/dana/kodi-hdr-evidence/phase1-debug-assert-20260803/`; the closure report
+is `/home/dana/Desktop/Kodi-Phase-1-Debug-Assert-Closure.md`.
+
+The nine deliberate-corruption cases remain excluded from the ordinary Debug
+passing count because their production debug assertions terminate by design.
+They are named in the retained exclusion record, and their production
+containment paths remain qualified by the previously recorded Release, ASan,
+UBSan and TSan executions. No exclusion is converted into a pass or waiver.
+
+With this sole missing supported configuration supplied, every mandatory
+Phase 1 gate item is qualified on available platforms. Phase 1 is
+`VERIFIED_COMPLETE` and `APPROVED_PHASE_1`. This approval does not approve
+Phase 2; its phase-specific evidence reconciliation remains pending.
+
+### Phase 2 and Phase 3 evidence boundary
+
+Source and commit-diff inspection verifies that explicit policy transport and
+metadata semantic separation are production implemented and tested. Sections
+12 and 13 retain aggregate technical validation results at full source HEAD
+`14d474e5ef315ee446cae68bf7665e3cdd320ce4`. They do not, however, identify
+the exact commands, dirty state, build configuration and retained raw artifact
+paths needed to qualify the claimed phase-specific runs under this ledger's
+evidence rule. Current Phase 4 evidence confirms continued regression health
+but is not substituted for the required Phase 2 runtime transport trace or
+Phase 3 before/after semantic trace.
+
+No approval is therefore inferred from implementation or from a later broader
+suite. Phase 4 remains technically verified but cannot receive
+`APPROVED_PHASE_4` until the Phase 2 and Phase 3 approvals exist in dependency
+order. Phase 5 remains `CONTRADICTED`, approval not granted, and Phase 6 entry
+is not permitted.
+
+## 17. Phase 1 Wayland/OpenGL debug/assert evidence closure
+
+| Field | Record |
+|---|---|
+| Validation date | 2026-08-03 AEST |
+| Validated HEAD | `2f0e20ca6d7ea9fce94a933545eb50ce8f463fca` |
+| Dirty state | Existing authorized ledger modification plus protected unrelated AudioEngine changes and untracked guide/helpers/test data; exact entry and final states retained in the evidence directory |
+| Build tree | `/home/dana/kodi-wayland-hdr-build-debug-assert` |
+| Configuration | Ninja, `CMAKE_BUILD_TYPE=Debug`, Wayland, OpenGL, testing enabled, internal FFmpeg, VAAPI auto/enabled, VDPAU explicitly disabled in this configured tree; generated rules retain `-g -D_DEBUG` and contain no `NDEBUG` |
+| Build result | `kodi-test` PASS (2,065/2,065 Ninja steps); `kodi-wayland` PASS (13/13); enabled ownership targets `VideoPlayer`, `videorenderers`, `videorenderers_hwdec`, `videoshaders`, `rendering_gl`, and `windowing_WAYLAND` PASS/already current |
+| Focused tests | PASS: 230/230 tests from 26 suites, zero failures and zero skips in the selected normal-path set; `KODI_HOME=/home/dana/kodi-wayland-hdr-build-debug-assert` |
+| Debug/assert exclusions | Nine exact deliberate ownership-corruption cases excluded, not counted as passes, because the preserved production debug assertion terminates by design; prior qualified Release/ASan/UBSan/TSan containment-path executions remain the applicable evidence |
+| Evidence directory | `/home/dana/kodi-hdr-evidence/phase1-debug-assert-20260803/` |
+| Closure report | `/home/dana/Desktop/Kodi-Phase-1-Debug-Assert-Closure.md` |
+| Gate result | `VERIFIED_COMPLETE`; `APPROVED_PHASE_1` |
+
+No production source or test was changed for this closure. Windows/MSVC
+remains explicitly unavailable and is not counted as passed. Native
+end-to-end Wayland HLG signalling remains unavailable, is not an official
+Phase 1 requirement, and is not claimed. Phase 2 is approved only by the
+separate qualified closure below.
+
+## 18. Phase 2 explicit policy transport final evidence closure
+
+| Field | Record |
+|---|---|
+| Validation date | 2026-08-03 AEST |
+| Entry condition | Phase 1 `VERIFIED_COMPLETE`; `APPROVED_PHASE_1` |
+| Committed baseline | `2f0e20ca6d7ea9fce94a933545eb50ce8f463fca` |
+| Candidate | Baseline plus the authorized cross-platform output-invalidation registration correction and ResetPresentation/in-flight submission ordering correction; protected unrelated changes retained |
+| Evidence directory | `/home/dana/kodi-hdr-evidence/phase2-final-closure-20260803/` |
+| Closure report | `/home/dana/Desktop/Kodi-Phase-2-Final-Closure.md` |
+| Gate result | `VERIFIED_COMPLETE`; `APPROVED_PHASE_2` |
+
+### Static transport decision
+
+`ValidateColorPolicyTransport` assigns one transport status from the explicit
+`ColorExecutionDisposition`. `CRenderManager::AddVideoPicture` constructs no
+qualified request for direct execution, constructs and validates exactly one
+immutable request for qualified execution, requires an explicit
+`SafeFallbackExecution` for fallback, and returns before renderer observation
+for rejection or inconsistent transport. Renderer, display and settings
+generations remain independently qualified. `PolicyReason::UNKNOWN_SOURCE`
+remains diagnostic only; no reason/string branch controls backend routing.
+Renderer-side validation is defensive and does not resolve policy.
+
+### Validation corrections retained
+
+The first retained validation attempt exposed a generic VideoPlayer include of
+`WinSystemWayland.h`, which transitively required generated Wayland protocol
+headers in GBM and X11 builds. The correction places the notification behind a
+narrow `CWinSystemBase` registration boundary; Wayland remains its producer and
+unsupported window systems return an empty registration.
+
+The surrounding test run also exposed that `ResetPresentation` waited for
+renderer lifecycle serialization before revoking an in-flight exact
+presentation. The correction performs logical retirement first under
+`m_presentlock`, then performs lifecycle-protected renderer fanout outside
+ownership locks. The corrected test waits deterministically for the exact
+handle to reach `RETIRING` before releasing the backend and passes 100/100
+iterations. Earlier failed builds and 13/20 race results remain retained as
+superseded findings rather than being erased.
+
+### Builds and tests
+
+- Wayland/OpenGL `kodi-test` and `kodi-wayland`: PASS.
+- Wayland/GLES affected targets: PASS.
+- DRM PRIME/GBM complete `kodi`: PASS.
+- VDPAU/X11 complete `kodi`: PASS.
+- Phase 2 focused: 86/86 from 9 suites.
+- Backend boundary: 7/7.
+- Exact reset race: single PASS and deterministic 100/100 PASS.
+- Surrounding regression: 106/106 from 9 suites.
+- Complete RenderManager ownership: 195/195 from 23 suites.
+- Flush/reset/reconfigure/shutdown/lifecycle: 64/64 from 7 suites.
+- Cross-platform/windowing boundary: 47/47 from 2 suites.
+- Broader affected regression: 357/357 from 35 suites.
+
+Windows/MSVC was unavailable and is not counted as passed.
+
+### Production traces
+
+- Direct HDR10: `execution=DIRECT`, `direct=true`, `qualified=false`,
+  `requestConstructed=false`, independent generations `1/1/1`, backend
+  submission accepted, clean stop and exit.
+- Qualified Dolby Vision profile 5: `execution=QUALIFIED`, `direct=false`,
+  `qualified=true`, exactly one request constructed, independent generations
+  `1/1/1`, backend submission accepted, clean stop and exit.
+- Authorised unknown-source SDR fallback: `execution=SAFE_FALLBACK`, explicit
+  `DIRECT_PRESENTATION`, reason `UNKNOWN_SOURCE`, no qualified request,
+  request-free backend submission accepted, clean stop and exit.
+
+Full logs, media checksums, commands, candidate provenance, source matrix,
+reason-routing proof and checksum manifest are retained in the evidence
+directory. Phase 3 remains `TECHNICALLY_COMPLETE —
+EVIDENCE_RECONCILIATION_PENDING`; Phase 4 remains `VERIFIED_COMPLETE —
+APPROVAL_PENDING_PRIOR_GATE_RECONCILIATION`; Phase 5 remains `CONTRADICTED`,
+approval not granted; Phase 6 entry is not permitted.
+
+## 19. Phase 3 guide-ordering and runtime-gate correction
+
+| Field | Record |
+|---|---|
+| Correction date | 2026-08-03 AEST |
+| Committed baseline | `2f0e20ca6d7ea9fce94a933545eb50ce8f463fca` |
+| Entry ledger SHA-256 | `a7e8e1134e47f61e984bfcaa56a19ec2f99455281e0a293734e9c189b0f2e2ed` |
+| Corrected guide SHA-256 | `6ac3e7f5b8348206606dff21390ff004d7075b2e0660e6eff8a923164364d23e` |
+| Report | `/home/dana/Desktop/Kodi-Phase-3-Ordering-and-Gate-Correction.md` |
+| Phase 3 status | `TECHNICALLY_COMPLETE — CANDIDATE_RUNTIME_EVIDENCE_REQUIRED`; approval not granted |
+| Phase 4 status | `VERIFIED_COMPLETE — APPROVAL_PENDING_PRIOR_GATE_RECONCILIATION`; approval not granted |
+| Phase 5 status | `CONTRADICTED`; approval not granted |
+| Phase 6 entry | Unauthorized |
+
+### Ordering contradiction and superseded interpretation
+
+The Phase 3 runtime instruction previously required logs comparing source
+mastering facts, display capability, render target and output signal without
+naming the lifecycle state represented by that comparison. The retained
+closure attempts interpreted this as requiring an accepted preparation/output
+snapshot. Source inspection then proved that no typed preparation-publication
+API has a non-test production producer. Requiring accepted preparation would
+therefore create a circular dependency: Phase 3 approval would require later
+production preparation wiring even though Phase 4 itself requires Phases 2–3
+complete and the physical producer/resource work is assigned to later phases.
+
+That accepted-snapshot interpretation is superseded. The stopped reports remain
+valid audit history and correctly demonstrate why the clarification was
+necessary:
+
+- `/home/dana/Desktop/audits and approvals/Kodi-Phase-3-Final-Closure.md`;
+- `/home/dana/Desktop/audits and approvals/Kodi-Phase-3-Semantic-Diagnostics-Correction.md`;
+- `/home/dana/Desktop/Kodi-Phase-3-Semantic-Model-Completion.md`.
+
+### Correct Phase 3 evidence state
+
+Phase 3 runtime evidence ends at `QUALIFIED_CANDIDATE`: an immutable copied
+semantic tuple containing exact source facts, the published display snapshot,
+resolved policy, intended render-target state and intended output-signal
+metadata. It must be qualified by the current picture identity and independent
+renderer, display, settings and policy generations. It owns no native resource
+and makes no claim that preparation, publication acceptance, native activation,
+active output or restoration occurred.
+
+The candidate diagnostic must prove policy-owned preserve/derive/omit behavior,
+no unconditional source-to-output metadata copy, invalidating HDR10+ processing
+removes output dynamic signalling, Dolby Vision reshape remains source/rendering
+state, and stale generations cannot create a current candidate.
+
+The lifecycle terms are not interchangeable:
+
+- `QUALIFIED_CANDIDATE`: qualified immutable semantic intent only;
+- `PREPARED`: later platform/renderer resource state exists under an exact
+  resource generation;
+- `ACCEPTED`: a preparation publication passed exact current collector/shadow
+  qualification;
+- `ACTIVE`: native output mutation completed and became presentation authority;
+- `RESTORED`: a known-good state was re-established after failure/revocation.
+
+### Preserved later-phase ownership
+
+- Phase 4 owns the shared output-control model and production owner boundaries.
+- Phase 5 owns the central revocation transaction interfaces and fan-out.
+- Phase 6 owns genuine generation-owned platform preparation resources.
+- Phase 7 owns production activation mailboxes and receiver-side revalidation.
+- Phase 8 owns failure-atomic active-state replacement and restoration.
+
+Phase 3 candidate diagnostics satisfy none of those later prepared, accepted,
+active or restored gates. “Stage 4B” in retained reports is non-authoritative
+shorthand only; the neutral description is **deferred production
+preparation-producer wiring**. No new official phase is created.
+
+### Next bounded Phase 3 closure task
+
+1. Add a copied, non-authoritative `QUALIFIED_CANDIDATE` semantic snapshot at
+   the existing policy/output-contract candidate boundary, independent of all
+   preparation-publication producers.
+2. Emit transition-bounded structured diagnostics after ownership locks are
+   released; do not log unchanged frames repeatedly.
+3. Test direct equivalent HDR10, processed HDR, HDR10+ invalidation, Dolby
+   Vision profile 5, SDR/unknown and stale-candidate rejection using structured
+   values.
+4. Collect production candidate traces for those scenarios.
+5. Approve Phase 3 only if the unchanged semantic gate, builds, tests and
+   candidate runtime evidence all pass.
+6. Reconcile Phase 4 approval afterward using its retained evidence.
+
+This documentation correction grants no phase approval and authorizes no native
+producer, preparation, activation, revocation or restoration work.
+
+## 20. Phase 3 qualified-candidate and HDR10+ ingestion closure
+
+### Approval decision
+
+| Gate | Result |
+|---|---|
+| Phase 2 entry | `APPROVED_PHASE_2` |
+| Phase 3 technical status | `VERIFIED_COMPLETE` |
+| Phase 3 approval | `APPROVED_PHASE_3` |
+| Phase 4 technical status | `VERIFIED_COMPLETE` |
+| Phase 4 approval | `APPROVED_PHASE_4` |
+| Phase 5 | `CONTRADICTED`; approval not granted |
+| Phase 6 | Unauthorized |
+
+The section 19 closure plan is complete on the dirty validation candidate at
+committed HEAD `2f0e20ca6d7ea9fce94a933545eb50ce8f463fca`. The copied
+`VideoColorSemanticCandidate` observes exact source, display, policy,
+render-target and output-signal values at the qualified policy/output-contract
+boundary without becoming policy, execution, preparation or activation
+authority.
+
+The final runtime blocker was classified
+`PRODUCTION_INGESTION_CONTRACT_MISMATCH`. FFmpeg validates and consumes the
+outer ITU-T T.35 identifiers before `av_dynamic_hdr_plus_from_t35()` parses
+from application version onward; its decoded `AVDynamicHDRPlus` therefore
+retains a zero country-code member. Kodi's former second-layer `0xb5`
+requirement incorrectly marked every decoded frame unsupported.
+
+`CopyHdr10PlusMetadata()` now accepts zero for FFmpeg-decoded structures,
+continues to accept an explicitly populated `0xb5`, rejects other nonzero
+country codes, and retains application-version-0-only support. Structural
+validation and serialization into Kodi-owned storage remain unchanged.
+
+### Qualified evidence
+
+- Evidence:
+  `/home/dana/kodi-hdr-evidence/phase3-hdr10plus-ingestion-correction-20260803/`.
+- Report:
+  `/home/dana/Desktop/Kodi-Phase-3-HDR10Plus-Ingestion-Correction.md`.
+- ISS media SHA-256:
+  `c7401560146d3eb9abcba0ded381c05d1e8ddab91e21ac0d036990e4408ce0d2`.
+- Production ISS result: `HDR10_PLUS`, `hdr10Plus=VALID`, qualified dynamic
+  processing, current `1/1/1` renderer/display/settings generations,
+  `state=QUALIFIED_CANDIDATE`, and `OUTPUT_SIGNAL=OMITTED_BY_POLICY`; clean
+  stop and exit 0.
+- Version-1 PA/DTSX SHA-256:
+  `9fc54031b47dde7f5231dfb60652535ed788e5b6027c1905762f46e96d23f8aa`.
+- Production version-1 result: `hdr10Plus=UNSUPPORTED`, ordinary HDR10 route,
+  clean stop and exit 0.
+- Builds: Release Wayland/OpenGL `kodi-test`, `kodi`, `kodi-wayland`;
+  Wayland/GLES; complete DRM PRIME/GBM; complete VDPAU/X11; and supported
+  Wayland/OpenGL Debug/assert all passed.
+- Tests: 38/38 FFmpeg source-state Release, 38/38 Debug/assert, 86/86 Phase 2,
+  deterministic 100/100 reset race, 195/195 RenderManager ownership, 357/357
+  broader affected, 47/47 windowing, and 64/64 lifecycle.
+- The ASan tree required a broad rebuild and the retained attempt was
+  interrupted at 80%; it is not counted as passed. Debug/assert provides the
+  requested focused copied-metadata lifetime evidence.
+- Windows/MSVC remains unavailable and is not counted as passed.
+
+The ISS trace also proves the processed-HDR static-metadata rule: source
+mastering/content-light facts remain under SOURCE while qualified processing
+omits them from OUTPUT_SIGNAL rather than copying them blindly. Retained direct
+HDR10, Dolby Vision profile 5 and SDR/unknown candidate traces remain
+applicable because this correction changes only HDR10+ source ingestion.
+
+Phase 4's retained evidence remains qualified, its 195/195 ownership and
+357/357 broader regressions were rerun unchanged, and its only approval blocker
+was the prior Phase 3 gate. This approval does not claim deferred production
+preparation-producer wiring, native preparation, activation, Phase 5 fan-out,
+or Phase 6 entry.
+
+## 21. Phase 5/6/7/8 ordering and completion-gate correction
+
+### Decision and preserved history
+
+| Field | Record |
+|---|---|
+| Correction date | 2026-08-03 AEST |
+| Committed baseline | `2f0e20ca6d7ea9fce94a933545eb50ce8f463fca` |
+| Entry guide SHA-256 | `6ac3e7f5b8348206606dff21390ff004d7075b2e0660e6eff8a923164364d23e` |
+| Entry ledger SHA-256 | `03d86e83f2dc4adeaeaa124d3f7b38345dbd1a57922aacd4c77ba7013b6d690e` |
+| Report | `/home/dana/Desktop/Kodi-Phase-5-Ordering-and-Gate-Correction.md` |
+| Phase 5 status | `PARTIAL — CENTRAL FAN-OUT AND DEFERRED-TARGET INTERFACES REQUIRED` |
+| Phase 5 approval | Not granted |
+| Phase 6 entry | Unauthorized |
+
+The controlling Phase 5 audit remains valid historical evidence. It correctly
+found that the literal guide required Phase 5 fan-out into PREPARING resources
+and both activation mailboxes even though Phase 6 constructs genuine PREPARING
+owners, Phase 7 constructs those mailboxes, Phase 8 establishes active-output
+replacement/restoration authority, and the global ordering rule prohibited
+starting those phases before Phase 5 completion. The contradiction is recorded,
+not erased.
+
+### Corrected responsibility boundary
+
+Phase 5 owns one production central typed logical-authority revocation
+transaction, complete invalidating-event vocabulary and event-to-target
+mapping, bounded locked mutation/snapshotting, revocation of every logical
+authority already production-bound at Phase 5, unlocked target invocation,
+target-by-target outcomes/diagnostics, and strict separation of logical
+revocation from physical cleanup.
+
+For target categories constructed later, Phase 5 owns typed registration,
+invocation, outcome and cleanup-reporting interfaces only. It does not own or
+construct native Wayland objects, PREPARING resources, activation mailboxes or
+active native output.
+
+Guide-level outcome semantics are:
+
+- `REVOCATION_INTERFACE_AVAILABLE`: category and contract exist; no owner need
+  be bound yet;
+- `TARGET_BOUND`: a real production owner is registered;
+- `TARGET_UNAVAILABLE`: the responsible later-phase owner does not yet exist;
+  visible, not an error before that phase, not successful revocation;
+- `NO_OBLIGATION`: a bound target has no applicable obligation;
+- `LOGICAL_AUTHORITY_REVOKED`: logical authority ended without claiming
+  physical completion;
+- `CLEANUP_PENDING`: exact physical work remains;
+- `CLEANUP_COMPLETE`: the owner reports exact generation-qualified physical
+  completion.
+
+Deterministic fake deferred-target adapters validate only the Phase 5 interface
+contract. They are not production bindings and cannot satisfy Phase 6-8 gates.
+
+### Mandatory later-phase binding gates
+
+- Phase 6 cannot complete until every production PREPARING owner is bound to
+  the Phase 5 transaction for every applicable event, separates logical
+  revocation from cleanup, rejects stale callbacks, proves exact
+  resource-generation cleanup and in-flight runtime revocation, and no longer
+  reports `TARGET_UNAVAILABLE`.
+- Phase 7 cannot complete until both distinct production activation mailboxes
+  are bound for every applicable event, perform receiver-side exact
+  revalidation, reject stale activation, report cleanup independently, and no
+  mailbox reports `TARGET_UNAVAILABLE`.
+- Phase 8 cannot complete until active output-resource authority participates
+  in the transaction, preserves last-known-good state through replacement,
+  distinguishes revocation/cleanup/restoration/active state, proves
+  failure-atomic replacement/restoration, and does not report
+  `TARGET_UNAVAILABLE`.
+- Phase 12 retains admission closure, drain, joined shutdown and exact terminal
+  reconciliation of all asynchronous cleanup obligations. Phase 5 does not
+  claim terminal physical quiescence.
+
+The strict global ordering rule remains: Phase 5 approves the mechanism and
+interfaces; Phases 6, 7 and 8 bind their owners sequentially through that same
+transaction. Later binding does not reopen Phase 5 unless it exposes an
+interface defect.
+
+### Corrected Phase 5 completion boundary
+
+Phase 5 can complete only when the transaction is production-owned, every
+official invalidating event enters it, event-to-target validation is complete,
+every currently production-bound authority is proactively revoked, deferred
+categories have typed interfaces, unbound categories report
+`TARGET_UNAVAILABLE`, bound targets are invoked outside ownership locks,
+logical revocation remains separate from cleanup, late callbacks cannot restore
+authority, deterministic current/deferred-interface tests pass, and affected
+build/runtime diagnostics pass.
+
+Completion does not claim that PREPARING resources, either activation mailbox,
+native active state or completed native cleanup exists.
+
+### Next permitted implementation sequence
+
+1. **Slice 5A — target and result contract:** typed target categories and
+   outcomes, event-to-target validation and cleanup-obligation snapshot; no
+   native objects.
+2. **Corrected Slice 5B — policy-input snapshot authority revocation:** exact
+   target-local invalidation of the independently owned input snapshot tuple
+   and stale-computation rejection; resolved policy values remain bound to
+   their owning frame lifetime.
+3. **Corrected Slice 5C — output mailbox/shadow target-local consolidation:**
+   one exact typed result for the already-owned mailbox/shadow qualification
+   boundary, preserving post-construction stale-commit rejection.
+4. **Slice 5D — collector revocation:** typed collector eligibility/record
+   invalidation and late-publication rejection; no producer wiring.
+5. **Slice 5E — deferred target interfaces:** PREPARING owner, two distinct
+   mailbox, active-output and cleanup-reporter contracts with explicit
+   `TARGET_UNAVAILABLE`/`NO_OBLIGATION`.
+6. **Slice 5F — complete event wiring and diagnostics:** every official event,
+   one central entry, unlocked target calls, target-by-target results,
+   remaining cleanup obligations and current-head build/test/runtime evidence.
+
+No implementation or phase approval is granted by this documentation
+correction. Phase 6 remains unauthorized.
+
+### Slice 5A — typed target/result contract and event-to-target validation
+
+| Field | Record |
+|---|---|
+| Verification date | 2026-08-04 AEST |
+| Classification | Pure logical value-model and validation slice |
+| Original status | `SUPERSEDED — NON-AUTHORITATIVE TARGET CATEGORIES IDENTIFIED` |
+| Corrected status | `VERIFIED_COMPLETE` |
+| Files changed | `xbmc/cores/VideoPlayer/VideoAuthorityRevocation.{h,cpp}`; `xbmc/cores/VideoPlayer/test/TestVideoAuthorityRevocation.cpp`; this ledger |
+| Existing model reused | Existing 11-value `VideoAuthorityRevocationEvent`, seven-value `VideoAuthorityRevocationScope`, request validation and production users retained; no parallel event/scope framework |
+| Target vocabulary | Current: `ADMISSION_SUBMISSION`, `CURRENT_PRESENTATION`, `POLICY_INPUT_SNAPSHOT_AUTHORITY`, `OUTPUT_SHADOW_AUTHORIZATION`, `OUTPUT_PREPARATION_COLLECTOR`. Deferred: `PREPARING_RESOURCE_OWNER`, `SURFACE_ACTIVATION_MAILBOX`, `IMAGE_DESCRIPTION_ACTIVATION_MAILBOX`, `ACTIVE_OUTPUT_RESOURCE_AUTHORITY`, `CLEANUP_OBLIGATION_REPORTER` |
+| Ownership correction | Resolved policy results are immutable values inside exact `PresentationFrame` lifetimes; output contracts are values governed by output-mailbox/shadow qualification; `m_lastColorSemanticCandidate` is observation-only. None is an independent transaction target. |
+| Outcome vocabulary | `TARGET_UNAVAILABLE`, `NO_OBLIGATION`, `LOGICAL_AUTHORITY_REVOKED`, `CLEANUP_PENDING`, `CLEANUP_COMPLETE`, `FAILED` with typed obligation and bounded failure-reason values |
+| Event-to-target matrix | One deterministic mapping in `VideoAuthorityRevocation.cpp`; all 11 authoritative grouped event values validate; every applicable category is ordered and exact |
+| Availability metadata | `CURRENTLY_REQUIRED`, `DEFERRED_UNTIL_PHASE_6`, `DEFERRED_UNTIL_PHASE_7`, `DEFERRED_UNTIL_PHASE_8`; validation profiles only, with no runtime development-phase conditional |
+| Validation rules | Unknown/unmapped event, unknown/duplicate/omitted/unexpected target, contradictory rule, wrong binding, unavailable mandatory target, inconsistent obligation/outcome/failure, and fabricated cleanup fail closed |
+| Cleanup representation | Copyable value-only `VideoAuthorityCleanupObligationSnapshot` with typed target/state/diagnostic and optional copied owner identity/resource generation; owns no pointer, resource, renderer, frame, callback or generation allocator |
+| Aggregate contract | Value-only transaction result plus derived summary retaining per-target outcomes, required logical completeness, failures, deferred unavailable categories and exact pending cleanup independently |
+| Focused tests | Corrected Release 32/32 (`12` retained model + `20` corrected target-contract), Debug/assert 32/32 and ASan 32/32; prior superseded model evidence remains historical |
+| Regression tests | RenderManager 195/195; broader affected 357/357; Phase 2 86/86; windowing 47/47; lifecycle/reset/flush/reconfigure/shutdown 64/64; Phase 3 state/candidate 67/67 |
+| Build matrix | Release Wayland/OpenGL `kodi-test` + `kodi-wayland`; Release Wayland/GLES `kodi-test` + `kodi-wayland`; Release GBM/DRM PRIME `kodi-gbm`; Release X11/VDPAU `kodi-x11`; Debug/assert Wayland/OpenGL `kodi-test`; ASan Wayland/OpenGL `kodi-test` |
+| Correction evidence | `/home/dana/kodi-hdr-evidence/phase5-slice5a-authority-taxonomy-correction-20260804/` (original evidence retained as historical) |
+| Correction report | `/home/dana/Desktop/Kodi-Phase-5-Slice-5A-Authority-Taxonomy-Correction.md` (original report retained as historical) |
+| Checksum manifest | Correction evidence `SHA256SUMS` and `checksum-verification.txt` |
+
+Slice 5A adds no production fan-out, target registration, callback, native
+resource, PREPARING owner, activation mailbox, active-output authority or
+cleanup machinery. It changes no colour policy, output contract, renderer
+execution, frame ownership, presentation state, generation domain, ordering or
+lock.
+
+Phase 5 remains
+`PARTIAL — CENTRAL FAN-OUT AND DEFERRED-TARGET INTERFACES REQUIRED`; approval is
+not granted. Phase 6 remains unauthorized. The next permitted task is
+**Corrected Slice 5B — policy-input snapshot authority revocation**.
+
+### Slice 5A authority-taxonomy correction
+
+Source inspection proved that the original Slice 5A classified two values as
+independent authorities when neither has an independent production owner.
+`POLICY_RESULT_PUBLICATION` and
+`CANDIDATE_OUTPUT_CONTRACT_PUBLICATION` are therefore removed from the target
+vocabulary. The original Slice 5A record is
+`SUPERSEDED — NON-AUTHORITATIVE TARGET CATEGORIES IDENTIFIED`; the corrected
+Slice 5A is `VERIFIED_COMPLETE`.
+
+`VideoColorPolicySnapshotOwner` is an independently owned input-snapshot
+authority and is represented as `POLICY_INPUT_SNAPSHOT_AUTHORITY`. A resolved
+policy result is an immutable value owned by its exact `PresentationFrame` and
+is revoked with admission/presentation authority. Output-contract values are
+accepted only through exact output-authorization mailbox/output-shadow
+qualification. The semantic-candidate cache is observation-only and excluded
+from transaction completeness.
+
+Slice 5B is `STOPPED_WITHOUT_IMPLEMENTATION — PROPOSED TARGETS WERE NOT
+INDEPENDENT AUTHORITIES`; it changed no repository file. The smallest next
+implementation slice is **Corrected Slice 5B — policy-input snapshot authority
+revocation**. Phase 5 remains
+`PARTIAL — CENTRAL FAN-OUT AND DEFERRED-TARGET INTERFACES REQUIRED`, approval is
+not granted, and Phase 6 remains unauthorized.
+
+### Corrected Slice 5B — policy-input snapshot authority revocation
+
+| Field | Record |
+|---|---|
+| Verification date | 2026-08-04 AEST |
+| Status | `VERIFIED_COMPLETE` |
+| Authoritative owner | `VideoColorPolicySnapshotOwner`, stored once in `CRenderManager` and synchronized by `m_presentlock` |
+| Exact tuple | Independent renderer, display and settings generations plus explicit `NEVER_PUBLISHED`, `CURRENT` and `REVOKED` validity state |
+| Applicable events | `RENDERER_RECONFIGURE`, `COLOR_POLICY_CHANGE`, `SHUTDOWN`, `OWNERSHIP_CONTAINMENT` only |
+| Target-local operation | `CRenderManager::RevokePolicyInputSnapshotAuthority` delegates exact mutation to `VideoColorPolicySnapshotOwner::Revoke` and returns one Slice 5A `VideoAuthorityTargetResult` |
+| Outcomes | Exact current tuple: `LOGICAL_AUTHORITY_REVOKED`; absent, already revoked, non-applicable or superseded tuple: `NO_OBLIGATION`; malformed request/state: `FAILED`; no cleanup outcome is produced |
+| Supersession | A newer tuple is preserved. Non-authoritative last-publication history keeps component generations monotonic; even semantically equal publication after revocation receives a fresh three-generation tuple. No global generation was added. |
+| Admission race | Deterministic revocation-during-computation 100/100 and supersession-during-computation 100/100; final `AddVideoPicture` generation revalidation rejects stale resolved values |
+| Frame preservation | Queued, current and retiring `PresentationFrame` policy values remain immutable and their ownership states do not transition; shadow and collector observations are unchanged |
+| Locking | Capture/mutation under `m_presentlock`; copied result and tuple diagnostics formatted after unlock; no backend, callback, output-shadow lock, collector lock or new lock order |
+| Diagnostics | Transition-bounded event/target/requested tuple/observed tuple/outcome/validity/no-cleanup record |
+| Build matrix | Release Wayland/OpenGL, Wayland/GLES, GBM/DRM PRIME and X11/VDPAU; Debug/assert Wayland/OpenGL; ASan Wayland/OpenGL — all pass |
+| Focused tests | New target selection 12/12; Slice 5A 32/32; Phase 3 67/67; policy 48/48; FFmpeg state 38/38; output integration 108/108; Phase 2 93/93; ResetPresentation 100/100; ownership 199/199; broader 368/368; windowing 47/47; lifecycle 64/64; Debug 11/11; ASan 11/11 |
+| Runtime | Wayland playback/shutdown: exact `1/1/1` current tuple returned `LOGICAL_AUTHORITY_REVOKED`, validity `CURRENT` to `REVOKED`, cleanup `none`; repeated shutdown returned `NO_OBLIGATION`; `Application stopped` and clean teardown recorded |
+| Evidence | `/home/dana/kodi-hdr-evidence/phase5-corrected-slice5b-policy-input-revocation-20260804/` |
+| Report | `/home/dana/Desktop/Kodi-Phase-5-Corrected-Slice-5B-Policy-Input-Revocation.md` |
+
+No resolved frame policy, semantic-candidate diagnostic, output-shadow state,
+collector state, deferred target, native resource or physical cleanup is owned
+or mutated by this operation. No central production fan-out or new authority
+was added.
+
+Phase 5 remains
+`PARTIAL — CENTRAL FAN-OUT AND DEFERRED-TARGET INTERFACES REQUIRED`; approval is
+not granted. Phase 6 remains unauthorized. The next permitted task is
+**Corrected Slice 5D — output preparation collector target-local revocation**.
+
+<!-- PHASE-5-CORRECTED-SLICE-5C-COMPLETION-2026-08-04 -->
+## Corrected Phase 5 Slice 5C technical completion — output-shadow authorization
+
+| Field | Record |
+|---|---|
+| Technical status | `VERIFIED_COMPLETE` |
+| Formal Phase 5 status | `PARTIAL — CENTRAL FAN-OUT AND DEFERRED-TARGET INTERFACES REQUIRED` |
+| Formal Phase 5 approval | Not granted |
+| Phase 6 authorization | Not granted |
+| Validation date | 2026-08-04 |
+| Repository | `/home/dana/kodi-wayland-hdr` |
+| Branch | `kodi-hdr06-o01-submission-ownership` |
+| Source HEAD | `2f0e20ca6d7ea9fce94a933545eb50ce8f463fca` |
+| Validated pre-ledger candidate diff | `0706a704207a3245e447f95d5cbc361ad71346abdac631d588132d7df3b4aa2a` |
+| Guide SHA-256 | `984857eb6952fc179d25d485047d7ddd7cfbcaf49f8ea270251faf1c79e61e2c` |
+| Ledger SHA-256 before closure | `2fee42df546a0f84e0158968ffffdc2df06746608adf516a61758da9c02e993d` |
+| Stable final-gate SHA-256 | `24815461e2466b644387f8a837be3b0e1d759e758c013e35da6132435542b808` |
+| Final isolated-delta SHA-256 | `eafa5d63b59e11e39a584194bf309b700bddaf3645655e1c6e9657160a8b4041` |
+| Evidence directory | `/home/dana/kodi-hdr-evidence/phase5-corrected-slice5c-output-shadow-revocation-20260804` |
+| Final gate | `kodi-phase5c-final-gate-20260804-094954.txt` |
+| Stable evidence manifest | `kodi-phase5c-evidence-manifest-stable-20260804-100207.sha256` |
+| Final isolated delta | `kodi-phase5c-final-isolated-delta-20260804-094954.patch` |
+| Completion report | `/home/dana/Desktop/Kodi-Phase-5-Corrected-Slice-5C-Output-Shadow-Revocation.md` |
+| Next permitted action | Corrected Slice 5D — `OUTPUT_PREPARATION_COLLECTOR` target-local revocation |
+
+### Scope completed
+
+Corrected Slice 5C consolidates the output command mailbox and committed output
+shadow into one target-local `OUTPUT_SHADOW_AUTHORIZATION` revocation operation.
+
+The operation returns:
+
+- `LOGICAL_AUTHORITY_REVOKED` for exact logical-authority revocation;
+- `NO_OBLIGATION` when no exact authority exists or the request is stale;
+- `FAILED` when validation or logical mutation cannot complete.
+
+It does not report physical-cleanup outcomes.
+
+### Verified properties
+
+- Exact qualification generations preserve newer output authority.
+- Empty and repeated requests remain idempotent.
+- Generation exhaustion fails atomically.
+- Preparation, draining and diagnostics occur outside the target-local mutation.
+- Copied work is rejected after invalidation or supersession.
+- The legacy `InvalidateOutputShadowLocked()` path is absent.
+- No collector, deferred-target, activation or native-resource ownership work
+  was added by Slice 5C.
+
+### Validation
+
+The final gate passed:
+
+- the full configured Wayland/OpenGL build;
+- the `kodi-test` build;
+- the corrected physical-reconciliation test 50 times;
+- all 203 RenderManager tests;
+- authority, output-shadow and output-preparation model tests;
+- video-colour pipeline tests;
+- VideoPlayer tests;
+- both critical 5C races repeated five times.
+
+The source candidate remained unchanged and nothing was staged.
+
+The original evidence manifest captured the gate log while `tee` was still
+writing it. That manifest was preserved, and a stable post-completion manifest
+was generated and verified against the completed log.
+
+### Gate conclusion
+
+Corrected Slice 5C is technically complete.
+
+Phase 5 remains partial. Phase 5 approval is not granted. Phase 6 remains
+unauthorized. The next permitted work is corrected Slice 5D only.
+
+<!-- PHASE-5-CORRECTED-SLICE-5D-COMPLETION-2026-08-04 -->
+## Corrected Phase 5 Slice 5D technical completion — output-preparation collector revocation
+
+| Field | Record |
+|---|---|
+| Technical status | `VERIFIED_COMPLETE` |
+| Formal Phase 5 status | `PARTIAL — CENTRAL FAN-OUT AND DEFERRED-TARGET INTERFACES REQUIRED` |
+| Formal Phase 5 approval | Not granted |
+| Phase 6 authorization | Not granted |
+| Validation date | 2026-08-04 |
+| Repository | `/home/dana/kodi-wayland-hdr` |
+| Branch | `kodi-hdr06-o01-submission-ownership` |
+| HEAD | `2f0e20ca6d7ea9fce94a933545eb50ce8f463fca` |
+| Validated pre-ledger candidate diff | `bbb2047139adece98d8d4388d8e9833a42a3ab0943073848a16b60cf491aa44b` |
+| Cumulative three-file diff | `9668076823e1318504132f2d1f521d497547981224caef31d954c2d81e92353b` |
+| True incremental Slice 5D delta | `c59c5ac998a30381a9d3d97c2aa7d14c6091165743943a1d1cf7725dc30a3233` |
+| Guide SHA-256 | `984857eb6952fc179d25d485047d7ddd7cfbcaf49f8ea270251faf1c79e61e2c` |
+| Ledger SHA-256 before closure | `c56ef24a5e3b398e8d1fb362dbab06cf04c348bd8b7b43dd2b6bb334275117d0` |
+| Qualified final-gate report SHA-256 | `4b0b133f9765c3e230dd5be31469267e597275484d8f47541f5041d9f75172bc` |
+| Qualified core-manifest SHA-256 | `f310d56eeb25759152787cda6928f80049b8dfb416a5249571dd5e8b19570ef9` |
+| Evidence directory | `/home/dana/kodi-hdr-evidence/phase5-corrected-slice5d-qualified-final-20260804-234623` |
+| Qualified final-gate report | `/home/dana/Desktop/Kodi-Phase-5D-Qualified-Final-Gate-20260804-234623.md` |
+| True incremental delta | `/home/dana/Desktop/Kodi-Phase-5D-True-Incremental-Delta-20260804-234623.patch` |
+| Qualified core manifest | `/home/dana/Desktop/Kodi-Phase-5D-Qualified-Core-Manifest-20260804-234623.sha256` |
+| Next permitted action | Corrected Slice 5E — deferred target interfaces |
+
+### Scope completed
+
+Corrected Slice 5D establishes an independently revocable logical eligibility
+lifetime for the production `CRenderManager` output-preparation collector. Exact
+mapped revocation advances the collector qualification generation even when no
+component record is currently retained, preventing work copied under the old
+lifetime from repopulating the collector after revocation.
+
+The target-local operation clears the four retained preparation-component
+records and the accepted `m_outputAdapterPreparation` aggregate. Exact stale
+generation requests preserve the newer lifetime. Collector-generation
+exhaustion fails atomically without clearing records, replacing the accepted
+aggregate or wrapping through zero.
+
+All four typed component-publication APIs require the exact collector
+qualification generation. A publication copied before revocation returns
+`STALE` without collector or accepted-aggregate mutation. Publications
+qualified to the new exact lifetime remain admissible. The former unqualified
+public adapter-preparation bypass is removed.
+
+The target-local operation returns only logical Slice 5A outcomes:
+
+- `LOGICAL_AUTHORITY_REVOKED` for exact lifetime closure;
+- `NO_OBLIGATION` for a stale expected lifetime;
+- `FAILED` for malformed requests, zero identity or failure-atomic exhaustion.
+
+It does not return `TARGET_UNAVAILABLE`, `CLEANUP_PENDING` or
+`CLEANUP_COMPLETE`, and it owns no physical cleanup obligation.
+
+### Validation
+
+The qualified final gate passed:
+
+- the Wayland/OpenGL `kodi-test` and `kodi-wayland` build;
+- seven focused Slice 5D proofs;
+- all output-preparation tests;
+- all output-shadow tests;
+- the authority target/result model;
+- all RenderManager tests;
+- the fixture-qualified `TestStacks` group;
+- the complete fixture-qualified configured `kodi-test` suite;
+- true incremental patch reconstruction;
+- `git diff --check`;
+- final source-candidate and staged-index preservation.
+
+The earlier complete-suite invocation without `KODI_HOME` is retained as invalid
+diagnostic evidence. Its empty `TestStacks` inputs and subsequent unsafe test
+dereference are not counted as a Slice 5D or product failure.
+
+### Preserved boundary
+
+Slice 5D adds no production component-producer wiring, no central Slice 5F
+event invocation, no PREPARING-resource owner, no surface or image-description
+activation mailbox, no active native-output authority, no cleanup reporter and
+no physical Wayland resource creation, attachment, destruction or completion
+claim.
+
+Phase 5 remains
+`PARTIAL — CENTRAL FAN-OUT AND DEFERRED-TARGET INTERFACES REQUIRED`; approval is
+not granted. Phase 6 remains unauthorized. The next permitted task is
+**Corrected Slice 5E — deferred target interfaces**. Complete production event
+wiring and transaction diagnostics remain Slice 5F.
+
+<!-- PHASE-5-CORRECTED-SLICE-5E-COMPLETION-2026-08-05 -->
+## Corrected Phase 5 Slice 5E technical completion — deferred target interfaces
+
+| Field | Record |
+|---|---|
+| Technical status | `VERIFIED_COMPLETE` |
+| Formal Phase 5 status | `PARTIAL — CENTRAL FAN-OUT REQUIRED` |
+| Formal Phase 5 approval | Not granted |
+| Phase 6 authorization | Not granted |
+| Validation date | 2026-08-05 AEST |
+| Repository | `/home/dana/kodi-wayland-hdr` |
+| Branch | `kodi-hdr06-o01-submission-ownership` |
+| HEAD | `2f0e20ca6d7ea9fce94a933545eb50ce8f463fca` |
+| Validated pre-ledger candidate diff | `228da8c1fcedbf90ed7b37abf882b886aeb8c6f14d51028efcc563bb9038fb43` |
+| Validated non-ledger candidate diff | `624ff3cd98e8878dd3b004aec6015e693a9cc566f9efbb669786f8baf7a52775` |
+| Guide SHA-256 | `984857eb6952fc179d25d485047d7ddd7cfbcaf49f8ea270251faf1c79e61e2c` |
+| Ledger SHA-256 before closure | `c2c69e44045bdc505385b242010a38f2a8bdb2359b40e2ae291758095a58e071` |
+| Authority header SHA-256 | `5bafa47faea95fe393c690820bdbd6502d1d899b91144b5562fea2e4c0ff4940` |
+| Authority implementation SHA-256 | `f130f1f7289aa05bd3ae8ec331c756723c5aed5af7fd68d24e6d93ee9a9fa42b` |
+| Authority tests SHA-256 | `88fab7d89e4ef588c2f74cf3561e63d73fb3828661321a0db15f3cd6a1affa40` |
+| Release final-gate report | `/home/dana/Desktop/Kodi-Slice-5E-Per-Registration-Domain-Corrected-20260805-071151.txt` |
+| Release final-gate report SHA-256 | `37678102dada23343fbb0371742169823cf640704aa8cefb197d44a9d87a3564` |
+| ASan/TSan gate report | `/home/dana/Desktop/Kodi-Slice-5E-ASAN-TSAN-Gate-20260805-073335.txt` |
+| ASan/TSan gate report SHA-256 | `da15744a4a63777e588c20f22d4ae3189bacee5b96c110d06d1e13743e1daf0c` |
+| Next permitted action | Corrected Slice 5F — central production event fan-out, aggregation and diagnostics |
+
+### Scope completed
+
+Corrected Slice 5E adds one reusable typed deferred-target interface and
+registration mechanism for the five deferred target categories:
+
+- `PREPARING_RESOURCE_OWNER`;
+- `SURFACE_ACTIVATION_MAILBOX`;
+- `IMAGE_DESCRIPTION_ACTIVATION_MAILBOX`;
+- `ACTIVE_OUTPUT_RESOURCE_AUTHORITY`;
+- `CLEANUP_OBLIGATION_REPORTER`.
+
+The registry distinguishes interface availability from current binding and
+distinguishes test-only bindings from production bindings. An available but
+unbound deferred interface reports `TARGET_UNAVAILABLE`; it does not silently
+report `NO_OBLIGATION`, logical revocation or cleanup completion. Test-only
+fakes remain invocation bindings but cannot satisfy a production-binding gate.
+
+Registration is exact and target-local. Each successful registration receives
+a nonzero generation and a fresh opaque registration domain. Cross-registry,
+wrong-target and prior-registration tokens cannot unregister the current owner.
+A wrong generation within the current registration domain remains explicitly
+`STALE_REGISTRATION`. Generation exhaustion fails without wrapping through
+zero.
+
+The registry captures a lifetime-safe shared owner under its private mutex and
+releases that mutex before invoking the target adapter. Requests and results
+cross the boundary as copied values. Concurrent exact unregistration cannot
+destroy an owner already captured by an in-flight invocation, and no callback
+executes under the registry lock.
+
+The surface-activation mailbox and image-description-activation mailbox remain
+separate identities, registry entries and bindings. Logical authority
+revocation remains distinct from physical cleanup. Pending and complete cleanup
+results retain the existing exact copied, generation-qualified cleanup
+obligation contract; malformed, contradictory or fabricated adapter results
+fail closed.
+
+### Validation
+
+The final qualified validation passed:
+
+- the Release Wayland/OpenGL `kodi-test` and `kodi-wayland` build;
+- 45/45 focused authority and deferred-target tests;
+- 210/210 RenderManager regression tests;
+- 4,109/4,109 configured Release tests from 329 suites;
+- 291/291 focused ASan tests from 30 suites;
+- 291/291 focused TSan tests from 30 suites;
+- stale prior-registration token forgery rejection;
+- current-domain stale-generation classification;
+- cross-registry and wrong-target token rejection;
+- independent activation-mailbox binding;
+- callback-outside-lock behavior;
+- in-flight owner lifetime across concurrent unregistration;
+- exact source, guide, ledger-entry and report hashes;
+- zero staged paths and `git diff --check`;
+- final candidate, untracked-manifest and source preservation.
+
+### Preserved boundary
+
+Slice 5E adds no production `CRenderManager` registry ownership, no central
+event fan-out, no production PREPARING-resource owner, no real surface or
+image-description activation mailbox, no active-output replacement or
+restoration authority and no physical Wayland resource creation, attachment,
+destruction or completion claim.
+
+It does not implement Slice 5F transaction orchestration, final target
+iteration, production registration lifecycle, unlocked aggregate diagnostics
+or event-path runtime wiring.
+
+### Gate conclusion
+
+Corrected Slice 5E is technically complete.
+
+Phase 5 remains partial. Phase 5 approval is not granted. Phase 6 remains
+unauthorized. The only next permitted work is **Corrected Slice 5F — central
+production event fan-out, aggregation and diagnostics**.
+
+<!-- PHASE-5-CORRECTED-SLICE-5F-COMPLETION-2026-08-05 -->
+## Corrected Phase 5 Slice 5F technical completion — central production event fan-out, aggregation and diagnostics
+
+| Field | Record |
+|---|---|
+| Technical status | `VERIFIED_COMPLETE` |
+| Formal Phase 5 status | `VERIFIED_COMPLETE` |
+| Formal Phase 5 approval | `APPROVED_PHASE_5` |
+| Phase 6 authorization | Granted for Phase 6 implementation and evidence only; Phase 6 is not approved |
+| Validation date | 2026-08-05 AEST |
+| Repository | `/home/dana/kodi-wayland-hdr` |
+| Branch | `kodi-hdr06-o01-submission-ownership` |
+| HEAD | `2f0e20ca6d7ea9fce94a933545eb50ce8f463fca` |
+| Validated pre-ledger candidate diff | `10a66c597891b2aa7d82699ab57eeb15c0d8b00f44d8657ea882450b070b9f84` |
+| Validated non-ledger candidate diff | `8f72cf3156246d86cc155271cabda4e45fe8164b94ab11b168b2dfc83032e708` |
+| Guide SHA-256 | `984857eb6952fc179d25d485047d7ddd7cfbcaf49f8ea270251faf1c79e61e2c` |
+| Ledger SHA-256 before closure | `a0330f42dd620e422b3066a2e6e260a7b089ec4b1cfddea3ee9bf3f9e0264c6e` |
+| `RenderManager.h` SHA-256 | `b71037c479c7e3d2732017625623aef247a6c7c2bd30824df855af0fd949d382` |
+| `RenderManager.cpp` SHA-256 | `e7ebf2203b9a429716597627a7909106af599585931eb980ed1422473fa3e02a` |
+| `TestRenderManagerFlush.cpp` SHA-256 | `c868ac04ee8680b120d325a89ce972fa27ea5eff451e908003a85e15e586562f` |
+| Release final-gate artifact identity | `/home/dana/Desktop/Kodi-Slice-5F-Core-Fanout-CollectorFix-20260805-082951.txt`; SHA-256 `aae7da9742d6112279b90182e1725216cc91908253568e721c1ecf9b6d5973e4`; independently reviewed before its later local Desktop absence was detected |
+| ASan/TSan gate artifact identity | `/home/dana/Desktop/Kodi-Slice-5F-ASAN-TSAN-Gate-20260805-083539.txt`; SHA-256 `11a75991dd72703b2ec244c37061394dececf1f8de1bc970d9688d81edd5928f`; independently reviewed |
+| True-target relink report | `/home/dana/Desktop/Kodi-Slice-5F-True-Target-Relink-20260805-085613.txt`; SHA-256 `e372635a95d2a7ab1a4fdb54fffe290cff2969a64e9d26695f7fd17b45a0ac12` |
+| Qualified runtime executable | `/home/dana/kodi-wayland-hdr-build/kodi-wayland`; SHA-256 `0e40c6be2c497832138011f6ca312e696e88eee17531f1c8fab3647cd6b1e6ab` |
+| Runtime diagnostic report | `/home/dana/Desktop/Kodi-Slice-5F-Runtime-Diagnostics-Relinked-20260805-085904.txt`; SHA-256 `9fef6aec659b54df893ccfc4ce780f8134ce9dd0afdc1c9f5d5be75012ba247d` |
+| Runtime Kodi log | `/home/dana/Desktop/Kodi-Slice-5F-Runtime-kodi-Relinked-20260805-085904.log`; SHA-256 `73d5e041a05d5c83341ea8052e734977c46c7d612d484ff620c008714f6b7823` |
+| Runtime stdout | `/home/dana/Desktop/Kodi-Slice-5F-Runtime-stdout-Relinked-20260805-085904.txt`; SHA-256 `ea6e1b36b9536474811936a9fb4df48eba2e9c756a40942e0c708212d7a01cdb` |
+| Ledger inspection report | `/home/dana/Desktop/Kodi-Slice-5F-Ledger-Inspection-20260805-090536.txt`; SHA-256 `ded0553c916b7f720a1a6f39ebcd0da90aa70f1350cb554f33385da5e5b349ad` |
+| Next permitted action | Phase 6 generation-owned Wayland resource implementation and evidence only |
+
+### Scope completed
+
+Corrected Slice 5F makes `CRenderManager` the production owner of the deferred-target
+registry and supplies exact registration and unregistration entry points for future
+Phase 6-8 owners without constructing those owners early.
+
+One central production revocation transaction now:
+
+- obtains the applicable targets from the existing typed event rules in their exact
+  order;
+- consolidates the current admission/submission, current-presentation,
+  policy-input-snapshot, output-shadow and output-preparation-collector results;
+- invokes every applicable deferred target through copied requests and results after
+  manager ownership locks are released;
+- preserves later target invocation when one deferred adapter fails;
+- validates exact target/result mapping and summarizes logical revocation, unavailable
+  deferred targets, failed targets and generation-qualified physical cleanup;
+- emits target-by-target `VIDEOAUTHORITY-TARGET` and transaction-level
+  `VIDEOAUTHORITY-AGGREGATE` diagnostics.
+
+Admission/submission and current presentation use typed results without introducing a
+global generation. Logical authority revocation remains distinct from renderer-owned
+physical completion. A retiring frame can therefore report `CLEANUP_PENDING` with its
+exact owner and generation without being falsely reported free or complete.
+
+All eleven production authority-event paths use the central transaction path. The
+collector-originated `OUTPUT_ADAPTER_CHANGE` transition is the only bounded exception
+to collector generation closure: it reports `NO_OBLIGATION` for the collector that
+created the newly accepted preparation, preserving that exact source lifetime.
+Every other mapped event continues to perform normal exact collector revocation.
+Promotion remains failure-atomic if transaction construction fails.
+
+Unbound future targets report `TARGET_UNAVAILABLE`. They do not masquerade as
+`NO_OBLIGATION`, logical revocation or cleanup completion.
+
+### Validation
+
+The qualified Release validation passed:
+
+- 53/53 focused Slice 5F and authority tests;
+- 251/251 RenderManager, scheduler and DVDClock regression tests;
+- 4,117/4,117 configured Release tests from 330 suites;
+- explicit Release `kodi-wayland` creation after discovery that the actual CMake
+  linker target is `kodi`.
+
+The sanitizer gate passed:
+
+- ASan 296/296;
+- TSan 296/296;
+- successful ASan and TSan `kodi-test` and `kodi-wayland` builds.
+
+The stale runtime executable was independently detected because it lacked the new
+diagnostic strings. The true `kodi` linker target recreated `kodi-wayland` with a new
+exact SHA-256, both Slice 5F diagnostic formats present and the removed legacy format
+absent.
+
+The relinked runtime gate completed with exit status zero and recorded:
+
+- 22,112 authority-diagnostic lines;
+- 15,492 target-result lines;
+- 2,213 aggregate transactions;
+- 4,407 target-local diagnostic lines;
+- observed `PRESENTATION_RESET`, `RENDERER_RECONFIGURE`,
+  `SURFACE_REPLACEMENT`, `NEWER_OUTPUT_AUTHORIZATION` and `SHUTDOWN` events;
+- `VALID` mapping, `mappingValid=true`, `logicalComplete=true` and zero failed
+  targets for every observed aggregate;
+- a shutdown transaction with two exact retiring-frame cleanup obligations followed
+  by a later shutdown transaction with zero remaining presentation cleanup.
+
+`OUTPUT_ADAPTER_CHANGE` was not observed in the manual runtime run. Its exact
+collector-source `NO_OBLIGATION` behavior remains covered by the qualified Release,
+ASan and TSan tests and is not claimed as runtime-observed.
+
+The operator observed correct playback, seek recovery, stop, second playback and
+normal exit. The earlier transient KDE taskbar ghosting did not recur with the
+relinked executable; no separate compositor-fix claim is made.
+
+### Preserved boundary
+
+Slice 5F creates no Phase 6 generation-owned Wayland resource, production preparation
+factory, surface token or owner executor. It creates no real Phase 7 surface or
+image-description activation mailbox and no Phase 8 active-output replacement,
+rollback or restoration authority.
+
+Deferred targets remain explicitly unavailable until their owning phases bind real
+production implementations. Slice 5F makes no physical Wayland resource creation,
+attachment, activation, destruction or cleanup-completion claim for those future
+owners.
+
+No source file, guide, build configuration, staged path, commit, remote or repository
+history is changed by this ledger-only closure.
+
+### Gate conclusion
+
+Corrected Slice 5F is technically complete.
+
+Phase 5 is `VERIFIED_COMPLETE` and formally approved as `APPROVED_PHASE_5`.
+Phase 6 is now authorized for generation-owned Wayland resource implementation and
+evidence collection only. Phase 6 is not approved, and Phase 7 remains unauthorized.

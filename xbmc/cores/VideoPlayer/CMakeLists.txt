@@ -17,6 +17,7 @@ set(SOURCES AudioSinkAE.cpp
             PTSTracker.cpp
             VideoAuthorityRevocation.cpp
             VideoColorReconfiguration.cpp
+            VideoColorSemanticCandidate.cpp
             VideoColorRenderExecution.cpp
             VideoColorPolicy.cpp
             VideoColorPolicySnapshots.cpp
@@ -56,6 +57,7 @@ set(HEADERS AudioSinkAE.h
             PTSTracker.h
             VideoAuthorityRevocation.h
             VideoColorReconfiguration.h
+            VideoColorSemanticCandidate.h
             VideoColorRenderRequest.h
             VideoColorRenderExecution.h
             VideoColorPolicy.h

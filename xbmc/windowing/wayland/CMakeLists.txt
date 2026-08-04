@@ -51,7 +51,6 @@ set(HEADERS ColorManagementCapabilities.h
             ShellSurfaceWlShell.h
             ShellSurfaceXdgShell.h
             ShellSurfaceXdgShellUnstableV6.h
-            Signals.h
             VideoSyncWpPresentation.h
             ${WAYLAND_EXTRA_PROTOCOL_GENERATED_DIR}/wayland-extra-protocols.hpp
             WindowDecorator.h

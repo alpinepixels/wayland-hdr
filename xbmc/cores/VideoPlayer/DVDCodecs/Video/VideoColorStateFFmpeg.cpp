@@ -342,7 +342,14 @@ OwnedDynamicMetadata CopyHdr10PlusMetadata(const AVFrameSideData* sideData)
     return result;
   }
 
-  if (metadata->itu_t_t35_country_code != 0xb5 || metadata->application_version != 0)
+  // FFmpeg's decoders validate and consume the outer ITU-T T.35 envelope before
+  // av_dynamic_hdr_plus_from_t35() parses the application payload. The parser
+  // therefore leaves the country-code member at its zero-initialized value.
+  // Preserve compatibility with explicitly populated structures, but do not
+  // require a field that is absent from the decoded-frame contract.
+  if ((metadata->itu_t_t35_country_code != 0 &&
+       metadata->itu_t_t35_country_code != 0xb5) ||
+      metadata->application_version != 0)
   {
     result.status = DynamicMetadataStatus::UNSUPPORTED;
     result.payload.assign(sideData->data, sideData->data + sideData->size);

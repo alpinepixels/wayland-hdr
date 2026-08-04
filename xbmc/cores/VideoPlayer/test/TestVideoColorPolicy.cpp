@@ -7,6 +7,7 @@
  */
 
 #include "cores/VideoPlayer/VideoColorPolicy.h"
+#include "cores/VideoPlayer/VideoColorSemanticCandidate.h"
 #include "cores/VideoPlayer/VideoColorRenderExecution.h"
 #include "utils/HDRCapabilities.h"
 
@@ -1010,4 +1011,103 @@ TEST(TestVideoColorPolicy, GenerationChangesAreReflectedWithoutChangingPolicy)
   EXPECT_EQ(changed.rendererGeneration, baseline.rendererGeneration + 1);
   EXPECT_EQ(changed.displayGeneration, baseline.displayGeneration + 1);
   EXPECT_EQ(changed.settingsGeneration, baseline.settingsGeneration + 1);
+}
+
+TEST(TestVideoColorSemanticCandidate, DirectAndProcessedHdrKeepSemanticOwnersSeparate)
+{
+  auto source = Source(VideoSourceClassification::HDR10);
+  source.staticMetadata.contentLight = VideoContentLightMetadata{1000, 400};
+  auto snapshots = VideoColorPolicySnapshots{Renderer(), HdrDisplay(), Settings()};
+  auto policy = Resolve(source, snapshots.renderer, snapshots.display, snapshots.settings);
+  auto candidate = BuildVideoColorSemanticCandidate({1, 2, 3}, {1, 4}, source, snapshots, policy, 3);
+  ASSERT_EQ(candidate.status, VideoColorSemanticCandidateStatus::QUALIFIED_CANDIDATE);
+  EXPECT_EQ(candidate.source.classification, VideoSourceClassification::HDR10);
+  ASSERT_TRUE(candidate.source.staticMetadata.contentLight);
+  EXPECT_EQ(candidate.source.staticMetadata.contentLight->maxCll, 1000U);
+  EXPECT_EQ(candidate.policy.execution, ColorExecutionDisposition::DIRECT);
+  EXPECT_EQ(candidate.policy.desiredOutput.outputSignal.decision,
+            OutputStaticMetadataDecision::PRESERVE_EQUIVALENT_SOURCE);
+  EXPECT_EQ(candidate.policy.desiredOutput.outputSignal.equivalence,
+            OutputMetadataEquivalence::PROVEN_SOURCE);
+
+  snapshots.settings.hdrOutputPreference = HdrOutputPreference::FORCE_SDR;
+  policy = Resolve(source, snapshots.renderer, snapshots.display, snapshots.settings);
+  candidate = BuildVideoColorSemanticCandidate({1, 3, 3}, {1, 5}, source, snapshots, policy, 3);
+  ASSERT_EQ(candidate.status, VideoColorSemanticCandidateStatus::QUALIFIED_CANDIDATE);
+  EXPECT_TRUE(candidate.source.staticMetadata.contentLight);
+  EXPECT_EQ(candidate.policy.processing.toneMap, ToneMapMode::HDR_TO_SDR);
+  EXPECT_EQ(candidate.policy.desiredOutput.outputSignal.decision,
+            OutputStaticMetadataDecision::OMIT);
+  EXPECT_FALSE(candidate.policy.desiredOutput.outputSignal.staticMetadata.contentLight);
+}
+
+TEST(TestVideoColorSemanticCandidate, DynamicAndDolbyVisionFactsRemainSourceSide)
+{
+  auto snapshots = VideoColorPolicySnapshots{Renderer(), HdrDisplay(), Settings()};
+  auto source = Source(VideoSourceClassification::HDR10_PLUS);
+  auto policy = Resolve(source, snapshots.renderer, snapshots.display, snapshots.settings);
+  auto candidate = BuildVideoColorSemanticCandidate({1, 2, 3}, {1, 4}, source, snapshots, policy, 3);
+  ASSERT_EQ(candidate.status, VideoColorSemanticCandidateStatus::QUALIFIED_CANDIDATE);
+  EXPECT_EQ(candidate.source.hdr10Plus, DynamicMetadataStatus::VALID);
+  EXPECT_EQ(candidate.policy.processing.dynamicMetadata, DynamicMetadataMode::PROCESS);
+  EXPECT_EQ(candidate.policy.desiredOutput.outputSignal.decision, OutputStaticMetadataDecision::OMIT);
+
+  source = Source(VideoSourceClassification::DOLBY_VISION_PROFILE_5);
+  policy = Resolve(source, snapshots.renderer, snapshots.display, snapshots.settings);
+  candidate = BuildVideoColorSemanticCandidate({1, 3, 3}, {1, 5}, source, snapshots, policy, 3);
+  ASSERT_TRUE(candidate.source.dolbyVisionProfile);
+  EXPECT_EQ(*candidate.source.dolbyVisionProfile, 5U);
+  EXPECT_EQ(candidate.source.dolbyVisionReshape, DolbyVisionReshapeStatus::COMPLETE);
+  EXPECT_EQ(candidate.policy.processing.dolbyVisionReshape, DolbyVisionReshapeMode::REQUIRED);
+  EXPECT_NE(candidate.policy.desiredOutput.mode, VideoOutputMode::NATIVE_DOLBY_VISION);
+}
+
+TEST(TestVideoColorSemanticCandidate, SdrAndUnknownDoNotFabricateHdrSignal)
+{
+  auto snapshots = VideoColorPolicySnapshots{Renderer(), HdrDisplay(), Settings()};
+  for (const auto classification :
+       {VideoSourceClassification::SDR, VideoSourceClassification::UNKNOWN})
+  {
+    const auto source = Source(classification);
+    const auto policy = Resolve(source, snapshots.renderer, snapshots.display, snapshots.settings);
+    const auto candidate =
+        BuildVideoColorSemanticCandidate({1, 2, 3}, {1, 4}, source, snapshots, policy, 3);
+    ASSERT_EQ(candidate.status, VideoColorSemanticCandidateStatus::QUALIFIED_CANDIDATE);
+    EXPECT_FALSE(candidate.source.staticMetadata.masteringDisplay);
+    EXPECT_FALSE(candidate.source.staticMetadata.contentLight);
+    EXPECT_EQ(candidate.policy.desiredOutput.outputSignal.decision,
+              OutputStaticMetadataDecision::OMIT);
+    EXPECT_FALSE(candidate.policy.desiredOutput.outputSignal.staticMetadata.masteringDisplay);
+    EXPECT_FALSE(candidate.policy.desiredOutput.outputSignal.staticMetadata.contentLight);
+  }
+}
+
+TEST(TestVideoColorSemanticCandidate, IndependentStaleQualificationsFailClosed)
+{
+  const auto source = Source(VideoSourceClassification::HDR10);
+  auto snapshots = VideoColorPolicySnapshots{Renderer(), HdrDisplay(), Settings()};
+  const auto policy = Resolve(source, snapshots.renderer, snapshots.display, snapshots.settings);
+  const auto current =
+      BuildVideoColorSemanticCandidate({1, 2, 3}, {1, 4}, source, snapshots, policy, 3);
+  ASSERT_EQ(current.status, VideoColorSemanticCandidateStatus::QUALIFIED_CANDIDATE);
+
+  for (int generation = 0; generation < 3; ++generation)
+  {
+    auto stale = snapshots;
+    if (generation == 0)
+      ++stale.renderer.generation;
+    else if (generation == 1)
+      ++stale.display.generation;
+    else
+      ++stale.settings.generation;
+    const auto rejected =
+        BuildVideoColorSemanticCandidate({1, 2, 3}, {1, 4}, source, stale, policy, 3);
+    EXPECT_EQ(rejected.status,
+              VideoColorSemanticCandidateStatus::REJECTED_STALE_CANDIDATE);
+    EXPECT_TRUE(HasSameStaticHdrMetadata(current.policy.desiredOutput.outputSignal.staticMetadata,
+                                         policy.desiredOutput.outputSignal.staticMetadata));
+  }
+
+  EXPECT_EQ(BuildVideoColorSemanticCandidate({1, 2, 2}, {1, 4}, source, snapshots, policy, 3).status,
+            VideoColorSemanticCandidateStatus::REJECTED_STALE_CANDIDATE);
 }

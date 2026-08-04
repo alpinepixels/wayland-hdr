@@ -192,6 +192,39 @@ TEST(TestActiveAESinkPassthrough, RejectedContractsRemainExact)
   EXPECT_FALSE(IsRejectedPassthroughContract(rejectedContracts, dtsCore));
 }
 
+TEST(TestActiveAESinkPassthrough, ParsedDtsCoreRejectionBlocksGenericCoreQuery)
+{
+  const auto parsedDts =
+      MakeSinkOutputContract(RawFormat(CAEStreamInfo::STREAM_TYPE_DTS_512), "TEST:raw");
+  const auto genericDtsCore =
+      MakeSinkOutputContract(RawFormat(CAEStreamInfo::STREAM_TYPE_DTSHD_CORE), "TEST:raw");
+
+  EXPECT_EQ(parsedDts, genericDtsCore);
+
+  std::vector<SinkOutputContract> rejectedContracts;
+  ASSERT_TRUE(RememberRejectedPassthroughContract(rejectedContracts, parsedDts));
+  EXPECT_TRUE(IsRejectedPassthroughContract(rejectedContracts, genericDtsCore));
+}
+
+TEST(TestActiveAESinkPassthrough, GenericDtsCoreRejectionBlocksAllParsedCoreTypes)
+{
+  const auto genericDtsCore =
+      MakeSinkOutputContract(RawFormat(CAEStreamInfo::STREAM_TYPE_DTSHD_CORE), "TEST:raw");
+
+  std::vector<SinkOutputContract> rejectedContracts;
+  ASSERT_TRUE(RememberRejectedPassthroughContract(rejectedContracts, genericDtsCore));
+
+  EXPECT_TRUE(IsRejectedPassthroughContract(
+      rejectedContracts,
+      MakeSinkOutputContract(RawFormat(CAEStreamInfo::STREAM_TYPE_DTS_512), "TEST:raw")));
+  EXPECT_TRUE(IsRejectedPassthroughContract(
+      rejectedContracts,
+      MakeSinkOutputContract(RawFormat(CAEStreamInfo::STREAM_TYPE_DTS_1024), "TEST:raw")));
+  EXPECT_TRUE(IsRejectedPassthroughContract(
+      rejectedContracts,
+      MakeSinkOutputContract(RawFormat(CAEStreamInfo::STREAM_TYPE_DTS_2048), "TEST:raw")));
+}
+
 TEST(TestActiveAESinkPassthrough, MultipleRejectedContractsRemainUnauthorized)
 {
   const auto dtsHdMa =

@@ -13,6 +13,7 @@
 #include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h"
 #include "cores/VideoPlayer/VideoAuthorityRevocation.h"
 #include "cores/VideoPlayer/VideoColorPolicySnapshots.h"
+#include "cores/VideoPlayer/VideoColorSemanticCandidate.h"
 #include "cores/VideoPlayer/VideoColorRenderRequest.h"
 #include "cores/VideoPlayer/VideoOutputPreparationCollector.h"
 #include "cores/VideoPlayer/VideoOutputShadow.h"
@@ -231,16 +232,38 @@ public:
                                            const PresentationReservation& reservation,
                                            const KODI::VIDEO::VideoColorPolicyResult& colorPolicy);
   KODI::VIDEO::VideoColorPolicyResult ResolveColorPolicy(const VideoPicture& picture);
-  void PublishOutputAdapterPreparation(
-      const KODI::VIDEO::VideoOutputAdapterPreparation& preparation);
+  KODI::VIDEO::VideoAuthorityTargetResult RevokePolicyInputSnapshotAuthority(
+      const KODI::VIDEO::VideoAuthorityRevocationRequest& request,
+      const KODI::VIDEO::VideoColorPolicySnapshotAuthorityTuple& expectedCurrent);
+  KODI::VIDEO::VideoAuthorityTargetResult RevokeOutputShadowAuthorization(
+      const KODI::VIDEO::VideoAuthorityRevocationRequest& request,
+      uint64_t expectedQualificationGeneration);
+  [[nodiscard]] uint64_t OutputPreparationCollectorQualificationGeneration() const;
+  KODI::VIDEO::VideoAuthorityTargetResult RevokeOutputPreparationCollector(
+      const KODI::VIDEO::VideoAuthorityRevocationRequest& request,
+      uint64_t expectedQualificationGeneration);
+
   KODI::VIDEO::OutputPreparationPublicationResult PublishOutputSurfacePreparation(
-      const KODI::VIDEO::OutputSurfacePreparationPublication& publication);
+      const KODI::VIDEO::OutputSurfacePreparationPublication& publication,
+      uint64_t expectedCollectorQualificationGeneration);
   KODI::VIDEO::OutputPreparationPublicationResult PublishOutputImageDescriptionPreparation(
-      const KODI::VIDEO::OutputImageDescriptionPreparationPublication& publication);
+      const KODI::VIDEO::OutputImageDescriptionPreparationPublication& publication,
+      uint64_t expectedCollectorQualificationGeneration);
   KODI::VIDEO::OutputPreparationPublicationResult PublishVideoRenderTargetPreparation(
-      const KODI::VIDEO::VideoRenderTargetPreparationPublication& publication);
+      const KODI::VIDEO::VideoRenderTargetPreparationPublication& publication,
+      uint64_t expectedCollectorQualificationGeneration);
   KODI::VIDEO::OutputPreparationPublicationResult PublishGuiCompositePreparation(
-      const KODI::VIDEO::GuiCompositePreparationPublication& publication);
+      const KODI::VIDEO::GuiCompositePreparationPublication& publication,
+      uint64_t expectedCollectorQualificationGeneration);
+  // CORRECTED-PHASE-5-SLICE-5F-CENTRAL-FANOUT
+  KODI::VIDEO::VideoAuthorityDeferredRegistrationResult RegisterDeferredAuthorityTarget(
+      KODI::VIDEO::VideoAuthorityRevocationTarget target,
+      std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget> owner);
+  KODI::VIDEO::VideoAuthorityDeferredUnregistrationResult UnregisterDeferredAuthorityTarget(
+      const KODI::VIDEO::VideoAuthorityDeferredRegistrationToken& registration);
+  [[nodiscard]] KODI::VIDEO::VideoAuthorityDeferredBindingSnapshot
+  DeferredAuthorityTargetBinding(KODI::VIDEO::VideoAuthorityRevocationTarget target) const;
+
   void NotifyPlatformCapabilityLoss();
   void NotifySurfaceReplacement();
   void AddOverlay(std::shared_ptr<CDVDOverlay> o,
@@ -549,33 +572,113 @@ protected:
         KODI::VIDEO::VideoAuthorityRevocationEvent::TIMELINE_INVALIDATION};
     KODI::VIDEO::VideoAuthorityRevocationScope scopes{
         KODI::VIDEO::VideoAuthorityRevocationScope::NONE};
+
+    bool admissionCaptureValid{true};
+    bool admissionScopeRequested{false};
+    bool admissionOpenBefore{false};
+    bool admissionClosurePendingBefore{false};
+    std::vector<RenderFrameHandle> submittingHandlesBefore;
+    std::optional<KODI::VIDEO::VideoAuthorityTargetResult> admissionSubmissionResult;
+
+    bool currentPresentationCaptureValid{true};
+    std::optional<RenderFrameHandle> currentPresentationBefore;
+    std::optional<KODI::VIDEO::VideoAuthorityTargetResult> currentPresentationResult;
+
     bool drainOutputShadowMailbox{false};
+    std::optional<KODI::VIDEO::VideoAuthorityTargetResult> outputShadowResult;
+    uint64_t requestedOutputShadowQualificationGeneration{0};
+    uint64_t observedOutputShadowQualificationGeneration{0};
+    uint64_t resultingOutputShadowQualificationGeneration{0};
+    size_t outputShadowMailboxPendingBefore{0};
+    size_t outputShadowMailboxPendingAfterMutation{0};
+    bool outputShadowInvalidationPendingBefore{false};
+    bool outputShadowInvalidationPendingAfterMutation{false};
+    bool outputShadowAuthorizationBefore{false};
+    bool outputShadowAuthorizationRetainedForDrain{false};
+
+    std::optional<KODI::VIDEO::VideoAuthorityTargetResult>
+        outputPreparationCollectorResult;
+    uint64_t requestedOutputPreparationCollectorQualificationGeneration{0};
+    uint64_t observedOutputPreparationCollectorQualificationGeneration{0};
+    uint64_t resultingOutputPreparationCollectorQualificationGeneration{0};
+    size_t outputPreparationCollectorComponentsBefore{0};
+    size_t outputPreparationCollectorComponentsAfter{0};
+    bool outputPreparationAcceptedBefore{false};
+    bool outputPreparationAcceptedAfter{false};
+
+    std::optional<KODI::VIDEO::VideoAuthorityTargetResult> policyInputSnapshotResult;
+    std::optional<KODI::VIDEO::VideoColorPolicySnapshotAuthorityTuple>
+        requestedPolicyInputSnapshot;
+    std::optional<KODI::VIDEO::VideoColorPolicySnapshotAuthorityTuple>
+        observedPolicyInputSnapshot;
+    KODI::VIDEO::VideoColorPolicySnapshotAuthorityState policyInputStateBefore{
+        KODI::VIDEO::VideoColorPolicySnapshotAuthorityState::NEVER_PUBLISHED};
+    KODI::VIDEO::VideoColorPolicySnapshotAuthorityState policyInputStateAfter{
+        KODI::VIDEO::VideoColorPolicySnapshotAuthorityState::NEVER_PUBLISHED};
+
     RendererRetirementReason retirementReason{RendererRetirementReason::NONE};
     std::vector<RenderFrameHandle> preexistingRetirementHandles;
     std::vector<RendererRetirementNotification> rendererRetirementNotifications;
   };
 
+  struct AuthorityRevocationExecutionResult
+  {
+    KODI::VIDEO::VideoAuthorityRevocationTransactionResult transaction;
+    KODI::VIDEO::VideoAuthorityRevocationAggregateSummary summary;
+  };
+
   // Requires m_presentlock. This function may take m_outputShadowMutex in the
   // established order but performs no fan-out, observer preparation, or diagnostics.
   [[nodiscard]] std::optional<AuthorityRevocationSnapshot> BeginAuthorityRevocationLocked(
-      const KODI::VIDEO::VideoAuthorityRevocationRequest& request);
+      const KODI::VIDEO::VideoAuthorityRevocationRequest& request,
+      bool preserveOutputPreparationCollector = false);
+  void FinalizeAuthorityRevocationLocked(AuthorityRevocationSnapshot& snapshot);
   // Requires all manager ownership locks to be released on entry.
-  void ExecuteAuthorityRevocationFanoutUnlocked(const AuthorityRevocationSnapshot& snapshot,
-                                                CBaseRenderer* renderer = nullptr);
+  AuthorityRevocationExecutionResult ExecuteAuthorityRevocationFanoutUnlocked(
+      const AuthorityRevocationSnapshot& snapshot, CBaseRenderer* renderer = nullptr);
   void SnapshotRendererRetirementWorkLocked(AuthorityRevocationSnapshot& snapshot,
                                             RendererRetirementReason reason);
+  void RevokeOutputShadowAuthorizationLocked(
+      AuthorityRevocationSnapshot& snapshot,
+      const KODI::VIDEO::VideoAuthorityRevocationRequest& request,
+      std::optional<uint64_t> expectedQualificationGeneration);
+  void LogOutputShadowAuthorizationRevocation(
+      const AuthorityRevocationSnapshot& snapshot) const;
+  void RevokeOutputPreparationCollectorLocked(
+      AuthorityRevocationSnapshot& snapshot,
+      const KODI::VIDEO::VideoAuthorityRevocationRequest& request,
+      std::optional<uint64_t> expectedQualificationGeneration);
+  void LogOutputPreparationCollectorRevocation(
+      const AuthorityRevocationSnapshot& snapshot) const;
+  void RevokePolicyInputSnapshotAuthorityLocked(
+      AuthorityRevocationSnapshot& snapshot,
+      const KODI::VIDEO::VideoAuthorityRevocationRequest& request,
+      const KODI::VIDEO::VideoColorPolicySnapshotAuthorityTuple& expectedCurrent);
+  void LogPolicyInputSnapshotRevocation(const AuthorityRevocationSnapshot& snapshot) const;
   KODI::VIDEO::VideoColorPolicySnapshots PublishColorPolicySnapshotsLocked(
       KODI::VIDEO::VideoColorPolicySnapshots candidate,
       std::optional<AuthorityRevocationSnapshot>& revocation);
   [[nodiscard]] std::optional<AuthorityRevocationSnapshot>
   PublishOutputAdapterPreparationLocked(
       const KODI::VIDEO::VideoOutputAdapterPreparation& preparation);
+  [[nodiscard]]
+  std::optional<KODI::VIDEO::OutputPreparationPublicationResult>
+  ValidateOutputPreparationCollectorPublicationLocked(
+      uint64_t expectedCollectorQualificationGeneration) const;
   [[nodiscard]] std::optional<AuthorityRevocationSnapshot>
   TryPromoteOutputAdapterPreparationLocked();
 
+  KODI::VIDEO::VideoAuthorityDeferredTargetRegistry m_authorityDeferredTargets;
+  bool m_admissionClosurePendingRevocation{false}; // m_presentlock
   KODI::VIDEO::VideoColorPolicySnapshotOwner m_colorPolicySnapshotOwner;
+  std::optional<KODI::VIDEO::VideoColorSemanticCandidate> m_lastColorSemanticCandidate;
   KODI::VIDEO::VideoOutputPreparationCollector m_outputPreparationCollector;
   std::optional<KODI::VIDEO::VideoOutputAdapterPreparation> m_outputAdapterPreparation;
+  // Exact logical eligibility lifetime for collector publications and the
+  // accepted aggregate. Every exact mapped revocation advances this generation,
+  // even when no records are currently retained, so work copied under the old
+  // lifetime cannot repopulate the collector after revocation.
+  uint64_t m_outputPreparationCollectorQualificationGeneration{1}; // m_presentlock
   KODI::VIDEO::CurrentOutputAuthorizationMailbox m_outputAuthorizationMailbox;
   KODI::VIDEO::VideoOutputShadowObserver m_outputShadowObserver;
   // Lock order is m_presentlock -> m_outputShadowMutex. The shadow drain takes only
@@ -774,7 +877,6 @@ protected:
                                                uint64_t timelineGeneration) const;
   KODI::VIDEO::CurrentOutputMailboxResult PublishOutputShadowCommandLocked(
       const KODI::VIDEO::CurrentOutputAuthorizationCommand& command);
-  void InvalidateOutputShadowLocked();
   void DrainOutputShadowMailbox(const std::function<void()>& afterPreparation = {},
                                 const std::function<void()>& beforeDiagnostic = {});
   std::string GetRenderBufferState() const;

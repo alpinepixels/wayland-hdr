@@ -8,7 +8,7 @@
 
 #pragma once
 
-#include "Signals.h"
+#include "windowing/Signals.h"
 #include "windowing/VideoSync.h"
 
 #include <cstdint>

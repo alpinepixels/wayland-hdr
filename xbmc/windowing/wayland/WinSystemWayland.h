@@ -14,7 +14,7 @@
 #include "Seat.h"
 #include "SeatInputProcessing.h"
 #include "ShellSurface.h"
-#include "Signals.h"
+#include "windowing/Signals.h"
 #include "WindowDecorationHandler.h"
 #include "threads/CriticalSection.h"
 #include "threads/Event.h"
@@ -51,15 +51,6 @@ class CWinSystemWayland : public CWinSystemBase,
                           public IShellSurfaceHandler
 {
 public:
-  enum class OutputAuthorityInvalidation
-  {
-    PLATFORM_CAPABILITY_LOSS,
-    SURFACE_REPLACEMENT,
-  };
-
-  using OutputAuthorityInvalidationHandler =
-      std::function<void(OutputAuthorityInvalidation)>;
-
   CWinSystemWayland();
   ~CWinSystemWayland() noexcept override;
 
@@ -109,7 +100,7 @@ public:
   using PresentationFeedbackHandler = std::function<void(timespec /* tv */, std::uint32_t /* refresh */, std::uint32_t /* sync output id */, float /* sync output fps */, std::uint64_t /* msc */)>;
   CSignalRegistration RegisterOnPresentationFeedback(const PresentationFeedbackHandler& handler);
   CSignalRegistration RegisterOnOutputAuthorityInvalidation(
-      const OutputAuthorityInvalidationHandler& handler);
+      const OutputAuthorityInvalidationHandler& handler) override;
 
   std::vector<std::string> GetConnectedOutputs() override;
 

@@ -9,6 +9,8 @@
 #include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h"
 #include "cores/VideoPlayer/DVDCodecs/Video/VideoColorStateFFmpeg.h"
 #include "cores/VideoPlayer/DVDStreamInfo.h"
+#include "cores/VideoPlayer/VideoColorPolicy.h"
+#include "cores/VideoPlayer/VideoColorSemanticCandidate.h"
 
 extern "C"
 {
@@ -84,11 +86,11 @@ void AddRpu(AVFrame& frame, std::initializer_list<uint8_t> bytes)
   std::copy(bytes.begin(), bytes.end(), sideData->data);
 }
 
-void AddValidHdr10Plus(AVFrame& frame)
+void AddValidHdr10Plus(AVFrame& frame, uint8_t countryCode = 0)
 {
   AVDynamicHDRPlus* metadata = av_dynamic_hdr_plus_create_side_data(&frame);
   ASSERT_NE(metadata, nullptr);
-  metadata->itu_t_t35_country_code = 0xb5;
+  metadata->itu_t_t35_country_code = countryCode;
   metadata->application_version = 0;
   metadata->num_windows = 1;
   metadata->targeted_system_display_maximum_luminance = {1000, 1};
@@ -408,7 +410,7 @@ TEST(TestVideoColorStateFFmpeg, TruncatedDoviMetadataWithoutRpuRemainsMalformed)
   EXPECT_TRUE(state.IsStructurallyValid());
 }
 
-TEST(TestVideoColorStateFFmpeg, Hdr10PlusIsOwnedAndAbsentOnFollowingFrame)
+TEST(TestVideoColorStateFFmpeg, FfmpegParsedHdr10PlusIsOwnedAndAbsentOnFollowingFrame)
 {
   FrameContext input;
   input.SetPq();
@@ -427,6 +429,71 @@ TEST(TestVideoColorStateFFmpeg, Hdr10PlusIsOwnedAndAbsentOnFollowingFrame)
   EXPECT_EQ(withoutMetadata.classification, VideoSourceClassification::HDR10);
   EXPECT_EQ(withoutMetadata.dynamicMetadata.hdr10Plus.status, DynamicMetadataStatus::ABSENT);
   EXPECT_EQ(withMetadata.dynamicMetadata.hdr10Plus.payload.front(), ownedFirstByte);
+}
+
+TEST(TestVideoColorStateFFmpeg, FfmpegParsedHdr10PlusReachesPolicyAndCandidate)
+{
+  FrameContext input;
+  input.SetPq();
+  AddValidHdr10Plus(*input.frame);
+
+  const VideoSourceColorState source =
+      BuildVideoSourceColorState(*input.frame, *input.codec, input.stream);
+
+  VideoColorPolicySnapshots snapshots;
+  snapshots.renderer.generation = 11;
+  snapshots.renderer.sourceImport = SourceImportCapability::PROGRESSIVE_IMPORTABLE;
+  snapshots.renderer.hdr10Plus = Hdr10PlusCapability::PROCESS;
+  snapshots.renderer.pqToneMapping = true;
+  snapshots.display.generation = 12;
+  snapshots.display.hdrEnabled = true;
+  snapshots.display.pqBt2020 = true;
+  snapshots.display.peakLuminanceNits = 1000.0F;
+  snapshots.display.luminanceSource = HdrOutputLuminanceSource::ACTIVE_DISPLAY;
+  snapshots.settings.generation = 13;
+  snapshots.settings.toneMapMethod = VideoToneMapMethod::REINHARD;
+
+  const VideoColorPolicyResult policy = ResolveVideoColorPolicy(
+      {source, SourceScanMode::PROGRESSIVE}, snapshots.renderer, snapshots.display,
+      snapshots.settings);
+  ASSERT_EQ(policy.execution, ColorExecutionDisposition::QUALIFIED);
+  EXPECT_EQ(policy.processing.dynamicMetadata, DynamicMetadataMode::PROCESS);
+  EXPECT_EQ(policy.desiredOutput.outputSignal.decision, OutputStaticMetadataDecision::OMIT);
+
+  const VideoColorSemanticCandidate candidate = BuildVideoColorSemanticCandidate(
+      {1, 2, 3}, {1, 4}, source, snapshots, policy, 3);
+  EXPECT_EQ(candidate.status, VideoColorSemanticCandidateStatus::QUALIFIED_CANDIDATE);
+  EXPECT_EQ(candidate.source.classification, VideoSourceClassification::HDR10_PLUS);
+  EXPECT_EQ(candidate.source.hdr10Plus, DynamicMetadataStatus::VALID);
+  EXPECT_EQ(candidate.policy.processing.dynamicMetadata, DynamicMetadataMode::PROCESS);
+  EXPECT_EQ(candidate.policy.desiredOutput.outputSignal.decision,
+            OutputStaticMetadataDecision::OMIT);
+}
+
+TEST(TestVideoColorStateFFmpeg, ExplicitHdr10PlusCountryCodeRemainsAccepted)
+{
+  FrameContext input;
+  input.SetPq();
+  AddValidHdr10Plus(*input.frame, 0xb5);
+
+  const VideoSourceColorState state =
+      BuildVideoSourceColorState(*input.frame, *input.codec, input.stream);
+  EXPECT_EQ(state.classification, VideoSourceClassification::HDR10_PLUS);
+  EXPECT_TRUE(state.dynamicMetadata.hdr10Plus.HasUsableDynamicMetadata());
+}
+
+TEST(TestVideoColorStateFFmpeg, UnsupportedHdr10PlusCountryCodeIsRetainedAsUnsupported)
+{
+  FrameContext input;
+  input.SetPq();
+  AddValidHdr10Plus(*input.frame, 0x44);
+
+  const VideoSourceColorState state =
+      BuildVideoSourceColorState(*input.frame, *input.codec, input.stream);
+  EXPECT_EQ(state.classification, VideoSourceClassification::HDR10);
+  EXPECT_EQ(state.dynamicMetadata.hdr10Plus.status, DynamicMetadataStatus::UNSUPPORTED);
+  EXPECT_FALSE(state.dynamicMetadata.hdr10Plus.payload.empty());
+  EXPECT_FALSE(state.HasUsableDynamicMetadata());
 }
 
 TEST(TestVideoColorStateFFmpeg, TruncatedHdr10PlusIsMalformedAndNotUsable)
@@ -453,7 +520,7 @@ TEST(TestVideoColorStateFFmpeg, UnknownHdr10PlusApplicationIsRetainedAsUnsupport
   AddValidHdr10Plus(*input.frame);
   auto* metadata = reinterpret_cast<AVDynamicHDRPlus*>(
       av_frame_get_side_data(input.frame, AV_FRAME_DATA_DYNAMIC_HDR_PLUS)->data);
-  metadata->application_version = 2;
+  metadata->application_version = 1;
 
   const VideoSourceColorState state =
       BuildVideoSourceColorState(*input.frame, *input.codec, input.stream);

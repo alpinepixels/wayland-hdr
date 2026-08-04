@@ -8,6 +8,7 @@
 #include "utils/HDRCapabilities.h"
 #include "utils/StringUtils.h"
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
@@ -21,7 +22,27 @@ bool SameOptionalFloat(const std::optional<float>& left, const std::optional<flo
 {
   return left.has_value() == right.has_value() && (!left || *left == *right);
 }
+
+VideoAuthorityTargetResult NoPolicyInputObligation()
+{
+  return {VideoAuthorityRevocationTarget::POLICY_INPUT_SNAPSHOT_AUTHORITY,
+          VideoAuthorityTargetOutcome::NO_OBLIGATION, VideoAuthorityTargetObligation::NONE,
+          VideoAuthorityTargetFailureReason::NONE, std::nullopt};
+}
+
+VideoAuthorityTargetResult FailedPolicyInputRevocation()
+{
+  return {VideoAuthorityRevocationTarget::POLICY_INPUT_SNAPSHOT_AUTHORITY,
+          VideoAuthorityTargetOutcome::FAILED, VideoAuthorityTargetObligation::LOGICAL_AUTHORITY,
+          VideoAuthorityTargetFailureReason::INVALID_RESULT, std::nullopt};
+}
 } // namespace
+
+VideoColorPolicySnapshotAuthorityTuple GetAuthorityTuple(const VideoColorPolicySnapshots& snapshots)
+{
+  return {snapshots.renderer.generation, snapshots.display.generation,
+          snapshots.settings.generation};
+}
 
 bool VideoColorPolicySnapshots::HasValidGenerations() const
 {
@@ -105,14 +126,24 @@ VideoColorPolicySnapshots VideoColorPolicySnapshotOwner::Publish(
     VideoColorPolicySnapshots candidate)
 {
   candidate.settings = NormalizeVideoColorPolicySettings(candidate.settings);
-  if (!m_published)
+  if (m_state == VideoColorPolicySnapshotAuthorityState::NEVER_PUBLISHED)
   {
     candidate.renderer.generation = 1;
     candidate.display.generation = 1;
     candidate.settings.generation = 1;
   }
+  else if (m_state == VideoColorPolicySnapshotAuthorityState::REVOKED)
+  {
+    if (!m_lastPublished || !m_lastPublished->HasValidGenerations())
+      throw std::logic_error("revoked video color policy snapshot authority has no history");
+    candidate.renderer.generation = NextSemanticGeneration(m_lastPublished->renderer.generation);
+    candidate.display.generation = NextSemanticGeneration(m_lastPublished->display.generation);
+    candidate.settings.generation = NextSemanticGeneration(m_lastPublished->settings.generation);
+  }
   else
   {
+    if (!m_published || !m_published->HasValidGenerations())
+      throw std::logic_error("current video color policy snapshot authority is malformed");
     candidate.renderer.generation =
         HasSameRendererColorCapabilities(candidate.renderer, m_published->renderer)
             ? m_published->renderer.generation
@@ -128,7 +159,49 @@ VideoColorPolicySnapshots VideoColorPolicySnapshotOwner::Publish(
   }
 
   m_published = candidate;
+  m_lastPublished = candidate;
+  m_state = VideoColorPolicySnapshotAuthorityState::CURRENT;
   return candidate;
+}
+
+VideoAuthorityTargetResult VideoColorPolicySnapshotOwner::Revoke(
+    const VideoAuthorityRevocationRequest& request,
+    const VideoColorPolicySnapshotAuthorityTuple& expectedCurrent)
+{
+  if (ValidateVideoAuthorityRevocationRequest(request) !=
+      VideoAuthorityRevocationValidationStatus::VALID)
+    return FailedPolicyInputRevocation();
+
+  const auto* rules = GetVideoAuthorityRevocationTargetRules(request.event);
+  if (!rules)
+    return FailedPolicyInputRevocation();
+  const bool applicable = std::any_of(
+      rules->begin(), rules->end(), [](const auto& rule)
+      { return rule.target == VideoAuthorityRevocationTarget::POLICY_INPUT_SNAPSHOT_AUTHORITY; });
+  if (!applicable)
+    return NoPolicyInputObligation();
+
+  if (m_state == VideoColorPolicySnapshotAuthorityState::NEVER_PUBLISHED ||
+      m_state == VideoColorPolicySnapshotAuthorityState::REVOKED)
+  {
+    if (m_published)
+      return FailedPolicyInputRevocation();
+    return NoPolicyInputObligation();
+  }
+  if (!expectedCurrent.IsValid())
+    return FailedPolicyInputRevocation();
+  if (!m_published || !m_published->HasValidGenerations() || !m_lastPublished ||
+      GetAuthorityTuple(*m_published) != GetAuthorityTuple(*m_lastPublished))
+    return FailedPolicyInputRevocation();
+  if (GetAuthorityTuple(*m_published) != expectedCurrent)
+    return NoPolicyInputObligation();
+
+  m_published.reset();
+  m_state = VideoColorPolicySnapshotAuthorityState::REVOKED;
+  return {VideoAuthorityRevocationTarget::POLICY_INPUT_SNAPSHOT_AUTHORITY,
+          VideoAuthorityTargetOutcome::LOGICAL_AUTHORITY_REVOKED,
+          VideoAuthorityTargetObligation::LOGICAL_AUTHORITY,
+          VideoAuthorityTargetFailureReason::NONE, std::nullopt};
 }
 
 std::string ToString(const VideoColorPolicySnapshots& snapshots)

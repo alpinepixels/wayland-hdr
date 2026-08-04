@@ -56,6 +56,12 @@ CWinSystemBase::CWinSystemBase() : m_gfxContext(std::make_unique<CGraphicContext
 
 CWinSystemBase::~CWinSystemBase() = default;
 
+KODI::CSignalRegistration CWinSystemBase::RegisterOnOutputAuthorityInvalidation(
+    const OutputAuthorityInvalidationHandler& /*handler*/)
+{
+  return {};
+}
+
 bool CWinSystemBase::InitWindowSystem()
 {
   UpdateResolutions();

@@ -8,6 +8,7 @@ set(HEADERS GraphicContext.h
             GuiSdrPeakLuminance.h
             OSScreenSaver.h
             Resolution.h
+            Signals.h
             WinEvents.h
             WindowSystemFactory.h
             WinSystem.h

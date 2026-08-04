@@ -11,6 +11,7 @@
 #include "HDRStatus.h"
 #include "OSScreenSaver.h"
 #include "Resolution.h"
+#include "Signals.h"
 #include "VideoSync.h"
 #include "WinEvents.h"
 #include "cores/VideoPlayer/VideoRenderers/DebugInfo.h"
@@ -18,6 +19,7 @@
 #include "guilib/DispResource.h"
 #include "utils/HDRCapabilities.h"
 
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -64,6 +66,15 @@ struct VideoPicture;
 class CWinSystemBase
 {
 public:
+  enum class OutputAuthorityInvalidation
+  {
+    PLATFORM_CAPABILITY_LOSS,
+    SURFACE_REPLACEMENT,
+  };
+
+  using OutputAuthorityInvalidationHandler =
+      std::function<void(OutputAuthorityInvalidation)>;
+
   CWinSystemBase();
   virtual ~CWinSystemBase();
 
@@ -196,6 +207,8 @@ public:
   // Display event callback
   virtual void Register(IDispResource *resource) = 0;
   virtual void Unregister(IDispResource *resource) = 0;
+  virtual KODI::CSignalRegistration RegisterOnOutputAuthorityInvalidation(
+      const OutputAuthorityInvalidationHandler& handler);
 
   // render loop
   void RegisterRenderLoop(IRenderLoop *client);

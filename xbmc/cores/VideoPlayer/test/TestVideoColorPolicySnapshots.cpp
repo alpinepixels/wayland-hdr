@@ -6,7 +6,9 @@
 #include "cores/VideoPlayer/VideoColorPolicySnapshots.h"
 #include "utils/HDRCapabilities.h"
 
+#include <algorithm>
 #include <limits>
+#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -23,7 +25,183 @@ VideoColorPolicySnapshots Candidate()
   candidate.settings.toneMapParameter = 0.75F;
   return candidate;
 }
+
+VideoAuthorityRevocationRequest Request(VideoAuthorityRevocationEvent event)
+{
+  using Event = VideoAuthorityRevocationEvent;
+  using Scope = VideoAuthorityRevocationScope;
+  switch (event)
+  {
+    case Event::TIMELINE_INVALIDATION:
+    case Event::PRESENTATION_RESET:
+    case Event::CURRENT_PRESENTATION_LOST:
+      return {event, Scope::PRESENTATION | Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW};
+    case Event::RENDERER_RECONFIGURE:
+      return {event, Scope::PRESENTATION | Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW |
+                         Scope::POLICY_QUALIFICATION};
+    case Event::SHUTDOWN:
+    case Event::OWNERSHIP_CONTAINMENT:
+      return {event, Scope::PRESENTATION | Scope::ADMISSION | Scope::CURRENT_OUTPUT |
+                         Scope::OUTPUT_SHADOW};
+    case Event::COLOR_POLICY_CHANGE:
+      return {event, Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW | Scope::POLICY_QUALIFICATION};
+    case Event::OUTPUT_ADAPTER_CHANGE:
+    case Event::NEWER_OUTPUT_AUTHORIZATION:
+      return {event, Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW | Scope::OUTPUT_TRANSITION};
+    case Event::PLATFORM_CAPABILITY_LOSS:
+    case Event::SURFACE_REPLACEMENT:
+      return {event, Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW | Scope::PLATFORM_PREPARATION};
+  }
+  return {};
+}
 } // namespace
+
+TEST(TestVideoColorPolicySnapshotRevocation, ExactCurrentTupleRevokesWithoutCleanup)
+{
+  VideoColorPolicySnapshotOwner owner;
+  EXPECT_EQ(owner.GetAuthorityState(), VideoColorPolicySnapshotAuthorityState::NEVER_PUBLISHED);
+  const auto published = owner.Publish(Candidate());
+  EXPECT_EQ(owner.GetAuthorityState(), VideoColorPolicySnapshotAuthorityState::CURRENT);
+
+  const auto result = owner.Revoke(Request(VideoAuthorityRevocationEvent::COLOR_POLICY_CHANGE),
+                                   GetAuthorityTuple(published));
+  EXPECT_EQ(result.target, VideoAuthorityRevocationTarget::POLICY_INPUT_SNAPSHOT_AUTHORITY);
+  EXPECT_EQ(result.outcome, VideoAuthorityTargetOutcome::LOGICAL_AUTHORITY_REVOKED);
+  EXPECT_EQ(result.obligation, VideoAuthorityTargetObligation::LOGICAL_AUTHORITY);
+  EXPECT_EQ(result.failureReason, VideoAuthorityTargetFailureReason::NONE);
+  EXPECT_FALSE(result.cleanup);
+  EXPECT_FALSE(owner.GetPublished());
+  EXPECT_EQ(owner.GetAuthorityState(), VideoColorPolicySnapshotAuthorityState::REVOKED);
+}
+
+TEST(TestVideoColorPolicySnapshotRevocation, NeverPublishedAndAlreadyRevokedHaveNoObligation)
+{
+  VideoColorPolicySnapshotOwner owner;
+  const VideoColorPolicySnapshotAuthorityTuple first{1, 1, 1};
+  auto result = owner.Revoke(Request(VideoAuthorityRevocationEvent::SHUTDOWN), first);
+  EXPECT_EQ(result.outcome, VideoAuthorityTargetOutcome::NO_OBLIGATION);
+
+  const auto published = owner.Publish(Candidate());
+  result =
+      owner.Revoke(Request(VideoAuthorityRevocationEvent::SHUTDOWN), GetAuthorityTuple(published));
+  ASSERT_EQ(result.outcome, VideoAuthorityTargetOutcome::LOGICAL_AUTHORITY_REVOKED);
+  result =
+      owner.Revoke(Request(VideoAuthorityRevocationEvent::SHUTDOWN), GetAuthorityTuple(published));
+  EXPECT_EQ(result.outcome, VideoAuthorityTargetOutcome::NO_OBLIGATION);
+}
+
+TEST(TestVideoColorPolicySnapshotRevocation, ExactEventApplicabilityMatchesCorrectedMatrix)
+{
+  using Event = VideoAuthorityRevocationEvent;
+  const std::vector<Event> applicable{Event::RENDERER_RECONFIGURE, Event::SHUTDOWN,
+                                      Event::COLOR_POLICY_CHANGE, Event::OWNERSHIP_CONTAINMENT};
+  for (const Event event : GetVideoAuthorityRevocationEvents())
+  {
+    VideoColorPolicySnapshotOwner owner;
+    const auto published = owner.Publish(Candidate());
+    const auto result = owner.Revoke(Request(event), GetAuthorityTuple(published));
+    const bool expected =
+        std::find(applicable.begin(), applicable.end(), event) != applicable.end();
+    EXPECT_EQ(result.outcome, expected ? VideoAuthorityTargetOutcome::LOGICAL_AUTHORITY_REVOKED
+                                       : VideoAuthorityTargetOutcome::NO_OBLIGATION)
+        << ToString(event);
+    EXPECT_EQ(owner.GetPublished().has_value(), !expected) << ToString(event);
+  }
+}
+
+TEST(TestVideoColorPolicySnapshotRevocation, EveryTupleMismatchPreservesNewerAuthority)
+{
+  VideoColorPolicySnapshotOwner owner;
+  const auto initial = owner.Publish(Candidate());
+  auto changed = Candidate();
+  changed.renderer.pqToneMapping = true;
+  changed.display.hdrEnabled = true;
+  changed.settings.rendererPreference = RendererPreference::COLOR_PROCESSOR;
+  const auto newer = owner.Publish(changed);
+  const auto newerTuple = GetAuthorityTuple(newer);
+
+  for (const auto stale :
+       {GetAuthorityTuple(initial),
+        VideoColorPolicySnapshotAuthorityTuple{initial.renderer.generation,
+                                               newer.display.generation, newer.settings.generation},
+        VideoColorPolicySnapshotAuthorityTuple{
+            newer.renderer.generation, initial.display.generation, newer.settings.generation},
+        VideoColorPolicySnapshotAuthorityTuple{newer.renderer.generation, newer.display.generation,
+                                               initial.settings.generation}})
+  {
+    const auto result =
+        owner.Revoke(Request(VideoAuthorityRevocationEvent::COLOR_POLICY_CHANGE), stale);
+    EXPECT_EQ(result.outcome, VideoAuthorityTargetOutcome::NO_OBLIGATION);
+    ASSERT_TRUE(owner.GetPublished());
+    EXPECT_EQ(GetAuthorityTuple(*owner.GetPublished()), newerTuple);
+  }
+}
+
+TEST(TestVideoColorPolicySnapshotRevocation, EqualRepublishAfterRevocationGetsFreshTuple)
+{
+  VideoColorPolicySnapshotOwner owner;
+  const auto initial = owner.Publish(Candidate());
+  ASSERT_EQ(owner
+                .Revoke(Request(VideoAuthorityRevocationEvent::OWNERSHIP_CONTAINMENT),
+                        GetAuthorityTuple(initial))
+                .outcome,
+            VideoAuthorityTargetOutcome::LOGICAL_AUTHORITY_REVOKED);
+  const auto republished = owner.Publish(Candidate());
+  EXPECT_EQ(republished.renderer.generation, initial.renderer.generation + 1);
+  EXPECT_EQ(republished.display.generation, initial.display.generation + 1);
+  EXPECT_EQ(republished.settings.generation, initial.settings.generation + 1);
+  EXPECT_EQ(owner.GetAuthorityState(), VideoColorPolicySnapshotAuthorityState::CURRENT);
+}
+
+TEST(TestVideoColorPolicySnapshotRevocation, InvalidRequestOrTupleFailsClosed)
+{
+  VideoColorPolicySnapshotOwner owner;
+  static_cast<void>(owner.Publish(Candidate()));
+  auto result = owner.Revoke({}, {1, 1, 1});
+  EXPECT_EQ(result.outcome, VideoAuthorityTargetOutcome::FAILED);
+  EXPECT_TRUE(owner.GetPublished());
+  result = owner.Revoke(Request(VideoAuthorityRevocationEvent::COLOR_POLICY_CHANGE), {});
+  EXPECT_EQ(result.outcome, VideoAuthorityTargetOutcome::FAILED);
+  EXPECT_TRUE(owner.GetPublished());
+}
+
+TEST(TestVideoColorPolicySnapshotRevocation, ResultValidatesInCorrectedSlice5AAggregate)
+{
+  const auto event = VideoAuthorityRevocationEvent::COLOR_POLICY_CHANGE;
+  VideoColorPolicySnapshotOwner owner;
+  const auto published = owner.Publish(Candidate());
+  const auto policyResult = owner.Revoke(Request(event), GetAuthorityTuple(published));
+  ASSERT_EQ(policyResult.outcome, VideoAuthorityTargetOutcome::LOGICAL_AUTHORITY_REVOKED);
+
+  VideoAuthorityRevocationTransactionResult transaction;
+  transaction.event = event;
+  const auto* rules = GetVideoAuthorityRevocationTargetRules(event);
+  ASSERT_NE(rules, nullptr);
+  for (const auto& rule : *rules)
+  {
+    transaction.applicableTargets.push_back(rule.target);
+    if (rule.target == VideoAuthorityRevocationTarget::POLICY_INPUT_SNAPSHOT_AUTHORITY)
+      transaction.targetResults.push_back(policyResult);
+    else if (rule.binding == VideoAuthorityTargetBindingRequirement::CURRENTLY_REQUIRED)
+      transaction.targetResults.push_back({rule.target, VideoAuthorityTargetOutcome::NO_OBLIGATION,
+                                           VideoAuthorityTargetObligation::NONE,
+                                           VideoAuthorityTargetFailureReason::NONE, std::nullopt});
+    else
+      transaction.targetResults.push_back({rule.target,
+                                           VideoAuthorityTargetOutcome::TARGET_UNAVAILABLE,
+                                           VideoAuthorityTargetObligation::NONE,
+                                           VideoAuthorityTargetFailureReason::NONE, std::nullopt});
+  }
+
+  EXPECT_EQ(ValidateVideoAuthorityRevocationTransaction(transaction),
+            VideoAuthorityTargetValidationStatus::VALID);
+  const auto summary = SummarizeVideoAuthorityRevocationTransaction(transaction);
+  EXPECT_TRUE(summary.logicalRevocationComplete);
+  EXPECT_NE(std::find(summary.revokedTargets.begin(), summary.revokedTargets.end(),
+                      VideoAuthorityRevocationTarget::POLICY_INPUT_SNAPSHOT_AUTHORITY),
+            summary.revokedTargets.end());
+  EXPECT_TRUE(summary.pendingCleanup.empty());
+}
 
 TEST(TestVideoColorPolicySnapshots, InitialAndUnchangedPublicationPreserveGenerations)
 {

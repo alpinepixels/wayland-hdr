@@ -5,7 +5,7 @@
 
 #include "windowing/wayland/ColorManagementCapabilities.h"
 #include "windowing/wayland/ColorManager.h"
-#include "windowing/wayland/Signals.h"
+#include "windowing/Signals.h"
 
 #include <limits>
 #include <memory>
