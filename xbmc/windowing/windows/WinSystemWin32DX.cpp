@@ -411,6 +411,15 @@ HDR_STATUS CWinSystemWin32DX::GetOSHDRStatus()
   return CWIN32Util::GetWindowsHDRStatus();
 }
 
+CHDRCapabilities CWinSystemWin32DX::GetDisplayHDRCapabilities() const
+{
+  CHDRCapabilities capabilities;
+  if (CWIN32Util::GetWindowsHDRStatus() != HDR_STATUS::HDR_UNSUPPORTED)
+    capabilities.SetHDR10();
+
+  return capabilities;
+}
+
 HDR_STATUS CWinSystemWin32DX::ToggleHDR()
 {
   return m_deviceResources->ToggleHDR();

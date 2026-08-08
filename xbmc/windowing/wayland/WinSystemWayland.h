@@ -101,6 +101,10 @@ public:
   CSignalRegistration RegisterOnPresentationFeedback(const PresentationFeedbackHandler& handler);
   CSignalRegistration RegisterOnOutputAuthorityInvalidation(
       const OutputAuthorityInvalidationHandler& handler) override;
+  std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget>
+  GetPreparingResourceAuthorityTarget() override;
+  std::shared_ptr<KODI::VIDEO::IOutputImageDescriptionPreparationPlatform>
+  GetOutputImageDescriptionPreparationPlatform() override;
 
   std::vector<std::string> GetConnectedOutputs() override;
 

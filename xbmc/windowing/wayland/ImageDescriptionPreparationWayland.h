@@ -1,0 +1,120 @@
+/*
+ *  Copyright (C) 2026 Team Kodi
+ *  SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#pragma once
+
+#include "ImageDescriptionPreparation.h"
+#include "WinEventsWayland.h"
+
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <optional>
+
+#include <wayland-extra-protocols.hpp>
+
+namespace KODI::WINDOWING::WAYLAND
+{
+
+class CWaylandColorCapabilityCallbackState;
+
+struct WaylandImageDescriptionMasteringPrimaries
+{
+  int32_t redX{0};
+  int32_t redY{0};
+  int32_t greenX{0};
+  int32_t greenY{0};
+  int32_t blueX{0};
+  int32_t blueY{0};
+  int32_t whiteX{0};
+  int32_t whiteY{0};
+};
+
+struct WaylandImageDescriptionMasteringLuminance
+{
+  uint32_t minimum{0};
+  uint32_t maximum{0};
+};
+
+struct WaylandImageDescriptionProtocolParameters
+{
+  wayland::color_manager_v1_transfer_function transfer{
+      wayland::color_manager_v1_transfer_function::bt1886};
+  wayland::color_manager_v1_primaries primaries{
+      wayland::color_manager_v1_primaries::srgb};
+  std::optional<WaylandImageDescriptionMasteringPrimaries> masteringPrimaries;
+  std::optional<WaylandImageDescriptionMasteringLuminance> masteringLuminance;
+  std::optional<uint32_t> maxCll;
+  std::optional<uint32_t> maxFall;
+};
+
+[[nodiscard]] std::optional<WaylandImageDescriptionProtocolParameters>
+BuildWaylandImageDescriptionProtocolParameters(
+    const KODI::VIDEO::OutputImageDescriptionContract& contract);
+
+[[nodiscard]] WaylandImageDescriptionOwnerTaskEnqueueResult
+MapWaylandImageDescriptionOwnerTaskEnqueueResult(WaylandOwnerTaskEnqueueResult result);
+
+class CWaylandImageDescriptionOwnerExecutorAdapter final
+  : public IWaylandImageDescriptionOwnerExecutor
+{
+public:
+  using Submitter = std::function<WaylandOwnerTaskEnqueueResult(WaylandOwnerTask)>;
+
+  explicit CWaylandImageDescriptionOwnerExecutorAdapter(Submitter submitter = {});
+
+  [[nodiscard]] WaylandImageDescriptionOwnerTaskEnqueueResult Enqueue(
+      WaylandImageDescriptionOwnerTask task) override;
+
+private:
+  const Submitter m_submitter;
+};
+
+class IWaylandImageDescriptionProtocolObject
+{
+public:
+  virtual ~IWaylandImageDescriptionProtocolObject() = default;
+  virtual void CreateAndArmOnOwnerThread() = 0;
+  virtual void DestroyOnOwnerThread() = 0;
+  [[nodiscard]] virtual bool ReleaseAfterTerminalFailure() = 0;
+};
+
+class IWaylandImageDescriptionProtocolObjectFactory
+{
+public:
+  virtual ~IWaylandImageDescriptionProtocolObjectFactory() = default;
+
+  [[nodiscard]] virtual std::unique_ptr<IWaylandImageDescriptionProtocolObject> Create(
+      const WaylandImageDescriptionPreparationSnapshot& preparation,
+      const CWaylandImageDescriptionPreparationCallback& callback) = 0;
+};
+
+class CWaylandImageDescriptionPreparationBackend final
+  : public IWaylandImageDescriptionPreparationBackend
+{
+public:
+  explicit CWaylandImageDescriptionPreparationBackend(
+      std::shared_ptr<IWaylandImageDescriptionProtocolObjectFactory> protocolFactory);
+
+  [[nodiscard]] std::shared_ptr<IWaylandImageDescriptionPreparationResource> Create(
+      const WaylandImageDescriptionPreparationSnapshot& preparation,
+      const CWaylandImageDescriptionPreparationCallback& callback) override;
+
+private:
+  const std::shared_ptr<IWaylandImageDescriptionProtocolObjectFactory> m_protocolFactory;
+};
+
+using WaylandImageDescriptionRequestValidator =
+    std::function<bool(const WaylandImageDescriptionPreparationRequest& request)>;
+
+// This creates the real protocol-object factory but does not bind it to CColorManager,
+// register PREPARING_RESOURCE_OWNER, attach a surface or perform activation.
+[[nodiscard]] std::shared_ptr<IWaylandImageDescriptionProtocolObjectFactory>
+CreateWaylandImageDescriptionProtocolObjectFactory(
+    wayland::color_manager_v1_t colorManager,
+    std::shared_ptr<CWaylandColorCapabilityCallbackState> callbackState,
+    WaylandImageDescriptionRequestValidator validator);
+
+} // namespace KODI::WINDOWING::WAYLAND

@@ -54,7 +54,9 @@ struct OutputImageDescriptionPreparationPublication
 
 struct VideoRenderTargetPreparationPublication
 {
-  // Producer-owned monotonic ordering used only to accept or reject publications.
+  // Collector-facing logical monotonic ordering used only to accept or reject
+  // publications. This is independent of the render-target producer's physical
+  // publication generation.
   uint64_t publicationGeneration{0};
   OutputPreparationAvailability availability{OutputPreparationAvailability::INCOMPLETE};
   // Exact presentation qualification only; neither field is a semantic generation.
@@ -152,6 +154,15 @@ public:
       const VideoOutputColorState& desiredOutput,
       uint64_t executionContextGeneration) const;
 
+  // Exact frame qualification for command construction. This intentionally
+  // checks only the render-target authority; surface/metadata/gui lifetimes are
+  // independent and must not be republished merely because the frame changed.
+  [[nodiscard]] bool HasExactRenderTargetQualification(
+      const OutputPresentationAuthorization& authorization,
+      uint64_t executionContextGeneration) const;
+
+  [[nodiscard]] std::optional<OutputSurfacePreparationPublication>
+  StoredSurfacePreparation() const;
   [[nodiscard]] std::optional<uint64_t> StoredRenderTargetExecutionContextGeneration() const;
   [[nodiscard]] size_t StoredComponentCount() const;
 

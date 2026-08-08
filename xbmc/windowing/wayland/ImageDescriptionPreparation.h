@@ -7,6 +7,8 @@
 
 #include "cores/VideoPlayer/VideoOutputCoordinator.h"
 
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -97,12 +99,40 @@ struct WaylandImageDescriptionPreparationSnapshot
   uint32_t physicalCompletionCount{0};
 };
 
+enum class WaylandImageDescriptionOwnerTaskEnqueueResult
+{
+  NOT_SUBMITTED,
+  ACCEPTED,
+  ADMISSION_CLOSED,
+  OWNER_UNAVAILABLE,
+  INVALID_TASK,
+};
+
+struct WaylandImageDescriptionOwnerTask
+{
+  std::function<void()> execute;
+  std::function<void()> reconcile;
+};
+
+enum class WaylandImageDescriptionPhysicalCleanupState
+{
+  NOT_REQUESTED,
+  SUBMISSION_REJECTED,
+  QUEUED,
+  EXECUTION_FAILED,
+  COMPLETE,
+};
+
 struct WaylandImageDescriptionPhysicalCompletionSnapshot
 {
   uint64_t preparedResourceGeneration{0};
   bool retirementRequested{false};
   bool complete{false};
   uint32_t completionCount{0};
+  WaylandImageDescriptionPhysicalCleanupState cleanupState{
+      WaylandImageDescriptionPhysicalCleanupState::NOT_REQUESTED};
+  WaylandImageDescriptionOwnerTaskEnqueueResult ownerTaskSubmission{
+      WaylandImageDescriptionOwnerTaskEnqueueResult::NOT_SUBMITTED};
 };
 
 // This record is the observation boundary for physical lifetime completion. It is keyed by the
@@ -112,6 +142,7 @@ class CWaylandImageDescriptionPhysicalCompletionRecord
 {
 public:
   [[nodiscard]] WaylandImageDescriptionPhysicalCompletionSnapshot GetSnapshot() const;
+  [[nodiscard]] bool WaitForComplete(std::chrono::milliseconds timeout) const;
 
 private:
   friend class CWaylandImageDescriptionPhysicalLifetime;
@@ -123,13 +154,20 @@ private:
   }
 
   void MarkRetirementRequested();
+  void RecordCleanupSubmission(WaylandImageDescriptionOwnerTaskEnqueueResult result);
+  void MarkCleanupExecutionFailed();
   [[nodiscard]] bool MarkComplete();
 
   const uint64_t m_preparedResourceGeneration;
   mutable std::mutex m_mutex;
+  mutable std::condition_variable m_completeCondition;
   bool m_retirementRequested{false};
   bool m_complete{false};
   uint32_t m_completionCount{0};
+  WaylandImageDescriptionPhysicalCleanupState m_cleanupState{
+      WaylandImageDescriptionPhysicalCleanupState::NOT_REQUESTED};
+  WaylandImageDescriptionOwnerTaskEnqueueResult m_ownerTaskSubmission{
+      WaylandImageDescriptionOwnerTaskEnqueueResult::NOT_SUBMITTED};
 };
 
 class CWaylandImageDescriptionPreparation;
@@ -167,12 +205,14 @@ private:
   uint64_t m_preparedResourceGeneration{0};
 };
 
-// All queued work is executed on the protocol resource's designated event-owner thread.
+// All accepted work is executed on the protocol resource's designated event-owner thread.
+// Reconciliation is mandatory because callable destruction is not terminal physical cleanup.
 class IWaylandImageDescriptionOwnerExecutor
 {
 public:
   virtual ~IWaylandImageDescriptionOwnerExecutor() = default;
-  virtual void Enqueue(std::function<void()> work) = 0;
+  [[nodiscard]] virtual WaylandImageDescriptionOwnerTaskEnqueueResult Enqueue(
+      WaylandImageDescriptionOwnerTask task) = 0;
 };
 
 // Destruction is deliberately explicit: the physical lifetime control block invokes
@@ -202,6 +242,9 @@ enum class WaylandImageDescriptionPreparationCreateStatus
   CREATED,
   INVALID_REQUEST,
   PHYSICAL_CREATE_FAILED,
+  OWNER_ADMISSION_CLOSED,
+  OWNER_UNAVAILABLE,
+  INVALID_OWNER_TASK,
   GENERATION_EXHAUSTED,
 };
 
@@ -217,6 +260,16 @@ struct WaylandImageDescriptionPreparationCreateResult
   }
 };
 
+enum class WaylandImageDescriptionRetirementResult
+{
+  ACCEPTED,
+  DUPLICATE,
+  STALE,
+  ADMISSION_CLOSED,
+  OWNER_UNAVAILABLE,
+  INVALID_OWNER_TASK,
+};
+
 class CWaylandImageDescriptionPreparation
   : public std::enable_shared_from_this<CWaylandImageDescriptionPreparation>
 {
@@ -229,7 +282,7 @@ public:
   [[nodiscard]] WaylandImageDescriptionPreparationSnapshot GetSnapshot() const;
   [[nodiscard]] std::shared_ptr<CWaylandImageDescriptionPhysicalCompletionRecord>
   GetPhysicalCompletionRecord() const;
-  [[nodiscard]] WaylandImageDescriptionCallbackResult Retire();
+  [[nodiscard]] WaylandImageDescriptionRetirementResult Retire();
 
 private:
   friend class CWaylandImageDescriptionPreparationCallback;
@@ -240,6 +293,7 @@ private:
                                       uint64_t preparedResourceGeneration);
 
   void AdoptPhysicalLifetime(std::shared_ptr<CWaylandImageDescriptionPhysicalLifetime> lifetime);
+  void AbandonPhysicalLifetimeBeforeOwnerAcceptance(uint64_t generation);
   [[nodiscard]] WaylandImageDescriptionCallbackResult HandleReady(uint64_t generation);
   [[nodiscard]] WaylandImageDescriptionCallbackResult HandleFailed(uint64_t generation);
   void HandlePhysicalComplete(uint64_t generation);

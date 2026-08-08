@@ -105,6 +105,21 @@ bool HasValidAdapterEnums(const VideoOutputAdapterPreparation& preparation)
 }
 } // namespace
 
+std::optional<OutputImageDescriptionContract> BuildOutputImageDescriptionPreparationContract(
+    const VideoOutputColorState& output, OutputColorRange range)
+{
+  if (!IsVideoColorOutputStateValid(output))
+    return std::nullopt;
+
+  const auto normalized = NormalizeOutputDescription(output);
+  if (!normalized)
+    return std::nullopt;
+
+  return OutputImageDescriptionContract{normalized->surface, normalized->primaries,
+                                        normalized->transfer, range,
+                                        output.outputSignal.staticMetadata};
+}
+
 VideoOutputContractBuildResult BuildVideoOutputContracts(
     const VideoOutputPolicyContract& policy, const VideoOutputAdapterPreparation& preparation)
 {

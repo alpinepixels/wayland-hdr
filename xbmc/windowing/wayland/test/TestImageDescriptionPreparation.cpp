@@ -7,6 +7,7 @@
 
 #include <limits>
 #include <memory>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -35,25 +36,54 @@ public:
 class CFakeOwnerExecutor final : public IWaylandImageDescriptionOwnerExecutor
 {
 public:
-  void Enqueue(std::function<void()> work) override { m_work.emplace_back(std::move(work)); }
+  WaylandImageDescriptionOwnerTaskEnqueueResult Enqueue(
+      WaylandImageDescriptionOwnerTask task) override
+  {
+    if (!task.execute || !task.reconcile)
+      return WaylandImageDescriptionOwnerTaskEnqueueResult::INVALID_TASK;
+    if (m_forcedResult != WaylandImageDescriptionOwnerTaskEnqueueResult::ACCEPTED)
+      return m_forcedResult;
+    m_work.emplace_back(std::move(task));
+    return WaylandImageDescriptionOwnerTaskEnqueueResult::ACCEPTED;
+  }
 
   void Drain()
   {
     while (!m_work.empty())
     {
-      auto work = std::move(m_work.front());
+      auto task = std::move(m_work.front());
       m_work.erase(m_work.begin());
       m_onOwnerThread = true;
-      work();
+      try
+      {
+        task.execute();
+      }
+      catch (...)
+      {
+        try
+        {
+          task.reconcile();
+        }
+        catch (...)
+        {
+        }
+      }
       m_onOwnerThread = false;
     }
+  }
+
+  void SetForcedResult(WaylandImageDescriptionOwnerTaskEnqueueResult result)
+  {
+    m_forcedResult = result;
   }
 
   [[nodiscard]] bool IsOnOwnerThread() const { return m_onOwnerThread; }
   [[nodiscard]] size_t Pending() const { return m_work.size(); }
 
 private:
-  std::vector<std::function<void()>> m_work;
+  std::vector<WaylandImageDescriptionOwnerTask> m_work;
+  WaylandImageDescriptionOwnerTaskEnqueueResult m_forcedResult{
+      WaylandImageDescriptionOwnerTaskEnqueueResult::ACCEPTED};
   bool m_onOwnerThread{false};
 };
 
@@ -78,9 +108,13 @@ private:
 struct ResourceFacts
 {
   uint32_t armCount{0};
+  uint32_t destroyAttemptCount{0};
   uint32_t destroyCount{0};
   uint32_t releaseAfterTerminalFailureCount{0};
+  bool armedOffOwnerThread{false};
   bool destroyedOffOwnerThread{false};
+  bool throwOnArm{false};
+  bool throwOnDestroy{false};
   bool terminalFailureProvedNoOwnership{false};
   std::function<void()> terminalFailureHook;
 };
@@ -94,12 +128,22 @@ public:
   {
   }
 
-  void ArmCallbacks() override { ++m_facts->armCount; }
+  void ArmCallbacks() override
+  {
+    if (!m_executor.IsOnOwnerThread())
+      m_facts->armedOffOwnerThread = true;
+    ++m_facts->armCount;
+    if (m_facts->throwOnArm)
+      throw std::runtime_error("expected callback arming failure");
+  }
 
   void DestroyOnOwnerThread() override
   {
     if (!m_executor.IsOnOwnerThread())
       m_facts->destroyedOffOwnerThread = true;
+    ++m_facts->destroyAttemptCount;
+    if (m_facts->throwOnDestroy)
+      throw std::runtime_error("expected owner-thread destruction failure");
     ++m_facts->destroyCount;
   }
 
@@ -139,13 +183,14 @@ public:
   {
     const auto callback = callbacks.at(index);
     const auto resourceFacts = facts.at(index);
-    m_executor.Enqueue(
-        [callback, resourceFacts, provesTerminalCompletion]
-        {
-          resourceFacts->terminalFailureProvedNoOwnership = provesTerminalCompletion;
-          static_cast<void>(callback.Failed(
-              WaylandImageDescriptionFailureDisposition::TERMINAL_PHYSICAL_COMPLETE));
-        });
+    static_cast<void>(m_executor.Enqueue(
+        {[callback, resourceFacts, provesTerminalCompletion]
+         {
+           resourceFacts->terminalFailureProvedNoOwnership = provesTerminalCompletion;
+           static_cast<void>(callback.Failed(
+               WaylandImageDescriptionFailureDisposition::TERMINAL_PHYSICAL_COMPLETE));
+         },
+         [] {}}));
   }
 
   CFakeOwnerExecutor& m_executor;
@@ -179,11 +224,13 @@ WaylandImageDescriptionPreparationRequest Request(uint64_t binding = 11,
 
 std::shared_ptr<CWaylandImageDescriptionPreparation> Create(
     CWaylandImageDescriptionPreparationFactory& factory,
+    CFakeOwnerExecutor& executor,
     const WaylandImageDescriptionPreparationRequest& request = Request())
 {
   const auto result = factory.Create(request);
   EXPECT_EQ(result.status, WaylandImageDescriptionPreparationCreateStatus::CREATED);
   EXPECT_TRUE(result.IsCreated());
+  executor.Drain();
   return result.preparation;
 }
 } // namespace
@@ -194,7 +241,7 @@ TEST(TestWaylandImageDescriptionPreparation, CreationAllocatesOnePhysicalLifetim
   CScopedExecutorDrain executorDrain(executor);
   CFakePreparationBackend backend(*executor);
   CWaylandImageDescriptionPreparationFactory factory(backend, executor);
-  const auto preparation = Create(factory);
+  const auto preparation = Create(factory, *executor);
   const auto snapshot = preparation->GetSnapshot();
   EXPECT_EQ(snapshot.state, WaylandImageDescriptionPreparationState::PREPARING);
   EXPECT_EQ(snapshot.preparedResourceGeneration, 1U);
@@ -219,7 +266,7 @@ TEST(TestWaylandImageDescriptionPreparation, ValidationAndCreateFailureDoNotCons
   EXPECT_EQ(factory.Create(Request()).status,
             WaylandImageDescriptionPreparationCreateStatus::PHYSICAL_CREATE_FAILED);
   backend.failCreate = false;
-  const auto preparation = Create(factory);
+  const auto preparation = Create(factory, *executor);
   EXPECT_EQ(preparation->GetSnapshot().preparedResourceGeneration, 1U);
 }
 
@@ -229,13 +276,13 @@ TEST(TestWaylandImageDescriptionPreparation, ReadyAndPlainFailedAreOneWay)
   CScopedExecutorDrain executorDrain(executor);
   CFakePreparationBackend backend(*executor);
   CWaylandImageDescriptionPreparationFactory factory(backend, executor);
-  const auto ready = Create(factory);
+  const auto ready = Create(factory, *executor);
   EXPECT_EQ(backend.callbacks[0].Ready(), WaylandImageDescriptionCallbackResult::ACCEPTED);
   EXPECT_EQ(backend.callbacks[0].Ready(), WaylandImageDescriptionCallbackResult::DUPLICATE);
   EXPECT_EQ(backend.callbacks[0].Failed(), WaylandImageDescriptionCallbackResult::STALE);
   EXPECT_EQ(ready->GetSnapshot().state, WaylandImageDescriptionPreparationState::READY);
 
-  const auto failed = Create(factory);
+  const auto failed = Create(factory, *executor);
   EXPECT_EQ(backend.callbacks[1].Failed(), WaylandImageDescriptionCallbackResult::ACCEPTED);
   EXPECT_EQ(backend.callbacks[1].Failed(), WaylandImageDescriptionCallbackResult::DUPLICATE);
   EXPECT_EQ(backend.callbacks[1].Ready(), WaylandImageDescriptionCallbackResult::STALE);
@@ -250,10 +297,10 @@ TEST(TestWaylandImageDescriptionPreparation, RetirementQueuesOwnerThreadDestruct
   CScopedExecutorDrain executorDrain(executor);
   CFakePreparationBackend backend(*executor);
   CWaylandImageDescriptionPreparationFactory factory(backend, executor);
-  const auto preparation = Create(factory);
+  const auto preparation = Create(factory, *executor);
   const auto completion = preparation->GetPhysicalCompletionRecord();
-  ASSERT_EQ(preparation->Retire(), WaylandImageDescriptionCallbackResult::ACCEPTED);
-  EXPECT_EQ(preparation->Retire(), WaylandImageDescriptionCallbackResult::DUPLICATE);
+  ASSERT_EQ(preparation->Retire(), WaylandImageDescriptionRetirementResult::ACCEPTED);
+  EXPECT_EQ(preparation->Retire(), WaylandImageDescriptionRetirementResult::DUPLICATE);
   EXPECT_EQ(backend.callbacks[0].Ready(), WaylandImageDescriptionCallbackResult::CLEANUP_ONLY);
   EXPECT_EQ(executor->Pending(), 1U);
   EXPECT_EQ(backend.facts[0]->destroyCount, 0U);
@@ -265,7 +312,7 @@ TEST(TestWaylandImageDescriptionPreparation, RetirementQueuesOwnerThreadDestruct
   EXPECT_EQ(preparation->GetSnapshot().state, WaylandImageDescriptionPreparationState::COMPLETE);
   EXPECT_EQ(preparation->GetSnapshot().physicalCompletionCount, 1U);
   EXPECT_EQ(completion->GetSnapshot().completionCount, 1U);
-  EXPECT_EQ(preparation->Retire(), WaylandImageDescriptionCallbackResult::STALE);
+  EXPECT_EQ(preparation->Retire(), WaylandImageDescriptionRetirementResult::STALE);
   executor->Drain();
   EXPECT_EQ(completion->GetSnapshot().completionCount, 1U);
 }
@@ -278,7 +325,7 @@ TEST(TestWaylandImageDescriptionPreparation, FinalOwnerReleaseWhilePreparingReta
   CWaylandImageDescriptionPreparationFactory factory(backend, executor);
   std::shared_ptr<CWaylandImageDescriptionPhysicalCompletionRecord> completion;
   {
-    const auto preparation = Create(factory);
+    const auto preparation = Create(factory, *executor);
     completion = preparation->GetPhysicalCompletionRecord();
   }
   EXPECT_EQ(executor->Pending(), 1U);
@@ -302,7 +349,7 @@ TEST(TestWaylandImageDescriptionPreparation, FinalOwnerReleaseWhileReadyRetainsP
   CScopedExecutorDrain executorDrain(executor);
   CFakePreparationBackend backend(*executor);
   CWaylandImageDescriptionPreparationFactory factory(backend, executor);
-  auto preparation = Create(factory);
+  auto preparation = Create(factory, *executor);
   ASSERT_EQ(backend.callbacks[0].Ready(), WaylandImageDescriptionCallbackResult::ACCEPTED);
   const auto completion = preparation->GetPhysicalCompletionRecord();
   preparation.reset();
@@ -318,7 +365,7 @@ TEST(TestWaylandImageDescriptionPreparation, FinalOwnerReleaseWhileFailedRetains
   CScopedExecutorDrain executorDrain(executor);
   CFakePreparationBackend backend(*executor);
   CWaylandImageDescriptionPreparationFactory factory(backend, executor);
-  auto preparation = Create(factory);
+  auto preparation = Create(factory, *executor);
   ASSERT_EQ(backend.callbacks[0].Failed(), WaylandImageDescriptionCallbackResult::ACCEPTED);
   const auto completion = preparation->GetPhysicalCompletionRecord();
   preparation.reset();
@@ -335,7 +382,7 @@ TEST(TestWaylandImageDescriptionPreparation, TerminalFailureRequiresBackendPhysi
   CScopedExecutorDrain executorDrain(executor);
   CFakePreparationBackend backend(*executor);
   CWaylandImageDescriptionPreparationFactory factory(backend, executor);
-  const auto unproved = Create(factory);
+  const auto unproved = Create(factory, *executor);
   EXPECT_EQ(backend.callbacks[0].Failed(
                 WaylandImageDescriptionFailureDisposition::TERMINAL_PHYSICAL_COMPLETE),
             WaylandImageDescriptionCallbackResult::ACCEPTED);
@@ -343,7 +390,7 @@ TEST(TestWaylandImageDescriptionPreparation, TerminalFailureRequiresBackendPhysi
   EXPECT_FALSE(unproved->GetPhysicalCompletionRecord()->GetSnapshot().complete);
   EXPECT_EQ(backend.facts[0]->releaseAfterTerminalFailureCount, 1U);
 
-  const auto proved = Create(factory);
+  const auto proved = Create(factory, *executor);
   const auto completion = proved->GetPhysicalCompletionRecord();
   backend.QueueTerminalFailure(1);
   EXPECT_FALSE(completion->GetSnapshot().complete);
@@ -365,15 +412,15 @@ TEST(TestWaylandImageDescriptionPreparation,
   CScopedExecutorDrain executorDrain(executor);
   CFakePreparationBackend backend(*executor);
   CWaylandImageDescriptionPreparationFactory factory(backend, executor);
-  const auto preparation = Create(factory);
+  const auto preparation = Create(factory, *executor);
   const auto completion = preparation->GetPhysicalCompletionRecord();
   backend.facts[0]->terminalFailureHook = [preparation, &backend]
   {
     EXPECT_EQ(backend.callbacks[0].Failed(
                   WaylandImageDescriptionFailureDisposition::TERMINAL_PHYSICAL_COMPLETE),
               WaylandImageDescriptionCallbackResult::DUPLICATE);
-    EXPECT_EQ(preparation->Retire(), WaylandImageDescriptionCallbackResult::ACCEPTED);
-    EXPECT_EQ(preparation->Retire(), WaylandImageDescriptionCallbackResult::DUPLICATE);
+    EXPECT_EQ(preparation->Retire(), WaylandImageDescriptionRetirementResult::ACCEPTED);
+    EXPECT_EQ(preparation->Retire(), WaylandImageDescriptionRetirementResult::DUPLICATE);
   };
 
   backend.QueueTerminalFailure(0);
@@ -392,10 +439,10 @@ TEST(TestWaylandImageDescriptionPreparation, RetirementDuringFailedTerminalProof
   CScopedExecutorDrain executorDrain(executor);
   CFakePreparationBackend backend(*executor);
   CWaylandImageDescriptionPreparationFactory factory(backend, executor);
-  const auto preparation = Create(factory);
+  const auto preparation = Create(factory, *executor);
   const auto completion = preparation->GetPhysicalCompletionRecord();
   backend.facts[0]->terminalFailureHook = [preparation]
-  { EXPECT_EQ(preparation->Retire(), WaylandImageDescriptionCallbackResult::ACCEPTED); };
+  { EXPECT_EQ(preparation->Retire(), WaylandImageDescriptionRetirementResult::ACCEPTED); };
 
   backend.QueueTerminalFailure(0, false);
   executor->Drain();
@@ -414,10 +461,10 @@ TEST(TestWaylandImageDescriptionPreparation, RetirementClaimPreventsTerminalBack
   CScopedExecutorDrain executorDrain(executor);
   CFakePreparationBackend backend(*executor);
   CWaylandImageDescriptionPreparationFactory factory(backend, executor);
-  const auto preparation = Create(factory);
+  const auto preparation = Create(factory, *executor);
   const auto completion = preparation->GetPhysicalCompletionRecord();
 
-  ASSERT_EQ(preparation->Retire(), WaylandImageDescriptionCallbackResult::ACCEPTED);
+  ASSERT_EQ(preparation->Retire(), WaylandImageDescriptionRetirementResult::ACCEPTED);
   EXPECT_EQ(backend.callbacks[0].Failed(
                 WaylandImageDescriptionFailureDisposition::TERMINAL_PHYSICAL_COMPLETE),
             WaylandImageDescriptionCallbackResult::CLEANUP_ONLY);
@@ -435,10 +482,10 @@ TEST(TestWaylandImageDescriptionPreparation, OldCallbackCannotMutateNewLifetime)
   CScopedExecutorDrain executorDrain(executor);
   CFakePreparationBackend backend(*executor);
   CWaylandImageDescriptionPreparationFactory factory(backend, executor);
-  auto old = Create(factory);
+  auto old = Create(factory, *executor);
   const auto oldGeneration = old->GetSnapshot().preparedResourceGeneration;
   old.reset();
-  const auto newer = Create(factory, Request(21, 22, 23, 24));
+  const auto newer = Create(factory, *executor, Request(21, 22, 23, 24));
   EXPECT_NE(oldGeneration, newer->GetSnapshot().preparedResourceGeneration);
   EXPECT_EQ(backend.callbacks[0].Ready(), WaylandImageDescriptionCallbackResult::OWNER_EXPIRED);
   EXPECT_EQ(newer->GetSnapshot().state, WaylandImageDescriptionPreparationState::PREPARING);
@@ -454,7 +501,7 @@ TEST(TestWaylandImageDescriptionPreparation, GenerationExhaustionIsFailureAtomic
   CScopedExecutorDrain executorDrain(executor);
   CFakePreparationBackend backend(*executor);
   CWaylandImageDescriptionPreparationFactory factory(backend, executor, {}, {maximum - 1});
-  const auto live = Create(factory);
+  const auto live = Create(factory, *executor);
   ASSERT_EQ(live->GetSnapshot().preparedResourceGeneration, maximum);
   const auto exhausted = factory.Create(Request(31, 32, 33, 34));
   EXPECT_EQ(exhausted.status, WaylandImageDescriptionPreparationCreateStatus::GENERATION_EXHAUSTED);
@@ -470,7 +517,7 @@ TEST(TestWaylandImageDescriptionPreparation, CapturedQualificationAndSurfaceAreI
   CFakePreparationBackend backend(*executor);
   CWaylandImageDescriptionPreparationFactory factory(backend, executor);
   auto request = Request(101, 202, 303, 404);
-  const auto preparation = Create(factory, request);
+  const auto preparation = Create(factory, *executor, request);
   request.bindingGeneration = 501;
   request.surfaceLifetimeToken = 502;
   request.qualification = {503, 504};
@@ -490,7 +537,7 @@ TEST(TestWaylandImageDescriptionPreparation, ReadyCallbackPostsCopiedDeferredHan
   CFakePreparationBackend backend(*executor);
   auto dispatcher = std::make_shared<CRecordingEventDispatcher>();
   CWaylandImageDescriptionPreparationFactory factory(backend, executor, dispatcher);
-  auto preparation = Create(factory);
+  auto preparation = Create(factory, *executor);
   const auto snapshot = preparation->GetSnapshot();
 
   EXPECT_EQ(backend.callbacks[0].Ready(), WaylandImageDescriptionCallbackResult::ACCEPTED);
@@ -510,16 +557,145 @@ TEST(TestWaylandImageDescriptionPreparation, CopiedReadyEventDoesNotOwnPhysicalC
   CFakePreparationBackend backend(*executor);
   auto dispatcher = std::make_shared<CRecordingEventDispatcher>();
   CWaylandImageDescriptionPreparationFactory factory(backend, executor, dispatcher);
-  const auto preparation = Create(factory);
+  const auto preparation = Create(factory, *executor);
   const auto completion = preparation->GetPhysicalCompletionRecord();
   ASSERT_EQ(backend.callbacks[0].Ready(), WaylandImageDescriptionCallbackResult::ACCEPTED);
 
-  ASSERT_EQ(preparation->Retire(), WaylandImageDescriptionCallbackResult::ACCEPTED);
+  ASSERT_EQ(preparation->Retire(), WaylandImageDescriptionRetirementResult::ACCEPTED);
   ASSERT_EQ(dispatcher->events.size(), 1U);
   EXPECT_FALSE(completion->GetSnapshot().complete);
   executor->Drain();
   EXPECT_TRUE(completion->GetSnapshot().complete);
   EXPECT_EQ(completion->GetSnapshot().completionCount, 1U);
 }
+
+
+TEST(TestWaylandImageDescriptionPreparation,
+     OwnerAdmissionFailuresDoNotConsumePreparedResourceGeneration)
+{
+  auto executor = std::make_shared<CFakeOwnerExecutor>();
+  CFakePreparationBackend backend(*executor);
+  CWaylandImageDescriptionPreparationFactory factory(backend, executor);
+
+  const std::vector<std::pair<WaylandImageDescriptionOwnerTaskEnqueueResult,
+                              WaylandImageDescriptionPreparationCreateStatus>>
+      failures{
+          {WaylandImageDescriptionOwnerTaskEnqueueResult::ADMISSION_CLOSED,
+           WaylandImageDescriptionPreparationCreateStatus::OWNER_ADMISSION_CLOSED},
+          {WaylandImageDescriptionOwnerTaskEnqueueResult::OWNER_UNAVAILABLE,
+           WaylandImageDescriptionPreparationCreateStatus::OWNER_UNAVAILABLE},
+          {WaylandImageDescriptionOwnerTaskEnqueueResult::INVALID_TASK,
+           WaylandImageDescriptionPreparationCreateStatus::INVALID_OWNER_TASK},
+      };
+
+  for (const auto& [submission, expected] : failures)
+  {
+    executor->SetForcedResult(submission);
+    const auto rejected = factory.Create(Request());
+    EXPECT_EQ(rejected.status, expected);
+    EXPECT_FALSE(rejected.IsCreated());
+    ASSERT_FALSE(backend.facts.empty());
+    EXPECT_EQ(backend.facts.back()->armCount, 0U);
+    EXPECT_EQ(executor->Pending(), 0U);
+  }
+
+  executor->SetForcedResult(WaylandImageDescriptionOwnerTaskEnqueueResult::ACCEPTED);
+  const auto accepted = Create(factory, *executor);
+  EXPECT_EQ(accepted->GetSnapshot().preparedResourceGeneration, 1U);
+  EXPECT_EQ(backend.facts.back()->armCount, 1U);
+  EXPECT_FALSE(backend.facts.back()->armedOffOwnerThread);
+}
+
+TEST(TestWaylandImageDescriptionPreparation,
+     CallbackArmingExceptionReconcilesToFailedOnOwnerThread)
+{
+  auto executor = std::make_shared<CFakeOwnerExecutor>();
+  CScopedExecutorDrain executorDrain(executor);
+  CFakePreparationBackend backend(*executor);
+  CWaylandImageDescriptionPreparationFactory factory(backend, executor);
+
+  const auto created = factory.Create(Request());
+  ASSERT_TRUE(created.IsCreated());
+  ASSERT_EQ(backend.facts.size(), 1U);
+  backend.facts[0]->throwOnArm = true;
+
+  executor->Drain();
+
+  EXPECT_EQ(created.preparation->GetSnapshot().state,
+            WaylandImageDescriptionPreparationState::FAILED);
+  EXPECT_EQ(backend.facts[0]->armCount, 1U);
+  EXPECT_FALSE(backend.facts[0]->armedOffOwnerThread);
+}
+
+TEST(TestWaylandImageDescriptionPreparation,
+     RetirementAdmissionFailureIsVisibleAndRetryable)
+{
+  auto executor = std::make_shared<CFakeOwnerExecutor>();
+  CScopedExecutorDrain executorDrain(executor);
+  CFakePreparationBackend backend(*executor);
+  CWaylandImageDescriptionPreparationFactory factory(backend, executor);
+  const auto preparation = Create(factory, *executor);
+  const auto completion = preparation->GetPhysicalCompletionRecord();
+
+  executor->SetForcedResult(
+      WaylandImageDescriptionOwnerTaskEnqueueResult::ADMISSION_CLOSED);
+  EXPECT_EQ(preparation->Retire(),
+            WaylandImageDescriptionRetirementResult::ADMISSION_CLOSED);
+
+  const auto rejected = completion->GetSnapshot();
+  EXPECT_TRUE(rejected.retirementRequested);
+  EXPECT_FALSE(rejected.complete);
+  EXPECT_EQ(rejected.cleanupState,
+            WaylandImageDescriptionPhysicalCleanupState::SUBMISSION_REJECTED);
+  EXPECT_EQ(rejected.ownerTaskSubmission,
+            WaylandImageDescriptionOwnerTaskEnqueueResult::ADMISSION_CLOSED);
+  EXPECT_EQ(backend.facts[0]->destroyAttemptCount, 0U);
+
+  executor->SetForcedResult(WaylandImageDescriptionOwnerTaskEnqueueResult::ACCEPTED);
+  EXPECT_EQ(preparation->Retire(), WaylandImageDescriptionRetirementResult::ACCEPTED);
+  EXPECT_EQ(executor->Pending(), 1U);
+  executor->Drain();
+
+  const auto complete = completion->GetSnapshot();
+  EXPECT_TRUE(complete.complete);
+  EXPECT_EQ(complete.cleanupState, WaylandImageDescriptionPhysicalCleanupState::COMPLETE);
+  EXPECT_EQ(complete.completionCount, 1U);
+  EXPECT_EQ(backend.facts[0]->destroyCount, 1U);
+}
+
+TEST(TestWaylandImageDescriptionPreparation,
+     DestructionExceptionReconcilesWithoutFalseCompletionAndCanRetry)
+{
+  auto executor = std::make_shared<CFakeOwnerExecutor>();
+  CScopedExecutorDrain executorDrain(executor);
+  CFakePreparationBackend backend(*executor);
+  CWaylandImageDescriptionPreparationFactory factory(backend, executor);
+  const auto preparation = Create(factory, *executor);
+  const auto completion = preparation->GetPhysicalCompletionRecord();
+
+  backend.facts[0]->throwOnDestroy = true;
+  ASSERT_EQ(preparation->Retire(), WaylandImageDescriptionRetirementResult::ACCEPTED);
+  executor->Drain();
+
+  const auto failed = completion->GetSnapshot();
+  EXPECT_FALSE(failed.complete);
+  EXPECT_EQ(failed.cleanupState,
+            WaylandImageDescriptionPhysicalCleanupState::EXECUTION_FAILED);
+  EXPECT_EQ(failed.completionCount, 0U);
+  EXPECT_EQ(backend.facts[0]->destroyAttemptCount, 1U);
+  EXPECT_EQ(backend.facts[0]->destroyCount, 0U);
+
+  backend.facts[0]->throwOnDestroy = false;
+  ASSERT_EQ(preparation->Retire(), WaylandImageDescriptionRetirementResult::ACCEPTED);
+  executor->Drain();
+
+  const auto complete = completion->GetSnapshot();
+  EXPECT_TRUE(complete.complete);
+  EXPECT_EQ(complete.cleanupState, WaylandImageDescriptionPhysicalCleanupState::COMPLETE);
+  EXPECT_EQ(complete.completionCount, 1U);
+  EXPECT_EQ(backend.facts[0]->destroyAttemptCount, 2U);
+  EXPECT_EQ(backend.facts[0]->destroyCount, 1U);
+}
+
 
 } // namespace KODI::WINDOWING::WAYLAND

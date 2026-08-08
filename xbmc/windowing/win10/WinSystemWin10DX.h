@@ -70,6 +70,7 @@ public:
   bool IsHDRDisplay() override;
   HDR_STATUS ToggleHDR() override;
   HDR_STATUS GetOSHDRStatus() override;
+  CHDRCapabilities GetDisplayHDRCapabilities() const override;
 
   // HDR support
   bool IsHDROutput() const;

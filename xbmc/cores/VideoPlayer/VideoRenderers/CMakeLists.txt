@@ -8,6 +8,7 @@ set(SOURCES BaseRenderer.cpp
             RenderFactory.cpp
             RenderFlags.cpp
             RenderManager.cpp
+            WindowsColorExecution.cpp
             DebugRenderer.cpp)
 
 set(HEADERS BaseRenderer.h
@@ -22,6 +23,7 @@ set(HEADERS BaseRenderer.h
             RenderFlags.h
             RenderInfo.h
             RenderManager.h
+            WindowsColorExecution.h
             DebugRenderer.h)
 
 if(TARGET ${APP_NAME_LC}::LibPlacebo)

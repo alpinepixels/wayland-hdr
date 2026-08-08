@@ -31,6 +31,9 @@ public:
   void AddVideoPicture(const VideoPicture &picture, int index) override;
   RendererSubmissionResult SubmitVideoPicture(const VideoPicture& picture,
                                               const RenderFrameHandle& handle) override;
+  KODI::VIDEO::RendererColorCapabilities GetColorCapabilities() const override;
+  KODI::VIDEO::ColorOutputSignalSubmissionStatus SubmitColorOutputSignal(
+      const KODI::VIDEO::VideoOutputColorState& output) override;
   void UnInit() override;
   bool IsConfigured() override { return m_bConfigured; }
   RendererFlushResult FlushWithDisposition(bool saveBuffers) override;

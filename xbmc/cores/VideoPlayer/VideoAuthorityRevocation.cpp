@@ -134,7 +134,7 @@ constexpr Rule Required(Target target, bool cleanup = false)
 
 constexpr Rule Optional(Target target, bool cleanup = false)
 {
-  return {target, ExpectedBinding(target), Applicability::OPTIONAL, cleanup};
+  return {target, ExpectedBinding(target), Applicability::OPTIONAL_TARGET, cleanup};
 }
 
 const std::vector<Rule> TIMELINE_RULES{
@@ -203,6 +203,14 @@ const std::vector<Rule> OUTPUT_RULES{
     Required(Target::IMAGE_DESCRIPTION_ACTIVATION_MAILBOX, true),
     Required(Target::ACTIVE_OUTPUT_RESOURCE_AUTHORITY, true),
     Optional(Target::CLEANUP_OBLIGATION_REPORTER, true),
+};
+
+// A newer exact frame invalidates the old output-shadow authorization, but is
+// not by itself evidence that collector facts or any physical output resource
+// lifetime changed. Physical invalidation remains owned by policy, adapter,
+// platform, surface, reconfigure, reset, timeline and terminal events.
+const std::vector<Rule> NEWER_OUTPUT_RULES{
+    Required(Target::OUTPUT_SHADOW_AUTHORIZATION),
 };
 
 const std::vector<Rule> PLATFORM_RULES{
@@ -691,8 +699,9 @@ const std::vector<VideoAuthorityRevocationTargetRule>* GetVideoAuthorityRevocati
     case VideoAuthorityRevocationEvent::COLOR_POLICY_CHANGE:
       return &POLICY_RULES;
     case VideoAuthorityRevocationEvent::OUTPUT_ADAPTER_CHANGE:
-    case VideoAuthorityRevocationEvent::NEWER_OUTPUT_AUTHORIZATION:
       return &OUTPUT_RULES;
+    case VideoAuthorityRevocationEvent::NEWER_OUTPUT_AUTHORIZATION:
+      return &NEWER_OUTPUT_RULES;
     case VideoAuthorityRevocationEvent::PLATFORM_CAPABILITY_LOSS:
     case VideoAuthorityRevocationEvent::SURFACE_REPLACEMENT:
       return &PLATFORM_RULES;
@@ -720,7 +729,7 @@ VideoAuthorityTargetValidationStatus ValidateVideoAuthorityRevocationTargetRules
     if (rule.binding != ExpectedBinding(rule.target))
       return VideoAuthorityTargetValidationStatus::INVALID_BINDING_REQUIREMENT;
     if (rule.applicability != Applicability::REQUIRED &&
-        rule.applicability != Applicability::OPTIONAL)
+        rule.applicability != Applicability::OPTIONAL_TARGET)
       return VideoAuthorityTargetValidationStatus::CONTRADICTORY_EXPECTATION;
   }
 

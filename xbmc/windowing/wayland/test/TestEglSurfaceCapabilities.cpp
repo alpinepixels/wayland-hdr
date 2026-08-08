@@ -5,6 +5,9 @@
 
 #include "utils/EGLUtils.h"
 #include "windowing/wayland/EglSurfaceCapabilities.h"
+#include "windowing/wayland/ColorManager.h"
+#include "windowing/wayland/WinSystemWaylandEGLContext.h"
+#include "windowing/wayland/WinSystemWaylandEGLContextGL.h"
 
 #include <algorithm>
 #include <atomic>
@@ -271,6 +274,101 @@ CWaylandEglInventoryQuery MakeRecordingQuery(CRecordingEglInventoryApi& api)
   return {api, EGL_OPENGL_BIT, EGL_SUCCESS};
 }
 } // namespace
+
+
+TEST(TestWaylandCurrentOutputCapabilityQueryState, NewOutputStartsIndependentLifetimeAndQuery)
+{
+  CWaylandCurrentOutputCapabilityQueryState state;
+  const auto output = state.BeginOutput(41);
+  ASSERT_TRUE(output);
+  EXPECT_TRUE(output->changed);
+  const auto query = state.BeginQuery(output->generation);
+  ASSERT_TRUE(query);
+  EXPECT_TRUE(state.MarkReady(output->generation, *query));
+  const auto snapshot = state.GetSnapshot();
+  EXPECT_EQ(snapshot.outputGlobalName, 41U);
+  EXPECT_EQ(snapshot.outputLifetimeGeneration, output->generation);
+  EXPECT_EQ(snapshot.queryGeneration, *query);
+  EXPECT_EQ(snapshot.status, WaylandCurrentOutputCapabilityQueryStatus::READY);
+}
+
+TEST(TestWaylandCurrentOutputCapabilityQueryState, SameOutputRequeryKeepsPhysicalLifetime)
+{
+  CWaylandCurrentOutputCapabilityQueryState state;
+  const auto first = state.BeginOutput(42);
+  ASSERT_TRUE(first);
+  const auto q1 = state.BeginQuery(first->generation);
+  ASSERT_TRUE(q1);
+  ASSERT_TRUE(state.MarkReady(first->generation, *q1));
+  const auto same = state.BeginOutput(42);
+  ASSERT_TRUE(same);
+  EXPECT_FALSE(same->changed);
+  EXPECT_EQ(same->generation, first->generation);
+  const auto q2 = state.BeginQuery(same->generation);
+  ASSERT_TRUE(q2);
+  EXPECT_GT(*q2, *q1);
+}
+
+TEST(TestWaylandCurrentOutputCapabilityQueryState, PhysicalOutputChangeCreatesNewLifetime)
+{
+  CWaylandCurrentOutputCapabilityQueryState state;
+  const auto first = state.BeginOutput(43);
+  ASSERT_TRUE(first);
+  const auto q1 = state.BeginQuery(first->generation);
+  ASSERT_TRUE(q1);
+  const auto second = state.BeginOutput(44);
+  ASSERT_TRUE(second);
+  EXPECT_TRUE(second->changed);
+  EXPECT_GT(second->generation, first->generation);
+  const auto q2 = state.BeginQuery(second->generation);
+  ASSERT_TRUE(q2);
+  EXPECT_GT(*q2, *q1);
+  EXPECT_EQ(state.GetSnapshot().outputGlobalName, 44U);
+}
+
+TEST(TestWaylandCurrentOutputCapabilityQueryState, LateReadyFromSupersededOutputIsRejected)
+{
+  CWaylandCurrentOutputCapabilityQueryState state;
+  const auto first = state.BeginOutput(45);
+  ASSERT_TRUE(first);
+  const auto q1 = state.BeginQuery(first->generation);
+  ASSERT_TRUE(q1);
+  const auto second = state.BeginOutput(46);
+  ASSERT_TRUE(second);
+  const auto q2 = state.BeginQuery(second->generation);
+  ASSERT_TRUE(q2);
+  EXPECT_FALSE(state.MarkReady(first->generation, *q1));
+  EXPECT_TRUE(state.MarkReady(second->generation, *q2));
+}
+
+TEST(TestWaylandCurrentOutputCapabilityQueryState, LateFailureFromOlderQueryIsRejected)
+{
+  CWaylandCurrentOutputCapabilityQueryState state;
+  const auto output = state.BeginOutput(47);
+  ASSERT_TRUE(output);
+  const auto q1 = state.BeginQuery(output->generation);
+  ASSERT_TRUE(q1);
+  const auto q2 = state.BeginQuery(output->generation);
+  ASSERT_TRUE(q2);
+  EXPECT_FALSE(state.MarkFailed(output->generation, *q1));
+  EXPECT_TRUE(state.MarkReady(output->generation, *q2));
+}
+
+TEST(TestWaylandCurrentOutputCapabilityQueryState, RemovalClearsAuthorityAndRejectsLateCallback)
+{
+  CWaylandCurrentOutputCapabilityQueryState state;
+  const auto output = state.BeginOutput(48);
+  ASSERT_TRUE(output);
+  const auto q = state.BeginQuery(output->generation);
+  ASSERT_TRUE(q);
+  EXPECT_TRUE(state.ClearOutput(48));
+  const auto snapshot = state.GetSnapshot();
+  EXPECT_EQ(snapshot.outputGlobalName, 0U);
+  EXPECT_EQ(snapshot.queryGeneration, 0U);
+  EXPECT_EQ(snapshot.status, WaylandCurrentOutputCapabilityQueryStatus::ABSENT);
+  EXPECT_FALSE(state.MarkReady(output->generation, *q));
+  EXPECT_FALSE(state.IsCurrentOutputLifetime(output->generation));
+}
 
 TEST(TestWaylandEglSurfaceCapabilities, InitialStateAndFreshDisplayAreExplicit)
 {
@@ -1121,3 +1219,109 @@ TEST(TestWaylandEglSurfaceCapabilities, PublicationTrustRequiresExactLiveDisplay
   EXPECT_FALSE(publication.IsTrustworthy(display + 1));
 }
 } // namespace KODI::WINDOWING::WAYLAND
+TEST(TestWaylandOutputSurfaceProducer, SelectedConfigDepthUsesMinimumRgbChannel)
+{
+  const auto depth = KODI::WINDOWING::WAYLAND::CWinSystemWaylandEGLContext::ResolveOutputPreparationSurfaceChannelDepth(
+      [](EGLint attribute, EGLint& value)
+      {
+        switch (attribute)
+        {
+          case EGL_RED_SIZE:
+            value = 12;
+            return true;
+          case EGL_GREEN_SIZE:
+            value = 10;
+            return true;
+          case EGL_BLUE_SIZE:
+            value = 11;
+            return true;
+          default:
+            return false;
+        }
+      });
+
+  ASSERT_TRUE(depth.has_value());
+  EXPECT_EQ(*depth, 10);
+}
+
+TEST(TestWaylandOutputSurfaceProducer, SelectedConfigDepthRejectsFailedOrInvalidQuery)
+{
+  EXPECT_FALSE(
+      KODI::WINDOWING::WAYLAND::CWinSystemWaylandEGLContext::ResolveOutputPreparationSurfaceChannelDepth(
+          [](EGLint, EGLint&) { return false; })
+          .has_value());
+
+  EXPECT_FALSE(
+      KODI::WINDOWING::WAYLAND::CWinSystemWaylandEGLContext::ResolveOutputPreparationSurfaceChannelDepth(
+          [](EGLint attribute, EGLint& value)
+          {
+            value = attribute == EGL_GREEN_SIZE ? 0 : 10;
+            return true;
+          })
+          .has_value());
+}
+
+TEST(TestWaylandGuiCompositeProducer, OpenGlAppliedEncodingIsPqOnly)
+{
+  using KODI::VIDEO::GuiCompositeEncoding;
+  using KODI::WINDOWING::WAYLAND::CWinSystemWaylandEGLContextGL;
+
+  EXPECT_EQ(CWinSystemWaylandEGLContextGL::ResolveOutputPreparationGuiEncoding(false),
+            GuiCompositeEncoding::SDR_DIRECT);
+  EXPECT_EQ(CWinSystemWaylandEGLContextGL::ResolveOutputPreparationGuiEncoding(true),
+            GuiCompositeEncoding::SDR_IN_PQ);
+  EXPECT_NE(CWinSystemWaylandEGLContextGL::ResolveOutputPreparationGuiEncoding(true),
+            GuiCompositeEncoding::SDR_IN_HLG);
+}
+
+TEST(TestWaylandCurrentOutputCapabilityQueryState,
+     ProductionRoutingRequeriesSameOutputAndRebindsPhysicalOutputChange)
+{
+  KODI::WINDOWING::WAYLAND::CWaylandCurrentOutputCapabilityQueryState state;
+  std::vector<uint64_t> boundGenerations;
+  std::vector<uint64_t> queriedGenerations;
+
+  KODI::WINDOWING::WAYLAND::WaylandCurrentOutputCapabilityProtocolActions actions;
+  actions.bindCurrentOutput = [&boundGenerations](uint64_t outputLifetimeGeneration)
+  {
+    boundGenerations.push_back(outputLifetimeGeneration);
+    return true;
+  };
+  actions.queryCurrentOutput = [&state, &queriedGenerations](uint64_t outputLifetimeGeneration)
+  {
+    const auto queryGeneration = state.BeginQuery(outputLifetimeGeneration);
+    if (!queryGeneration)
+      return false;
+    queriedGenerations.push_back(*queryGeneration);
+    return true;
+  };
+
+  ASSERT_TRUE(KODI::WINDOWING::WAYLAND::RouteWaylandCurrentOutputCapabilityQuery(state, 66, actions));
+  auto first = state.GetSnapshot();
+  EXPECT_EQ(first.outputGlobalName, 66U);
+  EXPECT_EQ(first.outputLifetimeGeneration, 1U);
+  EXPECT_EQ(first.queryGeneration, 1U);
+  ASSERT_EQ(boundGenerations.size(), 1U);
+  EXPECT_EQ(boundGenerations[0], 1U);
+  ASSERT_EQ(queriedGenerations.size(), 1U);
+  EXPECT_EQ(queriedGenerations[0], 1U);
+
+  ASSERT_TRUE(KODI::WINDOWING::WAYLAND::RouteWaylandCurrentOutputCapabilityQuery(state, 66, actions));
+  auto sameOutput = state.GetSnapshot();
+  EXPECT_EQ(sameOutput.outputGlobalName, 66U);
+  EXPECT_EQ(sameOutput.outputLifetimeGeneration, 1U);
+  EXPECT_EQ(sameOutput.queryGeneration, 2U);
+  EXPECT_EQ(boundGenerations.size(), 1U);
+  ASSERT_EQ(queriedGenerations.size(), 2U);
+  EXPECT_EQ(queriedGenerations[1], 2U);
+
+  ASSERT_TRUE(KODI::WINDOWING::WAYLAND::RouteWaylandCurrentOutputCapabilityQuery(state, 77, actions));
+  auto replacement = state.GetSnapshot();
+  EXPECT_EQ(replacement.outputGlobalName, 77U);
+  EXPECT_EQ(replacement.outputLifetimeGeneration, 2U);
+  EXPECT_EQ(replacement.queryGeneration, 3U);
+  ASSERT_EQ(boundGenerations.size(), 2U);
+  EXPECT_EQ(boundGenerations[1], 2U);
+  ASSERT_EQ(queriedGenerations.size(), 3U);
+  EXPECT_EQ(queriedGenerations[2], 3U);
+}

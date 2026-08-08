@@ -8,6 +8,8 @@
 
 #pragma once
 
+#include "cores/VideoPlayer/VideoOutputPreparationProducer.h"
+
 #include "cores/VideoPlayer/VideoColorRenderRequest.h"
 
 #include "DebugInfo.h"
@@ -244,6 +246,13 @@ public:
   }
   // Bounded ownership query; see the RenderManager ownership-lock contract above.
   virtual KODI::VIDEO::RendererColorCapabilities GetColorCapabilities() const
+  {
+    return {};
+  }
+
+  // Bounded copied producer snapshot; see the ownership-lock contract above.
+  virtual KODI::VIDEO::VideoRenderTargetPreparationProducerSnapshot
+  GetOutputPreparationRenderTargetSnapshot() const
   {
     return {};
   }

@@ -8,6 +8,9 @@
 
 #include "WinSystemWaylandEGLContext.h"
 
+#include <algorithm>
+#include <limits>
+
 #include "Connection.h"
 #include "cores/VideoPlayer/DVDCodecs/DVDFactoryCodec.h"
 #include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h"
@@ -84,6 +87,86 @@ private:
 CWinSystemWaylandEGLContext::CWinSystemWaylandEGLContext()
   : CWinSystemEGL{EGL_PLATFORM_WAYLAND_EXT, "EGL_EXT_platform_wayland"}
 {}
+
+std::optional<uint8_t>
+CWinSystemWaylandEGLContext::ResolveOutputPreparationSurfaceChannelDepth(
+    const std::function<bool(EGLint attribute, EGLint& value)>& query)
+{
+  EGLint red = 0;
+  EGLint green = 0;
+  EGLint blue = 0;
+  if (!query(EGL_RED_SIZE, red) || !query(EGL_GREEN_SIZE, green) ||
+      !query(EGL_BLUE_SIZE, blue))
+  {
+    return std::nullopt;
+  }
+
+  constexpr EGLint maxDepth = std::numeric_limits<uint8_t>::max();
+  if (red <= 0 || green <= 0 || blue <= 0 || red > maxDepth ||
+      green > maxDepth || blue > maxDepth)
+  {
+    return std::nullopt;
+  }
+
+  return static_cast<uint8_t>(std::min({red, green, blue}));
+}
+
+
+KODI::VIDEO::OutputSurfacePreparationProducerSnapshot
+CWinSystemWaylandEGLContext::GetOutputPreparationSurfaceSnapshot() const
+{
+  return m_outputPreparationSurfaceOwner.GetSnapshot();
+}
+
+void CWinSystemWaylandEGLContext::BeginOutputPreparationSurfaceLifetime(
+    KODI::VIDEO::OutputSurfaceEncoding encoding)
+{
+  const auto result = m_outputPreparationSurfaceOwner.BeginPhysicalLifetime(encoding);
+  if (result.status ==
+          KODI::VIDEO::OutputPreparationProducerPublicationStatus::INVALID ||
+      result.status ==
+          KODI::VIDEO::OutputPreparationProducerPublicationStatus::GENERATION_EXHAUSTED)
+  {
+    CLog::Log(LOGERROR,
+              "WAYLAND EGL: failed to begin output-preparation surface lifetime");
+  }
+}
+
+void CWinSystemWaylandEGLContext::PublishOutputPreparationSurfaceAvailable(
+    KODI::VIDEO::OutputSurfaceEncoding encoding,
+    bool hdr)
+{
+  const EGLDisplay display = m_eglContext.GetEGLDisplay();
+  const EGLConfig config = m_eglContext.GetEGLConfig(hdr);
+  const auto channelDepth = ResolveOutputPreparationSurfaceChannelDepth(
+      [display, config](EGLint attribute, EGLint& value)
+      {
+        return display != EGL_NO_DISPLAY && config != EGLConfig{} &&
+               eglGetConfigAttrib(display, config, attribute, &value) == EGL_TRUE;
+      });
+  if (!channelDepth)
+  {
+    CLog::Log(LOGWARNING,
+              "WAYLAND EGL: active surface exists but selected config depth is unavailable");
+    return;
+  }
+
+  const auto range = UseLimitedColor() ? KODI::VIDEO::OutputColorRange::LIMITED
+                                       : KODI::VIDEO::OutputColorRange::FULL;
+  const auto result = m_outputPreparationSurfaceOwner.PublishAvailable(
+      encoding,
+      *channelDepth,
+      range,
+      KODI::VIDEO::OutputPreparationSupport::UNSUPPORTED);
+  if (result.status ==
+          KODI::VIDEO::OutputPreparationProducerPublicationStatus::INVALID ||
+      result.status ==
+          KODI::VIDEO::OutputPreparationProducerPublicationStatus::GENERATION_EXHAUSTED)
+  {
+    CLog::Log(LOGERROR,
+              "WAYLAND EGL: failed to publish active output-preparation surface");
+  }
+}
 
 bool CWinSystemWaylandEGLContext::InitWindowSystemEGL(EGLint renderableType, EGLint apiType)
 {
@@ -163,6 +246,9 @@ bool CWinSystemWaylandEGLContext::CreateNewWindow(const std::string& name,
 
   m_nativeWindow = wayland::egl_window_t{GetMainSurface(), GetBufferSize().Width(), GetBufferSize().Height()};
 
+  BeginOutputPreparationSurfaceLifetime(
+      KODI::VIDEO::OutputSurfaceEncoding::SDR);
+
   // CWinSystemWayland::CreateNewWindow sets internal m_bufferSize
   // to the resolution that should be used for the initial surface size
   // - the compositor might want something other than the resolution given
@@ -183,6 +269,8 @@ bool CWinSystemWaylandEGLContext::CreateNewWindow(const std::string& name,
   }
 
   OnContextCreated();
+  PublishOutputPreparationSurfaceAvailable(
+      KODI::VIDEO::OutputSurfaceEncoding::SDR, false);
 
   // Never enable the vsync of the EGL implementation, we handle that ourselves
   // in WinSystemWayland
@@ -195,6 +283,7 @@ bool CWinSystemWaylandEGLContext::DestroyWindow()
 {
   if (!m_eglContext.DestroySurface())
     return false;
+  static_cast<void>(m_outputPreparationSurfaceOwner.RetirePhysicalLifetime());
   m_nativeWindow = {};
 
   return CWinSystemWaylandImpl::DestroyWindow();
@@ -206,6 +295,7 @@ bool CWinSystemWaylandEGLContext::DestroyWindowSystem()
     return false;
 
   OnContextDestroying();
+  static_cast<void>(m_outputPreparationSurfaceOwner.RetirePhysicalLifetime());
 
   ResetEglSurfaceCapabilities();
   const auto destroyStatus = m_eglContext.Destroy();
@@ -260,6 +350,8 @@ bool CWinSystemWaylandEGLContext::SetVideoOutput(const VideoPicture* videoPictur
   const int bitDepth = videoPicture ? videoPicture->colorBits : 8;
   const int transfer = videoPicture ? videoPicture->color_transfer : AVCOL_TRC_UNSPECIFIED;
   const bool hdr = transfer == AVCOL_TRC_SMPTE2084 || transfer == AVCOL_TRC_ARIB_STD_B67;
+  const auto surfaceEncoding = hdr ? KODI::VIDEO::OutputSurfaceEncoding::PQ
+                                   : KODI::VIDEO::OutputSurfaceEncoding::SDR;
 
   CLog::Log(LOGINFO, "WAYLAND EGL: SetVideoOutput called, bitDepth={}, transfer={}, hdr={}",
             bitDepth, transfer, hdr ? "true" : "false");
@@ -279,6 +371,7 @@ bool CWinSystemWaylandEGLContext::SetVideoOutput(const VideoPicture* videoPictur
   if (!m_eglContext.DestroySurface())
     return false;
 
+  BeginOutputPreparationSurfaceLifetime(surfaceEncoding);
   QueueOutputAuthorityInvalidation(OutputAuthorityInvalidation::SURFACE_REPLACEMENT);
 
   if (!m_eglContext.CreatePlatformSurface(
@@ -298,6 +391,7 @@ bool CWinSystemWaylandEGLContext::SetVideoOutput(const VideoPicture* videoPictur
     return false;
   }
 
+  PublishOutputPreparationSurfaceAvailable(surfaceEncoding, hdr);
   return true;
 }
 

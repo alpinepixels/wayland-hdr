@@ -9,6 +9,11 @@
 #pragma once
 
 #include "EglSurfaceCapabilities.h"
+#include "cores/VideoPlayer/VideoOutputPreparationProducer.h"
+
+#include <cstdint>
+#include <functional>
+#include <optional>
 #include "WinSystemWayland.h"
 #ifdef TARGET_WEBOS
 #include "WinSystemWaylandWebOS.h"
@@ -55,6 +60,11 @@ public:
   bool SetVideoOutput(const VideoPicture* videoPicture) override;
 
   [[nodiscard]] WaylandEglSurfaceCapabilityPublication GetEglSurfaceCapabilities() const;
+  [[nodiscard]] KODI::VIDEO::OutputSurfacePreparationProducerSnapshot
+  GetOutputPreparationSurfaceSnapshot() const override;
+  [[nodiscard]] static std::optional<uint8_t>
+  ResolveOutputPreparationSurfaceChannelDepth(
+      const std::function<bool(EGLint attribute, EGLint& value)>& query);
 
 protected:
   /**
@@ -75,7 +85,13 @@ protected:
 
 private:
   WaylandEglSurfaceCapabilityUpdateStatus ResetEglSurfaceCapabilities();
+  void BeginOutputPreparationSurfaceLifetime(
+      KODI::VIDEO::OutputSurfaceEncoding encoding);
+  void PublishOutputPreparationSurfaceAvailable(
+      KODI::VIDEO::OutputSurfaceEncoding encoding, bool hdr);
 
+  KODI::VIDEO::OutputSurfacePreparationProducerOwner
+      m_outputPreparationSurfaceOwner;
   CWaylandEglSurfaceCapabilityState m_eglSurfaceCapabilities;
   uint64_t m_eglDisplayGeneration{0};
 };

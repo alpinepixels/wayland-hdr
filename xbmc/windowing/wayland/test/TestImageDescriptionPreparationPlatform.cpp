@@ -1,0 +1,505 @@
+/*
+ *  Copyright (C) 2026 Team Kodi
+ *  SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#include "windowing/wayland/ImageDescriptionPreparationPlatform.h"
+
+#include <gtest/gtest.h>
+
+#include <deque>
+#include <memory>
+#include <utility>
+#include <vector>
+
+using namespace KODI::VIDEO;
+using namespace KODI::WINDOWING::WAYLAND;
+
+namespace
+{
+class CFakeExecutor final : public IWaylandImageDescriptionOwnerExecutor
+{
+public:
+  WaylandImageDescriptionOwnerTaskEnqueueResult Enqueue(
+      WaylandImageDescriptionOwnerTask task) override
+  {
+    if (result != WaylandImageDescriptionOwnerTaskEnqueueResult::ACCEPTED)
+      return result;
+    tasks.emplace_back(std::move(task));
+    return result;
+  }
+
+  void ExecuteAll()
+  {
+    while (!tasks.empty())
+    {
+      auto task = std::move(tasks.front());
+      tasks.pop_front();
+      try
+      {
+        task.execute();
+      }
+      catch (...)
+      {
+        task.reconcile();
+      }
+    }
+  }
+
+  WaylandImageDescriptionOwnerTaskEnqueueResult result{
+      WaylandImageDescriptionOwnerTaskEnqueueResult::ACCEPTED};
+  std::deque<WaylandImageDescriptionOwnerTask> tasks;
+};
+
+class CFakeResource final : public IWaylandImageDescriptionPreparationResource
+{
+public:
+  explicit CFakeResource(CWaylandImageDescriptionPreparationCallback callback)
+    : m_callback(std::move(callback))
+  {
+  }
+
+  void ArmCallbacks() override { ++armCount; }
+  void DestroyOnOwnerThread() override { ++destroyCount; }
+  bool ReleaseAfterTerminalFailure() override { return terminalRelease; }
+
+  WaylandImageDescriptionCallbackResult Ready() { return m_callback.Ready(); }
+  WaylandImageDescriptionCallbackResult Failed(
+      WaylandImageDescriptionFailureDisposition disposition =
+          WaylandImageDescriptionFailureDisposition::CLEANUP_REQUIRED)
+  {
+    return m_callback.Failed(disposition);
+  }
+
+  unsigned int armCount{0};
+  unsigned int destroyCount{0};
+  bool terminalRelease{false};
+
+private:
+  CWaylandImageDescriptionPreparationCallback m_callback;
+};
+
+class CFakeBackend final : public IWaylandImageDescriptionPreparationBackend
+{
+public:
+  std::shared_ptr<IWaylandImageDescriptionPreparationResource> Create(
+      const WaylandImageDescriptionPreparationSnapshot&,
+      const CWaylandImageDescriptionPreparationCallback& callback) override
+  {
+    auto resource = std::make_shared<CFakeResource>(callback);
+    resources.emplace_back(resource);
+    return resource;
+  }
+
+  std::vector<std::shared_ptr<CFakeResource>> resources;
+};
+
+class CRecordingCommitter final : public IOutputImageDescriptionPreparationCommitter
+{
+public:
+  OutputImageDescriptionPreparationCommitResult Commit(
+      const OutputImageDescriptionPreparationEvent& event,
+      const OutputImageDescriptionPreparationPublication& publication) override
+  {
+    events.push_back(event);
+    publications.push_back(publication);
+    return forced.value_or(OutputImageDescriptionPreparationCommitResult{
+        OutputImageDescriptionPreparationCommitStatus::PUBLISHED,
+        {OutputPreparationPublicationStatus::PUBLISHED, 1}});
+  }
+
+  std::optional<OutputImageDescriptionPreparationCommitResult> forced;
+  std::vector<OutputImageDescriptionPreparationEvent> events;
+  std::vector<OutputImageDescriptionPreparationPublication> publications;
+};
+
+OutputImageDescriptionPreparationCommand Command(uint64_t requestGeneration = 11)
+{
+  OutputImageDescriptionPreparationCommand command;
+  command.authorization = {OutputAuthorizationOwner::PRESENTATION,
+                           {1, 2, 3},
+                           {1, 4},
+                           5,
+                           6,
+                           7};
+  command.desiredOutput.encoding = OutputEncoding::SDR_BT709;
+  command.desiredOutput.mode = VideoOutputMode::SDR;
+  command.parameters = {OutputSurfaceEncoding::SDR, OutputColorPrimaries::BT709,
+                        OutputColorTransfer::SDR, OutputColorRange::FULL, {}};
+  command.transitionGeneration = 8;
+  command.collectorQualificationGeneration = 9;
+  command.executionContextGeneration = 10;
+  command.requestGeneration = requestGeneration;
+  return command;
+}
+
+struct PlatformFixture
+{
+  PlatformFixture()
+  {
+    EXPECT_TRUE(owner->SetBindingGeneration(21));
+    EXPECT_NE(owner->BeginSurfaceLifetime(), 0U);
+    platform = CWaylandImageDescriptionPreparationPlatform::Create(owner);
+    EXPECT_TRUE(platform);
+    factory = std::make_unique<CWaylandImageDescriptionPreparationFactory>(
+        backend, executor, platform->GetEventDispatcher());
+    platform->BindFactory(factory.get());
+    platform->SetCommitter(committer);
+  }
+
+  ~PlatformFixture()
+  {
+    platform->UnbindFactory(factory.get());
+    factory.reset();
+  }
+
+  std::shared_ptr<CWaylandImageDescriptionPreparationOwner> owner{
+      std::make_shared<CWaylandImageDescriptionPreparationOwner>(31)};
+  std::shared_ptr<CFakeExecutor> executor{std::make_shared<CFakeExecutor>()};
+  CFakeBackend backend;
+  std::shared_ptr<CRecordingCommitter> committer{std::make_shared<CRecordingCommitter>()};
+  std::shared_ptr<CWaylandImageDescriptionPreparationPlatform> platform;
+  std::unique_ptr<CWaylandImageDescriptionPreparationFactory> factory;
+};
+} // namespace
+
+TEST(TestWaylandImageDescriptionPreparationPlatform,
+     ReadyPublishesExactImmutableCommandAndResource)
+{
+  PlatformFixture fixture;
+  const auto command = Command();
+  EXPECT_EQ(fixture.platform->Submit(command),
+            OutputImageDescriptionPreparationSubmissionStatus::ACCEPTED);
+  fixture.executor->ExecuteAll();
+  ASSERT_EQ(fixture.backend.resources.size(), 1U);
+  EXPECT_EQ(fixture.backend.resources.front()->Ready(),
+            WaylandImageDescriptionCallbackResult::ACCEPTED);
+  EXPECT_EQ(fixture.platform->ProcessEvents(4), 1U);
+
+  ASSERT_EQ(fixture.committer->events.size(), 1U);
+  EXPECT_TRUE(HasSameOutputImageDescriptionPreparationCommand(
+      fixture.committer->events.front().command, command));
+  EXPECT_EQ(fixture.committer->events.front().kind,
+            OutputImageDescriptionPreparationEventKind::READY);
+  EXPECT_NE(fixture.committer->events.front().preparedResourceGeneration, 0U);
+  ASSERT_EQ(fixture.committer->publications.size(), 1U);
+  EXPECT_EQ(fixture.committer->publications.front().availability,
+            OutputPreparationAvailability::AVAILABLE);
+  EXPECT_EQ(fixture.committer->publications.front().preparedResourceGeneration,
+            fixture.committer->events.front().preparedResourceGeneration);
+}
+
+TEST(TestWaylandImageDescriptionPreparationPlatform, ExactDuplicateDoesNotCreateAgain)
+{
+  PlatformFixture fixture;
+  const auto command = Command();
+  EXPECT_EQ(fixture.platform->Submit(command),
+            OutputImageDescriptionPreparationSubmissionStatus::ACCEPTED);
+  fixture.executor->ExecuteAll();
+  EXPECT_EQ(fixture.platform->Submit(command),
+            OutputImageDescriptionPreparationSubmissionStatus::DUPLICATE);
+  EXPECT_EQ(fixture.backend.resources.size(), 1U);
+}
+
+TEST(TestWaylandImageDescriptionPreparationPlatform,
+     FailedPublicationIsUnsupportedAndCarriesNoResourceAuthority)
+{
+  PlatformFixture fixture;
+  EXPECT_EQ(fixture.platform->Submit(Command()),
+            OutputImageDescriptionPreparationSubmissionStatus::ACCEPTED);
+  fixture.executor->ExecuteAll();
+  ASSERT_EQ(fixture.backend.resources.size(), 1U);
+  EXPECT_EQ(fixture.backend.resources.front()->Failed(),
+            WaylandImageDescriptionCallbackResult::ACCEPTED);
+  EXPECT_EQ(fixture.platform->ProcessEvents(4), 1U);
+
+  ASSERT_EQ(fixture.committer->events.size(), 1U);
+  EXPECT_EQ(fixture.committer->events.front().kind,
+            OutputImageDescriptionPreparationEventKind::FAILED);
+  ASSERT_EQ(fixture.committer->publications.size(), 1U);
+  EXPECT_EQ(fixture.committer->publications.front().availability,
+            OutputPreparationAvailability::UNSUPPORTED);
+  EXPECT_EQ(fixture.committer->publications.front().preparedResourceGeneration, 0U);
+}
+
+
+TEST(TestWaylandImageDescriptionPreparationPlatform,
+     EquivalentLogicalRequalificationReusesInFlightPhysicalResource)
+{
+  PlatformFixture fixture;
+
+  const auto first = Command(11);
+  auto second = Command(12);
+
+  ++second.authorization.identity.sequence;
+  ++second.authorization.handle.generation;
+  ++second.transitionGeneration;
+  // Pure NEWER stays in the same collector lifetime.
+  EXPECT_EQ(second.collectorQualificationGeneration,
+            first.collectorQualificationGeneration);
+
+  EXPECT_FALSE(HasSameOutputImageDescriptionPreparationCommand(first, second));
+  EXPECT_TRUE(HasSameOutputImageDescriptionContract(first.parameters,
+                                                    second.parameters));
+  EXPECT_EQ(first.desiredOutput.encoding, second.desiredOutput.encoding);
+  EXPECT_EQ(first.desiredOutput.mode, second.desiredOutput.mode);
+  EXPECT_EQ(first.authorization.rendererGeneration,
+            second.authorization.rendererGeneration);
+  EXPECT_EQ(first.authorization.displayGeneration,
+            second.authorization.displayGeneration);
+  EXPECT_EQ(first.authorization.settingsGeneration,
+            second.authorization.settingsGeneration);
+  EXPECT_EQ(first.executionContextGeneration,
+            second.executionContextGeneration);
+
+  ASSERT_EQ(fixture.platform->Submit(first),
+            OutputImageDescriptionPreparationSubmissionStatus::ACCEPTED);
+  fixture.executor->ExecuteAll();
+  ASSERT_EQ(fixture.backend.resources.size(), 1U);
+
+  auto resource = fixture.backend.resources.front();
+  const auto ownerBefore = fixture.owner->GetSnapshot();
+  ASSERT_NE(ownerBefore.preparedResourceGeneration, 0U);
+
+  EXPECT_EQ(fixture.platform->Submit(second),
+            OutputImageDescriptionPreparationSubmissionStatus::ACCEPTED);
+
+  const auto ownerAfterRequalification = fixture.owner->GetSnapshot();
+  EXPECT_EQ(ownerAfterRequalification.preparedResourceGeneration,
+            ownerBefore.preparedResourceGeneration);
+  EXPECT_EQ(ownerAfterRequalification.revocationGeneration,
+            ownerBefore.revocationGeneration);
+  EXPECT_EQ(fixture.backend.resources.size(), 1U);
+  EXPECT_EQ(resource->destroyCount, 0U);
+
+  EXPECT_EQ(resource->Ready(), WaylandImageDescriptionCallbackResult::ACCEPTED);
+  EXPECT_EQ(fixture.platform->ProcessEvents(4), 1U);
+
+  ASSERT_EQ(fixture.committer->events.size(), 1U);
+  EXPECT_TRUE(HasSameOutputImageDescriptionPreparationCommand(
+      fixture.committer->events.front().command, second));
+  EXPECT_EQ(fixture.committer->events.front().preparedResourceGeneration,
+            ownerBefore.preparedResourceGeneration);
+  EXPECT_EQ(fixture.backend.resources.size(), 1U);
+  EXPECT_EQ(resource->destroyCount, 0U);
+}
+
+TEST(TestWaylandImageDescriptionPreparationPlatform,
+     SupersessionRetiresOldResourceBeforeStartingNewCommand)
+{
+  PlatformFixture fixture;
+  const auto first = Command(11);
+  auto second = Command(12);
+  second.transitionGeneration = 12;
+  // Genuine physical contract change; not merely logical requalification.
+  second.parameters.range = OutputColorRange::LIMITED;
+
+  EXPECT_EQ(fixture.platform->Submit(first),
+            OutputImageDescriptionPreparationSubmissionStatus::ACCEPTED);
+  fixture.executor->ExecuteAll();
+  ASSERT_EQ(fixture.backend.resources.size(), 1U);
+  auto oldResource = fixture.backend.resources.front();
+
+  EXPECT_EQ(fixture.platform->Submit(second),
+            OutputImageDescriptionPreparationSubmissionStatus::RETRY_LATER);
+  EXPECT_NE(oldResource->Ready(), WaylandImageDescriptionCallbackResult::ACCEPTED);
+  fixture.executor->ExecuteAll();
+  EXPECT_EQ(oldResource->destroyCount, 1U);
+
+  static_cast<void>(fixture.platform->ProcessEvents(4));
+  fixture.executor->ExecuteAll();
+  ASSERT_EQ(fixture.backend.resources.size(), 2U);
+  EXPECT_EQ(fixture.backend.resources.back()->Ready(),
+            WaylandImageDescriptionCallbackResult::ACCEPTED);
+  EXPECT_EQ(fixture.platform->ProcessEvents(4), 1U);
+  ASSERT_EQ(fixture.committer->events.size(), 1U);
+  EXPECT_TRUE(HasSameOutputImageDescriptionPreparationCommand(
+      fixture.committer->events.front().command, second));
+}
+
+TEST(TestWaylandImageDescriptionPreparationPlatform,
+     CentralStalenessResultPassesThroughHandoff)
+{
+  PlatformFixture fixture;
+  fixture.committer->forced = OutputImageDescriptionPreparationCommitResult{
+      OutputImageDescriptionPreparationCommitStatus::STALE_QUALIFICATION, {}};
+  EXPECT_EQ(fixture.platform->Submit(Command()),
+            OutputImageDescriptionPreparationSubmissionStatus::ACCEPTED);
+  fixture.executor->ExecuteAll();
+  ASSERT_EQ(fixture.backend.resources.size(), 1U);
+  EXPECT_EQ(fixture.backend.resources.front()->Ready(),
+            WaylandImageDescriptionCallbackResult::ACCEPTED);
+  EXPECT_EQ(fixture.platform->ProcessEvents(4), 1U);
+  EXPECT_EQ(fixture.committer->events.size(), 1U);
+}
+
+TEST(TestWaylandImageDescriptionPreparationPlatform,
+     QueuedReadyAfterBindingRemovalIsRejectedBeforeCentralInvalidation)
+{
+  PlatformFixture fixture;
+  EXPECT_EQ(fixture.platform->Submit(Command()),
+            OutputImageDescriptionPreparationSubmissionStatus::ACCEPTED);
+  fixture.executor->ExecuteAll();
+  ASSERT_EQ(fixture.backend.resources.size(), 1U);
+  auto resource = fixture.backend.resources.front();
+
+  EXPECT_EQ(resource->Ready(), WaylandImageDescriptionCallbackResult::ACCEPTED);
+  EXPECT_TRUE(fixture.owner->ClearBindingGeneration(21));
+  EXPECT_EQ(fixture.platform->ProcessEvents(4), 1U);
+  EXPECT_TRUE(fixture.committer->events.empty());
+
+  fixture.executor->ExecuteAll();
+  EXPECT_EQ(resource->destroyCount, 1U);
+  EXPECT_TRUE(fixture.owner->ReleaseCompletedPreparation());
+}
+
+TEST(TestWaylandImageDescriptionPreparationPlatform,
+     QueuedFailedAfterSurfaceEndIsRejectedBeforeCentralInvalidation)
+{
+  PlatformFixture fixture;
+  EXPECT_EQ(fixture.platform->Submit(Command()),
+            OutputImageDescriptionPreparationSubmissionStatus::ACCEPTED);
+  fixture.executor->ExecuteAll();
+  ASSERT_EQ(fixture.backend.resources.size(), 1U);
+  auto resource = fixture.backend.resources.front();
+
+  EXPECT_EQ(resource->Failed(), WaylandImageDescriptionCallbackResult::ACCEPTED);
+  EXPECT_TRUE(fixture.owner->EndSurfaceLifetime());
+  EXPECT_EQ(fixture.platform->ProcessEvents(4), 1U);
+  EXPECT_TRUE(fixture.committer->events.empty());
+
+  fixture.executor->ExecuteAll();
+  EXPECT_EQ(resource->destroyCount, 1U);
+  EXPECT_TRUE(fixture.owner->ReleaseCompletedPreparation());
+}
+
+TEST(TestWaylandImageDescriptionPreparationPlatform,
+     ReconnectRejectsOldQueuedReadyAndWaitsForPhysicalCompletion)
+{
+  PlatformFixture fixture;
+  const auto first = Command(11);
+  auto second = Command(12);
+  second.transitionGeneration = 12;
+
+  EXPECT_EQ(fixture.platform->Submit(first),
+            OutputImageDescriptionPreparationSubmissionStatus::ACCEPTED);
+  fixture.executor->ExecuteAll();
+  ASSERT_EQ(fixture.backend.resources.size(), 1U);
+  auto oldResource = fixture.backend.resources.front();
+  EXPECT_EQ(oldResource->Ready(), WaylandImageDescriptionCallbackResult::ACCEPTED);
+
+  EXPECT_TRUE(fixture.owner->ClearBindingGeneration(21));
+  fixture.platform->UnbindFactory(fixture.factory.get());
+  EXPECT_TRUE(fixture.owner->SetBindingGeneration(22));
+  ASSERT_NE(fixture.owner->BeginSurfaceLifetime(), 0U);
+  fixture.platform->BindFactory(fixture.factory.get());
+
+  EXPECT_EQ(fixture.platform->Submit(second),
+            OutputImageDescriptionPreparationSubmissionStatus::RETRY_LATER);
+  EXPECT_EQ(fixture.platform->ProcessEvents(4), 1U);
+  EXPECT_TRUE(fixture.committer->events.empty());
+  EXPECT_EQ(fixture.backend.resources.size(), 1U);
+
+  fixture.executor->ExecuteAll();
+  EXPECT_EQ(oldResource->destroyCount, 1U);
+  EXPECT_EQ(fixture.platform->ProcessEvents(4), 0U);
+  fixture.executor->ExecuteAll();
+  ASSERT_EQ(fixture.backend.resources.size(), 2U);
+
+  auto newResource = fixture.backend.resources.back();
+  EXPECT_EQ(newResource->Ready(), WaylandImageDescriptionCallbackResult::ACCEPTED);
+  EXPECT_EQ(fixture.platform->ProcessEvents(4), 1U);
+  ASSERT_EQ(fixture.committer->events.size(), 1U);
+  EXPECT_TRUE(HasSameOutputImageDescriptionPreparationCommand(
+      fixture.committer->events.front().command, second));
+  EXPECT_NE(fixture.committer->events.front().preparedResourceGeneration, 0U);
+}
+
+TEST(TestWaylandImageDescriptionPreparationPlatform,
+     SurfaceRecreationCreatesNewPhysicalResourceForSameMetadata)
+{
+  PlatformFixture fixture;
+  const auto first = Command(11);
+  auto second = Command(12);
+  second.transitionGeneration = 12;
+
+  EXPECT_EQ(fixture.platform->Submit(first),
+            OutputImageDescriptionPreparationSubmissionStatus::ACCEPTED);
+  fixture.executor->ExecuteAll();
+  ASSERT_EQ(fixture.backend.resources.size(), 1U);
+  auto firstResource = fixture.backend.resources.front();
+  EXPECT_EQ(firstResource->Ready(), WaylandImageDescriptionCallbackResult::ACCEPTED);
+  EXPECT_EQ(fixture.platform->ProcessEvents(4), 1U);
+  ASSERT_EQ(fixture.committer->events.size(), 1U);
+  const uint64_t firstGeneration =
+      fixture.committer->events.front().preparedResourceGeneration;
+
+  EXPECT_TRUE(fixture.owner->EndSurfaceLifetime());
+  fixture.executor->ExecuteAll();
+  EXPECT_EQ(firstResource->destroyCount, 1U);
+  ASSERT_NE(fixture.owner->BeginSurfaceLifetime(), 0U);
+
+  EXPECT_EQ(fixture.platform->Submit(second),
+            OutputImageDescriptionPreparationSubmissionStatus::ACCEPTED);
+  fixture.executor->ExecuteAll();
+  ASSERT_EQ(fixture.backend.resources.size(), 2U);
+  auto secondResource = fixture.backend.resources.back();
+  EXPECT_EQ(secondResource->Ready(), WaylandImageDescriptionCallbackResult::ACCEPTED);
+  EXPECT_EQ(fixture.platform->ProcessEvents(4), 1U);
+
+  ASSERT_EQ(fixture.committer->events.size(), 2U);
+  EXPECT_NE(fixture.committer->events.back().preparedResourceGeneration,
+            firstGeneration);
+  ASSERT_EQ(fixture.committer->publications.size(), 2U);
+  EXPECT_EQ(fixture.committer->publications.front().encoding,
+            fixture.committer->publications.back().encoding);
+  EXPECT_EQ(fixture.committer->publications.front().primaries,
+            fixture.committer->publications.back().primaries);
+  EXPECT_EQ(fixture.committer->publications.front().transfer,
+            fixture.committer->publications.back().transfer);
+  EXPECT_EQ(fixture.committer->publications.front().range,
+            fixture.committer->publications.back().range);
+}
+
+TEST(TestWaylandImageDescriptionPreparationPlatform,
+     MetadataOnlyReplacementCreatesNewPhysicalResource)
+{
+  PlatformFixture fixture;
+  const auto first = Command(11);
+  auto second = Command(12);
+  second.transitionGeneration = 12;
+  second.parameters.range = OutputColorRange::LIMITED;
+
+  EXPECT_EQ(fixture.platform->Submit(first),
+            OutputImageDescriptionPreparationSubmissionStatus::ACCEPTED);
+  fixture.executor->ExecuteAll();
+  ASSERT_EQ(fixture.backend.resources.size(), 1U);
+  auto firstResource = fixture.backend.resources.front();
+  EXPECT_EQ(firstResource->Ready(), WaylandImageDescriptionCallbackResult::ACCEPTED);
+  EXPECT_EQ(fixture.platform->ProcessEvents(4), 1U);
+  ASSERT_EQ(fixture.committer->events.size(), 1U);
+  const uint64_t firstGeneration =
+      fixture.committer->events.front().preparedResourceGeneration;
+
+  EXPECT_EQ(fixture.platform->Submit(second),
+            OutputImageDescriptionPreparationSubmissionStatus::RETRY_LATER);
+  fixture.executor->ExecuteAll();
+  EXPECT_EQ(firstResource->destroyCount, 1U);
+  EXPECT_EQ(fixture.platform->ProcessEvents(4), 0U);
+  fixture.executor->ExecuteAll();
+  ASSERT_EQ(fixture.backend.resources.size(), 2U);
+
+  auto secondResource = fixture.backend.resources.back();
+  EXPECT_EQ(secondResource->Ready(), WaylandImageDescriptionCallbackResult::ACCEPTED);
+  EXPECT_EQ(fixture.platform->ProcessEvents(4), 1U);
+  ASSERT_EQ(fixture.committer->events.size(), 2U);
+  EXPECT_NE(fixture.committer->events.back().preparedResourceGeneration,
+            firstGeneration);
+  ASSERT_EQ(fixture.committer->publications.size(), 2U);
+  ASSERT_TRUE(fixture.committer->publications.front().range);
+  ASSERT_TRUE(fixture.committer->publications.back().range);
+  EXPECT_EQ(*fixture.committer->publications.front().range,
+            OutputColorRange::FULL);
+  EXPECT_EQ(*fixture.committer->publications.back().range,
+            OutputColorRange::LIMITED);
+}

@@ -116,6 +116,10 @@ struct VideoOutputContractBuildResult
   [[nodiscard]] bool IsValid() const { return status == VideoOutputContractBuildStatus::VALID; }
 };
 
+[[nodiscard]] std::optional<OutputImageDescriptionContract>
+BuildOutputImageDescriptionPreparationContract(const VideoOutputColorState& output,
+                                               OutputColorRange range);
+
 [[nodiscard]] VideoOutputContractBuildResult BuildVideoOutputContracts(
     const VideoOutputPolicyContract& policy, const VideoOutputAdapterPreparation& preparation);
 

@@ -324,6 +324,10 @@ public:
   {
     return m_eglConfig;
   }
+  EGLConfig GetEGLConfig(bool hdr) const
+  {
+    return hdr ? m_eglHDRConfig : m_eglConfig;
+  }
 
   bool BindTextureUploadContext();
   bool UnbindTextureUploadContext();

@@ -8,6 +8,8 @@
 
 #pragma once
 
+#include "cores/VideoPlayer/VideoOutputPreparationProducer.h"
+
 #include "HDRStatus.h"
 #include "OSScreenSaver.h"
 #include "Resolution.h"
@@ -27,6 +29,8 @@
 namespace KODI::VIDEO
 {
 enum class ColorOutputSignalSubmissionStatus;
+class IVideoAuthorityDeferredTarget;
+class IOutputImageDescriptionPreparationPlatform;
 struct VideoOutputColorState;
 }
 
@@ -70,6 +74,7 @@ public:
   {
     PLATFORM_CAPABILITY_LOSS,
     SURFACE_REPLACEMENT,
+    OUTPUT_ADAPTER_CHANGE,
   };
 
   using OutputAuthorityInvalidationHandler =
@@ -209,6 +214,16 @@ public:
   virtual void Unregister(IDispResource *resource) = 0;
   virtual KODI::CSignalRegistration RegisterOnOutputAuthorityInvalidation(
       const OutputAuthorityInvalidationHandler& handler);
+  virtual std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget>
+  GetPreparingResourceAuthorityTarget()
+  {
+    return {};
+  }
+  virtual std::shared_ptr<KODI::VIDEO::IOutputImageDescriptionPreparationPlatform>
+  GetOutputImageDescriptionPreparationPlatform()
+  {
+    return {};
+  }
 
   // render loop
   void RegisterRenderLoop(IRenderLoop *client);
@@ -264,6 +279,17 @@ public:
   virtual HDR_STATUS ToggleHDR() { return HDR_STATUS::HDR_UNSUPPORTED; }
   virtual HDR_STATUS GetOSHDRStatus() { return HDR_STATUS::HDR_UNSUPPORTED; }
   virtual CHDRCapabilities GetDisplayHDRCapabilities() const { return {}; }
+  // Bounded copied producer snapshots. Compatibility window systems report no active facts.
+  virtual KODI::VIDEO::OutputSurfacePreparationProducerSnapshot
+  GetOutputPreparationSurfaceSnapshot() const
+  {
+    return {};
+  }
+  virtual KODI::VIDEO::GuiCompositePreparationProducerSnapshot
+  GetOutputPreparationGuiSnapshot() const
+  {
+    return {};
+  }
   static const char* SETTING_WINSYSTEM_IS_HDR_DISPLAY;
   virtual float GetGuiSdrPeakLuminance() const { return .0f; }
   virtual bool HasSystemSdrPeakLuminance() { return false; }

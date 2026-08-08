@@ -7,6 +7,7 @@
  */
 
 #include "VideoPlayer.h"
+#include "VideoOutputImageDescriptionPreparation.h"
 
 #include "DVDCodecs/DVDCodecUtils.h"
 #include "DVDDemuxers/DVDDemux.h"
@@ -65,9 +66,39 @@
 #include "windowing/Signals.h"
 #include "windowing/WinSystem.h"
 
+namespace
+{
+class CRenderManagerOutputImageDescriptionPreparationCommitter final
+  : public KODI::VIDEO::IOutputImageDescriptionPreparationCommitter
+{
+public:
+  explicit CRenderManagerOutputImageDescriptionPreparationCommitter(CRenderManager& manager)
+    : m_manager(manager)
+  {
+  }
+
+  KODI::VIDEO::OutputImageDescriptionPreparationCommitResult Commit(
+      const KODI::VIDEO::OutputImageDescriptionPreparationEvent& event,
+      const KODI::VIDEO::OutputImageDescriptionPreparationPublication& publication) override
+  {
+    return m_manager.CommitOutputImageDescriptionPreparation(event, publication);
+  }
+
+private:
+  CRenderManager& m_manager;
+};
+} // namespace
+
 struct CVideoPlayer::PlatformAuthorityInvalidationRegistration
 {
   KODI::CSignalRegistration registration;
+  std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget> preparingResourceOwner;
+  std::optional<KODI::VIDEO::VideoAuthorityDeferredRegistrationToken>
+      preparingResourceRegistration;
+  std::shared_ptr<KODI::VIDEO::IOutputImageDescriptionPreparationPlatform>
+      imageDescriptionPreparationPlatform;
+  std::shared_ptr<KODI::VIDEO::IOutputImageDescriptionPreparationCommitter>
+      imageDescriptionPreparationCommitter;
 };
 
 #include <algorithm>
@@ -798,15 +829,60 @@ CVideoPlayer::CVideoPlayer(IPlayerCallback& callback)
                 m_renderManager.NotifyPlatformCapabilityLoss();
               else if (event == CWinSystemBase::OutputAuthorityInvalidation::SURFACE_REPLACEMENT)
                 m_renderManager.NotifySurfaceReplacement();
+              else if (event ==
+                       CWinSystemBase::OutputAuthorityInvalidation::OUTPUT_ADAPTER_CHANGE)
+                m_renderManager.NotifyOutputAdapterChange();
             });
+
+    auto preparingResourceOwner = system->GetPreparingResourceAuthorityTarget();
+    if (preparingResourceOwner)
+    {
+      const auto registration = m_renderManager.RegisterDeferredAuthorityTarget(
+          KODI::VIDEO::VideoAuthorityRevocationTarget::PREPARING_RESOURCE_OWNER,
+          preparingResourceOwner);
+      if (registration.status ==
+              KODI::VIDEO::VideoAuthorityDeferredRegistrationStatus::REGISTERED &&
+          registration.registration)
+      {
+        m_platformAuthorityInvalidationRegistration->preparingResourceOwner =
+            std::move(preparingResourceOwner);
+        m_platformAuthorityInvalidationRegistration->preparingResourceRegistration =
+            *registration.registration;
+      }
+      else
+      {
+        CLog::LogF(LOGERROR,
+                   "PLATFORM-AUTHORITY failed to bind PREPARING_RESOURCE_OWNER status={}",
+                   static_cast<int>(registration.status));
+      }
+    }
+
+
+    auto imageDescriptionPreparationPlatform =
+        system->GetOutputImageDescriptionPreparationPlatform();
+    if (imageDescriptionPreparationPlatform)
+    {
+      auto committer =
+          std::make_shared<CRenderManagerOutputImageDescriptionPreparationCommitter>(
+              m_renderManager);
+      imageDescriptionPreparationPlatform->SetCommitter(committer);
+      m_renderManager.SetOutputImageDescriptionPreparationPlatform(
+          imageDescriptionPreparationPlatform);
+      m_platformAuthorityInvalidationRegistration->imageDescriptionPreparationPlatform =
+          std::move(imageDescriptionPreparationPlatform);
+      m_platformAuthorityInvalidationRegistration->imageDescriptionPreparationCommitter =
+          std::move(committer);
+    }
   }
 }
 
 CVideoPlayer::~CVideoPlayer()
 {
   if (m_platformAuthorityInvalidationRegistration)
-    CLog::LogF(LOGDEBUG, "PLATFORM-AUTHORITY video registration reset");
-  m_platformAuthorityInvalidationRegistration.reset();
+  {
+    CLog::LogF(LOGDEBUG, "PLATFORM-AUTHORITY video signal registration reset");
+    m_platformAuthorityInvalidationRegistration->registration = {};
+  }
 
   if (auto system = CServiceBroker::GetWinSystem(); system != nullptr)
     system->Unregister(this);
@@ -818,6 +894,33 @@ CVideoPlayer::~CVideoPlayer()
   {
     CThread::Sleep(10ms);
   }
+
+  if (m_platformAuthorityInvalidationRegistration &&
+      m_platformAuthorityInvalidationRegistration->imageDescriptionPreparationPlatform)
+  {
+    m_renderManager.SetOutputImageDescriptionPreparationPlatform({});
+    m_platformAuthorityInvalidationRegistration->imageDescriptionPreparationPlatform->SetCommitter(
+        {});
+    m_platformAuthorityInvalidationRegistration->imageDescriptionPreparationCommitter.reset();
+    m_platformAuthorityInvalidationRegistration->imageDescriptionPreparationPlatform.reset();
+  }
+
+  if (m_platformAuthorityInvalidationRegistration &&
+      m_platformAuthorityInvalidationRegistration->preparingResourceRegistration)
+  {
+    const auto result = m_renderManager.UnregisterDeferredAuthorityTarget(
+        *m_platformAuthorityInvalidationRegistration->preparingResourceRegistration);
+    if (result.status !=
+        KODI::VIDEO::VideoAuthorityDeferredUnregistrationStatus::UNREGISTERED)
+    {
+      CLog::LogF(LOGERROR,
+                 "PLATFORM-AUTHORITY failed to unbind PREPARING_RESOURCE_OWNER status={}",
+                 static_cast<int>(result.status));
+    }
+    m_platformAuthorityInvalidationRegistration->preparingResourceRegistration.reset();
+    m_platformAuthorityInvalidationRegistration->preparingResourceOwner.reset();
+  }
+  m_platformAuthorityInvalidationRegistration.reset();
 }
 
 bool CVideoPlayer::OpenFile(const CFileItem& file, const CPlayerOptions &options)

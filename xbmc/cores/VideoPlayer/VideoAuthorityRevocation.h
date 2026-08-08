@@ -108,7 +108,7 @@ enum class VideoAuthorityTargetBindingRequirement
 enum class VideoAuthorityTargetApplicability
 {
   REQUIRED,
-  OPTIONAL,
+  OPTIONAL_TARGET,
 };
 
 struct VideoAuthorityRevocationTargetRule

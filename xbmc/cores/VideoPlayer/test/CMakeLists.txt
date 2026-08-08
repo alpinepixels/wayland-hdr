@@ -10,6 +10,7 @@ set(SOURCES TestAudioFrameAdmission.cpp
             TestVideoColorReconfiguration.cpp
             TestVideoColorRenderRequest.cpp
             TestVideoColorRenderExecution.cpp
+            TestWindowsColorExecution.cpp
             TestVideoColorPolicy.cpp
             TestVideoColorPolicySnapshots.cpp
             TestVideoColorState.cpp

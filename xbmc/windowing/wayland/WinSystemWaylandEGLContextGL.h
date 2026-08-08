@@ -47,6 +47,10 @@ public:
   CRenderSystemBase *GetRenderSystem() override { return this; }
   bool InitWindowSystem() override;
   bool SetGuiCompositing(int colorTransfer) override;
+  KODI::VIDEO::GuiCompositePreparationProducerSnapshot
+  GetOutputPreparationGuiSnapshot() const override;
+  [[nodiscard]] static KODI::VIDEO::GuiCompositeEncoding
+  ResolveOutputPreparationGuiEncoding(bool hdrComposite);
   bool BeginGuiComposite(bool guiWillRender) override;
   void EndGuiComposite() override;
   void CompositeGui() override;
@@ -72,6 +76,14 @@ protected:
   std::unique_ptr<CVaapiProxy, delete_CVaapiProxy> m_vaapiProxy;
 
  private:
+   bool BeginOutputPreparationGuiLifetime(
+       KODI::VIDEO::GuiCompositeEncoding encoding);
+   bool PublishOutputPreparationGuiAvailable(
+       KODI::VIDEO::GuiCompositeEncoding encoding,
+       KODI::VIDEO::OutputColorRange range);
+   void RetireOutputPreparationGuiLifetime();
+   KODI::WINDOWING::GuiSdrPeakLuminance ResolveCurrentGuiSdrPeakLuminance();
+
    // SetGuiCompositing may be called by the video thread. It publishes only
    // the requested contract state; all GL-backed state is applied by the
    // process/render thread in BeginGuiComposite.
@@ -80,6 +92,8 @@ protected:
    // Process/render-thread-owned applied state.
    bool m_guiCompositing{false};
    bool m_compositeShaderAttempted{false};
+   std::optional<KODI::VIDEO::OutputColorRange> m_guiCompositeRange;
+   KODI::VIDEO::GuiCompositePreparationProducerOwner m_outputPreparationGuiOwner;
 
    CFrameBufferObject m_guiFbo;
    int m_guiFboWidth{0};

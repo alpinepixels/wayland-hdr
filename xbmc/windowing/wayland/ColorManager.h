@@ -8,11 +8,16 @@
 
 #pragma once
 
+#include <limits>
+#include <mutex>
+#include <optional>
+
 #include "ColorManagementCapabilities.h"
 #include "cores/VideoPlayer/VideoColorPolicy.h"
 #include "Connection.h"
 #include "utils/HDRCapabilities.h"
 
+#include <chrono>
 #include <functional>
 #include <memory>
 
@@ -21,10 +26,22 @@
 
 struct VideoPicture;
 
+namespace KODI::VIDEO
+{
+class IVideoAuthorityDeferredTarget;
+class IOutputImageDescriptionPreparationPlatform;
+}
+
 namespace KODI::WINDOWING::WAYLAND
 {
 
 class CRegistry;
+class CWaylandImageDescriptionOwnerExecutorAdapter;
+class CWaylandImageDescriptionPreparationBackend;
+class CWaylandImageDescriptionPreparationFactory;
+class CWaylandImageDescriptionPreparationOwner;
+class CWaylandImageDescriptionPreparationPlatform;
+class IWaylandImageDescriptionProtocolObjectFactory;
 
 [[nodiscard]] WaylandColorCapabilityFeature NormalizeCapabilityFeature(
     wayland::color_manager_v1_feature feature);
@@ -52,28 +69,99 @@ struct WaylandColorManagerCallbackBundle
     const WaylandColorCapabilityPublication& previous,
     WaylandColorCapabilityUpdateStatus removalStatus);
 
+
+enum class WaylandCurrentOutputCapabilityQueryStatus
+{
+  ABSENT,
+  QUERYING,
+  READY,
+  FAILED,
+};
+
+struct WaylandCurrentOutputCapabilityQuerySnapshot
+{
+  uint32_t outputGlobalName{0};
+  uint64_t outputLifetimeGeneration{0};
+  uint64_t queryGeneration{0};
+  WaylandCurrentOutputCapabilityQueryStatus status{
+      WaylandCurrentOutputCapabilityQueryStatus::ABSENT};
+};
+
+struct WaylandCurrentOutputCapabilityLifetimeResult
+{
+  uint64_t generation{0};
+  bool changed{false};
+};
+
+class CWaylandCurrentOutputCapabilityQueryState
+{
+public:
+  [[nodiscard]] std::optional<WaylandCurrentOutputCapabilityLifetimeResult>
+  BeginOutput(uint32_t outputGlobalName);
+  [[nodiscard]] std::optional<uint64_t> BeginQuery(uint64_t outputLifetimeGeneration);
+  [[nodiscard]] bool MarkReady(uint64_t outputLifetimeGeneration, uint64_t queryGeneration);
+  [[nodiscard]] bool MarkFailed(uint64_t outputLifetimeGeneration, uint64_t queryGeneration);
+  [[nodiscard]] bool ClearOutput(uint32_t outputGlobalName = 0);
+  [[nodiscard]] bool IsCurrentOutputLifetime(uint64_t outputLifetimeGeneration) const;
+  [[nodiscard]] WaylandCurrentOutputCapabilityQuerySnapshot GetSnapshot() const;
+
+private:
+  mutable std::mutex m_mutex;
+  uint64_t m_lastOutputLifetimeGeneration{0};
+  uint64_t m_lastQueryGeneration{0};
+  WaylandCurrentOutputCapabilityQuerySnapshot m_snapshot;
+};
+
+struct WaylandCurrentOutputCapabilityProtocolActions
+{
+  std::function<bool(uint64_t outputLifetimeGeneration)> bindCurrentOutput;
+  std::function<bool(uint64_t outputLifetimeGeneration)> queryCurrentOutput;
+};
+
+[[nodiscard]] bool RouteWaylandCurrentOutputCapabilityQuery(
+    CWaylandCurrentOutputCapabilityQueryState& state,
+    uint32_t outputGlobalName,
+    const WaylandCurrentOutputCapabilityProtocolActions& actions);
+
 class CColorManager
 {
 public:
   using CapabilityLossHandler = std::function<void()>;
+  using OutputChangeHandler = std::function<void()>;
 
   explicit CColorManager(CConnection& connection,
-                         CapabilityLossHandler capabilityLossHandler = {});
+                         CapabilityLossHandler capabilityLossHandler = {},
+                         OutputChangeHandler outputChangeHandler = {});
   ~CColorManager();
 
   void SetSurface(const wayland::surface_t& surface);
   void UnsetSurface();
+
+  bool SetOutput(uint32_t outputGlobalName, const wayland::output_t& output);
+  bool UnsetOutput(uint32_t outputGlobalName = 0);
+  [[nodiscard]] WaylandCurrentOutputCapabilityQuerySnapshot
+  GetCurrentOutputCapabilityQuerySnapshot() const;
 
   bool SetHDR(const VideoPicture* videoPicture);
   bool SetColorOutputSignal(const KODI::VIDEO::VideoOutputColorState& output);
   bool IsHDRDisplay() const;
   CHDRCapabilities GetDisplayHDRCapabilities() const;
   WaylandColorCapabilityPublication GetColorCapabilityPublication() const;
+  [[nodiscard]] std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget>
+  GetPreparingResourceAuthorityTarget() const;
+  [[nodiscard]] std::shared_ptr<KODI::VIDEO::IOutputImageDescriptionPreparationPlatform>
+  GetOutputImageDescriptionPreparationPlatform() const;
+  size_t ProcessOutputImageDescriptionPreparationEvents(size_t maximumEvents);
+  [[nodiscard]] bool PrepareForOwnerAdmissionClose(std::chrono::milliseconds timeout);
 
 private:
+  bool QueryCurrentOutputImageDescription(uint64_t outputLifetimeGeneration);
+
+  CWaylandCurrentOutputCapabilityQueryState m_currentOutputCapabilityQueryState;
   std::shared_ptr<CWaylandColorCapabilityCallbackState> m_callbackState{
       std::make_shared<CWaylandColorCapabilityCallbackState>()};
   CapabilityLossHandler m_capabilityLossHandler;
+  OutputChangeHandler m_outputChangeHandler;
 
 #ifdef HAS_WAYLAND_COLOR_MANAGEMENT
   void OnColorManagerAdded(uint32_t name, wayland::proxy_t&& proxy);
@@ -86,12 +174,20 @@ private:
 
   CConnection& m_connection;
 
+  std::shared_ptr<CWaylandImageDescriptionPreparationOwner> m_preparationOwner;
+  std::shared_ptr<CWaylandImageDescriptionPreparationPlatform> m_preparationPlatform;
+  std::shared_ptr<CWaylandImageDescriptionOwnerExecutorAdapter> m_preparationOwnerExecutor;
+  std::shared_ptr<IWaylandImageDescriptionProtocolObjectFactory> m_preparationProtocolFactory;
+  std::unique_ptr<CWaylandImageDescriptionPreparationBackend> m_preparationBackend;
+  std::unique_ptr<CWaylandImageDescriptionPreparationFactory> m_preparationFactory;
+
   std::unique_ptr<CRegistry> m_registry;
   uint32_t m_colorManagerGlobalName{0};
   uint64_t m_colorManagerBindingGeneration{0};
   wayland::color_manager_v1_t m_colorManager;
   wayland::color_management_surface_v1_t m_colorManagementSurface;
   wayland::color_management_output_v1_t m_output;
+  wayland::image_description_v1_t m_outputImageDescription;
 #endif
 };
 

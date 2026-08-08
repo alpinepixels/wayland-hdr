@@ -132,7 +132,15 @@ bool IsValid(const OutputImageDescriptionPreparationPublication& value)
 
 bool IsValid(const VideoRenderTargetPreparationPublication& value)
 {
-  return HasCommonValidFields(value) && IsValidEnum(value.encoding) &&
+  // A non-AVAILABLE target carries no exact render-target authority. The
+  // independently-owned producer uses OutputEncoding::INVALID when a physical
+  // target lifetime is retired, while AVAILABLE remains strictly qualified.
+  const bool validEncoding =
+      IsValidEnum(value.encoding) ||
+      (value.availability != OutputPreparationAvailability::AVAILABLE &&
+       value.encoding == OutputEncoding::INVALID);
+
+  return HasCommonValidFields(value) && validEncoding &&
          (!value.range || IsValidEnum(*value.range)) && IsValidEnum(value.format) &&
          IsValidEnum(value.nativeHlg) &&
          (value.availability != OutputPreparationAvailability::AVAILABLE ||
@@ -359,6 +367,29 @@ VideoOutputPreparationResult VideoOutputPreparationCollector::Prepare(
       break;
   }
   return result;
+}
+
+bool VideoOutputPreparationCollector::HasExactRenderTargetQualification(
+    const OutputPresentationAuthorization& authorization,
+    uint64_t executionContextGeneration) const
+{
+  if (!authorization.IsValid() || executionContextGeneration == 0 || !m_target)
+    return false;
+
+  const auto& target = m_target->publication;
+  return target.availability == OutputPreparationAvailability::AVAILABLE &&
+         SameIdentity(target.identity, authorization.identity) &&
+         target.handle == authorization.handle &&
+         target.rendererGeneration == authorization.rendererGeneration &&
+         target.executionContextGeneration == executionContextGeneration;
+}
+
+std::optional<OutputSurfacePreparationPublication>
+VideoOutputPreparationCollector::StoredSurfacePreparation() const
+{
+  if (!m_surface)
+    return std::nullopt;
+  return m_surface->publication;
 }
 
 std::optional<uint64_t>

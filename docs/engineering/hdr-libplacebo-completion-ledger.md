@@ -235,7 +235,7 @@ baseline and does not imply that Phase 1 or any later gate is approved.
 | 3 Metadata semantic separation | Phase 2 complete | `VERIFIED_COMPLETE` | Production separation/tests in `bd454069`, `cd5cf472`, and `71815170`; qualified-candidate observation and HDR10+ ingestion correction on dirty validation candidate at committed HEAD `2f0e20ca6d7ea9fce94a933545eb50ce8f463fca`; genuine ISS application-version-0 production trace reaches `HDR10_PLUS`, qualified processing and `OMITTED_BY_POLICY`; version-1 remains unsupported; Release GL/GLES/GBM/X11 builds; 38/38 FFmpeg-state, 86/86 Phase 2, deterministic 100/100 reset race, 195/195 ownership, 357/357 broader, 47/47 windowing, 64/64 lifecycle, and 38/38 Debug/assert; `/home/dana/kodi-hdr-evidence/phase3-hdr10plus-ingestion-correction-20260803/` | Windows/MSVC unavailable and not counted as passed; interrupted ASan rebuild retained and not counted, with supported Debug/assert lifetime evidence passing | `APPROVED_PHASE_3` | Phase 4 prior gate is now satisfied; no preparation, activation or later-phase claim is implied |
 | 4 Output-control model port | Phases 2-3 complete | `VERIFIED_COMPLETE` | Output model and tests from `c6966079`; production collector ownership and exact current-presentation integration in `3ef8a7b7`; Release Wayland/OpenGL builds; 75/75 pure-model, 33/33 output integration, 195/195 current ownership, 357/357 broader affected, and 4,047/4,047 complete configured tests at `2f0e20ca6d7ea9fce94a933545eb50ce8f463fca`; `/home/dana/Desktop/Kodi-Phase-4-Completion-Evidence.md`; current Phase 3 correction reran the unchanged 195/195 and 357/357 regressions | Production component producers, physical Wayland resources, activation mailboxes and independent renderer execution-context publication remain later-phase work, not Phase 4 requirements | `APPROVED_PHASE_4` | Phase 5 remains independently contradicted; this approval does not authorize Phase 6 |
 | 5 Central revocation fan-out | Phase 4 approved | `VERIFIED_COMPLETE` | Typed target/result model and target-local Slices 5A-5D; deferred-target interfaces and exact registration domains in Slice 5E; Slice 5F manager-owned production registry, exact rule-ordered current/deferred fan-out, typed admission/current-presentation results, callbacks outside manager locks, fail-independent aggregation, validation/summary diagnostics, all eleven production event paths, narrow collector-origin `OUTPUT_ADAPTER_CHANGE` `NO_OBLIGATION`, Release 53/53 focused plus 251/251 regressions plus 4,117/4,117 complete-suite tests, ASan 296/296, TSan 296/296, and relinked runtime target/aggregate diagnostics with five observed production events and zero failed targets | No missing mandatory Phase 5 evidence. Real Phase 6-8 resources, activation mailboxes and active-output owners remain intentionally unbound and report `TARGET_UNAVAILABLE`; they are not Phase 5 requirements. | `APPROVED_PHASE_5` | Phase 6 generation-owned Wayland resource implementation and evidence only; no Phase 6 approval is implied |
-| 6 Generation-owned Wayland resources | Phase 5 complete | `MODEL_ONLY` | Independent generation contract, generic lifetime model and fake handoff tests; Phase 5 now supplies central production registration and revocation fan-out interfaces | Real backend, production factory/owner, surface token, owner executor, authority/collector commit, runtime | Not granted | Phase 6 implementation and evidence collection only; no Phase 7 work or Phase 6 approval is implied |
+| 6 Generation-owned Wayland resources | Phase 5 complete | `VERIFIED_COMPLETE` | Slices 6A-6C qualified: admission-aware owner-task submission and exact cleanup; real retained Wayland `image_description_v1_t` preparation backend; production `CColorManager` ownership with nonzero surface and binding lifetimes; `PREPARING_RESOURCE_OWNER` registration/teardown; immutable S/T/G producer snapshots and post-render orchestration; exact collector publication/semantic/prepared-resource generation separation; equivalent-frame physical resource reuse; reconnect, surface recreation and metadata-only replacement retirement/completion; current physical-output capability re-query with exact output/query generations and stale-callback rejection; Amendment 2 deterministic A-to-same-A-to-B proof plus real-compositor query READY runtime. Final qualified gates: Release full production link, 7/7 current-output tests, 148/148 Phase-6 broad tests, ASan 91/91, TSan 91/91; runtime recorded 1,321 preparation events, 16 output transitions, 17 nonzero physical resource generations versus 786 request generations, zero qualified-path `RoundtripQueue`, and zero fatal diagnostics | No missing mandatory Phase 6 evidence on the available Wayland/OpenGL platform. Live physical HDMI disconnect/reconnect is waived only for the current AMDGPU HDMI FRL environment; deterministic A-to-B current-output re-query proof is not waived and is qualified. Legacy synchronous `CColorManager::SetHDR()` remains outside the qualified Phase-6 preparation path and is later cleanup; surface attachment, activation mailbox ownership, last-known-good restoration and authoritative `SetHDR` replacement remain Phase 7+ work | `APPROVED_PHASE_6` | Phase 7 activation-mailbox implementation/evidence only, beginning from the pinned Phase-6 candidate; do not fold in failure-atomic restoration or later cleanup work |
 | 7 Activation mailboxes | Phase 6 complete | `MODEL_ONLY` | Coordinator activation concepts only | Production surface/image mailboxes and receiver revalidation | Not granted | None |
 | 8 Failure-atomic transitions | Phase 7 complete | `MODEL_ONLY` | Pure coordinator active/restoration concepts | Production activation and last-known-good ownership | Not granted | None |
 | 9 Liveness monitoring | Exact lifecycles in place | `NOT_STARTED` | None | Entire phase | Not granted | None |
@@ -1644,3 +1644,309 @@ Corrected Slice 5F is technically complete.
 Phase 5 is `VERIFIED_COMPLETE` and formally approved as `APPROVED_PHASE_5`.
 Phase 6 is now authorized for generation-owned Wayland resource implementation and
 evidence collection only. Phase 6 is not approved, and Phase 7 remains unauthorized.
+
+<!-- PHASE-6-SLICE-6A-COMPLETION-2026-08-05 -->
+## Phase 6 Slice 6A technical completion — admission-aware preparation ownership
+
+| Field | Record |
+|---|---|
+| Technical status | `VERIFIED_COMPLETE` |
+| Formal Phase 6 status | `IN_PROGRESS` |
+| Formal Phase 6 approval | Not granted |
+| Phase 7 authorization | Not granted |
+| Validation date | 2026-08-05 AEST |
+| Repository | `/home/dana/kodi-wayland-hdr` |
+| Branch | `kodi-hdr06-o01-submission-ownership` |
+| HEAD | `9df98f94a76804f8ed4aac60d6e7c20cdcf86b2b` |
+| Validated pre-ledger candidate diff | `a18967bf7dec743ec6cf4b6cc05ff354713a9c89a02ac6bfe7ffd43ea3ef2804` |
+| Guide SHA-256 | `984857eb6952fc179d25d485047d7ddd7cfbcaf49f8ea270251faf1c79e61e2c` |
+| Ledger SHA-256 before closure | `6504b2d58b2c07c5e71791a4a1e8f5d054982266fceace61d2d96c7fd2e129c8` |
+| Preparation header SHA-256 | `8b3ed9ef0d442d8a9eb35c1942b4e1a2270dafe6001c2cf92154f56df03c50cc` |
+| Preparation implementation SHA-256 | `e9ef75a0194e4f3565edb422d6f3574ce760a19ba31663ad80cd992cfd7f8805` |
+| Preparation tests SHA-256 | `997198fc941ecec84fad1b35f2fd24ca00c19a9eb71a449dacc49d2011aa2c40` |
+| Release implementation gate | `/home/dana/Desktop/Kodi-Phase-6A-Admission-Aware-Preparation-20260805-101033.txt` — SHA-256 `61bf89fcd2acf44e18da1484c496d91b1312992f7f60272dd96a8368ca973b42`; 47/47 focused tests and 47/47 broader Wayland preparation regressions pass |
+| Independent sanitizer gate | `/home/dana/Desktop/Kodi-Phase-6A-Independent-Review-ASAN-TSAN-20260805-101310.txt` — SHA-256 `dc442a12a5f18bd9b3ffd328d3284f6a918b68dfdad96c3b6204f3b8111029b6`; Release 47/47, ASan 47/47 and TSan 47/47 pass with no sanitizer diagnostics |
+| Next permitted action | Phase 6 Slice 6B exact-source reinspection and bounded real Wayland preparation backend plus existing owner-executor adapter implementation; no production target binding, activation work or Phase 6 approval is implied |
+
+### Scope completed
+
+Slice 6A makes the image-description preparation ownership model admission-aware
+before a real Wayland protocol resource is bound. Owner-thread work now has typed
+`ACCEPTED`, `ADMISSION_CLOSED`, `OWNER_UNAVAILABLE` and `INVALID_TASK` outcomes,
+and every accepted task carries both execution and mandatory reconciliation
+work.
+
+Initial callback arming is submitted through the owner executor. A rejected
+initial submission does not commit `preparedResourceGeneration`. Physical
+retirement distinguishes submission rejection, queued cleanup, execution
+failure and exact completion. Rejected or failed cleanup remains visible and
+retryable; it cannot be misreported as physical completion.
+
+The existing terminal-failure and retirement race remains idempotent. Exact
+resource generation, logical preparation state and the independent physical
+completion record remain separate. Late callbacks may reconcile cleanup but
+cannot restore logical authority.
+
+### Verified tests and review
+
+The Release implementation gate builds `kodi-test` and passes 47/47 focused
+preparation, handoff and owner-executor tests plus the same 47/47 broader
+Wayland preparation regression set.
+
+The independent gate reviews the exact three-file diff and passes the focused
+47/47 set under Release, ASan and TSan. No AddressSanitizer,
+ThreadSanitizer, LeakSanitizer or undefined-behaviour diagnostic is reported.
+
+### Preserved boundary
+
+Slice 6A creates no real Wayland image-description object or production backend.
+It does not integrate `CColorManager`, add a surface-lifetime token, adapt the
+production `CWaylandOwnerTaskExecutor`, retain a production preparation owner,
+register `PREPARING_RESOURCE_OWNER`, attach or activate a surface/image
+description, remove the compatibility blocking `SetHDR` path, or perform
+runtime validation.
+
+It adds no Phase 7 surface or image-description activation mailbox and no Phase
+8 active-output/restoration authority. Phase 7 remains unauthorized.
+
+### Gate conclusion
+
+Phase 6 Slice 6A is technically complete.
+
+Phase 6 overall remains `IN_PROGRESS`; approval is not granted. The next
+permitted work is Phase 6 Slice 6B exact-source reinspection and bounded real
+Wayland preparation backend plus existing owner-executor adapter implementation
+only. Production owner registration, activation and later-phase work remain
+outside this closure.
+
+<!-- PHASE-6-SLICE-6B-COMPLETION-2026-08-06 -->
+## Phase 6 Slice 6B technical completion — real preparation backend and owner adapter
+
+| Field | Record |
+|---|---|
+| Technical status | `VERIFIED_COMPLETE` |
+| Formal Phase 6 status | `IN_PROGRESS` |
+| Formal Phase 6 approval | Not granted |
+| Phase 7 authorization | Not granted |
+| Validation date | 2026-08-06 AEST |
+| Repository | `/home/dana/kodi-wayland-hdr` |
+| Branch | `kodi-hdr06-o01-submission-ownership` |
+| HEAD | `9df98f94a76804f8ed4aac60d6e7c20cdcf86b2b` |
+| Validated tracked pre-ledger candidate diff | `85fac7beed8ca5e5b39d94e07ba133944d749c81cf8bdad78b8ee7bca405e950` |
+| Validated complete candidate manifest | `04e4acd6ee3b1cd3109a6ee348b09cf8e27a30355009ac8f09ebc01e5f5a5f03` |
+| Guide SHA-256 | `984857eb6952fc179d25d485047d7ddd7cfbcaf49f8ea270251faf1c79e61e2c` |
+| Ledger SHA-256 before closure | `6a831800ad275f84476d4ba3d896865b6a8e672765a526430d2377a02523d874` |
+| Admission-aware preparation header SHA-256 | `8b3ed9ef0d442d8a9eb35c1942b4e1a2270dafe6001c2cf92154f56df03c50cc` |
+| Admission-aware preparation implementation SHA-256 | `e9ef75a0194e4f3565edb422d6f3574ce760a19ba31663ad80cd992cfd7f8805` |
+| Admission-aware preparation tests SHA-256 | `997198fc941ecec84fad1b35f2fd24ca00c19a9eb71a449dacc49d2011aa2c40` |
+| Wayland production CMake SHA-256 | `76b5c9e662f2da74ca763341fe5a74ef0c38cc1abe9b29e8badb0032c5f47123` |
+| Test CMake SHA-256 | `56cee2e7fa8f208ffb59060e5cc9ae45d8150ae6898eb5ed1a57ea63ee50479f` |
+| Real backend header SHA-256 | `2edf4d0a860a85fede4c707f8219fecf2aa5627d0e9646471fcf128962192bc8` |
+| Real backend implementation SHA-256 | `feacda0243956b05165006d7cdad3dbbe474d3e9a7ed51dc62636123a28f8f3e` |
+| Real backend tests SHA-256 | `7c25fcf400f4edb84dd1ea22f9b10a6e039d278fd7e460088ebe760b7976f0e8` |
+| Release implementation gate | `/home/dana/Desktop/Kodi-Phase-6B-Real-Preparation-Backend-20260806-052925.txt` — SHA-256 `2522dd0a46225097060de3b28d06dc46c2759d2a8429f1393696ff36f3b9aedb`; production/test compilation and both 54/54 Release test gates pass |
+| Independent source/protocol/sanitizer gate | `/home/dana/Desktop/Kodi-Phase-6B-Independent-Review-ASAN-TSAN-20260806-054001.txt` — SHA-256 `e41281cd3f71ed95824e53e9d74b26725507e061bb4704aca17364abe0ed029e`; full Release `kodi-wayland` link SHA-256 `11b393d9890ac17829ab4cecf5dcbb46f697c0d0493c1e00a38dcb8a95b2f842`; Release test SHA-256 `4617e919aff4e2853d0b4b74fbd1d224250f6b642359a7027ad37bdef4039b6d`, ASan test SHA-256 `3305a376927cf07d21e33dca468176b9002d2133eed823196b35cf72f867e790`, TSan test SHA-256 `f28c96a205e4ecb97640297b1bc92215aab2fafc2ce383fa82240297bfc78b4f`; Release, ASan and TSan each pass 54/54 with no sanitizer diagnostics |
+| Ledger-closure preflight | `/home/dana/Desktop/Kodi-Phase-6B-Ledger-Closure-Preflight-20260806-054423.txt` — SHA-256 `ee6945a7f94cb162f005cbe693552e2f7af90270f240f9eb457aefea4b0c04ac`; complete candidate and closure boundary qualified without mutation |
+| Next permitted action | Phase 6 Slice 6C exact-source reinspection for production preparation ownership, nonzero surface-lifetime qualification, `PREPARING_RESOURCE_OWNER` binding and retirement-before-owner-admission-close teardown only; surface attachment, activation, Phase 7 work and Phase 6 approval remain unauthorized |
+
+### Scope completed
+
+Slice 6B adds a stateless production adapter from
+`IWaylandImageDescriptionOwnerExecutor` to the existing
+`CWinEventsWayland::EnqueueOwnerTask` admission, execution and reconciliation
+path. It does not add another queue or event-owner thread.
+
+The real preparation backend builds supported SDR/BT.709, PQ/BT.2020 and
+HLG/BT.2020 parametric descriptions, translates mastering-display primaries,
+mastering luminance, MaxCLL and MaxFALL, and verifies the compositor-advertised
+feature, intent, transfer and primaries capabilities before protocol creation.
+
+The exact `wayland::image_description_v1_t` proxy is retained by the
+generation-qualified physical lifetime. Creation, callback installation and
+destruction occur through accepted owner-thread tasks. `ready` publishes only
+to the exact preparation callback; `failed` records a cleanup-required failure.
+A failed callback or creation exception cannot be reported as physical
+completion while the retained protocol proxy remains owned.
+
+### Verified tests and review
+
+The Release implementation gate compiles the production backend and test source
+and passes 54/54 focused tests plus the same 54/54 broader Wayland
+image-description and owner-task regression set.
+
+The independent gate reviews the exact source, CMake integration and generated
+Wayland protocol contract, links the complete Release `kodi-wayland`
+executable, and passes the 54-test set under Release, ASan and TSan. No
+AddressSanitizer, ThreadSanitizer, LeakSanitizer or undefined-behaviour
+diagnostic is reported.
+
+### Preserved boundary
+
+Slice 6B does not instantiate the backend or factory in `CColorManager`, retain
+a production preparation owner, publish or validate a nonzero surface-lifetime
+token, register `PREPARING_RESOURCE_OWNER`, attach an image description to a
+surface, activate a prepared resource, or alter the blocking compatibility
+`SetHDR` path.
+
+It does not correct teardown ordering. Retirement-before-owner-admission-close
+remains a Slice 6C requirement. It adds no Phase 7 surface/image activation
+mailbox and no Phase 8 active-output or restoration authority. Phase 7 remains
+unauthorized.
+
+### Gate conclusion
+
+Phase 6 Slice 6B is technically complete.
+
+Phase 6 overall remains `IN_PROGRESS`; approval is not granted. The next
+permitted work is a separate Slice 6C exact-source reinspection for production
+preparation ownership, nonzero surface-lifetime qualification,
+`PREPARING_RESOURCE_OWNER` binding and retirement-before-owner-admission-close
+teardown only. Surface attachment, activation and later-phase work remain
+outside this closure.
+
+<!-- PHASE-6-SLICE-6C1-COMPLETION-2026-08-06 -->
+## Phase 6 Slice 6C-1 technical completion — production preparation ownership, authority binding and pre-close cleanup
+
+| Field | Record |
+|---|---|
+| Technical status | `VERIFIED_COMPLETE` |
+| Formal Phase 6 status | `IN_PROGRESS` |
+| Formal Phase 6 approval | Not granted |
+| Phase 7 authorization | Not granted |
+| Validation date | 2026-08-06 AEST |
+| Repository | `/home/dana/kodi-wayland-hdr` |
+| Branch | `kodi-hdr06-o01-submission-ownership` |
+| HEAD | `9df98f94a76804f8ed4aac60d6e7c20cdcf86b2b` |
+| Validated tracked pre-ledger candidate diff | `3dcdbff77a865e0c8cf1a1ac00ca3493ca2d082142ecda70ace5e0f80cb052ac` |
+| Validated complete pre-ledger candidate manifest | `64553de1d510d8209af166f3b7522e4313bfbee384e8eda397a3e1a2cc04317c` |
+| Guide SHA-256 | `984857eb6952fc179d25d485047d7ddd7cfbcaf49f8ea270251faf1c79e61e2c` |
+| Ledger SHA-256 before closure | `6d4397902fb42bdef78cae993b0770b1b20cb64e1960d0ad9f4501b1a39bbde6` |
+| VideoPlayer bridge SHA-256 | `61a277a7d6acb0c6328c31e5210bf3b80ab5ea257fe303b9669ce3b1d630018f` |
+| Generic WinSystem bridge SHA-256 | `d35286ba07600348eaf2ad511eea877417193b5bbcc7ca1f9748fac96d12fde7` |
+| Wayland WinSystem header SHA-256 | `9192e14f6894dafa2d61fde365e4bc63379688bcfc1667db1f9c10b8218abbac` |
+| Wayland WinSystem implementation SHA-256 | `83a52d7292222cdc23d01f2ae1b861d466d3a9ace0ac7be5601118ab3ead0d18` |
+| ColorManager header SHA-256 | `a31f841abfe50bd78f100773d2aeb6d3722ce339975873a01c225fe1ea5d61d7` |
+| ColorManager implementation SHA-256 | `005c429485038363db39d256454e6dd28ff072eb6349ff1d4fe1e19d0364ccb0` |
+| Production owner header SHA-256 | `48e4948c259777115cb9b16654e096fac77de9e34128762a762ff47808af175d` |
+| Production owner implementation SHA-256 | `dffcb1879f11a87bdc4342013a03a4bf61d12fb699fd691eeeeba104edba53dc` |
+| Production owner tests SHA-256 | `7bbbc5d2647be8f8950074f01cffe1143002738df25b0be24aed35a84bd9073b` |
+| Wayland production CMake SHA-256 | `6c0f2404b14c49c205037842e49aca65353359f108dfa7dc96218e38483da81f` |
+| Test CMake SHA-256 | `6237c6dd18613142588136630f2a18f9184f2dae86fadb43db708828ed9c2ca2` |
+| Initial implementation gate | `/home/dana/Desktop/Kodi-Phase-6C1-Ownership-Binding-Teardown-20260806-063654.txt` — SHA-256 `99e8483a75e6f82c8d7e7ddff855eb21651fe581cb6df65febe8e20093b3ddf6`; initial production ownership/binding/teardown implementation compiled and passed its selected 48/48 Release tests |
+| Corrective Release gate | `/home/dana/Desktop/Kodi-Phase-6C1-Ownership-Binding-Teardown-Correction-20260806-065006.txt` — SHA-256 `933a0b5128e7959b70df4a9c45e2cb94fc0e9bf25889e89d369a9e15e930981a`; corrected surface reopening, retained retryable binding cleanup and unique owner identity; full Release `kodi-wayland` SHA-256 `c3e30de43226670db1a33a8ed1b6f71e9fcd67b92ff845b89feb2c4d6be53f9a`; complete focused set passed 71/71 |
+| Independent source/sanitizer gate | `/home/dana/Desktop/Kodi-Phase-6C1-Independent-Review-ASAN-TSAN-20260806-070132.txt` — SHA-256 `a07d54e37f1a7cfdd34710206f613ff50f38b0b13c3acc45abb977d93b6f3dc7`; independent source/boundary review passed; Release test SHA-256 `7bbb8b7d6978179ed105faf83515d519fc892428fcf93057f4840fed87e681fb`, ASan test SHA-256 `d610c681b4e88ce5ccdcb32b4425d57b2fc46d82d841dd60c7cfb4cae1bb08a7`, TSan test SHA-256 `7f71d2fc5f2c68ad6a5570f05ccfc798ec44a69c0912a8edd9b0f5c1d5263003`; Release, ASan and TSan each passed 71/71 with no sanitizer diagnostics |
+| Ledger-closure preflight | `/home/dana/Desktop/Kodi-Phase-6C1-Ledger-Closure-Preflight-20260806-071232.txt` — SHA-256 `3be6ec9e7d22c3f3961e5c4f0101200d5f72dbbf3bf602dbe246e0e8d6886c3e`; exact candidate, evidence set and closure boundary qualified without mutation |
+| Next permitted action | Phase 6 Slice 6C-2 exact-source reinspection and bounded implementation of the immutable Wayland image-description preparation command plus READY/FAILED collector handoff only; surface attachment, activation, Phase 7 work and Phase 6 approval remain unauthorized |
+
+### Scope completed
+
+Slice 6C-1 instantiates the real Wayland image-description preparation runtime in
+`CColorManager` and binds its production `PREPARING_RESOURCE_OWNER` target through
+the existing `CVideoPlayer` to `CRenderManager` registration lifetime. The
+windowing layer does not depend on RenderManager internals, and explicit
+unregistration occurs before the bridge lifetime ends.
+
+The Wayland preparation owner allocates a monotonically nonzero owner-local
+surface-lifetime token and keeps binding, surface, revocation, transition,
+renderer, display, settings and collector qualifications independent. Default
+production owner identities are nonzero and unique.
+
+Binding replacement or removal requests retirement without detaching unresolved
+physical cleanup. Rejected owner admission and incomplete destruction remain
+visible and retryable; neither is misreported as completion. Owner admission can
+reopen for a newer surface lifetime only after the previous lifetime has exact
+physical-completion proof.
+
+`DestroyWindow()` now dispatches the central surface-replacement revocation,
+retires the retained preparation and proves physical completion before clearing
+the color-management surface and before `CWinEventsWayland::SetDisplay(nullptr)`
+closes owner-task admission. Failure to prove cleanup is surfaced instead of
+silently closing admission over a live preparation.
+
+### Verified tests and review
+
+The corrected Release gate links the complete `kodi-wayland` executable and runs
+all seven intended owner, protocol-backend, handoff, owner-executor,
+WinEvents-owner-task and RenderManager-authority suites. The focused set passes
+71/71.
+
+The independent gate reviews the exact source and phase boundary, links the full
+Release executable, and passes the same 71-test set under Release, AddressSanitizer
+and ThreadSanitizer. No AddressSanitizer, ThreadSanitizer, LeakSanitizer or
+undefined-behaviour diagnostic is reported.
+
+### Preserved boundary
+
+Slice 6C-1 does not create or submit the immutable production preparation command
+that starts a Wayland image-description preparation, and it does not connect
+READY/FAILED callbacks to the RenderManager collector. Those remain Slice 6C-2.
+
+It does not attach an image description to a surface, activate a prepared
+resource, add a surface/image-description activation mailbox, register
+`ACTIVE_OUTPUT_RESOURCE_OWNER`, add last-known-good restoration authority, or
+replace the blocking compatibility `SetHDR` path. It performs no playback runtime
+validation and grants no Phase 7 authorization.
+
+### Gate conclusion
+
+Phase 6 Slice 6C-1 is technically complete.
+
+Phase 6 overall remains `IN_PROGRESS`; approval is not granted. Phase 7 remains
+unauthorized. The next permitted work is the separately inspected and bounded
+Slice 6C-2 preparation-command and READY/FAILED collector-handoff implementation
+only.
+
+<!-- PHASE-6-SLICE-6C2-COMPLETION-2026-08-06 -->
+
+## Phase 6 Slice 6C-2 technical completion — immutable preparation command and READY/FAILED collector handoff
+
+| Field | Status |
+|---|---|
+| Technical status | `VERIFIED_COMPLETE` |
+| Formal Phase 6 status | `IN_PROGRESS` |
+| Formal Phase 6 approval | Not granted |
+| Phase 7 authorization | Not granted |
+| Candidate HEAD | `9df98f94a76804f8ed4aac60d6e7c20cdcf86b2b` |
+| Pre-closure tracked candidate SHA-256 | `c186d8ac684e36e44bb70d060702ba36eebea88914c1ddb2bf5373d9ec806656` |
+| Pre-closure complete Slice 6C-2 manifest SHA-256 | `30a988969409d5ced9feaf5f1baa327038d7015ca6e25bd715e1399b02bd766e` |
+| Pre-closure non-ledger candidate SHA-256 | `24a44e02d7c86498905c3ba0bb88528f61ef72cde1010ead6d18c7cc053f9edc` |
+| Release `kodi-wayland` SHA-256 | `39b61a1ff6d7e307e940d15bc498ff7c23452f04365aa288bffab002ac34f13a` |
+| Release `kodi-test` SHA-256 | `67174d18583a93428d1874aa2b61ab39ebc37b3c35efa0638285f99260ff8e0d` |
+| ASAN `kodi-test` SHA-256 | `f6cf4f53017ae18118a95cb2c9b7a716bae16dd6fd7d3b7d3a4b5486eda8f513` |
+| TSAN `kodi-test` SHA-256 | `bcfba552d869662849c64f2813c9c8c671d532ce1757511bfdf97be653103ce8` |
+
+### Verified scope
+
+- Added a separate immutable pre-result image-description preparation command. It carries exact current output authorization, desired output colour state, image-description contract, output-transition generation, collector qualification generation, renderer execution-context generation and an independent request generation.
+- RenderManager snapshots and validates command prerequisites under `m_presentlock`, submits the immutable command to the platform outside that lock, and retains exact command identity for later result qualification.
+- Added the production Wayland preparation platform. It captures current binding generation, surface-lifetime token and owner revocation generation at admission; validates through `PREPARING_RESOURCE_OWNER`; creates and retains the exact physical image-description preparation; and preserves owner-thread destruction and retryable cleanup obligations.
+- READY and FAILED protocol outcomes are converted to copied handoff events. The event-loop drain forwards them through the generic committer bridge without transferring physical cleanup ownership.
+- RenderManager performs final authorization, request, transition, collector and execution-context revalidation and the collector mutation atomically under the same `m_presentlock`.
+- A current READY event publishes the exact resource-qualified image-description result and permits exact output-adapter preparation promotion. A current FAILED event publishes unsupported status without inventing resource authority.
+- Revoked, stale, superseded or duplicate callbacks cannot repopulate the collector or restore obsolete presentation authority.
+- Production lifetime wiring is present through `CVideoPlayer`, `CWinSystem`, `CWinSystemWayland` and `CColorManager`, including bounded Wayland event-loop draining.
+- Exact regressions cover immutable command propagation, duplicate suppression, READY publication, FAILED publication, supersession retirement, central stale rejection, revocation immediately before READY commit and atomic collector promotion.
+
+### Verification evidence
+
+- Full Release `kodi-wayland` production link: PASS.
+- Focused Release gate: 80/80 tests PASS.
+- Independent exact-source and Phase 7 boundary review: PASS.
+- Independent Release gate: 80/80 tests PASS.
+- Independent ASAN gate: 80/80 tests PASS with no sanitizer diagnostics.
+- Independent TSAN gate: 80/80 tests PASS with no sanitizer diagnostics.
+- `git diff --check`: PASS.
+- HEAD, source, CMake, guide, index, protected untracked files and source untracked files remained preserved throughout the independent gate.
+- No staging, commit, push, checkout, reset, clean, amend, rebase, merge or history rewrite was performed.
+
+### Explicit boundary
+
+This closure does **not** implement or authorize image-description attachment to a surface, surface activation, an activation mailbox, `ACTIVE_OUTPUT_RESOURCE_OWNER`, last-known-good restoration, failure-atomic active-output restoration, blocking `SetHDR` replacement, Phase 7 or Phase 8 work.
+
+Physical resource lifetime remains owned by the preparation owner. Copied READY/FAILED events provide result evidence only and do not own or complete physical cleanup.
+
+Phase 6 remains `IN_PROGRESS / NOT APPROVED`. Phase 7 remains unauthorized.
+
+### Next permitted task
+
+No Phase 7 implementation is authorized by this ledger entry. The next action is an exact-source reinspection and explicit authorization decision for the next bounded Phase 6 slice, while preserving the attachment/activation/restoration boundary.

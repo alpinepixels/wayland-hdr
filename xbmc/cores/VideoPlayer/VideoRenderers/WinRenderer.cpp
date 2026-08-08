@@ -195,6 +195,49 @@ void CWinRenderer::AddVideoPicture(const VideoPicture &picture, int index)
   m_renderer->AddVideoPicture(picture, index);
 }
 
+KODI::VIDEO::RendererColorCapabilities CWinRenderer::GetColorCapabilities() const
+{
+  using namespace KODI::VIDEO;
+
+  // The existing Windows DXVA, pixel-shader and software paths already import
+  // progressive pictures and perform PQ-to-SDR tone mapping. HLG remains
+  // undeclared until derived HDR10 metadata and exact qualified execution are
+  // represented by the output contract.
+  RendererColorCapabilities capabilities;
+  capabilities.sourceImport = SourceImportCapability::PROGRESSIVE_IMPORTABLE;
+  capabilities.dolbyVision = DolbyVisionProcessingCapability::NONE;
+  capabilities.hlg = HlgProcessingCapability::NONE;
+  capabilities.hdr10Plus = Hdr10PlusCapability::NONE;
+  capabilities.pqToneMapping = true;
+  capabilities.nativePlatformPresentation = false;
+  return capabilities;
+}
+
+KODI::VIDEO::ColorOutputSignalSubmissionStatus CWinRenderer::SubmitColorOutputSignal(
+    const KODI::VIDEO::VideoOutputColorState& output)
+{
+  using namespace KODI::VIDEO;
+
+  // The legacy Windows renderer consumes the selected output through the
+  // submitted picture and the existing Windows HDR/swap-chain path. Accept
+  // only output states that path can express truthfully.
+  const bool supportedSdr =
+      output.encoding == OutputEncoding::SDR_BT709 &&
+      output.mode == VideoOutputMode::SDR;
+  const bool supportedPq =
+      output.encoding == OutputEncoding::PQ_BT2020 &&
+      output.mode == VideoOutputMode::HDR_PQ;
+
+  if (supportedSdr || supportedPq)
+    return ColorOutputSignalSubmissionStatus::ACCEPTED;
+
+  CLog::LogF(
+      LOGDEBUG,
+      "COLOR-POLICY Windows compatibility renderer rejected output encoding={} mode={}",
+      static_cast<int>(output.encoding), static_cast<int>(output.mode));
+  return ColorOutputSignalSubmissionStatus::REJECTED;
+}
+
 RendererSubmissionResult CWinRenderer::SubmitVideoPicture(const VideoPicture& picture,
                                                           const RenderFrameHandle& handle)
 {

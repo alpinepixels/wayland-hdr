@@ -223,6 +223,7 @@ CRenderManager::PublishOutputSurfacePreparation(
     uint64_t expectedCollectorQualificationGeneration)
 {
   std::optional<AuthorityRevocationSnapshot> revocation;
+  std::optional<KODI::VIDEO::OutputImageDescriptionPreparationCommand> preparationCommand;
   KODI::VIDEO::OutputPreparationPublicationResult result;
   {
     std::unique_lock lock(m_presentlock);
@@ -237,10 +238,13 @@ CRenderManager::PublishOutputSurfacePreparation(
         result.status == KODI::VIDEO::OutputPreparationPublicationStatus::UNCHANGED)
     {
       revocation = TryPromoteOutputAdapterPreparationLocked();
+      preparationCommand = BuildOutputImageDescriptionPreparationCommandLocked();
     }
   }
   if (revocation)
     ExecuteAuthorityRevocationFanoutUnlocked(*revocation);
+  if (preparationCommand)
+    DispatchOutputImageDescriptionPreparation(*preparationCommand);
   return result;
 }
 
@@ -277,6 +281,7 @@ CRenderManager::PublishVideoRenderTargetPreparation(
     uint64_t expectedCollectorQualificationGeneration)
 {
   std::optional<AuthorityRevocationSnapshot> revocation;
+  std::optional<KODI::VIDEO::OutputImageDescriptionPreparationCommand> preparationCommand;
   KODI::VIDEO::OutputPreparationPublicationResult result;
   {
     std::unique_lock lock(m_presentlock);
@@ -291,10 +296,13 @@ CRenderManager::PublishVideoRenderTargetPreparation(
         result.status == KODI::VIDEO::OutputPreparationPublicationStatus::UNCHANGED)
     {
       revocation = TryPromoteOutputAdapterPreparationLocked();
+      preparationCommand = BuildOutputImageDescriptionPreparationCommandLocked();
     }
   }
   if (revocation)
     ExecuteAuthorityRevocationFanoutUnlocked(*revocation);
+  if (preparationCommand)
+    DispatchOutputImageDescriptionPreparation(*preparationCommand);
   return result;
 }
 
@@ -322,6 +330,348 @@ KODI::VIDEO::OutputPreparationPublicationResult CRenderManager::PublishGuiCompos
   if (revocation)
     ExecuteAuthorityRevocationFanoutUnlocked(*revocation);
   return result;
+}
+
+void CRenderManager::CollectOutputPreparationProducerSnapshotsAfterRender(
+    const PresentationFrame& renderedFrame)
+{
+  using namespace KODI::VIDEO;
+
+  // Producer states copy under their own mutexes. Do not hold m_presentlock
+  // while calling external/windowing/renderer getters.
+  auto* winSystem = CServiceBroker::GetWinSystem();
+  const OutputSurfacePreparationProducerSnapshot surfaceSnapshot =
+      winSystem ? winSystem->GetOutputPreparationSurfaceSnapshot()
+                : OutputSurfacePreparationProducerSnapshot{};
+  const VideoRenderTargetPreparationProducerSnapshot targetSnapshot =
+      m_pRenderer ? m_pRenderer->GetOutputPreparationRenderTargetSnapshot()
+                  : VideoRenderTargetPreparationProducerSnapshot{};
+  const GuiCompositePreparationProducerSnapshot guiSnapshot =
+      winSystem ? winSystem->GetOutputPreparationGuiSnapshot()
+                : GuiCompositePreparationProducerSnapshot{};
+
+  PublishOutputPreparationProducerSnapshotsAfterRender(
+      renderedFrame, surfaceSnapshot, targetSnapshot, guiSnapshot);
+}
+
+void CRenderManager::PublishOutputPreparationProducerSnapshotsAfterRender(
+    const PresentationFrame& renderedFrame,
+    const KODI::VIDEO::OutputSurfacePreparationProducerSnapshot& surfaceSnapshot,
+    const KODI::VIDEO::VideoRenderTargetPreparationProducerSnapshot& targetSnapshot,
+    const KODI::VIDEO::GuiCompositePreparationProducerSnapshot& guiSnapshot)
+{
+  using namespace KODI::VIDEO;
+
+  std::optional<AuthorityRevocationSnapshot> revocation;
+  std::optional<OutputImageDescriptionPreparationCommand> preparationCommand;
+
+  {
+    // One lock makes the copied S/T/G batch exact against one current
+    // presentation and one collector qualification. A concurrent current-frame
+    // or collector-lifetime change cannot interleave individual publications.
+    std::unique_lock lock(m_presentlock);
+
+    const auto current = BuildCurrentOutputAuthorizationCommandLocked(
+        renderedFrame, m_dvdClock.GetTimingSnapshot().timelineGeneration);
+    if (!current)
+      return;
+
+    const uint64_t collectorQualificationGeneration =
+        m_outputPreparationCollectorQualificationGeneration;
+    if (ValidateOutputPreparationCollectorPublicationLocked(
+            collectorQualificationGeneration))
+    {
+      return;
+    }
+
+    const auto accepted =
+        [](const OutputPreparationPublicationResult& result)
+        {
+          return result.status == OutputPreparationPublicationStatus::PUBLISHED ||
+                 result.status == OutputPreparationPublicationStatus::UNCHANGED;
+        };
+
+    bool anyAccepted{false};
+    bool surfaceOrTargetAccepted{false};
+
+    if (surfaceSnapshot.IsValid() &&
+        (m_outputPreparationSurfaceCollection.collectorQualificationGeneration !=
+             collectorQualificationGeneration ||
+         m_outputPreparationSurfaceCollection.producerPublicationGeneration !=
+             surfaceSnapshot.publicationGeneration))
+    {
+      const auto& facts = surfaceSnapshot.facts;
+      const OutputSurfacePreparationPublication publication{
+          surfaceSnapshot.publicationGeneration,
+          facts.availability,
+          facts.encoding,
+          facts.channelDepth,
+          facts.range,
+          facts.nativeHlg};
+      const auto result = m_outputPreparationCollector.PublishSurface(publication);
+      if (accepted(result))
+      {
+        m_outputPreparationSurfaceCollection = {
+            collectorQualificationGeneration, surfaceSnapshot.publicationGeneration};
+        anyAccepted = true;
+        surfaceOrTargetAccepted = true;
+      }
+    }
+
+    if (guiSnapshot.IsValid() &&
+        (m_outputPreparationGuiCollection.collectorQualificationGeneration !=
+             collectorQualificationGeneration ||
+         m_outputPreparationGuiCollection.producerPublicationGeneration !=
+             guiSnapshot.publicationGeneration))
+    {
+      const auto& facts = guiSnapshot.facts;
+      const GuiCompositePreparationPublication publication{
+          guiSnapshot.publicationGeneration,
+          facts.availability,
+          facts.encoding,
+          facts.sdrReferenceWhiteNits,
+          facts.range,
+          facts.nativeHlg};
+      const auto result = m_outputPreparationCollector.PublishGui(publication);
+      if (accepted(result))
+      {
+        m_outputPreparationGuiCollection = {
+            collectorQualificationGeneration, guiSnapshot.publicationGeneration};
+        anyAccepted = true;
+      }
+    }
+
+    if (targetSnapshot.IsValid())
+    {
+      const uint64_t rendererGeneration = current->authorization.rendererGeneration;
+      const bool sameTargetCollection =
+          m_outputPreparationTargetCollection.producerPublicationGeneration != 0 &&
+          m_outputPreparationTargetCollection.collectorQualificationGeneration ==
+              collectorQualificationGeneration &&
+          m_outputPreparationTargetCollection.producerPublicationGeneration ==
+              targetSnapshot.publicationGeneration &&
+          m_outputPreparationTargetCollection.identity.epoch ==
+              renderedFrame.identity.epoch &&
+          m_outputPreparationTargetCollection.identity.sequence ==
+              renderedFrame.identity.sequence &&
+          m_outputPreparationTargetCollection.identity.timelineGeneration ==
+              renderedFrame.identity.timelineGeneration &&
+          m_outputPreparationTargetCollection.handle == renderedFrame.handle &&
+          m_outputPreparationTargetCollection.rendererGeneration == rendererGeneration;
+
+      if (!sameTargetCollection)
+      {
+        if (m_outputPreparationTargetLogicalPublicationGeneration ==
+            std::numeric_limits<uint64_t>::max())
+        {
+          CLog::LogF(LOGERROR,
+                     "OUTPUT-PREPARATION target logical publication generation exhausted "
+                     "identity={}:{}:{} handle={}",
+                     renderedFrame.identity.epoch, renderedFrame.identity.sequence,
+                     renderedFrame.identity.timelineGeneration,
+                     renderedFrame.handle.ToString());
+        }
+        else
+        {
+          const uint64_t logicalPublicationGeneration =
+              m_outputPreparationTargetLogicalPublicationGeneration + 1;
+          const auto& facts = targetSnapshot.facts;
+          const VideoRenderTargetPreparationPublication publication{
+              logicalPublicationGeneration,
+              facts.availability,
+              renderedFrame.identity,
+              renderedFrame.handle,
+              rendererGeneration,
+              facts.executionContextGeneration,
+              facts.encoding,
+              facts.range,
+              facts.allocationWidth,
+              facts.allocationHeight,
+              facts.format,
+              facts.nativeHlg};
+
+          const auto result =
+              m_outputPreparationCollector.PublishRenderTarget(publication);
+          if (accepted(result))
+          {
+            m_outputPreparationTargetLogicalPublicationGeneration =
+                logicalPublicationGeneration;
+            m_outputPreparationTargetCollection = {
+                collectorQualificationGeneration,
+                targetSnapshot.publicationGeneration,
+                renderedFrame.identity,
+                renderedFrame.handle,
+                rendererGeneration};
+            anyAccepted = true;
+            surfaceOrTargetAccepted = true;
+          }
+          else if (result.status == OutputPreparationPublicationStatus::STALE)
+          {
+            // Keep ordering monotonic even if this candidate collided with a
+            // pre-existing higher/equal collector publication. No producer or
+            // physical generation is advanced by this recovery.
+            m_outputPreparationTargetLogicalPublicationGeneration =
+                logicalPublicationGeneration;
+          }
+        }
+      }
+    }
+
+    if (anyAccepted)
+      revocation = TryPromoteOutputAdapterPreparationLocked();
+    if (surfaceOrTargetAccepted)
+      preparationCommand = BuildOutputImageDescriptionPreparationCommandLocked();
+  }
+
+  if (revocation)
+    ExecuteAuthorityRevocationFanoutUnlocked(*revocation);
+  if (preparationCommand)
+    DispatchOutputImageDescriptionPreparation(*preparationCommand);
+}
+
+void CRenderManager::SetOutputImageDescriptionPreparationPlatform(
+    std::weak_ptr<KODI::VIDEO::IOutputImageDescriptionPreparationPlatform> platform)
+{
+  {
+    std::unique_lock lock(m_outputImageDescriptionPreparationPlatformMutex);
+    m_outputImageDescriptionPreparationPlatform = std::move(platform);
+  }
+
+  std::optional<KODI::VIDEO::OutputImageDescriptionPreparationCommand> command;
+  {
+    std::unique_lock lock(m_presentlock);
+    m_lastOutputImageDescriptionPreparationCommand.reset();
+    command = BuildOutputImageDescriptionPreparationCommandLocked();
+  }
+  if (command)
+    DispatchOutputImageDescriptionPreparation(*command);
+}
+
+void CRenderManager::DispatchOutputImageDescriptionPreparation(
+    const KODI::VIDEO::OutputImageDescriptionPreparationCommand& command)
+{
+  std::shared_ptr<KODI::VIDEO::IOutputImageDescriptionPreparationPlatform> platform;
+  {
+    std::unique_lock lock(m_outputImageDescriptionPreparationPlatformMutex);
+    platform = m_outputImageDescriptionPreparationPlatform.lock();
+  }
+  if (!platform)
+    return;
+
+  const auto status = platform->Submit(command);
+  if (status != KODI::VIDEO::OutputImageDescriptionPreparationSubmissionStatus::ACCEPTED &&
+      status != KODI::VIDEO::OutputImageDescriptionPreparationSubmissionStatus::DUPLICATE &&
+      status != KODI::VIDEO::OutputImageDescriptionPreparationSubmissionStatus::RETRY_LATER)
+  {
+    CLog::LogF(LOGWARNING,
+               "OUTPUT-IMAGE-DESCRIPTION preparation submission rejected status={} request={} "
+               "transition={} collector={}",
+               static_cast<int>(status), command.requestGeneration,
+               command.transitionGeneration, command.collectorQualificationGeneration);
+  }
+}
+
+KODI::VIDEO::OutputImageDescriptionPreparationCommitResult
+CRenderManager::CommitOutputImageDescriptionPreparation(
+    const KODI::VIDEO::OutputImageDescriptionPreparationEvent& event,
+    const KODI::VIDEO::OutputImageDescriptionPreparationPublication& publication)
+{
+  using namespace KODI::VIDEO;
+  OutputImageDescriptionPreparationCommitResult commit;
+  std::optional<AuthorityRevocationSnapshot> revocation;
+  {
+    std::unique_lock lock(m_presentlock);
+    if (!event.IsValid() || !m_lastOutputImageDescriptionPreparationCommand)
+      return commit;
+
+    if (event.command.collectorQualificationGeneration !=
+        m_outputPreparationCollectorQualificationGeneration)
+    {
+      commit.status = OutputImageDescriptionPreparationCommitStatus::STALE_QUALIFICATION;
+      return commit;
+    }
+    if (event.command.transitionGeneration !=
+        m_outputAuthorizationMailbox.QualificationGeneration())
+    {
+      commit.status = OutputImageDescriptionPreparationCommitStatus::STALE_TRANSITION;
+      return commit;
+    }
+    if (!HasSameOutputImageDescriptionPreparationCommand(
+            *m_lastOutputImageDescriptionPreparationCommand, event.command))
+    {
+      commit.status = OutputImageDescriptionPreparationCommitStatus::REVOKED;
+      return commit;
+    }
+
+    const auto current = BuildCurrentOutputAuthorizationCommandLocked(
+        GetCurrentPresentation(), m_dvdClock.GetTimingSnapshot().timelineGeneration);
+    const auto surface = m_outputPreparationCollector.StoredSurfacePreparation();
+    const auto executionContext =
+        m_outputPreparationCollector.StoredRenderTargetExecutionContextGeneration();
+    if (!current || !surface || !surface->range || !executionContext)
+    {
+      commit.status = OutputImageDescriptionPreparationCommitStatus::REVOKED;
+      return commit;
+    }
+    const auto parameters = BuildOutputImageDescriptionPreparationContract(
+        current->policy.desiredOutput, *surface->range);
+    if (!parameters)
+    {
+      commit.status = OutputImageDescriptionPreparationCommitStatus::INVALID;
+      return commit;
+    }
+
+    OutputImageDescriptionPreparationCommand expected{
+        current->authorization,
+        current->policy.desiredOutput,
+        *parameters,
+        m_outputAuthorizationMailbox.QualificationGeneration(),
+        m_outputPreparationCollectorQualificationGeneration,
+        *executionContext,
+        event.command.requestGeneration};
+    if (!HasSameOutputImageDescriptionPreparationCommand(expected, event.command))
+    {
+      commit.status = OutputImageDescriptionPreparationCommitStatus::REVOKED;
+      return commit;
+    }
+
+    if ((event.kind == OutputImageDescriptionPreparationEventKind::READY &&
+         (publication.availability != OutputPreparationAvailability::AVAILABLE ||
+          publication.preparedResourceGeneration != event.preparedResourceGeneration)) ||
+        (event.kind == OutputImageDescriptionPreparationEventKind::FAILED &&
+         (publication.availability != OutputPreparationAvailability::UNSUPPORTED ||
+          publication.preparedResourceGeneration != 0)))
+    {
+      commit.status = OutputImageDescriptionPreparationCommitStatus::STALE_RESOURCE;
+      return commit;
+    }
+
+    commit.publicationResult = m_outputPreparationCollector.PublishImageDescription(publication);
+    switch (commit.publicationResult.status)
+    {
+      case OutputPreparationPublicationStatus::PUBLISHED:
+        commit.status = OutputImageDescriptionPreparationCommitStatus::PUBLISHED;
+        revocation = TryPromoteOutputAdapterPreparationLocked();
+        break;
+      case OutputPreparationPublicationStatus::UNCHANGED:
+        commit.status = OutputImageDescriptionPreparationCommitStatus::UNCHANGED;
+        revocation = TryPromoteOutputAdapterPreparationLocked();
+        break;
+      case OutputPreparationPublicationStatus::GENERATION_EXHAUSTED:
+        commit.status = OutputImageDescriptionPreparationCommitStatus::GENERATION_EXHAUSTED;
+        break;
+      case OutputPreparationPublicationStatus::STALE:
+        commit.status = OutputImageDescriptionPreparationCommitStatus::STALE_RESOURCE;
+        break;
+      case OutputPreparationPublicationStatus::INVALID:
+      case OutputPreparationPublicationStatus::LIFECYCLE_CLOSED:
+        commit.status = OutputImageDescriptionPreparationCommitStatus::PUBLICATION_REJECTED;
+        break;
+    }
+  }
+  if (revocation)
+    ExecuteAuthorityRevocationFanoutUnlocked(*revocation);
+  return commit;
 }
 
 // CORRECTED-PHASE-5-SLICE-5F-CENTRAL-FANOUT
@@ -359,6 +709,21 @@ void CRenderManager::NotifyPlatformCapabilityLoss()
          KODI::VIDEO::VideoAuthorityRevocationScope::CURRENT_OUTPUT |
              KODI::VIDEO::VideoAuthorityRevocationScope::OUTPUT_SHADOW |
              KODI::VIDEO::VideoAuthorityRevocationScope::PLATFORM_PREPARATION});
+  }
+  if (revocation)
+    ExecuteAuthorityRevocationFanoutUnlocked(*revocation);
+}
+
+void CRenderManager::NotifyOutputAdapterChange()
+{
+  std::optional<AuthorityRevocationSnapshot> revocation;
+  {
+    std::unique_lock lock(m_presentlock);
+    revocation = BeginAuthorityRevocationLocked(
+        {KODI::VIDEO::VideoAuthorityRevocationEvent::OUTPUT_ADAPTER_CHANGE,
+         KODI::VIDEO::VideoAuthorityRevocationScope::CURRENT_OUTPUT |
+             KODI::VIDEO::VideoAuthorityRevocationScope::OUTPUT_SHADOW |
+             KODI::VIDEO::VideoAuthorityRevocationScope::OUTPUT_TRANSITION});
   }
   if (revocation)
     ExecuteAuthorityRevocationFanoutUnlocked(*revocation);
@@ -2702,6 +3067,74 @@ CRenderManager::TryPromoteOutputAdapterPreparationLocked()
   return PublishOutputAdapterPreparationLocked(prepared.preparation);
 }
 
+std::optional<KODI::VIDEO::OutputImageDescriptionPreparationCommand>
+CRenderManager::BuildOutputImageDescriptionPreparationCommandLocked()
+{
+  using namespace KODI::VIDEO;
+  {
+    std::unique_lock platformLock(m_outputImageDescriptionPreparationPlatformMutex);
+    if (m_outputImageDescriptionPreparationPlatform.expired())
+      return std::nullopt;
+  }
+
+  if (!m_acceptingPresentations ||
+      m_schedulerLifecycle != PresentationLifecycleState::RUNNING)
+  {
+    return std::nullopt;
+  }
+
+  const auto current = BuildCurrentOutputAuthorizationCommandLocked(
+      GetCurrentPresentation(), m_dvdClock.GetTimingSnapshot().timelineGeneration);
+  const auto surface = m_outputPreparationCollector.StoredSurfacePreparation();
+  const auto executionContext =
+      m_outputPreparationCollector.StoredRenderTargetExecutionContextGeneration();
+  if (!current || !surface ||
+      surface->availability != OutputPreparationAvailability::AVAILABLE || !surface->range ||
+      !executionContext ||
+      !m_outputPreparationCollector.HasExactRenderTargetQualification(
+          current->authorization, *executionContext))
+  {
+    return std::nullopt;
+  }
+
+  const auto parameters = BuildOutputImageDescriptionPreparationContract(
+      current->policy.desiredOutput, *surface->range);
+  if (!parameters || parameters->encoding != surface->encoding)
+    return std::nullopt;
+
+  OutputImageDescriptionPreparationCommand command{
+      current->authorization,
+      current->policy.desiredOutput,
+      *parameters,
+      m_outputAuthorizationMailbox.QualificationGeneration(),
+      m_outputPreparationCollectorQualificationGeneration,
+      *executionContext,
+      0};
+  if (!command.transitionGeneration || !command.collectorQualificationGeneration ||
+      !command.executionContextGeneration)
+  {
+    return std::nullopt;
+  }
+
+  if (m_lastOutputImageDescriptionPreparationCommand &&
+      HasSameOutputImageDescriptionPreparationIntent(
+          *m_lastOutputImageDescriptionPreparationCommand, command))
+  {
+    return std::nullopt;
+  }
+  if (m_outputImageDescriptionPreparationRequestGeneration ==
+      std::numeric_limits<uint64_t>::max())
+  {
+    return std::nullopt;
+  }
+
+  command.requestGeneration = ++m_outputImageDescriptionPreparationRequestGeneration;
+  if (!command.IsValid())
+    return std::nullopt;
+  m_lastOutputImageDescriptionPreparationCommand = command;
+  return command;
+}
+
 KODI::VIDEO::CurrentOutputMailboxResult CRenderManager::PublishOutputShadowCommandLocked(
     const KODI::VIDEO::CurrentOutputAuthorizationCommand& command)
 {
@@ -2934,6 +3367,9 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
       PresentBlend(snapshot, clear, flags, alpha);
     else
       PresentSingle(snapshot, clear, flags, alpha);
+
+    // Target producer availability is committed by RenderUpdate/Present*.
+    CollectOutputPreparationProducerSnapshotsAfterRender(snapshot.current);
   }
 
   if (gui)
@@ -4985,6 +5421,9 @@ CRenderManager::SchedulerApplicationResult CRenderManager::ApplySchedulerDecisio
 
   const SchedulerApplicationResult result =
       ApplyValidatedSchedulerDecision(snapshot, decision, revocation);
+  std::optional<KODI::VIDEO::OutputImageDescriptionPreparationCommand> preparationCommand;
+  if (result == SchedulerApplicationResult::APPLIED)
+    preparationCommand = BuildOutputImageDescriptionPreparationCommandLocked();
   const bool acceptedNoAction =
       result == SchedulerApplicationResult::NO_ACTION &&
       (decision.type == PresentationDecisionType::WAIT ||
@@ -5000,6 +5439,8 @@ CRenderManager::SchedulerApplicationResult CRenderManager::ApplySchedulerDecisio
   presentationLock.unlock();
   if (revocation)
     ExecuteAuthorityRevocationFanoutUnlocked(*revocation);
+  if (preparationCommand)
+    DispatchOutputImageDescriptionPreparation(*preparationCommand);
   return result;
 }
 

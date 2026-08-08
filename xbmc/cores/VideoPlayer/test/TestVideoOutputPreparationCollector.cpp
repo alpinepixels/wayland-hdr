@@ -3,6 +3,14 @@
  *  SPDX-License-Identifier: GPL-2.0-or-later
  */
 
+#include "cores/VideoPlayer/VideoOutputPreparationProducer.h"
+#include "cores/VideoPlayer/VideoRenderers/BaseRenderer.h"
+#include "windowing/WinSystem.h"
+
+#include <limits>
+#include <type_traits>
+#include <utility>
+
 #include "cores/VideoPlayer/VideoOutputPreparationCollector.h"
 
 #include <algorithm>
@@ -621,4 +629,464 @@ TEST(TestVideoOutputPreparationCollector, UnavailableComponentsAreTyped)
   }
 }
 
+
+TEST(TestVideoOutputPreparationCollector,
+     ExactFrameRequalificationNeedsLogicalPublicationOrdering)
+{
+  VideoOutputPreparationCollector collector;
+
+  ASSERT_EQ(collector.PublishSurface(Surface()).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  ASSERT_EQ(collector.PublishImageDescription(Metadata()).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  ASSERT_EQ(collector.PublishGui(Gui()).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+
+  const auto first = Target(10, 2, 3);
+  const auto firstResult = collector.PublishRenderTarget(first);
+  ASSERT_EQ(firstResult.status, OutputPreparationPublicationStatus::PUBLISHED);
+  EXPECT_EQ(firstResult.semanticGeneration, 1U);
+  EXPECT_TRUE(
+      collector.Prepare(Authorization(2, 3), PqOutput(), first.executionContextGeneration)
+          .IsValid());
+
+  const auto samePhysicalNewFrameSameOrdering = Target(10, 22, 33);
+  const auto stale =
+      collector.PublishRenderTarget(samePhysicalNewFrameSameOrdering);
+  EXPECT_EQ(stale.status, OutputPreparationPublicationStatus::STALE);
+  EXPECT_EQ(stale.semanticGeneration, 1U);
+
+  EXPECT_TRUE(
+      collector.Prepare(Authorization(2, 3), PqOutput(), first.executionContextGeneration)
+          .IsValid());
+
+  auto samePhysicalNewFrameNewOrdering = samePhysicalNewFrameSameOrdering;
+  samePhysicalNewFrameNewOrdering.publicationGeneration = 11;
+  const auto requalified =
+      collector.PublishRenderTarget(samePhysicalNewFrameNewOrdering);
+
+  // Exact presentation authority changed, but target semantics/physical facts did not.
+  // Collector ordering advances while semantic generation remains stable.
+  EXPECT_EQ(requalified.status, OutputPreparationPublicationStatus::UNCHANGED);
+  EXPECT_EQ(requalified.semanticGeneration, 1U);
+  EXPECT_TRUE(
+      collector
+          .Prepare(Authorization(22, 33), PqOutput(),
+                   samePhysicalNewFrameNewOrdering.executionContextGeneration)
+          .IsValid());
+}
+
+
 } // namespace KODI::VIDEO
+
+
+namespace
+{
+using namespace KODI::VIDEO;
+
+OutputSurfacePreparationProducerFacts ProducerSurfaceFacts()
+{
+  OutputSurfacePreparationProducerFacts facts;
+  facts.availability = OutputPreparationAvailability::AVAILABLE;
+  facts.encoding = OutputSurfaceEncoding::PQ;
+  facts.channelDepth = 10;
+  facts.range = OutputColorRange::FULL;
+  facts.nativeHlg = OutputPreparationSupport::UNSUPPORTED;
+  return facts;
+}
+
+VideoRenderTargetPreparationProducerFacts ProducerTargetFacts()
+{
+  VideoRenderTargetPreparationProducerFacts facts;
+  facts.availability = OutputPreparationAvailability::AVAILABLE;
+  facts.executionContextGeneration = 11;
+  facts.encoding = OutputEncoding::PQ_BT2020;
+  facts.range = OutputColorRange::FULL;
+  facts.allocationWidth = 3840;
+  facts.allocationHeight = 2160;
+  facts.format = VideoRenderTargetFormat::RGBA16_FLOAT;
+  facts.nativeHlg = OutputPreparationSupport::UNSUPPORTED;
+  return facts;
+}
+
+GuiCompositePreparationProducerFacts ProducerGuiFacts()
+{
+  GuiCompositePreparationProducerFacts facts;
+  facts.availability = OutputPreparationAvailability::AVAILABLE;
+  facts.encoding = GuiCompositeEncoding::SDR_IN_PQ;
+  facts.sdrReferenceWhiteNits = 203.0F;
+  facts.range = OutputColorRange::FULL;
+  facts.nativeHlg = OutputPreparationSupport::UNSUPPORTED;
+  return facts;
+}
+} // unnamed namespace
+
+TEST(TestOutputPreparationProducerState, FirstUnchangedAndForcedLifetimeAreIndependent)
+{
+  OutputPreparationProducerState<OutputSurfacePreparationProducerFacts> state;
+  const auto facts = ProducerSurfaceFacts();
+
+  const auto first = state.Publish(facts);
+  EXPECT_EQ(first.status, OutputPreparationProducerPublicationStatus::PUBLISHED);
+  EXPECT_EQ(first.publicationGeneration, 1U);
+  const auto firstSnapshot = state.GetSnapshot();
+  ASSERT_TRUE(firstSnapshot.IsValid());
+  EXPECT_EQ(firstSnapshot.publicationGeneration, 1U);
+
+  const auto unchanged = state.Publish(facts);
+  EXPECT_EQ(unchanged.status, OutputPreparationProducerPublicationStatus::UNCHANGED);
+  EXPECT_EQ(unchanged.publicationGeneration, 1U);
+
+  const auto forced = state.Publish(
+      facts, OutputPreparationProducerPublicationMode::NEW_PHYSICAL_LIFETIME);
+  EXPECT_EQ(forced.status, OutputPreparationProducerPublicationStatus::PUBLISHED);
+  EXPECT_EQ(forced.publicationGeneration, 2U);
+  EXPECT_EQ(state.GetSnapshot().publicationGeneration, 2U);
+}
+
+TEST(TestOutputPreparationProducerState, SemanticChangeAdvancesAndOldCopyRemainsImmutable)
+{
+  OutputPreparationProducerState<VideoRenderTargetPreparationProducerFacts> state;
+  const auto first = state.Publish(ProducerTargetFacts());
+  ASSERT_EQ(first.status, OutputPreparationProducerPublicationStatus::PUBLISHED);
+
+  const auto copied = state.GetSnapshot();
+  ASSERT_TRUE(copied.IsValid());
+  EXPECT_EQ(copied.facts.allocationWidth, 3840U);
+
+  auto resized = ProducerTargetFacts();
+  resized.allocationWidth = 4096;
+  const auto changed = state.Publish(resized);
+  EXPECT_EQ(changed.status, OutputPreparationProducerPublicationStatus::PUBLISHED);
+  EXPECT_EQ(changed.publicationGeneration, 2U);
+  EXPECT_EQ(state.GetSnapshot().facts.allocationWidth, 4096U);
+  EXPECT_EQ(copied.publicationGeneration, 1U);
+  EXPECT_EQ(copied.facts.allocationWidth, 3840U);
+}
+
+TEST(TestOutputPreparationProducerState, InvalidPublicationIsFailureAtomic)
+{
+  OutputPreparationProducerState<GuiCompositePreparationProducerFacts> state;
+  ASSERT_EQ(state.Publish(ProducerGuiFacts()).status,
+            OutputPreparationProducerPublicationStatus::PUBLISHED);
+  const auto before = state.GetSnapshot();
+
+  auto invalid = ProducerGuiFacts();
+  invalid.sdrReferenceWhiteNits = 0.0F;
+  const auto result = state.Publish(invalid);
+  EXPECT_EQ(result.status, OutputPreparationProducerPublicationStatus::INVALID);
+
+  const auto after = state.GetSnapshot();
+  EXPECT_EQ(after.publicationGeneration, before.publicationGeneration);
+  EXPECT_TRUE(after.facts == before.facts);
+}
+
+TEST(TestOutputPreparationProducerState, GenerationExhaustionIsFailureAtomic)
+{
+  OutputPreparationProducerState<OutputSurfacePreparationProducerFacts> state;
+  ASSERT_EQ(state.Publish(ProducerSurfaceFacts()).status,
+            OutputPreparationProducerPublicationStatus::PUBLISHED);
+  state.SetPublicationGenerationForTest(std::numeric_limits<uint64_t>::max());
+  const auto before = state.GetSnapshot();
+
+  auto changed = ProducerSurfaceFacts();
+  changed.channelDepth = 12;
+  const auto result = state.Publish(changed);
+  EXPECT_EQ(result.status,
+            OutputPreparationProducerPublicationStatus::GENERATION_EXHAUSTED);
+  EXPECT_EQ(result.publicationGeneration, std::numeric_limits<uint64_t>::max());
+
+  const auto after = state.GetSnapshot();
+  EXPECT_EQ(after.publicationGeneration, before.publicationGeneration);
+  EXPECT_TRUE(after.facts == before.facts);
+}
+
+TEST(TestOutputPreparationProducerState, BaseInterfacesExposeBoundedCompatibilitySnapshots)
+{
+  static_assert(std::is_same_v<
+                decltype(std::declval<const CBaseRenderer&>()
+                             .GetOutputPreparationRenderTargetSnapshot()),
+                VideoRenderTargetPreparationProducerSnapshot>);
+  static_assert(std::is_same_v<
+                decltype(std::declval<const CWinSystemBase&>()
+                             .GetOutputPreparationSurfaceSnapshot()),
+                OutputSurfacePreparationProducerSnapshot>);
+  static_assert(std::is_same_v<
+                decltype(std::declval<const CWinSystemBase&>()
+                             .GetOutputPreparationGuiSnapshot()),
+                GuiCompositePreparationProducerSnapshot>);
+  SUCCEED();
+}
+TEST(TestOutputPreparationSurfaceOwner, PhysicalReplacementIsIncompleteUntilCommit)
+{
+  using namespace KODI::VIDEO;
+
+  OutputSurfacePreparationProducerOwner owner;
+  const auto first = owner.BeginPhysicalLifetime(OutputSurfaceEncoding::PQ);
+  ASSERT_EQ(first.status, OutputPreparationProducerPublicationStatus::PUBLISHED);
+
+  const auto incomplete = owner.GetSnapshot();
+  ASSERT_TRUE(incomplete.IsValid());
+  EXPECT_EQ(incomplete.facts.availability, OutputPreparationAvailability::INCOMPLETE);
+  EXPECT_EQ(incomplete.facts.encoding, OutputSurfaceEncoding::PQ);
+  EXPECT_FALSE(incomplete.facts.range.has_value());
+
+  const auto available = owner.PublishAvailable(
+      OutputSurfaceEncoding::PQ, 10, OutputColorRange::FULL);
+  ASSERT_EQ(available.status, OutputPreparationProducerPublicationStatus::PUBLISHED);
+  EXPECT_GT(available.publicationGeneration, first.publicationGeneration);
+
+  const auto committed = owner.GetSnapshot();
+  EXPECT_EQ(committed.facts.availability, OutputPreparationAvailability::AVAILABLE);
+  EXPECT_EQ(committed.facts.channelDepth, 10);
+  ASSERT_TRUE(committed.facts.range.has_value());
+  EXPECT_EQ(*committed.facts.range, OutputColorRange::FULL);
+}
+
+TEST(TestOutputPreparationSurfaceOwner, RetirementCannotLeaveOldAvailableFactsCurrent)
+{
+  using namespace KODI::VIDEO;
+
+  OutputSurfacePreparationProducerOwner owner;
+  ASSERT_EQ(owner.BeginPhysicalLifetime(OutputSurfaceEncoding::SDR).status,
+            OutputPreparationProducerPublicationStatus::PUBLISHED);
+  ASSERT_EQ(owner.PublishAvailable(
+                      OutputSurfaceEncoding::SDR, 8, OutputColorRange::LIMITED)
+                .status,
+            OutputPreparationProducerPublicationStatus::PUBLISHED);
+
+  const auto available = owner.GetSnapshot();
+  const auto retired = owner.RetirePhysicalLifetime();
+  ASSERT_EQ(retired.status, OutputPreparationProducerPublicationStatus::PUBLISHED);
+  EXPECT_GT(retired.publicationGeneration, available.publicationGeneration);
+
+  const auto snapshot = owner.GetSnapshot();
+  EXPECT_EQ(snapshot.facts.availability, OutputPreparationAvailability::INCOMPLETE);
+  EXPECT_EQ(snapshot.facts.channelDepth, 0);
+  EXPECT_FALSE(snapshot.facts.range.has_value());
+
+  const auto repeated = owner.RetirePhysicalLifetime();
+  EXPECT_EQ(repeated.status, OutputPreparationProducerPublicationStatus::UNCHANGED);
+  EXPECT_EQ(repeated.publicationGeneration, snapshot.publicationGeneration);
+}
+
+TEST(TestOutputPreparationRenderTargetOwner, PhysicalReplacementIsIncompleteUntilCommit)
+{
+  using namespace KODI::VIDEO;
+
+  VideoRenderTargetPreparationProducerOwner owner;
+  const auto begun = owner.BeginPhysicalLifetime(11, OutputEncoding::PQ_BT2020);
+  ASSERT_EQ(begun.status, OutputPreparationProducerPublicationStatus::PUBLISHED);
+
+  const auto incomplete = owner.GetSnapshot();
+  ASSERT_TRUE(incomplete.IsValid());
+  EXPECT_EQ(incomplete.facts.availability, OutputPreparationAvailability::INCOMPLETE);
+  EXPECT_EQ(incomplete.facts.executionContextGeneration, 11U);
+  EXPECT_EQ(incomplete.facts.encoding, OutputEncoding::PQ_BT2020);
+  EXPECT_EQ(incomplete.facts.allocationWidth, 0U);
+  EXPECT_EQ(incomplete.facts.allocationHeight, 0U);
+  EXPECT_FALSE(incomplete.facts.range.has_value());
+
+  const auto available = owner.PublishAvailable(
+      11, OutputEncoding::PQ_BT2020, OutputColorRange::FULL, 3840, 2160);
+  ASSERT_EQ(available.status, OutputPreparationProducerPublicationStatus::PUBLISHED);
+  EXPECT_GT(available.publicationGeneration, begun.publicationGeneration);
+
+  const auto committed = owner.GetSnapshot();
+  ASSERT_TRUE(committed.IsValid());
+  EXPECT_EQ(committed.facts.availability, OutputPreparationAvailability::AVAILABLE);
+  EXPECT_EQ(committed.facts.executionContextGeneration, 11U);
+  EXPECT_EQ(committed.facts.encoding, OutputEncoding::PQ_BT2020);
+  ASSERT_TRUE(committed.facts.range.has_value());
+  EXPECT_EQ(*committed.facts.range, OutputColorRange::FULL);
+  EXPECT_EQ(committed.facts.allocationWidth, 3840U);
+  EXPECT_EQ(committed.facts.allocationHeight, 2160U);
+  EXPECT_EQ(committed.facts.format, VideoRenderTargetFormat::RGBA16_FLOAT);
+}
+
+TEST(TestOutputPreparationRenderTargetOwner,
+     EquivalentConsecutiveFramesDoNotCreateAnotherPhysicalLifetime)
+{
+  using namespace KODI::VIDEO;
+
+  VideoRenderTargetPreparationProducerOwner owner;
+  ASSERT_EQ(owner.BeginPhysicalLifetime(17, OutputEncoding::PQ_BT2020).status,
+            OutputPreparationProducerPublicationStatus::PUBLISHED);
+  ASSERT_EQ(owner.PublishAvailable(
+                      17, OutputEncoding::PQ_BT2020, OutputColorRange::FULL, 1920, 1080)
+                .status,
+            OutputPreparationProducerPublicationStatus::PUBLISHED);
+
+  const auto first = owner.GetSnapshot();
+  const auto repeated = owner.PublishAvailable(
+      17, OutputEncoding::PQ_BT2020, OutputColorRange::FULL, 1920, 1080);
+  EXPECT_EQ(repeated.status, OutputPreparationProducerPublicationStatus::UNCHANGED);
+  EXPECT_EQ(repeated.publicationGeneration, first.publicationGeneration);
+
+  const auto semanticOnly = owner.PublishAvailable(
+      17, OutputEncoding::SDR_BT709, OutputColorRange::FULL, 1920, 1080);
+  EXPECT_EQ(semanticOnly.status, OutputPreparationProducerPublicationStatus::PUBLISHED);
+  EXPECT_EQ(owner.GetSnapshot().facts.availability, OutputPreparationAvailability::AVAILABLE);
+  EXPECT_EQ(owner.GetSnapshot().facts.executionContextGeneration, 17U);
+  EXPECT_EQ(owner.GetSnapshot().facts.encoding, OutputEncoding::SDR_BT709);
+}
+
+TEST(TestOutputPreparationRenderTargetOwner,
+     ExplicitPhysicalReplacementForcesGenerationWithEqualFacts)
+{
+  using namespace KODI::VIDEO;
+
+  VideoRenderTargetPreparationProducerOwner owner;
+  ASSERT_EQ(owner.BeginPhysicalLifetime(23, OutputEncoding::PQ_BT2020).status,
+            OutputPreparationProducerPublicationStatus::PUBLISHED);
+  ASSERT_EQ(owner.PublishAvailable(
+                      23, OutputEncoding::PQ_BT2020, OutputColorRange::FULL, 3840, 2160)
+                .status,
+            OutputPreparationProducerPublicationStatus::PUBLISHED);
+  const auto first = owner.GetSnapshot();
+
+  const auto replacing = owner.BeginPhysicalLifetime(23, OutputEncoding::PQ_BT2020);
+  ASSERT_EQ(replacing.status, OutputPreparationProducerPublicationStatus::PUBLISHED);
+  EXPECT_GT(replacing.publicationGeneration, first.publicationGeneration);
+  EXPECT_EQ(owner.GetSnapshot().facts.availability, OutputPreparationAvailability::INCOMPLETE);
+
+  const auto replacement = owner.PublishAvailable(
+      23, OutputEncoding::PQ_BT2020, OutputColorRange::FULL, 3840, 2160);
+  EXPECT_EQ(replacement.status, OutputPreparationProducerPublicationStatus::PUBLISHED);
+  EXPECT_EQ(owner.GetSnapshot().facts.availability, OutputPreparationAvailability::AVAILABLE);
+}
+
+TEST(TestOutputPreparationRenderTargetOwner, RetirementClearsExactPhysicalFacts)
+{
+  using namespace KODI::VIDEO;
+
+  VideoRenderTargetPreparationProducerOwner owner;
+  ASSERT_EQ(owner.BeginPhysicalLifetime(29, OutputEncoding::HLG_BT2020).status,
+            OutputPreparationProducerPublicationStatus::PUBLISHED);
+  ASSERT_EQ(owner.PublishAvailable(
+                      29, OutputEncoding::HLG_BT2020, OutputColorRange::FULL, 2560, 1440)
+                .status,
+            OutputPreparationProducerPublicationStatus::PUBLISHED);
+
+  const auto retired = owner.RetirePhysicalLifetime();
+  ASSERT_EQ(retired.status, OutputPreparationProducerPublicationStatus::PUBLISHED);
+
+  const auto snapshot = owner.GetSnapshot();
+  EXPECT_EQ(snapshot.facts.availability, OutputPreparationAvailability::INCOMPLETE);
+  EXPECT_EQ(snapshot.facts.executionContextGeneration, 0U);
+  EXPECT_EQ(snapshot.facts.encoding, OutputEncoding::INVALID);
+  EXPECT_FALSE(snapshot.facts.range.has_value());
+  EXPECT_EQ(snapshot.facts.allocationWidth, 0U);
+  EXPECT_EQ(snapshot.facts.allocationHeight, 0U);
+
+  const auto repeated = owner.RetirePhysicalLifetime();
+  EXPECT_EQ(repeated.status, OutputPreparationProducerPublicationStatus::UNCHANGED);
+  EXPECT_EQ(repeated.publicationGeneration, snapshot.publicationGeneration);
+}
+
+TEST(TestOutputPreparationGuiOwner, PhysicalReplacementIsIncompleteUntilCommit)
+{
+  using namespace KODI::VIDEO;
+
+  GuiCompositePreparationProducerOwner owner;
+  const auto begun = owner.BeginPhysicalLifetime(GuiCompositeEncoding::SDR_IN_PQ);
+  ASSERT_EQ(begun.status, OutputPreparationProducerPublicationStatus::PUBLISHED);
+
+  const auto incomplete = owner.GetSnapshot();
+  ASSERT_TRUE(incomplete.IsValid());
+  EXPECT_EQ(incomplete.facts.availability, OutputPreparationAvailability::INCOMPLETE);
+  EXPECT_EQ(incomplete.facts.encoding, GuiCompositeEncoding::SDR_IN_PQ);
+  EXPECT_EQ(incomplete.facts.sdrReferenceWhiteNits, 0.0F);
+  EXPECT_FALSE(incomplete.facts.range.has_value());
+
+  const auto available = owner.PublishAvailable(
+      GuiCompositeEncoding::SDR_IN_PQ, 203.0F, OutputColorRange::FULL);
+  ASSERT_EQ(available.status, OutputPreparationProducerPublicationStatus::PUBLISHED);
+  EXPECT_GT(available.publicationGeneration, begun.publicationGeneration);
+
+  const auto committed = owner.GetSnapshot();
+  ASSERT_TRUE(committed.IsValid());
+  EXPECT_EQ(committed.facts.availability, OutputPreparationAvailability::AVAILABLE);
+  EXPECT_EQ(committed.facts.encoding, GuiCompositeEncoding::SDR_IN_PQ);
+  EXPECT_FLOAT_EQ(committed.facts.sdrReferenceWhiteNits, 203.0F);
+  ASSERT_TRUE(committed.facts.range.has_value());
+  EXPECT_EQ(*committed.facts.range, OutputColorRange::FULL);
+  EXPECT_EQ(committed.facts.nativeHlg, OutputPreparationSupport::UNSUPPORTED);
+}
+
+TEST(TestOutputPreparationGuiOwner, EquivalentFactsAndSemanticUpdatesRemainIndependent)
+{
+  using namespace KODI::VIDEO;
+
+  GuiCompositePreparationProducerOwner owner;
+  ASSERT_EQ(owner.BeginPhysicalLifetime(GuiCompositeEncoding::SDR_IN_PQ).status,
+            OutputPreparationProducerPublicationStatus::PUBLISHED);
+  ASSERT_EQ(owner.PublishAvailable(
+                      GuiCompositeEncoding::SDR_IN_PQ, 203.0F, OutputColorRange::FULL)
+                .status,
+            OutputPreparationProducerPublicationStatus::PUBLISHED);
+
+  const auto first = owner.GetSnapshot();
+  const auto repeated = owner.PublishAvailable(
+      GuiCompositeEncoding::SDR_IN_PQ, 203.0F, OutputColorRange::FULL);
+  EXPECT_EQ(repeated.status, OutputPreparationProducerPublicationStatus::UNCHANGED);
+  EXPECT_EQ(repeated.publicationGeneration, first.publicationGeneration);
+
+  const auto semantic = owner.PublishAvailable(
+      GuiCompositeEncoding::SDR_IN_PQ, 250.0F, OutputColorRange::FULL);
+  EXPECT_EQ(semantic.status, OutputPreparationProducerPublicationStatus::PUBLISHED);
+  EXPECT_GT(semantic.publicationGeneration, first.publicationGeneration);
+  EXPECT_EQ(owner.GetSnapshot().facts.availability, OutputPreparationAvailability::AVAILABLE);
+  EXPECT_FLOAT_EQ(owner.GetSnapshot().facts.sdrReferenceWhiteNits, 250.0F);
+}
+
+TEST(TestOutputPreparationGuiOwner,
+     ExplicitPhysicalReplacementForcesGenerationWithEqualFacts)
+{
+  using namespace KODI::VIDEO;
+
+  GuiCompositePreparationProducerOwner owner;
+  ASSERT_EQ(owner.BeginPhysicalLifetime(GuiCompositeEncoding::SDR_IN_PQ).status,
+            OutputPreparationProducerPublicationStatus::PUBLISHED);
+  ASSERT_EQ(owner.PublishAvailable(
+                      GuiCompositeEncoding::SDR_IN_PQ, 203.0F, OutputColorRange::FULL)
+                .status,
+            OutputPreparationProducerPublicationStatus::PUBLISHED);
+  const auto first = owner.GetSnapshot();
+
+  const auto replacing = owner.BeginPhysicalLifetime(GuiCompositeEncoding::SDR_IN_PQ);
+  ASSERT_EQ(replacing.status, OutputPreparationProducerPublicationStatus::PUBLISHED);
+  EXPECT_GT(replacing.publicationGeneration, first.publicationGeneration);
+  EXPECT_EQ(owner.GetSnapshot().facts.availability, OutputPreparationAvailability::INCOMPLETE);
+
+  const auto replacement = owner.PublishAvailable(
+      GuiCompositeEncoding::SDR_IN_PQ, 203.0F, OutputColorRange::FULL);
+  EXPECT_EQ(replacement.status, OutputPreparationProducerPublicationStatus::PUBLISHED);
+  EXPECT_EQ(owner.GetSnapshot().facts.availability, OutputPreparationAvailability::AVAILABLE);
+}
+
+TEST(TestOutputPreparationGuiOwner, RetirementClearsExactPhysicalFacts)
+{
+  using namespace KODI::VIDEO;
+
+  GuiCompositePreparationProducerOwner owner;
+  ASSERT_EQ(owner.BeginPhysicalLifetime(GuiCompositeEncoding::SDR_IN_PQ).status,
+            OutputPreparationProducerPublicationStatus::PUBLISHED);
+  ASSERT_EQ(owner.PublishAvailable(
+                      GuiCompositeEncoding::SDR_IN_PQ, 203.0F, OutputColorRange::LIMITED)
+                .status,
+            OutputPreparationProducerPublicationStatus::PUBLISHED);
+
+  const auto retired = owner.RetirePhysicalLifetime();
+  ASSERT_EQ(retired.status, OutputPreparationProducerPublicationStatus::PUBLISHED);
+
+  const auto snapshot = owner.GetSnapshot();
+  EXPECT_EQ(snapshot.facts.availability, OutputPreparationAvailability::INCOMPLETE);
+  EXPECT_EQ(snapshot.facts.encoding, GuiCompositeEncoding::SDR_DIRECT);
+  EXPECT_EQ(snapshot.facts.sdrReferenceWhiteNits, 0.0F);
+  EXPECT_FALSE(snapshot.facts.range.has_value());
+
+  const auto repeated = owner.RetirePhysicalLifetime();
+  EXPECT_EQ(repeated.status, OutputPreparationProducerPublicationStatus::UNCHANGED);
+  EXPECT_EQ(repeated.publicationGeneration, snapshot.publicationGeneration);
+}

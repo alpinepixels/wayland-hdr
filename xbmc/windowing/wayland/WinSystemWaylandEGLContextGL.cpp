@@ -122,7 +122,114 @@ void CWinSystemWaylandEGLContextGL::SetVSyncImpl(bool enable)
 
 void CWinSystemWaylandEGLContextGL::PresentRenderImpl(bool rendered)
 {
+  if (!m_guiCompositing)
+  {
+    const auto range = UseLimitedColor() ? KODI::VIDEO::OutputColorRange::LIMITED
+                                         : KODI::VIDEO::OutputColorRange::FULL;
+    static_cast<void>(PublishOutputPreparationGuiAvailable(
+        ResolveOutputPreparationGuiEncoding(false), range));
+  }
+
   PresentFrame(rendered);
+}
+
+KODI::VIDEO::GuiCompositePreparationProducerSnapshot
+CWinSystemWaylandEGLContextGL::GetOutputPreparationGuiSnapshot() const
+{
+  return m_outputPreparationGuiOwner.GetSnapshot();
+}
+
+KODI::VIDEO::GuiCompositeEncoding
+CWinSystemWaylandEGLContextGL::ResolveOutputPreparationGuiEncoding(bool hdrComposite)
+{
+  // The OpenGL composite shader is the sRGB -> PQ path. HLG is not claimed.
+  return hdrComposite ? KODI::VIDEO::GuiCompositeEncoding::SDR_IN_PQ
+                      : KODI::VIDEO::GuiCompositeEncoding::SDR_DIRECT;
+}
+
+KODI::WINDOWING::GuiSdrPeakLuminance
+CWinSystemWaylandEGLContextGL::ResolveCurrentGuiSdrPeakLuminance()
+{
+  const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+  const auto guiSdrPeak = KODI::WINDOWING::ResolveGuiSdrPeakLuminance(
+      settings->GetBool(CSettings::SETTING_VIDEOSCREEN_USESYSTEMSDRPEAKLUMINANCE),
+      std::nullopt,
+      settings->GetInt(CSettings::SETTING_VIDEOSCREEN_GUISDRPEAKLUMINANCE));
+
+  if (!m_guiSdrPeakDiagnostic || *m_guiSdrPeakDiagnostic != guiSdrPeak)
+  {
+    const char* source =
+        guiSdrPeak.source == KODI::WINDOWING::GuiSdrPeakSource::SYSTEM
+            ? "system"
+            : guiSdrPeak.source == KODI::WINDOWING::GuiSdrPeakSource::USER_SETTING
+                  ? "user-setting"
+                  : "fallback";
+    CLog::Log(LOGDEBUG,
+              "WAYLAND-HDR-GUI-PEAK nits={} normalizedPq={} source={}",
+              guiSdrPeak.nits, guiSdrPeak.normalizedPq, source);
+    m_guiSdrPeakDiagnostic = guiSdrPeak;
+  }
+
+  return guiSdrPeak;
+}
+
+bool CWinSystemWaylandEGLContextGL::BeginOutputPreparationGuiLifetime(
+    KODI::VIDEO::GuiCompositeEncoding encoding)
+{
+  const auto result = m_outputPreparationGuiOwner.BeginPhysicalLifetime(
+      encoding, KODI::VIDEO::OutputPreparationSupport::UNSUPPORTED);
+  if (result.status == KODI::VIDEO::OutputPreparationProducerPublicationStatus::PUBLISHED ||
+      result.status == KODI::VIDEO::OutputPreparationProducerPublicationStatus::UNCHANGED)
+  {
+    return true;
+  }
+
+  CLog::Log(LOGERROR,
+            "WAYLAND EGL GL: GUI producer begin failed status={} "
+            "publicationGeneration={} encoding={}",
+            static_cast<int>(result.status), result.publicationGeneration,
+            static_cast<int>(encoding));
+  return false;
+}
+
+bool CWinSystemWaylandEGLContextGL::PublishOutputPreparationGuiAvailable(
+    KODI::VIDEO::GuiCompositeEncoding encoding,
+    KODI::VIDEO::OutputColorRange range)
+{
+  const auto guiSdrPeak = ResolveCurrentGuiSdrPeakLuminance();
+
+  if (encoding == KODI::VIDEO::GuiCompositeEncoding::SDR_IN_PQ && m_compositeShader)
+    m_compositeShader->SetSdrPeak(guiSdrPeak.normalizedPq);
+
+  const auto result = m_outputPreparationGuiOwner.PublishAvailable(
+      encoding, guiSdrPeak.nits, range,
+      KODI::VIDEO::OutputPreparationSupport::UNSUPPORTED);
+  if (result.status == KODI::VIDEO::OutputPreparationProducerPublicationStatus::PUBLISHED ||
+      result.status == KODI::VIDEO::OutputPreparationProducerPublicationStatus::UNCHANGED)
+  {
+    return true;
+  }
+
+  CLog::Log(LOGERROR,
+            "WAYLAND EGL GL: GUI producer commit failed status={} "
+            "publicationGeneration={} encoding={} referenceWhite={} range={}",
+            static_cast<int>(result.status), result.publicationGeneration,
+            static_cast<int>(encoding), guiSdrPeak.nits, static_cast<int>(range));
+  return false;
+}
+
+void CWinSystemWaylandEGLContextGL::RetireOutputPreparationGuiLifetime()
+{
+  const auto result = m_outputPreparationGuiOwner.RetirePhysicalLifetime();
+  if (result.status == KODI::VIDEO::OutputPreparationProducerPublicationStatus::INVALID ||
+      result.status ==
+          KODI::VIDEO::OutputPreparationProducerPublicationStatus::GENERATION_EXHAUSTED)
+  {
+    CLog::Log(LOGERROR,
+              "WAYLAND EGL GL: GUI producer retirement failed status={} "
+              "publicationGeneration={}",
+              static_cast<int>(result.status), result.publicationGeneration);
+  }
 }
 
 void CWinSystemWaylandEGLContextGL::delete_CVaapiProxy::operator()(CVaapiProxy *p) const
@@ -166,6 +273,9 @@ void CWinSystemWaylandEGLContextGL::OnContextCreated()
   m_guiFboClean = false;
   m_guiWillRender = true;
   m_guiSdrPeakDiagnostic.reset();
+  m_guiCompositeRange.reset();
+  static_cast<void>(BeginOutputPreparationGuiLifetime(
+      ResolveOutputPreparationGuiEncoding(false)));
 
 #ifdef HAVE_LIBPLACEBO
   pl_log_params logParams = {};
@@ -207,6 +317,7 @@ void CWinSystemWaylandEGLContextGL::OnContextDestroying()
   // Retire every compositor object while the old context is still current.
   // Keep m_guiCompositingRequested unchanged: it is the cross-thread contract
   // and will be reapplied by BeginGuiComposite after context creation.
+  RetireOutputPreparationGuiLifetime();
   m_guiFbo.Cleanup();
   m_guiFboWidth = 0;
   m_guiFboHeight = 0;
@@ -214,6 +325,7 @@ void CWinSystemWaylandEGLContextGL::OnContextDestroying()
   m_guiWillRender = true;
   m_compositeShader.reset();
   m_compositeShaderAttempted = false;
+  m_guiCompositeRange.reset();
   m_guiCompositing = false;
   m_guiSdrPeakDiagnostic.reset();
 
@@ -255,6 +367,8 @@ bool CWinSystemWaylandEGLContextGL::BeginGuiComposite(bool guiWillRender)
 
   if (requested != m_guiCompositing)
   {
+    RetireOutputPreparationGuiLifetime();
+
     if (!requested)
     {
       // All GL-backed compositor retirement occurs on the process/render
@@ -265,15 +379,25 @@ bool CWinSystemWaylandEGLContextGL::BeginGuiComposite(bool guiWillRender)
       m_guiFboClean = false;
       m_compositeShader.reset();
       m_compositeShaderAttempted = false;
+      m_guiCompositeRange.reset();
+      m_guiCompositing = false;
+
+      const auto encoding = ResolveOutputPreparationGuiEncoding(false);
+      static_cast<void>(BeginOutputPreparationGuiLifetime(encoding));
+      const auto range = UseLimitedColor() ? KODI::VIDEO::OutputColorRange::LIMITED
+                                           : KODI::VIDEO::OutputColorRange::FULL;
+      static_cast<void>(PublishOutputPreparationGuiAvailable(encoding, range));
     }
     else
     {
       // A new activation receives one compilation attempt. A failed attempt
       // is latched until a later disable/re-enable or context recreation.
       m_compositeShaderAttempted = false;
+      m_guiCompositeRange.reset();
+      m_guiCompositing = true;
+      static_cast<void>(BeginOutputPreparationGuiLifetime(
+          ResolveOutputPreparationGuiEncoding(true)));
     }
-
-    m_guiCompositing = requested;
   }
 
   if (!m_guiCompositing)
@@ -283,8 +407,11 @@ bool CWinSystemWaylandEGLContextGL::BeginGuiComposite(bool guiWillRender)
   {
     m_compositeShaderAttempted = true;
 
+    const auto compositeRange =
+        UseLimitedColor() ? KODI::VIDEO::OutputColorRange::LIMITED
+                          : KODI::VIDEO::OutputColorRange::FULL;
     std::string defines;
-    if (UseLimitedColor())
+    if (compositeRange == KODI::VIDEO::OutputColorRange::LIMITED)
       defines += "#define KODI_LIMITED_RANGE 1\n";
 
     auto shader = std::make_unique<CGuiCompositeShaderGL>(defines);
@@ -296,6 +423,7 @@ bool CWinSystemWaylandEGLContextGL::BeginGuiComposite(bool guiWillRender)
     else
     {
       m_compositeShader = std::move(shader);
+      m_guiCompositeRange = compositeRange;
     }
   }
 
@@ -319,6 +447,15 @@ bool CWinSystemWaylandEGLContextGL::BeginGuiComposite(bool guiWillRender)
 
  if (!m_guiFbo.IsValid() || m_guiFboWidth != width || m_guiFboHeight != height)
 {
+  const bool replacingPhysicalLifetime =
+      m_guiFbo.IsValid() && (m_guiFboWidth != width || m_guiFboHeight != height);
+  if (replacingPhysicalLifetime)
+  {
+    RetireOutputPreparationGuiLifetime();
+    static_cast<void>(BeginOutputPreparationGuiLifetime(
+        ResolveOutputPreparationGuiEncoding(true)));
+  }
+
   m_guiFbo.Cleanup();
 
   if (!m_guiFbo.Initialize())
@@ -340,6 +477,13 @@ bool CWinSystemWaylandEGLContextGL::BeginGuiComposite(bool guiWillRender)
   m_guiFboHeight = height;
   m_guiFboClean = false;
 }
+
+  if (!m_guiCompositeRange)
+    return false;
+
+  if (!PublishOutputPreparationGuiAvailable(
+          ResolveOutputPreparationGuiEncoding(true), *m_guiCompositeRange))
+    return false;
 
   if (!guiWillRender)
     return true;
@@ -418,21 +562,11 @@ void CWinSystemWaylandEGLContextGL::CompositeGui()
   GLfloat proj[16] = {2.0f / w, 0, 0, 0, 0, -2.0f / h, 0, 0, 0, 0, -1, 0, -1.0f, 1.0f, 0, 1};
 
   m_compositeShader->SetProjection(proj);
-  const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
-  const auto guiSdrPeak = KODI::WINDOWING::ResolveGuiSdrPeakLuminance(
-      settings->GetBool(CSettings::SETTING_VIDEOSCREEN_USESYSTEMSDRPEAKLUMINANCE), std::nullopt,
-      settings->GetInt(CSettings::SETTING_VIDEOSCREEN_GUISDRPEAKLUMINANCE));
-  if (!m_guiSdrPeakDiagnostic || *m_guiSdrPeakDiagnostic != guiSdrPeak)
-  {
-    const char* source = guiSdrPeak.source == KODI::WINDOWING::GuiSdrPeakSource::SYSTEM ? "system"
-                         : guiSdrPeak.source == KODI::WINDOWING::GuiSdrPeakSource::USER_SETTING
-                             ? "user-setting"
-                             : "fallback";
-    CLog::Log(LOGDEBUG, "WAYLAND-HDR-GUI-PEAK nits={} normalizedPq={} source={}", guiSdrPeak.nits,
-              guiSdrPeak.normalizedPq, source);
-    m_guiSdrPeakDiagnostic = guiSdrPeak;
-  }
-  m_compositeShader->SetSdrPeak(guiSdrPeak.normalizedPq);
+  if (!m_guiCompositeRange ||
+      !PublishOutputPreparationGuiAvailable(
+          ResolveOutputPreparationGuiEncoding(true), *m_guiCompositeRange))
+    return;
+
   m_compositeShader->Enable();
 
   GLint posLoc = m_compositeShader->GetPosLoc();

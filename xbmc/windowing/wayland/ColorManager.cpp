@@ -9,6 +9,9 @@
 #include "ColorManager.h"
 
 #include "Connection.h"
+#include "ImageDescriptionPreparationOwner.h"
+#include "ImageDescriptionPreparationPlatform.h"
+#include "ImageDescriptionPreparationWayland.h"
 #include "DVDCodecs/Video/DVDVideoCodec.h"
 #include "Registry.h"
 #include "ServiceBroker.h"
@@ -327,6 +330,98 @@ public:
 
 using namespace KODI::WINDOWING::WAYLAND;
 
+
+std::optional<WaylandCurrentOutputCapabilityLifetimeResult>
+CWaylandCurrentOutputCapabilityQueryState::BeginOutput(uint32_t outputGlobalName)
+{
+  if (outputGlobalName == 0)
+    return std::nullopt;
+  std::scoped_lock lock(m_mutex);
+  if (m_snapshot.outputGlobalName == outputGlobalName &&
+      m_snapshot.outputLifetimeGeneration != 0 &&
+      m_snapshot.status != WaylandCurrentOutputCapabilityQueryStatus::ABSENT)
+    return WaylandCurrentOutputCapabilityLifetimeResult{m_snapshot.outputLifetimeGeneration, false};
+  if (m_lastOutputLifetimeGeneration == std::numeric_limits<uint64_t>::max())
+    return std::nullopt;
+  const uint64_t generation = m_lastOutputLifetimeGeneration + 1;
+  m_lastOutputLifetimeGeneration = generation;
+  m_snapshot = {outputGlobalName, generation, 0,
+                WaylandCurrentOutputCapabilityQueryStatus::QUERYING};
+  return WaylandCurrentOutputCapabilityLifetimeResult{generation, true};
+}
+
+std::optional<uint64_t> CWaylandCurrentOutputCapabilityQueryState::BeginQuery(
+    uint64_t outputLifetimeGeneration)
+{
+  std::scoped_lock lock(m_mutex);
+  if (outputLifetimeGeneration == 0 ||
+      m_snapshot.outputLifetimeGeneration != outputLifetimeGeneration ||
+      m_snapshot.outputGlobalName == 0 ||
+      m_snapshot.status == WaylandCurrentOutputCapabilityQueryStatus::ABSENT ||
+      m_lastQueryGeneration == std::numeric_limits<uint64_t>::max())
+    return std::nullopt;
+  const uint64_t generation = m_lastQueryGeneration + 1;
+  m_lastQueryGeneration = generation;
+  m_snapshot.queryGeneration = generation;
+  m_snapshot.status = WaylandCurrentOutputCapabilityQueryStatus::QUERYING;
+  return generation;
+}
+
+bool CWaylandCurrentOutputCapabilityQueryState::MarkReady(
+    uint64_t outputLifetimeGeneration, uint64_t queryGeneration)
+{
+  std::scoped_lock lock(m_mutex);
+  if (outputLifetimeGeneration == 0 || queryGeneration == 0 ||
+      m_snapshot.outputLifetimeGeneration != outputLifetimeGeneration ||
+      m_snapshot.queryGeneration != queryGeneration ||
+      m_snapshot.status == WaylandCurrentOutputCapabilityQueryStatus::ABSENT)
+    return false;
+  m_snapshot.status = WaylandCurrentOutputCapabilityQueryStatus::READY;
+  return true;
+}
+
+bool CWaylandCurrentOutputCapabilityQueryState::MarkFailed(
+    uint64_t outputLifetimeGeneration, uint64_t queryGeneration)
+{
+  std::scoped_lock lock(m_mutex);
+  if (outputLifetimeGeneration == 0 || queryGeneration == 0 ||
+      m_snapshot.outputLifetimeGeneration != outputLifetimeGeneration ||
+      m_snapshot.queryGeneration != queryGeneration ||
+      m_snapshot.status == WaylandCurrentOutputCapabilityQueryStatus::ABSENT)
+    return false;
+  m_snapshot.status = WaylandCurrentOutputCapabilityQueryStatus::FAILED;
+  return true;
+}
+
+bool CWaylandCurrentOutputCapabilityQueryState::ClearOutput(uint32_t outputGlobalName)
+{
+  std::scoped_lock lock(m_mutex);
+  if (m_snapshot.outputGlobalName == 0 ||
+      (outputGlobalName != 0 && m_snapshot.outputGlobalName != outputGlobalName))
+    return false;
+  m_snapshot.outputGlobalName = 0;
+  m_snapshot.queryGeneration = 0;
+  m_snapshot.status = WaylandCurrentOutputCapabilityQueryStatus::ABSENT;
+  return true;
+}
+
+bool CWaylandCurrentOutputCapabilityQueryState::IsCurrentOutputLifetime(
+    uint64_t outputLifetimeGeneration) const
+{
+  std::scoped_lock lock(m_mutex);
+  return outputLifetimeGeneration != 0 &&
+         m_snapshot.outputLifetimeGeneration == outputLifetimeGeneration &&
+         m_snapshot.outputGlobalName != 0 &&
+         m_snapshot.status != WaylandCurrentOutputCapabilityQueryStatus::ABSENT;
+}
+
+WaylandCurrentOutputCapabilityQuerySnapshot
+CWaylandCurrentOutputCapabilityQueryState::GetSnapshot() const
+{
+  std::scoped_lock lock(m_mutex);
+  return m_snapshot;
+}
+
 bool KODI::WINDOWING::WAYLAND::IsWaylandColorCapabilityLoss(
     const WaylandColorCapabilityPublication& previous,
     WaylandColorCapabilityUpdateStatus removalStatus)
@@ -340,9 +435,18 @@ bool KODI::WINDOWING::WAYLAND::IsWaylandColorCapabilityLoss(
 }
 
 CColorManager::CColorManager(CConnection& connection,
-                             CapabilityLossHandler capabilityLossHandler)
-  : m_capabilityLossHandler(std::move(capabilityLossHandler)), m_connection(connection)
+                             CapabilityLossHandler capabilityLossHandler,
+                             OutputChangeHandler outputChangeHandler)
+  : m_capabilityLossHandler(std::move(capabilityLossHandler)),
+    m_outputChangeHandler(std::move(outputChangeHandler)),
+    m_connection(connection)
 {
+  m_preparationOwner = std::make_shared<CWaylandImageDescriptionPreparationOwner>();
+  m_preparationOwnerExecutor =
+      std::make_shared<CWaylandImageDescriptionOwnerExecutorAdapter>();
+  m_preparationPlatform =
+      CWaylandImageDescriptionPreparationPlatform::Create(m_preparationOwner);
+
   m_registry = std::make_unique<CRegistry>(connection);
   m_registry->Request<wayland::color_manager_v1_t>(
       1, 1, [this](uint32_t name, wayland::proxy_t&& proxy)
@@ -367,6 +471,31 @@ void CColorManager::OnColorManagerAdded(uint32_t name, wayland::proxy_t&& proxy)
   {
     m_colorManagerGlobalName = name;
     m_colorManagerBindingGeneration = bindingGeneration;
+    if (!m_preparationOwner->SetBindingGeneration(bindingGeneration))
+    {
+      CLog::Log(LOGERROR,
+                "WAYLAND-PREPARATION binding generation {} has unresolved stale cleanup",
+                bindingGeneration);
+    }
+  }
+
+  m_preparationProtocolFactory = CreateWaylandImageDescriptionProtocolObjectFactory(
+      m_colorManager, m_callbackState,
+      [owner = std::weak_ptr<CWaylandImageDescriptionPreparationOwner>{m_preparationOwner}](
+          const WaylandImageDescriptionPreparationRequest& request)
+      {
+        const auto locked = owner.lock();
+        return locked && locked->ValidateRequest(request);
+      });
+  if (m_preparationProtocolFactory)
+  {
+    m_preparationBackend = std::make_unique<CWaylandImageDescriptionPreparationBackend>(
+        m_preparationProtocolFactory);
+    m_preparationFactory = std::make_unique<CWaylandImageDescriptionPreparationFactory>(
+        *m_preparationBackend, m_preparationOwnerExecutor,
+        m_preparationPlatform ? m_preparationPlatform->GetEventDispatcher() : nullptr);
+    if (m_preparationPlatform)
+      m_preparationPlatform->BindFactory(m_preparationFactory.get());
   }
 
   auto callbacks = CreateColorManagerCallbackBundle(m_callbackState, bindingGeneration);
@@ -379,8 +508,9 @@ void CColorManager::OnColorManagerAdded(uint32_t name, wayland::proxy_t&& proxy)
 
 void CColorManager::OnColorManagerRemoved(uint32_t name)
 {
+  const uint64_t removedBindingGeneration = m_colorManagerBindingGeneration;
   const auto previous = m_callbackState->GetPublication();
-  const auto status = m_callbackState->RemoveBinding(name, m_colorManagerBindingGeneration);
+  const auto status = m_callbackState->RemoveBinding(name, removedBindingGeneration);
   if (status == WaylandColorCapabilityUpdateStatus::UPDATED ||
       status == WaylandColorCapabilityUpdateStatus::UNCHANGED)
   {
@@ -388,35 +518,228 @@ void CColorManager::OnColorManagerRemoved(uint32_t name)
     m_colorManagerBindingGeneration = 0;
   }
 
+  if (m_preparationOwner &&
+      !m_preparationOwner->ClearBindingGeneration(removedBindingGeneration))
+  {
+    CLog::Log(LOGERROR,
+              "WAYLAND-PREPARATION binding removal has unresolved stale cleanup generation={}",
+              removedBindingGeneration);
+  }
+  if (m_preparationPlatform)
+    m_preparationPlatform->UnbindFactory(m_preparationFactory.get());
+  m_preparationFactory.reset();
+  m_preparationBackend.reset();
+  m_preparationProtocolFactory.reset();
+
   if (IsWaylandColorCapabilityLoss(previous, status) && m_capabilityLossHandler)
     m_capabilityLossHandler();
 }
 
 CColorManager::~CColorManager()
 {
+  if (!PrepareForOwnerAdmissionClose(std::chrono::seconds{2}))
+    CLog::Log(LOGERROR, "WAYLAND-PREPARATION owner admission close has unresolved cleanup");
   UnsetSurface();
+  if (m_preparationPlatform)
+    m_preparationPlatform->UnbindFactory(m_preparationFactory.get());
+  m_preparationFactory.reset();
+  m_preparationBackend.reset();
+  m_preparationProtocolFactory.reset();
   m_registry.reset();
   m_colorManager = {};
   if (m_colorManagerGlobalName != 0 && m_colorManagerBindingGeneration != 0)
     (void)m_callbackState->RemoveBinding(m_colorManagerGlobalName, m_colorManagerBindingGeneration);
   m_colorManagerGlobalName = 0;
   m_colorManagerBindingGeneration = 0;
+  m_preparationPlatform.reset();
+  m_preparationOwnerExecutor.reset();
+  m_preparationOwner.reset();
   m_callbackState.reset();
+}
+
+
+bool CColorManager::QueryCurrentOutputImageDescription(uint64_t outputLifetimeGeneration)
+{
+  if (!m_output ||
+      !m_currentOutputCapabilityQueryState.IsCurrentOutputLifetime(outputLifetimeGeneration))
+    return false;
+
+  const auto queryGeneration =
+      m_currentOutputCapabilityQueryState.BeginQuery(outputLifetimeGeneration);
+  if (!queryGeneration)
+    return false;
+
+  m_outputImageDescription = m_output.get_image_description();
+  if (!m_outputImageDescription)
+  {
+    static_cast<void>(m_currentOutputCapabilityQueryState.MarkFailed(
+        outputLifetimeGeneration, *queryGeneration));
+    if (m_capabilityLossHandler)
+      m_capabilityLossHandler();
+    return false;
+  }
+
+  m_outputImageDescription.on_ready() =
+      [this, outputLifetimeGeneration, queryGeneration = *queryGeneration](uint32_t)
+  {
+    if (!m_currentOutputCapabilityQueryState.MarkReady(
+            outputLifetimeGeneration, queryGeneration))
+      return;
+    CLog::Log(LOGDEBUG,
+              "WAYLAND-OUTPUT-CAPABILITY query ready outputGeneration={} queryGeneration={}",
+              outputLifetimeGeneration, queryGeneration);
+  };
+
+  m_outputImageDescription.on_failed() =
+      [this, outputLifetimeGeneration, queryGeneration = *queryGeneration](
+          wayland::image_description_v1_cause, const std::string& message)
+  {
+    if (!m_currentOutputCapabilityQueryState.MarkFailed(
+            outputLifetimeGeneration, queryGeneration))
+      return;
+    CLog::Log(LOGWARNING,
+              "WAYLAND-OUTPUT-CAPABILITY query failed outputGeneration={} queryGeneration={} message={}",
+              outputLifetimeGeneration, queryGeneration, message);
+    if (m_capabilityLossHandler)
+      m_capabilityLossHandler();
+  };
+
+  CLog::Log(LOGDEBUG,
+            "WAYLAND-OUTPUT-CAPABILITY query issued outputGeneration={} queryGeneration={}",
+            outputLifetimeGeneration, *queryGeneration);
+  return true;
+}
+
+bool KODI::WINDOWING::WAYLAND::RouteWaylandCurrentOutputCapabilityQuery(
+    CWaylandCurrentOutputCapabilityQueryState& state,
+    uint32_t outputGlobalName,
+    const WaylandCurrentOutputCapabilityProtocolActions& actions)
+{
+  if (outputGlobalName == 0 || !actions.bindCurrentOutput || !actions.queryCurrentOutput)
+    return false;
+
+  const auto lifetime = state.BeginOutput(outputGlobalName);
+  if (!lifetime)
+    return false;
+
+  if (lifetime->changed && !actions.bindCurrentOutput(lifetime->generation))
+    return false;
+
+  return actions.queryCurrentOutput(lifetime->generation);
+}
+
+bool CColorManager::SetOutput(uint32_t outputGlobalName, const wayland::output_t& output)
+{
+  if (!m_colorManager || !output || outputGlobalName == 0)
+    return false;
+
+  WaylandCurrentOutputCapabilityProtocolActions actions;
+  actions.bindCurrentOutput = [this, &output, outputGlobalName](
+                                  uint64_t outputLifetimeGeneration)
+  {
+    m_outputImageDescription = {};
+    m_output = m_colorManager.get_output(output);
+    if (!m_output)
+    {
+      if (m_capabilityLossHandler)
+        m_capabilityLossHandler();
+      return false;
+    }
+
+    m_output.on_image_description_changed() = [this, outputLifetimeGeneration]
+    {
+      if (!m_currentOutputCapabilityQueryState.IsCurrentOutputLifetime(
+              outputLifetimeGeneration))
+        return;
+      if (m_outputChangeHandler)
+        m_outputChangeHandler();
+      static_cast<void>(QueryCurrentOutputImageDescription(outputLifetimeGeneration));
+    };
+
+    if (m_outputChangeHandler)
+      m_outputChangeHandler();
+
+    CLog::Log(LOGDEBUG,
+              "WAYLAND-OUTPUT-CAPABILITY current output changed global={} outputGeneration={}",
+              outputGlobalName, outputLifetimeGeneration);
+    return true;
+  };
+  actions.queryCurrentOutput = [this](uint64_t outputLifetimeGeneration)
+  { return QueryCurrentOutputImageDescription(outputLifetimeGeneration); };
+
+  return RouteWaylandCurrentOutputCapabilityQuery(
+      m_currentOutputCapabilityQueryState, outputGlobalName, actions);
+}
+
+bool CColorManager::UnsetOutput(uint32_t outputGlobalName)
+{
+  const auto previous = m_currentOutputCapabilityQueryState.GetSnapshot();
+  if (!m_currentOutputCapabilityQueryState.ClearOutput(outputGlobalName))
+    return false;
+
+  m_outputImageDescription = {};
+  m_output = {};
+  CLog::Log(LOGDEBUG,
+            "WAYLAND-OUTPUT-CAPABILITY current output retired global={} outputGeneration={}",
+            previous.outputGlobalName, previous.outputLifetimeGeneration);
+  if (m_outputChangeHandler)
+    m_outputChangeHandler();
+  return true;
+}
+
+WaylandCurrentOutputCapabilityQuerySnapshot
+CColorManager::GetCurrentOutputCapabilityQuerySnapshot() const
+{
+  return m_currentOutputCapabilityQueryState.GetSnapshot();
 }
 
 void CColorManager::SetSurface(const wayland::surface_t& surface)
 {
   UnsetSurface();
-  if (m_colorManager)
-    m_colorManagementSurface = m_colorManager.get_surface(surface);
+  if (!m_colorManager)
+    return;
+
+  m_colorManagementSurface = m_colorManager.get_surface(surface);
+  if (!m_colorManagementSurface ||
+      !m_preparationOwner->ResumeAfterOwnerAdmissionOpen() ||
+      !m_preparationOwner->BeginSurfaceLifetime())
+  {
+    CLog::Log(LOGERROR, "WAYLAND-PREPARATION failed to establish surface lifetime");
+    m_colorManagementSurface = {};
+  }
 }
 
 void CColorManager::UnsetSurface()
 {
+  if (m_preparationOwner && !m_preparationOwner->EndSurfaceLifetime())
+    CLog::Log(LOGERROR, "WAYLAND-PREPARATION surface retirement remains unresolved");
+
   if (m_colorManagementSurface)
     m_colorManagementSurface.unset_image_description();
 
   m_colorManagementSurface = {};
+}
+
+std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget>
+CColorManager::GetPreparingResourceAuthorityTarget() const
+{
+  return m_preparationOwner;
+}
+
+std::shared_ptr<KODI::VIDEO::IOutputImageDescriptionPreparationPlatform>
+CColorManager::GetOutputImageDescriptionPreparationPlatform() const
+{
+  return m_preparationPlatform;
+}
+
+size_t CColorManager::ProcessOutputImageDescriptionPreparationEvents(size_t maximumEvents)
+{
+  return m_preparationPlatform ? m_preparationPlatform->ProcessEvents(maximumEvents) : 0;
+}
+
+bool CColorManager::PrepareForOwnerAdmissionClose(std::chrono::milliseconds timeout)
+{
+  return !m_preparationOwner || m_preparationOwner->PrepareForOwnerAdmissionClose(timeout);
 }
 
 bool CColorManager::SetHDR(const VideoPicture* videoPicture)
@@ -699,11 +1022,30 @@ void CColorManager::SetLightMetadata(
 
 using namespace KODI::WINDOWING::WAYLAND;
 
-CColorManager::CColorManager(CConnection& /*connection*/)
+CColorManager::CColorManager(CConnection& /*connection*/,
+                             CapabilityLossHandler /*capabilityLossHandler*/,
+                             OutputChangeHandler /*outputChangeHandler*/)
 {
 }
 
 CColorManager::~CColorManager() = default;
+
+
+bool CColorManager::SetOutput(uint32_t /*outputGlobalName*/, const wayland::output_t& /*output*/)
+{
+  return false;
+}
+
+bool CColorManager::UnsetOutput(uint32_t /*outputGlobalName*/)
+{
+  return false;
+}
+
+WaylandCurrentOutputCapabilityQuerySnapshot
+CColorManager::GetCurrentOutputCapabilityQuerySnapshot() const
+{
+  return {};
+}
 
 void CColorManager::SetSurface(const wayland::surface_t& /*surface*/)
 {
@@ -737,6 +1079,28 @@ CHDRCapabilities CColorManager::GetDisplayHDRCapabilities() const
 WaylandColorCapabilityPublication CColorManager::GetColorCapabilityPublication() const
 {
   return m_callbackState->GetPublication();
+}
+
+std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget>
+CColorManager::GetPreparingResourceAuthorityTarget() const
+{
+  return {};
+}
+
+std::shared_ptr<KODI::VIDEO::IOutputImageDescriptionPreparationPlatform>
+CColorManager::GetOutputImageDescriptionPreparationPlatform() const
+{
+  return {};
+}
+
+size_t CColorManager::ProcessOutputImageDescriptionPreparationEvents(size_t /*maximumEvents*/)
+{
+  return 0;
+}
+
+bool CColorManager::PrepareForOwnerAdmissionClose(std::chrono::milliseconds /*timeout*/)
+{
+  return true;
 }
 
 #endif

@@ -233,6 +233,7 @@ bool CLinuxRendererGL::ValidateRenderTarget()
   if (!m_bValidated)
   {
 #ifdef HAVE_LIBPLACEBO
+    RetireOutputPreparationRenderTargetLifetime();
     ++m_plExecutionContextGeneration;
     if (m_plExecutionContextGeneration == 0)
       m_plExecutionContextGeneration = 1;
@@ -279,6 +280,7 @@ bool CLinuxRendererGL::Configure(const VideoPicture &picture, float fps, unsigne
     const pl_renderer renderer = winSystem->GetPlaceboRenderer();
     if (gpu != m_plQualifiedGpu || renderer != m_plQualifiedRenderer)
     {
+      RetireOutputPreparationRenderTargetLifetime();
       ++m_plExecutionContextGeneration;
       if (m_plExecutionContextGeneration == 0)
         m_plExecutionContextGeneration = 1;
@@ -367,6 +369,16 @@ bool CLinuxRendererGL::ConfigChanged(const VideoPicture &picture)
 KODI::VIDEO::RendererColorCapabilities CLinuxRendererGL::GetColorCapabilities() const
 {
   return GetProgressiveColorCapabilities();
+}
+
+KODI::VIDEO::VideoRenderTargetPreparationProducerSnapshot
+CLinuxRendererGL::GetOutputPreparationRenderTargetSnapshot() const
+{
+#ifdef HAVE_LIBPLACEBO
+  return m_outputPreparationRenderTargetProducer.GetSnapshot();
+#else
+  return {};
+#endif
 }
 
 KODI::VIDEO::RendererColorCapabilities CLinuxRendererGL::GetProgressiveColorCapabilities()
@@ -829,6 +841,9 @@ RendererFlushResult CLinuxRendererGL::FlushWithDisposition(bool saveBuffers)
    * owned by RenderManager.
    */
   glFinish();
+#ifdef HAVE_LIBPLACEBO
+  RetireOutputPreparationRenderTargetLifetime();
+#endif
 
   for (int i = 0; i < m_NumYUVBuffers; i++)
   {
@@ -1572,6 +1587,9 @@ void CLinuxRendererGL::UnInit()
   std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
 
   glFinish();
+#ifdef HAVE_LIBPLACEBO
+  RetireOutputPreparationRenderTargetLifetime();
+#endif
 
   // YUV textures
   for (int i = 0; i < NUM_BUFFERS; ++i)
@@ -2690,8 +2708,69 @@ bool CLinuxRendererGL::CreateTexture(int index)
 }
 
 #ifdef HAVE_LIBPLACEBO
+bool CLinuxRendererGL::BeginOutputPreparationRenderTargetLifetime(
+    KODI::VIDEO::OutputEncoding encoding)
+{
+  const auto result = m_outputPreparationRenderTargetProducer.BeginPhysicalLifetime(
+      m_plExecutionContextGeneration, encoding);
+  if (result.status == KODI::VIDEO::OutputPreparationProducerPublicationStatus::PUBLISHED ||
+      result.status == KODI::VIDEO::OutputPreparationProducerPublicationStatus::UNCHANGED)
+  {
+    return true;
+  }
+
+  CLog::Log(LOGERROR,
+            "LIBPLACEBO: render-target producer begin failed status={} "
+            "publicationGeneration={} executionContextGeneration={} encoding={}",
+            static_cast<int>(result.status), result.publicationGeneration,
+            m_plExecutionContextGeneration, static_cast<int>(encoding));
+  return false;
+}
+
+bool CLinuxRendererGL::PublishOutputPreparationRenderTargetAvailable(
+    KODI::VIDEO::OutputEncoding encoding,
+    uint32_t allocationWidth,
+    uint32_t allocationHeight)
+{
+  const auto result = m_outputPreparationRenderTargetProducer.PublishAvailable(
+      m_plExecutionContextGeneration, encoding, KODI::VIDEO::OutputColorRange::FULL,
+      allocationWidth, allocationHeight, KODI::VIDEO::VideoRenderTargetFormat::RGBA16_FLOAT,
+      KODI::VIDEO::OutputPreparationSupport::UNSUPPORTED);
+  if (result.status == KODI::VIDEO::OutputPreparationProducerPublicationStatus::PUBLISHED ||
+      result.status == KODI::VIDEO::OutputPreparationProducerPublicationStatus::UNCHANGED)
+  {
+    return true;
+  }
+
+  CLog::Log(LOGERROR,
+            "LIBPLACEBO: render-target producer commit failed status={} "
+            "publicationGeneration={} executionContextGeneration={} encoding={} allocation={}x{}",
+            static_cast<int>(result.status), result.publicationGeneration,
+            m_plExecutionContextGeneration, static_cast<int>(encoding),
+            allocationWidth, allocationHeight);
+  return false;
+}
+
+void CLinuxRendererGL::RetireOutputPreparationRenderTargetLifetime()
+{
+  const auto result = m_outputPreparationRenderTargetProducer.RetirePhysicalLifetime();
+  if (result.status == KODI::VIDEO::OutputPreparationProducerPublicationStatus::INVALID ||
+      result.status ==
+          KODI::VIDEO::OutputPreparationProducerPublicationStatus::GENERATION_EXHAUSTED)
+  {
+    CLog::Log(LOGERROR,
+              "LIBPLACEBO: render-target producer retirement failed status={} "
+              "publicationGeneration={}",
+              static_cast<int>(result.status), result.publicationGeneration);
+  }
+}
+
 void CLinuxRendererGL::DeleteLibplaceboTarget(int index)
 {
+  const bool hadPhysicalTarget =
+      m_plTargetFbo[index] != 0 || m_plTargetTex[index] != 0;
+  if (hadPhysicalTarget)
+    RetireOutputPreparationRenderTargetLifetime();
   if (m_plTargetCacheKey[index])
     LogColorCache(m_buffers[index], KODI::VIDEO::RENDERER::ColorCacheEvent::INVALIDATE,
                   "target-delete");
@@ -4356,6 +4435,17 @@ bool CLinuxRendererGL::RenderWithLibplacebo(int index,
     GLuint& targetTex = m_plTargetTex[index];
     GLuint& targetFbo = m_plTargetFbo[index];
 
+    const int targetWidth =
+        buf.colorRequest ? buf.colorRequest->source.layout.visibleWidth : planes[0].texwidth;
+    const int targetHeight =
+        buf.colorRequest ? buf.colorRequest->source.layout.visibleHeight : planes[0].texheight;
+    const bool newPhysicalLifetime =
+        !targetTex || !targetFbo || m_plTargetWidth[index] != targetWidth ||
+        m_plTargetHeight[index] != targetHeight;
+    const bool producerLifetimeReady =
+        !buf.colorRequest || !newPhysicalLifetime ||
+        BeginOutputPreparationRenderTargetLifetime(buf.colorRequest->desiredOutput.encoding);
+
     if (!targetTex)
       glGenTextures(1, &targetTex);
     if (!targetTex)
@@ -4372,10 +4462,6 @@ bool CLinuxRendererGL::RenderWithLibplacebo(int index,
 
     glBindTexture(GL_TEXTURE_2D, targetTex);
 
-    const int targetWidth =
-        buf.colorRequest ? buf.colorRequest->source.layout.visibleWidth : planes[0].texwidth;
-    const int targetHeight =
-        buf.colorRequest ? buf.colorRequest->source.layout.visibleHeight : planes[0].texheight;
     if (m_plTargetWidth[index] != targetWidth || m_plTargetHeight[index] != targetHeight)
     {
 
@@ -4429,6 +4515,18 @@ bool CLinuxRendererGL::RenderWithLibplacebo(int index,
               KODI::VIDEO::RENDERER::ColorExecutionReason::INVALID_OUTPUT_STATE;
           m_lastColorExecutionStage =
               KODI::VIDEO::RENDERER::ColorExecutionStage::SOURCE_TRANSLATION;
+          pl_tex_destroy(gpu, &targetWrapped);
+          goto restore;
+        }
+
+        if (buf.colorRequest && !producerLifetimeReady)
+        {
+          m_lastColorRenderFailure =
+              KODI::VIDEO::VideoColorRenderStatus::TARGET_RESOURCE_FAILURE;
+          m_lastColorExecutionReason =
+              KODI::VIDEO::RENDERER::ColorExecutionReason::INVALID_OUTPUT_STATE;
+          m_lastColorExecutionStage =
+              KODI::VIDEO::RENDERER::ColorExecutionStage::TARGET_SELECTION;
           pl_tex_destroy(gpu, &targetWrapped);
           goto restore;
         }
@@ -4654,6 +4752,21 @@ KODI::VIDEO::VideoColorRenderResult CLinuxRendererGL::ExecuteColorRenderRequest(
     m_plTargetGeneration[index] = request.handle.generation;
     m_plTargetCacheKey[index] = key;
     m_sourceTextureReadThisRender[index] = true;
+    if (!PublishOutputPreparationRenderTargetAvailable(
+            request.desiredOutput.encoding, static_cast<uint32_t>(m_plTargetWidth[index]),
+            static_cast<uint32_t>(m_plTargetHeight[index])))
+    {
+      m_plTargetValid[index] = false;
+      m_plTargetGeneration[index] = 0;
+      m_plTargetCacheKey[index].reset();
+      m_lastColorRenderFailure =
+          KODI::VIDEO::VideoColorRenderStatus::TARGET_RESOURCE_FAILURE;
+      m_lastColorExecutionReason =
+          KODI::VIDEO::RENDERER::ColorExecutionReason::INVALID_OUTPUT_STATE;
+      m_lastColorExecutionStage =
+          KODI::VIDEO::RENDERER::ColorExecutionStage::TARGET_SELECTION;
+      return result(m_lastColorRenderFailure);
+    }
     LogColorCache(buf,
                   replacingCache ? KODI::VIDEO::RENDERER::ColorCacheEvent::REBUILD
                                  : KODI::VIDEO::RENDERER::ColorCacheEvent::CREATE,
@@ -4724,6 +4837,21 @@ KODI::VIDEO::VideoColorRenderResult CLinuxRendererGL::ExecuteColorRenderRequest(
   m_plTargetGeneration[index] = request.handle.generation;
   m_plTargetCacheKey[index] = key;
   m_sourceTextureReadThisRender[index] = true;
+  if (!PublishOutputPreparationRenderTargetAvailable(
+          request.desiredOutput.encoding, static_cast<uint32_t>(m_plTargetWidth[index]),
+          static_cast<uint32_t>(m_plTargetHeight[index])))
+  {
+    m_plTargetValid[index] = false;
+    m_plTargetGeneration[index] = 0;
+    m_plTargetCacheKey[index].reset();
+    m_lastColorRenderFailure =
+        KODI::VIDEO::VideoColorRenderStatus::TARGET_RESOURCE_FAILURE;
+    m_lastColorExecutionReason =
+        KODI::VIDEO::RENDERER::ColorExecutionReason::INVALID_OUTPUT_STATE;
+    m_lastColorExecutionStage =
+        KODI::VIDEO::RENDERER::ColorExecutionStage::TARGET_SELECTION;
+    return result(m_lastColorRenderFailure);
+  }
   if (KODI::VIDEO::RENDERER::RecordColorFallbackDiagnostic(buf.colorDiagnostics, request, true,
                                                            true))
     CLog::Log(LOGDEBUG,

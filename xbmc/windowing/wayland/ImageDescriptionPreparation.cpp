@@ -5,6 +5,7 @@
 
 #include "ImageDescriptionPreparation.h"
 
+#include <chrono>
 #include <limits>
 
 namespace KODI::WINDOWING::WAYLAND
@@ -27,6 +28,42 @@ bool IsValidParameters(const KODI::VIDEO::OutputImageDescriptionContract& parame
                    parameters.transfer == OutputColorTransfer::HLG;
   return knownRange && (sdr || pq || hlg) && parameters.staticMetadata.IsStructurallyValid();
 }
+
+WaylandImageDescriptionPreparationCreateStatus MapCreateStatus(
+    WaylandImageDescriptionOwnerTaskEnqueueResult result)
+{
+  switch (result)
+  {
+    case WaylandImageDescriptionOwnerTaskEnqueueResult::ADMISSION_CLOSED:
+      return WaylandImageDescriptionPreparationCreateStatus::OWNER_ADMISSION_CLOSED;
+    case WaylandImageDescriptionOwnerTaskEnqueueResult::OWNER_UNAVAILABLE:
+    case WaylandImageDescriptionOwnerTaskEnqueueResult::NOT_SUBMITTED:
+      return WaylandImageDescriptionPreparationCreateStatus::OWNER_UNAVAILABLE;
+    case WaylandImageDescriptionOwnerTaskEnqueueResult::INVALID_TASK:
+      return WaylandImageDescriptionPreparationCreateStatus::INVALID_OWNER_TASK;
+    case WaylandImageDescriptionOwnerTaskEnqueueResult::ACCEPTED:
+      return WaylandImageDescriptionPreparationCreateStatus::CREATED;
+  }
+  return WaylandImageDescriptionPreparationCreateStatus::OWNER_UNAVAILABLE;
+}
+
+WaylandImageDescriptionRetirementResult MapRetirementResult(
+    WaylandImageDescriptionOwnerTaskEnqueueResult result)
+{
+  switch (result)
+  {
+    case WaylandImageDescriptionOwnerTaskEnqueueResult::ACCEPTED:
+      return WaylandImageDescriptionRetirementResult::ACCEPTED;
+    case WaylandImageDescriptionOwnerTaskEnqueueResult::ADMISSION_CLOSED:
+      return WaylandImageDescriptionRetirementResult::ADMISSION_CLOSED;
+    case WaylandImageDescriptionOwnerTaskEnqueueResult::OWNER_UNAVAILABLE:
+    case WaylandImageDescriptionOwnerTaskEnqueueResult::NOT_SUBMITTED:
+      return WaylandImageDescriptionRetirementResult::OWNER_UNAVAILABLE;
+    case WaylandImageDescriptionOwnerTaskEnqueueResult::INVALID_TASK:
+      return WaylandImageDescriptionRetirementResult::INVALID_OWNER_TASK;
+  }
+  return WaylandImageDescriptionRetirementResult::OWNER_UNAVAILABLE;
+}
 } // namespace
 
 class CWaylandImageDescriptionPhysicalLifetime
@@ -37,6 +74,7 @@ public:
   {
     ACTIVE,
     TERMINAL_FAILURE_CLAIMED,
+    RETIREMENT_PENDING,
     RETIREMENT_QUEUED,
     COMPLETE,
   };
@@ -59,35 +97,66 @@ public:
     m_logicalOwner = std::move(logicalOwner);
   }
 
-  void RequestRetirement()
+  void AbandonBeforeOwnerAcceptance()
   {
-    bool requested = false;
-    bool enqueue = false;
+    std::unique_lock lock(m_mutex);
+    m_resource.reset();
+    m_logicalOwner.reset();
+    m_operationState = TerminalOperationState::COMPLETE;
+    m_cleanupHold.reset();
+  }
+
+  [[nodiscard]] WaylandImageDescriptionRetirementResult RequestRetirement()
+  {
+    bool markRequested{false};
+    bool submit{false};
+    WaylandImageDescriptionRetirementResult immediate{
+        WaylandImageDescriptionRetirementResult::ACCEPTED};
+    bool returnImmediate{false};
+
     {
       std::unique_lock lock(m_mutex);
       switch (m_operationState)
       {
         case TerminalOperationState::ACTIVE:
-          m_operationState = TerminalOperationState::RETIREMENT_QUEUED;
-          requested = true;
-          enqueue = true;
+          m_operationState = TerminalOperationState::RETIREMENT_PENDING;
+          markRequested = true;
+          submit = true;
           break;
         case TerminalOperationState::TERMINAL_FAILURE_CLAIMED:
           if (!m_retirementPending)
           {
             m_retirementPending = true;
-            requested = true;
+            markRequested = true;
           }
+          else
+          {
+            immediate = WaylandImageDescriptionRetirementResult::DUPLICATE;
+          }
+          returnImmediate = true;
+          break;
+        case TerminalOperationState::RETIREMENT_PENDING:
+          submit = true;
           break;
         case TerminalOperationState::RETIREMENT_QUEUED:
+          immediate = WaylandImageDescriptionRetirementResult::DUPLICATE;
+          returnImmediate = true;
+          break;
         case TerminalOperationState::COMPLETE:
+          immediate = WaylandImageDescriptionRetirementResult::STALE;
+          returnImmediate = true;
           break;
       }
     }
-    if (requested)
+
+    if (markRequested)
       m_completion->MarkRetirementRequested();
-    if (enqueue)
-      EnqueueDestruction();
+
+    if (returnImmediate)
+      return immediate;
+    if (submit)
+      return SubmitDestruction();
+    return WaylandImageDescriptionRetirementResult::STALE;
   }
 
   [[nodiscard]] bool CompleteTerminalFailure()
@@ -102,7 +171,7 @@ public:
     }
 
     const bool terminalComplete = resource && resource->ReleaseAfterTerminalFailure();
-    bool enqueueRetirement = false;
+    bool submitRetirement = false;
     {
       std::unique_lock lock(m_mutex);
       if (terminalComplete)
@@ -110,12 +179,13 @@ public:
         m_resource.reset();
         m_operationState = TerminalOperationState::COMPLETE;
         m_retirementPending = false;
+        m_cleanupHold.reset();
       }
       else if (m_retirementPending)
       {
         m_retirementPending = false;
-        m_operationState = TerminalOperationState::RETIREMENT_QUEUED;
-        enqueueRetirement = true;
+        m_operationState = TerminalOperationState::RETIREMENT_PENDING;
+        submitRetirement = true;
       }
       else
       {
@@ -124,8 +194,8 @@ public:
     }
     if (terminalComplete)
       RecordCompletion();
-    else if (enqueueRetirement)
-      EnqueueDestruction();
+    else if (submitRetirement)
+      static_cast<void>(SubmitDestruction());
     return terminalComplete;
   }
 
@@ -136,10 +206,53 @@ public:
   }
 
 private:
-  void EnqueueDestruction()
+  [[nodiscard]] WaylandImageDescriptionRetirementResult SubmitDestruction()
   {
     const auto self = shared_from_this();
-    m_executor->Enqueue([self] { self->DestroyOnOwnerThread(); });
+    {
+      std::unique_lock lock(m_mutex);
+      if (m_operationState == TerminalOperationState::RETIREMENT_QUEUED)
+        return WaylandImageDescriptionRetirementResult::DUPLICATE;
+      if (m_operationState == TerminalOperationState::COMPLETE)
+        return WaylandImageDescriptionRetirementResult::STALE;
+      if (m_operationState != TerminalOperationState::RETIREMENT_PENDING)
+        return WaylandImageDescriptionRetirementResult::DUPLICATE;
+      m_operationState = TerminalOperationState::RETIREMENT_QUEUED;
+    }
+
+    const auto submission = m_executor->Enqueue(
+        {[self] { self->DestroyOnOwnerThread(); },
+         [self] { self->ReconcileDestructionFailure(); }});
+
+    m_completion->RecordCleanupSubmission(submission);
+
+    if (submission == WaylandImageDescriptionOwnerTaskEnqueueResult::ACCEPTED)
+    {
+      std::unique_lock lock(m_mutex);
+      m_cleanupHold.reset();
+      return WaylandImageDescriptionRetirementResult::ACCEPTED;
+    }
+
+    {
+      std::unique_lock lock(m_mutex);
+      if (m_operationState == TerminalOperationState::RETIREMENT_QUEUED)
+        m_operationState = TerminalOperationState::RETIREMENT_PENDING;
+      m_cleanupHold = self;
+    }
+    return MapRetirementResult(submission);
+  }
+
+  void ReconcileDestructionFailure()
+  {
+    const auto self = shared_from_this();
+    {
+      std::unique_lock lock(m_mutex);
+      if (m_operationState != TerminalOperationState::RETIREMENT_QUEUED)
+        return;
+      m_operationState = TerminalOperationState::RETIREMENT_PENDING;
+      m_cleanupHold = self;
+    }
+    m_completion->MarkCleanupExecutionFailed();
   }
 
   void DestroyOnOwnerThread()
@@ -149,11 +262,20 @@ private:
       std::unique_lock lock(m_mutex);
       if (m_operationState != TerminalOperationState::RETIREMENT_QUEUED)
         return;
-      resource = std::move(m_resource);
-      m_operationState = TerminalOperationState::COMPLETE;
+      resource = m_resource;
     }
+
     if (resource)
       resource->DestroyOnOwnerThread();
+
+    {
+      std::unique_lock lock(m_mutex);
+      if (m_operationState != TerminalOperationState::RETIREMENT_QUEUED)
+        return;
+      m_resource.reset();
+      m_operationState = TerminalOperationState::COMPLETE;
+      m_cleanupHold.reset();
+    }
     resource.reset();
     RecordCompletion();
   }
@@ -175,6 +297,7 @@ private:
   bool m_retirementPending{false};
   std::shared_ptr<IWaylandImageDescriptionPreparationResource> m_resource;
   std::weak_ptr<CWaylandImageDescriptionPreparation> m_logicalOwner;
+  std::shared_ptr<CWaylandImageDescriptionPhysicalLifetime> m_cleanupHold;
 };
 
 bool WaylandImageDescriptionPreparationRequest::IsValid() const
@@ -188,7 +311,15 @@ WaylandImageDescriptionPhysicalCompletionSnapshot CWaylandImageDescriptionPhysic
     GetSnapshot() const
 {
   std::unique_lock lock(m_mutex);
-  return {m_preparedResourceGeneration, m_retirementRequested, m_complete, m_completionCount};
+  return {m_preparedResourceGeneration, m_retirementRequested, m_complete, m_completionCount,
+          m_cleanupState, m_ownerTaskSubmission};
+}
+
+bool CWaylandImageDescriptionPhysicalCompletionRecord::WaitForComplete(
+    std::chrono::milliseconds timeout) const
+{
+  std::unique_lock lock(m_mutex);
+  return m_completeCondition.wait_for(lock, timeout, [this] { return m_complete; });
 }
 
 void CWaylandImageDescriptionPhysicalCompletionRecord::MarkRetirementRequested()
@@ -197,13 +328,37 @@ void CWaylandImageDescriptionPhysicalCompletionRecord::MarkRetirementRequested()
   m_retirementRequested = true;
 }
 
-bool CWaylandImageDescriptionPhysicalCompletionRecord::MarkComplete()
+void CWaylandImageDescriptionPhysicalCompletionRecord::RecordCleanupSubmission(
+    WaylandImageDescriptionOwnerTaskEnqueueResult result)
 {
   std::unique_lock lock(m_mutex);
   if (m_complete)
-    return false;
-  m_complete = true;
-  ++m_completionCount;
+    return;
+  m_ownerTaskSubmission = result;
+  m_cleanupState =
+      result == WaylandImageDescriptionOwnerTaskEnqueueResult::ACCEPTED
+          ? WaylandImageDescriptionPhysicalCleanupState::QUEUED
+          : WaylandImageDescriptionPhysicalCleanupState::SUBMISSION_REJECTED;
+}
+
+void CWaylandImageDescriptionPhysicalCompletionRecord::MarkCleanupExecutionFailed()
+{
+  std::unique_lock lock(m_mutex);
+  if (!m_complete)
+    m_cleanupState = WaylandImageDescriptionPhysicalCleanupState::EXECUTION_FAILED;
+}
+
+bool CWaylandImageDescriptionPhysicalCompletionRecord::MarkComplete()
+{
+  {
+    std::unique_lock lock(m_mutex);
+    if (m_complete)
+      return false;
+    m_complete = true;
+    m_cleanupState = WaylandImageDescriptionPhysicalCleanupState::COMPLETE;
+    ++m_completionCount;
+  }
+  m_completeCondition.notify_all();
   return true;
 }
 
@@ -226,6 +381,20 @@ void CWaylandImageDescriptionPreparation::AdoptPhysicalLifetime(
   m_completionRecord = lifetime->GetCompletionRecord();
   m_physicalLifetime = std::move(lifetime);
   m_state = WaylandImageDescriptionPreparationState::PREPARING;
+}
+
+void CWaylandImageDescriptionPreparation::AbandonPhysicalLifetimeBeforeOwnerAcceptance(
+    uint64_t generation)
+{
+  std::unique_lock lock(m_mutex);
+  if (generation == 0 || generation != m_preparedResourceGeneration ||
+      m_state != WaylandImageDescriptionPreparationState::PREPARING)
+  {
+    return;
+  }
+  m_physicalLifetime.reset();
+  m_completionRecord.reset();
+  m_state = WaylandImageDescriptionPreparationState::ABSENT;
 }
 
 WaylandImageDescriptionPreparationSnapshot CWaylandImageDescriptionPreparation::GetSnapshot() const
@@ -301,7 +470,7 @@ void CWaylandImageDescriptionPreparation::HandlePhysicalComplete(uint64_t genera
   m_physicalLifetime.reset();
 }
 
-WaylandImageDescriptionCallbackResult CWaylandImageDescriptionPreparation::Retire()
+WaylandImageDescriptionRetirementResult CWaylandImageDescriptionPreparation::Retire()
 {
   std::shared_ptr<CWaylandImageDescriptionPhysicalLifetime> lifetime;
   {
@@ -315,14 +484,16 @@ WaylandImageDescriptionCallbackResult CWaylandImageDescriptionPreparation::Retir
         lifetime = m_physicalLifetime;
         break;
       case WaylandImageDescriptionPreparationState::RETIRING:
-        return WaylandImageDescriptionCallbackResult::DUPLICATE;
+        lifetime = m_physicalLifetime;
+        break;
       case WaylandImageDescriptionPreparationState::COMPLETE:
       case WaylandImageDescriptionPreparationState::ABSENT:
-        return WaylandImageDescriptionCallbackResult::STALE;
+        return WaylandImageDescriptionRetirementResult::STALE;
     }
   }
-  lifetime->RequestRetirement();
-  return WaylandImageDescriptionCallbackResult::ACCEPTED;
+  if (!lifetime)
+    return WaylandImageDescriptionRetirementResult::STALE;
+  return lifetime->RequestRetirement();
 }
 
 WaylandImageDescriptionCallbackResult CWaylandImageDescriptionPreparationCallback::Ready() const
@@ -367,6 +538,8 @@ WaylandImageDescriptionPreparationCreateResult CWaylandImageDescriptionPreparati
 {
   if (!request.IsValid())
     return {WaylandImageDescriptionPreparationCreateStatus::INVALID_REQUEST, nullptr};
+  if (!m_ownerExecutor)
+    return {WaylandImageDescriptionPreparationCreateStatus::OWNER_UNAVAILABLE, nullptr};
 
   std::unique_lock lock(m_mutex);
   if (m_lastPreparedResourceGeneration == std::numeric_limits<uint64_t>::max())
@@ -388,9 +561,23 @@ WaylandImageDescriptionPreparationCreateResult CWaylandImageDescriptionPreparati
 
   lifetime->Adopt(resource, preparation);
   preparation->AdoptPhysicalLifetime(lifetime);
+
+  const auto submission = m_ownerExecutor->Enqueue(
+      {[resource] { resource->ArmCallbacks(); },
+       [callback]
+       {
+         static_cast<void>(
+             callback.Failed(WaylandImageDescriptionFailureDisposition::CLEANUP_REQUIRED));
+       }});
+
+  if (submission != WaylandImageDescriptionOwnerTaskEnqueueResult::ACCEPTED)
+  {
+    lifetime->AbandonBeforeOwnerAcceptance();
+    preparation->AbandonPhysicalLifetimeBeforeOwnerAcceptance(generation);
+    return {MapCreateStatus(submission), nullptr};
+  }
+
   m_lastPreparedResourceGeneration = generation;
-  lock.unlock();
-  resource->ArmCallbacks();
   return {WaylandImageDescriptionPreparationCreateStatus::CREATED, std::move(preparation)};
 }
 

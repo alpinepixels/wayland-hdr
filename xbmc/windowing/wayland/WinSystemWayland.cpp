@@ -217,10 +217,16 @@ bool CWinSystemWayland::InitWindowSystem()
       ->SetVisible(true);
 
   m_colorManager = std::make_unique<CColorManager>(
-      *m_connection, [this]
+      *m_connection,
+      [this]
       {
         QueueOutputAuthorityInvalidation(
             OutputAuthorityInvalidation::PLATFORM_CAPABILITY_LOSS);
+      },
+      [this]
+      {
+        QueueOutputAuthorityInvalidation(
+            OutputAuthorityInvalidation::OUTPUT_ADAPTER_CHANGE);
       });
   return CWinSystemBase::InitWindowSystem();
 }
@@ -270,6 +276,9 @@ bool CWinSystemWayland::CreateNewWindow(const std::string& name,
       std::unique_lock lock(m_surfaceOutputsMutex);
       m_surfaceOutputs.emplace(output);
       lock.unlock();
+      if (m_colorManager)
+        static_cast<void>(
+            m_colorManager->SetOutput(output->GetGlobalName(), output->GetWaylandOutput()));
       UpdateBufferScale();
       UpdateTouchDpi();
     }
@@ -283,9 +292,21 @@ bool CWinSystemWayland::CreateNewWindow(const std::string& name,
     {
       CLog::Log(LOGDEBUG, "Leaving output \"{}\" with scale {}", UserFriendlyOutputName(output),
                 output->GetScale());
-      std::unique_lock lock(m_surfaceOutputsMutex);
-      m_surfaceOutputs.erase(output);
-      lock.unlock();
+      std::shared_ptr<COutput> replacementOutput;
+      {
+        std::unique_lock lock(m_surfaceOutputsMutex);
+        m_surfaceOutputs.erase(output);
+        if (!m_surfaceOutputs.empty())
+          replacementOutput = *m_surfaceOutputs.begin();
+      }
+
+      if (m_colorManager && m_colorManager->UnsetOutput(output->GetGlobalName()) &&
+          replacementOutput)
+      {
+        static_cast<void>(m_colorManager->SetOutput(
+            replacementOutput->GetGlobalName(), replacementOutput->GetWaylandOutput()));
+      }
+
       UpdateBufferScale();
       UpdateTouchDpi();
     }
@@ -431,7 +452,23 @@ bool CWinSystemWayland::DestroyWindow()
 {
   const bool replacedSurface = static_cast<bool>(m_surface);
 
-  // Make sure no more events get processed when we kill the instances
+  if (replacedSurface)
+    m_outputAuthorityInvalidationHandlers.Invoke(
+        OutputAuthorityInvalidation::SURFACE_REPLACEMENT);
+
+  if (m_colorManager)
+  {
+    if (!m_colorManager->PrepareForOwnerAdmissionClose(2s))
+    {
+      CLog::Log(LOGERROR,
+                "WAYLAND-PREPARATION refusing owner admission close with unresolved cleanup");
+      return false;
+    }
+    m_colorManager->UnsetSurface();
+  }
+
+  // Close owner admission only after every accepted preparation has exact
+  // owner-thread physical completion.
   CWinEventsWayland::SetDisplay(nullptr);
 
   m_shellSurface.reset();
@@ -439,8 +476,6 @@ bool CWinSystemWayland::DestroyWindow()
   m_viewport = wayland::viewport_t();
   m_fractionalScale = wayland::fractional_scale_v1_t();
   m_surface = wayland::surface_t();
-  if (replacedSurface)
-    QueueOutputAuthorityInvalidation(OutputAuthorityInvalidation::SURFACE_REPLACEMENT);
   m_windowDecorator.reset();
   m_seats.clear();
   m_lastSetOutput.proxy_release();
@@ -726,6 +761,9 @@ void CWinSystemWayland::ApplyWindowGeometry()
 
 void CWinSystemWayland::ProcessMessages()
 {
+  if (m_colorManager)
+    static_cast<void>(m_colorManager->ProcessOutputImageDescriptionPreparationEvents(8));
+
   if (m_waitingForApply)
   {
     // Do not put multiple size updates into the pipeline, this would only make
@@ -761,6 +799,13 @@ void CWinSystemWayland::ProcessMessages()
         std::unique_lock lock(m_outputsMutex);
         auto const& desktopRes = CDisplaySettings::GetInstance().GetResolutionInfo(RES_DESKTOP);
         auto output = FindOutputByUserFriendlyName(desktopRes.strOutput);
+        if (!output)
+        {
+          CLog::LogF(LOGWARNING,
+                     "Output hotplug left no matching current output for '{}'",
+                     desktopRes.strOutput);
+          break;
+        }
         auto const& wlOutput = output->GetWaylandOutput();
         // Maybe the output that was added was the one we should be on?
         if (m_bFullScreen && m_lastSetOutput != wlOutput)
@@ -1271,12 +1316,17 @@ void CWinSystemWayland::OnOutputRemoved(std::uint32_t name)
 {
   m_outputsInPreparation.erase(name);
 
-  std::unique_lock lock(m_outputsMutex);
-  if (m_outputs.erase(name) != 0)
+  bool removed{false};
   {
-    // Theoretically, the compositor should automatically put us on another
-    // (visible and connected) output if the output we were on is lost,
-    // so there is nothing in particular to do here
+    std::unique_lock lock(m_outputsMutex);
+    removed = m_outputs.erase(name) != 0;
+  }
+
+  if (removed)
+  {
+    if (m_colorManager)
+      static_cast<void>(m_colorManager->UnsetOutput(name));
+    m_protocol.SendOutMessage(WinSystemWaylandProtocol::OUTPUT_HOTPLUG);
   }
 }
 
@@ -1566,6 +1616,18 @@ KODI::CSignalRegistration CWinSystemWayland::RegisterOnOutputAuthorityInvalidati
     const OutputAuthorityInvalidationHandler& handler)
 {
   return m_outputAuthorityInvalidationHandlers.Register(handler);
+}
+
+std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget>
+CWinSystemWayland::GetPreparingResourceAuthorityTarget()
+{
+  return m_colorManager ? m_colorManager->GetPreparingResourceAuthorityTarget() : nullptr;
+}
+
+std::shared_ptr<KODI::VIDEO::IOutputImageDescriptionPreparationPlatform>
+CWinSystemWayland::GetOutputImageDescriptionPreparationPlatform()
+{
+  return m_colorManager ? m_colorManager->GetOutputImageDescriptionPreparationPlatform() : nullptr;
 }
 
 void CWinSystemWayland::QueueOutputAuthorityInvalidation(OutputAuthorityInvalidation event)

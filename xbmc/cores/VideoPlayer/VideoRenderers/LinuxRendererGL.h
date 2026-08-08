@@ -76,6 +76,8 @@ public:
   bool Configure(const VideoPicture &picture, float fps, unsigned int orientation) override;
   bool IsConfigured() override { return m_bConfigured; }
   KODI::VIDEO::RendererColorCapabilities GetColorCapabilities() const override;
+  KODI::VIDEO::VideoRenderTargetPreparationProducerSnapshot
+  GetOutputPreparationRenderTargetSnapshot() const override;
   void AddVideoPicture(const VideoPicture &picture, int index) override;
   void AddVideoPicture(const VideoPicture& picture, int index, uint64_t generation) override;
   void AddVideoPicture(const VideoPicture& picture,
@@ -280,6 +282,13 @@ protected:
   virtual int GetLibplaceboSourcePlanes() const { return 3; }
   virtual int GetLibplaceboBitShift(const CPictureBuffer& buf) const { return 0; }
   void DeleteLibplaceboTarget(int index);
+  bool BeginOutputPreparationRenderTargetLifetime(
+      KODI::VIDEO::OutputEncoding encoding);
+  bool PublishOutputPreparationRenderTargetAvailable(
+      KODI::VIDEO::OutputEncoding encoding,
+      uint32_t allocationWidth,
+      uint32_t allocationHeight);
+  void RetireOutputPreparationRenderTargetLifetime();
   bool ShouldRenderWithLibplacebo(const CPictureBuffer& buf) const;
   bool ShouldExecuteQualifiedColorRequest(const CPictureBuffer& buf) const;
   bool BuildLibplaceboSourceFrame(CPictureBuffer& buf,
@@ -312,6 +321,8 @@ protected:
                              uint64_t reshapeHash,
                              KODI::VIDEO::RENDERER::ColorMapFunctionDiagnostic colorMapFunction);
 
+  KODI::VIDEO::VideoRenderTargetPreparationProducerOwner
+      m_outputPreparationRenderTargetProducer;
   GLuint m_plTargetTex[NUM_BUFFERS] = {};
   GLuint m_plTargetFbo[NUM_BUFFERS] = {};
   int m_plTargetWidth[NUM_BUFFERS] = {};

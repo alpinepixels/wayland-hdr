@@ -11,6 +11,9 @@
 
 #include <gtest/gtest.h>
 
+#include <type_traits>
+#include <utility>
+
 namespace
 {
 class CTestLinuxRendererGL : public CLinuxRendererGL
@@ -132,4 +135,13 @@ TEST(TestLinuxRendererGLColorCapabilities, AdvertisesOnlyProgressiveProcessing)
   EXPECT_NE(capabilities.dolbyVision,
             KODI::VIDEO::DolbyVisionProcessingCapability::NATIVE_PLATFORM);
   EXPECT_NE(capabilities.hdr10Plus, KODI::VIDEO::Hdr10PlusCapability::NATIVE_OUTPUT);
+}
+
+TEST(TestLinuxRendererGLRenderTargetPreparation, ExposesBoundedCopiedSnapshotContract)
+{
+  static_assert(std::is_same_v<
+                decltype(std::declval<const CLinuxRendererGL&>()
+                             .GetOutputPreparationRenderTargetSnapshot()),
+                KODI::VIDEO::VideoRenderTargetPreparationProducerSnapshot>);
+  SUCCEED();
 }

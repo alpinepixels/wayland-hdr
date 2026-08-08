@@ -16,6 +16,8 @@
 #include "cores/VideoPlayer/VideoColorSemanticCandidate.h"
 #include "cores/VideoPlayer/VideoColorRenderRequest.h"
 #include "cores/VideoPlayer/VideoOutputPreparationCollector.h"
+#include "cores/VideoPlayer/VideoOutputPreparationProducer.h"
+#include "cores/VideoPlayer/VideoOutputImageDescriptionPreparation.h"
 #include "cores/VideoPlayer/VideoOutputShadow.h"
 #include "cores/VideoPlayer/VideoRenderers/BaseRenderer.h"
 #include "cores/VideoPlayer/VideoRenderers/OverlayRenderer.h"
@@ -255,6 +257,12 @@ public:
   KODI::VIDEO::OutputPreparationPublicationResult PublishGuiCompositePreparation(
       const KODI::VIDEO::GuiCompositePreparationPublication& publication,
       uint64_t expectedCollectorQualificationGeneration);
+  void SetOutputImageDescriptionPreparationPlatform(
+      std::weak_ptr<KODI::VIDEO::IOutputImageDescriptionPreparationPlatform> platform);
+  [[nodiscard]] KODI::VIDEO::OutputImageDescriptionPreparationCommitResult
+  CommitOutputImageDescriptionPreparation(
+      const KODI::VIDEO::OutputImageDescriptionPreparationEvent& event,
+      const KODI::VIDEO::OutputImageDescriptionPreparationPublication& publication);
   // CORRECTED-PHASE-5-SLICE-5F-CENTRAL-FANOUT
   KODI::VIDEO::VideoAuthorityDeferredRegistrationResult RegisterDeferredAuthorityTarget(
       KODI::VIDEO::VideoAuthorityRevocationTarget target,
@@ -266,6 +274,7 @@ public:
 
   void NotifyPlatformCapabilityLoss();
   void NotifySurfaceReplacement();
+  void NotifyOutputAdapterChange();
   void AddOverlay(std::shared_ptr<CDVDOverlay> o,
                   double pts,
                   const PresentationReservation& reservation);
@@ -667,6 +676,21 @@ protected:
       uint64_t expectedCollectorQualificationGeneration) const;
   [[nodiscard]] std::optional<AuthorityRevocationSnapshot>
   TryPromoteOutputAdapterPreparationLocked();
+  // Phase 6: copy independently-owned S/T/G producer snapshots only after
+  // renderer presentation work has returned. The overload taking snapshots is
+  // the deterministic test seam; neither method transfers producer ownership.
+  void CollectOutputPreparationProducerSnapshotsAfterRender(
+      const PresentationFrame& renderedFrame);
+  void PublishOutputPreparationProducerSnapshotsAfterRender(
+      const PresentationFrame& renderedFrame,
+      const KODI::VIDEO::OutputSurfacePreparationProducerSnapshot& surfaceSnapshot,
+      const KODI::VIDEO::VideoRenderTargetPreparationProducerSnapshot& targetSnapshot,
+      const KODI::VIDEO::GuiCompositePreparationProducerSnapshot& guiSnapshot);
+
+  [[nodiscard]] std::optional<KODI::VIDEO::OutputImageDescriptionPreparationCommand>
+  BuildOutputImageDescriptionPreparationCommandLocked();
+  void DispatchOutputImageDescriptionPreparation(
+      const KODI::VIDEO::OutputImageDescriptionPreparationCommand& command);
 
   KODI::VIDEO::VideoAuthorityDeferredTargetRegistry m_authorityDeferredTargets;
   bool m_admissionClosurePendingRevocation{false}; // m_presentlock
@@ -679,6 +703,35 @@ protected:
   // even when no records are currently retained, so work copied under the old
   // lifetime cannot repopulate the collector after revocation.
   uint64_t m_outputPreparationCollectorQualificationGeneration{1}; // m_presentlock
+  struct OutputPreparationProducerCollectionState
+  {
+    uint64_t collectorQualificationGeneration{0};
+    uint64_t producerPublicationGeneration{0};
+  };
+
+  struct OutputPreparationTargetCollectionState
+  {
+    uint64_t collectorQualificationGeneration{0};
+    uint64_t producerPublicationGeneration{0};
+    VideoPictureIdentity identity;
+    RenderFrameHandle handle;
+    uint64_t rendererGeneration{0};
+  };
+
+  // Render-thread-owned orchestration state. Surface/GUI retain producer-owned
+  // ordering. Target needs a separate logical collector ordering because exact
+  // frame qualification may change without a new physical target lifetime.
+  OutputPreparationProducerCollectionState m_outputPreparationSurfaceCollection;
+  OutputPreparationProducerCollectionState m_outputPreparationGuiCollection;
+  OutputPreparationTargetCollectionState m_outputPreparationTargetCollection;
+  uint64_t m_outputPreparationTargetLogicalPublicationGeneration{0};
+
+  std::optional<KODI::VIDEO::OutputImageDescriptionPreparationCommand>
+      m_lastOutputImageDescriptionPreparationCommand; // m_presentlock
+  uint64_t m_outputImageDescriptionPreparationRequestGeneration{0}; // m_presentlock
+  std::mutex m_outputImageDescriptionPreparationPlatformMutex;
+  std::weak_ptr<KODI::VIDEO::IOutputImageDescriptionPreparationPlatform>
+      m_outputImageDescriptionPreparationPlatform;
   KODI::VIDEO::CurrentOutputAuthorizationMailbox m_outputAuthorizationMailbox;
   KODI::VIDEO::VideoOutputShadowObserver m_outputShadowObserver;
   // Lock order is m_presentlock -> m_outputShadowMutex. The shadow drain takes only
