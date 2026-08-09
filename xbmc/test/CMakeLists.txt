@@ -19,6 +19,7 @@ if("wayland" IN_LIST CORE_PLATFORM_NAME_LC)
   list(APPEND SOURCES ../windowing/wayland/test/TestColorManagementCapabilities.cpp
                       ../windowing/wayland/test/TestEglSurfaceCapabilities.cpp
                       ../windowing/wayland/test/TestImageDescriptionPreparation.cpp
+                      ../windowing/wayland/test/TestActivationMailboxAuthorityTarget.cpp
                       ../windowing/wayland/test/TestImageDescriptionPreparationHandoff.cpp
                       ../windowing/wayland/test/TestImageDescriptionPreparationWayland.cpp
                       ../windowing/wayland/test/TestImageDescriptionPreparationOwner.cpp

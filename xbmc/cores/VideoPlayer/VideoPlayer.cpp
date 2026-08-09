@@ -95,6 +95,13 @@ struct CVideoPlayer::PlatformAuthorityInvalidationRegistration
   std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget> preparingResourceOwner;
   std::optional<KODI::VIDEO::VideoAuthorityDeferredRegistrationToken>
       preparingResourceRegistration;
+    std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget> surfaceActivationMailboxOwner;
+    std::optional<KODI::VIDEO::VideoAuthorityDeferredRegistrationToken>
+        surfaceActivationMailboxRegistration;
+    std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget>
+        imageDescriptionActivationMailboxOwner;
+    std::optional<KODI::VIDEO::VideoAuthorityDeferredRegistrationToken>
+        imageDescriptionActivationMailboxRegistration;
   std::shared_ptr<KODI::VIDEO::IOutputImageDescriptionPreparationPlatform>
       imageDescriptionPreparationPlatform;
   std::shared_ptr<KODI::VIDEO::IOutputImageDescriptionPreparationCommitter>
@@ -858,6 +865,55 @@ CVideoPlayer::CVideoPlayer(IPlayerCallback& callback)
     }
 
 
+
+    auto surfaceActivationMailboxOwner =
+        system->GetSurfaceActivationMailboxAuthorityTarget();
+    if (surfaceActivationMailboxOwner)
+    {
+      const auto registration = m_renderManager.RegisterDeferredAuthorityTarget(
+          KODI::VIDEO::VideoAuthorityRevocationTarget::SURFACE_ACTIVATION_MAILBOX,
+          surfaceActivationMailboxOwner);
+      if (registration.status ==
+              KODI::VIDEO::VideoAuthorityDeferredRegistrationStatus::REGISTERED &&
+          registration.registration)
+      {
+        m_platformAuthorityInvalidationRegistration->surfaceActivationMailboxOwner =
+            std::move(surfaceActivationMailboxOwner);
+        m_platformAuthorityInvalidationRegistration->surfaceActivationMailboxRegistration =
+            *registration.registration;
+      }
+      else
+      {
+        CLog::LogF(LOGERROR,
+                   "PLATFORM-AUTHORITY failed to bind SURFACE_ACTIVATION_MAILBOX status={}",
+                   static_cast<int>(registration.status));
+      }
+    }
+
+    auto imageDescriptionActivationMailboxOwner =
+        system->GetImageDescriptionActivationMailboxAuthorityTarget();
+    if (imageDescriptionActivationMailboxOwner)
+    {
+      const auto registration = m_renderManager.RegisterDeferredAuthorityTarget(
+          KODI::VIDEO::VideoAuthorityRevocationTarget::IMAGE_DESCRIPTION_ACTIVATION_MAILBOX,
+          imageDescriptionActivationMailboxOwner);
+      if (registration.status ==
+              KODI::VIDEO::VideoAuthorityDeferredRegistrationStatus::REGISTERED &&
+          registration.registration)
+      {
+        m_platformAuthorityInvalidationRegistration->imageDescriptionActivationMailboxOwner =
+            std::move(imageDescriptionActivationMailboxOwner);
+        m_platformAuthorityInvalidationRegistration->imageDescriptionActivationMailboxRegistration =
+            *registration.registration;
+      }
+      else
+      {
+        CLog::LogF(LOGERROR,
+                   "PLATFORM-AUTHORITY failed to bind IMAGE_DESCRIPTION_ACTIVATION_MAILBOX status={}",
+                   static_cast<int>(registration.status));
+      }
+    }
+
     auto imageDescriptionPreparationPlatform =
         system->GetOutputImageDescriptionPreparationPlatform();
     if (imageDescriptionPreparationPlatform)
@@ -903,6 +959,38 @@ CVideoPlayer::~CVideoPlayer()
         {});
     m_platformAuthorityInvalidationRegistration->imageDescriptionPreparationCommitter.reset();
     m_platformAuthorityInvalidationRegistration->imageDescriptionPreparationPlatform.reset();
+  }
+
+  if (m_platformAuthorityInvalidationRegistration &&
+      m_platformAuthorityInvalidationRegistration->imageDescriptionActivationMailboxRegistration)
+  {
+    const auto result = m_renderManager.UnregisterDeferredAuthorityTarget(
+        *m_platformAuthorityInvalidationRegistration->imageDescriptionActivationMailboxRegistration);
+    if (result.status !=
+        KODI::VIDEO::VideoAuthorityDeferredUnregistrationStatus::UNREGISTERED)
+    {
+      CLog::LogF(LOGERROR,
+                 "PLATFORM-AUTHORITY failed to unbind IMAGE_DESCRIPTION_ACTIVATION_MAILBOX status={}",
+                 static_cast<int>(result.status));
+    }
+    m_platformAuthorityInvalidationRegistration->imageDescriptionActivationMailboxRegistration.reset();
+    m_platformAuthorityInvalidationRegistration->imageDescriptionActivationMailboxOwner.reset();
+  }
+
+  if (m_platformAuthorityInvalidationRegistration &&
+      m_platformAuthorityInvalidationRegistration->surfaceActivationMailboxRegistration)
+  {
+    const auto result = m_renderManager.UnregisterDeferredAuthorityTarget(
+        *m_platformAuthorityInvalidationRegistration->surfaceActivationMailboxRegistration);
+    if (result.status !=
+        KODI::VIDEO::VideoAuthorityDeferredUnregistrationStatus::UNREGISTERED)
+    {
+      CLog::LogF(LOGERROR,
+                 "PLATFORM-AUTHORITY failed to unbind SURFACE_ACTIVATION_MAILBOX status={}",
+                 static_cast<int>(result.status));
+    }
+    m_platformAuthorityInvalidationRegistration->surfaceActivationMailboxRegistration.reset();
+    m_platformAuthorityInvalidationRegistration->surfaceActivationMailboxOwner.reset();
   }
 
   if (m_platformAuthorityInvalidationRegistration &&

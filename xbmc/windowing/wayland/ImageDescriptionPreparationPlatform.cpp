@@ -129,6 +129,13 @@ void CWaylandImageDescriptionPreparationPlatform::SetCommitter(
   m_committer = std::move(committer);
 }
 
+void CWaylandImageDescriptionPreparationPlatform::SetReadyActivationRouter(
+    ReadyActivationRouter router)
+{
+  std::unique_lock lock(m_mutex);
+  m_readyActivationRouter = std::move(router);
+}
+
 KODI::VIDEO::OutputImageDescriptionPreparationSubmissionStatus
 CWaylandImageDescriptionPreparationPlatform::Submit(
     const KODI::VIDEO::OutputImageDescriptionPreparationCommand& command)
@@ -458,6 +465,22 @@ WaylandImageDescriptionCommitResult CWaylandImageDescriptionPreparationPlatform:
              event.request.qualification.requestGeneration,
              event.preparedResourceGeneration, event.request.bindingGeneration,
              event.request.surfaceLifetimeToken, event.request.revocationGeneration);
+  if (event.kind == WaylandImageDescriptionPreparationEventKind::READY &&
+      (result.status == OutputImageDescriptionPreparationCommitStatus::PUBLISHED ||
+       result.status == OutputImageDescriptionPreparationCommitStatus::UNCHANGED))
+  {
+    ReadyActivationRouter router;
+    {
+      std::unique_lock lock(m_mutex);
+      router = m_readyActivationRouter;
+    }
+    if (router)
+    {
+      router(command, event.preparedResourceGeneration, event.request.bindingGeneration,
+             event.request.surfaceLifetimeToken);
+    }
+  }
+
   return {MapCommitStatus(result.status), result.publicationResult};
 }
 

@@ -32,6 +32,7 @@ enum class ColorOutputSignalSubmissionStatus;
 class IVideoAuthorityDeferredTarget;
 class IOutputImageDescriptionPreparationPlatform;
 struct VideoOutputColorState;
+struct OutputPresentationAuthorization;
 }
 
 struct RESOLUTION_WHR
@@ -219,6 +220,21 @@ public:
   {
     return {};
   }
+  virtual std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget>
+  GetSurfaceActivationMailboxAuthorityTarget()
+  {
+    return {};
+  }
+  virtual void SubmitSurfaceActivationAuthorization(
+      const KODI::VIDEO::OutputPresentationAuthorization& authorization)
+  {
+  }
+  virtual std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget>
+  GetImageDescriptionActivationMailboxAuthorityTarget()
+  {
+    return {};
+  }
+
   virtual std::shared_ptr<KODI::VIDEO::IOutputImageDescriptionPreparationPlatform>
   GetOutputImageDescriptionPreparationPlatform()
   {

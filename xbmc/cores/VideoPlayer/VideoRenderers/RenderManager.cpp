@@ -5421,9 +5421,17 @@ CRenderManager::SchedulerApplicationResult CRenderManager::ApplySchedulerDecisio
 
   const SchedulerApplicationResult result =
       ApplyValidatedSchedulerDecision(snapshot, decision, revocation);
+  std::optional<KODI::VIDEO::OutputPresentationAuthorization> surfaceActivationAuthorization;
   std::optional<KODI::VIDEO::OutputImageDescriptionPreparationCommand> preparationCommand;
   if (result == SchedulerApplicationResult::APPLIED)
+  {
+    if (const auto current = BuildCurrentOutputAuthorizationCommandLocked(
+            GetCurrentPresentation(), m_dvdClock.GetTimingSnapshot().timelineGeneration))
+    {
+      surfaceActivationAuthorization = current->authorization;
+    }
     preparationCommand = BuildOutputImageDescriptionPreparationCommandLocked();
+  }
   const bool acceptedNoAction =
       result == SchedulerApplicationResult::NO_ACTION &&
       (decision.type == PresentationDecisionType::WAIT ||
@@ -5439,6 +5447,11 @@ CRenderManager::SchedulerApplicationResult CRenderManager::ApplySchedulerDecisio
   presentationLock.unlock();
   if (revocation)
     ExecuteAuthorityRevocationFanoutUnlocked(*revocation);
+  if (surfaceActivationAuthorization)
+  {
+    if (auto* winSystem = CServiceBroker::GetWinSystem())
+      winSystem->SubmitSurfaceActivationAuthorization(*surfaceActivationAuthorization);
+  }
   if (preparationCommand)
     DispatchOutputImageDescriptionPreparation(*preparationCommand);
   return result;

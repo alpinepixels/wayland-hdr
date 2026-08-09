@@ -54,6 +54,8 @@ public:
       const WaylandImageDescriptionPreparationRequest& request) const;
   [[nodiscard]] bool AdoptPreparation(
       std::shared_ptr<CWaylandImageDescriptionPreparation> preparation);
+  [[nodiscard]] WaylandImageDescriptionAttachmentResult RequestAttachment(
+      uint64_t preparedResourceGeneration);
   [[nodiscard]] bool ReleaseCompletedPreparation();
 
   [[nodiscard]] bool PrepareForOwnerAdmissionClose(std::chrono::milliseconds timeout);

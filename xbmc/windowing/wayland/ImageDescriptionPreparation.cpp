@@ -47,6 +47,24 @@ WaylandImageDescriptionPreparationCreateStatus MapCreateStatus(
   return WaylandImageDescriptionPreparationCreateStatus::OWNER_UNAVAILABLE;
 }
 
+WaylandImageDescriptionAttachmentResult MapAttachmentResult(
+    WaylandImageDescriptionOwnerTaskEnqueueResult result)
+{
+  switch (result)
+  {
+    case WaylandImageDescriptionOwnerTaskEnqueueResult::ACCEPTED:
+      return WaylandImageDescriptionAttachmentResult::ACCEPTED;
+    case WaylandImageDescriptionOwnerTaskEnqueueResult::ADMISSION_CLOSED:
+      return WaylandImageDescriptionAttachmentResult::ADMISSION_CLOSED;
+    case WaylandImageDescriptionOwnerTaskEnqueueResult::OWNER_UNAVAILABLE:
+    case WaylandImageDescriptionOwnerTaskEnqueueResult::NOT_SUBMITTED:
+      return WaylandImageDescriptionAttachmentResult::OWNER_UNAVAILABLE;
+    case WaylandImageDescriptionOwnerTaskEnqueueResult::INVALID_TASK:
+      return WaylandImageDescriptionAttachmentResult::INVALID_OWNER_TASK;
+  }
+  return WaylandImageDescriptionAttachmentResult::OWNER_UNAVAILABLE;
+}
+
 WaylandImageDescriptionRetirementResult MapRetirementResult(
     WaylandImageDescriptionOwnerTaskEnqueueResult result)
 {
@@ -205,7 +223,58 @@ public:
     return m_completion;
   }
 
+  [[nodiscard]] WaylandImageDescriptionAttachmentResult RequestAttachment()
+  {
+    const auto self = shared_from_this();
+    {
+      std::unique_lock lock(m_mutex);
+      if (m_operationState != TerminalOperationState::ACTIVE)
+        return WaylandImageDescriptionAttachmentResult::STALE;
+      if (m_attachmentQueued || m_attached)
+        return WaylandImageDescriptionAttachmentResult::DUPLICATE;
+      m_attachmentQueued = true;
+    }
+
+    const auto submission = m_executor->Enqueue(
+        {[self] { self->AttachOnOwnerThread(); },
+         [self] { self->ReconcileAttachmentFailure(); }});
+
+    if (submission != WaylandImageDescriptionOwnerTaskEnqueueResult::ACCEPTED)
+    {
+      std::unique_lock lock(m_mutex);
+      m_attachmentQueued = false;
+    }
+    return MapAttachmentResult(submission);
+  }
+
 private:
+  void AttachOnOwnerThread()
+  {
+    std::shared_ptr<IWaylandImageDescriptionPreparationResource> resource;
+    {
+      std::unique_lock lock(m_mutex);
+      if (m_operationState != TerminalOperationState::ACTIVE || !m_attachmentQueued || m_attached)
+        return;
+      resource = m_resource;
+    }
+
+    const bool attached = resource && resource->AttachOnOwnerThread();
+
+    std::unique_lock lock(m_mutex);
+    if (m_operationState == TerminalOperationState::ACTIVE && m_attachmentQueued)
+    {
+      m_attachmentQueued = false;
+      m_attached = attached;
+    }
+  }
+
+  void ReconcileAttachmentFailure()
+  {
+    std::unique_lock lock(m_mutex);
+    if (m_operationState == TerminalOperationState::ACTIVE)
+      m_attachmentQueued = false;
+  }
+
   [[nodiscard]] WaylandImageDescriptionRetirementResult SubmitDestruction()
   {
     const auto self = shared_from_this();
@@ -295,6 +364,8 @@ private:
   std::mutex m_mutex;
   TerminalOperationState m_operationState{TerminalOperationState::ACTIVE};
   bool m_retirementPending{false};
+  bool m_attachmentQueued{false};
+  bool m_attached{false};
   std::shared_ptr<IWaylandImageDescriptionPreparationResource> m_resource;
   std::weak_ptr<CWaylandImageDescriptionPreparation> m_logicalOwner;
   std::shared_ptr<CWaylandImageDescriptionPhysicalLifetime> m_cleanupHold;
@@ -408,6 +479,20 @@ CWaylandImageDescriptionPreparation::GetPhysicalCompletionRecord() const
 {
   std::unique_lock lock(m_mutex);
   return m_completionRecord;
+}
+
+WaylandImageDescriptionAttachmentResult CWaylandImageDescriptionPreparation::RequestAttachment()
+{
+  std::shared_ptr<CWaylandImageDescriptionPhysicalLifetime> lifetime;
+  {
+    std::unique_lock lock(m_mutex);
+    if (m_state != WaylandImageDescriptionPreparationState::READY)
+      return m_state == WaylandImageDescriptionPreparationState::PREPARING
+                 ? WaylandImageDescriptionAttachmentResult::NOT_READY
+                 : WaylandImageDescriptionAttachmentResult::STALE;
+    lifetime = m_physicalLifetime;
+  }
+  return lifetime ? lifetime->RequestAttachment() : WaylandImageDescriptionAttachmentResult::STALE;
 }
 
 WaylandImageDescriptionCallbackResult CWaylandImageDescriptionPreparation::HandleReady(

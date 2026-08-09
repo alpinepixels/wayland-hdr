@@ -103,6 +103,12 @@ public:
       const OutputAuthorityInvalidationHandler& handler) override;
   std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget>
   GetPreparingResourceAuthorityTarget() override;
+  std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget>
+  GetSurfaceActivationMailboxAuthorityTarget() override;
+  void SubmitSurfaceActivationAuthorization(
+      const KODI::VIDEO::OutputPresentationAuthorization& authorization) override;
+  std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget>
+  GetImageDescriptionActivationMailboxAuthorityTarget() override;
   std::shared_ptr<KODI::VIDEO::IOutputImageDescriptionPreparationPlatform>
   GetOutputImageDescriptionPreparationPlatform() override;
 

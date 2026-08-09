@@ -8,6 +8,10 @@
 
 #pragma once
 
+#include "ActivationMailboxAuthorityTarget.h"
+#include "ImageDescriptionPreparationOwner.h"
+#include "ImageDescriptionPreparationWayland.h"
+
 #include <limits>
 #include <mutex>
 #include <optional>
@@ -112,6 +116,90 @@ private:
   WaylandCurrentOutputCapabilityQuerySnapshot m_snapshot;
 };
 
+enum class WaylandColorOutputSignalAction
+{
+  REJECT,
+  SDR_UNSET,
+  POLICY_HDR_ACKNOWLEDGE,
+};
+
+[[nodiscard]] WaylandColorOutputSignalAction ClassifyWaylandColorOutputSignal(
+    const KODI::VIDEO::VideoOutputColorState& output);
+
+class CWaylandCurrentActivationAuthorizationState
+{
+public:
+  [[nodiscard]] bool Publish(
+      const KODI::VIDEO::OutputPresentationAuthorization& authorization);
+  void Clear();
+  [[nodiscard]] std::optional<KODI::VIDEO::OutputPresentationAuthorization> GetSnapshot() const;
+
+private:
+  mutable std::mutex m_mutex;
+  std::optional<KODI::VIDEO::OutputPresentationAuthorization> m_current;
+};
+
+[[nodiscard]] WaylandActivationReceiverStatus QualifyWaylandImageDescriptionAttachment(
+    const WaylandActivationMailboxSnapshot& surfaceMailbox,
+    const WaylandActivationMailboxSnapshot& imageDescriptionMailbox,
+    const WaylandImageDescriptionPreparationOwnerSnapshot& owner,
+    const WaylandCurrentOutputCapabilityQuerySnapshot& output,
+    const std::optional<KODI::VIDEO::OutputPresentationAuthorization>& currentAuthorization,
+    const WaylandImageDescriptionPreparationSnapshot& preparation);
+
+struct WaylandActivationExecutionProviders
+{
+  std::function<WaylandActivationMailboxSnapshot()> surfaceMailbox;
+  std::function<WaylandActivationMailboxSnapshot()> imageDescriptionMailbox;
+  std::function<WaylandImageDescriptionPreparationOwnerSnapshot()> owner;
+  std::function<WaylandCurrentOutputCapabilityQuerySnapshot()> output;
+  std::function<std::optional<KODI::VIDEO::OutputPresentationAuthorization>()> currentAuthorization;
+
+  [[nodiscard]] bool IsValid() const
+  {
+    return surfaceMailbox && imageDescriptionMailbox && owner && output && currentAuthorization;
+  }
+};
+
+struct WaylandActivationExecutionHooks
+{
+  std::function<void()> claimed;
+  std::function<void()> mutationBegun;
+};
+
+struct WaylandActivationExecutionResult
+{
+  uint64_t ticketId{0};
+  WaylandActivationReceiverStatus firstQualification{WaylandActivationReceiverStatus::INVALID};
+  WaylandActivationReceiverStatus secondQualification{WaylandActivationReceiverStatus::INVALID};
+  WaylandActivationMutationOutcome outcome{WaylandActivationMutationOutcome::INVALID};
+  bool nativeInvoked{false};
+  bool nativeSucceeded{false};
+};
+
+[[nodiscard]] WaylandActivationExecutionResult ExecuteWaylandImageDescriptionActivation(
+    const WaylandActivationExecutionProviders& providers,
+    const WaylandImageDescriptionPreparationSnapshot& preparation,
+    CWaylandActivationMutationTicketTracker& ticketTracker,
+    bool prerequisiteReady,
+    const std::function<bool()>& nativeMutation,
+    const WaylandActivationExecutionHooks& hooks = {});
+
+[[nodiscard]] std::string_view WaylandActivationMutationOutcomeName(
+    WaylandActivationMutationOutcome outcome);
+
+[[nodiscard]] std::string FormatWaylandActivationTicketDiagnostic(
+    const WaylandActivationExecutionResult& execution,
+    const std::optional<WaylandActivationMutationTicketSnapshot>& ticket,
+    std::optional<WaylandActivationMutationOutcome> observedOutcome = std::nullopt);
+
+void RevokeWaylandActivationExecution(
+    CWaylandCurrentActivationAuthorizationState& authorizationState,
+    CWaylandActivationMutationTicketTracker& ticketTracker);
+
+[[nodiscard]] bool IsWaylandActivationAuthoritativeSuccess(
+    const WaylandActivationExecutionResult& execution);
+
 struct WaylandCurrentOutputCapabilityProtocolActions
 {
   std::function<bool(uint64_t outputLifetimeGeneration)> bindCurrentOutput;
@@ -122,6 +210,20 @@ struct WaylandCurrentOutputCapabilityProtocolActions
     CWaylandCurrentOutputCapabilityQueryState& state,
     uint32_t outputGlobalName,
     const WaylandCurrentOutputCapabilityProtocolActions& actions);
+
+
+void InstallWaylandImageDescriptionActivationRouter(
+    const std::shared_ptr<CWaylandImageDescriptionPreparationPlatform>& platform,
+    const std::shared_ptr<CWaylandImageDescriptionPreparationOwner>& owner,
+    const std::shared_ptr<CWaylandActivationMailboxAuthorityTarget>& mailbox,
+    std::function<WaylandCurrentOutputCapabilityQuerySnapshot()> outputSnapshotProvider);
+
+
+[[nodiscard]] WaylandActivationMailboxSubmissionStatus SubmitWaylandSurfaceActivationMailbox(
+    const std::shared_ptr<CWaylandImageDescriptionPreparationOwner>& owner,
+    const std::shared_ptr<CWaylandActivationMailboxAuthorityTarget>& mailbox,
+    const WaylandCurrentOutputCapabilityQuerySnapshot& output,
+    const KODI::VIDEO::OutputPresentationAuthorization& authorization);
 
 class CColorManager
 {
@@ -149,6 +251,12 @@ public:
   WaylandColorCapabilityPublication GetColorCapabilityPublication() const;
   [[nodiscard]] std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget>
   GetPreparingResourceAuthorityTarget() const;
+  [[nodiscard]] std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget>
+  GetSurfaceActivationMailboxAuthorityTarget() const;
+  [[nodiscard]] WaylandActivationMailboxSubmissionStatus SubmitSurfaceActivationMailbox(
+      const KODI::VIDEO::OutputPresentationAuthorization& authorization);
+  [[nodiscard]] std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget>
+  GetImageDescriptionActivationMailboxAuthorityTarget() const;
   [[nodiscard]] std::shared_ptr<KODI::VIDEO::IOutputImageDescriptionPreparationPlatform>
   GetOutputImageDescriptionPreparationPlatform() const;
   size_t ProcessOutputImageDescriptionPreparationEvents(size_t maximumEvents);
@@ -158,12 +266,17 @@ private:
   bool QueryCurrentOutputImageDescription(uint64_t outputLifetimeGeneration);
 
   CWaylandCurrentOutputCapabilityQueryState m_currentOutputCapabilityQueryState;
+  CWaylandCurrentActivationAuthorizationState m_currentActivationAuthorizationState;
+  CWaylandActivationMutationTicketTracker m_activationMutationTicketTracker;
   std::shared_ptr<CWaylandColorCapabilityCallbackState> m_callbackState{
       std::make_shared<CWaylandColorCapabilityCallbackState>()};
   CapabilityLossHandler m_capabilityLossHandler;
   OutputChangeHandler m_outputChangeHandler;
 
 #ifdef HAS_WAYLAND_COLOR_MANAGEMENT
+  [[nodiscard]] bool AttachCurrentImageDescriptionOnOwnerThread(
+      const WaylandImageDescriptionPreparationSnapshot& preparation,
+      WaylandImageDescriptionNativeAttachment nativeAttachment);
   void OnColorManagerAdded(uint32_t name, wayland::proxy_t&& proxy);
   void OnColorManagerRemoved(uint32_t name);
 
@@ -173,6 +286,22 @@ private:
                         const VideoPicture* videoPicture);
 
   CConnection& m_connection;
+
+  std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget>
+
+      m_surfaceActivationMailboxAuthorityTarget{std::make_shared<
+
+          CWaylandActivationMailboxAuthorityTarget>(
+
+              KODI::VIDEO::VideoAuthorityRevocationTarget::SURFACE_ACTIVATION_MAILBOX)};
+
+  std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget>
+
+      m_imageDescriptionActivationMailboxAuthorityTarget{std::make_shared<
+
+          CWaylandActivationMailboxAuthorityTarget>(
+
+              KODI::VIDEO::VideoAuthorityRevocationTarget::IMAGE_DESCRIPTION_ACTIVATION_MAILBOX)};
 
   std::shared_ptr<CWaylandImageDescriptionPreparationOwner> m_preparationOwner;
   std::shared_ptr<CWaylandImageDescriptionPreparationPlatform> m_preparationPlatform;

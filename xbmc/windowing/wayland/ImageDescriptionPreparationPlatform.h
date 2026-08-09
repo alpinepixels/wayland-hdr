@@ -9,6 +9,7 @@
 #include "ImageDescriptionPreparationOwner.h"
 #include "cores/VideoPlayer/VideoOutputImageDescriptionPreparation.h"
 
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -33,6 +34,12 @@ public:
 
   void SetCommitter(
       std::weak_ptr<KODI::VIDEO::IOutputImageDescriptionPreparationCommitter> committer) override;
+  using ReadyActivationRouter = std::function<void(
+      const KODI::VIDEO::OutputImageDescriptionPreparationCommand& command,
+      uint64_t preparedResourceGeneration,
+      uint64_t bindingGeneration,
+      uint64_t surfaceLifetimeToken)>;
+  void SetReadyActivationRouter(ReadyActivationRouter router);
   [[nodiscard]] KODI::VIDEO::OutputImageDescriptionPreparationSubmissionStatus Submit(
       const KODI::VIDEO::OutputImageDescriptionPreparationCommand& command) override;
   size_t ProcessEvents(size_t maximumEvents) override;
@@ -59,6 +66,7 @@ private:
   std::mutex m_startMutex;
   CWaylandImageDescriptionPreparationFactory* m_factory{nullptr};
   std::weak_ptr<KODI::VIDEO::IOutputImageDescriptionPreparationCommitter> m_committer;
+  ReadyActivationRouter m_readyActivationRouter;
   std::optional<KODI::VIDEO::OutputImageDescriptionPreparationCommand> m_pendingCommand;
   std::optional<KODI::VIDEO::OutputImageDescriptionPreparationCommand> m_currentCommand;
   std::optional<WaylandImageDescriptionPreparationRequest> m_currentRequest;

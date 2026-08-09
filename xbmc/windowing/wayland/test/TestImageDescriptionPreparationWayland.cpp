@@ -131,6 +131,11 @@ public:
     };
   }
 
+  bool AttachOnOwnerThread() override
+  {
+    return false;
+  }
+
   void DestroyOnOwnerThread() override
   {
     ++m_facts->destroyCount;

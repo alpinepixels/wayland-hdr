@@ -223,6 +223,7 @@ class IWaylandImageDescriptionPreparationResource
 public:
   virtual ~IWaylandImageDescriptionPreparationResource() = default;
   virtual void ArmCallbacks() = 0;
+  [[nodiscard]] virtual bool AttachOnOwnerThread() = 0;
   virtual void DestroyOnOwnerThread() = 0;
   [[nodiscard]] virtual bool ReleaseAfterTerminalFailure() = 0;
 };
@@ -270,6 +271,17 @@ enum class WaylandImageDescriptionRetirementResult
   INVALID_OWNER_TASK,
 };
 
+enum class WaylandImageDescriptionAttachmentResult
+{
+  ACCEPTED,
+  DUPLICATE,
+  STALE,
+  NOT_READY,
+  ADMISSION_CLOSED,
+  OWNER_UNAVAILABLE,
+  INVALID_OWNER_TASK,
+};
+
 class CWaylandImageDescriptionPreparation
   : public std::enable_shared_from_this<CWaylandImageDescriptionPreparation>
 {
@@ -282,6 +294,7 @@ public:
   [[nodiscard]] WaylandImageDescriptionPreparationSnapshot GetSnapshot() const;
   [[nodiscard]] std::shared_ptr<CWaylandImageDescriptionPhysicalCompletionRecord>
   GetPhysicalCompletionRecord() const;
+  [[nodiscard]] WaylandImageDescriptionAttachmentResult RequestAttachment();
   [[nodiscard]] WaylandImageDescriptionRetirementResult Retire();
 
 private:

@@ -1624,6 +1624,26 @@ CWinSystemWayland::GetPreparingResourceAuthorityTarget()
   return m_colorManager ? m_colorManager->GetPreparingResourceAuthorityTarget() : nullptr;
 }
 
+std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget>
+CWinSystemWayland::GetSurfaceActivationMailboxAuthorityTarget()
+{
+  return m_colorManager ? m_colorManager->GetSurfaceActivationMailboxAuthorityTarget() : nullptr;
+}
+
+void CWinSystemWayland::SubmitSurfaceActivationAuthorization(
+    const KODI::VIDEO::OutputPresentationAuthorization& authorization)
+{
+  if (m_colorManager)
+    static_cast<void>(m_colorManager->SubmitSurfaceActivationMailbox(authorization));
+}
+
+std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget>
+CWinSystemWayland::GetImageDescriptionActivationMailboxAuthorityTarget()
+{
+  return m_colorManager ? m_colorManager->GetImageDescriptionActivationMailboxAuthorityTarget()
+                        : nullptr;
+}
+
 std::shared_ptr<KODI::VIDEO::IOutputImageDescriptionPreparationPlatform>
 CWinSystemWayland::GetOutputImageDescriptionPreparationPlatform()
 {

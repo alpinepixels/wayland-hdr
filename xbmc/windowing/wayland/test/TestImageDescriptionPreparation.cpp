@@ -108,12 +108,15 @@ private:
 struct ResourceFacts
 {
   uint32_t armCount{0};
+  uint32_t attachCount{0};
   uint32_t destroyAttemptCount{0};
   uint32_t destroyCount{0};
   uint32_t releaseAfterTerminalFailureCount{0};
   bool armedOffOwnerThread{false};
+  bool attachedOffOwnerThread{false};
   bool destroyedOffOwnerThread{false};
   bool throwOnArm{false};
+  bool attachSucceeds{true};
   bool throwOnDestroy{false};
   bool terminalFailureProvedNoOwnership{false};
   std::function<void()> terminalFailureHook;
@@ -135,6 +138,14 @@ public:
     ++m_facts->armCount;
     if (m_facts->throwOnArm)
       throw std::runtime_error("expected callback arming failure");
+  }
+
+  bool AttachOnOwnerThread() override
+  {
+    if (!m_executor.IsOnOwnerThread())
+      m_facts->attachedOffOwnerThread = true;
+    ++m_facts->attachCount;
+    return m_facts->attachSucceeds;
   }
 
   void DestroyOnOwnerThread() override
@@ -289,6 +300,73 @@ TEST(TestWaylandImageDescriptionPreparation, ReadyAndPlainFailedAreOneWay)
   EXPECT_EQ(failed->GetSnapshot().state, WaylandImageDescriptionPreparationState::FAILED);
   EXPECT_FALSE(failed->GetPhysicalCompletionRecord()->GetSnapshot().complete);
   EXPECT_EQ(backend.facts[1]->releaseAfterTerminalFailureCount, 0U);
+}
+
+TEST(TestWaylandImageDescriptionPreparation, ReadyAttachmentQueuesAndExecutesOnOwnerThread)
+{
+  auto executor = std::make_shared<CFakeOwnerExecutor>();
+  CScopedExecutorDrain executorDrain(executor);
+  CFakePreparationBackend backend(*executor);
+  CWaylandImageDescriptionPreparationFactory factory(backend, executor);
+  const auto preparation = Create(factory, *executor);
+
+  ASSERT_EQ(backend.callbacks[0].Ready(), WaylandImageDescriptionCallbackResult::ACCEPTED);
+  EXPECT_EQ(preparation->RequestAttachment(), WaylandImageDescriptionAttachmentResult::ACCEPTED);
+  EXPECT_EQ(preparation->RequestAttachment(), WaylandImageDescriptionAttachmentResult::DUPLICATE);
+  EXPECT_EQ(backend.facts[0]->attachCount, 0U);
+
+  executor->Drain();
+  EXPECT_EQ(backend.facts[0]->attachCount, 1U);
+  EXPECT_FALSE(backend.facts[0]->attachedOffOwnerThread);
+  EXPECT_EQ(preparation->RequestAttachment(), WaylandImageDescriptionAttachmentResult::DUPLICATE);
+}
+
+TEST(TestWaylandImageDescriptionPreparation, AttachmentBeforeReadyFailsClosed)
+{
+  auto executor = std::make_shared<CFakeOwnerExecutor>();
+  CScopedExecutorDrain executorDrain(executor);
+  CFakePreparationBackend backend(*executor);
+  CWaylandImageDescriptionPreparationFactory factory(backend, executor);
+  const auto preparation = Create(factory, *executor);
+
+  EXPECT_EQ(preparation->RequestAttachment(), WaylandImageDescriptionAttachmentResult::NOT_READY);
+  EXPECT_EQ(backend.facts[0]->attachCount, 0U);
+}
+
+TEST(TestWaylandImageDescriptionPreparation, FailedAttachmentCanBeRetried)
+{
+  auto executor = std::make_shared<CFakeOwnerExecutor>();
+  CScopedExecutorDrain executorDrain(executor);
+  CFakePreparationBackend backend(*executor);
+  CWaylandImageDescriptionPreparationFactory factory(backend, executor);
+  const auto preparation = Create(factory, *executor);
+  ASSERT_EQ(backend.callbacks[0].Ready(), WaylandImageDescriptionCallbackResult::ACCEPTED);
+
+  backend.facts[0]->attachSucceeds = false;
+  ASSERT_EQ(preparation->RequestAttachment(), WaylandImageDescriptionAttachmentResult::ACCEPTED);
+  executor->Drain();
+  EXPECT_EQ(backend.facts[0]->attachCount, 1U);
+
+  backend.facts[0]->attachSucceeds = true;
+  ASSERT_EQ(preparation->RequestAttachment(), WaylandImageDescriptionAttachmentResult::ACCEPTED);
+  executor->Drain();
+  EXPECT_EQ(backend.facts[0]->attachCount, 2U);
+  EXPECT_FALSE(backend.facts[0]->attachedOffOwnerThread);
+}
+
+TEST(TestWaylandImageDescriptionPreparation, RetirementMakesQueuedAttachmentStale)
+{
+  auto executor = std::make_shared<CFakeOwnerExecutor>();
+  CScopedExecutorDrain executorDrain(executor);
+  CFakePreparationBackend backend(*executor);
+  CWaylandImageDescriptionPreparationFactory factory(backend, executor);
+  const auto preparation = Create(factory, *executor);
+  ASSERT_EQ(backend.callbacks[0].Ready(), WaylandImageDescriptionCallbackResult::ACCEPTED);
+  ASSERT_EQ(preparation->RequestAttachment(), WaylandImageDescriptionAttachmentResult::ACCEPTED);
+  ASSERT_EQ(preparation->Retire(), WaylandImageDescriptionRetirementResult::ACCEPTED);
+
+  executor->Drain();
+  EXPECT_EQ(backend.facts[0]->attachCount, 0U);
 }
 
 TEST(TestWaylandImageDescriptionPreparation, RetirementQueuesOwnerThreadDestructionAndCompletesOnce)

@@ -1,0 +1,1200 @@
+/*
+ *  Copyright (C) 2005-2026 Team Kodi
+ *  This file is part of Kodi - https://kodi.tv
+ *
+ *  SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#include "windowing/wayland/ActivationMailboxAuthorityTarget.h"
+#include "windowing/wayland/ColorManager.h"
+
+#include <gtest/gtest.h>
+
+#include <iostream>
+
+using namespace KODI::VIDEO;
+using namespace KODI::WINDOWING::WAYLAND;
+
+namespace
+{
+OutputPresentationAuthorization Authorization()
+{
+  return {OutputAuthorizationOwner::PRESENTATION, {1, 2, 3}, {1, 4}, 5, 6, 7};
+}
+
+WaylandActivationMailboxRequest SurfaceRequest()
+{
+  WaylandActivationMailboxRequest request;
+  request.target = VideoAuthorityRevocationTarget::SURFACE_ACTIVATION_MAILBOX;
+  request.operation = WaylandActivationMailboxOperation::SURFACE_CURRENT;
+  request.mailboxRequestGeneration = 11;
+  request.surfaceLifetimeToken = 12;
+  request.outputLifetimeGeneration = 13;
+  request.bindingGeneration = 14;
+  request.authorization = Authorization();
+  return request;
+}
+
+WaylandActivationMailboxRequest ImageRequest()
+{
+  auto request = SurfaceRequest();
+  request.target = VideoAuthorityRevocationTarget::IMAGE_DESCRIPTION_ACTIVATION_MAILBOX;
+  request.operation = WaylandActivationMailboxOperation::IMAGE_DESCRIPTION_CURRENT;
+  request.preparedResourceGeneration = 15;
+  return request;
+}
+
+WaylandActivationMailboxQualification Qualification(const WaylandActivationMailboxRequest& request)
+{
+  return {request.mailboxRequestGeneration, request.surfaceLifetimeToken,
+          request.outputLifetimeGeneration, request.bindingGeneration, request.authorization,
+          request.preparedResourceGeneration, false};
+}
+} // namespace
+
+
+namespace
+{
+WaylandActivationReceiverQualification TicketQualification(
+    uint64_t surfaceMailboxGeneration = 101,
+    uint64_t imageMailboxGeneration = 201,
+    uint64_t preparedResourceGeneration = 701)
+{
+  WaylandActivationReceiverQualification qualification;
+  qualification.surfaceMailboxRequestGeneration = surfaceMailboxGeneration;
+  qualification.imageDescriptionMailboxRequestGeneration = imageMailboxGeneration;
+  qualification.surfaceLifetimeToken = 301;
+  qualification.outputLifetimeGeneration = 401;
+  qualification.bindingGeneration = 501;
+  qualification.authorization = Authorization();
+  qualification.preparedResourceGeneration = preparedResourceGeneration;
+  qualification.revoked = false;
+  return qualification;
+}
+} // namespace
+
+TEST(TestWaylandActivationMailboxAuthorityTarget,
+     ActivationMutationTicketClaimThenRevokeBeforeMutationAbortsWithoutMutation)
+{
+  CWaylandActivationMutationTicketTracker tracker;
+  const auto claim = tracker.Claim(TicketQualification());
+  ASSERT_EQ(claim.outcome, WaylandActivationMutationOutcome::CLAIMED);
+  ASSERT_NE(claim.ticketId, 0u);
+  tracker.Revoke();
+  EXPECT_EQ(tracker.BeginMutation(claim.ticketId).outcome,
+            WaylandActivationMutationOutcome::ABORTED_BEFORE_MUTATION);
+  const auto snapshot = tracker.GetSnapshot(claim.ticketId);
+  ASSERT_TRUE(snapshot.has_value());
+  EXPECT_TRUE(snapshot->revoked);
+  EXPECT_EQ(snapshot->state, WaylandActivationMutationTicketState::COMPLETE);
+  ASSERT_TRUE(snapshot->terminalOutcome.has_value());
+  EXPECT_EQ(*snapshot->terminalOutcome,
+            WaylandActivationMutationOutcome::ABORTED_BEFORE_MUTATION);
+}
+
+TEST(TestWaylandActivationMailboxAuthorityTarget,
+     ActivationMutationTicketBeginThenRevokeThenCompleteIsPhysicalNonAuthoritative)
+{
+  CWaylandActivationMutationTicketTracker tracker;
+  const auto claim = tracker.Claim(TicketQualification());
+  ASSERT_EQ(tracker.BeginMutation(claim.ticketId).outcome,
+            WaylandActivationMutationOutcome::MUTATION_BEGUN);
+  tracker.Revoke();
+  EXPECT_EQ(tracker.Complete(claim.ticketId, true).outcome,
+            WaylandActivationMutationOutcome::PHYSICALLY_COMPLETED_NON_AUTHORITATIVE);
+  const auto snapshot = tracker.GetSnapshot(claim.ticketId);
+  ASSERT_TRUE(snapshot.has_value());
+  EXPECT_TRUE(snapshot->revoked);
+  ASSERT_TRUE(snapshot->terminalOutcome.has_value());
+  EXPECT_EQ(*snapshot->terminalOutcome,
+            WaylandActivationMutationOutcome::PHYSICALLY_COMPLETED_NON_AUTHORITATIVE);
+}
+
+TEST(TestWaylandActivationMailboxAuthorityTarget,
+     ActivationMutationTicketBeginThenCompleteWhileCurrentIsAuthoritativeSuccess)
+{
+  CWaylandActivationMutationTicketTracker tracker;
+  const auto claim = tracker.Claim(TicketQualification());
+  ASSERT_EQ(tracker.BeginMutation(claim.ticketId).outcome,
+            WaylandActivationMutationOutcome::MUTATION_BEGUN);
+  EXPECT_EQ(tracker.Complete(claim.ticketId, true).outcome,
+            WaylandActivationMutationOutcome::AUTHORITATIVE_SUCCESS);
+  const auto snapshot = tracker.GetSnapshot(claim.ticketId);
+  ASSERT_TRUE(snapshot.has_value());
+  EXPECT_FALSE(snapshot->revoked);
+  EXPECT_EQ(snapshot->state, WaylandActivationMutationTicketState::COMPLETE);
+}
+
+TEST(TestWaylandActivationMailboxAuthorityTarget,
+     ActivationMutationTicketDuplicateCompletionPreservesFirstTerminalEvidence)
+{
+  CWaylandActivationMutationTicketTracker tracker;
+  const auto claim = tracker.Claim(TicketQualification());
+  ASSERT_EQ(tracker.BeginMutation(claim.ticketId).outcome,
+            WaylandActivationMutationOutcome::MUTATION_BEGUN);
+  ASSERT_EQ(tracker.Complete(claim.ticketId, true).outcome,
+            WaylandActivationMutationOutcome::AUTHORITATIVE_SUCCESS);
+  EXPECT_EQ(tracker.Complete(claim.ticketId, false).outcome,
+            WaylandActivationMutationOutcome::DUPLICATE);
+  const auto snapshot = tracker.GetSnapshot(claim.ticketId);
+  ASSERT_TRUE(snapshot.has_value());
+  ASSERT_TRUE(snapshot->terminalOutcome.has_value());
+  EXPECT_EQ(*snapshot->terminalOutcome,
+            WaylandActivationMutationOutcome::AUTHORITATIVE_SUCCESS);
+}
+
+TEST(TestWaylandActivationMailboxAuthorityTarget,
+     ActivationMutationTicketStaleTicketCannotMutateOrCompleteNewerTicket)
+{
+  CWaylandActivationMutationTicketTracker tracker;
+  const auto oldClaim = tracker.Claim(TicketQualification(101, 201, 701));
+  const auto newClaim = tracker.Claim(TicketQualification(102, 202, 702));
+  EXPECT_EQ(tracker.BeginMutation(oldClaim.ticketId).outcome,
+            WaylandActivationMutationOutcome::ABORTED_BEFORE_MUTATION);
+  EXPECT_EQ(tracker.Complete(oldClaim.ticketId, true).outcome,
+            WaylandActivationMutationOutcome::DUPLICATE);
+  ASSERT_EQ(tracker.BeginMutation(newClaim.ticketId).outcome,
+            WaylandActivationMutationOutcome::MUTATION_BEGUN);
+  EXPECT_EQ(tracker.Complete(newClaim.ticketId, true).outcome,
+            WaylandActivationMutationOutcome::AUTHORITATIVE_SUCCESS);
+  EXPECT_EQ(tracker.BeginMutation(999999).outcome,
+            WaylandActivationMutationOutcome::STALE);
+}
+
+TEST(TestWaylandActivationMailboxAuthorityTarget,
+     ActivationMutationTicketNativeFailureIsDistinctFromAbortAndSuccess)
+{
+  CWaylandActivationMutationTicketTracker tracker;
+  const auto claim = tracker.Claim(TicketQualification());
+  ASSERT_EQ(tracker.BeginMutation(claim.ticketId).outcome,
+            WaylandActivationMutationOutcome::MUTATION_BEGUN);
+  EXPECT_EQ(tracker.Complete(claim.ticketId, false).outcome,
+            WaylandActivationMutationOutcome::MUTATION_FAILED);
+  const auto snapshot = tracker.GetSnapshot(claim.ticketId);
+  ASSERT_TRUE(snapshot.has_value());
+  ASSERT_TRUE(snapshot->terminalOutcome.has_value());
+  EXPECT_EQ(*snapshot->terminalOutcome, WaylandActivationMutationOutcome::MUTATION_FAILED);
+}
+
+TEST(TestWaylandActivationMailboxAuthorityTarget,
+     ActivationMutationTicketCopiesExactPhase6AuthorizationWithoutShadowGenerations)
+{
+  CWaylandActivationMutationTicketTracker tracker;
+  const auto qualification = TicketQualification(111, 222, 777);
+  const auto claim = tracker.Claim(qualification);
+  ASSERT_EQ(claim.outcome, WaylandActivationMutationOutcome::CLAIMED);
+  const auto snapshot = tracker.GetSnapshot(claim.ticketId);
+  ASSERT_TRUE(snapshot.has_value());
+  EXPECT_EQ(snapshot->qualification.surfaceMailboxRequestGeneration, 111u);
+  EXPECT_EQ(snapshot->qualification.imageDescriptionMailboxRequestGeneration, 222u);
+  EXPECT_EQ(snapshot->qualification.surfaceLifetimeToken, qualification.surfaceLifetimeToken);
+  EXPECT_EQ(snapshot->qualification.outputLifetimeGeneration, qualification.outputLifetimeGeneration);
+  EXPECT_EQ(snapshot->qualification.bindingGeneration, qualification.bindingGeneration);
+  EXPECT_EQ(snapshot->qualification.preparedResourceGeneration, 777u);
+  EXPECT_TRUE(SameActivationAuthorization(snapshot->qualification.authorization,
+                                          qualification.authorization));
+}
+
+TEST(TestWaylandActivationMailboxAuthorityTarget,
+     ActivationMutationTicketRevocationDoesNotFabricateCompletion)
+{
+  CWaylandActivationMutationTicketTracker tracker;
+  const auto claim = tracker.Claim(TicketQualification());
+  ASSERT_EQ(claim.outcome, WaylandActivationMutationOutcome::CLAIMED);
+  tracker.Revoke();
+  const auto snapshot = tracker.GetSnapshot(claim.ticketId);
+  ASSERT_TRUE(snapshot.has_value());
+  EXPECT_TRUE(snapshot->revoked);
+  EXPECT_EQ(snapshot->state, WaylandActivationMutationTicketState::CLAIMED);
+  EXPECT_FALSE(snapshot->terminalOutcome.has_value());
+}
+
+TEST(TestWaylandActivationMailboxAuthorityTarget,
+     CentralRevocationOfSurfaceMailboxClearsIndependentAuthorization)
+{
+  CWaylandCurrentActivationAuthorizationState authorizationState;
+  ASSERT_TRUE(authorizationState.Publish(Authorization()));
+
+  CWaylandActivationMailboxAuthorityTarget mailbox{
+      VideoAuthorityRevocationTarget::SURFACE_ACTIVATION_MAILBOX};
+  mailbox.SetRevocationObserver([&authorizationState]() { authorizationState.Clear(); });
+
+  ASSERT_EQ(mailbox.SubmitSurface(Authorization(), 12, 13, 14),
+            WaylandActivationMailboxSubmissionStatus::ACCEPTED);
+  ASSERT_TRUE(mailbox.GetMailboxSnapshot().currentRequest.has_value());
+  ASSERT_TRUE(authorizationState.GetSnapshot().has_value());
+
+  const auto result = mailbox.Revoke(
+      {VideoAuthorityRevocationTarget::SURFACE_ACTIVATION_MAILBOX,
+       {VideoAuthorityRevocationEvent::TIMELINE_INVALIDATION,
+        VideoAuthorityRevocationScope::CURRENT_OUTPUT}});
+
+  EXPECT_EQ(result.outcome, VideoAuthorityTargetOutcome::NO_OBLIGATION);
+  EXPECT_FALSE(mailbox.GetMailboxSnapshot().currentRequest.has_value());
+  EXPECT_FALSE(authorizationState.GetSnapshot().has_value());
+}
+
+TEST(TestWaylandActivationMailboxAuthorityTarget,
+     CentralRevocationOfImageMailboxClearsIndependentAuthorization)
+{
+  CWaylandCurrentActivationAuthorizationState authorizationState;
+  ASSERT_TRUE(authorizationState.Publish(Authorization()));
+
+  CWaylandActivationMailboxAuthorityTarget mailbox{
+      VideoAuthorityRevocationTarget::IMAGE_DESCRIPTION_ACTIVATION_MAILBOX};
+  mailbox.SetRevocationObserver([&authorizationState]() { authorizationState.Clear(); });
+
+  ASSERT_EQ(mailbox.SubmitImageDescription(Authorization(), 12, 13, 14, 15),
+            WaylandActivationMailboxSubmissionStatus::ACCEPTED);
+  ASSERT_TRUE(mailbox.GetMailboxSnapshot().currentRequest.has_value());
+
+  const auto result = mailbox.Revoke(
+      {VideoAuthorityRevocationTarget::IMAGE_DESCRIPTION_ACTIVATION_MAILBOX,
+       {VideoAuthorityRevocationEvent::TIMELINE_INVALIDATION,
+        VideoAuthorityRevocationScope::CURRENT_OUTPUT}});
+
+  EXPECT_EQ(result.outcome, VideoAuthorityTargetOutcome::NO_OBLIGATION);
+  EXPECT_FALSE(mailbox.GetMailboxSnapshot().currentRequest.has_value());
+  EXPECT_FALSE(authorizationState.GetSnapshot().has_value());
+}
+
+TEST(TestWaylandActivationMailboxAuthorityTarget,
+     CentralRevocationWrongTargetDoesNotClearIndependentAuthorization)
+{
+  CWaylandCurrentActivationAuthorizationState authorizationState;
+  ASSERT_TRUE(authorizationState.Publish(Authorization()));
+
+  unsigned observerCalls{0};
+  CWaylandActivationMailboxAuthorityTarget mailbox{
+      VideoAuthorityRevocationTarget::SURFACE_ACTIVATION_MAILBOX};
+  mailbox.SetRevocationObserver([&]()
+  {
+    ++observerCalls;
+    authorizationState.Clear();
+  });
+
+  ASSERT_EQ(mailbox.SubmitSurface(Authorization(), 12, 13, 14),
+            WaylandActivationMailboxSubmissionStatus::ACCEPTED);
+
+  const auto result = mailbox.Revoke(
+      {VideoAuthorityRevocationTarget::IMAGE_DESCRIPTION_ACTIVATION_MAILBOX,
+       {VideoAuthorityRevocationEvent::TIMELINE_INVALIDATION,
+        VideoAuthorityRevocationScope::CURRENT_OUTPUT}});
+
+  EXPECT_EQ(result.outcome, VideoAuthorityTargetOutcome::FAILED);
+  EXPECT_EQ(observerCalls, 0u);
+  EXPECT_TRUE(mailbox.GetMailboxSnapshot().currentRequest.has_value());
+  EXPECT_TRUE(authorizationState.GetSnapshot().has_value());
+}
+
+TEST(TestWaylandActivationMailboxAuthorityTarget,
+     CentralRevocationObserverRunsAfterMailboxUnlock)
+{
+  CWaylandActivationMailboxAuthorityTarget mailbox{
+      VideoAuthorityRevocationTarget::SURFACE_ACTIVATION_MAILBOX};
+
+  bool observedClearedRequest{false};
+  mailbox.SetRevocationObserver([&]()
+  {
+    // This recursive snapshot would deadlock if the observer were invoked under m_mutex.
+    observedClearedRequest = !mailbox.GetMailboxSnapshot().currentRequest.has_value();
+  });
+
+  ASSERT_EQ(mailbox.SubmitSurface(Authorization(), 12, 13, 14),
+            WaylandActivationMailboxSubmissionStatus::ACCEPTED);
+
+  const auto result = mailbox.Revoke(
+      {VideoAuthorityRevocationTarget::SURFACE_ACTIVATION_MAILBOX,
+       {VideoAuthorityRevocationEvent::TIMELINE_INVALIDATION,
+        VideoAuthorityRevocationScope::CURRENT_OUTPUT}});
+
+  EXPECT_EQ(result.outcome, VideoAuthorityTargetOutcome::NO_OBLIGATION);
+  EXPECT_TRUE(observedClearedRequest);
+}
+
+TEST(TestWaylandActivationMailboxAuthorityTarget,
+     CurrentActivationAuthorizationStateIsIndependentAndClearable)
+{
+  CWaylandCurrentActivationAuthorizationState state;
+  EXPECT_FALSE(state.GetSnapshot().has_value());
+
+  const auto authorization = Authorization();
+  ASSERT_TRUE(state.Publish(authorization));
+  const auto snapshot = state.GetSnapshot();
+  ASSERT_TRUE(snapshot.has_value());
+  EXPECT_TRUE(SameActivationAuthorization(*snapshot, authorization));
+
+  state.Clear();
+  EXPECT_FALSE(state.GetSnapshot().has_value());
+}
+
+TEST(TestWaylandActivationMailboxAuthorityTarget,
+     CurrentActivationAuthorizationStateRejectsInvalidAuthorization)
+{
+  CWaylandCurrentActivationAuthorizationState state;
+  EXPECT_FALSE(state.Publish({}));
+  EXPECT_FALSE(state.GetSnapshot().has_value());
+}
+
+
+TEST(TestWaylandActivationMailboxAuthorityTarget,
+     QualifiedNativeAttachmentRequiresExactIndependentCurrentState)
+{
+  CWaylandActivationMailboxAuthorityTarget surfaceMailbox(
+      VideoAuthorityRevocationTarget::SURFACE_ACTIVATION_MAILBOX);
+  CWaylandActivationMailboxAuthorityTarget imageMailbox(
+      VideoAuthorityRevocationTarget::IMAGE_DESCRIPTION_ACTIVATION_MAILBOX);
+
+  const auto authorization = Authorization();
+  ASSERT_EQ(surfaceMailbox.SubmitSurface(authorization, 12, 13, 14),
+            WaylandActivationMailboxSubmissionStatus::ACCEPTED);
+  ASSERT_EQ(imageMailbox.SubmitImageDescription(authorization, 12, 13, 14, 15),
+            WaylandActivationMailboxSubmissionStatus::ACCEPTED);
+
+  WaylandImageDescriptionPreparationOwnerSnapshot owner;
+  owner.ownerIdentity = 1;
+  owner.bindingGeneration = 14;
+  owner.surfaceLifetimeToken = 12;
+  owner.lastSurfaceLifetimeToken = 12;
+  owner.revocationGeneration = 1;
+  owner.preparedResourceGeneration = 15;
+
+  WaylandCurrentOutputCapabilityQuerySnapshot output;
+  output.outputGlobalName = 77;
+  output.outputLifetimeGeneration = 13;
+  output.queryGeneration = 1;
+  output.status = WaylandCurrentOutputCapabilityQueryStatus::READY;
+
+  WaylandImageDescriptionPreparationSnapshot preparation;
+  preparation.state = WaylandImageDescriptionPreparationState::READY;
+  preparation.preparedResourceGeneration = 15;
+  preparation.request.bindingGeneration = 14;
+  preparation.request.surfaceLifetimeToken = 12;
+
+  EXPECT_EQ(QualifyWaylandImageDescriptionAttachment(
+                surfaceMailbox.GetMailboxSnapshot(), imageMailbox.GetMailboxSnapshot(), owner,
+                output, authorization, preparation),
+            WaylandActivationReceiverStatus::READY);
+
+  ++owner.preparedResourceGeneration;
+  EXPECT_EQ(QualifyWaylandImageDescriptionAttachment(
+                surfaceMailbox.GetMailboxSnapshot(), imageMailbox.GetMailboxSnapshot(), owner,
+                output, authorization, preparation),
+            WaylandActivationReceiverStatus::STALE);
+}
+
+TEST(TestWaylandActivationMailboxAuthorityTarget,
+     QualifiedNativeAttachmentRejectsMissingIndependentAuthorization)
+{
+  CWaylandActivationMailboxAuthorityTarget surfaceMailbox(
+      VideoAuthorityRevocationTarget::SURFACE_ACTIVATION_MAILBOX);
+  CWaylandActivationMailboxAuthorityTarget imageMailbox(
+      VideoAuthorityRevocationTarget::IMAGE_DESCRIPTION_ACTIVATION_MAILBOX);
+
+  const auto authorization = Authorization();
+  ASSERT_EQ(surfaceMailbox.SubmitSurface(authorization, 12, 13, 14),
+            WaylandActivationMailboxSubmissionStatus::ACCEPTED);
+  ASSERT_EQ(imageMailbox.SubmitImageDescription(authorization, 12, 13, 14, 15),
+            WaylandActivationMailboxSubmissionStatus::ACCEPTED);
+
+  WaylandImageDescriptionPreparationOwnerSnapshot owner;
+  owner.ownerIdentity = 1;
+  owner.bindingGeneration = 14;
+  owner.surfaceLifetimeToken = 12;
+  owner.lastSurfaceLifetimeToken = 12;
+  owner.revocationGeneration = 1;
+  owner.preparedResourceGeneration = 15;
+
+  WaylandCurrentOutputCapabilityQuerySnapshot output;
+  output.outputGlobalName = 77;
+  output.outputLifetimeGeneration = 13;
+  output.queryGeneration = 1;
+  output.status = WaylandCurrentOutputCapabilityQueryStatus::READY;
+
+  WaylandImageDescriptionPreparationSnapshot preparation;
+  preparation.state = WaylandImageDescriptionPreparationState::READY;
+  preparation.preparedResourceGeneration = 15;
+  preparation.request.bindingGeneration = 14;
+  preparation.request.surfaceLifetimeToken = 12;
+
+  EXPECT_EQ(QualifyWaylandImageDescriptionAttachment(
+                surfaceMailbox.GetMailboxSnapshot(), imageMailbox.GetMailboxSnapshot(), owner,
+                output, std::nullopt, preparation),
+            WaylandActivationReceiverStatus::INVALID);
+}
+
+
+namespace
+{
+struct ActivationExecutionHarness
+{
+  CWaylandActivationMailboxAuthorityTarget surfaceMailbox{VideoAuthorityRevocationTarget::SURFACE_ACTIVATION_MAILBOX};
+  CWaylandActivationMailboxAuthorityTarget imageMailbox{VideoAuthorityRevocationTarget::IMAGE_DESCRIPTION_ACTIVATION_MAILBOX};
+  OutputPresentationAuthorization authorization{Authorization()};
+  std::optional<OutputPresentationAuthorization> currentAuthorization{authorization};
+  WaylandImageDescriptionPreparationOwnerSnapshot owner;
+  WaylandCurrentOutputCapabilityQuerySnapshot output;
+  WaylandImageDescriptionPreparationSnapshot preparation;
+
+  ActivationExecutionHarness()
+  {
+    EXPECT_EQ(surfaceMailbox.SubmitSurface(authorization, 12, 13, 14), WaylandActivationMailboxSubmissionStatus::ACCEPTED);
+    EXPECT_EQ(imageMailbox.SubmitImageDescription(authorization, 12, 13, 14, 15), WaylandActivationMailboxSubmissionStatus::ACCEPTED);
+    owner.ownerIdentity = 1; owner.bindingGeneration = 14; owner.surfaceLifetimeToken = 12;
+    owner.lastSurfaceLifetimeToken = 12; owner.revocationGeneration = 1; owner.preparedResourceGeneration = 15;
+    output.outputGlobalName = 77; output.outputLifetimeGeneration = 13; output.queryGeneration = 1;
+    output.status = WaylandCurrentOutputCapabilityQueryStatus::READY;
+    preparation.state = WaylandImageDescriptionPreparationState::READY;
+    preparation.preparedResourceGeneration = 15; preparation.request.bindingGeneration = 14;
+    preparation.request.surfaceLifetimeToken = 12;
+  }
+
+  WaylandActivationExecutionProviders Providers()
+  {
+    return {[this]() { return surfaceMailbox.GetMailboxSnapshot(); },
+            [this]() { return imageMailbox.GetMailboxSnapshot(); },
+            [this]() { return owner; }, [this]() { return output; },
+            [this]() { return currentAuthorization; }};
+  }
+};
+
+TEST(TestWaylandActivationMailboxAuthorityTarget, Phase7GTraceSdrToHdrPolicyRouting)
+{
+  KODI::VIDEO::VideoOutputColorState sdr;
+  sdr.encoding = KODI::VIDEO::OutputEncoding::SDR_BT709;
+  sdr.mode = KODI::VIDEO::VideoOutputMode::SDR;
+
+  KODI::VIDEO::VideoOutputColorState hdr;
+  hdr.encoding = KODI::VIDEO::OutputEncoding::PQ_BT2020;
+  hdr.mode = KODI::VIDEO::VideoOutputMode::HDR_PQ;
+
+  const auto before = ClassifyWaylandColorOutputSignal(sdr);
+  const auto after = ClassifyWaylandColorOutputSignal(hdr);
+
+  EXPECT_EQ(before, WaylandColorOutputSignalAction::SDR_UNSET);
+  EXPECT_EQ(after, WaylandColorOutputSignalAction::POLICY_HDR_ACKNOWLEDGE);
+
+  std::cout << "PHASE7G_TRACE_SDR_TO_HDR"
+            << " before=SDR_UNSET"
+            << " after=POLICY_HDR_ACKNOWLEDGE"
+            << " legacySetHDR=false"
+            << " roundtripQueue=false"
+            << '\n';
+}
+
+TEST(TestWaylandActivationMailboxAuthorityTarget, Phase7GTraceHdrToSdrPolicyRouting)
+{
+  KODI::VIDEO::VideoOutputColorState hdr;
+  hdr.encoding = KODI::VIDEO::OutputEncoding::PQ_BT2020;
+  hdr.mode = KODI::VIDEO::VideoOutputMode::HDR_PQ;
+
+  KODI::VIDEO::VideoOutputColorState sdr;
+  sdr.encoding = KODI::VIDEO::OutputEncoding::SDR_BT709;
+  sdr.mode = KODI::VIDEO::VideoOutputMode::SDR;
+
+  const auto before = ClassifyWaylandColorOutputSignal(hdr);
+  const auto after = ClassifyWaylandColorOutputSignal(sdr);
+
+  EXPECT_EQ(before, WaylandColorOutputSignalAction::POLICY_HDR_ACKNOWLEDGE);
+  EXPECT_EQ(after, WaylandColorOutputSignalAction::SDR_UNSET);
+
+  std::cout << "PHASE7G_TRACE_HDR_TO_SDR"
+            << " before=POLICY_HDR_ACKNOWLEDGE"
+            << " after=SDR_UNSET"
+            << " legacySetHDR=false"
+            << " roundtripQueue=false"
+            << '\n';
+}
+
+TEST(TestWaylandActivationMailboxAuthorityTarget, Phase7GTraceOutputLifetimeChangeRejectsOldRequest)
+{
+  ActivationExecutionHarness harness;
+  CWaylandActivationMutationTicketTracker tracker;
+
+  const uint64_t oldOutput = harness.output.outputLifetimeGeneration;
+  const auto oldPreparation = harness.preparation;
+
+  ++harness.output.outputLifetimeGeneration;
+
+  const auto result = ExecuteWaylandImageDescriptionActivation(
+      harness.Providers(), oldPreparation, tracker, true, []() { return true; });
+
+  EXPECT_EQ(result.firstQualification, WaylandActivationReceiverStatus::STALE);
+  EXPECT_EQ(result.outcome, WaylandActivationMutationOutcome::INVALID);
+  EXPECT_EQ(result.ticketId, 0U);
+  EXPECT_FALSE(result.nativeInvoked);
+
+  std::cout << "PHASE7G_TRACE_OUTPUT_LIFETIME"
+            << " oldOutput=" << oldOutput
+            << " currentOutput=" << harness.output.outputLifetimeGeneration
+            << " firstQualification=STALE"
+            << " outcome=INVALID"
+            << " ticketId=0"
+            << " nativeInvoked=false"
+            << '\n';
+}
+
+
+} // namespace
+
+TEST(TestWaylandActivationMailboxAuthorityTarget, ExecutionHelperClaimHookRevocationAbortsBeforeMutation)
+{
+  ActivationExecutionHarness h; CWaylandActivationMutationTicketTracker tracker; unsigned nativeCount{0};
+  WaylandActivationExecutionHooks hooks; hooks.claimed = [&]() { tracker.Revoke(); h.currentAuthorization.reset(); };
+  const auto r = ExecuteWaylandImageDescriptionActivation(h.Providers(), h.preparation, tracker, true,
+      [&]() { ++nativeCount; return true; }, hooks);
+  EXPECT_NE(r.ticketId, 0u); EXPECT_EQ(r.firstQualification, WaylandActivationReceiverStatus::READY);
+  EXPECT_NE(r.secondQualification, WaylandActivationReceiverStatus::READY);
+  EXPECT_EQ(r.outcome, WaylandActivationMutationOutcome::ABORTED_BEFORE_MUTATION);
+  EXPECT_FALSE(r.nativeInvoked); EXPECT_FALSE(r.nativeSucceeded); EXPECT_EQ(nativeCount, 0u);
+}
+
+TEST(TestWaylandActivationMailboxAuthorityTarget, ExecutionHelperMutationBegunHookRevocationCompletesNonAuthoritatively)
+{
+  ActivationExecutionHarness h; CWaylandActivationMutationTicketTracker tracker; unsigned nativeCount{0};
+  WaylandActivationExecutionHooks hooks; hooks.mutationBegun = [&]() { tracker.Revoke(); h.currentAuthorization.reset(); };
+  const auto r = ExecuteWaylandImageDescriptionActivation(h.Providers(), h.preparation, tracker, true,
+      [&]() { ++nativeCount; return true; }, hooks);
+  EXPECT_EQ(r.firstQualification, WaylandActivationReceiverStatus::READY);
+  EXPECT_EQ(r.secondQualification, WaylandActivationReceiverStatus::READY);
+  EXPECT_EQ(r.outcome, WaylandActivationMutationOutcome::PHYSICALLY_COMPLETED_NON_AUTHORITATIVE);
+  EXPECT_TRUE(r.nativeInvoked); EXPECT_TRUE(r.nativeSucceeded); EXPECT_EQ(nativeCount, 1u);
+}
+
+TEST(TestWaylandActivationMailboxAuthorityTarget, ExecutionHelperNormalPathIsAuthoritativeSuccess)
+{
+  ActivationExecutionHarness h; CWaylandActivationMutationTicketTracker tracker; unsigned nativeCount{0};
+  const auto r = ExecuteWaylandImageDescriptionActivation(h.Providers(), h.preparation, tracker, true,
+      [&]() { ++nativeCount; return true; });
+  EXPECT_EQ(r.firstQualification, WaylandActivationReceiverStatus::READY);
+  EXPECT_EQ(r.secondQualification, WaylandActivationReceiverStatus::READY);
+  EXPECT_EQ(r.outcome, WaylandActivationMutationOutcome::AUTHORITATIVE_SUCCESS);
+  EXPECT_TRUE(r.nativeInvoked); EXPECT_TRUE(r.nativeSucceeded); EXPECT_EQ(nativeCount, 1u);
+}
+
+TEST(TestWaylandActivationMailboxAuthorityTarget, ExecutionHelperNativeFailureIsMutationFailed)
+{
+  ActivationExecutionHarness h; CWaylandActivationMutationTicketTracker tracker;
+  const auto r = ExecuteWaylandImageDescriptionActivation(h.Providers(), h.preparation, tracker, true, []() { return false; });
+  EXPECT_EQ(r.outcome, WaylandActivationMutationOutcome::MUTATION_FAILED); EXPECT_TRUE(r.nativeInvoked); EXPECT_FALSE(r.nativeSucceeded);
+}
+
+TEST(TestWaylandActivationMailboxAuthorityTarget, ExecutionHelperSecondSnapshotGenerationChangeAbortsBeforeMutation)
+{
+  ActivationExecutionHarness h; CWaylandActivationMutationTicketTracker tracker; unsigned nativeCount{0};
+  WaylandActivationExecutionHooks hooks; hooks.claimed = [&]() { ++h.owner.bindingGeneration; };
+  const auto r = ExecuteWaylandImageDescriptionActivation(h.Providers(), h.preparation, tracker, true,
+      [&]() { ++nativeCount; return true; }, hooks);
+  EXPECT_EQ(r.firstQualification, WaylandActivationReceiverStatus::READY);
+  EXPECT_EQ(r.secondQualification, WaylandActivationReceiverStatus::STALE);
+  EXPECT_EQ(r.outcome, WaylandActivationMutationOutcome::ABORTED_BEFORE_MUTATION); EXPECT_EQ(nativeCount, 0u);
+}
+
+TEST(TestWaylandActivationMailboxAuthorityTarget, ExecutionHelperSecondSnapshotPhase6AuthorizationChangeAbortsBeforeMutation)
+{
+  ActivationExecutionHarness h; CWaylandActivationMutationTicketTracker tracker; unsigned nativeCount{0};
+  WaylandActivationExecutionHooks hooks; hooks.claimed = [&]() {
+    h.currentAuthorization = OutputPresentationAuthorization{OutputAuthorizationOwner::PRESENTATION, {1, 2, 3}, {1, 4}, 5, 6, 8}; };
+  const auto r = ExecuteWaylandImageDescriptionActivation(h.Providers(), h.preparation, tracker, true,
+      [&]() { ++nativeCount; return true; }, hooks);
+  EXPECT_EQ(r.firstQualification, WaylandActivationReceiverStatus::READY);
+  EXPECT_EQ(r.secondQualification, WaylandActivationReceiverStatus::STALE);
+  EXPECT_EQ(r.outcome, WaylandActivationMutationOutcome::ABORTED_BEFORE_MUTATION); EXPECT_EQ(nativeCount, 0u);
+}
+
+TEST(TestWaylandActivationMailboxAuthorityTarget, ExecutionHelperPrerequisiteFailureDoesNotAllocateTicket)
+{
+  ActivationExecutionHarness h; CWaylandActivationMutationTicketTracker tracker; unsigned nativeCount{0};
+  const auto r = ExecuteWaylandImageDescriptionActivation(h.Providers(), h.preparation, tracker, false,
+      [&]() { ++nativeCount; return true; });
+  EXPECT_EQ(r.ticketId, 0u); EXPECT_EQ(r.outcome, WaylandActivationMutationOutcome::INVALID);
+  EXPECT_FALSE(r.nativeInvoked); EXPECT_EQ(nativeCount, 0u);
+  const auto c = tracker.Claim(TicketQualification()); EXPECT_EQ(c.ticketId, 1u); EXPECT_EQ(c.outcome, WaylandActivationMutationOutcome::CLAIMED);
+}
+
+TEST(TestWaylandActivationMailboxAuthorityTarget, ExecutionHelperLeavesDuplicateCompletionEvidenceObservable)
+{
+  ActivationExecutionHarness h; CWaylandActivationMutationTicketTracker tracker;
+  const auto r = ExecuteWaylandImageDescriptionActivation(h.Providers(), h.preparation, tracker, true, []() { return true; });
+  ASSERT_EQ(r.outcome, WaylandActivationMutationOutcome::AUTHORITATIVE_SUCCESS);
+  EXPECT_EQ(tracker.Complete(r.ticketId, false).outcome, WaylandActivationMutationOutcome::DUPLICATE);
+  const auto s = tracker.GetSnapshot(r.ticketId); ASSERT_TRUE(s.has_value()); ASSERT_TRUE(s->terminalOutcome.has_value());
+  EXPECT_EQ(*s->terminalOutcome, WaylandActivationMutationOutcome::AUTHORITATIVE_SUCCESS);
+}
+
+TEST(TestWaylandActivationMailboxAuthorityTarget,
+     ProductionRevocationClearsAuthorizationAndRevokesTicket)
+{
+  CWaylandCurrentActivationAuthorizationState authorizationState;
+  CWaylandActivationMutationTicketTracker tracker;
+  ASSERT_TRUE(authorizationState.Publish(Authorization()));
+  const auto claim = tracker.Claim(TicketQualification());
+  ASSERT_EQ(claim.outcome, WaylandActivationMutationOutcome::CLAIMED);
+
+  RevokeWaylandActivationExecution(authorizationState, tracker);
+
+  EXPECT_FALSE(authorizationState.GetSnapshot().has_value());
+  EXPECT_EQ(tracker.BeginMutation(claim.ticketId).outcome,
+            WaylandActivationMutationOutcome::ABORTED_BEFORE_MUTATION);
+}
+
+TEST(TestWaylandActivationMailboxAuthorityTarget,
+     ProductionExecutionMapsOnlyAuthoritativeSuccessToTrue)
+{
+  WaylandActivationExecutionResult execution;
+  execution.outcome = WaylandActivationMutationOutcome::AUTHORITATIVE_SUCCESS;
+  EXPECT_TRUE(IsWaylandActivationAuthoritativeSuccess(execution));
+
+  for (const auto outcome : {
+           WaylandActivationMutationOutcome::ABORTED_BEFORE_MUTATION,
+           WaylandActivationMutationOutcome::PHYSICALLY_COMPLETED_NON_AUTHORITATIVE,
+           WaylandActivationMutationOutcome::MUTATION_FAILED,
+           WaylandActivationMutationOutcome::DUPLICATE,
+           WaylandActivationMutationOutcome::STALE,
+           WaylandActivationMutationOutcome::INVALID})
+  {
+    execution.outcome = outcome;
+    EXPECT_FALSE(IsWaylandActivationAuthoritativeSuccess(execution));
+  }
+}
+
+TEST(TestWaylandActivationMailboxAuthorityTarget,
+     StructuredActivationTicketDiagnosticUsesPhase6GenerationFields)
+{
+  CWaylandActivationMutationTicketTracker tracker;
+  const auto qualification = TicketQualification(111, 222, 777);
+  const auto claim = tracker.Claim(qualification);
+  ASSERT_EQ(tracker.BeginMutation(claim.ticketId).outcome,
+            WaylandActivationMutationOutcome::MUTATION_BEGUN);
+  ASSERT_EQ(tracker.Complete(claim.ticketId, true).outcome,
+            WaylandActivationMutationOutcome::AUTHORITATIVE_SUCCESS);
+
+  WaylandActivationExecutionResult execution;
+  execution.ticketId = claim.ticketId;
+  execution.firstQualification = WaylandActivationReceiverStatus::READY;
+  execution.secondQualification = WaylandActivationReceiverStatus::READY;
+  execution.outcome = WaylandActivationMutationOutcome::AUTHORITATIVE_SUCCESS;
+  execution.nativeInvoked = true;
+  execution.nativeSucceeded = true;
+
+  const auto diagnostic =
+      FormatWaylandActivationTicketDiagnostic(execution, tracker.GetSnapshot(claim.ticketId));
+
+  EXPECT_NE(diagnostic.find("outcome=AUTHORITATIVE_SUCCESS"), std::string::npos);
+  EXPECT_NE(diagnostic.find("surfaceRequest=111"), std::string::npos);
+  EXPECT_NE(diagnostic.find("imageRequest=222"), std::string::npos);
+  EXPECT_NE(diagnostic.find("resource=777"), std::string::npos);
+  EXPECT_NE(diagnostic.find("timeline=3"), std::string::npos);
+  EXPECT_NE(diagnostic.find("renderer=5"), std::string::npos);
+  EXPECT_NE(diagnostic.find("display=6"), std::string::npos);
+  EXPECT_NE(diagnostic.find("settings=7"), std::string::npos);
+}
+
+TEST(TestWaylandActivationMailboxAuthorityTarget,
+     LiveTraceClaimThenCentralRevocationAbortsBeforeMutation)
+{
+  ActivationExecutionHarness harness;
+  CWaylandActivationMutationTicketTracker tracker;
+
+  WaylandActivationExecutionHooks hooks;
+  hooks.claimed = [&]()
+  {
+    tracker.Revoke();
+    harness.currentAuthorization.reset();
+  };
+
+  const auto result = ExecuteWaylandImageDescriptionActivation(
+      harness.Providers(), harness.preparation, tracker, true, []() { return true; }, hooks);
+  const auto diagnostic =
+      FormatWaylandActivationTicketDiagnostic(result, tracker.GetSnapshot(result.ticketId));
+  std::cout << "AMENDMENT3_TRACE_A " << diagnostic << '\n';
+
+  EXPECT_EQ(result.outcome, WaylandActivationMutationOutcome::ABORTED_BEFORE_MUTATION);
+  EXPECT_FALSE(result.nativeInvoked);
+}
+
+TEST(TestWaylandActivationMailboxAuthorityTarget,
+     LiveTraceMutationBegunThenCentralRevocationIsNonAuthoritative)
+{
+  ActivationExecutionHarness harness;
+  CWaylandActivationMutationTicketTracker tracker;
+
+  WaylandActivationExecutionHooks hooks;
+  hooks.mutationBegun = [&]()
+  {
+    tracker.Revoke();
+    harness.currentAuthorization.reset();
+  };
+
+  const auto result = ExecuteWaylandImageDescriptionActivation(
+      harness.Providers(), harness.preparation, tracker, true, []() { return true; }, hooks);
+  const auto diagnostic =
+      FormatWaylandActivationTicketDiagnostic(result, tracker.GetSnapshot(result.ticketId));
+  std::cout << "AMENDMENT3_TRACE_B " << diagnostic << '\n';
+
+  EXPECT_EQ(result.outcome,
+            WaylandActivationMutationOutcome::PHYSICALLY_COMPLETED_NON_AUTHORITATIVE);
+  EXPECT_TRUE(result.nativeInvoked);
+  EXPECT_TRUE(result.nativeSucceeded);
+}
+
+TEST(TestWaylandActivationMailboxAuthorityTarget,
+     LiveTraceDuplicateCompletionPreservesFirstTerminalEvidence)
+{
+  ActivationExecutionHarness harness;
+  CWaylandActivationMutationTicketTracker tracker;
+
+  const auto result = ExecuteWaylandImageDescriptionActivation(
+      harness.Providers(), harness.preparation, tracker, true, []() { return true; });
+  ASSERT_EQ(result.outcome, WaylandActivationMutationOutcome::AUTHORITATIVE_SUCCESS);
+
+  const auto duplicate = tracker.Complete(result.ticketId, false);
+  ASSERT_EQ(duplicate.outcome, WaylandActivationMutationOutcome::DUPLICATE);
+  const auto snapshot = tracker.GetSnapshot(result.ticketId);
+  ASSERT_TRUE(snapshot.has_value());
+  ASSERT_TRUE(snapshot->terminalOutcome.has_value());
+  ASSERT_EQ(*snapshot->terminalOutcome, WaylandActivationMutationOutcome::AUTHORITATIVE_SUCCESS);
+
+  const auto diagnostic =
+      FormatWaylandActivationTicketDiagnostic(result, snapshot, duplicate.outcome);
+  std::cout << "AMENDMENT3_TRACE_C " << diagnostic << '\n';
+
+  EXPECT_NE(diagnostic.find("outcome=DUPLICATE"), std::string::npos);
+  EXPECT_NE(diagnostic.find("firstTerminal=AUTHORITATIVE_SUCCESS"), std::string::npos);
+}
+
+TEST(TestWaylandActivationMailboxAuthorityTarget,
+     ColorOutputSignalCoexistenceAcknowledgesPolicyOwnedPQ)
+{
+  KODI::VIDEO::VideoOutputColorState output;
+  output.encoding = KODI::VIDEO::OutputEncoding::PQ_BT2020;
+  EXPECT_EQ(ClassifyWaylandColorOutputSignal(output),
+            WaylandColorOutputSignalAction::POLICY_HDR_ACKNOWLEDGE);
+}
+
+TEST(TestWaylandActivationMailboxAuthorityTarget,
+     ColorOutputSignalCoexistenceAcknowledgesPolicyOwnedHLG)
+{
+  KODI::VIDEO::VideoOutputColorState output;
+  output.encoding = KODI::VIDEO::OutputEncoding::HLG_BT2020;
+  EXPECT_EQ(ClassifyWaylandColorOutputSignal(output),
+            WaylandColorOutputSignalAction::POLICY_HDR_ACKNOWLEDGE);
+}
+
+TEST(TestWaylandActivationMailboxAuthorityTarget,
+     ColorOutputSignalCoexistenceRetainsSdrUnset)
+{
+  KODI::VIDEO::VideoOutputColorState output;
+  output.encoding = KODI::VIDEO::OutputEncoding::SDR_BT709;
+  EXPECT_EQ(ClassifyWaylandColorOutputSignal(output),
+            WaylandColorOutputSignalAction::SDR_UNSET);
+}
+
+TEST(TestWaylandActivationMailboxAuthorityTarget,
+     ColorOutputSignalCoexistenceRejectsUnknownEncoding)
+{
+  KODI::VIDEO::VideoOutputColorState output;
+  output.encoding = static_cast<KODI::VIDEO::OutputEncoding>(255);
+  EXPECT_EQ(ClassifyWaylandColorOutputSignal(output),
+            WaylandColorOutputSignalAction::REJECT);
+}
+
+TEST(TestWaylandActivationMailboxAuthorityTarget, ExactSurfaceRequestIsAccepted)
+{
+  const auto request = SurfaceRequest();
+  const auto result = ValidateActivationMailboxRequest(request, Qualification(request));
+  EXPECT_TRUE(request.IsValid());
+  EXPECT_TRUE(result.IsValid());
+  EXPECT_EQ(result.status, WaylandActivationMailboxStatus::ACCEPTED);
+}
+
+TEST(TestWaylandActivationMailboxAuthorityTarget, ExactImageDescriptionRequestIsAccepted)
+{
+  const auto request = ImageRequest();
+  const auto result = ValidateActivationMailboxRequest(request, Qualification(request));
+  EXPECT_TRUE(request.IsValid());
+  EXPECT_EQ(result.status, WaylandActivationMailboxStatus::ACCEPTED);
+}
+
+TEST(TestWaylandActivationMailboxAuthorityTarget, WrongMailboxOperationFailsClosed)
+{
+  auto request = ImageRequest();
+  request.operation = WaylandActivationMailboxOperation::SURFACE_CURRENT;
+  EXPECT_FALSE(request.IsValid());
+}
+
+TEST(TestWaylandActivationMailboxAuthorityTarget, ZeroRequiredGenerationFailsClosed)
+{
+  auto request = SurfaceRequest();
+  request.outputLifetimeGeneration = 0;
+  EXPECT_FALSE(request.IsValid());
+}
+
+TEST(TestWaylandActivationMailboxAuthorityTarget, StaleMailboxRequestGenerationIsRejected)
+{
+  const auto request = SurfaceRequest();
+  auto current = Qualification(request);
+  ++current.mailboxRequestGeneration;
+  EXPECT_EQ(ValidateActivationMailboxRequest(request, current).status,
+            WaylandActivationMailboxStatus::STALE);
+}
+
+TEST(TestWaylandActivationMailboxAuthorityTarget, StaleSurfaceLifetimeIsRejected)
+{
+  const auto request = SurfaceRequest();
+  auto current = Qualification(request);
+  ++current.surfaceLifetimeToken;
+  EXPECT_EQ(ValidateActivationMailboxRequest(request, current).status,
+            WaylandActivationMailboxStatus::STALE);
+}
+
+TEST(TestWaylandActivationMailboxAuthorityTarget, StaleOutputLifetimeIsRejected)
+{
+  const auto request = SurfaceRequest();
+  auto current = Qualification(request);
+  ++current.outputLifetimeGeneration;
+  EXPECT_EQ(ValidateActivationMailboxRequest(request, current).status,
+            WaylandActivationMailboxStatus::STALE);
+}
+
+TEST(TestWaylandActivationMailboxAuthorityTarget, StaleBindingGenerationIsRejected)
+{
+  const auto request = SurfaceRequest();
+  auto current = Qualification(request);
+  ++current.bindingGeneration;
+  EXPECT_EQ(ValidateActivationMailboxRequest(request, current).status,
+            WaylandActivationMailboxStatus::STALE);
+}
+
+TEST(TestWaylandActivationMailboxAuthorityTarget, StalePreparedResourceIsRejected)
+{
+  const auto request = ImageRequest();
+  auto current = Qualification(request);
+  ++current.preparedResourceGeneration;
+  EXPECT_EQ(ValidateActivationMailboxRequest(request, current).status,
+            WaylandActivationMailboxStatus::STALE);
+}
+
+TEST(TestWaylandActivationMailboxAuthorityTarget, StaleAuthorizationIsRejected)
+{
+  const auto request = SurfaceRequest();
+  auto current = Qualification(request);
+  ++current.authorization.rendererGeneration;
+  EXPECT_EQ(ValidateActivationMailboxRequest(request, current).status,
+            WaylandActivationMailboxStatus::STALE);
+}
+
+TEST(TestWaylandActivationMailboxAuthorityTarget, RevocationWinsOverOtherwiseExactRequest)
+{
+  const auto request = ImageRequest();
+  auto current = Qualification(request);
+  current.revoked = true;
+  EXPECT_EQ(ValidateActivationMailboxRequest(request, current).status,
+            WaylandActivationMailboxStatus::REVOKED);
+}
+
+TEST(TestWaylandActivationMailboxAuthorityTarget, PhysicalResourceGenerationIsIndependentOfMailboxOrdering)
+{
+  const auto first = ImageRequest();
+  auto second = first;
+  ++second.mailboxRequestGeneration;
+
+  EXPECT_EQ(first.preparedResourceGeneration, second.preparedResourceGeneration);
+  EXPECT_NE(first.mailboxRequestGeneration, second.mailboxRequestGeneration);
+
+  auto current = Qualification(second);
+  EXPECT_EQ(ValidateActivationMailboxRequest(first, current).status,
+            WaylandActivationMailboxStatus::STALE);
+  EXPECT_EQ(ValidateActivationMailboxRequest(second, current).status,
+            WaylandActivationMailboxStatus::ACCEPTED);
+}
+
+TEST(TestWaylandActivationMailboxAuthorityTarget, SurfaceRequestCannotClaimPreparedResource)
+{
+  auto request = SurfaceRequest();
+  request.preparedResourceGeneration = 99;
+  EXPECT_FALSE(request.IsValid());
+}
+
+TEST(TestWaylandActivationMailboxAuthorityTarget, ImageDescriptionRequestRequiresPreparedResource)
+{
+  auto request = ImageRequest();
+  request.preparedResourceGeneration = 0;
+  EXPECT_FALSE(request.IsValid());
+}
+
+
+TEST(TestWaylandActivationMailboxAuthorityTarget,
+     ImageDescriptionMailboxAllocatesIndependentRequestGenerations)
+{
+  CWaylandActivationMailboxAuthorityTarget mailbox(
+      VideoAuthorityRevocationTarget::IMAGE_DESCRIPTION_ACTIVATION_MAILBOX);
+
+  EXPECT_EQ(mailbox.SubmitImageDescription(Authorization(), 12, 13, 14, 15),
+            WaylandActivationMailboxSubmissionStatus::ACCEPTED);
+  const auto first = mailbox.GetMailboxSnapshot();
+  ASSERT_TRUE(first.currentRequest.has_value());
+  EXPECT_EQ(first.currentRequest->mailboxRequestGeneration, 1U);
+  EXPECT_EQ(first.currentRequest->preparedResourceGeneration, 15U);
+
+  auto newerAuthorization = Authorization();
+  ++newerAuthorization.identity.sequence;
+  ++newerAuthorization.handle.generation;
+  EXPECT_EQ(mailbox.SubmitImageDescription(newerAuthorization, 12, 13, 14, 15),
+            WaylandActivationMailboxSubmissionStatus::ACCEPTED);
+  const auto second = mailbox.GetMailboxSnapshot();
+  ASSERT_TRUE(second.currentRequest.has_value());
+  EXPECT_EQ(second.currentRequest->mailboxRequestGeneration, 2U);
+  EXPECT_EQ(second.currentRequest->preparedResourceGeneration, 15U);
+  EXPECT_NE(first.currentRequest->mailboxRequestGeneration,
+            second.currentRequest->mailboxRequestGeneration);
+}
+
+TEST(TestWaylandActivationMailboxAuthorityTarget, SurfaceMailboxRejectsImageDescriptionSubmission)
+{
+  CWaylandActivationMailboxAuthorityTarget mailbox(
+      VideoAuthorityRevocationTarget::SURFACE_ACTIVATION_MAILBOX);
+  EXPECT_EQ(mailbox.SubmitImageDescription(Authorization(), 12, 13, 14, 15),
+            WaylandActivationMailboxSubmissionStatus::WRONG_TARGET);
+  EXPECT_FALSE(mailbox.GetMailboxSnapshot().currentRequest.has_value());
+}
+
+TEST(TestWaylandActivationMailboxAuthorityTarget, RevocationClearsCurrentLogicalRequest)
+{
+  CWaylandActivationMailboxAuthorityTarget mailbox(
+      VideoAuthorityRevocationTarget::IMAGE_DESCRIPTION_ACTIVATION_MAILBOX);
+  ASSERT_EQ(mailbox.SubmitImageDescription(Authorization(), 12, 13, 14, 15),
+            WaylandActivationMailboxSubmissionStatus::ACCEPTED);
+  ASSERT_TRUE(mailbox.GetMailboxSnapshot().currentRequest.has_value());
+
+  const auto revoked = mailbox.Revoke(
+      {VideoAuthorityRevocationTarget::IMAGE_DESCRIPTION_ACTIVATION_MAILBOX,
+       {VideoAuthorityRevocationEvent::NEWER_OUTPUT_AUTHORIZATION,
+        VideoAuthorityRevocationScope::PLATFORM_PREPARATION}});
+  EXPECT_EQ(revoked.outcome, VideoAuthorityTargetOutcome::NO_OBLIGATION);
+  EXPECT_FALSE(mailbox.GetMailboxSnapshot().currentRequest.has_value());
+}
+
+TEST(TestWaylandActivationMailboxAuthorityTarget, InvalidRoutingInputDoesNotAdvanceGeneration)
+{
+  CWaylandActivationMailboxAuthorityTarget mailbox(
+      VideoAuthorityRevocationTarget::IMAGE_DESCRIPTION_ACTIVATION_MAILBOX);
+  EXPECT_EQ(mailbox.SubmitImageDescription(Authorization(), 12, 0, 14, 15),
+            WaylandActivationMailboxSubmissionStatus::INVALID);
+  const auto snapshot = mailbox.GetMailboxSnapshot();
+  EXPECT_EQ(snapshot.lastMailboxRequestGeneration, 0U);
+  EXPECT_FALSE(snapshot.currentRequest.has_value());
+}
+
+
+TEST(TestWaylandActivationMailboxAuthorityTarget,
+     SurfaceMailboxAllocatesIndependentRequestGenerations)
+{
+  CWaylandActivationMailboxAuthorityTarget mailbox(
+      VideoAuthorityRevocationTarget::SURFACE_ACTIVATION_MAILBOX);
+
+  EXPECT_EQ(mailbox.SubmitSurface(Authorization(), 12, 13, 14),
+            WaylandActivationMailboxSubmissionStatus::ACCEPTED);
+  const auto first = mailbox.GetMailboxSnapshot();
+  ASSERT_TRUE(first.currentRequest.has_value());
+  EXPECT_EQ(first.currentRequest->operation, WaylandActivationMailboxOperation::SURFACE_CURRENT);
+  EXPECT_EQ(first.currentRequest->mailboxRequestGeneration, 1U);
+  EXPECT_EQ(first.currentRequest->surfaceLifetimeToken, 12U);
+  EXPECT_EQ(first.currentRequest->outputLifetimeGeneration, 13U);
+  EXPECT_EQ(first.currentRequest->bindingGeneration, 14U);
+  EXPECT_EQ(first.currentRequest->preparedResourceGeneration, 0U);
+
+  auto newerAuthorization = Authorization();
+  ++newerAuthorization.identity.sequence;
+  ++newerAuthorization.handle.generation;
+  EXPECT_EQ(mailbox.SubmitSurface(newerAuthorization, 12, 13, 14),
+            WaylandActivationMailboxSubmissionStatus::ACCEPTED);
+  const auto second = mailbox.GetMailboxSnapshot();
+  ASSERT_TRUE(second.currentRequest.has_value());
+  EXPECT_EQ(second.currentRequest->mailboxRequestGeneration, 2U);
+  EXPECT_EQ(second.currentRequest->preparedResourceGeneration, 0U);
+  EXPECT_NE(first.currentRequest->mailboxRequestGeneration,
+            second.currentRequest->mailboxRequestGeneration);
+}
+
+TEST(TestWaylandActivationMailboxAuthorityTarget,
+     ImageDescriptionMailboxRejectsSurfaceSubmission)
+{
+  CWaylandActivationMailboxAuthorityTarget mailbox(
+      VideoAuthorityRevocationTarget::IMAGE_DESCRIPTION_ACTIVATION_MAILBOX);
+  EXPECT_EQ(mailbox.SubmitSurface(Authorization(), 12, 13, 14),
+            WaylandActivationMailboxSubmissionStatus::WRONG_TARGET);
+  EXPECT_FALSE(mailbox.GetMailboxSnapshot().currentRequest.has_value());
+}
+
+TEST(TestWaylandActivationMailboxAuthorityTarget,
+     SurfaceRevocationClearsCurrentLogicalRequest)
+{
+  CWaylandActivationMailboxAuthorityTarget mailbox(
+      VideoAuthorityRevocationTarget::SURFACE_ACTIVATION_MAILBOX);
+  ASSERT_EQ(mailbox.SubmitSurface(Authorization(), 12, 13, 14),
+            WaylandActivationMailboxSubmissionStatus::ACCEPTED);
+  ASSERT_TRUE(mailbox.GetMailboxSnapshot().currentRequest.has_value());
+
+  const auto revoked = mailbox.Revoke(
+      {VideoAuthorityRevocationTarget::SURFACE_ACTIVATION_MAILBOX,
+       {VideoAuthorityRevocationEvent::NEWER_OUTPUT_AUTHORIZATION,
+        VideoAuthorityRevocationScope::PLATFORM_PREPARATION}});
+  EXPECT_EQ(revoked.outcome, VideoAuthorityTargetOutcome::NO_OBLIGATION);
+  EXPECT_FALSE(mailbox.GetMailboxSnapshot().currentRequest.has_value());
+}
+
+
+TEST(TestWaylandActivationMailboxAuthorityTarget, ExactReceiverPairIsReady)
+{
+  const auto surface = SurfaceRequest();
+  const auto image = ImageRequest();
+  WaylandActivationReceiverQualification current{
+      surface.mailboxRequestGeneration,
+      image.mailboxRequestGeneration,
+      surface.surfaceLifetimeToken,
+      surface.outputLifetimeGeneration,
+      surface.bindingGeneration,
+      surface.authorization,
+      image.preparedResourceGeneration,
+      false};
+
+  EXPECT_EQ(ValidateActivationReceiver(surface, image, current),
+            WaylandActivationReceiverStatus::READY);
+}
+
+TEST(TestWaylandActivationMailboxAuthorityTarget, ReceiverAllowsIndependentMailboxGenerations)
+{
+  auto surface = SurfaceRequest();
+  auto image = ImageRequest();
+  surface.mailboxRequestGeneration = 17;
+  image.mailboxRequestGeneration = 93;
+
+  WaylandActivationReceiverQualification current{
+      17,
+      93,
+      surface.surfaceLifetimeToken,
+      surface.outputLifetimeGeneration,
+      surface.bindingGeneration,
+      surface.authorization,
+      image.preparedResourceGeneration,
+      false};
+
+  EXPECT_EQ(ValidateActivationReceiver(surface, image, current),
+            WaylandActivationReceiverStatus::READY);
+}
+
+TEST(TestWaylandActivationMailboxAuthorityTarget, ReceiverRejectsMismatchedPresentationAuthorization)
+{
+  const auto surface = SurfaceRequest();
+  auto image = ImageRequest();
+  ++image.authorization.identity.sequence;
+
+  WaylandActivationReceiverQualification current{
+      surface.mailboxRequestGeneration,
+      image.mailboxRequestGeneration,
+      surface.surfaceLifetimeToken,
+      surface.outputLifetimeGeneration,
+      surface.bindingGeneration,
+      surface.authorization,
+      image.preparedResourceGeneration,
+      false};
+
+  EXPECT_EQ(ValidateActivationReceiver(surface, image, current),
+            WaylandActivationReceiverStatus::STALE);
+}
+
+TEST(TestWaylandActivationMailboxAuthorityTarget, ReceiverRejectsStaleSurfaceMailboxGeneration)
+{
+  const auto surface = SurfaceRequest();
+  const auto image = ImageRequest();
+
+  WaylandActivationReceiverQualification current{
+      surface.mailboxRequestGeneration + 1,
+      image.mailboxRequestGeneration,
+      surface.surfaceLifetimeToken,
+      surface.outputLifetimeGeneration,
+      surface.bindingGeneration,
+      surface.authorization,
+      image.preparedResourceGeneration,
+      false};
+
+  EXPECT_EQ(ValidateActivationReceiver(surface, image, current),
+            WaylandActivationReceiverStatus::STALE);
+}
+
+TEST(TestWaylandActivationMailboxAuthorityTarget, ReceiverRejectsStaleImageMailboxGeneration)
+{
+  const auto surface = SurfaceRequest();
+  const auto image = ImageRequest();
+
+  WaylandActivationReceiverQualification current{
+      surface.mailboxRequestGeneration,
+      image.mailboxRequestGeneration + 1,
+      surface.surfaceLifetimeToken,
+      surface.outputLifetimeGeneration,
+      surface.bindingGeneration,
+      surface.authorization,
+      image.preparedResourceGeneration,
+      false};
+
+  EXPECT_EQ(ValidateActivationReceiver(surface, image, current),
+            WaylandActivationReceiverStatus::STALE);
+}
+
+TEST(TestWaylandActivationMailboxAuthorityTarget, ReceiverRejectsStalePreparedResource)
+{
+  const auto surface = SurfaceRequest();
+  const auto image = ImageRequest();
+
+  WaylandActivationReceiverQualification current{
+      surface.mailboxRequestGeneration,
+      image.mailboxRequestGeneration,
+      surface.surfaceLifetimeToken,
+      surface.outputLifetimeGeneration,
+      surface.bindingGeneration,
+      surface.authorization,
+      image.preparedResourceGeneration + 1,
+      false};
+
+  EXPECT_EQ(ValidateActivationReceiver(surface, image, current),
+            WaylandActivationReceiverStatus::STALE);
+}
+
+TEST(TestWaylandActivationMailboxAuthorityTarget, ReceiverRejectsChangedSurfaceLifetime)
+{
+  const auto surface = SurfaceRequest();
+  const auto image = ImageRequest();
+
+  WaylandActivationReceiverQualification current{
+      surface.mailboxRequestGeneration,
+      image.mailboxRequestGeneration,
+      surface.surfaceLifetimeToken + 1,
+      surface.outputLifetimeGeneration,
+      surface.bindingGeneration,
+      surface.authorization,
+      image.preparedResourceGeneration,
+      false};
+
+  EXPECT_EQ(ValidateActivationReceiver(surface, image, current),
+            WaylandActivationReceiverStatus::STALE);
+}
+
+TEST(TestWaylandActivationMailboxAuthorityTarget, ReceiverRevocationWinsOverExactPair)
+{
+  const auto surface = SurfaceRequest();
+  const auto image = ImageRequest();
+
+  WaylandActivationReceiverQualification current{
+      surface.mailboxRequestGeneration,
+      image.mailboxRequestGeneration,
+      surface.surfaceLifetimeToken,
+      surface.outputLifetimeGeneration,
+      surface.bindingGeneration,
+      surface.authorization,
+      image.preparedResourceGeneration,
+      true};
+
+  EXPECT_EQ(ValidateActivationReceiver(surface, image, current),
+            WaylandActivationReceiverStatus::REVOKED);
+}

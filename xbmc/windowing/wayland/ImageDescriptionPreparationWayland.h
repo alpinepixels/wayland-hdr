@@ -77,6 +77,7 @@ class IWaylandImageDescriptionProtocolObject
 public:
   virtual ~IWaylandImageDescriptionProtocolObject() = default;
   virtual void CreateAndArmOnOwnerThread() = 0;
+  [[nodiscard]] virtual bool AttachOnOwnerThread() = 0;
   virtual void DestroyOnOwnerThread() = 0;
   [[nodiscard]] virtual bool ReleaseAfterTerminalFailure() = 0;
 };
@@ -109,12 +110,23 @@ private:
 using WaylandImageDescriptionRequestValidator =
     std::function<bool(const WaylandImageDescriptionPreparationRequest& request)>;
 
+// The retained protocol object owns the raw image-description proxy. It exposes only an opaque
+// native attachment callable, so CColorManager can qualify the current surface without gaining
+// access to the raw image-description handle.
+using WaylandImageDescriptionNativeAttachment =
+    std::function<bool(wayland::color_management_surface_v1_t surface,
+                       wayland::color_manager_v1_render_intent renderIntent)>;
+using WaylandImageDescriptionAttachmentHandler =
+    std::function<bool(const WaylandImageDescriptionPreparationSnapshot& preparation,
+                       WaylandImageDescriptionNativeAttachment nativeAttachment)>;
+
 // This creates the real protocol-object factory but does not bind it to CColorManager,
 // register PREPARING_RESOURCE_OWNER, attach a surface or perform activation.
 [[nodiscard]] std::shared_ptr<IWaylandImageDescriptionProtocolObjectFactory>
 CreateWaylandImageDescriptionProtocolObjectFactory(
     wayland::color_manager_v1_t colorManager,
     std::shared_ptr<CWaylandColorCapabilityCallbackState> callbackState,
-    WaylandImageDescriptionRequestValidator validator);
+    WaylandImageDescriptionRequestValidator validator,
+    WaylandImageDescriptionAttachmentHandler attachmentHandler);
 
 } // namespace KODI::WINDOWING::WAYLAND

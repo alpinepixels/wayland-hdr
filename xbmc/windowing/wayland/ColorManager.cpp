@@ -422,6 +422,329 @@ CWaylandCurrentOutputCapabilityQueryState::GetSnapshot() const
   return m_snapshot;
 }
 
+WaylandActivationReceiverStatus KODI::WINDOWING::WAYLAND::QualifyWaylandImageDescriptionAttachment(
+    const WaylandActivationMailboxSnapshot& surfaceMailbox,
+    const WaylandActivationMailboxSnapshot& imageDescriptionMailbox,
+    const WaylandImageDescriptionPreparationOwnerSnapshot& owner,
+    const WaylandCurrentOutputCapabilityQuerySnapshot& output,
+    const std::optional<KODI::VIDEO::OutputPresentationAuthorization>& currentAuthorization,
+    const WaylandImageDescriptionPreparationSnapshot& preparation)
+{
+  if (!surfaceMailbox.currentRequest || !imageDescriptionMailbox.currentRequest ||
+      !currentAuthorization || !currentAuthorization->IsValid() ||
+      owner.bindingGeneration == 0 || owner.surfaceLifetimeToken == 0 ||
+      owner.preparedResourceGeneration == 0 || owner.shutdownPending || owner.shutdownComplete ||
+      output.outputLifetimeGeneration == 0 ||
+      preparation.preparedResourceGeneration == 0)
+  {
+    return WaylandActivationReceiverStatus::INVALID;
+  }
+
+  if (preparation.preparedResourceGeneration != owner.preparedResourceGeneration ||
+      preparation.request.bindingGeneration != owner.bindingGeneration ||
+      preparation.request.surfaceLifetimeToken != owner.surfaceLifetimeToken)
+  {
+    return WaylandActivationReceiverStatus::STALE;
+  }
+
+  WaylandActivationReceiverQualification current{
+      surfaceMailbox.lastMailboxRequestGeneration,
+      imageDescriptionMailbox.lastMailboxRequestGeneration,
+      owner.surfaceLifetimeToken,
+      output.outputLifetimeGeneration,
+      owner.bindingGeneration,
+      *currentAuthorization,
+      owner.preparedResourceGeneration,
+      false};
+
+  return ValidateActivationReceiver(*surfaceMailbox.currentRequest,
+                                    *imageDescriptionMailbox.currentRequest, current);
+}
+
+namespace
+{
+struct WaylandActivationExecutionSnapshot
+{
+  WaylandActivationMailboxSnapshot surfaceMailbox;
+  WaylandActivationMailboxSnapshot imageDescriptionMailbox;
+  WaylandImageDescriptionPreparationOwnerSnapshot owner;
+  WaylandCurrentOutputCapabilityQuerySnapshot output;
+  std::optional<KODI::VIDEO::OutputPresentationAuthorization> currentAuthorization;
+};
+
+WaylandActivationExecutionSnapshot SnapshotActivationExecution(
+    const WaylandActivationExecutionProviders& providers)
+{
+  return {providers.surfaceMailbox(), providers.imageDescriptionMailbox(), providers.owner(),
+          providers.output(), providers.currentAuthorization()};
+}
+
+WaylandActivationReceiverQualification MakeActivationReceiverQualification(
+    const WaylandActivationExecutionSnapshot& snapshot)
+{
+  if (!snapshot.currentAuthorization)
+    return {};
+  return {snapshot.surfaceMailbox.lastMailboxRequestGeneration,
+          snapshot.imageDescriptionMailbox.lastMailboxRequestGeneration,
+          snapshot.owner.surfaceLifetimeToken, snapshot.output.outputLifetimeGeneration,
+          snapshot.owner.bindingGeneration, *snapshot.currentAuthorization,
+          snapshot.owner.preparedResourceGeneration, false};
+}
+
+bool SameActivationReceiverQualification(const WaylandActivationReceiverQualification& left,
+                                         const WaylandActivationReceiverQualification& right)
+{
+  return left.surfaceMailboxRequestGeneration == right.surfaceMailboxRequestGeneration &&
+         left.imageDescriptionMailboxRequestGeneration == right.imageDescriptionMailboxRequestGeneration &&
+         left.surfaceLifetimeToken == right.surfaceLifetimeToken &&
+         left.outputLifetimeGeneration == right.outputLifetimeGeneration &&
+         left.bindingGeneration == right.bindingGeneration &&
+         left.preparedResourceGeneration == right.preparedResourceGeneration &&
+         left.revoked == right.revoked &&
+         SameActivationAuthorization(left.authorization, right.authorization);
+}
+
+WaylandActivationReceiverStatus QualifyActivationExecutionSnapshot(
+    const WaylandActivationExecutionSnapshot& snapshot,
+    const WaylandImageDescriptionPreparationSnapshot& preparation)
+{
+  return QualifyWaylandImageDescriptionAttachment(snapshot.surfaceMailbox,
+      snapshot.imageDescriptionMailbox, snapshot.owner, snapshot.output,
+      snapshot.currentAuthorization, preparation);
+}
+} // namespace
+
+WaylandActivationExecutionResult KODI::WINDOWING::WAYLAND::ExecuteWaylandImageDescriptionActivation(
+    const WaylandActivationExecutionProviders& providers,
+    const WaylandImageDescriptionPreparationSnapshot& preparation,
+    CWaylandActivationMutationTicketTracker& ticketTracker,
+    bool prerequisiteReady, const std::function<bool()>& nativeMutation,
+    const WaylandActivationExecutionHooks& hooks)
+{
+  WaylandActivationExecutionResult result;
+  if (!prerequisiteReady || !providers.IsValid() || !nativeMutation)
+    return result;
+
+  const auto first = SnapshotActivationExecution(providers);
+  result.firstQualification = QualifyActivationExecutionSnapshot(first, preparation);
+  if (result.firstQualification != WaylandActivationReceiverStatus::READY)
+    return result;
+
+  const auto firstQualification = MakeActivationReceiverQualification(first);
+  const auto claim = ticketTracker.Claim(firstQualification);
+  result.ticketId = claim.ticketId;
+  result.outcome = claim.outcome;
+  if (claim.outcome != WaylandActivationMutationOutcome::CLAIMED || claim.ticketId == 0)
+    return result;
+
+  if (hooks.claimed)
+    hooks.claimed();
+
+  const auto second = SnapshotActivationExecution(providers);
+  result.secondQualification = QualifyActivationExecutionSnapshot(second, preparation);
+  const auto secondQualification = MakeActivationReceiverQualification(second);
+  if (result.secondQualification != WaylandActivationReceiverStatus::READY ||
+      !SameActivationReceiverQualification(firstQualification, secondQualification))
+  {
+    ticketTracker.Revoke();
+    result.outcome = ticketTracker.BeginMutation(result.ticketId).outcome;
+    return result;
+  }
+
+  const auto begin = ticketTracker.BeginMutation(result.ticketId);
+  result.outcome = begin.outcome;
+  if (begin.outcome != WaylandActivationMutationOutcome::MUTATION_BEGUN)
+    return result;
+
+  if (hooks.mutationBegun)
+    hooks.mutationBegun();
+
+  result.nativeInvoked = true;
+  result.nativeSucceeded = nativeMutation();
+  result.outcome = ticketTracker.Complete(result.ticketId, result.nativeSucceeded).outcome;
+  return result;
+}
+
+std::string_view KODI::WINDOWING::WAYLAND::WaylandActivationMutationOutcomeName(
+    WaylandActivationMutationOutcome outcome)
+{
+  using namespace std::literals;
+  switch (outcome)
+  {
+    case WaylandActivationMutationOutcome::CLAIMED:
+      return "CLAIMED"sv;
+    case WaylandActivationMutationOutcome::MUTATION_BEGUN:
+      return "MUTATION_BEGUN"sv;
+    case WaylandActivationMutationOutcome::ABORTED_BEFORE_MUTATION:
+      return "ABORTED_BEFORE_MUTATION"sv;
+    case WaylandActivationMutationOutcome::PHYSICALLY_COMPLETED_NON_AUTHORITATIVE:
+      return "PHYSICALLY_COMPLETED_NON_AUTHORITATIVE"sv;
+    case WaylandActivationMutationOutcome::AUTHORITATIVE_SUCCESS:
+      return "AUTHORITATIVE_SUCCESS"sv;
+    case WaylandActivationMutationOutcome::MUTATION_FAILED:
+      return "MUTATION_FAILED"sv;
+    case WaylandActivationMutationOutcome::DUPLICATE:
+      return "DUPLICATE"sv;
+    case WaylandActivationMutationOutcome::STALE:
+      return "STALE"sv;
+    case WaylandActivationMutationOutcome::INVALID:
+    default:
+      return "INVALID"sv;
+  }
+}
+
+std::string KODI::WINDOWING::WAYLAND::FormatWaylandActivationTicketDiagnostic(
+    const WaylandActivationExecutionResult& execution,
+    const std::optional<WaylandActivationMutationTicketSnapshot>& ticket,
+    std::optional<WaylandActivationMutationOutcome> observedOutcome)
+{
+  const auto outcome = observedOutcome.value_or(execution.outcome);
+  WaylandActivationReceiverQualification qualification;
+  std::optional<WaylandActivationMutationOutcome> firstTerminal;
+  if (ticket)
+  {
+    qualification = ticket->qualification;
+    firstTerminal = ticket->terminalOutcome;
+  }
+
+  return fmt::format(
+      "WAYLAND-ACTIVATION-TICKET ticket={} outcome={} firstTerminal={} firstReceiver={} "
+      "secondReceiver={} nativeInvoked={} nativeSucceeded={} surfaceRequest={} imageRequest={} "
+      "surface={} output={} binding={} resource={} epoch={} sequence={} timeline={} "
+      "frameIndex={} frameGeneration={} renderer={} display={} settings={}",
+      execution.ticketId, WaylandActivationMutationOutcomeName(outcome),
+      firstTerminal ? WaylandActivationMutationOutcomeName(*firstTerminal) : "NONE",
+      static_cast<int>(execution.firstQualification), static_cast<int>(execution.secondQualification),
+      execution.nativeInvoked, execution.nativeSucceeded,
+      qualification.surfaceMailboxRequestGeneration,
+      qualification.imageDescriptionMailboxRequestGeneration,
+      qualification.surfaceLifetimeToken, qualification.outputLifetimeGeneration,
+      qualification.bindingGeneration, qualification.preparedResourceGeneration,
+      qualification.authorization.identity.epoch, qualification.authorization.identity.sequence,
+      qualification.authorization.identity.timelineGeneration, qualification.authorization.handle.index,
+      qualification.authorization.handle.generation, qualification.authorization.rendererGeneration,
+      qualification.authorization.displayGeneration, qualification.authorization.settingsGeneration);
+}
+
+void KODI::WINDOWING::WAYLAND::RevokeWaylandActivationExecution(
+    CWaylandCurrentActivationAuthorizationState& authorizationState,
+    CWaylandActivationMutationTicketTracker& ticketTracker)
+{
+  authorizationState.Clear();
+  ticketTracker.Revoke();
+}
+
+bool KODI::WINDOWING::WAYLAND::IsWaylandActivationAuthoritativeSuccess(
+    const WaylandActivationExecutionResult& execution)
+{
+  return execution.outcome == WaylandActivationMutationOutcome::AUTHORITATIVE_SUCCESS;
+}
+
+WaylandColorOutputSignalAction KODI::WINDOWING::WAYLAND::ClassifyWaylandColorOutputSignal(
+    const KODI::VIDEO::VideoOutputColorState& output)
+{
+  switch (output.encoding)
+  {
+    case KODI::VIDEO::OutputEncoding::SDR_BT709:
+      return WaylandColorOutputSignalAction::SDR_UNSET;
+    case KODI::VIDEO::OutputEncoding::PQ_BT2020:
+    case KODI::VIDEO::OutputEncoding::HLG_BT2020:
+      return WaylandColorOutputSignalAction::POLICY_HDR_ACKNOWLEDGE;
+    default:
+      return WaylandColorOutputSignalAction::REJECT;
+  }
+}
+
+bool CWaylandCurrentActivationAuthorizationState::Publish(
+    const KODI::VIDEO::OutputPresentationAuthorization& authorization)
+{
+  if (!authorization.IsValid())
+    return false;
+  std::scoped_lock lock(m_mutex);
+  m_current = authorization;
+  return true;
+}
+
+void CWaylandCurrentActivationAuthorizationState::Clear()
+{
+  std::scoped_lock lock(m_mutex);
+  m_current.reset();
+}
+
+std::optional<KODI::VIDEO::OutputPresentationAuthorization>
+CWaylandCurrentActivationAuthorizationState::GetSnapshot() const
+{
+  std::scoped_lock lock(m_mutex);
+  return m_current;
+}
+
+void KODI::WINDOWING::WAYLAND::InstallWaylandImageDescriptionActivationRouter(
+    const std::shared_ptr<CWaylandImageDescriptionPreparationPlatform>& platform,
+    const std::shared_ptr<CWaylandImageDescriptionPreparationOwner>& owner,
+    const std::shared_ptr<CWaylandActivationMailboxAuthorityTarget>& mailbox,
+    std::function<WaylandCurrentOutputCapabilityQuerySnapshot()> outputSnapshotProvider)
+{
+  if (!platform)
+    return;
+
+  platform->SetReadyActivationRouter(
+      [owner, mailbox, outputSnapshotProvider = std::move(outputSnapshotProvider)](
+          const KODI::VIDEO::OutputImageDescriptionPreparationCommand& command,
+          uint64_t preparedResourceGeneration,
+          uint64_t eventBindingGeneration,
+          uint64_t eventSurfaceLifetimeToken)
+      {
+        if (!owner || !mailbox || !outputSnapshotProvider)
+          return;
+
+        const auto ownerSnapshot = owner->GetSnapshot();
+        const auto output = outputSnapshotProvider();
+        if (ownerSnapshot.bindingGeneration == 0 || ownerSnapshot.surfaceLifetimeToken == 0 ||
+            ownerSnapshot.bindingGeneration != eventBindingGeneration ||
+            ownerSnapshot.surfaceLifetimeToken != eventSurfaceLifetimeToken ||
+            output.outputLifetimeGeneration == 0 || ownerSnapshot.shutdownPending ||
+            ownerSnapshot.shutdownComplete)
+        {
+          return;
+        }
+
+        const auto result = mailbox->SubmitImageDescription(
+            command.authorization, ownerSnapshot.surfaceLifetimeToken,
+            output.outputLifetimeGeneration, ownerSnapshot.bindingGeneration,
+            preparedResourceGeneration);
+        const auto mailboxSnapshot = mailbox->GetMailboxSnapshot();
+
+        CLog::LogF(LOGDEBUG,
+                   "WAYLAND-ACTIVATION-MAILBOX target=image-description request={} resource={} "
+                   "surface={} output={} binding={} status={}",
+                   mailboxSnapshot.lastMailboxRequestGeneration, preparedResourceGeneration,
+                   ownerSnapshot.surfaceLifetimeToken, output.outputLifetimeGeneration,
+                   ownerSnapshot.bindingGeneration, static_cast<int>(result));
+      });
+}
+
+WaylandActivationMailboxSubmissionStatus
+KODI::WINDOWING::WAYLAND::SubmitWaylandSurfaceActivationMailbox(
+    const std::shared_ptr<CWaylandImageDescriptionPreparationOwner>& owner,
+    const std::shared_ptr<CWaylandActivationMailboxAuthorityTarget>& mailbox,
+    const WaylandCurrentOutputCapabilityQuerySnapshot& output,
+    const KODI::VIDEO::OutputPresentationAuthorization& authorization)
+{
+  if (!owner || !mailbox || !authorization.IsValid())
+    return WaylandActivationMailboxSubmissionStatus::INVALID;
+
+  const auto ownerSnapshot = owner->GetSnapshot();
+  if (ownerSnapshot.bindingGeneration == 0 || ownerSnapshot.surfaceLifetimeToken == 0 ||
+      output.outputLifetimeGeneration == 0 || ownerSnapshot.shutdownPending ||
+      ownerSnapshot.shutdownComplete)
+  {
+    return WaylandActivationMailboxSubmissionStatus::INVALID;
+  }
+
+  return mailbox->SubmitSurface(authorization, ownerSnapshot.surfaceLifetimeToken,
+                                output.outputLifetimeGeneration, ownerSnapshot.bindingGeneration);
+}
+
 bool KODI::WINDOWING::WAYLAND::IsWaylandColorCapabilityLoss(
     const WaylandColorCapabilityPublication& previous,
     WaylandColorCapabilityUpdateStatus removalStatus)
@@ -441,11 +764,29 @@ CColorManager::CColorManager(CConnection& connection,
     m_outputChangeHandler(std::move(outputChangeHandler)),
     m_connection(connection)
 {
+  const auto revokeCurrentActivationExecution = [this]()
+  {
+    RevokeWaylandActivationExecution(m_currentActivationAuthorizationState,
+                                     m_activationMutationTicketTracker);
+  };
+
+  std::static_pointer_cast<CWaylandActivationMailboxAuthorityTarget>(
+      m_surfaceActivationMailboxAuthorityTarget)
+      ->SetRevocationObserver(revokeCurrentActivationExecution);
+  std::static_pointer_cast<CWaylandActivationMailboxAuthorityTarget>(
+      m_imageDescriptionActivationMailboxAuthorityTarget)
+      ->SetRevocationObserver(revokeCurrentActivationExecution);
+
   m_preparationOwner = std::make_shared<CWaylandImageDescriptionPreparationOwner>();
   m_preparationOwnerExecutor =
       std::make_shared<CWaylandImageDescriptionOwnerExecutorAdapter>();
   m_preparationPlatform =
       CWaylandImageDescriptionPreparationPlatform::Create(m_preparationOwner);
+  InstallWaylandImageDescriptionActivationRouter(
+      m_preparationPlatform, m_preparationOwner,
+      std::static_pointer_cast<CWaylandActivationMailboxAuthorityTarget>(
+          m_imageDescriptionActivationMailboxAuthorityTarget),
+      [this]() { return GetCurrentOutputCapabilityQuerySnapshot(); });
 
   m_registry = std::make_unique<CRegistry>(connection);
   m_registry->Request<wayland::color_manager_v1_t>(
@@ -486,6 +827,11 @@ void CColorManager::OnColorManagerAdded(uint32_t name, wayland::proxy_t&& proxy)
       {
         const auto locked = owner.lock();
         return locked && locked->ValidateRequest(request);
+      },
+      [this](const WaylandImageDescriptionPreparationSnapshot& preparation,
+             WaylandImageDescriptionNativeAttachment nativeAttachment)
+      {
+        return AttachCurrentImageDescriptionOnOwnerThread(preparation, std::move(nativeAttachment));
       });
   if (m_preparationProtocolFactory)
   {
@@ -673,6 +1019,7 @@ bool CColorManager::SetOutput(uint32_t outputGlobalName, const wayland::output_t
 
 bool CColorManager::UnsetOutput(uint32_t outputGlobalName)
 {
+  m_currentActivationAuthorizationState.Clear();
   const auto previous = m_currentOutputCapabilityQueryState.GetSnapshot();
   if (!m_currentOutputCapabilityQueryState.ClearOutput(outputGlobalName))
     return false;
@@ -711,6 +1058,7 @@ void CColorManager::SetSurface(const wayland::surface_t& surface)
 
 void CColorManager::UnsetSurface()
 {
+  m_currentActivationAuthorizationState.Clear();
   if (m_preparationOwner && !m_preparationOwner->EndSurfaceLifetime())
     CLog::Log(LOGERROR, "WAYLAND-PREPARATION surface retirement remains unresolved");
 
@@ -726,15 +1074,104 @@ CColorManager::GetPreparingResourceAuthorityTarget() const
   return m_preparationOwner;
 }
 
+WaylandActivationMailboxSubmissionStatus CColorManager::SubmitSurfaceActivationMailbox(
+    const KODI::VIDEO::OutputPresentationAuthorization& authorization)
+{
+  const auto mailbox = std::static_pointer_cast<CWaylandActivationMailboxAuthorityTarget>(
+      m_surfaceActivationMailboxAuthorityTarget);
+  const auto output = GetCurrentOutputCapabilityQuerySnapshot();
+  const auto result =
+      SubmitWaylandSurfaceActivationMailbox(m_preparationOwner, mailbox, output, authorization);
+  if (result == WaylandActivationMailboxSubmissionStatus::ACCEPTED)
+    static_cast<void>(m_currentActivationAuthorizationState.Publish(authorization));
+  const auto snapshot = mailbox ? mailbox->GetMailboxSnapshot() : WaylandActivationMailboxSnapshot{};
+
+  CLog::LogF(LOGDEBUG,
+             "WAYLAND-ACTIVATION-MAILBOX target=surface request={} surface={} output={} status={}",
+             snapshot.lastMailboxRequestGeneration,
+             snapshot.currentRequest ? snapshot.currentRequest->surfaceLifetimeToken : 0,
+             snapshot.currentRequest ? snapshot.currentRequest->outputLifetimeGeneration : 0,
+             static_cast<int>(result));
+  return result;
+}
+
+std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget>
+CColorManager::GetSurfaceActivationMailboxAuthorityTarget() const
+{
+  return m_surfaceActivationMailboxAuthorityTarget;
+}
+
+std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget>
+CColorManager::GetImageDescriptionActivationMailboxAuthorityTarget() const
+{
+  return m_imageDescriptionActivationMailboxAuthorityTarget;
+}
+
 std::shared_ptr<KODI::VIDEO::IOutputImageDescriptionPreparationPlatform>
 CColorManager::GetOutputImageDescriptionPreparationPlatform() const
 {
   return m_preparationPlatform;
 }
 
+bool CColorManager::AttachCurrentImageDescriptionOnOwnerThread(
+    const WaylandImageDescriptionPreparationSnapshot& preparation,
+    WaylandImageDescriptionNativeAttachment nativeAttachment)
+{
+  if (!nativeAttachment || !m_preparationOwner || !m_colorManagementSurface)
+    return false;
+
+  const auto surfaceMailbox = std::static_pointer_cast<CWaylandActivationMailboxAuthorityTarget>(
+      m_surfaceActivationMailboxAuthorityTarget);
+  const auto imageMailbox = std::static_pointer_cast<CWaylandActivationMailboxAuthorityTarget>(
+      m_imageDescriptionActivationMailboxAuthorityTarget);
+  if (!surfaceMailbox || !imageMailbox)
+    return false;
+
+  constexpr auto renderIntent = wayland::color_manager_v1_render_intent::perceptual;
+  if (!m_callbackState ||
+      !m_callbackState->IsIntentSupported(static_cast<uint32_t>(renderIntent)))
+  {
+    return false;
+  }
+
+  WaylandActivationExecutionProviders providers{
+      [surfaceMailbox]() { return surfaceMailbox->GetMailboxSnapshot(); },
+      [imageMailbox]() { return imageMailbox->GetMailboxSnapshot(); },
+      [owner = m_preparationOwner]() { return owner->GetSnapshot(); },
+      [this]() { return GetCurrentOutputCapabilityQuerySnapshot(); },
+      [this]() { return m_currentActivationAuthorizationState.GetSnapshot(); },
+  };
+
+  const auto execution = ExecuteWaylandImageDescriptionActivation(
+      providers, preparation, m_activationMutationTicketTracker, true,
+      [this, nativeAttachment = std::move(nativeAttachment), renderIntent]() mutable
+      { return nativeAttachment(m_colorManagementSurface, renderIntent); });
+
+  const auto ticket = execution.ticketId != 0
+                          ? m_activationMutationTicketTracker.GetSnapshot(execution.ticketId)
+                          : std::nullopt;
+  CLog::Log(LOGDEBUG, "{}", FormatWaylandActivationTicketDiagnostic(execution, ticket));
+
+  return IsWaylandActivationAuthoritativeSuccess(execution);
+}
+
 size_t CColorManager::ProcessOutputImageDescriptionPreparationEvents(size_t maximumEvents)
 {
-  return m_preparationPlatform ? m_preparationPlatform->ProcessEvents(maximumEvents) : 0;
+  const size_t processed =
+      m_preparationPlatform ? m_preparationPlatform->ProcessEvents(maximumEvents) : 0;
+
+  // This method is drained by the established Wayland message-pump cadence. A READY resource may
+  // become jointly eligible before or after the current surface mailbox; requesting by the exact
+  // current physical generation makes repeated attempts safe and leaves duplicate suppression to
+  // the retained lifetime.
+  if (m_preparationOwner)
+  {
+    const auto owner = m_preparationOwner->GetSnapshot();
+    if (owner.preparedResourceGeneration != 0)
+      static_cast<void>(m_preparationOwner->RequestAttachment(owner.preparedResourceGeneration));
+  }
+
+  return processed;
 }
 
 bool CColorManager::PrepareForOwnerAdmissionClose(std::chrono::milliseconds timeout)
@@ -863,61 +1300,25 @@ bool CColorManager::SetHDR(const VideoPicture* videoPicture)
 
 bool CColorManager::SetColorOutputSignal(const KODI::VIDEO::VideoOutputColorState& output)
 {
-  if (output.encoding == KODI::VIDEO::OutputEncoding::SDR_BT709)
+  switch (ClassifyWaylandColorOutputSignal(output))
   {
-    if (!m_colorManagementSurface)
+    case WaylandColorOutputSignalAction::SDR_UNSET:
+      if (!m_colorManagementSurface)
+        return false;
+      m_colorManagementSurface.unset_image_description();
+      return true;
+
+    case WaylandColorOutputSignalAction::POLICY_HDR_ACKNOWLEDGE:
+      // Modern Linux GL HDR signaling is owned by the qualified preparation/mailbox receiver.
+      // Acknowledge the policy output here without invoking legacy SetHDR(), which would create
+      // and attach a second image description through RoundtripQueue on the same Wayland surface.
+      return true;
+
+    case WaylandColorOutputSignalAction::REJECT:
       return false;
-    m_colorManagementSurface.unset_image_description();
-    return true;
   }
 
-  VideoPicture signal;
-  signal.color_primaries = AVCOL_PRI_BT2020;
-  if (output.encoding == KODI::VIDEO::OutputEncoding::PQ_BT2020)
-    signal.color_transfer = AVCOL_TRC_SMPTE2084;
-  else if (output.encoding == KODI::VIDEO::OutputEncoding::HLG_BT2020)
-    signal.color_transfer = AVCOL_TRC_ARIB_STD_B67;
-  else
-    return false;
-
-  const auto& metadata = output.outputSignal.staticMetadata;
-  if (metadata.masteringDisplay)
-  {
-    signal.hasDisplayMetadata = true;
-    const auto rational = [](const KODI::VIDEO::VideoColorRational& value)
-    { return AVRational{value.numerator, value.denominator}; };
-    if (metadata.masteringDisplay->primaries)
-    {
-      signal.displayMetadata.has_primaries = 1;
-      const auto& source = *metadata.masteringDisplay->primaries;
-      const KODI::VIDEO::VideoChromaticity colors[] = {source.red, source.green, source.blue};
-      for (size_t color = 0; color < 3; ++color)
-      {
-        signal.displayMetadata.display_primaries[color][0] = rational(colors[color].x);
-        signal.displayMetadata.display_primaries[color][1] = rational(colors[color].y);
-      }
-      signal.displayMetadata.white_point[0] = rational(source.whitePoint.x);
-      signal.displayMetadata.white_point[1] = rational(source.whitePoint.y);
-    }
-    if (metadata.masteringDisplay->luminance)
-    {
-      signal.displayMetadata.has_luminance = 1;
-      signal.displayMetadata.min_luminance =
-          rational(metadata.masteringDisplay->luminance->minimum);
-      signal.displayMetadata.max_luminance =
-          rational(metadata.masteringDisplay->luminance->maximum);
-    }
-  }
-  if (metadata.contentLight)
-  {
-    signal.hasLightMetadata = true;
-    signal.lightMetadata.MaxCLL = metadata.contentLight->maxCll;
-    signal.lightMetadata.MaxFALL = metadata.contentLight->maxFall;
-  }
-  // This local compatibility adapter contains output-signal facts only. Raw
-  // decoded-picture metadata remains available to legacy renderer paths but
-  // cannot override policy-owned Linux GL signaling.
-  return SetHDR(&signal);
+  return false;
 }
 
 bool CColorManager::IsHDRDisplay() const
@@ -1083,6 +1484,24 @@ WaylandColorCapabilityPublication CColorManager::GetColorCapabilityPublication()
 
 std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget>
 CColorManager::GetPreparingResourceAuthorityTarget() const
+{
+  return {};
+}
+
+WaylandActivationMailboxSubmissionStatus CColorManager::SubmitSurfaceActivationMailbox(
+    const KODI::VIDEO::OutputPresentationAuthorization& /*authorization*/)
+{
+  return WaylandActivationMailboxSubmissionStatus::INVALID;
+}
+
+std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget>
+CColorManager::GetSurfaceActivationMailboxAuthorityTarget() const
+{
+  return {};
+}
+
+std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget>
+CColorManager::GetImageDescriptionActivationMailboxAuthorityTarget() const
 {
   return {};
 }

@@ -3,6 +3,7 @@
  *  SPDX-License-Identifier: GPL-2.0-or-later
  */
 
+#include "windowing/wayland/ColorManager.h"
 #include "windowing/wayland/ImageDescriptionPreparationPlatform.h"
 
 #include <gtest/gtest.h>
@@ -11,6 +12,7 @@
 #include <memory>
 #include <utility>
 #include <vector>
+#include <iostream>
 
 using namespace KODI::VIDEO;
 using namespace KODI::WINDOWING::WAYLAND;
@@ -60,6 +62,7 @@ public:
   }
 
   void ArmCallbacks() override { ++armCount; }
+  bool AttachOnOwnerThread() override { return false; }
   void DestroyOnOwnerThread() override { ++destroyCount; }
   bool ReleaseAfterTerminalFailure() override { return terminalRelease; }
 
@@ -459,6 +462,14 @@ TEST(TestWaylandImageDescriptionPreparationPlatform,
             fixture.committer->publications.back().transfer);
   EXPECT_EQ(fixture.committer->publications.front().range,
             fixture.committer->publications.back().range);
+
+  std::cout << "PHASE7G_TRACE_PLATFORM_SURFACE_RECREATION"
+            << " firstResource=" << firstGeneration
+            << " secondResource=" << fixture.committer->events.back().preparedResourceGeneration
+            << " oldDestroyCount=" << firstResource->destroyCount
+            << " physicalResourceReplaced=true"
+            << " metadataEquivalent=true"
+            << '\n';
 }
 
 TEST(TestWaylandImageDescriptionPreparationPlatform,
@@ -502,4 +513,206 @@ TEST(TestWaylandImageDescriptionPreparationPlatform,
             OutputColorRange::FULL);
   EXPECT_EQ(*fixture.committer->publications.back().range,
             OutputColorRange::LIMITED);
+
+  std::cout << "PHASE7G_TRACE_PLATFORM_METADATA_ONLY"
+            << " firstResource=" << firstGeneration
+            << " secondResource=" << fixture.committer->events.back().preparedResourceGeneration
+            << " oldDestroyCount=" << firstResource->destroyCount
+            << " oldRange=FULL"
+            << " newRange=LIMITED"
+            << " physicalResourceReplaced=true"
+            << '\n';
+}
+
+
+TEST(TestWaylandImageDescriptionPreparationPlatform,
+     AcceptedReadyInvokesActivationRouterAfterCentralCommit)
+{
+  PlatformFixture fixture;
+  std::vector<OutputImageDescriptionPreparationCommand> commands;
+  std::vector<uint64_t> resources;
+  fixture.platform->SetReadyActivationRouter(
+      [&](const OutputImageDescriptionPreparationCommand& command, uint64_t resource,
+          uint64_t binding, uint64_t surface)
+      {
+        commands.push_back(command);
+        resources.push_back(resource);
+        EXPECT_EQ(binding, fixture.owner->GetSnapshot().bindingGeneration);
+        EXPECT_EQ(surface, fixture.owner->GetSnapshot().surfaceLifetimeToken);
+      });
+
+  const auto command = Command();
+  ASSERT_EQ(fixture.platform->Submit(command),
+            OutputImageDescriptionPreparationSubmissionStatus::ACCEPTED);
+  fixture.executor->ExecuteAll();
+  ASSERT_EQ(fixture.backend.resources.size(), 1U);
+  ASSERT_EQ(fixture.backend.resources.front()->Ready(),
+            WaylandImageDescriptionCallbackResult::ACCEPTED);
+  EXPECT_EQ(fixture.platform->ProcessEvents(4), 1U);
+
+  ASSERT_EQ(commands.size(), 1U);
+  ASSERT_EQ(resources.size(), 1U);
+  EXPECT_TRUE(HasSameOutputImageDescriptionPreparationCommand(commands.front(), command));
+  EXPECT_EQ(resources.front(), fixture.committer->events.front().preparedResourceGeneration);
+}
+
+TEST(TestWaylandImageDescriptionPreparationPlatform,
+     RejectedCentralCommitDoesNotInvokeActivationRouter)
+{
+  PlatformFixture fixture;
+  unsigned int routeCount{0};
+  fixture.platform->SetReadyActivationRouter(
+      [&](const OutputImageDescriptionPreparationCommand&, uint64_t, uint64_t, uint64_t)
+      { ++routeCount; });
+  fixture.committer->forced = OutputImageDescriptionPreparationCommitResult{
+      OutputImageDescriptionPreparationCommitStatus::STALE_QUALIFICATION, {}};
+
+  ASSERT_EQ(fixture.platform->Submit(Command()),
+            OutputImageDescriptionPreparationSubmissionStatus::ACCEPTED);
+  fixture.executor->ExecuteAll();
+  ASSERT_EQ(fixture.backend.resources.size(), 1U);
+  ASSERT_EQ(fixture.backend.resources.front()->Ready(),
+            WaylandImageDescriptionCallbackResult::ACCEPTED);
+  EXPECT_EQ(fixture.platform->ProcessEvents(4), 1U);
+  EXPECT_EQ(routeCount, 0U);
+}
+
+TEST(TestWaylandImageDescriptionPreparationPlatform,
+     LogicalRequalificationRoutesLatestAuthorizationOnSamePhysicalResource)
+{
+  PlatformFixture fixture;
+  std::vector<OutputImageDescriptionPreparationCommand> commands;
+  std::vector<uint64_t> resources;
+  fixture.platform->SetReadyActivationRouter(
+      [&](const OutputImageDescriptionPreparationCommand& command, uint64_t resource,
+          uint64_t, uint64_t)
+      {
+        commands.push_back(command);
+        resources.push_back(resource);
+      });
+
+  const auto first = Command(11);
+  auto second = Command(12);
+  ++second.authorization.identity.sequence;
+  ++second.authorization.handle.generation;
+  ++second.transitionGeneration;
+
+  ASSERT_EQ(fixture.platform->Submit(first),
+            OutputImageDescriptionPreparationSubmissionStatus::ACCEPTED);
+  fixture.executor->ExecuteAll();
+  ASSERT_EQ(fixture.backend.resources.size(), 1U);
+  const auto resourceGeneration = fixture.owner->GetSnapshot().preparedResourceGeneration;
+  ASSERT_NE(resourceGeneration, 0U);
+
+  ASSERT_EQ(fixture.platform->Submit(second),
+            OutputImageDescriptionPreparationSubmissionStatus::ACCEPTED);
+  ASSERT_EQ(fixture.backend.resources.size(), 1U);
+  ASSERT_EQ(fixture.backend.resources.front()->Ready(),
+            WaylandImageDescriptionCallbackResult::ACCEPTED);
+  EXPECT_EQ(fixture.platform->ProcessEvents(4), 1U);
+
+  ASSERT_EQ(commands.size(), 1U);
+  ASSERT_EQ(resources.size(), 1U);
+  EXPECT_TRUE(HasSameOutputImageDescriptionPreparationCommand(commands.front(), second));
+  EXPECT_EQ(resources.front(), resourceGeneration);
+}
+
+
+
+TEST(TestWaylandImageDescriptionPreparationPlatform,
+     OwnerAttachmentRequestRequiresExactPreparedResourceGeneration)
+{
+  PlatformFixture fixture;
+  ASSERT_EQ(fixture.platform->Submit(Command()),
+            OutputImageDescriptionPreparationSubmissionStatus::ACCEPTED);
+  fixture.executor->ExecuteAll();
+  ASSERT_EQ(fixture.backend.resources.size(), 1U);
+  ASSERT_EQ(fixture.backend.resources.front()->Ready(),
+            WaylandImageDescriptionCallbackResult::ACCEPTED);
+  ASSERT_EQ(fixture.platform->ProcessEvents(4), 1U);
+
+  const auto generation = fixture.owner->GetSnapshot().preparedResourceGeneration;
+  ASSERT_NE(generation, 0U);
+
+  EXPECT_EQ(fixture.owner->RequestAttachment(generation + 1),
+            WaylandImageDescriptionAttachmentResult::STALE);
+  EXPECT_EQ(fixture.owner->RequestAttachment(generation),
+            WaylandImageDescriptionAttachmentResult::ACCEPTED);
+  EXPECT_EQ(fixture.owner->RequestAttachment(generation),
+            WaylandImageDescriptionAttachmentResult::DUPLICATE);
+}
+
+TEST(TestWaylandImageDescriptionPreparationPlatform,
+     ProductionRouterHelperPublishesAcceptedReadyToImageMailbox)
+{
+  PlatformFixture fixture;
+  auto mailbox = std::make_shared<CWaylandActivationMailboxAuthorityTarget>(
+      VideoAuthorityRevocationTarget::IMAGE_DESCRIPTION_ACTIVATION_MAILBOX);
+
+  const auto ownerBefore = fixture.owner->GetSnapshot();
+  ASSERT_NE(ownerBefore.bindingGeneration, 0U);
+  ASSERT_NE(ownerBefore.surfaceLifetimeToken, 0U);
+
+  WaylandCurrentOutputCapabilityQuerySnapshot output;
+  output.outputGlobalName = 77;
+  output.outputLifetimeGeneration = 88;
+  output.queryGeneration = 99;
+  output.status = WaylandCurrentOutputCapabilityQueryStatus::READY;
+
+  InstallWaylandImageDescriptionActivationRouter(
+      fixture.platform, fixture.owner, mailbox, [output]() { return output; });
+
+  const auto command = Command(41);
+  ASSERT_EQ(fixture.platform->Submit(command),
+            OutputImageDescriptionPreparationSubmissionStatus::ACCEPTED);
+  fixture.executor->ExecuteAll();
+  ASSERT_EQ(fixture.backend.resources.size(), 1U);
+  ASSERT_EQ(fixture.backend.resources.front()->Ready(),
+            WaylandImageDescriptionCallbackResult::ACCEPTED);
+  ASSERT_EQ(fixture.platform->ProcessEvents(4), 1U);
+
+  const auto snapshot = mailbox->GetMailboxSnapshot();
+  ASSERT_TRUE(snapshot.currentRequest.has_value());
+  EXPECT_EQ(snapshot.lastMailboxRequestGeneration, 1U);
+  EXPECT_EQ(snapshot.currentRequest->mailboxRequestGeneration, 1U);
+  EXPECT_EQ(snapshot.currentRequest->preparedResourceGeneration,
+            fixture.committer->events.front().preparedResourceGeneration);
+  EXPECT_EQ(snapshot.currentRequest->surfaceLifetimeToken, ownerBefore.surfaceLifetimeToken);
+  EXPECT_EQ(snapshot.currentRequest->bindingGeneration, ownerBefore.bindingGeneration);
+  EXPECT_EQ(snapshot.currentRequest->outputLifetimeGeneration, output.outputLifetimeGeneration);
+  EXPECT_TRUE(SameActivationAuthorization(snapshot.currentRequest->authorization,
+                                          command.authorization));
+}
+
+
+TEST(TestWaylandImageDescriptionPreparationPlatform,
+     SurfaceActivationHelperSnapshotsCurrentLifetimes)
+{
+  PlatformFixture fixture;
+  auto mailbox = std::make_shared<CWaylandActivationMailboxAuthorityTarget>(
+      VideoAuthorityRevocationTarget::SURFACE_ACTIVATION_MAILBOX);
+
+  const auto owner = fixture.owner->GetSnapshot();
+  ASSERT_NE(owner.bindingGeneration, 0U);
+  ASSERT_NE(owner.surfaceLifetimeToken, 0U);
+
+  WaylandCurrentOutputCapabilityQuerySnapshot output;
+  output.outputGlobalName = 77;
+  output.outputLifetimeGeneration = 88;
+  output.queryGeneration = 99;
+  output.status = WaylandCurrentOutputCapabilityQueryStatus::READY;
+
+  const auto authorization = Command(51).authorization;
+  ASSERT_EQ(SubmitWaylandSurfaceActivationMailbox(fixture.owner, mailbox, output, authorization),
+            WaylandActivationMailboxSubmissionStatus::ACCEPTED);
+
+  const auto snapshot = mailbox->GetMailboxSnapshot();
+  ASSERT_TRUE(snapshot.currentRequest.has_value());
+  EXPECT_EQ(snapshot.currentRequest->operation, WaylandActivationMailboxOperation::SURFACE_CURRENT);
+  EXPECT_EQ(snapshot.currentRequest->mailboxRequestGeneration, 1U);
+  EXPECT_EQ(snapshot.currentRequest->surfaceLifetimeToken, owner.surfaceLifetimeToken);
+  EXPECT_EQ(snapshot.currentRequest->bindingGeneration, owner.bindingGeneration);
+  EXPECT_EQ(snapshot.currentRequest->outputLifetimeGeneration, output.outputLifetimeGeneration);
+  EXPECT_EQ(snapshot.currentRequest->preparedResourceGeneration, 0U);
+  EXPECT_TRUE(SameActivationAuthorization(snapshot.currentRequest->authorization, authorization));
 }
