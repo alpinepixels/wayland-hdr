@@ -121,7 +121,7 @@ TEST(TestVideoAuthorityRevocation, NoneIsAlwaysInvalid)
 TEST(TestVideoAuthorityRevocation, InvalidEventsFailClosedBeforeScopeValidation)
 {
   const Event belowRange = static_cast<Event>(-1);
-  const Event aboveRange = static_cast<Event>(static_cast<int>(Event::SURFACE_REPLACEMENT) + 1);
+  const Event aboveRange = static_cast<Event>(static_cast<int>(Event::FLUSH_INVALIDATE) + 1);
 
   EXPECT_EQ(ValidateVideoAuthorityRevocationRequest({belowRange, Scope::NONE}),
             Status::INVALID_EVENT);
@@ -252,7 +252,7 @@ VideoAuthorityTargetResult* FindResult(VideoAuthorityRevocationTransactionResult
 TEST(TestVideoAuthorityRevocationTargetContract, EveryOfficialEventHasOneValidatedMapping)
 {
   const auto& events = GetVideoAuthorityRevocationEvents();
-  EXPECT_EQ(events.size(), 11U);
+  EXPECT_EQ(events.size(), 13U);
   for (std::size_t index = 0; index < events.size(); ++index)
   {
     EXPECT_EQ(std::find(events.begin() + index + 1, events.end(), events[index]), events.end());

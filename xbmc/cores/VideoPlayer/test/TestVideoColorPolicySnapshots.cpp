@@ -51,6 +51,12 @@ VideoAuthorityRevocationRequest Request(VideoAuthorityRevocationEvent event)
     case Event::PLATFORM_CAPABILITY_LOSS:
     case Event::SURFACE_REPLACEMENT:
       return {event, Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW | Scope::PLATFORM_PREPARATION};
+    case Event::FLUSH_PRESERVE:
+      return {event,
+              Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW | Scope::POLICY_QUALIFICATION};
+    case Event::FLUSH_INVALIDATE:
+      return {event, Scope::PRESENTATION | Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW |
+                         Scope::POLICY_QUALIFICATION};
   }
   return {};
 }
@@ -94,7 +100,8 @@ TEST(TestVideoColorPolicySnapshotRevocation, ExactEventApplicabilityMatchesCorre
 {
   using Event = VideoAuthorityRevocationEvent;
   const std::vector<Event> applicable{Event::RENDERER_RECONFIGURE, Event::SHUTDOWN,
-                                      Event::COLOR_POLICY_CHANGE, Event::OWNERSHIP_CONTAINMENT};
+                                      Event::COLOR_POLICY_CHANGE, Event::OWNERSHIP_CONTAINMENT,
+                                      Event::FLUSH_PRESERVE, Event::FLUSH_INVALIDATE};
   for (const Event event : GetVideoAuthorityRevocationEvents())
   {
     VideoColorPolicySnapshotOwner owner;

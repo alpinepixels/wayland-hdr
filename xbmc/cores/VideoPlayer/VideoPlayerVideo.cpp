@@ -737,9 +737,14 @@ void CVideoPlayerVideo::StartNewDecoderGeneration(
   m_pictureSequence = 0;
 
   if (lastFramePolicy == LastFramePolicy::INVALIDATE)
-    m_renderManager.ResetPresentation();
+  {
+    if (reason == DecoderGenerationReason::FLUSH)
+      m_renderManager.ResetPresentationForFlush();
+    else
+      m_renderManager.ResetPresentation();
+  }
   else
-    m_renderManager.DiscardBuffer(CRenderManager::RenderDiscardReason::BUFFER_STARVATION);
+    m_renderManager.DiscardBuffer(CRenderManager::RenderDiscardReason::PRESERVE_FLUSH);
 
   const char* reasonName = "unknown";
   switch (reason)

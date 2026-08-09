@@ -28,6 +28,8 @@ enum class VideoAuthorityRevocationEvent
   NEWER_OUTPUT_AUTHORIZATION,
   PLATFORM_CAPABILITY_LOSS,
   SURFACE_REPLACEMENT,
+  FLUSH_PRESERVE,
+  FLUSH_INVALIDATE,
 };
 
 enum class VideoAuthorityRevocationScope : uint32_t

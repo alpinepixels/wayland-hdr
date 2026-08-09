@@ -624,6 +624,12 @@ public:
             BUFFER_STARVATION);
   }
 
+  static void DiscardForPreserveFlush(CRenderManager& manager)
+  {
+    manager.DiscardBuffer(
+        CRenderManager::RenderDiscardReason::PRESERVE_FLUSH);
+  }
+
   static RevocationFacts Facts(
       const CRenderManager::AuthorityRevocationSnapshot& snapshot)
   {
@@ -981,6 +987,13 @@ public:
       const CRenderManager& manager)
   {
     return *manager.m_colorPolicySnapshotOwner.GetPublished();
+  }
+
+  static KODI::VIDEO::VideoColorPolicySnapshotAuthorityState PolicyInputAuthorityState(
+      const CRenderManager& manager)
+  {
+    std::unique_lock lock(manager.m_presentlock);
+    return manager.m_colorPolicySnapshotOwner.GetAuthorityState();
   }
 
   static KODI::VIDEO::VideoColorPolicySnapshots PublishColorSnapshots(
@@ -6467,7 +6480,7 @@ TEST(TestRenderManagerOutputPreparation,
   using Outcome = KODI::VIDEO::VideoAuthorityTargetOutcome;
   using Scope = KODI::VIDEO::VideoAuthorityRevocationScope;
 
-  const std::array<KODI::VIDEO::VideoAuthorityRevocationRequest, 8> requests{{
+  const std::array<KODI::VIDEO::VideoAuthorityRevocationRequest, 10> requests{{
       {Event::TIMELINE_INVALIDATION,
        Scope::PRESENTATION | Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW},
       {Event::SHUTDOWN,
@@ -6491,6 +6504,12 @@ TEST(TestRenderManagerOutputPreparation,
       {Event::SURFACE_REPLACEMENT,
        Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW |
            Scope::PLATFORM_PREPARATION},
+      {Event::FLUSH_PRESERVE,
+       Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW |
+           Scope::POLICY_QUALIFICATION},
+      {Event::FLUSH_INVALIDATE,
+       Scope::PRESENTATION | Scope::CURRENT_OUTPUT |
+           Scope::OUTPUT_SHADOW | Scope::POLICY_QUALIFICATION},
   }};
 
   for (const auto& request : requests)
@@ -9572,7 +9591,7 @@ struct AuthorityEventCase
   AuthorityScope scopes;
 };
 
-const std::array<AuthorityEventCase, 11>
+const std::array<AuthorityEventCase, 13>
     AUTHORITY_EVENT_CASES{{
         {AuthorityEvent::TIMELINE_INVALIDATION,
          AuthorityScope::PRESENTATION |
@@ -9621,6 +9640,15 @@ const std::array<AuthorityEventCase, 11>
          AuthorityScope::CURRENT_OUTPUT |
              AuthorityScope::OUTPUT_SHADOW |
              AuthorityScope::PLATFORM_PREPARATION},
+        {AuthorityEvent::FLUSH_PRESERVE,
+         AuthorityScope::CURRENT_OUTPUT |
+             AuthorityScope::OUTPUT_SHADOW |
+             AuthorityScope::POLICY_QUALIFICATION},
+        {AuthorityEvent::FLUSH_INVALIDATE,
+         AuthorityScope::PRESENTATION |
+             AuthorityScope::CURRENT_OUTPUT |
+             AuthorityScope::OUTPUT_SHADOW |
+             AuthorityScope::POLICY_QUALIFICATION},
     }};
 } // namespace
 
@@ -9988,6 +10016,205 @@ TEST(TestRenderManagerAuthorityFanout,
 
   CTestRenderManagerFlushAccess::DiscardForStarvation(manager);
   EXPECT_EQ(owner->calls, 1U);
+
+  CTestRenderManagerFlushAccess::DiscardForPreserveFlush(manager);
+  EXPECT_EQ(owner->calls, 2U);
+}
+
+TEST(TestRenderManagerAuthorityFanout,
+     PreserveFlushRevokesStaleOutputAuthorityAndRetainsLkg)
+{
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+  static_cast<void>(CTestRenderManagerFlushAccess::PublishColorSnapshots(manager, {}));
+  CTestRenderManagerFlushAccess::SetOutputPreparation(
+      manager, CTestRenderManagerFlushAccess::OutputPreparation());
+
+  const auto current = CTestRenderManagerFlushAccess::MakeFrame(
+      1, 41001, 0.0, FS_NONE, 0, CRenderManager::PresentationRequestType::NORMAL,
+      CTestRenderManagerFlushAccess::SourceState(), CTestRenderManagerFlushAccess::OutputPolicy());
+  const auto queued = CTestRenderManagerFlushAccess::MakeFrame(
+      2, 41002, 0.0, FS_NONE, 0, CRenderManager::PresentationRequestType::NORMAL,
+      CTestRenderManagerFlushAccess::SourceState(), CTestRenderManagerFlushAccess::OutputPolicy());
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::SetCurrentAndPublishOutputAuthorization(
+      manager, current, 1));
+  CTestRenderManagerFlushAccess::SetQueued(manager, queued);
+
+  auto preparing = std::make_shared<CTestRenderManagerDeferredTarget>(
+      AuthorityTarget::PREPARING_RESOURCE_OWNER);
+  auto surface = std::make_shared<CTestRenderManagerDeferredTarget>(
+      AuthorityTarget::SURFACE_ACTIVATION_MAILBOX);
+  auto image = std::make_shared<CTestRenderManagerDeferredTarget>(
+      AuthorityTarget::IMAGE_DESCRIPTION_ACTIVATION_MAILBOX);
+  auto active = std::make_shared<CTestRenderManagerDeferredTarget>(
+      AuthorityTarget::ACTIVE_OUTPUT_RESOURCE_AUTHORITY);
+
+  ASSERT_EQ(manager.RegisterDeferredAuthorityTarget(AuthorityTarget::PREPARING_RESOURCE_OWNER,
+                                                     preparing)
+                .status,
+            KODI::VIDEO::VideoAuthorityDeferredRegistrationStatus::REGISTERED);
+  ASSERT_EQ(manager.RegisterDeferredAuthorityTarget(AuthorityTarget::SURFACE_ACTIVATION_MAILBOX,
+                                                     surface)
+                .status,
+            KODI::VIDEO::VideoAuthorityDeferredRegistrationStatus::REGISTERED);
+  ASSERT_EQ(manager.RegisterDeferredAuthorityTarget(
+                    AuthorityTarget::IMAGE_DESCRIPTION_ACTIVATION_MAILBOX, image)
+                .status,
+            KODI::VIDEO::VideoAuthorityDeferredRegistrationStatus::REGISTERED);
+  ASSERT_EQ(manager.RegisterDeferredAuthorityTarget(
+                    AuthorityTarget::ACTIVE_OUTPUT_RESOURCE_AUTHORITY, active)
+                .status,
+            KODI::VIDEO::VideoAuthorityDeferredRegistrationStatus::REGISTERED);
+
+  CTestRenderManagerFlushAccess::DiscardForPreserveFlush(manager);
+
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsCurrent(manager, current.handle));
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsRetiring(manager, queued.handle));
+  EXPECT_EQ(CTestRenderManagerFlushAccess::BackendHandle(manager, queued.handle.index),
+            queued.handle);
+  EXPECT_EQ(CTestRenderManagerFlushAccess::PolicyInputAuthorityState(manager),
+            KODI::VIDEO::VideoColorPolicySnapshotAuthorityState::REVOKED);
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowAuthorization(manager));
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::AcceptedOutputPreparation(manager));
+  EXPECT_EQ(CTestRenderManagerFlushAccess::OutputPreparationCollectorGeneration(manager), 2U);
+  EXPECT_EQ(preparing->calls, 1U);
+  EXPECT_EQ(surface->calls, 1U);
+  EXPECT_EQ(image->calls, 1U);
+  EXPECT_EQ(active->calls, 0U);
+}
+
+TEST(TestRenderManagerAuthorityFanout,
+     OrdinaryBufferStarvationRetiresQueuedWithoutFlushFanout)
+{
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+  static_cast<void>(CTestRenderManagerFlushAccess::PublishColorSnapshots(manager, {}));
+  CTestRenderManagerFlushAccess::SetOutputPreparation(
+      manager, CTestRenderManagerFlushAccess::OutputPreparation());
+
+  const auto current = CTestRenderManagerFlushAccess::MakeFrame(
+      1, 41501, 0.0, FS_NONE, 0, CRenderManager::PresentationRequestType::NORMAL,
+      CTestRenderManagerFlushAccess::SourceState(), CTestRenderManagerFlushAccess::OutputPolicy());
+  const auto queued = CTestRenderManagerFlushAccess::MakeFrame(
+      2, 41502, 0.0, FS_NONE, 0, CRenderManager::PresentationRequestType::NORMAL,
+      CTestRenderManagerFlushAccess::SourceState(), CTestRenderManagerFlushAccess::OutputPolicy());
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::SetCurrentAndPublishOutputAuthorization(
+      manager, current, 1));
+  CTestRenderManagerFlushAccess::DrainOutputShadow(manager);
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::ShadowAuthorization(manager));
+  CTestRenderManagerFlushAccess::SetQueued(manager, queued);
+
+  auto preparing = std::make_shared<CTestRenderManagerDeferredTarget>(
+      AuthorityTarget::PREPARING_RESOURCE_OWNER);
+  auto surface = std::make_shared<CTestRenderManagerDeferredTarget>(
+      AuthorityTarget::SURFACE_ACTIVATION_MAILBOX);
+  auto image = std::make_shared<CTestRenderManagerDeferredTarget>(
+      AuthorityTarget::IMAGE_DESCRIPTION_ACTIVATION_MAILBOX);
+  auto active = std::make_shared<CTestRenderManagerDeferredTarget>(
+      AuthorityTarget::ACTIVE_OUTPUT_RESOURCE_AUTHORITY);
+
+  ASSERT_EQ(manager.RegisterDeferredAuthorityTarget(AuthorityTarget::PREPARING_RESOURCE_OWNER,
+                                                     preparing)
+                .status,
+            KODI::VIDEO::VideoAuthorityDeferredRegistrationStatus::REGISTERED);
+  ASSERT_EQ(manager.RegisterDeferredAuthorityTarget(AuthorityTarget::SURFACE_ACTIVATION_MAILBOX,
+                                                     surface)
+                .status,
+            KODI::VIDEO::VideoAuthorityDeferredRegistrationStatus::REGISTERED);
+  ASSERT_EQ(manager.RegisterDeferredAuthorityTarget(
+                    AuthorityTarget::IMAGE_DESCRIPTION_ACTIVATION_MAILBOX, image)
+                .status,
+            KODI::VIDEO::VideoAuthorityDeferredRegistrationStatus::REGISTERED);
+  ASSERT_EQ(manager.RegisterDeferredAuthorityTarget(
+                    AuthorityTarget::ACTIVE_OUTPUT_RESOURCE_AUTHORITY, active)
+                .status,
+            KODI::VIDEO::VideoAuthorityDeferredRegistrationStatus::REGISTERED);
+
+  CTestRenderManagerFlushAccess::DiscardForStarvation(manager);
+
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsCurrent(manager, current.handle));
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsRetiring(manager, queued.handle));
+  EXPECT_EQ(CTestRenderManagerFlushAccess::BackendHandle(manager, queued.handle.index),
+            queued.handle);
+  EXPECT_EQ(CTestRenderManagerFlushAccess::PolicyInputAuthorityState(manager),
+            KODI::VIDEO::VideoColorPolicySnapshotAuthorityState::CURRENT);
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::ShadowAuthorization(manager));
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::AcceptedOutputPreparation(manager));
+  EXPECT_EQ(CTestRenderManagerFlushAccess::OutputPreparationCollectorGeneration(manager), 1U);
+  EXPECT_EQ(preparing->calls, 0U);
+  EXPECT_EQ(surface->calls, 0U);
+  EXPECT_EQ(image->calls, 0U);
+  EXPECT_EQ(active->calls, 0U);
+}
+
+TEST(TestRenderManagerAuthorityFanout,
+     InvalidateFlushRevokesStaleOutputAuthorityAndRetiresPresentation)
+{
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+  static_cast<void>(CTestRenderManagerFlushAccess::PublishColorSnapshots(manager, {}));
+  CTestRenderManagerFlushAccess::SetOutputPreparation(
+      manager, CTestRenderManagerFlushAccess::OutputPreparation());
+
+  const auto current = CTestRenderManagerFlushAccess::MakeFrame(
+      1, 42001, 0.0, FS_NONE, 0, CRenderManager::PresentationRequestType::NORMAL,
+      CTestRenderManagerFlushAccess::SourceState(), CTestRenderManagerFlushAccess::OutputPolicy());
+  const auto queued = CTestRenderManagerFlushAccess::MakeFrame(
+      2, 42002, 0.0, FS_NONE, 0, CRenderManager::PresentationRequestType::NORMAL,
+      CTestRenderManagerFlushAccess::SourceState(), CTestRenderManagerFlushAccess::OutputPolicy());
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::SetCurrentAndPublishOutputAuthorization(
+      manager, current, 1));
+  CTestRenderManagerFlushAccess::SetQueued(manager, queued);
+
+  auto preparing = std::make_shared<CTestRenderManagerDeferredTarget>(
+      AuthorityTarget::PREPARING_RESOURCE_OWNER);
+  auto surface = std::make_shared<CTestRenderManagerDeferredTarget>(
+      AuthorityTarget::SURFACE_ACTIVATION_MAILBOX);
+  auto image = std::make_shared<CTestRenderManagerDeferredTarget>(
+      AuthorityTarget::IMAGE_DESCRIPTION_ACTIVATION_MAILBOX);
+  auto active = std::make_shared<CTestRenderManagerDeferredTarget>(
+      AuthorityTarget::ACTIVE_OUTPUT_RESOURCE_AUTHORITY);
+
+  ASSERT_EQ(manager.RegisterDeferredAuthorityTarget(AuthorityTarget::PREPARING_RESOURCE_OWNER,
+                                                     preparing)
+                .status,
+            KODI::VIDEO::VideoAuthorityDeferredRegistrationStatus::REGISTERED);
+  ASSERT_EQ(manager.RegisterDeferredAuthorityTarget(AuthorityTarget::SURFACE_ACTIVATION_MAILBOX,
+                                                     surface)
+                .status,
+            KODI::VIDEO::VideoAuthorityDeferredRegistrationStatus::REGISTERED);
+  ASSERT_EQ(manager.RegisterDeferredAuthorityTarget(
+                    AuthorityTarget::IMAGE_DESCRIPTION_ACTIVATION_MAILBOX, image)
+                .status,
+            KODI::VIDEO::VideoAuthorityDeferredRegistrationStatus::REGISTERED);
+  ASSERT_EQ(manager.RegisterDeferredAuthorityTarget(
+                    AuthorityTarget::ACTIVE_OUTPUT_RESOURCE_AUTHORITY, active)
+                .status,
+            KODI::VIDEO::VideoAuthorityDeferredRegistrationStatus::REGISTERED);
+
+  manager.ResetPresentationForFlush();
+
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsRetiring(manager, current.handle));
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsRetiring(manager, queued.handle));
+  EXPECT_EQ(CTestRenderManagerFlushAccess::BackendHandle(manager, current.handle.index),
+            current.handle);
+  EXPECT_EQ(CTestRenderManagerFlushAccess::BackendHandle(manager, queued.handle.index),
+            queued.handle);
+  EXPECT_EQ(CTestRenderManagerFlushAccess::PolicyInputAuthorityState(manager),
+            KODI::VIDEO::VideoColorPolicySnapshotAuthorityState::REVOKED);
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowAuthorization(manager));
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::AcceptedOutputPreparation(manager));
+  EXPECT_EQ(CTestRenderManagerFlushAccess::OutputPreparationCollectorGeneration(manager), 2U);
+  EXPECT_EQ(preparing->calls, 1U);
+  EXPECT_EQ(surface->calls, 1U);
+  EXPECT_EQ(image->calls, 1U);
+  EXPECT_EQ(active->calls, 1U);
 }
 
 TEST(TestRenderManagerAuthorityFanout,

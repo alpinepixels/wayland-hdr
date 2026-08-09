@@ -163,6 +163,7 @@ public:
   enum class RenderDiscardReason
   {
     BUFFER_STARVATION,
+    PRESERVE_FLUSH,
     TIMELINE_INVALIDATION,
   };
 
@@ -325,6 +326,13 @@ public:
    * Invalidates queued, retiring, and presented frame ownership.
    */
   void ResetPresentation();
+
+  /**
+   * Reset presentation ownership for an invalidating video flush.
+   * Unlike a generic presentation reset, the flush also closes stale
+   * policy/output/preparation authority before callbacks can mutate output.
+   */
+  void ResetPresentationForFlush();
 
   void SetDelay(int delay) { m_videoDelay = delay; }
   int GetDelay() { return m_videoDelay; }
@@ -836,7 +844,11 @@ protected:
       CBaseRenderer* renderer,
       const std::vector<RendererRetirementNotification>& notifications);
   void CompleteRetiringFramesFromFlushResult(const RendererFlushResult& result);
-  std::optional<AuthorityRevocationSnapshot> PreparePresentationResetLocked();
+  std::optional<AuthorityRevocationSnapshot> PreparePresentationResetLocked(
+      KODI::VIDEO::VideoAuthorityRevocationEvent event =
+          KODI::VIDEO::VideoAuthorityRevocationEvent::PRESENTATION_RESET);
+  void ResetPresentationForAuthorityEvent(
+      KODI::VIDEO::VideoAuthorityRevocationEvent event);
   std::optional<AuthorityRevocationSnapshot> PrepareRendererFlushLocked(
       const RenderFlushRequest& request);
 

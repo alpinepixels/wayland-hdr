@@ -5693,39 +5693,60 @@ void CRenderManager::DiscardBuffer(RenderDiscardReason reason)
   {
     std::unique_lock lock2(m_presentlock);
 
-    const RendererRetirementReason retirementReason =
-        reason == RenderDiscardReason::TIMELINE_INVALIDATION
-            ? RendererRetirementReason::TIMELINE_INVALIDATION
-            : RendererRetirementReason::BUFFER_STARVATION;
-
-    if (reason == RenderDiscardReason::TIMELINE_INVALIDATION)
+    RendererRetirementReason retirementReason{RendererRetirementReason::BUFFER_STARVATION};
+    switch (reason)
     {
-      revocation = BeginAuthorityRevocationLocked(
-          {KODI::VIDEO::VideoAuthorityRevocationEvent::
-               TIMELINE_INVALIDATION,
-           KODI::VIDEO::VideoAuthorityRevocationScope::
-               PRESENTATION |
-               KODI::VIDEO::VideoAuthorityRevocationScope::
-                   CURRENT_OUTPUT |
-               KODI::VIDEO::VideoAuthorityRevocationScope::
-                   OUTPUT_SHADOW});
-
-      for (int index = 1; index < m_QueueSize; ++index)
+      case RenderDiscardReason::TIMELINE_INVALIDATION:
       {
-        const RenderSlotRecord& slot = m_slots[index];
-        if (slot.state != RenderSlotState::SUBMITTING ||
-            !slot.presentation)
-        {
-          continue;
-        }
+        retirementReason = RendererRetirementReason::TIMELINE_INVALIDATION;
+        revocation = BeginAuthorityRevocationLocked(
+            {KODI::VIDEO::VideoAuthorityRevocationEvent::
+                 TIMELINE_INVALIDATION,
+             KODI::VIDEO::VideoAuthorityRevocationScope::
+                 PRESENTATION |
+                 KODI::VIDEO::VideoAuthorityRevocationScope::
+                     CURRENT_OUTPUT |
+                 KODI::VIDEO::VideoAuthorityRevocationScope::
+                     OUTPUT_SHADOW});
 
-        const PresentationFrame submitting =
-            *slot.presentation;
-        if (m_backendHandles[index] == submitting.handle)
-          RetirePresentationFrame(submitting, retirementReason);
-        else
-          CancelSubmission(submitting);
+        for (int index = 1; index < m_QueueSize; ++index)
+        {
+          const RenderSlotRecord& slot = m_slots[index];
+          if (slot.state != RenderSlotState::SUBMITTING ||
+              !slot.presentation)
+          {
+            continue;
+          }
+
+          const PresentationFrame submitting =
+              *slot.presentation;
+          if (m_backendHandles[index] == submitting.handle)
+            RetirePresentationFrame(submitting, retirementReason);
+          else
+            CancelSubmission(submitting);
+        }
+        break;
       }
+      case RenderDiscardReason::PRESERVE_FLUSH:
+      {
+        const KODI::VIDEO::VideoAuthorityRevocationRequest request{
+            KODI::VIDEO::VideoAuthorityRevocationEvent::FLUSH_PRESERVE,
+            KODI::VIDEO::VideoAuthorityRevocationScope::CURRENT_OUTPUT |
+                KODI::VIDEO::VideoAuthorityRevocationScope::OUTPUT_SHADOW |
+                KODI::VIDEO::VideoAuthorityRevocationScope::POLICY_QUALIFICATION};
+        revocation = BeginAuthorityRevocationLocked(request);
+        if (revocation)
+        {
+          const auto current = m_colorPolicySnapshotOwner.GetPublished();
+          RevokePolicyInputSnapshotAuthorityLocked(
+              *revocation, request,
+              current ? KODI::VIDEO::GetAuthorityTuple(*current)
+                      : KODI::VIDEO::VideoColorPolicySnapshotAuthorityTuple{});
+        }
+        break;
+      }
+      case RenderDiscardReason::BUFFER_STARVATION:
+        break;
     }
 
     while (!m_queued.empty())
@@ -5773,8 +5794,11 @@ void CRenderManager::DiscardBuffer(RenderDiscardReason reason)
 
     if (revocation)
     {
-      SnapshotRendererRetirementWorkLocked(
-          *revocation, retirementReason);
+      if (reason == RenderDiscardReason::TIMELINE_INVALIDATION)
+      {
+        SnapshotRendererRetirementWorkLocked(
+            *revocation, retirementReason);
+      }
       FinalizeAuthorityRevocationLocked(*revocation);
     }
   }
@@ -5785,10 +5809,23 @@ void CRenderManager::DiscardBuffer(RenderDiscardReason reason)
 
 void CRenderManager::ResetPresentation()
 {
+  ResetPresentationForAuthorityEvent(
+      KODI::VIDEO::VideoAuthorityRevocationEvent::PRESENTATION_RESET);
+}
+
+void CRenderManager::ResetPresentationForFlush()
+{
+  ResetPresentationForAuthorityEvent(
+      KODI::VIDEO::VideoAuthorityRevocationEvent::FLUSH_INVALIDATE);
+}
+
+void CRenderManager::ResetPresentationForAuthorityEvent(
+    KODI::VIDEO::VideoAuthorityRevocationEvent event)
+{
   std::optional<AuthorityRevocationSnapshot> revocation;
   {
     std::unique_lock presentationLock(m_presentlock);
-    revocation = PreparePresentationResetLocked();
+    revocation = PreparePresentationResetLocked(event);
   }
 
   if (!revocation)
@@ -5821,16 +5858,31 @@ void CRenderManager::ResetPresentation()
 }
 
 std::optional<CRenderManager::AuthorityRevocationSnapshot>
-CRenderManager::PreparePresentationResetLocked()
+CRenderManager::PreparePresentationResetLocked(
+    KODI::VIDEO::VideoAuthorityRevocationEvent event)
 {
+  KODI::VIDEO::VideoAuthorityRevocationScope scopes{
+      KODI::VIDEO::VideoAuthorityRevocationScope::PRESENTATION |
+      KODI::VIDEO::VideoAuthorityRevocationScope::CURRENT_OUTPUT |
+      KODI::VIDEO::VideoAuthorityRevocationScope::OUTPUT_SHADOW};
+  if (event == KODI::VIDEO::VideoAuthorityRevocationEvent::FLUSH_INVALIDATE)
+  {
+    scopes |= KODI::VIDEO::VideoAuthorityRevocationScope::POLICY_QUALIFICATION;
+  }
+
+  const KODI::VIDEO::VideoAuthorityRevocationRequest request{event, scopes};
   auto revocation = BeginAuthorityRevocationLocked(
-      {KODI::VIDEO::VideoAuthorityRevocationEvent::
-           PRESENTATION_RESET,
-       KODI::VIDEO::VideoAuthorityRevocationScope::PRESENTATION |
-           KODI::VIDEO::VideoAuthorityRevocationScope::
-               CURRENT_OUTPUT |
-           KODI::VIDEO::VideoAuthorityRevocationScope::
-               OUTPUT_SHADOW});
+      request);
+
+  if (revocation &&
+      event == KODI::VIDEO::VideoAuthorityRevocationEvent::FLUSH_INVALIDATE)
+  {
+    const auto current = m_colorPolicySnapshotOwner.GetPublished();
+    RevokePolicyInputSnapshotAuthorityLocked(
+        *revocation, request,
+        current ? KODI::VIDEO::GetAuthorityTuple(*current)
+                : KODI::VIDEO::VideoColorPolicySnapshotAuthorityTuple{});
+  }
 
   CLog::LogF(
       LOGWARNING,

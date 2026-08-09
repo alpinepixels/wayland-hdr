@@ -48,6 +48,13 @@ constexpr std::optional<VideoAuthorityRevocationScope> RequiredScopes(
       return VideoAuthorityRevocationScope::CURRENT_OUTPUT |
              VideoAuthorityRevocationScope::OUTPUT_SHADOW |
              VideoAuthorityRevocationScope::PLATFORM_PREPARATION;
+    case VideoAuthorityRevocationEvent::FLUSH_PRESERVE:
+      return VideoAuthorityRevocationScope::CURRENT_OUTPUT |
+             VideoAuthorityRevocationScope::OUTPUT_SHADOW |
+             VideoAuthorityRevocationScope::POLICY_QUALIFICATION;
+    case VideoAuthorityRevocationEvent::FLUSH_INVALIDATE:
+      return PRESENTATION_OUTPUT_SCOPES |
+             VideoAuthorityRevocationScope::POLICY_QUALIFICATION;
   }
   return std::nullopt;
 }
@@ -85,6 +92,8 @@ const std::vector<VideoAuthorityRevocationEvent> EVENTS{
     VideoAuthorityRevocationEvent::NEWER_OUTPUT_AUTHORIZATION,
     VideoAuthorityRevocationEvent::PLATFORM_CAPABILITY_LOSS,
     VideoAuthorityRevocationEvent::SURFACE_REPLACEMENT,
+    VideoAuthorityRevocationEvent::FLUSH_PRESERVE,
+    VideoAuthorityRevocationEvent::FLUSH_INVALIDATE,
 };
 
 const std::vector<Target> TARGETS{
@@ -214,6 +223,33 @@ const std::vector<Rule> NEWER_OUTPUT_RULES{
 };
 
 const std::vector<Rule> PLATFORM_RULES{
+    Required(Target::OUTPUT_SHADOW_AUTHORIZATION),
+    Required(Target::OUTPUT_PREPARATION_COLLECTOR),
+    Required(Target::PREPARING_RESOURCE_OWNER, true),
+    Required(Target::SURFACE_ACTIVATION_MAILBOX, true),
+    Required(Target::IMAGE_DESCRIPTION_ACTIVATION_MAILBOX, true),
+    Required(Target::ACTIVE_OUTPUT_RESOURCE_AUTHORITY, true),
+    Optional(Target::CLEANUP_OBLIGATION_REPORTER, true),
+};
+
+// A preserve flush retains the displayed LKG frame and its active native resource,
+// but any policy/output preparation work from the preceding decoder epoch must no
+// longer be able to publish or activate.
+const std::vector<Rule> FLUSH_PRESERVE_RULES{
+    Required(Target::POLICY_INPUT_SNAPSHOT_AUTHORITY),
+    Required(Target::OUTPUT_SHADOW_AUTHORIZATION),
+    Required(Target::OUTPUT_PREPARATION_COLLECTOR),
+    Required(Target::PREPARING_RESOURCE_OWNER, true),
+    Required(Target::SURFACE_ACTIVATION_MAILBOX, true),
+    Required(Target::IMAGE_DESCRIPTION_ACTIVATION_MAILBOX, true),
+    Optional(Target::CLEANUP_OBLIGATION_REPORTER, true),
+};
+
+// An invalidating flush retains the existing presentation-reset semantics while
+// also revoking policy/output preparation work that can outlive decoder output.
+const std::vector<Rule> FLUSH_INVALIDATE_RULES{
+    Required(Target::CURRENT_PRESENTATION, true),
+    Required(Target::POLICY_INPUT_SNAPSHOT_AUTHORITY),
     Required(Target::OUTPUT_SHADOW_AUTHORIZATION),
     Required(Target::OUTPUT_PREPARATION_COLLECTOR),
     Required(Target::PREPARING_RESOURCE_OWNER, true),
@@ -705,6 +741,10 @@ const std::vector<VideoAuthorityRevocationTargetRule>* GetVideoAuthorityRevocati
     case VideoAuthorityRevocationEvent::PLATFORM_CAPABILITY_LOSS:
     case VideoAuthorityRevocationEvent::SURFACE_REPLACEMENT:
       return &PLATFORM_RULES;
+    case VideoAuthorityRevocationEvent::FLUSH_PRESERVE:
+      return &FLUSH_PRESERVE_RULES;
+    case VideoAuthorityRevocationEvent::FLUSH_INVALIDATE:
+      return &FLUSH_INVALIDATE_RULES;
   }
   return nullptr;
 }
@@ -847,6 +887,10 @@ const char* ToString(VideoAuthorityRevocationEvent event)
       return "PLATFORM_CAPABILITY_LOSS";
     case VideoAuthorityRevocationEvent::SURFACE_REPLACEMENT:
       return "SURFACE_REPLACEMENT";
+    case VideoAuthorityRevocationEvent::FLUSH_PRESERVE:
+      return "FLUSH_PRESERVE";
+    case VideoAuthorityRevocationEvent::FLUSH_INVALIDATE:
+      return "FLUSH_INVALIDATE";
   }
   return "UNKNOWN";
 }
