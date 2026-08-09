@@ -1491,10 +1491,15 @@ void CColorManager::ScheduleQualifiedSdrTransition(
         return qualification;
       };
   const auto terminal = CWaylandActiveOutputPreNativeRestorationTaskBarrier::SdrTransitionTerminalHook{
-      [coordinator = m_activeOutputTransactionCoordinator](
-          uint64_t /*ticketId*/, WaylandActivationMutationOutcome /*outcome*/,
+      [coordinator = m_activeOutputTransactionCoordinator, command](
+          uint64_t ticketId, WaylandActivationMutationOutcome outcome,
           WaylandSdrTransitionCommitResult commit)
       {
+        CLog::LogF(LOGDEBUG,
+                   "WAYLAND-SDR-TRANSITION ticket={} outcome={} commit={} mailbox={} qualification={}",
+                   ticketId, WaylandActivationMutationOutcomeName(outcome),
+                   static_cast<int>(commit.status), command.mailboxGeneration,
+                   command.qualificationGeneration);
         if (coordinator && commit.status == WaylandSdrTransitionCommitStatus::COMMITTED &&
             commit.retirementAttemptRequired)
         {
