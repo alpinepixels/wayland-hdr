@@ -1644,6 +1644,12 @@ CWinSystemWayland::GetImageDescriptionActivationMailboxAuthorityTarget()
                         : nullptr;
 }
 
+std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget>
+CWinSystemWayland::GetActiveOutputResourceAuthorityTarget()
+{
+  return m_colorManager ? m_colorManager->GetActiveOutputResourceAuthorityTarget() : nullptr;
+}
+
 std::shared_ptr<KODI::VIDEO::IOutputImageDescriptionPreparationPlatform>
 CWinSystemWayland::GetOutputImageDescriptionPreparationPlatform()
 {

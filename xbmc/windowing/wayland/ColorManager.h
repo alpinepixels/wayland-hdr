@@ -9,6 +9,7 @@
 #pragma once
 
 #include "ActivationMailboxAuthorityTarget.h"
+#include "ActiveOutputAuthorityTarget.h"
 #include "ImageDescriptionPreparationOwner.h"
 #include "ImageDescriptionPreparationWayland.h"
 
@@ -257,6 +258,8 @@ public:
       const KODI::VIDEO::OutputPresentationAuthorization& authorization);
   [[nodiscard]] std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget>
   GetImageDescriptionActivationMailboxAuthorityTarget() const;
+  [[nodiscard]] std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget>
+  GetActiveOutputResourceAuthorityTarget() const;
   [[nodiscard]] std::shared_ptr<KODI::VIDEO::IOutputImageDescriptionPreparationPlatform>
   GetOutputImageDescriptionPreparationPlatform() const;
   size_t ProcessOutputImageDescriptionPreparationEvents(size_t maximumEvents);
@@ -268,6 +271,8 @@ private:
   CWaylandCurrentOutputCapabilityQueryState m_currentOutputCapabilityQueryState;
   CWaylandCurrentActivationAuthorizationState m_currentActivationAuthorizationState;
   CWaylandActivationMutationTicketTracker m_activationMutationTicketTracker;
+  std::shared_ptr<CWaylandActiveOutputAuthorityTarget> m_activeOutputResourceAuthorityTarget{
+      std::make_shared<CWaylandActiveOutputAuthorityTarget>()};
   std::shared_ptr<CWaylandColorCapabilityCallbackState> m_callbackState{
       std::make_shared<CWaylandColorCapabilityCallbackState>()};
   CapabilityLossHandler m_capabilityLossHandler;

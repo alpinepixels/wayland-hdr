@@ -234,6 +234,11 @@ public:
   {
     return {};
   }
+  virtual std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget>
+  GetActiveOutputResourceAuthorityTarget()
+  {
+    return {};
+  }
 
   virtual std::shared_ptr<KODI::VIDEO::IOutputImageDescriptionPreparationPlatform>
   GetOutputImageDescriptionPreparationPlatform()

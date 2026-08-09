@@ -102,6 +102,9 @@ struct CVideoPlayer::PlatformAuthorityInvalidationRegistration
         imageDescriptionActivationMailboxOwner;
     std::optional<KODI::VIDEO::VideoAuthorityDeferredRegistrationToken>
         imageDescriptionActivationMailboxRegistration;
+    std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget> activeOutputResourceOwner;
+    std::optional<KODI::VIDEO::VideoAuthorityDeferredRegistrationToken>
+        activeOutputResourceRegistration;
   std::shared_ptr<KODI::VIDEO::IOutputImageDescriptionPreparationPlatform>
       imageDescriptionPreparationPlatform;
   std::shared_ptr<KODI::VIDEO::IOutputImageDescriptionPreparationCommitter>
@@ -914,6 +917,29 @@ CVideoPlayer::CVideoPlayer(IPlayerCallback& callback)
       }
     }
 
+    auto activeOutputResourceOwner = system->GetActiveOutputResourceAuthorityTarget();
+    if (activeOutputResourceOwner)
+    {
+      const auto registration = m_renderManager.RegisterDeferredAuthorityTarget(
+          KODI::VIDEO::VideoAuthorityRevocationTarget::ACTIVE_OUTPUT_RESOURCE_AUTHORITY,
+          activeOutputResourceOwner);
+      if (registration.status ==
+              KODI::VIDEO::VideoAuthorityDeferredRegistrationStatus::REGISTERED &&
+          registration.registration)
+      {
+        m_platformAuthorityInvalidationRegistration->activeOutputResourceOwner =
+            std::move(activeOutputResourceOwner);
+        m_platformAuthorityInvalidationRegistration->activeOutputResourceRegistration =
+            *registration.registration;
+      }
+      else
+      {
+        CLog::LogF(LOGERROR,
+                   "PLATFORM-AUTHORITY failed to bind ACTIVE_OUTPUT_RESOURCE_AUTHORITY status={}",
+                   static_cast<int>(registration.status));
+      }
+    }
+
     auto imageDescriptionPreparationPlatform =
         system->GetOutputImageDescriptionPreparationPlatform();
     if (imageDescriptionPreparationPlatform)
@@ -959,6 +985,22 @@ CVideoPlayer::~CVideoPlayer()
         {});
     m_platformAuthorityInvalidationRegistration->imageDescriptionPreparationCommitter.reset();
     m_platformAuthorityInvalidationRegistration->imageDescriptionPreparationPlatform.reset();
+  }
+
+  if (m_platformAuthorityInvalidationRegistration &&
+      m_platformAuthorityInvalidationRegistration->activeOutputResourceRegistration)
+  {
+    const auto result = m_renderManager.UnregisterDeferredAuthorityTarget(
+        *m_platformAuthorityInvalidationRegistration->activeOutputResourceRegistration);
+    if (result.status !=
+        KODI::VIDEO::VideoAuthorityDeferredUnregistrationStatus::UNREGISTERED)
+    {
+      CLog::LogF(LOGERROR,
+                 "PLATFORM-AUTHORITY failed to unbind ACTIVE_OUTPUT_RESOURCE_AUTHORITY status={}",
+                 static_cast<int>(result.status));
+    }
+    m_platformAuthorityInvalidationRegistration->activeOutputResourceRegistration.reset();
+    m_platformAuthorityInvalidationRegistration->activeOutputResourceOwner.reset();
   }
 
   if (m_platformAuthorityInvalidationRegistration &&

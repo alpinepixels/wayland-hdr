@@ -109,6 +109,8 @@ public:
       const KODI::VIDEO::OutputPresentationAuthorization& authorization) override;
   std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget>
   GetImageDescriptionActivationMailboxAuthorityTarget() override;
+  std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget>
+  GetActiveOutputResourceAuthorityTarget() override;
   std::shared_ptr<KODI::VIDEO::IOutputImageDescriptionPreparationPlatform>
   GetOutputImageDescriptionPreparationPlatform() override;
 

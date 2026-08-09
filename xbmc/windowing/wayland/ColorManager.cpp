@@ -1107,6 +1107,12 @@ CColorManager::GetImageDescriptionActivationMailboxAuthorityTarget() const
   return m_imageDescriptionActivationMailboxAuthorityTarget;
 }
 
+std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget>
+CColorManager::GetActiveOutputResourceAuthorityTarget() const
+{
+  return m_activeOutputResourceAuthorityTarget;
+}
+
 std::shared_ptr<KODI::VIDEO::IOutputImageDescriptionPreparationPlatform>
 CColorManager::GetOutputImageDescriptionPreparationPlatform() const
 {
@@ -1142,6 +1148,11 @@ bool CColorManager::AttachCurrentImageDescriptionOnOwnerThread(
       [this]() { return m_currentActivationAuthorizationState.GetSnapshot(); },
   };
 
+  const auto candidateExecution = SnapshotActivationExecution(providers);
+  static_cast<void>(m_activeOutputResourceAuthorityTarget->QualifyCandidate(
+      MakeActivationReceiverQualification(candidateExecution),
+      QualifyActivationExecutionSnapshot(candidateExecution, preparation)));
+
   const auto execution = ExecuteWaylandImageDescriptionActivation(
       providers, preparation, m_activationMutationTicketTracker, true,
       [this, nativeAttachment = std::move(nativeAttachment), renderIntent]() mutable
@@ -1151,6 +1162,17 @@ bool CColorManager::AttachCurrentImageDescriptionOnOwnerThread(
                           ? m_activationMutationTicketTracker.GetSnapshot(execution.ticketId)
                           : std::nullopt;
   CLog::Log(LOGDEBUG, "{}", FormatWaylandActivationTicketDiagnostic(execution, ticket));
+
+  if (ticket)
+  {
+    const auto currentQualification =
+        MakeActivationReceiverQualification(SnapshotActivationExecution(providers));
+    const WaylandAuthoritativeActiveOutputSnapshot candidate{
+        MakeWaylandAuthoritativeActiveOutputIdentity(ticket->qualification),
+        WaylandAuthoritativeActiveOutputState::IMAGE_DESCRIPTION_ACTIVE};
+    static_cast<void>(m_activeOutputResourceAuthorityTarget->Commit(
+        candidate, currentQualification, execution.outcome));
+  }
 
   return IsWaylandActivationAuthoritativeSuccess(execution);
 }
@@ -1504,6 +1526,12 @@ std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget>
 CColorManager::GetImageDescriptionActivationMailboxAuthorityTarget() const
 {
   return {};
+}
+
+std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget>
+CColorManager::GetActiveOutputResourceAuthorityTarget() const
+{
+  return m_activeOutputResourceAuthorityTarget;
 }
 
 std::shared_ptr<KODI::VIDEO::IOutputImageDescriptionPreparationPlatform>

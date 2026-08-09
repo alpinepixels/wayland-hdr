@@ -6,11 +6,13 @@
  */
 
 #include "windowing/wayland/ActivationMailboxAuthorityTarget.h"
+#include "windowing/wayland/ActiveOutputAuthorityTarget.h"
 #include "windowing/wayland/ColorManager.h"
 
 #include <gtest/gtest.h>
 
 #include <iostream>
+#include <type_traits>
 
 using namespace KODI::VIDEO;
 using namespace KODI::WINDOWING::WAYLAND;
@@ -71,7 +73,255 @@ WaylandActivationReceiverQualification TicketQualification(
   qualification.revoked = false;
   return qualification;
 }
+
+WaylandAuthoritativeActiveOutputSnapshot ActiveSnapshot(
+    const WaylandActivationReceiverQualification& qualification,
+    WaylandAuthoritativeActiveOutputState state =
+        WaylandAuthoritativeActiveOutputState::IMAGE_DESCRIPTION_ACTIVE)
+{
+  return {MakeWaylandAuthoritativeActiveOutputIdentity(qualification), state};
+}
+
+void QualifyActiveCandidate(CWaylandActiveOutputAuthorityTarget& target,
+                            const WaylandActivationReceiverQualification& qualification)
+{
+  ASSERT_TRUE(target.QualifyCandidate(qualification, WaylandActivationReceiverStatus::READY));
+}
+
+VideoAuthorityDeferredTargetRequest ActiveRevocationRequest()
+{
+  return {VideoAuthorityRevocationTarget::ACTIVE_OUTPUT_RESOURCE_AUTHORITY,
+          {VideoAuthorityRevocationEvent::SURFACE_REPLACEMENT,
+           VideoAuthorityRevocationScope::CURRENT_OUTPUT |
+               VideoAuthorityRevocationScope::OUTPUT_SHADOW |
+               VideoAuthorityRevocationScope::PLATFORM_PREPARATION}};
+}
 } // namespace
+
+TEST(TestWaylandActiveOutputAuthorityTarget, StartsAbsentAndReportsProductionTargetIdentity)
+{
+  CWaylandActiveOutputAuthorityTarget target;
+  EXPECT_FALSE(target.GetSnapshot());
+  EXPECT_EQ(target.GetTarget(),
+            VideoAuthorityRevocationTarget::ACTIVE_OUTPUT_RESOURCE_AUTHORITY);
+  EXPECT_EQ(target.GetBindingKind(), VideoAuthorityDeferredBindingKind::PRODUCTION);
+}
+
+TEST(TestWaylandActiveOutputAuthorityTarget, ExactAuthoritativeSnapshotsInstallAndReplace)
+{
+  CWaylandActiveOutputAuthorityTarget target;
+  const auto first = TicketQualification();
+  QualifyActiveCandidate(target, first);
+  EXPECT_EQ(target.Commit(ActiveSnapshot(first), first,
+                          WaylandActivationMutationOutcome::AUTHORITATIVE_SUCCESS),
+            WaylandActiveOutputCommitStatus::INSTALLED);
+
+  const auto second = TicketQualification(102, 202, 702);
+  QualifyActiveCandidate(target, second);
+  EXPECT_EQ(target.Commit(ActiveSnapshot(second), second,
+                          WaylandActivationMutationOutcome::AUTHORITATIVE_SUCCESS),
+            WaylandActiveOutputCommitStatus::REPLACED);
+  const auto active = target.GetSnapshot();
+  ASSERT_TRUE(active);
+  EXPECT_TRUE(SameWaylandAuthoritativeActiveOutputIdentity(
+      active->identity, MakeWaylandAuthoritativeActiveOutputIdentity(second)));
+}
+
+TEST(TestWaylandActiveOutputAuthorityTarget, StaleCandidateCannotReplaceCurrentQualification)
+{
+  CWaylandActiveOutputAuthorityTarget target;
+  const auto first = TicketQualification();
+  const auto second = TicketQualification(102, 202, 702);
+  QualifyActiveCandidate(target, second);
+  ASSERT_EQ(target.Commit(ActiveSnapshot(second), second,
+                          WaylandActivationMutationOutcome::AUTHORITATIVE_SUCCESS),
+            WaylandActiveOutputCommitStatus::INSTALLED);
+  EXPECT_EQ(target.Commit(ActiveSnapshot(first), second,
+                          WaylandActivationMutationOutcome::AUTHORITATIVE_SUCCESS),
+            WaylandActiveOutputCommitStatus::STALE);
+  EXPECT_TRUE(SameWaylandAuthoritativeActiveOutputIdentity(
+      target.GetSnapshot()->identity, MakeWaylandAuthoritativeActiveOutputIdentity(second)));
+}
+
+TEST(TestWaylandActiveOutputAuthorityTarget, NonAuthoritativeAndFailedCompletionsPreserveActive)
+{
+  CWaylandActiveOutputAuthorityTarget target;
+  const auto first = TicketQualification();
+  const auto second = TicketQualification(102, 202, 702);
+  QualifyActiveCandidate(target, first);
+  ASSERT_EQ(target.Commit(ActiveSnapshot(first), first,
+                          WaylandActivationMutationOutcome::AUTHORITATIVE_SUCCESS),
+            WaylandActiveOutputCommitStatus::INSTALLED);
+
+  for (const auto outcome :
+       {WaylandActivationMutationOutcome::PHYSICALLY_COMPLETED_NON_AUTHORITATIVE,
+        WaylandActivationMutationOutcome::MUTATION_FAILED})
+  {
+    QualifyActiveCandidate(target, second);
+    EXPECT_EQ(target.Commit(ActiveSnapshot(second), second, outcome),
+              WaylandActiveOutputCommitStatus::NOT_AUTHORITATIVE);
+    EXPECT_TRUE(SameWaylandAuthoritativeActiveOutputIdentity(
+        target.GetSnapshot()->identity, MakeWaylandAuthoritativeActiveOutputIdentity(first)));
+  }
+}
+
+TEST(TestWaylandActiveOutputAuthorityTarget,
+     AbortedBeforeMutationPreservesInstalledAuthoritativeSnapshot)
+{
+  CWaylandActiveOutputAuthorityTarget target;
+  const auto first = TicketQualification();
+  const auto second = TicketQualification(102, 202, 702);
+  QualifyActiveCandidate(target, first);
+  ASSERT_EQ(target.Commit(ActiveSnapshot(first), first,
+                          WaylandActivationMutationOutcome::AUTHORITATIVE_SUCCESS),
+            WaylandActiveOutputCommitStatus::INSTALLED);
+
+  QualifyActiveCandidate(target, second);
+  EXPECT_EQ(target.Commit(ActiveSnapshot(second), second,
+                          WaylandActivationMutationOutcome::ABORTED_BEFORE_MUTATION),
+            WaylandActiveOutputCommitStatus::NOT_AUTHORITATIVE);
+  const auto active = target.GetSnapshot();
+  ASSERT_TRUE(active);
+  EXPECT_TRUE(SameWaylandAuthoritativeActiveOutputIdentity(
+      active->identity, MakeWaylandAuthoritativeActiveOutputIdentity(first)));
+  EXPECT_EQ(active->state, WaylandAuthoritativeActiveOutputState::IMAGE_DESCRIPTION_ACTIVE);
+}
+
+TEST(TestWaylandActiveOutputAuthorityTarget, StaleOutcomePreservesInstalledAuthoritativeSnapshot)
+{
+  CWaylandActiveOutputAuthorityTarget target;
+  const auto first = TicketQualification();
+  const auto second = TicketQualification(102, 202, 702);
+  QualifyActiveCandidate(target, first);
+  ASSERT_EQ(target.Commit(ActiveSnapshot(first), first,
+                          WaylandActivationMutationOutcome::AUTHORITATIVE_SUCCESS),
+            WaylandActiveOutputCommitStatus::INSTALLED);
+
+  QualifyActiveCandidate(target, second);
+  EXPECT_EQ(target.Commit(ActiveSnapshot(second), second,
+                          WaylandActivationMutationOutcome::STALE),
+            WaylandActiveOutputCommitStatus::NOT_AUTHORITATIVE);
+  const auto active = target.GetSnapshot();
+  ASSERT_TRUE(active);
+  EXPECT_TRUE(SameWaylandAuthoritativeActiveOutputIdentity(
+      active->identity, MakeWaylandAuthoritativeActiveOutputIdentity(first)));
+  EXPECT_EQ(active->state, WaylandAuthoritativeActiveOutputState::IMAGE_DESCRIPTION_ACTIVE);
+}
+
+TEST(TestWaylandActiveOutputAuthorityTarget,
+     DuplicateOutcomePreservesInstalledAuthoritativeSnapshot)
+{
+  CWaylandActiveOutputAuthorityTarget target;
+  const auto first = TicketQualification();
+  const auto second = TicketQualification(102, 202, 702);
+  QualifyActiveCandidate(target, first);
+  ASSERT_EQ(target.Commit(ActiveSnapshot(first), first,
+                          WaylandActivationMutationOutcome::AUTHORITATIVE_SUCCESS),
+            WaylandActiveOutputCommitStatus::INSTALLED);
+
+  QualifyActiveCandidate(target, second);
+  EXPECT_EQ(target.Commit(ActiveSnapshot(second), second,
+                          WaylandActivationMutationOutcome::DUPLICATE),
+            WaylandActiveOutputCommitStatus::NOT_AUTHORITATIVE);
+  const auto active = target.GetSnapshot();
+  ASSERT_TRUE(active);
+  EXPECT_TRUE(SameWaylandAuthoritativeActiveOutputIdentity(
+      active->identity, MakeWaylandAuthoritativeActiveOutputIdentity(first)));
+  EXPECT_EQ(active->state, WaylandAuthoritativeActiveOutputState::IMAGE_DESCRIPTION_ACTIVE);
+}
+
+TEST(TestWaylandActiveOutputAuthorityTarget, ExplicitSdrIsDistinctFromAbsence)
+{
+  CWaylandActiveOutputAuthorityTarget target;
+  const auto qualification = TicketQualification();
+  QualifyActiveCandidate(target, qualification);
+  ASSERT_EQ(target.Commit(
+                ActiveSnapshot(qualification,
+                               WaylandAuthoritativeActiveOutputState::SDR_UNSET_ACTIVE),
+                qualification, WaylandActivationMutationOutcome::AUTHORITATIVE_SUCCESS),
+            WaylandActiveOutputCommitStatus::INSTALLED);
+  const auto active = target.GetSnapshot();
+  ASSERT_TRUE(active);
+  EXPECT_EQ(active->state, WaylandAuthoritativeActiveOutputState::SDR_UNSET_ACTIVE);
+}
+
+TEST(TestWaylandActiveOutputAuthorityTarget, RevocationClearsLogicalAuthorityExactlyOnce)
+{
+  CWaylandActiveOutputAuthorityTarget target;
+  const auto qualification = TicketQualification();
+  QualifyActiveCandidate(target, qualification);
+  ASSERT_EQ(target.Commit(ActiveSnapshot(qualification), qualification,
+                          WaylandActivationMutationOutcome::AUTHORITATIVE_SUCCESS),
+            WaylandActiveOutputCommitStatus::INSTALLED);
+
+  const auto request = ActiveRevocationRequest();
+  const auto first = target.Revoke(request);
+  EXPECT_EQ(first.outcome, VideoAuthorityTargetOutcome::LOGICAL_AUTHORITY_REVOKED);
+  EXPECT_EQ(first.obligation, VideoAuthorityTargetObligation::LOGICAL_AUTHORITY);
+  EXPECT_FALSE(first.cleanup);
+  EXPECT_FALSE(target.GetSnapshot());
+
+  EXPECT_EQ(target.Commit(ActiveSnapshot(qualification), qualification,
+                          WaylandActivationMutationOutcome::AUTHORITATIVE_SUCCESS),
+            WaylandActiveOutputCommitStatus::STALE);
+  EXPECT_FALSE(target.GetSnapshot());
+
+  const auto duplicate = target.Revoke(request);
+  EXPECT_EQ(duplicate.outcome, VideoAuthorityTargetOutcome::NO_OBLIGATION);
+  EXPECT_EQ(duplicate.obligation, VideoAuthorityTargetObligation::NONE);
+  EXPECT_FALSE(duplicate.cleanup);
+}
+
+TEST(TestWaylandActiveOutputAuthorityTarget, MalformedAndUnmappedRevocationsFailClosed)
+{
+  CWaylandActiveOutputAuthorityTarget target;
+  auto malformed = ActiveRevocationRequest();
+  malformed.revocation.scopes = VideoAuthorityRevocationScope::NONE;
+  EXPECT_EQ(target.Revoke(malformed).outcome, VideoAuthorityTargetOutcome::FAILED);
+
+  auto unmapped = ActiveRevocationRequest();
+  unmapped.revocation.event = VideoAuthorityRevocationEvent::NEWER_OUTPUT_AUTHORIZATION;
+  unmapped.revocation.scopes = VideoAuthorityRevocationScope::CURRENT_OUTPUT |
+                               VideoAuthorityRevocationScope::OUTPUT_SHADOW |
+                               VideoAuthorityRevocationScope::OUTPUT_TRANSITION;
+  EXPECT_EQ(target.Revoke(unmapped).outcome, VideoAuthorityTargetOutcome::FAILED);
+}
+
+TEST(TestWaylandActiveOutputAuthorityTarget, ProductionDeferredRegistrationBindsExactTarget)
+{
+  VideoAuthorityDeferredTargetRegistry registry;
+  auto target = std::make_shared<CWaylandActiveOutputAuthorityTarget>();
+  const auto registration = registry.Register(
+      VideoAuthorityRevocationTarget::ACTIVE_OUTPUT_RESOURCE_AUTHORITY, target);
+  ASSERT_EQ(registration.status, VideoAuthorityDeferredRegistrationStatus::REGISTERED);
+  EXPECT_TRUE(registration.binding.IsProductionBound());
+  EXPECT_EQ(registry
+                .Snapshot(VideoAuthorityRevocationTarget::ACTIVE_OUTPUT_RESOURCE_AUTHORITY)
+                .state,
+            VideoAuthorityDeferredBindingState::TARGET_BOUND);
+}
+
+namespace
+{
+template<typename T, typename = void>
+struct HasUnqualifiedGenerationMember : std::false_type
+{
+};
+
+template<typename T>
+struct HasUnqualifiedGenerationMember<T, std::void_t<decltype(&T::generation)>> : std::true_type
+{
+};
+} // namespace
+
+TEST(TestWaylandActiveOutputAuthorityTarget, ModelIntroducesNoUnqualifiedGenerationDomain)
+{
+  static_assert(!HasUnqualifiedGenerationMember<
+                WaylandAuthoritativeActiveOutputIdentity>::value);
+  static_assert(!HasUnqualifiedGenerationMember<
+                WaylandAuthoritativeActiveOutputSnapshot>::value);
+  EXPECT_TRUE(std::is_copy_constructible_v<WaylandAuthoritativeActiveOutputSnapshot>);
+}
 
 TEST(TestWaylandActivationMailboxAuthorityTarget,
      ActivationMutationTicketClaimThenRevokeBeforeMutationAbortsWithoutMutation)
