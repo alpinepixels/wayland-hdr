@@ -20,6 +20,7 @@ bool SameRequest(const WaylandImageDescriptionPreparationRequest& left,
 {
   return left.bindingGeneration == right.bindingGeneration &&
          left.surfaceLifetimeToken == right.surfaceLifetimeToken &&
+         left.outputCommandMailboxGeneration == right.outputCommandMailboxGeneration &&
          left.transitionGeneration == right.transitionGeneration &&
          left.rendererGeneration == right.rendererGeneration &&
          left.displayGeneration == right.displayGeneration &&
@@ -137,7 +138,7 @@ void CWaylandImageDescriptionPreparationPlatform::SetReadyActivationRouter(
 }
 
 void CWaylandImageDescriptionPreparationPlatform::SetPhysicalCandidateAdmission(
-    std::function<bool()> admission)
+    std::function<bool(const KODI::VIDEO::OutputImageDescriptionPreparationCommand&)> admission)
 {
   std::unique_lock lock(m_mutex);
   m_physicalCandidateAdmission = std::move(admission);
@@ -240,7 +241,7 @@ CWaylandImageDescriptionPreparationPlatform::TryStartPending()
 
   OutputImageDescriptionPreparationCommand command;
   CWaylandImageDescriptionPreparationFactory* factory{nullptr};
-  std::function<bool()> physicalCandidateAdmission;
+  std::function<bool(const OutputImageDescriptionPreparationCommand&)> physicalCandidateAdmission;
   WaylandImageDescriptionPreparationOwnerSnapshot currentOwner;
   bool hasCurrent{false};
   bool retirementRequested{false};
@@ -264,7 +265,7 @@ CWaylandImageDescriptionPreparationPlatform::TryStartPending()
 
   // This call intentionally occurs after platform locks are released. It observes only the
   // transaction coordinator and cannot create a platform/coordinator lock inversion.
-  if (physicalCandidateAdmission && !physicalCandidateAdmission())
+  if (physicalCandidateAdmission && !physicalCandidateAdmission(command))
     return OutputImageDescriptionPreparationSubmissionStatus::RETRY_LATER;
 
   if (hasCurrent)
@@ -318,6 +319,7 @@ CWaylandImageDescriptionPreparationPlatform::TryStartPending()
   WaylandImageDescriptionPreparationRequest request{
       owner.bindingGeneration,
       owner.surfaceLifetimeToken,
+      command.outputCommandMailboxGeneration,
       command.transitionGeneration,
       command.authorization.rendererGeneration,
       command.authorization.displayGeneration,

@@ -149,6 +149,7 @@ VideoOutputShadowObservation VideoOutputShadowObserver::CommitPrepared(
       m_qualificationGeneration = event.qualificationGeneration;
       m_coordinator = VideoOutputCoordinator{};
       m_authorization.reset();
+      m_currentCommand.reset();
       observation.classification = VideoOutputShadowClassification::STALE_INVALIDATION;
       observation.reason = VideoOutputShadowReason::NONE;
       observation.shouldLog = m_lastLoggedClassification != observation.classification;
@@ -194,6 +195,7 @@ VideoOutputShadowObservation VideoOutputShadowObserver::CommitPrepared(
     {
       observation.classification = VideoOutputShadowClassification::UNCHANGED;
       m_authorization = event.command->authorization;
+      m_currentCommand = event.command;
       observation.transitionGeneration = m_coordinator.GetPending()->transitionGeneration;
       observation.shouldLog = false;
     }
@@ -214,6 +216,7 @@ VideoOutputShadowObservation VideoOutputShadowObserver::CommitPrepared(
                                                : VideoOutputShadowClassification::NEW_AUTHORIZATION;
         observation.transitionGeneration = requested.transitionGeneration;
         m_authorization = event.command->authorization;
+        m_currentCommand = event.command;
       }
       observation.shouldLog = m_lastLoggedClassification != observation.classification ||
                               m_lastLoggedReason != observation.reason;

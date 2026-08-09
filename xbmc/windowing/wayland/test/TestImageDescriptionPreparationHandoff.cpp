@@ -33,6 +33,7 @@ WaylandImageDescriptionPreparationRequest Request(uint64_t requestGeneration = 1
   WaylandImageDescriptionPreparationRequest request;
   request.bindingGeneration = bindingGeneration;
   request.surfaceLifetimeToken = surfaceToken;
+  request.outputCommandMailboxGeneration = 105;
   request.transitionGeneration = transitionGeneration;
   request.rendererGeneration = 106;
   request.displayGeneration = 107;
@@ -72,6 +73,7 @@ bool SameRequest(const WaylandImageDescriptionPreparationRequest& left,
 {
   return left.bindingGeneration == right.bindingGeneration &&
          left.surfaceLifetimeToken == right.surfaceLifetimeToken &&
+         left.outputCommandMailboxGeneration == right.outputCommandMailboxGeneration &&
          left.transitionGeneration == right.transitionGeneration &&
          left.rendererGeneration == right.rendererGeneration &&
          left.displayGeneration == right.displayGeneration &&

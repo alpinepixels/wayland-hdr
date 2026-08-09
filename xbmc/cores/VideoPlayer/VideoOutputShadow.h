@@ -150,6 +150,13 @@ public:
   {
     return m_authorization;
   }
+  // The output-shadow observer already owns the current accepted command's authority. Retain
+  // its immutable transport identity after mailbox consumption so preparation can never
+  // reconstruct command ordering from authorization alone.
+  [[nodiscard]] const std::optional<CurrentOutputAuthorizationCommand>& CurrentCommand() const
+  {
+    return m_currentCommand;
+  }
 
 private:
   friend class VideoOutputShadowTestAccess;
@@ -159,6 +166,7 @@ private:
 
   VideoOutputCoordinator m_coordinator;
   std::optional<OutputPresentationAuthorization> m_authorization;
+  std::optional<CurrentOutputAuthorizationCommand> m_currentCommand;
   uint64_t m_qualificationGeneration{1};
   uint64_t m_observationGeneration{0};
   std::optional<VideoOutputShadowClassification> m_lastLoggedClassification;

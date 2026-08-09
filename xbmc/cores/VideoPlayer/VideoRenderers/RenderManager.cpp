@@ -591,12 +591,6 @@ CRenderManager::CommitOutputImageDescriptionPreparation(
       commit.status = OutputImageDescriptionPreparationCommitStatus::STALE_QUALIFICATION;
       return commit;
     }
-    if (event.command.transitionGeneration !=
-        m_outputAuthorizationMailbox.QualificationGeneration())
-    {
-      commit.status = OutputImageDescriptionPreparationCommitStatus::STALE_TRANSITION;
-      return commit;
-    }
     if (!HasSameOutputImageDescriptionPreparationCommand(
             *m_lastOutputImageDescriptionPreparationCommand, event.command))
     {
@@ -606,16 +600,29 @@ CRenderManager::CommitOutputImageDescriptionPreparation(
 
     const auto current = BuildCurrentOutputAuthorizationCommandLocked(
         GetCurrentPresentation(), m_dvdClock.GetTimingSnapshot().timelineGeneration);
+    std::optional<CurrentOutputAuthorizationCommand> exactOutputCommand;
+    {
+      std::unique_lock shadowLock(m_outputShadowMutex);
+      exactOutputCommand = m_outputShadowObserver.CurrentCommand();
+      if (const auto pendingCommand = m_outputAuthorizationMailbox.LatestCommand())
+        exactOutputCommand = pendingCommand;
+    }
     const auto surface = m_outputPreparationCollector.StoredSurfacePreparation();
     const auto executionContext =
         m_outputPreparationCollector.StoredRenderTargetExecutionContextGeneration();
-    if (!current || !surface || !surface->range || !executionContext)
+    if (!current || !exactOutputCommand || !exactOutputCommand->IsTransportValid() || !surface ||
+        !surface->range || !executionContext)
     {
       commit.status = OutputImageDescriptionPreparationCommitStatus::REVOKED;
       return commit;
     }
+    if (event.command.transitionGeneration != exactOutputCommand->qualificationGeneration)
+    {
+      commit.status = OutputImageDescriptionPreparationCommitStatus::STALE_TRANSITION;
+      return commit;
+    }
     const auto parameters = BuildOutputImageDescriptionPreparationContract(
-        current->policy.desiredOutput, *surface->range);
+        exactOutputCommand->policy.desiredOutput, *surface->range);
     if (!parameters)
     {
       commit.status = OutputImageDescriptionPreparationCommitStatus::INVALID;
@@ -623,10 +630,11 @@ CRenderManager::CommitOutputImageDescriptionPreparation(
     }
 
     OutputImageDescriptionPreparationCommand expected{
-        current->authorization,
-        current->policy.desiredOutput,
+        exactOutputCommand->authorization,
+        exactOutputCommand->policy.desiredOutput,
         *parameters,
-        m_outputAuthorizationMailbox.QualificationGeneration(),
+        exactOutputCommand->mailboxGeneration,
+        exactOutputCommand->qualificationGeneration,
         m_outputPreparationCollectorQualificationGeneration,
         *executionContext,
         event.command.requestGeneration};
@@ -3086,32 +3094,41 @@ CRenderManager::BuildOutputImageDescriptionPreparationCommandLocked()
 
   const auto current = BuildCurrentOutputAuthorizationCommandLocked(
       GetCurrentPresentation(), m_dvdClock.GetTimingSnapshot().timelineGeneration);
+  std::optional<CurrentOutputAuthorizationCommand> exactOutputCommand;
+  {
+    std::unique_lock shadowLock(m_outputShadowMutex);
+    exactOutputCommand = m_outputShadowObserver.CurrentCommand();
+    if (const auto pendingCommand = m_outputAuthorizationMailbox.LatestCommand())
+      exactOutputCommand = pendingCommand;
+  }
   const auto surface = m_outputPreparationCollector.StoredSurfacePreparation();
   const auto executionContext =
       m_outputPreparationCollector.StoredRenderTargetExecutionContextGeneration();
-  if (!current || !surface ||
+  if (!current || !exactOutputCommand || !exactOutputCommand->IsTransportValid() || !surface ||
       surface->availability != OutputPreparationAvailability::AVAILABLE || !surface->range ||
       !executionContext ||
       !m_outputPreparationCollector.HasExactRenderTargetQualification(
-          current->authorization, *executionContext))
+          exactOutputCommand->authorization, *executionContext))
   {
     return std::nullopt;
   }
 
   const auto parameters = BuildOutputImageDescriptionPreparationContract(
-      current->policy.desiredOutput, *surface->range);
+      exactOutputCommand->policy.desiredOutput, *surface->range);
   if (!parameters || parameters->encoding != surface->encoding)
     return std::nullopt;
 
   OutputImageDescriptionPreparationCommand command{
-      current->authorization,
-      current->policy.desiredOutput,
+      exactOutputCommand->authorization,
+      exactOutputCommand->policy.desiredOutput,
       *parameters,
-      m_outputAuthorizationMailbox.QualificationGeneration(),
+      exactOutputCommand->mailboxGeneration,
+      exactOutputCommand->qualificationGeneration,
       m_outputPreparationCollectorQualificationGeneration,
       *executionContext,
       0};
-  if (!command.transitionGeneration || !command.collectorQualificationGeneration ||
+  if (!command.outputCommandMailboxGeneration || !command.transitionGeneration ||
+      !command.collectorQualificationGeneration ||
       !command.executionContextGeneration)
   {
     return std::nullopt;

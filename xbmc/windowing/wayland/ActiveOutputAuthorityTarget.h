@@ -5,6 +5,8 @@
 
 #pragma once
 
+#include "cores/VideoPlayer/VideoOutputImageDescriptionPreparation.h"
+
 #include "ActivationMailboxAuthorityTarget.h"
 #include "ImageDescriptionPreparation.h"
 #include "cores/VideoPlayer/VideoOutputShadow.h"
@@ -507,11 +509,18 @@ public:
     return m_cleanupOwnerIdentity;
   }
   [[nodiscard]] bool QualifyCandidate(const WaylandActivationReceiverQualification& qualification,
-                                      WaylandActivationReceiverStatus receiverStatus)
+                                      WaylandActivationReceiverStatus receiverStatus,
+                                      uint64_t preparationTransitionGeneration = 0,
+                                      uint64_t preparationMailboxGeneration = 0)
   {
     std::scoped_lock lock(m_mutex);
     if (m_closed || receiverStatus != WaylandActivationReceiverStatus::READY ||
-        !qualification.IsValid() || qualification.revoked)
+        !qualification.IsValid() || qualification.revoked ||
+        (m_supersessionDivergence &&
+         (preparationTransitionGeneration == 0 || preparationMailboxGeneration == 0 ||
+          !IsDesignatedHdrConvergenceCandidateLocked(
+              MakeWaylandAuthoritativeActiveOutputIdentity(qualification),
+              preparationTransitionGeneration, preparationMailboxGeneration))))
     {
       m_eligibleCandidate.reset();
       return false;
@@ -555,6 +564,11 @@ public:
     const auto status = EvaluatePendingOutputSuccessorLocked(command);
     if (status != WaylandPendingOutputSuccessorStatus::ACCEPTED)
       return status;
+    // A newer current-output command never revokes the active resource, but it does invalidate
+    // any pre-promotion candidate qualification. This makes the existing candidate identity
+    // fail at the native edge/commit if C is replaced by D, including the case where D retains
+    // C's presentation authorization but advances only command ordering.
+    m_eligibleCandidate.reset();
     m_pendingOutputSuccessor = WaylandPendingOutputSuccessor{command, kind};
     return WaylandPendingOutputSuccessorStatus::ACCEPTED;
   }
@@ -580,7 +594,8 @@ public:
                  ? WaylandSdrTransitionReservationStatus::DUPLICATE
                  : WaylandSdrTransitionReservationStatus::STALE;
     }
-    if (qualification.predecessor.kind == WaylandSdrTransitionPredecessorKind::SDR_ACTIVE &&
+    if (!m_supersessionDivergence &&
+        qualification.predecessor.kind == WaylandSdrTransitionPredecessorKind::SDR_ACTIVE &&
         m_current && SameWaylandAuthoritativeActiveOutputIdentity(
                          m_current->identity,
                          MakeWaylandAuthoritativeSdrUnsetOutputIdentity(qualification.desired)))
@@ -595,9 +610,15 @@ public:
       return WaylandSdrTransitionReservationStatus::STALE;
     }
 
-    // Slice A deliberately does not grant convergence admission. A real divergence remains
-    // closed until Slice C supplies the exact designated-successor transition.
-    if (m_supersessionDivergence)
+    // Slice C grants the existing SDR machinery one narrow forward-only exception: the exact
+    // current SDR successor, with the divergence's immutable predecessor. The original B record
+    // remains evidence; this lease is always a fresh C transaction.
+    if (m_supersessionDivergence &&
+        (!IsExactConvergenceSuccessorLocked(
+             qualification.command, WaylandPendingOutputSuccessorKind::SDR_UNSET) ||
+         !m_supersessionDivergence->transitionPredecessor ||
+         !SameWaylandSdrTransitionPredecessor(
+             *m_supersessionDivergence->transitionPredecessor, qualification.predecessor)))
       return WaylandSdrTransitionReservationStatus::STALE;
 
     // Bind the lease to the immutable command copy the coordinator accepted, never to a
@@ -625,7 +646,13 @@ public:
            MatchesSdrTransitionPredecessorLocked(lease.qualification.predecessor) &&
            !m_promotionLease && !m_provisional && !m_restorationObligation &&
            !HasUnresolvedRetirementLocked() &&
-           !m_supersessionDivergence;
+           (!m_supersessionDivergence ||
+            (IsExactConvergenceSuccessorLocked(
+                 lease.qualification.command, WaylandPendingOutputSuccessorKind::SDR_UNSET) &&
+             m_supersessionDivergence->transitionPredecessor &&
+             SameWaylandSdrTransitionPredecessor(
+                 *m_supersessionDivergence->transitionPredecessor,
+                 lease.qualification.predecessor)));
   }
 
   [[nodiscard]] bool ReleaseSdrTransitionLease(const WaylandSdrTransitionLease& lease)
@@ -737,8 +764,16 @@ public:
     {
       return {WaylandSdrTransitionCommitStatus::STALE, false};
     }
-    if (m_supersessionDivergence)
+    const bool resolvingDivergence = m_supersessionDivergence.has_value();
+    if (resolvingDivergence &&
+        (!IsExactConvergenceSuccessorLocked(
+             lease.qualification.command, WaylandPendingOutputSuccessorKind::SDR_UNSET) ||
+         !m_supersessionDivergence->transitionPredecessor ||
+         !SameWaylandSdrTransitionPredecessor(
+             *m_supersessionDivergence->transitionPredecessor, lease.qualification.predecessor)))
+    {
       return {WaylandSdrTransitionCommitStatus::STALE, false};
+    }
 
     // A later exact command won after the physical unset, so the native fact must be retained as
     // bounded divergence rather than allowing the old command to commit. The typed predecessor
@@ -746,6 +781,10 @@ public:
     // ABSENT predecessors never fabricate HDR fields.
     if (!MatchesPendingOutputSuccessorLocked(lease.qualification.command))
     {
+      // A convergence C superseded by D leaves the original B divergence unchanged. C's ticket
+      // remains ticket-tracker evidence only; it never replaces B or creates another record.
+      if (resolvingDivergence)
+        return {WaylandSdrTransitionCommitStatus::STALE, false};
       if (MatchesSdrTransitionPredecessorLocked(lease.qualification.predecessor) &&
           m_pendingOutputSuccessor)
       {
@@ -763,7 +802,7 @@ public:
       return {WaylandSdrTransitionCommitStatus::STALE, false};
     }
 
-    if (m_promotionLease || m_provisional || m_restorationObligation || m_supersessionDivergence ||
+    if (m_promotionLease || m_provisional || m_restorationObligation ||
         HasUnresolvedRetirementLocked() ||
         !MatchesSdrTransitionPredecessorLocked(lease.qualification.predecessor))
     {
@@ -799,6 +838,8 @@ public:
     m_sdrTransitionTicketId.reset();
     if (MatchesPendingOutputSuccessorLocked(lease.qualification.command))
       m_pendingOutputSuccessor.reset();
+    if (resolvingDivergence)
+      m_supersessionDivergence.reset();
     return {WaylandSdrTransitionCommitStatus::COMMITTED, retirementAttemptRequired};
   }
 
@@ -878,7 +919,8 @@ public:
     if (m_promotionLease || m_provisional || m_sdrTransition || m_restorationObligation || m_restorationLease ||
         HasUnresolvedRetirementLocked() ||
         !m_eligibleCandidate ||
-        !SameWaylandAuthoritativeActiveOutputIdentity(*m_eligibleCandidate, candidate.identity))
+        !SameWaylandAuthoritativeActiveOutputIdentity(*m_eligibleCandidate, candidate.identity) ||
+        (m_supersessionDivergence && !IsDesignatedHdrConvergenceCandidateLocked(candidate.identity)))
       return WaylandActiveOutputPromotionStatus::STALE;
 
     m_promotionLease = candidate.identity;
@@ -922,10 +964,15 @@ public:
     std::scoped_lock lock(m_mutex);
     if (m_closed)
       return {WaylandActiveOutputPromotionStatus::CLOSED, false};
-    if (!m_promotionLease || !m_provisional ||
+    if (!m_promotionLease || !m_provisional || !m_eligibleCandidate ||
+        !SameWaylandAuthoritativeActiveOutputIdentity(*m_eligibleCandidate, candidate.identity) ||
         !SameWaylandAuthoritativeActiveOutputIdentity(*m_promotionLease, candidate.identity) ||
         m_provisional->GetPreparedResourceGeneration() !=
             candidate.identity.GetPreparedResourceGeneration())
+      return {WaylandActiveOutputPromotionStatus::STALE, false};
+
+    const bool resolvingDivergence = m_supersessionDivergence.has_value();
+    if (resolvingDivergence && !IsDesignatedHdrConvergenceCandidateLocked(candidate.identity))
       return {WaylandActiveOutputPromotionStatus::STALE, false};
 
     const auto previousActive = m_current;
@@ -936,13 +983,33 @@ public:
       retirementAttemptRequired = RememberRetirementLocked(
           WaylandActiveOutputCleanupObservation::TransactionRole::SECONDARY_RETIREMENT,
           previousActive->identity, std::move(retiring));
+      if (!retirementAttemptRequired)
+      {
+        // A successful C promotion cannot discard the retained predecessor A if its exact
+        // retirement record cannot be installed. Keep A coordinator-owned and fail closed.
+        m_activePhysical.emplace(std::move(retiring));
+        return {WaylandActiveOutputPromotionStatus::INVALID, false};
+      }
     }
     m_activePhysical.emplace(std::move(*m_provisional));
     m_provisional.reset();
     m_promotionLease.reset();
     m_restorationObligation.reset();
     m_restorationLease.reset();
-    m_supersessionDivergence.reset();
+    if (resolvingDivergence)
+    {
+      // The same mutex transfer installs C, preserves/moves only the typed HDR predecessor A,
+      // consumes C's current command, and resolves the one immutable B divergence record.
+      if (m_pendingOutputSuccessor &&
+          m_pendingOutputSuccessor->kind ==
+              WaylandPendingOutputSuccessorKind::HDR_IMAGE_DESCRIPTION &&
+          SameActivationAuthorization(m_pendingOutputSuccessor->command.authorization,
+                                      candidate.identity.authorization))
+      {
+        m_pendingOutputSuccessor.reset();
+      }
+      m_supersessionDivergence.reset();
+    }
     m_current = candidate;
     return {WaylandActiveOutputPromotionStatus::COMMITTED, retirementAttemptRequired};
   }
@@ -1151,6 +1218,39 @@ public:
            !m_supersessionDivergence && !HasUnresolvedRetirementLocked();
   }
 
+  // Preparation is normally closed by divergence. The only exception is the exact current HDR
+  // successor's existing command/preparation transition identity; its full native qualification
+  // is subsequently bound by QualifyCandidate/ReservePromotion and revalidated immediately
+  // before the native edge.
+  [[nodiscard]] bool CanStartPhysicalCandidate(
+      const KODI::VIDEO::OutputImageDescriptionPreparationCommand& command) const
+  {
+    if (!command.IsValid())
+      return false;
+    std::scoped_lock lock(m_mutex);
+    if (m_closed || m_promotionLease || m_provisional || m_sdrTransition ||
+        m_restorationObligation || HasUnresolvedRetirementLocked())
+    {
+      return false;
+    }
+    return !m_supersessionDivergence ||
+           IsDesignatedHdrConvergencePreparationLocked(command);
+  }
+
+  // Called after the candidate ticket reaches MUTATION_BEGUN and before the Wayland call. It
+  // closes the C->D window using the candidate's existing qualified mailbox/resource identity;
+  // no convergence generation or token is introduced.
+  [[nodiscard]] bool ValidateCandidateAdmission(
+      const WaylandAuthoritativeActiveOutputIdentity& candidate) const
+  {
+    if (!candidate.IsImageDescription())
+      return false;
+    std::scoped_lock lock(m_mutex);
+    return !m_closed && m_eligibleCandidate &&
+           SameWaylandAuthoritativeActiveOutputIdentity(*m_eligibleCandidate, candidate) &&
+           (!m_supersessionDivergence || IsDesignatedHdrConvergenceCandidateLocked(candidate));
+  }
+
   [[nodiscard]] bool RecordNonAuthoritativePhysicalCompletion(
       const WaylandAuthoritativeActiveOutputIdentity& physicalCandidate,
       WaylandActivationMutationOutcome outcome)
@@ -1159,7 +1259,9 @@ public:
         outcome != WaylandActivationMutationOutcome::PHYSICALLY_COMPLETED_NON_AUTHORITATIVE)
       return false;
     std::scoped_lock lock(m_mutex);
-    if (m_closed || !m_current || !m_current->identity.IsValid())
+    // A successor convergence failure remains fail-closed under its existing immutable B/A
+    // divergence. It is never converted into restoration of A.
+    if (m_closed || m_supersessionDivergence || !m_current || !m_current->identity.IsValid())
       return false;
     m_restorationObligation = {m_current->identity, physicalCandidate};
     return true;
@@ -1473,9 +1575,92 @@ private:
   [[nodiscard]] bool MatchesPendingOutputSuccessorLocked(
       const KODI::VIDEO::CurrentOutputAuthorizationCommand& command) const
   {
+    return MatchesPendingOutputSuccessorLocked(command,
+                                               WaylandPendingOutputSuccessorKind::SDR_UNSET);
+  }
+
+  [[nodiscard]] bool MatchesPendingOutputSuccessorLocked(
+      const KODI::VIDEO::CurrentOutputAuthorizationCommand& command,
+      WaylandPendingOutputSuccessorKind kind) const
+  {
     return m_pendingOutputSuccessor &&
            SameOutputCommandIdentity(m_pendingOutputSuccessor->command, command) &&
-           m_pendingOutputSuccessor->kind == WaylandPendingOutputSuccessorKind::SDR_UNSET;
+           m_pendingOutputSuccessor->kind == kind;
+  }
+
+  [[nodiscard]] bool IsExactConvergenceSuccessorLocked(
+      const KODI::VIDEO::CurrentOutputAuthorizationCommand& command,
+      WaylandPendingOutputSuccessorKind kind) const
+  {
+    if (!m_supersessionDivergence ||
+        !MatchesPendingOutputSuccessorLocked(command, kind))
+    {
+      return false;
+    }
+
+    // B is immutable non-authoritative physical evidence and can never be selected as the
+    // successor that clears it. A current C/D is independently ordered in m_pendingOutputSuccessor.
+    if (m_supersessionDivergence->attemptedSdrTransition &&
+        SameOutputCommandIdentity(
+            m_supersessionDivergence->attemptedSdrTransition->command, command))
+    {
+      return false;
+    }
+    return !m_supersessionDivergence->transitionPredecessor ||
+           MatchesSdrTransitionPredecessorLocked(
+               *m_supersessionDivergence->transitionPredecessor);
+  }
+
+  [[nodiscard]] bool IsDesignatedHdrConvergenceAuthorizationLocked(
+      const KODI::VIDEO::OutputPresentationAuthorization& authorization,
+      uint64_t preparationTransitionGeneration = 0,
+      uint64_t preparationMailboxGeneration = 0) const
+  {
+    if (!m_supersessionDivergence || !m_pendingOutputSuccessor ||
+        m_pendingOutputSuccessor->kind != WaylandPendingOutputSuccessorKind::HDR_IMAGE_DESCRIPTION ||
+        !SameActivationAuthorization(m_pendingOutputSuccessor->command.authorization, authorization) ||
+        (preparationMailboxGeneration != 0 &&
+         m_pendingOutputSuccessor->command.mailboxGeneration != preparationMailboxGeneration) ||
+        (preparationTransitionGeneration != 0 &&
+         m_pendingOutputSuccessor->command.qualificationGeneration !=
+             preparationTransitionGeneration))
+    {
+      return false;
+    }
+
+    if (m_supersessionDivergence->attemptedSdrTransition &&
+        SameOutputCommandIdentity(m_supersessionDivergence->attemptedSdrTransition->command,
+                                  m_pendingOutputSuccessor->command))
+    {
+      return false;
+    }
+    return !m_supersessionDivergence->transitionPredecessor ||
+           MatchesSdrTransitionPredecessorLocked(
+               *m_supersessionDivergence->transitionPredecessor);
+  }
+
+  [[nodiscard]] bool IsDesignatedHdrConvergenceCandidateLocked(
+      const WaylandAuthoritativeActiveOutputIdentity& candidate,
+      uint64_t preparationTransitionGeneration = 0,
+      uint64_t preparationMailboxGeneration = 0) const
+  {
+    return candidate.IsImageDescription() &&
+           IsDesignatedHdrConvergenceAuthorizationLocked(candidate.authorization,
+                                                         preparationTransitionGeneration,
+                                                         preparationMailboxGeneration);
+  }
+
+  [[nodiscard]] bool IsDesignatedHdrConvergencePreparationLocked(
+      const KODI::VIDEO::OutputImageDescriptionPreparationCommand& command) const
+  {
+    return command.IsValid() &&
+           IsDesignatedHdrConvergenceAuthorizationLocked(command.authorization,
+                                                         command.transitionGeneration,
+                                                         command.outputCommandMailboxGeneration) &&
+           m_pendingOutputSuccessor &&
+           m_pendingOutputSuccessor->command.policy.desiredOutput.encoding ==
+               command.desiredOutput.encoding &&
+           m_pendingOutputSuccessor->command.policy.desiredOutput.mode == command.desiredOutput.mode;
   }
 
   [[nodiscard]] bool MatchesSdrTransitionPredecessorLocked(
@@ -2246,9 +2431,13 @@ public:
 
   [[nodiscard]] bool QualifyCandidate(
       const WaylandActivationReceiverQualification& qualification,
-      WaylandActivationReceiverStatus receiverStatus)
+      WaylandActivationReceiverStatus receiverStatus,
+      uint64_t preparationTransitionGeneration = 0,
+      uint64_t preparationMailboxGeneration = 0)
   {
-    return m_coordinator && m_coordinator->QualifyCandidate(qualification, receiverStatus);
+    return m_coordinator && m_coordinator->QualifyCandidate(
+                                qualification, receiverStatus, preparationTransitionGeneration,
+                                preparationMailboxGeneration);
   }
 
   [[nodiscard]] bool QualifySdrUnsetCandidate(

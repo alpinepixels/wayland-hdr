@@ -166,6 +166,9 @@ struct WaylandActivationExecutionHooks
 {
   std::function<void()> claimed;
   std::function<void()> mutationBegun;
+  // An owning coordinator may reject a ticket that became stale after BeginMutation but before
+  // the native Wayland edge. False is terminally reconciled as a non-native mutation failure.
+  std::function<bool(const WaylandActivationReceiverQualification&)> nativeEdgeEligible;
 };
 
 struct WaylandActivationExecutionResult

@@ -10527,6 +10527,11 @@ TEST(TestRenderManagerOutputImageDescriptionPreparation,
               firstCommand.authorization.identity.sequence);
     EXPECT_NE(secondCommand.authorization.handle,
               firstCommand.authorization.handle);
+    // This is an existing output-command mailbox identity, not a new preparation authority.
+    // A same-authorization replacement must still dispatch a distinct exact command so a stale
+    // ready callback cannot become the successor's HDR candidate.
+    EXPECT_NE(secondCommand.outputCommandMailboxGeneration,
+              firstCommand.outputCommandMailboxGeneration);
     EXPECT_EQ(secondCommand.collectorQualificationGeneration,
               firstCommand.collectorQualificationGeneration);
   }

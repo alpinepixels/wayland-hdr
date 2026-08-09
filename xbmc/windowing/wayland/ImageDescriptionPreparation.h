@@ -33,6 +33,7 @@ struct WaylandImageDescriptionPreparationRequest
 {
   uint64_t bindingGeneration{0};
   uint64_t surfaceLifetimeToken{0};
+  uint64_t outputCommandMailboxGeneration{0};
   uint64_t transitionGeneration{0};
   uint64_t rendererGeneration{0};
   uint64_t displayGeneration{0};

@@ -42,7 +42,8 @@ public:
   void SetReadyActivationRouter(ReadyActivationRouter router);
   // Consulted without platform locks before a new physical candidate is created. It prevents a
   // third retained physical object while the active transaction has provisional/retiring work.
-  void SetPhysicalCandidateAdmission(std::function<bool()> admission);
+  void SetPhysicalCandidateAdmission(
+      std::function<bool(const KODI::VIDEO::OutputImageDescriptionPreparationCommand&)> admission);
   [[nodiscard]] KODI::VIDEO::OutputImageDescriptionPreparationSubmissionStatus Submit(
       const KODI::VIDEO::OutputImageDescriptionPreparationCommand& command) override;
   size_t ProcessEvents(size_t maximumEvents) override;
@@ -70,7 +71,8 @@ private:
   CWaylandImageDescriptionPreparationFactory* m_factory{nullptr};
   std::weak_ptr<KODI::VIDEO::IOutputImageDescriptionPreparationCommitter> m_committer;
   ReadyActivationRouter m_readyActivationRouter;
-  std::function<bool()> m_physicalCandidateAdmission;
+  std::function<bool(const KODI::VIDEO::OutputImageDescriptionPreparationCommand&)>
+      m_physicalCandidateAdmission;
   std::optional<KODI::VIDEO::OutputImageDescriptionPreparationCommand> m_pendingCommand;
   std::optional<KODI::VIDEO::OutputImageDescriptionPreparationCommand> m_currentCommand;
   std::optional<WaylandImageDescriptionPreparationRequest> m_currentRequest;

@@ -27,6 +27,7 @@ WaylandImageDescriptionPreparationRequest Request()
   WaylandImageDescriptionPreparationRequest result;
   result.bindingGeneration = 11;
   result.surfaceLifetimeToken = 12;
+  result.outputCommandMailboxGeneration = 13;
   result.transitionGeneration = 13;
   result.rendererGeneration = 14;
   result.displayGeneration = 15;

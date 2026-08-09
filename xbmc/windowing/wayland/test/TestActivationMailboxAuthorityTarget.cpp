@@ -1207,6 +1207,26 @@ TEST(TestWaylandActivationMailboxAuthorityTarget, ExecutionHelperMutationBegunHo
   EXPECT_TRUE(r.nativeInvoked); EXPECT_TRUE(r.nativeSucceeded); EXPECT_EQ(nativeCount, 1u);
 }
 
+TEST(TestWaylandActivationMailboxAuthorityTarget,
+     ExecutionHelperNativeEdgeRejectionTerminatesWithoutNativeMutation)
+{
+  ActivationExecutionHarness h;
+  CWaylandActivationMutationTicketTracker tracker;
+  unsigned nativeCount{0};
+  WaylandActivationExecutionHooks hooks;
+  hooks.nativeEdgeEligible = [](const WaylandActivationReceiverQualification&) { return false; };
+  const auto r = ExecuteWaylandImageDescriptionActivation(
+      h.Providers(), h.preparation, tracker, true, [&]() { ++nativeCount; return true; }, hooks);
+  EXPECT_NE(r.ticketId, 0U);
+  EXPECT_EQ(r.outcome, WaylandActivationMutationOutcome::MUTATION_FAILED);
+  EXPECT_FALSE(r.nativeInvoked);
+  EXPECT_FALSE(r.nativeSucceeded);
+  EXPECT_EQ(nativeCount, 0U);
+  const auto ticket = tracker.GetSnapshot(r.ticketId);
+  ASSERT_TRUE(ticket);
+  EXPECT_EQ(ticket->state, WaylandActivationMutationTicketState::COMPLETE);
+}
+
 TEST(TestWaylandActivationMailboxAuthorityTarget, ExecutionHelperNormalPathIsAuthoritativeSuccess)
 {
   ActivationExecutionHarness h; CWaylandActivationMutationTicketTracker tracker; unsigned nativeCount{0};

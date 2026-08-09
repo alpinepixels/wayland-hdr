@@ -443,7 +443,8 @@ WaylandImageDescriptionRetirementResult CWaylandImageDescriptionPromotedPhysical
 
 bool WaylandImageDescriptionPreparationRequest::IsValid() const
 {
-  return bindingGeneration != 0 && surfaceLifetimeToken != 0 && transitionGeneration != 0 &&
+  return bindingGeneration != 0 && surfaceLifetimeToken != 0 &&
+         outputCommandMailboxGeneration != 0 && transitionGeneration != 0 &&
          rendererGeneration != 0 && displayGeneration != 0 && settingsGeneration != 0 &&
          revocationGeneration != 0 && qualification.IsValid() && IsValidParameters(parameters);
 }

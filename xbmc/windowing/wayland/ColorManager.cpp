@@ -631,6 +631,24 @@ WaylandActivationExecutionResult KODI::WINDOWING::WAYLAND::ExecuteWaylandImageDe
   if (hooks.mutationBegun)
     hooks.mutationBegun();
 
+  if (hooks.nativeEdgeEligible)
+  {
+    const auto nativeEdge = SnapshotActivationExecution(providers);
+    const auto nativeEdgeQualification = MakeActivationReceiverQualification(nativeEdge);
+    if (QualifyActivationExecutionSnapshot(nativeEdge, preparation) !=
+            WaylandActivationReceiverStatus::READY ||
+        !SameActivationReceiverQualification(firstQualification, nativeEdgeQualification) ||
+        !hooks.nativeEdgeEligible(nativeEdgeQualification))
+    {
+      ticketTracker.Revoke();
+      // Candidate tickets cannot use AbortBeforeNative after BeginMutation(). Complete this
+      // rejected native edge as a terminal non-native failure so no mutation-begun ticket is
+      // left live and the ordinary rejected-candidate cleanup path can run.
+      result.outcome = ticketTracker.Complete(result.ticketId, false).outcome;
+      return result;
+    }
+  }
+
   result.nativeInvoked = true;
   result.nativeSucceeded = nativeMutation();
   result.outcome = ticketTracker.Complete(result.ticketId, result.nativeSucceeded).outcome;
@@ -863,8 +881,9 @@ CColorManager::CColorManager(CConnection& connection,
   m_preparationPlatform =
       CWaylandImageDescriptionPreparationPlatform::Create(m_preparationOwner);
   m_preparationPlatform->SetPhysicalCandidateAdmission(
-      [coordinator = m_activeOutputTransactionCoordinator]()
-      { return coordinator && coordinator->CanStartPhysicalCandidate(); });
+      [coordinator = m_activeOutputTransactionCoordinator](
+          const KODI::VIDEO::OutputImageDescriptionPreparationCommand& command)
+      { return coordinator && coordinator->CanStartPhysicalCandidate(command); });
   InstallWaylandImageDescriptionActivationRouter(
       m_preparationPlatform, m_preparationOwner,
       std::static_pointer_cast<CWaylandActivationMailboxAuthorityTarget>(
@@ -1525,14 +1544,41 @@ bool CColorManager::AttachCurrentImageDescriptionOnOwnerThread(
   };
 
   const auto candidateExecution = SnapshotActivationExecution(providers);
-  static_cast<void>(m_activeOutputResourceAuthorityTarget->QualifyCandidate(
-      MakeActivationReceiverQualification(candidateExecution),
-      QualifyActivationExecutionSnapshot(candidateExecution, preparation)));
+  const auto candidateQualification = MakeActivationReceiverQualification(candidateExecution);
+  const auto candidateIdentity =
+      MakeWaylandAuthoritativeActiveOutputIdentity(candidateQualification);
+  if (!m_activeOutputResourceAuthorityTarget->QualifyCandidate(
+          candidateQualification,
+          QualifyActivationExecutionSnapshot(candidateExecution, preparation),
+          preparation.request.transitionGeneration,
+          preparation.request.outputCommandMailboxGeneration))
+  {
+    // A late C READY callback after D won cannot be requalified through matching presentation
+    // authorization. It never reaches the native edge; retire its still-owner-held candidate
+    // through the ordinary path while the immutable B/A divergence remains for D.
+    if (m_activeOutputTransactionCoordinator->GetSupersessionDivergence())
+    {
+      static_cast<void>(m_preparationOwner->RetireExactPreparation(
+          preparation.preparedResourceGeneration));
+    }
+    return false;
+  }
+
+  WaylandActivationExecutionHooks hooks;
+  hooks.nativeEdgeEligible = [coordinator = m_activeOutputTransactionCoordinator,
+                              candidateIdentity](
+                                 const WaylandActivationReceiverQualification& qualification)
+  {
+    return coordinator &&
+           SameWaylandAuthoritativeActiveOutputIdentity(
+               candidateIdentity, MakeWaylandAuthoritativeActiveOutputIdentity(qualification)) &&
+           coordinator->ValidateCandidateAdmission(candidateIdentity);
+  };
 
   const auto execution = ExecuteWaylandImageDescriptionActivation(
       providers, preparation, *m_activationMutationTicketTracker, true,
       [this, nativeAttachment = std::move(nativeAttachment), renderIntent]() mutable
-      { return nativeAttachment(m_colorManagementSurface, renderIntent); });
+      { return nativeAttachment(m_colorManagementSurface, renderIntent); }, hooks);
 
   const auto ticket = execution.ticketId != 0
                           ? m_activationMutationTicketTracker->GetSnapshot(execution.ticketId)
@@ -1591,6 +1637,14 @@ bool CColorManager::AttachCurrentImageDescriptionOnOwnerThread(
           static_cast<void>(m_activeOutputTransactionCoordinator->AbortPromotion(lease));
         }
       }
+      else if (m_activeOutputTransactionCoordinator->GetSupersessionDivergence())
+      {
+        // A stale designated HDR successor is not a restoration. Its owner-held candidate is
+        // retired through the ordinary rejected-candidate path while immutable B/A divergence
+        // evidence remains for the newest successor.
+        static_cast<void>(m_preparationOwner->RetireExactPreparation(
+            preparation.preparedResourceGeneration));
+      }
     }
     else
     {
@@ -1600,6 +1654,13 @@ bool CColorManager::AttachCurrentImageDescriptionOnOwnerThread(
               candidate.identity, execution.outcome))
       {
         ScheduleQualifiedLkgRestoration(candidate.identity);
+      }
+      else if (m_activeOutputTransactionCoordinator->GetSupersessionDivergence())
+      {
+        // Forward convergence never restores A. A failed/stale C remains only an owner-held
+        // rejected candidate and cannot alter the bounded divergence record.
+        static_cast<void>(m_preparationOwner->RetireExactPreparation(
+            preparation.preparedResourceGeneration));
       }
       // Preserve the Phase 8-A logical model for non-authoritative outcomes without promoting
       // candidate physical ownership.

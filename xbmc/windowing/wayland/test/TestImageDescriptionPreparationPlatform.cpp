@@ -130,6 +130,7 @@ OutputImageDescriptionPreparationCommand Command(uint64_t requestGeneration = 11
   command.desiredOutput.mode = VideoOutputMode::SDR;
   command.parameters = {OutputSurfaceEncoding::SDR, OutputColorPrimaries::BT709,
                         OutputColorTransfer::SDR, OutputColorRange::FULL, {}};
+  command.outputCommandMailboxGeneration = 7;
   command.transitionGeneration = 8;
   command.collectorQualificationGeneration = 9;
   command.executionContextGeneration = 10;
@@ -191,6 +192,26 @@ TEST(TestWaylandImageDescriptionPreparationPlatform,
             OutputPreparationAvailability::AVAILABLE);
   EXPECT_EQ(fixture.committer->publications.front().preparedResourceGeneration,
             fixture.committer->events.front().preparedResourceGeneration);
+}
+
+TEST(TestWaylandImageDescriptionPreparationPlatform,
+     PhysicalCandidateAdmissionReceivesTheExactPendingCommand)
+{
+  PlatformFixture fixture;
+  const auto command = Command(19);
+  bool observed{false};
+  fixture.platform->SetPhysicalCandidateAdmission(
+      [&command, &observed](const OutputImageDescriptionPreparationCommand& candidate)
+      {
+        observed = HasSameOutputImageDescriptionPreparationCommand(candidate, command);
+        return observed;
+      });
+
+  EXPECT_EQ(fixture.platform->Submit(command),
+            OutputImageDescriptionPreparationSubmissionStatus::ACCEPTED);
+  fixture.executor->ExecuteAll();
+  EXPECT_TRUE(observed);
+  EXPECT_EQ(fixture.backend.resources.size(), 1U);
 }
 
 TEST(TestWaylandImageDescriptionPreparationPlatform, ExactDuplicateDoesNotCreateAgain)

@@ -38,6 +38,7 @@ bool SameExactRequest(const WaylandImageDescriptionPreparationEvent& left,
   return left.preparedResourceGeneration == right.preparedResourceGeneration &&
          leftRequest.bindingGeneration == rightRequest.bindingGeneration &&
          leftRequest.surfaceLifetimeToken == rightRequest.surfaceLifetimeToken &&
+         leftRequest.outputCommandMailboxGeneration == rightRequest.outputCommandMailboxGeneration &&
          leftRequest.transitionGeneration == rightRequest.transitionGeneration &&
          leftRequest.rendererGeneration == rightRequest.rendererGeneration &&
          leftRequest.displayGeneration == rightRequest.displayGeneration &&

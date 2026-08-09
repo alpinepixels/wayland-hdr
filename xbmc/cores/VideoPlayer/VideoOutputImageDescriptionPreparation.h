@@ -20,6 +20,10 @@ struct OutputImageDescriptionPreparationCommand
   OutputPresentationAuthorization authorization;
   VideoOutputColorState desiredOutput;
   OutputImageDescriptionContract parameters;
+  // This is the existing CurrentOutputAuthorizationCommand transport identity, copied into the
+  // preparation path. It does not allocate a preparation or recovery generation; it prevents a
+  // same-authorization command replacement from reusing an older command as authority.
+  uint64_t outputCommandMailboxGeneration{0};
   uint64_t transitionGeneration{0};
   uint64_t collectorQualificationGeneration{0};
   uint64_t executionContextGeneration{0};
@@ -28,7 +32,8 @@ struct OutputImageDescriptionPreparationCommand
   [[nodiscard]] bool IsValid() const
   {
     return authorization.IsValid() && IsVideoColorOutputStateValid(desiredOutput) &&
-           transitionGeneration != 0 && collectorQualificationGeneration != 0 &&
+           outputCommandMailboxGeneration != 0 && transitionGeneration != 0 &&
+           collectorQualificationGeneration != 0 &&
            executionContextGeneration != 0 && requestGeneration != 0;
   }
 };
@@ -38,9 +43,9 @@ struct OutputImageDescriptionPreparationCommand
     const OutputImageDescriptionPreparationCommand& right)
 {
   // Frame sequence/handle, transition generation, collector qualification and
-  // request generation are logical qualification domains. They must not create
-  // a new physical image-description lifetime when the actual physical contract
-  // and the resource-sensitive qualification domains are unchanged.
+  // request generation are logical qualification domains. The exact current-output mailbox
+  // generation is intentionally an exception: a successor replacement must not let an older
+  // prepared resource stand in for the new command's physical proof.
   return left.authorization.owner == right.authorization.owner &&
          left.authorization.identity.epoch == right.authorization.identity.epoch &&
          left.authorization.identity.timelineGeneration ==
@@ -51,6 +56,7 @@ struct OutputImageDescriptionPreparationCommand
          left.desiredOutput.encoding == right.desiredOutput.encoding &&
          left.desiredOutput.mode == right.desiredOutput.mode &&
          HasSameOutputImageDescriptionContract(left.parameters, right.parameters) &&
+         left.outputCommandMailboxGeneration == right.outputCommandMailboxGeneration &&
          left.executionContextGeneration == right.executionContextGeneration;
 }
 
@@ -70,6 +76,7 @@ struct OutputImageDescriptionPreparationCommand
          left.desiredOutput.encoding == right.desiredOutput.encoding &&
          left.desiredOutput.mode == right.desiredOutput.mode &&
          HasSameOutputImageDescriptionContract(left.parameters, right.parameters) &&
+         left.outputCommandMailboxGeneration == right.outputCommandMailboxGeneration &&
          left.transitionGeneration == right.transitionGeneration &&
          left.collectorQualificationGeneration == right.collectorQualificationGeneration &&
          left.executionContextGeneration == right.executionContextGeneration;
