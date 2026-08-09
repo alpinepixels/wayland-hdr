@@ -775,20 +775,24 @@ CWaylandCurrentActivationAuthorizationState::GetSnapshot() const
 void KODI::WINDOWING::WAYLAND::InstallWaylandImageDescriptionActivationRouter(
     const std::shared_ptr<CWaylandImageDescriptionPreparationPlatform>& platform,
     const std::shared_ptr<CWaylandImageDescriptionPreparationOwner>& owner,
-    const std::shared_ptr<CWaylandActivationMailboxAuthorityTarget>& mailbox,
+    const std::shared_ptr<CWaylandActivationMailboxAuthorityTarget>& surfaceMailbox,
+    const std::shared_ptr<CWaylandActivationMailboxAuthorityTarget>& imageDescriptionMailbox,
+    const std::shared_ptr<CWaylandCurrentActivationAuthorizationState>& authorizationState,
     std::function<WaylandCurrentOutputCapabilityQuerySnapshot()> outputSnapshotProvider)
 {
   if (!platform)
     return;
 
   platform->SetReadyActivationRouter(
-      [owner, mailbox, outputSnapshotProvider = std::move(outputSnapshotProvider)](
+      [owner, surfaceMailbox, imageDescriptionMailbox, authorizationState,
+       outputSnapshotProvider = std::move(outputSnapshotProvider)](
           const KODI::VIDEO::OutputImageDescriptionPreparationCommand& command,
           uint64_t preparedResourceGeneration,
           uint64_t eventBindingGeneration,
           uint64_t eventSurfaceLifetimeToken)
       {
-        if (!owner || !mailbox || !outputSnapshotProvider)
+        if (!owner || !surfaceMailbox || !imageDescriptionMailbox || !authorizationState ||
+            !outputSnapshotProvider)
           return;
 
         const auto ownerSnapshot = owner->GetSnapshot();
@@ -802,16 +806,20 @@ void KODI::WINDOWING::WAYLAND::InstallWaylandImageDescriptionActivationRouter(
           return;
         }
 
-        const auto result = mailbox->SubmitImageDescription(
-            command.authorization, ownerSnapshot.surfaceLifetimeToken,
-            output.outputLifetimeGeneration, ownerSnapshot.bindingGeneration,
-            preparedResourceGeneration);
-        const auto mailboxSnapshot = mailbox->GetMailboxSnapshot();
+        const auto result = CWaylandActivationMailboxAuthorityTarget::SubmitPair(
+            *surfaceMailbox, *imageDescriptionMailbox, command.authorization,
+            ownerSnapshot.surfaceLifetimeToken, output.outputLifetimeGeneration,
+            ownerSnapshot.bindingGeneration, preparedResourceGeneration);
+        if (result == WaylandActivationMailboxSubmissionStatus::ACCEPTED)
+          static_cast<void>(authorizationState->Publish(command.authorization));
+        const auto surfaceSnapshot = surfaceMailbox->GetMailboxSnapshot();
+        const auto imageDescriptionSnapshot = imageDescriptionMailbox->GetMailboxSnapshot();
 
         CLog::LogF(LOGDEBUG,
-                   "WAYLAND-ACTIVATION-MAILBOX target=image-description request={} resource={} "
-                   "surface={} output={} binding={} status={}",
-                   mailboxSnapshot.lastMailboxRequestGeneration, preparedResourceGeneration,
+                   "WAYLAND-ACTIVATION-MAILBOX target=pair surfaceRequest={} imageRequest={} "
+                   "resource={} surface={} output={} binding={} status={}",
+                   surfaceSnapshot.lastMailboxRequestGeneration,
+                   imageDescriptionSnapshot.lastMailboxRequestGeneration, preparedResourceGeneration,
                    ownerSnapshot.surfaceLifetimeToken, output.outputLifetimeGeneration,
                    ownerSnapshot.bindingGeneration, static_cast<int>(result));
       });
@@ -887,7 +895,10 @@ CColorManager::CColorManager(CConnection& connection,
   InstallWaylandImageDescriptionActivationRouter(
       m_preparationPlatform, m_preparationOwner,
       std::static_pointer_cast<CWaylandActivationMailboxAuthorityTarget>(
+          m_surfaceActivationMailboxAuthorityTarget),
+      std::static_pointer_cast<CWaylandActivationMailboxAuthorityTarget>(
           m_imageDescriptionActivationMailboxAuthorityTarget),
+      m_currentActivationAuthorizationState,
       [this]() { return GetCurrentOutputCapabilityQuerySnapshot(); });
 
   m_registry = std::make_unique<CRegistry>(connection);
@@ -1246,9 +1257,15 @@ CColorManager::SubmitCurrentOutputAuthorizationCommand(
     }
   }
 
-  const auto activation = SubmitSurfaceActivationMailbox(command.authorization);
-  if (activation != WaylandActivationMailboxSubmissionStatus::ACCEPTED)
-    return CurrentOutputAuthorizationCommandDeliveryStatus::REJECTED;
+  const auto successorKind = ClassifyWaylandPendingOutputSuccessor(command);
+  // HDR_IMAGE_DESCRIPTION activation remains unarmed until the authoritative READY router can
+  // install both exact activation requests together. SDR_UNSET remains surface-only.
+  if (successorKind == WaylandPendingOutputSuccessorKind::SDR_UNSET)
+  {
+    const auto activation = SubmitSurfaceActivationMailbox(command.authorization);
+    if (activation != WaylandActivationMailboxSubmissionStatus::ACCEPTED)
+      return CurrentOutputAuthorizationCommandDeliveryStatus::REJECTED;
+  }
 
   const auto status = m_activeOutputTransactionCoordinator->SubmitPendingOutputSuccessor(command);
   switch (status)
@@ -1257,8 +1274,7 @@ CColorManager::SubmitCurrentOutputAuthorizationCommand(
       // The coordinator owns exact command currentness. Schedule only after the handoff mutex is
       // released so the owner-task path cannot participate in command-delivery lock ordering.
       commandLock.unlock();
-      if (ClassifyWaylandPendingOutputSuccessor(command) ==
-          WaylandPendingOutputSuccessorKind::SDR_UNSET)
+      if (successorKind == WaylandPendingOutputSuccessorKind::SDR_UNSET)
       {
         ScheduleQualifiedSdrTransition(command);
       }

@@ -1084,8 +1084,9 @@ struct ActivationExecutionHarness
 
   ActivationExecutionHarness()
   {
-    EXPECT_EQ(surfaceMailbox.SubmitSurface(authorization, 12, 13, 14), WaylandActivationMailboxSubmissionStatus::ACCEPTED);
-    EXPECT_EQ(imageMailbox.SubmitImageDescription(authorization, 12, 13, 14, 15), WaylandActivationMailboxSubmissionStatus::ACCEPTED);
+    EXPECT_EQ(CWaylandActivationMailboxAuthorityTarget::SubmitPair(
+                  surfaceMailbox, imageMailbox, authorization, 12, 13, 14, 15),
+              WaylandActivationMailboxSubmissionStatus::ACCEPTED);
     owner.ownerIdentity = 1; owner.bindingGeneration = 14; owner.surfaceLifetimeToken = 12;
     owner.lastSurfaceLifetimeToken = 12; owner.revocationGeneration = 1; owner.preparedResourceGeneration = 15;
     output.outputGlobalName = 77; output.outputLifetimeGeneration = 13; output.queryGeneration = 1;
@@ -1650,6 +1651,59 @@ TEST(TestWaylandActivationMailboxAuthorityTarget, InvalidRoutingInputDoesNotAdva
   const auto snapshot = mailbox.GetMailboxSnapshot();
   EXPECT_EQ(snapshot.lastMailboxRequestGeneration, 0U);
   EXPECT_FALSE(snapshot.currentRequest.has_value());
+}
+
+TEST(TestWaylandActivationMailboxAuthorityTarget,
+     PairSubmissionInstallsExactRequestsWithIndependentGenerations)
+{
+  CWaylandActivationMailboxAuthorityTarget surfaceMailbox(
+      VideoAuthorityRevocationTarget::SURFACE_ACTIVATION_MAILBOX);
+  CWaylandActivationMailboxAuthorityTarget imageMailbox(
+      VideoAuthorityRevocationTarget::IMAGE_DESCRIPTION_ACTIVATION_MAILBOX);
+  ASSERT_EQ(surfaceMailbox.SubmitSurface(Authorization(), 12, 13, 14),
+            WaylandActivationMailboxSubmissionStatus::ACCEPTED);
+
+  auto authorization = Authorization();
+  ++authorization.identity.sequence;
+  ++authorization.handle.generation;
+  ASSERT_EQ(CWaylandActivationMailboxAuthorityTarget::SubmitPair(
+                surfaceMailbox, imageMailbox, authorization, 12, 13, 14, 15),
+            WaylandActivationMailboxSubmissionStatus::ACCEPTED);
+
+  const auto surface = surfaceMailbox.GetMailboxSnapshot();
+  const auto image = imageMailbox.GetMailboxSnapshot();
+  ASSERT_TRUE(surface.currentRequest);
+  ASSERT_TRUE(image.currentRequest);
+  EXPECT_EQ(surface.currentRequest->mailboxRequestGeneration, 2U);
+  EXPECT_EQ(image.currentRequest->mailboxRequestGeneration, 1U);
+  EXPECT_NE(surface.currentRequest->mailboxRequestGeneration,
+            image.currentRequest->mailboxRequestGeneration);
+  EXPECT_EQ(surface.currentRequest->preparedResourceGeneration, 0U);
+  EXPECT_EQ(image.currentRequest->preparedResourceGeneration, 15U);
+  EXPECT_TRUE(SameActivationAuthorization(surface.currentRequest->authorization, authorization));
+  EXPECT_TRUE(SameActivationAuthorization(image.currentRequest->authorization, authorization));
+}
+
+TEST(TestWaylandActivationMailboxAuthorityTarget,
+     PairSubmissionFailureLeavesBothMailboxesUnchanged)
+{
+  CWaylandActivationMailboxAuthorityTarget surfaceMailbox(
+      VideoAuthorityRevocationTarget::SURFACE_ACTIVATION_MAILBOX);
+  CWaylandActivationMailboxAuthorityTarget wrongImageMailbox(
+      VideoAuthorityRevocationTarget::SURFACE_ACTIVATION_MAILBOX);
+  EXPECT_EQ(CWaylandActivationMailboxAuthorityTarget::SubmitPair(
+                surfaceMailbox, wrongImageMailbox, Authorization(), 12, 13, 14, 15),
+            WaylandActivationMailboxSubmissionStatus::WRONG_TARGET);
+  EXPECT_FALSE(surfaceMailbox.GetMailboxSnapshot().currentRequest.has_value());
+  EXPECT_FALSE(wrongImageMailbox.GetMailboxSnapshot().currentRequest.has_value());
+
+  CWaylandActivationMailboxAuthorityTarget imageMailbox(
+      VideoAuthorityRevocationTarget::IMAGE_DESCRIPTION_ACTIVATION_MAILBOX);
+  EXPECT_EQ(CWaylandActivationMailboxAuthorityTarget::SubmitPair(
+                surfaceMailbox, imageMailbox, Authorization(), 12, 13, 14, 0),
+            WaylandActivationMailboxSubmissionStatus::INVALID);
+  EXPECT_FALSE(surfaceMailbox.GetMailboxSnapshot().currentRequest.has_value());
+  EXPECT_FALSE(imageMailbox.GetMailboxSnapshot().currentRequest.has_value());
 }
 
 

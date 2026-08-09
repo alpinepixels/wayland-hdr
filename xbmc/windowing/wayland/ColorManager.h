@@ -219,7 +219,9 @@ struct WaylandCurrentOutputCapabilityProtocolActions
 void InstallWaylandImageDescriptionActivationRouter(
     const std::shared_ptr<CWaylandImageDescriptionPreparationPlatform>& platform,
     const std::shared_ptr<CWaylandImageDescriptionPreparationOwner>& owner,
-    const std::shared_ptr<CWaylandActivationMailboxAuthorityTarget>& mailbox,
+    const std::shared_ptr<CWaylandActivationMailboxAuthorityTarget>& surfaceMailbox,
+    const std::shared_ptr<CWaylandActivationMailboxAuthorityTarget>& imageDescriptionMailbox,
+    const std::shared_ptr<CWaylandCurrentActivationAuthorizationState>& authorizationState,
     std::function<WaylandCurrentOutputCapabilityQuerySnapshot()> outputSnapshotProvider);
 
 
@@ -287,8 +289,8 @@ private:
   std::shared_ptr<CWaylandActiveOutputTransactionCoordinator>
       m_activeOutputTransactionCoordinator{
           std::make_shared<CWaylandActiveOutputTransactionCoordinator>()};
-  // Serializes the complete modern command handoff: eligibility is checked before its matching
-  // activation authorization is published, so a stale command cannot mutate that mailbox.
+  // Serializes command admission. SDR surface authority is installed only after this eligibility
+  // check; HDR authority remains unarmed until the committed READY router installs its pair.
   std::mutex m_currentOutputCommandMutex;
   std::shared_ptr<CWaylandActiveOutputAuthorityTarget> m_activeOutputResourceAuthorityTarget{
       std::make_shared<CWaylandActiveOutputAuthorityTarget>(m_activeOutputTransactionCoordinator)};

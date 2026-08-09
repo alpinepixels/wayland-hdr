@@ -602,6 +602,74 @@ public:
     return WaylandActivationMailboxSubmissionStatus::ACCEPTED;
   }
 
+  // HDR activation needs both independently-generated requests to name one exact
+  // transition. Pair submission takes the surface mutex before the image mutex;
+  // no caller enters this operation while holding either mailbox mutex.
+  [[nodiscard]] static WaylandActivationMailboxSubmissionStatus SubmitPair(
+      CWaylandActivationMailboxAuthorityTarget& surfaceMailbox,
+      CWaylandActivationMailboxAuthorityTarget& imageDescriptionMailbox,
+      const KODI::VIDEO::OutputPresentationAuthorization& authorization,
+      uint64_t surfaceLifetimeToken,
+      uint64_t outputLifetimeGeneration,
+      uint64_t bindingGeneration,
+      uint64_t preparedResourceGeneration)
+  {
+    using namespace KODI::VIDEO;
+
+    if (&surfaceMailbox == &imageDescriptionMailbox ||
+        surfaceMailbox.m_target != VideoAuthorityRevocationTarget::SURFACE_ACTIVATION_MAILBOX ||
+        imageDescriptionMailbox.m_target !=
+            VideoAuthorityRevocationTarget::IMAGE_DESCRIPTION_ACTIVATION_MAILBOX)
+    {
+      return WaylandActivationMailboxSubmissionStatus::WRONG_TARGET;
+    }
+    if (!authorization.IsValid() || surfaceLifetimeToken == 0 || outputLifetimeGeneration == 0 ||
+        bindingGeneration == 0 || preparedResourceGeneration == 0)
+    {
+      return WaylandActivationMailboxSubmissionStatus::INVALID;
+    }
+
+    std::unique_lock surfaceLock(surfaceMailbox.m_mutex);
+    std::unique_lock imageDescriptionLock(imageDescriptionMailbox.m_mutex);
+    if (surfaceMailbox.m_lastMailboxRequestGeneration == std::numeric_limits<uint64_t>::max() ||
+        imageDescriptionMailbox.m_lastMailboxRequestGeneration ==
+            std::numeric_limits<uint64_t>::max())
+    {
+      return WaylandActivationMailboxSubmissionStatus::GENERATION_EXHAUSTED;
+    }
+
+    WaylandActivationMailboxRequest surfaceRequest;
+    surfaceRequest.target = VideoAuthorityRevocationTarget::SURFACE_ACTIVATION_MAILBOX;
+    surfaceRequest.operation = WaylandActivationMailboxOperation::SURFACE_CURRENT;
+    surfaceRequest.mailboxRequestGeneration =
+        surfaceMailbox.m_lastMailboxRequestGeneration + 1;
+    surfaceRequest.surfaceLifetimeToken = surfaceLifetimeToken;
+    surfaceRequest.outputLifetimeGeneration = outputLifetimeGeneration;
+    surfaceRequest.bindingGeneration = bindingGeneration;
+    surfaceRequest.authorization = authorization;
+
+    WaylandActivationMailboxRequest imageDescriptionRequest;
+    imageDescriptionRequest.target =
+        VideoAuthorityRevocationTarget::IMAGE_DESCRIPTION_ACTIVATION_MAILBOX;
+    imageDescriptionRequest.operation = WaylandActivationMailboxOperation::IMAGE_DESCRIPTION_CURRENT;
+    imageDescriptionRequest.mailboxRequestGeneration =
+        imageDescriptionMailbox.m_lastMailboxRequestGeneration + 1;
+    imageDescriptionRequest.surfaceLifetimeToken = surfaceLifetimeToken;
+    imageDescriptionRequest.outputLifetimeGeneration = outputLifetimeGeneration;
+    imageDescriptionRequest.bindingGeneration = bindingGeneration;
+    imageDescriptionRequest.authorization = authorization;
+    imageDescriptionRequest.preparedResourceGeneration = preparedResourceGeneration;
+    if (!surfaceRequest.IsValid() || !imageDescriptionRequest.IsValid())
+      return WaylandActivationMailboxSubmissionStatus::INVALID;
+
+    surfaceMailbox.m_lastMailboxRequestGeneration = surfaceRequest.mailboxRequestGeneration;
+    imageDescriptionMailbox.m_lastMailboxRequestGeneration =
+        imageDescriptionRequest.mailboxRequestGeneration;
+    surfaceMailbox.m_currentRequest = std::move(surfaceRequest);
+    imageDescriptionMailbox.m_currentRequest = std::move(imageDescriptionRequest);
+    return WaylandActivationMailboxSubmissionStatus::ACCEPTED;
+  }
+
   [[nodiscard]] WaylandActivationMailboxSnapshot GetMailboxSnapshot() const
   {
     std::scoped_lock lock(m_mutex);

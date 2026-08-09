@@ -62,7 +62,11 @@ public:
   }
 
   void ArmCallbacks() override { ++armCount; }
-  bool AttachOnOwnerThread() override { return false; }
+  bool AttachOnOwnerThread() override
+  {
+    ++attachCount;
+    return false;
+  }
   bool RestoreOnOwnerThread() override { return false; }
   void DestroyOnOwnerThread() override { ++destroyCount; }
   bool ReleaseAfterTerminalFailure() override { return terminalRelease; }
@@ -76,6 +80,7 @@ public:
   }
 
   unsigned int armCount{0};
+  unsigned int attachCount{0};
   unsigned int destroyCount{0};
   bool terminalRelease{false};
 
@@ -135,6 +140,19 @@ OutputImageDescriptionPreparationCommand Command(uint64_t requestGeneration = 11
   command.collectorQualificationGeneration = 9;
   command.executionContextGeneration = 10;
   command.requestGeneration = requestGeneration;
+  return command;
+}
+
+OutputImageDescriptionPreparationCommand HdrCommand(uint64_t requestGeneration = 11)
+{
+  auto command = Command(requestGeneration);
+  command.desiredOutput.encoding = OutputEncoding::PQ_BT2020;
+  command.desiredOutput.mode = VideoOutputMode::HDR_PQ;
+  command.desiredOutput.renderTarget.peakLuminanceNits = 1000.0F;
+  command.desiredOutput.renderTarget.luminanceSource =
+      HdrOutputLuminanceSource::ACTIVE_DISPLAY;
+  command.parameters = {OutputSurfaceEncoding::PQ, OutputColorPrimaries::BT2020,
+                        OutputColorTransfer::PQ, OutputColorRange::FULL, {}};
   return command;
 }
 
@@ -676,11 +694,14 @@ TEST(TestWaylandImageDescriptionPreparationPlatform,
 }
 
 TEST(TestWaylandImageDescriptionPreparationPlatform,
-     ProductionRouterHelperPublishesAcceptedReadyToImageMailbox)
+     ProductionRouterHelperArmsActivationPairOnlyAfterReady)
 {
   PlatformFixture fixture;
-  auto mailbox = std::make_shared<CWaylandActivationMailboxAuthorityTarget>(
+  auto surfaceMailbox = std::make_shared<CWaylandActivationMailboxAuthorityTarget>(
+      VideoAuthorityRevocationTarget::SURFACE_ACTIVATION_MAILBOX);
+  auto imageDescriptionMailbox = std::make_shared<CWaylandActivationMailboxAuthorityTarget>(
       VideoAuthorityRevocationTarget::IMAGE_DESCRIPTION_ACTIVATION_MAILBOX);
+  auto authorizationState = std::make_shared<CWaylandCurrentActivationAuthorizationState>();
 
   const auto ownerBefore = fixture.owner->GetSnapshot();
   ASSERT_NE(ownerBefore.bindingGeneration, 0U);
@@ -693,28 +714,166 @@ TEST(TestWaylandImageDescriptionPreparationPlatform,
   output.status = WaylandCurrentOutputCapabilityQueryStatus::READY;
 
   InstallWaylandImageDescriptionActivationRouter(
-      fixture.platform, fixture.owner, mailbox, [output]() { return output; });
+      fixture.platform, fixture.owner, surfaceMailbox, imageDescriptionMailbox,
+      authorizationState, [output]() { return output; });
 
   const auto command = Command(41);
   ASSERT_EQ(fixture.platform->Submit(command),
             OutputImageDescriptionPreparationSubmissionStatus::ACCEPTED);
   fixture.executor->ExecuteAll();
   ASSERT_EQ(fixture.backend.resources.size(), 1U);
+  EXPECT_FALSE(surfaceMailbox->GetMailboxSnapshot().currentRequest.has_value());
+  EXPECT_FALSE(imageDescriptionMailbox->GetMailboxSnapshot().currentRequest.has_value());
+  EXPECT_FALSE(authorizationState->GetSnapshot().has_value());
+
   ASSERT_EQ(fixture.backend.resources.front()->Ready(),
             WaylandImageDescriptionCallbackResult::ACCEPTED);
   ASSERT_EQ(fixture.platform->ProcessEvents(4), 1U);
 
-  const auto snapshot = mailbox->GetMailboxSnapshot();
-  ASSERT_TRUE(snapshot.currentRequest.has_value());
-  EXPECT_EQ(snapshot.lastMailboxRequestGeneration, 1U);
-  EXPECT_EQ(snapshot.currentRequest->mailboxRequestGeneration, 1U);
-  EXPECT_EQ(snapshot.currentRequest->preparedResourceGeneration,
+  const auto surfaceSnapshot = surfaceMailbox->GetMailboxSnapshot();
+  const auto imageDescriptionSnapshot = imageDescriptionMailbox->GetMailboxSnapshot();
+  ASSERT_TRUE(surfaceSnapshot.currentRequest.has_value());
+  ASSERT_TRUE(imageDescriptionSnapshot.currentRequest.has_value());
+  EXPECT_EQ(surfaceSnapshot.lastMailboxRequestGeneration, 1U);
+  EXPECT_EQ(imageDescriptionSnapshot.lastMailboxRequestGeneration, 1U);
+  EXPECT_EQ(surfaceSnapshot.currentRequest->preparedResourceGeneration, 0U);
+  EXPECT_EQ(imageDescriptionSnapshot.currentRequest->preparedResourceGeneration,
             fixture.committer->events.front().preparedResourceGeneration);
-  EXPECT_EQ(snapshot.currentRequest->surfaceLifetimeToken, ownerBefore.surfaceLifetimeToken);
-  EXPECT_EQ(snapshot.currentRequest->bindingGeneration, ownerBefore.bindingGeneration);
-  EXPECT_EQ(snapshot.currentRequest->outputLifetimeGeneration, output.outputLifetimeGeneration);
-  EXPECT_TRUE(SameActivationAuthorization(snapshot.currentRequest->authorization,
+  EXPECT_EQ(surfaceSnapshot.currentRequest->surfaceLifetimeToken, ownerBefore.surfaceLifetimeToken);
+  EXPECT_EQ(imageDescriptionSnapshot.currentRequest->surfaceLifetimeToken,
+            ownerBefore.surfaceLifetimeToken);
+  EXPECT_EQ(surfaceSnapshot.currentRequest->bindingGeneration, ownerBefore.bindingGeneration);
+  EXPECT_EQ(imageDescriptionSnapshot.currentRequest->bindingGeneration,
+            ownerBefore.bindingGeneration);
+  EXPECT_EQ(surfaceSnapshot.currentRequest->outputLifetimeGeneration,
+            output.outputLifetimeGeneration);
+  EXPECT_EQ(imageDescriptionSnapshot.currentRequest->outputLifetimeGeneration,
+            output.outputLifetimeGeneration);
+  EXPECT_TRUE(SameActivationAuthorization(surfaceSnapshot.currentRequest->authorization,
                                           command.authorization));
+  EXPECT_TRUE(SameActivationAuthorization(imageDescriptionSnapshot.currentRequest->authorization,
+                                          command.authorization));
+  const auto authorization = authorizationState->GetSnapshot();
+  ASSERT_TRUE(authorization);
+  EXPECT_TRUE(SameActivationAuthorization(*authorization, command.authorization));
+}
+
+TEST(TestWaylandImageDescriptionPreparationPlatform,
+     DelayedReadyArmsOnlyTheCurrentRequalifiedActivationPair)
+{
+  PlatformFixture fixture;
+  auto surfaceMailbox = std::make_shared<CWaylandActivationMailboxAuthorityTarget>(
+      VideoAuthorityRevocationTarget::SURFACE_ACTIVATION_MAILBOX);
+  auto imageDescriptionMailbox = std::make_shared<CWaylandActivationMailboxAuthorityTarget>(
+      VideoAuthorityRevocationTarget::IMAGE_DESCRIPTION_ACTIVATION_MAILBOX);
+  auto authorizationState = std::make_shared<CWaylandCurrentActivationAuthorizationState>();
+
+  WaylandCurrentOutputCapabilityQuerySnapshot output;
+  output.outputGlobalName = 77;
+  output.outputLifetimeGeneration = 88;
+  output.queryGeneration = 99;
+  output.status = WaylandCurrentOutputCapabilityQueryStatus::READY;
+  InstallWaylandImageDescriptionActivationRouter(
+      fixture.platform, fixture.owner, surfaceMailbox, imageDescriptionMailbox,
+      authorizationState, [output]() { return output; });
+
+  const auto first = Command(41);
+  auto second = Command(42);
+  ++second.authorization.identity.sequence;
+  ++second.authorization.handle.generation;
+  ++second.transitionGeneration;
+  ++second.outputCommandMailboxGeneration;
+
+  ASSERT_EQ(fixture.platform->Submit(first),
+            OutputImageDescriptionPreparationSubmissionStatus::ACCEPTED);
+  fixture.executor->ExecuteAll();
+  ASSERT_EQ(fixture.backend.resources.size(), 1U);
+  auto resource = fixture.backend.resources.front();
+
+  ASSERT_EQ(fixture.platform->Submit(second),
+            OutputImageDescriptionPreparationSubmissionStatus::ACCEPTED);
+  EXPECT_FALSE(surfaceMailbox->GetMailboxSnapshot().currentRequest.has_value());
+  EXPECT_FALSE(imageDescriptionMailbox->GetMailboxSnapshot().currentRequest.has_value());
+  EXPECT_FALSE(authorizationState->GetSnapshot().has_value());
+
+  ASSERT_EQ(resource->Ready(), WaylandImageDescriptionCallbackResult::ACCEPTED);
+  ASSERT_EQ(fixture.platform->ProcessEvents(4), 1U);
+
+  const auto surfaceSnapshot = surfaceMailbox->GetMailboxSnapshot();
+  const auto imageDescriptionSnapshot = imageDescriptionMailbox->GetMailboxSnapshot();
+  ASSERT_TRUE(surfaceSnapshot.currentRequest.has_value());
+  ASSERT_TRUE(imageDescriptionSnapshot.currentRequest.has_value());
+  EXPECT_TRUE(SameActivationAuthorization(surfaceSnapshot.currentRequest->authorization,
+                                          second.authorization));
+  EXPECT_TRUE(SameActivationAuthorization(imageDescriptionSnapshot.currentRequest->authorization,
+                                          second.authorization));
+  EXPECT_FALSE(SameActivationAuthorization(surfaceSnapshot.currentRequest->authorization,
+                                           first.authorization));
+  EXPECT_EQ(imageDescriptionSnapshot.currentRequest->preparedResourceGeneration,
+            fixture.committer->events.front().preparedResourceGeneration);
+  EXPECT_EQ(resource->attachCount, 0U);
+}
+
+TEST(TestWaylandImageDescriptionPreparationPlatform,
+     MetadataOnlyHdrReadyReusesSurfaceLifetimeForActivationPair)
+{
+  PlatformFixture fixture;
+  auto surfaceMailbox = std::make_shared<CWaylandActivationMailboxAuthorityTarget>(
+      VideoAuthorityRevocationTarget::SURFACE_ACTIVATION_MAILBOX);
+  auto imageDescriptionMailbox = std::make_shared<CWaylandActivationMailboxAuthorityTarget>(
+      VideoAuthorityRevocationTarget::IMAGE_DESCRIPTION_ACTIVATION_MAILBOX);
+  auto authorizationState = std::make_shared<CWaylandCurrentActivationAuthorizationState>();
+
+  WaylandCurrentOutputCapabilityQuerySnapshot output;
+  output.outputGlobalName = 77;
+  output.outputLifetimeGeneration = 88;
+  output.queryGeneration = 99;
+  output.status = WaylandCurrentOutputCapabilityQueryStatus::READY;
+  InstallWaylandImageDescriptionActivationRouter(
+      fixture.platform, fixture.owner, surfaceMailbox, imageDescriptionMailbox,
+      authorizationState, [output]() { return output; });
+
+  const auto first = HdrCommand(41);
+  auto second = HdrCommand(42);
+  ++second.authorization.identity.sequence;
+  ++second.authorization.handle.generation;
+  ++second.transitionGeneration;
+  ++second.outputCommandMailboxGeneration;
+  second.parameters.range = OutputColorRange::LIMITED;
+
+  ASSERT_EQ(fixture.platform->Submit(first),
+            OutputImageDescriptionPreparationSubmissionStatus::ACCEPTED);
+  fixture.executor->ExecuteAll();
+  ASSERT_EQ(fixture.backend.resources.size(), 1U);
+  auto firstResource = fixture.backend.resources.front();
+  ASSERT_EQ(firstResource->Ready(), WaylandImageDescriptionCallbackResult::ACCEPTED);
+  ASSERT_EQ(fixture.platform->ProcessEvents(4), 1U);
+  const auto firstOwner = fixture.owner->GetSnapshot();
+
+  ASSERT_EQ(fixture.platform->Submit(second),
+            OutputImageDescriptionPreparationSubmissionStatus::RETRY_LATER);
+  fixture.executor->ExecuteAll();
+  EXPECT_EQ(firstResource->destroyCount, 1U);
+  EXPECT_EQ(fixture.platform->ProcessEvents(4), 0U);
+  fixture.executor->ExecuteAll();
+  ASSERT_EQ(fixture.backend.resources.size(), 2U);
+  ASSERT_EQ(fixture.backend.resources.back()->Ready(),
+            WaylandImageDescriptionCallbackResult::ACCEPTED);
+  ASSERT_EQ(fixture.platform->ProcessEvents(4), 1U);
+
+  const auto secondOwner = fixture.owner->GetSnapshot();
+  const auto surfaceSnapshot = surfaceMailbox->GetMailboxSnapshot();
+  const auto imageDescriptionSnapshot = imageDescriptionMailbox->GetMailboxSnapshot();
+  ASSERT_TRUE(surfaceSnapshot.currentRequest.has_value());
+  ASSERT_TRUE(imageDescriptionSnapshot.currentRequest.has_value());
+  EXPECT_EQ(secondOwner.surfaceLifetimeToken, firstOwner.surfaceLifetimeToken);
+  EXPECT_EQ(secondOwner.bindingGeneration, firstOwner.bindingGeneration);
+  EXPECT_TRUE(SameActivationAuthorization(surfaceSnapshot.currentRequest->authorization,
+                                          second.authorization));
+  EXPECT_TRUE(SameActivationAuthorization(imageDescriptionSnapshot.currentRequest->authorization,
+                                          second.authorization));
+  EXPECT_EQ(imageDescriptionSnapshot.currentRequest->preparedResourceGeneration,
+            fixture.committer->events.back().preparedResourceGeneration);
 }
 
 
