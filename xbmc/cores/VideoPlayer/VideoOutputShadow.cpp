@@ -43,6 +43,12 @@ CurrentOutputMailboxResult CurrentOutputAuthorizationMailbox::Invalidate()
   return CurrentOutputMailboxResult::INVALIDATED;
 }
 
+std::optional<CurrentOutputAuthorizationCommand>
+CurrentOutputAuthorizationMailbox::LatestCommand() const
+{
+  return m_latestCommand;
+}
+
 std::optional<CurrentOutputMailboxEvent> CurrentOutputAuthorizationMailbox::Peek() const
 {
   if (m_pendingInvalidation)

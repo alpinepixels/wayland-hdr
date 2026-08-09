@@ -256,6 +256,9 @@ public:
   GetSurfaceActivationMailboxAuthorityTarget() const;
   [[nodiscard]] WaylandActivationMailboxSubmissionStatus SubmitSurfaceActivationMailbox(
       const KODI::VIDEO::OutputPresentationAuthorization& authorization);
+  [[nodiscard]] KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus
+  SubmitCurrentOutputAuthorizationCommand(
+      const KODI::VIDEO::CurrentOutputAuthorizationCommand& command);
   [[nodiscard]] std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget>
   GetImageDescriptionActivationMailboxAuthorityTarget() const;
   [[nodiscard]] std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget>
@@ -281,6 +284,9 @@ private:
   std::shared_ptr<CWaylandActiveOutputTransactionCoordinator>
       m_activeOutputTransactionCoordinator{
           std::make_shared<CWaylandActiveOutputTransactionCoordinator>()};
+  // Serializes the complete modern command handoff: eligibility is checked before its matching
+  // activation authorization is published, so a stale command cannot mutate that mailbox.
+  std::mutex m_currentOutputCommandMutex;
   std::shared_ptr<CWaylandActiveOutputAuthorityTarget> m_activeOutputResourceAuthorityTarget{
       std::make_shared<CWaylandActiveOutputAuthorityTarget>(m_activeOutputTransactionCoordinator)};
   std::shared_ptr<CWaylandActiveOutputCleanupObligationReporter> m_cleanupObligationReporterTarget{

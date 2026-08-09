@@ -7,6 +7,7 @@
 
 #include "ActivationMailboxAuthorityTarget.h"
 #include "ImageDescriptionPreparation.h"
+#include "cores/VideoPlayer/VideoOutputShadow.h"
 
 #include <algorithm>
 #include <atomic>
@@ -285,6 +286,64 @@ struct WaylandActiveOutputCleanupObservation
   std::shared_ptr<CWaylandImageDescriptionPhysicalCompletionRecord> completion;
 };
 
+enum class WaylandPendingOutputSuccessorKind
+{
+  HDR_IMAGE_DESCRIPTION,
+  SDR_UNSET,
+  UNSUPPORTED,
+};
+
+enum class WaylandPendingOutputSuccessorStatus
+{
+  ACCEPTED,
+  DUPLICATE,
+  STALE,
+  CLOSED,
+  INVALID,
+};
+
+struct WaylandPendingOutputSuccessor
+{
+  KODI::VIDEO::CurrentOutputAuthorizationCommand command;
+  WaylandPendingOutputSuccessorKind kind{WaylandPendingOutputSuccessorKind::UNSUPPORTED};
+
+  [[nodiscard]] bool IsValid() const { return command.IsTransportValid(); }
+};
+
+enum class WaylandOutputPhysicalDivergenceKind
+{
+  SDR_UNSET_SUPERSEDED,
+};
+
+struct WaylandOutputSupersessionDivergence
+{
+  WaylandOutputPhysicalDivergenceKind kind{
+      WaylandOutputPhysicalDivergenceKind::SDR_UNSET_SUPERSEDED};
+  WaylandAuthoritativeActiveOutputIdentity priorActive;
+
+  [[nodiscard]] bool IsValid() const { return priorActive.IsValid(); }
+};
+
+[[nodiscard]] inline WaylandPendingOutputSuccessorKind ClassifyWaylandPendingOutputSuccessor(
+    const KODI::VIDEO::CurrentOutputAuthorizationCommand& command)
+{
+  if (!command.IsTransportValid())
+    return WaylandPendingOutputSuccessorKind::UNSUPPORTED;
+
+  switch (command.policy.desiredOutput.encoding)
+  {
+    case KODI::VIDEO::OutputEncoding::PQ_BT2020:
+    case KODI::VIDEO::OutputEncoding::HLG_BT2020:
+      return WaylandPendingOutputSuccessorKind::HDR_IMAGE_DESCRIPTION;
+    case KODI::VIDEO::OutputEncoding::SDR_BT709:
+      return WaylandPendingOutputSuccessorKind::SDR_UNSET;
+    case KODI::VIDEO::OutputEncoding::NATIVE_DOLBY_VISION:
+    case KODI::VIDEO::OutputEncoding::INVALID:
+      return WaylandPendingOutputSuccessorKind::UNSUPPORTED;
+  }
+  return WaylandPendingOutputSuccessorKind::UNSUPPORTED;
+}
+
 // The sole linearization owner for an active Wayland output. It deliberately contains logical
 // authority and physical retained ownership in one state record, while preparation ownership
 // remains in CWaylandImageDescriptionPreparationOwner.
@@ -321,6 +380,86 @@ public:
   {
     std::scoped_lock lock(m_mutex);
     return m_current;
+  }
+
+  // This records only the latest immutable command published by RenderManager's existing
+  // current-output mailbox. It does not grant native mutation or replace active authority.
+  [[nodiscard]] WaylandPendingOutputSuccessorStatus ValidatePendingOutputSuccessor(
+      const KODI::VIDEO::CurrentOutputAuthorizationCommand& command) const
+  {
+    if (!command.IsTransportValid() ||
+        ClassifyWaylandPendingOutputSuccessor(command) == WaylandPendingOutputSuccessorKind::UNSUPPORTED)
+    {
+      return WaylandPendingOutputSuccessorStatus::INVALID;
+    }
+
+    std::scoped_lock lock(m_mutex);
+    return EvaluatePendingOutputSuccessorLocked(command);
+  }
+
+  [[nodiscard]] WaylandPendingOutputSuccessorStatus SubmitPendingOutputSuccessor(
+      const KODI::VIDEO::CurrentOutputAuthorizationCommand& command)
+  {
+    if (!command.IsTransportValid())
+      return WaylandPendingOutputSuccessorStatus::INVALID;
+
+    const auto kind = ClassifyWaylandPendingOutputSuccessor(command);
+    if (kind == WaylandPendingOutputSuccessorKind::UNSUPPORTED)
+      return WaylandPendingOutputSuccessorStatus::INVALID;
+
+    std::scoped_lock lock(m_mutex);
+    const auto status = EvaluatePendingOutputSuccessorLocked(command);
+    if (status != WaylandPendingOutputSuccessorStatus::ACCEPTED)
+      return status;
+    m_pendingOutputSuccessor = WaylandPendingOutputSuccessor{command, kind};
+    return WaylandPendingOutputSuccessorStatus::ACCEPTED;
+  }
+
+  [[nodiscard]] std::optional<WaylandPendingOutputSuccessor> GetPendingOutputSuccessor() const
+  {
+    std::scoped_lock lock(m_mutex);
+    return m_pendingOutputSuccessor;
+  }
+
+  // No native SDR transition exists yet. This explicit future record only makes the bounded
+  // admission rule testable without treating a pending command as a physical transition.
+  [[nodiscard]] bool RecordSupersessionDivergence(
+      const WaylandOutputSupersessionDivergence& divergence)
+  {
+    if (!divergence.IsValid())
+      return false;
+    std::scoped_lock lock(m_mutex);
+    if (m_closed || !m_current ||
+        !SameWaylandAuthoritativeActiveOutputIdentity(m_current->identity, divergence.priorActive))
+      return false;
+    // The command that named the prior active output cannot own convergence after that output
+    // was superseded. A command already delivered for a different exact authorization remains
+    // eligible; otherwise convergence waits for the successor handoff.
+    if (m_pendingOutputSuccessor &&
+        SameActivationAuthorization(m_pendingOutputSuccessor->command.authorization,
+                                    divergence.priorActive.authorization))
+    {
+      m_pendingOutputSuccessor.reset();
+    }
+    m_supersessionDivergence = divergence;
+    return true;
+  }
+
+  [[nodiscard]] std::optional<WaylandOutputSupersessionDivergence>
+  GetSupersessionDivergence() const
+  {
+    std::scoped_lock lock(m_mutex);
+    return m_supersessionDivergence;
+  }
+
+  [[nodiscard]] std::optional<WaylandPendingOutputSuccessor> GetConvergenceSuccessor() const
+  {
+    std::scoped_lock lock(m_mutex);
+    if (!m_supersessionDivergence || !m_pendingOutputSuccessor ||
+        SameActivationAuthorization(m_pendingOutputSuccessor->command.authorization,
+                                    m_supersessionDivergence->priorActive.authorization))
+      return std::nullopt;
+    return m_pendingOutputSuccessor;
   }
 
   [[nodiscard]] WaylandActiveOutputPromotionStatus ReservePromotion(
@@ -407,6 +546,7 @@ public:
     m_promotionLease.reset();
     m_restorationObligation.reset();
     m_restorationLease.reset();
+    m_supersessionDivergence.reset();
     m_current = candidate;
     return {WaylandActiveOutputPromotionStatus::COMMITTED, retirementAttemptRequired};
   }
@@ -472,6 +612,7 @@ public:
     const bool replacing = m_current.has_value();
     m_restorationObligation.reset();
     m_restorationLease.reset();
+    m_supersessionDivergence.reset();
     m_current = candidate;
     return replacing ? WaylandActiveOutputCommitStatus::REPLACED
                      : WaylandActiveOutputCommitStatus::INSTALLED;
@@ -518,6 +659,7 @@ public:
     const bool replacing = m_current.has_value();
     m_restorationObligation.reset();
     m_restorationLease.reset();
+    m_supersessionDivergence.reset();
     m_current = candidate;
     return replacing ? WaylandActiveOutputCommitStatus::REPLACED
                      : WaylandActiveOutputCommitStatus::INSTALLED;
@@ -532,6 +674,8 @@ public:
     m_promotionLease.reset();
     m_restorationObligation.reset();
     m_restorationLease.reset();
+    m_pendingOutputSuccessor.reset();
+    m_supersessionDivergence.reset();
     work.logicalAuthorityRevoked = m_current.has_value();
     if (m_activePhysical)
     {
@@ -570,6 +714,8 @@ public:
     m_promotionLease.reset();
     m_restorationObligation.reset();
     m_restorationLease.reset();
+    m_pendingOutputSuccessor.reset();
+    m_supersessionDivergence.reset();
     work.logicalAuthorityRevoked = m_current.has_value();
     if (m_activePhysical)
     {
@@ -602,7 +748,7 @@ public:
   {
     std::scoped_lock lock(m_mutex);
     return !m_closed && !m_promotionLease && !m_provisional && !m_restorationObligation &&
-           !HasUnresolvedRetirementLocked();
+           !m_supersessionDivergence && !HasUnresolvedRetirementLocked();
   }
 
   [[nodiscard]] bool RecordNonAuthoritativePhysicalCompletion(
@@ -915,6 +1061,32 @@ private:
     return true;
   }
 
+  [[nodiscard]] WaylandPendingOutputSuccessorStatus EvaluatePendingOutputSuccessorLocked(
+      const KODI::VIDEO::CurrentOutputAuthorizationCommand& command) const
+  {
+    if (m_closed)
+      return WaylandPendingOutputSuccessorStatus::CLOSED;
+    if (!m_pendingOutputSuccessor)
+      return WaylandPendingOutputSuccessorStatus::ACCEPTED;
+
+    const auto& current = m_pendingOutputSuccessor->command;
+    if (command.qualificationGeneration < current.qualificationGeneration ||
+        (command.qualificationGeneration == current.qualificationGeneration &&
+         command.mailboxGeneration < current.mailboxGeneration))
+    {
+      return WaylandPendingOutputSuccessorStatus::STALE;
+    }
+    if (command.qualificationGeneration == current.qualificationGeneration &&
+        command.mailboxGeneration == current.mailboxGeneration)
+    {
+      return current.authorization.IsValid() &&
+                     SameActivationAuthorization(command.authorization, current.authorization)
+                 ? WaylandPendingOutputSuccessorStatus::DUPLICATE
+                 : WaylandPendingOutputSuccessorStatus::STALE;
+    }
+    return WaylandPendingOutputSuccessorStatus::ACCEPTED;
+  }
+
   mutable std::mutex m_mutex;
   std::optional<WaylandAuthoritativeActiveOutputIdentity> m_eligibleCandidate;
   std::optional<WaylandAuthoritativeActiveOutputIdentity> m_promotionLease;
@@ -924,6 +1096,8 @@ private:
   std::vector<RetiringRecord> m_retiring;
   std::optional<WaylandActiveOutputRestorationObligation> m_restorationObligation;
   std::optional<WaylandActiveOutputRestorationLease> m_restorationLease;
+  std::optional<WaylandPendingOutputSuccessor> m_pendingOutputSuccessor;
+  std::optional<WaylandOutputSupersessionDivergence> m_supersessionDivergence;
   uint64_t m_cleanupOwnerIdentity{0};
   bool m_closed{false};
 };

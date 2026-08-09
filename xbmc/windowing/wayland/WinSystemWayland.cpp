@@ -1637,6 +1637,29 @@ void CWinSystemWayland::SubmitSurfaceActivationAuthorization(
     static_cast<void>(m_colorManager->SubmitSurfaceActivationMailbox(authorization));
 }
 
+bool CWinSystemWayland::SubmitCurrentOutputAuthorizationCommand(
+    const KODI::VIDEO::CurrentOutputAuthorizationCommand& command)
+{
+  if (m_colorManager)
+  {
+    const auto status = m_colorManager->SubmitCurrentOutputAuthorizationCommand(command);
+    if (status != KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus::ACCEPTED &&
+        status != KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus::DUPLICATE)
+    {
+      CLog::LogF(LOGWARNING,
+                 "WAYLAND-OUTPUT-COMMAND exact handoff rejected status={} mailbox={} qualification={}",
+                 static_cast<int>(status), command.mailboxGeneration,
+                 command.qualificationGeneration);
+      return false;
+    }
+    return true;
+  }
+  CLog::LogF(LOGWARNING,
+             "WAYLAND-OUTPUT-COMMAND exact handoff unavailable mailbox={} qualification={}",
+             command.mailboxGeneration, command.qualificationGeneration);
+  return false;
+}
+
 std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget>
 CWinSystemWayland::GetImageDescriptionActivationMailboxAuthorityTarget()
 {

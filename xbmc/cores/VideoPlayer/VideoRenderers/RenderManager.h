@@ -405,7 +405,8 @@ protected:
   SchedulerApplicationResult ApplyValidatedSchedulerDecision(
       const KODI::VIDEO::PresentationSchedulerSnapshot& snapshot,
       const KODI::VIDEO::PresentationDecision& decision,
-      std::optional<AuthorityRevocationSnapshot>& revocation);
+      std::optional<AuthorityRevocationSnapshot>& revocation,
+      std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommand>* publishedOutputCommand = nullptr);
   SchedulerApplicationResult EvaluateAndApplySchedulerSnapshot(
       const KODI::VIDEO::PresentationSchedulerSnapshot& snapshot,
       const CClockSync* proposedClockSync = nullptr);
@@ -929,6 +930,9 @@ protected:
   BuildCurrentOutputAuthorizationCommandLocked(const PresentationFrame& frame,
                                                uint64_t timelineGeneration) const;
   KODI::VIDEO::CurrentOutputMailboxResult PublishOutputShadowCommandLocked(
+      const KODI::VIDEO::CurrentOutputAuthorizationCommand& command);
+  std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommand>
+  PublishOutputShadowCommandAndCopyLocked(
       const KODI::VIDEO::CurrentOutputAuthorizationCommand& command);
   void DrainOutputShadowMailbox(const std::function<void()>& afterPreparation = {},
                                 const std::function<void()>& beforeDiagnostic = {});

@@ -107,6 +107,8 @@ public:
   GetSurfaceActivationMailboxAuthorityTarget() override;
   void SubmitSurfaceActivationAuthorization(
       const KODI::VIDEO::OutputPresentationAuthorization& authorization) override;
+  [[nodiscard]] bool SubmitCurrentOutputAuthorizationCommand(
+      const KODI::VIDEO::CurrentOutputAuthorizationCommand& command) override;
   std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget>
   GetImageDescriptionActivationMailboxAuthorityTarget() override;
   std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget>

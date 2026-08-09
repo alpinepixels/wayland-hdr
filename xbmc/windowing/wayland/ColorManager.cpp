@@ -1190,6 +1190,62 @@ WaylandActivationMailboxSubmissionStatus CColorManager::SubmitSurfaceActivationM
   return result;
 }
 
+KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus
+CColorManager::SubmitCurrentOutputAuthorizationCommand(
+    const KODI::VIDEO::CurrentOutputAuthorizationCommand& command)
+{
+  using KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus;
+
+  // The exact command is delivered only after RenderManager made its presentation current and
+  // the output-shadow mailbox assigned its existing identity. The authorization-only API remains
+  // for legacy consumers, but this modern path never reconstructs policy from a side channel.
+  if (!command.IsTransportValid())
+    return CurrentOutputAuthorizationCommandDeliveryStatus::INVALID;
+
+  // Never publish authorization for a command the coordinator already knows is stale. This
+  // lock is deliberately local to the handoff; no coordinator lock is retained while entering
+  // the surface-mailbox target, and no external callback is made while it is held.
+  std::scoped_lock commandLock(m_currentOutputCommandMutex);
+  const auto eligibility =
+      m_activeOutputTransactionCoordinator->ValidatePendingOutputSuccessor(command);
+  if (eligibility != WaylandPendingOutputSuccessorStatus::ACCEPTED)
+  {
+    switch (eligibility)
+    {
+      case WaylandPendingOutputSuccessorStatus::DUPLICATE:
+        return CurrentOutputAuthorizationCommandDeliveryStatus::DUPLICATE;
+      case WaylandPendingOutputSuccessorStatus::STALE:
+        return CurrentOutputAuthorizationCommandDeliveryStatus::STALE;
+      case WaylandPendingOutputSuccessorStatus::CLOSED:
+        return CurrentOutputAuthorizationCommandDeliveryStatus::UNAVAILABLE;
+      case WaylandPendingOutputSuccessorStatus::INVALID:
+        return CurrentOutputAuthorizationCommandDeliveryStatus::INVALID;
+      case WaylandPendingOutputSuccessorStatus::ACCEPTED:
+        break;
+    }
+  }
+
+  const auto activation = SubmitSurfaceActivationMailbox(command.authorization);
+  if (activation != WaylandActivationMailboxSubmissionStatus::ACCEPTED)
+    return CurrentOutputAuthorizationCommandDeliveryStatus::REJECTED;
+
+  const auto status = m_activeOutputTransactionCoordinator->SubmitPendingOutputSuccessor(command);
+  switch (status)
+  {
+    case WaylandPendingOutputSuccessorStatus::ACCEPTED:
+      return CurrentOutputAuthorizationCommandDeliveryStatus::ACCEPTED;
+    case WaylandPendingOutputSuccessorStatus::DUPLICATE:
+      return CurrentOutputAuthorizationCommandDeliveryStatus::DUPLICATE;
+    case WaylandPendingOutputSuccessorStatus::STALE:
+      return CurrentOutputAuthorizationCommandDeliveryStatus::STALE;
+    case WaylandPendingOutputSuccessorStatus::CLOSED:
+      return CurrentOutputAuthorizationCommandDeliveryStatus::UNAVAILABLE;
+    case WaylandPendingOutputSuccessorStatus::INVALID:
+      return CurrentOutputAuthorizationCommandDeliveryStatus::INVALID;
+  }
+  return CurrentOutputAuthorizationCommandDeliveryStatus::INVALID;
+}
+
 std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget>
 CColorManager::GetSurfaceActivationMailboxAuthorityTarget() const
 {
@@ -1456,7 +1512,14 @@ size_t CColorManager::ProcessOutputImageDescriptionPreparationEvents(size_t maxi
 
 bool CColorManager::PrepareForOwnerAdmissionClose(std::chrono::milliseconds timeout)
 {
-  auto work = m_activeOutputTransactionCoordinator->CloseAndExtract();
+  // Serialize closure with complete-command delivery. A delivery either reaches both the surface
+  // mailbox and successor slot before closure extracts them, or sees CLOSED before it can publish
+  // authorization; teardown cannot leave an authorization-only handoff behind.
+  WaylandActiveOutputRevocationWork work;
+  {
+    std::scoped_lock commandLock(m_currentOutputCommandMutex);
+    work = m_activeOutputTransactionCoordinator->CloseAndExtract();
+  }
   static_cast<void>(work);
   // Coordinator closure invalidates every shared restoration lease. Close the independent native
   // endpoint before draining owner tasks as well, so a task that had just passed qualification
@@ -1793,6 +1856,13 @@ WaylandActivationMailboxSubmissionStatus CColorManager::SubmitSurfaceActivationM
     const KODI::VIDEO::OutputPresentationAuthorization& /*authorization*/)
 {
   return WaylandActivationMailboxSubmissionStatus::INVALID;
+}
+
+KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus
+CColorManager::SubmitCurrentOutputAuthorizationCommand(
+    const KODI::VIDEO::CurrentOutputAuthorizationCommand& /*command*/)
+{
+  return KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus::UNAVAILABLE;
 }
 
 std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget>

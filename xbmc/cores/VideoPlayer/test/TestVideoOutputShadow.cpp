@@ -107,6 +107,44 @@ TEST(TestVideoOutputShadow, MailboxQualifiesCommandsAndInvalidatesUndrainedWork)
   EXPECT_FALSE(observer.Coordinator().GetActive());
 }
 
+TEST(TestVideoOutputShadow, PublishedCommandIsImmutableCompleteTransport)
+{
+  CurrentOutputAuthorizationMailbox mailbox;
+  auto produced = Command(17, OutputEncoding::SDR_BT709);
+  const auto authorization = produced.authorization;
+  ASSERT_EQ(mailbox.Publish(produced), CurrentOutputMailboxResult::PUBLISHED);
+
+  // The producer may disappear or mutate its stack copy immediately after publication; the
+  // mailbox keeps the complete command value, including policy and existing mailbox identity.
+  produced.policy.desiredOutput.encoding = OutputEncoding::INVALID;
+  const auto event = mailbox.Peek();
+  ASSERT_TRUE(event);
+  ASSERT_TRUE(event->command);
+  const auto delivered = *event->command;
+  EXPECT_TRUE(delivered.IsTransportValid());
+  EXPECT_EQ(delivered.policy.desiredOutput.encoding, OutputEncoding::SDR_BT709);
+  EXPECT_EQ(delivered.authorization.identity.sequence, authorization.identity.sequence);
+  EXPECT_NE(delivered.mailboxGeneration, 0U);
+  EXPECT_NE(delivered.qualificationGeneration, 0U);
+
+  // A consumer may drain the mailbox after the publisher took its immutable assigned copy. That
+  // copy remains the exact transport command; it must not be re-read from the consumed mailbox.
+  ASSERT_TRUE(mailbox.Consume(*event));
+  EXPECT_FALSE(mailbox.Peek());
+  EXPECT_TRUE(delivered.IsTransportValid());
+  EXPECT_EQ(delivered.mailboxGeneration, event->command->mailboxGeneration);
+
+  ASSERT_EQ(mailbox.Invalidate(), CurrentOutputMailboxResult::INVALIDATED);
+  auto replacement = Command(18, OutputEncoding::PQ_BT2020);
+  ASSERT_EQ(mailbox.Publish(replacement), CurrentOutputMailboxResult::PUBLISHED);
+  ASSERT_TRUE(mailbox.Peek());
+  EXPECT_EQ(mailbox.Peek()->type, CurrentOutputMailboxEventType::INVALIDATION);
+  const auto latest = mailbox.LatestCommand();
+  ASSERT_TRUE(latest);
+  EXPECT_TRUE(latest->IsTransportValid());
+  EXPECT_EQ(latest->authorization.identity.sequence, 18U);
+}
+
 TEST(TestVideoOutputShadow, IdenticalContractsRemainUnchangedWithoutNewPendingGeneration)
 {
   CurrentOutputAuthorizationMailbox mailbox;

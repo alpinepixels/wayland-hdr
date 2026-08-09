@@ -100,6 +100,36 @@ WaylandAuthoritativeActiveOutputSnapshot SdrSnapshot(
           WaylandAuthoritativeActiveOutputState::SDR_UNSET_ACTIVE};
 }
 
+CurrentOutputAuthorizationCommand CurrentOutputCommand(
+    uint64_t sequence = 2,
+    uint64_t mailboxGeneration = 11,
+    uint64_t qualificationGeneration = 1,
+    OutputEncoding encoding = OutputEncoding::PQ_BT2020)
+{
+  CurrentOutputAuthorizationCommand command;
+  command.authorization = {OutputAuthorizationOwner::PRESENTATION,
+                           {1, sequence, 3},
+                           {1, sequence},
+                           5,
+                           6,
+                           7};
+  command.policy.desiredOutput.encoding = encoding;
+  command.policy.desiredOutput.mode =
+      encoding == OutputEncoding::SDR_BT709 ? VideoOutputMode::SDR : VideoOutputMode::HDR_PQ;
+  if (encoding == OutputEncoding::PQ_BT2020)
+  {
+    command.policy.desiredOutput.renderTarget.peakLuminanceNits = 1000.0F;
+    command.policy.desiredOutput.renderTarget.luminanceSource =
+        HdrOutputLuminanceSource::ACTIVE_DISPLAY;
+  }
+  command.policy.rendererGeneration = command.authorization.rendererGeneration;
+  command.policy.displayGeneration = command.authorization.displayGeneration;
+  command.policy.settingsGeneration = command.authorization.settingsGeneration;
+  command.mailboxGeneration = mailboxGeneration;
+  command.qualificationGeneration = qualificationGeneration;
+  return command;
+}
+
 void QualifyActiveCandidate(CWaylandActiveOutputAuthorityTarget& target,
                             const WaylandActivationReceiverQualification& qualification)
 {
@@ -426,6 +456,17 @@ struct HasRestorationGenerationMember<T, std::void_t<decltype(&T::restorationGen
   : std::true_type
 {
 };
+
+template<typename T, typename = void>
+struct HasHandoffGenerationMember : std::false_type
+{
+};
+
+template<typename T>
+struct HasHandoffGenerationMember<T, std::void_t<decltype(&T::handoffGeneration)>>
+  : std::true_type
+{
+};
 } // namespace
 
 TEST(TestWaylandActiveOutputAuthorityTarget, ModelIntroducesNoUnqualifiedGenerationDomain)
@@ -436,7 +477,122 @@ TEST(TestWaylandActiveOutputAuthorityTarget, ModelIntroducesNoUnqualifiedGenerat
                 WaylandAuthoritativeActiveOutputSnapshot>::value);
   static_assert(!HasRestorationGenerationMember<
                 WaylandActiveOutputRestorationLease>::value);
+  static_assert(!HasHandoffGenerationMember<WaylandPendingOutputSuccessor>::value);
   EXPECT_TRUE(std::is_copy_constructible_v<WaylandAuthoritativeActiveOutputSnapshot>);
+}
+
+TEST(TestWaylandActiveOutputAuthorityTarget,
+     CurrentOutputCommandKeepsAuthorizationAndPolicyAsOneExactTransport)
+{
+  const auto command = CurrentOutputCommand(22, 41, 7, OutputEncoding::SDR_BT709);
+  ASSERT_TRUE(command.IsTransportValid());
+  EXPECT_TRUE(SameActivationAuthorization(command.authorization,
+                                          CurrentOutputCommand(22, 41, 7,
+                                                               OutputEncoding::SDR_BT709)
+                                              .authorization));
+  EXPECT_EQ(command.policy.desiredOutput.encoding, OutputEncoding::SDR_BT709);
+  EXPECT_EQ(ClassifyWaylandPendingOutputSuccessor(command),
+            WaylandPendingOutputSuccessorKind::SDR_UNSET);
+  EXPECT_EQ(ClassifyWaylandPendingOutputSuccessor(
+                CurrentOutputCommand(23, 42, 7, OutputEncoding::PQ_BT2020)),
+            WaylandPendingOutputSuccessorKind::HDR_IMAGE_DESCRIPTION);
+}
+
+TEST(TestWaylandActiveOutputAuthorityTarget,
+     PendingSuccessorUsesExistingMailboxIdentityForReplacementAndStaleRejection)
+{
+  CWaylandActiveOutputTransactionCoordinator coordinator;
+  const auto first = CurrentOutputCommand(2, 11, 1, OutputEncoding::SDR_BT709);
+  ASSERT_EQ(coordinator.SubmitPendingOutputSuccessor(first),
+            WaylandPendingOutputSuccessorStatus::ACCEPTED);
+  EXPECT_EQ(coordinator.SubmitPendingOutputSuccessor(first),
+            WaylandPendingOutputSuccessorStatus::DUPLICATE);
+
+  const auto newer = CurrentOutputCommand(3, 12, 1, OutputEncoding::PQ_BT2020);
+  ASSERT_EQ(coordinator.SubmitPendingOutputSuccessor(newer),
+            WaylandPendingOutputSuccessorStatus::ACCEPTED);
+  const auto stored = coordinator.GetPendingOutputSuccessor();
+  ASSERT_TRUE(stored);
+  EXPECT_EQ(stored->command.mailboxGeneration, newer.mailboxGeneration);
+  EXPECT_TRUE(SameActivationAuthorization(stored->command.authorization, newer.authorization));
+  EXPECT_EQ(stored->kind, WaylandPendingOutputSuccessorKind::HDR_IMAGE_DESCRIPTION);
+
+  EXPECT_EQ(coordinator.SubmitPendingOutputSuccessor(first),
+            WaylandPendingOutputSuccessorStatus::STALE);
+  const auto stillNewer = coordinator.GetPendingOutputSuccessor();
+  ASSERT_TRUE(stillNewer);
+  EXPECT_EQ(stillNewer->command.mailboxGeneration, newer.mailboxGeneration);
+}
+
+TEST(TestWaylandActiveOutputAuthorityTarget,
+     StalePendingSuccessorPreflightDoesNotMutateTheCurrentCommand)
+{
+  CWaylandActiveOutputTransactionCoordinator coordinator;
+  const auto current = CurrentOutputCommand(2, 12, 1);
+  const auto stale = CurrentOutputCommand(1, 11, 1);
+  ASSERT_EQ(coordinator.SubmitPendingOutputSuccessor(current),
+            WaylandPendingOutputSuccessorStatus::ACCEPTED);
+
+  EXPECT_EQ(coordinator.ValidatePendingOutputSuccessor(stale),
+            WaylandPendingOutputSuccessorStatus::STALE);
+  const auto pending = coordinator.GetPendingOutputSuccessor();
+  ASSERT_TRUE(pending);
+  EXPECT_TRUE(SameActivationAuthorization(pending->command.authorization, current.authorization));
+  EXPECT_EQ(pending->command.mailboxGeneration, current.mailboxGeneration);
+  EXPECT_EQ(pending->command.qualificationGeneration, current.qualificationGeneration);
+}
+
+TEST(TestWaylandActiveOutputAuthorityTarget, ClosingCoordinatorInvalidatesPendingSuccessor)
+{
+  CWaylandActiveOutputTransactionCoordinator coordinator;
+  const auto command = CurrentOutputCommand(2, 11, 1, OutputEncoding::SDR_BT709);
+  ASSERT_EQ(coordinator.SubmitPendingOutputSuccessor(command),
+            WaylandPendingOutputSuccessorStatus::ACCEPTED);
+  static_cast<void>(coordinator.CloseAndExtract());
+  EXPECT_FALSE(coordinator.GetPendingOutputSuccessor());
+  EXPECT_EQ(coordinator.SubmitPendingOutputSuccessor(command),
+            WaylandPendingOutputSuccessorStatus::CLOSED);
+}
+
+TEST(TestWaylandActiveOutputAuthorityTarget,
+     SupersessionDivergenceBlocksAdmissionUntilAnExactSuccessorIsAvailable)
+{
+  CWaylandActiveOutputTransactionCoordinator coordinator;
+  const auto activeQualification = TicketQualification();
+  ASSERT_TRUE(coordinator.QualifyCandidate(activeQualification,
+                                           WaylandActivationReceiverStatus::READY));
+  ASSERT_EQ(coordinator.CommitLogicalModel(ActiveSnapshot(activeQualification), activeQualification,
+                                           WaylandActivationMutationOutcome::AUTHORITATIVE_SUCCESS),
+            WaylandActiveOutputCommitStatus::INSTALLED);
+
+  auto priorCommand = CurrentOutputCommand(2, 12, 1, OutputEncoding::PQ_BT2020);
+  priorCommand.authorization = activeQualification.authorization;
+  priorCommand.policy.rendererGeneration = priorCommand.authorization.rendererGeneration;
+  priorCommand.policy.displayGeneration = priorCommand.authorization.displayGeneration;
+  priorCommand.policy.settingsGeneration = priorCommand.authorization.settingsGeneration;
+  ASSERT_EQ(coordinator.SubmitPendingOutputSuccessor(priorCommand),
+            WaylandPendingOutputSuccessorStatus::ACCEPTED);
+
+  const WaylandOutputSupersessionDivergence divergence{
+      WaylandOutputPhysicalDivergenceKind::SDR_UNSET_SUPERSEDED,
+      MakeWaylandAuthoritativeActiveOutputIdentity(activeQualification)};
+  ASSERT_TRUE(coordinator.RecordSupersessionDivergence(divergence));
+  EXPECT_FALSE(coordinator.CanStartPhysicalCandidate());
+  EXPECT_FALSE(coordinator.GetPendingOutputSuccessor());
+  EXPECT_FALSE(coordinator.GetConvergenceSuccessor());
+
+  const auto successor = CurrentOutputCommand(4, 13, 2, OutputEncoding::SDR_BT709);
+  ASSERT_EQ(coordinator.SubmitPendingOutputSuccessor(successor),
+            WaylandPendingOutputSuccessorStatus::ACCEPTED);
+  const auto convergence = coordinator.GetConvergenceSuccessor();
+  ASSERT_TRUE(convergence);
+  EXPECT_TRUE(SameActivationAuthorization(convergence->command.authorization,
+                                          successor.authorization));
+  EXPECT_EQ(convergence->kind, WaylandPendingOutputSuccessorKind::SDR_UNSET);
+
+  static_cast<void>(coordinator.RevokeTransaction());
+  EXPECT_FALSE(coordinator.GetPendingOutputSuccessor());
+  EXPECT_FALSE(coordinator.GetSupersessionDivergence());
 }
 
 TEST(TestWaylandActivationMailboxAuthorityTarget,

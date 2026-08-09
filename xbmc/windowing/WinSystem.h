@@ -33,6 +33,7 @@ class IVideoAuthorityDeferredTarget;
 class IOutputImageDescriptionPreparationPlatform;
 struct VideoOutputColorState;
 struct OutputPresentationAuthorization;
+struct CurrentOutputAuthorizationCommand;
 }
 
 struct RESOLUTION_WHR
@@ -228,6 +229,13 @@ public:
   virtual void SubmitSurfaceActivationAuthorization(
       const KODI::VIDEO::OutputPresentationAuthorization& authorization)
   {
+  }
+  // Modern Wayland output transitions receive one immutable command rather
+  // than independently ordered authorization and policy updates.
+  [[nodiscard]] virtual bool SubmitCurrentOutputAuthorizationCommand(
+      const KODI::VIDEO::CurrentOutputAuthorizationCommand& command)
+  {
+    return false;
   }
   virtual std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget>
   GetImageDescriptionActivationMailboxAuthorityTarget()

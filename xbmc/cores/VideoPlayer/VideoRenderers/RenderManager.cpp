@@ -99,6 +99,7 @@ bool HasSameOutputAdapterPreparation(
          left.gui.sdrReferenceWhiteNits == right.gui.sdrReferenceWhiteNits &&
          left.gui.range == right.gui.range && left.gui.nativeHlg == right.gui.nativeHlg;
 }
+
 } // namespace
 
 void CRenderManager::CClockSync::Reset()
@@ -3145,6 +3146,21 @@ KODI::VIDEO::CurrentOutputMailboxResult CRenderManager::PublishOutputShadowComma
   return result;
 }
 
+std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommand>
+CRenderManager::PublishOutputShadowCommandAndCopyLocked(
+    const KODI::VIDEO::CurrentOutputAuthorizationCommand& command)
+{
+  std::unique_lock shadowLock(m_outputShadowMutex);
+  const auto result = m_outputAuthorizationMailbox.Publish(command);
+  if (result == KODI::VIDEO::CurrentOutputMailboxResult::GENERATION_EXHAUSTED)
+  {
+    m_outputShadowDeferredDiagnostics |= OUTPUT_SHADOW_MAILBOX_EXHAUSTED;
+    return std::nullopt;
+  }
+
+  return m_outputAuthorizationMailbox.LatestCommand();
+}
+
 void CRenderManager::DrainOutputShadowMailbox(const std::function<void()>& afterPreparation,
                                               const std::function<void()>& beforeDiagnostic)
 {
@@ -4896,7 +4912,8 @@ std::optional<KODI::VIDEO::PresentationSchedulerSnapshot> CRenderManager::
 CRenderManager::SchedulerApplicationResult CRenderManager::ApplyValidatedSchedulerDecision(
     const KODI::VIDEO::PresentationSchedulerSnapshot& snapshot,
     const KODI::VIDEO::PresentationDecision& decision,
-    std::optional<AuthorityRevocationSnapshot>& revocation)
+    std::optional<AuthorityRevocationSnapshot>& revocation,
+    std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommand>* publishedOutputCommand)
 {
   using namespace KODI::VIDEO;
 
@@ -5387,7 +5404,10 @@ CRenderManager::SchedulerApplicationResult CRenderManager::ApplyValidatedSchedul
                KODI::VIDEO::VideoAuthorityRevocationScope::OUTPUT_SHADOW |
                KODI::VIDEO::VideoAuthorityRevocationScope::OUTPUT_TRANSITION});
     }
-    static_cast<void>(PublishOutputShadowCommandLocked(*command));
+    if (publishedOutputCommand)
+      *publishedOutputCommand = PublishOutputShadowCommandAndCopyLocked(*command);
+    else
+      static_cast<void>(PublishOutputShadowCommandLocked(*command));
   }
   if (snapshot.playback.mode == PresentationPlaybackMode::FORCED_PRESENTATION)
     m_forceNext = false;
@@ -5418,19 +5438,20 @@ CRenderManager::SchedulerApplicationResult CRenderManager::ApplySchedulerDecisio
   // as scheduler revalidation and authoritative presentation application.
   std::unique_lock presentationLock(m_presentlock);
   std::optional<AuthorityRevocationSnapshot> revocation;
+  std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommand> currentOutputCommand;
 
   const SchedulerApplicationResult result =
-      ApplyValidatedSchedulerDecision(snapshot, decision, revocation);
-  std::optional<KODI::VIDEO::OutputPresentationAuthorization> surfaceActivationAuthorization;
+      ApplyValidatedSchedulerDecision(snapshot, decision, revocation, &currentOutputCommand);
   std::optional<KODI::VIDEO::OutputImageDescriptionPreparationCommand> preparationCommand;
   if (result == SchedulerApplicationResult::APPLIED)
   {
-    if (const auto current = BuildCurrentOutputAuthorizationCommandLocked(
-            GetCurrentPresentation(), m_dvdClock.GetTimingSnapshot().timelineGeneration))
-    {
-      surfaceActivationAuthorization = current->authorization;
-    }
     preparationCommand = BuildOutputImageDescriptionPreparationCommandLocked();
+  }
+  else
+  {
+    // A mailbox copy is only a transport candidate until the full presentation transition has
+    // passed ownership validation. Never hand it to Wayland after a rejected transition.
+    currentOutputCommand.reset();
   }
   const bool acceptedNoAction =
       result == SchedulerApplicationResult::NO_ACTION &&
@@ -5447,10 +5468,18 @@ CRenderManager::SchedulerApplicationResult CRenderManager::ApplySchedulerDecisio
   presentationLock.unlock();
   if (revocation)
     ExecuteAuthorityRevocationFanoutUnlocked(*revocation);
-  if (surfaceActivationAuthorization)
+  if (currentOutputCommand)
   {
     if (auto* winSystem = CServiceBroker::GetWinSystem())
-      winSystem->SubmitSurfaceActivationAuthorization(*surfaceActivationAuthorization);
+    {
+      if (!winSystem->SubmitCurrentOutputAuthorizationCommand(*currentOutputCommand))
+      {
+        CLog::LogF(LOGWARNING,
+                   "RENDER-OUTPUT-COMMAND exact handoff unavailable mailbox={} qualification={}",
+                   currentOutputCommand->mailboxGeneration,
+                   currentOutputCommand->qualificationGeneration);
+      }
+    }
   }
   if (preparationCommand)
     DispatchOutputImageDescriptionPreparation(*preparationCommand);

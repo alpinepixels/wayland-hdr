@@ -6,6 +6,7 @@
 #pragma once
 
 #include "VideoOutputContractBuilder.h"
+#include "VideoColorRenderExecution.h"
 
 #include <cstdint>
 #include <optional>
@@ -22,6 +23,29 @@ struct CurrentOutputAuthorizationCommand
   std::optional<VideoOutputAdapterPreparation> preparation;
   uint64_t mailboxGeneration{0};
   uint64_t qualificationGeneration{0};
+
+  // A command crosses the RenderManager/window-system boundary only after the
+  // output-shadow mailbox has assigned its existing exact generations.  The
+  // policy and authorization stay together; callers must not reconstruct one
+  // from a separate asynchronous path.
+  [[nodiscard]] bool IsTransportValid() const
+  {
+    return authorization.IsValid() && IsVideoColorOutputStateValid(policy.desiredOutput) &&
+           policy.rendererGeneration == authorization.rendererGeneration &&
+           policy.displayGeneration == authorization.displayGeneration &&
+           policy.settingsGeneration == authorization.settingsGeneration &&
+           mailboxGeneration != 0 && qualificationGeneration != 0;
+  }
+};
+
+enum class CurrentOutputAuthorizationCommandDeliveryStatus
+{
+  ACCEPTED,
+  DUPLICATE,
+  STALE,
+  REJECTED,
+  UNAVAILABLE,
+  INVALID,
 };
 
 enum class CurrentOutputMailboxEventType
@@ -50,6 +74,10 @@ class CurrentOutputAuthorizationMailbox
 public:
   [[nodiscard]] CurrentOutputMailboxResult Publish(CurrentOutputAuthorizationCommand command);
   [[nodiscard]] CurrentOutputMailboxResult Invalidate();
+  // Unlike Peek(), this exposes the exact latest command even while a prior invalidation is still
+  // pending for the shadow observer. It is used only by the publisher to copy its just-assigned
+  // transport command before releasing the mailbox lock.
+  [[nodiscard]] std::optional<CurrentOutputAuthorizationCommand> LatestCommand() const;
   [[nodiscard]] std::optional<CurrentOutputMailboxEvent> Peek() const;
   [[nodiscard]] bool Matches(const CurrentOutputMailboxEvent& event) const;
   [[nodiscard]] bool Consume(const CurrentOutputMailboxEvent& event);
