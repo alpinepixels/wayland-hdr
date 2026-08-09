@@ -136,6 +136,11 @@ public:
     return false;
   }
 
+  bool RestoreOnOwnerThread() override
+  {
+    return false;
+  }
+
   void DestroyOnOwnerThread() override
   {
     ++m_facts->destroyCount;

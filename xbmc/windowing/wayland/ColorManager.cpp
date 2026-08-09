@@ -22,6 +22,7 @@
 #include "windowing/WinSystem.h"
 
 #include <algorithm>
+#include <mutex>
 #include <optional>
 
 #ifdef HAS_WAYLAND_COLOR_MANAGEMENT
@@ -83,6 +84,76 @@ constexpr double COLOR_FACTOR = 1'000'000.0;
 constexpr double MIN_LUM_FACTOR = 10'000.0;
 
 } // namespace
+
+class KODI::WINDOWING::WAYLAND::CColorManager::CWaylandColorManagementSurfaceRestorationTarget
+{
+public:
+  void SetSurface(wayland::color_management_surface_v1_t surface)
+  {
+    std::scoped_lock lock(m_mutex);
+    if (!m_closed)
+      m_surface = std::move(surface);
+  }
+
+  void ClearSurface()
+  {
+    std::scoped_lock lock(m_mutex);
+    m_surface = {};
+  }
+
+  void Close()
+  {
+    std::scoped_lock lock(m_mutex);
+    m_closed = true;
+    m_surface = {};
+  }
+
+  [[nodiscard]] bool Attach(WaylandImageDescriptionNativeAttachment nativeAttachment) const
+  {
+    if (!nativeAttachment)
+      return false;
+    wayland::color_management_surface_v1_t surface;
+    {
+      std::scoped_lock lock(m_mutex);
+      if (m_closed || !m_surface)
+        return false;
+      surface = m_surface;
+    }
+    try
+    {
+      return nativeAttachment(surface, wayland::color_manager_v1_render_intent::perceptual);
+    }
+    catch (...)
+    {
+      return false;
+    }
+  }
+
+  [[nodiscard]] bool Unset() const
+  {
+    wayland::color_management_surface_v1_t surface;
+    {
+      std::scoped_lock lock(m_mutex);
+      if (m_closed || !m_surface)
+        return false;
+      surface = m_surface;
+    }
+    try
+    {
+      surface.unset_image_description();
+      return true;
+    }
+    catch (...)
+    {
+      return false;
+    }
+  }
+
+private:
+  mutable std::mutex m_mutex;
+  wayland::color_management_surface_v1_t m_surface;
+  bool m_closed{false};
+};
 
 KODI::WINDOWING::WAYLAND::WaylandColorCapabilityFeature KODI::WINDOWING::WAYLAND::
     NormalizeCapabilityFeature(wayland::color_manager_v1_feature feature)
@@ -582,6 +653,8 @@ std::string_view KODI::WINDOWING::WAYLAND::WaylandActivationMutationOutcomeName(
       return "PHYSICALLY_COMPLETED_NON_AUTHORITATIVE"sv;
     case WaylandActivationMutationOutcome::AUTHORITATIVE_SUCCESS:
       return "AUTHORITATIVE_SUCCESS"sv;
+    case WaylandActivationMutationOutcome::RESTORATION_SUCCEEDED:
+      return "RESTORATION_SUCCEEDED"sv;
     case WaylandActivationMutationOutcome::MUTATION_FAILED:
       return "MUTATION_FAILED"sv;
     case WaylandActivationMutationOutcome::DUPLICATE:
@@ -767,8 +840,8 @@ CColorManager::CColorManager(CConnection& connection,
 {
   const auto revokeCurrentActivationExecution = [this]()
   {
-    RevokeWaylandActivationExecution(m_currentActivationAuthorizationState,
-                                     m_activationMutationTicketTracker);
+    RevokeWaylandActivationExecution(*m_currentActivationAuthorizationState,
+                                     *m_activationMutationTicketTracker);
   };
 
   std::static_pointer_cast<CWaylandActivationMailboxAuthorityTarget>(
@@ -783,6 +856,8 @@ CColorManager::CColorManager(CConnection& connection,
       m_preparationOwner->GetSnapshot().ownerIdentity);
   m_preparationOwnerExecutor =
       std::make_shared<CWaylandImageDescriptionOwnerExecutorAdapter>();
+  m_restorationSurfaceTarget =
+      std::make_shared<CWaylandColorManagementSurfaceRestorationTarget>();
   m_preparationPlatform =
       CWaylandImageDescriptionPreparationPlatform::Create(m_preparationOwner);
   m_preparationPlatform->SetPhysicalCandidateAdmission(
@@ -838,7 +913,9 @@ void CColorManager::OnColorManagerAdded(uint32_t name, wayland::proxy_t&& proxy)
              WaylandImageDescriptionNativeAttachment nativeAttachment)
       {
         return AttachCurrentImageDescriptionOnOwnerThread(preparation, std::move(nativeAttachment));
-      });
+      },
+      [target = m_restorationSurfaceTarget](WaylandImageDescriptionNativeAttachment nativeAttachment)
+      { return target && target->Attach(std::move(nativeAttachment)); });
   if (m_preparationProtocolFactory)
   {
     m_preparationBackend = std::make_unique<CWaylandImageDescriptionPreparationBackend>(
@@ -882,6 +959,10 @@ void CColorManager::OnColorManagerRemoved(uint32_t name)
   m_preparationFactory.reset();
   m_preparationBackend.reset();
   m_preparationProtocolFactory.reset();
+  // A shared queued restoration task may outlive this manager callback. Removing the binding
+  // makes the native surface endpoint fail closed before the old color-manager proxy is released.
+  if (m_restorationSurfaceTarget)
+    m_restorationSurfaceTarget->ClearSurface();
 
   if (IsWaylandColorCapabilityLoss(previous, status) && m_capabilityLossHandler)
     m_capabilityLossHandler();
@@ -891,6 +972,8 @@ CColorManager::~CColorManager()
 {
   if (!PrepareForOwnerAdmissionClose(std::chrono::seconds{2}))
     CLog::Log(LOGERROR, "WAYLAND-PREPARATION owner admission close has unresolved cleanup");
+  if (m_restorationSurfaceTarget)
+    m_restorationSurfaceTarget->Close();
   UnsetSurface();
   if (m_preparationPlatform)
     m_preparationPlatform->UnbindFactory(m_preparationFactory.get());
@@ -913,18 +996,18 @@ CColorManager::~CColorManager()
 bool CColorManager::QueryCurrentOutputImageDescription(uint64_t outputLifetimeGeneration)
 {
   if (!m_output ||
-      !m_currentOutputCapabilityQueryState.IsCurrentOutputLifetime(outputLifetimeGeneration))
+      !m_currentOutputCapabilityQueryState->IsCurrentOutputLifetime(outputLifetimeGeneration))
     return false;
 
   const auto queryGeneration =
-      m_currentOutputCapabilityQueryState.BeginQuery(outputLifetimeGeneration);
+      m_currentOutputCapabilityQueryState->BeginQuery(outputLifetimeGeneration);
   if (!queryGeneration)
     return false;
 
   m_outputImageDescription = m_output.get_image_description();
   if (!m_outputImageDescription)
   {
-    static_cast<void>(m_currentOutputCapabilityQueryState.MarkFailed(
+    static_cast<void>(m_currentOutputCapabilityQueryState->MarkFailed(
         outputLifetimeGeneration, *queryGeneration));
     if (m_capabilityLossHandler)
       m_capabilityLossHandler();
@@ -934,7 +1017,7 @@ bool CColorManager::QueryCurrentOutputImageDescription(uint64_t outputLifetimeGe
   m_outputImageDescription.on_ready() =
       [this, outputLifetimeGeneration, queryGeneration = *queryGeneration](uint32_t)
   {
-    if (!m_currentOutputCapabilityQueryState.MarkReady(
+    if (!m_currentOutputCapabilityQueryState->MarkReady(
             outputLifetimeGeneration, queryGeneration))
       return;
     CLog::Log(LOGDEBUG,
@@ -946,7 +1029,7 @@ bool CColorManager::QueryCurrentOutputImageDescription(uint64_t outputLifetimeGe
       [this, outputLifetimeGeneration, queryGeneration = *queryGeneration](
           wayland::image_description_v1_cause, const std::string& message)
   {
-    if (!m_currentOutputCapabilityQueryState.MarkFailed(
+    if (!m_currentOutputCapabilityQueryState->MarkFailed(
             outputLifetimeGeneration, queryGeneration))
       return;
     CLog::Log(LOGWARNING,
@@ -1000,7 +1083,7 @@ bool CColorManager::SetOutput(uint32_t outputGlobalName, const wayland::output_t
 
     m_output.on_image_description_changed() = [this, outputLifetimeGeneration]
     {
-      if (!m_currentOutputCapabilityQueryState.IsCurrentOutputLifetime(
+      if (!m_currentOutputCapabilityQueryState->IsCurrentOutputLifetime(
               outputLifetimeGeneration))
         return;
       if (m_outputChangeHandler)
@@ -1020,14 +1103,14 @@ bool CColorManager::SetOutput(uint32_t outputGlobalName, const wayland::output_t
   { return QueryCurrentOutputImageDescription(outputLifetimeGeneration); };
 
   return RouteWaylandCurrentOutputCapabilityQuery(
-      m_currentOutputCapabilityQueryState, outputGlobalName, actions);
+      *m_currentOutputCapabilityQueryState, outputGlobalName, actions);
 }
 
 bool CColorManager::UnsetOutput(uint32_t outputGlobalName)
 {
-  m_currentActivationAuthorizationState.Clear();
-  const auto previous = m_currentOutputCapabilityQueryState.GetSnapshot();
-  if (!m_currentOutputCapabilityQueryState.ClearOutput(outputGlobalName))
+  m_currentActivationAuthorizationState->Clear();
+  const auto previous = m_currentOutputCapabilityQueryState->GetSnapshot();
+  if (!m_currentOutputCapabilityQueryState->ClearOutput(outputGlobalName))
     return false;
 
   m_outputImageDescription = {};
@@ -1043,7 +1126,7 @@ bool CColorManager::UnsetOutput(uint32_t outputGlobalName)
 WaylandCurrentOutputCapabilityQuerySnapshot
 CColorManager::GetCurrentOutputCapabilityQuerySnapshot() const
 {
-  return m_currentOutputCapabilityQueryState.GetSnapshot();
+  return m_currentOutputCapabilityQueryState->GetSnapshot();
 }
 
 void CColorManager::SetSurface(const wayland::surface_t& surface)
@@ -1060,11 +1143,17 @@ void CColorManager::SetSurface(const wayland::surface_t& surface)
     CLog::Log(LOGERROR, "WAYLAND-PREPARATION failed to establish surface lifetime");
     m_colorManagementSurface = {};
   }
+  else if (m_restorationSurfaceTarget)
+  {
+    m_restorationSurfaceTarget->SetSurface(m_colorManagementSurface);
+  }
 }
 
 void CColorManager::UnsetSurface()
 {
-  m_currentActivationAuthorizationState.Clear();
+  m_currentActivationAuthorizationState->Clear();
+  if (m_restorationSurfaceTarget)
+    m_restorationSurfaceTarget->ClearSurface();
   if (m_preparationOwner && !m_preparationOwner->EndSurfaceLifetime())
     CLog::Log(LOGERROR, "WAYLAND-PREPARATION surface retirement remains unresolved");
 
@@ -1089,7 +1178,7 @@ WaylandActivationMailboxSubmissionStatus CColorManager::SubmitSurfaceActivationM
   const auto result =
       SubmitWaylandSurfaceActivationMailbox(m_preparationOwner, mailbox, output, authorization);
   if (result == WaylandActivationMailboxSubmissionStatus::ACCEPTED)
-    static_cast<void>(m_currentActivationAuthorizationState.Publish(authorization));
+    static_cast<void>(m_currentActivationAuthorizationState->Publish(authorization));
   const auto snapshot = mailbox ? mailbox->GetMailboxSnapshot() : WaylandActivationMailboxSnapshot{};
 
   CLog::LogF(LOGDEBUG,
@@ -1131,6 +1220,100 @@ CColorManager::GetOutputImageDescriptionPreparationPlatform() const
   return m_preparationPlatform;
 }
 
+void CColorManager::ScheduleQualifiedLkgRestoration(
+    const WaylandAuthoritativeActiveOutputIdentity& rejectedCandidate)
+{
+  const auto active = m_activeOutputTransactionCoordinator->GetSnapshot();
+  const auto obligation = m_activeOutputTransactionCoordinator->GetRestorationObligation();
+  if (!active || !active->IsValid() || !obligation ||
+      !SameWaylandAuthoritativeActiveOutputIdentity(obligation->physicalCandidate,
+                                                     rejectedCandidate) ||
+      !SameWaylandAuthoritativeActiveOutputIdentity(obligation->priorActive, active->identity) ||
+      !m_preparationOwnerExecutor || !m_restorationTaskBarrier)
+  {
+    return;
+  }
+
+  const auto operation = active->state == WaylandAuthoritativeActiveOutputState::IMAGE_DESCRIPTION_ACTIVE
+                             ? WaylandActivationMutationOperation::HDR_LKG_RESTORATION
+                             : WaylandActivationMutationOperation::SDR_UNSET_RESTORATION;
+  const WaylandOutputMutationQualification qualification{operation, active->identity};
+  WaylandActiveOutputRestorationLease lease;
+  if (m_activeOutputTransactionCoordinator->ClaimRestoration(qualification, lease) !=
+      WaylandActiveOutputRestorationClaimStatus::CLAIMED)
+  {
+    return;
+  }
+
+  CWaylandImageDescriptionRestorationReference hdrReference;
+  if (operation == WaylandActivationMutationOperation::HDR_LKG_RESTORATION)
+  {
+    const auto reference =
+        m_activeOutputTransactionCoordinator->AcquireHdrRestorationReference(lease, qualification);
+    if (!reference)
+    {
+      static_cast<void>(m_activeOutputTransactionCoordinator->ReleaseRestorationLease(lease));
+      return;
+    }
+    hdrReference = *reference;
+  }
+
+  // The owner-thread task captures only shared coordinator/ticket/native-target state and the
+  // immutable lease. It never captures CColorManager.
+  const auto nativeMutation =
+      operation == WaylandActivationMutationOperation::HDR_LKG_RESTORATION
+          ? CWaylandActiveOutputPreNativeRestorationTaskBarrier::NativeMutationHook{
+                [reference = std::move(hdrReference)]() mutable
+                { return reference.IsValid() && reference.RestoreOnOwnerThread(); }}
+          : CWaylandActiveOutputPreNativeRestorationTaskBarrier::NativeMutationHook{
+                [target = m_restorationSurfaceTarget]() { return target && target->Unset(); }};
+  const auto candidateGeneration = rejectedCandidate.GetPreparedResourceGeneration();
+  const auto surfaceMailbox = std::static_pointer_cast<CWaylandActivationMailboxAuthorityTarget>(
+      m_surfaceActivationMailboxAuthorityTarget);
+  const auto currentQualification =
+      [qualification, surfaceMailbox, owner = m_preparationOwner,
+       outputState = m_currentOutputCapabilityQueryState,
+       authorizationState = m_currentActivationAuthorizationState]()
+      {
+        if (!surfaceMailbox || !owner || !outputState || !authorizationState)
+          return WaylandOutputMutationQualification{};
+        const auto surface = surfaceMailbox->GetMailboxSnapshot();
+        const auto ownerSnapshot = owner->GetSnapshot();
+        const auto output = outputState->GetSnapshot();
+        const auto authorization = authorizationState->GetSnapshot();
+        const auto& identity = qualification.activeIdentity;
+        if (!surface.currentRequest || !authorization ||
+            surface.lastMailboxRequestGeneration != identity.surfaceMailboxRequestGeneration ||
+            ownerSnapshot.surfaceLifetimeToken != identity.surfaceLifetimeToken ||
+            ownerSnapshot.bindingGeneration != identity.bindingGeneration ||
+            output.outputLifetimeGeneration != identity.outputLifetimeGeneration ||
+            !SameActivationAuthorization(*authorization, identity.authorization))
+        {
+          return WaylandOutputMutationQualification{};
+        }
+        return qualification;
+      };
+  const auto terminal =
+      CWaylandActiveOutputPreNativeRestorationTaskBarrier::RestorationTerminalHook{
+          [owner = std::weak_ptr<CWaylandImageDescriptionPreparationOwner>{m_preparationOwner},
+           candidateGeneration](WaylandActivationMutationOutcome outcome)
+          {
+            if (outcome != WaylandActivationMutationOutcome::RESTORATION_SUCCEEDED)
+              return;
+            if (const auto locked = owner.lock())
+              static_cast<void>(locked->RetireExactPreparation(candidateGeneration));
+          }};
+  const auto status = m_restorationTaskBarrier->EnqueueNative(
+      m_preparationOwnerExecutor, m_activeOutputTransactionCoordinator,
+      m_activationMutationTicketTracker, lease, std::move(currentQualification),
+      std::move(nativeMutation), terminal);
+  if (status != WaylandActiveOutputPreNativeRestorationTaskStatus::QUEUED)
+  {
+    CLog::LogF(LOGWARNING, "WAYLAND-RESTORATION owner-task admission failed status={}",
+               static_cast<int>(status));
+  }
+}
+
 bool CColorManager::AttachCurrentImageDescriptionOnOwnerThread(
     const WaylandImageDescriptionPreparationSnapshot& preparation,
     WaylandImageDescriptionNativeAttachment nativeAttachment)
@@ -1157,7 +1340,8 @@ bool CColorManager::AttachCurrentImageDescriptionOnOwnerThread(
       [imageMailbox]() { return imageMailbox->GetMailboxSnapshot(); },
       [owner = m_preparationOwner]() { return owner->GetSnapshot(); },
       [this]() { return GetCurrentOutputCapabilityQuerySnapshot(); },
-      [this]() { return m_currentActivationAuthorizationState.GetSnapshot(); },
+      [authorizationState = m_currentActivationAuthorizationState]()
+      { return authorizationState->GetSnapshot(); },
   };
 
   const auto candidateExecution = SnapshotActivationExecution(providers);
@@ -1166,12 +1350,12 @@ bool CColorManager::AttachCurrentImageDescriptionOnOwnerThread(
       QualifyActivationExecutionSnapshot(candidateExecution, preparation)));
 
   const auto execution = ExecuteWaylandImageDescriptionActivation(
-      providers, preparation, m_activationMutationTicketTracker, true,
+      providers, preparation, *m_activationMutationTicketTracker, true,
       [this, nativeAttachment = std::move(nativeAttachment), renderIntent]() mutable
       { return nativeAttachment(m_colorManagementSurface, renderIntent); });
 
   const auto ticket = execution.ticketId != 0
-                          ? m_activationMutationTicketTracker.GetSnapshot(execution.ticketId)
+                          ? m_activationMutationTicketTracker->GetSnapshot(execution.ticketId)
                           : std::nullopt;
   CLog::Log(LOGDEBUG, "{}", FormatWaylandActivationTicketDiagnostic(execution, ticket));
 
@@ -1230,11 +1414,13 @@ bool CColorManager::AttachCurrentImageDescriptionOnOwnerThread(
     }
     else
     {
-      // No restoration mutation belongs to this substrate. Record the exact obligation so a
-      // physically changed but non-authoritative candidate cannot open a third physical lifetime.
-      static_cast<void>(m_activeOutputTransactionCoordinator
-                            ->RecordNonAuthoritativePhysicalCompletion(candidate.identity,
-                                                                         execution.outcome));
+      // Record the exact obligation before scheduling owner-thread restoration so a physically
+      // changed but non-authoritative candidate cannot open a third physical lifetime.
+      if (m_activeOutputTransactionCoordinator->RecordNonAuthoritativePhysicalCompletion(
+              candidate.identity, execution.outcome))
+      {
+        ScheduleQualifiedLkgRestoration(candidate.identity);
+      }
       // Preserve the Phase 8-A logical model for non-authoritative outcomes without promoting
       // candidate physical ownership.
       static_cast<void>(m_activeOutputResourceAuthorityTarget->Commit(
@@ -1272,6 +1458,13 @@ bool CColorManager::PrepareForOwnerAdmissionClose(std::chrono::milliseconds time
 {
   auto work = m_activeOutputTransactionCoordinator->CloseAndExtract();
   static_cast<void>(work);
+  // Coordinator closure invalidates every shared restoration lease. Close the independent native
+  // endpoint before draining owner tasks as well, so a task that had just passed qualification
+  // cannot enter a restoration mutation after teardown has started.
+  if (m_restorationSurfaceTarget)
+    m_restorationSurfaceTarget->Close();
+  const bool restorationTasksDrained =
+      !m_restorationTaskBarrier || m_restorationTaskBarrier->CloseAndDrain(timeout);
   const auto retirementAttempts = m_activeOutputTransactionCoordinator->RetryPendingRetirements();
   const bool retirementSubmitted = std::none_of(
       retirementAttempts.cbegin(), retirementAttempts.cend(),
@@ -1283,7 +1476,7 @@ bool CColorManager::PrepareForOwnerAdmissionClose(std::chrono::milliseconds time
       });
   const bool transactionCleanupComplete =
       retirementSubmitted && m_activeOutputTransactionCoordinator->WaitForPendingRetirements(timeout);
-  return transactionCleanupComplete &&
+  return restorationTasksDrained && transactionCleanupComplete &&
          (!m_preparationOwner || m_preparationOwner->PrepareForOwnerAdmissionClose(timeout));
 }
 

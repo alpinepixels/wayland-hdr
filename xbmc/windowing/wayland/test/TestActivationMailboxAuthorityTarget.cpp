@@ -82,6 +82,24 @@ WaylandAuthoritativeActiveOutputSnapshot ActiveSnapshot(
   return {MakeWaylandAuthoritativeActiveOutputIdentity(qualification), state};
 }
 
+WaylandSdrUnsetOutputQualification SdrQualification()
+{
+  WaylandSdrUnsetOutputQualification qualification;
+  qualification.surfaceMailboxRequestGeneration = 101;
+  qualification.surfaceLifetimeToken = 301;
+  qualification.outputLifetimeGeneration = 401;
+  qualification.bindingGeneration = 501;
+  qualification.authorization = Authorization();
+  return qualification;
+}
+
+WaylandAuthoritativeActiveOutputSnapshot SdrSnapshot(
+    const WaylandSdrUnsetOutputQualification& qualification)
+{
+  return {MakeWaylandAuthoritativeSdrUnsetOutputIdentity(qualification),
+          WaylandAuthoritativeActiveOutputState::SDR_UNSET_ACTIVE};
+}
+
 void QualifyActiveCandidate(CWaylandActiveOutputAuthorityTarget& target,
                             const WaylandActivationReceiverQualification& qualification)
 {
@@ -233,16 +251,101 @@ TEST(TestWaylandActiveOutputAuthorityTarget,
 TEST(TestWaylandActiveOutputAuthorityTarget, ExplicitSdrIsDistinctFromAbsence)
 {
   CWaylandActiveOutputAuthorityTarget target;
-  const auto qualification = TicketQualification();
-  QualifyActiveCandidate(target, qualification);
-  ASSERT_EQ(target.Commit(
-                ActiveSnapshot(qualification,
-                               WaylandAuthoritativeActiveOutputState::SDR_UNSET_ACTIVE),
-                qualification, WaylandActivationMutationOutcome::AUTHORITATIVE_SUCCESS),
+  const auto qualification = SdrQualification();
+  ASSERT_TRUE(target.QualifySdrUnsetCandidate(qualification));
+  ASSERT_EQ(target.CommitSdrUnset(SdrSnapshot(qualification), qualification,
+                                  WaylandActivationMutationOutcome::AUTHORITATIVE_SUCCESS),
             WaylandActiveOutputCommitStatus::INSTALLED);
   const auto active = target.GetSnapshot();
   ASSERT_TRUE(active);
   EXPECT_EQ(active->state, WaylandAuthoritativeActiveOutputState::SDR_UNSET_ACTIVE);
+  EXPECT_TRUE(active->identity.IsSdrUnset());
+  EXPECT_FALSE(active->identity.imageDescription);
+}
+
+TEST(TestWaylandActiveOutputAuthorityTarget, TypedSdrIdentityRequiresOnlyApplicableDomains)
+{
+  const auto sdr = SdrQualification();
+  const auto identity = MakeWaylandAuthoritativeSdrUnsetOutputIdentity(sdr);
+  EXPECT_TRUE(identity.IsValid());
+  EXPECT_TRUE(identity.IsSdrUnset());
+  EXPECT_EQ(identity.GetPreparedResourceGeneration(), 0U);
+
+  auto stale = sdr;
+  ++stale.surfaceLifetimeToken;
+  EXPECT_FALSE(SameWaylandAuthoritativeActiveOutputIdentity(
+      identity, MakeWaylandAuthoritativeSdrUnsetOutputIdentity(stale)));
+  EXPECT_FALSE(SameWaylandAuthoritativeActiveOutputIdentity(
+      identity, MakeWaylandAuthoritativeActiveOutputIdentity(TicketQualification())));
+}
+
+TEST(TestWaylandActiveOutputAuthorityTarget, TypedIdentityRejectsEveryCommonAuthorityChange)
+{
+  const auto sdr = SdrQualification();
+  const auto identity = MakeWaylandAuthoritativeSdrUnsetOutputIdentity(sdr);
+  auto changed = sdr;
+  ++changed.surfaceMailboxRequestGeneration;
+  EXPECT_FALSE(SameWaylandAuthoritativeActiveOutputIdentity(
+      identity, MakeWaylandAuthoritativeSdrUnsetOutputIdentity(changed)));
+  changed = sdr;
+  ++changed.surfaceLifetimeToken;
+  EXPECT_FALSE(SameWaylandAuthoritativeActiveOutputIdentity(
+      identity, MakeWaylandAuthoritativeSdrUnsetOutputIdentity(changed)));
+  changed = sdr;
+  ++changed.outputLifetimeGeneration;
+  EXPECT_FALSE(SameWaylandAuthoritativeActiveOutputIdentity(
+      identity, MakeWaylandAuthoritativeSdrUnsetOutputIdentity(changed)));
+  changed = sdr;
+  ++changed.bindingGeneration;
+  EXPECT_FALSE(SameWaylandAuthoritativeActiveOutputIdentity(
+      identity, MakeWaylandAuthoritativeSdrUnsetOutputIdentity(changed)));
+  changed = sdr;
+  ++changed.authorization.settingsGeneration;
+  EXPECT_FALSE(SameWaylandAuthoritativeActiveOutputIdentity(
+      identity, MakeWaylandAuthoritativeSdrUnsetOutputIdentity(changed)));
+}
+
+TEST(TestWaylandActiveOutputAuthorityTarget, HdrIdentityRetainsAllExactResourceDomains)
+{
+  auto qualification = TicketQualification();
+  const auto identity = MakeWaylandAuthoritativeActiveOutputIdentity(qualification);
+  ASSERT_TRUE(identity.imageDescription);
+  EXPECT_TRUE(identity.IsImageDescription());
+
+  qualification.imageDescriptionMailboxRequestGeneration = 0;
+  EXPECT_FALSE(MakeWaylandAuthoritativeActiveOutputIdentity(qualification).IsValid());
+  qualification = TicketQualification();
+  qualification.preparedResourceGeneration = 0;
+  EXPECT_FALSE(MakeWaylandAuthoritativeActiveOutputIdentity(qualification).IsValid());
+}
+
+TEST(TestWaylandActiveOutputAuthorityTarget, SdrRestorationClaimUsesNoFabricatedHdrIdentity)
+{
+  CWaylandActiveOutputTransactionCoordinator coordinator;
+  const auto sdr = SdrQualification();
+  ASSERT_TRUE(coordinator.QualifySdrUnsetCandidate(sdr));
+  ASSERT_EQ(coordinator.CommitSdrUnsetLogicalModel(SdrSnapshot(sdr), sdr,
+                                                    WaylandActivationMutationOutcome::AUTHORITATIVE_SUCCESS),
+            WaylandActiveOutputCommitStatus::INSTALLED);
+
+  const auto hdrCandidate = MakeWaylandAuthoritativeActiveOutputIdentity(TicketQualification());
+  ASSERT_TRUE(coordinator.RecordNonAuthoritativePhysicalCompletion(
+      hdrCandidate, WaylandActivationMutationOutcome::PHYSICALLY_COMPLETED_NON_AUTHORITATIVE));
+  WaylandActiveOutputRestorationLease lease;
+  const WaylandOutputMutationQualification sdrRestore{
+      WaylandActivationMutationOperation::SDR_UNSET_RESTORATION,
+      MakeWaylandAuthoritativeSdrUnsetOutputIdentity(sdr)};
+  EXPECT_EQ(coordinator.ClaimRestoration(sdrRestore, lease),
+            WaylandActiveOutputRestorationClaimStatus::CLAIMED);
+
+  const WaylandOutputMutationQualification wrongKind{
+      WaylandActivationMutationOperation::HDR_LKG_RESTORATION,
+      MakeWaylandAuthoritativeSdrUnsetOutputIdentity(sdr)};
+  WaylandActiveOutputRestorationLease ignored;
+  EXPECT_EQ(coordinator.ClaimRestoration(wrongKind, ignored),
+            WaylandActiveOutputRestorationClaimStatus::INVALID);
+  static_cast<void>(coordinator.RevokeTransaction());
+  EXPECT_FALSE(coordinator.ValidateRestorationLease(lease, sdrRestore));
 }
 
 TEST(TestWaylandActiveOutputAuthorityTarget, RevocationClearsLogicalAuthorityExactlyOnce)
@@ -312,6 +415,17 @@ template<typename T>
 struct HasUnqualifiedGenerationMember<T, std::void_t<decltype(&T::generation)>> : std::true_type
 {
 };
+
+template<typename T, typename = void>
+struct HasRestorationGenerationMember : std::false_type
+{
+};
+
+template<typename T>
+struct HasRestorationGenerationMember<T, std::void_t<decltype(&T::restorationGeneration)>>
+  : std::true_type
+{
+};
 } // namespace
 
 TEST(TestWaylandActiveOutputAuthorityTarget, ModelIntroducesNoUnqualifiedGenerationDomain)
@@ -320,6 +434,8 @@ TEST(TestWaylandActiveOutputAuthorityTarget, ModelIntroducesNoUnqualifiedGenerat
                 WaylandAuthoritativeActiveOutputIdentity>::value);
   static_assert(!HasUnqualifiedGenerationMember<
                 WaylandAuthoritativeActiveOutputSnapshot>::value);
+  static_assert(!HasRestorationGenerationMember<
+                WaylandActiveOutputRestorationLease>::value);
   EXPECT_TRUE(std::is_copy_constructible_v<WaylandAuthoritativeActiveOutputSnapshot>);
 }
 
@@ -373,6 +489,47 @@ TEST(TestWaylandActivationMailboxAuthorityTarget,
   ASSERT_TRUE(snapshot.has_value());
   EXPECT_FALSE(snapshot->revoked);
   EXPECT_EQ(snapshot->state, WaylandActivationMutationTicketState::COMPLETE);
+}
+
+TEST(TestWaylandActivationMailboxAuthorityTarget,
+     RestorationTicketsReuseLifecycleWithoutCandidatePromotionSuccess)
+{
+  CWaylandActivationMutationTicketTracker tracker;
+  for (const auto operation : {WaylandActivationMutationOperation::HDR_LKG_RESTORATION,
+                               WaylandActivationMutationOperation::SDR_UNSET_RESTORATION})
+  {
+    const auto claim = tracker.ClaimRestoration(operation);
+    ASSERT_EQ(claim.outcome, WaylandActivationMutationOutcome::CLAIMED);
+    ASSERT_EQ(tracker.BeginMutation(claim.ticketId).outcome,
+              WaylandActivationMutationOutcome::MUTATION_BEGUN);
+    EXPECT_EQ(tracker.Complete(claim.ticketId, true).outcome,
+              WaylandActivationMutationOutcome::RESTORATION_SUCCEEDED);
+    const auto snapshot = tracker.GetSnapshot(claim.ticketId);
+    ASSERT_TRUE(snapshot);
+    EXPECT_EQ(snapshot->operation, operation);
+    EXPECT_EQ(*snapshot->terminalOutcome,
+              WaylandActivationMutationOutcome::RESTORATION_SUCCEEDED);
+  }
+}
+
+TEST(TestWaylandActivationMailboxAuthorityTarget,
+     AbortBeforeNativeIsRestorationOnlyAndPreservesCandidateTicketSemantics)
+{
+  CWaylandActivationMutationTicketTracker tracker;
+  const auto candidate = tracker.Claim(TicketQualification());
+  ASSERT_EQ(tracker.BeginMutation(candidate.ticketId).outcome,
+            WaylandActivationMutationOutcome::MUTATION_BEGUN);
+  EXPECT_EQ(tracker.AbortBeforeNative(candidate.ticketId).outcome,
+            WaylandActivationMutationOutcome::STALE);
+  EXPECT_EQ(tracker.Complete(candidate.ticketId, true).outcome,
+            WaylandActivationMutationOutcome::AUTHORITATIVE_SUCCESS);
+
+  const auto restoration =
+      tracker.ClaimRestoration(WaylandActivationMutationOperation::HDR_LKG_RESTORATION);
+  ASSERT_EQ(tracker.BeginMutation(restoration.ticketId).outcome,
+            WaylandActivationMutationOutcome::MUTATION_BEGUN);
+  EXPECT_EQ(tracker.AbortBeforeNative(restoration.ticketId).outcome,
+            WaylandActivationMutationOutcome::ABORTED_BEFORE_MUTATION);
 }
 
 TEST(TestWaylandActivationMailboxAuthorityTarget,

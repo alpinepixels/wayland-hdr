@@ -401,6 +401,26 @@ CWaylandImageDescriptionPreparationOwner::TransferReadyForPromotion(
   return result;
 }
 
+WaylandImageDescriptionRetirementResult
+CWaylandImageDescriptionPreparationOwner::RetireExactPreparation(
+    uint64_t preparedResourceGeneration)
+{
+  if (preparedResourceGeneration == 0)
+    return WaylandImageDescriptionRetirementResult::STALE;
+
+  std::shared_ptr<CWaylandImageDescriptionPreparation> preparation;
+  {
+    std::unique_lock lock(m_mutex);
+    if (m_shutdownPending || m_shutdownComplete || !m_currentPreparation)
+      return WaylandImageDescriptionRetirementResult::STALE;
+    const auto snapshot = m_currentPreparation->GetSnapshot();
+    if (snapshot.preparedResourceGeneration != preparedResourceGeneration)
+      return WaylandImageDescriptionRetirementResult::STALE;
+    preparation = m_currentPreparation;
+  }
+  return preparation->Retire();
+}
+
 bool CWaylandImageDescriptionPreparationOwner::ReleaseCompletedPreparation()
 {
   std::unique_lock lock(m_mutex);

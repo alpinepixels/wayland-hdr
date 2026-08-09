@@ -48,6 +48,7 @@ class CFakeResource final : public IWaylandImageDescriptionPreparationResource
 public:
   void ArmCallbacks() override { ++armCount; }
   bool AttachOnOwnerThread() override { return false; }
+  bool RestoreOnOwnerThread() override { return false; }
   void DestroyOnOwnerThread() override { ++destroyCount; }
   bool ReleaseAfterTerminalFailure() override { return false; }
 

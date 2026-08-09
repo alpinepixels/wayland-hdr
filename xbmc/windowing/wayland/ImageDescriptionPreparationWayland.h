@@ -78,6 +78,7 @@ public:
   virtual ~IWaylandImageDescriptionProtocolObject() = default;
   virtual void CreateAndArmOnOwnerThread() = 0;
   [[nodiscard]] virtual bool AttachOnOwnerThread() = 0;
+  [[nodiscard]] virtual bool RestoreOnOwnerThread() = 0;
   virtual void DestroyOnOwnerThread() = 0;
   [[nodiscard]] virtual bool ReleaseAfterTerminalFailure() = 0;
 };
@@ -119,6 +120,10 @@ using WaylandImageDescriptionNativeAttachment =
 using WaylandImageDescriptionAttachmentHandler =
     std::function<bool(const WaylandImageDescriptionPreparationSnapshot& preparation,
                        WaylandImageDescriptionNativeAttachment nativeAttachment)>;
+// Restoration has no preparation-owner transition. It may only invoke the same opaque native
+// attachment operation retained by a promoted physical lifetime.
+using WaylandImageDescriptionRestorationAttachmentHandler =
+    std::function<bool(WaylandImageDescriptionNativeAttachment nativeAttachment)>;
 
 // This creates the real protocol-object factory but does not bind it to CColorManager,
 // register PREPARING_RESOURCE_OWNER, attach a surface or perform activation.
@@ -127,6 +132,7 @@ CreateWaylandImageDescriptionProtocolObjectFactory(
     wayland::color_manager_v1_t colorManager,
     std::shared_ptr<CWaylandColorCapabilityCallbackState> callbackState,
     WaylandImageDescriptionRequestValidator validator,
-    WaylandImageDescriptionAttachmentHandler attachmentHandler);
+    WaylandImageDescriptionAttachmentHandler attachmentHandler,
+    WaylandImageDescriptionRestorationAttachmentHandler restorationAttachmentHandler);
 
 } // namespace KODI::WINDOWING::WAYLAND

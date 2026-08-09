@@ -178,6 +178,31 @@ class CWaylandImageDescriptionPreparation;
 class CWaylandImageDescriptionPhysicalLifetime;
 enum class WaylandImageDescriptionRetirementResult;
 
+// A non-owning-in-the-transaction sense, shared physical-lifetime reference used only by a
+// queued restoration operation. It keeps the opaque lifetime alive long enough to fail closed if
+// retirement wins, without transferring the coordinator's promoted-handle ownership.
+class CWaylandImageDescriptionRestorationReference
+{
+public:
+  CWaylandImageDescriptionRestorationReference() = default;
+  [[nodiscard]] bool IsValid() const noexcept;
+  [[nodiscard]] uint64_t GetPreparedResourceGeneration() const noexcept;
+  [[nodiscard]] bool RestoreOnOwnerThread() const;
+
+private:
+  friend class CWaylandImageDescriptionPromotedPhysicalHandle;
+
+  CWaylandImageDescriptionRestorationReference(
+      std::shared_ptr<CWaylandImageDescriptionPhysicalLifetime> lifetime,
+      uint64_t preparedResourceGeneration)
+    : m_lifetime(std::move(lifetime)), m_preparedResourceGeneration(preparedResourceGeneration)
+  {
+  }
+
+  std::shared_ptr<CWaylandImageDescriptionPhysicalLifetime> m_lifetime;
+  uint64_t m_preparedResourceGeneration{0};
+};
+
 // Move-only ownership of a physical image-description lifetime after the preparation owner has
 // explicitly promoted it. The protocol proxy remains encapsulated by the physical lifetime.
 class CWaylandImageDescriptionPromotedPhysicalHandle
@@ -198,6 +223,10 @@ public:
   [[nodiscard]] uint64_t GetPreparedResourceGeneration() const noexcept;
   [[nodiscard]] std::shared_ptr<CWaylandImageDescriptionPhysicalCompletionRecord>
   GetCompletionRecord() const;
+  // Reattaches the already-promoted, retained resource on the Wayland owner thread. This is
+  // deliberately distinct from candidate RequestAttachment(), which remains one-shot.
+  [[nodiscard]] bool RestoreOnOwnerThread() const;
+  [[nodiscard]] CWaylandImageDescriptionRestorationReference AcquireRestorationReference() const;
   [[nodiscard]] WaylandImageDescriptionRetirementResult Retire() const;
 
 private:
@@ -291,6 +320,7 @@ public:
   virtual ~IWaylandImageDescriptionPreparationResource() = default;
   virtual void ArmCallbacks() = 0;
   [[nodiscard]] virtual bool AttachOnOwnerThread() = 0;
+  [[nodiscard]] virtual bool RestoreOnOwnerThread() = 0;
   virtual void DestroyOnOwnerThread() = 0;
   [[nodiscard]] virtual bool ReleaseAfterTerminalFailure() = 0;
 };

@@ -244,6 +244,13 @@ enum class WaylandActivationMutationTicketState
   COMPLETE,
 };
 
+enum class WaylandActivationMutationOperation
+{
+  CANDIDATE_ACTIVATION,
+  HDR_LKG_RESTORATION,
+  SDR_UNSET_RESTORATION,
+};
+
 enum class WaylandActivationMutationOutcome
 {
   CLAIMED,
@@ -251,6 +258,7 @@ enum class WaylandActivationMutationOutcome
   ABORTED_BEFORE_MUTATION,
   PHYSICALLY_COMPLETED_NON_AUTHORITATIVE,
   AUTHORITATIVE_SUCCESS,
+  RESTORATION_SUCCEEDED,
   MUTATION_FAILED,
   DUPLICATE,
   STALE,
@@ -270,6 +278,8 @@ struct WaylandActivationMutationTicketSnapshot
   WaylandActivationMutationTicketState state{WaylandActivationMutationTicketState::CLAIMED};
   bool revoked{false};
   std::optional<WaylandActivationMutationOutcome> terminalOutcome;
+  WaylandActivationMutationOperation operation{
+      WaylandActivationMutationOperation::CANDIDATE_ACTIVATION};
 };
 
 // Operation identity only. This tracker does not mint or replace presentation authority.
@@ -298,6 +308,32 @@ public:
     Record record;
     record.ticketId = ticketId;
     record.qualification = qualification;
+    record.operation = WaylandActivationMutationOperation::CANDIDATE_ACTIVATION;
+    m_tickets.emplace(ticketId, record);
+    m_currentTicketId = ticketId;
+    return {ticketId, WaylandActivationMutationOutcome::CLAIMED};
+  }
+
+  // Restoration's exact identity belongs to the active-output coordinator lease. The ticket is
+  // only the existing mutation lifecycle gate, so SDR never needs fake HDR mailbox/resource data.
+  [[nodiscard]] WaylandActivationMutationTicketResult ClaimRestoration(
+      WaylandActivationMutationOperation operation)
+  {
+    if (operation == WaylandActivationMutationOperation::CANDIDATE_ACTIVATION)
+      return {};
+
+    std::scoped_lock lock(m_mutex);
+    if (m_lastTicketId == std::numeric_limits<uint64_t>::max())
+      return {};
+    for (auto& [id, record] : m_tickets)
+    {
+      if (record.state != WaylandActivationMutationTicketState::COMPLETE)
+        record.revoked = true;
+    }
+    const uint64_t ticketId = ++m_lastTicketId;
+    Record record;
+    record.ticketId = ticketId;
+    record.operation = operation;
     m_tickets.emplace(ticketId, record);
     m_currentTicketId = ticketId;
     return {ticketId, WaylandActivationMutationOutcome::CLAIMED};
@@ -360,8 +396,36 @@ public:
       record.terminalOutcome =
           WaylandActivationMutationOutcome::PHYSICALLY_COMPLETED_NON_AUTHORITATIVE;
     else
-      record.terminalOutcome = WaylandActivationMutationOutcome::AUTHORITATIVE_SUCCESS;
+      record.terminalOutcome =
+          record.operation == WaylandActivationMutationOperation::CANDIDATE_ACTIVATION
+              ? WaylandActivationMutationOutcome::AUTHORITATIVE_SUCCESS
+              : WaylandActivationMutationOutcome::RESTORATION_SUCCEEDED;
 
+    if (m_currentTicketId == ticketId)
+      m_currentTicketId = 0;
+    return {ticketId, *record.terminalOutcome};
+  }
+
+  // BeginMutation reserves the existing ticket lifecycle immediately before a native call. A
+  // coordinator revocation may still win in the tiny interval after that reservation and before
+  // the call itself. Record that exact case as pre-mutation abort rather than pretending a
+  // physical mutation failed or completed.
+  [[nodiscard]] WaylandActivationMutationTicketResult AbortBeforeNative(uint64_t ticketId)
+  {
+    std::scoped_lock lock(m_mutex);
+    const auto it = m_tickets.find(ticketId);
+    if (it == m_tickets.end())
+      return {ticketId, WaylandActivationMutationOutcome::STALE};
+
+    auto& record = it->second;
+    if (record.state == WaylandActivationMutationTicketState::COMPLETE)
+      return {ticketId, WaylandActivationMutationOutcome::DUPLICATE};
+    if (record.operation == WaylandActivationMutationOperation::CANDIDATE_ACTIVATION ||
+        record.state != WaylandActivationMutationTicketState::MUTATION_BEGUN)
+      return {ticketId, WaylandActivationMutationOutcome::STALE};
+
+    record.state = WaylandActivationMutationTicketState::COMPLETE;
+    record.terminalOutcome = WaylandActivationMutationOutcome::ABORTED_BEFORE_MUTATION;
     if (m_currentTicketId == ticketId)
       m_currentTicketId = 0;
     return {ticketId, *record.terminalOutcome};
@@ -377,7 +441,7 @@ public:
     const auto& record = it->second;
     return WaylandActivationMutationTicketSnapshot{record.ticketId, record.qualification,
                                                    record.state, record.revoked,
-                                                   record.terminalOutcome};
+                                                   record.terminalOutcome, record.operation};
   }
 
   [[nodiscard]] bool ForgetCompleted(uint64_t ticketId)
@@ -396,6 +460,8 @@ private:
   {
     uint64_t ticketId{0};
     WaylandActivationReceiverQualification qualification;
+    WaylandActivationMutationOperation operation{
+        WaylandActivationMutationOperation::CANDIDATE_ACTIVATION};
     WaylandActivationMutationTicketState state{WaylandActivationMutationTicketState::CLAIMED};
     bool revoked{false};
     std::optional<WaylandActivationMutationOutcome> terminalOutcome;

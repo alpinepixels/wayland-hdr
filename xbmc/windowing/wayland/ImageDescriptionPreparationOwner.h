@@ -58,6 +58,10 @@ public:
       uint64_t preparedResourceGeneration);
   [[nodiscard]] WaylandImageDescriptionPromotionTransferResult TransferReadyForPromotion(
       const WaylandImageDescriptionPreparationSnapshot& expected);
+  // Retires only the still-owner-held rejected candidate. A promoted LKG is intentionally not
+  // reachable through this preparation-owner path.
+  [[nodiscard]] WaylandImageDescriptionRetirementResult RetireExactPreparation(
+      uint64_t preparedResourceGeneration);
   [[nodiscard]] bool ReleaseCompletedPreparation();
 
   [[nodiscard]] bool PrepareForOwnerAdmissionClose(std::chrono::milliseconds timeout);

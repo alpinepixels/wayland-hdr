@@ -9,9 +9,14 @@
 #include "ImageDescriptionPreparation.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <functional>
+#include <memory>
 #include <mutex>
 #include <optional>
+#include <utility>
 #include <vector>
 
 namespace KODI::WINDOWING::WAYLAND
@@ -23,22 +28,61 @@ enum class WaylandAuthoritativeActiveOutputState
   SDR_UNSET_ACTIVE,
 };
 
-struct WaylandAuthoritativeActiveOutputIdentity
+enum class WaylandAuthoritativeActiveOutputIdentityKind
 {
-  uint64_t surfaceMailboxRequestGeneration{0};
+  IMAGE_DESCRIPTION,
+  SDR_UNSET,
+};
+
+struct WaylandAuthoritativeImageDescriptionIdentity
+{
   uint64_t imageDescriptionMailboxRequestGeneration{0};
-  uint64_t surfaceLifetimeToken{0};
-  uint64_t outputLifetimeGeneration{0};
-  uint64_t bindingGeneration{0};
-  KODI::VIDEO::OutputPresentationAuthorization authorization;
   uint64_t preparedResourceGeneration{0};
 
   [[nodiscard]] bool IsValid() const
   {
-    return surfaceMailboxRequestGeneration != 0 &&
-           imageDescriptionMailboxRequestGeneration != 0 && surfaceLifetimeToken != 0 &&
-           outputLifetimeGeneration != 0 && bindingGeneration != 0 && authorization.IsValid() &&
-           preparedResourceGeneration != 0;
+    return imageDescriptionMailboxRequestGeneration != 0 && preparedResourceGeneration != 0;
+  }
+};
+
+struct WaylandAuthoritativeActiveOutputIdentity
+{
+  WaylandAuthoritativeActiveOutputIdentityKind kind{
+      WaylandAuthoritativeActiveOutputIdentityKind::IMAGE_DESCRIPTION};
+  uint64_t surfaceMailboxRequestGeneration{0};
+  uint64_t surfaceLifetimeToken{0};
+  uint64_t outputLifetimeGeneration{0};
+  uint64_t bindingGeneration{0};
+  KODI::VIDEO::OutputPresentationAuthorization authorization;
+  std::optional<WaylandAuthoritativeImageDescriptionIdentity> imageDescription;
+
+  [[nodiscard]] bool IsValid() const
+  {
+    if (surfaceMailboxRequestGeneration == 0 || surfaceLifetimeToken == 0 ||
+        outputLifetimeGeneration == 0 || bindingGeneration == 0 || !authorization.IsValid())
+      return false;
+
+    if (kind == WaylandAuthoritativeActiveOutputIdentityKind::IMAGE_DESCRIPTION)
+      return imageDescription && imageDescription->IsValid();
+
+    return kind == WaylandAuthoritativeActiveOutputIdentityKind::SDR_UNSET && !imageDescription;
+  }
+
+  [[nodiscard]] bool IsImageDescription() const
+  {
+    return kind == WaylandAuthoritativeActiveOutputIdentityKind::IMAGE_DESCRIPTION &&
+           imageDescription && imageDescription->IsValid();
+  }
+
+  [[nodiscard]] bool IsSdrUnset() const
+  {
+    return kind == WaylandAuthoritativeActiveOutputIdentityKind::SDR_UNSET && !imageDescription &&
+           IsValid();
+  }
+
+  [[nodiscard]] uint64_t GetPreparedResourceGeneration() const
+  {
+    return imageDescription ? imageDescription->preparedResourceGeneration : 0;
   }
 };
 
@@ -46,26 +90,62 @@ struct WaylandAuthoritativeActiveOutputIdentity
 MakeWaylandAuthoritativeActiveOutputIdentity(
     const WaylandActivationReceiverQualification& qualification)
 {
-  return {qualification.surfaceMailboxRequestGeneration,
-          qualification.imageDescriptionMailboxRequestGeneration,
+  return {WaylandAuthoritativeActiveOutputIdentityKind::IMAGE_DESCRIPTION,
+          qualification.surfaceMailboxRequestGeneration,
           qualification.surfaceLifetimeToken,
           qualification.outputLifetimeGeneration,
           qualification.bindingGeneration,
           qualification.authorization,
-          qualification.preparedResourceGeneration};
+          WaylandAuthoritativeImageDescriptionIdentity{
+              qualification.imageDescriptionMailboxRequestGeneration,
+              qualification.preparedResourceGeneration}};
+}
+
+struct WaylandSdrUnsetOutputQualification
+{
+  uint64_t surfaceMailboxRequestGeneration{0};
+  uint64_t surfaceLifetimeToken{0};
+  uint64_t outputLifetimeGeneration{0};
+  uint64_t bindingGeneration{0};
+  KODI::VIDEO::OutputPresentationAuthorization authorization;
+  bool revoked{false};
+
+  [[nodiscard]] bool IsValid() const
+  {
+    return surfaceMailboxRequestGeneration != 0 && surfaceLifetimeToken != 0 &&
+           outputLifetimeGeneration != 0 && bindingGeneration != 0 && authorization.IsValid();
+  }
+};
+
+[[nodiscard]] inline WaylandAuthoritativeActiveOutputIdentity
+MakeWaylandAuthoritativeSdrUnsetOutputIdentity(const WaylandSdrUnsetOutputQualification& qualification)
+{
+  return {WaylandAuthoritativeActiveOutputIdentityKind::SDR_UNSET,
+          qualification.surfaceMailboxRequestGeneration,
+          qualification.surfaceLifetimeToken,
+          qualification.outputLifetimeGeneration,
+          qualification.bindingGeneration,
+          qualification.authorization,
+          std::nullopt};
 }
 
 [[nodiscard]] inline bool SameWaylandAuthoritativeActiveOutputIdentity(
     const WaylandAuthoritativeActiveOutputIdentity& left,
     const WaylandAuthoritativeActiveOutputIdentity& right)
 {
-  return left.surfaceMailboxRequestGeneration == right.surfaceMailboxRequestGeneration &&
-         left.imageDescriptionMailboxRequestGeneration ==
-             right.imageDescriptionMailboxRequestGeneration &&
+  const bool sameImageDescription =
+      left.imageDescription.has_value() == right.imageDescription.has_value() &&
+      (!left.imageDescription ||
+       (left.imageDescription->imageDescriptionMailboxRequestGeneration ==
+            right.imageDescription->imageDescriptionMailboxRequestGeneration &&
+        left.imageDescription->preparedResourceGeneration ==
+            right.imageDescription->preparedResourceGeneration));
+  return left.kind == right.kind &&
+         left.surfaceMailboxRequestGeneration == right.surfaceMailboxRequestGeneration &&
          left.surfaceLifetimeToken == right.surfaceLifetimeToken &&
          left.outputLifetimeGeneration == right.outputLifetimeGeneration &&
          left.bindingGeneration == right.bindingGeneration &&
-         left.preparedResourceGeneration == right.preparedResourceGeneration &&
+         sameImageDescription &&
          SameActivationAuthorization(left.authorization, right.authorization);
 }
 
@@ -75,7 +155,14 @@ struct WaylandAuthoritativeActiveOutputSnapshot
   WaylandAuthoritativeActiveOutputState state{
       WaylandAuthoritativeActiveOutputState::IMAGE_DESCRIPTION_ACTIVE};
 
-  [[nodiscard]] bool IsValid() const { return identity.IsValid(); }
+  [[nodiscard]] bool IsValid() const
+  {
+    return identity.IsValid() &&
+           ((state == WaylandAuthoritativeActiveOutputState::IMAGE_DESCRIPTION_ACTIVE &&
+             identity.IsImageDescription()) ||
+            (state == WaylandAuthoritativeActiveOutputState::SDR_UNSET_ACTIVE &&
+             identity.IsSdrUnset()));
+  }
 };
 
 enum class WaylandActiveOutputCommitStatus
@@ -84,6 +171,7 @@ enum class WaylandActiveOutputCommitStatus
   REPLACED,
   DUPLICATE,
   NOT_AUTHORITATIVE,
+  PHYSICAL_TRANSITION_REQUIRED,
   STALE,
   INVALID,
 };
@@ -104,6 +192,54 @@ struct WaylandActiveOutputRestorationObligation
   {
     return priorActive.IsValid() && physicalCandidate.IsValid();
   }
+};
+
+struct WaylandOutputMutationQualification
+{
+  WaylandActivationMutationOperation operation{
+      WaylandActivationMutationOperation::CANDIDATE_ACTIVATION};
+  WaylandAuthoritativeActiveOutputIdentity activeIdentity;
+
+  [[nodiscard]] bool IsValid() const
+  {
+    if (!activeIdentity.IsValid())
+      return false;
+    if (operation == WaylandActivationMutationOperation::CANDIDATE_ACTIVATION ||
+        operation == WaylandActivationMutationOperation::HDR_LKG_RESTORATION)
+      return activeIdentity.IsImageDescription();
+    return operation == WaylandActivationMutationOperation::SDR_UNSET_RESTORATION &&
+           activeIdentity.IsSdrUnset();
+  }
+};
+
+[[nodiscard]] inline bool SameWaylandOutputMutationQualification(
+    const WaylandOutputMutationQualification& left,
+    const WaylandOutputMutationQualification& right)
+{
+  return left.operation == right.operation &&
+         SameWaylandAuthoritativeActiveOutputIdentity(left.activeIdentity, right.activeIdentity);
+}
+
+struct WaylandActiveOutputRestorationLease
+{
+  WaylandOutputMutationQualification qualification;
+  WaylandActiveOutputRestorationObligation obligation;
+
+  [[nodiscard]] bool IsValid() const
+  {
+    return qualification.IsValid() && obligation.IsValid() &&
+           SameWaylandAuthoritativeActiveOutputIdentity(qualification.activeIdentity,
+                                                        obligation.priorActive);
+  }
+};
+
+enum class WaylandActiveOutputRestorationClaimStatus
+{
+  CLAIMED,
+  DUPLICATE,
+  STALE,
+  CLOSED,
+  INVALID,
 };
 
 enum class WaylandActiveOutputPromotionStatus
@@ -192,7 +328,8 @@ public:
       const WaylandActivationReceiverQualification& qualification,
       WaylandActiveOutputPromotionLease& lease)
   {
-    if (!candidate.IsValid() || !qualification.IsValid() || qualification.revoked ||
+    if (!candidate.IsValid() || !candidate.identity.IsImageDescription() ||
+        !qualification.IsValid() || qualification.revoked ||
         !SameWaylandAuthoritativeActiveOutputIdentity(
             candidate.identity, MakeWaylandAuthoritativeActiveOutputIdentity(qualification)))
       return WaylandActiveOutputPromotionStatus::INVALID;
@@ -203,7 +340,8 @@ public:
     // Capacity reclamation only: completed records remain observable until a later ownership
     // transition needs bounded record capacity. Observation itself never erases them.
     PruneCompletedRetirementsLocked();
-    if (m_promotionLease || m_provisional || HasUnresolvedRetirementLocked() ||
+    if (m_promotionLease || m_provisional || m_restorationObligation || m_restorationLease ||
+        HasUnresolvedRetirementLocked() ||
         !m_eligibleCandidate ||
         !SameWaylandAuthoritativeActiveOutputIdentity(*m_eligibleCandidate, candidate.identity))
       return WaylandActiveOutputPromotionStatus::STALE;
@@ -218,7 +356,7 @@ public:
       CWaylandImageDescriptionPromotedPhysicalHandle& handle)
   {
     if (!lease.IsValid() || !handle.IsValid() ||
-        handle.GetPreparedResourceGeneration() != lease.identity.preparedResourceGeneration)
+        handle.GetPreparedResourceGeneration() != lease.identity.GetPreparedResourceGeneration())
       return WaylandActiveOutputPromotionStatus::INVALID;
 
     std::scoped_lock lock(m_mutex);
@@ -237,7 +375,8 @@ public:
       const WaylandActivationReceiverQualification& qualification,
       WaylandActivationMutationOutcome outcome)
   {
-    if (!candidate.IsValid() || !qualification.IsValid() || qualification.revoked)
+    if (!candidate.IsValid() || !candidate.identity.IsImageDescription() ||
+        !qualification.IsValid() || qualification.revoked)
       return {WaylandActiveOutputPromotionStatus::INVALID, false};
     if (outcome != WaylandActivationMutationOutcome::AUTHORITATIVE_SUCCESS)
       return {WaylandActiveOutputPromotionStatus::NOT_AUTHORITATIVE, false};
@@ -250,7 +389,8 @@ public:
       return {WaylandActiveOutputPromotionStatus::CLOSED, false};
     if (!m_promotionLease || !m_provisional ||
         !SameWaylandAuthoritativeActiveOutputIdentity(*m_promotionLease, candidate.identity) ||
-        m_provisional->GetPreparedResourceGeneration() != candidate.identity.preparedResourceGeneration)
+        m_provisional->GetPreparedResourceGeneration() !=
+            candidate.identity.GetPreparedResourceGeneration())
       return {WaylandActiveOutputPromotionStatus::STALE, false};
 
     const auto previousActive = m_current;
@@ -265,6 +405,8 @@ public:
     m_activePhysical.emplace(std::move(*m_provisional));
     m_provisional.reset();
     m_promotionLease.reset();
+    m_restorationObligation.reset();
+    m_restorationLease.reset();
     m_current = candidate;
     return {WaylandActiveOutputPromotionStatus::COMMITTED, retirementAttemptRequired};
   }
@@ -295,7 +437,7 @@ public:
       CWaylandImageDescriptionPromotedPhysicalHandle& handle)
   {
     if (!lease.IsValid() || !handle.IsValid() ||
-        handle.GetPreparedResourceGeneration() != lease.identity.preparedResourceGeneration)
+        handle.GetPreparedResourceGeneration() != lease.identity.GetPreparedResourceGeneration())
       return false;
 
     std::scoped_lock lock(m_mutex);
@@ -312,7 +454,8 @@ public:
       const WaylandActivationReceiverQualification& currentQualification,
       WaylandActivationMutationOutcome completionOutcome)
   {
-    if (!candidate.IsValid() || !currentQualification.IsValid() || currentQualification.revoked)
+    if (!candidate.IsValid() || !candidate.identity.IsImageDescription() ||
+        !currentQualification.IsValid() || currentQualification.revoked)
       return WaylandActiveOutputCommitStatus::INVALID;
     if (completionOutcome != WaylandActivationMutationOutcome::AUTHORITATIVE_SUCCESS)
       return WaylandActiveOutputCommitStatus::NOT_AUTHORITATIVE;
@@ -327,6 +470,54 @@ public:
         m_current->state == candidate.state)
       return WaylandActiveOutputCommitStatus::DUPLICATE;
     const bool replacing = m_current.has_value();
+    m_restorationObligation.reset();
+    m_restorationLease.reset();
+    m_current = candidate;
+    return replacing ? WaylandActiveOutputCommitStatus::REPLACED
+                     : WaylandActiveOutputCommitStatus::INSTALLED;
+  }
+
+  [[nodiscard]] bool QualifySdrUnsetCandidate(
+      const WaylandSdrUnsetOutputQualification& qualification)
+  {
+    if (!qualification.IsValid() || qualification.revoked)
+      return false;
+    std::scoped_lock lock(m_mutex);
+    if (m_closed)
+      return false;
+    m_eligibleCandidate = MakeWaylandAuthoritativeSdrUnsetOutputIdentity(qualification);
+    return true;
+  }
+
+  // SDR has no image-description resource. This deliberately remains a logical-model operation
+  // until the later owner-thread unset transaction supplies physical evidence.
+  [[nodiscard]] WaylandActiveOutputCommitStatus CommitSdrUnsetLogicalModel(
+      const WaylandAuthoritativeActiveOutputSnapshot& candidate,
+      const WaylandSdrUnsetOutputQualification& currentQualification,
+      WaylandActivationMutationOutcome completionOutcome)
+  {
+    if (!candidate.IsValid() || candidate.state != WaylandAuthoritativeActiveOutputState::SDR_UNSET_ACTIVE ||
+        !currentQualification.IsValid() || currentQualification.revoked ||
+        !SameWaylandAuthoritativeActiveOutputIdentity(
+            candidate.identity, MakeWaylandAuthoritativeSdrUnsetOutputIdentity(currentQualification)))
+      return WaylandActiveOutputCommitStatus::INVALID;
+    if (completionOutcome != WaylandActivationMutationOutcome::AUTHORITATIVE_SUCCESS)
+      return WaylandActiveOutputCommitStatus::NOT_AUTHORITATIVE;
+
+    std::scoped_lock lock(m_mutex);
+    if (m_closed || !m_eligibleCandidate ||
+        !SameWaylandAuthoritativeActiveOutputIdentity(*m_eligibleCandidate, candidate.identity))
+      return WaylandActiveOutputCommitStatus::STALE;
+    // Moving HDR LKG to SDR requires the later owner-thread unset transaction. This logical
+    // pre-native helper must never discard retained physical HDR ownership.
+    if (m_activePhysical)
+      return WaylandActiveOutputCommitStatus::PHYSICAL_TRANSITION_REQUIRED;
+    if (m_current && SameWaylandAuthoritativeActiveOutputIdentity(m_current->identity, candidate.identity) &&
+        m_current->state == candidate.state)
+      return WaylandActiveOutputCommitStatus::DUPLICATE;
+    const bool replacing = m_current.has_value();
+    m_restorationObligation.reset();
+    m_restorationLease.reset();
     m_current = candidate;
     return replacing ? WaylandActiveOutputCommitStatus::REPLACED
                      : WaylandActiveOutputCommitStatus::INSTALLED;
@@ -340,6 +531,7 @@ public:
     m_eligibleCandidate.reset();
     m_promotionLease.reset();
     m_restorationObligation.reset();
+    m_restorationLease.reset();
     work.logicalAuthorityRevoked = m_current.has_value();
     if (m_activePhysical)
     {
@@ -377,6 +569,7 @@ public:
     m_eligibleCandidate.reset();
     m_promotionLease.reset();
     m_restorationObligation.reset();
+    m_restorationLease.reset();
     work.logicalAuthorityRevoked = m_current.has_value();
     if (m_activePhysical)
     {
@@ -416,7 +609,7 @@ public:
       const WaylandAuthoritativeActiveOutputIdentity& physicalCandidate,
       WaylandActivationMutationOutcome outcome)
   {
-    if (!physicalCandidate.IsValid() ||
+    if (!physicalCandidate.IsImageDescription() ||
         outcome != WaylandActivationMutationOutcome::PHYSICALLY_COMPLETED_NON_AUTHORITATIVE)
       return false;
     std::scoped_lock lock(m_mutex);
@@ -431,6 +624,161 @@ public:
   {
     std::scoped_lock lock(m_mutex);
     return m_restorationObligation;
+  }
+
+  [[nodiscard]] WaylandActiveOutputRestorationClaimStatus ClaimRestoration(
+      const WaylandOutputMutationQualification& qualification,
+      WaylandActiveOutputRestorationLease& lease)
+  {
+    if (!qualification.IsValid() ||
+        qualification.operation == WaylandActivationMutationOperation::CANDIDATE_ACTIVATION)
+      return WaylandActiveOutputRestorationClaimStatus::INVALID;
+
+    std::scoped_lock lock(m_mutex);
+    if (m_closed)
+      return WaylandActiveOutputRestorationClaimStatus::CLOSED;
+    if (!m_restorationObligation || !m_current || m_restorationLease ||
+        !SameWaylandAuthoritativeActiveOutputIdentity(m_current->identity,
+                                                       qualification.activeIdentity) ||
+        !SameWaylandAuthoritativeActiveOutputIdentity(m_restorationObligation->priorActive,
+                                                       qualification.activeIdentity))
+    {
+      return m_restorationLease ? WaylandActiveOutputRestorationClaimStatus::DUPLICATE
+                                : WaylandActiveOutputRestorationClaimStatus::STALE;
+    }
+
+    const bool isHdr =
+        qualification.operation == WaylandActivationMutationOperation::HDR_LKG_RESTORATION;
+    if ((isHdr && (!m_current->identity.IsImageDescription() || !m_activePhysical)) ||
+        (!isHdr && !m_current->identity.IsSdrUnset()))
+      return WaylandActiveOutputRestorationClaimStatus::STALE;
+
+    lease = {qualification, *m_restorationObligation};
+    m_restorationLease = lease;
+    return WaylandActiveOutputRestorationClaimStatus::CLAIMED;
+  }
+
+  [[nodiscard]] bool ValidateRestorationLease(
+      const WaylandActiveOutputRestorationLease& lease,
+      const WaylandOutputMutationQualification& currentQualification) const
+  {
+    if (!lease.IsValid() || !currentQualification.IsValid() ||
+        !SameWaylandOutputMutationQualification(lease.qualification, currentQualification))
+      return false;
+
+    std::scoped_lock lock(m_mutex);
+    const bool exact = !m_closed && m_current && m_restorationObligation && m_restorationLease &&
+                       SameWaylandOutputMutationQualification(m_restorationLease->qualification,
+                                                               lease.qualification) &&
+                       SameWaylandAuthoritativeActiveOutputIdentity(
+                           m_current->identity, lease.obligation.priorActive) &&
+                       SameWaylandAuthoritativeActiveOutputIdentity(
+                           m_restorationObligation->priorActive, lease.obligation.priorActive) &&
+                       SameWaylandAuthoritativeActiveOutputIdentity(
+                           m_restorationObligation->physicalCandidate,
+                           lease.obligation.physicalCandidate);
+    if (!exact)
+      return false;
+    if (lease.qualification.operation == WaylandActivationMutationOperation::HDR_LKG_RESTORATION)
+    {
+      return m_current->identity.IsImageDescription() && m_activePhysical &&
+             m_activePhysical->GetPreparedResourceGeneration() ==
+                 lease.qualification.activeIdentity.GetPreparedResourceGeneration();
+    }
+    return lease.qualification.operation ==
+               WaylandActivationMutationOperation::SDR_UNSET_RESTORATION &&
+           m_current->identity.IsSdrUnset();
+  }
+
+  [[nodiscard]] std::optional<CWaylandImageDescriptionRestorationReference>
+  AcquireHdrRestorationReference(const WaylandActiveOutputRestorationLease& lease,
+                                 const WaylandOutputMutationQualification& qualification) const
+  {
+    if (!lease.IsValid() ||
+        qualification.operation != WaylandActivationMutationOperation::HDR_LKG_RESTORATION ||
+        !ValidateRestorationLease(lease, qualification))
+    {
+      return std::nullopt;
+    }
+
+    std::scoped_lock lock(m_mutex);
+    if (!m_activePhysical || !m_current || !m_current->identity.IsImageDescription() ||
+        m_activePhysical->GetPreparedResourceGeneration() !=
+            m_current->identity.GetPreparedResourceGeneration())
+    {
+      return std::nullopt;
+    }
+    auto reference = m_activePhysical->AcquireRestorationReference();
+    if (!reference.IsValid() || reference.GetPreparedResourceGeneration() !=
+                                    lease.qualification.activeIdentity.GetPreparedResourceGeneration())
+      return std::nullopt;
+    return reference;
+  }
+
+  // Completion is the only restoration transition that clears an obligation. It never creates a
+  // new active identity: the retained LKG remains the same logical and physical authority.
+  [[nodiscard]] bool CompleteRestoration(
+      const WaylandActiveOutputRestorationLease& lease,
+      const WaylandOutputMutationQualification& currentQualification,
+      WaylandActivationMutationOutcome outcome)
+  {
+    if (outcome != WaylandActivationMutationOutcome::RESTORATION_SUCCEEDED ||
+        !lease.IsValid() || !currentQualification.IsValid() ||
+        !SameWaylandOutputMutationQualification(lease.qualification, currentQualification))
+    {
+      return false;
+    }
+
+    std::scoped_lock lock(m_mutex);
+    if (m_closed || !m_current || !m_restorationObligation || !m_restorationLease ||
+        !SameWaylandOutputMutationQualification(m_restorationLease->qualification,
+                                                 lease.qualification) ||
+        !SameWaylandAuthoritativeActiveOutputIdentity(m_current->identity,
+                                                       lease.obligation.priorActive) ||
+        !SameWaylandAuthoritativeActiveOutputIdentity(m_restorationObligation->priorActive,
+                                                       lease.obligation.priorActive) ||
+        !SameWaylandAuthoritativeActiveOutputIdentity(m_restorationObligation->physicalCandidate,
+                                                       lease.obligation.physicalCandidate))
+    {
+      return false;
+    }
+
+    if (lease.qualification.operation == WaylandActivationMutationOperation::HDR_LKG_RESTORATION)
+    {
+      if (!m_activePhysical || !m_current->identity.IsImageDescription() ||
+          m_activePhysical->GetPreparedResourceGeneration() !=
+              m_current->identity.GetPreparedResourceGeneration())
+      {
+        return false;
+      }
+    }
+    else if (!m_current->identity.IsSdrUnset())
+    {
+      return false;
+    }
+
+    m_restorationLease.reset();
+    m_restorationObligation.reset();
+    return true;
+  }
+
+  // This pre-native substrate has no physical restoration completion. Returning a claimed
+  // obligation to REQUIRED is therefore the only legal terminal action after owner-task
+  // admission or pre-mutation qualification fails.
+  [[nodiscard]] bool ReleaseRestorationLease(const WaylandActiveOutputRestorationLease& lease)
+  {
+    std::scoped_lock lock(m_mutex);
+    if (!lease.IsValid() || !m_restorationLease ||
+        !SameWaylandOutputMutationQualification(m_restorationLease->qualification,
+                                                 lease.qualification) ||
+        !m_restorationObligation ||
+        !SameWaylandAuthoritativeActiveOutputIdentity(m_restorationObligation->priorActive,
+                                                       lease.obligation.priorActive) ||
+        !SameWaylandAuthoritativeActiveOutputIdentity(m_restorationObligation->physicalCandidate,
+                                                       lease.obligation.physicalCandidate))
+      return false;
+    m_restorationLease.reset();
+    return true;
   }
 
   [[nodiscard]] std::optional<WaylandActiveOutputCleanupObservation> GetCleanupObservation(
@@ -558,8 +906,8 @@ private:
       const WaylandAuthoritativeActiveOutputIdentity& identity,
       CWaylandImageDescriptionPromotedPhysicalHandle&& handle)
   {
-    if (!identity.IsValid() || !handle.IsValid() ||
-        identity.preparedResourceGeneration != handle.GetPreparedResourceGeneration())
+    if (!identity.IsImageDescription() || !handle.IsValid() ||
+        identity.GetPreparedResourceGeneration() != handle.GetPreparedResourceGeneration())
       return false;
     m_retiring.push_back(
         {role, identity, handle.GetPreparedResourceGeneration(), handle.GetCompletionRecord(),
@@ -575,8 +923,330 @@ private:
   std::optional<CWaylandImageDescriptionPromotedPhysicalHandle> m_activePhysical;
   std::vector<RetiringRecord> m_retiring;
   std::optional<WaylandActiveOutputRestorationObligation> m_restorationObligation;
+  std::optional<WaylandActiveOutputRestorationLease> m_restorationLease;
   uint64_t m_cleanupOwnerIdentity{0};
   bool m_closed{false};
+};
+
+enum class WaylandActiveOutputPreNativeRestorationTaskStatus
+{
+  QUEUED,
+  ADMISSION_CLOSED,
+  OWNER_UNAVAILABLE,
+  INVALID,
+};
+
+// This is deliberately a pre-native task boundary. The shared operation state owns only immutable
+// qualification/lease data and the coordinator; it never retains CColorManager or a Wayland
+// proxy. Closing the coordinator invalidates every task before its would-mutate hook can run.
+class CWaylandActiveOutputPreNativeRestorationTaskBarrier
+{
+public:
+  using CurrentQualificationProvider = std::function<WaylandOutputMutationQualification()>;
+  using WouldMutateHook = std::function<void()>;
+  using NativeMutationHook = std::function<bool()>;
+  using RestorationTerminalHook = std::function<void(WaylandActivationMutationOutcome)>;
+  using MutationBegunHook = std::function<void()>;
+
+  [[nodiscard]] WaylandActiveOutputPreNativeRestorationTaskStatus Enqueue(
+      const std::shared_ptr<IWaylandImageDescriptionOwnerExecutor>& executor,
+      std::shared_ptr<CWaylandActiveOutputTransactionCoordinator> coordinator,
+      WaylandActiveOutputRestorationLease lease,
+      CurrentQualificationProvider currentQualification,
+      WouldMutateHook wouldMutate)
+  {
+    if (!executor || !coordinator || !lease.IsValid() || !currentQualification || !wouldMutate)
+      return WaylandActiveOutputPreNativeRestorationTaskStatus::INVALID;
+
+    const auto state = m_state;
+    {
+      std::scoped_lock lock(state->mutex);
+      if (state->closed)
+        return WaylandActiveOutputPreNativeRestorationTaskStatus::ADMISSION_CLOSED;
+      ++state->outstanding;
+    }
+
+    auto operation = std::make_shared<Operation>(std::move(coordinator), std::move(lease),
+                                                 std::move(currentQualification),
+                                                 std::move(wouldMutate), state);
+    const auto submission = executor->Enqueue(
+        {[operation] { operation->Execute(); }, [operation] { operation->Reconcile(); }});
+    if (submission == WaylandImageDescriptionOwnerTaskEnqueueResult::ACCEPTED)
+      return WaylandActiveOutputPreNativeRestorationTaskStatus::QUEUED;
+
+    operation->Reconcile();
+    switch (submission)
+    {
+      case WaylandImageDescriptionOwnerTaskEnqueueResult::ADMISSION_CLOSED:
+        return WaylandActiveOutputPreNativeRestorationTaskStatus::ADMISSION_CLOSED;
+      case WaylandImageDescriptionOwnerTaskEnqueueResult::OWNER_UNAVAILABLE:
+      case WaylandImageDescriptionOwnerTaskEnqueueResult::NOT_SUBMITTED:
+        return WaylandActiveOutputPreNativeRestorationTaskStatus::OWNER_UNAVAILABLE;
+      case WaylandImageDescriptionOwnerTaskEnqueueResult::INVALID_TASK:
+      case WaylandImageDescriptionOwnerTaskEnqueueResult::ACCEPTED:
+        return WaylandActiveOutputPreNativeRestorationTaskStatus::INVALID;
+    }
+    return WaylandActiveOutputPreNativeRestorationTaskStatus::INVALID;
+  }
+
+  // The native extension keeps the pre-native lifetime barrier: every delayed reference is
+  // shared state, never CColorManager. It performs both exact coordinator qualifications on the
+  // Wayland owner thread and leaves the coordinator lock before ticket/native work.
+  [[nodiscard]] WaylandActiveOutputPreNativeRestorationTaskStatus EnqueueNative(
+      const std::shared_ptr<IWaylandImageDescriptionOwnerExecutor>& executor,
+      std::shared_ptr<CWaylandActiveOutputTransactionCoordinator> coordinator,
+      std::shared_ptr<CWaylandActivationMutationTicketTracker> ticketTracker,
+      WaylandActiveOutputRestorationLease lease,
+      CurrentQualificationProvider currentQualification,
+      NativeMutationHook nativeMutation,
+      RestorationTerminalHook terminal,
+      MutationBegunHook mutationBegun = {})
+  {
+    if (!executor || !coordinator || !ticketTracker || !lease.IsValid() ||
+        !currentQualification || !nativeMutation || !terminal)
+      return WaylandActiveOutputPreNativeRestorationTaskStatus::INVALID;
+
+    const auto state = m_state;
+    {
+      std::scoped_lock lock(state->mutex);
+      if (state->closed)
+        return WaylandActiveOutputPreNativeRestorationTaskStatus::ADMISSION_CLOSED;
+      ++state->outstanding;
+    }
+
+    auto operation = std::make_shared<NativeOperation>(
+        std::move(coordinator), std::move(ticketTracker), std::move(lease),
+        std::move(currentQualification), std::move(nativeMutation), std::move(terminal),
+        std::move(mutationBegun), state);
+    const auto submission = executor->Enqueue(
+        {[operation] { operation->Execute(); }, [operation] { operation->Reconcile(); }});
+    if (submission == WaylandImageDescriptionOwnerTaskEnqueueResult::ACCEPTED)
+      return WaylandActiveOutputPreNativeRestorationTaskStatus::QUEUED;
+
+    operation->Reconcile();
+    switch (submission)
+    {
+      case WaylandImageDescriptionOwnerTaskEnqueueResult::ADMISSION_CLOSED:
+        return WaylandActiveOutputPreNativeRestorationTaskStatus::ADMISSION_CLOSED;
+      case WaylandImageDescriptionOwnerTaskEnqueueResult::OWNER_UNAVAILABLE:
+      case WaylandImageDescriptionOwnerTaskEnqueueResult::NOT_SUBMITTED:
+        return WaylandActiveOutputPreNativeRestorationTaskStatus::OWNER_UNAVAILABLE;
+      case WaylandImageDescriptionOwnerTaskEnqueueResult::INVALID_TASK:
+      case WaylandImageDescriptionOwnerTaskEnqueueResult::ACCEPTED:
+        return WaylandActiveOutputPreNativeRestorationTaskStatus::INVALID;
+    }
+    return WaylandActiveOutputPreNativeRestorationTaskStatus::INVALID;
+  }
+
+  // The caller closes/invalidate the coordinator before this wait. No coordinator lock is held
+  // while awaiting owner-thread completion.
+  [[nodiscard]] bool CloseAndDrain(std::chrono::milliseconds timeout)
+  {
+    const auto state = m_state;
+    std::unique_lock lock(state->mutex);
+    state->closed = true;
+    return state->condition.wait_for(lock, timeout, [&state] { return state->outstanding == 0; });
+  }
+
+  [[nodiscard]] uint64_t OutstandingTaskCount() const
+  {
+    std::scoped_lock lock(m_state->mutex);
+    return m_state->outstanding;
+  }
+
+private:
+  struct SharedState
+  {
+    mutable std::mutex mutex;
+    std::condition_variable condition;
+    uint64_t outstanding{0};
+    bool closed{false};
+  };
+
+  class Operation
+  {
+  public:
+    Operation(std::shared_ptr<CWaylandActiveOutputTransactionCoordinator> coordinator,
+              WaylandActiveOutputRestorationLease lease,
+              CurrentQualificationProvider currentQualification,
+              WouldMutateHook wouldMutate,
+              std::shared_ptr<SharedState> state)
+      : m_coordinator(std::move(coordinator)),
+        m_lease(std::move(lease)),
+        m_currentQualification(std::move(currentQualification)),
+        m_wouldMutate(std::move(wouldMutate)),
+        m_state(std::move(state))
+    {
+    }
+
+    void Execute()
+    {
+      if (m_coordinator && m_currentQualification &&
+          m_coordinator->ValidateRestorationLease(m_lease, m_currentQualification()))
+      {
+        // This is intentionally the last action in the pre-native substrate. Future restoration
+        // supplies the native mutation only after this exact owner-thread qualification succeeds.
+        m_wouldMutate();
+      }
+      if (m_coordinator)
+        static_cast<void>(m_coordinator->ReleaseRestorationLease(m_lease));
+      Complete();
+    }
+
+    void Reconcile()
+    {
+      if (m_coordinator)
+        static_cast<void>(m_coordinator->ReleaseRestorationLease(m_lease));
+      Complete();
+    }
+
+  private:
+    void Complete()
+    {
+      if (m_complete.exchange(true))
+        return;
+      std::scoped_lock lock(m_state->mutex);
+      if (m_state->outstanding != 0)
+        --m_state->outstanding;
+      m_state->condition.notify_all();
+    }
+
+    const std::shared_ptr<CWaylandActiveOutputTransactionCoordinator> m_coordinator;
+    const WaylandActiveOutputRestorationLease m_lease;
+    const CurrentQualificationProvider m_currentQualification;
+    const WouldMutateHook m_wouldMutate;
+    const std::shared_ptr<SharedState> m_state;
+    std::atomic_bool m_complete{false};
+  };
+
+  class NativeOperation
+  {
+  public:
+    NativeOperation(std::shared_ptr<CWaylandActiveOutputTransactionCoordinator> coordinator,
+                    std::shared_ptr<CWaylandActivationMutationTicketTracker> ticketTracker,
+                    WaylandActiveOutputRestorationLease lease,
+                    CurrentQualificationProvider currentQualification,
+                    NativeMutationHook nativeMutation,
+                    RestorationTerminalHook terminal,
+                    MutationBegunHook mutationBegun,
+                    std::shared_ptr<SharedState> state)
+      : m_coordinator(std::move(coordinator)),
+        m_ticketTracker(std::move(ticketTracker)),
+        m_lease(std::move(lease)),
+        m_currentQualification(std::move(currentQualification)),
+        m_nativeMutation(std::move(nativeMutation)),
+        m_terminal(std::move(terminal)),
+        m_mutationBegun(std::move(mutationBegun)),
+        m_state(std::move(state))
+    {
+    }
+
+    void Execute()
+    {
+      WaylandActivationMutationOutcome outcome{WaylandActivationMutationOutcome::ABORTED_BEFORE_MUTATION};
+      bool releaseLease{true};
+      try
+      {
+        if (!m_coordinator || !m_ticketTracker || !m_currentQualification || !m_nativeMutation ||
+            !m_coordinator->ValidateRestorationLease(m_lease, m_currentQualification()))
+        {
+          Finish(outcome, releaseLease);
+          return;
+        }
+
+        const auto claim = m_ticketTracker->ClaimRestoration(m_lease.qualification.operation);
+        if (claim.outcome != WaylandActivationMutationOutcome::CLAIMED || claim.ticketId == 0 ||
+            !m_coordinator->ValidateRestorationLease(m_lease, m_currentQualification()))
+        {
+          if (claim.ticketId != 0)
+          {
+            m_ticketTracker->Revoke();
+            outcome = m_ticketTracker->BeginMutation(claim.ticketId).outcome;
+          }
+          Finish(outcome, releaseLease);
+          return;
+        }
+
+        const auto begin = m_ticketTracker->BeginMutation(claim.ticketId);
+        outcome = begin.outcome;
+        if (outcome != WaylandActivationMutationOutcome::MUTATION_BEGUN)
+        {
+          Finish(outcome, releaseLease);
+          return;
+        }
+
+        if (m_mutationBegun)
+          m_mutationBegun();
+
+        // BeginMutation and the native call cannot share either mutex. Revalidate once more at
+        // the native edge so an active-output revocation that does not itself touch the ticket
+        // tracker cannot permit a stale pre-mutation restore.
+        if (!m_coordinator->ValidateRestorationLease(m_lease, m_currentQualification()))
+        {
+          outcome = m_ticketTracker->AbortBeforeNative(claim.ticketId).outcome;
+          Finish(outcome, releaseLease);
+          return;
+        }
+
+        bool nativeSucceeded{false};
+        try
+        {
+          nativeSucceeded = m_nativeMutation();
+        }
+        catch (...)
+        {
+          nativeSucceeded = false;
+        }
+        // Central revocation owns authority. If it won after BeginMutation, retain the native
+        // physical-completion evidence but never report a successful restoration transaction.
+        if (!m_coordinator->ValidateRestorationLease(m_lease, m_currentQualification()))
+          m_ticketTracker->Revoke();
+        outcome = m_ticketTracker->Complete(claim.ticketId, nativeSucceeded).outcome;
+        if (outcome == WaylandActivationMutationOutcome::RESTORATION_SUCCEEDED)
+        {
+          releaseLease = !m_coordinator->CompleteRestoration(
+              m_lease, m_currentQualification(), outcome);
+        }
+        Finish(outcome, releaseLease);
+      }
+      catch (...)
+      {
+        Finish(WaylandActivationMutationOutcome::MUTATION_FAILED, true);
+      }
+    }
+
+    void Reconcile()
+    {
+      Finish(WaylandActivationMutationOutcome::ABORTED_BEFORE_MUTATION, true);
+    }
+
+  private:
+    void Finish(WaylandActivationMutationOutcome outcome, bool releaseLease)
+    {
+      if (m_finished.exchange(true))
+        return;
+      if (releaseLease && m_coordinator)
+        static_cast<void>(m_coordinator->ReleaseRestorationLease(m_lease));
+      if (m_terminal)
+        m_terminal(outcome);
+      std::scoped_lock lock(m_state->mutex);
+      if (m_state->outstanding != 0)
+        --m_state->outstanding;
+      m_state->condition.notify_all();
+    }
+
+    const std::shared_ptr<CWaylandActiveOutputTransactionCoordinator> m_coordinator;
+    const std::shared_ptr<CWaylandActivationMutationTicketTracker> m_ticketTracker;
+    const WaylandActiveOutputRestorationLease m_lease;
+    const CurrentQualificationProvider m_currentQualification;
+    const NativeMutationHook m_nativeMutation;
+    const RestorationTerminalHook m_terminal;
+    const MutationBegunHook m_mutationBegun;
+    const std::shared_ptr<SharedState> m_state;
+    std::atomic_bool m_finished{false};
+  };
+
+  const std::shared_ptr<SharedState> m_state{std::make_shared<SharedState>()};
 };
 
 class CWaylandActiveOutputAuthorityTarget final
@@ -615,6 +1285,23 @@ public:
       WaylandActivationReceiverStatus receiverStatus)
   {
     return m_coordinator && m_coordinator->QualifyCandidate(qualification, receiverStatus);
+  }
+
+  [[nodiscard]] bool QualifySdrUnsetCandidate(
+      const WaylandSdrUnsetOutputQualification& qualification)
+  {
+    return m_coordinator && m_coordinator->QualifySdrUnsetCandidate(qualification);
+  }
+
+  [[nodiscard]] WaylandActiveOutputCommitStatus CommitSdrUnset(
+      const WaylandAuthoritativeActiveOutputSnapshot& candidate,
+      const WaylandSdrUnsetOutputQualification& currentQualification,
+      WaylandActivationMutationOutcome completionOutcome)
+  {
+    return m_coordinator
+               ? m_coordinator->CommitSdrUnsetLogicalModel(candidate, currentQualification,
+                                                            completionOutcome)
+               : WaylandActiveOutputCommitStatus::INVALID;
   }
 
   [[nodiscard]] std::optional<WaylandAuthoritativeActiveOutputSnapshot> GetSnapshot() const

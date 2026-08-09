@@ -270,9 +270,14 @@ public:
 private:
   bool QueryCurrentOutputImageDescription(uint64_t outputLifetimeGeneration);
 
-  CWaylandCurrentOutputCapabilityQueryState m_currentOutputCapabilityQueryState;
-  CWaylandCurrentActivationAuthorizationState m_currentActivationAuthorizationState;
-  CWaylandActivationMutationTicketTracker m_activationMutationTicketTracker;
+  std::shared_ptr<CWaylandCurrentOutputCapabilityQueryState> m_currentOutputCapabilityQueryState{
+      std::make_shared<CWaylandCurrentOutputCapabilityQueryState>()};
+  std::shared_ptr<CWaylandCurrentActivationAuthorizationState> m_currentActivationAuthorizationState{
+      std::make_shared<CWaylandCurrentActivationAuthorizationState>()};
+  // Restoration owner tasks retain the same existing ticket tracker by shared lifetime; this
+  // does not create a second ticket domain.
+  std::shared_ptr<CWaylandActivationMutationTicketTracker> m_activationMutationTicketTracker{
+      std::make_shared<CWaylandActivationMutationTicketTracker>()};
   std::shared_ptr<CWaylandActiveOutputTransactionCoordinator>
       m_activeOutputTransactionCoordinator{
           std::make_shared<CWaylandActiveOutputTransactionCoordinator>()};
@@ -280,15 +285,22 @@ private:
       std::make_shared<CWaylandActiveOutputAuthorityTarget>(m_activeOutputTransactionCoordinator)};
   std::shared_ptr<CWaylandActiveOutputCleanupObligationReporter> m_cleanupObligationReporterTarget{
       std::make_shared<CWaylandActiveOutputCleanupObligationReporter>(m_activeOutputTransactionCoordinator)};
+  // Future restoration tasks retain this shared barrier rather than CColorManager. Teardown
+  // closes the coordinator first, then drains this barrier before surface destruction.
+  std::shared_ptr<CWaylandActiveOutputPreNativeRestorationTaskBarrier> m_restorationTaskBarrier{
+      std::make_shared<CWaylandActiveOutputPreNativeRestorationTaskBarrier>()};
   std::shared_ptr<CWaylandColorCapabilityCallbackState> m_callbackState{
       std::make_shared<CWaylandColorCapabilityCallbackState>()};
   CapabilityLossHandler m_capabilityLossHandler;
   OutputChangeHandler m_outputChangeHandler;
 
 #ifdef HAS_WAYLAND_COLOR_MANAGEMENT
+  class CWaylandColorManagementSurfaceRestorationTarget;
   [[nodiscard]] bool AttachCurrentImageDescriptionOnOwnerThread(
       const WaylandImageDescriptionPreparationSnapshot& preparation,
       WaylandImageDescriptionNativeAttachment nativeAttachment);
+  void ScheduleQualifiedLkgRestoration(
+      const WaylandAuthoritativeActiveOutputIdentity& rejectedCandidate);
   void OnColorManagerAdded(uint32_t name, wayland::proxy_t&& proxy);
   void OnColorManagerRemoved(uint32_t name);
 
@@ -327,6 +339,7 @@ private:
   uint64_t m_colorManagerBindingGeneration{0};
   wayland::color_manager_v1_t m_colorManager;
   wayland::color_management_surface_v1_t m_colorManagementSurface;
+  std::shared_ptr<CWaylandColorManagementSurfaceRestorationTarget> m_restorationSurfaceTarget;
   wayland::color_management_output_v1_t m_output;
   wayland::image_description_v1_t m_outputImageDescription;
 #endif

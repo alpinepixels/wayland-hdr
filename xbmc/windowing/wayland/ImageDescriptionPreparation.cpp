@@ -247,6 +247,24 @@ public:
     return MapAttachmentResult(submission);
   }
 
+  // A promoted LKG may be reattached, but only while this exact physical lifetime is still
+  // active. Candidate attachment remains protected by m_attachmentQueued/m_attached above.
+  [[nodiscard]] bool RestoreOnOwnerThread()
+  {
+    std::shared_ptr<IWaylandImageDescriptionPreparationResource> resource;
+    {
+      std::unique_lock lock(m_mutex);
+      if (m_operationState != TerminalOperationState::ACTIVE || !m_attached ||
+          m_attachmentQueued)
+      {
+        return false;
+      }
+      resource = m_resource;
+    }
+
+    return resource && resource->RestoreOnOwnerThread();
+  }
+
 private:
   void AttachOnOwnerThread()
   {
@@ -374,6 +392,21 @@ private:
 CWaylandImageDescriptionPromotedPhysicalHandle::~CWaylandImageDescriptionPromotedPhysicalHandle() =
     default;
 
+bool CWaylandImageDescriptionRestorationReference::IsValid() const noexcept
+{
+  return m_lifetime && m_preparedResourceGeneration != 0;
+}
+
+uint64_t CWaylandImageDescriptionRestorationReference::GetPreparedResourceGeneration() const noexcept
+{
+  return m_preparedResourceGeneration;
+}
+
+bool CWaylandImageDescriptionRestorationReference::RestoreOnOwnerThread() const
+{
+  return m_lifetime && m_lifetime->RestoreOnOwnerThread();
+}
+
 bool CWaylandImageDescriptionPromotedPhysicalHandle::IsValid() const noexcept
 {
   return m_lifetime && m_completion && m_preparedResourceGeneration != 0;
@@ -388,6 +421,17 @@ std::shared_ptr<CWaylandImageDescriptionPhysicalCompletionRecord>
 CWaylandImageDescriptionPromotedPhysicalHandle::GetCompletionRecord() const
 {
   return m_completion;
+}
+
+bool CWaylandImageDescriptionPromotedPhysicalHandle::RestoreOnOwnerThread() const
+{
+  return m_lifetime && m_lifetime->RestoreOnOwnerThread();
+}
+
+CWaylandImageDescriptionRestorationReference
+CWaylandImageDescriptionPromotedPhysicalHandle::AcquireRestorationReference() const
+{
+  return {m_lifetime, m_preparedResourceGeneration};
 }
 
 WaylandImageDescriptionRetirementResult CWaylandImageDescriptionPromotedPhysicalHandle::Retire()
