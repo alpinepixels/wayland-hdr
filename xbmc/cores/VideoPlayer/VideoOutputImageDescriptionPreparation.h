@@ -42,10 +42,10 @@ struct OutputImageDescriptionPreparationCommand
     const OutputImageDescriptionPreparationCommand& left,
     const OutputImageDescriptionPreparationCommand& right)
 {
-  // Frame sequence/handle, transition generation, collector qualification and
-  // request generation are logical qualification domains. The exact current-output mailbox
-  // generation is intentionally an exception: a successor replacement must not let an older
-  // prepared resource stand in for the new command's physical proof.
+  // Frame sequence/handle, transition, collector qualification, output-command
+  // mailbox and request generations are logical qualification domains. They do
+  // not create a new physical image-description lifetime when the physical
+  // preparation facts remain unchanged.
   return left.authorization.owner == right.authorization.owner &&
          left.authorization.identity.epoch == right.authorization.identity.epoch &&
          left.authorization.identity.timelineGeneration ==
@@ -56,7 +56,6 @@ struct OutputImageDescriptionPreparationCommand
          left.desiredOutput.encoding == right.desiredOutput.encoding &&
          left.desiredOutput.mode == right.desiredOutput.mode &&
          HasSameOutputImageDescriptionContract(left.parameters, right.parameters) &&
-         left.outputCommandMailboxGeneration == right.outputCommandMailboxGeneration &&
          left.executionContextGeneration == right.executionContextGeneration;
 }
 

@@ -259,11 +259,14 @@ TEST(TestWaylandImageDescriptionPreparationPlatform,
   ++second.authorization.identity.sequence;
   ++second.authorization.handle.generation;
   ++second.transitionGeneration;
+  ++second.outputCommandMailboxGeneration;
   // Pure NEWER stays in the same collector lifetime.
   EXPECT_EQ(second.collectorQualificationGeneration,
             first.collectorQualificationGeneration);
 
   EXPECT_FALSE(HasSameOutputImageDescriptionPreparationCommand(first, second));
+  EXPECT_NE(second.outputCommandMailboxGeneration, first.outputCommandMailboxGeneration);
+  EXPECT_TRUE(HasSameOutputImageDescriptionPhysicalPreparation(first, second));
   EXPECT_TRUE(HasSameOutputImageDescriptionContract(first.parameters,
                                                     second.parameters));
   EXPECT_EQ(first.desiredOutput.encoding, second.desiredOutput.encoding);
@@ -618,6 +621,10 @@ TEST(TestWaylandImageDescriptionPreparationPlatform,
   ++second.authorization.identity.sequence;
   ++second.authorization.handle.generation;
   ++second.transitionGeneration;
+  ++second.outputCommandMailboxGeneration;
+
+  EXPECT_NE(second.outputCommandMailboxGeneration, first.outputCommandMailboxGeneration);
+  EXPECT_TRUE(HasSameOutputImageDescriptionPhysicalPreparation(first, second));
 
   ASSERT_EQ(fixture.platform->Submit(first),
             OutputImageDescriptionPreparationSubmissionStatus::ACCEPTED);
@@ -625,6 +632,7 @@ TEST(TestWaylandImageDescriptionPreparationPlatform,
   ASSERT_EQ(fixture.backend.resources.size(), 1U);
   const auto resourceGeneration = fixture.owner->GetSnapshot().preparedResourceGeneration;
   ASSERT_NE(resourceGeneration, 0U);
+  auto resource = fixture.backend.resources.front();
 
   ASSERT_EQ(fixture.platform->Submit(second),
             OutputImageDescriptionPreparationSubmissionStatus::ACCEPTED);
@@ -636,7 +644,10 @@ TEST(TestWaylandImageDescriptionPreparationPlatform,
   ASSERT_EQ(commands.size(), 1U);
   ASSERT_EQ(resources.size(), 1U);
   EXPECT_TRUE(HasSameOutputImageDescriptionPreparationCommand(commands.front(), second));
+  EXPECT_FALSE(HasSameOutputImageDescriptionPreparationCommand(commands.front(), first));
   EXPECT_EQ(resources.front(), resourceGeneration);
+  EXPECT_EQ(fixture.backend.resources.size(), 1U);
+  EXPECT_EQ(resource->destroyCount, 0U);
 }
 
 
