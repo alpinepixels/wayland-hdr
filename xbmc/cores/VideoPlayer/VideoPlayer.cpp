@@ -105,6 +105,9 @@ struct CVideoPlayer::PlatformAuthorityInvalidationRegistration
     std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget> activeOutputResourceOwner;
     std::optional<KODI::VIDEO::VideoAuthorityDeferredRegistrationToken>
         activeOutputResourceRegistration;
+    std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget> cleanupObligationReporterOwner;
+    std::optional<KODI::VIDEO::VideoAuthorityDeferredRegistrationToken>
+        cleanupObligationReporterRegistration;
   std::shared_ptr<KODI::VIDEO::IOutputImageDescriptionPreparationPlatform>
       imageDescriptionPreparationPlatform;
   std::shared_ptr<KODI::VIDEO::IOutputImageDescriptionPreparationCommitter>
@@ -940,6 +943,22 @@ CVideoPlayer::CVideoPlayer(IPlayerCallback& callback)
       }
     }
 
+    auto cleanupObligationReporterOwner = system->GetCleanupObligationReporterTarget();
+    if (cleanupObligationReporterOwner)
+    {
+      const auto registration = m_renderManager.RegisterDeferredAuthorityTarget(
+          KODI::VIDEO::VideoAuthorityRevocationTarget::CLEANUP_OBLIGATION_REPORTER,
+          cleanupObligationReporterOwner);
+      if (registration.status == KODI::VIDEO::VideoAuthorityDeferredRegistrationStatus::REGISTERED &&
+          registration.registration)
+      {
+        m_platformAuthorityInvalidationRegistration->cleanupObligationReporterOwner =
+            std::move(cleanupObligationReporterOwner);
+        m_platformAuthorityInvalidationRegistration->cleanupObligationReporterRegistration =
+            *registration.registration;
+      }
+    }
+
     auto imageDescriptionPreparationPlatform =
         system->GetOutputImageDescriptionPreparationPlatform();
     if (imageDescriptionPreparationPlatform)
@@ -985,6 +1004,15 @@ CVideoPlayer::~CVideoPlayer()
         {});
     m_platformAuthorityInvalidationRegistration->imageDescriptionPreparationCommitter.reset();
     m_platformAuthorityInvalidationRegistration->imageDescriptionPreparationPlatform.reset();
+  }
+
+  if (m_platformAuthorityInvalidationRegistration &&
+      m_platformAuthorityInvalidationRegistration->cleanupObligationReporterRegistration)
+  {
+    static_cast<void>(m_renderManager.UnregisterDeferredAuthorityTarget(
+        *m_platformAuthorityInvalidationRegistration->cleanupObligationReporterRegistration));
+    m_platformAuthorityInvalidationRegistration->cleanupObligationReporterRegistration.reset();
+    m_platformAuthorityInvalidationRegistration->cleanupObligationReporterOwner.reset();
   }
 
   if (m_platformAuthorityInvalidationRegistration &&

@@ -136,6 +136,13 @@ void CWaylandImageDescriptionPreparationPlatform::SetReadyActivationRouter(
   m_readyActivationRouter = std::move(router);
 }
 
+void CWaylandImageDescriptionPreparationPlatform::SetPhysicalCandidateAdmission(
+    std::function<bool()> admission)
+{
+  std::unique_lock lock(m_mutex);
+  m_physicalCandidateAdmission = std::move(admission);
+}
+
 KODI::VIDEO::OutputImageDescriptionPreparationSubmissionStatus
 CWaylandImageDescriptionPreparationPlatform::Submit(
     const KODI::VIDEO::OutputImageDescriptionPreparationCommand& command)
@@ -233,6 +240,7 @@ CWaylandImageDescriptionPreparationPlatform::TryStartPending()
 
   OutputImageDescriptionPreparationCommand command;
   CWaylandImageDescriptionPreparationFactory* factory{nullptr};
+  std::function<bool()> physicalCandidateAdmission;
   WaylandImageDescriptionPreparationOwnerSnapshot currentOwner;
   bool hasCurrent{false};
   bool retirementRequested{false};
@@ -244,6 +252,7 @@ CWaylandImageDescriptionPreparationPlatform::TryStartPending()
       return OutputImageDescriptionPreparationSubmissionStatus::OWNER_UNAVAILABLE;
     command = *m_pendingCommand;
     factory = m_factory;
+    physicalCandidateAdmission = m_physicalCandidateAdmission;
     currentOwner = m_owner->GetSnapshot();
     hasCurrent = m_currentCommand.has_value() ||
                  currentOwner.preparedResourceGeneration != 0;
@@ -252,6 +261,11 @@ CWaylandImageDescriptionPreparationPlatform::TryStartPending()
 
   if (!factory)
     return OutputImageDescriptionPreparationSubmissionStatus::OWNER_UNAVAILABLE;
+
+  // This call intentionally occurs after platform locks are released. It observes only the
+  // transaction coordinator and cannot create a platform/coordinator lock inversion.
+  if (physicalCandidateAdmission && !physicalCandidateAdmission())
+    return OutputImageDescriptionPreparationSubmissionStatus::RETRY_LATER;
 
   if (hasCurrent)
   {

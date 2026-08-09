@@ -371,6 +371,36 @@ CWaylandImageDescriptionPreparationOwner::RequestAttachment(uint64_t preparedRes
   return preparation->RequestAttachment();
 }
 
+WaylandImageDescriptionPromotionTransferResult
+CWaylandImageDescriptionPreparationOwner::TransferReadyForPromotion(
+    const WaylandImageDescriptionPreparationSnapshot& expected)
+{
+  if (expected.preparedResourceGeneration == 0 ||
+      expected.state != WaylandImageDescriptionPreparationState::READY)
+  {
+    return {WaylandImageDescriptionPromotionTransferStatus::STALE, std::nullopt};
+  }
+
+  std::unique_lock lock(m_mutex);
+  if (m_shutdownPending || m_shutdownComplete || !m_currentPreparation)
+    return {WaylandImageDescriptionPromotionTransferStatus::STALE, std::nullopt};
+
+  const auto current = m_currentPreparation->GetSnapshot();
+  if (current.preparedResourceGeneration != expected.preparedResourceGeneration ||
+      current.state != WaylandImageDescriptionPreparationState::READY ||
+      current.request.bindingGeneration != expected.request.bindingGeneration ||
+      current.request.surfaceLifetimeToken != expected.request.surfaceLifetimeToken ||
+      current.request.revocationGeneration != expected.request.revocationGeneration)
+  {
+    return {WaylandImageDescriptionPromotionTransferStatus::STALE, std::nullopt};
+  }
+
+  auto result = m_currentPreparation->TransferReadyForPromotion(expected);
+  if (result.IsTransferred())
+    m_currentPreparation.reset();
+  return result;
+}
+
 bool CWaylandImageDescriptionPreparationOwner::ReleaseCompletedPreparation()
 {
   std::unique_lock lock(m_mutex);

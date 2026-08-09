@@ -371,6 +371,32 @@ private:
   std::shared_ptr<CWaylandImageDescriptionPhysicalLifetime> m_cleanupHold;
 };
 
+CWaylandImageDescriptionPromotedPhysicalHandle::~CWaylandImageDescriptionPromotedPhysicalHandle() =
+    default;
+
+bool CWaylandImageDescriptionPromotedPhysicalHandle::IsValid() const noexcept
+{
+  return m_lifetime && m_completion && m_preparedResourceGeneration != 0;
+}
+
+uint64_t CWaylandImageDescriptionPromotedPhysicalHandle::GetPreparedResourceGeneration() const noexcept
+{
+  return m_preparedResourceGeneration;
+}
+
+std::shared_ptr<CWaylandImageDescriptionPhysicalCompletionRecord>
+CWaylandImageDescriptionPromotedPhysicalHandle::GetCompletionRecord() const
+{
+  return m_completion;
+}
+
+WaylandImageDescriptionRetirementResult CWaylandImageDescriptionPromotedPhysicalHandle::Retire()
+    const
+{
+  return m_lifetime ? m_lifetime->RequestRetirement()
+                    : WaylandImageDescriptionRetirementResult::STALE;
+}
+
 bool WaylandImageDescriptionPreparationRequest::IsValid() const
 {
   return bindingGeneration != 0 && surfaceLifetimeToken != 0 && transitionGeneration != 0 &&
@@ -495,6 +521,49 @@ WaylandImageDescriptionAttachmentResult CWaylandImageDescriptionPreparation::Req
   return lifetime ? lifetime->RequestAttachment() : WaylandImageDescriptionAttachmentResult::STALE;
 }
 
+WaylandImageDescriptionPromotionTransferResult
+CWaylandImageDescriptionPreparation::TransferReadyForPromotion(
+    const WaylandImageDescriptionPreparationSnapshot& expected)
+{
+  std::unique_lock lock(m_mutex);
+  if (expected.preparedResourceGeneration == 0 ||
+      expected.preparedResourceGeneration != m_preparedResourceGeneration ||
+      expected.state != WaylandImageDescriptionPreparationState::READY ||
+      expected.request.bindingGeneration != m_request.bindingGeneration ||
+      expected.request.surfaceLifetimeToken != m_request.surfaceLifetimeToken ||
+      expected.request.revocationGeneration != m_request.revocationGeneration ||
+      expected.request.qualification.requestGeneration != m_request.qualification.requestGeneration ||
+      expected.request.qualification.qualificationGeneration !=
+          m_request.qualification.qualificationGeneration)
+  {
+    return {WaylandImageDescriptionPromotionTransferStatus::STALE, std::nullopt};
+  }
+
+  switch (m_state)
+  {
+    case WaylandImageDescriptionPreparationState::READY:
+      break;
+    case WaylandImageDescriptionPreparationState::PROMOTED:
+      return {WaylandImageDescriptionPromotionTransferStatus::DUPLICATE, std::nullopt};
+    case WaylandImageDescriptionPreparationState::PREPARING:
+      return {WaylandImageDescriptionPromotionTransferStatus::NOT_READY, std::nullopt};
+    case WaylandImageDescriptionPreparationState::RETIRING:
+    case WaylandImageDescriptionPreparationState::COMPLETE:
+      return {WaylandImageDescriptionPromotionTransferStatus::RETIRING, std::nullopt};
+    case WaylandImageDescriptionPreparationState::FAILED:
+    case WaylandImageDescriptionPreparationState::ABSENT:
+      return {WaylandImageDescriptionPromotionTransferStatus::STALE, std::nullopt};
+  }
+
+  if (!m_physicalLifetime || !m_completionRecord)
+    return {WaylandImageDescriptionPromotionTransferStatus::STALE, std::nullopt};
+
+  auto handle = CWaylandImageDescriptionPromotedPhysicalHandle{
+      std::move(m_physicalLifetime), m_completionRecord, m_preparedResourceGeneration};
+  m_state = WaylandImageDescriptionPreparationState::PROMOTED;
+  return {WaylandImageDescriptionPromotionTransferStatus::TRANSFERRED, std::move(handle)};
+}
+
 WaylandImageDescriptionCallbackResult CWaylandImageDescriptionPreparation::HandleReady(
     uint64_t generation)
 {
@@ -508,6 +577,8 @@ WaylandImageDescriptionCallbackResult CWaylandImageDescriptionPreparation::Handl
       return WaylandImageDescriptionCallbackResult::ACCEPTED;
     case WaylandImageDescriptionPreparationState::READY:
       return WaylandImageDescriptionCallbackResult::DUPLICATE;
+    case WaylandImageDescriptionPreparationState::PROMOTED:
+      return WaylandImageDescriptionCallbackResult::STALE;
     case WaylandImageDescriptionPreparationState::RETIRING:
       return WaylandImageDescriptionCallbackResult::CLEANUP_ONLY;
     case WaylandImageDescriptionPreparationState::FAILED:
@@ -534,6 +605,7 @@ WaylandImageDescriptionCallbackResult CWaylandImageDescriptionPreparation::Handl
     case WaylandImageDescriptionPreparationState::RETIRING:
       return WaylandImageDescriptionCallbackResult::CLEANUP_ONLY;
     case WaylandImageDescriptionPreparationState::READY:
+    case WaylandImageDescriptionPreparationState::PROMOTED:
     case WaylandImageDescriptionPreparationState::COMPLETE:
     case WaylandImageDescriptionPreparationState::ABSENT:
       return WaylandImageDescriptionCallbackResult::STALE;
@@ -562,12 +634,14 @@ WaylandImageDescriptionRetirementResult CWaylandImageDescriptionPreparation::Ret
     std::unique_lock lock(m_mutex);
     switch (m_state)
     {
-      case WaylandImageDescriptionPreparationState::PREPARING:
-      case WaylandImageDescriptionPreparationState::READY:
-      case WaylandImageDescriptionPreparationState::FAILED:
+    case WaylandImageDescriptionPreparationState::PREPARING:
+    case WaylandImageDescriptionPreparationState::READY:
+    case WaylandImageDescriptionPreparationState::FAILED:
         m_state = WaylandImageDescriptionPreparationState::RETIRING;
-        lifetime = m_physicalLifetime;
-        break;
+      lifetime = m_physicalLifetime;
+      break;
+      case WaylandImageDescriptionPreparationState::PROMOTED:
+        return WaylandImageDescriptionRetirementResult::STALE;
       case WaylandImageDescriptionPreparationState::RETIRING:
         lifetime = m_physicalLifetime;
         break;

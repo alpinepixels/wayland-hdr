@@ -1650,6 +1650,12 @@ CWinSystemWayland::GetActiveOutputResourceAuthorityTarget()
   return m_colorManager ? m_colorManager->GetActiveOutputResourceAuthorityTarget() : nullptr;
 }
 
+std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget>
+CWinSystemWayland::GetCleanupObligationReporterTarget()
+{
+  return m_colorManager ? m_colorManager->GetCleanupObligationReporterTarget() : nullptr;
+}
+
 std::shared_ptr<KODI::VIDEO::IOutputImageDescriptionPreparationPlatform>
 CWinSystemWayland::GetOutputImageDescriptionPreparationPlatform()
 {

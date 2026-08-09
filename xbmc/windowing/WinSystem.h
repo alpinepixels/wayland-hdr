@@ -239,6 +239,11 @@ public:
   {
     return {};
   }
+  virtual std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget>
+  GetCleanupObligationReporterTarget()
+  {
+    return {};
+  }
 
   virtual std::shared_ptr<KODI::VIDEO::IOutputImageDescriptionPreparationPlatform>
   GetOutputImageDescriptionPreparationPlatform()

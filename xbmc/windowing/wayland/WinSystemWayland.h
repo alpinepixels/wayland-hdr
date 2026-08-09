@@ -111,6 +111,8 @@ public:
   GetImageDescriptionActivationMailboxAuthorityTarget() override;
   std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget>
   GetActiveOutputResourceAuthorityTarget() override;
+  [[nodiscard]] std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget>
+  GetCleanupObligationReporterTarget() override;
   std::shared_ptr<KODI::VIDEO::IOutputImageDescriptionPreparationPlatform>
   GetOutputImageDescriptionPreparationPlatform() override;
 

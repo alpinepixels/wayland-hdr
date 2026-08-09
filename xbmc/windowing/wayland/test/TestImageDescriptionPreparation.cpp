@@ -4,7 +4,9 @@
  */
 
 #include "windowing/wayland/ImageDescriptionPreparation.h"
+#include "windowing/wayland/ActiveOutputAuthorityTarget.h"
 
+#include <chrono>
 #include <limits>
 #include <memory>
 #include <stdexcept>
@@ -51,25 +53,32 @@ public:
   {
     while (!m_work.empty())
     {
-      auto task = std::move(m_work.front());
-      m_work.erase(m_work.begin());
-      m_onOwnerThread = true;
+      DrainOne();
+    }
+  }
+
+  void DrainOne()
+  {
+    if (m_work.empty())
+      return;
+    auto task = std::move(m_work.front());
+    m_work.erase(m_work.begin());
+    m_onOwnerThread = true;
+    try
+    {
+      task.execute();
+    }
+    catch (...)
+    {
       try
       {
-        task.execute();
+        task.reconcile();
       }
       catch (...)
       {
-        try
-        {
-          task.reconcile();
-        }
-        catch (...)
-        {
-        }
       }
-      m_onOwnerThread = false;
     }
+    m_onOwnerThread = false;
   }
 
   void SetForcedResult(WaylandImageDescriptionOwnerTaskEnqueueResult result)
@@ -244,6 +253,48 @@ std::shared_ptr<CWaylandImageDescriptionPreparation> Create(
   executor.Drain();
   return result.preparation;
 }
+
+WaylandActivationReceiverQualification Qualification(uint64_t preparedResourceGeneration)
+{
+  WaylandActivationReceiverQualification qualification;
+  qualification.surfaceMailboxRequestGeneration = 101;
+  qualification.imageDescriptionMailboxRequestGeneration = 201;
+  qualification.surfaceLifetimeToken = 301;
+  qualification.outputLifetimeGeneration = 401;
+  qualification.bindingGeneration = 501;
+  qualification.authorization = {KODI::VIDEO::OutputAuthorizationOwner::PRESENTATION,
+                                 {1, 2, 3}, {1, 4}, 5, 6, 7};
+  qualification.preparedResourceGeneration = preparedResourceGeneration;
+  return qualification;
+}
+
+WaylandAuthoritativeActiveOutputSnapshot ActiveSnapshot(
+    const WaylandActivationReceiverQualification& qualification)
+{
+  return {MakeWaylandAuthoritativeActiveOutputIdentity(qualification),
+          WaylandAuthoritativeActiveOutputState::IMAGE_DESCRIPTION_ACTIVE};
+}
+
+WaylandActiveOutputPromotionLease Reserve(
+    CWaylandActiveOutputTransactionCoordinator& coordinator,
+    const WaylandActivationReceiverQualification& qualification)
+{
+  EXPECT_TRUE(coordinator.QualifyCandidate(qualification, WaylandActivationReceiverStatus::READY));
+  WaylandActiveOutputPromotionLease lease;
+  EXPECT_EQ(coordinator.ReservePromotion(ActiveSnapshot(qualification), qualification, lease),
+            WaylandActiveOutputPromotionStatus::RESERVED);
+  return lease;
+}
+
+KODI::VIDEO::VideoAuthorityDeferredTargetRequest RevocationRequest(
+    KODI::VIDEO::VideoAuthorityRevocationTarget target)
+{
+  return {target,
+          {KODI::VIDEO::VideoAuthorityRevocationEvent::SURFACE_REPLACEMENT,
+           KODI::VIDEO::VideoAuthorityRevocationScope::CURRENT_OUTPUT |
+               KODI::VIDEO::VideoAuthorityRevocationScope::OUTPUT_SHADOW |
+               KODI::VIDEO::VideoAuthorityRevocationScope::PLATFORM_PREPARATION}};
+}
 } // namespace
 
 TEST(TestWaylandImageDescriptionPreparation, CreationAllocatesOnePhysicalLifetimeAndPrepares)
@@ -319,6 +370,507 @@ TEST(TestWaylandImageDescriptionPreparation, ReadyAttachmentQueuesAndExecutesOnO
   EXPECT_EQ(backend.facts[0]->attachCount, 1U);
   EXPECT_FALSE(backend.facts[0]->attachedOffOwnerThread);
   EXPECT_EQ(preparation->RequestAttachment(), WaylandImageDescriptionAttachmentResult::DUPLICATE);
+}
+
+TEST(TestWaylandImageDescriptionPreparation,
+     ReadyPromotionTransferIsOneShotAndPromotedDestructorDoesNotRetire)
+{
+  auto executor = std::make_shared<CFakeOwnerExecutor>();
+  CFakePreparationBackend backend(*executor);
+  CWaylandImageDescriptionPreparationFactory factory(backend, executor);
+  auto preparation = Create(factory, *executor);
+  ASSERT_EQ(backend.callbacks[0].Ready(), WaylandImageDescriptionCallbackResult::ACCEPTED);
+
+  const auto expected = preparation->GetSnapshot();
+  auto transfer = preparation->TransferReadyForPromotion(expected);
+  ASSERT_TRUE(transfer.IsTransferred());
+  EXPECT_EQ(preparation->GetSnapshot().state, WaylandImageDescriptionPreparationState::PROMOTED);
+  EXPECT_EQ(preparation->Retire(), WaylandImageDescriptionRetirementResult::STALE);
+  EXPECT_EQ(preparation->TransferReadyForPromotion(expected).status,
+            WaylandImageDescriptionPromotionTransferStatus::DUPLICATE);
+
+  preparation.reset();
+  EXPECT_EQ(backend.facts[0]->destroyCount, 0U);
+  ASSERT_TRUE(transfer.handle);
+  EXPECT_EQ(transfer.handle->Retire(), WaylandImageDescriptionRetirementResult::ACCEPTED);
+  executor->Drain();
+  EXPECT_EQ(backend.facts[0]->destroyCount, 1U);
+}
+
+TEST(TestWaylandImageDescriptionPreparation,
+     CoordinatorRevocationAfterTransferRetiresProvisionalWithoutLogicalPromotion)
+{
+  auto executor = std::make_shared<CFakeOwnerExecutor>();
+  CFakePreparationBackend backend(*executor);
+  CWaylandImageDescriptionPreparationFactory factory(backend, executor);
+  auto preparation = Create(factory, *executor);
+  ASSERT_EQ(backend.callbacks[0].Ready(), WaylandImageDescriptionCallbackResult::ACCEPTED);
+
+  CWaylandActiveOutputTransactionCoordinator coordinator;
+  const auto qualification = Qualification(preparation->GetSnapshot().preparedResourceGeneration);
+  const auto lease = Reserve(coordinator, qualification);
+  auto transfer = preparation->TransferReadyForPromotion(preparation->GetSnapshot());
+  ASSERT_TRUE(transfer.IsTransferred());
+  ASSERT_TRUE(transfer.handle);
+  ASSERT_EQ(coordinator.PublishProvisional(lease, *transfer.handle),
+            WaylandActiveOutputPromotionStatus::PUBLISHED);
+
+  auto revoked = coordinator.RevokeTransaction();
+  EXPECT_TRUE(revoked.logicalAuthorityRevoked == false);
+  EXPECT_TRUE(revoked.retirementAttemptRequired);
+  const auto retirements = coordinator.RetryPendingRetirements();
+  ASSERT_EQ(retirements.size(), 1U);
+  EXPECT_EQ(retirements.front(), WaylandImageDescriptionRetirementResult::ACCEPTED);
+  executor->Drain();
+  EXPECT_EQ(backend.facts[0]->destroyCount, 1U);
+  EXPECT_FALSE(coordinator.GetSnapshot());
+}
+
+TEST(TestWaylandImageDescriptionPreparation,
+     StaleFinalCommitRetiresProvisionalAndPreservesPriorLogicalState)
+{
+  auto executor = std::make_shared<CFakeOwnerExecutor>();
+  CFakePreparationBackend backend(*executor);
+  CWaylandImageDescriptionPreparationFactory factory(backend, executor);
+  auto preparation = Create(factory, *executor);
+  ASSERT_EQ(backend.callbacks[0].Ready(), WaylandImageDescriptionCallbackResult::ACCEPTED);
+
+  CWaylandActiveOutputTransactionCoordinator coordinator;
+  const auto qualification = Qualification(preparation->GetSnapshot().preparedResourceGeneration);
+  const auto lease = Reserve(coordinator, qualification);
+  auto transfer = preparation->TransferReadyForPromotion(preparation->GetSnapshot());
+  ASSERT_TRUE(transfer.IsTransferred());
+  ASSERT_TRUE(transfer.handle);
+  ASSERT_EQ(coordinator.PublishProvisional(lease, *transfer.handle),
+            WaylandActiveOutputPromotionStatus::PUBLISHED);
+
+  auto staleQualification = qualification;
+  ++staleQualification.outputLifetimeGeneration;
+  EXPECT_EQ(coordinator.CommitPromotion(ActiveSnapshot(qualification), staleQualification,
+                                        WaylandActivationMutationOutcome::AUTHORITATIVE_SUCCESS)
+                .status,
+            WaylandActiveOutputPromotionStatus::STALE);
+  EXPECT_FALSE(coordinator.GetSnapshot());
+  auto abandoned = coordinator.AbortPromotion(lease);
+  EXPECT_TRUE(abandoned.cancelled);
+  EXPECT_TRUE(abandoned.retirementAttemptRequired);
+  const auto retirements = coordinator.RetryPendingRetirements();
+  ASSERT_EQ(retirements.size(), 1U);
+  EXPECT_EQ(retirements.front(), WaylandImageDescriptionRetirementResult::ACCEPTED);
+  executor->Drain();
+  EXPECT_EQ(backend.facts[0]->destroyCount, 1U);
+}
+
+TEST(TestWaylandImageDescriptionPreparation,
+     AuthoritativeCommitInstallsPhysicalAndLogicalStateBeforeRetiringPreviousLkg)
+{
+  auto executor = std::make_shared<CFakeOwnerExecutor>();
+  CFakePreparationBackend backend(*executor);
+  CWaylandImageDescriptionPreparationFactory factory(backend, executor);
+  CWaylandActiveOutputTransactionCoordinator coordinator;
+
+  auto first = Create(factory, *executor);
+  ASSERT_EQ(backend.callbacks[0].Ready(), WaylandImageDescriptionCallbackResult::ACCEPTED);
+  const auto firstQualification = Qualification(first->GetSnapshot().preparedResourceGeneration);
+  const auto firstLease = Reserve(coordinator, firstQualification);
+  auto firstTransfer = first->TransferReadyForPromotion(first->GetSnapshot());
+  ASSERT_TRUE(firstTransfer.IsTransferred());
+  ASSERT_EQ(coordinator.PublishProvisional(firstLease, *firstTransfer.handle),
+            WaylandActiveOutputPromotionStatus::PUBLISHED);
+  EXPECT_EQ(coordinator.CommitPromotion(ActiveSnapshot(firstQualification), firstQualification,
+                                        WaylandActivationMutationOutcome::AUTHORITATIVE_SUCCESS)
+                .status,
+            WaylandActiveOutputPromotionStatus::COMMITTED);
+
+  auto second = Create(factory, *executor, Request());
+  ASSERT_EQ(backend.callbacks[1].Ready(), WaylandImageDescriptionCallbackResult::ACCEPTED);
+  const auto secondQualification = Qualification(second->GetSnapshot().preparedResourceGeneration);
+  const auto secondLease = Reserve(coordinator, secondQualification);
+  auto secondTransfer = second->TransferReadyForPromotion(second->GetSnapshot());
+  ASSERT_TRUE(secondTransfer.IsTransferred());
+  ASSERT_EQ(coordinator.PublishProvisional(secondLease, *secondTransfer.handle),
+            WaylandActiveOutputPromotionStatus::PUBLISHED);
+  auto committed = coordinator.CommitPromotion(
+      ActiveSnapshot(secondQualification), secondQualification,
+      WaylandActivationMutationOutcome::AUTHORITATIVE_SUCCESS);
+  EXPECT_EQ(committed.status, WaylandActiveOutputPromotionStatus::COMMITTED);
+  EXPECT_TRUE(committed.retirementAttemptRequired);
+  ASSERT_TRUE(coordinator.GetSnapshot());
+  EXPECT_EQ(coordinator.GetSnapshot()->identity.preparedResourceGeneration,
+            secondQualification.preparedResourceGeneration);
+  const auto oldLkgCleanup = coordinator.GetCleanupObservation(0);
+  ASSERT_TRUE(oldLkgCleanup);
+  EXPECT_EQ(oldLkgCleanup->preparedResourceGeneration,
+            firstQualification.preparedResourceGeneration);
+  EXPECT_TRUE(SameWaylandAuthoritativeActiveOutputIdentity(oldLkgCleanup->identity,
+                                                            ActiveSnapshot(firstQualification).identity));
+  EXPECT_EQ(backend.facts[0]->destroyCount, 0U);
+  const auto retirements = coordinator.RetryPendingRetirements();
+  ASSERT_EQ(retirements.size(), 1U);
+  EXPECT_EQ(retirements.front(), WaylandImageDescriptionRetirementResult::ACCEPTED);
+  executor->Drain();
+  EXPECT_EQ(backend.facts[0]->destroyCount, 1U);
+}
+
+TEST(TestWaylandImageDescriptionPreparation,
+     NonAuthoritativePhysicalCompletionRecordsObligationAndClosesCandidateAdmission)
+{
+  auto executor = std::make_shared<CFakeOwnerExecutor>();
+  CFakePreparationBackend backend(*executor);
+  CWaylandImageDescriptionPreparationFactory factory(backend, executor);
+  CWaylandActiveOutputTransactionCoordinator coordinator;
+
+  auto preparation = Create(factory, *executor);
+  ASSERT_EQ(backend.callbacks[0].Ready(), WaylandImageDescriptionCallbackResult::ACCEPTED);
+  const auto activeQualification = Qualification(preparation->GetSnapshot().preparedResourceGeneration);
+  const auto lease = Reserve(coordinator, activeQualification);
+  auto transfer = preparation->TransferReadyForPromotion(preparation->GetSnapshot());
+  ASSERT_TRUE(transfer.IsTransferred());
+  ASSERT_EQ(coordinator.PublishProvisional(lease, *transfer.handle),
+            WaylandActiveOutputPromotionStatus::PUBLISHED);
+  ASSERT_EQ(coordinator.CommitPromotion(ActiveSnapshot(activeQualification), activeQualification,
+                                        WaylandActivationMutationOutcome::AUTHORITATIVE_SUCCESS)
+                .status,
+            WaylandActiveOutputPromotionStatus::COMMITTED);
+
+  auto candidate = ActiveSnapshot(activeQualification).identity;
+  ++candidate.imageDescriptionMailboxRequestGeneration;
+  ++candidate.preparedResourceGeneration;
+  EXPECT_TRUE(coordinator.RecordNonAuthoritativePhysicalCompletion(
+      candidate, WaylandActivationMutationOutcome::PHYSICALLY_COMPLETED_NON_AUTHORITATIVE));
+  EXPECT_TRUE(coordinator.GetRestorationObligation());
+  EXPECT_FALSE(coordinator.CanStartPhysicalCandidate());
+  auto work = coordinator.CloseAndExtract();
+  EXPECT_TRUE(work.retirementAttemptRequired);
+  const auto retirements = coordinator.RetryPendingRetirements();
+  ASSERT_EQ(retirements.size(), 1U);
+  EXPECT_EQ(retirements.front(), WaylandImageDescriptionRetirementResult::ACCEPTED);
+  executor->Drain();
+}
+
+TEST(TestWaylandImageDescriptionPreparation,
+     RejectedOldLkgRetirementRemainsActionableUntilExactCompletion)
+{
+  const std::vector<WaylandImageDescriptionOwnerTaskEnqueueResult> rejectedSubmissions{
+      WaylandImageDescriptionOwnerTaskEnqueueResult::ADMISSION_CLOSED,
+      WaylandImageDescriptionOwnerTaskEnqueueResult::OWNER_UNAVAILABLE,
+      WaylandImageDescriptionOwnerTaskEnqueueResult::INVALID_TASK};
+
+  for (const auto rejected : rejectedSubmissions)
+  {
+    SCOPED_TRACE(static_cast<int>(rejected));
+    auto executor = std::make_shared<CFakeOwnerExecutor>();
+    CScopedExecutorDrain executorDrain(executor);
+    CFakePreparationBackend backend(*executor);
+    CWaylandImageDescriptionPreparationFactory factory(backend, executor);
+    CWaylandActiveOutputTransactionCoordinator coordinator;
+
+    auto first = Create(factory, *executor);
+    ASSERT_EQ(backend.callbacks[0].Ready(), WaylandImageDescriptionCallbackResult::ACCEPTED);
+    const auto firstQualification = Qualification(first->GetSnapshot().preparedResourceGeneration);
+    const auto firstLease = Reserve(coordinator, firstQualification);
+    auto firstTransfer = first->TransferReadyForPromotion(first->GetSnapshot());
+    ASSERT_TRUE(firstTransfer.IsTransferred());
+    ASSERT_EQ(coordinator.PublishProvisional(firstLease, *firstTransfer.handle),
+              WaylandActiveOutputPromotionStatus::PUBLISHED);
+    ASSERT_EQ(coordinator.CommitPromotion(ActiveSnapshot(firstQualification), firstQualification,
+                                          WaylandActivationMutationOutcome::AUTHORITATIVE_SUCCESS)
+                  .status,
+              WaylandActiveOutputPromotionStatus::COMMITTED);
+
+    auto second = Create(factory, *executor, Request(21));
+    ASSERT_EQ(backend.callbacks[1].Ready(), WaylandImageDescriptionCallbackResult::ACCEPTED);
+    const auto secondQualification = Qualification(second->GetSnapshot().preparedResourceGeneration);
+    const auto secondLease = Reserve(coordinator, secondQualification);
+    auto secondTransfer = second->TransferReadyForPromotion(second->GetSnapshot());
+    ASSERT_TRUE(secondTransfer.IsTransferred());
+    ASSERT_EQ(coordinator.PublishProvisional(secondLease, *secondTransfer.handle),
+              WaylandActiveOutputPromotionStatus::PUBLISHED);
+    ASSERT_EQ(coordinator.CommitPromotion(ActiveSnapshot(secondQualification), secondQualification,
+                                          WaylandActivationMutationOutcome::AUTHORITATIVE_SUCCESS)
+                  .status,
+              WaylandActiveOutputPromotionStatus::COMMITTED);
+    ASSERT_EQ(coordinator.GetSnapshot()->identity.preparedResourceGeneration,
+              secondQualification.preparedResourceGeneration);
+
+    executor->SetForcedResult(rejected);
+    const auto rejectedAttempts = coordinator.RetryPendingRetirements();
+    ASSERT_EQ(rejectedAttempts.size(), 1U);
+    EXPECT_EQ(rejectedAttempts.front(),
+              rejected == WaylandImageDescriptionOwnerTaskEnqueueResult::ADMISSION_CLOSED
+                  ? WaylandImageDescriptionRetirementResult::ADMISSION_CLOSED
+                  : rejected == WaylandImageDescriptionOwnerTaskEnqueueResult::OWNER_UNAVAILABLE
+                        ? WaylandImageDescriptionRetirementResult::OWNER_UNAVAILABLE
+                        : WaylandImageDescriptionRetirementResult::INVALID_OWNER_TASK);
+    const auto pending = coordinator.GetCleanupObservation(0);
+    ASSERT_TRUE(pending && pending->completion);
+    EXPECT_FALSE(pending->completion->GetSnapshot().complete);
+    EXPECT_FALSE(coordinator.CanStartPhysicalCandidate());
+    EXPECT_EQ(backend.facts[0]->destroyCount, 0U);
+    EXPECT_EQ(executor->Pending(), 0U);
+    const auto repeatedRejectedAttempts = coordinator.RetryPendingRetirements();
+    ASSERT_EQ(repeatedRejectedAttempts.size(), 1U);
+    EXPECT_EQ(repeatedRejectedAttempts.front(), rejectedAttempts.front());
+    EXPECT_EQ(executor->Pending(), 0U);
+
+    executor->SetForcedResult(WaylandImageDescriptionOwnerTaskEnqueueResult::ACCEPTED);
+    const auto retried = coordinator.RetryPendingRetirements();
+    ASSERT_EQ(retried.size(), 1U);
+    EXPECT_EQ(retried.front(), WaylandImageDescriptionRetirementResult::ACCEPTED);
+    EXPECT_EQ(executor->Pending(), 1U);
+    executor->Drain();
+    EXPECT_TRUE(pending->completion->GetSnapshot().complete);
+    EXPECT_EQ(backend.facts[0]->destroyCount, 1U);
+    EXPECT_EQ(coordinator.GetSnapshot()->identity.preparedResourceGeneration,
+              secondQualification.preparedResourceGeneration);
+    EXPECT_TRUE(coordinator.CanStartPhysicalCandidate());
+
+    const auto shutdown = coordinator.CloseAndExtract();
+    EXPECT_TRUE(shutdown.retirementAttemptRequired);
+    const auto shutdownRetirements = coordinator.RetryPendingRetirements();
+    ASSERT_EQ(shutdownRetirements.size(), 1U);
+    EXPECT_EQ(shutdownRetirements.front(), WaylandImageDescriptionRetirementResult::ACCEPTED);
+    executor->Drain();
+    EXPECT_EQ(backend.facts[1]->destroyCount, 1U);
+  }
+}
+
+TEST(TestWaylandImageDescriptionPreparation,
+     RejectedProvisionalRetirementRemainsActionableThroughRevocationAndShutdown)
+{
+  const std::vector<WaylandImageDescriptionOwnerTaskEnqueueResult> rejectedSubmissions{
+      WaylandImageDescriptionOwnerTaskEnqueueResult::ADMISSION_CLOSED,
+      WaylandImageDescriptionOwnerTaskEnqueueResult::OWNER_UNAVAILABLE,
+      WaylandImageDescriptionOwnerTaskEnqueueResult::INVALID_TASK};
+
+  for (const auto rejected : rejectedSubmissions)
+  {
+    SCOPED_TRACE(static_cast<int>(rejected));
+    auto executor = std::make_shared<CFakeOwnerExecutor>();
+    CScopedExecutorDrain executorDrain(executor);
+    CFakePreparationBackend backend(*executor);
+    CWaylandImageDescriptionPreparationFactory factory(backend, executor);
+    CWaylandActiveOutputTransactionCoordinator coordinator;
+
+    auto preparation = Create(factory, *executor);
+    ASSERT_EQ(backend.callbacks[0].Ready(), WaylandImageDescriptionCallbackResult::ACCEPTED);
+    const auto qualification = Qualification(preparation->GetSnapshot().preparedResourceGeneration);
+    const auto lease = Reserve(coordinator, qualification);
+    auto transfer = preparation->TransferReadyForPromotion(preparation->GetSnapshot());
+    ASSERT_TRUE(transfer.IsTransferred());
+    ASSERT_EQ(coordinator.PublishProvisional(lease, *transfer.handle),
+              WaylandActiveOutputPromotionStatus::PUBLISHED);
+
+    executor->SetForcedResult(rejected);
+    const auto revoked = coordinator.RevokeTransaction();
+    EXPECT_TRUE(revoked.retirementAttemptRequired);
+    const auto rejectedAttempts = coordinator.RetryPendingRetirements();
+    ASSERT_EQ(rejectedAttempts.size(), 1U);
+    const auto pending = coordinator.GetCleanupObservation(0);
+    ASSERT_TRUE(pending && pending->completion);
+    EXPECT_FALSE(pending->completion->GetSnapshot().complete);
+    EXPECT_FALSE(coordinator.CanStartPhysicalCandidate());
+    EXPECT_EQ(executor->Pending(), 0U);
+    EXPECT_FALSE(coordinator.RevokeTransaction().retirementAttemptRequired);
+    EXPECT_EQ(coordinator.GetCleanupObservation(0)->preparedResourceGeneration,
+              qualification.preparedResourceGeneration);
+
+    executor->SetForcedResult(WaylandImageDescriptionOwnerTaskEnqueueResult::ACCEPTED);
+    static_cast<void>(coordinator.CloseAndExtract());
+    const auto retried = coordinator.RetryPendingRetirements();
+    ASSERT_EQ(retried.size(), 1U);
+    EXPECT_EQ(retried.front(), WaylandImageDescriptionRetirementResult::ACCEPTED);
+    EXPECT_FALSE(coordinator.WaitForPendingRetirements(std::chrono::milliseconds{0}));
+    executor->Drain();
+    EXPECT_TRUE(pending->completion->GetSnapshot().complete);
+    EXPECT_TRUE(coordinator.WaitForPendingRetirements(std::chrono::milliseconds{0}));
+    EXPECT_EQ(backend.facts[0]->destroyCount, 1U);
+    EXPECT_EQ(coordinator.RetryPendingRetirements().size(), 0U);
+  }
+}
+
+TEST(TestWaylandImageDescriptionPreparation,
+     CleanupReporterIsProductionBoundAndObservesNoAbsentCleanup)
+{
+  using KODI::VIDEO::VideoAuthorityDeferredBindingKind;
+  using KODI::VIDEO::VideoAuthorityDeferredRegistrationStatus;
+  using KODI::VIDEO::VideoAuthorityDeferredTargetRegistry;
+  using KODI::VIDEO::VideoAuthorityRevocationTarget;
+  using KODI::VIDEO::VideoAuthorityTargetOutcome;
+
+  const auto coordinator = std::make_shared<CWaylandActiveOutputTransactionCoordinator>();
+  CWaylandActiveOutputAuthorityTarget active(coordinator);
+  auto reporter = std::make_shared<CWaylandActiveOutputCleanupObligationReporter>(coordinator);
+  EXPECT_EQ(reporter->GetTarget(), VideoAuthorityRevocationTarget::CLEANUP_OBLIGATION_REPORTER);
+  EXPECT_EQ(reporter->GetBindingKind(), VideoAuthorityDeferredBindingKind::PRODUCTION);
+  EXPECT_EQ(active.Revoke(RevocationRequest(active.GetTarget())).outcome,
+            VideoAuthorityTargetOutcome::NO_OBLIGATION);
+  EXPECT_EQ(reporter->Revoke(RevocationRequest(reporter->GetTarget())).outcome,
+            VideoAuthorityTargetOutcome::NO_OBLIGATION);
+
+  VideoAuthorityDeferredTargetRegistry registry;
+  const auto registration = registry.Register(reporter->GetTarget(), reporter);
+  ASSERT_EQ(registration.status, VideoAuthorityDeferredRegistrationStatus::REGISTERED);
+  ASSERT_TRUE(registration.registration);
+  EXPECT_EQ(registry.Unregister(*registration.registration).status,
+            KODI::VIDEO::VideoAuthorityDeferredUnregistrationStatus::UNREGISTERED);
+}
+
+TEST(TestWaylandImageDescriptionPreparation,
+     CleanupReporterProjectsStablePrimaryAndSecondaryRecordsWithoutRetiringThem)
+{
+  using KODI::VIDEO::VideoAuthorityCleanupState;
+  using KODI::VIDEO::VideoAuthorityRevocationTarget;
+  using KODI::VIDEO::VideoAuthorityTargetOutcome;
+
+  auto executor = std::make_shared<CFakeOwnerExecutor>();
+  CScopedExecutorDrain executorDrain(executor);
+  CFakePreparationBackend backend(*executor);
+  CWaylandImageDescriptionPreparationFactory factory(backend, executor);
+  const auto coordinator = std::make_shared<CWaylandActiveOutputTransactionCoordinator>();
+  coordinator->SetCleanupOwnerIdentity(41);
+  CWaylandActiveOutputAuthorityTarget active(coordinator);
+  CWaylandActiveOutputCleanupObligationReporter reporter(coordinator);
+
+  auto first = Create(factory, *executor);
+  ASSERT_EQ(backend.callbacks[0].Ready(), WaylandImageDescriptionCallbackResult::ACCEPTED);
+  const auto firstQualification = Qualification(first->GetSnapshot().preparedResourceGeneration);
+  const auto firstLease = Reserve(*coordinator, firstQualification);
+  auto firstTransfer = first->TransferReadyForPromotion(first->GetSnapshot());
+  ASSERT_TRUE(firstTransfer.IsTransferred());
+  ASSERT_EQ(coordinator->PublishProvisional(firstLease, *firstTransfer.handle),
+            WaylandActiveOutputPromotionStatus::PUBLISHED);
+  ASSERT_EQ(coordinator->CommitPromotion(ActiveSnapshot(firstQualification), firstQualification,
+                                         WaylandActivationMutationOutcome::AUTHORITATIVE_SUCCESS)
+                .status,
+            WaylandActiveOutputPromotionStatus::COMMITTED);
+
+  auto second = Create(factory, *executor);
+  ASSERT_EQ(backend.callbacks[1].Ready(), WaylandImageDescriptionCallbackResult::ACCEPTED);
+  const auto secondQualification = Qualification(second->GetSnapshot().preparedResourceGeneration);
+  const auto secondLease = Reserve(*coordinator, secondQualification);
+  auto secondTransfer = second->TransferReadyForPromotion(second->GetSnapshot());
+  ASSERT_TRUE(secondTransfer.IsTransferred());
+  ASSERT_EQ(coordinator->PublishProvisional(secondLease, *secondTransfer.handle),
+            WaylandActiveOutputPromotionStatus::PUBLISHED);
+
+  const auto activeRequest = RevocationRequest(VideoAuthorityRevocationTarget::ACTIVE_OUTPUT_RESOURCE_AUTHORITY);
+  const auto reporterRequest =
+      RevocationRequest(VideoAuthorityRevocationTarget::CLEANUP_OBLIGATION_REPORTER);
+  const auto primary = active.Revoke(activeRequest);
+  ASSERT_EQ(primary.outcome, VideoAuthorityTargetOutcome::CLEANUP_PENDING);
+  ASSERT_TRUE(primary.cleanup && primary.cleanup->identity);
+  EXPECT_EQ(primary.cleanup->state, VideoAuthorityCleanupState::PENDING);
+  EXPECT_EQ(primary.cleanup->identity->resourceGeneration,
+            firstQualification.preparedResourceGeneration);
+  ASSERT_EQ(executor->Pending(), 2U);
+
+  const auto secondary = reporter.Revoke(reporterRequest);
+  ASSERT_EQ(secondary.outcome, VideoAuthorityTargetOutcome::CLEANUP_PENDING);
+  ASSERT_TRUE(secondary.cleanup && secondary.cleanup->identity);
+  EXPECT_EQ(secondary.cleanup->state, VideoAuthorityCleanupState::PENDING);
+  EXPECT_EQ(secondary.cleanup->identity->resourceGeneration,
+            secondQualification.preparedResourceGeneration);
+  EXPECT_EQ(executor->Pending(), 2U);
+
+  const auto repeatedPrimary = active.Revoke(activeRequest);
+  const auto repeatedSecondary = reporter.Revoke(reporterRequest);
+  ASSERT_TRUE(repeatedPrimary.cleanup && repeatedPrimary.cleanup->identity);
+  ASSERT_TRUE(repeatedSecondary.cleanup && repeatedSecondary.cleanup->identity);
+  EXPECT_EQ(repeatedPrimary.cleanup->identity->ownerIdentity,
+            primary.cleanup->identity->ownerIdentity);
+  EXPECT_EQ(repeatedPrimary.cleanup->identity->resourceGeneration,
+            primary.cleanup->identity->resourceGeneration);
+  EXPECT_EQ(repeatedSecondary.cleanup->identity->ownerIdentity,
+            secondary.cleanup->identity->ownerIdentity);
+  EXPECT_EQ(repeatedSecondary.cleanup->identity->resourceGeneration,
+            secondary.cleanup->identity->resourceGeneration);
+  EXPECT_EQ(executor->Pending(), 2U);
+
+  executor->DrainOne();
+  EXPECT_EQ(active.Revoke(activeRequest).outcome, VideoAuthorityTargetOutcome::CLEANUP_COMPLETE);
+  EXPECT_EQ(reporter.Revoke(reporterRequest).outcome, VideoAuthorityTargetOutcome::CLEANUP_PENDING);
+  EXPECT_EQ(backend.callbacks[0].Failed(), WaylandImageDescriptionCallbackResult::STALE);
+  EXPECT_FALSE(coordinator->GetCleanupObservation(1)->completion->GetSnapshot().complete);
+  EXPECT_EQ(executor->Pending(), 1U);
+
+  executor->Drain();
+  EXPECT_EQ(active.Revoke(activeRequest).outcome, VideoAuthorityTargetOutcome::CLEANUP_COMPLETE);
+  EXPECT_EQ(reporter.Revoke(reporterRequest).outcome, VideoAuthorityTargetOutcome::CLEANUP_COMPLETE);
+}
+
+TEST(TestWaylandImageDescriptionPreparation,
+     CleanupCapacityReclaimsOnlyCompletedRecordsAndNeverObservations)
+{
+  auto executor = std::make_shared<CFakeOwnerExecutor>();
+  CScopedExecutorDrain executorDrain(executor);
+  CFakePreparationBackend backend(*executor);
+  CWaylandImageDescriptionPreparationFactory factory(backend, executor);
+  const auto coordinator = std::make_shared<CWaylandActiveOutputTransactionCoordinator>();
+  coordinator->SetCleanupOwnerIdentity(41);
+  CWaylandActiveOutputAuthorityTarget active(coordinator);
+  CWaylandActiveOutputCleanupObligationReporter reporter(coordinator);
+
+  auto first = Create(factory, *executor);
+  ASSERT_EQ(backend.callbacks[0].Ready(), WaylandImageDescriptionCallbackResult::ACCEPTED);
+  const auto firstQualification = Qualification(first->GetSnapshot().preparedResourceGeneration);
+  const auto firstLease = Reserve(*coordinator, firstQualification);
+  auto firstTransfer = first->TransferReadyForPromotion(first->GetSnapshot());
+  ASSERT_TRUE(firstTransfer.IsTransferred());
+  ASSERT_EQ(coordinator->PublishProvisional(firstLease, *firstTransfer.handle),
+            WaylandActiveOutputPromotionStatus::PUBLISHED);
+  ASSERT_EQ(coordinator->CommitPromotion(ActiveSnapshot(firstQualification), firstQualification,
+                                         WaylandActivationMutationOutcome::AUTHORITATIVE_SUCCESS)
+                .status,
+            WaylandActiveOutputPromotionStatus::COMMITTED);
+
+  auto second = Create(factory, *executor);
+  ASSERT_EQ(backend.callbacks[1].Ready(), WaylandImageDescriptionCallbackResult::ACCEPTED);
+  const auto secondQualification = Qualification(second->GetSnapshot().preparedResourceGeneration);
+  const auto secondLease = Reserve(*coordinator, secondQualification);
+  auto secondTransfer = second->TransferReadyForPromotion(second->GetSnapshot());
+  ASSERT_TRUE(secondTransfer.IsTransferred());
+  ASSERT_EQ(coordinator->PublishProvisional(secondLease, *secondTransfer.handle),
+            WaylandActiveOutputPromotionStatus::PUBLISHED);
+
+  const auto activeRequest = RevocationRequest(active.GetTarget());
+  const auto reporterRequest = RevocationRequest(reporter.GetTarget());
+  ASSERT_TRUE(active.Revoke(activeRequest).cleanup);
+  ASSERT_TRUE(reporter.Revoke(reporterRequest).cleanup);
+  ASSERT_TRUE(coordinator->GetCleanupObservation(0));
+  ASSERT_TRUE(coordinator->GetCleanupObservation(1));
+  executor->DrainOne();
+  ASSERT_TRUE(coordinator->GetCleanupObservation(0));
+  ASSERT_TRUE(coordinator->GetCleanupObservation(1));
+  EXPECT_TRUE(coordinator->GetCleanupObservation(0)->completion->GetSnapshot().complete);
+  EXPECT_FALSE(coordinator->GetCleanupObservation(1)->completion->GetSnapshot().complete);
+
+  // Admission is decided before a third physical candidate is created. Do not drain the pending
+  // second retirement by creating a test resource here.
+  const auto thirdQualification =
+      Qualification(secondQualification.preparedResourceGeneration + 1);
+  EXPECT_TRUE(coordinator->QualifyCandidate(thirdQualification,
+                                            WaylandActivationReceiverStatus::READY));
+  WaylandActiveOutputPromotionLease thirdLease;
+  EXPECT_EQ(coordinator->ReservePromotion(ActiveSnapshot(thirdQualification), thirdQualification,
+                                          thirdLease),
+            WaylandActiveOutputPromotionStatus::STALE);
+  const auto retained = active.Revoke(activeRequest);
+  ASSERT_TRUE(retained.cleanup && retained.cleanup->identity);
+  EXPECT_EQ(retained.cleanup->identity->resourceGeneration,
+            secondQualification.preparedResourceGeneration);
+  EXPECT_EQ(reporter.Revoke(reporterRequest).outcome,
+            KODI::VIDEO::VideoAuthorityTargetOutcome::NO_OBLIGATION);
+
+  executor->Drain();
+  EXPECT_TRUE(coordinator->QualifyCandidate(thirdQualification,
+                                            WaylandActivationReceiverStatus::READY));
+  EXPECT_EQ(coordinator->ReservePromotion(ActiveSnapshot(thirdQualification), thirdQualification,
+                                          thirdLease),
+            WaylandActiveOutputPromotionStatus::RESERVED);
+  EXPECT_FALSE(coordinator->GetCleanupObservation(0));
+  EXPECT_FALSE(coordinator->GetCleanupObservation(1));
+  EXPECT_TRUE(coordinator->AbortPromotion(thirdLease).cancelled);
 }
 
 TEST(TestWaylandImageDescriptionPreparation, AttachmentBeforeReadyFailsClosed)

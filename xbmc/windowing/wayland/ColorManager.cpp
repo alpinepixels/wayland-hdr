@@ -21,6 +21,7 @@
 #include "utils/log.h"
 #include "windowing/WinSystem.h"
 
+#include <algorithm>
 #include <optional>
 
 #ifdef HAS_WAYLAND_COLOR_MANAGEMENT
@@ -778,10 +779,15 @@ CColorManager::CColorManager(CConnection& connection,
       ->SetRevocationObserver(revokeCurrentActivationExecution);
 
   m_preparationOwner = std::make_shared<CWaylandImageDescriptionPreparationOwner>();
+  m_activeOutputTransactionCoordinator->SetCleanupOwnerIdentity(
+      m_preparationOwner->GetSnapshot().ownerIdentity);
   m_preparationOwnerExecutor =
       std::make_shared<CWaylandImageDescriptionOwnerExecutorAdapter>();
   m_preparationPlatform =
       CWaylandImageDescriptionPreparationPlatform::Create(m_preparationOwner);
+  m_preparationPlatform->SetPhysicalCandidateAdmission(
+      [coordinator = m_activeOutputTransactionCoordinator]()
+      { return coordinator && coordinator->CanStartPhysicalCandidate(); });
   InstallWaylandImageDescriptionActivationRouter(
       m_preparationPlatform, m_preparationOwner,
       std::static_pointer_cast<CWaylandActivationMailboxAuthorityTarget>(
@@ -1113,6 +1119,12 @@ CColorManager::GetActiveOutputResourceAuthorityTarget() const
   return m_activeOutputResourceAuthorityTarget;
 }
 
+std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget>
+CColorManager::GetCleanupObligationReporterTarget() const
+{
+  return m_cleanupObligationReporterTarget;
+}
+
 std::shared_ptr<KODI::VIDEO::IOutputImageDescriptionPreparationPlatform>
 CColorManager::GetOutputImageDescriptionPreparationPlatform() const
 {
@@ -1170,8 +1182,64 @@ bool CColorManager::AttachCurrentImageDescriptionOnOwnerThread(
     const WaylandAuthoritativeActiveOutputSnapshot candidate{
         MakeWaylandAuthoritativeActiveOutputIdentity(ticket->qualification),
         WaylandAuthoritativeActiveOutputState::IMAGE_DESCRIPTION_ACTIVE};
-    static_cast<void>(m_activeOutputResourceAuthorityTarget->Commit(
-        candidate, currentQualification, execution.outcome));
+
+    // The native mutation has already completed outside all transaction locks. Only an exact
+    // authoritative completion may transfer the prepared physical lifetime and install it as LKG.
+    if (execution.outcome == WaylandActivationMutationOutcome::AUTHORITATIVE_SUCCESS)
+    {
+      WaylandActiveOutputPromotionLease lease;
+      const auto reserved = m_activeOutputTransactionCoordinator->ReservePromotion(
+          candidate, currentQualification, lease);
+      if (reserved == WaylandActiveOutputPromotionStatus::RESERVED)
+      {
+        auto transferred = m_preparationOwner->TransferReadyForPromotion(preparation);
+        if (transferred.IsTransferred())
+        {
+          auto handle = std::move(*transferred.handle);
+          const auto published = m_activeOutputTransactionCoordinator->PublishProvisional(
+              lease, handle);
+          if (published == WaylandActiveOutputPromotionStatus::PUBLISHED)
+          {
+            const auto finalQualification =
+                MakeActivationReceiverQualification(SnapshotActivationExecution(providers));
+            auto committed = m_activeOutputTransactionCoordinator->CommitPromotion(
+                candidate, finalQualification, execution.outcome);
+            if (committed.status == WaylandActiveOutputPromotionStatus::COMMITTED)
+            {
+              static_cast<void>(m_activeOutputTransactionCoordinator->RetryPendingRetirements());
+            }
+            else
+            {
+              static_cast<void>(m_activeOutputTransactionCoordinator->AbortPromotion(lease));
+              static_cast<void>(m_activeOutputTransactionCoordinator->RetryPendingRetirements());
+            }
+          }
+          else
+          {
+            // Publish consumes only on success. Retain the detached handle in the coordinator
+            // before any retryable owner-task retirement attempt.
+            if (m_activeOutputTransactionCoordinator->RetireDetachedPromotion(lease, handle))
+              static_cast<void>(m_activeOutputTransactionCoordinator->RetryPendingRetirements());
+          }
+        }
+        else
+        {
+          static_cast<void>(m_activeOutputTransactionCoordinator->AbortPromotion(lease));
+        }
+      }
+    }
+    else
+    {
+      // No restoration mutation belongs to this substrate. Record the exact obligation so a
+      // physically changed but non-authoritative candidate cannot open a third physical lifetime.
+      static_cast<void>(m_activeOutputTransactionCoordinator
+                            ->RecordNonAuthoritativePhysicalCompletion(candidate.identity,
+                                                                         execution.outcome));
+      // Preserve the Phase 8-A logical model for non-authoritative outcomes without promoting
+      // candidate physical ownership.
+      static_cast<void>(m_activeOutputResourceAuthorityTarget->Commit(
+          candidate, currentQualification, execution.outcome));
+    }
   }
 
   return IsWaylandActivationAuthoritativeSuccess(execution);
@@ -1179,6 +1247,10 @@ bool CColorManager::AttachCurrentImageDescriptionOnOwnerThread(
 
 size_t CColorManager::ProcessOutputImageDescriptionPreparationEvents(size_t maximumEvents)
 {
+  // Revisit only rejected or reconciled retirement submissions. The coordinator retains the
+  // promoted handle until exact completion; already queued cleanup is never submitted twice.
+  static_cast<void>(m_activeOutputTransactionCoordinator->RetryPendingRetirements());
+
   const size_t processed =
       m_preparationPlatform ? m_preparationPlatform->ProcessEvents(maximumEvents) : 0;
 
@@ -1198,7 +1270,21 @@ size_t CColorManager::ProcessOutputImageDescriptionPreparationEvents(size_t maxi
 
 bool CColorManager::PrepareForOwnerAdmissionClose(std::chrono::milliseconds timeout)
 {
-  return !m_preparationOwner || m_preparationOwner->PrepareForOwnerAdmissionClose(timeout);
+  auto work = m_activeOutputTransactionCoordinator->CloseAndExtract();
+  static_cast<void>(work);
+  const auto retirementAttempts = m_activeOutputTransactionCoordinator->RetryPendingRetirements();
+  const bool retirementSubmitted = std::none_of(
+      retirementAttempts.cbegin(), retirementAttempts.cend(),
+      [](WaylandImageDescriptionRetirementResult result)
+      {
+        return result == WaylandImageDescriptionRetirementResult::ADMISSION_CLOSED ||
+               result == WaylandImageDescriptionRetirementResult::OWNER_UNAVAILABLE ||
+               result == WaylandImageDescriptionRetirementResult::INVALID_OWNER_TASK;
+      });
+  const bool transactionCleanupComplete =
+      retirementSubmitted && m_activeOutputTransactionCoordinator->WaitForPendingRetirements(timeout);
+  return transactionCleanupComplete &&
+         (!m_preparationOwner || m_preparationOwner->PrepareForOwnerAdmissionClose(timeout));
 }
 
 bool CColorManager::SetHDR(const VideoPicture* videoPicture)
@@ -1532,6 +1618,12 @@ std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget>
 CColorManager::GetActiveOutputResourceAuthorityTarget() const
 {
   return m_activeOutputResourceAuthorityTarget;
+}
+
+std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget>
+CColorManager::GetCleanupObligationReporterTarget() const
+{
+  return m_cleanupObligationReporterTarget;
 }
 
 std::shared_ptr<KODI::VIDEO::IOutputImageDescriptionPreparationPlatform>

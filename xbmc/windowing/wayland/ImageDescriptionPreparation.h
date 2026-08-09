@@ -13,6 +13,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 
 namespace KODI::WINDOWING::WAYLAND
 {
@@ -48,6 +49,9 @@ enum class WaylandImageDescriptionPreparationState
   ABSENT,
   PREPARING,
   READY,
+  // Ownership has moved to the active-output transaction. This preparation is terminal and its
+  // destructor must not retire the transferred physical lifetime.
+  PROMOTED,
   FAILED,
   RETIRING,
   COMPLETE,
@@ -172,6 +176,69 @@ private:
 
 class CWaylandImageDescriptionPreparation;
 class CWaylandImageDescriptionPhysicalLifetime;
+enum class WaylandImageDescriptionRetirementResult;
+
+// Move-only ownership of a physical image-description lifetime after the preparation owner has
+// explicitly promoted it. The protocol proxy remains encapsulated by the physical lifetime.
+class CWaylandImageDescriptionPromotedPhysicalHandle
+{
+public:
+  CWaylandImageDescriptionPromotedPhysicalHandle() = default;
+  CWaylandImageDescriptionPromotedPhysicalHandle(
+      CWaylandImageDescriptionPromotedPhysicalHandle&&) noexcept = default;
+  CWaylandImageDescriptionPromotedPhysicalHandle& operator=(
+      CWaylandImageDescriptionPromotedPhysicalHandle&&) noexcept = default;
+  CWaylandImageDescriptionPromotedPhysicalHandle(
+      const CWaylandImageDescriptionPromotedPhysicalHandle&) = delete;
+  CWaylandImageDescriptionPromotedPhysicalHandle& operator=(
+      const CWaylandImageDescriptionPromotedPhysicalHandle&) = delete;
+  ~CWaylandImageDescriptionPromotedPhysicalHandle();
+
+  [[nodiscard]] bool IsValid() const noexcept;
+  [[nodiscard]] uint64_t GetPreparedResourceGeneration() const noexcept;
+  [[nodiscard]] std::shared_ptr<CWaylandImageDescriptionPhysicalCompletionRecord>
+  GetCompletionRecord() const;
+  [[nodiscard]] WaylandImageDescriptionRetirementResult Retire() const;
+
+private:
+  friend class CWaylandImageDescriptionPreparation;
+
+  CWaylandImageDescriptionPromotedPhysicalHandle(
+      std::shared_ptr<CWaylandImageDescriptionPhysicalLifetime> lifetime,
+      std::shared_ptr<CWaylandImageDescriptionPhysicalCompletionRecord> completion,
+      uint64_t preparedResourceGeneration)
+    : m_lifetime(std::move(lifetime)),
+      m_completion(std::move(completion)),
+      m_preparedResourceGeneration(preparedResourceGeneration)
+  {
+  }
+
+  std::shared_ptr<CWaylandImageDescriptionPhysicalLifetime> m_lifetime;
+  std::shared_ptr<CWaylandImageDescriptionPhysicalCompletionRecord> m_completion;
+  uint64_t m_preparedResourceGeneration{0};
+};
+
+enum class WaylandImageDescriptionPromotionTransferStatus
+{
+  TRANSFERRED,
+  NOT_READY,
+  STALE,
+  DUPLICATE,
+  RETIRING,
+};
+
+struct WaylandImageDescriptionPromotionTransferResult
+{
+  WaylandImageDescriptionPromotionTransferStatus status{
+      WaylandImageDescriptionPromotionTransferStatus::STALE};
+  std::optional<CWaylandImageDescriptionPromotedPhysicalHandle> handle;
+
+  [[nodiscard]] bool IsTransferred() const
+  {
+    return status == WaylandImageDescriptionPromotionTransferStatus::TRANSFERRED &&
+           handle && handle->IsValid();
+  }
+};
 
 class CWaylandImageDescriptionPreparationCallback
 {
@@ -295,6 +362,8 @@ public:
   [[nodiscard]] std::shared_ptr<CWaylandImageDescriptionPhysicalCompletionRecord>
   GetPhysicalCompletionRecord() const;
   [[nodiscard]] WaylandImageDescriptionAttachmentResult RequestAttachment();
+  [[nodiscard]] WaylandImageDescriptionPromotionTransferResult TransferReadyForPromotion(
+      const WaylandImageDescriptionPreparationSnapshot& expected);
   [[nodiscard]] WaylandImageDescriptionRetirementResult Retire();
 
 private:
