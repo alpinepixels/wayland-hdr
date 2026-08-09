@@ -302,6 +302,126 @@ enum class WaylandPendingOutputSuccessorStatus
   INVALID,
 };
 
+enum class WaylandSdrTransitionPredecessorKind
+{
+  HDR_ACTIVE,
+  SDR_ACTIVE,
+  ABSENT,
+};
+
+struct WaylandSdrTransitionPredecessor
+{
+  WaylandSdrTransitionPredecessorKind kind{WaylandSdrTransitionPredecessorKind::ABSENT};
+  std::optional<WaylandAuthoritativeActiveOutputIdentity> activeIdentity;
+
+  [[nodiscard]] bool IsValid() const
+  {
+    switch (kind)
+    {
+      case WaylandSdrTransitionPredecessorKind::HDR_ACTIVE:
+        return activeIdentity && activeIdentity->IsImageDescription();
+      case WaylandSdrTransitionPredecessorKind::SDR_ACTIVE:
+        return activeIdentity && activeIdentity->IsSdrUnset();
+      case WaylandSdrTransitionPredecessorKind::ABSENT:
+        return !activeIdentity;
+    }
+    return false;
+  }
+};
+
+[[nodiscard]] inline bool SameWaylandSdrTransitionPredecessor(
+    const WaylandSdrTransitionPredecessor& left,
+    const WaylandSdrTransitionPredecessor& right)
+{
+  return left.kind == right.kind &&
+         left.activeIdentity.has_value() == right.activeIdentity.has_value() &&
+         (!left.activeIdentity ||
+          SameWaylandAuthoritativeActiveOutputIdentity(*left.activeIdentity, *right.activeIdentity));
+}
+
+struct WaylandSdrTransitionQualification
+{
+  KODI::VIDEO::CurrentOutputAuthorizationCommand command;
+  WaylandSdrUnsetOutputQualification desired;
+  WaylandSdrTransitionPredecessor predecessor;
+
+  [[nodiscard]] bool IsValid() const
+  {
+    return command.IsTransportValid() &&
+           command.policy.desiredOutput.encoding == KODI::VIDEO::OutputEncoding::SDR_BT709 &&
+           desired.IsValid() && !desired.revoked && predecessor.IsValid() &&
+           SameActivationAuthorization(command.authorization, desired.authorization);
+  }
+};
+
+[[nodiscard]] inline bool SameWaylandSdrTransitionQualification(
+    const WaylandSdrTransitionQualification& left,
+    const WaylandSdrTransitionQualification& right)
+{
+  const auto sameCommand =
+      left.command.mailboxGeneration == right.command.mailboxGeneration &&
+      left.command.qualificationGeneration == right.command.qualificationGeneration &&
+      SameActivationAuthorization(left.command.authorization, right.command.authorization) &&
+      left.command.policy.desiredOutput.encoding == right.command.policy.desiredOutput.encoding &&
+      left.command.policy.desiredOutput.mode == right.command.policy.desiredOutput.mode &&
+      left.command.policy.rendererGeneration == right.command.policy.rendererGeneration &&
+      left.command.policy.displayGeneration == right.command.policy.displayGeneration &&
+      left.command.policy.settingsGeneration == right.command.policy.settingsGeneration &&
+      left.command.preparation.has_value() == right.command.preparation.has_value();
+  const auto sameDesired =
+      left.desired.surfaceMailboxRequestGeneration == right.desired.surfaceMailboxRequestGeneration &&
+      left.desired.surfaceLifetimeToken == right.desired.surfaceLifetimeToken &&
+      left.desired.outputLifetimeGeneration == right.desired.outputLifetimeGeneration &&
+      left.desired.bindingGeneration == right.desired.bindingGeneration &&
+      SameActivationAuthorization(left.desired.authorization, right.desired.authorization);
+  return sameCommand && sameDesired &&
+         SameWaylandSdrTransitionPredecessor(left.predecessor, right.predecessor);
+}
+
+struct WaylandSdrTransitionLease
+{
+  WaylandSdrTransitionQualification qualification;
+
+  [[nodiscard]] bool IsValid() const { return qualification.IsValid(); }
+};
+
+enum class WaylandSdrTransitionReservationStatus
+{
+  RESERVED,
+  DUPLICATE,
+  STALE,
+  CLOSED,
+  INVALID,
+};
+
+struct WaylandSdrTransitionPhysicalCompletionEvidence
+{
+  uint64_t ticketId{0};
+  WaylandActivationMutationOutcome outcome{WaylandActivationMutationOutcome::INVALID};
+
+  [[nodiscard]] bool IsValid() const
+  {
+    return ticketId != 0 &&
+           (outcome == WaylandActivationMutationOutcome::SDR_TRANSITION_PHYSICAL_SUCCESS ||
+            outcome == WaylandActivationMutationOutcome::PHYSICALLY_COMPLETED_NON_AUTHORITATIVE);
+  }
+};
+
+enum class WaylandSdrTransitionCommitStatus
+{
+  COMMITTED,
+  DIVERGED,
+  STALE,
+  CLOSED,
+  INVALID,
+};
+
+struct WaylandSdrTransitionCommitResult
+{
+  WaylandSdrTransitionCommitStatus status{WaylandSdrTransitionCommitStatus::INVALID};
+  bool retirementAttemptRequired{false};
+};
+
 struct WaylandPendingOutputSuccessor
 {
   KODI::VIDEO::CurrentOutputAuthorizationCommand command;
@@ -320,8 +440,32 @@ struct WaylandOutputSupersessionDivergence
   WaylandOutputPhysicalDivergenceKind kind{
       WaylandOutputPhysicalDivergenceKind::SDR_UNSET_SUPERSEDED};
   WaylandAuthoritativeActiveOutputIdentity priorActive;
+  std::optional<WaylandSdrTransitionQualification> attemptedSdrTransition;
+  std::optional<WaylandSdrTransitionPhysicalCompletionEvidence> physicalCompletion;
+  // A transition may start from HDR, SDR, or ABSENT. Keep that tagged predecessor alongside the
+  // physical fact rather than fabricating an HDR identity for the latter two cases. Legacy
+  // model-only divergence records leave this empty and retain their HDR-only priorActive form.
+  std::optional<WaylandSdrTransitionPredecessor> transitionPredecessor;
 
-  [[nodiscard]] bool IsValid() const { return priorActive.IsValid(); }
+  [[nodiscard]] bool IsValid() const
+  {
+    if (!attemptedSdrTransition && !physicalCompletion && !transitionPredecessor)
+      return priorActive.IsImageDescription();
+    if (!attemptedSdrTransition || !physicalCompletion || !transitionPredecessor ||
+        !attemptedSdrTransition->IsValid() || !physicalCompletion->IsValid() ||
+        !SameWaylandSdrTransitionPredecessor(attemptedSdrTransition->predecessor,
+                                              *transitionPredecessor))
+    {
+      return false;
+    }
+
+    if (transitionPredecessor->kind == WaylandSdrTransitionPredecessorKind::ABSENT)
+      return !priorActive.IsValid() && !transitionPredecessor->activeIdentity;
+
+    return transitionPredecessor->activeIdentity && priorActive.IsValid() &&
+           SameWaylandAuthoritativeActiveOutputIdentity(*transitionPredecessor->activeIdentity,
+                                                        priorActive);
+  }
 };
 
 [[nodiscard]] inline WaylandPendingOutputSuccessorKind ClassifyWaylandPendingOutputSuccessor(
@@ -421,6 +565,249 @@ public:
     return m_pendingOutputSuccessor;
   }
 
+  [[nodiscard]] WaylandSdrTransitionReservationStatus ReserveSdrTransition(
+      const WaylandSdrTransitionQualification& qualification, WaylandSdrTransitionLease& lease)
+  {
+    if (!qualification.IsValid())
+      return WaylandSdrTransitionReservationStatus::INVALID;
+
+    std::scoped_lock lock(m_mutex);
+    if (m_closed)
+      return WaylandSdrTransitionReservationStatus::CLOSED;
+    if (m_sdrTransition)
+    {
+      return SameWaylandSdrTransitionQualification(m_sdrTransition->qualification, qualification)
+                 ? WaylandSdrTransitionReservationStatus::DUPLICATE
+                 : WaylandSdrTransitionReservationStatus::STALE;
+    }
+    if (qualification.predecessor.kind == WaylandSdrTransitionPredecessorKind::SDR_ACTIVE &&
+        m_current && SameWaylandAuthoritativeActiveOutputIdentity(
+                         m_current->identity,
+                         MakeWaylandAuthoritativeSdrUnsetOutputIdentity(qualification.desired)))
+    {
+      return WaylandSdrTransitionReservationStatus::DUPLICATE;
+    }
+    if (m_promotionLease || m_provisional || m_restorationObligation ||
+        HasUnresolvedRetirementLocked() ||
+        !MatchesPendingOutputSuccessorLocked(qualification.command) ||
+        !MatchesSdrTransitionPredecessorLocked(qualification.predecessor))
+    {
+      return WaylandSdrTransitionReservationStatus::STALE;
+    }
+
+    // Slice A deliberately does not grant convergence admission. A real divergence remains
+    // closed until Slice C supplies the exact designated-successor transition.
+    if (m_supersessionDivergence)
+      return WaylandSdrTransitionReservationStatus::STALE;
+
+    // Bind the lease to the immutable command copy the coordinator accepted, never to a
+    // semantically similar caller copy that happens to carry the same transport ordering.
+    auto acceptedQualification = qualification;
+    acceptedQualification.command = m_pendingOutputSuccessor->command;
+    lease = {std::move(acceptedQualification)};
+    m_sdrTransition = lease;
+    return WaylandSdrTransitionReservationStatus::RESERVED;
+  }
+
+  [[nodiscard]] bool ValidateSdrTransitionLease(
+      const WaylandSdrTransitionLease& lease,
+      const WaylandSdrTransitionQualification& currentQualification) const
+  {
+    if (!lease.IsValid() || !currentQualification.IsValid() ||
+        !SameWaylandSdrTransitionQualification(lease.qualification, currentQualification))
+      return false;
+
+    std::scoped_lock lock(m_mutex);
+    return !m_closed && m_sdrTransition &&
+           SameWaylandSdrTransitionQualification(m_sdrTransition->qualification,
+                                                  lease.qualification) &&
+           MatchesPendingOutputSuccessorLocked(lease.qualification.command) &&
+           MatchesSdrTransitionPredecessorLocked(lease.qualification.predecessor) &&
+           !m_promotionLease && !m_provisional && !m_restorationObligation &&
+           !HasUnresolvedRetirementLocked() &&
+           !m_supersessionDivergence;
+  }
+
+  [[nodiscard]] bool ReleaseSdrTransitionLease(const WaylandSdrTransitionLease& lease)
+  {
+    std::scoped_lock lock(m_mutex);
+    if (!lease.IsValid() || !m_sdrTransition ||
+        !SameWaylandSdrTransitionQualification(m_sdrTransition->qualification, lease.qualification))
+      return false;
+    m_sdrTransition.reset();
+    m_sdrTransitionTicketId.reset();
+    return true;
+  }
+
+  // The ticket ID is owned by the existing tracker. Retaining it here only binds physical
+  // completion evidence to this exact coordinator lease; it is not a second ticket/lease domain.
+  [[nodiscard]] bool BindSdrTransitionTicket(const WaylandSdrTransitionLease& lease,
+                                              uint64_t ticketId)
+  {
+    if (!lease.IsValid() || ticketId == 0)
+      return false;
+    std::scoped_lock lock(m_mutex);
+    if (m_closed || !m_sdrTransition ||
+        !SameWaylandSdrTransitionQualification(m_sdrTransition->qualification, lease.qualification))
+    {
+      return false;
+    }
+    if (m_sdrTransitionTicketId)
+      return *m_sdrTransitionTicketId == ticketId;
+    m_sdrTransitionTicketId = ticketId;
+    return true;
+  }
+
+  // The native transaction records this only after a successful unset has become
+  // non-authoritative. The coordinator preserves the exact typed predecessor and lets the
+  // separately stored newest command own later convergence.
+  [[nodiscard]] bool RecordSdrTransitionSupersession(
+      const WaylandSdrTransitionLease& lease,
+      const WaylandSdrTransitionPhysicalCompletionEvidence& evidence)
+  {
+    if (!lease.IsValid() || !evidence.IsValid())
+      return false;
+
+    std::scoped_lock lock(m_mutex);
+    if (m_closed)
+      return false;
+
+    // The first exact report consumes the live lease into the bounded divergence record. A
+    // repeated callback carrying that same ticket evidence must be idempotent rather than look
+    // stale solely because no lease remains. It cannot change the retained predecessor or the
+    // separately ordered successor command.
+    if (m_supersessionDivergence)
+    {
+      return m_supersessionDivergence->attemptedSdrTransition &&
+             SameWaylandSdrTransitionQualification(
+                 *m_supersessionDivergence->attemptedSdrTransition, lease.qualification) &&
+             m_supersessionDivergence->physicalCompletion &&
+             m_supersessionDivergence->physicalCompletion->ticketId == evidence.ticketId &&
+             m_supersessionDivergence->physicalCompletion->outcome == evidence.outcome &&
+             m_supersessionDivergence->transitionPredecessor &&
+             SameWaylandSdrTransitionPredecessor(
+                 *m_supersessionDivergence->transitionPredecessor, lease.qualification.predecessor) &&
+             MatchesSdrTransitionPredecessorLocked(lease.qualification.predecessor);
+    }
+
+    if (!m_sdrTransition ||
+        !SameWaylandSdrTransitionQualification(m_sdrTransition->qualification, lease.qualification) ||
+        !m_sdrTransitionTicketId || *m_sdrTransitionTicketId != evidence.ticketId ||
+        !MatchesSdrTransitionPredecessorLocked(lease.qualification.predecessor) ||
+        !m_pendingOutputSuccessor ||
+        SameOutputCommandIdentity(m_pendingOutputSuccessor->command, lease.qualification.command))
+    {
+      return false;
+    }
+
+    WaylandOutputSupersessionDivergence divergence;
+    divergence.priorActive = lease.qualification.predecessor.activeIdentity.value_or(
+        WaylandAuthoritativeActiveOutputIdentity{});
+    divergence.attemptedSdrTransition = lease.qualification;
+    divergence.physicalCompletion = evidence;
+    divergence.transitionPredecessor = lease.qualification.predecessor;
+    m_sdrTransition.reset();
+    m_sdrTransitionTicketId.reset();
+    m_supersessionDivergence = divergence;
+    return true;
+  }
+
+  // The native owner task records only physical ticket evidence. This is the sole linearization
+  // point that may turn that evidence into logical SDR authority and move the predecessor LKG
+  // into actionable retirement ownership.
+  [[nodiscard]] WaylandSdrTransitionCommitResult CommitSdrTransition(
+      const WaylandSdrTransitionLease& lease,
+      const WaylandSdrTransitionQualification& currentQualification,
+      const WaylandSdrTransitionPhysicalCompletionEvidence& evidence)
+  {
+    if (!lease.IsValid() || !currentQualification.IsValid() || !evidence.IsValid() ||
+        evidence.outcome != WaylandActivationMutationOutcome::SDR_TRANSITION_PHYSICAL_SUCCESS ||
+        !SameWaylandSdrTransitionQualification(lease.qualification, currentQualification))
+    {
+      return {WaylandSdrTransitionCommitStatus::INVALID, false};
+    }
+
+    std::scoped_lock lock(m_mutex);
+    if (m_closed)
+      return {WaylandSdrTransitionCommitStatus::CLOSED, false};
+    if (!m_sdrTransition ||
+        !SameWaylandSdrTransitionQualification(m_sdrTransition->qualification,
+                                                lease.qualification) ||
+        !m_sdrTransitionTicketId || *m_sdrTransitionTicketId != evidence.ticketId)
+    {
+      return {WaylandSdrTransitionCommitStatus::STALE, false};
+    }
+    if (m_supersessionDivergence)
+      return {WaylandSdrTransitionCommitStatus::STALE, false};
+
+    // A later exact command won after the physical unset, so the native fact must be retained as
+    // bounded divergence rather than allowing the old command to commit. The typed predecessor
+    // is copied verbatim; HDR identity is never rewritten with successor authorization and SDR/
+    // ABSENT predecessors never fabricate HDR fields.
+    if (!MatchesPendingOutputSuccessorLocked(lease.qualification.command))
+    {
+      if (MatchesSdrTransitionPredecessorLocked(lease.qualification.predecessor) &&
+          m_pendingOutputSuccessor)
+      {
+        WaylandOutputSupersessionDivergence divergence;
+        divergence.priorActive = lease.qualification.predecessor.activeIdentity.value_or(
+            WaylandAuthoritativeActiveOutputIdentity{});
+        divergence.attemptedSdrTransition = lease.qualification;
+        divergence.physicalCompletion = evidence;
+        divergence.transitionPredecessor = lease.qualification.predecessor;
+        m_supersessionDivergence = std::move(divergence);
+        m_sdrTransition.reset();
+        m_sdrTransitionTicketId.reset();
+        return {WaylandSdrTransitionCommitStatus::DIVERGED, false};
+      }
+      return {WaylandSdrTransitionCommitStatus::STALE, false};
+    }
+
+    if (m_promotionLease || m_provisional || m_restorationObligation || m_supersessionDivergence ||
+        HasUnresolvedRetirementLocked() ||
+        !MatchesSdrTransitionPredecessorLocked(lease.qualification.predecessor))
+    {
+      return {WaylandSdrTransitionCommitStatus::STALE, false};
+    }
+
+    const WaylandAuthoritativeActiveOutputSnapshot sdrSnapshot{
+        MakeWaylandAuthoritativeSdrUnsetOutputIdentity(lease.qualification.desired),
+        WaylandAuthoritativeActiveOutputState::SDR_UNSET_ACTIVE};
+    bool retirementAttemptRequired{false};
+    if (m_activePhysical)
+    {
+      // MatchesSdrTransitionPredecessorLocked proved this is the exact HDR A LKG. Retention is
+      // installed before the active slot is cleared, and Retire() is deliberately deferred until
+      // after this mutex is released.
+      auto retiring = std::move(*m_activePhysical);
+      retirementAttemptRequired = RememberRetirementLocked(
+          WaylandActiveOutputCleanupObservation::TransactionRole::SECONDARY_RETIREMENT,
+          m_current->identity, std::move(retiring));
+      if (!retirementAttemptRequired)
+      {
+        // Defensive restoration of the active slot: exact predecessor validation makes this
+        // unreachable in normal operation, but a rejected retirement record must never turn an
+        // owned physical LKG into an unowned local handle.
+        m_activePhysical.emplace(std::move(retiring));
+        return {WaylandSdrTransitionCommitStatus::INVALID, false};
+      }
+      m_activePhysical.reset();
+    }
+
+    m_current = sdrSnapshot;
+    m_sdrTransition.reset();
+    m_sdrTransitionTicketId.reset();
+    if (MatchesPendingOutputSuccessorLocked(lease.qualification.command))
+      m_pendingOutputSuccessor.reset();
+    return {WaylandSdrTransitionCommitStatus::COMMITTED, retirementAttemptRequired};
+  }
+
+  [[nodiscard]] std::optional<WaylandSdrTransitionLease> GetSdrTransitionLease() const
+  {
+    std::scoped_lock lock(m_mutex);
+    return m_sdrTransition;
+  }
+
   // No native SDR transition exists yet. This explicit future record only makes the bounded
   // admission rule testable without treating a pending command as a physical transition.
   [[nodiscard]] bool RecordSupersessionDivergence(
@@ -429,7 +816,8 @@ public:
     if (!divergence.IsValid())
       return false;
     std::scoped_lock lock(m_mutex);
-    if (m_closed || !m_current ||
+    if (m_closed || m_sdrTransition || divergence.attemptedSdrTransition ||
+        divergence.physicalCompletion || divergence.transitionPredecessor || !m_current ||
         !SameWaylandAuthoritativeActiveOutputIdentity(m_current->identity, divergence.priorActive))
       return false;
     // The command that named the prior active output cannot own convergence after that output
@@ -455,8 +843,16 @@ public:
   [[nodiscard]] std::optional<WaylandPendingOutputSuccessor> GetConvergenceSuccessor() const
   {
     std::scoped_lock lock(m_mutex);
-    if (!m_supersessionDivergence || !m_pendingOutputSuccessor ||
-        SameActivationAuthorization(m_pendingOutputSuccessor->command.authorization,
+    if (!m_supersessionDivergence || !m_pendingOutputSuccessor)
+      return std::nullopt;
+    if (m_supersessionDivergence->attemptedSdrTransition)
+    {
+      const auto& attempted = m_supersessionDivergence->attemptedSdrTransition->command;
+      if (SameOutputCommandIdentity(m_pendingOutputSuccessor->command, attempted))
+        return std::nullopt;
+      return m_pendingOutputSuccessor;
+    }
+    if (SameActivationAuthorization(m_pendingOutputSuccessor->command.authorization,
                                     m_supersessionDivergence->priorActive.authorization))
       return std::nullopt;
     return m_pendingOutputSuccessor;
@@ -479,7 +875,7 @@ public:
     // Capacity reclamation only: completed records remain observable until a later ownership
     // transition needs bounded record capacity. Observation itself never erases them.
     PruneCompletedRetirementsLocked();
-    if (m_promotionLease || m_provisional || m_restorationObligation || m_restorationLease ||
+    if (m_promotionLease || m_provisional || m_sdrTransition || m_restorationObligation || m_restorationLease ||
         HasUnresolvedRetirementLocked() ||
         !m_eligibleCandidate ||
         !SameWaylandAuthoritativeActiveOutputIdentity(*m_eligibleCandidate, candidate.identity))
@@ -674,6 +1070,8 @@ public:
     m_promotionLease.reset();
     m_restorationObligation.reset();
     m_restorationLease.reset();
+    m_sdrTransition.reset();
+    m_sdrTransitionTicketId.reset();
     m_pendingOutputSuccessor.reset();
     m_supersessionDivergence.reset();
     work.logicalAuthorityRevoked = m_current.has_value();
@@ -714,6 +1112,8 @@ public:
     m_promotionLease.reset();
     m_restorationObligation.reset();
     m_restorationLease.reset();
+    m_sdrTransition.reset();
+    m_sdrTransitionTicketId.reset();
     m_pendingOutputSuccessor.reset();
     m_supersessionDivergence.reset();
     work.logicalAuthorityRevoked = m_current.has_value();
@@ -747,7 +1147,7 @@ public:
   [[nodiscard]] bool CanStartPhysicalCandidate() const
   {
     std::scoped_lock lock(m_mutex);
-    return !m_closed && !m_promotionLease && !m_provisional && !m_restorationObligation &&
+    return !m_closed && !m_promotionLease && !m_provisional && !m_sdrTransition && !m_restorationObligation &&
            !m_supersessionDivergence && !HasUnresolvedRetirementLocked();
   }
 
@@ -1061,6 +1461,46 @@ private:
     return true;
   }
 
+  [[nodiscard]] static bool SameOutputCommandIdentity(
+      const KODI::VIDEO::CurrentOutputAuthorizationCommand& left,
+      const KODI::VIDEO::CurrentOutputAuthorizationCommand& right)
+  {
+    return left.mailboxGeneration == right.mailboxGeneration &&
+           left.qualificationGeneration == right.qualificationGeneration &&
+           SameActivationAuthorization(left.authorization, right.authorization);
+  }
+
+  [[nodiscard]] bool MatchesPendingOutputSuccessorLocked(
+      const KODI::VIDEO::CurrentOutputAuthorizationCommand& command) const
+  {
+    return m_pendingOutputSuccessor &&
+           SameOutputCommandIdentity(m_pendingOutputSuccessor->command, command) &&
+           m_pendingOutputSuccessor->kind == WaylandPendingOutputSuccessorKind::SDR_UNSET;
+  }
+
+  [[nodiscard]] bool MatchesSdrTransitionPredecessorLocked(
+      const WaylandSdrTransitionPredecessor& predecessor) const
+  {
+    if (!predecessor.IsValid())
+      return false;
+    if (predecessor.kind == WaylandSdrTransitionPredecessorKind::ABSENT)
+      return !m_current && !m_activePhysical;
+    if (!m_current || !predecessor.activeIdentity ||
+        !SameWaylandAuthoritativeActiveOutputIdentity(m_current->identity,
+                                                       *predecessor.activeIdentity))
+      return false;
+    if (predecessor.kind == WaylandSdrTransitionPredecessorKind::HDR_ACTIVE)
+    {
+      return m_current->state == WaylandAuthoritativeActiveOutputState::IMAGE_DESCRIPTION_ACTIVE &&
+             m_activePhysical &&
+             m_activePhysical->GetPreparedResourceGeneration() ==
+                 predecessor.activeIdentity->GetPreparedResourceGeneration();
+    }
+    return predecessor.kind == WaylandSdrTransitionPredecessorKind::SDR_ACTIVE &&
+           m_current->state == WaylandAuthoritativeActiveOutputState::SDR_UNSET_ACTIVE &&
+           !m_activePhysical;
+  }
+
   [[nodiscard]] WaylandPendingOutputSuccessorStatus EvaluatePendingOutputSuccessorLocked(
       const KODI::VIDEO::CurrentOutputAuthorizationCommand& command) const
   {
@@ -1096,6 +1536,8 @@ private:
   std::vector<RetiringRecord> m_retiring;
   std::optional<WaylandActiveOutputRestorationObligation> m_restorationObligation;
   std::optional<WaylandActiveOutputRestorationLease> m_restorationLease;
+  std::optional<WaylandSdrTransitionLease> m_sdrTransition;
+  std::optional<uint64_t> m_sdrTransitionTicketId;
   std::optional<WaylandPendingOutputSuccessor> m_pendingOutputSuccessor;
   std::optional<WaylandOutputSupersessionDivergence> m_supersessionDivergence;
   uint64_t m_cleanupOwnerIdentity{0};
@@ -1115,12 +1557,117 @@ enum class WaylandActiveOutputPreNativeRestorationTaskStatus
 // proxy. Closing the coordinator invalidates every task before its would-mutate hook can run.
 class CWaylandActiveOutputPreNativeRestorationTaskBarrier
 {
+  class SdrTransitionPreflightOperation;
+  class NativeSdrTransitionOperation;
+
 public:
   using CurrentQualificationProvider = std::function<WaylandOutputMutationQualification()>;
+  using CurrentSdrTransitionQualificationProvider =
+      std::function<WaylandSdrTransitionQualification()>;
   using WouldMutateHook = std::function<void()>;
   using NativeMutationHook = std::function<bool()>;
   using RestorationTerminalHook = std::function<void(WaylandActivationMutationOutcome)>;
+  using SdrTransitionTerminalHook =
+      std::function<void(uint64_t,
+                         WaylandActivationMutationOutcome,
+                         WaylandSdrTransitionCommitResult)>;
   using MutationBegunHook = std::function<void()>;
+
+  // The same lifetime barrier also protects normal output-transition preflight. This operation
+  // intentionally ends at qualifiedWouldMutate: Slice A must not issue a Wayland mutation.
+  [[nodiscard]] WaylandActiveOutputPreNativeRestorationTaskStatus EnqueueSdrTransitionPreflight(
+      const std::shared_ptr<IWaylandImageDescriptionOwnerExecutor>& executor,
+      std::shared_ptr<CWaylandActiveOutputTransactionCoordinator> coordinator,
+      std::shared_ptr<CWaylandActivationMutationTicketTracker> ticketTracker,
+      WaylandSdrTransitionLease lease,
+      CurrentSdrTransitionQualificationProvider currentQualification,
+      WouldMutateHook qualifiedWouldMutate,
+      RestorationTerminalHook terminal,
+      MutationBegunHook mutationBegun = {})
+  {
+    if (!executor || !coordinator || !ticketTracker || !lease.IsValid() || !currentQualification ||
+        !qualifiedWouldMutate || !terminal)
+      return WaylandActiveOutputPreNativeRestorationTaskStatus::INVALID;
+
+    const auto state = m_state;
+    {
+      std::scoped_lock lock(state->mutex);
+      if (state->closed)
+        return WaylandActiveOutputPreNativeRestorationTaskStatus::ADMISSION_CLOSED;
+      ++state->outstanding;
+    }
+
+    auto operation = std::make_shared<SdrTransitionPreflightOperation>(
+        std::move(coordinator), std::move(ticketTracker), std::move(lease),
+        std::move(currentQualification), std::move(qualifiedWouldMutate), std::move(terminal),
+        std::move(mutationBegun), state);
+    const auto submission = executor->Enqueue(
+        {[operation] { operation->Execute(); }, [operation] { operation->Reconcile(); }});
+    if (submission == WaylandImageDescriptionOwnerTaskEnqueueResult::ACCEPTED)
+      return WaylandActiveOutputPreNativeRestorationTaskStatus::QUEUED;
+
+    operation->Reconcile();
+    switch (submission)
+    {
+      case WaylandImageDescriptionOwnerTaskEnqueueResult::ADMISSION_CLOSED:
+        return WaylandActiveOutputPreNativeRestorationTaskStatus::ADMISSION_CLOSED;
+      case WaylandImageDescriptionOwnerTaskEnqueueResult::OWNER_UNAVAILABLE:
+      case WaylandImageDescriptionOwnerTaskEnqueueResult::NOT_SUBMITTED:
+        return WaylandActiveOutputPreNativeRestorationTaskStatus::OWNER_UNAVAILABLE;
+      case WaylandImageDescriptionOwnerTaskEnqueueResult::INVALID_TASK:
+      case WaylandImageDescriptionOwnerTaskEnqueueResult::ACCEPTED:
+        return WaylandActiveOutputPreNativeRestorationTaskStatus::INVALID;
+    }
+    return WaylandActiveOutputPreNativeRestorationTaskStatus::INVALID;
+  }
+
+  // Slice B's normal SDR transaction. The delayed operation owns only shared coordinator/ticket
+  // state, immutable command qualification, and an opaque native endpoint callback.
+  [[nodiscard]] WaylandActiveOutputPreNativeRestorationTaskStatus EnqueueNativeSdrTransition(
+      const std::shared_ptr<IWaylandImageDescriptionOwnerExecutor>& executor,
+      std::shared_ptr<CWaylandActiveOutputTransactionCoordinator> coordinator,
+      std::shared_ptr<CWaylandActivationMutationTicketTracker> ticketTracker,
+      WaylandSdrTransitionLease lease,
+      CurrentSdrTransitionQualificationProvider currentQualification,
+      NativeMutationHook nativeMutation,
+      SdrTransitionTerminalHook terminal,
+      MutationBegunHook mutationBegun = {})
+  {
+    if (!executor || !coordinator || !ticketTracker || !lease.IsValid() || !currentQualification ||
+        !nativeMutation || !terminal)
+      return WaylandActiveOutputPreNativeRestorationTaskStatus::INVALID;
+
+    const auto state = m_state;
+    {
+      std::scoped_lock lock(state->mutex);
+      if (state->closed)
+        return WaylandActiveOutputPreNativeRestorationTaskStatus::ADMISSION_CLOSED;
+      ++state->outstanding;
+    }
+
+    auto operation = std::make_shared<NativeSdrTransitionOperation>(
+        std::move(coordinator), std::move(ticketTracker), std::move(lease),
+        std::move(currentQualification), std::move(nativeMutation), std::move(terminal),
+        std::move(mutationBegun), state);
+    const auto submission = executor->Enqueue(
+        {[operation] { operation->Execute(); }, [operation] { operation->Reconcile(); }});
+    if (submission == WaylandImageDescriptionOwnerTaskEnqueueResult::ACCEPTED)
+      return WaylandActiveOutputPreNativeRestorationTaskStatus::QUEUED;
+
+    operation->Reconcile();
+    switch (submission)
+    {
+      case WaylandImageDescriptionOwnerTaskEnqueueResult::ADMISSION_CLOSED:
+        return WaylandActiveOutputPreNativeRestorationTaskStatus::ADMISSION_CLOSED;
+      case WaylandImageDescriptionOwnerTaskEnqueueResult::OWNER_UNAVAILABLE:
+      case WaylandImageDescriptionOwnerTaskEnqueueResult::NOT_SUBMITTED:
+        return WaylandActiveOutputPreNativeRestorationTaskStatus::OWNER_UNAVAILABLE;
+      case WaylandImageDescriptionOwnerTaskEnqueueResult::INVALID_TASK:
+      case WaylandImageDescriptionOwnerTaskEnqueueResult::ACCEPTED:
+        return WaylandActiveOutputPreNativeRestorationTaskStatus::INVALID;
+    }
+    return WaylandActiveOutputPreNativeRestorationTaskStatus::INVALID;
+  }
 
   [[nodiscard]] WaylandActiveOutputPreNativeRestorationTaskStatus Enqueue(
       const std::shared_ptr<IWaylandImageDescriptionOwnerExecutor>& executor,
@@ -1414,6 +1961,249 @@ private:
     const WaylandActiveOutputRestorationLease m_lease;
     const CurrentQualificationProvider m_currentQualification;
     const NativeMutationHook m_nativeMutation;
+    const RestorationTerminalHook m_terminal;
+    const MutationBegunHook m_mutationBegun;
+    const std::shared_ptr<SharedState> m_state;
+    std::atomic_bool m_finished{false};
+  };
+
+  class NativeSdrTransitionOperation
+  {
+  public:
+    NativeSdrTransitionOperation(
+        std::shared_ptr<CWaylandActiveOutputTransactionCoordinator> coordinator,
+        std::shared_ptr<CWaylandActivationMutationTicketTracker> ticketTracker,
+        WaylandSdrTransitionLease lease,
+        CurrentSdrTransitionQualificationProvider currentQualification,
+        NativeMutationHook nativeMutation,
+        SdrTransitionTerminalHook terminal,
+        MutationBegunHook mutationBegun,
+        std::shared_ptr<SharedState> state)
+      : m_coordinator(std::move(coordinator)),
+        m_ticketTracker(std::move(ticketTracker)),
+        m_lease(std::move(lease)),
+        m_currentQualification(std::move(currentQualification)),
+        m_nativeMutation(std::move(nativeMutation)),
+        m_terminal(std::move(terminal)),
+        m_mutationBegun(std::move(mutationBegun)),
+        m_state(std::move(state))
+    {
+    }
+
+    void Execute()
+    {
+      WaylandActivationMutationOutcome outcome{WaylandActivationMutationOutcome::ABORTED_BEFORE_MUTATION};
+      WaylandSdrTransitionCommitResult commit;
+      uint64_t ticketId{0};
+      try
+      {
+        if (!m_coordinator || !m_ticketTracker || !m_currentQualification || !m_nativeMutation ||
+            !m_coordinator->ValidateSdrTransitionLease(m_lease, m_currentQualification()))
+        {
+          Finish(ticketId, outcome, commit);
+          return;
+        }
+
+        const auto claim = m_ticketTracker->ClaimOutputMutation(
+            WaylandActivationMutationOperation::SDR_UNSET_TRANSITION);
+        ticketId = claim.ticketId;
+        if (claim.outcome != WaylandActivationMutationOutcome::CLAIMED || ticketId == 0 ||
+            !m_coordinator->BindSdrTransitionTicket(m_lease, ticketId) ||
+            !m_coordinator->ValidateSdrTransitionLease(m_lease, m_currentQualification()))
+        {
+          if (ticketId != 0)
+          {
+            m_ticketTracker->Revoke();
+            outcome = m_ticketTracker->BeginMutation(ticketId).outcome;
+          }
+          Finish(ticketId, outcome, commit);
+          return;
+        }
+
+        outcome = m_ticketTracker->BeginMutation(ticketId).outcome;
+        if (outcome != WaylandActivationMutationOutcome::MUTATION_BEGUN)
+        {
+          Finish(ticketId, outcome, commit);
+          return;
+        }
+        if (m_mutationBegun)
+          m_mutationBegun();
+
+        // Native-adjacent revalidation closes the BeginMutation race without altering candidate
+        // activation semantics. No coordinator mutex is retained across the endpoint call.
+        if (!m_coordinator->ValidateSdrTransitionLease(m_lease, m_currentQualification()))
+        {
+          outcome = m_ticketTracker->AbortBeforeNative(ticketId).outcome;
+          Finish(ticketId, outcome, commit);
+          return;
+        }
+
+        bool nativeSucceeded{false};
+        try
+        {
+          nativeSucceeded = m_nativeMutation();
+        }
+        catch (...)
+        {
+          nativeSucceeded = false;
+        }
+
+        // A revocation/supersession that wins while the native call is in flight must make the
+        // first terminal ticket evidence non-authoritative before it is frozen.
+        if (!m_coordinator->ValidateSdrTransitionLease(m_lease, m_currentQualification()))
+          m_ticketTracker->Revoke();
+        outcome = m_ticketTracker->Complete(ticketId, nativeSucceeded).outcome;
+
+        if (outcome == WaylandActivationMutationOutcome::SDR_TRANSITION_PHYSICAL_SUCCESS)
+        {
+          commit = m_coordinator->CommitSdrTransition(
+              m_lease, m_currentQualification(), {ticketId, outcome});
+        }
+        else if (outcome == WaylandActivationMutationOutcome::PHYSICALLY_COMPLETED_NON_AUTHORITATIVE)
+        {
+          if (m_coordinator->RecordSdrTransitionSupersession(m_lease, {ticketId, outcome}))
+            commit.status = WaylandSdrTransitionCommitStatus::DIVERGED;
+        }
+        Finish(ticketId, outcome, commit);
+      }
+      catch (...)
+      {
+        Finish(ticketId, WaylandActivationMutationOutcome::MUTATION_FAILED, commit);
+      }
+    }
+
+    void Reconcile()
+    {
+      Finish(0, WaylandActivationMutationOutcome::ABORTED_BEFORE_MUTATION, {});
+    }
+
+  private:
+    void Finish(uint64_t ticketId,
+                WaylandActivationMutationOutcome outcome,
+                WaylandSdrTransitionCommitResult commit)
+    {
+      if (m_finished.exchange(true))
+        return;
+      if (m_coordinator)
+        static_cast<void>(m_coordinator->ReleaseSdrTransitionLease(m_lease));
+      if (m_terminal)
+        m_terminal(ticketId, outcome, commit);
+      std::scoped_lock lock(m_state->mutex);
+      if (m_state->outstanding != 0)
+        --m_state->outstanding;
+      m_state->condition.notify_all();
+    }
+
+    const std::shared_ptr<CWaylandActiveOutputTransactionCoordinator> m_coordinator;
+    const std::shared_ptr<CWaylandActivationMutationTicketTracker> m_ticketTracker;
+    const WaylandSdrTransitionLease m_lease;
+    const CurrentSdrTransitionQualificationProvider m_currentQualification;
+    const NativeMutationHook m_nativeMutation;
+    const SdrTransitionTerminalHook m_terminal;
+    const MutationBegunHook m_mutationBegun;
+    const std::shared_ptr<SharedState> m_state;
+    std::atomic_bool m_finished{false};
+  };
+
+  class SdrTransitionPreflightOperation
+  {
+  public:
+    SdrTransitionPreflightOperation(
+        std::shared_ptr<CWaylandActiveOutputTransactionCoordinator> coordinator,
+        std::shared_ptr<CWaylandActivationMutationTicketTracker> ticketTracker,
+        WaylandSdrTransitionLease lease,
+        CurrentSdrTransitionQualificationProvider currentQualification,
+        WouldMutateHook qualifiedWouldMutate,
+        RestorationTerminalHook terminal,
+        MutationBegunHook mutationBegun,
+        std::shared_ptr<SharedState> state)
+      : m_coordinator(std::move(coordinator)),
+        m_ticketTracker(std::move(ticketTracker)),
+        m_lease(std::move(lease)),
+        m_currentQualification(std::move(currentQualification)),
+        m_qualifiedWouldMutate(std::move(qualifiedWouldMutate)),
+        m_terminal(std::move(terminal)),
+        m_mutationBegun(std::move(mutationBegun)),
+        m_state(std::move(state))
+    {
+    }
+
+    void Execute()
+    {
+      WaylandActivationMutationOutcome outcome{WaylandActivationMutationOutcome::ABORTED_BEFORE_MUTATION};
+      try
+      {
+        if (!m_coordinator || !m_ticketTracker || !m_currentQualification ||
+            !m_coordinator->ValidateSdrTransitionLease(m_lease, m_currentQualification()))
+        {
+          Finish(outcome);
+          return;
+        }
+
+        const auto claim = m_ticketTracker->ClaimOutputMutation(
+            WaylandActivationMutationOperation::SDR_UNSET_TRANSITION);
+        if (claim.outcome != WaylandActivationMutationOutcome::CLAIMED || claim.ticketId == 0 ||
+            !m_coordinator->ValidateSdrTransitionLease(m_lease, m_currentQualification()))
+        {
+          if (claim.ticketId != 0)
+          {
+            m_ticketTracker->Revoke();
+            outcome = m_ticketTracker->BeginMutation(claim.ticketId).outcome;
+          }
+          Finish(outcome);
+          return;
+        }
+
+        outcome = m_ticketTracker->BeginMutation(claim.ticketId).outcome;
+        if (outcome != WaylandActivationMutationOutcome::MUTATION_BEGUN)
+        {
+          Finish(outcome);
+          return;
+        }
+        if (m_mutationBegun)
+          m_mutationBegun();
+
+        // The coordinator owns transition authority. This is the same final pre-native race
+        // check as restoration, but no mutation is made by the Slice-A preflight hook.
+        if (!m_coordinator->ValidateSdrTransitionLease(m_lease, m_currentQualification()))
+        {
+          outcome = m_ticketTracker->AbortBeforeNative(claim.ticketId).outcome;
+          Finish(outcome);
+          return;
+        }
+
+        m_qualifiedWouldMutate();
+        outcome = m_ticketTracker->AbortBeforeNative(claim.ticketId).outcome;
+        Finish(outcome);
+      }
+      catch (...)
+      {
+        Finish(WaylandActivationMutationOutcome::MUTATION_FAILED);
+      }
+    }
+
+    void Reconcile() { Finish(WaylandActivationMutationOutcome::ABORTED_BEFORE_MUTATION); }
+
+  private:
+    void Finish(WaylandActivationMutationOutcome outcome)
+    {
+      if (m_finished.exchange(true))
+        return;
+      if (m_coordinator)
+        static_cast<void>(m_coordinator->ReleaseSdrTransitionLease(m_lease));
+      if (m_terminal)
+        m_terminal(outcome);
+      std::scoped_lock lock(m_state->mutex);
+      if (m_state->outstanding != 0)
+        --m_state->outstanding;
+      m_state->condition.notify_all();
+    }
+
+    const std::shared_ptr<CWaylandActiveOutputTransactionCoordinator> m_coordinator;
+    const std::shared_ptr<CWaylandActivationMutationTicketTracker> m_ticketTracker;
+    const WaylandSdrTransitionLease m_lease;
+    const CurrentSdrTransitionQualificationProvider m_currentQualification;
+    const WouldMutateHook m_qualifiedWouldMutate;
     const RestorationTerminalHook m_terminal;
     const MutationBegunHook m_mutationBegun;
     const std::shared_ptr<SharedState> m_state;

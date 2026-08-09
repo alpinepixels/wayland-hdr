@@ -249,6 +249,9 @@ enum class WaylandActivationMutationOperation
   CANDIDATE_ACTIVATION,
   HDR_LKG_RESTORATION,
   SDR_UNSET_RESTORATION,
+  // A normal SDR authority change. It is deliberately distinct from restoring an already
+  // authoritative SDR state and from HDR candidate activation.
+  SDR_UNSET_TRANSITION,
 };
 
 enum class WaylandActivationMutationOutcome
@@ -259,6 +262,9 @@ enum class WaylandActivationMutationOutcome
   PHYSICALLY_COMPLETED_NON_AUTHORITATIVE,
   AUTHORITATIVE_SUCCESS,
   RESTORATION_SUCCEEDED,
+  // Physical evidence only. The active-output coordinator remains responsible for the later
+  // logical SDR commit, so this result must never be interpreted as ACTIVE_SDR installation.
+  SDR_TRANSITION_PHYSICAL_SUCCESS,
   MUTATION_FAILED,
   DUPLICATE,
   STALE,
@@ -314,9 +320,9 @@ public:
     return {ticketId, WaylandActivationMutationOutcome::CLAIMED};
   }
 
-  // Restoration's exact identity belongs to the active-output coordinator lease. The ticket is
+  // Non-candidate output mutations keep exact authority in their coordinator lease. The ticket is
   // only the existing mutation lifecycle gate, so SDR never needs fake HDR mailbox/resource data.
-  [[nodiscard]] WaylandActivationMutationTicketResult ClaimRestoration(
+  [[nodiscard]] WaylandActivationMutationTicketResult ClaimOutputMutation(
       WaylandActivationMutationOperation operation)
   {
     if (operation == WaylandActivationMutationOperation::CANDIDATE_ACTIVATION)
@@ -337,6 +343,15 @@ public:
     m_tickets.emplace(ticketId, record);
     m_currentTicketId = ticketId;
     return {ticketId, WaylandActivationMutationOutcome::CLAIMED};
+  }
+
+  [[nodiscard]] WaylandActivationMutationTicketResult ClaimRestoration(
+      WaylandActivationMutationOperation operation)
+  {
+    if (operation != WaylandActivationMutationOperation::HDR_LKG_RESTORATION &&
+        operation != WaylandActivationMutationOperation::SDR_UNSET_RESTORATION)
+      return {};
+    return ClaimOutputMutation(operation);
   }
 
   void Revoke()
@@ -396,10 +411,20 @@ public:
       record.terminalOutcome =
           WaylandActivationMutationOutcome::PHYSICALLY_COMPLETED_NON_AUTHORITATIVE;
     else
-      record.terminalOutcome =
-          record.operation == WaylandActivationMutationOperation::CANDIDATE_ACTIVATION
-              ? WaylandActivationMutationOutcome::AUTHORITATIVE_SUCCESS
-              : WaylandActivationMutationOutcome::RESTORATION_SUCCEEDED;
+      switch (record.operation)
+      {
+        case WaylandActivationMutationOperation::CANDIDATE_ACTIVATION:
+          record.terminalOutcome = WaylandActivationMutationOutcome::AUTHORITATIVE_SUCCESS;
+          break;
+        case WaylandActivationMutationOperation::HDR_LKG_RESTORATION:
+        case WaylandActivationMutationOperation::SDR_UNSET_RESTORATION:
+          record.terminalOutcome = WaylandActivationMutationOutcome::RESTORATION_SUCCEEDED;
+          break;
+        case WaylandActivationMutationOperation::SDR_UNSET_TRANSITION:
+          record.terminalOutcome =
+              WaylandActivationMutationOutcome::SDR_TRANSITION_PHYSICAL_SUCCESS;
+          break;
+      }
 
     if (m_currentTicketId == ticketId)
       m_currentTicketId = 0;

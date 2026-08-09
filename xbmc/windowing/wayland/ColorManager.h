@@ -307,6 +307,8 @@ private:
       WaylandImageDescriptionNativeAttachment nativeAttachment);
   void ScheduleQualifiedLkgRestoration(
       const WaylandAuthoritativeActiveOutputIdentity& rejectedCandidate);
+  void ScheduleQualifiedSdrTransition(
+      const KODI::VIDEO::CurrentOutputAuthorizationCommand& command);
   void OnColorManagerAdded(uint32_t name, wayland::proxy_t&& proxy);
   void OnColorManagerRemoved(uint32_t name);
 

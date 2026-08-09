@@ -575,7 +575,8 @@ TEST(TestWaylandActiveOutputAuthorityTarget,
 
   const WaylandOutputSupersessionDivergence divergence{
       WaylandOutputPhysicalDivergenceKind::SDR_UNSET_SUPERSEDED,
-      MakeWaylandAuthoritativeActiveOutputIdentity(activeQualification)};
+      MakeWaylandAuthoritativeActiveOutputIdentity(activeQualification), std::nullopt,
+      std::nullopt, std::nullopt};
   ASSERT_TRUE(coordinator.RecordSupersessionDivergence(divergence));
   EXPECT_FALSE(coordinator.CanStartPhysicalCandidate());
   EXPECT_FALSE(coordinator.GetPendingOutputSuccessor());
@@ -593,6 +594,63 @@ TEST(TestWaylandActiveOutputAuthorityTarget,
   static_cast<void>(coordinator.RevokeTransaction());
   EXPECT_FALSE(coordinator.GetPendingOutputSuccessor());
   EXPECT_FALSE(coordinator.GetSupersessionDivergence());
+}
+
+TEST(TestWaylandActiveOutputAuthorityTarget,
+     SdrTransitionModelsAbsentAndSdrPredecessorsWithoutHdrFields)
+{
+  const auto command = CurrentOutputCommand(8, 21, 4, OutputEncoding::SDR_BT709);
+  auto desired = SdrQualification();
+  desired.authorization = command.authorization;
+
+  CWaylandActiveOutputTransactionCoordinator absent;
+  ASSERT_EQ(absent.SubmitPendingOutputSuccessor(command),
+            WaylandPendingOutputSuccessorStatus::ACCEPTED);
+  const WaylandSdrTransitionQualification absentQualification{
+      command, desired, {WaylandSdrTransitionPredecessorKind::ABSENT, std::nullopt}};
+  ASSERT_TRUE(absentQualification.IsValid());
+  CWaylandActiveOutputTransactionCoordinator undelivered;
+  WaylandSdrTransitionLease undeliveredLease;
+  EXPECT_EQ(undelivered.ReserveSdrTransition(absentQualification, undeliveredLease),
+            WaylandSdrTransitionReservationStatus::STALE);
+
+  WaylandSdrTransitionLease absentLease;
+  ASSERT_EQ(absent.ReserveSdrTransition(absentQualification, absentLease),
+            WaylandSdrTransitionReservationStatus::RESERVED);
+  EXPECT_TRUE(absent.ReleaseSdrTransitionLease(absentLease));
+
+  const auto concurrentHdr = TicketQualification(102, 202, 702);
+  ASSERT_TRUE(absent.QualifyCandidate(concurrentHdr, WaylandActivationReceiverStatus::READY));
+  WaylandActiveOutputPromotionLease promotionLease;
+  ASSERT_EQ(absent.ReservePromotion(ActiveSnapshot(concurrentHdr), concurrentHdr, promotionLease),
+            WaylandActiveOutputPromotionStatus::RESERVED);
+  EXPECT_EQ(absent.ReserveSdrTransition(absentQualification, absentLease),
+            WaylandSdrTransitionReservationStatus::STALE);
+
+  CWaylandActiveOutputTransactionCoordinator closed;
+  ASSERT_EQ(closed.SubmitPendingOutputSuccessor(command),
+            WaylandPendingOutputSuccessorStatus::ACCEPTED);
+  WaylandSdrTransitionLease closedLease;
+  ASSERT_EQ(closed.ReserveSdrTransition(absentQualification, closedLease),
+            WaylandSdrTransitionReservationStatus::RESERVED);
+  static_cast<void>(closed.CloseAndExtract());
+  EXPECT_FALSE(closed.GetSdrTransitionLease());
+  EXPECT_EQ(closed.ReserveSdrTransition(absentQualification, closedLease),
+            WaylandSdrTransitionReservationStatus::CLOSED);
+
+  CWaylandActiveOutputTransactionCoordinator sdr;
+  ASSERT_TRUE(sdr.QualifySdrUnsetCandidate(desired));
+  const auto active = SdrSnapshot(desired);
+  ASSERT_EQ(sdr.CommitSdrUnsetLogicalModel(active, desired,
+                                           WaylandActivationMutationOutcome::AUTHORITATIVE_SUCCESS),
+            WaylandActiveOutputCommitStatus::INSTALLED);
+  ASSERT_EQ(sdr.SubmitPendingOutputSuccessor(command),
+            WaylandPendingOutputSuccessorStatus::ACCEPTED);
+  const WaylandSdrTransitionQualification duplicateQualification{
+      command, desired, {WaylandSdrTransitionPredecessorKind::SDR_ACTIVE, active.identity}};
+  WaylandSdrTransitionLease duplicateLease;
+  EXPECT_EQ(sdr.ReserveSdrTransition(duplicateQualification, duplicateLease),
+            WaylandSdrTransitionReservationStatus::DUPLICATE);
 }
 
 TEST(TestWaylandActivationMailboxAuthorityTarget,
@@ -669,7 +727,25 @@ TEST(TestWaylandActivationMailboxAuthorityTarget,
 }
 
 TEST(TestWaylandActivationMailboxAuthorityTarget,
-     AbortBeforeNativeIsRestorationOnlyAndPreservesCandidateTicketSemantics)
+     SdrTransitionTicketRecordsPhysicalEvidenceWithoutCandidateOrRestorationSuccess)
+{
+  CWaylandActivationMutationTicketTracker tracker;
+  const auto claim = tracker.ClaimOutputMutation(
+      WaylandActivationMutationOperation::SDR_UNSET_TRANSITION);
+  ASSERT_EQ(claim.outcome, WaylandActivationMutationOutcome::CLAIMED);
+  ASSERT_EQ(tracker.BeginMutation(claim.ticketId).outcome,
+            WaylandActivationMutationOutcome::MUTATION_BEGUN);
+  EXPECT_EQ(tracker.Complete(claim.ticketId, true).outcome,
+            WaylandActivationMutationOutcome::SDR_TRANSITION_PHYSICAL_SUCCESS);
+  const auto snapshot = tracker.GetSnapshot(claim.ticketId);
+  ASSERT_TRUE(snapshot);
+  EXPECT_EQ(snapshot->operation, WaylandActivationMutationOperation::SDR_UNSET_TRANSITION);
+  EXPECT_EQ(*snapshot->terminalOutcome,
+            WaylandActivationMutationOutcome::SDR_TRANSITION_PHYSICAL_SUCCESS);
+}
+
+TEST(TestWaylandActivationMailboxAuthorityTarget,
+     AbortBeforeNativeIsLimitedToNonCandidateOutputMutations)
 {
   CWaylandActivationMutationTicketTracker tracker;
   const auto candidate = tracker.Claim(TicketQualification());
@@ -685,6 +761,13 @@ TEST(TestWaylandActivationMailboxAuthorityTarget,
   ASSERT_EQ(tracker.BeginMutation(restoration.ticketId).outcome,
             WaylandActivationMutationOutcome::MUTATION_BEGUN);
   EXPECT_EQ(tracker.AbortBeforeNative(restoration.ticketId).outcome,
+            WaylandActivationMutationOutcome::ABORTED_BEFORE_MUTATION);
+
+  const auto transition = tracker.ClaimOutputMutation(
+      WaylandActivationMutationOperation::SDR_UNSET_TRANSITION);
+  ASSERT_EQ(tracker.BeginMutation(transition.ticketId).outcome,
+            WaylandActivationMutationOutcome::MUTATION_BEGUN);
+  EXPECT_EQ(tracker.AbortBeforeNative(transition.ticketId).outcome,
             WaylandActivationMutationOutcome::ABORTED_BEFORE_MUTATION);
 }
 

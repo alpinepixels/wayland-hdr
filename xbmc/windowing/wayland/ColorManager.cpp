@@ -655,6 +655,8 @@ std::string_view KODI::WINDOWING::WAYLAND::WaylandActivationMutationOutcomeName(
       return "AUTHORITATIVE_SUCCESS"sv;
     case WaylandActivationMutationOutcome::RESTORATION_SUCCEEDED:
       return "RESTORATION_SUCCEEDED"sv;
+    case WaylandActivationMutationOutcome::SDR_TRANSITION_PHYSICAL_SUCCESS:
+      return "SDR_TRANSITION_PHYSICAL_SUCCESS"sv;
     case WaylandActivationMutationOutcome::MUTATION_FAILED:
       return "MUTATION_FAILED"sv;
     case WaylandActivationMutationOutcome::DUPLICATE:
@@ -1205,7 +1207,7 @@ CColorManager::SubmitCurrentOutputAuthorizationCommand(
   // Never publish authorization for a command the coordinator already knows is stale. This
   // lock is deliberately local to the handoff; no coordinator lock is retained while entering
   // the surface-mailbox target, and no external callback is made while it is held.
-  std::scoped_lock commandLock(m_currentOutputCommandMutex);
+  std::unique_lock commandLock(m_currentOutputCommandMutex);
   const auto eligibility =
       m_activeOutputTransactionCoordinator->ValidatePendingOutputSuccessor(command);
   if (eligibility != WaylandPendingOutputSuccessorStatus::ACCEPTED)
@@ -1233,6 +1235,14 @@ CColorManager::SubmitCurrentOutputAuthorizationCommand(
   switch (status)
   {
     case WaylandPendingOutputSuccessorStatus::ACCEPTED:
+      // The coordinator owns exact command currentness. Schedule only after the handoff mutex is
+      // released so the owner-task path cannot participate in command-delivery lock ordering.
+      commandLock.unlock();
+      if (ClassifyWaylandPendingOutputSuccessor(command) ==
+          WaylandPendingOutputSuccessorKind::SDR_UNSET)
+      {
+        ScheduleQualifiedSdrTransition(command);
+      }
       return CurrentOutputAuthorizationCommandDeliveryStatus::ACCEPTED;
     case WaylandPendingOutputSuccessorStatus::DUPLICATE:
       return CurrentOutputAuthorizationCommandDeliveryStatus::DUPLICATE;
@@ -1366,6 +1376,120 @@ void CColorManager::ScheduleQualifiedLkgRestoration(
   if (status != WaylandActiveOutputPreNativeRestorationTaskStatus::QUEUED)
   {
     CLog::LogF(LOGWARNING, "WAYLAND-RESTORATION owner-task admission failed status={}",
+               static_cast<int>(status));
+  }
+}
+
+void CColorManager::ScheduleQualifiedSdrTransition(
+    const KODI::VIDEO::CurrentOutputAuthorizationCommand& command)
+{
+  if (ClassifyWaylandPendingOutputSuccessor(command) !=
+          WaylandPendingOutputSuccessorKind::SDR_UNSET ||
+      !m_preparationOwnerExecutor || !m_restorationTaskBarrier || !m_restorationSurfaceTarget)
+  {
+    return;
+  }
+
+  const auto surfaceMailbox = std::static_pointer_cast<CWaylandActivationMailboxAuthorityTarget>(
+      m_surfaceActivationMailboxAuthorityTarget);
+  if (!surfaceMailbox || !m_preparationOwner || !m_currentOutputCapabilityQueryState ||
+      !m_currentActivationAuthorizationState)
+  {
+    return;
+  }
+
+  const auto surface = surfaceMailbox->GetMailboxSnapshot();
+  const auto owner = m_preparationOwner->GetSnapshot();
+  const auto output = m_currentOutputCapabilityQueryState->GetSnapshot();
+  const auto authorization = m_currentActivationAuthorizationState->GetSnapshot();
+  if (!surface.currentRequest || !authorization ||
+      !SameActivationAuthorization(*authorization, command.authorization) ||
+      !SameActivationAuthorization(surface.currentRequest->authorization, command.authorization) ||
+      surface.currentRequest->mailboxRequestGeneration != surface.lastMailboxRequestGeneration ||
+      owner.surfaceLifetimeToken != surface.currentRequest->surfaceLifetimeToken ||
+      owner.bindingGeneration != surface.currentRequest->bindingGeneration ||
+      output.outputLifetimeGeneration != surface.currentRequest->outputLifetimeGeneration)
+  {
+    return;
+  }
+
+  const WaylandSdrUnsetOutputQualification desired{
+      surface.currentRequest->mailboxRequestGeneration, owner.surfaceLifetimeToken,
+      output.outputLifetimeGeneration, owner.bindingGeneration, command.authorization, false};
+  const auto active = m_activeOutputTransactionCoordinator->GetSnapshot();
+  WaylandSdrTransitionPredecessor predecessor;
+  if (!active)
+  {
+    predecessor.kind = WaylandSdrTransitionPredecessorKind::ABSENT;
+  }
+  else if (active->identity.IsImageDescription())
+  {
+    predecessor = {WaylandSdrTransitionPredecessorKind::HDR_ACTIVE, active->identity};
+  }
+  else if (active->identity.IsSdrUnset())
+  {
+    predecessor = {WaylandSdrTransitionPredecessorKind::SDR_ACTIVE, active->identity};
+  }
+  else
+  {
+    return;
+  }
+
+  const WaylandSdrTransitionQualification qualification{command, desired, predecessor};
+  WaylandSdrTransitionLease lease;
+  if (m_activeOutputTransactionCoordinator->ReserveSdrTransition(qualification, lease) !=
+      WaylandSdrTransitionReservationStatus::RESERVED)
+  {
+    return;
+  }
+
+  // All delayed dependencies are shared state. The endpoint keeps the private Wayland proxy
+  // encapsulated and becomes inert before teardown drains this barrier.
+  const auto currentQualification =
+      [qualification, surfaceMailbox, ownerState = m_preparationOwner,
+       outputState = m_currentOutputCapabilityQueryState,
+       authorizationState = m_currentActivationAuthorizationState]()
+      {
+        if (!surfaceMailbox || !ownerState || !outputState || !authorizationState)
+          return WaylandSdrTransitionQualification{};
+        const auto surfaceSnapshot = surfaceMailbox->GetMailboxSnapshot();
+        const auto ownerSnapshot = ownerState->GetSnapshot();
+        const auto outputSnapshot = outputState->GetSnapshot();
+        const auto currentAuthorization = authorizationState->GetSnapshot();
+        const auto& desiredIdentity = qualification.desired;
+        if (!surfaceSnapshot.currentRequest || !currentAuthorization ||
+            surfaceSnapshot.lastMailboxRequestGeneration !=
+                desiredIdentity.surfaceMailboxRequestGeneration ||
+            ownerSnapshot.surfaceLifetimeToken != desiredIdentity.surfaceLifetimeToken ||
+            ownerSnapshot.bindingGeneration != desiredIdentity.bindingGeneration ||
+            outputSnapshot.outputLifetimeGeneration != desiredIdentity.outputLifetimeGeneration ||
+            !SameActivationAuthorization(*currentAuthorization, desiredIdentity.authorization) ||
+            !SameActivationAuthorization(surfaceSnapshot.currentRequest->authorization,
+                                         desiredIdentity.authorization))
+        {
+          return WaylandSdrTransitionQualification{};
+        }
+        return qualification;
+      };
+  const auto terminal = CWaylandActiveOutputPreNativeRestorationTaskBarrier::SdrTransitionTerminalHook{
+      [coordinator = m_activeOutputTransactionCoordinator](
+          uint64_t /*ticketId*/, WaylandActivationMutationOutcome /*outcome*/,
+          WaylandSdrTransitionCommitResult commit)
+      {
+        if (coordinator && commit.status == WaylandSdrTransitionCommitStatus::COMMITTED &&
+            commit.retirementAttemptRequired)
+        {
+          static_cast<void>(coordinator->RetryPendingRetirements());
+        }
+      }};
+  const auto status = m_restorationTaskBarrier->EnqueueNativeSdrTransition(
+      m_preparationOwnerExecutor, m_activeOutputTransactionCoordinator,
+      m_activationMutationTicketTracker, lease, std::move(currentQualification),
+      [target = m_restorationSurfaceTarget]() { return target && target->Unset(); }, std::move(terminal));
+  if (status != WaylandActiveOutputPreNativeRestorationTaskStatus::QUEUED)
+  {
+    static_cast<void>(m_activeOutputTransactionCoordinator->ReleaseSdrTransitionLease(lease));
+    CLog::LogF(LOGWARNING, "WAYLAND-SDR-TRANSITION owner-task admission failed status={}",
                static_cast<int>(status));
   }
 }
@@ -1669,7 +1793,11 @@ bool CColorManager::SetColorOutputSignal(const KODI::VIDEO::VideoOutputColorStat
     case WaylandColorOutputSignalAction::SDR_UNSET:
       if (!m_colorManagementSurface)
         return false;
-      m_colorManagementSurface.unset_image_description();
+      // RenderManager still submits this compatibility acknowledgement while it also publishes
+      // the exact current-output command. Once Slice B schedules a qualified SDR transition from
+      // that command, issuing the old direct unset here would create two native writers for the
+      // same presentation. The command-owned owner task is now the sole normal Wayland SDR
+      // writer; teardown and explicit SDR restoration retain their separate native paths.
       return true;
 
     case WaylandColorOutputSignalAction::POLICY_HDR_ACKNOWLEDGE:
