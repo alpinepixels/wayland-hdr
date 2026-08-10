@@ -15,6 +15,18 @@
 namespace KODI::VIDEO
 {
 
+// Identifies the authority that qualifies one retained Wayland image-description
+// preparation. DIRECT_OUTPUT_SIGNAL has no renderer-owned target; its output
+// contract is authorized directly by the exact presentation/output command.
+// PROCESSED_RENDER_TARGET additionally binds the Wayland resource to the exact
+// renderer target/context that produced the processed output.
+enum class OutputImageDescriptionPreparationQualificationMode
+{
+  INVALID,
+  DIRECT_OUTPUT_SIGNAL,
+  PROCESSED_RENDER_TARGET,
+};
+
 struct OutputImageDescriptionPreparationCommand
 {
   OutputPresentationAuthorization authorization;
@@ -26,15 +38,31 @@ struct OutputImageDescriptionPreparationCommand
   uint64_t outputCommandMailboxGeneration{0};
   uint64_t transitionGeneration{0};
   uint64_t collectorQualificationGeneration{0};
+  OutputImageDescriptionPreparationQualificationMode qualificationMode{
+      OutputImageDescriptionPreparationQualificationMode::INVALID};
   uint64_t executionContextGeneration{0};
   uint64_t requestGeneration{0};
 
   [[nodiscard]] bool IsValid() const
   {
-    return authorization.IsValid() && IsVideoColorOutputStateValid(desiredOutput) &&
-           outputCommandMailboxGeneration != 0 && transitionGeneration != 0 &&
-           collectorQualificationGeneration != 0 &&
-           executionContextGeneration != 0 && requestGeneration != 0;
+    if (!authorization.IsValid() || !IsVideoColorOutputStateValid(desiredOutput) ||
+        outputCommandMailboxGeneration == 0 || transitionGeneration == 0 ||
+        collectorQualificationGeneration == 0 || requestGeneration == 0)
+    {
+      return false;
+    }
+
+    switch (qualificationMode)
+    {
+      case OutputImageDescriptionPreparationQualificationMode::DIRECT_OUTPUT_SIGNAL:
+        // Direct output has no processed renderer target or execution context.
+        return executionContextGeneration == 0;
+      case OutputImageDescriptionPreparationQualificationMode::PROCESSED_RENDER_TARGET:
+        return executionContextGeneration != 0;
+      case OutputImageDescriptionPreparationQualificationMode::INVALID:
+        return false;
+    }
+    return false;
   }
 };
 
@@ -46,16 +74,27 @@ struct OutputImageDescriptionPreparationCommand
   // mailbox and request generations are logical qualification domains. They do
   // not create a new physical image-description lifetime when the physical
   // preparation facts remain unchanged.
-  return left.authorization.owner == right.authorization.owner &&
-         left.authorization.identity.epoch == right.authorization.identity.epoch &&
-         left.authorization.identity.timelineGeneration ==
-             right.authorization.identity.timelineGeneration &&
-         left.authorization.rendererGeneration == right.authorization.rendererGeneration &&
-         left.authorization.displayGeneration == right.authorization.displayGeneration &&
-         left.authorization.settingsGeneration == right.authorization.settingsGeneration &&
-         left.desiredOutput.encoding == right.desiredOutput.encoding &&
-         left.desiredOutput.mode == right.desiredOutput.mode &&
-         HasSameOutputImageDescriptionContract(left.parameters, right.parameters) &&
+  const bool samePhysicalFacts =
+      left.authorization.owner == right.authorization.owner &&
+      left.authorization.identity.epoch == right.authorization.identity.epoch &&
+      left.authorization.identity.timelineGeneration ==
+          right.authorization.identity.timelineGeneration &&
+      left.authorization.rendererGeneration == right.authorization.rendererGeneration &&
+      left.authorization.displayGeneration == right.authorization.displayGeneration &&
+      left.authorization.settingsGeneration == right.authorization.settingsGeneration &&
+      left.desiredOutput.encoding == right.desiredOutput.encoding &&
+      left.desiredOutput.mode == right.desiredOutput.mode &&
+      HasSameOutputImageDescriptionContract(left.parameters, right.parameters);
+  if (!samePhysicalFacts)
+    return false;
+
+  // The qualification mode is logical authority, not a native image-description
+  // parameter. A renderer context remains a physical reuse boundary only when
+  // both commands are qualified processed-target preparations.
+  return left.qualificationMode !=
+                 OutputImageDescriptionPreparationQualificationMode::PROCESSED_RENDER_TARGET ||
+         right.qualificationMode !=
+                 OutputImageDescriptionPreparationQualificationMode::PROCESSED_RENDER_TARGET ||
          left.executionContextGeneration == right.executionContextGeneration;
 }
 
@@ -78,6 +117,7 @@ struct OutputImageDescriptionPreparationCommand
          left.outputCommandMailboxGeneration == right.outputCommandMailboxGeneration &&
          left.transitionGeneration == right.transitionGeneration &&
          left.collectorQualificationGeneration == right.collectorQualificationGeneration &&
+         left.qualificationMode == right.qualificationMode &&
          left.executionContextGeneration == right.executionContextGeneration;
 }
 

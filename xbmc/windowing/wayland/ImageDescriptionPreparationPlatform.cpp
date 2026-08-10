@@ -137,6 +137,13 @@ void CWaylandImageDescriptionPreparationPlatform::SetReadyActivationRouter(
   m_readyActivationRouter = std::move(router);
 }
 
+void CWaylandImageDescriptionPreparationPlatform::SetActiveEquivalentSuccessorRouter(
+    ActiveEquivalentSuccessorRouter router)
+{
+  std::unique_lock lock(m_mutex);
+  m_activeEquivalentSuccessorRouter = std::move(router);
+}
+
 void CWaylandImageDescriptionPreparationPlatform::SetPhysicalCandidateAdmission(
     std::function<bool(const KODI::VIDEO::OutputImageDescriptionPreparationCommand&)> admission)
 {
@@ -154,6 +161,8 @@ CWaylandImageDescriptionPreparationPlatform::Submit(
 
   bool requalifiedCurrent{false};
   uint64_t requalifiedResourceGeneration{0};
+  bool requalifyActive{false};
+  ActiveEquivalentSuccessorRouter activeEquivalentSuccessorRouter;
   {
     std::unique_lock lock(m_mutex);
     if (m_committer.expired())
@@ -183,9 +192,22 @@ CWaylandImageDescriptionPreparationPlatform::Submit(
         requalifiedResourceGeneration = m_currentPreparedResourceGeneration;
         requalifiedCurrent = true;
       }
+      else if (owner.preparedResourceGeneration == 0 &&
+               owner.bindingGeneration == m_currentRequest->bindingGeneration &&
+               owner.surfaceLifetimeToken == m_currentRequest->surfaceLifetimeToken &&
+               owner.revocationGeneration == m_currentRequest->revocationGeneration &&
+               m_activeEquivalentSuccessorRouter)
+      {
+        // A successful Phase-8 transfer correctly leaves the preparation owner empty. The
+        // coordinator is then the sole owner of this resource; ask it to advance only logical
+        // authority rather than retiring an owner that no longer owns anything.
+        requalifiedResourceGeneration = m_currentPreparedResourceGeneration;
+        activeEquivalentSuccessorRouter = m_activeEquivalentSuccessorRouter;
+        requalifyActive = true;
+      }
     }
 
-    if (!requalifiedCurrent)
+    if (!requalifiedCurrent && !requalifyActive)
     {
       if (m_pendingCommand &&
           HasSameOutputImageDescriptionPreparationCommand(*m_pendingCommand, command))
@@ -212,6 +234,47 @@ CWaylandImageDescriptionPreparationPlatform::Submit(
                command.executionContextGeneration, command.authorization.rendererGeneration,
                command.authorization.displayGeneration, command.authorization.settingsGeneration);
     return OutputImageDescriptionPreparationSubmissionStatus::ACCEPTED;
+  }
+
+  if (requalifyActive)
+  {
+    const auto status = activeEquivalentSuccessorRouter(command, requalifiedResourceGeneration);
+    if (status == WaylandActiveEquivalentSuccessorRoutingStatus::REQUALIFIED)
+    {
+      std::unique_lock lock(m_mutex);
+      // A concurrent successor may have replaced this platform view while the coordinator was
+      // atomically advancing the active identity. Do not overwrite that newer command.
+      if (m_currentAuthorized && !m_retirementRequested && !m_pendingCommand && m_currentCommand &&
+          m_currentPreparedResourceGeneration == requalifiedResourceGeneration &&
+          HasSameOutputImageDescriptionPhysicalPreparation(*m_currentCommand, command))
+      {
+        m_currentCommand = command;
+        CLog::LogF(LOGDEBUG,
+                   "WAYLAND-PREPARATION state=ACTIVE_REQUALIFIED request={} resource={} "
+                   "transition={} collector={} execution={} renderer={} display={} settings={}",
+                   command.requestGeneration, requalifiedResourceGeneration,
+                   command.transitionGeneration, command.collectorQualificationGeneration,
+                   command.executionContextGeneration, command.authorization.rendererGeneration,
+                   command.authorization.displayGeneration, command.authorization.settingsGeneration);
+        return OutputImageDescriptionPreparationSubmissionStatus::ACCEPTED;
+      }
+      return OutputImageDescriptionPreparationSubmissionStatus::RETRY_LATER;
+    }
+    if (status == WaylandActiveEquivalentSuccessorRoutingStatus::RETRY_LATER)
+      return OutputImageDescriptionPreparationSubmissionStatus::RETRY_LATER;
+
+    std::unique_lock lock(m_mutex);
+    // The active coordinator proved the physical facts differ. Fall through to the existing
+    // physical replacement path; only this branch may revoke/replace the prior resource.
+    if (!m_pendingCommand)
+    {
+      m_pendingCommand = command;
+      if (m_currentCommand &&
+          !HasSameOutputImageDescriptionPreparationCommand(*m_currentCommand, command))
+      {
+        m_currentAuthorized = false;
+      }
+    }
   }
 
   CLog::LogF(LOGDEBUG,

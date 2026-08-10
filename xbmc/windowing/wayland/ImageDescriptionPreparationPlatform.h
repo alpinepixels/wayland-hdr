@@ -17,6 +17,13 @@
 namespace KODI::WINDOWING::WAYLAND
 {
 
+enum class WaylandActiveEquivalentSuccessorRoutingStatus
+{
+  REQUALIFIED,
+  NOT_EQUIVALENT,
+  RETRY_LATER,
+};
+
 class CWaylandImageDescriptionPreparationPlatform final
   : public KODI::VIDEO::IOutputImageDescriptionPreparationPlatform,
     public IWaylandImageDescriptionPreparationAuthority,
@@ -40,6 +47,12 @@ public:
       uint64_t bindingGeneration,
       uint64_t surfaceLifetimeToken)>;
   void SetReadyActivationRouter(ReadyActivationRouter router);
+  // Handles the coordinator-owned post-promotion case. A requalified active resource remains
+  // outside the preparation owner and must never be pulled back into this platform.
+  using ActiveEquivalentSuccessorRouter = std::function<WaylandActiveEquivalentSuccessorRoutingStatus(
+      const KODI::VIDEO::OutputImageDescriptionPreparationCommand& command,
+      uint64_t preparedResourceGeneration)>;
+  void SetActiveEquivalentSuccessorRouter(ActiveEquivalentSuccessorRouter router);
   // Consulted without platform locks before a new physical candidate is created. It prevents a
   // third retained physical object while the active transaction has provisional/retiring work.
   void SetPhysicalCandidateAdmission(
@@ -71,6 +84,7 @@ private:
   CWaylandImageDescriptionPreparationFactory* m_factory{nullptr};
   std::weak_ptr<KODI::VIDEO::IOutputImageDescriptionPreparationCommitter> m_committer;
   ReadyActivationRouter m_readyActivationRouter;
+  ActiveEquivalentSuccessorRouter m_activeEquivalentSuccessorRouter;
   std::function<bool(const KODI::VIDEO::OutputImageDescriptionPreparationCommand&)>
       m_physicalCandidateAdmission;
   std::optional<KODI::VIDEO::OutputImageDescriptionPreparationCommand> m_pendingCommand;

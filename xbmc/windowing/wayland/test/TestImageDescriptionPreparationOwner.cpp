@@ -3,6 +3,7 @@
  *  SPDX-License-Identifier: GPL-2.0-or-later
  */
 
+#include "windowing/wayland/ActiveOutputAuthorityTarget.h"
 #include "windowing/wayland/ImageDescriptionPreparationOwner.h"
 
 #include <gtest/gtest.h>
@@ -46,28 +47,46 @@ public:
 class CFakeResource final : public IWaylandImageDescriptionPreparationResource
 {
 public:
+  explicit CFakeResource(CWaylandImageDescriptionPreparationCallback callback)
+    : m_callback(std::move(callback))
+  {
+  }
+
   void ArmCallbacks() override { ++armCount; }
-  bool AttachOnOwnerThread() override { return false; }
+  bool AttachOnOwnerThread() override
+  {
+    ++attachCount;
+    return attachmentHandler ? attachmentHandler() : false;
+  }
   bool RestoreOnOwnerThread() override { return false; }
   void DestroyOnOwnerThread() override { ++destroyCount; }
   bool ReleaseAfterTerminalFailure() override { return false; }
 
+  WaylandImageDescriptionCallbackResult Ready() { return m_callback.Ready(); }
+
   unsigned int armCount{0};
+  unsigned int attachCount{0};
   unsigned int destroyCount{0};
+  std::function<bool()> attachmentHandler;
+
+private:
+  CWaylandImageDescriptionPreparationCallback m_callback;
 };
 
 class CFakeBackend final : public IWaylandImageDescriptionPreparationBackend
 {
 public:
   std::shared_ptr<IWaylandImageDescriptionPreparationResource> Create(
-      const WaylandImageDescriptionPreparationSnapshot&,
-      const CWaylandImageDescriptionPreparationCallback&) override
+      const WaylandImageDescriptionPreparationSnapshot& preparation,
+      const CWaylandImageDescriptionPreparationCallback& callback) override
   {
-    resource = std::make_shared<CFakeResource>();
+    creationSnapshot = preparation;
+    resource = std::make_shared<CFakeResource>(callback);
     return resource;
   }
 
   std::shared_ptr<CFakeResource> resource;
+  WaylandImageDescriptionPreparationSnapshot creationSnapshot;
 };
 
 WaylandImageDescriptionPreparationRequest Request(
@@ -107,6 +126,72 @@ std::shared_ptr<CWaylandImageDescriptionPreparation> CreatePreparation(
   EXPECT_TRUE(result.IsCreated());
   executor->ExecuteAll();
   return result.preparation;
+}
+
+WaylandActivationReceiverQualification Qualification(uint64_t preparedResourceGeneration)
+{
+  WaylandActivationReceiverQualification qualification;
+  qualification.surfaceMailboxRequestGeneration = 101;
+  qualification.imageDescriptionMailboxRequestGeneration = 201;
+  qualification.surfaceLifetimeToken = 301;
+  qualification.outputLifetimeGeneration = 401;
+  qualification.bindingGeneration = 501;
+  qualification.authorization = {OutputAuthorizationOwner::PRESENTATION, {1, 2, 3}, {1, 4},
+                                 5, 6, 7};
+  qualification.preparedResourceGeneration = preparedResourceGeneration;
+  return qualification;
+}
+
+WaylandAuthoritativeActiveOutputSnapshot ActiveSnapshot(
+    const WaylandActivationReceiverQualification& qualification)
+{
+  return {MakeWaylandAuthoritativeActiveOutputIdentity(qualification),
+          WaylandAuthoritativeActiveOutputState::IMAGE_DESCRIPTION_ACTIVE};
+}
+
+WaylandActivationReceiverLogicalQualification LogicalQualification(
+    const WaylandActivationReceiverQualification& qualification)
+{
+  return {qualification.surfaceMailboxRequestGeneration,
+          qualification.imageDescriptionMailboxRequestGeneration,
+          qualification.surfaceLifetimeToken, qualification.outputLifetimeGeneration,
+          qualification.bindingGeneration, qualification.authorization, qualification.revoked};
+}
+
+CurrentOutputAuthorizationCommand HdrOutputCommand(
+    const OutputPresentationAuthorization& authorization, uint64_t mailboxGeneration,
+    uint64_t qualificationGeneration)
+{
+  CurrentOutputAuthorizationCommand command;
+  command.authorization = authorization;
+  command.policy.desiredOutput.encoding = OutputEncoding::PQ_BT2020;
+  command.policy.desiredOutput.mode = VideoOutputMode::HDR_PQ;
+  command.policy.desiredOutput.renderTarget.peakLuminanceNits = 1000.0F;
+  command.policy.desiredOutput.renderTarget.luminanceSource =
+      HdrOutputLuminanceSource::ACTIVE_DISPLAY;
+  command.policy.rendererGeneration = authorization.rendererGeneration;
+  command.policy.displayGeneration = authorization.displayGeneration;
+  command.policy.settingsGeneration = authorization.settingsGeneration;
+  command.mailboxGeneration = mailboxGeneration;
+  command.qualificationGeneration = qualificationGeneration;
+  return command;
+}
+
+OutputImageDescriptionPreparationCommand PhysicalCommand(
+    const CurrentOutputAuthorizationCommand& command, uint64_t requestGeneration)
+{
+  OutputImageDescriptionPreparationCommand preparation{
+      command.authorization,
+      command.policy.desiredOutput,
+      {OutputSurfaceEncoding::PQ, OutputColorPrimaries::BT2020, OutputColorTransfer::PQ,
+       OutputColorRange::FULL, {}},
+      command.mailboxGeneration,
+      command.qualificationGeneration,
+      1,
+      OutputImageDescriptionPreparationQualificationMode::DIRECT_OUTPUT_SIGNAL,
+      0,
+      requestGeneration};
+  return preparation;
 }
 } // namespace
 
@@ -159,6 +244,247 @@ TEST(TestWaylandImageDescriptionPreparationOwner, ExactRequestValidationUsesInde
   request = Request(owner.GetSnapshot());
   ++request.revocationGeneration;
   EXPECT_FALSE(owner.ValidateRequest(request));
+}
+
+TEST(TestWaylandImageDescriptionPreparationOwner,
+     AttachmentHandlerPromotesTheCapturedPreparingSnapshotAfterNativeSuccess)
+{
+  auto executor = std::make_shared<CFakeOwnerExecutor>();
+  CFakeBackend backend;
+  CWaylandImageDescriptionPreparationOwner owner(45);
+  ASSERT_TRUE(owner.SetBindingGeneration(11));
+  ASSERT_NE(owner.BeginSurfaceLifetime(), 0U);
+
+  const auto preparation = CreatePreparation(owner, backend, executor);
+  ASSERT_TRUE(preparation);
+  ASSERT_TRUE(owner.AdoptPreparation(preparation));
+  ASSERT_EQ(backend.resource->Ready(), WaylandImageDescriptionCallbackResult::ACCEPTED);
+  ASSERT_EQ(preparation->GetSnapshot().state, WaylandImageDescriptionPreparationState::READY);
+  ASSERT_EQ(backend.creationSnapshot.state, WaylandImageDescriptionPreparationState::PREPARING);
+
+  auto wrongGeneration = backend.creationSnapshot;
+  ++wrongGeneration.preparedResourceGeneration;
+  EXPECT_EQ(owner.TransferReadyForPromotion(wrongGeneration).status,
+            WaylandImageDescriptionPromotionTransferStatus::STALE);
+  EXPECT_EQ(owner.GetSnapshot().preparedResourceGeneration,
+            preparation->GetSnapshot().preparedResourceGeneration);
+
+  CWaylandActiveOutputTransactionCoordinator coordinator;
+  const auto qualification = Qualification(preparation->GetSnapshot().preparedResourceGeneration);
+  bool nativeMutationSucceeded{false};
+  WaylandActiveOutputPromotionStatus reservation{WaylandActiveOutputPromotionStatus::STALE};
+  WaylandImageDescriptionPromotionTransferStatus transfer{
+      WaylandImageDescriptionPromotionTransferStatus::STALE};
+  WaylandActiveOutputPromotionStatus publication{WaylandActiveOutputPromotionStatus::STALE};
+  WaylandActiveOutputPromotionQualificationStatus finalQualification{
+      WaylandActiveOutputPromotionQualificationStatus::INVALID};
+  WaylandActiveOutputPromotionQualificationStatus wrongProvisionalQualification{
+      WaylandActiveOutputPromotionQualificationStatus::QUALIFIED};
+  WaylandActiveOutputPromotionStatus commit{WaylandActiveOutputPromotionStatus::STALE};
+  bool ownerRelinquished{false};
+
+  backend.resource->attachmentHandler = [&]
+  {
+    nativeMutationSucceeded = true;
+    EXPECT_TRUE(coordinator.QualifyCandidate(qualification, WaylandActivationReceiverStatus::READY));
+    WaylandActiveOutputPromotionLease lease;
+    reservation = coordinator.ReservePromotion(ActiveSnapshot(qualification), qualification, lease);
+    if (reservation != WaylandActiveOutputPromotionStatus::RESERVED)
+      return false;
+
+    auto result = owner.TransferReadyForPromotion(backend.creationSnapshot);
+    transfer = result.status;
+    if (!result.IsTransferred())
+      return false;
+    ownerRelinquished = owner.GetSnapshot().preparedResourceGeneration == 0;
+
+    auto handle = std::move(*result.handle);
+    publication = coordinator.PublishProvisional(lease, handle);
+    if (publication != WaylandActiveOutputPromotionStatus::PUBLISHED)
+      return false;
+
+    auto wrongLease = lease;
+    if (!wrongLease.identity.imageDescription)
+      return false;
+    ++wrongLease.identity.imageDescription->preparedResourceGeneration;
+    wrongProvisionalQualification =
+        coordinator.QualifyProvisionalPromotion(wrongLease, LogicalQualification(qualification)).status;
+
+    const auto qualified =
+        coordinator.QualifyProvisionalPromotion(lease, LogicalQualification(qualification));
+    finalQualification = qualified.status;
+    if (!qualified.IsQualified())
+      return false;
+    EXPECT_EQ(qualified.qualification->preparedResourceGeneration,
+              qualification.preparedResourceGeneration);
+    commit = coordinator.CommitPromotion(ActiveSnapshot(qualification), *qualified.qualification,
+                                         WaylandActivationMutationOutcome::AUTHORITATIVE_SUCCESS)
+                 .status;
+    return commit == WaylandActiveOutputPromotionStatus::COMMITTED;
+  };
+
+  ASSERT_EQ(owner.RequestAttachment(qualification.preparedResourceGeneration),
+            WaylandImageDescriptionAttachmentResult::ACCEPTED);
+  executor->ExecuteAll();
+
+  EXPECT_TRUE(nativeMutationSucceeded);
+  EXPECT_EQ(reservation, WaylandActiveOutputPromotionStatus::RESERVED);
+  EXPECT_EQ(transfer, WaylandImageDescriptionPromotionTransferStatus::TRANSFERRED);
+  EXPECT_EQ(publication, WaylandActiveOutputPromotionStatus::PUBLISHED);
+  EXPECT_TRUE(ownerRelinquished);
+  EXPECT_EQ(finalQualification, WaylandActiveOutputPromotionQualificationStatus::QUALIFIED);
+  EXPECT_EQ(wrongProvisionalQualification,
+            WaylandActiveOutputPromotionQualificationStatus::STALE);
+  EXPECT_EQ(commit, WaylandActiveOutputPromotionStatus::COMMITTED);
+  EXPECT_EQ(backend.resource->attachCount, 1U);
+  EXPECT_EQ(owner.GetSnapshot().preparedResourceGeneration, 0U);
+  EXPECT_EQ(owner.RequestAttachment(qualification.preparedResourceGeneration),
+            WaylandImageDescriptionAttachmentResult::STALE);
+  EXPECT_EQ(backend.resource->attachCount, 1U);
+  ASSERT_TRUE(coordinator.GetSnapshot());
+  EXPECT_EQ(coordinator.GetSnapshot()->identity.GetPreparedResourceGeneration(),
+            qualification.preparedResourceGeneration);
+}
+
+TEST(TestWaylandImageDescriptionPreparationOwner,
+     EquivalentActiveSuccessorsRetainThePromotedPhysicalResource)
+{
+  auto executor = std::make_shared<CFakeOwnerExecutor>();
+  CFakeBackend backend;
+  CWaylandImageDescriptionPreparationOwner owner(46);
+  ASSERT_TRUE(owner.SetBindingGeneration(11));
+  ASSERT_NE(owner.BeginSurfaceLifetime(), 0U);
+
+  const auto preparation = CreatePreparation(owner, backend, executor);
+  ASSERT_TRUE(owner.AdoptPreparation(preparation));
+  ASSERT_EQ(backend.resource->Ready(), WaylandImageDescriptionCallbackResult::ACCEPTED);
+
+  CWaylandActiveOutputTransactionCoordinator coordinator;
+  auto qualification = Qualification(preparation->GetSnapshot().preparedResourceGeneration);
+  auto currentA = HdrOutputCommand(qualification.authorization, 11, 21);
+  auto physicalA = PhysicalCommand(currentA, 31);
+  ASSERT_TRUE(physicalA.IsValid());
+  ASSERT_TRUE(coordinator.RecordReadyPhysicalPreparation(physicalA,
+                                                          qualification.preparedResourceGeneration));
+  ASSERT_EQ(coordinator.SubmitPendingOutputSuccessor(currentA),
+            WaylandPendingOutputSuccessorStatus::ACCEPTED);
+  ASSERT_TRUE(coordinator.QualifyCandidate(qualification, WaylandActivationReceiverStatus::READY));
+  WaylandActiveOutputPromotionLease lease;
+  ASSERT_EQ(coordinator.ReservePromotion(ActiveSnapshot(qualification), qualification, lease),
+            WaylandActiveOutputPromotionStatus::RESERVED);
+  auto transferred = owner.TransferReadyForPromotion(backend.creationSnapshot);
+  ASSERT_TRUE(transferred.IsTransferred());
+  auto handle = std::move(*transferred.handle);
+  ASSERT_EQ(coordinator.PublishProvisional(lease, handle),
+            WaylandActiveOutputPromotionStatus::PUBLISHED);
+  const auto final = coordinator.QualifyProvisionalPromotion(lease, LogicalQualification(qualification));
+  ASSERT_TRUE(final.IsQualified());
+  ASSERT_EQ(coordinator.CommitPromotion(ActiveSnapshot(qualification), *final.qualification,
+                                        WaylandActivationMutationOutcome::AUTHORITATIVE_SUCCESS)
+                .status,
+            WaylandActiveOutputPromotionStatus::COMMITTED);
+
+  const uint64_t resource = qualification.preparedResourceGeneration;
+  auto successorB = currentA;
+  ++successorB.authorization.identity.sequence;
+  ++successorB.authorization.handle.generation;
+  ++successorB.mailboxGeneration;
+  ++successorB.qualificationGeneration;
+  auto physicalB = PhysicalCommand(successorB, 32);
+  auto logicalB = LogicalQualification(qualification);
+  logicalB.authorization = successorB.authorization;
+  ++logicalB.surfaceMailboxRequestGeneration;
+  ++logicalB.imageDescriptionMailboxRequestGeneration;
+  ASSERT_TRUE(HasSameOutputImageDescriptionPhysicalPreparation(physicalA, physicalB));
+  ASSERT_EQ(coordinator.SubmitPendingOutputSuccessor(successorB),
+            WaylandPendingOutputSuccessorStatus::ACCEPTED);
+  EXPECT_EQ(coordinator.RequalifyEquivalentActiveSuccessor(physicalB, logicalB),
+            WaylandActiveOutputEquivalentSuccessorStatus::REQUALIFIED);
+
+  auto successorC = successorB;
+  ++successorC.authorization.identity.sequence;
+  ++successorC.authorization.handle.generation;
+  ++successorC.mailboxGeneration;
+  ++successorC.qualificationGeneration;
+  auto physicalC = PhysicalCommand(successorC, 33);
+  auto logicalC = logicalB;
+  logicalC.authorization = successorC.authorization;
+  ++logicalC.surfaceMailboxRequestGeneration;
+  ++logicalC.imageDescriptionMailboxRequestGeneration;
+  ASSERT_EQ(coordinator.SubmitPendingOutputSuccessor(successorC),
+            WaylandPendingOutputSuccessorStatus::ACCEPTED);
+  EXPECT_EQ(coordinator.RequalifyEquivalentActiveSuccessor(physicalC, logicalC),
+            WaylandActiveOutputEquivalentSuccessorStatus::REQUALIFIED);
+
+  auto successorD = successorC;
+  ++successorD.authorization.identity.sequence;
+  ++successorD.authorization.handle.generation;
+  ++successorD.mailboxGeneration;
+  ++successorD.qualificationGeneration;
+  auto physicalD = PhysicalCommand(successorD, 34);
+  auto logicalD = logicalC;
+  logicalD.authorization = successorD.authorization;
+  ++logicalD.surfaceMailboxRequestGeneration;
+  ++logicalD.imageDescriptionMailboxRequestGeneration;
+  ASSERT_EQ(coordinator.SubmitPendingOutputSuccessor(successorD),
+            WaylandPendingOutputSuccessorStatus::ACCEPTED);
+  EXPECT_EQ(coordinator.RequalifyEquivalentActiveSuccessor(physicalD, logicalD),
+            WaylandActiveOutputEquivalentSuccessorStatus::REQUALIFIED);
+
+  ASSERT_TRUE(coordinator.GetSnapshot());
+  EXPECT_EQ(coordinator.GetSnapshot()->identity.GetPreparedResourceGeneration(), resource);
+  EXPECT_TRUE(SameActivationAuthorization(coordinator.GetSnapshot()->identity.authorization,
+                                          successorD.authorization));
+  EXPECT_EQ(owner.GetSnapshot().preparedResourceGeneration, 0U);
+  EXPECT_EQ(backend.resource->attachCount, 0U);
+
+  auto successorE = successorD;
+  ++successorE.authorization.identity.sequence;
+  ++successorE.authorization.handle.generation;
+  ++successorE.mailboxGeneration;
+  ++successorE.qualificationGeneration;
+  auto changedPhysical = PhysicalCommand(successorE, 35);
+  changedPhysical.parameters.range = OutputColorRange::LIMITED;
+  auto logicalE = logicalD;
+  logicalE.authorization = successorE.authorization;
+  ++logicalE.surfaceMailboxRequestGeneration;
+  ++logicalE.imageDescriptionMailboxRequestGeneration;
+  ASSERT_EQ(coordinator.SubmitPendingOutputSuccessor(successorE),
+            WaylandPendingOutputSuccessorStatus::ACCEPTED);
+  EXPECT_EQ(coordinator.RequalifyEquivalentActiveSuccessor(changedPhysical, logicalE),
+            WaylandActiveOutputEquivalentSuccessorStatus::NOT_EQUIVALENT);
+  ASSERT_TRUE(coordinator.GetSnapshot());
+  EXPECT_EQ(coordinator.GetSnapshot()->identity.GetPreparedResourceGeneration(), resource);
+  EXPECT_TRUE(SameActivationAuthorization(coordinator.GetSnapshot()->identity.authorization,
+                                          successorD.authorization));
+
+  auto successorF = successorE;
+  ++successorF.authorization.identity.sequence;
+  ++successorF.authorization.handle.generation;
+  ++successorF.mailboxGeneration;
+  ++successorF.qualificationGeneration;
+  auto physicalF = PhysicalCommand(successorF, 36);
+  auto logicalF = logicalE;
+  logicalF.authorization = successorF.authorization;
+  ++logicalF.surfaceMailboxRequestGeneration;
+  ++logicalF.imageDescriptionMailboxRequestGeneration;
+  ASSERT_EQ(coordinator.SubmitPendingOutputSuccessor(successorF),
+            WaylandPendingOutputSuccessorStatus::ACCEPTED);
+  auto revokedF = logicalF;
+  revokedF.revoked = true;
+  EXPECT_EQ(coordinator.RequalifyEquivalentActiveSuccessor(physicalF, revokedF),
+            WaylandActiveOutputEquivalentSuccessorStatus::INVALID);
+  auto staleLifetimeF = logicalF;
+  ++staleLifetimeF.bindingGeneration;
+  EXPECT_EQ(coordinator.RequalifyEquivalentActiveSuccessor(physicalF, staleLifetimeF),
+            WaylandActiveOutputEquivalentSuccessorStatus::STALE);
+  EXPECT_EQ(coordinator.RequalifyEquivalentActiveSuccessor(physicalD, logicalD),
+            WaylandActiveOutputEquivalentSuccessorStatus::STALE);
+
+  const auto closed = coordinator.CloseAndExtract();
+  EXPECT_TRUE(closed.logicalAuthorityRevoked);
+  ASSERT_TRUE(coordinator.GetCleanupObservation(0));
+  EXPECT_EQ(coordinator.GetCleanupObservation(0)->preparedResourceGeneration, resource);
 }
 
 TEST(TestWaylandImageDescriptionPreparationOwner, RevocationReportsPendingThenExactCompletion)

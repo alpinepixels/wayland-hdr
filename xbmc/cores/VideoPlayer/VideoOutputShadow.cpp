@@ -165,8 +165,20 @@ VideoOutputShadowObservation VideoOutputShadowObserver::CommitPrepared(
     observation.shouldLog = m_lastLoggedClassification != observation.classification ||
                             m_lastLoggedReason != observation.reason;
   }
+  else if (!event.command->IsTransportValid())
+  {
+    observation.classification = VideoOutputShadowClassification::REJECTED;
+    observation.reason = VideoOutputShadowReason::INVALID_COMMAND_TRANSPORT;
+    observation.shouldLog = m_lastLoggedClassification != observation.classification ||
+                            m_lastLoggedReason != observation.reason;
+  }
   else if (!event.command->preparation)
   {
+    // A direct output signal has complete current-output authority but does not create an
+    // adapter-preparation transition. Keep its exact immutable transport command after the
+    // one-shot mailbox is consumed so asynchronous image-description READY can revalidate it.
+    m_authorization = event.command->authorization;
+    m_currentCommand = event.command;
     observation.classification = VideoOutputShadowClassification::REJECTED;
     observation.reason = VideoOutputShadowReason::MISSING_ADAPTER_PREPARATION;
     observation.shouldLog = m_lastLoggedClassification != observation.classification ||

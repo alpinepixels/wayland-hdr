@@ -563,6 +563,17 @@ WaylandActivationReceiverQualification MakeActivationReceiverQualification(
           snapshot.owner.preparedResourceGeneration, false};
 }
 
+WaylandActivationReceiverLogicalQualification MakeActivationReceiverLogicalQualification(
+    const WaylandActivationExecutionSnapshot& snapshot)
+{
+  if (!snapshot.currentAuthorization)
+    return {};
+  return {snapshot.surfaceMailbox.lastMailboxRequestGeneration,
+          snapshot.imageDescriptionMailbox.lastMailboxRequestGeneration,
+          snapshot.owner.surfaceLifetimeToken, snapshot.output.outputLifetimeGeneration,
+          snapshot.owner.bindingGeneration, *snapshot.currentAuthorization, false};
+}
+
 bool SameActivationReceiverQualification(const WaylandActivationReceiverQualification& left,
                                          const WaylandActivationReceiverQualification& right)
 {
@@ -778,14 +789,15 @@ void KODI::WINDOWING::WAYLAND::InstallWaylandImageDescriptionActivationRouter(
     const std::shared_ptr<CWaylandActivationMailboxAuthorityTarget>& surfaceMailbox,
     const std::shared_ptr<CWaylandActivationMailboxAuthorityTarget>& imageDescriptionMailbox,
     const std::shared_ptr<CWaylandCurrentActivationAuthorizationState>& authorizationState,
-    std::function<WaylandCurrentOutputCapabilityQuerySnapshot()> outputSnapshotProvider)
+    std::function<WaylandCurrentOutputCapabilityQuerySnapshot()> outputSnapshotProvider,
+    std::shared_ptr<CWaylandActiveOutputTransactionCoordinator> coordinator)
 {
   if (!platform)
     return;
 
   platform->SetReadyActivationRouter(
-      [owner, surfaceMailbox, imageDescriptionMailbox, authorizationState,
-       outputSnapshotProvider = std::move(outputSnapshotProvider)](
+      [owner, surfaceMailbox, imageDescriptionMailbox, authorizationState, coordinator,
+       outputSnapshotProvider](
           const KODI::VIDEO::OutputImageDescriptionPreparationCommand& command,
           uint64_t preparedResourceGeneration,
           uint64_t eventBindingGeneration,
@@ -811,7 +823,12 @@ void KODI::WINDOWING::WAYLAND::InstallWaylandImageDescriptionActivationRouter(
             ownerSnapshot.surfaceLifetimeToken, output.outputLifetimeGeneration,
             ownerSnapshot.bindingGeneration, preparedResourceGeneration);
         if (result == WaylandActivationMailboxSubmissionStatus::ACCEPTED)
+        {
+          if (coordinator)
+            static_cast<void>(coordinator->RecordReadyPhysicalPreparation(command,
+                                                                            preparedResourceGeneration));
           static_cast<void>(authorizationState->Publish(command.authorization));
+        }
         const auto surfaceSnapshot = surfaceMailbox->GetMailboxSnapshot();
         const auto imageDescriptionSnapshot = imageDescriptionMailbox->GetMailboxSnapshot();
 
@@ -822,6 +839,93 @@ void KODI::WINDOWING::WAYLAND::InstallWaylandImageDescriptionActivationRouter(
                    imageDescriptionSnapshot.lastMailboxRequestGeneration, preparedResourceGeneration,
                    ownerSnapshot.surfaceLifetimeToken, output.outputLifetimeGeneration,
                    ownerSnapshot.bindingGeneration, static_cast<int>(result));
+      });
+
+  platform->SetActiveEquivalentSuccessorRouter(
+      [owner, surfaceMailbox, imageDescriptionMailbox, authorizationState, coordinator,
+       outputSnapshotProvider = std::move(outputSnapshotProvider)](
+          const KODI::VIDEO::OutputImageDescriptionPreparationCommand& command,
+          uint64_t preparedResourceGeneration)
+      {
+        if (!owner || !surfaceMailbox || !imageDescriptionMailbox || !authorizationState ||
+            !coordinator || !outputSnapshotProvider || preparedResourceGeneration == 0)
+        {
+          return WaylandActiveEquivalentSuccessorRoutingStatus::RETRY_LATER;
+        }
+
+        const auto ownerSnapshot = owner->GetSnapshot();
+        const auto output = outputSnapshotProvider();
+        if (ownerSnapshot.bindingGeneration == 0 || ownerSnapshot.surfaceLifetimeToken == 0 ||
+            ownerSnapshot.shutdownPending || ownerSnapshot.shutdownComplete ||
+            output.outputLifetimeGeneration == 0)
+        {
+          return WaylandActiveEquivalentSuccessorRoutingStatus::RETRY_LATER;
+        }
+
+        const auto admission = coordinator->ValidateEquivalentActiveSuccessor(command);
+        if (admission == WaylandActiveOutputEquivalentSuccessorStatus::NOT_EQUIVALENT)
+          return WaylandActiveEquivalentSuccessorRoutingStatus::NOT_EQUIVALENT;
+        if (admission != WaylandActiveOutputEquivalentSuccessorStatus::REQUALIFIED)
+          return WaylandActiveEquivalentSuccessorRoutingStatus::RETRY_LATER;
+
+        // This changes only the exact logical mailbox pair. The resource is already attached and
+        // remains coordinator-owned; no owner task or native image-description mutation occurs.
+        if (CWaylandActivationMailboxAuthorityTarget::SubmitPair(
+                *surfaceMailbox, *imageDescriptionMailbox, command.authorization,
+                ownerSnapshot.surfaceLifetimeToken, output.outputLifetimeGeneration,
+                ownerSnapshot.bindingGeneration,
+                preparedResourceGeneration) != WaylandActivationMailboxSubmissionStatus::ACCEPTED ||
+            !authorizationState->Publish(command.authorization))
+        {
+          return WaylandActiveEquivalentSuccessorRoutingStatus::RETRY_LATER;
+        }
+
+        // Re-read the pair after publication. A logical-only successor may not advance a
+        // coordinator-owned physical resource on the strength of the submit result alone:
+        // either mailbox can have been superseded while the pair was being published.
+        const auto surfaceSnapshot = surfaceMailbox->GetMailboxSnapshot();
+        const auto imageDescriptionSnapshot = imageDescriptionMailbox->GetMailboxSnapshot();
+        const auto currentAuthorization = authorizationState->GetSnapshot();
+        if (!currentAuthorization || !surfaceSnapshot.currentRequest ||
+            !imageDescriptionSnapshot.currentRequest)
+        {
+          return WaylandActiveEquivalentSuccessorRoutingStatus::RETRY_LATER;
+        }
+
+        const auto qualification = WaylandActivationReceiverQualification{
+            surfaceSnapshot.lastMailboxRequestGeneration,
+            imageDescriptionSnapshot.lastMailboxRequestGeneration,
+            ownerSnapshot.surfaceLifetimeToken,
+            output.outputLifetimeGeneration,
+            ownerSnapshot.bindingGeneration,
+            *currentAuthorization,
+            preparedResourceGeneration,
+            false};
+        if (ValidateActivationReceiver(*surfaceSnapshot.currentRequest,
+                                       *imageDescriptionSnapshot.currentRequest,
+                                       qualification) !=
+            WaylandActivationReceiverStatus::READY)
+        {
+          return WaylandActiveEquivalentSuccessorRoutingStatus::RETRY_LATER;
+        }
+
+        const auto logical = WaylandActivationReceiverLogicalQualification{
+            qualification.surfaceMailboxRequestGeneration,
+            qualification.imageDescriptionMailboxRequestGeneration,
+            qualification.surfaceLifetimeToken, qualification.outputLifetimeGeneration,
+            qualification.bindingGeneration, qualification.authorization, false};
+        switch (coordinator->RequalifyEquivalentActiveSuccessor(command, logical))
+        {
+          case WaylandActiveOutputEquivalentSuccessorStatus::REQUALIFIED:
+            return WaylandActiveEquivalentSuccessorRoutingStatus::REQUALIFIED;
+          case WaylandActiveOutputEquivalentSuccessorStatus::NOT_EQUIVALENT:
+            return WaylandActiveEquivalentSuccessorRoutingStatus::NOT_EQUIVALENT;
+          case WaylandActiveOutputEquivalentSuccessorStatus::STALE:
+          case WaylandActiveOutputEquivalentSuccessorStatus::CLOSED:
+          case WaylandActiveOutputEquivalentSuccessorStatus::INVALID:
+            return WaylandActiveEquivalentSuccessorRoutingStatus::RETRY_LATER;
+        }
+        return WaylandActiveEquivalentSuccessorRoutingStatus::RETRY_LATER;
       });
 }
 
@@ -899,7 +1003,8 @@ CColorManager::CColorManager(CConnection& connection,
       std::static_pointer_cast<CWaylandActivationMailboxAuthorityTarget>(
           m_imageDescriptionActivationMailboxAuthorityTarget),
       m_currentActivationAuthorizationState,
-      [this]() { return GetCurrentOutputCapabilityQuerySnapshot(); });
+      [this]() { return GetCurrentOutputCapabilityQuerySnapshot(); },
+      m_activeOutputTransactionCoordinator);
 
   m_registry = std::make_unique<CRegistry>(connection);
   m_registry->Request<wayland::color_manager_v1_t>(
@@ -1631,25 +1736,38 @@ bool CColorManager::AttachCurrentImageDescriptionOnOwnerThread(
               lease, handle);
           if (published == WaylandActiveOutputPromotionStatus::PUBLISHED)
           {
+            const auto finalLogicalQualification = MakeActivationReceiverLogicalQualification(
+                SnapshotActivationExecution(providers));
             const auto finalQualification =
-                MakeActivationReceiverQualification(SnapshotActivationExecution(providers));
-            auto committed = m_activeOutputTransactionCoordinator->CommitPromotion(
-                candidate, finalQualification, execution.outcome);
-            if (committed.status == WaylandActiveOutputPromotionStatus::COMMITTED)
+                m_activeOutputTransactionCoordinator->QualifyProvisionalPromotion(
+                    lease, finalLogicalQualification);
+            if (!finalQualification.IsQualified())
             {
+              static_cast<void>(m_activeOutputTransactionCoordinator->AbortPromotion(lease));
               static_cast<void>(m_activeOutputTransactionCoordinator->RetryPendingRetirements());
             }
             else
             {
-              static_cast<void>(m_activeOutputTransactionCoordinator->AbortPromotion(lease));
-              static_cast<void>(m_activeOutputTransactionCoordinator->RetryPendingRetirements());
+              auto committed = m_activeOutputTransactionCoordinator->CommitPromotion(
+                  candidate, *finalQualification.qualification, execution.outcome);
+              if (committed.status == WaylandActiveOutputPromotionStatus::COMMITTED)
+              {
+                static_cast<void>(m_activeOutputTransactionCoordinator->RetryPendingRetirements());
+              }
+              else
+              {
+                static_cast<void>(m_activeOutputTransactionCoordinator->AbortPromotion(lease));
+                static_cast<void>(m_activeOutputTransactionCoordinator->RetryPendingRetirements());
+              }
             }
           }
           else
           {
             // Publish consumes only on success. Retain the detached handle in the coordinator
             // before any retryable owner-task retirement attempt.
-            if (m_activeOutputTransactionCoordinator->RetireDetachedPromotion(lease, handle))
+            const bool detachedRetired =
+                m_activeOutputTransactionCoordinator->RetireDetachedPromotion(lease, handle);
+            if (detachedRetired)
               static_cast<void>(m_activeOutputTransactionCoordinator->RetryPendingRetirements());
           }
         }

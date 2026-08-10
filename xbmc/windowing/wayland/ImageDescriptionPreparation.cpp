@@ -573,7 +573,6 @@ CWaylandImageDescriptionPreparation::TransferReadyForPromotion(
   std::unique_lock lock(m_mutex);
   if (expected.preparedResourceGeneration == 0 ||
       expected.preparedResourceGeneration != m_preparedResourceGeneration ||
-      expected.state != WaylandImageDescriptionPreparationState::READY ||
       expected.request.bindingGeneration != m_request.bindingGeneration ||
       expected.request.surfaceLifetimeToken != m_request.surfaceLifetimeToken ||
       expected.request.revocationGeneration != m_request.revocationGeneration ||

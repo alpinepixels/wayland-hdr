@@ -339,6 +339,15 @@ public:
     return policy;
   }
 
+  static KODI::VIDEO::VideoColorPolicyResult QualifiedOutputPolicy(
+      KODI::VIDEO::OutputEncoding encoding = KODI::VIDEO::OutputEncoding::PQ_BT2020)
+  {
+    auto policy = OutputPolicy(encoding);
+    policy.execution = KODI::VIDEO::ColorExecutionDisposition::QUALIFIED;
+    policy.processing.path = KODI::VIDEO::ProcessingPath::COLOR_PROCESSOR;
+    return policy;
+  }
+
   static KODI::VIDEO::VideoColorPolicyResult StaticHdrDirectFallbackPolicy(
       KODI::VIDEO::VideoColorPolicyResult policy)
   {
@@ -452,6 +461,19 @@ public:
       const CRenderManager& manager)
   {
     return manager.m_outputShadowObserver.Authorization();
+  }
+
+  static std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommand> ShadowCurrentCommand(
+      const CRenderManager& manager)
+  {
+    return manager.m_outputShadowObserver.CurrentCommand();
+  }
+
+  static std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommand>
+  LatestOutputAuthorizationCommand(CRenderManager& manager)
+  {
+    std::unique_lock lock(manager.m_outputShadowMutex);
+    return manager.m_outputAuthorizationMailbox.LatestCommand();
   }
 
   static bool PublishOutputAuthorization(CRenderManager& manager,
@@ -1990,7 +2012,7 @@ CTestRenderManagerFlushAccess::Frame ConfigureStage4ACurrent(CRenderManager& man
   const auto frame = CTestRenderManagerFlushAccess::MakeFrame(
       1, sequence, 0.0, FS_NONE, CTestRenderManagerFlushAccess::BobMethod(),
       CRenderManager::PresentationRequestType::NORMAL, CTestRenderManagerFlushAccess::SourceState(),
-      CTestRenderManagerFlushAccess::OutputPolicy());
+      CTestRenderManagerFlushAccess::QualifiedOutputPolicy());
   CTestRenderManagerFlushAccess::SetCurrent(manager, frame);
   return frame;
 }
@@ -10634,7 +10656,7 @@ TEST(TestRenderManagerOutputImageDescriptionPreparation,
   CTestRenderManagerFlushAccess::SetOutputPreparation(
       manager, CTestRenderManagerFlushAccess::OutputPreparation());
 
-  const auto policy = CTestRenderManagerFlushAccess::OutputPolicy();
+  const auto policy = CTestRenderManagerFlushAccess::QualifiedOutputPolicy();
   const auto first = CTestRenderManagerFlushAccess::MakeFrame(
       1, 8810, 0.0, FS_NONE, CTestRenderManagerFlushAccess::BobMethod(),
       CRenderManager::PresentationRequestType::NORMAL,
@@ -10794,6 +10816,8 @@ TEST(TestRenderManagerOutputImageDescriptionPreparation,
   ASSERT_EQ(platform->commands.size(), 1U);
   const auto& command = platform->commands.front();
   EXPECT_TRUE(command.IsValid());
+  EXPECT_EQ(command.qualificationMode,
+            OutputImageDescriptionPreparationQualificationMode::PROCESSED_RENDER_TARGET);
   EXPECT_EQ(command.authorization.identity.sequence, frame.identity.sequence);
   EXPECT_EQ(command.authorization.handle, frame.handle);
   EXPECT_EQ(command.parameters.encoding, OutputSurfaceEncoding::PQ);
@@ -10806,6 +10830,197 @@ TEST(TestRenderManagerOutputImageDescriptionPreparation,
             CTestRenderManagerFlushAccess::OutputPreparationCollectorGeneration(manager));
   EXPECT_NE(command.transitionGeneration, 0U);
   EXPECT_NE(command.requestGeneration, 0U);
+
+  manager.SetOutputImageDescriptionPreparationPlatform({});
+}
+
+TEST(TestRenderManagerOutputImageDescriptionPreparation,
+     DirectHdrSignalDispatchesWithoutRenderTargetQualification)
+{
+  using namespace KODI::VIDEO;
+
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+  static_cast<void>(CTestRenderManagerFlushAccess::PublishColorSnapshots(manager, {}));
+
+  auto policy = CTestRenderManagerFlushAccess::OutputPolicy();
+  policy.desiredOutput.outputSignal = {
+      OutputStaticMetadataDecision::PRESERVE_EQUIVALENT_SOURCE,
+      OutputMetadataEquivalence::PROVEN_SOURCE,
+      {{}, VideoContentLightMetadata{1000, 400}}};
+  ASSERT_EQ(policy.execution, ColorExecutionDisposition::DIRECT);
+  ASSERT_EQ(policy.processing.path, ProcessingPath::DIRECT);
+
+  const auto frame = CTestRenderManagerFlushAccess::MakeFrame(
+      1, 8805, 0.0, FS_NONE, CTestRenderManagerFlushAccess::BobMethod(),
+      CRenderManager::PresentationRequestType::NORMAL,
+      CTestRenderManagerFlushAccess::SourceState(VideoSourceClassification::HDR10), policy);
+  CTestRenderManagerFlushAccess::SetCurrent(manager, frame);
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::PublishOutputAuthorization(manager, frame, 1));
+  EXPECT_FALSE(
+      CTestRenderManagerFlushAccess::StoredRenderTargetExecutionContextGeneration(manager));
+  CTestRenderManagerFlushAccess::DrainOutputShadow(manager);
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::LatestOutputAuthorizationCommand(manager));
+  const auto retainedCommand = CTestRenderManagerFlushAccess::ShadowCurrentCommand(manager);
+  ASSERT_TRUE(retainedCommand);
+  EXPECT_EQ(retainedCommand->authorization.identity.epoch, frame.identity.epoch);
+  EXPECT_EQ(retainedCommand->authorization.identity.sequence, frame.identity.sequence);
+  EXPECT_EQ(retainedCommand->authorization.identity.timelineGeneration,
+            frame.identity.timelineGeneration);
+  EXPECT_EQ(retainedCommand->authorization.handle, frame.handle);
+  EXPECT_EQ(retainedCommand->policy.desiredOutput.encoding, policy.desiredOutput.encoding);
+  EXPECT_EQ(retainedCommand->policy.desiredOutput.mode, policy.desiredOutput.mode);
+  EXPECT_EQ(retainedCommand->policy.rendererGeneration, policy.rendererGeneration);
+  EXPECT_EQ(retainedCommand->policy.displayGeneration, policy.displayGeneration);
+  EXPECT_EQ(retainedCommand->policy.settingsGeneration, policy.settingsGeneration);
+  EXPECT_NE(retainedCommand->mailboxGeneration, 0U);
+  EXPECT_NE(retainedCommand->qualificationGeneration, 0U);
+
+  auto platform = std::make_shared<CRecordingOutputImageDescriptionPreparationPlatform>();
+  manager.SetOutputImageDescriptionPreparationPlatform(platform);
+  const auto publications = MakeStage4APublications(frame);
+  ASSERT_EQ(
+      manager
+          .PublishOutputSurfacePreparation(
+              publications.surface,
+              CTestRenderManagerFlushAccess::OutputPreparationCollectorGeneration(manager))
+          .status,
+      OutputPreparationPublicationStatus::PUBLISHED);
+
+  ASSERT_EQ(platform->commands.size(), 1U);
+  const auto& command = platform->commands.front();
+  EXPECT_TRUE(command.IsValid());
+  EXPECT_EQ(command.qualificationMode,
+            OutputImageDescriptionPreparationQualificationMode::DIRECT_OUTPUT_SIGNAL);
+  EXPECT_EQ(command.executionContextGeneration, 0U);
+  EXPECT_EQ(command.authorization.identity.epoch, frame.identity.epoch);
+  EXPECT_EQ(command.authorization.identity.sequence, frame.identity.sequence);
+  EXPECT_EQ(command.authorization.identity.timelineGeneration,
+            frame.identity.timelineGeneration);
+  EXPECT_EQ(command.authorization.handle, frame.handle);
+  EXPECT_EQ(command.authorization.rendererGeneration, policy.rendererGeneration);
+  EXPECT_EQ(command.authorization.displayGeneration, policy.displayGeneration);
+  EXPECT_EQ(command.authorization.settingsGeneration, policy.settingsGeneration);
+  EXPECT_NE(command.outputCommandMailboxGeneration, 0U);
+  EXPECT_NE(command.transitionGeneration, 0U);
+  EXPECT_NE(command.collectorQualificationGeneration, 0U);
+  EXPECT_EQ(command.parameters.encoding, OutputSurfaceEncoding::PQ);
+  EXPECT_EQ(command.parameters.primaries, OutputColorPrimaries::BT2020);
+  EXPECT_EQ(command.parameters.transfer, OutputColorTransfer::PQ);
+  EXPECT_EQ(command.parameters.range, OutputColorRange::FULL);
+  EXPECT_TRUE(HasSameStaticHdrMetadata(command.parameters.staticMetadata,
+                                       policy.desiredOutput.outputSignal.staticMetadata));
+
+  auto readyPublication = publications.metadata;
+  readyPublication.preparedResourceGeneration = 81;
+  const OutputImageDescriptionPreparationEvent ready{
+      OutputImageDescriptionPreparationEventKind::READY, command, 81,
+      OutputImageDescriptionPreparationFailureDisposition::CLEANUP_REQUIRED};
+  EXPECT_EQ(manager.CommitOutputImageDescriptionPreparation(ready, readyPublication).status,
+            OutputImageDescriptionPreparationCommitStatus::PUBLISHED);
+
+  manager.SetOutputImageDescriptionPreparationPlatform({});
+}
+
+TEST(TestRenderManagerOutputImageDescriptionPreparation,
+     DirectHdrSignalRejectsStaleAuthorizationAndSurface)
+{
+  using namespace KODI::VIDEO;
+
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+  static_cast<void>(CTestRenderManagerFlushAccess::PublishColorSnapshots(manager, {}));
+  const auto policy = CTestRenderManagerFlushAccess::OutputPolicy();
+  const auto first = CTestRenderManagerFlushAccess::MakeFrame(
+      1, 8806, 0.0, FS_NONE, CTestRenderManagerFlushAccess::BobMethod(),
+      CRenderManager::PresentationRequestType::NORMAL,
+      CTestRenderManagerFlushAccess::SourceState(VideoSourceClassification::HDR10), policy);
+  const auto second = CTestRenderManagerFlushAccess::MakeFrame(
+      2, 8807, 0.0, FS_NONE, CTestRenderManagerFlushAccess::BobMethod(),
+      CRenderManager::PresentationRequestType::NORMAL,
+      CTestRenderManagerFlushAccess::SourceState(VideoSourceClassification::HDR10), policy);
+  CTestRenderManagerFlushAccess::SetCurrent(manager, first);
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::PublishOutputAuthorization(manager, first, 1));
+
+  auto platform = std::make_shared<CRecordingOutputImageDescriptionPreparationPlatform>();
+  manager.SetOutputImageDescriptionPreparationPlatform(platform);
+  CTestRenderManagerFlushAccess::SetCurrent(manager, second);
+  const auto publications = MakeStage4APublications(second);
+  ASSERT_EQ(
+      manager
+          .PublishOutputSurfacePreparation(
+              publications.surface,
+              CTestRenderManagerFlushAccess::OutputPreparationCollectorGeneration(manager))
+          .status,
+      OutputPreparationPublicationStatus::PUBLISHED);
+  EXPECT_TRUE(platform->commands.empty());
+
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::PublishOutputAuthorization(manager, second, 1));
+  auto unavailableSurface = publications.surface;
+  unavailableSurface.publicationGeneration++;
+  unavailableSurface.availability = OutputPreparationAvailability::INCOMPLETE;
+  ASSERT_EQ(
+      manager
+          .PublishOutputSurfacePreparation(
+              unavailableSurface,
+              CTestRenderManagerFlushAccess::OutputPreparationCollectorGeneration(manager))
+          .status,
+      OutputPreparationPublicationStatus::PUBLISHED);
+  EXPECT_TRUE(platform->commands.empty());
+
+  manager.SetOutputImageDescriptionPreparationPlatform({});
+}
+
+TEST(TestRenderManagerOutputImageDescriptionPreparation,
+     DirectHdrReadyRejectsChangedExactOutputCommand)
+{
+  using namespace KODI::VIDEO;
+
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+  static_cast<void>(CTestRenderManagerFlushAccess::PublishColorSnapshots(manager, {}));
+  const auto policy = CTestRenderManagerFlushAccess::OutputPolicy();
+  const auto first = CTestRenderManagerFlushAccess::MakeFrame(
+      1, 8808, 0.0, FS_NONE, CTestRenderManagerFlushAccess::BobMethod(),
+      CRenderManager::PresentationRequestType::NORMAL,
+      CTestRenderManagerFlushAccess::SourceState(VideoSourceClassification::HDR10), policy);
+  const auto second = CTestRenderManagerFlushAccess::MakeFrame(
+      2, 8809, 0.0, FS_NONE, CTestRenderManagerFlushAccess::BobMethod(),
+      CRenderManager::PresentationRequestType::NORMAL,
+      CTestRenderManagerFlushAccess::SourceState(VideoSourceClassification::HDR10), policy);
+  CTestRenderManagerFlushAccess::SetCurrent(manager, first);
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::PublishOutputAuthorization(manager, first, 1));
+
+  auto platform = std::make_shared<CRecordingOutputImageDescriptionPreparationPlatform>();
+  manager.SetOutputImageDescriptionPreparationPlatform(platform);
+  const auto publications = MakeStage4APublications(first);
+  ASSERT_EQ(
+      manager
+          .PublishOutputSurfacePreparation(
+              publications.surface,
+              CTestRenderManagerFlushAccess::OutputPreparationCollectorGeneration(manager))
+          .status,
+      OutputPreparationPublicationStatus::PUBLISHED);
+  ASSERT_EQ(platform->commands.size(), 1U);
+  const auto staleCommand = platform->commands.front();
+  ASSERT_EQ(staleCommand.qualificationMode,
+            OutputImageDescriptionPreparationQualificationMode::DIRECT_OUTPUT_SIGNAL);
+
+  CTestRenderManagerFlushAccess::SetCurrent(manager, second);
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::PublishOutputAuthorization(manager, second, 1));
+  auto publication = publications.metadata;
+  publication.preparedResourceGeneration = 80;
+  OutputImageDescriptionPreparationEvent event{
+      OutputImageDescriptionPreparationEventKind::READY, staleCommand, 80,
+      OutputImageDescriptionPreparationFailureDisposition::CLEANUP_REQUIRED};
+  EXPECT_EQ(manager.CommitOutputImageDescriptionPreparation(event, publication).status,
+            OutputImageDescriptionPreparationCommitStatus::REVOKED);
 
   manager.SetOutputImageDescriptionPreparationPlatform({});
 }

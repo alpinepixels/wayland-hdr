@@ -222,7 +222,8 @@ void InstallWaylandImageDescriptionActivationRouter(
     const std::shared_ptr<CWaylandActivationMailboxAuthorityTarget>& surfaceMailbox,
     const std::shared_ptr<CWaylandActivationMailboxAuthorityTarget>& imageDescriptionMailbox,
     const std::shared_ptr<CWaylandCurrentActivationAuthorizationState>& authorizationState,
-    std::function<WaylandCurrentOutputCapabilityQuerySnapshot()> outputSnapshotProvider);
+    std::function<WaylandCurrentOutputCapabilityQuerySnapshot()> outputSnapshotProvider,
+    std::shared_ptr<CWaylandActiveOutputTransactionCoordinator> coordinator = {});
 
 
 [[nodiscard]] WaylandActivationMailboxSubmissionStatus SubmitWaylandSurfaceActivationMailbox(

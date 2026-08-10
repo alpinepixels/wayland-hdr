@@ -393,6 +393,9 @@ public:
   [[nodiscard]] std::shared_ptr<CWaylandImageDescriptionPhysicalCompletionRecord>
   GetPhysicalCompletionRecord() const;
   [[nodiscard]] WaylandImageDescriptionAttachmentResult RequestAttachment();
+  // expected carries the immutable creation-time identity captured by the retained protocol
+  // object. READY is validated from this preparation's current authoritative state because an
+  // attachment handler legitimately runs with its captured snapshot still marked PREPARING.
   [[nodiscard]] WaylandImageDescriptionPromotionTransferResult TransferReadyForPromotion(
       const WaylandImageDescriptionPreparationSnapshot& expected);
   [[nodiscard]] WaylandImageDescriptionRetirementResult Retire();

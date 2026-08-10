@@ -92,15 +92,17 @@ class CFakeBackend final : public IWaylandImageDescriptionPreparationBackend
 {
 public:
   std::shared_ptr<IWaylandImageDescriptionPreparationResource> Create(
-      const WaylandImageDescriptionPreparationSnapshot&,
+      const WaylandImageDescriptionPreparationSnapshot& preparation,
       const CWaylandImageDescriptionPreparationCallback& callback) override
   {
+    snapshots.emplace_back(preparation);
     auto resource = std::make_shared<CFakeResource>(callback);
     resources.emplace_back(resource);
     return resource;
   }
 
   std::vector<std::shared_ptr<CFakeResource>> resources;
+  std::vector<WaylandImageDescriptionPreparationSnapshot> snapshots;
 };
 
 class CRecordingCommitter final : public IOutputImageDescriptionPreparationCommitter
@@ -138,6 +140,8 @@ OutputImageDescriptionPreparationCommand Command(uint64_t requestGeneration = 11
   command.outputCommandMailboxGeneration = 7;
   command.transitionGeneration = 8;
   command.collectorQualificationGeneration = 9;
+  command.qualificationMode =
+      OutputImageDescriptionPreparationQualificationMode::PROCESSED_RENDER_TARGET;
   command.executionContextGeneration = 10;
   command.requestGeneration = requestGeneration;
   return command;
@@ -154,6 +158,59 @@ OutputImageDescriptionPreparationCommand HdrCommand(uint64_t requestGeneration =
   command.parameters = {OutputSurfaceEncoding::PQ, OutputColorPrimaries::BT2020,
                         OutputColorTransfer::PQ, OutputColorRange::FULL, {}};
   return command;
+}
+
+OutputImageDescriptionPreparationCommand DirectHdrCommand(uint64_t requestGeneration = 11)
+{
+  auto command = HdrCommand(requestGeneration);
+  command.qualificationMode =
+      OutputImageDescriptionPreparationQualificationMode::DIRECT_OUTPUT_SIGNAL;
+  command.executionContextGeneration = 0;
+  return command;
+}
+
+CurrentOutputAuthorizationCommand CurrentOutputCommand(
+    const OutputImageDescriptionPreparationCommand& preparation)
+{
+  CurrentOutputAuthorizationCommand command;
+  command.authorization = preparation.authorization;
+  command.policy.desiredOutput = preparation.desiredOutput;
+  command.policy.rendererGeneration = preparation.authorization.rendererGeneration;
+  command.policy.displayGeneration = preparation.authorization.displayGeneration;
+  command.policy.settingsGeneration = preparation.authorization.settingsGeneration;
+  command.mailboxGeneration = preparation.outputCommandMailboxGeneration;
+  command.qualificationGeneration = preparation.transitionGeneration;
+  return command;
+}
+
+WaylandActivationReceiverQualification Qualification(
+    const OutputImageDescriptionPreparationCommand& preparation,
+    const WaylandImageDescriptionPreparationOwnerSnapshot& owner,
+    uint64_t preparedResourceGeneration)
+{
+  return {101, 201, owner.surfaceLifetimeToken, 401, owner.bindingGeneration,
+          preparation.authorization, preparedResourceGeneration, false};
+}
+
+WaylandActivationReceiverLogicalQualification LogicalQualification(
+    const WaylandActivationReceiverQualification& qualification,
+    const OutputPresentationAuthorization& authorization)
+{
+  auto result = WaylandActivationReceiverLogicalQualification{
+      qualification.surfaceMailboxRequestGeneration,
+      qualification.imageDescriptionMailboxRequestGeneration,
+      qualification.surfaceLifetimeToken, qualification.outputLifetimeGeneration,
+      qualification.bindingGeneration, authorization, false};
+  ++result.surfaceMailboxRequestGeneration;
+  ++result.imageDescriptionMailboxRequestGeneration;
+  return result;
+}
+
+WaylandAuthoritativeActiveOutputSnapshot ActiveSnapshot(
+    const WaylandActivationReceiverQualification& qualification)
+{
+  return {MakeWaylandAuthoritativeActiveOutputIdentity(qualification),
+          WaylandAuthoritativeActiveOutputState::IMAGE_DESCRIPTION_ACTIVE};
 }
 
 struct PlatformFixture
@@ -245,6 +302,20 @@ TEST(TestWaylandImageDescriptionPreparationPlatform, ExactDuplicateDoesNotCreate
 }
 
 TEST(TestWaylandImageDescriptionPreparationPlatform,
+     DirectQualificationRejectsProcessedTargetContext)
+{
+  auto command = DirectHdrCommand();
+  EXPECT_TRUE(command.IsValid());
+  command.executionContextGeneration = 10;
+  EXPECT_FALSE(command.IsValid());
+
+  auto processed = HdrCommand();
+  EXPECT_TRUE(processed.IsValid());
+  processed.executionContextGeneration = 0;
+  EXPECT_FALSE(processed.IsValid());
+}
+
+TEST(TestWaylandImageDescriptionPreparationPlatform,
      FailedPublicationIsUnsupportedAndCarriesNoResourceAuthority)
 {
   PlatformFixture fixture;
@@ -328,6 +399,99 @@ TEST(TestWaylandImageDescriptionPreparationPlatform,
             ownerBefore.preparedResourceGeneration);
   EXPECT_EQ(fixture.backend.resources.size(), 1U);
   EXPECT_EQ(resource->destroyCount, 0U);
+}
+
+TEST(TestWaylandImageDescriptionPreparationPlatform,
+     EquivalentSuccessorReusesCoordinatorOwnedActivePhysicalResource)
+{
+  PlatformFixture fixture;
+  const auto first = DirectHdrCommand(41);
+  ASSERT_EQ(fixture.platform->Submit(first),
+            OutputImageDescriptionPreparationSubmissionStatus::ACCEPTED);
+  fixture.executor->ExecuteAll();
+  ASSERT_EQ(fixture.backend.resources.size(), 1U);
+  ASSERT_EQ(fixture.backend.snapshots.size(), 1U);
+  ASSERT_EQ(fixture.backend.resources.front()->Ready(),
+            WaylandImageDescriptionCallbackResult::ACCEPTED);
+  ASSERT_EQ(fixture.platform->ProcessEvents(4), 1U);
+
+  CWaylandActiveOutputTransactionCoordinator coordinator;
+  const uint64_t resource = fixture.backend.snapshots.front().preparedResourceGeneration;
+  auto qualification = Qualification(first, fixture.owner->GetSnapshot(), resource);
+  ASSERT_TRUE(coordinator.RecordReadyPhysicalPreparation(first, resource));
+  ASSERT_EQ(coordinator.SubmitPendingOutputSuccessor(CurrentOutputCommand(first)),
+            WaylandPendingOutputSuccessorStatus::ACCEPTED);
+  ASSERT_TRUE(coordinator.QualifyCandidate(qualification, WaylandActivationReceiverStatus::READY));
+  WaylandActiveOutputPromotionLease lease;
+  ASSERT_EQ(coordinator.ReservePromotion(ActiveSnapshot(qualification), qualification, lease),
+            WaylandActiveOutputPromotionStatus::RESERVED);
+  auto transfer = fixture.owner->TransferReadyForPromotion(fixture.backend.snapshots.front());
+  ASSERT_TRUE(transfer.IsTransferred());
+  auto handle = std::move(*transfer.handle);
+  ASSERT_EQ(coordinator.PublishProvisional(lease, handle),
+            WaylandActiveOutputPromotionStatus::PUBLISHED);
+  const auto final = coordinator.QualifyProvisionalPromotion(
+      lease, {qualification.surfaceMailboxRequestGeneration,
+              qualification.imageDescriptionMailboxRequestGeneration,
+              qualification.surfaceLifetimeToken, qualification.outputLifetimeGeneration,
+              qualification.bindingGeneration, qualification.authorization, false});
+  ASSERT_TRUE(final.IsQualified());
+  ASSERT_EQ(coordinator.CommitPromotion(ActiveSnapshot(qualification), *final.qualification,
+                                        WaylandActivationMutationOutcome::AUTHORITATIVE_SUCCESS)
+                .status,
+            WaylandActiveOutputPromotionStatus::COMMITTED);
+  EXPECT_EQ(fixture.owner->GetSnapshot().preparedResourceGeneration, 0U);
+
+  unsigned int activeRouterCalls{0};
+  WaylandActiveOutputEquivalentSuccessorStatus activeResult{
+      WaylandActiveOutputEquivalentSuccessorStatus::INVALID};
+  fixture.platform->SetActiveEquivalentSuccessorRouter(
+      [&coordinator, &qualification, &activeRouterCalls, &activeResult](
+          const OutputImageDescriptionPreparationCommand& successor,
+          uint64_t preparedResourceGeneration)
+      {
+        ++activeRouterCalls;
+        if (preparedResourceGeneration != qualification.preparedResourceGeneration)
+          return WaylandActiveEquivalentSuccessorRoutingStatus::RETRY_LATER;
+        activeResult = coordinator.RequalifyEquivalentActiveSuccessor(
+            successor, LogicalQualification(qualification, successor.authorization));
+        return activeResult == WaylandActiveOutputEquivalentSuccessorStatus::REQUALIFIED
+                   ? WaylandActiveEquivalentSuccessorRoutingStatus::REQUALIFIED
+                   : activeResult == WaylandActiveOutputEquivalentSuccessorStatus::NOT_EQUIVALENT
+                         ? WaylandActiveEquivalentSuccessorRoutingStatus::NOT_EQUIVALENT
+                         : WaylandActiveEquivalentSuccessorRoutingStatus::RETRY_LATER;
+      });
+
+  auto successor = first;
+  ++successor.authorization.identity.sequence;
+  ++successor.authorization.handle.generation;
+  ++successor.outputCommandMailboxGeneration;
+  ++successor.transitionGeneration;
+  ++successor.collectorQualificationGeneration;
+  ++successor.requestGeneration;
+  ASSERT_TRUE(HasSameOutputImageDescriptionPhysicalPreparation(first, successor));
+  ASSERT_EQ(coordinator.SubmitPendingOutputSuccessor(CurrentOutputCommand(successor)),
+            WaylandPendingOutputSuccessorStatus::ACCEPTED);
+  EXPECT_EQ(fixture.platform->Submit(successor),
+            OutputImageDescriptionPreparationSubmissionStatus::ACCEPTED);
+  EXPECT_EQ(activeRouterCalls, 1U);
+  EXPECT_EQ(activeResult, WaylandActiveOutputEquivalentSuccessorStatus::REQUALIFIED);
+  EXPECT_EQ(fixture.backend.resources.size(), 1U);
+  EXPECT_EQ(fixture.backend.resources.front()->attachCount, 0U);
+  EXPECT_EQ(fixture.backend.resources.front()->destroyCount, 0U);
+  ASSERT_TRUE(coordinator.GetSnapshot());
+  EXPECT_EQ(coordinator.GetSnapshot()->identity.GetPreparedResourceGeneration(), resource);
+  EXPECT_TRUE(SameActivationAuthorization(coordinator.GetSnapshot()->identity.authorization,
+                                          successor.authorization));
+
+  auto changed = successor;
+  changed.parameters.range = OutputColorRange::LIMITED;
+  ++changed.requestGeneration;
+  ASSERT_FALSE(HasSameOutputImageDescriptionPhysicalPreparation(successor, changed));
+  EXPECT_EQ(fixture.platform->Submit(changed),
+            OutputImageDescriptionPreparationSubmissionStatus::ACCEPTED);
+  fixture.executor->ExecuteAll();
+  EXPECT_EQ(fixture.backend.resources.size(), 2U);
 }
 
 TEST(TestWaylandImageDescriptionPreparationPlatform,
@@ -717,7 +881,11 @@ TEST(TestWaylandImageDescriptionPreparationPlatform,
       fixture.platform, fixture.owner, surfaceMailbox, imageDescriptionMailbox,
       authorizationState, [output]() { return output; });
 
-  const auto command = Command(41);
+  const auto command = DirectHdrCommand(41);
+  ASSERT_TRUE(command.IsValid());
+  ASSERT_EQ(command.qualificationMode,
+            OutputImageDescriptionPreparationQualificationMode::DIRECT_OUTPUT_SIGNAL);
+  ASSERT_EQ(command.executionContextGeneration, 0U);
   ASSERT_EQ(fixture.platform->Submit(command),
             OutputImageDescriptionPreparationSubmissionStatus::ACCEPTED);
   fixture.executor->ExecuteAll();
@@ -756,6 +924,11 @@ TEST(TestWaylandImageDescriptionPreparationPlatform,
   const auto authorization = authorizationState->GetSnapshot();
   ASSERT_TRUE(authorization);
   EXPECT_TRUE(SameActivationAuthorization(*authorization, command.authorization));
+  EXPECT_EQ(fixture.owner->RequestAttachment(
+                fixture.committer->events.front().preparedResourceGeneration),
+            WaylandImageDescriptionAttachmentResult::ACCEPTED);
+  fixture.executor->ExecuteAll();
+  EXPECT_EQ(fixture.backend.resources.front()->attachCount, 1U);
 }
 
 TEST(TestWaylandImageDescriptionPreparationPlatform,

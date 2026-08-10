@@ -332,7 +332,9 @@ KODI::VIDEO::OutputImageDescriptionPreparationCommand HdrPreparationCommand(
     const KODI::VIDEO::CurrentOutputAuthorizationCommand& command)
 {
   return {command.authorization, command.policy.desiredOutput, {}, command.mailboxGeneration,
-          command.qualificationGeneration, 1, 1, 1};
+          command.qualificationGeneration, 1,
+          KODI::VIDEO::OutputImageDescriptionPreparationQualificationMode::PROCESSED_RENDER_TARGET,
+          1, 1};
 }
 
 WaylandSdrTransitionQualification SdrTransitionQualification(

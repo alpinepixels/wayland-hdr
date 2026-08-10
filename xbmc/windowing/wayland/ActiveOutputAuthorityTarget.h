@@ -186,6 +186,27 @@ struct WaylandActiveOutputPromotionLease
   [[nodiscard]] bool IsValid() const { return identity.IsValid(); }
 };
 
+enum class WaylandActiveOutputPromotionQualificationStatus
+{
+  QUALIFIED,
+  INVALID,
+  STALE,
+  CLOSED,
+};
+
+struct WaylandActiveOutputPromotionQualificationResult
+{
+  WaylandActiveOutputPromotionQualificationStatus status{
+      WaylandActiveOutputPromotionQualificationStatus::INVALID};
+  std::optional<WaylandActivationReceiverQualification> qualification;
+
+  [[nodiscard]] bool IsQualified() const
+  {
+    return status == WaylandActiveOutputPromotionQualificationStatus::QUALIFIED &&
+           qualification && qualification->IsValid();
+  }
+};
+
 struct WaylandActiveOutputRestorationObligation
 {
   WaylandAuthoritativeActiveOutputIdentity priorActive;
@@ -272,6 +293,29 @@ struct WaylandActiveOutputPromotionAbortResult
 {
   bool cancelled{false};
   bool retirementAttemptRequired{false};
+};
+
+// A logical successor may retain the coordinator-owned LKG only when the immutable preparation
+// facts remain F-01 equivalent. This is deliberately distinct from promotion: it never takes a
+// preparation handle, invokes a native edge, or changes physical ownership.
+enum class WaylandActiveOutputEquivalentSuccessorStatus
+{
+  REQUALIFIED,
+  NOT_EQUIVALENT,
+  STALE,
+  CLOSED,
+  INVALID,
+};
+
+struct WaylandReadyPhysicalPreparation
+{
+  KODI::VIDEO::OutputImageDescriptionPreparationCommand preparation;
+  uint64_t preparedResourceGeneration{0};
+
+  [[nodiscard]] bool IsValid() const
+  {
+    return preparation.IsValid() && preparedResourceGeneration != 0;
+  }
 };
 
 struct WaylandActiveOutputCleanupObservation
@@ -527,6 +571,33 @@ public:
     }
     m_eligibleCandidate = MakeWaylandAuthoritativeActiveOutputIdentity(qualification);
     return true;
+  }
+
+  // READY routing records the immutable F-01 descriptor beside the resource generation before
+  // attachment. CommitPromotion moves this record into coordinator-owned active state together
+  // with the promoted physical handle.
+  [[nodiscard]] bool RecordReadyPhysicalPreparation(
+      const KODI::VIDEO::OutputImageDescriptionPreparationCommand& preparation,
+      uint64_t preparedResourceGeneration)
+  {
+    if (!preparation.IsValid() || preparedResourceGeneration == 0)
+      return false;
+
+    std::scoped_lock lock(m_mutex);
+    if (m_closed)
+      return false;
+    m_readyPhysicalPreparation = {preparation, preparedResourceGeneration};
+    return true;
+  }
+
+  // Preflight only. It has no external effect and is repeated by the committing operation after
+  // mailbox authority is freshly sampled.
+  [[nodiscard]] WaylandActiveOutputEquivalentSuccessorStatus
+  ValidateEquivalentActiveSuccessor(
+      const KODI::VIDEO::OutputImageDescriptionPreparationCommand& successor) const
+  {
+    std::scoped_lock lock(m_mutex);
+    return EvaluateEquivalentActiveSuccessorLocked(successor);
   }
 
   [[nodiscard]] std::optional<WaylandAuthoritativeActiveOutputSnapshot> GetSnapshot() const
@@ -831,6 +902,7 @@ public:
         return {WaylandSdrTransitionCommitStatus::INVALID, false};
       }
       m_activePhysical.reset();
+      m_activePhysicalPreparation.reset();
     }
 
     m_current = sdrSnapshot;
@@ -947,6 +1019,43 @@ public:
     return WaylandActiveOutputPromotionStatus::PUBLISHED;
   }
 
+  // After preparation transfer, physical identity must be read only from this coordinator's
+  // exact provisional handle. Logical authority is freshly supplied by the caller and is still
+  // revalidated by CommitPromotion immediately after this query.
+  [[nodiscard]] WaylandActiveOutputPromotionQualificationResult QualifyProvisionalPromotion(
+      const WaylandActiveOutputPromotionLease& lease,
+      const WaylandActivationReceiverLogicalQualification& logicalQualification) const
+  {
+    if (!lease.IsValid() || !logicalQualification.IsValid() || logicalQualification.revoked)
+      return {WaylandActiveOutputPromotionQualificationStatus::INVALID, std::nullopt};
+
+    std::scoped_lock lock(m_mutex);
+    if (m_closed)
+      return {WaylandActiveOutputPromotionQualificationStatus::CLOSED, std::nullopt};
+    if (!m_promotionLease || !m_provisional || !m_eligibleCandidate ||
+        !SameWaylandAuthoritativeActiveOutputIdentity(*m_promotionLease, lease.identity) ||
+        !SameWaylandAuthoritativeActiveOutputIdentity(*m_eligibleCandidate, lease.identity) ||
+        m_provisional->GetPreparedResourceGeneration() !=
+            lease.identity.GetPreparedResourceGeneration())
+    {
+      return {WaylandActiveOutputPromotionQualificationStatus::STALE, std::nullopt};
+    }
+
+    WaylandActivationReceiverQualification qualification;
+    qualification.surfaceMailboxRequestGeneration =
+        logicalQualification.surfaceMailboxRequestGeneration;
+    qualification.imageDescriptionMailboxRequestGeneration =
+        logicalQualification.imageDescriptionMailboxRequestGeneration;
+    qualification.surfaceLifetimeToken = logicalQualification.surfaceLifetimeToken;
+    qualification.outputLifetimeGeneration = logicalQualification.outputLifetimeGeneration;
+    qualification.bindingGeneration = logicalQualification.bindingGeneration;
+    qualification.authorization = logicalQualification.authorization;
+    qualification.preparedResourceGeneration = m_provisional->GetPreparedResourceGeneration();
+    qualification.revoked = logicalQualification.revoked;
+    return {WaylandActiveOutputPromotionQualificationStatus::QUALIFIED,
+            std::move(qualification)};
+  }
+
   [[nodiscard]] WaylandActiveOutputPromotionCommitResult CommitPromotion(
       const WaylandAuthoritativeActiveOutputSnapshot& candidate,
       const WaylandActivationReceiverQualification& qualification,
@@ -991,7 +1100,21 @@ public:
         return {WaylandActiveOutputPromotionStatus::INVALID, false};
       }
     }
+    m_activePhysicalPreparation.reset();
     m_activePhysical.emplace(std::move(*m_provisional));
+    if (m_readyPhysicalPreparation &&
+        m_readyPhysicalPreparation->preparedResourceGeneration ==
+            candidate.identity.GetPreparedResourceGeneration())
+    {
+      m_activePhysicalPreparation = m_readyPhysicalPreparation->preparation;
+      m_readyPhysicalPreparation.reset();
+    }
+    else
+    {
+      // Unit-only logical-model callers may not have traversed READY routing. Such an active
+      // handle remains fully owned, but cannot satisfy the production F-01 reuse path.
+      m_activePhysicalPreparation.reset();
+    }
     m_provisional.reset();
     m_promotionLease.reset();
     m_restorationObligation.reset();
@@ -1012,6 +1135,46 @@ public:
     }
     m_current = candidate;
     return {WaylandActiveOutputPromotionStatus::COMMITTED, retirementAttemptRequired};
+  }
+
+  [[nodiscard]] WaylandActiveOutputEquivalentSuccessorStatus
+  RequalifyEquivalentActiveSuccessor(
+      const KODI::VIDEO::OutputImageDescriptionPreparationCommand& successor,
+      const WaylandActivationReceiverLogicalQualification& logicalQualification)
+  {
+    if (!successor.IsValid() || !logicalQualification.IsValid() || logicalQualification.revoked ||
+        !SameActivationAuthorization(successor.authorization, logicalQualification.authorization))
+    {
+      return WaylandActiveOutputEquivalentSuccessorStatus::INVALID;
+    }
+
+    std::scoped_lock lock(m_mutex);
+    const auto admission = EvaluateEquivalentActiveSuccessorLocked(successor);
+    if (admission != WaylandActiveOutputEquivalentSuccessorStatus::REQUALIFIED)
+      return admission;
+
+    const auto& active = m_current->identity;
+    if (active.surfaceLifetimeToken != logicalQualification.surfaceLifetimeToken ||
+        active.outputLifetimeGeneration != logicalQualification.outputLifetimeGeneration ||
+        active.bindingGeneration != logicalQualification.bindingGeneration)
+      return WaylandActiveOutputEquivalentSuccessorStatus::STALE;
+
+    WaylandActivationReceiverQualification qualification{
+        logicalQualification.surfaceMailboxRequestGeneration,
+        logicalQualification.imageDescriptionMailboxRequestGeneration,
+        logicalQualification.surfaceLifetimeToken,
+        logicalQualification.outputLifetimeGeneration,
+        logicalQualification.bindingGeneration,
+        logicalQualification.authorization,
+        m_activePhysical->GetPreparedResourceGeneration(),
+        logicalQualification.revoked};
+    const auto successorIdentity = MakeWaylandAuthoritativeActiveOutputIdentity(qualification);
+    if (!successorIdentity.IsValid())
+      return WaylandActiveOutputEquivalentSuccessorStatus::INVALID;
+
+    m_current = {successorIdentity, WaylandAuthoritativeActiveOutputState::IMAGE_DESCRIPTION_ACTIVE};
+    m_pendingOutputSuccessor.reset();
+    return WaylandActiveOutputEquivalentSuccessorStatus::REQUALIFIED;
   }
 
   [[nodiscard]] WaylandActiveOutputPromotionAbortResult AbortPromotion(
@@ -1152,6 +1315,7 @@ public:
             m_current->identity, std::move(active));
       }
       m_activePhysical.reset();
+      m_activePhysicalPreparation.reset();
     }
     if (m_provisional)
     {
@@ -1194,6 +1358,7 @@ public:
             m_current->identity, std::move(active));
       }
       m_activePhysical.reset();
+      m_activePhysicalPreparation.reset();
     }
     if (m_provisional)
     {
@@ -1460,6 +1625,41 @@ public:
   }
 
 private:
+  [[nodiscard]] WaylandActiveOutputEquivalentSuccessorStatus
+  EvaluateEquivalentActiveSuccessorLocked(
+      const KODI::VIDEO::OutputImageDescriptionPreparationCommand& successor) const
+  {
+    if (!successor.IsValid())
+      return WaylandActiveOutputEquivalentSuccessorStatus::INVALID;
+    if (m_closed)
+      return WaylandActiveOutputEquivalentSuccessorStatus::CLOSED;
+    if (!m_current || !m_current->identity.IsImageDescription() || !m_activePhysical ||
+        !m_activePhysicalPreparation || m_promotionLease || m_provisional || m_sdrTransition ||
+        m_restorationObligation || m_restorationLease || m_eligibleCandidate ||
+        m_supersessionDivergence || HasUnresolvedRetirementLocked() || !m_pendingOutputSuccessor ||
+        m_pendingOutputSuccessor->kind != WaylandPendingOutputSuccessorKind::HDR_IMAGE_DESCRIPTION)
+    {
+      return WaylandActiveOutputEquivalentSuccessorStatus::STALE;
+    }
+
+    const auto& active = m_current->identity;
+    if (m_activePhysical->GetPreparedResourceGeneration() != active.GetPreparedResourceGeneration() ||
+        m_pendingOutputSuccessor->command.mailboxGeneration !=
+            successor.outputCommandMailboxGeneration ||
+        m_pendingOutputSuccessor->command.qualificationGeneration !=
+            successor.transitionGeneration ||
+        !SameActivationAuthorization(m_pendingOutputSuccessor->command.authorization,
+                                     successor.authorization))
+    {
+      return WaylandActiveOutputEquivalentSuccessorStatus::STALE;
+    }
+
+    return KODI::VIDEO::HasSameOutputImageDescriptionPhysicalPreparation(
+               *m_activePhysicalPreparation, successor)
+               ? WaylandActiveOutputEquivalentSuccessorStatus::REQUALIFIED
+               : WaylandActiveOutputEquivalentSuccessorStatus::NOT_EQUIVALENT;
+  }
+
   // The coordinator continues to own every retained handle. This internal helper takes only
   // temporary const references so Retire() runs outside the coordinator mutex.
   [[nodiscard]] std::vector<std::shared_ptr<const CWaylandImageDescriptionPromotedPhysicalHandle>>
@@ -1718,6 +1918,9 @@ private:
   std::optional<WaylandAuthoritativeActiveOutputSnapshot> m_current;
   std::optional<CWaylandImageDescriptionPromotedPhysicalHandle> m_provisional;
   std::optional<CWaylandImageDescriptionPromotedPhysicalHandle> m_activePhysical;
+  std::optional<WaylandReadyPhysicalPreparation> m_readyPhysicalPreparation;
+  std::optional<KODI::VIDEO::OutputImageDescriptionPreparationCommand>
+      m_activePhysicalPreparation;
   std::vector<RetiringRecord> m_retiring;
   std::optional<WaylandActiveOutputRestorationObligation> m_restorationObligation;
   std::optional<WaylandActiveOutputRestorationLease> m_restorationLease;

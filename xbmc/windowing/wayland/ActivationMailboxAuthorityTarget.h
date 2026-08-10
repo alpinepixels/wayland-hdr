@@ -192,6 +192,27 @@ struct WaylandActivationReceiverQualification
   }
 };
 
+// Fresh authority facts that remain meaningful after the preparation owner has transferred the
+// physical image-description lifetime. The promoted physical generation is deliberately absent:
+// its sole authoritative source is then the active-output transaction coordinator.
+struct WaylandActivationReceiverLogicalQualification
+{
+  uint64_t surfaceMailboxRequestGeneration{0};
+  uint64_t imageDescriptionMailboxRequestGeneration{0};
+  uint64_t surfaceLifetimeToken{0};
+  uint64_t outputLifetimeGeneration{0};
+  uint64_t bindingGeneration{0};
+  KODI::VIDEO::OutputPresentationAuthorization authorization;
+  bool revoked{false};
+
+  [[nodiscard]] bool IsValid() const
+  {
+    return surfaceMailboxRequestGeneration != 0 && imageDescriptionMailboxRequestGeneration != 0 &&
+           surfaceLifetimeToken != 0 && outputLifetimeGeneration != 0 && bindingGeneration != 0 &&
+           authorization.IsValid();
+  }
+};
+
 [[nodiscard]] inline WaylandActivationReceiverStatus ValidateActivationReceiver(
     const WaylandActivationMailboxRequest& surfaceRequest,
     const WaylandActivationMailboxRequest& imageDescriptionRequest,

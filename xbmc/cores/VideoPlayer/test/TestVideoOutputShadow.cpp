@@ -208,9 +208,34 @@ TEST(TestVideoOutputShadow, MissingPreparationIsTypedAndTransitionOnly)
   ASSERT_EQ(mailbox.Publish(command), CurrentOutputMailboxResult::PUBLISHED);
   auto event = mailbox.Take();
   ASSERT_TRUE(event);
+  ASSERT_TRUE(event->command);
+  const auto delivered = *event->command;
+  EXPECT_TRUE(delivered.IsTransportValid());
+  EXPECT_TRUE(mailbox.Empty());
   const auto first = observer.Observe(*event, mailbox.QualificationGeneration());
+  EXPECT_EQ(first.classification, VideoOutputShadowClassification::REJECTED);
   EXPECT_EQ(first.reason, VideoOutputShadowReason::MISSING_ADAPTER_PREPARATION);
   EXPECT_TRUE(first.shouldLog);
+  ASSERT_TRUE(observer.Authorization());
+  ASSERT_TRUE(observer.CurrentCommand());
+  EXPECT_EQ(observer.Authorization()->identity.epoch, delivered.authorization.identity.epoch);
+  EXPECT_EQ(observer.Authorization()->identity.sequence, delivered.authorization.identity.sequence);
+  EXPECT_EQ(observer.Authorization()->identity.timelineGeneration,
+            delivered.authorization.identity.timelineGeneration);
+  EXPECT_EQ(observer.Authorization()->handle, delivered.authorization.handle);
+  EXPECT_EQ(observer.Authorization()->rendererGeneration, delivered.authorization.rendererGeneration);
+  EXPECT_EQ(observer.Authorization()->displayGeneration, delivered.authorization.displayGeneration);
+  EXPECT_EQ(observer.Authorization()->settingsGeneration, delivered.authorization.settingsGeneration);
+  EXPECT_EQ(observer.CurrentCommand()->mailboxGeneration, delivered.mailboxGeneration);
+  EXPECT_EQ(observer.CurrentCommand()->qualificationGeneration,
+            delivered.qualificationGeneration);
+  EXPECT_EQ(observer.CurrentCommand()->policy.desiredOutput.encoding,
+            delivered.policy.desiredOutput.encoding);
+  EXPECT_EQ(observer.CurrentCommand()->policy.desiredOutput.mode,
+            delivered.policy.desiredOutput.mode);
+  EXPECT_FALSE(observer.Coordinator().GetPending());
+  EXPECT_FALSE(observer.Coordinator().GetActive());
+  EXPECT_TRUE(observer.Coordinator().GetRetiring().empty());
 
   ASSERT_EQ(mailbox.Publish(command), CurrentOutputMailboxResult::PUBLISHED);
   event = mailbox.Take();
@@ -218,6 +243,34 @@ TEST(TestVideoOutputShadow, MissingPreparationIsTypedAndTransitionOnly)
   const auto repeated = observer.Observe(*event, mailbox.QualificationGeneration());
   EXPECT_EQ(repeated.reason, first.reason);
   EXPECT_FALSE(repeated.shouldLog);
+
+  ASSERT_EQ(mailbox.Invalidate(), CurrentOutputMailboxResult::INVALIDATED);
+  event = mailbox.Take();
+  ASSERT_TRUE(event);
+  EXPECT_EQ(observer.Observe(*event, mailbox.QualificationGeneration()).classification,
+            VideoOutputShadowClassification::STALE_INVALIDATION);
+  EXPECT_FALSE(observer.Authorization());
+  EXPECT_FALSE(observer.CurrentCommand());
+}
+
+TEST(TestVideoOutputShadow, MissingPreparationMalformedCommandDoesNotRetainAuthority)
+{
+  CurrentOutputAuthorizationMailbox mailbox;
+  VideoOutputShadowObserver observer;
+  auto command = Command();
+  command.preparation.reset();
+  command.policy.rendererGeneration = 0;
+  ASSERT_FALSE(command.IsTransportValid());
+  ASSERT_EQ(mailbox.Publish(command), CurrentOutputMailboxResult::PUBLISHED);
+  const auto event = mailbox.Take();
+  ASSERT_TRUE(event);
+
+  const auto observation = observer.Observe(*event, mailbox.QualificationGeneration());
+  EXPECT_EQ(observation.classification, VideoOutputShadowClassification::REJECTED);
+  EXPECT_EQ(observation.reason, VideoOutputShadowReason::INVALID_COMMAND_TRANSPORT);
+  EXPECT_FALSE(observer.Authorization());
+  EXPECT_FALSE(observer.CurrentCommand());
+  EXPECT_FALSE(observer.Coordinator().GetPending());
 }
 
 TEST(TestVideoOutputShadow, ThousandsOfPublicationsCoalesceToLatestCommand)

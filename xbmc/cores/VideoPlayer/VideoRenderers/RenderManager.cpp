@@ -100,6 +100,53 @@ bool HasSameOutputAdapterPreparation(
          left.gui.range == right.gui.range && left.gui.nativeHlg == right.gui.nativeHlg;
 }
 
+bool HasSameOutputPresentationAuthorization(
+    const KODI::VIDEO::OutputPresentationAuthorization& left,
+    const KODI::VIDEO::OutputPresentationAuthorization& right)
+{
+  return left.owner == right.owner && left.identity.epoch == right.identity.epoch &&
+         left.identity.sequence == right.identity.sequence &&
+         left.identity.timelineGeneration == right.identity.timelineGeneration &&
+         left.handle == right.handle && left.rendererGeneration == right.rendererGeneration &&
+         left.displayGeneration == right.displayGeneration &&
+         left.settingsGeneration == right.settingsGeneration;
+}
+
+std::optional<KODI::VIDEO::OutputImageDescriptionPreparationQualificationMode>
+GetOutputImageDescriptionPreparationQualification(
+    const KODI::VIDEO::VideoColorPolicyResult& policy)
+{
+  using KODI::VIDEO::ColorExecutionDisposition;
+  using KODI::VIDEO::OutputEncoding;
+  using KODI::VIDEO::OutputImageDescriptionPreparationQualificationMode;
+  using KODI::VIDEO::SafeFallbackExecution;
+
+  const bool hdrSignal = policy.desiredOutput.encoding == OutputEncoding::PQ_BT2020 ||
+                         policy.desiredOutput.encoding == OutputEncoding::HLG_BT2020;
+  switch (policy.execution)
+  {
+    case ColorExecutionDisposition::DIRECT:
+      if (hdrSignal)
+        return OutputImageDescriptionPreparationQualificationMode::DIRECT_OUTPUT_SIGNAL;
+      return std::nullopt;
+    case ColorExecutionDisposition::SAFE_FALLBACK:
+      if (policy.safeFallbackExecution == SafeFallbackExecution::DIRECT_PRESENTATION)
+      {
+        if (hdrSignal)
+          return OutputImageDescriptionPreparationQualificationMode::DIRECT_OUTPUT_SIGNAL;
+        return std::nullopt;
+      }
+      if (policy.safeFallbackExecution == SafeFallbackExecution::QUALIFIED_PROCESSING)
+        return OutputImageDescriptionPreparationQualificationMode::PROCESSED_RENDER_TARGET;
+      return std::nullopt;
+    case ColorExecutionDisposition::QUALIFIED:
+      return OutputImageDescriptionPreparationQualificationMode::PROCESSED_RENDER_TARGET;
+    case ColorExecutionDisposition::REJECT:
+      return std::nullopt;
+  }
+  return std::nullopt;
+}
+
 } // namespace
 
 void CRenderManager::CClockSync::Reset()
@@ -598,8 +645,9 @@ CRenderManager::CommitOutputImageDescriptionPreparation(
       return commit;
     }
 
+    const PresentationFrame currentFrame = GetCurrentPresentation();
     const auto current = BuildCurrentOutputAuthorizationCommandLocked(
-        GetCurrentPresentation(), m_dvdClock.GetTimingSnapshot().timelineGeneration);
+        currentFrame, m_dvdClock.GetTimingSnapshot().timelineGeneration);
     std::optional<CurrentOutputAuthorizationCommand> exactOutputCommand;
     {
       std::unique_lock shadowLock(m_outputShadowMutex);
@@ -608,10 +656,17 @@ CRenderManager::CommitOutputImageDescriptionPreparation(
         exactOutputCommand = pendingCommand;
     }
     const auto surface = m_outputPreparationCollector.StoredSurfacePreparation();
-    const auto executionContext =
-        m_outputPreparationCollector.StoredRenderTargetExecutionContextGeneration();
     if (!current || !exactOutputCommand || !exactOutputCommand->IsTransportValid() || !surface ||
-        !surface->range || !executionContext)
+        surface->availability != OutputPreparationAvailability::AVAILABLE || !surface->range ||
+        !HasSameOutputPresentationAuthorization(exactOutputCommand->authorization,
+                                                current->authorization))
+    {
+      commit.status = OutputImageDescriptionPreparationCommitStatus::REVOKED;
+      return commit;
+    }
+    const auto qualification =
+        GetOutputImageDescriptionPreparationQualification(currentFrame.colorPolicy);
+    if (!qualification || event.command.qualificationMode != *qualification)
     {
       commit.status = OutputImageDescriptionPreparationCommitStatus::REVOKED;
       return commit;
@@ -629,6 +684,22 @@ CRenderManager::CommitOutputImageDescriptionPreparation(
       return commit;
     }
 
+    uint64_t executionContextGeneration{0};
+    if (*qualification ==
+        OutputImageDescriptionPreparationQualificationMode::PROCESSED_RENDER_TARGET)
+    {
+      const auto executionContext =
+          m_outputPreparationCollector.StoredRenderTargetExecutionContextGeneration();
+      if (!executionContext ||
+          !m_outputPreparationCollector.HasExactRenderTargetQualification(
+              exactOutputCommand->authorization, *executionContext))
+      {
+        commit.status = OutputImageDescriptionPreparationCommitStatus::REVOKED;
+        return commit;
+      }
+      executionContextGeneration = *executionContext;
+    }
+
     OutputImageDescriptionPreparationCommand expected{
         exactOutputCommand->authorization,
         exactOutputCommand->policy.desiredOutput,
@@ -636,7 +707,8 @@ CRenderManager::CommitOutputImageDescriptionPreparation(
         exactOutputCommand->mailboxGeneration,
         exactOutputCommand->qualificationGeneration,
         m_outputPreparationCollectorQualificationGeneration,
-        *executionContext,
+        *qualification,
+        executionContextGeneration,
         event.command.requestGeneration};
     if (!HasSameOutputImageDescriptionPreparationCommand(expected, event.command))
     {
@@ -3088,12 +3160,11 @@ CRenderManager::BuildOutputImageDescriptionPreparationCommandLocked()
 
   if (!m_acceptingPresentations ||
       m_schedulerLifecycle != PresentationLifecycleState::RUNNING)
-  {
     return std::nullopt;
-  }
 
+  const PresentationFrame currentFrame = GetCurrentPresentation();
   const auto current = BuildCurrentOutputAuthorizationCommandLocked(
-      GetCurrentPresentation(), m_dvdClock.GetTimingSnapshot().timelineGeneration);
+      currentFrame, m_dvdClock.GetTimingSnapshot().timelineGeneration);
   std::optional<CurrentOutputAuthorizationCommand> exactOutputCommand;
   {
     std::unique_lock shadowLock(m_outputShadowMutex);
@@ -3102,20 +3173,44 @@ CRenderManager::BuildOutputImageDescriptionPreparationCommandLocked()
       exactOutputCommand = pendingCommand;
   }
   const auto surface = m_outputPreparationCollector.StoredSurfacePreparation();
-  const auto executionContext =
-      m_outputPreparationCollector.StoredRenderTargetExecutionContextGeneration();
-  if (!current || !exactOutputCommand || !exactOutputCommand->IsTransportValid() || !surface ||
-      surface->availability != OutputPreparationAvailability::AVAILABLE || !surface->range ||
-      !executionContext ||
-      !m_outputPreparationCollector.HasExactRenderTargetQualification(
-          exactOutputCommand->authorization, *executionContext))
-  {
+  if (!current)
     return std::nullopt;
+  if (!exactOutputCommand)
+    return std::nullopt;
+  if (!exactOutputCommand->IsTransportValid())
+    return std::nullopt;
+  if (!HasSameOutputPresentationAuthorization(exactOutputCommand->authorization,
+                                              current->authorization))
+    return std::nullopt;
+  const auto qualification =
+      GetOutputImageDescriptionPreparationQualification(currentFrame.colorPolicy);
+  if (!qualification)
+    return std::nullopt;
+  if (!surface)
+    return std::nullopt;
+  if (surface->availability != OutputPreparationAvailability::AVAILABLE)
+    return std::nullopt;
+  if (!surface->range)
+    return std::nullopt;
+  uint64_t executionContextGeneration{0};
+  if (*qualification ==
+      OutputImageDescriptionPreparationQualificationMode::PROCESSED_RENDER_TARGET)
+  {
+    const auto executionContext =
+        m_outputPreparationCollector.StoredRenderTargetExecutionContextGeneration();
+    if (!executionContext)
+      return std::nullopt;
+    if (!m_outputPreparationCollector.HasExactRenderTargetQualification(
+            exactOutputCommand->authorization, *executionContext))
+      return std::nullopt;
+    executionContextGeneration = *executionContext;
   }
 
   const auto parameters = BuildOutputImageDescriptionPreparationContract(
       exactOutputCommand->policy.desiredOutput, *surface->range);
-  if (!parameters || parameters->encoding != surface->encoding)
+  if (!parameters)
+    return std::nullopt;
+  if (parameters->encoding != surface->encoding)
     return std::nullopt;
 
   OutputImageDescriptionPreparationCommand command{
@@ -3125,26 +3220,23 @@ CRenderManager::BuildOutputImageDescriptionPreparationCommandLocked()
       exactOutputCommand->mailboxGeneration,
       exactOutputCommand->qualificationGeneration,
       m_outputPreparationCollectorQualificationGeneration,
-      *executionContext,
+      *qualification,
+      executionContextGeneration,
       0};
   if (!command.outputCommandMailboxGeneration || !command.transitionGeneration ||
       !command.collectorQualificationGeneration ||
-      !command.executionContextGeneration)
-  {
+      (command.qualificationMode ==
+           OutputImageDescriptionPreparationQualificationMode::PROCESSED_RENDER_TARGET &&
+       !command.executionContextGeneration))
     return std::nullopt;
-  }
 
   if (m_lastOutputImageDescriptionPreparationCommand &&
       HasSameOutputImageDescriptionPreparationIntent(
           *m_lastOutputImageDescriptionPreparationCommand, command))
-  {
     return std::nullopt;
-  }
   if (m_outputImageDescriptionPreparationRequestGeneration ==
       std::numeric_limits<uint64_t>::max())
-  {
     return std::nullopt;
-  }
 
   command.requestGeneration = ++m_outputImageDescriptionPreparationRequestGeneration;
   if (!command.IsValid())

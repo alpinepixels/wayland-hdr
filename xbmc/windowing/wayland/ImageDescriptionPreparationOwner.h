@@ -56,6 +56,8 @@ public:
       std::shared_ptr<CWaylandImageDescriptionPreparation> preparation);
   [[nodiscard]] WaylandImageDescriptionAttachmentResult RequestAttachment(
       uint64_t preparedResourceGeneration);
+  // expected is the retained protocol object's immutable creation snapshot. This owner checks
+  // mutable READY state from m_currentPreparation before transferring the exact lifetime.
   [[nodiscard]] WaylandImageDescriptionPromotionTransferResult TransferReadyForPromotion(
       const WaylandImageDescriptionPreparationSnapshot& expected);
   // Retires only the still-owner-held rejected candidate. A promoted LKG is intentionally not

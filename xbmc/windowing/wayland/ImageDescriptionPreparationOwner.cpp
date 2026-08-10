@@ -375,8 +375,7 @@ WaylandImageDescriptionPromotionTransferResult
 CWaylandImageDescriptionPreparationOwner::TransferReadyForPromotion(
     const WaylandImageDescriptionPreparationSnapshot& expected)
 {
-  if (expected.preparedResourceGeneration == 0 ||
-      expected.state != WaylandImageDescriptionPreparationState::READY)
+  if (expected.preparedResourceGeneration == 0)
   {
     return {WaylandImageDescriptionPromotionTransferStatus::STALE, std::nullopt};
   }
