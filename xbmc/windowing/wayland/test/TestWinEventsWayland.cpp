@@ -5,6 +5,7 @@
 
 #include "threads/Event.h"
 #include "windowing/wayland/WinEventsWayland.h"
+#include "windowing/wayland/WinSystemWayland.h"
 
 #include <atomic>
 #include <mutex>
@@ -15,6 +16,32 @@
 #include <gtest/gtest.h>
 
 using namespace KODI::WINDOWING::WAYLAND;
+
+namespace
+{
+class CRefusingWaylandWindowSystem final : public CWinSystemWayland
+{
+public:
+  bool DestroyWindow() override
+  {
+    ++destroyWindowCalls;
+    return false;
+  }
+
+  unsigned int destroyWindowCalls{0};
+
+protected:
+  void SetContextSize(CSizeInt /*size*/) override {}
+};
+} // namespace
+
+TEST(TestWaylandOwnerTaskExecutor, WindowSystemDestructionFailsClosedWhenOutputQuiescenceFails)
+{
+  CRefusingWaylandWindowSystem system;
+
+  EXPECT_FALSE(system.DestroyWindowSystem());
+  EXPECT_EQ(system.destroyWindowCalls, 1U);
+}
 
 TEST(TestWaylandOwnerTaskExecutor, RunningAdmissionIsNonblockingAndWakesOwner)
 {

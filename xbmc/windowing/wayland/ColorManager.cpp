@@ -22,6 +22,7 @@
 #include "windowing/WinSystem.h"
 
 #include <algorithm>
+#include <exception>
 #include <mutex>
 #include <optional>
 
@@ -1145,7 +1146,15 @@ void CColorManager::OnColorManagerRemoved(uint32_t name)
 CColorManager::~CColorManager()
 {
   if (!PrepareForOwnerAdmissionClose(std::chrono::seconds{2}))
-    CLog::Log(LOGERROR, "WAYLAND-PREPARATION owner admission close has unresolved cleanup");
+  {
+    // Destruction would invalidate the last owner able to reconcile accepted
+    // Wayland owner-thread work. The public window-system teardown reports
+    // this failure first; this terminal guard covers callers that incorrectly
+    // ignore that result.
+    CLog::Log(LOGFATAL,
+              "WAYLAND-QUIESCENCE refusing color-manager destruction with unresolved output work");
+    std::terminate();
+  }
   if (m_restorationSurfaceTarget)
     m_restorationSurfaceTarget->Close();
   UnsetSurface();
@@ -1996,6 +2005,7 @@ bool CColorManager::PrepareForOwnerAdmissionClose(std::chrono::milliseconds time
   // cannot enter a restoration mutation after teardown has started.
   if (m_restorationSurfaceTarget)
     m_restorationSurfaceTarget->Close();
+  LogPreparationQuiescenceLiveness("before-drain", timeout);
   const bool restorationTasksDrained =
       !m_restorationTaskBarrier || m_restorationTaskBarrier->CloseAndDrain(timeout);
   const auto retirementAttempts = m_activeOutputTransactionCoordinator->RetryPendingRetirements();
@@ -2009,8 +2019,46 @@ bool CColorManager::PrepareForOwnerAdmissionClose(std::chrono::milliseconds time
       });
   const bool transactionCleanupComplete =
       retirementSubmitted && m_activeOutputTransactionCoordinator->WaitForPendingRetirements(timeout);
-  return restorationTasksDrained && transactionCleanupComplete &&
-         (!m_preparationOwner || m_preparationOwner->PrepareForOwnerAdmissionClose(timeout));
+  const bool preparationOwnerClosed =
+      !m_preparationOwner || m_preparationOwner->PrepareForOwnerAdmissionClose(timeout);
+  const bool quiescent = restorationTasksDrained && transactionCleanupComplete &&
+                         preparationOwnerClosed;
+  if (!quiescent)
+    LogPreparationQuiescenceLiveness("unresolved", timeout);
+  return quiescent;
+}
+
+void CColorManager::LogPreparationQuiescenceLiveness(std::string_view stage,
+                                                      std::chrono::milliseconds timeout) const
+{
+  if (!m_preparationPlatform)
+    return;
+
+  // This snapshot is deliberately read after the command/coordinator locks are
+  // released. A close failure remains determined solely by exact task and
+  // physical-completion accounting; liveness supplies the immutable diagnostic
+  // answer to whether that work was waiting externally or had stopped making
+  // observable progress.
+  const auto stalled = std::max(std::chrono::milliseconds{1}, timeout);
+  const KODI::VIDEO::OutputImageDescriptionPreparationLivenessThresholds thresholds{
+      std::max(std::chrono::milliseconds{1}, stalled / 2), stalled};
+  const auto snapshot = m_preparationPlatform->GetLivenessSnapshot(std::chrono::steady_clock::now(),
+                                                                     thresholds);
+  for (const auto& record : snapshot.operations)
+  {
+    if (!record.outstandingPhysicalWork)
+      continue;
+
+    CLog::LogF(LOGWARNING,
+               "WAYLAND-QUIESCENCE preparation stage={} request={} resource={} state={} "
+               "progress={} cause={} escalation={} canProgress={} physicalPending={} "
+               "ageMs={} sinceProgressMs={} callbacksPending={}",
+               stage, record.command.requestGeneration, record.preparedResourceGeneration,
+               static_cast<int>(record.state), record.progressSequence,
+               static_cast<int>(record.lastProgressCause), static_cast<int>(record.escalation),
+               record.canStillProgress, record.outstandingPhysicalWork, record.age.count(),
+               record.sinceLastProgress.count(), snapshot.pendingCallbackCount);
+  }
 }
 
 bool CColorManager::SetHDR(const VideoPicture* videoPicture)

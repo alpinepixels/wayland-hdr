@@ -25,6 +25,7 @@
 #include <chrono>
 #include <functional>
 #include <memory>
+#include <string_view>
 
 #include <wayland-client-protocol.hpp>
 #include <wayland-extra-protocols.hpp>
@@ -302,6 +303,11 @@ public:
   [[nodiscard]] bool PrepareForOwnerAdmissionClose(std::chrono::milliseconds timeout);
 
 private:
+  // Phase-12 uses Phase-9 liveness only to describe an exact unresolved
+  // preparation when its ownership barrier fails. It is not an authority,
+  // retry, or completion path.
+  void LogPreparationQuiescenceLiveness(std::string_view stage,
+                                        std::chrono::milliseconds timeout) const;
   bool QueryCurrentOutputImageDescription(uint64_t outputLifetimeGeneration);
 
   std::shared_ptr<CWaylandCurrentOutputCapabilityQueryState> m_currentOutputCapabilityQueryState{

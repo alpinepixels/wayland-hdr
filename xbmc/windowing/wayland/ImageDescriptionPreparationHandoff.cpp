@@ -190,10 +190,18 @@ WaylandImageDescriptionHandoffResult CWaylandImageDescriptionPreparationHandoff:
     beforeCommit = m_beforeCommitHook;
   }
 
-  if (!IsValidEvent(event) || !m_authorityValidator || !m_committer)
+  if (!IsValidEvent(event))
     return WaylandImageDescriptionHandoffResult::INVALID_EVENT;
 
-  auto validation = MapValidation(m_authorityValidator->Validate(event));
+  // A late callback may retain the dispatcher after its platform receiver has been destroyed.
+  // It has no logical authority in that state; physical retirement remains owned by the exact
+  // preparation lifetime and is never inferred from this handoff result.
+  const auto authority = m_authorityValidator.lock();
+  const auto committer = m_committer.lock();
+  if (!authority || !committer)
+    return WaylandImageDescriptionHandoffResult::REVOKED;
+
+  auto validation = MapValidation(authority->Validate(event));
   if (validation != WaylandImageDescriptionHandoffResult::ACCEPTED)
     return validation;
 
@@ -207,7 +215,7 @@ WaylandImageDescriptionHandoffResult CWaylandImageDescriptionPreparationHandoff:
     return WaylandImageDescriptionHandoffResult::GENERATION_EXHAUSTED;
 
   const auto publication = MakePublication(event, m_publicationGeneration + 1);
-  const auto commitResult = m_committer->Commit(event, publication);
+  const auto commitResult = committer->Commit(event, publication);
   const auto committed = MapCommit(commitResult.status);
   if (committed != WaylandImageDescriptionHandoffResult::ACCEPTED)
     return committed;

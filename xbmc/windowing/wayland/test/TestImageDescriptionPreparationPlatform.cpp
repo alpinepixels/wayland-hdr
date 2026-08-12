@@ -1119,3 +1119,41 @@ TEST(TestWaylandImageDescriptionPreparationPlatform,
   EXPECT_EQ(ready.operations.front().state, OutputImageDescriptionPreparationLivenessState::READY);
   EXPECT_GT(ready.operations.front().progressSequence, progressSequence);
 }
+
+TEST(TestWaylandImageDescriptionPreparationPlatform,
+     StalledExternalPreparationRemainsPhysicallyOutstandingUntilExactCallback)
+{
+  PlatformFixture fixture;
+  const auto command = Command(71);
+  ASSERT_EQ(fixture.platform->Submit(command),
+            OutputImageDescriptionPreparationSubmissionStatus::ACCEPTED);
+  fixture.executor->ExecuteAll();
+
+  const auto origin = std::chrono::steady_clock::now();
+  const OutputImageDescriptionPreparationLivenessThresholds thresholds{10ms, 20ms};
+  const auto stalled = fixture.platform->GetLivenessSnapshot(origin + 25ms, thresholds);
+  ASSERT_EQ(stalled.operations.size(), 1U);
+  EXPECT_EQ(stalled.operations.front().state,
+            OutputImageDescriptionPreparationLivenessState::WAITING_EXTERNAL);
+  EXPECT_EQ(stalled.operations.front().escalation,
+            OutputImageDescriptionPreparationLivenessEscalation::STALLED);
+  EXPECT_TRUE(stalled.operations.front().outstandingPhysicalWork);
+  EXPECT_TRUE(stalled.operations.front().canStillProgress);
+
+  // Observing a stall neither publishes authority nor fabricates completion.
+  const auto repeated = fixture.platform->GetLivenessSnapshot(origin + 26ms, thresholds);
+  ASSERT_EQ(repeated.operations.size(), 1U);
+  EXPECT_EQ(repeated.operations.front().progressSequence,
+            stalled.operations.front().progressSequence);
+  ASSERT_EQ(fixture.backend.resources.size(), 1U);
+  EXPECT_EQ(fixture.backend.resources.front()->Ready(),
+            WaylandImageDescriptionCallbackResult::ACCEPTED);
+  ASSERT_EQ(fixture.platform->ProcessEvents(4), 1U);
+  const auto completed = fixture.platform->GetLivenessSnapshot(std::chrono::steady_clock::now(),
+                                                                thresholds);
+  ASSERT_EQ(completed.operations.size(), 1U);
+  EXPECT_EQ(completed.operations.front().state,
+            OutputImageDescriptionPreparationLivenessState::READY);
+  EXPECT_GT(completed.operations.front().progressSequence,
+            stalled.operations.front().progressSequence);
+}

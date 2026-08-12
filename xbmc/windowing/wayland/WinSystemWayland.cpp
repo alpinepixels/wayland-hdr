@@ -233,7 +233,16 @@ bool CWinSystemWayland::InitWindowSystem()
 
 bool CWinSystemWayland::DestroyWindowSystem()
 {
-  DestroyWindow();
+  // DestroyWindow closes output admission and waits for every exact physical
+  // preparation/retirement obligation before the color manager, surface, or
+  // Wayland connection can be destroyed. A failed close is a terminal
+  // quiescence failure, not permission to discard the reconciliation owner.
+  if (!DestroyWindow())
+  {
+    CLog::Log(LOGERROR,
+              "WAYLAND-QUIESCENCE refusing window-system destruction with unresolved output work");
+    return false;
+  }
   m_colorManager.reset();
   // wl_display_disconnect frees all proxy objects, so we have to make sure
   // all stuff is gone on the C++ side before that

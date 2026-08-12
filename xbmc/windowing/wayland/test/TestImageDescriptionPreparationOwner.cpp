@@ -603,6 +603,13 @@ TEST(TestWaylandImageDescriptionPreparationOwner, PreCloseWaitRequiresPhysicalCo
   ASSERT_TRUE(owner.AdoptPreparation(preparation));
 
   EXPECT_FALSE(owner.PrepareForOwnerAdmissionClose(std::chrono::milliseconds{0}));
+  // A timed-out close is not completion: the exact preparation owner remains
+  // alive and retains the resource so a late owner-thread retirement can
+  // reconcile it safely.
+  EXPECT_TRUE(owner.GetSnapshot().shutdownPending);
+  EXPECT_EQ(owner.GetSnapshot().preparedResourceGeneration,
+            preparation->GetSnapshot().preparedResourceGeneration);
+  EXPECT_FALSE(preparation->GetPhysicalCompletionRecord()->GetSnapshot().complete);
   executor->ExecuteAll();
   EXPECT_TRUE(owner.PrepareForOwnerAdmissionClose(std::chrono::milliseconds{0}));
   EXPECT_TRUE(owner.GetSnapshot().shutdownComplete);

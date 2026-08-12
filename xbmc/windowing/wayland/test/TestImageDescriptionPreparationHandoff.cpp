@@ -250,6 +250,23 @@ TEST(TestWaylandImageDescriptionPreparationHandoff, ExactReadyPublishesThroughEx
 }
 
 TEST(TestWaylandImageDescriptionPreparationHandoff,
+     LateCallbackAfterAuthorityAndCommitterDestructionIsRevokedWithoutPublication)
+{
+  auto authority = std::make_shared<CAtomicAuthorityCommitter>();
+  auto committer = std::make_shared<CAtomicAuthorityCommitter>();
+  CWaylandImageDescriptionPreparationHandoff handoff(authority, committer);
+  const auto request = Request();
+  authority->SetCurrent(request, 41);
+
+  authority.reset();
+  committer.reset();
+  handoff.Post(Ready(request, 41));
+
+  EXPECT_EQ(handoff.DrainOne(), WaylandImageDescriptionHandoffResult::REVOKED);
+  EXPECT_TRUE(handoff.GetAcceptedHistory().empty());
+}
+
+TEST(TestWaylandImageDescriptionPreparationHandoff,
      ReadyTerminalFailureDispositionIsRejectedBeforeExternalCalls)
 {
   Fixture fixture;

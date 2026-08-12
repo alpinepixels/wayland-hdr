@@ -139,8 +139,13 @@ private:
                       const KODI::VIDEO::OutputImageDescriptionPreparationPublication& publication,
                       const KODI::VIDEO::OutputPreparationPublicationResult& sinkResult);
 
-  const std::shared_ptr<IWaylandImageDescriptionPreparationAuthority> m_authorityValidator;
-  const std::shared_ptr<IWaylandImageDescriptionPreparationCommitter> m_committer;
+  // A preparation platform owns this handoff while callbacks may independently retain the
+  // dispatcher. These must be weak: the platform is both authority and committer, so strong
+  // references here would form a platform -> handoff -> platform cycle and keep a retired
+  // receiver alive after teardown. DrainOne takes short-lived strong references only while it
+  // validates/commits one exact event.
+  const std::weak_ptr<IWaylandImageDescriptionPreparationAuthority> m_authorityValidator;
+  const std::weak_ptr<IWaylandImageDescriptionPreparationCommitter> m_committer;
   mutable std::mutex m_mutex;
   std::deque<WaylandImageDescriptionPreparationEvent> m_pending;
   // Historical records used only for exact-resource deduplication and diagnostics; they do not
