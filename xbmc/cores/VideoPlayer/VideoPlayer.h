@@ -31,6 +31,7 @@
 #include <memory>
 #include <optional>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -483,6 +484,9 @@ protected:
       VideoFlushPolicy videoPolicy = VideoFlushPolicy::INVALIDATE);
 
   void HandleMessages();
+  // Independent control-thread observer for Phase-9 liveness. It has no
+  // authority over renderer/output ownership and never performs recovery.
+  void ObserveAsyncOperationLiveness();
   void HandlePlaySpeed();
   bool IsInMenuInternal() const;
   void SynchronizeDemuxer();
@@ -620,6 +624,8 @@ protected:
   std::unique_ptr<CDVDDemuxCC> m_pCCDemuxer;
 
   CRenderManager m_renderManager;
+  std::unordered_map<std::string, int> m_retirementLivenessEscalations;
+  std::unordered_map<uint64_t, int> m_preparationLivenessEscalations;
   std::unique_ptr<PlatformAuthorityInvalidationRegistration>
       m_platformAuthorityInvalidationRegistration;
 

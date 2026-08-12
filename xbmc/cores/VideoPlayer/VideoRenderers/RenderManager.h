@@ -33,6 +33,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <deque>
 #include <functional>
 #include <list>
@@ -107,6 +108,59 @@ public:
     RendererSubmissionCapacity backendCapacity{RendererSubmissionCapacity::UNKNOWN};
     ProducerBlockReason producerBlock{ProducerBlockReason::NONE};
     bool admissionOpen{false};
+  };
+
+  // Observation policy only. These thresholds do not authorise a release, a
+  // flush, or any other ownership transition. The process/control observer
+  // supplies the policy explicitly so the render reaper cannot be its own
+  // watchdog.
+  struct RetirementLivenessThresholds
+  {
+    std::chrono::milliseconds delayed{};
+    std::chrono::milliseconds starvationRisk{};
+    std::chrono::milliseconds stalled{};
+
+    [[nodiscard]] bool IsValid() const noexcept
+    {
+      return delayed.count() > 0 && delayed <= starvationRisk && starvationRisk <= stalled;
+    }
+  };
+
+  enum class RetirementLivenessEscalation
+  {
+    NORMAL,
+    DELAYED,
+    STARVATION_RISK,
+    STALLED,
+    TERMINAL_FAULT,
+  };
+
+  struct RetirementLivenessRecord
+  {
+    RenderFrameHandle handle;
+    VideoPictureIdentity identity;
+    ::RendererRetirementReason retirementReason{::RendererRetirementReason::NONE};
+    std::chrono::milliseconds age{};
+    std::chrono::milliseconds sinceLastProgress{};
+    std::chrono::milliseconds sinceLastReleasePoll{};
+    uint64_t releasePollCount{0};
+    uint64_t progressSequence{0};
+    RendererReleaseStatus lastReleaseStatus{RendererReleaseStatus::PENDING};
+    bool hasReleaseStatus{false};
+    bool waitingForPhysicalCompletion{false};
+    RetirementLivenessEscalation escalation{RetirementLivenessEscalation::NORMAL};
+  };
+
+  struct RetirementLivenessSnapshot
+  {
+    std::vector<RetirementLivenessRecord> retiring;
+    size_t freeSlotCount{0};
+    uint64_t reaperHeartbeatSequence{0};
+    std::chrono::milliseconds sinceLastReaperHeartbeat{};
+    uint64_t completionSequence{0};
+    std::chrono::milliseconds sinceLastExactCompletion{};
+    RendererReleaseStatus lastExactCompletionStatus{RendererReleaseStatus::PENDING};
+    bool hasExactCompletion{false};
   };
 
   struct PresentationReservation
@@ -184,6 +238,11 @@ public:
   float GetAspectRatio() const;
   unsigned int GetOrientation() const;
   void FrameMove();
+  // Read-only Phase-9 observation API. It never polls a backend, changes
+  // authority, or completes a retiring frame.
+  [[nodiscard]] RetirementLivenessSnapshot GetRetirementLivenessSnapshot(
+      std::chrono::steady_clock::time_point now,
+      const RetirementLivenessThresholds& thresholds) const;
   void FrameWait(std::chrono::milliseconds duration);
   void Render(bool clear, DWORD flags = 0, DWORD alpha = 255, bool gui = true);
 
@@ -262,6 +321,13 @@ public:
       uint64_t expectedCollectorQualificationGeneration);
   void SetOutputImageDescriptionPreparationPlatform(
       std::weak_ptr<KODI::VIDEO::IOutputImageDescriptionPreparationPlatform> platform);
+  // Read-only Phase-9 preparation health view. The platform remains owner of
+  // its authority and physical lifetime; RenderManager only forwards the
+  // bounded observation snapshot to its control-plane consumer.
+  [[nodiscard]] KODI::VIDEO::OutputImageDescriptionPreparationLivenessSnapshot
+  GetOutputImageDescriptionPreparationLivenessSnapshot(
+      std::chrono::steady_clock::time_point now,
+      const KODI::VIDEO::OutputImageDescriptionPreparationLivenessThresholds& thresholds) const;
   [[nodiscard]] KODI::VIDEO::OutputImageDescriptionPreparationCommitResult
   CommitOutputImageDescriptionPreparation(
       const KODI::VIDEO::OutputImageDescriptionPreparationEvent& event,
@@ -752,7 +818,7 @@ protected:
   std::optional<KODI::VIDEO::OutputImageDescriptionPreparationCommand>
       m_lastOutputImageDescriptionPreparationCommand; // m_presentlock
   uint64_t m_outputImageDescriptionPreparationRequestGeneration{0}; // m_presentlock
-  std::mutex m_outputImageDescriptionPreparationPlatformMutex;
+  mutable std::mutex m_outputImageDescriptionPreparationPlatformMutex;
   std::weak_ptr<KODI::VIDEO::IOutputImageDescriptionPreparationPlatform>
       m_outputImageDescriptionPreparationPlatform;
   KODI::VIDEO::CurrentOutputAuthorizationMailbox m_outputAuthorizationMailbox;
@@ -813,6 +879,14 @@ protected:
     uint64_t physicallyCompletedGeneration{0};
     bool retireRequestedLogged{false};
     bool retirePendingLogged{false};
+    std::chrono::steady_clock::time_point retiringSince{};
+    std::chrono::steady_clock::time_point lastReleasePoll{};
+    std::chrono::steady_clock::time_point lastStatusChange{};
+    std::chrono::steady_clock::time_point lastProgress{};
+    uint64_t releasePollCount{0};
+    uint64_t progressSequence{0};
+    RendererReleaseStatus lastReleaseStatus{RendererReleaseStatus::PENDING};
+    bool hasReleaseStatus{false};
   };
 
   // Slot 0 is a long-standing RenderManager reservation. Allocatable renderer
@@ -844,6 +918,12 @@ protected:
   uint64_t m_schedulerEvaluationCount{0};
   uint64_t m_presentFlipCount{0};
   uint64_t m_renderCount{0};
+  uint64_t m_retirementReaperHeartbeatSequence{0};
+  std::chrono::steady_clock::time_point m_lastRetirementReaperHeartbeat{};
+  uint64_t m_retirementCompletionSequence{0};
+  std::chrono::steady_clock::time_point m_lastExactRetirementCompletion{};
+  RendererReleaseStatus m_lastExactRetirementCompletionStatus{RendererReleaseStatus::PENDING};
+  bool m_hasExactRetirementCompletion{false};
   XbmcThreads::EndTime<> m_presentTimer;
   bool m_forceNext = false;
   RenderFrameHandle m_current{RenderFrameHandle::ReservedPresentation()};
@@ -870,6 +950,17 @@ protected:
   void LogFrameTransition(const char* from, const char* to, const PresentationFrame& frame) const;
   std::optional<int> FindFreeSlotIndex() const;
   PresentationResourceSnapshot GetResourceSnapshotLocked() const;
+  [[nodiscard]] RetirementLivenessSnapshot BuildRetirementLivenessSnapshotLocked(
+      std::chrono::steady_clock::time_point now,
+      const RetirementLivenessThresholds& thresholds) const;
+  static RetirementLivenessEscalation ClassifyRetirementLiveness(
+      const RenderSlotRecord& slot,
+      std::chrono::steady_clock::time_point now,
+      const RetirementLivenessThresholds& thresholds);
+  [[nodiscard]] bool RecordRetirementReleasePollLocked(
+      const PresentationFrame& frame,
+      RendererReleaseStatus status,
+      std::chrono::steady_clock::time_point now);
   KODI::VIDEO::PresentationPlaybackMode GetPlaybackModeLocked(
       const DVDClockTimingSnapshot& clock) const;
   static ProducerBlockReason ClassifyProducerBlock(bool admissionOpen,

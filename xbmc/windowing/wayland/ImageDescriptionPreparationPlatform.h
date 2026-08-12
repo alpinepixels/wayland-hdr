@@ -9,6 +9,8 @@
 #include "ImageDescriptionPreparationOwner.h"
 #include "cores/VideoPlayer/VideoOutputImageDescriptionPreparation.h"
 
+#include <chrono>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -60,6 +62,11 @@ public:
   [[nodiscard]] KODI::VIDEO::OutputImageDescriptionPreparationSubmissionStatus Submit(
       const KODI::VIDEO::OutputImageDescriptionPreparationCommand& command) override;
   size_t ProcessEvents(size_t maximumEvents) override;
+  [[nodiscard]] KODI::VIDEO::OutputImageDescriptionPreparationLivenessSnapshot
+  GetLivenessSnapshot(
+      std::chrono::steady_clock::time_point now,
+      const KODI::VIDEO::OutputImageDescriptionPreparationLivenessThresholds& thresholds)
+      const override;
 
   [[nodiscard]] WaylandImageDescriptionAuthorityValidation Validate(
       const WaylandImageDescriptionPreparationEvent& event) const override;
@@ -75,6 +82,31 @@ private:
   [[nodiscard]] WaylandImageDescriptionAuthorityValidation ValidateLocked(
       const WaylandImageDescriptionPreparationEvent& event) const;
   void ClearCurrentLocked();
+  struct LivenessRecord
+  {
+    KODI::VIDEO::OutputImageDescriptionPreparationCommand command;
+    uint64_t preparedResourceGeneration{0};
+    KODI::VIDEO::OutputImageDescriptionPreparationLivenessState state{
+        KODI::VIDEO::OutputImageDescriptionPreparationLivenessState::QUEUED};
+    KODI::VIDEO::OutputImageDescriptionPreparationProgressCause lastProgressCause{
+        KODI::VIDEO::OutputImageDescriptionPreparationProgressCause::ADMITTED};
+    uint64_t progressSequence{0};
+    std::chrono::steady_clock::time_point admittedSince{};
+    std::chrono::steady_clock::time_point lastProgress{};
+    bool outstandingPhysicalWork{false};
+  };
+  void RecordLivenessTransitionLocked(
+      const KODI::VIDEO::OutputImageDescriptionPreparationCommand& command,
+      uint64_t preparedResourceGeneration,
+      KODI::VIDEO::OutputImageDescriptionPreparationLivenessState state,
+      KODI::VIDEO::OutputImageDescriptionPreparationProgressCause cause,
+      bool outstandingPhysicalWork);
+  void RecordEventLivenessTransitionLocked(
+      const WaylandImageDescriptionPreparationEvent& event,
+      KODI::VIDEO::OutputImageDescriptionPreparationLivenessState state,
+      KODI::VIDEO::OutputImageDescriptionPreparationProgressCause cause,
+      bool outstandingPhysicalWork);
+  void TrimTerminalLivenessHistoryLocked();
 
   const std::shared_ptr<CWaylandImageDescriptionPreparationOwner> m_owner;
   std::shared_ptr<CWaylandImageDescriptionPreparationHandoff> m_handoff;
@@ -93,6 +125,8 @@ private:
   uint64_t m_currentPreparedResourceGeneration{0};
   bool m_currentAuthorized{false};
   bool m_retirementRequested{false};
+  std::deque<LivenessRecord> m_liveness;
+  uint64_t m_livenessDispatcherProgressSequence{0};
 };
 
 } // namespace KODI::WINDOWING::WAYLAND

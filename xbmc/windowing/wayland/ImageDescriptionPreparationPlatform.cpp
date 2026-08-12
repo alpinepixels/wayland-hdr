@@ -7,6 +7,7 @@
 
 #include "utils/log.h"
 
+#include <algorithm>
 #include <utility>
 
 namespace KODI::WINDOWING::WAYLAND
@@ -78,6 +79,14 @@ OutputImageDescriptionPreparationSubmissionStatus MapCreateStatus(
       return OutputImageDescriptionPreparationSubmissionStatus::INVALID;
   }
   return OutputImageDescriptionPreparationSubmissionStatus::INVALID;
+}
+
+bool IsTerminalLivenessState(OutputImageDescriptionPreparationLivenessState state)
+{
+  return state == OutputImageDescriptionPreparationLivenessState::PHYSICALLY_COMPLETED ||
+         state == OutputImageDescriptionPreparationLivenessState::FAILED ||
+         state == OutputImageDescriptionPreparationLivenessState::REVOKED ||
+         state == OutputImageDescriptionPreparationLivenessState::SUPERSEDED;
 }
 } // namespace
 
@@ -151,6 +160,154 @@ void CWaylandImageDescriptionPreparationPlatform::SetPhysicalCandidateAdmission(
   m_physicalCandidateAdmission = std::move(admission);
 }
 
+void CWaylandImageDescriptionPreparationPlatform::TrimTerminalLivenessHistoryLocked()
+{
+  // Preserve a bounded terminal history so a late predecessor callback stays
+  // observable without retaining an unbounded stream of old preparations.
+  constexpr size_t maxTerminalRecords{16};
+  size_t terminalCount = static_cast<size_t>(std::count_if(
+      m_liveness.cbegin(), m_liveness.cend(),
+      [](const LivenessRecord& record) { return IsTerminalLivenessState(record.state); }));
+  for (auto it = m_liveness.begin(); terminalCount > maxTerminalRecords && it != m_liveness.end();)
+  {
+    if (IsTerminalLivenessState(it->state))
+    {
+      it = m_liveness.erase(it);
+      --terminalCount;
+    }
+    else
+    {
+      ++it;
+    }
+  }
+}
+
+void CWaylandImageDescriptionPreparationPlatform::RecordLivenessTransitionLocked(
+    const KODI::VIDEO::OutputImageDescriptionPreparationCommand& command,
+    uint64_t preparedResourceGeneration,
+    KODI::VIDEO::OutputImageDescriptionPreparationLivenessState state,
+    KODI::VIDEO::OutputImageDescriptionPreparationProgressCause cause,
+    bool outstandingPhysicalWork)
+{
+  const auto now = std::chrono::steady_clock::now();
+  auto record = std::find_if(
+      m_liveness.rbegin(), m_liveness.rend(), [&](const LivenessRecord& candidate)
+      {
+        return KODI::VIDEO::HasSameOutputImageDescriptionPreparationCommand(candidate.command,
+                                                                              command) &&
+               (candidate.preparedResourceGeneration == preparedResourceGeneration ||
+                candidate.preparedResourceGeneration == 0 || preparedResourceGeneration == 0);
+      });
+  if (record == m_liveness.rend())
+  {
+    m_liveness.push_back({command, preparedResourceGeneration, state, cause, 1, now, now,
+                          outstandingPhysicalWork});
+  }
+  else
+  {
+    if (IsTerminalLivenessState(record->state))
+      return;
+    record->preparedResourceGeneration = preparedResourceGeneration != 0
+                                             ? preparedResourceGeneration
+                                             : record->preparedResourceGeneration;
+    record->state = state;
+    record->lastProgressCause = cause;
+    ++record->progressSequence;
+    record->lastProgress = now;
+    record->outstandingPhysicalWork = outstandingPhysicalWork;
+  }
+  ++m_livenessDispatcherProgressSequence;
+  TrimTerminalLivenessHistoryLocked();
+}
+
+void CWaylandImageDescriptionPreparationPlatform::RecordEventLivenessTransitionLocked(
+    const WaylandImageDescriptionPreparationEvent& event,
+    KODI::VIDEO::OutputImageDescriptionPreparationLivenessState state,
+    KODI::VIDEO::OutputImageDescriptionPreparationProgressCause cause,
+    bool outstandingPhysicalWork)
+{
+  if (event.preparedResourceGeneration == 0)
+    return;
+
+  const auto record = std::find_if(
+      m_liveness.rbegin(), m_liveness.rend(), [&](const LivenessRecord& candidate)
+      {
+        return candidate.preparedResourceGeneration == event.preparedResourceGeneration &&
+               candidate.command.requestGeneration == event.request.qualification.requestGeneration &&
+               candidate.command.collectorQualificationGeneration ==
+                   event.request.qualification.qualificationGeneration &&
+               candidate.command.outputCommandMailboxGeneration ==
+                   event.request.outputCommandMailboxGeneration &&
+               candidate.command.transitionGeneration == event.request.transitionGeneration;
+      });
+  if (record == m_liveness.rend())
+    return;
+  if (IsTerminalLivenessState(record->state))
+    return;
+
+  record->state = state;
+  record->lastProgressCause = cause;
+  ++record->progressSequence;
+  record->lastProgress = std::chrono::steady_clock::now();
+  record->outstandingPhysicalWork = outstandingPhysicalWork;
+  ++m_livenessDispatcherProgressSequence;
+  TrimTerminalLivenessHistoryLocked();
+}
+
+KODI::VIDEO::OutputImageDescriptionPreparationLivenessSnapshot
+CWaylandImageDescriptionPreparationPlatform::GetLivenessSnapshot(
+    std::chrono::steady_clock::time_point now,
+    const KODI::VIDEO::OutputImageDescriptionPreparationLivenessThresholds& thresholds) const
+{
+  using namespace KODI::VIDEO;
+  std::unique_lock lock(m_mutex);
+  OutputImageDescriptionPreparationLivenessSnapshot snapshot;
+  snapshot.pendingCallbackCount = m_handoff ? m_handoff->PendingCount() : 0;
+  snapshot.dispatcherProgressSequence = m_livenessDispatcherProgressSequence;
+  const auto owner = m_owner->GetSnapshot();
+  for (const LivenessRecord& source : m_liveness)
+  {
+    const auto elapsed = [now](std::chrono::steady_clock::time_point then)
+    {
+      if (then == std::chrono::steady_clock::time_point{} || now < then)
+        return std::chrono::milliseconds{};
+      return std::chrono::duration_cast<std::chrono::milliseconds>(now - then);
+    };
+    OutputImageDescriptionPreparationLivenessRecord record;
+    record.command = source.command;
+    record.preparedResourceGeneration = source.preparedResourceGeneration;
+    const bool ownerRevokedCurrent =
+        source.preparedResourceGeneration != 0 && source.outstandingPhysicalWork &&
+        source.preparedResourceGeneration == m_currentPreparedResourceGeneration &&
+        m_currentRequest &&
+        (owner.preparedResourceGeneration != source.preparedResourceGeneration ||
+         owner.bindingGeneration != m_currentRequest->bindingGeneration ||
+         owner.surfaceLifetimeToken != m_currentRequest->surfaceLifetimeToken ||
+         owner.revocationGeneration != m_currentRequest->revocationGeneration ||
+         owner.shutdownPending || owner.shutdownComplete);
+    record.state = ownerRevokedCurrent ? OutputImageDescriptionPreparationLivenessState::REVOKED
+                                       : source.state;
+    record.lastProgressCause = source.lastProgressCause;
+    record.progressSequence = source.progressSequence;
+    record.age = elapsed(source.admittedSince);
+    record.sinceLastProgress = elapsed(source.lastProgress);
+    record.outstandingPhysicalWork = source.outstandingPhysicalWork;
+    record.canStillProgress = !IsTerminalLivenessState(record.state);
+    if (record.state == OutputImageDescriptionPreparationLivenessState::FAILED)
+      record.escalation = OutputImageDescriptionPreparationLivenessEscalation::TERMINAL_FAULT;
+    else if (thresholds.IsValid() && record.canStillProgress)
+    {
+      record.escalation = record.sinceLastProgress >= thresholds.stalled
+                              ? OutputImageDescriptionPreparationLivenessEscalation::STALLED
+                          : record.sinceLastProgress >= thresholds.delayed
+                              ? OutputImageDescriptionPreparationLivenessEscalation::DELAYED
+                              : OutputImageDescriptionPreparationLivenessEscalation::NORMAL;
+    }
+    snapshot.operations.emplace_back(std::move(record));
+  }
+  return snapshot;
+}
+
 KODI::VIDEO::OutputImageDescriptionPreparationSubmissionStatus
 CWaylandImageDescriptionPreparationPlatform::Submit(
     const KODI::VIDEO::OutputImageDescriptionPreparationCommand& command)
@@ -215,7 +372,18 @@ CWaylandImageDescriptionPreparationPlatform::Submit(
         return OutputImageDescriptionPreparationSubmissionStatus::DUPLICATE;
       }
 
+      if (m_pendingCommand)
+      {
+        RecordLivenessTransitionLocked(
+            *m_pendingCommand, 0,
+            OutputImageDescriptionPreparationLivenessState::SUPERSEDED,
+            OutputImageDescriptionPreparationProgressCause::AUTHORITY_REVOKED, false);
+      }
       m_pendingCommand = command;
+      RecordLivenessTransitionLocked(command, 0,
+                                     OutputImageDescriptionPreparationLivenessState::QUEUED,
+                                     OutputImageDescriptionPreparationProgressCause::ADMITTED,
+                                     false);
       if (m_currentCommand &&
           !HasSameOutputImageDescriptionPreparationCommand(*m_currentCommand, command))
       {
@@ -343,6 +511,13 @@ CWaylandImageDescriptionPreparationPlatform::TryStartPending()
         std::unique_lock lock(m_mutex);
         m_retirementRequested = true;
         m_currentAuthorized = false;
+        if (m_currentCommand)
+        {
+          RecordLivenessTransitionLocked(
+              *m_currentCommand, m_currentPreparedResourceGeneration,
+              OutputImageDescriptionPreparationLivenessState::RETIRING,
+              OutputImageDescriptionPreparationProgressCause::RETIREMENT_REQUESTED, true);
+        }
       }
       CLog::LogF(LOGDEBUG,
                  "WAYLAND-PREPARATION state=RETIRING request={} resource={} binding={} "
@@ -369,6 +544,13 @@ CWaylandImageDescriptionPreparationPlatform::TryStartPending()
                "physicalComplete=yes",
                command.requestGeneration, currentOwner.preparedResourceGeneration);
     std::unique_lock lock(m_mutex);
+    if (m_currentCommand)
+    {
+      RecordLivenessTransitionLocked(
+          *m_currentCommand, m_currentPreparedResourceGeneration,
+          OutputImageDescriptionPreparationLivenessState::PHYSICALLY_COMPLETED,
+          OutputImageDescriptionPreparationProgressCause::PHYSICAL_COMPLETION, false);
+    }
     ClearCurrentLocked();
   }
 
@@ -427,6 +609,12 @@ CWaylandImageDescriptionPreparationPlatform::TryStartPending()
     m_currentPreparedResourceGeneration = preparedResourceGeneration;
     m_currentAuthorized = !superseded;
     m_retirementRequested = false;
+    RecordLivenessTransitionLocked(
+        command, preparedResourceGeneration,
+        superseded ? OutputImageDescriptionPreparationLivenessState::SUPERSEDED
+                   : OutputImageDescriptionPreparationLivenessState::WAITING_EXTERNAL,
+        OutputImageDescriptionPreparationProgressCause::PHYSICAL_PREPARATION_STARTED,
+        !superseded);
     if (!superseded)
       m_pendingCommand.reset();
   }
@@ -495,6 +683,9 @@ WaylandImageDescriptionCommitResult CWaylandImageDescriptionPreparationPlatform:
     const auto validation = ValidateLocked(event);
     if (validation != WaylandImageDescriptionAuthorityValidation::CURRENT)
     {
+      RecordEventLivenessTransitionLocked(
+          event, OutputImageDescriptionPreparationLivenessState::REVOKED,
+          OutputImageDescriptionPreparationProgressCause::AUTHORITY_REVOKED, true);
       CLog::LogF(LOGDEBUG,
                  "WAYLAND-PREPARATION callback-rejected kind={} validation={} request={} "
                  "resource={} binding={} surface={} revocation={}",
@@ -522,6 +713,13 @@ WaylandImageDescriptionCommitResult CWaylandImageDescriptionPreparationPlatform:
     }
     committer = m_committer.lock();
     command = *m_currentCommand;
+    RecordEventLivenessTransitionLocked(
+        event,
+        event.kind == WaylandImageDescriptionPreparationEventKind::READY
+            ? OutputImageDescriptionPreparationLivenessState::READY
+            : OutputImageDescriptionPreparationLivenessState::FAILED,
+        OutputImageDescriptionPreparationProgressCause::EXTERNAL_CALLBACK,
+        event.kind == WaylandImageDescriptionPreparationEventKind::READY);
   }
 
   if (!committer)
@@ -537,6 +735,21 @@ WaylandImageDescriptionCommitResult CWaylandImageDescriptionPreparationPlatform:
           ? OutputImageDescriptionPreparationFailureDisposition::TERMINAL_PHYSICAL_COMPLETE
           : OutputImageDescriptionPreparationFailureDisposition::CLEANUP_REQUIRED};
   const auto result = committer->Commit(genericEvent, publication);
+  {
+    std::unique_lock lock(m_mutex);
+    RecordEventLivenessTransitionLocked(
+        event,
+        result.status == OutputImageDescriptionPreparationCommitStatus::PUBLISHED ||
+                result.status == OutputImageDescriptionPreparationCommitStatus::UNCHANGED
+            ? (event.kind == WaylandImageDescriptionPreparationEventKind::READY
+                   ? OutputImageDescriptionPreparationLivenessState::READY
+                   : OutputImageDescriptionPreparationLivenessState::FAILED)
+            : OutputImageDescriptionPreparationLivenessState::REVOKED,
+        event.kind == WaylandImageDescriptionPreparationEventKind::READY
+            ? OutputImageDescriptionPreparationProgressCause::READY_PUBLISHED
+            : OutputImageDescriptionPreparationProgressCause::FAILURE_PUBLISHED,
+        event.kind == WaylandImageDescriptionPreparationEventKind::READY);
+  }
   CLog::LogF(LOGINFO,
              "WAYLAND-PREPARATION callback-commit kind={} status={} request={} resource={} "
              "binding={} surface={} revocation={}",

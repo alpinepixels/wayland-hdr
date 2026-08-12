@@ -1933,6 +1933,11 @@ void CVideoPlayer::Process()
     // handle messages send to this thread, like seek or demuxer reset requests
     HandleMessages();
 
+    // This control-thread observation is intentionally independent of the
+    // render-loop reaper. It reports stalled exact lifetimes, but never
+    // changes authority, releases a resource, or wakes a backend.
+    ObserveAsyncOperationLiveness();
+
     if (m_bAbortRequest)
       break;
 
@@ -6134,6 +6139,77 @@ void CVideoPlayer::SetVideoSettings(CVideoSettings& settings)
                                               settings.m_subtitleVerticalPositionSave);
   m_VideoPlayerVideo->EnableSubtitle(settings.m_SubtitleOn);
   m_VideoPlayerVideo->SetSubtitleDelay(static_cast<int>(-settings.m_SubtitleDelay * DVD_TIME_BASE));
+}
+
+void CVideoPlayer::ObserveAsyncOperationLiveness()
+{
+  using namespace std::chrono_literals;
+  const auto now = std::chrono::steady_clock::now();
+  const CRenderManager::RetirementLivenessThresholds retirementThresholds{5s, 15s, 30s};
+  const KODI::VIDEO::OutputImageDescriptionPreparationLivenessThresholds preparationThresholds{
+      5s, 30s};
+
+  const auto retirement =
+      m_renderManager.GetRetirementLivenessSnapshot(now, retirementThresholds);
+  std::unordered_set<std::string> liveRetirements;
+  for (const auto& record : retirement.retiring)
+  {
+    const std::string key = record.handle.ToString();
+    liveRetirements.emplace(key);
+    if (record.escalation == CRenderManager::RetirementLivenessEscalation::NORMAL)
+      continue;
+
+    const int escalation = static_cast<int>(record.escalation);
+    const auto previous = m_retirementLivenessEscalations.find(key);
+    if (previous == m_retirementLivenessEscalations.cend() || previous->second != escalation)
+    {
+      m_retirementLivenessEscalations[key] = escalation;
+      CLog::LogF(
+          LOGWARNING,
+          "ASYNC-LIVENESS retirement escalation={} handle={} identity={}:{}:{} ageMs={} "
+          "sinceProgressMs={} polls={} lastReleaseStatus={} physicalPending={}",
+          escalation, key, record.identity.epoch, record.identity.sequence,
+          record.identity.timelineGeneration, record.age.count(), record.sinceLastProgress.count(),
+          record.releasePollCount, static_cast<int>(record.lastReleaseStatus),
+          record.waitingForPhysicalCompletion);
+    }
+  }
+  std::erase_if(m_retirementLivenessEscalations,
+                [&liveRetirements](const auto& entry)
+                { return !liveRetirements.contains(entry.first); });
+
+  const auto preparation = m_renderManager.GetOutputImageDescriptionPreparationLivenessSnapshot(
+      now, preparationThresholds);
+  std::unordered_set<uint64_t> livePreparations;
+  for (const auto& record : preparation.operations)
+  {
+    if (record.preparedResourceGeneration != 0)
+      livePreparations.emplace(record.preparedResourceGeneration);
+    if (record.escalation ==
+        KODI::VIDEO::OutputImageDescriptionPreparationLivenessEscalation::NORMAL)
+    {
+      continue;
+    }
+
+    const int escalation = static_cast<int>(record.escalation);
+    const auto previous =
+        m_preparationLivenessEscalations.find(record.preparedResourceGeneration);
+    if (previous == m_preparationLivenessEscalations.cend() || previous->second != escalation)
+    {
+      m_preparationLivenessEscalations[record.preparedResourceGeneration] = escalation;
+      CLog::LogF(
+          LOGWARNING,
+          "ASYNC-LIVENESS preparation escalation={} request={} resource={} state={} ageMs={} "
+          "sinceProgressMs={} progress={} callbacksPending={} physicalPending={}",
+          escalation, record.command.requestGeneration, record.preparedResourceGeneration,
+          static_cast<int>(record.state), record.age.count(), record.sinceLastProgress.count(),
+          record.progressSequence, preparation.pendingCallbackCount, record.outstandingPhysicalWork);
+
+    }
+  }
+  std::erase_if(m_preparationLivenessEscalations,
+                [&livePreparations](const auto& entry)
+                { return !livePreparations.contains(entry.first); });
 }
 
 void CVideoPlayer::FrameMove()

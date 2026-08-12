@@ -8,6 +8,7 @@
 
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <deque>
 #include <memory>
 #include <utility>
@@ -16,6 +17,7 @@
 
 using namespace KODI::VIDEO;
 using namespace KODI::WINDOWING::WAYLAND;
+using namespace std::chrono_literals;
 
 namespace
 {
@@ -1080,4 +1082,40 @@ TEST(TestWaylandImageDescriptionPreparationPlatform,
   EXPECT_EQ(snapshot.currentRequest->outputLifetimeGeneration, output.outputLifetimeGeneration);
   EXPECT_EQ(snapshot.currentRequest->preparedResourceGeneration, 0U);
   EXPECT_TRUE(SameActivationAuthorization(snapshot.currentRequest->authorization, authorization));
+}
+
+TEST(TestWaylandImageDescriptionPreparationPlatform,
+     LivenessSnapshotTracksExternalCallbackWithoutObservationProgress)
+{
+  PlatformFixture fixture;
+  const auto command = Command(61);
+  ASSERT_EQ(fixture.platform->Submit(command),
+            OutputImageDescriptionPreparationSubmissionStatus::ACCEPTED);
+  fixture.executor->ExecuteAll();
+
+  const auto origin = std::chrono::steady_clock::now();
+  const OutputImageDescriptionPreparationLivenessThresholds thresholds{10ms, 20ms};
+  const auto waiting = fixture.platform->GetLivenessSnapshot(origin + 5ms, thresholds);
+  ASSERT_EQ(waiting.operations.size(), 1U);
+  EXPECT_EQ(waiting.operations.front().state,
+            OutputImageDescriptionPreparationLivenessState::WAITING_EXTERNAL);
+  EXPECT_TRUE(waiting.operations.front().canStillProgress);
+  EXPECT_TRUE(waiting.operations.front().outstandingPhysicalWork);
+  const auto progressSequence = waiting.operations.front().progressSequence;
+
+  const auto observedAgain = fixture.platform->GetLivenessSnapshot(origin + 25ms, thresholds);
+  ASSERT_EQ(observedAgain.operations.size(), 1U);
+  EXPECT_EQ(observedAgain.operations.front().progressSequence, progressSequence);
+  EXPECT_EQ(observedAgain.operations.front().escalation,
+            OutputImageDescriptionPreparationLivenessEscalation::STALLED);
+
+  ASSERT_EQ(fixture.backend.resources.size(), 1U);
+  ASSERT_EQ(fixture.backend.resources.front()->Ready(),
+            WaylandImageDescriptionCallbackResult::ACCEPTED);
+  ASSERT_EQ(fixture.platform->ProcessEvents(4), 1U);
+  const auto ready = fixture.platform->GetLivenessSnapshot(std::chrono::steady_clock::now(),
+                                                            thresholds);
+  ASSERT_EQ(ready.operations.size(), 1U);
+  EXPECT_EQ(ready.operations.front().state, OutputImageDescriptionPreparationLivenessState::READY);
+  EXPECT_GT(ready.operations.front().progressSequence, progressSequence);
 }

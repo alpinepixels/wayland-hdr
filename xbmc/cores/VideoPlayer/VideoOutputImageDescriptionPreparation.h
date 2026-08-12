@@ -8,8 +8,10 @@
 #include "VideoOutputPreparationCollector.h"
 #include "VideoColorRenderExecution.h"
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 #include <memory>
 
 namespace KODI::VIDEO
@@ -203,6 +205,77 @@ struct OutputImageDescriptionPreparationCommitResult
   OutputPreparationPublicationResult publicationResult;
 };
 
+// Phase-9 observation only. These states describe whether one exact output
+// preparation can still make its next legitimate transition; they neither
+// grant output authority nor perform physical cleanup.
+enum class OutputImageDescriptionPreparationLivenessState
+{
+  QUEUED,
+  PREPARING,
+  WAITING_EXTERNAL,
+  READY,
+  RETIRING,
+  PHYSICALLY_COMPLETED,
+  FAILED,
+  REVOKED,
+  SUPERSEDED,
+};
+
+enum class OutputImageDescriptionPreparationProgressCause
+{
+  ADMITTED,
+  PHYSICAL_PREPARATION_STARTED,
+  EXTERNAL_CALLBACK,
+  READY_PUBLISHED,
+  FAILURE_PUBLISHED,
+  RETIREMENT_REQUESTED,
+  PHYSICAL_COMPLETION,
+  AUTHORITY_REVOKED,
+};
+
+struct OutputImageDescriptionPreparationLivenessThresholds
+{
+  std::chrono::milliseconds delayed{};
+  std::chrono::milliseconds stalled{};
+
+  [[nodiscard]] bool IsValid() const noexcept
+  {
+    return delayed.count() > 0 && delayed <= stalled;
+  }
+};
+
+enum class OutputImageDescriptionPreparationLivenessEscalation
+{
+  NORMAL,
+  DELAYED,
+  STALLED,
+  TERMINAL_FAULT,
+};
+
+struct OutputImageDescriptionPreparationLivenessRecord
+{
+  OutputImageDescriptionPreparationCommand command;
+  uint64_t preparedResourceGeneration{0};
+  OutputImageDescriptionPreparationLivenessState state{
+      OutputImageDescriptionPreparationLivenessState::QUEUED};
+  OutputImageDescriptionPreparationProgressCause lastProgressCause{
+      OutputImageDescriptionPreparationProgressCause::ADMITTED};
+  uint64_t progressSequence{0};
+  std::chrono::milliseconds age{};
+  std::chrono::milliseconds sinceLastProgress{};
+  bool outstandingPhysicalWork{false};
+  bool canStillProgress{false};
+  OutputImageDescriptionPreparationLivenessEscalation escalation{
+      OutputImageDescriptionPreparationLivenessEscalation::NORMAL};
+};
+
+struct OutputImageDescriptionPreparationLivenessSnapshot
+{
+  std::vector<OutputImageDescriptionPreparationLivenessRecord> operations;
+  size_t pendingCallbackCount{0};
+  uint64_t dispatcherProgressSequence{0};
+};
+
 class IOutputImageDescriptionPreparationCommitter
 {
 public:
@@ -222,6 +295,14 @@ public:
   [[nodiscard]] virtual OutputImageDescriptionPreparationSubmissionStatus Submit(
       const OutputImageDescriptionPreparationCommand& command) = 0;
   virtual size_t ProcessEvents(size_t maximumEvents) = 0;
+  // A read-only health view for the independent Phase-9 observer. Platforms
+  // without asynchronous preparation may return the empty default snapshot.
+  [[nodiscard]] virtual OutputImageDescriptionPreparationLivenessSnapshot GetLivenessSnapshot(
+      std::chrono::steady_clock::time_point,
+      const OutputImageDescriptionPreparationLivenessThresholds&) const
+  {
+    return {};
+  }
 };
 
 } // namespace KODI::VIDEO

@@ -866,6 +866,7 @@ public:
         request, expectedQualificationGeneration);
   }
 
+
   static size_t OutputShadowPendingCount(CRenderManager& manager)
   {
     std::unique_lock lock(manager.m_outputShadowMutex);
@@ -1063,11 +1064,52 @@ public:
 
   static void SetRetiring(CRenderManager& manager, const CRenderManager::PresentationFrame& frame)
   {
-    manager.m_slots[frame.handle.index].state = CRenderManager::RenderSlotState::RETIRING;
-    manager.m_slots[frame.handle.index].presentation = frame;
-    manager.m_slots[frame.handle.index].retirementReason =
+    auto& slot = manager.m_slots[frame.handle.index];
+    slot.state = CRenderManager::RenderSlotState::RETIRING;
+    slot.presentation = frame;
+    slot.retirementReason =
         CRenderManager::RendererRetirementReason::PRESENTATION_SUPERSEDED;
+    const auto now = std::chrono::steady_clock::now();
+    slot.retiringSince = now;
+    slot.lastStatusChange = now;
+    slot.lastProgress = now;
+    slot.lastReleasePoll = {};
+    slot.releasePollCount = 0;
+    slot.progressSequence = 1;
+    slot.lastReleaseStatus = RendererReleaseStatus::PENDING;
+    slot.hasReleaseStatus = false;
     manager.m_backendHandles[frame.handle.index] = frame.handle;
+  }
+
+  static CRenderManager::RetirementLivenessSnapshot RetirementLiveness(
+      const CRenderManager& manager,
+      std::chrono::steady_clock::time_point now,
+      const CRenderManager::RetirementLivenessThresholds& thresholds)
+  {
+    return manager.GetRetirementLivenessSnapshot(now, thresholds);
+  }
+
+  static void SetRetirementLivenessTimes(CRenderManager& manager,
+                                         const RenderFrameHandle& handle,
+                                         std::chrono::steady_clock::time_point retiringSince,
+                                         std::chrono::steady_clock::time_point lastProgress,
+                                         std::chrono::steady_clock::time_point lastPoll)
+  {
+    auto& slot = manager.m_slots[handle.index];
+    ASSERT_EQ(slot.state, CRenderManager::RenderSlotState::RETIRING);
+    ASSERT_TRUE(slot.presentation.has_value());
+    ASSERT_EQ(slot.presentation->handle, handle);
+    slot.retiringSince = retiringSince;
+    slot.lastProgress = lastProgress;
+    slot.lastReleasePoll = lastPoll;
+  }
+
+  static bool RecordReleasePoll(CRenderManager& manager,
+                                const Frame& frame,
+                                RendererReleaseStatus status,
+                                std::chrono::steady_clock::time_point now)
+  {
+    return manager.RecordRetirementReleasePollLocked(frame, status, now);
   }
 
   static void SetCurrent(CRenderManager& manager, const CRenderManager::PresentationFrame& frame)
@@ -2096,8 +2138,16 @@ public:
 
   size_t ProcessEvents(size_t) override { return 0; }
 
+  KODI::VIDEO::OutputImageDescriptionPreparationLivenessSnapshot GetLivenessSnapshot(
+      std::chrono::steady_clock::time_point,
+      const KODI::VIDEO::OutputImageDescriptionPreparationLivenessThresholds&) const override
+  {
+    return liveness;
+  }
+
   std::weak_ptr<KODI::VIDEO::IOutputImageDescriptionPreparationCommitter> m_committer;
   std::vector<KODI::VIDEO::OutputImageDescriptionPreparationCommand> commands;
+  KODI::VIDEO::OutputImageDescriptionPreparationLivenessSnapshot liveness;
 };
 
 void ExpectOwnershipContainment(CRenderManager& manager)
@@ -11613,5 +11663,124 @@ TEST(TestRenderManagerOutputImageDescriptionPreparation,
   const auto committed = manager.CommitOutputImageDescriptionPreparation(event, publication);
   EXPECT_EQ(committed.status, OutputImageDescriptionPreparationCommitStatus::PUBLISHED);
   EXPECT_FALSE(CTestRenderManagerFlushAccess::AcceptedOutputPreparation(manager));
+  manager.SetOutputImageDescriptionPreparationPlatform({});
+}
+
+TEST(TestRenderManagerLiveness, PendingReleaseRecordsExactPollWithoutManufacturingProgress)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  const auto frame = CTestRenderManagerFlushAccess::MakeFrame(1, 9001);
+  CTestRenderManagerFlushAccess::SetRetiring(manager, frame);
+  const auto origin = std::chrono::steady_clock::time_point{} + 1s;
+  CTestRenderManagerFlushAccess::SetRetirementLivenessTimes(manager, frame.handle, origin, origin,
+                                                             origin);
+  const CRenderManager::RetirementLivenessThresholds thresholds{10ms, 20ms, 30ms};
+
+  const auto initial = CTestRenderManagerFlushAccess::RetirementLiveness(manager, origin + 5ms,
+                                                                           thresholds);
+  ASSERT_EQ(initial.retiring.size(), 1U);
+  EXPECT_EQ(initial.retiring.front().progressSequence, 1U);
+  EXPECT_EQ(initial.retiring.front().releasePollCount, 0U);
+  EXPECT_EQ(initial.retiring.front().escalation,
+            CRenderManager::RetirementLivenessEscalation::NORMAL);
+
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::RecordReleasePoll(
+      manager, frame, RendererReleaseStatus::PENDING, origin + 15ms));
+  const auto afterPoll = CTestRenderManagerFlushAccess::RetirementLiveness(manager, origin + 25ms,
+                                                                             thresholds);
+  ASSERT_EQ(afterPoll.retiring.size(), 1U);
+  EXPECT_EQ(afterPoll.retiring.front().releasePollCount, 1U);
+  EXPECT_EQ(afterPoll.retiring.front().progressSequence, 1U);
+  EXPECT_TRUE(afterPoll.retiring.front().hasReleaseStatus);
+  EXPECT_EQ(afterPoll.retiring.front().lastReleaseStatus, RendererReleaseStatus::PENDING);
+  EXPECT_EQ(afterPoll.retiring.front().escalation,
+            CRenderManager::RetirementLivenessEscalation::STARVATION_RISK);
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsRetiring(manager, frame.handle));
+}
+
+TEST(TestRenderManagerLiveness, PredecessorProgressDoesNotRefreshSuccessorLiveness)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  const auto predecessor = CTestRenderManagerFlushAccess::MakeFrame(1, 9002);
+  CTestRenderManagerFlushAccess::SetRetiring(manager, predecessor);
+  const auto origin = std::chrono::steady_clock::time_point{} + 1s;
+  CTestRenderManagerFlushAccess::SetRetirementLivenessTimes(manager, predecessor.handle, origin,
+                                                             origin, origin);
+  // Reuse the physical slot for the successor lifetime. The stale predecessor
+  // poll must fail its exact handle/identity validation and cannot update the
+  // successor's liveness evidence.
+  const auto successor = CTestRenderManagerFlushAccess::MakeFrame(1, 9003);
+  CTestRenderManagerFlushAccess::SetRetiring(manager, successor);
+  CTestRenderManagerFlushAccess::SetRetirementLivenessTimes(manager, successor.handle,
+                                                             origin + 5ms, origin + 5ms,
+                                                             origin + 5ms);
+  const CRenderManager::RetirementLivenessThresholds thresholds{10ms, 20ms, 30ms};
+
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::RecordReleasePoll(
+      manager, predecessor, RendererReleaseStatus::PENDING, origin + 20ms));
+
+  const auto health = CTestRenderManagerFlushAccess::RetirementLiveness(manager, origin + 40ms,
+                                                                          thresholds);
+  ASSERT_EQ(health.retiring.size(), 1U);
+  const auto& successorRecord = health.retiring.front();
+  EXPECT_EQ(successorRecord.handle, successor.handle);
+  EXPECT_EQ(successorRecord.releasePollCount, 0U);
+  EXPECT_EQ(successorRecord.progressSequence, 1U);
+}
+
+TEST(TestRenderManagerLiveness, TerminalBackendFaultIsVisibleWithoutPhysicalRelease)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  const auto frame = CTestRenderManagerFlushAccess::MakeFrame(1, 9004);
+  CTestRenderManagerFlushAccess::SetRetiring(manager, frame);
+  const auto origin = std::chrono::steady_clock::time_point{} + 1s;
+  CTestRenderManagerFlushAccess::SetRetirementLivenessTimes(manager, frame.handle, origin, origin,
+                                                             origin);
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::RecordReleasePoll(
+      manager, frame, RendererReleaseStatus::SYNC_ERROR, origin + 1ms));
+
+  const auto health = CTestRenderManagerFlushAccess::RetirementLiveness(
+      manager, origin + 2ms, {10ms, 20ms, 30ms});
+  ASSERT_EQ(health.retiring.size(), 1U);
+  EXPECT_EQ(health.retiring.front().escalation,
+            CRenderManager::RetirementLivenessEscalation::TERMINAL_FAULT);
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsRetiring(manager, frame.handle));
+}
+
+TEST(TestRenderManagerLiveness, ExactPhysicalCompletionIsTerminalAndDoesNotLeaveAsyncLiveness)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  const auto frame = CTestRenderManagerFlushAccess::MakeFrame(1, 9005);
+  CTestRenderManagerFlushAccess::SetRetiring(manager, frame);
+
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::CompleteRetirement(manager, frame));
+
+  const auto health = CTestRenderManagerFlushAccess::RetirementLiveness(
+      manager, std::chrono::steady_clock::now(), {10ms, 20ms, 30ms});
+  EXPECT_TRUE(health.retiring.empty());
+  EXPECT_EQ(health.completionSequence, 1U);
+  EXPECT_TRUE(health.hasExactCompletion);
+  EXPECT_EQ(health.lastExactCompletionStatus, RendererReleaseStatus::RELEASED);
+  EXPECT_EQ(health.freeSlotCount, 1U);
+}
+
+TEST(TestRenderManagerLiveness, PreparationHealthIsReadOnlyForwardedFromPlatform)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  auto platform = std::make_shared<CRecordingOutputImageDescriptionPreparationPlatform>();
+  platform->liveness.pendingCallbackCount = 3;
+  platform->liveness.dispatcherProgressSequence = 7;
+  manager.SetOutputImageDescriptionPreparationPlatform(platform);
+
+  const auto snapshot = manager.GetOutputImageDescriptionPreparationLivenessSnapshot(
+      std::chrono::steady_clock::now(), {10ms, 20ms});
+  EXPECT_EQ(snapshot.pendingCallbackCount, 3U);
+  EXPECT_EQ(snapshot.dispatcherProgressSequence, 7U);
+  EXPECT_TRUE(snapshot.operations.empty());
   manager.SetOutputImageDescriptionPreparationPlatform({});
 }

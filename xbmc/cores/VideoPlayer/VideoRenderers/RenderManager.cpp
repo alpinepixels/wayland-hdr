@@ -678,6 +678,20 @@ void CRenderManager::SetOutputImageDescriptionPreparationPlatform(
     DispatchOutputImageDescriptionPreparation(*command);
 }
 
+KODI::VIDEO::OutputImageDescriptionPreparationLivenessSnapshot
+CRenderManager::GetOutputImageDescriptionPreparationLivenessSnapshot(
+    std::chrono::steady_clock::time_point now,
+    const KODI::VIDEO::OutputImageDescriptionPreparationLivenessThresholds& thresholds) const
+{
+  std::shared_ptr<KODI::VIDEO::IOutputImageDescriptionPreparationPlatform> platform;
+  {
+    std::unique_lock lock(m_outputImageDescriptionPreparationPlatformMutex);
+    platform = m_outputImageDescriptionPreparationPlatform.lock();
+  }
+  return platform ? platform->GetLivenessSnapshot(now, thresholds)
+                  : KODI::VIDEO::OutputImageDescriptionPreparationLivenessSnapshot{};
+}
+
 void CRenderManager::DispatchOutputImageDescriptionPreparation(
     const KODI::VIDEO::OutputImageDescriptionPreparationCommand& command)
 {
@@ -1378,6 +1392,7 @@ bool CRenderManager::IsPresenting()
 void CRenderManager::FrameMove()
 {
   bool firstFrame = false;
+  const auto reaperNow = std::chrono::steady_clock::now();
   UpdateResolution();
 
   {
@@ -1410,6 +1425,8 @@ void CRenderManager::FrameMove()
   {
     std::unique_lock lock2(m_presentlock);
     ++m_frameMoveCount;
+    ++m_retirementReaperHeartbeatSequence;
+    m_lastRetirementReaperHeartbeat = reaperNow;
 
     if (m_queued.empty())
     {
@@ -1565,6 +1582,9 @@ void CRenderManager::FrameMove()
       }
 
       RenderSlotRecord& slot = m_slots[handle.index];
+
+      static_cast<void>(RecordRetirementReleasePollLocked(
+          *current, attempt.status, std::chrono::steady_clock::now()));
 
       const auto logRelease =
           [&](int level, const char* action)
@@ -5185,6 +5205,23 @@ CRenderManager::BufferWaitOutcome CRenderManager::WaitForBuffer(
     {
       CLog::LogF(LOGWARNING, "timed out after {} ms waiting for a render buffer: {}",
                  timeout.count(), GetRenderBufferState());
+      // The timeout is diagnostic only: unresolved backend-retained lifetimes
+      // remain RETIRING. Correlate the exact oldest records so the independent
+      // Phase-9 observer and a user-visible producer stall have the same
+      // generation-qualified evidence.
+      const auto liveness = BuildRetirementLivenessSnapshotLocked(
+          std::chrono::steady_clock::now(), {});
+      for (const RetirementLivenessRecord& record : liveness.retiring)
+      {
+        CLog::LogF(
+            LOGWARNING,
+            "ASYNC-LIVENESS wait-for-buffer handle={} identity={}:{}:{} ageMs={} "
+            "sinceProgressMs={} polls={} lastReleaseStatus={} physicalPending={}",
+            record.handle.ToString(), record.identity.epoch, record.identity.sequence,
+            record.identity.timelineGeneration, record.age.count(),
+            record.sinceLastProgress.count(), record.releasePollCount,
+            static_cast<int>(record.lastReleaseStatus), record.waitingForPhysicalCompletion);
+      }
 
       return {BufferWaitResult::TIMEOUT, {}, GetResourceSnapshotLocked()};
     }
@@ -6467,6 +6504,129 @@ std::optional<int> CRenderManager::FindFreeSlotIndex() const
   return std::nullopt;
 }
 
+CRenderManager::RetirementLivenessSnapshot CRenderManager::GetRetirementLivenessSnapshot(
+    std::chrono::steady_clock::time_point now,
+    const RetirementLivenessThresholds& thresholds) const
+{
+  std::unique_lock lock(m_presentlock);
+  return BuildRetirementLivenessSnapshotLocked(now, thresholds);
+}
+
+CRenderManager::RetirementLivenessSnapshot
+CRenderManager::BuildRetirementLivenessSnapshotLocked(
+    std::chrono::steady_clock::time_point now,
+    const RetirementLivenessThresholds& thresholds) const
+{
+  RetirementLivenessSnapshot snapshot;
+  snapshot.freeSlotCount = static_cast<size_t>(CountSlots(RenderSlotState::FREE));
+  snapshot.reaperHeartbeatSequence = m_retirementReaperHeartbeatSequence;
+  snapshot.completionSequence = m_retirementCompletionSequence;
+  snapshot.lastExactCompletionStatus = m_lastExactRetirementCompletionStatus;
+  snapshot.hasExactCompletion = m_hasExactRetirementCompletion;
+
+  const auto elapsed = [now](std::chrono::steady_clock::time_point then)
+  {
+    if (then == std::chrono::steady_clock::time_point{} || now < then)
+      return std::chrono::milliseconds{};
+    return std::chrono::duration_cast<std::chrono::milliseconds>(now - then);
+  };
+  snapshot.sinceLastReaperHeartbeat = elapsed(m_lastRetirementReaperHeartbeat);
+  snapshot.sinceLastExactCompletion = elapsed(m_lastExactRetirementCompletion);
+
+  for (int index = 1; index < m_QueueSize; ++index)
+  {
+    const RenderSlotRecord& slot = m_slots[index];
+    if (slot.state != RenderSlotState::RETIRING || !slot.presentation)
+      continue;
+
+    const PresentationFrame& frame = *slot.presentation;
+    if (!frame.handle.HasGeneration() || m_backendHandles[index] != frame.handle)
+      continue;
+
+    RetirementLivenessRecord record;
+    record.handle = frame.handle;
+    record.identity = frame.identity;
+    record.retirementReason = slot.retirementReason;
+    record.age = elapsed(slot.retiringSince);
+    record.sinceLastProgress = elapsed(slot.lastProgress);
+    record.sinceLastReleasePoll = elapsed(slot.lastReleasePoll);
+    record.releasePollCount = slot.releasePollCount;
+    record.progressSequence = slot.progressSequence;
+    record.lastReleaseStatus = slot.lastReleaseStatus;
+    record.hasReleaseStatus = slot.hasReleaseStatus;
+    record.waitingForPhysicalCompletion =
+        frame.submissionDisposition == RendererSubmissionDisposition::BACKEND_RETAINED &&
+        slot.physicallyCompletedGeneration != frame.handle.generation;
+    record.escalation = ClassifyRetirementLiveness(slot, now, thresholds);
+    snapshot.retiring.emplace_back(std::move(record));
+  }
+
+  return snapshot;
+}
+
+CRenderManager::RetirementLivenessEscalation CRenderManager::ClassifyRetirementLiveness(
+    const RenderSlotRecord& slot,
+    std::chrono::steady_clock::time_point now,
+    const RetirementLivenessThresholds& thresholds)
+{
+  if (slot.hasReleaseStatus &&
+      (slot.lastReleaseStatus == RendererReleaseStatus::STALE_HANDLE ||
+       slot.lastReleaseStatus == RendererReleaseStatus::INVALID_HANDLE ||
+       slot.lastReleaseStatus == RendererReleaseStatus::SYNC_ERROR ||
+       slot.lastReleaseStatus == RendererReleaseStatus::BACKEND_ERROR))
+  {
+    return RetirementLivenessEscalation::TERMINAL_FAULT;
+  }
+
+  if (!thresholds.IsValid() || slot.lastProgress == std::chrono::steady_clock::time_point{} ||
+      now < slot.lastProgress)
+  {
+    return RetirementLivenessEscalation::NORMAL;
+  }
+
+  const auto age = std::chrono::duration_cast<std::chrono::milliseconds>(now - slot.lastProgress);
+  if (age >= thresholds.stalled)
+    return RetirementLivenessEscalation::STALLED;
+  if (age >= thresholds.starvationRisk)
+    return RetirementLivenessEscalation::STARVATION_RISK;
+  if (age >= thresholds.delayed)
+    return RetirementLivenessEscalation::DELAYED;
+  return RetirementLivenessEscalation::NORMAL;
+}
+
+bool CRenderManager::RecordRetirementReleasePollLocked(
+    const PresentationFrame& frame,
+    RendererReleaseStatus status,
+    std::chrono::steady_clock::time_point now)
+{
+  const RenderFrameHandle& handle = frame.handle;
+  if (!handle.QueueIndexValid(m_QueueSize) || !handle.HasGeneration())
+    return false;
+
+  RenderSlotRecord& slot = m_slots[handle.index];
+  if (slot.state != RenderSlotState::RETIRING || !slot.presentation ||
+      slot.presentation->handle != handle || slot.presentation->identity.epoch != frame.identity.epoch ||
+      slot.presentation->identity.sequence != frame.identity.sequence ||
+      slot.presentation->identity.timelineGeneration != frame.identity.timelineGeneration ||
+      m_backendHandles[handle.index] != handle)
+  {
+    return false;
+  }
+
+  // A backend poll is observation, not progress. It updates poll/status
+  // evidence but only creation and exact terminal completion advance the
+  // liveness progress sequence.
+  slot.lastReleasePoll = now;
+  ++slot.releasePollCount;
+  if (!slot.hasReleaseStatus || slot.lastReleaseStatus != status)
+  {
+    slot.lastReleaseStatus = status;
+    slot.lastStatusChange = now;
+    slot.hasReleaseStatus = true;
+  }
+  return true;
+}
+
 CRenderManager::PresentationResourceSnapshot CRenderManager::GetResourceSnapshotLocked() const
 {
   PresentationResourceSnapshot snapshot;
@@ -6712,6 +6872,14 @@ void CRenderManager::CommitSlotTransition(const PresentationFrame& frame,
     slot.physicallyCompletedGeneration = 0;
     slot.retireRequestedLogged = false;
     slot.retirePendingLogged = false;
+    slot.retiringSince = {};
+    slot.lastReleasePoll = {};
+    slot.lastStatusChange = {};
+    slot.lastProgress = {};
+    slot.releasePollCount = 0;
+    slot.progressSequence = 0;
+    slot.lastReleaseStatus = RendererReleaseStatus::PENDING;
+    slot.hasReleaseStatus = false;
   }
   else
   {
@@ -6783,6 +6951,15 @@ void CRenderManager::CommitSlotRetirement(const PresentationFrame& frame,
   slot.retirementReason = reason;
   slot.retirementNotificationPending = true;
   slot.physicallyCompletedGeneration = 0;
+  const auto now = std::chrono::steady_clock::now();
+  slot.retiringSince = now;
+  slot.lastReleasePoll = {};
+  slot.lastStatusChange = now;
+  slot.lastProgress = now;
+  slot.releasePollCount = 0;
+  ++slot.progressSequence;
+  slot.lastReleaseStatus = RendererReleaseStatus::PENDING;
+  slot.hasReleaseStatus = false;
 
   CLog::LogF(
       LOGDEBUG,
@@ -7474,6 +7651,10 @@ bool CRenderManager::ReleaseRetiringFrame(const PresentationFrame& frame)
   // Exact physical completion is committed as one authoritative ownership
   // transaction. A slot must never become reusable while compatibility
   // backend identity still names the retiring generation.
+  ++m_retirementCompletionSequence;
+  m_lastExactRetirementCompletion = std::chrono::steady_clock::now();
+  m_lastExactRetirementCompletionStatus = RendererReleaseStatus::RELEASED;
+  m_hasExactRetirementCompletion = true;
   m_backendHandles[handle.index] = {};
   CommitSlotTransition(frame, RenderSlotState::FREE);
 
