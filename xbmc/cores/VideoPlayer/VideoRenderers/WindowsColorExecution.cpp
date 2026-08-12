@@ -186,6 +186,57 @@ WindowsColorExecutionResult ResolveWindowsQualifiedColorExecution(
                  processing.colorMap.toneMapMethod, processing.colorMap.toneMapParameter});
 }
 
+RendererQualifiedExecutionAdmission AdmitWindowsQualifiedExecution(
+    const VideoColorRenderRequest& request,
+    const VideoOutputColorState& submittedOutput,
+    uint64_t rendererExecutionGeneration)
+{
+  if (!request.IsGenerationQualified())
+    return RejectRendererQualifiedExecution(request,
+                                            RendererQualifiedExecutionRejection::INVALID_REQUEST);
+
+  if (rendererExecutionGeneration == 0 ||
+      request.rendererExecutionGeneration != rendererExecutionGeneration)
+  {
+    return RejectRendererQualifiedExecution(
+        request, RendererQualifiedExecutionRejection::STALE_RENDERER_GENERATION);
+  }
+
+  if (request.execution == ColorExecutionDisposition::SAFE_FALLBACK)
+  {
+    return RejectRendererQualifiedExecution(
+        request, RendererQualifiedExecutionRejection::FALLBACK_NOT_AUTHORIZED);
+  }
+  if (request.execution != ColorExecutionDisposition::QUALIFIED)
+  {
+    return RejectRendererQualifiedExecution(
+        request, RendererQualifiedExecutionRejection::UNSUPPORTED_PROCESSING);
+  }
+
+  const auto execution = ResolveWindowsQualifiedColorExecution(
+      request, submittedOutput, request.handle, request.identity);
+  if (!execution.IsAccepted())
+  {
+    return RejectRendererQualifiedExecution(
+        request,
+        execution.status == WindowsColorExecutionStatus::INVALID_REQUEST ||
+                execution.status == WindowsColorExecutionStatus::INVALID_OUTPUT ||
+                execution.status == WindowsColorExecutionStatus::SIGNAL_REQUEST_MISMATCH
+            ? RendererQualifiedExecutionRejection::INVALID_REQUEST
+            : RendererQualifiedExecutionRejection::UNSUPPORTED_PROCESSING);
+  }
+
+  if (!ResolveWindowsColorExecutionIntent(*execution.plan).IsAccepted())
+  {
+    return RejectRendererQualifiedExecution(
+        request, RendererQualifiedExecutionRejection::UNSUPPORTED_PROCESSING);
+  }
+
+  return {RendererQualifiedExecutionDisposition::EXACT_EXECUTION,
+          RendererQualifiedExecutionRejection::NONE, request.identity, request.handle,
+          request.rendererGeneration, request.rendererExecutionGeneration};
+}
+
 WindowsColorExecutionIntentResult ResolveWindowsColorExecutionIntent(
     const WindowsColorExecutionPlan& plan)
 {
@@ -264,6 +315,8 @@ WindowsColorExecutionBindingStatus WindowsColorExecutionBindings::Bind(
   }
   if (!binding.identity.IsPresentationAdmissible())
     return WindowsColorExecutionBindingStatus::INVALID_IDENTITY;
+  if ((binding.rendererGeneration == 0) != (binding.rendererExecutionGeneration == 0))
+    return WindowsColorExecutionBindingStatus::INVALID_PLAN;
   if (!IsBindingPlanValid(binding.plan))
     return WindowsColorExecutionBindingStatus::INVALID_PLAN;
 
@@ -276,7 +329,9 @@ WindowsColorExecutionBindingStatus WindowsColorExecutionBindings::Bind(
 }
 
 std::optional<WindowsColorExecutionPlan> WindowsColorExecutionBindings::Lookup(
-    const RenderFrameHandle& handle, const VideoPictureIdentity& identity) const
+    const RenderFrameHandle& handle,
+    const VideoPictureIdentity& identity,
+    uint64_t rendererExecutionGeneration) const
 {
   if (!handle.QueueIndexValid(static_cast<int>(m_bindings.size())) || !handle.HasGeneration() ||
       !identity.IsPresentationAdmissible())
@@ -287,6 +342,11 @@ std::optional<WindowsColorExecutionPlan> WindowsColorExecutionBindings::Lookup(
   const auto& current = m_bindings[handle.index];
   if (!current || current->handle != handle || !HasSameIdentity(current->identity, identity))
     return std::nullopt;
+  if (current->rendererExecutionGeneration != 0 &&
+      current->rendererExecutionGeneration != rendererExecutionGeneration)
+  {
+    return std::nullopt;
+  }
 
   return current->plan;
 }

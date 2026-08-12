@@ -74,6 +74,7 @@ protected:
 class CRenderManager
 {
   friend class CTestRenderManagerFlushAccess;
+  friend class CTestRendererExecutionGenerationAccess;
   friend class CVideoPlayer;
 
 public:
@@ -132,6 +133,7 @@ public:
     INVALID_SOURCE_COLOR_STATE,
     STALE_COLOR_POLICY,
     COLOR_POLICY_REJECTED,
+    QUALIFIED_EXECUTION_REJECTED,
     INCONSISTENT_COLOR_POLICY,
     INVALID_COLOR_RENDER_REQUEST,
     STALE_RESERVATION,
@@ -461,8 +463,12 @@ protected:
   bool ValidateRendererLifecycleThread() const;
   bool DeleteRendererWithLifecycleAuthority(bool isProcessThread);
   bool SetRendererForLifecycleTest(CBaseRenderer* renderer, bool isProcessThread);
+  uint64_t PublishRendererExecutionLifetimeLocked(CBaseRenderer& renderer);
 
   CBaseRenderer* m_pRenderer = nullptr;
+  // Owned only under m_rendererLifecycleMutex. Unlike the policy capability
+  // generation, this identifies the active renderer instance lifetime.
+  uint64_t m_rendererExecutionGeneration{0};
   std::atomic_int m_activeRenderMethod = RENDER_METHOD_AUTO;
   OVERLAY::CRenderer m_overlays;
   CDebugRenderer m_debugRenderer;

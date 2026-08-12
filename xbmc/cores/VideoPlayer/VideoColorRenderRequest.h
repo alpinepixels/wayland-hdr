@@ -64,6 +64,7 @@ struct VideoColorRenderRequest
   SafeFallbackExecution safeFallbackExecution{SafeFallbackExecution::NONE};
   PolicyReason reason{PolicyReason::INVALID_SOURCE};
   uint64_t rendererGeneration{0};
+  uint64_t rendererExecutionGeneration{0};
   uint64_t displayGeneration{0};
   uint64_t settingsGeneration{0};
   SourceScanMode scanMode{SourceScanMode::PROGRESSIVE};
@@ -74,7 +75,8 @@ struct VideoColorRenderRequest
   [[nodiscard]] bool IsGenerationQualified() const
   {
     return identity.IsValid() && handle.index >= 0 && handle.HasGeneration() &&
-           rendererGeneration != 0 && displayGeneration != 0 && settingsGeneration != 0;
+           rendererGeneration != 0 && rendererExecutionGeneration != 0 &&
+           displayGeneration != 0 && settingsGeneration != 0;
   }
 };
 
@@ -99,6 +101,7 @@ struct VideoColorRenderResult
   VideoPictureIdentity identity;
   RenderFrameHandle handle;
   uint64_t rendererGeneration{0};
+  uint64_t rendererExecutionGeneration{0};
   uint64_t displayGeneration{0};
   uint64_t settingsGeneration{0};
 };

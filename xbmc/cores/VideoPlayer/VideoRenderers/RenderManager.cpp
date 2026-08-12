@@ -38,6 +38,7 @@
 #include <exception>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <typeinfo>
 #include <vector>
 #include <cstdlib>
@@ -236,9 +237,22 @@ bool CRenderManager::SetRendererForLifecycleTest(CBaseRenderer* renderer,
   if (!RendererLifecycleMutationAllowed(isProcessThread))
     return false;
 
+  std::unique_lock lifecycleLock(m_rendererLifecycleMutex);
   std::unique_lock lock(m_statelock);
+  if (renderer)
+    PublishRendererExecutionLifetimeLocked(*renderer);
   m_pRenderer = renderer;
   return true;
+}
+
+uint64_t CRenderManager::PublishRendererExecutionLifetimeLocked(CBaseRenderer& renderer)
+{
+  if (m_rendererExecutionGeneration == std::numeric_limits<uint64_t>::max())
+    throw std::overflow_error("renderer execution generation exhausted");
+
+  const uint64_t generation = ++m_rendererExecutionGeneration;
+  renderer.BindRendererExecutionGeneration(generation);
+  return generation;
 }
 
 CRenderManager::~CRenderManager()
@@ -1232,6 +1246,7 @@ bool CRenderManager::Configure()
   // m_statelock is the publication authority for m_pRenderer.
   // Preserve the previous behavior of retaining a renderer object even
   // when its Configure() call reports failure for the current request.
+  PublishRendererExecutionLifetimeLocked(*configuredRenderer);
   m_pRenderer = configuredRenderer;
   configuredRenderer = nullptr;
 
@@ -1661,8 +1676,13 @@ bool CRenderManager::PreInit()
       return false;
     }
 
-    if (!m_pRenderer)
+    if (!m_pRenderer && renderer)
     {
+      // PreInit publishes a real renderer instance for GUI/direct work before
+      // video Configure(). Bind its execution lifetime before the pointer is
+      // observable so a later qualified request can never see an unbound
+      // backend instance.
+      PublishRendererExecutionLifetimeLocked(*renderer);
       m_pRenderer = renderer;
       renderer = nullptr;
     }
@@ -4264,11 +4284,13 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
   auto signalSubmission =
       KODI::VIDEO::ColorOutputSignalSubmissionStatus::REJECTED;
   bool submitVideoPictureCalled{false};
+  std::optional<KODI::VIDEO::RendererQualifiedExecutionAdmission> qualifiedExecutionAdmission;
   RendererSubmissionResult submission{
       RendererSubmissionStatus::BACKEND_ERROR,
       RendererSubmissionDisposition::CALLER_RETAINED};
   const uint64_t submissionLifecycleGeneration = m_schedulerLifecycleGeneration;
   bool presentationAuthorized{false};
+  bool qualifiedExecutionRejected{false};
 
   const auto rejectSubmission =
       [&](PictureSubmissionResult result) -> PictureSubmissionOutcome
@@ -4484,6 +4506,7 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
         submittingFrame.colorPolicy.safeFallbackExecution,
         submittingFrame.colorPolicy.reason,
         submittingFrame.colorPolicy.rendererGeneration,
+        0,
         submittingFrame.colorPolicy.displayGeneration,
         submittingFrame.colorPolicy.settingsGeneration,
         (picture.iFlags & DVP_FLAG_INTERLACED)
@@ -4495,12 +4518,6 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
          submittingFrame.sourceColorState.layout.cropBottom},
         {},
         publishedSnapshots->display.peakLuminanceNits});
-    if (!KODI::VIDEO::ValidateVideoColorRenderRequestTransport(
-            *renderRequest, submittingFrame.handle, submittingFrame.identity))
-    {
-      CancelSubmission(*reservedFrame);
-      return rejectSubmission(PictureSubmissionResult::INVALID_COLOR_RENDER_REQUEST);
-    }
   }
 
   m_backendHandles[index] = handle;
@@ -4525,6 +4542,18 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
 
     if (renderer)
     {
+      if (renderRequest)
+      {
+        renderRequest->rendererExecutionGeneration = renderer->GetRendererExecutionGeneration();
+        if (!KODI::VIDEO::ValidateVideoColorRenderRequestTransport(
+                *renderRequest, submittingFrame.handle, submittingFrame.identity))
+        {
+          qualifiedExecutionRejected = true;
+          submission = {RendererSubmissionStatus::UNSUPPORTED_RESOURCE,
+                        RendererSubmissionDisposition::CALLER_RETAINED};
+        }
+      }
+
       wantsDoublePass = renderer->WantsDoublePass();
 
       signalSubmissionCalled = true;
@@ -4536,7 +4565,7 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
           directColorTransport &&
           signalSubmission ==
               KODI::VIDEO::ColorOutputSignalSubmissionStatus::UNSUPPORTED_COMPATIBILITY_PATH;
-      if (signalAccepted || legacyDirectCompatibility)
+      if (!qualifiedExecutionRejected && (signalAccepted || legacyDirectCompatibility))
       {
         if (directColorTransport)
         {
@@ -4545,8 +4574,29 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
         }
         else
         {
-          submitVideoPictureCalled = true;
-          submission = renderer->SubmitVideoPicture(picture, handle, *renderRequest);
+          qualifiedExecutionAdmission = renderer->AdmitQualifiedExecution(*renderRequest);
+          const auto& admission = *qualifiedExecutionAdmission;
+          const bool exactAdmission = admission.IsAccepted() &&
+                                      admission.identity.epoch == renderRequest->identity.epoch &&
+                                      admission.identity.sequence == renderRequest->identity.sequence &&
+                                      admission.identity.timelineGeneration ==
+                                          renderRequest->identity.timelineGeneration &&
+                                      admission.handle == renderRequest->handle &&
+                                      admission.rendererGeneration ==
+                                          renderRequest->rendererGeneration &&
+                                      admission.rendererExecutionGeneration ==
+                                          renderRequest->rendererExecutionGeneration;
+          if (!exactAdmission)
+          {
+            qualifiedExecutionRejected = true;
+            submission = {RendererSubmissionStatus::UNSUPPORTED_RESOURCE,
+                          RendererSubmissionDisposition::CALLER_RETAINED};
+          }
+          else
+          {
+            submitVideoPictureCalled = true;
+            submission = renderer->SubmitVideoPicture(picture, handle, *renderRequest);
+          }
         }
       }
       else
@@ -4565,7 +4615,7 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
       "processingPath={} outputEncoding={} outputMode={} "
       "generations={}/{}/{} "
       "rendererObserved={} rendererPresent={} signalCalled={} signalResult={} "
-      "submitCalled={} backendStatus={} backendDisposition={}",
+      "submitCalled={} backendStatus={} backendDisposition={} qualifiedAdmission={}/{}",
       submittingFrame.handle.ToString(), submittingFrame.identity.epoch,
       submittingFrame.identity.sequence, submittingFrame.identity.timelineGeneration,
       static_cast<int>(colorTransport), directColorTransport, qualifiedColorTransport,
@@ -4580,7 +4630,9 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
       submittingFrame.colorPolicy.displayGeneration,
       submittingFrame.colorPolicy.settingsGeneration, rendererObserved, rendererPresent,
       signalSubmissionCalled, static_cast<int>(signalSubmission), submitVideoPictureCalled,
-      static_cast<int>(submission.status), static_cast<int>(submission.disposition));
+      static_cast<int>(submission.status), static_cast<int>(submission.disposition),
+      qualifiedExecutionAdmission ? static_cast<int>(qualifiedExecutionAdmission->disposition) : -1,
+      qualifiedExecutionAdmission ? static_cast<int>(qualifiedExecutionAdmission->rejection) : -1);
 
   lock.lock();
 
@@ -4675,7 +4727,9 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
           submittingFrame.ToString());
     }
 
-    return rejectSubmission(ClassifySubmissionResult(submission.status));
+    return rejectSubmission(qualifiedExecutionRejected
+                                ? PictureSubmissionResult::QUALIFIED_EXECUTION_REJECTED
+                                : ClassifySubmissionResult(submission.status));
   }
 
   const uint64_t currentTimelineGeneration = m_dvdClock.GetTimelineGeneration();

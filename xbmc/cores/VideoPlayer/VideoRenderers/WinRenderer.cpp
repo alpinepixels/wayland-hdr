@@ -258,6 +258,20 @@ RendererSubmissionResult CWinRenderer::SubmitVideoPicture(
   return SubmitVideoPictureWithColorExecution(picture, handle, &colorRequest);
 }
 
+KODI::VIDEO::RendererQualifiedExecutionAdmission CWinRenderer::AdmitQualifiedExecution(
+    const KODI::VIDEO::VideoColorRenderRequest& colorRequest) const
+{
+  if (!m_pendingColorOutput)
+  {
+    return KODI::VIDEO::RejectRendererQualifiedExecution(
+        colorRequest,
+        KODI::VIDEO::RendererQualifiedExecutionRejection::EXECUTION_TARGET_UNAVAILABLE);
+  }
+
+  return KODI::VIDEO::AdmitWindowsQualifiedExecution(
+      colorRequest, *m_pendingColorOutput, GetRendererExecutionGeneration());
+}
+
 RendererSubmissionResult CWinRenderer::SubmitVideoPictureWithColorExecution(
     const VideoPicture& picture,
     const RenderFrameHandle& handle,
@@ -300,6 +314,22 @@ RendererSubmissionResult CWinRenderer::SubmitVideoPictureWithColorExecution(
             RendererSubmissionDisposition::CALLER_RETAINED};
   }
 
+  if (colorRequest)
+  {
+    const auto admission =
+        AdmitWindowsQualifiedExecution(*colorRequest, *submittedOutput,
+                                       GetRendererExecutionGeneration());
+    if (!admission.IsAccepted())
+    {
+      CLog::LogF(LOGERROR,
+                 "COLOR-POLICY Windows submission rejected common qualified admission "
+                 "handle={} rejection={}",
+                 handle.ToString(), static_cast<int>(admission.rejection));
+      return {RendererSubmissionStatus::UNSUPPORTED_RESOURCE,
+              RendererSubmissionDisposition::CALLER_RETAINED};
+    }
+  }
+
   BUFFER& slot = m_buffers[handle.index];
   if (slot.generation != 0)
   {
@@ -335,7 +365,10 @@ RendererSubmissionResult CWinRenderer::SubmitVideoPictureWithColorExecution(
             RendererSubmissionDisposition::CALLER_RETAINED};
   }
 
-  const WindowsColorExecutionBinding binding{handle, picture.identity, *execution.plan};
+  const WindowsColorExecutionBinding binding{
+      handle, picture.identity, *execution.plan,
+      colorRequest ? colorRequest->rendererGeneration : 0,
+      colorRequest ? colorRequest->rendererExecutionGeneration : 0};
   const WindowsColorExecutionBindingStatus bindStatus = m_colorExecutionBindings.Bind(binding);
   if (bindStatus != WindowsColorExecutionBindingStatus::BOUND)
   {
@@ -411,7 +444,8 @@ void CWinRenderer::RenderUpdate(const RenderFrameHandle& handle,
   if (!m_bConfigured || !m_renderer)
     return;
 
-  const auto executionPlan = m_colorExecutionBindings.Lookup(handle, slot.identity);
+  const auto executionPlan =
+      m_colorExecutionBindings.Lookup(handle, slot.identity, GetRendererExecutionGeneration());
   if (!executionPlan)
   {
     CLog::LogF(LOGERROR,

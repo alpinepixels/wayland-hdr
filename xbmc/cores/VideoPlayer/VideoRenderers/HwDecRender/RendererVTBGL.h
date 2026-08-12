@@ -20,6 +20,11 @@ public:
   static CBaseRenderer* Create(CVideoBuffer *buffer);
   static bool Register();
 
+  KODI::VIDEO::RendererQualifiedExecutionClass GetQualifiedExecutionClass() const override
+  {
+    return KODI::VIDEO::RendererQualifiedExecutionClass::DIRECT_ONLY;
+  }
+
   // Player functions
   void ReleaseBuffer(int idx) override;
   bool NeedBuffer(int idx) override;
@@ -43,4 +48,3 @@ protected:
   uint64_t m_fenceGenerations[NUM_BUFFERS]{};
 
 };
-

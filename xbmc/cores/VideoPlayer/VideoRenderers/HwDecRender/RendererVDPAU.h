@@ -21,6 +21,10 @@ public:
   static bool Register();
 
   bool Configure(const VideoPicture &picture, float fps, unsigned int orientation) override;
+  KODI::VIDEO::RendererQualifiedExecutionClass GetQualifiedExecutionClass() const override
+  {
+    return KODI::VIDEO::RendererQualifiedExecutionClass::DIRECT_ONLY;
+  }
 
   // Player functions
   void ReleaseBuffer(int idx) override;

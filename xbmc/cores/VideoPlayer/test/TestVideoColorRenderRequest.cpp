@@ -17,6 +17,7 @@ TEST(TestVideoColorRenderRequest, RequiresCompleteGenerationQualification)
   request.identity = {3, 7, 11};
   request.handle = {2, 13};
   request.rendererGeneration = 17;
+  request.rendererExecutionGeneration = 19;
   request.displayGeneration = 19;
   request.settingsGeneration = 23;
   EXPECT_TRUE(request.IsGenerationQualified());

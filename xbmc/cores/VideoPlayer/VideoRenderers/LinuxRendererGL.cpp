@@ -454,10 +454,15 @@ RendererSubmissionResult CLinuxRendererGL::SubmitVideoPicture(
     const RenderFrameHandle& handle,
     const KODI::VIDEO::VideoColorRenderRequest& colorRequest)
 {
-  if (!colorRequest.IsGenerationQualified() || colorRequest.handle != handle ||
-      colorRequest.identity.epoch != picture.identity.epoch ||
-      colorRequest.identity.sequence != picture.identity.sequence ||
-      colorRequest.identity.timelineGeneration != picture.identity.timelineGeneration)
+  if (GetQualifiedExecutionClass() !=
+      KODI::VIDEO::RendererQualifiedExecutionClass::MODERN_QUALIFIED_EXECUTOR)
+  {
+    return {RendererSubmissionStatus::UNSUPPORTED_RESOURCE,
+            RendererSubmissionDisposition::CALLER_RETAINED};
+  }
+
+  if (!HasExactQualifiedExecutionBinding(colorRequest, handle, picture.identity,
+                                         GetRendererExecutionGeneration()))
     return {RendererSubmissionStatus::STALE_HANDLE, RendererSubmissionDisposition::CALLER_RETAINED};
 
   KODI::VIDEO::VideoColorRenderRequest qualifiedRequest = colorRequest;
@@ -470,6 +475,88 @@ RendererSubmissionResult CLinuxRendererGL::SubmitVideoPicture(
   if (result.status == RendererSubmissionStatus::ACCEPTED)
     m_buffers[handle.index].colorRequest = std::move(qualifiedRequest);
   return result;
+}
+
+KODI::VIDEO::RendererQualifiedExecutionAdmission CLinuxRendererGL::AdmitQualifiedExecution(
+    const KODI::VIDEO::VideoColorRenderRequest& colorRequest) const
+{
+  if (GetQualifiedExecutionClass() !=
+      KODI::VIDEO::RendererQualifiedExecutionClass::MODERN_QUALIFIED_EXECUTOR)
+  {
+    return KODI::VIDEO::RejectRendererQualifiedExecution(
+        colorRequest,
+        KODI::VIDEO::RendererQualifiedExecutionRejection::UNSUPPORTED_PROCESSING);
+  }
+  return EvaluateQualifiedExecutionAdmission(colorRequest, GetRendererExecutionGeneration());
+}
+
+KODI::VIDEO::RendererQualifiedExecutionAdmission
+CLinuxRendererGL::EvaluateQualifiedExecutionAdmission(
+    const KODI::VIDEO::VideoColorRenderRequest& colorRequest,
+    uint64_t rendererExecutionGeneration)
+{
+  using namespace KODI::VIDEO;
+
+  if (!colorRequest.IsGenerationQualified())
+    return RejectRendererQualifiedExecution(colorRequest,
+                                            RendererQualifiedExecutionRejection::INVALID_REQUEST);
+  if (rendererExecutionGeneration == 0 ||
+      colorRequest.rendererExecutionGeneration != rendererExecutionGeneration)
+  {
+    return RejectRendererQualifiedExecution(
+        colorRequest, RendererQualifiedExecutionRejection::STALE_RENDERER_GENERATION);
+  }
+
+  if (colorRequest.execution == ColorExecutionDisposition::SAFE_FALLBACK &&
+      (colorRequest.disposition != PolicyDisposition::SAFE_FALLBACK ||
+       colorRequest.safeFallbackExecution != SafeFallbackExecution::QUALIFIED_PROCESSING))
+  {
+    return RejectRendererQualifiedExecution(
+        colorRequest, RendererQualifiedExecutionRejection::FALLBACK_NOT_AUTHORIZED);
+  }
+
+  if (!ValidateVideoColorRenderRequestTransport(colorRequest, colorRequest.handle,
+                                                colorRequest.identity))
+  {
+    return RejectRendererQualifiedExecution(colorRequest,
+                                            colorRequest.scanMode != SourceScanMode::PROGRESSIVE
+                                                ? RendererQualifiedExecutionRejection::UNSUPPORTED_PROCESSING
+                                                : RendererQualifiedExecutionRejection::INVALID_REQUEST);
+  }
+#ifndef HAVE_LIBPLACEBO
+  return RejectRendererQualifiedExecution(
+      colorRequest, RendererQualifiedExecutionRejection::UNSUPPORTED_PROCESSING);
+#else
+  return {colorRequest.execution == ColorExecutionDisposition::SAFE_FALLBACK
+              ? RendererQualifiedExecutionDisposition::AUTHORIZED_SAFE_FALLBACK
+              : RendererQualifiedExecutionDisposition::EXACT_EXECUTION,
+          RendererQualifiedExecutionRejection::NONE, colorRequest.identity, colorRequest.handle,
+          colorRequest.rendererGeneration, colorRequest.rendererExecutionGeneration};
+#endif
+}
+
+bool CLinuxRendererGL::HasExactQualifiedExecutionBinding(
+    const KODI::VIDEO::VideoColorRenderRequest& colorRequest,
+    const RenderFrameHandle& handle,
+    const VideoPictureIdentity& identity,
+    uint64_t rendererExecutionGeneration)
+{
+  return colorRequest.IsGenerationQualified() && rendererExecutionGeneration != 0 &&
+         colorRequest.rendererExecutionGeneration == rendererExecutionGeneration &&
+         colorRequest.handle == handle && colorRequest.identity.epoch == identity.epoch &&
+         colorRequest.identity.sequence == identity.sequence &&
+         colorRequest.identity.timelineGeneration == identity.timelineGeneration;
+}
+
+bool CLinuxRendererGL::CanExecuteRetainedQualifiedRequest(
+    const KODI::VIDEO::VideoColorRenderRequest& colorRequest,
+    const RenderFrameHandle& handle,
+    const VideoPictureIdentity& identity,
+    uint64_t rendererExecutionGeneration)
+{
+  return HasExactQualifiedExecutionBinding(colorRequest, handle, identity,
+                                           rendererExecutionGeneration) &&
+         KODI::VIDEO::ValidateVideoColorRenderRequest(colorRequest, handle, identity);
 }
 
 KODI::VIDEO::ColorOutputSignalSubmissionStatus CLinuxRendererGL::SubmitColorOutputSignal(
@@ -538,6 +625,7 @@ bool CLinuxRendererGL::IsColorRenderRequestCurrent(const RenderFrameHandle& hand
 
   const auto& request = *buffer.colorRequest;
   return request.IsGenerationQualified() && request.handle == handle &&
+         request.rendererExecutionGeneration == GetRendererExecutionGeneration() &&
          request.identity.epoch == identity.epoch &&
          request.identity.sequence == identity.sequence &&
          request.identity.timelineGeneration == identity.timelineGeneration;
@@ -984,7 +1072,7 @@ void CLinuxRendererGL::RenderUpdate(int index, int index2, bool clear, unsigned 
   if (!rendered && clear)
     ClearBackBuffer();
 
-  const auto* winSystem = CServiceBroker::GetWinSystem();
+  auto* winSystem = CServiceBroker::GetWinSystem();
   if (rendered && alpha == 255 && winSystem && winSystem->IsHdrComposite())
   {
     GLint oldScissorBox[4] = {};
@@ -997,8 +1085,24 @@ void CLinuxRendererGL::RenderUpdate(int index, int index2, bool clear, unsigned 
     glEnable(GL_SCISSOR_TEST);
     glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
 
-    const int screenW = CServiceBroker::GetWinSystem()->GetGfxContext().GetWidth();
-    const int screenH = CServiceBroker::GetWinSystem()->GetGfxContext().GetHeight();
+    // Presentation geometry remains in GraphicsContext coordinates, but the
+    // final HDR framebuffer can be larger under fractional Wayland scaling.
+    // Use its attached extent for physical uncovered-region repair so a
+    // transparent physical strip cannot survive below the logical surface.
+    CSizeInt framebufferSize{
+        CServiceBroker::GetWinSystem()->GetGfxContext().GetWidth(),
+        CServiceBroker::GetWinSystem()->GetGfxContext().GetHeight()};
+#ifdef HAVE_WAYLAND
+    if (auto* wayland = dynamic_cast<KODI::WINDOWING::WAYLAND::CWinSystemWaylandEGLContextGL*>(
+            winSystem))
+    {
+      const CSizeInt attached = wayland->GetAttachedBufferSize();
+      if (attached.Width() > 0 && attached.Height() > 0)
+        framebufferSize = attached;
+    }
+#endif
+    const int screenW = framebufferSize.Width();
+    const int screenH = framebufferSize.Height();
 
     const int videoLeft = static_cast<int>(std::min({m_rotatedDestCoords[0].x, m_rotatedDestCoords[1].x,
                                                      m_rotatedDestCoords[2].x, m_rotatedDestCoords[3].x}));
@@ -1615,6 +1719,10 @@ void CLinuxRendererGL::UnInit()
       CServiceBroker::GetWinSystem()->SetGuiCompositing(false);
     }
 
+    // CVideoPlayer publishes the non-presentation canonical SDR successor
+    // after renderer ownership has reconciled. Wayland's existing
+    // coordinator-owned SDR transition then performs the single native unset;
+    // do not retain a competing direct SetHDR(nullptr) writer here.
     CServiceBroker::GetWinSystem()->SetVideoOutput(nullptr);
   }
 
@@ -1695,7 +1803,8 @@ void CLinuxRendererGL::RenderSinglePass(int index, int field)
     const auto request = *buf.colorRequest;
     LogColorRequest(buf);
     const RenderFrameHandle slotHandle{index, buf.generation};
-    if (!KODI::VIDEO::ValidateVideoColorRenderRequest(request, slotHandle, buf.identity))
+    if (!CanExecuteRetainedQualifiedRequest(request, slotHandle, buf.identity,
+                                            GetRendererExecutionGeneration()))
     {
       using namespace KODI::VIDEO::RENDERER;
       ColorExecutionReason reason = ColorExecutionReason::REQUEST_NOT_CURRENT;
@@ -4719,6 +4828,7 @@ KODI::VIDEO::VideoColorRenderResult CLinuxRendererGL::ExecuteColorRenderRequest(
                                                   request.processing,
                                                   request.desiredOutput,
                                                   request.rendererGeneration,
+                                                  request.rendererExecutionGeneration,
                                                   request.displayGeneration,
                                                   request.settingsGeneration,
                                                   m_plExecutionContextGeneration,

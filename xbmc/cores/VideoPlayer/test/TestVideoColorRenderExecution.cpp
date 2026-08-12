@@ -18,6 +18,7 @@ VideoColorRenderRequest MakeRequest()
   request.identity = {2, 3, 4};
   request.handle = {1, 5};
   request.rendererGeneration = 6;
+  request.rendererExecutionGeneration = 7;
   request.displayGeneration = 7;
   request.settingsGeneration = 8;
   request.disposition = PolicyDisposition::SUPPORTED;
@@ -75,6 +76,7 @@ VideoColorTargetCacheKey MakeKey(const VideoColorRenderRequest& request)
           request.processing,
           request.desiredOutput,
           request.rendererGeneration,
+          request.rendererExecutionGeneration,
           request.displayGeneration,
           request.settingsGeneration,
           9,
@@ -370,6 +372,14 @@ TEST(TestVideoColorRenderExecution, CacheKeyTracksExecutionButIgnoresFrameMetada
   EXPECT_EQ(GetVideoColorTargetCacheMismatch(original, changed),
             VideoColorTargetCacheMismatch::HANDLE);
   EXPECT_STREQ(ToString(GetVideoColorTargetCacheMismatch(original, changed)), "handle");
+
+  changed = original;
+  ++changed.rendererExecutionGeneration;
+  EXPECT_FALSE(HasSameVideoColorTargetCacheKey(original, changed));
+  EXPECT_EQ(GetVideoColorTargetCacheMismatch(original, changed),
+            VideoColorTargetCacheMismatch::RENDERER_EXECUTION_GENERATION);
+  EXPECT_STREQ(ToString(GetVideoColorTargetCacheMismatch(original, changed)),
+               "renderer-execution-generation");
 }
 
 TEST(TestVideoColorRenderExecution, ResultCopiesExactQualification)
@@ -380,6 +390,7 @@ TEST(TestVideoColorRenderExecution, ResultCopiesExactQualification)
   EXPECT_EQ(result.handle, request.handle);
   EXPECT_EQ(result.identity.sequence, request.identity.sequence);
   EXPECT_EQ(result.rendererGeneration, request.rendererGeneration);
+  EXPECT_EQ(result.rendererExecutionGeneration, request.rendererExecutionGeneration);
   EXPECT_EQ(result.displayGeneration, request.displayGeneration);
   EXPECT_EQ(result.settingsGeneration, request.settingsGeneration);
 }

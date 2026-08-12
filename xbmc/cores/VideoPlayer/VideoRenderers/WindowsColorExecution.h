@@ -9,6 +9,7 @@
 #pragma once
 
 #include "cores/VideoPlayer/VideoColorRenderExecution.h"
+#include "cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h"
 
 #include <cstddef>
 #include <optional>
@@ -101,6 +102,10 @@ struct WindowsColorExecutionBinding
   RenderFrameHandle handle;
   VideoPictureIdentity identity;
   WindowsColorExecutionPlan plan;
+  // Nonzero only for a modern qualified request. Direct bindings intentionally
+  // retain no qualified-execution authority.
+  uint64_t rendererGeneration{0};
+  uint64_t rendererExecutionGeneration{0};
 };
 
 enum class WindowsColorExecutionBindingStatus
@@ -124,7 +129,9 @@ public:
   [[nodiscard]] WindowsColorExecutionBindingStatus Bind(
       WindowsColorExecutionBinding binding);
   [[nodiscard]] std::optional<WindowsColorExecutionPlan> Lookup(
-      const RenderFrameHandle& handle, const VideoPictureIdentity& identity) const;
+      const RenderFrameHandle& handle,
+      const VideoPictureIdentity& identity,
+      uint64_t rendererExecutionGeneration = 0) const;
   [[nodiscard]] WindowsColorExecutionBindingStatus Clear(
       const RenderFrameHandle& handle, const VideoPictureIdentity& identity);
   void ClearAll();
@@ -146,6 +153,15 @@ private:
     const VideoOutputColorState& submittedOutput,
     const RenderFrameHandle& slotHandle,
     const VideoPictureIdentity& slotIdentity);
+
+// Common/source-testable adapter for Stage-2C's retained-plan executor. It
+// evaluates an immutable qualified request against the exact pending output
+// signal and the manager-owned renderer execution lifetime. It neither owns a
+// buffer nor grants presentation authority.
+[[nodiscard]] RendererQualifiedExecutionAdmission AdmitWindowsQualifiedExecution(
+    const VideoColorRenderRequest& request,
+    const VideoOutputColorState& submittedOutput,
+    uint64_t rendererExecutionGeneration);
 
 [[nodiscard]] WindowsColorExecutionIntentResult ResolveWindowsColorExecutionIntent(
     const WindowsColorExecutionPlan& plan);

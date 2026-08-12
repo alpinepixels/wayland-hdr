@@ -11,6 +11,7 @@
 #include "cores/VideoPlayer/VideoOutputPreparationProducer.h"
 
 #include "cores/VideoPlayer/VideoColorRenderRequest.h"
+#include "cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h"
 
 #include "DebugInfo.h"
 #include "RenderCapture.h"
@@ -235,15 +236,62 @@ public:
       const RenderFrameHandle& handle,
       const KODI::VIDEO::VideoColorRenderRequest& /*colorRequest*/)
   {
-    // Compatibility renderers retain their existing behavior until they are
-    // migrated to execute the immutable request.
-    return SubmitVideoPicture(picture, handle);
+    // A qualified request cannot be represented by the legacy submission
+    // overload. Derived renderers must opt in explicitly and retain/execute
+    // the immutable request; direct submission remains the two-argument path.
+    return {RendererSubmissionStatus::UNSUPPORTED_RESOURCE,
+            RendererSubmissionDisposition::CALLER_RETAINED};
+  }
+  virtual KODI::VIDEO::RendererQualifiedExecutionCapability
+  GetQualifiedExecutionCapability() const
+  {
+    return {};
+  }
+  virtual KODI::VIDEO::RendererQualifiedExecutionClass GetQualifiedExecutionClass() const
+  {
+    // The base class supplies only the legacy direct submission contract.
+    // Qualified callers must opt in at a concrete backend.
+    return KODI::VIDEO::RendererQualifiedExecutionClass::DIRECT_ONLY;
+  }
+  virtual KODI::VIDEO::RendererQualifiedExecutionAdmission AdmitQualifiedExecution(
+      const KODI::VIDEO::VideoColorRenderRequest& colorRequest) const
+  {
+    if (GetQualifiedExecutionClass() !=
+        KODI::VIDEO::RendererQualifiedExecutionClass::MODERN_QUALIFIED_EXECUTOR)
+    {
+      return KODI::VIDEO::RejectRendererQualifiedExecution(
+          colorRequest,
+          KODI::VIDEO::RendererQualifiedExecutionRejection::UNSUPPORTED_PROCESSING);
+    }
+    return KODI::VIDEO::AdmitRendererQualifiedExecution(colorRequest,
+                                                         GetQualifiedExecutionCapability());
   }
   // Bounded ownership query; see the RenderManager ownership-lock contract above.
   virtual RendererSubmissionCapacity GetSubmissionCapacity() const
   {
     return RendererSubmissionCapacity::UNKNOWN;
   }
+
+protected:
+  // Bound once per renderer instance by CRenderManager's lifecycle owner.
+  // Derived backends may validate it but cannot advance or select it.
+  [[nodiscard]] uint64_t GetRendererExecutionGeneration() const noexcept
+  {
+    return m_rendererExecutionGeneration;
+  }
+
+private:
+  friend class CRenderManager;
+
+  void BindRendererExecutionGeneration(uint64_t generation) noexcept
+  {
+    m_rendererExecutionGeneration = generation;
+  }
+
+  uint64_t m_rendererExecutionGeneration{0};
+
+public:
+
   // Bounded ownership query; see the RenderManager ownership-lock contract above.
   virtual KODI::VIDEO::RendererColorCapabilities GetColorCapabilities() const
   {

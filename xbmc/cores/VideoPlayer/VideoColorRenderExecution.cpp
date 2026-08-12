@@ -214,11 +214,12 @@ bool HasSameVideoColorTargetCacheKey(const VideoColorTargetCacheKey& left,
          HasSameSourceLayout(left.layout, right.layout) && SameCrop(left.crop, right.crop) &&
          SameProcessing(left.processing, right.processing) &&
          SameOutput(left.output, right.output) &&
-         std::tie(left.rendererGeneration, left.displayGeneration, left.settingsGeneration,
+         std::tie(left.rendererGeneration, left.rendererExecutionGeneration,
+                  left.displayGeneration, left.settingsGeneration,
                   left.contextGeneration, left.targetWidth, left.targetHeight, left.targetFormat) ==
-             std::tie(right.rendererGeneration, right.displayGeneration, right.settingsGeneration,
-                      right.contextGeneration, right.targetWidth, right.targetHeight,
-                      right.targetFormat);
+             std::tie(right.rendererGeneration, right.rendererExecutionGeneration,
+                      right.displayGeneration, right.settingsGeneration, right.contextGeneration,
+                      right.targetWidth, right.targetHeight, right.targetFormat);
 }
 
 VideoColorTargetCacheMismatch GetVideoColorTargetCacheMismatch(
@@ -238,6 +239,8 @@ VideoColorTargetCacheMismatch GetVideoColorTargetCacheMismatch(
     return VideoColorTargetCacheMismatch::DESIRED_OUTPUT;
   if (left.rendererGeneration != right.rendererGeneration)
     return VideoColorTargetCacheMismatch::RENDERER_GENERATION;
+  if (left.rendererExecutionGeneration != right.rendererExecutionGeneration)
+    return VideoColorTargetCacheMismatch::RENDERER_EXECUTION_GENERATION;
   if (left.displayGeneration != right.displayGeneration)
     return VideoColorTargetCacheMismatch::DISPLAY_GENERATION;
   if (left.settingsGeneration != right.settingsGeneration)
@@ -271,6 +274,8 @@ const char* ToString(VideoColorTargetCacheMismatch mismatch)
       return "desired-output";
     case VideoColorTargetCacheMismatch::RENDERER_GENERATION:
       return "renderer-generation";
+    case VideoColorTargetCacheMismatch::RENDERER_EXECUTION_GENERATION:
+      return "renderer-execution-generation";
     case VideoColorTargetCacheMismatch::DISPLAY_GENERATION:
       return "display-generation";
     case VideoColorTargetCacheMismatch::SETTINGS_GENERATION:
@@ -317,6 +322,7 @@ VideoColorRenderResult MakeVideoColorRenderResult(const VideoColorRenderRequest&
           request.identity,
           request.handle,
           request.rendererGeneration,
+          request.rendererExecutionGeneration,
           request.displayGeneration,
           request.settingsGeneration};
 }

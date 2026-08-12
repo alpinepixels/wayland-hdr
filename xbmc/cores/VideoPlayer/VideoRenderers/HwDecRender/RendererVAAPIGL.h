@@ -28,6 +28,10 @@ public:
   static void Register(VAAPI::IVaapiWinSystem *winSystem, VADisplay vaDpy, EGLDisplay eglDisplay, bool &general, bool &deepColor);
 
   bool Configure(const VideoPicture &picture, float fps, unsigned int orientation) override;
+  KODI::VIDEO::RendererQualifiedExecutionClass GetQualifiedExecutionClass() const override
+  {
+    return KODI::VIDEO::RendererQualifiedExecutionClass::DIRECT_ONLY;
+  }
 
   // Player functions
   bool ConfigChanged(const VideoPicture &picture) override;

@@ -38,6 +38,12 @@ public:
       const VideoPicture& picture,
       const RenderFrameHandle& handle,
       const KODI::VIDEO::VideoColorRenderRequest& colorRequest) override;
+  KODI::VIDEO::RendererQualifiedExecutionAdmission AdmitQualifiedExecution(
+      const KODI::VIDEO::VideoColorRenderRequest& colorRequest) const override;
+  KODI::VIDEO::RendererQualifiedExecutionClass GetQualifiedExecutionClass() const override
+  {
+    return KODI::VIDEO::RendererQualifiedExecutionClass::MODERN_QUALIFIED_EXECUTOR;
+  }
   KODI::VIDEO::RendererColorCapabilities GetColorCapabilities() const override;
   KODI::VIDEO::ColorOutputSignalSubmissionStatus SubmitColorOutputSignal(
       const KODI::VIDEO::VideoOutputColorState& output) override;

@@ -61,6 +61,7 @@ struct VideoColorTargetCacheKey
   VideoProcessingColorState processing;
   VideoOutputColorState output;
   uint64_t rendererGeneration{0};
+  uint64_t rendererExecutionGeneration{0};
   uint64_t displayGeneration{0};
   uint64_t settingsGeneration{0};
   uint64_t contextGeneration{0};
@@ -79,6 +80,7 @@ enum class VideoColorTargetCacheMismatch
   PROCESSING,
   DESIRED_OUTPUT,
   RENDERER_GENERATION,
+  RENDERER_EXECUTION_GENERATION,
   DISPLAY_GENERATION,
   SETTINGS_GENERATION,
   CONTEXT_GENERATION,

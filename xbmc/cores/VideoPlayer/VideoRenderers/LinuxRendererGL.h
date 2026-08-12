@@ -88,6 +88,12 @@ public:
       const VideoPicture& picture,
       const RenderFrameHandle& handle,
       const KODI::VIDEO::VideoColorRenderRequest& colorRequest) override;
+  KODI::VIDEO::RendererQualifiedExecutionAdmission AdmitQualifiedExecution(
+      const KODI::VIDEO::VideoColorRenderRequest& colorRequest) const override;
+  KODI::VIDEO::RendererQualifiedExecutionClass GetQualifiedExecutionClass() const override
+  {
+    return KODI::VIDEO::RendererQualifiedExecutionClass::MODERN_QUALIFIED_EXECUTOR;
+  }
   KODI::VIDEO::ColorOutputSignalSubmissionStatus SubmitColorOutputSignal(
       const KODI::VIDEO::VideoOutputColorState& output) override;
   bool IsColorRenderRequestCurrent(const RenderFrameHandle& handle,
@@ -131,6 +137,22 @@ public:
   bool HasVideoPlane() override { return false; }
 
 protected:
+
+  // Shared by qualified admission and submission. The caller supplies the
+  // lifecycle-owner binding; this renderer never manufactures one.
+  static KODI::VIDEO::RendererQualifiedExecutionAdmission EvaluateQualifiedExecutionAdmission(
+      const KODI::VIDEO::VideoColorRenderRequest& colorRequest,
+      uint64_t rendererExecutionGeneration);
+  static bool HasExactQualifiedExecutionBinding(
+      const KODI::VIDEO::VideoColorRenderRequest& colorRequest,
+      const RenderFrameHandle& handle,
+      const VideoPictureIdentity& identity,
+      uint64_t rendererExecutionGeneration);
+  static bool CanExecuteRetainedQualifiedRequest(
+      const KODI::VIDEO::VideoColorRenderRequest& colorRequest,
+      const RenderFrameHandle& handle,
+      const VideoPictureIdentity& identity,
+      uint64_t rendererExecutionGeneration);
 
   bool Render(unsigned int flags, int renderBuffer);
   void ClearBackBuffer();

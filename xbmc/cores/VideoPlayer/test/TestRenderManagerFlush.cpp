@@ -84,7 +84,19 @@ public:
     submittedColorRequest = colorRequest;
     return SubmitVideoPicture(picture, handle);
   }
+  KODI::VIDEO::RendererQualifiedExecutionCapability GetQualifiedExecutionCapability() const override
+  {
+    return {qualifiedExecutionRendererGeneration, qualifiedExecutionExact,
+            qualifiedExecutionFallback};
+  }
+  KODI::VIDEO::RendererQualifiedExecutionClass GetQualifiedExecutionClass() const override
+  {
+    return (qualifiedExecutionExact || qualifiedExecutionFallback)
+               ? KODI::VIDEO::RendererQualifiedExecutionClass::MODERN_QUALIFIED_EXECUTOR
+               : KODI::VIDEO::RendererQualifiedExecutionClass::DIRECT_ONLY;
+  }
   RendererSubmissionCapacity GetSubmissionCapacity() const override { return m_capacity; }
+  uint64_t ExecutionGeneration() const { return GetRendererExecutionGeneration(); }
   KODI::VIDEO::ColorOutputSignalSubmissionStatus SubmitColorOutputSignal(
       const KODI::VIDEO::VideoOutputColorState& output) override
   {
@@ -221,6 +233,9 @@ public:
   std::optional<KODI::VIDEO::VideoOutputColorState> submittedColorOutput;
   KODI::VIDEO::ColorOutputSignalSubmissionStatus colorOutputStatus{
       KODI::VIDEO::ColorOutputSignalSubmissionStatus::ACCEPTED};
+  uint64_t qualifiedExecutionRendererGeneration{1};
+  bool qualifiedExecutionExact{true};
+  bool qualifiedExecutionFallback{true};
   KODI::VIDEO::RendererColorCapabilities colorCapabilities;
   std::function<void()> colorCapabilitiesObserver;
   std::deque<RendererReleaseStatus> releaseStatuses;
@@ -1637,6 +1652,11 @@ public:
   static bool UsesRenderer(const CRenderManager& manager, const CBaseRenderer* renderer)
   {
     return manager.m_pRenderer == renderer;
+  }
+
+  static uint64_t RendererExecutionGeneration(const CRenderManager& manager)
+  {
+    return manager.m_rendererExecutionGeneration;
   }
 
   static void ConfigureFastPath(CRenderManager& manager,
@@ -3397,6 +3417,9 @@ TEST(TestRenderManagerColorTransport, QualifiedDispositionUsesQualifiedSubmissio
             KODI::VIDEO::OutputStaticMetadataDecision::OMIT);
   EXPECT_EQ(renderer.submittedColorRequest->execution,
             KODI::VIDEO::ColorExecutionDisposition::QUALIFIED);
+  EXPECT_EQ(renderer.submittedColorRequest->rendererExecutionGeneration,
+            renderer.ExecutionGeneration());
+  EXPECT_NE(renderer.submittedColorRequest->rendererExecutionGeneration, 0U);
 
   ++picture.identity.sequence;
   policy.disposition = KODI::VIDEO::PolicyDisposition::SAFE_FALLBACK;
@@ -3417,6 +3440,102 @@ TEST(TestRenderManagerColorTransport, QualifiedDispositionUsesQualifiedSubmissio
             KODI::VIDEO::ColorExecutionDisposition::SAFE_FALLBACK);
   EXPECT_EQ(renderer.submittedColorRequest->safeFallbackExecution,
             KODI::VIDEO::SafeFallbackExecution::QUALIFIED_PROCESSING);
+  CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
+}
+
+TEST(TestRenderManagerRendererExecutionLifetime,
+     TestInjectionBindsEachReplacementBeforeQualifiedSubmission)
+{
+  CDVDClock clock;
+  CTestRenderMsg renderMsg;
+  CRenderManager manager(clock, &renderMsg);
+  CTestSubmissionRenderer first(RendererSubmissionStatus::ACCEPTED,
+                                RendererSubmissionCapacity::AVAILABLE);
+  CTestSubmissionRenderer successor(RendererSubmissionStatus::ACCEPTED,
+                                    RendererSubmissionCapacity::AVAILABLE);
+
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, &first));
+  const uint64_t firstGeneration = first.ExecutionGeneration();
+  EXPECT_EQ(firstGeneration,
+            CTestRenderManagerFlushAccess::RendererExecutionGeneration(manager));
+  EXPECT_NE(firstGeneration, 0U);
+
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, &successor));
+  EXPECT_GT(successor.ExecutionGeneration(), firstGeneration);
+  EXPECT_EQ(first.ExecutionGeneration(), firstGeneration);
+  EXPECT_EQ(successor.ExecutionGeneration(),
+            CTestRenderManagerFlushAccess::RendererExecutionGeneration(manager));
+
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr));
+}
+
+TEST(TestRenderManagerRendererExecutionLifetime,
+     CapabilityPublicationDoesNotFabricateANewExecutionLifetime)
+{
+  CDVDClock clock;
+  CTestRenderMsg renderMsg;
+  CRenderManager manager(clock, &renderMsg);
+  CTestSubmissionRenderer renderer(RendererSubmissionStatus::ACCEPTED,
+                                   RendererSubmissionCapacity::AVAILABLE);
+
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer));
+  const uint64_t executionGeneration = renderer.ExecutionGeneration();
+  ASSERT_NE(executionGeneration, 0U);
+
+  const auto initial =
+      CTestRenderManagerFlushAccess::PublishColorSnapshotsThroughManager(manager, {});
+  auto changed = initial.snapshots;
+  changed.renderer.sourceImport = KODI::VIDEO::SourceImportCapability::PROGRESSIVE_IMPORTABLE;
+  const auto publication =
+      CTestRenderManagerFlushAccess::PublishColorSnapshotsThroughManager(manager, changed);
+
+  EXPECT_GT(publication.snapshots.renderer.generation, initial.snapshots.renderer.generation);
+  EXPECT_EQ(renderer.ExecutionGeneration(), executionGeneration);
+  EXPECT_EQ(CTestRenderManagerFlushAccess::RendererExecutionGeneration(manager),
+            executionGeneration);
+
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr));
+}
+
+TEST(TestRenderManagerColorTransport, QualifiedAdmissionRejectsBeforeLegacyOrBackendSubmission)
+{
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CTestRenderMsg renderMsg;
+  CRenderManager manager(clock, &renderMsg);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+  CTestSubmissionRenderer renderer(RendererSubmissionStatus::ACCEPTED,
+                                   RendererSubmissionCapacity::AVAILABLE);
+  renderer.qualifiedExecutionExact = false;
+  CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer);
+
+  VideoPicture picture;
+  picture.identity = {1, 406, 1};
+  picture.sourceColorState = CTestRenderManagerFlushAccess::SourceState(
+      KODI::VIDEO::VideoSourceClassification::HDR10);
+  picture.sourceColorState.encoding = {AVCOL_PRI_BT2020, AVCOL_TRC_SMPTE2084,
+                                       AVCOL_SPC_BT2020_NCL,
+                                       KODI::VIDEO::VideoColorRange::LIMITED, AVCHROMA_LOC_LEFT};
+  auto policy = manager.ResolveColorPolicy(picture);
+  policy.disposition = KODI::VIDEO::PolicyDisposition::SUPPORTED;
+  policy.execution = KODI::VIDEO::ColorExecutionDisposition::QUALIFIED;
+  policy.processing.path = KODI::VIDEO::ProcessingPath::COLOR_PROCESSOR;
+  policy.processing.toneMap = KODI::VIDEO::ToneMapMode::HDR_TO_SDR;
+  policy.processing.colorMap.mode = KODI::VIDEO::VideoColorMapMode::EXPLICIT_TONE_MAP;
+  policy.processing.colorMap.toneMapMethod = KODI::VIDEO::VideoToneMapMethod::HABLE;
+  policy.processing.colorMap.toneMapParameter = 1.0;
+  policy.desiredOutput.encoding = KODI::VIDEO::OutputEncoding::SDR_BT709;
+  policy.desiredOutput.mode = KODI::VIDEO::VideoOutputMode::SDR;
+  const auto reservation = manager.ReservePresentation(picture.identity);
+  ASSERT_TRUE(reservation);
+  volatile std::atomic_bool stop{false};
+  const auto outcome = manager.AddVideoPicture(
+      picture, stop, EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE,
+      CRenderManager::PresentationRequestType::NORMAL, *reservation, policy);
+  EXPECT_EQ(outcome.result,
+            CRenderManager::PictureSubmissionResult::QUALIFIED_EXECUTION_REJECTED);
+  EXPECT_EQ(renderer.qualifiedSubmissionCalls, 0);
+  EXPECT_EQ(renderer.submissionCalls, 0);
   CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
 }
 
@@ -3527,7 +3646,11 @@ TEST(TestRenderManagerColorTransport, RejectAndInconsistentOutcomesStopBeforeBac
   outcome = manager.AddVideoPicture(
       picture, stop, EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE,
       CRenderManager::PresentationRequestType::NORMAL, *reservation, policy);
-  EXPECT_EQ(outcome.result, CRenderManager::PictureSubmissionResult::INVALID_COLOR_RENDER_REQUEST);
+  // The instance-bound execution generation is now populated before
+  // admission; this malformed qualified request is rejected at the explicit
+  // qualified-execution boundary rather than reaching legacy submission.
+  EXPECT_EQ(outcome.result,
+            CRenderManager::PictureSubmissionResult::QUALIFIED_EXECUTION_REJECTED);
   EXPECT_TRUE(CTestRenderManagerFlushAccess::IsFree(manager, reservation->handle.index));
   EXPECT_EQ(renderer.submissionCalls, 0);
   CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
@@ -3693,6 +3816,8 @@ TEST(TestRenderManagerColorPolicySnapshots, RendererChangeRejectsStalePolicyAndR
   CTestSubmissionRenderer renderer(RendererSubmissionStatus::ACCEPTED,
                                    RendererSubmissionCapacity::AVAILABLE);
   CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer);
+  const uint64_t executionGeneration = renderer.ExecutionGeneration();
+  ASSERT_NE(executionGeneration, 0U);
 
   VideoPicture picture;
   picture.identity = {1, 301, 1};
@@ -3722,6 +3847,9 @@ TEST(TestRenderManagerColorPolicySnapshots, RendererChangeRejectsStalePolicyAndR
                 picture.sourceColorState, currentPolicy),
             KODI::VIDEO::ColorPolicyTransportStatus::VALID_DIRECT);
   EXPECT_EQ(currentPolicy.rendererGeneration, stalePolicy.rendererGeneration + 1);
+  // Capability publication is a policy lifetime. It must not manufacture a
+  // new renderer-instance execution lifetime for the same renderer object.
+  EXPECT_EQ(renderer.ExecutionGeneration(), executionGeneration);
   EXPECT_EQ(currentPolicy.displayGeneration, stalePolicy.displayGeneration);
   EXPECT_EQ(currentPolicy.settingsGeneration, stalePolicy.settingsGeneration);
 

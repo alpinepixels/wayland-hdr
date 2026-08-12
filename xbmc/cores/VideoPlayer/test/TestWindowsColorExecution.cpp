@@ -66,6 +66,7 @@ VideoColorRenderRequest QualifiedHdrToSdrRequest()
   request.identity = {2, 3, 4};
   request.handle = {1, 5};
   request.rendererGeneration = 6;
+  request.rendererExecutionGeneration = 9;
   request.displayGeneration = 7;
   request.settingsGeneration = 8;
   request.disposition = PolicyDisposition::SUPPORTED;
@@ -146,6 +147,53 @@ TEST(TestWindowsColorExecution, QualifiedHdrToSdrRetainsExactToneMapContract)
   EXPECT_EQ(result.plan->mode, WindowsColorExecutionMode::HDR_TO_SDR);
   EXPECT_EQ(result.plan->toneMapMethod, VideoToneMapMethod::HABLE);
   EXPECT_DOUBLE_EQ(result.plan->toneMapParameter, 1.25);
+}
+
+TEST(TestWindowsColorExecution, CommonQualifiedAdmissionBindsExactRequestLifetime)
+{
+  const auto request = QualifiedHdrToSdrRequest();
+  const auto admission =
+      AdmitWindowsQualifiedExecution(request, request.desiredOutput,
+                                     request.rendererExecutionGeneration);
+
+  ASSERT_TRUE(admission.IsAccepted());
+  EXPECT_EQ(admission.disposition, RendererQualifiedExecutionDisposition::EXACT_EXECUTION);
+  EXPECT_EQ(admission.handle, request.handle);
+  EXPECT_EQ(admission.identity.sequence, request.identity.sequence);
+  EXPECT_EQ(admission.rendererGeneration, request.rendererGeneration);
+  EXPECT_EQ(admission.rendererExecutionGeneration, request.rendererExecutionGeneration);
+}
+
+TEST(TestWindowsColorExecution, CommonQualifiedAdmissionRejectsStaleLifetimeAndDirectTransport)
+{
+  auto request = QualifiedHdrToSdrRequest();
+  EXPECT_EQ(AdmitWindowsQualifiedExecution(request, request.desiredOutput, 0).rejection,
+            RendererQualifiedExecutionRejection::STALE_RENDERER_GENERATION);
+  EXPECT_EQ(AdmitWindowsQualifiedExecution(request, request.desiredOutput,
+                                           request.rendererExecutionGeneration + 1)
+                .rejection,
+            RendererQualifiedExecutionRejection::STALE_RENDERER_GENERATION);
+
+  request.execution = ColorExecutionDisposition::DIRECT;
+  EXPECT_EQ(AdmitWindowsQualifiedExecution(request, request.desiredOutput,
+                                           request.rendererExecutionGeneration)
+                .rejection,
+            RendererQualifiedExecutionRejection::UNSUPPORTED_PROCESSING);
+}
+
+TEST(TestWindowsColorExecution, CommonQualifiedAdmissionRejectsUnsupportedRetainedPlan)
+{
+  auto request = QualifiedHdrToSdrRequest();
+  request.source =
+      MakeSource(VideoSourceClassification::HLG, AVCOL_PRI_BT2020, AVCOL_TRC_ARIB_STD_B67);
+  request.processing.toneMap = ToneMapMode::HLG_TO_PQ;
+  request.processing.colorMap = {VideoColorMapMode::DISPLAY_PEAK_ADAPTATION};
+  request.desiredOutput = PqOutput();
+
+  EXPECT_EQ(AdmitWindowsQualifiedExecution(request, request.desiredOutput,
+                                           request.rendererExecutionGeneration)
+                .rejection,
+            RendererQualifiedExecutionRejection::UNSUPPORTED_PROCESSING);
 }
 
 TEST(TestWindowsColorExecution, QualifiedExecutionRejectsSignalRequestMismatch)
@@ -261,6 +309,19 @@ TEST(TestWindowsColorExecution, StaleHandleAndIdentityCannotResolveCurrentBindin
   auto staleIdentity = binding.identity;
   ++staleIdentity.sequence;
   EXPECT_FALSE(bindings.Lookup(binding.handle, staleIdentity));
+}
+
+TEST(TestWindowsColorExecution, QualifiedBindingCannotResolveAcrossRendererLifetime)
+{
+  WindowsColorExecutionBindings bindings{4};
+  auto binding = DirectSdrBinding();
+  binding.rendererGeneration = 6;
+  binding.rendererExecutionGeneration = 9;
+  ASSERT_EQ(bindings.Bind(binding), WindowsColorExecutionBindingStatus::BOUND);
+
+  EXPECT_TRUE(bindings.Lookup(binding.handle, binding.identity, 9));
+  EXPECT_FALSE(bindings.Lookup(binding.handle, binding.identity, 10));
+  EXPECT_FALSE(bindings.Lookup(binding.handle, binding.identity));
 }
 
 TEST(TestWindowsColorExecution, StaleBindingClearCannotClearCurrentBinding)
