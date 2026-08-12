@@ -6,6 +6,7 @@
 #pragma once
 
 #include "cores/VideoPlayer/VideoOutputImageDescriptionPreparation.h"
+#include "cores/VideoPlayer/VideoGuiCompositeParticipant.h"
 
 #include "ActivationMailboxAuthorityTarget.h"
 #include "ImageDescriptionPreparation.h"
@@ -606,6 +607,118 @@ public:
     return m_current;
   }
 
+  // The coordinator is the sole production output owner. This platform-neutral
+  // participant stores only immutable GUI contract/resource authority; Wayland
+  // adds the exact surface/image promotion qualification before a GUI lease can
+  // be committed. No backend object or native operation is represented here.
+  [[nodiscard]] KODI::VIDEO::GuiCompositeParticipantStatus RequestGuiCandidate(
+      const KODI::VIDEO::GuiCompositePreparationRequest& request)
+  {
+    std::scoped_lock lock(m_mutex);
+    if (m_closed)
+      return KODI::VIDEO::GuiCompositeParticipantStatus::CLOSED;
+    if (!request.IsValid() || !m_pendingOutputSuccessor ||
+        !SameActivationAuthorization(request.authorization,
+                                     m_pendingOutputSuccessor->command.authorization))
+    {
+      return KODI::VIDEO::GuiCompositeParticipantStatus::STALE;
+    }
+    return m_guiParticipant.Request(request);
+  }
+
+  [[nodiscard]] KODI::VIDEO::GuiCompositeParticipantStatus ReportGuiCandidatePreparation(
+      const KODI::VIDEO::GuiCompositePreparationRequest& request,
+      KODI::VIDEO::GuiCompositeBackendPreparationResult result,
+      std::optional<KODI::VIDEO::GuiCompositeResourceIdentity> resource = std::nullopt)
+  {
+    std::scoped_lock lock(m_mutex);
+    return m_closed ? KODI::VIDEO::GuiCompositeParticipantStatus::CLOSED
+                    : m_guiParticipant.ReportPreparation(request, result, resource);
+  }
+
+  [[nodiscard]] KODI::VIDEO::GuiCompositeParticipantStatus QualifyGuiPromotion(
+      const WaylandActiveOutputPromotionLease& outputLease,
+      const KODI::VIDEO::GuiCompositeParticipantCandidate& candidate,
+      KODI::VIDEO::GuiCompositePromotionLease& guiLease)
+  {
+    if (!outputLease.IsValid() || !candidate.IsValid() ||
+        !SameActivationAuthorization(candidate.request.authorization, outputLease.identity.authorization))
+    {
+      return KODI::VIDEO::GuiCompositeParticipantStatus::INVALID;
+    }
+    std::scoped_lock lock(m_mutex);
+    if (m_closed || !m_promotionLease ||
+        !SameWaylandAuthoritativeActiveOutputIdentity(*m_promotionLease, outputLease.identity))
+    {
+      return KODI::VIDEO::GuiCompositeParticipantStatus::STALE;
+    }
+    return m_guiParticipant.QualifyPromotion(candidate, outputLease.identity.authorization, guiLease);
+  }
+
+  // The owner-thread activation path must decide whether a modern GUI request
+  // has a genuine READY backend resource before it reaches native mutation.
+  // A PREPARING request is deliberately not a substitute for readiness.
+  [[nodiscard]] bool CanBeginImagePromotionWithGui(
+      const KODI::VIDEO::OutputPresentationAuthorization& authorization) const
+  {
+    std::scoped_lock lock(m_mutex);
+    return !m_closed && !m_guiParticipant.RequiresReadyCandidate(authorization);
+  }
+
+  [[nodiscard]] KODI::VIDEO::GuiCompositeParticipantStatus QualifyReadyGuiPromotion(
+      const WaylandActiveOutputPromotionLease& outputLease,
+      KODI::VIDEO::GuiCompositePromotionLease& guiLease)
+  {
+    if (!outputLease.IsValid())
+      return KODI::VIDEO::GuiCompositeParticipantStatus::INVALID;
+    std::scoped_lock lock(m_mutex);
+    if (m_closed || !m_promotionLease ||
+        !SameWaylandAuthoritativeActiveOutputIdentity(*m_promotionLease, outputLease.identity))
+    {
+      return KODI::VIDEO::GuiCompositeParticipantStatus::STALE;
+    }
+    const auto ready = m_guiParticipant.GetReadyCandidate();
+    if (!ready || !SameActivationAuthorization(ready->request.authorization,
+                                                outputLease.identity.authorization))
+    {
+      return KODI::VIDEO::GuiCompositeParticipantStatus::STALE;
+    }
+    return m_guiParticipant.QualifyPromotion(*ready, outputLease.identity.authorization, guiLease);
+  }
+
+  [[nodiscard]] std::optional<KODI::VIDEO::GuiCompositeParticipantSnapshot>
+  GetGuiParticipantSnapshot() const
+  {
+    std::scoped_lock lock(m_mutex);
+    if (!m_guiParticipant.HasLiveState())
+      return std::nullopt;
+    return m_guiParticipant.GetSnapshot();
+  }
+
+  [[nodiscard]] KODI::VIDEO::GuiCompositeParticipantStatus CompleteGuiRetirement(
+      const KODI::VIDEO::GuiCompositeResourceIdentity& resource,
+      KODI::VIDEO::GuiCompositeRetirementCompletion completion)
+  {
+    std::scoped_lock lock(m_mutex);
+    return m_guiParticipant.CompleteRetirement(resource, completion);
+  }
+
+  [[nodiscard]] KODI::VIDEO::GuiCompositeParticipantStatus MarkActiveGuiPhysicalUnavailable(
+      const KODI::VIDEO::GuiCompositeResourceIdentity& resource)
+  {
+    std::scoped_lock lock(m_mutex);
+    return m_closed ? KODI::VIDEO::GuiCompositeParticipantStatus::CLOSED
+                    : m_guiParticipant.MarkActivePhysicalUnavailable(resource);
+  }
+
+  [[nodiscard]] KODI::VIDEO::GuiCompositeParticipantStatus RevokeGuiCandidate(
+      const KODI::VIDEO::GuiCompositeParticipantCandidate& candidate)
+  {
+    std::scoped_lock lock(m_mutex);
+    return m_closed ? KODI::VIDEO::GuiCompositeParticipantStatus::CLOSED
+                    : m_guiParticipant.RevokeCandidate(candidate);
+  }
+
   // This records only the latest immutable command published by RenderManager's existing
   // current-output mailbox. It does not grant native mutation or replace active authority.
   [[nodiscard]] WaylandPendingOutputSuccessorStatus ValidatePendingOutputSuccessor(
@@ -622,10 +735,18 @@ public:
   }
 
   [[nodiscard]] WaylandPendingOutputSuccessorStatus SubmitPendingOutputSuccessor(
-      const KODI::VIDEO::CurrentOutputAuthorizationCommand& command)
+      const KODI::VIDEO::CurrentOutputAuthorizationCommand& command,
+      bool requireGuiParticipant = false)
   {
     if (!command.IsTransportValid())
       return WaylandPendingOutputSuccessorStatus::INVALID;
+
+    if (requireGuiParticipant &&
+        (!command.guiPreparation || !command.guiPreparation->IsValid() ||
+         !SameActivationAuthorization(command.guiPreparation->authorization, command.authorization)))
+    {
+      return WaylandPendingOutputSuccessorStatus::INVALID;
+    }
 
     const auto kind = ClassifyWaylandPendingOutputSuccessor(command);
     if (kind == WaylandPendingOutputSuccessorKind::UNSUPPORTED)
@@ -635,11 +756,41 @@ public:
     const auto status = EvaluatePendingOutputSuccessorLocked(command);
     if (status != WaylandPendingOutputSuccessorStatus::ACCEPTED)
       return status;
+
+    // A modern GUI request is part of this exact successor admission, not a
+    // second handoff after the command becomes visible to owner-thread
+    // activation. Validate the participant transition on a local copy before
+    // changing the authoritative transaction so a rejected GUI request cannot
+    // leave a half-admitted output command behind.
+    std::optional<KODI::VIDEO::GuiCompositeParticipant> nextGuiParticipant;
+    if (requireGuiParticipant)
+    {
+      nextGuiParticipant = m_guiParticipant;
+      auto guiStatus = nextGuiParticipant->Request(*command.guiPreparation);
+      if (guiStatus == KODI::VIDEO::GuiCompositeParticipantStatus::STALE)
+      {
+        // Only a physically incompatible successor revokes B. Equivalent
+        // frame/output authority requalifies B's existing backend bundle.
+        nextGuiParticipant->InvalidateForNewerOutput(command.authorization);
+        guiStatus = nextGuiParticipant->Request(*command.guiPreparation);
+      }
+      if (guiStatus != KODI::VIDEO::GuiCompositeParticipantStatus::ACCEPTED &&
+          guiStatus != KODI::VIDEO::GuiCompositeParticipantStatus::DUPLICATE &&
+          guiStatus != KODI::VIDEO::GuiCompositeParticipantStatus::REQUALIFIED)
+      {
+        return WaylandPendingOutputSuccessorStatus::INVALID;
+      }
+    }
+
     // A newer current-output command never revokes the active resource, but it does invalidate
     // any pre-promotion candidate qualification. This makes the existing candidate identity
     // fail at the native edge/commit if C is replaced by D, including the case where D retains
     // C's presentation authorization but advances only command ordering.
     m_eligibleCandidate.reset();
+    if (nextGuiParticipant)
+      m_guiParticipant = std::move(*nextGuiParticipant);
+    else
+      m_guiParticipant.InvalidateForNewerOutput(command.authorization);
     m_pendingOutputSuccessor = WaylandPendingOutputSuccessor{command, kind};
     return WaylandPendingOutputSuccessorStatus::ACCEPTED;
   }
@@ -1059,7 +1210,8 @@ public:
   [[nodiscard]] WaylandActiveOutputPromotionCommitResult CommitPromotion(
       const WaylandAuthoritativeActiveOutputSnapshot& candidate,
       const WaylandActivationReceiverQualification& qualification,
-      WaylandActivationMutationOutcome outcome)
+      WaylandActivationMutationOutcome outcome,
+      const KODI::VIDEO::GuiCompositePromotionLease* guiLease = nullptr)
   {
     if (!candidate.IsValid() || !candidate.identity.IsImageDescription() ||
         !qualification.IsValid() || qualification.revoked)
@@ -1083,6 +1235,28 @@ public:
     const bool resolvingDivergence = m_supersessionDivergence.has_value();
     if (resolvingDivergence && !IsDesignatedHdrConvergenceCandidateLocked(candidate.identity))
       return {WaylandActiveOutputPromotionStatus::STALE, false};
+
+    // A changed GUI contract is required output authority. PREPARING has no
+    // physical resource and cannot satisfy it: admission normally rejects the
+    // native edge first, and this locked check closes every alternate route to
+    // authoritative commit. An active equivalent GUI requalification remains
+    // separately permitted below without a new physical candidate.
+    if (m_guiParticipant.RequiresReadyCandidate(candidate.identity.authorization))
+      return {WaylandActiveOutputPromotionStatus::STALE, false};
+    if (m_guiParticipant.HasPromotionQualifiedCandidate())
+    {
+      if (!guiLease || !m_guiParticipant.CanCommit(*guiLease, candidate.identity.authorization))
+        return {WaylandActiveOutputPromotionStatus::STALE, false};
+    }
+    else if (guiLease)
+    {
+      return {WaylandActiveOutputPromotionStatus::STALE, false};
+    }
+    if (!guiLease && m_guiParticipant.HasActiveRequalification(candidate.identity.authorization) &&
+        !m_guiParticipant.CanCommitActiveRequalification(candidate.identity.authorization))
+    {
+      return {WaylandActiveOutputPromotionStatus::STALE, false};
+    }
 
     const auto previousActive = m_current;
     bool retirementAttemptRequired{false};
@@ -1133,6 +1307,21 @@ public:
       }
       m_supersessionDivergence.reset();
     }
+    if (guiLease &&
+        m_guiParticipant.Commit(*guiLease, candidate.identity.authorization) !=
+            KODI::VIDEO::GuiCompositeParticipantStatus::COMMITTED)
+    {
+      // CanCommit above and this call share m_mutex, so this is an invariant
+      // failure rather than a recoverable race. The physical promotion has not
+      // yet been published as current.
+      return {WaylandActiveOutputPromotionStatus::INVALID, false};
+    }
+    if (!guiLease && m_guiParticipant.HasActiveRequalification(candidate.identity.authorization) &&
+        m_guiParticipant.CommitActiveRequalification(candidate.identity.authorization) !=
+            KODI::VIDEO::GuiCompositeParticipantStatus::REQUALIFIED)
+    {
+      return {WaylandActiveOutputPromotionStatus::INVALID, false};
+    }
     m_current = candidate;
     return {WaylandActiveOutputPromotionStatus::COMMITTED, retirementAttemptRequired};
   }
@@ -1171,6 +1360,61 @@ public:
     const auto successorIdentity = MakeWaylandAuthoritativeActiveOutputIdentity(qualification);
     if (!successorIdentity.IsValid())
       return WaylandActiveOutputEquivalentSuccessorStatus::INVALID;
+
+    if (m_guiParticipant.RequiresReadyCandidate(successorIdentity.authorization))
+      return WaylandActiveOutputEquivalentSuccessorStatus::STALE;
+
+    // F-01 can advance the logical output without a second image-description
+    // mutation. A READY GUI candidate joins this same locked equivalent-
+    // successor commit; it is never independently installed by the shadow
+    // coordinator or the GL backend.
+    KODI::VIDEO::GuiCompositeParticipantStatus guiStatus{
+        KODI::VIDEO::GuiCompositeParticipantStatus::ACCEPTED};
+    std::optional<KODI::VIDEO::GuiCompositePromotionLease> readyGuiLease;
+    if (const auto ready = m_guiParticipant.GetReadyCandidate())
+    {
+      if (!SameActivationAuthorization(ready->request.authorization,
+                                       successorIdentity.authorization))
+      {
+        return WaylandActiveOutputEquivalentSuccessorStatus::STALE;
+      }
+      KODI::VIDEO::GuiCompositePromotionLease lease;
+      guiStatus = m_guiParticipant.QualifyPromotion(*ready, successorIdentity.authorization, lease);
+      if (guiStatus == KODI::VIDEO::GuiCompositeParticipantStatus::QUALIFIED ||
+          guiStatus == KODI::VIDEO::GuiCompositeParticipantStatus::DUPLICATE)
+      {
+        if (!m_guiParticipant.CanCommit(lease, successorIdentity.authorization))
+          return WaylandActiveOutputEquivalentSuccessorStatus::STALE;
+        readyGuiLease = std::move(lease);
+      }
+    }
+    else if (m_guiParticipant.HasActiveRequalification(successorIdentity.authorization))
+    {
+      if (!m_guiParticipant.CanCommitActiveRequalification(successorIdentity.authorization))
+        return WaylandActiveOutputEquivalentSuccessorStatus::STALE;
+      guiStatus = m_guiParticipant.CommitActiveRequalification(successorIdentity.authorization);
+    }
+    else if (m_guiParticipant.HasActiveCandidate())
+    {
+      guiStatus = m_guiParticipant.RequalifyActive(successorIdentity.authorization);
+    }
+    if (guiStatus != KODI::VIDEO::GuiCompositeParticipantStatus::ACCEPTED &&
+        guiStatus != KODI::VIDEO::GuiCompositeParticipantStatus::REQUALIFIED &&
+        guiStatus != KODI::VIDEO::GuiCompositeParticipantStatus::QUALIFIED &&
+        guiStatus != KODI::VIDEO::GuiCompositeParticipantStatus::DUPLICATE)
+    {
+      return WaylandActiveOutputEquivalentSuccessorStatus::STALE;
+    }
+
+    if (readyGuiLease &&
+        m_guiParticipant.Commit(*readyGuiLease, successorIdentity.authorization) !=
+            KODI::VIDEO::GuiCompositeParticipantStatus::COMMITTED)
+    {
+      // The predicate was checked under this same coordinator lock. Treat a
+      // contradiction as an invariant failure rather than publishing only
+      // half of the equivalent-successor tuple.
+      return WaylandActiveOutputEquivalentSuccessorStatus::STALE;
+    }
 
     m_current = {successorIdentity, WaylandAuthoritativeActiveOutputState::IMAGE_DESCRIPTION_ACTIVE};
     m_pendingOutputSuccessor.reset();
@@ -1304,6 +1548,7 @@ public:
     m_sdrTransitionTicketId.reset();
     m_pendingOutputSuccessor.reset();
     m_supersessionDivergence.reset();
+    m_guiParticipant.RevokeAll();
     work.logicalAuthorityRevoked = m_current.has_value();
     if (m_activePhysical)
     {
@@ -1347,6 +1592,7 @@ public:
     m_sdrTransitionTicketId.reset();
     m_pendingOutputSuccessor.reset();
     m_supersessionDivergence.reset();
+    m_guiParticipant.RevokeAll();
     work.logicalAuthorityRevoked = m_current.has_value();
     if (m_activePhysical)
     {
@@ -1918,6 +2164,10 @@ private:
   std::optional<WaylandAuthoritativeActiveOutputSnapshot> m_current;
   std::optional<CWaylandImageDescriptionPromotedPhysicalHandle> m_provisional;
   std::optional<CWaylandImageDescriptionPromotedPhysicalHandle> m_activePhysical;
+  // Platform-neutral GUI candidate/active/retiring authority, serialized by
+  // this transaction mutex. Backend-specific physical ownership joins it in
+  // Phase 10B; until then no live production path creates a GUI candidate.
+  KODI::VIDEO::GuiCompositeParticipant m_guiParticipant;
   std::optional<WaylandReadyPhysicalPreparation> m_readyPhysicalPreparation;
   std::optional<KODI::VIDEO::OutputImageDescriptionPreparationCommand>
       m_activePhysicalPreparation;

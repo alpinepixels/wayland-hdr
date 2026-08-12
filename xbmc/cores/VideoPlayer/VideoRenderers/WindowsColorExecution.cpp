@@ -8,6 +8,7 @@
 
 #include "WindowsColorExecution.h"
 
+#include <cmath>
 #include <tuple>
 
 namespace KODI::VIDEO
@@ -37,6 +38,16 @@ WindowsColorExecutionResult Accept(WindowsColorExecutionPlan plan)
   return {WindowsColorExecutionStatus::ACCEPTED, std::move(plan)};
 }
 
+WindowsColorExecutionIntentResult RejectIntent(WindowsColorExecutionIntentStatus status)
+{
+  return {status, std::nullopt};
+}
+
+WindowsColorExecutionIntentResult AcceptIntent(WindowsColorExecutionIntent intent)
+{
+  return {WindowsColorExecutionIntentStatus::ACCEPTED, std::move(intent)};
+}
+
 bool HasSupportedDirectMetadataSemantics(const VideoSourceColorState& source,
                                          const VideoOutputColorState& output)
 {
@@ -58,6 +69,18 @@ bool HasSupportedDirectMetadataSemantics(const VideoSourceColorState& source,
     return source.classification == VideoSourceClassification::HDR10_PLUS;
 
   return false;
+}
+
+bool HasSameIdentity(const VideoPictureIdentity& left, const VideoPictureIdentity& right)
+{
+  return std::tie(left.epoch, left.sequence, left.timelineGeneration) ==
+         std::tie(right.epoch, right.sequence, right.timelineGeneration);
+}
+
+bool IsBindingPlanValid(const WindowsColorExecutionPlan& plan)
+{
+  return IsWindowsColorOutputSignalSupported(plan.output) &&
+         std::isfinite(plan.toneMapParameter) && plan.toneMapParameter > 0.0;
 }
 
 } // namespace
@@ -143,10 +166,151 @@ WindowsColorExecutionResult ResolveWindowsQualifiedColorExecution(
       processing.colorMap.toneMapMethod != VideoToneMapMethod::OFF;
 
   if (!supportedHdrToSdr)
-    return Reject(WindowsColorExecutionStatus::UNSUPPORTED_PROCESSING);
+  {
+    const bool supportedHlgToPq =
+        request.desiredOutput.encoding == OutputEncoding::PQ_BT2020 &&
+        request.desiredOutput.mode == VideoOutputMode::HDR_PQ && IsHlgBt2020(request.source) &&
+        processing.path == ProcessingPath::COLOR_PROCESSOR &&
+        processing.toneMap == ToneMapMode::HLG_TO_PQ &&
+        processing.dolbyVisionReshape == DolbyVisionReshapeMode::NONE &&
+        processing.dynamicMetadata == DynamicMetadataMode::NONE &&
+        processing.colorMap.mode == VideoColorMapMode::DISPLAY_PEAK_ADAPTATION;
+    if (!supportedHlgToPq)
+      return Reject(WindowsColorExecutionStatus::UNSUPPORTED_PROCESSING);
+
+    return Accept({WindowsColorExecutionMode::HLG_TO_PQ, request.desiredOutput,
+                   processing.colorMap.toneMapMethod, processing.colorMap.toneMapParameter});
+  }
 
   return Accept({WindowsColorExecutionMode::HDR_TO_SDR, request.desiredOutput,
                  processing.colorMap.toneMapMethod, processing.colorMap.toneMapParameter});
+}
+
+WindowsColorExecutionIntentResult ResolveWindowsColorExecutionIntent(
+    const WindowsColorExecutionPlan& plan)
+{
+  if (!IsBindingPlanValid(plan))
+    return RejectIntent(WindowsColorExecutionIntentStatus::INVALID_PLAN);
+
+  switch (plan.mode)
+  {
+    case WindowsColorExecutionMode::DIRECT_SDR:
+      if (plan.output.encoding != OutputEncoding::SDR_BT709 ||
+          plan.toneMapMethod != VideoToneMapMethod::OFF || plan.toneMapParameter != 1.0)
+      {
+        return RejectIntent(WindowsColorExecutionIntentStatus::INVALID_PLAN);
+      }
+      return AcceptIntent({plan.output, false, false, false, VideoToneMapMethod::OFF, 1.0,
+                           WindowsColorExecutionMetadataAuthority::NONE, std::nullopt});
+
+    case WindowsColorExecutionMode::DIRECT_HDR10:
+    {
+      if (plan.output.encoding != OutputEncoding::PQ_BT2020 ||
+          plan.toneMapMethod != VideoToneMapMethod::OFF || plan.toneMapParameter != 1.0)
+      {
+        return RejectIntent(WindowsColorExecutionIntentStatus::INVALID_PLAN);
+      }
+
+      const auto& signal = plan.output.outputSignal;
+      const bool preservesEquivalentSource =
+          signal.decision == OutputStaticMetadataDecision::PRESERVE_EQUIVALENT_SOURCE &&
+          (signal.equivalence == OutputMetadataEquivalence::PROVEN_SOURCE ||
+           signal.equivalence == OutputMetadataEquivalence::PROVEN_COMPATIBLE_BASE);
+      if (signal.decision != OutputStaticMetadataDecision::OMIT && !preservesEquivalentSource)
+        return RejectIntent(WindowsColorExecutionIntentStatus::INVALID_PLAN);
+
+      return AcceptIntent(
+          {plan.output, true, false, false, VideoToneMapMethod::OFF, 1.0,
+           preservesEquivalentSource
+               ? WindowsColorExecutionMetadataAuthority::DIRECT_SOURCE_EQUIVALENT
+               : WindowsColorExecutionMetadataAuthority::NONE,
+           preservesEquivalentSource ? std::optional<VideoStaticHdrMetadata>{signal.staticMetadata}
+                                     : std::nullopt});
+    }
+
+    case WindowsColorExecutionMode::HDR_TO_SDR:
+      if (plan.output.encoding != OutputEncoding::SDR_BT709 ||
+          plan.toneMapMethod == VideoToneMapMethod::OFF)
+      {
+        return RejectIntent(WindowsColorExecutionIntentStatus::INVALID_PLAN);
+      }
+      return AcceptIntent({plan.output, false, true, false, plan.toneMapMethod,
+                           plan.toneMapParameter,
+                           WindowsColorExecutionMetadataAuthority::NONE, std::nullopt});
+
+    case WindowsColorExecutionMode::HLG_TO_PQ:
+      // Static HDR10 metadata may be deliberately absent for a PQ output, but
+      // the legacy HLG shader has a fixed 1000-nit transform rather than the
+      // plan's exact output target. Windows therefore does not advertise or
+      // execute this modern processing mode yet.
+      return RejectIntent(WindowsColorExecutionIntentStatus::UNSUPPORTED_EXECUTION);
+  }
+
+  return RejectIntent(WindowsColorExecutionIntentStatus::UNSUPPORTED_EXECUTION);
+}
+
+WindowsColorExecutionBindings::WindowsColorExecutionBindings(size_t slotCount)
+  : m_bindings(slotCount)
+{
+}
+
+WindowsColorExecutionBindingStatus WindowsColorExecutionBindings::Bind(
+    WindowsColorExecutionBinding binding)
+{
+  if (!binding.handle.QueueIndexValid(static_cast<int>(m_bindings.size())) ||
+      !binding.handle.HasGeneration())
+  {
+    return WindowsColorExecutionBindingStatus::INVALID_HANDLE;
+  }
+  if (!binding.identity.IsPresentationAdmissible())
+    return WindowsColorExecutionBindingStatus::INVALID_IDENTITY;
+  if (!IsBindingPlanValid(binding.plan))
+    return WindowsColorExecutionBindingStatus::INVALID_PLAN;
+
+  auto& current = m_bindings[binding.handle.index];
+  if (current)
+    return WindowsColorExecutionBindingStatus::OCCUPIED;
+
+  current = std::move(binding);
+  return WindowsColorExecutionBindingStatus::BOUND;
+}
+
+std::optional<WindowsColorExecutionPlan> WindowsColorExecutionBindings::Lookup(
+    const RenderFrameHandle& handle, const VideoPictureIdentity& identity) const
+{
+  if (!handle.QueueIndexValid(static_cast<int>(m_bindings.size())) || !handle.HasGeneration() ||
+      !identity.IsPresentationAdmissible())
+  {
+    return std::nullopt;
+  }
+
+  const auto& current = m_bindings[handle.index];
+  if (!current || current->handle != handle || !HasSameIdentity(current->identity, identity))
+    return std::nullopt;
+
+  return current->plan;
+}
+
+WindowsColorExecutionBindingStatus WindowsColorExecutionBindings::Clear(
+    const RenderFrameHandle& handle, const VideoPictureIdentity& identity)
+{
+  if (!handle.QueueIndexValid(static_cast<int>(m_bindings.size())) || !handle.HasGeneration())
+    return WindowsColorExecutionBindingStatus::INVALID_HANDLE;
+  if (!identity.IsPresentationAdmissible())
+    return WindowsColorExecutionBindingStatus::INVALID_IDENTITY;
+
+  auto& current = m_bindings[handle.index];
+  if (!current || current->handle != handle || !HasSameIdentity(current->identity, identity))
+    return WindowsColorExecutionBindingStatus::STALE_BINDING;
+
+  current.reset();
+  return WindowsColorExecutionBindingStatus::CLEARED;
+}
+
+void WindowsColorExecutionBindings::ClearAll()
+{
+  for (auto& binding : m_bindings)
+    binding.reset();
 }
 
 } // namespace KODI::VIDEO

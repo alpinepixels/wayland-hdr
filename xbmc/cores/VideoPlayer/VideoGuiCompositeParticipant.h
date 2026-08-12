@@ -1,0 +1,541 @@
+/*
+ *  Copyright (C) 2026 Team Kodi
+ *  SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#pragma once
+
+#include "VideoColorPolicySnapshots.h"
+#include "VideoOutputCoordinator.h"
+
+#include <algorithm>
+#include <compare>
+#include <optional>
+#include <vector>
+
+namespace KODI::VIDEO
+{
+
+// This is a backend-issued physical-lifetime identity. It is deliberately
+// independent of output authorization and output-environment generations.
+struct GuiCompositeResourceIdentity
+{
+  uint64_t generation{0};
+
+  [[nodiscard]] bool IsValid() const { return generation != 0; }
+  auto operator<=>(const GuiCompositeResourceIdentity&) const = default;
+};
+
+enum class GuiCompositeBackendPreparationResult
+{
+  READY,
+  FAILED,
+  UNSUPPORTED,
+};
+
+enum class GuiCompositeRetirementCompletion
+{
+  COMPLETE,
+  FAILED,
+};
+
+enum class GuiCompositeParticipantState
+{
+  ABSENT,
+  PREPARING,
+  READY,
+  PROMOTION_QUALIFIED,
+  ACTIVE,
+  RETIRING,
+};
+
+enum class GuiCompositeParticipantStatus
+{
+  ACCEPTED,
+  READY,
+  QUALIFIED,
+  COMMITTED,
+  RETIRING,
+  COMPLETE,
+  REQUALIFIED,
+  DUPLICATE,
+  STALE,
+  CLOSED,
+  UNSUPPORTED,
+  INVALID,
+};
+
+// A request is logical authority only. In particular, it must never be used
+// as a stand-in for a backend resource lifetime. A backend can attach its
+// independently-issued resource identity only when it has actually prepared
+// that resource (Phase 10B).
+struct GuiCompositePreparationRequest
+{
+  OutputPresentationAuthorization authorization;
+  OutputEnvironmentSnapshot environment;
+  GuiCompositeContract contract;
+
+  [[nodiscard]] bool IsValid() const
+  {
+    if (!authorization.IsValid() ||
+        !environment.IsCurrentFor(authorization.displayGeneration, authorization.settingsGeneration) ||
+        !environment.HasAuthoritativeGuiFacts())
+    {
+      return false;
+    }
+
+    switch (contract.encoding)
+    {
+      case GuiCompositeEncoding::SDR_DIRECT:
+      case GuiCompositeEncoding::SDR_IN_PQ:
+      case GuiCompositeEncoding::SDR_IN_HLG:
+        break;
+    }
+    return contract.range == *environment.range &&
+           contract.sdrReferenceWhiteNits == *environment.guiReferenceWhiteNits;
+  }
+};
+
+[[nodiscard]] inline bool SameGuiCompositePreparationRequest(
+    const GuiCompositePreparationRequest& left, const GuiCompositePreparationRequest& right)
+{
+  const auto sameIdentity = [](const VideoPictureIdentity& first,
+                               const VideoPictureIdentity& second)
+  {
+    return first.epoch == second.epoch && first.sequence == second.sequence &&
+           first.timelineGeneration == second.timelineGeneration;
+  };
+  return left.authorization.owner == right.authorization.owner &&
+         sameIdentity(left.authorization.identity, right.authorization.identity) &&
+         left.authorization.handle == right.authorization.handle &&
+         left.authorization.rendererGeneration == right.authorization.rendererGeneration &&
+         left.authorization.displayGeneration == right.authorization.displayGeneration &&
+         left.authorization.settingsGeneration == right.authorization.settingsGeneration &&
+         left.environment.IsCurrentFor(right.environment.displayGeneration,
+                                       right.environment.settingsGeneration) &&
+         right.environment.IsCurrentFor(left.environment.displayGeneration,
+                                        left.environment.settingsGeneration) &&
+         HasSameGuiCompositeContract(left.contract, right.contract);
+}
+
+// Presentation identity/handle are exact logical authority, not GUI physical
+// preparation facts. A newer frame may therefore requalify an in-flight or
+// READY backend bundle only when the immutable environment, renderer/display
+// generations and GUI contract remain identical.
+[[nodiscard]] inline bool HasSameGuiCompositePhysicalPreparation(
+    const GuiCompositePreparationRequest& left, const GuiCompositePreparationRequest& right)
+{
+  return left.authorization.owner == right.authorization.owner &&
+         left.authorization.rendererGeneration == right.authorization.rendererGeneration &&
+         left.authorization.displayGeneration == right.authorization.displayGeneration &&
+         left.authorization.settingsGeneration == right.authorization.settingsGeneration &&
+         HasSameOutputEnvironmentSnapshot(left.environment, right.environment) &&
+         left.environment.IsCurrentFor(right.authorization.displayGeneration,
+                                       right.authorization.settingsGeneration) &&
+         right.environment.IsCurrentFor(left.authorization.displayGeneration,
+                                        left.authorization.settingsGeneration) &&
+         HasSameGuiCompositeContract(left.contract, right.contract);
+}
+
+// A READY candidate owns exactly one genuine backend resource. The generation
+// is intentionally absent while the request is PREPARING.
+struct GuiCompositeParticipantCandidate
+{
+  GuiCompositePreparationRequest request;
+  GuiCompositeResourceIdentity resource;
+
+  [[nodiscard]] bool IsValid() const { return request.IsValid() && resource.IsValid(); }
+};
+
+[[nodiscard]] inline bool SameGuiCompositeParticipantCandidate(
+    const GuiCompositeParticipantCandidate& left,
+    const GuiCompositeParticipantCandidate& right)
+{
+  return left.resource == right.resource &&
+         SameGuiCompositePreparationRequest(left.request, right.request);
+}
+
+struct GuiCompositePromotionLease
+{
+  GuiCompositeParticipantCandidate candidate;
+
+  [[nodiscard]] bool IsValid() const { return candidate.IsValid(); }
+};
+
+struct GuiCompositeRetirementRecord
+{
+  GuiCompositeParticipantCandidate candidate;
+  bool backendCompletionPending{true};
+
+  [[nodiscard]] bool IsValid() const { return candidate.IsValid(); }
+};
+
+struct GuiCompositeParticipantSnapshot
+{
+  GuiCompositeParticipantState state{GuiCompositeParticipantState::ABSENT};
+  std::optional<GuiCompositePreparationRequest> preparing;
+  std::optional<GuiCompositeParticipantCandidate> ready;
+  std::optional<GuiCompositePreparationRequest> requalifying;
+  std::optional<GuiCompositeParticipantCandidate> active;
+  std::vector<GuiCompositeRetirementRecord> retiring;
+  bool activePhysicalResourceAvailable{false};
+};
+
+// Locking is supplied by the authoritative output transaction which hosts this
+// model. The model deliberately has no backend object, native call, timer, or
+// platform type: a backend only reports the typed preparation/retirement facts.
+class GuiCompositeParticipant
+{
+public:
+  [[nodiscard]] GuiCompositeParticipantStatus Request(
+      const GuiCompositePreparationRequest& request)
+  {
+    if (!request.IsValid())
+      return GuiCompositeParticipantStatus::INVALID;
+    if (m_preparing)
+    {
+      if (SameGuiCompositePreparationRequest(*m_preparing, request))
+        return GuiCompositeParticipantStatus::DUPLICATE;
+      if (!HasSameGuiCompositePhysicalPreparation(*m_preparing, request))
+        return GuiCompositeParticipantStatus::STALE;
+
+      // The backend bundle is still physically equivalent. Advance only the
+      // exact logical authority; never retire an in-flight/READY resource
+      // because a decoded frame or render request changed.
+      m_preparing = request;
+      if (m_ready)
+        m_ready->request = request;
+      m_lease.reset();
+      m_state = m_ready ? GuiCompositeParticipantState::READY
+                        : GuiCompositeParticipantState::PREPARING;
+      return GuiCompositeParticipantStatus::REQUALIFIED;
+    }
+    if (CanReuseActive(request))
+    {
+      m_requalifying = request;
+      return GuiCompositeParticipantStatus::REQUALIFIED;
+    }
+    if (m_active && SameGuiCompositePreparationRequest(m_active->request, request))
+      return GuiCompositeParticipantStatus::DUPLICATE;
+    m_preparing = request;
+    m_state = GuiCompositeParticipantState::PREPARING;
+    return GuiCompositeParticipantStatus::ACCEPTED;
+  }
+
+  // READY is the first point at which a physical resource generation exists.
+  // A logical PREPARING request can never reach READY without this exact
+  // backend-issued identity.
+  [[nodiscard]] GuiCompositeParticipantStatus ReportPreparation(
+      const GuiCompositePreparationRequest& request,
+      GuiCompositeBackendPreparationResult result,
+      std::optional<GuiCompositeResourceIdentity> resource = std::nullopt)
+  {
+    if (!request.IsValid())
+      return GuiCompositeParticipantStatus::INVALID;
+    if (!m_preparing || !SameGuiCompositePreparationRequest(*m_preparing, request))
+      return GuiCompositeParticipantStatus::STALE;
+
+    switch (result)
+    {
+      case GuiCompositeBackendPreparationResult::READY:
+        if (!resource || !resource->IsValid())
+          return GuiCompositeParticipantStatus::INVALID;
+        m_ready = GuiCompositeParticipantCandidate{*m_preparing, *resource};
+        m_state = GuiCompositeParticipantState::READY;
+        return GuiCompositeParticipantStatus::READY;
+      case GuiCompositeBackendPreparationResult::FAILED:
+        // A backend which has acquired a resource must first report the
+        // resource as READY, then retire that exact candidate through the
+        // named path. Silently accepting it here would lose physical
+        // ownership behind a logical failure result.
+        if (resource)
+          return GuiCompositeParticipantStatus::INVALID;
+        m_preparing.reset();
+        m_ready.reset();
+        m_lease.reset();
+        m_state = StateAfterPendingRemoval();
+        return GuiCompositeParticipantStatus::ACCEPTED;
+      case GuiCompositeBackendPreparationResult::UNSUPPORTED:
+        if (resource)
+          return GuiCompositeParticipantStatus::INVALID;
+        m_preparing.reset();
+        m_ready.reset();
+        m_lease.reset();
+        m_state = StateAfterPendingRemoval();
+        return GuiCompositeParticipantStatus::UNSUPPORTED;
+    }
+    return GuiCompositeParticipantStatus::INVALID;
+  }
+
+  [[nodiscard]] GuiCompositeParticipantStatus QualifyPromotion(
+      const GuiCompositeParticipantCandidate& candidate,
+      const OutputPresentationAuthorization& exactOutputAuthorization,
+      GuiCompositePromotionLease& lease)
+  {
+    if (!candidate.IsValid() || !exactOutputAuthorization.IsValid())
+      return GuiCompositeParticipantStatus::INVALID;
+    if (!m_preparing || !m_ready || m_state != GuiCompositeParticipantState::READY ||
+        !SameGuiCompositeParticipantCandidate(*m_ready, candidate) ||
+        !SameAuthorization(candidate.request.authorization, exactOutputAuthorization))
+    {
+      return GuiCompositeParticipantStatus::STALE;
+    }
+    if (m_lease)
+    {
+      if (!SameGuiCompositeParticipantCandidate(m_lease->candidate, candidate))
+        return GuiCompositeParticipantStatus::STALE;
+      lease = *m_lease;
+      return GuiCompositeParticipantStatus::DUPLICATE;
+    }
+    lease = {candidate};
+    m_lease = lease;
+    m_state = GuiCompositeParticipantState::PROMOTION_QUALIFIED;
+    return GuiCompositeParticipantStatus::QUALIFIED;
+  }
+
+  [[nodiscard]] bool CanCommit(const GuiCompositePromotionLease& lease,
+                               const OutputPresentationAuthorization& exactOutputAuthorization) const
+  {
+    return lease.IsValid() && exactOutputAuthorization.IsValid() && m_preparing && m_lease &&
+           m_state == GuiCompositeParticipantState::PROMOTION_QUALIFIED &&
+           m_ready && SameGuiCompositeParticipantCandidate(*m_ready, lease.candidate) &&
+           SameGuiCompositeParticipantCandidate(m_lease->candidate, lease.candidate) &&
+           SameAuthorization(lease.candidate.request.authorization, exactOutputAuthorization);
+  }
+
+  [[nodiscard]] GuiCompositeParticipantStatus Commit(
+      const GuiCompositePromotionLease& lease,
+      const OutputPresentationAuthorization& exactOutputAuthorization)
+  {
+    if (!CanCommit(lease, exactOutputAuthorization))
+      return GuiCompositeParticipantStatus::STALE;
+    if (m_active)
+      RememberCandidateCleanup(*m_active);
+    m_active = *m_ready;
+    m_preparing.reset();
+    m_ready.reset();
+    m_lease.reset();
+    m_activePhysicalResourceAvailable = true;
+    m_state = GuiCompositeParticipantState::ACTIVE;
+    return GuiCompositeParticipantStatus::COMMITTED;
+  }
+
+  [[nodiscard]] GuiCompositeParticipantStatus CommitActiveRequalification(
+      const OutputPresentationAuthorization& exactOutputAuthorization)
+  {
+    if (!CanCommitActiveRequalification(exactOutputAuthorization))
+    {
+      return GuiCompositeParticipantStatus::STALE;
+    }
+    m_active->request = *m_requalifying;
+    m_requalifying.reset();
+    m_state = GuiCompositeParticipantState::ACTIVE;
+    return GuiCompositeParticipantStatus::REQUALIFIED;
+  }
+
+  [[nodiscard]] GuiCompositeParticipantStatus RevokeCandidate(
+      const GuiCompositeParticipantCandidate& candidate)
+  {
+    if (!candidate.IsValid())
+      return GuiCompositeParticipantStatus::INVALID;
+    if (!m_preparing || !m_ready || !SameGuiCompositeParticipantCandidate(*m_ready, candidate))
+      return GuiCompositeParticipantStatus::STALE;
+    RememberCandidateCleanup(*m_ready);
+    m_preparing.reset();
+    m_ready.reset();
+    m_lease.reset();
+    m_requalifying.reset();
+    m_state = StateAfterPendingRemoval();
+    return GuiCompositeParticipantStatus::RETIRING;
+  }
+
+  [[nodiscard]] GuiCompositeParticipantStatus RevokeRequest(
+      const GuiCompositePreparationRequest& request)
+  {
+    if (!request.IsValid())
+      return GuiCompositeParticipantStatus::INVALID;
+    if (!m_preparing || !SameGuiCompositePreparationRequest(*m_preparing, request))
+      return GuiCompositeParticipantStatus::STALE;
+    if (m_ready)
+      RememberCandidateCleanup(*m_ready);
+    m_preparing.reset();
+    m_ready.reset();
+    m_lease.reset();
+    m_requalifying.reset();
+    m_state = StateAfterPendingRemoval();
+    return GuiCompositeParticipantStatus::ACCEPTED;
+  }
+
+  void RevokeAll()
+  {
+    if (m_ready)
+      RememberCandidateCleanup(*m_ready);
+    if (m_active)
+      RememberCandidateCleanup(*m_active);
+    m_preparing.reset();
+    m_ready.reset();
+    m_lease.reset();
+    m_requalifying.reset();
+    m_active.reset();
+    m_activePhysicalResourceAvailable = false;
+    m_state = m_retiring.empty() ? GuiCompositeParticipantState::ABSENT
+                                 : GuiCompositeParticipantState::RETIRING;
+  }
+
+  [[nodiscard]] GuiCompositeParticipantStatus CompleteRetirement(
+      const GuiCompositeResourceIdentity& resource,
+      GuiCompositeRetirementCompletion completion)
+  {
+    if (!resource.IsValid())
+      return GuiCompositeParticipantStatus::INVALID;
+    const auto record = std::find_if(m_retiring.begin(), m_retiring.end(),
+                                     [&resource](const auto& candidate)
+                                     { return candidate.candidate.resource == resource; });
+    if (record == m_retiring.end())
+      return GuiCompositeParticipantStatus::STALE;
+    if (completion == GuiCompositeRetirementCompletion::FAILED)
+      return GuiCompositeParticipantStatus::RETIRING;
+    m_retiring.erase(record);
+    m_state = StateAfterPendingRemoval();
+    return GuiCompositeParticipantStatus::COMPLETE;
+  }
+
+  // A context can destroy the physical object, but not the active immutable
+  // contract. The backend must subsequently prepare a new resource against
+  // that contract through the normal candidate path.
+  [[nodiscard]] GuiCompositeParticipantStatus MarkActivePhysicalUnavailable(
+      const GuiCompositeResourceIdentity& resource)
+  {
+    if (!resource.IsValid() || !m_active || m_active->resource != resource)
+      return GuiCompositeParticipantStatus::STALE;
+    m_activePhysicalResourceAvailable = false;
+    return GuiCompositeParticipantStatus::ACCEPTED;
+  }
+
+  [[nodiscard]] GuiCompositeParticipantSnapshot GetSnapshot() const
+  {
+    return {m_state, m_preparing, m_ready, m_requalifying, m_active, m_retiring,
+            m_activePhysicalResourceAvailable};
+  }
+
+  [[nodiscard]] bool HasLiveState() const
+  {
+    return m_preparing.has_value() || m_ready.has_value() || m_requalifying.has_value() ||
+           m_active.has_value() || !m_retiring.empty();
+  }
+
+  [[nodiscard]] bool HasAuthoritativeOrPendingState() const
+  {
+    return m_ready.has_value() || m_active.has_value();
+  }
+
+  [[nodiscard]] bool HasPromotionQualifiedCandidate() const { return m_lease.has_value(); }
+
+  [[nodiscard]] std::optional<GuiCompositeParticipantCandidate> GetReadyCandidate() const
+  {
+    return m_ready;
+  }
+
+  [[nodiscard]] bool RequiresReadyCandidate(
+      const OutputPresentationAuthorization& authorization) const
+  {
+    return m_preparing && SameAuthorization(m_preparing->authorization, authorization) && !m_ready;
+  }
+
+  [[nodiscard]] bool HasActiveRequalification(
+      const OutputPresentationAuthorization& authorization) const
+  {
+    return m_requalifying && SameAuthorization(m_requalifying->authorization, authorization);
+  }
+
+  [[nodiscard]] bool CanCommitActiveRequalification(
+      const OutputPresentationAuthorization& authorization) const
+  {
+    return m_requalifying && m_active &&
+           SameAuthorization(m_requalifying->authorization, authorization) &&
+           CanReuseActive(*m_requalifying);
+  }
+
+  [[nodiscard]] bool HasActiveCandidate() const { return m_active.has_value(); }
+
+  // A newer output authorization invalidates only its predecessor request;
+  // it never changes the active/LKG resource. If a future backend had already
+  // made the request READY, that exact resource is retained for retirement.
+  void InvalidateForNewerOutput(const OutputPresentationAuthorization& authorization)
+  {
+    if (m_preparing && !SameAuthorization(m_preparing->authorization, authorization))
+      static_cast<void>(RevokeRequest(*m_preparing));
+    if (m_requalifying && !SameAuthorization(m_requalifying->authorization, authorization))
+      m_requalifying.reset();
+  }
+
+  [[nodiscard]] GuiCompositeParticipantStatus RequalifyActive(
+      const OutputPresentationAuthorization& successorAuthorization)
+  {
+    if (!successorAuthorization.IsValid() || !m_active ||
+        m_active->request.authorization.rendererGeneration != successorAuthorization.rendererGeneration ||
+        m_active->request.authorization.displayGeneration != successorAuthorization.displayGeneration ||
+        m_active->request.authorization.settingsGeneration != successorAuthorization.settingsGeneration ||
+        !m_active->request.environment.IsCurrentFor(successorAuthorization.displayGeneration,
+                                             successorAuthorization.settingsGeneration))
+    {
+      return GuiCompositeParticipantStatus::STALE;
+    }
+    m_active->request.authorization = successorAuthorization;
+    return GuiCompositeParticipantStatus::ACCEPTED;
+  }
+
+private:
+  // OutputPresentationAuthorization already supplies the authoritative
+  // renderer/display/settings/picture/handle domains. Keep the comparison
+  // local so the participant never introduces a second output identity.
+  [[nodiscard]] static bool SameAuthorization(const OutputPresentationAuthorization& left,
+                                              const OutputPresentationAuthorization& right)
+  {
+    return left.owner == right.owner && left.identity.epoch == right.identity.epoch &&
+           left.identity.sequence == right.identity.sequence &&
+           left.identity.timelineGeneration == right.identity.timelineGeneration &&
+           left.handle == right.handle &&
+           left.rendererGeneration == right.rendererGeneration &&
+           left.displayGeneration == right.displayGeneration &&
+           left.settingsGeneration == right.settingsGeneration;
+  }
+
+  void RememberCandidateCleanup(const GuiCompositeParticipantCandidate& candidate)
+  {
+    const auto existing = std::find_if(m_retiring.begin(), m_retiring.end(),
+                                       [&candidate](const auto& record)
+                                       { return record.candidate.resource == candidate.resource; });
+    if (existing == m_retiring.end())
+      m_retiring.push_back({candidate, true});
+  }
+
+  [[nodiscard]] bool CanReuseActive(const GuiCompositePreparationRequest& request) const
+  {
+    return m_active && m_activePhysicalResourceAvailable &&
+           m_active->request.authorization.rendererGeneration == request.authorization.rendererGeneration &&
+           m_active->request.environment.IsCurrentFor(request.authorization.displayGeneration,
+                                                       request.authorization.settingsGeneration) &&
+           request.environment.IsCurrentFor(m_active->request.authorization.displayGeneration,
+                                            m_active->request.authorization.settingsGeneration) &&
+           HasSameGuiCompositeContract(m_active->request.contract, request.contract);
+  }
+
+  [[nodiscard]] GuiCompositeParticipantState StateAfterPendingRemoval() const
+  {
+    return m_active ? GuiCompositeParticipantState::ACTIVE
+                    : m_retiring.empty() ? GuiCompositeParticipantState::ABSENT
+                                         : GuiCompositeParticipantState::RETIRING;
+  }
+
+  GuiCompositeParticipantState m_state{GuiCompositeParticipantState::ABSENT};
+  std::optional<GuiCompositePreparationRequest> m_preparing;
+  std::optional<GuiCompositeParticipantCandidate> m_ready;
+  std::optional<GuiCompositePromotionLease> m_lease;
+  std::optional<GuiCompositePreparationRequest> m_requalifying;
+  std::optional<GuiCompositeParticipantCandidate> m_active;
+  std::vector<GuiCompositeRetirementRecord> m_retiring;
+  bool m_activePhysicalResourceAvailable{false};
+};
+
+} // namespace KODI::VIDEO

@@ -11,12 +11,13 @@
 #include "DirectXHelper.h"
 #include "HDRStatus.h"
 #include "guilib/D3DResource.h"
+#include "utils/HDRCapabilities.h"
 
 #include <functional>
 #include <memory>
 
 #include <concrt.h>
-#include <dxgi1_5.h>
+#include <dxgi1_6.h>
 #include <winrt/windows.foundation.h>
 #include <wrl.h>
 #include <wrl/client.h>
@@ -69,6 +70,7 @@ namespace DX
     CD3DTexture& GetBackBuffer() { return m_backBufferTex; }
 
     void GetOutput(IDXGIOutput** ppOutput) const;
+    [[nodiscard]] DisplayCapabilityQuery QueryDisplayCapabilities() const;
     /*!
      * \brief Retrieve current output and output description. Use cached data first to avoid delays due
      * to dxgi internal multithreading synchronization.
@@ -94,6 +96,7 @@ namespace DX
     // HDR display support
     HDR_STATUS ToggleHDR();
     void SetHdrMetaData(DXGI_HDR_METADATA_HDR10& hdr10) const;
+    void ClearHdrMetaData() const;
     void SetHdrColorSpace(const DXGI_COLOR_SPACE_TYPE colorSpace);
     bool IsHDROutput() const { return m_IsHDROutput; }
     bool IsTransferPQ() const { return m_IsTransferPQ; }

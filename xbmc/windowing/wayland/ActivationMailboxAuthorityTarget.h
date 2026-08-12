@@ -466,8 +466,7 @@ public:
     auto& record = it->second;
     if (record.state == WaylandActivationMutationTicketState::COMPLETE)
       return {ticketId, WaylandActivationMutationOutcome::DUPLICATE};
-    if (record.operation == WaylandActivationMutationOperation::CANDIDATE_ACTIVATION ||
-        record.state != WaylandActivationMutationTicketState::MUTATION_BEGUN)
+    if (record.state != WaylandActivationMutationTicketState::MUTATION_BEGUN)
       return {ticketId, WaylandActivationMutationOutcome::STALE};
 
     record.state = WaylandActivationMutationTicketState::COMPLETE;

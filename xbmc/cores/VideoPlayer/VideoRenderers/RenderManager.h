@@ -287,6 +287,14 @@ public:
   void HandleGUIRenderStarvation();
   //! Final defensive boundary for producer output during player shutdown.
   void ClosePresentationAdmission();
+  // Publish canonical idle SDR after video admission has closed. This uses the
+  // established system-neutral authorization and never fabricates a frame.
+  [[nodiscard]] bool RequestCanonicalIdleSdrSuccessor();
+  // The platform reports the exact terminal physical outcome for a previously
+  // accepted system-neutral successor. Only physical success may make its
+  // output-shadow command current.
+  void CompleteCanonicalIdleSdrSuccessor(
+      const KODI::VIDEO::CurrentOutputAuthorizationCommand& command, bool physicalSuccess);
 
   /*!
    * \brief True if any subtitle/overlay is visible on the current presented
@@ -941,6 +949,8 @@ protected:
   std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommand>
   BuildCurrentOutputAuthorizationCommandLocked(const PresentationFrame& frame,
                                                uint64_t timelineGeneration) const;
+  std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommand>
+  BuildCanonicalIdleSdrSuccessorCommandLocked() const;
   KODI::VIDEO::CurrentOutputMailboxResult PublishOutputShadowCommandLocked(
       const KODI::VIDEO::CurrentOutputAuthorizationCommand& command);
   std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommand>

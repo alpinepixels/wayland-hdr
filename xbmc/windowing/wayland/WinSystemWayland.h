@@ -26,6 +26,7 @@
 #include <ctime>
 #include <list>
 #include <map>
+#include <optional>
 #include <set>
 #include <time.h>
 
@@ -87,7 +88,7 @@ public:
       const KODI::VIDEO::VideoOutputColorState& output) override;
   HDR_STATUS GetOSHDRStatus() override;
   bool IsHDRDisplay() override;
-  CHDRCapabilities GetDisplayHDRCapabilities() const override;
+  DisplayCapabilityQuery QueryDisplayCapabilities() const override;
 
   float GetSyncOutputRefreshRate();
   float GetDisplayLatency() override;
@@ -109,6 +110,8 @@ public:
       const KODI::VIDEO::OutputPresentationAuthorization& authorization) override;
   [[nodiscard]] bool SubmitCurrentOutputAuthorizationCommand(
       const KODI::VIDEO::CurrentOutputAuthorizationCommand& command) override;
+  void SetCanonicalIdleSdrSuccessorCompletionHandler(
+      std::function<void(const KODI::VIDEO::CurrentOutputAuthorizationCommand&, bool)> handler) override;
   std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget>
   GetImageDescriptionActivationMailboxAuthorityTarget() override;
   std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget>
@@ -130,6 +133,15 @@ protected:
   {
     return m_bufferSize;
   }
+  CSizeInt GetSurfaceSize() const
+  {
+    return m_surfaceSize;
+  }
+  // EGL surface recreation keeps this wl_surface alive, but explicitly
+  // reassert its logical opaque region before the first replacement buffer is
+  // committed. Wayland regions use surface-local logical coordinates, never
+  // scaled attached-buffer pixels.
+  void ReassertMainSurfaceOpaqueRegion();
   std::unique_ptr<CConnection> const& GetConnection()
   {
     return m_connection;
@@ -142,6 +154,25 @@ protected:
 
   void PrepareFramePresentation();
   void FinishFramePresentation();
+  [[nodiscard]] KODI::VIDEO::GuiCompositeParticipantStatus
+  SubmitGuiCompositePreparationRequest(
+      const KODI::VIDEO::GuiCompositePreparationRequest& request);
+  [[nodiscard]] KODI::VIDEO::GuiCompositeParticipantStatus ReportGuiCompositePreparation(
+      const KODI::VIDEO::GuiCompositePreparationRequest& request,
+      KODI::VIDEO::GuiCompositeBackendPreparationResult result,
+      std::optional<KODI::VIDEO::GuiCompositeResourceIdentity> resource = std::nullopt);
+  [[nodiscard]] std::optional<KODI::VIDEO::GuiCompositeParticipantSnapshot>
+  GetGuiCompositeParticipantSnapshot() const;
+  [[nodiscard]] KODI::VIDEO::GuiCompositeParticipantStatus CompleteGuiCompositeRetirement(
+      const KODI::VIDEO::GuiCompositeResourceIdentity& resource,
+      KODI::VIDEO::GuiCompositeRetirementCompletion completion);
+  [[nodiscard]] KODI::VIDEO::GuiCompositeParticipantStatus MarkActiveGuiCompositePhysicalUnavailable(
+      const KODI::VIDEO::GuiCompositeResourceIdentity& resource);
+  [[nodiscard]] KODI::VIDEO::GuiCompositeParticipantStatus RevokeGuiCompositeCandidate(
+      const KODI::VIDEO::GuiCompositeParticipantCandidate& candidate);
+  [[nodiscard]] bool SubmitCurrentOutputAuthorizationCommandWithGuiParticipant(
+      const KODI::VIDEO::CurrentOutputAuthorizationCommand& command,
+      bool requireGuiParticipant);
   virtual void SetContextSize(CSizeInt size) = 0;
   virtual IShellSurface* CreateShellSurface(const std::string& name);
 

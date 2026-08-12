@@ -35,7 +35,7 @@ public:
   static bool SupportsMediaCodecMimeType(const std::string& mimeType);
 
   static std::vector<int> GetDisplaySupportedHdrTypes();
-  static CHDRCapabilities GetDisplayHDRCapabilities();
+  static DisplayCapabilityQuery QueryDisplayCapabilities();
   static std::pair<bool, bool> GetDolbyVisionCapabilities();
 
 protected:

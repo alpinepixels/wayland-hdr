@@ -446,6 +446,28 @@ public:
     return manager.BuildCurrentOutputAuthorizationCommandLocked(frame, timelineGeneration);
   }
 
+  static std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommand> IdleSdrAuthorization(
+      CRenderManager& manager)
+  {
+    std::unique_lock lock(manager.m_presentlock);
+    return manager.BuildCanonicalIdleSdrSuccessorCommandLocked();
+  }
+
+  static bool PublishOutputCommand(CRenderManager& manager,
+                                   const KODI::VIDEO::CurrentOutputAuthorizationCommand& command)
+  {
+    std::unique_lock lock(manager.m_outputShadowMutex);
+    return manager.m_outputAuthorizationMailbox.Publish(command) ==
+           KODI::VIDEO::CurrentOutputMailboxResult::PUBLISHED;
+  }
+
+  static void CompleteIdleSdr(CRenderManager& manager,
+                              const KODI::VIDEO::CurrentOutputAuthorizationCommand& command,
+                              bool physicalSuccess)
+  {
+    manager.CompleteCanonicalIdleSdrSuccessor(command, physicalSuccess);
+  }
+
   static const std::optional<KODI::VIDEO::PendingOutputRecord>& ShadowPending(
       const CRenderManager& manager)
   {
@@ -3181,6 +3203,10 @@ TEST(TestRenderManagerColorState, SuccessfulSubmissionBindsExactOwnedSourceState
   policy.disposition = KODI::VIDEO::PolicyDisposition::SUPPORTED;
   policy.execution = KODI::VIDEO::ColorExecutionDisposition::QUALIFIED;
   policy.processing.path = KODI::VIDEO::ProcessingPath::COLOR_PROCESSOR;
+  policy.processing.toneMap = KODI::VIDEO::ToneMapMode::HDR_TO_SDR;
+  policy.processing.colorMap.mode = KODI::VIDEO::VideoColorMapMode::EXPLICIT_TONE_MAP;
+  policy.processing.colorMap.toneMapMethod = KODI::VIDEO::VideoToneMapMethod::HABLE;
+  policy.processing.colorMap.toneMapParameter = 1.0;
   policy.processing.toneMap = KODI::VIDEO::ToneMapMode::HDR_TO_SDR;
   policy.processing.colorMap.mode = KODI::VIDEO::VideoColorMapMode::EXPLICIT_TONE_MAP;
   policy.processing.colorMap.toneMapMethod = KODI::VIDEO::VideoToneMapMethod::HABLE;
@@ -7155,6 +7181,89 @@ TEST(TestRenderManagerOutputShadow, SurfaceReplacementRevokesOutputWithoutRetiri
   EXPECT_TRUE(CTestRenderManagerFlushAccess::IsCurrent(manager, frame.handle));
 }
 
+TEST(TestRenderManagerOutputImageDescriptionPreparation,
+     SurfaceReplacementReissuesCurrentAuthorizationForLateInitialProducers)
+{
+  using namespace KODI::VIDEO;
+
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CRenderManager manager(clock, nullptr);
+  const auto frame = ConfigureStage4ACurrent(manager, 8802);
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::PublishOutputAuthorization(manager, frame, 1));
+  const auto first = CTestRenderManagerFlushAccess::LatestOutputAuthorizationCommand(manager);
+  ASSERT_TRUE(first);
+
+  auto platform = std::make_shared<CRecordingOutputImageDescriptionPreparationPlatform>();
+  manager.SetOutputImageDescriptionPreparationPlatform(platform);
+  const uint64_t supersededCollectorGeneration =
+      CTestRenderManagerFlushAccess::OutputPreparationCollectorGeneration(manager);
+
+  // This models HDR EGL surface recreation after the first logical output
+  // command has been accepted but before the surface/render-target producers
+  // are complete.  The current frame remains legal; only the physical
+  // preparation and output-shadow lifetimes are replaced.
+  manager.NotifySurfaceReplacement();
+
+  const auto successor = CTestRenderManagerFlushAccess::LatestOutputAuthorizationCommand(manager);
+  ASSERT_TRUE(successor);
+  EXPECT_GT(successor->mailboxGeneration, first->mailboxGeneration);
+  EXPECT_GT(successor->qualificationGeneration, first->qualificationGeneration);
+  EXPECT_EQ(successor->authorization.owner, first->authorization.owner);
+  EXPECT_EQ(successor->authorization.identity.epoch, first->authorization.identity.epoch);
+  EXPECT_EQ(successor->authorization.identity.sequence, first->authorization.identity.sequence);
+  EXPECT_EQ(successor->authorization.identity.timelineGeneration,
+            first->authorization.identity.timelineGeneration);
+  EXPECT_EQ(successor->authorization.handle, first->authorization.handle);
+  EXPECT_EQ(successor->authorization.rendererGeneration,
+            first->authorization.rendererGeneration);
+  EXPECT_EQ(successor->authorization.displayGeneration, first->authorization.displayGeneration);
+  EXPECT_EQ(successor->authorization.settingsGeneration, first->authorization.settingsGeneration);
+  EXPECT_FALSE(successor->guiPreparation);
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsCurrent(manager, frame.handle));
+
+  const uint64_t collectorGeneration =
+      CTestRenderManagerFlushAccess::OutputPreparationCollectorGeneration(manager);
+  EXPECT_GT(collectorGeneration, supersededCollectorGeneration);
+  const auto publications = MakeStage4APublications(frame);
+  EXPECT_EQ(manager
+                .PublishOutputSurfacePreparation(publications.surface,
+                                                 supersededCollectorGeneration)
+                .status,
+            OutputPreparationPublicationStatus::STALE);
+  EXPECT_TRUE(platform->commands.empty());
+  ASSERT_EQ(manager.PublishOutputSurfacePreparation(publications.surface, collectorGeneration).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  EXPECT_TRUE(platform->commands.empty());
+  ASSERT_EQ(manager.PublishVideoRenderTargetPreparation(publications.target, collectorGeneration)
+                .status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+
+  // The late facts self-advance the exact successor into the real platform
+  // preparation path.  Before the successor reissue this remained empty until
+  // a seek happened to publish another current output command.
+  ASSERT_EQ(platform->commands.size(), 1U);
+  EXPECT_EQ(platform->commands.front().authorization.owner, successor->authorization.owner);
+  EXPECT_EQ(platform->commands.front().authorization.identity.epoch,
+            successor->authorization.identity.epoch);
+  EXPECT_EQ(platform->commands.front().authorization.identity.sequence,
+            successor->authorization.identity.sequence);
+  EXPECT_EQ(platform->commands.front().authorization.identity.timelineGeneration,
+            successor->authorization.identity.timelineGeneration);
+  EXPECT_EQ(platform->commands.front().authorization.handle, successor->authorization.handle);
+  EXPECT_EQ(platform->commands.front().authorization.rendererGeneration,
+            successor->authorization.rendererGeneration);
+  EXPECT_EQ(platform->commands.front().authorization.displayGeneration,
+            successor->authorization.displayGeneration);
+  EXPECT_EQ(platform->commands.front().authorization.settingsGeneration,
+            successor->authorization.settingsGeneration);
+  EXPECT_EQ(platform->commands.front().outputCommandMailboxGeneration,
+            successor->mailboxGeneration);
+  EXPECT_EQ(platform->commands.front().collectorQualificationGeneration, collectorGeneration);
+
+  manager.SetOutputImageDescriptionPreparationPlatform({});
+}
+
 TEST(TestRenderManagerOutputShadow, AdapterPublicationUsesExactRevocationTransaction)
 {
   using Event = KODI::VIDEO::VideoAuthorityRevocationEvent;
@@ -9534,7 +9643,8 @@ bool HasSameOutputAdapterPreparationForTest(
          left.gui.sdrReferenceWhiteNits ==
              right.gui.sdrReferenceWhiteNits &&
          left.gui.range == right.gui.range &&
-         left.gui.nativeHlg == right.gui.nativeHlg;
+         left.gui.nativeHlg == right.gui.nativeHlg &&
+         left.gui.preparedResourceGeneration == right.gui.preparedResourceGeneration;
 }
 
 class CTestRenderManagerDeferredTarget final
@@ -10250,10 +10360,17 @@ TEST(TestRenderManagerAuthorityFanout,
   const auto preparation =
       CTestRenderManagerFlushAccess::OutputPreparation();
 
+  // Initial adoption establishes facts; there is no prior adapter tuple to
+  // revoke. The replacement below is the actual OUTPUT_ADAPTER_CHANGE path.
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::
+                   PublishOutputPreparationExecution(manager, preparation));
+
+  auto replacement = preparation;
+  ++replacement.surface.generation;
   const auto execution =
       CTestRenderManagerFlushAccess::
           PublishOutputPreparationExecution(
-              manager, preparation);
+              manager, replacement);
   ASSERT_TRUE(execution);
   EXPECT_EQ(
       execution->summary.validation,
@@ -10266,7 +10383,7 @@ TEST(TestRenderManagerAuthorityFanout,
   ASSERT_TRUE(accepted);
   EXPECT_TRUE(
       HasSameOutputAdapterPreparationForTest(
-          *accepted, preparation));
+          *accepted, replacement));
 
   const auto* collector =
       FindAuthorityResult(
@@ -10643,7 +10760,7 @@ TEST(TestRenderManagerOutputPreparation,
 }
 
 TEST(TestRenderManagerOutputImageDescriptionPreparation,
-     EquivalentFrameReplacementDispatchesLogicalRequalificationCommand)
+     EquivalentFrameReplacementDoesNotDispatchPhysicalPreparation)
 {
   using namespace KODI::VIDEO;
 
@@ -10657,10 +10774,17 @@ TEST(TestRenderManagerOutputImageDescriptionPreparation,
       manager, CTestRenderManagerFlushAccess::OutputPreparation());
 
   const auto policy = CTestRenderManagerFlushAccess::QualifiedOutputPolicy();
+  auto firstSource = CTestRenderManagerFlushAccess::SourceState(
+      KODI::VIDEO::VideoSourceClassification::HDR10_PLUS);
+  firstSource.encoding = {AVCOL_PRI_BT2020, AVCOL_TRC_SMPTE2084, AVCOL_SPC_BT2020_NCL,
+                          KODI::VIDEO::VideoColorRange::LIMITED, AVCHROMA_LOC_LEFT};
+  firstSource.dynamicMetadata.hdr10Plus = {KODI::VIDEO::DynamicMetadataStatus::VALID,
+                                           KODI::VIDEO::DynamicMetadataRole::PRIMARY, true,
+                                           {1, 2, 3}};
   const auto first = CTestRenderManagerFlushAccess::MakeFrame(
       1, 8810, 0.0, FS_NONE, CTestRenderManagerFlushAccess::BobMethod(),
       CRenderManager::PresentationRequestType::NORMAL,
-      CTestRenderManagerFlushAccess::SourceState(), policy);
+      firstSource, policy);
 
   CTestRenderManagerFlushAccess::SetQueued(manager, first);
   auto scheduler = CTestRenderManagerFlushAccess::SchedulerSnapshot(manager);
@@ -10695,15 +10819,20 @@ TEST(TestRenderManagerOutputImageDescriptionPreparation,
           .status,
       OutputPreparationPublicationStatus::PUBLISHED);
   ASSERT_EQ(platform->commands.size(), 1U);
-  const auto firstCommand = platform->commands.front();
+  const uint64_t firstSemanticGeneration =
+      CTestRenderManagerFlushAccess::StoredRenderTargetSemanticGeneration(manager);
 
   // Replace the current frame with one carrying the same output policy and the
   // same physical surface/target facts. NEWER_OUTPUT_AUTHORIZATION remains a
   // real stale-authority barrier; this test does not weaken that revocation.
+  auto secondSource = firstSource;
+  secondSource.dynamicMetadata.hdr10Plus.payload = {4, 5, 6, 7};
   const auto second = CTestRenderManagerFlushAccess::MakeFrame(
       2, 8811, 0.0, FS_NONE, CTestRenderManagerFlushAccess::BobMethod(),
       CRenderManager::PresentationRequestType::NORMAL,
-      CTestRenderManagerFlushAccess::SourceState(), policy);
+      secondSource, policy);
+  ASSERT_NE(first.sourceColorState.dynamicMetadata.hdr10Plus.payload,
+            second.sourceColorState.dynamicMetadata.hdr10Plus.payload);
 
   CTestRenderManagerFlushAccess::SetQueued(manager, second);
   scheduler = CTestRenderManagerFlushAccess::SchedulerSnapshot(manager);
@@ -10756,34 +10885,20 @@ TEST(TestRenderManagerOutputImageDescriptionPreparation,
           .status,
       OutputPreparationPublicationStatus::UNCHANGED);
 
-  // Command #2 is logical requalification for the new exact frame.
-  // Physical reuse/replacement is a downstream platform-owner decision.
-  ASSERT_EQ(platform->commands.size(), 2U);
-
-  if (platform->commands.size() > 1)
-  {
-    const auto& secondCommand = platform->commands.back();
-    EXPECT_EQ(secondCommand.parameters.encoding,
-              firstCommand.parameters.encoding);
-    EXPECT_EQ(secondCommand.parameters.primaries,
-              firstCommand.parameters.primaries);
-    EXPECT_EQ(secondCommand.parameters.transfer,
-              firstCommand.parameters.transfer);
-    EXPECT_EQ(secondCommand.parameters.range, firstCommand.parameters.range);
-    EXPECT_EQ(secondCommand.executionContextGeneration,
-              firstCommand.executionContextGeneration);
-    EXPECT_NE(secondCommand.authorization.identity.sequence,
-              firstCommand.authorization.identity.sequence);
-    EXPECT_NE(secondCommand.authorization.handle,
-              firstCommand.authorization.handle);
-    // This is an existing output-command mailbox identity, not a new preparation authority.
-    // A same-authorization replacement must still dispatch a distinct exact command so a stale
-    // ready callback cannot become the successor's HDR candidate.
-    EXPECT_NE(secondCommand.outputCommandMailboxGeneration,
-              firstCommand.outputCommandMailboxGeneration);
-    EXPECT_EQ(secondCommand.collectorQualificationGeneration,
-              firstCommand.collectorQualificationGeneration);
-  }
+  // The new frame retains exact render-request qualification in the collector,
+  // but it did not change any physical surface/target facts. Dispatching a
+  // second native image-description preparation here would make the Wayland
+  // compositor notify an output change for every frame and unnecessarily
+  // revoke the active GUI resource. The Phase-8 equivalent-successor path
+  // requalifies the existing physical output instead.
+  ASSERT_EQ(platform->commands.size(), 1U);
+  const auto logicalTarget =
+      CTestRenderManagerFlushAccess::StoredRenderTargetPreparationPublication(manager);
+  ASSERT_TRUE(logicalTarget);
+  EXPECT_EQ(logicalTarget->identity.sequence, second.identity.sequence);
+  EXPECT_EQ(logicalTarget->handle, second.handle);
+  EXPECT_EQ(CTestRenderManagerFlushAccess::StoredRenderTargetSemanticGeneration(manager),
+            firstSemanticGeneration);
 
   manager.SetOutputImageDescriptionPreparationPlatform({});
 }
@@ -11069,6 +11184,216 @@ TEST(TestRenderManagerOutputImageDescriptionPreparation,
   const auto accepted = CTestRenderManagerFlushAccess::AcceptedOutputPreparation(manager);
   ASSERT_TRUE(accepted);
   EXPECT_EQ(accepted->metadata.preparedResourceGeneration, 77U);
+  manager.SetOutputImageDescriptionPreparationPlatform({});
+}
+
+TEST(TestRenderManagerOutputImageDescriptionPreparation,
+     InitialCompleteAdapterTuplePreservesFirstHdrActivationAuthorization)
+{
+  using namespace KODI::VIDEO;
+
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CRenderManager manager(clock, nullptr);
+  const auto frame = ConfigureStage4ACurrent(manager, 88020);
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::PublishOutputAuthorization(manager, frame, 1));
+  CTestRenderManagerFlushAccess::DrainOutputShadow(manager);
+  const auto firstAuthorization = CTestRenderManagerFlushAccess::ShadowAuthorization(manager);
+  ASSERT_TRUE(firstAuthorization);
+
+  auto platform = std::make_shared<CRecordingOutputImageDescriptionPreparationPlatform>();
+  manager.SetOutputImageDescriptionPreparationPlatform(platform);
+  const auto publications = MakeStage4APublications(frame);
+  ASSERT_EQ(manager.PublishOutputSurfacePreparation(
+                publications.surface,
+                CTestRenderManagerFlushAccess::OutputPreparationCollectorGeneration(manager))
+                .status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  ASSERT_EQ(manager.PublishVideoRenderTargetPreparation(
+                publications.target,
+                CTestRenderManagerFlushAccess::OutputPreparationCollectorGeneration(manager))
+                .status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  ASSERT_EQ(platform->commands.size(), 1U);
+
+  auto metadata = publications.metadata;
+  metadata.preparedResourceGeneration = 770;
+  ASSERT_EQ(manager.CommitOutputImageDescriptionPreparation(
+                {OutputImageDescriptionPreparationEventKind::READY, platform->commands.front(),
+                 770, OutputImageDescriptionPreparationFailureDisposition::CLEANUP_REQUIRED},
+                metadata)
+                .status,
+            OutputImageDescriptionPreparationCommitStatus::PUBLISHED);
+
+  // Completing the first metadata resource makes the first adapter tuple
+  // possible once the GUI facts arrive. It establishes output facts; it does
+  // not replace an existing tuple and therefore must not revoke the exact
+  // authorization that will drive the first native HDR activation.
+  ASSERT_EQ(manager.PublishGuiCompositePreparation(
+                publications.gui,
+                CTestRenderManagerFlushAccess::OutputPreparationCollectorGeneration(manager))
+                .status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+
+  const auto accepted = CTestRenderManagerFlushAccess::AcceptedOutputPreparation(manager);
+  ASSERT_TRUE(accepted);
+  EXPECT_EQ(accepted->metadata.preparedResourceGeneration, 770U);
+  EXPECT_EQ(CTestRenderManagerFlushAccess::OutputPreparationCollectorGeneration(manager), 1U);
+  EXPECT_EQ(CTestRenderManagerFlushAccess::OutputShadowPendingCount(manager), 0U);
+
+  const auto retainedAuthorization = CTestRenderManagerFlushAccess::ShadowAuthorization(manager);
+  ASSERT_TRUE(retainedAuthorization);
+  EXPECT_EQ(retainedAuthorization->owner, firstAuthorization->owner);
+  EXPECT_EQ(retainedAuthorization->identity.epoch, firstAuthorization->identity.epoch);
+  EXPECT_EQ(retainedAuthorization->identity.sequence, firstAuthorization->identity.sequence);
+  EXPECT_EQ(retainedAuthorization->identity.timelineGeneration,
+            firstAuthorization->identity.timelineGeneration);
+  EXPECT_EQ(retainedAuthorization->handle, firstAuthorization->handle);
+  EXPECT_EQ(retainedAuthorization->rendererGeneration, firstAuthorization->rendererGeneration);
+  EXPECT_EQ(retainedAuthorization->displayGeneration, firstAuthorization->displayGeneration);
+  EXPECT_EQ(retainedAuthorization->settingsGeneration, firstAuthorization->settingsGeneration);
+  manager.SetOutputImageDescriptionPreparationPlatform({});
+}
+
+TEST(TestRenderManagerOutputShadow,
+     CanonicalIdleSdrWaitsForExactPhysicalCompletionWithoutFabricatingPresentation)
+{
+  using namespace KODI::VIDEO;
+
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+
+  VideoColorPolicySnapshots snapshots;
+  snapshots.hasOutputEnvironment = true;
+  snapshots.outputEnvironment.displayQuery.status = DisplayCapabilityQueryStatus::AVAILABLE;
+  snapshots.outputEnvironment.rangeStatus = OutputEnvironmentFactStatus::AVAILABLE;
+  snapshots.outputEnvironment.range = OutputColorRange::FULL;
+  snapshots.outputEnvironment.guiReferenceWhiteStatus = OutputEnvironmentFactStatus::AVAILABLE;
+  snapshots.outputEnvironment.guiReferenceWhiteNits = 203.0F;
+  snapshots.outputEnvironment.guiReferenceWhiteProvenance =
+      GuiReferenceWhiteProvenance::USER_POLICY;
+  const auto published = CTestRenderManagerFlushAccess::PublishColorSnapshots(manager, snapshots);
+  EXPECT_TRUE(published.hasOutputEnvironment);
+  EXPECT_TRUE(published.outputEnvironment.HasAuthoritativeGuiFacts());
+
+  const auto command = CTestRenderManagerFlushAccess::IdleSdrAuthorization(manager);
+  ASSERT_TRUE(command);
+  EXPECT_EQ(command->authorization.owner, OutputAuthorizationOwner::SYSTEM_NEUTRAL);
+  EXPECT_FALSE(command->authorization.identity.IsValid());
+  EXPECT_TRUE(command->authorization.handle.IsReservedPresentation());
+  EXPECT_EQ(command->authorization.rendererGeneration, published.renderer.generation);
+  EXPECT_EQ(command->authorization.displayGeneration, published.display.generation);
+  EXPECT_EQ(command->authorization.settingsGeneration, published.settings.generation);
+  EXPECT_EQ(command->policy.desiredOutput.encoding, OutputEncoding::SDR_BT709);
+  EXPECT_EQ(command->policy.desiredOutput.mode, VideoOutputMode::SDR);
+
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::PublishOutputCommand(manager, *command));
+  const auto pending = CTestRenderManagerFlushAccess::LatestOutputAuthorizationCommand(manager);
+  ASSERT_TRUE(pending);
+  EXPECT_TRUE(pending->IsTransportValid());
+  EXPECT_EQ(pending->authorization.owner, OutputAuthorizationOwner::SYSTEM_NEUTRAL);
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowCurrentCommand(manager));
+
+  // A failed Wayland unset cannot create a logical SDR shadow.
+  CTestRenderManagerFlushAccess::CompleteIdleSdr(manager, *pending, false);
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowCurrentCommand(manager));
+
+  // The exact newly published successor becomes current only after its own
+  // physical completion. A stale completion from the failed request cannot
+  // commit the replacement.
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::PublishOutputCommand(manager, *command));
+  const auto successor = CTestRenderManagerFlushAccess::LatestOutputAuthorizationCommand(manager);
+  ASSERT_TRUE(successor);
+  EXPECT_GT(successor->mailboxGeneration, pending->mailboxGeneration);
+  CTestRenderManagerFlushAccess::CompleteIdleSdr(manager, *pending, true);
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowCurrentCommand(manager));
+
+  CTestRenderManagerFlushAccess::CompleteIdleSdr(manager, *successor, true);
+  const auto active = CTestRenderManagerFlushAccess::ShadowCurrentCommand(manager);
+  ASSERT_TRUE(active);
+  EXPECT_EQ(active->authorization.owner, OutputAuthorizationOwner::SYSTEM_NEUTRAL);
+  EXPECT_EQ(active->policy.desiredOutput.encoding, OutputEncoding::SDR_BT709);
+  EXPECT_EQ(active->policy.outputEnvironment->range, OutputColorRange::FULL);
+  EXPECT_EQ(active->policy.outputEnvironment->guiReferenceWhiteNits, 203.0F);
+}
+
+TEST(TestRenderManagerOutputImageDescriptionPreparation,
+     ReadyGuiResourceRequalifiesOutputTupleWithoutAdapterRevocation)
+{
+  using namespace KODI::VIDEO;
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CRenderManager manager(clock, nullptr);
+  const auto frame = ConfigureStage4ACurrent(manager, 88021);
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::PublishOutputAuthorization(manager, frame, 1));
+  auto platform = std::make_shared<CRecordingOutputImageDescriptionPreparationPlatform>();
+  manager.SetOutputImageDescriptionPreparationPlatform(platform);
+
+  const auto publications = MakeStage4APublications(frame);
+  ASSERT_EQ(manager.PublishOutputSurfacePreparation(
+                publications.surface,
+                CTestRenderManagerFlushAccess::OutputPreparationCollectorGeneration(manager))
+                .status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  ASSERT_EQ(manager.PublishVideoRenderTargetPreparation(
+                publications.target,
+                CTestRenderManagerFlushAccess::OutputPreparationCollectorGeneration(manager))
+                .status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  ASSERT_EQ(platform->commands.size(), 1U);
+
+  auto metadata = publications.metadata;
+  metadata.preparedResourceGeneration = 771;
+  ASSERT_EQ(manager.CommitOutputImageDescriptionPreparation(
+                {OutputImageDescriptionPreparationEventKind::READY, platform->commands.front(),
+                 771, OutputImageDescriptionPreparationFailureDisposition::CLEANUP_REQUIRED},
+                metadata)
+                .status,
+            OutputImageDescriptionPreparationCommitStatus::PUBLISHED);
+  ASSERT_EQ(manager.PublishGuiCompositePreparation(
+                publications.gui,
+                CTestRenderManagerFlushAccess::OutputPreparationCollectorGeneration(manager))
+                .status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+
+  // The first complete adapter tuple establishes the initial physical output
+  // facts without revoking this exact first authorization. Rebuild the
+  // preparation command only to model a later READY GUI publication.
+  manager.SetOutputImageDescriptionPreparationPlatform(platform);
+  ASSERT_FALSE(platform->commands.empty());
+  const auto beforeReady = platform->commands.back();
+  const size_t commandCountBeforeReady = platform->commands.size();
+  ASSERT_EQ(beforeReady.guiPreparedResourceGeneration, 0U);
+  const auto authorizationBeforeReady =
+      CTestRenderManagerFlushAccess::LatestOutputAuthorizationCommand(manager);
+  ASSERT_TRUE(authorizationBeforeReady);
+
+  auto readyGui = publications.gui;
+  readyGui.publicationGeneration = 2;
+  readyGui.preparedResourceGeneration = 991;
+  ASSERT_EQ(manager.PublishGuiCompositePreparation(
+                readyGui,
+                CTestRenderManagerFlushAccess::OutputPreparationCollectorGeneration(manager))
+                .status,
+            OutputPreparationPublicationStatus::UNCHANGED);
+
+  // A READY GUI bundle changes the active-output tuple, not the physical
+  // adapter/output relationship. It must therefore route through the existing
+  // equivalent-successor preparation command without OUTPUT_ADAPTER_CHANGE.
+  const auto authorizationAfterReady =
+      CTestRenderManagerFlushAccess::LatestOutputAuthorizationCommand(manager);
+  ASSERT_TRUE(authorizationAfterReady);
+  EXPECT_EQ(authorizationAfterReady->mailboxGeneration,
+            authorizationBeforeReady->mailboxGeneration);
+  const auto accepted = CTestRenderManagerFlushAccess::AcceptedOutputPreparation(manager);
+  ASSERT_TRUE(accepted);
+  EXPECT_EQ(accepted->gui.preparedResourceGeneration, 991U);
+  ASSERT_EQ(platform->commands.size(), commandCountBeforeReady + 1);
+  const auto& readyCommand = platform->commands.back();
+  EXPECT_EQ(readyCommand.guiPreparedResourceGeneration, 991U);
+  EXPECT_TRUE(HasSameOutputImageDescriptionPhysicalPreparation(beforeReady, readyCommand));
+  EXPECT_FALSE(HasSameOutputImageDescriptionPreparationIntent(beforeReady, readyCommand));
+
   manager.SetOutputImageDescriptionPreparationPlatform({});
 }
 

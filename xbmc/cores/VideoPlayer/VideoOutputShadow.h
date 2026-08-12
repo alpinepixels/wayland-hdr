@@ -7,6 +7,7 @@
 
 #include "VideoOutputContractBuilder.h"
 #include "VideoColorRenderExecution.h"
+#include "VideoGuiCompositeParticipant.h"
 
 #include <cstdint>
 #include <optional>
@@ -23,6 +24,11 @@ struct CurrentOutputAuthorizationCommand
   std::optional<VideoOutputAdapterPreparation> preparation;
   uint64_t mailboxGeneration{0};
   uint64_t qualificationGeneration{0};
+  // Present only when the modern output decision has produced an exact GUI
+  // contract from the same immutable output environment. This is logical
+  // preparation authority only; it deliberately has no physical GUI resource
+  // generation until a backend reports one.
+  std::optional<GuiCompositePreparationRequest> guiPreparation;
 
   // A command crosses the RenderManager/window-system boundary only after the
   // output-shadow mailbox has assigned its existing exact generations.  The
@@ -36,6 +42,12 @@ struct CurrentOutputAuthorizationCommand
            policy.settingsGeneration == authorization.settingsGeneration &&
            mailboxGeneration != 0 && qualificationGeneration != 0;
   }
+
+  // A GUI participant is required only when this immutable command actually
+  // carries GUI preparation authority. Initial output admission may precede
+  // backend GUI preparation; treating that absence as a required-but-missing
+  // participant would reject a valid Phase-8 output successor.
+  [[nodiscard]] bool RequiresGuiParticipant() const { return guiPreparation.has_value(); }
 };
 
 enum class CurrentOutputAuthorizationCommandDeliveryStatus
@@ -103,6 +115,7 @@ private:
 enum class VideoOutputShadowClassification
 {
   NEW_AUTHORIZATION,
+  SYSTEM_NEUTRAL_IDLE,
   UNCHANGED,
   CONTRACT_CHANGED,
   REJECTED,

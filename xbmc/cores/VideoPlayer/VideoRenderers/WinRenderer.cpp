@@ -24,6 +24,7 @@
 #include "windows/RendererSoftware.h"
 
 #include <mutex>
+#include <utility>
 
 struct render_details
 {
@@ -159,6 +160,7 @@ CRect CWinRenderer::GetScreenRect() const
 
 bool CWinRenderer::Configure(const VideoPicture &picture, float fps, unsigned int orientation)
 {
+  m_pendingColorOutput.reset();
   m_sourceWidth       = picture.iWidth;
   m_sourceHeight      = picture.iHeight;
   m_renderOrientation = orientation;
@@ -218,29 +220,56 @@ KODI::VIDEO::ColorOutputSignalSubmissionStatus CWinRenderer::SubmitColorOutputSi
 {
   using namespace KODI::VIDEO;
 
-  // The legacy Windows renderer consumes the selected output through the
-  // submitted picture and the existing Windows HDR/swap-chain path. Accept
-  // only output states that path can express truthfully.
-  const bool supportedSdr =
-      output.encoding == OutputEncoding::SDR_BT709 &&
-      output.mode == VideoOutputMode::SDR;
-  const bool supportedPq =
-      output.encoding == OutputEncoding::PQ_BT2020 &&
-      output.mode == VideoOutputMode::HDR_PQ;
+  if (!IsWindowsColorOutputSignalSupported(output))
+  {
+    CLog::LogF(
+        LOGDEBUG,
+        "COLOR-POLICY Windows compatibility renderer rejected output encoding={} mode={}",
+        static_cast<int>(output.encoding), static_cast<int>(output.mode));
+    return ColorOutputSignalSubmissionStatus::REJECTED;
+  }
 
-  if (supportedSdr || supportedPq)
-    return ColorOutputSignalSubmissionStatus::ACCEPTED;
+  // RenderManager holds m_rendererLifecycleMutex across this call and its
+  // immediately following SubmitVideoPicture(). Reject a second signal rather
+  // than replacing an unconsumed exact submission authority.
+  if (m_pendingColorOutput)
+  {
+    CLog::Log(LOGERROR,
+              "COLOR-POLICY Windows renderer refused an output signal while the prior "
+              "signal is still pending submission");
+    return ColorOutputSignalSubmissionStatus::REJECTED;
+  }
 
-  CLog::LogF(
-      LOGDEBUG,
-      "COLOR-POLICY Windows compatibility renderer rejected output encoding={} mode={}",
-      static_cast<int>(output.encoding), static_cast<int>(output.mode));
-  return ColorOutputSignalSubmissionStatus::REJECTED;
+  m_pendingColorOutput = output;
+  return ColorOutputSignalSubmissionStatus::ACCEPTED;
 }
 
 RendererSubmissionResult CWinRenderer::SubmitVideoPicture(const VideoPicture& picture,
                                                           const RenderFrameHandle& handle)
 {
+  return SubmitVideoPictureWithColorExecution(picture, handle, nullptr);
+}
+
+RendererSubmissionResult CWinRenderer::SubmitVideoPicture(
+    const VideoPicture& picture,
+    const RenderFrameHandle& handle,
+    const KODI::VIDEO::VideoColorRenderRequest& colorRequest)
+{
+  return SubmitVideoPictureWithColorExecution(picture, handle, &colorRequest);
+}
+
+RendererSubmissionResult CWinRenderer::SubmitVideoPictureWithColorExecution(
+    const VideoPicture& picture,
+    const RenderFrameHandle& handle,
+    const KODI::VIDEO::VideoColorRenderRequest* colorRequest)
+{
+  using namespace KODI::VIDEO;
+
+  // Consume on every attempt. If this attempt is rejected, its signal must
+  // not be paired with a later frame.
+  const std::optional<VideoOutputColorState> submittedOutput =
+      std::exchange(m_pendingColorOutput, std::nullopt);
+
   if (!handle.QueueIndexValid(NUM_BUFFERS) || !handle.HasGeneration())
   {
     CLog::LogF(LOGERROR, "FRAMEOWNER refusing invalid Windows submission handle={}",
@@ -255,6 +284,22 @@ RendererSubmissionResult CWinRenderer::SubmitVideoPicture(const VideoPicture& pi
     return {RendererSubmissionStatus::UNSUPPORTED_RESOURCE, RendererSubmissionDisposition::CALLER_RETAINED};
   }
 
+  if (!picture.identity.IsPresentationAdmissible())
+  {
+    CLog::LogF(LOGERROR, "FRAMEOWNER refusing Windows submission with invalid picture identity "
+                         "handle={}",
+               handle.ToString());
+    return {RendererSubmissionStatus::INVALID_HANDLE, RendererSubmissionDisposition::CALLER_RETAINED};
+  }
+
+  if (!submittedOutput)
+  {
+    CLog::LogF(LOGERROR, "COLOR-POLICY Windows submission has no exact output signal handle={}",
+               handle.ToString());
+    return {RendererSubmissionStatus::UNSUPPORTED_RESOURCE,
+            RendererSubmissionDisposition::CALLER_RETAINED};
+  }
+
   BUFFER& slot = m_buffers[handle.index];
   if (slot.generation != 0)
   {
@@ -265,10 +310,49 @@ RendererSubmissionResult CWinRenderer::SubmitVideoPicture(const VideoPicture& pi
     return {RendererSubmissionStatus::STALE_HANDLE, RendererSubmissionDisposition::CALLER_RETAINED};
   }
 
+  WindowsColorExecutionResult execution =
+      colorRequest ? ResolveWindowsQualifiedColorExecution(*colorRequest, *submittedOutput, handle,
+                                                            picture.identity)
+                   : ResolveWindowsDirectColorExecution(picture.sourceColorState, *submittedOutput);
+  if (!execution.IsAccepted())
+  {
+    CLog::LogF(LOGERROR,
+               "COLOR-POLICY Windows submission rejected colour execution handle={} status={} "
+               "qualified={}",
+               handle.ToString(), static_cast<int>(execution.status), colorRequest != nullptr);
+    return {RendererSubmissionStatus::UNSUPPORTED_RESOURCE,
+            RendererSubmissionDisposition::CALLER_RETAINED};
+  }
+
+  const WindowsColorExecutionIntentResult intent =
+      ResolveWindowsColorExecutionIntent(*execution.plan);
+  if (!intent.IsAccepted())
+  {
+    CLog::LogF(LOGERROR,
+               "COLOR-POLICY Windows submission cannot execute retained plan handle={} status={}",
+               handle.ToString(), static_cast<int>(intent.status));
+    return {RendererSubmissionStatus::UNSUPPORTED_RESOURCE,
+            RendererSubmissionDisposition::CALLER_RETAINED};
+  }
+
+  const WindowsColorExecutionBinding binding{handle, picture.identity, *execution.plan};
+  const WindowsColorExecutionBindingStatus bindStatus = m_colorExecutionBindings.Bind(binding);
+  if (bindStatus != WindowsColorExecutionBindingStatus::BOUND)
+  {
+    CLog::LogF(LOGERROR,
+               "FRAMEOWNER refusing Windows colour execution binding handle={} status={}",
+               handle.ToString(), static_cast<int>(bindStatus));
+    return {bindStatus == WindowsColorExecutionBindingStatus::OCCUPIED
+                ? RendererSubmissionStatus::STALE_HANDLE
+                : RendererSubmissionStatus::UNSUPPORTED_RESOURCE,
+            RendererSubmissionDisposition::CALLER_RETAINED};
+  }
+
   if (!m_renderer->SubmitVideoPicture(picture, handle.index))
   {
     CLog::LogF(LOGERROR, "FRAMEOWNER Windows backend rejected submission handle={}",
                handle.ToString());
+    ClearWindowsColorExecution(handle, picture.identity);
     return {RendererSubmissionStatus::UNSUPPORTED_RESOURCE,
             RendererSubmissionDisposition::CALLER_RETAINED};
   }
@@ -327,14 +411,33 @@ void CWinRenderer::RenderUpdate(const RenderFrameHandle& handle,
   if (!m_bConfigured || !m_renderer)
     return;
 
+  const auto executionPlan = m_colorExecutionBindings.Lookup(handle, slot.identity);
+  if (!executionPlan)
+  {
+    CLog::LogF(LOGERROR,
+               "COLOR-POLICY refusing Windows render without an exact execution binding "
+               "handle={} epoch={} sequence={} timeline={}",
+               handle.ToString(), slot.identity.epoch, slot.identity.sequence,
+               slot.identity.timelineGeneration);
+    return;
+  }
+
   if (clear)
     ClearBackBuffer();
 
   DX::Windowing()->SetAlphaBlendEnable(alpha < 255);
 
   ManageRenderArea();
-  m_renderer->Render(handle.index, handle2.index, DX::Windowing()->GetBackBuffer(), m_sourceRect,
-                     m_destRect, GetScreenRect(), flags);
+  if (!m_renderer->Render(handle.index, handle2.index, DX::Windowing()->GetBackBuffer(), m_sourceRect,
+                          m_destRect, GetScreenRect(), flags, *executionPlan))
+  {
+    CLog::LogF(LOGERROR,
+               "FRAMEOWNER Windows renderer refused retained colour execution plan handle={} epoch={} "
+               "sequence={} timeline={}",
+               handle.ToString(), slot.identity.epoch, slot.identity.sequence,
+               slot.identity.timelineGeneration);
+    return;
+  }
 
   BUFFER& renderedSlot = m_buffers[handle.index];
   auto deviceResources = DX::DeviceResources::Get();
@@ -416,6 +519,8 @@ void CWinRenderer::UnInit()
   std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
 
   m_renderer.reset();
+  m_pendingColorOutput.reset();
+  m_colorExecutionBindings.ClearAll();
   for (BUFFER& slot : m_buffers)
   {
     slot.identity.Reset();
@@ -430,6 +535,7 @@ void CWinRenderer::UnInit()
 RendererFlushResult CWinRenderer::FlushWithDisposition(bool saveBuffers)
 {
   RendererFlushResult result;
+  m_pendingColorOutput.reset();
   if (!m_bConfigured || !m_renderer)
     return result;
 
@@ -551,6 +657,8 @@ RendererFlushResult CWinRenderer::FlushWithDisposition(bool saveBuffers)
          */
         m_renderer->ReleaseBuffer(index);
 
+        ClearWindowsColorExecution({index, slot.generation}, slot.identity);
+
         slot.identity.Reset();
         slot.sourcePacketSequence = 0;
         slot.generation = 0;
@@ -622,10 +730,16 @@ void CWinRenderer::ReleaseBuffer(int idx)
   if (idx < 0 || idx >= NUM_BUFFERS)
     return;
 
+  BUFFER& slot = m_buffers[idx];
+  const RenderFrameHandle handle{idx, slot.generation};
+  const VideoPictureIdentity identity = slot.identity;
+
   if (m_renderer)
     m_renderer->ReleaseBuffer(idx);
 
-  BUFFER& slot = m_buffers[idx];
+  if (handle.HasGeneration())
+    ClearWindowsColorExecution(handle, identity);
+
   slot.identity.Reset();
   slot.sourcePacketSequence = 0;
   slot.generation = 0;
@@ -724,6 +838,18 @@ bool CWinRenderer::IsPictureIdentityCurrent(const RenderFrameHandle& handle,
   return slot.generation == handle.generation && slot.identity.epoch == identity.epoch &&
          slot.identity.sequence == identity.sequence &&
          slot.identity.timelineGeneration == identity.timelineGeneration;
+}
+
+void CWinRenderer::ClearWindowsColorExecution(const RenderFrameHandle& handle,
+                                              const VideoPictureIdentity& identity)
+{
+  const auto clearStatus = m_colorExecutionBindings.Clear(handle, identity);
+  if (clearStatus != KODI::VIDEO::WindowsColorExecutionBindingStatus::CLEARED)
+  {
+    CLog::LogF(LOGERROR,
+               "FRAMEOWNER Windows colour execution clear refused handle={} status={}",
+               handle.ToString(), static_cast<int>(clearStatus));
+  }
 }
 
 DEBUG_INFO_VIDEO CWinRenderer::GetDebugInfo(int idx)

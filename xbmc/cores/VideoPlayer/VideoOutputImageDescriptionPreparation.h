@@ -42,6 +42,13 @@ struct OutputImageDescriptionPreparationCommand
       OutputImageDescriptionPreparationQualificationMode::INVALID};
   uint64_t executionContextGeneration{0};
   uint64_t requestGeneration{0};
+  // The GUI participant is not an image-description parameter and therefore
+  // never creates a native image-description lifetime. It is nevertheless
+  // part of the exact active-output tuple: a newly READY GUI resource must
+  // drive the existing equivalent-successor path even when every image
+  // description fact is unchanged. Zero explicitly means no backend GUI
+  // resource is attached to this command.
+  uint64_t guiPreparedResourceGeneration{0};
 
   [[nodiscard]] bool IsValid() const
   {
@@ -118,7 +125,8 @@ struct OutputImageDescriptionPreparationCommand
          left.transitionGeneration == right.transitionGeneration &&
          left.collectorQualificationGeneration == right.collectorQualificationGeneration &&
          left.qualificationMode == right.qualificationMode &&
-         left.executionContextGeneration == right.executionContextGeneration;
+         left.executionContextGeneration == right.executionContextGeneration &&
+         left.guiPreparedResourceGeneration == right.guiPreparedResourceGeneration;
 }
 
 [[nodiscard]] inline bool HasSameOutputImageDescriptionPreparationCommand(

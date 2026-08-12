@@ -88,9 +88,10 @@ bool CRendererHQ::HasHQScaler() const
   return m_bUseHQScaler && m_scalerShader;
 }
 
-void CRendererHQ::CheckVideoParameters()
+void CRendererHQ::CheckVideoParameters(
+    const KODI::VIDEO::WindowsColorExecutionPlan* executionPlan)
 {
-  __super::CheckVideoParameters();
+  __super::CheckVideoParameters(executionPlan);
 
   if (m_scalingMethodGui != m_videoSettings.m_ScalingMethod)
   {

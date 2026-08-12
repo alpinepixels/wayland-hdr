@@ -12,8 +12,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
-
-class CHDRCapabilities;
+#include <utility>
 
 namespace KODI::VIDEO
 {
@@ -25,6 +24,25 @@ struct VideoColorPolicySnapshots
   RendererColorCapabilities renderer;
   DisplayColorCapabilities display;
   VideoColorPolicySettings settings;
+  // False identifies legacy/test policy construction that did not sample the
+  // canonical output environment. Modern RenderManager construction sets this
+  // before publishing; absence must not be confused with an UNKNOWN query.
+  bool hasOutputEnvironment{false};
+  OutputEnvironmentSnapshot outputEnvironment;
+
+  VideoColorPolicySnapshots() = default;
+  VideoColorPolicySnapshots(RendererColorCapabilities rendererCapabilities,
+                            DisplayColorCapabilities displayCapabilities,
+                            VideoColorPolicySettings policySettings,
+                            OutputEnvironmentSnapshot environment = {},
+                            bool hasEnvironment = false)
+    : renderer(std::move(rendererCapabilities)),
+      display(std::move(displayCapabilities)),
+      settings(std::move(policySettings)),
+      hasOutputEnvironment(hasEnvironment),
+      outputEnvironment(std::move(environment))
+  {
+  }
 
   [[nodiscard]] bool HasValidGenerations() const;
 };
@@ -58,11 +76,17 @@ enum class VideoColorPolicySnapshotAuthorityState
 [[nodiscard]] bool HasSameDisplayColorCapabilities(const DisplayColorCapabilities& left,
                                                    const DisplayColorCapabilities& right);
 [[nodiscard]] bool HasSameVideoColorPolicySettings(const VideoColorPolicySettings& left,
-                                                   const VideoColorPolicySettings& right);
+                                                    const VideoColorPolicySettings& right);
+[[nodiscard]] bool HasSameOutputEnvironmentSnapshot(const OutputEnvironmentSnapshot& left,
+                                                     const OutputEnvironmentSnapshot& right);
+[[nodiscard]] bool HasSameOutputEnvironmentDisplayFacts(const OutputEnvironmentSnapshot& left,
+                                                         const OutputEnvironmentSnapshot& right);
+[[nodiscard]] bool HasSameOutputEnvironmentPolicyFacts(const OutputEnvironmentSnapshot& left,
+                                                        const OutputEnvironmentSnapshot& right);
 [[nodiscard]] VideoColorPolicySettings NormalizeVideoColorPolicySettings(
     VideoColorPolicySettings settings);
 [[nodiscard]] DisplayColorCapabilities MakeConservativeDisplayColorCapabilities(
-    const CHDRCapabilities& capabilities, bool hdrEnabled);
+    const DisplayCapabilityQuery& query, bool hdrEnabled);
 [[nodiscard]] bool IsHdrPolicyOutputEnabled(const CHDRCapabilities& capabilities,
                                             bool outputActive,
                                             bool settingEnabled);
@@ -79,6 +103,14 @@ public:
   [[nodiscard]] std::optional<VideoColorPolicySnapshots> GetPublished() const
   {
     return m_published;
+  }
+  // Revocation ends presentation-qualified policy authority, but the last
+  // immutable display/settings snapshot remains evidence for a later
+  // system-neutral output transition. Idle SDR restoration must not invent a
+  // video frame merely to recover these facts.
+  [[nodiscard]] std::optional<VideoColorPolicySnapshots> GetLastPublished() const
+  {
+    return m_lastPublished;
   }
   [[nodiscard]] VideoColorPolicySnapshotAuthorityState GetAuthorityState() const { return m_state; }
 

@@ -1282,9 +1282,12 @@ TEST(TestWaylandCurrentOutputCapabilityQueryState,
   std::vector<uint64_t> queriedGenerations;
 
   KODI::WINDOWING::WAYLAND::WaylandCurrentOutputCapabilityProtocolActions actions;
-  actions.bindCurrentOutput = [&boundGenerations](uint64_t outputLifetimeGeneration)
+  std::vector<bool> replacementBindings;
+  actions.bindCurrentOutput = [&boundGenerations, &replacementBindings](
+                                   const KODI::WINDOWING::WAYLAND::WaylandCurrentOutputCapabilityLifetimeResult& outputLifetime)
   {
-    boundGenerations.push_back(outputLifetimeGeneration);
+    boundGenerations.push_back(outputLifetime.generation);
+    replacementBindings.push_back(outputLifetime.replacesExistingOutput);
     return true;
   };
   actions.queryCurrentOutput = [&state, &queriedGenerations](uint64_t outputLifetimeGeneration)
@@ -1303,6 +1306,8 @@ TEST(TestWaylandCurrentOutputCapabilityQueryState,
   EXPECT_EQ(first.queryGeneration, 1U);
   ASSERT_EQ(boundGenerations.size(), 1U);
   EXPECT_EQ(boundGenerations[0], 1U);
+  ASSERT_EQ(replacementBindings.size(), 1U);
+  EXPECT_FALSE(replacementBindings[0]);
   ASSERT_EQ(queriedGenerations.size(), 1U);
   EXPECT_EQ(queriedGenerations[0], 1U);
 
@@ -1322,6 +1327,8 @@ TEST(TestWaylandCurrentOutputCapabilityQueryState,
   EXPECT_EQ(replacement.queryGeneration, 3U);
   ASSERT_EQ(boundGenerations.size(), 2U);
   EXPECT_EQ(boundGenerations[1], 2U);
+  ASSERT_EQ(replacementBindings.size(), 2U);
+  EXPECT_TRUE(replacementBindings[1]);
   ASSERT_EQ(queriedGenerations.size(), 3U);
   EXPECT_EQ(queriedGenerations[2], 3U);
 }

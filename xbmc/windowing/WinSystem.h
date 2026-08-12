@@ -69,6 +69,19 @@ class CVideoReferenceClock;
 
 struct VideoPicture;
 
+//! Result of preparing the GUI render target for the current frame.
+//!
+//! DIRECT retains the legacy default-framebuffer path. COMPOSITED means the
+//! GUI was bound to a backend compositor target. BLOCKED is a fail-closed
+//! modern-output transition: no semantically compatible active GUI resource
+//! exists yet, so the application must not draw GUI into the output surface.
+enum class GuiCompositeRenderDisposition
+{
+  DIRECT,
+  COMPOSITED,
+  BLOCKED,
+};
+
 class CWinSystemBase
 {
 public:
@@ -237,6 +250,13 @@ public:
   {
     return false;
   }
+  // Physical output completion is backend-owned. This callback returns exact
+  // system-neutral idle-successor terminal evidence to the existing output
+  // shadow; it grants neither mutation nor presentation authority.
+  virtual void SetCanonicalIdleSdrSuccessorCompletionHandler(
+      std::function<void(const KODI::VIDEO::CurrentOutputAuthorizationCommand&, bool)> handler)
+  {
+  }
   virtual std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget>
   GetImageDescriptionActivationMailboxAuthorityTarget()
   {
@@ -312,7 +332,9 @@ public:
   virtual bool IsHDRDisplay() { return false; }
   virtual HDR_STATUS ToggleHDR() { return HDR_STATUS::HDR_UNSUPPORTED; }
   virtual HDR_STATUS GetOSHDRStatus() { return HDR_STATUS::HDR_UNSUPPORTED; }
-  virtual CHDRCapabilities GetDisplayHDRCapabilities() const { return {}; }
+  // Every concrete window system must explicitly state whether it can provide
+  // authoritative current display capability facts.
+  virtual DisplayCapabilityQuery QueryDisplayCapabilities() const = 0;
   // Bounded copied producer snapshots. Compatibility window systems report no active facts.
   virtual KODI::VIDEO::OutputSurfacePreparationProducerSnapshot
   GetOutputPreparationSurfaceSnapshot() const
@@ -341,7 +363,10 @@ public:
   // guiWillRender: hint that GUI rendering is about to fire this frame.
   // When false, implementations should skip FBO bind/clear since no GUI
   // draws will land in the FBO this frame.
-  virtual bool BeginGuiComposite(bool guiWillRender) { return false; }
+  virtual GuiCompositeRenderDisposition BeginGuiComposite(bool guiWillRender)
+  {
+    return GuiCompositeRenderDisposition::DIRECT;
+  }
   virtual void EndGuiComposite() {}
   virtual void CompositeGui() {}
 

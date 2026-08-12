@@ -41,7 +41,8 @@ public:
 protected:
   explicit CRendererShaders(CVideoSettings& videoSettings);
   void RenderImpl(CD3DTexture& target, CRect& sourceRect, CPoint(&destPoints)[4], uint32_t flags) override;
-  void CheckVideoParameters() override;
+  void CheckVideoParameters(
+      const KODI::VIDEO::WindowsColorExecutionPlan* executionPlan) override;
   void UpdateVideoFilters() override;
   CRenderBuffer* CreateBuffer() override;
   static bool IsHWPicSupported(const VideoPicture& picture);

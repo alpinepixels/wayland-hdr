@@ -16,7 +16,9 @@
 #include "windowing/GuiSdrPeakLuminance.h"
 
 #include <atomic>
+#include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 
 #include <libplacebo/log.h>
@@ -46,18 +48,25 @@ public:
   // Implementation of CWinSystemBase via CWinSystemWaylandEGLContext
   CRenderSystemBase *GetRenderSystem() override { return this; }
   bool InitWindowSystem() override;
+  bool SubmitCurrentOutputAuthorizationCommand(
+      const KODI::VIDEO::CurrentOutputAuthorizationCommand& command) override;
+  bool SetVideoOutput(const VideoPicture* videoPicture) override;
   bool SetGuiCompositing(int colorTransfer) override;
   KODI::VIDEO::GuiCompositePreparationProducerSnapshot
   GetOutputPreparationGuiSnapshot() const override;
   [[nodiscard]] static KODI::VIDEO::GuiCompositeEncoding
   ResolveOutputPreparationGuiEncoding(bool hdrComposite);
-  bool BeginGuiComposite(bool guiWillRender) override;
+  GuiCompositeRenderDisposition BeginGuiComposite(bool guiWillRender) override;
   void EndGuiComposite() override;
   void CompositeGui() override;
   bool IsHdrComposite() const override
   {
     return m_guiCompositingRequested.load(std::memory_order_acquire);
   }
+  // The wl_egl_window attachment is the authoritative physical extent of the
+  // default framebuffer. It can differ from the logical GraphicsContext size
+  // under fractional scaling.
+  CSizeInt GetAttachedBufferSize() { return GetNativeWindowAttachedSize(); }
   pl_gpu GetPlaceboGpu() const { return m_placeboGL ? m_placeboGL->gpu : nullptr; }
   pl_renderer GetPlaceboRenderer() const { return m_placeboRenderer; }
 
@@ -76,18 +85,138 @@ protected:
   std::unique_ptr<CVaapiProxy, delete_CVaapiProxy> m_vaapiProxy;
 
  private:
+   // GL-only physical bundle. This remains below VideoGuiCompositeParticipant:
+   // the common model sees only its backend-issued generation and typed
+   // READY/retirement results, never a GL object.
+   struct GuiCompositeGlResource
+   {
+     KODI::VIDEO::GuiCompositePreparationRequest request;
+     KODI::VIDEO::GuiCompositeResourceIdentity identity;
+     std::unique_ptr<CFrameBufferObject> fbo;
+     std::unique_ptr<CGuiCompositeShaderGL> shader;
+     int width{0};
+     int height{0};
+     bool clean{false};
+     bool guiWillRender{true};
+     std::function<void()> cleanupObserver;
+   };
+
+   struct GuiCompositeGlCandidateBuildResult
+   {
+     enum class Status
+     {
+       READY,
+       SHADER_FAILED,
+       FBO_FAILED,
+     };
+
+     Status status{Status::SHADER_FAILED};
+     std::unique_ptr<GuiCompositeGlResource> resource;
+   };
+
+   struct HdrSurfaceIsolationGeometry
+   {
+     CSizeInt logicalSurface;
+     CSizeInt attachedBuffer;
+   };
+
+   // Backend-local deterministic seam for kodi-test. Production leaves this
+   // unset and uses the real shader/FBO construction below.
+   struct GuiCompositeBackendTestHooks
+   {
+     std::function<GuiCompositeGlCandidateBuildResult(
+         const KODI::VIDEO::GuiCompositePreparationRequest&, CSizeInt)> build;
+     std::function<KODI::VIDEO::GuiCompositeParticipantStatus(
+         const KODI::VIDEO::GuiCompositePreparationRequest&,
+         KODI::VIDEO::GuiCompositeBackendPreparationResult,
+         std::optional<KODI::VIDEO::GuiCompositeResourceIdentity>)>
+         report;
+     std::function<std::optional<KODI::VIDEO::GuiCompositeParticipantSnapshot>()> snapshot;
+     std::function<KODI::VIDEO::GuiCompositeParticipantStatus(
+         const KODI::VIDEO::GuiCompositeResourceIdentity&,
+         KODI::VIDEO::GuiCompositeRetirementCompletion)>
+         complete;
+     std::function<KODI::VIDEO::GuiCompositeParticipantStatus(
+         const KODI::VIDEO::GuiCompositeResourceIdentity&)>
+         markUnavailable;
+     std::function<KODI::VIDEO::GuiCompositeParticipantStatus(
+         const KODI::VIDEO::GuiCompositeParticipantCandidate&)>
+         revoke;
+     // This narrow GL-only hook permits deterministic validation of the same
+     // final-default-framebuffer isolation path when kodi-test has no EGL
+     // drawable. Production leaves it unset and issues the real GL clear.
+     std::function<void(CSizeInt)> initializeOpaqueDefaultFramebuffer;
+   };
+
+   [[nodiscard]] bool BeginModernGuiComposite(
+       const KODI::VIDEO::GuiCompositePreparationRequest& request,
+       bool guiWillRender);
+   void EndModernGuiComposite();
+   void InitializeHdrDefaultFramebufferOpaque(CSizeInt attachedBuffer);
+   [[nodiscard]] static HdrSurfaceIsolationGeometry GetHdrSurfaceIsolationGeometry(
+       CSizeInt logicalSurface, CSizeInt attachedBuffer);
+   void LogSurfaceIsolation(const char* state,
+                            bool hdr,
+                            CSizeInt logicalSurface,
+                            CSizeInt attachedBuffer,
+                            int eglAlphaSize,
+                            bool fullOpaqueFramebufferInit) const;
+   void CompositeModernGui();
+   [[nodiscard]] bool PrepareModernGuiCandidate(
+       const KODI::VIDEO::GuiCompositePreparationRequest& request);
+   [[nodiscard]] bool PrepareModernGuiCandidate(
+       const KODI::VIDEO::GuiCompositePreparationRequest& request, CSizeInt size);
+   [[nodiscard]] GuiCompositeGlCandidateBuildResult BuildModernGuiCandidate(
+       const KODI::VIDEO::GuiCompositePreparationRequest& request, CSizeInt size);
+   void SynchronizeModernGuiActivation();
+   void DestroyModernGuiResourcesForContext();
+   void RetireModernGuiResourcesForOutputTeardown();
+   void RequestModernGuiOutputTeardown();
+   void DestroyModernGuiResource(GuiCompositeGlResource& resource);
+   void RetireModernGuiResource(GuiCompositeGlResource& resource);
+   [[nodiscard]] std::optional<KODI::VIDEO::GuiCompositeResourceIdentity>
+   AllocateGuiResourceIdentity();
    bool BeginOutputPreparationGuiLifetime(
        KODI::VIDEO::GuiCompositeEncoding encoding);
    bool PublishOutputPreparationGuiAvailable(
        KODI::VIDEO::GuiCompositeEncoding encoding,
-       KODI::VIDEO::OutputColorRange range);
+       KODI::VIDEO::OutputColorRange range,
+       float sdrReferenceWhiteNits,
+       uint64_t preparedResourceGeneration = 0);
    void RetireOutputPreparationGuiLifetime();
    KODI::WINDOWING::GuiSdrPeakLuminance ResolveCurrentGuiSdrPeakLuminance();
+   [[nodiscard]] std::optional<KODI::VIDEO::GuiCompositePreparationRequest>
+   GetModernGuiPreparationRequest() const;
+
+   friend class CTestWaylandGuiCompositeGlLifecycleAccess;
+   void SetGuiCompositeBackendTestHooks(GuiCompositeBackendTestHooks hooks)
+   {
+     m_guiCompositeBackendTestHooks = std::move(hooks);
+   }
 
    // SetGuiCompositing may be called by the video thread. It publishes only
    // the requested contract state; all GL-backed state is applied by the
    // process/render thread in BeginGuiComposite.
    std::atomic_bool m_guiCompositingRequested{false};
+   mutable std::mutex m_modernGuiPreparationMutex;
+   // This carries immutable modern facts only. It is deliberately not a
+   // backend resource owner and therefore has no GUI resource generation.
+   std::optional<KODI::VIDEO::GuiCompositePreparationRequest> m_modernGuiPreparation;
+   // Set only for the explicit no-video-output teardown route. It is consumed
+   // on the process/render thread with the GL context current, after the
+   // surface-replacement revocation has made the HDR GUI participant retire.
+   std::atomic_bool m_modernGuiOutputTeardownRequested{false};
+
+   // Process/render-thread-owned modern physical resources. Candidate is
+   // never rendered until its exact participant resource is ACTIVE.
+   std::unique_ptr<GuiCompositeGlResource> m_activeModernGuiResource;
+   std::unique_ptr<GuiCompositeGlResource> m_candidateModernGuiResource;
+   uint64_t m_nextGuiResourceGeneration{0};
+   bool m_modernGuiRendering{false};
+   bool m_hdrPresentationSurface{false};
+   bool m_hdrFramebufferIsolationLogged{false};
+   int m_hdrEglAlphaSize{0};
+   std::optional<GuiCompositeBackendTestHooks> m_guiCompositeBackendTestHooks;
 
    // Process/render-thread-owned applied state.
    bool m_guiCompositing{false};

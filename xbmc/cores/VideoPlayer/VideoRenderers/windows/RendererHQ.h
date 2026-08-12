@@ -19,7 +19,8 @@ protected:
   virtual ~CRendererHQ() = default;
 
   void OnOutputReset() override;
-  void CheckVideoParameters() override;
+  void CheckVideoParameters(
+      const KODI::VIDEO::WindowsColorExecutionPlan* executionPlan) override;
   void UpdateVideoFilters() override;
   void FinalOutput(CD3DTexture& source, CD3DTexture& target, const CRect& sourceRect, const CPoint(&destPoints)[4]) override;
 

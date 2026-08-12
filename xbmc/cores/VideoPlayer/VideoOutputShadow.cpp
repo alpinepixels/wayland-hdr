@@ -179,8 +179,19 @@ VideoOutputShadowObservation VideoOutputShadowObserver::CommitPrepared(
     // one-shot mailbox is consumed so asynchronous image-description READY can revalidate it.
     m_authorization = event.command->authorization;
     m_currentCommand = event.command;
-    observation.classification = VideoOutputShadowClassification::REJECTED;
-    observation.reason = VideoOutputShadowReason::MISSING_ADAPTER_PREPARATION;
+    if (event.command->authorization.owner == OutputAuthorizationOwner::SYSTEM_NEUTRAL)
+    {
+      // Canonical idle SDR is an explicit non-presentation successor. It has
+      // no frame target or adapter bundle by design, but remains complete
+      // logical output authority while the platform owns physical completion.
+      observation.classification = VideoOutputShadowClassification::SYSTEM_NEUTRAL_IDLE;
+      observation.reason = VideoOutputShadowReason::NONE;
+    }
+    else
+    {
+      observation.classification = VideoOutputShadowClassification::REJECTED;
+      observation.reason = VideoOutputShadowReason::MISSING_ADAPTER_PREPARATION;
+    }
     observation.shouldLog = m_lastLoggedClassification != observation.classification ||
                             m_lastLoggedReason != observation.reason;
   }

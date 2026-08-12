@@ -73,6 +73,8 @@ struct WaylandColorManagerCallbackBundle
 [[nodiscard]] bool IsWaylandColorCapabilityLoss(
     const WaylandColorCapabilityPublication& previous,
     WaylandColorCapabilityUpdateStatus removalStatus);
+[[nodiscard]] DisplayCapabilityQuery MakeWaylandDisplayCapabilityQuery(
+    const WaylandColorCapabilityPublication& publication);
 
 
 enum class WaylandCurrentOutputCapabilityQueryStatus
@@ -96,6 +98,10 @@ struct WaylandCurrentOutputCapabilityLifetimeResult
 {
   uint64_t generation{0};
   bool changed{false};
+  // A first output binding establishes the current output lifetime. It is not
+  // a replacement of an already-observed output and must not revoke the first
+  // output authorization that is waiting to activate on that output.
+  bool replacesExistingOutput{false};
 };
 
 class CWaylandCurrentOutputCapabilityQueryState
@@ -206,7 +212,8 @@ void RevokeWaylandActivationExecution(
 
 struct WaylandCurrentOutputCapabilityProtocolActions
 {
-  std::function<bool(uint64_t outputLifetimeGeneration)> bindCurrentOutput;
+  std::function<bool(const WaylandCurrentOutputCapabilityLifetimeResult& outputLifetime)>
+      bindCurrentOutput;
   std::function<bool(uint64_t outputLifetimeGeneration)> queryCurrentOutput;
 };
 
@@ -254,7 +261,7 @@ public:
   bool SetHDR(const VideoPicture* videoPicture);
   bool SetColorOutputSignal(const KODI::VIDEO::VideoOutputColorState& output);
   bool IsHDRDisplay() const;
-  CHDRCapabilities GetDisplayHDRCapabilities() const;
+  DisplayCapabilityQuery QueryDisplayCapabilities() const;
   WaylandColorCapabilityPublication GetColorCapabilityPublication() const;
   [[nodiscard]] std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget>
   GetPreparingResourceAuthorityTarget() const;
@@ -264,7 +271,25 @@ public:
       const KODI::VIDEO::OutputPresentationAuthorization& authorization);
   [[nodiscard]] KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus
   SubmitCurrentOutputAuthorizationCommand(
-      const KODI::VIDEO::CurrentOutputAuthorizationCommand& command);
+      const KODI::VIDEO::CurrentOutputAuthorizationCommand& command,
+      bool requireGuiParticipant = false);
+  void SetCanonicalIdleSdrSuccessorCompletionHandler(
+      std::function<void(const KODI::VIDEO::CurrentOutputAuthorizationCommand&, bool)> handler);
+  [[nodiscard]] KODI::VIDEO::GuiCompositeParticipantStatus SubmitGuiCompositePreparationRequest(
+      const KODI::VIDEO::GuiCompositePreparationRequest& request);
+  [[nodiscard]] KODI::VIDEO::GuiCompositeParticipantStatus ReportGuiCompositePreparation(
+      const KODI::VIDEO::GuiCompositePreparationRequest& request,
+      KODI::VIDEO::GuiCompositeBackendPreparationResult result,
+      std::optional<KODI::VIDEO::GuiCompositeResourceIdentity> resource = std::nullopt);
+  [[nodiscard]] std::optional<KODI::VIDEO::GuiCompositeParticipantSnapshot>
+  GetGuiCompositeParticipantSnapshot() const;
+  [[nodiscard]] KODI::VIDEO::GuiCompositeParticipantStatus CompleteGuiCompositeRetirement(
+      const KODI::VIDEO::GuiCompositeResourceIdentity& resource,
+      KODI::VIDEO::GuiCompositeRetirementCompletion completion);
+  [[nodiscard]] KODI::VIDEO::GuiCompositeParticipantStatus MarkActiveGuiCompositePhysicalUnavailable(
+      const KODI::VIDEO::GuiCompositeResourceIdentity& resource);
+  [[nodiscard]] KODI::VIDEO::GuiCompositeParticipantStatus RevokeGuiCompositeCandidate(
+      const KODI::VIDEO::GuiCompositeParticipantCandidate& candidate);
   [[nodiscard]] std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget>
   GetImageDescriptionActivationMailboxAuthorityTarget() const;
   [[nodiscard]] std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget>
@@ -305,6 +330,9 @@ private:
       std::make_shared<CWaylandColorCapabilityCallbackState>()};
   CapabilityLossHandler m_capabilityLossHandler;
   OutputChangeHandler m_outputChangeHandler;
+  std::mutex m_idleSdrCompletionMutex;
+  std::function<void(const KODI::VIDEO::CurrentOutputAuthorizationCommand&, bool)>
+      m_idleSdrCompletionHandler;
 
 #ifdef HAS_WAYLAND_COLOR_MANAGEMENT
   class CWaylandColorManagementSurfaceRestorationTarget;

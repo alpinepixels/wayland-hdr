@@ -20,7 +20,29 @@
 #include "utils/log.h"
 #include "windowing/GraphicContext.h"
 
+#include <cmath>
+#include <limits>
+
 using namespace Microsoft::WRL;
+
+namespace
+{
+ETONEMAPMETHOD ToWindowsToneMapMethod(KODI::VIDEO::VideoToneMapMethod method)
+{
+  switch (method)
+  {
+    case KODI::VIDEO::VideoToneMapMethod::OFF:
+      return VS_TONEMAPMETHOD_OFF;
+    case KODI::VIDEO::VideoToneMapMethod::REINHARD:
+      return VS_TONEMAPMETHOD_REINHARD;
+    case KODI::VIDEO::VideoToneMapMethod::ACES:
+      return VS_TONEMAPMETHOD_ACES;
+    case KODI::VIDEO::VideoToneMapMethod::HABLE:
+      return VS_TONEMAPMETHOD_HABLE;
+  }
+  return VS_TONEMAPMETHOD_OFF;
+}
+} // namespace
 
 void CRenderBuffer::AppendPicture(const VideoPicture& picture)
 {
@@ -198,13 +220,6 @@ bool CRendererBase::Configure(const VideoPicture& picture, float fps, unsigned o
   {
     m_initialHdrEnabled = DX::Windowing()->IsHDROutput();
     CLog::LogF(LOGDEBUG, "Storing Windows HDR state: {}", m_initialHdrEnabled ? "ON" : "OFF");
-
-    const bool streamIsHDR = (picture.color_primaries == AVCOL_PRI_BT2020) &&
-                             (picture.color_transfer == AVCOL_TRC_SMPTE2084 ||
-                              picture.color_transfer == AVCOL_TRC_ARIB_STD_B67);
-
-    if (streamIsHDR != DX::Windowing()->IsHDROutput())
-      DX::Windowing()->ToggleHDR();
   }
 
   return true;
@@ -247,7 +262,21 @@ void CRendererBase::Render(int index,
 {
   m_iBufferIndex = index;
   ManageTextures();
-  Render(target, sourceRect, destRect, viewRect, flags);
+  static_cast<void>(RenderInternal(target, sourceRect, destRect, viewRect, flags, nullptr));
+}
+
+bool CRendererBase::Render(int index,
+                           int index2,
+                           CD3DTexture& target,
+                           const CRect& sourceRect,
+                           const CRect& destRect,
+                           const CRect& viewRect,
+                           unsigned flags,
+                           const KODI::VIDEO::WindowsColorExecutionPlan& executionPlan)
+{
+  m_iBufferIndex = index;
+  ManageTextures();
+  return RenderInternal(target, sourceRect, destRect, viewRect, flags, &executionPlan);
 }
 
 void CRendererBase::Render(CD3DTexture& target,
@@ -256,17 +285,29 @@ void CRendererBase::Render(CD3DTexture& target,
                            const CRect& viewRect,
                            unsigned flags)
 {
+  static_cast<void>(RenderInternal(target, sourceRect, destRect, viewRect, flags, nullptr));
+}
+
+bool CRendererBase::RenderInternal(
+    CD3DTexture& target,
+    const CRect& sourceRect,
+    const CRect& destRect,
+    const CRect& viewRect,
+    unsigned flags,
+    const KODI::VIDEO::WindowsColorExecutionPlan* executionPlan)
+{
   if (m_iNumBuffers == 0)
-    return;
+    return false;
 
   CRenderBuffer* buf = m_renderBuffers[m_iBufferIndex];
   if (!buf->IsLoaded())
   {
     if (!buf->UploadBuffer())
-      return;
+      return false;
   }
 
-  ProcessHDR(buf);
+  if (!ProcessHDR(buf, executionPlan))
+    return false;
 
   if (m_viewWidth != static_cast<unsigned>(viewRect.Width()) ||
     m_viewHeight != static_cast<unsigned>(viewRect.Height()))
@@ -277,7 +318,7 @@ void CRendererBase::Render(CD3DTexture& target,
     OnViewSizeChanged();
   }
 
-  CheckVideoParameters();
+  CheckVideoParameters(executionPlan);
   UpdateVideoFilters();
 
   CPoint dest[4];
@@ -290,7 +331,7 @@ void CRendererBase::Render(CD3DTexture& target,
   {
     m_outputShader->SetDisplayMetadata(buf->hasDisplayMetadata, buf->displayMetadata,
                                        buf->hasLightMetadata, buf->lightMetadata);
-    m_outputShader->SetToneMapParam(m_toneMapMethod, m_videoSettings.m_ToneMapParam);
+    m_outputShader->SetToneMapParam(m_toneMapMethod, m_toneMapParameter);
   }
 
   FinalOutput(m_IntermediateTarget, target, source, dest);
@@ -298,6 +339,7 @@ void CRendererBase::Render(CD3DTexture& target,
   // Restore our view port.
   DX::Windowing()->RestoreViewPort();
   DX::Windowing()->ApplyStateBlock();
+  return true;
 }
 
 void CRendererBase::FinalOutput(CD3DTexture& source,
@@ -482,24 +524,49 @@ void CRendererBase::UpdateVideoFilters()
   }
 }
 
-void CRendererBase::CheckVideoParameters()
+void CRendererBase::CheckVideoParameters(
+    const KODI::VIDEO::WindowsColorExecutionPlan* executionPlan)
 {
   CRenderBuffer* buf = m_renderBuffers[m_iBufferIndex];
-  ETONEMAPMETHOD method = m_videoSettings.m_ToneMapMethod;
+  ETONEMAPMETHOD method = VS_TONEMAPMETHOD_OFF;
+  double toneMapParameter = 1.0;
+  bool toneMap = false;
+  bool hlg = false;
 
-  bool isHDRPQ = (buf->color_transfer == AVCOL_TRC_SMPTE2084 && buf->primaries == AVCOL_PRI_BT2020);
+  if (executionPlan)
+  {
+    const auto execution = KODI::VIDEO::ResolveWindowsColorExecutionIntent(*executionPlan);
+    if (!execution.IsAccepted())
+    {
+      CLog::LogF(LOGERROR, "COLOR-POLICY Windows executor rejected plan during shader setup status={}",
+                 static_cast<int>(execution.status));
+      return;
+    }
 
-  bool toneMap = (isHDRPQ && m_HdrType == HDR_TYPE::HDR_NONE_SDR && method != VS_TONEMAPMETHOD_OFF);
-
-  bool hlg = (m_HdrType == HDR_TYPE::HDR_HLG);
+    toneMap = execution.intent->toneMapping;
+    hlg = execution.intent->hlgToPq;
+    method = ToWindowsToneMapMethod(execution.intent->toneMapMethod);
+    toneMapParameter = execution.intent->toneMapParameter;
+  }
+  else
+  {
+    method = m_videoSettings.m_ToneMapMethod;
+    toneMapParameter = m_videoSettings.m_ToneMapParam;
+    const bool isHDRPQ =
+        buf->color_transfer == AVCOL_TRC_SMPTE2084 && buf->primaries == AVCOL_PRI_BT2020;
+    toneMap = isHDRPQ && m_HdrType == HDR_TYPE::HDR_NONE_SDR &&
+              method != VS_TONEMAPMETHOD_OFF;
+    hlg = m_HdrType == HDR_TYPE::HDR_HLG;
+  }
 
   if (toneMap != m_toneMapping || m_cmsOn != m_colorManager->IsEnabled() || hlg != m_useHLGtoPQ ||
-      method != m_toneMapMethod)
+      method != m_toneMapMethod || toneMapParameter != m_toneMapParameter)
   {
     m_toneMapping = toneMap;
     m_cmsOn = m_colorManager->IsEnabled();
     m_useHLGtoPQ = hlg;
     m_toneMapMethod = method;
+    m_toneMapParameter = toneMapParameter;
 
     m_outputShader.reset();
     OnOutputReset();
@@ -609,7 +676,179 @@ DXGI_HDR_METADATA_HDR10 CRendererBase::GetDXGIHDR10MetaData(CRenderBuffer* rb)
   return hdr;
 }
 
-void CRendererBase::ProcessHDR(CRenderBuffer* rb)
+std::optional<DXGI_HDR_METADATA_HDR10> CRendererBase::GetDXGIHDR10MetaData(
+    const KODI::VIDEO::VideoStaticHdrMetadata& metadata)
+{
+  if (!metadata.IsStructurallyValid())
+    return std::nullopt;
+
+  const auto scaleRational = [](const KODI::VIDEO::VideoColorRational& value,
+                                double scale,
+                                uint64_t maximum) -> std::optional<uint64_t>
+  {
+    if (!value.IsNonNegative())
+      return std::nullopt;
+
+    const double scaled =
+        std::round(scale * static_cast<double>(value.numerator) / value.denominator);
+    if (!std::isfinite(scaled) || scaled < 0.0 || scaled > static_cast<double>(maximum))
+      return std::nullopt;
+    return static_cast<uint64_t>(scaled);
+  };
+
+  DXGI_HDR_METADATA_HDR10 hdr{};
+  if (metadata.masteringDisplay)
+  {
+    const auto& mastering = *metadata.masteringDisplay;
+    if (mastering.primaries)
+    {
+      const auto& primaries = *mastering.primaries;
+      const auto chromaticity = [&](const KODI::VIDEO::VideoColorRational& value)
+          -> std::optional<uint16_t>
+      {
+        const auto scaled = scaleRational(value, 50000.0, std::numeric_limits<uint16_t>::max());
+        return scaled ? std::optional<uint16_t>{static_cast<uint16_t>(*scaled)} : std::nullopt;
+      };
+
+      const auto redX = chromaticity(primaries.red.x);
+      const auto redY = chromaticity(primaries.red.y);
+      const auto greenX = chromaticity(primaries.green.x);
+      const auto greenY = chromaticity(primaries.green.y);
+      const auto blueX = chromaticity(primaries.blue.x);
+      const auto blueY = chromaticity(primaries.blue.y);
+      const auto whiteX = chromaticity(primaries.whitePoint.x);
+      const auto whiteY = chromaticity(primaries.whitePoint.y);
+      if (!redX || !redY || !greenX || !greenY || !blueX || !blueY || !whiteX || !whiteY)
+        return std::nullopt;
+
+      hdr.RedPrimary[0] = *redX;
+      hdr.RedPrimary[1] = *redY;
+      hdr.GreenPrimary[0] = *greenX;
+      hdr.GreenPrimary[1] = *greenY;
+      hdr.BluePrimary[0] = *blueX;
+      hdr.BluePrimary[1] = *blueY;
+      hdr.WhitePoint[0] = *whiteX;
+      hdr.WhitePoint[1] = *whiteY;
+    }
+
+    if (mastering.luminance)
+    {
+      const auto& luminance = *mastering.luminance;
+      const auto minimum =
+          scaleRational(luminance.minimum, 10000.0, std::numeric_limits<uint32_t>::max());
+      const auto maximum =
+          scaleRational(luminance.maximum, 10000.0, std::numeric_limits<uint32_t>::max());
+      if (!minimum || !maximum)
+        return std::nullopt;
+
+      hdr.MinMasteringLuminance = static_cast<uint32_t>(*minimum);
+      hdr.MaxMasteringLuminance = static_cast<uint32_t>(*maximum);
+    }
+  }
+
+  if (metadata.contentLight)
+  {
+    const auto& light = *metadata.contentLight;
+    if (light.maxCll > std::numeric_limits<uint16_t>::max() ||
+        light.maxFall > std::numeric_limits<uint16_t>::max())
+    {
+      return std::nullopt;
+    }
+    hdr.MaxContentLightLevel = static_cast<uint16_t>(light.maxCll);
+    hdr.MaxFrameAverageLightLevel = static_cast<uint16_t>(light.maxFall);
+  }
+
+  return hdr;
+}
+
+bool CRendererBase::ProcessHDR(
+    CRenderBuffer* rb, const KODI::VIDEO::WindowsColorExecutionPlan* executionPlan)
+{
+  if (!executionPlan)
+  {
+    ProcessLegacyHDR(rb);
+    return true;
+  }
+
+  const auto execution = KODI::VIDEO::ResolveWindowsColorExecutionIntent(*executionPlan);
+  if (!execution.IsAccepted())
+  {
+    CLog::LogF(LOGERROR, "COLOR-POLICY Windows executor refused retained plan status={}",
+               static_cast<int>(execution.status));
+    return false;
+  }
+
+  const auto& intent = *execution.intent;
+  if (intent.hdrOutput)
+  {
+    if (!DX::Windowing()->IsHDROutput() && m_AutoSwitchHDR)
+      DX::Windowing()->ToggleHDR();
+    if (!DX::Windowing()->IsHDROutput())
+    {
+      CLog::Log(LOGERROR,
+                "COLOR-POLICY Windows executor cannot establish the retained PQ HDR output");
+      return false;
+    }
+
+    switch (intent.metadataAuthority)
+    {
+      case KODI::VIDEO::WindowsColorExecutionMetadataAuthority::NONE:
+        DX::DeviceResources::Get()->ClearHdrMetaData();
+        m_lastHdr10 = {};
+        break;
+      case KODI::VIDEO::WindowsColorExecutionMetadataAuthority::DIRECT_SOURCE_EQUIVALENT:
+      case KODI::VIDEO::WindowsColorExecutionMetadataAuthority::OUTPUT_OWNED:
+      {
+        if (!intent.outputStaticMetadata)
+        {
+          CLog::Log(LOGERROR,
+                    "COLOR-POLICY Windows executor has no authorised HDR output metadata");
+          return false;
+        }
+
+        const auto hdr10 = GetDXGIHDR10MetaData(*intent.outputStaticMetadata);
+        if (!hdr10)
+        {
+          CLog::Log(LOGERROR,
+                    "COLOR-POLICY Windows executor cannot represent authorised HDR output metadata");
+          return false;
+        }
+
+        if (m_HdrType != HDR_TYPE::HDR_HDR10 ||
+            std::memcmp(&*hdr10, &m_lastHdr10, sizeof(*hdr10)) != 0)
+        {
+          DX::Windowing()->SetHdrMetaData(*hdr10);
+          m_lastHdr10 = *hdr10;
+        }
+        break;
+      }
+    }
+
+    DX::Windowing()->SetHdrColorSpace(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
+    m_HdrType = HDR_TYPE::HDR_HDR10;
+    return true;
+  }
+
+  // DIRECT_SDR and HDR_TO_SDR both authorise SDR signalling. Raw HDR source
+  // metadata must not leak into the output transport for either plan.
+  DX::DeviceResources::Get()->ClearHdrMetaData();
+  m_lastHdr10 = {};
+  if (DX::Windowing()->IsHDROutput() && m_AutoSwitchHDR)
+  {
+    DX::Windowing()->ToggleHDR();
+  }
+  if (DX::Windowing()->IsHDROutput())
+  {
+    CLog::Log(LOGERROR,
+              "COLOR-POLICY Windows executor could not establish the retained SDR output");
+    return false;
+  }
+  DX::Windowing()->SetHdrColorSpace(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+  m_HdrType = HDR_TYPE::HDR_NONE_SDR;
+  return true;
+}
+
+void CRendererBase::ProcessLegacyHDR(CRenderBuffer* rb)
 {
   if (m_AutoSwitchHDR && rb->primaries == AVCOL_PRI_BT2020 &&
       (rb->color_transfer == AVCOL_TRC_SMPTE2084 || rb->color_transfer == AVCOL_TRC_ARIB_STD_B67) &&

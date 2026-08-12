@@ -5,6 +5,7 @@
 
 #include "windowing/wayland/ImageDescriptionPreparation.h"
 #include "windowing/wayland/ActiveOutputAuthorityTarget.h"
+#include "cores/VideoPlayer/VideoRenderers/RenderFrameHandle.h"
 
 #include <chrono>
 #include <limits>
@@ -328,6 +329,23 @@ KODI::VIDEO::CurrentOutputAuthorizationCommand HdrCommand(
   return command;
 }
 
+KODI::VIDEO::GuiCompositePreparationRequest GuiRequest(
+    const KODI::VIDEO::OutputPresentationAuthorization& authorization)
+{
+  KODI::VIDEO::OutputEnvironmentSnapshot environment;
+  environment.displayQuery.status = DisplayCapabilityQueryStatus::AVAILABLE;
+  environment.rangeStatus = KODI::VIDEO::OutputEnvironmentFactStatus::AVAILABLE;
+  environment.range = KODI::VIDEO::OutputColorRange::FULL;
+  environment.guiReferenceWhiteStatus = KODI::VIDEO::OutputEnvironmentFactStatus::AVAILABLE;
+  environment.guiReferenceWhiteNits = 203.0F;
+  environment.guiReferenceWhiteProvenance = KODI::VIDEO::GuiReferenceWhiteProvenance::USER_POLICY;
+  environment.displayGeneration = authorization.displayGeneration;
+  environment.settingsGeneration = authorization.settingsGeneration;
+  return {authorization, environment,
+          {KODI::VIDEO::GuiCompositeEncoding::SDR_IN_PQ, 203.0F,
+           KODI::VIDEO::OutputColorRange::FULL}};
+}
+
 KODI::VIDEO::OutputImageDescriptionPreparationCommand HdrPreparationCommand(
     const KODI::VIDEO::CurrentOutputAuthorizationCommand& command)
 {
@@ -528,6 +546,48 @@ TEST(TestWaylandImageDescriptionPreparation,
   const auto retirements = coordinator.RetryPendingRetirements();
   ASSERT_EQ(retirements.size(), 1U);
   EXPECT_EQ(retirements.front(), WaylandImageDescriptionRetirementResult::ACCEPTED);
+  executor->Drain();
+  EXPECT_EQ(backend.facts[0]->destroyCount, 1U);
+}
+
+TEST(TestWaylandImageDescriptionPreparation,
+     PreparingGuiRequestBlocksRequiredImageDescriptionPromotionCommit)
+{
+  auto executor = std::make_shared<CFakeOwnerExecutor>();
+  CFakePreparationBackend backend(*executor);
+  CWaylandImageDescriptionPreparationFactory factory(backend, executor);
+  auto preparation = Create(factory, *executor);
+  ASSERT_EQ(backend.callbacks[0].Ready(), WaylandImageDescriptionCallbackResult::ACCEPTED);
+
+  CWaylandActiveOutputTransactionCoordinator coordinator;
+  const auto qualification = Qualification(preparation->GetSnapshot().preparedResourceGeneration);
+  const auto command = HdrCommand(qualification.authorization, 31, 7);
+  ASSERT_EQ(coordinator.SubmitPendingOutputSuccessor(command),
+            WaylandPendingOutputSuccessorStatus::ACCEPTED);
+  ASSERT_EQ(coordinator.RequestGuiCandidate(GuiRequest(qualification.authorization)),
+            KODI::VIDEO::GuiCompositeParticipantStatus::ACCEPTED);
+  const auto gui = coordinator.GetGuiParticipantSnapshot();
+  ASSERT_TRUE(gui);
+  EXPECT_EQ(gui->state, KODI::VIDEO::GuiCompositeParticipantState::PREPARING);
+  EXPECT_FALSE(coordinator.CanBeginImagePromotionWithGui(command.authorization));
+
+  const auto lease = Reserve(coordinator, qualification);
+  auto transfer = preparation->TransferReadyForPromotion(preparation->GetSnapshot());
+  ASSERT_TRUE(transfer.IsTransferred());
+  ASSERT_EQ(coordinator.PublishProvisional(lease, *transfer.handle),
+            WaylandActiveOutputPromotionStatus::PUBLISHED);
+  EXPECT_EQ(coordinator.CommitPromotion(ActiveSnapshot(qualification), qualification,
+                                        WaylandActivationMutationOutcome::AUTHORITATIVE_SUCCESS)
+                .status,
+            WaylandActiveOutputPromotionStatus::STALE);
+  EXPECT_FALSE(coordinator.GetSnapshot());
+  const auto stillPreparing = coordinator.GetGuiParticipantSnapshot();
+  ASSERT_TRUE(stillPreparing);
+  EXPECT_EQ(stillPreparing->state, KODI::VIDEO::GuiCompositeParticipantState::PREPARING);
+  const auto aborted = coordinator.AbortPromotion(lease);
+  EXPECT_TRUE(aborted.cancelled);
+  EXPECT_TRUE(aborted.retirementAttemptRequired);
+  ASSERT_EQ(coordinator.RetryPendingRetirements().size(), 1U);
   executor->Drain();
   EXPECT_EQ(backend.facts[0]->destroyCount, 1U);
 }
@@ -1028,6 +1088,76 @@ TEST(TestWaylandImageDescriptionPreparation,
   WaylandSdrTransitionLease duplicate;
   EXPECT_EQ(coordinator->ReserveSdrTransition(sdrDuplicate, duplicate),
             WaylandSdrTransitionReservationStatus::DUPLICATE);
+}
+
+TEST(TestWaylandImageDescriptionPreparation,
+     SystemNeutralIdleSdrTransitionUsesNoVideoFrameAndCommitsOnlyAfterNativeUnset)
+{
+  auto executor = std::make_shared<CFakeOwnerExecutor>();
+  CFakePreparationBackend backend(*executor);
+  CWaylandImageDescriptionPreparationFactory factory(backend, executor);
+  auto coordinator = std::make_shared<CWaylandActiveOutputTransactionCoordinator>();
+  auto tickets = std::make_shared<CWaylandActivationMutationTicketTracker>();
+
+  auto preparation = Create(factory, *executor);
+  ASSERT_EQ(backend.callbacks[0].Ready(), WaylandImageDescriptionCallbackResult::ACCEPTED);
+  const auto hdr = Qualification(preparation->GetSnapshot().preparedResourceGeneration);
+  const auto promotionLease = Reserve(*coordinator, hdr);
+  auto transfer = preparation->TransferReadyForPromotion(preparation->GetSnapshot());
+  ASSERT_TRUE(transfer.IsTransferred());
+  ASSERT_EQ(coordinator->PublishProvisional(promotionLease, *transfer.handle),
+            WaylandActiveOutputPromotionStatus::PUBLISHED);
+  ASSERT_EQ(coordinator->CommitPromotion(ActiveSnapshot(hdr), hdr,
+                                         WaylandActivationMutationOutcome::AUTHORITATIVE_SUCCESS)
+                .status,
+            WaylandActiveOutputPromotionStatus::COMMITTED);
+
+  auto desired = SdrQualification();
+  desired.authorization = {KODI::VIDEO::OutputAuthorizationOwner::SYSTEM_NEUTRAL, {},
+                           RenderFrameHandle::ReservedPresentation(), 5, 6, 7};
+  const auto command = SdrCommand(desired.authorization, 64, 13);
+  ASSERT_FALSE(command.authorization.identity.IsValid());
+  ASSERT_TRUE(command.authorization.handle.IsReservedPresentation());
+  ASSERT_EQ(coordinator->SubmitPendingOutputSuccessor(command),
+            WaylandPendingOutputSuccessorStatus::ACCEPTED);
+  const WaylandSdrTransitionQualification qualification{
+      command, desired,
+      {WaylandSdrTransitionPredecessorKind::HDR_ACTIVE, ActiveSnapshot(hdr).identity}};
+  WaylandSdrTransitionLease lease;
+  ASSERT_EQ(coordinator->ReserveSdrTransition(qualification, lease),
+            WaylandSdrTransitionReservationStatus::RESERVED);
+
+  CWaylandActiveOutputPreNativeRestorationTaskBarrier barrier;
+  uint32_t unsetCount{0};
+  WaylandActivationMutationOutcome terminal{WaylandActivationMutationOutcome::INVALID};
+  WaylandSdrTransitionCommitResult commit;
+  ASSERT_EQ(
+      barrier.EnqueueNativeSdrTransition(
+          executor, coordinator, tickets, lease, [qualification] { return qualification; },
+          [&]
+          {
+            ++unsetCount;
+            return true;
+          },
+          [&](uint64_t, WaylandActivationMutationOutcome outcome,
+              WaylandSdrTransitionCommitResult result)
+          {
+            terminal = outcome;
+            commit = result;
+          }),
+      WaylandActiveOutputPreNativeRestorationTaskStatus::QUEUED);
+  executor->Drain();
+
+  EXPECT_EQ(unsetCount, 1U);
+  EXPECT_EQ(terminal, WaylandActivationMutationOutcome::SDR_TRANSITION_PHYSICAL_SUCCESS);
+  EXPECT_EQ(commit.status, WaylandSdrTransitionCommitStatus::COMMITTED);
+  const auto active = coordinator->GetSnapshot();
+  ASSERT_TRUE(active);
+  EXPECT_EQ(active->state, WaylandAuthoritativeActiveOutputState::SDR_UNSET_ACTIVE);
+  EXPECT_TRUE(active->identity.IsSdrUnset());
+  EXPECT_EQ(active->identity.authorization.owner,
+            KODI::VIDEO::OutputAuthorizationOwner::SYSTEM_NEUTRAL);
+  EXPECT_FALSE(active->identity.authorization.identity.IsValid());
 }
 
 TEST(TestWaylandImageDescriptionPreparation,

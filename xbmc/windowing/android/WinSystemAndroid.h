@@ -58,7 +58,7 @@ public:
   bool MessagePump() override;
   bool IsHDRDisplay() override;
 
-  CHDRCapabilities GetDisplayHDRCapabilities() const override;
+  DisplayCapabilityQuery QueryDisplayCapabilities() const override;
   float GetGuiSdrPeakLuminance() const override;
 
 protected:

@@ -55,12 +55,6 @@ enum class OutputColorTransfer
   HLG,
 };
 
-enum class OutputColorRange
-{
-  LIMITED,
-  FULL,
-};
-
 struct PhysicalOutputSurfaceContract
 {
   OutputSurfaceEncoding encoding{OutputSurfaceEncoding::SDR};

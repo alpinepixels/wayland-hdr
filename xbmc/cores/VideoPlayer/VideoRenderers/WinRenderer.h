@@ -9,7 +9,10 @@
 #pragma once
 
 #include "BaseRenderer.h"
+#include "WindowsColorExecution.h"
 #include "windows/RendererBase.h"
+
+#include <optional>
 
 struct VideoPicture;
 class CRenderCapture;
@@ -31,6 +34,10 @@ public:
   void AddVideoPicture(const VideoPicture &picture, int index) override;
   RendererSubmissionResult SubmitVideoPicture(const VideoPicture& picture,
                                               const RenderFrameHandle& handle) override;
+  RendererSubmissionResult SubmitVideoPicture(
+      const VideoPicture& picture,
+      const RenderFrameHandle& handle,
+      const KODI::VIDEO::VideoColorRenderRequest& colorRequest) override;
   KODI::VIDEO::RendererColorCapabilities GetColorCapabilities() const override;
   KODI::VIDEO::ColorOutputSignalSubmissionStatus SubmitColorOutputSignal(
       const KODI::VIDEO::VideoOutputColorState& output) override;
@@ -72,9 +79,21 @@ protected:
   CRect GetScreenRect() const;
   void ClearBackBuffer() const;
   void ClearBackBufferQuad() const;
+  RendererSubmissionResult SubmitVideoPictureWithColorExecution(
+      const VideoPicture& picture,
+      const RenderFrameHandle& handle,
+      const KODI::VIDEO::VideoColorRenderRequest* colorRequest);
+  void ClearWindowsColorExecution(const RenderFrameHandle& handle,
+                                  const VideoPictureIdentity& identity);
 
   bool m_bConfigured = false;
   std::unique_ptr<CRendererBase> m_renderer;
+  KODI::VIDEO::WindowsColorExecutionBindings m_colorExecutionBindings{NUM_BUFFERS};
+
+  // RenderManager serializes SubmitColorOutputSignal() and the matching
+  // SubmitVideoPicture() under m_rendererLifecycleMutex. This handoff is
+  // intentionally one-shot and must never survive a submission attempt.
+  std::optional<KODI::VIDEO::VideoOutputColorState> m_pendingColorOutput;
 
   struct BUFFER
   {

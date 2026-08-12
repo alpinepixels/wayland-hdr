@@ -359,6 +359,33 @@ TEST(TestVideoOutputPreparationCollector,
 }
 
 TEST(TestVideoOutputPreparationCollector,
+     GuiResourceGenerationIsIndependentAndExactlyPropagated)
+{
+  VideoOutputPreparationCollector collector;
+  PublishComplete(collector);
+
+  auto firstGui = Gui(2);
+  firstGui.preparedResourceGeneration = 701;
+  ASSERT_EQ(collector.PublishGui(firstGui).status,
+            OutputPreparationPublicationStatus::UNCHANGED);
+  const auto first = collector.Prepare(Authorization(), PqOutput(), 9);
+  ASSERT_TRUE(first.IsValid());
+  EXPECT_EQ(first.preparation.gui.generation, 1U);
+  EXPECT_EQ(first.preparation.gui.preparedResourceGeneration, 701U);
+
+  auto replacementGui = Gui(7);
+  replacementGui.preparedResourceGeneration = 702;
+  const auto replacement = collector.PublishGui(replacementGui);
+  EXPECT_EQ(replacement.status, OutputPreparationPublicationStatus::UNCHANGED);
+  EXPECT_EQ(replacement.semanticGeneration, 1U);
+
+  const auto replacementPrepared = collector.Prepare(Authorization(), PqOutput(), 9);
+  ASSERT_TRUE(replacementPrepared.IsValid());
+  EXPECT_EQ(replacementPrepared.preparation.gui.generation, 1U);
+  EXPECT_EQ(replacementPrepared.preparation.gui.preparedResourceGeneration, 702U);
+}
+
+TEST(TestVideoOutputPreparationCollector,
      MetadataResourceGenerationValidationIsFailureAtomic)
 {
   VideoOutputPreparationCollector collector;

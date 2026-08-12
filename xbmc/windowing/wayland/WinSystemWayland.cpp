@@ -507,6 +507,53 @@ bool CWinSystemWayland::UseLimitedColor()
   return CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(CSettings::SETTING_VIDEOSCREEN_LIMITEDRANGE);
 }
 
+KODI::VIDEO::GuiCompositeParticipantStatus
+CWinSystemWayland::SubmitGuiCompositePreparationRequest(
+    const KODI::VIDEO::GuiCompositePreparationRequest& request)
+{
+  return m_colorManager ? m_colorManager->SubmitGuiCompositePreparationRequest(request)
+                        : KODI::VIDEO::GuiCompositeParticipantStatus::CLOSED;
+}
+
+KODI::VIDEO::GuiCompositeParticipantStatus CWinSystemWayland::ReportGuiCompositePreparation(
+    const KODI::VIDEO::GuiCompositePreparationRequest& request,
+    KODI::VIDEO::GuiCompositeBackendPreparationResult result,
+    std::optional<KODI::VIDEO::GuiCompositeResourceIdentity> resource)
+{
+  return m_colorManager ? m_colorManager->ReportGuiCompositePreparation(request, result,
+                                                                          std::move(resource))
+                        : KODI::VIDEO::GuiCompositeParticipantStatus::CLOSED;
+}
+
+std::optional<KODI::VIDEO::GuiCompositeParticipantSnapshot>
+CWinSystemWayland::GetGuiCompositeParticipantSnapshot() const
+{
+  return m_colorManager ? m_colorManager->GetGuiCompositeParticipantSnapshot() : std::nullopt;
+}
+
+KODI::VIDEO::GuiCompositeParticipantStatus CWinSystemWayland::CompleteGuiCompositeRetirement(
+    const KODI::VIDEO::GuiCompositeResourceIdentity& resource,
+    KODI::VIDEO::GuiCompositeRetirementCompletion completion)
+{
+  return m_colorManager ? m_colorManager->CompleteGuiCompositeRetirement(resource, completion)
+                        : KODI::VIDEO::GuiCompositeParticipantStatus::CLOSED;
+}
+
+KODI::VIDEO::GuiCompositeParticipantStatus
+CWinSystemWayland::MarkActiveGuiCompositePhysicalUnavailable(
+    const KODI::VIDEO::GuiCompositeResourceIdentity& resource)
+{
+  return m_colorManager ? m_colorManager->MarkActiveGuiCompositePhysicalUnavailable(resource)
+                        : KODI::VIDEO::GuiCompositeParticipantStatus::CLOSED;
+}
+
+KODI::VIDEO::GuiCompositeParticipantStatus CWinSystemWayland::RevokeGuiCompositeCandidate(
+    const KODI::VIDEO::GuiCompositeParticipantCandidate& candidate)
+{
+  return m_colorManager ? m_colorManager->RevokeGuiCompositeCandidate(candidate)
+                        : KODI::VIDEO::GuiCompositeParticipantStatus::CLOSED;
+}
+
 void CWinSystemWayland::UpdateResolutions()
 {
   CWinSystemBase::UpdateResolutions();
@@ -752,6 +799,11 @@ void CWinSystemWayland::ApplyOpaqueRegion()
   wayland::region_t opaqueRegion{m_compositor.create_region()};
   opaqueRegion.add(0, 0, m_surfaceSize.Width(), m_surfaceSize.Height());
   m_surface.set_opaque_region(opaqueRegion);
+}
+
+void CWinSystemWayland::ReassertMainSurfaceOpaqueRegion()
+{
+  ApplyOpaqueRegion();
 }
 
 void CWinSystemWayland::ApplyWindowGeometry()
@@ -1640,9 +1692,24 @@ void CWinSystemWayland::SubmitSurfaceActivationAuthorization(
 bool CWinSystemWayland::SubmitCurrentOutputAuthorizationCommand(
     const KODI::VIDEO::CurrentOutputAuthorizationCommand& command)
 {
+  return SubmitCurrentOutputAuthorizationCommandWithGuiParticipant(command, false);
+}
+
+void CWinSystemWayland::SetCanonicalIdleSdrSuccessorCompletionHandler(
+    std::function<void(const KODI::VIDEO::CurrentOutputAuthorizationCommand&, bool)> handler)
+{
+  if (m_colorManager)
+    m_colorManager->SetCanonicalIdleSdrSuccessorCompletionHandler(std::move(handler));
+}
+
+bool CWinSystemWayland::SubmitCurrentOutputAuthorizationCommandWithGuiParticipant(
+    const KODI::VIDEO::CurrentOutputAuthorizationCommand& command,
+    bool requireGuiParticipant)
+{
   if (m_colorManager)
   {
-    const auto status = m_colorManager->SubmitCurrentOutputAuthorizationCommand(command);
+    const auto status = m_colorManager->SubmitCurrentOutputAuthorizationCommand(
+        command, requireGuiParticipant);
     if (status != KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus::ACCEPTED &&
         status != KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus::DUPLICATE)
     {
@@ -1776,9 +1843,9 @@ bool CWinSystemWayland::IsHDRDisplay()
   return m_colorManager->IsHDRDisplay();
 }
 
-CHDRCapabilities CWinSystemWayland::GetDisplayHDRCapabilities() const
+DisplayCapabilityQuery CWinSystemWayland::QueryDisplayCapabilities() const
 {
-  return m_colorManager->GetDisplayHDRCapabilities();
+  return m_colorManager->QueryDisplayCapabilities();
 }
 
 void CWinSystemWayland::OnWindowMove(const wayland::seat_t& seat, std::uint32_t serial)

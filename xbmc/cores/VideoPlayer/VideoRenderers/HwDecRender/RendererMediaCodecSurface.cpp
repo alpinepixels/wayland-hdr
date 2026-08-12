@@ -78,7 +78,7 @@ bool CRendererMediaCodecSurface::Configure(const VideoPicture& picture,
   }
   else if (picture.hdrType == StreamHdrType::HDR_TYPE_DOLBYVISION)
   {
-    if (CServiceBroker::GetWinSystem()->GetDisplayHDRCapabilities().SupportsDolbyVision())
+    if (CServiceBroker::GetWinSystem()->QueryDisplayCapabilities().capabilities.SupportsDolbyVision())
       CServiceBroker::GetWinSystem()->GetGfxContext().SetTransferPQ(true);
   }
 

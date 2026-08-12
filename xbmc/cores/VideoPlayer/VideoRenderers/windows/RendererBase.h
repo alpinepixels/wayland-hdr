@@ -10,10 +10,13 @@
 #include "VideoRenderers/ColorManager.h"
 #include "VideoRenderers/DebugInfo.h"
 #include "VideoRenderers/RenderInfo.h"
+#include "VideoRenderers/WindowsColorExecution.h"
 #include "VideoRenderers/VideoShaders/WinVideoFilter.h"
 #include "cores/VideoSettings.h"
 #include "guilib/D3DResource.h"
 
+#include <cstdint>
+#include <optional>
 #include <vector>
 
 #include <d3d11_4.h>
@@ -126,6 +129,14 @@ public:
   bool SubmitVideoPicture(const VideoPicture& picture, int index);
   void Render(int index, int index2, CD3DTexture& target, const CRect& sourceRect, 
               const CRect& destRect, const CRect& viewRect, unsigned flags);
+  bool Render(int index,
+              int index2,
+              CD3DTexture& target,
+              const CRect& sourceRect,
+              const CRect& destRect,
+              const CRect& viewRect,
+              unsigned flags,
+              const KODI::VIDEO::WindowsColorExecutionPlan& executionPlan);
   void Render(CD3DTexture& target, const CRect& sourceRect, const CRect& destRect, 
               const CRect& viewRect, unsigned flags = 0);
 
@@ -141,6 +152,8 @@ public:
   static DXGI_FORMAT GetDXGIFormat(CVideoBuffer* videoBuffer);
   static AVPixelFormat GetAVFormat(DXGI_FORMAT dxgi_format);
   static DXGI_HDR_METADATA_HDR10 GetDXGIHDR10MetaData(CRenderBuffer* rb);
+  static std::optional<DXGI_HDR_METADATA_HDR10> GetDXGIHDR10MetaData(
+      const KODI::VIDEO::VideoStaticHdrMetadata& metadata);
 
 protected:
   explicit CRendererBase(CVideoSettings& videoSettings);
@@ -154,7 +167,8 @@ protected:
   bool CreateRenderBuffer(int index);
   void DeleteRenderBuffer(int index);
 
-  void ProcessHDR(CRenderBuffer* rb);
+  bool ProcessHDR(CRenderBuffer* rb,
+                  const KODI::VIDEO::WindowsColorExecutionPlan* executionPlan);
   /*!
    * \brief Call before rendering begins to find out if rendering will be attempted as SDR or HDR.
    * \param picture description of the source
@@ -181,7 +195,8 @@ protected:
 
   virtual CRenderBuffer* CreateBuffer() = 0;
   virtual void UpdateVideoFilters();
-  virtual void CheckVideoParameters();
+  virtual void CheckVideoParameters(
+      const KODI::VIDEO::WindowsColorExecutionPlan* executionPlan);
   virtual void OnViewSizeChanged() {}
   virtual void OnOutputReset() {}
   virtual std::string GetRenderMethodDebugInfo() const { return {}; }
@@ -192,6 +207,7 @@ protected:
   bool m_lutIsLoading = false;
   bool m_useHLGtoPQ = false;
   ETONEMAPMETHOD m_toneMapMethod = VS_TONEMAPMETHOD_OFF;
+  double m_toneMapParameter{1.0};
 
   int m_iBufferIndex = 0;
   int m_iNumBuffers = 0;
@@ -220,4 +236,13 @@ protected:
   bool m_AutoSwitchHDR = false;
   bool m_initialHdrEnabled = false;
   std::string m_renderMethodName;
+
+private:
+  bool RenderInternal(CD3DTexture& target,
+                      const CRect& sourceRect,
+                      const CRect& destRect,
+                      const CRect& viewRect,
+                      unsigned flags,
+                      const KODI::VIDEO::WindowsColorExecutionPlan* executionPlan);
+  void ProcessLegacyHDR(CRenderBuffer* rb);
 };

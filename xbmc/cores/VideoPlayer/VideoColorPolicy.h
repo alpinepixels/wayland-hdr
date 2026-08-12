@@ -9,11 +9,10 @@
 #pragma once
 
 #include "VideoColorState.h"
+#include "utils/HDRCapabilities.h"
 
 #include <cstdint>
 #include <optional>
-
-class CHDRCapabilities;
 
 namespace KODI::VIDEO
 {
@@ -45,6 +44,61 @@ enum class HlgOutputCapability
 {
   NONE,
   NATIVE_END_TO_END,
+};
+
+// This is a resolved output-policy fact, not a raw display capability.  It is
+// kept with the immutable output-environment snapshot so GUI and video cannot
+// independently reinterpret the setting after policy admission.
+enum class OutputColorRange
+{
+  LIMITED,
+  FULL,
+};
+
+enum class OutputEnvironmentFactStatus
+{
+  AVAILABLE,
+  ABSENT,
+  UNKNOWN,
+  UNAVAILABLE,
+};
+
+enum class GuiReferenceWhiteProvenance
+{
+  NONE,
+  USER_POLICY,
+  POLICY_FALLBACK,
+};
+
+struct OutputEnvironmentSnapshot
+{
+  // The one raw display query sampled for this output decision.  Range and
+  // reference white below are separately resolved policy facts, never fields
+  // fabricated into DisplayCapabilityQuery.
+  DisplayCapabilityQuery displayQuery;
+  OutputEnvironmentFactStatus rangeStatus{OutputEnvironmentFactStatus::UNKNOWN};
+  std::optional<OutputColorRange> range;
+  OutputEnvironmentFactStatus guiReferenceWhiteStatus{OutputEnvironmentFactStatus::UNKNOWN};
+  std::optional<float> guiReferenceWhiteNits;
+  GuiReferenceWhiteProvenance guiReferenceWhiteProvenance{GuiReferenceWhiteProvenance::NONE};
+  // Existing independent semantic domains form the immutable environment
+  // identity; no parallel global generation is introduced.
+  uint64_t displayGeneration{0};
+  uint64_t settingsGeneration{0};
+
+  [[nodiscard]] bool IsCurrentFor(uint64_t display, uint64_t settings) const
+  {
+    return displayGeneration != 0 && settingsGeneration != 0 && displayGeneration == display &&
+           settingsGeneration == settings;
+  }
+
+  [[nodiscard]] bool HasAuthoritativeGuiFacts() const
+  {
+    return displayQuery.status == DisplayCapabilityQueryStatus::AVAILABLE &&
+           rangeStatus == OutputEnvironmentFactStatus::AVAILABLE && range &&
+           guiReferenceWhiteStatus == OutputEnvironmentFactStatus::AVAILABLE &&
+           guiReferenceWhiteNits && *guiReferenceWhiteNits > 0.0F;
+  }
 };
 
 enum class Hdr10PlusCapability
@@ -240,6 +294,7 @@ enum class PolicyReason
   DV_BASE_LAYER_NOT_PROVEN,
   DV_BASE_LAYER_FALLBACK,
   DV_OPTIONAL_RESHAPE_SKIPPED,
+  DISPLAY_CAPABILITY_UNKNOWN,
   HDR_DISPLAY_UNAVAILABLE,
   HDR_TARGET_LUMINANCE_UNAVAILABLE,
   TONE_MAPPING_UNAVAILABLE,
@@ -270,6 +325,7 @@ struct VideoColorPolicyInput
 struct DisplayColorCapabilities
 {
   uint64_t generation{0};
+  DisplayCapabilityQueryStatus capabilityQueryStatus{DisplayCapabilityQueryStatus::UNKNOWN};
   bool hdrEnabled{false};
   bool pqBt2020{false};
   HlgOutputCapability hlg{HlgOutputCapability::NONE};
@@ -387,6 +443,7 @@ struct VideoColorPolicyResult
   uint64_t rendererGeneration{0};
   uint64_t displayGeneration{0};
   uint64_t settingsGeneration{0};
+  std::optional<OutputEnvironmentSnapshot> outputEnvironment;
 };
 
 [[nodiscard]] VideoColorPolicyResult ResolveVideoColorPolicy(
@@ -399,7 +456,7 @@ struct VideoColorPolicyResult
     const VideoSourceColorState& source, const VideoColorPolicyResult& policy);
 
 [[nodiscard]] DisplayColorCapabilities MakeDisplayColorCapabilities(
-    const CHDRCapabilities& capabilities,
+    const DisplayCapabilityQuery& query,
     uint64_t generation,
     bool hdrEnabled,
     HlgOutputCapability verifiedHlgOutput = HlgOutputCapability::NONE,

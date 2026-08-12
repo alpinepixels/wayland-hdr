@@ -61,6 +61,10 @@ public:
   void Unregister(IDispResource *resource) override;
   bool HasCalibration(const RESOLUTION_INFO &resInfo) override;
   bool UseLimitedColor() override;
+  DisplayCapabilityQuery QueryDisplayCapabilities() const override
+  {
+    return {DisplayCapabilityQueryStatus::UNSUPPORTED};
+  }
 
   std::vector<std::string> GetConnectedOutputs() override;
 

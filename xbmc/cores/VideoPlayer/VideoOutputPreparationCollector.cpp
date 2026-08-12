@@ -103,7 +103,8 @@ bool SamePublication(const VideoRenderTargetPreparationPublication& left,
 bool SamePublication(const GuiCompositePreparationPublication& left,
                      const GuiCompositePreparationPublication& right)
 {
-  return SameGuiSemantics(left, right);
+  return SameGuiSemantics(left, right) &&
+         left.preparedResourceGeneration == right.preparedResourceGeneration;
 }
 
 template<typename Publication>
@@ -227,7 +228,8 @@ OutputPreparationPublicationResult VideoOutputPreparationCollector::PublishGui(
 VideoOutputPreparationResult VideoOutputPreparationCollector::Prepare(
     const OutputPresentationAuthorization& authorization,
     const VideoOutputColorState& desiredOutput,
-    uint64_t executionContextGeneration) const
+    uint64_t executionContextGeneration,
+    std::optional<OutputEnvironmentSnapshot> outputEnvironment) const
 {
   VideoOutputPreparationResult result;
   if (!authorization.IsValid())
@@ -342,11 +344,13 @@ VideoOutputPreparationResult VideoOutputPreparationCollector::Prepare(
                                target.nativeHlg};
   result.preparation.gui = {m_gui->semanticGeneration, m_gui->publication.encoding,
                             m_gui->publication.sdrReferenceWhiteNits, *m_gui->publication.range,
-                            m_gui->publication.nativeHlg};
+                            m_gui->publication.nativeHlg,
+                            m_gui->publication.preparedResourceGeneration};
 
   const VideoOutputPolicyContract policy{desiredOutput, authorization.rendererGeneration,
                                          authorization.displayGeneration,
-                                         authorization.settingsGeneration};
+                                         authorization.settingsGeneration,
+                                         std::move(outputEnvironment)};
   const auto built = BuildVideoOutputContracts(policy, result.preparation);
   switch (built.status)
   {

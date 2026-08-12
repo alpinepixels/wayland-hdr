@@ -132,7 +132,8 @@ VideoOutputContractBuildResult BuildVideoOutputContracts(
                         preparation.metadata.preparedResourceGeneration,
                         preparation.target.generation,
                         preparation.target.executionContextGeneration,
-                        preparation.gui.generation};
+                        preparation.gui.generation,
+                        preparation.gui.preparedResourceGeneration};
 
   if (policy.rendererGeneration == 0 || policy.displayGeneration == 0 ||
       policy.settingsGeneration == 0)
@@ -144,6 +145,16 @@ VideoOutputContractBuildResult BuildVideoOutputContracts(
   {
     result.status = VideoOutputContractBuildStatus::INVALID_OUTPUT_STATE;
     return result;
+  }
+  if (policy.outputEnvironment)
+  {
+    const auto& environment = *policy.outputEnvironment;
+    if (!environment.IsCurrentFor(policy.displayGeneration, policy.settingsGeneration) ||
+        !environment.HasAuthoritativeGuiFacts())
+    {
+      result.status = VideoOutputContractBuildStatus::UNAVAILABLE_OUTPUT_ENVIRONMENT;
+      return result;
+    }
   }
   if (!HasValidAdapterEnums(preparation))
   {
@@ -199,6 +210,14 @@ VideoOutputContractBuildResult BuildVideoOutputContracts(
     result.status = VideoOutputContractBuildStatus::INCOHERENT_RANGE;
     return result;
   }
+  if (policy.outputEnvironment &&
+      (preparation.gui.range != *policy.outputEnvironment->range ||
+       preparation.gui.sdrReferenceWhiteNits !=
+           *policy.outputEnvironment->guiReferenceWhiteNits))
+  {
+    result.status = VideoOutputContractBuildStatus::INCOHERENT_GUI_ENVIRONMENT;
+    return result;
+  }
 
   if (HasStaticMetadata(policy.desiredOutput.outputSignal.staticMetadata) &&
       preparation.metadata.staticMetadata != OutputPreparationSupport::SUPPORTED)
@@ -235,10 +254,32 @@ VideoOutputContractBuildResult BuildVideoOutputContracts(
                              preparation.target.allocationHeight,
                              preparation.target.format,
                              preparation.target.executionContextGeneration};
-  result.contracts.gui = {normalized->gui, preparation.gui.sdrReferenceWhiteNits,
-                          preparation.gui.range};
+  result.contracts.gui = {normalized->gui,
+                          policy.outputEnvironment
+                              ? *policy.outputEnvironment->guiReferenceWhiteNits
+                              : preparation.gui.sdrReferenceWhiteNits,
+                          policy.outputEnvironment ? *policy.outputEnvironment->range
+                                                    : preparation.gui.range};
   result.status = VideoOutputContractBuildStatus::VALID;
   return result;
+}
+
+std::optional<GuiCompositePreparationRequest> BuildGuiCompositePreparationRequest(
+    const OutputPresentationAuthorization& authorization,
+    const VideoOutputPolicyContract& policy,
+    const VideoOutputAdapterPreparation& preparation)
+{
+  if (!authorization.IsValid() || !policy.outputEnvironment)
+    return std::nullopt;
+
+  const auto contracts = BuildVideoOutputContracts(policy, preparation);
+  if (!contracts.IsValid())
+    return std::nullopt;
+
+  GuiCompositePreparationRequest request{authorization, *policy.outputEnvironment,
+                                         contracts.contracts.gui};
+  return request.IsValid() ? std::optional<GuiCompositePreparationRequest>{std::move(request)}
+                           : std::nullopt;
 }
 
 } // namespace KODI::VIDEO

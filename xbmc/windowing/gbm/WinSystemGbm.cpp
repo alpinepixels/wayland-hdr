@@ -598,18 +598,18 @@ bool CWinSystemGbm::IsHDRDisplay()
          m_info->SupportsHDRStaticMetadataType1();
 }
 
-CHDRCapabilities CWinSystemGbm::GetDisplayHDRCapabilities() const
+DisplayCapabilityQuery CWinSystemGbm::QueryDisplayCapabilities() const
 {
   if (!m_info)
-    return {};
+    return {DisplayCapabilityQueryStatus::UNKNOWN};
 
-  CHDRCapabilities caps;
+  DisplayCapabilityQuery query{DisplayCapabilityQueryStatus::AVAILABLE};
 
   if (m_info->SupportsEOTF(UTILS::Eotf::PQ))
-    caps.SetHDR10();
+    query.capabilities.SetHDR10();
 
   if (m_info->SupportsEOTF(UTILS::Eotf::HLG))
-    caps.SetHLG();
+    query.capabilities.SetHLG();
 
-  return caps;
+  return query;
 }

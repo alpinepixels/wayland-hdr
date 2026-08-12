@@ -11,10 +11,12 @@ set(SOURCES TestAudioFrameAdmission.cpp
             TestVideoColorRenderRequest.cpp
             TestVideoColorRenderExecution.cpp
             TestWindowsColorExecution.cpp
+            TestWindowsDisplayCapabilityQuery.cpp
             TestVideoColorPolicy.cpp
             TestVideoColorPolicySnapshots.cpp
             TestVideoColorState.cpp
             TestVideoColorStateFFmpeg.cpp
+            TestVideoGuiCompositeParticipant.cpp
             TestVideoOutputContractBuilder.cpp
             TestVideoOutputCoordinator.cpp
             TestVideoOutputPreparationCollector.cpp

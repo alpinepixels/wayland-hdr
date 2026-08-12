@@ -85,6 +85,12 @@ VideoColorRenderRequest QualifiedHdrToSdrRequest()
   return request;
 }
 
+WindowsColorExecutionBinding DirectSdrBinding()
+{
+  return {{1, 5}, {2, 3, 4}, {WindowsColorExecutionMode::DIRECT_SDR, SdrOutput(),
+                               VideoToneMapMethod::OFF, 1.0}};
+}
+
 } // namespace
 
 TEST(TestWindowsColorExecution, AcceptsDirectSdrWithoutHdrProcessing)
@@ -170,7 +176,7 @@ TEST(TestWindowsColorExecution, QualifiedExecutionRejectsStaleHandleAndIdentity)
   EXPECT_EQ(result.status, WindowsColorExecutionStatus::INVALID_REQUEST);
 }
 
-TEST(TestWindowsColorExecution, RejectsHlgToPqUntilDerivedMetadataIsExplicit)
+TEST(TestWindowsColorExecution, QualifiedHlgToPqRetainsExactExecutionContract)
 {
   auto request = QualifiedHdrToSdrRequest();
   request.source =
@@ -184,8 +190,9 @@ TEST(TestWindowsColorExecution, RejectsHlgToPqUntilDerivedMetadataIsExplicit)
   const auto result = ResolveWindowsQualifiedColorExecution(request, request.desiredOutput,
                                                             request.handle, request.identity);
 
-  EXPECT_EQ(result.status, WindowsColorExecutionStatus::UNSUPPORTED_PROCESSING);
-  EXPECT_FALSE(result.plan);
+  ASSERT_TRUE(result.IsAccepted());
+  EXPECT_EQ(result.plan->mode, WindowsColorExecutionMode::HLG_TO_PQ);
+  EXPECT_EQ(result.plan->output.encoding, OutputEncoding::PQ_BT2020);
 }
 
 TEST(TestWindowsColorExecution, RejectsContradictoryOutputEncodingAndMode)
@@ -213,4 +220,227 @@ TEST(TestWindowsColorExecution, OutputComparisonIncludesStaticMetadata)
 
   second.outputSignal.staticMetadata.contentLight = VideoContentLightMetadata{1200, 400};
   EXPECT_FALSE(HasSameWindowsColorOutputState(first, second));
+}
+
+TEST(TestWindowsColorExecution, ExactBindingBindsAndResolves)
+{
+  WindowsColorExecutionBindings bindings{4};
+  const auto binding = DirectSdrBinding();
+
+  EXPECT_EQ(bindings.Bind(binding), WindowsColorExecutionBindingStatus::BOUND);
+  const auto plan = bindings.Lookup(binding.handle, binding.identity);
+  ASSERT_TRUE(plan);
+  EXPECT_EQ(plan->mode, WindowsColorExecutionMode::DIRECT_SDR);
+}
+
+TEST(TestWindowsColorExecution, OccupiedBindingCannotBeReplaced)
+{
+  WindowsColorExecutionBindings bindings{4};
+  const auto binding = DirectSdrBinding();
+  ASSERT_EQ(bindings.Bind(binding), WindowsColorExecutionBindingStatus::BOUND);
+
+  auto replacement = binding;
+  replacement.plan.mode = WindowsColorExecutionMode::HDR_TO_SDR;
+  EXPECT_EQ(bindings.Bind(replacement), WindowsColorExecutionBindingStatus::OCCUPIED);
+
+  const auto plan = bindings.Lookup(binding.handle, binding.identity);
+  ASSERT_TRUE(plan);
+  EXPECT_EQ(plan->mode, WindowsColorExecutionMode::DIRECT_SDR);
+}
+
+TEST(TestWindowsColorExecution, StaleHandleAndIdentityCannotResolveCurrentBinding)
+{
+  WindowsColorExecutionBindings bindings{4};
+  const auto binding = DirectSdrBinding();
+  ASSERT_EQ(bindings.Bind(binding), WindowsColorExecutionBindingStatus::BOUND);
+
+  auto staleHandle = binding.handle;
+  ++staleHandle.generation;
+  EXPECT_FALSE(bindings.Lookup(staleHandle, binding.identity));
+
+  auto staleIdentity = binding.identity;
+  ++staleIdentity.sequence;
+  EXPECT_FALSE(bindings.Lookup(binding.handle, staleIdentity));
+}
+
+TEST(TestWindowsColorExecution, StaleBindingClearCannotClearCurrentBinding)
+{
+  WindowsColorExecutionBindings bindings{4};
+  const auto binding = DirectSdrBinding();
+  ASSERT_EQ(bindings.Bind(binding), WindowsColorExecutionBindingStatus::BOUND);
+
+  auto staleHandle = binding.handle;
+  ++staleHandle.generation;
+  EXPECT_EQ(bindings.Clear(staleHandle, binding.identity),
+            WindowsColorExecutionBindingStatus::STALE_BINDING);
+
+  auto staleIdentity = binding.identity;
+  ++staleIdentity.sequence;
+  EXPECT_EQ(bindings.Clear(binding.handle, staleIdentity),
+            WindowsColorExecutionBindingStatus::STALE_BINDING);
+  EXPECT_TRUE(bindings.Lookup(binding.handle, binding.identity));
+}
+
+TEST(TestWindowsColorExecution, ExactBindingClearTerminatesLifetime)
+{
+  WindowsColorExecutionBindings bindings{4};
+  const auto binding = DirectSdrBinding();
+  ASSERT_EQ(bindings.Bind(binding), WindowsColorExecutionBindingStatus::BOUND);
+
+  EXPECT_EQ(bindings.Clear(binding.handle, binding.identity),
+            WindowsColorExecutionBindingStatus::CLEARED);
+  EXPECT_FALSE(bindings.Lookup(binding.handle, binding.identity));
+}
+
+TEST(TestWindowsColorExecution, InvalidBindingHandleAndIdentityAreRejected)
+{
+  WindowsColorExecutionBindings bindings{4};
+  auto invalidHandle = DirectSdrBinding();
+  invalidHandle.handle = {-1, 5};
+  EXPECT_EQ(bindings.Bind(invalidHandle), WindowsColorExecutionBindingStatus::INVALID_HANDLE);
+
+  auto invalidIdentity = DirectSdrBinding();
+  invalidIdentity.identity.Reset();
+  EXPECT_EQ(bindings.Bind(invalidIdentity), WindowsColorExecutionBindingStatus::INVALID_IDENTITY);
+}
+
+TEST(TestWindowsColorExecution, FailedBackendSubmissionCanClearProvisionalBinding)
+{
+  WindowsColorExecutionBindings bindings{4};
+  const auto binding = DirectSdrBinding();
+  ASSERT_EQ(bindings.Bind(binding), WindowsColorExecutionBindingStatus::BOUND);
+
+  // This is the platform-neutral half of CWinRenderer's backend-rejection
+  // path: no retained execution authority survives a rejected submission.
+  ASSERT_EQ(bindings.Clear(binding.handle, binding.identity),
+            WindowsColorExecutionBindingStatus::CLEARED);
+  EXPECT_FALSE(bindings.Lookup(binding.handle, binding.identity));
+}
+
+TEST(TestWindowsColorExecution, DirectSdrIntentDisablesHdrToneMapAndMetadata)
+{
+  const WindowsColorExecutionPlan plan{WindowsColorExecutionMode::DIRECT_SDR, SdrOutput(),
+                                       VideoToneMapMethod::OFF, 1.0};
+
+  const auto result = ResolveWindowsColorExecutionIntent(plan);
+  ASSERT_TRUE(result.IsAccepted());
+  EXPECT_FALSE(result.intent->hdrOutput);
+  EXPECT_FALSE(result.intent->toneMapping);
+  EXPECT_FALSE(result.intent->hlgToPq);
+  EXPECT_EQ(result.intent->metadataAuthority, WindowsColorExecutionMetadataAuthority::NONE);
+}
+
+TEST(TestWindowsColorExecution, DirectHdr10IntentAllowsOnlyEquivalentSourceMetadata)
+{
+  auto output = PqOutput();
+  output.outputSignal.decision = OutputStaticMetadataDecision::PRESERVE_EQUIVALENT_SOURCE;
+  output.outputSignal.equivalence = OutputMetadataEquivalence::PROVEN_SOURCE;
+  output.outputSignal.staticMetadata.contentLight = VideoContentLightMetadata{1000, 400};
+  const WindowsColorExecutionPlan plan{WindowsColorExecutionMode::DIRECT_HDR10, output,
+                                       VideoToneMapMethod::OFF, 1.0};
+
+  const auto result = ResolveWindowsColorExecutionIntent(plan);
+  ASSERT_TRUE(result.IsAccepted());
+  EXPECT_TRUE(result.intent->hdrOutput);
+  EXPECT_FALSE(result.intent->toneMapping);
+  EXPECT_EQ(result.intent->metadataAuthority,
+            WindowsColorExecutionMetadataAuthority::DIRECT_SOURCE_EQUIVALENT);
+  ASSERT_TRUE(result.intent->outputStaticMetadata);
+  EXPECT_TRUE(HasSameStaticHdrMetadata(*result.intent->outputStaticMetadata,
+                                       output.outputSignal.staticMetadata));
+}
+
+TEST(TestWindowsColorExecution, DirectHdr10IntentOmitsMetadataWithoutExplicitAuthority)
+{
+  const WindowsColorExecutionPlan plan{WindowsColorExecutionMode::DIRECT_HDR10, PqOutput(),
+                                       VideoToneMapMethod::OFF, 1.0};
+
+  const auto result = ResolveWindowsColorExecutionIntent(plan);
+  ASSERT_TRUE(result.IsAccepted());
+  EXPECT_TRUE(result.intent->hdrOutput);
+  EXPECT_EQ(result.intent->metadataAuthority, WindowsColorExecutionMetadataAuthority::NONE);
+  EXPECT_FALSE(result.intent->outputStaticMetadata);
+}
+
+TEST(TestWindowsColorExecution, DirectHdr10SourceMetadataCannotBypassOutputOmission)
+{
+  auto source = MakeSource(VideoSourceClassification::HDR10, AVCOL_PRI_BT2020,
+                           AVCOL_TRC_SMPTE2084);
+  source.staticMetadata.contentLight = VideoContentLightMetadata{4000, 1000};
+
+  const auto execution = ResolveWindowsDirectColorExecution(source, PqOutput());
+  ASSERT_TRUE(execution.IsAccepted());
+
+  const auto intent = ResolveWindowsColorExecutionIntent(*execution.plan);
+  ASSERT_TRUE(intent.IsAccepted());
+  EXPECT_EQ(intent.intent->metadataAuthority, WindowsColorExecutionMetadataAuthority::NONE);
+  EXPECT_FALSE(intent.intent->outputStaticMetadata);
+}
+
+TEST(TestWindowsColorExecution, HdrToSdrIntentRetainsExactToneMapWithoutMetadata)
+{
+  const auto request = QualifiedHdrToSdrRequest();
+  const auto execution = ResolveWindowsQualifiedColorExecution(
+      request, request.desiredOutput, request.handle, request.identity);
+  ASSERT_TRUE(execution.IsAccepted());
+
+  const auto result = ResolveWindowsColorExecutionIntent(*execution.plan);
+  ASSERT_TRUE(result.IsAccepted());
+  EXPECT_FALSE(result.intent->hdrOutput);
+  EXPECT_TRUE(result.intent->toneMapping);
+  EXPECT_EQ(result.intent->toneMapMethod, VideoToneMapMethod::HABLE);
+  EXPECT_DOUBLE_EQ(result.intent->toneMapParameter, 1.25);
+  EXPECT_EQ(result.intent->metadataAuthority, WindowsColorExecutionMetadataAuthority::NONE);
+  EXPECT_FALSE(result.intent->outputStaticMetadata);
+}
+
+TEST(TestWindowsColorExecution, HlgToPqRejectsUntilExactOutputTargetProcessingIsImplemented)
+{
+  auto request = QualifiedHdrToSdrRequest();
+  request.source =
+      MakeSource(VideoSourceClassification::HLG, AVCOL_PRI_BT2020, AVCOL_TRC_ARIB_STD_B67);
+  request.processing.toneMap = ToneMapMode::HLG_TO_PQ;
+  request.processing.colorMap = {VideoColorMapMode::DISPLAY_PEAK_ADAPTATION};
+  request.desiredOutput = PqOutput();
+  const auto execution = ResolveWindowsQualifiedColorExecution(
+      request, request.desiredOutput, request.handle, request.identity);
+  ASSERT_TRUE(execution.IsAccepted());
+
+  const auto result = ResolveWindowsColorExecutionIntent(*execution.plan);
+  EXPECT_EQ(result.status, WindowsColorExecutionIntentStatus::UNSUPPORTED_EXECUTION);
+  EXPECT_FALSE(result.intent);
+}
+
+TEST(TestWindowsColorExecution, ContradictoryAndUnknownPlansAreRejected)
+{
+  WindowsColorExecutionPlan contradictory{WindowsColorExecutionMode::DIRECT_SDR, PqOutput(),
+                                          VideoToneMapMethod::OFF, 1.0};
+  EXPECT_EQ(ResolveWindowsColorExecutionIntent(contradictory).status,
+            WindowsColorExecutionIntentStatus::INVALID_PLAN);
+
+  auto unsupported = contradictory;
+  unsupported.mode = static_cast<WindowsColorExecutionMode>(99);
+  EXPECT_EQ(ResolveWindowsColorExecutionIntent(unsupported).status,
+            WindowsColorExecutionIntentStatus::UNSUPPORTED_EXECUTION);
+}
+
+TEST(TestWindowsColorExecution, OutputTargetLuminanceCannotInventHdr10Metadata)
+{
+  auto source = MakeSource(VideoSourceClassification::HDR10, AVCOL_PRI_BT2020,
+                           AVCOL_TRC_SMPTE2084);
+  const auto execution = ResolveWindowsDirectColorExecution(source, PqOutput());
+  ASSERT_TRUE(execution.IsAccepted());
+  ASSERT_TRUE(execution.plan->output.renderTarget.peakLuminanceNits);
+
+  const auto intent = ResolveWindowsColorExecutionIntent(*execution.plan);
+  ASSERT_TRUE(intent.IsAccepted());
+  EXPECT_FALSE(intent.intent->outputStaticMetadata);
+  EXPECT_EQ(intent.intent->metadataAuthority, WindowsColorExecutionMetadataAuthority::NONE);
+}
+
+TEST(TestWindowsColorExecution, MissingBindingCannotProduceExecutionIntent)
+{
+  WindowsColorExecutionBindings bindings{4};
+  const auto binding = DirectSdrBinding();
+  EXPECT_FALSE(bindings.Lookup(binding.handle, binding.identity));
 }

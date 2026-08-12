@@ -25,6 +25,8 @@
 #include "windowing/WindowSystemFactory.h"
 
 #include <chrono>
+#include <cmath>
+#include <limits>
 
 #include <EGL/eglext.h>
 
@@ -72,6 +74,77 @@ bool CWinSystemWaylandEGLContextGL::InitWindowSystem()
   CScreenshotSurfaceGL::Register();
 
   return true;
+}
+
+bool CWinSystemWaylandEGLContextGL::SubmitCurrentOutputAuthorizationCommand(
+    const KODI::VIDEO::CurrentOutputAuthorizationCommand& command)
+{
+  // RenderManager constructed this request from the same immutable output
+  // environment and contract as the video command. Validate before handing
+  // the command to the sole Phase-8 coordinator; no bridge-local settings or
+  // display query can make an already-authorized command mean something else.
+  if (command.guiPreparation && !command.guiPreparation->IsValid())
+    return false;
+  if (!SubmitCurrentOutputAuthorizationCommandWithGuiParticipant(
+          command, command.RequiresGuiParticipant()))
+    return false;
+
+  if (!command.guiPreparation)
+  {
+    std::scoped_lock lock(m_modernGuiPreparationMutex);
+    m_modernGuiPreparation.reset();
+    return true;
+  }
+
+  const bool requested = command.guiPreparation->contract.encoding !=
+                         KODI::VIDEO::GuiCompositeEncoding::SDR_DIRECT;
+  {
+    std::scoped_lock lock(m_modernGuiPreparationMutex);
+    m_modernGuiPreparation = *command.guiPreparation;
+  }
+  m_guiCompositingRequested.store(requested, std::memory_order_release);
+  return true;
+}
+
+bool CWinSystemWaylandEGLContextGL::SetVideoOutput(const VideoPicture* videoPicture)
+{
+  if (!CWinSystemWaylandEGLContext::SetVideoOutput(videoPicture))
+    return false;
+
+  const bool hdr = videoPicture &&
+                   (videoPicture->color_transfer == AVCOL_TRC_SMPTE2084 ||
+                    videoPicture->color_transfer == AVCOL_TRC_ARIB_STD_B67);
+  m_hdrPresentationSurface = hdr;
+  m_hdrFramebufferIsolationLogged = false;
+
+  // The EGL surface changed but the main wl_surface did not. Reassert the
+  // compositor contract before its first replacement buffer is committed.
+  ReassertMainSurfaceOpaqueRegion();
+  EGLint alphaSize{0};
+  if (eglGetConfigAttrib(m_eglContext.GetEGLDisplay(), m_eglContext.GetEGLConfig(hdr),
+                         EGL_ALPHA_SIZE, &alphaSize) != EGL_TRUE)
+    alphaSize = -1;
+  m_hdrEglAlphaSize = alphaSize;
+  const auto geometry =
+      GetHdrSurfaceIsolationGeometry(GetSurfaceSize(), GetNativeWindowAttachedSize());
+  LogSurfaceIsolation("SURFACE_RECREATED", hdr, geometry.logicalSurface,
+                      geometry.attachedBuffer, alphaSize, false);
+
+  // nullptr is the renderer's explicit end-of-video-output transition. It is
+  // distinct from an SDR frame transition, which remains qualified by its
+  // current output command. Do not let an invalidated HDR GUI request survive
+  // into the newly-created SDR surface.
+  if (!videoPicture)
+    RequestModernGuiOutputTeardown();
+
+  return true;
+}
+
+std::optional<KODI::VIDEO::GuiCompositePreparationRequest>
+CWinSystemWaylandEGLContextGL::GetModernGuiPreparationRequest() const
+{
+  std::scoped_lock lock(m_modernGuiPreparationMutex);
+  return m_modernGuiPreparation;
 }
 
 bool CWinSystemWaylandEGLContextGL::CreateContext()
@@ -124,10 +197,40 @@ void CWinSystemWaylandEGLContextGL::PresentRenderImpl(bool rendered)
 {
   if (!m_guiCompositing)
   {
-    const auto range = UseLimitedColor() ? KODI::VIDEO::OutputColorRange::LIMITED
-                                         : KODI::VIDEO::OutputColorRange::FULL;
-    static_cast<void>(PublishOutputPreparationGuiAvailable(
-        ResolveOutputPreparationGuiEncoding(false), range));
+    if (const auto request = GetModernGuiPreparationRequest())
+    {
+      // A modern READY/ACTIVE physical resource is the only authority that
+      // may publish a non-zero GUI resource generation. Never overwrite that
+      // identity with the legacy zero-generation bridge on each presentation.
+      uint64_t resourceGeneration{0};
+      if (const auto participant = GetGuiCompositeParticipantSnapshot())
+      {
+        if (participant->active &&
+            KODI::VIDEO::SameGuiCompositePreparationRequest(participant->active->request, *request))
+        {
+          resourceGeneration = participant->active->resource.generation;
+        }
+        else if (participant->ready &&
+                 KODI::VIDEO::SameGuiCompositePreparationRequest(participant->ready->request, *request))
+        {
+          resourceGeneration = participant->ready->resource.generation;
+        }
+      }
+      if (resourceGeneration != 0)
+      {
+        static_cast<void>(PublishOutputPreparationGuiAvailable(
+            request->contract.encoding, request->contract.range,
+            request->contract.sdrReferenceWhiteNits, resourceGeneration));
+      }
+    }
+    else
+    {
+      const auto range = UseLimitedColor() ? KODI::VIDEO::OutputColorRange::LIMITED
+                                           : KODI::VIDEO::OutputColorRange::FULL;
+      const auto referenceWhite = ResolveCurrentGuiSdrPeakLuminance();
+      static_cast<void>(PublishOutputPreparationGuiAvailable(
+          ResolveOutputPreparationGuiEncoding(false), range, referenceWhite.nits));
+    }
   }
 
   PresentFrame(rendered);
@@ -194,16 +297,19 @@ bool CWinSystemWaylandEGLContextGL::BeginOutputPreparationGuiLifetime(
 
 bool CWinSystemWaylandEGLContextGL::PublishOutputPreparationGuiAvailable(
     KODI::VIDEO::GuiCompositeEncoding encoding,
-    KODI::VIDEO::OutputColorRange range)
+    KODI::VIDEO::OutputColorRange range,
+    float sdrReferenceWhiteNits,
+    uint64_t preparedResourceGeneration)
 {
-  const auto guiSdrPeak = ResolveCurrentGuiSdrPeakLuminance();
+  if (!std::isfinite(sdrReferenceWhiteNits) || sdrReferenceWhiteNits <= 0.0F)
+    return false;
 
   if (encoding == KODI::VIDEO::GuiCompositeEncoding::SDR_IN_PQ && m_compositeShader)
-    m_compositeShader->SetSdrPeak(guiSdrPeak.normalizedPq);
+    m_compositeShader->SetSdrPeak(sdrReferenceWhiteNits / 10000.0F);
 
   const auto result = m_outputPreparationGuiOwner.PublishAvailable(
-      encoding, guiSdrPeak.nits, range,
-      KODI::VIDEO::OutputPreparationSupport::UNSUPPORTED);
+      encoding, sdrReferenceWhiteNits, range,
+      KODI::VIDEO::OutputPreparationSupport::UNSUPPORTED, preparedResourceGeneration);
   if (result.status == KODI::VIDEO::OutputPreparationProducerPublicationStatus::PUBLISHED ||
       result.status == KODI::VIDEO::OutputPreparationProducerPublicationStatus::UNCHANGED)
   {
@@ -214,7 +320,7 @@ bool CWinSystemWaylandEGLContextGL::PublishOutputPreparationGuiAvailable(
             "WAYLAND EGL GL: GUI producer commit failed status={} "
             "publicationGeneration={} encoding={} referenceWhite={} range={}",
             static_cast<int>(result.status), result.publicationGeneration,
-            static_cast<int>(encoding), guiSdrPeak.nits, static_cast<int>(range));
+            static_cast<int>(encoding), sdrReferenceWhiteNits, static_cast<int>(range));
   return false;
 }
 
@@ -274,8 +380,9 @@ void CWinSystemWaylandEGLContextGL::OnContextCreated()
   m_guiWillRender = true;
   m_guiSdrPeakDiagnostic.reset();
   m_guiCompositeRange.reset();
+  const auto modernRequest = GetModernGuiPreparationRequest();
   static_cast<void>(BeginOutputPreparationGuiLifetime(
-      ResolveOutputPreparationGuiEncoding(false)));
+      modernRequest ? modernRequest->contract.encoding : ResolveOutputPreparationGuiEncoding(false)));
 
 #ifdef HAVE_LIBPLACEBO
   pl_log_params logParams = {};
@@ -314,6 +421,10 @@ void CWinSystemWaylandEGLContextGL::OnContextCreated()
 
 void CWinSystemWaylandEGLContextGL::OnContextDestroying()
 {
+  // The common participant retains the semantic active contract, while these
+  // GL bundles are terminally deleted with their owning context current.
+  DestroyModernGuiResourcesForContext();
+
   // Retire every compositor object while the old context is still current.
   // Keep m_guiCompositingRequested unchanged: it is the cross-thread contract
   // and will be reapplied by BeginGuiComposite after context creation.
@@ -343,7 +454,14 @@ void CWinSystemWaylandEGLContextGL::OnContextDestroying()
 
 bool CWinSystemWaylandEGLContextGL::SetGuiCompositing(int colorTransfer)
 {
-  const bool requested = colorTransfer != 0;
+  // The modern qualified path has already supplied an immutable contract.
+  // Keep this scalar entry point solely as the physical compatibility bridge;
+  // it must not reinterpret a later renderer-local transfer value.
+  const auto modernRequest = GetModernGuiPreparationRequest();
+  const bool requested = modernRequest
+                             ? modernRequest->contract.encoding !=
+                                   KODI::VIDEO::GuiCompositeEncoding::SDR_DIRECT
+                             : colorTransfer != 0;
   const bool previous =
       m_guiCompositingRequested.exchange(requested, std::memory_order_acq_rel);
 
@@ -360,10 +478,560 @@ bool CWinSystemWaylandEGLContextGL::SetGuiCompositing(int colorTransfer)
   // the process/render thread while the GL context is current.
   return requested;
 }
-bool CWinSystemWaylandEGLContextGL::BeginGuiComposite(bool guiWillRender)
+
+std::optional<KODI::VIDEO::GuiCompositeResourceIdentity>
+CWinSystemWaylandEGLContextGL::AllocateGuiResourceIdentity()
 {
+  if (m_nextGuiResourceGeneration == std::numeric_limits<uint64_t>::max())
+    return std::nullopt;
+  return KODI::VIDEO::GuiCompositeResourceIdentity{++m_nextGuiResourceGeneration};
+}
+
+void CWinSystemWaylandEGLContextGL::DestroyModernGuiResource(GuiCompositeGlResource& resource)
+{
+  // Called only by the process/render thread while this EGL context is current.
+  // GL deletion transfers any deferred command-stream reference to the driver;
+  // Kodi retains no physical GUI ownership after these named deletes return.
+  if (resource.fbo)
+    resource.fbo->Cleanup();
+  resource.shader.reset();
+  resource.fbo.reset();
+  if (resource.cleanupObserver)
+    resource.cleanupObserver();
+}
+
+void CWinSystemWaylandEGLContextGL::RetireModernGuiResource(GuiCompositeGlResource& resource)
+{
+  const auto identity = resource.identity;
+  DestroyModernGuiResource(resource);
+  if (m_guiCompositeBackendTestHooks && m_guiCompositeBackendTestHooks->complete)
+  {
+    static_cast<void>(m_guiCompositeBackendTestHooks->complete(
+        identity, KODI::VIDEO::GuiCompositeRetirementCompletion::COMPLETE));
+  }
+  else
+  {
+    static_cast<void>(CompleteGuiCompositeRetirement(
+        identity, KODI::VIDEO::GuiCompositeRetirementCompletion::COMPLETE));
+  }
+  CLog::Log(LOGDEBUG, "WAYLAND-GUI-COMPOSITE state=RETIREMENT_COMPLETE resource={}",
+            identity.generation);
+}
+
+bool CWinSystemWaylandEGLContextGL::PrepareModernGuiCandidate(
+    const KODI::VIDEO::GuiCompositePreparationRequest& request)
+{
+  return PrepareModernGuiCandidate(request, GetNativeWindowAttachedSize());
+}
+
+bool CWinSystemWaylandEGLContextGL::PrepareModernGuiCandidate(
+    const KODI::VIDEO::GuiCompositePreparationRequest& request, CSizeInt size)
+{
+  if (m_candidateModernGuiResource &&
+      KODI::VIDEO::SameGuiCompositePreparationRequest(m_candidateModernGuiResource->request, request))
+  {
+    return true;
+  }
+
+  if (m_candidateModernGuiResource &&
+      KODI::VIDEO::HasSameGuiCompositePhysicalPreparation(
+          m_candidateModernGuiResource->request, request))
+  {
+    // A new frame authorization requalifies the one owned candidate bundle.
+    // It must not manufacture a second FBO/shader lifetime before the first
+    // exact READY candidate has a chance to join the Phase-8 commit.
+    m_candidateModernGuiResource->request = request;
+    return true;
+  }
+
+  if (m_candidateModernGuiResource)
+  {
+    // A replacement request can only arrive after coordinator invalidation.
+    // Complete exactly that stale candidate's retirement after deleting it.
+    RetireModernGuiResource(*m_candidateModernGuiResource);
+    m_candidateModernGuiResource.reset();
+  }
+
+  if (size.Width() <= 0 || size.Height() <= 0)
+    return false;
+
+  CLog::Log(LOGDEBUG,
+            "WAYLAND-GUI-COMPOSITE state=PREPARING authorization={} encoding={} range={} "
+            "referenceWhite={}",
+            request.authorization.identity.sequence, static_cast<int>(request.contract.encoding),
+            static_cast<int>(request.contract.range), request.contract.sdrReferenceWhiteNits);
+  auto built = m_guiCompositeBackendTestHooks && m_guiCompositeBackendTestHooks->build
+                   ? m_guiCompositeBackendTestHooks->build(request, size)
+                   : BuildModernGuiCandidate(request, size);
+  if (built.status != GuiCompositeGlCandidateBuildResult::Status::READY || !built.resource)
+  {
+    if (built.resource)
+      DestroyModernGuiResource(*built.resource);
+    const auto report = m_guiCompositeBackendTestHooks && m_guiCompositeBackendTestHooks->report
+                            ? m_guiCompositeBackendTestHooks->report(
+                                  request, KODI::VIDEO::GuiCompositeBackendPreparationResult::FAILED,
+                                  std::nullopt)
+                            : ReportGuiCompositePreparation(
+                                  request, KODI::VIDEO::GuiCompositeBackendPreparationResult::FAILED);
+    (void)report;
+    CLog::Log(LOGDEBUG, "WAYLAND-GUI-COMPOSITE state=FAILED authorization={} resource=absent",
+              request.authorization.identity.sequence);
+    return false;
+  }
+
+  // Generation assignment happens only after the complete backend bundle is
+  // owned locally. A failed shader/FBO construction therefore never creates a
+  // physical GUI identity.
+  const auto identity = AllocateGuiResourceIdentity();
+  if (!identity)
+  {
+    DestroyModernGuiResource(*built.resource);
+    if (m_guiCompositeBackendTestHooks && m_guiCompositeBackendTestHooks->report)
+    {
+      static_cast<void>(m_guiCompositeBackendTestHooks->report(
+          request, KODI::VIDEO::GuiCompositeBackendPreparationResult::FAILED, std::nullopt));
+    }
+    else
+    {
+      static_cast<void>(ReportGuiCompositePreparation(
+          request, KODI::VIDEO::GuiCompositeBackendPreparationResult::FAILED));
+    }
+    CLog::Log(LOGDEBUG, "WAYLAND-GUI-COMPOSITE state=FAILED authorization={} resource=absent",
+              request.authorization.identity.sequence);
+    return false;
+  }
+
+  auto candidate = std::move(built.resource);
+  candidate->request = request;
+  candidate->identity = *identity;
+  candidate->width = size.Width();
+  candidate->height = size.Height();
+  const auto status = m_guiCompositeBackendTestHooks && m_guiCompositeBackendTestHooks->report
+                          ? m_guiCompositeBackendTestHooks->report(
+                                request, KODI::VIDEO::GuiCompositeBackendPreparationResult::READY,
+                                candidate->identity)
+                          : ReportGuiCompositePreparation(
+                                request, KODI::VIDEO::GuiCompositeBackendPreparationResult::READY,
+                                candidate->identity);
+  if (status != KODI::VIDEO::GuiCompositeParticipantStatus::READY)
+  {
+    DestroyModernGuiResource(*candidate);
+    CLog::Log(LOGDEBUG, "WAYLAND-GUI-COMPOSITE state=STALE authorization={} resource={}",
+              request.authorization.identity.sequence, candidate->identity.generation);
+    return false;
+  }
+
+  const auto candidateGeneration = candidate->identity.generation;
+  m_candidateModernGuiResource = std::move(candidate);
+  CLog::Log(LOGDEBUG, "WAYLAND-GUI-COMPOSITE state=READY authorization={} resource={}",
+            request.authorization.identity.sequence, candidateGeneration);
+  // This legacy collector publication is only the existing output-preparation
+  // wake-up mechanism. Its publication generation is not the GUI resource
+  // identity; candidate.identity above is the sole physical GUI generation.
+  static_cast<void>(BeginOutputPreparationGuiLifetime(request.contract.encoding));
+  static_cast<void>(PublishOutputPreparationGuiAvailable(
+      request.contract.encoding, request.contract.range, request.contract.sdrReferenceWhiteNits,
+      candidateGeneration));
+  return true;
+}
+
+CWinSystemWaylandEGLContextGL::GuiCompositeGlCandidateBuildResult
+CWinSystemWaylandEGLContextGL::BuildModernGuiCandidate(
+    const KODI::VIDEO::GuiCompositePreparationRequest& request, CSizeInt size)
+{
+  std::string defines;
+  if (request.contract.range == KODI::VIDEO::OutputColorRange::LIMITED)
+    defines += "#define KODI_LIMITED_RANGE 1\n";
+
+  auto resource = std::make_unique<GuiCompositeGlResource>();
+  resource->shader = std::make_unique<CGuiCompositeShaderGL>(defines);
+  if (!resource->shader->CompileAndLink())
+    return {GuiCompositeGlCandidateBuildResult::Status::SHADER_FAILED, std::move(resource)};
+  resource->shader->SetSdrPeak(request.contract.sdrReferenceWhiteNits / 10000.0F);
+
+  resource->fbo = std::make_unique<CFrameBufferObject>();
+  if (!resource->fbo->Initialize() ||
+      !resource->fbo->CreateAndBindToTexture(GL_TEXTURE_2D, size.Width(), size.Height(), GL_RGBA))
+  {
+    return {GuiCompositeGlCandidateBuildResult::Status::FBO_FAILED, std::move(resource)};
+  }
+  return {GuiCompositeGlCandidateBuildResult::Status::READY, std::move(resource)};
+}
+
+void CWinSystemWaylandEGLContextGL::SynchronizeModernGuiActivation()
+{
+  const auto participant = m_guiCompositeBackendTestHooks && m_guiCompositeBackendTestHooks->snapshot
+                               ? m_guiCompositeBackendTestHooks->snapshot()
+                               : GetGuiCompositeParticipantSnapshot();
+  if (!participant || !participant->active)
+    return;
+
+  const auto activeIdentity = participant->active->resource;
+  if (m_activeModernGuiResource && m_activeModernGuiResource->identity == activeIdentity)
+    return;
+  if (!m_candidateModernGuiResource || m_candidateModernGuiResource->identity != activeIdentity)
+    return;
+
+  if (m_activeModernGuiResource)
+  {
+    RetireModernGuiResource(*m_activeModernGuiResource);
+    m_activeModernGuiResource.reset();
+  }
+  m_activeModernGuiResource = std::move(m_candidateModernGuiResource);
+  m_candidateModernGuiResource.reset();
+  CLog::Log(LOGDEBUG, "WAYLAND-GUI-COMPOSITE state=ACTIVE resource={}",
+            activeIdentity.generation);
+}
+
+void CWinSystemWaylandEGLContextGL::DestroyModernGuiResourcesForContext()
+{
+  if (m_candidateModernGuiResource)
+  {
+    const KODI::VIDEO::GuiCompositeParticipantCandidate candidate{
+        m_candidateModernGuiResource->request, m_candidateModernGuiResource->identity};
+    const auto status = m_guiCompositeBackendTestHooks && m_guiCompositeBackendTestHooks->revoke
+                            ? m_guiCompositeBackendTestHooks->revoke(candidate)
+                            : RevokeGuiCompositeCandidate(candidate);
+    DestroyModernGuiResource(*m_candidateModernGuiResource);
+    if (status == KODI::VIDEO::GuiCompositeParticipantStatus::RETIRING)
+    {
+      if (m_guiCompositeBackendTestHooks && m_guiCompositeBackendTestHooks->complete)
+      {
+        static_cast<void>(m_guiCompositeBackendTestHooks->complete(
+            candidate.resource, KODI::VIDEO::GuiCompositeRetirementCompletion::COMPLETE));
+      }
+      else
+      {
+        static_cast<void>(CompleteGuiCompositeRetirement(
+            candidate.resource, KODI::VIDEO::GuiCompositeRetirementCompletion::COMPLETE));
+      }
+    }
+    CLog::Log(LOGDEBUG, "WAYLAND-GUI-COMPOSITE state=PHYSICAL_UNAVAILABLE resource={}",
+              candidate.resource.generation);
+    m_candidateModernGuiResource.reset();
+  }
+
+  // A context loss can arrive after the coordinator accepted an exact
+  // PREPARING request but before this backend has acquired a GL bundle. That
+  // request has no physical cleanup obligation, but its old-context authority
+  // must not be allowed to construct a resource after recreation. Report the
+  // exact no-resource failure through the ordinary participant path; a fresh
+  // output authorization must request any rebuilt candidate.
+  if (const auto snapshot = m_guiCompositeBackendTestHooks && m_guiCompositeBackendTestHooks->snapshot
+                                ? m_guiCompositeBackendTestHooks->snapshot()
+                                : GetGuiCompositeParticipantSnapshot();
+      snapshot && snapshot->preparing && !snapshot->ready)
+  {
+    if (m_guiCompositeBackendTestHooks && m_guiCompositeBackendTestHooks->report)
+    {
+      static_cast<void>(m_guiCompositeBackendTestHooks->report(
+          *snapshot->preparing, KODI::VIDEO::GuiCompositeBackendPreparationResult::FAILED,
+          std::nullopt));
+    }
+    else
+    {
+      static_cast<void>(ReportGuiCompositePreparation(
+          *snapshot->preparing, KODI::VIDEO::GuiCompositeBackendPreparationResult::FAILED));
+    }
+  }
+  if (m_activeModernGuiResource)
+  {
+    const auto identity = m_activeModernGuiResource->identity;
+    const auto status = m_guiCompositeBackendTestHooks && m_guiCompositeBackendTestHooks->markUnavailable
+                            ? m_guiCompositeBackendTestHooks->markUnavailable(
+                                  identity)
+                            : MarkActiveGuiCompositePhysicalUnavailable(
+                                  identity);
+    (void)status;
+    DestroyModernGuiResource(*m_activeModernGuiResource);
+    CLog::Log(LOGDEBUG, "WAYLAND-GUI-COMPOSITE state=PHYSICAL_UNAVAILABLE resource={}",
+              identity.generation);
+    m_activeModernGuiResource.reset();
+  }
+  m_modernGuiRendering = false;
+}
+
+void CWinSystemWaylandEGLContextGL::RequestModernGuiOutputTeardown()
+{
+  // SetVideoOutput may run on the video side of the renderer. Resource
+  // destruction and participant retirement completion remain render-thread
+  // work, so publish only the exact teardown request here.
+  m_modernGuiOutputTeardownRequested.store(true, std::memory_order_release);
+}
+
+void CWinSystemWaylandEGLContextGL::RetireModernGuiResourcesForOutputTeardown()
+{
+  // The surface replacement has revoked the output tuple before this owner
+  // thread consumes the request. Delete only these backend-owned bundles and
+  // complete their matching participant retirement; no new GUI authority is
+  // fabricated for idle SDR.
+  if (m_candidateModernGuiResource)
+  {
+    RetireModernGuiResource(*m_candidateModernGuiResource);
+    m_candidateModernGuiResource.reset();
+  }
+  if (m_activeModernGuiResource)
+  {
+    RetireModernGuiResource(*m_activeModernGuiResource);
+    m_activeModernGuiResource.reset();
+  }
+
+  {
+    std::scoped_lock lock(m_modernGuiPreparationMutex);
+    m_modernGuiPreparation.reset();
+  }
+  m_guiCompositingRequested.store(false, std::memory_order_release);
+  m_modernGuiRendering = false;
+}
+
+bool CWinSystemWaylandEGLContextGL::BeginModernGuiComposite(
+    const KODI::VIDEO::GuiCompositePreparationRequest& request,
+    bool guiWillRender)
+{
+  SynchronizeModernGuiActivation();
+
+  if (!m_activeModernGuiResource ||
+      !KODI::VIDEO::HasSameGuiCompositeContract(m_activeModernGuiResource->request.contract,
+                                                request.contract))
+  {
+    // Context recreation retains semantic authority but does not itself
+    // authorize a physical rebuild. Only an exact, freshly accepted
+    // participant PREPARING request may cause GL allocation.
+    if (const auto participant = GetGuiCompositeParticipantSnapshot();
+        participant && participant->preparing &&
+        KODI::VIDEO::SameGuiCompositePreparationRequest(*participant->preparing, request))
+    {
+      static_cast<void>(PrepareModernGuiCandidate(request));
+    }
+    SynchronizeModernGuiActivation();
+  }
+
+  // A READY candidate is intentionally not rendered or composited. If A is
+  // still active, retain it until B's exact Phase-8 commit. Initial output
+  // waits fail-closed for the first committed physical GUI resource.
+  if (!m_activeModernGuiResource ||
+      !KODI::VIDEO::HasSameGuiCompositeContract(m_activeModernGuiResource->request.contract,
+                                                request.contract))
+  {
+    m_modernGuiRendering = false;
+    return false;
+  }
+
+  auto& active = *m_activeModernGuiResource;
+  active.guiWillRender = guiWillRender;
+  m_modernGuiRendering = true;
+  if (!guiWillRender)
+    return true;
+  if (!active.fbo || !active.fbo->BeginRender())
+  {
+    m_modernGuiRendering = false;
+    return false;
+  }
+  glViewport(0, 0, static_cast<GLsizei>(active.width), static_cast<GLsizei>(active.height));
+  glScissor(0, 0, static_cast<GLsizei>(active.width), static_cast<GLsizei>(active.height));
+  glDisable(GL_SCISSOR_TEST);
+  if (!active.clean)
+  {
+    glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    active.clean = true;
+  }
+  return true;
+}
+
+void CWinSystemWaylandEGLContextGL::EndModernGuiComposite()
+{
+  if (!m_modernGuiRendering || !m_activeModernGuiResource)
+    return;
+  if (m_activeModernGuiResource->guiWillRender && m_activeModernGuiResource->fbo)
+    m_activeModernGuiResource->fbo->EndRender();
+  if (m_hdrPresentationSurface)
+  {
+    InitializeHdrDefaultFramebufferOpaque(
+        {m_activeModernGuiResource->width, m_activeModernGuiResource->height});
+  }
+  else
+  {
+    glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+  }
+}
+
+CWinSystemWaylandEGLContextGL::HdrSurfaceIsolationGeometry
+CWinSystemWaylandEGLContextGL::GetHdrSurfaceIsolationGeometry(CSizeInt logicalSurface,
+                                                               CSizeInt attachedBuffer)
+{
+  return {logicalSurface, attachedBuffer};
+}
+
+void CWinSystemWaylandEGLContextGL::LogSurfaceIsolation(const char* state,
+                                                        bool hdr,
+                                                        CSizeInt logicalSurface,
+                                                        CSizeInt attachedBuffer,
+                                                        int eglAlphaSize,
+                                                        bool fullOpaqueFramebufferInit) const
+{
+  CLog::Log(LOGINFO,
+            "WAYLAND-SURFACE-ISOLATION state={} mode={} logicalSurface={}x{} "
+            "attachedBuffer={}x{} opaqueRegion={}x{} eglAlphaSize={} "
+            "fullOpaqueFramebufferInit={}",
+            state, hdr ? "HDR" : "SDR", logicalSurface.Width(), logicalSurface.Height(),
+            attachedBuffer.Width(), attachedBuffer.Height(), logicalSurface.Width(),
+            logicalSurface.Height(), eglAlphaSize,
+            fullOpaqueFramebufferInit ? "true" : "false");
+}
+
+void CWinSystemWaylandEGLContextGL::InitializeHdrDefaultFramebufferOpaque(
+    CSizeInt attachedBuffer)
+{
+  if (attachedBuffer.Width() <= 0 || attachedBuffer.Height() <= 0)
+    return;
+
+  if (m_guiCompositeBackendTestHooks &&
+      m_guiCompositeBackendTestHooks->initializeOpaqueDefaultFramebuffer)
+  {
+    m_guiCompositeBackendTestHooks->initializeOpaqueDefaultFramebuffer(attachedBuffer);
+  }
+  else
+  {
+    // CFrameBufferObject::EndRender binds framebuffer zero. Explicitly use
+    // the attached physical extent rather than the logical presentation size:
+    // an alpha-capable HDR surface may contain fractional-scale rows that
+    // GraphicsContext does not represent. The transparent GUI FBO remains
+    // untouched; this initializes only the final presentation target.
+    GLint previousViewport[4] = {};
+    GLint previousScissorBox[4] = {};
+    GLfloat previousClearColor[4] = {};
+    GLboolean previousColorMask[4] = {};
+    const GLboolean previousScissorEnabled = glIsEnabled(GL_SCISSOR_TEST);
+    glGetIntegerv(GL_VIEWPORT, previousViewport);
+    glGetIntegerv(GL_SCISSOR_BOX, previousScissorBox);
+    glGetFloatv(GL_COLOR_CLEAR_VALUE, previousClearColor);
+    glGetBooleanv(GL_COLOR_WRITEMASK, previousColorMask);
+
+    // EndModernGuiComposite is the return boundary to the final presentation
+    // target. Keep framebuffer zero bound for the following video and GUI
+    // passes rather than restoring an offscreen GUI target.
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glViewport(0, 0, attachedBuffer.Width(), attachedBuffer.Height());
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(0, 0, attachedBuffer.Width(), attachedBuffer.Height());
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    glColorMask(previousColorMask[0], previousColorMask[1], previousColorMask[2],
+                previousColorMask[3]);
+    glClearColor(previousClearColor[0], previousClearColor[1], previousClearColor[2],
+                 previousClearColor[3]);
+    if (previousScissorEnabled == GL_TRUE)
+      glEnable(GL_SCISSOR_TEST);
+    else
+      glDisable(GL_SCISSOR_TEST);
+    glScissor(previousScissorBox[0], previousScissorBox[1], previousScissorBox[2],
+              previousScissorBox[3]);
+    glViewport(previousViewport[0], previousViewport[1], previousViewport[2],
+               previousViewport[3]);
+  }
+
+  if (!m_hdrFramebufferIsolationLogged)
+  {
+    const auto geometry =
+        GetHdrSurfaceIsolationGeometry(GetSurfaceSize(), attachedBuffer);
+    LogSurfaceIsolation("FRAMEBUFFER_INITIALIZED", true, geometry.logicalSurface,
+                        geometry.attachedBuffer, m_hdrEglAlphaSize, true);
+    m_hdrFramebufferIsolationLogged = true;
+  }
+}
+
+void CWinSystemWaylandEGLContextGL::CompositeModernGui()
+{
+  if (!m_modernGuiRendering || !m_activeModernGuiResource ||
+      !m_activeModernGuiResource->fbo || !m_activeModernGuiResource->shader)
+    return;
+  auto& active = *m_activeModernGuiResource;
+  if (active.guiWillRender)
+  {
+    active.clean = GetGUIElementCount() == 0;
+    if (active.clean)
+      return;
+  }
+  else if (active.clean)
+  {
+    return;
+  }
+
+  GLint previousViewport[4] = {};
+  glGetIntegerv(GL_VIEWPORT, previousViewport);
+  GLint previousScissorBox[4] = {};
+  glGetIntegerv(GL_SCISSOR_BOX, previousScissorBox);
+  const GLboolean previousScissorEnabled = glIsEnabled(GL_SCISSOR_TEST);
+  glViewport(0, 0, static_cast<GLsizei>(active.width), static_cast<GLsizei>(active.height));
+  glScissor(0, 0, static_cast<GLsizei>(active.width), static_cast<GLsizei>(active.height));
+  glDisable(GL_SCISSOR_TEST);
+  glActiveTexture(GL_TEXTURE0);
+  glBindTexture(GL_TEXTURE_2D, active.fbo->Texture());
+  glEnable(GL_BLEND);
+  glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+  const float w = static_cast<float>(active.width);
+  const float h = static_cast<float>(active.height);
+  const GLfloat proj[16] = {2.0f / w, 0, 0, 0, 0, -2.0f / h, 0, 0, 0, 0, -1, 0, -1.0f, 1.0f, 0, 1};
+  active.shader->SetProjection(proj);
+  active.shader->Enable();
+  const GLint posLoc = active.shader->GetPosLoc();
+  const GLint texLoc = active.shader->GetTexLoc();
+  const GLfloat vert[4][2] = {{0, 0}, {w, 0}, {w, h}, {0, h}};
+  const GLfloat tex[4][2] = {{0, 1}, {1, 1}, {1, 0}, {0, 0}};
+  const GLubyte idx[4] = {0, 1, 3, 2};
+  GLuint vbo[3];
+  glGenBuffers(3, vbo);
+  glBindBuffer(GL_ARRAY_BUFFER, vbo[0]);
+  glBufferData(GL_ARRAY_BUFFER, sizeof(vert), vert, GL_STREAM_DRAW);
+  glVertexAttribPointer(posLoc, 2, GL_FLOAT, GL_FALSE, 0, 0);
+  glEnableVertexAttribArray(posLoc);
+  glBindBuffer(GL_ARRAY_BUFFER, vbo[1]);
+  glBufferData(GL_ARRAY_BUFFER, sizeof(tex), tex, GL_STREAM_DRAW);
+  glVertexAttribPointer(texLoc, 2, GL_FLOAT, GL_FALSE, 0, 0);
+  glEnableVertexAttribArray(texLoc);
+  glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, vbo[2]);
+  glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(idx), idx, GL_STREAM_DRAW);
+  glDrawElements(GL_TRIANGLE_STRIP, 4, GL_UNSIGNED_BYTE, nullptr);
+  glDisableVertexAttribArray(posLoc);
+  glDisableVertexAttribArray(texLoc);
+  glBindBuffer(GL_ARRAY_BUFFER, 0);
+  glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+  glDeleteBuffers(3, vbo);
+  active.shader->Disable();
+  glDisable(GL_BLEND);
+  glBindTexture(GL_TEXTURE_2D, 0);
+  if (previousScissorEnabled == GL_TRUE)
+  {
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(previousScissorBox[0], previousScissorBox[1], previousScissorBox[2],
+              previousScissorBox[3]);
+  }
+  else
+  {
+    glDisable(GL_SCISSOR_TEST);
+  }
+  glViewport(previousViewport[0], previousViewport[1], previousViewport[2], previousViewport[3]);
+}
+
+GuiCompositeRenderDisposition CWinSystemWaylandEGLContextGL::BeginGuiComposite(bool guiWillRender)
+{
+  if (m_modernGuiOutputTeardownRequested.exchange(false, std::memory_order_acq_rel))
+    RetireModernGuiResourcesForOutputTeardown();
+
+  const auto modernRequest = GetModernGuiPreparationRequest();
+  if (modernRequest)
+  {
+    return BeginModernGuiComposite(*modernRequest, guiWillRender)
+               ? GuiCompositeRenderDisposition::COMPOSITED
+               : GuiCompositeRenderDisposition::BLOCKED;
+  }
   const bool requested =
-      m_guiCompositingRequested.load(std::memory_order_acquire);
+      modernRequest ? modernRequest->contract.encoding != KODI::VIDEO::GuiCompositeEncoding::SDR_DIRECT
+                    : m_guiCompositingRequested.load(std::memory_order_acquire);
 
   if (requested != m_guiCompositing)
   {
@@ -382,11 +1050,21 @@ bool CWinSystemWaylandEGLContextGL::BeginGuiComposite(bool guiWillRender)
       m_guiCompositeRange.reset();
       m_guiCompositing = false;
 
-      const auto encoding = ResolveOutputPreparationGuiEncoding(false);
+      const auto encoding = modernRequest ? modernRequest->contract.encoding
+                                          : ResolveOutputPreparationGuiEncoding(false);
       static_cast<void>(BeginOutputPreparationGuiLifetime(encoding));
-      const auto range = UseLimitedColor() ? KODI::VIDEO::OutputColorRange::LIMITED
-                                           : KODI::VIDEO::OutputColorRange::FULL;
-      static_cast<void>(PublishOutputPreparationGuiAvailable(encoding, range));
+      if (modernRequest)
+      {
+        static_cast<void>(PublishOutputPreparationGuiAvailable(
+            encoding, modernRequest->contract.range, modernRequest->contract.sdrReferenceWhiteNits));
+      }
+      else
+      {
+        const auto range = UseLimitedColor() ? KODI::VIDEO::OutputColorRange::LIMITED
+                                             : KODI::VIDEO::OutputColorRange::FULL;
+        const auto referenceWhite = ResolveCurrentGuiSdrPeakLuminance();
+        static_cast<void>(PublishOutputPreparationGuiAvailable(encoding, range, referenceWhite.nits));
+      }
     }
     else
     {
@@ -396,20 +1074,21 @@ bool CWinSystemWaylandEGLContextGL::BeginGuiComposite(bool guiWillRender)
       m_guiCompositeRange.reset();
       m_guiCompositing = true;
       static_cast<void>(BeginOutputPreparationGuiLifetime(
-          ResolveOutputPreparationGuiEncoding(true)));
+          modernRequest ? modernRequest->contract.encoding : ResolveOutputPreparationGuiEncoding(true)));
     }
   }
 
   if (!m_guiCompositing)
-    return false;
+    return GuiCompositeRenderDisposition::DIRECT;
 
   if (!m_compositeShader && !m_compositeShaderAttempted)
   {
     m_compositeShaderAttempted = true;
 
-    const auto compositeRange =
-        UseLimitedColor() ? KODI::VIDEO::OutputColorRange::LIMITED
-                          : KODI::VIDEO::OutputColorRange::FULL;
+    const auto compositeRange = modernRequest
+                                    ? modernRequest->contract.range
+                                    : UseLimitedColor() ? KODI::VIDEO::OutputColorRange::LIMITED
+                                                        : KODI::VIDEO::OutputColorRange::FULL;
     std::string defines;
     if (compositeRange == KODI::VIDEO::OutputColorRange::LIMITED)
       defines += "#define KODI_LIMITED_RANGE 1\n";
@@ -428,7 +1107,7 @@ bool CWinSystemWaylandEGLContextGL::BeginGuiComposite(bool guiWillRender)
   }
 
   if (!m_compositeShader)
-    return false;
+    return GuiCompositeRenderDisposition::DIRECT;
 
   m_guiWillRender = guiWillRender;
 
@@ -442,7 +1121,7 @@ bool CWinSystemWaylandEGLContextGL::BeginGuiComposite(bool guiWillRender)
             "CWinSystemWaylandEGLContextGL: invalid GUI FBO size {}x{}",
             width,
             height);
-  return false;
+  return GuiCompositeRenderDisposition::DIRECT;
 }
 
  if (!m_guiFbo.IsValid() || m_guiFboWidth != width || m_guiFboHeight != height)
@@ -462,7 +1141,7 @@ bool CWinSystemWaylandEGLContextGL::BeginGuiComposite(bool guiWillRender)
   {
     CLog::Log(LOGERROR,
               "CWinSystemWaylandEGLContextGL: failed to create GUI FBO");
-    return false;
+    return GuiCompositeRenderDisposition::DIRECT;
   }
 
   if (!m_guiFbo.CreateAndBindToTexture(GL_TEXTURE_2D, width, height, GL_RGBA))
@@ -470,7 +1149,7 @@ bool CWinSystemWaylandEGLContextGL::BeginGuiComposite(bool guiWillRender)
     CLog::Log(LOGERROR,
               "CWinSystemWaylandEGLContextGL: failed to bind GUI FBO texture");
     m_guiFbo.Cleanup();
-    return false;
+    return GuiCompositeRenderDisposition::DIRECT;
   }
 
   m_guiFboWidth = width;
@@ -479,19 +1158,23 @@ bool CWinSystemWaylandEGLContextGL::BeginGuiComposite(bool guiWillRender)
 }
 
   if (!m_guiCompositeRange)
-    return false;
+    return GuiCompositeRenderDisposition::DIRECT;
 
-  if (!PublishOutputPreparationGuiAvailable(
-          ResolveOutputPreparationGuiEncoding(true), *m_guiCompositeRange))
-    return false;
+  const auto compositeEncoding = modernRequest ? modernRequest->contract.encoding
+                                                : ResolveOutputPreparationGuiEncoding(true);
+  const auto referenceWhite = modernRequest
+                                  ? modernRequest->contract.sdrReferenceWhiteNits
+                                  : ResolveCurrentGuiSdrPeakLuminance().nits;
+  if (!PublishOutputPreparationGuiAvailable(compositeEncoding, *m_guiCompositeRange, referenceWhite))
+    return GuiCompositeRenderDisposition::DIRECT;
 
   if (!guiWillRender)
-    return true;
+    return GuiCompositeRenderDisposition::COMPOSITED;
 
   if (!m_guiFbo.BeginRender())
   {
     CLog::Log(LOGINFO, "WAYLAND EGL GL: GUI FBO BeginRender FAILED");
-    return false;
+    return GuiCompositeRenderDisposition::DIRECT;
   }
 
   glViewport(0, 0, static_cast<GLsizei>(m_guiFboWidth), static_cast<GLsizei>(m_guiFboHeight));
@@ -505,11 +1188,16 @@ bool CWinSystemWaylandEGLContextGL::BeginGuiComposite(bool guiWillRender)
     m_guiFboClean = true;
   }
 
-  return true;
+  return GuiCompositeRenderDisposition::COMPOSITED;
 }
 
 void CWinSystemWaylandEGLContextGL::EndGuiComposite()
 {
+  if (m_modernGuiRendering)
+  {
+    EndModernGuiComposite();
+    return;
+  }
   if (!m_guiCompositing)
     return;
 
@@ -522,6 +1210,11 @@ void CWinSystemWaylandEGLContextGL::EndGuiComposite()
 
 void CWinSystemWaylandEGLContextGL::CompositeGui()
 {
+  if (m_modernGuiRendering)
+  {
+    CompositeModernGui();
+    return;
+  }
   if (!m_guiFbo.IsValid() || !m_compositeShader)
     return;
 
@@ -562,9 +1255,14 @@ void CWinSystemWaylandEGLContextGL::CompositeGui()
   GLfloat proj[16] = {2.0f / w, 0, 0, 0, 0, -2.0f / h, 0, 0, 0, 0, -1, 0, -1.0f, 1.0f, 0, 1};
 
   m_compositeShader->SetProjection(proj);
+  const auto modernRequest = GetModernGuiPreparationRequest();
+  const auto compositeEncoding = modernRequest ? modernRequest->contract.encoding
+                                                : ResolveOutputPreparationGuiEncoding(true);
+  const auto referenceWhite = modernRequest
+                                  ? modernRequest->contract.sdrReferenceWhiteNits
+                                  : ResolveCurrentGuiSdrPeakLuminance().nits;
   if (!m_guiCompositeRange ||
-      !PublishOutputPreparationGuiAvailable(
-          ResolveOutputPreparationGuiEncoding(true), *m_guiCompositeRange))
+      !PublishOutputPreparationGuiAvailable(compositeEncoding, *m_guiCompositeRange, referenceWhite))
     return;
 
   m_compositeShader->Enable();

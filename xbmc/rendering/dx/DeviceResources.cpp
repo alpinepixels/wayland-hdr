@@ -8,6 +8,7 @@
 
 #include "DeviceResources.h"
 
+#include "windowing/windows/DisplayCapabilityQuery.h"
 #include "DirectXHelper.h"
 #include "RenderContext.h"
 #include "ServiceBroker.h"
@@ -128,6 +129,47 @@ void DX::DeviceResources::GetOutput(IDXGIOutput** ppOutput) const
   if (!m_swapChain || FAILED(m_swapChain->GetContainingOutput(pOutput.GetAddressOf())) || !pOutput)
     m_output.As(&pOutput);
   *ppOutput = pOutput.Detach();
+}
+
+DisplayCapabilityQuery DX::DeviceResources::QueryDisplayCapabilities() const
+{
+  ComPtr<IDXGIOutput> output;
+  GetOutput(output.GetAddressOf());
+  if (!output)
+    return KODI::WINDOWING::WINDOWS::MakeDxgiDisplayCapabilityQueryFailure();
+
+  ComPtr<IDXGIOutput6> output6;
+  const HRESULT queryInterface = output.As(&output6);
+  if (queryInterface == E_NOINTERFACE)
+  {
+    // Kodi's Windows baseline includes systems predating DXGI 1.6. They have
+    // no implementation of this current-output capability query contract.
+    return {DisplayCapabilityQueryStatus::UNSUPPORTED};
+  }
+  if (FAILED(queryInterface) || !output6)
+    return KODI::WINDOWING::WINDOWS::MakeDxgiDisplayCapabilityQueryFailure();
+
+  DXGI_OUTPUT_DESC1 description{};
+  if (FAILED(output6->GetDesc1(&description)))
+    return KODI::WINDOWING::WINDOWS::MakeDxgiDisplayCapabilityQueryFailure();
+
+  using namespace KODI::WINDOWING::WINDOWS;
+  DxgiCurrentOutputCapabilityFacts facts;
+  switch (description.ColorSpace)
+  {
+    case DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020:
+    case DXGI_COLOR_SPACE_YCBCR_FULL_G2084_LEFT_P2020:
+    case DXGI_COLOR_SPACE_RGB_STUDIO_G2084_NONE_P2020:
+    case DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020:
+      facts.colorSpace = DxgiCurrentOutputColorSpace::PQ_BT2020;
+      break;
+    default:
+      break;
+  }
+  facts.minimumLuminanceNits = description.MinLuminance;
+  facts.maximumLuminanceNits = description.MaxLuminance;
+  facts.maximumFullFrameLuminanceNits = description.MaxFullFrameLuminance;
+  return MakeDxgiDisplayCapabilityQuery(facts);
 }
 
 void DX::DeviceResources::GetCachedOutputAndDesc(IDXGIOutput** ppOutput,
@@ -1324,6 +1366,19 @@ void DX::DeviceResources::SetHdrMetaData(DXGI_HDR_METADATA_HDR10& hdr10) const
     {
       CLog::LogF(LOGERROR, "DXGI SetHDRMetaData failed");
     }
+  }
+}
+
+void DX::DeviceResources::ClearHdrMetaData() const
+{
+  ComPtr<IDXGISwapChain4> swapChain4;
+  if (!m_swapChain)
+    return;
+
+  if (SUCCEEDED(m_swapChain.As(&swapChain4)) &&
+      FAILED(swapChain4->SetHDRMetaData(DXGI_HDR_METADATA_TYPE_NONE, 0, nullptr)))
+  {
+    CLog::LogF(LOGERROR, "DXGI clearing HDR metadata failed");
   }
 }
 

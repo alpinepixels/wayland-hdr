@@ -393,7 +393,7 @@ CWaylandImageDescriptionPreparationPlatform::TryStartPending()
   if (!request.IsValid() || !m_owner->ValidateRequest(request))
     return OutputImageDescriptionPreparationSubmissionStatus::STALE;
 
-  CLog::LogF(LOGDEBUG,
+  CLog::LogF(LOGINFO,
              "WAYLAND-PREPARATION state=PREPARING request={} binding={} surface={} "
              "revocation={} transition={} collector={} execution={}",
              command.requestGeneration, request.bindingGeneration, request.surfaceLifetimeToken,
@@ -537,7 +537,7 @@ WaylandImageDescriptionCommitResult CWaylandImageDescriptionPreparationPlatform:
           ? OutputImageDescriptionPreparationFailureDisposition::TERMINAL_PHYSICAL_COMPLETE
           : OutputImageDescriptionPreparationFailureDisposition::CLEANUP_REQUIRED};
   const auto result = committer->Commit(genericEvent, publication);
-  CLog::LogF(LOGDEBUG,
+  CLog::LogF(LOGINFO,
              "WAYLAND-PREPARATION callback-commit kind={} status={} request={} resource={} "
              "binding={} surface={} revocation={}",
              static_cast<int>(event.kind), static_cast<int>(result.status),

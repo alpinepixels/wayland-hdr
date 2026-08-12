@@ -412,14 +412,17 @@ CWaylandCurrentOutputCapabilityQueryState::BeginOutput(uint32_t outputGlobalName
   if (m_snapshot.outputGlobalName == outputGlobalName &&
       m_snapshot.outputLifetimeGeneration != 0 &&
       m_snapshot.status != WaylandCurrentOutputCapabilityQueryStatus::ABSENT)
-    return WaylandCurrentOutputCapabilityLifetimeResult{m_snapshot.outputLifetimeGeneration, false};
+    return WaylandCurrentOutputCapabilityLifetimeResult{m_snapshot.outputLifetimeGeneration, false, false};
   if (m_lastOutputLifetimeGeneration == std::numeric_limits<uint64_t>::max())
     return std::nullopt;
+  const bool replacesExistingOutput =
+      m_snapshot.outputGlobalName != 0 &&
+      m_snapshot.status != WaylandCurrentOutputCapabilityQueryStatus::ABSENT;
   const uint64_t generation = m_lastOutputLifetimeGeneration + 1;
   m_lastOutputLifetimeGeneration = generation;
   m_snapshot = {outputGlobalName, generation, 0,
                 WaylandCurrentOutputCapabilityQueryStatus::QUERYING};
-  return WaylandCurrentOutputCapabilityLifetimeResult{generation, true};
+  return WaylandCurrentOutputCapabilityLifetimeResult{generation, true, replacesExistingOutput};
 }
 
 std::optional<uint64_t> CWaylandCurrentOutputCapabilityQueryState::BeginQuery(
@@ -652,10 +655,13 @@ WaylandActivationExecutionResult KODI::WINDOWING::WAYLAND::ExecuteWaylandImageDe
         !hooks.nativeEdgeEligible(nativeEdgeQualification))
     {
       ticketTracker.Revoke();
-      // Candidate tickets cannot use AbortBeforeNative after BeginMutation(). Complete this
-      // rejected native edge as a terminal non-native failure so no mutation-begun ticket is
-      // left live and the ordinary rejected-candidate cleanup path can run.
-      result.outcome = ticketTracker.Complete(result.ticketId, false).outcome;
+      // BeginMutation reserves the ticket immediately before the native edge,
+      // but it does not itself perform a physical mutation. A supersession
+      // that wins this final revalidation therefore remains an exact
+      // pre-mutation abort for candidate activations as well as restoration
+      // operations. Complete(false) is reserved for a native call that was
+      // actually invoked and reported failure.
+      result.outcome = ticketTracker.AbortBeforeNative(result.ticketId).outcome;
       return result;
     }
   }
@@ -963,6 +969,37 @@ bool KODI::WINDOWING::WAYLAND::IsWaylandColorCapabilityLoss(
          previous.snapshot.supportsBt2020Primaries;
 }
 
+DisplayCapabilityQuery KODI::WINDOWING::WAYLAND::MakeWaylandDisplayCapabilityQuery(
+    const WaylandColorCapabilityPublication& publication)
+{
+  if (!publication.IsTrustworthy())
+    return {DisplayCapabilityQueryStatus::UNKNOWN};
+
+  switch (publication.snapshot.status)
+  {
+    case WaylandColorCapabilityStatus::UNAVAILABLE:
+      // No colour-management-v1 binding exists, so this compositor cannot
+      // provide the scoped modern output-capability contract.
+      return {DisplayCapabilityQueryStatus::UNSUPPORTED};
+    case WaylandColorCapabilityStatus::INCOMPLETE:
+      return {DisplayCapabilityQueryStatus::UNKNOWN};
+    case WaylandColorCapabilityStatus::AVAILABLE:
+      break;
+  }
+
+  DisplayCapabilityQuery query{DisplayCapabilityQueryStatus::AVAILABLE};
+  if (publication.snapshot.supportsParametricImageDescription &&
+      publication.snapshot.supportsBt2020Primaries)
+  {
+    if (publication.snapshot.supportsPqTransfer)
+      query.capabilities.SetHDR10();
+
+    if (publication.snapshot.advertisesHlgTransfer)
+      query.capabilities.SetHLG();
+  }
+  return query;
+}
+
 CColorManager::CColorManager(CConnection& connection,
                              CapabilityLossHandler capabilityLossHandler,
                              OutputChangeHandler outputChangeHandler)
@@ -1194,7 +1231,7 @@ bool KODI::WINDOWING::WAYLAND::RouteWaylandCurrentOutputCapabilityQuery(
   if (!lifetime)
     return false;
 
-  if (lifetime->changed && !actions.bindCurrentOutput(lifetime->generation))
+  if (lifetime->changed && !actions.bindCurrentOutput(*lifetime))
     return false;
 
   return actions.queryCurrentOutput(lifetime->generation);
@@ -1207,8 +1244,9 @@ bool CColorManager::SetOutput(uint32_t outputGlobalName, const wayland::output_t
 
   WaylandCurrentOutputCapabilityProtocolActions actions;
   actions.bindCurrentOutput = [this, &output, outputGlobalName](
-                                  uint64_t outputLifetimeGeneration)
+                                  const WaylandCurrentOutputCapabilityLifetimeResult& outputLifetime)
   {
+    const uint64_t outputLifetimeGeneration = outputLifetime.generation;
     m_outputImageDescription = {};
     m_output = m_colorManager.get_output(output);
     if (!m_output)
@@ -1223,12 +1261,20 @@ bool CColorManager::SetOutput(uint32_t outputGlobalName, const wayland::output_t
       if (!m_currentOutputCapabilityQueryState->IsCurrentOutputLifetime(
               outputLifetimeGeneration))
         return;
-      if (m_outputChangeHandler)
-        m_outputChangeHandler();
+      // The protocol notification means only that the compositor asks us to
+      // re-query current output state. It is not itself proof that Kodi's
+      // adapter/output environment changed: it can be caused by Kodi attaching
+      // an equivalent image description for a newer frame. Output-adapter
+      // revocation remains reserved for SetOutput/UnsetOutput lifetime changes.
       static_cast<void>(QueryCurrentOutputImageDescription(outputLifetimeGeneration));
     };
 
-    if (m_outputChangeHandler)
+    // Binding the first wl_output establishes the output-capability lifetime;
+    // it does not replace an already active physical output. Reporting it as
+    // OUTPUT_ADAPTER_CHANGE can revoke the first prepared HDR activation
+    // before its native mutation edge. A later output replacement, or
+    // UnsetOutput, remains a real adapter/output invalidation.
+    if (outputLifetime.replacesExistingOutput && m_outputChangeHandler)
       m_outputChangeHandler();
 
     CLog::Log(LOGDEBUG,
@@ -1329,7 +1375,8 @@ WaylandActivationMailboxSubmissionStatus CColorManager::SubmitSurfaceActivationM
 
 KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus
 CColorManager::SubmitCurrentOutputAuthorizationCommand(
-    const KODI::VIDEO::CurrentOutputAuthorizationCommand& command)
+    const KODI::VIDEO::CurrentOutputAuthorizationCommand& command,
+    bool requireGuiParticipant)
 {
   using KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus;
 
@@ -1372,7 +1419,8 @@ CColorManager::SubmitCurrentOutputAuthorizationCommand(
       return CurrentOutputAuthorizationCommandDeliveryStatus::REJECTED;
   }
 
-  const auto status = m_activeOutputTransactionCoordinator->SubmitPendingOutputSuccessor(command);
+  const auto status = m_activeOutputTransactionCoordinator->SubmitPendingOutputSuccessor(
+      command, requireGuiParticipant);
   switch (status)
   {
     case WaylandPendingOutputSuccessorStatus::ACCEPTED:
@@ -1394,6 +1442,57 @@ CColorManager::SubmitCurrentOutputAuthorizationCommand(
       return CurrentOutputAuthorizationCommandDeliveryStatus::INVALID;
   }
   return CurrentOutputAuthorizationCommandDeliveryStatus::INVALID;
+}
+
+void CColorManager::SetCanonicalIdleSdrSuccessorCompletionHandler(
+    std::function<void(const KODI::VIDEO::CurrentOutputAuthorizationCommand&, bool)> handler)
+{
+  std::scoped_lock lock(m_idleSdrCompletionMutex);
+  m_idleSdrCompletionHandler = std::move(handler);
+}
+
+KODI::VIDEO::GuiCompositeParticipantStatus CColorManager::SubmitGuiCompositePreparationRequest(
+    const KODI::VIDEO::GuiCompositePreparationRequest& request)
+{
+  // The coordinator already owns the exact pending output authorization. This
+  // is a logical request only: no Wayland or GL mutation, READY publication,
+  // promotion lease, or physical resource identity is created here.
+  return m_activeOutputTransactionCoordinator->RequestGuiCandidate(request);
+}
+
+KODI::VIDEO::GuiCompositeParticipantStatus CColorManager::ReportGuiCompositePreparation(
+    const KODI::VIDEO::GuiCompositePreparationRequest& request,
+    KODI::VIDEO::GuiCompositeBackendPreparationResult result,
+    std::optional<KODI::VIDEO::GuiCompositeResourceIdentity> resource)
+{
+  return m_activeOutputTransactionCoordinator->ReportGuiCandidatePreparation(request, result,
+                                                                              std::move(resource));
+}
+
+std::optional<KODI::VIDEO::GuiCompositeParticipantSnapshot>
+CColorManager::GetGuiCompositeParticipantSnapshot() const
+{
+  return m_activeOutputTransactionCoordinator->GetGuiParticipantSnapshot();
+}
+
+KODI::VIDEO::GuiCompositeParticipantStatus CColorManager::CompleteGuiCompositeRetirement(
+    const KODI::VIDEO::GuiCompositeResourceIdentity& resource,
+    KODI::VIDEO::GuiCompositeRetirementCompletion completion)
+{
+  return m_activeOutputTransactionCoordinator->CompleteGuiRetirement(resource, completion);
+}
+
+KODI::VIDEO::GuiCompositeParticipantStatus
+CColorManager::MarkActiveGuiCompositePhysicalUnavailable(
+    const KODI::VIDEO::GuiCompositeResourceIdentity& resource)
+{
+  return m_activeOutputTransactionCoordinator->MarkActiveGuiPhysicalUnavailable(resource);
+}
+
+KODI::VIDEO::GuiCompositeParticipantStatus CColorManager::RevokeGuiCompositeCandidate(
+    const KODI::VIDEO::GuiCompositeParticipantCandidate& candidate)
+{
+  return m_activeOutputTransactionCoordinator->RevokeGuiCandidate(candidate);
 }
 
 std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget>
@@ -1611,8 +1710,17 @@ void CColorManager::ScheduleQualifiedSdrTransition(
         }
         return qualification;
       };
+  std::function<void(const KODI::VIDEO::CurrentOutputAuthorizationCommand&, bool)>
+      idleCompletionHandler;
+  {
+    std::scoped_lock lock(m_idleSdrCompletionMutex);
+    idleCompletionHandler = m_idleSdrCompletionHandler;
+  }
+  const bool isCanonicalIdleSuccessor =
+      command.authorization.owner == KODI::VIDEO::OutputAuthorizationOwner::SYSTEM_NEUTRAL;
   const auto terminal = CWaylandActiveOutputPreNativeRestorationTaskBarrier::SdrTransitionTerminalHook{
-      [coordinator = m_activeOutputTransactionCoordinator, command](
+      [coordinator = m_activeOutputTransactionCoordinator, command, idleCompletionHandler,
+       isCanonicalIdleSuccessor](
           uint64_t ticketId, WaylandActivationMutationOutcome outcome,
           WaylandSdrTransitionCommitResult commit)
       {
@@ -1625,6 +1733,17 @@ void CColorManager::ScheduleQualifiedSdrTransition(
             commit.retirementAttemptRequired)
         {
           static_cast<void>(coordinator->RetryPendingRetirements());
+        }
+        if (isCanonicalIdleSuccessor && idleCompletionHandler)
+        {
+          const bool physicalCommitted =
+              outcome == WaylandActivationMutationOutcome::SDR_TRANSITION_PHYSICAL_SUCCESS &&
+              commit.status == WaylandSdrTransitionCommitStatus::COMMITTED;
+          CLog::LogF(LOGINFO,
+                     "OUTPUT-IDLE-SDR-SUCCESSOR state={} mailbox={} qualification={} ticket={}",
+                     physicalCommitted ? "PHYSICAL_COMPLETE" : "FAILED", command.mailboxGeneration,
+                     command.qualificationGeneration, ticketId);
+          idleCompletionHandler(command, physicalCommitted);
         }
       }};
   const auto status = m_restorationTaskBarrier->EnqueueNativeSdrTransition(
@@ -1698,7 +1817,8 @@ bool CColorManager::AttachCurrentImageDescriptionOnOwnerThread(
     return coordinator &&
            SameWaylandAuthoritativeActiveOutputIdentity(
                candidateIdentity, MakeWaylandAuthoritativeActiveOutputIdentity(qualification)) &&
-           coordinator->ValidateCandidateAdmission(candidateIdentity);
+           coordinator->ValidateCandidateAdmission(candidateIdentity) &&
+           coordinator->CanBeginImagePromotionWithGui(candidateIdentity.authorization);
   };
 
   const auto execution = ExecuteWaylandImageDescriptionActivation(
@@ -1709,7 +1829,11 @@ bool CColorManager::AttachCurrentImageDescriptionOnOwnerThread(
   const auto ticket = execution.ticketId != 0
                           ? m_activationMutationTicketTracker->GetSnapshot(execution.ticketId)
                           : std::nullopt;
-  CLog::Log(LOGDEBUG, "{}", FormatWaylandActivationTicketDiagnostic(execution, ticket));
+  // An activation ticket is a bounded physical transition, not a per-frame
+  // rendering event. Keep its exact terminal evidence visible at normal
+  // runtime log level so cold-start output authority can be diagnosed without
+  // relying on a debug-only capture.
+  CLog::Log(LOGINFO, "{}", FormatWaylandActivationTicketDiagnostic(execution, ticket));
 
   if (ticket)
   {
@@ -1728,6 +1852,27 @@ bool CColorManager::AttachCurrentImageDescriptionOnOwnerThread(
           candidate, currentQualification, lease);
       if (reserved == WaylandActiveOutputPromotionStatus::RESERVED)
       {
+        std::optional<KODI::VIDEO::GuiCompositePromotionLease> guiLease;
+        bool guiQualificationFailed{false};
+        if (const auto gui = m_activeOutputTransactionCoordinator->GetGuiParticipantSnapshot();
+            gui && gui->ready)
+        {
+          KODI::VIDEO::GuiCompositePromotionLease qualifiedGuiLease;
+          const auto guiStatus =
+              m_activeOutputTransactionCoordinator->QualifyReadyGuiPromotion(lease, qualifiedGuiLease);
+          if (guiStatus == KODI::VIDEO::GuiCompositeParticipantStatus::QUALIFIED ||
+              guiStatus == KODI::VIDEO::GuiCompositeParticipantStatus::DUPLICATE)
+          {
+            guiLease = std::move(qualifiedGuiLease);
+          }
+          else
+          {
+            // Native mutation already succeeded. Continue through transfer and
+            // provisional ownership, then fail closed through AbortPromotion
+            // so the exact image-description lifetime remains reconciled.
+            guiQualificationFailed = true;
+          }
+        }
         auto transferred = m_preparationOwner->TransferReadyForPromotion(preparation);
         if (transferred.IsTransferred())
         {
@@ -1741,7 +1886,7 @@ bool CColorManager::AttachCurrentImageDescriptionOnOwnerThread(
             const auto finalQualification =
                 m_activeOutputTransactionCoordinator->QualifyProvisionalPromotion(
                     lease, finalLogicalQualification);
-            if (!finalQualification.IsQualified())
+            if (!finalQualification.IsQualified() || guiQualificationFailed)
             {
               static_cast<void>(m_activeOutputTransactionCoordinator->AbortPromotion(lease));
               static_cast<void>(m_activeOutputTransactionCoordinator->RetryPendingRetirements());
@@ -1749,7 +1894,8 @@ bool CColorManager::AttachCurrentImageDescriptionOnOwnerThread(
             else
             {
               auto committed = m_activeOutputTransactionCoordinator->CommitPromotion(
-                  candidate, *finalQualification.qualification, execution.outcome);
+                  candidate, *finalQualification.qualification, execution.outcome,
+                  guiLease ? &*guiLease : nullptr);
               if (committed.status == WaylandActiveOutputPromotionStatus::COMMITTED)
               {
                 static_cast<void>(m_activeOutputTransactionCoordinator->RetryPendingRetirements());
@@ -1880,7 +2026,33 @@ bool CColorManager::SetHDR(const VideoPicture* videoPicture)
 
   if (!videoPicture)
   {
+    const auto output = GetCurrentOutputCapabilityQuerySnapshot();
+    const auto active = m_activeOutputTransactionCoordinator->GetSnapshot();
+    const auto pending = m_activeOutputTransactionCoordinator->GetPendingOutputSuccessor();
+    const auto gui = m_activeOutputTransactionCoordinator->GetGuiParticipantSnapshot();
+    CLog::LogF(
+        LOGINFO,
+        "WAYLAND-SDR-TEARDOWN native-unset begin surface={} output={}/{} status={} "
+        "activeState={} activeKind={} activeResource={} pendingKind={} pendingOutput={} "
+        "guiState={} guiActive={} guiCandidate={}",
+        static_cast<bool>(m_colorManagementSurface), output.outputGlobalName,
+        output.outputLifetimeGeneration, static_cast<int>(output.status),
+        active ? static_cast<int>(active->state) : -1,
+        active ? static_cast<int>(active->identity.kind) : -1,
+        active ? active->identity.GetPreparedResourceGeneration() : 0,
+        pending ? static_cast<int>(pending->kind) : -1,
+        pending ? static_cast<int>(pending->command.policy.desiredOutput.encoding) : -1,
+        gui ? static_cast<int>(gui->state) : -1,
+        gui && gui->active ? gui->active->resource.generation : 0,
+        gui && gui->ready ? gui->ready->resource.generation : 0);
     m_colorManagementSurface.unset_image_description();
+    const auto activeAfter = m_activeOutputTransactionCoordinator->GetSnapshot();
+    CLog::LogF(LOGINFO,
+               "WAYLAND-SDR-TEARDOWN native-unset issued activeState={} activeKind={} "
+               "activeResource={}",
+               activeAfter ? static_cast<int>(activeAfter->state) : -1,
+               activeAfter ? static_cast<int>(activeAfter->identity.kind) : -1,
+               activeAfter ? activeAfter->identity.GetPreparedResourceGeneration() : 0);
     return false;
   }
 
@@ -2015,27 +2187,15 @@ bool CColorManager::SetColorOutputSignal(const KODI::VIDEO::VideoOutputColorStat
 
 bool CColorManager::IsHDRDisplay() const
 {
-  const CHDRCapabilities caps = GetDisplayHDRCapabilities();
-  return caps.SupportsHDR10() || caps.SupportsHLG();
+  const DisplayCapabilityQuery query = QueryDisplayCapabilities();
+  return query.status == DisplayCapabilityQueryStatus::AVAILABLE &&
+         (query.capabilities.SupportsHDR10() || query.capabilities.SupportsHLG());
 }
 
-CHDRCapabilities CColorManager::GetDisplayHDRCapabilities() const
+DisplayCapabilityQuery CColorManager::QueryDisplayCapabilities() const
 {
-  CHDRCapabilities caps;
-  if (m_callbackState->IsFeatureSupported(
-          static_cast<uint32_t>(wayland::color_manager_v1_feature::parametric)) &&
-      m_callbackState->IsPrimariesSupported(
-          static_cast<uint32_t>(wayland::color_manager_v1_primaries::bt2020)))
-  {
-    if (m_callbackState->IsTransferSupported(
-            static_cast<uint32_t>(wayland::color_manager_v1_transfer_function::st2084_pq)))
-      caps.SetHDR10();
-
-    if (m_callbackState->IsTransferSupported(
-            static_cast<uint32_t>(wayland::color_manager_v1_transfer_function::hlg)))
-      caps.SetHLG();
-  }
-  return caps;
+  const WaylandColorCapabilityPublication publication = m_callbackState->GetPublication();
+  return MakeWaylandDisplayCapabilityQuery(publication);
 }
 
 WaylandColorCapabilityPublication CColorManager::GetColorCapabilityPublication() const
@@ -2164,9 +2324,9 @@ bool CColorManager::IsHDRDisplay() const
   return false;
 }
 
-CHDRCapabilities CColorManager::GetDisplayHDRCapabilities() const
+DisplayCapabilityQuery CColorManager::QueryDisplayCapabilities() const
 {
-  return {};
+  return {DisplayCapabilityQueryStatus::UNSUPPORTED};
 }
 
 WaylandColorCapabilityPublication CColorManager::GetColorCapabilityPublication() const
@@ -2188,9 +2348,15 @@ WaylandActivationMailboxSubmissionStatus CColorManager::SubmitSurfaceActivationM
 
 KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus
 CColorManager::SubmitCurrentOutputAuthorizationCommand(
-    const KODI::VIDEO::CurrentOutputAuthorizationCommand& /*command*/)
+    const KODI::VIDEO::CurrentOutputAuthorizationCommand& /*command*/,
+    bool /*requireGuiParticipant*/)
 {
   return KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus::UNAVAILABLE;
+}
+
+void CColorManager::SetCanonicalIdleSdrSuccessorCompletionHandler(
+    std::function<void(const KODI::VIDEO::CurrentOutputAuthorizationCommand&, bool)> /*handler*/)
+{
 }
 
 std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget>

@@ -184,6 +184,9 @@ struct GuiCompositePreparationProducerFacts
   float sdrReferenceWhiteNits{0.0F};
   std::optional<OutputColorRange> range;
   OutputPreparationSupport nativeHlg{OutputPreparationSupport::UNSUPPORTED};
+  // Exact backend GUI resource identity when this producer has a genuine
+  // modern resource. Zero remains the explicit legacy compatibility path.
+  uint64_t preparedResourceGeneration{0};
 
   [[nodiscard]] bool IsValid() const
   {
@@ -202,8 +205,9 @@ struct GuiCompositePreparationProducerFacts
   [[nodiscard]] bool operator==(const GuiCompositePreparationProducerFacts& other) const
   {
     return availability == other.availability && encoding == other.encoding &&
-           sdrReferenceWhiteNits == other.sdrReferenceWhiteNits && range == other.range &&
-           nativeHlg == other.nativeHlg;
+         sdrReferenceWhiteNits == other.sdrReferenceWhiteNits && range == other.range &&
+           nativeHlg == other.nativeHlg &&
+           preparedResourceGeneration == other.preparedResourceGeneration;
   }
 };
 
@@ -435,7 +439,8 @@ public:
       GuiCompositeEncoding encoding,
       float sdrReferenceWhiteNits,
       OutputColorRange range,
-      OutputPreparationSupport nativeHlg = OutputPreparationSupport::UNSUPPORTED)
+      OutputPreparationSupport nativeHlg = OutputPreparationSupport::UNSUPPORTED,
+      uint64_t preparedResourceGeneration = 0)
   {
     GuiCompositePreparationProducerFacts facts;
     facts.availability = OutputPreparationAvailability::AVAILABLE;
@@ -443,6 +448,7 @@ public:
     facts.sdrReferenceWhiteNits = sdrReferenceWhiteNits;
     facts.range = range;
     facts.nativeHlg = nativeHlg;
+    facts.preparedResourceGeneration = preparedResourceGeneration;
     return m_state.Publish(facts);
   }
 

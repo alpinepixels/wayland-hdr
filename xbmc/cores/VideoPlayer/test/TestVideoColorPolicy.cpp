@@ -156,6 +156,7 @@ DisplayColorCapabilities HdrDisplay()
 {
   DisplayColorCapabilities display;
   display.generation = 12;
+  display.capabilityQueryStatus = DisplayCapabilityQueryStatus::AVAILABLE;
   display.hdrEnabled = true;
   display.pqBt2020 = true;
   display.peakLuminanceNits = 1000.0F;
@@ -167,7 +168,15 @@ DisplayColorCapabilities SdrDisplay()
 {
   DisplayColorCapabilities display;
   display.generation = 12;
+  display.capabilityQueryStatus = DisplayCapabilityQueryStatus::AVAILABLE;
   return display;
+}
+
+DisplayCapabilityQuery AvailableQuery(CHDRCapabilities capabilities)
+{
+  DisplayCapabilityQuery query{DisplayCapabilityQueryStatus::AVAILABLE};
+  query.capabilities = capabilities;
+  return query;
 }
 
 VideoColorPolicySettings Settings()
@@ -210,6 +219,32 @@ TEST(TestVideoColorPolicyTransport, RejectIsFailClosedByDefault)
   const VideoColorPolicyResult policy;
   EXPECT_EQ(ValidateColorPolicyTransport(Source(VideoSourceClassification::HDR10), policy),
             ColorPolicyTransportStatus::VALID_REJECT);
+}
+
+TEST(TestVideoColorPolicy, UnknownDisplayCapabilityAuthorityFailsClosedExplicitly)
+{
+  auto unknown = HdrDisplay();
+  unknown.capabilityQueryStatus = DisplayCapabilityQueryStatus::UNKNOWN;
+  unknown.hdrEnabled = false;
+  unknown.pqBt2020 = false;
+  unknown.peakLuminanceNits.reset();
+  unknown.luminanceSource = HdrOutputLuminanceSource::NONE;
+
+  const auto result = Resolve(Source(VideoSourceClassification::HDR10), Renderer(), unknown);
+  EXPECT_EQ(result.disposition, PolicyDisposition::UNSUPPORTED);
+  EXPECT_EQ(result.reason, PolicyReason::DISPLAY_CAPABILITY_UNKNOWN);
+}
+
+TEST(TestVideoColorPolicy, AvailableFalseAndUnsupportedRemainDistinctFromUnknown)
+{
+  auto unavailable = SdrDisplay();
+  const auto availableResult = Resolve(Source(VideoSourceClassification::HDR10), Renderer(), unavailable);
+  EXPECT_NE(availableResult.reason, PolicyReason::DISPLAY_CAPABILITY_UNKNOWN);
+
+  unavailable.capabilityQueryStatus = DisplayCapabilityQueryStatus::UNSUPPORTED;
+  const auto unsupportedResult = Resolve(Source(VideoSourceClassification::HDR10), Renderer(), unavailable);
+  EXPECT_NE(unsupportedResult.reason, PolicyReason::DISPLAY_CAPABILITY_UNKNOWN);
+  EXPECT_EQ(unsupportedResult.reason, availableResult.reason);
 }
 
 TEST(TestVideoColorPolicyTransport, NumericDiagnosticsDistinguishRejectFromInvalidSemantics)
@@ -976,14 +1011,15 @@ TEST(TestVideoColorPolicy, CapabilityAdapterDoesNotInferNativeHlg)
   capabilities.SetHDR10Plus();
   capabilities.SetDolbyVision();
 
-  auto snapshot = MakeDisplayColorCapabilities(capabilities, 42, true);
+  auto snapshot = MakeDisplayColorCapabilities(AvailableQuery(capabilities), 42, true);
   EXPECT_TRUE(snapshot.pqBt2020);
   EXPECT_EQ(snapshot.hlg, HlgOutputCapability::NONE);
   EXPECT_TRUE(snapshot.hdr10Plus);
   EXPECT_TRUE(snapshot.nativeDolbyVision);
 
   snapshot =
-      MakeDisplayColorCapabilities(capabilities, 43, true, HlgOutputCapability::NATIVE_END_TO_END,
+      MakeDisplayColorCapabilities(AvailableQuery(capabilities), 43, true,
+                                   HlgOutputCapability::NATIVE_END_TO_END,
                                    750.0F, 0.005F, HdrOutputLuminanceSource::ACTIVE_DISPLAY);
   EXPECT_EQ(snapshot.hlg, HlgOutputCapability::NATIVE_END_TO_END);
   EXPECT_EQ(snapshot.generation, 43U);

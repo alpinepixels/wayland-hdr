@@ -132,9 +132,10 @@ void CRendererShaders::RenderImpl(CD3DTexture& target, CRect& sourceRect, CPoint
     ReorderDrawPoints(CRect(destPoints[0], destPoints[2]), destPoints);
 }
 
-void CRendererShaders::CheckVideoParameters()
+void CRendererShaders::CheckVideoParameters(
+    const KODI::VIDEO::WindowsColorExecutionPlan* executionPlan)
 {
-  __super::CheckVideoParameters();
+  __super::CheckVideoParameters(executionPlan);
 
   CRenderBuffer* buf = m_renderBuffers[m_iBufferIndex];
   if (buf->primaries != m_srcPrimaries)
@@ -155,7 +156,7 @@ void CRendererShaders::UpdateVideoFilters()
 
     AVColorPrimaries dstPrimaries = AVCOL_PRI_BT709;
 
-    if (DX::Windowing()->IsHDROutput() &&
+    if (ActualRenderAsHDR() &&
         (m_srcPrimaries == AVCOL_PRI_BT709 || m_srcPrimaries == AVCOL_PRI_BT2020))
       dstPrimaries = m_srcPrimaries;
 

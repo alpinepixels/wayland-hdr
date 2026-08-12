@@ -330,9 +330,9 @@ std::unique_ptr<WINDOWING::IOSScreenSaver> CWinSystemAndroid::GetOSScreenSaverIm
   return ret;
 }
 
-CHDRCapabilities CWinSystemAndroid::GetDisplayHDRCapabilities() const
+DisplayCapabilityQuery CWinSystemAndroid::QueryDisplayCapabilities() const
 {
-  return CAndroidUtils::GetDisplayHDRCapabilities();
+  return CAndroidUtils::QueryDisplayCapabilities();
 }
 
 float CWinSystemAndroid::GetGuiSdrPeakLuminance() const

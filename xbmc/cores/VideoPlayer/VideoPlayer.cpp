@@ -91,6 +91,12 @@ private:
 
 struct CVideoPlayer::PlatformAuthorityInvalidationRegistration
 {
+  struct IdleSdrCompletionState
+  {
+    std::mutex mutex;
+    CRenderManager* manager{nullptr};
+  };
+
   KODI::CSignalRegistration registration;
   std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget> preparingResourceOwner;
   std::optional<KODI::VIDEO::VideoAuthorityDeferredRegistrationToken>
@@ -112,6 +118,7 @@ struct CVideoPlayer::PlatformAuthorityInvalidationRegistration
       imageDescriptionPreparationPlatform;
   std::shared_ptr<KODI::VIDEO::IOutputImageDescriptionPreparationCommitter>
       imageDescriptionPreparationCommitter;
+  std::shared_ptr<IdleSdrCompletionState> idleSdrCompletionState;
 };
 
 #include <algorithm>
@@ -969,16 +976,43 @@ CVideoPlayer::CVideoPlayer(IPlayerCallback& callback)
       imageDescriptionPreparationPlatform->SetCommitter(committer);
       m_renderManager.SetOutputImageDescriptionPreparationPlatform(
           imageDescriptionPreparationPlatform);
+      auto idleSdrCompletionState =
+          std::make_shared<PlatformAuthorityInvalidationRegistration::IdleSdrCompletionState>();
+      idleSdrCompletionState->manager = &m_renderManager;
+      system->SetCanonicalIdleSdrSuccessorCompletionHandler(
+          [state = std::weak_ptr<PlatformAuthorityInvalidationRegistration::IdleSdrCompletionState>{
+               idleSdrCompletionState}](
+              const KODI::VIDEO::CurrentOutputAuthorizationCommand& command, bool physicalSuccess)
+          {
+            if (const auto locked = state.lock())
+            {
+              std::scoped_lock lock(locked->mutex);
+              if (locked->manager)
+                locked->manager->CompleteCanonicalIdleSdrSuccessor(command, physicalSuccess);
+            }
+          });
       m_platformAuthorityInvalidationRegistration->imageDescriptionPreparationPlatform =
           std::move(imageDescriptionPreparationPlatform);
       m_platformAuthorityInvalidationRegistration->imageDescriptionPreparationCommitter =
           std::move(committer);
+      m_platformAuthorityInvalidationRegistration->idleSdrCompletionState =
+          std::move(idleSdrCompletionState);
     }
   }
 }
 
 CVideoPlayer::~CVideoPlayer()
 {
+  if (m_platformAuthorityInvalidationRegistration &&
+      m_platformAuthorityInvalidationRegistration->idleSdrCompletionState)
+  {
+    std::scoped_lock lock(m_platformAuthorityInvalidationRegistration->idleSdrCompletionState->mutex);
+    m_platformAuthorityInvalidationRegistration->idleSdrCompletionState->manager = nullptr;
+  }
+
+  if (auto system = CServiceBroker::GetWinSystem(); system != nullptr)
+    system->SetCanonicalIdleSdrSuccessorCompletionHandler({});
+
   if (m_platformAuthorityInvalidationRegistration)
   {
     CLog::LogF(LOGDEBUG, "PLATFORM-AUTHORITY video signal registration reset");
@@ -1160,6 +1194,16 @@ bool CVideoPlayer::CloseFile(bool reopen)
   {
     StopThread();
     rendererShutdownComplete = m_renderManager.UnInit(CRenderManager::ProducersQuiesced{});
+  }
+
+  // Presentation admission is closed and renderer-owned resources have been
+  // reconciled. Restore canonical idle SDR with the existing exact output
+  // command transport: this is system-neutral output authority, not a fake
+  // VideoPicture or a compatibility SetHDR(false) policy decision.
+  if (rendererShutdownComplete && !m_renderManager.RequestCanonicalIdleSdrSuccessor())
+  {
+    CLog::Log(LOGWARNING,
+              "OUTPUT-IDLE-SDR-SUCCESSOR state=FAILED reason=platform-or-snapshot-unavailable");
   }
 
   m_Edl.Clear();

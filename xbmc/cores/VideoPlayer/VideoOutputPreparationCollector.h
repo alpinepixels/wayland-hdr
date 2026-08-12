@@ -82,6 +82,9 @@ struct GuiCompositePreparationPublication
   float sdrReferenceWhiteNits{0.0F};
   std::optional<OutputColorRange> range;
   OutputPreparationSupport nativeHlg{OutputPreparationSupport::UNSUPPORTED};
+  // Exact backend GUI resource identity for modern GUI preparation. Zero is
+  // only the explicit legacy compatibility publication.
+  uint64_t preparedResourceGeneration{0};
 };
 
 enum class OutputPreparationPublicationStatus
@@ -152,7 +155,8 @@ public:
   [[nodiscard]] VideoOutputPreparationResult Prepare(
       const OutputPresentationAuthorization& authorization,
       const VideoOutputColorState& desiredOutput,
-      uint64_t executionContextGeneration) const;
+      uint64_t executionContextGeneration,
+      std::optional<OutputEnvironmentSnapshot> outputEnvironment = std::nullopt) const;
 
   // Exact frame qualification for command construction. This intentionally
   // checks only the render-target authority; surface/metadata/gui lifetimes are

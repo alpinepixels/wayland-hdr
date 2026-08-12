@@ -67,6 +67,10 @@ public:
   bool Hide() override;
   bool HasCursor() override;
   bool Show(bool raise = true) override;
+  DisplayCapabilityQuery QueryDisplayCapabilities() const override
+  {
+    return {DisplayCapabilityQueryStatus::UNSUPPORTED};
+  }
   unsigned int GetScreenId(const std::string& screen) override;
   void MoveToScreen(unsigned int screenIdx) override;
   void OnMove(int x, int y) override;

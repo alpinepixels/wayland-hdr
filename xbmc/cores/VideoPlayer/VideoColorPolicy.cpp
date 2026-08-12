@@ -541,6 +541,9 @@ VideoColorPolicyResult ResolveVideoColorPolicy(const VideoColorPolicyInput& inpu
       settings.toneMapParameter <= 0.0F)
     return RejectResult(source, renderer, display, settings, PolicyDisposition::INVALID_INPUT,
                         PolicyReason::INVALID_SETTINGS_GENERATION);
+  if (display.capabilityQueryStatus == DisplayCapabilityQueryStatus::UNKNOWN)
+    return RejectResult(source, renderer, display, settings, PolicyDisposition::UNSUPPORTED,
+                        PolicyReason::DISPLAY_CAPABILITY_UNKNOWN);
 
   if (source.classification == VideoSourceClassification::CONTRADICTORY)
     return RejectResult(source, renderer, display, settings, PolicyDisposition::UNSUPPORTED,
@@ -944,7 +947,7 @@ VideoColorPolicyResult ResolveVideoColorPolicy(const VideoColorPolicyInput& inpu
                       PolicyReason::INVALID_SOURCE);
 }
 
-DisplayColorCapabilities MakeDisplayColorCapabilities(const CHDRCapabilities& capabilities,
+DisplayColorCapabilities MakeDisplayColorCapabilities(const DisplayCapabilityQuery& query,
                                                       uint64_t generation,
                                                       bool hdrEnabled,
                                                       HlgOutputCapability verifiedHlgOutput,
@@ -954,11 +957,12 @@ DisplayColorCapabilities MakeDisplayColorCapabilities(const CHDRCapabilities& ca
 {
   DisplayColorCapabilities snapshot;
   snapshot.generation = generation;
-  snapshot.hdrEnabled = hdrEnabled;
-  snapshot.pqBt2020 = capabilities.SupportsHDR10();
-  snapshot.hlg = capabilities.SupportsHLG() ? verifiedHlgOutput : HlgOutputCapability::NONE;
-  snapshot.hdr10Plus = capabilities.SupportsHDR10Plus();
-  snapshot.nativeDolbyVision = capabilities.SupportsDolbyVision();
+  snapshot.capabilityQueryStatus = query.status;
+  snapshot.hdrEnabled = query.status == DisplayCapabilityQueryStatus::AVAILABLE && hdrEnabled;
+  snapshot.pqBt2020 = query.capabilities.SupportsHDR10();
+  snapshot.hlg = query.capabilities.SupportsHLG() ? verifiedHlgOutput : HlgOutputCapability::NONE;
+  snapshot.hdr10Plus = query.capabilities.SupportsHDR10Plus();
+  snapshot.nativeDolbyVision = query.capabilities.SupportsDolbyVision();
   snapshot.minimumLuminanceNits = minimumLuminanceNits;
   snapshot.peakLuminanceNits = peakLuminanceNits;
   snapshot.luminanceSource = peakLuminanceNits ? luminanceSource : HdrOutputLuminanceSource::NONE;

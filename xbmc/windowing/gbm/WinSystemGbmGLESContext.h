@@ -44,7 +44,7 @@ public:
 
   // GUI compositing for HDR
   bool SetGuiCompositing(int colorTransfer) override;
-  bool BeginGuiComposite(bool guiWillRender) override;
+  GuiCompositeRenderDisposition BeginGuiComposite(bool guiWillRender) override;
   void EndGuiComposite() override;
   void CompositeGui() override;
   bool IsHdrComposite() const override { return m_guiCompositing; }

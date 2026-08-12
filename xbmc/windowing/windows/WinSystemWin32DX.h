@@ -72,7 +72,7 @@ public:
   bool IsHDRDisplay() override;
   HDR_STATUS ToggleHDR() override;
   HDR_STATUS GetOSHDRStatus() override;
-  CHDRCapabilities GetDisplayHDRCapabilities() const override;
+  DisplayCapabilityQuery QueryDisplayCapabilities() const override;
 
   // HDR support
   bool IsHDROutput() const;
@@ -96,4 +96,3 @@ protected:
 
   HMODULE m_hDriverModule;
 };
-

@@ -130,6 +130,22 @@ CurrentOutputAuthorizationCommand CurrentOutputCommand(
   return command;
 }
 
+KODI::VIDEO::GuiCompositePreparationRequest GuiRequest(
+    const CurrentOutputAuthorizationCommand& command)
+{
+  KODI::VIDEO::OutputEnvironmentSnapshot environment;
+  environment.displayQuery.status = DisplayCapabilityQueryStatus::AVAILABLE;
+  environment.rangeStatus = KODI::VIDEO::OutputEnvironmentFactStatus::AVAILABLE;
+  environment.range = OutputColorRange::FULL;
+  environment.guiReferenceWhiteStatus = KODI::VIDEO::OutputEnvironmentFactStatus::AVAILABLE;
+  environment.guiReferenceWhiteNits = 203.0F;
+  environment.guiReferenceWhiteProvenance = KODI::VIDEO::GuiReferenceWhiteProvenance::USER_POLICY;
+  environment.displayGeneration = command.authorization.displayGeneration;
+  environment.settingsGeneration = command.authorization.settingsGeneration;
+  return {command.authorization, environment,
+          {KODI::VIDEO::GuiCompositeEncoding::SDR_IN_PQ, 203.0F, OutputColorRange::FULL}};
+}
+
 void QualifyActiveCandidate(CWaylandActiveOutputAuthorityTarget& target,
                             const WaylandActivationReceiverQualification& qualification)
 {
@@ -525,6 +541,89 @@ TEST(TestWaylandActiveOutputAuthorityTarget,
 }
 
 TEST(TestWaylandActiveOutputAuthorityTarget,
+     InitialHdrSuccessorWithoutGuiPreparationDoesNotRequireGuiParticipant)
+{
+  CWaylandActiveOutputTransactionCoordinator coordinator;
+  const auto command = CurrentOutputCommand(2, 11, 1, OutputEncoding::PQ_BT2020);
+
+  ASSERT_TRUE(command.IsTransportValid());
+  EXPECT_FALSE(command.guiPreparation);
+  EXPECT_FALSE(command.RequiresGuiParticipant());
+  EXPECT_EQ(coordinator.SubmitPendingOutputSuccessor(command, command.RequiresGuiParticipant()),
+            WaylandPendingOutputSuccessorStatus::ACCEPTED);
+  EXPECT_FALSE(coordinator.GetGuiParticipantSnapshot());
+
+  // Requiring an absent participant remains fail-closed. The production
+  // bridge must therefore derive this requirement from the exact command.
+  CWaylandActiveOutputTransactionCoordinator rejectingCoordinator;
+  EXPECT_EQ(rejectingCoordinator.SubmitPendingOutputSuccessor(command, true),
+            WaylandPendingOutputSuccessorStatus::INVALID);
+}
+
+TEST(TestWaylandActiveOutputAuthorityTarget,
+     GuiPreparingRequestIsBoundToPendingOutputWithoutPhysicalPromotionAuthority)
+{
+  CWaylandActiveOutputTransactionCoordinator coordinator;
+  auto command = CurrentOutputCommand(2, 11, 1, OutputEncoding::PQ_BT2020);
+  command.guiPreparation = GuiRequest(command);
+  ASSERT_EQ(coordinator.SubmitPendingOutputSuccessor(command, true),
+            WaylandPendingOutputSuccessorStatus::ACCEPTED);
+
+  const auto snapshot = coordinator.GetGuiParticipantSnapshot();
+  ASSERT_TRUE(snapshot);
+  EXPECT_EQ(snapshot->state, KODI::VIDEO::GuiCompositeParticipantState::PREPARING);
+  ASSERT_TRUE(snapshot->preparing);
+  EXPECT_FALSE(snapshot->active);
+  EXPECT_TRUE(snapshot->retiring.empty());
+
+  auto newer = CurrentOutputCommand(3, 12, 2, OutputEncoding::PQ_BT2020);
+  ASSERT_EQ(coordinator.SubmitPendingOutputSuccessor(newer),
+            WaylandPendingOutputSuccessorStatus::ACCEPTED);
+  EXPECT_FALSE(coordinator.GetGuiParticipantSnapshot());
+  EXPECT_EQ(coordinator.RequestGuiCandidate(*command.guiPreparation),
+            KODI::VIDEO::GuiCompositeParticipantStatus::STALE);
+}
+
+TEST(TestWaylandActiveOutputAuthorityTarget,
+     EquivalentFrameSuccessorRequalifiesReadyGuiWithoutResourceChurn)
+{
+  CWaylandActiveOutputTransactionCoordinator coordinator;
+  auto first = CurrentOutputCommand(2, 11, 1, OutputEncoding::PQ_BT2020);
+  first.guiPreparation = GuiRequest(first);
+  ASSERT_EQ(coordinator.SubmitPendingOutputSuccessor(first, true),
+            WaylandPendingOutputSuccessorStatus::ACCEPTED);
+  ASSERT_EQ(coordinator.ReportGuiCandidatePreparation(
+                *first.guiPreparation, KODI::VIDEO::GuiCompositeBackendPreparationResult::READY,
+                KODI::VIDEO::GuiCompositeResourceIdentity{71}),
+            KODI::VIDEO::GuiCompositeParticipantStatus::READY);
+
+  // Per-frame presentation and render-request identity may advance while the
+  // output environment and immutable GUI contract remain physically equal.
+  // That successor must adopt the exact READY bundle rather than revoke it
+  // merely because its authorization sequence differs.
+  auto second = CurrentOutputCommand(3, 12, 1, OutputEncoding::PQ_BT2020);
+  second.guiPreparation = GuiRequest(second);
+  ASSERT_NE(first.authorization.identity.sequence, second.authorization.identity.sequence);
+  ASSERT_NE(first.authorization.handle, second.authorization.handle);
+  ASSERT_EQ(coordinator.SubmitPendingOutputSuccessor(second, true),
+            WaylandPendingOutputSuccessorStatus::ACCEPTED);
+
+  const auto snapshot = coordinator.GetGuiParticipantSnapshot();
+  ASSERT_TRUE(snapshot);
+  ASSERT_TRUE(snapshot->ready);
+  EXPECT_EQ(snapshot->state, KODI::VIDEO::GuiCompositeParticipantState::READY);
+  EXPECT_EQ(snapshot->ready->resource.generation, 71U);
+  EXPECT_EQ(snapshot->ready->request.authorization.identity.sequence, 3U);
+  EXPECT_TRUE(snapshot->retiring.empty());
+
+  // A late backend result carrying the superseded exact request cannot mutate
+  // the retained bundle after it has been requalified for the successor.
+  EXPECT_EQ(coordinator.ReportGuiCandidatePreparation(
+                *first.guiPreparation, KODI::VIDEO::GuiCompositeBackendPreparationResult::FAILED),
+            KODI::VIDEO::GuiCompositeParticipantStatus::STALE);
+}
+
+TEST(TestWaylandActiveOutputAuthorityTarget,
      StalePendingSuccessorPreflightDoesNotMutateTheCurrentCommand)
 {
   CWaylandActiveOutputTransactionCoordinator coordinator;
@@ -745,16 +844,14 @@ TEST(TestWaylandActivationMailboxAuthorityTarget,
 }
 
 TEST(TestWaylandActivationMailboxAuthorityTarget,
-     AbortBeforeNativeIsLimitedToNonCandidateOutputMutations)
+     AbortBeforeNativeTerminatesCandidateAndOutputMutationsWithoutPhysicalFailure)
 {
   CWaylandActivationMutationTicketTracker tracker;
   const auto candidate = tracker.Claim(TicketQualification());
   ASSERT_EQ(tracker.BeginMutation(candidate.ticketId).outcome,
             WaylandActivationMutationOutcome::MUTATION_BEGUN);
   EXPECT_EQ(tracker.AbortBeforeNative(candidate.ticketId).outcome,
-            WaylandActivationMutationOutcome::STALE);
-  EXPECT_EQ(tracker.Complete(candidate.ticketId, true).outcome,
-            WaylandActivationMutationOutcome::AUTHORITATIVE_SUCCESS);
+            WaylandActivationMutationOutcome::ABORTED_BEFORE_MUTATION);
 
   const auto restoration =
       tracker.ClaimRestoration(WaylandActivationMutationOperation::HDR_LKG_RESTORATION);
@@ -1219,13 +1316,16 @@ TEST(TestWaylandActivationMailboxAuthorityTarget,
   const auto r = ExecuteWaylandImageDescriptionActivation(
       h.Providers(), h.preparation, tracker, true, [&]() { ++nativeCount; return true; }, hooks);
   EXPECT_NE(r.ticketId, 0U);
-  EXPECT_EQ(r.outcome, WaylandActivationMutationOutcome::MUTATION_FAILED);
+  EXPECT_EQ(r.outcome, WaylandActivationMutationOutcome::ABORTED_BEFORE_MUTATION);
   EXPECT_FALSE(r.nativeInvoked);
   EXPECT_FALSE(r.nativeSucceeded);
   EXPECT_EQ(nativeCount, 0U);
   const auto ticket = tracker.GetSnapshot(r.ticketId);
   ASSERT_TRUE(ticket);
   EXPECT_EQ(ticket->state, WaylandActivationMutationTicketState::COMPLETE);
+  ASSERT_TRUE(ticket->terminalOutcome);
+  EXPECT_EQ(*ticket->terminalOutcome,
+            WaylandActivationMutationOutcome::ABORTED_BEFORE_MUTATION);
 }
 
 TEST(TestWaylandActivationMailboxAuthorityTarget, ExecutionHelperNormalPathIsAuthoritativeSuccess)

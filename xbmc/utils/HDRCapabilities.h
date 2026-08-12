@@ -8,6 +8,15 @@
 
 #pragma once
 
+#include <optional>
+
+enum class DisplayCapabilityQueryStatus
+{
+  AVAILABLE,
+  UNKNOWN,
+  UNSUPPORTED,
+};
+
 class CHDRCapabilities
 {
 public:
@@ -29,4 +38,21 @@ private:
   bool m_hlg = false;
   bool m_hdr10_plus = false;
   bool m_dolby_vision = false;
+};
+
+// The query status is authority, not a capability bit. In particular, an AVAILABLE
+// result with every HDR bit clear is distinct from an unavailable query or from a
+// backend that deliberately does not implement this contract.
+struct DisplayCapabilityQuery
+{
+  constexpr DisplayCapabilityQuery() = default;
+  constexpr DisplayCapabilityQuery(DisplayCapabilityQueryStatus queryStatus)
+    : status(queryStatus)
+  {
+  }
+
+  DisplayCapabilityQueryStatus status{DisplayCapabilityQueryStatus::UNKNOWN};
+  CHDRCapabilities capabilities;
+  std::optional<float> minimumLuminanceNits;
+  std::optional<float> peakLuminanceNits;
 };

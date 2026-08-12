@@ -346,7 +346,8 @@ bool CSystemGUIInfo::GetLabel(std::string& value,
         // Assumes HDR10 minimum requirement for HDR
         std::string types = "HDR10";
 
-        const CHDRCapabilities caps = CServiceBroker::GetWinSystem()->GetDisplayHDRCapabilities();
+        const CHDRCapabilities caps =
+            CServiceBroker::GetWinSystem()->QueryDisplayCapabilities().capabilities;
 
         if (caps.SupportsHLG())
           types += ", HLG";

@@ -41,7 +41,8 @@ public:
 protected:
   explicit CRendererDXVA(CVideoSettings& videoSettings);
 
-  void CheckVideoParameters() override;
+  void CheckVideoParameters(
+      const KODI::VIDEO::WindowsColorExecutionPlan* executionPlan) override;
   void RenderImpl(CD3DTexture& target, CRect& sourceRect, CPoint(&destPoints)[4], uint32_t flags) override;
   CRenderBuffer* CreateBuffer() override;
   virtual std::string GetRenderMethodDebugInfo() const;

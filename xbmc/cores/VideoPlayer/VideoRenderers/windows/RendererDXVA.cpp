@@ -168,9 +168,10 @@ bool CRendererDXVA::NeedBuffer(int idx)
   return false;
 }
 
-void CRendererDXVA::CheckVideoParameters()
+void CRendererDXVA::CheckVideoParameters(
+    const KODI::VIDEO::WindowsColorExecutionPlan* executionPlan)
 {
-  __super::CheckVideoParameters();
+  __super::CheckVideoParameters(executionPlan);
 
   CRenderBuffer* buf = m_renderBuffers[m_iBufferIndex];
   if (m_enumerator)

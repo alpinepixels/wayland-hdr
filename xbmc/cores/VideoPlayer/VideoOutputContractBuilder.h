@@ -6,8 +6,10 @@
 #pragma once
 
 #include "VideoOutputCoordinator.h"
+#include "VideoGuiCompositeParticipant.h"
 
 #include <cstdint>
+#include <optional>
 
 namespace KODI::VIDEO
 {
@@ -60,6 +62,7 @@ struct GuiCompositePreparation
   float sdrReferenceWhiteNits{0.0F};
   OutputColorRange range{OutputColorRange::FULL};
   OutputPreparationSupport nativeHlg{OutputPreparationSupport::UNSUPPORTED};
+  uint64_t preparedResourceGeneration{0};
 };
 
 struct VideoOutputAdapterPreparation
@@ -76,6 +79,9 @@ struct VideoOutputPolicyContract
   uint64_t rendererGeneration{0};
   uint64_t displayGeneration{0};
   uint64_t settingsGeneration{0};
+  // Present only for the modern output-authority path. It carries the one
+  // query/policy snapshot used by both video and GUI contract construction.
+  std::optional<OutputEnvironmentSnapshot> outputEnvironment;
 };
 
 struct VideoOutputContractGenerations
@@ -89,6 +95,7 @@ struct VideoOutputContractGenerations
   uint64_t renderTargetAdapterGeneration{0};
   uint64_t executionContextGeneration{0};
   uint64_t guiAdapterGeneration{0};
+  uint64_t guiPreparedResourceGeneration{0};
 };
 
 enum class VideoOutputContractBuildStatus
@@ -105,6 +112,8 @@ enum class VideoOutputContractBuildStatus
   STATIC_METADATA_UNSUPPORTED,
   NATIVE_HLG_PATH_UNPROVEN,
   INCOHERENT_RANGE,
+  UNAVAILABLE_OUTPUT_ENVIRONMENT,
+  INCOHERENT_GUI_ENVIRONMENT,
 };
 
 struct VideoOutputContractBuildResult
@@ -122,5 +131,14 @@ BuildOutputImageDescriptionPreparationContract(const VideoOutputColorState& outp
 
 [[nodiscard]] VideoOutputContractBuildResult BuildVideoOutputContracts(
     const VideoOutputPolicyContract& policy, const VideoOutputAdapterPreparation& preparation);
+
+// The modern GUI bridge receives this only after the video contract and the
+// GUI contract were built from one immutable OutputEnvironmentSnapshot. This
+// function creates logical preparation authority; it never assigns a backend
+// GUI resource identity or reports READY.
+[[nodiscard]] std::optional<GuiCompositePreparationRequest> BuildGuiCompositePreparationRequest(
+    const OutputPresentationAuthorization& authorization,
+    const VideoOutputPolicyContract& policy,
+    const VideoOutputAdapterPreparation& preparation);
 
 } // namespace KODI::VIDEO

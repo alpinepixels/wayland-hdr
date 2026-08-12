@@ -20,6 +20,7 @@ VideoColorPolicySnapshots Candidate()
 {
   VideoColorPolicySnapshots candidate;
   candidate.renderer.sourceImport = SourceImportCapability::PROGRESSIVE_IMPORTABLE;
+  candidate.display.capabilityQueryStatus = DisplayCapabilityQueryStatus::AVAILABLE;
   candidate.display.pqBt2020 = true;
   candidate.settings.toneMapMethod = VideoToneMapMethod::REINHARD;
   candidate.settings.toneMapParameter = 0.75F;
@@ -233,7 +234,9 @@ TEST(TestVideoColorPolicySnapshots, ConservativePqDisplayPublishesNamedTargetPea
 {
   CHDRCapabilities capabilities;
   capabilities.SetHDR10();
-  const auto display = MakeConservativeDisplayColorCapabilities(capabilities, true);
+  DisplayCapabilityQuery query{DisplayCapabilityQueryStatus::AVAILABLE};
+  query.capabilities = capabilities;
+  const auto display = MakeConservativeDisplayColorCapabilities(query, true);
   ASSERT_TRUE(display.peakLuminanceNits);
   EXPECT_FLOAT_EQ(*display.peakLuminanceNits, CONSERVATIVE_PLATFORM_HDR10_PEAK_LUMINANCE_NITS);
   EXPECT_FALSE(display.minimumLuminanceNits);
@@ -254,6 +257,23 @@ TEST(TestVideoColorPolicySnapshots, DisplayLuminanceChangeAdvancesOnlyDisplayGen
   EXPECT_EQ(changed.renderer.generation, initial.renderer.generation);
   EXPECT_EQ(changed.display.generation, initial.display.generation + 1);
   EXPECT_EQ(changed.settings.generation, initial.settings.generation);
+}
+
+TEST(TestVideoColorPolicySnapshots, CapabilityAuthorityStatusChangesDisplayGeneration)
+{
+  VideoColorPolicySnapshotOwner owner;
+  auto candidate = Candidate();
+  candidate.display.capabilityQueryStatus = DisplayCapabilityQueryStatus::UNKNOWN;
+  candidate.display.pqBt2020 = false;
+  const auto unknown = owner.Publish(candidate);
+
+  candidate.display.capabilityQueryStatus = DisplayCapabilityQueryStatus::AVAILABLE;
+  const auto availableFalse = owner.Publish(candidate);
+  EXPECT_EQ(availableFalse.display.generation, unknown.display.generation + 1);
+
+  candidate.display.pqBt2020 = true;
+  const auto availableTrue = owner.Publish(candidate);
+  EXPECT_EQ(availableTrue.display.generation, availableFalse.display.generation + 1);
 }
 
 TEST(TestVideoColorPolicySnapshots, ComponentsAdvanceIndependentlyAndAtomically)
@@ -338,7 +358,9 @@ TEST(TestVideoColorPolicySnapshots, ConservativeDisplayAdapterDoesNotOverclaimNa
   capabilities.SetHDR10Plus();
   capabilities.SetDolbyVision();
 
-  const auto display = MakeConservativeDisplayColorCapabilities(capabilities, true);
+  DisplayCapabilityQuery query{DisplayCapabilityQueryStatus::AVAILABLE};
+  query.capabilities = capabilities;
+  const auto display = MakeConservativeDisplayColorCapabilities(query, true);
   EXPECT_TRUE(display.hdrEnabled);
   EXPECT_TRUE(display.pqBt2020);
   EXPECT_EQ(display.hlg, HlgOutputCapability::NONE);

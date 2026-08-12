@@ -41,6 +41,10 @@ public:
   bool SetFullScreen(bool fullScreen, RESOLUTION_INFO& res, bool blankOtherDisplays) override;
   void UpdateResolutions() override;
   bool CanDoWindowed() override { return false; }
+  DisplayCapabilityQuery QueryDisplayCapabilities() const override
+  {
+    return {DisplayCapabilityQueryStatus::UNSUPPORTED};
+  }
 
   void ShowOSMouse(bool show) override {}
   bool HasCursor() override;
@@ -94,4 +98,3 @@ private:
   int m_internalTouchscreenResolutionWidth = -1;
   int m_internalTouchscreenResolutionHeight = -1;
 };
-

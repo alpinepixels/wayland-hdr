@@ -852,9 +852,16 @@ void CApplication::Render()
 
   // render gui layer
   const bool guiWillRender = appPower->GetRenderGUI() && !m_skipGuiRender;
-  bool compositing = CServiceBroker::GetWinSystem()->BeginGuiComposite(guiWillRender);
+  const auto guiCompositeDisposition =
+      CServiceBroker::GetWinSystem()->BeginGuiComposite(guiWillRender);
+  const bool compositing = guiCompositeDisposition == GuiCompositeRenderDisposition::COMPOSITED;
+  // A modern output contract may be authoritative before its exact GUI
+  // resource is ACTIVE. Direct default-framebuffer rendering would apply
+  // stale GUI semantics to the new output, so wait for the exact resource.
+  const bool renderGui = guiWillRender &&
+                         guiCompositeDisposition != GuiCompositeRenderDisposition::BLOCKED;
 
-  if (guiWillRender)
+  if (renderGui)
   {
     if (CServiceBroker::GetWinSystem()->GetGfxContext().GetStereoMode() != RenderStereoMode::OFF)
     {

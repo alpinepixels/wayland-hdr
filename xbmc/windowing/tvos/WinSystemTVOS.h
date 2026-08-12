@@ -54,6 +54,10 @@ public:
   int GetBufferAge() override { return 3; }
   void UpdateResolutions() override;
   bool CanDoWindowed() override { return false; }
+  DisplayCapabilityQuery QueryDisplayCapabilities() const override
+  {
+    return {DisplayCapabilityQueryStatus::UNSUPPORTED};
+  }
 
   void ShowOSMouse(bool show) override {}
   bool HasCursor() override;

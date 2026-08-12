@@ -177,6 +177,21 @@ CurrentOutputAuthorizationCommand HdrOutputCommand(
   return command;
 }
 
+GuiCompositePreparationRequest GuiRequest(const OutputPresentationAuthorization& authorization)
+{
+  OutputEnvironmentSnapshot environment;
+  environment.displayQuery.status = DisplayCapabilityQueryStatus::AVAILABLE;
+  environment.rangeStatus = OutputEnvironmentFactStatus::AVAILABLE;
+  environment.range = OutputColorRange::FULL;
+  environment.guiReferenceWhiteStatus = OutputEnvironmentFactStatus::AVAILABLE;
+  environment.guiReferenceWhiteNits = 203.0F;
+  environment.guiReferenceWhiteProvenance = GuiReferenceWhiteProvenance::USER_POLICY;
+  environment.displayGeneration = authorization.displayGeneration;
+  environment.settingsGeneration = authorization.settingsGeneration;
+  return {authorization, environment,
+          {GuiCompositeEncoding::SDR_IN_PQ, 203.0F, OutputColorRange::FULL}};
+}
+
 OutputImageDescriptionPreparationCommand PhysicalCommand(
     const CurrentOutputAuthorizationCommand& command, uint64_t requestGeneration)
 {
@@ -398,8 +413,18 @@ TEST(TestWaylandImageDescriptionPreparationOwner,
   ASSERT_TRUE(HasSameOutputImageDescriptionPhysicalPreparation(physicalA, physicalB));
   ASSERT_EQ(coordinator.SubmitPendingOutputSuccessor(successorB),
             WaylandPendingOutputSuccessorStatus::ACCEPTED);
+  const auto guiB = GuiRequest(successorB.authorization);
+  ASSERT_EQ(coordinator.RequestGuiCandidate(guiB), GuiCompositeParticipantStatus::ACCEPTED);
+  ASSERT_EQ(coordinator.ReportGuiCandidatePreparation(
+                guiB, GuiCompositeBackendPreparationResult::READY, GuiCompositeResourceIdentity{9001}),
+            GuiCompositeParticipantStatus::READY);
   EXPECT_EQ(coordinator.RequalifyEquivalentActiveSuccessor(physicalB, logicalB),
             WaylandActiveOutputEquivalentSuccessorStatus::REQUALIFIED);
+  const auto committedGuiB = coordinator.GetGuiParticipantSnapshot();
+  ASSERT_TRUE(committedGuiB);
+  ASSERT_TRUE(committedGuiB->active);
+  EXPECT_EQ(committedGuiB->active->resource.generation, 9001U);
+  EXPECT_TRUE(committedGuiB->retiring.empty());
 
   auto successorC = successorB;
   ++successorC.authorization.identity.sequence;
@@ -416,6 +441,12 @@ TEST(TestWaylandImageDescriptionPreparationOwner,
   EXPECT_EQ(coordinator.RequalifyEquivalentActiveSuccessor(physicalC, logicalC),
             WaylandActiveOutputEquivalentSuccessorStatus::REQUALIFIED);
 
+  // Case A: C carries the active B GUI contract, so the exact active GUI
+  // resource is requalified without another backend resource generation.
+  const auto requalifiedGui = coordinator.GetGuiParticipantSnapshot();
+  ASSERT_TRUE(requalifiedGui && requalifiedGui->active);
+  EXPECT_EQ(requalifiedGui->active->resource.generation, 9001U);
+
   auto successorD = successorC;
   ++successorD.authorization.identity.sequence;
   ++successorD.authorization.handle.generation;
@@ -426,10 +457,33 @@ TEST(TestWaylandImageDescriptionPreparationOwner,
   logicalD.authorization = successorD.authorization;
   ++logicalD.surfaceMailboxRequestGeneration;
   ++logicalD.imageDescriptionMailboxRequestGeneration;
-  ASSERT_EQ(coordinator.SubmitPendingOutputSuccessor(successorD),
+  // Case B: the image-description facts remain F-01 equivalent, but a
+  // reference-white change makes GUI D a different required physical
+  // contract. Atomic successor admission installs D as PREPARING before the
+  // owner-thread path can observe the successor. PREPARING neither permits
+  // native image admission nor a final equivalent-successor commit.
+  successorD.guiPreparation = GuiRequest(successorD.authorization);
+  successorD.guiPreparation->environment.guiReferenceWhiteNits = 204.0F;
+  successorD.guiPreparation->contract.sdrReferenceWhiteNits = 204.0F;
+  ASSERT_EQ(coordinator.SubmitPendingOutputSuccessor(successorD, true),
             WaylandPendingOutputSuccessorStatus::ACCEPTED);
+  EXPECT_FALSE(coordinator.CanBeginImagePromotionWithGui(successorD.authorization));
+  EXPECT_EQ(coordinator.RequalifyEquivalentActiveSuccessor(physicalD, logicalD),
+            WaylandActiveOutputEquivalentSuccessorStatus::STALE);
+  ASSERT_TRUE(coordinator.GetSnapshot());
+  EXPECT_TRUE(SameActivationAuthorization(coordinator.GetSnapshot()->identity.authorization,
+                                          successorC.authorization));
+
+  ASSERT_EQ(coordinator.ReportGuiCandidatePreparation(
+                *successorD.guiPreparation, GuiCompositeBackendPreparationResult::READY,
+                GuiCompositeResourceIdentity{9002}),
+            GuiCompositeParticipantStatus::READY);
+  EXPECT_TRUE(coordinator.CanBeginImagePromotionWithGui(successorD.authorization));
   EXPECT_EQ(coordinator.RequalifyEquivalentActiveSuccessor(physicalD, logicalD),
             WaylandActiveOutputEquivalentSuccessorStatus::REQUALIFIED);
+  const auto committedGuiD = coordinator.GetGuiParticipantSnapshot();
+  ASSERT_TRUE(committedGuiD && committedGuiD->active);
+  EXPECT_EQ(committedGuiD->active->resource.generation, 9002U);
 
   ASSERT_TRUE(coordinator.GetSnapshot());
   EXPECT_EQ(coordinator.GetSnapshot()->identity.GetPreparedResourceGeneration(), resource);

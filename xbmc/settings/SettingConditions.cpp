@@ -113,7 +113,7 @@ bool SupportsDolbyVision(const std::string& /*condition*/,
                          const std::string& /*value*/,
                          const SettingConstPtr& /*setting*/)
 {
-  return CServiceBroker::GetWinSystem()->GetDisplayHDRCapabilities().SupportsDolbyVision();
+  return CServiceBroker::GetWinSystem()->QueryDisplayCapabilities().capabilities.SupportsDolbyVision();
 }
 
 bool SupportsScreenMove(const std::string& /*condition*/,

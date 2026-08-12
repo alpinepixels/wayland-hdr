@@ -242,10 +242,10 @@ bool CWinSystemGbmGLContext::SetGuiCompositing(int colorTransfer)
   return m_guiCompositing;
 }
 
-bool CWinSystemGbmGLContext::BeginGuiComposite(bool guiWillRender)
+GuiCompositeRenderDisposition CWinSystemGbmGLContext::BeginGuiComposite(bool guiWillRender)
 {
   if (!m_guiCompositing)
-    return false;
+    return GuiCompositeRenderDisposition::DIRECT;
 
   m_guiWillRender = guiWillRender;
 
@@ -259,7 +259,7 @@ bool CWinSystemGbmGLContext::BeginGuiComposite(bool guiWillRender)
     if (!m_guiFbo.Initialize())
     {
       CLog::Log(LOGERROR, "CWinSystemGbmGLContext: failed to initialize GUI FBO");
-      return false;
+      return GuiCompositeRenderDisposition::DIRECT;
     }
 
     if (!m_guiFbo.CreateAndBindToTexture(GL_TEXTURE_2D, width, height, GL_RGBA))
@@ -267,7 +267,7 @@ bool CWinSystemGbmGLContext::BeginGuiComposite(bool guiWillRender)
       CLog::Log(LOGERROR, "CWinSystemGbmGLContext: failed to create GUI FBO texture {}x{}", width,
                 height);
       m_guiFbo.Cleanup();
-      return false;
+      return GuiCompositeRenderDisposition::DIRECT;
     }
 
     if (GetEnabledFrontToBackRendering() && !m_guiFbo.AttachDepthBuffer(width, height))
@@ -275,7 +275,7 @@ bool CWinSystemGbmGLContext::BeginGuiComposite(bool guiWillRender)
       CLog::Log(LOGERROR, "CWinSystemGbmGLContext: failed to attach depth buffer to GUI FBO {}x{}",
                 width, height);
       m_guiFbo.Cleanup();
-      return false;
+      return GuiCompositeRenderDisposition::DIRECT;
     }
 
     m_guiFboWidth = width;
@@ -294,10 +294,10 @@ bool CWinSystemGbmGLContext::BeginGuiComposite(bool guiWillRender)
   //! lets the GUI walk skip while CompositeGui still runs each video frame,
   //! re-using this cached sRGB FBO as the composite source.
   if (!guiWillRender)
-    return true;
+    return GuiCompositeRenderDisposition::COMPOSITED;
 
   if (!m_guiFbo.BeginRender())
-    return false;
+    return GuiCompositeRenderDisposition::DIRECT;
 
   // Clear only when the FBO holds stale content; idle frames are already clean.
   if (!m_guiFboClean)
@@ -307,7 +307,7 @@ bool CWinSystemGbmGLContext::BeginGuiComposite(bool guiWillRender)
     m_guiFboClean = true;
   }
 
-  return true;
+  return GuiCompositeRenderDisposition::COMPOSITED;
 }
 
 void CWinSystemGbmGLContext::EndGuiComposite()

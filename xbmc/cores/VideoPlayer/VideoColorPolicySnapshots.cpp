@@ -23,6 +23,14 @@ bool SameOptionalFloat(const std::optional<float>& left, const std::optional<flo
   return left.has_value() == right.has_value() && (!left || *left == *right);
 }
 
+bool SameCapabilities(const CHDRCapabilities& left, const CHDRCapabilities& right)
+{
+  return left.SupportsHDR10() == right.SupportsHDR10() &&
+         left.SupportsHLG() == right.SupportsHLG() &&
+         left.SupportsHDR10Plus() == right.SupportsHDR10Plus() &&
+         left.SupportsDolbyVision() == right.SupportsDolbyVision();
+}
+
 VideoAuthorityTargetResult NoPolicyInputObligation()
 {
   return {VideoAuthorityRevocationTarget::POLICY_INPUT_SNAPSHOT_AUTHORITY,
@@ -61,7 +69,8 @@ bool HasSameRendererColorCapabilities(const RendererColorCapabilities& left,
 bool HasSameDisplayColorCapabilities(const DisplayColorCapabilities& left,
                                      const DisplayColorCapabilities& right)
 {
-  return left.hdrEnabled == right.hdrEnabled && left.pqBt2020 == right.pqBt2020 &&
+  return left.capabilityQueryStatus == right.capabilityQueryStatus &&
+         left.hdrEnabled == right.hdrEnabled && left.pqBt2020 == right.pqBt2020 &&
          left.hlg == right.hlg && left.hdr10Plus == right.hdr10Plus &&
          left.nativeDolbyVision == right.nativeDolbyVision &&
          SameOptionalFloat(left.minimumLuminanceNits, right.minimumLuminanceNits) &&
@@ -79,18 +88,28 @@ VideoColorPolicySettings NormalizeVideoColorPolicySettings(VideoColorPolicySetti
 }
 
 DisplayColorCapabilities MakeConservativeDisplayColorCapabilities(
-    const CHDRCapabilities& capabilities, bool hdrEnabled)
+    const DisplayCapabilityQuery& query, bool hdrEnabled)
 {
   DisplayColorCapabilities display;
-  display.hdrEnabled = hdrEnabled;
-  display.pqBt2020 = capabilities.SupportsHDR10();
+  display.capabilityQueryStatus = query.status;
+  display.hdrEnabled = query.status == DisplayCapabilityQueryStatus::AVAILABLE && hdrEnabled;
+  display.pqBt2020 = query.capabilities.SupportsHDR10();
   if (display.hdrEnabled && display.pqBt2020)
   {
-    // The current Wayland colour-management protocol adapter advertises PQ support but does not
-    // expose trustworthy active-output luminance. Publish a conservative generic HDR10 target
-    // explicitly rather than leaving successful qualified HDR requests with an unknown peak.
-    display.peakLuminanceNits = CONSERVATIVE_PLATFORM_HDR10_PEAK_LUMINANCE_NITS;
-    display.luminanceSource = HdrOutputLuminanceSource::PLATFORM_FALLBACK;
+    if (query.peakLuminanceNits)
+    {
+      display.minimumLuminanceNits = query.minimumLuminanceNits;
+      display.peakLuminanceNits = query.peakLuminanceNits;
+      display.luminanceSource = HdrOutputLuminanceSource::ACTIVE_DISPLAY;
+    }
+    else
+    {
+      // The Wayland colour-management protocol advertises PQ support but not
+      // trustworthy active-output luminance. Keep the existing named fallback
+      // rather than claiming that the query supplied a physical peak.
+      display.peakLuminanceNits = CONSERVATIVE_PLATFORM_HDR10_PEAK_LUMINANCE_NITS;
+      display.luminanceSource = HdrOutputLuminanceSource::PLATFORM_FALLBACK;
+    }
   }
   // Display advertisement alone does not prove an implemented native end-to-end path.
   return display;
@@ -113,6 +132,33 @@ bool HasSameVideoColorPolicySettings(const VideoColorPolicySettings& left,
          normalizedLeft.p81ReshapePreference == normalizedRight.p81ReshapePreference &&
          normalizedLeft.toneMapMethod == normalizedRight.toneMapMethod &&
          normalizedLeft.toneMapParameter == normalizedRight.toneMapParameter;
+}
+
+bool HasSameOutputEnvironmentSnapshot(const OutputEnvironmentSnapshot& left,
+                                      const OutputEnvironmentSnapshot& right)
+{
+  return HasSameOutputEnvironmentDisplayFacts(left, right) &&
+         HasSameOutputEnvironmentPolicyFacts(left, right);
+}
+
+bool HasSameOutputEnvironmentDisplayFacts(const OutputEnvironmentSnapshot& left,
+                                          const OutputEnvironmentSnapshot& right)
+{
+  return left.displayQuery.status == right.displayQuery.status &&
+         SameCapabilities(left.displayQuery.capabilities, right.displayQuery.capabilities) &&
+         SameOptionalFloat(left.displayQuery.minimumLuminanceNits,
+                           right.displayQuery.minimumLuminanceNits) &&
+         SameOptionalFloat(left.displayQuery.peakLuminanceNits,
+                           right.displayQuery.peakLuminanceNits);
+}
+
+bool HasSameOutputEnvironmentPolicyFacts(const OutputEnvironmentSnapshot& left,
+                                         const OutputEnvironmentSnapshot& right)
+{
+  return left.rangeStatus == right.rangeStatus && left.range == right.range &&
+         left.guiReferenceWhiteStatus == right.guiReferenceWhiteStatus &&
+         SameOptionalFloat(left.guiReferenceWhiteNits, right.guiReferenceWhiteNits) &&
+         left.guiReferenceWhiteProvenance == right.guiReferenceWhiteProvenance;
 }
 
 uint64_t NextSemanticGeneration(uint64_t current)
@@ -149,13 +195,27 @@ VideoColorPolicySnapshots VideoColorPolicySnapshotOwner::Publish(
             ? m_published->renderer.generation
             : NextSemanticGeneration(m_published->renderer.generation);
     candidate.display.generation =
-        HasSameDisplayColorCapabilities(candidate.display, m_published->display)
+        HasSameDisplayColorCapabilities(candidate.display, m_published->display) &&
+                candidate.hasOutputEnvironment == m_published->hasOutputEnvironment &&
+                (!candidate.hasOutputEnvironment ||
+                 HasSameOutputEnvironmentDisplayFacts(candidate.outputEnvironment,
+                                                       m_published->outputEnvironment))
             ? m_published->display.generation
             : NextSemanticGeneration(m_published->display.generation);
     candidate.settings.generation =
-        HasSameVideoColorPolicySettings(candidate.settings, m_published->settings)
+        HasSameVideoColorPolicySettings(candidate.settings, m_published->settings) &&
+                candidate.hasOutputEnvironment == m_published->hasOutputEnvironment &&
+                (!candidate.hasOutputEnvironment ||
+                 HasSameOutputEnvironmentPolicyFacts(candidate.outputEnvironment,
+                                                      m_published->outputEnvironment))
             ? m_published->settings.generation
             : NextSemanticGeneration(m_published->settings.generation);
+  }
+
+  if (candidate.hasOutputEnvironment)
+  {
+    candidate.outputEnvironment.displayGeneration = candidate.display.generation;
+    candidate.outputEnvironment.settingsGeneration = candidate.settings.generation;
   }
 
   m_published = candidate;

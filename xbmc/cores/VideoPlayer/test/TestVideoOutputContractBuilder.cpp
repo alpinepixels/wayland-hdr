@@ -98,6 +98,25 @@ VideoOutputAdapterPreparation HlgPreparation()
   preparation.gui.nativeHlg = OutputPreparationSupport::SUPPORTED;
   return preparation;
 }
+
+OutputEnvironmentSnapshot AuthoritativeEnvironment()
+{
+  OutputEnvironmentSnapshot environment;
+  environment.displayQuery.status = DisplayCapabilityQueryStatus::AVAILABLE;
+  environment.rangeStatus = OutputEnvironmentFactStatus::AVAILABLE;
+  environment.range = OutputColorRange::LIMITED;
+  environment.guiReferenceWhiteStatus = OutputEnvironmentFactStatus::AVAILABLE;
+  environment.guiReferenceWhiteNits = 250.0F;
+  environment.guiReferenceWhiteProvenance = GuiReferenceWhiteProvenance::USER_POLICY;
+  environment.displayGeneration = 12;
+  environment.settingsGeneration = 13;
+  return environment;
+}
+
+OutputPresentationAuthorization Authorization()
+{
+  return {OutputAuthorizationOwner::PRESENTATION, {1, 2, 3}, {4, 5}, 11, 12, 13};
+}
 } // namespace
 
 TEST(TestVideoOutputContractBuilder, BuildsPqContractsFromIndependentAuthorities)
@@ -124,6 +143,7 @@ TEST(TestVideoOutputContractBuilder, BuildsPqContractsFromIndependentAuthorities
   EXPECT_EQ(result.generations.renderTargetAdapterGeneration, 23U);
   EXPECT_EQ(result.generations.executionContextGeneration, 24U);
   EXPECT_EQ(result.generations.guiAdapterGeneration, 25U);
+  EXPECT_EQ(result.generations.guiPreparedResourceGeneration, 0U);
 }
 
 TEST(TestVideoOutputContractBuilder, BuildsCoherentSdrWithoutHdrLuminance)
@@ -135,6 +155,31 @@ TEST(TestVideoOutputContractBuilder, BuildsCoherentSdrWithoutHdrLuminance)
   EXPECT_EQ(result.contracts.target.encoding, OutputEncoding::SDR_BT709);
   EXPECT_FALSE(result.contracts.target.peakLuminanceNits);
   EXPECT_EQ(result.contracts.target.luminanceSource, HdrOutputLuminanceSource::NONE);
+}
+
+TEST(TestVideoOutputContractBuilder, ModernGuiRequestCopiesTheExactOutputEnvironment)
+{
+  auto policy = PqPolicy();
+  policy.outputEnvironment = AuthoritativeEnvironment();
+  auto preparation = PqPreparation();
+  preparation.surface.range = OutputColorRange::LIMITED;
+  preparation.metadata.range = OutputColorRange::LIMITED;
+  preparation.target.range = OutputColorRange::LIMITED;
+  preparation.gui.range = OutputColorRange::LIMITED;
+  preparation.gui.sdrReferenceWhiteNits = 250.0F;
+
+  const auto request = BuildGuiCompositePreparationRequest(Authorization(), policy, preparation);
+  ASSERT_TRUE(request);
+  EXPECT_EQ(request->environment.displayGeneration, 12U);
+  EXPECT_EQ(request->environment.settingsGeneration, 13U);
+  EXPECT_EQ(request->contract.range, OutputColorRange::LIMITED);
+  EXPECT_FLOAT_EQ(request->contract.sdrReferenceWhiteNits, 250.0F);
+
+  // Later mutable-policy changes cannot alter the already-authorized request.
+  policy.outputEnvironment->range = OutputColorRange::FULL;
+  policy.outputEnvironment->guiReferenceWhiteNits = 203.0F;
+  EXPECT_EQ(request->contract.range, OutputColorRange::LIMITED);
+  EXPECT_FLOAT_EQ(request->contract.sdrReferenceWhiteNits, 250.0F);
 }
 
 TEST(TestVideoOutputContractBuilder, RejectsStaticHdrMetadataForSdr)

@@ -284,28 +284,44 @@ void CAndroidUtils::LogDisplaySupportedHdrTypes()
             text.empty() ? " None" : text);
 }
 
-CHDRCapabilities CAndroidUtils::GetDisplayHDRCapabilities()
+DisplayCapabilityQuery CAndroidUtils::QueryDisplayCapabilities()
 {
-  CHDRCapabilities caps;
-  const std::vector<int> types = GetDisplaySupportedHdrTypes();
+  CJNIWindow window = CXBMCApp::getWindow();
+  if (!window)
+    return {DisplayCapabilityQueryStatus::UNKNOWN};
+
+  CJNIView view = window.getDecorView();
+  if (!view)
+    return {DisplayCapabilityQueryStatus::UNKNOWN};
+
+  CJNIDisplay display = view.getDisplay();
+  if (!display)
+    return {DisplayCapabilityQueryStatus::UNKNOWN};
+
+  CJNIDisplayHdrCapabilities platformCapabilities = display.getHdrCapabilities();
+  if (!platformCapabilities)
+    return {DisplayCapabilityQueryStatus::UNKNOWN};
+
+  DisplayCapabilityQuery query{DisplayCapabilityQueryStatus::AVAILABLE};
+  const std::vector<int> types = platformCapabilities.getSupportedHdrTypes();
 
   if (std::find(types.begin(), types.end(), CJNIDisplayHdrCapabilities::HDR_TYPE_HDR10) !=
       types.end())
-    caps.SetHDR10();
+    query.capabilities.SetHDR10();
 
   if (std::find(types.begin(), types.end(), CJNIDisplayHdrCapabilities::HDR_TYPE_HLG) !=
       types.end())
-    caps.SetHLG();
+    query.capabilities.SetHLG();
 
   if (std::find(types.begin(), types.end(), CJNIDisplayHdrCapabilities::HDR_TYPE_HDR10_PLUS) !=
       types.end())
-    caps.SetHDR10Plus();
+    query.capabilities.SetHDR10Plus();
 
   if (std::find(types.begin(), types.end(), CJNIDisplayHdrCapabilities::HDR_TYPE_DOLBY_VISION) !=
       types.end())
-    caps.SetDolbyVision();
+    query.capabilities.SetDolbyVision();
 
-  return caps;
+  return query;
 }
 
 bool CAndroidUtils::SupportsMediaCodecMimeType(const std::string& mimeType)
@@ -328,7 +344,7 @@ bool CAndroidUtils::SupportsMediaCodecMimeType(const std::string& mimeType)
 
 std::pair<bool, bool> CAndroidUtils::GetDolbyVisionCapabilities()
 {
-  const bool displaySupportsDovi = GetDisplayHDRCapabilities().SupportsDolbyVision();
+  const bool displaySupportsDovi = QueryDisplayCapabilities().capabilities.SupportsDolbyVision();
   const bool mediaCodecSupportsDovi = SupportsMediaCodecMimeType("video/dolby-vision");
 
   CLog::Log(LOGDEBUG, "CAndroidUtils::GetDolbyVisionCapabilities Display: {}, MediaCodec: {}",
