@@ -33,6 +33,22 @@ bool SameRequest(const WaylandImageDescriptionPreparationRequest& left,
          HasSameOutputImageDescriptionContract(left.parameters, right.parameters);
 }
 
+bool MatchesPromotedPreparation(
+    const KODI::VIDEO::OutputImageDescriptionPreparationCommand& command,
+    const WaylandImageDescriptionPreparationSnapshot& preparation)
+{
+  const auto& request = preparation.request;
+  return preparation.preparedResourceGeneration != 0 && request.IsValid() &&
+         command.requestGeneration == request.qualification.requestGeneration &&
+         command.collectorQualificationGeneration == request.qualification.qualificationGeneration &&
+         command.outputCommandMailboxGeneration == request.outputCommandMailboxGeneration &&
+         command.transitionGeneration == request.transitionGeneration &&
+         command.authorization.rendererGeneration == request.rendererGeneration &&
+         command.authorization.displayGeneration == request.displayGeneration &&
+         command.authorization.settingsGeneration == request.settingsGeneration &&
+         KODI::VIDEO::HasSameOutputImageDescriptionContract(command.parameters, request.parameters);
+}
+
 WaylandImageDescriptionCommitStatus MapCommitStatus(
     OutputImageDescriptionPreparationCommitStatus status)
 {
@@ -84,11 +100,44 @@ OutputImageDescriptionPreparationSubmissionStatus MapCreateStatus(
 bool IsTerminalLivenessState(OutputImageDescriptionPreparationLivenessState state)
 {
   return state == OutputImageDescriptionPreparationLivenessState::PHYSICALLY_COMPLETED ||
+         state == OutputImageDescriptionPreparationLivenessState::PROMOTED ||
          state == OutputImageDescriptionPreparationLivenessState::FAILED ||
          state == OutputImageDescriptionPreparationLivenessState::REVOKED ||
          state == OutputImageDescriptionPreparationLivenessState::SUPERSEDED;
 }
+
 } // namespace
+
+bool CWaylandImageDescriptionPreparationPlatform::RecordPromotedPhysicalOwnershipTransfer(
+    const WaylandImageDescriptionPreparationSnapshot& preparation)
+{
+  if (preparation.preparedResourceGeneration == 0 || !preparation.request.IsValid())
+    return false;
+
+  std::unique_lock lock(m_mutex);
+  const auto record = std::find_if(
+      m_liveness.rbegin(), m_liveness.rend(), [&](const LivenessRecord& candidate)
+      {
+        return candidate.preparedResourceGeneration == preparation.preparedResourceGeneration &&
+               MatchesPromotedPreparation(candidate.command, preparation);
+      });
+  if (record == m_liveness.rend() ||
+      record->state != KODI::VIDEO::OutputImageDescriptionPreparationLivenessState::READY ||
+      !record->outstandingPhysicalWork)
+  {
+    return false;
+  }
+
+  record->state = KODI::VIDEO::OutputImageDescriptionPreparationLivenessState::PROMOTED;
+  record->lastProgressCause =
+      KODI::VIDEO::OutputImageDescriptionPreparationProgressCause::PHYSICAL_OWNERSHIP_TRANSFERRED;
+  ++record->progressSequence;
+  record->lastProgress = std::chrono::steady_clock::now();
+  record->outstandingPhysicalWork = false;
+  ++m_livenessDispatcherProgressSequence;
+  TrimTerminalLivenessHistoryLocked();
+  return true;
+}
 
 std::shared_ptr<CWaylandImageDescriptionPreparationPlatform>
 CWaylandImageDescriptionPreparationPlatform::Create(

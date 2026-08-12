@@ -74,6 +74,7 @@ protected:
   bool CreateContext() override;
   void OnContextCreated() override;
   void OnContextDestroying() override;
+  bool RetireGuiCompositeResourcesForWindowDestruction() override;
   void SetContextSize(CSizeInt size) override;
   void SetVSyncImpl(bool enable) override;
   void PresentRenderImpl(bool rendered) override;

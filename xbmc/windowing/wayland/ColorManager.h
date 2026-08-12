@@ -300,6 +300,8 @@ public:
   [[nodiscard]] std::shared_ptr<KODI::VIDEO::IOutputImageDescriptionPreparationPlatform>
   GetOutputImageDescriptionPreparationPlatform() const;
   size_t ProcessOutputImageDescriptionPreparationEvents(size_t maximumEvents);
+  void BeginOwnerAdmissionClose();
+  [[nodiscard]] bool WaitForOwnerAdmissionQuiescence(std::chrono::milliseconds timeout);
   [[nodiscard]] bool PrepareForOwnerAdmissionClose(std::chrono::milliseconds timeout);
 
 private:

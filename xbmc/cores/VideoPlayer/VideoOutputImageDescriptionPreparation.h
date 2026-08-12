@@ -214,6 +214,10 @@ enum class OutputImageDescriptionPreparationLivenessState
   PREPARING,
   WAITING_EXTERNAL,
   READY,
+  // The preparation-side owner transferred its exact physical lifetime to a
+  // successor owner. This is terminal only for preparation liveness; it does
+  // not claim physical completion of the transferred resource.
+  PROMOTED,
   RETIRING,
   PHYSICALLY_COMPLETED,
   FAILED,
@@ -227,6 +231,7 @@ enum class OutputImageDescriptionPreparationProgressCause
   PHYSICAL_PREPARATION_STARTED,
   EXTERNAL_CALLBACK,
   READY_PUBLISHED,
+  PHYSICAL_OWNERSHIP_TRANSFERRED,
   FAILURE_PUBLISHED,
   RETIREMENT_REQUESTED,
   PHYSICAL_COMPLETION,

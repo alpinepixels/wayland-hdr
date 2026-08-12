@@ -8,6 +8,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <chrono>
 #include <deque>
 #include <memory>
@@ -429,6 +430,17 @@ TEST(TestWaylandImageDescriptionPreparationPlatform,
             WaylandActiveOutputPromotionStatus::RESERVED);
   auto transfer = fixture.owner->TransferReadyForPromotion(fixture.backend.snapshots.front());
   ASSERT_TRUE(transfer.IsTransferred());
+  ASSERT_TRUE(
+      fixture.platform->RecordPromotedPhysicalOwnershipTransfer(fixture.backend.snapshots.front()));
+  const auto transferredLiveness = fixture.platform->GetLivenessSnapshot(
+      std::chrono::steady_clock::now(), {10ms, 20ms});
+  ASSERT_EQ(transferredLiveness.operations.size(), 1U);
+  EXPECT_EQ(transferredLiveness.operations.front().state,
+            OutputImageDescriptionPreparationLivenessState::PROMOTED);
+  EXPECT_EQ(transferredLiveness.operations.front().lastProgressCause,
+            OutputImageDescriptionPreparationProgressCause::PHYSICAL_OWNERSHIP_TRANSFERRED);
+  EXPECT_FALSE(transferredLiveness.operations.front().outstandingPhysicalWork);
+  EXPECT_FALSE(transferredLiveness.operations.front().canStillProgress);
   auto handle = std::move(*transfer.handle);
   ASSERT_EQ(coordinator.PublishProvisional(lease, handle),
             WaylandActiveOutputPromotionStatus::PUBLISHED);
@@ -1156,4 +1168,91 @@ TEST(TestWaylandImageDescriptionPreparationPlatform,
             OutputImageDescriptionPreparationLivenessState::READY);
   EXPECT_GT(completed.operations.front().progressSequence,
             stalled.operations.front().progressSequence);
+}
+
+TEST(TestWaylandImageDescriptionPreparationPlatform,
+     PromotedPreparationLivenessIsBoundedAndNeverStallsAsPlatformWork)
+{
+  PlatformFixture fixture;
+
+  for (uint64_t generation = 1; generation <= 17; ++generation)
+  {
+    auto command = Command(100 + generation);
+    command.authorization.identity.sequence += generation;
+    ASSERT_EQ(fixture.platform->Submit(command),
+              OutputImageDescriptionPreparationSubmissionStatus::ACCEPTED);
+    fixture.executor->ExecuteAll();
+    ASSERT_EQ(fixture.backend.resources.back()->Ready(),
+              WaylandImageDescriptionCallbackResult::ACCEPTED);
+    ASSERT_EQ(fixture.platform->ProcessEvents(4), 1U);
+
+    const auto& snapshot = fixture.backend.snapshots.back();
+    auto transfer = fixture.owner->TransferReadyForPromotion(snapshot);
+    ASSERT_TRUE(transfer.IsTransferred());
+    ASSERT_TRUE(fixture.platform->RecordPromotedPhysicalOwnershipTransfer(snapshot));
+
+    // This local test substitute is the promoted physical owner. It retires
+    // exactly its own resource before the next candidate is created.
+    ASSERT_EQ(transfer.handle->Retire(), WaylandImageDescriptionRetirementResult::ACCEPTED);
+    fixture.executor->ExecuteAll();
+  }
+
+  const auto liveness = fixture.platform->GetLivenessSnapshot(
+      std::chrono::steady_clock::now(), {10ms, 20ms});
+  EXPECT_LE(liveness.operations.size(), 16U);
+  for (const auto& record : liveness.operations)
+  {
+    EXPECT_EQ(record.state, OutputImageDescriptionPreparationLivenessState::PROMOTED);
+    EXPECT_FALSE(record.outstandingPhysicalWork);
+    EXPECT_FALSE(record.canStillProgress);
+    EXPECT_NE(record.escalation, OutputImageDescriptionPreparationLivenessEscalation::STALLED);
+  }
+}
+
+TEST(TestWaylandImageDescriptionPreparationPlatform,
+     PromotedPredecessorRetirementCannotRefreshSuccessorLiveness)
+{
+  PlatformFixture fixture;
+  const auto first = Command(201);
+  ASSERT_EQ(fixture.platform->Submit(first),
+            OutputImageDescriptionPreparationSubmissionStatus::ACCEPTED);
+  fixture.executor->ExecuteAll();
+  ASSERT_EQ(fixture.backend.resources.front()->Ready(),
+            WaylandImageDescriptionCallbackResult::ACCEPTED);
+  ASSERT_EQ(fixture.platform->ProcessEvents(4), 1U);
+
+  const auto firstSnapshot = fixture.backend.snapshots.front();
+  auto transfer = fixture.owner->TransferReadyForPromotion(firstSnapshot);
+  ASSERT_TRUE(transfer.IsTransferred());
+  ASSERT_TRUE(fixture.platform->RecordPromotedPhysicalOwnershipTransfer(firstSnapshot));
+
+  auto successor = Command(202);
+  successor.authorization.identity.sequence++;
+  ASSERT_EQ(fixture.platform->Submit(successor),
+            OutputImageDescriptionPreparationSubmissionStatus::ACCEPTED);
+  fixture.executor->ExecuteAll();
+  ASSERT_EQ(fixture.backend.resources.back()->Ready(),
+            WaylandImageDescriptionCallbackResult::ACCEPTED);
+  ASSERT_EQ(fixture.platform->ProcessEvents(4), 1U);
+
+  const auto successorResource = fixture.backend.snapshots.back().preparedResourceGeneration;
+  const auto before = fixture.platform->GetLivenessSnapshot(std::chrono::steady_clock::now(),
+                                                             {10ms, 20ms});
+  const auto successorBefore = std::find_if(
+      before.operations.cbegin(), before.operations.cend(), [successorResource](const auto& record)
+      { return record.preparedResourceGeneration == successorResource; });
+  ASSERT_NE(successorBefore, before.operations.cend());
+  const auto progressBefore = successorBefore->progressSequence;
+
+  ASSERT_EQ(transfer.handle->Retire(), WaylandImageDescriptionRetirementResult::ACCEPTED);
+  fixture.executor->ExecuteAll();
+
+  const auto after = fixture.platform->GetLivenessSnapshot(std::chrono::steady_clock::now(),
+                                                            {10ms, 20ms});
+  const auto successorAfter = std::find_if(
+      after.operations.cbegin(), after.operations.cend(), [successorResource](const auto& record)
+      { return record.preparedResourceGeneration == successorResource; });
+  ASSERT_NE(successorAfter, after.operations.cend());
+  EXPECT_EQ(successorAfter->state, OutputImageDescriptionPreparationLivenessState::READY);
+  EXPECT_EQ(successorAfter->progressSequence, progressBefore);
 }

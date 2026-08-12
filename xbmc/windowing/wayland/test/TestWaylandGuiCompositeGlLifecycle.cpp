@@ -64,6 +64,10 @@ public:
 
   static void Synchronize(WinSystem& system) { system.SynchronizeModernGuiActivation(); }
   static void ContextDestroyed(WinSystem& system) { system.DestroyModernGuiResourcesForContext(); }
+  static bool RetireForWindowShutdown(WinSystem& system)
+  {
+    return system.RetireGuiCompositeResourcesForWindowDestruction();
+  }
   static void RequestOutputTeardown(WinSystem& system) { system.RequestModernGuiOutputTeardown(); }
 
   static void InitializeHdrDefaultFramebufferOpaque(WinSystem& system, CSizeInt attachedBuffer)
@@ -220,6 +224,69 @@ TEST(TestWaylandGuiCompositeGlLifecycle,
   const auto snapshot = fixture.participant.GetSnapshot();
   EXPECT_TRUE(snapshot.retiring.empty());
   EXPECT_EQ(snapshot.state, GuiCompositeParticipantState::ABSENT);
+}
+
+TEST(TestWaylandGuiCompositeGlLifecycle,
+     WindowShutdownCompletesExactRetirementBeforeOwnerAdmissionCloses)
+{
+  Fixture fixture;
+  const auto request = Request(1);
+  Activate(fixture, request);
+  const auto identity = CTestWaylandGuiCompositeGlLifecycleAccess::ActiveGeneration(fixture.system);
+  ASSERT_TRUE(identity);
+
+  // This is the exact common transition performed by the shutdown close
+  // boundary before the current-context hook runs.
+  fixture.participant.RevokeAll();
+  ASSERT_EQ(fixture.participant.GetSnapshot().state, GuiCompositeParticipantState::RETIRING);
+
+  EXPECT_TRUE(CTestWaylandGuiCompositeGlLifecycleAccess::RetireForWindowShutdown(fixture.system));
+  EXPECT_EQ(fixture.cleanupCount, 1);
+  EXPECT_FALSE(CTestWaylandGuiCompositeGlLifecycleAccess::ActiveGeneration(fixture.system));
+  const auto snapshot = fixture.participant.GetSnapshot();
+  EXPECT_EQ(snapshot.state, GuiCompositeParticipantState::ABSENT);
+  EXPECT_TRUE(snapshot.retiring.empty());
+}
+
+TEST(TestWaylandGuiCompositeGlLifecycle,
+     WindowShutdownRetainsTheExactRetiringIdentityUntilItsCompletionArrives)
+{
+  Fixture fixture;
+  const auto request = Request(1);
+  Activate(fixture, request);
+  const auto identity = CTestWaylandGuiCompositeGlLifecycleAccess::ActiveGeneration(fixture.system);
+  ASSERT_TRUE(identity);
+
+  fixture.participant.RevokeAll();
+  ASSERT_EQ(fixture.participant.GetSnapshot().state, GuiCompositeParticipantState::RETIRING);
+  // Hold the exact completion as a deterministic shutdown barrier. The local
+  // GL bundle may be deleted, but common retirement remains live until its
+  // matching identity is completed.
+  CTestWaylandGuiCompositeGlLifecycleAccess::SetHooks(
+      fixture.system,
+      {.build = {},
+       .report = {},
+       .snapshot = {},
+       .complete = [](const auto&, auto) { return GuiCompositeParticipantStatus::RETIRING; },
+       .markUnavailable = {},
+       .revoke = {},
+       .initializeOpaqueDefaultFramebuffer = {}});
+
+  EXPECT_TRUE(CTestWaylandGuiCompositeGlLifecycleAccess::RetireForWindowShutdown(fixture.system));
+  EXPECT_EQ(fixture.cleanupCount, 1);
+  EXPECT_FALSE(CTestWaylandGuiCompositeGlLifecycleAccess::ActiveGeneration(fixture.system));
+  EXPECT_EQ(fixture.participant.GetSnapshot().state, GuiCompositeParticipantState::RETIRING);
+  ASSERT_EQ(fixture.participant.GetSnapshot().retiring.size(), 1U);
+  EXPECT_EQ(fixture.participant.GetSnapshot().retiring.front().candidate.resource.generation,
+            *identity);
+
+  EXPECT_EQ(fixture.participant.CompleteRetirement(GuiCompositeResourceIdentity{*identity + 1},
+                                                    GuiCompositeRetirementCompletion::COMPLETE),
+            GuiCompositeParticipantStatus::STALE);
+  EXPECT_EQ(fixture.participant.CompleteRetirement(GuiCompositeResourceIdentity{*identity},
+                                                    GuiCompositeRetirementCompletion::COMPLETE),
+            GuiCompositeParticipantStatus::COMPLETE);
+  EXPECT_EQ(fixture.participant.GetSnapshot().state, GuiCompositeParticipantState::ABSENT);
 }
 
 TEST(TestWaylandGuiCompositeGlLifecycle, ShaderFailureReportsTypedFailureWithoutIdentity)

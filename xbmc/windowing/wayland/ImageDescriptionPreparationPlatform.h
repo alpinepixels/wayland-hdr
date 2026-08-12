@@ -59,6 +59,12 @@ public:
   // third retained physical object while the active transaction has provisional/retiring work.
   void SetPhysicalCandidateAdmission(
       std::function<bool(const KODI::VIDEO::OutputImageDescriptionPreparationCommand&)> admission);
+  // Exact ownership handoff after a READY preparation moves its physical
+  // lifetime into the active-output transaction. This ends only the
+  // preparation-side observation; the coordinator remains responsible for
+  // physical retirement/completion.
+  [[nodiscard]] bool RecordPromotedPhysicalOwnershipTransfer(
+      const WaylandImageDescriptionPreparationSnapshot& preparation);
   [[nodiscard]] KODI::VIDEO::OutputImageDescriptionPreparationSubmissionStatus Submit(
       const KODI::VIDEO::OutputImageDescriptionPreparationCommand& command) override;
   size_t ProcessEvents(size_t maximumEvents) override;

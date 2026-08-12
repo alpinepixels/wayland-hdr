@@ -1885,6 +1885,20 @@ bool CColorManager::AttachCurrentImageDescriptionOnOwnerThread(
         auto transferred = m_preparationOwner->TransferReadyForPromotion(preparation);
         if (transferred.IsTransferred())
         {
+          if (!m_preparationPlatform->RecordPromotedPhysicalOwnershipTransfer(
+                  preparation))
+          {
+            // TransferReadyForPromotion has already removed the only
+            // preparation-owner reference. A missing exact liveness handoff
+            // is an ownership-accounting invariant failure: returning would
+            // destroy the detached physical handle before the coordinator
+            // could retain it for exact retirement.
+            CLog::Log(LOGFATAL,
+                      "WAYLAND-PREPARATION promoted physical ownership handoff is unaccounted "
+                      "resource={}",
+                      preparation.preparedResourceGeneration);
+            std::terminate();
+          }
           auto handle = std::move(*transferred.handle);
           const auto published = m_activeOutputTransactionCoordinator->PublishProvisional(
               lease, handle);
@@ -1989,7 +2003,7 @@ size_t CColorManager::ProcessOutputImageDescriptionPreparationEvents(size_t maxi
   return processed;
 }
 
-bool CColorManager::PrepareForOwnerAdmissionClose(std::chrono::milliseconds timeout)
+void CColorManager::BeginOwnerAdmissionClose()
 {
   // Serialize closure with complete-command delivery. A delivery either reaches both the surface
   // mailbox and successor slot before closure extracts them, or sees CLOSED before it can publish
@@ -2005,6 +2019,10 @@ bool CColorManager::PrepareForOwnerAdmissionClose(std::chrono::milliseconds time
   // cannot enter a restoration mutation after teardown has started.
   if (m_restorationSurfaceTarget)
     m_restorationSurfaceTarget->Close();
+}
+
+bool CColorManager::WaitForOwnerAdmissionQuiescence(std::chrono::milliseconds timeout)
+{
   LogPreparationQuiescenceLiveness("before-drain", timeout);
   const bool restorationTasksDrained =
       !m_restorationTaskBarrier || m_restorationTaskBarrier->CloseAndDrain(timeout);
@@ -2021,11 +2039,22 @@ bool CColorManager::PrepareForOwnerAdmissionClose(std::chrono::milliseconds time
       retirementSubmitted && m_activeOutputTransactionCoordinator->WaitForPendingRetirements(timeout);
   const bool preparationOwnerClosed =
       !m_preparationOwner || m_preparationOwner->PrepareForOwnerAdmissionClose(timeout);
+  // GUI bundles are physically retired by the current EGL/GL owner after the
+  // coordinator has revoked their exact authority. A closed coordinator is
+  // not itself GUI physical completion.
+  const bool guiCompositeQuiescent =
+      m_activeOutputTransactionCoordinator->IsGuiCompositeQuiescent();
   const bool quiescent = restorationTasksDrained && transactionCleanupComplete &&
-                         preparationOwnerClosed;
+                         preparationOwnerClosed && guiCompositeQuiescent;
   if (!quiescent)
     LogPreparationQuiescenceLiveness("unresolved", timeout);
   return quiescent;
+}
+
+bool CColorManager::PrepareForOwnerAdmissionClose(std::chrono::milliseconds timeout)
+{
+  BeginOwnerAdmissionClose();
+  return WaitForOwnerAdmissionQuiescence(timeout);
 }
 
 void CColorManager::LogPreparationQuiescenceLiveness(std::string_view stage,
@@ -2046,6 +2075,9 @@ void CColorManager::LogPreparationQuiescenceLiveness(std::string_view stage,
                                                                      thresholds);
   for (const auto& record : snapshot.operations)
   {
+    // A promoted record is terminal for preparation-side liveness and clears
+    // outstandingPhysicalWork. Its exact retained lifetime is diagnosed and
+    // awaited only through the active-output coordinator.
     if (!record.outstandingPhysicalWork)
       continue;
 
@@ -2440,6 +2472,15 @@ CColorManager::GetOutputImageDescriptionPreparationPlatform() const
 size_t CColorManager::ProcessOutputImageDescriptionPreparationEvents(size_t /*maximumEvents*/)
 {
   return 0;
+}
+
+void CColorManager::BeginOwnerAdmissionClose()
+{
+}
+
+bool CColorManager::WaitForOwnerAdmissionQuiescence(std::chrono::milliseconds /*timeout*/)
+{
+  return true;
 }
 
 bool CColorManager::PrepareForOwnerAdmissionClose(std::chrono::milliseconds /*timeout*/)

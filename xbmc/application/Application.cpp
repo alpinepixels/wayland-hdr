@@ -174,6 +174,7 @@
 
 #include <array>
 #include <chrono>
+#include <exception>
 #include <cmath>
 #include <cstdint>
 #include <memory>
@@ -1662,7 +1663,14 @@ int CApplication::Run()
     }
   }
 
-  Cleanup();
+  if (!Cleanup())
+  {
+    // A window-system quiescence failure leaves it as the last owner able to
+    // reconcile accepted physical work. Returning to ordinary process
+    // teardown would destroy that owner despite its fail-closed result.
+    CLog::Log(LOGFATAL, "APPLICATION-QUIESCENCE refusing destructive teardown after cleanup failure");
+    std::terminate();
+  }
 
   CLog::Log(LOGINFO, "Exiting the application...");
   return m_ExitCode;
@@ -1710,7 +1718,14 @@ bool CApplication::Cleanup()
 
     CWinSystemBase *winSystem = CServiceBroker::GetWinSystem();
     if (winSystem)
-      winSystem->DestroyWindow();
+    {
+      if (!winSystem->DestroyWindow())
+      {
+        CLog::Log(LOGERROR,
+                  "APPLICATION-QUIESCENCE window destruction left unresolved physical work");
+        return false;
+      }
+    }
 
     CLog::Log(LOGINFO, "unload sections");
 
@@ -1752,7 +1767,12 @@ bool CApplication::Cleanup()
 
     if (winSystem)
     {
-      winSystem->DestroyWindowSystem();
+      if (!winSystem->DestroyWindowSystem())
+      {
+        CLog::Log(LOGERROR,
+                  "APPLICATION-QUIESCENCE window-system destruction left unresolved physical work");
+        return false;
+      }
       CServiceBroker::UnregisterWinSystem();
       winSystem = nullptr;
       m_pWinSystem.reset();

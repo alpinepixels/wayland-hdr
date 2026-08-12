@@ -240,7 +240,7 @@ bool CWinSystemWayland::DestroyWindowSystem()
   if (!DestroyWindow())
   {
     CLog::Log(LOGERROR,
-              "WAYLAND-QUIESCENCE refusing window-system destruction with unresolved output work");
+              "WAYLAND-QUIESCENCE destruction=FAILED stage=WINDOW_CLOSE unresolved output work");
     return false;
   }
   m_colorManager.reset();
@@ -266,7 +266,11 @@ bool CWinSystemWayland::DestroyWindowSystem()
 
   CGenericTouchInputHandler::GetInstance().UnregisterHandler();
 
-  return CWinSystemBase::DestroyWindowSystem();
+  // Preserve the base side effect, but this fully completed Wayland teardown
+  // must not inherit the base class's placeholder failure result.
+  static_cast<void>(CWinSystemBase::DestroyWindowSystem());
+  CLog::Log(LOGINFO, "WAYLAND-QUIESCENCE destruction=COMPLETE");
+  return true;
 }
 
 bool CWinSystemWayland::CreateNewWindow(const std::string& name,
@@ -457,7 +461,7 @@ IShellSurface* CWinSystemWayland::CreateShellSurface(const std::string& name)
   return shell;
 }
 
-bool CWinSystemWayland::DestroyWindow()
+bool CWinSystemWayland::PrepareWaylandWindowDestruction()
 {
   const bool replacedSurface = static_cast<bool>(m_surface);
 
@@ -467,17 +471,29 @@ bool CWinSystemWayland::DestroyWindow()
 
   if (m_colorManager)
   {
-    if (!m_colorManager->PrepareForOwnerAdmissionClose(2s))
+    m_colorManager->BeginOwnerAdmissionClose();
+    if (!RetireGuiCompositeResourcesForWindowDestruction())
+    {
+      CLog::Log(LOGERROR, "WAYLAND-QUIESCENCE destruction=FAILED stage=GUI_RETIREMENT");
+      return false;
+    }
+    if (!m_colorManager->WaitForOwnerAdmissionQuiescence(2s))
     {
       CLog::Log(LOGERROR,
-                "WAYLAND-PREPARATION refusing owner admission close with unresolved cleanup");
+                "WAYLAND-QUIESCENCE destruction=FAILED stage=OWNER_ADMISSION_CLOSE unresolved cleanup");
       return false;
     }
     m_colorManager->UnsetSurface();
   }
 
+  return true;
+}
+
+void CWinSystemWayland::CompleteWaylandWindowDestruction()
+{
   // Close owner admission only after every accepted preparation has exact
-  // owner-thread physical completion.
+  // owner-thread physical completion, including derived current-context GUI
+  // retirement.
   CWinEventsWayland::SetDisplay(nullptr);
 
   m_shellSurface.reset();
@@ -491,6 +507,14 @@ bool CWinSystemWayland::DestroyWindow()
   m_surfaceOutputs.clear();
   m_surfaceSubmissions.clear();
   m_seatRegistry.reset();
+}
+
+bool CWinSystemWayland::DestroyWindow()
+{
+  if (!PrepareWaylandWindowDestruction())
+    return false;
+
+  CompleteWaylandWindowDestruction();
 
   return true;
 }

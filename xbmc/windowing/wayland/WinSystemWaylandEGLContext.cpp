@@ -281,18 +281,26 @@ bool CWinSystemWaylandEGLContext::CreateNewWindow(const std::string& name,
 
 bool CWinSystemWaylandEGLContext::DestroyWindow()
 {
+  // Revoke output authority and retire exact current-context GUI resources
+  // before unbinding the EGL surface or closing Wayland owner admission.
+  if (!PrepareWaylandWindowDestruction())
+    return false;
   if (!m_eglContext.DestroySurface())
     return false;
   static_cast<void>(m_outputPreparationSurfaceOwner.RetirePhysicalLifetime());
   m_nativeWindow = {};
 
-  return CWinSystemWaylandImpl::DestroyWindow();
+  CompleteWaylandWindowDestruction();
+  return true;
 }
 
 bool CWinSystemWaylandEGLContext::DestroyWindowSystem()
 {
   if (m_eglContext.GetEGLDisplay() != EGL_NO_DISPLAY && !m_eglSurfaceCapabilities.IsOwnerThread())
+  {
+    CLog::Log(LOGERROR, "WAYLAND-QUIESCENCE destruction=FAILED stage=EGL_OWNER_THREAD");
     return false;
+  }
 
   OnContextDestroying();
   static_cast<void>(m_outputPreparationSurfaceOwner.RetirePhysicalLifetime());
@@ -300,7 +308,11 @@ bool CWinSystemWaylandEGLContext::DestroyWindowSystem()
   ResetEglSurfaceCapabilities();
   const auto destroyStatus = m_eglContext.Destroy();
   if (!CEGLContextUtils::IsCompleteDestroyResult(destroyStatus))
+  {
+    CLog::Log(LOGERROR, "WAYLAND-QUIESCENCE destruction=FAILED stage=EGL_DESTROY status={}",
+              static_cast<int>(destroyStatus));
     return false;
+  }
 
   return CWinSystemWaylandImpl::DestroyWindowSystem();
 }

@@ -20,6 +20,13 @@ constexpr VideoAuthorityRevocationScope PRESENTATION_OUTPUT_SCOPES =
     VideoAuthorityRevocationScope::PRESENTATION | VideoAuthorityRevocationScope::CURRENT_OUTPUT |
     VideoAuthorityRevocationScope::OUTPUT_SHADOW;
 
+constexpr VideoAuthorityRevocationScope PREPARATION_AWARE_PRESENTATION_OUTPUT_SCOPES =
+    PRESENTATION_OUTPUT_SCOPES | VideoAuthorityRevocationScope::PLATFORM_PREPARATION;
+
+constexpr VideoAuthorityRevocationScope PREPARATION_AWARE_OUTPUT_SCOPES =
+    VideoAuthorityRevocationScope::CURRENT_OUTPUT | VideoAuthorityRevocationScope::OUTPUT_SHADOW |
+    VideoAuthorityRevocationScope::PLATFORM_PREPARATION;
+
 constexpr std::optional<VideoAuthorityRevocationScope> RequiredScopes(
     VideoAuthorityRevocationEvent event)
 {
@@ -28,17 +35,20 @@ constexpr std::optional<VideoAuthorityRevocationScope> RequiredScopes(
     case VideoAuthorityRevocationEvent::TIMELINE_INVALIDATION:
     case VideoAuthorityRevocationEvent::PRESENTATION_RESET:
     case VideoAuthorityRevocationEvent::CURRENT_PRESENTATION_LOST:
-      return PRESENTATION_OUTPUT_SCOPES;
+      return PREPARATION_AWARE_PRESENTATION_OUTPUT_SCOPES;
     case VideoAuthorityRevocationEvent::RENDERER_RECONFIGURE:
-      return PRESENTATION_OUTPUT_SCOPES | VideoAuthorityRevocationScope::POLICY_QUALIFICATION;
+      return PREPARATION_AWARE_PRESENTATION_OUTPUT_SCOPES |
+             VideoAuthorityRevocationScope::POLICY_QUALIFICATION;
     case VideoAuthorityRevocationEvent::SHUTDOWN:
     case VideoAuthorityRevocationEvent::OWNERSHIP_CONTAINMENT:
-      return PRESENTATION_OUTPUT_SCOPES | VideoAuthorityRevocationScope::ADMISSION;
+      return PREPARATION_AWARE_PRESENTATION_OUTPUT_SCOPES |
+             VideoAuthorityRevocationScope::ADMISSION;
     case VideoAuthorityRevocationEvent::COLOR_POLICY_CHANGE:
-      return VideoAuthorityRevocationScope::CURRENT_OUTPUT |
-             VideoAuthorityRevocationScope::OUTPUT_SHADOW |
+      return PREPARATION_AWARE_OUTPUT_SCOPES |
              VideoAuthorityRevocationScope::POLICY_QUALIFICATION;
     case VideoAuthorityRevocationEvent::OUTPUT_ADAPTER_CHANGE:
+      return PREPARATION_AWARE_OUTPUT_SCOPES |
+             VideoAuthorityRevocationScope::OUTPUT_TRANSITION;
     case VideoAuthorityRevocationEvent::NEWER_OUTPUT_AUTHORIZATION:
       return VideoAuthorityRevocationScope::CURRENT_OUTPUT |
              VideoAuthorityRevocationScope::OUTPUT_SHADOW |
@@ -49,11 +59,10 @@ constexpr std::optional<VideoAuthorityRevocationScope> RequiredScopes(
              VideoAuthorityRevocationScope::OUTPUT_SHADOW |
              VideoAuthorityRevocationScope::PLATFORM_PREPARATION;
     case VideoAuthorityRevocationEvent::FLUSH_PRESERVE:
-      return VideoAuthorityRevocationScope::CURRENT_OUTPUT |
-             VideoAuthorityRevocationScope::OUTPUT_SHADOW |
+      return PREPARATION_AWARE_OUTPUT_SCOPES |
              VideoAuthorityRevocationScope::POLICY_QUALIFICATION;
     case VideoAuthorityRevocationEvent::FLUSH_INVALIDATE:
-      return PRESENTATION_OUTPUT_SCOPES |
+      return PREPARATION_AWARE_PRESENTATION_OUTPUT_SCOPES |
              VideoAuthorityRevocationScope::POLICY_QUALIFICATION;
   }
   return std::nullopt;

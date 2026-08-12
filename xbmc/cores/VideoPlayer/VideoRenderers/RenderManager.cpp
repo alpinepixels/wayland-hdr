@@ -902,6 +902,7 @@ void CRenderManager::NotifyOutputAdapterChange()
         {KODI::VIDEO::VideoAuthorityRevocationEvent::OUTPUT_ADAPTER_CHANGE,
          KODI::VIDEO::VideoAuthorityRevocationScope::CURRENT_OUTPUT |
              KODI::VIDEO::VideoAuthorityRevocationScope::OUTPUT_SHADOW |
+             KODI::VIDEO::VideoAuthorityRevocationScope::PLATFORM_PREPARATION |
              KODI::VIDEO::VideoAuthorityRevocationScope::OUTPUT_TRANSITION});
   }
   if (revocation)
@@ -3253,6 +3254,7 @@ KODI::VIDEO::VideoColorPolicySnapshots CRenderManager::PublishColorPolicySnapsho
         {KODI::VIDEO::VideoAuthorityRevocationEvent::COLOR_POLICY_CHANGE,
          KODI::VIDEO::VideoAuthorityRevocationScope::CURRENT_OUTPUT |
              KODI::VIDEO::VideoAuthorityRevocationScope::OUTPUT_SHADOW |
+             KODI::VIDEO::VideoAuthorityRevocationScope::PLATFORM_PREPARATION |
              KODI::VIDEO::VideoAuthorityRevocationScope::POLICY_QUALIFICATION});
     if (revocation)
       RevokePolicyInputSnapshotAuthorityLocked(
@@ -3260,6 +3262,7 @@ KODI::VIDEO::VideoColorPolicySnapshots CRenderManager::PublishColorPolicySnapsho
           {KODI::VIDEO::VideoAuthorityRevocationEvent::COLOR_POLICY_CHANGE,
            KODI::VIDEO::VideoAuthorityRevocationScope::CURRENT_OUTPUT |
                KODI::VIDEO::VideoAuthorityRevocationScope::OUTPUT_SHADOW |
+               KODI::VIDEO::VideoAuthorityRevocationScope::PLATFORM_PREPARATION |
                KODI::VIDEO::VideoAuthorityRevocationScope::POLICY_QUALIFICATION},
           KODI::VIDEO::GetAuthorityTuple(*previous));
   }
@@ -3289,6 +3292,8 @@ CRenderManager::PublishOutputAdapterPreparationLocked(
        KODI::VIDEO::VideoAuthorityRevocationScope::CURRENT_OUTPUT |
            KODI::VIDEO::VideoAuthorityRevocationScope::
                OUTPUT_SHADOW |
+           KODI::VIDEO::VideoAuthorityRevocationScope::
+               PLATFORM_PREPARATION |
            KODI::VIDEO::VideoAuthorityRevocationScope::
                OUTPUT_TRANSITION},
       true);
@@ -5779,7 +5784,8 @@ CRenderManager::SchedulerApplicationResult CRenderManager::ApplyValidatedSchedul
             {KODI::VIDEO::VideoAuthorityRevocationEvent::CURRENT_PRESENTATION_LOST,
              KODI::VIDEO::VideoAuthorityRevocationScope::PRESENTATION |
                  KODI::VIDEO::VideoAuthorityRevocationScope::CURRENT_OUTPUT |
-                 KODI::VIDEO::VideoAuthorityRevocationScope::OUTPUT_SHADOW});
+                 KODI::VIDEO::VideoAuthorityRevocationScope::OUTPUT_SHADOW |
+                 KODI::VIDEO::VideoAuthorityRevocationScope::PLATFORM_PREPARATION});
         if (!revocation ||
             !RetirePresentationFrame(*stale, RendererRetirementReason::SCHEDULER_DROPPED))
           return SchedulerApplicationResult::TRANSITION_REJECTED;
@@ -6206,7 +6212,9 @@ void CRenderManager::DiscardBuffer(RenderDiscardReason reason)
                  KODI::VIDEO::VideoAuthorityRevocationScope::
                      CURRENT_OUTPUT |
                  KODI::VIDEO::VideoAuthorityRevocationScope::
-                     OUTPUT_SHADOW});
+                     OUTPUT_SHADOW |
+                 KODI::VIDEO::VideoAuthorityRevocationScope::
+                     PLATFORM_PREPARATION});
 
         for (int index = 1; index < m_QueueSize; ++index)
         {
@@ -6232,6 +6240,7 @@ void CRenderManager::DiscardBuffer(RenderDiscardReason reason)
             KODI::VIDEO::VideoAuthorityRevocationEvent::FLUSH_PRESERVE,
             KODI::VIDEO::VideoAuthorityRevocationScope::CURRENT_OUTPUT |
                 KODI::VIDEO::VideoAuthorityRevocationScope::OUTPUT_SHADOW |
+                KODI::VIDEO::VideoAuthorityRevocationScope::PLATFORM_PREPARATION |
                 KODI::VIDEO::VideoAuthorityRevocationScope::POLICY_QUALIFICATION};
         revocation = BeginAuthorityRevocationLocked(request);
         if (revocation)
@@ -6363,7 +6372,8 @@ CRenderManager::PreparePresentationResetLocked(
   KODI::VIDEO::VideoAuthorityRevocationScope scopes{
       KODI::VIDEO::VideoAuthorityRevocationScope::PRESENTATION |
       KODI::VIDEO::VideoAuthorityRevocationScope::CURRENT_OUTPUT |
-      KODI::VIDEO::VideoAuthorityRevocationScope::OUTPUT_SHADOW};
+      KODI::VIDEO::VideoAuthorityRevocationScope::OUTPUT_SHADOW |
+      KODI::VIDEO::VideoAuthorityRevocationScope::PLATFORM_PREPARATION};
   if (event == KODI::VIDEO::VideoAuthorityRevocationEvent::FLUSH_INVALIDATE)
   {
     scopes |= KODI::VIDEO::VideoAuthorityRevocationScope::POLICY_QUALIFICATION;
@@ -7531,7 +7541,9 @@ CRenderManager::ContainOwnershipCorruption(
            KODI::VIDEO::VideoAuthorityRevocationScope::
                CURRENT_OUTPUT |
            KODI::VIDEO::VideoAuthorityRevocationScope::
-               OUTPUT_SHADOW});
+               OUTPUT_SHADOW |
+           KODI::VIDEO::VideoAuthorityRevocationScope::
+               PLATFORM_PREPARATION});
 
   m_acceptingPresentations = false;
   SetSchedulerLifecycleLocked(
@@ -7965,7 +7977,8 @@ CRenderManager::PrepareRendererFlushLocked(
   KODI::VIDEO::VideoAuthorityRevocationScope scopes{
       KODI::VIDEO::VideoAuthorityRevocationScope::PRESENTATION |
       KODI::VIDEO::VideoAuthorityRevocationScope::CURRENT_OUTPUT |
-      KODI::VIDEO::VideoAuthorityRevocationScope::OUTPUT_SHADOW};
+      KODI::VIDEO::VideoAuthorityRevocationScope::OUTPUT_SHADOW |
+      KODI::VIDEO::VideoAuthorityRevocationScope::PLATFORM_PREPARATION};
   RendererRetirementReason retirementReason{
       RendererRetirementReason::TIMELINE_INVALIDATION};
 

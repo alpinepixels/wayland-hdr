@@ -34,24 +34,32 @@ struct EventScopes
 
 constexpr Scope PRESENTATION_OUTPUT =
     Scope::PRESENTATION | Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW;
+constexpr Scope PREPARATION_AWARE_PRESENTATION_OUTPUT =
+    PRESENTATION_OUTPUT | Scope::PLATFORM_PREPARATION;
+constexpr Scope PREPARATION_AWARE_OUTPUT =
+    Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW | Scope::PLATFORM_PREPARATION;
 
-constexpr std::array<EventScopes, 11> EVENT_SCOPES{{
-    {Event::TIMELINE_INVALIDATION, PRESENTATION_OUTPUT},
-    {Event::PRESENTATION_RESET, PRESENTATION_OUTPUT},
-    {Event::RENDERER_RECONFIGURE, PRESENTATION_OUTPUT | Scope::POLICY_QUALIFICATION},
-    {Event::SHUTDOWN, PRESENTATION_OUTPUT | Scope::ADMISSION},
+constexpr std::array<EventScopes, 13> EVENT_SCOPES{{
+    {Event::TIMELINE_INVALIDATION, PREPARATION_AWARE_PRESENTATION_OUTPUT},
+    {Event::PRESENTATION_RESET, PREPARATION_AWARE_PRESENTATION_OUTPUT},
+    {Event::RENDERER_RECONFIGURE,
+     PREPARATION_AWARE_PRESENTATION_OUTPUT | Scope::POLICY_QUALIFICATION},
+    {Event::SHUTDOWN, PREPARATION_AWARE_PRESENTATION_OUTPUT | Scope::ADMISSION},
     {Event::COLOR_POLICY_CHANGE,
-     Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW | Scope::POLICY_QUALIFICATION},
+     PREPARATION_AWARE_OUTPUT | Scope::POLICY_QUALIFICATION},
     {Event::OUTPUT_ADAPTER_CHANGE,
-     Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW | Scope::OUTPUT_TRANSITION},
-    {Event::CURRENT_PRESENTATION_LOST, PRESENTATION_OUTPUT},
-    {Event::OWNERSHIP_CONTAINMENT, PRESENTATION_OUTPUT | Scope::ADMISSION},
+     PREPARATION_AWARE_OUTPUT | Scope::OUTPUT_TRANSITION},
+    {Event::CURRENT_PRESENTATION_LOST, PREPARATION_AWARE_PRESENTATION_OUTPUT},
+    {Event::OWNERSHIP_CONTAINMENT, PREPARATION_AWARE_PRESENTATION_OUTPUT | Scope::ADMISSION},
     {Event::NEWER_OUTPUT_AUTHORIZATION,
      Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW | Scope::OUTPUT_TRANSITION},
     {Event::PLATFORM_CAPABILITY_LOSS,
      Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW | Scope::PLATFORM_PREPARATION},
     {Event::SURFACE_REPLACEMENT,
      Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW | Scope::PLATFORM_PREPARATION},
+    {Event::FLUSH_PRESERVE, PREPARATION_AWARE_OUTPUT | Scope::POLICY_QUALIFICATION},
+    {Event::FLUSH_INVALIDATE,
+     PREPARATION_AWARE_PRESENTATION_OUTPUT | Scope::POLICY_QUALIFICATION},
 }};
 
 constexpr std::array<Scope, 7> INDIVIDUAL_SCOPES{{
@@ -148,7 +156,8 @@ TEST(TestVideoAuthorityRevocation, IndependentOptionalScopesRemainCombinable)
 
 TEST(TestVideoAuthorityRevocation, ColorPolicyChangeDoesNotCancelPresentation)
 {
-  const Scope scopes = Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW | Scope::POLICY_QUALIFICATION;
+  const Scope scopes = Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW |
+                       Scope::PLATFORM_PREPARATION | Scope::POLICY_QUALIFICATION;
   EXPECT_FALSE(HasVideoAuthorityRevocationScopes(scopes, Scope::PRESENTATION));
   EXPECT_EQ(ValidateVideoAuthorityRevocationRequest({Event::COLOR_POLICY_CHANGE, scopes}),
             Status::VALID);
@@ -165,8 +174,26 @@ TEST(TestVideoAuthorityRevocation, NewerOutputAuthorizationDoesNotCancelPresenta
 
 TEST(TestVideoAuthorityRevocation, ShutdownRequiresAdmission)
 {
-  EXPECT_EQ(ValidateVideoAuthorityRevocationRequest({Event::SHUTDOWN, PRESENTATION_OUTPUT}),
+  EXPECT_EQ(ValidateVideoAuthorityRevocationRequest(
+                {Event::SHUTDOWN, PREPARATION_AWARE_PRESENTATION_OUTPUT}),
             Status::MISSING_REQUIRED_SCOPE);
+}
+
+TEST(TestVideoAuthorityRevocation, PreparingOwnerEventsRequirePlatformPreparation)
+{
+  for (const auto event : {Event::SHUTDOWN, Event::RENDERER_RECONFIGURE,
+                           Event::FLUSH_INVALIDATE})
+  {
+    const auto it = std::find_if(EVENT_SCOPES.cbegin(), EVENT_SCOPES.cend(),
+                                 [event](const EventScopes& entry) { return entry.event == event; });
+    ASSERT_NE(it, EVENT_SCOPES.cend());
+    EXPECT_EQ(ValidateVideoAuthorityRevocationRequest({event, it->minimum}), Status::VALID);
+    const Scope missingPlatform = static_cast<Scope>(
+        static_cast<uint32_t>(it->minimum) & ~static_cast<uint32_t>(Scope::PLATFORM_PREPARATION));
+    EXPECT_EQ(ValidateVideoAuthorityRevocationRequest(
+                  {event, missingPlatform}),
+              Status::MISSING_REQUIRED_SCOPE);
+  }
 }
 
 TEST(TestVideoAuthorityRevocation, PlatformPreparationIsADeferredLogicalScope)

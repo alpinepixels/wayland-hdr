@@ -173,6 +173,12 @@ protected:
   [[nodiscard]] bool SubmitCurrentOutputAuthorizationCommandWithGuiParticipant(
       const KODI::VIDEO::CurrentOutputAuthorizationCommand& command,
       bool requireGuiParticipant);
+  [[nodiscard]] bool PrepareWaylandWindowDestruction();
+  void CompleteWaylandWindowDestruction();
+  // A derived renderer retires exact current-context GUI bundles only after
+  // ColorManager has revoked their authority and before Wayland admission
+  // closes. The base has no backend-owned GUI bundle.
+  virtual bool RetireGuiCompositeResourcesForWindowDestruction() { return true; }
   virtual void SetContextSize(CSizeInt size) = 0;
   virtual IShellSurface* CreateShellSurface(const std::string& name);
 

@@ -8,6 +8,7 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <deque>
 #include <memory>
 #include <utility>
@@ -116,6 +117,12 @@ VideoAuthorityDeferredTargetRequest SurfaceReplacement()
            VideoAuthorityRevocationScope::PLATFORM_PREPARATION}};
 }
 
+VideoAuthorityDeferredTargetRequest PreparationScopedRevocation(
+    VideoAuthorityRevocationEvent event, VideoAuthorityRevocationScope scopes)
+{
+  return {VideoAuthorityRevocationTarget::PREPARING_RESOURCE_OWNER, {event, scopes}};
+}
+
 std::shared_ptr<CWaylandImageDescriptionPreparation> CreatePreparation(
     CWaylandImageDescriptionPreparationOwner& owner,
     CFakeBackend& backend,
@@ -216,6 +223,39 @@ TEST(TestWaylandImageDescriptionPreparationOwner, IsProductionPreparingResourceT
   EXPECT_EQ(owner.GetTarget(), VideoAuthorityRevocationTarget::PREPARING_RESOURCE_OWNER);
   EXPECT_EQ(owner.GetBindingKind(), VideoAuthorityDeferredBindingKind::PRODUCTION);
   EXPECT_EQ(owner.GetSnapshot().ownerIdentity, 41U);
+}
+
+TEST(TestWaylandImageDescriptionPreparationOwner,
+     RequiredLifecycleEventsReachPreparingOwnerWithPlatformPreparation)
+{
+  CWaylandImageDescriptionPreparationOwner owner;
+  using Event = VideoAuthorityRevocationEvent;
+  using Scope = VideoAuthorityRevocationScope;
+
+  const std::array requests{
+      PreparationScopedRevocation(Event::SHUTDOWN,
+                                  Scope::PRESENTATION | Scope::ADMISSION | Scope::CURRENT_OUTPUT |
+                                      Scope::OUTPUT_SHADOW | Scope::PLATFORM_PREPARATION),
+      PreparationScopedRevocation(Event::RENDERER_RECONFIGURE,
+                                  Scope::PRESENTATION | Scope::CURRENT_OUTPUT |
+                                      Scope::OUTPUT_SHADOW | Scope::POLICY_QUALIFICATION |
+                                      Scope::PLATFORM_PREPARATION),
+      PreparationScopedRevocation(Event::FLUSH_INVALIDATE,
+                                  Scope::PRESENTATION | Scope::CURRENT_OUTPUT |
+                                      Scope::OUTPUT_SHADOW | Scope::POLICY_QUALIFICATION |
+                                      Scope::PLATFORM_PREPARATION),
+  };
+  for (const auto& request : requests)
+  {
+    const auto result = owner.Revoke(request);
+    EXPECT_NE(result.failureReason, VideoAuthorityTargetFailureReason::INVALID_RESULT);
+  }
+
+  const auto malformed = owner.Revoke(PreparationScopedRevocation(
+      Event::SHUTDOWN, Scope::PRESENTATION | Scope::ADMISSION | Scope::CURRENT_OUTPUT |
+                           Scope::OUTPUT_SHADOW));
+  EXPECT_EQ(malformed.outcome, VideoAuthorityTargetOutcome::FAILED);
+  EXPECT_EQ(malformed.failureReason, VideoAuthorityTargetFailureReason::INVALID_RESULT);
 }
 
 TEST(TestWaylandImageDescriptionPreparationOwner, DefaultOwnerIdentityIsNonzeroAndUnique)

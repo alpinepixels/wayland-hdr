@@ -452,6 +452,16 @@ void CWinSystemWaylandEGLContextGL::OnContextDestroying()
 #endif
 }
 
+bool CWinSystemWaylandEGLContextGL::RetireGuiCompositeResourcesForWindowDestruction()
+{
+  // Application shutdown has already revoked the exact participant through
+  // ColorManager. Unlike ordinary context loss, this terminal physical path
+  // must report COMPLETE for each matching resource while the EGL context is
+  // current.
+  RetireModernGuiResourcesForOutputTeardown();
+  return true;
+}
+
 bool CWinSystemWaylandEGLContextGL::SetGuiCompositing(int colorTransfer)
 {
   // The modern qualified path has already supplied an immutable contract.

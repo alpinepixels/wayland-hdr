@@ -820,7 +820,8 @@ public:
     CRenderManager::AuthorityRevocationSnapshot snapshot;
     const KODI::VIDEO::VideoAuthorityRevocationRequest request{
         Event::TIMELINE_INVALIDATION,
-        Scope::PRESENTATION | Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW};
+        Scope::PRESENTATION | Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW |
+            Scope::PLATFORM_PREPARATION};
     snapshot.event = request.event;
     snapshot.scopes = request.scopes;
 
@@ -4126,7 +4127,8 @@ TEST(TestRenderManagerColorPolicySnapshots, RendererChangeRevokesCurrentOutputNo
   ASSERT_TRUE(publication.revocation);
   EXPECT_EQ(publication.revocation->event, Event::COLOR_POLICY_CHANGE);
   EXPECT_EQ(publication.revocation->scopes,
-            Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW | Scope::POLICY_QUALIFICATION);
+            Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW | Scope::PLATFORM_PREPARATION |
+                Scope::POLICY_QUALIFICATION);
   EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowAuthorization(manager));
   EXPECT_TRUE(CTestRenderManagerFlushAccess::IsCurrent(manager, frame.handle));
   ASSERT_TRUE(publication.revocation->policyInputResult);
@@ -4218,7 +4220,8 @@ TEST(TestRenderManagerPolicyInputRevocation, LateComputedPolicyIsRejected100Time
     ASSERT_TRUE(reservation);
     const auto result = manager.RevokePolicyInputSnapshotAuthority(
         {Event::COLOR_POLICY_CHANGE,
-         Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW | Scope::POLICY_QUALIFICATION},
+         Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW | Scope::PLATFORM_PREPARATION |
+             Scope::POLICY_QUALIFICATION},
         {policy.rendererGeneration, policy.displayGeneration, policy.settingsGeneration});
     ASSERT_EQ(result.outcome, KODI::VIDEO::VideoAuthorityTargetOutcome::LOGICAL_AUTHORITY_REVOKED);
     ASSERT_FALSE(result.cleanup);
@@ -4314,7 +4317,8 @@ TEST(TestRenderManagerPolicyInputRevocation, AdmittedFrameValuesAndOtherAuthorit
       CTestRenderManagerFlushAccess::StoredOutputPreparationComponents(manager);
   const auto result = manager.RevokePolicyInputSnapshotAuthority(
       {Event::OWNERSHIP_CONTAINMENT,
-       Scope::PRESENTATION | Scope::ADMISSION | Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW},
+       Scope::PRESENTATION | Scope::ADMISSION | Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW |
+           Scope::PLATFORM_PREPARATION},
       KODI::VIDEO::GetAuthorityTuple(snapshots));
   EXPECT_EQ(result.outcome, KODI::VIDEO::VideoAuthorityTargetOutcome::LOGICAL_AUTHORITY_REVOKED);
   const auto queuedAfter = CTestRenderManagerFlushAccess::Queued(manager, queued.handle);
@@ -4428,7 +4432,9 @@ TEST(TestRenderManagerFlush, FrameRevocationTransactionsUseExactEventsAndScopes)
   const auto reset = CTestRenderManagerFlushAccess::PreparePresentationReset(manager);
   ASSERT_TRUE(reset);
   EXPECT_EQ(reset->event, Event::PRESENTATION_RESET);
-  EXPECT_EQ(reset->scopes, Scope::PRESENTATION | Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW);
+  EXPECT_EQ(reset->scopes,
+            Scope::PRESENTATION | Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW |
+                Scope::PLATFORM_PREPARATION);
   EXPECT_EQ(reset->retirementReason, RendererRetirementReason::PRESENTATION_RESET);
 
   const auto timeline = CTestRenderManagerFlushAccess::PrepareRendererFlush(
@@ -4436,7 +4442,8 @@ TEST(TestRenderManagerFlush, FrameRevocationTransactionsUseExactEventsAndScopes)
   ASSERT_TRUE(timeline);
   EXPECT_EQ(timeline->event, Event::TIMELINE_INVALIDATION);
   EXPECT_EQ(timeline->scopes,
-            Scope::PRESENTATION | Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW);
+            Scope::PRESENTATION | Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW |
+                Scope::PLATFORM_PREPARATION);
   EXPECT_EQ(timeline->retirementReason, RendererRetirementReason::TIMELINE_INVALIDATION);
 
   const auto reconfigure = CTestRenderManagerFlushAccess::PrepareRendererFlush(
@@ -4445,7 +4452,7 @@ TEST(TestRenderManagerFlush, FrameRevocationTransactionsUseExactEventsAndScopes)
   EXPECT_EQ(reconfigure->event, Event::RENDERER_RECONFIGURE);
   EXPECT_EQ(reconfigure->scopes,
             Scope::PRESENTATION | Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW |
-                Scope::POLICY_QUALIFICATION);
+                Scope::PLATFORM_PREPARATION | Scope::POLICY_QUALIFICATION);
   EXPECT_EQ(reconfigure->retirementReason, RendererRetirementReason::RENDERER_RECONFIGURE);
 
   const auto shutdown =
@@ -4454,7 +4461,7 @@ TEST(TestRenderManagerFlush, FrameRevocationTransactionsUseExactEventsAndScopes)
   EXPECT_EQ(shutdown->event, Event::SHUTDOWN);
   EXPECT_EQ(shutdown->scopes,
             Scope::ADMISSION | Scope::PRESENTATION | Scope::CURRENT_OUTPUT |
-                Scope::OUTPUT_SHADOW);
+                Scope::OUTPUT_SHADOW | Scope::PLATFORM_PREPARATION);
   EXPECT_EQ(shutdown->retirementReason, RendererRetirementReason::SHUTDOWN);
   EXPECT_FALSE(CTestRenderManagerFlushAccess::AdmissionOpen(manager));
 }
@@ -4500,7 +4507,7 @@ TEST(TestRenderManagerOwnershipValidation, ContainmentUsesExactRevocationTransac
   EXPECT_EQ(containment->event, Event::OWNERSHIP_CONTAINMENT);
   EXPECT_EQ(containment->scopes,
             Scope::ADMISSION | Scope::PRESENTATION | Scope::CURRENT_OUTPUT |
-                Scope::OUTPUT_SHADOW);
+                Scope::OUTPUT_SHADOW | Scope::PLATFORM_PREPARATION);
   EXPECT_EQ(containment->retirementReason, RendererRetirementReason::OWNERSHIP_CONTAINMENT);
   EXPECT_FALSE(CTestRenderManagerFlushAccess::AdmissionOpen(manager));
 }
@@ -6092,7 +6099,8 @@ TEST(TestRenderManagerSchedulerBoundary,
   EXPECT_EQ(application.revocation->scopes,
             KODI::VIDEO::VideoAuthorityRevocationScope::PRESENTATION |
                 KODI::VIDEO::VideoAuthorityRevocationScope::CURRENT_OUTPUT |
-                KODI::VIDEO::VideoAuthorityRevocationScope::OUTPUT_SHADOW);
+                KODI::VIDEO::VideoAuthorityRevocationScope::OUTPUT_SHADOW |
+                KODI::VIDEO::VideoAuthorityRevocationScope::PLATFORM_PREPARATION);
   EXPECT_EQ(application.revocation->retirementReason,
             RendererRetirementReason::SCHEDULER_DROPPED);
 
@@ -6533,7 +6541,8 @@ TEST(TestRenderManagerOutputPreparation,
 
   const KODI::VIDEO::VideoAuthorityRevocationRequest request{
       Event::TIMELINE_INVALIDATION,
-      Scope::PRESENTATION | Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW};
+      Scope::PRESENTATION | Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW |
+          Scope::PLATFORM_PREPARATION};
 
   CDVDClock emptyClock;
   emptyClock.SetTimelineGeneration(1);
@@ -6643,7 +6652,8 @@ TEST(TestRenderManagerOutputPreparation,
 
   const KODI::VIDEO::VideoAuthorityRevocationRequest request{
       Event::TIMELINE_INVALIDATION,
-      Scope::PRESENTATION | Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW};
+      Scope::PRESENTATION | Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW |
+          Scope::PLATFORM_PREPARATION};
 
   CDVDClock clock;
   clock.SetTimelineGeneration(1);
@@ -6708,22 +6718,23 @@ TEST(TestRenderManagerOutputPreparation,
 
   const std::array<KODI::VIDEO::VideoAuthorityRevocationRequest, 10> requests{{
       {Event::TIMELINE_INVALIDATION,
-       Scope::PRESENTATION | Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW},
+       Scope::PRESENTATION | Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW |
+           Scope::PLATFORM_PREPARATION},
       {Event::SHUTDOWN,
        Scope::PRESENTATION | Scope::ADMISSION | Scope::CURRENT_OUTPUT |
-           Scope::OUTPUT_SHADOW},
+           Scope::OUTPUT_SHADOW | Scope::PLATFORM_PREPARATION},
       {Event::OWNERSHIP_CONTAINMENT,
        Scope::PRESENTATION | Scope::ADMISSION | Scope::CURRENT_OUTPUT |
-           Scope::OUTPUT_SHADOW},
+           Scope::OUTPUT_SHADOW | Scope::PLATFORM_PREPARATION},
       {Event::RENDERER_RECONFIGURE,
        Scope::PRESENTATION | Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW |
-           Scope::POLICY_QUALIFICATION},
+           Scope::PLATFORM_PREPARATION | Scope::POLICY_QUALIFICATION},
       {Event::COLOR_POLICY_CHANGE,
        Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW |
-           Scope::POLICY_QUALIFICATION},
+           Scope::PLATFORM_PREPARATION | Scope::POLICY_QUALIFICATION},
       {Event::OUTPUT_ADAPTER_CHANGE,
        Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW |
-           Scope::OUTPUT_TRANSITION},
+           Scope::PLATFORM_PREPARATION | Scope::OUTPUT_TRANSITION},
       {Event::PLATFORM_CAPABILITY_LOSS,
        Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW |
            Scope::PLATFORM_PREPARATION},
@@ -6732,10 +6743,11 @@ TEST(TestRenderManagerOutputPreparation,
            Scope::PLATFORM_PREPARATION},
       {Event::FLUSH_PRESERVE,
        Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW |
-           Scope::POLICY_QUALIFICATION},
+           Scope::PLATFORM_PREPARATION | Scope::POLICY_QUALIFICATION},
       {Event::FLUSH_INVALIDATE,
        Scope::PRESENTATION | Scope::CURRENT_OUTPUT |
-           Scope::OUTPUT_SHADOW | Scope::POLICY_QUALIFICATION},
+           Scope::OUTPUT_SHADOW | Scope::PLATFORM_PREPARATION |
+           Scope::POLICY_QUALIFICATION},
   }};
 
   for (const auto& request : requests)
@@ -6825,7 +6837,7 @@ TEST(TestRenderManagerOutputPreparation,
           manager,
           {Event::TIMELINE_INVALIDATION,
            Scope::PRESENTATION | Scope::CURRENT_OUTPUT |
-               Scope::OUTPUT_SHADOW},
+               Scope::OUTPUT_SHADOW | Scope::PLATFORM_PREPARATION},
           maximum);
 
   EXPECT_EQ(result.outcome, Outcome::FAILED);
@@ -6856,7 +6868,8 @@ TEST(
 
   const KODI::VIDEO::VideoAuthorityRevocationRequest request{
       Event::TIMELINE_INVALIDATION,
-      Scope::PRESENTATION | Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW};
+      Scope::PRESENTATION | Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW |
+          Scope::PLATFORM_PREPARATION};
 
   for (int iteration = 0; iteration < 100; ++iteration)
   {
@@ -7458,7 +7471,8 @@ TEST(TestRenderManagerOutputShadow, AdapterPublicationUsesExactRevocationTransac
   ASSERT_TRUE(revocation);
   EXPECT_EQ(revocation->event, Event::OUTPUT_ADAPTER_CHANGE);
   EXPECT_EQ(revocation->scopes,
-            Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW | Scope::OUTPUT_TRANSITION);
+            Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW | Scope::PLATFORM_PREPARATION |
+                Scope::OUTPUT_TRANSITION);
   EXPECT_TRUE(revocation->drainOutputShadowMailbox);
   EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowAuthorization(manager));
 }
@@ -7504,7 +7518,8 @@ TEST(TestRenderManagerOutputShadow, RevocationFanoutHooksRunWithOwnershipLocksAv
   const auto snapshot = CTestRenderManagerFlushAccess::BeginAuthorityRevocation(
       manager,
       {Event::COLOR_POLICY_CHANGE,
-       Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW | Scope::POLICY_QUALIFICATION});
+       Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW | Scope::PLATFORM_PREPARATION |
+           Scope::POLICY_QUALIFICATION});
   ASSERT_TRUE(snapshot);
 
   CTestRenderManagerFlushAccess::DrainOutputShadow(
@@ -7701,7 +7716,8 @@ TEST(TestRenderManagerOutputShadow,
 
   const KODI::VIDEO::VideoAuthorityRevocationRequest request{
       Event::TIMELINE_INVALIDATION,
-      Scope::PRESENTATION | Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW};
+      Scope::PRESENTATION | Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW |
+          Scope::PLATFORM_PREPARATION};
 
   CDVDClock clock;
   clock.SetTimelineGeneration(1);
@@ -7965,7 +7981,8 @@ TEST(TestRenderManagerOutputShadow,
 
   const KODI::VIDEO::VideoAuthorityRevocationRequest request{
       Event::TIMELINE_INVALIDATION,
-      Scope::PRESENTATION | Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW};
+      Scope::PRESENTATION | Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW |
+          Scope::PLATFORM_PREPARATION};
 
   const auto result =
       CTestRenderManagerFlushAccess::RevokeOutputShadow(
@@ -9906,38 +9923,46 @@ const std::array<AuthorityEventCase, 13>
         {AuthorityEvent::TIMELINE_INVALIDATION,
          AuthorityScope::PRESENTATION |
              AuthorityScope::CURRENT_OUTPUT |
-             AuthorityScope::OUTPUT_SHADOW},
+             AuthorityScope::OUTPUT_SHADOW |
+             AuthorityScope::PLATFORM_PREPARATION},
         {AuthorityEvent::PRESENTATION_RESET,
          AuthorityScope::PRESENTATION |
              AuthorityScope::CURRENT_OUTPUT |
-             AuthorityScope::OUTPUT_SHADOW},
+             AuthorityScope::OUTPUT_SHADOW |
+             AuthorityScope::PLATFORM_PREPARATION},
         {AuthorityEvent::RENDERER_RECONFIGURE,
          AuthorityScope::PRESENTATION |
              AuthorityScope::CURRENT_OUTPUT |
              AuthorityScope::OUTPUT_SHADOW |
+             AuthorityScope::PLATFORM_PREPARATION |
              AuthorityScope::POLICY_QUALIFICATION},
         {AuthorityEvent::SHUTDOWN,
          AuthorityScope::ADMISSION |
              AuthorityScope::PRESENTATION |
              AuthorityScope::CURRENT_OUTPUT |
-             AuthorityScope::OUTPUT_SHADOW},
+             AuthorityScope::OUTPUT_SHADOW |
+             AuthorityScope::PLATFORM_PREPARATION},
         {AuthorityEvent::COLOR_POLICY_CHANGE,
          AuthorityScope::CURRENT_OUTPUT |
              AuthorityScope::OUTPUT_SHADOW |
+             AuthorityScope::PLATFORM_PREPARATION |
              AuthorityScope::POLICY_QUALIFICATION},
         {AuthorityEvent::OUTPUT_ADAPTER_CHANGE,
          AuthorityScope::CURRENT_OUTPUT |
              AuthorityScope::OUTPUT_SHADOW |
+             AuthorityScope::PLATFORM_PREPARATION |
              AuthorityScope::OUTPUT_TRANSITION},
         {AuthorityEvent::CURRENT_PRESENTATION_LOST,
          AuthorityScope::PRESENTATION |
              AuthorityScope::CURRENT_OUTPUT |
-             AuthorityScope::OUTPUT_SHADOW},
+             AuthorityScope::OUTPUT_SHADOW |
+             AuthorityScope::PLATFORM_PREPARATION},
         {AuthorityEvent::OWNERSHIP_CONTAINMENT,
          AuthorityScope::ADMISSION |
-             AuthorityScope::PRESENTATION |
+         AuthorityScope::PRESENTATION |
              AuthorityScope::CURRENT_OUTPUT |
-             AuthorityScope::OUTPUT_SHADOW},
+             AuthorityScope::OUTPUT_SHADOW |
+             AuthorityScope::PLATFORM_PREPARATION},
         {AuthorityEvent::NEWER_OUTPUT_AUTHORIZATION,
          AuthorityScope::CURRENT_OUTPUT |
              AuthorityScope::OUTPUT_SHADOW |
@@ -9953,11 +9978,13 @@ const std::array<AuthorityEventCase, 13>
         {AuthorityEvent::FLUSH_PRESERVE,
          AuthorityScope::CURRENT_OUTPUT |
              AuthorityScope::OUTPUT_SHADOW |
+             AuthorityScope::PLATFORM_PREPARATION |
              AuthorityScope::POLICY_QUALIFICATION},
         {AuthorityEvent::FLUSH_INVALIDATE,
          AuthorityScope::PRESENTATION |
              AuthorityScope::CURRENT_OUTPUT |
              AuthorityScope::OUTPUT_SHADOW |
+             AuthorityScope::PLATFORM_PREPARATION |
              AuthorityScope::POLICY_QUALIFICATION},
     }};
 } // namespace
@@ -10211,7 +10238,8 @@ TEST(TestRenderManagerAuthorityFanout,
               {AuthorityEvent::TIMELINE_INVALIDATION,
                AuthorityScope::PRESENTATION |
                    AuthorityScope::CURRENT_OUTPUT |
-                   AuthorityScope::OUTPUT_SHADOW});
+                   AuthorityScope::OUTPUT_SHADOW |
+                   AuthorityScope::PLATFORM_PREPARATION});
 
   ASSERT_TRUE(execution);
   EXPECT_TRUE(execution->summary.mappingValid);
@@ -11606,7 +11634,8 @@ TEST(TestRenderManagerOutputImageDescriptionPreparation,
       {VideoAuthorityRevocationEvent::TIMELINE_INVALIDATION,
        VideoAuthorityRevocationScope::PRESENTATION |
            VideoAuthorityRevocationScope::CURRENT_OUTPUT |
-           VideoAuthorityRevocationScope::OUTPUT_SHADOW},
+           VideoAuthorityRevocationScope::OUTPUT_SHADOW |
+           VideoAuthorityRevocationScope::PLATFORM_PREPARATION},
       oldCommand.collectorQualificationGeneration);
   EXPECT_EQ(revoked.outcome,
             VideoAuthorityTargetOutcome::LOGICAL_AUTHORITY_REVOKED);

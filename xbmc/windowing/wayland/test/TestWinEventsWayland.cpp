@@ -33,6 +33,12 @@ public:
 protected:
   void SetContextSize(CSizeInt /*size*/) override {}
 };
+
+class CCompletingWaylandWindowSystem final : public CWinSystemWayland
+{
+protected:
+  void SetContextSize(CSizeInt /*size*/) override {}
+};
 } // namespace
 
 TEST(TestWaylandOwnerTaskExecutor, WindowSystemDestructionFailsClosedWhenOutputQuiescenceFails)
@@ -41,6 +47,13 @@ TEST(TestWaylandOwnerTaskExecutor, WindowSystemDestructionFailsClosedWhenOutputQ
 
   EXPECT_FALSE(system.DestroyWindowSystem());
   EXPECT_EQ(system.destroyWindowCalls, 1U);
+}
+
+TEST(TestWaylandOwnerTaskExecutor, CompletedWindowSystemDestructionReportsSuccess)
+{
+  CCompletingWaylandWindowSystem system;
+
+  EXPECT_TRUE(system.DestroyWindowSystem());
 }
 
 TEST(TestWaylandOwnerTaskExecutor, RunningAdmissionIsNonblockingAndWakesOwner)

@@ -1965,6 +1965,12 @@ public:
     return true;
   }
 
+  [[nodiscard]] bool IsGuiCompositeQuiescent() const
+  {
+    std::scoped_lock lock(m_mutex);
+    return !m_guiParticipant.HasLiveState();
+  }
+
 private:
   [[nodiscard]] bool HasUnresolvedRetirementLocked() const
   {
