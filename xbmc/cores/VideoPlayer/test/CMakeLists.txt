@@ -27,6 +27,10 @@ set(SOURCES TestAudioFrameAdmission.cpp
             TestVideoPlayerAudioTimelineAdmission.cpp
             TestVideoPlayerVideoRecovery.cpp)
 
+if(TARGET ${APP_NAME_LC}::LibPlacebo)
+  list(APPEND SOURCES TestLibplaceboRenderCore.cpp)
+endif()
+
 core_add_test_library(videoplayer_test)
 
 # Concrete OpenGL/libplacebo renderer tests require the complete application

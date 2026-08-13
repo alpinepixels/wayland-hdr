@@ -27,10 +27,13 @@ set(HEADERS BaseRenderer.h
             DebugRenderer.h)
 
 if(TARGET ${APP_NAME_LC}::LibPlacebo)
-  list(APPEND SOURCES LibPlacebo/LibPlaceboUtils.cpp
+  list(APPEND SOURCES LibPlacebo/LibplaceboRenderCore.cpp
+                      LibPlacebo/LibPlaceboUtils.cpp
                       LibPlaceboLibav.c
                       LinuxRendererGLColorTranslation.cpp)
-  list(APPEND HEADERS LibPlacebo/LibPlaceboUtils.h
+  list(APPEND HEADERS LibPlacebo/LibplaceboBackend.h
+                      LibPlacebo/LibplaceboRenderCore.h
+                      LibPlacebo/LibPlaceboUtils.h
                       LinuxRendererGLColorTranslation.h)
 endif()
 
