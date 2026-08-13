@@ -70,6 +70,12 @@ public:
   {
     return {LibplaceboOperationStatus::UNSUPPORTED, std::nullopt};
   }
+
+  [[nodiscard]] LibplaceboOperationStatus Retire(
+      LibplaceboImportedResourceBundle&, const LibplaceboBackendSnapshot&) override
+  {
+    return LibplaceboOperationStatus::UNSUPPORTED;
+  }
 };
 
 class CTestTargetProvider final : public ILibplaceboRenderTargetProvider
@@ -207,8 +213,10 @@ TEST(LibplaceboArchitectureTrenchTest, ImporterAndTargetContractsRemainAdmission
   static_assert(std::is_abstract_v<ILibplaceboRenderTargetProvider>);
 
   CTestImporter importer;
-  LibplaceboFrameImportRequest importRequest{
-      nullptr, PresentationResourceLease::Primary(PrimaryHandle()), ReadyBackendSnapshot()};
+  LibplaceboFrameImportRequest importRequest{nullptr,
+                                              PresentationResourceLease::Primary(PrimaryHandle()),
+                                              OpenGlContext(),
+                                              ReadyBackendSnapshot()};
   EXPECT_EQ(importer.Kind(), LibplaceboFrameImporterKind::SOFTWARE);
   EXPECT_EQ(importer.CanImport(importRequest), LibplaceboFrameImportAdmission::INVALID_REQUEST);
 

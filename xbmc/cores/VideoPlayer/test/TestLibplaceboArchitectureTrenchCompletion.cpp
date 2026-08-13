@@ -233,7 +233,8 @@ TEST(LibplaceboArchitectureTrenchCompletionTest,
   const auto work = Work(slot, resource, 17);
   KODI::VIDEO::VideoColorRenderRequest color;
   const LibplaceboRenderTargetIdentity target{Context(), 7};
-  const LibplaceboRenderRequest request{PresentationIdentity(), work, {Imported(resource)}, target,
+  auto imported = Imported(resource);
+  const LibplaceboRenderRequest request{PresentationIdentity(), work, {&imported}, target,
                                         ExecutionDomain(), &color};
   ASSERT_TRUE(request.IsStructurallyValid());
 

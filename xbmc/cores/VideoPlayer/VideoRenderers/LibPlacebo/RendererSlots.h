@@ -6,6 +6,7 @@
 #pragma once
 
 #include "GraphicsExecutionContext.h"
+#include "LibplaceboImportedResource.h"
 #include "PresentationResources.h"
 #include "RendererCompletion.h"
 #include "RendererSlotHandle.h"
@@ -13,10 +14,14 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <memory>
 #include <vector>
 
 namespace KODI::VIDEO::LIBPLACEBO
 {
+
+class ILibplaceboFrameImporter;
+struct LibplaceboBackendSnapshot;
 
 enum class RendererSlotLifecycleState
 {
@@ -29,6 +34,7 @@ enum class RendererSlotLifecycleState
 enum class RendererResourceLifecycleState
 {
   NOT_IMPORTED,
+  IMPORTED,
   RETIRING,
   TERMINAL,
 };
@@ -41,6 +47,15 @@ struct RendererSlotResourceState
   // Empty means no GPU/backend work was submitted. A resource may later own
   // several exact work units; renderer-wide idle is never completion evidence.
   std::vector<RendererCompletionToken> outstandingWork;
+  std::unique_ptr<LibplaceboImportedResourceBundle> imported;
+};
+
+struct RendererSlotResourceSnapshot
+{
+  PresentationResourceLease lease;
+  RendererResourceLifecycleState state{RendererResourceLifecycleState::NOT_IMPORTED};
+  std::vector<RendererCompletionToken> outstandingWork;
+  std::vector<LibplaceboImportedImageDescriptor> importedImages;
 };
 
 struct RendererSlotSnapshot
@@ -50,7 +65,7 @@ struct RendererSlotSnapshot
   VideoPictureIdentity presentationIdentity;
   PresentationResourceSet resources;
   GraphicsExecutionContextIdentity executionContext;
-  std::vector<RendererSlotResourceState> resourceStates;
+  std::vector<RendererSlotResourceSnapshot> resourceStates;
 };
 
 enum class RendererSlotAcquireStatus
@@ -82,6 +97,19 @@ enum class RendererSlotTransitionStatus
   INVALID_RESOURCE,
   INVALID_STATE,
   PENDING_COMPLETION,
+  PENDING_IMPORTED_RESOURCE,
+  BACKEND_ERROR,
+};
+
+enum class RendererSlotImportStatus
+{
+  ACCEPTED,
+  STALE_SLOT,
+  STALE_CONTEXT,
+  STALE_RESOURCE,
+  INVALID_STATE,
+  INVALID_IMPORTED_RESOURCE,
+  BACKEND_ERROR,
 };
 
 enum class RendererWorkTransitionStatus
@@ -134,6 +162,18 @@ public:
       const RendererSlotHandle& handle,
       const PresentationResourceLease& resource,
       const GraphicsExecutionContextIdentity& context);
+  [[nodiscard]] RendererSlotImportStatus AttachImportedResource(
+      const RendererSlotHandle& handle,
+      const PresentationResourceLease& resource,
+      const GraphicsExecutionContextIdentity& context,
+      LibplaceboImportedResourceBundle& imported,
+      ILibplaceboFrameImporter& importer,
+      const LibplaceboBackendSnapshot& backend);
+  [[nodiscard]] RendererSlotTransitionStatus RetireImportedResource(
+      const RendererSlotHandle& handle,
+      const PresentationResourceLease& resource,
+      const LibplaceboBackendSnapshot& backend,
+      ILibplaceboFrameImporter& importer);
 
   // Structural ownership only: production S02.1A creates no backend work.
   // Later importer/render/presenter paths must use this exact identity rather
@@ -150,16 +190,29 @@ public:
 private:
   struct RendererSlotRecord
   {
+    struct RendererSlotOccupancy
+    {
+      RendererSlotHandle handle;
+      RendererSlotLifecycleState state{RendererSlotLifecycleState::FREE};
+      VideoPictureIdentity presentationIdentity;
+      PresentationResourceSet resources;
+      GraphicsExecutionContextIdentity executionContext;
+      std::vector<RendererSlotResourceState> resourceStates;
+    };
+
     uint64_t lastGeneration{};
     RendererSlotLifecycleState state{RendererSlotLifecycleState::FREE};
-    std::optional<RendererSlotSnapshot> occupancy;
+    std::optional<RendererSlotOccupancy> occupancy;
   };
 
   [[nodiscard]] RendererSlotAcquireResult Reserve(const PresentationResourceSet& resources,
                                                   const GraphicsExecutionContextIdentity& context);
   [[nodiscard]] RendererSlotRecord* FindExactSlot(const RendererSlotHandle& handle);
   [[nodiscard]] const RendererSlotRecord* FindExactSlot(const RendererSlotHandle& handle) const;
-  [[nodiscard]] static bool AllResourcesTerminal(const RendererSlotSnapshot& slot);
+  [[nodiscard]] static RendererSlotSnapshot MakeSnapshot(
+      const RendererSlotRecord::RendererSlotOccupancy& slot);
+  [[nodiscard]] static bool AllResourcesTerminal(
+      const RendererSlotRecord::RendererSlotOccupancy& slot);
   [[nodiscard]] static bool AllOutstandingWorkTerminal(const RendererSlotResourceState& resource);
   void ReturnSlotToFree(RendererSlotRecord& slot);
 

@@ -24,7 +24,7 @@ struct LibplaceboRenderRequest
 {
   VideoPictureIdentity presentationIdentity;
   RendererWorkIdentity work;
-  std::vector<LibplaceboImportedResourceBundle> importedResources;
+  std::vector<const LibplaceboImportedResourceBundle*> importedResources;
   LibplaceboRenderTargetIdentity target;
   LibplaceboExecutionDomain executionDomain;
   const KODI::VIDEO::VideoColorRenderRequest* qualifiedColor{};
@@ -36,11 +36,12 @@ struct LibplaceboRenderRequest
       return false;
 
     bool containsWorkResource{false};
-    for (const auto& resource : importedResources)
+    for (const auto* resource : importedResources)
     {
-      if (!resource.IsStructurallyValid() || resource.executionContext != target.executionContext)
+      if (resource == nullptr || !resource->IsStructurallyValid() ||
+          resource->executionContext != target.executionContext)
         return false;
-      containsWorkResource = containsWorkResource || resource.resource == work.resource;
+      containsWorkResource = containsWorkResource || resource->resource == work.resource;
     }
     return containsWorkResource;
   }

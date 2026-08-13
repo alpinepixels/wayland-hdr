@@ -31,6 +31,7 @@ if(TARGET ${APP_NAME_LC}::LibPlacebo)
                       LibPlacebo/LibPlaceboUtils.cpp
                       LibPlacebo/RendererLibplacebo.cpp
                       LibPlacebo/RendererSlots.cpp
+                      LibPlacebo/SoftwareFrameImporter.cpp
                       LibPlaceboLibav.c
                       LinuxRendererGLColorTranslation.cpp)
   list(APPEND HEADERS LibPlacebo/ExternalImageDescriptor.h
@@ -52,6 +53,7 @@ if(TARGET ${APP_NAME_LC}::LibPlacebo)
                       LibPlacebo/RendererSlotHandle.h
                       LibPlacebo/RendererSlots.h
                       LibPlacebo/RendererWork.h
+                      LibPlacebo/SoftwareFrameImporter.h
                       LinuxRendererGLColorTranslation.h)
 endif()
 

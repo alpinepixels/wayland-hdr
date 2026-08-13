@@ -30,11 +30,14 @@ struct LibplaceboFrameImportRequest
 {
   const VideoPicture* picture{};
   PresentationResourceLease resource;
+  GraphicsExecutionContextIdentity expectedExecutionContext;
   LibplaceboBackendSnapshot backend;
 
   [[nodiscard]] bool IsStructurallyValid() const
   {
-    return picture != nullptr && resource.IsStructurallyValid() && backend.IsReady();
+    return picture != nullptr && resource.IsStructurallyValid() &&
+           expectedExecutionContext.IsValid() && backend.IsReady() &&
+           expectedExecutionContext == backend.executionContext;
   }
 };
 
@@ -60,6 +63,9 @@ public:
       const LibplaceboFrameImportRequest& request) const = 0;
   [[nodiscard]] virtual LibplaceboFrameImportResult Import(
       const LibplaceboFrameImportRequest& request) = 0;
+  [[nodiscard]] virtual LibplaceboOperationStatus Retire(
+      LibplaceboImportedResourceBundle& imported,
+      const LibplaceboBackendSnapshot& backend) = 0;
 };
 
 } // namespace KODI::VIDEO::LIBPLACEBO
