@@ -1,0 +1,246 @@
+/*
+ *  Copyright (C) 2026 Team Kodi
+ *  SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#include "cores/VideoPlayer/VideoRenderers/LibPlacebo/RendererLibplacebo.h"
+#include "cores/VideoPlayer/VideoRenderers/RenderFactory.h"
+
+#include <algorithm>
+#include <cstdint>
+#include <memory>
+#include <vector>
+
+#include <gtest/gtest.h>
+
+using namespace KODI::VIDEO::LIBPLACEBO;
+
+namespace
+{
+
+enum class ShellEvent
+{
+  BACKEND_SNAPSHOT,
+  CORE_CREATE,
+  CORE_DESTROY,
+  BACKEND_SHUTDOWN,
+};
+
+struct ShellObservation
+{
+  std::vector<ShellEvent> events;
+  bool createSucceeds{true};
+};
+
+ShellObservation g_observation;
+int g_logObject;
+int g_gpuObject;
+int g_rendererObject;
+
+pl_log FakeLog()
+{
+  return reinterpret_cast<pl_log>(&g_logObject);
+}
+
+pl_gpu FakeGpu()
+{
+  return reinterpret_cast<pl_gpu>(&g_gpuObject);
+}
+
+pl_renderer FakeRenderer()
+{
+  return reinterpret_cast<pl_renderer>(&g_rendererObject);
+}
+
+pl_renderer CreateRenderer(pl_log, pl_gpu)
+{
+  g_observation.events.emplace_back(ShellEvent::CORE_CREATE);
+  return g_observation.createSucceeds ? FakeRenderer() : nullptr;
+}
+
+void DestroyRenderer(pl_renderer* renderer)
+{
+  g_observation.events.emplace_back(ShellEvent::CORE_DESTROY);
+  *renderer = nullptr;
+}
+
+LibplaceboRendererApi RendererApi()
+{
+  return {CreateRenderer, DestroyRenderer};
+}
+
+LibplaceboBackendSnapshot ReadySnapshot(uint64_t generation = 31)
+{
+  return {FakeLog(), FakeGpu(), generation, true};
+}
+
+class CFakeLibplaceboBackend final : public ILibplaceboBackend
+{
+public:
+  explicit CFakeLibplaceboBackend(LibplaceboBackendSnapshot snapshot) : m_snapshot(snapshot) {}
+
+  LibplaceboBackendSnapshot Snapshot() const override
+  {
+    g_observation.events.emplace_back(ShellEvent::BACKEND_SNAPSHOT);
+    const auto snapshot = m_snapshot;
+    if (m_replaceAfterFirstSnapshot && ++m_snapshotCount == 1)
+      ++m_snapshot.contextGeneration;
+    return snapshot;
+  }
+
+  void Shutdown() override
+  {
+    ++shutdownCalls;
+    g_observation.events.emplace_back(ShellEvent::BACKEND_SHUTDOWN);
+  }
+
+  void ReplaceGenerationAfterFirstSnapshot() { m_replaceAfterFirstSnapshot = true; }
+
+  unsigned int shutdownCalls{};
+
+private:
+  mutable LibplaceboBackendSnapshot m_snapshot;
+  mutable unsigned int m_snapshotCount{};
+  bool m_replaceAfterFirstSnapshot{false};
+};
+
+std::size_t EventIndex(ShellEvent event)
+{
+  const auto it = std::find(g_observation.events.begin(), g_observation.events.end(), event);
+  return static_cast<std::size_t>(std::distance(g_observation.events.begin(), it));
+}
+
+class RendererLibplaceboTest : public testing::Test
+{
+protected:
+  void SetUp() override { g_observation = {}; }
+};
+} // namespace
+
+TEST_F(RendererLibplaceboTest, ReadyBackendCreatesOneCoreOwnedRenderer)
+{
+  auto backend = std::make_unique<CFakeLibplaceboBackend>(ReadySnapshot());
+  CRendererLibplacebo renderer{std::move(backend), RendererApi()};
+
+  EXPECT_TRUE(renderer.InitializeLibplacebo());
+  EXPECT_TRUE(renderer.IsLibplaceboInitialized());
+  EXPECT_EQ(
+      std::count(g_observation.events.begin(), g_observation.events.end(), ShellEvent::CORE_CREATE),
+      1);
+}
+
+TEST_F(RendererLibplaceboTest, InvalidBackendSnapshotFailsClosedWithoutCoreOwnership)
+{
+  auto snapshot = ReadySnapshot();
+  snapshot.ready = false;
+  auto backend = std::make_unique<CFakeLibplaceboBackend>(snapshot);
+  CRendererLibplacebo renderer{std::move(backend), RendererApi()};
+
+  EXPECT_FALSE(renderer.InitializeLibplacebo());
+  EXPECT_FALSE(renderer.IsLibplaceboInitialized());
+  EXPECT_EQ(
+      std::count(g_observation.events.begin(), g_observation.events.end(), ShellEvent::CORE_CREATE),
+      0);
+}
+
+TEST_F(RendererLibplaceboTest, CoreDestroysBeforeBackendShutdown)
+{
+  auto backend = std::make_unique<CFakeLibplaceboBackend>(ReadySnapshot());
+  auto* backendObserver = backend.get();
+  CRendererLibplacebo renderer{std::move(backend), RendererApi()};
+  ASSERT_TRUE(renderer.InitializeLibplacebo());
+
+  renderer.UnInit();
+
+  EXPECT_LT(EventIndex(ShellEvent::CORE_DESTROY), EventIndex(ShellEvent::BACKEND_SHUTDOWN));
+  EXPECT_EQ(backendObserver->shutdownCalls, 1U);
+}
+
+TEST_F(RendererLibplaceboTest, RepeatedUnInitDoesNotDoubleDestroyOrShutdownBackend)
+{
+  auto backend = std::make_unique<CFakeLibplaceboBackend>(ReadySnapshot());
+  auto* backendObserver = backend.get();
+  CRendererLibplacebo renderer{std::move(backend), RendererApi()};
+  ASSERT_TRUE(renderer.InitializeLibplacebo());
+
+  renderer.UnInit();
+  renderer.UnInit();
+
+  EXPECT_EQ(std::count(g_observation.events.begin(), g_observation.events.end(),
+                       ShellEvent::CORE_DESTROY),
+            1);
+  EXPECT_EQ(backendObserver->shutdownCalls, 1U);
+}
+
+TEST_F(RendererLibplaceboTest, SubmissionRemainsUnsupportedAndCallerRetained)
+{
+  CRendererLibplacebo renderer{nullptr, RendererApi()};
+  VideoPicture picture;
+  const RenderFrameHandle handle{3, 5};
+  KODI::VIDEO::VideoColorRenderRequest request;
+
+  const auto direct = renderer.SubmitVideoPicture(picture, handle);
+  const auto qualified = renderer.SubmitVideoPicture(picture, handle, request);
+
+  EXPECT_EQ(direct.status, RendererSubmissionStatus::UNSUPPORTED_RESOURCE);
+  EXPECT_EQ(direct.disposition, RendererSubmissionDisposition::CALLER_RETAINED);
+  EXPECT_EQ(qualified.status, RendererSubmissionStatus::UNSUPPORTED_RESOURCE);
+  EXPECT_EQ(qualified.disposition, RendererSubmissionDisposition::CALLER_RETAINED);
+  EXPECT_FALSE(renderer.HasBufferOwnership(handle));
+  EXPECT_FALSE(renderer.NeedBuffer(handle.index));
+  EXPECT_EQ(renderer.TryReleaseBuffer(handle), RendererReleaseStatus::BACKEND_ERROR);
+}
+
+TEST_F(RendererLibplaceboTest, CapabilitiesAndOutputHooksRemainFailClosed)
+{
+  CRendererLibplacebo renderer{nullptr, RendererApi()};
+  const auto execution = renderer.GetQualifiedExecutionCapability();
+  const auto colors = renderer.GetColorCapabilities();
+  KODI::VIDEO::VideoColorRenderRequest request;
+
+  EXPECT_EQ(renderer.GetQualifiedExecutionClass(),
+            KODI::VIDEO::RendererQualifiedExecutionClass::DIRECT_ONLY);
+  EXPECT_FALSE(execution.exactExecution);
+  EXPECT_FALSE(execution.authorizedSafeFallback);
+  EXPECT_EQ(colors.sourceImport, KODI::VIDEO::SourceImportCapability::UNSUPPORTED);
+  EXPECT_EQ(colors.dolbyVision, KODI::VIDEO::DolbyVisionProcessingCapability::NONE);
+  EXPECT_EQ(colors.hlg, KODI::VIDEO::HlgProcessingCapability::NONE);
+  EXPECT_EQ(colors.hdr10Plus, KODI::VIDEO::Hdr10PlusCapability::NONE);
+  EXPECT_FALSE(colors.pqToneMapping);
+  EXPECT_FALSE(colors.nativePlatformPresentation);
+  EXPECT_FALSE(renderer.AdmitQualifiedExecution(request).IsAccepted());
+  EXPECT_EQ(renderer.AdmitQualifiedExecution(request).rejection,
+            KODI::VIDEO::RendererQualifiedExecutionRejection::UNSUPPORTED_PROCESSING);
+  EXPECT_FALSE(renderer.GetOutputPreparationRenderTargetSnapshot().IsValid());
+  EXPECT_EQ(renderer.SubmitColorOutputSignal({}),
+            KODI::VIDEO::ColorOutputSignalSubmissionStatus::UNSUPPORTED_COMPATIBILITY_PATH);
+}
+
+TEST_F(RendererLibplaceboTest, ConstructionDoesNotRegisterWithRendererFactory)
+{
+  const auto before = VIDEOPLAYER::CRendererFactory::GetRenderers();
+  {
+    CRendererLibplacebo renderer{nullptr, RendererApi()};
+    EXPECT_EQ(VIDEOPLAYER::CRendererFactory::GetRenderers(), before);
+  }
+
+  EXPECT_EQ(VIDEOPLAYER::CRendererFactory::GetRenderers(), before);
+  EXPECT_EQ(VIDEOPLAYER::CRendererFactory::CreateRenderer("s01.3-libplacebo-shell", nullptr),
+            nullptr);
+}
+
+TEST_F(RendererLibplaceboTest, ChangedBackendGenerationCannotPublishOrReplaceCore)
+{
+  auto backend = std::make_unique<CFakeLibplaceboBackend>(ReadySnapshot(41));
+  backend->ReplaceGenerationAfterFirstSnapshot();
+  CRendererLibplacebo renderer{std::move(backend), RendererApi()};
+
+  EXPECT_FALSE(renderer.InitializeLibplacebo());
+  EXPECT_FALSE(renderer.IsLibplaceboInitialized());
+  EXPECT_EQ(
+      std::count(g_observation.events.begin(), g_observation.events.end(), ShellEvent::CORE_CREATE),
+      1);
+  EXPECT_EQ(std::count(g_observation.events.begin(), g_observation.events.end(),
+                       ShellEvent::CORE_DESTROY),
+            1);
+}

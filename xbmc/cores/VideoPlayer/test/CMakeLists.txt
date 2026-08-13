@@ -28,7 +28,8 @@ set(SOURCES TestAudioFrameAdmission.cpp
             TestVideoPlayerVideoRecovery.cpp)
 
 if(TARGET ${APP_NAME_LC}::LibPlacebo)
-  list(APPEND SOURCES TestLibplaceboRenderCore.cpp)
+  list(APPEND SOURCES TestLibplaceboRenderCore.cpp
+                      TestRendererLibplacebo.cpp)
 endif()
 
 if(TARGET ${APP_NAME_LC}::LibPlacebo AND TARGET ${APP_NAME_LC}::OpenGl)
