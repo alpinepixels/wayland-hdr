@@ -6,8 +6,7 @@
 #pragma once
 
 #include "GraphicsExecutionContext.h"
-
-#include <cstdint>
+#include "RendererWork.h"
 
 namespace KODI::VIDEO::LIBPLACEBO
 {
@@ -25,26 +24,25 @@ enum class RendererCompletionState
 /*!\brief Backend-neutral completion evidence identity.
  *
  * The backend owns any concrete fence/timeline object. This value carries only
- * its externally-supplied generation and exact execution-context identity, so
- * generic renderer ownership cannot mistake gpu-idle for completion of a
- * resource generation.
+ * its externally-supplied exact work identity and execution-context identity,
+ * so generic renderer ownership cannot mistake gpu-idle for completion of a
+ * contributing-resource lifetime.
  */
 struct RendererCompletionToken
 {
   GraphicsExecutionContextIdentity executionContext;
-  uint64_t resourceLifetimeGeneration{};
+  RendererWorkIdentity work;
   RendererCompletionState state{RendererCompletionState::INVALID};
 
   [[nodiscard]] bool IsValid() const
   {
-    return executionContext.IsValid() && resourceLifetimeGeneration != 0 &&
-           state != RendererCompletionState::INVALID;
+    return executionContext.IsValid() && work.IsValid() && state != RendererCompletionState::INVALID;
   }
 
   [[nodiscard]] bool IsExactFor(const GraphicsExecutionContextIdentity& context,
-                                uint64_t generation) const
+                                const RendererWorkIdentity& identity) const
   {
-    return IsValid() && executionContext == context && resourceLifetimeGeneration == generation;
+    return IsValid() && executionContext == context && work == identity;
   }
 };
 

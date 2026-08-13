@@ -123,18 +123,97 @@ RendererSlotTransitionStatus CLibplaceboRendererSlots::TerminalizeResource(
     return RendererSlotTransitionStatus::ALREADY_TERMINAL;
   if (it->state != RendererResourceLifecycleState::RETIRING)
     return RendererSlotTransitionStatus::INVALID_STATE;
-  if (it->completion.state == RendererCompletionState::PENDING)
+  if (!AllOutstandingWorkTerminal(*it))
     return RendererSlotTransitionStatus::PENDING_COMPLETION;
 
-  // S02.1 has no imported/backend resource and therefore no physical work to
-  // complete. This is a terminal release of NOT_SUBMITTED work, not a forged
-  // RendererCompletionState::COMPLETE result.
+  // An empty work collection means no backend work was submitted. This does
+  // not manufacture RendererCompletionState::COMPLETE for future work.
   it->state = RendererResourceLifecycleState::TERMINAL;
 
   if (AllResourcesTerminal(slot))
     ReturnSlotToFree(*record);
 
   return RendererSlotTransitionStatus::ACCEPTED;
+}
+
+RendererWorkTransitionStatus CLibplaceboRendererSlots::RegisterWorkForStructuralOwnership(
+    const RendererWorkIdentity& work, const GraphicsExecutionContextIdentity& context)
+{
+  if (!work.IsValid())
+    return RendererWorkTransitionStatus::STALE_WORK;
+
+  RendererSlotRecord* record = FindExactSlot(work.slot);
+  if (record == nullptr)
+    return RendererWorkTransitionStatus::STALE_SLOT;
+
+  RendererSlotSnapshot& slot = *record->occupancy;
+  if (slot.executionContext != context)
+    return RendererWorkTransitionStatus::STALE_CONTEXT;
+  if (record->state != RendererSlotLifecycleState::OCCUPIED)
+    return RendererWorkTransitionStatus::INVALID_STATE;
+
+  auto resource = std::find_if(slot.resourceStates.begin(), slot.resourceStates.end(),
+                               [&work](const RendererSlotResourceState& candidate)
+                               { return candidate.lease == work.resource; });
+  if (resource == slot.resourceStates.end())
+    return RendererWorkTransitionStatus::STALE_RESOURCE;
+  if (resource->state != RendererResourceLifecycleState::NOT_IMPORTED)
+    return RendererWorkTransitionStatus::INVALID_STATE;
+
+  const auto existing = std::find_if(
+      resource->outstandingWork.begin(), resource->outstandingWork.end(),
+      [&work](const RendererCompletionToken& completion) { return completion.work == work; });
+  if (existing != resource->outstandingWork.end())
+    return RendererWorkTransitionStatus::ALREADY_REGISTERED;
+
+  resource->outstandingWork.push_back({context, work, RendererCompletionState::PENDING});
+  return RendererWorkTransitionStatus::ACCEPTED;
+}
+
+RendererWorkTransitionStatus CLibplaceboRendererSlots::ReconcileWorkCompletion(
+    const RendererCompletionToken& completion)
+{
+  if (!completion.IsValid())
+    return RendererWorkTransitionStatus::INVALID_COMPLETION;
+
+  RendererSlotRecord* record = FindExactSlot(completion.work.slot);
+  if (record == nullptr)
+    return RendererWorkTransitionStatus::STALE_SLOT;
+
+  RendererSlotSnapshot& slot = *record->occupancy;
+  if (slot.executionContext != completion.executionContext)
+    return RendererWorkTransitionStatus::STALE_CONTEXT;
+
+  auto resource = std::find_if(slot.resourceStates.begin(), slot.resourceStates.end(),
+                               [&completion](const RendererSlotResourceState& candidate)
+                               { return candidate.lease == completion.work.resource; });
+  if (resource == slot.resourceStates.end())
+    return RendererWorkTransitionStatus::STALE_RESOURCE;
+
+  auto work = std::find_if(resource->outstandingWork.begin(), resource->outstandingWork.end(),
+                           [&completion](const RendererCompletionToken& candidate)
+                           { return candidate.work == completion.work; });
+  if (work == resource->outstandingWork.end())
+    return RendererWorkTransitionStatus::STALE_WORK;
+  if (work->state == RendererCompletionState::COMPLETE)
+    return RendererWorkTransitionStatus::ALREADY_REGISTERED;
+
+  switch (completion.state)
+  {
+    case RendererCompletionState::PENDING:
+      return RendererWorkTransitionStatus::PENDING_COMPLETION;
+    case RendererCompletionState::COMPLETE:
+      *work = completion;
+      return RendererWorkTransitionStatus::ACCEPTED;
+    case RendererCompletionState::STALE_CONTEXT:
+      return RendererWorkTransitionStatus::STALE_CONTEXT;
+    case RendererCompletionState::FAILED:
+      return RendererWorkTransitionStatus::BACKEND_ERROR;
+    case RendererCompletionState::INVALID:
+      return RendererWorkTransitionStatus::INVALID_COMPLETION;
+  }
+
+  return RendererWorkTransitionStatus::INVALID_COMPLETION;
 }
 
 std::optional<RendererSlotSnapshot> CLibplaceboRendererSlots::Snapshot(
@@ -146,6 +225,7 @@ std::optional<RendererSlotSnapshot> CLibplaceboRendererSlots::Snapshot(
 
 RendererSlotShutdownStatus CLibplaceboRendererSlots::Shutdown()
 {
+  bool pendingCompletion{false};
   for (RendererSlotRecord& record : m_slots)
   {
     if (record.state == RendererSlotLifecycleState::FREE || !record.occupancy.has_value())
@@ -167,14 +247,20 @@ RendererSlotShutdownStatus CLibplaceboRendererSlots::Shutdown()
     {
       if (resource.state == RendererResourceLifecycleState::TERMINAL)
         continue;
-      if (resource.completion.state == RendererCompletionState::PENDING)
-        return RendererSlotShutdownStatus::PENDING_COMPLETION;
+      if (!AllOutstandingWorkTerminal(resource))
+      {
+        pendingCompletion = true;
+        continue;
+      }
       resource.state = RendererResourceLifecycleState::TERMINAL;
     }
-    ReturnSlotToFree(record);
+
+    if (AllResourcesTerminal(slot))
+      ReturnSlotToFree(record);
   }
 
-  return RendererSlotShutdownStatus::QUIESCENT;
+  return pendingCompletion ? RendererSlotShutdownStatus::PENDING_COMPLETION
+                           : RendererSlotShutdownStatus::QUIESCENT;
 }
 
 CLibplaceboRendererSlots::RendererSlotRecord* CLibplaceboRendererSlots::FindExactSlot(
@@ -212,6 +298,14 @@ bool CLibplaceboRendererSlots::AllResourcesTerminal(const RendererSlotSnapshot& 
   return std::all_of(slot.resourceStates.cbegin(), slot.resourceStates.cend(),
                      [](const RendererSlotResourceState& resource)
                      { return resource.state == RendererResourceLifecycleState::TERMINAL; });
+}
+
+bool CLibplaceboRendererSlots::AllOutstandingWorkTerminal(
+    const RendererSlotResourceState& resource)
+{
+  return std::all_of(resource.outstandingWork.cbegin(), resource.outstandingWork.cend(),
+                     [](const RendererCompletionToken& completion)
+                     { return completion.state == RendererCompletionState::COMPLETE; });
 }
 
 void CLibplaceboRendererSlots::ReturnSlotToFree(RendererSlotRecord& slot)

@@ -6,20 +6,15 @@
 #pragma once
 
 #include "LibplaceboBackend.h"
-#include "PresentationResources.h"
+#include "LibplaceboImportedResource.h"
+#include "LibplaceboOperation.h"
+
+#include <optional>
 
 class VideoPicture;
 
 namespace KODI::VIDEO::LIBPLACEBO
 {
-
-enum class LibplaceboFrameImporterKind
-{
-  UNKNOWN,
-  SOFTWARE,
-  VAAPI,
-  EXTERNAL_IMAGE,
-};
 
 enum class LibplaceboFrameImportAdmission
 {
@@ -43,11 +38,17 @@ struct LibplaceboFrameImportRequest
   }
 };
 
+struct LibplaceboFrameImportResult
+{
+  LibplaceboOperationStatus status{LibplaceboOperationStatus::BACKEND_ERROR};
+  std::optional<LibplaceboImportedResourceBundle> imported;
+};
+
 /*!\brief Backend-neutral source importer admission boundary.
  *
- * S02.0 defines only selection/admission. S03 will add the returned imported
- * resource contract after software-frame source ownership is inspected; no
- * pl_tex, backend texture, or external memory object is manufactured here.
+ * No concrete importer exists yet. Import() establishes the S03 result
+ * contract without manufacturing pl_tex, backend texture or external memory
+ * in this architecture slice.
  */
 class ILibplaceboFrameImporter
 {
@@ -57,6 +58,8 @@ public:
   [[nodiscard]] virtual LibplaceboFrameImporterKind Kind() const = 0;
   [[nodiscard]] virtual LibplaceboFrameImportAdmission CanImport(
       const LibplaceboFrameImportRequest& request) const = 0;
+  [[nodiscard]] virtual LibplaceboFrameImportResult Import(
+      const LibplaceboFrameImportRequest& request) = 0;
 };
 
 } // namespace KODI::VIDEO::LIBPLACEBO

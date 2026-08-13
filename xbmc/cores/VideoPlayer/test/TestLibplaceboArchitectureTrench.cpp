@@ -10,6 +10,7 @@
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/PresentationResources.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/RendererCompletion.h"
 
+#include <optional>
 #include <type_traits>
 
 #include <gtest/gtest.h>
@@ -34,13 +35,19 @@ RenderFrameHandle PrimaryHandle()
   return {2, 11};
 }
 
+RendererWorkIdentity Work(uint64_t generation = 13)
+{
+  return {{1, 7}, PresentationResourceLease::Primary(PrimaryHandle()), generation};
+}
+
 LibplaceboBackendSnapshot ReadyBackendSnapshot()
 {
   return {reinterpret_cast<pl_log>(uintptr_t{1}),
           reinterpret_cast<pl_gpu>(uintptr_t{2}),
           OpenGlContext(),
           {true, true, false, 4},
-          true};
+          true,
+          {LibplaceboExecutionDomainKind::CONTEXT_AFFINE, 17}};
 }
 
 class CTestImporter final : public ILibplaceboFrameImporter
@@ -57,6 +64,12 @@ public:
     return request.IsStructurallyValid() ? LibplaceboFrameImportAdmission::ACCEPTED
                                          : LibplaceboFrameImportAdmission::INVALID_REQUEST;
   }
+
+  [[nodiscard]] LibplaceboFrameImportResult Import(
+      const LibplaceboFrameImportRequest&) override
+  {
+    return {LibplaceboOperationStatus::UNSUPPORTED, std::nullopt};
+  }
 };
 
 class CTestTargetProvider final : public ILibplaceboRenderTargetProvider
@@ -68,7 +81,7 @@ public:
   {
     if (!backend.IsReady() || !descriptor.IsStructurallyValid())
       return LibplaceboRenderTargetAdmission::INVALID_DESCRIPTOR;
-    return backend.executionContext == descriptor.executionContext
+    return backend.executionContext == descriptor.identity.executionContext
                ? LibplaceboRenderTargetAdmission::ACCEPTED
                : LibplaceboRenderTargetAdmission::STALE_CONTEXT;
   }
@@ -101,6 +114,9 @@ TEST(LibplaceboArchitectureTrenchTest, BackendSnapshotPreservesIdentityAndCapabi
   EXPECT_TRUE(snapshot.capabilities.explicitCompletionEvidence);
   EXPECT_FALSE(snapshot.capabilities.renderTargetProvider);
   EXPECT_EQ(snapshot.capabilities.maxExternalImagePlanes, 4U);
+  EXPECT_TRUE(snapshot.executionDomain.IsValid());
+  EXPECT_EQ(snapshot.executionDomain.kind, LibplaceboExecutionDomainKind::CONTEXT_AFFINE);
+  EXPECT_EQ(snapshot.executionDomain.generation, 17U);
 }
 
 TEST(LibplaceboArchitectureTrenchTest, SinglePrimaryResourceRetainsOneLogicalPresentationIdentity)
@@ -153,14 +169,14 @@ TEST(LibplaceboArchitectureTrenchTest, DuplicateAuxiliaryLeaseIsRejectedWithoutC
   EXPECT_EQ(*resources.primary.primaryHandle, PrimaryHandle());
 }
 
-TEST(LibplaceboArchitectureTrenchTest, CompletionTokenRequiresExactContextAndResourceGeneration)
+TEST(LibplaceboArchitectureTrenchTest, CompletionTokenRequiresExactContextAndWorkIdentity)
 {
-  RendererCompletionToken token{OpenGlContext(), 31, RendererCompletionState::PENDING};
+  RendererCompletionToken token{OpenGlContext(), Work(), RendererCompletionState::PENDING};
 
   EXPECT_TRUE(token.IsValid());
-  EXPECT_TRUE(token.IsExactFor(OpenGlContext(), 31));
-  EXPECT_FALSE(token.IsExactFor(OpenGlContext(), 32));
-  EXPECT_FALSE(token.IsExactFor(OpenGlContext(18), 31));
+  EXPECT_TRUE(token.IsExactFor(OpenGlContext(), Work()));
+  EXPECT_FALSE(token.IsExactFor(OpenGlContext(), Work(14)));
+  EXPECT_FALSE(token.IsExactFor(OpenGlContext(18), Work()));
 
   token.state = RendererCompletionState::INVALID;
   EXPECT_FALSE(token.IsValid());
@@ -197,10 +213,10 @@ TEST(LibplaceboArchitectureTrenchTest, ImporterAndTargetContractsRemainAdmission
   EXPECT_EQ(importer.CanImport(importRequest), LibplaceboFrameImportAdmission::INVALID_REQUEST);
 
   CTestTargetProvider targetProvider;
-  const LibplaceboRenderTargetDescriptor target{OpenGlContext(), 1920, 1080, {1}};
+  const LibplaceboRenderTargetDescriptor target{{OpenGlContext(), 3}, 1920, 1080, {1}};
   EXPECT_EQ(targetProvider.CanProvide(ReadyBackendSnapshot(), target),
             LibplaceboRenderTargetAdmission::ACCEPTED);
-  EXPECT_EQ(targetProvider.CanProvide(ReadyBackendSnapshot(), {OpenGlContext(18), 1920, 1080, {1}}),
+  EXPECT_EQ(targetProvider.CanProvide(ReadyBackendSnapshot(), {{OpenGlContext(18), 3}, 1920, 1080, {1}}),
             LibplaceboRenderTargetAdmission::STALE_CONTEXT);
 }
 
@@ -213,9 +229,10 @@ TEST(LibplaceboArchitectureTrenchTest, DiagnosticsArePassiveBackendNeutralValueF
   diagnostic.presentationIdentity = PresentationIdentity();
   diagnostic.resourceRole = PresentationResourceRole::PRIMARY;
   diagnostic.primaryHandle = PrimaryHandle();
-  diagnostic.completion = {OpenGlContext(), 11, RendererCompletionState::PENDING};
+  diagnostic.work = Work();
+  diagnostic.completion = {OpenGlContext(), Work(), RendererCompletionState::PENDING};
 
   EXPECT_TRUE(diagnostic.executionContext.IsValid());
   ASSERT_TRUE(diagnostic.completion.has_value());
-  EXPECT_TRUE(diagnostic.completion->IsExactFor(OpenGlContext(), 11));
+  EXPECT_TRUE(diagnostic.completion->IsExactFor(OpenGlContext(), Work()));
 }

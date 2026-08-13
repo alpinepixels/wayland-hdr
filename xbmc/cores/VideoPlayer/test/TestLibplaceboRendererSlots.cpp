@@ -69,7 +69,7 @@ TEST(LibplaceboRendererSlotsTest, FirstCurrentExecutionReservationRetainsExactOw
   ASSERT_EQ(snapshot->resourceStates.size(), 1U);
   EXPECT_EQ(snapshot->resourceStates.front().lease.role, PresentationResourceRole::PRIMARY);
   EXPECT_EQ(snapshot->resourceStates.front().state, RendererResourceLifecycleState::NOT_IMPORTED);
-  EXPECT_EQ(snapshot->resourceStates.front().completion.state, RendererCompletionState::INVALID);
+  EXPECT_TRUE(snapshot->resourceStates.front().outstandingWork.empty());
 }
 
 TEST(LibplaceboRendererSlotsTest, SlotAndPresentationAndPrimaryLeaseIdentitiesRemainDistinct)
@@ -140,7 +140,7 @@ TEST(LibplaceboRendererSlotsTest, ResourceTerminalFanInReturnsSlotFreeOnlyAfterA
   EXPECT_EQ(snapshot->state, RendererSlotLifecycleState::RETIRING);
   EXPECT_EQ(snapshot->resourceStates[0].state, RendererResourceLifecycleState::TERMINAL);
   EXPECT_EQ(snapshot->resourceStates[1].state, RendererResourceLifecycleState::RETIRING);
-  EXPECT_EQ(snapshot->resourceStates[0].completion.state, RendererCompletionState::INVALID);
+  EXPECT_TRUE(snapshot->resourceStates[0].outstandingWork.empty());
 
   ASSERT_EQ(slots.TerminalizeResource(result.handle, resources.auxiliaryResources[0], Context()),
             RendererSlotTransitionStatus::ACCEPTED);

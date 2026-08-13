@@ -75,7 +75,8 @@ LibplaceboBackendSnapshot ReadySnapshot()
           FakeGpu(),
           {GraphicsBackendType::OPENGL, GraphicsPhysicalDeviceIdentity::UNKNOWN, 41},
           {},
-          true};
+          true,
+          {LibplaceboExecutionDomainKind::CONTEXT_AFFINE, 41}};
 }
 
 class LibplaceboRenderCoreTest : public testing::Test

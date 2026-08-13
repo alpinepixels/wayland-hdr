@@ -37,14 +37,21 @@ if(TARGET ${APP_NAME_LC}::LibPlacebo)
                       LibPlacebo/GraphicsExecutionContext.h
                       LibPlacebo/LibplaceboBackend.h
                       LibPlacebo/LibplaceboDiagnostics.h
+                      LibPlacebo/LibplaceboExecutionDomain.h
                       LibPlacebo/LibplaceboFrameImporter.h
+                      LibPlacebo/LibplaceboImportedResource.h
+                      LibPlacebo/LibplaceboOperation.h
+                      LibPlacebo/LibplaceboPresenter.h
                       LibPlacebo/LibplaceboRenderCore.h
+                      LibPlacebo/LibplaceboRenderOperation.h
                       LibPlacebo/LibplaceboRenderTarget.h
                       LibPlacebo/LibPlaceboUtils.h
                       LibPlacebo/PresentationResources.h
                       LibPlacebo/RendererLibplacebo.h
                       LibPlacebo/RendererCompletion.h
+                      LibPlacebo/RendererSlotHandle.h
                       LibPlacebo/RendererSlots.h
+                      LibPlacebo/RendererWork.h
                       LinuxRendererGLColorTranslation.h)
 endif()
 

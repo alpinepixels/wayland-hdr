@@ -7,7 +7,10 @@
 
 #include "ExternalImageDescriptor.h"
 #include "LibplaceboFrameImporter.h"
+#include "LibplaceboOperation.h"
+#include "LibplaceboRenderOperation.h"
 #include "LibplaceboRenderTarget.h"
+#include "RendererWork.h"
 #include "PresentationResources.h"
 #include "RendererCompletion.h"
 
@@ -23,6 +26,8 @@ enum class LibplaceboRendererDiagnosticStage
   IMPORTER,
   RESOURCE,
   TARGET,
+  RENDER,
+  PRESENTER,
   COMPLETION,
 };
 
@@ -41,15 +46,19 @@ struct LibplaceboRendererDiagnosticSnapshot
   LibplaceboRendererDiagnosticStage stage{LibplaceboRendererDiagnosticStage::BACKEND};
   LibplaceboRendererDiagnosticOutcome outcome{LibplaceboRendererDiagnosticOutcome::REJECTED};
   GraphicsExecutionContextIdentity executionContext;
+  std::optional<LibplaceboExecutionDomain> executionDomain;
   VideoPictureIdentity presentationIdentity;
   PresentationResourceRole resourceRole{PresentationResourceRole::PRIMARY};
   std::optional<RenderFrameHandle> primaryHandle;
   std::optional<PresentationResourceLeaseIdentity> auxiliaryIdentity;
+  std::optional<RendererWorkIdentity> work;
   std::optional<LibplaceboFrameImporterKind> importer;
   std::optional<ExternalImageHandleClass> externalHandleClass;
   std::optional<ExternalImageFormat> sourceFormat;
   std::optional<LibplaceboRenderTargetDescriptor> target;
+  std::optional<LibplaceboRenderTargetIdentity> targetIdentity;
   std::optional<RendererCompletionToken> completion;
+  std::optional<LibplaceboOperationStatus> operationStatus;
 };
 
 } // namespace KODI::VIDEO::LIBPLACEBO

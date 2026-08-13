@@ -65,7 +65,8 @@ LibplaceboBackendSnapshot COpenGLLibplaceboBackend::Snapshot() const
       m_gpu,
       {GraphicsBackendType::OPENGL, GraphicsPhysicalDeviceIdentity::UNKNOWN, m_context.generation},
       {},
-      true};
+      true,
+      {LibplaceboExecutionDomainKind::CONTEXT_AFFINE, m_context.generation}};
 }
 
 void COpenGLLibplaceboBackend::Shutdown()

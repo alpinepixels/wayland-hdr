@@ -6,6 +6,7 @@
 #pragma once
 
 #include "GraphicsExecutionContext.h"
+#include "LibplaceboExecutionDomain.h"
 
 #include <cstdint>
 
@@ -44,14 +45,16 @@ struct LibplaceboBackendCapabilities
 struct LibplaceboBackendSnapshot
 {
   pl_log log{};
-  pl_gpu gpu{};
+ pl_gpu gpu{};
   GraphicsExecutionContextIdentity executionContext;
   LibplaceboBackendCapabilities capabilities;
   bool ready{false};
+  LibplaceboExecutionDomain executionDomain;
 
   [[nodiscard]] bool IsReady() const
   {
-    return ready && log != nullptr && gpu != nullptr && executionContext.IsValid();
+    return ready && log != nullptr && gpu != nullptr && executionContext.IsValid() &&
+           executionDomain.IsValid();
   }
 };
 

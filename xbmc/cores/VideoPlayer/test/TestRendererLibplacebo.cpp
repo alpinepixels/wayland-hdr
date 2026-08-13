@@ -75,7 +75,8 @@ LibplaceboBackendSnapshot ReadySnapshot(uint64_t generation = 31)
           FakeGpu(),
           {GraphicsBackendType::OPENGL, GraphicsPhysicalDeviceIdentity::UNKNOWN, generation},
           {},
-          true};
+          true,
+          {LibplaceboExecutionDomainKind::CONTEXT_AFFINE, generation}};
 }
 
 class CFakeLibplaceboBackend final : public ILibplaceboBackend

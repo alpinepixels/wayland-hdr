@@ -6,6 +6,7 @@
 #pragma once
 
 #include "LibplaceboBackend.h"
+#include "LibplaceboRenderOperation.h"
 
 namespace KODI::VIDEO::LIBPLACEBO
 {
@@ -32,6 +33,12 @@ public:
   [[nodiscard]] bool IsExactFor(const LibplaceboBackendSnapshot& snapshot) const;
   [[nodiscard]] bool IsInitialized() const { return m_renderer != nullptr; }
 
+  // S02.1A reserves the backend-neutral operation conduit only. It never
+  // calls pl_render_image() and fails closed until the source/target slices
+  // provide a real exact execution implementation.
+  [[nodiscard]] LibplaceboRenderResult ExecuteRenderRequest(
+      const LibplaceboRenderRequest& request) const;
+
   /*!\brief Borrowed renderer handle, valid only while this core is initialized. */
   [[nodiscard]] pl_renderer Renderer() const { return m_renderer; }
 
@@ -44,6 +51,7 @@ private:
   pl_log m_log{};
   pl_gpu m_gpu{};
   GraphicsExecutionContextIdentity m_executionContext;
+  LibplaceboExecutionDomain m_executionDomain;
 };
 
 } // namespace KODI::VIDEO::LIBPLACEBO

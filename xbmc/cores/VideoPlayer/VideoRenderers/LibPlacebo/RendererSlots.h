@@ -8,6 +8,7 @@
 #include "GraphicsExecutionContext.h"
 #include "PresentationResources.h"
 #include "RendererCompletion.h"
+#include "RendererSlotHandle.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -16,22 +17,6 @@
 
 namespace KODI::VIDEO::LIBPLACEBO
 {
-
-/*!\brief Exact incarnation of one renderer-local slot. */
-struct RendererSlotHandle
-{
-  std::size_t index{};
-  uint64_t generation{};
-
-  [[nodiscard]] bool IsValid() const { return generation != 0; }
-
-  [[nodiscard]] bool operator==(const RendererSlotHandle& other) const
-  {
-    return index == other.index && generation == other.generation;
-  }
-
-  [[nodiscard]] bool operator!=(const RendererSlotHandle& other) const { return !(*this == other); }
-};
 
 enum class RendererSlotLifecycleState
 {
@@ -53,10 +38,9 @@ struct RendererSlotResourceState
   PresentationResourceLease lease;
   RendererResourceLifecycleState state{RendererResourceLifecycleState::NOT_IMPORTED};
 
-  // INVALID means no GPU/backend work was submitted. A later slice may attach
-  // exact PENDING/COMPLETE evidence but may never treat renderer-wide idle as
-  // evidence for this resource.
-  RendererCompletionToken completion;
+  // Empty means no GPU/backend work was submitted. A resource may later own
+  // several exact work units; renderer-wide idle is never completion evidence.
+  std::vector<RendererCompletionToken> outstandingWork;
 };
 
 struct RendererSlotSnapshot
@@ -100,6 +84,20 @@ enum class RendererSlotTransitionStatus
   PENDING_COMPLETION,
 };
 
+enum class RendererWorkTransitionStatus
+{
+  ACCEPTED,
+  ALREADY_REGISTERED,
+  STALE_SLOT,
+  STALE_CONTEXT,
+  STALE_RESOURCE,
+  STALE_WORK,
+  INVALID_STATE,
+  INVALID_COMPLETION,
+  PENDING_COMPLETION,
+  BACKEND_ERROR,
+};
+
 enum class RendererSlotShutdownStatus
 {
   QUIESCENT,
@@ -137,6 +135,14 @@ public:
       const PresentationResourceLease& resource,
       const GraphicsExecutionContextIdentity& context);
 
+  // Structural ownership only: production S02.1A creates no backend work.
+  // Later importer/render/presenter paths must use this exact identity rather
+  // than manufacturing completion from a resource or renderer-wide idle state.
+  [[nodiscard]] RendererWorkTransitionStatus RegisterWorkForStructuralOwnership(
+      const RendererWorkIdentity& work, const GraphicsExecutionContextIdentity& context);
+  [[nodiscard]] RendererWorkTransitionStatus ReconcileWorkCompletion(
+      const RendererCompletionToken& completion);
+
   [[nodiscard]] std::optional<RendererSlotSnapshot> Snapshot(
       const RendererSlotHandle& handle) const;
   [[nodiscard]] RendererSlotShutdownStatus Shutdown();
@@ -154,6 +160,7 @@ private:
   [[nodiscard]] RendererSlotRecord* FindExactSlot(const RendererSlotHandle& handle);
   [[nodiscard]] const RendererSlotRecord* FindExactSlot(const RendererSlotHandle& handle) const;
   [[nodiscard]] static bool AllResourcesTerminal(const RendererSlotSnapshot& slot);
+  [[nodiscard]] static bool AllOutstandingWorkTerminal(const RendererSlotResourceState& resource);
   void ReturnSlotToFree(RendererSlotRecord& slot);
 
   std::vector<RendererSlotRecord> m_slots;
