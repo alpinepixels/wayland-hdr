@@ -70,14 +70,11 @@ public:
   }
   static void RequestOutputTeardown(WinSystem& system) { system.RequestModernGuiOutputTeardown(); }
 
-  static void InitializeHdrDefaultFramebufferOpaque(WinSystem& system, CSizeInt attachedBuffer)
+  static void InitializeRecreatedDefaultFramebufferOpaque(WinSystem& system,
+                                                           CSizeInt attachedBuffer,
+                                                           bool hdr)
   {
-    ASSERT_TRUE(system.m_activeModernGuiResource);
-    system.m_activeModernGuiResource->width = attachedBuffer.Width();
-    system.m_activeModernGuiResource->height = attachedBuffer.Height();
-    system.m_hdrPresentationSurface = true;
-    system.m_modernGuiRendering = true;
-    system.EndModernGuiComposite();
+    system.InitializeDefaultFramebufferOpaque(attachedBuffer, hdr);
   }
 
   static WinSystem::HdrSurfaceIsolationGeometry SurfaceIsolationGeometry(
@@ -535,27 +532,30 @@ TEST(TestWaylandGuiCompositeGlLifecycle, IncompatibleActiveResourceBlocksUntilRe
 }
 
 TEST(TestWaylandGuiCompositeGlLifecycle,
-     HdrDefaultFramebufferIsolationUsesAttachedBufferNotLogicalPresentationSize)
+     RecreatedSurfacesInitializeOpaqueFramebufferBeforeAnyGuiComposite)
 {
-  Fixture fixture;
-  const auto request = Request(1);
-  Activate(fixture, request);
-
   const CSizeInt logicalSurface{3840, 2160};
   const CSizeInt attachedBuffer{3840, 2161};
-  const auto geometry =
-      CTestWaylandGuiCompositeGlLifecycleAccess::SurfaceIsolationGeometry(logicalSurface, attachedBuffer);
+  const auto geometry = CTestWaylandGuiCompositeGlLifecycleAccess::SurfaceIsolationGeometry(
+      logicalSurface, attachedBuffer);
   EXPECT_EQ(geometry.logicalSurface, logicalSurface);
   EXPECT_EQ(geometry.attachedBuffer, attachedBuffer);
 
-  std::optional<CSizeInt> initialized;
-  CTestWaylandGuiCompositeGlLifecycleAccess::SetOpaqueDefaultFramebufferInitializationHook(
-      fixture.system, [&initialized](CSizeInt size) { initialized = size; });
-  CTestWaylandGuiCompositeGlLifecycleAccess::InitializeHdrDefaultFramebufferOpaque(
-      fixture.system, attachedBuffer);
+  for (const bool hdr : {false, true})
+  {
+    Fixture fixture;
+    std::optional<CSizeInt> initialized;
+    CTestWaylandGuiCompositeGlLifecycleAccess::SetOpaqueDefaultFramebufferInitializationHook(
+        fixture.system, [&initialized](CSizeInt size) { initialized = size; });
 
-  ASSERT_TRUE(initialized);
-  EXPECT_EQ(*initialized, attachedBuffer);
-  EXPECT_NE(*initialized, logicalSurface);
+    // A newly current surface must be initialized even when no modern GUI
+    // resource is active yet. This is the exact first-visible-frame boundary.
+    CTestWaylandGuiCompositeGlLifecycleAccess::InitializeRecreatedDefaultFramebufferOpaque(
+        fixture.system, attachedBuffer, hdr);
+
+    ASSERT_TRUE(initialized);
+    EXPECT_EQ(*initialized, attachedBuffer);
+    EXPECT_NE(*initialized, logicalSurface);
+  }
 }
 } // namespace

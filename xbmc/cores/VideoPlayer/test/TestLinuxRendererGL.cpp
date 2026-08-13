@@ -137,6 +137,25 @@ TEST(TestLinuxRendererGLColorCapabilities, AdvertisesOnlyProgressiveProcessing)
   EXPECT_NE(capabilities.hdr10Plus, KODI::VIDEO::Hdr10PlusCapability::NATIVE_OUTPUT);
 }
 
+TEST(TestLinuxRendererGLColorCapabilities,
+     DirectOnlyCapabilitiesDoNotAdvertiseQualifiedProcessing)
+{
+  const auto capabilities = CLinuxRendererGL::GetDirectOnlyColorCapabilities();
+
+#ifdef HAVE_LIBPLACEBO
+  // Preserve the progressive import fact for direct compatible presentation,
+  // while ensuring policy cannot construct a libplacebo request that this
+  // concrete renderer will reject at admission.
+  EXPECT_EQ(capabilities.sourceImport,
+            KODI::VIDEO::SourceImportCapability::PROGRESSIVE_IMPORTABLE);
+#endif
+  EXPECT_EQ(capabilities.dolbyVision,
+            KODI::VIDEO::DolbyVisionProcessingCapability::NONE);
+  EXPECT_EQ(capabilities.hlg, KODI::VIDEO::HlgProcessingCapability::NONE);
+  EXPECT_EQ(capabilities.hdr10Plus, KODI::VIDEO::Hdr10PlusCapability::NONE);
+  EXPECT_FALSE(capabilities.pqToneMapping);
+}
+
 TEST(TestLinuxRendererGLRenderTargetPreparation, ExposesBoundedCopiedSnapshotContract)
 {
   static_assert(std::is_same_v<

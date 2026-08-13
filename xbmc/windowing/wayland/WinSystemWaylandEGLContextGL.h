@@ -159,7 +159,7 @@ protected:
        const KODI::VIDEO::GuiCompositePreparationRequest& request,
        bool guiWillRender);
    void EndModernGuiComposite();
-   void InitializeHdrDefaultFramebufferOpaque(CSizeInt attachedBuffer);
+   void InitializeDefaultFramebufferOpaque(CSizeInt attachedBuffer, bool hdr);
    [[nodiscard]] static HdrSurfaceIsolationGeometry GetHdrSurfaceIsolationGeometry(
        CSizeInt logicalSurface, CSizeInt attachedBuffer);
    void LogSurfaceIsolation(const char* state,

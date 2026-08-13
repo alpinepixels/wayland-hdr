@@ -71,6 +71,7 @@ public:
   static CBaseRenderer* Create(CVideoBuffer *buffer);
   static bool Register();
   static KODI::VIDEO::RendererColorCapabilities GetProgressiveColorCapabilities();
+  static KODI::VIDEO::RendererColorCapabilities GetDirectOnlyColorCapabilities();
 
   // Player functions
   bool Configure(const VideoPicture &picture, float fps, unsigned int orientation) override;
@@ -292,6 +293,11 @@ protected:
   virtual KODI::VIDEO::VideoColorImportedLayout GetColorImportedLayout(
       const VideoPicture& picture) const;
 
+  // RenderUpdate is built on GL-only configurations as well. Keep the
+  // presentation-suppression guard independent of libplacebo so the shared
+  // final-draw boundary remains structurally available there (and false).
+  bool m_preparingQualifiedOutputTarget{false};
+
 #ifdef HAVE_LIBPLACEBO
   enum class LibplaceboRenderMode
   {
@@ -353,10 +359,6 @@ protected:
   uint64_t m_plTargetGeneration[NUM_BUFFERS] = {};
   std::optional<KODI::VIDEO::VideoColorTargetCacheKey> m_plTargetCacheKey[NUM_BUFFERS];
   bool m_plTargetValid[NUM_BUFFERS] = {};
-  // RenderManager may prepare the qualified libplacebo target before native
-  // output activation. This suppresses only the final target-to-window draw;
-  // the target remains an exact renderer-owned resource for the collector.
-  bool m_preparingQualifiedOutputTarget{false};
   bool m_sourceTextureReadThisRender[NUM_BUFFERS] = {};
   GLuint m_plTargetSourceTex[NUM_BUFFERS][3] = {};
   int m_plTargetSourcePlanes[NUM_BUFFERS] = {};

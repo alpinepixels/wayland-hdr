@@ -167,6 +167,13 @@ void CWinSystemWaylandEGLContextGL::OnVideoOutputSurfaceRecreated(
       GetHdrSurfaceIsolationGeometry(GetSurfaceSize(), GetNativeWindowAttachedSize());
   LogSurfaceIsolation("SURFACE_RECREATED", hdr, geometry.logicalSurface,
                       geometry.attachedBuffer, alphaSize, false);
+
+  // The replacement surface is already current at this boundary. Do not wait
+  // for a later GUI-composite end callback to establish the first visible
+  // framebuffer contents: GUI_CONTROL may present before that callback runs.
+  // This is physical surface initialization only; it neither creates nor
+  // promotes video-output authority.
+  InitializeDefaultFramebufferOpaque(geometry.attachedBuffer, hdr);
 }
 
 void CWinSystemWaylandEGLContextGL::OnVideoOutputTransitionRejected(
@@ -901,8 +908,8 @@ void CWinSystemWaylandEGLContextGL::EndModernGuiComposite()
     m_activeModernGuiResource->fbo->EndRender();
   if (m_hdrPresentationSurface)
   {
-    InitializeHdrDefaultFramebufferOpaque(
-        {m_activeModernGuiResource->width, m_activeModernGuiResource->height});
+    InitializeDefaultFramebufferOpaque(
+        {m_activeModernGuiResource->width, m_activeModernGuiResource->height}, true);
   }
   else
   {
@@ -935,8 +942,8 @@ void CWinSystemWaylandEGLContextGL::LogSurfaceIsolation(const char* state,
             fullOpaqueFramebufferInit ? "true" : "false");
 }
 
-void CWinSystemWaylandEGLContextGL::InitializeHdrDefaultFramebufferOpaque(
-    CSizeInt attachedBuffer)
+void CWinSystemWaylandEGLContextGL::InitializeDefaultFramebufferOpaque(CSizeInt attachedBuffer,
+                                                                         bool hdr)
 {
   if (attachedBuffer.Width() <= 0 || attachedBuffer.Height() <= 0)
     return;
@@ -992,7 +999,7 @@ void CWinSystemWaylandEGLContextGL::InitializeHdrDefaultFramebufferOpaque(
   {
     const auto geometry =
         GetHdrSurfaceIsolationGeometry(GetSurfaceSize(), attachedBuffer);
-    LogSurfaceIsolation("FRAMEBUFFER_INITIALIZED", true, geometry.logicalSurface,
+    LogSurfaceIsolation("FRAMEBUFFER_INITIALIZED", hdr, geometry.logicalSurface,
                         geometry.attachedBuffer, m_hdrEglAlphaSize, true);
     m_hdrFramebufferIsolationLogged = true;
   }

@@ -368,6 +368,15 @@ bool CLinuxRendererGL::ConfigChanged(const VideoPicture &picture)
 
 KODI::VIDEO::RendererColorCapabilities CLinuxRendererGL::GetColorCapabilities() const
 {
+  // Hardware-import renderers may inherit the progressive GL source-import
+  // path while explicitly remaining direct-only executors. Never advertise
+  // libplacebo processing to policy when the concrete renderer cannot admit
+  // the matching qualified request: policy must select a direct compatible
+  // path or fail closed before submission.
+  if (GetQualifiedExecutionClass() ==
+      KODI::VIDEO::RendererQualifiedExecutionClass::DIRECT_ONLY)
+    return GetDirectOnlyColorCapabilities();
+
   return GetProgressiveColorCapabilities();
 }
 
@@ -426,6 +435,16 @@ KODI::VIDEO::RendererColorCapabilities CLinuxRendererGL::GetProgressiveColorCapa
 #endif
   capabilities.pqToneMapping = true;
 #endif
+  return capabilities;
+}
+
+KODI::VIDEO::RendererColorCapabilities CLinuxRendererGL::GetDirectOnlyColorCapabilities()
+{
+  auto capabilities = GetProgressiveColorCapabilities();
+  capabilities.dolbyVision = KODI::VIDEO::DolbyVisionProcessingCapability::NONE;
+  capabilities.hlg = KODI::VIDEO::HlgProcessingCapability::NONE;
+  capabilities.hdr10Plus = KODI::VIDEO::Hdr10PlusCapability::NONE;
+  capabilities.pqToneMapping = false;
   return capabilities;
 }
 
