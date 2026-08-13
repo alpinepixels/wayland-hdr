@@ -71,7 +71,11 @@ LibplaceboRendererApi RendererApi()
 
 LibplaceboBackendSnapshot ReadySnapshot()
 {
-  return {FakeLog(), FakeGpu(), 41, true};
+  return {FakeLog(),
+          FakeGpu(),
+          {GraphicsBackendType::OPENGL, GraphicsPhysicalDeviceIdentity::UNKNOWN, 41},
+          {},
+          true};
 }
 
 class LibplaceboRenderCoreTest : public testing::Test
@@ -144,7 +148,7 @@ TEST_F(LibplaceboRenderCoreTest, InvalidSnapshotsFailClosedWithoutCreation)
   snapshot.gpu = nullptr;
   EXPECT_FALSE(core.Initialize(snapshot));
   snapshot = ReadySnapshot();
-  snapshot.contextGeneration = 0;
+  snapshot.executionContext.contextGeneration = 0;
   EXPECT_FALSE(core.Initialize(snapshot));
 
   EXPECT_FALSE(core.IsInitialized());
@@ -166,7 +170,7 @@ TEST_F(LibplaceboRenderCoreTest, ExactLifetimeMatchingRequiresCurrentBorrowedFac
   EXPECT_FALSE(core.IsExactFor(changedGpu));
 
   auto changedGeneration = snapshot;
-  ++changedGeneration.contextGeneration;
+  ++changedGeneration.executionContext.contextGeneration;
   EXPECT_FALSE(core.IsExactFor(changedGeneration));
 
   auto changedLog = snapshot;

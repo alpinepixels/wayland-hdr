@@ -71,7 +71,11 @@ LibplaceboRendererApi RendererApi()
 
 LibplaceboBackendSnapshot ReadySnapshot(uint64_t generation = 31)
 {
-  return {FakeLog(), FakeGpu(), generation, true};
+  return {FakeLog(),
+          FakeGpu(),
+          {GraphicsBackendType::OPENGL, GraphicsPhysicalDeviceIdentity::UNKNOWN, generation},
+          {},
+          true};
 }
 
 class CFakeLibplaceboBackend final : public ILibplaceboBackend
@@ -84,7 +88,7 @@ public:
     g_observation.events.emplace_back(ShellEvent::BACKEND_SNAPSHOT);
     const auto snapshot = m_snapshot;
     if (m_replaceAfterFirstSnapshot && ++m_snapshotCount == 1)
-      ++m_snapshot.contextGeneration;
+      ++m_snapshot.executionContext.contextGeneration;
     return snapshot;
   }
 

@@ -60,7 +60,12 @@ LibplaceboBackendSnapshot COpenGLLibplaceboBackend::Snapshot() const
   if (m_log == nullptr || m_opengl == nullptr || m_gpu == nullptr || !m_context.IsValid())
     return {};
 
-  return {m_log, m_gpu, m_context.generation, true};
+  return {
+      m_log,
+      m_gpu,
+      {GraphicsBackendType::OPENGL, GraphicsPhysicalDeviceIdentity::UNKNOWN, m_context.generation},
+      {},
+      true};
 }
 
 void COpenGLLibplaceboBackend::Shutdown()

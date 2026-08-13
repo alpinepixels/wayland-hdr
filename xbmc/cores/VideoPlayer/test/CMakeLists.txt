@@ -28,7 +28,8 @@ set(SOURCES TestAudioFrameAdmission.cpp
             TestVideoPlayerVideoRecovery.cpp)
 
 if(TARGET ${APP_NAME_LC}::LibPlacebo)
-  list(APPEND SOURCES TestLibplaceboRenderCore.cpp
+  list(APPEND SOURCES TestLibplaceboArchitectureTrench.cpp
+                      TestLibplaceboRenderCore.cpp
                       TestRendererLibplacebo.cpp)
 endif()
 

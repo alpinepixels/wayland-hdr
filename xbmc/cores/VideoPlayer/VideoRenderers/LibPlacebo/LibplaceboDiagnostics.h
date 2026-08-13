@@ -1,0 +1,55 @@
+/*
+ *  Copyright (C) 2026 Team Kodi
+ *  SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#pragma once
+
+#include "ExternalImageDescriptor.h"
+#include "LibplaceboFrameImporter.h"
+#include "LibplaceboRenderTarget.h"
+#include "PresentationResources.h"
+#include "RendererCompletion.h"
+
+#include <optional>
+
+namespace KODI::VIDEO::LIBPLACEBO
+{
+
+/*!\brief Bounded lifecycle vocabulary for future renderer diagnostics. */
+enum class LibplaceboRendererDiagnosticStage
+{
+  BACKEND,
+  IMPORTER,
+  RESOURCE,
+  TARGET,
+  COMPLETION,
+};
+
+enum class LibplaceboRendererDiagnosticOutcome
+{
+  ACCEPTED,
+  PENDING,
+  STALE,
+  REJECTED,
+  FAILED,
+};
+
+/*!\brief Passive structured facts; this type performs no logging or timing work. */
+struct LibplaceboRendererDiagnosticSnapshot
+{
+  LibplaceboRendererDiagnosticStage stage{LibplaceboRendererDiagnosticStage::BACKEND};
+  LibplaceboRendererDiagnosticOutcome outcome{LibplaceboRendererDiagnosticOutcome::REJECTED};
+  GraphicsExecutionContextIdentity executionContext;
+  VideoPictureIdentity presentationIdentity;
+  PresentationResourceRole resourceRole{PresentationResourceRole::PRIMARY};
+  std::optional<RenderFrameHandle> primaryHandle;
+  std::optional<PresentationResourceLeaseIdentity> auxiliaryIdentity;
+  std::optional<LibplaceboFrameImporterKind> importer;
+  std::optional<ExternalImageHandleClass> externalHandleClass;
+  std::optional<ExternalImageFormat> sourceFormat;
+  std::optional<LibplaceboRenderTargetDescriptor> target;
+  std::optional<RendererCompletionToken> completion;
+};
+
+} // namespace KODI::VIDEO::LIBPLACEBO

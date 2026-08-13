@@ -35,14 +35,14 @@ bool CLibplaceboRenderCore::Initialize(const LibplaceboBackendSnapshot& snapshot
   m_renderer = renderer;
   m_log = snapshot.log;
   m_gpu = snapshot.gpu;
-  m_contextGeneration = snapshot.contextGeneration;
+  m_executionContext = snapshot.executionContext;
   return true;
 }
 
 bool CLibplaceboRenderCore::IsExactFor(const LibplaceboBackendSnapshot& snapshot) const
 {
   return m_renderer != nullptr && snapshot.IsReady() && snapshot.log == m_log &&
-         snapshot.gpu == m_gpu && snapshot.contextGeneration == m_contextGeneration;
+         snapshot.gpu == m_gpu && snapshot.executionContext == m_executionContext;
 }
 
 void CLibplaceboRenderCore::Shutdown()
@@ -53,7 +53,7 @@ void CLibplaceboRenderCore::Shutdown()
   pl_renderer renderer = std::exchange(m_renderer, nullptr);
   m_log = nullptr;
   m_gpu = nullptr;
-  m_contextGeneration = 0;
+  m_executionContext = {};
   m_rendererApi.destroy(&renderer);
 }
 

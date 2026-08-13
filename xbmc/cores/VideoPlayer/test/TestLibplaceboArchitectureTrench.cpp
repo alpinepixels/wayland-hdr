@@ -1,0 +1,221 @@
+/*
+ *  Copyright (C) 2026 Team Kodi
+ *  SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#include "cores/VideoPlayer/VideoRenderers/LibPlacebo/ExternalImageDescriptor.h"
+#include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboDiagnostics.h"
+#include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboFrameImporter.h"
+#include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderTarget.h"
+#include "cores/VideoPlayer/VideoRenderers/LibPlacebo/PresentationResources.h"
+#include "cores/VideoPlayer/VideoRenderers/LibPlacebo/RendererCompletion.h"
+
+#include <type_traits>
+
+#include <gtest/gtest.h>
+
+using namespace KODI::VIDEO::LIBPLACEBO;
+
+namespace
+{
+
+GraphicsExecutionContextIdentity OpenGlContext(uint64_t generation = 17)
+{
+  return {GraphicsBackendType::OPENGL, GraphicsPhysicalDeviceIdentity::UNKNOWN, generation};
+}
+
+VideoPictureIdentity PresentationIdentity()
+{
+  return {3, 5, 7};
+}
+
+RenderFrameHandle PrimaryHandle()
+{
+  return {2, 11};
+}
+
+LibplaceboBackendSnapshot ReadyBackendSnapshot()
+{
+  return {reinterpret_cast<pl_log>(uintptr_t{1}),
+          reinterpret_cast<pl_gpu>(uintptr_t{2}),
+          OpenGlContext(),
+          {true, true, false, 4},
+          true};
+}
+
+class CTestImporter final : public ILibplaceboFrameImporter
+{
+public:
+  [[nodiscard]] LibplaceboFrameImporterKind Kind() const override
+  {
+    return LibplaceboFrameImporterKind::SOFTWARE;
+  }
+
+  [[nodiscard]] LibplaceboFrameImportAdmission CanImport(
+      const LibplaceboFrameImportRequest& request) const override
+  {
+    return request.IsStructurallyValid() ? LibplaceboFrameImportAdmission::ACCEPTED
+                                         : LibplaceboFrameImportAdmission::INVALID_REQUEST;
+  }
+};
+
+class CTestTargetProvider final : public ILibplaceboRenderTargetProvider
+{
+public:
+  [[nodiscard]] LibplaceboRenderTargetAdmission CanProvide(
+      const LibplaceboBackendSnapshot& backend,
+      const LibplaceboRenderTargetDescriptor& descriptor) const override
+  {
+    if (!backend.IsReady() || !descriptor.IsStructurallyValid())
+      return LibplaceboRenderTargetAdmission::INVALID_DESCRIPTOR;
+    return backend.executionContext == descriptor.executionContext
+               ? LibplaceboRenderTargetAdmission::ACCEPTED
+               : LibplaceboRenderTargetAdmission::STALE_CONTEXT;
+  }
+};
+} // namespace
+
+TEST(LibplaceboArchitectureTrenchTest, ExecutionContextIdentityIsExactAndGenerationQualified)
+{
+  const auto context = OpenGlContext();
+  EXPECT_TRUE(context.IsValid());
+  EXPECT_EQ(context, OpenGlContext());
+
+  auto stale = context;
+  ++stale.contextGeneration;
+  EXPECT_NE(stale, context);
+
+  stale = context;
+  stale.backendType = GraphicsBackendType::UNKNOWN;
+  EXPECT_FALSE(stale.IsValid());
+  EXPECT_NE(stale, context);
+}
+
+TEST(LibplaceboArchitectureTrenchTest, BackendSnapshotPreservesIdentityAndCapabilitiesExactly)
+{
+  const auto snapshot = ReadyBackendSnapshot();
+
+  EXPECT_TRUE(snapshot.IsReady());
+  EXPECT_EQ(snapshot.executionContext, OpenGlContext());
+  EXPECT_TRUE(snapshot.capabilities.externalImageImport);
+  EXPECT_TRUE(snapshot.capabilities.explicitCompletionEvidence);
+  EXPECT_FALSE(snapshot.capabilities.renderTargetProvider);
+  EXPECT_EQ(snapshot.capabilities.maxExternalImagePlanes, 4U);
+}
+
+TEST(LibplaceboArchitectureTrenchTest, SinglePrimaryResourceRetainsOneLogicalPresentationIdentity)
+{
+  const auto identity = PresentationIdentity();
+  const auto handle = PrimaryHandle();
+  const auto resources = PresentationResourceSet::SinglePrimary(identity, handle);
+
+  EXPECT_TRUE(resources.IsSinglePrimary());
+  EXPECT_TRUE(resources.IsStructurallyValid());
+  EXPECT_EQ(resources.presentationIdentity.epoch, identity.epoch);
+  EXPECT_EQ(resources.presentationIdentity.sequence, identity.sequence);
+  ASSERT_TRUE(resources.primary.primaryHandle.has_value());
+  EXPECT_EQ(*resources.primary.primaryHandle, handle);
+  EXPECT_FALSE(resources.primary.auxiliaryIdentity.has_value());
+}
+
+TEST(LibplaceboArchitectureTrenchTest, AuxiliaryResourceLeasesRemainIndependentlyQualified)
+{
+  auto resources = PresentationResourceSet::SinglePrimary(PresentationIdentity(), PrimaryHandle());
+  const PresentationResourceLease enhancement{PresentationResourceRole::ENHANCEMENT_LAYER,
+                                              std::nullopt,
+                                              PresentationResourceLeaseIdentity{101, 13}};
+  const PresentationResourceLease alpha{PresentationResourceRole::ALPHA, std::nullopt,
+                                        PresentationResourceLeaseIdentity{102, 17}};
+  resources.auxiliaryResources = {enhancement, alpha};
+
+  EXPECT_TRUE(resources.IsStructurallyValid());
+  EXPECT_FALSE(resources.IsSinglePrimary());
+  ASSERT_TRUE(resources.auxiliaryResources[0].auxiliaryIdentity.has_value());
+  ASSERT_TRUE(resources.auxiliaryResources[1].auxiliaryIdentity.has_value());
+  EXPECT_NE(*resources.auxiliaryResources[0].auxiliaryIdentity,
+            *resources.auxiliaryResources[1].auxiliaryIdentity);
+
+  ++resources.auxiliaryResources[0].auxiliaryIdentity->lifetimeGeneration;
+  EXPECT_TRUE(resources.IsStructurallyValid());
+  EXPECT_EQ(resources.presentationIdentity.epoch, PresentationIdentity().epoch);
+  EXPECT_EQ(resources.presentationIdentity.sequence, PresentationIdentity().sequence);
+}
+
+TEST(LibplaceboArchitectureTrenchTest, DuplicateAuxiliaryLeaseIsRejectedWithoutChangingPrimary)
+{
+  auto resources = PresentationResourceSet::SinglePrimary(PresentationIdentity(), PrimaryHandle());
+  const PresentationResourceLease auxiliary{PresentationResourceRole::SECONDARY_VIEW, std::nullopt,
+                                            PresentationResourceLeaseIdentity{301, 23}};
+  resources.auxiliaryResources = {auxiliary, auxiliary};
+
+  EXPECT_FALSE(resources.IsStructurallyValid());
+  ASSERT_TRUE(resources.primary.primaryHandle.has_value());
+  EXPECT_EQ(*resources.primary.primaryHandle, PrimaryHandle());
+}
+
+TEST(LibplaceboArchitectureTrenchTest, CompletionTokenRequiresExactContextAndResourceGeneration)
+{
+  RendererCompletionToken token{OpenGlContext(), 31, RendererCompletionState::PENDING};
+
+  EXPECT_TRUE(token.IsValid());
+  EXPECT_TRUE(token.IsExactFor(OpenGlContext(), 31));
+  EXPECT_FALSE(token.IsExactFor(OpenGlContext(), 32));
+  EXPECT_FALSE(token.IsExactFor(OpenGlContext(18), 31));
+
+  token.state = RendererCompletionState::INVALID;
+  EXPECT_FALSE(token.IsValid());
+}
+
+TEST(LibplaceboArchitectureTrenchTest, ExternalImageDescriptionOwnsNoHandleAndValidatesLayout)
+{
+  ExternalImageDescriptor descriptor{1920,
+                                     1080,
+                                     {0x3231564e},
+                                     {{{ExternalImageHandleClass::POSIX_FILE_DESCRIPTOR, 9,
+                                        ExternalImageHandleDisposition::BORROWED},
+                                       4096,
+                                       0}},
+                                     {{0, 0, 1920}, {0, 2048, 1920}}};
+
+  EXPECT_TRUE(descriptor.IsStructurallyValid());
+  EXPECT_EQ(descriptor.objects.front().handle.disposition,
+            ExternalImageHandleDisposition::BORROWED);
+
+  descriptor.planes[1].objectIndex = 1;
+  EXPECT_FALSE(descriptor.IsStructurallyValid());
+}
+
+TEST(LibplaceboArchitectureTrenchTest, ImporterAndTargetContractsRemainAdmissionOnly)
+{
+  static_assert(std::is_abstract_v<ILibplaceboFrameImporter>);
+  static_assert(std::is_abstract_v<ILibplaceboRenderTargetProvider>);
+
+  CTestImporter importer;
+  LibplaceboFrameImportRequest importRequest{
+      nullptr, PresentationResourceLease::Primary(PrimaryHandle()), ReadyBackendSnapshot()};
+  EXPECT_EQ(importer.Kind(), LibplaceboFrameImporterKind::SOFTWARE);
+  EXPECT_EQ(importer.CanImport(importRequest), LibplaceboFrameImportAdmission::INVALID_REQUEST);
+
+  CTestTargetProvider targetProvider;
+  const LibplaceboRenderTargetDescriptor target{OpenGlContext(), 1920, 1080, {1}};
+  EXPECT_EQ(targetProvider.CanProvide(ReadyBackendSnapshot(), target),
+            LibplaceboRenderTargetAdmission::ACCEPTED);
+  EXPECT_EQ(targetProvider.CanProvide(ReadyBackendSnapshot(), {OpenGlContext(18), 1920, 1080, {1}}),
+            LibplaceboRenderTargetAdmission::STALE_CONTEXT);
+}
+
+TEST(LibplaceboArchitectureTrenchTest, DiagnosticsArePassiveBackendNeutralValueFacts)
+{
+  LibplaceboRendererDiagnosticSnapshot diagnostic;
+  diagnostic.stage = LibplaceboRendererDiagnosticStage::COMPLETION;
+  diagnostic.outcome = LibplaceboRendererDiagnosticOutcome::PENDING;
+  diagnostic.executionContext = OpenGlContext();
+  diagnostic.presentationIdentity = PresentationIdentity();
+  diagnostic.resourceRole = PresentationResourceRole::PRIMARY;
+  diagnostic.primaryHandle = PrimaryHandle();
+  diagnostic.completion = {OpenGlContext(), 11, RendererCompletionState::PENDING};
+
+  EXPECT_TRUE(diagnostic.executionContext.IsValid());
+  ASSERT_TRUE(diagnostic.completion.has_value());
+  EXPECT_TRUE(diagnostic.completion->IsExactFor(OpenGlContext(), 11));
+}

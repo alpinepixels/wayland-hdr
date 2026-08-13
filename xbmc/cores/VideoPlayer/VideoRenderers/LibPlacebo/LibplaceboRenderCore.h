@@ -43,7 +43,7 @@ private:
   pl_renderer m_renderer{};
   pl_log m_log{};
   pl_gpu m_gpu{};
-  uint64_t m_contextGeneration{};
+  GraphicsExecutionContextIdentity m_executionContext;
 };
 
 } // namespace KODI::VIDEO::LIBPLACEBO

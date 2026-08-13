@@ -134,7 +134,10 @@ TEST_F(OpenGLLibplaceboBackendTest, SuccessfulInitializationPublishesExactBorrow
   EXPECT_TRUE(snapshot.ready);
   EXPECT_EQ(snapshot.log, FakeLog());
   EXPECT_EQ(snapshot.gpu, FakeGpu());
-  EXPECT_EQ(snapshot.contextGeneration, 71U);
+  EXPECT_EQ(snapshot.executionContext.backendType, GraphicsBackendType::OPENGL);
+  EXPECT_EQ(snapshot.executionContext.physicalDevice, GraphicsPhysicalDeviceIdentity::UNKNOWN);
+  EXPECT_EQ(snapshot.executionContext.contextGeneration, 71U);
+  EXPECT_EQ(snapshot.capabilities, LibplaceboBackendCapabilities{});
 
   EXPECT_TRUE(backend.Initialize());
   EXPECT_EQ(g_observation.events.size(), 2U);
@@ -231,7 +234,7 @@ TEST_F(OpenGLLibplaceboBackendTest, SnapshotAfterShutdownDoesNotExposeStaleBorro
   EXPECT_FALSE(snapshot.ready);
   EXPECT_EQ(snapshot.log, nullptr);
   EXPECT_EQ(snapshot.gpu, nullptr);
-  EXPECT_EQ(snapshot.contextGeneration, 0U);
+  EXPECT_FALSE(snapshot.executionContext.IsValid());
 }
 
 TEST_F(OpenGLLibplaceboBackendTest, ContextGenerationIsPreservedWithoutAdvancement)
@@ -239,6 +242,6 @@ TEST_F(OpenGLLibplaceboBackendTest, ContextGenerationIsPreservedWithoutAdvanceme
   COpenGLLibplaceboBackend backend{ValidContext(93), BackendApi()};
   ASSERT_TRUE(backend.Initialize());
 
-  EXPECT_EQ(backend.Snapshot().contextGeneration, 93U);
-  EXPECT_EQ(backend.Snapshot().contextGeneration, 93U);
+  EXPECT_EQ(backend.Snapshot().executionContext.contextGeneration, 93U);
+  EXPECT_EQ(backend.Snapshot().executionContext.contextGeneration, 93U);
 }

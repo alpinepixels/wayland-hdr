@@ -32,10 +32,17 @@ if(TARGET ${APP_NAME_LC}::LibPlacebo)
                       LibPlacebo/RendererLibplacebo.cpp
                       LibPlaceboLibav.c
                       LinuxRendererGLColorTranslation.cpp)
-  list(APPEND HEADERS LibPlacebo/LibplaceboBackend.h
+  list(APPEND HEADERS LibPlacebo/ExternalImageDescriptor.h
+                      LibPlacebo/GraphicsExecutionContext.h
+                      LibPlacebo/LibplaceboBackend.h
+                      LibPlacebo/LibplaceboDiagnostics.h
+                      LibPlacebo/LibplaceboFrameImporter.h
                       LibPlacebo/LibplaceboRenderCore.h
+                      LibPlacebo/LibplaceboRenderTarget.h
                       LibPlacebo/LibPlaceboUtils.h
+                      LibPlacebo/PresentationResources.h
                       LibPlacebo/RendererLibplacebo.h
+                      LibPlacebo/RendererCompletion.h
                       LinuxRendererGLColorTranslation.h)
 endif()
 
