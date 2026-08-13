@@ -26,14 +26,13 @@ namespace AE
 namespace SINK
 {
 
-// A PipeWire node's IEC958 codec list is not, by itself, an admissible HBR
-// transport contract. TrueHD and DTS-HD MA use Kodi's eight-lane IEC61937
-// carrier; ordinary IEC958 codecs use two lanes.
+// An explicit PipeWire endpoint must advertise the requested IEC958 codec.
+// The codec capability is independent of PCM speaker topology; HBR carrier
+// lane geometry is Kodi's internal IEC61937 transport detail.
 enum class PipewireRawFormatAdmission
 {
   SUPPORTED,
   STREAM_TYPE_UNADVERTISED,
-  INSUFFICIENT_CARRIER_CHANNELS,
 };
 
 class CAESinkPipewire : public IAESink
@@ -48,13 +47,12 @@ public:
   static void Destroy();
   static unsigned int RequiredRawCarrierChannels(CAEStreamInfo::DataType streamType);
   static unsigned int PassthroughCarrierChannelCount(const AEAudioFormat& format);
+  static bool HasValidPassthroughCarrierGeometry(const AEAudioFormat& format);
   static PipewireRawFormatAdmission EvaluateRawFormatAdmission(
       const AEAudioFormat& format,
-      const AEDataTypeList& streamTypes,
-      unsigned int endpointChannels);
+      const AEDataTypeList& streamTypes);
   static bool SupportsRawFormat(const AEAudioFormat& format,
-                                const AEDataTypeList& streamTypes,
-                                unsigned int endpointChannels);
+                                const AEDataTypeList& streamTypes);
 
   // overrides via IAESink
   const char* GetName() override { return "PIPEWIRE"; }

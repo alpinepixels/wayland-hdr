@@ -19,14 +19,14 @@ TEST(TestAESinkPipewire, RejectsRawInitializationCapabilityWithoutExactStreamTyp
   format.m_dataFormat = AE_FMT_RAW;
   format.m_streamInfo.m_type = CAEStreamInfo::STREAM_TYPE_EAC3;
 
-  EXPECT_FALSE(CAESinkPipewire::SupportsRawFormat(format, {}, 2));
+  EXPECT_FALSE(CAESinkPipewire::SupportsRawFormat(format, {}));
   EXPECT_FALSE(CAESinkPipewire::SupportsRawFormat(
-      format, {CAEStreamInfo::STREAM_TYPE_AC3}, 2));
+      format, {CAEStreamInfo::STREAM_TYPE_AC3}));
   EXPECT_TRUE(CAESinkPipewire::SupportsRawFormat(
-      format, {CAEStreamInfo::STREAM_TYPE_EAC3}, 2));
+      format, {CAEStreamInfo::STREAM_TYPE_EAC3}));
 }
 
-TEST(TestAESinkPipewire, HbrRawAdmissionRequiresEightCarrierChannels)
+TEST(TestAESinkPipewire, SixChannelPcmEndpointWithAdvertisedTrueHdRemainsAdmissible)
 {
   AEAudioFormat format;
   format.m_dataFormat = AE_FMT_RAW;
@@ -34,11 +34,28 @@ TEST(TestAESinkPipewire, HbrRawAdmissionRequiresEightCarrierChannels)
 
   EXPECT_EQ(CAESinkPipewire::RequiredRawCarrierChannels(format.m_streamInfo.m_type), 8U);
   EXPECT_EQ(CAESinkPipewire::EvaluateRawFormatAdmission(
-                format, {CAEStreamInfo::STREAM_TYPE_TRUEHD}, 2),
-            PipewireRawFormatAdmission::INSUFFICIENT_CARRIER_CHANNELS);
-  EXPECT_EQ(CAESinkPipewire::EvaluateRawFormatAdmission(
-                format, {CAEStreamInfo::STREAM_TYPE_TRUEHD}, 8),
+                format, {CAEStreamInfo::STREAM_TYPE_TRUEHD}),
             PipewireRawFormatAdmission::SUPPORTED);
+  EXPECT_EQ(CAESinkPipewire::EvaluateRawFormatAdmission(format, {}),
+            PipewireRawFormatAdmission::STREAM_TYPE_UNADVERTISED);
+
+  // PCM speaker topology is intentionally absent from raw admission. The
+  // PipeWire encoded EnumFormat is the authority; the 7.1 carrier is created
+  // internally after codec selection.
+}
+
+TEST(TestAESinkPipewire, SixChannelPcmEndpointWithAdvertisedDtsHdMaRemainsAdmissible)
+{
+  AEAudioFormat format;
+  format.m_dataFormat = AE_FMT_RAW;
+  format.m_streamInfo.m_type = CAEStreamInfo::STREAM_TYPE_DTSHD_MA;
+
+  EXPECT_EQ(CAESinkPipewire::RequiredRawCarrierChannels(format.m_streamInfo.m_type), 8U);
+  EXPECT_EQ(CAESinkPipewire::EvaluateRawFormatAdmission(
+                format, {CAEStreamInfo::STREAM_TYPE_DTSHD_MA}),
+            PipewireRawFormatAdmission::SUPPORTED);
+  EXPECT_EQ(CAESinkPipewire::EvaluateRawFormatAdmission(format, {}),
+            PipewireRawFormatAdmission::STREAM_TYPE_UNADVERTISED);
 }
 
 TEST(TestAESinkPipewire, RawCarrierLanesAreRetainedForPipewireBufferGeometry)
@@ -54,6 +71,17 @@ TEST(TestAESinkPipewire, RawCarrierLanesAreRetainedForPipewireBufferGeometry)
   // buffer stride/frame-size geometry.
   EXPECT_EQ(CAESinkPipewire::PassthroughCarrierChannelCount(format), 8U);
   EXPECT_EQ(CAESinkPipewire::PassthroughCarrierChannelCount(format) * 2, 16U);
+  EXPECT_TRUE(CAESinkPipewire::HasValidPassthroughCarrierGeometry(format));
+}
+
+TEST(TestAESinkPipewire, ZeroLaneRawCarrierGeometryIsRejectedBeforePipewireConnection)
+{
+  AEAudioFormat format;
+  format.m_dataFormat = AE_FMT_RAW;
+  format.m_streamInfo.m_type = CAEStreamInfo::STREAM_TYPE_TRUEHD;
+
+  EXPECT_EQ(CAESinkPipewire::PassthroughCarrierChannelCount(format), 0U);
+  EXPECT_FALSE(CAESinkPipewire::HasValidPassthroughCarrierGeometry(format));
 }
 
 TEST(TestAESinkPipewire, NonHbrDtsHdUsesTwoCarrierChannels)
@@ -64,7 +92,7 @@ TEST(TestAESinkPipewire, NonHbrDtsHdUsesTwoCarrierChannels)
 
   EXPECT_EQ(CAESinkPipewire::RequiredRawCarrierChannels(format.m_streamInfo.m_type), 2U);
   EXPECT_EQ(CAESinkPipewire::EvaluateRawFormatAdmission(
-                format, {CAEStreamInfo::STREAM_TYPE_DTSHD}, 2),
+                format, {CAEStreamInfo::STREAM_TYPE_DTSHD}),
             PipewireRawFormatAdmission::SUPPORTED);
 }
 
