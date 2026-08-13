@@ -38,7 +38,8 @@ if(TARGET ${APP_NAME_LC}::LibPlacebo)
 endif()
 
 if(TARGET ${APP_NAME_LC}::LibPlacebo AND TARGET ${APP_NAME_LC}::OpenGl)
-  list(APPEND SOURCES TestOpenGLLibplaceboBackend.cpp)
+  list(APPEND SOURCES TestOpenGLLibplaceboBackend.cpp
+                      TestOpenGLLibplaceboRenderTarget.cpp)
 endif()
 
 core_add_test_library(videoplayer_test)

@@ -65,14 +65,13 @@ public:
                                          : LibplaceboFrameImportAdmission::INVALID_REQUEST;
   }
 
-  [[nodiscard]] LibplaceboFrameImportResult Import(
-      const LibplaceboFrameImportRequest&) override
+  [[nodiscard]] LibplaceboFrameImportResult Import(const LibplaceboFrameImportRequest&) override
   {
     return {LibplaceboOperationStatus::UNSUPPORTED, std::nullopt};
   }
 
-  [[nodiscard]] LibplaceboOperationStatus Retire(
-      LibplaceboImportedResourceBundle&, const LibplaceboBackendSnapshot&) override
+  [[nodiscard]] LibplaceboOperationStatus Retire(LibplaceboImportedResourceBundle&,
+                                                 const LibplaceboBackendSnapshot&) override
   {
     return LibplaceboOperationStatus::UNSUPPORTED;
   }
@@ -83,11 +82,11 @@ class CTestTargetProvider final : public ILibplaceboRenderTargetProvider
 public:
   [[nodiscard]] LibplaceboRenderTargetAdmission CanProvide(
       const LibplaceboBackendSnapshot& backend,
-      const LibplaceboRenderTargetDescriptor& descriptor) const override
+      const LibplaceboRenderTargetRequest& request) const override
   {
-    if (!backend.IsReady() || !descriptor.IsStructurallyValid())
+    if (!backend.IsReady() || !request.IsStructurallyValid())
       return LibplaceboRenderTargetAdmission::INVALID_DESCRIPTOR;
-    return backend.executionContext == descriptor.identity.executionContext
+    return backend.executionContext == request.executionContext
                ? LibplaceboRenderTargetAdmission::ACCEPTED
                : LibplaceboRenderTargetAdmission::STALE_CONTEXT;
   }
@@ -214,17 +213,16 @@ TEST(LibplaceboArchitectureTrenchTest, ImporterAndTargetContractsRemainAdmission
 
   CTestImporter importer;
   LibplaceboFrameImportRequest importRequest{nullptr,
-                                              PresentationResourceLease::Primary(PrimaryHandle()),
-                                              OpenGlContext(),
-                                              ReadyBackendSnapshot()};
+                                             PresentationResourceLease::Primary(PrimaryHandle()),
+                                             OpenGlContext(), ReadyBackendSnapshot()};
   EXPECT_EQ(importer.Kind(), LibplaceboFrameImporterKind::SOFTWARE);
   EXPECT_EQ(importer.CanImport(importRequest), LibplaceboFrameImportAdmission::INVALID_REQUEST);
 
   CTestTargetProvider targetProvider;
-  const LibplaceboRenderTargetDescriptor target{{OpenGlContext(), 3}, 1920, 1080, {1}};
+  const LibplaceboRenderTargetRequest target{OpenGlContext(), 1920, 1080};
   EXPECT_EQ(targetProvider.CanProvide(ReadyBackendSnapshot(), target),
             LibplaceboRenderTargetAdmission::ACCEPTED);
-  EXPECT_EQ(targetProvider.CanProvide(ReadyBackendSnapshot(), {{OpenGlContext(18), 3}, 1920, 1080, {1}}),
+  EXPECT_EQ(targetProvider.CanProvide(ReadyBackendSnapshot(), {OpenGlContext(18), 1920, 1080}),
             LibplaceboRenderTargetAdmission::STALE_CONTEXT);
 }
 

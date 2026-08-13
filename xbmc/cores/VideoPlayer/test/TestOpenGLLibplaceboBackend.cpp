@@ -137,7 +137,7 @@ TEST_F(OpenGLLibplaceboBackendTest, SuccessfulInitializationPublishesExactBorrow
   EXPECT_EQ(snapshot.executionContext.backendType, GraphicsBackendType::OPENGL);
   EXPECT_EQ(snapshot.executionContext.physicalDevice, GraphicsPhysicalDeviceIdentity::UNKNOWN);
   EXPECT_EQ(snapshot.executionContext.contextGeneration, 71U);
-  EXPECT_EQ(snapshot.capabilities, LibplaceboBackendCapabilities{});
+  EXPECT_EQ(snapshot.capabilities, LibplaceboBackendCapabilities({false, false, true, 0}));
 
   EXPECT_TRUE(backend.Initialize());
   EXPECT_EQ(g_observation.events.size(), 2U);
