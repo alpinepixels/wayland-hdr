@@ -58,6 +58,31 @@ struct LibplaceboBackendSnapshot
   }
 };
 
+enum class LibplaceboExecutionLeaseStatus
+{
+  ACCEPTED,
+  RETRY_LATER,
+  STALE_CONTEXT,
+  BACKEND_OR_DEVICE_LOST,
+};
+
+/*!
+ * A backend admission lease holds the backend's execution authority across a
+ * complete render call.  It intentionally carries no native API object.
+ */
+struct LibplaceboBackendExecutionLease
+{
+  GraphicsExecutionContextIdentity executionContext;
+  LibplaceboExecutionDomain executionDomain;
+  LibplaceboExecutionLeaseStatus status{LibplaceboExecutionLeaseStatus::STALE_CONTEXT};
+
+  [[nodiscard]] bool IsAccepted() const
+  {
+    return status == LibplaceboExecutionLeaseStatus::ACCEPTED && executionContext.IsValid() &&
+           executionDomain.IsValid();
+  }
+};
+
 /*!\brief Backend-neutral source of borrowed libplacebo backend facts. */
 class ILibplaceboBackend
 {
@@ -65,6 +90,19 @@ public:
   virtual ~ILibplaceboBackend() = default;
 
   [[nodiscard]] virtual LibplaceboBackendSnapshot Snapshot() const = 0;
+  [[nodiscard]] virtual LibplaceboBackendExecutionLease AcquireExecutionLease(
+      const GraphicsExecutionContextIdentity& expectedContext,
+      const LibplaceboExecutionDomain& expectedDomain) const
+  {
+    const auto snapshot = Snapshot();
+    if (!snapshot.IsReady())
+      return {{}, {}, LibplaceboExecutionLeaseStatus::BACKEND_OR_DEVICE_LOST};
+    if (snapshot.executionContext != expectedContext || snapshot.executionDomain != expectedDomain)
+      return {snapshot.executionContext, snapshot.executionDomain,
+              LibplaceboExecutionLeaseStatus::STALE_CONTEXT};
+    return {snapshot.executionContext, snapshot.executionDomain,
+            LibplaceboExecutionLeaseStatus::ACCEPTED};
+  }
   virtual void Shutdown() = 0;
 };
 

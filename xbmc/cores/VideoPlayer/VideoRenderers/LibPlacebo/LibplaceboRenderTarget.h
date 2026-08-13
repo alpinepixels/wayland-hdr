@@ -6,6 +6,7 @@
 #pragma once
 
 #include "LibplaceboBackend.h"
+#include "RendererCompletion.h"
 
 #include <cstdint>
 #include <memory>
@@ -157,16 +158,20 @@ public:
   [[nodiscard]] const LibplaceboRenderTargetDescriptor& Descriptor() const { return m_descriptor; }
   [[nodiscard]] LibplaceboRenderTargetLifecycle Lifecycle() const { return m_lifecycle; }
   [[nodiscard]] uint32_t BorrowCount() const { return m_borrows; }
-  [[nodiscard]] uint32_t OutstandingUseCount() const { return m_outstandingUses; }
+  [[nodiscard]] uint32_t OutstandingUseCount() const;
   [[nodiscard]] std::optional<LibplaceboRenderTargetBorrow> Borrow();
   [[nodiscard]] LibplaceboRenderTargetStatus RequestRetirement();
   [[nodiscard]] LibplaceboRenderTargetStatus Retire(const LibplaceboBackendSnapshot& backend,
                                                     void (*destroy)(pl_gpu, pl_tex*));
 
-  // Structural hooks only: S05 creates neither renderer work nor presentation
-  // operations. Future exact work/presenter records will use the same fan-in.
-  [[nodiscard]] LibplaceboRenderTargetStatus AddOutstandingUse();
-  [[nodiscard]] LibplaceboRenderTargetStatus ResolveOutstandingUse();
+  [[nodiscard]] LibplaceboRenderTargetStatus RegisterWork(
+      const RendererWorkIdentity& work,
+      const GraphicsExecutionContextIdentity& context);
+  [[nodiscard]] LibplaceboRenderTargetStatus CancelWork(
+      const RendererWorkIdentity& work,
+      const GraphicsExecutionContextIdentity& context);
+  [[nodiscard]] LibplaceboRenderTargetStatus ReconcileWork(
+      const RendererCompletionToken& completion);
 
 private:
   friend class LibplaceboRenderTargetBorrow;
@@ -182,7 +187,7 @@ private:
   pl_tex m_texture{};
   LibplaceboRenderTargetLifecycle m_lifecycle{LibplaceboRenderTargetLifecycle::EMPTY};
   uint32_t m_borrows{};
-  uint32_t m_outstandingUses{};
+  std::vector<RendererCompletionToken> m_outstandingWork;
   bool m_retirementRequested{};
 };
 

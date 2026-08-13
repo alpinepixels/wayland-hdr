@@ -116,11 +116,11 @@ RendererSlotAcquireResult CLibplaceboRendererSlots::Reserve(
     const RendererSlotHandle handle{index, ++record.lastGeneration};
     std::vector<RendererSlotResourceState> states;
     states.reserve(resources.auxiliaryResources.size() + 1);
-    states.push_back(
-        {resources.primary, RendererResourceLifecycleState::NOT_IMPORTED, {}, nullptr, 0, false});
+    states.push_back({resources.primary, RendererResourceLifecycleState::NOT_IMPORTED, {}, {}, nullptr,
+                      0, false});
     for (const auto& resource : resources.auxiliaryResources)
-      states.push_back(
-          {resource, RendererResourceLifecycleState::NOT_IMPORTED, {}, nullptr, 0, false});
+      states.push_back({resource, RendererResourceLifecycleState::NOT_IMPORTED, {}, {}, nullptr, 0,
+                        false});
     record.state = RendererSlotLifecycleState::OCCUPIED;
     record.occupancy.emplace(RendererSlotRecord::RendererSlotOccupancy{
         handle, RendererSlotLifecycleState::OCCUPIED, resources.presentationIdentity, resources,
@@ -361,6 +361,106 @@ RendererWorkTransitionStatus CLibplaceboRendererSlots::ReconcileWorkCompletion(
              : RendererWorkTransitionStatus::INVALID_COMPLETION;
 }
 
+RendererWorkTransitionStatus CLibplaceboRendererSlots::RegisterRenderWork(
+    const RendererWorkIdentity& work,
+    const VideoPictureIdentity& presentation,
+    const LibplaceboRenderTargetIdentity& target,
+    const GraphicsExecutionContextIdentity& context)
+{
+  if (!work.IsValid() || !target.IsValid())
+    return RendererWorkTransitionStatus::STALE_WORK;
+  auto* record = FindExactSlot(work.slot);
+  if (!record)
+    return RendererWorkTransitionStatus::STALE_SLOT;
+  auto& slot = *record->occupancy;
+  if (slot.executionContext != context || target.executionContext != context)
+    return RendererWorkTransitionStatus::STALE_CONTEXT;
+  if (!SamePresentationIdentity(slot.presentationIdentity, presentation))
+    return RendererWorkTransitionStatus::STALE_RESOURCE;
+  if (record->state != RendererSlotLifecycleState::OCCUPIED)
+    return RendererWorkTransitionStatus::INVALID_STATE;
+  auto resource = FindResource(slot.resourceStates, work.resource);
+  if (resource == slot.resourceStates.end())
+    return RendererWorkTransitionStatus::STALE_RESOURCE;
+  if (resource->state != RendererResourceLifecycleState::IMPORTED || !resource->imported)
+    return RendererWorkTransitionStatus::INVALID_STATE;
+  if (std::any_of(resource->renderWork.begin(), resource->renderWork.end(),
+                  [&work](const auto& value) { return value.completion.work == work; }))
+    return RendererWorkTransitionStatus::ALREADY_REGISTERED;
+  resource->renderWork.push_back({{context, work, RendererCompletionState::PENDING}, presentation,
+                                  target, {work.resource}});
+  return RendererWorkTransitionStatus::ACCEPTED;
+}
+
+RendererWorkTransitionStatus CLibplaceboRendererSlots::CancelRenderWork(
+    const RendererWorkIdentity& work,
+    const VideoPictureIdentity& presentation,
+    const LibplaceboRenderTargetIdentity& target,
+    const GraphicsExecutionContextIdentity& context)
+{
+  auto* record = FindExactSlot(work.slot);
+  if (!record)
+    return RendererWorkTransitionStatus::STALE_SLOT;
+  auto& slot = *record->occupancy;
+  if (slot.executionContext != context || target.executionContext != context)
+    return RendererWorkTransitionStatus::STALE_CONTEXT;
+  auto resource = FindResource(slot.resourceStates, work.resource);
+  if (resource == slot.resourceStates.end())
+    return RendererWorkTransitionStatus::STALE_RESOURCE;
+  const auto item = std::find_if(resource->renderWork.begin(), resource->renderWork.end(),
+                                 [&work, &presentation, &target](const auto& value)
+                                 {
+                                   return value.completion.work == work &&
+                                          SamePresentationIdentity(value.presentation, presentation) &&
+                                          value.target == target;
+                                 });
+  if (item == resource->renderWork.end())
+    return RendererWorkTransitionStatus::STALE_WORK;
+  if (item->completion.state != RendererCompletionState::PENDING)
+    return RendererWorkTransitionStatus::INVALID_STATE;
+  resource->renderWork.erase(item);
+  return RendererWorkTransitionStatus::ACCEPTED;
+}
+
+RendererWorkTransitionStatus CLibplaceboRendererSlots::ReconcileRenderWork(
+    const RendererCompletionToken& completion,
+    const VideoPictureIdentity& presentation,
+    const LibplaceboRenderTargetIdentity& target)
+{
+  if (!completion.IsValid())
+    return RendererWorkTransitionStatus::INVALID_COMPLETION;
+  auto* record = FindExactSlot(completion.work.slot);
+  if (!record)
+    return RendererWorkTransitionStatus::STALE_SLOT;
+  auto& slot = *record->occupancy;
+  if (slot.executionContext != completion.executionContext || target.executionContext != completion.executionContext)
+    return RendererWorkTransitionStatus::STALE_CONTEXT;
+  auto resource = FindResource(slot.resourceStates, completion.work.resource);
+  if (resource == slot.resourceStates.end())
+    return RendererWorkTransitionStatus::STALE_RESOURCE;
+  const auto item = std::find_if(resource->renderWork.begin(), resource->renderWork.end(),
+                                 [&completion, &presentation, &target](const auto& value)
+                                 {
+                                   return value.completion.work == completion.work &&
+                                          SamePresentationIdentity(value.presentation, presentation) &&
+                                          value.target == target;
+                                 });
+  if (item == resource->renderWork.end())
+    return RendererWorkTransitionStatus::STALE_WORK;
+  if (item->completion.state == RendererCompletionState::COMPLETE)
+    return RendererWorkTransitionStatus::ALREADY_REGISTERED;
+  if (completion.state == RendererCompletionState::COMPLETE)
+  {
+    item->completion = completion;
+    return RendererWorkTransitionStatus::ACCEPTED;
+  }
+  return completion.state == RendererCompletionState::PENDING
+             ? RendererWorkTransitionStatus::PENDING_COMPLETION
+             : completion.state == RendererCompletionState::STALE_CONTEXT
+                   ? RendererWorkTransitionStatus::STALE_CONTEXT
+                   : RendererWorkTransitionStatus::BACKEND_ERROR;
+}
+
 std::optional<RendererSlotSnapshot> CLibplaceboRendererSlots::Snapshot(
     const RendererSlotHandle& handle) const
 {
@@ -431,6 +531,7 @@ RendererSlotSnapshot CLibplaceboRendererSlots::MakeSnapshot(
   for (const auto& resource : slot.resourceStates)
   {
     snapshot.resourceStates.push_back({resource.lease, resource.state, resource.outstandingWork,
+                                       resource.renderWork,
                                        resource.imported
                                            ? resource.imported->images
                                            : std::vector<LibplaceboImportedImageDescriptor>{},
@@ -451,7 +552,9 @@ bool CLibplaceboRendererSlots::AllOutstandingWorkTerminal(const RendererSlotReso
 {
   return std::all_of(resource.outstandingWork.begin(), resource.outstandingWork.end(),
                      [](const auto& work)
-                     { return work.state == RendererCompletionState::COMPLETE; });
+                     { return work.state == RendererCompletionState::COMPLETE; }) &&
+         std::all_of(resource.renderWork.begin(), resource.renderWork.end(), [](const auto& work)
+                     { return work.completion.state == RendererCompletionState::COMPLETE; });
 }
 
 void CLibplaceboRendererSlots::ReleaseImportedResourceBorrow(

@@ -112,6 +112,11 @@ LibplaceboRenderTargetRequest Request(uint32_t width = 1280,
   return {Context(generation), width, height};
 }
 
+RendererWorkIdentity Work(uint64_t generation = 1)
+{
+  return {{0, 1}, PresentationResourceLease::Primary({0, 1}), generation};
+}
+
 class OpenGLLibplaceboRenderTargetTest : public testing::Test
 {
 protected:
@@ -205,14 +210,16 @@ TEST_F(OpenGLLibplaceboRenderTargetTest, BorrowAndOutstandingUseDeferExactRetire
   ASSERT_EQ(result.status, LibplaceboRenderTargetStatus::SUCCESS);
   auto borrow = result.target->Borrow();
   ASSERT_TRUE(borrow);
-  EXPECT_EQ(result.target->AddOutstandingUse(), LibplaceboRenderTargetStatus::SUCCESS);
+  const auto work = Work();
+  EXPECT_EQ(result.target->RegisterWork(work, Context()), LibplaceboRenderTargetStatus::SUCCESS);
   EXPECT_EQ(result.target->RequestRetirement(), LibplaceboRenderTargetStatus::PENDING_BORROW);
   EXPECT_EQ(result.target->Retire(Backend(), DestroyTexture),
             LibplaceboRenderTargetStatus::PENDING_BORROW);
   borrow.reset();
   EXPECT_EQ(result.target->Retire(Backend(), DestroyTexture),
             LibplaceboRenderTargetStatus::PENDING_BORROW);
-  EXPECT_EQ(result.target->ResolveOutstandingUse(), LibplaceboRenderTargetStatus::SUCCESS);
+  EXPECT_EQ(result.target->ReconcileWork({Context(), work, RendererCompletionState::COMPLETE}),
+            LibplaceboRenderTargetStatus::SUCCESS);
   EXPECT_EQ(result.target->Retire(Backend(), DestroyTexture),
             LibplaceboRenderTargetStatus::SUCCESS);
   EXPECT_EQ(result.target->Lifecycle(), LibplaceboRenderTargetLifecycle::TERMINAL);

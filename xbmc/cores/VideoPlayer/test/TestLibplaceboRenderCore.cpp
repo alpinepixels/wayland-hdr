@@ -6,6 +6,7 @@
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderCore.h"
 
 #include <cstdint>
+#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -27,6 +28,8 @@ struct RendererLifetimeObservation
   pl_gpu createdGpu{};
   pl_renderer destroyedRenderer{};
   bool createSucceeds{true};
+  unsigned int renderCalls{};
+  bool renderSucceeds{true};
 };
 
 RendererLifetimeObservation g_observation;
@@ -64,9 +67,48 @@ void DestroyRenderer(pl_renderer* renderer)
   *renderer = nullptr;
 }
 
+bool RenderImage(pl_renderer renderer, const pl_frame*, const pl_frame*, const pl_render_params*)
+{
+  EXPECT_EQ(renderer, FakeRenderer());
+  ++g_observation.renderCalls;
+  return g_observation.renderSucceeds;
+}
+
 LibplaceboRendererApi RendererApi()
 {
-  return {CreateRenderer, DestroyRenderer};
+  return {CreateRenderer, DestroyRenderer, RenderImage};
+}
+
+VideoPictureIdentity Presentation()
+{
+  return {1, 2, 3};
+}
+
+PresentationResourceLease Primary()
+{
+  return PresentationResourceLease::Primary({0, 7});
+}
+
+LibplaceboRenderExecutionRequest ExecutionRequest()
+{
+  const GraphicsExecutionContextIdentity context{
+      GraphicsBackendType::OPENGL, GraphicsPhysicalDeviceIdentity::UNKNOWN, 41};
+  const LibplaceboExecutionDomain domain{LibplaceboExecutionDomainKind::CONTEXT_AFFINE, 41};
+  static LibplaceboImportedResourceBundle imported{
+      Primary(), context, LibplaceboFrameImporterKind::SOFTWARE,
+      {{0, 16, 16}}, LibplaceboImportedResourceRetirementObligation::IMPORTER_RELEASE_REQUIRED};
+  static pl_frame source{};
+  static pl_frame target{};
+  const RendererWorkIdentity work{{0, 5}, Primary(), 17};
+  LibplaceboRenderRequest authority{Presentation(), work, {&imported},
+                                    {context, 8}, domain, nullptr};
+  // The core only needs a qualified request. A non-null color input is
+  // deliberately supplied by a static zero value for this lifetime test.
+  static KODI::VIDEO::VideoColorRenderRequest color;
+  authority.qualifiedColor = &color;
+  return {authority, &source, &target,
+          {context, domain,
+           LibplaceboExecutionLeaseStatus::ACCEPTED}};
 }
 
 LibplaceboBackendSnapshot ReadySnapshot()
@@ -198,4 +240,29 @@ TEST_F(LibplaceboRenderCoreTest, RepeatedShutdownDoesNotDoubleDestroy)
   EXPECT_EQ(g_observation.destroyCalls, 1U);
   EXPECT_FALSE(core.IsInitialized());
   EXPECT_EQ(core.Renderer(), nullptr);
+}
+
+TEST_F(LibplaceboRenderCoreTest, SuccessfulRenderIsSubmittedButRemainsPhysicallyPending)
+{
+  CLibplaceboRenderCore core{RendererApi()};
+  ASSERT_TRUE(core.Initialize(ReadySnapshot()));
+
+  const auto result = core.ExecuteRenderRequest(ExecutionRequest());
+  EXPECT_EQ(g_observation.renderCalls, 1U);
+  EXPECT_EQ(result.status, LibplaceboOperationStatus::SUCCESS);
+  ASSERT_TRUE(result.completion);
+  EXPECT_EQ(result.completion->state, RendererCompletionState::PENDING);
+}
+
+TEST_F(LibplaceboRenderCoreTest, FailedRenderRetainsExactPendingContainment)
+{
+  g_observation.renderSucceeds = false;
+  CLibplaceboRenderCore core{RendererApi()};
+  ASSERT_TRUE(core.Initialize(ReadySnapshot()));
+
+  const auto result = core.ExecuteRenderRequest(ExecutionRequest());
+  EXPECT_EQ(g_observation.renderCalls, 1U);
+  EXPECT_EQ(result.status, LibplaceboOperationStatus::BACKEND_ERROR);
+  ASSERT_TRUE(result.completion);
+  EXPECT_EQ(result.completion->state, RendererCompletionState::PENDING);
 }

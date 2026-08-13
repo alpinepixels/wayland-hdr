@@ -8,6 +8,8 @@
 #include "LibplaceboBackend.h"
 #include "LibplaceboRenderOperation.h"
 
+#include <mutex>
+
 namespace KODI::VIDEO::LIBPLACEBO
 {
 
@@ -16,6 +18,10 @@ struct LibplaceboRendererApi
 {
   pl_renderer (*create)(pl_log log, pl_gpu gpu){pl_renderer_create};
   void (*destroy)(pl_renderer* renderer){pl_renderer_destroy};
+  bool (*render)(pl_renderer renderer,
+                 const pl_frame* source,
+                 const pl_frame* target,
+                 const pl_render_params* params){pl_render_image};
 };
 
 /*!\brief Owns one pl_renderer against one exact borrowed backend lifetime. */
@@ -38,6 +44,8 @@ public:
   // provide a real exact execution implementation.
   [[nodiscard]] LibplaceboRenderResult ExecuteRenderRequest(
       const LibplaceboRenderRequest& request) const;
+  [[nodiscard]] LibplaceboRenderResult ExecuteRenderRequest(
+      const LibplaceboRenderExecutionRequest& request);
 
   /*!\brief Borrowed renderer handle, valid only while this core is initialized. */
   [[nodiscard]] pl_renderer Renderer() const { return m_renderer; }
@@ -52,6 +60,7 @@ private:
   pl_gpu m_gpu{};
   GraphicsExecutionContextIdentity m_executionContext;
   LibplaceboExecutionDomain m_executionDomain;
+  std::mutex m_renderMutex;
 };
 
 } // namespace KODI::VIDEO::LIBPLACEBO

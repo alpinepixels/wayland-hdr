@@ -50,6 +50,9 @@ public:
 
   [[nodiscard]] bool Initialize();
   [[nodiscard]] LibplaceboBackendSnapshot Snapshot() const override;
+  [[nodiscard]] LibplaceboBackendExecutionLease AcquireExecutionLease(
+      const GraphicsExecutionContextIdentity& expectedContext,
+      const LibplaceboExecutionDomain& expectedDomain) const override;
   void Shutdown() override;
 
 private:

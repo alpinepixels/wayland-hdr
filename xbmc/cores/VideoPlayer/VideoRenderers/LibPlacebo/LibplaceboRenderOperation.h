@@ -55,4 +55,25 @@ struct LibplaceboRenderResult
   std::optional<RendererCompletionToken> completion;
 };
 
+/*!
+ * Call-scoped render material. The pl_frame values are non-owning transient
+ * descriptions held by S04/S06 guards; their texture owners remain below the
+ * imported-resource and target boundaries.
+ */
+struct LibplaceboRenderExecutionRequest
+{
+  LibplaceboRenderRequest authority;
+  const pl_frame* sourceFrame{};
+  const pl_frame* targetFrame{};
+  LibplaceboBackendExecutionLease executionLease;
+
+  [[nodiscard]] bool IsStructurallyValid() const
+  {
+    return authority.IsStructurallyValid() && sourceFrame != nullptr && targetFrame != nullptr &&
+           executionLease.IsAccepted() &&
+           executionLease.executionContext == authority.target.executionContext &&
+           executionLease.executionDomain == authority.executionDomain;
+  }
+};
+
 } // namespace KODI::VIDEO::LIBPLACEBO

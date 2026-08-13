@@ -7,6 +7,7 @@
 
 #include "GraphicsExecutionContext.h"
 #include "LibplaceboImportedResource.h"
+#include "LibplaceboRenderTarget.h"
 #include "PresentationResources.h"
 #include "RendererCompletion.h"
 #include "RendererSlotHandle.h"
@@ -48,6 +49,14 @@ struct RendererSlotResourceState
   // Empty means no GPU/backend work was submitted. A resource may later own
   // several exact work units; renderer-wide idle is never completion evidence.
   std::vector<RendererCompletionToken> outstandingWork;
+  struct RenderWorkRecord
+  {
+    RendererCompletionToken completion;
+    VideoPictureIdentity presentation;
+    LibplaceboRenderTargetIdentity target;
+    std::vector<PresentationResourceLease> participants;
+  };
+  std::vector<RenderWorkRecord> renderWork;
   std::unique_ptr<LibplaceboImportedResourceBundle> imported;
   // A description borrow protects only the imported resource lifetime. It is
   // deliberately not renderer-work authorization.
@@ -60,6 +69,7 @@ struct RendererSlotResourceSnapshot
   PresentationResourceLease lease;
   RendererResourceLifecycleState state{RendererResourceLifecycleState::NOT_IMPORTED};
   std::vector<RendererCompletionToken> outstandingWork;
+  std::vector<RendererSlotResourceState::RenderWorkRecord> renderWork;
   std::vector<LibplaceboImportedImageDescriptor> importedImages;
   uint32_t activeBorrows{};
   bool retirementRequested{};
@@ -265,6 +275,20 @@ public:
       const RendererWorkIdentity& work, const GraphicsExecutionContextIdentity& context);
   [[nodiscard]] RendererWorkTransitionStatus ReconcileWorkCompletion(
       const RendererCompletionToken& completion);
+  [[nodiscard]] RendererWorkTransitionStatus RegisterRenderWork(
+      const RendererWorkIdentity& work,
+      const VideoPictureIdentity& presentation,
+      const LibplaceboRenderTargetIdentity& target,
+      const GraphicsExecutionContextIdentity& context);
+  [[nodiscard]] RendererWorkTransitionStatus CancelRenderWork(
+      const RendererWorkIdentity& work,
+      const VideoPictureIdentity& presentation,
+      const LibplaceboRenderTargetIdentity& target,
+      const GraphicsExecutionContextIdentity& context);
+  [[nodiscard]] RendererWorkTransitionStatus ReconcileRenderWork(
+      const RendererCompletionToken& completion,
+      const VideoPictureIdentity& presentation,
+      const LibplaceboRenderTargetIdentity& target);
 
   [[nodiscard]] std::optional<RendererSlotSnapshot> Snapshot(
       const RendererSlotHandle& handle) const;

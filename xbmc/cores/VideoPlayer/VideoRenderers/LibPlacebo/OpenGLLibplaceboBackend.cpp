@@ -69,6 +69,26 @@ LibplaceboBackendSnapshot COpenGLLibplaceboBackend::Snapshot() const
       {LibplaceboExecutionDomainKind::CONTEXT_AFFINE, m_context.generation}};
 }
 
+LibplaceboBackendExecutionLease COpenGLLibplaceboBackend::AcquireExecutionLease(
+    const GraphicsExecutionContextIdentity& expectedContext,
+    const LibplaceboExecutionDomain& expectedDomain) const
+{
+  const auto snapshot = Snapshot();
+  if (!snapshot.IsReady())
+    return {{}, {}, LibplaceboExecutionLeaseStatus::BACKEND_OR_DEVICE_LOST};
+  if (snapshot.executionContext != expectedContext || snapshot.executionDomain != expectedDomain)
+    return {snapshot.executionContext, snapshot.executionDomain,
+            LibplaceboExecutionLeaseStatus::STALE_CONTEXT};
+
+  // OpenGL's current-context rule stays private to this provider.  The
+  // backend-neutral lease remains valid for the complete render invocation.
+  if (eglGetCurrentDisplay() != m_context.display || eglGetCurrentContext() != m_context.context)
+    return {snapshot.executionContext, snapshot.executionDomain,
+            LibplaceboExecutionLeaseStatus::RETRY_LATER};
+  return {snapshot.executionContext, snapshot.executionDomain,
+          LibplaceboExecutionLeaseStatus::ACCEPTED};
+}
+
 void COpenGLLibplaceboBackend::Shutdown()
 {
   pl_opengl opengl = std::exchange(m_opengl, nullptr);

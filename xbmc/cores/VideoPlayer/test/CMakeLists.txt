@@ -31,6 +31,7 @@ if(TARGET ${APP_NAME_LC}::LibPlacebo)
   list(APPEND SOURCES TestLibplaceboArchitectureTrench.cpp
                       TestLibplaceboArchitectureTrenchCompletion.cpp
                       TestLibplaceboRenderCore.cpp
+                      TestLibplaceboRenderExecution.cpp
                       TestLibplaceboRendererSlots.cpp
                       TestLibplaceboSourceFrameBuilder.cpp
                       TestSoftwareFrameImporter.cpp
