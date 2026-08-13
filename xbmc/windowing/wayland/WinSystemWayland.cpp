@@ -1725,6 +1725,16 @@ void CWinSystemWayland::SubmitSurfaceActivationAuthorization(
 bool CWinSystemWayland::SubmitCurrentOutputAuthorizationCommand(
     const KODI::VIDEO::CurrentOutputAuthorizationCommand& command)
 {
+  const auto status = SubmitCurrentOutputAuthorizationCommandWithStatus(command);
+  return status == KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus::ACCEPTED ||
+         status == KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus::DUPLICATE ||
+         status == KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus::PENDING;
+}
+
+KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus
+CWinSystemWayland::SubmitCurrentOutputAuthorizationCommandWithStatus(
+    const KODI::VIDEO::CurrentOutputAuthorizationCommand& command)
+{
   return SubmitCurrentOutputAuthorizationCommandWithGuiParticipant(command, false);
 }
 
@@ -1735,29 +1745,49 @@ void CWinSystemWayland::SetCanonicalIdleSdrSuccessorCompletionHandler(
     m_colorManager->SetCanonicalIdleSdrSuccessorCompletionHandler(std::move(handler));
 }
 
-bool CWinSystemWayland::SubmitCurrentOutputAuthorizationCommandWithGuiParticipant(
+KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus
+CWinSystemWayland::SubmitCurrentOutputAuthorizationCommandWithGuiParticipant(
     const KODI::VIDEO::CurrentOutputAuthorizationCommand& command,
     bool requireGuiParticipant)
 {
+  CLog::Log(LOGINFO,
+            "OUTPUT-SURFACE-SUCCESSOR state=HANDOFF_ENTER_WAYLAND_GUI_PARTICIPANT mailbox={} "
+            "qualification={} gui={}",
+            command.mailboxGeneration, command.qualificationGeneration,
+            requireGuiParticipant ? "required" : "not-required");
   if (m_colorManager)
   {
     const auto status = m_colorManager->SubmitCurrentOutputAuthorizationCommand(
         command, requireGuiParticipant);
     if (status != KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus::ACCEPTED &&
-        status != KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus::DUPLICATE)
+        status != KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus::DUPLICATE &&
+        status != KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus::PENDING)
     {
       CLog::LogF(LOGWARNING,
                  "WAYLAND-OUTPUT-COMMAND exact handoff rejected status={} mailbox={} qualification={}",
                  static_cast<int>(status), command.mailboxGeneration,
                  command.qualificationGeneration);
-      return false;
     }
-    return true;
+    return status;
   }
   CLog::LogF(LOGWARNING,
              "WAYLAND-OUTPUT-COMMAND exact handoff unavailable mailbox={} qualification={}",
              command.mailboxGeneration, command.qualificationGeneration);
-  return false;
+  return KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus::UNAVAILABLE;
+}
+
+void CWinSystemWayland::SetQualifiedOutputSurfaceTransitionHandler(
+    QualifiedOutputSurfaceTransitionHandler handler)
+{
+  if (m_colorManager)
+    m_colorManager->SetQualifiedOutputSurfaceTransitionHandler(std::move(handler));
+}
+
+void CWinSystemWayland::SetActiveOutputCommitHandler(
+    CColorManager::ActiveOutputCommitHandler handler)
+{
+  if (m_colorManager)
+    m_colorManager->SetActiveOutputCommitHandler(std::move(handler));
 }
 
 std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget>

@@ -1382,6 +1382,103 @@ WaylandActivationMailboxSubmissionStatus CColorManager::SubmitSurfaceActivationM
   return result;
 }
 
+KODI::WINDOWING::WAYLAND::WaylandQualifiedSurfaceTransitionHandoffResult
+KODI::WINDOWING::WAYLAND::ExecuteWaylandQualifiedSurfaceTransitionHandoff(
+    std::mutex& commandMutex,
+    const std::shared_ptr<CWaylandActiveOutputTransactionCoordinator>& coordinator,
+    QualifiedOutputSurfaceTransitionHandler& registeredHandler,
+    const KODI::VIDEO::CurrentOutputAuthorizationCommand& command)
+{
+  using Status = KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus;
+  const auto statusFromEligibility = [](WaylandPendingOutputSuccessorStatus status)
+  {
+    switch (status)
+    {
+      case WaylandPendingOutputSuccessorStatus::ACCEPTED:
+        return Status::ACCEPTED;
+      case WaylandPendingOutputSuccessorStatus::DUPLICATE:
+        return Status::DUPLICATE;
+      case WaylandPendingOutputSuccessorStatus::STALE:
+        return Status::STALE;
+      case WaylandPendingOutputSuccessorStatus::CLOSED:
+        return Status::UNAVAILABLE;
+      case WaylandPendingOutputSuccessorStatus::INVALID:
+        return Status::INVALID;
+    }
+    return Status::INVALID;
+  };
+  const auto statusName = [](QualifiedOutputSurfaceTransitionStatus status)
+  {
+    switch (status)
+    {
+      case QualifiedOutputSurfaceTransitionStatus::ACCEPTED:
+        return "ACCEPTED";
+      case QualifiedOutputSurfaceTransitionStatus::PENDING:
+        return "PENDING";
+      case QualifiedOutputSurfaceTransitionStatus::REJECTED:
+        return "REJECTED";
+      case QualifiedOutputSurfaceTransitionStatus::STALE:
+        return "STALE";
+    }
+    return "INVALID";
+  };
+
+  if (!command.IsTransportValid() || !coordinator)
+    return {Status::INVALID, false};
+
+  CLog::Log(LOGINFO,
+            "OUTPUT-SURFACE-SUCCESSOR state=HANDOFF_COLORMANAGER_LOCK_WAIT phase=PRECHECK "
+            "mailbox={} qualification={}",
+            command.mailboxGeneration, command.qualificationGeneration);
+  std::unique_lock lock(commandMutex);
+  CLog::Log(LOGINFO,
+            "OUTPUT-SURFACE-SUCCESSOR state=HANDOFF_COLORMANAGER_LOCK_ACQUIRED phase=PRECHECK "
+            "mailbox={} qualification={}",
+            command.mailboxGeneration, command.qualificationGeneration);
+  const auto eligibility = coordinator->ValidatePendingOutputSuccessor(command);
+  if (eligibility != WaylandPendingOutputSuccessorStatus::ACCEPTED)
+    return {statusFromEligibility(eligibility), false};
+
+  const auto physicalTransitionHandler = registeredHandler;
+  lock.unlock();
+  if (!physicalTransitionHandler)
+    return {Status::ACCEPTED, true};
+
+  CLog::Log(LOGINFO,
+            "OUTPUT-SURFACE-SUCCESSOR state=HANDOFF_ENTER_PHYSICAL_HANDLER mailbox={} qualification={}",
+            command.mailboxGeneration, command.qualificationGeneration);
+  const auto physicalResult = physicalTransitionHandler(command);
+  CLog::Log(LOGINFO,
+            "OUTPUT-SURFACE-SUCCESSOR state=HANDOFF_PHYSICAL_RESULT status={} mailbox={} qualification={}",
+            statusName(physicalResult), command.mailboxGeneration, command.qualificationGeneration);
+  switch (physicalResult)
+  {
+    case QualifiedOutputSurfaceTransitionStatus::PENDING:
+      return {Status::PENDING, false};
+    case QualifiedOutputSurfaceTransitionStatus::REJECTED:
+      return {Status::REJECTED, false};
+    case QualifiedOutputSurfaceTransitionStatus::STALE:
+      return {Status::STALE, false};
+    case QualifiedOutputSurfaceTransitionStatus::ACCEPTED:
+      break;
+  }
+
+  CLog::Log(LOGINFO,
+            "OUTPUT-SURFACE-SUCCESSOR state=HANDOFF_COLORMANAGER_LOCK_WAIT phase=RECONCILE "
+            "mailbox={} qualification={}",
+            command.mailboxGeneration, command.qualificationGeneration);
+  lock.lock();
+  CLog::Log(LOGINFO,
+            "OUTPUT-SURFACE-SUCCESSOR state=HANDOFF_COLORMANAGER_LOCK_ACQUIRED phase=RECONCILE "
+            "mailbox={} qualification={}",
+            command.mailboxGeneration, command.qualificationGeneration);
+  const auto reconciledEligibility = coordinator->ValidatePendingOutputSuccessor(command);
+  return reconciledEligibility == WaylandPendingOutputSuccessorStatus::ACCEPTED
+             ? WaylandQualifiedSurfaceTransitionHandoffResult{Status::ACCEPTED, true}
+             : WaylandQualifiedSurfaceTransitionHandoffResult{statusFromEligibility(reconciledEligibility),
+                                                              false};
+}
+
 KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus
 CColorManager::SubmitCurrentOutputAuthorizationCommand(
     const KODI::VIDEO::CurrentOutputAuthorizationCommand& command,
@@ -1389,33 +1486,53 @@ CColorManager::SubmitCurrentOutputAuthorizationCommand(
 {
   using KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus;
 
+  const auto logReturn = [&command](CurrentOutputAuthorizationCommandDeliveryStatus status,
+                                    const char* reason)
+  {
+    CLog::Log(LOGINFO,
+              "OUTPUT-SURFACE-SUCCESSOR state=HANDOFF_COLORMANAGER_RETURN status={} reason={} "
+              "mailbox={} qualification={}",
+              static_cast<int>(status), reason, command.mailboxGeneration,
+              command.qualificationGeneration);
+    return status;
+  };
+
   // The exact command is delivered only after RenderManager made its presentation current and
   // the output-shadow mailbox assigned its existing identity. The authorization-only API remains
   // for legacy consumers, but this modern path never reconstructs policy from a side channel.
   if (!command.IsTransportValid())
-    return CurrentOutputAuthorizationCommandDeliveryStatus::INVALID;
+    return logReturn(CurrentOutputAuthorizationCommandDeliveryStatus::INVALID, "INVALID_COMMAND");
 
-  // Never publish authorization for a command the coordinator already knows is stale. This
-  // lock is deliberately local to the handoff; no coordinator lock is retained while entering
-  // the surface-mailbox target, and no external callback is made while it is held.
+  // This is transition-only diagnostics. The production helper below owns the
+  // lock/callback split and is also exercised by its deterministic reentrancy
+  // test; CColorManager contributes no second admission mechanism.
+  CLog::Log(LOGINFO,
+            "OUTPUT-SURFACE-SUCCESSOR state=HANDOFF_ENTER_COLORMANAGER mailbox={} qualification={}",
+            command.mailboxGeneration, command.qualificationGeneration);
+  const auto physical = ExecuteWaylandQualifiedSurfaceTransitionHandoff(
+      m_currentOutputCommandMutex, m_activeOutputTransactionCoordinator,
+      m_qualifiedOutputSurfaceTransitionHandler, command);
+  if (!physical.continueCoordinatorAdmission)
+    return logReturn(physical.status, "PHYSICAL_TRANSITION");
+
+  // Re-acquire only for the coordinator mutation. SubmitPendingOutputSuccessor
+  // independently validates currentness, so a command that won between the
+  // external callback and this point becomes typed STALE rather than restoring
+  // the old authority.
   std::unique_lock commandLock(m_currentOutputCommandMutex);
-  const auto eligibility =
+  const auto reconciledEligibility =
       m_activeOutputTransactionCoordinator->ValidatePendingOutputSuccessor(command);
-  if (eligibility != WaylandPendingOutputSuccessorStatus::ACCEPTED)
+  if (reconciledEligibility != WaylandPendingOutputSuccessorStatus::ACCEPTED)
   {
-    switch (eligibility)
-    {
-      case WaylandPendingOutputSuccessorStatus::DUPLICATE:
-        return CurrentOutputAuthorizationCommandDeliveryStatus::DUPLICATE;
-      case WaylandPendingOutputSuccessorStatus::STALE:
-        return CurrentOutputAuthorizationCommandDeliveryStatus::STALE;
-      case WaylandPendingOutputSuccessorStatus::CLOSED:
-        return CurrentOutputAuthorizationCommandDeliveryStatus::UNAVAILABLE;
-      case WaylandPendingOutputSuccessorStatus::INVALID:
-        return CurrentOutputAuthorizationCommandDeliveryStatus::INVALID;
-      case WaylandPendingOutputSuccessorStatus::ACCEPTED:
-        break;
-    }
+    const auto status =
+        reconciledEligibility == WaylandPendingOutputSuccessorStatus::DUPLICATE
+            ? CurrentOutputAuthorizationCommandDeliveryStatus::DUPLICATE
+        : reconciledEligibility == WaylandPendingOutputSuccessorStatus::STALE
+            ? CurrentOutputAuthorizationCommandDeliveryStatus::STALE
+        : reconciledEligibility == WaylandPendingOutputSuccessorStatus::CLOSED
+            ? CurrentOutputAuthorizationCommandDeliveryStatus::UNAVAILABLE
+            : CurrentOutputAuthorizationCommandDeliveryStatus::INVALID;
+    return logReturn(status, "COORDINATOR_RECONCILE");
   }
 
   const auto successorKind = ClassifyWaylandPendingOutputSuccessor(command);
@@ -1425,7 +1542,8 @@ CColorManager::SubmitCurrentOutputAuthorizationCommand(
   {
     const auto activation = SubmitSurfaceActivationMailbox(command.authorization);
     if (activation != WaylandActivationMailboxSubmissionStatus::ACCEPTED)
-      return CurrentOutputAuthorizationCommandDeliveryStatus::REJECTED;
+      return logReturn(CurrentOutputAuthorizationCommandDeliveryStatus::REJECTED,
+                       "SDR_SURFACE_ACTIVATION");
   }
 
   const auto status = m_activeOutputTransactionCoordinator->SubmitPendingOutputSuccessor(
@@ -1440,17 +1558,35 @@ CColorManager::SubmitCurrentOutputAuthorizationCommand(
       {
         ScheduleQualifiedSdrTransition(command);
       }
-      return CurrentOutputAuthorizationCommandDeliveryStatus::ACCEPTED;
+      return logReturn(CurrentOutputAuthorizationCommandDeliveryStatus::ACCEPTED,
+                       "COORDINATOR_SUBMIT");
     case WaylandPendingOutputSuccessorStatus::DUPLICATE:
-      return CurrentOutputAuthorizationCommandDeliveryStatus::DUPLICATE;
+      return logReturn(CurrentOutputAuthorizationCommandDeliveryStatus::DUPLICATE,
+                       "COORDINATOR_SUBMIT");
     case WaylandPendingOutputSuccessorStatus::STALE:
-      return CurrentOutputAuthorizationCommandDeliveryStatus::STALE;
+      return logReturn(CurrentOutputAuthorizationCommandDeliveryStatus::STALE,
+                       "COORDINATOR_SUBMIT");
     case WaylandPendingOutputSuccessorStatus::CLOSED:
-      return CurrentOutputAuthorizationCommandDeliveryStatus::UNAVAILABLE;
+      return logReturn(CurrentOutputAuthorizationCommandDeliveryStatus::UNAVAILABLE,
+                       "COORDINATOR_SUBMIT");
     case WaylandPendingOutputSuccessorStatus::INVALID:
-      return CurrentOutputAuthorizationCommandDeliveryStatus::INVALID;
+      return logReturn(CurrentOutputAuthorizationCommandDeliveryStatus::INVALID,
+                       "COORDINATOR_SUBMIT");
   }
-  return CurrentOutputAuthorizationCommandDeliveryStatus::INVALID;
+  return logReturn(CurrentOutputAuthorizationCommandDeliveryStatus::INVALID, "UNREACHABLE");
+}
+
+void CColorManager::SetQualifiedOutputSurfaceTransitionHandler(
+    QualifiedOutputSurfaceTransitionHandler handler)
+{
+  std::scoped_lock lock(m_currentOutputCommandMutex);
+  m_qualifiedOutputSurfaceTransitionHandler = std::move(handler);
+}
+
+void CColorManager::SetActiveOutputCommitHandler(ActiveOutputCommitHandler handler)
+{
+  std::scoped_lock lock(m_activeOutputCommitMutex);
+  m_activeOutputCommitHandler = std::move(handler);
 }
 
 void CColorManager::SetCanonicalIdleSdrSuccessorCompletionHandler(
@@ -1721,14 +1857,20 @@ void CColorManager::ScheduleQualifiedSdrTransition(
       };
   std::function<void(const KODI::VIDEO::CurrentOutputAuthorizationCommand&, bool)>
       idleCompletionHandler;
+  ActiveOutputCommitHandler activeOutputCommitHandler;
   {
     std::scoped_lock lock(m_idleSdrCompletionMutex);
     idleCompletionHandler = m_idleSdrCompletionHandler;
+  }
+  {
+    std::scoped_lock lock(m_activeOutputCommitMutex);
+    activeOutputCommitHandler = m_activeOutputCommitHandler;
   }
   const bool isCanonicalIdleSuccessor =
       command.authorization.owner == KODI::VIDEO::OutputAuthorizationOwner::SYSTEM_NEUTRAL;
   const auto terminal = CWaylandActiveOutputPreNativeRestorationTaskBarrier::SdrTransitionTerminalHook{
       [coordinator = m_activeOutputTransactionCoordinator, command, idleCompletionHandler,
+       activeOutputCommitHandler,
        isCanonicalIdleSuccessor](
           uint64_t ticketId, WaylandActivationMutationOutcome outcome,
           WaylandSdrTransitionCommitResult commit)
@@ -1742,6 +1884,11 @@ void CColorManager::ScheduleQualifiedSdrTransition(
             commit.retirementAttemptRequired)
         {
           static_cast<void>(coordinator->RetryPendingRetirements());
+        }
+        if (commit.status == WaylandSdrTransitionCommitStatus::COMMITTED &&
+            activeOutputCommitHandler)
+        {
+          activeOutputCommitHandler(command.authorization);
         }
         if (isCanonicalIdleSuccessor && idleCompletionHandler)
         {
@@ -1922,6 +2069,13 @@ bool CColorManager::AttachCurrentImageDescriptionOnOwnerThread(
               if (committed.status == WaylandActiveOutputPromotionStatus::COMMITTED)
               {
                 static_cast<void>(m_activeOutputTransactionCoordinator->RetryPendingRetirements());
+                ActiveOutputCommitHandler activeOutputCommitHandler;
+                {
+                  std::scoped_lock lock(m_activeOutputCommitMutex);
+                  activeOutputCommitHandler = m_activeOutputCommitHandler;
+                }
+                if (activeOutputCommitHandler)
+                  activeOutputCommitHandler(candidate.identity.authorization);
               }
               else
               {
@@ -2432,6 +2586,15 @@ CColorManager::SubmitCurrentOutputAuthorizationCommand(
     bool /*requireGuiParticipant*/)
 {
   return KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus::UNAVAILABLE;
+}
+
+void CColorManager::SetQualifiedOutputSurfaceTransitionHandler(
+    QualifiedOutputSurfaceTransitionHandler /*handler*/)
+{
+}
+
+void CColorManager::SetActiveOutputCommitHandler(ActiveOutputCommitHandler /*handler*/)
+{
 }
 
 void CColorManager::SetCanonicalIdleSdrSuccessorCompletionHandler(

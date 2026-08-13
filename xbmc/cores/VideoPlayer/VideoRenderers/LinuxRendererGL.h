@@ -78,6 +78,7 @@ public:
   KODI::VIDEO::RendererColorCapabilities GetColorCapabilities() const override;
   KODI::VIDEO::VideoRenderTargetPreparationProducerSnapshot
   GetOutputPreparationRenderTargetSnapshot() const override;
+  void PrepareQualifiedOutputRenderTarget(const RenderFrameHandle& handle) override;
   void AddVideoPicture(const VideoPicture &picture, int index) override;
   void AddVideoPicture(const VideoPicture& picture, int index, uint64_t generation) override;
   void AddVideoPicture(const VideoPicture& picture,
@@ -352,6 +353,10 @@ protected:
   uint64_t m_plTargetGeneration[NUM_BUFFERS] = {};
   std::optional<KODI::VIDEO::VideoColorTargetCacheKey> m_plTargetCacheKey[NUM_BUFFERS];
   bool m_plTargetValid[NUM_BUFFERS] = {};
+  // RenderManager may prepare the qualified libplacebo target before native
+  // output activation. This suppresses only the final target-to-window draw;
+  // the target remains an exact renderer-owned resource for the collector.
+  bool m_preparingQualifiedOutputTarget{false};
   bool m_sourceTextureReadThisRender[NUM_BUFFERS] = {};
   GLuint m_plTargetSourceTex[NUM_BUFFERS][3] = {};
   int m_plTargetSourcePlanes[NUM_BUFFERS] = {};

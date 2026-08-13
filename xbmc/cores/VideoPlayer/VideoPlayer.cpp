@@ -786,6 +786,17 @@ void CVideoPlayer::DestroyPlayers()
   m_players_created = false;
 }
 
+void CVideoPlayer::DispatchOutputAuthorityInvalidation(
+    CRenderManager& renderManager, CWinSystemBase::OutputAuthorityInvalidation event)
+{
+  if (event == CWinSystemBase::OutputAuthorityInvalidation::PLATFORM_CAPABILITY_LOSS)
+    renderManager.NotifyPlatformCapabilityLoss();
+  else if (event == CWinSystemBase::OutputAuthorityInvalidation::SURFACE_REPLACEMENT)
+    renderManager.NotifySurfaceReplacement();
+  else if (event == CWinSystemBase::OutputAuthorityInvalidation::OUTPUT_ADAPTER_CHANGE)
+    renderManager.NotifyOutputAdapterChange();
+}
+
 CVideoPlayer::CVideoPlayer(IPlayerCallback& callback)
   : IPlayer(callback),
     CThread("VideoPlayer"),
@@ -844,15 +855,7 @@ CVideoPlayer::CVideoPlayer(IPlayerCallback& callback)
     m_platformAuthorityInvalidationRegistration->registration =
         system->RegisterOnOutputAuthorityInvalidation(
             [this](CWinSystemBase::OutputAuthorityInvalidation event)
-            {
-              if (event == CWinSystemBase::OutputAuthorityInvalidation::PLATFORM_CAPABILITY_LOSS)
-                m_renderManager.NotifyPlatformCapabilityLoss();
-              else if (event == CWinSystemBase::OutputAuthorityInvalidation::SURFACE_REPLACEMENT)
-                m_renderManager.NotifySurfaceReplacement();
-              else if (event ==
-                       CWinSystemBase::OutputAuthorityInvalidation::OUTPUT_ADAPTER_CHANGE)
-                m_renderManager.NotifyOutputAdapterChange();
-            });
+            { DispatchOutputAuthorityInvalidation(m_renderManager, event); });
 
     auto preparingResourceOwner = system->GetPreparingResourceAuthorityTarget();
     if (preparingResourceOwner)

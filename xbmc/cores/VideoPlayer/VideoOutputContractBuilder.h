@@ -82,6 +82,11 @@ struct VideoOutputPolicyContract
   // Present only for the modern output-authority path. It carries the one
   // query/policy snapshot used by both video and GUI contract construction.
   std::optional<OutputEnvironmentSnapshot> outputEnvironment;
+  // This is output-preparation qualification, not frame execution state. It
+  // distinguishes a direct signal from a processed render target without
+  // importing picture identity or dynamic metadata into output authority.
+  ColorExecutionDisposition execution{ColorExecutionDisposition::REJECT};
+  SafeFallbackExecution safeFallbackExecution{SafeFallbackExecution::NONE};
 };
 
 struct VideoOutputContractGenerations
@@ -129,8 +134,19 @@ struct VideoOutputContractBuildResult
 BuildOutputImageDescriptionPreparationContract(const VideoOutputColorState& output,
                                                OutputColorRange range);
 
+// Normalizes only the physical EGL/Wayland surface requirement of an already
+// validated output state. It deliberately has no source-frame input.
+[[nodiscard]] std::optional<OutputSurfaceEncoding>
+ResolveQualifiedOutputSurfaceEncoding(const VideoOutputColorState& output);
+
 [[nodiscard]] VideoOutputContractBuildResult BuildVideoOutputContracts(
     const VideoOutputPolicyContract& policy, const VideoOutputAdapterPreparation& preparation);
+
+// Compares the immutable facts that select and qualify a physical output
+// contract. Presentation identity/slot ownership and per-frame dynamic
+// metadata deliberately do not participate here.
+[[nodiscard]] bool HasSameQualifiedOutputPolicyContract(const VideoOutputPolicyContract& left,
+                                                         const VideoOutputPolicyContract& right);
 
 // The modern GUI bridge receives this only after the video contract and the
 // GUI contract were built from one immutable OutputEnvironmentSnapshot. This

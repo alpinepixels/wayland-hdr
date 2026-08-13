@@ -41,6 +41,7 @@ set(HEADERS ColorManagementCapabilities.h
             ImageDescriptionPreparationOwner.h
             ImageDescriptionPreparationPlatform.h
             ImageDescriptionPreparationHandoff.h
+            QualifiedOutputSurfaceTransition.h
             ColorManager.h
             Connection.h
             OptionalsReg.h

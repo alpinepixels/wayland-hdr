@@ -9,10 +9,13 @@
 #pragma once
 
 #include "EglSurfaceCapabilities.h"
+#include "QualifiedOutputSurfaceTransition.h"
 #include "cores/VideoPlayer/VideoOutputPreparationProducer.h"
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
+#include <mutex>
 #include <optional>
 #include "WinSystemWayland.h"
 #ifdef TARGET_WEBOS
@@ -58,6 +61,13 @@ public:
   bool UnbindTextureUploadContext() override;
   bool HasContext() override;
   bool SetVideoOutput(const VideoPicture* videoPicture) override;
+  void CompleteQualifiedVideoOutputActivation(
+      const KODI::VIDEO::OutputPresentationAuthorization& authorization);
+  bool IsVideoOutputPresentationBlocked() const override
+  {
+    return !AllowsQualifiedVideoPresentation(
+        m_outputPresentationAdmission.load(std::memory_order_acquire));
+  }
 
   [[nodiscard]] WaylandEglSurfaceCapabilityPublication GetEglSurfaceCapabilities() const;
   [[nodiscard]] KODI::VIDEO::OutputSurfacePreparationProducerSnapshot
@@ -80,20 +90,59 @@ protected:
   virtual bool CreateContext() = 0;
   virtual void OnContextCreated() {}
   virtual void OnContextDestroying() {}
+  virtual void OnVideoOutputSurfaceRecreated(KODI::VIDEO::OutputSurfaceEncoding encoding) {}
+  virtual void OnVideoOutputTransitionRejected(KODI::VIDEO::OutputSurfaceEncoding recoveredEncoding)
+  {
+  }
+  [[nodiscard]] QualifiedOutputSurfaceTransitionStatus TransitionQualifiedOutputSurface(
+      const KODI::VIDEO::CurrentOutputAuthorizationCommand& command);
 
   wayland::egl_window_t m_nativeWindow;
 
 private:
+  enum class PhysicalSurfaceTransitionResult
+  {
+    ADOPTED,
+    REPLACED,
+    RESTORED,
+    // No EGL surface lifetime was retired or replaced. The predecessor, if
+    // any, remains the only physical fact.
+    FAILED_BEFORE_REPLACEMENT,
+    // The destructive Wayland EGL transaction has retired or replaced a
+    // surface, but no qualified successor lifetime could be published.
+    // The old output authority must therefore be revoked after the EGL mutex
+    // is released.
+    FAILED_AFTER_REPLACEMENT,
+  };
+
+  [[nodiscard]] PhysicalSurfaceTransitionResult RecreateVideoOutputSurface(
+      KODI::VIDEO::OutputSurfaceEncoding encoding, const char* reason);
+  [[nodiscard]] static bool IsHdrSurfaceEncoding(KODI::VIDEO::OutputSurfaceEncoding encoding);
+  [[nodiscard]] EGLint ResolveEglColorSpace(KODI::VIDEO::OutputSurfaceEncoding encoding) const;
   WaylandEglSurfaceCapabilityUpdateStatus ResetEglSurfaceCapabilities();
-  void BeginOutputPreparationSurfaceLifetime(
+  [[nodiscard]] bool BeginOutputPreparationSurfaceLifetime(
       KODI::VIDEO::OutputSurfaceEncoding encoding);
-  void PublishOutputPreparationSurfaceAvailable(
+  [[nodiscard]] bool PublishOutputPreparationSurfaceAvailable(
       KODI::VIDEO::OutputSurfaceEncoding encoding, bool hdr);
 
   KODI::VIDEO::OutputSurfacePreparationProducerOwner
       m_outputPreparationSurfaceOwner;
   CWaylandEglSurfaceCapabilityState m_eglSurfaceCapabilities;
   uint64_t m_eglDisplayGeneration{0};
+  // Serializes the physical EGL mutation itself. Command admission owns the
+  // semantic ordering; this also keeps legacy bootstrap recreation from
+  // interleaving an admitted contract transition.
+  std::mutex m_videoOutputSurfaceMutex;
+  std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommand>
+      m_lastQualifiedSurfaceCommand;
+  // Set only after a destructive replacement has published an AVAILABLE
+  // surface lifetime. The reissued command must adopt this exact record; it
+  // may not infer physical authority from matching PQ/HLG encoding alone.
+  std::optional<QualifiedOutputSurfaceLifetime> m_qualifiedPhysicalSurfaceLifetime;
+  // A rejected contract transition may restore SDR for GUI/control rendering,
+  // but it must never authorize the rejected PQ/HLG video target there.
+  std::atomic<OutputPresentationAdmission> m_outputPresentationAdmission{
+      OutputPresentationAdmission::NONE};
 };
 
 }

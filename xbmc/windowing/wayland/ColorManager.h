@@ -12,6 +12,7 @@
 #include "ActiveOutputAuthorityTarget.h"
 #include "ImageDescriptionPreparationOwner.h"
 #include "ImageDescriptionPreparationWayland.h"
+#include "QualifiedOutputSurfaceTransition.h"
 
 #include <limits>
 #include <mutex>
@@ -76,6 +77,24 @@ struct WaylandColorManagerCallbackBundle
     WaylandColorCapabilityUpdateStatus removalStatus);
 [[nodiscard]] DisplayCapabilityQuery MakeWaylandDisplayCapabilityQuery(
     const WaylandColorCapabilityPublication& publication);
+
+// The command-admission mutex protects only state validation and callback
+// capture. This production helper deliberately invokes the physical callback
+// with no ColorManager serialization lock held, then reconciles the exact
+// command before allowing coordinator admission.
+struct WaylandQualifiedSurfaceTransitionHandoffResult
+{
+  KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus status{
+      KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus::INVALID};
+  bool continueCoordinatorAdmission{false};
+};
+
+[[nodiscard]] WaylandQualifiedSurfaceTransitionHandoffResult
+ExecuteWaylandQualifiedSurfaceTransitionHandoff(
+    std::mutex& commandMutex,
+    const std::shared_ptr<CWaylandActiveOutputTransactionCoordinator>& coordinator,
+    QualifiedOutputSurfaceTransitionHandler& registeredHandler,
+    const KODI::VIDEO::CurrentOutputAuthorizationCommand& command);
 
 
 enum class WaylandCurrentOutputCapabilityQueryStatus
@@ -245,6 +264,8 @@ class CColorManager
 public:
   using CapabilityLossHandler = std::function<void()>;
   using OutputChangeHandler = std::function<void()>;
+  using ActiveOutputCommitHandler =
+      std::function<void(const KODI::VIDEO::OutputPresentationAuthorization&)>;
 
   explicit CColorManager(CConnection& connection,
                          CapabilityLossHandler capabilityLossHandler = {},
@@ -274,6 +295,9 @@ public:
   SubmitCurrentOutputAuthorizationCommand(
       const KODI::VIDEO::CurrentOutputAuthorizationCommand& command,
       bool requireGuiParticipant = false);
+  void SetQualifiedOutputSurfaceTransitionHandler(
+      QualifiedOutputSurfaceTransitionHandler handler);
+  void SetActiveOutputCommitHandler(ActiveOutputCommitHandler handler);
   void SetCanonicalIdleSdrSuccessorCompletionHandler(
       std::function<void(const KODI::VIDEO::CurrentOutputAuthorizationCommand&, bool)> handler);
   [[nodiscard]] KODI::VIDEO::GuiCompositeParticipantStatus SubmitGuiCompositePreparationRequest(
@@ -326,6 +350,9 @@ private:
   // Serializes command admission. SDR surface authority is installed only after this eligibility
   // check; HDR authority remains unarmed until the committed READY router installs its pair.
   std::mutex m_currentOutputCommandMutex;
+  QualifiedOutputSurfaceTransitionHandler m_qualifiedOutputSurfaceTransitionHandler;
+  std::mutex m_activeOutputCommitMutex;
+  ActiveOutputCommitHandler m_activeOutputCommitHandler;
   std::shared_ptr<CWaylandActiveOutputAuthorityTarget> m_activeOutputResourceAuthorityTarget{
       std::make_shared<CWaylandActiveOutputAuthorityTarget>(m_activeOutputTransactionCoordinator)};
   std::shared_ptr<CWaylandActiveOutputCleanupObligationReporter> m_cleanupObligationReporterTarget{

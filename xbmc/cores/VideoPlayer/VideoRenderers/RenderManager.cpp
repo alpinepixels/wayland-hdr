@@ -72,6 +72,65 @@ private:
 constexpr uint8_t OUTPUT_SHADOW_QUALIFICATION_EXHAUSTED = 1U << 0;
 constexpr uint8_t OUTPUT_SHADOW_MAILBOX_EXHAUSTED = 1U << 1;
 
+const char* ToString(KODI::VIDEO::VideoOutputPreparationStatus status)
+{
+  using KODI::VIDEO::VideoOutputPreparationStatus;
+  switch (status)
+  {
+    case VideoOutputPreparationStatus::VALID: return "VALID";
+    case VideoOutputPreparationStatus::INVALID_AUTHORIZATION: return "INVALID_AUTHORIZATION";
+    case VideoOutputPreparationStatus::INVALID_OUTPUT_STATE: return "INVALID_OUTPUT_STATE";
+    case VideoOutputPreparationStatus::MISSING_SURFACE: return "MISSING_SURFACE";
+    case VideoOutputPreparationStatus::MISSING_IMAGE_DESCRIPTION:
+      return "MISSING_IMAGE_DESCRIPTION";
+    case VideoOutputPreparationStatus::MISSING_RENDER_TARGET: return "MISSING_RENDER_TARGET";
+    case VideoOutputPreparationStatus::MISSING_GUI: return "MISSING_GUI";
+    case VideoOutputPreparationStatus::INCOMPLETE_SURFACE: return "INCOMPLETE_SURFACE";
+    case VideoOutputPreparationStatus::INCOMPLETE_IMAGE_DESCRIPTION:
+      return "INCOMPLETE_IMAGE_DESCRIPTION";
+    case VideoOutputPreparationStatus::INCOMPLETE_RENDER_TARGET:
+      return "INCOMPLETE_RENDER_TARGET";
+    case VideoOutputPreparationStatus::INCOMPLETE_GUI: return "INCOMPLETE_GUI";
+    case VideoOutputPreparationStatus::UNSUPPORTED_SURFACE: return "UNSUPPORTED_SURFACE";
+    case VideoOutputPreparationStatus::UNSUPPORTED_IMAGE_DESCRIPTION:
+      return "UNSUPPORTED_IMAGE_DESCRIPTION";
+    case VideoOutputPreparationStatus::UNSUPPORTED_RENDER_TARGET:
+      return "UNSUPPORTED_RENDER_TARGET";
+    case VideoOutputPreparationStatus::UNSUPPORTED_GUI: return "UNSUPPORTED_GUI";
+    case VideoOutputPreparationStatus::STALE_RENDER_TARGET: return "STALE_RENDER_TARGET";
+    case VideoOutputPreparationStatus::INCOHERENT_FACTS: return "INCOHERENT_FACTS";
+    case VideoOutputPreparationStatus::STATIC_METADATA_UNSUPPORTED:
+      return "STATIC_METADATA_UNSUPPORTED";
+    case VideoOutputPreparationStatus::NATIVE_HLG_UNSUPPORTED:
+      return "NATIVE_HLG_UNSUPPORTED";
+  }
+  return "UNKNOWN";
+}
+
+const char* ToString(KODI::VIDEO::OutputPreparationComponentMask components)
+{
+  switch (static_cast<uint8_t>(components))
+  {
+    case 0: return "NONE";
+    case 1: return "SURFACE";
+    case 2: return "IMAGE_DESCRIPTION";
+    case 3: return "SURFACE|IMAGE_DESCRIPTION";
+    case 4: return "RENDER_TARGET";
+    case 5: return "SURFACE|RENDER_TARGET";
+    case 6: return "IMAGE_DESCRIPTION|RENDER_TARGET";
+    case 7: return "SURFACE|IMAGE_DESCRIPTION|RENDER_TARGET";
+    case 8: return "GUI";
+    case 9: return "SURFACE|GUI";
+    case 10: return "IMAGE_DESCRIPTION|GUI";
+    case 11: return "SURFACE|IMAGE_DESCRIPTION|GUI";
+    case 12: return "RENDER_TARGET|GUI";
+    case 13: return "SURFACE|RENDER_TARGET|GUI";
+    case 14: return "IMAGE_DESCRIPTION|RENDER_TARGET|GUI";
+    case 15: return "SURFACE|IMAGE_DESCRIPTION|RENDER_TARGET|GUI";
+  }
+  return "INVALID";
+}
+
 bool HasSameOutputAdapterPreparation(
     const KODI::VIDEO::VideoOutputAdapterPreparation& left,
     const KODI::VIDEO::VideoOutputAdapterPreparation& right)
@@ -137,16 +196,33 @@ bool HasSameNonGuiOutputAdapterPreparation(
          left.target.nativeHlg == right.target.nativeHlg;
 }
 
-bool HasSameOutputPresentationAuthorization(
-    const KODI::VIDEO::OutputPresentationAuthorization& left,
-    const KODI::VIDEO::OutputPresentationAuthorization& right)
+// Per-frame presentation identity is intentionally absent: this predicate
+// answers whether a later frame can continue the already-qualified physical
+// output lifetime. A missing predecessor preparation can be enriched once
+// producer facts arrive; a prepared predecessor may only change its GUI
+// participant without a physical replacement.
+bool HasSameStableOutputAuthority(
+    const KODI::VIDEO::CurrentOutputAuthorizationCommand& active,
+    const KODI::VIDEO::CurrentOutputAuthorizationCommand& candidate)
 {
-  return left.owner == right.owner && left.identity.epoch == right.identity.epoch &&
-         left.identity.sequence == right.identity.sequence &&
-         left.identity.timelineGeneration == right.identity.timelineGeneration &&
-         left.handle == right.handle && left.rendererGeneration == right.rendererGeneration &&
-         left.displayGeneration == right.displayGeneration &&
-         left.settingsGeneration == right.settingsGeneration;
+  if (!KODI::VIDEO::HasSameQualifiedOutputPolicyContract(active.policy, candidate.policy))
+    return false;
+  if (!active.preparation)
+    return true;
+  if (!candidate.preparation)
+    return false;
+  return HasSameNonGuiOutputAdapterPreparation(*active.preparation, *candidate.preparation);
+}
+
+bool RequiresStableOutputAuthorityUpdate(
+    const KODI::VIDEO::CurrentOutputAuthorizationCommand& active,
+    const KODI::VIDEO::CurrentOutputAuthorizationCommand& candidate)
+{
+  if (active.preparation.has_value() != candidate.preparation.has_value())
+    return candidate.preparation.has_value();
+  if (!active.preparation)
+    return false;
+  return !HasSameOutputAdapterPreparation(*active.preparation, *candidate.preparation);
 }
 
 std::optional<KODI::VIDEO::OutputImageDescriptionPreparationQualificationMode>
@@ -182,6 +258,17 @@ GetOutputImageDescriptionPreparationQualification(
       return std::nullopt;
   }
   return std::nullopt;
+}
+
+std::optional<KODI::VIDEO::OutputImageDescriptionPreparationQualificationMode>
+GetOutputImageDescriptionPreparationQualification(
+    const KODI::VIDEO::VideoOutputPolicyContract& policy)
+{
+  KODI::VIDEO::VideoColorPolicyResult qualified;
+  qualified.execution = policy.execution;
+  qualified.safeFallbackExecution = policy.safeFallbackExecution;
+  qualified.desiredOutput = policy.desiredOutput;
+  return GetOutputImageDescriptionPreparationQualification(qualified);
 }
 
 } // namespace
@@ -465,6 +552,16 @@ void CRenderManager::CollectOutputPreparationProducerSnapshotsAfterRender(
 
   PublishOutputPreparationProducerSnapshotsAfterRender(
       renderedFrame, surfaceSnapshot, targetSnapshot, guiSnapshot);
+}
+
+void CRenderManager::PrepareQualifiedOutputTargetWhileVideoBlocked(
+    const PresentationFrame& renderedFrame)
+{
+  if (!m_pRenderer)
+    return;
+
+  m_pRenderer->PrepareQualifiedOutputRenderTarget(renderedFrame.handle);
+  CollectOutputPreparationProducerSnapshotsAfterRender(renderedFrame);
 }
 
 void CRenderManager::PublishOutputPreparationProducerSnapshotsAfterRender(
@@ -755,14 +852,13 @@ CRenderManager::CommitOutputImageDescriptionPreparation(
     const auto surface = m_outputPreparationCollector.StoredSurfacePreparation();
     if (!current || !exactOutputCommand || !exactOutputCommand->IsTransportValid() || !surface ||
         surface->availability != OutputPreparationAvailability::AVAILABLE || !surface->range ||
-        !HasSameOutputPresentationAuthorization(exactOutputCommand->authorization,
-                                                current->authorization))
+        !HasSameQualifiedOutputPolicyContract(exactOutputCommand->policy, current->policy))
     {
       commit.status = OutputImageDescriptionPreparationCommitStatus::REVOKED;
       return commit;
     }
     const auto qualification =
-        GetOutputImageDescriptionPreparationQualification(currentFrame.colorPolicy);
+        GetOutputImageDescriptionPreparationQualification(exactOutputCommand->policy);
     if (!qualification || event.command.qualificationMode != *qualification)
     {
       commit.status = OutputImageDescriptionPreparationCommitStatus::REVOKED;
@@ -788,8 +884,8 @@ CRenderManager::CommitOutputImageDescriptionPreparation(
       const auto executionContext =
           m_outputPreparationCollector.StoredRenderTargetExecutionContextGeneration();
       if (!executionContext ||
-          !m_outputPreparationCollector.HasExactRenderTargetQualification(
-              exactOutputCommand->authorization, *executionContext))
+          !m_outputPreparationCollector.HasExactRenderTargetQualification(current->authorization,
+                                                                          *executionContext))
       {
         commit.status = OutputImageDescriptionPreparationCommitStatus::REVOKED;
         return commit;
@@ -958,15 +1054,90 @@ void CRenderManager::NotifySurfaceReplacement()
               successor->authorization.handle.ToString(), successor->authorization.rendererGeneration,
               successor->authorization.displayGeneration, successor->authorization.settingsGeneration);
 
-    if (auto* winSystem = CServiceBroker::GetWinSystem())
+    const auto statusName = [](KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus status)
     {
-      if (!winSystem->SubmitCurrentOutputAuthorizationCommand(*successor))
+      using Status = KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus;
+      switch (status)
       {
-        CLog::Log(LOGWARNING,
-                  "RENDER-OUTPUT-COMMAND surface successor handoff unavailable mailbox={} "
+        case Status::ACCEPTED:
+          return "ACCEPTED";
+        case Status::DUPLICATE:
+          return "DUPLICATE";
+        case Status::PENDING:
+          return "PENDING";
+        case Status::STALE:
+          return "STALE";
+        case Status::REJECTED:
+          return "REJECTED";
+        case Status::UNAVAILABLE:
+          return "UNAVAILABLE";
+        case Status::INVALID:
+          return "INVALID";
+      }
+      return "UNKNOWN";
+    };
+    using Status = KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus;
+    Status handoffStatus{Status::INVALID};
+    if (!successor->IsTransportValid())
+    {
+      CLog::Log(LOGERROR,
+                "OUTPUT-SURFACE-SUCCESSOR state=HANDOFF_RESULT status={} reason=INVALID_COMMAND "
+                "mailbox={} qualification={}",
+                statusName(handoffStatus), successor->mailboxGeneration,
+                successor->qualificationGeneration);
+    }
+    else
+    {
+      CLog::Log(LOGINFO,
+                "OUTPUT-SURFACE-SUCCESSOR state=HANDOFF_BEGIN mailbox={} qualification={}",
+                successor->mailboxGeneration, successor->qualificationGeneration);
+      auto* winSystem = CServiceBroker::GetWinSystem();
+      if (winSystem)
+      {
+        CLog::Log(LOGINFO,
+                  "OUTPUT-SURFACE-SUCCESSOR state=HANDOFF_ENTER_WINSYSTEM_BASE mailbox={} "
                   "qualification={}",
                   successor->mailboxGeneration, successor->qualificationGeneration);
+        handoffStatus = winSystem->SubmitCurrentOutputAuthorizationCommandWithStatus(*successor);
       }
+      else
+        handoffStatus = Status::UNAVAILABLE;
+
+      CLog::Log(handoffStatus == Status::ACCEPTED || handoffStatus == Status::DUPLICATE ||
+                        handoffStatus == Status::PENDING
+                    ? LOGINFO
+                    : LOGWARNING,
+                "OUTPUT-SURFACE-SUCCESSOR state=HANDOFF_RESULT status={} reason={} mailbox={} "
+                "qualification={}",
+                statusName(handoffStatus), winSystem ? "PLATFORM_RESULT" : "NO_WIN_SYSTEM",
+                successor->mailboxGeneration,
+                successor->qualificationGeneration);
+    }
+
+    // The invalidation fanout has already drained its own mailbox event.
+    // Consume the newly reissued successor now rather than relying on a
+    // later FrameMove wakeup, but only after the platform accepted this exact
+    // transport command. A rejected or unavailable handoff must not create a
+    // shadow-only successor. Physical preparation and activation remain
+    // gated on the exact successor's subsequently collected facts.
+    if (handoffStatus == Status::ACCEPTED || handoffStatus == Status::DUPLICATE ||
+        handoffStatus == Status::PENDING)
+    {
+      CLog::Log(LOGINFO,
+                "OUTPUT-SURFACE-SUCCESSOR state=DRAIN_BEGIN mailbox={} qualification={}",
+                successor->mailboxGeneration, successor->qualificationGeneration);
+      DrainOutputShadowMailbox();
+      CLog::Log(LOGINFO,
+                "OUTPUT-SURFACE-SUCCESSOR state=DRAIN_RESULT status=COMPLETE mailbox={} qualification={}",
+                successor->mailboxGeneration, successor->qualificationGeneration);
+    }
+    else
+    {
+      CLog::Log(LOGWARNING,
+                "OUTPUT-SURFACE-SUCCESSOR state=DRAIN_RESULT status=SKIPPED reason=HANDOFF_{} "
+                "mailbox={} qualification={}",
+                statusName(handoffStatus), successor->mailboxGeneration,
+                successor->qualificationGeneration);
     }
   }
 }
@@ -2338,6 +2509,8 @@ std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommand> CRenderManager::
                            policy.settingsGeneration};
   command.policy = {policy.desiredOutput, policy.rendererGeneration, policy.displayGeneration,
                     policy.settingsGeneration, policy.outputEnvironment};
+  command.policy.execution = policy.execution;
+  command.policy.safeFallbackExecution = policy.safeFallbackExecution;
   command.preparation = m_outputAdapterPreparation;
   if (command.policy.outputEnvironment && command.preparation)
   {
@@ -2347,6 +2520,15 @@ std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommand> CRenderManager::
       return std::nullopt;
   }
   return command;
+}
+
+std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommand>
+CRenderManager::GetStableOutputAuthorizationCommandLocked()
+{
+  std::unique_lock shadowLock(m_outputShadowMutex);
+  if (const auto pending = m_outputAuthorizationMailbox.LatestCommand())
+    return pending;
+  return m_outputShadowObserver.CurrentCommand();
 }
 
 std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommand> CRenderManager::
@@ -3351,11 +3533,16 @@ CRenderManager::TryPromoteOutputAdapterPreparationLocked()
   const auto executionContextGeneration =
       m_outputPreparationCollector.StoredRenderTargetExecutionContextGeneration();
   if (!executionContextGeneration)
+  {
+    LogOutputPreparationTransitionLocked(
+        *command, KODI::VIDEO::VideoOutputPreparationStatus::MISSING_RENDER_TARGET, false);
     return std::nullopt;
+  }
 
   const auto prepared = m_outputPreparationCollector.Prepare(
       command->authorization, command->policy.desiredOutput, *executionContextGeneration,
       command->policy.outputEnvironment);
+  LogOutputPreparationTransitionLocked(*command, prepared.status, false);
   if (!prepared.IsValid() ||
       (m_outputAdapterPreparation &&
        HasSameOutputAdapterPreparation(*m_outputAdapterPreparation, prepared.preparation)))
@@ -3377,6 +3564,82 @@ CRenderManager::TryPromoteOutputAdapterPreparationLocked()
   }
 
   return PublishOutputAdapterPreparationLocked(prepared.preparation);
+}
+
+void CRenderManager::LogOutputPreparationTransitionLocked(
+    const KODI::VIDEO::CurrentOutputAuthorizationCommand& current,
+    KODI::VIDEO::VideoOutputPreparationStatus status,
+    bool imageDescriptionRequested)
+{
+  using namespace KODI::VIDEO;
+
+  uint64_t stableMailboxGeneration{0};
+  uint64_t stableQualificationGeneration{0};
+  if (const auto stable = GetStableOutputAuthorizationCommandLocked())
+  {
+    stableMailboxGeneration = stable->mailboxGeneration;
+    stableQualificationGeneration = stable->qualificationGeneration;
+  }
+
+  const OutputPreparationComponentMask components =
+      m_outputPreparationCollector.StoredComponentMask();
+  const OutputPreparationDiagnosticState state{stableMailboxGeneration,
+                                                stableQualificationGeneration,
+                                                components,
+                                                status,
+                                                imageDescriptionRequested};
+  if (m_outputPreparationDiagnosticState &&
+      m_outputPreparationDiagnosticState->stableMailboxGeneration ==
+          state.stableMailboxGeneration &&
+      m_outputPreparationDiagnosticState->stableQualificationGeneration ==
+          state.stableQualificationGeneration &&
+      m_outputPreparationDiagnosticState->components == state.components &&
+      m_outputPreparationDiagnosticState->status == state.status &&
+      m_outputPreparationDiagnosticState->imageDescriptionRequested ==
+          state.imageDescriptionRequested)
+  {
+    return;
+  }
+  m_outputPreparationDiagnosticState = state;
+
+  CLog::Log(LOGINFO,
+            "OUTPUT-PREPARATION state=EVALUATE stableMailbox={} stableQualification={} "
+            "currentIdentity={}:{}:{} currentHandle={} components={}",
+            stableMailboxGeneration, stableQualificationGeneration, current.authorization.identity.epoch,
+            current.authorization.identity.sequence, current.authorization.identity.timelineGeneration,
+            current.authorization.handle.ToString(), ToString(components));
+  if (imageDescriptionRequested)
+  {
+    CLog::Log(LOGINFO,
+              "OUTPUT-PREPARATION state=IMAGE_DESCRIPTION_REQUESTED stableMailbox={} "
+              "stableQualification={} components={}",
+              stableMailboxGeneration, stableQualificationGeneration, ToString(components));
+  }
+  else if (status == VideoOutputPreparationStatus::VALID)
+  {
+    CLog::Log(LOGINFO, "OUTPUT-PREPARATION state=ACCEPTED stableMailbox={} "
+                       "stableQualification={} components={}",
+              stableMailboxGeneration, stableQualificationGeneration, ToString(components));
+  }
+  else if (status == VideoOutputPreparationStatus::INVALID_AUTHORIZATION ||
+           status == VideoOutputPreparationStatus::INVALID_OUTPUT_STATE ||
+           status == VideoOutputPreparationStatus::STALE_RENDER_TARGET ||
+           status == VideoOutputPreparationStatus::INCOHERENT_FACTS ||
+           status == VideoOutputPreparationStatus::STATIC_METADATA_UNSUPPORTED ||
+           status == VideoOutputPreparationStatus::NATIVE_HLG_UNSUPPORTED)
+  {
+    CLog::Log(LOGWARNING, "OUTPUT-PREPARATION state=REJECTED reason={} stableMailbox={} "
+                          "stableQualification={} components={}",
+              ToString(status), stableMailboxGeneration, stableQualificationGeneration,
+              ToString(components));
+  }
+  else
+  {
+    CLog::Log(LOGINFO, "OUTPUT-PREPARATION state=WAITING missing={} stableMailbox={} "
+                       "stableQualification={} components={}",
+              ToString(status), stableMailboxGeneration, stableQualificationGeneration,
+              ToString(components));
+  }
 }
 
 std::optional<KODI::VIDEO::OutputImageDescriptionPreparationCommand>
@@ -3410,11 +3673,10 @@ CRenderManager::BuildOutputImageDescriptionPreparationCommandLocked()
     return std::nullopt;
   if (!exactOutputCommand->IsTransportValid())
     return std::nullopt;
-  if (!HasSameOutputPresentationAuthorization(exactOutputCommand->authorization,
-                                              current->authorization))
+  if (!HasSameQualifiedOutputPolicyContract(exactOutputCommand->policy, current->policy))
     return std::nullopt;
   const auto qualification =
-      GetOutputImageDescriptionPreparationQualification(currentFrame.colorPolicy);
+      GetOutputImageDescriptionPreparationQualification(exactOutputCommand->policy);
   if (!qualification)
     return std::nullopt;
   if (!surface)
@@ -3431,8 +3693,8 @@ CRenderManager::BuildOutputImageDescriptionPreparationCommandLocked()
         m_outputPreparationCollector.StoredRenderTargetExecutionContextGeneration();
     if (!executionContext)
       return std::nullopt;
-    if (!m_outputPreparationCollector.HasExactRenderTargetQualification(
-            exactOutputCommand->authorization, *executionContext))
+    if (!m_outputPreparationCollector.HasExactRenderTargetQualification(current->authorization,
+                                                                         *executionContext))
       return std::nullopt;
     executionContextGeneration = *executionContext;
   }
@@ -3474,6 +3736,8 @@ CRenderManager::BuildOutputImageDescriptionPreparationCommandLocked()
   if (!command.IsValid())
     return std::nullopt;
   m_lastOutputImageDescriptionPreparationCommand = command;
+  LogOutputPreparationTransitionLocked(
+      *current, VideoOutputPreparationStatus::MISSING_IMAGE_DESCRIPTION, true);
   return command;
 }
 
@@ -3715,7 +3979,26 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
   if (!gui && m_pRenderer->IsGuiLayer())
     return;
 
-  if ((!gui || m_pRenderer->IsGuiLayer()) && snapshot.current.handle.QueueIndexValid(m_QueueSize))
+  // A rejected physical HDR transition may have restored an SDR surface for
+  // application controls. Keep that GUI path alive, but do not render the
+  // failed video's qualified target into it.
+  const bool videoPresentationBlocked =
+      CServiceBroker::GetWinSystem()->IsVideoOutputPresentationBlocked();
+  if (videoPresentationBlocked && snapshot.current.handle.QueueIndexValid(m_QueueSize))
+  {
+    CLog::LogF(LOGWARNING,
+               "VIDEOPRESENT draw rejected by physical video-output authority frame={}",
+               snapshot.current.ToString());
+
+    // The physical output contract has not activated yet, so no video may be
+    // drawn into the current surface. A qualified renderer may nevertheless
+    // build its exact off-screen target. That target is the missing producer
+    // fact needed to prepare the image description for the retained stable
+    // output authority; it is not presentation admission.
+    PrepareQualifiedOutputTargetWhileVideoBlocked(snapshot.current);
+  }
+  else if ((!gui || m_pRenderer->IsGuiLayer()) &&
+           snapshot.current.handle.QueueIndexValid(m_QueueSize))
   {
     CLog::LogF(LOGDEBUG, "VIDEOPRESENT renderer-draw frame={} step={} gui={} method={}",
                snapshot.current.ToString(), static_cast<int>(snapshot.step), gui,
@@ -3732,6 +4015,10 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
     CollectOutputPreparationProducerSnapshotsAfterRender(snapshot.current);
   }
 
+  // GUI_CONTROL deliberately blocks qualified video drawing, not the
+  // application control plane. The replacement surface is real and
+  // presentable for GUI work while the exact successor waits for image-
+  // description preparation/activation.
   if (gui)
   {
     if (!m_pRenderer->IsGuiLayer())
@@ -3780,6 +4067,13 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
       m_debugTimer.Set(1000ms);
       m_renderedDebugOverlay = true;
     }
+
+    // A blocked video pass cannot be the sole wake source for the exact
+    // successor. GUI work executes on the current render thread and may
+    // publish the replacement surface/GUI facts together with an already
+    // existing exact render target. The collector still rejects anything
+    // that does not match the current frame and qualification lifetime.
+    CollectOutputPreparationProducerSnapshotsAfterRender(snapshot.current);
   }
 
   {
@@ -5434,9 +5728,13 @@ CRenderManager::SchedulerApplicationResult CRenderManager::ApplyValidatedSchedul
     const KODI::VIDEO::PresentationSchedulerSnapshot& snapshot,
     const KODI::VIDEO::PresentationDecision& decision,
     std::optional<AuthorityRevocationSnapshot>& revocation,
-    std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommand>* publishedOutputCommand)
+    std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommand>* publishedOutputCommand,
+    OutputAuthorizationPublicationRoute* publicationRoute)
 {
   using namespace KODI::VIDEO;
+
+  if (publicationRoute)
+    *publicationRoute = OutputAuthorizationPublicationRoute::NONE;
 
   // Serialize revalidation and every authoritative transition. FrameMove
   // normally owns this recursive lock already; other callers cannot race a
@@ -5918,18 +6216,48 @@ CRenderManager::SchedulerApplicationResult CRenderManager::ApplyValidatedSchedul
   if (const auto command =
           BuildCurrentOutputAuthorizationCommandLocked(*selected, currentTiming.timelineGeneration))
   {
-    if (hasCurrent)
+    const auto stable = GetStableOutputAuthorizationCommandLocked();
+    if (stable && HasSameStableOutputAuthority(*stable, *command))
     {
-      revocation = BeginAuthorityRevocationLocked(
-          {KODI::VIDEO::VideoAuthorityRevocationEvent::NEWER_OUTPUT_AUTHORIZATION,
-           KODI::VIDEO::VideoAuthorityRevocationScope::CURRENT_OUTPUT |
-               KODI::VIDEO::VideoAuthorityRevocationScope::OUTPUT_SHADOW |
-               KODI::VIDEO::VideoAuthorityRevocationScope::OUTPUT_TRANSITION});
+      // The selected frame remains independently current and exact for
+      // renderer/RPU execution. It does not replace the physical-output
+      // authority merely because its picture identity advanced. If a newly
+      // available adapter/GUI participant must join the stable tuple, retain
+      // the existing output authorization while publishing that exact update.
+      if (RequiresStableOutputAuthorityUpdate(*stable, *command))
+      {
+        auto update = *command;
+        update.authorization = stable->authorization;
+        if (update.policy.outputEnvironment && update.preparation)
+          update.guiPreparation = BuildGuiCompositePreparationRequest(
+              update.authorization, update.policy, *update.preparation);
+        if (!update.guiPreparation && update.policy.outputEnvironment && update.preparation)
+          return SchedulerApplicationResult::TRANSITION_REJECTED;
+        if (publishedOutputCommand)
+          *publishedOutputCommand = PublishOutputShadowCommandAndCopyLocked(update);
+        else
+          static_cast<void>(PublishOutputShadowCommandLocked(update));
+        if (publicationRoute)
+          *publicationRoute = OutputAuthorizationPublicationRoute::LOGICAL_EQUIVALENT;
+      }
     }
-    if (publishedOutputCommand)
-      *publishedOutputCommand = PublishOutputShadowCommandAndCopyLocked(*command);
     else
-      static_cast<void>(PublishOutputShadowCommandLocked(*command));
+    {
+      if (hasCurrent)
+      {
+        revocation = BeginAuthorityRevocationLocked(
+            {KODI::VIDEO::VideoAuthorityRevocationEvent::NEWER_OUTPUT_AUTHORIZATION,
+             KODI::VIDEO::VideoAuthorityRevocationScope::CURRENT_OUTPUT |
+                 KODI::VIDEO::VideoAuthorityRevocationScope::OUTPUT_SHADOW |
+                 KODI::VIDEO::VideoAuthorityRevocationScope::OUTPUT_TRANSITION});
+      }
+      if (publishedOutputCommand)
+        *publishedOutputCommand = PublishOutputShadowCommandAndCopyLocked(*command);
+      else
+        static_cast<void>(PublishOutputShadowCommandLocked(*command));
+      if (publicationRoute)
+        *publicationRoute = OutputAuthorizationPublicationRoute::PHYSICAL_HANDOFF;
+    }
   }
   if (snapshot.playback.mode == PresentationPlaybackMode::FORCED_PRESENTATION)
     m_forceNext = false;
@@ -5961,9 +6289,12 @@ CRenderManager::SchedulerApplicationResult CRenderManager::ApplySchedulerDecisio
   std::unique_lock presentationLock(m_presentlock);
   std::optional<AuthorityRevocationSnapshot> revocation;
   std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommand> currentOutputCommand;
+  OutputAuthorizationPublicationRoute publicationRoute{
+      OutputAuthorizationPublicationRoute::NONE};
 
   const SchedulerApplicationResult result =
-      ApplyValidatedSchedulerDecision(snapshot, decision, revocation, &currentOutputCommand);
+      ApplyValidatedSchedulerDecision(snapshot, decision, revocation, &currentOutputCommand,
+                                      &publicationRoute);
   std::optional<KODI::VIDEO::OutputImageDescriptionPreparationCommand> preparationCommand;
   if (result == SchedulerApplicationResult::APPLIED)
   {
@@ -5990,7 +6321,8 @@ CRenderManager::SchedulerApplicationResult CRenderManager::ApplySchedulerDecisio
   presentationLock.unlock();
   if (revocation)
     ExecuteAuthorityRevocationFanoutUnlocked(*revocation);
-  if (currentOutputCommand)
+  if (currentOutputCommand &&
+      publicationRoute == OutputAuthorizationPublicationRoute::PHYSICAL_HANDOFF)
   {
     if (auto* winSystem = CServiceBroker::GetWinSystem())
     {
@@ -6002,6 +6334,13 @@ CRenderManager::SchedulerApplicationResult CRenderManager::ApplySchedulerDecisio
                    currentOutputCommand->qualificationGeneration);
       }
     }
+  }
+  else if (currentOutputCommand &&
+           publicationRoute == OutputAuthorizationPublicationRoute::LOGICAL_EQUIVALENT)
+  {
+    // The physical lifetime is already exact and current. Drain the new
+    // logical tuple update without issuing a redundant native handoff.
+    DrainOutputShadowMailbox();
   }
   if (preparationCommand)
     DispatchOutputImageDescriptionPreparation(*preparationCommand);

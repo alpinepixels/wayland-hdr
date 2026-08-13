@@ -73,10 +73,18 @@ bool CWinSystemWaylandEGLContextGL::InitWindowSystem()
 
   CScreenshotSurfaceGL::Register();
 
+  SetQualifiedOutputSurfaceTransitionHandler(
+      [this](const KODI::VIDEO::CurrentOutputAuthorizationCommand& command)
+      { return TransitionQualifiedOutputSurface(command); });
+  SetActiveOutputCommitHandler(
+      [this](const KODI::VIDEO::OutputPresentationAuthorization& authorization)
+      { CompleteQualifiedVideoOutputActivation(authorization); });
+
   return true;
 }
 
-bool CWinSystemWaylandEGLContextGL::SubmitCurrentOutputAuthorizationCommand(
+KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus
+CWinSystemWaylandEGLContextGL::SubmitCurrentOutputAuthorizationCommandWithStatus(
     const KODI::VIDEO::CurrentOutputAuthorizationCommand& command)
 {
   // RenderManager constructed this request from the same immutable output
@@ -84,16 +92,26 @@ bool CWinSystemWaylandEGLContextGL::SubmitCurrentOutputAuthorizationCommand(
   // the command to the sole Phase-8 coordinator; no bridge-local settings or
   // display query can make an already-authorized command mean something else.
   if (command.guiPreparation && !command.guiPreparation->IsValid())
-    return false;
-  if (!SubmitCurrentOutputAuthorizationCommandWithGuiParticipant(
-          command, command.RequiresGuiParticipant()))
-    return false;
+    return KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus::INVALID;
+  const auto delivery = SubmitCurrentOutputAuthorizationCommandWithGuiParticipant(
+      command, command.RequiresGuiParticipant());
+  if (delivery != KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus::ACCEPTED &&
+      delivery != KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus::DUPLICATE &&
+      delivery != KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus::PENDING)
+    return delivery;
+
+  // A contract-induced surface replacement revoked the old preparation
+  // lifetime before this command became a coordinator successor. Do not let
+  // its GUI request masquerade as physical preparation; the exact reissued
+  // command owns that later work.
+  if (delivery == KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus::PENDING)
+    return delivery;
 
   if (!command.guiPreparation)
   {
     std::scoped_lock lock(m_modernGuiPreparationMutex);
     m_modernGuiPreparation.reset();
-    return true;
+    return delivery;
   }
 
   const bool requested = command.guiPreparation->contract.encoding !=
@@ -103,7 +121,16 @@ bool CWinSystemWaylandEGLContextGL::SubmitCurrentOutputAuthorizationCommand(
     m_modernGuiPreparation = *command.guiPreparation;
   }
   m_guiCompositingRequested.store(requested, std::memory_order_release);
-  return true;
+  return delivery;
+}
+
+bool CWinSystemWaylandEGLContextGL::SubmitCurrentOutputAuthorizationCommand(
+    const KODI::VIDEO::CurrentOutputAuthorizationCommand& command)
+{
+  const auto status = SubmitCurrentOutputAuthorizationCommandWithStatus(command);
+  return status == KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus::ACCEPTED ||
+         status == KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus::DUPLICATE ||
+         status == KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus::PENDING;
 }
 
 bool CWinSystemWaylandEGLContextGL::SetVideoOutput(const VideoPicture* videoPicture)
@@ -111,9 +138,20 @@ bool CWinSystemWaylandEGLContextGL::SetVideoOutput(const VideoPicture* videoPict
   if (!CWinSystemWaylandEGLContext::SetVideoOutput(videoPicture))
     return false;
 
-  const bool hdr = videoPicture &&
-                   (videoPicture->color_transfer == AVCOL_TRC_SMPTE2084 ||
-                    videoPicture->color_transfer == AVCOL_TRC_ARIB_STD_B67);
+  // nullptr is the renderer's explicit end-of-video-output transition. It is
+  // distinct from an SDR frame transition, which remains qualified by its
+  // current output command. Do not let an invalidated HDR GUI request survive
+  // into the newly-created SDR surface.
+  if (!videoPicture)
+    RequestModernGuiOutputTeardown();
+
+  return true;
+}
+
+void CWinSystemWaylandEGLContextGL::OnVideoOutputSurfaceRecreated(
+    KODI::VIDEO::OutputSurfaceEncoding encoding)
+{
+  const bool hdr = encoding != KODI::VIDEO::OutputSurfaceEncoding::SDR;
   m_hdrPresentationSurface = hdr;
   m_hdrFramebufferIsolationLogged = false;
 
@@ -129,15 +167,21 @@ bool CWinSystemWaylandEGLContextGL::SetVideoOutput(const VideoPicture* videoPict
       GetHdrSurfaceIsolationGeometry(GetSurfaceSize(), GetNativeWindowAttachedSize());
   LogSurfaceIsolation("SURFACE_RECREATED", hdr, geometry.logicalSurface,
                       geometry.attachedBuffer, alphaSize, false);
+}
 
-  // nullptr is the renderer's explicit end-of-video-output transition. It is
-  // distinct from an SDR frame transition, which remains qualified by its
-  // current output command. Do not let an invalidated HDR GUI request survive
-  // into the newly-created SDR surface.
-  if (!videoPicture)
-    RequestModernGuiOutputTeardown();
+void CWinSystemWaylandEGLContextGL::OnVideoOutputTransitionRejected(
+    KODI::VIDEO::OutputSurfaceEncoding recoveredEncoding)
+{
+  // The base transition has restored and published this exact SDR surface
+  // lifetime. Revoke only the failed video's HDR GUI participant; the next
+  // GUI frame consumes this request and returns to the direct SDR control
+  // path. A stale rejected command never reaches this callback.
+  if (recoveredEncoding != KODI::VIDEO::OutputSurfaceEncoding::SDR)
+    return;
 
-  return true;
+  CLog::Log(LOGWARNING,
+            "WAYLAND EGL GL: qualified video transition rejected; recovering GUI control on SDR surface");
+  RequestModernGuiOutputTeardown();
 }
 
 std::optional<KODI::VIDEO::GuiCompositePreparationRequest>

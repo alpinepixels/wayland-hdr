@@ -9,6 +9,7 @@
 #pragma once
 
 #include "cores/VideoPlayer/VideoOutputPreparationProducer.h"
+#include "cores/VideoPlayer/VideoOutputShadow.h"
 
 #include "HDRStatus.h"
 #include "OSScreenSaver.h"
@@ -245,10 +246,19 @@ public:
   }
   // Modern Wayland output transitions receive one immutable command rather
   // than independently ordered authorization and policy updates.
+  [[nodiscard]] virtual KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus
+  SubmitCurrentOutputAuthorizationCommandWithStatus(
+      const KODI::VIDEO::CurrentOutputAuthorizationCommand& command)
+  {
+    return KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus::UNAVAILABLE;
+  }
   [[nodiscard]] virtual bool SubmitCurrentOutputAuthorizationCommand(
       const KODI::VIDEO::CurrentOutputAuthorizationCommand& command)
   {
-    return false;
+    const auto status = SubmitCurrentOutputAuthorizationCommandWithStatus(command);
+    return status == KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus::ACCEPTED ||
+           status == KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus::DUPLICATE ||
+           status == KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus::PENDING;
   }
   // Physical output completion is backend-owned. This callback returns exact
   // system-neutral idle-successor terminal evidence to the existing output
@@ -313,6 +323,12 @@ public:
    * true if the role transition was applied.
    */
   virtual bool SetVideoOutput(const VideoPicture* videoPicture) { return false; }
+
+  // A backend may retain an application-control presentation surface while a
+  // qualified video-output transaction is terminally rejected. This query
+  // gates only video drawing; it must not be used to suppress normal GUI
+  // event/control presentation on the recovered surface.
+  virtual bool IsVideoOutputPresentationBlocked() const { return false; }
 
   /*!
    * \brief Set colorimetry (BT.709, BT.2020, etc). Passing nullptr as the

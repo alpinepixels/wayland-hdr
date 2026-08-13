@@ -463,6 +463,13 @@ protected:
   struct PresentationSnapshot;
   struct AuthorityRevocationSnapshot;
 
+  enum class OutputAuthorizationPublicationRoute
+  {
+    NONE,
+    PHYSICAL_HANDOFF,
+    LOGICAL_EQUIVALENT,
+  };
+
   struct CClockSync
   {
     void Reset();
@@ -490,7 +497,8 @@ protected:
       const KODI::VIDEO::PresentationSchedulerSnapshot& snapshot,
       const KODI::VIDEO::PresentationDecision& decision,
       std::optional<AuthorityRevocationSnapshot>& revocation,
-      std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommand>* publishedOutputCommand = nullptr);
+      std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommand>* publishedOutputCommand = nullptr,
+      OutputAuthorizationPublicationRoute* publicationRoute = nullptr);
   SchedulerApplicationResult EvaluateAndApplySchedulerSnapshot(
       const KODI::VIDEO::PresentationSchedulerSnapshot& snapshot,
       const CClockSync* proposedClockSync = nullptr);
@@ -765,11 +773,18 @@ protected:
       uint64_t expectedCollectorQualificationGeneration) const;
   [[nodiscard]] std::optional<AuthorityRevocationSnapshot>
   TryPromoteOutputAdapterPreparationLocked();
+  void LogOutputPreparationTransitionLocked(
+      const KODI::VIDEO::CurrentOutputAuthorizationCommand& current,
+      KODI::VIDEO::VideoOutputPreparationStatus status,
+      bool imageDescriptionRequested);
   // Phase 6: copy independently-owned S/T/G producer snapshots only after
   // renderer presentation work has returned. The overload taking snapshots is
   // the deterministic test seam; neither method transfers producer ownership.
   void CollectOutputPreparationProducerSnapshotsAfterRender(
       const PresentationFrame& renderedFrame);
+  // Production blocked-video path: prepare only the exact renderer target,
+  // then collect it without granting physical video presentation admission.
+  void PrepareQualifiedOutputTargetWhileVideoBlocked(const PresentationFrame& renderedFrame);
   void PublishOutputPreparationProducerSnapshotsAfterRender(
       const PresentationFrame& renderedFrame,
       const KODI::VIDEO::OutputSurfacePreparationProducerSnapshot& surfaceSnapshot,
@@ -814,6 +829,18 @@ protected:
   OutputPreparationProducerCollectionState m_outputPreparationGuiCollection;
   OutputPreparationTargetCollectionState m_outputPreparationTargetCollection;
   uint64_t m_outputPreparationTargetLogicalPublicationGeneration{0};
+
+  struct OutputPreparationDiagnosticState
+  {
+    uint64_t stableMailboxGeneration{0};
+    uint64_t stableQualificationGeneration{0};
+    KODI::VIDEO::OutputPreparationComponentMask components{
+        KODI::VIDEO::OutputPreparationComponentMask::NONE};
+    KODI::VIDEO::VideoOutputPreparationStatus status{
+        KODI::VIDEO::VideoOutputPreparationStatus::INCOHERENT_FACTS};
+    bool imageDescriptionRequested{false};
+  };
+  std::optional<OutputPreparationDiagnosticState> m_outputPreparationDiagnosticState;
 
   std::optional<KODI::VIDEO::OutputImageDescriptionPreparationCommand>
       m_lastOutputImageDescriptionPreparationCommand; // m_presentlock
@@ -1048,6 +1075,8 @@ protected:
                                                uint64_t timelineGeneration) const;
   std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommand>
   BuildCanonicalIdleSdrSuccessorCommandLocked() const;
+  std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommand>
+  GetStableOutputAuthorizationCommandLocked();
   KODI::VIDEO::CurrentOutputMailboxResult PublishOutputShadowCommandLocked(
       const KODI::VIDEO::CurrentOutputAuthorizationCommand& command);
   std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommand>

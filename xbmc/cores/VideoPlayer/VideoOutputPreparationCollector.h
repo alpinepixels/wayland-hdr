@@ -136,6 +136,15 @@ struct VideoOutputPreparationResult
   [[nodiscard]] bool IsValid() const { return status == VideoOutputPreparationStatus::VALID; }
 };
 
+enum class OutputPreparationComponentMask : uint8_t
+{
+  NONE = 0,
+  SURFACE = 1 << 0,
+  IMAGE_DESCRIPTION = 1 << 1,
+  RENDER_TARGET = 1 << 2,
+  GUI = 1 << 3,
+};
+
 class VideoOutputPreparationCollector
 {
 public:
@@ -168,6 +177,7 @@ public:
   [[nodiscard]] std::optional<OutputSurfacePreparationPublication>
   StoredSurfacePreparation() const;
   [[nodiscard]] std::optional<uint64_t> StoredRenderTargetExecutionContextGeneration() const;
+  [[nodiscard]] OutputPreparationComponentMask StoredComponentMask() const;
   [[nodiscard]] size_t StoredComponentCount() const;
 
 private:

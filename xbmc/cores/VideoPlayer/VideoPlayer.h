@@ -25,6 +25,7 @@
 #include "guilib/DispResource.h"
 #include "threads/SystemClock.h"
 #include "threads/Thread.h"
+#include "windowing/WinSystem.h"
 
 #include <atomic>
 #include <chrono>
@@ -399,6 +400,12 @@ public:
 protected:
   friend class CSelectionStreams;
   struct PlatformAuthorityInvalidationRegistration;
+
+  // Keep platform signal routing in one callable production boundary so the
+  // registered Wayland callback and deterministic tests exercise the same
+  // authority handoff.
+  static void DispatchOutputAuthorityInvalidation(
+      CRenderManager& renderManager, CWinSystemBase::OutputAuthorityInvalidation event);
 
   void OnStartup() override;
   void OnExit() override;

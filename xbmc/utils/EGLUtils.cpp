@@ -97,6 +97,27 @@ constexpr auto eglErrorType = make_map<EGLint, std::string_view>({
 
 } // namespace
 
+EGLPlatformSurfaceAttributes BuildEGLPlatformSurfaceAttributes(
+    EGLint colorSpace,
+    bool hasKhrGlColorspace,
+    bool hasExtBt2020PqColorspace)
+{
+  if (colorSpace == EGL_NONE)
+    return {EGLPlatformSurfaceAttributeStatus::SUPPORTED, {EGL_NONE, EGL_NONE, EGL_NONE}};
+
+  // EGL_GL_COLORSPACE_KHR is a create-window-surface attribute key, not an
+  // EGLConfig attribute. The PQ value is legal only when both extensions are
+  // advertised by this EGLDisplay.
+  if (colorSpace != EGL_GL_COLORSPACE_BT2020_PQ_EXT || !hasKhrGlColorspace ||
+      !hasExtBt2020PqColorspace)
+  {
+    return {};
+  }
+
+  return {EGLPlatformSurfaceAttributeStatus::SUPPORTED,
+          {EGL_GL_COLORSPACE_KHR, EGL_GL_COLORSPACE_BT2020_PQ_EXT, EGL_NONE}};
+}
+
 void EglErrorCallback(EGLenum error,
                       const char* command,
                       EGLint messageType,
@@ -729,7 +750,7 @@ bool CEGLContextUtils::BindContext()
     throw std::logic_error("Activating an EGLContext requires display, surface, and context");
   }
 
-  if (eglMakeCurrent(m_eglDisplay, m_eglSurface, m_eglSurface, m_eglContext) != EGL_TRUE)
+  if (m_makeCurrent(m_eglDisplay, m_eglSurface, m_eglSurface, m_eglContext) != EGL_TRUE)
   {
     CLog::Log(LOGERROR, "Failed to make context current {} {} {}", fmt::ptr(m_eglDisplay),
               fmt::ptr(m_eglSurface), fmt::ptr(m_eglContext));
@@ -757,7 +778,9 @@ void CEGLContextUtils::SurfaceAttrib(EGLint attribute, EGLint value)
   }
 }
 
-bool CEGLContextUtils::CreateSurface(EGLNativeWindowType nativeWindow, EGLint HDRcolorSpace /* = EGL_NONE */)
+bool CEGLContextUtils::CreateSurface(EGLNativeWindowType nativeWindow,
+                                     EGLint HDRcolorSpace /* = EGL_NONE */,
+                                     bool useHdrConfig /* = false */)
 {
   if (!IsDisplayOperational())
     return false;
@@ -770,18 +793,20 @@ bool CEGLContextUtils::CreateSurface(EGLNativeWindowType nativeWindow, EGLint HD
     throw std::logic_error("Do not call CreateSurface when surface has already been created");
   }
 
-  CEGLAttributesVec attribs;
+  const auto attribs = GetPlatformSurfaceAttributes(HDRcolorSpace);
+  if (attribs.status != EGLPlatformSurfaceAttributeStatus::SUPPORTED)
+  {
+    CEGLUtils::Log(LOGERROR, "requested EGL surface colorspace is not supported by this display");
+    return false;
+  }
   EGLConfig config = m_eglConfig;
 
-#ifdef EGL_GL_COLORSPACE
   if (HDRcolorSpace != EGL_NONE)
-  {
-    attribs.Add({{EGL_GL_COLORSPACE, HDRcolorSpace}});
     config = m_eglHDRConfig;
-  }
-#endif
+  if (useHdrConfig)
+    config = m_eglHDRConfig;
 
-  m_eglSurface = eglCreateWindowSurface(m_eglDisplay, config, nativeWindow, attribs.Get());
+  m_eglSurface = eglCreateWindowSurface(m_eglDisplay, config, nativeWindow, attribs.values.data());
 
   if (m_eglSurface == EGL_NO_SURFACE)
   {
@@ -794,9 +819,49 @@ bool CEGLContextUtils::CreateSurface(EGLNativeWindowType nativeWindow, EGLint HD
   return true;
 }
 
+EGLPlatformSurfaceAttributes CEGLContextUtils::GetPlatformSurfaceAttributes(EGLint colorSpace) const
+{
+  if (colorSpace == EGL_NONE)
+    return BuildEGLPlatformSurfaceAttributes(EGL_NONE, false, false);
+
+  return BuildEGLPlatformSurfaceAttributes(
+      colorSpace, CEGLUtils::HasExtension(m_eglDisplay, "EGL_KHR_gl_colorspace"),
+      CEGLUtils::HasExtension(m_eglDisplay, "EGL_EXT_gl_colorspace_bt2020_pq"));
+}
+
+bool CEGLContextUtils::SupportsPlatformSurfaceColorSpace(EGLint colorSpace) const
+{
+  return GetPlatformSurfaceAttributes(colorSpace).status ==
+         EGLPlatformSurfaceAttributeStatus::SUPPORTED;
+}
+
+EGLSurface CEGLContextUtils::CreatePlatformSurfaceCandidate(void* nativeWindow,
+                                                            EGLNativeWindowType nativeWindowLegacy,
+                                                            EGLConfig config,
+                                                            const EGLint* attributes)
+{
+  // Tests inject the native create boundary directly; production keeps the
+  // platform-extension selection below.
+  if (m_createPlatformWindowSurface)
+    return m_createPlatformWindowSurface(m_eglDisplay, config, nativeWindow, attributes);
+
+#if defined(EGL_EXT_platform_base)
+  if (IsPlatformSupported())
+  {
+    const auto createPlatformWindowSurfaceEXT =
+        CEGLUtils::GetRequiredProcAddress<PFNEGLCREATEPLATFORMWINDOWSURFACEEXTPROC>(
+            "eglCreatePlatformWindowSurfaceEXT");
+    return createPlatformWindowSurfaceEXT(m_eglDisplay, config, nativeWindow, attributes);
+  }
+#endif
+
+  return eglCreateWindowSurface(m_eglDisplay, config, nativeWindowLegacy, attributes);
+}
+
 bool CEGLContextUtils::CreatePlatformSurface(void* nativeWindow,
                                              EGLNativeWindowType nativeWindowLegacy,
-                                             EGLint HDRcolorSpace)
+                                             EGLint HDRcolorSpace,
+                                             bool useHdrConfig)
 {
   if (!IsDisplayOperational())
     return false;
@@ -809,41 +874,97 @@ bool CEGLContextUtils::CreatePlatformSurface(void* nativeWindow,
     throw std::logic_error("Do not call CreateSurface when surface has already been created"); 
   }
 
-#if defined(EGL_EXT_platform_base)
-  if (IsPlatformSupported())
+  const auto attribs = GetPlatformSurfaceAttributes(HDRcolorSpace);
+  if (attribs.status != EGLPlatformSurfaceAttributeStatus::SUPPORTED)
   {
-    auto createPlatformWindowSurfaceEXT =
-        CEGLUtils::GetRequiredProcAddress<PFNEGLCREATEPLATFORMWINDOWSURFACEEXTPROC>(
-            "eglCreatePlatformWindowSurfaceEXT");
-
-    m_eglSurface = createPlatformWindowSurfaceEXT(
-        m_eglDisplay,
-        HDRcolorSpace != EGL_NONE ? m_eglHDRConfig : m_eglConfig,
-        nativeWindow,
-        nullptr);
-
-    if (m_eglSurface == EGL_NO_SURFACE)
-    {
-      CEGLUtils::Log(LOGERROR, "failed to create platform window surface");
-      return false;
-    }
-
-    CLog::Log(LOGINFO,
-              "EGL platform surface created: HDRcolorSpace={:#x} config={}",
-              HDRcolorSpace,
-              HDRcolorSpace != EGL_NONE ? "HDR" : "SDR");
-
+    CEGLUtils::Log(LOGERROR, "requested EGL platform-surface colorspace is not supported by this display");
+    return false;
   }
-#endif
 
+  m_eglSurface = CreatePlatformSurfaceCandidate(
+      nativeWindow, nativeWindowLegacy, useHdrConfig ? m_eglHDRConfig : m_eglConfig,
+      attribs.values.data());
   if (m_eglSurface == EGL_NO_SURFACE)
   {
-    return CreateSurface(nativeWindowLegacy);
+    CEGLUtils::Log(LOGERROR, "failed to create platform window surface");
+    return false;
   }
+
+  CLog::Log(LOGINFO,
+            "EGL platform surface created: HDRcolorSpace={:#x} config={} attributes=[{:#x}, {:#x}, "
+            "EGL_NONE]",
+            HDRcolorSpace, useHdrConfig ? "HDR" : "SDR", attribs.values[0], attribs.values[1]);
 
   SurfaceAttrib();
 
   return true;
+}
+
+EGLPlatformSurfaceReplacementStatus CEGLContextUtils::ReplacePlatformSurface(
+    void* nativeWindow,
+    EGLNativeWindowType nativeWindowLegacy,
+    EGLint replacementColorSpace,
+    bool replacementUsesHdrConfig,
+    EGLint previousColorSpace,
+    bool previousUsesHdrConfig)
+{
+  if (!IsDisplayOperational() || m_eglDisplay == EGL_NO_DISPLAY)
+    return EGLPlatformSurfaceReplacementStatus::FAILED;
+  if (m_eglSurface == EGL_NO_SURFACE)
+  {
+    return CreatePlatformSurface(nativeWindow, nativeWindowLegacy, replacementColorSpace,
+                                 replacementUsesHdrConfig)
+               ? EGLPlatformSurfaceReplacementStatus::REPLACED
+               : EGLPlatformSurfaceReplacementStatus::FAILED;
+  }
+
+  // Validate both paths before retiring the current surface. The previous
+  // surface's encoding is the only restoration authority; it is not inferred
+  // from the source frame.
+  if (GetPlatformSurfaceAttributes(replacementColorSpace).status !=
+          EGLPlatformSurfaceAttributeStatus::SUPPORTED ||
+      GetPlatformSurfaceAttributes(previousColorSpace).status !=
+          EGLPlatformSurfaceAttributeStatus::SUPPORTED)
+  {
+    CEGLUtils::Log(LOGERROR, "requested EGL platform-surface colorspace is not supported by this display");
+    return EGLPlatformSurfaceReplacementStatus::FAILED;
+  }
+
+  // Mesa's Wayland platform stores its surface in wl_egl_window::driver_private
+  // and returns EGL_BAD_ALLOC while it is occupied. There can be no live
+  // same-window candidate, so presentation admission is closed by the caller
+  // for this whole retire/create/restore transaction.
+  if (!DestroySurface())
+    return EGLPlatformSurfaceReplacementStatus::FAILED;
+
+  if (CreatePlatformSurface(nativeWindow, nativeWindowLegacy, replacementColorSpace,
+                            replacementUsesHdrConfig) &&
+      BindContext())
+  {
+    CLog::Log(LOGINFO, "EGL platform surface replaced destructively: HDRcolorSpace={:#x}",
+              replacementColorSpace);
+    return EGLPlatformSurfaceReplacementStatus::REPLACED;
+  }
+
+  // The replacement may have been allocated before its bind failed. Retire it
+  // before restoring the exact previous physical encoding.
+  if (m_eglSurface != EGL_NO_SURFACE && !DestroySurface())
+    return EGLPlatformSurfaceReplacementStatus::FAILED;
+
+  if (CreatePlatformSurface(nativeWindow, nativeWindowLegacy, previousColorSpace,
+                            previousUsesHdrConfig) &&
+      BindContext())
+  {
+    CLog::Log(LOGWARNING,
+              "EGL platform surface replacement failed; restored previous HDRcolorSpace={:#x}",
+              previousColorSpace);
+    return EGLPlatformSurfaceReplacementStatus::RESTORED;
+  }
+
+  if (m_eglSurface != EGL_NO_SURFACE)
+    static_cast<void>(DestroySurface());
+  CEGLUtils::Log(LOGERROR, "failed to restore previous platform window surface");
+  return EGLPlatformSurfaceReplacementStatus::FAILED;
 }
 
 CEGLContextUtils::DisplayLifetimeOperationStatus CEGLContextUtils::Destroy()

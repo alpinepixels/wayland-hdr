@@ -24,6 +24,7 @@ if("wayland" IN_LIST CORE_PLATFORM_NAME_LC)
                       ../windowing/wayland/test/TestImageDescriptionPreparationWayland.cpp
                       ../windowing/wayland/test/TestImageDescriptionPreparationOwner.cpp
                       ../windowing/wayland/test/TestImageDescriptionPreparationPlatform.cpp
+                      ../windowing/wayland/test/TestQualifiedOutputSurfaceTransition.cpp
                       ../windowing/wayland/test/TestWaylandGuiCompositeGlLifecycle.cpp
                       ../windowing/wayland/test/TestWinEventsWayland.cpp)
 endif()

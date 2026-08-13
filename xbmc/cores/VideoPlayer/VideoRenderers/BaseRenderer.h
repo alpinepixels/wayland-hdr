@@ -304,6 +304,13 @@ public:
   {
     return {};
   }
+
+  // Build an exact qualified render target without drawing it into the
+  // physical presentation surface. This is the control-plane preparation
+  // boundary used while video admission waits for native output activation.
+  // Backends that do not own a qualified off-screen target keep the explicit
+  // no-op default and therefore cannot fabricate target availability.
+  virtual void PrepareQualifiedOutputRenderTarget(const RenderFrameHandle& /*handle*/) {}
   virtual KODI::VIDEO::ColorOutputSignalSubmissionStatus SubmitColorOutputSignal(
       const KODI::VIDEO::VideoOutputColorState& /*output*/)
   {

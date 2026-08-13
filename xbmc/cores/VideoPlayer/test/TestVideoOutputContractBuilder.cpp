@@ -157,6 +157,50 @@ TEST(TestVideoOutputContractBuilder, BuildsCoherentSdrWithoutHdrLuminance)
   EXPECT_EQ(result.contracts.target.luminanceSource, HdrOutputLuminanceSource::NONE);
 }
 
+TEST(TestVideoOutputContractBuilder, QualifiedSurfaceEncodingComesOnlyFromOutputContract)
+{
+  EXPECT_EQ(ResolveQualifiedOutputSurfaceEncoding(PqPolicy().desiredOutput),
+            OutputSurfaceEncoding::PQ);
+  EXPECT_EQ(ResolveQualifiedOutputSurfaceEncoding(HlgPolicy().desiredOutput),
+            OutputSurfaceEncoding::HLG);
+  EXPECT_EQ(ResolveQualifiedOutputSurfaceEncoding(SdrPolicy().desiredOutput),
+            OutputSurfaceEncoding::SDR);
+
+  auto invalid = PqPolicy().desiredOutput;
+  invalid.mode = VideoOutputMode::HDR_HLG;
+  EXPECT_FALSE(ResolveQualifiedOutputSurfaceEncoding(invalid));
+}
+
+TEST(TestVideoOutputContractBuilder,
+     QualifiedOutputAuthorityIgnoresFrameExecutionButNotContractFacts)
+{
+  auto active = PqPolicy();
+  active.execution = ColorExecutionDisposition::QUALIFIED;
+
+  // Dynamic metadata belongs to frame execution and is intentionally absent
+  // from this physical-output policy contract. The same PQ target therefore
+  // retains its authority across decoded-picture changes.
+  auto equivalent = active;
+  EXPECT_TRUE(HasSameQualifiedOutputPolicyContract(active, equivalent));
+
+  equivalent.desiredOutput.renderTarget.peakLuminanceNits = 600.0F;
+  EXPECT_FALSE(HasSameQualifiedOutputPolicyContract(active, equivalent));
+
+  equivalent = active;
+  equivalent.desiredOutput.outputSignal.staticMetadata.contentLight =
+      VideoContentLightMetadata{1000, 400};
+  EXPECT_FALSE(HasSameQualifiedOutputPolicyContract(active, equivalent));
+
+  equivalent = active;
+  equivalent.execution = ColorExecutionDisposition::DIRECT;
+  EXPECT_FALSE(HasSameQualifiedOutputPolicyContract(active, equivalent));
+
+  equivalent = active;
+  equivalent.desiredOutput.encoding = OutputEncoding::HLG_BT2020;
+  equivalent.desiredOutput.mode = VideoOutputMode::HDR_HLG;
+  EXPECT_FALSE(HasSameQualifiedOutputPolicyContract(active, equivalent));
+}
+
 TEST(TestVideoOutputContractBuilder, ModernGuiRequestCopiesTheExactOutputEnvironment)
 {
   auto policy = PqPolicy();

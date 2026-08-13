@@ -381,6 +381,36 @@ CLinuxRendererGL::GetOutputPreparationRenderTargetSnapshot() const
 #endif
 }
 
+void CLinuxRendererGL::PrepareQualifiedOutputRenderTarget(const RenderFrameHandle& handle)
+{
+#ifdef HAVE_LIBPLACEBO
+  // This path deliberately owns no presentation admission. It only executes
+  // the already-qualified current frame into the renderer-owned off-screen
+  // target so the native image-description transaction can be prepared.
+  if (!handle.QueueIndexValid(m_NumYUVBuffers) || handle.generation == 0 ||
+      m_buffers[handle.index].generation != handle.generation)
+  {
+    return;
+  }
+
+  m_currentField = FIELD_FULL;
+  if (!ShouldExecuteQualifiedColorRequest(m_buffers[handle.index]))
+    return;
+
+  const bool previousPreparationState = m_preparingQualifiedOutputTarget;
+  m_preparingQualifiedOutputTarget = true;
+  RenderUpdate(handle, RenderFrameHandle::ReservedPresentation(), false, RENDER_FLAG_NOOSD, 255);
+  m_preparingQualifiedOutputTarget = previousPreparationState;
+
+  // A failed preparation must not leave a previously available target
+  // publishable for this newer exact frame.
+  if (!m_plTargetValid[handle.index])
+    RetireOutputPreparationRenderTargetLifetime();
+#else
+  static_cast<void>(handle);
+#endif
+}
+
 KODI::VIDEO::RendererColorCapabilities CLinuxRendererGL::GetProgressiveColorCapabilities()
 {
   KODI::VIDEO::RendererColorCapabilities capabilities;
@@ -1044,7 +1074,7 @@ void CLinuxRendererGL::RenderUpdate(int index, int index2, bool clear, unsigned 
 
   ManageRenderArea();
 
-  if (clear)
+  if (!m_preparingQualifiedOutputTarget && clear)
   {
     //draw black bars when video is not transparent, clear the entire backbuffer when it is
     if (alpha == 255)
@@ -1069,11 +1099,12 @@ void CLinuxRendererGL::RenderUpdate(int index, int index2, bool clear, unsigned 
     m_pVideoFilterShader->SetAlpha(alpha/255);
 
   const bool rendered = Render(flags, m_iYUVRenderBuffer);
-  if (!rendered && clear)
+  if (!rendered && !m_preparingQualifiedOutputTarget && clear)
     ClearBackBuffer();
 
   auto* winSystem = CServiceBroker::GetWinSystem();
-  if (rendered && alpha == 255 && winSystem && winSystem->IsHdrComposite())
+  if (!m_preparingQualifiedOutputTarget && rendered && alpha == 255 && winSystem &&
+      winSystem->IsHdrComposite())
   {
     GLint oldScissorBox[4] = {};
     GLfloat oldClearColor[4] = {};
@@ -1848,6 +1879,11 @@ void CLinuxRendererGL::RenderSinglePass(int index, int field)
         request.processing.fallback.mode == KODI::VIDEO::VideoColorFallbackMode::LEGACY_DIRECT &&
         KODI::VIDEO::IsVideoColorFallbackAllowed(request, buf.colorRenderResult->status))
     {
+      if (m_preparingQualifiedOutputTarget)
+      {
+        RetireOutputPreparationRenderTargetLifetime();
+        return;
+      }
       RenderSinglePassLegacy(index, field);
       buf.colorRenderResult = KODI::VIDEO::MakeVideoColorRenderResult(
           request, KODI::VIDEO::VideoColorRenderStatus::SAFE_FALLBACK_USED);
@@ -1876,7 +1912,7 @@ void CLinuxRendererGL::RenderSinglePass(int index, int field)
       if (m_plTargetTex[index] && m_plTargetValid[index])
       {
         LogColorComposite(buf, KODI::VIDEO::RENDERER::ColorCompositeStage::TARGET_SELECTED);
-        if (!RenderLibplaceboTarget(index))
+        if (!m_preparingQualifiedOutputTarget && !RenderLibplaceboTarget(index))
           LogColorExecution(buf, KODI::VIDEO::VideoColorRenderStatus::RENDER_FAILURE,
                             KODI::VIDEO::RENDERER::ColorExecutionReason::FINAL_TARGET_DRAW_FAILED,
                             KODI::VIDEO::RENDERER::ColorExecutionStage::TARGET_DRAW);
@@ -1899,7 +1935,8 @@ void CLinuxRendererGL::RenderSinglePass(int index, int field)
     if (m_plTargetValid[index] && m_plTargetTex[index] &&
         m_plTargetGeneration[index] == buf.generation)
     {
-      RenderLibplaceboTarget(index);
+      if (!m_preparingQualifiedOutputTarget)
+        RenderLibplaceboTarget(index);
       ReportRenderMethodChanged(RENDER_METHOD_LIBPLACEBO);
       return;
     }
@@ -1909,7 +1946,8 @@ void CLinuxRendererGL::RenderSinglePass(int index, int field)
       m_plTargetGeneration[index] = buf.generation;
       m_plTargetValid[index] = true;
       m_sourceTextureReadThisRender[index] = true;
-      RenderLibplaceboTarget(index);
+      if (!m_preparingQualifiedOutputTarget)
+        RenderLibplaceboTarget(index);
       ReportRenderMethodChanged(RENDER_METHOD_LIBPLACEBO);
       return;
     }

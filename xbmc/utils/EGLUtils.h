@@ -53,6 +53,35 @@ private:
   CEGLUtils();
 };
 
+// EGL_KHR_gl_colorspace supplies the surface-attribute key. The BT.2020 PQ
+// value is separately defined by EGL_EXT_gl_colorspace_bt2020_pq, so header
+// availability is not runtime capability.
+enum class EGLPlatformSurfaceAttributeStatus
+{
+  SUPPORTED,
+  UNSUPPORTED,
+};
+
+// Wayland EGL associates driver-private state with a wl_egl_window, so a
+// second live EGLSurface for the same native window is rejected by Mesa.
+enum class EGLPlatformSurfaceReplacementStatus
+{
+  REPLACED,
+  RESTORED,
+  FAILED,
+};
+
+struct EGLPlatformSurfaceAttributes
+{
+  EGLPlatformSurfaceAttributeStatus status{EGLPlatformSurfaceAttributeStatus::UNSUPPORTED};
+  std::array<EGLint, 3> values{EGL_NONE, EGL_NONE, EGL_NONE};
+};
+
+[[nodiscard]] EGLPlatformSurfaceAttributes BuildEGLPlatformSurfaceAttributes(
+    EGLint colorSpace,
+    bool hasKhrGlColorspace,
+    bool hasExtBt2020PqColorspace);
+
 /**
  * Convenience wrapper for heap-allocated EGL attribute arrays
  *
@@ -290,10 +319,24 @@ public:
   bool CreatePlatformDisplay(void* nativeDisplay, EGLNativeDisplayType nativeDisplayLegacy);
 
   void SurfaceAttrib(EGLint attribute, EGLint value);
-  bool CreateSurface(EGLNativeWindowType nativeWindow, EGLint HDRcolorSpace = EGL_NONE);
+  bool CreateSurface(EGLNativeWindowType nativeWindow,
+                     EGLint HDRcolorSpace = EGL_NONE,
+                     bool useHdrConfig = false);
   bool CreatePlatformSurface(void* nativeWindow,
                              EGLNativeWindowType nativeWindowLegacy,
-                             EGLint HDRcolorSpace = EGL_NONE);
+                             EGLint HDRcolorSpace = EGL_NONE,
+                             bool useHdrConfig = false);
+  // Wayland's native window permits one live EGLSurface. This is therefore a
+  // serialized destructive transaction: retire, create/bind replacement, and
+  // recreate/bind the exact previous encoding if the replacement fails.
+  [[nodiscard]] EGLPlatformSurfaceReplacementStatus ReplacePlatformSurface(
+      void* nativeWindow,
+      EGLNativeWindowType nativeWindowLegacy,
+      EGLint replacementColorSpace,
+      bool replacementUsesHdrConfig,
+      EGLint previousColorSpace,
+      bool previousUsesHdrConfig);
+  [[nodiscard]] bool SupportsPlatformSurfaceColorSpace(EGLint colorSpace) const;
   bool InitializeDisplay(EGLint renderingApi);
   bool ChooseConfig(EGLint renderableType, EGLint visualId = 0, bool hdr = false, int alpha = 8);
   bool CreateContext(CEGLAttributesVec contextAttribs);
@@ -355,6 +398,13 @@ private:
   [[nodiscard]] static std::size_t DeferredCleanupCountForTest();
   static void RetryDeferredCleanup();
   void SurfaceAttrib();
+  [[nodiscard]] EGLPlatformSurfaceAttributes GetPlatformSurfaceAttributes(
+      EGLint colorSpace) const;
+  [[nodiscard]] EGLSurface CreatePlatformSurfaceCandidate(
+      void* nativeWindow,
+      EGLNativeWindowType nativeWindowLegacy,
+      EGLConfig config,
+      const EGLint* attributes);
 
   EGLenum m_platform{EGL_NONE};
   bool m_platformSupported{false};
@@ -392,6 +442,8 @@ private:
       eglMakeCurrent};
   std::function<EGLBoolean(EGLDisplay, EGLContext)> m_destroyContext{eglDestroyContext};
   std::function<EGLBoolean(EGLDisplay, EGLSurface)> m_destroySurface{eglDestroySurface};
+  std::function<EGLSurface(EGLDisplay, EGLConfig, void*, const EGLint*)>
+      m_createPlatformWindowSurface;
   std::function<EGLBoolean(EGLDisplay, const EGLint*, EGLConfig*, EGLint, EGLint*)> m_chooseConfig{
       eglChooseConfig};
 };

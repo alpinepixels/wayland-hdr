@@ -96,6 +96,18 @@ struct CEGLContextUtilsTestAccess
     context.m_destroySurface = std::move(destroySurface);
   }
 
+  static void SetPlatformSupported(CEGLContextUtils& context, bool supported)
+  {
+    context.m_platformSupported = supported;
+  }
+
+  static void SetCreatePlatformWindowSurface(
+      CEGLContextUtils& context,
+      std::function<EGLSurface(EGLDisplay, EGLConfig, void*, const EGLint*)> create)
+  {
+    context.m_createPlatformWindowSurface = std::move(create);
+  }
+
   static void SetMakeCurrent(
       CEGLContextUtils& context,
       std::function<EGLBoolean(EGLDisplay, EGLSurface, EGLSurface, EGLContext)> makeCurrent)
@@ -1161,6 +1173,159 @@ TEST(TestWaylandEglSurfaceCapabilities, SurfaceFailureRetainsHandleAndFaultsLife
   CEGLContextUtilsTestAccess::SetTerminate(context, [](EGLDisplay) { return EGL_TRUE; });
   EXPECT_EQ(context.Destroy(), CEGLContextUtils::DisplayLifetimeOperationStatus::SUCCESS);
   EXPECT_EQ(CEGLContextUtilsTestAccess::GetOwnedSurface(context), EGL_NO_SURFACE);
+}
+
+TEST(TestWaylandEglSurfaceCapabilities, PqPlatformAttributesUseKhrSurfaceKeyAndExtValue)
+{
+  const auto attributes = BuildEGLPlatformSurfaceAttributes(
+      EGL_GL_COLORSPACE_BT2020_PQ_EXT, true, true);
+  ASSERT_EQ(attributes.status, EGLPlatformSurfaceAttributeStatus::SUPPORTED);
+  EXPECT_EQ(attributes.values,
+            (std::array<EGLint, 3>{EGL_GL_COLORSPACE_KHR,
+                                   EGL_GL_COLORSPACE_BT2020_PQ_EXT, EGL_NONE}));
+}
+
+TEST(TestWaylandEglSurfaceCapabilities,
+     MissingPqColorspaceExtensionRejectsRequestedAttributeBeforeSurfaceMutation)
+{
+  const auto attributes = BuildEGLPlatformSurfaceAttributes(
+      EGL_GL_COLORSPACE_BT2020_PQ_EXT, true, false);
+  EXPECT_EQ(attributes.status, EGLPlatformSurfaceAttributeStatus::UNSUPPORTED);
+  // The builder has no EGL surface handle and therefore cannot mutate the
+  // current physical lifetime while rejecting an unsupported request.
+  EXPECT_EQ(attributes.values[0], EGL_NONE);
+}
+
+TEST(TestWaylandEglSurfaceCapabilities,
+     SameNativeWindowReplacementRetiresOldSurfaceBeforeCreatingNewOne)
+{
+  CEGLContextUtils context;
+  const auto display = reinterpret_cast<EGLDisplay>(static_cast<uintptr_t>(1));
+  const auto previous = reinterpret_cast<EGLSurface>(static_cast<uintptr_t>(2));
+  const auto eglContext = reinterpret_cast<EGLContext>(static_cast<uintptr_t>(3));
+  ASSERT_TRUE(CEGLContextUtilsTestAccess::Activate(context, display));
+  CEGLContextUtilsTestAccess::SetOwnedSurface(context, previous);
+  CEGLContextUtilsTestAccess::SetOwnedContext(context, eglContext);
+  CEGLContextUtilsTestAccess::SetPlatformSupported(context, true);
+  bool oldRetired{false};
+  CEGLContextUtilsTestAccess::SetMakeCurrent(
+      context, [&oldRetired](EGLDisplay, EGLSurface draw, EGLSurface read, EGLContext current)
+      {
+        EXPECT_EQ(draw, EGL_NO_SURFACE);
+        EXPECT_EQ(read, EGL_NO_SURFACE);
+        EXPECT_EQ(current, EGL_NO_CONTEXT);
+        return EGL_TRUE;
+      });
+  CEGLContextUtilsTestAccess::SetDestroySurface(
+      context, [previous, &oldRetired](EGLDisplay, EGLSurface surface)
+      {
+        EXPECT_EQ(surface, previous);
+        oldRetired = true;
+        return EGL_TRUE;
+      });
+  CEGLContextUtilsTestAccess::SetCreatePlatformWindowSurface(
+      context, [&oldRetired](EGLDisplay, EGLConfig, void*, const EGLint*)
+      {
+        EXPECT_TRUE(oldRetired);
+        return EGL_NO_SURFACE;
+      });
+
+  EXPECT_EQ(context.ReplacePlatformSurface(nullptr, 0, EGL_NONE, false, EGL_NONE, false),
+            EGLPlatformSurfaceReplacementStatus::FAILED);
+  EXPECT_EQ(CEGLContextUtilsTestAccess::GetOwnedSurface(context), EGL_NO_SURFACE);
+}
+
+TEST(TestWaylandEglSurfaceCapabilities, FailedReplacementRestoresPreviousPresentableSurface)
+{
+  CEGLContextUtils context;
+  const auto display = reinterpret_cast<EGLDisplay>(static_cast<uintptr_t>(1));
+  const auto previous = reinterpret_cast<EGLSurface>(static_cast<uintptr_t>(2));
+  const auto restored = reinterpret_cast<EGLSurface>(static_cast<uintptr_t>(3));
+  const auto eglContext = reinterpret_cast<EGLContext>(static_cast<uintptr_t>(4));
+  ASSERT_TRUE(CEGLContextUtilsTestAccess::Activate(context, display));
+  CEGLContextUtilsTestAccess::SetOwnedSurface(context, previous);
+  CEGLContextUtilsTestAccess::SetOwnedContext(context, eglContext);
+  CEGLContextUtilsTestAccess::SetPlatformSupported(context, true);
+  CEGLContextUtilsTestAccess::SetCreatePlatformWindowSurface(
+      context, [calls = 0, restored](EGLDisplay, EGLConfig, void*, const EGLint* attributes) mutable
+      {
+        EXPECT_EQ(attributes[0], EGL_NONE);
+        return ++calls == 1 ? EGL_NO_SURFACE : restored;
+      });
+  CEGLContextUtilsTestAccess::SetMakeCurrent(
+      context, [restored, eglContext](EGLDisplay, EGLSurface draw, EGLSurface read, EGLContext current)
+      {
+        if (current == eglContext)
+        {
+          EXPECT_EQ(draw, restored);
+          EXPECT_EQ(read, restored);
+        }
+        else
+        {
+          EXPECT_EQ(draw, EGL_NO_SURFACE);
+          EXPECT_EQ(read, EGL_NO_SURFACE);
+          EXPECT_EQ(current, EGL_NO_CONTEXT);
+        }
+        return EGL_TRUE;
+      });
+  CEGLContextUtilsTestAccess::SetDestroySurface(
+      context, [previous, restored](EGLDisplay, EGLSurface surface)
+      {
+        EXPECT_TRUE(surface == previous || surface == restored);
+        return EGL_TRUE;
+      });
+
+  EXPECT_EQ(context.ReplacePlatformSurface(nullptr, 0, EGL_NONE, false, EGL_NONE, false),
+            EGLPlatformSurfaceReplacementStatus::RESTORED);
+  EXPECT_EQ(CEGLContextUtilsTestAccess::GetOwnedSurface(context), restored);
+}
+
+TEST(TestWaylandEglSurfaceCapabilities, SuccessfulReplacementPublishesOnlyTheCurrentNewSurface)
+{
+  CEGLContextUtils context;
+  const auto display = reinterpret_cast<EGLDisplay>(static_cast<uintptr_t>(1));
+  const auto previous = reinterpret_cast<EGLSurface>(static_cast<uintptr_t>(2));
+  const auto replacement = reinterpret_cast<EGLSurface>(static_cast<uintptr_t>(3));
+  const auto eglContext = reinterpret_cast<EGLContext>(static_cast<uintptr_t>(4));
+  ASSERT_TRUE(CEGLContextUtilsTestAccess::Activate(context, display));
+  CEGLContextUtilsTestAccess::SetOwnedSurface(context, previous);
+  CEGLContextUtilsTestAccess::SetOwnedContext(context, eglContext);
+  CEGLContextUtilsTestAccess::SetPlatformSupported(context, true);
+
+  bool oldRetired{false};
+  CEGLContextUtilsTestAccess::SetMakeCurrent(
+      context, [replacement, eglContext](EGLDisplay, EGLSurface draw, EGLSurface read, EGLContext current)
+      {
+        if (current == EGL_NO_CONTEXT)
+        {
+          EXPECT_EQ(draw, EGL_NO_SURFACE);
+          EXPECT_EQ(read, EGL_NO_SURFACE);
+        }
+        else
+        {
+          EXPECT_EQ(current, eglContext);
+          EXPECT_EQ(draw, replacement);
+          EXPECT_EQ(read, replacement);
+        }
+        return EGL_TRUE;
+      });
+  CEGLContextUtilsTestAccess::SetDestroySurface(
+      context, [previous, &oldRetired](EGLDisplay, EGLSurface surface)
+      {
+        EXPECT_EQ(surface, previous);
+        oldRetired = true;
+        return EGL_TRUE;
+      });
+  CEGLContextUtilsTestAccess::SetCreatePlatformWindowSurface(
+      context, [&oldRetired, replacement](EGLDisplay, EGLConfig, void*, const EGLint*)
+      {
+        EXPECT_TRUE(oldRetired);
+        return replacement;
+      });
+
+  EXPECT_EQ(context.ReplacePlatformSurface(nullptr, 0, EGL_NONE, false, EGL_NONE, false),
+            EGLPlatformSurfaceReplacementStatus::REPLACED);
+  EXPECT_EQ(CEGLContextUtilsTestAccess::GetOwnedSurface(context), replacement);
 }
 
 TEST(TestWaylandEglSurfaceCapabilities, ContextFailureRetainsHandleAndRetriesExplicitly)

@@ -54,6 +54,9 @@ enum class CurrentOutputAuthorizationCommandDeliveryStatus
 {
   ACCEPTED,
   DUPLICATE,
+  // Physical surface replacement was accepted for this command, invalidated
+  // its old preparation lifetime, and requires an exact successor command.
+  PENDING,
   STALE,
   REJECTED,
   UNAVAILABLE,

@@ -48,6 +48,9 @@ public:
   // Implementation of CWinSystemBase via CWinSystemWaylandEGLContext
   CRenderSystemBase *GetRenderSystem() override { return this; }
   bool InitWindowSystem() override;
+  KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus
+  SubmitCurrentOutputAuthorizationCommandWithStatus(
+      const KODI::VIDEO::CurrentOutputAuthorizationCommand& command) override;
   bool SubmitCurrentOutputAuthorizationCommand(
       const KODI::VIDEO::CurrentOutputAuthorizationCommand& command) override;
   bool SetVideoOutput(const VideoPicture* videoPicture) override;
@@ -74,6 +77,9 @@ protected:
   bool CreateContext() override;
   void OnContextCreated() override;
   void OnContextDestroying() override;
+  void OnVideoOutputSurfaceRecreated(KODI::VIDEO::OutputSurfaceEncoding encoding) override;
+  void OnVideoOutputTransitionRejected(
+      KODI::VIDEO::OutputSurfaceEncoding recoveredEncoding) override;
   bool RetireGuiCompositeResourcesForWindowDestruction() override;
   void SetContextSize(CSizeInt size) override;
   void SetVSyncImpl(bool enable) override;

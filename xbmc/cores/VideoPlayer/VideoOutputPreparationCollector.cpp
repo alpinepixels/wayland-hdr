@@ -405,6 +405,20 @@ VideoOutputPreparationCollector::StoredRenderTargetExecutionContextGeneration() 
   return m_target->publication.executionContextGeneration;
 }
 
+OutputPreparationComponentMask VideoOutputPreparationCollector::StoredComponentMask() const
+{
+  uint8_t mask{0};
+  if (m_surface)
+    mask |= static_cast<uint8_t>(OutputPreparationComponentMask::SURFACE);
+  if (m_metadata)
+    mask |= static_cast<uint8_t>(OutputPreparationComponentMask::IMAGE_DESCRIPTION);
+  if (m_target)
+    mask |= static_cast<uint8_t>(OutputPreparationComponentMask::RENDER_TARGET);
+  if (m_gui)
+    mask |= static_cast<uint8_t>(OutputPreparationComponentMask::GUI);
+  return static_cast<OutputPreparationComponentMask>(mask);
+}
+
 size_t VideoOutputPreparationCollector::StoredComponentCount() const
 {
   return static_cast<size_t>(m_surface.has_value()) + static_cast<size_t>(m_metadata.has_value()) +

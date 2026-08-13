@@ -1,0 +1,195 @@
+/*
+ *  Copyright (C) 2026 Team Kodi
+ *  SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#pragma once
+
+#include "cores/VideoPlayer/VideoOutputPreparationProducer.h"
+#include "cores/VideoPlayer/VideoOutputShadow.h"
+
+#include <functional>
+#include <optional>
+
+namespace KODI::WINDOWING::WAYLAND
+{
+
+// Physical EGL surface selection is a separate, generation-qualified stage
+// after logical output-policy acceptance. PENDING means the old physical
+// lifetime was invalidated and only the RenderManager-issued successor may
+// continue to preparation/attachment.
+enum class QualifiedOutputSurfaceTransitionStatus
+{
+  ACCEPTED,
+  PENDING,
+  REJECTED,
+  STALE,
+};
+
+// Physical surface validity and qualified video authority deliberately have
+// different outcomes. GUI_CONTROL is a known-good control surface after a
+// failed video transition; it is never authority to present that video's
+// rejected target.
+enum class OutputPresentationAdmission
+{
+  NONE,
+  GUI_CONTROL,
+  VIDEO_AND_GUI,
+};
+
+[[nodiscard]] constexpr bool AllowsGuiPresentation(OutputPresentationAdmission admission)
+{
+  return admission != OutputPresentationAdmission::NONE;
+}
+
+[[nodiscard]] constexpr bool AllowsQualifiedVideoPresentation(
+    OutputPresentationAdmission admission)
+{
+  return admission == OutputPresentationAdmission::VIDEO_AND_GUI;
+}
+
+using QualifiedOutputSurfaceTransitionHandler = std::function<
+    QualifiedOutputSurfaceTransitionStatus(
+        const KODI::VIDEO::CurrentOutputAuthorizationCommand& command)>;
+
+struct QualifiedOutputSurfaceTransitionDecision
+{
+  QualifiedOutputSurfaceTransitionStatus status{QualifiedOutputSurfaceTransitionStatus::REJECTED};
+  std::optional<KODI::VIDEO::OutputSurfaceEncoding> requiredEncoding;
+};
+
+// A replacement publishes this immutable record only after the new EGL
+// surface is current and its output-preparation lifetime is AVAILABLE. Its
+// originating command is deliberately retained separately from a successor:
+// the successor must prove that it is adopting this exact physical lifetime,
+// not merely another PQ/HLG surface that happens to have the same encoding.
+enum class QualifiedOutputSurfaceSuccessorState
+{
+  AWAITING_EXACT_SUCCESSOR,
+  ADOPTED,
+};
+
+struct QualifiedOutputSurfaceLifetime
+{
+  KODI::VIDEO::CurrentOutputAuthorizationCommand originatingCommand;
+  uint64_t surfacePublicationGeneration{0};
+  KODI::VIDEO::OutputSurfaceEncoding encoding{KODI::VIDEO::OutputSurfaceEncoding::SDR};
+  QualifiedOutputSurfaceSuccessorState successorState{
+      QualifiedOutputSurfaceSuccessorState::AWAITING_EXACT_SUCCESSOR};
+
+  [[nodiscard]] bool IsValid() const
+  {
+    return originatingCommand.IsTransportValid() && surfacePublicationGeneration != 0;
+  }
+};
+
+enum class QualifiedOutputSurfaceAlreadyCurrentStatus
+{
+  ACCEPTED,
+  STALE,
+  REJECTED,
+};
+
+[[nodiscard]] inline bool HasSameQualifiedPhysicalAuthorization(
+    const KODI::VIDEO::OutputPresentationAuthorization& left,
+    const KODI::VIDEO::OutputPresentationAuthorization& right)
+{
+  return left.owner == right.owner && left.identity.epoch == right.identity.epoch &&
+         left.identity.sequence == right.identity.sequence &&
+         left.identity.timelineGeneration == right.identity.timelineGeneration &&
+         left.handle == right.handle && left.rendererGeneration == right.rendererGeneration &&
+         left.displayGeneration == right.displayGeneration &&
+         left.settingsGeneration == right.settingsGeneration;
+}
+
+[[nodiscard]] inline bool HasSameQualifiedPhysicalOutput(
+    const KODI::VIDEO::VideoOutputColorState& left,
+    const KODI::VIDEO::VideoOutputColorState& right)
+{
+  return left.encoding == right.encoding && left.mode == right.mode &&
+         left.renderTarget.minimumLuminanceNits == right.renderTarget.minimumLuminanceNits &&
+         left.renderTarget.peakLuminanceNits == right.renderTarget.peakLuminanceNits &&
+         left.renderTarget.luminanceSource == right.renderTarget.luminanceSource &&
+         left.outputSignal.decision == right.outputSignal.decision &&
+         left.outputSignal.equivalence == right.outputSignal.equivalence &&
+         KODI::VIDEO::HasSameStaticHdrMetadata(left.outputSignal.staticMetadata,
+                                               right.outputSignal.staticMetadata);
+}
+
+// This validates the successor's physical adoption only. Preparation,
+// image-description attachment, and active-output commit remain separate
+// exact stages. There is no encoding-only shortcut: the successor must retain
+// the same presentation identity and renderer/display/settings authority and
+// must observe the exact published replacement lifetime.
+[[nodiscard]] inline QualifiedOutputSurfaceAlreadyCurrentStatus
+ClassifyQualifiedOutputSurfaceAlreadyCurrent(
+    const KODI::VIDEO::CurrentOutputAuthorizationCommand& successor,
+    const KODI::VIDEO::OutputSurfacePreparationProducerSnapshot& currentSurface,
+    const QualifiedOutputSurfaceLifetime& lifetime,
+    OutputPresentationAdmission admission)
+{
+  if (!successor.IsTransportValid() || !lifetime.IsValid())
+    return QualifiedOutputSurfaceAlreadyCurrentStatus::REJECTED;
+
+  const auto required = KODI::VIDEO::ResolveQualifiedOutputSurfaceEncoding(
+      successor.policy.desiredOutput);
+  if (!required || !currentSurface.IsValid() ||
+      currentSurface.facts.availability !=
+          KODI::VIDEO::OutputPreparationAvailability::AVAILABLE ||
+      !AllowsGuiPresentation(admission))
+  {
+    return QualifiedOutputSurfaceAlreadyCurrentStatus::REJECTED;
+  }
+
+  if (successor.mailboxGeneration <= lifetime.originatingCommand.mailboxGeneration ||
+      successor.qualificationGeneration <= lifetime.originatingCommand.qualificationGeneration ||
+      currentSurface.publicationGeneration != lifetime.surfacePublicationGeneration ||
+      currentSurface.facts.encoding != lifetime.encoding || *required != lifetime.encoding ||
+      !HasSameQualifiedPhysicalAuthorization(successor.authorization,
+                                              lifetime.originatingCommand.authorization) ||
+      successor.policy.rendererGeneration != lifetime.originatingCommand.policy.rendererGeneration ||
+      successor.policy.displayGeneration != lifetime.originatingCommand.policy.displayGeneration ||
+      successor.policy.settingsGeneration != lifetime.originatingCommand.policy.settingsGeneration ||
+      !HasSameQualifiedPhysicalOutput(successor.policy.desiredOutput,
+                                      lifetime.originatingCommand.policy.desiredOutput))
+  {
+    return QualifiedOutputSurfaceAlreadyCurrentStatus::STALE;
+  }
+
+  return QualifiedOutputSurfaceAlreadyCurrentStatus::ACCEPTED;
+}
+
+// This is the immutable admission decision. It has no EGL, Wayland protocol,
+// or renderer side effect, making the stale-before-mutation rule testable.
+[[nodiscard]] inline QualifiedOutputSurfaceTransitionDecision
+ClassifyQualifiedOutputSurfaceTransition(
+    const KODI::VIDEO::CurrentOutputAuthorizationCommand& command,
+    const KODI::VIDEO::OutputSurfacePreparationProducerSnapshot& currentSurface,
+    const std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommand>& priorCommand)
+{
+  if (!command.IsTransportValid())
+    return {};
+
+  const auto required = KODI::VIDEO::ResolveQualifiedOutputSurfaceEncoding(command.policy.desiredOutput);
+  if (!required)
+    return {};
+
+  if (priorCommand &&
+      (command.qualificationGeneration < priorCommand->qualificationGeneration ||
+       (command.qualificationGeneration == priorCommand->qualificationGeneration &&
+        command.mailboxGeneration < priorCommand->mailboxGeneration)))
+  {
+    return {QualifiedOutputSurfaceTransitionStatus::STALE, required};
+  }
+
+  if (currentSurface.IsValid() &&
+      currentSurface.facts.availability == KODI::VIDEO::OutputPreparationAvailability::AVAILABLE &&
+      currentSurface.facts.encoding == *required)
+  {
+    return {QualifiedOutputSurfaceTransitionStatus::ACCEPTED, required};
+  }
+
+  return {QualifiedOutputSurfaceTransitionStatus::PENDING, required};
+}
+
+} // namespace KODI::WINDOWING::WAYLAND

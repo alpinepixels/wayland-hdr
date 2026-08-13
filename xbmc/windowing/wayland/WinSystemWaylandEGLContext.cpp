@@ -118,7 +118,7 @@ CWinSystemWaylandEGLContext::GetOutputPreparationSurfaceSnapshot() const
   return m_outputPreparationSurfaceOwner.GetSnapshot();
 }
 
-void CWinSystemWaylandEGLContext::BeginOutputPreparationSurfaceLifetime(
+bool CWinSystemWaylandEGLContext::BeginOutputPreparationSurfaceLifetime(
     KODI::VIDEO::OutputSurfaceEncoding encoding)
 {
   const auto result = m_outputPreparationSurfaceOwner.BeginPhysicalLifetime(encoding);
@@ -129,10 +129,12 @@ void CWinSystemWaylandEGLContext::BeginOutputPreparationSurfaceLifetime(
   {
     CLog::Log(LOGERROR,
               "WAYLAND EGL: failed to begin output-preparation surface lifetime");
+    return false;
   }
+  return true;
 }
 
-void CWinSystemWaylandEGLContext::PublishOutputPreparationSurfaceAvailable(
+bool CWinSystemWaylandEGLContext::PublishOutputPreparationSurfaceAvailable(
     KODI::VIDEO::OutputSurfaceEncoding encoding,
     bool hdr)
 {
@@ -148,7 +150,7 @@ void CWinSystemWaylandEGLContext::PublishOutputPreparationSurfaceAvailable(
   {
     CLog::Log(LOGWARNING,
               "WAYLAND EGL: active surface exists but selected config depth is unavailable");
-    return;
+    return false;
   }
 
   const auto range = UseLimitedColor() ? KODI::VIDEO::OutputColorRange::LIMITED
@@ -165,7 +167,9 @@ void CWinSystemWaylandEGLContext::PublishOutputPreparationSurfaceAvailable(
   {
     CLog::Log(LOGERROR,
               "WAYLAND EGL: failed to publish active output-preparation surface");
+    return false;
   }
+  return true;
 }
 
 bool CWinSystemWaylandEGLContext::InitWindowSystemEGL(EGLint renderableType, EGLint apiType)
@@ -246,8 +250,11 @@ bool CWinSystemWaylandEGLContext::CreateNewWindow(const std::string& name,
 
   m_nativeWindow = wayland::egl_window_t{GetMainSurface(), GetBufferSize().Width(), GetBufferSize().Height()};
 
-  BeginOutputPreparationSurfaceLifetime(
-      KODI::VIDEO::OutputSurfaceEncoding::SDR);
+  if (!BeginOutputPreparationSurfaceLifetime(
+          KODI::VIDEO::OutputSurfaceEncoding::SDR))
+  {
+    return false;
+  }
 
   // CWinSystemWayland::CreateNewWindow sets internal m_bufferSize
   // to the resolution that should be used for the initial surface size
@@ -269,8 +276,17 @@ bool CWinSystemWaylandEGLContext::CreateNewWindow(const std::string& name,
   }
 
   OnContextCreated();
-  PublishOutputPreparationSurfaceAvailable(
-      KODI::VIDEO::OutputSurfaceEncoding::SDR, false);
+  if (!PublishOutputPreparationSurfaceAvailable(
+          KODI::VIDEO::OutputSurfaceEncoding::SDR, false))
+  {
+    return false;
+  }
+  // The startup SDR surface is physically usable for application controls,
+  // but no video contract has yet qualified it for a decoded target.
+  m_outputPresentationAdmission.store(OutputPresentationAdmission::GUI_CONTROL,
+                                      std::memory_order_release);
+  CLog::Log(LOGINFO, "WAYLAND EGL: physical surface current admission=GUI_CONTROL encoding={} reason=startup",
+            static_cast<int>(KODI::VIDEO::OutputSurfaceEncoding::SDR));
 
   // Never enable the vsync of the EGL implementation, we handle that ourselves
   // in WinSystemWayland
@@ -288,6 +304,10 @@ bool CWinSystemWaylandEGLContext::DestroyWindow()
   if (!m_eglContext.DestroySurface())
     return false;
   static_cast<void>(m_outputPreparationSurfaceOwner.RetirePhysicalLifetime());
+  m_lastQualifiedSurfaceCommand.reset();
+  m_qualifiedPhysicalSurfaceLifetime.reset();
+  m_outputPresentationAdmission.store(OutputPresentationAdmission::NONE,
+                                      std::memory_order_release);
   m_nativeWindow = {};
 
   CompleteWaylandWindowDestruction();
@@ -304,6 +324,10 @@ bool CWinSystemWaylandEGLContext::DestroyWindowSystem()
 
   OnContextDestroying();
   static_cast<void>(m_outputPreparationSurfaceOwner.RetirePhysicalLifetime());
+  m_lastQualifiedSurfaceCommand.reset();
+  m_qualifiedPhysicalSurfaceLifetime.reset();
+  m_outputPresentationAdmission.store(OutputPresentationAdmission::NONE,
+                                      std::memory_order_release);
 
   ResetEglSurfaceCapabilities();
   const auto destroyStatus = m_eglContext.Destroy();
@@ -361,50 +385,334 @@ bool CWinSystemWaylandEGLContext::SetVideoOutput(const VideoPicture* videoPictur
 {
   const int bitDepth = videoPicture ? videoPicture->colorBits : 8;
   const int transfer = videoPicture ? videoPicture->color_transfer : AVCOL_TRC_UNSPECIFIED;
-  const bool hdr = transfer == AVCOL_TRC_SMPTE2084 || transfer == AVCOL_TRC_ARIB_STD_B67;
-  const auto surfaceEncoding = hdr ? KODI::VIDEO::OutputSurfaceEncoding::PQ
-                                   : KODI::VIDEO::OutputSurfaceEncoding::SDR;
+  CLog::Log(LOGINFO,
+            "WAYLAND EGL: SetVideoOutput bootstrap called, bitDepth={}, transfer={}", bitDepth,
+            transfer);
 
-  CLog::Log(LOGINFO, "WAYLAND EGL: SetVideoOutput called, bitDepth={}, transfer={}, hdr={}",
-            bitDepth, transfer, hdr ? "true" : "false");
-
-  const bool ok =
-      hdr ? m_eglContext.ChooseConfig(EGL_OPENGL_BIT, 0, true, 8)
-          : m_eglContext.ChooseConfig(EGL_OPENGL_BIT, 0, false, 8);
-
-  CLog::Log(LOGINFO, "WAYLAND EGL: {} ChooseConfig result={}", hdr ? "HDR" : "SDR",
-            ok ? "true" : "false");
-
-  if (!ok)
-    return false;
-
-  CLog::Log(LOGINFO, "WAYLAND EGL: recreating platform surface for {}", hdr ? "HDR" : "SDR");
-
-  if (!m_eglContext.DestroySurface())
-    return false;
-
-  BeginOutputPreparationSurfaceLifetime(surfaceEncoding);
-  QueueOutputAuthorityInvalidation(OutputAuthorityInvalidation::SURFACE_REPLACEMENT);
-
-  if (!m_eglContext.CreatePlatformSurface(
-          m_nativeWindow.c_ptr(),
-          reinterpret_cast<khronos_uintptr_t>(m_nativeWindow.c_ptr()),
-          hdr ? EGL_GL_COLORSPACE_BT2020_PQ_EXT : EGL_NONE))
+  std::scoped_lock lock(m_videoOutputSurfaceMutex);
+  const auto current = m_outputPreparationSurfaceOwner.GetSnapshot();
+  if (!current.IsValid() ||
+      current.facts.availability != KODI::VIDEO::OutputPreparationAvailability::AVAILABLE)
   {
-    CLog::Log(LOGERROR, "WAYLAND EGL: failed to create {} platform surface", hdr ? "HDR" : "SDR");
+    CLog::Log(LOGERROR,
+              "WAYLAND EGL: source bootstrap rejected without an available physical surface");
     return false;
   }
 
-  CLog::Log(LOGINFO, "WAYLAND EGL: recreated {} platform surface", hdr ? "HDR" : "SDR");
-
-  if (!m_eglContext.BindContext())
-  {
-    CLog::Log(LOGERROR, "WAYLAND EGL: failed to bind {} context", hdr ? "HDR" : "SDR");
-    return false;
-  }
-
-  PublishOutputPreparationSurfaceAvailable(surfaceEncoding, hdr);
+  // Configure precedes qualified output policy. It may observe source facts,
+  // but cannot select a physical SDR/PQ/HLG surface from them. Adopt the
+  // already-current startup surface; only a qualified command may replace it.
+  CLog::Log(LOGINFO,
+            "WAYLAND EGL: source bootstrap action=ADOPT_EXISTING encoding={} surfaceLifetime={}",
+            static_cast<int>(current.facts.encoding), current.publicationGeneration);
   return true;
+}
+
+void CWinSystemWaylandEGLContext::CompleteQualifiedVideoOutputActivation(
+    const KODI::VIDEO::OutputPresentationAuthorization& authorization)
+{
+  std::scoped_lock lock(m_videoOutputSurfaceMutex);
+  if (!m_lastQualifiedSurfaceCommand)
+    return;
+
+  const auto& command = *m_lastQualifiedSurfaceCommand;
+  const auto& expected = command.authorization;
+  const bool sameAuthorization =
+      authorization.owner == expected.owner &&
+      authorization.identity.epoch == expected.identity.epoch &&
+      authorization.identity.sequence == expected.identity.sequence &&
+      authorization.identity.timelineGeneration == expected.identity.timelineGeneration &&
+      authorization.handle.index == expected.handle.index &&
+      authorization.handle.generation == expected.handle.generation &&
+      authorization.rendererGeneration == expected.rendererGeneration &&
+      authorization.displayGeneration == expected.displayGeneration &&
+      authorization.settingsGeneration == expected.settingsGeneration;
+  if (!sameAuthorization)
+  {
+    CLog::Log(LOGWARNING,
+              "WAYLAND EGL: active-output completion rejected for a stale qualified surface command");
+    return;
+  }
+
+  const auto current = m_outputPreparationSurfaceOwner.GetSnapshot();
+  const auto decision =
+      ClassifyQualifiedOutputSurfaceTransition(command, current, m_lastQualifiedSurfaceCommand);
+  if (decision.status != QualifiedOutputSurfaceTransitionStatus::ACCEPTED)
+  {
+    CLog::Log(LOGWARNING,
+              "WAYLAND EGL: active-output completion rejected without the exact physical surface");
+    return;
+  }
+
+  m_outputPresentationAdmission.store(OutputPresentationAdmission::VIDEO_AND_GUI,
+                                      std::memory_order_release);
+  CLog::Log(LOGINFO,
+            "WAYLAND EGL: qualified output activation state=VIDEO_AND_GUI mailbox={} qualification={}",
+            command.mailboxGeneration, command.qualificationGeneration);
+}
+
+bool CWinSystemWaylandEGLContext::IsHdrSurfaceEncoding(
+    KODI::VIDEO::OutputSurfaceEncoding encoding)
+{
+  return encoding == KODI::VIDEO::OutputSurfaceEncoding::PQ ||
+         encoding == KODI::VIDEO::OutputSurfaceEncoding::HLG;
+}
+
+EGLint CWinSystemWaylandEGLContext::ResolveEglColorSpace(
+    KODI::VIDEO::OutputSurfaceEncoding encoding) const
+{
+  // EGL exposes a BT.2020 PQ colorspace extension but no standard HLG token.
+  // Wayland's exact image description remains the native HDR signal. Request
+  // the optional EGL PQ attribute only when both of its runtime extensions
+  // are advertised; Mesa commonly exposes KHR_gl_colorspace without the
+  // BT.2020-PQ value extension.
+  if (encoding == KODI::VIDEO::OutputSurfaceEncoding::PQ &&
+      m_eglContext.SupportsPlatformSurfaceColorSpace(EGL_GL_COLORSPACE_BT2020_PQ_EXT))
+  {
+    return EGL_GL_COLORSPACE_BT2020_PQ_EXT;
+  }
+  return EGL_NONE;
+}
+
+CWinSystemWaylandEGLContext::PhysicalSurfaceTransitionResult
+CWinSystemWaylandEGLContext::RecreateVideoOutputSurface(
+    KODI::VIDEO::OutputSurfaceEncoding encoding, const char* reason)
+{
+  const auto current = m_outputPreparationSurfaceOwner.GetSnapshot();
+  if (current.IsValid() &&
+      current.facts.availability == KODI::VIDEO::OutputPreparationAvailability::AVAILABLE &&
+      current.facts.encoding == encoding)
+  {
+    CLog::Log(LOGINFO,
+              "WAYLAND EGL: surface transition reason={} encoding={} action=ADOPT_EXISTING",
+              reason, static_cast<int>(encoding));
+    return PhysicalSurfaceTransitionResult::ADOPTED;
+  }
+
+  if (!current.IsValid() ||
+      current.facts.availability != KODI::VIDEO::OutputPreparationAvailability::AVAILABLE)
+  {
+    CLog::Log(LOGERROR,
+              "WAYLAND EGL: surface transition reason={} rejected without an available predecessor",
+              reason);
+    return PhysicalSurfaceTransitionResult::FAILED_BEFORE_REPLACEMENT;
+  }
+
+  const bool hdr = IsHdrSurfaceEncoding(encoding);
+  const bool ok = m_eglContext.ChooseConfig(EGL_OPENGL_BIT, 0, hdr, 8);
+  CLog::Log(LOGINFO,
+            "WAYLAND EGL: surface transition reason={} encoding={} chooseConfig={}", reason,
+            static_cast<int>(encoding), ok ? "true" : "false");
+  if (!ok)
+    return PhysicalSurfaceTransitionResult::FAILED_BEFORE_REPLACEMENT;
+
+  // A same-native-window Wayland EGL replacement is destructive. Close all
+  // presentation admission until either the exact predecessor is restored or
+  // the new lifetime has been published.
+  m_outputPresentationAdmission.store(OutputPresentationAdmission::NONE,
+                                      std::memory_order_release);
+
+  const auto replacement = m_eglContext.ReplacePlatformSurface(
+      m_nativeWindow.c_ptr(), reinterpret_cast<khronos_uintptr_t>(m_nativeWindow.c_ptr()),
+      ResolveEglColorSpace(encoding), hdr, ResolveEglColorSpace(current.facts.encoding),
+      IsHdrSurfaceEncoding(current.facts.encoding));
+  if (replacement == EGLPlatformSurfaceReplacementStatus::FAILED)
+  {
+    CLog::Log(LOGERROR,
+              "WAYLAND EGL: failed to create contract surface reason={} encoding={}", reason,
+              static_cast<int>(encoding));
+    return PhysicalSurfaceTransitionResult::FAILED_AFTER_REPLACEMENT;
+  }
+
+  const auto activeEncoding = replacement == EGLPlatformSurfaceReplacementStatus::RESTORED
+                                  ? current.facts.encoding
+                                  : encoding;
+  const bool activeHdr = IsHdrSurfaceEncoding(activeEncoding);
+
+  // A replacement (including a successful restore) is current before this
+  // point. Publish its physical lifetime before invalidating the old output
+  // authority: the invalidation fanout reissues the exact successor
+  // synchronously/asynchronously, and that successor must observe this new
+  // surface fact rather than the retired lifetime.
+  if (!BeginOutputPreparationSurfaceLifetime(activeEncoding))
+    return PhysicalSurfaceTransitionResult::FAILED_AFTER_REPLACEMENT;
+
+  if (!PublishOutputPreparationSurfaceAvailable(activeEncoding, activeHdr))
+  {
+    // The EGL surface is current but cannot be made an authoritative output
+    // lifetime. The caller revokes the predecessor after releasing the EGL
+    // mutex so the production invalidation callback cannot re-enter this
+    // physical transition while it is still locked.
+    return PhysicalSurfaceTransitionResult::FAILED_AFTER_REPLACEMENT;
+  }
+  m_outputPresentationAdmission.store(OutputPresentationAdmission::GUI_CONTROL,
+                                      std::memory_order_release);
+  CLog::Log(LOGINFO,
+            "WAYLAND EGL: physical surface current admission=GUI_CONTROL encoding={} reason={}",
+            static_cast<int>(activeEncoding), reason);
+  OnVideoOutputSurfaceRecreated(activeEncoding);
+  return replacement == EGLPlatformSurfaceReplacementStatus::RESTORED
+             ? PhysicalSurfaceTransitionResult::RESTORED
+             : PhysicalSurfaceTransitionResult::REPLACED;
+}
+
+QualifiedOutputSurfaceTransitionStatus
+CWinSystemWaylandEGLContext::TransitionQualifiedOutputSurface(
+    const KODI::VIDEO::CurrentOutputAuthorizationCommand& command)
+{
+  const auto resultName = [](QualifiedOutputSurfaceTransitionStatus result)
+  {
+    switch (result)
+    {
+      case QualifiedOutputSurfaceTransitionStatus::ACCEPTED:
+        return "ACCEPTED";
+      case QualifiedOutputSurfaceTransitionStatus::PENDING:
+        return "PENDING";
+      case QualifiedOutputSurfaceTransitionStatus::REJECTED:
+        return "REJECTED";
+      case QualifiedOutputSurfaceTransitionStatus::STALE:
+        return "STALE";
+    }
+    return "INVALID";
+  };
+  const auto logResult = [&command, &resultName](QualifiedOutputSurfaceTransitionStatus result,
+                                                 const char* reason)
+  {
+    CLog::Log(LOGINFO,
+              "WAYLAND EGL: PHYSICAL-RESULT status={} reason={} mailbox={} qualification={}",
+              resultName(result), reason, command.mailboxGeneration,
+              command.qualificationGeneration);
+    return result;
+  };
+
+  CLog::Log(LOGINFO,
+            "WAYLAND EGL: PHYSICAL-HANDOFF_ENTER mailbox={} qualification={}",
+            command.mailboxGeneration, command.qualificationGeneration);
+  if (!command.IsTransportValid())
+    return logResult(QualifiedOutputSurfaceTransitionStatus::REJECTED, "INVALID_COMMAND");
+
+  CLog::Log(LOGINFO, "WAYLAND EGL: PHYSICAL-LOCK_WAIT mutex=video-output-surface mailbox={} qualification={}",
+            command.mailboxGeneration, command.qualificationGeneration);
+  std::unique_lock lock(m_videoOutputSurfaceMutex);
+  CLog::Log(LOGINFO,
+            "WAYLAND EGL: PHYSICAL-LOCK_ACQUIRED mutex=video-output-surface mailbox={} qualification={}",
+            command.mailboxGeneration, command.qualificationGeneration);
+  const auto current = m_outputPreparationSurfaceOwner.GetSnapshot();
+  const auto admission = m_outputPresentationAdmission.load(std::memory_order_acquire);
+  CLog::Log(LOGINFO,
+            "WAYLAND EGL: PHYSICAL-PRECHECK mailbox={} qualification={} surfaceLifetime={} "
+            "encoding={} availability={} admission={}",
+            command.mailboxGeneration, command.qualificationGeneration,
+            current.publicationGeneration, static_cast<int>(current.facts.encoding),
+            static_cast<int>(current.facts.availability), static_cast<int>(admission));
+  const auto decision = ClassifyQualifiedOutputSurfaceTransition(
+      command, current, m_lastQualifiedSurfaceCommand);
+  if (!decision.requiredEncoding)
+    return logResult(decision.status, "NO_QUALIFIED_ENCODING");
+
+  if (decision.status == QualifiedOutputSurfaceTransitionStatus::STALE ||
+      decision.status == QualifiedOutputSurfaceTransitionStatus::REJECTED)
+  {
+    return logResult(decision.status, "TRANSITION_PRECHECK");
+  }
+
+  if (decision.status == QualifiedOutputSurfaceTransitionStatus::ACCEPTED)
+  {
+    if (m_qualifiedPhysicalSurfaceLifetime &&
+        m_qualifiedPhysicalSurfaceLifetime->successorState ==
+            QualifiedOutputSurfaceSuccessorState::AWAITING_EXACT_SUCCESSOR)
+    {
+      const auto alreadyCurrent = ClassifyQualifiedOutputSurfaceAlreadyCurrent(
+          command, current, *m_qualifiedPhysicalSurfaceLifetime, admission);
+      if (alreadyCurrent != QualifiedOutputSurfaceAlreadyCurrentStatus::ACCEPTED)
+      {
+        const auto result = alreadyCurrent == QualifiedOutputSurfaceAlreadyCurrentStatus::STALE
+                                ? QualifiedOutputSurfaceTransitionStatus::STALE
+                                : QualifiedOutputSurfaceTransitionStatus::REJECTED;
+        return logResult(result, "ALREADY_CURRENT_MISMATCH");
+      }
+
+      CLog::Log(LOGINFO,
+                "WAYLAND EGL: PHYSICAL-ALREADY_CURRENT mailbox={} qualification={} "
+                "surfaceLifetime={} encoding={} action=ADOPT_EXACT_SUCCESSOR",
+                command.mailboxGeneration, command.qualificationGeneration,
+                current.publicationGeneration, static_cast<int>(current.facts.encoding));
+      m_lastQualifiedSurfaceCommand = command;
+      m_qualifiedPhysicalSurfaceLifetime->successorState =
+          QualifiedOutputSurfaceSuccessorState::ADOPTED;
+      return logResult(QualifiedOutputSurfaceTransitionStatus::ACCEPTED, "ALREADY_CURRENT");
+    }
+
+    // Existing startup SDR and an already-adopted physical lifetime may be
+    // accepted without EGL mutation. A replacement successor cannot take this
+    // path until it has passed the exact lifetime validation above.
+    m_lastQualifiedSurfaceCommand = command;
+    return logResult(QualifiedOutputSurfaceTransitionStatus::ACCEPTED,
+                     "CURRENT_PHYSICAL_CONTRACT");
+  }
+
+  CLog::Log(LOGINFO,
+            "WAYLAND EGL: qualified surface transition state=RESERVED mailbox={} qualification={} "
+            "from={} to={}",
+            command.mailboxGeneration, command.qualificationGeneration,
+            static_cast<int>(current.facts.encoding), static_cast<int>(*decision.requiredEncoding));
+  // A new destructive transaction invalidates any older successor-adoption
+  // record before the old EGL lifetime can change. A failed transaction cannot
+  // later let a stale successor adopt an obsolete physical publication.
+  m_qualifiedPhysicalSurfaceLifetime.reset();
+  const auto transition =
+      RecreateVideoOutputSurface(*decision.requiredEncoding, "qualified-output-contract");
+  if (transition == PhysicalSurfaceTransitionResult::FAILED_BEFORE_REPLACEMENT ||
+      transition == PhysicalSurfaceTransitionResult::FAILED_AFTER_REPLACEMENT ||
+      transition == PhysicalSurfaceTransitionResult::RESTORED)
+  {
+    const bool surfaceLifetimeChanged =
+        transition == PhysicalSurfaceTransitionResult::FAILED_AFTER_REPLACEMENT ||
+        transition == PhysicalSurfaceTransitionResult::RESTORED;
+    if (transition == PhysicalSurfaceTransitionResult::FAILED_BEFORE_REPLACEMENT ||
+        transition == PhysicalSurfaceTransitionResult::FAILED_AFTER_REPLACEMENT)
+      m_outputPresentationAdmission.store(OutputPresentationAdmission::NONE,
+                                          std::memory_order_release);
+    if (transition == PhysicalSurfaceTransitionResult::RESTORED)
+      OnVideoOutputTransitionRejected(KODI::VIDEO::OutputSurfaceEncoding::SDR);
+    lock.unlock();
+    if (surfaceLifetimeChanged)
+      QueueOutputAuthorityInvalidation(OutputAuthorityInvalidation::SURFACE_REPLACEMENT);
+    return logResult(QualifiedOutputSurfaceTransitionStatus::REJECTED, "REPLACEMENT_FAILED");
+  }
+
+  const auto replacementSurface = m_outputPreparationSurfaceOwner.GetSnapshot();
+  if (transition != PhysicalSurfaceTransitionResult::REPLACED || !replacementSurface.IsValid() ||
+      replacementSurface.facts.availability !=
+          KODI::VIDEO::OutputPreparationAvailability::AVAILABLE ||
+      replacementSurface.facts.encoding != *decision.requiredEncoding ||
+      !AllowsGuiPresentation(m_outputPresentationAdmission.load(std::memory_order_acquire)))
+  {
+    m_outputPresentationAdmission.store(OutputPresentationAdmission::NONE,
+                                        std::memory_order_release);
+    lock.unlock();
+    if (transition == PhysicalSurfaceTransitionResult::REPLACED)
+      QueueOutputAuthorityInvalidation(OutputAuthorityInvalidation::SURFACE_REPLACEMENT);
+    return logResult(QualifiedOutputSurfaceTransitionStatus::REJECTED,
+                     "REPLACEMENT_PUBLICATION_INVALID");
+  }
+
+  m_lastQualifiedSurfaceCommand = command;
+  m_qualifiedPhysicalSurfaceLifetime =
+      QualifiedOutputSurfaceLifetime{command, replacementSurface.publicationGeneration,
+                                     replacementSurface.facts.encoding,
+                                     QualifiedOutputSurfaceSuccessorState::AWAITING_EXACT_SUCCESSOR};
+
+  // The actual Wayland invalidation handler is allowed to synchronously build,
+  // submit, and drain the exact successor. It re-enters this function through
+  // the qualified-surface transition handler, so publication must occur only
+  // after the non-recursive physical-surface mutex is released.
+  lock.unlock();
+  if (transition == PhysicalSurfaceTransitionResult::REPLACED)
+    QueueOutputAuthorityInvalidation(OutputAuthorityInvalidation::SURFACE_REPLACEMENT);
+
+  return logResult(QualifiedOutputSurfaceTransitionStatus::PENDING,
+                   "REPLACED_AWAITING_EXACT_SUCCESSOR");
 }
 
 CSizeInt CWinSystemWaylandEGLContext::GetNativeWindowAttachedSize()
@@ -426,29 +734,47 @@ void CWinSystemWaylandEGLContext::SetContextSize(CSizeInt size)
 
 void CWinSystemWaylandEGLContext::PresentFrame(bool rendered)
 {
-  PrepareFramePresentation();
-
-  if (rendered)
   {
-    if (!m_eglContext.TrySwapBuffers())
+    // The physical lock covers the EGL present operation itself. It must end
+    // before FinishFramePresentation(), whose message pump can invoke the
+    // SURFACE_REPLACEMENT handler and synchronously re-enter qualified
+    // physical admission on this same thread.
+    std::scoped_lock lock(m_videoOutputSurfaceMutex);
+    const auto admission = m_outputPresentationAdmission.load(std::memory_order_acquire);
+    if (!AllowsGuiPresentation(admission))
     {
-      // For now we just hard fail if this fails
-      // Theoretically, EGL_CONTEXT_LOST could be handled, but it needs to be checked
-      // whether egl implementations actually use it (mesa does not)
-      CEGLUtils::Log(LOGERROR, "eglSwapBuffers failed");
-      throw std::runtime_error("eglSwapBuffers failed");
+      CLog::Log(LOGERROR,
+                "WAYLAND EGL: presentation unavailable while no physical surface lifetime is current");
+      return;
     }
-    // eglSwapBuffers() (hopefully) calls commit on the surface and flushes
-    // ... well mesa does anyway
-  }
-  else
-  {
-    // For presentation feedback: Get notification of the next vblank even
-    // when contents did not change
-    GetMainSurface().commit();
-    // Make sure it reaches the compositor
-    GetConnection()->GetDisplay().flush();
+
+    PrepareFramePresentation();
+
+    if (rendered)
+    {
+      if (!m_eglContext.TrySwapBuffers())
+      {
+        // For now we just hard fail if this fails
+        // Theoretically, EGL_CONTEXT_LOST could be handled, but it needs to be checked
+        // whether egl implementations actually use it (mesa does not)
+        CEGLUtils::Log(LOGERROR, "eglSwapBuffers failed");
+        throw std::runtime_error("eglSwapBuffers failed");
+      }
+      // eglSwapBuffers() (hopefully) calls commit on the surface and flushes
+      // ... well mesa does anyway
+    }
+    else
+    {
+      // For presentation feedback: Get notification of the next vblank even
+      // when contents did not change
+      GetMainSurface().commit();
+      // Make sure it reaches the compositor
+      GetConnection()->GetDisplay().flush();
+    }
   }
 
+  // This may dispatch arbitrary output-authority callbacks. In particular a
+  // replacement successor re-enters TransitionQualifiedOutputSurface(), so no
+  // physical EGL mutex may be held across it.
   FinishFramePresentation();
 }

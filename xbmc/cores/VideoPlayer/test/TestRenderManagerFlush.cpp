@@ -7,9 +7,12 @@
  */
 
 #include <type_traits>
+#include "ServiceBroker.h"
 #include "cores/VideoPlayer/VideoRenderers/HwDecRender/DRMPRIMEFlush.h"
+#include "cores/VideoPlayer/VideoPlayer.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderManager.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderFlushTransaction.h"
+#include "windowing/WinSystem.h"
 
 #include <future>
 #include <limits>
@@ -34,6 +37,66 @@ protected:
   void UpdateGuiRender(bool) override {}
   void UpdateVideoRender(bool) override {}
   CVideoSettings GetVideoSettings() const override { return {}; }
+};
+
+class CRecordingOutputCommandWinSystem final : public CWinSystemBase
+{
+public:
+  bool CreateNewWindow(const std::string&, bool, RESOLUTION_INFO&) override { return true; }
+  bool ResizeWindow(int, int, int, int) override { return true; }
+  bool SetFullScreen(bool, RESOLUTION_INFO&, bool) override { return true; }
+  void Register(IDispResource*) override {}
+  void Unregister(IDispResource*) override {}
+  DisplayCapabilityQuery QueryDisplayCapabilities() const override { return {}; }
+  KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus
+  SubmitCurrentOutputAuthorizationCommandWithStatus(
+      const KODI::VIDEO::CurrentOutputAuthorizationCommand& command) override
+  {
+    commands.push_back(command);
+    return accept ? deliveryStatus
+                  : KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus::REJECTED;
+  }
+  KODI::CSignalRegistration RegisterOnOutputAuthorityInvalidation(
+      const OutputAuthorityInvalidationHandler& handler) override
+  {
+    return outputAuthorityInvalidationHandlers.Register(handler);
+  }
+  void EmitOutputAuthorityInvalidation(OutputAuthorityInvalidation event)
+  {
+    outputAuthorityInvalidationHandlers.Invoke(event);
+  }
+
+  bool accept{true};
+  KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus deliveryStatus{
+      KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus::ACCEPTED};
+  std::vector<KODI::VIDEO::CurrentOutputAuthorizationCommand> commands;
+
+private:
+  KODI::CSignalHandlerList<OutputAuthorityInvalidationHandler> outputAuthorityInvalidationHandlers;
+};
+
+class CVideoPlayerAuthorityRouterProbe final : public CVideoPlayer
+{
+public:
+  static void Dispatch(CRenderManager& renderManager,
+                       CWinSystemBase::OutputAuthorityInvalidation event)
+  {
+    DispatchOutputAuthorityInvalidation(renderManager, event);
+  }
+};
+
+class CScopedWinSystemRegistration final
+{
+public:
+  explicit CScopedWinSystemRegistration(CWinSystemBase* replacement)
+      : m_previous(CServiceBroker::GetWinSystem())
+  {
+    CServiceBroker::RegisterWinSystem(replacement);
+  }
+  ~CScopedWinSystemRegistration() { CServiceBroker::RegisterWinSystem(m_previous); }
+
+private:
+  CWinSystemBase* m_previous;
 };
 
 class CTestSubmissionRenderer final : public CBaseRenderer
@@ -197,6 +260,13 @@ public:
       outputPreparationTargetSnapshotObserver();
     return outputPreparationTargetSnapshot;
   }
+  void PrepareQualifiedOutputRenderTarget(const RenderFrameHandle& handle) override
+  {
+    ++qualifiedOutputTargetPreparationCalls;
+    preparedQualifiedOutputTargetHandle = handle;
+    if (qualifiedOutputTargetPreparationObserver)
+      qualifiedOutputTargetPreparationObserver(handle);
+  }
   bool RenderCapture(int, CRenderCapture*) override { return false; }
   bool ConfigChanged(const VideoPicture&) override
   {
@@ -224,9 +294,12 @@ public:
   int submissionCalls{0};
   int qualifiedSubmissionCalls{0};
   int renderUpdateCalls{0};
+  int qualifiedOutputTargetPreparationCalls{0};
   mutable int outputPreparationTargetSnapshotReads{0};
   std::function<void()> renderUpdateObserver;
+  std::function<void(const RenderFrameHandle&)> qualifiedOutputTargetPreparationObserver;
   mutable std::function<void()> outputPreparationTargetSnapshotObserver;
+  RenderFrameHandle preparedQualifiedOutputTargetHandle;
   KODI::VIDEO::VideoRenderTargetPreparationProducerSnapshot
       outputPreparationTargetSnapshot;
   std::optional<KODI::VIDEO::VideoColorRenderRequest> submittedColorRequest;
@@ -1601,6 +1674,13 @@ public:
       const CRenderManager::PresentationFrame& frame)
   {
     manager.CollectOutputPreparationProducerSnapshotsAfterRender(frame);
+  }
+
+  static void PrepareQualifiedOutputTargetWhileVideoBlocked(
+      CRenderManager& manager,
+      const CRenderManager::PresentationFrame& frame)
+  {
+    manager.PrepareQualifiedOutputTargetWhileVideoBlocked(frame);
   }
 
   static void PublishOutputPreparationProducerSnapshotsAfterRender(
@@ -7365,10 +7445,107 @@ TEST(TestRenderManagerOutputShadow, SurfaceReplacementRevokesOutputWithoutRetiri
   clock.SetTimelineGeneration(1);
   CRenderManager manager(clock, nullptr);
   const auto frame = AuthorizeCurrentOutputForRevocationTest(manager, 710);
+  CRecordingOutputCommandWinSystem winSystem;
+  CScopedWinSystemRegistration registeredWinSystem(&winSystem);
 
   manager.NotifySurfaceReplacement();
 
+  // The replacement invalidation is drained before the exact successor is
+  // published. The successor must then be consumed immediately; it may lack
+  // adapter preparation, but its immutable transport is current for later
+  // exact producer collection.
+  const auto successor = CTestRenderManagerFlushAccess::ShadowCurrentCommand(manager);
+  ASSERT_TRUE(successor);
+  EXPECT_GT(successor->mailboxGeneration, 1U);
+  EXPECT_GT(successor->qualificationGeneration, 1U);
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::ShadowAuthorization(manager));
+  EXPECT_EQ(CTestRenderManagerFlushAccess::OutputShadowPendingCount(manager), 0U);
+  ASSERT_EQ(winSystem.commands.size(), 1U);
+  EXPECT_EQ(winSystem.commands.front().mailboxGeneration, successor->mailboxGeneration);
+  EXPECT_EQ(winSystem.commands.front().qualificationGeneration,
+            successor->qualificationGeneration);
+  EXPECT_EQ(winSystem.commands.front().authorization.owner, successor->authorization.owner);
+  EXPECT_EQ(winSystem.commands.front().authorization.identity.epoch,
+            successor->authorization.identity.epoch);
+  EXPECT_EQ(winSystem.commands.front().authorization.identity.sequence,
+            successor->authorization.identity.sequence);
+  EXPECT_EQ(winSystem.commands.front().authorization.identity.timelineGeneration,
+            successor->authorization.identity.timelineGeneration);
+  EXPECT_EQ(winSystem.commands.front().authorization.handle.index,
+            successor->authorization.handle.index);
+  EXPECT_EQ(winSystem.commands.front().authorization.handle.generation,
+            successor->authorization.handle.generation);
+  EXPECT_EQ(winSystem.commands.front().authorization.rendererGeneration,
+            successor->authorization.rendererGeneration);
+  EXPECT_EQ(winSystem.commands.front().authorization.displayGeneration,
+            successor->authorization.displayGeneration);
+  EXPECT_EQ(winSystem.commands.front().authorization.settingsGeneration,
+            successor->authorization.settingsGeneration);
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsCurrent(manager, frame.handle));
+}
+
+TEST(TestRenderManagerOutputShadow, SurfaceReplacementDoesNotCreateShadowSuccessBeforeHandoff)
+{
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CRenderManager manager(clock, nullptr);
+  const auto frame = AuthorizeCurrentOutputForRevocationTest(manager, 711);
+  CRecordingOutputCommandWinSystem winSystem;
+  winSystem.accept = false;
+  CScopedWinSystemRegistration registeredWinSystem(&winSystem);
+
+  manager.NotifySurfaceReplacement();
+
+  ASSERT_EQ(winSystem.commands.size(), 1U);
   EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowAuthorization(manager));
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowCurrentCommand(manager));
+  EXPECT_EQ(CTestRenderManagerFlushAccess::OutputShadowPendingCount(manager), 1U);
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsCurrent(manager, frame.handle));
+}
+
+TEST(TestRenderManagerOutputShadow, SurfaceReplacementProductionSignalDispatchesExactSuccessor)
+{
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CRenderManager manager(clock, nullptr);
+  const auto frame = AuthorizeCurrentOutputForRevocationTest(manager, 712);
+  CRecordingOutputCommandWinSystem winSystem;
+  CScopedWinSystemRegistration registeredWinSystem(&winSystem);
+  auto registration = winSystem.RegisterOnOutputAuthorityInvalidation(
+      [&manager](CWinSystemBase::OutputAuthorityInvalidation event)
+      { CVideoPlayerAuthorityRouterProbe::Dispatch(manager, event); });
+
+  // This is the production signal route used by CVideoPlayer's Wayland
+  // registration, not a direct test-only call to NotifySurfaceReplacement.
+  winSystem.EmitOutputAuthorityInvalidation(
+      CWinSystemBase::OutputAuthorityInvalidation::SURFACE_REPLACEMENT);
+
+  const auto successor = CTestRenderManagerFlushAccess::ShadowCurrentCommand(manager);
+  ASSERT_TRUE(successor);
+  ASSERT_EQ(winSystem.commands.size(), 1U);
+  EXPECT_EQ(winSystem.commands.front().mailboxGeneration, successor->mailboxGeneration);
+  EXPECT_EQ(winSystem.commands.front().qualificationGeneration,
+            successor->qualificationGeneration);
+  EXPECT_EQ(CTestRenderManagerFlushAccess::OutputShadowPendingCount(manager), 0U);
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsCurrent(manager, frame.handle));
+}
+
+TEST(TestRenderManagerOutputShadow, SurfaceReplacementPendingHandoffStillDrainsExactSuccessor)
+{
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CRenderManager manager(clock, nullptr);
+  const auto frame = AuthorizeCurrentOutputForRevocationTest(manager, 713);
+  CRecordingOutputCommandWinSystem winSystem;
+  winSystem.deliveryStatus =
+      KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus::PENDING;
+  CScopedWinSystemRegistration registeredWinSystem(&winSystem);
+
+  manager.NotifySurfaceReplacement();
+
+  ASSERT_EQ(winSystem.commands.size(), 1U);
+  EXPECT_EQ(CTestRenderManagerFlushAccess::OutputShadowPendingCount(manager), 0U);
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::ShadowCurrentCommand(manager));
   EXPECT_TRUE(CTestRenderManagerFlushAccess::IsCurrent(manager, frame.handle));
 }
 
@@ -7384,6 +7561,8 @@ TEST(TestRenderManagerOutputImageDescriptionPreparation,
   ASSERT_TRUE(CTestRenderManagerFlushAccess::PublishOutputAuthorization(manager, frame, 1));
   const auto first = CTestRenderManagerFlushAccess::LatestOutputAuthorizationCommand(manager);
   ASSERT_TRUE(first);
+  CRecordingOutputCommandWinSystem winSystem;
+  CScopedWinSystemRegistration registeredWinSystem(&winSystem);
 
   auto platform = std::make_shared<CRecordingOutputImageDescriptionPreparationPlatform>();
   manager.SetOutputImageDescriptionPreparationPlatform(platform);
@@ -7396,8 +7575,12 @@ TEST(TestRenderManagerOutputImageDescriptionPreparation,
   // preparation and output-shadow lifetimes are replaced.
   manager.NotifySurfaceReplacement();
 
-  const auto successor = CTestRenderManagerFlushAccess::LatestOutputAuthorizationCommand(manager);
+  const auto successor = CTestRenderManagerFlushAccess::ShadowCurrentCommand(manager);
   ASSERT_TRUE(successor);
+  ASSERT_EQ(winSystem.commands.size(), 1U);
+  EXPECT_EQ(winSystem.commands.front().mailboxGeneration, successor->mailboxGeneration);
+  EXPECT_EQ(winSystem.commands.front().qualificationGeneration,
+            successor->qualificationGeneration);
   EXPECT_GT(successor->mailboxGeneration, first->mailboxGeneration);
   EXPECT_GT(successor->qualificationGeneration, first->qualificationGeneration);
   EXPECT_EQ(successor->authorization.owner, first->authorization.owner);
@@ -7663,7 +7846,8 @@ TEST(TestRenderManagerOutputShadow, FlushTimelineAndReplacementInvalidateUndrain
   }
 }
 
-TEST(TestRenderManagerOutputShadow, ReplacementObservesOnlyNewestCurrentAuthorization)
+TEST(TestRenderManagerOutputShadow,
+     EquivalentFrameReplacementRetainsStablePhysicalOutputAuthorization)
 {
   CDVDClock clock;
   clock.SetTimelineGeneration(1);
@@ -7694,16 +7878,10 @@ TEST(TestRenderManagerOutputShadow, ReplacementObservesOnlyNewestCurrentAuthoriz
   const auto replacement = CTestRenderManagerFlushAccess::ApplyValidatedSchedulerDecision(
       manager, *snapshot, decision);
   ASSERT_EQ(replacement.result, CTestRenderManagerFlushAccess::Applied());
-  ASSERT_TRUE(replacement.revocation);
-  EXPECT_EQ(replacement.revocation->event,
-            KODI::VIDEO::VideoAuthorityRevocationEvent::NEWER_OUTPUT_AUTHORIZATION);
-  EXPECT_EQ(replacement.revocation->scopes,
-            KODI::VIDEO::VideoAuthorityRevocationScope::CURRENT_OUTPUT |
-                KODI::VIDEO::VideoAuthorityRevocationScope::OUTPUT_SHADOW |
-                KODI::VIDEO::VideoAuthorityRevocationScope::OUTPUT_TRANSITION);
+  EXPECT_FALSE(replacement.revocation);
 
   ASSERT_TRUE(CTestRenderManagerFlushAccess::ShadowAuthorization(manager));
-  EXPECT_EQ(CTestRenderManagerFlushAccess::ShadowAuthorization(manager)->handle, second.handle);
+  EXPECT_EQ(CTestRenderManagerFlushAccess::ShadowAuthorization(manager)->handle, first.handle);
   EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowHasActive(manager));
 }
 
@@ -10720,6 +10898,10 @@ TEST(TestRenderManagerOutputPreparation,
       CTestRenderManagerFlushAccess::ApplySchedulerDecision(
           manager, *scheduler, decision),
       CTestRenderManagerFlushAccess::Applied());
+  const auto stableOutputAuthority =
+      CTestRenderManagerFlushAccess::ShadowCurrentCommand(manager);
+  ASSERT_TRUE(stableOutputAuthority);
+  EXPECT_EQ(stableOutputAuthority->authorization.identity.sequence, first.identity.sequence);
 
   const auto producer = MakeStage6ProducerSnapshots();
   const uint64_t collectorGeneration =
@@ -10806,6 +10988,46 @@ TEST(TestRenderManagerOutputPreparation,
       CTestRenderManagerFlushAccess::StoredRenderTargetPreparationPublication(manager);
   ASSERT_TRUE(target);
   EXPECT_EQ(target->identity.sequence, frame.identity.sequence);
+  EXPECT_EQ(target->handle, frame.handle);
+  EXPECT_EQ(target->executionContextGeneration,
+            producer.target.facts.executionContextGeneration);
+
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr));
+}
+
+TEST(TestRenderManagerOutputPreparation,
+     BlockedVideoProductionPathPreparesExactTargetBeforeCollectingIt)
+{
+  using namespace KODI::VIDEO;
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CRenderManager manager(clock, nullptr);
+  const auto frame = ConfigureStage4ACurrent(manager, 88345);
+  const auto producer = MakeStage6ProducerSnapshots();
+
+  CTestSubmissionRenderer renderer(
+      RendererSubmissionStatus::ACCEPTED,
+      RendererSubmissionCapacity::AVAILABLE);
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer));
+  renderer.qualifiedOutputTargetPreparationObserver =
+      [&](const RenderFrameHandle& handle)
+      {
+        EXPECT_EQ(handle, frame.handle);
+        renderer.outputPreparationTargetSnapshot = producer.target;
+      };
+
+  CTestRenderManagerFlushAccess::PrepareQualifiedOutputTargetWhileVideoBlocked(manager, frame);
+
+  EXPECT_EQ(renderer.qualifiedOutputTargetPreparationCalls, 1);
+  EXPECT_EQ(renderer.preparedQualifiedOutputTargetHandle, frame.handle);
+  EXPECT_EQ(renderer.renderUpdateCalls, 0);
+  EXPECT_EQ(renderer.outputPreparationTargetSnapshotReads, 1);
+  const auto target =
+      CTestRenderManagerFlushAccess::StoredRenderTargetPreparationPublication(manager);
+  ASSERT_TRUE(target);
+  EXPECT_EQ(target->identity.epoch, frame.identity.epoch);
+  EXPECT_EQ(target->identity.sequence, frame.identity.sequence);
+  EXPECT_EQ(target->identity.timelineGeneration, frame.identity.timelineGeneration);
   EXPECT_EQ(target->handle, frame.handle);
   EXPECT_EQ(target->executionContextGeneration,
             producer.target.facts.executionContextGeneration);
@@ -11001,6 +11223,11 @@ TEST(TestRenderManagerOutputImageDescriptionPreparation,
           manager, *scheduler, decision),
       CTestRenderManagerFlushAccess::Applied());
 
+  const auto stableOutputAuthority =
+      CTestRenderManagerFlushAccess::ShadowCurrentCommand(manager);
+  ASSERT_TRUE(stableOutputAuthority);
+  EXPECT_EQ(stableOutputAuthority->authorization.identity.sequence, first.identity.sequence);
+
   auto platform =
       std::make_shared<CRecordingOutputImageDescriptionPreparationPlatform>();
   manager.SetOutputImageDescriptionPreparationPlatform(platform);
@@ -11029,8 +11256,8 @@ TEST(TestRenderManagerOutputImageDescriptionPreparation,
       CTestRenderManagerFlushAccess::StoredRenderTargetSemanticGeneration(manager);
 
   // Replace the current frame with one carrying the same output policy and the
-  // same physical surface/target facts. NEWER_OUTPUT_AUTHORIZATION remains a
-  // real stale-authority barrier; this test does not weaken that revocation.
+  // same physical surface/target facts. Its dynamic payload remains exact to
+  // the renderer, but it must not revoke stable physical-output authority.
   auto secondSource = firstSource;
   secondSource.dynamicMetadata.hdr10Plus.payload = {4, 5, 6, 7};
   const auto second = CTestRenderManagerFlushAccess::MakeFrame(
@@ -11054,8 +11281,17 @@ TEST(TestRenderManagerOutputImageDescriptionPreparation,
           manager);
   ASSERT_EQ(secondCollectorGeneration, firstCollectorGeneration);
 
-  // The NEWER shadow transition itself must not dispatch command #2 while the
-  // collector still contains the previous frame's exact render-target qualification.
+  const auto retainedOutputAuthority =
+      CTestRenderManagerFlushAccess::ShadowCurrentCommand(manager);
+  ASSERT_TRUE(retainedOutputAuthority);
+  EXPECT_EQ(retainedOutputAuthority->mailboxGeneration,
+            stableOutputAuthority->mailboxGeneration);
+  EXPECT_EQ(retainedOutputAuthority->qualificationGeneration,
+            stableOutputAuthority->qualificationGeneration);
+  EXPECT_EQ(retainedOutputAuthority->authorization.identity.sequence, first.identity.sequence);
+
+  // The physical tuple remains stable while the collector moves its exact
+  // per-frame render-target qualification to the second frame.
   ASSERT_EQ(platform->commands.size(), 1U);
 
   auto secondPublications = MakeStage4APublications(second);
@@ -11246,7 +11482,7 @@ TEST(TestRenderManagerOutputImageDescriptionPreparation,
 }
 
 TEST(TestRenderManagerOutputImageDescriptionPreparation,
-     DirectHdrSignalRejectsStaleAuthorizationAndSurface)
+     DirectHdrSignalUsesStableOutputAuthorityAcrossFrameAdvance)
 {
   using namespace KODI::VIDEO;
 
@@ -11278,7 +11514,8 @@ TEST(TestRenderManagerOutputImageDescriptionPreparation,
               CTestRenderManagerFlushAccess::OutputPreparationCollectorGeneration(manager))
           .status,
       OutputPreparationPublicationStatus::PUBLISHED);
-  EXPECT_TRUE(platform->commands.empty());
+  ASSERT_EQ(platform->commands.size(), 1U);
+  EXPECT_EQ(platform->commands.front().authorization.identity.sequence, first.identity.sequence);
 
   ASSERT_TRUE(CTestRenderManagerFlushAccess::PublishOutputAuthorization(manager, second, 1));
   auto unavailableSurface = publications.surface;
@@ -11291,7 +11528,7 @@ TEST(TestRenderManagerOutputImageDescriptionPreparation,
               CTestRenderManagerFlushAccess::OutputPreparationCollectorGeneration(manager))
           .status,
       OutputPreparationPublicationStatus::PUBLISHED);
-  EXPECT_TRUE(platform->commands.empty());
+  EXPECT_EQ(platform->commands.size(), 1U);
 
   manager.SetOutputImageDescriptionPreparationPlatform({});
 }

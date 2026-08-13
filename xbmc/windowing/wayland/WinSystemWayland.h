@@ -108,6 +108,9 @@ public:
   GetSurfaceActivationMailboxAuthorityTarget() override;
   void SubmitSurfaceActivationAuthorization(
       const KODI::VIDEO::OutputPresentationAuthorization& authorization) override;
+  [[nodiscard]] KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus
+  SubmitCurrentOutputAuthorizationCommandWithStatus(
+      const KODI::VIDEO::CurrentOutputAuthorizationCommand& command) override;
   [[nodiscard]] bool SubmitCurrentOutputAuthorizationCommand(
       const KODI::VIDEO::CurrentOutputAuthorizationCommand& command) override;
   void SetCanonicalIdleSdrSuccessorCompletionHandler(
@@ -170,9 +173,13 @@ protected:
       const KODI::VIDEO::GuiCompositeResourceIdentity& resource);
   [[nodiscard]] KODI::VIDEO::GuiCompositeParticipantStatus RevokeGuiCompositeCandidate(
       const KODI::VIDEO::GuiCompositeParticipantCandidate& candidate);
-  [[nodiscard]] bool SubmitCurrentOutputAuthorizationCommandWithGuiParticipant(
+  [[nodiscard]] KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus
+  SubmitCurrentOutputAuthorizationCommandWithGuiParticipant(
       const KODI::VIDEO::CurrentOutputAuthorizationCommand& command,
       bool requireGuiParticipant);
+  void SetQualifiedOutputSurfaceTransitionHandler(
+      QualifiedOutputSurfaceTransitionHandler handler);
+  void SetActiveOutputCommitHandler(CColorManager::ActiveOutputCommitHandler handler);
   [[nodiscard]] bool PrepareWaylandWindowDestruction();
   void CompleteWaylandWindowDestruction();
   // A derived renderer retires exact current-context GUI bundles only after

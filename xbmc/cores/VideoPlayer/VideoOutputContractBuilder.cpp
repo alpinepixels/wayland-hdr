@@ -57,6 +57,18 @@ bool HasStaticMetadata(const VideoStaticHdrMetadata& metadata)
   return metadata.masteringDisplay.has_value() || metadata.contentLight.has_value();
 }
 
+bool HasSameOutputState(const VideoOutputColorState& left, const VideoOutputColorState& right)
+{
+  return left.encoding == right.encoding && left.mode == right.mode &&
+         left.renderTarget.minimumLuminanceNits == right.renderTarget.minimumLuminanceNits &&
+         left.renderTarget.peakLuminanceNits == right.renderTarget.peakLuminanceNits &&
+         left.renderTarget.luminanceSource == right.renderTarget.luminanceSource &&
+         left.outputSignal.decision == right.outputSignal.decision &&
+         left.outputSignal.equivalence == right.outputSignal.equivalence &&
+         HasSameStaticHdrMetadata(left.outputSignal.staticMetadata,
+                                  right.outputSignal.staticMetadata);
+}
+
 template<typename Enum>
 bool IsOneOf(Enum value, std::initializer_list<Enum> valid)
 {
@@ -118,6 +130,16 @@ std::optional<OutputImageDescriptionContract> BuildOutputImageDescriptionPrepara
   return OutputImageDescriptionContract{normalized->surface, normalized->primaries,
                                         normalized->transfer, range,
                                         output.outputSignal.staticMetadata};
+}
+
+std::optional<OutputSurfaceEncoding>
+ResolveQualifiedOutputSurfaceEncoding(const VideoOutputColorState& output)
+{
+  if (!IsVideoColorOutputStateValid(output))
+    return std::nullopt;
+
+  const auto normalized = NormalizeOutputDescription(output);
+  return normalized ? std::optional<OutputSurfaceEncoding>{normalized->surface} : std::nullopt;
 }
 
 VideoOutputContractBuildResult BuildVideoOutputContracts(
@@ -262,6 +284,23 @@ VideoOutputContractBuildResult BuildVideoOutputContracts(
                                                     : preparation.gui.range};
   result.status = VideoOutputContractBuildStatus::VALID;
   return result;
+}
+
+bool HasSameQualifiedOutputPolicyContract(const VideoOutputPolicyContract& left,
+                                          const VideoOutputPolicyContract& right)
+{
+  if (!HasSameOutputState(left.desiredOutput, right.desiredOutput) ||
+      left.rendererGeneration != right.rendererGeneration ||
+      left.displayGeneration != right.displayGeneration ||
+      left.settingsGeneration != right.settingsGeneration || left.execution != right.execution ||
+      left.safeFallbackExecution != right.safeFallbackExecution ||
+      left.outputEnvironment.has_value() != right.outputEnvironment.has_value())
+  {
+    return false;
+  }
+
+  return !left.outputEnvironment ||
+         HasSameOutputEnvironmentSnapshot(*left.outputEnvironment, *right.outputEnvironment);
 }
 
 std::optional<GuiCompositePreparationRequest> BuildGuiCompositePreparationRequest(
