@@ -1,0 +1,132 @@
+/*
+ *  Copyright (C) 2026 Team Kodi
+ *  SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#include "LibplaceboSourceFrameBuilder.h"
+
+#include <algorithm>
+
+namespace KODI::VIDEO::LIBPLACEBO
+{
+namespace
+{
+LibplaceboFrameBuildStatus ToBuildStatus(LibplaceboSourceFrameDescriptionStatus status)
+{
+  switch (status)
+  {
+    case LibplaceboSourceFrameDescriptionStatus::SUCCESS:
+      return LibplaceboFrameBuildStatus::SUCCESS;
+    case LibplaceboSourceFrameDescriptionStatus::INVALID_SOURCE_COLOR:
+      return LibplaceboFrameBuildStatus::INVALID_SOURCE_COLOR;
+    case LibplaceboSourceFrameDescriptionStatus::INVALID_CROP:
+      return LibplaceboFrameBuildStatus::INVALID_CROP;
+    case LibplaceboSourceFrameDescriptionStatus::INVALID_LAYOUT:
+      return LibplaceboFrameBuildStatus::INVALID_LAYOUT;
+  }
+  return LibplaceboFrameBuildStatus::INVALID_SOURCE_COLOR;
+}
+
+bool HasExactPrimaryRequest(const LibplaceboImportedResourceBorrow& borrowed,
+                            const KODI::VIDEO::VideoColorRenderRequest& request)
+{
+  const auto& identity = borrowed.PresentationIdentity();
+  const bool sameIdentity = request.identity.epoch == identity.epoch &&
+                            request.identity.sequence == identity.sequence &&
+                            request.identity.timelineGeneration == identity.timelineGeneration;
+  return borrowed.IsValid() && borrowed.Resource().role == PresentationResourceRole::PRIMARY &&
+         sameIdentity && borrowed.Resource().primaryHandle &&
+         request.handle == *borrowed.Resource().primaryHandle &&
+         request.source.layout.kind == borrowed.Bundle().layout.sourceLayoutKind;
+}
+
+bool SamePresentationIdentity(const VideoPictureIdentity& left, const VideoPictureIdentity& right)
+{
+  return left.epoch == right.epoch && left.sequence == right.sequence &&
+         left.timelineGeneration == right.timelineGeneration;
+}
+
+bool HasValidPlaneTopology(const LibplaceboImportedResourceBundle& imported)
+{
+  if (!imported.HasOwnedPlanes() || !imported.layout.IsStructurallyValid() ||
+      imported.planes.size() != imported.layout.planes.size() ||
+      imported.planes.size() > PL_MAX_PLANES)
+    return false;
+
+  for (std::size_t index = 0; index < imported.planes.size(); ++index)
+  {
+    const auto& plane = imported.planes[index];
+    const auto& layout = imported.layout.planes[index];
+    if (plane.descriptor.planeIndex != index || layout.planeIndex != index ||
+        plane.descriptor.width != layout.width || plane.descriptor.height != layout.height ||
+        plane.texture == nullptr || plane.plane.texture != plane.texture ||
+        plane.plane.components != layout.componentCount ||
+        !std::equal(std::begin(plane.plane.component_mapping),
+                    std::begin(plane.plane.component_mapping) + plane.plane.components,
+                    layout.componentMapping.begin()))
+      return false;
+  }
+  return true;
+}
+
+bool MatchesQualifiedImportedLayout(const KODI::VIDEO::VideoColorRenderRequest& request,
+                                    const LibplaceboImportedResourceLayout& imported)
+{
+  if (!request.importedLayout.IsStructurallyValid() || !imported.IsStructurallyValid() ||
+      request.importedLayout.importedTextureCount != imported.planes.size() ||
+      request.importedLayout.libplaceboPlaneCount != imported.planes.size() ||
+      request.importedLayout.packing.sampleDepth != imported.sampleDepth ||
+      request.importedLayout.packing.storageDepth != imported.storageDepth ||
+      request.importedLayout.packing.bitShift != imported.bitShift)
+    return false;
+  for (std::size_t index = 0; index < imported.planes.size(); ++index)
+  {
+    const auto& expected = request.importedLayout.planes[index];
+    const auto& actual = imported.planes[index];
+    const uint32_t minimumWidth =
+        (imported.decodedWidth + (1U << expected.widthShift) - 1) >> expected.widthShift;
+    const uint32_t minimumHeight =
+        (imported.decodedHeight + (1U << expected.heightShift) - 1) >> expected.heightShift;
+    if (expected.componentCount != actual.componentCount || actual.width < minimumWidth ||
+        actual.height < minimumHeight)
+      return false;
+  }
+  return true;
+}
+} // namespace
+
+LibplaceboFrameBuildResult CLibplaceboSourceFrameBuilder::BuildPrimary(
+    LibplaceboFrameBuildRequest request) const
+{
+  if (request.colorRequest == nullptr || !request.imported.IsValid())
+    return {LibplaceboFrameBuildStatus::INVALID_IMPORTED_RESOURCE, std::nullopt};
+
+  const auto& color = *request.colorRequest;
+  if (!HasExactPrimaryRequest(request.imported, color))
+    return {!SamePresentationIdentity(color.identity, request.imported.PresentationIdentity())
+                ? LibplaceboFrameBuildStatus::STALE_PRESENTATION
+                : LibplaceboFrameBuildStatus::STALE_RESOURCE,
+            std::nullopt};
+  const auto& imported = request.imported.Bundle();
+  if (!HasValidPlaneTopology(imported))
+    return {LibplaceboFrameBuildStatus::INVALID_IMPORTED_RESOURCE, std::nullopt};
+  if (!MatchesQualifiedImportedLayout(color, imported.layout))
+    return {LibplaceboFrameBuildStatus::INVALID_LAYOUT, std::nullopt};
+
+  pl_frame frame{};
+  frame.num_planes = imported.planes.size();
+  for (std::size_t index = 0; index < imported.planes.size(); ++index)
+    frame.planes[index] = imported.planes[index].plane;
+  frame.acquire = nullptr;
+  frame.release = nullptr;
+
+  const auto description = PopulateLibplaceboSourceFrameDescription(color, imported.layout, frame);
+  if (description != LibplaceboSourceFrameDescriptionStatus::SUCCESS)
+    return {ToBuildStatus(description), std::nullopt};
+
+  LibplaceboPreparedFrame prepared{std::move(request.imported), frame};
+  return {LibplaceboFrameBuildStatus::SUCCESS,
+          LibplaceboPreparedPresentation{color.identity, std::move(prepared)}};
+}
+
+} // namespace KODI::VIDEO::LIBPLACEBO

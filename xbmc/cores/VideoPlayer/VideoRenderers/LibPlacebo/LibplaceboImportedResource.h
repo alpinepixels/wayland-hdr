@@ -7,7 +7,9 @@
 
 #include "GraphicsExecutionContext.h"
 #include "PresentationResources.h"
+#include "cores/VideoPlayer/VideoColorState.h"
 
+#include <array>
 #include <cstdint>
 #include <utility>
 #include <vector>
@@ -52,6 +54,51 @@ struct LibplaceboImportedPlane
   pl_tex texture{};
 };
 
+/*!
+ * Immutable source-layout evidence recorded by an importer when it creates
+ * the textures. It describes source representation, not output policy and
+ * never owns a texture or source buffer.
+ */
+struct LibplaceboImportedPlaneLayout
+{
+  uint32_t planeIndex{};
+  uint32_t width{};
+  uint32_t height{};
+  uint8_t componentCount{};
+  std::array<int, 4> componentMapping{};
+
+  [[nodiscard]] bool IsStructurallyValid() const
+  {
+    return width != 0 && height != 0 && componentCount != 0 && componentCount <= 4;
+  }
+};
+
+struct LibplaceboImportedResourceLayout
+{
+  KODI::VIDEO::VideoSourceLayoutKind sourceLayoutKind{KODI::VIDEO::VideoSourceLayoutKind::UNKNOWN};
+  uint32_t decodedWidth{};
+  uint32_t decodedHeight{};
+  uint8_t sampleDepth{};
+  uint8_t storageDepth{};
+  uint8_t bitShift{};
+  std::vector<LibplaceboImportedPlaneLayout> planes;
+
+  [[nodiscard]] bool IsStructurallyValid() const
+  {
+    if (sourceLayoutKind == KODI::VIDEO::VideoSourceLayoutKind::UNKNOWN || decodedWidth == 0 ||
+        decodedHeight == 0 || sampleDepth == 0 || storageDepth < sampleDepth || planes.empty() ||
+        planes.size() > PL_MAX_PLANES)
+      return false;
+
+    for (std::size_t index = 0; index < planes.size(); ++index)
+    {
+      if (!planes[index].IsStructurallyValid() || planes[index].planeIndex != index)
+        return false;
+    }
+    return true;
+  }
+};
+
 /*!\brief Imported representation of one contributing resource lifetime.
  *
  * S03 records the owned libplacebo textures beneath the exact resource lease
@@ -66,19 +113,21 @@ public:
                                    GraphicsExecutionContextIdentity executionContext,
                                    LibplaceboFrameImporterKind importer,
                                    std::vector<LibplaceboImportedImageDescriptor> images,
-                                   LibplaceboImportedResourceRetirementObligation retirement)
+                                   LibplaceboImportedResourceRetirementObligation retirement,
+                                   LibplaceboImportedResourceLayout layout = {})
     : resource(std::move(resource)),
       executionContext(executionContext),
       importer(importer),
       images(std::move(images)),
-      retirement(retirement)
+      retirement(retirement),
+      layout(std::move(layout))
   {
   }
 
   LibplaceboImportedResourceBundle(const LibplaceboImportedResourceBundle&) = delete;
   LibplaceboImportedResourceBundle& operator=(const LibplaceboImportedResourceBundle&) = delete;
   LibplaceboImportedResourceBundle(LibplaceboImportedResourceBundle&&) noexcept = default;
-  LibplaceboImportedResourceBundle& operator=(LibplaceboImportedResourceBundle&&) noexcept = default;
+  LibplaceboImportedResourceBundle& operator=(LibplaceboImportedResourceBundle&&) noexcept = delete;
   ~LibplaceboImportedResourceBundle() = default;
 
   PresentationResourceLease resource;
@@ -88,6 +137,10 @@ public:
   std::vector<LibplaceboImportedPlane> planes;
   LibplaceboImportedResourceRetirementObligation retirement{
       LibplaceboImportedResourceRetirementObligation::NONE};
+  // Set exactly once by the importer before publication. The builder treats
+  // this as immutable evidence rather than re-deriving packing from a later
+  // texture or request.
+  const LibplaceboImportedResourceLayout layout;
 
   [[nodiscard]] bool IsStructurallyValid() const
   {

@@ -1,0 +1,173 @@
+/*
+ *  Copyright (C) 2026 Team Kodi
+ *  SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#include "LibplaceboSourceFrameDescription.h"
+
+#include "LibPlaceboUtils.h"
+#include "cores/VideoPlayer/VideoColorRenderExecution.h"
+
+#include <cmath>
+
+namespace KODI::VIDEO::LIBPLACEBO
+{
+namespace
+{
+float Rational(const KODI::VIDEO::VideoColorRational& value)
+{
+  return static_cast<float>(value.numerator) / value.denominator;
+}
+
+void MapStaticMetadata(const KODI::VIDEO::VideoStaticHdrMetadata& metadata, pl_hdr_metadata& hdr)
+{
+  if (metadata.masteringDisplay)
+  {
+    const auto& mastering = *metadata.masteringDisplay;
+    if (mastering.primaries)
+    {
+      const auto point = [](const KODI::VIDEO::VideoChromaticity& value)
+      { return pl_cie_xy{Rational(value.x), Rational(value.y)}; };
+      hdr.prim = {point(mastering.primaries->red), point(mastering.primaries->green),
+                  point(mastering.primaries->blue), point(mastering.primaries->whitePoint)};
+    }
+    if (mastering.luminance)
+    {
+      hdr.min_luma = Rational(mastering.luminance->minimum);
+      hdr.max_luma = Rational(mastering.luminance->maximum);
+    }
+  }
+  if (metadata.contentLight)
+  {
+    hdr.max_cll = metadata.contentLight->maxCll;
+    hdr.max_fall = metadata.contentLight->maxFall;
+  }
+}
+
+void ApplyChromaLocation(AVChromaLocation source,
+                         const LibplaceboImportedResourceLayout& importedLayout,
+                         pl_frame& frame)
+{
+  pl_chroma_location location = PL_CHROMA_UNKNOWN;
+  switch (source)
+  {
+    case AVCHROMA_LOC_LEFT:
+      location = PL_CHROMA_LEFT;
+      break;
+    case AVCHROMA_LOC_CENTER:
+      location = PL_CHROMA_CENTER;
+      break;
+    case AVCHROMA_LOC_TOPLEFT:
+      location = PL_CHROMA_TOP_LEFT;
+      break;
+    case AVCHROMA_LOC_TOP:
+      location = PL_CHROMA_TOP_CENTER;
+      break;
+    case AVCHROMA_LOC_BOTTOMLEFT:
+      location = PL_CHROMA_BOTTOM_LEFT;
+      break;
+    case AVCHROMA_LOC_BOTTOM:
+      location = PL_CHROMA_BOTTOM_CENTER;
+      break;
+    default:
+      return; // Keep the importer-established neutral shifts.
+  }
+  // pl_frame_set_chroma_location determines subsampling by dereferencing
+  // pl_tex. The importer already recorded the exact plane dimensions, so use
+  // the equivalent pinned libplacebo offset helper without assuming a live
+  // backend object while merely constructing a transient description.
+  const auto& reference = importedLayout.planes.front();
+  for (std::size_t index = 1; index < importedLayout.planes.size(); ++index)
+  {
+    const auto& plane = importedLayout.planes[index];
+    if (plane.width < reference.width || plane.height < reference.height)
+      pl_chroma_location_offset(location, &frame.planes[index].shift_x,
+                                &frame.planes[index].shift_y);
+  }
+}
+
+bool IsDolbyVision(KODI::VIDEO::VideoSourceClassification classification)
+{
+  using KODI::VIDEO::VideoSourceClassification;
+  return classification == VideoSourceClassification::DOLBY_VISION_PROFILE_5 ||
+         classification == VideoSourceClassification::DOLBY_VISION_PROFILE_7 ||
+         classification == VideoSourceClassification::DOLBY_VISION_PROFILE_8_1 ||
+         classification == VideoSourceClassification::DOLBY_VISION_PROFILE_8_4;
+}
+
+bool PopulateBackendLayout(const LibplaceboImportedResourceLayout& imported,
+                           KODI::VIDEO::VideoColorBackendLayout& backend)
+{
+  if (!imported.IsStructurallyValid() || imported.planes.size() > backend.planes.size())
+    return false;
+
+  backend.kind = imported.sourceLayoutKind;
+  backend.importedTextureCount = imported.planes.size();
+  backend.libplaceboPlaneCount = imported.planes.size();
+  backend.sampleDepth = imported.sampleDepth;
+  backend.storageDepth = imported.storageDepth;
+  backend.bitShift = imported.bitShift;
+  for (std::size_t index = 0; index < imported.planes.size(); ++index)
+  {
+    backend.planes[index] = {imported.planes[index].width, imported.planes[index].height,
+                             imported.planes[index].componentCount};
+  }
+  return true;
+}
+} // namespace
+
+LibplaceboSourceFrameDescriptionStatus PopulateLibplaceboSourceFrameDescription(
+    const KODI::VIDEO::VideoColorRenderRequest& request,
+    const LibplaceboImportedResourceLayout& importedLayout,
+    pl_frame& frame)
+{
+  if (!request.source.IsStructurallyValid() || !importedLayout.IsStructurallyValid())
+    return LibplaceboSourceFrameDescriptionStatus::INVALID_SOURCE_COLOR;
+  if (request.source.layout.kind != importedLayout.sourceLayoutKind ||
+      request.source.layout.decodedWidth != importedLayout.decodedWidth ||
+      request.source.layout.decodedHeight != importedLayout.decodedHeight ||
+      request.source.layout.packing.sampleDepth != importedLayout.sampleDepth ||
+      request.source.layout.packing.storageDepth != importedLayout.storageDepth ||
+      request.source.layout.packing.bitShift != importedLayout.bitShift)
+    return LibplaceboSourceFrameDescriptionStatus::INVALID_LAYOUT;
+
+  // S04 deliberately does not reinterpret unspecified DV transfer as SDR.
+  if (IsDolbyVision(request.source.classification) &&
+      request.source.encoding.transfer == AVCOL_TRC_UNSPECIFIED)
+    return LibplaceboSourceFrameDescriptionStatus::INVALID_SOURCE_COLOR;
+
+  frame.repr.sys = AvToPlColorSystem(request.source.encoding.matrix);
+  switch (request.source.encoding.range)
+  {
+    case KODI::VIDEO::VideoColorRange::FULL:
+      frame.repr.levels = PL_COLOR_LEVELS_FULL;
+      break;
+    case KODI::VIDEO::VideoColorRange::LIMITED:
+      frame.repr.levels = PL_COLOR_LEVELS_LIMITED;
+      break;
+    default:
+      frame.repr.levels = PL_COLOR_LEVELS_UNKNOWN;
+      break;
+  }
+  frame.repr.alpha = PL_ALPHA_NONE;
+  frame.repr.bits.sample_depth = importedLayout.storageDepth;
+  frame.repr.bits.color_depth = importedLayout.sampleDepth;
+  frame.repr.bits.bit_shift = importedLayout.bitShift;
+  frame.repr.dovi = nullptr;
+  frame.color.primaries = AvToPlPrimaries(request.source.encoding.primaries);
+  frame.color.transfer = AvToPlTransfer(request.source.encoding.transfer);
+  MapStaticMetadata(request.source.staticMetadata, frame.color.hdr);
+
+  KODI::VIDEO::VideoColorBackendLayout backend;
+  KODI::VIDEO::VideoColorCropRectangle crop;
+  if (!PopulateBackendLayout(importedLayout, backend) ||
+      !KODI::VIDEO::ResolveVideoColorCrop(request, backend, crop))
+    return LibplaceboSourceFrameDescriptionStatus::INVALID_CROP;
+  frame.crop = {static_cast<float>(crop.x0), static_cast<float>(crop.y0),
+                static_cast<float>(crop.x1), static_cast<float>(crop.y1)};
+  frame.rotation = PL_ROTATION_0;
+  ApplyChromaLocation(request.source.encoding.chromaLocation, importedLayout, frame);
+  return LibplaceboSourceFrameDescriptionStatus::SUCCESS;
+}
+
+} // namespace KODI::VIDEO::LIBPLACEBO

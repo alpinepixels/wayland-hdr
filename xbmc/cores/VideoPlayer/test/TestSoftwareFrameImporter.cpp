@@ -36,9 +36,12 @@ struct UploadObservation
   std::vector<pl_tex> destroyed;
 } g_upload;
 
-pl_fmt FakeFindFormat(pl_gpu, int[4], const pl_plane_data*)
+pl_fmt FakeFindFormat(pl_gpu, int mapping[4], const pl_plane_data* data)
 {
   ++g_upload.findCalls;
+  for (int component = 0; component < 4; ++component)
+    mapping[component] =
+        data->component_size[component] != 0 ? data->component_map[component] : PL_CHANNEL_NONE;
   return reinterpret_cast<pl_fmt>(uintptr_t{1});
 }
 
@@ -48,6 +51,12 @@ bool FakeUpload(pl_gpu, pl_plane* plane, pl_tex* texture, const pl_plane_data* d
   g_upload.uploads.push_back(*data);
   *texture = reinterpret_cast<pl_tex>(static_cast<uintptr_t>(100 + g_upload.uploadCalls));
   plane->texture = *texture;
+  for (int component = 0; component < 4; ++component)
+  {
+    if (data->component_size[component] == 0)
+      continue;
+    plane->component_mapping[plane->components++] = data->component_map[component];
+  }
   if (g_upload.failUploadAt == g_upload.uploadCalls)
   {
     if (!g_upload.leaveTextureOnFailure)
@@ -76,8 +85,12 @@ GraphicsExecutionContextIdentity Context(uint64_t generation = 7)
 
 LibplaceboBackendSnapshot Backend(uint64_t generation = 7)
 {
-  return {reinterpret_cast<pl_log>(uintptr_t{1}), reinterpret_cast<pl_gpu>(uintptr_t{2}),
-          Context(generation), {}, true, {LibplaceboExecutionDomainKind::CONTEXT_AFFINE, generation}};
+  return {reinterpret_cast<pl_log>(uintptr_t{1}),
+          reinterpret_cast<pl_gpu>(uintptr_t{2}),
+          Context(generation),
+          {},
+          true,
+          {LibplaceboExecutionDomainKind::CONTEXT_AFFINE, generation}};
 }
 
 class CTestPool final : public IVideoBufferPool
@@ -148,15 +161,25 @@ struct PictureFixture
     picture.sourceColorState.layout.decodedWidth = width;
     picture.sourceColorState.layout.decodedHeight = height;
     picture.sourceColorState.layout.planeCount = av_pix_fmt_count_planes(format);
+    picture.sourceColorState.layout.sampleDepth = descriptor->comp[0].depth;
+    picture.sourceColorState.layout.storageDepth =
+        descriptor->comp[0].depth + descriptor->comp[0].shift;
+    picture.sourceColorState.layout.packing = {
+        picture.sourceColorState.layout.sampleDepth, picture.sourceColorState.layout.storageDepth,
+        static_cast<uint8_t>(descriptor->comp[0].shift),
+        descriptor->comp[0].shift == 0 ? KODI::VIDEO::VideoSamplePacking::LSB_ALIGNED
+                                       : KODI::VIDEO::VideoSamplePacking::MSB_ALIGNED};
     picture.pixelFormat = format;
     for (int plane = 0; plane < picture.sourceColorState.layout.planeCount; ++plane)
     {
-      const int planeWidth = plane > 0 && !(descriptor->flags & AV_PIX_FMT_FLAG_RGB)
-                                 ? AV_CEIL_RSHIFT(static_cast<int>(width), descriptor->log2_chroma_w)
-                                 : static_cast<int>(width);
-      const int planeHeight = plane > 0 && !(descriptor->flags & AV_PIX_FMT_FLAG_RGB)
-                                  ? AV_CEIL_RSHIFT(static_cast<int>(height), descriptor->log2_chroma_h)
-                                  : static_cast<int>(height);
+      const int planeWidth =
+          plane > 0 && !(descriptor->flags & AV_PIX_FMT_FLAG_RGB)
+              ? AV_CEIL_RSHIFT(static_cast<int>(width), descriptor->log2_chroma_w)
+              : static_cast<int>(width);
+      const int planeHeight =
+          plane > 0 && !(descriptor->flags & AV_PIX_FMT_FLAG_RGB)
+              ? AV_CEIL_RSHIFT(static_cast<int>(height), descriptor->log2_chroma_h)
+              : static_cast<int>(height);
       auto* data = plane == 0 ? y.data() : plane == 1 ? u.data() : v.data();
       int bytesPerPixel = 1;
       for (int component = 0; component < descriptor->nb_components; ++component)
@@ -167,10 +190,7 @@ struct PictureFixture
     }
   }
 
-  ~PictureFixture()
-  {
-    ReleaseOwner();
-  }
+  ~PictureFixture() { ReleaseOwner(); }
 
   int ReleaseOwner()
   {
@@ -226,6 +246,7 @@ TEST_F(SoftwareFrameImporterTest, ValidOnePlaneImportOwnsOneTextureWithoutSource
   EXPECT_EQ(result.imported->images.size(), 1U);
   EXPECT_EQ(result.imported->planes.size(), 1U);
   EXPECT_TRUE(result.imported->HasOwnedPlanes());
+  EXPECT_TRUE(result.imported->layout.IsStructurallyValid());
   EXPECT_EQ(result.imported->resource, PresentationResourceLease::Primary(PrimaryHandle()));
   EXPECT_EQ(fixture.buffer.syncStarts, 1);
   EXPECT_EQ(fixture.buffer.syncEnds, 1);
@@ -265,6 +286,8 @@ TEST_F(SoftwareFrameImporterTest, Yuv420pNv12AndP010MapOneLeaseToCorrectPlaneCou
     const auto expected = static_cast<size_t>(av_pix_fmt_count_planes(format));
     EXPECT_EQ(result.imported->planes.size(), expected);
     EXPECT_EQ(result.imported->images.size(), expected);
+    EXPECT_TRUE(result.imported->layout.IsStructurallyValid());
+    EXPECT_EQ(result.imported->layout.planes.size(), expected);
     EXPECT_EQ(g_upload.uploads.front().width, 16);
     EXPECT_EQ(g_upload.uploads.front().height, 8);
     if (format == AV_PIX_FMT_YUV420P)
@@ -311,14 +334,19 @@ TEST_F(SoftwareFrameImporterTest, InvalidAndUnsupportedInputsFailBeforeUpload)
   CSoftwareFrameImporter importer{UploadApi()};
 
   fixture.picture.sourceColorState.layout.decodedWidth = 0;
-  EXPECT_EQ(importer.Import(Request(fixture.picture)).status, LibplaceboOperationStatus::UNSUPPORTED);
+  EXPECT_EQ(importer.Import(Request(fixture.picture)).status,
+            LibplaceboOperationStatus::UNSUPPORTED);
   fixture.picture.sourceColorState.layout.decodedWidth = 16;
   fixture.buffer.SetPlane(1, nullptr, 8);
-  EXPECT_EQ(importer.Import(Request(fixture.picture)).status, LibplaceboOperationStatus::INVALID_REQUEST);
+  EXPECT_EQ(importer.Import(Request(fixture.picture)).status,
+            LibplaceboOperationStatus::INVALID_REQUEST);
   fixture.buffer.SetPlane(1, fixture.u.data(), 0);
-  EXPECT_EQ(importer.Import(Request(fixture.picture)).status, LibplaceboOperationStatus::INVALID_REQUEST);
-  fixture.picture.sourceColorState.layout.kind = KODI::VIDEO::VideoSourceLayoutKind::HARDWARE_PLANES;
-  EXPECT_EQ(importer.Import(Request(fixture.picture)).status, LibplaceboOperationStatus::UNSUPPORTED);
+  EXPECT_EQ(importer.Import(Request(fixture.picture)).status,
+            LibplaceboOperationStatus::INVALID_REQUEST);
+  fixture.picture.sourceColorState.layout.kind =
+      KODI::VIDEO::VideoSourceLayoutKind::HARDWARE_PLANES;
+  EXPECT_EQ(importer.Import(Request(fixture.picture)).status,
+            LibplaceboOperationStatus::UNSUPPORTED);
   EXPECT_EQ(g_upload.uploadCalls, 0);
 }
 
@@ -334,7 +362,8 @@ TEST_F(SoftwareFrameImporterTest, ContextMismatchAndFormatPreflightFailClosed)
   LibplaceboUploadApi noFormat = UploadApi();
   noFormat.planeFindFormat = [](pl_gpu, int[4], const pl_plane_data*) -> pl_fmt { return nullptr; };
   CSoftwareFrameImporter unsupported{noFormat};
-  EXPECT_EQ(unsupported.Import(Request(fixture.picture)).status, LibplaceboOperationStatus::UNSUPPORTED);
+  EXPECT_EQ(unsupported.Import(Request(fixture.picture)).status,
+            LibplaceboOperationStatus::UNSUPPORTED);
   EXPECT_EQ(g_upload.uploadCalls, 0);
 }
 
@@ -365,7 +394,8 @@ TEST_F(SoftwareFrameImporterTest, ExactSlotAttachAndRetirementOwnTexturesWithout
   ASSERT_TRUE(result.imported.has_value());
 
   CLibplaceboRendererSlots slots(1);
-  const auto resources = PresentationResourceSet::SinglePrimary(PresentationIdentity(), PrimaryHandle());
+  const auto resources =
+      PresentationResourceSet::SinglePrimary(PresentationIdentity(), PrimaryHandle());
   const auto slot = slots.ReserveCurrentExecution(resources, Context());
   ASSERT_TRUE(slot.IsAccepted());
   ASSERT_EQ(slots.AttachImportedResource(slot.handle, resources.primary, Context(),
@@ -392,7 +422,8 @@ TEST_F(SoftwareFrameImporterTest, StaleContextCannotDestroyImportedTextureThroug
   auto result = importer.Import(Request(fixture.picture));
   ASSERT_TRUE(result.imported.has_value());
   CLibplaceboRendererSlots slots(1);
-  const auto resources = PresentationResourceSet::SinglePrimary(PresentationIdentity(), PrimaryHandle());
+  const auto resources =
+      PresentationResourceSet::SinglePrimary(PresentationIdentity(), PrimaryHandle());
   const auto slot = slots.ReserveCurrentExecution(resources, Context());
   ASSERT_EQ(slots.AttachImportedResource(slot.handle, resources.primary, Context(),
                                          *result.imported, importer, Backend()),
@@ -412,7 +443,8 @@ TEST_F(SoftwareFrameImporterTest, StaleBackendCannotDestroyUnattachedCandidateTh
   auto candidate = importer.Import(Request(fixture.picture));
   ASSERT_TRUE(candidate.imported.has_value());
   CLibplaceboRendererSlots slots(1);
-  const auto resources = PresentationResourceSet::SinglePrimary(PresentationIdentity(), PrimaryHandle());
+  const auto resources =
+      PresentationResourceSet::SinglePrimary(PresentationIdentity(), PrimaryHandle());
   const auto slot = slots.ReserveCurrentExecution(resources, Context());
   ASSERT_TRUE(slot.IsAccepted());
 
@@ -425,7 +457,8 @@ TEST_F(SoftwareFrameImporterTest, StaleBackendCannotDestroyUnattachedCandidateTh
   EXPECT_EQ(g_upload.destroyCalls, 1);
 }
 
-TEST_F(SoftwareFrameImporterTest, StaleSlotAttachmentDestroysCandidateWithoutMutatingNewerIncarnation)
+TEST_F(SoftwareFrameImporterTest,
+       StaleSlotAttachmentDestroysCandidateWithoutMutatingNewerIncarnation)
 {
   PictureFixture fixture;
   fixture.Configure(AV_PIX_FMT_GRAY8);
@@ -434,7 +467,8 @@ TEST_F(SoftwareFrameImporterTest, StaleSlotAttachmentDestroysCandidateWithoutMut
   ASSERT_TRUE(candidate.imported.has_value());
 
   CLibplaceboRendererSlots slots(1);
-  const auto firstResources = PresentationResourceSet::SinglePrimary(PresentationIdentity(), PrimaryHandle());
+  const auto firstResources =
+      PresentationResourceSet::SinglePrimary(PresentationIdentity(), PrimaryHandle());
   const auto first = slots.ReserveCurrentExecution(firstResources, Context());
   ASSERT_EQ(slots.Retire(first.handle, Context()), RendererSlotTransitionStatus::ACCEPTED);
   ASSERT_EQ(slots.TerminalizeResource(first.handle, firstResources.primary, Context()),
@@ -460,7 +494,8 @@ TEST_F(SoftwareFrameImporterTest, RepeatedImportedRetirementDoesNotDoubleDestroy
   auto candidate = importer.Import(Request(fixture.picture));
   ASSERT_TRUE(candidate.imported.has_value());
   CLibplaceboRendererSlots slots(1);
-  const auto resources = PresentationResourceSet::SinglePrimary(PresentationIdentity(), PrimaryHandle());
+  const auto resources =
+      PresentationResourceSet::SinglePrimary(PresentationIdentity(), PrimaryHandle());
   const auto slot = slots.ReserveCurrentExecution(resources, Context());
   ASSERT_EQ(slots.AttachImportedResource(slot.handle, resources.primary, Context(),
                                          *candidate.imported, importer, Backend()),

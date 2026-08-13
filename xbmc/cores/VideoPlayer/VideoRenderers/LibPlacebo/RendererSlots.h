@@ -13,8 +13,8 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <optional>
 #include <memory>
+#include <optional>
 #include <vector>
 
 namespace KODI::VIDEO::LIBPLACEBO
@@ -22,6 +22,7 @@ namespace KODI::VIDEO::LIBPLACEBO
 
 class ILibplaceboFrameImporter;
 struct LibplaceboBackendSnapshot;
+class CLibplaceboRendererSlots;
 
 enum class RendererSlotLifecycleState
 {
@@ -48,6 +49,10 @@ struct RendererSlotResourceState
   // several exact work units; renderer-wide idle is never completion evidence.
   std::vector<RendererCompletionToken> outstandingWork;
   std::unique_ptr<LibplaceboImportedResourceBundle> imported;
+  // A description borrow protects only the imported resource lifetime. It is
+  // deliberately not renderer-work authorization.
+  uint32_t activeBorrows{};
+  bool retirementRequested{};
 };
 
 struct RendererSlotResourceSnapshot
@@ -56,6 +61,8 @@ struct RendererSlotResourceSnapshot
   RendererResourceLifecycleState state{RendererResourceLifecycleState::NOT_IMPORTED};
   std::vector<RendererCompletionToken> outstandingWork;
   std::vector<LibplaceboImportedImageDescriptor> importedImages;
+  uint32_t activeBorrows{};
+  bool retirementRequested{};
 };
 
 struct RendererSlotSnapshot
@@ -97,8 +104,79 @@ enum class RendererSlotTransitionStatus
   INVALID_RESOURCE,
   INVALID_STATE,
   PENDING_COMPLETION,
+  PENDING_RESOURCE_BORROW,
   PENDING_IMPORTED_RESOURCE,
   BACKEND_ERROR,
+};
+
+enum class RendererSlotBorrowStatus
+{
+  ACCEPTED,
+  STALE_SLOT,
+  STALE_PRESENTATION,
+  STALE_RESOURCE,
+  STALE_CONTEXT,
+  RETIRING,
+  INVALID_STATE,
+  INVALID_IMPORTED_RESOURCE,
+};
+
+/*!
+ * Move-only, generation-qualified lifetime borrow of an attached imported
+ * bundle. It never owns a pl_tex and it does not authorize renderer work.
+ */
+class LibplaceboImportedResourceBorrow
+{
+public:
+  LibplaceboImportedResourceBorrow() = default;
+  LibplaceboImportedResourceBorrow(const LibplaceboImportedResourceBorrow&) = delete;
+  LibplaceboImportedResourceBorrow& operator=(const LibplaceboImportedResourceBorrow&) = delete;
+  LibplaceboImportedResourceBorrow(LibplaceboImportedResourceBorrow&& other) noexcept;
+  LibplaceboImportedResourceBorrow& operator=(LibplaceboImportedResourceBorrow&& other) noexcept;
+  ~LibplaceboImportedResourceBorrow();
+
+  [[nodiscard]] bool IsValid() const { return m_bundle != nullptr; }
+  [[nodiscard]] const LibplaceboImportedResourceBundle& Bundle() const { return *m_bundle; }
+  [[nodiscard]] const RendererSlotHandle& Slot() const { return m_slot; }
+  [[nodiscard]] const VideoPictureIdentity& PresentationIdentity() const { return m_presentation; }
+  [[nodiscard]] const PresentationResourceLease& Resource() const { return m_resource; }
+  [[nodiscard]] const GraphicsExecutionContextIdentity& ExecutionContext() const
+  {
+    return m_context;
+  }
+  void Reset();
+
+private:
+  friend class CLibplaceboRendererSlots;
+  LibplaceboImportedResourceBorrow(CLibplaceboRendererSlots& slots,
+                                   RendererSlotHandle slot,
+                                   VideoPictureIdentity presentation,
+                                   PresentationResourceLease resource,
+                                   GraphicsExecutionContextIdentity context,
+                                   const LibplaceboImportedResourceBundle& bundle)
+    : m_slots(&slots),
+      m_slot(slot),
+      m_presentation(presentation),
+      m_resource(std::move(resource)),
+      m_context(context),
+      m_bundle(&bundle)
+  {
+  }
+
+  CLibplaceboRendererSlots* m_slots{};
+  RendererSlotHandle m_slot;
+  VideoPictureIdentity m_presentation;
+  PresentationResourceLease m_resource;
+  GraphicsExecutionContextIdentity m_context;
+  const LibplaceboImportedResourceBundle* m_bundle{};
+};
+
+struct RendererSlotBorrowResult
+{
+  RendererSlotBorrowStatus status{RendererSlotBorrowStatus::INVALID_STATE};
+  std::optional<LibplaceboImportedResourceBorrow> borrow;
+
+  [[nodiscard]] bool IsAccepted() const { return status == RendererSlotBorrowStatus::ACCEPTED; }
 };
 
 enum class RendererSlotImportStatus
@@ -174,6 +252,11 @@ public:
       const PresentationResourceLease& resource,
       const LibplaceboBackendSnapshot& backend,
       ILibplaceboFrameImporter& importer);
+  [[nodiscard]] RendererSlotBorrowResult AcquireImportedResourceBorrow(
+      const RendererSlotHandle& handle,
+      const VideoPictureIdentity& presentation,
+      const PresentationResourceLease& resource,
+      const GraphicsExecutionContextIdentity& context);
 
   // Structural ownership only: production S02.1A creates no backend work.
   // Later importer/render/presenter paths must use this exact identity rather
@@ -214,7 +297,14 @@ private:
   [[nodiscard]] static bool AllResourcesTerminal(
       const RendererSlotRecord::RendererSlotOccupancy& slot);
   [[nodiscard]] static bool AllOutstandingWorkTerminal(const RendererSlotResourceState& resource);
+  void ReleaseImportedResourceBorrow(const RendererSlotHandle& handle,
+                                     const VideoPictureIdentity& presentation,
+                                     const PresentationResourceLease& resource,
+                                     const GraphicsExecutionContextIdentity& context,
+                                     const LibplaceboImportedResourceBundle* bundle);
   void ReturnSlotToFree(RendererSlotRecord& slot);
+
+  friend class LibplaceboImportedResourceBorrow;
 
   std::vector<RendererSlotRecord> m_slots;
 };
