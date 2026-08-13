@@ -342,13 +342,18 @@ void CAESinkPipewire::EnumerateDevicesEx(AEDeviceInfoList& list, bool force)
                                   streamTypes.end());
     }
 
-    // If DTS-HD-MA or TrueHD are configured 8 channels are needed
-    bool hasHBRFormat = std::any_of(device.m_streamTypes.cbegin(), device.m_streamTypes.cend(),
-                                    [](const auto& streamType)
-                                    {
-                                      return streamType == CAEStreamInfo::STREAM_TYPE_TRUEHD ||
-                                             streamType == CAEStreamInfo::STREAM_TYPE_DTSHD_MA;
-                                    });
+    // A raw codec flag alone is not sufficient for HBR. The endpoint must
+    // also expose the eight IEC61937 carrier lanes required by TrueHD and
+    // DTS-HD MA. Do not advertise a tuple which Init() cannot construct.
+    std::erase_if(device.m_streamTypes,
+                  [&device](const auto streamType)
+                  {
+                    return RequiredRawCarrierChannels(streamType) > device.m_channels.Count();
+                  });
+
+    const bool hasHBRFormat = std::any_of(
+        device.m_streamTypes.cbegin(), device.m_streamTypes.cend(), [](const auto streamType)
+        { return RequiredRawCarrierChannels(streamType) > 2; });
 
     if (!device.m_streamTypes.empty())
     {
@@ -378,12 +383,48 @@ CAESinkPipewire::~CAESinkPipewire()
     Deinitialize();
 }
 
-bool CAESinkPipewire::SupportsRawFormat(const AEAudioFormat& format,
-                                        const AEDataTypeList& streamTypes)
+unsigned int CAESinkPipewire::RequiredRawCarrierChannels(CAEStreamInfo::DataType streamType)
 {
-  return format.m_dataFormat != AE_FMT_RAW ||
-         std::find(streamTypes.begin(), streamTypes.end(), format.m_streamInfo.m_type) !=
-             streamTypes.end();
+  switch (streamType)
+  {
+    case CAEStreamInfo::STREAM_TYPE_DTSHD_MA:
+    case CAEStreamInfo::STREAM_TYPE_TRUEHD:
+      return 8;
+    default:
+      return 2;
+  }
+}
+
+unsigned int CAESinkPipewire::PassthroughCarrierChannelCount(const AEAudioFormat& format)
+{
+  return format.m_dataFormat == AE_FMT_RAW ? format.m_channelLayout.Count() : 0;
+}
+
+PipewireRawFormatAdmission CAESinkPipewire::EvaluateRawFormatAdmission(
+    const AEAudioFormat& format,
+    const AEDataTypeList& streamTypes,
+    unsigned int endpointChannels)
+{
+  if (format.m_dataFormat != AE_FMT_RAW)
+    return PipewireRawFormatAdmission::SUPPORTED;
+
+  if (std::find(streamTypes.begin(), streamTypes.end(), format.m_streamInfo.m_type) ==
+      streamTypes.end())
+  {
+    return PipewireRawFormatAdmission::STREAM_TYPE_UNADVERTISED;
+  }
+
+  return endpointChannels >= RequiredRawCarrierChannels(format.m_streamInfo.m_type)
+             ? PipewireRawFormatAdmission::SUPPORTED
+             : PipewireRawFormatAdmission::INSUFFICIENT_CARRIER_CHANNELS;
+}
+
+bool CAESinkPipewire::SupportsRawFormat(const AEAudioFormat& format,
+                                        const AEDataTypeList& streamTypes,
+                                        unsigned int endpointChannels)
+{
+  return EvaluateRawFormatAdmission(format, streamTypes, endpointChannels) ==
+         PipewireRawFormatAdmission::SUPPORTED;
 }
 
 bool CAESinkPipewire::Initialize(AEAudioFormat& format, std::string& device)
@@ -398,6 +439,7 @@ bool CAESinkPipewire::Initialize(AEAudioFormat& format, std::string& device)
 
   uint32_t id;
   AEDataTypeList streamTypes;
+  unsigned int endpointChannels{0};
   std::string targetIdentity;
   if (device == "Default")
   {
@@ -418,6 +460,7 @@ bool CAESinkPipewire::Initialize(AEAudioFormat& format, std::string& device)
     targetIdentity = target->second->Get(PW_KEY_OBJECT_SERIAL);
     if (targetIdentity.empty())
       targetIdentity = target->second->Get(PW_KEY_NODE_NAME);
+    endpointChannels = target->second->GetChannels().size();
     for (const auto& codec : target->second->GetIEC958Codecs())
     {
       auto types = PWIEC958CodecToAEStreamInfoDataTypeList(codec);
@@ -429,11 +472,17 @@ bool CAESinkPipewire::Initialize(AEAudioFormat& format, std::string& device)
 
   // PipeWire's synthetic Default entry has no endpoint-qualified encoded
   // capabilities. An explicit node must advertise this exact stream type.
-  if (passthrough && !SupportsRawFormat(format, streamTypes))
+  const auto rawAdmission = EvaluateRawFormatAdmission(format, streamTypes, endpointChannels);
+  if (rawAdmission != PipewireRawFormatAdmission::SUPPORTED)
   {
+    const char* reason = rawAdmission == PipewireRawFormatAdmission::STREAM_TYPE_UNADVERTISED
+                             ? "stream-type-unadvertised"
+                             : "insufficient-carrier-channels";
     CLog::Log(LOGWARNING,
-              "CAESinkPipewire::{} - device '{}' does not advertise stream type {}",
-              __FUNCTION__, device, static_cast<int>(format.m_streamInfo.m_type));
+              "CAESinkPipewire::{} - reject raw stream type {} on '{}' reason={} "
+              "endpointChannels={} requiredCarrierChannels={}",
+              __FUNCTION__, static_cast<int>(format.m_streamInfo.m_type), device, reason,
+              endpointChannels, RequiredRawCarrierChannels(format.m_streamInfo.m_type));
     return false;
   }
 
@@ -471,8 +520,25 @@ bool CAESinkPipewire::Initialize(AEAudioFormat& format, std::string& device)
   auto pwFormat = AEFormatToPWFormat(format.m_dataFormat);
   format.m_dataFormat = PWFormatToAEFormat(pwFormat);
 
-  auto pwChannels = AEChannelMapToPWChannelMap(format.m_channelLayout);
-  format.m_channelLayout = PWChannelMapToAEChannelMap(pwChannels);
+  // AE_CH_RAW intentionally has no speaker-position mapping. IEC61937
+  // transports use its lane count as buffer geometry, not a SPA position
+  // array. Converting it through AEChannelMapToPWChannelMap() would erase
+  // every lane and build a zero-stride PipeWire buffer contract.
+  std::vector<spa_audio_channel> pwChannels;
+  const unsigned int streamChannels = passthrough ? PassthroughCarrierChannelCount(format) : 0;
+  if (!passthrough)
+  {
+    pwChannels = AEChannelMapToPWChannelMap(format.m_channelLayout);
+    format.m_channelLayout = PWChannelMapToAEChannelMap(pwChannels);
+  }
+  const unsigned int bufferChannels = passthrough ? streamChannels : pwChannels.size();
+  if (bufferChannels == 0)
+  {
+    CLog::Log(LOGERROR, "CAESinkPipewire::{} - reject zero-lane {} format", __FUNCTION__,
+              passthrough ? "IEC61937" : "PCM");
+    m_stream.reset();
+    return false;
+  }
 
   std::array<uint8_t, 1024> buffer;
   auto builder = SPA_POD_BUILDER_INIT(buffer.data(), buffer.size());
@@ -480,12 +546,12 @@ bool CAESinkPipewire::Initialize(AEAudioFormat& format, std::string& device)
   std::vector<const spa_pod*> params;
 
   // clang-format off
-  uint32_t buf_minsize = frames * pwChannels.size() * PWFormatToSampleSize(pwFormat);
+  uint32_t buf_minsize = frames * bufferChannels * PWFormatToSampleSize(pwFormat);
   params.emplace_back(static_cast<const spa_pod*>(spa_pod_builder_add_object(
       &builder, SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers,
           SPA_PARAM_BUFFERS_blocks, SPA_POD_Int(1),
           SPA_PARAM_BUFFERS_size, SPA_POD_CHOICE_RANGE_Int(buf_minsize, buf_minsize, INT32_MAX),
-          SPA_PARAM_BUFFERS_stride, SPA_POD_Int(pwChannels.size() * PWFormatToSampleSize(pwFormat)))));
+          SPA_PARAM_BUFFERS_stride, SPA_POD_Int(bufferChannels * PWFormatToSampleSize(pwFormat)))));
   // clang-format on
 
   pw_stream_flags flags = PIPEWIRE::GetPipewireStreamFlags(passthrough);
@@ -496,7 +562,7 @@ bool CAESinkPipewire::Initialize(AEAudioFormat& format, std::string& device)
     info.format = pwFormat;
     info.flags = SPA_AUDIO_FLAG_NONE;
     info.rate = format.m_sampleRate;
-    info.channels = static_cast<uint32_t>(pwChannels.size());
+    info.channels = static_cast<uint32_t>(bufferChannels);
 
     for (size_t index = 0; index < pwChannels.size(); index++)
       info.position[index] = pwChannels[index];
@@ -523,12 +589,12 @@ bool CAESinkPipewire::Initialize(AEAudioFormat& format, std::string& device)
   }
 
   CLog::Log(LOGDEBUG, "CAESinkPipewire::{} - rate: {}", __FUNCTION__, format.m_sampleRate);
-  CLog::Log(LOGDEBUG, "CAESinkPipewire::{} - channels: {}", __FUNCTION__, pwChannels.size());
+  CLog::Log(LOGDEBUG, "CAESinkPipewire::{} - channels: {}", __FUNCTION__, bufferChannels);
   CLog::Log(LOGDEBUG, "CAESinkPipewire::{} - format: {}", __FUNCTION__, PWFormatToString(pwFormat));
   CLog::Log(LOGDEBUG, "CAESinkPipewire::{} - samplesize: {}", __FUNCTION__,
             PWFormatToSampleSize(pwFormat));
   CLog::Log(LOGDEBUG, "CAESinkPipewire::{} - framesize: {}", __FUNCTION__,
-            pwChannels.size() * PWFormatToSampleSize(pwFormat));
+            bufferChannels * PWFormatToSampleSize(pwFormat));
   CLog::Log(LOGDEBUG, "CAESinkPipewire::{} - latency: {}/{} ({:.3f}s)", __FUNCTION__, frames,
             format.m_sampleRate, static_cast<double>(frames) / format.m_sampleRate);
 
@@ -627,7 +693,7 @@ bool CAESinkPipewire::Initialize(AEAudioFormat& format, std::string& device)
 
   CLog::Log(LOGDEBUG, "CAESinkPipewire::{} - initialized and writable", __FUNCTION__);
 
-  format.m_frameSize = pwChannels.size() * PWFormatToSampleSize(pwFormat);
+  format.m_frameSize = bufferChannels * PWFormatToSampleSize(pwFormat);
   format.m_frames = frames;
 
   m_format = format;

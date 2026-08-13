@@ -19,11 +19,53 @@ TEST(TestAESinkPipewire, RejectsRawInitializationCapabilityWithoutExactStreamTyp
   format.m_dataFormat = AE_FMT_RAW;
   format.m_streamInfo.m_type = CAEStreamInfo::STREAM_TYPE_EAC3;
 
-  EXPECT_FALSE(CAESinkPipewire::SupportsRawFormat(format, {}));
+  EXPECT_FALSE(CAESinkPipewire::SupportsRawFormat(format, {}, 2));
   EXPECT_FALSE(CAESinkPipewire::SupportsRawFormat(
-      format, {CAEStreamInfo::STREAM_TYPE_AC3}));
+      format, {CAEStreamInfo::STREAM_TYPE_AC3}, 2));
   EXPECT_TRUE(CAESinkPipewire::SupportsRawFormat(
-      format, {CAEStreamInfo::STREAM_TYPE_EAC3}));
+      format, {CAEStreamInfo::STREAM_TYPE_EAC3}, 2));
+}
+
+TEST(TestAESinkPipewire, HbrRawAdmissionRequiresEightCarrierChannels)
+{
+  AEAudioFormat format;
+  format.m_dataFormat = AE_FMT_RAW;
+  format.m_streamInfo.m_type = CAEStreamInfo::STREAM_TYPE_TRUEHD;
+
+  EXPECT_EQ(CAESinkPipewire::RequiredRawCarrierChannels(format.m_streamInfo.m_type), 8U);
+  EXPECT_EQ(CAESinkPipewire::EvaluateRawFormatAdmission(
+                format, {CAEStreamInfo::STREAM_TYPE_TRUEHD}, 2),
+            PipewireRawFormatAdmission::INSUFFICIENT_CARRIER_CHANNELS);
+  EXPECT_EQ(CAESinkPipewire::EvaluateRawFormatAdmission(
+                format, {CAEStreamInfo::STREAM_TYPE_TRUEHD}, 8),
+            PipewireRawFormatAdmission::SUPPORTED);
+}
+
+TEST(TestAESinkPipewire, RawCarrierLanesAreRetainedForPipewireBufferGeometry)
+{
+  AEAudioFormat format;
+  format.m_dataFormat = AE_FMT_RAW;
+  format.m_streamInfo.m_type = CAEStreamInfo::STREAM_TYPE_TRUEHD;
+  for (unsigned int lane = 0; lane < 8; ++lane)
+    format.m_channelLayout += AE_CH_RAW;
+
+  // CAEBitstreamPacker supplies AE_CH_RAW lanes for IEC61937. They have no
+  // speaker-position representation, but their count is the exact PipeWire
+  // buffer stride/frame-size geometry.
+  EXPECT_EQ(CAESinkPipewire::PassthroughCarrierChannelCount(format), 8U);
+  EXPECT_EQ(CAESinkPipewire::PassthroughCarrierChannelCount(format) * 2, 16U);
+}
+
+TEST(TestAESinkPipewire, NonHbrDtsHdUsesTwoCarrierChannels)
+{
+  AEAudioFormat format;
+  format.m_dataFormat = AE_FMT_RAW;
+  format.m_streamInfo.m_type = CAEStreamInfo::STREAM_TYPE_DTSHD;
+
+  EXPECT_EQ(CAESinkPipewire::RequiredRawCarrierChannels(format.m_streamInfo.m_type), 2U);
+  EXPECT_EQ(CAESinkPipewire::EvaluateRawFormatAdmission(
+                format, {CAEStreamInfo::STREAM_TYPE_DTSHD}, 2),
+            PipewireRawFormatAdmission::SUPPORTED);
 }
 
 TEST(TestAESinkPipewire, WritableOnlyAfterActiveNeedsDataPublication)
