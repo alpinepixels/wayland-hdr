@@ -119,7 +119,7 @@ TEST(TestQualifiedOutputSurfaceTransition,
   const auto rejectedPq = Command(OutputEncoding::PQ_BT2020, VideoOutputMode::HDR_PQ, 41, 51);
   const auto recoveredSdr = Surface(OutputSurfaceEncoding::SDR);
 
-  const auto stale = Command(OutputEncoding::PQ_BT2020, VideoOutputMode::HDR_PQ, 40, 50);
+  const auto stale = SuccessorOf(rejectedPq, 40, 50);
   const auto staleDecision = ClassifyQualifiedOutputSurfaceTransition(stale, recoveredSdr, rejectedPq);
   EXPECT_EQ(staleDecision.status, QualifiedOutputSurfaceTransitionStatus::STALE);
   EXPECT_EQ(recoveredSdr.facts.encoding, OutputSurfaceEncoding::SDR);
@@ -130,6 +130,30 @@ TEST(TestQualifiedOutputSurfaceTransition,
   const auto freshDecision = ClassifyQualifiedOutputSurfaceTransition(fresh, recoveredSdr, rejectedPq);
   EXPECT_EQ(freshDecision.status, QualifiedOutputSurfaceTransitionStatus::PENDING);
   EXPECT_EQ(freshDecision.requiredEncoding, OutputSurfaceEncoding::PQ);
+}
+
+TEST(TestQualifiedOutputSurfaceTransition,
+     CanonicalSdrFromPreviousPlaybackDoesNotMakeFreshHdrAuthorizationStale)
+{
+  // The physical Wayland lifetime survives player/render-manager teardown.
+  // Its retained canonical SDR command therefore has higher local mailbox
+  // counters than the newly constructed playback's first command. They are
+  // different authorization lifetimes, not an ordering relation.
+  auto canonicalSdr = Command(OutputEncoding::SDR_BT709, VideoOutputMode::SDR, 4, 4);
+  canonicalSdr.authorization = {OutputAuthorizationOwner::SYSTEM_NEUTRAL,
+                                {},
+                                RenderFrameHandle::ReservedPresentation(),
+                                11,
+                                12,
+                                13};
+  ASSERT_TRUE(canonicalSdr.IsTransportValid());
+
+  const auto freshHdr = Command(OutputEncoding::PQ_BT2020, VideoOutputMode::HDR_PQ, 1, 1);
+  const auto decision = ClassifyQualifiedOutputSurfaceTransition(
+      freshHdr, Surface(OutputSurfaceEncoding::SDR), canonicalSdr);
+
+  EXPECT_EQ(decision.status, QualifiedOutputSurfaceTransitionStatus::PENDING);
+  EXPECT_EQ(decision.requiredEncoding, OutputSurfaceEncoding::PQ);
 }
 
 TEST(TestQualifiedOutputSurfaceTransition, ExactSuccessorAcceptsOnlyMatchingNewSurfaceLifetime)
@@ -190,7 +214,7 @@ TEST(TestQualifiedOutputSurfaceTransition, PqAndHlgAlreadyCurrentLifetimesDoNotA
 TEST(TestQualifiedOutputSurfaceTransition, StaleReservationCannotMutateNewerSurfaceLifetime)
 {
   const auto newer = Command(OutputEncoding::PQ_BT2020, VideoOutputMode::HDR_PQ, 32, 42);
-  const auto stale = Command(OutputEncoding::PQ_BT2020, VideoOutputMode::HDR_PQ, 31, 41);
+  const auto stale = SuccessorOf(newer, 31, 41);
   const auto surface = Surface(OutputSurfaceEncoding::PQ);
   const auto decision = ClassifyQualifiedOutputSurfaceTransition(stale, surface, newer);
   EXPECT_EQ(decision.status, QualifiedOutputSurfaceTransitionStatus::STALE);

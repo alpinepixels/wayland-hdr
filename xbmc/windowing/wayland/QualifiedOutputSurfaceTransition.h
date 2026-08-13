@@ -174,7 +174,17 @@ ClassifyQualifiedOutputSurfaceTransition(
   if (!required)
     return {};
 
+  // Mailbox and qualification generations are monotonic only within the
+  // RenderManager/output-authorization lifetime that produced them. A newly
+  // constructed playback manager legitimately starts them again at one while
+  // this persistent Wayland physical surface still retains the completed
+  // system-neutral SDR command from the previous playback. Comparing those
+  // unrelated counters would reject a fresh HDR authorization as stale. The
+  // ColorManager coordinator remains the exact-current gate across distinct
+  // authorizations; within one authorization, these counters retain their
+  // strict stale-before-mutation meaning.
   if (priorCommand &&
+      HasSameQualifiedPhysicalAuthorization(command.authorization, priorCommand->authorization) &&
       (command.qualificationGeneration < priorCommand->qualificationGeneration ||
        (command.qualificationGeneration == priorCommand->qualificationGeneration &&
         command.mailboxGeneration < priorCommand->mailboxGeneration)))
