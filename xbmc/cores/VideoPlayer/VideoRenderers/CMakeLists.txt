@@ -37,6 +37,11 @@ if(TARGET ${APP_NAME_LC}::LibPlacebo)
                       LinuxRendererGLColorTranslation.h)
 endif()
 
+if(TARGET ${APP_NAME_LC}::LibPlacebo AND TARGET ${APP_NAME_LC}::OpenGl)
+  list(APPEND SOURCES LibPlacebo/OpenGLLibplaceboBackend.cpp)
+  list(APPEND HEADERS LibPlacebo/OpenGLLibplaceboBackend.h)
+endif()
+
 if(CORE_SYSTEM_NAME STREQUAL windows OR CORE_SYSTEM_NAME STREQUAL windowsstore)
   list(APPEND SOURCES WinRenderer.cpp
                       OverlayRendererDX.cpp

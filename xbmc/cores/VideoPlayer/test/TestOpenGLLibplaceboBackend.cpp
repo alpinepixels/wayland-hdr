@@ -1,0 +1,244 @@
+/*
+ *  Copyright (C) 2026 Team Kodi
+ *  SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#include "cores/VideoPlayer/VideoRenderers/LibPlacebo/OpenGLLibplaceboBackend.h"
+
+#include <cstdint>
+#include <vector>
+
+#include <gtest/gtest.h>
+
+using namespace KODI::VIDEO::LIBPLACEBO;
+
+namespace
+{
+
+enum class BackendEvent
+{
+  LOG_CREATE,
+  OPENGL_CREATE,
+  OPENGL_DESTROY,
+  LOG_DESTROY,
+};
+
+struct OpenGLLifetimeObservation
+{
+  std::vector<BackendEvent> events;
+  bool logCreateSucceeds{true};
+  bool openGlCreateSucceeds{true};
+  bool gpuAvailable{true};
+  int logApiVersion{};
+  pl_log openGlLog{};
+  pl_voidfunc_t (*getProc)(const char*){};
+  void* display{};
+  void* context{};
+};
+
+OpenGLLifetimeObservation g_observation;
+int g_logObject;
+int g_gpuObject;
+pl_opengl_t g_openGlObject;
+
+pl_log FakeLog()
+{
+  return reinterpret_cast<pl_log>(&g_logObject);
+}
+
+pl_gpu FakeGpu()
+{
+  return reinterpret_cast<pl_gpu>(&g_gpuObject);
+}
+
+pl_opengl FakeOpenGL()
+{
+  return &g_openGlObject;
+}
+
+pl_voidfunc_t FakeGetProc(const char*)
+{
+  return nullptr;
+}
+
+pl_log CreateLog(int apiVersion, const pl_log_params*)
+{
+  g_observation.events.emplace_back(BackendEvent::LOG_CREATE);
+  g_observation.logApiVersion = apiVersion;
+  return g_observation.logCreateSucceeds ? FakeLog() : nullptr;
+}
+
+void DestroyLog(pl_log* log)
+{
+  g_observation.events.emplace_back(BackendEvent::LOG_DESTROY);
+  *log = nullptr;
+}
+
+pl_opengl CreateOpenGL(pl_log log, const pl_opengl_params* params)
+{
+  g_observation.events.emplace_back(BackendEvent::OPENGL_CREATE);
+  g_observation.openGlLog = log;
+  g_observation.getProc = params->get_proc_addr;
+  g_observation.display = params->egl_display;
+  g_observation.context = params->egl_context;
+  if (!g_observation.openGlCreateSucceeds)
+    return nullptr;
+
+  g_openGlObject.gpu = g_observation.gpuAvailable ? FakeGpu() : nullptr;
+  return FakeOpenGL();
+}
+
+void DestroyOpenGL(pl_opengl* opengl)
+{
+  g_observation.events.emplace_back(BackendEvent::OPENGL_DESTROY);
+  *opengl = nullptr;
+}
+
+OpenGLLibplaceboApi BackendApi()
+{
+  return {CreateLog, DestroyLog, CreateOpenGL, DestroyOpenGL};
+}
+
+OpenGLLibplaceboContext ValidContext(uint64_t generation = 67)
+{
+  return {reinterpret_cast<EGLDisplay>(uintptr_t{1}), reinterpret_cast<EGLContext>(uintptr_t{2}),
+          FakeGetProc, generation};
+}
+
+class OpenGLLibplaceboBackendTest : public testing::Test
+{
+protected:
+  void SetUp() override
+  {
+    g_observation = {};
+    g_openGlObject = {};
+  }
+};
+} // namespace
+
+TEST_F(OpenGLLibplaceboBackendTest, SuccessfulInitializationPublishesExactBorrowedSnapshot)
+{
+  const auto context = ValidContext(71);
+  COpenGLLibplaceboBackend backend{context, BackendApi()};
+
+  ASSERT_TRUE(backend.Initialize());
+  const auto snapshot = backend.Snapshot();
+
+  EXPECT_EQ(g_observation.events,
+            std::vector<BackendEvent>({BackendEvent::LOG_CREATE, BackendEvent::OPENGL_CREATE}));
+  EXPECT_EQ(g_observation.logApiVersion, PL_API_VER);
+  EXPECT_EQ(g_observation.openGlLog, FakeLog());
+  EXPECT_EQ(g_observation.getProc, context.getProc);
+  EXPECT_EQ(g_observation.display, context.display);
+  EXPECT_EQ(g_observation.context, context.context);
+  EXPECT_TRUE(snapshot.ready);
+  EXPECT_EQ(snapshot.log, FakeLog());
+  EXPECT_EQ(snapshot.gpu, FakeGpu());
+  EXPECT_EQ(snapshot.contextGeneration, 71U);
+
+  EXPECT_TRUE(backend.Initialize());
+  EXPECT_EQ(g_observation.events.size(), 2U);
+}
+
+TEST_F(OpenGLLibplaceboBackendTest, ShutdownDestroysOpenGLBeforeLog)
+{
+  COpenGLLibplaceboBackend backend{ValidContext(), BackendApi()};
+  ASSERT_TRUE(backend.Initialize());
+
+  backend.Shutdown();
+
+  EXPECT_EQ(g_observation.events,
+            std::vector<BackendEvent>({BackendEvent::LOG_CREATE, BackendEvent::OPENGL_CREATE,
+                                       BackendEvent::OPENGL_DESTROY, BackendEvent::LOG_DESTROY}));
+}
+
+TEST_F(OpenGLLibplaceboBackendTest, LogCreationFailureDoesNotCreateOrDestroyResources)
+{
+  g_observation.logCreateSucceeds = false;
+  COpenGLLibplaceboBackend backend{ValidContext(), BackendApi()};
+
+  EXPECT_FALSE(backend.Initialize());
+  EXPECT_EQ(g_observation.events, std::vector<BackendEvent>({BackendEvent::LOG_CREATE}));
+  EXPECT_FALSE(backend.Snapshot().ready);
+}
+
+TEST_F(OpenGLLibplaceboBackendTest, OpenGLCreationFailureDestroysOnlyCreatedLog)
+{
+  g_observation.openGlCreateSucceeds = false;
+  COpenGLLibplaceboBackend backend{ValidContext(), BackendApi()};
+
+  EXPECT_FALSE(backend.Initialize());
+  EXPECT_EQ(g_observation.events,
+            std::vector<BackendEvent>({BackendEvent::LOG_CREATE, BackendEvent::OPENGL_CREATE,
+                                       BackendEvent::LOG_DESTROY}));
+  EXPECT_FALSE(backend.Snapshot().ready);
+}
+
+TEST_F(OpenGLLibplaceboBackendTest, MissingGpuTearsDownPartialOpenGLAndLog)
+{
+  g_observation.gpuAvailable = false;
+  COpenGLLibplaceboBackend backend{ValidContext(), BackendApi()};
+
+  EXPECT_FALSE(backend.Initialize());
+  EXPECT_EQ(g_observation.events,
+            std::vector<BackendEvent>({BackendEvent::LOG_CREATE, BackendEvent::OPENGL_CREATE,
+                                       BackendEvent::OPENGL_DESTROY, BackendEvent::LOG_DESTROY}));
+  EXPECT_FALSE(backend.Snapshot().ready);
+}
+
+TEST_F(OpenGLLibplaceboBackendTest, InvalidContextFactsFailBeforeResourceConstruction)
+{
+  const std::vector<OpenGLLibplaceboContext> invalidContexts = {
+      {EGL_NO_DISPLAY, reinterpret_cast<EGLContext>(uintptr_t{2}), FakeGetProc, 1},
+      {reinterpret_cast<EGLDisplay>(uintptr_t{1}), EGL_NO_CONTEXT, FakeGetProc, 1},
+      {reinterpret_cast<EGLDisplay>(uintptr_t{1}), reinterpret_cast<EGLContext>(uintptr_t{2}),
+       nullptr, 1},
+      {reinterpret_cast<EGLDisplay>(uintptr_t{1}), reinterpret_cast<EGLContext>(uintptr_t{2}),
+       FakeGetProc, 0},
+  };
+
+  for (const auto& context : invalidContexts)
+  {
+    g_observation = {};
+    COpenGLLibplaceboBackend backend{context, BackendApi()};
+    EXPECT_FALSE(backend.Initialize());
+    EXPECT_TRUE(g_observation.events.empty());
+    EXPECT_FALSE(backend.Snapshot().ready);
+  }
+}
+
+TEST_F(OpenGLLibplaceboBackendTest, RepeatedShutdownDoesNotDoubleDestroy)
+{
+  COpenGLLibplaceboBackend backend{ValidContext(), BackendApi()};
+  ASSERT_TRUE(backend.Initialize());
+
+  backend.Shutdown();
+  backend.Shutdown();
+
+  EXPECT_EQ(g_observation.events,
+            std::vector<BackendEvent>({BackendEvent::LOG_CREATE, BackendEvent::OPENGL_CREATE,
+                                       BackendEvent::OPENGL_DESTROY, BackendEvent::LOG_DESTROY}));
+}
+
+TEST_F(OpenGLLibplaceboBackendTest, SnapshotAfterShutdownDoesNotExposeStaleBorrowedFacts)
+{
+  COpenGLLibplaceboBackend backend{ValidContext(), BackendApi()};
+  ASSERT_TRUE(backend.Initialize());
+
+  backend.Shutdown();
+  const auto snapshot = backend.Snapshot();
+
+  EXPECT_FALSE(snapshot.ready);
+  EXPECT_EQ(snapshot.log, nullptr);
+  EXPECT_EQ(snapshot.gpu, nullptr);
+  EXPECT_EQ(snapshot.contextGeneration, 0U);
+}
+
+TEST_F(OpenGLLibplaceboBackendTest, ContextGenerationIsPreservedWithoutAdvancement)
+{
+  COpenGLLibplaceboBackend backend{ValidContext(93), BackendApi()};
+  ASSERT_TRUE(backend.Initialize());
+
+  EXPECT_EQ(backend.Snapshot().contextGeneration, 93U);
+  EXPECT_EQ(backend.Snapshot().contextGeneration, 93U);
+}
