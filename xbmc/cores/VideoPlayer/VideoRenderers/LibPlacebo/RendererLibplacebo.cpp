@@ -6,9 +6,11 @@
 #include "RendererLibplacebo.h"
 
 using KODI::VIDEO::LIBPLACEBO::CLibplaceboRenderCore;
+using KODI::VIDEO::LIBPLACEBO::CLibplaceboRendererSlots;
 using KODI::VIDEO::LIBPLACEBO::ILibplaceboBackend;
 using KODI::VIDEO::LIBPLACEBO::LibplaceboBackendSnapshot;
 using KODI::VIDEO::LIBPLACEBO::LibplaceboRendererApi;
+using KODI::VIDEO::LIBPLACEBO::RendererSlotShutdownStatus;
 
 CRendererLibplacebo::CRendererLibplacebo(std::unique_ptr<ILibplaceboBackend> backend,
                                          LibplaceboRendererApi rendererApi)
@@ -29,7 +31,7 @@ bool CRendererLibplacebo::InitializeLibplacebo()
 
   if (m_core != nullptr)
   {
-    m_initialized = m_core->IsExactFor(m_backend->Snapshot());
+    m_initialized = m_slots != nullptr && m_core->IsExactFor(m_backend->Snapshot());
     return m_initialized;
   }
 
@@ -47,7 +49,9 @@ bool CRendererLibplacebo::InitializeLibplacebo()
     return false;
   }
 
+  auto slots = std::make_unique<CLibplaceboRendererSlots>(NUM_BUFFERS);
   m_core = std::move(core);
+  m_slots = std::move(slots);
   m_initialized = true;
   return true;
 }
@@ -136,6 +140,13 @@ bool CRendererLibplacebo::IsPictureIdentityCurrent(int, const VideoPictureIdenti
 void CRendererLibplacebo::UnInit()
 {
   m_initialized = false;
+
+  if (m_slots != nullptr)
+  {
+    if (m_slots->Shutdown() != RendererSlotShutdownStatus::QUIESCENT)
+      return;
+    m_slots.reset();
+  }
 
   if (m_core != nullptr)
   {

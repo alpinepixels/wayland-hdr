@@ -64,6 +64,12 @@ struct PresentationResourceLease
     return !primaryHandle.has_value() && auxiliaryIdentity.has_value() &&
            auxiliaryIdentity->IsValid();
   }
+
+  [[nodiscard]] bool operator==(const PresentationResourceLease& other) const
+  {
+    return role == other.role && primaryHandle == other.primaryHandle &&
+           auxiliaryIdentity == other.auxiliaryIdentity;
+  }
 };
 
 /*!\brief One logical presentation and all independently-owned contributors.

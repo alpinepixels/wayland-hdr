@@ -30,6 +30,7 @@ set(SOURCES TestAudioFrameAdmission.cpp
 if(TARGET ${APP_NAME_LC}::LibPlacebo)
   list(APPEND SOURCES TestLibplaceboArchitectureTrench.cpp
                       TestLibplaceboRenderCore.cpp
+                      TestLibplaceboRendererSlots.cpp
                       TestRendererLibplacebo.cpp)
 endif()
 

@@ -1,0 +1,162 @@
+/*
+ *  Copyright (C) 2026 Team Kodi
+ *  SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#pragma once
+
+#include "GraphicsExecutionContext.h"
+#include "PresentationResources.h"
+#include "RendererCompletion.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <vector>
+
+namespace KODI::VIDEO::LIBPLACEBO
+{
+
+/*!\brief Exact incarnation of one renderer-local slot. */
+struct RendererSlotHandle
+{
+  std::size_t index{};
+  uint64_t generation{};
+
+  [[nodiscard]] bool IsValid() const { return generation != 0; }
+
+  [[nodiscard]] bool operator==(const RendererSlotHandle& other) const
+  {
+    return index == other.index && generation == other.generation;
+  }
+
+  [[nodiscard]] bool operator!=(const RendererSlotHandle& other) const { return !(*this == other); }
+};
+
+enum class RendererSlotLifecycleState
+{
+  FREE,
+  OCCUPIED,
+  RETIRING,
+};
+
+/*!\brief Renderer-local state of one contributing resource lease. */
+enum class RendererResourceLifecycleState
+{
+  NOT_IMPORTED,
+  RETIRING,
+  TERMINAL,
+};
+
+struct RendererSlotResourceState
+{
+  PresentationResourceLease lease;
+  RendererResourceLifecycleState state{RendererResourceLifecycleState::NOT_IMPORTED};
+
+  // INVALID means no GPU/backend work was submitted. A later slice may attach
+  // exact PENDING/COMPLETE evidence but may never treat renderer-wide idle as
+  // evidence for this resource.
+  RendererCompletionToken completion;
+};
+
+struct RendererSlotSnapshot
+{
+  RendererSlotHandle handle;
+  RendererSlotLifecycleState state{RendererSlotLifecycleState::FREE};
+  VideoPictureIdentity presentationIdentity;
+  PresentationResourceSet resources;
+  GraphicsExecutionContextIdentity executionContext;
+  std::vector<RendererSlotResourceState> resourceStates;
+};
+
+enum class RendererSlotAcquireStatus
+{
+  ACCEPTED,
+  INVALID_PRESENTATION,
+  INVALID_RESOURCE_SET,
+  INVALID_CONTEXT,
+  UNSUPPORTED_RESOURCE_SET,
+  NO_FREE_SLOT,
+  GENERATION_EXHAUSTED,
+};
+
+struct RendererSlotAcquireResult
+{
+  RendererSlotAcquireStatus status{RendererSlotAcquireStatus::INVALID_RESOURCE_SET};
+  RendererSlotHandle handle;
+
+  [[nodiscard]] bool IsAccepted() const { return status == RendererSlotAcquireStatus::ACCEPTED; }
+};
+
+enum class RendererSlotTransitionStatus
+{
+  ACCEPTED,
+  ALREADY_RETIRING,
+  ALREADY_TERMINAL,
+  STALE_SLOT,
+  STALE_CONTEXT,
+  INVALID_RESOURCE,
+  INVALID_STATE,
+  PENDING_COMPLETION,
+};
+
+enum class RendererSlotShutdownStatus
+{
+  QUIESCENT,
+  PENDING_COMPLETION,
+};
+
+/*!\brief Renderer-owned resource table, separate from RenderManager scheduling.
+ *
+ * This helper records renderer-local resource ownership only. It neither
+ * imports, renders, schedules, nor accepts public CBaseRenderer submission.
+ * The single-primary public path uses ReserveCurrentExecution(); the broader
+ * structural reservation is intentionally limited to deterministic ownership
+ * tests until a future slice authorizes auxiliary execution.
+ */
+class CLibplaceboRendererSlots
+{
+public:
+  explicit CLibplaceboRendererSlots(std::size_t slotCount);
+
+  CLibplaceboRendererSlots(const CLibplaceboRendererSlots&) = delete;
+  CLibplaceboRendererSlots& operator=(const CLibplaceboRendererSlots&) = delete;
+
+  [[nodiscard]] RendererSlotAcquireResult ReserveCurrentExecution(
+      const PresentationResourceSet& resources, const GraphicsExecutionContextIdentity& context);
+
+  // Structural ownership only: no importer, execution, or presentation path
+  // calls this for auxiliary resources in S02.1.
+  [[nodiscard]] RendererSlotAcquireResult ReserveForStructuralOwnership(
+      const PresentationResourceSet& resources, const GraphicsExecutionContextIdentity& context);
+
+  [[nodiscard]] RendererSlotTransitionStatus Retire(
+      const RendererSlotHandle& handle, const GraphicsExecutionContextIdentity& context);
+  [[nodiscard]] RendererSlotTransitionStatus TerminalizeResource(
+      const RendererSlotHandle& handle,
+      const PresentationResourceLease& resource,
+      const GraphicsExecutionContextIdentity& context);
+
+  [[nodiscard]] std::optional<RendererSlotSnapshot> Snapshot(
+      const RendererSlotHandle& handle) const;
+  [[nodiscard]] RendererSlotShutdownStatus Shutdown();
+
+private:
+  struct RendererSlotRecord
+  {
+    uint64_t lastGeneration{};
+    RendererSlotLifecycleState state{RendererSlotLifecycleState::FREE};
+    std::optional<RendererSlotSnapshot> occupancy;
+  };
+
+  [[nodiscard]] RendererSlotAcquireResult Reserve(const PresentationResourceSet& resources,
+                                                  const GraphicsExecutionContextIdentity& context);
+  [[nodiscard]] RendererSlotRecord* FindExactSlot(const RendererSlotHandle& handle);
+  [[nodiscard]] const RendererSlotRecord* FindExactSlot(const RendererSlotHandle& handle) const;
+  [[nodiscard]] static bool AllResourcesTerminal(const RendererSlotSnapshot& slot);
+  void ReturnSlotToFree(RendererSlotRecord& slot);
+
+  std::vector<RendererSlotRecord> m_slots;
+};
+
+} // namespace KODI::VIDEO::LIBPLACEBO

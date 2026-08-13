@@ -7,6 +7,7 @@
 
 #include "LibplaceboBackend.h"
 #include "LibplaceboRenderCore.h"
+#include "RendererSlots.h"
 #include "cores/VideoPlayer/VideoRenderers/BaseRenderer.h"
 
 #include <memory>
@@ -24,6 +25,7 @@ public:
 
   [[nodiscard]] bool InitializeLibplacebo();
   [[nodiscard]] bool IsLibplaceboInitialized() const { return m_initialized; }
+  [[nodiscard]] bool IsRendererSlotOwnershipInitialized() const { return m_slots != nullptr; }
 
   bool Configure(const VideoPicture& picture, float fps, unsigned int orientation) override;
   bool IsConfigured() override;
@@ -81,6 +83,7 @@ public:
 private:
   std::unique_ptr<KODI::VIDEO::LIBPLACEBO::ILibplaceboBackend> m_backend;
   std::unique_ptr<KODI::VIDEO::LIBPLACEBO::CLibplaceboRenderCore> m_core;
+  std::unique_ptr<KODI::VIDEO::LIBPLACEBO::CLibplaceboRendererSlots> m_slots;
   KODI::VIDEO::LIBPLACEBO::LibplaceboRendererApi m_rendererApi;
   bool m_initialized{false};
   bool m_backendShutdown{false};

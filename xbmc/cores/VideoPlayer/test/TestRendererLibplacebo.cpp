@@ -128,6 +128,7 @@ TEST_F(RendererLibplaceboTest, ReadyBackendCreatesOneCoreOwnedRenderer)
 
   EXPECT_TRUE(renderer.InitializeLibplacebo());
   EXPECT_TRUE(renderer.IsLibplaceboInitialized());
+  EXPECT_TRUE(renderer.IsRendererSlotOwnershipInitialized());
   EXPECT_EQ(
       std::count(g_observation.events.begin(), g_observation.events.end(), ShellEvent::CORE_CREATE),
       1);
@@ -142,6 +143,7 @@ TEST_F(RendererLibplaceboTest, InvalidBackendSnapshotFailsClosedWithoutCoreOwner
 
   EXPECT_FALSE(renderer.InitializeLibplacebo());
   EXPECT_FALSE(renderer.IsLibplaceboInitialized());
+  EXPECT_FALSE(renderer.IsRendererSlotOwnershipInitialized());
   EXPECT_EQ(
       std::count(g_observation.events.begin(), g_observation.events.end(), ShellEvent::CORE_CREATE),
       0);

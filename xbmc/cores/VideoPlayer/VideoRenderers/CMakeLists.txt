@@ -30,6 +30,7 @@ if(TARGET ${APP_NAME_LC}::LibPlacebo)
   list(APPEND SOURCES LibPlacebo/LibplaceboRenderCore.cpp
                       LibPlacebo/LibPlaceboUtils.cpp
                       LibPlacebo/RendererLibplacebo.cpp
+                      LibPlacebo/RendererSlots.cpp
                       LibPlaceboLibav.c
                       LinuxRendererGLColorTranslation.cpp)
   list(APPEND HEADERS LibPlacebo/ExternalImageDescriptor.h
@@ -43,6 +44,7 @@ if(TARGET ${APP_NAME_LC}::LibPlacebo)
                       LibPlacebo/PresentationResources.h
                       LibPlacebo/RendererLibplacebo.h
                       LibPlacebo/RendererCompletion.h
+                      LibPlacebo/RendererSlots.h
                       LinuxRendererGLColorTranslation.h)
 endif()
 
