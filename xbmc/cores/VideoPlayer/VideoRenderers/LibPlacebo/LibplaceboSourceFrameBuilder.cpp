@@ -19,6 +19,8 @@ LibplaceboFrameBuildStatus ToBuildStatus(LibplaceboSourceFrameDescriptionStatus 
       return LibplaceboFrameBuildStatus::SUCCESS;
     case LibplaceboSourceFrameDescriptionStatus::INVALID_SOURCE_COLOR:
       return LibplaceboFrameBuildStatus::INVALID_SOURCE_COLOR;
+    case LibplaceboSourceFrameDescriptionStatus::INVALID_DYNAMIC_METADATA:
+      return LibplaceboFrameBuildStatus::INVALID_SOURCE_COLOR;
     case LibplaceboSourceFrameDescriptionStatus::INVALID_CROP:
       return LibplaceboFrameBuildStatus::INVALID_CROP;
     case LibplaceboSourceFrameDescriptionStatus::INVALID_LAYOUT:

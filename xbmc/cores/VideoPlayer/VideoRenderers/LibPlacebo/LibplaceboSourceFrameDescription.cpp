@@ -8,6 +8,13 @@
 #include "LibPlaceboUtils.h"
 #include "cores/VideoPlayer/VideoColorRenderExecution.h"
 
+extern "C"
+{
+#include <libavutil/hdr_dynamic_metadata.h>
+}
+#define PL_LIBAV_IMPLEMENTATION 0
+#include <libplacebo/utils/libav.h>
+
 #include <cmath>
 
 namespace KODI::VIDEO::LIBPLACEBO
@@ -42,6 +49,33 @@ void MapStaticMetadata(const KODI::VIDEO::VideoStaticHdrMetadata& metadata, pl_h
     hdr.max_cll = metadata.contentLight->maxCll;
     hdr.max_fall = metadata.contentLight->maxFall;
   }
+}
+
+bool MapHdr10PlusMetadata(const KODI::VIDEO::VideoColorRenderRequest& request,
+                          pl_hdr_metadata& hdr)
+{
+  using namespace KODI::VIDEO;
+  if (request.processing.dynamicMetadata != DynamicMetadataMode::PROCESS)
+    return true;
+  if (request.source.classification != VideoSourceClassification::HDR10_PLUS)
+    return false;
+
+  const auto& metadata = request.source.dynamicMetadata.hdr10Plus;
+  if (!metadata.HasUsableDynamicMetadata())
+    return false;
+
+#ifdef PL_HAVE_LAV_HDR
+  AVDynamicHDRPlus parsed{};
+  if (av_dynamic_hdr_plus_from_t35(&parsed, metadata.payload.data(), metadata.payload.size()) < 0)
+    return false;
+  // pl_map_hdr_metadata copies dynamic HDR10+ values into pl_hdr_metadata;
+  // neither the parser result nor request-owned payload escapes this call.
+  const pl_av_hdr_metadata mapped{nullptr, nullptr, &parsed};
+  pl_map_hdr_metadata(&hdr, &mapped);
+  return true;
+#else
+  return false;
+#endif
 }
 
 void ApplyChromaLocation(AVChromaLocation source,
@@ -157,6 +191,8 @@ LibplaceboSourceFrameDescriptionStatus PopulateLibplaceboSourceFrameDescription(
   frame.color.primaries = AvToPlPrimaries(request.source.encoding.primaries);
   frame.color.transfer = AvToPlTransfer(request.source.encoding.transfer);
   MapStaticMetadata(request.source.staticMetadata, frame.color.hdr);
+  if (!MapHdr10PlusMetadata(request, frame.color.hdr))
+    return LibplaceboSourceFrameDescriptionStatus::INVALID_DYNAMIC_METADATA;
 
   KODI::VIDEO::VideoColorBackendLayout backend;
   KODI::VIDEO::VideoColorCropRectangle crop;

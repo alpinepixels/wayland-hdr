@@ -47,6 +47,45 @@ bool IsS081StaticProcessingAdmitted(const KODI::VIDEO::VideoColorRenderRequest& 
           request.processing.colorMap.mode == VideoColorMapMode::EXPLICIT_TONE_MAP);
 }
 
+bool IsS082Hdr10PlusOrHlgProcessingAdmitted(
+    const KODI::VIDEO::VideoColorRenderRequest& request)
+{
+  using namespace KODI::VIDEO;
+  if (!request.IsGenerationQualified() || !IsVideoColorProcessingStateValid(request.processing) ||
+      !IsVideoColorOutputStateValid(request.desiredOutput) ||
+      request.disposition != PolicyDisposition::SUPPORTED ||
+      request.execution != ColorExecutionDisposition::QUALIFIED ||
+      request.safeFallbackExecution != SafeFallbackExecution::NONE ||
+      request.processing.path != ProcessingPath::COLOR_PROCESSOR ||
+      request.processing.dolbyVisionReshape != DolbyVisionReshapeMode::NONE ||
+      request.scanMode != SourceScanMode::PROGRESSIVE)
+    return false;
+
+  if (IsS081StaticProcessingAdmitted(request))
+    return true;
+
+  const bool sdrTarget = request.desiredOutput.encoding == OutputEncoding::SDR_BT709 &&
+                         request.desiredOutput.mode == VideoOutputMode::SDR;
+  const bool pqTarget = request.desiredOutput.encoding == OutputEncoding::PQ_BT2020 &&
+                        request.desiredOutput.mode == VideoOutputMode::HDR_PQ;
+  const bool explicitToneMap =
+      request.processing.colorMap.mode == VideoColorMapMode::EXPLICIT_TONE_MAP;
+  const bool displayPeak =
+      request.processing.colorMap.mode == VideoColorMapMode::DISPLAY_PEAK_ADAPTATION;
+
+  if (request.source.classification == VideoSourceClassification::HDR10_PLUS &&
+      request.processing.dynamicMetadata == DynamicMetadataMode::PROCESS)
+    return (sdrTarget && request.processing.toneMap == ToneMapMode::HDR_TO_SDR && explicitToneMap) ||
+           (pqTarget && request.processing.toneMap == ToneMapMode::NONE && displayPeak);
+
+  if (request.source.classification == VideoSourceClassification::HLG &&
+      request.processing.dynamicMetadata == DynamicMetadataMode::NONE)
+    return (sdrTarget && request.processing.toneMap == ToneMapMode::HLG_TO_SDR && explicitToneMap) ||
+           (pqTarget && request.processing.toneMap == ToneMapMode::HLG_TO_PQ && displayPeak);
+
+  return false;
+}
+
 LibplaceboTargetFrameBuildResult CLibplaceboTargetFrameBuilder::Build(
     LibplaceboRenderTargetBorrow borrow, const KODI::VIDEO::VideoColorRenderRequest& request) const
 {

@@ -4,6 +4,7 @@
  */
 
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderParamsBuilder.h"
+#include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboSourceFrameDescription.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboTargetFrameBuilder.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/OpenGLLibplaceboRenderTargetProvider.h"
 
@@ -12,8 +13,15 @@
 #include <limits>
 #include <memory>
 #include <type_traits>
+#include <vector>
 
 #include <gtest/gtest.h>
+
+extern "C"
+{
+#include <libavutil/hdr_dynamic_metadata.h>
+#include <libavutil/mem.h>
+}
 
 using namespace KODI::VIDEO;
 using namespace KODI::VIDEO::LIBPLACEBO;
@@ -78,6 +86,64 @@ VideoColorRenderRequest Request()
   request.desiredOutput.encoding = OutputEncoding::SDR_BT709;
   request.desiredOutput.mode = VideoOutputMode::SDR;
   return request;
+}
+
+VideoColorRenderRequest SourceRequest(VideoSourceClassification classification,
+                                      AVColorTransferCharacteristic transfer)
+{
+  auto request = Request();
+  request.source.classification = classification;
+  request.source.encoding = {AVCOL_PRI_BT2020, transfer, AVCOL_SPC_BT2020_NCL,
+                             VideoColorRange::LIMITED, AVCHROMA_LOC_LEFT};
+  request.source.layout.kind = VideoSourceLayoutKind::SOFTWARE_PLANES;
+  request.source.layout.decodedWidth = 16;
+  request.source.layout.decodedHeight = 8;
+  request.source.layout.visibleWidth = 16;
+  request.source.layout.visibleHeight = 8;
+  request.source.layout.codedWidth = 16;
+  request.source.layout.codedHeight = 8;
+  request.source.layout.pixelFormat = AV_PIX_FMT_P010LE;
+  request.source.layout.planeCount = 2;
+  request.source.layout.sampleDepth = 10;
+  request.source.layout.storageDepth = 16;
+  request.source.layout.packing = {10, 16, 6, VideoSamplePacking::MSB_ALIGNED};
+  request.importedLayout.importedTextureCount = 2;
+  request.importedLayout.libplaceboPlaneCount = 2;
+  request.importedLayout.planes[0] = {1, 0, 0};
+  request.importedLayout.planes[1] = {2, 1, 1};
+  request.importedLayout.packing = request.source.layout.packing;
+  return request;
+}
+
+LibplaceboImportedResourceLayout ImportedSourceLayout()
+{
+  LibplaceboImportedResourceLayout layout;
+  layout.sourceLayoutKind = VideoSourceLayoutKind::SOFTWARE_PLANES;
+  layout.decodedWidth = 16;
+  layout.decodedHeight = 8;
+  layout.sampleDepth = 10;
+  layout.storageDepth = 16;
+  layout.bitShift = 6;
+  layout.planes = {{0, 16, 8, 1, {PL_CHANNEL_Y}}, {1, 8, 4, 2, {PL_CHANNEL_CB, PL_CHANNEL_CR}}};
+  return layout;
+}
+
+std::vector<uint8_t> Hdr10PlusPayload()
+{
+  AVDynamicHDRPlus metadata{};
+  metadata.application_version = 0;
+  metadata.num_windows = 1;
+  metadata.targeted_system_display_maximum_luminance = {1000, 1};
+  for (AVRational& maxScl : metadata.params[0].maxscl)
+    maxScl = {1, 10};
+  metadata.params[0].average_maxrgb = {1, 20};
+  metadata.params[0].fraction_bright_pixels = {0, 1};
+  uint8_t* serialized{};
+  size_t size{};
+  EXPECT_EQ(av_dynamic_hdr_plus_to_t35(&metadata, &serialized, &size), 0);
+  std::vector<uint8_t> result(serialized, serialized + size);
+  av_free(serialized);
+  return result;
 }
 
 std::unique_ptr<LibplaceboRenderTargetResource> Target()
@@ -244,6 +310,57 @@ TEST_F(LibplaceboStaticColorExecutionTest, DisplayPeakAdaptationUsesSplineWithou
   EXPECT_EQ(result.prepared->Params().color_map_params->tone_mapping_function,
             &pl_tone_map_spline);
   EXPECT_EQ(result.prepared->Params().peak_detect_params, nullptr);
+}
+
+TEST_F(LibplaceboStaticColorExecutionTest,
+       Hdr10PlusMetadataIsMappedFromRequestOwnedPayloadWithoutPointerRetention)
+{
+  auto request = SourceRequest(VideoSourceClassification::HDR10_PLUS, AVCOL_TRC_SMPTE2084);
+  request.processing.dynamicMetadata = DynamicMetadataMode::PROCESS;
+  request.source.dynamicMetadata.hdr10Plus = {DynamicMetadataStatus::VALID,
+                                              DynamicMetadataRole::PRIMARY, true, Hdr10PlusPayload()};
+  pl_frame frame{};
+  ASSERT_EQ(PopulateLibplaceboSourceFrameDescription(request, ImportedSourceLayout(), frame),
+            LibplaceboSourceFrameDescriptionStatus::SUCCESS);
+  EXPECT_EQ(frame.color.transfer, PL_COLOR_TRC_PQ);
+  EXPECT_GT(frame.color.hdr.scene_max[0], 0.0F);
+  const float mappedSceneMax = frame.color.hdr.scene_max[0];
+  request.source.dynamicMetadata.hdr10Plus.payload.clear();
+  EXPECT_EQ(frame.color.hdr.scene_max[0], mappedSceneMax);
+}
+
+TEST_F(LibplaceboStaticColorExecutionTest,
+       MalformedHdr10PlusAndQualifiedHlgPathsAreDistinguishedBeforeWork)
+{
+  auto hdr10Plus = SourceRequest(VideoSourceClassification::HDR10_PLUS, AVCOL_TRC_SMPTE2084);
+  hdr10Plus.processing.dynamicMetadata = DynamicMetadataMode::PROCESS;
+  hdr10Plus.source.dynamicMetadata.hdr10Plus = {DynamicMetadataStatus::VALID,
+                                                DynamicMetadataRole::PRIMARY, true, {0xff}};
+  pl_frame frame{};
+  EXPECT_EQ(PopulateLibplaceboSourceFrameDescription(hdr10Plus, ImportedSourceLayout(), frame),
+            LibplaceboSourceFrameDescriptionStatus::INVALID_DYNAMIC_METADATA);
+
+  auto hlg = SourceRequest(VideoSourceClassification::HLG, AVCOL_TRC_ARIB_STD_B67);
+  hlg.processing.toneMap = ToneMapMode::HLG_TO_SDR;
+  hlg.processing.colorMap.mode = VideoColorMapMode::EXPLICIT_TONE_MAP;
+  hlg.processing.colorMap.toneMapMethod = VideoToneMapMethod::REINHARD;
+  hlg.processing.colorMap.toneMapParameter = 0.6;
+  EXPECT_TRUE(IsS082Hdr10PlusOrHlgProcessingAdmitted(hlg));
+  ASSERT_EQ(PopulateLibplaceboSourceFrameDescription(hlg, ImportedSourceLayout(), frame),
+            LibplaceboSourceFrameDescriptionStatus::SUCCESS);
+  EXPECT_EQ(frame.color.transfer, PL_COLOR_TRC_HLG);
+  ASSERT_TRUE(CLibplaceboRenderParamsBuilder{}.Build(hlg).IsSuccess());
+
+  hlg.desiredOutput.encoding = OutputEncoding::PQ_BT2020;
+  hlg.desiredOutput.mode = VideoOutputMode::HDR_PQ;
+  hlg.desiredOutput.renderTarget.peakLuminanceNits = 1000.0F;
+  hlg.desiredOutput.renderTarget.luminanceSource = HdrOutputLuminanceSource::ACTIVE_DISPLAY;
+  hlg.processing.toneMap = ToneMapMode::HLG_TO_PQ;
+  hlg.processing.colorMap.mode = VideoColorMapMode::DISPLAY_PEAK_ADAPTATION;
+  hlg.processing.colorMap.toneMapMethod = VideoToneMapMethod::OFF;
+  hlg.processing.colorMap.toneMapParameter = 1.0;
+  EXPECT_TRUE(IsS082Hdr10PlusOrHlgProcessingAdmitted(hlg));
+  ASSERT_TRUE(CLibplaceboRenderParamsBuilder{}.Build(hlg).IsSuccess());
 }
 
 static_assert(!std::is_copy_constructible_v<LibplaceboPreparedRenderParams>);

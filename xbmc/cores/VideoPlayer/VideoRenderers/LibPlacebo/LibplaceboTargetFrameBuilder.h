@@ -60,6 +60,8 @@ struct LibplaceboTargetFrameBuildResult
     const KODI::VIDEO::VideoColorRenderRequest& request);
 [[nodiscard]] bool IsS081StaticProcessingAdmitted(
     const KODI::VIDEO::VideoColorRenderRequest& request);
+[[nodiscard]] bool IsS082Hdr10PlusOrHlgProcessingAdmitted(
+    const KODI::VIDEO::VideoColorRenderRequest& request);
 
 class CLibplaceboTargetFrameBuilder
 {

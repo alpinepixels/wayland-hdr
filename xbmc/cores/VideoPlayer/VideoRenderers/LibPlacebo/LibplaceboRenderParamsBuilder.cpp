@@ -27,7 +27,8 @@ LibplaceboRenderParamsBuildResult CLibplaceboRenderParamsBuilder::Build(
       colorMap->tone_mapping_function = &pl_tone_map_spline;
       break;
     case VideoColorMapMode::EXPLICIT_TONE_MAP:
-      if (request.processing.toneMap != ToneMapMode::HDR_TO_SDR ||
+      if ((request.processing.toneMap != ToneMapMode::HDR_TO_SDR &&
+           request.processing.toneMap != ToneMapMode::HLG_TO_SDR) ||
           request.desiredOutput.encoding != OutputEncoding::SDR_BT709 ||
           request.desiredOutput.mode != VideoOutputMode::SDR)
         return {LibplaceboRenderParamsBuildStatus::INVALID_QUALIFIED_REQUEST, std::nullopt};

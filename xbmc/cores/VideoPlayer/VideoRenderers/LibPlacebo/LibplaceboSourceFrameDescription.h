@@ -17,6 +17,7 @@ enum class LibplaceboSourceFrameDescriptionStatus
 {
   SUCCESS,
   INVALID_SOURCE_COLOR,
+  INVALID_DYNAMIC_METADATA,
   INVALID_CROP,
   INVALID_LAYOUT,
 };
