@@ -7,6 +7,7 @@
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboSourceFrameDescription.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboTargetFrameBuilder.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/OpenGLLibplaceboRenderTargetProvider.h"
+#include "cores/VideoPlayer/VideoColorRenderExecution.h"
 
 #include <cmath>
 #include <cstdint>
@@ -438,9 +439,13 @@ TEST_F(LibplaceboStaticColorExecutionTest,
         std::pair{VideoSourceClassification::DOLBY_VISION_PROFILE_8_1,
                   DolbyVisionReshapeMode::OPTIONAL_APPLY},
         std::pair{VideoSourceClassification::DOLBY_VISION_PROFILE_8_4,
+                  DolbyVisionReshapeMode::REQUIRED},
+        std::pair{VideoSourceClassification::DOLBY_VISION_UNSUPPORTED,
                   DolbyVisionReshapeMode::REQUIRED}})
   {
     auto request = DolbyVisionRequest(classification, reshapeMode);
+    if (classification == VideoSourceClassification::DOLBY_VISION_UNSUPPORTED)
+      request.source.dynamicMetadata.dolbyVisionRpu = {};
     ASSERT_TRUE(request.source.IsStructurallyValid());
     ASSERT_TRUE(IsS083DolbyVisionProcessingAdmitted(request));
     pl_frame frame{};
@@ -483,6 +488,61 @@ TEST_F(LibplaceboStaticColorExecutionTest, DolbyVisionNlqOrResidualNeverReachesL
                                 DolbyVisionReshapeMode::REQUIRED);
   request.source.dolbyVision->residualRequirement = DolbyVisionResidualRequirement::REQUIRED;
   EXPECT_FALSE(IsS083DolbyVisionProcessingAdmitted(request));
+}
+
+TEST_F(LibplaceboStaticColorExecutionTest,
+       QualifiedCompatibleBaseFallbacksDoNotAttachDolbyVisionBacking)
+{
+  auto hdr10Base = DolbyVisionRequest(VideoSourceClassification::DOLBY_VISION_PROFILE_8_1,
+                                      DolbyVisionReshapeMode::OPTIONAL_SKIP);
+  hdr10Base.disposition = PolicyDisposition::SAFE_FALLBACK;
+  hdr10Base.execution = ColorExecutionDisposition::SAFE_FALLBACK;
+  hdr10Base.safeFallbackExecution = SafeFallbackExecution::QUALIFIED_PROCESSING;
+  hdr10Base.processing.dynamicMetadata = DynamicMetadataMode::NONE;
+  hdr10Base.processing.toneMap = ToneMapMode::HDR_TO_SDR;
+  hdr10Base.processing.colorMap.mode = VideoColorMapMode::EXPLICIT_TONE_MAP;
+  hdr10Base.processing.colorMap.toneMapMethod = VideoToneMapMethod::REINHARD;
+  hdr10Base.processing.colorMap.toneMapParameter = 0.5;
+  hdr10Base.desiredOutput.encoding = OutputEncoding::SDR_BT709;
+  hdr10Base.desiredOutput.mode = VideoOutputMode::SDR;
+  hdr10Base.desiredOutput.renderTarget = {};
+  ASSERT_TRUE(hdr10Base.source.IsStructurallyValid());
+  ASSERT_TRUE(IsVideoColorProcessingStateValid(hdr10Base.processing));
+  ASSERT_TRUE(IsVideoColorOutputStateValid(hdr10Base.desiredOutput));
+  ASSERT_TRUE(IsS081StaticProcessingAdmitted(hdr10Base));
+  ASSERT_TRUE(IsS083DolbyVisionProcessingAdmitted(hdr10Base));
+  pl_frame frame{};
+  LibplaceboFrameDescriptionBacking backing;
+  ASSERT_EQ(PopulateLibplaceboSourceFrameDescription(hdr10Base, ImportedSourceLayout(), frame),
+            LibplaceboSourceFrameDescriptionStatus::SUCCESS);
+  EXPECT_EQ(PopulateLibplaceboDolbyVisionDescription(hdr10Base, backing, frame),
+            LibplaceboSourceFrameDescriptionStatus::SUCCESS);
+  EXPECT_EQ(frame.repr.dovi, nullptr);
+  EXPECT_EQ(frame.color.transfer, PL_COLOR_TRC_PQ);
+
+  auto hlgBase = DolbyVisionRequest(VideoSourceClassification::DOLBY_VISION_PROFILE_8_4,
+                                    DolbyVisionReshapeMode::OPTIONAL_SKIP);
+  hlgBase.disposition = PolicyDisposition::SAFE_FALLBACK;
+  hlgBase.execution = ColorExecutionDisposition::SAFE_FALLBACK;
+  hlgBase.safeFallbackExecution = SafeFallbackExecution::QUALIFIED_PROCESSING;
+  hlgBase.processing.dynamicMetadata = DynamicMetadataMode::RETAIN_ONLY;
+  hlgBase.processing.toneMap = ToneMapMode::HLG_TO_SDR;
+  hlgBase.processing.colorMap.mode = VideoColorMapMode::EXPLICIT_TONE_MAP;
+  hlgBase.processing.colorMap.toneMapMethod = VideoToneMapMethod::REINHARD;
+  hlgBase.processing.colorMap.toneMapParameter = 0.5;
+  hlgBase.desiredOutput.encoding = OutputEncoding::SDR_BT709;
+  hlgBase.desiredOutput.mode = VideoOutputMode::SDR;
+  hlgBase.desiredOutput.renderTarget = {};
+  ASSERT_TRUE(hlgBase.source.IsStructurallyValid());
+  ASSERT_TRUE(IsS083DolbyVisionProcessingAdmitted(hlgBase));
+  frame = {};
+  backing = {};
+  ASSERT_EQ(PopulateLibplaceboSourceFrameDescription(hlgBase, ImportedSourceLayout(), frame),
+            LibplaceboSourceFrameDescriptionStatus::SUCCESS);
+  EXPECT_EQ(PopulateLibplaceboDolbyVisionDescription(hlgBase, backing, frame),
+            LibplaceboSourceFrameDescriptionStatus::SUCCESS);
+  EXPECT_EQ(frame.repr.dovi, nullptr);
+  EXPECT_EQ(frame.color.transfer, PL_COLOR_TRC_HLG);
 }
 
 static_assert(!std::is_copy_constructible_v<LibplaceboPreparedRenderParams>);

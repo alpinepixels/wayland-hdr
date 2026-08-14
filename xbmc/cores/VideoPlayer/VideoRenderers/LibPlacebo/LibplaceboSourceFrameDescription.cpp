@@ -96,6 +96,14 @@ bool IsDolbyVisionClassification(KODI::VIDEO::VideoSourceClassification classifi
          classification == VideoSourceClassification::DOLBY_VISION_UNSUPPORTED;
 }
 
+bool RequiresUsableDolbyVisionRpu(KODI::VIDEO::VideoSourceClassification classification)
+{
+  // The policy's DOLBY_VISION_UNSUPPORTED parsed-mapping route deliberately
+  // permits an owned complete reshape/luminance representation without raw
+  // RPU bytes. The other reconstructed profiles require the usable-RPU gate.
+  return classification != KODI::VIDEO::VideoSourceClassification::DOLBY_VISION_UNSUPPORTED;
+}
+
 bool CopyDolbyVisionReshape(const KODI::VIDEO::DolbyVisionReshapeState& source,
                             pl_dovi_metadata& destination)
 {
@@ -286,7 +294,8 @@ LibplaceboSourceFrameDescriptionStatus PopulateLibplaceboDolbyVisionDescription(
       !IsVideoColorProcessingStateValid(request.processing) ||
       !IsDolbyVisionClassification(request.source.classification) ||
       request.processing.dynamicMetadata != DynamicMetadataMode::PROCESS ||
-      !request.source.dynamicMetadata.dolbyVisionRpu.HasUsableDynamicMetadata() ||
+      (RequiresUsableDolbyVisionRpu(request.source.classification) &&
+       !request.source.dynamicMetadata.dolbyVisionRpu.HasUsableDynamicMetadata()) ||
       !request.source.dolbyVision ||
       request.source.dolbyVision->residualRequirement != DolbyVisionResidualRequirement::NONE ||
       !request.source.dolbyVisionLuminance.present ||

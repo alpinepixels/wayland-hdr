@@ -7,6 +7,45 @@
 
 namespace KODI::VIDEO::LIBPLACEBO
 {
+namespace
+{
+bool IsQualifiedColorProcessorExecution(const KODI::VIDEO::VideoColorRenderRequest& request)
+{
+  using namespace KODI::VIDEO;
+  return (request.disposition == PolicyDisposition::SUPPORTED &&
+          request.execution == ColorExecutionDisposition::QUALIFIED &&
+          request.safeFallbackExecution == SafeFallbackExecution::NONE) ||
+         (request.disposition == PolicyDisposition::SAFE_FALLBACK &&
+          request.execution == ColorExecutionDisposition::SAFE_FALLBACK &&
+          request.safeFallbackExecution == SafeFallbackExecution::QUALIFIED_PROCESSING);
+}
+
+bool HasCompatibleHdr10Base(const KODI::VIDEO::VideoColorRenderRequest& request)
+{
+  using namespace KODI::VIDEO;
+  return request.source.dolbyVision &&
+         request.source.dolbyVision->baseLayerCompatibility ==
+             DolbyVisionBaseLayerCompatibility::HDR10_COMPATIBLE &&
+         (request.source.classification == VideoSourceClassification::DOLBY_VISION_PROFILE_7 ||
+          request.source.classification == VideoSourceClassification::DOLBY_VISION_PROFILE_8_1 ||
+          request.source.classification == VideoSourceClassification::DOLBY_VISION_UNSUPPORTED);
+}
+
+bool HasCompatibleHlgBase(const KODI::VIDEO::VideoColorRenderRequest& request)
+{
+  using namespace KODI::VIDEO;
+  return request.source.classification == VideoSourceClassification::DOLBY_VISION_PROFILE_8_4 &&
+         request.source.dolbyVision &&
+         request.source.dolbyVision->baseLayerCompatibility ==
+             DolbyVisionBaseLayerCompatibility::HLG_COMPATIBLE;
+}
+
+bool RequiresUsableDolbyVisionRpu(KODI::VIDEO::VideoSourceClassification classification)
+{
+  return classification != KODI::VIDEO::VideoSourceClassification::DOLBY_VISION_UNSUPPORTED;
+}
+} // namespace
+
 bool IsS06SdrProcessingAdmitted(const KODI::VIDEO::VideoColorRenderRequest& request)
 {
   using namespace KODI::VIDEO;
@@ -30,39 +69,39 @@ bool IsS081StaticProcessingAdmitted(const KODI::VIDEO::VideoColorRenderRequest& 
   using namespace KODI::VIDEO;
   if (!request.IsGenerationQualified() || !IsVideoColorProcessingStateValid(request.processing) ||
       !IsVideoColorOutputStateValid(request.desiredOutput) ||
-      request.disposition != PolicyDisposition::SUPPORTED ||
-      request.execution != ColorExecutionDisposition::QUALIFIED ||
-      request.safeFallbackExecution != SafeFallbackExecution::NONE ||
+      !IsQualifiedColorProcessorExecution(request) ||
       request.processing.path != ProcessingPath::COLOR_PROCESSOR ||
       request.processing.dynamicMetadata != DynamicMetadataMode::NONE ||
-      request.processing.dolbyVisionReshape != DolbyVisionReshapeMode::NONE ||
       request.scanMode != SourceScanMode::PROGRESSIVE)
     return false;
 
+  const bool sdrToneMapped = request.desiredOutput.encoding == OutputEncoding::SDR_BT709 &&
+                              request.desiredOutput.mode == VideoOutputMode::SDR &&
+                              request.processing.toneMap == ToneMapMode::HDR_TO_SDR &&
+                              request.processing.colorMap.mode ==
+                                  VideoColorMapMode::EXPLICIT_TONE_MAP;
   return IsS06SdrProcessingAdmitted(request) ||
          (request.source.classification == VideoSourceClassification::HDR10 &&
-          request.desiredOutput.encoding == OutputEncoding::SDR_BT709 &&
-          request.desiredOutput.mode == VideoOutputMode::SDR &&
-          request.processing.toneMap == ToneMapMode::HDR_TO_SDR &&
-          request.processing.colorMap.mode == VideoColorMapMode::EXPLICIT_TONE_MAP);
+          request.processing.dolbyVisionReshape == DolbyVisionReshapeMode::NONE && sdrToneMapped) ||
+         (HasCompatibleHdr10Base(request) &&
+          request.execution == ColorExecutionDisposition::SAFE_FALLBACK &&
+          request.processing.dolbyVisionReshape != DolbyVisionReshapeMode::REQUIRED &&
+          request.processing.dolbyVisionReshape != DolbyVisionReshapeMode::OPTIONAL_APPLY &&
+          sdrToneMapped);
 }
 
 bool IsS082Hdr10PlusOrHlgProcessingAdmitted(
     const KODI::VIDEO::VideoColorRenderRequest& request)
 {
   using namespace KODI::VIDEO;
-  if (!request.IsGenerationQualified() || !IsVideoColorProcessingStateValid(request.processing) ||
-      !IsVideoColorOutputStateValid(request.desiredOutput) ||
-      request.disposition != PolicyDisposition::SUPPORTED ||
-      request.execution != ColorExecutionDisposition::QUALIFIED ||
-      request.safeFallbackExecution != SafeFallbackExecution::NONE ||
-      request.processing.path != ProcessingPath::COLOR_PROCESSOR ||
-      request.processing.dolbyVisionReshape != DolbyVisionReshapeMode::NONE ||
-      request.scanMode != SourceScanMode::PROGRESSIVE)
-    return false;
-
   if (IsS081StaticProcessingAdmitted(request))
     return true;
+  if (!request.IsGenerationQualified() || !IsVideoColorProcessingStateValid(request.processing) ||
+      !IsVideoColorOutputStateValid(request.desiredOutput) ||
+      !IsQualifiedColorProcessorExecution(request) ||
+      request.processing.path != ProcessingPath::COLOR_PROCESSOR ||
+      request.scanMode != SourceScanMode::PROGRESSIVE)
+    return false;
 
   const bool sdrTarget = request.desiredOutput.encoding == OutputEncoding::SDR_BT709 &&
                          request.desiredOutput.mode == VideoOutputMode::SDR;
@@ -78,8 +117,12 @@ bool IsS082Hdr10PlusOrHlgProcessingAdmitted(
     return (sdrTarget && request.processing.toneMap == ToneMapMode::HDR_TO_SDR && explicitToneMap) ||
            (pqTarget && request.processing.toneMap == ToneMapMode::NONE && displayPeak);
 
-  if (request.source.classification == VideoSourceClassification::HLG &&
-      request.processing.dynamicMetadata == DynamicMetadataMode::NONE)
+  if ((request.source.classification == VideoSourceClassification::HLG &&
+       request.processing.dynamicMetadata == DynamicMetadataMode::NONE) ||
+      (HasCompatibleHlgBase(request) &&
+       request.execution == ColorExecutionDisposition::SAFE_FALLBACK &&
+       request.processing.dolbyVisionReshape == DolbyVisionReshapeMode::OPTIONAL_SKIP &&
+       request.processing.dynamicMetadata == DynamicMetadataMode::RETAIN_ONLY))
     return (sdrTarget && request.processing.toneMap == ToneMapMode::HLG_TO_SDR && explicitToneMap) ||
            (pqTarget && request.processing.toneMap == ToneMapMode::HLG_TO_PQ && displayPeak);
 
@@ -94,15 +137,14 @@ bool IsS083DolbyVisionProcessingAdmitted(const KODI::VIDEO::VideoColorRenderRequ
   if (!request.IsGenerationQualified() || !request.source.IsStructurallyValid() ||
       !IsVideoColorProcessingStateValid(request.processing) ||
       !IsVideoColorOutputStateValid(request.desiredOutput) ||
-      request.disposition != PolicyDisposition::SUPPORTED ||
-      request.execution != ColorExecutionDisposition::QUALIFIED ||
-      request.safeFallbackExecution != SafeFallbackExecution::NONE ||
+      !IsQualifiedColorProcessorExecution(request) ||
       request.processing.path != ProcessingPath::COLOR_PROCESSOR ||
       request.processing.dynamicMetadata != DynamicMetadataMode::PROCESS ||
       request.scanMode != SourceScanMode::PROGRESSIVE ||
       (request.processing.dolbyVisionReshape != DolbyVisionReshapeMode::REQUIRED &&
        request.processing.dolbyVisionReshape != DolbyVisionReshapeMode::OPTIONAL_APPLY) ||
-      !request.source.dynamicMetadata.dolbyVisionRpu.HasUsableDynamicMetadata() ||
+      (RequiresUsableDolbyVisionRpu(request.source.classification) &&
+       !request.source.dynamicMetadata.dolbyVisionRpu.HasUsableDynamicMetadata()) ||
       !request.source.dolbyVision ||
       request.source.dolbyVision->residualRequirement != DolbyVisionResidualRequirement::NONE ||
       !request.source.dolbyVisionReshape.IsComplete() || request.source.dolbyVisionReshape.hasNlq ||
