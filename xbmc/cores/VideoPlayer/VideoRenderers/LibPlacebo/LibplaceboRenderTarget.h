@@ -297,6 +297,10 @@ public:
   [[nodiscard]] uint32_t BorrowCount() const { return m_borrows; }
   [[nodiscard]] uint32_t OutstandingUseCount() const;
   [[nodiscard]] uint32_t PendingPresenterUseCount() const;
+  [[nodiscard]] uint32_t RenderUseRecordCount() const
+  {
+    return static_cast<uint32_t>(m_outstandingWork.size());
+  }
   [[nodiscard]] const std::optional<RenderTargetContentRecord>& CurrentContent() const
   {
     return m_content;
@@ -340,6 +344,8 @@ public:
       const RenderTargetContentIdentity& content,
       const VideoPictureIdentity& presentation,
       const GraphicsExecutionContextIdentity& context) const;
+  [[nodiscard]] std::optional<TargetRenderUseRecord> FindOutstandingRenderUse(
+      const RendererWorkIdentity& work, const GraphicsExecutionContextIdentity& context) const;
   [[nodiscard]] LibplaceboRenderTargetStatus ReservePresentationUse(
       const RendererPresentationUseIdentity& use);
   [[nodiscard]] LibplaceboRenderTargetStatus CancelPresentationUse(
@@ -359,6 +365,7 @@ private:
   {
   }
   void ReleaseBorrow();
+  void PruneCompletedRenderUses();
   LibplaceboRenderTargetDescriptor m_descriptor;
   pl_tex m_texture{};
   LibplaceboRenderTargetLifecycle m_lifecycle{LibplaceboRenderTargetLifecycle::EMPTY};

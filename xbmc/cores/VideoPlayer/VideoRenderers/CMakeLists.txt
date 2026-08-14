@@ -28,6 +28,7 @@ set(HEADERS BaseRenderer.h
 
 if(TARGET ${APP_NAME_LC}::LibPlacebo)
   list(APPEND SOURCES LibPlacebo/LibplaceboRenderCore.cpp
+                      LibPlacebo/LibplaceboCompletion.cpp
                       LibPlacebo/LibplaceboRenderExecutor.cpp
                       LibPlacebo/LibplaceboRenderParamsBuilder.cpp
                       LibPlacebo/LibplaceboRenderTarget.cpp
@@ -47,6 +48,7 @@ if(TARGET ${APP_NAME_LC}::LibPlacebo)
                       LibPlacebo/ExternalImageDeviceDomain.h
                       LibPlacebo/GraphicsExecutionContext.h
                       LibPlacebo/LibplaceboBackend.h
+                      LibPlacebo/LibplaceboCompletion.h
                       LibPlacebo/LibplaceboDiagnostics.h
                       LibPlacebo/LibplaceboExecutionDomain.h
                       LibPlacebo/LibplaceboFrameImporter.h

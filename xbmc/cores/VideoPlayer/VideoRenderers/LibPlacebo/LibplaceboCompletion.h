@@ -1,0 +1,220 @@
+/*
+ *  Copyright (C) 2026 Team Kodi
+ *  SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#pragma once
+
+#include "GraphicsExecutionContext.h"
+#include "LibplaceboExecutionDomain.h"
+#include "LibplaceboRenderTarget.h"
+#include "RendererCompletion.h"
+
+#include <cstdint>
+#include <vector>
+
+namespace KODI::VIDEO::LIBPLACEBO
+{
+
+class CLibplaceboRendererSlots;
+
+/*!\brief The independent physical command categories tracked by S10. */
+enum class RendererCompletionWorkKind
+{
+  INVALID,
+  RENDER,
+  PRESENTATION,
+};
+
+/*!\brief Backend-neutral exact key for one physical completion obligation. */
+struct RendererCompletionKey
+{
+  RendererCompletionWorkKind kind{RendererCompletionWorkKind::INVALID};
+  RendererWorkIdentity renderWork;
+  RendererPresentationUseIdentity presentationUse;
+
+  [[nodiscard]] static RendererCompletionKey Render(const RendererWorkIdentity& work)
+  {
+    return {RendererCompletionWorkKind::RENDER, work, {}};
+  }
+  [[nodiscard]] static RendererCompletionKey Presentation(
+      const RendererPresentationUseIdentity& use)
+  {
+    return {RendererCompletionWorkKind::PRESENTATION, {}, use};
+  }
+  [[nodiscard]] bool IsValid() const
+  {
+    return (kind == RendererCompletionWorkKind::RENDER && renderWork.IsValid() &&
+            !presentationUse.IsValid()) ||
+           (kind == RendererCompletionWorkKind::PRESENTATION && !renderWork.IsValid() &&
+            presentationUse.IsValid());
+  }
+  [[nodiscard]] bool operator==(const RendererCompletionKey& other) const
+  {
+    return kind == other.kind && renderWork == other.renderWork &&
+           presentationUse == other.presentationUse;
+  }
+  [[nodiscard]] bool operator!=(const RendererCompletionKey& other) const
+  {
+    return !(*this == other);
+  }
+};
+
+enum class RendererCompletionReservationState
+{
+  INVALID,
+  RESERVED_PRE_ISSUE,
+  ATTACHED_PENDING,
+  ISSUE_OCCURRED_EVIDENCE_UNAVAILABLE,
+  TERMINAL,
+};
+
+/*!\brief One non-reusable provider reservation, created before native issue. */
+struct RendererCompletionReservation
+{
+  RendererCompletionKey key;
+  GraphicsExecutionContextIdentity executionContext;
+  LibplaceboExecutionDomain executionDomain;
+  uint64_t reservationGeneration{};
+
+  [[nodiscard]] bool IsValid() const
+  {
+    return key.IsValid() && executionContext.IsValid() && executionDomain.IsValid() &&
+           reservationGeneration != 0 &&
+           (key.kind != RendererCompletionWorkKind::PRESENTATION ||
+            key.presentationUse.executionContext == executionContext);
+  }
+  [[nodiscard]] bool operator==(const RendererCompletionReservation& other) const
+  {
+    return key == other.key && executionContext == other.executionContext &&
+           executionDomain == other.executionDomain &&
+           reservationGeneration == other.reservationGeneration;
+  }
+  [[nodiscard]] bool operator!=(const RendererCompletionReservation& other) const
+  {
+    return !(*this == other);
+  }
+};
+
+enum class RendererCompletionProviderStatus
+{
+  SUCCESS,
+  RETRY_LATER,
+  INVALID_RESERVATION,
+  STALE_CONTEXT,
+  STALE_DOMAIN,
+  INVALID_STATE,
+  ATTACH_FAILED_AFTER_ISSUE,
+  POLL_FAILED,
+  BACKEND_LOST,
+};
+
+struct RendererCompletionReservationResult
+{
+  RendererCompletionProviderStatus status{RendererCompletionProviderStatus::INVALID_RESERVATION};
+  RendererCompletionReservation reservation;
+
+  [[nodiscard]] bool IsAccepted() const
+  {
+    return status == RendererCompletionProviderStatus::SUCCESS && reservation.IsValid();
+  }
+};
+
+enum class RendererCompletionPollDisposition
+{
+  PENDING,
+  COMPLETE,
+  CONTAINED_EVIDENCE_UNAVAILABLE,
+  POLL_FAILED,
+  BACKEND_LOST,
+};
+
+/*!\brief Exact backend-neutral result for one provider registry record. */
+struct RendererCompletionPollResult
+{
+  RendererCompletionReservation reservation;
+  RendererCompletionPollDisposition disposition{RendererCompletionPollDisposition::PENDING};
+
+  [[nodiscard]] bool IsValid() const { return reservation.IsValid(); }
+};
+
+struct RendererCompletionPollBatch
+{
+  RendererCompletionProviderStatus status{RendererCompletionProviderStatus::SUCCESS};
+  std::vector<RendererCompletionPollResult> results;
+};
+
+struct RendererCompletionRegistrySnapshot
+{
+  uint32_t capacity{};
+  uint32_t activeReservations{};
+  uint32_t attachedPending{};
+  uint32_t contained{};
+
+  [[nodiscard]] bool HasUnresolved() const
+  {
+    return attachedPending != 0 || contained != 0 || activeReservations != 0;
+  }
+};
+
+/*!\brief Backend-owned completion-token registry boundary.
+ *
+ * Implementations own all native completion primitives privately. The generic
+ * reservation value only prevents an after-issue tracking gap and carries no
+ * completion evidence until AttachAfterIssue succeeds.
+ */
+class IRendererCompletionProvider
+{
+public:
+  virtual ~IRendererCompletionProvider() = default;
+
+  [[nodiscard]] virtual RendererCompletionReservationResult Reserve(
+      const RendererCompletionKey& key,
+      const GraphicsExecutionContextIdentity& context,
+      const LibplaceboExecutionDomain& domain) = 0;
+  [[nodiscard]] virtual RendererCompletionProviderStatus CancelPreIssue(
+      const RendererCompletionReservation& reservation) = 0;
+  [[nodiscard]] virtual RendererCompletionProviderStatus AttachAfterIssue(
+      const RendererCompletionReservation& reservation) = 0;
+  [[nodiscard]] virtual RendererCompletionPollBatch Poll(
+      const GraphicsExecutionContextIdentity& context, const LibplaceboExecutionDomain& domain) = 0;
+  [[nodiscard]] virtual RendererCompletionProviderStatus RemoveTerminal(
+      const RendererCompletionReservation& reservation) = 0;
+  [[nodiscard]] virtual RendererCompletionRegistrySnapshot Snapshot() const = 0;
+};
+
+enum class RendererCompletionReconcileStatus
+{
+  SUCCESS,
+  PENDING,
+  CONTAINED,
+  STALE_CONTEXT,
+  STALE_IDENTITY,
+  INVALID_RESULT,
+};
+
+struct RendererCompletionReconcileResult
+{
+  RendererCompletionReconcileStatus status{RendererCompletionReconcileStatus::INVALID_RESULT};
+  uint32_t completed{};
+  uint32_t pending{};
+  uint32_t contained{};
+};
+
+/*!\brief Routes exact generic provider results to existing ownership owners.
+ *
+ * It owns no native completion primitive and never converts a failure into
+ * completion. S10.2 supplies a GL provider; S10.1 tests inject a fake.
+ */
+class CLibplaceboCompletionCoordinator
+{
+public:
+  [[nodiscard]] RendererCompletionReconcileResult PollAndReconcile(
+      IRendererCompletionProvider& provider,
+      CLibplaceboRendererSlots& slots,
+      LibplaceboRenderTargetResource& target,
+      const GraphicsExecutionContextIdentity& context,
+      const LibplaceboExecutionDomain& domain) const;
+};
+
+} // namespace KODI::VIDEO::LIBPLACEBO
