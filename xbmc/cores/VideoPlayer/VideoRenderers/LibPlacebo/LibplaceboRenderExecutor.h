@@ -2,6 +2,7 @@
 #pragma once
 
 #include "LibplaceboRenderCore.h"
+#include "LibplaceboRenderParamsBuilder.h"
 #include "LibplaceboRenderWork.h"
 #include "LibplaceboSourceFrameBuilder.h"
 #include "LibplaceboTargetFrameBuilder.h"
@@ -34,6 +35,7 @@ public:
 private:
   CLibplaceboSourceFrameBuilder m_sourceBuilder;
   CLibplaceboTargetFrameBuilder m_targetBuilder;
+  CLibplaceboRenderParamsBuilder m_paramsBuilder;
   CLibplaceboRenderWorkCoordinator m_workCoordinator;
 };
 } // namespace KODI::VIDEO::LIBPLACEBO

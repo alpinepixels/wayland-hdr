@@ -78,13 +78,11 @@ LibplaceboRenderResult CLibplaceboRenderCore::ExecuteRenderRequest(
       request.executionLease.executionDomain != m_executionDomain)
     return {authority.work, LibplaceboOperationStatus::STALE_CONTEXT, std::nullopt};
 
-  // libplacebo declares pl_renderer unsafe for concurrent use. Params and both
-  // descriptions are call-scoped and may disappear immediately on return.
+  // libplacebo declares pl_renderer unsafe for concurrent use. The qualified
+  // params and both descriptions are call-scoped and may disappear on return.
   std::lock_guard<std::mutex> lock(m_renderMutex);
-  pl_render_params params = pl_render_default_params;
-  params.peak_detect_params = nullptr;
   const bool submitted = m_rendererApi.render(m_renderer, request.sourceFrame, request.targetFrame,
-                                               &params);
+                                               request.renderParams);
   const RendererCompletionToken pending{m_executionContext, authority.work,
                                         RendererCompletionState::PENDING};
   // A successful return only proves submission. A false return can follow GPU

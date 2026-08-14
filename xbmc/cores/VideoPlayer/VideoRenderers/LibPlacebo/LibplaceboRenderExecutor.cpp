@@ -47,7 +47,7 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
     const PresentationResourceLease& primary,
     const KODI::VIDEO::VideoColorRenderRequest& color)
 {
-  if (!IsS06SdrProcessingAdmitted(color))
+  if (!IsS081StaticProcessingAdmitted(color))
     return {{}, LibplaceboOperationStatus::UNSUPPORTED, std::nullopt};
   const auto snapshot = backend.Snapshot();
   if (!snapshot.IsReady() || !core.IsExactFor(snapshot))
@@ -76,8 +76,23 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
     return {{},
             targetFrame.status == LibplaceboTargetFrameBuildStatus::UNSUPPORTED_PROCESSING
                 ? LibplaceboOperationStatus::UNSUPPORTED
-                : LibplaceboOperationStatus::STALE_TARGET,
+                : targetFrame.status == LibplaceboTargetFrameBuildStatus::INVALID_TARGET
+                      ? LibplaceboOperationStatus::STALE_TARGET
+                      : LibplaceboOperationStatus::INVALID_REQUEST,
             std::nullopt};
+  auto params = m_paramsBuilder.Build(color);
+  if (!params.IsSuccess())
+    return {{},
+            params.status == LibplaceboRenderParamsBuildStatus::UNSUPPORTED_PROCESSING
+                ? LibplaceboOperationStatus::UNSUPPORTED
+                : LibplaceboOperationStatus::INVALID_REQUEST,
+            std::nullopt};
+
+  // All three transient descriptions were built from this one qualified
+  // request. Recheck its admission immediately before reserving ownership for
+  // GPU work; no builder result carries an independently mutable policy.
+  if (!IsS081StaticProcessingAdmitted(color))
+    return {{}, LibplaceboOperationStatus::STALE_RESOURCE, std::nullopt};
 
   const auto lease =
       backend.AcquireExecutionLease(snapshot.executionContext, snapshot.executionDomain);
@@ -103,7 +118,8 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
                                     snapshot.executionDomain,
                                     &color};
   auto result = core.ExecuteRenderRequest(
-      {std::move(authority), &sourceFrame.Frame(), &targetFrame.prepared->Frame(), lease});
+      {std::move(authority), &sourceFrame.Frame(), &targetFrame.prepared->Frame(),
+       &params.prepared->Params(), lease});
   const bool submitted = result.status == LibplaceboOperationStatus::SUCCESS;
   if (target.MarkContentSubmission(reservation.content, submitted, snapshot.executionContext) !=
       LibplaceboRenderTargetStatus::SUCCESS)

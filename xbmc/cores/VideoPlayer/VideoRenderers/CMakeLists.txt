@@ -29,6 +29,7 @@ set(HEADERS BaseRenderer.h
 if(TARGET ${APP_NAME_LC}::LibPlacebo)
   list(APPEND SOURCES LibPlacebo/LibplaceboRenderCore.cpp
                       LibPlacebo/LibplaceboRenderExecutor.cpp
+                      LibPlacebo/LibplaceboRenderParamsBuilder.cpp
                       LibPlacebo/LibplaceboRenderTarget.cpp
                       LibPlacebo/LibplaceboRenderWork.cpp
                       LibPlacebo/LibplaceboPresenter.cpp
@@ -54,6 +55,7 @@ if(TARGET ${APP_NAME_LC}::LibPlacebo)
                       LibPlacebo/LibplaceboPresentationLayout.h
                       LibPlacebo/LibplaceboRenderCore.h
                       LibPlacebo/LibplaceboRenderExecutor.h
+                      LibPlacebo/LibplaceboRenderParamsBuilder.h
                       LibPlacebo/LibplaceboRenderOperation.h
                       LibPlacebo/LibplaceboRenderTarget.h
                       LibPlacebo/LibplaceboRenderWork.h

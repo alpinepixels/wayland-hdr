@@ -30,6 +30,7 @@ struct RendererLifetimeObservation
   bool createSucceeds{true};
   unsigned int renderCalls{};
   bool renderSucceeds{true};
+  const pl_render_params* renderParams{};
 };
 
 RendererLifetimeObservation g_observation;
@@ -67,10 +68,14 @@ void DestroyRenderer(pl_renderer* renderer)
   *renderer = nullptr;
 }
 
-bool RenderImage(pl_renderer renderer, const pl_frame*, const pl_frame*, const pl_render_params*)
+bool RenderImage(pl_renderer renderer,
+                 const pl_frame*,
+                 const pl_frame*,
+                 const pl_render_params* params)
 {
   EXPECT_EQ(renderer, FakeRenderer());
   ++g_observation.renderCalls;
+  g_observation.renderParams = params;
   return g_observation.renderSucceeds;
 }
 
@@ -102,6 +107,7 @@ LibplaceboRenderExecutionRequest ExecutionRequest()
       LibplaceboImportedResourceRetirementObligation::IMPORTER_RELEASE_REQUIRED};
   static pl_frame source{};
   static pl_frame target{};
+  static pl_render_params params = pl_render_default_params;
   const RendererWorkIdentity work{{0, 5}, Primary(), 17};
   const RenderTargetContentIdentity content{{context, 8}, work, 19};
   LibplaceboRenderRequest authority{Presentation(), work,   {&imported}, {context, 8},
@@ -110,7 +116,8 @@ LibplaceboRenderExecutionRequest ExecutionRequest()
   // deliberately supplied by a static zero value for this lifetime test.
   static KODI::VIDEO::VideoColorRenderRequest color;
   authority.qualifiedColor = &color;
-  return {authority, &source, &target, {context, domain, LibplaceboExecutionLeaseStatus::ACCEPTED}};
+  return {authority, &source, &target, &params,
+          {context, domain, LibplaceboExecutionLeaseStatus::ACCEPTED}};
 }
 
 LibplaceboBackendSnapshot ReadySnapshot()
@@ -251,6 +258,7 @@ TEST_F(LibplaceboRenderCoreTest, SuccessfulRenderIsSubmittedButRemainsPhysically
 
   const auto result = core.ExecuteRenderRequest(ExecutionRequest());
   EXPECT_EQ(g_observation.renderCalls, 1U);
+  EXPECT_EQ(g_observation.renderParams, ExecutionRequest().renderParams);
   EXPECT_EQ(result.status, LibplaceboOperationStatus::SUCCESS);
   ASSERT_TRUE(result.completion);
   EXPECT_EQ(result.completion->state, RendererCompletionState::PENDING);

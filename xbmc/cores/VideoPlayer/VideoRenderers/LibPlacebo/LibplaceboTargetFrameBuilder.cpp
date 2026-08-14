@@ -1,6 +1,10 @@
 /* Copyright (C) 2026 Team Kodi. SPDX-License-Identifier: GPL-2.0-or-later */
 #include "LibplaceboTargetFrameBuilder.h"
 
+#include "cores/VideoPlayer/VideoColorRenderExecution.h"
+
+#include <cmath>
+
 namespace KODI::VIDEO::LIBPLACEBO
 {
 bool IsS06SdrProcessingAdmitted(const KODI::VIDEO::VideoColorRenderRequest& request)
@@ -21,13 +25,35 @@ bool IsS06SdrProcessingAdmitted(const KODI::VIDEO::VideoColorRenderRequest& requ
          request.scanMode == SourceScanMode::PROGRESSIVE && !request.displayPeakLuminanceNits;
 }
 
+bool IsS081StaticProcessingAdmitted(const KODI::VIDEO::VideoColorRenderRequest& request)
+{
+  using namespace KODI::VIDEO;
+  if (!request.IsGenerationQualified() || !IsVideoColorProcessingStateValid(request.processing) ||
+      !IsVideoColorOutputStateValid(request.desiredOutput) ||
+      request.disposition != PolicyDisposition::SUPPORTED ||
+      request.execution != ColorExecutionDisposition::QUALIFIED ||
+      request.safeFallbackExecution != SafeFallbackExecution::NONE ||
+      request.processing.path != ProcessingPath::COLOR_PROCESSOR ||
+      request.processing.dynamicMetadata != DynamicMetadataMode::NONE ||
+      request.processing.dolbyVisionReshape != DolbyVisionReshapeMode::NONE ||
+      request.scanMode != SourceScanMode::PROGRESSIVE)
+    return false;
+
+  return IsS06SdrProcessingAdmitted(request) ||
+         (request.source.classification == VideoSourceClassification::HDR10 &&
+          request.desiredOutput.encoding == OutputEncoding::SDR_BT709 &&
+          request.desiredOutput.mode == VideoOutputMode::SDR &&
+          request.processing.toneMap == ToneMapMode::HDR_TO_SDR &&
+          request.processing.colorMap.mode == VideoColorMapMode::EXPLICIT_TONE_MAP);
+}
+
 LibplaceboTargetFrameBuildResult CLibplaceboTargetFrameBuilder::Build(
     LibplaceboRenderTargetBorrow borrow, const KODI::VIDEO::VideoColorRenderRequest& request) const
 {
-  if (!IsS06SdrProcessingAdmitted(request))
-    return {LibplaceboTargetFrameBuildStatus::UNSUPPORTED_PROCESSING, std::nullopt};
   if (!borrow.IsValid() || !borrow.View().IsStructurallyValid())
     return {LibplaceboTargetFrameBuildStatus::INVALID_TARGET, std::nullopt};
+  if (!request.IsGenerationQualified() || !IsVideoColorProcessingStateValid(request.processing))
+    return {LibplaceboTargetFrameBuildStatus::INVALID_QUALIFIED_REQUEST, std::nullopt};
   const auto& view = borrow.View();
   if (view.texture->params.format == nullptr || view.texture->params.format->num_components != 4 ||
       view.texture->params.format->component_depth[0] < 16 || !view.texture->params.renderable)
@@ -46,8 +72,38 @@ LibplaceboTargetFrameBuildResult CLibplaceboTargetFrameBuilder::Build(
   frame.repr.alpha = PL_ALPHA_INDEPENDENT;
   frame.repr.bits.sample_depth = view.texture->params.format->component_depth[0];
   frame.repr.bits.color_depth = view.texture->params.format->component_depth[0];
-  frame.color.primaries = PL_COLOR_PRIM_BT_709;
-  frame.color.transfer = PL_COLOR_TRC_BT_1886;
+  switch (request.desiredOutput.encoding)
+  {
+    case KODI::VIDEO::OutputEncoding::SDR_BT709:
+      if (request.desiredOutput.mode != KODI::VIDEO::VideoOutputMode::SDR ||
+          !IsVideoColorOutputStateValid(request.desiredOutput))
+        return {LibplaceboTargetFrameBuildStatus::INVALID_QUALIFIED_REQUEST, std::nullopt};
+      frame.color.primaries = PL_COLOR_PRIM_BT_709;
+      frame.color.transfer = PL_COLOR_TRC_BT_1886;
+      break;
+    case KODI::VIDEO::OutputEncoding::PQ_BT2020:
+    {
+      if (request.desiredOutput.mode != KODI::VIDEO::VideoOutputMode::HDR_PQ)
+        return {LibplaceboTargetFrameBuildStatus::INVALID_QUALIFIED_REQUEST, std::nullopt};
+      const auto& target = request.desiredOutput.renderTarget;
+      if (!target.peakLuminanceNits || !std::isfinite(*target.peakLuminanceNits) ||
+          *target.peakLuminanceNits <= 0.0F ||
+          target.luminanceSource == KODI::VIDEO::HdrOutputLuminanceSource::NONE ||
+          (target.minimumLuminanceNits &&
+           (!std::isfinite(*target.minimumLuminanceNits) || *target.minimumLuminanceNits < 0.0F ||
+            *target.minimumLuminanceNits > *target.peakLuminanceNits)))
+        return {LibplaceboTargetFrameBuildStatus::INVALID_TARGET_LUMINANCE, std::nullopt};
+      frame.color.primaries = PL_COLOR_PRIM_BT_2020;
+      frame.color.transfer = PL_COLOR_TRC_PQ;
+      frame.color.hdr.min_luma = target.minimumLuminanceNits.value_or(0.0F);
+      frame.color.hdr.max_luma = *target.peakLuminanceNits;
+      if (!IsVideoColorOutputStateValid(request.desiredOutput))
+        return {LibplaceboTargetFrameBuildStatus::INVALID_QUALIFIED_REQUEST, std::nullopt};
+      break;
+    }
+    default:
+      return {LibplaceboTargetFrameBuildStatus::UNSUPPORTED_PROCESSING, std::nullopt};
+  }
   frame.crop = {0.0f, 0.0f, static_cast<float>(view.descriptor.width),
                 static_cast<float>(view.descriptor.height)};
   frame.rotation = PL_ROTATION_0;

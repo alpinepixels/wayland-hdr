@@ -66,11 +66,13 @@ struct LibplaceboRenderExecutionRequest
   LibplaceboRenderRequest authority;
   const pl_frame* sourceFrame{};
   const pl_frame* targetFrame{};
+  const pl_render_params* renderParams{};
   LibplaceboBackendExecutionLease executionLease;
 
   [[nodiscard]] bool IsStructurallyValid() const
   {
     return authority.IsStructurallyValid() && sourceFrame != nullptr && targetFrame != nullptr &&
+           renderParams != nullptr &&
            executionLease.IsAccepted() &&
            executionLease.executionContext == authority.target.executionContext &&
            executionLease.executionDomain == authority.executionDomain;

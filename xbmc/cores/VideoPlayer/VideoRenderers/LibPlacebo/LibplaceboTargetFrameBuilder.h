@@ -14,6 +14,8 @@ enum class LibplaceboTargetFrameBuildStatus
   STALE_TARGET,
   STALE_CONTEXT,
   INVALID_TARGET,
+  INVALID_QUALIFIED_REQUEST,
+  INVALID_TARGET_LUMINANCE,
   UNSUPPORTED_PROCESSING,
 };
 
@@ -53,8 +55,10 @@ struct LibplaceboTargetFrameBuildResult
   [[nodiscard]] bool IsSuccess() const { return status == LibplaceboTargetFrameBuildStatus::SUCCESS; }
 };
 
-/* Only S06's already-qualified progressive SDR -> SDR class is admitted. */
+/* S06's exact SDR class remains a subset of the S08.1 static execution class. */
 [[nodiscard]] bool IsS06SdrProcessingAdmitted(
+    const KODI::VIDEO::VideoColorRenderRequest& request);
+[[nodiscard]] bool IsS081StaticProcessingAdmitted(
     const KODI::VIDEO::VideoColorRenderRequest& request);
 
 class CLibplaceboTargetFrameBuilder
