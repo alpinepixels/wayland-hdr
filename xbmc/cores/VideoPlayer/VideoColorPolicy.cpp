@@ -220,6 +220,13 @@ bool HasUsableParsedDolbyVisionMapping(const VideoSourceColorState& source)
          source.dolbyVisionLuminance.IsStructurallyValid();
 }
 
+bool CanExecuteParsedDolbyVisionReshape(const VideoSourceColorState& source,
+                                        const RendererColorCapabilities& renderer)
+{
+  return renderer.dolbyVision == DolbyVisionProcessingCapability::SINGLE_LAYER_NO_RESIDUAL &&
+         (!source.dolbyVisionReshape.hasNlq || renderer.dolbyVisionNlqReshape);
+}
+
 bool HasProvenBaseLayer(const VideoSourceColorState& source)
 {
   return source.dolbyVision && source.dolbyVision->baseLayerCompatibility ==
@@ -714,7 +721,7 @@ VideoColorPolicyResult ResolveVideoColorPolicy(const VideoColorPolicyInput& inpu
                 : RpuFailureReason(source.dynamicMetadata.dolbyVisionRpu.status));
 
       if (!IsImportable(renderer, scanMode) ||
-          renderer.dolbyVision != DolbyVisionProcessingCapability::SINGLE_LAYER_NO_RESIDUAL ||
+          !CanExecuteParsedDolbyVisionReshape(source, renderer) ||
           !CanUseColorProcessor(settings))
         return RejectResult(source, renderer, display, settings, PolicyDisposition::UNSUPPORTED,
                             IsImportable(renderer, scanMode)
@@ -769,7 +776,7 @@ VideoColorPolicyResult ResolveVideoColorPolicy(const VideoColorPolicyInput& inpu
           settings.p81ReshapePreference != DolbyVisionReshapePreference::SKIP &&
           HasUsableRpu(source) && source.dolbyVisionReshape.IsComplete() &&
           IsImportable(renderer, scanMode) && CanUseColorProcessor(settings) &&
-          renderer.dolbyVision == DolbyVisionProcessingCapability::SINGLE_LAYER_NO_RESIDUAL;
+          CanExecuteParsedDolbyVisionReshape(source, renderer);
       if (apply)
       {
         VideoProcessingColorState processing{ProcessingPath::COLOR_PROCESSOR,
@@ -803,8 +810,7 @@ VideoColorPolicyResult ResolveVideoColorPolicy(const VideoColorPolicyInput& inpu
       const bool applyProfile84Reshape =
           HasUsableRpu(source) && source.dolbyVisionReshape.IsComplete() &&
           IsImportable(renderer, scanMode) && CanUseColorProcessor(settings) &&
-          renderer.dolbyVision ==
-              DolbyVisionProcessingCapability::SINGLE_LAYER_NO_RESIDUAL;
+          CanExecuteParsedDolbyVisionReshape(source, renderer);
 
       if (applyProfile84Reshape)
       {
@@ -920,8 +926,7 @@ VideoColorPolicyResult ResolveVideoColorPolicy(const VideoColorPolicyInput& inpu
           HasUsableParsedDolbyVisionMapping(source) &&
           source.dolbyVision->residualRequirement == DolbyVisionResidualRequirement::NONE &&
           IsImportable(renderer, scanMode) && CanUseColorProcessor(settings) &&
-          renderer.dolbyVision ==
-              DolbyVisionProcessingCapability::SINGLE_LAYER_NO_RESIDUAL;
+          CanExecuteParsedDolbyVisionReshape(source, renderer);
 
       if (canApplyParsedMapping)
       {

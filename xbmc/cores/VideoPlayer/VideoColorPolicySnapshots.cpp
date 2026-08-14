@@ -61,6 +61,7 @@ bool HasSameRendererColorCapabilities(const RendererColorCapabilities& left,
                                       const RendererColorCapabilities& right)
 {
   return left.sourceImport == right.sourceImport && left.dolbyVision == right.dolbyVision &&
+         left.dolbyVisionNlqReshape == right.dolbyVisionNlqReshape &&
          left.hlg == right.hlg && left.hdr10Plus == right.hdr10Plus &&
          left.pqToneMapping == right.pqToneMapping &&
          left.nativePlatformPresentation == right.nativePlatformPresentation;

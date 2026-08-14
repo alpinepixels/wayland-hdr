@@ -310,6 +310,9 @@ struct RendererColorCapabilities
   uint64_t generation{0};
   SourceImportCapability sourceImport{SourceImportCapability::UNSUPPORTED};
   DolbyVisionProcessingCapability dolbyVision{DolbyVisionProcessingCapability::NONE};
+  // This refines the parsed single-layer/no-residual reshape capability. A
+  // source reshape may require NLQ independently of its layer/residual facts.
+  bool dolbyVisionNlqReshape{false};
   HlgProcessingCapability hlg{HlgProcessingCapability::NONE};
   Hdr10PlusCapability hdr10Plus{Hdr10PlusCapability::NONE};
   bool pqToneMapping{false};

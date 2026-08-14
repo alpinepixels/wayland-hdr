@@ -140,12 +140,25 @@ VideoSourceColorState Source(VideoSourceClassification classification)
   return source;
 }
 
+VideoSourceColorState WithNlq(VideoSourceColorState source)
+{
+  source.dolbyVisionReshape.hasNlq = true;
+  source.dolbyVisionReshape.horizontalPartitions = 1;
+  source.dolbyVisionReshape.verticalPartitions = 1;
+  source.dolbyVisionReshape.nlqPivots = {64, 940};
+  source.dolbyVisionReshape.nlq[0] = {1, 1023, 2, 3};
+  source.dolbyVisionReshape.nlq[1] = {4, 1023, 5, 6};
+  source.dolbyVisionReshape.nlq[2] = {7, 1023, 8, 9};
+  return source;
+}
+
 RendererColorCapabilities Renderer()
 {
   RendererColorCapabilities renderer;
   renderer.generation = 11;
   renderer.sourceImport = SourceImportCapability::PROGRESSIVE_IMPORTABLE;
   renderer.dolbyVision = DolbyVisionProcessingCapability::SINGLE_LAYER_NO_RESIDUAL;
+  renderer.dolbyVisionNlqReshape = false;
   renderer.hlg = HlgProcessingCapability::CONVERT_TO_PQ_OR_SDR;
   renderer.hdr10Plus = Hdr10PlusCapability::PROCESS;
   renderer.pqToneMapping = true;
@@ -765,6 +778,44 @@ TEST(TestVideoColorPolicy, Profile5NativePathIsExplicit)
   EXPECT_EQ(result.desiredOutput.encoding, OutputEncoding::NATIVE_DOLBY_VISION);
 }
 
+TEST(TestVideoColorPolicy, DolbyVisionNlqRequiresExactExecutorCapability)
+{
+  const auto noNlqSource = Source(VideoSourceClassification::DOLBY_VISION_PROFILE_5);
+  ASSERT_FALSE(noNlqSource.dolbyVisionReshape.hasNlq);
+  EXPECT_EQ(Resolve(noNlqSource).processing.dolbyVisionReshape,
+            DolbyVisionReshapeMode::REQUIRED);
+
+  const auto nlqSource = WithNlq(noNlqSource);
+  ASSERT_TRUE(nlqSource.IsStructurallyValid());
+  ASSERT_TRUE(nlqSource.dolbyVisionReshape.IsComplete());
+  ASSERT_TRUE(nlqSource.dolbyVisionReshape.hasNlq);
+
+  auto result = Resolve(nlqSource);
+  EXPECT_EQ(result.disposition, PolicyDisposition::UNSUPPORTED);
+  EXPECT_EQ(result.reason, PolicyReason::MANDATORY_DV_RESHAPE_UNAVAILABLE);
+  EXPECT_TRUE(nlqSource.dolbyVisionReshape.hasNlq);
+  EXPECT_EQ(nlqSource.dolbyVisionReshape.nlqPivots, (std::array<uint16_t, 2>{64, 940}));
+  EXPECT_EQ(nlqSource.dolbyVisionReshape.nlq[1].linearDeadzoneThreshold, 6U);
+
+  auto nlqCapableRenderer = Renderer();
+  nlqCapableRenderer.dolbyVisionNlqReshape = true;
+  result = Resolve(nlqSource, nlqCapableRenderer);
+  EXPECT_EQ(result.disposition, PolicyDisposition::SUPPORTED);
+  EXPECT_EQ(result.processing.dolbyVisionReshape, DolbyVisionReshapeMode::REQUIRED);
+
+  auto nativeSource = nlqSource;
+  nativeSource.layout = Layout(VideoSourceLayoutKind::PLATFORM_OPAQUE);
+  auto nativeRenderer = Renderer();
+  nativeRenderer.sourceImport = SourceImportCapability::OPAQUE_NATIVE_ONLY;
+  nativeRenderer.dolbyVision = DolbyVisionProcessingCapability::NATIVE_PLATFORM;
+  nativeRenderer.nativePlatformPresentation = true;
+  auto nativeDisplay = HdrDisplay();
+  nativeDisplay.nativeDolbyVision = true;
+  result = Resolve(nativeSource, nativeRenderer, nativeDisplay);
+  EXPECT_EQ(result.disposition, PolicyDisposition::SUPPORTED);
+  EXPECT_EQ(result.processing.path, ProcessingPath::NATIVE_PLATFORM);
+}
+
 TEST(TestVideoColorPolicy, Profile7NeverMergesResidualAndNeedsProvenBase)
 {
   auto source = Source(VideoSourceClassification::DOLBY_VISION_PROFILE_7);
@@ -841,6 +892,50 @@ TEST(TestVideoColorPolicy, Profile81RecordsApplyAndSkip)
     result = Resolve(missingSource, Renderer(), HdrDisplay(), settings);
     EXPECT_EQ(result.disposition, PolicyDisposition::UNSUPPORTED);
   }
+}
+
+TEST(TestVideoColorPolicy, DolbyVisionNlqUsesOnlyExistingCompatibleBaseFallbacks)
+{
+  auto p81 = WithNlq(Source(VideoSourceClassification::DOLBY_VISION_PROFILE_8_1));
+  ASSERT_TRUE(p81.IsStructurallyValid());
+  auto result = Resolve(p81);
+  EXPECT_EQ(result.disposition, PolicyDisposition::SAFE_FALLBACK);
+  EXPECT_EQ(result.processing.dolbyVisionReshape, DolbyVisionReshapeMode::OPTIONAL_SKIP);
+  EXPECT_EQ(result.reason, PolicyReason::DV_OPTIONAL_RESHAPE_SKIPPED);
+
+  auto applySettings = Settings();
+  applySettings.p81ReshapePreference = DolbyVisionReshapePreference::APPLY;
+  result = Resolve(p81, Renderer(), HdrDisplay(), applySettings);
+  EXPECT_EQ(result.disposition, PolicyDisposition::UNSUPPORTED);
+  EXPECT_EQ(result.reason, PolicyReason::MANDATORY_DV_RESHAPE_UNAVAILABLE);
+
+  p81.dolbyVision->baseLayerCompatibility = DolbyVisionBaseLayerCompatibility::UNPROVEN;
+  result = Resolve(p81);
+  EXPECT_EQ(result.disposition, PolicyDisposition::UNSUPPORTED);
+  EXPECT_EQ(result.reason, PolicyReason::DV_BASE_LAYER_NOT_PROVEN);
+
+  const auto p84 = WithNlq(Source(VideoSourceClassification::DOLBY_VISION_PROFILE_8_4));
+  ASSERT_TRUE(p84.IsStructurallyValid());
+  result = Resolve(p84);
+  EXPECT_EQ(result.disposition, PolicyDisposition::SAFE_FALLBACK);
+  EXPECT_EQ(result.processing.dolbyVisionReshape, DolbyVisionReshapeMode::OPTIONAL_SKIP);
+  EXPECT_EQ(result.reason, PolicyReason::DV_BASE_LAYER_FALLBACK);
+
+  auto unsupported = WithNlq(Source(VideoSourceClassification::DOLBY_VISION_UNSUPPORTED));
+  unsupported.dolbyVision->baseLayerCompatibility =
+      DolbyVisionBaseLayerCompatibility::HDR10_COMPATIBLE;
+  unsupported.dynamicMetadata.dolbyVisionRpu = {};
+  ASSERT_TRUE(unsupported.IsStructurallyValid());
+  result = Resolve(unsupported);
+  EXPECT_EQ(result.disposition, PolicyDisposition::SAFE_FALLBACK);
+  EXPECT_EQ(result.processing.dolbyVisionReshape, DolbyVisionReshapeMode::NONE);
+
+  auto residual = Source(VideoSourceClassification::DOLBY_VISION_PROFILE_7);
+  residual.dolbyVision->residualRequirement = DolbyVisionResidualRequirement::REQUIRED;
+  residual.dolbyVision->baseLayerCompatibility = DolbyVisionBaseLayerCompatibility::UNPROVEN;
+  residual.dolbyVisionReshape.residualDisabled = false;
+  ASSERT_FALSE(residual.dolbyVisionReshape.hasNlq);
+  EXPECT_EQ(Resolve(residual).reason, PolicyReason::DV_RESIDUAL_REQUIRED);
 }
 
 TEST(TestVideoColorPolicy, Profile84PrefersReshapeAndUsesProvenHlgBaseFallback)
