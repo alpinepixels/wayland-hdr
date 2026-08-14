@@ -38,10 +38,12 @@ struct OpenGLLibplaceboApi
   pl_opengl (*createOpenGL)(pl_log log, const pl_opengl_params* params){pl_opengl_create};
   void (*destroyOpenGL)(pl_opengl* opengl){pl_opengl_destroy};
   LibplaceboBackendCapabilities (*queryCapabilities)(pl_gpu gpu);
+  bool (*queryExplicitCompletionEvidence)(pl_voidfunc_t (*getProc)(const char*));
   ExternalImageDeviceDomainIdentity (*queryImportDeviceDomain)(EGLDisplay display);
 };
 
 [[nodiscard]] LibplaceboBackendCapabilities DefaultOpenGLLibplaceboCapabilities(pl_gpu gpu);
+[[nodiscard]] bool DefaultOpenGLExplicitCompletionEvidence(pl_voidfunc_t (*getProc)(const char*));
 [[nodiscard]] ExternalImageDeviceDomainIdentity DefaultOpenGLImportDeviceDomain(EGLDisplay display);
 
 /*!\brief Owns a libplacebo OpenGL wrapper for one exact context lifetime. */

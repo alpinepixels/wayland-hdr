@@ -43,6 +43,7 @@ endif()
 
 if(TARGET ${APP_NAME_LC}::LibPlacebo AND TARGET ${APP_NAME_LC}::OpenGl)
   list(APPEND SOURCES TestOpenGLLibplaceboBackend.cpp
+                      TestOpenGLLibplaceboCompletionProvider.cpp
                       TestOpenGLLibplaceboDmaBufImporter.cpp
                       TestOpenGLLibplaceboRenderTarget.cpp
                       TestOpenGLLibplaceboPresenter.cpp)

@@ -6,6 +6,7 @@
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/OpenGLLibplaceboBackend.h"
 
 #include <cstdint>
+#include <cstring>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -61,9 +62,38 @@ pl_voidfunc_t FakeGetProc(const char*)
   return nullptr;
 }
 
+void CompletionProc()
+{
+}
+
+pl_voidfunc_t CompleteSyncGetProc(const char* name)
+{
+  return std::strcmp(name, "glFenceSync") == 0 || std::strcmp(name, "glClientWaitSync") == 0 ||
+                 std::strcmp(name, "glDeleteSync") == 0
+             ? reinterpret_cast<pl_voidfunc_t>(CompletionProc)
+             : nullptr;
+}
+
+pl_voidfunc_t MissingWaitSyncGetProc(const char* name)
+{
+  return std::strcmp(name, "glClientWaitSync") == 0
+             ? nullptr
+             : reinterpret_cast<pl_voidfunc_t>(CompletionProc);
+}
+
 LibplaceboBackendCapabilities QueryCapabilities(pl_gpu)
 {
   return {false, false, true, 0, false, false};
+}
+
+bool QueryExplicitCompletionEvidence(pl_voidfunc_t (*)(const char*))
+{
+  return false;
+}
+
+bool QueryAvailableExplicitCompletionEvidence(pl_voidfunc_t (*)(const char*))
+{
+  return true;
 }
 
 ExternalImageDeviceDomainIdentity QueryImportDeviceDomain(EGLDisplay)
@@ -106,8 +136,13 @@ void DestroyOpenGL(pl_opengl* opengl)
 
 OpenGLLibplaceboApi BackendApi()
 {
-  return {CreateLog,     DestroyLog,        CreateOpenGL,
-          DestroyOpenGL, QueryCapabilities, QueryImportDeviceDomain};
+  return {CreateLog,
+          DestroyLog,
+          CreateOpenGL,
+          DestroyOpenGL,
+          QueryCapabilities,
+          QueryExplicitCompletionEvidence,
+          QueryImportDeviceDomain};
 }
 
 OpenGLLibplaceboContext ValidContext(uint64_t generation = 67)
@@ -268,4 +303,21 @@ TEST_F(OpenGLLibplaceboBackendTest, DmaBufCapabilitiesFollowOnlyLiveGpuImportEvi
   gpu.import_caps.tex = PL_HANDLE_DMA_BUF;
   EXPECT_EQ(DefaultOpenGLLibplaceboCapabilities(&gpu),
             LibplaceboBackendCapabilities({true, false, true, PL_MAX_PLANES, true, true}));
+}
+
+TEST_F(OpenGLLibplaceboBackendTest, ExplicitCompletionCapabilityRequiresEveryLoadedSyncEntryPoint)
+{
+  EXPECT_FALSE(DefaultOpenGLExplicitCompletionEvidence(nullptr));
+  EXPECT_FALSE(DefaultOpenGLExplicitCompletionEvidence(FakeGetProc));
+  EXPECT_FALSE(DefaultOpenGLExplicitCompletionEvidence(MissingWaitSyncGetProc));
+  EXPECT_TRUE(DefaultOpenGLExplicitCompletionEvidence(CompleteSyncGetProc));
+}
+
+TEST_F(OpenGLLibplaceboBackendTest, SnapshotPublishesExplicitCompletionOnlyFromBackendProof)
+{
+  auto api = BackendApi();
+  api.queryExplicitCompletionEvidence = QueryAvailableExplicitCompletionEvidence;
+  COpenGLLibplaceboBackend backend{ValidContext(), api};
+  ASSERT_TRUE(backend.Initialize());
+  EXPECT_TRUE(backend.Snapshot().capabilities.explicitCompletionEvidence);
 }

@@ -78,10 +78,12 @@ endif()
 
 if(TARGET ${APP_NAME_LC}::LibPlacebo AND TARGET ${APP_NAME_LC}::OpenGl)
   list(APPEND SOURCES LibPlacebo/OpenGLLibplaceboBackend.cpp
+                      LibPlacebo/OpenGLLibplaceboCompletionProvider.cpp
                       LibPlacebo/OpenGLLibplaceboDmaBufImporter.cpp
                       LibPlacebo/OpenGLLibplaceboRenderTargetProvider.cpp
                       LibPlacebo/OpenGLLibplaceboPresenter.cpp)
   list(APPEND HEADERS LibPlacebo/OpenGLLibplaceboBackend.h
+                      LibPlacebo/OpenGLLibplaceboCompletionProvider.h
                       LibPlacebo/OpenGLLibplaceboDmaBufImporter.h
                       LibPlacebo/OpenGLLibplaceboRenderTargetProvider.h
                       LibPlacebo/OpenGLLibplaceboPresenter.h)

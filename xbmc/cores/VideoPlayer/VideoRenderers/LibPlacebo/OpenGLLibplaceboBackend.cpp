@@ -27,6 +27,14 @@ LibplaceboBackendCapabilities DefaultOpenGLLibplaceboCapabilities(pl_gpu gpu)
   return {true, false, true, PL_MAX_PLANES, true, true};
 }
 
+bool DefaultOpenGLExplicitCompletionEvidence(pl_voidfunc_t (*getProc)(const char*))
+{
+  // Loaded core/ARB_sync entry points prove the active context's completion
+  // capability without inferring it from platform, vendor, or version text.
+  return getProc != nullptr && getProc("glFenceSync") != nullptr &&
+         getProc("glClientWaitSync") != nullptr && getProc("glDeleteSync") != nullptr;
+}
+
 ExternalImageDeviceDomainIdentity DefaultOpenGLImportDeviceDomain(EGLDisplay display)
 {
   if (display == EGL_NO_DISPLAY)
@@ -71,6 +79,8 @@ COpenGLLibplaceboBackend::COpenGLLibplaceboBackend(OpenGLLibplaceboContext conte
 {
   if (m_api.queryCapabilities == nullptr)
     m_api.queryCapabilities = DefaultOpenGLLibplaceboCapabilities;
+  if (m_api.queryExplicitCompletionEvidence == nullptr)
+    m_api.queryExplicitCompletionEvidence = DefaultOpenGLExplicitCompletionEvidence;
   if (m_api.queryImportDeviceDomain == nullptr)
     m_api.queryImportDeviceDomain = DefaultOpenGLImportDeviceDomain;
 }
@@ -119,11 +129,14 @@ LibplaceboBackendSnapshot COpenGLLibplaceboBackend::Snapshot() const
   if (m_log == nullptr || m_opengl == nullptr || m_gpu == nullptr || !m_context.IsValid())
     return {};
 
+  auto capabilities = m_api.queryCapabilities(m_gpu);
+  capabilities.explicitCompletionEvidence =
+      m_api.queryExplicitCompletionEvidence(m_context.getProc);
   return {
       m_log,
       m_gpu,
       {GraphicsBackendType::OPENGL, GraphicsPhysicalDeviceIdentity::UNKNOWN, m_context.generation},
-      m_api.queryCapabilities(m_gpu),
+      capabilities,
       true,
       {LibplaceboExecutionDomainKind::CONTEXT_AFFINE, m_context.generation}};
 }
