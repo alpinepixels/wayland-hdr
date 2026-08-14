@@ -101,11 +101,28 @@ bool CLibplaceboRenderWorkCoordinator::ReconcileSyntheticCompletion(
       completion.state != RendererCompletionState::COMPLETE)
     return false;
   if (!target.HasOutstandingRenderUse(reservation.work, reservation.content, reservation.presentation,
-                                     reservation.target.executionContext))
+                                      reservation.target.executionContext))
     return false;
   if (slots.ReconcileRenderWork(completion, reservation.presentation, reservation.target,
                                 reservation.content) != RendererWorkTransitionStatus::ACCEPTED)
     return false;
   return target.ReconcileWork(completion) == LibplaceboRenderTargetStatus::SUCCESS;
+}
+
+bool CLibplaceboRenderWorkCoordinator::CancelPreIssue(
+    CLibplaceboRendererSlots& slots,
+    LibplaceboRenderTargetResource& target,
+    const LibplaceboRenderWorkReservation& reservation)
+{
+  if (!reservation.IsAccepted())
+    return false;
+  const auto context = reservation.target.executionContext;
+  if (slots.CancelRenderWork(reservation.work, reservation.presentation, reservation.target,
+                             reservation.content, context) != RendererWorkTransitionStatus::ACCEPTED)
+    return false;
+  if (target.CancelWork(reservation.work, context) != LibplaceboRenderTargetStatus::SUCCESS)
+    return false;
+  return target.CancelCommittedContentPreIssue(reservation.content, context) ==
+         LibplaceboRenderTargetStatus::SUCCESS;
 }
 } // namespace KODI::VIDEO::LIBPLACEBO

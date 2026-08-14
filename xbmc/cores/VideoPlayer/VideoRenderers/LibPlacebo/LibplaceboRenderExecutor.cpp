@@ -35,11 +35,27 @@ LibplaceboOperationStatus ToStatus(LibplaceboRenderWorkReservationStatus status)
       return LibplaceboOperationStatus::INVALID_REQUEST;
   }
 }
+LibplaceboOperationStatus ToStatus(RendererCompletionProviderStatus status)
+{
+  switch (status)
+  {
+    case RendererCompletionProviderStatus::RETRY_LATER:
+      return LibplaceboOperationStatus::RETRY_LATER;
+    case RendererCompletionProviderStatus::STALE_CONTEXT:
+    case RendererCompletionProviderStatus::STALE_DOMAIN:
+      return LibplaceboOperationStatus::STALE_CONTEXT;
+    case RendererCompletionProviderStatus::BACKEND_LOST:
+      return LibplaceboOperationStatus::BACKEND_OR_DEVICE_LOST;
+    default:
+      return LibplaceboOperationStatus::BACKEND_ERROR;
+  }
+}
 } // namespace
 
 LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
     ILibplaceboBackend& backend,
     CLibplaceboRenderCore& core,
+    IRendererCompletionProvider& completionProvider,
     CLibplaceboRendererSlots& slots,
     LibplaceboRenderTargetResource& target,
     const RendererSlotHandle& slot,
@@ -109,6 +125,15 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
                                                      snapshot.executionContext);
   if (!reservation.IsAccepted())
     return {{}, ToStatus(reservation.status), std::nullopt};
+  const auto completionReservation =
+      completionProvider.Reserve(RendererCompletionKey::Render(reservation.work),
+                                 snapshot.executionContext, snapshot.executionDomain);
+  if (!completionReservation.IsAccepted())
+  {
+    if (!m_workCoordinator.CancelPreIssue(slots, target, reservation))
+      return {reservation.work, LibplaceboOperationStatus::BACKEND_ERROR, std::nullopt};
+    return {{}, ToStatus(completionReservation.status), std::nullopt};
+  }
   const auto& sourceFrame = source.prepared->Frames().front();
   LibplaceboRenderRequest authority{presentation,
                                     reservation.work,
@@ -117,14 +142,48 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
                                     reservation.content,
                                     snapshot.executionDomain,
                                     &color};
-  auto result = core.ExecuteRenderRequest(
-      {std::move(authority), &sourceFrame.Frame(), &targetFrame.prepared->Frame(),
-       &params.prepared->Params(), lease});
+  auto result = core.ExecuteRenderRequest({std::move(authority), &sourceFrame.Frame(),
+                                           &targetFrame.prepared->Frame(),
+                                           &params.prepared->Params(), lease});
+  if (!result.completion)
+  {
+    // The core rejected before calling pl_render_image, so no GPU issue is
+    // possible and both exact reservations may be cancelled.
+    if (completionProvider.CancelPreIssue(completionReservation.reservation) !=
+            RendererCompletionProviderStatus::SUCCESS ||
+        !m_workCoordinator.CancelPreIssue(slots, target, reservation))
+      return {reservation.work, LibplaceboOperationStatus::BACKEND_ERROR, std::nullopt};
+    return result;
+  }
+
+  // pl_render_image can return false after it has emitted native commands.
+  // Attach exact evidence on both outcomes before changing content visibility.
+  const auto attach = completionProvider.AttachAfterIssue(completionReservation.reservation);
+  if (attach != RendererCompletionProviderStatus::SUCCESS)
+  {
+    static_cast<void>(
+        target.MarkContentSubmission(reservation.content, false, snapshot.executionContext));
+    return {reservation.work, ToStatus(attach), result.completion};
+  }
+
   const bool submitted = result.status == LibplaceboOperationStatus::SUCCESS;
   if (target.MarkContentSubmission(reservation.content, submitted, snapshot.executionContext) !=
       LibplaceboRenderTargetStatus::SUCCESS)
     return {reservation.work, LibplaceboOperationStatus::BACKEND_ERROR, result.completion};
   return result;
+}
+
+RendererCompletionReconcileResult CLibplaceboRenderExecutor::MaintainCompletions(
+    ILibplaceboBackend& backend,
+    IRendererCompletionProvider& completionProvider,
+    CLibplaceboRendererSlots& slots,
+    LibplaceboRenderTargetResource& target) const
+{
+  const auto snapshot = backend.Snapshot();
+  if (!snapshot.IsReady())
+    return {RendererCompletionReconcileStatus::STALE_CONTEXT, 0, 0, 0};
+  return m_completionCoordinator.PollAndReconcile(
+      completionProvider, slots, target, snapshot.executionContext, snapshot.executionDomain);
 }
 
 bool CLibplaceboRenderExecutor::ReconcileSyntheticCompletion(

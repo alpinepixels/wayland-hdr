@@ -161,16 +161,6 @@ TEST(OpenGLLibplaceboCompletionProviderTest,
   EXPECT_NE(first.reservation.reservationGeneration, second.reservation.reservationGeneration);
   EXPECT_EQ(provider.AttachAfterIssue(first.reservation),
             RendererCompletionProviderStatus::INVALID_RESERVATION);
-  backend.snapshot.executionContext = Context(62);
-  EXPECT_EQ(provider.AttachAfterIssue(second.reservation),
-            RendererCompletionProviderStatus::STALE_CONTEXT);
-  EXPECT_EQ(g_observation.fences, 0U);
-  backend.snapshot.executionContext = Context();
-  backend.snapshot.executionDomain = Domain(62);
-  EXPECT_EQ(provider.AttachAfterIssue(second.reservation),
-            RendererCompletionProviderStatus::STALE_DOMAIN);
-  EXPECT_EQ(g_observation.fences, 0U);
-  backend.snapshot.executionDomain = Domain();
   ASSERT_EQ(provider.AttachAfterIssue(second.reservation),
             RendererCompletionProviderStatus::SUCCESS);
   EXPECT_EQ(g_observation.fences, 1U);
@@ -197,6 +187,38 @@ TEST(OpenGLLibplaceboCompletionProviderTest,
   EXPECT_EQ(g_observation.deletes, 1U);
   EXPECT_EQ(provider.RemoveTerminal(second.reservation),
             RendererCompletionProviderStatus::INVALID_RESERVATION);
+}
+
+TEST(OpenGLLibplaceboCompletionProviderTest,
+     PostIssueContextOrDomainFailureContainsTheExactReservation)
+{
+  g_observation = {};
+  Backend backend;
+  COpenGLLibplaceboCompletionProvider provider{backend, 2, Api()};
+  const auto contextStale =
+      provider.Reserve(RendererCompletionKey::Render(Work()), Context(), Domain());
+  const auto domainStale =
+      provider.Reserve(RendererCompletionKey::Presentation(PresentationUse()), Context(), Domain());
+  ASSERT_TRUE(contextStale.IsAccepted());
+  ASSERT_TRUE(domainStale.IsAccepted());
+
+  backend.snapshot.executionContext = Context(62);
+  EXPECT_EQ(provider.AttachAfterIssue(contextStale.reservation),
+            RendererCompletionProviderStatus::STALE_CONTEXT);
+  EXPECT_EQ(g_observation.fences, 0U);
+  EXPECT_EQ(provider.Snapshot().contained, 1U);
+  backend.snapshot.executionContext = Context();
+  EXPECT_EQ(provider.AttachAfterIssue(contextStale.reservation),
+            RendererCompletionProviderStatus::INVALID_STATE);
+
+  backend.snapshot.executionDomain = Domain(62);
+  EXPECT_EQ(provider.AttachAfterIssue(domainStale.reservation),
+            RendererCompletionProviderStatus::STALE_DOMAIN);
+  EXPECT_EQ(g_observation.fences, 0U);
+  EXPECT_EQ(provider.Snapshot().contained, 2U);
+  backend.snapshot.executionDomain = Domain();
+  EXPECT_EQ(provider.AttachAfterIssue(domainStale.reservation),
+            RendererCompletionProviderStatus::INVALID_STATE);
 }
 
 TEST(OpenGLLibplaceboCompletionProviderTest,

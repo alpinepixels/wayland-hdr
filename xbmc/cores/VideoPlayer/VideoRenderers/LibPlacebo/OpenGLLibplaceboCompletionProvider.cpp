@@ -110,9 +110,6 @@ RendererCompletionProviderStatus COpenGLLibplaceboCompletionProvider::AttachAfte
 {
   if (!reservation.IsValid())
     return RendererCompletionProviderStatus::INVALID_RESERVATION;
-  const auto admission = Admit(reservation.executionContext, reservation.executionDomain, true);
-  if (admission != RendererCompletionProviderStatus::SUCCESS)
-    return admission;
   const auto record =
       std::find_if(m_registry->records.begin(), m_registry->records.end(),
                    [&reservation](const auto& item) { return item.reservation == reservation; });
@@ -120,6 +117,15 @@ RendererCompletionProviderStatus COpenGLLibplaceboCompletionProvider::AttachAfte
     return RendererCompletionProviderStatus::INVALID_RESERVATION;
   if (record->state != RendererCompletionReservationState::RESERVED_PRE_ISSUE)
     return RendererCompletionProviderStatus::INVALID_STATE;
+  const auto admission = Admit(reservation.executionContext, reservation.executionDomain, true);
+  if (admission != RendererCompletionProviderStatus::SUCCESS)
+  {
+    // AttachAfterIssue is only legal after GPU commands may have issued. A
+    // vanished/replaced context therefore removes neither the exact record nor
+    // its ownership obligation; it contains it without fabricating COMPLETE.
+    record->state = RendererCompletionReservationState::ISSUE_OCCURRED_EVIDENCE_UNAVAILABLE;
+    return admission;
+  }
 
   record->sync = m_api.fenceSync ? m_api.fenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0) : nullptr;
   if (record->sync == nullptr)

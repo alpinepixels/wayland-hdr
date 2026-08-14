@@ -237,6 +237,22 @@ LibplaceboRenderTargetStatus LibplaceboRenderTargetResource::CancelContent(
   return LibplaceboRenderTargetStatus::SUCCESS;
 }
 
+LibplaceboRenderTargetStatus LibplaceboRenderTargetResource::CancelCommittedContentPreIssue(
+    const RenderTargetContentIdentity& content, const GraphicsExecutionContextIdentity& context)
+{
+  if (context != m_descriptor.identity.executionContext)
+    return LibplaceboRenderTargetStatus::STALE_CONTEXT;
+  if (!m_content || m_content->identity != content)
+    return LibplaceboRenderTargetStatus::STALE_CONTENT;
+  if (m_content->lifecycle != RenderTargetContentLifecycle::COMMITTED)
+    return LibplaceboRenderTargetStatus::INVALID_STATE;
+  if (std::any_of(m_outstandingWork.begin(), m_outstandingWork.end(),
+                  [&content](const auto& work) { return work.content == content; }))
+    return LibplaceboRenderTargetStatus::PENDING_CONTENT;
+  m_content.reset();
+  return LibplaceboRenderTargetStatus::SUCCESS;
+}
+
 LibplaceboRenderTargetStatus LibplaceboRenderTargetResource::MarkContentSubmission(
     const RenderTargetContentIdentity& content,
     bool submitted,

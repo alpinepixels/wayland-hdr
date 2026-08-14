@@ -1,6 +1,7 @@
 /* Copyright (C) 2026 Team Kodi. SPDX-License-Identifier: GPL-2.0-or-later */
 #pragma once
 
+#include "LibplaceboCompletion.h"
 #include "LibplaceboRenderCore.h"
 #include "LibplaceboRenderParamsBuilder.h"
 #include "LibplaceboRenderWork.h"
@@ -19,12 +20,21 @@ public:
   [[nodiscard]] LibplaceboRenderResult ExecutePrimary(
       ILibplaceboBackend& backend,
       CLibplaceboRenderCore& core,
+      IRendererCompletionProvider& completionProvider,
       CLibplaceboRendererSlots& slots,
       LibplaceboRenderTargetResource& target,
       const RendererSlotHandle& slot,
       const VideoPictureIdentity& presentation,
       const PresentationResourceLease& primary,
       const KODI::VIDEO::VideoColorRenderRequest& color);
+
+  // Structural maintenance seam. Runtime selection will choose when to call
+  // it in S11; this S10 path only polls and reconciles exact existing work.
+  [[nodiscard]] RendererCompletionReconcileResult MaintainCompletions(
+      ILibplaceboBackend& backend,
+      IRendererCompletionProvider& completionProvider,
+      CLibplaceboRendererSlots& slots,
+      LibplaceboRenderTargetResource& target) const;
 
   [[nodiscard]] bool ReconcileSyntheticCompletion(
       CLibplaceboRendererSlots& slots,
@@ -37,5 +47,6 @@ private:
   CLibplaceboTargetFrameBuilder m_targetBuilder;
   CLibplaceboRenderParamsBuilder m_paramsBuilder;
   CLibplaceboRenderWorkCoordinator m_workCoordinator;
+  CLibplaceboCompletionCoordinator m_completionCoordinator;
 };
 } // namespace KODI::VIDEO::LIBPLACEBO

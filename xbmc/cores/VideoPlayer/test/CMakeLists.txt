@@ -33,6 +33,7 @@ if(TARGET ${APP_NAME_LC}::LibPlacebo)
                       TestLibplaceboArchitectureTrenchCompletion.cpp
                       TestLibplaceboCompletion.cpp
                       TestLibplaceboRenderCore.cpp
+                      TestLibplaceboRenderExecutor.cpp
                       TestLibplaceboRenderExecution.cpp
                       TestLibplaceboStaticColorExecution.cpp
                       TestLibplaceboRendererSlots.cpp

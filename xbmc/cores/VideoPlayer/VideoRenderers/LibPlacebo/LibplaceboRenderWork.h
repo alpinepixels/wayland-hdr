@@ -65,6 +65,13 @@ public:
       const LibplaceboRenderWorkReservation& reservation,
       const RendererCompletionToken& completion);
 
+  // Cancels a fully registered S06 reservation only when no GPU work has
+  // issued. The content generation remains consumed and cannot alias a later
+  // attempted render.
+  [[nodiscard]] bool CancelPreIssue(CLibplaceboRendererSlots& slots,
+                                    LibplaceboRenderTargetResource& target,
+                                    const LibplaceboRenderWorkReservation& reservation);
+
 private:
   uint64_t m_lastGeneration{};
   uint64_t m_lastContentGeneration{1};

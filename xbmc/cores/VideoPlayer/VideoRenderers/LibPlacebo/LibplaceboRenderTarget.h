@@ -333,6 +333,11 @@ public:
       const RenderTargetContentIdentity& content, const GraphicsExecutionContextIdentity& context);
   [[nodiscard]] LibplaceboRenderTargetStatus CancelContent(
       const RenderTargetContentIdentity& content, const GraphicsExecutionContextIdentity& context);
+  // The S10 pre-issue completion-capacity failure path may cancel a committed
+  // content record only after its exact render work was cancelled and before
+  // any GPU command could have issued.
+  [[nodiscard]] LibplaceboRenderTargetStatus CancelCommittedContentPreIssue(
+      const RenderTargetContentIdentity& content, const GraphicsExecutionContextIdentity& context);
   [[nodiscard]] LibplaceboRenderTargetStatus MarkContentSubmission(
       const RenderTargetContentIdentity& content,
       bool submitted,

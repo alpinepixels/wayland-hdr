@@ -1,0 +1,461 @@
+/* Copyright (C) 2026 Team Kodi. SPDX-License-Identifier: GPL-2.0-or-later */
+
+#include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboFrameImporter.h"
+#include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.h"
+#include "cores/VideoPlayer/VideoRenderers/LibPlacebo/OpenGLLibplaceboRenderTargetProvider.h"
+
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <vector>
+
+#include <gtest/gtest.h>
+
+using namespace KODI::VIDEO;
+using namespace KODI::VIDEO::LIBPLACEBO;
+
+namespace
+{
+int g_log;
+int g_gpu;
+int g_renderer;
+pl_fmt_t g_format{};
+pl_tex_t g_targetTexture{};
+
+pl_log Log()
+{
+  return reinterpret_cast<pl_log>(&g_log);
+}
+
+pl_gpu Gpu()
+{
+  return reinterpret_cast<pl_gpu>(&g_gpu);
+}
+
+GraphicsExecutionContextIdentity Context(uint64_t generation = 41)
+{
+  return {GraphicsBackendType::OPENGL, GraphicsPhysicalDeviceIdentity::UNKNOWN, generation};
+}
+
+LibplaceboExecutionDomain Domain(uint64_t generation = 41)
+{
+  return {LibplaceboExecutionDomainKind::CONTEXT_AFFINE, generation};
+}
+
+class Backend final : public ILibplaceboBackend
+{
+public:
+  Backend()
+  {
+    m_snapshot = {Log(), Gpu(), Context(), {}, true, Domain()};
+    m_snapshot.capabilities.explicitCompletionEvidence = true;
+  }
+
+  LibplaceboBackendSnapshot Snapshot() const override { return m_snapshot; }
+  LibplaceboBackendExecutionLease AcquireExecutionLease(
+      const GraphicsExecutionContextIdentity& context,
+      const LibplaceboExecutionDomain& domain) const override
+  {
+    if (!m_snapshot.IsReady())
+      return {{}, {}, LibplaceboExecutionLeaseStatus::BACKEND_OR_DEVICE_LOST};
+    if (m_snapshot.executionContext != context || m_snapshot.executionDomain != domain)
+      return {m_snapshot.executionContext, m_snapshot.executionDomain,
+              LibplaceboExecutionLeaseStatus::STALE_CONTEXT};
+    return {context, domain, LibplaceboExecutionLeaseStatus::ACCEPTED};
+  }
+  void Shutdown() override {}
+
+private:
+  LibplaceboBackendSnapshot m_snapshot;
+};
+
+struct RenderObservation
+{
+  uint32_t renders{};
+  bool succeeds{true};
+};
+
+RenderObservation g_render;
+
+pl_renderer CreateRenderer(pl_log, pl_gpu)
+{
+  return reinterpret_cast<pl_renderer>(&g_renderer);
+}
+
+void DestroyRenderer(pl_renderer* renderer)
+{
+  *renderer = nullptr;
+}
+
+bool Render(pl_renderer, const pl_frame*, const pl_frame*, const pl_render_params*)
+{
+  ++g_render.renders;
+  return g_render.succeeds;
+}
+
+pl_fmt FindFormat(pl_gpu, enum pl_fmt_type, int, int, int, enum pl_fmt_caps)
+{
+  return &g_format;
+}
+
+pl_tex CreateTexture(pl_gpu, const pl_tex_params* params)
+{
+  g_targetTexture = {};
+  g_targetTexture.params = *params;
+  return &g_targetTexture;
+}
+
+void DestroyTexture(pl_gpu, pl_tex* texture)
+{
+  *texture = nullptr;
+}
+
+VideoColorRenderRequest Request()
+{
+  VideoColorRenderRequest request;
+  request.identity = {3, 5, 7};
+  request.handle = {0, 11};
+  request.rendererGeneration = 13;
+  request.rendererExecutionGeneration = 17;
+  request.displayGeneration = 19;
+  request.settingsGeneration = 23;
+  request.disposition = PolicyDisposition::SUPPORTED;
+  request.execution = ColorExecutionDisposition::QUALIFIED;
+  request.safeFallbackExecution = SafeFallbackExecution::NONE;
+  request.processing.path = ProcessingPath::COLOR_PROCESSOR;
+  request.processing.dolbyVisionReshape = DolbyVisionReshapeMode::NONE;
+  request.processing.toneMap = ToneMapMode::NONE;
+  request.processing.dynamicMetadata = DynamicMetadataMode::NONE;
+  request.processing.colorMap.mode = VideoColorMapMode::LIBPLACEBO_DEFAULTS;
+  request.processing.colorMap.toneMapMethod = VideoToneMapMethod::OFF;
+  request.processing.colorMap.toneMapParameter = 1.0;
+  request.processing.colorMap.peakDetection = VideoPeakDetectionMode::DISABLED;
+  request.desiredOutput.encoding = OutputEncoding::SDR_BT709;
+  request.desiredOutput.mode = VideoOutputMode::SDR;
+  request.source.classification = VideoSourceClassification::SDR;
+  request.source.encoding = {AVCOL_PRI_BT709, AVCOL_TRC_BT709, AVCOL_SPC_BT709,
+                             VideoColorRange::LIMITED, AVCHROMA_LOC_LEFT};
+  request.source.layout = {VideoSourceLayoutKind::SOFTWARE_PLANES,
+                           16,
+                           8,
+                           1,
+                           0,
+                           1,
+                           0,
+                           14,
+                           8,
+                           16,
+                           8,
+                           AV_PIX_FMT_P010LE,
+                           2,
+                           10,
+                           16,
+                           {10, 16, 6, VideoSamplePacking::MSB_ALIGNED}};
+  request.visibleCrop = {1, 0, 1, 0};
+  request.importedLayout.importedTextureCount = 2;
+  request.importedLayout.libplaceboPlaneCount = 2;
+  request.importedLayout.planes[0] = {1, 0, 0};
+  request.importedLayout.planes[1] = {2, 1, 1};
+  request.importedLayout.packing = request.source.layout.packing;
+  return request;
+}
+
+class Lifetime final : public IImportedSourceLifetime
+{
+public:
+  explicit Lifetime(uint32_t& destroys) : m_destroys(destroys) {}
+  ~Lifetime() override { ++m_destroys; }
+
+private:
+  uint32_t& m_destroys;
+};
+
+class Importer final : public ILibplaceboFrameImporter
+{
+public:
+  LibplaceboFrameImporterKind Kind() const override { return kind; }
+  LibplaceboFrameImportAdmission CanImport(const LibplaceboFrameImportRequest&) const override
+  {
+    return LibplaceboFrameImportAdmission::UNSUPPORTED_SOURCE;
+  }
+  LibplaceboFrameImportResult Import(const LibplaceboFrameImportRequest&) override { return {}; }
+  LibplaceboOperationStatus Retire(LibplaceboImportedResourceBundle& imported,
+                                   const LibplaceboBackendSnapshot&) override
+  {
+    ++retireCalls;
+    imported.planes.clear();
+    imported.images.clear();
+    return LibplaceboOperationStatus::SUCCESS;
+  }
+
+  uint32_t retireCalls{};
+  LibplaceboFrameImporterKind kind{LibplaceboFrameImporterKind::SOFTWARE};
+};
+
+LibplaceboImportedResourceBundle Imported(const VideoColorRenderRequest& request,
+                                          const PresentationResourceLease& resource,
+                                          uint32_t& lifetimeDestroys,
+                                          bool vaapi)
+{
+  LibplaceboImportedResourceLayout layout;
+  layout.sourceLayoutKind =
+      vaapi ? VideoSourceLayoutKind::HARDWARE_PLANES : VideoSourceLayoutKind::SOFTWARE_PLANES;
+  layout.decodedWidth = 16;
+  layout.decodedHeight = 8;
+  layout.sampleDepth = 10;
+  layout.storageDepth = 16;
+  layout.bitShift = 6;
+  layout.planes = {{0, 16, 8, 1, {PL_CHANNEL_Y}}, {1, 8, 4, 2, {PL_CHANNEL_CB, PL_CHANNEL_CR}}};
+  LibplaceboImportedResourceBundle imported{
+      resource,
+      Context(),
+      vaapi ? LibplaceboFrameImporterKind::VAAPI : LibplaceboFrameImporterKind::SOFTWARE,
+      {{0, 16, 8}, {1, 8, 4}},
+      LibplaceboImportedResourceRetirementObligation::IMPORTER_RELEASE_REQUIRED,
+      std::move(layout),
+      std::nullopt,
+      std::make_unique<Lifetime>(lifetimeDestroys)};
+  for (std::size_t index = 0; index < imported.images.size(); ++index)
+  {
+    auto& plane = imported.planes.emplace_back();
+    plane.descriptor = imported.images[index];
+    plane.texture = reinterpret_cast<pl_tex>(uintptr_t{100 + index});
+    plane.plane.texture = plane.texture;
+    plane.plane.components = index == 0 ? 1 : 2;
+    plane.plane.component_mapping[0] = index == 0 ? PL_CHANNEL_Y : PL_CHANNEL_CB;
+    plane.plane.component_mapping[1] = index == 0 ? PL_CHANNEL_NONE : PL_CHANNEL_CR;
+  }
+  return imported;
+}
+
+class CompletionProvider final : public IRendererCompletionProvider
+{
+public:
+  RendererCompletionReservationResult Reserve(const RendererCompletionKey& key,
+                                              const GraphicsExecutionContextIdentity& context,
+                                              const LibplaceboExecutionDomain& domain) override
+  {
+    ++reserveCalls;
+    if (reserveFails)
+      return {RendererCompletionProviderStatus::RETRY_LATER, {}};
+    reservation = {key, context, domain, ++m_generation};
+    state = RendererCompletionReservationState::RESERVED_PRE_ISSUE;
+    return {RendererCompletionProviderStatus::SUCCESS, reservation};
+  }
+  RendererCompletionProviderStatus CancelPreIssue(
+      const RendererCompletionReservation& candidate) override
+  {
+    ++cancelCalls;
+    if (candidate != reservation || state != RendererCompletionReservationState::RESERVED_PRE_ISSUE)
+      return RendererCompletionProviderStatus::INVALID_STATE;
+    state = RendererCompletionReservationState::INVALID;
+    return RendererCompletionProviderStatus::SUCCESS;
+  }
+  RendererCompletionProviderStatus AttachAfterIssue(
+      const RendererCompletionReservation& candidate) override
+  {
+    ++attachCalls;
+    if (candidate != reservation || state != RendererCompletionReservationState::RESERVED_PRE_ISSUE)
+      return RendererCompletionProviderStatus::INVALID_STATE;
+    state = attachFails ? RendererCompletionReservationState::ISSUE_OCCURRED_EVIDENCE_UNAVAILABLE
+                        : RendererCompletionReservationState::ATTACHED_PENDING;
+    return attachFails ? RendererCompletionProviderStatus::ATTACH_FAILED_AFTER_ISSUE
+                       : RendererCompletionProviderStatus::SUCCESS;
+  }
+  RendererCompletionPollBatch Poll(const GraphicsExecutionContextIdentity& context,
+                                   const LibplaceboExecutionDomain& domain) override
+  {
+    ++pollCalls;
+    if (context != reservation.executionContext || domain != reservation.executionDomain)
+      return {RendererCompletionProviderStatus::STALE_CONTEXT, {}};
+    if (state == RendererCompletionReservationState::ISSUE_OCCURRED_EVIDENCE_UNAVAILABLE)
+      return {RendererCompletionProviderStatus::SUCCESS,
+              {{reservation, RendererCompletionPollDisposition::CONTAINED_EVIDENCE_UNAVAILABLE}}};
+    if (state != RendererCompletionReservationState::ATTACHED_PENDING &&
+        state != RendererCompletionReservationState::TERMINAL)
+      return {};
+    if (complete)
+      state = RendererCompletionReservationState::TERMINAL;
+    return {RendererCompletionProviderStatus::SUCCESS,
+            {{reservation, complete ? RendererCompletionPollDisposition::COMPLETE
+                                    : RendererCompletionPollDisposition::PENDING}}};
+  }
+  RendererCompletionProviderStatus RemoveTerminal(
+      const RendererCompletionReservation& candidate) override
+  {
+    ++removeCalls;
+    if (candidate != reservation || state != RendererCompletionReservationState::TERMINAL)
+      return RendererCompletionProviderStatus::INVALID_STATE;
+    state = RendererCompletionReservationState::INVALID;
+    return RendererCompletionProviderStatus::SUCCESS;
+  }
+  RendererCompletionRegistrySnapshot Snapshot() const override
+  {
+    return {1, state == RendererCompletionReservationState::INVALID ? 0U : 1U,
+            state == RendererCompletionReservationState::ATTACHED_PENDING ? 1U : 0U,
+            state == RendererCompletionReservationState::ISSUE_OCCURRED_EVIDENCE_UNAVAILABLE ? 1U
+                                                                                             : 0U};
+  }
+
+  bool reserveFails{};
+  bool attachFails{};
+  bool complete{};
+  uint32_t reserveCalls{};
+  uint32_t cancelCalls{};
+  uint32_t attachCalls{};
+  uint32_t pollCalls{};
+  uint32_t removeCalls{};
+
+private:
+  uint64_t m_generation{};
+  RendererCompletionReservation reservation;
+  RendererCompletionReservationState state{RendererCompletionReservationState::INVALID};
+};
+
+struct Scene
+{
+  VideoColorRenderRequest request{Request()};
+  PresentationResourceSet resources{
+      PresentationResourceSet::SinglePrimary(request.identity, request.handle)};
+  Backend backend;
+  CLibplaceboRendererSlots slots{1};
+  Importer importer;
+  uint32_t lifetimeDestroys{};
+  RendererSlotHandle slot;
+  std::unique_ptr<LibplaceboRenderTargetResource> target;
+  CLibplaceboRenderCore core{{CreateRenderer, DestroyRenderer, Render}};
+
+  explicit Scene(bool vaapi = false)
+  {
+    if (vaapi)
+      request.source.layout.kind = VideoSourceLayoutKind::HARDWARE_PLANES;
+    g_format = {};
+    g_format.type = PL_FMT_FLOAT;
+    g_format.num_components = 4;
+    g_format.component_depth[0] = 16;
+    g_format.component_depth[1] = 16;
+    g_format.component_depth[2] = 16;
+    g_format.component_depth[3] = 16;
+    g_format.caps = static_cast<pl_fmt_caps>(PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_SAMPLEABLE);
+    const auto reservation = slots.ReserveCurrentExecution(resources, Context());
+    EXPECT_TRUE(reservation.IsAccepted());
+    slot = reservation.handle;
+    importer.kind =
+        vaapi ? LibplaceboFrameImporterKind::VAAPI : LibplaceboFrameImporterKind::SOFTWARE;
+    auto imported = Imported(request, resources.primary, lifetimeDestroys, vaapi);
+    EXPECT_EQ(slots.AttachImportedResource(slot, resources.primary, Context(), imported, importer,
+                                           backend.Snapshot()),
+              RendererSlotImportStatus::ACCEPTED);
+    COpenGLLibplaceboRenderTargetProvider provider{{FindFormat, CreateTexture, DestroyTexture}};
+    auto created = provider.Create(backend.Snapshot(), {Context(), 16, 8});
+    EXPECT_EQ(created.status, LibplaceboRenderTargetStatus::SUCCESS);
+    target = std::move(created.target);
+    EXPECT_TRUE(core.Initialize(backend.Snapshot()));
+  }
+};
+} // namespace
+
+TEST(LibplaceboRenderExecutorTest,
+     CompletionReservesBeforeRenderAndFinalCompletionRetiresTheExactVaapiSourceLifetime)
+{
+  g_render = {};
+  Scene scene{true};
+  CompletionProvider completion;
+  CLibplaceboRenderExecutor executor;
+
+  const auto result = executor.ExecutePrimary(scene.backend, scene.core, completion, scene.slots,
+                                              *scene.target, scene.slot, scene.request.identity,
+                                              scene.resources.primary, scene.request);
+  ASSERT_EQ(result.status, LibplaceboOperationStatus::SUCCESS);
+  ASSERT_TRUE(result.completion);
+  EXPECT_EQ(g_render.renders, 1U);
+  EXPECT_EQ(completion.reserveCalls, 1U);
+  EXPECT_EQ(completion.attachCalls, 1U);
+  ASSERT_TRUE(scene.target->CurrentContent());
+  EXPECT_TRUE(scene.target->CurrentContent()->IsPresentable());
+
+  ASSERT_EQ(scene.slots.Retire(scene.slot, Context()), RendererSlotTransitionStatus::ACCEPTED);
+  EXPECT_EQ(scene.slots.RetireImportedResource(scene.slot, scene.resources.primary,
+                                               scene.backend.Snapshot(), scene.importer),
+            RendererSlotTransitionStatus::PENDING_COMPLETION);
+  EXPECT_EQ(scene.lifetimeDestroys, 0U);
+
+  EXPECT_EQ(
+      executor.MaintainCompletions(scene.backend, completion, scene.slots, *scene.target).status,
+      RendererCompletionReconcileStatus::PENDING);
+  completion.complete = true;
+  EXPECT_EQ(
+      executor.MaintainCompletions(scene.backend, completion, scene.slots, *scene.target).completed,
+      1U);
+  EXPECT_EQ(scene.slots.RetireImportedResource(scene.slot, scene.resources.primary,
+                                               scene.backend.Snapshot(), scene.importer),
+            RendererSlotTransitionStatus::ACCEPTED);
+  EXPECT_EQ(scene.importer.retireCalls, 1U);
+  EXPECT_EQ(scene.lifetimeDestroys, 1U);
+}
+
+TEST(LibplaceboRenderExecutorTest,
+     FalseRenderReturnStillAttachesCompletionAndLeavesContentContained)
+{
+  g_render = {.renders = 0, .succeeds = false};
+  Scene scene;
+  CompletionProvider completion;
+  CLibplaceboRenderExecutor executor;
+
+  const auto result = executor.ExecutePrimary(scene.backend, scene.core, completion, scene.slots,
+                                              *scene.target, scene.slot, scene.request.identity,
+                                              scene.resources.primary, scene.request);
+  EXPECT_EQ(result.status, LibplaceboOperationStatus::BACKEND_ERROR);
+  EXPECT_EQ(g_render.renders, 1U);
+  EXPECT_EQ(completion.attachCalls, 1U);
+  ASSERT_TRUE(scene.target->CurrentContent());
+  EXPECT_EQ(scene.target->CurrentContent()->lifecycle,
+            RenderTargetContentLifecycle::FAILED_CONTAINMENT);
+}
+
+TEST(LibplaceboRenderExecutorTest, CapacityFailureCancelsExactPreIssueWorkBeforeRender)
+{
+  g_render = {};
+  Scene scene;
+  CompletionProvider completion;
+  completion.reserveFails = true;
+  CLibplaceboRenderExecutor executor;
+
+  const auto result = executor.ExecutePrimary(scene.backend, scene.core, completion, scene.slots,
+                                              *scene.target, scene.slot, scene.request.identity,
+                                              scene.resources.primary, scene.request);
+  EXPECT_EQ(result.status, LibplaceboOperationStatus::RETRY_LATER);
+  EXPECT_EQ(g_render.renders, 0U);
+  EXPECT_EQ(completion.attachCalls, 0U);
+  EXPECT_FALSE(scene.target->CurrentContent());
+  EXPECT_EQ(scene.target->OutstandingUseCount(), 0U);
+  const auto snapshot = scene.slots.Snapshot(scene.slot);
+  ASSERT_TRUE(snapshot);
+  EXPECT_TRUE(snapshot->resourceStates.front().renderWork.empty());
+}
+
+TEST(LibplaceboRenderExecutorTest, AttachFailureAfterRenderContainsSourceAndTarget)
+{
+  g_render = {};
+  Scene scene;
+  CompletionProvider completion;
+  completion.attachFails = true;
+  CLibplaceboRenderExecutor executor;
+
+  const auto result = executor.ExecutePrimary(scene.backend, scene.core, completion, scene.slots,
+                                              *scene.target, scene.slot, scene.request.identity,
+                                              scene.resources.primary, scene.request);
+  EXPECT_EQ(result.status, LibplaceboOperationStatus::BACKEND_ERROR);
+  EXPECT_EQ(g_render.renders, 1U);
+  EXPECT_EQ(completion.attachCalls, 1U);
+  ASSERT_TRUE(scene.target->CurrentContent());
+  EXPECT_EQ(scene.target->CurrentContent()->lifecycle,
+            RenderTargetContentLifecycle::FAILED_CONTAINMENT);
+  EXPECT_EQ(
+      executor.MaintainCompletions(scene.backend, completion, scene.slots, *scene.target).status,
+      RendererCompletionReconcileStatus::CONTAINED);
+  ASSERT_EQ(scene.slots.Retire(scene.slot, Context()), RendererSlotTransitionStatus::ACCEPTED);
+  EXPECT_EQ(scene.slots.RetireImportedResource(scene.slot, scene.resources.primary,
+                                               scene.backend.Snapshot(), scene.importer),
+            RendererSlotTransitionStatus::PENDING_COMPLETION);
+}
