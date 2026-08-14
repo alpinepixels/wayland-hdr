@@ -1,0 +1,455 @@
+/*
+ *  Copyright (C) 2026 Team Kodi
+ *  SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#include "cores/VideoPlayer/Buffers/VideoBuffer.h"
+#include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h"
+#include "cores/VideoPlayer/DVDCodecs/Video/VAAPI.h"
+#include "cores/VideoPlayer/VideoRenderers/LibPlacebo/VaapiDmaBufExportAdapter.h"
+#include "cores/VideoPlayer/VideoRenderers/LibPlacebo/VaapiDmaBufFrameImporter.h"
+
+#include <array>
+#include <cerrno>
+#include <memory>
+#include <vector>
+
+#include <drm_fourcc.h>
+#include <fcntl.h>
+#include <gtest/gtest.h>
+#include <unistd.h>
+#include <va/va_drmcommon.h>
+
+using namespace KODI::VIDEO;
+using namespace KODI::VIDEO::LIBPLACEBO;
+
+namespace
+{
+constexpr uint32_t DRM_R8 = 0x20203852;
+constexpr uint32_t DRM_GR88 = 0x38385247;
+
+enum class Event
+{
+  ACQUIRE,
+  EXPORT,
+  SYNC,
+  LEASE,
+  TEXTURE,
+  LIFETIME_RELEASE,
+};
+
+std::vector<Event> g_events;
+int g_gpu;
+int g_textures[2];
+pl_fmt_t g_formats[2]{};
+
+struct VaapiExportState
+{
+  VADRMPRIMESurfaceDescriptor descriptor{};
+  VAStatus exportStatus{VA_STATUS_SUCCESS};
+  VAStatus syncStatus{VA_STATUS_SUCCESS};
+  uint32_t memoryType{};
+  uint32_t flags{};
+  int acquired{};
+  int released{};
+};
+
+VaapiExportState g_vaapi;
+
+GraphicsExecutionContextIdentity Context(uint64_t generation = 3)
+{
+  return {GraphicsBackendType::OPENGL, GraphicsPhysicalDeviceIdentity::UNKNOWN, generation};
+}
+
+LibplaceboBackendSnapshot MakeBackendSnapshot(uint64_t generation = 3)
+{
+  return {reinterpret_cast<pl_log>(uintptr_t{1}),
+          reinterpret_cast<pl_gpu>(&g_gpu),
+          Context(generation),
+          {true, false, true, PL_MAX_PLANES, true, true},
+          true,
+          {LibplaceboExecutionDomainKind::CONTEXT_AFFINE, generation}};
+}
+
+class CTestBuffer final : public CVideoBuffer
+{
+public:
+  CTestBuffer() : CVideoBuffer(7) {}
+};
+
+class CTrackingLifetime final : public IImportedSourceLifetime
+{
+public:
+  ~CTrackingLifetime() override { g_events.emplace_back(Event::LIFETIME_RELEASE); }
+};
+
+ExternalImageDescriptor Descriptor()
+{
+  ExternalImageDescriptor descriptor;
+  descriptor.width = 16;
+  descriptor.height = 8;
+  descriptor.sourceFormat = {0x3231564e};
+  descriptor.objects.emplace_back(ExternalImageHandle{dup(STDIN_FILENO)}, 4096,
+                                  ExternalImageModifier::Explicit(0));
+  descriptor.layers = {{0,
+                        {DRM_R8},
+                        0,
+                        0,
+                        16,
+                        16,
+                        8,
+                        1,
+                        {PL_CHANNEL_Y, PL_CHANNEL_NONE, PL_CHANNEL_NONE, PL_CHANNEL_NONE},
+                        8,
+                        8,
+                        0},
+                       {1,
+                        {DRM_GR88},
+                        0,
+                        0,
+                        16,
+                        8,
+                        4,
+                        2,
+                        {PL_CHANNEL_CB, PL_CHANNEL_CR, PL_CHANNEL_NONE, PL_CHANNEL_NONE},
+                        8,
+                        8,
+                        0}};
+  return descriptor;
+}
+
+LibplaceboImportedResourceLayout Layout()
+{
+  return {VideoSourceLayoutKind::HARDWARE_PLANES,
+          16,
+          8,
+          8,
+          8,
+          0,
+          {{0, 16, 8, 1, {PL_CHANNEL_Y, PL_CHANNEL_NONE, PL_CHANNEL_NONE, PL_CHANNEL_NONE}},
+           {1, 8, 4, 2, {PL_CHANNEL_CB, PL_CHANNEL_CR, PL_CHANNEL_NONE, PL_CHANNEL_NONE}}}};
+}
+
+VideoSourceLayout VaapiLayout(bool p010 = false)
+{
+  VideoSourceLayout layout;
+  layout.kind = VideoSourceLayoutKind::HARDWARE_PLANES;
+  layout.decodedWidth = 16;
+  layout.decodedHeight = 8;
+  layout.planeCount = 2;
+  layout.sampleDepth = p010 ? 10 : 8;
+  layout.storageDepth = p010 ? 16 : 8;
+  layout.packing.sampleDepth = layout.sampleDepth;
+  layout.packing.storageDepth = layout.storageDepth;
+  layout.packing.bitShift = p010 ? 6 : 0;
+  return layout;
+}
+
+void ConfigureVaapiDescriptor(bool p010 = false, bool sharedObject = true)
+{
+  g_vaapi = {};
+  auto& descriptor = g_vaapi.descriptor;
+  descriptor.fourcc = p010 ? VA_FOURCC_P010 : VA_FOURCC_NV12;
+  descriptor.width = 16;
+  descriptor.height = 8;
+  descriptor.num_objects = sharedObject ? 1 : 2;
+  for (uint32_t index = 0; index < descriptor.num_objects; ++index)
+  {
+    descriptor.objects[index].fd = dup(STDIN_FILENO);
+    descriptor.objects[index].size = 4096;
+    descriptor.objects[index].drm_format_modifier = DRM_FORMAT_MOD_LINEAR;
+  }
+  descriptor.num_layers = 2;
+  descriptor.layers[0].drm_format = p010 ? DRM_FORMAT_R16 : DRM_FORMAT_R8;
+  descriptor.layers[0].num_planes = 1;
+  descriptor.layers[0].object_index[0] = 0;
+  descriptor.layers[0].pitch[0] = p010 ? 32 : 16;
+  descriptor.layers[1].drm_format = p010 ? DRM_FORMAT_GR1616 : DRM_FORMAT_GR88;
+  descriptor.layers[1].num_planes = 1;
+  descriptor.layers[1].object_index[0] = sharedObject ? 0 : 1;
+  descriptor.layers[1].pitch[0] = p010 ? 32 : 16;
+}
+
+VAStatus ExportVaapiSurface(VADisplay,
+                            VASurfaceID,
+                            uint32_t memoryType,
+                            uint32_t flags,
+                            VADRMPRIMESurfaceDescriptor* descriptor)
+{
+  g_events.emplace_back(Event::EXPORT);
+  g_vaapi.memoryType = memoryType;
+  g_vaapi.flags = flags;
+  if (g_vaapi.exportStatus == VA_STATUS_SUCCESS)
+    *descriptor = g_vaapi.descriptor;
+  return g_vaapi.exportStatus;
+}
+
+VAStatus SyncVaapiSurface(VADisplay, VASurfaceID)
+{
+  g_events.emplace_back(Event::SYNC);
+  return g_vaapi.syncStatus;
+}
+
+void AcquireVaapiPicture(VAAPI::CVaapiRenderPicture&)
+{
+  ++g_vaapi.acquired;
+  g_events.emplace_back(Event::ACQUIRE);
+}
+
+void ReleaseVaapiPicture(VAAPI::CVaapiRenderPicture&)
+{
+  ++g_vaapi.released;
+  g_events.emplace_back(Event::LIFETIME_RELEASE);
+}
+
+VaapiDmaBufExportApi VaapiApi()
+{
+  return {ExportVaapiSurface, SyncVaapiSurface, AcquireVaapiPicture, ReleaseVaapiPicture};
+}
+
+void ConfigureVaapiPicture(VAAPI::CVaapiRenderPicture& picture, bool p010 = false)
+{
+  picture.valid = true;
+  picture.vadsp = reinterpret_cast<VADisplay>(uintptr_t{1});
+  picture.procPic.videoSurface = 7;
+  picture.procPic.fourcc = p010 ? VA_FOURCC_P010 : VA_FOURCC_NV12;
+  picture.renderNodeDeviceIdentity = 19;
+}
+
+class CExporter final : public IVaapiDmaBufExportAdapter
+{
+public:
+  LibplaceboFrameImportAdmission admission{LibplaceboFrameImportAdmission::ACCEPTED};
+  ExternalImageDeviceDomainIdentity domain{19};
+  bool exported{};
+
+  LibplaceboFrameImportAdmission CanExport(const CVideoBuffer*,
+                                           const VideoSourceLayout&) const override
+  {
+    return admission;
+  }
+  VaapiDmaBufExportResult Export(CVideoBuffer&, const VideoSourceLayout&) override
+  {
+    exported = true;
+    g_events.emplace_back(Event::EXPORT);
+    if (admission != LibplaceboFrameImportAdmission::ACCEPTED)
+      return {LibplaceboOperationStatus::UNSUPPORTED_SOURCE_RESOURCE,
+              std::nullopt,
+              std::nullopt,
+              {},
+              {}};
+    return {LibplaceboOperationStatus::SUCCESS, Descriptor(), Layout(), domain,
+            std::make_unique<CTrackingLifetime>()};
+  }
+};
+
+class CBackend final : public ILibplaceboBackend
+{
+public:
+  LibplaceboBackendSnapshot snapshot{MakeBackendSnapshot()};
+  LibplaceboBackendSnapshot Snapshot() const override { return snapshot; }
+  LibplaceboBackendExecutionLease AcquireExecutionLease(
+      const GraphicsExecutionContextIdentity& context,
+      const LibplaceboExecutionDomain& domain) const override
+  {
+    g_events.emplace_back(Event::LEASE);
+    return {context, domain, LibplaceboExecutionLeaseStatus::ACCEPTED};
+  }
+  void Shutdown() override {}
+};
+
+class CDomain final : public IExternalImageDeviceDomainProvider
+{
+public:
+  ExternalImageDeviceDomainIdentity domain{19};
+  ExternalImageDeviceDomainIdentity DeviceDomain() const override { return domain; }
+};
+
+pl_fmt FindFourcc(pl_gpu, uint32_t fourcc)
+{
+  for (auto& format : g_formats)
+    if (format.fourcc == fourcc)
+      return &format;
+  return nullptr;
+}
+
+bool HasModifier(pl_fmt, uint64_t)
+{
+  return true;
+}
+
+pl_tex CreateTexture(pl_gpu, const pl_tex_params*)
+{
+  g_events.emplace_back(Event::TEXTURE);
+  const auto count = static_cast<int>(std::count(g_events.begin(), g_events.end(), Event::TEXTURE));
+  return reinterpret_cast<pl_tex>(&g_textures[count - 1]);
+}
+
+void DestroyTexture(pl_gpu, pl_tex* texture)
+{
+  *texture = nullptr;
+}
+
+LibplaceboFrameImportRequest Request(VideoPicture& picture)
+{
+  return {&picture, PresentationResourceLease::Primary({1, 2}), Context(), MakeBackendSnapshot()};
+}
+
+COpenGLLibplaceboDmaBufImporter DirectImporter()
+{
+  return COpenGLLibplaceboDmaBufImporter{
+      LibplaceboDmaBufImportApi{FindFourcc, HasModifier, CreateTexture, DestroyTexture}};
+}
+
+class VaapiDmaBufFrameImporterTest : public testing::Test
+{
+protected:
+  void SetUp() override
+  {
+    g_events.clear();
+    g_vaapi = {};
+    for (auto& format : g_formats)
+      format = {};
+    g_formats[0].fourcc = DRM_R8;
+    g_formats[1].fourcc = DRM_GR88;
+    for (auto& format : g_formats)
+      format.caps = PL_FMT_CAP_SAMPLEABLE;
+  }
+};
+} // namespace
+
+TEST_F(VaapiDmaBufFrameImporterTest, UnsupportedSourceRejectsBeforeExport)
+{
+  CTestBuffer buffer;
+  VideoPicture picture;
+  picture.videoBuffer = &buffer;
+  CExporter exporter;
+  exporter.admission = LibplaceboFrameImportAdmission::UNSUPPORTED_SOURCE;
+  CBackend backend;
+  CDomain domain;
+  CVaapiDmaBufFrameImporter importer{backend, domain, exporter, DirectImporter()};
+
+  const auto result = importer.Import(Request(picture));
+  EXPECT_EQ(result.status, LibplaceboOperationStatus::UNSUPPORTED_SOURCE_RESOURCE);
+  EXPECT_FALSE(exporter.exported);
+  EXPECT_TRUE(g_events.empty());
+}
+
+TEST_F(VaapiDmaBufFrameImporterTest,
+       AdapterExportsReadOnlySeparateLayersThenSyncsAndTransfersLifetime)
+{
+  ConfigureVaapiDescriptor();
+  const int exportedFd = g_vaapi.descriptor.objects[0].fd;
+  VAAPI::CVaapiRenderPicture picture{8};
+  ConfigureVaapiPicture(picture);
+  CVaapiDmaBufExportAdapter adapter{VaapiApi()};
+
+  {
+    const auto result = adapter.Export(picture, VaapiLayout());
+    ASSERT_EQ(result.status, LibplaceboOperationStatus::SUCCESS);
+    ASSERT_TRUE(result.descriptor.has_value());
+    ASSERT_TRUE(result.sourceLifetime);
+    EXPECT_EQ(g_events, std::vector<Event>({Event::ACQUIRE, Event::EXPORT, Event::SYNC}));
+    EXPECT_EQ(g_vaapi.memoryType, VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2);
+    EXPECT_EQ(g_vaapi.flags, VA_EXPORT_SURFACE_READ_ONLY | VA_EXPORT_SURFACE_SEPARATE_LAYERS);
+    ASSERT_EQ(result.descriptor->objects.size(), 1U);
+    ASSERT_EQ(result.descriptor->layers.size(), 2U);
+    EXPECT_EQ(result.descriptor->layers[0].objectIndex, 0U);
+    EXPECT_EQ(result.descriptor->layers[1].objectIndex, 0U);
+    EXPECT_EQ(result.descriptor->layers[0].format.value, DRM_FORMAT_R8);
+    EXPECT_EQ(result.descriptor->layers[1].format.value, DRM_FORMAT_GR88);
+    EXPECT_EQ(result.descriptor->objects[0].modifier.state, ExternalImageModifierState::EXPLICIT);
+  }
+  EXPECT_EQ(g_vaapi.acquired, 1);
+  EXPECT_EQ(g_vaapi.released, 1);
+  EXPECT_EQ(fcntl(exportedFd, F_GETFD), -1);
+  EXPECT_EQ(errno, EBADF);
+}
+
+TEST_F(VaapiDmaBufFrameImporterTest, AdapterSyncFailureClosesAllFdsAndReleasesPicture)
+{
+  ConfigureVaapiDescriptor(false, false);
+  const int firstFd = g_vaapi.descriptor.objects[0].fd;
+  const int secondFd = g_vaapi.descriptor.objects[1].fd;
+  g_vaapi.syncStatus = VA_STATUS_ERROR_OPERATION_FAILED;
+  VAAPI::CVaapiRenderPicture picture{8};
+  ConfigureVaapiPicture(picture);
+  CVaapiDmaBufExportAdapter adapter{VaapiApi()};
+
+  const auto result = adapter.Export(picture, VaapiLayout());
+  EXPECT_EQ(result.status, LibplaceboOperationStatus::EXTERNAL_SYNC_FAILED);
+  EXPECT_FALSE(result.descriptor.has_value());
+  EXPECT_FALSE(result.sourceLifetime);
+  EXPECT_EQ(g_events, std::vector<Event>(
+                          {Event::ACQUIRE, Event::EXPORT, Event::SYNC, Event::LIFETIME_RELEASE}));
+  EXPECT_EQ(g_vaapi.acquired, 1);
+  EXPECT_EQ(g_vaapi.released, 1);
+  EXPECT_EQ(fcntl(firstFd, F_GETFD), -1);
+  EXPECT_EQ(errno, EBADF);
+  EXPECT_EQ(fcntl(secondFd, F_GETFD), -1);
+  EXPECT_EQ(errno, EBADF);
+}
+
+TEST_F(VaapiDmaBufFrameImporterTest, AdapterPreservesP010PackingAndImplicitModifier)
+{
+  ConfigureVaapiDescriptor(true, false);
+  g_vaapi.descriptor.objects[0].drm_format_modifier = DRM_FORMAT_MOD_INVALID;
+  VAAPI::CVaapiRenderPicture picture{8};
+  ConfigureVaapiPicture(picture, true);
+  CVaapiDmaBufExportAdapter adapter{VaapiApi()};
+
+  const auto result = adapter.Export(picture, VaapiLayout(true));
+  ASSERT_EQ(result.status, LibplaceboOperationStatus::SUCCESS);
+  ASSERT_TRUE(result.descriptor.has_value());
+  ASSERT_EQ(result.descriptor->objects.size(), 2U);
+  ASSERT_EQ(result.descriptor->layers.size(), 2U);
+  EXPECT_EQ(result.descriptor->objects[0].modifier.state,
+            ExternalImageModifierState::IMPLICIT_OR_UNKNOWN);
+  EXPECT_EQ(result.descriptor->objects[0].modifier.value, 0U);
+  EXPECT_EQ(result.descriptor->layers[0].format.value, DRM_FORMAT_R16);
+  EXPECT_EQ(result.descriptor->layers[1].format.value, DRM_FORMAT_GR1616);
+  EXPECT_EQ(result.descriptor->layers[0].sampleDepth, 10U);
+  EXPECT_EQ(result.descriptor->layers[1].storageDepth, 16U);
+  EXPECT_EQ(result.descriptor->layers[0].bitShift, 6U);
+  EXPECT_EQ(result.descriptor->layers[1].objectIndex, 1U);
+}
+
+TEST_F(VaapiDmaBufFrameImporterTest, ExactDomainAndLeasePrecedeTextureImportAndLifetimeTransfers)
+{
+  CTestBuffer buffer;
+  VideoPicture picture;
+  picture.videoBuffer = &buffer;
+  picture.sourceColorState.layout.kind = VideoSourceLayoutKind::HARDWARE_PLANES;
+  CExporter exporter;
+  CBackend backend;
+  CDomain domain;
+  CVaapiDmaBufFrameImporter importer{backend, domain, exporter, DirectImporter()};
+
+  {
+    const auto result = importer.Import(Request(picture));
+    ASSERT_EQ(result.status, LibplaceboOperationStatus::SUCCESS);
+    ASSERT_TRUE(result.imported.has_value());
+    EXPECT_TRUE(result.imported->HasImportedSourceLifetime());
+    EXPECT_EQ(result.imported->planes.size(), 2U);
+    EXPECT_EQ(g_events,
+              std::vector<Event>({Event::EXPORT, Event::LEASE, Event::TEXTURE, Event::TEXTURE}));
+  }
+  EXPECT_EQ(g_events.back(), Event::LIFETIME_RELEASE);
+}
+
+TEST_F(VaapiDmaBufFrameImporterTest, MismatchedDomainRejectsBeforeTextureAndReleasesExportLifetime)
+{
+  CTestBuffer buffer;
+  VideoPicture picture;
+  picture.videoBuffer = &buffer;
+  picture.sourceColorState.layout.kind = VideoSourceLayoutKind::HARDWARE_PLANES;
+  CExporter exporter;
+  CBackend backend;
+  CDomain domain;
+  domain.domain = {20};
+  CVaapiDmaBufFrameImporter importer{backend, domain, exporter, DirectImporter()};
+
+  const auto result = importer.Import(Request(picture));
+  EXPECT_EQ(result.status, LibplaceboOperationStatus::INCOMPATIBLE_EXTERNAL_DEVICE_DOMAIN);
+  EXPECT_EQ(g_events, std::vector<Event>({Event::EXPORT, Event::LEASE, Event::LIFETIME_RELEASE}));
+}

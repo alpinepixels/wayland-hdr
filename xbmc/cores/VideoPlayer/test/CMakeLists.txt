@@ -45,6 +45,9 @@ if(TARGET ${APP_NAME_LC}::LibPlacebo AND TARGET ${APP_NAME_LC}::OpenGl)
                       TestOpenGLLibplaceboDmaBufImporter.cpp
                       TestOpenGLLibplaceboRenderTarget.cpp
                       TestOpenGLLibplaceboPresenter.cpp)
+  if(ENABLE_VAAPI)
+    list(APPEND SOURCES TestVaapiDmaBufFrameImporter.cpp)
+  endif()
 endif()
 
 core_add_test_library(videoplayer_test)

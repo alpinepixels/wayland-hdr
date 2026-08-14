@@ -28,6 +28,8 @@
 #include <optional>
 
 #include <drm_fourcc.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <va/va_drm.h>
 #include <va/va_drmcommon.h>
 
@@ -306,6 +308,22 @@ bool CVAAPIContext::CheckSuccess(VAStatus status, const std::string& function)
 VADisplay CVAAPIContext::GetDisplay()
 {
   return m_display;
+}
+
+uint64_t CVAAPIContext::GetRenderNodeDeviceIdentity() const
+{
+  if (m_renderNodeFD < 0)
+    return 0;
+
+  struct stat nodeStat{};
+  if (fstat(m_renderNodeFD, &nodeStat) != 0 || !S_ISCHR(nodeStat.st_mode))
+    return 0;
+
+  const uint64_t majorValue = static_cast<uint64_t>(major(nodeStat.st_rdev));
+  const uint64_t minorValue = static_cast<uint64_t>(minor(nodeStat.st_rdev));
+  if (majorValue > UINT32_MAX || minorValue > UINT32_MAX)
+    return 0;
+  return ((majorValue + 1U) << 32U) | (minorValue + 1U);
 }
 
 bool CVAAPIContext::IsValidDecoder(CDecoder *decoder)
@@ -2337,6 +2355,8 @@ CVaapiRenderPicture* COutput::ProcessPicture(CVaapiProcessedPicture &pic)
     m_bufferPool->processedPicsAway.push_back(pic);
     retPic->procPic = pic;
     retPic->vadsp = m_config.dpy;
+    retPic->renderNodeDeviceIdentity =
+        m_config.context ? m_config.context->GetRenderNodeDeviceIdentity() : 0;
   }
   else
   {

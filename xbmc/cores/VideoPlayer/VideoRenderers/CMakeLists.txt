@@ -83,6 +83,11 @@ if(TARGET ${APP_NAME_LC}::LibPlacebo AND TARGET ${APP_NAME_LC}::OpenGl)
                       LibPlacebo/OpenGLLibplaceboDmaBufImporter.h
                       LibPlacebo/OpenGLLibplaceboRenderTargetProvider.h
                       LibPlacebo/OpenGLLibplaceboPresenter.h)
+  if(ENABLE_VAAPI)
+    list(APPEND SOURCES LibPlacebo/VaapiDmaBufFrameImporter.cpp)
+    list(APPEND HEADERS LibPlacebo/VaapiDmaBufExportAdapter.h
+                        LibPlacebo/VaapiDmaBufFrameImporter.h)
+  endif()
 endif()
 
 if(CORE_SYSTEM_NAME STREQUAL windows OR CORE_SYSTEM_NAME STREQUAL windowsstore)
