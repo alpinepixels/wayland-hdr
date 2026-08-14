@@ -10,6 +10,22 @@ namespace KODI::VIDEO::LIBPLACEBO
 {
 namespace
 {
+LibplaceboOperationStatus ToStatus(RendererCompletionProviderStatus status)
+{
+  switch (status)
+  {
+    case RendererCompletionProviderStatus::RETRY_LATER:
+      return LibplaceboOperationStatus::RETRY_LATER;
+    case RendererCompletionProviderStatus::STALE_CONTEXT:
+    case RendererCompletionProviderStatus::STALE_DOMAIN:
+      return LibplaceboOperationStatus::STALE_CONTEXT;
+    case RendererCompletionProviderStatus::BACKEND_LOST:
+      return LibplaceboOperationStatus::BACKEND_OR_DEVICE_LOST;
+    default:
+      return LibplaceboOperationStatus::BACKEND_ERROR;
+  }
+}
+
 class COpenGLPresenterStateGuard
 {
 public:
@@ -101,9 +117,11 @@ GLuint Compile(GLenum type, const char* source)
 COpenGLLibplaceboPresenter::COpenGLLibplaceboPresenter(
     CLibplaceboPresentationCoordinator& coordinator,
     const ILibplaceboBackend& backend,
+    IRendererCompletionProvider& completionProvider,
     OpenGLLibplaceboPresenterApi api)
   : m_coordinator(coordinator),
     m_backend(backend),
+    m_completionProvider(completionProvider),
     m_api(api)
 {
   if (!m_api.draw)
@@ -143,6 +161,14 @@ LibplaceboPresentationResult COpenGLLibplaceboPresenter::Present(
     static_cast<void>(m_coordinator.Cancel(*target, reservation.use));
     return {request.work, LibplaceboOperationStatus::STALE_CONTEXT, std::nullopt, std::nullopt};
   }
+  const auto completionReservation =
+      m_completionProvider.Reserve(RendererCompletionKey::Presentation(reservation.use),
+                                   backend.executionContext, backend.executionDomain);
+  if (!completionReservation.IsAccepted())
+  {
+    static_cast<void>(m_coordinator.Cancel(*target, reservation.use));
+    return {request.work, ToStatus(completionReservation.status), std::nullopt, std::nullopt};
+  }
   unsigned int textureTarget{}, framebuffer{};
   int internalFormat{};
   const unsigned int texture =
@@ -151,15 +177,23 @@ LibplaceboPresentationResult COpenGLLibplaceboPresenter::Present(
                    : 0;
   if (!texture || textureTarget != GL_TEXTURE_2D || !m_api.draw)
   {
-    static_cast<void>(m_coordinator.Cancel(*target, reservation.use));
+    if (m_completionProvider.CancelPreIssue(completionReservation.reservation) !=
+            RendererCompletionProviderStatus::SUCCESS ||
+        m_coordinator.Cancel(*target, reservation.use) != LibplaceboOperationStatus::SUCCESS)
+      return {request.work, LibplaceboOperationStatus::BACKEND_ERROR, std::nullopt, std::nullopt};
     return {request.work, LibplaceboOperationStatus::BACKEND_ERROR, std::nullopt, std::nullopt};
   }
+  // A false draw result may follow native submission. Attach exact completion
+  // evidence in either case before consuming the content/use transaction.
   const bool issued = m_api.draw({texture, textureTarget, internalFormat, framebuffer}, *request.layout);
+  const auto attach = m_completionProvider.AttachAfterIssue(completionReservation.reservation);
+  if (attach != RendererCompletionProviderStatus::SUCCESS)
+  {
+    static_cast<void>(m_coordinator.Submit(*target, reservation.use, false));
+    return {request.work, ToStatus(attach), std::nullopt, reservation.use};
+  }
   const auto submit = m_coordinator.Submit(*target, reservation.use, issued);
-  return {request.work,
-          submit,
-          std::nullopt,
-          reservation.use};
+  return {request.work, submit, std::nullopt, reservation.use};
 }
 
 bool COpenGLLibplaceboPresenter::DrawTexturedQuad(

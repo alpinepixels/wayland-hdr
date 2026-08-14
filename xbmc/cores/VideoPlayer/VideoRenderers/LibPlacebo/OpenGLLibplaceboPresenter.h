@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include "LibplaceboCompletion.h"
 #include "LibplaceboPresenter.h"
 
 #include <libplacebo/opengl.h>
@@ -32,6 +33,7 @@ class COpenGLLibplaceboPresenter final : public ILibplaceboPresenter
 public:
   explicit COpenGLLibplaceboPresenter(CLibplaceboPresentationCoordinator& coordinator,
                                       const ILibplaceboBackend& backend,
+                                      IRendererCompletionProvider& completionProvider,
                                       OpenGLLibplaceboPresenterApi api = {});
 
   [[nodiscard]] LibplaceboPresentationResult Present(
@@ -42,6 +44,7 @@ private:
                                const LibplaceboPresentationLayoutSnapshot& layout);
   CLibplaceboPresentationCoordinator& m_coordinator;
   const ILibplaceboBackend& m_backend;
+  IRendererCompletionProvider& m_completionProvider;
   OpenGLLibplaceboPresenterApi m_api;
 };
 } // namespace KODI::VIDEO::LIBPLACEBO

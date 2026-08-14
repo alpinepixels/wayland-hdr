@@ -54,6 +54,89 @@ public:
   LibplaceboBackendSnapshot Snapshot() const override { return ::Snapshot(); }
   void Shutdown() override {}
 };
+class CompletionProvider final : public IRendererCompletionProvider
+{
+public:
+  RendererCompletionReservationResult Reserve(const RendererCompletionKey& key,
+                                              const GraphicsExecutionContextIdentity& context,
+                                              const LibplaceboExecutionDomain& domain) override
+  {
+    ++reserveCalls;
+    if (reserveFails)
+      return {RendererCompletionProviderStatus::RETRY_LATER, {}};
+    reservation = {key, context, domain, ++generation};
+    state = RendererCompletionReservationState::RESERVED_PRE_ISSUE;
+    return {RendererCompletionProviderStatus::SUCCESS, reservation};
+  }
+  RendererCompletionProviderStatus CancelPreIssue(
+      const RendererCompletionReservation& candidate) override
+  {
+    ++cancelCalls;
+    if (candidate != reservation || state != RendererCompletionReservationState::RESERVED_PRE_ISSUE)
+      return RendererCompletionProviderStatus::INVALID_STATE;
+    state = RendererCompletionReservationState::INVALID;
+    return RendererCompletionProviderStatus::SUCCESS;
+  }
+  RendererCompletionProviderStatus AttachAfterIssue(
+      const RendererCompletionReservation& candidate) override
+  {
+    ++attachCalls;
+    attachSawDraw = g_drawIssued;
+    if (candidate != reservation || state != RendererCompletionReservationState::RESERVED_PRE_ISSUE)
+      return RendererCompletionProviderStatus::INVALID_STATE;
+    state = attachFails ? RendererCompletionReservationState::ISSUE_OCCURRED_EVIDENCE_UNAVAILABLE
+                        : RendererCompletionReservationState::ATTACHED_PENDING;
+    return attachFails ? RendererCompletionProviderStatus::ATTACH_FAILED_AFTER_ISSUE
+                       : RendererCompletionProviderStatus::SUCCESS;
+  }
+  RendererCompletionPollBatch Poll(const GraphicsExecutionContextIdentity& context,
+                                   const LibplaceboExecutionDomain& domain) override
+  {
+    if (context != reservation.executionContext || domain != reservation.executionDomain)
+      return {RendererCompletionProviderStatus::STALE_CONTEXT, {}};
+    if (state == RendererCompletionReservationState::ISSUE_OCCURRED_EVIDENCE_UNAVAILABLE)
+      return {RendererCompletionProviderStatus::SUCCESS,
+              {{reservation, RendererCompletionPollDisposition::CONTAINED_EVIDENCE_UNAVAILABLE}}};
+    if (state != RendererCompletionReservationState::ATTACHED_PENDING &&
+        state != RendererCompletionReservationState::TERMINAL)
+      return {};
+    if (complete)
+      state = RendererCompletionReservationState::TERMINAL;
+    return {RendererCompletionProviderStatus::SUCCESS,
+            {{reservation, complete ? RendererCompletionPollDisposition::COMPLETE
+                                    : RendererCompletionPollDisposition::PENDING}}};
+  }
+  RendererCompletionProviderStatus RemoveTerminal(
+      const RendererCompletionReservation& candidate) override
+  {
+    ++removeCalls;
+    if (candidate != reservation || state != RendererCompletionReservationState::TERMINAL)
+      return RendererCompletionProviderStatus::INVALID_STATE;
+    state = RendererCompletionReservationState::INVALID;
+    return RendererCompletionProviderStatus::SUCCESS;
+  }
+  RendererCompletionRegistrySnapshot Snapshot() const override
+  {
+    return {1, state == RendererCompletionReservationState::INVALID ? 0U : 1U,
+            state == RendererCompletionReservationState::ATTACHED_PENDING ? 1U : 0U,
+            state == RendererCompletionReservationState::ISSUE_OCCURRED_EVIDENCE_UNAVAILABLE ? 1U
+                                                                                             : 0U};
+  }
+
+  bool reserveFails{};
+  bool attachFails{};
+  bool complete{};
+  bool attachSawDraw{};
+  uint32_t reserveCalls{};
+  uint32_t cancelCalls{};
+  uint32_t attachCalls{};
+  uint32_t removeCalls{};
+
+private:
+  uint64_t generation{};
+  RendererCompletionReservation reservation;
+  RendererCompletionReservationState state{RendererCompletionReservationState::INVALID};
+};
 class Authorization final : public ILibplaceboPresentationAuthorizationValidator
 {
 public:
@@ -86,9 +169,9 @@ LibplaceboImportedResourceBundle Imported(const PresentationResourceLease& lease
                                           16, 16, 8, 8, 0,
                                           {{0, 16, 16, 1, {PL_CHANNEL_Y}}}};
   LibplaceboImportedResourceBundle bundle{lease, Context(), LibplaceboFrameImporterKind::SOFTWARE,
-                                          {{0, 16, 16}},
-                                          LibplaceboImportedResourceRetirementObligation::IMPORTER_RELEASE_REQUIRED,
-                                          layout};
+      {{0, 16, 16}},
+      LibplaceboImportedResourceRetirementObligation::IMPORTER_RELEASE_REQUIRED,
+      layout};
   pl_plane plane{};
   plane.texture = reinterpret_cast<pl_tex>(&g_source);
   plane.components = 1;
@@ -146,8 +229,8 @@ TEST(OpenGLLibplaceboPresenterTest, SubmittedPresentationConsumesCurrentButRetai
   const auto layout = Layout(surfaceOwner, layoutOwner, picture, *resources.primary.primaryHandle);
   Authorization authorization;
   const LibplaceboBackendExecutionLease lease{Context(),
-                                               {LibplaceboExecutionDomainKind::CONTEXT_AFFINE, 7},
-                                               LibplaceboExecutionLeaseStatus::ACCEPTED};
+                                              {LibplaceboExecutionDomainKind::CONTEXT_AFFINE, 7},
+                                              LibplaceboExecutionLeaseStatus::ACCEPTED};
   const LibplaceboPresentationRequest request{first.work,
                                                first.target,
                                                lease.executionDomain,
@@ -160,12 +243,14 @@ TEST(OpenGLLibplaceboPresenterTest, SubmittedPresentationConsumesCurrentButRetai
                                                &authorization};
   Backend backend;
   CLibplaceboPresentationCoordinator presenterCoordinator;
-  COpenGLLibplaceboPresenter presenter{presenterCoordinator, backend, {Unwrap, Draw}};
+  CompletionProvider completion;
+  COpenGLLibplaceboPresenter presenter{presenterCoordinator, backend, completion, {Unwrap, Draw}};
   const auto present = presenter.Present(request);
   ASSERT_EQ(present.status, LibplaceboOperationStatus::SUCCESS);
   ASSERT_TRUE(present.use);
   EXPECT_TRUE(present.use->IsValid());
   EXPECT_TRUE(g_drawIssued);
+  EXPECT_TRUE(completion.attachSawDraw);
   EXPECT_FALSE(target.target->CurrentContent());
   EXPECT_EQ(target.target->PendingPresenterUseCount(), 1U);
   EXPECT_EQ(target.target->OutstandingUseCount(), 2U);
@@ -201,6 +286,18 @@ TEST(OpenGLLibplaceboPresenterTest, SubmittedPresentationConsumesCurrentButRetai
   EXPECT_EQ(presenter.Present(secondRequest).status, LibplaceboOperationStatus::RETRY_LATER);
   EXPECT_TRUE(workCoordinator.ReconcileSyntheticCompletion(
       slots, *target.target, first, {Context(), first.work, RendererCompletionState::COMPLETE}));
+
+  completion.complete = true;
+  CLibplaceboCompletionCoordinator completionCoordinator;
+  EXPECT_EQ(
+      completionCoordinator
+          .PollAndReconcile(completion, slots, *target.target, Context(), lease.executionDomain)
+          .completed,
+      1U);
+  EXPECT_EQ(target.target->PendingPresenterUseCount(), 0U);
+  ASSERT_TRUE(target.target->CurrentContent());
+  EXPECT_EQ(target.target->CurrentContent()->identity, second.content);
+  EXPECT_EQ(presenter.Present(secondRequest).status, LibplaceboOperationStatus::SUCCESS);
 }
 
 TEST(OpenGLLibplaceboPresenterTest, PreIssueFailureRestoresCurrentAndPostIssueFailureContainsUse)
@@ -231,26 +328,47 @@ TEST(OpenGLLibplaceboPresenterTest, PreIssueFailureRestoresCurrentAndPostIssueFa
   const auto layout = Layout(surfaceOwner, layoutOwner, picture, *resources.primary.primaryHandle);
   Authorization authorization;
   const LibplaceboBackendExecutionLease lease{Context(),
-                                               {LibplaceboExecutionDomainKind::CONTEXT_AFFINE, 7},
-                                               LibplaceboExecutionLeaseStatus::ACCEPTED};
+                                              {LibplaceboExecutionDomainKind::CONTEXT_AFFINE, 7},
+                                              LibplaceboExecutionLeaseStatus::ACCEPTED};
   const LibplaceboPresentationRequest request{work.work, work.target, lease.executionDomain, picture,
                                                work.content, &*borrow, &lease, &layout, &layoutOwner,
                                                &authorization};
   Backend backend;
   CLibplaceboPresentationCoordinator coordinator;
-  COpenGLLibplaceboPresenter preIssue{coordinator, backend, {nullptr, Draw}};
+  CompletionProvider preIssueCompletion;
+  COpenGLLibplaceboPresenter preIssue{coordinator, backend, preIssueCompletion, {nullptr, Draw}};
   EXPECT_EQ(preIssue.Present(request).status, LibplaceboOperationStatus::BACKEND_ERROR);
   ASSERT_TRUE(target.target->CurrentContent());
   EXPECT_TRUE(target.target->CurrentContent()->IsPresentable());
   EXPECT_EQ(target.target->PendingPresenterUseCount(), 0U);
+  EXPECT_EQ(preIssueCompletion.attachCalls, 0U);
+  EXPECT_EQ(preIssueCompletion.cancelCalls, 1U);
 
-  COpenGLLibplaceboPresenter postIssue{coordinator, backend, {Unwrap, FailDraw}};
+  g_drawIssued = false;
+  CompletionProvider capacityCompletion;
+  capacityCompletion.reserveFails = true;
+  COpenGLLibplaceboPresenter capacity{coordinator, backend, capacityCompletion, {Unwrap, Draw}};
+  EXPECT_EQ(capacity.Present(request).status, LibplaceboOperationStatus::RETRY_LATER);
+  EXPECT_FALSE(g_drawIssued);
+  ASSERT_TRUE(target.target->CurrentContent());
+  EXPECT_TRUE(target.target->CurrentContent()->IsPresentable());
+  EXPECT_EQ(target.target->PendingPresenterUseCount(), 0U);
+
+  g_drawIssued = false;
+  CompletionProvider postIssueCompletion;
+  postIssueCompletion.attachFails = true;
+  COpenGLLibplaceboPresenter postIssue{
+      coordinator, backend, postIssueCompletion, {Unwrap, FailDraw}};
   const auto postIssueResult = postIssue.Present(request);
   EXPECT_EQ(postIssueResult.status, LibplaceboOperationStatus::BACKEND_ERROR);
   ASSERT_TRUE(postIssueResult.use);
-  EXPECT_EQ(postIssueResult.use->presentationUseGeneration, 2U);
+  // The capacity-rejected pre-issue candidate consumed its presentation-use
+  // generation; a cancelled lifetime may not alias the post-issue use.
+  EXPECT_EQ(postIssueResult.use->presentationUseGeneration, 3U);
   EXPECT_FALSE(target.target->CurrentContent());
   EXPECT_EQ(target.target->PendingPresenterUseCount(), 1U);
+  EXPECT_TRUE(postIssueCompletion.attachSawDraw);
+  EXPECT_EQ(postIssueCompletion.attachCalls, 1U);
 }
 
 TEST(OpenGLLibplaceboPresenterTest, LayoutAndSurfaceGenerationsRejectStalePresentation)
@@ -306,8 +424,8 @@ TEST(OpenGLLibplaceboPresenterTest, PresenterGenerationExhaustionFailsClosed)
   const auto layout = Layout(surfaceOwner, layoutOwner, picture, *resources.primary.primaryHandle);
   Authorization authorization;
   const LibplaceboBackendExecutionLease lease{Context(),
-                                               {LibplaceboExecutionDomainKind::CONTEXT_AFFINE, 7},
-                                               LibplaceboExecutionLeaseStatus::ACCEPTED};
+                                              {LibplaceboExecutionDomainKind::CONTEXT_AFFINE, 7},
+                                              LibplaceboExecutionLeaseStatus::ACCEPTED};
   const LibplaceboPresentationRequest request{work.work, work.target, lease.executionDomain, picture,
                                                work.content, &*borrow, &lease, &layout, &layoutOwner,
                                                &authorization};
