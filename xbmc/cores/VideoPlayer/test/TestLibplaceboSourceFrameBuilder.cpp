@@ -96,6 +96,52 @@ VideoColorRenderRequest MakeRequest(AVPixelFormat format = AV_PIX_FMT_P010LE)
   return request;
 }
 
+void ConfigureQualifiedNoNlqDolbyVision(VideoColorRenderRequest& request)
+{
+  request.source.classification = VideoSourceClassification::DOLBY_VISION_PROFILE_5;
+  request.source.dolbyVision = {5,
+                                9,
+                                0,
+                                true,
+                                false,
+                                DolbyVisionResidualRequirement::NONE,
+                                DolbyVisionBaseLayerCompatibility::UNPROVEN};
+  request.source.dynamicMetadata.dolbyVisionRpu = {
+      DynamicMetadataStatus::VALID, DynamicMetadataRole::PRIMARY, true, {1, 2, 3}};
+  auto& reshape = request.source.dolbyVisionReshape;
+  reshape.status = DolbyVisionReshapeStatus::COMPLETE;
+  reshape.baseLayerBitDepth = 10;
+  reshape.enhancementLayerBitDepth = 10;
+  reshape.outputBitDepth = 12;
+  reshape.residualDisabled = true;
+  reshape.nonlinearOffsets = {0.125, -0.25, 0.375};
+  reshape.nonlinearMatrix = {1.0, 0.1, 0.2, 0.3, 1.1, 0.4, 0.5, 0.6, 1.2};
+  reshape.linearMatrix = {0.9, 0.08, 0.07, 0.06, 0.8, 0.05, 0.04, 0.03, 0.7};
+  for (auto& component : reshape.components)
+  {
+    component.pivots = {0.0, 1.0};
+    DolbyVisionReshapePiece piece;
+    piece.polynomial.order = 1;
+    piece.polynomial.coefficients = {0.0, 1.0, 0.0};
+    component.pieces.emplace_back(piece);
+  }
+  request.source.dolbyVisionLuminance = {true, 7, 3079, 0.758F, 0.321F};
+  request.disposition = PolicyDisposition::SUPPORTED;
+  request.execution = ColorExecutionDisposition::QUALIFIED;
+  request.safeFallbackExecution = SafeFallbackExecution::NONE;
+  request.processing.path = ProcessingPath::COLOR_PROCESSOR;
+  request.processing.dolbyVisionReshape = DolbyVisionReshapeMode::REQUIRED;
+  request.processing.dynamicMetadata = DynamicMetadataMode::PROCESS;
+  request.processing.colorMap.mode = VideoColorMapMode::DISPLAY_PEAK_ADAPTATION;
+  request.processing.colorMap.toneMapMethod = VideoToneMapMethod::OFF;
+  request.processing.colorMap.toneMapParameter = 1.0;
+  request.desiredOutput.encoding = OutputEncoding::PQ_BT2020;
+  request.desiredOutput.mode = VideoOutputMode::HDR_PQ;
+  request.desiredOutput.renderTarget.minimumLuminanceNits = 0.005F;
+  request.desiredOutput.renderTarget.peakLuminanceNits = 600.0F;
+  request.desiredOutput.renderTarget.luminanceSource = HdrOutputLuminanceSource::ACTIVE_DISPLAY;
+}
+
 LibplaceboImportedResourceBundle MakeBundle(const VideoColorRenderRequest& request,
                                             const PresentationResourceLease& resource,
                                             const GraphicsExecutionContextIdentity& context)
@@ -328,6 +374,25 @@ TEST(LibplaceboSourceFrameBuilderTest, StaticMetadataMapsButDynamicAndDolbyVisio
   EXPECT_EQ(frame.color.hdr.max_cll, 1000.0F);
   EXPECT_EQ(frame.color.hdr.max_fall, 400.0F);
   EXPECT_EQ(frame.repr.dovi, nullptr);
+}
+
+TEST(LibplaceboSourceFrameBuilderTest, DolbyVisionBackingRemainsAddressStableAcrossPreparedFrameMove)
+{
+  ImportedSlot fixture;
+  ConfigureQualifiedNoNlqDolbyVision(fixture.request);
+  ASSERT_TRUE(fixture.request.source.IsStructurallyValid());
+  auto borrowed = fixture.Borrow();
+  ASSERT_TRUE(borrowed.IsAccepted());
+
+  CLibplaceboSourceFrameBuilder builder;
+  auto result = builder.BuildPrimary({std::move(*borrowed.borrow), &fixture.request});
+  ASSERT_TRUE(result.IsSuccess());
+  const pl_dovi_metadata* const before = result.prepared->Frames().front().Frame().repr.dovi;
+  ASSERT_NE(before, nullptr);
+  auto moved = std::move(*result.prepared);
+  ASSERT_EQ(moved.Frames().size(), 1U);
+  EXPECT_EQ(moved.Frames().front().Frame().repr.dovi, before);
+  EXPECT_FLOAT_EQ(moved.Frames().front().Frame().repr.dovi->comp[0].poly_coeffs[0][1], 1.0F);
 }
 
 TEST(LibplaceboSourceFrameBuilderTest, HlgSourceTransferRemainsHlgAndPreparedFrameOwnsNoTexture)

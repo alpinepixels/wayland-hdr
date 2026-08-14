@@ -128,6 +128,72 @@ LibplaceboImportedResourceLayout ImportedSourceLayout()
   return layout;
 }
 
+VideoColorRenderRequest DolbyVisionRequest(VideoSourceClassification classification,
+                                           DolbyVisionReshapeMode reshapeMode)
+{
+  const auto transfer = classification == VideoSourceClassification::DOLBY_VISION_PROFILE_8_4
+                            ? AVCOL_TRC_ARIB_STD_B67
+                            : AVCOL_TRC_SMPTE2084;
+  auto request = SourceRequest(classification, transfer);
+  const uint8_t profile = classification == VideoSourceClassification::DOLBY_VISION_PROFILE_5
+                              ? 5
+                              : 8;
+  const uint8_t compatibility =
+      classification == VideoSourceClassification::DOLBY_VISION_PROFILE_8_1 ? 1 :
+      classification == VideoSourceClassification::DOLBY_VISION_PROFILE_8_4 ? 4 : 0;
+  request.source.dolbyVision = {
+      profile,
+      9,
+      compatibility,
+      true,
+      false,
+      DolbyVisionResidualRequirement::NONE,
+      classification == VideoSourceClassification::DOLBY_VISION_PROFILE_8_1
+          ? DolbyVisionBaseLayerCompatibility::HDR10_COMPATIBLE
+      : classification == VideoSourceClassification::DOLBY_VISION_PROFILE_8_4
+          ? DolbyVisionBaseLayerCompatibility::HLG_COMPATIBLE
+          : DolbyVisionBaseLayerCompatibility::UNPROVEN};
+  request.source.dynamicMetadata.dolbyVisionRpu = {
+      DynamicMetadataStatus::VALID, DynamicMetadataRole::PRIMARY, true, {1, 2, 3}};
+  auto& reshape = request.source.dolbyVisionReshape;
+  reshape.status = DolbyVisionReshapeStatus::COMPLETE;
+  reshape.baseLayerBitDepth = 10;
+  reshape.enhancementLayerBitDepth = 10;
+  reshape.outputBitDepth = 12;
+  reshape.residualDisabled = true;
+  reshape.nonlinearOffsets = {0.125, -0.25, 0.375};
+  reshape.nonlinearMatrix = {1.0, 0.1, 0.2, 0.3, 1.1, 0.4, 0.5, 0.6, 1.2};
+  reshape.linearMatrix = {0.9, 0.08, 0.07, 0.06, 0.8, 0.05, 0.04, 0.03, 0.7};
+  for (std::size_t component = 0; component < reshape.components.size(); ++component)
+  {
+    auto& curve = reshape.components[component];
+    curve.pivots = {0.0, 0.4 + 0.1 * component, 1.0};
+    DolbyVisionReshapePiece polynomial;
+    polynomial.polynomial.order = 2;
+    polynomial.polynomial.coefficients = {0.01 + component, 0.9, 0.02};
+    curve.pieces.emplace_back(polynomial);
+    DolbyVisionReshapePiece mmr;
+    mmr.method = DolbyVisionMappingMethod::MMR;
+    mmr.mmr.order = 2;
+    mmr.mmr.constant = 0.03 + component;
+    mmr.mmr.coefficients[0] = {0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7};
+    mmr.mmr.coefficients[1] = {0.8, 0.9, 1.0, 1.1, 1.2, 1.3, 1.4};
+    curve.pieces.emplace_back(mmr);
+  }
+  request.source.dolbyVisionLuminance = {true, 7, 3079, 0.758F, 0.321F};
+  request.processing.dolbyVisionReshape = reshapeMode;
+  request.processing.dynamicMetadata = DynamicMetadataMode::PROCESS;
+  request.processing.colorMap.mode = VideoColorMapMode::DISPLAY_PEAK_ADAPTATION;
+  request.processing.colorMap.toneMapMethod = VideoToneMapMethod::OFF;
+  request.processing.colorMap.toneMapParameter = 1.0;
+  request.desiredOutput.encoding = OutputEncoding::PQ_BT2020;
+  request.desiredOutput.mode = VideoOutputMode::HDR_PQ;
+  request.desiredOutput.renderTarget.peakLuminanceNits = 600.0F;
+  request.desiredOutput.renderTarget.minimumLuminanceNits = 0.005F;
+  request.desiredOutput.renderTarget.luminanceSource = HdrOutputLuminanceSource::ACTIVE_DISPLAY;
+  return request;
+}
+
 std::vector<uint8_t> Hdr10PlusPayload()
 {
   AVDynamicHDRPlus metadata{};
@@ -361,6 +427,62 @@ TEST_F(LibplaceboStaticColorExecutionTest,
   hlg.processing.colorMap.toneMapParameter = 1.0;
   EXPECT_TRUE(IsS082Hdr10PlusOrHlgProcessingAdmitted(hlg));
   ASSERT_TRUE(CLibplaceboRenderParamsBuilder{}.Build(hlg).IsSuccess());
+}
+
+TEST_F(LibplaceboStaticColorExecutionTest,
+       PolicyAuthorizedNoNlqDolbyVisionCopiesStableCallScopedDescriptionBacking)
+{
+  for (const auto [classification, reshapeMode] :
+       {std::pair{VideoSourceClassification::DOLBY_VISION_PROFILE_5,
+                  DolbyVisionReshapeMode::REQUIRED},
+        std::pair{VideoSourceClassification::DOLBY_VISION_PROFILE_8_1,
+                  DolbyVisionReshapeMode::OPTIONAL_APPLY},
+        std::pair{VideoSourceClassification::DOLBY_VISION_PROFILE_8_4,
+                  DolbyVisionReshapeMode::REQUIRED}})
+  {
+    auto request = DolbyVisionRequest(classification, reshapeMode);
+    ASSERT_TRUE(request.source.IsStructurallyValid());
+    ASSERT_TRUE(IsS083DolbyVisionProcessingAdmitted(request));
+    pl_frame frame{};
+    LibplaceboFrameDescriptionBacking backing;
+    ASSERT_EQ(PopulateLibplaceboSourceFrameDescription(request, ImportedSourceLayout(), frame),
+              LibplaceboSourceFrameDescriptionStatus::SUCCESS);
+    ASSERT_EQ(PopulateLibplaceboDolbyVisionDescription(request, backing, frame),
+              LibplaceboSourceFrameDescriptionStatus::SUCCESS);
+    ASSERT_TRUE(backing.dolbyVision.has_value());
+    EXPECT_EQ(frame.repr.sys, PL_COLOR_SYSTEM_DOLBYVISION);
+    EXPECT_EQ(frame.repr.dovi, &*backing.dolbyVision);
+    EXPECT_EQ(frame.color.primaries, PL_COLOR_PRIM_BT_2020);
+    EXPECT_EQ(frame.color.transfer, PL_COLOR_TRC_PQ);
+    EXPECT_FLOAT_EQ(frame.repr.dovi->nonlinear_offset[0], 0.125F);
+    EXPECT_FLOAT_EQ(frame.repr.dovi->comp[1].poly_coeffs[0][0], 1.01F);
+    EXPECT_EQ(frame.repr.dovi->comp[2].method[1], 1);
+    EXPECT_FLOAT_EQ(frame.repr.dovi->comp[2].mmr_coeffs[1][1][6], 1.4F);
+    EXPECT_FLOAT_EQ(frame.color.hdr.max_pq_y, 0.758F);
+    request.source.dynamicMetadata.dolbyVisionRpu.payload.clear();
+    EXPECT_FLOAT_EQ(frame.repr.dovi->comp[1].poly_coeffs[0][0], 1.01F);
+  }
+}
+
+TEST_F(LibplaceboStaticColorExecutionTest, DolbyVisionNlqOrResidualNeverReachesLibplacebo)
+{
+  auto request = DolbyVisionRequest(VideoSourceClassification::DOLBY_VISION_PROFILE_5,
+                                    DolbyVisionReshapeMode::REQUIRED);
+  request.source.dolbyVisionReshape.hasNlq = true;
+  request.source.dolbyVisionReshape.horizontalPartitions = 1;
+  request.source.dolbyVisionReshape.verticalPartitions = 1;
+  request.source.dolbyVisionReshape.nlqPivots = {1, 2};
+  EXPECT_FALSE(IsS083DolbyVisionProcessingAdmitted(request));
+  LibplaceboFrameDescriptionBacking backing;
+  pl_frame frame{};
+  EXPECT_EQ(PopulateLibplaceboDolbyVisionDescription(request, backing, frame),
+            LibplaceboSourceFrameDescriptionStatus::INVALID_DOLBY_VISION);
+  EXPECT_FALSE(backing.dolbyVision.has_value());
+
+  request = DolbyVisionRequest(VideoSourceClassification::DOLBY_VISION_PROFILE_5,
+                                DolbyVisionReshapeMode::REQUIRED);
+  request.source.dolbyVision->residualRequirement = DolbyVisionResidualRequirement::REQUIRED;
+  EXPECT_FALSE(IsS083DolbyVisionProcessingAdmitted(request));
 }
 
 static_assert(!std::is_copy_constructible_v<LibplaceboPreparedRenderParams>);

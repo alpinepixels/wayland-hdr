@@ -16,16 +16,6 @@
 namespace KODI::VIDEO::LIBPLACEBO
 {
 
-/*!
- * Address-stable storage for descriptions later referenced by a pl_frame.
- * S04 has no pointer-backed metadata, but keeping this storage separate makes
- * a later optional description extension safe across prepared-frame moves.
- */
-struct LibplaceboFrameDescriptionBacking
-{
-  // Deliberately empty in S04: no DV/HDR10+ dynamic metadata is attached.
-};
-
 class LibplaceboPreparedFrame
 {
 public:
@@ -50,9 +40,11 @@ public:
 
 private:
   friend class CLibplaceboSourceFrameBuilder;
-  LibplaceboPreparedFrame(LibplaceboImportedResourceBorrow borrow, pl_frame frame)
+  LibplaceboPreparedFrame(LibplaceboImportedResourceBorrow borrow,
+                          std::unique_ptr<LibplaceboFrameDescriptionBacking> backing,
+                          pl_frame frame)
     : m_borrow(std::move(borrow)),
-      m_backing(std::make_unique<LibplaceboFrameDescriptionBacking>()),
+      m_backing(std::move(backing)),
       m_frame(frame)
   {
   }

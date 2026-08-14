@@ -15,7 +15,9 @@ extern "C"
 #define PL_LIBAV_IMPLEMENTATION 0
 #include <libplacebo/utils/libav.h>
 
+#include <algorithm>
 #include <cmath>
+#include <iterator>
 
 namespace KODI::VIDEO::LIBPLACEBO
 {
@@ -55,10 +57,9 @@ bool MapHdr10PlusMetadata(const KODI::VIDEO::VideoColorRenderRequest& request,
                           pl_hdr_metadata& hdr)
 {
   using namespace KODI::VIDEO;
-  if (request.processing.dynamicMetadata != DynamicMetadataMode::PROCESS)
+  if (request.processing.dynamicMetadata != DynamicMetadataMode::PROCESS ||
+      request.source.classification != VideoSourceClassification::HDR10_PLUS)
     return true;
-  if (request.source.classification != VideoSourceClassification::HDR10_PLUS)
-    return false;
 
   const auto& metadata = request.source.dynamicMetadata.hdr10Plus;
   if (!metadata.HasUsableDynamicMetadata())
@@ -76,6 +77,64 @@ bool MapHdr10PlusMetadata(const KODI::VIDEO::VideoColorRenderRequest& request,
 #else
   return false;
 #endif
+}
+
+bool IsDolbyVisionReshapeRequested(const KODI::VIDEO::VideoColorRenderRequest& request)
+{
+  using KODI::VIDEO::DolbyVisionReshapeMode;
+  return request.processing.dolbyVisionReshape == DolbyVisionReshapeMode::REQUIRED ||
+         request.processing.dolbyVisionReshape == DolbyVisionReshapeMode::OPTIONAL_APPLY;
+}
+
+bool IsDolbyVisionClassification(KODI::VIDEO::VideoSourceClassification classification)
+{
+  using KODI::VIDEO::VideoSourceClassification;
+  return classification == VideoSourceClassification::DOLBY_VISION_PROFILE_5 ||
+         classification == VideoSourceClassification::DOLBY_VISION_PROFILE_7 ||
+         classification == VideoSourceClassification::DOLBY_VISION_PROFILE_8_1 ||
+         classification == VideoSourceClassification::DOLBY_VISION_PROFILE_8_4 ||
+         classification == VideoSourceClassification::DOLBY_VISION_UNSUPPORTED;
+}
+
+bool CopyDolbyVisionReshape(const KODI::VIDEO::DolbyVisionReshapeState& source,
+                            pl_dovi_metadata& destination)
+{
+  if (!source.IsComplete() || source.hasNlq || !source.residualDisabled)
+    return false;
+
+  std::copy(source.nonlinearOffsets.begin(), source.nonlinearOffsets.end(),
+            destination.nonlinear_offset);
+  std::copy(source.nonlinearMatrix.begin(), source.nonlinearMatrix.end(),
+            &destination.nonlinear.m[0][0]);
+  std::copy(source.linearMatrix.begin(), source.linearMatrix.end(), &destination.linear.m[0][0]);
+  for (std::size_t component = 0; component < source.components.size(); ++component)
+  {
+    const auto& sourceComponent = source.components[component];
+    auto& destinationComponent = destination.comp[component];
+    if (sourceComponent.pivots.size() > std::size(destinationComponent.pivots) ||
+        sourceComponent.pieces.size() > std::size(destinationComponent.method))
+      return false;
+    destinationComponent.num_pivots = sourceComponent.pivots.size();
+    std::copy(sourceComponent.pivots.begin(), sourceComponent.pivots.end(),
+              destinationComponent.pivots);
+    for (std::size_t piece = 0; piece < sourceComponent.pieces.size(); ++piece)
+    {
+      const auto& sourcePiece = sourceComponent.pieces[piece];
+      destinationComponent.method[piece] =
+          sourcePiece.method == KODI::VIDEO::DolbyVisionMappingMethod::MMR ? 1 : 0;
+      // VideoColorStateFFmpeg stores these values already normalized by the
+      // parsed coefficient denominator, exactly as pl_dovi_metadata requires.
+      std::copy(sourcePiece.polynomial.coefficients.begin(),
+                sourcePiece.polynomial.coefficients.end(), destinationComponent.poly_coeffs[piece]);
+      destinationComponent.mmr_order[piece] = sourcePiece.mmr.order;
+      destinationComponent.mmr_constant[piece] = sourcePiece.mmr.constant;
+      for (std::size_t order = 0; order < sourcePiece.mmr.coefficients.size(); ++order)
+        std::copy(sourcePiece.mmr.coefficients[order].begin(),
+                  sourcePiece.mmr.coefficients[order].end(),
+                  destinationComponent.mmr_coeffs[piece][order]);
+    }
+  }
+  return true;
 }
 
 void ApplyChromaLocation(AVChromaLocation source,
@@ -203,6 +262,57 @@ LibplaceboSourceFrameDescriptionStatus PopulateLibplaceboSourceFrameDescription(
                 static_cast<float>(crop.x1), static_cast<float>(crop.y1)};
   frame.rotation = PL_ROTATION_0;
   ApplyChromaLocation(request.source.encoding.chromaLocation, importedLayout, frame);
+  return LibplaceboSourceFrameDescriptionStatus::SUCCESS;
+}
+
+LibplaceboSourceFrameDescriptionStatus PopulateLibplaceboDolbyVisionDescription(
+    const KODI::VIDEO::VideoColorRenderRequest& request,
+    LibplaceboFrameDescriptionBacking& backing,
+    pl_frame& frame)
+{
+  using namespace KODI::VIDEO;
+  if (!IsDolbyVisionReshapeRequested(request))
+    return LibplaceboSourceFrameDescriptionStatus::SUCCESS;
+
+  // S08.0 is the primary capability/admission gate. These checks are defense
+  // in depth for a malformed or stale qualified request: pinned libplacebo
+  // v7.360.1 has no representation for NLQ or residual-layer reshapes.
+  if (!request.IsGenerationQualified() ||
+      request.disposition != PolicyDisposition::SUPPORTED ||
+      request.execution != ColorExecutionDisposition::QUALIFIED ||
+      request.safeFallbackExecution != SafeFallbackExecution::NONE ||
+      request.processing.path != ProcessingPath::COLOR_PROCESSOR ||
+      request.scanMode != SourceScanMode::PROGRESSIVE ||
+      !IsVideoColorProcessingStateValid(request.processing) ||
+      !IsDolbyVisionClassification(request.source.classification) ||
+      request.processing.dynamicMetadata != DynamicMetadataMode::PROCESS ||
+      !request.source.dynamicMetadata.dolbyVisionRpu.HasUsableDynamicMetadata() ||
+      !request.source.dolbyVision ||
+      request.source.dolbyVision->residualRequirement != DolbyVisionResidualRequirement::NONE ||
+      !request.source.dolbyVisionLuminance.present ||
+      !request.source.dolbyVisionLuminance.IsStructurallyValid())
+    return LibplaceboSourceFrameDescriptionStatus::INVALID_DOLBY_VISION;
+
+  backing.dolbyVision.emplace();
+  if (!CopyDolbyVisionReshape(request.source.dolbyVisionReshape, *backing.dolbyVision))
+  {
+    backing.dolbyVision.reset();
+    return LibplaceboSourceFrameDescriptionStatus::INVALID_DOLBY_VISION;
+  }
+
+  const auto& luminance = request.source.dolbyVisionLuminance;
+  frame.repr.sys = PL_COLOR_SYSTEM_DOLBYVISION;
+  frame.repr.dovi = &*backing.dolbyVision;
+  frame.color.primaries = PL_COLOR_PRIM_BT_2020;
+  frame.color.transfer = PL_COLOR_TRC_PQ;
+  frame.color.hdr.min_luma =
+      pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, luminance.sourceMinimumPq / 4095.0F);
+  frame.color.hdr.max_luma =
+      pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, luminance.sourceMaximumPq / 4095.0F);
+  if (luminance.maximumPqY)
+    frame.color.hdr.max_pq_y = *luminance.maximumPqY;
+  if (luminance.averagePqY)
+    frame.color.hdr.avg_pq_y = *luminance.averagePqY;
   return LibplaceboSourceFrameDescriptionStatus::SUCCESS;
 }
 

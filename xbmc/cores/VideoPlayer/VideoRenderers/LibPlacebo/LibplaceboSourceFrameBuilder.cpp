@@ -21,6 +21,8 @@ LibplaceboFrameBuildStatus ToBuildStatus(LibplaceboSourceFrameDescriptionStatus 
       return LibplaceboFrameBuildStatus::INVALID_SOURCE_COLOR;
     case LibplaceboSourceFrameDescriptionStatus::INVALID_DYNAMIC_METADATA:
       return LibplaceboFrameBuildStatus::INVALID_SOURCE_COLOR;
+    case LibplaceboSourceFrameDescriptionStatus::INVALID_DOLBY_VISION:
+      return LibplaceboFrameBuildStatus::INVALID_SOURCE_COLOR;
     case LibplaceboSourceFrameDescriptionStatus::INVALID_CROP:
       return LibplaceboFrameBuildStatus::INVALID_CROP;
     case LibplaceboSourceFrameDescriptionStatus::INVALID_LAYOUT:
@@ -122,11 +124,15 @@ LibplaceboFrameBuildResult CLibplaceboSourceFrameBuilder::BuildPrimary(
   frame.acquire = nullptr;
   frame.release = nullptr;
 
+  auto backing = std::make_unique<LibplaceboFrameDescriptionBacking>();
   const auto description = PopulateLibplaceboSourceFrameDescription(color, imported.layout, frame);
   if (description != LibplaceboSourceFrameDescriptionStatus::SUCCESS)
     return {ToBuildStatus(description), std::nullopt};
+  const auto dolbyVision = PopulateLibplaceboDolbyVisionDescription(color, *backing, frame);
+  if (dolbyVision != LibplaceboSourceFrameDescriptionStatus::SUCCESS)
+    return {ToBuildStatus(dolbyVision), std::nullopt};
 
-  LibplaceboPreparedFrame prepared{std::move(request.imported), frame};
+  LibplaceboPreparedFrame prepared{std::move(request.imported), std::move(backing), frame};
   return {LibplaceboFrameBuildStatus::SUCCESS,
           LibplaceboPreparedPresentation{color.identity, std::move(prepared)}};
 }

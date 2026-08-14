@@ -47,7 +47,7 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
     const PresentationResourceLease& primary,
     const KODI::VIDEO::VideoColorRenderRequest& color)
 {
-  if (!IsS082Hdr10PlusOrHlgProcessingAdmitted(color))
+  if (!IsS083DolbyVisionProcessingAdmitted(color))
     return {{}, LibplaceboOperationStatus::UNSUPPORTED, std::nullopt};
   const auto snapshot = backend.Snapshot();
   if (!snapshot.IsReady() || !core.IsExactFor(snapshot))
@@ -91,7 +91,7 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
   // All three transient descriptions were built from this one qualified
   // request. Recheck its admission immediately before reserving ownership for
   // GPU work; no builder result carries an independently mutable policy.
-  if (!IsS082Hdr10PlusOrHlgProcessingAdmitted(color))
+  if (!IsS083DolbyVisionProcessingAdmitted(color))
     return {{}, LibplaceboOperationStatus::STALE_RESOURCE, std::nullopt};
 
   const auto lease =

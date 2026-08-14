@@ -86,6 +86,42 @@ bool IsS082Hdr10PlusOrHlgProcessingAdmitted(
   return false;
 }
 
+bool IsS083DolbyVisionProcessingAdmitted(const KODI::VIDEO::VideoColorRenderRequest& request)
+{
+  using namespace KODI::VIDEO;
+  if (IsS082Hdr10PlusOrHlgProcessingAdmitted(request))
+    return true;
+  if (!request.IsGenerationQualified() || !request.source.IsStructurallyValid() ||
+      !IsVideoColorProcessingStateValid(request.processing) ||
+      !IsVideoColorOutputStateValid(request.desiredOutput) ||
+      request.disposition != PolicyDisposition::SUPPORTED ||
+      request.execution != ColorExecutionDisposition::QUALIFIED ||
+      request.safeFallbackExecution != SafeFallbackExecution::NONE ||
+      request.processing.path != ProcessingPath::COLOR_PROCESSOR ||
+      request.processing.dynamicMetadata != DynamicMetadataMode::PROCESS ||
+      request.scanMode != SourceScanMode::PROGRESSIVE ||
+      (request.processing.dolbyVisionReshape != DolbyVisionReshapeMode::REQUIRED &&
+       request.processing.dolbyVisionReshape != DolbyVisionReshapeMode::OPTIONAL_APPLY) ||
+      !request.source.dynamicMetadata.dolbyVisionRpu.HasUsableDynamicMetadata() ||
+      !request.source.dolbyVision ||
+      request.source.dolbyVision->residualRequirement != DolbyVisionResidualRequirement::NONE ||
+      !request.source.dolbyVisionReshape.IsComplete() || request.source.dolbyVisionReshape.hasNlq ||
+      !request.source.dolbyVisionReshape.residualDisabled ||
+      !request.source.dolbyVisionLuminance.present ||
+      !request.source.dolbyVisionLuminance.IsStructurallyValid())
+    return false;
+
+  const bool sdrTarget = request.desiredOutput.encoding == OutputEncoding::SDR_BT709 &&
+                         request.desiredOutput.mode == VideoOutputMode::SDR &&
+                         request.processing.toneMap == ToneMapMode::HDR_TO_SDR &&
+                         request.processing.colorMap.mode == VideoColorMapMode::EXPLICIT_TONE_MAP;
+  const bool pqTarget = request.desiredOutput.encoding == OutputEncoding::PQ_BT2020 &&
+                        request.desiredOutput.mode == VideoOutputMode::HDR_PQ &&
+                        request.processing.toneMap == ToneMapMode::NONE &&
+                        request.processing.colorMap.mode == VideoColorMapMode::DISPLAY_PEAK_ADAPTATION;
+  return sdrTarget || pqTarget;
+}
+
 LibplaceboTargetFrameBuildResult CLibplaceboTargetFrameBuilder::Build(
     LibplaceboRenderTargetBorrow borrow, const KODI::VIDEO::VideoColorRenderRequest& request) const
 {
