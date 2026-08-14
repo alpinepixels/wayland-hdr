@@ -676,6 +676,7 @@ TEST(TestVideoColorPolicy, HlgRequiresAProvenNativeOrConversionPath)
 
 TEST(TestVideoColorPolicy, Profile5RequiresUsableRpuAndMandatoryReshape)
 {
+  constexpr uint64_t kRendererExecutionGeneration{5};
   auto source = Source(VideoSourceClassification::DOLBY_VISION_PROFILE_5);
   auto result = Resolve(source);
   EXPECT_EQ(result.disposition, PolicyDisposition::SUPPORTED);
@@ -700,6 +701,7 @@ TEST(TestVideoColorPolicy, Profile5RequiresUsableRpuAndMandatoryReshape)
   request.safeFallbackExecution = result.safeFallbackExecution;
   request.reason = result.reason;
   request.rendererGeneration = result.rendererGeneration;
+  request.rendererExecutionGeneration = kRendererExecutionGeneration;
   request.displayGeneration = result.displayGeneration;
   request.settingsGeneration = result.settingsGeneration;
   request.importedLayout = {
