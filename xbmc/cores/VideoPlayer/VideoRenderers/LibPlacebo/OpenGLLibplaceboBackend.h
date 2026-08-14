@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include "ExternalImageDeviceDomain.h"
 #include "LibplaceboBackend.h"
 
 #include <libplacebo/opengl.h>
@@ -36,10 +37,16 @@ struct OpenGLLibplaceboApi
   void (*destroyLog)(pl_log* log){pl_log_destroy};
   pl_opengl (*createOpenGL)(pl_log log, const pl_opengl_params* params){pl_opengl_create};
   void (*destroyOpenGL)(pl_opengl* opengl){pl_opengl_destroy};
+  LibplaceboBackendCapabilities (*queryCapabilities)(pl_gpu gpu);
+  ExternalImageDeviceDomainIdentity (*queryImportDeviceDomain)(EGLDisplay display);
 };
 
+[[nodiscard]] LibplaceboBackendCapabilities DefaultOpenGLLibplaceboCapabilities(pl_gpu gpu);
+[[nodiscard]] ExternalImageDeviceDomainIdentity DefaultOpenGLImportDeviceDomain(EGLDisplay display);
+
 /*!\brief Owns a libplacebo OpenGL wrapper for one exact context lifetime. */
-class COpenGLLibplaceboBackend final : public ILibplaceboBackend
+class COpenGLLibplaceboBackend final : public ILibplaceboBackend,
+                                       public IExternalImageDeviceDomainProvider
 {
 public:
   explicit COpenGLLibplaceboBackend(OpenGLLibplaceboContext context, OpenGLLibplaceboApi api = {});
@@ -53,6 +60,10 @@ public:
   [[nodiscard]] LibplaceboBackendExecutionLease AcquireExecutionLease(
       const GraphicsExecutionContextIdentity& expectedContext,
       const LibplaceboExecutionDomain& expectedDomain) const override;
+  [[nodiscard]] ExternalImageDeviceDomainIdentity DeviceDomain() const override
+  {
+    return m_importDeviceDomain;
+  }
   void Shutdown() override;
 
 private:
@@ -61,6 +72,7 @@ private:
   pl_log m_log{};
   pl_opengl m_opengl{};
   pl_gpu m_gpu{};
+  ExternalImageDeviceDomainIdentity m_importDeviceDomain;
 };
 
 } // namespace KODI::VIDEO::LIBPLACEBO

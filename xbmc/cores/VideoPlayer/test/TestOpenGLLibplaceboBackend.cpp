@@ -61,6 +61,16 @@ pl_voidfunc_t FakeGetProc(const char*)
   return nullptr;
 }
 
+LibplaceboBackendCapabilities QueryCapabilities(pl_gpu)
+{
+  return {false, false, true, 0, false, false};
+}
+
+ExternalImageDeviceDomainIdentity QueryImportDeviceDomain(EGLDisplay)
+{
+  return {47};
+}
+
 pl_log CreateLog(int apiVersion, const pl_log_params*)
 {
   g_observation.events.emplace_back(BackendEvent::LOG_CREATE);
@@ -96,7 +106,8 @@ void DestroyOpenGL(pl_opengl* opengl)
 
 OpenGLLibplaceboApi BackendApi()
 {
-  return {CreateLog, DestroyLog, CreateOpenGL, DestroyOpenGL};
+  return {CreateLog,     DestroyLog,        CreateOpenGL,
+          DestroyOpenGL, QueryCapabilities, QueryImportDeviceDomain};
 }
 
 OpenGLLibplaceboContext ValidContext(uint64_t generation = 67)
@@ -137,7 +148,9 @@ TEST_F(OpenGLLibplaceboBackendTest, SuccessfulInitializationPublishesExactBorrow
   EXPECT_EQ(snapshot.executionContext.backendType, GraphicsBackendType::OPENGL);
   EXPECT_EQ(snapshot.executionContext.physicalDevice, GraphicsPhysicalDeviceIdentity::UNKNOWN);
   EXPECT_EQ(snapshot.executionContext.contextGeneration, 71U);
-  EXPECT_EQ(snapshot.capabilities, LibplaceboBackendCapabilities({false, false, true, 0}));
+  EXPECT_EQ(snapshot.capabilities,
+            LibplaceboBackendCapabilities({false, false, true, 0, false, false}));
+  EXPECT_EQ(backend.DeviceDomain(), ExternalImageDeviceDomainIdentity({47}));
 
   EXPECT_TRUE(backend.Initialize());
   EXPECT_EQ(g_observation.events.size(), 2U);
@@ -244,4 +257,15 @@ TEST_F(OpenGLLibplaceboBackendTest, ContextGenerationIsPreservedWithoutAdvanceme
 
   EXPECT_EQ(backend.Snapshot().executionContext.contextGeneration, 93U);
   EXPECT_EQ(backend.Snapshot().executionContext.contextGeneration, 93U);
+}
+
+TEST_F(OpenGLLibplaceboBackendTest, DmaBufCapabilitiesFollowOnlyLiveGpuImportEvidence)
+{
+  pl_gpu_t gpu{};
+  EXPECT_EQ(DefaultOpenGLLibplaceboCapabilities(&gpu),
+            LibplaceboBackendCapabilities({false, false, true, 0, false, false}));
+
+  gpu.import_caps.tex = PL_HANDLE_DMA_BUF;
+  EXPECT_EQ(DefaultOpenGLLibplaceboCapabilities(&gpu),
+            LibplaceboBackendCapabilities({true, false, true, PL_MAX_PLANES, true, true}));
 }

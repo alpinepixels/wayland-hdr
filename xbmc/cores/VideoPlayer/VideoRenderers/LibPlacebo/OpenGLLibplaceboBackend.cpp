@@ -5,16 +5,74 @@
 
 #include "OpenGLLibplaceboBackend.h"
 
+#include <cstring>
 #include <utility>
+
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
+
+#include <EGL/eglext.h>
 
 namespace KODI::VIDEO::LIBPLACEBO
 {
+
+LibplaceboBackendCapabilities DefaultOpenGLLibplaceboCapabilities(pl_gpu gpu)
+{
+  if (gpu == nullptr || !(gpu->import_caps.tex & PL_HANDLE_DMA_BUF))
+    return {false, false, true, 0, false, false};
+
+  // v7 exposes modifier support through pl_fmt_has_modifier() for the exact
+  // selected fourcc. This broad fact therefore says only that the query path
+  // exists; each resource remains subject to exact per-format admission.
+  return {true, false, true, PL_MAX_PLANES, true, true};
+}
+
+ExternalImageDeviceDomainIdentity DefaultOpenGLImportDeviceDomain(EGLDisplay display)
+{
+  if (display == EGL_NO_DISPLAY)
+    return {};
+
+  using QueryDisplayAttrib = EGLBoolean (*)(EGLDisplay, EGLint, EGLAttrib*);
+  using QueryDeviceString = const char* (*)(EGLDeviceEXT, EGLint);
+  const auto queryDisplayAttrib =
+      reinterpret_cast<QueryDisplayAttrib>(eglGetProcAddress("eglQueryDisplayAttribEXT"));
+  const auto queryDeviceString =
+      reinterpret_cast<QueryDeviceString>(eglGetProcAddress("eglQueryDeviceStringEXT"));
+  if (queryDisplayAttrib == nullptr || queryDeviceString == nullptr)
+    return {};
+
+  EGLAttrib deviceAttribute{};
+  if (queryDisplayAttrib(display, EGL_DEVICE_EXT, &deviceAttribute) != EGL_TRUE ||
+      deviceAttribute == 0)
+    return {};
+
+  const auto device = reinterpret_cast<EGLDeviceEXT>(deviceAttribute);
+  const char* renderNode = queryDeviceString(device, EGL_DRM_RENDER_NODE_FILE_EXT);
+  if (renderNode == nullptr || renderNode[0] == '\0')
+    return {};
+
+  struct stat nodeStat{};
+  if (stat(renderNode, &nodeStat) != 0 || !S_ISCHR(nodeStat.st_mode))
+    return {};
+
+  // The render-node major/minor pair is a stable kernel device identity for
+  // this process lifetime. The path and EGLDevice pointer stay backend-private.
+  const uint64_t majorValue = static_cast<uint64_t>(major(nodeStat.st_rdev));
+  const uint64_t minorValue = static_cast<uint64_t>(minor(nodeStat.st_rdev));
+  if (majorValue > UINT32_MAX || minorValue > UINT32_MAX)
+    return {};
+  return {((majorValue + 1U) << 32U) | (minorValue + 1U)};
+}
 
 COpenGLLibplaceboBackend::COpenGLLibplaceboBackend(OpenGLLibplaceboContext context,
                                                    OpenGLLibplaceboApi api)
   : m_context(context),
     m_api(api)
 {
+  if (m_api.queryCapabilities == nullptr)
+    m_api.queryCapabilities = DefaultOpenGLLibplaceboCapabilities;
+  if (m_api.queryImportDeviceDomain == nullptr)
+    m_api.queryImportDeviceDomain = DefaultOpenGLImportDeviceDomain;
 }
 
 COpenGLLibplaceboBackend::~COpenGLLibplaceboBackend()
@@ -52,6 +110,7 @@ bool COpenGLLibplaceboBackend::Initialize()
   m_log = log;
   m_opengl = opengl;
   m_gpu = opengl->gpu;
+  m_importDeviceDomain = m_api.queryImportDeviceDomain(m_context.display);
   return true;
 }
 
@@ -64,7 +123,7 @@ LibplaceboBackendSnapshot COpenGLLibplaceboBackend::Snapshot() const
       m_log,
       m_gpu,
       {GraphicsBackendType::OPENGL, GraphicsPhysicalDeviceIdentity::UNKNOWN, m_context.generation},
-      {false, false, true, 0},
+      m_api.queryCapabilities(m_gpu),
       true,
       {LibplaceboExecutionDomainKind::CONTEXT_AFFINE, m_context.generation}};
 }
@@ -94,6 +153,7 @@ void COpenGLLibplaceboBackend::Shutdown()
   pl_opengl opengl = std::exchange(m_opengl, nullptr);
   pl_log log = std::exchange(m_log, nullptr);
   m_gpu = nullptr;
+  m_importDeviceDomain = {};
 
   if (opengl != nullptr)
     m_api.destroyOpenGL(&opengl);
