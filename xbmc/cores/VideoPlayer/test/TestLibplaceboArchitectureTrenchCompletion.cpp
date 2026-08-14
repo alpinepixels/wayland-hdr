@@ -47,9 +47,10 @@ RendererWorkIdentity Work(const RendererSlotHandle& slot,
   return {slot, resource, generation};
 }
 
-RendererCompletionToken Completion(const RendererWorkIdentity& work,
-                                   RendererCompletionState state = RendererCompletionState::COMPLETE,
-                                   uint64_t contextGeneration = 19)
+RendererCompletionToken Completion(
+    const RendererWorkIdentity& work,
+    RendererCompletionState state = RendererCompletionState::COMPLETE,
+    uint64_t contextGeneration = 19)
 {
   return {Context(contextGeneration), work, state};
 }
@@ -65,8 +66,12 @@ LibplaceboImportedResourceBundle Imported(const PresentationResourceLease& resou
 
 LibplaceboBackendSnapshot ReadySnapshot()
 {
-  return {reinterpret_cast<pl_log>(uintptr_t{1}), reinterpret_cast<pl_gpu>(uintptr_t{2}), Context(),
-          {}, true, {LibplaceboExecutionDomainKind::CONTEXT_AFFINE, 19}};
+  return {reinterpret_cast<pl_log>(uintptr_t{1}),
+          reinterpret_cast<pl_gpu>(uintptr_t{2}),
+          Context(),
+          {},
+          true,
+          {LibplaceboExecutionDomainKind::CONTEXT_AFFINE, 19}};
 }
 
 LibplaceboExecutionDomain ExecutionDomain(uint64_t generation = 19)
@@ -126,7 +131,8 @@ TEST(LibplaceboArchitectureTrenchCompletionTest,
             RendererWorkTransitionStatus::ACCEPTED);
   ASSERT_EQ(slots.Retire(reservation.handle, Context()), RendererSlotTransitionStatus::ACCEPTED);
 
-  EXPECT_EQ(slots.ReconcileWorkCompletion(Completion(workA)), RendererWorkTransitionStatus::ACCEPTED);
+  EXPECT_EQ(slots.ReconcileWorkCompletion(Completion(workA)),
+            RendererWorkTransitionStatus::ACCEPTED);
   EXPECT_EQ(slots.TerminalizeResource(reservation.handle, resources.primary, Context()),
             RendererSlotTransitionStatus::PENDING_COMPLETION);
   auto snapshot = slots.Snapshot(reservation.handle);
@@ -137,7 +143,8 @@ TEST(LibplaceboArchitectureTrenchCompletionTest,
   EXPECT_EQ(snapshot->resourceStates.front().outstandingWork[1].state,
             RendererCompletionState::PENDING);
 
-  EXPECT_EQ(slots.ReconcileWorkCompletion(Completion(workB)), RendererWorkTransitionStatus::ACCEPTED);
+  EXPECT_EQ(slots.ReconcileWorkCompletion(Completion(workB)),
+            RendererWorkTransitionStatus::ACCEPTED);
   EXPECT_EQ(slots.TerminalizeResource(reservation.handle, resources.primary, Context()),
             RendererSlotTransitionStatus::ACCEPTED);
   EXPECT_FALSE(slots.Snapshot(reservation.handle).has_value());
@@ -153,25 +160,29 @@ TEST(LibplaceboArchitectureTrenchCompletionTest,
   const auto oldWork = Work(first.handle, firstResources.primary, 17);
   ASSERT_EQ(slots.RegisterWorkForStructuralOwnership(oldWork, Context()),
             RendererWorkTransitionStatus::ACCEPTED);
-  EXPECT_EQ(slots.ReconcileWorkCompletion(Completion(Work(first.handle, firstResources.primary, 18))),
-            RendererWorkTransitionStatus::STALE_WORK);
-  EXPECT_EQ(slots.ReconcileWorkCompletion(
-                Completion(Work(first.handle,
-                                {PresentationResourceRole::ALPHA, std::nullopt,
-                                 PresentationResourceLeaseIdentity{101, 29}},
-                                17))),
-            RendererWorkTransitionStatus::STALE_RESOURCE);
-  EXPECT_EQ(slots.ReconcileWorkCompletion(Completion(oldWork, RendererCompletionState::COMPLETE, 20)),
-            RendererWorkTransitionStatus::STALE_CONTEXT);
+  EXPECT_EQ(
+      slots.ReconcileWorkCompletion(Completion(Work(first.handle, firstResources.primary, 18))),
+      RendererWorkTransitionStatus::STALE_WORK);
+  EXPECT_EQ(
+      slots.ReconcileWorkCompletion(Completion(Work(first.handle,
+                                                    {PresentationResourceRole::ALPHA, std::nullopt,
+                                                     PresentationResourceLeaseIdentity{101, 29}},
+                                                    17))),
+      RendererWorkTransitionStatus::STALE_RESOURCE);
+  EXPECT_EQ(
+      slots.ReconcileWorkCompletion(Completion(oldWork, RendererCompletionState::COMPLETE, 20)),
+      RendererWorkTransitionStatus::STALE_CONTEXT);
 
   ASSERT_EQ(slots.Retire(first.handle, Context()), RendererSlotTransitionStatus::ACCEPTED);
-  ASSERT_EQ(slots.ReconcileWorkCompletion(Completion(oldWork)), RendererWorkTransitionStatus::ACCEPTED);
+  ASSERT_EQ(slots.ReconcileWorkCompletion(Completion(oldWork)),
+            RendererWorkTransitionStatus::ACCEPTED);
   ASSERT_EQ(slots.TerminalizeResource(first.handle, firstResources.primary, Context()),
             RendererSlotTransitionStatus::ACCEPTED);
 
   const auto current = slots.ReserveCurrentExecution(Resources(), Context());
   ASSERT_TRUE(current.IsAccepted());
-  EXPECT_EQ(slots.ReconcileWorkCompletion(Completion(oldWork)), RendererWorkTransitionStatus::STALE_SLOT);
+  EXPECT_EQ(slots.ReconcileWorkCompletion(Completion(oldWork)),
+            RendererWorkTransitionStatus::STALE_SLOT);
   EXPECT_TRUE(slots.Snapshot(current.handle).has_value());
 }
 
@@ -190,7 +201,8 @@ TEST(LibplaceboArchitectureTrenchCompletionTest,
   const auto pending = slots.Snapshot(reservation.handle);
   ASSERT_TRUE(pending.has_value());
   EXPECT_EQ(pending->state, RendererSlotLifecycleState::RETIRING);
-  EXPECT_EQ(slots.ReconcileWorkCompletion(Completion(work)), RendererWorkTransitionStatus::ACCEPTED);
+  EXPECT_EQ(slots.ReconcileWorkCompletion(Completion(work)),
+            RendererWorkTransitionStatus::ACCEPTED);
   EXPECT_EQ(slots.TerminalizeResource(reservation.handle, resources.primary, Context()),
             RendererSlotTransitionStatus::ACCEPTED);
   EXPECT_EQ(slots.Shutdown(), RendererSlotShutdownStatus::QUIESCENT);
@@ -233,9 +245,10 @@ TEST(LibplaceboArchitectureTrenchCompletionTest,
   const auto work = Work(slot, resource, 17);
   KODI::VIDEO::VideoColorRenderRequest color;
   const LibplaceboRenderTargetIdentity target{Context(), 7};
+  const RenderTargetContentIdentity content{target, work, 23};
   auto imported = Imported(resource);
-  const LibplaceboRenderRequest request{PresentationIdentity(), work, {&imported}, target,
-                                        ExecutionDomain(), &color};
+  const LibplaceboRenderRequest request{PresentationIdentity(), work,  {&imported}, target, content,
+                                        ExecutionDomain(),      &color};
   ASSERT_TRUE(request.IsStructurallyValid());
 
   CLibplaceboRenderCore core{{CreateRenderer, DestroyRenderer}};

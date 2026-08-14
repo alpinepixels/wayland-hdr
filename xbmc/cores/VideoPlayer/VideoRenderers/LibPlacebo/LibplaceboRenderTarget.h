@@ -56,6 +56,60 @@ struct LibplaceboRenderTargetDescriptor
   }
 };
 
+/*!
+ * Exact pixel-content lifetime within one target allocation. Target identity
+ * alone names storage only; this value names the one render work that wrote
+ * the current contents of that storage.
+ */
+struct RenderTargetContentIdentity
+{
+  LibplaceboRenderTargetIdentity target;
+  RendererWorkIdentity renderedWork;
+  uint64_t contentGeneration{};
+
+  [[nodiscard]] bool IsValid() const
+  {
+    return target.IsValid() && renderedWork.IsValid() && contentGeneration != 0;
+  }
+  [[nodiscard]] bool operator==(const RenderTargetContentIdentity& other) const
+  {
+    return target == other.target && renderedWork == other.renderedWork &&
+           contentGeneration == other.contentGeneration;
+  }
+  [[nodiscard]] bool operator!=(const RenderTargetContentIdentity& other) const
+  {
+    return !(*this == other);
+  }
+};
+
+enum class RenderTargetContentLifecycle
+{
+  NONE,
+  PROVISIONAL,
+  COMMITTED,
+  PRESENTABLE,
+  FAILED_CONTAINMENT,
+  RETIRED,
+};
+
+struct RenderTargetContentRecord
+{
+  RenderTargetContentIdentity identity;
+  VideoPictureIdentity presentation;
+  RendererCompletionState physicalCompletion{RendererCompletionState::INVALID};
+  RenderTargetContentLifecycle lifecycle{RenderTargetContentLifecycle::NONE};
+
+  [[nodiscard]] bool IsCurrent() const
+  {
+    return identity.IsValid() && lifecycle != RenderTargetContentLifecycle::NONE &&
+           lifecycle != RenderTargetContentLifecycle::RETIRED;
+  }
+  [[nodiscard]] bool IsPresentable() const
+  {
+    return lifecycle == RenderTargetContentLifecycle::PRESENTABLE;
+  }
+};
+
 /*!\brief Explicit, presently test-only, target allocation input.
  *
  * The provider issues the target generation. Callers supply neither a target
@@ -100,6 +154,9 @@ enum class LibplaceboRenderTargetStatus
   UNSUPPORTED,
   UNAVAILABLE,
   BACKEND_OR_DEVICE_LOST,
+  CONTENT_BUSY,
+  STALE_CONTENT,
+  PENDING_CONTENT,
 };
 
 /*!
@@ -159,19 +216,39 @@ public:
   [[nodiscard]] LibplaceboRenderTargetLifecycle Lifecycle() const { return m_lifecycle; }
   [[nodiscard]] uint32_t BorrowCount() const { return m_borrows; }
   [[nodiscard]] uint32_t OutstandingUseCount() const;
+  [[nodiscard]] const std::optional<RenderTargetContentRecord>& CurrentContent() const
+  {
+    return m_content;
+  }
+  [[nodiscard]] bool IsCurrentPresentableContent(
+      const VideoPictureIdentity& presentation,
+      const RenderTargetContentIdentity& content,
+      const GraphicsExecutionContextIdentity& context) const;
   [[nodiscard]] std::optional<LibplaceboRenderTargetBorrow> Borrow();
   [[nodiscard]] LibplaceboRenderTargetStatus RequestRetirement();
   [[nodiscard]] LibplaceboRenderTargetStatus Retire(const LibplaceboBackendSnapshot& backend,
                                                     void (*destroy)(pl_gpu, pl_tex*));
 
   [[nodiscard]] LibplaceboRenderTargetStatus RegisterWork(
-      const RendererWorkIdentity& work,
-      const GraphicsExecutionContextIdentity& context);
+      const RendererWorkIdentity& work, const GraphicsExecutionContextIdentity& context);
   [[nodiscard]] LibplaceboRenderTargetStatus CancelWork(
-      const RendererWorkIdentity& work,
-      const GraphicsExecutionContextIdentity& context);
+      const RendererWorkIdentity& work, const GraphicsExecutionContextIdentity& context);
   [[nodiscard]] LibplaceboRenderTargetStatus ReconcileWork(
       const RendererCompletionToken& completion);
+  [[nodiscard]] LibplaceboRenderTargetStatus ReserveContent(
+      const RenderTargetContentIdentity& content,
+      const VideoPictureIdentity& presentation,
+      const GraphicsExecutionContextIdentity& context);
+  [[nodiscard]] LibplaceboRenderTargetStatus CommitContent(
+      const RenderTargetContentIdentity& content, const GraphicsExecutionContextIdentity& context);
+  [[nodiscard]] LibplaceboRenderTargetStatus CancelContent(
+      const RenderTargetContentIdentity& content, const GraphicsExecutionContextIdentity& context);
+  [[nodiscard]] LibplaceboRenderTargetStatus MarkContentSubmission(
+      const RenderTargetContentIdentity& content,
+      bool submitted,
+      const GraphicsExecutionContextIdentity& context);
+  [[nodiscard]] LibplaceboRenderTargetStatus RetireContent(
+      const RenderTargetContentIdentity& content, const GraphicsExecutionContextIdentity& context);
 
 private:
   friend class LibplaceboRenderTargetBorrow;
@@ -188,6 +265,7 @@ private:
   LibplaceboRenderTargetLifecycle m_lifecycle{LibplaceboRenderTargetLifecycle::EMPTY};
   uint32_t m_borrows{};
   std::vector<RendererCompletionToken> m_outstandingWork;
+  std::optional<RenderTargetContentRecord> m_content;
   bool m_retirementRequested{};
 };
 

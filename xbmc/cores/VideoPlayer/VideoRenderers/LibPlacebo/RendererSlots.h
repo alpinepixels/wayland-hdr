@@ -54,6 +54,7 @@ struct RendererSlotResourceState
     RendererCompletionToken completion;
     VideoPictureIdentity presentation;
     LibplaceboRenderTargetIdentity target;
+    RenderTargetContentIdentity content;
     std::vector<PresentationResourceLease> participants;
   };
   std::vector<RenderWorkRecord> renderWork;
@@ -279,16 +280,19 @@ public:
       const RendererWorkIdentity& work,
       const VideoPictureIdentity& presentation,
       const LibplaceboRenderTargetIdentity& target,
+      const RenderTargetContentIdentity& content,
       const GraphicsExecutionContextIdentity& context);
   [[nodiscard]] RendererWorkTransitionStatus CancelRenderWork(
       const RendererWorkIdentity& work,
       const VideoPictureIdentity& presentation,
       const LibplaceboRenderTargetIdentity& target,
+      const RenderTargetContentIdentity& content,
       const GraphicsExecutionContextIdentity& context);
   [[nodiscard]] RendererWorkTransitionStatus ReconcileRenderWork(
       const RendererCompletionToken& completion,
       const VideoPictureIdentity& presentation,
-      const LibplaceboRenderTargetIdentity& target);
+      const LibplaceboRenderTargetIdentity& target,
+      const RenderTargetContentIdentity& content);
 
   [[nodiscard]] std::optional<RendererSlotSnapshot> Snapshot(
       const RendererSlotHandle& handle) const;

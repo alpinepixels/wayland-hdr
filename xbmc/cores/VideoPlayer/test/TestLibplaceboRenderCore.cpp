@@ -91,24 +91,26 @@ PresentationResourceLease Primary()
 
 LibplaceboRenderExecutionRequest ExecutionRequest()
 {
-  const GraphicsExecutionContextIdentity context{
-      GraphicsBackendType::OPENGL, GraphicsPhysicalDeviceIdentity::UNKNOWN, 41};
+  const GraphicsExecutionContextIdentity context{GraphicsBackendType::OPENGL,
+                                                 GraphicsPhysicalDeviceIdentity::UNKNOWN, 41};
   const LibplaceboExecutionDomain domain{LibplaceboExecutionDomainKind::CONTEXT_AFFINE, 41};
   static LibplaceboImportedResourceBundle imported{
-      Primary(), context, LibplaceboFrameImporterKind::SOFTWARE,
-      {{0, 16, 16}}, LibplaceboImportedResourceRetirementObligation::IMPORTER_RELEASE_REQUIRED};
+      Primary(),
+      context,
+      LibplaceboFrameImporterKind::SOFTWARE,
+      {{0, 16, 16}},
+      LibplaceboImportedResourceRetirementObligation::IMPORTER_RELEASE_REQUIRED};
   static pl_frame source{};
   static pl_frame target{};
   const RendererWorkIdentity work{{0, 5}, Primary(), 17};
-  LibplaceboRenderRequest authority{Presentation(), work, {&imported},
-                                    {context, 8}, domain, nullptr};
+  const RenderTargetContentIdentity content{{context, 8}, work, 19};
+  LibplaceboRenderRequest authority{Presentation(), work,   {&imported}, {context, 8},
+                                    content,        domain, nullptr};
   // The core only needs a qualified request. A non-null color input is
   // deliberately supplied by a static zero value for this lifetime test.
   static KODI::VIDEO::VideoColorRenderRequest color;
   authority.qualifiedColor = &color;
-  return {authority, &source, &target,
-          {context, domain,
-           LibplaceboExecutionLeaseStatus::ACCEPTED}};
+  return {authority, &source, &target, {context, domain, LibplaceboExecutionLeaseStatus::ACCEPTED}};
 }
 
 LibplaceboBackendSnapshot ReadySnapshot()

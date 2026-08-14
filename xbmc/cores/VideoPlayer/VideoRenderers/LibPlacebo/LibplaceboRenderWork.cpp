@@ -13,17 +13,25 @@ LibplaceboRenderWorkReservation CLibplaceboRenderWorkCoordinator::Reserve(
     const PresentationResourceLease& primary,
     const GraphicsExecutionContextIdentity& context)
 {
-  if (m_lastGeneration == std::numeric_limits<uint64_t>::max())
-    return {LibplaceboRenderWorkReservationStatus::GENERATION_EXHAUSTED, {}, presentation,
-            target.Descriptor().identity};
+  if (m_lastGeneration == std::numeric_limits<uint64_t>::max() ||
+      m_lastContentGeneration == std::numeric_limits<uint64_t>::max())
+    return {LibplaceboRenderWorkReservationStatus::GENERATION_EXHAUSTED,
+            {},
+            presentation,
+            target.Descriptor().identity,
+            {}};
   const auto targetIdentity = target.Descriptor().identity;
-  if (!slot.IsValid() || !presentation.IsPresentationAdmissible() ||
-      !primary.IsStructurallyValid())
-    return {LibplaceboRenderWorkReservationStatus::STALE_SOURCE, {}, presentation, targetIdentity};
+  if (!slot.IsValid() || !presentation.IsPresentationAdmissible() || !primary.IsStructurallyValid())
+    return {
+        LibplaceboRenderWorkReservationStatus::STALE_SOURCE, {}, presentation, targetIdentity, {}};
   if (targetIdentity.executionContext != context)
-    return {LibplaceboRenderWorkReservationStatus::STALE_CONTEXT, {}, presentation, targetIdentity};
+    return {
+        LibplaceboRenderWorkReservationStatus::STALE_CONTEXT, {}, presentation, targetIdentity, {}};
 
   const RendererWorkIdentity work{slot, primary, ++m_lastGeneration};
+  // Content generations are consumed even if a later pre-issue validation
+  // fails; no abandoned lifetime may ever alias a later target content.
+  const RenderTargetContentIdentity content{targetIdentity, work, ++m_lastContentGeneration};
   // Register target first, then source.  The source failure path immediately
   // cancels the sole provisional record before this call returns.
   const auto targetStatus = target.RegisterWork(work, context);
@@ -31,20 +39,54 @@ LibplaceboRenderWorkReservation CLibplaceboRenderWorkCoordinator::Reserve(
     return {targetStatus == LibplaceboRenderTargetStatus::STALE_CONTEXT
                 ? LibplaceboRenderWorkReservationStatus::STALE_CONTEXT
                 : LibplaceboRenderWorkReservationStatus::STALE_TARGET,
-            {}, presentation, targetIdentity};
-  const auto sourceStatus = slots.RegisterRenderWork(work, presentation, targetIdentity, context);
+            {},
+            presentation,
+            targetIdentity,
+            {}};
+  const auto contentStatus = target.ReserveContent(content, presentation, context);
+  if (contentStatus != LibplaceboRenderTargetStatus::SUCCESS)
+  {
+    static_cast<void>(target.CancelWork(work, context));
+    return {contentStatus == LibplaceboRenderTargetStatus::CONTENT_BUSY
+                ? LibplaceboRenderWorkReservationStatus::ADMISSION_CLOSED
+            : contentStatus == LibplaceboRenderTargetStatus::STALE_CONTEXT
+                ? LibplaceboRenderWorkReservationStatus::STALE_CONTEXT
+                : LibplaceboRenderWorkReservationStatus::STALE_TARGET,
+            {},
+            presentation,
+            targetIdentity,
+            {}};
+  }
+  const auto sourceStatus =
+      slots.RegisterRenderWork(work, presentation, targetIdentity, content, context);
   if (sourceStatus != RendererWorkTransitionStatus::ACCEPTED)
   {
+    static_cast<void>(target.CancelContent(content, context));
     static_cast<void>(target.CancelWork(work, context));
     return {sourceStatus == RendererWorkTransitionStatus::STALE_CONTEXT
                 ? LibplaceboRenderWorkReservationStatus::STALE_CONTEXT
-                : sourceStatus == RendererWorkTransitionStatus::STALE_SLOT ||
-                        sourceStatus == RendererWorkTransitionStatus::STALE_RESOURCE
-                    ? LibplaceboRenderWorkReservationStatus::STALE_SOURCE
-                    : LibplaceboRenderWorkReservationStatus::ADMISSION_CLOSED,
-            {}, presentation, targetIdentity};
+            : sourceStatus == RendererWorkTransitionStatus::STALE_SLOT ||
+                    sourceStatus == RendererWorkTransitionStatus::STALE_RESOURCE
+                ? LibplaceboRenderWorkReservationStatus::STALE_SOURCE
+                : LibplaceboRenderWorkReservationStatus::ADMISSION_CLOSED,
+            {},
+            presentation,
+            targetIdentity,
+            {}};
   }
-  return {LibplaceboRenderWorkReservationStatus::ACCEPTED, work, presentation, targetIdentity};
+  if (target.CommitContent(content, context) != LibplaceboRenderTargetStatus::SUCCESS)
+  {
+    static_cast<void>(slots.CancelRenderWork(work, presentation, targetIdentity, content, context));
+    static_cast<void>(target.CancelContent(content, context));
+    static_cast<void>(target.CancelWork(work, context));
+    return {LibplaceboRenderWorkReservationStatus::ADMISSION_CLOSED,
+            {},
+            presentation,
+            targetIdentity,
+            {}};
+  }
+  return {LibplaceboRenderWorkReservationStatus::ACCEPTED, work, presentation, targetIdentity,
+          content};
 }
 
 bool CLibplaceboRenderWorkCoordinator::ReconcileSyntheticCompletion(
@@ -53,12 +95,15 @@ bool CLibplaceboRenderWorkCoordinator::ReconcileSyntheticCompletion(
     const LibplaceboRenderWorkReservation& reservation,
     const RendererCompletionToken& completion)
 {
-  if (!reservation.IsAccepted() || completion.work != reservation.work ||
+  if (!reservation.IsAccepted() || !reservation.content.IsValid() ||
+      completion.work != reservation.work ||
       completion.executionContext != reservation.target.executionContext ||
       completion.state != RendererCompletionState::COMPLETE)
     return false;
-  if (slots.ReconcileRenderWork(completion, reservation.presentation, reservation.target) !=
-      RendererWorkTransitionStatus::ACCEPTED)
+  if (!target.CurrentContent() || target.CurrentContent()->identity != reservation.content)
+    return false;
+  if (slots.ReconcileRenderWork(completion, reservation.presentation, reservation.target,
+                                reservation.content) != RendererWorkTransitionStatus::ACCEPTED)
     return false;
   return target.ReconcileWork(completion) == LibplaceboRenderTargetStatus::SUCCESS;
 }

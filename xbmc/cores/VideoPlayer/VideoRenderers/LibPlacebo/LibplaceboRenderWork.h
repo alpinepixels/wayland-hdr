@@ -20,14 +20,17 @@ enum class LibplaceboRenderWorkReservationStatus
 
 struct LibplaceboRenderWorkReservation
 {
-  LibplaceboRenderWorkReservationStatus status{LibplaceboRenderWorkReservationStatus::ADMISSION_CLOSED};
+  LibplaceboRenderWorkReservationStatus status{
+      LibplaceboRenderWorkReservationStatus::ADMISSION_CLOSED};
   RendererWorkIdentity work;
   VideoPictureIdentity presentation;
   LibplaceboRenderTargetIdentity target;
+  RenderTargetContentIdentity content;
 
   [[nodiscard]] bool IsAccepted() const
   {
-    return status == LibplaceboRenderWorkReservationStatus::ACCEPTED && work.IsValid();
+    return status == LibplaceboRenderWorkReservationStatus::ACCEPTED && work.IsValid() &&
+           content.IsValid() && content.renderedWork == work && content.target == target;
   }
 };
 
@@ -39,6 +42,15 @@ struct LibplaceboRenderWorkReservation
 class CLibplaceboRenderWorkCoordinator
 {
 public:
+  // Deterministic ownership-test seam. Production uses the zero defaults and
+  // never manufactures either generation from presentation or target facts.
+  explicit CLibplaceboRenderWorkCoordinator(uint64_t lastWorkGeneration = 0,
+                                            uint64_t lastContentGeneration = 1)
+    : m_lastGeneration(lastWorkGeneration),
+      m_lastContentGeneration(lastContentGeneration)
+  {
+  }
+
   [[nodiscard]] LibplaceboRenderWorkReservation Reserve(
       CLibplaceboRendererSlots& slots,
       LibplaceboRenderTargetResource& target,
@@ -55,5 +67,6 @@ public:
 
 private:
   uint64_t m_lastGeneration{};
+  uint64_t m_lastContentGeneration{1};
 };
 } // namespace KODI::VIDEO::LIBPLACEBO

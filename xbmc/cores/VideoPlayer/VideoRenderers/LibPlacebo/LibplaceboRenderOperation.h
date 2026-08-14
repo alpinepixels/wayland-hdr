@@ -5,12 +5,11 @@
 
 #pragma once
 
-#include "LibplaceboImportedResource.h"
 #include "LibplaceboExecutionDomain.h"
+#include "LibplaceboImportedResource.h"
 #include "LibplaceboOperation.h"
 #include "LibplaceboRenderTarget.h"
 #include "RendererCompletion.h"
-
 #include "cores/VideoPlayer/VideoColorRenderRequest.h"
 
 #include <optional>
@@ -26,12 +25,14 @@ struct LibplaceboRenderRequest
   RendererWorkIdentity work;
   std::vector<const LibplaceboImportedResourceBundle*> importedResources;
   LibplaceboRenderTargetIdentity target;
+  RenderTargetContentIdentity content;
   LibplaceboExecutionDomain executionDomain;
   const KODI::VIDEO::VideoColorRenderRequest* qualifiedColor{};
 
   [[nodiscard]] bool IsStructurallyValid() const
   {
     if (!presentationIdentity.IsPresentationAdmissible() || !work.IsValid() || !target.IsValid() ||
+        !content.IsValid() || content.target != target || content.renderedWork != work ||
         !executionDomain.IsValid() || qualifiedColor == nullptr || importedResources.empty())
       return false;
 
