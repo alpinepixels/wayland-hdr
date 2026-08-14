@@ -31,6 +31,8 @@ if(TARGET ${APP_NAME_LC}::LibPlacebo)
                       LibPlacebo/LibplaceboRenderExecutor.cpp
                       LibPlacebo/LibplaceboRenderTarget.cpp
                       LibPlacebo/LibplaceboRenderWork.cpp
+                      LibPlacebo/LibplaceboPresenter.cpp
+                      LibPlacebo/LibplaceboPresentationLayout.cpp
                       LibPlacebo/LibPlaceboUtils.cpp
                       LibPlacebo/LibplaceboSourceFrameBuilder.cpp
                       LibPlacebo/LibplaceboSourceFrameDescription.cpp
@@ -49,6 +51,7 @@ if(TARGET ${APP_NAME_LC}::LibPlacebo)
                       LibPlacebo/LibplaceboImportedResource.h
                       LibPlacebo/LibplaceboOperation.h
                       LibPlacebo/LibplaceboPresenter.h
+                      LibPlacebo/LibplaceboPresentationLayout.h
                       LibPlacebo/LibplaceboRenderCore.h
                       LibPlacebo/LibplaceboRenderExecutor.h
                       LibPlacebo/LibplaceboRenderOperation.h
@@ -70,9 +73,11 @@ endif()
 
 if(TARGET ${APP_NAME_LC}::LibPlacebo AND TARGET ${APP_NAME_LC}::OpenGl)
   list(APPEND SOURCES LibPlacebo/OpenGLLibplaceboBackend.cpp
-                      LibPlacebo/OpenGLLibplaceboRenderTargetProvider.cpp)
+                      LibPlacebo/OpenGLLibplaceboRenderTargetProvider.cpp
+                      LibPlacebo/OpenGLLibplaceboPresenter.cpp)
   list(APPEND HEADERS LibPlacebo/OpenGLLibplaceboBackend.h
-                      LibPlacebo/OpenGLLibplaceboRenderTargetProvider.h)
+                      LibPlacebo/OpenGLLibplaceboRenderTargetProvider.h
+                      LibPlacebo/OpenGLLibplaceboPresenter.h)
 endif()
 
 if(CORE_SYSTEM_NAME STREQUAL windows OR CORE_SYSTEM_NAME STREQUAL windowsstore)

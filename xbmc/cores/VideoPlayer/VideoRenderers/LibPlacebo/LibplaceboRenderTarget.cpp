@@ -14,6 +14,16 @@ bool SamePresentationIdentity(const VideoPictureIdentity& left, const VideoPictu
 }
 } // namespace
 
+bool TargetRenderUseRecord::IsExactFor(const RendererWorkIdentity& expectedWork,
+                                       const RenderTargetContentIdentity& expectedContent,
+                                       const VideoPictureIdentity& expectedPresentation,
+                                       const GraphicsExecutionContextIdentity& context) const
+{
+  return work == expectedWork && content == expectedContent &&
+         SamePresentationIdentity(presentation, expectedPresentation) &&
+         completion.executionContext == context && completion.work == expectedWork;
+}
+
 LibplaceboRenderTargetBorrow::LibplaceboRenderTargetBorrow(LibplaceboRenderTargetResource& resource,
                                                            LibplaceboRenderTargetView view)
   : m_resource(&resource),
@@ -108,10 +118,26 @@ uint32_t LibplaceboRenderTargetResource::OutstandingUseCount() const
 {
   return static_cast<uint32_t>(
       std::count_if(m_outstandingWork.begin(), m_outstandingWork.end(), [](const auto& work)
-                    { return work.state != RendererCompletionState::COMPLETE; }));
+                    { return work.completion.state != RendererCompletionState::COMPLETE; }) +
+      std::count_if(m_presenterUses.begin(), m_presenterUses.end(), [](const auto& use)
+                    { return use.physicalCompletion != RendererCompletionState::COMPLETE; }));
+}
+uint32_t LibplaceboRenderTargetResource::PendingPresenterUseCount() const
+{
+  return static_cast<uint32_t>(
+      std::count_if(m_presenterUses.begin(), m_presenterUses.end(), [](const auto& use)
+                    { return use.physicalCompletion != RendererCompletionState::COMPLETE; }));
 }
 LibplaceboRenderTargetStatus LibplaceboRenderTargetResource::RegisterWork(
     const RendererWorkIdentity& work, const GraphicsExecutionContextIdentity& context)
+{
+  return RegisterWork(work, {}, {}, context);
+}
+LibplaceboRenderTargetStatus LibplaceboRenderTargetResource::RegisterWork(
+    const RendererWorkIdentity& work,
+    const RenderTargetContentIdentity& content,
+    const VideoPictureIdentity& presentation,
+    const GraphicsExecutionContextIdentity& context)
 {
   if (!work.IsValid() || context != m_descriptor.identity.executionContext)
     return LibplaceboRenderTargetStatus::STALE_CONTEXT;
@@ -120,7 +146,12 @@ LibplaceboRenderTargetStatus LibplaceboRenderTargetResource::RegisterWork(
   if (std::any_of(m_outstandingWork.begin(), m_outstandingWork.end(),
                   [&work](const auto& value) { return value.work == work; }))
     return LibplaceboRenderTargetStatus::INVALID_STATE;
-  m_outstandingWork.push_back({context, work, RendererCompletionState::PENDING});
+  if (content.IsValid() &&
+      (content.target != m_descriptor.identity || content.renderedWork != work ||
+       !presentation.IsPresentationAdmissible()))
+    return LibplaceboRenderTargetStatus::STALE_CONTENT;
+  m_outstandingWork.push_back(
+      {work, content, presentation, {context, work, RendererCompletionState::PENDING}});
   return LibplaceboRenderTargetStatus::SUCCESS;
 }
 LibplaceboRenderTargetStatus LibplaceboRenderTargetResource::CancelWork(
@@ -132,7 +163,7 @@ LibplaceboRenderTargetStatus LibplaceboRenderTargetResource::CancelWork(
                                  [&work](const auto& value) { return value.work == work; });
   if (item == m_outstandingWork.end())
     return LibplaceboRenderTargetStatus::STALE_TARGET;
-  if (item->state != RendererCompletionState::PENDING)
+  if (item->completion.state != RendererCompletionState::PENDING)
     return LibplaceboRenderTargetStatus::INVALID_STATE;
   m_outstandingWork.erase(item);
   return LibplaceboRenderTargetStatus::SUCCESS;
@@ -148,11 +179,11 @@ LibplaceboRenderTargetStatus LibplaceboRenderTargetResource::ReconcileWork(
                    [&completion](const auto& value) { return value.work == completion.work; });
   if (item == m_outstandingWork.end())
     return LibplaceboRenderTargetStatus::STALE_TARGET;
-  if (item->state == RendererCompletionState::COMPLETE)
+  if (item->completion.state == RendererCompletionState::COMPLETE)
     return LibplaceboRenderTargetStatus::INVALID_STATE;
   if (completion.state == RendererCompletionState::COMPLETE)
   {
-    *item = completion;
+    item->completion = completion;
     if (m_content && m_content->identity.renderedWork == completion.work)
       m_content->physicalCompletion = RendererCompletionState::COMPLETE;
     return LibplaceboRenderTargetStatus::SUCCESS;
@@ -235,10 +266,100 @@ LibplaceboRenderTargetStatus LibplaceboRenderTargetResource::RetireContent(
   const auto work =
       std::find_if(m_outstandingWork.begin(), m_outstandingWork.end(),
                    [&content](const auto& value) { return value.work == content.renderedWork; });
-  if (work == m_outstandingWork.end() || work->state != RendererCompletionState::COMPLETE)
+  if (work == m_outstandingWork.end() || work->completion.state != RendererCompletionState::COMPLETE)
     return LibplaceboRenderTargetStatus::PENDING_CONTENT;
   m_content->lifecycle = RenderTargetContentLifecycle::RETIRED;
   m_content.reset();
+  return LibplaceboRenderTargetStatus::SUCCESS;
+}
+
+bool LibplaceboRenderTargetResource::HasOutstandingRenderUse(
+    const RendererWorkIdentity& work,
+    const RenderTargetContentIdentity& content,
+    const VideoPictureIdentity& presentation,
+    const GraphicsExecutionContextIdentity& context) const
+{
+  return std::any_of(m_outstandingWork.begin(), m_outstandingWork.end(),
+                     [&](const auto& value)
+                     { return value.IsExactFor(work, content, presentation, context); });
+}
+
+LibplaceboRenderTargetStatus LibplaceboRenderTargetResource::ReservePresentationUse(
+    const RendererPresentationUseIdentity& use)
+{
+  if (!use.IsValid() || use.target != m_descriptor.identity)
+    return LibplaceboRenderTargetStatus::STALE_TARGET;
+  if (m_lifecycle != LibplaceboRenderTargetLifecycle::ACTIVE)
+    return LibplaceboRenderTargetStatus::INVALID_STATE;
+  if (!m_content || m_content->identity != use.content ||
+      !SamePresentationIdentity(m_content->presentation, use.presentation) ||
+      m_content->lifecycle != RenderTargetContentLifecycle::PRESENTABLE ||
+      !HasOutstandingRenderUse(use.renderedWork, use.content, use.presentation, use.executionContext))
+    return LibplaceboRenderTargetStatus::STALE_CONTENT;
+  if (std::any_of(m_presenterUses.begin(), m_presenterUses.end(),
+                  [&](const auto& item) { return item.identity == use; }))
+    return LibplaceboRenderTargetStatus::INVALID_STATE;
+  m_content->lifecycle = RenderTargetContentLifecycle::PRESENTATION_RESERVED;
+  m_presenterUses.push_back({use, RendererPresentationUseLifecycle::PROVISIONAL,
+                             RendererCompletionState::PENDING});
+  return LibplaceboRenderTargetStatus::SUCCESS;
+}
+
+LibplaceboRenderTargetStatus LibplaceboRenderTargetResource::CancelPresentationUse(
+    const RendererPresentationUseIdentity& use)
+{
+  const auto item = std::find_if(m_presenterUses.begin(), m_presenterUses.end(),
+                                 [&](const auto& value) { return value.identity == use; });
+  if (item == m_presenterUses.end())
+    return LibplaceboRenderTargetStatus::STALE_CONTENT;
+  if (item->lifecycle != RendererPresentationUseLifecycle::PROVISIONAL)
+    return LibplaceboRenderTargetStatus::INVALID_STATE;
+  if (!m_content || m_content->identity != use.content ||
+      m_content->lifecycle != RenderTargetContentLifecycle::PRESENTATION_RESERVED)
+    return LibplaceboRenderTargetStatus::STALE_CONTENT;
+  m_content->lifecycle = RenderTargetContentLifecycle::PRESENTABLE;
+  m_presenterUses.erase(item);
+  return LibplaceboRenderTargetStatus::SUCCESS;
+}
+
+LibplaceboRenderTargetStatus LibplaceboRenderTargetResource::SubmitPresentationUse(
+    const RendererPresentationUseIdentity& use, bool submitted)
+{
+  const auto item = std::find_if(m_presenterUses.begin(), m_presenterUses.end(),
+                                 [&](const auto& value) { return value.identity == use; });
+  if (item == m_presenterUses.end())
+    return LibplaceboRenderTargetStatus::STALE_CONTENT;
+  if (item->lifecycle != RendererPresentationUseLifecycle::PROVISIONAL || !m_content ||
+      m_content->identity != use.content ||
+      m_content->lifecycle != RenderTargetContentLifecycle::PRESENTATION_RESERVED)
+    return LibplaceboRenderTargetStatus::INVALID_STATE;
+  item->lifecycle = submitted ? RendererPresentationUseLifecycle::PENDING
+                              : RendererPresentationUseLifecycle::FAILED_CONTAINMENT;
+  // This is consumption, never physical retirement. The exact C/W/P records
+  // remain available through outstanding target uses until S10 reconciles them.
+  m_content.reset();
+  return LibplaceboRenderTargetStatus::SUCCESS;
+}
+
+LibplaceboRenderTargetStatus LibplaceboRenderTargetResource::ReconcilePresentationUse(
+    const RendererPresentationCompletionToken& completion)
+{
+  if (!completion.IsValid() || completion.executionContext != m_descriptor.identity.executionContext)
+    return LibplaceboRenderTargetStatus::STALE_CONTEXT;
+  const auto item = std::find_if(m_presenterUses.begin(), m_presenterUses.end(),
+                                 [&](const auto& value) { return value.identity == completion.use; });
+  if (item == m_presenterUses.end())
+    return LibplaceboRenderTargetStatus::STALE_CONTENT;
+  if (item->physicalCompletion == RendererCompletionState::COMPLETE)
+    return LibplaceboRenderTargetStatus::INVALID_STATE;
+  if (completion.state != RendererCompletionState::COMPLETE)
+    return completion.state == RendererCompletionState::PENDING
+               ? LibplaceboRenderTargetStatus::PENDING_BORROW
+               : LibplaceboRenderTargetStatus::BACKEND_OR_DEVICE_LOST;
+  item->physicalCompletion = RendererCompletionState::COMPLETE;
+  item->lifecycle = RendererPresentationUseLifecycle::COMPLETE;
+  // Exact terminal reconciliation is the sole permitted pruning boundary.
+  m_presenterUses.erase(item);
   return LibplaceboRenderTargetStatus::SUCCESS;
 }
 } // namespace KODI::VIDEO::LIBPLACEBO

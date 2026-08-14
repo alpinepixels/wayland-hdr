@@ -1,0 +1,248 @@
+/* Copyright (C) 2026 Team Kodi. SPDX-License-Identifier: GPL-2.0-or-later */
+#include "OpenGLLibplaceboPresenter.h"
+
+#include "system_gl.h"
+
+#include <array>
+#include <utility>
+
+namespace KODI::VIDEO::LIBPLACEBO
+{
+namespace
+{
+class COpenGLPresenterStateGuard
+{
+public:
+  COpenGLPresenterStateGuard()
+  {
+    glGetIntegerv(GL_CURRENT_PROGRAM, &m_program);
+    glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &m_vao);
+    glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &m_arrayBuffer);
+    glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &m_elementBuffer);
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &m_readFramebuffer);
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &m_drawFramebuffer);
+    glGetIntegerv(GL_VIEWPORT, m_viewport.data());
+    glGetIntegerv(GL_SCISSOR_BOX, m_scissorBox.data());
+    glGetIntegerv(GL_ACTIVE_TEXTURE, &m_activeTexture);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_texture2D);
+    glGetIntegerv(GL_BLEND_SRC_RGB, &m_blendSrcRgb);
+    glGetIntegerv(GL_BLEND_DST_RGB, &m_blendDstRgb);
+    glGetIntegerv(GL_BLEND_SRC_ALPHA, &m_blendSrcAlpha);
+    glGetIntegerv(GL_BLEND_DST_ALPHA, &m_blendDstAlpha);
+    glGetIntegerv(GL_BLEND_EQUATION_RGB, &m_blendEquationRgb);
+    glGetIntegerv(GL_BLEND_EQUATION_ALPHA, &m_blendEquationAlpha);
+    glGetBooleanv(GL_COLOR_WRITEMASK, m_colorMask.data());
+    glGetBooleanv(GL_DEPTH_WRITEMASK, &m_depthMask);
+    glGetIntegerv(GL_DEPTH_FUNC, &m_depthFunc);
+    m_scissor = glIsEnabled(GL_SCISSOR_TEST);
+    m_blend = glIsEnabled(GL_BLEND);
+    m_depth = glIsEnabled(GL_DEPTH_TEST);
+    m_cull = glIsEnabled(GL_CULL_FACE);
+    m_framebufferSrgb = glIsEnabled(GL_FRAMEBUFFER_SRGB);
+  }
+  ~COpenGLPresenterStateGuard()
+  {
+    glUseProgram(m_program);
+    glBindVertexArray(m_vao);
+    glBindBuffer(GL_ARRAY_BUFFER, m_arrayBuffer);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, m_elementBuffer);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, m_readFramebuffer);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, m_drawFramebuffer);
+    glViewport(m_viewport[0], m_viewport[1], m_viewport[2], m_viewport[3]);
+    glScissor(m_scissorBox[0], m_scissorBox[1], m_scissorBox[2], m_scissorBox[3]);
+    SetEnabled(GL_SCISSOR_TEST, m_scissor);
+    glActiveTexture(m_activeTexture);
+    glBindTexture(GL_TEXTURE_2D, m_texture2D);
+    glBlendFuncSeparate(m_blendSrcRgb, m_blendDstRgb, m_blendSrcAlpha, m_blendDstAlpha);
+    glBlendEquationSeparate(m_blendEquationRgb, m_blendEquationAlpha);
+    SetEnabled(GL_BLEND, m_blend);
+    glColorMask(m_colorMask[0], m_colorMask[1], m_colorMask[2], m_colorMask[3]);
+    glDepthMask(m_depthMask);
+    glDepthFunc(m_depthFunc);
+    SetEnabled(GL_DEPTH_TEST, m_depth);
+    SetEnabled(GL_CULL_FACE, m_cull);
+    SetEnabled(GL_FRAMEBUFFER_SRGB, m_framebufferSrgb);
+  }
+
+private:
+  static void SetEnabled(GLenum capability, GLboolean enabled)
+  {
+    if (enabled)
+      glEnable(capability);
+    else
+      glDisable(capability);
+  }
+  GLint m_program{}, m_vao{}, m_arrayBuffer{}, m_elementBuffer{}, m_readFramebuffer{},
+      m_drawFramebuffer{}, m_activeTexture{}, m_texture2D{}, m_blendSrcRgb{}, m_blendDstRgb{},
+      m_blendSrcAlpha{}, m_blendDstAlpha{}, m_blendEquationRgb{}, m_blendEquationAlpha{},
+      m_depthFunc{};
+  std::array<GLint, 4> m_viewport{}, m_scissorBox{};
+  std::array<GLboolean, 4> m_colorMask{};
+  GLboolean m_depthMask{};
+  GLboolean m_scissor{}, m_blend{}, m_depth{}, m_cull{}, m_framebufferSrgb{};
+};
+
+GLuint Compile(GLenum type, const char* source)
+{
+  const GLuint shader = glCreateShader(type);
+  glShaderSource(shader, 1, &source, nullptr);
+  glCompileShader(shader);
+  GLint ok{};
+  glGetShaderiv(shader, GL_COMPILE_STATUS, &ok);
+  if (!ok)
+  {
+    glDeleteShader(shader);
+    return 0;
+  }
+  return shader;
+}
+} // namespace
+
+COpenGLLibplaceboPresenter::COpenGLLibplaceboPresenter(
+    CLibplaceboPresentationCoordinator& coordinator,
+    const ILibplaceboBackend& backend,
+    OpenGLLibplaceboPresenterApi api)
+  : m_coordinator(coordinator),
+    m_backend(backend),
+    m_api(api)
+{
+  if (!m_api.draw)
+    m_api.draw = DrawTexturedQuad;
+}
+
+LibplaceboPresentationResult COpenGLLibplaceboPresenter::Present(
+    const LibplaceboPresentationRequest& request)
+{
+  if (!request.IsExact())
+    return {request.work, LibplaceboOperationStatus::INVALID_REQUEST, std::nullopt, std::nullopt};
+  if (!request.layoutOwner->IsCurrent(*request.layout))
+  {
+    const auto& current = request.layoutOwner->Current();
+    return {request.work,
+            current && current->surface != request.layout->surface
+                ? LibplaceboOperationStatus::STALE_SURFACE
+                : LibplaceboOperationStatus::STALE_LAYOUT,
+            std::nullopt, std::nullopt};
+  }
+  if (!request.authorizationValidator->IsCurrent(request.layout->authorization))
+    return {request.work, LibplaceboOperationStatus::PRESENTATION_REVOKED, std::nullopt,
+            std::nullopt};
+  auto* target = request.targetBorrow->Resource();
+  if (!target || !target->IsCurrentPresentableContent(request.presentation, request.content,
+                                                      request.target.executionContext))
+    return {request.work, LibplaceboOperationStatus::STALE_TARGET, std::nullopt, std::nullopt};
+
+  const auto reservation = m_coordinator.Reserve(*target, request);
+  if (!reservation.IsAccepted())
+    return {request.work, reservation.status, std::nullopt, std::nullopt};
+
+  const auto backend = m_backend.Snapshot();
+  if (!backend.IsReady() || backend.executionContext != request.target.executionContext ||
+      backend.executionDomain != request.executionDomain)
+  {
+    static_cast<void>(m_coordinator.Cancel(*target, reservation.use));
+    return {request.work, LibplaceboOperationStatus::STALE_CONTEXT, std::nullopt, std::nullopt};
+  }
+  unsigned int textureTarget{}, framebuffer{};
+  int internalFormat{};
+  const unsigned int texture =
+      m_api.unwrap ? m_api.unwrap(backend.gpu, request.targetBorrow->View().texture, &textureTarget,
+                                  &internalFormat, &framebuffer)
+                   : 0;
+  if (!texture || textureTarget != GL_TEXTURE_2D || !m_api.draw)
+  {
+    static_cast<void>(m_coordinator.Cancel(*target, reservation.use));
+    return {request.work, LibplaceboOperationStatus::BACKEND_ERROR, std::nullopt, std::nullopt};
+  }
+  const bool issued = m_api.draw({texture, textureTarget, internalFormat, framebuffer}, *request.layout);
+  const auto submit = m_coordinator.Submit(*target, reservation.use, issued);
+  return {request.work,
+          submit,
+          std::nullopt,
+          reservation.use};
+}
+
+bool COpenGLLibplaceboPresenter::DrawTexturedQuad(
+    const OpenGLLibplaceboNativeTarget& target, const LibplaceboPresentationLayoutSnapshot& layout)
+{
+  if (!target.texture || target.textureTarget != GL_TEXTURE_2D || !layout.IsStructurallyValid())
+    return false;
+  COpenGLPresenterStateGuard guard;
+  constexpr const char* vertexSource =
+      "#version 150\n"
+      "in vec2 a_position; in vec2 a_texcoord; out vec2 v_texcoord;\n"
+      "void main() { gl_Position = vec4(a_position, 0.0, 1.0); v_texcoord = a_texcoord; }\n";
+  constexpr const char* fragmentSource =
+      "#version 150\n"
+      "uniform sampler2D u_texture; in vec2 v_texcoord; out vec4 out_color;\n"
+      "void main() { out_color = texture(u_texture, v_texcoord); }\n";
+  const GLuint vertex = Compile(GL_VERTEX_SHADER, vertexSource);
+  const GLuint fragment = Compile(GL_FRAGMENT_SHADER, fragmentSource);
+  if (!vertex || !fragment)
+  {
+    if (vertex) glDeleteShader(vertex);
+    if (fragment) glDeleteShader(fragment);
+    return false;
+  }
+  const GLuint program = glCreateProgram();
+  glAttachShader(program, vertex);
+  glAttachShader(program, fragment);
+  glBindAttribLocation(program, 0, "a_position");
+  glBindAttribLocation(program, 1, "a_texcoord");
+  glLinkProgram(program);
+  GLint linked{};
+  glGetProgramiv(program, GL_LINK_STATUS, &linked);
+  glDeleteShader(vertex);
+  glDeleteShader(fragment);
+  if (!linked)
+  {
+    glDeleteProgram(program);
+    return false;
+  }
+  std::array<float, 16> vertices{};
+  for (unsigned int i = 0; i < 4; ++i)
+  {
+    vertices[i * 4] = 2.0F * layout.destination[i].x / layout.backbufferPixelWidth - 1.0F;
+    vertices[i * 4 + 1] = 2.0F * layout.destination[i].y / layout.backbufferPixelHeight - 1.0F;
+  }
+  vertices[2] = 0.0F; vertices[3] = 0.0F;
+  vertices[6] = 1.0F; vertices[7] = 0.0F;
+  vertices[10] = 1.0F; vertices[11] = 1.0F;
+  vertices[14] = 0.0F; vertices[15] = 1.0F;
+  GLuint vao{}, vbo{}, ebo{};
+  constexpr std::array<GLubyte, 4> indices{0, 1, 3, 2};
+  glGenVertexArrays(1, &vao);
+  glGenBuffers(1, &vbo);
+  glGenBuffers(1, &ebo);
+  glBindVertexArray(vao);
+  glBindBuffer(GL_ARRAY_BUFFER, vbo);
+  glBufferData(GL_ARRAY_BUFFER, sizeof(vertices), vertices.data(), GL_STREAM_DRAW);
+  glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ebo);
+  glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(indices), indices.data(), GL_STREAM_DRAW);
+  glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), nullptr);
+  glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float),
+                        reinterpret_cast<const void*>(2 * sizeof(float)));
+  glEnableVertexAttribArray(0);
+  glEnableVertexAttribArray(1);
+  glViewport(0, 0, layout.backbufferPixelWidth, layout.backbufferPixelHeight);
+  glDisable(GL_SCISSOR_TEST);
+  glDisable(GL_BLEND);
+  glDisable(GL_DEPTH_TEST);
+  glDisable(GL_CULL_FACE);
+  glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+  glActiveTexture(GL_TEXTURE0);
+  glBindTexture(GL_TEXTURE_2D, target.texture);
+  const GLint filter = layout.sampling == LibplaceboPresentationSampling::NEAREST ? GL_NEAREST : GL_LINEAR;
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+  glUseProgram(program);
+  glUniform1i(glGetUniformLocation(program, "u_texture"), 0);
+  glDrawElements(GL_TRIANGLE_STRIP, 4, GL_UNSIGNED_BYTE, nullptr);
+  const bool ok = glGetError() == GL_NO_ERROR;
+  glDeleteBuffers(1, &vbo);
+  glDeleteBuffers(1, &ebo);
+  glDeleteVertexArrays(1, &vao);
+  glDeleteProgram(program);
+  return ok;
+}
+} // namespace KODI::VIDEO::LIBPLACEBO

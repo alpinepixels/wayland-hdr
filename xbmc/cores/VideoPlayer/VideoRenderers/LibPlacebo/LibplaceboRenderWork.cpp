@@ -34,7 +34,7 @@ LibplaceboRenderWorkReservation CLibplaceboRenderWorkCoordinator::Reserve(
   const RenderTargetContentIdentity content{targetIdentity, work, ++m_lastContentGeneration};
   // Register target first, then source.  The source failure path immediately
   // cancels the sole provisional record before this call returns.
-  const auto targetStatus = target.RegisterWork(work, context);
+  const auto targetStatus = target.RegisterWork(work, content, presentation, context);
   if (targetStatus != LibplaceboRenderTargetStatus::SUCCESS)
     return {targetStatus == LibplaceboRenderTargetStatus::STALE_CONTEXT
                 ? LibplaceboRenderWorkReservationStatus::STALE_CONTEXT
@@ -100,7 +100,8 @@ bool CLibplaceboRenderWorkCoordinator::ReconcileSyntheticCompletion(
       completion.executionContext != reservation.target.executionContext ||
       completion.state != RendererCompletionState::COMPLETE)
     return false;
-  if (!target.CurrentContent() || target.CurrentContent()->identity != reservation.content)
+  if (!target.HasOutstandingRenderUse(reservation.work, reservation.content, reservation.presentation,
+                                     reservation.target.executionContext))
     return false;
   if (slots.ReconcileRenderWork(completion, reservation.presentation, reservation.target,
                                 reservation.content) != RendererWorkTransitionStatus::ACCEPTED)

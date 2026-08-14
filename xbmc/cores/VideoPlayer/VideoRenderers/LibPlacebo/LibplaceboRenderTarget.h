@@ -12,6 +12,7 @@
 #include <memory>
 #include <optional>
 #include <utility>
+#include <vector>
 
 namespace KODI::VIDEO::LIBPLACEBO
 {
@@ -88,6 +89,7 @@ enum class RenderTargetContentLifecycle
   PROVISIONAL,
   COMMITTED,
   PRESENTABLE,
+  PRESENTATION_RESERVED,
   FAILED_CONTAINMENT,
   RETIRED,
 };
@@ -108,6 +110,83 @@ struct RenderTargetContentRecord
   {
     return lifecycle == RenderTargetContentLifecycle::PRESENTABLE;
   }
+};
+
+/*!
+ * Exact presentation operation consuming one current target-content lifetime.
+ * The generation is independent of all nested lifetimes and is allocated only
+ * by the standalone presenter coordinator.
+ */
+struct RendererPresentationUseIdentity
+{
+  VideoPictureIdentity presentation;
+  RendererWorkIdentity renderedWork;
+  RenderTargetContentIdentity content;
+  LibplaceboRenderTargetIdentity target;
+  GraphicsExecutionContextIdentity executionContext;
+  uint64_t presentationUseGeneration{};
+
+  [[nodiscard]] bool IsValid() const
+  {
+    return presentation.IsPresentationAdmissible() && renderedWork.IsValid() && content.IsValid() &&
+           target.IsValid() && executionContext.IsValid() && presentationUseGeneration != 0 &&
+           content.target == target && content.renderedWork == renderedWork &&
+           target.executionContext == executionContext;
+  }
+  [[nodiscard]] bool operator==(const RendererPresentationUseIdentity& other) const
+  {
+    return presentation.epoch == other.presentation.epoch &&
+           presentation.sequence == other.presentation.sequence &&
+           presentation.timelineGeneration == other.presentation.timelineGeneration &&
+           renderedWork == other.renderedWork && content == other.content && target == other.target &&
+           executionContext == other.executionContext &&
+           presentationUseGeneration == other.presentationUseGeneration;
+  }
+  [[nodiscard]] bool operator!=(const RendererPresentationUseIdentity& other) const
+  {
+    return !(*this == other);
+  }
+};
+
+enum class RendererPresentationUseLifecycle
+{
+  PROVISIONAL,
+  PENDING,
+  FAILED_CONTAINMENT,
+  COMPLETE,
+};
+
+struct RendererPresentationCompletionToken
+{
+  GraphicsExecutionContextIdentity executionContext;
+  RendererPresentationUseIdentity use;
+  RendererCompletionState state{RendererCompletionState::INVALID};
+
+  [[nodiscard]] bool IsValid() const
+  {
+    return executionContext.IsValid() && use.IsValid() && state != RendererCompletionState::INVALID &&
+           executionContext == use.executionContext;
+  }
+};
+
+struct TargetRenderUseRecord
+{
+  RendererWorkIdentity work;
+  RenderTargetContentIdentity content;
+  VideoPictureIdentity presentation;
+  RendererCompletionToken completion;
+
+  [[nodiscard]] bool IsExactFor(const RendererWorkIdentity& expectedWork,
+                                const RenderTargetContentIdentity& expectedContent,
+                                const VideoPictureIdentity& expectedPresentation,
+                                const GraphicsExecutionContextIdentity& context) const;
+};
+
+struct TargetPresenterUseRecord
+{
+  RendererPresentationUseIdentity identity;
+  RendererPresentationUseLifecycle lifecycle{RendererPresentationUseLifecycle::PROVISIONAL};
+  RendererCompletionState physicalCompletion{RendererCompletionState::PENDING};
 };
 
 /*!\brief Explicit, presently test-only, target allocation input.
@@ -188,6 +267,7 @@ public:
 
   [[nodiscard]] bool IsValid() const { return m_resource != nullptr; }
   [[nodiscard]] const LibplaceboRenderTargetView& View() const { return m_view; }
+  [[nodiscard]] LibplaceboRenderTargetResource* Resource() const { return m_resource; }
   void Reset();
 
 private:
@@ -216,6 +296,7 @@ public:
   [[nodiscard]] LibplaceboRenderTargetLifecycle Lifecycle() const { return m_lifecycle; }
   [[nodiscard]] uint32_t BorrowCount() const { return m_borrows; }
   [[nodiscard]] uint32_t OutstandingUseCount() const;
+  [[nodiscard]] uint32_t PendingPresenterUseCount() const;
   [[nodiscard]] const std::optional<RenderTargetContentRecord>& CurrentContent() const
   {
     return m_content;
@@ -231,6 +312,11 @@ public:
 
   [[nodiscard]] LibplaceboRenderTargetStatus RegisterWork(
       const RendererWorkIdentity& work, const GraphicsExecutionContextIdentity& context);
+  [[nodiscard]] LibplaceboRenderTargetStatus RegisterWork(
+      const RendererWorkIdentity& work,
+      const RenderTargetContentIdentity& content,
+      const VideoPictureIdentity& presentation,
+      const GraphicsExecutionContextIdentity& context);
   [[nodiscard]] LibplaceboRenderTargetStatus CancelWork(
       const RendererWorkIdentity& work, const GraphicsExecutionContextIdentity& context);
   [[nodiscard]] LibplaceboRenderTargetStatus ReconcileWork(
@@ -249,6 +335,19 @@ public:
       const GraphicsExecutionContextIdentity& context);
   [[nodiscard]] LibplaceboRenderTargetStatus RetireContent(
       const RenderTargetContentIdentity& content, const GraphicsExecutionContextIdentity& context);
+  [[nodiscard]] bool HasOutstandingRenderUse(
+      const RendererWorkIdentity& work,
+      const RenderTargetContentIdentity& content,
+      const VideoPictureIdentity& presentation,
+      const GraphicsExecutionContextIdentity& context) const;
+  [[nodiscard]] LibplaceboRenderTargetStatus ReservePresentationUse(
+      const RendererPresentationUseIdentity& use);
+  [[nodiscard]] LibplaceboRenderTargetStatus CancelPresentationUse(
+      const RendererPresentationUseIdentity& use);
+  [[nodiscard]] LibplaceboRenderTargetStatus SubmitPresentationUse(
+      const RendererPresentationUseIdentity& use, bool submitted);
+  [[nodiscard]] LibplaceboRenderTargetStatus ReconcilePresentationUse(
+      const RendererPresentationCompletionToken& completion);
 
 private:
   friend class LibplaceboRenderTargetBorrow;
@@ -264,7 +363,8 @@ private:
   pl_tex m_texture{};
   LibplaceboRenderTargetLifecycle m_lifecycle{LibplaceboRenderTargetLifecycle::EMPTY};
   uint32_t m_borrows{};
-  std::vector<RendererCompletionToken> m_outstandingWork;
+  std::vector<TargetRenderUseRecord> m_outstandingWork;
+  std::vector<TargetPresenterUseRecord> m_presenterUses;
   std::optional<RenderTargetContentRecord> m_content;
   bool m_retirementRequested{};
 };
