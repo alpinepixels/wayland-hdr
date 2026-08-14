@@ -44,6 +44,7 @@ if(TARGET ${APP_NAME_LC}::LibPlacebo)
                       LibPlaceboLibav.c
                       LinuxRendererGLColorTranslation.cpp)
   list(APPEND HEADERS LibPlacebo/ExternalImageDescriptor.h
+                      LibPlacebo/ExternalImageDeviceDomain.h
                       LibPlacebo/GraphicsExecutionContext.h
                       LibPlacebo/LibplaceboBackend.h
                       LibPlacebo/LibplaceboDiagnostics.h

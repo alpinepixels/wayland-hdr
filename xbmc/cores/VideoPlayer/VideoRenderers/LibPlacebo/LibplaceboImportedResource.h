@@ -5,12 +5,15 @@
 
 #pragma once
 
+#include "ExternalImageDescriptor.h"
 #include "GraphicsExecutionContext.h"
 #include "PresentationResources.h"
 #include "cores/VideoPlayer/VideoColorState.h"
 
 #include <array>
 #include <cstdint>
+#include <memory>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -73,6 +76,42 @@ struct LibplaceboImportedPlaneLayout
   }
 };
 
+/*!\brief Immutable external-memory evidence for one imported source plane. */
+struct LibplaceboExternalImagePlaneLayout
+{
+  ExternalImageFormat drmFormat;
+  uint32_t objectIndex{};
+  uint64_t objectSize{};
+  ExternalImageModifier modifier;
+  uint64_t offset{};
+  uint64_t stride{};
+
+  [[nodiscard]] bool IsStructurallyValid(std::size_t objectCount) const
+  {
+    return drmFormat.IsValid() && objectIndex < objectCount && objectSize != 0 &&
+           modifier.IsValid() && stride != 0;
+  }
+};
+
+/*!\brief Immutable external layout fingerprint paired with an imported bundle. */
+struct LibplaceboExternalImageLayout
+{
+  uint32_t objectCount{};
+  std::vector<LibplaceboExternalImagePlaneLayout> planes;
+
+  [[nodiscard]] bool IsStructurallyValid(std::size_t importedPlaneCount) const
+  {
+    if (objectCount == 0 || planes.size() != importedPlaneCount)
+      return false;
+    for (const auto& plane : planes)
+    {
+      if (!plane.IsStructurallyValid(objectCount))
+        return false;
+    }
+    return true;
+  }
+};
+
 struct LibplaceboImportedResourceLayout
 {
   KODI::VIDEO::VideoSourceLayoutKind sourceLayoutKind{KODI::VIDEO::VideoSourceLayoutKind::UNKNOWN};
@@ -99,6 +138,18 @@ struct LibplaceboImportedResourceLayout
   }
 };
 
+/*!\brief Typed producer-storage lifetime retained beneath an imported bundle.
+ *
+ * This intentionally owns no pl_tex and exposes no platform object. A future
+ * VAAPI implementation will keep its acquired decoded-resource reference here
+ * until its importer completes exact physical resource retirement.
+ */
+class IImportedSourceLifetime
+{
+public:
+  virtual ~IImportedSourceLifetime() = default;
+};
+
 /*!\brief Imported representation of one contributing resource lifetime.
  *
  * S03 records the owned libplacebo textures beneath the exact resource lease
@@ -114,13 +165,17 @@ public:
                                    LibplaceboFrameImporterKind importer,
                                    std::vector<LibplaceboImportedImageDescriptor> images,
                                    LibplaceboImportedResourceRetirementObligation retirement,
-                                   LibplaceboImportedResourceLayout layout = {})
+                                   LibplaceboImportedResourceLayout layout = {},
+                                   std::optional<LibplaceboExternalImageLayout> externalLayout = std::nullopt,
+                                   std::unique_ptr<IImportedSourceLifetime> sourceLifetime = {})
     : resource(std::move(resource)),
       executionContext(executionContext),
       importer(importer),
       images(std::move(images)),
       retirement(retirement),
-      layout(std::move(layout))
+      layout(std::move(layout)),
+      externalLayout(std::move(externalLayout)),
+      sourceLifetime(std::move(sourceLifetime))
   {
   }
 
@@ -141,11 +196,22 @@ public:
   // this as immutable evidence rather than re-deriving packing from a later
   // texture or request.
   const LibplaceboImportedResourceLayout layout;
+  // Empty for S03 software uploads. When set, this is immutable external
+  // storage evidence parallel to the source layout, not a texture owner.
+  const std::optional<LibplaceboExternalImageLayout> externalLayout;
+  // Optional producer-storage pin. It stays with the imported bundle, never a
+  // transient source pl_frame, and is released only with bundle retirement.
+  std::unique_ptr<IImportedSourceLifetime> sourceLifetime;
+
+  [[nodiscard]] bool HasImportedSourceLifetime() const { return sourceLifetime != nullptr; }
 
   [[nodiscard]] bool IsStructurallyValid() const
   {
     if (!resource.IsStructurallyValid() || !executionContext.IsValid() ||
         importer == LibplaceboFrameImporterKind::UNKNOWN)
+      return false;
+
+    if (externalLayout && !externalLayout->IsStructurallyValid(images.size()))
       return false;
 
     for (const auto& image : images)

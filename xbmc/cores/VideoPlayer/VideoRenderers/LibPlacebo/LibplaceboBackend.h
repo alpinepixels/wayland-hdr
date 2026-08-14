@@ -26,13 +26,17 @@ struct LibplaceboBackendCapabilities
   bool explicitCompletionEvidence{false};
   bool renderTargetProvider{false};
   uint32_t maxExternalImagePlanes{};
+  bool dmaBufTextureImport{false};
+  bool dmaBufModifierQuery{false};
 
   [[nodiscard]] bool operator==(const LibplaceboBackendCapabilities& other) const
   {
     return externalImageImport == other.externalImageImport &&
            explicitCompletionEvidence == other.explicitCompletionEvidence &&
            renderTargetProvider == other.renderTargetProvider &&
-           maxExternalImagePlanes == other.maxExternalImagePlanes;
+           maxExternalImagePlanes == other.maxExternalImagePlanes &&
+           dmaBufTextureImport == other.dmaBufTextureImport &&
+           dmaBufModifierQuery == other.dmaBufModifierQuery;
   }
 };
 
