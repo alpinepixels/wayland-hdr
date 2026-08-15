@@ -10,12 +10,26 @@
 #include "RendererSlots.h"
 #include "cores/VideoPlayer/VideoRenderers/BaseRenderer.h"
 
+#include <cstdint>
 #include <memory>
+
+enum class StandaloneLibplaceboLifecycle
+{
+  UNCONFIGURED,
+  PREPARED_CONTEXT,
+  EXECUTION_QUALIFIED,
+  RETIRING,
+  CONTAINED,
+};
 
 /*!\brief Non-selected, fail-closed shell for the standalone libplacebo renderer. */
 class CRendererLibplacebo final : public CBaseRenderer
 {
 public:
+  // Defined privately in the implementation; exposed only for the typed
+  // Wayland retirement observer's weak lifetime reference.
+  struct StandaloneGraph;
+
   static CBaseRenderer* Create(CVideoBuffer* buffer);
   static bool Register();
 
@@ -33,6 +47,7 @@ public:
   {
     return m_boundRendererExecutionGeneration;
   }
+  [[nodiscard]] StandaloneLibplaceboLifecycle Lifecycle() const { return m_lifecycle; }
 
   bool Configure(const VideoPicture& picture, float fps, unsigned int orientation) override;
   bool IsConfigured() override;
@@ -90,6 +105,9 @@ public:
 private:
   [[nodiscard]] RendererExecutionBindStatus OnRendererExecutionGenerationBound(
       uint64_t generation) noexcept override;
+  [[nodiscard]] bool PrepareStandaloneGraph();
+  [[nodiscard]] RendererExecutionBindStatus PromotePreparedGraph(uint64_t generation) noexcept;
+  void RetireStandaloneGraph() noexcept;
 
   std::unique_ptr<KODI::VIDEO::LIBPLACEBO::ILibplaceboBackend> m_backend;
   std::unique_ptr<KODI::VIDEO::LIBPLACEBO::CLibplaceboRenderCore> m_core;
@@ -98,4 +116,6 @@ private:
   bool m_initialized{false};
   bool m_backendShutdown{false};
   uint64_t m_boundRendererExecutionGeneration{};
+  std::shared_ptr<StandaloneGraph> m_graph;
+  StandaloneLibplaceboLifecycle m_lifecycle{StandaloneLibplaceboLifecycle::UNCONFIGURED};
 };

@@ -27,6 +27,8 @@ public:
       const LibplaceboRenderTargetRequest& request) const override;
   [[nodiscard]] OpenGLLibplaceboRenderTargetResult Create(
       const LibplaceboBackendSnapshot& backend, const LibplaceboRenderTargetRequest& request);
+  [[nodiscard]] LibplaceboRenderTargetStatus Retire(
+      LibplaceboRenderTargetResource& target, const LibplaceboBackendSnapshot& backend) const;
 
 private:
   [[nodiscard]] std::optional<LibplaceboRenderTargetDescriptor> ReserveDescriptor(

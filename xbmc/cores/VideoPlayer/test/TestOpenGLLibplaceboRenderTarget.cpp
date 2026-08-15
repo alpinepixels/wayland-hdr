@@ -154,7 +154,7 @@ TEST_F(OpenGLLibplaceboRenderTargetTest, CandidatePublishesOneNeutralTextureWith
   EXPECT_EQ(borrow->View().descriptor.identity, result.target->Descriptor().identity);
   EXPECT_EQ(result.target->RequestRetirement(), LibplaceboRenderTargetStatus::PENDING_BORROW);
   borrow.reset();
-  EXPECT_EQ(result.target->Retire(Backend(), DestroyTexture),
+  EXPECT_EQ(provider.Retire(*result.target, Backend()),
             LibplaceboRenderTargetStatus::SUCCESS);
   EXPECT_EQ(g_observation.events.back(), TargetEvent::DESTROY_TEXTURE);
 }

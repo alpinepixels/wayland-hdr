@@ -332,7 +332,7 @@ TEST_F(RendererLibplaceboTest, ChangedBackendGenerationCannotPublishOrReplaceCor
             1);
 }
 
-TEST_F(RendererLibplaceboTest, ManagerBindsStandaloneExecutionGenerationOnlyAfterPublication)
+TEST_F(RendererLibplaceboTest, UnpreparedStandaloneBindingIsContainedUntilContextGraphExists)
 {
   CDVDClock clock;
   CTestRenderMsg renderMsg;
@@ -341,7 +341,8 @@ TEST_F(RendererLibplaceboTest, ManagerBindsStandaloneExecutionGenerationOnlyAfte
   EXPECT_EQ(renderer.BoundRendererExecutionGenerationForFutureComposition(), 0U);
 
   const auto bind = CTestRendererExecutionGenerationAccess::BindExecutionGeneration(manager, renderer);
-  EXPECT_TRUE(bind.IsAccepted());
+  EXPECT_FALSE(bind.IsAccepted());
+  EXPECT_EQ(bind.status, RendererExecutionBindStatus::CONTAINED);
   EXPECT_NE(bind.generation, 0U);
   EXPECT_NE(renderer.BoundRendererExecutionGenerationForFutureComposition(), 0U);
   EXPECT_FALSE(renderer.IsConfigured());
@@ -372,4 +373,17 @@ TEST_F(RendererLibplaceboTest, RejectedExecutionBindingRemainsUnpublishedAndGene
   EXPECT_EQ(accepted.acknowledgedGeneration, accepted.BoundGeneration());
 
   EXPECT_TRUE(CTestRendererExecutionGenerationAccess::SetRenderer(manager, nullptr));
+}
+
+TEST_F(RendererLibplaceboTest, ConfigureWithoutAuthoritativeCurrentContextFailsAtomically)
+{
+  CRendererLibplacebo renderer{nullptr, RendererApi()};
+  VideoPicture picture;
+
+  EXPECT_FALSE(renderer.Configure(picture, 24.0F, 0));
+  EXPECT_EQ(renderer.Lifecycle(), StandaloneLibplaceboLifecycle::UNCONFIGURED);
+  EXPECT_FALSE(renderer.IsConfigured());
+  EXPECT_EQ(renderer.GetSubmissionCapacity(), RendererSubmissionCapacity::BLOCKED);
+  EXPECT_EQ(renderer.SubmitVideoPicture(picture, {0, 1}).status,
+            RendererSubmissionStatus::UNSUPPORTED_RESOURCE);
 }

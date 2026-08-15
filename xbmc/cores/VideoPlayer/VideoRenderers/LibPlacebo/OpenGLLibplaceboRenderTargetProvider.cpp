@@ -61,6 +61,18 @@ OpenGLLibplaceboRenderTargetResult COpenGLLibplaceboRenderTargetProvider::Create
               new LibplaceboRenderTargetResource(*descriptor, texture))};
 }
 
+LibplaceboRenderTargetStatus COpenGLLibplaceboRenderTargetProvider::Retire(
+    LibplaceboRenderTargetResource& target, const LibplaceboBackendSnapshot& backend) const
+{
+  const auto request = target.RequestRetirement();
+  if (request != LibplaceboRenderTargetStatus::SUCCESS &&
+      request != LibplaceboRenderTargetStatus::PENDING_BORROW)
+  {
+    return request;
+  }
+  return target.Retire(backend, m_api.destroyTexture);
+}
+
 std::optional<LibplaceboRenderTargetDescriptor> COpenGLLibplaceboRenderTargetProvider::
     ReserveDescriptor(const LibplaceboRenderTargetRequest& request)
 {
