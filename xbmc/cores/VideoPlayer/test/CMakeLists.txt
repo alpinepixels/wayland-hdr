@@ -5,6 +5,7 @@ set(SOURCES TestAudioFrameAdmission.cpp
             TestDVDAudioCodecPassthrough.cpp
             TestPresentationScheduler.cpp
             TestPresentationTimingSnapshot.cpp
+            TestRenderFactory.cpp
             TestRenderManagerFlush.cpp
             TestRendererQualifiedExecution.cpp
             TestVideoAuthorityRevocation.cpp

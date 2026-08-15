@@ -5,12 +5,27 @@
 
 #include "RendererLibplacebo.h"
 
+#include "cores/VideoPlayer/VideoRenderers/RenderFactory.h"
+
 using KODI::VIDEO::LIBPLACEBO::CLibplaceboRenderCore;
 using KODI::VIDEO::LIBPLACEBO::CLibplaceboRendererSlots;
 using KODI::VIDEO::LIBPLACEBO::ILibplaceboBackend;
 using KODI::VIDEO::LIBPLACEBO::LibplaceboBackendSnapshot;
 using KODI::VIDEO::LIBPLACEBO::LibplaceboRendererApi;
 using KODI::VIDEO::LIBPLACEBO::RendererSlotShutdownStatus;
+
+CBaseRenderer* CRendererLibplacebo::Create(CVideoBuffer*)
+{
+  // S11.1 registers only a fail-closed shell. S11.2 owns construction of the
+  // exact current-context backend and the runtime composition.
+  return new CRendererLibplacebo(nullptr);
+}
+
+bool CRendererLibplacebo::Register()
+{
+  VIDEOPLAYER::CRendererFactory::RegisterRenderer("standalone-libplacebo", CRendererLibplacebo::Create);
+  return true;
+}
 
 CRendererLibplacebo::CRendererLibplacebo(std::unique_ptr<ILibplaceboBackend> backend,
                                          LibplaceboRendererApi rendererApi)

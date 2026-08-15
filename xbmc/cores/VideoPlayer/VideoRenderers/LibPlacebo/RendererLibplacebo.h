@@ -16,6 +16,9 @@
 class CRendererLibplacebo final : public CBaseRenderer
 {
 public:
+  static CBaseRenderer* Create(CVideoBuffer* buffer);
+  static bool Register();
+
   explicit CRendererLibplacebo(std::unique_ptr<KODI::VIDEO::LIBPLACEBO::ILibplaceboBackend> backend,
                                KODI::VIDEO::LIBPLACEBO::LibplaceboRendererApi rendererApi = {});
   ~CRendererLibplacebo() override;

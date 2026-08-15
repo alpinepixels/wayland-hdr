@@ -203,6 +203,11 @@ class CAdvancedSettings : public ISettingCallback, public ISettingsHandler
     float m_videoPlayCountMinimumPercent;
     bool m_videoBypassCodecProfile = false; // Android only to bypass reported codec capabilities
 
+    // Developer-only renderer-instance A/B selector. This is intentionally
+    // independent of videoplayer.rendermethod, which remains color/render
+    // method policy inside the selected renderer.
+    bool m_videoUseStandaloneLibplaceboRenderer{false};
+
     float m_slideshowBlackBarCompensation;
     float m_slideshowZoomAmount;
     float m_slideshowPanAmount;

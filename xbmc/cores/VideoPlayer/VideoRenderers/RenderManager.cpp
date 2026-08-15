@@ -2232,39 +2232,25 @@ CBaseRenderer* CRenderManager::CreateRenderer(CVideoBuffer* buffer)
             static_cast<void*>(buffer),
             buffer ? typeid(*buffer).name() : "null");
 
-  auto renderers = VIDEOPLAYER::CRendererFactory::GetRenderers();
+  const auto advancedSettings = CServiceBroker::GetSettingsComponent()->GetAdvancedSettings();
+  const auto selection = VIDEOPLAYER::ResolveRendererFactorySelection(
+      advancedSettings && advancedSettings->m_videoUseStandaloneLibplaceboRenderer);
+  const auto rendererId = VIDEOPLAYER::CRendererFactory::RendererId(selection.selection);
 
-  CLog::Log(LOGINFO, "VIDEORENDER: available renderers:");
-  for (auto& id : renderers)
-    CLog::Log(LOGINFO, "VIDEORENDER:   {}", id);
+  CLog::Log(LOGINFO,
+            "VIDEORENDER: deterministic selection mode={} origin={} renderer='{}'",
+            VIDEOPLAYER::ToString(selection.selection), VIDEOPLAYER::ToString(selection.origin),
+            rendererId);
 
-  for (auto& id : renderers)
-  {
-    if (id == "default")
-      continue;
-
-    CLog::Log(LOGINFO, "VIDEORENDER: trying renderer '{}'", id);
-
-    CBaseRenderer* renderer =
-        VIDEOPLAYER::CRendererFactory::CreateRenderer(id, buffer);
-    if (renderer)
-    {
-      CLog::Log(LOGINFO, "VIDEORENDER: selected renderer '{}'", id);
-      return renderer;
-    }
-
-    CLog::Log(LOGINFO, "VIDEORENDER: renderer '{}' not usable", id);
-  }
-
-  CLog::Log(LOGINFO, "VIDEORENDER: trying fallback renderer 'default'");
-
-  CBaseRenderer* renderer =
-      VIDEOPLAYER::CRendererFactory::CreateRenderer("default", buffer);
-
+  CBaseRenderer* renderer = VIDEOPLAYER::CRendererFactory::CreateRenderer(selection, buffer);
   if (renderer)
-    CLog::Log(LOGINFO, "VIDEORENDER: selected renderer 'default'");
+    CLog::Log(LOGINFO, "VIDEORENDER: selected renderer '{}' mode={} origin={}", rendererId,
+              VIDEOPLAYER::ToString(selection.selection), VIDEOPLAYER::ToString(selection.origin));
   else
-    CLog::Log(LOGERROR, "VIDEORENDER: failed to create any renderer");
+    CLog::Log(LOGERROR,
+              "VIDEORENDER: selected renderer '{}' unavailable mode={} origin={} no fallback",
+              rendererId, VIDEOPLAYER::ToString(selection.selection),
+              VIDEOPLAYER::ToString(selection.origin));
 
   return renderer;
 }

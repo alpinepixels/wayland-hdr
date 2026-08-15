@@ -12,6 +12,7 @@
 
 #include <map>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace VIDEOPLAYER
@@ -19,10 +20,37 @@ namespace VIDEOPLAYER
 
 typedef CBaseRenderer* (*CreateRenderer)(CVideoBuffer *buffer);
 
+enum class RendererFactorySelection
+{
+  DEFAULT_REFERENCE,
+  STANDALONE_LIBPLACEBO,
+};
+
+enum class RendererFactorySelectionOrigin
+{
+  DEFAULT,
+  ADVANCED_SETTING,
+};
+
+struct RendererFactorySelectionRequest
+{
+  RendererFactorySelection selection{RendererFactorySelection::DEFAULT_REFERENCE};
+  RendererFactorySelectionOrigin origin{RendererFactorySelectionOrigin::DEFAULT};
+};
+
+[[nodiscard]] RendererFactorySelectionRequest ResolveRendererFactorySelection(
+    bool standaloneLibplaceboOptIn);
+[[nodiscard]] std::string_view ToString(RendererFactorySelection selection);
+[[nodiscard]] std::string_view ToString(RendererFactorySelectionOrigin origin);
+
 class CRendererFactory
 {
 public:
   static CBaseRenderer* CreateRenderer(const std::string& id, CVideoBuffer* buffer);
+  static CBaseRenderer* CreateRenderer(const RendererFactorySelectionRequest& selection,
+                                       CVideoBuffer* buffer);
+
+  [[nodiscard]] static std::string_view RendererId(RendererFactorySelection selection);
 
   static void RegisterRenderer(const std::string& id, VIDEOPLAYER::CreateRenderer createFunc);
   static std::vector<std::string> GetRenderers();

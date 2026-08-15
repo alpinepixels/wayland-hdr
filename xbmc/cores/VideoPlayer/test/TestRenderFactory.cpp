@@ -1,0 +1,185 @@
+/*
+ *  Copyright (C) 2026 Team Kodi
+ *  SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#include "cores/VideoPlayer/VideoRenderers/RenderFactory.h"
+#include "cores/VideoPlayer/VideoRenderers/LibPlacebo/RendererLibplacebo.h"
+
+#include <memory>
+#include <string>
+#include <vector>
+
+#include <gtest/gtest.h>
+
+namespace
+{
+class CFactoryRenderer final : public CBaseRenderer
+{
+public:
+  explicit CFactoryRenderer(bool configureResult) : m_configureResult(configureResult) {}
+
+  bool Configure(const VideoPicture&, float, unsigned int) override { return m_configureResult; }
+  bool IsConfigured() override { return m_configureResult; }
+  void AddVideoPicture(const VideoPicture&, int) override {}
+  void UnInit() override {}
+  void Update() override {}
+  void RenderUpdate(int, int, bool, unsigned int, unsigned int) override {}
+  bool RenderCapture(int, CRenderCapture*) override { return false; }
+  void ReleaseBuffer(int) override {}
+  bool NeedBuffer(int) override { return false; }
+  bool IsGuiLayer() override { return false; }
+  bool ConfigChanged(const VideoPicture&) override { return false; }
+  CRenderInfo GetRenderInfo() override { return {}; }
+  bool Supports(ERENDERFEATURE) const override { return false; }
+  bool Supports(ESCALINGMETHOD) const override { return false; }
+  bool SupportsMultiPassRendering() override { return false; }
+
+private:
+  bool m_configureResult;
+};
+
+std::vector<std::string> g_attempts;
+bool g_defaultConstructs{true};
+bool g_standaloneConstructs{true};
+bool g_standaloneConfigures{true};
+
+CBaseRenderer* CreateDefault(CVideoBuffer*)
+{
+  g_attempts.emplace_back("default");
+  return g_defaultConstructs ? new CFactoryRenderer(true) : nullptr;
+}
+
+CBaseRenderer* CreateStandalone(CVideoBuffer*)
+{
+  g_attempts.emplace_back("standalone-libplacebo");
+  return g_standaloneConstructs ? new CFactoryRenderer(g_standaloneConfigures) : nullptr;
+}
+
+CBaseRenderer* CreateThird(CVideoBuffer*)
+{
+  g_attempts.emplace_back("aaa-third-renderer");
+  return new CFactoryRenderer(true);
+}
+
+class RenderFactorySelectionTest : public testing::Test
+{
+protected:
+  void SetUp() override
+  {
+    VIDEOPLAYER::CRendererFactory::ClearRenderer();
+    g_attempts.clear();
+    g_defaultConstructs = true;
+    g_standaloneConstructs = true;
+    g_standaloneConfigures = true;
+  }
+
+  void TearDown() override { VIDEOPLAYER::CRendererFactory::ClearRenderer(); }
+
+  void RegisterAll()
+  {
+    VIDEOPLAYER::CRendererFactory::RegisterRenderer("default", CreateDefault);
+    VIDEOPLAYER::CRendererFactory::RegisterRenderer("standalone-libplacebo", CreateStandalone);
+    VIDEOPLAYER::CRendererFactory::RegisterRenderer("aaa-third-renderer", CreateThird);
+  }
+};
+} // unnamed namespace
+
+TEST(RendererFactorySelectionContract, OptInResolutionIsTypedAndIndependentOfRenderMethod)
+{
+  const auto defaultSelection = VIDEOPLAYER::ResolveRendererFactorySelection(false);
+  EXPECT_EQ(defaultSelection.selection, VIDEOPLAYER::RendererFactorySelection::DEFAULT_REFERENCE);
+  EXPECT_EQ(defaultSelection.origin, VIDEOPLAYER::RendererFactorySelectionOrigin::DEFAULT);
+
+  const auto standaloneSelection = VIDEOPLAYER::ResolveRendererFactorySelection(true);
+  EXPECT_EQ(standaloneSelection.selection,
+            VIDEOPLAYER::RendererFactorySelection::STANDALONE_LIBPLACEBO);
+  EXPECT_EQ(standaloneSelection.origin,
+            VIDEOPLAYER::RendererFactorySelectionOrigin::ADVANCED_SETTING);
+  EXPECT_EQ(VIDEOPLAYER::CRendererFactory::RendererId(defaultSelection.selection), "default");
+  EXPECT_EQ(VIDEOPLAYER::CRendererFactory::RendererId(standaloneSelection.selection),
+            "standalone-libplacebo");
+
+  // RENDER_METHOD_LIBPLACEBO remains a render-method/color-policy enum. It
+  // cannot enter the typed renderer-instance selection resolver.
+  const int legacyRenderMethod = RENDER_METHOD_LIBPLACEBO;
+  EXPECT_EQ(legacyRenderMethod, RENDER_METHOD_LIBPLACEBO);
+  EXPECT_EQ(VIDEOPLAYER::ResolveRendererFactorySelection(false).selection,
+            VIDEOPLAYER::RendererFactorySelection::DEFAULT_REFERENCE);
+}
+
+TEST_F(RenderFactorySelectionTest, DefaultReferenceIgnoresRegisteredOrderAndStandalone)
+{
+  RegisterAll();
+
+  const auto selection = VIDEOPLAYER::ResolveRendererFactorySelection(false);
+  std::unique_ptr<CBaseRenderer> renderer{
+      VIDEOPLAYER::CRendererFactory::CreateRenderer(selection, nullptr)};
+
+  ASSERT_NE(renderer, nullptr);
+  EXPECT_EQ(g_attempts, std::vector<std::string>{"default"});
+}
+
+TEST_F(RenderFactorySelectionTest, ExplicitStandaloneUsesOnlyStandaloneFactoryWithoutFallback)
+{
+  RegisterAll();
+  const auto selection = VIDEOPLAYER::ResolveRendererFactorySelection(true);
+
+  std::unique_ptr<CBaseRenderer> renderer{
+      VIDEOPLAYER::CRendererFactory::CreateRenderer(selection, nullptr)};
+  ASSERT_NE(renderer, nullptr);
+  EXPECT_EQ(g_attempts, std::vector<std::string>{"standalone-libplacebo"});
+
+  g_attempts.clear();
+  g_standaloneConstructs = false;
+  renderer.reset(VIDEOPLAYER::CRendererFactory::CreateRenderer(selection, nullptr));
+  EXPECT_EQ(renderer, nullptr);
+  EXPECT_EQ(g_attempts, std::vector<std::string>{"standalone-libplacebo"});
+}
+
+TEST_F(RenderFactorySelectionTest, MissingSelectedFactoryFailsDeterministically)
+{
+  VIDEOPLAYER::CRendererFactory::RegisterRenderer("default", CreateDefault);
+
+  const auto standalone = VIDEOPLAYER::ResolveRendererFactorySelection(true);
+  EXPECT_EQ(VIDEOPLAYER::CRendererFactory::CreateRenderer(standalone, nullptr), nullptr);
+  EXPECT_TRUE(g_attempts.empty());
+
+  VIDEOPLAYER::CRendererFactory::ClearRenderer();
+  VIDEOPLAYER::CRendererFactory::RegisterRenderer("standalone-libplacebo", CreateStandalone);
+  const auto reference = VIDEOPLAYER::ResolveRendererFactorySelection(false);
+  EXPECT_EQ(VIDEOPLAYER::CRendererFactory::CreateRenderer(reference, nullptr), nullptr);
+  EXPECT_TRUE(g_attempts.empty());
+}
+
+TEST_F(RenderFactorySelectionTest, ConfigureFailureCannotCauseFactoryFallback)
+{
+  RegisterAll();
+  g_standaloneConfigures = false;
+
+  const auto selection = VIDEOPLAYER::ResolveRendererFactorySelection(true);
+  std::unique_ptr<CBaseRenderer> renderer{
+      VIDEOPLAYER::CRendererFactory::CreateRenderer(selection, nullptr)};
+  ASSERT_NE(renderer, nullptr);
+  EXPECT_FALSE(renderer->Configure({}, 0.0F, 0));
+  EXPECT_EQ(g_attempts, std::vector<std::string>{"standalone-libplacebo"});
+}
+
+TEST_F(RenderFactorySelectionTest, RegisteredStandaloneShellCannotChangeDefaultSelection)
+{
+  VIDEOPLAYER::CRendererFactory::RegisterRenderer("default", CreateDefault);
+  ASSERT_TRUE(CRendererLibplacebo::Register());
+
+  const auto reference = VIDEOPLAYER::ResolveRendererFactorySelection(false);
+  std::unique_ptr<CBaseRenderer> defaultRenderer{
+      VIDEOPLAYER::CRendererFactory::CreateRenderer(reference, nullptr)};
+  ASSERT_NE(defaultRenderer, nullptr);
+  EXPECT_EQ(g_attempts, std::vector<std::string>{"default"});
+
+  const auto standalone = VIDEOPLAYER::ResolveRendererFactorySelection(true);
+  std::unique_ptr<CBaseRenderer> standaloneRenderer{
+      VIDEOPLAYER::CRendererFactory::CreateRenderer(standalone, nullptr)};
+  ASSERT_NE(standaloneRenderer, nullptr);
+  EXPECT_NE(dynamic_cast<CRendererLibplacebo*>(standaloneRenderer.get()), nullptr);
+  EXPECT_EQ(standaloneRenderer->GetSubmissionCapacity(), RendererSubmissionCapacity::BLOCKED);
+}

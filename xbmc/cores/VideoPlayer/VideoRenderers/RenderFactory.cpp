@@ -13,8 +13,48 @@
 
 using namespace VIDEOPLAYER;
 
+namespace
+{
+constexpr std::string_view DEFAULT_RENDERER_ID{"default"};
+constexpr std::string_view STANDALONE_LIBPLACEBO_RENDERER_ID{"standalone-libplacebo"};
+} // unnamed namespace
+
 CCriticalSection renderSection;
 std::map<std::string, VIDEOPLAYER::CreateRenderer> CRendererFactory::m_renderers;
+
+RendererFactorySelectionRequest VIDEOPLAYER::ResolveRendererFactorySelection(
+    bool standaloneLibplaceboOptIn)
+{
+  return standaloneLibplaceboOptIn
+             ? RendererFactorySelectionRequest{RendererFactorySelection::STANDALONE_LIBPLACEBO,
+                                               RendererFactorySelectionOrigin::ADVANCED_SETTING}
+             : RendererFactorySelectionRequest{RendererFactorySelection::DEFAULT_REFERENCE,
+                                               RendererFactorySelectionOrigin::DEFAULT};
+}
+
+std::string_view VIDEOPLAYER::ToString(RendererFactorySelection selection)
+{
+  switch (selection)
+  {
+    case RendererFactorySelection::DEFAULT_REFERENCE:
+      return "DEFAULT_REFERENCE";
+    case RendererFactorySelection::STANDALONE_LIBPLACEBO:
+      return "STANDALONE_LIBPLACEBO";
+  }
+  return "INVALID";
+}
+
+std::string_view VIDEOPLAYER::ToString(RendererFactorySelectionOrigin origin)
+{
+  switch (origin)
+  {
+    case RendererFactorySelectionOrigin::DEFAULT:
+      return "DEFAULT";
+    case RendererFactorySelectionOrigin::ADVANCED_SETTING:
+      return "ADVANCED_SETTING";
+  }
+  return "INVALID";
+}
 
 CBaseRenderer* CRendererFactory::CreateRenderer(const std::string& id, CVideoBuffer* buffer)
 {
@@ -27,6 +67,24 @@ CBaseRenderer* CRendererFactory::CreateRenderer(const std::string& id, CVideoBuf
   }
 
   return nullptr;
+}
+
+CBaseRenderer* CRendererFactory::CreateRenderer(const RendererFactorySelectionRequest& selection,
+                                                CVideoBuffer* buffer)
+{
+  return CreateRenderer(std::string(RendererId(selection.selection)), buffer);
+}
+
+std::string_view CRendererFactory::RendererId(RendererFactorySelection selection)
+{
+  switch (selection)
+  {
+    case RendererFactorySelection::DEFAULT_REFERENCE:
+      return DEFAULT_RENDERER_ID;
+    case RendererFactorySelection::STANDALONE_LIBPLACEBO:
+      return STANDALONE_LIBPLACEBO_RENDERER_ID;
+  }
+  return {};
 }
 
 std::vector<std::string> CRendererFactory::GetRenderers()
