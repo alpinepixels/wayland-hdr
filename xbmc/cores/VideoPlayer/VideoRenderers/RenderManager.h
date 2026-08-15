@@ -537,7 +537,7 @@ protected:
   bool ValidateRendererLifecycleThread() const;
   bool DeleteRendererWithLifecycleAuthority(bool isProcessThread);
   bool SetRendererForLifecycleTest(CBaseRenderer* renderer, bool isProcessThread);
-  uint64_t PublishRendererExecutionLifetimeLocked(CBaseRenderer& renderer);
+  RendererExecutionBindResult PublishRendererExecutionLifetimeLocked(CBaseRenderer& renderer);
 
   CBaseRenderer* m_pRenderer = nullptr;
   // Owned only under m_rendererLifecycleMutex. Unlike the policy capability

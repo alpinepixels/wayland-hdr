@@ -39,11 +39,13 @@ CRendererLibplacebo::~CRendererLibplacebo()
   UnInit();
 }
 
-void CRendererLibplacebo::OnRendererExecutionGenerationBound(uint64_t generation) noexcept
+RendererExecutionBindStatus CRendererLibplacebo::OnRendererExecutionGenerationBound(
+    uint64_t generation) noexcept
 {
   // S11.2A records only manager-owned authority. Actual graph composition and
   // frame admission remain blocked until S11.2/S11.3.
   m_boundRendererExecutionGeneration = generation;
+  return RendererExecutionBindStatus::ACCEPTED;
 }
 
 bool CRendererLibplacebo::InitializeLibplacebo()

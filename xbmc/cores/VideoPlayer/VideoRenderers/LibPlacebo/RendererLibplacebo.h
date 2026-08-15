@@ -88,7 +88,8 @@ public:
   bool Supports(ESCALINGMETHOD method) const override;
 
 private:
-  void OnRendererExecutionGenerationBound(uint64_t generation) noexcept override;
+  [[nodiscard]] RendererExecutionBindStatus OnRendererExecutionGenerationBound(
+      uint64_t generation) noexcept override;
 
   std::unique_ptr<KODI::VIDEO::LIBPLACEBO::ILibplaceboBackend> m_backend;
   std::unique_ptr<KODI::VIDEO::LIBPLACEBO::CLibplaceboRenderCore> m_core;

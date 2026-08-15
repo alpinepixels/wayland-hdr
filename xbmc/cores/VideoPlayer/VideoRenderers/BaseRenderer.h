@@ -155,6 +155,28 @@ enum class RendererSubmissionCapacity
   BLOCKED,
 };
 
+// Exact acknowledgement of the manager-owned renderer execution lifetime.
+// This is a publication/lifecycle result only; it is never GPU completion
+// evidence and contains no backend-native context or synchronization object.
+enum class RendererExecutionBindStatus
+{
+  ACCEPTED,
+  STALE_CONTEXT,
+  CONTAINED,
+  BACKEND_LOST,
+};
+
+struct RendererExecutionBindResult
+{
+  uint64_t generation{};
+  RendererExecutionBindStatus status{RendererExecutionBindStatus::CONTAINED};
+
+  [[nodiscard]] bool IsAccepted() const
+  {
+    return generation != 0 && status == RendererExecutionBindStatus::ACCEPTED;
+  }
+};
+
 struct RendererSubmissionResult
 {
   RendererSubmissionStatus status{RendererSubmissionStatus::BACKEND_ERROR};
@@ -281,17 +303,24 @@ protected:
   }
 
   // CRenderManager is the sole allocator and invokes this only after the
-  // candidate renderer has been atomically published with its exact lifetime.
-  // Existing renderers intentionally need not observe this hook.
-  virtual void OnRendererExecutionGenerationBound(uint64_t /*generation*/) noexcept {}
+  // candidate has completed Configure(). Existing renderers intentionally
+  // need not observe the acknowledgement and retain ACCEPTED behavior.
+  [[nodiscard]] virtual RendererExecutionBindStatus OnRendererExecutionGenerationBound(
+      uint64_t /*generation*/) noexcept
+  {
+    return RendererExecutionBindStatus::ACCEPTED;
+  }
 
 private:
   friend class CRenderManager;
 
-  void BindRendererExecutionGeneration(uint64_t generation) noexcept
+  [[nodiscard]] RendererExecutionBindResult BindRendererExecutionGeneration(uint64_t generation) noexcept
   {
+    if (generation == 0 || m_rendererExecutionGeneration != 0)
+      return {generation, RendererExecutionBindStatus::CONTAINED};
+
     m_rendererExecutionGeneration = generation;
-    OnRendererExecutionGenerationBound(generation);
+    return {generation, OnRendererExecutionGenerationBound(generation)};
   }
 
   uint64_t m_rendererExecutionGeneration{0};

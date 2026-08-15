@@ -20,12 +20,25 @@ using namespace KODI::VIDEO::LIBPLACEBO;
 class CTestRendererExecutionGenerationAccess
 {
 public:
-  static uint64_t BindExecutionGeneration(CRenderManager& manager, CBaseRenderer& renderer)
+  static RendererExecutionBindResult BindExecutionGeneration(CRenderManager& manager,
+                                                             CBaseRenderer& renderer)
   {
     std::unique_lock lifecycleLock(manager.m_rendererLifecycleMutex);
     std::unique_lock stateLock(manager.m_statelock);
     return manager.PublishRendererExecutionLifetimeLocked(renderer);
   }
+
+  static bool SetRenderer(CRenderManager& manager, CBaseRenderer* renderer)
+  {
+    return manager.SetRendererForLifecycleTest(renderer, true);
+  }
+
+  static uint64_t CurrentGeneration(const CRenderManager& manager)
+  {
+    return manager.m_rendererExecutionGeneration;
+  }
+
+  static CBaseRenderer* CurrentRenderer(const CRenderManager& manager) { return manager.m_pRenderer; }
 };
 
 namespace
@@ -145,6 +158,46 @@ protected:
   void UpdateGuiRender(bool) override {}
   void UpdateVideoRender(bool) override {}
   CVideoSettings GetVideoSettings() const override { return {}; }
+};
+
+class CBindAcknowledgingRenderer final : public CBaseRenderer
+{
+public:
+  explicit CBindAcknowledgingRenderer(RendererExecutionBindStatus acknowledgement)
+    : m_acknowledgement(acknowledgement)
+  {
+  }
+
+  bool Configure(const VideoPicture&, float, unsigned int) override { return true; }
+  bool IsConfigured() override { return m_acknowledgement == RendererExecutionBindStatus::ACCEPTED; }
+  void AddVideoPicture(const VideoPicture&, int) override {}
+  void UnInit() override {}
+  void Update() override {}
+  void RenderUpdate(int, int, bool, unsigned int, unsigned int) override {}
+  bool RenderCapture(int, CRenderCapture*) override { return false; }
+  void ReleaseBuffer(int) override {}
+  bool NeedBuffer(int) override { return false; }
+  bool IsGuiLayer() override { return false; }
+  bool ConfigChanged(const VideoPicture&) override { return false; }
+  CRenderInfo GetRenderInfo() override { return {}; }
+  bool Supports(ERENDERFEATURE) const override { return false; }
+  bool Supports(ESCALINGMETHOD) const override { return false; }
+  bool SupportsMultiPassRendering() override { return false; }
+
+  [[nodiscard]] uint64_t BoundGeneration() const { return GetRendererExecutionGeneration(); }
+
+protected:
+  RendererExecutionBindStatus OnRendererExecutionGenerationBound(uint64_t generation) noexcept override
+  {
+    acknowledgedGeneration = generation;
+    return m_acknowledgement;
+  }
+
+public:
+  uint64_t acknowledgedGeneration{};
+
+private:
+  RendererExecutionBindStatus m_acknowledgement;
 };
 } // namespace
 
@@ -287,8 +340,36 @@ TEST_F(RendererLibplaceboTest, ManagerBindsStandaloneExecutionGenerationOnlyAfte
   CRendererLibplacebo renderer{nullptr, RendererApi()};
   EXPECT_EQ(renderer.BoundRendererExecutionGenerationForFutureComposition(), 0U);
 
-  EXPECT_NE(CTestRendererExecutionGenerationAccess::BindExecutionGeneration(manager, renderer), 0U);
+  const auto bind = CTestRendererExecutionGenerationAccess::BindExecutionGeneration(manager, renderer);
+  EXPECT_TRUE(bind.IsAccepted());
+  EXPECT_NE(bind.generation, 0U);
   EXPECT_NE(renderer.BoundRendererExecutionGenerationForFutureComposition(), 0U);
   EXPECT_FALSE(renderer.IsConfigured());
   EXPECT_EQ(renderer.GetSubmissionCapacity(), RendererSubmissionCapacity::BLOCKED);
+}
+
+TEST_F(RendererLibplaceboTest, RejectedExecutionBindingRemainsUnpublishedAndGenerationIsNotReused)
+{
+  CDVDClock clock;
+  CTestRenderMsg renderMsg;
+  CRenderManager manager(clock, &renderMsg);
+  CBindAcknowledgingRenderer stale{RendererExecutionBindStatus::STALE_CONTEXT};
+  CBindAcknowledgingRenderer contained{RendererExecutionBindStatus::CONTAINED};
+  CBindAcknowledgingRenderer lost{RendererExecutionBindStatus::BACKEND_LOST};
+  CBindAcknowledgingRenderer accepted{RendererExecutionBindStatus::ACCEPTED};
+
+  EXPECT_FALSE(CTestRendererExecutionGenerationAccess::SetRenderer(manager, &stale));
+  EXPECT_EQ(stale.acknowledgedGeneration, stale.BoundGeneration());
+  EXPECT_NE(stale.BoundGeneration(), 0U);
+  EXPECT_EQ(CTestRendererExecutionGenerationAccess::CurrentRenderer(manager), nullptr);
+  const auto staleGeneration = CTestRendererExecutionGenerationAccess::CurrentGeneration(manager);
+
+  EXPECT_FALSE(CTestRendererExecutionGenerationAccess::SetRenderer(manager, &contained));
+  EXPECT_FALSE(CTestRendererExecutionGenerationAccess::SetRenderer(manager, &lost));
+  EXPECT_TRUE(CTestRendererExecutionGenerationAccess::SetRenderer(manager, &accepted));
+  EXPECT_EQ(CTestRendererExecutionGenerationAccess::CurrentRenderer(manager), &accepted);
+  EXPECT_GT(accepted.BoundGeneration(), staleGeneration);
+  EXPECT_EQ(accepted.acknowledgedGeneration, accepted.BoundGeneration());
+
+  EXPECT_TRUE(CTestRendererExecutionGenerationAccess::SetRenderer(manager, nullptr));
 }

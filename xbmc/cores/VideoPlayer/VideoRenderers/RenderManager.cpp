@@ -72,6 +72,18 @@ private:
 constexpr uint8_t OUTPUT_SHADOW_QUALIFICATION_EXHAUSTED = 1U << 0;
 constexpr uint8_t OUTPUT_SHADOW_MAILBOX_EXHAUSTED = 1U << 1;
 
+const char* ToString(RendererExecutionBindStatus status)
+{
+  switch (status)
+  {
+    case RendererExecutionBindStatus::ACCEPTED: return "ACCEPTED";
+    case RendererExecutionBindStatus::STALE_CONTEXT: return "STALE_CONTEXT";
+    case RendererExecutionBindStatus::CONTAINED: return "CONTAINED";
+    case RendererExecutionBindStatus::BACKEND_LOST: return "BACKEND_LOST";
+  }
+  return "UNKNOWN";
+}
+
 const char* ToString(KODI::VIDEO::VideoOutputPreparationStatus status)
 {
   using KODI::VIDEO::VideoOutputPreparationStatus;
@@ -327,19 +339,21 @@ bool CRenderManager::SetRendererForLifecycleTest(CBaseRenderer* renderer,
   std::unique_lock lifecycleLock(m_rendererLifecycleMutex);
   std::unique_lock lock(m_statelock);
   if (renderer)
-    PublishRendererExecutionLifetimeLocked(*renderer);
+  {
+    if (!PublishRendererExecutionLifetimeLocked(*renderer).IsAccepted())
+      return false;
+  }
   m_pRenderer = renderer;
   return true;
 }
 
-uint64_t CRenderManager::PublishRendererExecutionLifetimeLocked(CBaseRenderer& renderer)
+RendererExecutionBindResult CRenderManager::PublishRendererExecutionLifetimeLocked(CBaseRenderer& renderer)
 {
   if (m_rendererExecutionGeneration == std::numeric_limits<uint64_t>::max())
     throw std::overflow_error("renderer execution generation exhausted");
 
   const uint64_t generation = ++m_rendererExecutionGeneration;
-  renderer.BindRendererExecutionGeneration(generation);
-  return generation;
+  return renderer.BindRendererExecutionGeneration(generation);
 }
 
 CRenderManager::~CRenderManager()
@@ -1429,10 +1443,31 @@ bool CRenderManager::Configure()
     return false;
   }
 
-  // m_statelock is the publication authority for m_pRenderer.
+  // m_statelock is the publication authority for m_pRenderer. Bind and
+  // acknowledge the manager-owned execution generation before this pointer
+  // becomes observable, closing the post-Configure publication window.
+  const auto bind = PublishRendererExecutionLifetimeLocked(*configuredRenderer);
+  if (!bind.IsAccepted())
+  {
+    CLog::Log(LOGERROR,
+              "CRenderManager::Configure - renderer execution bind rejected generation={} "
+              "reason={}",
+              bind.generation, ToString(bind.status));
+    SetConfigurationResult(false);
+
+    lock3.unlock();
+    lock2.unlock();
+    lock.unlock();
+    delete configuredRenderer;
+    m_playerPort->VideoParamsChange();
+    return false;
+  }
+  CLog::Log(LOGDEBUG,
+            "CRenderManager::Configure - renderer execution bind accepted generation={}",
+            bind.generation);
+
   // Preserve the previous behavior of retaining a renderer object even
   // when its Configure() call reports failure for the current request.
-  PublishRendererExecutionLifetimeLocked(*configuredRenderer);
   m_pRenderer = configuredRenderer;
   configuredRenderer = nullptr;
 
@@ -1874,9 +1909,19 @@ bool CRenderManager::PreInit()
       // video Configure(). Bind its execution lifetime before the pointer is
       // observable so a later qualified request can never see an unbound
       // backend instance.
-      PublishRendererExecutionLifetimeLocked(*renderer);
-      m_pRenderer = renderer;
-      renderer = nullptr;
+      const auto bind = PublishRendererExecutionLifetimeLocked(*renderer);
+      if (bind.IsAccepted())
+      {
+        m_pRenderer = renderer;
+        renderer = nullptr;
+      }
+      else
+      {
+        CLog::Log(LOGERROR,
+                  "CRenderManager::PreInit - renderer execution bind rejected generation={} "
+                  "reason={}",
+                  bind.generation, ToString(bind.status));
+      }
     }
 
     if (renderer)
@@ -1887,6 +1932,9 @@ bool CRenderManager::PreInit()
       delete renderer;
       lock.lock();
     }
+
+    if (!m_pRenderer)
+      return false;
   }
 
   UpdateLatencyTweak();
