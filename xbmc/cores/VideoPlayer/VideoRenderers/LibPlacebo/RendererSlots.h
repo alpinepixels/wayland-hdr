@@ -11,6 +11,8 @@
 #include "PresentationResources.h"
 #include "RendererCompletion.h"
 #include "RendererSlotHandle.h"
+#include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h"
+#include "cores/VideoPlayer/VideoColorRenderRequest.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -72,8 +74,22 @@ struct RendererSlotResourceSnapshot
   std::vector<RendererCompletionToken> outstandingWork;
   std::vector<RendererSlotResourceState::RenderWorkRecord> renderWork;
   std::vector<LibplaceboImportedImageDescriptor> importedImages;
+  std::optional<LibplaceboFrameImporterKind> importerKind;
   uint32_t activeBorrows{};
   bool retirementRequested{};
+};
+
+/*!\brief One slot-owned submission held until the exact GL execution point.
+ *
+ * CopyRef retains the decoder/video-buffer reference.  This is intentionally
+ * part of the existing generation-qualified slot occupancy, not a second
+ * renderer queue and not a pointer-identity handoff.
+ */
+struct RendererSlotStagedSubmission
+{
+  std::unique_ptr<VideoPicture> picture;
+  KODI::VIDEO::VideoColorRenderRequest color;
+  PresentationResourceLease primary;
 };
 
 struct RendererSlotSnapshot
@@ -201,6 +217,15 @@ enum class RendererSlotImportStatus
   BACKEND_ERROR,
 };
 
+enum class RendererSlotStageStatus
+{
+  ACCEPTED,
+  STALE_SLOT,
+  STALE_CONTEXT,
+  STALE_RESOURCE,
+  INVALID_STATE,
+};
+
 enum class RendererWorkTransitionStatus
 {
   ACCEPTED,
@@ -258,6 +283,21 @@ public:
       LibplaceboImportedResourceBundle& imported,
       ILibplaceboFrameImporter& importer,
       const LibplaceboBackendSnapshot& backend);
+  [[nodiscard]] RendererSlotStageStatus StageSubmission(
+      const RendererSlotHandle& handle,
+      const PresentationResourceLease& resource,
+      const GraphicsExecutionContextIdentity& context,
+      const VideoPicture& picture,
+      const KODI::VIDEO::VideoColorRenderRequest& color);
+  [[nodiscard]] const RendererSlotStagedSubmission* FindStagedSubmission(
+      const RenderFrameHandle& presentationHandle,
+      const GraphicsExecutionContextIdentity& context,
+      RendererSlotHandle* slot = nullptr) const;
+  [[nodiscard]] std::optional<RendererSlotHandle> FindSlotForPresentation(
+      const RenderFrameHandle& presentationHandle,
+      const GraphicsExecutionContextIdentity& context) const;
+  void ClearStagedSubmission(const RendererSlotHandle& handle,
+                             const GraphicsExecutionContextIdentity& context);
   [[nodiscard]] RendererSlotTransitionStatus RetireImportedResource(
       const RendererSlotHandle& handle,
       const PresentationResourceLease& resource,
@@ -309,6 +349,7 @@ private:
       PresentationResourceSet resources;
       GraphicsExecutionContextIdentity executionContext;
       std::vector<RendererSlotResourceState> resourceStates;
+      std::optional<RendererSlotStagedSubmission> stagedSubmission;
     };
 
     uint64_t lastGeneration{};

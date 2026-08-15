@@ -72,6 +72,8 @@ public:
   KODI::VIDEO::ColorOutputSignalSubmissionStatus SubmitColorOutputSignal(
       const KODI::VIDEO::VideoOutputColorState& output) override;
   bool IsPictureIdentityCurrent(int index, const VideoPictureIdentity& identity) const override;
+  bool IsPictureIdentityCurrent(const RenderFrameHandle& handle,
+                                const VideoPictureIdentity& identity) const override;
   void UnInit() override;
   bool Flush(bool saveBuffers) override;
   RendererFlushResult FlushWithDisposition(const RenderFlushRequest& request) override;
@@ -95,6 +97,13 @@ public:
                     bool clear,
                     unsigned int flags,
                     unsigned int alpha) override;
+  void RenderUpdate(const RenderFrameHandle& handle,
+                    const RenderFrameHandle& handle2,
+                    bool clear,
+                    unsigned int flags,
+                    unsigned int alpha,
+                    const RendererPresentationAuthorization& authorization,
+                    const IRendererPresentationAuthorizationValidator& validator) override;
   bool RenderCapture(int index, CRenderCapture* capture) override;
   bool RenderCapture(const RenderFrameHandle& handle, CRenderCapture* capture) override;
   bool ConfigChanged(const VideoPicture& picture) override;

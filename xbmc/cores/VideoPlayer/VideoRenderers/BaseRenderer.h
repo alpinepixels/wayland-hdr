@@ -25,6 +25,7 @@
 #include "RenderFlushRequest.h"
 #include "utils/Geometry.h"
 #include <functional>
+#include <memory>
 
 #include <utility>
 #include <vector>
@@ -34,6 +35,33 @@
 
 class CSetting;
 struct IntegerSettingOption;
+
+/*!\brief RenderManager-owned proof that one presentation remains drawable.
+ *
+ * This carries scheduling authority only.  It does not describe physical
+ * output mode or completion, and a renderer must revalidate it immediately
+ * before issuing its native presenter draw.
+ */
+struct RendererPresentationAuthorization
+{
+  VideoPictureIdentity identity;
+  RenderFrameHandle handle;
+  uint64_t rendererExecutionGeneration{};
+
+  [[nodiscard]] bool IsStructurallyValid() const
+  {
+    return identity.IsPresentationAdmissible() && handle.HasGeneration() && handle.index >= 0 &&
+           rendererExecutionGeneration != 0;
+  }
+};
+
+class IRendererPresentationAuthorizationValidator
+{
+public:
+  virtual ~IRendererPresentationAuthorizationValidator() = default;
+  [[nodiscard]] virtual bool IsCurrent(
+      const RendererPresentationAuthorization& authorization) const = 0;
+};
 
 // Exact generation-qualified physical completion result.
 //
@@ -445,6 +473,18 @@ public:
                             bool clear,
                             unsigned int flags,
                             unsigned int alpha);
+  // RenderManager invokes this overload for an exact current presentation.
+  // Existing renderers retain the legacy behaviour through the default shim.
+  virtual void RenderUpdate(const RenderFrameHandle& handle,
+                            const RenderFrameHandle& handle2,
+                            bool clear,
+                            unsigned int flags,
+                            unsigned int alpha,
+                            const RendererPresentationAuthorization& /*authorization*/,
+                            const IRendererPresentationAuthorizationValidator& /*validator*/)
+  {
+    RenderUpdate(handle, handle2, clear, flags, alpha);
+  }
   virtual bool RenderCapture(int index, CRenderCapture* capture) = 0;
   virtual bool RenderCapture(const RenderFrameHandle& handle,
                              CRenderCapture* capture);

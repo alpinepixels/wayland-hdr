@@ -40,6 +40,27 @@ namespace WAYLAND
 
 class CVaapiProxy;
 
+/*!\brief Window-system-owned lifetime of Kodi's committed default GL drawable.
+ *
+ * This authority is deliberately distinct from EGL display, EGL surface and
+ * OpenGL-context lifetimes.  A new generation is published only by the window
+ * system at a committed drawable realization/replacement boundary; consumers
+ * must never derive it from dimensions or native handles.
+ */
+struct OpenGLRenderSurfaceLifetimeSnapshot
+{
+  uint64_t contextGeneration{};
+  uint64_t surfaceGeneration{};
+  uint32_t pixelWidth{};
+  uint32_t pixelHeight{};
+
+  [[nodiscard]] bool IsCurrent() const
+  {
+    return contextGeneration != 0 && surfaceGeneration != 0 && pixelWidth != 0 &&
+           pixelHeight != 0;
+  }
+};
+
 class CWinSystemWaylandEGLContextGL : public CWinSystemWaylandEGLContext, public CRenderSystemGL
 {
 public:
@@ -80,6 +101,10 @@ public:
   {
     return m_openGLContextLifetime.AcquireCurrentLease(expectedGeneration);
   }
+  [[nodiscard]] OpenGLRenderSurfaceLifetimeSnapshot GetOpenGLRenderSurfaceLifetimeSnapshot() const
+  {
+    return m_openGLRenderSurfaceLifetime;
+  }
   [[nodiscard]] OpenGLContextRetirementObserverRegistration
   RegisterOpenGLContextRetirementObserver(
       std::weak_ptr<IOpenGLContextRetirementObserver> observer)
@@ -112,6 +137,12 @@ protected:
    // published only after the GL context is bound, and retired before EGL
    // destroys that exact context.
    COpenGLContextLifetime m_openGLContextLifetime;
+   // This is the sole producer of the default-drawable lifetime used by the
+   // standalone renderer presentation adapter.  It is not an output-policy
+   // generation and owns no EGL/GL object.
+   OpenGLRenderSurfaceLifetimeSnapshot m_openGLRenderSurfaceLifetime;
+   uint64_t m_nextOpenGLRenderSurfaceGeneration{};
+   void PublishOpenGLRenderSurfaceLifetime();
 
    // GL-only physical bundle. This remains below VideoGuiCompositeParticipant:
    // the common model sees only its backend-issued generation and typed

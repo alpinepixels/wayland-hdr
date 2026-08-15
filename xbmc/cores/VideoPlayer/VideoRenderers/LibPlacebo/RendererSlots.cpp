@@ -129,7 +129,7 @@ RendererSlotAcquireResult CLibplaceboRendererSlots::Reserve(
     record.state = RendererSlotLifecycleState::OCCUPIED;
     record.occupancy.emplace(RendererSlotRecord::RendererSlotOccupancy{
         handle, RendererSlotLifecycleState::OCCUPIED, resources.presentationIdentity, resources,
-        context, std::move(states)});
+        context, std::move(states), {}});
     return {RendererSlotAcquireStatus::ACCEPTED, handle};
   }
   return {exhausted ? RendererSlotAcquireStatus::GENERATION_EXHAUSTED
@@ -202,6 +202,84 @@ RendererSlotImportStatus CLibplaceboRendererSlots::AttachImportedResource(
   it->imported = std::make_unique<LibplaceboImportedResourceBundle>(std::move(imported));
   it->state = RendererResourceLifecycleState::IMPORTED;
   return RendererSlotImportStatus::ACCEPTED;
+}
+
+RendererSlotStageStatus CLibplaceboRendererSlots::StageSubmission(
+    const RendererSlotHandle& handle,
+    const PresentationResourceLease& resource,
+    const GraphicsExecutionContextIdentity& context,
+    const VideoPicture& picture,
+    const KODI::VIDEO::VideoColorRenderRequest& color)
+{
+  auto* record = FindExactSlot(handle);
+  if (!record)
+    return RendererSlotStageStatus::STALE_SLOT;
+  auto& slot = *record->occupancy;
+  if (slot.executionContext != context)
+    return RendererSlotStageStatus::STALE_CONTEXT;
+  if (record->state != RendererSlotLifecycleState::OCCUPIED || slot.stagedSubmission)
+    return RendererSlotStageStatus::INVALID_STATE;
+  if (slot.resources.primary != resource ||
+      picture.identity.epoch != slot.presentationIdentity.epoch ||
+      picture.identity.sequence != slot.presentationIdentity.sequence ||
+      picture.identity.timelineGeneration != slot.presentationIdentity.timelineGeneration ||
+      color.identity.epoch != slot.presentationIdentity.epoch ||
+      color.identity.sequence != slot.presentationIdentity.sequence ||
+      color.identity.timelineGeneration != slot.presentationIdentity.timelineGeneration ||
+      color.handle != *resource.primaryHandle)
+  {
+    return RendererSlotStageStatus::STALE_RESOURCE;
+  }
+  RendererSlotStagedSubmission staged;
+  staged.picture = std::make_unique<VideoPicture>();
+  staged.picture->CopyRef(picture);
+  staged.color = color;
+  staged.primary = resource;
+  slot.stagedSubmission.emplace(std::move(staged));
+  return RendererSlotStageStatus::ACCEPTED;
+}
+
+const RendererSlotStagedSubmission* CLibplaceboRendererSlots::FindStagedSubmission(
+    const RenderFrameHandle& presentationHandle,
+    const GraphicsExecutionContextIdentity& context,
+    RendererSlotHandle* slotHandle) const
+{
+  for (const auto& record : m_slots)
+  {
+    if (record.state != RendererSlotLifecycleState::OCCUPIED || !record.occupancy)
+      continue;
+    const auto& slot = *record.occupancy;
+    if (slot.executionContext != context || !slot.stagedSubmission ||
+        slot.resources.primary.primaryHandle != presentationHandle)
+      continue;
+    if (slotHandle)
+      *slotHandle = slot.handle;
+    return &*slot.stagedSubmission;
+  }
+  return nullptr;
+}
+
+std::optional<RendererSlotHandle> CLibplaceboRendererSlots::FindSlotForPresentation(
+    const RenderFrameHandle& presentationHandle,
+    const GraphicsExecutionContextIdentity& context) const
+{
+  for (const auto& record : m_slots)
+  {
+    if (!record.occupancy || record.state == RendererSlotLifecycleState::FREE)
+      continue;
+    const auto& slot = *record.occupancy;
+    if (slot.executionContext == context && slot.resources.primary.primaryHandle == presentationHandle)
+      return slot.handle;
+  }
+  return std::nullopt;
+}
+
+void CLibplaceboRendererSlots::ClearStagedSubmission(
+    const RendererSlotHandle& handle, const GraphicsExecutionContextIdentity& context)
+{
+  auto* record = FindExactSlot(handle);
+  if (record && record->occupancy && record->occupancy->executionContext == context)
+    record->occupancy->stagedSubmission.reset();
 }
 
 RendererSlotTransitionStatus CLibplaceboRendererSlots::TerminalizeResource(
@@ -550,6 +628,8 @@ RendererSlotSnapshot CLibplaceboRendererSlots::MakeSnapshot(
         {resource.lease, resource.state, resource.outstandingWork, resource.renderWork,
          resource.imported ? resource.imported->images
                            : std::vector<LibplaceboImportedImageDescriptor>{},
+         resource.imported ? std::optional<LibplaceboFrameImporterKind>{resource.imported->importer}
+                           : std::nullopt,
          resource.activeBorrows, resource.retirementRequested});
   }
   return snapshot;

@@ -4176,19 +4176,55 @@ bool CRenderManager::IsGuiLayer()
 }
 
 /* simple present method */
+class CRenderManager::PresentationAuthorizationValidator final
+  : public IRendererPresentationAuthorizationValidator
+{
+public:
+  PresentationAuthorizationValidator(const CRenderManager& manager,
+                                     RendererPresentationAuthorization authorization)
+    : m_manager(manager), m_authorization(std::move(authorization))
+  {
+  }
+
+  bool IsCurrent(const RendererPresentationAuthorization& authorization) const override
+  {
+    const bool sameIdentity =
+        authorization.identity.epoch == m_authorization.identity.epoch &&
+        authorization.identity.sequence == m_authorization.identity.sequence &&
+        authorization.identity.timelineGeneration == m_authorization.identity.timelineGeneration;
+    if (!sameIdentity ||
+        authorization.handle != m_authorization.handle ||
+        authorization.rendererExecutionGeneration != m_authorization.rendererExecutionGeneration)
+    {
+      return false;
+    }
+    std::unique_lock lock(m_manager.m_presentlock);
+    return m_manager.m_current == authorization.handle;
+  }
+
+private:
+  const CRenderManager& m_manager;
+  RendererPresentationAuthorization m_authorization;
+};
+
 void CRenderManager::PresentSingle(const PresentationSnapshot& snapshot,
                                    bool clear,
                                    DWORD flags,
                                    DWORD alpha)
 {
+  const RendererPresentationAuthorization authorization{snapshot.current.identity,
+                                                         snapshot.current.handle,
+                                                         m_pRenderer->GetRendererExecutionGeneration()};
+  PresentationAuthorizationValidator validator(*this, authorization);
   if (snapshot.current.presentField == FS_BOT)
     m_pRenderer->RenderUpdate(snapshot.current.handle, snapshot.past, clear,
-                              flags | RENDER_FLAG_BOT, alpha);
+                              flags | RENDER_FLAG_BOT, alpha, authorization, validator);
   else if (snapshot.current.presentField == FS_TOP)
     m_pRenderer->RenderUpdate(snapshot.current.handle, snapshot.past, clear,
-                              flags | RENDER_FLAG_TOP, alpha);
+                              flags | RENDER_FLAG_TOP, alpha, authorization, validator);
   else
-    m_pRenderer->RenderUpdate(snapshot.current.handle, snapshot.past, clear, flags, alpha);
+    m_pRenderer->RenderUpdate(snapshot.current.handle, snapshot.past, clear, flags, alpha,
+                              authorization, validator);
 }
 
 /* new simpler method of handling interlaced material, *
@@ -4198,23 +4234,31 @@ void CRenderManager::PresentFields(const PresentationSnapshot& snapshot,
                                    DWORD flags,
                                    DWORD alpha)
 {
+  const RendererPresentationAuthorization authorization{snapshot.current.identity,
+                                                         snapshot.current.handle,
+                                                         m_pRenderer->GetRendererExecutionGeneration()};
+  PresentationAuthorizationValidator validator(*this, authorization);
   if (snapshot.step == PRESENT_FRAME)
   {
     if (snapshot.current.presentField == FS_BOT)
       m_pRenderer->RenderUpdate(snapshot.current.handle, snapshot.past, clear,
-                                flags | RENDER_FLAG_BOT | RENDER_FLAG_FIELD0, alpha);
+                                flags | RENDER_FLAG_BOT | RENDER_FLAG_FIELD0, alpha, authorization,
+                                validator);
     else
       m_pRenderer->RenderUpdate(snapshot.current.handle, snapshot.past, clear,
-                                flags | RENDER_FLAG_TOP | RENDER_FLAG_FIELD0, alpha);
+                                flags | RENDER_FLAG_TOP | RENDER_FLAG_FIELD0, alpha, authorization,
+                                validator);
   }
   else
   {
     if (snapshot.current.presentField == FS_TOP)
       m_pRenderer->RenderUpdate(snapshot.current.handle, snapshot.past, clear,
-                                flags | RENDER_FLAG_BOT | RENDER_FLAG_FIELD1, alpha);
+                                flags | RENDER_FLAG_BOT | RENDER_FLAG_FIELD1, alpha, authorization,
+                                validator);
     else
       m_pRenderer->RenderUpdate(snapshot.current.handle, snapshot.past, clear,
-                                flags | RENDER_FLAG_TOP | RENDER_FLAG_FIELD1, alpha);
+                                flags | RENDER_FLAG_TOP | RENDER_FLAG_FIELD1, alpha, authorization,
+                                validator);
   }
 }
 
@@ -4223,19 +4267,25 @@ void CRenderManager::PresentBlend(const PresentationSnapshot& snapshot,
                                   DWORD flags,
                                   DWORD alpha)
 {
+  const RendererPresentationAuthorization authorization{snapshot.current.identity,
+                                                         snapshot.current.handle,
+                                                         m_pRenderer->GetRendererExecutionGeneration()};
+  PresentationAuthorizationValidator validator(*this, authorization);
   if (snapshot.current.presentField == FS_BOT)
   {
     m_pRenderer->RenderUpdate(snapshot.current.handle, snapshot.past, clear,
-                              flags | RENDER_FLAG_BOT | RENDER_FLAG_NOOSD, alpha);
+                              flags | RENDER_FLAG_BOT | RENDER_FLAG_NOOSD, alpha, authorization,
+                              validator);
     m_pRenderer->RenderUpdate(snapshot.current.handle, snapshot.past, false,
-                              flags | RENDER_FLAG_TOP, alpha / 2);
+                              flags | RENDER_FLAG_TOP, alpha / 2, authorization, validator);
   }
   else
   {
     m_pRenderer->RenderUpdate(snapshot.current.handle, snapshot.past, clear,
-                              flags | RENDER_FLAG_TOP | RENDER_FLAG_NOOSD, alpha);
+                              flags | RENDER_FLAG_TOP | RENDER_FLAG_NOOSD, alpha, authorization,
+                              validator);
     m_pRenderer->RenderUpdate(snapshot.current.handle, snapshot.past, false,
-                              flags | RENDER_FLAG_BOT, alpha / 2);
+                              flags | RENDER_FLAG_BOT, alpha / 2, authorization, validator);
   }
 }
 

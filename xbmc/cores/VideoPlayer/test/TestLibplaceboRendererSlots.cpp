@@ -87,6 +87,35 @@ TEST(LibplaceboRendererSlotsTest, SlotAndPresentationAndPrimaryLeaseIdentitiesRe
   EXPECT_EQ(resources.primary.primaryHandle, PrimaryHandle(53));
 }
 
+TEST(LibplaceboRendererSlotsTest, StagedSubmissionRemainsBoundToExactSlotContextAndPrimaryHandle)
+{
+  CLibplaceboRendererSlots slots(1);
+  const auto resources = SinglePrimary();
+  const auto reservation = slots.ReserveCurrentExecution(resources, Context());
+  ASSERT_TRUE(reservation.IsAccepted());
+
+  VideoPicture picture;
+  picture.identity = resources.presentationIdentity;
+  KODI::VIDEO::VideoColorRenderRequest color;
+  color.identity = picture.identity;
+  color.handle = *resources.primary.primaryHandle;
+
+  EXPECT_EQ(slots.StageSubmission(reservation.handle, resources.primary, Context(), picture, color),
+            RendererSlotStageStatus::ACCEPTED);
+  RendererSlotHandle stagedSlot;
+  const auto* staged = slots.FindStagedSubmission(*resources.primary.primaryHandle, Context(), &stagedSlot);
+  ASSERT_NE(staged, nullptr);
+  ASSERT_NE(staged->picture, nullptr);
+  EXPECT_EQ(stagedSlot, reservation.handle);
+  EXPECT_EQ(staged->picture->identity.sequence, picture.identity.sequence);
+
+  EXPECT_EQ(slots.StageSubmission(reservation.handle, resources.primary, Context(), picture, color),
+            RendererSlotStageStatus::INVALID_STATE);
+  EXPECT_EQ(slots.FindStagedSubmission(*resources.primary.primaryHandle, Context(20)), nullptr);
+  slots.ClearStagedSubmission(reservation.handle, Context());
+  EXPECT_EQ(slots.FindStagedSubmission(*resources.primary.primaryHandle, Context()), nullptr);
+}
+
 TEST(LibplaceboRendererSlotsTest, SlotReuseAdvancesGenerationAndContainsStaleSlotMutation)
 {
   CLibplaceboRendererSlots slots(1);

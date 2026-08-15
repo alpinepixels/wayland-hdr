@@ -461,6 +461,7 @@ protected:
   };
 
   struct PresentationSnapshot;
+  class PresentationAuthorizationValidator;
   struct AuthorityRevocationSnapshot;
 
   enum class OutputAuthorizationPublicationRoute

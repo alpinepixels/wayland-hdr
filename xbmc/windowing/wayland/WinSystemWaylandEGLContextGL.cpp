@@ -180,6 +180,7 @@ void CWinSystemWaylandEGLContextGL::OnVideoOutputSurfaceRecreated(
   // This is physical surface initialization only; it neither creates nor
   // promotes video-output authority.
   InitializeDefaultFramebufferOpaque(geometry.attachedBuffer, hdr);
+  PublishOpenGLRenderSurfaceLifetime();
 }
 
 void CWinSystemWaylandEGLContextGL::OnVideoOutputTransitionRejected(
@@ -233,6 +234,28 @@ bool CWinSystemWaylandEGLContextGL::CreateContext()
   return true;
 }
 
+void CWinSystemWaylandEGLContextGL::PublishOpenGLRenderSurfaceLifetime()
+{
+  const auto context = m_openGLContextLifetime.Snapshot();
+  const CSizeInt extent = GetNativeWindowAttachedSize();
+  if (!context.IsCurrent() || extent.Width() <= 0 || extent.Height() <= 0 ||
+      m_nextOpenGLRenderSurfaceGeneration == std::numeric_limits<uint64_t>::max())
+  {
+    // A missing drawable is not an old drawable.  Consumers fail closed until
+    // the window system publishes a new committed lifetime.
+    m_openGLRenderSurfaceLifetime = {};
+    return;
+  }
+
+  m_openGLRenderSurfaceLifetime = {context.generation, ++m_nextOpenGLRenderSurfaceGeneration,
+                                   static_cast<uint32_t>(extent.Width()),
+                                   static_cast<uint32_t>(extent.Height())};
+  CLog::LogF(LOGDEBUG,
+             "WAYLAND EGL GL: committed default drawable contextGeneration={} surfaceGeneration={} extent={}x{}",
+             context.generation, m_openGLRenderSurfaceLifetime.surfaceGeneration,
+             m_openGLRenderSurfaceLifetime.pixelWidth, m_openGLRenderSurfaceLifetime.pixelHeight);
+}
+
 void CWinSystemWaylandEGLContextGL::SetContextSize(CSizeInt size)
 {
   CWinSystemWaylandEGLContext::SetContextSize(size);
@@ -243,6 +266,10 @@ void CWinSystemWaylandEGLContextGL::SetContextSize(CSizeInt size)
     CLog::LogF(LOGDEBUG, "Resetting render system to {}x{}", size.Width(), size.Height());
     CRenderSystemGL::ResetRenderSystem(size.Width(), size.Height());
   }
+
+  // A committed Wayland drawable resize is a replacement lifetime even where
+  // a native EGL surface happens to retain the same handle.
+  PublishOpenGLRenderSurfaceLifetime();
 }
 
 void CWinSystemWaylandEGLContextGL::SetVSyncImpl(bool enable)
@@ -431,6 +458,7 @@ void CWinSystemWaylandEGLContextGL::OnContextCreated()
     CLog::Log(LOGERROR,
               "WAYLAND EGL GL: failed to publish exact OpenGL context lifetime");
   }
+  PublishOpenGLRenderSurfaceLifetime();
 
   // The requested compositing contract survives context recreation, but all
   // applied state belongs to the newly current GL context. Force the render
