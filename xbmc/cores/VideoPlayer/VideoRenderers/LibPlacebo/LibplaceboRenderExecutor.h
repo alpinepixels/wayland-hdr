@@ -27,6 +27,16 @@ public:
       const VideoPictureIdentity& presentation,
       const PresentationResourceLease& primary,
       const KODI::VIDEO::VideoColorRenderRequest& color);
+  [[nodiscard]] LibplaceboRenderResult ExecutePrimary(
+      ILibplaceboBackend& backend,
+      CLibplaceboRenderCore& core,
+      IRendererCompletionProvider& completionProvider,
+      CLibplaceboRendererSlots& slots,
+      LibplaceboRenderTargetResource& target,
+      const RendererSlotHandle& slot,
+      const VideoPictureIdentity& presentation,
+      const PresentationResourceLease& primary,
+      const KODI::VIDEO::QualifiedVideoExecution& execution);
 
   // Structural maintenance seam. Runtime selection will choose when to call
   // it in S11; this S10 path only polls and reconciles exact existing work.

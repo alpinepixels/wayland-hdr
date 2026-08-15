@@ -266,6 +266,17 @@ public:
   explicit CVaapiRenderPicture(int id) : CVideoBuffer(id) { }
   void GetPlanes(uint8_t*(&planes)[YuvImage::MAX_PLANES]) override;
   void GetStrides(int(&strides)[YuvImage::MAX_PLANES]) override;
+
+  /*!\brief Publish the native NV12/P010 sampling layout selected for this surface.
+   *
+   * FFmpeg's software-format metadata describes the decoded samples, while
+   * the VAAPI output owns the actual render surface.  The standalone DMA-BUF
+   * importer samples that surface as two native layers, so retain the exact
+   * physical packing here at the decoder/output handoff.  Other VA formats
+   * deliberately remain outside the first-scope standalone import matrix.
+   */
+  [[nodiscard]] bool QualifySourceLayoutForSurface();
+
   VideoPicture DVDPic;
   CVaapiProcessedPicture procPic;
   AVFrame *avFrame = nullptr;

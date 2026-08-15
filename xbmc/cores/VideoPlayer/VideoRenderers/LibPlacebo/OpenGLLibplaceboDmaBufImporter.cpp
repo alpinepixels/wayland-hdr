@@ -5,6 +5,8 @@
 
 #include "OpenGLLibplaceboDmaBufImporter.h"
 
+#include "utils/log.h"
+
 #include <algorithm>
 #include <array>
 #include <utility>
@@ -41,14 +43,27 @@ LibplaceboOperationStatus ValidateTopology(const ExternalImageDescriptor& descri
 {
   if (descriptor.layers.size() != 2 || layout.planes.size() != 2 ||
       layout.sourceLayoutKind != KODI::VIDEO::VideoSourceLayoutKind::HARDWARE_PLANES)
+  {
+    CLog::Log(LOGWARNING,
+              "STANDALONE-LIBPLACEBO GL DMA-BUF rejected topology descriptorLayers={} "
+              "layoutPlanes={} sourceLayout={}",
+              descriptor.layers.size(), layout.planes.size(),
+              static_cast<int>(layout.sourceLayoutKind));
     return LibplaceboOperationStatus::UNSUPPORTED_EXTERNAL_TOPOLOGY;
+  }
 
   const auto& y = descriptor.layers[0];
   const auto& uv = descriptor.layers[1];
   const bool p010 = layout.sampleDepth == 10 && layout.storageDepth == 16 && layout.bitShift == 6;
   const bool nv12 = layout.sampleDepth == 8 && layout.storageDepth == 8 && layout.bitShift == 0;
   if (!p010 && !nv12)
+  {
+    CLog::Log(LOGWARNING,
+              "STANDALONE-LIBPLACEBO GL DMA-BUF rejected packing sampleDepth={} storageDepth={} "
+              "bitShift={}",
+              layout.sampleDepth, layout.storageDepth, layout.bitShift);
     return LibplaceboOperationStatus::UNSUPPORTED_EXTERNAL_TOPOLOGY;
+  }
   if (y.componentCount != 1 || !SameMapping(y.componentMapping, Y_MAPPING) ||
       uv.componentCount != 2 || !SameMapping(uv.componentMapping, UV_MAPPING) ||
       y.width != descriptor.width || y.height != descriptor.height ||
@@ -62,7 +77,15 @@ LibplaceboOperationStatus ValidateTopology(const ExternalImageDescriptor& descri
       layout.planes[1].height != uv.height ||
       !SameMapping(layout.planes[0].componentMapping, y.componentMapping) ||
       !SameMapping(layout.planes[1].componentMapping, uv.componentMapping))
+  {
+    CLog::Log(LOGWARNING,
+              "STANDALONE-LIBPLACEBO GL DMA-BUF rejected exact two-plane topology "
+              "y={}x{} components={} uv={}x{} components={} expected={}x{}/{}x{}",
+              y.width, y.height, y.componentCount, uv.width, uv.height, uv.componentCount,
+              descriptor.width, descriptor.height, (descriptor.width + 1) / 2,
+              (descriptor.height + 1) / 2);
     return LibplaceboOperationStatus::UNSUPPORTED_EXTERNAL_TOPOLOGY;
+  }
 
   return LibplaceboOperationStatus::SUCCESS;
 }

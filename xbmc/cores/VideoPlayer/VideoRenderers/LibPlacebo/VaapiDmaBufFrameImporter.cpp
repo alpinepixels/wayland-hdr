@@ -7,6 +7,7 @@
 #include "cores/VideoPlayer/Buffers/VideoBuffer.h"
 #include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h"
 #include "cores/VideoPlayer/DVDCodecs/Video/VAAPI.h"
+#include "utils/log.h"
 
 #include <array>
 #include <utility>
@@ -160,10 +161,42 @@ VaapiDmaBufExportResult CVaapiDmaBufExportAdapter::Export(CVideoBuffer& buffer,
   if (syncStatus != VA_STATUS_SUCCESS)
     return ExportFailure(LibplaceboOperationStatus::EXTERNAL_SYNC_FAILED);
 
+  CLog::Log(LOGDEBUG,
+            "STANDALONE-LIBPLACEBO VAAPI DMA-BUF descriptor sourceFourcc={} "
+            "exportedFourcc={} objects={} layers={} extent={}x{}",
+            picture->procPic.fourcc, vaDescriptor.fourcc, vaDescriptor.num_objects,
+            vaDescriptor.num_layers, vaDescriptor.width, vaDescriptor.height);
+  const auto loggedObjects =
+      std::min<uint32_t>(vaDescriptor.num_objects, std::size(vaDescriptor.objects));
+  for (uint32_t index = 0; index < loggedObjects; ++index)
+  {
+    const auto& object = vaDescriptor.objects[index];
+    CLog::Log(LOGDEBUG,
+              "STANDALONE-LIBPLACEBO VAAPI DMA-BUF object={} size={} modifier={:016x}", index,
+              object.size, object.drm_format_modifier);
+  }
+  const auto loggedLayers =
+      std::min<uint32_t>(vaDescriptor.num_layers, std::size(vaDescriptor.layers));
+  for (uint32_t index = 0; index < loggedLayers; ++index)
+  {
+    const auto& layer = vaDescriptor.layers[index];
+    CLog::Log(LOGDEBUG,
+              "STANDALONE-LIBPLACEBO VAAPI DMA-BUF layer={} format={} planes={} "
+              "object0={} offset0={} pitch0={}",
+              index, layer.drm_format, layer.num_planes, layer.object_index[0], layer.offset[0],
+              layer.pitch[0]);
+  }
+
   const bool p010 = picture->procPic.fourcc == VA_FOURCC_P010;
   if (vaDescriptor.fourcc != static_cast<uint32_t>(picture->procPic.fourcc) ||
       vaDescriptor.num_layers != 2)
+  {
+    CLog::Log(LOGWARNING,
+              "STANDALONE-LIBPLACEBO VAAPI DMA-BUF rejected topology: expected fourcc={} "
+              "and two layers, got fourcc={} layers={}",
+              picture->procPic.fourcc, vaDescriptor.fourcc, vaDescriptor.num_layers);
     return ExportFailure(LibplaceboOperationStatus::UNSUPPORTED_EXTERNAL_TOPOLOGY);
+  }
 
   const std::array<uint32_t, 2> expectedFormats{p010 ? DRM_FORMAT_R16 : DRM_FORMAT_R8,
                                                 p010 ? DRM_FORMAT_GR1616 : DRM_FORMAT_GR88};
@@ -177,7 +210,14 @@ VaapiDmaBufExportResult CVaapiDmaBufExportAdapter::Export(CVideoBuffer& buffer,
     const auto& layer = vaDescriptor.layers[index];
     if (layer.num_planes != 1 || layer.drm_format != expectedFormats[index] ||
         layer.object_index[0] >= vaDescriptor.num_objects || layer.pitch[0] == 0)
+    {
+      CLog::Log(LOGWARNING,
+                "STANDALONE-LIBPLACEBO VAAPI DMA-BUF rejected layer={} expectedFormat={} "
+                "actualFormat={} planes={} object={} pitch={}",
+                index, expectedFormats[index], layer.drm_format, layer.num_planes,
+                layer.object_index[0], layer.pitch[0]);
       return ExportFailure(LibplaceboOperationStatus::UNSUPPORTED_EXTERNAL_TOPOLOGY);
+    }
 
     ExternalImageLayerDescriptor exportedLayer;
     exportedLayer.planeIndex = index;
@@ -211,7 +251,13 @@ VaapiDmaBufExportResult CVaapiDmaBufExportAdapter::Export(CVideoBuffer& buffer,
 
   const ExternalImageDeviceDomainIdentity decodeDomain{picture->renderNodeDeviceIdentity};
   if (!decodeDomain.IsValid())
+  {
+    CLog::Log(LOGWARNING,
+              "STANDALONE-LIBPLACEBO VAAPI DMA-BUF rejected missing decoder device domain "
+              "for exported surface fourcc={}",
+              vaDescriptor.fourcc);
     return ExportFailure(LibplaceboOperationStatus::INCOMPATIBLE_EXTERNAL_DEVICE_DOMAIN);
+  }
 
   return {LibplaceboOperationStatus::SUCCESS, std::move(descriptor), std::move(importedLayout),
           decodeDomain, std::move(lifetime)};
@@ -280,9 +326,17 @@ LibplaceboFrameImportResult CVaapiDmaBufFrameImporter::Import(
   }
 
   const auto importDomain = m_importDomain.DeviceDomain();
-  if (AdmitExternalImageDeviceDomain(exported.decodeDeviceDomain, importDomain) !=
-      ExternalImageDeviceDomainAdmission::ACCEPTED)
+  const auto domainAdmission =
+      AdmitExternalImageDeviceDomain(exported.decodeDeviceDomain, importDomain);
+  if (domainAdmission != ExternalImageDeviceDomainAdmission::ACCEPTED)
+  {
+    CLog::Log(LOGWARNING,
+              "STANDALONE-LIBPLACEBO VAAPI DMA-BUF rejected device domain decode={} import={} "
+              "admission={}",
+              exported.decodeDeviceDomain.value, importDomain.value,
+              static_cast<int>(domainAdmission));
     return {LibplaceboOperationStatus::INCOMPATIBLE_EXTERNAL_DEVICE_DOMAIN, std::nullopt};
+  }
 
   LibplaceboDmaBufImportRequest directRequest{
       &*exported.descriptor, request.resource, request.expectedExecutionContext,

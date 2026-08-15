@@ -62,4 +62,20 @@ LibplaceboRenderParamsBuildResult CLibplaceboRenderParamsBuilder::Build(
   return {LibplaceboRenderParamsBuildStatus::SUCCESS,
           LibplaceboPreparedRenderParams{std::move(colorMap), params}};
 }
+
+LibplaceboRenderParamsBuildResult CLibplaceboRenderParamsBuilder::BuildDirect(
+    const KODI::VIDEO::DirectVideoExecutionAuthorization& authorization) const
+{
+  if (!authorization.IsGenerationQualified())
+    return {LibplaceboRenderParamsBuildStatus::INVALID_QUALIFIED_REQUEST, std::nullopt};
+
+  // DIRECT is S08's explicit no-transform authorization. Keep libplacebo's
+  // renderer in the same target/ownership pipeline, but supply no color-map
+  // or peak-detection policy that could invent processing.
+  pl_render_params params = pl_render_default_params;
+  params.color_map_params = nullptr;
+  params.peak_detect_params = nullptr;
+  return {LibplaceboRenderParamsBuildStatus::SUCCESS,
+          LibplaceboPreparedRenderParams{nullptr, params}};
+}
 } // namespace KODI::VIDEO::LIBPLACEBO

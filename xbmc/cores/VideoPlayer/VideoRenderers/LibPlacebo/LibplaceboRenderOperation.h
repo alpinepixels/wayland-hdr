@@ -11,6 +11,7 @@
 #include "LibplaceboRenderTarget.h"
 #include "RendererCompletion.h"
 #include "cores/VideoPlayer/VideoColorRenderRequest.h"
+#include "cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h"
 
 #include <optional>
 #include <vector>
@@ -27,14 +28,28 @@ struct LibplaceboRenderRequest
   LibplaceboRenderTargetIdentity target;
   RenderTargetContentIdentity content;
   LibplaceboExecutionDomain executionDomain;
+  // Retained for existing PROCESS-only construction tests and callers. New
+  // DIRECT/PROCESS transport uses qualifiedExecution; both are generic,
+  // backend-neutral policy evidence.
   const KODI::VIDEO::VideoColorRenderRequest* qualifiedColor{};
+  const KODI::VIDEO::QualifiedVideoExecution* qualifiedExecution{};
 
   [[nodiscard]] bool IsStructurallyValid() const
   {
     if (!presentationIdentity.IsPresentationAdmissible() || !work.IsValid() || !target.IsValid() ||
         !content.IsValid() || content.target != target || content.renderedWork != work ||
-        !executionDomain.IsValid() || qualifiedColor == nullptr || importedResources.empty())
+        !executionDomain.IsValid() || importedResources.empty())
       return false;
+
+    if (qualifiedExecution != nullptr)
+    {
+      if (!qualifiedExecution->IsGenerationQualified())
+        return false;
+    }
+    else if (qualifiedColor == nullptr || !qualifiedColor->IsGenerationQualified())
+    {
+      return false;
+    }
 
     bool containsWorkResource{false};
     for (const auto* resource : importedResources)

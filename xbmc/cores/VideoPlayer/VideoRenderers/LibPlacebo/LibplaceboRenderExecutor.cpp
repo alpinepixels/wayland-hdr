@@ -63,16 +63,36 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
     const PresentationResourceLease& primary,
     const KODI::VIDEO::VideoColorRenderRequest& color)
 {
-  if (!IsS083DolbyVisionProcessingAdmitted(color))
+  return ExecutePrimary(backend, core, completionProvider, slots, target, slot, presentation, primary,
+                        KODI::VIDEO::QualifiedVideoExecution::Process(color));
+}
+
+LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
+    ILibplaceboBackend& backend,
+    CLibplaceboRenderCore& core,
+    IRendererCompletionProvider& completionProvider,
+    CLibplaceboRendererSlots& slots,
+    LibplaceboRenderTargetResource& target,
+    const RendererSlotHandle& slot,
+    const VideoPictureIdentity& presentation,
+    const PresentationResourceLease& primary,
+    const KODI::VIDEO::QualifiedVideoExecution& execution)
+{
+  const auto* color = execution.ProcessRequest();
+  const auto* direct = execution.DirectAuthorization();
+  if (!execution.IsGenerationQualified() || (color == nullptr && direct == nullptr) ||
+      (color && !IsS083DolbyVisionProcessingAdmitted(*color)) ||
+      (direct && direct->scanMode != KODI::VIDEO::SourceScanMode::PROGRESSIVE))
     return {{}, LibplaceboOperationStatus::UNSUPPORTED, std::nullopt};
   const auto snapshot = backend.Snapshot();
   if (!snapshot.IsReady() || !core.IsExactFor(snapshot))
     return {{}, LibplaceboOperationStatus::STALE_CONTEXT, std::nullopt};
-  const bool samePresentation =
-      color.identity.epoch == presentation.epoch &&
-      color.identity.sequence == presentation.sequence &&
-      color.identity.timelineGeneration == presentation.timelineGeneration;
-  if (!samePresentation || !primary.primaryHandle || color.handle != *primary.primaryHandle)
+  const auto* identity = execution.Identity();
+  const auto* handle = execution.Handle();
+  const bool samePresentation = identity && identity->epoch == presentation.epoch &&
+                                identity->sequence == presentation.sequence &&
+                                identity->timelineGeneration == presentation.timelineGeneration;
+  if (!samePresentation || !handle || !primary.primaryHandle || *handle != *primary.primaryHandle)
     return {{}, LibplaceboOperationStatus::STALE_RESOURCE, std::nullopt};
   if (target.Descriptor().identity.executionContext != snapshot.executionContext)
     return {{}, LibplaceboOperationStatus::STALE_TARGET, std::nullopt};
@@ -81,13 +101,14 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
       slots.AcquireImportedResourceBorrow(slot, presentation, primary, snapshot.executionContext);
   if (!sourceBorrow.IsAccepted())
     return {{}, ToStatus(sourceBorrow.status), std::nullopt};
-  auto source = m_sourceBuilder.BuildPrimary({std::move(*sourceBorrow.borrow), &color});
+  auto source = m_sourceBuilder.BuildPrimary({std::move(*sourceBorrow.borrow), nullptr, &execution});
   if (!source.IsSuccess())
     return {{}, LibplaceboOperationStatus::INVALID_REQUEST, std::nullopt};
   auto targetBorrow = target.Borrow();
   if (!targetBorrow)
     return {{}, LibplaceboOperationStatus::STALE_TARGET, std::nullopt};
-  auto targetFrame = m_targetBuilder.Build(std::move(*targetBorrow), color);
+  auto targetFrame = color ? m_targetBuilder.Build(std::move(*targetBorrow), *color)
+                           : m_targetBuilder.BuildDirect(std::move(*targetBorrow), *direct);
   if (!targetFrame.IsSuccess())
     return {{},
             targetFrame.status == LibplaceboTargetFrameBuildStatus::UNSUPPORTED_PROCESSING
@@ -96,7 +117,7 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
                       ? LibplaceboOperationStatus::STALE_TARGET
                       : LibplaceboOperationStatus::INVALID_REQUEST,
             std::nullopt};
-  auto params = m_paramsBuilder.Build(color);
+  auto params = color ? m_paramsBuilder.Build(*color) : m_paramsBuilder.BuildDirect(*direct);
   if (!params.IsSuccess())
     return {{},
             params.status == LibplaceboRenderParamsBuildStatus::UNSUPPORTED_PROCESSING
@@ -104,10 +125,12 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
                 : LibplaceboOperationStatus::INVALID_REQUEST,
             std::nullopt};
 
-  // All three transient descriptions were built from this one qualified
-  // request. Recheck its admission immediately before reserving ownership for
-  // GPU work; no builder result carries an independently mutable policy.
-  if (!IsS083DolbyVisionProcessingAdmitted(color))
+  // All transient descriptions were built from this one immutable S08
+  // transport. DIRECT stays separate from PROCESS while sharing exact work
+  // reservation and completion ownership.
+  if (!execution.IsGenerationQualified() ||
+      (color && !IsS083DolbyVisionProcessingAdmitted(*color)) ||
+      (direct && !direct->IsGenerationQualified()))
     return {{}, LibplaceboOperationStatus::STALE_RESOURCE, std::nullopt};
 
   const auto lease =
@@ -141,7 +164,8 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
                                     reservation.target,
                                     reservation.content,
                                     snapshot.executionDomain,
-                                    &color};
+                                    color,
+                                    &execution};
   auto result = core.ExecuteRenderRequest({std::move(authority), &sourceFrame.Frame(),
                                            &targetFrame.prepared->Frame(),
                                            &params.prepared->Params(), lease});

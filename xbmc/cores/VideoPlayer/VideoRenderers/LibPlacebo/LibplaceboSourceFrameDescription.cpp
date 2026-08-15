@@ -273,6 +273,61 @@ LibplaceboSourceFrameDescriptionStatus PopulateLibplaceboSourceFrameDescription(
   return LibplaceboSourceFrameDescriptionStatus::SUCCESS;
 }
 
+LibplaceboSourceFrameDescriptionStatus PopulateLibplaceboDirectSourceFrameDescription(
+    const KODI::VIDEO::DirectVideoExecutionAuthorization& authorization,
+    const LibplaceboImportedResourceLayout& importedLayout,
+    pl_frame& frame)
+{
+  const auto& source = authorization.source;
+  if (!authorization.IsGenerationQualified() || !source.IsStructurallyValid() ||
+      !importedLayout.IsStructurallyValid() ||
+      source.layout.kind != importedLayout.sourceLayoutKind ||
+      source.layout.decodedWidth != importedLayout.decodedWidth ||
+      source.layout.decodedHeight != importedLayout.decodedHeight ||
+      source.layout.packing.sampleDepth != importedLayout.sampleDepth ||
+      source.layout.packing.storageDepth != importedLayout.storageDepth ||
+      source.layout.packing.bitShift != importedLayout.bitShift ||
+      authorization.scanMode != KODI::VIDEO::SourceScanMode::PROGRESSIVE ||
+      authorization.visibleCrop.left != source.layout.cropLeft ||
+      authorization.visibleCrop.top != source.layout.cropTop ||
+      authorization.visibleCrop.right != source.layout.cropRight ||
+      authorization.visibleCrop.bottom != source.layout.cropBottom ||
+      source.classification == KODI::VIDEO::VideoSourceClassification::HDR10_PLUS ||
+      IsDolbyVisionClassification(source.classification))
+  {
+    return LibplaceboSourceFrameDescriptionStatus::INVALID_SOURCE_COLOR;
+  }
+
+  frame.repr.sys = AvToPlColorSystem(source.encoding.matrix);
+  switch (source.encoding.range)
+  {
+    case KODI::VIDEO::VideoColorRange::FULL:
+      frame.repr.levels = PL_COLOR_LEVELS_FULL;
+      break;
+    case KODI::VIDEO::VideoColorRange::LIMITED:
+      frame.repr.levels = PL_COLOR_LEVELS_LIMITED;
+      break;
+    default:
+      frame.repr.levels = PL_COLOR_LEVELS_UNKNOWN;
+      break;
+  }
+  frame.repr.alpha = PL_ALPHA_NONE;
+  frame.repr.bits.sample_depth = importedLayout.storageDepth;
+  frame.repr.bits.color_depth = importedLayout.sampleDepth;
+  frame.repr.bits.bit_shift = importedLayout.bitShift;
+  frame.repr.dovi = nullptr;
+  frame.color.primaries = AvToPlPrimaries(source.encoding.primaries);
+  frame.color.transfer = AvToPlTransfer(source.encoding.transfer);
+  MapStaticMetadata(source.staticMetadata, frame.color.hdr);
+  frame.crop = {static_cast<float>(authorization.visibleCrop.left),
+                static_cast<float>(authorization.visibleCrop.top),
+                static_cast<float>(source.layout.decodedWidth - authorization.visibleCrop.right),
+                static_cast<float>(source.layout.decodedHeight - authorization.visibleCrop.bottom)};
+  frame.rotation = PL_ROTATION_0;
+  ApplyChromaLocation(source.encoding.chromaLocation, importedLayout, frame);
+  return LibplaceboSourceFrameDescriptionStatus::SUCCESS;
+}
+
 LibplaceboSourceFrameDescriptionStatus PopulateLibplaceboDolbyVisionDescription(
     const KODI::VIDEO::VideoColorRenderRequest& request,
     LibplaceboFrameDescriptionBacking& backing,

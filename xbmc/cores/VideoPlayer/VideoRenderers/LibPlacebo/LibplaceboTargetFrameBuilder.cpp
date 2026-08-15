@@ -229,4 +229,66 @@ LibplaceboTargetFrameBuildResult CLibplaceboTargetFrameBuilder::Build(
   return {LibplaceboTargetFrameBuildStatus::SUCCESS,
           LibplaceboPreparedTargetFrame{std::move(borrow), frame}};
 }
+
+LibplaceboTargetFrameBuildResult CLibplaceboTargetFrameBuilder::BuildDirect(
+    LibplaceboRenderTargetBorrow borrow,
+    const KODI::VIDEO::DirectVideoExecutionAuthorization& authorization) const
+{
+  if (!borrow.IsValid() || !borrow.View().IsStructurallyValid())
+    return {LibplaceboTargetFrameBuildStatus::INVALID_TARGET, std::nullopt};
+  if (!authorization.IsGenerationQualified())
+    return {LibplaceboTargetFrameBuildStatus::INVALID_QUALIFIED_REQUEST, std::nullopt};
+  const auto& view = borrow.View();
+  if (view.texture->params.format == nullptr || view.texture->params.format->num_components != 4 ||
+      view.texture->params.format->component_depth[0] < 16 || !view.texture->params.renderable)
+    return {LibplaceboTargetFrameBuildStatus::INVALID_TARGET, std::nullopt};
+
+  pl_frame frame{};
+  frame.num_planes = 1;
+  frame.planes[0].texture = view.texture;
+  frame.planes[0].components = 4;
+  frame.planes[0].component_mapping[0] = PL_CHANNEL_R;
+  frame.planes[0].component_mapping[1] = PL_CHANNEL_G;
+  frame.planes[0].component_mapping[2] = PL_CHANNEL_B;
+  frame.planes[0].component_mapping[3] = PL_CHANNEL_A;
+  frame.repr.sys = PL_COLOR_SYSTEM_RGB;
+  frame.repr.levels = PL_COLOR_LEVELS_FULL;
+  frame.repr.alpha = PL_ALPHA_INDEPENDENT;
+  frame.repr.bits.sample_depth = view.texture->params.format->component_depth[0];
+  frame.repr.bits.color_depth = view.texture->params.format->component_depth[0];
+  const auto& output = authorization.desiredOutput;
+  switch (output.encoding)
+  {
+    case KODI::VIDEO::OutputEncoding::SDR_BT709:
+      if (output.mode != KODI::VIDEO::VideoOutputMode::SDR)
+        return {LibplaceboTargetFrameBuildStatus::INVALID_QUALIFIED_REQUEST, std::nullopt};
+      frame.color.primaries = PL_COLOR_PRIM_BT_709;
+      frame.color.transfer = PL_COLOR_TRC_BT_1886;
+      break;
+    case KODI::VIDEO::OutputEncoding::PQ_BT2020:
+    {
+      if (output.mode != KODI::VIDEO::VideoOutputMode::HDR_PQ ||
+          !output.renderTarget.peakLuminanceNits ||
+          !std::isfinite(*output.renderTarget.peakLuminanceNits) ||
+          *output.renderTarget.peakLuminanceNits <= 0.0F)
+      {
+        return {LibplaceboTargetFrameBuildStatus::INVALID_TARGET_LUMINANCE, std::nullopt};
+      }
+      frame.color.primaries = PL_COLOR_PRIM_BT_2020;
+      frame.color.transfer = PL_COLOR_TRC_PQ;
+      frame.color.hdr.min_luma = output.renderTarget.minimumLuminanceNits.value_or(0.0F);
+      frame.color.hdr.max_luma = *output.renderTarget.peakLuminanceNits;
+      break;
+    }
+    default:
+      return {LibplaceboTargetFrameBuildStatus::UNSUPPORTED_PROCESSING, std::nullopt};
+  }
+  frame.crop = {0.0f, 0.0f, static_cast<float>(view.descriptor.width),
+                static_cast<float>(view.descriptor.height)};
+  frame.rotation = PL_ROTATION_0;
+  frame.acquire = nullptr;
+  frame.release = nullptr;
+  return {LibplaceboTargetFrameBuildStatus::SUCCESS,
+          LibplaceboPreparedTargetFrame{std::move(borrow), frame}};
+}
 } // namespace KODI::VIDEO::LIBPLACEBO

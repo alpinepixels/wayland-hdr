@@ -3,6 +3,7 @@
 
 #include "LibplaceboRenderTarget.h"
 #include "cores/VideoPlayer/VideoColorRenderRequest.h"
+#include "cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h"
 
 #include <optional>
 
@@ -71,5 +72,8 @@ public:
   [[nodiscard]] LibplaceboTargetFrameBuildResult Build(
       LibplaceboRenderTargetBorrow borrow,
       const KODI::VIDEO::VideoColorRenderRequest& request) const;
+  [[nodiscard]] LibplaceboTargetFrameBuildResult BuildDirect(
+      LibplaceboRenderTargetBorrow borrow,
+      const KODI::VIDEO::DirectVideoExecutionAuthorization& authorization) const;
 };
 } // namespace KODI::VIDEO::LIBPLACEBO

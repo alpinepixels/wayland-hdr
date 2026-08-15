@@ -2,6 +2,7 @@
 #pragma once
 
 #include "cores/VideoPlayer/VideoColorRenderRequest.h"
+#include "cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h"
 
 #include <libplacebo/renderer.h>
 
@@ -63,5 +64,7 @@ class CLibplaceboRenderParamsBuilder
 public:
   [[nodiscard]] LibplaceboRenderParamsBuildResult Build(
       const KODI::VIDEO::VideoColorRenderRequest& request) const;
+  [[nodiscard]] LibplaceboRenderParamsBuildResult BuildDirect(
+      const KODI::VIDEO::DirectVideoExecutionAuthorization& authorization) const;
 };
 } // namespace KODI::VIDEO::LIBPLACEBO

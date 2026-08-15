@@ -1653,6 +1653,34 @@ void CVaapiRenderPicture::GetStrides(int(&strides)[YuvImage::MAX_PLANES])
   strides[2] = avFrame->linesize[2];
 }
 
+bool CVaapiRenderPicture::QualifySourceLayoutForSurface()
+{
+  auto& layout = DVDPic.sourceColorState.layout;
+  layout.kind = KODI::VIDEO::VideoSourceLayoutKind::HARDWARE_PLANES;
+
+  switch (procPic.fourcc)
+  {
+    case VA_FOURCC_NV12:
+      layout.pixelFormat = AV_PIX_FMT_NV12;
+      layout.planeCount = 2;
+      layout.sampleDepth = 8;
+      layout.storageDepth = 8;
+      layout.packing = {8, 8, 0, KODI::VIDEO::VideoSamplePacking::LSB_ALIGNED};
+      break;
+    case VA_FOURCC_P010:
+      layout.pixelFormat = AV_PIX_FMT_P010;
+      layout.planeCount = 2;
+      layout.sampleDepth = 10;
+      layout.storageDepth = 16;
+      layout.packing = {10, 16, 6, KODI::VIDEO::VideoSamplePacking::MSB_ALIGNED};
+      break;
+    default:
+      return false;
+  }
+
+  return layout.IsStructurallyValid();
+}
+
 //-----------------------------------------------------------------------------
 // Output
 //-----------------------------------------------------------------------------
@@ -2357,6 +2385,13 @@ CVaapiRenderPicture* COutput::ProcessPicture(CVaapiProcessedPicture &pic)
     retPic->vadsp = m_config.dpy;
     retPic->renderNodeDeviceIdentity =
         m_config.context ? m_config.context->GetRenderNodeDeviceIdentity() : 0;
+    if (!retPic->QualifySourceLayoutForSurface())
+    {
+      CLog::Log(LOGDEBUG, LOGVIDEO,
+                "VAAPI::ProcessPicture - standalone native-surface layout remains unsupported "
+                "fourcc={}",
+                pic.fourcc);
+    }
   }
   else
   {

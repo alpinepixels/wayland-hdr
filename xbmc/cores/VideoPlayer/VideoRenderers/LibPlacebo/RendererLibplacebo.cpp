@@ -137,6 +137,17 @@ struct CRendererLibplacebo::StandaloneGraph
                .has_value();
   }
 
+  // Control-plane staging runs on decoder/output threads. It validates the
+  // authoritative context lifetime, but never acquires a native GL lease.
+  [[nodiscard]] bool IsLifetimeCurrent() const
+  {
+    const auto context = windowSystem ? windowSystem->GetOpenGLContextLifetimeSnapshot()
+                                      : KODI::WINDOWING::WAYLAND::OpenGLContextLifetimeSnapshot{};
+    return context.IsCurrent() && context.generation == contextGeneration && backend != nullptr &&
+           backend->Snapshot().IsReady() &&
+           backend->Snapshot().executionContext.contextGeneration == contextGeneration;
+  }
+
   [[nodiscard]] OpenGLContextRetirementDisposition Retire(
       const OpenGLContextLifetimeLease& lease)
   {
@@ -474,18 +485,30 @@ RendererSubmissionResult CRendererLibplacebo::SubmitVideoPicture(
     const RenderFrameHandle& handle,
     const KODI::VIDEO::VideoColorRenderRequest& color)
 {
+  return SubmitVideoPicture(picture, handle,
+                            KODI::VIDEO::QualifiedVideoExecution::Process(color));
+}
+
+RendererSubmissionResult CRendererLibplacebo::SubmitVideoPicture(
+    const VideoPicture& picture,
+    const RenderFrameHandle& handle,
+    const KODI::VIDEO::QualifiedVideoExecution& execution)
+{
   if (!m_graph)
     return {RendererSubmissionStatus::UNSUPPORTED_RESOURCE,
             RendererSubmissionDisposition::CALLER_RETAINED};
   if (!m_graph || m_lifecycle != StandaloneLibplaceboLifecycle::EXECUTION_QUALIFIED ||
-      !m_graph->executionQualified || m_graph->admissionClosed || !m_graph->IsExactCurrent() ||
+      !m_graph->executionQualified || m_graph->admissionClosed || !m_graph->IsLifetimeCurrent() ||
       !handle.HasGeneration() || handle.index < 0 || picture.videoBuffer == nullptr ||
-      !color.IsGenerationQualified() || !SamePresentation(picture.identity, color.identity) ||
-      color.handle != handle || color.rendererExecutionGeneration != GetRendererExecutionGeneration())
+      !execution.IsGenerationQualified() || execution.Identity() == nullptr ||
+      execution.Handle() == nullptr || !SamePresentation(picture.identity, *execution.Identity()) ||
+      *execution.Handle() != handle ||
+      execution.RendererExecutionGeneration() != GetRendererExecutionGeneration())
   {
     return {RendererSubmissionStatus::STALE_HANDLE, RendererSubmissionDisposition::CALLER_RETAINED};
   }
-  if (!KODI::VIDEO::ValidateVideoColorRenderRequestTransport(color, handle, picture.identity))
+  if (const auto* color = execution.ProcessRequest();
+      color && !KODI::VIDEO::ValidateVideoColorRenderRequestTransport(*color, handle, picture.identity))
     return {RendererSubmissionStatus::UNSUPPORTED_RESOURCE,
             RendererSubmissionDisposition::CALLER_RETAINED};
 
@@ -501,7 +524,7 @@ RendererSubmissionResult CRendererLibplacebo::SubmitVideoPicture(
             RendererSubmissionDisposition::CALLER_RETAINED};
   }
   const auto staged = m_graph->slots->StageSubmission(reserve.handle, resources.primary,
-                                                        snapshot.executionContext, picture, color);
+                                                        snapshot.executionContext, picture, execution);
   if (staged != KODI::VIDEO::LIBPLACEBO::RendererSlotStageStatus::ACCEPTED)
   {
     static_cast<void>(m_graph->slots->Retire(reserve.handle, snapshot.executionContext));
@@ -531,27 +554,37 @@ KODI::VIDEO::RendererQualifiedExecutionClass CRendererLibplacebo::GetQualifiedEx
 KODI::VIDEO::RendererQualifiedExecutionAdmission CRendererLibplacebo::AdmitQualifiedExecution(
     const KODI::VIDEO::VideoColorRenderRequest& colorRequest) const
 {
+  return AdmitQualifiedExecution(KODI::VIDEO::QualifiedVideoExecution::Process(colorRequest));
+}
+
+KODI::VIDEO::RendererQualifiedExecutionAdmission CRendererLibplacebo::AdmitQualifiedExecution(
+    const KODI::VIDEO::QualifiedVideoExecution& execution) const
+{
   if (!m_graph)
-    return KODI::VIDEO::RejectRendererQualifiedExecution(
-        colorRequest, KODI::VIDEO::RendererQualifiedExecutionRejection::UNSUPPORTED_PROCESSING);
+    return KODI::VIDEO::RejectQualifiedVideoExecution(
+        execution, KODI::VIDEO::RendererQualifiedExecutionRejection::UNSUPPORTED_PROCESSING);
   if (m_lifecycle != StandaloneLibplaceboLifecycle::EXECUTION_QUALIFIED || !m_graph ||
-      !m_graph->IsExactCurrent() || colorRequest.rendererExecutionGeneration !=
-                                      GetRendererExecutionGeneration())
+      !m_graph->IsLifetimeCurrent() || execution.RendererExecutionGeneration() !=
+                                          GetRendererExecutionGeneration())
   {
-    return KODI::VIDEO::RejectRendererQualifiedExecution(
-        colorRequest, KODI::VIDEO::RendererQualifiedExecutionRejection::EXECUTION_TARGET_UNAVAILABLE);
+    return KODI::VIDEO::RejectQualifiedVideoExecution(
+        execution, KODI::VIDEO::RendererQualifiedExecutionRejection::EXECUTION_TARGET_UNAVAILABLE);
   }
   // S08 has already selected policy.  This admission validates transport and
   // current execution only; it does not select output behavior.
-  if (!colorRequest.IsGenerationQualified() ||
-      colorRequest.scanMode != KODI::VIDEO::SourceScanMode::PROGRESSIVE)
-    return KODI::VIDEO::RejectRendererQualifiedExecution(
-        colorRequest, KODI::VIDEO::RendererQualifiedExecutionRejection::UNSUPPORTED_PROCESSING);
-  return {colorRequest.execution == KODI::VIDEO::ColorExecutionDisposition::SAFE_FALLBACK
+  const auto* direct = execution.DirectAuthorization();
+  const auto* colorRequest = execution.ProcessRequest();
+  if (!execution.IsGenerationQualified() || execution.Identity() == nullptr || execution.Handle() == nullptr ||
+      (direct && direct->scanMode != KODI::VIDEO::SourceScanMode::PROGRESSIVE) ||
+      (colorRequest && colorRequest->scanMode != KODI::VIDEO::SourceScanMode::PROGRESSIVE))
+    return KODI::VIDEO::RejectQualifiedVideoExecution(
+        execution, KODI::VIDEO::RendererQualifiedExecutionRejection::UNSUPPORTED_PROCESSING);
+  return {colorRequest && colorRequest->execution == KODI::VIDEO::ColorExecutionDisposition::SAFE_FALLBACK
               ? KODI::VIDEO::RendererQualifiedExecutionDisposition::AUTHORIZED_SAFE_FALLBACK
               : KODI::VIDEO::RendererQualifiedExecutionDisposition::EXACT_EXECUTION,
-          KODI::VIDEO::RendererQualifiedExecutionRejection::NONE, colorRequest.identity,
-          colorRequest.handle, colorRequest.rendererGeneration, colorRequest.rendererExecutionGeneration};
+          KODI::VIDEO::RendererQualifiedExecutionRejection::NONE, *execution.Identity(),
+          *execution.Handle(), direct ? direct->rendererGeneration : colorRequest->rendererGeneration,
+          execution.RendererExecutionGeneration()};
 }
 
 RendererSubmissionCapacity CRendererLibplacebo::GetSubmissionCapacity() const
@@ -597,7 +630,7 @@ KODI::VIDEO::ColorOutputSignalSubmissionStatus CRendererLibplacebo::SubmitColorO
   if (!m_graph)
     return KODI::VIDEO::ColorOutputSignalSubmissionStatus::UNSUPPORTED_COMPATIBILITY_PATH;
   if (m_lifecycle != StandaloneLibplaceboLifecycle::EXECUTION_QUALIFIED ||
-      !m_graph->IsExactCurrent() || !KODI::VIDEO::IsVideoColorOutputStateValid(output))
+      !m_graph->IsLifetimeCurrent() || !KODI::VIDEO::IsVideoColorOutputStateValid(output))
   {
     return KODI::VIDEO::ColorOutputSignalSubmissionStatus::REJECTED;
   }
@@ -892,19 +925,26 @@ void CRendererLibplacebo::RenderUpdate(
     KODI::VIDEO::LIBPLACEBO::LibplaceboFrameImportRequest importRequest{
         staged->picture.get(), staged->primary, backend.executionContext, backend};
     KODI::VIDEO::LIBPLACEBO::ILibplaceboFrameImporter* importer{};
-    if (m_graph->softwareImporter->CanImport(importRequest) ==
+    const auto softwareAdmission = m_graph->softwareImporter->CanImport(importRequest);
+    const auto vaapiAdmission = m_graph->vaapiImporter->CanImport(importRequest);
+    if (softwareAdmission ==
         KODI::VIDEO::LIBPLACEBO::LibplaceboFrameImportAdmission::ACCEPTED)
     {
       importer = m_graph->softwareImporter.get();
     }
-    else if (m_graph->vaapiImporter->CanImport(importRequest) ==
+    else if (vaapiAdmission ==
              KODI::VIDEO::LIBPLACEBO::LibplaceboFrameImportAdmission::ACCEPTED)
     {
       importer = m_graph->vaapiImporter.get();
     }
     if (importer == nullptr)
     {
-      CLog::LogF(LOGERROR, "STANDALONE-LIBPLACEBO unsupported source handle={}", handle.ToString());
+      CLog::LogF(LOGERROR,
+                 "STANDALONE-LIBPLACEBO unsupported source handle={} layout={} planes={} "
+                 "softwareAdmission={} vaapiAdmission={}",
+                 handle.ToString(), static_cast<int>(staged->picture->sourceColorState.layout.kind),
+                 staged->picture->sourceColorState.layout.planeCount,
+                 static_cast<int>(softwareAdmission), static_cast<int>(vaapiAdmission));
       static_cast<void>(m_graph->slots->Retire(slot, backend.executionContext));
       static_cast<void>(m_graph->slots->TerminalizeResource(slot, staged->primary,
                                                             backend.executionContext));
@@ -933,11 +973,12 @@ void CRendererLibplacebo::RenderUpdate(
       return;
     }
 
-    KODI::VIDEO::VideoColorRenderRequest request = staged->color;
-    request.importedLayout = *importedLayout;
+    KODI::VIDEO::QualifiedVideoExecution execution = staged->execution;
+    if (auto* request = std::get_if<KODI::VIDEO::VideoColorRenderRequest>(&execution.value))
+      request->importedLayout = *importedLayout;
     const auto render = m_graph->executor->ExecutePrimary(
         *m_graph->backend, *m_graph->core, *m_graph->completionProvider, *m_graph->slots,
-        *m_graph->target, slot, staged->picture->identity, staged->primary, request);
+        *m_graph->target, slot, staged->picture->identity, staged->primary, execution);
     // The importer owns the source lifetime after AttachImportedResource; the
     // staged CopyRef is now redundant even if render issued/failed and is
     // never used to retry a possibly-issued operation.

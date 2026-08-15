@@ -8,6 +8,7 @@
 #include "LibplaceboSourceFrameDescription.h"
 #include "RendererSlots.h"
 #include "cores/VideoPlayer/VideoColorRenderRequest.h"
+#include "cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h"
 
 #include <memory>
 #include <optional>
@@ -102,7 +103,10 @@ enum class LibplaceboFrameBuildStatus
 struct LibplaceboFrameBuildRequest
 {
   LibplaceboImportedResourceBorrow imported;
+  // Compatibility input for existing PROCESS-only callers. New execution
+  // transport uses execution and keeps DIRECT distinct from this request.
   const KODI::VIDEO::VideoColorRenderRequest* colorRequest{};
+  const KODI::VIDEO::QualifiedVideoExecution* execution{};
 };
 
 struct LibplaceboFrameBuildResult

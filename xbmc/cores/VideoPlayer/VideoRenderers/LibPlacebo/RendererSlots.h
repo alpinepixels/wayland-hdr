@@ -13,6 +13,7 @@
 #include "RendererSlotHandle.h"
 #include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h"
 #include "cores/VideoPlayer/VideoColorRenderRequest.h"
+#include "cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -88,7 +89,7 @@ struct RendererSlotResourceSnapshot
 struct RendererSlotStagedSubmission
 {
   std::unique_ptr<VideoPicture> picture;
-  KODI::VIDEO::VideoColorRenderRequest color;
+  KODI::VIDEO::QualifiedVideoExecution execution;
   PresentationResourceLease primary;
 };
 
@@ -288,7 +289,17 @@ public:
       const PresentationResourceLease& resource,
       const GraphicsExecutionContextIdentity& context,
       const VideoPicture& picture,
-      const KODI::VIDEO::VideoColorRenderRequest& color);
+      const KODI::VIDEO::QualifiedVideoExecution& execution);
+  [[nodiscard]] RendererSlotStageStatus StageSubmission(
+      const RendererSlotHandle& handle,
+      const PresentationResourceLease& resource,
+      const GraphicsExecutionContextIdentity& context,
+      const VideoPicture& picture,
+      const KODI::VIDEO::VideoColorRenderRequest& color)
+  {
+    return StageSubmission(handle, resource, context, picture,
+                           KODI::VIDEO::QualifiedVideoExecution::Process(color));
+  }
   [[nodiscard]] const RendererSlotStagedSubmission* FindStagedSubmission(
       const RenderFrameHandle& presentationHandle,
       const GraphicsExecutionContextIdentity& context,

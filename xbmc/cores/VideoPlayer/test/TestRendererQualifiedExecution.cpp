@@ -203,6 +203,30 @@ KODI::VIDEO::VideoColorRenderRequest LinuxQualifiedRequest()
   return request;
 }
 
+KODI::VIDEO::QualifiedVideoExecution DirectExecution(uint64_t executionGeneration = 19)
+{
+  using namespace KODI::VIDEO;
+  const auto process = LinuxQualifiedRequest();
+  DirectVideoExecutionAuthorization direct;
+  direct.identity = process.identity;
+  direct.handle = process.handle;
+  direct.source = process.source;
+  direct.source.classification = VideoSourceClassification::SDR;
+  direct.source.encoding = {AVCOL_PRI_BT709, AVCOL_TRC_BT709, AVCOL_SPC_BT709,
+                            VideoColorRange::LIMITED, AVCHROMA_LOC_LEFT};
+  direct.desiredOutput.encoding = OutputEncoding::SDR_BT709;
+  direct.desiredOutput.mode = VideoOutputMode::SDR;
+  direct.disposition = PolicyDisposition::SUPPORTED;
+  direct.execution = ColorExecutionDisposition::DIRECT;
+  direct.reason = PolicyReason::NONE;
+  direct.rendererGeneration = process.rendererGeneration;
+  direct.rendererExecutionGeneration = executionGeneration;
+  direct.displayGeneration = process.displayGeneration;
+  direct.settingsGeneration = process.settingsGeneration;
+  direct.visibleCrop = process.visibleCrop;
+  return QualifiedVideoExecution::Direct(std::move(direct));
+}
+
 } // unnamed namespace
 
 TEST(TestRendererQualifiedExecution, LegacyDirectSubmissionRemainsAvailable)
@@ -214,6 +238,29 @@ TEST(TestRendererQualifiedExecution, LegacyDirectSubmissionRemainsAvailable)
   EXPECT_EQ(renderer.SubmitVideoPicture(picture, RenderFrameHandle{0, 5}).status,
             RendererSubmissionStatus::ACCEPTED);
   EXPECT_EQ(renderer.directSubmissionCalls, 1);
+}
+
+TEST(TestRendererQualifiedExecution, DirectTransportIsExactAndDoesNotFabricateProcessorRequest)
+{
+  const auto execution = DirectExecution();
+  ASSERT_TRUE(execution.IsGenerationQualified());
+  ASSERT_NE(execution.DirectAuthorization(), nullptr);
+  EXPECT_EQ(execution.ProcessRequest(), nullptr);
+  EXPECT_EQ(execution.DirectAuthorization()->identity.sequence, 2U);
+  EXPECT_EQ(execution.DirectAuthorization()->handle.generation, 5U);
+  EXPECT_EQ(execution.RendererExecutionGeneration(), 19U);
+  EXPECT_TRUE(KODI::VIDEO::AdmitDirectVideoExecution(execution).IsAccepted());
+}
+
+TEST(TestRendererQualifiedExecution, DirectTransportStaleGenerationRejectsBeforeLegacySubmission)
+{
+  auto execution = DirectExecution();
+  auto* direct = std::get_if<KODI::VIDEO::DirectVideoExecutionAuthorization>(&execution.value);
+  ASSERT_NE(direct, nullptr);
+  direct->displayGeneration = 0;
+  EXPECT_FALSE(execution.IsGenerationQualified());
+  EXPECT_EQ(KODI::VIDEO::AdmitDirectVideoExecution(execution).rejection,
+            KODI::VIDEO::RendererQualifiedExecutionRejection::INVALID_REQUEST);
 }
 
 TEST(TestRendererQualifiedExecution, ExplicitLegacyClassStillFailsClosedForModernAdmission)

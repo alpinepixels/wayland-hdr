@@ -209,7 +209,7 @@ RendererSlotStageStatus CLibplaceboRendererSlots::StageSubmission(
     const PresentationResourceLease& resource,
     const GraphicsExecutionContextIdentity& context,
     const VideoPicture& picture,
-    const KODI::VIDEO::VideoColorRenderRequest& color)
+    const KODI::VIDEO::QualifiedVideoExecution& execution)
 {
   auto* record = FindExactSlot(handle);
   if (!record)
@@ -219,21 +219,23 @@ RendererSlotStageStatus CLibplaceboRendererSlots::StageSubmission(
     return RendererSlotStageStatus::STALE_CONTEXT;
   if (record->state != RendererSlotLifecycleState::OCCUPIED || slot.stagedSubmission)
     return RendererSlotStageStatus::INVALID_STATE;
-  if (slot.resources.primary != resource ||
+  const auto* identity = execution.Identity();
+  const auto* executionHandle = execution.Handle();
+  if (slot.resources.primary != resource || identity == nullptr || executionHandle == nullptr ||
       picture.identity.epoch != slot.presentationIdentity.epoch ||
       picture.identity.sequence != slot.presentationIdentity.sequence ||
       picture.identity.timelineGeneration != slot.presentationIdentity.timelineGeneration ||
-      color.identity.epoch != slot.presentationIdentity.epoch ||
-      color.identity.sequence != slot.presentationIdentity.sequence ||
-      color.identity.timelineGeneration != slot.presentationIdentity.timelineGeneration ||
-      color.handle != *resource.primaryHandle)
+      identity->epoch != slot.presentationIdentity.epoch ||
+      identity->sequence != slot.presentationIdentity.sequence ||
+      identity->timelineGeneration != slot.presentationIdentity.timelineGeneration ||
+      *executionHandle != *resource.primaryHandle)
   {
     return RendererSlotStageStatus::STALE_RESOURCE;
   }
   RendererSlotStagedSubmission staged;
   staged.picture = std::make_unique<VideoPicture>();
   staged.picture->CopyRef(picture);
-  staged.color = color;
+  staged.execution = execution;
   staged.primary = resource;
   slot.stagedSubmission.emplace(std::move(staged));
   return RendererSlotStageStatus::ACCEPTED;

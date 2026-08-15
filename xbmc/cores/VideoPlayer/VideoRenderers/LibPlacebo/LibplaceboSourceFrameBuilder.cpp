@@ -44,6 +44,20 @@ bool HasExactPrimaryRequest(const LibplaceboImportedResourceBorrow& borrowed,
          request.source.layout.kind == borrowed.Bundle().layout.sourceLayoutKind;
 }
 
+bool HasExactPrimaryRequest(
+    const LibplaceboImportedResourceBorrow& borrowed,
+    const KODI::VIDEO::DirectVideoExecutionAuthorization& authorization)
+{
+  const auto& identity = borrowed.PresentationIdentity();
+  const bool sameIdentity = authorization.identity.epoch == identity.epoch &&
+                            authorization.identity.sequence == identity.sequence &&
+                            authorization.identity.timelineGeneration == identity.timelineGeneration;
+  return borrowed.IsValid() && borrowed.Resource().role == PresentationResourceRole::PRIMARY &&
+         sameIdentity && borrowed.Resource().primaryHandle &&
+         authorization.handle == *borrowed.Resource().primaryHandle &&
+         authorization.source.layout.kind == borrowed.Bundle().layout.sourceLayoutKind;
+}
+
 bool SamePresentationIdentity(const VideoPictureIdentity& left, const VideoPictureIdentity& right)
 {
   return left.epoch == right.epoch && left.sequence == right.sequence &&
@@ -102,19 +116,30 @@ bool MatchesQualifiedImportedLayout(const KODI::VIDEO::VideoColorRenderRequest& 
 LibplaceboFrameBuildResult CLibplaceboSourceFrameBuilder::BuildPrimary(
     LibplaceboFrameBuildRequest request) const
 {
-  if (request.colorRequest == nullptr || !request.imported.IsValid())
+  if ((request.execution == nullptr && request.colorRequest == nullptr) || !request.imported.IsValid())
     return {LibplaceboFrameBuildStatus::INVALID_IMPORTED_RESOURCE, std::nullopt};
 
-  const auto& color = *request.colorRequest;
-  if (!HasExactPrimaryRequest(request.imported, color))
-    return {!SamePresentationIdentity(color.identity, request.imported.PresentationIdentity())
+  const auto compatibilityExecution = request.colorRequest
+                                          ? KODI::VIDEO::QualifiedVideoExecution::Process(
+                                                *request.colorRequest)
+                                          : KODI::VIDEO::QualifiedVideoExecution{};
+  const auto& execution = request.execution ? *request.execution : compatibilityExecution;
+  const auto* color = execution.ProcessRequest();
+  const auto* direct = execution.DirectAuthorization();
+  const auto* executionIdentity = color ? &color->identity : direct ? &direct->identity : nullptr;
+  if ((color == nullptr && direct == nullptr) ||
+      (color && !HasExactPrimaryRequest(request.imported, *color)) ||
+      (direct && !HasExactPrimaryRequest(request.imported, *direct)))
+    return {executionIdentity &&
+                    !SamePresentationIdentity(*executionIdentity,
+                                              request.imported.PresentationIdentity())
                 ? LibplaceboFrameBuildStatus::STALE_PRESENTATION
                 : LibplaceboFrameBuildStatus::STALE_RESOURCE,
             std::nullopt};
   const auto& imported = request.imported.Bundle();
   if (!HasValidPlaneTopology(imported))
     return {LibplaceboFrameBuildStatus::INVALID_IMPORTED_RESOURCE, std::nullopt};
-  if (!MatchesQualifiedImportedLayout(color, imported.layout))
+  if (color && !MatchesQualifiedImportedLayout(*color, imported.layout))
     return {LibplaceboFrameBuildStatus::INVALID_LAYOUT, std::nullopt};
 
   pl_frame frame{};
@@ -125,16 +150,22 @@ LibplaceboFrameBuildResult CLibplaceboSourceFrameBuilder::BuildPrimary(
   frame.release = nullptr;
 
   auto backing = std::make_unique<LibplaceboFrameDescriptionBacking>();
-  const auto description = PopulateLibplaceboSourceFrameDescription(color, imported.layout, frame);
+  const auto description = color ? PopulateLibplaceboSourceFrameDescription(*color, imported.layout, frame)
+                                 : PopulateLibplaceboDirectSourceFrameDescription(*direct,
+                                                                                   imported.layout, frame);
   if (description != LibplaceboSourceFrameDescriptionStatus::SUCCESS)
     return {ToBuildStatus(description), std::nullopt};
-  const auto dolbyVision = PopulateLibplaceboDolbyVisionDescription(color, *backing, frame);
-  if (dolbyVision != LibplaceboSourceFrameDescriptionStatus::SUCCESS)
-    return {ToBuildStatus(dolbyVision), std::nullopt};
+  if (color)
+  {
+    const auto dolbyVision = PopulateLibplaceboDolbyVisionDescription(*color, *backing, frame);
+    if (dolbyVision != LibplaceboSourceFrameDescriptionStatus::SUCCESS)
+      return {ToBuildStatus(dolbyVision), std::nullopt};
+  }
 
   LibplaceboPreparedFrame prepared{std::move(request.imported), std::move(backing), frame};
   return {LibplaceboFrameBuildStatus::SUCCESS,
-          LibplaceboPreparedPresentation{color.identity, std::move(prepared)}};
+          LibplaceboPreparedPresentation{color ? color->identity : direct->identity,
+                                         std::move(prepared)}};
 }
 
 } // namespace KODI::VIDEO::LIBPLACEBO

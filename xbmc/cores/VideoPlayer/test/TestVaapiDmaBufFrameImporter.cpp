@@ -223,6 +223,17 @@ void ConfigureVaapiPicture(VAAPI::CVaapiRenderPicture& picture, bool p010 = fals
   picture.renderNodeDeviceIdentity = 19;
 }
 
+void ConfigureSurfaceLayoutForQualification(VAAPI::CVaapiRenderPicture& picture)
+{
+  auto& layout = picture.DVDPic.sourceColorState.layout;
+  layout.decodedWidth = 16;
+  layout.decodedHeight = 8;
+  layout.visibleWidth = 16;
+  layout.visibleHeight = 8;
+  layout.codedWidth = 16;
+  layout.codedHeight = 8;
+}
+
 class CExporter final : public IVaapiDmaBufExportAdapter
 {
 public:
@@ -344,6 +355,27 @@ TEST_F(VaapiDmaBufFrameImporterTest, UnsupportedSourceRejectsBeforeExport)
   EXPECT_EQ(result.status, LibplaceboOperationStatus::UNSUPPORTED_SOURCE_RESOURCE);
   EXPECT_FALSE(exporter.exported);
   EXPECT_TRUE(g_events.empty());
+}
+
+TEST_F(VaapiDmaBufFrameImporterTest,
+       NativeP010SurfacePublishesTwoLayerMsbAlignedSourceLayout)
+{
+  VAAPI::CVaapiRenderPicture picture{8};
+  ConfigureVaapiPicture(picture, true);
+  ConfigureSurfaceLayoutForQualification(picture);
+
+  ASSERT_TRUE(picture.QualifySourceLayoutForSurface());
+  const auto& layout = picture.DVDPic.sourceColorState.layout;
+  EXPECT_EQ(layout.kind, VideoSourceLayoutKind::HARDWARE_PLANES);
+  EXPECT_EQ(layout.pixelFormat, AV_PIX_FMT_P010);
+  EXPECT_EQ(layout.planeCount, 2);
+  EXPECT_EQ(layout.sampleDepth, 10);
+  EXPECT_EQ(layout.storageDepth, 16);
+  EXPECT_EQ(layout.packing.bitShift, 6);
+  EXPECT_EQ(layout.packing.alignment, VideoSamplePacking::MSB_ALIGNED);
+
+  CVaapiDmaBufExportAdapter adapter{VaapiApi()};
+  EXPECT_EQ(adapter.CanExport(&picture, layout), LibplaceboFrameImportAdmission::ACCEPTED);
 }
 
 TEST_F(VaapiDmaBufFrameImporterTest,

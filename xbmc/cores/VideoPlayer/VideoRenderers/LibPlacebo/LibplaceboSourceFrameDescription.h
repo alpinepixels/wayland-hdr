@@ -7,6 +7,7 @@
 
 #include "LibplaceboImportedResource.h"
 #include "cores/VideoPlayer/VideoColorRenderRequest.h"
+#include "cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h"
 
 #include <libplacebo/renderer.h>
 
@@ -44,6 +45,14 @@ struct LibplaceboFrameDescriptionBacking
  */
 [[nodiscard]] LibplaceboSourceFrameDescriptionStatus PopulateLibplaceboSourceFrameDescription(
     const KODI::VIDEO::VideoColorRenderRequest& request,
+    const LibplaceboImportedResourceLayout& importedLayout,
+    pl_frame& frame);
+
+// S08 DIRECT preserves source and target signal facts without constructing a
+// fake processor request. Dynamic HDR10+/Dolby Vision processing remains a
+// PROCESS-only operation.
+[[nodiscard]] LibplaceboSourceFrameDescriptionStatus PopulateLibplaceboDirectSourceFrameDescription(
+    const KODI::VIDEO::DirectVideoExecutionAuthorization& authorization,
     const LibplaceboImportedResourceLayout& importedLayout,
     pl_frame& frame);
 

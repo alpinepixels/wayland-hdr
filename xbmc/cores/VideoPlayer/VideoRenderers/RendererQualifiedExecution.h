@@ -6,8 +6,11 @@
 #pragma once
 
 #include "cores/VideoPlayer/VideoColorRenderRequest.h"
+#include "cores/VideoPlayer/VideoColorRenderExecution.h"
 
 #include <cstdint>
+#include <utility>
+#include <variant>
 
 namespace KODI::VIDEO
 {
@@ -31,6 +34,111 @@ struct RendererQualifiedExecutionCapability
   uint64_t rendererGeneration{0};
   bool exactExecution{false};
   bool authorizedSafeFallback{false};
+};
+
+/*!\brief S08-authorized execution transport for one exact presentation.
+ *
+ * DIRECT deliberately has its own immutable representation.  It is not a
+ * VideoColorRenderRequest with invented processing fields: S08 has proved
+ * that the source/output relationship needs no color-processor operation.
+ * PROCESS retains the existing request unchanged.
+ */
+struct DirectVideoExecutionAuthorization
+{
+  VideoPictureIdentity identity;
+  RenderFrameHandle handle;
+  VideoSourceColorState source;
+  VideoOutputColorState desiredOutput;
+  PolicyDisposition disposition{PolicyDisposition::INVALID_INPUT};
+  ColorExecutionDisposition execution{ColorExecutionDisposition::REJECT};
+  SafeFallbackExecution safeFallbackExecution{SafeFallbackExecution::NONE};
+  PolicyReason reason{PolicyReason::INVALID_SOURCE};
+  uint64_t rendererGeneration{};
+  uint64_t rendererExecutionGeneration{};
+  uint64_t displayGeneration{};
+  uint64_t settingsGeneration{};
+  SourceScanMode scanMode{SourceScanMode::PROGRESSIVE};
+  VideoVisibleCrop visibleCrop;
+  std::optional<float> displayPeakLuminanceNits;
+
+  [[nodiscard]] bool IsGenerationQualified() const noexcept
+  {
+    return identity.IsValid() && handle.index >= 0 && handle.HasGeneration() &&
+           source.IsStructurallyValid() && IsVideoColorOutputStateValid(desiredOutput) &&
+           ((disposition == PolicyDisposition::SUPPORTED &&
+             execution == ColorExecutionDisposition::DIRECT &&
+             safeFallbackExecution == SafeFallbackExecution::NONE) ||
+            (disposition == PolicyDisposition::SAFE_FALLBACK &&
+             execution == ColorExecutionDisposition::SAFE_FALLBACK &&
+             safeFallbackExecution == SafeFallbackExecution::DIRECT_PRESENTATION)) &&
+           rendererGeneration != 0 &&
+           rendererExecutionGeneration != 0 && displayGeneration != 0 && settingsGeneration != 0;
+  }
+};
+
+enum class QualifiedVideoExecutionKind
+{
+  DIRECT,
+  PROCESS,
+};
+
+struct QualifiedVideoExecution
+{
+  QualifiedVideoExecutionKind kind{QualifiedVideoExecutionKind::DIRECT};
+  std::variant<DirectVideoExecutionAuthorization, VideoColorRenderRequest> value;
+
+  [[nodiscard]] static QualifiedVideoExecution Direct(DirectVideoExecutionAuthorization direct)
+  {
+    return {QualifiedVideoExecutionKind::DIRECT, std::move(direct)};
+  }
+  [[nodiscard]] static QualifiedVideoExecution Process(VideoColorRenderRequest request)
+  {
+    return {QualifiedVideoExecutionKind::PROCESS, std::move(request)};
+  }
+  [[nodiscard]] const DirectVideoExecutionAuthorization* DirectAuthorization() const noexcept
+  {
+    return kind == QualifiedVideoExecutionKind::DIRECT
+               ? std::get_if<DirectVideoExecutionAuthorization>(&value)
+               : nullptr;
+  }
+  [[nodiscard]] const VideoColorRenderRequest* ProcessRequest() const noexcept
+  {
+    return kind == QualifiedVideoExecutionKind::PROCESS
+               ? std::get_if<VideoColorRenderRequest>(&value)
+               : nullptr;
+  }
+  [[nodiscard]] bool IsGenerationQualified() const noexcept
+  {
+    if (const auto* direct = DirectAuthorization())
+      return direct->IsGenerationQualified();
+    if (const auto* process = ProcessRequest())
+      return process->IsGenerationQualified();
+    return false;
+  }
+  [[nodiscard]] const VideoPictureIdentity* Identity() const noexcept
+  {
+    if (const auto* direct = DirectAuthorization())
+      return &direct->identity;
+    if (const auto* process = ProcessRequest())
+      return &process->identity;
+    return nullptr;
+  }
+  [[nodiscard]] const RenderFrameHandle* Handle() const noexcept
+  {
+    if (const auto* direct = DirectAuthorization())
+      return &direct->handle;
+    if (const auto* process = ProcessRequest())
+      return &process->handle;
+    return nullptr;
+  }
+  [[nodiscard]] uint64_t RendererExecutionGeneration() const noexcept
+  {
+    if (const auto* direct = DirectAuthorization())
+      return direct->rendererExecutionGeneration;
+    if (const auto* process = ProcessRequest())
+      return process->rendererExecutionGeneration;
+    return 0;
+  }
 };
 
 enum class RendererQualifiedExecutionDisposition
@@ -69,6 +177,34 @@ struct RendererQualifiedExecutionAdmission
            rejection == RendererQualifiedExecutionRejection::NONE;
   }
 };
+
+[[nodiscard]] inline RendererQualifiedExecutionAdmission RejectQualifiedVideoExecution(
+    const QualifiedVideoExecution& execution,
+    RendererQualifiedExecutionRejection rejection) noexcept
+{
+  const auto* identity = execution.Identity();
+  const auto* handle = execution.Handle();
+  const uint64_t rendererGeneration = execution.DirectAuthorization()
+                                          ? execution.DirectAuthorization()->rendererGeneration
+                                          : execution.ProcessRequest()
+                                                ? execution.ProcessRequest()->rendererGeneration
+                                                : 0;
+  return {RendererQualifiedExecutionDisposition::REJECTED, rejection, identity ? *identity : VideoPictureIdentity{},
+          handle ? *handle : RenderFrameHandle{}, rendererGeneration,
+          execution.RendererExecutionGeneration()};
+}
+
+[[nodiscard]] inline RendererQualifiedExecutionAdmission AdmitDirectVideoExecution(
+    const QualifiedVideoExecution& execution) noexcept
+{
+  const auto* direct = execution.DirectAuthorization();
+  if (direct == nullptr || !direct->IsGenerationQualified())
+    return RejectQualifiedVideoExecution(execution,
+                                         RendererQualifiedExecutionRejection::INVALID_REQUEST);
+  return {RendererQualifiedExecutionDisposition::EXACT_EXECUTION,
+          RendererQualifiedExecutionRejection::NONE, direct->identity, direct->handle,
+          direct->rendererGeneration, direct->rendererExecutionGeneration};
+}
 
 [[nodiscard]] inline bool IsRendererQualifiedFallbackAuthorized(
     const VideoColorRenderRequest& request) noexcept

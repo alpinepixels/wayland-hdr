@@ -59,11 +59,17 @@ public:
       const VideoPicture& picture,
       const RenderFrameHandle& handle,
       const KODI::VIDEO::VideoColorRenderRequest& colorRequest) override;
+  RendererSubmissionResult SubmitVideoPicture(
+      const VideoPicture& picture,
+      const RenderFrameHandle& handle,
+      const KODI::VIDEO::QualifiedVideoExecution& execution) override;
   KODI::VIDEO::RendererQualifiedExecutionCapability GetQualifiedExecutionCapability()
       const override;
   KODI::VIDEO::RendererQualifiedExecutionClass GetQualifiedExecutionClass() const override;
   KODI::VIDEO::RendererQualifiedExecutionAdmission AdmitQualifiedExecution(
       const KODI::VIDEO::VideoColorRenderRequest& colorRequest) const override;
+  KODI::VIDEO::RendererQualifiedExecutionAdmission AdmitQualifiedExecution(
+      const KODI::VIDEO::QualifiedVideoExecution& execution) const override;
   RendererSubmissionCapacity GetSubmissionCapacity() const override;
   KODI::VIDEO::RendererColorCapabilities GetColorCapabilities() const override;
   KODI::VIDEO::VideoRenderTargetPreparationProducerSnapshot

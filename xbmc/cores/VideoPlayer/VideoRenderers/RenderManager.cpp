@@ -4895,10 +4895,11 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
   RendererSubmissionDisposition submissionDisposition{
       RendererSubmissionDisposition::BACKEND_RETAINED};
 
-  std::optional<KODI::VIDEO::VideoColorRenderRequest> renderRequest;
+  std::optional<KODI::VIDEO::QualifiedVideoExecution> qualifiedExecution;
   if (qualifiedColorTransport)
   {
-    renderRequest.emplace(KODI::VIDEO::VideoColorRenderRequest{
+    qualifiedExecution.emplace(KODI::VIDEO::QualifiedVideoExecution::Process(
+        KODI::VIDEO::VideoColorRenderRequest{
         submittingFrame.identity,
         submittingFrame.handle,
         submittingFrame.sourceColorState,
@@ -4920,7 +4921,32 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
          submittingFrame.sourceColorState.layout.cropRight,
          submittingFrame.sourceColorState.layout.cropBottom},
         {},
-        publishedSnapshots->display.peakLuminanceNits});
+        publishedSnapshots->display.peakLuminanceNits}));
+  }
+  else if (directColorTransport)
+  {
+    qualifiedExecution.emplace(KODI::VIDEO::QualifiedVideoExecution::Direct(
+        KODI::VIDEO::DirectVideoExecutionAuthorization{
+            submittingFrame.identity,
+            submittingFrame.handle,
+            submittingFrame.sourceColorState,
+            submittingFrame.colorPolicy.desiredOutput,
+            submittingFrame.colorPolicy.disposition,
+            submittingFrame.colorPolicy.execution,
+            submittingFrame.colorPolicy.safeFallbackExecution,
+            submittingFrame.colorPolicy.reason,
+            submittingFrame.colorPolicy.rendererGeneration,
+            0,
+            submittingFrame.colorPolicy.displayGeneration,
+            submittingFrame.colorPolicy.settingsGeneration,
+            (picture.iFlags & DVP_FLAG_INTERLACED)
+                ? KODI::VIDEO::SourceScanMode::INTERLACED
+                : KODI::VIDEO::SourceScanMode::PROGRESSIVE,
+            {submittingFrame.sourceColorState.layout.cropLeft,
+             submittingFrame.sourceColorState.layout.cropTop,
+             submittingFrame.sourceColorState.layout.cropRight,
+             submittingFrame.sourceColorState.layout.cropBottom},
+            publishedSnapshots->display.peakLuminanceNits}));
   }
 
   m_backendHandles[index] = handle;
@@ -4945,12 +4971,34 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
 
     if (renderer)
     {
-      if (renderRequest)
+      if (qualifiedExecution)
       {
-        renderRequest->rendererExecutionGeneration = renderer->GetRendererExecutionGeneration();
-        if (!KODI::VIDEO::ValidateVideoColorRenderRequestTransport(
-                *renderRequest, submittingFrame.handle, submittingFrame.identity))
+        if (auto* direct = std::get_if<KODI::VIDEO::DirectVideoExecutionAuthorization>(
+                &qualifiedExecution->value))
+          direct->rendererExecutionGeneration = renderer->GetRendererExecutionGeneration();
+        else if (auto* process = std::get_if<KODI::VIDEO::VideoColorRenderRequest>(
+                     &qualifiedExecution->value))
+          process->rendererExecutionGeneration = renderer->GetRendererExecutionGeneration();
+
+        const auto* process = qualifiedExecution->ProcessRequest();
+        if (!qualifiedExecution->IsGenerationQualified() ||
+            (process && !KODI::VIDEO::ValidateVideoColorRenderRequestTransport(
+                            *process, submittingFrame.handle, submittingFrame.identity)))
         {
+          if (const auto* direct = qualifiedExecution->DirectAuthorization())
+          {
+            CLog::LogF(LOGDEBUG,
+                       "COLOR-POLICY direct transport rejected before admission handle={} "
+                       "identityValid={} handleValid={} sourceValid={} outputValid={} "
+                       "policy={}/{}/{} generations={}/{}/{}/{}",
+                       direct->handle.ToString(), direct->identity.IsValid(),
+                       direct->handle.HasGeneration(), direct->source.IsStructurallyValid(),
+                       KODI::VIDEO::IsVideoColorOutputStateValid(direct->desiredOutput),
+                       static_cast<int>(direct->disposition), static_cast<int>(direct->execution),
+                       static_cast<int>(direct->safeFallbackExecution), direct->rendererGeneration,
+                       direct->rendererExecutionGeneration, direct->displayGeneration,
+                       direct->settingsGeneration);
+          }
           qualifiedExecutionRejected = true;
           submission = {RendererSubmissionStatus::UNSUPPORTED_RESOURCE,
                         RendererSubmissionDisposition::CALLER_RETAINED};
@@ -4970,36 +5018,32 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
               KODI::VIDEO::ColorOutputSignalSubmissionStatus::UNSUPPORTED_COMPATIBILITY_PATH;
       if (!qualifiedExecutionRejected && (signalAccepted || legacyDirectCompatibility))
       {
-        if (directColorTransport)
+        qualifiedExecutionAdmission = renderer->AdmitQualifiedExecution(*qualifiedExecution);
+        const auto& admission = *qualifiedExecutionAdmission;
+        const auto* executionIdentity = qualifiedExecution->Identity();
+        const auto* executionHandle = qualifiedExecution->Handle();
+        const bool exactAdmission = admission.IsAccepted() && executionIdentity && executionHandle &&
+                                    admission.identity.epoch == executionIdentity->epoch &&
+                                    admission.identity.sequence == executionIdentity->sequence &&
+                                    admission.identity.timelineGeneration ==
+                                        executionIdentity->timelineGeneration &&
+                                    admission.handle == *executionHandle &&
+                                    admission.rendererGeneration ==
+                                        (qualifiedExecution->DirectAuthorization()
+                                             ? qualifiedExecution->DirectAuthorization()->rendererGeneration
+                                             : qualifiedExecution->ProcessRequest()->rendererGeneration) &&
+                                    admission.rendererExecutionGeneration ==
+                                        qualifiedExecution->RendererExecutionGeneration();
+        if (!exactAdmission)
         {
-          submitVideoPictureCalled = true;
-          submission = renderer->SubmitVideoPicture(picture, handle);
+          qualifiedExecutionRejected = true;
+          submission = {RendererSubmissionStatus::UNSUPPORTED_RESOURCE,
+                        RendererSubmissionDisposition::CALLER_RETAINED};
         }
         else
         {
-          qualifiedExecutionAdmission = renderer->AdmitQualifiedExecution(*renderRequest);
-          const auto& admission = *qualifiedExecutionAdmission;
-          const bool exactAdmission = admission.IsAccepted() &&
-                                      admission.identity.epoch == renderRequest->identity.epoch &&
-                                      admission.identity.sequence == renderRequest->identity.sequence &&
-                                      admission.identity.timelineGeneration ==
-                                          renderRequest->identity.timelineGeneration &&
-                                      admission.handle == renderRequest->handle &&
-                                      admission.rendererGeneration ==
-                                          renderRequest->rendererGeneration &&
-                                      admission.rendererExecutionGeneration ==
-                                          renderRequest->rendererExecutionGeneration;
-          if (!exactAdmission)
-          {
-            qualifiedExecutionRejected = true;
-            submission = {RendererSubmissionStatus::UNSUPPORTED_RESOURCE,
-                          RendererSubmissionDisposition::CALLER_RETAINED};
-          }
-          else
-          {
-            submitVideoPictureCalled = true;
-            submission = renderer->SubmitVideoPicture(picture, handle, *renderRequest);
-          }
+          submitVideoPictureCalled = true;
+          submission = renderer->SubmitVideoPicture(picture, handle, *qualifiedExecution);
         }
       }
       else
@@ -5022,7 +5066,7 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
       submittingFrame.handle.ToString(), submittingFrame.identity.epoch,
       submittingFrame.identity.sequence, submittingFrame.identity.timelineGeneration,
       static_cast<int>(colorTransport), directColorTransport, qualifiedColorTransport,
-      renderRequest.has_value(), static_cast<int>(submittingFrame.colorPolicy.disposition),
+      qualifiedExecution.has_value(), static_cast<int>(submittingFrame.colorPolicy.disposition),
       static_cast<int>(submittingFrame.colorPolicy.execution),
       static_cast<int>(submittingFrame.colorPolicy.safeFallbackExecution),
       static_cast<int>(submittingFrame.colorPolicy.reason),

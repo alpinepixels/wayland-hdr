@@ -292,6 +292,32 @@ public:
     return {RendererSubmissionStatus::UNSUPPORTED_RESOURCE,
             RendererSubmissionDisposition::CALLER_RETAINED};
   }
+  // The modern execution transport carries either S08 DIRECT authority or
+  // the existing immutable COLOR_PROCESSOR request. Legacy renderers retain
+  // their direct path through this compatibility adapter; standalone
+  // libplacebo overrides it and never relies on the two-argument route.
+  virtual RendererSubmissionResult SubmitVideoPicture(
+      const VideoPicture& picture,
+      const RenderFrameHandle& handle,
+      const KODI::VIDEO::QualifiedVideoExecution& execution)
+  {
+    if (const auto* direct = execution.DirectAuthorization())
+    {
+      if (!direct->IsGenerationQualified() || direct->handle != handle ||
+          !picture.identity.IsValid() || direct->identity.epoch != picture.identity.epoch ||
+          direct->identity.sequence != picture.identity.sequence ||
+          direct->identity.timelineGeneration != picture.identity.timelineGeneration)
+      {
+        return {RendererSubmissionStatus::STALE_HANDLE,
+                RendererSubmissionDisposition::CALLER_RETAINED};
+      }
+      return SubmitVideoPicture(picture, handle);
+    }
+    if (const auto* process = execution.ProcessRequest())
+      return SubmitVideoPicture(picture, handle, *process);
+    return {RendererSubmissionStatus::UNSUPPORTED_RESOURCE,
+            RendererSubmissionDisposition::CALLER_RETAINED};
+  }
   virtual KODI::VIDEO::RendererQualifiedExecutionCapability
   GetQualifiedExecutionCapability() const
   {
@@ -315,6 +341,16 @@ public:
     }
     return KODI::VIDEO::AdmitRendererQualifiedExecution(colorRequest,
                                                          GetQualifiedExecutionCapability());
+  }
+  virtual KODI::VIDEO::RendererQualifiedExecutionAdmission AdmitQualifiedExecution(
+      const KODI::VIDEO::QualifiedVideoExecution& execution) const
+  {
+    if (execution.DirectAuthorization())
+      return KODI::VIDEO::AdmitDirectVideoExecution(execution);
+    if (const auto* process = execution.ProcessRequest())
+      return AdmitQualifiedExecution(*process);
+    return KODI::VIDEO::RejectQualifiedVideoExecution(
+        execution, KODI::VIDEO::RendererQualifiedExecutionRejection::INVALID_REQUEST);
   }
   // Bounded ownership query; see the RenderManager ownership-lock contract above.
   virtual RendererSubmissionCapacity GetSubmissionCapacity() const
