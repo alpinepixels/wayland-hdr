@@ -279,6 +279,17 @@ RendererExecutionBindStatus CRendererLibplacebo::OnRendererExecutionGenerationBo
     uint64_t generation) noexcept
 {
   m_boundRendererExecutionGeneration = generation;
+
+  // RenderManager PreInit runs before Wayland has created and made current its
+  // first OpenGL context.  It publishes this unconfigured shell only so the
+  // manager can reserve its exact execution lifetime; no frame can be
+  // admitted because IsConfigured remains false.  The later, render-thread
+  // Configure transaction constructs a fresh context-bound candidate and
+  // validates that candidate before publication.  A graph that already
+  // exists, however, must still acknowledge the exact prepared lifetime.
+  if (!m_graph && m_lifecycle == StandaloneLibplaceboLifecycle::UNCONFIGURED)
+    return RendererExecutionBindStatus::ACCEPTED;
+
   return PromotePreparedGraph(generation);
 }
 

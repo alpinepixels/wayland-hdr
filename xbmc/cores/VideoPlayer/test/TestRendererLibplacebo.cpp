@@ -332,7 +332,7 @@ TEST_F(RendererLibplaceboTest, ChangedBackendGenerationCannotPublishOrReplaceCor
             1);
 }
 
-TEST_F(RendererLibplaceboTest, UnpreparedStandaloneBindingIsContainedUntilContextGraphExists)
+TEST_F(RendererLibplaceboTest, PreInitShellBindingReservesManagerGenerationWithoutAdmittingFrames)
 {
   CDVDClock clock;
   CTestRenderMsg renderMsg;
@@ -341,8 +341,8 @@ TEST_F(RendererLibplaceboTest, UnpreparedStandaloneBindingIsContainedUntilContex
   EXPECT_EQ(renderer.BoundRendererExecutionGenerationForFutureComposition(), 0U);
 
   const auto bind = CTestRendererExecutionGenerationAccess::BindExecutionGeneration(manager, renderer);
-  EXPECT_FALSE(bind.IsAccepted());
-  EXPECT_EQ(bind.status, RendererExecutionBindStatus::CONTAINED);
+  EXPECT_TRUE(bind.IsAccepted());
+  EXPECT_EQ(bind.status, RendererExecutionBindStatus::ACCEPTED);
   EXPECT_NE(bind.generation, 0U);
   EXPECT_NE(renderer.BoundRendererExecutionGenerationForFutureComposition(), 0U);
   EXPECT_FALSE(renderer.IsConfigured());
