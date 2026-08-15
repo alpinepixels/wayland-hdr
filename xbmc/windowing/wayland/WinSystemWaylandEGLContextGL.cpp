@@ -426,6 +426,12 @@ static void LibplaceboLog(void* /*priv*/, enum pl_log_level level, const char* m
 
 void CWinSystemWaylandEGLContextGL::OnContextCreated()
 {
+  if (!m_openGLContextLifetime.PublishCurrent())
+  {
+    CLog::Log(LOGERROR,
+              "WAYLAND EGL GL: failed to publish exact OpenGL context lifetime");
+  }
+
   // The requested compositing contract survives context recreation, but all
   // applied state belongs to the newly current GL context. Force the render
   // thread to apply that request again and permit one fresh shader attempt.
@@ -478,6 +484,21 @@ void CWinSystemWaylandEGLContextGL::OnContextCreated()
 
 void CWinSystemWaylandEGLContextGL::OnContextDestroying()
 {
+  const auto retiringContext = m_openGLContextLifetime.Snapshot();
+  const auto retirement = m_openGLContextLifetime.RetireCurrent();
+  for (const auto& result : retirement)
+  {
+    CLog::Log(LOGINFO,
+              "WAYLAND EGL GL: OpenGL context retirement generation={} disposition={}",
+              result.contextGeneration, static_cast<int>(result.disposition));
+  }
+  if (retiringContext.IsCurrent() && retirement.empty())
+  {
+    CLog::Log(LOGDEBUG,
+              "WAYLAND EGL GL: OpenGL context retirement generation={} has no observers",
+              retiringContext.generation);
+  }
+
   // The common participant retains the semantic active contract, while these
   // GL bundles are terminally deleted with their owning context current.
   DestroyModernGuiResourcesForContext();

@@ -5,6 +5,8 @@
 
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/RendererLibplacebo.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderFactory.h"
+#include "cores/VideoPlayer/VideoRenderers/RenderManager.h"
+#include "cores/VideoPlayer/DVDClock.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -14,6 +16,17 @@
 #include <gtest/gtest.h>
 
 using namespace KODI::VIDEO::LIBPLACEBO;
+
+class CTestRendererExecutionGenerationAccess
+{
+public:
+  static uint64_t BindExecutionGeneration(CRenderManager& manager, CBaseRenderer& renderer)
+  {
+    std::unique_lock lifecycleLock(manager.m_rendererLifecycleMutex);
+    std::unique_lock stateLock(manager.m_statelock);
+    return manager.PublishRendererExecutionLifetimeLocked(renderer);
+  }
+};
 
 namespace
 {
@@ -119,6 +132,19 @@ class RendererLibplaceboTest : public testing::Test
 {
 protected:
   void SetUp() override { g_observation = {}; }
+};
+
+class CTestRenderMsg final : public IRenderMsg
+{
+protected:
+  void VideoParamsChange() override {}
+  void GetDebugInfo(std::string&, std::string&, std::string&) override {}
+  void UpdateClockSync(bool) override {}
+  void UpdateRenderInfo(CRenderInfo&) override {}
+  void UpdateRenderBuffers(int, int, int) override {}
+  void UpdateGuiRender(bool) override {}
+  void UpdateVideoRender(bool) override {}
+  CVideoSettings GetVideoSettings() const override { return {}; }
 };
 } // namespace
 
@@ -251,4 +277,18 @@ TEST_F(RendererLibplaceboTest, ChangedBackendGenerationCannotPublishOrReplaceCor
   EXPECT_EQ(std::count(g_observation.events.begin(), g_observation.events.end(),
                        ShellEvent::CORE_DESTROY),
             1);
+}
+
+TEST_F(RendererLibplaceboTest, ManagerBindsStandaloneExecutionGenerationOnlyAfterPublication)
+{
+  CDVDClock clock;
+  CTestRenderMsg renderMsg;
+  CRenderManager manager(clock, &renderMsg);
+  CRendererLibplacebo renderer{nullptr, RendererApi()};
+  EXPECT_EQ(renderer.BoundRendererExecutionGenerationForFutureComposition(), 0U);
+
+  EXPECT_NE(CTestRendererExecutionGenerationAccess::BindExecutionGeneration(manager, renderer), 0U);
+  EXPECT_NE(renderer.BoundRendererExecutionGenerationForFutureComposition(), 0U);
+  EXPECT_FALSE(renderer.IsConfigured());
+  EXPECT_EQ(renderer.GetSubmissionCapacity(), RendererSubmissionCapacity::BLOCKED);
 }

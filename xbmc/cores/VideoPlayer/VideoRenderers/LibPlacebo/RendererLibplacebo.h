@@ -29,6 +29,10 @@ public:
   [[nodiscard]] bool InitializeLibplacebo();
   [[nodiscard]] bool IsLibplaceboInitialized() const { return m_initialized; }
   [[nodiscard]] bool IsRendererSlotOwnershipInitialized() const { return m_slots != nullptr; }
+  [[nodiscard]] uint64_t BoundRendererExecutionGenerationForFutureComposition() const
+  {
+    return m_boundRendererExecutionGeneration;
+  }
 
   bool Configure(const VideoPicture& picture, float fps, unsigned int orientation) override;
   bool IsConfigured() override;
@@ -84,10 +88,13 @@ public:
   bool Supports(ESCALINGMETHOD method) const override;
 
 private:
+  void OnRendererExecutionGenerationBound(uint64_t generation) noexcept override;
+
   std::unique_ptr<KODI::VIDEO::LIBPLACEBO::ILibplaceboBackend> m_backend;
   std::unique_ptr<KODI::VIDEO::LIBPLACEBO::CLibplaceboRenderCore> m_core;
   std::unique_ptr<KODI::VIDEO::LIBPLACEBO::CLibplaceboRendererSlots> m_slots;
   KODI::VIDEO::LIBPLACEBO::LibplaceboRendererApi m_rendererApi;
   bool m_initialized{false};
   bool m_backendShutdown{false};
+  uint64_t m_boundRendererExecutionGeneration{};
 };

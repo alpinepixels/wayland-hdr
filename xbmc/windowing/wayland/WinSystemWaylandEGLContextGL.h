@@ -8,6 +8,7 @@
 
 #pragma once
 
+#include "OpenGLContextLifetime.h"
 #include "WinSystemWaylandEGLContext.h"
 #include "cores/VideoPlayer/VideoRenderers/FrameBufferObject.h"
 #include "rendering/gl/GuiCompositeShaderGL.h"
@@ -70,6 +71,21 @@ public:
   // default framebuffer. It can differ from the logical GraphicsContext size
   // under fractional scaling.
   CSizeInt GetAttachedBufferSize() { return GetNativeWindowAttachedSize(); }
+  [[nodiscard]] OpenGLContextLifetimeSnapshot GetOpenGLContextLifetimeSnapshot() const
+  {
+    return m_openGLContextLifetime.Snapshot();
+  }
+  [[nodiscard]] std::optional<OpenGLContextLifetimeLease> AcquireOpenGLContextLease(
+      uint64_t expectedGeneration) const
+  {
+    return m_openGLContextLifetime.AcquireCurrentLease(expectedGeneration);
+  }
+  [[nodiscard]] OpenGLContextRetirementObserverRegistration
+  RegisterOpenGLContextRetirementObserver(
+      std::weak_ptr<IOpenGLContextRetirementObserver> observer)
+  {
+    return m_openGLContextLifetime.RegisterRetirementObserver(std::move(observer));
+  }
   pl_gpu GetPlaceboGpu() const { return m_placeboGL ? m_placeboGL->gpu : nullptr; }
   pl_renderer GetPlaceboRenderer() const { return m_placeboRenderer; }
 
@@ -92,6 +108,11 @@ protected:
   std::unique_ptr<CVaapiProxy, delete_CVaapiProxy> m_vaapiProxy;
 
  private:
+   // This authority is distinct from EGL display and surface lifetimes. It is
+   // published only after the GL context is bound, and retired before EGL
+   // destroys that exact context.
+   COpenGLContextLifetime m_openGLContextLifetime;
+
    // GL-only physical bundle. This remains below VideoGuiCompositeParticipant:
    // the common model sees only its backend-issued generation and typed
    // READY/retirement results, never a GL object.

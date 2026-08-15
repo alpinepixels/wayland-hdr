@@ -81,12 +81,14 @@ if(TARGET ${APP_NAME_LC}::LibPlacebo AND TARGET ${APP_NAME_LC}::OpenGl)
                       LibPlacebo/OpenGLLibplaceboCompletionProvider.cpp
                       LibPlacebo/OpenGLLibplaceboDmaBufImporter.cpp
                       LibPlacebo/OpenGLLibplaceboRenderTargetProvider.cpp
-                      LibPlacebo/OpenGLLibplaceboPresenter.cpp)
+                      LibPlacebo/OpenGLLibplaceboPresenter.cpp
+                      LibPlacebo/WaylandOpenGLLibplaceboContextAdapter.cpp)
   list(APPEND HEADERS LibPlacebo/OpenGLLibplaceboBackend.h
                       LibPlacebo/OpenGLLibplaceboCompletionProvider.h
                       LibPlacebo/OpenGLLibplaceboDmaBufImporter.h
                       LibPlacebo/OpenGLLibplaceboRenderTargetProvider.h
-                      LibPlacebo/OpenGLLibplaceboPresenter.h)
+                      LibPlacebo/OpenGLLibplaceboPresenter.h
+                      LibPlacebo/WaylandOpenGLLibplaceboContextAdapter.h)
   if(ENABLE_VAAPI)
     list(APPEND SOURCES LibPlacebo/VaapiDmaBufFrameImporter.cpp)
     list(APPEND HEADERS LibPlacebo/VaapiDmaBufExportAdapter.h

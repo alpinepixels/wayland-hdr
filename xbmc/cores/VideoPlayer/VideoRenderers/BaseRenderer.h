@@ -280,12 +280,18 @@ protected:
     return m_rendererExecutionGeneration;
   }
 
+  // CRenderManager is the sole allocator and invokes this only after the
+  // candidate renderer has been atomically published with its exact lifetime.
+  // Existing renderers intentionally need not observe this hook.
+  virtual void OnRendererExecutionGenerationBound(uint64_t /*generation*/) noexcept {}
+
 private:
   friend class CRenderManager;
 
   void BindRendererExecutionGeneration(uint64_t generation) noexcept
   {
     m_rendererExecutionGeneration = generation;
+    OnRendererExecutionGenerationBound(generation);
   }
 
   uint64_t m_rendererExecutionGeneration{0};

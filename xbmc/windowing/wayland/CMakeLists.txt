@@ -71,8 +71,10 @@ if(TARGET ${APP_NAME_LC}::EGL)
 endif()
 
 if(TARGET ${APP_NAME_LC}::OpenGl)
-  list(APPEND SOURCES WinSystemWaylandEGLContextGL.cpp)
-  list(APPEND HEADERS WinSystemWaylandEGLContextGL.h)
+  list(APPEND SOURCES OpenGLContextLifetime.cpp
+                      WinSystemWaylandEGLContextGL.cpp)
+  list(APPEND HEADERS OpenGLContextLifetime.h
+                      WinSystemWaylandEGLContextGL.h)
 endif()
 if(TARGET ${APP_NAME_LC}::OpenGLES)
   list(APPEND SOURCES WinSystemWaylandEGLContextGLES.cpp)
