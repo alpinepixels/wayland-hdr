@@ -24,6 +24,7 @@ struct VideoSourceSemanticObservation
 {
   VideoSourceClassification classification{VideoSourceClassification::UNKNOWN};
   VideoSourceColorEncoding encoding;
+  VideoSourceColorEncodingProvenance encodingProvenance;
   VideoStaticHdrMetadata staticMetadata;
   DynamicMetadataStatus hdr10Plus{DynamicMetadataStatus::ABSENT};
   DynamicMetadataStatus dolbyVisionRpu{DynamicMetadataStatus::ABSENT};

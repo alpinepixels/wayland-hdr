@@ -89,6 +89,7 @@ VideoColorSemanticCandidate BuildVideoColorSemanticCandidate(
   candidate.handle = handle;
   candidate.source = {source.classification,
                       source.encoding,
+                      source.encodingProvenance,
                       source.staticMetadata,
                       source.dynamicMetadata.hdr10Plus.status,
                       source.dynamicMetadata.dolbyVisionRpu.status,
@@ -162,7 +163,8 @@ std::string ToString(const VideoColorSemanticCandidate& candidate)
   const auto& signal = policy.desiredOutput.outputSignal;
   return fmt::format(
       "COLOR-SEMANTIC-SNAPSHOT state={} identity={}:{}:{} handle={} "
-      "SOURCE[classification={} primaries={} transfer={} matrix={} range={} staticMetadata=[{}] "
+      "SOURCE[classification={} primaries={}({}) transfer={}({}) matrix={}({}) range={}({}) "
+      "staticMetadata=[{}] "
       "hdr10Plus={} dolbyVisionRpu={} dvProfile={} reshape={}] "
       "DISPLAY[valid={} generation={} hdr={} pq={} hlg={} hdr10Plus={} dv={} min={} peak={}] "
       "POLICY[disposition={} execution={} fallback={} reason={} path={} reshape={} toneMap={} "
@@ -174,8 +176,10 @@ std::string ToString(const VideoColorSemanticCandidate& candidate)
           : "REJECTED_STALE_CANDIDATE",
       candidate.identity.epoch, candidate.identity.sequence, candidate.identity.timelineGeneration,
       candidate.handle.ToString(), ToString(source.classification),
-      static_cast<int>(source.encoding.primaries), static_cast<int>(source.encoding.transfer),
-      static_cast<int>(source.encoding.matrix), static_cast<int>(source.encoding.range),
+      static_cast<int>(source.encoding.primaries), ToString(source.encodingProvenance.primaries),
+      static_cast<int>(source.encoding.transfer), ToString(source.encodingProvenance.transfer),
+      static_cast<int>(source.encoding.matrix), ToString(source.encodingProvenance.matrix),
+      static_cast<int>(source.encoding.range), ToString(source.encodingProvenance.range),
       StaticMetadata(source.staticMetadata), ToString(source.hdr10Plus),
       ToString(source.dolbyVisionRpu),
       source.dolbyVisionProfile ? fmt::format("PRESENT({})", *source.dolbyVisionProfile) : "ABSENT",

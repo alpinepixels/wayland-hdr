@@ -585,6 +585,29 @@ const char* ToString(VideoColorRange range)
   return "UNKNOWN";
 }
 
+const char* ToString(VideoColorFactOrigin origin)
+{
+  switch (origin)
+  {
+    case VideoColorFactOrigin::UNRESOLVED:
+      return "UNRESOLVED";
+    case VideoColorFactOrigin::FRAME:
+      return "FRAME";
+    case VideoColorFactOrigin::CODEC:
+      return "CODEC";
+    case VideoColorFactOrigin::STREAM:
+      return "STREAM";
+    case VideoColorFactOrigin::PRODUCER:
+      return "PRODUCER";
+    case VideoColorFactOrigin::INFERRED_HD_SDR:
+      return "INFERRED_HD_SDR";
+    case VideoColorFactOrigin::DEFAULTED_YUV_RANGE:
+      return "DEFAULTED_YUV_RANGE";
+  }
+
+  return "UNRESOLVED";
+}
+
 const char* ToString(DynamicMetadataStatus status)
 {
   switch (status)
@@ -665,8 +688,8 @@ std::string ToString(const VideoSourceColorState& state)
   const char* pixelFormat = av_get_pix_fmt_name(state.layout.pixelFormat);
   return fmt::format(
       "source={} layout={} decoded={}x{} crop={}/{}/{}/{} visible={}x{} coded={}x{} "
-      "pixfmt={} planes={} depth={}/{} prim={} trc={} "
-      "matrix={} range={} chroma={} mastering={} light={} hdr10plus={}:{}:{} "
+      "pixfmt={} planes={} depth={}/{} prim={}({}) trc={}({}) "
+      "matrix={}({}) range={}({}) chroma={}({}) mastering={} light={} hdr10plus={}:{}:{} "
       "hdr10plusRole={} doviRpu={}:{}:{} doviRpuRole={} dovi={} residual={} doviBase={}",
       ToString(state.classification), ToString(state.layout.kind), state.layout.decodedWidth,
       state.layout.decodedHeight, state.layout.cropLeft, state.layout.cropTop,
@@ -674,8 +697,11 @@ std::string ToString(const VideoSourceColorState& state)
       state.layout.visibleHeight, state.layout.codedWidth, state.layout.codedHeight,
       pixelFormat ? pixelFormat : "none", state.layout.planeCount, state.layout.sampleDepth,
       state.layout.storageDepth, static_cast<int>(state.encoding.primaries),
-      static_cast<int>(state.encoding.transfer), static_cast<int>(state.encoding.matrix),
-      ToString(state.encoding.range), static_cast<int>(state.encoding.chromaLocation),
+      ToString(state.encodingProvenance.primaries), static_cast<int>(state.encoding.transfer),
+      ToString(state.encodingProvenance.transfer), static_cast<int>(state.encoding.matrix),
+      ToString(state.encodingProvenance.matrix), ToString(state.encoding.range),
+      ToString(state.encodingProvenance.range), static_cast<int>(state.encoding.chromaLocation),
+      ToString(state.encodingProvenance.chromaLocation),
       state.staticMetadata.masteringDisplay.has_value(),
       state.staticMetadata.contentLight.has_value(),
       ToString(state.dynamicMetadata.hdr10Plus.status),

@@ -170,6 +170,10 @@ TEST(TestVideoColorStateFFmpeg, FrameColorFieldsOverrideCodecAndStreamDefaults)
   EXPECT_EQ(state.encoding.transfer, AVCOL_TRC_SMPTE2084);
   EXPECT_EQ(state.encoding.matrix, AVCOL_SPC_BT2020_NCL);
   EXPECT_EQ(state.encoding.range, VideoColorRange::LIMITED);
+  EXPECT_EQ(state.encodingProvenance.primaries, VideoColorFactOrigin::FRAME);
+  EXPECT_EQ(state.encodingProvenance.transfer, VideoColorFactOrigin::FRAME);
+  EXPECT_EQ(state.encodingProvenance.matrix, VideoColorFactOrigin::FRAME);
+  EXPECT_EQ(state.encodingProvenance.range, VideoColorFactOrigin::FRAME);
   EXPECT_EQ(state.classification, VideoSourceClassification::HDR10);
 }
 
@@ -188,9 +192,13 @@ TEST(TestVideoColorStateFFmpeg, CodecThenStreamFillOnlyUnspecifiedFrameFields)
   EXPECT_EQ(state.encoding.transfer, AVCOL_TRC_SMPTE2084);
   EXPECT_EQ(state.encoding.matrix, AVCOL_SPC_BT2020_NCL);
   EXPECT_EQ(state.encoding.range, VideoColorRange::LIMITED);
+  EXPECT_EQ(state.encodingProvenance.primaries, VideoColorFactOrigin::CODEC);
+  EXPECT_EQ(state.encodingProvenance.transfer, VideoColorFactOrigin::STREAM);
+  EXPECT_EQ(state.encodingProvenance.matrix, VideoColorFactOrigin::CODEC);
+  EXPECT_EQ(state.encodingProvenance.range, VideoColorFactOrigin::STREAM);
 }
 
-TEST(TestVideoColorStateFFmpeg, ClassifiesPqHlgSdrAndUnknown)
+TEST(TestVideoColorStateFFmpeg, ClassifiesPqHlgExplicitSdrAndInfersHdSdr)
 {
   FrameContext input;
   input.SetPq();
@@ -205,11 +213,91 @@ TEST(TestVideoColorStateFFmpeg, ClassifiesPqHlgSdrAndUnknown)
   EXPECT_EQ(BuildVideoSourceColorState(*input.frame, *input.codec, input.stream).classification,
             VideoSourceClassification::SDR);
 
+  input.frame->color_primaries = AVCOL_PRI_UNSPECIFIED;
   input.frame->color_trc = AVCOL_TRC_UNSPECIFIED;
+  input.frame->colorspace = AVCOL_SPC_UNSPECIFIED;
+  input.frame->color_range = AVCOL_RANGE_UNSPECIFIED;
+  input.codec->color_primaries = AVCOL_PRI_UNSPECIFIED;
   input.codec->color_trc = AVCOL_TRC_UNSPECIFIED;
+  input.codec->colorspace = AVCOL_SPC_UNSPECIFIED;
+  input.codec->color_range = AVCOL_RANGE_UNSPECIFIED;
+  input.stream.colorPrimaries = AVCOL_PRI_UNSPECIFIED;
   input.stream.colorTransferCharacteristic = AVCOL_TRC_UNSPECIFIED;
-  EXPECT_EQ(BuildVideoSourceColorState(*input.frame, *input.codec, input.stream).classification,
-            VideoSourceClassification::UNKNOWN);
+  input.stream.colorSpace = AVCOL_SPC_UNSPECIFIED;
+  input.stream.colorRange = AVCOL_RANGE_UNSPECIFIED;
+  const VideoSourceColorState inferred =
+      BuildVideoSourceColorState(*input.frame, *input.codec, input.stream);
+  EXPECT_EQ(inferred.classification, VideoSourceClassification::SDR);
+  EXPECT_EQ(inferred.encoding.primaries, AVCOL_PRI_BT709);
+  EXPECT_EQ(inferred.encoding.transfer, AVCOL_TRC_BT709);
+  EXPECT_EQ(inferred.encoding.matrix, AVCOL_SPC_BT709);
+  EXPECT_EQ(inferred.encoding.range, VideoColorRange::LIMITED);
+  EXPECT_EQ(inferred.encodingProvenance.primaries, VideoColorFactOrigin::INFERRED_HD_SDR);
+  EXPECT_EQ(inferred.encodingProvenance.transfer, VideoColorFactOrigin::INFERRED_HD_SDR);
+  EXPECT_EQ(inferred.encodingProvenance.matrix, VideoColorFactOrigin::INFERRED_HD_SDR);
+  EXPECT_EQ(inferred.encodingProvenance.range, VideoColorFactOrigin::DEFAULTED_YUV_RANGE);
+}
+
+TEST(TestVideoColorStateFFmpeg, UnspecifiedSdSourceRemainsUnknown)
+{
+  FrameContext input;
+  input.frame->width = 720;
+  input.frame->height = 576;
+  input.codec->coded_width = 720;
+  input.codec->coded_height = 576;
+  input.codec->sw_pix_fmt = AV_PIX_FMT_NV12;
+  input.frame->format = AV_PIX_FMT_NV12;
+
+  const VideoSourceColorState state =
+      BuildVideoSourceColorState(*input.frame, *input.codec, input.stream);
+  EXPECT_EQ(state.classification, VideoSourceClassification::UNKNOWN);
+  EXPECT_EQ(state.encoding.primaries, AVCOL_PRI_UNSPECIFIED);
+  EXPECT_EQ(state.encoding.transfer, AVCOL_TRC_UNSPECIFIED);
+  EXPECT_EQ(state.encoding.matrix, AVCOL_SPC_UNSPECIFIED);
+}
+
+TEST(TestVideoColorStateFFmpeg, StaticHdrEvidencePreventsHdSdrInference)
+{
+  FrameContext input;
+  input.stream.contentLightMetadata =
+      std::make_shared<AVContentLightMetadata>(AVContentLightMetadata{1000, 400});
+
+  const VideoSourceColorState state =
+      BuildVideoSourceColorState(*input.frame, *input.codec, input.stream);
+  EXPECT_EQ(state.classification, VideoSourceClassification::UNKNOWN);
+  EXPECT_EQ(state.encoding.transfer, AVCOL_TRC_UNSPECIFIED);
+  EXPECT_EQ(state.encodingProvenance.transfer, VideoColorFactOrigin::UNRESOLVED);
+}
+
+TEST(TestVideoColorStateFFmpeg, ExplicitHdSdrFillsOnlyMissingBt709CompatibleFacts)
+{
+  FrameContext input;
+  input.frame->color_trc = AVCOL_TRC_BT709;
+  input.frame->color_range = AVCOL_RANGE_UNSPECIFIED;
+
+  const VideoSourceColorState state =
+      BuildVideoSourceColorState(*input.frame, *input.codec, input.stream);
+  EXPECT_EQ(state.classification, VideoSourceClassification::SDR);
+  EXPECT_EQ(state.encoding.primaries, AVCOL_PRI_BT709);
+  EXPECT_EQ(state.encoding.transfer, AVCOL_TRC_BT709);
+  EXPECT_EQ(state.encoding.matrix, AVCOL_SPC_BT709);
+  EXPECT_EQ(state.encoding.range, VideoColorRange::LIMITED);
+  EXPECT_EQ(state.encodingProvenance.primaries, VideoColorFactOrigin::INFERRED_HD_SDR);
+  EXPECT_EQ(state.encodingProvenance.transfer, VideoColorFactOrigin::FRAME);
+  EXPECT_EQ(state.encodingProvenance.matrix, VideoColorFactOrigin::INFERRED_HD_SDR);
+  EXPECT_EQ(state.encodingProvenance.range, VideoColorFactOrigin::DEFAULTED_YUV_RANGE);
+}
+
+TEST(TestVideoColorStateFFmpeg, InferredHdSdrFormattingExposesProvenance)
+{
+  FrameContext input;
+  const std::string formatted =
+      ToString(BuildVideoSourceColorState(*input.frame, *input.codec, input.stream));
+  EXPECT_NE(formatted.find("source=SDR"), std::string::npos);
+  EXPECT_NE(formatted.find("prim=1(INFERRED_HD_SDR)"), std::string::npos);
+  EXPECT_NE(formatted.find("trc=1(INFERRED_HD_SDR)"), std::string::npos);
+  EXPECT_NE(formatted.find("matrix=1(INFERRED_HD_SDR)"), std::string::npos);
+  EXPECT_NE(formatted.find("range=LIMITED(DEFAULTED_YUV_RANGE)"), std::string::npos);
 }
 
 TEST(TestVideoColorStateFFmpeg, ClassifiesDolbyVisionProfilesAndMissingRpu)
@@ -668,7 +756,7 @@ TEST(TestVideoColorStateFFmpeg, ReorderedPicturesKeepIdentityAndExactMetadataTog
   EXPECT_EQ(output.sourceColorState.layout.pixelFormat, AV_PIX_FMT_NV12);
 }
 
-TEST(TestVideoColorStateFFmpeg, UnspecifiedSourceClassificationIsNotLostDuringPictureHandoff)
+TEST(TestVideoColorStateFFmpeg, InferredHdSdrStateSurvivesPictureHandoff)
 {
   FrameContext input;
   input.frame->color_primaries = AVCOL_PRI_UNSPECIFIED;
@@ -685,21 +773,27 @@ TEST(TestVideoColorStateFFmpeg, UnspecifiedSourceClassificationIsNotLostDuringPi
   decoderPicture.sourceColorState =
       BuildVideoSourceColorState(*input.frame, *input.codec, input.stream);
   ASSERT_EQ(decoderPicture.sourceColorState.classification,
-            VideoSourceClassification::UNKNOWN);
+            VideoSourceClassification::SDR);
+  ASSERT_EQ(decoderPicture.sourceColorState.encodingProvenance.transfer,
+            VideoColorFactOrigin::INFERRED_HD_SDR);
   ASSERT_TRUE(decoderPicture.sourceColorState.IsStructurallyValid());
 
   VideoPicture playerPicture;
   playerPicture.CopyRef(decoderPicture);
   decoderPicture.ResetFrameMetadata();
   EXPECT_EQ(playerPicture.sourceColorState.classification,
-            VideoSourceClassification::UNKNOWN);
+            VideoSourceClassification::SDR);
+  EXPECT_EQ(playerPicture.sourceColorState.encodingProvenance.transfer,
+            VideoColorFactOrigin::INFERRED_HD_SDR);
   EXPECT_TRUE(playerPicture.sourceColorState.IsStructurallyValid());
 
   VideoPicture hardwarePicture;
   hardwarePicture.SetParams(playerPicture);
   playerPicture.ResetFrameMetadata();
   EXPECT_EQ(hardwarePicture.sourceColorState.classification,
-            VideoSourceClassification::UNKNOWN);
+            VideoSourceClassification::SDR);
+  EXPECT_EQ(hardwarePicture.sourceColorState.encodingProvenance.transfer,
+            VideoColorFactOrigin::INFERRED_HD_SDR);
   EXPECT_TRUE(hardwarePicture.sourceColorState.IsStructurallyValid());
 }
 

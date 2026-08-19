@@ -445,7 +445,9 @@ TEST(TestVideoColorState, FormattingIsExactAndDoesNotDumpMalformedPayload)
   EXPECT_EQ(ToString(state),
             "source=DV_P5 layout=SOFTWARE_PLANES decoded=3840x2160 crop=0/0/0/0 "
             "visible=3840x2160 coded=3840x2160 pixfmt=p010le planes=2 "
-            "depth=10/16 prim=9 trc=16 matrix=9 range=LIMITED chroma=1 mastering=false "
+            "depth=10/16 prim=9(UNRESOLVED) trc=16(UNRESOLVED) "
+            "matrix=9(UNRESOLVED) range=LIMITED(UNRESOLVED) "
+            "chroma=1(UNRESOLVED) mastering=false "
             "light=true hdr10plus=ABSENT:false:0 hdr10plusRole=PRIMARY "
             "doviRpu=MALFORMED:true:4 doviRpuRole=PRIMARY dovi=true residual=NONE "
             "doviBase=UNPROVEN");

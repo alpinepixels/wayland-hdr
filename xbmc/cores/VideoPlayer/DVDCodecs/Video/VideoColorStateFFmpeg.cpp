@@ -226,55 +226,72 @@ DolbyVisionReshapeState CopyDoviReshapeState(const AVFrameSideData* sideData)
   return result;
 }
 
-AVColorPrimaries ResolvePrimaries(const AVFrame& frame,
-                                  const AVCodecContext& codecContext,
-                                  const CDVDStreamInfo& streamInfo)
+template<typename T>
+struct ResolvedColorFact
+{
+  T value;
+  VideoColorFactOrigin origin{VideoColorFactOrigin::UNRESOLVED};
+};
+
+ResolvedColorFact<AVColorPrimaries> ResolvePrimaries(const AVFrame& frame,
+                                                       const AVCodecContext& codecContext,
+                                                       const CDVDStreamInfo& streamInfo)
 {
   if (frame.color_primaries != AVCOL_PRI_UNSPECIFIED)
-    return frame.color_primaries;
+    return {frame.color_primaries, VideoColorFactOrigin::FRAME};
   if (codecContext.color_primaries != AVCOL_PRI_UNSPECIFIED)
-    return codecContext.color_primaries;
-  return streamInfo.colorPrimaries;
+    return {codecContext.color_primaries, VideoColorFactOrigin::CODEC};
+  if (streamInfo.colorPrimaries != AVCOL_PRI_UNSPECIFIED)
+    return {streamInfo.colorPrimaries, VideoColorFactOrigin::STREAM};
+  return {AVCOL_PRI_UNSPECIFIED, VideoColorFactOrigin::UNRESOLVED};
 }
 
-AVColorTransferCharacteristic ResolveTransfer(const AVFrame& frame,
+ResolvedColorFact<AVColorTransferCharacteristic> ResolveTransfer(
+    const AVFrame& frame, const AVCodecContext& codecContext, const CDVDStreamInfo& streamInfo)
+{
+  if (frame.color_trc != AVCOL_TRC_UNSPECIFIED)
+    return {frame.color_trc, VideoColorFactOrigin::FRAME};
+  if (codecContext.color_trc != AVCOL_TRC_UNSPECIFIED)
+    return {codecContext.color_trc, VideoColorFactOrigin::CODEC};
+  if (streamInfo.colorTransferCharacteristic != AVCOL_TRC_UNSPECIFIED)
+    return {streamInfo.colorTransferCharacteristic, VideoColorFactOrigin::STREAM};
+  return {AVCOL_TRC_UNSPECIFIED, VideoColorFactOrigin::UNRESOLVED};
+}
+
+ResolvedColorFact<AVColorSpace> ResolveMatrix(const AVFrame& frame,
                                               const AVCodecContext& codecContext,
                                               const CDVDStreamInfo& streamInfo)
 {
-  if (frame.color_trc != AVCOL_TRC_UNSPECIFIED)
-    return frame.color_trc;
-  if (codecContext.color_trc != AVCOL_TRC_UNSPECIFIED)
-    return codecContext.color_trc;
-  return streamInfo.colorTransferCharacteristic;
-}
-
-AVColorSpace ResolveMatrix(const AVFrame& frame,
-                           const AVCodecContext& codecContext,
-                           const CDVDStreamInfo& streamInfo)
-{
   if (frame.colorspace != AVCOL_SPC_UNSPECIFIED)
-    return frame.colorspace;
+    return {frame.colorspace, VideoColorFactOrigin::FRAME};
   if (codecContext.colorspace != AVCOL_SPC_UNSPECIFIED)
-    return codecContext.colorspace;
-  return streamInfo.colorSpace;
+    return {codecContext.colorspace, VideoColorFactOrigin::CODEC};
+  if (streamInfo.colorSpace != AVCOL_SPC_UNSPECIFIED)
+    return {streamInfo.colorSpace, VideoColorFactOrigin::STREAM};
+  return {AVCOL_SPC_UNSPECIFIED, VideoColorFactOrigin::UNRESOLVED};
 }
 
-AVColorRange ResolveRange(const AVFrame& frame,
-                          const AVCodecContext& codecContext,
-                          const CDVDStreamInfo& streamInfo)
+ResolvedColorFact<AVColorRange> ResolveRange(const AVFrame& frame,
+                                             const AVCodecContext& codecContext,
+                                             const CDVDStreamInfo& streamInfo)
 {
   if (frame.color_range != AVCOL_RANGE_UNSPECIFIED)
-    return frame.color_range;
+    return {frame.color_range, VideoColorFactOrigin::FRAME};
   if (codecContext.color_range != AVCOL_RANGE_UNSPECIFIED)
-    return codecContext.color_range;
-  return streamInfo.colorRange;
+    return {codecContext.color_range, VideoColorFactOrigin::CODEC};
+  if (streamInfo.colorRange != AVCOL_RANGE_UNSPECIFIED)
+    return {streamInfo.colorRange, VideoColorFactOrigin::STREAM};
+  return {AVCOL_RANGE_UNSPECIFIED, VideoColorFactOrigin::UNRESOLVED};
 }
 
-AVChromaLocation ResolveChromaLocation(const AVFrame& frame, const AVCodecContext& codecContext)
+ResolvedColorFact<AVChromaLocation> ResolveChromaLocation(const AVFrame& frame,
+                                                          const AVCodecContext& codecContext)
 {
   if (frame.chroma_location != AVCHROMA_LOC_UNSPECIFIED)
-    return frame.chroma_location;
-  return codecContext.chroma_sample_location;
+    return {frame.chroma_location, VideoColorFactOrigin::FRAME};
+  if (codecContext.chroma_sample_location != AVCHROMA_LOC_UNSPECIFIED)
+    return {codecContext.chroma_sample_location, VideoColorFactOrigin::CODEC};
+  return {AVCHROMA_LOC_UNSPECIFIED, VideoColorFactOrigin::UNRESOLVED};
 }
 
 VideoColorRange ConvertRange(AVColorRange range)
@@ -284,6 +301,62 @@ VideoColorRange ConvertRange(AVColorRange range)
   if (range == AVCOL_RANGE_MPEG)
     return VideoColorRange::LIMITED;
   return VideoColorRange::UNKNOWN;
+}
+
+void NormalizeUnqualifiedHdSdr(VideoSourceColorState& state, bool hasDoviFacts)
+{
+  if ((state.classification != VideoSourceClassification::UNKNOWN &&
+       state.classification != VideoSourceClassification::SDR) ||
+      hasDoviFacts || state.dynamicMetadata.hdr10Plus.sideDataPresent ||
+      state.staticMetadata.masteringDisplay.has_value() ||
+      state.staticMetadata.contentLight.has_value())
+    return;
+
+  const bool hd = state.layout.visibleWidth > 1024 || state.layout.visibleHeight >= 600;
+  if (!hd)
+    return;
+
+  // Mirror Kodi's established HD matrix inference, but make it an explicit
+  // source-normalization decision rather than a renderer-local guess. Never
+  // overwrite an explicit incompatible fact.
+  if ((state.encoding.primaries != AVCOL_PRI_UNSPECIFIED &&
+       state.encoding.primaries != AVCOL_PRI_BT709) ||
+      (state.encoding.matrix != AVCOL_SPC_UNSPECIFIED &&
+       state.encoding.matrix != AVCOL_SPC_BT709))
+    return;
+
+  if (state.classification == VideoSourceClassification::UNKNOWN &&
+      state.encoding.transfer != AVCOL_TRC_UNSPECIFIED)
+    return;
+
+  if (state.encoding.primaries == AVCOL_PRI_UNSPECIFIED)
+  {
+    state.encoding.primaries = AVCOL_PRI_BT709;
+    state.encodingProvenance.primaries = VideoColorFactOrigin::INFERRED_HD_SDR;
+  }
+  if (state.encoding.transfer == AVCOL_TRC_UNSPECIFIED)
+  {
+    state.encoding.transfer = AVCOL_TRC_BT709;
+    state.encodingProvenance.transfer = VideoColorFactOrigin::INFERRED_HD_SDR;
+  }
+  if (state.encoding.matrix == AVCOL_SPC_UNSPECIFIED)
+  {
+    state.encoding.matrix = AVCOL_SPC_BT709;
+    state.encodingProvenance.matrix = VideoColorFactOrigin::INFERRED_HD_SDR;
+  }
+
+  if (state.encoding.range == VideoColorRange::UNKNOWN)
+  {
+    const AVPixFmtDescriptor* descriptor = av_pix_fmt_desc_get(state.layout.pixelFormat);
+    if (descriptor && !(descriptor->flags & AV_PIX_FMT_FLAG_RGB))
+    {
+      state.encoding.range = VideoColorRange::LIMITED;
+      state.encodingProvenance.range = VideoColorFactOrigin::DEFAULTED_YUV_RANGE;
+    }
+  }
+
+  if (state.classification == VideoSourceClassification::UNKNOWN)
+    state.classification = VideoSourceClassification::SDR;
 }
 
 VideoColorRational CopyRational(AVRational value)
@@ -568,11 +641,15 @@ VideoSourceColorState BuildVideoSourceColorState(const AVFrame& frame,
                                                  AVPixelFormat decoderProvidedFormat)
 {
   VideoSourceColorState state;
-  state.encoding = {ResolvePrimaries(frame, codecContext, streamInfo),
-                    ResolveTransfer(frame, codecContext, streamInfo),
-                    ResolveMatrix(frame, codecContext, streamInfo),
-                    ConvertRange(ResolveRange(frame, codecContext, streamInfo)),
-                    ResolveChromaLocation(frame, codecContext)};
+  const auto primaries = ResolvePrimaries(frame, codecContext, streamInfo);
+  const auto transfer = ResolveTransfer(frame, codecContext, streamInfo);
+  const auto matrix = ResolveMatrix(frame, codecContext, streamInfo);
+  const auto range = ResolveRange(frame, codecContext, streamInfo);
+  const auto chromaLocation = ResolveChromaLocation(frame, codecContext);
+  state.encoding = {primaries.value, transfer.value, matrix.value, ConvertRange(range.value),
+                    chromaLocation.value};
+  state.encodingProvenance = {primaries.origin, transfer.origin, matrix.origin, range.origin,
+                              chromaLocation.origin};
 
   state.layout.visibleWidth = std::max(frame.width, 0);
   state.layout.visibleHeight = std::max(frame.height, 0);
@@ -719,6 +796,8 @@ VideoSourceColorState BuildVideoSourceColorState(const AVFrame& frame,
       state.encoding.transfer != AVCOL_TRC_SMPTE2084 &&
       state.encoding.transfer != AVCOL_TRC_ARIB_STD_B67 && hasStaticHdrMetadata)
     state.classification = VideoSourceClassification::CONTRADICTORY;
+
+  NormalizeUnqualifiedHdSdr(state, hasDoviFacts);
   return state;
 }
 
@@ -732,6 +811,17 @@ VideoSourceColorState BuildUnknownVideoSourceColorState(uint32_t visibleWidth,
   VideoSourceColorState state;
   state.classification = VideoSourceClassification::UNKNOWN;
   state.encoding = encoding;
+  state.encodingProvenance = {
+      encoding.primaries == AVCOL_PRI_UNSPECIFIED ? VideoColorFactOrigin::UNRESOLVED
+                                                  : VideoColorFactOrigin::PRODUCER,
+      encoding.transfer == AVCOL_TRC_UNSPECIFIED ? VideoColorFactOrigin::UNRESOLVED
+                                                  : VideoColorFactOrigin::PRODUCER,
+      encoding.matrix == AVCOL_SPC_UNSPECIFIED ? VideoColorFactOrigin::UNRESOLVED
+                                                : VideoColorFactOrigin::PRODUCER,
+      encoding.range == VideoColorRange::UNKNOWN ? VideoColorFactOrigin::UNRESOLVED
+                                                  : VideoColorFactOrigin::PRODUCER,
+      encoding.chromaLocation == AVCHROMA_LOC_UNSPECIFIED ? VideoColorFactOrigin::UNRESOLVED
+                                                           : VideoColorFactOrigin::PRODUCER};
   state.layout.decodedWidth = visibleWidth;
   state.layout.decodedHeight = visibleHeight;
   state.layout.visibleWidth = visibleWidth;
@@ -768,6 +858,17 @@ VideoSourceColorState BuildOpaqueVideoSourceColorState(uint32_t decodedWidth,
   VideoSourceColorState state;
   state.classification = classification;
   state.encoding = encoding;
+  state.encodingProvenance = {
+      encoding.primaries == AVCOL_PRI_UNSPECIFIED ? VideoColorFactOrigin::UNRESOLVED
+                                                  : VideoColorFactOrigin::PRODUCER,
+      encoding.transfer == AVCOL_TRC_UNSPECIFIED ? VideoColorFactOrigin::UNRESOLVED
+                                                  : VideoColorFactOrigin::PRODUCER,
+      encoding.matrix == AVCOL_SPC_UNSPECIFIED ? VideoColorFactOrigin::UNRESOLVED
+                                                : VideoColorFactOrigin::PRODUCER,
+      encoding.range == VideoColorRange::UNKNOWN ? VideoColorFactOrigin::UNRESOLVED
+                                                  : VideoColorFactOrigin::PRODUCER,
+      encoding.chromaLocation == AVCHROMA_LOC_UNSPECIFIED ? VideoColorFactOrigin::UNRESOLVED
+                                                           : VideoColorFactOrigin::PRODUCER};
   state.layout.kind = VideoSourceLayoutKind::PLATFORM_OPAQUE;
   state.layout.decodedWidth = decodedWidth;
   state.layout.decodedHeight = decodedHeight;

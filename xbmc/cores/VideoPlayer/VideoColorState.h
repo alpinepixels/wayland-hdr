@@ -46,6 +46,17 @@ enum class VideoColorRange
   FULL,
 };
 
+enum class VideoColorFactOrigin
+{
+  UNRESOLVED,
+  FRAME,
+  CODEC,
+  STREAM,
+  PRODUCER,
+  INFERRED_HD_SDR,
+  DEFAULTED_YUV_RANGE,
+};
+
 enum class DynamicMetadataStatus
 {
   ABSENT,
@@ -110,6 +121,15 @@ struct VideoSourceColorEncoding
   // UNKNOWN sources may preserve unspecified fields. Classified HDR sources
   // require a coherent transfer function, without imposing output policy.
   [[nodiscard]] bool IsStructurallyValid(VideoSourceClassification classification) const;
+};
+
+struct VideoSourceColorEncodingProvenance
+{
+  VideoColorFactOrigin primaries{VideoColorFactOrigin::UNRESOLVED};
+  VideoColorFactOrigin transfer{VideoColorFactOrigin::UNRESOLVED};
+  VideoColorFactOrigin matrix{VideoColorFactOrigin::UNRESOLVED};
+  VideoColorFactOrigin range{VideoColorFactOrigin::UNRESOLVED};
+  VideoColorFactOrigin chromaLocation{VideoColorFactOrigin::UNRESOLVED};
 };
 
 struct VideoSourceLayout
@@ -350,6 +370,7 @@ struct VideoSourceColorState
 {
   VideoSourceClassification classification{VideoSourceClassification::UNKNOWN};
   VideoSourceColorEncoding encoding;
+  VideoSourceColorEncodingProvenance encodingProvenance;
   VideoSourceLayout layout;
   VideoStaticHdrMetadata staticMetadata;
   VideoDynamicHdrMetadata dynamicMetadata;
@@ -395,6 +416,7 @@ struct QualifiedVideoSourceColorState
 
 [[nodiscard]] const char* ToString(VideoSourceClassification classification);
 [[nodiscard]] const char* ToString(VideoColorRange range);
+[[nodiscard]] const char* ToString(VideoColorFactOrigin origin);
 [[nodiscard]] const char* ToString(DynamicMetadataStatus status);
 [[nodiscard]] const char* ToString(DynamicMetadataRole role);
 [[nodiscard]] const char* ToString(VideoSourceLayoutKind kind);
