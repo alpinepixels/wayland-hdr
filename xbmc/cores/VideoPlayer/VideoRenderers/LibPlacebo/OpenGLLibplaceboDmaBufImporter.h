@@ -25,6 +25,7 @@ struct LibplaceboDmaBufImportApi
   bool (*hasModifier)(pl_fmt format, uint64_t modifier){pl_fmt_has_modifier};
   pl_tex (*createTexture)(pl_gpu gpu, const pl_tex_params* params){pl_tex_create};
   void (*destroyTexture)(pl_gpu gpu, pl_tex* texture){pl_tex_destroy};
+  void (*blitTexture)(pl_gpu gpu, const pl_tex_blit_params* params){pl_tex_blit};
 };
 
 /*!
@@ -32,6 +33,14 @@ struct LibplaceboDmaBufImportApi
  * S09.3 owns decode-domain publication and cross-domain equality admission;
  * this backend provider requires only its proven import-side domain.
  */
+struct ExternalImageExportIdentity
+{
+  uint64_t sequence{};
+  uint64_t sourceResourceId{};
+
+  [[nodiscard]] bool IsValid() const { return sequence != 0; }
+};
+
 struct LibplaceboDmaBufImportRequest
 {
   const ExternalImageDescriptor* descriptor{};
@@ -41,6 +50,9 @@ struct LibplaceboDmaBufImportRequest
   LibplaceboBackendExecutionLease executionLease;
   ExternalImageDeviceDomainIdentity importDeviceDomain;
   LibplaceboImportedResourceLayout layout;
+
+  // P2.1 diagnostic correlation only. Deliberately excluded from structural admission.
+  ExternalImageExportIdentity exportIdentity;
 
   [[nodiscard]] bool IsStructurallyValid() const
   {
@@ -57,9 +69,13 @@ struct LibplaceboDmaBufImportResult
 };
 
 /*!
- * Backend-private realization of neutral DMA-BUF layers. libplacebo creates
- * and owns all EGLImage/GL texture/native FD objects under each returned
- * pl_tex; Kodi owns only the resulting pl_tex lifetime.
+ * Backend-private realization of neutral DMA-BUF layers.
+ *
+ * The external DMA-BUF texture is temporary import state only. Each plane is
+ * copied on-GPU into an ordinary libplacebo-owned texture before publication
+ * into the returned pl_frame. This prevents the renderer from shader-sampling
+ * the external DMA-BUF texture directly while preserving asynchronous GPU
+ * execution and the existing generation-qualified bundle retirement contract.
  */
 class COpenGLLibplaceboDmaBufImporter final
 {

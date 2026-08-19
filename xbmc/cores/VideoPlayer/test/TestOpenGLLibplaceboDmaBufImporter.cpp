@@ -8,6 +8,7 @@
 #include <array>
 #include <cerrno>
 #include <vector>
+#include <utility>
 
 #include <fcntl.h>
 #include <gtest/gtest.h>
@@ -27,6 +28,7 @@ struct Observation
 {
   std::vector<pl_tex_params> creates;
   std::vector<pl_tex> destroys;
+  std::vector<std::pair<pl_tex, pl_tex>> blits;
   int failCreate{};
   bool sampleable{true};
   bool modifierSupported{true};
@@ -34,7 +36,7 @@ struct Observation
 
 Observation g_observation;
 int g_gpu;
-int g_textures[2];
+int g_textures[8];
 pl_fmt_t g_formats[4]{};
 
 pl_gpu Gpu()
@@ -72,9 +74,14 @@ void DestroyTexture(pl_gpu, pl_tex* texture)
   *texture = nullptr;
 }
 
+void BlitTexture(pl_gpu, const pl_tex_blit_params* params)
+{
+  g_observation.blits.emplace_back(params->src, params->dst);
+}
+
 LibplaceboDmaBufImportApi Api()
 {
-  return {FindFourcc, HasModifier, CreateTexture, DestroyTexture};
+  return {FindFourcc, HasModifier, CreateTexture, DestroyTexture, BlitTexture};
 }
 
 GraphicsExecutionContextIdentity Context(uint64_t generation = 9)
@@ -163,7 +170,8 @@ LibplaceboDmaBufImportRequest Request(ExternalImageDescriptor& descriptor,
           backend,
           {Context(generation), backend.executionDomain, LibplaceboExecutionLeaseStatus::ACCEPTED},
           {17},
-          Layout(p010)};
+          Layout(p010),
+          {}};
 }
 
 class OpenGLLibplaceboDmaBufImporterTest : public testing::Test
@@ -178,13 +186,16 @@ protected:
     g_formats[1].fourcc = DRM_GR88;
     g_formats[2].fourcc = DRM_R16;
     g_formats[3].fourcc = DRM_GR1616;
+
+
     for (auto& format : g_formats)
-      format.caps = PL_FMT_CAP_SAMPLEABLE;
+      format.caps = static_cast<pl_fmt_caps>(
+          PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_BLITTABLE);
   }
 };
 } // namespace
 
-TEST_F(OpenGLLibplaceboDmaBufImporterTest, Nv12ImportsTwoPlanesWithExactPitchAndSharedObject)
+TEST_F(OpenGLLibplaceboDmaBufImporterTest, Nv12StagesTwoPlanesBeforePublishingOwnedTextures)
 {
   auto descriptor = Descriptor();
   COpenGLLibplaceboDmaBufImporter importer{Api()};
@@ -193,17 +204,44 @@ TEST_F(OpenGLLibplaceboDmaBufImporterTest, Nv12ImportsTwoPlanesWithExactPitchAnd
   ASSERT_EQ(result.status, LibplaceboOperationStatus::SUCCESS);
   ASSERT_TRUE(result.imported.has_value());
   ASSERT_EQ(result.imported->planes.size(), 2U);
+
+  ASSERT_EQ(g_observation.creates.size(), 4U);
+  ASSERT_EQ(g_observation.blits.size(), 2U);
+  ASSERT_EQ(g_observation.destroys.size(), 2U);
+
+  EXPECT_EQ(g_observation.creates[0].import_handle, PL_HANDLE_DMA_BUF);
+  EXPECT_TRUE(g_observation.creates[0].sampleable);
+  EXPECT_TRUE(g_observation.creates[0].blit_src);
+  EXPECT_EQ(g_observation.creates[0].shared_mem.stride_w, descriptor.layers[0].stride);
+  EXPECT_EQ(g_observation.creates[0].shared_mem.handle.fd, descriptor.objects[0].handle.Get());
+  EXPECT_TRUE(g_observation.creates[1].sampleable);
+  EXPECT_TRUE(g_observation.creates[1].blit_dst);
+  EXPECT_EQ(g_observation.blits[0].first, reinterpret_cast<pl_tex>(&g_textures[0]));
+  EXPECT_EQ(g_observation.blits[0].second, reinterpret_cast<pl_tex>(&g_textures[1]));
+  EXPECT_EQ(g_observation.destroys[0], reinterpret_cast<pl_tex>(&g_textures[0]));
+
+  EXPECT_EQ(g_observation.creates[2].import_handle, PL_HANDLE_DMA_BUF);
+  EXPECT_TRUE(g_observation.creates[2].sampleable);
+  EXPECT_TRUE(g_observation.creates[2].blit_src);
+  EXPECT_EQ(g_observation.creates[2].shared_mem.stride_w, descriptor.layers[1].stride);
+  EXPECT_EQ(g_observation.creates[2].shared_mem.handle.fd, descriptor.objects[0].handle.Get());
+  EXPECT_TRUE(g_observation.creates[3].sampleable);
+  EXPECT_TRUE(g_observation.creates[3].blit_dst);
+  EXPECT_EQ(g_observation.blits[1].first, reinterpret_cast<pl_tex>(&g_textures[2]));
+  EXPECT_EQ(g_observation.blits[1].second, reinterpret_cast<pl_tex>(&g_textures[3]));
+  EXPECT_EQ(g_observation.destroys[1], reinterpret_cast<pl_tex>(&g_textures[2]));
+
+  EXPECT_EQ(result.imported->planes[0].texture, reinterpret_cast<pl_tex>(&g_textures[1]));
+  EXPECT_EQ(result.imported->planes[0].plane.texture,
+            reinterpret_cast<pl_tex>(&g_textures[1]));
+  EXPECT_EQ(result.imported->planes[1].texture, reinterpret_cast<pl_tex>(&g_textures[3]));
+  EXPECT_EQ(result.imported->planes[1].plane.texture,
+            reinterpret_cast<pl_tex>(&g_textures[3]));
   EXPECT_EQ(result.imported->planes[0].plane.components, 1);
   EXPECT_EQ(result.imported->planes[1].plane.components, 2);
-  ASSERT_EQ(g_observation.creates.size(), 2U);
-  EXPECT_EQ(g_observation.creates[0].import_handle, PL_HANDLE_DMA_BUF);
-  EXPECT_EQ(g_observation.creates[0].shared_mem.stride_w, descriptor.layers[0].stride);
-  EXPECT_EQ(g_observation.creates[1].shared_mem.stride_w, descriptor.layers[1].stride);
-  EXPECT_EQ(g_observation.creates[0].shared_mem.handle.fd, descriptor.objects[0].handle.Get());
-  EXPECT_EQ(g_observation.creates[1].shared_mem.handle.fd, descriptor.objects[0].handle.Get());
 }
 
-TEST_F(OpenGLLibplaceboDmaBufImporterTest, P010ImportsTwoPlanesWithExactStorageAndShift)
+TEST_F(OpenGLLibplaceboDmaBufImporterTest, P010StagesExactStorageAndShift)
 {
   auto descriptor = Descriptor(true);
   COpenGLLibplaceboDmaBufImporter importer{Api()};
@@ -214,9 +252,15 @@ TEST_F(OpenGLLibplaceboDmaBufImporterTest, P010ImportsTwoPlanesWithExactStorageA
   EXPECT_EQ(result.imported->layout.sampleDepth, 10);
   EXPECT_EQ(result.imported->layout.storageDepth, 16);
   EXPECT_EQ(result.imported->layout.bitShift, 6);
-  ASSERT_EQ(g_observation.creates.size(), 2U);
+
+  ASSERT_EQ(g_observation.creates.size(), 4U);
+  ASSERT_EQ(g_observation.blits.size(), 2U);
   EXPECT_EQ(g_observation.creates[0].shared_mem.stride_w, 32U);
-  EXPECT_EQ(g_observation.creates[1].shared_mem.stride_w, 32U);
+  EXPECT_EQ(g_observation.creates[2].shared_mem.stride_w, 32U);
+  EXPECT_EQ(g_observation.creates[0].format->fourcc, DRM_R16);
+  EXPECT_EQ(g_observation.creates[1].format->fourcc, DRM_R16);
+  EXPECT_EQ(g_observation.creates[2].format->fourcc, DRM_GR1616);
+  EXPECT_EQ(g_observation.creates[3].format->fourcc, DRM_GR1616);
 }
 
 TEST_F(OpenGLLibplaceboDmaBufImporterTest, FourccModifierAndImplicitModifierRejectBeforeCreate)
@@ -241,23 +285,55 @@ TEST_F(OpenGLLibplaceboDmaBufImporterTest, FourccModifierAndImplicitModifierReje
   EXPECT_TRUE(g_observation.creates.empty());
 }
 
-TEST_F(OpenGLLibplaceboDmaBufImporterTest, MultiPlaneFailureRollsBackWithoutStealingOriginalFd)
+TEST_F(OpenGLLibplaceboDmaBufImporterTest, BlitCapabilityIsRequiredBeforeCreate)
 {
-  auto descriptor = Descriptor(false, true);
-  const int firstFd = descriptor.objects[0].handle.Get();
-  const int secondFd = descriptor.objects[1].handle.Get();
+  auto descriptor = Descriptor();
+  g_formats[0].caps = PL_FMT_CAP_SAMPLEABLE;
+  COpenGLLibplaceboDmaBufImporter importer{Api()};
+
+  EXPECT_EQ(importer.Import(Request(descriptor)).status,
+            LibplaceboOperationStatus::UNSUPPORTED_EXTERNAL_FOURCC);
+  EXPECT_TRUE(g_observation.creates.empty());
+  EXPECT_TRUE(g_observation.blits.empty());
+}
+
+TEST_F(OpenGLLibplaceboDmaBufImporterTest, OwnedStagingCreateFailureRetiresExternalImmediately)
+{
+  auto descriptor = Descriptor();
   g_observation.failCreate = 2;
   COpenGLLibplaceboDmaBufImporter importer{Api()};
 
   EXPECT_EQ(importer.Import(Request(descriptor)).status,
-            LibplaceboOperationStatus::EXTERNAL_TEXTURE_IMPORT_FAILED);
+            LibplaceboOperationStatus::BACKEND_ERROR);
+
   ASSERT_EQ(g_observation.creates.size(), 2U);
+  EXPECT_TRUE(g_observation.blits.empty());
   ASSERT_EQ(g_observation.destroys.size(), 1U);
+  EXPECT_EQ(g_observation.destroys.front(),
+            reinterpret_cast<pl_tex>(&g_textures[0]));
+}
+
+TEST_F(OpenGLLibplaceboDmaBufImporterTest, SecondPlaneExternalFailureRollsBackPublishedOwnedPlane)
+{
+  auto descriptor = Descriptor(false, true);
+  const int firstFd = descriptor.objects[0].handle.Get();
+  const int secondFd = descriptor.objects[1].handle.Get();
+  g_observation.failCreate = 3;
+  COpenGLLibplaceboDmaBufImporter importer{Api()};
+
+  EXPECT_EQ(importer.Import(Request(descriptor)).status,
+            LibplaceboOperationStatus::EXTERNAL_TEXTURE_IMPORT_FAILED);
+
+  ASSERT_EQ(g_observation.creates.size(), 3U);
+  ASSERT_EQ(g_observation.blits.size(), 1U);
+  ASSERT_EQ(g_observation.destroys.size(), 2U);
+  EXPECT_EQ(g_observation.destroys[0], reinterpret_cast<pl_tex>(&g_textures[0]));
+  EXPECT_EQ(g_observation.destroys[1], reinterpret_cast<pl_tex>(&g_textures[1]));
   EXPECT_NE(fcntl(firstFd, F_GETFD), -1);
   EXPECT_NE(fcntl(secondFd, F_GETFD), -1);
 }
 
-TEST_F(OpenGLLibplaceboDmaBufImporterTest, SuccessfulImportDoesNotTakeDescriptorFdOwnership)
+TEST_F(OpenGLLibplaceboDmaBufImporterTest, SuccessfulStagingDoesNotTakeDescriptorFdOwnership)
 {
   COpenGLLibplaceboDmaBufImporter importer{Api()};
   int fd{};
@@ -275,7 +351,7 @@ TEST_F(OpenGLLibplaceboDmaBufImporterTest, SuccessfulImportDoesNotTakeDescriptor
   EXPECT_EQ(errno, EBADF);
 }
 
-TEST_F(OpenGLLibplaceboDmaBufImporterTest, RetireUsesOnlyExactOriginalContext)
+TEST_F(OpenGLLibplaceboDmaBufImporterTest, RetireUsesOnlyExactOriginalContextForOwnedPlanes)
 {
   auto descriptor = Descriptor();
   COpenGLLibplaceboDmaBufImporter importer{Api()};
@@ -283,11 +359,17 @@ TEST_F(OpenGLLibplaceboDmaBufImporterTest, RetireUsesOnlyExactOriginalContext)
   ASSERT_EQ(result.status, LibplaceboOperationStatus::SUCCESS);
   ASSERT_TRUE(result.imported.has_value());
 
+  ASSERT_EQ(g_observation.destroys.size(), 2U);
+
   EXPECT_EQ(importer.Retire(*result.imported, Backend(10)),
             LibplaceboOperationStatus::STALE_CONTEXT);
-  EXPECT_TRUE(g_observation.destroys.empty());
-  EXPECT_EQ(importer.Retire(*result.imported, Backend()), LibplaceboOperationStatus::SUCCESS);
   EXPECT_EQ(g_observation.destroys.size(), 2U);
+
+  EXPECT_EQ(importer.Retire(*result.imported, Backend()),
+            LibplaceboOperationStatus::SUCCESS);
+  EXPECT_EQ(g_observation.destroys.size(), 4U);
+  EXPECT_EQ(g_observation.destroys[2], reinterpret_cast<pl_tex>(&g_textures[1]));
+  EXPECT_EQ(g_observation.destroys[3], reinterpret_cast<pl_tex>(&g_textures[3]));
 }
 
 TEST_F(OpenGLLibplaceboDmaBufImporterTest, CapabilityAndContextAdmissionFailClosedBeforeCreate)
@@ -303,4 +385,19 @@ TEST_F(OpenGLLibplaceboDmaBufImporterTest, CapabilityAndContextAdmissionFailClos
   request.executionLease.executionContext = Context(10);
   EXPECT_EQ(importer.Import(request).status, LibplaceboOperationStatus::STALE_CONTEXT);
   EXPECT_TRUE(g_observation.creates.empty());
+}
+
+TEST_F(OpenGLLibplaceboDmaBufImporterTest, DiagnosticExportIdentityDoesNotAffectStructuralAdmission)
+{
+  auto descriptor = Descriptor();
+
+  auto request = Request(descriptor);
+  ASSERT_TRUE(request.IsStructurallyValid());
+  EXPECT_FALSE(request.exportIdentity.IsValid());
+
+  request.exportIdentity = {41, 17};
+  ASSERT_TRUE(request.exportIdentity.IsValid());
+  EXPECT_EQ(request.exportIdentity.sequence, 41U);
+  EXPECT_EQ(request.exportIdentity.sourceResourceId, 17U);
+  EXPECT_TRUE(request.IsStructurallyValid());
 }
