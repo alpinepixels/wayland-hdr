@@ -601,6 +601,14 @@ const char* ToString(VideoColorFactOrigin origin)
       return "PRODUCER";
     case VideoColorFactOrigin::INFERRED_HD_SDR:
       return "INFERRED_HD_SDR";
+    case VideoColorFactOrigin::INFERRED_SD_525:
+      return "INFERRED_SD_525";
+    case VideoColorFactOrigin::INFERRED_SD_625:
+      return "INFERRED_SD_625";
+    case VideoColorFactOrigin::INFERRED_SD_525_CADENCE:
+      return "INFERRED_SD_525_CADENCE";
+    case VideoColorFactOrigin::INFERRED_SD_625_CADENCE:
+      return "INFERRED_SD_625_CADENCE";
     case VideoColorFactOrigin::DEFAULTED_YUV_RANGE:
       return "DEFAULTED_YUV_RANGE";
   }

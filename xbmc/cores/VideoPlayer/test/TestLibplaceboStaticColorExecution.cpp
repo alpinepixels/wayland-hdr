@@ -270,6 +270,30 @@ TEST_F(LibplaceboStaticColorExecutionTest, SdrTargetIsBt709Bt1886WithoutTargetHd
   EXPECT_EQ(frame.crop.y1, 18.0F);
 }
 
+TEST_F(LibplaceboStaticColorExecutionTest, Bt601SourceFamiliesMapExactlyToLibplacebo)
+{
+  pl_frame frame{};
+
+  auto ntsc = SourceRequest(VideoSourceClassification::SDR, AVCOL_TRC_SMPTE170M);
+  ntsc.source.encoding = {AVCOL_PRI_SMPTE170M, AVCOL_TRC_SMPTE170M, AVCOL_SPC_SMPTE170M,
+                          VideoColorRange::LIMITED, AVCHROMA_LOC_LEFT};
+  ASSERT_EQ(PopulateLibplaceboSourceFrameDescription(ntsc, ImportedSourceLayout(), frame),
+            LibplaceboSourceFrameDescriptionStatus::SUCCESS);
+  EXPECT_EQ(frame.repr.sys, PL_COLOR_SYSTEM_BT_601);
+  EXPECT_EQ(frame.color.primaries, PL_COLOR_PRIM_BT_601_525);
+  EXPECT_EQ(frame.color.transfer, PL_COLOR_TRC_BT_1886);
+
+  frame = {};
+  auto pal = SourceRequest(VideoSourceClassification::SDR, AVCOL_TRC_SMPTE170M);
+  pal.source.encoding = {AVCOL_PRI_BT470BG, AVCOL_TRC_SMPTE170M, AVCOL_SPC_BT470BG,
+                         VideoColorRange::LIMITED, AVCHROMA_LOC_LEFT};
+  ASSERT_EQ(PopulateLibplaceboSourceFrameDescription(pal, ImportedSourceLayout(), frame),
+            LibplaceboSourceFrameDescriptionStatus::SUCCESS);
+  EXPECT_EQ(frame.repr.sys, PL_COLOR_SYSTEM_BT_601);
+  EXPECT_EQ(frame.color.primaries, PL_COLOR_PRIM_BT_601_625);
+  EXPECT_EQ(frame.color.transfer, PL_COLOR_TRC_BT_1886);
+}
+
 TEST_F(LibplaceboStaticColorExecutionTest, PqTargetUsesOnlyQualifiedLuminanceFacts)
 {
   auto request = Request();

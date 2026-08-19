@@ -7,6 +7,9 @@ pl_color_system AvToPlColorSystem(AVColorSpace space)
 {
   switch (space)
   {
+    case AVCOL_SPC_BT470BG:
+    case AVCOL_SPC_SMPTE170M:
+      return PL_COLOR_SYSTEM_BT_601;
     case AVCOL_SPC_BT709:
       return PL_COLOR_SYSTEM_BT_709;
     case AVCOL_SPC_BT2020_NCL:
@@ -22,6 +25,10 @@ pl_color_primaries AvToPlPrimaries(AVColorPrimaries primaries)
 {
   switch (primaries)
   {
+    case AVCOL_PRI_SMPTE170M:
+      return PL_COLOR_PRIM_BT_601_525;
+    case AVCOL_PRI_BT470BG:
+      return PL_COLOR_PRIM_BT_601_625;
     case AVCOL_PRI_BT709:
       return PL_COLOR_PRIM_BT_709;
     case AVCOL_PRI_BT2020:

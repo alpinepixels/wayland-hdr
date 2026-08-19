@@ -303,7 +303,73 @@ VideoColorRange ConvertRange(AVColorRange range)
   return VideoColorRange::UNKNOWN;
 }
 
-void NormalizeUnqualifiedHdSdr(VideoSourceColorState& state, bool hasDoviFacts)
+enum class SdrRasterFamily
+{
+  UNKNOWN,
+  FAMILY_525,
+  FAMILY_625,
+};
+
+struct SdrFamilyEvidence
+{
+  SdrRasterFamily family{SdrRasterFamily::UNKNOWN};
+  VideoColorFactOrigin origin{VideoColorFactOrigin::UNRESOLVED};
+};
+
+bool MatchesStreamCadence(const CDVDStreamInfo& streamInfo, int rate, int scale)
+{
+  if (streamInfo.fpsrate <= 0 || streamInfo.fpsscale <= 0 || streamInfo.vfr ||
+      streamInfo.stills)
+    return false;
+
+  return static_cast<long long>(streamInfo.fpsrate) * scale ==
+         static_cast<long long>(rate) * streamInfo.fpsscale;
+}
+
+SdrFamilyEvidence ResolveSdrRasterFamily(const VideoSourceColorState& state,
+                                         const CDVDStreamInfo& streamInfo)
+{
+  const auto matchesHeight = [&state](uint32_t height)
+  {
+    return state.layout.visibleHeight == height || state.layout.decodedHeight == height ||
+           state.layout.codedHeight == height;
+  };
+
+  // Canonical active-picture raster evidence is stronger than cadence and
+  // always wins when present.
+  if (matchesHeight(240) || matchesHeight(480) || matchesHeight(486))
+    return {SdrRasterFamily::FAMILY_525, VideoColorFactOrigin::INFERRED_SD_525};
+  if (matchesHeight(288) || matchesHeight(576))
+    return {SdrRasterFamily::FAMILY_625, VideoColorFactOrigin::INFERRED_SD_625};
+
+  // Cropped/transcoded SD often no longer retains a canonical 480/576-line
+  // raster. In that case use only established television-family cadences from
+  // immutable demuxer stream facts. Deliberately do not infer from exact
+  // 24/30/60 fps, unknown cadence, VFR, or still-image streams.
+  //
+  // This is weaker evidence than a canonical raster, so provenance remains
+  // distinguishable from INFERRED_SD_525 / INFERRED_SD_625.
+  if (MatchesStreamCadence(streamInfo, 24000, 1001) ||
+      MatchesStreamCadence(streamInfo, 30000, 1001) ||
+      MatchesStreamCadence(streamInfo, 60000, 1001))
+  {
+    return {SdrRasterFamily::FAMILY_525,
+            VideoColorFactOrigin::INFERRED_SD_525_CADENCE};
+  }
+
+  if (MatchesStreamCadence(streamInfo, 25, 1) ||
+      MatchesStreamCadence(streamInfo, 50, 1))
+  {
+    return {SdrRasterFamily::FAMILY_625,
+            VideoColorFactOrigin::INFERRED_SD_625_CADENCE};
+  }
+
+  return {};
+}
+
+void NormalizeUnqualifiedSdr(VideoSourceColorState& state,
+                             bool hasDoviFacts,
+                             const CDVDStreamInfo& streamInfo)
 {
   if ((state.classification != VideoSourceClassification::UNKNOWN &&
        state.classification != VideoSourceClassification::SDR) ||
@@ -312,47 +378,92 @@ void NormalizeUnqualifiedHdSdr(VideoSourceColorState& state, bool hasDoviFacts)
       state.staticMetadata.contentLight.has_value())
     return;
 
+  const AVPixFmtDescriptor* descriptor = av_pix_fmt_desc_get(state.layout.pixelFormat);
+  const bool yuvResource = descriptor && !(descriptor->flags & AV_PIX_FMT_FLAG_RGB);
+
   const bool hd = state.layout.visibleWidth > 1024 || state.layout.visibleHeight >= 600;
-  if (!hd)
-    return;
-
-  // Mirror Kodi's established HD matrix inference, but make it an explicit
-  // source-normalization decision rather than a renderer-local guess. Never
-  // overwrite an explicit incompatible fact.
-  if ((state.encoding.primaries != AVCOL_PRI_UNSPECIFIED &&
-       state.encoding.primaries != AVCOL_PRI_BT709) ||
-      (state.encoding.matrix != AVCOL_SPC_UNSPECIFIED &&
-       state.encoding.matrix != AVCOL_SPC_BT709))
-    return;
-
-  if (state.classification == VideoSourceClassification::UNKNOWN &&
-      state.encoding.transfer != AVCOL_TRC_UNSPECIFIED)
-    return;
-
-  if (state.encoding.primaries == AVCOL_PRI_UNSPECIFIED)
+  if (hd)
   {
-    state.encoding.primaries = AVCOL_PRI_BT709;
-    state.encodingProvenance.primaries = VideoColorFactOrigin::INFERRED_HD_SDR;
-  }
-  if (state.encoding.transfer == AVCOL_TRC_UNSPECIFIED)
-  {
-    state.encoding.transfer = AVCOL_TRC_BT709;
-    state.encodingProvenance.transfer = VideoColorFactOrigin::INFERRED_HD_SDR;
-  }
-  if (state.encoding.matrix == AVCOL_SPC_UNSPECIFIED)
-  {
-    state.encoding.matrix = AVCOL_SPC_BT709;
-    state.encodingProvenance.matrix = VideoColorFactOrigin::INFERRED_HD_SDR;
-  }
+    // Mirror Kodi's established HD matrix inference, but make it an explicit
+    // source-normalization decision rather than a renderer-local guess. Never
+    // overwrite an explicit incompatible fact.
+    if ((state.encoding.primaries != AVCOL_PRI_UNSPECIFIED &&
+         state.encoding.primaries != AVCOL_PRI_BT709) ||
+        (state.encoding.matrix != AVCOL_SPC_UNSPECIFIED &&
+         state.encoding.matrix != AVCOL_SPC_BT709))
+      return;
 
-  if (state.encoding.range == VideoColorRange::UNKNOWN)
-  {
-    const AVPixFmtDescriptor* descriptor = av_pix_fmt_desc_get(state.layout.pixelFormat);
-    if (descriptor && !(descriptor->flags & AV_PIX_FMT_FLAG_RGB))
+    if (state.classification == VideoSourceClassification::UNKNOWN &&
+        state.encoding.transfer != AVCOL_TRC_UNSPECIFIED)
+      return;
+
+    if (state.encoding.primaries == AVCOL_PRI_UNSPECIFIED)
     {
-      state.encoding.range = VideoColorRange::LIMITED;
-      state.encodingProvenance.range = VideoColorFactOrigin::DEFAULTED_YUV_RANGE;
+      state.encoding.primaries = AVCOL_PRI_BT709;
+      state.encodingProvenance.primaries = VideoColorFactOrigin::INFERRED_HD_SDR;
     }
+    if (state.encoding.transfer == AVCOL_TRC_UNSPECIFIED)
+    {
+      state.encoding.transfer = AVCOL_TRC_BT709;
+      state.encodingProvenance.transfer = VideoColorFactOrigin::INFERRED_HD_SDR;
+    }
+    if (state.encoding.matrix == AVCOL_SPC_UNSPECIFIED)
+    {
+      state.encoding.matrix = AVCOL_SPC_BT709;
+      state.encodingProvenance.matrix = VideoColorFactOrigin::INFERRED_HD_SDR;
+    }
+  }
+  else
+  {
+    if (!yuvResource)
+      return;
+
+    const SdrFamilyEvidence family = ResolveSdrRasterFamily(state, streamInfo);
+    if (family.family == SdrRasterFamily::UNKNOWN)
+      return;
+
+    const AVColorPrimaries expectedPrimaries =
+        family.family == SdrRasterFamily::FAMILY_525 ? AVCOL_PRI_SMPTE170M
+                                                     : AVCOL_PRI_BT470BG;
+    const AVColorSpace expectedMatrix =
+        family.family == SdrRasterFamily::FAMILY_525 ? AVCOL_SPC_SMPTE170M
+                                                     : AVCOL_SPC_BT470BG;
+    constexpr AVColorTransferCharacteristic expectedTransfer = AVCOL_TRC_SMPTE170M;
+    const VideoColorFactOrigin inferenceOrigin = family.origin;
+
+    // FFmpeg's canonical BT.601 presets distinguish 525/625 primaries while
+    // using SMPTE170M transfer for both. Preserve explicit compatible facts.
+    if ((state.encoding.primaries != AVCOL_PRI_UNSPECIFIED &&
+         state.encoding.primaries != expectedPrimaries) ||
+        (state.encoding.matrix != AVCOL_SPC_UNSPECIFIED &&
+         state.encoding.matrix != expectedMatrix))
+      return;
+
+    if (state.classification == VideoSourceClassification::UNKNOWN &&
+        state.encoding.transfer != AVCOL_TRC_UNSPECIFIED)
+      return;
+
+    if (state.encoding.primaries == AVCOL_PRI_UNSPECIFIED)
+    {
+      state.encoding.primaries = expectedPrimaries;
+      state.encodingProvenance.primaries = inferenceOrigin;
+    }
+    if (state.encoding.transfer == AVCOL_TRC_UNSPECIFIED)
+    {
+      state.encoding.transfer = expectedTransfer;
+      state.encodingProvenance.transfer = inferenceOrigin;
+    }
+    if (state.encoding.matrix == AVCOL_SPC_UNSPECIFIED)
+    {
+      state.encoding.matrix = expectedMatrix;
+      state.encodingProvenance.matrix = inferenceOrigin;
+    }
+  }
+
+  if (state.encoding.range == VideoColorRange::UNKNOWN && yuvResource)
+  {
+    state.encoding.range = VideoColorRange::LIMITED;
+    state.encodingProvenance.range = VideoColorFactOrigin::DEFAULTED_YUV_RANGE;
   }
 
   if (state.classification == VideoSourceClassification::UNKNOWN)
@@ -797,7 +908,7 @@ VideoSourceColorState BuildVideoSourceColorState(const AVFrame& frame,
       state.encoding.transfer != AVCOL_TRC_ARIB_STD_B67 && hasStaticHdrMetadata)
     state.classification = VideoSourceClassification::CONTRADICTORY;
 
-  NormalizeUnqualifiedHdSdr(state, hasDoviFacts);
+  NormalizeUnqualifiedSdr(state, hasDoviFacts, streamInfo);
   return state;
 }
 
