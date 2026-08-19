@@ -609,6 +609,8 @@ const char* ToString(VideoColorFactOrigin origin)
       return "INFERRED_SD_525_CADENCE";
     case VideoColorFactOrigin::INFERRED_SD_625_CADENCE:
       return "INFERRED_SD_625_CADENCE";
+    case VideoColorFactOrigin::INFERRED_GENERIC_YUV:
+      return "INFERRED_GENERIC_YUV";
     case VideoColorFactOrigin::DEFAULTED_YUV_RANGE:
       return "DEFAULTED_YUV_RANGE";
   }

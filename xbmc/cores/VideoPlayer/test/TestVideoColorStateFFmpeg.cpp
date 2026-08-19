@@ -284,7 +284,7 @@ TEST(TestVideoColorStateFFmpeg, InfersUnspecified625LineSdAsBt601)
   EXPECT_EQ(state.encodingProvenance.range, VideoColorFactOrigin::DEFAULTED_YUV_RANGE);
 }
 
-TEST(TestVideoColorStateFFmpeg, NonStandardUnspecifiedSdRasterRemainsUnknown)
+TEST(TestVideoColorStateFFmpeg, NonStandardUnspecifiedSdUsesGenericYuvFallback)
 {
   FrameContext input;
   input.frame->width = 960;
@@ -296,11 +296,15 @@ TEST(TestVideoColorStateFFmpeg, NonStandardUnspecifiedSdRasterRemainsUnknown)
 
   const VideoSourceColorState state =
       BuildVideoSourceColorState(*input.frame, *input.codec, input.stream);
-  EXPECT_EQ(state.classification, VideoSourceClassification::UNKNOWN);
-  EXPECT_EQ(state.encoding.primaries, AVCOL_PRI_UNSPECIFIED);
-  EXPECT_EQ(state.encoding.transfer, AVCOL_TRC_UNSPECIFIED);
-  EXPECT_EQ(state.encoding.matrix, AVCOL_SPC_UNSPECIFIED);
-  EXPECT_EQ(state.encodingProvenance.primaries, VideoColorFactOrigin::UNRESOLVED);
+  EXPECT_EQ(state.classification, VideoSourceClassification::SDR);
+  EXPECT_EQ(state.encoding.primaries, AVCOL_PRI_BT709);
+  EXPECT_EQ(state.encoding.transfer, AVCOL_TRC_BT709);
+  EXPECT_EQ(state.encoding.matrix, AVCOL_SPC_SMPTE170M);
+  EXPECT_EQ(state.encoding.range, VideoColorRange::LIMITED);
+  EXPECT_EQ(state.encodingProvenance.primaries, VideoColorFactOrigin::INFERRED_GENERIC_YUV);
+  EXPECT_EQ(state.encodingProvenance.transfer, VideoColorFactOrigin::INFERRED_GENERIC_YUV);
+  EXPECT_EQ(state.encodingProvenance.matrix, VideoColorFactOrigin::INFERRED_GENERIC_YUV);
+  EXPECT_EQ(state.encodingProvenance.range, VideoColorFactOrigin::DEFAULTED_YUV_RANGE);
 }
 
 TEST(TestVideoColorStateFFmpeg, InfersNonCanonicalSd23976As525ByCadence)
@@ -357,7 +361,7 @@ TEST(TestVideoColorStateFFmpeg, InfersNonCanonicalSd25As625ByCadence)
             VideoColorFactOrigin::INFERRED_SD_625_CADENCE);
 }
 
-TEST(TestVideoColorStateFFmpeg, NonCanonicalSdExact24RemainsUnknown)
+TEST(TestVideoColorStateFFmpeg, NonCanonicalSdExact24UsesGenericYuvFallback)
 {
   FrameContext input;
   input.frame->width = 624;
@@ -371,13 +375,16 @@ TEST(TestVideoColorStateFFmpeg, NonCanonicalSdExact24RemainsUnknown)
 
   const VideoSourceColorState state =
       BuildVideoSourceColorState(*input.frame, *input.codec, input.stream);
-  EXPECT_EQ(state.classification, VideoSourceClassification::UNKNOWN);
-  EXPECT_EQ(state.encoding.primaries, AVCOL_PRI_UNSPECIFIED);
-  EXPECT_EQ(state.encoding.transfer, AVCOL_TRC_UNSPECIFIED);
-  EXPECT_EQ(state.encoding.matrix, AVCOL_SPC_UNSPECIFIED);
+  EXPECT_EQ(state.classification, VideoSourceClassification::SDR);
+  EXPECT_EQ(state.encoding.primaries, AVCOL_PRI_BT709);
+  EXPECT_EQ(state.encoding.transfer, AVCOL_TRC_BT709);
+  EXPECT_EQ(state.encoding.matrix, AVCOL_SPC_SMPTE170M);
+  EXPECT_EQ(state.encodingProvenance.primaries, VideoColorFactOrigin::INFERRED_GENERIC_YUV);
+  EXPECT_EQ(state.encodingProvenance.transfer, VideoColorFactOrigin::INFERRED_GENERIC_YUV);
+  EXPECT_EQ(state.encodingProvenance.matrix, VideoColorFactOrigin::INFERRED_GENERIC_YUV);
 }
 
-TEST(TestVideoColorStateFFmpeg, NonCanonicalSdVfrCadenceRemainsUnknown)
+TEST(TestVideoColorStateFFmpeg, NonCanonicalSdVfrSkipsCadenceAndUsesGenericYuvFallback)
 {
   FrameContext input;
   input.frame->width = 624;
@@ -392,8 +399,34 @@ TEST(TestVideoColorStateFFmpeg, NonCanonicalSdVfrCadenceRemainsUnknown)
 
   const VideoSourceColorState state =
       BuildVideoSourceColorState(*input.frame, *input.codec, input.stream);
-  EXPECT_EQ(state.classification, VideoSourceClassification::UNKNOWN);
-  EXPECT_EQ(state.encodingProvenance.primaries, VideoColorFactOrigin::UNRESOLVED);
+  EXPECT_EQ(state.classification, VideoSourceClassification::SDR);
+  EXPECT_EQ(state.encoding.primaries, AVCOL_PRI_BT709);
+  EXPECT_EQ(state.encoding.matrix, AVCOL_SPC_SMPTE170M);
+  EXPECT_EQ(state.encodingProvenance.primaries, VideoColorFactOrigin::INFERRED_GENERIC_YUV);
+  EXPECT_EQ(state.encodingProvenance.matrix, VideoColorFactOrigin::INFERRED_GENERIC_YUV);
+}
+
+TEST(TestVideoColorStateFFmpeg, GenericYuvFallbackPreservesExplicitFacts)
+{
+  FrameContext input;
+  input.frame->width = 960;
+  input.frame->height = 540;
+  input.codec->coded_width = 960;
+  input.codec->coded_height = 540;
+  input.codec->sw_pix_fmt = AV_PIX_FMT_YUV420P;
+  input.frame->format = AV_PIX_FMT_YUV420P;
+  input.frame->color_primaries = AVCOL_PRI_BT470BG;
+  input.frame->color_trc = AVCOL_TRC_BT709;
+
+  const VideoSourceColorState state =
+      BuildVideoSourceColorState(*input.frame, *input.codec, input.stream);
+  EXPECT_EQ(state.classification, VideoSourceClassification::SDR);
+  EXPECT_EQ(state.encoding.primaries, AVCOL_PRI_BT470BG);
+  EXPECT_EQ(state.encoding.transfer, AVCOL_TRC_BT709);
+  EXPECT_EQ(state.encoding.matrix, AVCOL_SPC_SMPTE170M);
+  EXPECT_EQ(state.encodingProvenance.primaries, VideoColorFactOrigin::FRAME);
+  EXPECT_EQ(state.encodingProvenance.transfer, VideoColorFactOrigin::FRAME);
+  EXPECT_EQ(state.encodingProvenance.matrix, VideoColorFactOrigin::INFERRED_GENERIC_YUV);
 }
 
 TEST(TestVideoColorStateFFmpeg, CanonicalSdRasterWinsOverContraryCadence)

@@ -419,44 +419,86 @@ void NormalizeUnqualifiedSdr(VideoSourceColorState& state,
       return;
 
     const SdrFamilyEvidence family = ResolveSdrRasterFamily(state, streamInfo);
-    if (family.family == SdrRasterFamily::UNKNOWN)
-      return;
-
-    const AVColorPrimaries expectedPrimaries =
-        family.family == SdrRasterFamily::FAMILY_525 ? AVCOL_PRI_SMPTE170M
-                                                     : AVCOL_PRI_BT470BG;
-    const AVColorSpace expectedMatrix =
-        family.family == SdrRasterFamily::FAMILY_525 ? AVCOL_SPC_SMPTE170M
-                                                     : AVCOL_SPC_BT470BG;
-    constexpr AVColorTransferCharacteristic expectedTransfer = AVCOL_TRC_SMPTE170M;
-    const VideoColorFactOrigin inferenceOrigin = family.origin;
-
-    // FFmpeg's canonical BT.601 presets distinguish 525/625 primaries while
-    // using SMPTE170M transfer for both. Preserve explicit compatible facts.
-    if ((state.encoding.primaries != AVCOL_PRI_UNSPECIFIED &&
-         state.encoding.primaries != expectedPrimaries) ||
-        (state.encoding.matrix != AVCOL_SPC_UNSPECIFIED &&
-         state.encoding.matrix != expectedMatrix))
-      return;
-
-    if (state.classification == VideoSourceClassification::UNKNOWN &&
-        state.encoding.transfer != AVCOL_TRC_UNSPECIFIED)
-      return;
-
-    if (state.encoding.primaries == AVCOL_PRI_UNSPECIFIED)
+    if (family.family != SdrRasterFamily::UNKNOWN)
     {
-      state.encoding.primaries = expectedPrimaries;
-      state.encodingProvenance.primaries = inferenceOrigin;
+      const AVColorPrimaries expectedPrimaries =
+          family.family == SdrRasterFamily::FAMILY_525 ? AVCOL_PRI_SMPTE170M
+                                                       : AVCOL_PRI_BT470BG;
+      const AVColorSpace expectedMatrix =
+          family.family == SdrRasterFamily::FAMILY_525 ? AVCOL_SPC_SMPTE170M
+                                                       : AVCOL_SPC_BT470BG;
+      constexpr AVColorTransferCharacteristic expectedTransfer = AVCOL_TRC_SMPTE170M;
+      const VideoColorFactOrigin inferenceOrigin = family.origin;
+
+      // FFmpeg's canonical BT.601 presets distinguish 525/625 primaries while
+      // using SMPTE170M transfer for both. Preserve explicit compatible facts.
+      if ((state.encoding.primaries != AVCOL_PRI_UNSPECIFIED &&
+           state.encoding.primaries != expectedPrimaries) ||
+          (state.encoding.matrix != AVCOL_SPC_UNSPECIFIED &&
+           state.encoding.matrix != expectedMatrix))
+        return;
+
+      if (state.classification == VideoSourceClassification::UNKNOWN &&
+          state.encoding.transfer != AVCOL_TRC_UNSPECIFIED)
+        return;
+
+      if (state.encoding.primaries == AVCOL_PRI_UNSPECIFIED)
+      {
+        state.encoding.primaries = expectedPrimaries;
+        state.encodingProvenance.primaries = inferenceOrigin;
+      }
+      if (state.encoding.transfer == AVCOL_TRC_UNSPECIFIED)
+      {
+        state.encoding.transfer = expectedTransfer;
+        state.encodingProvenance.transfer = inferenceOrigin;
+      }
+      if (state.encoding.matrix == AVCOL_SPC_UNSPECIFIED)
+      {
+        state.encoding.matrix = expectedMatrix;
+        state.encodingProvenance.matrix = inferenceOrigin;
+      }
     }
-    if (state.encoding.transfer == AVCOL_TRC_UNSPECIFIED)
+    else
     {
-      state.encoding.transfer = expectedTransfer;
-      state.encodingProvenance.transfer = inferenceOrigin;
-    }
-    if (state.encoding.matrix == AVCOL_SPC_UNSPECIFIED)
-    {
-      state.encoding.matrix = expectedMatrix;
-      state.encodingProvenance.matrix = inferenceOrigin;
+      // Final conservative YUV fallback. This mirrors libplacebo's generic
+      // behavior without making the renderer-independent source contract
+      // depend on libplacebo itself:
+      //
+      //   YCbCr system: BT.709 at >=1280 wide or >576 high, otherwise BT.601
+      //   primaries:    BT.709 when no canonical 480/486/576 family is known
+      //   transfer:     generic SDR, represented here as BT.709 and mapped by
+      //                 LibPlaceboUtils to BT.1886
+      //
+      // Stronger explicit, canonical-raster, and cadence facts have already
+      // won above. Never replace an explicit fact at this fallback tier.
+      if (state.classification == VideoSourceClassification::UNKNOWN &&
+          state.encoding.transfer != AVCOL_TRC_UNSPECIFIED)
+        return;
+
+      const bool genericHd =
+          state.layout.visibleWidth >= 1280 || state.layout.visibleHeight > 576;
+      constexpr VideoColorFactOrigin inferenceOrigin =
+          VideoColorFactOrigin::INFERRED_GENERIC_YUV;
+
+      if (state.encoding.primaries == AVCOL_PRI_UNSPECIFIED)
+      {
+        state.encoding.primaries = AVCOL_PRI_BT709;
+        state.encodingProvenance.primaries = inferenceOrigin;
+      }
+      if (state.encoding.transfer == AVCOL_TRC_UNSPECIFIED)
+      {
+        state.encoding.transfer = AVCOL_TRC_BT709;
+        state.encodingProvenance.transfer = inferenceOrigin;
+      }
+      if (state.encoding.matrix == AVCOL_SPC_UNSPECIFIED)
+      {
+        // SMPTE170M and BT470BG both map to libplacebo's generic BT.601
+        // representation. Use SMPTE170M as the canonical AVColorSpace value
+        // when the family is genuinely unknown; provenance records that this
+        // is a generic inference, not a 525-line assertion.
+        state.encoding.matrix = genericHd ? AVCOL_SPC_BT709 : AVCOL_SPC_SMPTE170M;
+        state.encodingProvenance.matrix = inferenceOrigin;
+      }
     }
   }
 
