@@ -100,6 +100,11 @@ struct RendererSlotSnapshot
   VideoPictureIdentity presentationIdentity;
   PresentationResourceSet resources;
   GraphicsExecutionContextIdentity executionContext;
+  // Immutable source timestamps retained with the exact renderer-slot
+  // lifetime. They are diagnostics/execution binding data, never slot or
+  // presentation authority.
+  double pts{};
+  double dts{};
   std::vector<RendererSlotResourceSnapshot> resourceStates;
 };
 
@@ -342,10 +347,21 @@ public:
       const RendererCompletionToken& completion);
   [[nodiscard]] RendererWorkTransitionStatus RegisterRenderWork(
       const RendererWorkIdentity& work,
+      const RendererWorkContributors& contributors,
       const VideoPictureIdentity& presentation,
       const LibplaceboRenderTargetIdentity& target,
       const RenderTargetContentIdentity& content,
       const GraphicsExecutionContextIdentity& context);
+  [[nodiscard]] RendererWorkTransitionStatus RegisterRenderWork(
+      const RendererWorkIdentity& work,
+      const VideoPictureIdentity& presentation,
+      const LibplaceboRenderTargetIdentity& target,
+      const RenderTargetContentIdentity& content,
+      const GraphicsExecutionContextIdentity& context)
+  {
+    return RegisterRenderWork(work, RendererWorkContributors::SinglePrimary(work.resource),
+                              presentation, target, content, context);
+  }
   [[nodiscard]] RendererWorkTransitionStatus CancelRenderWork(
       const RendererWorkIdentity& work,
       const VideoPictureIdentity& presentation,
@@ -374,6 +390,8 @@ private:
       VideoPictureIdentity presentationIdentity;
       PresentationResourceSet resources;
       GraphicsExecutionContextIdentity executionContext;
+      double pts{};
+      double dts{};
       std::vector<RendererSlotResourceState> resourceStates;
 
       // Short-lived decoder submission. ClearStagedSubmission() releases the

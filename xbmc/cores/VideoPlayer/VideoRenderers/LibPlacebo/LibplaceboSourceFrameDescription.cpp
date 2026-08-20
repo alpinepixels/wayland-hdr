@@ -196,6 +196,68 @@ bool IsDolbyVision(KODI::VIDEO::VideoSourceClassification classification)
          classification == VideoSourceClassification::DOLBY_VISION_PROFILE_8_4;
 }
 
+/*! Verify the narrow direct interpretation of an HDR10-compatible DV base.
+ *
+ * The immutable source remains Dolby Vision.  This does not authorize RPU,
+ * reshape, enhancement-layer, or residual execution; it only describes the
+ * separately proven HDR10/PQ base that the policy explicitly selected as a
+ * direct safe fallback.  In particular, a Profile 7 residual requirement is
+ * not discarded: it remains a source fact and is permitted here only as an
+ * explicitly classified base-layer fallback, never as full reconstruction.
+ */
+bool IsAuthorizedCompatibleDolbyVisionBaseLayerDirectPresentation(
+    const KODI::VIDEO::DirectVideoExecutionAuthorization& authorization,
+    const LibplaceboImportedResourceLayout& importedLayout)
+{
+  using namespace KODI::VIDEO;
+  const auto& source = authorization.source;
+  if (!authorization.IsGenerationQualified() ||
+      authorization.disposition != PolicyDisposition::SAFE_FALLBACK ||
+      authorization.execution != ColorExecutionDisposition::SAFE_FALLBACK ||
+      authorization.safeFallbackExecution != SafeFallbackExecution::DIRECT_PRESENTATION ||
+      !source.IsStructurallyValid() || !source.dolbyVision ||
+      source.dolbyVision->baseLayerCompatibility !=
+          DolbyVisionBaseLayerCompatibility::HDR10_COMPATIBLE ||
+      authorization.desiredOutput.encoding != OutputEncoding::PQ_BT2020 ||
+      authorization.desiredOutput.mode != VideoOutputMode::HDR_PQ ||
+      !importedLayout.IsStructurallyValid() ||
+      source.layout.kind != importedLayout.sourceLayoutKind ||
+      source.layout.decodedWidth != importedLayout.decodedWidth ||
+      source.layout.decodedHeight != importedLayout.decodedHeight ||
+      source.layout.packing.sampleDepth != importedLayout.sampleDepth ||
+      source.layout.packing.storageDepth != importedLayout.storageDepth ||
+      source.layout.packing.bitShift != importedLayout.bitShift ||
+      authorization.visibleCrop.left != source.layout.cropLeft ||
+      authorization.visibleCrop.top != source.layout.cropTop ||
+      authorization.visibleCrop.right != source.layout.cropRight ||
+      authorization.visibleCrop.bottom != source.layout.cropBottom)
+  {
+    return false;
+  }
+
+  switch (source.classification)
+  {
+    case VideoSourceClassification::DOLBY_VISION_PROFILE_7:
+    case VideoSourceClassification::DOLBY_VISION_PROFILE_8_1:
+    case VideoSourceClassification::DOLBY_VISION_UNSUPPORTED:
+      break;
+    case VideoSourceClassification::UNKNOWN:
+    case VideoSourceClassification::CONTRADICTORY:
+    case VideoSourceClassification::SDR:
+    case VideoSourceClassification::HDR10:
+    case VideoSourceClassification::HDR10_PLUS:
+    case VideoSourceClassification::HLG:
+    case VideoSourceClassification::DOLBY_VISION_PROFILE_5:
+    case VideoSourceClassification::DOLBY_VISION_PROFILE_8_4:
+      return false;
+  }
+
+  // REQUIRED residual data is meaningful only for Profile 7's BL+EL source
+  // model. Its presence does not turn this fallback into reconstruction.
+  return source.dolbyVision->residualRequirement != DolbyVisionResidualRequirement::REQUIRED ||
+         (source.dolbyVision->profile == 7 && source.dolbyVision->enhancementLayerPresent);
+}
+
 bool PopulateBackendLayout(const LibplaceboImportedResourceLayout& imported,
                            KODI::VIDEO::VideoColorBackendLayout& backend)
 {
@@ -292,7 +354,8 @@ LibplaceboSourceFrameDescriptionStatus PopulateLibplaceboDirectSourceFrameDescri
       authorization.visibleCrop.right != source.layout.cropRight ||
       authorization.visibleCrop.bottom != source.layout.cropBottom ||
       source.classification == KODI::VIDEO::VideoSourceClassification::HDR10_PLUS ||
-      IsDolbyVisionClassification(source.classification))
+      (IsDolbyVisionClassification(source.classification) &&
+       !IsAuthorizedCompatibleDolbyVisionBaseLayerDirectPresentation(authorization, importedLayout)))
   {
     return LibplaceboSourceFrameDescriptionStatus::INVALID_SOURCE_COLOR;
   }

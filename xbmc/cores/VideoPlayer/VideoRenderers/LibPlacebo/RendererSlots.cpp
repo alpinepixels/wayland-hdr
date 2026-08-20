@@ -129,7 +129,7 @@ RendererSlotAcquireResult CLibplaceboRendererSlots::Reserve(
     record.state = RendererSlotLifecycleState::OCCUPIED;
     record.occupancy.emplace(RendererSlotRecord::RendererSlotOccupancy{
         handle, RendererSlotLifecycleState::OCCUPIED, resources.presentationIdentity, resources,
-        context, std::move(states), {}, {}});
+        context, 0.0, 0.0, std::move(states), {}, {}});
     return {RendererSlotAcquireStatus::ACCEPTED, handle};
   }
   return {exhausted ? RendererSlotAcquireStatus::GENERATION_EXHAUSTED
@@ -243,6 +243,8 @@ RendererSlotStageStatus CLibplaceboRendererSlots::StageSubmission(
   // successful import, while exact qualified execution remains valid for the
   // occupied renderer slot until retirement/terminal release.
   slot.retainedExecution = execution;
+  slot.pts = picture.pts;
+  slot.dts = picture.dts;
   slot.stagedSubmission.emplace(std::move(staged));
   return RendererSlotStageStatus::ACCEPTED;
 }
@@ -495,13 +497,15 @@ RendererWorkTransitionStatus CLibplaceboRendererSlots::ReconcileWorkCompletion(
 
 RendererWorkTransitionStatus CLibplaceboRendererSlots::RegisterRenderWork(
     const RendererWorkIdentity& work,
+    const RendererWorkContributors& contributors,
     const VideoPictureIdentity& presentation,
     const LibplaceboRenderTargetIdentity& target,
     const RenderTargetContentIdentity& content,
     const GraphicsExecutionContextIdentity& context)
 {
-  if (!work.IsValid() || !target.IsValid() || !content.IsValid() || content.target != target ||
-      content.renderedWork != work)
+  if (!work.IsValid() || !contributors.IsStructurallyValid() ||
+      contributors.primary != work.resource || !target.IsValid() || !content.IsValid() ||
+      content.target != target || content.renderedWork != work)
     return RendererWorkTransitionStatus::STALE_WORK;
   auto* record = FindExactSlot(work.slot);
   if (!record)
@@ -513,19 +517,37 @@ RendererWorkTransitionStatus CLibplaceboRendererSlots::RegisterRenderWork(
     return RendererWorkTransitionStatus::STALE_RESOURCE;
   if (record->state != RendererSlotLifecycleState::OCCUPIED)
     return RendererWorkTransitionStatus::INVALID_STATE;
-  auto resource = FindResource(slot.resourceStates, work.resource);
-  if (resource == slot.resourceStates.end())
-    return RendererWorkTransitionStatus::STALE_RESOURCE;
-  if (resource->state != RendererResourceLifecycleState::IMPORTED || !resource->imported)
-    return RendererWorkTransitionStatus::INVALID_STATE;
-  if (std::any_of(resource->renderWork.begin(), resource->renderWork.end(),
-                  [&work](const auto& value) { return value.completion.work == work; }))
-    return RendererWorkTransitionStatus::ALREADY_REGISTERED;
-  resource->renderWork.push_back({{context, work, RendererCompletionState::PENDING},
-                                  presentation,
-                                  target,
-                                  content,
-                                  {work.resource}});
+  const auto participants = contributors.All();
+  std::vector<decltype(slot.resourceStates.begin())> resources;
+  resources.reserve(participants.size());
+  for (const auto& participant : participants)
+  {
+    auto resource = FindResource(slot.resourceStates, participant);
+    if (resource == slot.resourceStates.end())
+      return RendererWorkTransitionStatus::STALE_RESOURCE;
+    if (resource->state != RendererResourceLifecycleState::IMPORTED || !resource->imported)
+      return RendererWorkTransitionStatus::INVALID_STATE;
+    if (std::any_of(resource->renderWork.begin(), resource->renderWork.end(),
+                    [&work](const auto& value) { return value.completion.work == work; }))
+      return RendererWorkTransitionStatus::ALREADY_REGISTERED;
+    resources.push_back(resource);
+  }
+
+  // Every participant was validated before mutating any record. A failed
+  // auxiliary admission therefore cannot leave a primary-only work issue.
+  std::vector<RendererSlotResourceState::RenderWorkRecord> renderWork;
+  renderWork.reserve(resources.size());
+  for (std::size_t index = 0; index < resources.size(); ++index)
+  {
+    renderWork.push_back(
+        {{context, work, RendererCompletionState::PENDING}, presentation, target, content, participants});
+  }
+  // Reserve all destination capacity before publishing any participant. This
+  // keeps an allocation failure outside the ownership transition itself.
+  for (auto resource : resources)
+    resource->renderWork.reserve(resource->renderWork.size() + 1);
+  for (std::size_t index = 0; index < resources.size(); ++index)
+    resources[index]->renderWork.push_back(std::move(renderWork[index]));
   return RendererWorkTransitionStatus::ACCEPTED;
 }
 
@@ -557,7 +579,46 @@ RendererWorkTransitionStatus CLibplaceboRendererSlots::CancelRenderWork(
     return RendererWorkTransitionStatus::STALE_WORK;
   if (item->completion.state != RendererCompletionState::PENDING)
     return RendererWorkTransitionStatus::INVALID_STATE;
-  resource->renderWork.erase(item);
+
+  const auto participants = item->participants;
+  if (participants.empty() || participants.front() != work.resource)
+    return RendererWorkTransitionStatus::STALE_WORK;
+  std::vector<decltype(slot.resourceStates.begin())> resources;
+  resources.reserve(participants.size());
+  for (const auto& participant : participants)
+  {
+    auto candidate = FindResource(slot.resourceStates, participant);
+    if (candidate == slot.resourceStates.end())
+      return RendererWorkTransitionStatus::STALE_RESOURCE;
+    const auto candidateWork = std::find_if(
+        candidate->renderWork.begin(), candidate->renderWork.end(),
+        [&work, &presentation, &target, &content, &participants](const auto& value)
+        {
+          return value.completion.work == work &&
+                 SamePresentationIdentity(value.presentation, presentation) && value.target == target &&
+                 value.content == content && value.participants == participants;
+        });
+    if (candidateWork == candidate->renderWork.end())
+      return RendererWorkTransitionStatus::STALE_WORK;
+    if (candidateWork->completion.state != RendererCompletionState::PENDING)
+      return RendererWorkTransitionStatus::INVALID_STATE;
+    resources.push_back(candidate);
+  }
+
+  // All participant records are still the same pending issue. Erase only
+  // after that proof, so cancellation cannot strand an auxiliary lifetime.
+  for (auto candidate : resources)
+  {
+    const auto candidateWork = std::find_if(
+        candidate->renderWork.begin(), candidate->renderWork.end(),
+        [&work, &presentation, &target, &content, &participants](const auto& value)
+        {
+          return value.completion.work == work &&
+                 SamePresentationIdentity(value.presentation, presentation) && value.target == target &&
+                 value.content == content && value.participants == participants;
+        });
+    candidate->renderWork.erase(candidateWork);
+  }
   return RendererWorkTransitionStatus::ACCEPTED;
 }
 
@@ -594,7 +655,45 @@ RendererWorkTransitionStatus CLibplaceboRendererSlots::ReconcileRenderWork(
     return RendererWorkTransitionStatus::ALREADY_REGISTERED;
   if (completion.state == RendererCompletionState::COMPLETE)
   {
-    item->completion = completion;
+    const auto participants = item->participants;
+    if (participants.empty() || participants.front() != completion.work.resource)
+      return RendererWorkTransitionStatus::STALE_WORK;
+    std::vector<decltype(slot.resourceStates.begin())> resources;
+    resources.reserve(participants.size());
+    for (const auto& participant : participants)
+    {
+      auto candidate = FindResource(slot.resourceStates, participant);
+      if (candidate == slot.resourceStates.end())
+        return RendererWorkTransitionStatus::STALE_RESOURCE;
+      const auto candidateWork = std::find_if(
+          candidate->renderWork.begin(), candidate->renderWork.end(),
+          [&completion, &presentation, &target, &content, &participants](const auto& value)
+          {
+            return value.completion.work == completion.work &&
+                   SamePresentationIdentity(value.presentation, presentation) && value.target == target &&
+                   value.content == content && value.participants == participants;
+          });
+      if (candidateWork == candidate->renderWork.end())
+        return RendererWorkTransitionStatus::STALE_WORK;
+      if (candidateWork->completion.state != RendererCompletionState::PENDING)
+        return RendererWorkTransitionStatus::INVALID_STATE;
+      resources.push_back(candidate);
+    }
+
+    // Completion is evidence for this one exact issue. Apply it to every
+    // resource that exact issue consumed, never merely the primary record.
+    for (auto candidate : resources)
+    {
+      const auto candidateWork = std::find_if(
+          candidate->renderWork.begin(), candidate->renderWork.end(),
+          [&completion, &presentation, &target, &content, &participants](const auto& value)
+          {
+            return value.completion.work == completion.work &&
+                   SamePresentationIdentity(value.presentation, presentation) && value.target == target &&
+                   value.content == content && value.participants == participants;
+          });
+      candidateWork->completion = completion;
+    }
     return RendererWorkTransitionStatus::ACCEPTED;
   }
   return completion.state == RendererCompletionState::PENDING
@@ -685,7 +784,7 @@ RendererSlotSnapshot CLibplaceboRendererSlots::MakeSnapshot(
 {
   RendererSlotSnapshot snapshot{
       slot.handle,           slot.state, slot.presentationIdentity, slot.resources,
-      slot.executionContext, {}};
+      slot.executionContext, slot.pts, slot.dts, {}};
   snapshot.resourceStates.reserve(slot.resourceStates.size());
   for (const auto& resource : slot.resourceStates)
   {

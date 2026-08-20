@@ -662,6 +662,7 @@ void CVideoPlayerVideo::Process()
         codecControl |= DVD_CODEC_CTRL_ROTATE;
       m_pVideoCodec->SetCodecControl(codecControl);
       m_pVideoCodec->SetPictureEpoch(m_pictureEpoch);
+      m_pVideoCodec->SetSourceContributorTimeline(pPacket->m_timelineGeneration);
 
       if (pPacket->m_recoveryReplay)
       {

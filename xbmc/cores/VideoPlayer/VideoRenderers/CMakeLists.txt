@@ -33,6 +33,7 @@ if(TARGET ${APP_NAME_LC}::LibPlacebo)
                       LibPlacebo/LibplaceboRenderParamsBuilder.cpp
                       LibPlacebo/LibplaceboRenderTarget.cpp
                       LibPlacebo/LibplaceboRenderWork.cpp
+                      LibPlacebo/PresentationTransaction.cpp
                       LibPlacebo/LibplaceboPresenter.cpp
                       LibPlacebo/LibplaceboPresentationLayout.cpp
                       LibPlacebo/LibPlaceboUtils.cpp
@@ -67,6 +68,7 @@ if(TARGET ${APP_NAME_LC}::LibPlacebo)
                       LibPlacebo/LibplaceboTargetFrameBuilder.h
                       LibPlacebo/LibPlaceboUtils.h
                       LibPlacebo/PresentationResources.h
+                      LibPlacebo/PresentationTransaction.h
                       LibPlacebo/RendererLibplacebo.h
                       LibPlacebo/RendererCompletion.h
                       LibPlacebo/RendererSlotHandle.h

@@ -743,6 +743,24 @@ VideoColorPolicyResult ResolveVideoColorPolicy(const VideoColorPolicyInput& inpu
                       {ProcessingPath::NATIVE_PLATFORM, DolbyVisionReshapeMode::NONE,
                        ToneMapMode::NONE, DynamicMetadataMode::NATIVE_OUTPUT},
                       OutputEncoding::NATIVE_DOLBY_VISION);
+
+      // P7 MEL is a single-layer-no-residual reconstruction only when the
+      // immutable per-frame mapping proves that the residual is disabled.
+      // HDR10 base compatibility authorizes a separate BL-only fallback; it
+      // is not evidence required for complete RPU reconstruction.
+      if (source.dolbyVision->residualRequirement == DolbyVisionResidualRequirement::NONE &&
+          HasUsableRpu(source) && source.dolbyVisionReshape.IsComplete() &&
+          !source.dolbyVisionReshape.hasNlq &&
+          IsImportable(renderer, scanMode) && CanUseColorProcessor(settings) &&
+          CanExecuteParsedDolbyVisionReshape(source, renderer))
+      {
+        VideoProcessingColorState processing{ProcessingPath::COLOR_PROCESSOR,
+                                             DolbyVisionReshapeMode::REQUIRED,
+                                             ToneMapMode::NONE,
+                                             DynamicMetadataMode::PROCESS};
+        return ResolvePqOutput(source, renderer, display, settings, scanMode, processing);
+      }
+
       if (!HasProvenBaseLayer(source))
       {
         return RejectResult(

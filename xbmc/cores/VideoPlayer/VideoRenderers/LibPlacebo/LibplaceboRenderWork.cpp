@@ -14,8 +14,22 @@ LibplaceboRenderWorkReservation CLibplaceboRenderWorkCoordinator::Reserve(
     const GraphicsExecutionContextIdentity& context,
     RendererFieldRealizationIdentity fieldRealization)
 {
+  return Reserve(slots, target, slot, presentation,
+                 RendererWorkContributors::SinglePrimary(primary), context, fieldRealization);
+}
+
+LibplaceboRenderWorkReservation CLibplaceboRenderWorkCoordinator::Reserve(
+    CLibplaceboRendererSlots& slots,
+    LibplaceboRenderTargetResource& target,
+    const RendererSlotHandle& slot,
+    const VideoPictureIdentity& presentation,
+    const RendererWorkContributors& contributors,
+    const GraphicsExecutionContextIdentity& context,
+    RendererFieldRealizationIdentity fieldRealization)
+{
   if (!fieldRealization.IsValid())
     return {LibplaceboRenderWorkReservationStatus::STALE_SOURCE,
+            {},
             {},
             presentation,
             target.Descriptor().identity,
@@ -25,19 +39,21 @@ LibplaceboRenderWorkReservation CLibplaceboRenderWorkCoordinator::Reserve(
       m_lastContentGeneration == std::numeric_limits<uint64_t>::max())
     return {LibplaceboRenderWorkReservationStatus::GENERATION_EXHAUSTED,
             {},
+            {},
             presentation,
             target.Descriptor().identity,
             {}};
   const auto targetIdentity = target.Descriptor().identity;
-  if (!slot.IsValid() || !presentation.IsPresentationAdmissible() || !primary.IsStructurallyValid())
-    return {
-        LibplaceboRenderWorkReservationStatus::STALE_SOURCE, {}, presentation, targetIdentity, {}};
+  if (!slot.IsValid() || !presentation.IsPresentationAdmissible() ||
+      !contributors.IsStructurallyValid())
+    return {LibplaceboRenderWorkReservationStatus::STALE_SOURCE, {}, {}, presentation,
+            targetIdentity, {}};
   if (targetIdentity.executionContext != context)
-    return {
-        LibplaceboRenderWorkReservationStatus::STALE_CONTEXT, {}, presentation, targetIdentity, {}};
+    return {LibplaceboRenderWorkReservationStatus::STALE_CONTEXT, {}, {}, presentation,
+            targetIdentity, {}};
 
   const RendererWorkIdentity work{
-      slot, primary, ++m_lastGeneration, fieldRealization};
+      slot, contributors.primary, ++m_lastGeneration, fieldRealization};
   // Content generations are consumed even if a later pre-issue validation
   // fails; no abandoned lifetime may ever alias a later target content.
   const RenderTargetContentIdentity content{targetIdentity, work, ++m_lastContentGeneration};
@@ -48,6 +64,7 @@ LibplaceboRenderWorkReservation CLibplaceboRenderWorkCoordinator::Reserve(
     return {targetStatus == LibplaceboRenderTargetStatus::STALE_CONTEXT
                 ? LibplaceboRenderWorkReservationStatus::STALE_CONTEXT
                 : LibplaceboRenderWorkReservationStatus::STALE_TARGET,
+            {},
             {},
             presentation,
             targetIdentity,
@@ -62,12 +79,13 @@ LibplaceboRenderWorkReservation CLibplaceboRenderWorkCoordinator::Reserve(
                 ? LibplaceboRenderWorkReservationStatus::STALE_CONTEXT
                 : LibplaceboRenderWorkReservationStatus::STALE_TARGET,
             {},
+            {},
             presentation,
             targetIdentity,
             {}};
   }
   const auto sourceStatus =
-      slots.RegisterRenderWork(work, presentation, targetIdentity, content, context);
+      slots.RegisterRenderWork(work, contributors, presentation, targetIdentity, content, context);
   if (sourceStatus != RendererWorkTransitionStatus::ACCEPTED)
   {
     static_cast<void>(target.CancelContent(content, context));
@@ -78,6 +96,7 @@ LibplaceboRenderWorkReservation CLibplaceboRenderWorkCoordinator::Reserve(
                     sourceStatus == RendererWorkTransitionStatus::STALE_RESOURCE
                 ? LibplaceboRenderWorkReservationStatus::STALE_SOURCE
                 : LibplaceboRenderWorkReservationStatus::ADMISSION_CLOSED,
+            {},
             {},
             presentation,
             targetIdentity,
@@ -90,12 +109,13 @@ LibplaceboRenderWorkReservation CLibplaceboRenderWorkCoordinator::Reserve(
     static_cast<void>(target.CancelWork(work, context));
     return {LibplaceboRenderWorkReservationStatus::ADMISSION_CLOSED,
             {},
+            {},
             presentation,
             targetIdentity,
             {}};
   }
-  return {LibplaceboRenderWorkReservationStatus::ACCEPTED, work, presentation, targetIdentity,
-          content};
+  return {LibplaceboRenderWorkReservationStatus::ACCEPTED, work, contributors, presentation,
+          targetIdentity, content};
 }
 
 bool CLibplaceboRenderWorkCoordinator::ReconcileSyntheticCompletion(

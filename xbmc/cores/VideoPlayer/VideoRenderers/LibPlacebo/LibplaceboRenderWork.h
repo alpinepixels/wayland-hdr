@@ -23,6 +23,7 @@ struct LibplaceboRenderWorkReservation
   LibplaceboRenderWorkReservationStatus status{
       LibplaceboRenderWorkReservationStatus::ADMISSION_CLOSED};
   RendererWorkIdentity work;
+  RendererWorkContributors contributors;
   VideoPictureIdentity presentation;
   LibplaceboRenderTargetIdentity target;
   RenderTargetContentIdentity content;
@@ -30,6 +31,7 @@ struct LibplaceboRenderWorkReservation
   [[nodiscard]] bool IsAccepted() const
   {
     return status == LibplaceboRenderWorkReservationStatus::ACCEPTED && work.IsValid() &&
+           contributors.IsStructurallyValid() && contributors.primary == work.resource &&
            content.IsValid() && content.renderedWork == work && content.target == target;
   }
 };
@@ -57,6 +59,15 @@ public:
       const RendererSlotHandle& slot,
       const VideoPictureIdentity& presentation,
       const PresentationResourceLease& primary,
+      const GraphicsExecutionContextIdentity& context,
+      RendererFieldRealizationIdentity fieldRealization = {});
+
+  [[nodiscard]] LibplaceboRenderWorkReservation Reserve(
+      CLibplaceboRendererSlots& slots,
+      LibplaceboRenderTargetResource& target,
+      const RendererSlotHandle& slot,
+      const VideoPictureIdentity& presentation,
+      const RendererWorkContributors& contributors,
       const GraphicsExecutionContextIdentity& context,
       RendererFieldRealizationIdentity fieldRealization = {});
 

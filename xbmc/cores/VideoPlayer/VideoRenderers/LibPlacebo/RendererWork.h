@@ -10,6 +10,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <vector>
 
 namespace KODI::VIDEO::LIBPLACEBO
 {
@@ -131,6 +132,58 @@ struct RendererWorkIdentity
   [[nodiscard]] bool operator!=(const RendererWorkIdentity& other) const
   {
     return !(*this == other);
+  }
+};
+
+/*!
+ * \brief Exact physical contributors consumed by one renderer work issue.
+ *
+ * RendererWorkIdentity remains anchored to PRIMARY: its work generation is
+ * neither a presentation generation nor an auxiliary-resource generation.
+ * This companion value records every independently-owned physical resource
+ * that the one issue actually consumes, so completion can retain and release
+ * all of them together without turning an EL into metadata on the BL.
+ */
+struct RendererWorkContributors
+{
+  PresentationResourceLease primary;
+  std::vector<PresentationResourceLease> auxiliary;
+
+  [[nodiscard]] static RendererWorkContributors SinglePrimary(
+      const PresentationResourceLease& resource)
+  {
+    return {resource, {}};
+  }
+
+  [[nodiscard]] bool IsStructurallyValid() const
+  {
+    if (!primary.IsStructurallyValid() || primary.role != PresentationResourceRole::PRIMARY)
+      return false;
+
+    for (const auto& resource : auxiliary)
+    {
+      if (!resource.IsStructurallyValid() || resource.role == PresentationResourceRole::PRIMARY)
+        return false;
+
+      for (const auto& other : auxiliary)
+      {
+        if (&resource == &other)
+          break;
+        if (resource.role == other.role || resource == other)
+          return false;
+      }
+    }
+
+    return true;
+  }
+
+  [[nodiscard]] std::vector<PresentationResourceLease> All() const
+  {
+    std::vector<PresentationResourceLease> resources;
+    resources.reserve(auxiliary.size() + 1);
+    resources.push_back(primary);
+    resources.insert(resources.end(), auxiliary.begin(), auxiliary.end());
+    return resources;
   }
 };
 

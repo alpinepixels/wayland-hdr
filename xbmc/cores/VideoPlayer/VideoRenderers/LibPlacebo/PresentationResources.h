@@ -74,8 +74,8 @@ struct PresentationResourceLease
 
 /*!\brief One logical presentation and all independently-owned contributors.
  *
- * This value does not implement multi-resource rendering. It only reserves the
- * ownership shape: one primary RenderFrameHandle today and zero-or-more future
+ * This value does not itself issue multi-resource rendering. It does reserve
+ * the ownership shape: one primary RenderFrameHandle and zero-or-more exact
  * auxiliary leases, all bound to one immutable logical presentation identity.
  */
 struct PresentationResourceSet
@@ -111,7 +111,10 @@ struct PresentationResourceSet
       {
         if (&resource == &other)
           break;
-        if (resource.auxiliaryIdentity == other.auxiliaryIdentity)
+        // A contributor role is single-valued within one presentation. In
+        // particular, an EL may never be replaced by another EL merely
+        // because it happens to carry another physical generation.
+        if (resource.role == other.role || resource.auxiliaryIdentity == other.auxiliaryIdentity)
           return false;
       }
     }
