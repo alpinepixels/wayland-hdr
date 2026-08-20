@@ -325,6 +325,126 @@ struct Scene
 };
 } // namespace
 
+
+TEST(LibplaceboCompletionTest, FieldRealizationFactoryMapsPresentationShape)
+{
+  const auto frame =
+      MakeRendererFieldRealizationIdentity(false, false, false, false);
+
+  ASSERT_TRUE(frame);
+  EXPECT_EQ(frame->field, RendererFieldSelection::FULL);
+  EXPECT_EQ(frame->pass, RendererFieldPass::FRAME);
+
+  const auto topField0 =
+      MakeRendererFieldRealizationIdentity(true, false, true, false);
+
+  ASSERT_TRUE(topField0);
+  EXPECT_EQ(topField0->field, RendererFieldSelection::TOP);
+  EXPECT_EQ(topField0->pass, RendererFieldPass::FIELD0);
+
+  const auto bottomField1 =
+      MakeRendererFieldRealizationIdentity(false, true, false, true);
+
+  ASSERT_TRUE(bottomField1);
+  EXPECT_EQ(bottomField1->field, RendererFieldSelection::BOTTOM);
+  EXPECT_EQ(bottomField1->pass, RendererFieldPass::FIELD1);
+
+  // PresentSingle/PresentBlend can select a physical field without a
+  // FIELD0/FIELD1 scheduler-pass bit.
+  const auto bottomFrame =
+      MakeRendererFieldRealizationIdentity(false, true, false, false);
+
+  ASSERT_TRUE(bottomFrame);
+  EXPECT_EQ(bottomFrame->field, RendererFieldSelection::BOTTOM);
+  EXPECT_EQ(bottomFrame->pass, RendererFieldPass::FRAME);
+
+  // Ambiguous physical field.
+  EXPECT_FALSE(
+      MakeRendererFieldRealizationIdentity(true, true, false, false));
+
+  // Ambiguous scheduler pass.
+  EXPECT_FALSE(
+      MakeRendererFieldRealizationIdentity(true, false, true, true));
+
+  // FIELD0/FIELD1 cannot exist without selecting TOP or BOTTOM.
+  EXPECT_FALSE(
+      MakeRendererFieldRealizationIdentity(false, false, true, false));
+
+  EXPECT_FALSE(
+      MakeRendererFieldRealizationIdentity(false, false, false, true));
+}
+
+TEST(LibplaceboCompletionTest, FieldRealizationParticipatesInExactWorkIdentity)
+{
+  const RendererSlotHandle slot{0, 3};
+  const auto resource = Resources().primary;
+
+  // Existing three-member aggregate construction remains source-compatible
+  // and represents the established progressive FULL/FRAME execution.
+  const RendererWorkIdentity frame{slot, resource, 7};
+
+  ASSERT_TRUE(frame.IsValid());
+  EXPECT_EQ(frame.fieldRealization.field, RendererFieldSelection::FULL);
+  EXPECT_EQ(frame.fieldRealization.pass, RendererFieldPass::FRAME);
+
+  // Keep every historical identity dimension identical. Changing only the
+  // physical realization must produce distinct exact renderer work.
+  const RendererWorkIdentity topField0{
+      slot,
+      resource,
+      7,
+      {RendererFieldSelection::TOP, RendererFieldPass::FIELD0}};
+
+  const RendererWorkIdentity bottomField1{
+      slot,
+      resource,
+      7,
+      {RendererFieldSelection::BOTTOM, RendererFieldPass::FIELD1}};
+
+  ASSERT_TRUE(topField0.IsValid());
+  ASSERT_TRUE(bottomField1.IsValid());
+
+  EXPECT_NE(frame, topField0);
+  EXPECT_NE(frame, bottomField1);
+  EXPECT_NE(topField0, bottomField1);
+
+  // RenderTargetContentIdentity embeds RendererWorkIdentity. Therefore target
+  // content rendered for FIELD0 cannot satisfy a FIELD1 presentation.
+  const LibplaceboRenderTargetIdentity target{Context(), 4};
+
+  const RenderTargetContentIdentity topContent{
+      target, topField0, 6};
+
+  const RenderTargetContentIdentity bottomContent{
+      target, bottomField1, 6};
+
+  ASSERT_TRUE(topContent.IsValid());
+  ASSERT_TRUE(bottomContent.IsValid());
+
+  EXPECT_FALSE(topContent == bottomContent);
+  EXPECT_EQ(topContent.renderedWork, topField0);
+  EXPECT_EQ(bottomContent.renderedWork, bottomField1);
+
+  // PresentBlend/PresentSingle select a physical field without FIELD0/FIELD1.
+  const RendererWorkIdentity topFramePass{
+      slot,
+      resource,
+      8,
+      {RendererFieldSelection::TOP, RendererFieldPass::FRAME}};
+
+  EXPECT_TRUE(topFramePass.IsValid());
+
+  // A full frame cannot masquerade as one Bob scheduler pass.
+  const RendererWorkIdentity invalidFullField0{
+      slot,
+      resource,
+      9,
+      {RendererFieldSelection::FULL, RendererFieldPass::FIELD0}};
+
+  EXPECT_FALSE(invalidFullField0.IsValid());
+}
+
+
 TEST(LibplaceboCompletionTest, ExactReservationsAreBoundedDistinctAndPreIssueCancellable)
 {
   static_assert(std::is_abstract_v<IRendererCompletionProvider>);

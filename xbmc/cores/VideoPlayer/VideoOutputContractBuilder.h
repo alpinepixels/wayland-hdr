@@ -139,6 +139,12 @@ BuildOutputImageDescriptionPreparationContract(const VideoOutputColorState& outp
 [[nodiscard]] std::optional<OutputSurfaceEncoding>
 ResolveQualifiedOutputSurfaceEncoding(const VideoOutputColorState& output);
 
+// Resolves the GUI representation required by an already-validated physical
+// output state. SDR_DIRECT remains Kodi's ordinary GUI-layer path; HDR/HLG
+// require an independently prepared GUI composite participant.
+[[nodiscard]] std::optional<GuiCompositeEncoding>
+ResolveGuiCompositeEncoding(const VideoOutputColorState& output);
+
 [[nodiscard]] VideoOutputContractBuildResult BuildVideoOutputContracts(
     const VideoOutputPolicyContract& policy, const VideoOutputAdapterPreparation& preparation);
 
@@ -148,10 +154,17 @@ ResolveQualifiedOutputSurfaceEncoding(const VideoOutputColorState& output);
 [[nodiscard]] bool HasSameQualifiedOutputPolicyContract(const VideoOutputPolicyContract& left,
                                                          const VideoOutputPolicyContract& right);
 
-// The modern GUI bridge receives this only after the video contract and the
-// GUI contract were built from one immutable OutputEnvironmentSnapshot. This
-// function creates logical preparation authority; it never assigns a backend
-// GUI resource identity or reports READY.
+// Bootstrap request for the modern GUI participant. This is intentionally
+// independent of VideoOutputAdapterPreparation: the request is the authority
+// that permits the backend to create the GUI resource in the first place.
+// Requiring an already-prepared GUI resource here would make HDR GUI
+// preparation circular. SDR_DIRECT returns no request.
+[[nodiscard]] std::optional<GuiCompositePreparationRequest> BuildGuiCompositePreparationRequest(
+    const OutputPresentationAuthorization& authorization,
+    const VideoOutputPolicyContract& policy);
+
+// Validation helper for an already-collected adapter tuple. It retains the
+// full contract-coherence check used by output-preparation tests/callers.
 [[nodiscard]] std::optional<GuiCompositePreparationRequest> BuildGuiCompositePreparationRequest(
     const OutputPresentationAuthorization& authorization,
     const VideoOutputPolicyContract& policy,

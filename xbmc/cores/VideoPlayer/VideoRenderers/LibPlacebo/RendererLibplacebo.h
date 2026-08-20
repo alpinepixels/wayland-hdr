@@ -13,6 +13,11 @@
 #include <cstdint>
 #include <memory>
 
+namespace KODI::WINDOWING::WAYLAND
+{
+class IOpenGLContextRetirementObserver;
+}
+
 enum class StandaloneLibplaceboLifecycle
 {
   UNCONFIGURED,
@@ -74,7 +79,12 @@ public:
   KODI::VIDEO::RendererColorCapabilities GetColorCapabilities() const override;
   KODI::VIDEO::VideoRenderTargetPreparationProducerSnapshot
   GetOutputPreparationRenderTargetSnapshot() const override;
-  void PrepareQualifiedOutputRenderTarget(const RenderFrameHandle& handle) override;
+  void PrepareQualifiedOutputRenderTarget(const RenderFrameHandle& handle) override
+  {
+    PrepareQualifiedOutputRenderTarget(handle, 0);
+  }
+  void PrepareQualifiedOutputRenderTarget(const RenderFrameHandle& handle,
+                                          uint32_t fieldFlags) override;
   KODI::VIDEO::ColorOutputSignalSubmissionStatus SubmitColorOutputSignal(
       const KODI::VIDEO::VideoOutputColorState& output) override;
   bool IsPictureIdentityCurrent(int index, const VideoPictureIdentity& identity) const override;
@@ -90,8 +100,11 @@ public:
   bool HasBufferOwnership(int index) override;
   bool HasBufferOwnership(int index, uint64_t generation) override;
   bool HasBufferOwnership(const RenderFrameHandle& handle) override;
-  void RetireFrame(const RenderFrameHandle& handle, RendererRetirementReason reason) override;
+  RendererRetirementNotificationStatus RetireFrame(
+      const RenderFrameHandle& handle, RendererRetirementReason reason) override;
   RendererReleaseStatus TryReleaseBuffer(const RenderFrameHandle& handle) override;
+  RendererPhysicalOwnershipCensus GetPhysicalOwnershipCensus() const override;
+  RendererTerminalPhysicalOwnershipTransferStatus TransferTerminalPhysicalOwnership() override;
   bool IsGuiLayer() override;
   bool HasVideoPlane() override;
   CRenderInfo GetRenderInfo() override;
@@ -103,13 +116,14 @@ public:
                     bool clear,
                     unsigned int flags,
                     unsigned int alpha) override;
-  void RenderUpdate(const RenderFrameHandle& handle,
-                    const RenderFrameHandle& handle2,
-                    bool clear,
-                    unsigned int flags,
-                    unsigned int alpha,
-                    const RendererPresentationAuthorization& authorization,
-                    const IRendererPresentationAuthorizationValidator& validator) override;
+  RendererFrameRealizationResult RenderUpdate(
+      const RenderFrameHandle& handle,
+      const RenderFrameHandle& handle2,
+      bool clear,
+      unsigned int flags,
+      unsigned int alpha,
+      const RendererPresentationAuthorization& authorization,
+      const IRendererPresentationAuthorizationValidator& validator) override;
   bool RenderCapture(int index, CRenderCapture* capture) override;
   bool RenderCapture(const RenderFrameHandle& handle, CRenderCapture* capture) override;
   bool ConfigChanged(const VideoPicture& picture) override;
@@ -132,5 +146,7 @@ private:
   bool m_backendShutdown{false};
   uint64_t m_boundRendererExecutionGeneration{};
   std::shared_ptr<StandaloneGraph> m_graph;
+  std::shared_ptr<KODI::WINDOWING::WAYLAND::IOpenGLContextRetirementObserver> m_retirementObserver;
+  bool m_terminalPhysicalOwnershipTransferred{false};
   StandaloneLibplaceboLifecycle m_lifecycle{StandaloneLibplaceboLifecycle::UNCONFIGURED};
 };

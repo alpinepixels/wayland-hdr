@@ -1,6 +1,11 @@
 /* Copyright (C) 2026 Team Kodi. SPDX-License-Identifier: GPL-2.0-or-later */
 #include "LibplaceboRenderExecutor.h"
 
+#include "system_gl.h"
+#include "utils/log.h"
+
+#include <cstdlib>
+
 namespace KODI::VIDEO::LIBPLACEBO
 {
 namespace
@@ -76,15 +81,34 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
     const RendererSlotHandle& slot,
     const VideoPictureIdentity& presentation,
     const PresentationResourceLease& primary,
-    const KODI::VIDEO::QualifiedVideoExecution& execution)
+    const KODI::VIDEO::QualifiedVideoExecution& execution,
+    RendererFieldRealizationIdentity fieldRealization)
 {
   const auto* color = execution.ProcessRequest();
   const auto* direct = execution.DirectAuthorization();
   if (!execution.IsGenerationQualified() || (color == nullptr && direct == nullptr) ||
-      (color && !IsS083DolbyVisionProcessingAdmitted(*color)) ||
-      (direct && direct->scanMode != KODI::VIDEO::SourceScanMode::PROGRESSIVE))
+      (color && !IsS083DolbyVisionProcessingAdmitted(*color)))
+  {
     return {{}, LibplaceboOperationStatus::UNSUPPORTED, std::nullopt};
+  }
+
+  const auto scanMode = color ? color->scanMode : direct->scanMode;
+  const bool exactFieldExecution =
+      (scanMode == KODI::VIDEO::SourceScanMode::PROGRESSIVE &&
+       fieldRealization.field == RendererFieldSelection::FULL &&
+       fieldRealization.pass == RendererFieldPass::FRAME) ||
+      (scanMode == KODI::VIDEO::SourceScanMode::INTERLACED &&
+       (fieldRealization.field == RendererFieldSelection::TOP ||
+        fieldRealization.field == RendererFieldSelection::BOTTOM) &&
+       (fieldRealization.pass == RendererFieldPass::FIELD0 ||
+        fieldRealization.pass == RendererFieldPass::FIELD1));
+
+  if (!exactFieldExecution)
+    return {{}, LibplaceboOperationStatus::UNSUPPORTED, std::nullopt};
+
   const auto snapshot = backend.Snapshot();
+
+
   if (!snapshot.IsReady() || !core.IsExactFor(snapshot))
     return {{}, LibplaceboOperationStatus::STALE_CONTEXT, std::nullopt};
   const auto* identity = execution.Identity();
@@ -101,10 +125,17 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
       slots.AcquireImportedResourceBorrow(slot, presentation, primary, snapshot.executionContext);
   if (!sourceBorrow.IsAccepted())
     return {{}, ToStatus(sourceBorrow.status), std::nullopt};
-  auto source = m_sourceBuilder.BuildPrimary({std::move(*sourceBorrow.borrow), nullptr, &execution});
+  auto source = m_sourceBuilder.BuildPrimary(
+      {std::move(*sourceBorrow.borrow), nullptr, &execution, fieldRealization});
   if (!source.IsSuccess())
-    return {{}, LibplaceboOperationStatus::INVALID_REQUEST, std::nullopt};
+    return {{},
+            source.status == LibplaceboFrameBuildStatus::UNSUPPORTED_FIELD_REALIZATION
+                ? LibplaceboOperationStatus::UNSUPPORTED
+                : LibplaceboOperationStatus::INVALID_REQUEST,
+            std::nullopt};
   auto targetBorrow = target.Borrow();
+
+
   if (!targetBorrow)
     return {{}, LibplaceboOperationStatus::STALE_TARGET, std::nullopt};
   auto targetFrame = color ? m_targetBuilder.Build(std::move(*targetBorrow), *color)
@@ -117,7 +148,8 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
                       ? LibplaceboOperationStatus::STALE_TARGET
                       : LibplaceboOperationStatus::INVALID_REQUEST,
             std::nullopt};
-  auto params = color ? m_paramsBuilder.Build(*color) : m_paramsBuilder.BuildDirect(*direct);
+  auto params = color ? m_paramsBuilder.Build(*color, fieldRealization)
+                      : m_paramsBuilder.BuildDirect(*direct, fieldRealization);
   if (!params.IsSuccess())
     return {{},
             params.status == LibplaceboRenderParamsBuildStatus::UNSUPPORTED_PROCESSING
@@ -135,6 +167,8 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
 
   const auto lease =
       backend.AcquireExecutionLease(snapshot.executionContext, snapshot.executionDomain);
+
+
   if (!lease.IsAccepted())
     return {{},
             lease.status == LibplaceboExecutionLeaseStatus::RETRY_LATER
@@ -144,13 +178,16 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
                 : LibplaceboOperationStatus::STALE_CONTEXT,
             std::nullopt};
 
-  const auto reservation = m_workCoordinator.Reserve(slots, target, slot, presentation, primary,
-                                                     snapshot.executionContext);
+  const auto reservation =
+      m_workCoordinator.Reserve(slots, target, slot, presentation, primary,
+                                snapshot.executionContext, fieldRealization);
   if (!reservation.IsAccepted())
     return {{}, ToStatus(reservation.status), std::nullopt};
   const auto completionReservation =
       completionProvider.Reserve(RendererCompletionKey::Render(reservation.work),
                                  snapshot.executionContext, snapshot.executionDomain);
+
+
   if (!completionReservation.IsAccepted())
   {
     if (!m_workCoordinator.CancelPreIssue(slots, target, reservation))
@@ -166,9 +203,12 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
                                     snapshot.executionDomain,
                                     color,
                                     &execution};
+
   auto result = core.ExecuteRenderRequest({std::move(authority), &sourceFrame.Frame(),
                                            &targetFrame.prepared->Frame(),
                                            &params.prepared->Params(), lease});
+
+
   if (!result.completion)
   {
     // The core rejected before calling pl_render_image, so no GPU issue is
@@ -183,6 +223,8 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
   // pl_render_image can return false after it has emitted native commands.
   // Attach exact evidence on both outcomes before changing content visibility.
   const auto attach = completionProvider.AttachAfterIssue(completionReservation.reservation);
+
+
   if (attach != RendererCompletionProviderStatus::SUCCESS)
   {
     static_cast<void>(
@@ -191,8 +233,11 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
   }
 
   const bool submitted = result.status == LibplaceboOperationStatus::SUCCESS;
-  if (target.MarkContentSubmission(reservation.content, submitted, snapshot.executionContext) !=
-      LibplaceboRenderTargetStatus::SUCCESS)
+  const auto markStatus =
+      target.MarkContentSubmission(reservation.content, submitted, snapshot.executionContext);
+
+
+  if (markStatus != LibplaceboRenderTargetStatus::SUCCESS)
     return {reservation.work, LibplaceboOperationStatus::BACKEND_ERROR, result.completion};
   return result;
 }

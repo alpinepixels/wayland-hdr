@@ -49,6 +49,7 @@ public:
   bool CreateNewWindow(const std::string& name,
                        bool fullScreen,
                        RESOLUTION_INFO& res) override;
+  bool PrepareWindowSystemDestruction() override;
   bool DestroyWindow() override;
   bool DestroyWindowSystem() override;
   void SetDirtyRegions(const CDirtyRegionList& dirtyRegions) override
@@ -89,7 +90,11 @@ protected:
 
   virtual bool CreateContext() = 0;
   virtual void OnContextCreated() {}
-  virtual void OnContextDestroying() {}
+  [[nodiscard]] virtual bool OnContextDestroying() { return true; }
+  // Narrow native-destruction seam. Production uses CEGLContextUtils::Destroy();
+  // kodi-test may override only to prove fail-closed ordering without a real EGL display.
+  [[nodiscard]] virtual CEGLContextUtils::DisplayLifetimeOperationStatus
+  DestroyEglContextForWindowSystem();
   virtual void OnVideoOutputSurfaceRecreated(KODI::VIDEO::OutputSurfaceEncoding encoding) {}
   virtual void OnVideoOutputTransitionRejected(KODI::VIDEO::OutputSurfaceEncoding recoveredEncoding)
   {
@@ -100,6 +105,7 @@ protected:
   wayland::egl_window_t m_nativeWindow;
 
 private:
+  bool m_contextPreparedForWindowSystemDestruction{false};
   enum class PhysicalSurfaceTransitionResult
   {
     ADOPTED,

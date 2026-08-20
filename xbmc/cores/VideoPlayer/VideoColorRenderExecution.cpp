@@ -132,9 +132,20 @@ bool ValidateVideoColorRenderRequest(const VideoColorRenderRequest& request,
          request.importedLayout.IsStructurallyValid();
 }
 
-bool ValidateVideoColorRenderRequestTransport(const VideoColorRenderRequest& request,
-                                              const RenderFrameHandle& slotHandle,
-                                              const VideoPictureIdentity& slotIdentity)
+bool ValidateVideoColorRenderRequestTransport(
+    const VideoColorRenderRequest& request,
+    const RenderFrameHandle& slotHandle,
+    const VideoPictureIdentity& slotIdentity)
+{
+  return request.scanMode == SourceScanMode::PROGRESSIVE &&
+         ValidateVideoColorRenderRequestTransportFieldAware(
+             request, slotHandle, slotIdentity);
+}
+
+bool ValidateVideoColorRenderRequestTransportFieldAware(
+    const VideoColorRenderRequest& request,
+    const RenderFrameHandle& slotHandle,
+    const VideoPictureIdentity& slotIdentity)
 {
   const bool validColorMapTarget =
       (request.desiredOutput.encoding == OutputEncoding::PQ_BT2020 &&
@@ -157,11 +168,17 @@ bool ValidateVideoColorRenderRequestTransport(const VideoColorRenderRequest& req
        request.safeFallbackExecution == SafeFallbackExecution::QUALIFIED_PROCESSING &&
        request.processing.path == ProcessingPath::COLOR_PROCESSOR);
 
-  return executionAuthorized && request.IsGenerationQualified() && request.handle == slotHandle &&
+  const bool supportedScanMode =
+      request.scanMode == SourceScanMode::PROGRESSIVE ||
+      request.scanMode == SourceScanMode::INTERLACED;
+
+  return executionAuthorized && supportedScanMode &&
+         request.IsGenerationQualified() &&
+         request.handle == slotHandle &&
          SameIdentity(request.identity, slotIdentity) &&
-         request.scanMode == SourceScanMode::PROGRESSIVE &&
          request.source.IsStructurallyValid() &&
-         IsVideoColorProcessingStateValid(request.processing) && validColorMapTarget &&
+         IsVideoColorProcessingStateValid(request.processing) &&
+         validColorMapTarget &&
          request.desiredOutput.outputSignal.decision ==
              OutputStaticMetadataDecision::OMIT &&
          IsVideoColorOutputStateValid(request.desiredOutput);

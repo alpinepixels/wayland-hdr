@@ -13,7 +13,11 @@
 //-----------------------------------------------------------------------------
 #if defined(HAVE_LIBVA) && defined(HAS_EGL)
 #include <va/va_wayland.h>
+
 #include "cores/VideoPlayer/DVDCodecs/Video/VAAPI.h"
+#include "system_egl.h"
+
+#include <EGL/eglext.h>
 #if defined(HAS_GL)
 #include "cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGL.h"
 #endif
@@ -35,6 +39,39 @@ public:
   virtual ~CVaapiProxy() = default;
   VADisplay GetVADisplay() override { return vaGetDisplayWl(dpy); };
   void *GetEGLDisplay() override { return eglDisplay; };
+
+  std::string GetRenderNodePath() override
+  {
+    const EGLDisplay display = static_cast<EGLDisplay>(eglDisplay);
+    if (display == EGL_NO_DISPLAY)
+      return {};
+
+    using QueryDisplayAttrib = EGLBoolean (*)(EGLDisplay, EGLint, EGLAttrib*);
+    using QueryDeviceString = const char* (*)(EGLDeviceEXT, EGLint);
+
+    const auto queryDisplayAttrib =
+        reinterpret_cast<QueryDisplayAttrib>(eglGetProcAddress("eglQueryDisplayAttribEXT"));
+    const auto queryDeviceString =
+        reinterpret_cast<QueryDeviceString>(eglGetProcAddress("eglQueryDeviceStringEXT"));
+
+    if (queryDisplayAttrib == nullptr || queryDeviceString == nullptr)
+      return {};
+
+    EGLAttrib deviceAttribute{};
+    if (queryDisplayAttrib(display, EGL_DEVICE_EXT, &deviceAttribute) != EGL_TRUE ||
+        deviceAttribute == 0)
+    {
+      return {};
+    }
+
+    const auto device = reinterpret_cast<EGLDeviceEXT>(deviceAttribute);
+    const char* renderNode = queryDeviceString(device, EGL_DRM_RENDER_NODE_FILE_EXT);
+
+    if (renderNode == nullptr || renderNode[0] == '\0')
+      return {};
+
+    return renderNode;
+  }
 
   wl_display *dpy;
   void *eglDisplay;

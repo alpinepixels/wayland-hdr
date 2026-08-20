@@ -7,6 +7,7 @@
 
 #include "cores/VideoPlayer/Buffers/VideoBuffer.h"
 #include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h"
+#include "utils/log.h"
 
 extern "C"
 {
@@ -18,7 +19,9 @@ extern "C"
 #include <algorithm>
 #include <array>
 #include <cstdlib>
+#include <cstring>
 #include <utility>
+#include <vector>
 
 #include <libplacebo/utils/libav.h>
 
@@ -135,18 +138,36 @@ LibplaceboFrameImportResult CSoftwareFrameImporter::Import(
   const auto& layout = request.picture->sourceColorState.layout;
   const AVPixFmtDescriptor* descriptor = av_pix_fmt_desc_get(layout.pixelFormat);
   const int planeCount = av_pix_fmt_count_planes(layout.pixelFormat);
+
+
   if (descriptor == nullptr || planeCount <= 0 || planeCount > YuvImage::MAX_PLANES)
+  {
     return {LibplaceboOperationStatus::UNSUPPORTED, std::nullopt};
+  }
 
   std::array<pl_plane_data, 4> data{};
-  const int mappedPlanes = pl_plane_data_from_pixfmt(data.data(), nullptr, layout.pixelFormat);
+  pl_bit_encoding bitEncoding{};
+  const int mappedPlanes =
+      pl_plane_data_from_pixfmt(data.data(), &bitEncoding, layout.pixelFormat);
   if (mappedPlanes != planeCount || mappedPlanes <= 0)
+  {
     return {LibplaceboOperationStatus::UNSUPPORTED, std::nullopt};
+  }
+  if (bitEncoding.sample_depth != 0 &&
+      (bitEncoding.sample_depth != layout.packing.storageDepth ||
+       bitEncoding.color_depth != layout.packing.sampleDepth ||
+       bitEncoding.bit_shift != layout.packing.bitShift))
+  {
+    return {LibplaceboOperationStatus::UNSUPPORTED, std::nullopt};
+  }
+
 
   uint8_t* sourcePlanes[YuvImage::MAX_PLANES]{};
   int sourceStrides[YuvImage::MAX_PLANES]{};
   buffer.GetPlanes(sourcePlanes);
   buffer.GetStrides(sourceStrides);
+
+
 
   std::vector<LibplaceboImportedImageDescriptor> images;
   LibplaceboImportedResourceLayout importedLayout;
@@ -190,7 +211,9 @@ LibplaceboFrameImportResult CSoftwareFrameImporter::Import(
     }
     int componentMapping[4]{};
     if (m_api.planeFindFormat(request.backend.gpu, componentMapping, &data[index]) == nullptr)
+    {
       return {LibplaceboOperationStatus::UNSUPPORTED, std::nullopt};
+    }
     images.push_back({static_cast<uint32_t>(index), static_cast<uint32_t>(width),
                       static_cast<uint32_t>(height)});
 
@@ -206,7 +229,9 @@ LibplaceboFrameImportResult CSoftwareFrameImporter::Import(
         planeLayout.componentCount = component + 1;
     }
     if (!planeLayout.IsStructurallyValid())
+    {
       return {LibplaceboOperationStatus::UNSUPPORTED, std::nullopt};
+    }
     importedLayout.planes.push_back(planeLayout);
   }
 
@@ -248,6 +273,7 @@ LibplaceboFrameImportResult CSoftwareFrameImporter::Import(
     }
     candidate.planes.push_back(std::move(imported));
   }
+
 
   return {LibplaceboOperationStatus::SUCCESS, std::move(candidate)};
 }

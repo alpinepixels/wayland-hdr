@@ -167,8 +167,22 @@ public:
     return colorOutputStatus;
   }
 
-  void RetireFrame(const RenderFrameHandle& handle,
-                   RendererRetirementReason reason) override
+  RendererRetirementNotificationStatus retirementNotificationStatus{
+      RendererRetirementNotificationStatus::ACCEPTED};
+
+  RendererTerminalPhysicalOwnershipTransferStatus terminalTransferStatus{
+      RendererTerminalPhysicalOwnershipTransferStatus::UNSUPPORTED};
+  size_t terminalTransferCalls{0};
+
+  RendererTerminalPhysicalOwnershipTransferStatus TransferTerminalPhysicalOwnership() override
+  {
+    ++terminalTransferCalls;
+    return terminalTransferStatus;
+  }
+
+  RendererRetirementNotificationStatus RetireFrame(
+      const RenderFrameHandle& handle,
+      RendererRetirementReason reason) override
   {
     std::unique_lock lock(operationMutex);
     retirementNotifications.push_back({handle, reason});
@@ -176,6 +190,7 @@ public:
     operationCondition.notify_all();
     operationCondition.wait(
         lock, [this] { return !blockRetirement || allowRetirementReturn; });
+    return retirementNotificationStatus;
   }
 
   RendererReleaseStatus TryReleaseBuffer(const RenderFrameHandle& handle) override
@@ -1362,6 +1377,12 @@ public:
       return false;
     manager.ExecuteAuthorityRevocationFanoutUnlocked(*revocation, renderer);
 
+    // Mirror Configure(): a frame may already be RETIRING with an outstanding
+    // logical retirement notification before replacement begins. That exact
+    // notification must be acknowledged before physical release is polled.
+    if (renderer)
+      manager.DrainRendererRetirementNotifications(renderer);
+
     return manager.ReconcileRendererForReplacement(result);
   }
 
@@ -1387,6 +1408,20 @@ public:
     return manager.HasUnresolvedPhysicalOwnership();
   }
 
+  static CRenderManager::ShutdownPhysicalOwnershipScan ShutdownPhysicalOwnershipScan(
+      const CRenderManager& manager)
+  {
+    return manager.ScanShutdownPhysicalOwnershipLocked();
+  }
+
+  static CRenderManager::PhysicalOwnershipCensus PhysicalOwnershipCensus(
+      CRenderManager& manager,
+      const RendererPhysicalOwnershipCensus& rendererCensus = {})
+  {
+    std::unique_lock presentationLock(manager.m_presentlock);
+    return manager.BuildPhysicalOwnershipCensusLocked(rendererCensus);
+  }
+
   static bool DeleteRenderer(CRenderManager& manager)
   {
     return manager.DeleteRendererWithLifecycleAuthority(true);
@@ -1402,14 +1437,52 @@ public:
     return manager.IsPlaybackStartAllowed();
   }
 
-  static void EnforceTerminalDestructorPolicy(bool hasRenderer, bool hasUnresolvedOwnership)
+  static int ClassifyTerminalOwnership(
+      bool hasRenderer, const CRenderManager::PhysicalOwnershipCensus& census)
   {
-    CRenderManager::EnforceTerminalDestructorPolicy(hasRenderer, hasUnresolvedOwnership);
+    return static_cast<int>(
+        CRenderManager::ClassifyTerminalOwnership(hasRenderer, census));
   }
 
-  static bool RequiresTerminalDestructorFailure(bool hasRenderer, bool hasUnresolvedOwnership)
+  static int QuiescentTerminalOwnership()
   {
-    return CRenderManager::RequiresTerminalDestructorFailure(hasRenderer, hasUnresolvedOwnership);
+    return static_cast<int>(
+        CRenderManager::TerminalOwnershipDisposition::QUIESCENT);
+  }
+
+  static int ContainedTerminalOwnership()
+  {
+    return static_cast<int>(
+        CRenderManager::TerminalOwnershipDisposition::CONTAINED_UNRESOLVED);
+  }
+
+  static int ProcessFatalTerminalOwnership()
+  {
+    return static_cast<int>(
+        CRenderManager::TerminalOwnershipDisposition::PROCESS_FATAL);
+  }
+
+  static bool RequiresTerminalDestructorFailure(int disposition)
+  {
+    return CRenderManager::RequiresTerminalDestructorFailure(
+        static_cast<CRenderManager::TerminalOwnershipDisposition>(disposition));
+  }
+
+  static bool RequiresTerminalOwnershipTransfer(int disposition)
+  {
+    return CRenderManager::RequiresTerminalOwnershipTransfer(
+        static_cast<CRenderManager::TerminalOwnershipDisposition>(disposition));
+  }
+
+  static bool TerminalOwnershipTransferAcknowledged(
+      RendererTerminalPhysicalOwnershipTransferStatus status)
+  {
+    return CRenderManager::IsTerminalOwnershipTransferAcknowledged(status);
+  }
+
+  static bool RendererLifecycleMutationAllowed(bool isProcessThread)
+  {
+    return CRenderManager::RendererLifecycleMutationAllowed(isProcessThread);
   }
 
   static bool IsUnconfigured(const CRenderManager& manager)
@@ -1998,6 +2071,34 @@ public:
     return static_cast<int>(CRenderManager::RendererRetirementReason::SHUTDOWN);
   }
 
+  static int FrameRealizationFailedRetirementReason()
+  {
+    return static_cast<int>(
+        CRenderManager::RendererRetirementReason::FRAME_REALIZATION_FAILED);
+  }
+
+  static bool HandleRealizationResult(
+      CRenderManager& manager,
+      const RendererFrameRealizationResult& result)
+  {
+    return manager.HandleRendererFrameRealizationResult(result);
+  }
+
+  static int PresentStep(const CRenderManager& manager)
+  {
+    return static_cast<int>(manager.m_presentstep);
+  }
+
+  static int PresentIdleStep()
+  {
+    return static_cast<int>(CRenderManager::PRESENT_IDLE);
+  }
+
+  static int PresentReadyStep()
+  {
+    return static_cast<int>(CRenderManager::PRESENT_READY);
+  }
+
   static void SetNoRetirementReason(CRenderManager& manager, int index)
   {
     manager.m_slots[index].retirementReason =
@@ -2070,6 +2171,36 @@ public:
 
 };
 
+KODI::VIDEO::VideoColorPolicyResult AuthoritativeOutputPolicy(
+    CRenderManager& manager,
+    KODI::VIDEO::OutputEncoding encoding = KODI::VIDEO::OutputEncoding::PQ_BT2020)
+{
+  using namespace KODI::VIDEO;
+
+  VideoColorPolicySnapshots snapshots;
+  snapshots.hasOutputEnvironment = true;
+  snapshots.outputEnvironment.displayQuery.status =
+      DisplayCapabilityQueryStatus::AVAILABLE;
+  snapshots.outputEnvironment.rangeStatus =
+      OutputEnvironmentFactStatus::AVAILABLE;
+  snapshots.outputEnvironment.range = OutputColorRange::FULL;
+  snapshots.outputEnvironment.guiReferenceWhiteStatus =
+      OutputEnvironmentFactStatus::AVAILABLE;
+  snapshots.outputEnvironment.guiReferenceWhiteNits = 203.0F;
+  snapshots.outputEnvironment.guiReferenceWhiteProvenance =
+      GuiReferenceWhiteProvenance::USER_POLICY;
+
+  const auto published =
+      CTestRenderManagerFlushAccess::PublishColorSnapshots(manager, snapshots);
+
+  auto policy = CTestRenderManagerFlushAccess::OutputPolicy(encoding);
+  policy.rendererGeneration = published.renderer.generation;
+  policy.displayGeneration = published.display.generation;
+  policy.settingsGeneration = published.settings.generation;
+  policy.outputEnvironment = published.outputEnvironment;
+  return policy;
+}
+
 CTestRenderManagerFlushAccess::Frame AuthorizeCurrentOutputForRevocationTest(
     CRenderManager& manager, uint64_t generation)
 {
@@ -2079,7 +2210,7 @@ CTestRenderManagerFlushAccess::Frame AuthorizeCurrentOutputForRevocationTest(
   const auto frame = CTestRenderManagerFlushAccess::MakeFrame(
       1, generation, 0.0, FS_NONE, CTestRenderManagerFlushAccess::BobMethod(),
       CRenderManager::PresentationRequestType::NORMAL, CTestRenderManagerFlushAccess::SourceState(),
-      CTestRenderManagerFlushAccess::OutputPolicy());
+      AuthoritativeOutputPolicy(manager));
   EXPECT_TRUE(
       CTestRenderManagerFlushAccess::SetCurrentAndPublishOutputAuthorization(manager, frame, 1));
   CTestRenderManagerFlushAccess::DrainOutputShadow(manager);
@@ -2172,12 +2303,33 @@ Stage4APublications MakeStage4APublications(
 CTestRenderManagerFlushAccess::Frame ConfigureStage4ACurrent(CRenderManager& manager,
                                                              uint64_t sequence = 801)
 {
+  using namespace KODI::VIDEO;
+
   CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
-  static_cast<void>(CTestRenderManagerFlushAccess::PublishColorSnapshots(manager, {}));
+
+  VideoColorPolicySnapshots snapshots;
+  snapshots.hasOutputEnvironment = true;
+  snapshots.outputEnvironment.displayQuery.status = DisplayCapabilityQueryStatus::AVAILABLE;
+  snapshots.outputEnvironment.rangeStatus = OutputEnvironmentFactStatus::AVAILABLE;
+  snapshots.outputEnvironment.range = OutputColorRange::FULL;
+  snapshots.outputEnvironment.guiReferenceWhiteStatus = OutputEnvironmentFactStatus::AVAILABLE;
+  snapshots.outputEnvironment.guiReferenceWhiteNits = 203.0F;
+  snapshots.outputEnvironment.guiReferenceWhiteProvenance =
+      GuiReferenceWhiteProvenance::USER_POLICY;
+
+  const auto published =
+      CTestRenderManagerFlushAccess::PublishColorSnapshots(manager, snapshots);
+
+  auto policy = CTestRenderManagerFlushAccess::QualifiedOutputPolicy();
+  policy.rendererGeneration = published.renderer.generation;
+  policy.displayGeneration = published.display.generation;
+  policy.settingsGeneration = published.settings.generation;
+  policy.outputEnvironment = published.outputEnvironment;
+
   const auto frame = CTestRenderManagerFlushAccess::MakeFrame(
       1, sequence, 0.0, FS_NONE, CTestRenderManagerFlushAccess::BobMethod(),
-      CRenderManager::PresentationRequestType::NORMAL, CTestRenderManagerFlushAccess::SourceState(),
-      CTestRenderManagerFlushAccess::QualifiedOutputPolicy());
+      CRenderManager::PresentationRequestType::NORMAL,
+      CTestRenderManagerFlushAccess::SourceState(), policy);
   CTestRenderManagerFlushAccess::SetCurrent(manager, frame);
   return frame;
 }
@@ -2924,6 +3076,61 @@ TEST(TestRenderManagerReconfigure, RetiresAllLogicalOwnersBeforeReplacement)
   CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
 }
 
+TEST(TestRenderManagerReconfigure,
+     PendingRetirementNotificationCompletesThroughExactReplacementRelease)
+{
+  CDVDClock clock;
+  CTestRenderMsg playerPort;
+  CRenderManager manager(clock, &playerPort);
+  CTestSubmissionRenderer renderer(
+      RendererSubmissionStatus::ACCEPTED,
+      RendererSubmissionCapacity::AVAILABLE,
+      RendererSubmissionDisposition::BACKEND_RETAINED);
+
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer));
+
+  const auto frame = CTestRenderManagerFlushAccess::MakeFrame(
+      1, 74, 0.0, FS_NONE,
+      CTestRenderManagerFlushAccess::SingleMethod(),
+      CRenderManager::PresentationRequestType::NORMAL,
+      CTestRenderManagerFlushAccess::SourceState(), {},
+      RendererSubmissionDisposition::BACKEND_RETAINED);
+
+  CTestRenderManagerFlushAccess::SetCurrent(manager, frame);
+
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::RetirePresentation(
+      manager, frame, RendererRetirementReason::SUBMISSION_REJECTED));
+
+  ASSERT_TRUE(
+      CTestRenderManagerFlushAccess::IsRetiring(manager, frame.handle));
+  ASSERT_TRUE(
+      CTestRenderManagerFlushAccess::RetirementNotificationPending(
+          manager, frame.handle));
+  EXPECT_TRUE(renderer.retirementNotifications.empty());
+  EXPECT_TRUE(renderer.releasedHandles.empty());
+
+  // A truthful flush supplies no synthetic terminal-completion evidence.
+  // Replacement must finish the existing exact retirement handshake while
+  // this renderer lifetime is still alive.
+  RendererFlushResult noCompletionEvidence;
+  EXPECT_TRUE(
+      CTestRenderManagerFlushAccess::ReconcileForReplacement(
+          manager, noCompletionEvidence));
+
+  ASSERT_EQ(renderer.retirementNotifications.size(), 1U);
+  EXPECT_EQ(renderer.retirementNotifications[0].handle, frame.handle);
+
+  ASSERT_EQ(renderer.releasedHandles.size(), 1U);
+  EXPECT_EQ(renderer.releasedHandles[0], frame.handle);
+
+  EXPECT_TRUE(
+      CTestRenderManagerFlushAccess::IsFree(manager, frame.handle.index));
+  EXPECT_EQ(CTestRenderManagerFlushAccess::CountTransient(manager), 0);
+
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr));
+}
+
 TEST(TestRenderManagerConfigure, MetadataOnlyDifferenceUsesExistingRenderer)
 {
   CDVDClock clock;
@@ -3330,6 +3537,11 @@ TEST(TestRenderManagerColorState, SuccessfulSubmissionBindsExactOwnedSourceState
   CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer);
 
   VideoPicture picture;
+  picture.sourceScanState =
+      KODI::VIDEO::MakeVideoSourceScanStateFromFrame(false, false);
+  picture.executionScanState =
+      KODI::VIDEO::MakeVideoExecutionScanStateFromSource(
+          picture.sourceScanState);
   picture.identity = {1, 7, 1};
   picture.sourceColorState = CTestRenderManagerFlushAccess::SourceState(
       KODI::VIDEO::VideoSourceClassification::HDR10);
@@ -3415,6 +3627,11 @@ TEST(TestRenderManagerColorTransport, DirectHdr10UsesOrdinarySubmissionRegardles
   CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer);
 
   VideoPicture picture;
+  picture.sourceScanState =
+      KODI::VIDEO::MakeVideoSourceScanStateFromFrame(false, false);
+  picture.executionScanState =
+      KODI::VIDEO::MakeVideoExecutionScanStateFromSource(
+          picture.sourceScanState);
   picture.identity = {1, 401, 1};
   picture.sourceColorState = CTestRenderManagerFlushAccess::SourceState(
       KODI::VIDEO::VideoSourceClassification::HDR10);
@@ -3460,6 +3677,11 @@ TEST(TestRenderManagerColorTransport, UnknownProgressiveSourceUsesOrdinaryFallba
   CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer);
 
   VideoPicture picture;
+  picture.sourceScanState =
+      KODI::VIDEO::MakeVideoSourceScanStateFromFrame(false, false);
+  picture.executionScanState =
+      KODI::VIDEO::MakeVideoExecutionScanStateFromSource(
+          picture.sourceScanState);
   picture.identity = {1, 405, 1};
   picture.sourceColorState.classification =
       KODI::VIDEO::VideoSourceClassification::UNKNOWN;
@@ -3514,6 +3736,11 @@ TEST(TestRenderManagerColorTransport, QualifiedDispositionUsesQualifiedSubmissio
   CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer);
 
   VideoPicture picture;
+  picture.sourceScanState =
+      KODI::VIDEO::MakeVideoSourceScanStateFromFrame(false, false);
+  picture.executionScanState =
+      KODI::VIDEO::MakeVideoExecutionScanStateFromSource(
+          picture.sourceScanState);
   picture.identity = {1, 402, 1};
   picture.sourceColorState = CTestRenderManagerFlushAccess::SourceState(
       KODI::VIDEO::VideoSourceClassification::HDR10);
@@ -3641,6 +3868,11 @@ TEST(TestRenderManagerColorTransport, QualifiedAdmissionRejectsBeforeLegacyOrBac
   CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer);
 
   VideoPicture picture;
+  picture.sourceScanState =
+      KODI::VIDEO::MakeVideoSourceScanStateFromFrame(false, false);
+  picture.executionScanState =
+      KODI::VIDEO::MakeVideoExecutionScanStateFromSource(
+          picture.sourceScanState);
   picture.identity = {1, 406, 1};
   picture.sourceColorState = CTestRenderManagerFlushAccess::SourceState(
       KODI::VIDEO::VideoSourceClassification::HDR10);
@@ -3683,6 +3915,11 @@ TEST(TestRenderManagerColorTransport, QualifiedSignalRejectionStopsBeforeBackend
   CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer);
 
   VideoPicture picture;
+  picture.sourceScanState =
+      KODI::VIDEO::MakeVideoSourceScanStateFromFrame(false, false);
+  picture.executionScanState =
+      KODI::VIDEO::MakeVideoExecutionScanStateFromSource(
+          picture.sourceScanState);
   picture.identity = {1, 403, 1};
   picture.sourceColorState = CTestRenderManagerFlushAccess::SourceState(
       KODI::VIDEO::VideoSourceClassification::HDR10);
@@ -3726,6 +3963,11 @@ TEST(TestRenderManagerColorTransport, RejectAndInconsistentOutcomesStopBeforeBac
   CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer);
 
   VideoPicture picture;
+  picture.sourceScanState =
+      KODI::VIDEO::MakeVideoSourceScanStateFromFrame(false, false);
+  picture.executionScanState =
+      KODI::VIDEO::MakeVideoExecutionScanStateFromSource(
+          picture.sourceScanState);
   picture.identity = {1, 403, 1};
   picture.sourceColorState = CTestRenderManagerFlushAccess::SourceState();
   auto policy = manager.ResolveColorPolicy(picture);
@@ -3762,6 +4004,14 @@ TEST(TestRenderManagerColorTransport, RejectAndInconsistentOutcomesStopBeforeBac
   picture.sourceColorState.encoding = {
       AVCOL_PRI_BT2020, AVCOL_TRC_SMPTE2084, AVCOL_SPC_BT2020_NCL,
       KODI::VIDEO::VideoColorRange::LIMITED, AVCHROMA_LOC_LEFT};
+  // This subcase intentionally exercises the progressive-only generic
+  // qualified-execution transport boundary. Legacy DVP flags are no longer
+  // scan authority; make the interlaced execution state explicit.
+  picture.sourceScanState =
+      KODI::VIDEO::MakeVideoSourceScanStateFromFrame(true, false);
+  picture.executionScanState =
+      KODI::VIDEO::MakeVideoExecutionScanStateFromSource(
+          picture.sourceScanState);
   picture.iFlags = DVP_FLAG_INTERLACED;
   policy = manager.ResolveColorPolicy(picture);
   policy.disposition = KODI::VIDEO::PolicyDisposition::SUPPORTED;
@@ -3803,6 +4053,11 @@ TEST(TestRenderManagerColorState, AlternatingHdr10PlusPayloadsPreserveRendererAn
     picture.identity = {1, sequence, 1};
     picture.iWidth = 1920;
     picture.iHeight = 1080;
+    picture.sourceScanState =
+        KODI::VIDEO::MakeVideoSourceScanStateFromFrame(false, false);
+    picture.executionScanState =
+        KODI::VIDEO::MakeVideoExecutionScanStateFromSource(
+            picture.sourceScanState);
     picture.sourceColorState = CTestRenderManagerFlushAccess::SourceState(
         KODI::VIDEO::VideoSourceClassification::HDR10_PLUS);
     picture.sourceColorState.encoding.primaries = AVCOL_PRI_BT2020;
@@ -3951,6 +4206,11 @@ TEST(TestRenderManagerColorPolicySnapshots, RendererChangeRejectsStalePolicyAndR
   ASSERT_NE(executionGeneration, 0U);
 
   VideoPicture picture;
+  picture.sourceScanState =
+      KODI::VIDEO::MakeVideoSourceScanStateFromFrame(false, false);
+  picture.executionScanState =
+      KODI::VIDEO::MakeVideoExecutionScanStateFromSource(
+          picture.sourceScanState);
   picture.identity = {1, 301, 1};
   picture.sourceColorState = CTestRenderManagerFlushAccess::SourceState(
       KODI::VIDEO::VideoSourceClassification::SDR);
@@ -4024,6 +4284,11 @@ TEST(TestRenderManagerColorPolicySnapshots, RendererCapabilitiesUseStateAuthorit
   CTestRenderManagerFlushAccess::ConfigurePool(manager, 3);
 
   VideoPicture picture;
+  picture.sourceScanState =
+      KODI::VIDEO::MakeVideoSourceScanStateFromFrame(false, false);
+  picture.executionScanState =
+      KODI::VIDEO::MakeVideoExecutionScanStateFromSource(
+          picture.sourceScanState);
   picture.identity = {1, 305, 1};
   picture.sourceColorState = CTestRenderManagerFlushAccess::SourceState(
       KODI::VIDEO::VideoSourceClassification::SDR);
@@ -4094,6 +4359,11 @@ TEST(TestRenderManagerColorPolicySnapshots, IdenticalPublicationDoesNotRejectAdm
   CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer);
 
   VideoPicture picture;
+  picture.sourceScanState =
+      KODI::VIDEO::MakeVideoSourceScanStateFromFrame(false, false);
+  picture.executionScanState =
+      KODI::VIDEO::MakeVideoExecutionScanStateFromSource(
+          picture.sourceScanState);
   picture.identity = {1, 311, 1};
   picture.sourceColorState = CTestRenderManagerFlushAccess::SourceState(
       KODI::VIDEO::VideoSourceClassification::SDR);
@@ -4334,6 +4604,11 @@ TEST(TestRenderManagerPolicyInputRevocation, SupersededComputedPolicyIsRejected1
         KODI::VIDEO::SourceImportCapability::PROGRESSIVE_IMPORTABLE;
     CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer);
     VideoPicture oldPicture;
+    oldPicture.sourceScanState =
+        KODI::VIDEO::MakeVideoSourceScanStateFromFrame(false, false);
+    oldPicture.executionScanState =
+        KODI::VIDEO::MakeVideoExecutionScanStateFromSource(
+            oldPicture.sourceScanState);
     oldPicture.identity = {1, static_cast<uint64_t>(2000 + iteration * 2), 1};
     oldPicture.sourceColorState = CTestRenderManagerFlushAccess::SourceState(
         KODI::VIDEO::VideoSourceClassification::SDR);
@@ -4352,6 +4627,11 @@ TEST(TestRenderManagerPolicyInputRevocation, SupersededComputedPolicyIsRejected1
                   .result,
               CRenderManager::PictureSubmissionResult::STALE_COLOR_POLICY);
     VideoPicture newerPicture;
+    newerPicture.sourceScanState =
+        KODI::VIDEO::MakeVideoSourceScanStateFromFrame(false, false);
+    newerPicture.executionScanState =
+        KODI::VIDEO::MakeVideoExecutionScanStateFromSource(
+            newerPicture.sourceScanState);
     newerPicture.identity = oldPicture.identity;
     newerPicture.identity.sequence++;
     newerPicture.sourceColorState = oldPicture.sourceColorState;
@@ -4699,13 +4979,16 @@ TEST(TestRenderManagerFlush, PhysicalReconciliationDoesNotRepeatLogicalRevocatio
                                    RendererSubmissionDisposition::BACKEND_RETAINED);
   CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer);
   CTestRenderManagerFlushAccess::SetOutputPreparation(
-      manager, CTestRenderManagerFlushAccess::OutputPreparation());
+      manager,
+      CTestRenderManagerFlushAccess::OutputPreparation(
+          KODI::VIDEO::OutputEncoding::SDR_BT709));
 
   const auto frame = CTestRenderManagerFlushAccess::MakeFrame(
       1, 14, 0.0, FS_NONE, CTestRenderManagerFlushAccess::SingleMethod(),
       CRenderManager::PresentationRequestType::NORMAL,
       CTestRenderManagerFlushAccess::SourceState(),
-      CTestRenderManagerFlushAccess::OutputPolicy(),
+      CTestRenderManagerFlushAccess::OutputPolicy(
+          KODI::VIDEO::OutputEncoding::SDR_BT709),
       RendererSubmissionDisposition::BACKEND_RETAINED);
 
   ASSERT_TRUE(
@@ -4794,6 +5077,96 @@ TEST(TestRenderManagerFlush, FlushCompletionBeforeRetirementNotificationIsRetain
   manager.FrameMove();
   EXPECT_EQ(renderer.retirementNotifications.size(), 1U);
   EXPECT_TRUE(renderer.releasedHandles.empty());
+
+  CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
+}
+
+TEST(TestRenderManagerFlush, StaleRetirementAcknowledgementRemainsPending)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestSubmissionRenderer renderer(
+      RendererSubmissionStatus::ACCEPTED,
+      RendererSubmissionCapacity::AVAILABLE,
+      RendererSubmissionDisposition::BACKEND_RETAINED);
+  renderer.retirementNotificationStatus =
+      RendererRetirementNotificationStatus::STALE_HANDLE;
+
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer));
+
+  const auto frame = CTestRenderManagerFlushAccess::MakeFrame(1, 4671);
+  CTestRenderManagerFlushAccess::SetCurrent(manager, frame);
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::RetirePresentation(
+      manager, frame, RendererRetirementReason::PRESENTATION_RESET));
+
+  CTestRenderManagerFlushAccess::DrainRetirements(manager, &renderer);
+
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsRetiring(manager, frame.handle));
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::RetirementNotificationPending(
+      manager, frame.handle));
+  ASSERT_EQ(renderer.retirementNotifications.size(), 1U);
+  EXPECT_EQ(renderer.retirementNotifications[0].handle, frame.handle);
+
+  CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
+}
+
+TEST(TestRenderManagerFlush, MissingRetirementAcknowledgementRemainsPending)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestSubmissionRenderer renderer(
+      RendererSubmissionStatus::ACCEPTED,
+      RendererSubmissionCapacity::AVAILABLE,
+      RendererSubmissionDisposition::BACKEND_RETAINED);
+  renderer.retirementNotificationStatus =
+      RendererRetirementNotificationStatus::MISSING_HANDLE;
+
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer));
+
+  const auto frame = CTestRenderManagerFlushAccess::MakeFrame(1, 4672);
+  CTestRenderManagerFlushAccess::SetCurrent(manager, frame);
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::RetirePresentation(
+      manager, frame, RendererRetirementReason::PRESENTATION_RESET));
+
+  CTestRenderManagerFlushAccess::DrainRetirements(manager, &renderer);
+
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsRetiring(manager, frame.handle));
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::RetirementNotificationPending(
+      manager, frame.handle));
+  ASSERT_EQ(renderer.retirementNotifications.size(), 1U);
+  EXPECT_EQ(renderer.retirementNotifications[0].handle, frame.handle);
+
+  CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
+}
+
+TEST(TestRenderManagerFlush, ContextUnavailableRetirementAcknowledgementRemainsPending)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestSubmissionRenderer renderer(
+      RendererSubmissionStatus::ACCEPTED,
+      RendererSubmissionCapacity::AVAILABLE,
+      RendererSubmissionDisposition::BACKEND_RETAINED);
+  renderer.retirementNotificationStatus =
+      RendererRetirementNotificationStatus::CONTEXT_UNAVAILABLE;
+
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer));
+
+  const auto frame = CTestRenderManagerFlushAccess::MakeFrame(1, 4673);
+  CTestRenderManagerFlushAccess::SetCurrent(manager, frame);
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::RetirePresentation(
+      manager, frame, RendererRetirementReason::PRESENTATION_RESET));
+
+  CTestRenderManagerFlushAccess::DrainRetirements(manager, &renderer);
+
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsRetiring(manager, frame.handle));
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::RetirementNotificationPending(
+      manager, frame.handle));
+  ASSERT_EQ(renderer.retirementNotifications.size(), 1U);
+  EXPECT_EQ(renderer.retirementNotifications[0].handle, frame.handle);
 
   CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
 }
@@ -5449,6 +5822,165 @@ TEST(TestRenderManagerFlush, CompletionForStaleGenerationDoesNotReleaseCurrentOw
   EXPECT_EQ(CTestRenderManagerFlushAccess::CountTransient(manager), 0);
 }
 
+
+TEST(TestRenderManagerRealization, ExactCurrentPreGpuFailureRetiresWithoutFreeingBackend)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+
+  auto current = CTestRenderManagerFlushAccess::MakeFrame(1, 601);
+  current.submissionDisposition = RendererSubmissionDisposition::BACKEND_RETAINED;
+  CTestRenderManagerFlushAccess::SetCurrent(manager, current);
+
+  auto queued = CTestRenderManagerFlushAccess::MakeFrame(2, 602);
+  queued.submissionDisposition = RendererSubmissionDisposition::BACKEND_RETAINED;
+  CTestRenderManagerFlushAccess::SetQueued(manager, queued);
+
+  const auto result = RendererFrameRealizationResult::PreGpuFailure(
+      current.handle, current.identity,
+      RendererFrameRealizationFailureReason::IMPORT_FAILED);
+
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::HandleRealizationResult(manager, result));
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsRetiring(manager, current.handle));
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::RetirementNotificationPending(manager, current.handle));
+  EXPECT_EQ(CTestRenderManagerFlushAccess::BackendHandle(manager, current.handle.index),
+            current.handle);
+  EXPECT_EQ(CTestRenderManagerFlushAccess::RetirementReason(manager, current.handle.index),
+            CTestRenderManagerFlushAccess::FrameRealizationFailedRetirementReason());
+  EXPECT_EQ(CTestRenderManagerFlushAccess::PresentStep(manager),
+            CTestRenderManagerFlushAccess::PresentReadyStep());
+}
+
+TEST(TestRenderManagerRealization, ExactFailureWithoutQueuedSuccessorReturnsSchedulerIdle)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 3);
+
+  auto current = CTestRenderManagerFlushAccess::MakeFrame(1, 611);
+  current.submissionDisposition = RendererSubmissionDisposition::BACKEND_RETAINED;
+  CTestRenderManagerFlushAccess::SetCurrent(manager, current);
+
+  const auto result = RendererFrameRealizationResult::PreGpuFailure(
+      current.handle, current.identity,
+      RendererFrameRealizationFailureReason::UNSUPPORTED_SOURCE);
+
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::HandleRealizationResult(manager, result));
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsRetiring(manager, current.handle));
+  EXPECT_EQ(CTestRenderManagerFlushAccess::PresentStep(manager),
+            CTestRenderManagerFlushAccess::PresentIdleStep());
+}
+
+TEST(TestRenderManagerRealization, StaleGenerationCannotRetireReusedCurrentSlot)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 3);
+
+  auto current = CTestRenderManagerFlushAccess::MakeFrame(1, 622);
+  current.submissionDisposition = RendererSubmissionDisposition::BACKEND_RETAINED;
+  CTestRenderManagerFlushAccess::SetCurrent(manager, current);
+
+  auto stale = CTestRenderManagerFlushAccess::MakeFrame(1, 621);
+  const auto result = RendererFrameRealizationResult::PreGpuFailure(
+      stale.handle, stale.identity,
+      RendererFrameRealizationFailureReason::IMPORT_FAILED);
+
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::HandleRealizationResult(manager, result));
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsCurrent(manager, current.handle));
+  EXPECT_EQ(CTestRenderManagerFlushAccess::RetirementReason(manager, current.handle.index),
+            CTestRenderManagerFlushAccess::NoRetirementReason());
+}
+
+TEST(TestRenderManagerRealization, IdentityMismatchCannotRetireExactHandle)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 3);
+
+  auto current = CTestRenderManagerFlushAccess::MakeFrame(1, 631);
+  current.submissionDisposition = RendererSubmissionDisposition::BACKEND_RETAINED;
+  CTestRenderManagerFlushAccess::SetCurrent(manager, current);
+
+  auto wrongIdentity = current.identity;
+  ++wrongIdentity.sequence;
+  const auto result = RendererFrameRealizationResult::PreGpuFailure(
+      current.handle, wrongIdentity,
+      RendererFrameRealizationFailureReason::IMPORTED_LAYOUT_INVALID);
+
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::HandleRealizationResult(manager, result));
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsCurrent(manager, current.handle));
+}
+
+TEST(TestRenderManagerRealization, NoReportPreservesCurrentPresentation)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 3);
+
+  auto current = CTestRenderManagerFlushAccess::MakeFrame(1, 641);
+  current.submissionDisposition = RendererSubmissionDisposition::BACKEND_RETAINED;
+  CTestRenderManagerFlushAccess::SetCurrent(manager, current);
+
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::HandleRealizationResult(manager, {}));
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsCurrent(manager, current.handle));
+}
+
+TEST(TestRenderManagerRealization, DuplicateFailureCannotRetireOrNotifyTwice)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 3);
+
+  auto current = CTestRenderManagerFlushAccess::MakeFrame(1, 651);
+  current.submissionDisposition = RendererSubmissionDisposition::BACKEND_RETAINED;
+  CTestRenderManagerFlushAccess::SetCurrent(manager, current);
+
+  const auto result = RendererFrameRealizationResult::PreGpuFailure(
+      current.handle, current.identity,
+      RendererFrameRealizationFailureReason::IMPORT_PUBLICATION_FAILED);
+
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::HandleRealizationResult(manager, result));
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::RetirementNotificationPending(manager, current.handle));
+
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::HandleRealizationResult(manager, result));
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::RetirementNotificationPending(manager, current.handle));
+  EXPECT_EQ(CTestRenderManagerFlushAccess::RetirementReason(manager, current.handle.index),
+            CTestRenderManagerFlushAccess::FrameRealizationFailedRetirementReason());
+}
+
+TEST(TestRenderManagerRealization, AllProducerReasonsUseSameOwnershipRetirement)
+{
+  const std::array<RendererFrameRealizationFailureReason, 4> reasons{
+      RendererFrameRealizationFailureReason::UNSUPPORTED_SOURCE,
+      RendererFrameRealizationFailureReason::IMPORT_FAILED,
+      RendererFrameRealizationFailureReason::IMPORTED_LAYOUT_INVALID,
+      RendererFrameRealizationFailureReason::IMPORT_PUBLICATION_FAILED};
+
+  uint64_t generation = 661;
+  for (const auto reason : reasons)
+  {
+    CDVDClock clock;
+    CRenderManager manager(clock, nullptr);
+    CTestRenderManagerFlushAccess::ConfigurePool(manager, 3);
+
+    auto current = CTestRenderManagerFlushAccess::MakeFrame(1, generation++);
+    current.submissionDisposition = RendererSubmissionDisposition::BACKEND_RETAINED;
+    CTestRenderManagerFlushAccess::SetCurrent(manager, current);
+
+    const auto result =
+        RendererFrameRealizationResult::PreGpuFailure(current.handle, current.identity, reason);
+
+    EXPECT_TRUE(CTestRenderManagerFlushAccess::HandleRealizationResult(manager, result));
+    EXPECT_TRUE(CTestRenderManagerFlushAccess::IsRetiring(manager, current.handle));
+    EXPECT_EQ(CTestRenderManagerFlushAccess::RetirementReason(manager, current.handle.index),
+              CTestRenderManagerFlushAccess::FrameRealizationFailedRetirementReason());
+    EXPECT_EQ(CTestRenderManagerFlushAccess::BackendHandle(manager, current.handle.index),
+              current.handle);
+  }
+}
+
 TEST(TestRenderManagerShutdown, BoundedPollingCompletesBeforeRendererDeletion)
 {
   CDVDClock clock;
@@ -5457,6 +5989,13 @@ TEST(TestRenderManagerShutdown, BoundedPollingCompletesBeforeRendererDeletion)
       RendererSubmissionStatus::ACCEPTED,
       RendererSubmissionCapacity::AVAILABLE,
       RendererSubmissionDisposition::BACKEND_RETAINED);
+  // ReconcileRendererShutdown now performs the normal generation-qualified
+  // TryReleaseBuffer handshake after each non-terminal flush. Keep this
+  // legacy test focused on bounded flush polling by holding physical release
+  // pending until its existing third-flush RELEASED disposition arrives.
+  renderer->releaseStatuses = {
+      RendererReleaseStatus::PENDING,
+      RendererReleaseStatus::PENDING};
   CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
   ASSERT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, renderer));
   const auto frame = CTestRenderManagerFlushAccess::MakeFrame(1, 101);
@@ -5483,6 +6022,72 @@ TEST(TestRenderManagerShutdown, BoundedPollingCompletesBeforeRendererDeletion)
   EXPECT_EQ(waits, 2);
   EXPECT_FALSE(CTestRenderManagerFlushAccess::HasUnresolvedPhysicalOwnership(manager));
   EXPECT_TRUE(CTestRenderManagerFlushAccess::DeleteRenderer(manager));
+}
+
+TEST(TestRenderManagerShutdown,
+     ShutdownRetriesGenerationQualifiedTerminalRelease)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestSubmissionRenderer renderer(
+      RendererSubmissionStatus::ACCEPTED,
+      RendererSubmissionCapacity::AVAILABLE,
+      RendererSubmissionDisposition::BACKEND_RETAINED);
+
+  renderer.releaseStatuses = {
+      RendererReleaseStatus::PENDING,
+      RendererReleaseStatus::RELEASED};
+
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+  ASSERT_TRUE(
+      CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer));
+
+  const auto frame = CTestRenderManagerFlushAccess::MakeFrame(
+      1, 105, 0.0, FS_NONE,
+      CTestRenderManagerFlushAccess::SingleMethod(),
+      CRenderManager::PresentationRequestType::NORMAL,
+      CTestRenderManagerFlushAccess::SourceState(), {},
+      RendererSubmissionDisposition::BACKEND_RETAINED);
+
+  CTestRenderManagerFlushAccess::SetCurrent(manager, frame);
+
+  size_t flushAttempts = 0;
+  size_t waits = 0;
+
+  const bool complete = CTestRenderManagerFlushAccess::ReconcileShutdown(
+      manager, 3,
+      [&]()
+      {
+        ++flushAttempts;
+        return RendererFlushResult{};
+      },
+      [&]()
+      {
+        ++waits;
+        return true;
+      });
+
+  EXPECT_TRUE(complete);
+  EXPECT_EQ(flushAttempts, 2U);
+  EXPECT_EQ(waits, 1U);
+
+  ASSERT_EQ(renderer.retirementNotifications.size(), 1U);
+  EXPECT_EQ(renderer.retirementNotifications[0].handle, frame.handle);
+  EXPECT_EQ(renderer.retirementNotifications[0].reason,
+            RendererRetirementReason::SHUTDOWN);
+
+  ASSERT_EQ(renderer.releasedHandles.size(), 2U);
+  EXPECT_EQ(renderer.releasedHandles[0], frame.handle);
+  EXPECT_EQ(renderer.releasedHandles[1], frame.handle);
+
+  EXPECT_TRUE(
+      CTestRenderManagerFlushAccess::IsFree(
+          manager, frame.handle.index));
+  EXPECT_FALSE(
+      CTestRenderManagerFlushAccess::HasUnresolvedPhysicalOwnership(
+          manager));
+
+  CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
 }
 
 TEST(TestRenderManagerShutdown,
@@ -5711,13 +6316,259 @@ TEST(TestRenderManagerShutdown, TimeoutBlocksSubsequentPlaybackStart)
   EXPECT_TRUE(CTestRenderManagerFlushAccess::IsRetiring(manager, frame.handle));
 }
 
-TEST(TestRenderManagerShutdown, TerminalDestructorPolicyIsFailFast)
+TEST(TestRenderManagerShutdown, TerminalOwnershipClassificationIsTypedAndFailClosed)
 {
-  EXPECT_NO_FATAL_FAILURE(
-      CTestRenderManagerFlushAccess::EnforceTerminalDestructorPolicy(false, true));
-  EXPECT_NO_FATAL_FAILURE(
-      CTestRenderManagerFlushAccess::EnforceTerminalDestructorPolicy(true, false));
-  EXPECT_TRUE(CTestRenderManagerFlushAccess::RequiresTerminalDestructorFailure(true, true));
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 3);
+
+  RendererPhysicalOwnershipCensus renderer;
+  renderer.supported = true;
+  renderer.available = true;
+
+  const auto quiescent =
+      CTestRenderManagerFlushAccess::PhysicalOwnershipCensus(manager, renderer);
+  const int quiescentDisposition =
+      CTestRenderManagerFlushAccess::ClassifyTerminalOwnership(true, quiescent);
+  EXPECT_EQ(quiescentDisposition,
+            CTestRenderManagerFlushAccess::QuiescentTerminalOwnership());
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::RequiresTerminalDestructorFailure(
+      quiescentDisposition));
+
+  renderer.completion.present = true;
+  renderer.completion.contained = 1;
+  const auto rendererOnly =
+      CTestRenderManagerFlushAccess::PhysicalOwnershipCensus(manager, renderer);
+  const int rendererOnlyDisposition =
+      CTestRenderManagerFlushAccess::ClassifyTerminalOwnership(true, rendererOnly);
+  EXPECT_EQ(rendererOnlyDisposition,
+            CTestRenderManagerFlushAccess::ProcessFatalTerminalOwnership());
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::RequiresTerminalDestructorFailure(
+      rendererOnlyDisposition));
+}
+
+TEST(TestRenderManagerShutdown, ExactContainedLifetimeIsClassifiedButStillFailFast)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 3);
+
+  auto retained = CTestRenderManagerFlushAccess::MakeFrame(1, 471);
+  retained.submissionDisposition =
+      RendererSubmissionDisposition::BACKEND_RETAINED;
+  CTestRenderManagerFlushAccess::SetRetiring(manager, retained);
+
+  RendererPhysicalOwnershipCensus renderer;
+  renderer.supported = true;
+  renderer.available = true;
+  renderer.completion.present = true;
+  renderer.completion.contained = 1;
+  renderer.slots.emplace_back();
+  auto& rendererSlot = renderer.slots.back();
+  rendererSlot.slotIndex = retained.handle.index;
+  rendererSlot.slotGeneration = retained.handle.generation;
+  rendererSlot.presentationIdentity = retained.identity;
+  rendererSlot.primaryHandle = retained.handle;
+
+  const auto census =
+      CTestRenderManagerFlushAccess::PhysicalOwnershipCensus(manager, renderer);
+  const int disposition =
+      CTestRenderManagerFlushAccess::ClassifyTerminalOwnership(true, census);
+
+  EXPECT_EQ(disposition,
+            CTestRenderManagerFlushAccess::ContainedTerminalOwnership());
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::RequiresTerminalDestructorFailure(
+      disposition));
+  EXPECT_TRUE(
+      CTestRenderManagerFlushAccess::HasUnresolvedPhysicalOwnership(manager));
+  EXPECT_EQ(
+      CTestRenderManagerFlushAccess::BackendHandle(manager, retained.handle.index),
+      retained.handle);
+}
+
+
+TEST(TestRenderManagerShutdown, ContainedUnresolvedTransferredAllowsRendererDeletion)
+{
+  const int contained = CTestRenderManagerFlushAccess::ContainedTerminalOwnership();
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::RequiresTerminalOwnershipTransfer(contained));
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::TerminalOwnershipTransferAcknowledged(
+      RendererTerminalPhysicalOwnershipTransferStatus::TRANSFERRED));
+}
+
+TEST(TestRenderManagerShutdown, ContainedUnresolvedAlreadyTransferredAllowsRendererDeletion)
+{
+  const int contained = CTestRenderManagerFlushAccess::ContainedTerminalOwnership();
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::RequiresTerminalOwnershipTransfer(contained));
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::TerminalOwnershipTransferAcknowledged(
+      RendererTerminalPhysicalOwnershipTransferStatus::ALREADY_TRANSFERRED));
+}
+
+TEST(TestRenderManagerShutdown, ContainedUnresolvedNotRequiredRemainsFatal)
+{
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::TerminalOwnershipTransferAcknowledged(
+      RendererTerminalPhysicalOwnershipTransferStatus::NOT_REQUIRED));
+}
+
+TEST(TestRenderManagerShutdown, ContainedUnresolvedUnsupportedRemainsFatal)
+{
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::TerminalOwnershipTransferAcknowledged(
+      RendererTerminalPhysicalOwnershipTransferStatus::UNSUPPORTED));
+}
+
+TEST(TestRenderManagerShutdown, ContainedUnresolvedStaleContextRemainsFatal)
+{
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::TerminalOwnershipTransferAcknowledged(
+      RendererTerminalPhysicalOwnershipTransferStatus::STALE_CONTEXT));
+}
+
+TEST(TestRenderManagerShutdown, ContainedUnresolvedContextUnavailableRemainsFatal)
+{
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::TerminalOwnershipTransferAcknowledged(
+      RendererTerminalPhysicalOwnershipTransferStatus::CONTEXT_UNAVAILABLE));
+}
+
+TEST(TestRenderManagerShutdown, ContainedUnresolvedRetentionRejectedRemainsFatal)
+{
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::TerminalOwnershipTransferAcknowledged(
+      RendererTerminalPhysicalOwnershipTransferStatus::RETENTION_REJECTED));
+}
+
+TEST(TestRenderManagerShutdown, ContainedUnresolvedBackendErrorRemainsFatal)
+{
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::TerminalOwnershipTransferAcknowledged(
+      RendererTerminalPhysicalOwnershipTransferStatus::BACKEND_ERROR));
+}
+
+TEST(TestRenderManagerShutdown, ProcessFatalNeverUsesTerminalTransferAsEscape)
+{
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::RequiresTerminalOwnershipTransfer(
+      CTestRenderManagerFlushAccess::ProcessFatalTerminalOwnership()));
+}
+
+TEST(TestRenderManagerShutdown, QuiescentDestructorDoesNotRequireTerminalTransfer)
+{
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::RequiresTerminalOwnershipTransfer(
+      CTestRenderManagerFlushAccess::QuiescentTerminalOwnership()));
+}
+
+TEST(TestRenderManagerShutdown, WrongLifecycleThreadRemainsFatalBeforeContainedTransfer)
+{
+  CTestSubmissionRenderer renderer(RendererSubmissionStatus::ACCEPTED,
+                                   RendererSubmissionCapacity::AVAILABLE);
+  renderer.terminalTransferStatus =
+      RendererTerminalPhysicalOwnershipTransferStatus::TRANSFERRED;
+
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::RendererLifecycleMutationAllowed(false));
+  EXPECT_EQ(renderer.terminalTransferCalls, 0U);
+}
+
+TEST(TestRenderManagerShutdown, TransferIsCalledExactlyOnceForContainedUnresolved)
+{
+  CTestSubmissionRenderer renderer(RendererSubmissionStatus::ACCEPTED,
+                                   RendererSubmissionCapacity::AVAILABLE);
+  renderer.terminalTransferStatus =
+      RendererTerminalPhysicalOwnershipTransferStatus::TRANSFERRED;
+
+  const int contained = CTestRenderManagerFlushAccess::ContainedTerminalOwnership();
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::RequiresTerminalOwnershipTransfer(contained));
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::RendererLifecycleMutationAllowed(true));
+
+  const auto status = renderer.TransferTerminalPhysicalOwnership();
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::TerminalOwnershipTransferAcknowledged(status));
+  EXPECT_EQ(renderer.terminalTransferCalls, 1U);
+}
+
+TEST(TestRenderManagerShutdown, P1_1AContainedClassificationRemainsUnchanged)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 3);
+
+  auto retained = CTestRenderManagerFlushAccess::MakeFrame(1, 491);
+  retained.submissionDisposition = RendererSubmissionDisposition::BACKEND_RETAINED;
+  CTestRenderManagerFlushAccess::SetRetiring(manager, retained);
+
+  RendererPhysicalOwnershipCensus renderer;
+  renderer.supported = true;
+  renderer.available = true;
+  renderer.completion.present = true;
+  renderer.completion.contained = 1;
+  renderer.slots.emplace_back();
+  auto& rendererSlot = renderer.slots.back();
+  rendererSlot.slotIndex = retained.handle.index;
+  rendererSlot.slotGeneration = retained.handle.generation;
+  rendererSlot.presentationIdentity = retained.identity;
+  rendererSlot.primaryHandle = retained.handle;
+
+  const auto census =
+      CTestRenderManagerFlushAccess::PhysicalOwnershipCensus(manager, renderer);
+  const int disposition =
+      CTestRenderManagerFlushAccess::ClassifyTerminalOwnership(true, census);
+
+  EXPECT_EQ(disposition, CTestRenderManagerFlushAccess::ContainedTerminalOwnership());
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::RequiresTerminalDestructorFailure(disposition));
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::RequiresTerminalOwnershipTransfer(disposition));
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::HasUnresolvedPhysicalOwnership(manager));
+  EXPECT_EQ(CTestRenderManagerFlushAccess::BackendHandle(manager, retained.handle.index),
+            retained.handle);
+}
+
+TEST(TestRenderManagerShutdown, ContainmentRejectsRendererGenerationMismatch)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 3);
+
+  auto retained = CTestRenderManagerFlushAccess::MakeFrame(1, 472);
+  retained.submissionDisposition =
+      RendererSubmissionDisposition::BACKEND_RETAINED;
+  CTestRenderManagerFlushAccess::SetRetiring(manager, retained);
+
+  RendererPhysicalOwnershipCensus renderer;
+  renderer.supported = true;
+  renderer.available = true;
+  renderer.completion.present = true;
+  renderer.completion.contained = 1;
+  renderer.slots.emplace_back();
+  auto& rendererSlot = renderer.slots.back();
+  rendererSlot.slotIndex = retained.handle.index;
+  rendererSlot.slotGeneration = retained.handle.generation + 1;
+  rendererSlot.presentationIdentity = retained.identity;
+  rendererSlot.primaryHandle =
+      RenderFrameHandle{retained.handle.index, retained.handle.generation + 1};
+
+  const auto census =
+      CTestRenderManagerFlushAccess::PhysicalOwnershipCensus(manager, renderer);
+  const int disposition =
+      CTestRenderManagerFlushAccess::ClassifyTerminalOwnership(true, census);
+
+  EXPECT_EQ(disposition,
+            CTestRenderManagerFlushAccess::ProcessFatalTerminalOwnership());
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::RequiresTerminalDestructorFailure(
+      disposition));
+}
+
+TEST(TestRenderManagerShutdown, UnsupportedRendererCensusCannotDowngradeManagerOwnership)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 3);
+
+  auto retained = CTestRenderManagerFlushAccess::MakeFrame(1, 473);
+  retained.submissionDisposition =
+      RendererSubmissionDisposition::BACKEND_RETAINED;
+  CTestRenderManagerFlushAccess::SetRetiring(manager, retained);
+
+  RendererPhysicalOwnershipCensus renderer;
+  const auto census =
+      CTestRenderManagerFlushAccess::PhysicalOwnershipCensus(manager, renderer);
+  const int disposition =
+      CTestRenderManagerFlushAccess::ClassifyTerminalOwnership(true, census);
+
+  EXPECT_EQ(disposition,
+            CTestRenderManagerFlushAccess::ProcessFatalTerminalOwnership());
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::RequiresTerminalDestructorFailure(
+      disposition));
 }
 
 TEST(TestRenderManagerShutdown, OwnershipBeyondConfiguredQueueBlocksTerminalDestruction)
@@ -5731,7 +6582,288 @@ TEST(TestRenderManagerShutdown, OwnershipBeyondConfiguredQueueBlocksTerminalDest
   const bool unresolved = CTestRenderManagerFlushAccess::HasUnresolvedPhysicalOwnership(manager);
   EXPECT_TRUE(unresolved);
   EXPECT_FALSE(CTestRenderManagerFlushAccess::DeleteRenderer(manager));
-  EXPECT_TRUE(CTestRenderManagerFlushAccess::RequiresTerminalDestructorFailure(true, unresolved));
+  RendererPhysicalOwnershipCensus renderer;
+  renderer.supported = true;
+  renderer.available = true;
+  renderer.completion.present = true;
+  renderer.completion.contained = 1;
+  renderer.slots.emplace_back();
+  renderer.slots.back().slotIndex = retained.handle.index;
+  renderer.slots.back().slotGeneration = retained.handle.generation;
+  renderer.slots.back().presentationIdentity = retained.identity;
+  renderer.slots.back().primaryHandle = retained.handle;
+
+  const auto census =
+      CTestRenderManagerFlushAccess::PhysicalOwnershipCensus(manager, renderer);
+  const int disposition =
+      CTestRenderManagerFlushAccess::ClassifyTerminalOwnership(true, census);
+  EXPECT_EQ(disposition,
+            CTestRenderManagerFlushAccess::ProcessFatalTerminalOwnership());
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::RequiresTerminalDestructorFailure(
+      disposition));
+}
+
+TEST(TestRenderManagerShutdown, PhysicalOwnershipCensusIncludesOrphanBackendHandleWithoutPresentation)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 3);
+
+  const RenderFrameHandle orphan{1, 401};
+  CTestRenderManagerFlushAccess::SetBackendHandle(manager, orphan.index, orphan);
+
+  ASSERT_TRUE(
+      CTestRenderManagerFlushAccess::HasUnresolvedPhysicalOwnership(manager));
+
+  const auto census =
+      CTestRenderManagerFlushAccess::PhysicalOwnershipCensus(manager);
+  ASSERT_TRUE(census.managerUnresolved);
+  ASSERT_EQ(census.managerUnresolvedCount, 1U);
+  ASSERT_EQ(census.managerSlots.size(), 1U);
+
+  const auto& slot = census.managerSlots.front();
+  EXPECT_EQ(slot.index, 1U);
+  EXPECT_TRUE(slot.insideConfiguredQueue);
+  EXPECT_FALSE(slot.presentation.has_value());
+  EXPECT_EQ(slot.backendHandle, orphan);
+  EXPECT_FALSE(slot.backendMatchesPresentation);
+
+  EXPECT_TRUE(
+      CTestRenderManagerFlushAccess::HasUnresolvedPhysicalOwnership(manager));
+  EXPECT_EQ(CTestRenderManagerFlushAccess::BackendHandle(manager, orphan.index),
+            orphan);
+}
+
+TEST(TestRenderManagerShutdown, ShutdownPhysicalScanClassifiesOwnershipBeyondConfiguredQueue)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 3);
+
+  auto retained = CTestRenderManagerFlushAccess::MakeFrame(5, 371);
+  retained.submissionDisposition =
+      RendererSubmissionDisposition::BACKEND_RETAINED;
+  CTestRenderManagerFlushAccess::SetRetiring(manager, retained);
+
+  const auto scan =
+      CTestRenderManagerFlushAccess::ShutdownPhysicalOwnershipScan(manager);
+
+  EXPECT_EQ(scan.unresolvedCount, 1U);
+  EXPECT_EQ(scan.outOfConfiguredPoolCount, 1U);
+  EXPECT_EQ(scan.actionableCount, 0U);
+  EXPECT_TRUE(scan.backendReleaseCandidates.empty());
+
+  EXPECT_TRUE(
+      CTestRenderManagerFlushAccess::HasUnresolvedPhysicalOwnership(manager));
+  EXPECT_EQ(
+      CTestRenderManagerFlushAccess::BackendHandle(manager, retained.handle.index),
+      retained.handle);
+}
+
+TEST(TestRenderManagerShutdown, ShutdownPhysicalScanClassifiesOrphanBackendHandle)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 3);
+
+  const RenderFrameHandle orphan{1, 372};
+  CTestRenderManagerFlushAccess::SetBackendHandle(
+      manager, orphan.index, orphan);
+
+  const auto scan =
+      CTestRenderManagerFlushAccess::ShutdownPhysicalOwnershipScan(manager);
+
+  EXPECT_EQ(scan.unresolvedCount, 1U);
+  EXPECT_EQ(scan.orphanBackendHandleCount, 1U);
+  EXPECT_EQ(scan.actionableCount, 0U);
+  EXPECT_TRUE(scan.backendReleaseCandidates.empty());
+  EXPECT_EQ(
+      CTestRenderManagerFlushAccess::BackendHandle(manager, orphan.index),
+      orphan);
+}
+
+TEST(TestRenderManagerShutdown, ShutdownPhysicalScanSelectsExactCurrentPoolRetiringGeneration)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 3);
+
+  auto retained = CTestRenderManagerFlushAccess::MakeFrame(1, 373);
+  retained.submissionDisposition =
+      RendererSubmissionDisposition::BACKEND_RETAINED;
+  CTestRenderManagerFlushAccess::SetRetiring(manager, retained);
+
+  const auto scan =
+      CTestRenderManagerFlushAccess::ShutdownPhysicalOwnershipScan(manager);
+
+  EXPECT_EQ(scan.unresolvedCount, 1U);
+  EXPECT_EQ(scan.actionableCount, 1U);
+  EXPECT_EQ(scan.outOfConfiguredPoolCount, 0U);
+  EXPECT_EQ(scan.orphanBackendHandleCount, 0U);
+  EXPECT_EQ(scan.invalidRetiringRecordCount, 0U);
+  ASSERT_EQ(scan.backendReleaseCandidates.size(), 1U);
+  EXPECT_EQ(scan.backendReleaseCandidates.front().handle, retained.handle);
+}
+
+TEST(TestRenderManagerShutdown, ShutdownPhysicalScanDefersCallerRetainedWithoutBackendHandle)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 3);
+
+  auto retained = CTestRenderManagerFlushAccess::MakeFrame(1, 3731);
+  retained.submissionDisposition =
+      RendererSubmissionDisposition::CALLER_RETAINED;
+  CTestRenderManagerFlushAccess::SetRetiring(manager, retained);
+
+  // SetRetiring creates a generic exact backend handle for test convenience.
+  // Caller-retained ownership must carry no backend generation.
+  CTestRenderManagerFlushAccess::SetBackendHandle(manager, retained.handle.index, {});
+
+  const auto scan =
+      CTestRenderManagerFlushAccess::ShutdownPhysicalOwnershipScan(manager);
+
+  EXPECT_EQ(scan.unresolvedCount, 1U);
+  EXPECT_EQ(scan.deferredCount, 1U);
+  EXPECT_EQ(scan.invalidRetiringRecordCount, 0U);
+  EXPECT_EQ(scan.orphanBackendHandleCount, 0U);
+  EXPECT_EQ(scan.actionableCount, 0U);
+  EXPECT_TRUE(scan.backendReleaseCandidates.empty());
+}
+
+TEST(TestRenderManagerShutdown, ShutdownPhysicalScanRejectsStaleBackendGeneration)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 3);
+
+  auto retained = CTestRenderManagerFlushAccess::MakeFrame(1, 374);
+  retained.submissionDisposition =
+      RendererSubmissionDisposition::BACKEND_RETAINED;
+  CTestRenderManagerFlushAccess::SetRetiring(manager, retained);
+
+  const RenderFrameHandle newer{1, 375};
+  CTestRenderManagerFlushAccess::SetBackendHandle(manager, 1, newer);
+
+  const auto scan =
+      CTestRenderManagerFlushAccess::ShutdownPhysicalOwnershipScan(manager);
+
+  EXPECT_EQ(scan.unresolvedCount, 1U);
+  EXPECT_EQ(scan.invalidRetiringRecordCount, 1U);
+  EXPECT_EQ(scan.actionableCount, 0U);
+  EXPECT_TRUE(scan.backendReleaseCandidates.empty());
+  EXPECT_EQ(CTestRenderManagerFlushAccess::BackendHandle(manager, 1), newer);
+}
+
+TEST(TestRenderManagerShutdown, PhysicalOwnershipCensusIncludesSlotBeyondConfiguredQueue)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 3);
+
+  const auto retained = CTestRenderManagerFlushAccess::MakeFrame(5, 411);
+  CTestRenderManagerFlushAccess::SetRetiring(manager, retained);
+
+  const auto census =
+      CTestRenderManagerFlushAccess::PhysicalOwnershipCensus(manager);
+  ASSERT_TRUE(census.managerUnresolved);
+  ASSERT_EQ(census.managerSlots.size(), 1U);
+
+  const auto& slot = census.managerSlots.front();
+  EXPECT_EQ(slot.index, 5U);
+  EXPECT_FALSE(slot.insideConfiguredQueue);
+  ASSERT_TRUE(slot.presentation.has_value());
+  EXPECT_EQ(slot.presentation->handle, retained.handle);
+  EXPECT_EQ(slot.backendHandle, retained.handle);
+  EXPECT_TRUE(slot.backendMatchesPresentation);
+}
+
+TEST(TestRenderManagerShutdown, PhysicalOwnershipCensusCarriesRendererLocalOrphanWithoutRmMutation)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 3);
+
+  RendererPhysicalOwnershipCensus renderer;
+  renderer.supported = true;
+  renderer.available = true;
+  renderer.rendererExecutionGeneration = 73;
+  renderer.slots.emplace_back();
+  renderer.slots.back().slotIndex = 2;
+  renderer.slots.back().slotGeneration = 19;
+  renderer.slots.back().state = 1;
+
+  const auto census =
+      CTestRenderManagerFlushAccess::PhysicalOwnershipCensus(manager, renderer);
+  EXPECT_FALSE(census.managerUnresolved);
+  EXPECT_TRUE(census.rendererUnresolved);
+  ASSERT_EQ(census.renderer.slots.size(), 1U);
+  EXPECT_EQ(census.renderer.rendererExecutionGeneration, 73U);
+  EXPECT_FALSE(
+      CTestRenderManagerFlushAccess::HasUnresolvedPhysicalOwnership(manager));
+}
+
+TEST(TestRenderManagerShutdown, PhysicalOwnershipCensusIncludesCompletionProviderOwnership)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 3);
+
+  RendererPhysicalOwnershipCensus renderer;
+  renderer.supported = true;
+  renderer.available = true;
+  renderer.completion.present = true;
+  renderer.completion.capacity = 8;
+  renderer.completion.activeReservations = 2;
+  renderer.completion.attachedPending = 1;
+  renderer.completion.contained = 1;
+
+  const auto census =
+      CTestRenderManagerFlushAccess::PhysicalOwnershipCensus(manager, renderer);
+  EXPECT_FALSE(census.managerUnresolved);
+  EXPECT_TRUE(census.rendererUnresolved);
+  EXPECT_EQ(census.renderer.completion.capacity, 8U);
+  EXPECT_EQ(census.renderer.completion.activeReservations, 2U);
+  EXPECT_EQ(census.renderer.completion.attachedPending, 1U);
+  EXPECT_EQ(census.renderer.completion.contained, 1U);
+}
+
+TEST(TestRenderManagerShutdown, PhysicalOwnershipCensusIncludesRenderTargetOwnership)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 3);
+
+  RendererPhysicalOwnershipCensus renderer;
+  renderer.supported = true;
+  renderer.available = true;
+  renderer.target.present = true;
+  renderer.target.lifecycle = 2;
+  renderer.target.borrowCount = 1;
+  renderer.target.outstandingUseCount = 2;
+  renderer.target.pendingPresenterUseCount = 1;
+  renderer.target.renderUseRecordCount = 2;
+  renderer.target.hasCurrentContent = true;
+  renderer.target.currentContentLifecycle = 4;
+  renderer.target.currentContentPhysicalCompletion = 1;
+
+  const auto census =
+      CTestRenderManagerFlushAccess::PhysicalOwnershipCensus(manager, renderer);
+  EXPECT_FALSE(census.managerUnresolved);
+  EXPECT_TRUE(census.rendererUnresolved);
+  EXPECT_EQ(census.renderer.target.borrowCount, 1U);
+  EXPECT_EQ(census.renderer.target.outstandingUseCount, 2U);
+  EXPECT_TRUE(census.renderer.target.hasCurrentContent);
+}
+
+TEST(TestRenderManagerShutdown, UnavailableRendererCensusIsNotReportedQuiescent)
+{
+  RendererPhysicalOwnershipCensus renderer;
+  renderer.supported = true;
+  renderer.available = false;
+
+  EXPECT_FALSE(renderer.HasUnresolved());
+  EXPECT_FALSE(renderer.IsQuiescent());
 }
 
 TEST(TestRenderManagerFrameAdvance, NormalPausedRepeatIsSatisfiedByCurrentTimeline)
@@ -7216,7 +8348,7 @@ TEST(TestRenderManagerOutputShadow, OnlyExactSuccessfulCurrentPromotionAuthorize
   const auto frame = CTestRenderManagerFlushAccess::MakeFrame(
       1, 301, 0.0, FS_NONE, CTestRenderManagerFlushAccess::BobMethod(),
       CRenderManager::PresentationRequestType::NORMAL, CTestRenderManagerFlushAccess::SourceState(),
-      CTestRenderManagerFlushAccess::OutputPolicy());
+      AuthoritativeOutputPolicy(manager));
 
   CTestRenderManagerFlushAccess::SetSubmitting(manager, frame);
   EXPECT_FALSE(CTestRenderManagerFlushAccess::OutputAuthorization(manager, frame, 1));
@@ -7282,7 +8414,7 @@ TEST(TestRenderManagerOutputShadow, NonCurrentAndStalePresentationsCannotAuthori
   CTestRenderManagerFlushAccess::ConfigurePool(manager, 5);
   CTestRenderManagerFlushAccess::SetOutputPreparation(
       manager, CTestRenderManagerFlushAccess::OutputPreparation());
-  const auto policy = CTestRenderManagerFlushAccess::OutputPolicy();
+  const auto policy = AuthoritativeOutputPolicy(manager);
   const auto current = CTestRenderManagerFlushAccess::MakeFrame(
       1, 311, 0.0, FS_NONE, CTestRenderManagerFlushAccess::BobMethod(),
       CRenderManager::PresentationRequestType::NORMAL, CTestRenderManagerFlushAccess::SourceState(),
@@ -7330,7 +8462,7 @@ TEST(TestRenderManagerOutputShadow, BackendShadowCannotRevokeCurrentAuthorizatio
       1, 602, 0.0, FS_NONE, CTestRenderManagerFlushAccess::BobMethod(),
       CRenderManager::PresentationRequestType::NORMAL,
       CTestRenderManagerFlushAccess::SourceState(),
-      CTestRenderManagerFlushAccess::OutputPolicy());
+      AuthoritativeOutputPolicy(manager));
 
   CTestRenderManagerFlushAccess::SetCurrent(manager, frame);
 
@@ -7370,21 +8502,21 @@ TEST(TestRenderManagerOutputShadow, InvalidPolicyQualificationCannotAuthorize)
     EXPECT_FALSE(CTestRenderManagerFlushAccess::OutputAuthorization(manager, frame, 1));
   };
 
-  auto policy = CTestRenderManagerFlushAccess::OutputPolicy();
+  auto policy = AuthoritativeOutputPolicy(manager);
   policy.rendererGeneration = 0;
   expectRejected(policy, 1);
-  policy = CTestRenderManagerFlushAccess::OutputPolicy();
+  policy = AuthoritativeOutputPolicy(manager);
   ++policy.displayGeneration;
   expectRejected(policy, 2);
-  policy = CTestRenderManagerFlushAccess::OutputPolicy();
+  policy = AuthoritativeOutputPolicy(manager);
   policy.settingsGeneration = 0;
   expectRejected(policy, 3);
-  policy = CTestRenderManagerFlushAccess::OutputPolicy();
+  policy = AuthoritativeOutputPolicy(manager);
   policy.disposition = KODI::VIDEO::PolicyDisposition::UNSUPPORTED;
   expectRejected(policy, 4);
 
   CTestRenderManagerFlushAccess::ConfigurePool(manager, 5);
-  policy = CTestRenderManagerFlushAccess::OutputPolicy();
+  policy = AuthoritativeOutputPolicy(manager);
   policy.desiredOutput = {};
   expectRejected(policy, 1);
 }
@@ -7416,7 +8548,7 @@ TEST(TestRenderManagerOutputShadow, AdapterPublicationInvalidatesUndrainedAuthor
   const auto frame = CTestRenderManagerFlushAccess::MakeFrame(
       1, 461, 0.0, FS_NONE, CTestRenderManagerFlushAccess::BobMethod(),
       CRenderManager::PresentationRequestType::NORMAL, CTestRenderManagerFlushAccess::SourceState(),
-      CTestRenderManagerFlushAccess::OutputPolicy());
+      AuthoritativeOutputPolicy(manager));
   CTestRenderManagerFlushAccess::SetCurrent(manager, frame);
   ASSERT_TRUE(CTestRenderManagerFlushAccess::PublishOutputAuthorization(manager, frame, 1));
 
@@ -7593,7 +8725,7 @@ TEST(TestRenderManagerOutputImageDescriptionPreparation,
             first->authorization.rendererGeneration);
   EXPECT_EQ(successor->authorization.displayGeneration, first->authorization.displayGeneration);
   EXPECT_EQ(successor->authorization.settingsGeneration, first->authorization.settingsGeneration);
-  EXPECT_FALSE(successor->guiPreparation);
+  ASSERT_TRUE(successor->guiPreparation);
   EXPECT_TRUE(CTestRenderManagerFlushAccess::IsCurrent(manager, frame.handle));
 
   const uint64_t collectorGeneration =
@@ -7674,7 +8806,7 @@ TEST(TestRenderManagerOutputShadow, InvalidRevocationFailsClosedWithoutShadowMut
   const auto frame = CTestRenderManagerFlushAccess::MakeFrame(
       1, 706, 0.0, FS_NONE, CTestRenderManagerFlushAccess::BobMethod(),
       CRenderManager::PresentationRequestType::NORMAL, CTestRenderManagerFlushAccess::SourceState(),
-      CTestRenderManagerFlushAccess::OutputPolicy());
+      AuthoritativeOutputPolicy(manager));
   ASSERT_TRUE(
       CTestRenderManagerFlushAccess::SetCurrentAndPublishOutputAuthorization(manager, frame, 1));
   ASSERT_EQ(CTestRenderManagerFlushAccess::OutputShadowPendingCount(manager), 1U);
@@ -7736,7 +8868,7 @@ TEST(TestRenderManagerOutputShadow, PolicyRevocationRejectsPreparationCopiedOuts
   const auto frame = CTestRenderManagerFlushAccess::MakeFrame(
       1, 708, 0.0, FS_NONE, CTestRenderManagerFlushAccess::BobMethod(),
       CRenderManager::PresentationRequestType::NORMAL, CTestRenderManagerFlushAccess::SourceState(),
-      CTestRenderManagerFlushAccess::OutputPolicy());
+      AuthoritativeOutputPolicy(manager));
   ASSERT_TRUE(
       CTestRenderManagerFlushAccess::SetCurrentAndPublishOutputAuthorization(manager, frame, 1));
 
@@ -7782,7 +8914,7 @@ TEST(TestRenderManagerOutputShadow, FailedPromotionProducesNoShadowIntent)
   const auto frame = CTestRenderManagerFlushAccess::MakeFrame(
       1, 321, 0.0, FS_NONE, CTestRenderManagerFlushAccess::BobMethod(),
       CRenderManager::PresentationRequestType::NORMAL, CTestRenderManagerFlushAccess::SourceState(),
-      CTestRenderManagerFlushAccess::OutputPolicy());
+      AuthoritativeOutputPolicy(manager));
   CTestRenderManagerFlushAccess::SetQueued(manager, frame);
   auto snapshot = CTestRenderManagerFlushAccess::SchedulerSnapshot(manager);
   ASSERT_TRUE(snapshot);
@@ -7805,7 +8937,7 @@ TEST(TestRenderManagerOutputShadow, ResetInvalidatesShadowIntentWithoutCreatingR
   const auto frame = CTestRenderManagerFlushAccess::MakeFrame(
       1, 331, 0.0, FS_NONE, CTestRenderManagerFlushAccess::BobMethod(),
       CRenderManager::PresentationRequestType::NORMAL, CTestRenderManagerFlushAccess::SourceState(),
-      CTestRenderManagerFlushAccess::OutputPolicy());
+      AuthoritativeOutputPolicy(manager));
   CTestRenderManagerFlushAccess::SetQueued(manager, frame);
   auto snapshot = CTestRenderManagerFlushAccess::SchedulerSnapshot(manager);
   ASSERT_TRUE(snapshot);
@@ -7834,7 +8966,7 @@ TEST(TestRenderManagerOutputShadow, FlushTimelineAndReplacementInvalidateUndrain
         1, 341, 0.0, FS_NONE, CTestRenderManagerFlushAccess::BobMethod(),
         CRenderManager::PresentationRequestType::NORMAL,
         CTestRenderManagerFlushAccess::SourceState(),
-        CTestRenderManagerFlushAccess::OutputPolicy());
+        AuthoritativeOutputPolicy(manager));
     CTestRenderManagerFlushAccess::SetCurrent(manager, frame);
     ASSERT_TRUE(CTestRenderManagerFlushAccess::PublishOutputAuthorization(manager, frame, 1));
 
@@ -7855,7 +8987,7 @@ TEST(TestRenderManagerOutputShadow,
   CTestRenderManagerFlushAccess::ConfigurePool(manager, 5);
   CTestRenderManagerFlushAccess::SetOutputPreparation(
       manager, CTestRenderManagerFlushAccess::OutputPreparation());
-  const auto policy = CTestRenderManagerFlushAccess::OutputPolicy();
+  const auto policy = AuthoritativeOutputPolicy(manager);
   const auto first = CTestRenderManagerFlushAccess::MakeFrame(
       1, 351, 0.0, FS_NONE, CTestRenderManagerFlushAccess::BobMethod(),
       CRenderManager::PresentationRequestType::NORMAL, CTestRenderManagerFlushAccess::SourceState(),
@@ -7923,7 +9055,7 @@ TEST(TestRenderManagerOutputShadow,
       CTestRenderManagerFlushAccess::BobMethod(),
       CRenderManager::PresentationRequestType::NORMAL,
       CTestRenderManagerFlushAccess::SourceState(),
-      CTestRenderManagerFlushAccess::OutputPolicy());
+      AuthoritativeOutputPolicy(manager));
 
   ASSERT_TRUE(
       CTestRenderManagerFlushAccess::SetCurrentAndPublishOutputAuthorization(
@@ -7983,14 +9115,14 @@ TEST(TestRenderManagerOutputShadow,
       CTestRenderManagerFlushAccess::BobMethod(),
       CRenderManager::PresentationRequestType::NORMAL,
       CTestRenderManagerFlushAccess::SourceState(),
-      CTestRenderManagerFlushAccess::OutputPolicy());
+      AuthoritativeOutputPolicy(manager));
 
   const auto second = CTestRenderManagerFlushAccess::MakeFrame(
       2, 6202, 0.0, FS_NONE,
       CTestRenderManagerFlushAccess::BobMethod(),
       CRenderManager::PresentationRequestType::NORMAL,
       CTestRenderManagerFlushAccess::SourceState(),
-      CTestRenderManagerFlushAccess::OutputPolicy());
+      AuthoritativeOutputPolicy(manager));
 
   ASSERT_TRUE(
       CTestRenderManagerFlushAccess::SetCurrentAndPublishOutputAuthorization(
@@ -8093,7 +9225,7 @@ TEST(TestRenderManagerOutputShadow,
         CTestRenderManagerFlushAccess::BobMethod(),
         CRenderManager::PresentationRequestType::NORMAL,
         CTestRenderManagerFlushAccess::SourceState(),
-        CTestRenderManagerFlushAccess::OutputPolicy());
+        AuthoritativeOutputPolicy(manager));
 
     ASSERT_TRUE(
         CTestRenderManagerFlushAccess::SetCurrentAndPublishOutputAuthorization(
@@ -8145,7 +9277,7 @@ TEST(TestRenderManagerOutputShadow,
       CTestRenderManagerFlushAccess::BobMethod(),
       CRenderManager::PresentationRequestType::NORMAL,
       CTestRenderManagerFlushAccess::SourceState(),
-      CTestRenderManagerFlushAccess::OutputPolicy());
+      AuthoritativeOutputPolicy(manager));
 
   ASSERT_TRUE(
       CTestRenderManagerFlushAccess::SetCurrentAndPublishOutputAuthorization(
@@ -8208,7 +9340,7 @@ TEST(TestRenderManagerOutputShadow, InvalidationDuringPreparationRejectsCopiedCo
         CTestRenderManagerFlushAccess::BobMethod(),
         CRenderManager::PresentationRequestType::NORMAL,
         CTestRenderManagerFlushAccess::SourceState(),
-        CTestRenderManagerFlushAccess::OutputPolicy());
+        AuthoritativeOutputPolicy(manager));
 
     ASSERT_TRUE(
         CTestRenderManagerFlushAccess::SetCurrentAndPublishOutputAuthorization(
@@ -8260,7 +9392,7 @@ TEST(TestRenderManagerOutputShadow, NewerCommandDuringPreparationSupersedesCopie
     CTestRenderManagerFlushAccess::SetOutputPreparation(
         manager, CTestRenderManagerFlushAccess::OutputPreparation());
 
-    const auto policy = CTestRenderManagerFlushAccess::OutputPolicy();
+    const auto policy = AuthoritativeOutputPolicy(manager);
     const uint64_t firstSequence =
         static_cast<uint64_t>(10000 + iteration * 2);
     const uint64_t secondSequence = firstSequence + 1;
@@ -8317,7 +9449,7 @@ TEST(TestRenderManagerOutputShadow, CommitCompletesBeforeLaterInvalidationClears
   const auto frame = CTestRenderManagerFlushAccess::MakeFrame(
       1, 491, 0.0, FS_NONE, CTestRenderManagerFlushAccess::BobMethod(),
       CRenderManager::PresentationRequestType::NORMAL, CTestRenderManagerFlushAccess::SourceState(),
-      CTestRenderManagerFlushAccess::OutputPolicy());
+      AuthoritativeOutputPolicy(manager));
   ASSERT_TRUE(
       CTestRenderManagerFlushAccess::SetCurrentAndPublishOutputAuthorization(manager, frame, 1));
   CTestRenderManagerFlushAccess::DrainOutputShadow(manager);
@@ -8339,7 +9471,7 @@ TEST(TestRenderManagerOutputShadow, PreparationAndDiagnosticsRunWithBothLocksAva
   const auto frame = CTestRenderManagerFlushAccess::MakeFrame(
       1, 501, 0.0, FS_NONE, CTestRenderManagerFlushAccess::BobMethod(),
       CRenderManager::PresentationRequestType::NORMAL, CTestRenderManagerFlushAccess::SourceState(),
-      CTestRenderManagerFlushAccess::OutputPolicy());
+      AuthoritativeOutputPolicy(manager));
   ASSERT_TRUE(
       CTestRenderManagerFlushAccess::SetCurrentAndPublishOutputAuthorization(manager, frame, 1));
   bool preparationUnlocked{false};
@@ -8368,7 +9500,7 @@ TEST(TestRenderManagerOutputShadow, PublicationCompletesWhilePreparationIsBlocke
   CTestRenderManagerFlushAccess::ConfigurePool(manager, 5);
   CTestRenderManagerFlushAccess::SetOutputPreparation(
       manager, CTestRenderManagerFlushAccess::OutputPreparation());
-  const auto policy = CTestRenderManagerFlushAccess::OutputPolicy();
+  const auto policy = AuthoritativeOutputPolicy(manager);
   const auto first = CTestRenderManagerFlushAccess::MakeFrame(
       1, 521, 0.0, FS_NONE, CTestRenderManagerFlushAccess::BobMethod(),
       CRenderManager::PresentationRequestType::NORMAL, CTestRenderManagerFlushAccess::SourceState(),
@@ -8419,7 +9551,7 @@ TEST(TestRenderManagerOutputShadow, InvalidationCompletesWhileDiagnosticsAreBloc
   const auto frame = CTestRenderManagerFlushAccess::MakeFrame(
       1, 531, 0.0, FS_NONE, CTestRenderManagerFlushAccess::BobMethod(),
       CRenderManager::PresentationRequestType::NORMAL, CTestRenderManagerFlushAccess::SourceState(),
-      CTestRenderManagerFlushAccess::OutputPolicy());
+      AuthoritativeOutputPolicy(manager));
   ASSERT_TRUE(
       CTestRenderManagerFlushAccess::SetCurrentAndPublishOutputAuthorization(manager, frame, 1));
 
@@ -8461,7 +9593,7 @@ TEST(TestRenderManagerOutputShadow, GenerationExhaustionPropagatesWithoutLosingS
   const auto frame = CTestRenderManagerFlushAccess::MakeFrame(
       1, 511, 0.0, FS_NONE, CTestRenderManagerFlushAccess::BobMethod(),
       CRenderManager::PresentationRequestType::NORMAL, CTestRenderManagerFlushAccess::SourceState(),
-      CTestRenderManagerFlushAccess::OutputPolicy());
+      AuthoritativeOutputPolicy(manager));
   ASSERT_TRUE(
       CTestRenderManagerFlushAccess::SetCurrentAndPublishOutputAuthorization(manager, frame, 1));
 
@@ -8496,7 +9628,7 @@ TEST(TestRenderManagerOutputShadow, ShutdownDrainTerminatesBeforeManagerDestruct
         1, 541, 0.0, FS_NONE, CTestRenderManagerFlushAccess::BobMethod(),
         CRenderManager::PresentationRequestType::NORMAL,
         CTestRenderManagerFlushAccess::SourceState(),
-        CTestRenderManagerFlushAccess::OutputPolicy());
+        AuthoritativeOutputPolicy(manager));
     CTestRenderManagerFlushAccess::SetCurrent(manager, frame);
     ASSERT_TRUE(CTestRenderManagerFlushAccess::PublishOutputAuthorization(manager, frame, 1));
     CTestRenderManagerFlushAccess::Apply(manager, RenderFlushRequest{RenderFlushReason::SHUTDOWN},
@@ -9158,6 +10290,11 @@ TEST(TestRenderManagerResources, RetryableBackendBlockRestoresLogicalCapacity)
   CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer);
 
   VideoPicture picture;
+  picture.sourceScanState =
+      KODI::VIDEO::MakeVideoSourceScanStateFromFrame(false, false);
+  picture.executionScanState =
+      KODI::VIDEO::MakeVideoExecutionScanStateFromSource(
+          picture.sourceScanState);
   picture.identity = identity;
   picture.sourceColorState = CTestRenderManagerFlushAccess::SourceState(
       KODI::VIDEO::VideoSourceClassification::HDR10);
@@ -9288,6 +10425,11 @@ TEST(TestRenderManagerBackendBoundary,
   CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer);
 
   VideoPicture picture;
+  picture.sourceScanState =
+      KODI::VIDEO::MakeVideoSourceScanStateFromFrame(false, false);
+  picture.executionScanState =
+      KODI::VIDEO::MakeVideoExecutionScanStateFromSource(
+          picture.sourceScanState);
   picture.identity = {1, 392, 1};
   picture.sourceColorState = CTestRenderManagerFlushAccess::SourceState(
       KODI::VIDEO::VideoSourceClassification::HDR10);
@@ -9368,6 +10510,11 @@ TEST(TestRenderManagerBackendBoundary,
   CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer);
 
   VideoPicture picture;
+  picture.sourceScanState =
+      KODI::VIDEO::MakeVideoSourceScanStateFromFrame(false, false);
+  picture.executionScanState =
+      KODI::VIDEO::MakeVideoExecutionScanStateFromSource(
+          picture.sourceScanState);
   picture.identity = {1, 393, 1};
   picture.sourceColorState = CTestRenderManagerFlushAccess::SourceState(
       KODI::VIDEO::VideoSourceClassification::HDR10);
@@ -9444,6 +10591,11 @@ TEST(TestRenderManagerBackendBoundary,
   CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer);
 
   VideoPicture picture;
+  picture.sourceScanState =
+      KODI::VIDEO::MakeVideoSourceScanStateFromFrame(false, false);
+  picture.executionScanState =
+      KODI::VIDEO::MakeVideoExecutionScanStateFromSource(
+          picture.sourceScanState);
   picture.identity = {1, 395, 1};
   picture.sourceColorState = CTestRenderManagerFlushAccess::SourceState(
       KODI::VIDEO::VideoSourceClassification::HDR10);
@@ -9529,6 +10681,11 @@ TEST(TestRenderManagerBackendBoundary,
   CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer);
 
   VideoPicture picture;
+  picture.sourceScanState =
+      KODI::VIDEO::MakeVideoSourceScanStateFromFrame(false, false);
+  picture.executionScanState =
+      KODI::VIDEO::MakeVideoExecutionScanStateFromSource(
+          picture.sourceScanState);
   picture.identity = {1, 396, 1};
   picture.sourceColorState = CTestRenderManagerFlushAccess::SourceState(
       KODI::VIDEO::VideoSourceClassification::HDR10);
@@ -9610,6 +10767,11 @@ TEST(TestRenderManagerBackendBoundary,
   CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer);
 
   VideoPicture picture;
+  picture.sourceScanState =
+      KODI::VIDEO::MakeVideoSourceScanStateFromFrame(false, false);
+  picture.executionScanState =
+      KODI::VIDEO::MakeVideoExecutionScanStateFromSource(
+          picture.sourceScanState);
   picture.identity = {1, 394, 1};
   picture.sourceColorState = CTestRenderManagerFlushAccess::SourceState(
       KODI::VIDEO::VideoSourceClassification::HDR10);
@@ -9690,6 +10852,11 @@ TEST(TestRenderManagerSubmission, CallerRetainedBackendRejectionRestoresLogicalC
   CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer);
 
   VideoPicture picture;
+  picture.sourceScanState =
+      KODI::VIDEO::MakeVideoSourceScanStateFromFrame(false, false);
+  picture.executionScanState =
+      KODI::VIDEO::MakeVideoExecutionScanStateFromSource(
+          picture.sourceScanState);
   picture.identity = {1, 401, 1};
   picture.sourceColorState = CTestRenderManagerFlushAccess::SourceState(
       KODI::VIDEO::VideoSourceClassification::HDR10);
@@ -9752,6 +10919,11 @@ TEST(TestRenderManagerSubmission, BackendRetainedRejectionRequiresExactRetiremen
   CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer);
 
   VideoPicture picture;
+  picture.sourceScanState =
+      KODI::VIDEO::MakeVideoSourceScanStateFromFrame(false, false);
+  picture.executionScanState =
+      KODI::VIDEO::MakeVideoExecutionScanStateFromSource(
+          picture.sourceScanState);
   picture.identity = {1, 403, 1};
   picture.sourceColorState = CTestRenderManagerFlushAccess::SourceState(
       KODI::VIDEO::VideoSourceClassification::HDR10);
@@ -10550,10 +11722,10 @@ TEST(TestRenderManagerAuthorityFanout,
 
   const auto current = CTestRenderManagerFlushAccess::MakeFrame(
       1, 41001, 0.0, FS_NONE, 0, CRenderManager::PresentationRequestType::NORMAL,
-      CTestRenderManagerFlushAccess::SourceState(), CTestRenderManagerFlushAccess::OutputPolicy());
+      CTestRenderManagerFlushAccess::SourceState(), AuthoritativeOutputPolicy(manager));
   const auto queued = CTestRenderManagerFlushAccess::MakeFrame(
       2, 41002, 0.0, FS_NONE, 0, CRenderManager::PresentationRequestType::NORMAL,
-      CTestRenderManagerFlushAccess::SourceState(), CTestRenderManagerFlushAccess::OutputPolicy());
+      CTestRenderManagerFlushAccess::SourceState(), AuthoritativeOutputPolicy(manager));
   ASSERT_TRUE(CTestRenderManagerFlushAccess::SetCurrentAndPublishOutputAuthorization(
       manager, current, 1));
   CTestRenderManagerFlushAccess::SetQueued(manager, queued);
@@ -10614,10 +11786,10 @@ TEST(TestRenderManagerAuthorityFanout,
 
   const auto current = CTestRenderManagerFlushAccess::MakeFrame(
       1, 41501, 0.0, FS_NONE, 0, CRenderManager::PresentationRequestType::NORMAL,
-      CTestRenderManagerFlushAccess::SourceState(), CTestRenderManagerFlushAccess::OutputPolicy());
+      CTestRenderManagerFlushAccess::SourceState(), AuthoritativeOutputPolicy(manager));
   const auto queued = CTestRenderManagerFlushAccess::MakeFrame(
       2, 41502, 0.0, FS_NONE, 0, CRenderManager::PresentationRequestType::NORMAL,
-      CTestRenderManagerFlushAccess::SourceState(), CTestRenderManagerFlushAccess::OutputPolicy());
+      CTestRenderManagerFlushAccess::SourceState(), AuthoritativeOutputPolicy(manager));
   ASSERT_TRUE(CTestRenderManagerFlushAccess::SetCurrentAndPublishOutputAuthorization(
       manager, current, 1));
   CTestRenderManagerFlushAccess::DrainOutputShadow(manager);
@@ -10680,10 +11852,10 @@ TEST(TestRenderManagerAuthorityFanout,
 
   const auto current = CTestRenderManagerFlushAccess::MakeFrame(
       1, 42001, 0.0, FS_NONE, 0, CRenderManager::PresentationRequestType::NORMAL,
-      CTestRenderManagerFlushAccess::SourceState(), CTestRenderManagerFlushAccess::OutputPolicy());
+      CTestRenderManagerFlushAccess::SourceState(), AuthoritativeOutputPolicy(manager));
   const auto queued = CTestRenderManagerFlushAccess::MakeFrame(
       2, 42002, 0.0, FS_NONE, 0, CRenderManager::PresentationRequestType::NORMAL,
-      CTestRenderManagerFlushAccess::SourceState(), CTestRenderManagerFlushAccess::OutputPolicy());
+      CTestRenderManagerFlushAccess::SourceState(), AuthoritativeOutputPolicy(manager));
   ASSERT_TRUE(CTestRenderManagerFlushAccess::SetCurrentAndPublishOutputAuthorization(
       manager, current, 1));
   CTestRenderManagerFlushAccess::SetQueued(manager, queued);
@@ -10882,10 +12054,28 @@ TEST(TestRenderManagerOutputPreparation,
   clock.SetTimelineGeneration(1);
   CRenderManager manager(clock, nullptr);
   CTestRenderManagerFlushAccess::ConfigurePool(manager, 5);
-  static_cast<void>(
-      CTestRenderManagerFlushAccess::PublishColorSnapshots(manager, {}));
 
-  const auto policy = CTestRenderManagerFlushAccess::OutputPolicy();
+  VideoColorPolicySnapshots snapshots;
+  snapshots.hasOutputEnvironment = true;
+  snapshots.outputEnvironment.displayQuery.status =
+      DisplayCapabilityQueryStatus::AVAILABLE;
+  snapshots.outputEnvironment.rangeStatus =
+      OutputEnvironmentFactStatus::AVAILABLE;
+  snapshots.outputEnvironment.range = OutputColorRange::FULL;
+  snapshots.outputEnvironment.guiReferenceWhiteStatus =
+      OutputEnvironmentFactStatus::AVAILABLE;
+  snapshots.outputEnvironment.guiReferenceWhiteNits = 203.0F;
+  snapshots.outputEnvironment.guiReferenceWhiteProvenance =
+      GuiReferenceWhiteProvenance::USER_POLICY;
+
+  const auto published =
+      CTestRenderManagerFlushAccess::PublishColorSnapshots(manager, snapshots);
+
+  auto policy = CTestRenderManagerFlushAccess::OutputPolicy();
+  policy.rendererGeneration = published.renderer.generation;
+  policy.displayGeneration = published.display.generation;
+  policy.settingsGeneration = published.settings.generation;
+  policy.outputEnvironment = published.outputEnvironment;
   const auto first = CTestRenderManagerFlushAccess::MakeFrame(
       1, 8832, 0.0, FS_NONE, CTestRenderManagerFlushAccess::BobMethod(),
       CRenderManager::PresentationRequestType::NORMAL,
@@ -11196,12 +12386,13 @@ TEST(TestRenderManagerOutputImageDescriptionPreparation,
   clock.SetTimelineGeneration(1);
   CRenderManager manager(clock, nullptr);
   CTestRenderManagerFlushAccess::ConfigurePool(manager, 5);
-  static_cast<void>(
-      CTestRenderManagerFlushAccess::PublishColorSnapshots(manager, {}));
+  const auto authoritativePolicy = AuthoritativeOutputPolicy(manager);
   CTestRenderManagerFlushAccess::SetOutputPreparation(
       manager, CTestRenderManagerFlushAccess::OutputPreparation());
 
-  const auto policy = CTestRenderManagerFlushAccess::QualifiedOutputPolicy();
+  auto policy = authoritativePolicy;
+  policy.execution = KODI::VIDEO::ColorExecutionDisposition::QUALIFIED;
+  policy.processing.path = KODI::VIDEO::ProcessingPath::COLOR_PROCESSOR;
   auto firstSource = CTestRenderManagerFlushAccess::SourceState(
       KODI::VIDEO::VideoSourceClassification::HDR10_PLUS);
   firstSource.encoding = {AVCOL_PRI_BT2020, AVCOL_TRC_SMPTE2084, AVCOL_SPC_BT2020_NCL,
@@ -11400,9 +12591,8 @@ TEST(TestRenderManagerOutputImageDescriptionPreparation,
   clock.SetTimelineGeneration(1);
   CRenderManager manager(clock, nullptr);
   CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
-  static_cast<void>(CTestRenderManagerFlushAccess::PublishColorSnapshots(manager, {}));
 
-  auto policy = CTestRenderManagerFlushAccess::OutputPolicy();
+  auto policy = AuthoritativeOutputPolicy(manager);
   policy.desiredOutput.outputSignal = {
       OutputStaticMetadataDecision::PRESERVE_EQUIVALENT_SOURCE,
       OutputMetadataEquivalence::PROVEN_SOURCE,
@@ -11490,8 +12680,7 @@ TEST(TestRenderManagerOutputImageDescriptionPreparation,
   clock.SetTimelineGeneration(1);
   CRenderManager manager(clock, nullptr);
   CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
-  static_cast<void>(CTestRenderManagerFlushAccess::PublishColorSnapshots(manager, {}));
-  const auto policy = CTestRenderManagerFlushAccess::OutputPolicy();
+  const auto policy = AuthoritativeOutputPolicy(manager);
   const auto first = CTestRenderManagerFlushAccess::MakeFrame(
       1, 8806, 0.0, FS_NONE, CTestRenderManagerFlushAccess::BobMethod(),
       CRenderManager::PresentationRequestType::NORMAL,
@@ -11542,8 +12731,7 @@ TEST(TestRenderManagerOutputImageDescriptionPreparation,
   clock.SetTimelineGeneration(1);
   CRenderManager manager(clock, nullptr);
   CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
-  static_cast<void>(CTestRenderManagerFlushAccess::PublishColorSnapshots(manager, {}));
-  const auto policy = CTestRenderManagerFlushAccess::OutputPolicy();
+  const auto policy = AuthoritativeOutputPolicy(manager);
   const auto first = CTestRenderManagerFlushAccess::MakeFrame(
       1, 8808, 0.0, FS_NONE, CTestRenderManagerFlushAccess::BobMethod(),
       CRenderManager::PresentationRequestType::NORMAL,
@@ -11696,6 +12884,51 @@ TEST(TestRenderManagerOutputImageDescriptionPreparation,
   EXPECT_EQ(retainedAuthorization->displayGeneration, firstAuthorization->displayGeneration);
   EXPECT_EQ(retainedAuthorization->settingsGeneration, firstAuthorization->settingsGeneration);
   manager.SetOutputImageDescriptionPreparationPlatform({});
+}
+
+TEST(TestRenderManagerOutputShadow, HdrGuiBootstrapPrecedesCompleteAdapterPreparation)
+{
+  using namespace KODI::VIDEO;
+
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+
+  VideoColorPolicySnapshots snapshots;
+  snapshots.hasOutputEnvironment = true;
+  snapshots.outputEnvironment.displayQuery.status = DisplayCapabilityQueryStatus::AVAILABLE;
+  snapshots.outputEnvironment.rangeStatus = OutputEnvironmentFactStatus::AVAILABLE;
+  snapshots.outputEnvironment.range = OutputColorRange::FULL;
+  snapshots.outputEnvironment.guiReferenceWhiteStatus = OutputEnvironmentFactStatus::AVAILABLE;
+  snapshots.outputEnvironment.guiReferenceWhiteNits = 203.0F;
+  snapshots.outputEnvironment.guiReferenceWhiteProvenance =
+      GuiReferenceWhiteProvenance::USER_POLICY;
+  const auto published = CTestRenderManagerFlushAccess::PublishColorSnapshots(manager, snapshots);
+  ASSERT_TRUE(published.hasOutputEnvironment);
+
+  auto policy = CTestRenderManagerFlushAccess::QualifiedOutputPolicy();
+  policy.rendererGeneration = published.renderer.generation;
+  policy.displayGeneration = published.display.generation;
+  policy.settingsGeneration = published.settings.generation;
+  policy.outputEnvironment = published.outputEnvironment;
+
+  const auto frame = CTestRenderManagerFlushAccess::MakeFrame(
+      1, 88020, 0.0, FS_NONE, CTestRenderManagerFlushAccess::BobMethod(),
+      CRenderManager::PresentationRequestType::NORMAL,
+      CTestRenderManagerFlushAccess::SourceState(), policy);
+  CTestRenderManagerFlushAccess::SetCurrent(manager, frame);
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::AcceptedOutputPreparation(manager));
+
+  const auto command = CTestRenderManagerFlushAccess::OutputAuthorization(manager, frame, 1);
+  ASSERT_TRUE(command);
+  EXPECT_FALSE(command->preparation);
+  ASSERT_TRUE(command->guiPreparation);
+  EXPECT_TRUE(command->RequiresGuiParticipant());
+  EXPECT_EQ(command->guiPreparation->contract.encoding, GuiCompositeEncoding::SDR_IN_PQ);
+  EXPECT_EQ(command->guiPreparation->contract.range, OutputColorRange::FULL);
+  EXPECT_FLOAT_EQ(command->guiPreparation->contract.sdrReferenceWhiteNits, 203.0F);
+  EXPECT_EQ(command->guiPreparation->authorization.handle, frame.handle);
 }
 
 TEST(TestRenderManagerOutputShadow,

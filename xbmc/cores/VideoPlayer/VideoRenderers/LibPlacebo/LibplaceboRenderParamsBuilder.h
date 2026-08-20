@@ -3,6 +3,7 @@
 
 #include "cores/VideoPlayer/VideoColorRenderRequest.h"
 #include "cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h"
+#include "RendererWork.h"
 
 #include <libplacebo/renderer.h>
 
@@ -36,14 +37,18 @@ public:
 
 private:
   friend class CLibplaceboRenderParamsBuilder;
-  LibplaceboPreparedRenderParams(std::unique_ptr<pl_color_map_params> colorMap,
-                                 pl_render_params params)
+  LibplaceboPreparedRenderParams(
+      std::unique_ptr<pl_color_map_params> colorMap,
+      std::unique_ptr<pl_deinterlace_params> deinterlace,
+      pl_render_params params)
     : m_colorMap(std::move(colorMap)),
+      m_deinterlace(std::move(deinterlace)),
       m_params(params)
   {
   }
 
   std::unique_ptr<pl_color_map_params> m_colorMap;
+  std::unique_ptr<pl_deinterlace_params> m_deinterlace;
   pl_render_params m_params{};
 };
 
@@ -63,8 +68,10 @@ class CLibplaceboRenderParamsBuilder
 {
 public:
   [[nodiscard]] LibplaceboRenderParamsBuildResult Build(
-      const KODI::VIDEO::VideoColorRenderRequest& request) const;
+      const KODI::VIDEO::VideoColorRenderRequest& request,
+      RendererFieldRealizationIdentity fieldRealization = {}) const;
   [[nodiscard]] LibplaceboRenderParamsBuildResult BuildDirect(
-      const KODI::VIDEO::DirectVideoExecutionAuthorization& authorization) const;
+      const KODI::VIDEO::DirectVideoExecutionAuthorization& authorization,
+      RendererFieldRealizationIdentity fieldRealization = {}) const;
 };
 } // namespace KODI::VIDEO::LIBPLACEBO

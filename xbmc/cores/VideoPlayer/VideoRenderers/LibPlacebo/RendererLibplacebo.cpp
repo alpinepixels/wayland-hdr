@@ -4,6 +4,8 @@
  */
 
 #include "RendererLibplacebo.h"
+#include "StandaloneTerminalOwnershipTransfer.h"
+#include "system_gl.h"
 
 #include "LibplaceboRenderExecutor.h"
 #include "LibplaceboPresentationLayout.h"
@@ -19,9 +21,12 @@
 #include "ServiceBroker.h"
 #include "cores/VideoPlayer/VideoColorRenderExecution.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderFactory.h"
+#include "cores/VideoPlayer/VideoRenderers/RenderFlags.h"
 #include "utils/log.h"
 #include "windowing/wayland/WinSystemWaylandEGLContextGL.h"
 
+#include <array>
+#include <cstdlib>
 #include <utility>
 
 using KODI::VIDEO::LIBPLACEBO::CLibplaceboRenderCore;
@@ -70,6 +75,131 @@ bool SamePresentation(const VideoPictureIdentity& left, const VideoPictureIdenti
          left.timelineGeneration == right.timelineGeneration;
 }
 
+// Standalone libplacebo performs foreign OpenGL work inside Kodi's render
+// context. The whole invocation is one GL-state transaction: import/render
+// code may bind private textures/FBOs/programs, but presentation must begin
+// from the exact state Kodi supplied at RenderUpdate entry.
+//
+// Keep this guard outside the presenter. A presenter-local guard created after
+// pl_render_image() would merely preserve libplacebo's final GL state and can
+// therefore turn a private libplacebo target FBO into the presenter's draw
+// destination. RestoreBeforePresentation() re-establishes Kodi's framebuffer
+// and other caller state before the presenter snapshots anything.
+class CStandaloneOpenGLInvocationStateGuard
+{
+public:
+  CStandaloneOpenGLInvocationStateGuard()
+  {
+    glGetIntegerv(GL_CURRENT_PROGRAM, &m_program);
+    glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &m_vao);
+    glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &m_arrayBuffer);
+    glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &m_elementBuffer);
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &m_readFramebuffer);
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &m_drawFramebuffer);
+    glGetIntegerv(GL_VIEWPORT, m_viewport.data());
+    glGetIntegerv(GL_SCISSOR_BOX, m_scissorBox.data());
+    glGetIntegerv(GL_ACTIVE_TEXTURE, &m_activeTexture);
+
+    for (std::size_t unit = 0; unit < m_texture2D.size(); ++unit)
+    {
+      glActiveTexture(GL_TEXTURE0 + static_cast<GLenum>(unit));
+      glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_texture2D[unit]);
+    }
+    glActiveTexture(m_activeTexture);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_activeTexture2D);
+
+    glGetIntegerv(GL_BLEND_SRC_RGB, &m_blendSrcRgb);
+    glGetIntegerv(GL_BLEND_DST_RGB, &m_blendDstRgb);
+    glGetIntegerv(GL_BLEND_SRC_ALPHA, &m_blendSrcAlpha);
+    glGetIntegerv(GL_BLEND_DST_ALPHA, &m_blendDstAlpha);
+    glGetIntegerv(GL_BLEND_EQUATION_RGB, &m_blendEquationRgb);
+    glGetIntegerv(GL_BLEND_EQUATION_ALPHA, &m_blendEquationAlpha);
+    glGetBooleanv(GL_COLOR_WRITEMASK, m_colorMask.data());
+    glGetBooleanv(GL_DEPTH_WRITEMASK, &m_depthMask);
+    glGetIntegerv(GL_DEPTH_FUNC, &m_depthFunc);
+    m_scissor = glIsEnabled(GL_SCISSOR_TEST);
+    m_blend = glIsEnabled(GL_BLEND);
+    m_depth = glIsEnabled(GL_DEPTH_TEST);
+    m_cull = glIsEnabled(GL_CULL_FACE);
+    m_framebufferSrgb = glIsEnabled(GL_FRAMEBUFFER_SRGB);
+  }
+
+  ~CStandaloneOpenGLInvocationStateGuard() { Restore(); }
+
+  void RestoreBeforePresentation() const { Restore(); }
+
+private:
+  static void SetEnabled(GLenum capability, GLboolean enabled)
+  {
+    if (enabled)
+      glEnable(capability);
+    else
+      glDisable(capability);
+  }
+
+  void Restore() const
+  {
+GLint beforeDrawFramebuffer = 0;
+    GLint beforeProgram = 0;
+    GLint beforeVao = 0;
+
+    glUseProgram(m_program);
+    glBindVertexArray(static_cast<GLuint>(m_vao));
+    glBindBuffer(GL_ARRAY_BUFFER, static_cast<GLuint>(m_arrayBuffer));
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, static_cast<GLuint>(m_elementBuffer));
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(m_readFramebuffer));
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(m_drawFramebuffer));
+    glViewport(m_viewport[0], m_viewport[1], m_viewport[2], m_viewport[3]);
+    glScissor(m_scissorBox[0], m_scissorBox[1], m_scissorBox[2], m_scissorBox[3]);
+    SetEnabled(GL_SCISSOR_TEST, m_scissor);
+
+    for (std::size_t unit = 0; unit < m_texture2D.size(); ++unit)
+    {
+      glActiveTexture(GL_TEXTURE0 + static_cast<GLenum>(unit));
+      glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(m_texture2D[unit]));
+    }
+    glActiveTexture(static_cast<GLenum>(m_activeTexture));
+    glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(m_activeTexture2D));
+
+    glBlendFuncSeparate(m_blendSrcRgb, m_blendDstRgb, m_blendSrcAlpha, m_blendDstAlpha);
+    glBlendEquationSeparate(m_blendEquationRgb, m_blendEquationAlpha);
+    SetEnabled(GL_BLEND, m_blend);
+    glColorMask(m_colorMask[0], m_colorMask[1], m_colorMask[2], m_colorMask[3]);
+    glDepthMask(m_depthMask);
+    glDepthFunc(m_depthFunc);
+    SetEnabled(GL_DEPTH_TEST, m_depth);
+    SetEnabled(GL_CULL_FACE, m_cull);
+    SetEnabled(GL_FRAMEBUFFER_SRGB, m_framebufferSrgb);
+
+  }
+
+  GLint m_program{};
+  GLint m_vao{};
+  GLint m_arrayBuffer{};
+  GLint m_elementBuffer{};
+  GLint m_readFramebuffer{};
+  GLint m_drawFramebuffer{};
+  GLint m_activeTexture{};
+  GLint m_activeTexture2D{};
+  std::array<GLint, 3> m_texture2D{};
+  GLint m_blendSrcRgb{};
+  GLint m_blendDstRgb{};
+  GLint m_blendSrcAlpha{};
+  GLint m_blendDstAlpha{};
+  GLint m_blendEquationRgb{};
+  GLint m_blendEquationAlpha{};
+  GLint m_depthFunc{};
+  std::array<GLint, 4> m_viewport{};
+  std::array<GLint, 4> m_scissorBox{};
+  std::array<GLboolean, 4> m_colorMask{};
+  GLboolean m_depthMask{};
+  GLboolean m_scissor{};
+  GLboolean m_blend{};
+  GLboolean m_depth{};
+  GLboolean m_cull{};
+  GLboolean m_framebufferSrgb{};
+};
+
 std::optional<KODI::VIDEO::VideoColorImportedLayout> ToQualifiedImportedLayout(
     const KODI::VIDEO::LIBPLACEBO::LibplaceboImportedResourceLayout& layout)
 {
@@ -78,7 +208,17 @@ std::optional<KODI::VIDEO::VideoColorImportedLayout> ToQualifiedImportedLayout(
   KODI::VIDEO::VideoColorImportedLayout result;
   result.importedTextureCount = static_cast<uint8_t>(layout.planes.size());
   result.libplaceboPlaneCount = result.importedTextureCount;
-  result.packing = {layout.sampleDepth, layout.storageDepth, layout.bitShift};
+  // LibplaceboImportedResourceLayout records the physical sample/storage
+  // depths and exact bit shift. Under VideoStoragePacking's invariant a
+  // non-zero shift is uniquely MSB-aligned; zero shift is the canonical
+  // LSB-aligned representation. Do not drop this semantic when publishing
+  // the qualified imported layout.
+  const auto alignment =
+      layout.bitShift == 0
+          ? KODI::VIDEO::VideoSamplePacking::LSB_ALIGNED
+          : KODI::VIDEO::VideoSamplePacking::MSB_ALIGNED;
+  result.packing = {layout.sampleDepth, layout.storageDepth,
+                    layout.bitShift, alignment};
   for (std::size_t index = 0; index < layout.planes.size(); ++index)
   {
     const auto& plane = layout.planes[index];
@@ -110,6 +250,7 @@ struct CRendererLibplacebo::StandaloneGraph
   std::unique_ptr<CLibplaceboRendererSlots> slots;
   std::unique_ptr<COpenGLLibplaceboRenderTargetProvider> targetProvider;
   std::unique_ptr<KODI::VIDEO::LIBPLACEBO::LibplaceboRenderTargetResource> target;
+  KODI::VIDEO::VideoRenderTargetPreparationProducerOwner outputPreparationRenderTargetProducer;
   std::unique_ptr<COpenGLLibplaceboCompletionProvider> completionProvider;
   std::unique_ptr<CLibplaceboRenderExecutor> executor;
   std::unique_ptr<CLibplaceboPresentationCoordinator> presentationCoordinator;
@@ -121,7 +262,6 @@ struct CRendererLibplacebo::StandaloneGraph
   std::unique_ptr<CSoftwareFrameImporter> softwareImporter;
   std::unique_ptr<CVaapiDmaBufExportAdapter> vaapiExporter;
   std::unique_ptr<CVaapiDmaBufFrameImporter> vaapiImporter;
-  std::shared_ptr<IOpenGLContextRetirementObserver> retirementObserver;
   KODI::WINDOWING::WAYLAND::OpenGLContextRetirementObserverRegistration observerRegistration;
   bool admissionClosed{true};
   bool executionQualified{};
@@ -242,7 +382,7 @@ class CStandaloneGraphRetirementObserver final : public IOpenGLContextRetirement
 {
 public:
   explicit CStandaloneGraphRetirementObserver(
-      std::weak_ptr<CRendererLibplacebo::StandaloneGraph> graph)
+      std::shared_ptr<CRendererLibplacebo::StandaloneGraph> graph)
     : m_graph(std::move(graph))
   {
   }
@@ -250,15 +390,468 @@ public:
   OpenGLContextRetirementResult OnOpenGLContextRetiring(
       const OpenGLContextLifetimeLease& lease) override
   {
-    const auto graph = m_graph.lock();
-    if (!graph)
+    if (!m_graph)
       return {lease.Generation(), OpenGLContextRetirementDisposition::STALE};
-    return {lease.Generation(), graph->Retire(lease)};
+    return {lease.Generation(), m_graph->Retire(lease)};
   }
 
 private:
-  std::weak_ptr<CRendererLibplacebo::StandaloneGraph> m_graph;
+  std::shared_ptr<CRendererLibplacebo::StandaloneGraph> m_graph;
 };
+
+struct StandaloneTargetRealizationResult
+{
+  RendererFrameRealizationResult realization;
+  bool exactContentReady{false};
+  bool producerReady{false};
+};
+
+StandaloneTargetRealizationResult RealizeStandaloneTarget(
+    CRendererLibplacebo::StandaloneGraph& graph,
+    const LibplaceboBackendSnapshot& backend,
+    const RenderFrameHandle& handle,
+    KODI::VIDEO::LIBPLACEBO::RendererFieldRealizationIdentity fieldRealization)
+{
+  StandaloneTargetRealizationResult outcome;
+  if (!backend.IsReady() || !graph.slots || !graph.target || !graph.executor || !graph.core ||
+      !graph.completionProvider || !graph.softwareImporter || !graph.vaapiImporter ||
+      backend.executionContext.contextGeneration != graph.contextGeneration)
+  {
+    return outcome;
+  }
+
+  KODI::VIDEO::LIBPLACEBO::RendererSlotHandle slot;
+  if (const auto* staged =
+          graph.slots->FindStagedSubmission(handle, backend.executionContext, &slot))
+  {
+    if (!staged->picture)
+      return outcome;
+    const VideoPictureIdentity stagedIdentity = staged->picture->identity;
+    KODI::VIDEO::LIBPLACEBO::LibplaceboFrameImportRequest importRequest{
+        staged->picture.get(), staged->primary, backend.executionContext, backend};
+    KODI::VIDEO::LIBPLACEBO::ILibplaceboFrameImporter* importer{};
+    const auto softwareAdmission = graph.softwareImporter->CanImport(importRequest);
+    const auto vaapiAdmission = graph.vaapiImporter->CanImport(importRequest);
+    if (softwareAdmission ==
+        KODI::VIDEO::LIBPLACEBO::LibplaceboFrameImportAdmission::ACCEPTED)
+    {
+      importer = graph.softwareImporter.get();
+    }
+    else if (vaapiAdmission ==
+             KODI::VIDEO::LIBPLACEBO::LibplaceboFrameImportAdmission::ACCEPTED)
+    {
+      importer = graph.vaapiImporter.get();
+    }
+    const auto retirePreGpuFailure =
+        [&](RendererFrameRealizationFailureReason failureReason)
+        {
+          // No GPU render work was issued. Remove the decoder CopyRef so this
+          // picture cannot be re-imported every RenderUpdate(), then revoke this
+          // renderer-local generation. Physical terminal release remains owned by
+          // RenderManager through TryReleaseBuffer().
+          graph.slots->ClearStagedSubmission(slot, backend.executionContext);
+          const auto producerRetirement =
+              graph.outputPreparationRenderTargetProducer.RetirePhysicalLifetime();
+          if (producerRetirement.status ==
+                  KODI::VIDEO::OutputPreparationProducerPublicationStatus::INVALID ||
+              producerRetirement.status ==
+                  KODI::VIDEO::OutputPreparationProducerPublicationStatus::GENERATION_EXHAUSTED)
+          {
+            CLog::LogF(LOGERROR,
+                       "STANDALONE-LIBPLACEBO render-target producer invalidation failed "
+                       "handle={} status={} publicationGeneration={}",
+                       handle.ToString(), static_cast<int>(producerRetirement.status),
+                       producerRetirement.publicationGeneration);
+          }
+
+          const auto retired =
+              graph.slots->Retire(slot, backend.executionContext);
+
+          CLog::LogF(
+              LOGDEBUG,
+              "STANDALONE-LIBPLACEBO pre-GPU retirement handle={} retireStatus={} reason={}",
+              handle.ToString(), static_cast<int>(retired), static_cast<int>(failureReason));
+
+          outcome.realization = RendererFrameRealizationResult::PreGpuFailure(
+              handle, stagedIdentity, failureReason);
+          return outcome;
+        };
+
+    if (importer == nullptr)
+    {
+      CLog::LogF(LOGERROR,
+                 "STANDALONE-LIBPLACEBO unsupported source handle={} layout={} planes={} "
+                 "softwareAdmission={} vaapiAdmission={}",
+                 handle.ToString(), static_cast<int>(staged->picture->sourceColorState.layout.kind),
+                 staged->picture->sourceColorState.layout.planeCount,
+                 static_cast<int>(softwareAdmission), static_cast<int>(vaapiAdmission));
+
+      return retirePreGpuFailure(
+          RendererFrameRealizationFailureReason::UNSUPPORTED_SOURCE);
+    }
+
+    auto imported = importer->Import(importRequest);
+
+
+    if (imported.status != KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::SUCCESS ||
+        !imported.imported)
+    {
+      CLog::LogF(LOGERROR,
+                 "STANDALONE-LIBPLACEBO import failed handle={} status={}",
+                 handle.ToString(), static_cast<int>(imported.status));
+
+      return retirePreGpuFailure(
+          RendererFrameRealizationFailureReason::IMPORT_FAILED);
+    }
+
+    const auto importedLayout =
+        ToQualifiedImportedLayout(imported.imported->layout);
+
+    if (!importedLayout)
+    {
+      CLog::LogF(
+          LOGERROR,
+          "STANDALONE-LIBPLACEBO imported layout qualification failed "
+          "handle={} sampleDepth={} storageDepth={} bitShift={} planes={}",
+          handle.ToString(),
+          imported.imported->layout.sampleDepth,
+          imported.imported->layout.storageDepth,
+          imported.imported->layout.bitShift,
+          imported.imported->layout.planes.size());
+
+      // The candidate was never published to RendererSlots. Retire it through
+      // the exact importer/backend pair that created it.
+      const auto containment =
+          importer->Retire(*imported.imported, backend);
+
+      if (containment !=
+          KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::SUCCESS)
+      {
+        CLog::LogF(
+            LOGERROR,
+            "STANDALONE-LIBPLACEBO unpublished import containment failed "
+            "handle={} status={}",
+            handle.ToString(), static_cast<int>(containment));
+      }
+
+      return retirePreGpuFailure(
+          RendererFrameRealizationFailureReason::IMPORTED_LAYOUT_INVALID);
+    }
+
+    CLog::LogF(
+        LOGDEBUG,
+        "STANDALONE-LIBPLACEBO imported layout qualified "
+        "handle={} textures={} planes={} packing={}/{}/{} alignment={}",
+        handle.ToString(),
+        importedLayout->importedTextureCount,
+        importedLayout->libplaceboPlaneCount,
+        importedLayout->packing.sampleDepth,
+        importedLayout->packing.storageDepth,
+        importedLayout->packing.bitShift,
+        static_cast<int>(importedLayout->packing.alignment));
+
+    const bool candidateStructurallyValid =
+        imported.imported->IsStructurallyValid();
+
+    const bool candidateHasOwnedPlanes =
+        imported.imported->HasOwnedPlanes();
+
+    const bool candidateResourceMatches =
+        imported.imported->resource == staged->primary;
+
+    const bool candidateContextMatches =
+        imported.imported->executionContext ==
+        backend.executionContext;
+
+    const auto attachStatus =
+        graph.slots->AttachImportedResource(
+            slot,
+            staged->primary,
+            backend.executionContext,
+            *imported.imported,
+            *importer,
+            backend);
+
+
+    if (attachStatus !=
+        KODI::VIDEO::LIBPLACEBO::RendererSlotImportStatus::ACCEPTED)
+    {
+      CLog::LogF(
+          LOGERROR,
+          "STANDALONE-LIBPLACEBO import publication failed "
+          "handle={} status={} structural={} ownedPlanes={} "
+          "resourceMatch={} contextMatch={}",
+          handle.ToString(),
+          static_cast<int>(attachStatus),
+          candidateStructurallyValid,
+          candidateHasOwnedPlanes,
+          candidateResourceMatches,
+          candidateContextMatches);
+
+      // Ordinary AttachImportedResource rejection retires the candidate
+      // itself. A stale-context pre-check deliberately cannot do so; contain
+      // any still-owned candidate through the exact importer if necessary.
+      if (imported.imported->HasOwnedPlanes())
+      {
+        const auto containment =
+            importer->Retire(*imported.imported, backend);
+
+        if (containment !=
+            KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::SUCCESS)
+        {
+          CLog::LogF(
+              LOGERROR,
+              "STANDALONE-LIBPLACEBO rejected import containment failed "
+              "handle={} status={}",
+              handle.ToString(),
+              static_cast<int>(containment));
+        }
+      }
+      return retirePreGpuFailure(
+          RendererFrameRealizationFailureReason::IMPORT_PUBLICATION_FAILED);
+    }
+
+    KODI::VIDEO::QualifiedVideoExecution execution = staged->execution;
+    if (auto* request = std::get_if<KODI::VIDEO::VideoColorRenderRequest>(&execution.value))
+    {
+      request->importedLayout = *importedLayout;
+
+    }
+    else if (auto* direct =
+                 std::get_if<KODI::VIDEO::DirectVideoExecutionAuthorization>(&execution.value))
+    {
+    }
+
+
+    const auto render = graph.executor->ExecutePrimary(
+        *graph.backend, *graph.core, *graph.completionProvider, *graph.slots,
+        *graph.target, slot, staged->picture->identity, staged->primary, execution,
+        fieldRealization);
+
+
+    // The importer owns the source lifetime after AttachImportedResource; the
+    // staged CopyRef is now redundant even if render issued/failed and is
+    // never used to retry a possibly-issued operation.
+    graph.slots->ClearStagedSubmission(slot, backend.executionContext);
+
+    if (render.status != KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::SUCCESS)
+    {
+      const auto producerRetirement =
+          graph.outputPreparationRenderTargetProducer.RetirePhysicalLifetime();
+      if (producerRetirement.status ==
+              KODI::VIDEO::OutputPreparationProducerPublicationStatus::INVALID ||
+          producerRetirement.status ==
+              KODI::VIDEO::OutputPreparationProducerPublicationStatus::GENERATION_EXHAUSTED)
+      {
+        CLog::LogF(LOGERROR,
+                   "STANDALONE-LIBPLACEBO render-target producer invalidation failed "
+                   "handle={} status={} publicationGeneration={}",
+                   handle.ToString(), static_cast<int>(producerRetirement.status),
+                   producerRetirement.publicationGeneration);
+      }
+      CLog::LogF(LOGERROR, "STANDALONE-LIBPLACEBO render failed handle={} work={} status={}",
+                 handle.ToString(), render.work.workGeneration, static_cast<int>(render.status));
+      return {};
+    }
+
+    const KODI::VIDEO::VideoOutputColorState* desiredOutput = nullptr;
+    if (const auto* process = execution.ProcessRequest())
+      desiredOutput = &process->desiredOutput;
+    else if (const auto* direct = execution.DirectAuthorization())
+      desiredOutput = &direct->desiredOutput;
+
+    const auto& descriptor = graph.target->Descriptor();
+    if (desiredOutput == nullptr ||
+        !KODI::VIDEO::IsVideoColorOutputStateValid(*desiredOutput) ||
+        !descriptor.IsStructurallyValid())
+    {
+      const auto producerRetirement =
+          graph.outputPreparationRenderTargetProducer.RetirePhysicalLifetime();
+      CLog::LogF(LOGERROR,
+                 "STANDALONE-LIBPLACEBO render-target producer publication rejected "
+                 "handle={} desiredOutput={} targetValid={} retirementStatus={}",
+                 handle.ToString(), desiredOutput != nullptr, descriptor.IsStructurallyValid(),
+                 static_cast<int>(producerRetirement.status));
+      return {};
+    }
+
+    const auto producerPublication =
+        graph.outputPreparationRenderTargetProducer.PublishAvailable(
+            backend.executionContext.contextGeneration, desiredOutput->encoding,
+            KODI::VIDEO::OutputColorRange::FULL, descriptor.width, descriptor.height,
+            KODI::VIDEO::VideoRenderTargetFormat::RGBA16_FLOAT,
+            KODI::VIDEO::OutputPreparationSupport::UNSUPPORTED);
+    if (producerPublication.status !=
+            KODI::VIDEO::OutputPreparationProducerPublicationStatus::PUBLISHED &&
+        producerPublication.status !=
+            KODI::VIDEO::OutputPreparationProducerPublicationStatus::UNCHANGED)
+    {
+      const auto producerRetirement =
+          graph.outputPreparationRenderTargetProducer.RetirePhysicalLifetime();
+      CLog::LogF(LOGERROR,
+                 "STANDALONE-LIBPLACEBO render-target producer publication failed "
+                 "handle={} status={} publicationGeneration={} retirementStatus={}",
+                 handle.ToString(), static_cast<int>(producerPublication.status),
+                 producerPublication.publicationGeneration,
+                 static_cast<int>(producerRetirement.status));
+      return {};
+    }
+
+    CLog::LogF(LOGDEBUG,
+               "STANDALONE-LIBPLACEBO render-target producer available "
+               "handle={} publicationGeneration={} contextGeneration={} encoding={} "
+               "allocation={}x{}",
+               handle.ToString(), producerPublication.publicationGeneration,
+               backend.executionContext.contextGeneration,
+               static_cast<int>(desiredOutput->encoding), descriptor.width, descriptor.height);
+  }
+
+
+  // Q2C.5C retained field realization:
+  //
+  // Decoder staging is intentionally shorter-lived than renderer ownership.
+  // If a different exact field/pass is requested after staging has been
+  // cleared, rebuild only the call-scoped execution evidence from the exact
+  // retained execution and imported resource.  Never re-import the picture and
+  // never recover policy from VideoPicture after its staging lifetime ended.
+  {
+    const auto& currentContent = graph.target->CurrentContent();
+    const bool requestedFieldAlreadyReady =
+        currentContent && currentContent->IsPresentable() &&
+        currentContent->identity.renderedWork.fieldRealization == fieldRealization;
+
+    if (!requestedFieldAlreadyReady)
+    {
+      KODI::VIDEO::LIBPLACEBO::RendererSlotHandle retainedSlot;
+      const auto* retainedExecution =
+          graph.slots->FindRetainedExecution(
+              handle, backend.executionContext, &retainedSlot);
+
+      if (retainedExecution != nullptr)
+      {
+        const auto retainedSnapshot = graph.slots->Snapshot(retainedSlot);
+        const auto* retainedIdentity = retainedExecution->Identity();
+        const auto* retainedHandle = retainedExecution->Handle();
+
+        if (!retainedSnapshot || retainedIdentity == nullptr ||
+            retainedHandle == nullptr ||
+            *retainedHandle != handle ||
+            retainedSnapshot->resources.primary.primaryHandle != handle ||
+            !SamePresentation(
+                *retainedIdentity, retainedSnapshot->presentationIdentity))
+        {
+          return outcome;
+        }
+
+        // The slot retains policy/execution authority while resourceStates
+        // retain the imported storage lifetime.  Copy the authority for this
+        // call and bind it to immutable evidence from that same exact import.
+        KODI::VIDEO::QualifiedVideoExecution execution = *retainedExecution;
+
+        {
+          auto importedBorrow =
+              graph.slots->AcquireImportedResourceBorrow(
+                  retainedSlot,
+                  *retainedIdentity,
+                  retainedSnapshot->resources.primary,
+                  backend.executionContext);
+
+          if (!importedBorrow.IsAccepted() || !importedBorrow.borrow)
+            return outcome;
+
+          const auto importedLayout =
+              ToQualifiedImportedLayout(importedBorrow.borrow->Bundle().layout);
+
+          if (!importedLayout)
+            return outcome;
+
+          if (auto* process =
+                  std::get_if<KODI::VIDEO::VideoColorRenderRequest>(
+                      &execution.value))
+          {
+            process->importedLayout = *importedLayout;
+          }
+
+          // The temporary borrow ends here. ExecutePrimary acquires its own
+          // exact lifetime borrow for the GPU issue below.
+        }
+
+        const auto render =
+            graph.executor->ExecutePrimary(
+                *graph.backend,
+                *graph.core,
+                *graph.completionProvider,
+                *graph.slots,
+                *graph.target,
+                retainedSlot,
+                *retainedIdentity,
+                retainedSnapshot->resources.primary,
+                execution,
+                fieldRealization);
+
+        if (render.status !=
+            KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::SUCCESS)
+        {
+          // Preserve the existing ExecutePrimary failure semantics.  This
+          // operation may already have issued GPU work, so it must not be
+          // forged into RendererFrameRealizationResult::PRE_GPU_FAILURE.
+          const auto producerRetirement =
+              graph.outputPreparationRenderTargetProducer.RetirePhysicalLifetime();
+
+          if (producerRetirement.status ==
+                  KODI::VIDEO::
+                      OutputPreparationProducerPublicationStatus::INVALID ||
+              producerRetirement.status ==
+                  KODI::VIDEO::
+                      OutputPreparationProducerPublicationStatus::
+                          GENERATION_EXHAUSTED)
+          {
+            CLog::LogF(
+                LOGERROR,
+                "STANDALONE-LIBPLACEBO retained-field producer "
+                "invalidation failed handle={} status={} "
+                "publicationGeneration={}",
+                handle.ToString(),
+                static_cast<int>(producerRetirement.status),
+                producerRetirement.publicationGeneration);
+          }
+
+          CLog::LogF(
+              LOGERROR,
+              "STANDALONE-LIBPLACEBO retained-field render failed "
+              "handle={} work={} field={} pass={} status={}",
+              handle.ToString(),
+              render.work.workGeneration,
+              static_cast<int>(fieldRealization.field),
+              static_cast<int>(fieldRealization.pass),
+              static_cast<int>(render.status));
+
+          return outcome;
+        }
+      }
+    }
+  }
+
+  const auto exactSlot = graph.slots->FindSlotForPresentation(handle, backend.executionContext);
+  const auto slotSnapshot = exactSlot ? graph.slots->Snapshot(*exactSlot) : std::nullopt;
+  const auto& current = graph.target->CurrentContent();
+  outcome.exactContentReady =
+      slotSnapshot && current && current->IsPresentable() &&
+      SamePresentation(current->presentation, slotSnapshot->presentationIdentity) &&
+      slotSnapshot->resources.primary.primaryHandle == handle &&
+      current->identity.renderedWork.fieldRealization == fieldRealization;
+
+  const auto producer = graph.outputPreparationRenderTargetProducer.GetSnapshot();
+  const auto& descriptor = graph.target->Descriptor();
+  outcome.producerReady =
+      outcome.exactContentReady && producer.IsValid() &&
+      producer.facts.availability == KODI::VIDEO::OutputPreparationAvailability::AVAILABLE &&
+      producer.facts.executionContextGeneration == backend.executionContext.contextGeneration &&
+      producer.facts.allocationWidth == descriptor.width &&
+      producer.facts.allocationHeight == descriptor.height &&
+      producer.facts.format == KODI::VIDEO::VideoRenderTargetFormat::RGBA16_FLOAT;
+  return outcome;
+}
 } // namespace
 
 CBaseRenderer* CRendererLibplacebo::Create(CVideoBuffer*)
@@ -360,10 +953,11 @@ bool CRendererLibplacebo::PrepareStandaloneGraph()
   graph->windowSystem = windowSystem;
   graph->contextGeneration = context.generation;
   // Register before native construction so context retirement can unwind even
-  // a partial candidate only through its exact old context.
-  graph->retirementObserver = std::make_shared<CStandaloneGraphRetirementObserver>(graph);
+  // a partial candidate only through its exact old context. The observer owns
+  // the graph strongly; the graph owns only the weak-registration token.
+  auto retirementObserver = std::make_shared<CStandaloneGraphRetirementObserver>(graph);
   graph->observerRegistration =
-      windowSystem->RegisterOpenGLContextRetirementObserver(graph->retirementObserver);
+      windowSystem->RegisterOpenGLContextRetirementObserver(retirementObserver);
   if (!graph->observerRegistration.IsRegistered())
     return false;
 
@@ -426,6 +1020,8 @@ bool CRendererLibplacebo::PrepareStandaloneGraph()
     return false;
   }
 
+  m_retirementObserver = std::move(retirementObserver);
+  m_terminalPhysicalOwnershipTransferred = false;
   m_graph = std::move(graph);
   m_lifecycle = StandaloneLibplaceboLifecycle::PREPARED_CONTEXT;
   return true;
@@ -447,16 +1043,51 @@ RendererExecutionBindStatus CRendererLibplacebo::PromotePreparedGraph(uint64_t g
   return RendererExecutionBindStatus::ACCEPTED;
 }
 
-bool CRendererLibplacebo::Configure(const VideoPicture&, float, unsigned int)
+bool CRendererLibplacebo::Configure(const VideoPicture& picture,
+                                     float fps,
+                                     unsigned int orientation)
 {
+  bool graphReady = false;
   if (m_lifecycle == StandaloneLibplaceboLifecycle::EXECUTION_QUALIFIED)
-    return true;
-  if (m_lifecycle == StandaloneLibplaceboLifecycle::PREPARED_CONTEXT && m_graph &&
-      m_graph->IsExactCurrent())
   {
-    return true;
+    graphReady = m_graph && m_graph->IsExactCurrent();
   }
-  return PrepareStandaloneGraph();
+  else if (m_lifecycle == StandaloneLibplaceboLifecycle::PREPARED_CONTEXT && m_graph &&
+           m_graph->IsExactCurrent())
+  {
+    graphReady = true;
+  }
+  else
+  {
+    graphReady = PrepareStandaloneGraph();
+  }
+
+  if (!graphReady || picture.videoBuffer == nullptr)
+    return false;
+
+  // CBaseRenderer owns the authoritative source/view/destination geometry.
+  // Standalone presentation consumes GetVideoRect() every frame, so Configure
+  // must establish the same base-renderer geometry contract as the existing
+  // GL renderers before any presentation layout can be published.
+  m_format = picture.videoBuffer->GetFormat();
+  m_sourceWidth = picture.iWidth;
+  m_sourceHeight = picture.iHeight;
+  m_renderOrientation = orientation;
+  m_fps = fps;
+  m_iFlags =
+      GetFlagsChromaPosition(picture.chroma_position) | GetFlagsStereoMode(picture.stereoMode);
+
+  CalculateFrameAspectRatio(picture.iDisplayWidth, picture.iDisplayHeight);
+  SetViewMode(m_videoSettings.m_ViewMode);
+  ManageRenderArea();
+
+  CLog::LogF(LOGDEBUG,
+             "STANDALONE-LIBPLACEBO configured geometry source={}x{} display={}x{} "
+             "destination={:.3f},{:.3f}->{:.3f},{:.3f}",
+             picture.iWidth, picture.iHeight, picture.iDisplayWidth, picture.iDisplayHeight,
+             m_destRect.x1, m_destRect.y1, m_destRect.x2, m_destRect.y2);
+
+  return true;
 }
 
 bool CRendererLibplacebo::IsConfigured()
@@ -508,7 +1139,8 @@ RendererSubmissionResult CRendererLibplacebo::SubmitVideoPicture(
     return {RendererSubmissionStatus::STALE_HANDLE, RendererSubmissionDisposition::CALLER_RETAINED};
   }
   if (const auto* color = execution.ProcessRequest();
-      color && !KODI::VIDEO::ValidateVideoColorRenderRequestTransport(*color, handle, picture.identity))
+      color && !KODI::VIDEO::ValidateVideoColorRenderRequestTransportFieldAware(
+                   *color, handle, picture.identity))
     return {RendererSubmissionStatus::UNSUPPORTED_RESOURCE,
             RendererSubmissionDisposition::CALLER_RETAINED};
 
@@ -574,11 +1206,21 @@ KODI::VIDEO::RendererQualifiedExecutionAdmission CRendererLibplacebo::AdmitQuali
   // current execution only; it does not select output behavior.
   const auto* direct = execution.DirectAuthorization();
   const auto* colorRequest = execution.ProcessRequest();
-  if (!execution.IsGenerationQualified() || execution.Identity() == nullptr || execution.Handle() == nullptr ||
-      (direct && direct->scanMode != KODI::VIDEO::SourceScanMode::PROGRESSIVE) ||
-      (colorRequest && colorRequest->scanMode != KODI::VIDEO::SourceScanMode::PROGRESSIVE))
+  const auto supportedScanMode =
+      [](KODI::VIDEO::SourceScanMode scanMode) noexcept
+      {
+        return scanMode == KODI::VIDEO::SourceScanMode::PROGRESSIVE ||
+               scanMode == KODI::VIDEO::SourceScanMode::INTERLACED;
+      };
+
+  if (!execution.IsGenerationQualified() || execution.Identity() == nullptr ||
+      execution.Handle() == nullptr ||
+      (direct && !supportedScanMode(direct->scanMode)) ||
+      (colorRequest && !supportedScanMode(colorRequest->scanMode)))
+  {
     return KODI::VIDEO::RejectQualifiedVideoExecution(
         execution, KODI::VIDEO::RendererQualifiedExecutionRejection::UNSUPPORTED_PROCESSING);
+  }
   return {colorRequest && colorRequest->execution == KODI::VIDEO::ColorExecutionDisposition::SAFE_FALLBACK
               ? KODI::VIDEO::RendererQualifiedExecutionDisposition::AUTHORIZED_SAFE_FALLBACK
               : KODI::VIDEO::RendererQualifiedExecutionDisposition::EXACT_EXECUTION,
@@ -602,7 +1244,7 @@ KODI::VIDEO::RendererColorCapabilities CRendererLibplacebo::GetColorCapabilities
     return capabilities;
   // These are existing S08 execution capabilities only. Output selection
   // remains in the RenderManager/window-system control plane.
-  capabilities.sourceImport = KODI::VIDEO::SourceImportCapability::PROGRESSIVE_IMPORTABLE;
+  capabilities.sourceImport = KODI::VIDEO::SourceImportCapability::FIELD_AWARE_IMPORTABLE;
   capabilities.dolbyVision =
       KODI::VIDEO::DolbyVisionProcessingCapability::SINGLE_LAYER_NO_RESIDUAL;
   capabilities.dolbyVisionNlqReshape = false;
@@ -617,11 +1259,124 @@ KODI::VIDEO::RendererColorCapabilities CRendererLibplacebo::GetColorCapabilities
 KODI::VIDEO::VideoRenderTargetPreparationProducerSnapshot CRendererLibplacebo::
     GetOutputPreparationRenderTargetSnapshot() const
 {
-  return {};
+  if (!m_graph || m_lifecycle != StandaloneLibplaceboLifecycle::EXECUTION_QUALIFIED ||
+      !m_graph->IsLifetimeCurrent())
+  {
+    return {};
+  }
+  return m_graph->outputPreparationRenderTargetProducer.GetSnapshot();
 }
 
-void CRendererLibplacebo::PrepareQualifiedOutputRenderTarget(const RenderFrameHandle&)
+void CRendererLibplacebo::PrepareQualifiedOutputRenderTarget(const RenderFrameHandle& handle,
+                                                               uint32_t fieldFlags)
 {
+  // Preparation owns no presentation admission. It realizes the exact staged
+  // frame into the renderer-owned high-precision target only, publishes the
+  // producer facts needed by output qualification, and never invokes the
+  // presenter. This breaks the qualified-output bootstrap dependency without
+  // manufacturing physical presentation authority.
+  if (!m_graph || m_lifecycle != StandaloneLibplaceboLifecycle::EXECUTION_QUALIFIED ||
+      !m_graph->IsExactCurrent() || !handle.QueueIndexValid(NUM_BUFFERS) || !handle.HasGeneration())
+  {
+    return;
+  }
+
+  const auto backend = m_graph->backend->Snapshot();
+  if (!backend.IsReady() || backend.executionContext.contextGeneration != m_graph->contextGeneration)
+    return;
+
+  std::optional<KODI::VIDEO::OutputEncoding> expectedEncoding;
+  KODI::VIDEO::LIBPLACEBO::RendererSlotHandle stagedSlot;
+  if (const auto* staged =
+          m_graph->slots->FindStagedSubmission(handle, backend.executionContext, &stagedSlot))
+  {
+    if (!staged->picture || !staged->execution.IsGenerationQualified() ||
+        staged->execution.Handle() == nullptr || *staged->execution.Handle() != handle ||
+        staged->execution.RendererExecutionGeneration() != GetRendererExecutionGeneration())
+    {
+      return;
+    }
+
+    if (const auto* process = staged->execution.ProcessRequest())
+      expectedEncoding = process->desiredOutput.encoding;
+    else if (const auto* direct = staged->execution.DirectAuthorization())
+      expectedEncoding = direct->desiredOutput.encoding;
+  }
+
+  CStandaloneOpenGLInvocationStateGuard glInvocationState;
+  const auto completions = m_graph->executor->MaintainCompletions(
+      *m_graph->backend, *m_graph->completionProvider, *m_graph->slots, *m_graph->target);
+  if (completions.status != KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus::SUCCESS)
+  {
+    static_cast<void>(m_graph->outputPreparationRenderTargetProducer.RetirePhysicalLifetime());
+    CLog::LogF(LOGWARNING,
+               "STANDALONE-LIBPLACEBO qualified target preparation blocked "
+               "handle={} completionStatus={}",
+               handle.ToString(), static_cast<int>(completions.status));
+    return;
+  }
+
+  // Q2C.6A field-qualified blocked preparation:
+  //
+  // Progressive preparation remains FULL/FRAME. For Bob, RenderManager
+  // supplies the exact physical FIELD0 realization that it will request again
+  // after output activation. RealizeStandaloneTarget's exact-content identity
+  // then prevents that first field from being rendered twice.
+  const auto fieldRealization =
+      KODI::VIDEO::LIBPLACEBO::MakeRendererFieldRealizationIdentity(
+          (fieldFlags & RENDER_FLAG_TOP) != 0,
+          (fieldFlags & RENDER_FLAG_BOT) != 0,
+          (fieldFlags & RENDER_FLAG_FIELD0) != 0,
+          (fieldFlags & RENDER_FLAG_FIELD1) != 0);
+
+  if (!fieldRealization)
+  {
+    static_cast<void>(
+        m_graph->outputPreparationRenderTargetProducer.RetirePhysicalLifetime());
+
+    CLog::LogF(
+        LOGWARNING,
+        "STANDALONE-LIBPLACEBO qualified target preparation rejected "
+        "invalid field realization handle={} flags=0x{:x}",
+        handle.ToString(), fieldFlags);
+    return;
+  }
+
+  // Preparation is allowed to realize only FULL/FRAME or the first exact Bob
+  // field. FIELD1 belongs to normal presentation sequencing after activation.
+  if (fieldRealization->pass ==
+      KODI::VIDEO::LIBPLACEBO::RendererFieldPass::FIELD1)
+  {
+    static_cast<void>(
+        m_graph->outputPreparationRenderTargetProducer.RetirePhysicalLifetime());
+
+    CLog::LogF(
+        LOGWARNING,
+        "STANDALONE-LIBPLACEBO qualified target preparation rejected "
+        "FIELD1 handle={} flags=0x{:x}",
+        handle.ToString(), fieldFlags);
+    return;
+  }
+
+  const auto realized =
+      RealizeStandaloneTarget(*m_graph, backend, handle, *fieldRealization);
+  const auto producer = m_graph->outputPreparationRenderTargetProducer.GetSnapshot();
+  const bool expectedEncodingMatches =
+      !expectedEncoding ||
+      (producer.IsValid() && producer.facts.encoding == *expectedEncoding);
+  const bool ready = realized.exactContentReady && realized.producerReady &&
+                     expectedEncodingMatches;
+  if (!ready)
+  {
+    static_cast<void>(m_graph->outputPreparationRenderTargetProducer.RetirePhysicalLifetime());
+  }
+
+  CLog::LogF(ready ? LOGDEBUG : LOGWARNING,
+             "STANDALONE-LIBPLACEBO qualified target preparation "
+             "handle={} exactContent={} producerReady={} encodingMatch={} "
+             "preGpuFailure={}",
+             handle.ToString(), realized.exactContentReady, realized.producerReady,
+             expectedEncodingMatches, realized.realization.IsPreGpuFailure());
 }
 
 KODI::VIDEO::ColorOutputSignalSubmissionStatus CRendererLibplacebo::SubmitColorOutputSignal(
@@ -671,15 +1426,17 @@ void CRendererLibplacebo::RetireStandaloneGraph() noexcept
   if (m_graph->nativeResourcesRetired)
   {
     m_graph->observerRegistration.Reset();
-    m_graph->retirementObserver.reset();
+    m_retirementObserver.reset();
     m_graph.reset();
     m_lifecycle = StandaloneLibplaceboLifecycle::UNCONFIGURED;
     return;
   }
 
-  const auto lease = m_graph->windowSystem
-                         ? m_graph->windowSystem->AcquireOpenGLContextLease(m_graph->contextGeneration)
-                         : std::nullopt;
+  auto* windowSystem = dynamic_cast<CWinSystemWaylandEGLContextGL*>(CServiceBroker::GetWinSystem());
+  const auto lease =
+      windowSystem != nullptr && windowSystem == m_graph->windowSystem
+          ? windowSystem->AcquireOpenGLContextLease(m_graph->contextGeneration)
+          : std::nullopt;
   if (!lease)
   {
     m_lifecycle = StandaloneLibplaceboLifecycle::CONTAINED;
@@ -687,14 +1444,17 @@ void CRendererLibplacebo::RetireStandaloneGraph() noexcept
   }
 
   m_lifecycle = StandaloneLibplaceboLifecycle::RETIRING;
-  m_graph->observerRegistration.Reset();
   const auto result = m_graph->Retire(*lease);
   if (result != OpenGLContextRetirementDisposition::QUIESCENT)
   {
+    // Keep the weak observer registration alive. A later exact context
+    // retirement may still reconcile this graph while the renderer owns it.
     m_lifecycle = StandaloneLibplaceboLifecycle::CONTAINED;
     return;
   }
-  m_graph->retirementObserver.reset();
+
+  m_graph->observerRegistration.Reset();
+  m_retirementObserver.reset();
   m_graph.reset();
   m_lifecycle = StandaloneLibplaceboLifecycle::UNCONFIGURED;
 }
@@ -737,9 +1497,50 @@ bool CRendererLibplacebo::Flush(bool)
   return result.status == RendererCompletionReconcileStatus::SUCCESS;
 }
 
-RendererFlushResult CRendererLibplacebo::FlushWithDisposition(const RenderFlushRequest&)
+RendererFlushResult CRendererLibplacebo::FlushWithDisposition(
+    const RenderFlushRequest& request)
 {
-  return {};
+  RendererFlushResult result;
+
+  // Standalone imported source resources belong to one exact logical frame
+  // generation. Do not claim reusable per-frame buffers across any flush.
+  // The renderer-owned off-screen target is a separate lifetime and is not
+  // represented by RendererFlushResult::buffersPreserved.
+  result.buffersPreserved = false;
+
+  if (!m_graph ||
+      m_lifecycle != StandaloneLibplaceboLifecycle::EXECUTION_QUALIFIED ||
+      !m_graph->IsExactCurrent())
+  {
+    result.backendError = true;
+    CLog::LogF(LOGWARNING,
+               "STANDALONE-LIBPLACEBO flush unavailable reason={} "
+               "exactCurrent=false",
+               static_cast<int>(request.reason));
+    return result;
+  }
+
+  // Reconcile only exact completion evidence already owned by the completion
+  // provider. Do not synthesize gpuIdle or per-slot RELEASED dispositions:
+  // RenderManager will continue the generation-qualified terminal-release
+  // handshake through TryReleaseBuffer().
+  const auto completion = m_graph->executor->MaintainCompletions(
+      *m_graph->backend,
+      *m_graph->completionProvider,
+      *m_graph->slots,
+      *m_graph->target);
+
+  result.backendError =
+      completion.status != RendererCompletionReconcileStatus::SUCCESS;
+
+  CLog::LogF(
+      result.backendError ? LOGWARNING : LOGDEBUG,
+      "STANDALONE-LIBPLACEBO flush reconciled reason={} status={} "
+      "buffersPreserved=false gpuIdle=false slotDispositions=0",
+      static_cast<int>(request.reason),
+      static_cast<int>(completion.status));
+
+  return result;
 }
 
 void CRendererLibplacebo::ReleaseBuffer(int)
@@ -773,22 +1574,87 @@ bool CRendererLibplacebo::HasBufferOwnership(int, uint64_t)
 
 bool CRendererLibplacebo::HasBufferOwnership(const RenderFrameHandle& handle)
 {
-  if (!m_graph || !m_graph->IsExactCurrent())
+  // Ownership inspection is a control-plane query. It must validate the exact
+  // context lifetime but must not require this calling thread to own the native
+  // OpenGL context.
+  if (!m_graph || !m_graph->IsLifetimeCurrent())
     return false;
+
   const auto backend = m_graph->backend->Snapshot();
   return m_graph->slots->FindSlotForPresentation(handle, backend.executionContext).has_value();
 }
 
-void CRendererLibplacebo::RetireFrame(const RenderFrameHandle& handle, RendererRetirementReason)
+RendererRetirementNotificationStatus CRendererLibplacebo::RetireFrame(
+    const RenderFrameHandle& handle,
+    RendererRetirementReason reason)
 {
-  if (!m_graph || !m_graph->IsExactCurrent())
-    return;
-  const auto backend = m_graph->backend->Snapshot();
-  if (const auto slot =
-          m_graph->slots->FindSlotForPresentation(handle, backend.executionContext))
+  // RenderManager retirement notification revokes logical presentation
+  // authority only. It may be delivered from a control-plane thread and must
+  // therefore validate the exact OpenGL lifetime without requiring a current
+  // native GL context. Physical imported-resource destruction remains in
+  // TryReleaseBuffer(), where exact GL execution authority is required.
+  if (handle.index < 0 || !handle.HasGeneration())
   {
-    static_cast<void>(m_graph->slots->Retire(*slot, backend.executionContext));
+    CLog::LogF(LOGWARNING,
+               "STANDALONE-LIBPLACEBO logical retirement invalid "
+               "handle={} reason={}",
+               handle.ToString(), static_cast<int>(reason));
+    return RendererRetirementNotificationStatus::INVALID_HANDLE;
   }
+
+  if (!m_graph || !m_graph->IsLifetimeCurrent())
+  {
+    CLog::LogF(LOGWARNING,
+               "STANDALONE-LIBPLACEBO logical retirement unavailable "
+               "handle={} reason={} lifetimeCurrent=false",
+               handle.ToString(), static_cast<int>(reason));
+    return RendererRetirementNotificationStatus::CONTEXT_UNAVAILABLE;
+  }
+
+  const auto backend = m_graph->backend->Snapshot();
+  const auto slot =
+      m_graph->slots->FindSlotForPresentation(handle, backend.executionContext);
+
+  if (!slot)
+  {
+    CLog::LogF(LOGDEBUG,
+               "STANDALONE-LIBPLACEBO logical retirement stale "
+               "handle={} reason={}",
+               handle.ToString(), static_cast<int>(reason));
+    return RendererRetirementNotificationStatus::STALE_HANDLE;
+  }
+
+  const auto status =
+      m_graph->slots->Retire(*slot, backend.executionContext);
+
+  if (status ==
+      KODI::VIDEO::LIBPLACEBO::RendererSlotTransitionStatus::ACCEPTED)
+  {
+    CLog::LogF(LOGDEBUG,
+               "STANDALONE-LIBPLACEBO logical retirement accepted "
+               "handle={} reason={} status={}",
+               handle.ToString(), static_cast<int>(reason),
+               static_cast<int>(status));
+    return RendererRetirementNotificationStatus::ACCEPTED;
+  }
+
+  if (status ==
+      KODI::VIDEO::LIBPLACEBO::RendererSlotTransitionStatus::ALREADY_RETIRING)
+  {
+    CLog::LogF(LOGDEBUG,
+               "STANDALONE-LIBPLACEBO logical retirement already-retiring "
+               "handle={} reason={} status={}",
+               handle.ToString(), static_cast<int>(reason),
+               static_cast<int>(status));
+    return RendererRetirementNotificationStatus::ALREADY_RETIRING;
+  }
+
+  CLog::LogF(LOGWARNING,
+             "STANDALONE-LIBPLACEBO logical retirement rejected "
+             "handle={} reason={} status={}",
+             handle.ToString(), static_cast<int>(reason),
+             static_cast<int>(status));
+  return RendererRetirementNotificationStatus::BACKEND_ERROR;
 }
 
 RendererReleaseStatus CRendererLibplacebo::TryReleaseBuffer(const RenderFrameHandle& handle)
@@ -812,8 +1678,22 @@ RendererReleaseStatus CRendererLibplacebo::TryReleaseBuffer(const RenderFrameHan
                ? RendererReleaseStatus::RELEASED
                : RendererReleaseStatus::PENDING;
   }
+
   if (!resource.importerKind)
-    return RendererReleaseStatus::PENDING;
+  {
+    // A pre-GPU failure has no imported texture and no completion token to
+    // wait for. RetireFrame() has already moved this exact generation to
+    // RETIRING; the RenderManager terminal-release handshake is therefore
+    // the authoritative point at which its renderer-local lifetime ends.
+    if (resource.state !=
+        KODI::VIDEO::LIBPLACEBO::RendererResourceLifecycleState::RETIRING)
+      return RendererReleaseStatus::PENDING;
+
+    return m_graph->slots->TerminalizeResource(*slot, resource.lease, backend.executionContext) ==
+                   KODI::VIDEO::LIBPLACEBO::RendererSlotTransitionStatus::ACCEPTED
+               ? RendererReleaseStatus::RELEASED
+               : RendererReleaseStatus::PENDING;
+  }
   KODI::VIDEO::LIBPLACEBO::ILibplaceboFrameImporter* importer =
       *resource.importerKind == KODI::VIDEO::LIBPLACEBO::LibplaceboFrameImporterKind::SOFTWARE
           ? static_cast<KODI::VIDEO::LIBPLACEBO::ILibplaceboFrameImporter*>(m_graph->softwareImporter.get())
@@ -828,9 +1708,152 @@ RendererReleaseStatus CRendererLibplacebo::TryReleaseBuffer(const RenderFrameHan
              : RendererReleaseStatus::SYNC_ERROR;
 }
 
+RendererPhysicalOwnershipCensus CRendererLibplacebo::GetPhysicalOwnershipCensus() const
+{
+  RendererPhysicalOwnershipCensus census;
+  census.supported = true;
+  census.rendererExecutionGeneration = m_boundRendererExecutionGeneration;
+
+  if (!m_graph || !m_graph->slots)
+    return census;
+
+  census.available = true;
+
+  if (m_graph->target)
+  {
+    census.target.present = true;
+    census.target.lifecycle = static_cast<int>(m_graph->target->Lifecycle());
+    census.target.borrowCount = m_graph->target->BorrowCount();
+    census.target.outstandingUseCount = m_graph->target->OutstandingUseCount();
+    census.target.pendingPresenterUseCount =
+        m_graph->target->PendingPresenterUseCount();
+    census.target.renderUseRecordCount =
+        m_graph->target->RenderUseRecordCount();
+
+    const auto& content = m_graph->target->CurrentContent();
+    if (content)
+    {
+      census.target.hasCurrentContent = true;
+      census.target.currentContentLifecycle =
+          static_cast<int>(content->lifecycle);
+      census.target.currentContentPhysicalCompletion =
+          static_cast<int>(content->physicalCompletion);
+    }
+  }
+
+  if (m_graph->completionProvider)
+  {
+    const auto completion = m_graph->completionProvider->Snapshot();
+    census.completion.present = true;
+    census.completion.capacity = completion.capacity;
+    census.completion.activeReservations = completion.activeReservations;
+    census.completion.attachedPending = completion.attachedPending;
+    census.completion.contained = completion.contained;
+  }
+
+  for (const auto& snapshot : m_graph->slots->Snapshots())
+  {
+    RendererPhysicalSlotDiagnostic slot;
+    slot.slotIndex = snapshot.handle.index;
+    slot.slotGeneration = snapshot.handle.generation;
+    slot.state = static_cast<int>(snapshot.state);
+    slot.presentationIdentity = snapshot.presentationIdentity;
+    slot.contextGeneration = snapshot.executionContext.contextGeneration;
+    if (snapshot.resources.primary.primaryHandle)
+      slot.primaryHandle = *snapshot.resources.primary.primaryHandle;
+
+    slot.resources.reserve(snapshot.resourceStates.size());
+    for (const auto& resource : snapshot.resourceStates)
+    {
+      RendererPhysicalResourceDiagnostic diagnostic;
+      diagnostic.role = static_cast<int>(resource.lease.role);
+      diagnostic.state = static_cast<int>(resource.state);
+      diagnostic.outstandingWorkCount = resource.outstandingWork.size();
+      diagnostic.renderWorkCount = resource.renderWork.size();
+      diagnostic.importedImageCount = resource.importedImages.size();
+      diagnostic.hasImporter = resource.importerKind.has_value();
+      diagnostic.importerKind =
+          resource.importerKind ? static_cast<int>(*resource.importerKind) : -1;
+      diagnostic.activeBorrows = resource.activeBorrows;
+      diagnostic.retirementRequested = resource.retirementRequested;
+
+      if (resource.lease.primaryHandle)
+      {
+        diagnostic.hasPrimaryHandle = true;
+        diagnostic.primaryHandle = *resource.lease.primaryHandle;
+      }
+      if (resource.lease.auxiliaryIdentity)
+      {
+        diagnostic.auxiliaryResourceId =
+            resource.lease.auxiliaryIdentity->resourceId;
+        diagnostic.auxiliaryLifetimeGeneration =
+            resource.lease.auxiliaryIdentity->lifetimeGeneration;
+      }
+
+      slot.resources.emplace_back(std::move(diagnostic));
+    }
+
+    census.slots.emplace_back(std::move(slot));
+  }
+
+  return census;
+}
+
+RendererTerminalPhysicalOwnershipTransferStatus
+CRendererLibplacebo::TransferTerminalPhysicalOwnership()
+{
+  if (m_graph)
+    m_graph->admissionClosed = true;
+
+  auto* windowSystem = dynamic_cast<CWinSystemWaylandEGLContextGL*>(CServiceBroker::GetWinSystem());
+
+  KODI::VIDEO::LIBPLACEBO::StandaloneTerminalOwnershipTransferInput input;
+  input.alreadyTransferred = m_terminalPhysicalOwnershipTransferred;
+  input.graphPresent = m_graph != nullptr;
+  input.nativeResourcesRetired = m_graph && m_graph->nativeResourcesRetired;
+  input.observerPresent = m_retirementObserver != nullptr;
+  input.currentWindowSystemAvailable = windowSystem != nullptr;
+  input.sameWindowSystemIdentity =
+      m_graph != nullptr && windowSystem != nullptr && windowSystem == m_graph->windowSystem;
+  input.contextGeneration = m_graph ? m_graph->contextGeneration : 0;
+
+  const auto decision = KODI::VIDEO::LIBPLACEBO::EvaluateStandaloneTerminalOwnershipTransfer(
+      input,
+      [&](uint64_t contextGeneration)
+      {
+        return windowSystem->RetainOpenGLContextRetirementObserver(contextGeneration,
+                                                                  m_retirementObserver);
+      });
+
+  if (!decision.releaseRendererOwners)
+    return decision.status;
+
+  // B2.1 guarantees Reset removes only the weak registration; the proactive
+  // strong hold remains authoritative until exact context retirement proves
+  // QUIESCENT. The helper can authorize this side effect only for RETAINED or
+  // ALREADY_RETAINED.
+  m_graph->observerRegistration.Reset();
+  m_graph.reset();
+  m_retirementObserver.reset();
+  m_terminalPhysicalOwnershipTransferred = true;
+  m_lifecycle = StandaloneLibplaceboLifecycle::CONTAINED;
+  return decision.status;
+}
+
 bool CRendererLibplacebo::IsGuiLayer()
 {
-  return true;
+  const auto* windowSystem =
+      dynamic_cast<const CWinSystemWaylandEGLContextGL*>(CServiceBroker::GetWinSystem());
+  if (!windowSystem)
+    return true;
+
+  // DIRECT retains Kodi's normal GUI-layer ordering. COMPOSITED must render
+  // video from RenderEx after EndGuiComposite has returned to the final
+  // presentation framebuffer. BLOCKED also routes through RenderEx so
+  // RenderManager can execute its fail-closed off-screen target preparation
+  // path without drawing video into the unqualified output surface.
+  return windowSystem->GetGuiCompositeRenderDisposition() ==
+         GuiCompositeRenderDisposition::DIRECT;
 }
 
 bool CRendererLibplacebo::HasVideoPlane()
@@ -840,7 +1863,20 @@ bool CRendererLibplacebo::HasVideoPlane()
 
 CRenderInfo CRendererLibplacebo::GetRenderInfo()
 {
-  return {};
+  CRenderInfo info;
+
+  // Match the renderer-local slot capacity. RenderManager reserves index 0,
+  // so advertising NUM_BUFFERS provides the same bounded queue model used by
+  // the existing GL/GLES renderers instead of collapsing playback to one
+  // usable presentation slot.
+  info.max_buffer_size = NUM_BUFFERS;
+
+  // Standalone currently consumes only the exact current presentation.
+  // No past/future presentation history is required.
+  info.max_past_frames = 0;
+  info.max_future_frames = 0;
+
+  return info;
 }
 
 void CRendererLibplacebo::Update()
@@ -859,7 +1895,7 @@ void CRendererLibplacebo::RenderUpdate(
   static_cast<void>(Flush(false));
 }
 
-void CRendererLibplacebo::RenderUpdate(
+RendererFrameRealizationResult CRendererLibplacebo::RenderUpdate(
     const RenderFrameHandle& handle,
     const RenderFrameHandle& handle2,
     bool clear,
@@ -868,6 +1904,7 @@ void CRendererLibplacebo::RenderUpdate(
     const RendererPresentationAuthorization& authorization,
     const IRendererPresentationAuthorizationValidator& validator)
 {
+
   if (!m_graph || m_lifecycle != StandaloneLibplaceboLifecycle::EXECUTION_QUALIFIED ||
       !m_graph->IsExactCurrent() || !authorization.IsStructurallyValid() ||
       authorization.handle != handle ||
@@ -877,7 +1914,7 @@ void CRendererLibplacebo::RenderUpdate(
     CLog::LogF(LOGDEBUG,
                "STANDALONE-LIBPLACEBO presentation rejected before draw handle={} executionGeneration={}",
                handle.ToString(), authorization.rendererExecutionGeneration);
-    return;
+    return {};
   }
 
   const auto windowSurface = m_graph->windowSystem->GetOpenGLRenderSurfaceLifetimeSnapshot();
@@ -888,8 +1925,29 @@ void CRendererLibplacebo::RenderUpdate(
   {
     CLog::LogF(LOGDEBUG, "STANDALONE-LIBPLACEBO stale drawable rejected before draw handle={}",
                handle.ToString());
-    return;
+    return {};
   }
+
+  const auto fieldRealization =
+      KODI::VIDEO::LIBPLACEBO::MakeRendererFieldRealizationIdentity(
+          (flags & RENDER_FLAG_TOP) != 0,
+          (flags & RENDER_FLAG_BOT) != 0,
+          (flags & RENDER_FLAG_FIELD0) != 0,
+          (flags & RENDER_FLAG_FIELD1) != 0);
+
+  if (!fieldRealization)
+  {
+    CLog::LogF(LOGWARNING,
+               "STANDALONE-LIBPLACEBO invalid field realization "
+               "handle={} flags=0x{:x}",
+               handle.ToString(), flags);
+    return {};
+  }
+
+  // Capture Kodi's GL state before any standalone import/render/presentation work.
+  // The current draw framebuffer at this point is the authoritative Kodi
+  // destination for this render pass (GUI FBO or final Wayland backbuffer).
+  CStandaloneOpenGLInvocationStateGuard glInvocationState;
 
   if (m_graph->windowSurfaceGeneration != windowSurface.surfaceGeneration)
   {
@@ -897,8 +1955,7 @@ void CRendererLibplacebo::RenderUpdate(
     m_graph->windowSurfaceGeneration = windowSurface.surfaceGeneration;
   }
   if (!m_graph->renderSurface)
-    return;
-
+    return {};
   CRect source, destination, view;
   GetVideoRect(source, destination, view);
   LibplaceboPresentationLayoutSnapshot layout{};
@@ -911,109 +1968,54 @@ void CRendererLibplacebo::RenderUpdate(
   layout.authorization = {authorization.identity, authorization.handle,
                           authorization.rendererExecutionGeneration};
   if (!m_graph->presentationLayoutOwner->Publish(layout))
-    return;
-
+    return {};
   // Poll before new issue. This is the only normal GL-context-serialized
   // maintenance location; it never fabricates W/P completion.
   static_cast<void>(m_graph->executor->MaintainCompletions(
       *m_graph->backend, *m_graph->completionProvider, *m_graph->slots, *m_graph->target));
 
-  KODI::VIDEO::LIBPLACEBO::RendererSlotHandle slot;
-  if (const auto* staged =
-          m_graph->slots->FindStagedSubmission(handle, backend.executionContext, &slot))
-  {
-    KODI::VIDEO::LIBPLACEBO::LibplaceboFrameImportRequest importRequest{
-        staged->picture.get(), staged->primary, backend.executionContext, backend};
-    KODI::VIDEO::LIBPLACEBO::ILibplaceboFrameImporter* importer{};
-    const auto softwareAdmission = m_graph->softwareImporter->CanImport(importRequest);
-    const auto vaapiAdmission = m_graph->vaapiImporter->CanImport(importRequest);
-    if (softwareAdmission ==
-        KODI::VIDEO::LIBPLACEBO::LibplaceboFrameImportAdmission::ACCEPTED)
-    {
-      importer = m_graph->softwareImporter.get();
-    }
-    else if (vaapiAdmission ==
-             KODI::VIDEO::LIBPLACEBO::LibplaceboFrameImportAdmission::ACCEPTED)
-    {
-      importer = m_graph->vaapiImporter.get();
-    }
-    if (importer == nullptr)
-    {
-      CLog::LogF(LOGERROR,
-                 "STANDALONE-LIBPLACEBO unsupported source handle={} layout={} planes={} "
-                 "softwareAdmission={} vaapiAdmission={}",
-                 handle.ToString(), static_cast<int>(staged->picture->sourceColorState.layout.kind),
-                 staged->picture->sourceColorState.layout.planeCount,
-                 static_cast<int>(softwareAdmission), static_cast<int>(vaapiAdmission));
-      static_cast<void>(m_graph->slots->Retire(slot, backend.executionContext));
-      static_cast<void>(m_graph->slots->TerminalizeResource(slot, staged->primary,
-                                                            backend.executionContext));
-      return;
-    }
 
-    auto imported = importer->Import(importRequest);
-    if (imported.status != KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::SUCCESS ||
-        !imported.imported)
-    {
-      CLog::LogF(LOGERROR, "STANDALONE-LIBPLACEBO import failed handle={} status={}",
-                 handle.ToString(), static_cast<int>(imported.status));
-      static_cast<void>(m_graph->slots->Retire(slot, backend.executionContext));
-      static_cast<void>(m_graph->slots->TerminalizeResource(slot, staged->primary,
-                                                            backend.executionContext));
-      return;
-    }
-    auto importedLayout = ToQualifiedImportedLayout(imported.imported->layout);
-    if (!importedLayout ||
-        m_graph->slots->AttachImportedResource(slot, staged->primary, backend.executionContext,
-                                                *imported.imported, *importer, backend) !=
-            KODI::VIDEO::LIBPLACEBO::RendererSlotImportStatus::ACCEPTED)
-    {
-      CLog::LogF(LOGERROR, "STANDALONE-LIBPLACEBO import publication failed handle={}",
-                 handle.ToString());
-      return;
-    }
-
-    KODI::VIDEO::QualifiedVideoExecution execution = staged->execution;
-    if (auto* request = std::get_if<KODI::VIDEO::VideoColorRenderRequest>(&execution.value))
-      request->importedLayout = *importedLayout;
-    const auto render = m_graph->executor->ExecutePrimary(
-        *m_graph->backend, *m_graph->core, *m_graph->completionProvider, *m_graph->slots,
-        *m_graph->target, slot, staged->picture->identity, staged->primary, execution);
-    // The importer owns the source lifetime after AttachImportedResource; the
-    // staged CopyRef is now redundant even if render issued/failed and is
-    // never used to retry a possibly-issued operation.
-    m_graph->slots->ClearStagedSubmission(slot, backend.executionContext);
-    if (render.status != KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::SUCCESS)
-    {
-      CLog::LogF(LOGERROR, "STANDALONE-LIBPLACEBO render failed handle={} work={} status={}",
-                 handle.ToString(), render.work.workGeneration, static_cast<int>(render.status));
-      return;
-    }
-  }
+  const auto realized =
+      RealizeStandaloneTarget(*m_graph, backend, handle, *fieldRealization);
+  if (realized.realization.IsPreGpuFailure())
+    return realized.realization;
 
   const auto& current = m_graph->target->CurrentContent();
   const auto& publishedLayout = m_graph->presentationLayoutOwner->Current();
   if (!current || !current->IsPresentable() || !publishedLayout ||
       !SamePresentation(current->presentation, authorization.identity) ||
+      current->identity.renderedWork.fieldRealization != *fieldRealization ||
       !validator.IsCurrent(authorization))
-    return;
+    return {};
   auto targetBorrow = m_graph->target->Borrow();
   const auto executionLease =
       m_graph->backend->AcquireExecutionLease(backend.executionContext, backend.executionDomain);
   if (!targetBorrow || !executionLease.IsAccepted())
-    return;
+    return {};
   CRenderManagerPresentationAuthorizationAdapter presentationValidator{validator};
   KODI::VIDEO::LIBPLACEBO::LibplaceboPresentationRequest present{
       current->identity.renderedWork, m_graph->target->Descriptor().identity, backend.executionDomain,
       authorization.identity, current->identity, &*targetBorrow, &executionLease, &*publishedLayout,
       m_graph->presentationLayoutOwner.get(), &presentationValidator};
+
+
+
+  // pl_tex_create/pl_render_image are foreign OpenGL work and are not
+  // required to preserve Kodi bindings. Restore the RenderUpdate-entry state
+  // before the presenter captures its own guard so it draws into Kodi's
+  // authoritative framebuffer rather than a private libplacebo target FBO.
+  glInvocationState.RestoreBeforePresentation();
+
   const auto presented = m_graph->presenter->Present(present);
+
+
   if (presented.status != KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::SUCCESS &&
       presented.status != KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::RETRY_LATER)
   {
     CLog::LogF(LOGERROR, "STANDALONE-LIBPLACEBO presentation failed handle={} status={}",
                handle.ToString(), static_cast<int>(presented.status));
   }
+  return {};
 }
 
 bool CRendererLibplacebo::RenderCapture(int, CRenderCapture*)

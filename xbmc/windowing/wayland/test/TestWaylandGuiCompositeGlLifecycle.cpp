@@ -69,6 +69,10 @@ public:
     return system.RetireGuiCompositeResourcesForWindowDestruction();
   }
   static void RequestOutputTeardown(WinSystem& system) { system.RequestModernGuiOutputTeardown(); }
+  static void AdoptDirectGuiOutputContract(WinSystem& system)
+  {
+    system.AdoptDirectGuiOutputContract();
+  }
 
   static void InitializeRecreatedDefaultFramebufferOpaque(WinSystem& system,
                                                            CSizeInt attachedBuffer,
@@ -212,7 +216,7 @@ TEST(TestWaylandGuiCompositeGlLifecycle,
   ASSERT_EQ(fixture.participant.GetSnapshot().state, GuiCompositeParticipantState::RETIRING);
 
   CTestWaylandGuiCompositeGlLifecycleAccess::SetModernRequest(fixture.system, request);
-  CTestWaylandGuiCompositeGlLifecycleAccess::RequestOutputTeardown(fixture.system);
+  CTestWaylandGuiCompositeGlLifecycleAccess::AdoptDirectGuiOutputContract(fixture.system);
 
   EXPECT_EQ(CTestWaylandGuiCompositeGlLifecycleAccess::BeginProduction(fixture.system),
             GuiCompositeRenderDisposition::DIRECT);
@@ -469,6 +473,8 @@ TEST(TestWaylandGuiCompositeGlLifecycle, ModernPreparingRequestBlocksDefaultFram
   // before the participant has committed an exact resource ACTIVE.
   EXPECT_EQ(CTestWaylandGuiCompositeGlLifecycleAccess::BeginProduction(fixture.system),
             GuiCompositeRenderDisposition::BLOCKED);
+  EXPECT_EQ(fixture.system.GetGuiCompositeRenderDisposition(),
+            GuiCompositeRenderDisposition::BLOCKED);
   EXPECT_FALSE(CTestWaylandGuiCompositeGlLifecycleAccess::ActiveGeneration(fixture.system));
   EXPECT_FALSE(CTestWaylandGuiCompositeGlLifecycleAccess::CandidateGeneration(fixture.system));
   EXPECT_TRUE(fixture.participant.GetSnapshot().preparing);
@@ -496,6 +502,8 @@ TEST(TestWaylandGuiCompositeGlLifecycle, ReadyCandidateBlocksUntilExactPromotion
             GuiCompositeParticipantStatus::COMMITTED);
 
   EXPECT_EQ(CTestWaylandGuiCompositeGlLifecycleAccess::BeginProduction(fixture.system),
+            GuiCompositeRenderDisposition::COMPOSITED);
+  EXPECT_EQ(fixture.system.GetGuiCompositeRenderDisposition(),
             GuiCompositeRenderDisposition::COMPOSITED);
   EXPECT_EQ(CTestWaylandGuiCompositeGlLifecycleAccess::ActiveGeneration(fixture.system), 1U);
 }

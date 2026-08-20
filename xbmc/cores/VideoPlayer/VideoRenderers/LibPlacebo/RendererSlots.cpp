@@ -129,7 +129,7 @@ RendererSlotAcquireResult CLibplaceboRendererSlots::Reserve(
     record.state = RendererSlotLifecycleState::OCCUPIED;
     record.occupancy.emplace(RendererSlotRecord::RendererSlotOccupancy{
         handle, RendererSlotLifecycleState::OCCUPIED, resources.presentationIdentity, resources,
-        context, std::move(states), {}});
+        context, std::move(states), {}, {}});
     return {RendererSlotAcquireStatus::ACCEPTED, handle};
   }
   return {exhausted ? RendererSlotAcquireStatus::GENERATION_EXHAUSTED
@@ -237,6 +237,12 @@ RendererSlotStageStatus CLibplaceboRendererSlots::StageSubmission(
   staged.picture->CopyRef(picture);
   staged.execution = execution;
   staged.primary = resource;
+
+  // Q2C.1A: decoder staging and renderer execution authority have different
+  // lifetimes. The staged VideoPicture may be released immediately after
+  // successful import, while exact qualified execution remains valid for the
+  // occupied renderer slot until retirement/terminal release.
+  slot.retainedExecution = execution;
   slot.stagedSubmission.emplace(std::move(staged));
   return RendererSlotStageStatus::ACCEPTED;
 }
@@ -258,6 +264,47 @@ const RendererSlotStagedSubmission* CLibplaceboRendererSlots::FindStagedSubmissi
       *slotHandle = slot.handle;
     return &*slot.stagedSubmission;
   }
+  return nullptr;
+}
+
+const KODI::VIDEO::QualifiedVideoExecution*
+CLibplaceboRendererSlots::FindRetainedExecution(
+    const RenderFrameHandle& presentationHandle,
+    const GraphicsExecutionContextIdentity& context,
+    RendererSlotHandle* slotHandle) const
+{
+  for (const auto& record : m_slots)
+  {
+    if (record.state != RendererSlotLifecycleState::OCCUPIED || !record.occupancy)
+      continue;
+
+    const auto& slot = *record.occupancy;
+    if (slot.executionContext != context || !slot.retainedExecution ||
+        slot.resources.primary.primaryHandle != presentationHandle)
+    {
+      continue;
+    }
+
+    const auto* identity = slot.retainedExecution->Identity();
+    const auto* executionHandle = slot.retainedExecution->Handle();
+
+    // Retained execution is renderer-work authority, so fail closed if its
+    // exact presentation tuple no longer matches the slot that owns it.
+    if (!slot.retainedExecution->IsGenerationQualified() || identity == nullptr ||
+        executionHandle == nullptr || *executionHandle != presentationHandle ||
+        identity->epoch != slot.presentationIdentity.epoch ||
+        identity->sequence != slot.presentationIdentity.sequence ||
+        identity->timelineGeneration != slot.presentationIdentity.timelineGeneration)
+    {
+      continue;
+    }
+
+    if (slotHandle)
+      *slotHandle = slot.handle;
+
+    return &*slot.retainedExecution;
+  }
+
   return nullptr;
 }
 
@@ -563,6 +610,22 @@ std::optional<RendererSlotSnapshot> CLibplaceboRendererSlots::Snapshot(
   const auto* record = FindExactSlot(handle);
   return record ? std::optional<RendererSlotSnapshot>{MakeSnapshot(*record->occupancy)}
                 : std::nullopt;
+}
+
+std::vector<RendererSlotSnapshot> CLibplaceboRendererSlots::Snapshots() const
+{
+  std::vector<RendererSlotSnapshot> snapshots;
+  snapshots.reserve(m_slots.size());
+
+  for (const auto& record : m_slots)
+  {
+    if (record.state == RendererSlotLifecycleState::FREE || !record.occupancy)
+      continue;
+
+    snapshots.emplace_back(MakeSnapshot(*record.occupancy));
+  }
+
+  return snapshots;
 }
 
 RendererSlotShutdownStatus CLibplaceboRendererSlots::Shutdown()

@@ -39,10 +39,6 @@ public:
   {
     glGetIntegerv(GL_CURRENT_PROGRAM, &m_program);
     glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &m_vao);
-    if (std::getenv("KODI_P2_2_VAO_TRANSITION_OBSERVER") != nullptr)
-      CLog::Log(LOGWARNING,
-                "P2.2 VAO transition observer source=PresenterStateGuard site=capture vao={}",
-                m_vao);
     glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &m_arrayBuffer);
     glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &m_elementBuffer);
     glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &m_readFramebuffer);
@@ -69,19 +65,7 @@ public:
   ~COpenGLPresenterStateGuard()
   {
     glUseProgram(m_program);
-    if (std::getenv("KODI_P2_2_VAO_TRANSITION_OBSERVER") != nullptr)
-      CLog::Log(LOGWARNING,
-                "P2.2 VAO transition observer source=PresenterStateGuard site=pre-restore vao={}",
-                m_vao);
     glBindVertexArray(m_vao);
-    if (std::getenv("KODI_P2_2_VAO_TRANSITION_OBSERVER") != nullptr)
-    {
-      GLint p22RestoredVao = 0;
-      glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &p22RestoredVao);
-      CLog::Log(LOGWARNING,
-                "P2.2 VAO transition observer source=PresenterStateGuard site=post-restore vao={} requested={}",
-                p22RestoredVao, m_vao);
-    }
     glBindBuffer(GL_ARRAY_BUFFER, m_arrayBuffer);
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, m_elementBuffer);
     glBindFramebuffer(GL_READ_FRAMEBUFFER, m_readFramebuffer);
@@ -119,114 +103,6 @@ private:
   GLboolean m_depthMask{};
   GLboolean m_scissor{}, m_blend{}, m_depth{}, m_cull{}, m_framebufferSrgb{};
 };
-
-struct PixelFingerprint
-{
-  bool valid{false};
-  uint64_t hash{1469598103934665603ULL};
-};
-
-void HashPixel(PixelFingerprint& fingerprint, const std::array<float, 4>& pixel)
-{
-  const auto* bytes = reinterpret_cast<const unsigned char*>(pixel.data());
-  for (std::size_t i = 0; i < sizeof(float) * pixel.size(); ++i)
-  {
-    fingerprint.hash ^= bytes[i];
-    fingerprint.hash *= 1099511628211ULL;
-  }
-}
-
-GLint SampleCoordinate(float first, float second, unsigned int index, uint32_t extent)
-{
-  if (extent == 0)
-    return 0;
-
-  const float fraction = static_cast<float>(index + 1) / 5.0F;
-  const float coordinate = first + (second - first) * fraction;
-  if (coordinate <= 0.0F)
-    return 0;
-  if (coordinate >= static_cast<float>(extent - 1))
-    return static_cast<GLint>(extent - 1);
-  return static_cast<GLint>(coordinate);
-}
-
-PixelFingerprint FingerprintBoundReadFramebuffer(uint32_t width,
-                                                 uint32_t height,
-                                                 float left,
-                                                 float bottom,
-                                                 float right,
-                                                 float top)
-{
-  PixelFingerprint fingerprint;
-  if (width == 0 || height == 0)
-    return fingerprint;
-
-  fingerprint.valid = true;
-  for (unsigned int y = 0; y < 4; ++y)
-  {
-    const GLint sampleY = SampleCoordinate(bottom, top, y, height);
-    for (unsigned int x = 0; x < 4; ++x)
-    {
-      const GLint sampleX = SampleCoordinate(left, right, x, width);
-      std::array<float, 4> pixel{};
-      glReadPixels(sampleX, sampleY, 1, 1, GL_RGBA, GL_FLOAT, pixel.data());
-      HashPixel(fingerprint, pixel);
-    }
-  }
-  return fingerprint;
-}
-
-PixelFingerprint FingerprintTargetTexture(const OpenGLLibplaceboNativeTarget& target,
-                                          uint32_t width,
-                                          uint32_t height)
-{
-  PixelFingerprint fingerprint;
-  if (!target.texture || target.textureTarget != GL_TEXTURE_2D || width == 0 || height == 0)
-    return fingerprint;
-
-  GLint previousReadFramebuffer{};
-  GLint previousReadBuffer{};
-  glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &previousReadFramebuffer);
-  glGetIntegerv(GL_READ_BUFFER, &previousReadBuffer);
-
-  GLuint framebuffer{};
-  glGenFramebuffers(1, &framebuffer);
-  glBindFramebuffer(GL_READ_FRAMEBUFFER, framebuffer);
-  glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, target.texture, 0);
-  if (glCheckFramebufferStatus(GL_READ_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE)
-  {
-    glReadBuffer(GL_COLOR_ATTACHMENT0);
-    fingerprint = FingerprintBoundReadFramebuffer(
-        width, height, 0.0F, 0.0F, static_cast<float>(width), static_cast<float>(height));
-  }
-
-  glBindFramebuffer(GL_READ_FRAMEBUFFER, previousReadFramebuffer);
-  glReadBuffer(previousReadBuffer);
-  glDeleteFramebuffers(1, &framebuffer);
-  return fingerprint;
-}
-
-PixelFingerprint FingerprintCurrentBackbuffer(const LibplaceboPresentationLayoutSnapshot& layout)
-{
-  PixelFingerprint fingerprint;
-  if (!layout.IsStructurallyValid())
-    return fingerprint;
-
-  GLint previousReadFramebuffer{};
-  GLint previousReadBuffer{};
-  glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &previousReadFramebuffer);
-  glGetIntegerv(GL_READ_BUFFER, &previousReadBuffer);
-
-  glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
-  glReadBuffer(GL_BACK);
-  fingerprint = FingerprintBoundReadFramebuffer(
-      layout.backbufferPixelWidth, layout.backbufferPixelHeight, layout.destination[0].x,
-      layout.destination[0].y, layout.destination[2].x, layout.destination[2].y);
-
-  glBindFramebuffer(GL_READ_FRAMEBUFFER, previousReadFramebuffer);
-  glReadBuffer(previousReadBuffer);
-  return fingerprint;
-}
 
 void ClearUncoveredPresentationRegions(const LibplaceboPresentationLayoutSnapshot& layout)
 {
@@ -372,71 +248,11 @@ LibplaceboPresentationResult COpenGLLibplaceboPresenter::Present(
   // A false draw result may follow native submission. Attach exact completion
   // evidence in either case before consuming the content/use transaction.
   const OpenGLLibplaceboNativeTarget nativeTarget{texture, textureTarget, internalFormat, framebuffer};
-  const bool observePixels = std::getenv("KODI_STANDALONE_PIXEL_FINGERPRINT_OBSERVER") != nullptr;
   static uint64_t lastObservedWorkGeneration{};
-  const uint64_t observedWorkGeneration = request.work.workGeneration;
-  const bool sparseCheckpoint =
-      observedWorkGeneration != 0 && observedWorkGeneration <= 512 &&
-      (observedWorkGeneration & (observedWorkGeneration - 1)) == 0;
-  const bool observeThisWork =
-      observePixels && sparseCheckpoint && observedWorkGeneration != lastObservedWorkGeneration;
-  PixelFingerprint targetFingerprint;
-  PixelFingerprint backbufferBeforeFingerprint;
-  GLint presenterDrawFramebuffer = 0;
-  GLint presenterReadFramebuffer = 0;
-  std::array<GLint, 4> presenterViewport{};
-  if (observeThisWork)
-  {
-    const auto& descriptor = request.targetBorrow->View().descriptor;
-    targetFingerprint = FingerprintTargetTexture(nativeTarget, descriptor.width, descriptor.height);
-    backbufferBeforeFingerprint = FingerprintCurrentBackbuffer(*request.layout);
-    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &presenterDrawFramebuffer);
-    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &presenterReadFramebuffer);
-    glGetIntegerv(GL_VIEWPORT, presenterViewport.data());
-  }
-
   const bool issued = m_api.draw ? m_api.draw(nativeTarget, *request.layout)
                                  : DrawTexturedQuad(nativeTarget, *request.layout);
 
-  if (std::getenv("KODI_STANDALONE_GPU_STAGE_BARRIER") != nullptr)
-  {
-    CLog::Log(LOGWARNING,
-              "STANDALONE-GPU-STAGE-BARRIER stage=present begin work={} texture={} issued={}",
-              request.work.workGeneration, nativeTarget.texture, issued);
-    glFinish();
-    CLog::Log(LOGWARNING,
-              "STANDALONE-GPU-STAGE-BARRIER stage=present end work={} texture={} issued={}",
-              request.work.workGeneration, nativeTarget.texture, issued);
-  }
 
-  if (observeThisWork)
-  {
-    const auto backbufferFingerprint = FingerprintCurrentBackbuffer(*request.layout);
-    const auto& descriptor = request.targetBorrow->View().descriptor;
-    CLog::Log(LOGWARNING,
-              "STANDALONE-PRESENTER-WRITE work={} issued={} drawFbo={} readFbo={} "
-              "viewport={},{},{},{} destination={:.3f},{:.3f}->{:.3f},{:.3f} "
-              "beforeValid={} beforeHash={} afterValid={} afterHash={} changed={}",
-              request.work.workGeneration, issued, presenterDrawFramebuffer, presenterReadFramebuffer,
-              presenterViewport[0], presenterViewport[1], presenterViewport[2], presenterViewport[3],
-              request.layout->destination[0].x, request.layout->destination[0].y,
-              request.layout->destination[2].x, request.layout->destination[2].y,
-              backbufferBeforeFingerprint.valid, backbufferBeforeFingerprint.hash,
-              backbufferFingerprint.valid, backbufferFingerprint.hash,
-              backbufferBeforeFingerprint.valid && backbufferFingerprint.valid &&
-                  backbufferBeforeFingerprint.hash != backbufferFingerprint.hash);
-    CLog::Log(LOGWARNING,
-              "STANDALONE-PIXEL-FINGERPRINT work={} content={} presentation={}:{}:{} "
-              "target={}x{} tex={} unwrapFbo={} targetValid={} targetHash={} "
-              "backbuffer={}x{} backbufferValid={} backbufferHash={}",
-              request.work.workGeneration, request.content.contentGeneration,
-              request.presentation.epoch, request.presentation.sequence,
-              request.presentation.timelineGeneration, descriptor.width, descriptor.height,
-              texture, framebuffer, targetFingerprint.valid, targetFingerprint.hash,
-              request.layout->backbufferPixelWidth, request.layout->backbufferPixelHeight,
-              backbufferFingerprint.valid, backbufferFingerprint.hash);
-    lastObservedWorkGeneration = request.work.workGeneration;
-  }
 
   const auto attach = m_completionProvider.AttachAfterIssue(completionReservation.reservation);
   if (attach != RendererCompletionProviderStatus::SUCCESS)
@@ -553,14 +369,6 @@ bool COpenGLLibplaceboPresenter::DrawTexturedQuad(
 {
   if (!target.texture || target.textureTarget != GL_TEXTURE_2D || !layout.IsStructurallyValid())
     return false;
-  if (std::getenv("KODI_P2_2_PRESENTER_VAO_DELETE_OBSERVER") != nullptr)
-  {
-    GLint p22EntryVao = 0;
-    glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &p22EntryVao);
-    CLog::Log(LOGWARNING,
-              "P2.2 presenter VAO delete observer site=entry vao={}",
-              p22EntryVao);
-  }
 
   COpenGLPresenterStateGuard guard;
   if (!EnsureDrawResources())

@@ -116,6 +116,10 @@ RendererWorkIdentity Work(uint64_t generation = 1)
 {
   return {{0, 1}, PresentationResourceLease::Primary({0, 1}), generation};
 }
+VideoPictureIdentity Presentation()
+{
+  return {1, 2, 3};
+}
 
 class OpenGLLibplaceboRenderTargetTest : public testing::Test
 {
@@ -223,6 +227,44 @@ TEST_F(OpenGLLibplaceboRenderTargetTest, BorrowAndOutstandingUseDeferExactRetire
   EXPECT_EQ(result.target->Retire(Backend(), DestroyTexture),
             LibplaceboRenderTargetStatus::SUCCESS);
   EXPECT_EQ(result.target->Lifecycle(), LibplaceboRenderTargetLifecycle::TERMINAL);
+}
+
+TEST_F(OpenGLLibplaceboRenderTargetTest, RetainedPresentableContentIsDiscardedAtTargetRetirement)
+{
+  COpenGLLibplaceboRenderTargetProvider provider{Api()};
+  auto result = provider.Create(Backend(), Request());
+  ASSERT_EQ(result.status, LibplaceboRenderTargetStatus::SUCCESS);
+
+  const auto work = Work();
+  const RenderTargetContentIdentity content{result.target->Descriptor().identity, work, 1};
+  ASSERT_EQ(result.target->RegisterWork(work, content, Presentation(), Context()),
+            LibplaceboRenderTargetStatus::SUCCESS);
+  ASSERT_EQ(result.target->ReserveContent(content, Presentation(), Context()),
+            LibplaceboRenderTargetStatus::SUCCESS);
+  ASSERT_EQ(result.target->CommitContent(content, Context()),
+            LibplaceboRenderTargetStatus::SUCCESS);
+  ASSERT_EQ(result.target->MarkContentSubmission(content, true, Context()),
+            LibplaceboRenderTargetStatus::SUCCESS);
+
+  const RendererPresentationUseIdentity use{Presentation(), work, content,
+                                             result.target->Descriptor().identity, Context(), 1};
+  ASSERT_EQ(result.target->ReservePresentationUse(use), LibplaceboRenderTargetStatus::SUCCESS);
+  ASSERT_EQ(result.target->SubmitPresentationUse(use, true),
+            LibplaceboRenderTargetStatus::SUCCESS);
+  ASSERT_TRUE(result.target->CurrentContent());
+  EXPECT_TRUE(result.target->CurrentContent()->IsPresentable());
+
+  ASSERT_EQ(result.target->ReconcileWork({Context(), work, RendererCompletionState::COMPLETE}),
+            LibplaceboRenderTargetStatus::SUCCESS);
+  ASSERT_EQ(result.target->ReconcilePresentationUse(
+                {Context(), use, RendererCompletionState::COMPLETE}),
+            LibplaceboRenderTargetStatus::SUCCESS);
+  EXPECT_EQ(result.target->OutstandingUseCount(), 0U);
+
+  EXPECT_EQ(result.target->RequestRetirement(), LibplaceboRenderTargetStatus::SUCCESS);
+  EXPECT_FALSE(result.target->CurrentContent());
+  EXPECT_EQ(result.target->Retire(Backend(), DestroyTexture),
+            LibplaceboRenderTargetStatus::SUCCESS);
 }
 
 TEST_F(OpenGLLibplaceboRenderTargetTest, StaleContextNeverDestroysTextureThroughReplacementGpu)

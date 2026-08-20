@@ -200,7 +200,7 @@ LibplaceboPresentationLayoutSnapshot Layout(CLibplaceboRenderSurfaceOwner& surfa
 }
 } // namespace
 
-TEST(OpenGLLibplaceboPresenterTest, SubmittedPresentationConsumesCurrentButRetainsExactHistory)
+TEST(OpenGLLibplaceboPresenterTest, SubmittedPresentationRetainsCurrentUntilReplacement)
 {
   g_drawIssued = false;
   const auto picture = Picture();
@@ -251,7 +251,9 @@ TEST(OpenGLLibplaceboPresenterTest, SubmittedPresentationConsumesCurrentButRetai
   EXPECT_TRUE(present.use->IsValid());
   EXPECT_TRUE(g_drawIssued);
   EXPECT_TRUE(completion.attachSawDraw);
-  EXPECT_FALSE(target.target->CurrentContent());
+  ASSERT_TRUE(target.target->CurrentContent());
+  EXPECT_EQ(target.target->CurrentContent()->identity, first.content);
+  EXPECT_TRUE(target.target->CurrentContent()->IsPresentable());
   EXPECT_EQ(target.target->PendingPresenterUseCount(), 1U);
   EXPECT_EQ(target.target->OutstandingUseCount(), 2U);
 
@@ -267,8 +269,10 @@ TEST(OpenGLLibplaceboPresenterTest, SubmittedPresentationConsumesCurrentButRetai
                                               resources2.primary, Context());
   EXPECT_TRUE(second.IsAccepted());
   EXPECT_NE(second.content, first.content);
-  // W1/P1 remain pending when C2 becomes current; only OpenGL command order,
-  // not physical completion, makes the sequential overwrite admissible.
+  // C1 remains repeat-presentable after its first submission, but C2 is the
+  // explicit replacement boundary. W1/P1 may still be pending; only OpenGL
+  // command order, not physical completion, makes the sequential overwrite
+  // admissible, exactly as before retained-current semantics.
   EXPECT_EQ(target.target->OutstandingUseCount(), 3U);
   ASSERT_EQ(target.target->MarkContentSubmission(second.content, true, Context()),
             LibplaceboRenderTargetStatus::SUCCESS);
@@ -298,6 +302,73 @@ TEST(OpenGLLibplaceboPresenterTest, SubmittedPresentationConsumesCurrentButRetai
   ASSERT_TRUE(target.target->CurrentContent());
   EXPECT_EQ(target.target->CurrentContent()->identity, second.content);
   EXPECT_EQ(presenter.Present(secondRequest).status, LibplaceboOperationStatus::SUCCESS);
+}
+
+TEST(OpenGLLibplaceboPresenterTest, SameCurrentContentCanBePresentedAgainAfterCompletion)
+{
+  g_drawIssued = false;
+  const auto picture = Picture();
+  const auto resources = Resources(picture, 0);
+  CLibplaceboRendererSlots slots(1);
+  const auto slot = slots.ReserveCurrentExecution(resources, Context());
+  ASSERT_TRUE(slot.IsAccepted());
+  Importer importer;
+  auto imported = Imported(resources.primary);
+  ASSERT_EQ(slots.AttachImportedResource(slot.handle, resources.primary, Context(), imported, importer,
+                                         Snapshot()),
+            RendererSlotImportStatus::ACCEPTED);
+  COpenGLLibplaceboRenderTargetProvider provider{{Format, Texture, Destroy}};
+  auto target = provider.Create(Snapshot(), {Context(), 16, 16});
+  ASSERT_EQ(target.status, LibplaceboRenderTargetStatus::SUCCESS);
+  CLibplaceboRenderWorkCoordinator workCoordinator;
+  const auto work = workCoordinator.Reserve(slots, *target.target, slot.handle, picture,
+                                            resources.primary, Context());
+  ASSERT_TRUE(work.IsAccepted());
+  ASSERT_EQ(target.target->MarkContentSubmission(work.content, true, Context()),
+            LibplaceboRenderTargetStatus::SUCCESS);
+
+  auto borrow = target.target->Borrow();
+  ASSERT_TRUE(borrow);
+  CLibplaceboRenderSurfaceOwner surfaceOwner;
+  CLibplaceboPresentationLayoutOwner layoutOwner;
+  const auto layout = Layout(surfaceOwner, layoutOwner, picture, *resources.primary.primaryHandle);
+  Authorization authorization;
+  const LibplaceboBackendExecutionLease lease{Context(),
+                                              {LibplaceboExecutionDomainKind::CONTEXT_AFFINE, 7},
+                                              LibplaceboExecutionLeaseStatus::ACCEPTED};
+  const LibplaceboPresentationRequest request{work.work, work.target, lease.executionDomain, picture,
+                                               work.content, &*borrow, &lease, &layout, &layoutOwner,
+                                               &authorization};
+  Backend backend;
+  CLibplaceboPresentationCoordinator coordinator;
+  CompletionProvider completion;
+  COpenGLLibplaceboPresenter presenter{coordinator, backend, completion, {Unwrap, Draw}};
+
+  const auto first = presenter.Present(request);
+  ASSERT_EQ(first.status, LibplaceboOperationStatus::SUCCESS);
+  ASSERT_TRUE(first.use);
+  ASSERT_TRUE(target.target->CurrentContent());
+  EXPECT_EQ(target.target->CurrentContent()->identity, work.content);
+  EXPECT_TRUE(target.target->CurrentContent()->IsPresentable());
+
+  completion.complete = true;
+  CLibplaceboCompletionCoordinator completionCoordinator;
+  EXPECT_EQ(completionCoordinator
+                .PollAndReconcile(completion, slots, *target.target, Context(), lease.executionDomain)
+                .completed,
+            1U);
+  EXPECT_EQ(target.target->PendingPresenterUseCount(), 0U);
+  ASSERT_TRUE(target.target->CurrentContent());
+  EXPECT_TRUE(target.target->CurrentContent()->IsPresentable());
+
+  g_drawIssued = false;
+  const auto repeated = presenter.Present(request);
+  EXPECT_EQ(repeated.status, LibplaceboOperationStatus::SUCCESS);
+  EXPECT_TRUE(repeated.use);
+  EXPECT_TRUE(g_drawIssued);
+  ASSERT_TRUE(target.target->CurrentContent());
+  EXPECT_EQ(target.target->CurrentContent()->identity, work.content);
+  EXPECT_TRUE(target.target->CurrentContent()->IsPresentable());
 }
 
 TEST(OpenGLLibplaceboPresenterTest, PreIssueFailureRestoresCurrentAndPostIssueFailureContainsUse)

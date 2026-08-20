@@ -571,10 +571,11 @@ void CBaseRenderer::SettingOptionsRenderMethodsFiller(
                     RENDER_METHOD_AUTO);
 
 #ifdef HAVE_LIBPLACEBO
-  list.emplace_back(CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(39213),
-                    RENDER_METHOD_LIBPLACEBO);
-  list.emplace_back(CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(39214),
-                    RENDER_METHOD_GLSL);
+  list.emplace_back("Legacy", RENDER_METHOD_GLSL);
+  list.emplace_back("Embedded Libplacebo", RENDER_METHOD_LIBPLACEBO);
+#if defined(HAVE_WAYLAND)
+  list.emplace_back("Libplacebo", RENDER_METHOD_STANDALONE_LIBPLACEBO);
+#endif
 #endif
 
 #ifdef HAS_DX

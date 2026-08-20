@@ -59,7 +59,19 @@ CBaseRenderer* CreateStandalone(CVideoBuffer*)
 CBaseRenderer* CreateThird(CVideoBuffer*)
 {
   g_attempts.emplace_back("aaa-third-renderer");
-  return new CFactoryRenderer(true);
+  return nullptr;
+}
+
+class CFactoryBuffer final : public CVideoBuffer
+{
+public:
+  CFactoryBuffer() : CVideoBuffer(0) {}
+};
+
+CBaseRenderer* CreateVaapiCompatible(CVideoBuffer* buffer)
+{
+  g_attempts.emplace_back("vaapi");
+  return dynamic_cast<CFactoryBuffer*>(buffer) ? new CFactoryRenderer(true) : nullptr;
 }
 
 class RenderFactorySelectionTest : public testing::Test
@@ -108,16 +120,35 @@ TEST(RendererFactorySelectionContract, OptInResolutionIsTypedAndIndependentOfRen
             VIDEOPLAYER::RendererFactorySelection::DEFAULT_REFERENCE);
 }
 
-TEST_F(RenderFactorySelectionTest, DefaultReferenceIgnoresRegisteredOrderAndStandalone)
+TEST_F(RenderFactorySelectionTest, DefaultReferenceProbesCompatibleFactoriesThenDefault)
 {
   RegisterAll();
 
   const auto selection = VIDEOPLAYER::ResolveRendererFactorySelection(false);
+  std::string selectedRendererId;
   std::unique_ptr<CBaseRenderer> renderer{
-      VIDEOPLAYER::CRendererFactory::CreateRenderer(selection, nullptr)};
+      VIDEOPLAYER::CRendererFactory::CreateRenderer(selection, nullptr, &selectedRendererId)};
 
   ASSERT_NE(renderer, nullptr);
-  EXPECT_EQ(g_attempts, std::vector<std::string>{"default"});
+  EXPECT_EQ(selectedRendererId, "default");
+  EXPECT_EQ(g_attempts, (std::vector<std::string>{"aaa-third-renderer", "default"}));
+}
+
+TEST_F(RenderFactorySelectionTest, DefaultReferenceSelectsBufferQualifiedVaapiShapedFactory)
+{
+  VIDEOPLAYER::CRendererFactory::RegisterRenderer("default", CreateDefault);
+  VIDEOPLAYER::CRendererFactory::RegisterRenderer("standalone-libplacebo", CreateStandalone);
+  VIDEOPLAYER::CRendererFactory::RegisterRenderer("vaapi", CreateVaapiCompatible);
+
+  CFactoryBuffer buffer;
+  const auto selection = VIDEOPLAYER::ResolveRendererFactorySelection(false);
+  std::string selectedRendererId;
+  std::unique_ptr<CBaseRenderer> renderer{
+      VIDEOPLAYER::CRendererFactory::CreateRenderer(selection, &buffer, &selectedRendererId)};
+
+  ASSERT_NE(renderer, nullptr);
+  EXPECT_EQ(selectedRendererId, "vaapi");
+  EXPECT_EQ(g_attempts, std::vector<std::string>{"vaapi"});
 }
 
 TEST_F(RenderFactorySelectionTest, ExplicitStandaloneUsesOnlyStandaloneFactoryWithoutFallback)

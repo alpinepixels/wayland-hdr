@@ -32,12 +32,13 @@ enum class Event
   SYNC,
   LEASE,
   TEXTURE,
+  BLIT,
   LIFETIME_RELEASE,
 };
 
 std::vector<Event> g_events;
 int g_gpu;
-int g_textures[2];
+int g_textures[4];
 pl_fmt_t g_formats[4]{};
 
 struct VaapiExportState
@@ -257,9 +258,10 @@ public:
               std::nullopt,
               std::nullopt,
               {},
+              {},
               {}};
     return {LibplaceboOperationStatus::SUCCESS, Descriptor(p010, sharedObject), Layout(p010),
-            domain, std::make_unique<CTrackingLifetime>()};
+            domain, std::make_unique<CTrackingLifetime>(), {}};
   }
 };
 
@@ -310,6 +312,11 @@ void DestroyTexture(pl_gpu, pl_tex* texture)
   *texture = nullptr;
 }
 
+void BlitTexture(pl_gpu, const pl_tex_blit_params*)
+{
+  g_events.emplace_back(Event::BLIT);
+}
+
 LibplaceboFrameImportRequest Request(VideoPicture& picture)
 {
   return {&picture, PresentationResourceLease::Primary({1, 2}), Context(), MakeBackendSnapshot()};
@@ -318,7 +325,8 @@ LibplaceboFrameImportRequest Request(VideoPicture& picture)
 COpenGLLibplaceboDmaBufImporter DirectImporter()
 {
   return COpenGLLibplaceboDmaBufImporter{
-      LibplaceboDmaBufImportApi{FindFourcc, HasModifier, CreateTexture, DestroyTexture}};
+      LibplaceboDmaBufImportApi{FindFourcc, HasModifier, CreateTexture, DestroyTexture,
+                                  BlitTexture}};
 }
 
 class VaapiDmaBufFrameImporterTest : public testing::Test
@@ -335,7 +343,8 @@ protected:
     g_formats[2].fourcc = DRM_FORMAT_R16;
     g_formats[3].fourcc = DRM_FORMAT_GR1616;
     for (auto& format : g_formats)
-      format.caps = PL_FMT_CAP_SAMPLEABLE;
+      format.caps = static_cast<pl_fmt_caps>(
+          PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_BLITTABLE);
   }
 };
 } // namespace
@@ -528,7 +537,9 @@ TEST_F(VaapiDmaBufFrameImporterTest, ExactDomainAndLeasePrecedeTextureImportAndL
     EXPECT_TRUE(result.imported->HasImportedSourceLifetime());
     EXPECT_EQ(result.imported->planes.size(), 2U);
     EXPECT_EQ(g_events,
-              std::vector<Event>({Event::EXPORT, Event::LEASE, Event::TEXTURE, Event::TEXTURE}));
+              std::vector<Event>({Event::EXPORT, Event::LEASE,
+                                  Event::TEXTURE, Event::TEXTURE, Event::BLIT,
+                                  Event::TEXTURE, Event::TEXTURE, Event::BLIT}));
   }
   EXPECT_EQ(g_events.back(), Event::LIFETIME_RELEASE);
 }
@@ -605,4 +616,29 @@ TEST_F(VaapiDmaBufFrameImporterTest, MissingDecodeOrImportDomainRejectsBeforeTex
   EXPECT_EQ(missingImportImporter.Import(Request(picture)).status,
             LibplaceboOperationStatus::INCOMPATIBLE_EXTERNAL_DEVICE_DOMAIN);
   EXPECT_EQ(g_events, std::vector<Event>({Event::EXPORT, Event::LEASE, Event::LIFETIME_RELEASE}));
+}
+TEST_F(VaapiDmaBufFrameImporterTest, AdapterPublishesMonotonicExportSequenceAndExactSurfaceIdentity)
+{
+  ConfigureVaapiDescriptor();
+  VAAPI::CVaapiRenderPicture picture{7};
+  ConfigureVaapiPicture(picture);
+  CVaapiDmaBufExportAdapter adapter{VaapiApi()};
+
+  auto first = adapter.Export(picture, VaapiLayout());
+  ASSERT_EQ(first.status, LibplaceboOperationStatus::SUCCESS);
+  ASSERT_TRUE(first.exportIdentity.IsValid());
+  EXPECT_EQ(first.exportIdentity.sequence, 1U);
+  EXPECT_EQ(first.exportIdentity.sourceResourceId, 7U);
+
+  first.sourceLifetime.reset();
+  first.descriptor.reset();
+
+  ConfigureVaapiDescriptor();
+  picture.procPic.videoSurface = 23;
+  auto second = adapter.Export(picture, VaapiLayout());
+  ASSERT_EQ(second.status, LibplaceboOperationStatus::SUCCESS);
+  ASSERT_TRUE(second.exportIdentity.IsValid());
+  EXPECT_EQ(second.exportIdentity.sequence, 2U);
+  EXPECT_GT(second.exportIdentity.sequence, first.exportIdentity.sequence);
+  EXPECT_EQ(second.exportIdentity.sourceResourceId, 23U);
 }

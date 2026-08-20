@@ -4,6 +4,7 @@
  */
 
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/RendererLibplacebo.h"
+#include "cores/VideoPlayer/VideoRenderers/LibPlacebo/StandaloneTerminalOwnershipTransfer.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderFactory.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderManager.h"
 #include "cores/VideoPlayer/DVDClock.h"
@@ -256,6 +257,298 @@ TEST_F(RendererLibplaceboTest, RepeatedUnInitDoesNotDoubleDestroyOrShutdownBacke
                        ShellEvent::CORE_DESTROY),
             1);
   EXPECT_EQ(backendObserver->shutdownCalls, 1U);
+}
+
+TEST_F(RendererLibplaceboTest, BaseTerminalPhysicalOwnershipTransferFailsClosed)
+{
+  CBindAcknowledgingRenderer renderer{RendererExecutionBindStatus::ACCEPTED};
+  EXPECT_EQ(renderer.TransferTerminalPhysicalOwnership(),
+            RendererTerminalPhysicalOwnershipTransferStatus::UNSUPPORTED);
+}
+
+
+TEST_F(RendererLibplaceboTest, RendererTerminalTransferWithoutGraphIsNotRequired)
+{
+  CRendererLibplacebo renderer{nullptr, RendererApi()};
+  EXPECT_EQ(renderer.TransferTerminalPhysicalOwnership(),
+            RendererTerminalPhysicalOwnershipTransferStatus::NOT_REQUIRED);
+}
+
+TEST_F(RendererLibplaceboTest, TransferDecisionRetainedAuthorizesRendererOwnerRelease)
+{
+  StandaloneTerminalOwnershipTransferInput input;
+  input.graphPresent = true;
+  input.observerPresent = true;
+  input.currentWindowSystemAvailable = true;
+  input.sameWindowSystemIdentity = true;
+  input.contextGeneration = 41;
+
+  unsigned int calls = 0;
+  uint64_t seenGeneration = 0;
+  const auto decision = EvaluateStandaloneTerminalOwnershipTransfer(
+      input,
+      [&](uint64_t generation)
+      {
+        ++calls;
+        seenGeneration = generation;
+        return KODI::WINDOWING::WAYLAND::OpenGLContextObserverRetentionResult{
+            generation, 7,
+            KODI::WINDOWING::WAYLAND::OpenGLContextObserverRetentionStatus::RETAINED};
+      });
+
+  EXPECT_EQ(decision.status, RendererTerminalPhysicalOwnershipTransferStatus::TRANSFERRED);
+  EXPECT_TRUE(decision.releaseRendererOwners);
+  EXPECT_EQ(calls, 1U);
+  EXPECT_EQ(seenGeneration, input.contextGeneration);
+}
+
+TEST_F(RendererLibplaceboTest, TransferDecisionAlreadyRetainedAuthorizesRendererOwnerRelease)
+{
+  StandaloneTerminalOwnershipTransferInput input;
+  input.graphPresent = true;
+  input.observerPresent = true;
+  input.currentWindowSystemAvailable = true;
+  input.sameWindowSystemIdentity = true;
+  input.contextGeneration = 42;
+
+  const auto decision = EvaluateStandaloneTerminalOwnershipTransfer(
+      input,
+      [](uint64_t generation)
+      {
+        return KODI::WINDOWING::WAYLAND::OpenGLContextObserverRetentionResult{
+            generation, 8,
+            KODI::WINDOWING::WAYLAND::OpenGLContextObserverRetentionStatus::ALREADY_RETAINED};
+      });
+
+  EXPECT_EQ(decision.status, RendererTerminalPhysicalOwnershipTransferStatus::ALREADY_TRANSFERRED);
+  EXPECT_TRUE(decision.releaseRendererOwners);
+}
+
+TEST_F(RendererLibplaceboTest, TransferDecisionAlreadyTransferredIsIdempotent)
+{
+  StandaloneTerminalOwnershipTransferInput input;
+  input.alreadyTransferred = true;
+
+  unsigned int calls = 0;
+  const auto decision = EvaluateStandaloneTerminalOwnershipTransfer(
+      input,
+      [&](uint64_t)
+      {
+        ++calls;
+        return KODI::WINDOWING::WAYLAND::OpenGLContextObserverRetentionResult{};
+      });
+
+  EXPECT_EQ(decision.status, RendererTerminalPhysicalOwnershipTransferStatus::ALREADY_TRANSFERRED);
+  EXPECT_FALSE(decision.releaseRendererOwners);
+  EXPECT_EQ(calls, 0U);
+}
+
+TEST_F(RendererLibplaceboTest, TransferDecisionStaleGenerationPreservesRendererOwners)
+{
+  StandaloneTerminalOwnershipTransferInput input;
+  input.graphPresent = true;
+  input.observerPresent = true;
+  input.currentWindowSystemAvailable = true;
+  input.sameWindowSystemIdentity = true;
+  input.contextGeneration = 43;
+
+  const auto decision = EvaluateStandaloneTerminalOwnershipTransfer(
+      input,
+      [](uint64_t generation)
+      {
+        return KODI::WINDOWING::WAYLAND::OpenGLContextObserverRetentionResult{
+            generation, 0,
+            KODI::WINDOWING::WAYLAND::OpenGLContextObserverRetentionStatus::STALE_GENERATION};
+      });
+
+  EXPECT_EQ(decision.status, RendererTerminalPhysicalOwnershipTransferStatus::STALE_CONTEXT);
+  EXPECT_FALSE(decision.releaseRendererOwners);
+}
+
+TEST_F(RendererLibplaceboTest, TransferDecisionContextUnavailablePreservesRendererOwners)
+{
+  StandaloneTerminalOwnershipTransferInput input;
+  input.graphPresent = true;
+  input.observerPresent = true;
+  input.currentWindowSystemAvailable = true;
+  input.sameWindowSystemIdentity = true;
+  input.contextGeneration = 44;
+
+  const auto decision = EvaluateStandaloneTerminalOwnershipTransfer(
+      input,
+      [](uint64_t generation)
+      {
+        return KODI::WINDOWING::WAYLAND::OpenGLContextObserverRetentionResult{
+            generation, 0,
+            KODI::WINDOWING::WAYLAND::OpenGLContextObserverRetentionStatus::CONTEXT_UNAVAILABLE};
+      });
+
+  EXPECT_EQ(decision.status, RendererTerminalPhysicalOwnershipTransferStatus::CONTEXT_UNAVAILABLE);
+  EXPECT_FALSE(decision.releaseRendererOwners);
+}
+
+TEST_F(RendererLibplaceboTest, TransferDecisionWrongStatePreservesRendererOwners)
+{
+  StandaloneTerminalOwnershipTransferInput input;
+  input.graphPresent = true;
+  input.observerPresent = true;
+  input.currentWindowSystemAvailable = true;
+  input.sameWindowSystemIdentity = true;
+  input.contextGeneration = 45;
+
+  const auto decision = EvaluateStandaloneTerminalOwnershipTransfer(
+      input,
+      [](uint64_t generation)
+      {
+        return KODI::WINDOWING::WAYLAND::OpenGLContextObserverRetentionResult{
+            generation, 0,
+            KODI::WINDOWING::WAYLAND::OpenGLContextObserverRetentionStatus::WRONG_STATE};
+      });
+
+  EXPECT_EQ(decision.status, RendererTerminalPhysicalOwnershipTransferStatus::CONTEXT_UNAVAILABLE);
+  EXPECT_FALSE(decision.releaseRendererOwners);
+}
+
+TEST_F(RendererLibplaceboTest, TransferDecisionInvalidObserverFailsClosed)
+{
+  StandaloneTerminalOwnershipTransferInput input;
+  input.graphPresent = true;
+  input.observerPresent = true;
+  input.currentWindowSystemAvailable = true;
+  input.sameWindowSystemIdentity = true;
+  input.contextGeneration = 46;
+
+  const auto decision = EvaluateStandaloneTerminalOwnershipTransfer(
+      input,
+      [](uint64_t generation)
+      {
+        return KODI::WINDOWING::WAYLAND::OpenGLContextObserverRetentionResult{
+            generation, 0,
+            KODI::WINDOWING::WAYLAND::OpenGLContextObserverRetentionStatus::INVALID_OBSERVER};
+      });
+
+  EXPECT_EQ(decision.status, RendererTerminalPhysicalOwnershipTransferStatus::BACKEND_ERROR);
+  EXPECT_FALSE(decision.releaseRendererOwners);
+}
+
+TEST_F(RendererLibplaceboTest, TransferDecisionIdExhaustedFailsClosed)
+{
+  StandaloneTerminalOwnershipTransferInput input;
+  input.graphPresent = true;
+  input.observerPresent = true;
+  input.currentWindowSystemAvailable = true;
+  input.sameWindowSystemIdentity = true;
+  input.contextGeneration = 47;
+
+  const auto decision = EvaluateStandaloneTerminalOwnershipTransfer(
+      input,
+      [](uint64_t generation)
+      {
+        return KODI::WINDOWING::WAYLAND::OpenGLContextObserverRetentionResult{
+            generation, 0,
+            KODI::WINDOWING::WAYLAND::OpenGLContextObserverRetentionStatus::ID_EXHAUSTED};
+      });
+
+  EXPECT_EQ(decision.status, RendererTerminalPhysicalOwnershipTransferStatus::BACKEND_ERROR);
+  EXPECT_FALSE(decision.releaseRendererOwners);
+}
+
+TEST_F(RendererLibplaceboTest, TransferDecisionWindowSystemMismatchFailsClosedBeforeRetentionCall)
+{
+  StandaloneTerminalOwnershipTransferInput input;
+  input.graphPresent = true;
+  input.observerPresent = true;
+  input.currentWindowSystemAvailable = true;
+  input.sameWindowSystemIdentity = false;
+  input.contextGeneration = 48;
+
+  unsigned int calls = 0;
+  const auto decision = EvaluateStandaloneTerminalOwnershipTransfer(
+      input,
+      [&](uint64_t)
+      {
+        ++calls;
+        return KODI::WINDOWING::WAYLAND::OpenGLContextObserverRetentionResult{};
+      });
+
+  EXPECT_EQ(decision.status, RendererTerminalPhysicalOwnershipTransferStatus::STALE_CONTEXT);
+  EXPECT_FALSE(decision.releaseRendererOwners);
+  EXPECT_EQ(calls, 0U);
+}
+
+TEST_F(RendererLibplaceboTest, TransferDecisionMissingObserverOrGenerationFailsClosedBeforeRetentionCall)
+{
+  unsigned int calls = 0;
+  const auto retain = [&](uint64_t)
+  {
+    ++calls;
+    return KODI::WINDOWING::WAYLAND::OpenGLContextObserverRetentionResult{};
+  };
+
+  StandaloneTerminalOwnershipTransferInput missingObserver;
+  missingObserver.graphPresent = true;
+  missingObserver.currentWindowSystemAvailable = true;
+  missingObserver.sameWindowSystemIdentity = true;
+  missingObserver.contextGeneration = 49;
+
+  auto decision = EvaluateStandaloneTerminalOwnershipTransfer(missingObserver, retain);
+  EXPECT_EQ(decision.status, RendererTerminalPhysicalOwnershipTransferStatus::BACKEND_ERROR);
+  EXPECT_FALSE(decision.releaseRendererOwners);
+
+  StandaloneTerminalOwnershipTransferInput missingGeneration = missingObserver;
+  missingGeneration.observerPresent = true;
+  missingGeneration.contextGeneration = 0;
+
+  decision = EvaluateStandaloneTerminalOwnershipTransfer(missingGeneration, retain);
+  EXPECT_EQ(decision.status, RendererTerminalPhysicalOwnershipTransferStatus::BACKEND_ERROR);
+  EXPECT_FALSE(decision.releaseRendererOwners);
+  EXPECT_EQ(calls, 0U);
+}
+
+TEST_F(RendererLibplaceboTest, TransferDecisionCurrentWindowSystemUnavailableFailsBeforeRetentionCall)
+{
+  StandaloneTerminalOwnershipTransferInput input;
+  input.graphPresent = true;
+  input.observerPresent = true;
+  input.currentWindowSystemAvailable = false;
+  input.sameWindowSystemIdentity = false;
+  input.contextGeneration = 50;
+
+  unsigned int calls = 0;
+  const auto decision = EvaluateStandaloneTerminalOwnershipTransfer(
+      input,
+      [&](uint64_t)
+      {
+        ++calls;
+        return KODI::WINDOWING::WAYLAND::OpenGLContextObserverRetentionResult{};
+      });
+
+  EXPECT_EQ(decision.status, RendererTerminalPhysicalOwnershipTransferStatus::CONTEXT_UNAVAILABLE);
+  EXPECT_FALSE(decision.releaseRendererOwners);
+  EXPECT_EQ(calls, 0U);
+}
+
+TEST_F(RendererLibplaceboTest, TransferDecisionNoGraphOrRetiredGraphIsNotRequired)
+{
+  unsigned int calls = 0;
+  const auto retain = [&](uint64_t)
+  {
+    ++calls;
+    return KODI::WINDOWING::WAYLAND::OpenGLContextObserverRetentionResult{};
+  };
+
+  StandaloneTerminalOwnershipTransferInput noGraph;
+  auto decision = EvaluateStandaloneTerminalOwnershipTransfer(noGraph, retain);
+  EXPECT_EQ(decision.status, RendererTerminalPhysicalOwnershipTransferStatus::NOT_REQUIRED);
+  EXPECT_FALSE(decision.releaseRendererOwners);
+
+  StandaloneTerminalOwnershipTransferInput retired;
+  retired.graphPresent = true;
+  retired.nativeResourcesRetired = true;
+  decision = EvaluateStandaloneTerminalOwnershipTransfer(retired, retain);
+  EXPECT_EQ(decision.status, RendererTerminalPhysicalOwnershipTransferStatus::NOT_REQUIRED);
+  EXPECT_FALSE(decision.releaseRendererOwners);
+  EXPECT_EQ(calls, 0U);
 }
 
 TEST_F(RendererLibplaceboTest, SubmissionRemainsUnsupportedAndCallerRetained)

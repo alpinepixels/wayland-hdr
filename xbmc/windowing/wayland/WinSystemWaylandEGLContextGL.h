@@ -84,6 +84,10 @@ public:
   GuiCompositeRenderDisposition BeginGuiComposite(bool guiWillRender) override;
   void EndGuiComposite() override;
   void CompositeGui() override;
+  [[nodiscard]] GuiCompositeRenderDisposition GetGuiCompositeRenderDisposition() const
+  {
+    return m_guiCompositeRenderDisposition.load(std::memory_order_acquire);
+  }
   bool IsHdrComposite() const override
   {
     return m_guiCompositingRequested.load(std::memory_order_acquire);
@@ -111,13 +115,20 @@ public:
   {
     return m_openGLContextLifetime.RegisterRetirementObserver(std::move(observer));
   }
+  [[nodiscard]] OpenGLContextObserverRetentionResult RetainOpenGLContextRetirementObserver(
+      uint64_t expectedGeneration,
+      std::shared_ptr<IOpenGLContextRetirementObserver> observer)
+  {
+    return m_openGLContextLifetime.RetainRetirementObserver(expectedGeneration,
+                                                            std::move(observer));
+  }
   pl_gpu GetPlaceboGpu() const { return m_placeboGL ? m_placeboGL->gpu : nullptr; }
   pl_renderer GetPlaceboRenderer() const { return m_placeboRenderer; }
 
 protected:
   bool CreateContext() override;
   void OnContextCreated() override;
-  void OnContextDestroying() override;
+  [[nodiscard]] bool OnContextDestroying() override;
   void OnVideoOutputSurfaceRecreated(KODI::VIDEO::OutputSurfaceEncoding encoding) override;
   void OnVideoOutputTransitionRejected(
       KODI::VIDEO::OutputSurfaceEncoding recoveredEncoding) override;
@@ -231,6 +242,7 @@ protected:
    void DestroyModernGuiResourcesForContext();
    void RetireModernGuiResourcesForOutputTeardown();
    void RequestModernGuiOutputTeardown();
+   void AdoptDirectGuiOutputContract();
    void DestroyModernGuiResource(GuiCompositeGlResource& resource);
    void RetireModernGuiResource(GuiCompositeGlResource& resource);
    [[nodiscard]] std::optional<KODI::VIDEO::GuiCompositeResourceIdentity>
@@ -278,6 +290,11 @@ protected:
    std::optional<GuiCompositeBackendTestHooks> m_guiCompositeBackendTestHooks;
 
    // Process/render-thread-owned applied state.
+   // Published at BeginGuiComposite so renderer-layer routing can use the
+   // exact disposition for this frame without reading process-thread-owned GL
+   // members from another thread.
+   std::atomic<GuiCompositeRenderDisposition> m_guiCompositeRenderDisposition{
+       GuiCompositeRenderDisposition::DIRECT};
    bool m_guiCompositing{false};
    bool m_compositeShaderAttempted{false};
    std::optional<KODI::VIDEO::OutputColorRange> m_guiCompositeRange;

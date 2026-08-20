@@ -73,6 +73,13 @@ struct RenderObservation
 {
   uint32_t renders{};
   bool succeeds{true};
+
+  // Q2C.4C copies only call-scoped scalar execution facts. Never retain the
+  // pl_frame/pl_render_params pointers beyond the fake pl_render_image call.
+  decltype(pl_frame{}.field) sourceField{PL_FIELD_NONE};
+  decltype(pl_frame{}.first_field) sourceFirstField{PL_FIELD_NONE};
+  bool hasDeinterlaceParams{};
+  bool usesBob{};
 };
 
 RenderObservation g_render;
@@ -87,9 +94,25 @@ void DestroyRenderer(pl_renderer* renderer)
   *renderer = nullptr;
 }
 
-bool Render(pl_renderer, const pl_frame*, const pl_frame*, const pl_render_params*)
+bool Render(pl_renderer,
+            const pl_frame* source,
+            const pl_frame*,
+            const pl_render_params* params)
 {
   ++g_render.renders;
+
+  if (source != nullptr)
+  {
+    g_render.sourceField = source->field;
+    g_render.sourceFirstField = source->first_field;
+  }
+
+  g_render.hasDeinterlaceParams =
+      params != nullptr && params->deinterlace_params != nullptr;
+  g_render.usesBob =
+      g_render.hasDeinterlaceParams &&
+      params->deinterlace_params->algo == PL_DEINTERLACE_BOB;
+
   return g_render.succeeds;
 }
 
@@ -356,6 +379,254 @@ struct Scene
 } // namespace
 
 TEST(LibplaceboRenderExecutorTest,
+     FieldRealizationTopField0ReachesOneExactLibplaceboCall)
+{
+  g_render = {};
+  Scene scene;
+  scene.request.scanMode = SourceScanMode::INTERLACED;
+  CompletionProvider completion;
+  CLibplaceboRenderExecutor executor;
+
+  const auto execution =
+      QualifiedVideoExecution::Process(scene.request);
+  const RendererFieldRealizationIdentity realization{
+      RendererFieldSelection::TOP,
+      RendererFieldPass::FIELD0};
+
+  const auto result =
+      executor.ExecutePrimary(scene.backend,
+                              scene.core,
+                              completion,
+                              scene.slots,
+                              *scene.target,
+                              scene.slot,
+                              scene.request.identity,
+                              scene.resources.primary,
+                              execution,
+                              realization);
+
+  ASSERT_EQ(result.status, LibplaceboOperationStatus::SUCCESS);
+  ASSERT_TRUE(result.completion.has_value());
+
+  // One ExecutePrimary invocation must carry one internally consistent
+  // realization through work identity, source description and render params.
+  ASSERT_EQ(g_render.renders, 1U);
+
+  EXPECT_EQ(result.work.fieldRealization, realization);
+  EXPECT_EQ(result.work.fieldRealization.field,
+            RendererFieldSelection::TOP);
+  EXPECT_EQ(result.work.fieldRealization.pass,
+            RendererFieldPass::FIELD0);
+
+  EXPECT_EQ(g_render.sourceField, PL_FIELD_TOP);
+  EXPECT_EQ(g_render.sourceFirstField, PL_FIELD_TOP);
+
+  EXPECT_TRUE(g_render.hasDeinterlaceParams);
+  EXPECT_TRUE(g_render.usesBob);
+}
+
+TEST(LibplaceboRenderExecutorTest,
+     FieldRealizationBottomField1ReachesSecondBobFieldContract)
+{
+  g_render = {};
+  Scene scene;
+  scene.request.scanMode = SourceScanMode::INTERLACED;
+  CompletionProvider completion;
+  CLibplaceboRenderExecutor executor;
+
+  const auto execution =
+      QualifiedVideoExecution::Process(scene.request);
+  const RendererFieldRealizationIdentity realization{
+      RendererFieldSelection::BOTTOM,
+      RendererFieldPass::FIELD1};
+
+  const auto result =
+      executor.ExecutePrimary(scene.backend,
+                              scene.core,
+                              completion,
+                              scene.slots,
+                              *scene.target,
+                              scene.slot,
+                              scene.request.identity,
+                              scene.resources.primary,
+                              execution,
+                              realization);
+
+  ASSERT_EQ(result.status, LibplaceboOperationStatus::SUCCESS);
+  ASSERT_TRUE(result.completion.has_value());
+
+  // FIELD1 is deliberately tested in a fresh Scene. The target's exact
+  // committed-content rules must not obscure the field-realization contract.
+  ASSERT_EQ(g_render.renders, 1U);
+
+  EXPECT_EQ(result.work.fieldRealization, realization);
+  EXPECT_EQ(result.work.fieldRealization.field,
+            RendererFieldSelection::BOTTOM);
+  EXPECT_EQ(result.work.fieldRealization.pass,
+            RendererFieldPass::FIELD1);
+
+  EXPECT_EQ(g_render.sourceField, PL_FIELD_BOTTOM);
+
+  // BOTTOM/FIELD1 means TOP was the temporal first field for this Bob pair.
+  EXPECT_EQ(g_render.sourceFirstField, PL_FIELD_TOP);
+
+  EXPECT_TRUE(g_render.hasDeinterlaceParams);
+  EXPECT_TRUE(g_render.usesBob);
+}
+
+
+TEST(LibplaceboRenderExecutorTest,
+     InterlacedDirectTopField0ExecutesExactBobContract)
+{
+  g_render = {};
+  Scene scene;
+  CompletionProvider completion;
+  CLibplaceboRenderExecutor executor;
+
+  DirectVideoExecutionAuthorization direct;
+  direct.identity = scene.request.identity;
+  direct.handle = scene.request.handle;
+  direct.source = scene.request.source;
+  direct.desiredOutput = scene.request.desiredOutput;
+  direct.disposition = PolicyDisposition::SUPPORTED;
+  direct.execution = ColorExecutionDisposition::DIRECT;
+  direct.safeFallbackExecution = SafeFallbackExecution::NONE;
+  direct.reason = PolicyReason::NONE;
+  direct.rendererGeneration = scene.request.rendererGeneration;
+  direct.rendererExecutionGeneration =
+      scene.request.rendererExecutionGeneration;
+  direct.displayGeneration = scene.request.displayGeneration;
+  direct.settingsGeneration = scene.request.settingsGeneration;
+  direct.scanMode = SourceScanMode::INTERLACED;
+  direct.visibleCrop = scene.request.visibleCrop;
+  direct.displayPeakLuminanceNits =
+      scene.request.displayPeakLuminanceNits;
+
+  ASSERT_TRUE(direct.IsGenerationQualified());
+
+  const RendererFieldRealizationIdentity realization{
+      RendererFieldSelection::TOP,
+      RendererFieldPass::FIELD0};
+
+  const auto result =
+      executor.ExecutePrimary(
+          scene.backend,
+          scene.core,
+          completion,
+          scene.slots,
+          *scene.target,
+          scene.slot,
+          direct.identity,
+          scene.resources.primary,
+          QualifiedVideoExecution::Direct(direct),
+          realization);
+
+  ASSERT_EQ(result.status, LibplaceboOperationStatus::SUCCESS);
+  ASSERT_TRUE(result.completion.has_value());
+  ASSERT_EQ(g_render.renders, 1U);
+
+  EXPECT_EQ(result.work.fieldRealization, realization);
+  EXPECT_EQ(g_render.sourceField, PL_FIELD_TOP);
+  EXPECT_EQ(g_render.sourceFirstField, PL_FIELD_TOP);
+  EXPECT_TRUE(g_render.hasDeinterlaceParams);
+  EXPECT_TRUE(g_render.usesBob);
+}
+
+TEST(LibplaceboRenderExecutorTest,
+     ProgressivePhysicalFieldPassFailsClosedBeforeRender)
+{
+  g_render = {};
+  Scene scene;
+  CompletionProvider completion;
+  CLibplaceboRenderExecutor executor;
+
+  ASSERT_EQ(scene.request.scanMode, SourceScanMode::PROGRESSIVE);
+
+  const RendererFieldRealizationIdentity realization{
+      RendererFieldSelection::TOP,
+      RendererFieldPass::FIELD0};
+
+  const auto result =
+      executor.ExecutePrimary(
+          scene.backend,
+          scene.core,
+          completion,
+          scene.slots,
+          *scene.target,
+          scene.slot,
+          scene.request.identity,
+          scene.resources.primary,
+          QualifiedVideoExecution::Process(scene.request),
+          realization);
+
+  EXPECT_EQ(result.status, LibplaceboOperationStatus::UNSUPPORTED);
+  EXPECT_FALSE(result.completion.has_value());
+  EXPECT_EQ(g_render.renders, 0U);
+}
+
+TEST(LibplaceboRenderExecutorTest,
+     InterlacedFullFrameFailsClosedBeforeRender)
+{
+  g_render = {};
+  Scene scene;
+  scene.request.scanMode = SourceScanMode::INTERLACED;
+  CompletionProvider completion;
+  CLibplaceboRenderExecutor executor;
+
+  const RendererFieldRealizationIdentity realization{
+      RendererFieldSelection::FULL,
+      RendererFieldPass::FRAME};
+
+  const auto result =
+      executor.ExecutePrimary(
+          scene.backend,
+          scene.core,
+          completion,
+          scene.slots,
+          *scene.target,
+          scene.slot,
+          scene.request.identity,
+          scene.resources.primary,
+          QualifiedVideoExecution::Process(scene.request),
+          realization);
+
+  EXPECT_EQ(result.status, LibplaceboOperationStatus::UNSUPPORTED);
+  EXPECT_FALSE(result.completion.has_value());
+  EXPECT_EQ(g_render.renders, 0U);
+}
+
+TEST(LibplaceboRenderExecutorTest,
+     InterlacedPhysicalFieldWithoutPassFailsClosedBeforeRender)
+{
+  g_render = {};
+  Scene scene;
+  scene.request.scanMode = SourceScanMode::INTERLACED;
+  CompletionProvider completion;
+  CLibplaceboRenderExecutor executor;
+
+  const RendererFieldRealizationIdentity realization{
+      RendererFieldSelection::TOP,
+      RendererFieldPass::FRAME};
+
+  const auto result =
+      executor.ExecutePrimary(
+          scene.backend,
+          scene.core,
+          completion,
+          scene.slots,
+          *scene.target,
+          scene.slot,
+          scene.request.identity,
+          scene.resources.primary,
+          QualifiedVideoExecution::Process(scene.request),
+          realization);
+
+  EXPECT_EQ(result.status, LibplaceboOperationStatus::UNSUPPORTED);
+  EXPECT_FALSE(result.completion.has_value());
+  EXPECT_EQ(g_render.renders, 0U);
+}
+
+TEST(LibplaceboRenderExecutorTest,
      CompletionReservesBeforeRenderAndFinalCompletionRetiresTheExactVaapiSourceLifetime)
 {
   g_render = {};
@@ -458,4 +729,111 @@ TEST(LibplaceboRenderExecutorTest, AttachFailureAfterRenderContainsSourceAndTarg
   EXPECT_EQ(scene.slots.RetireImportedResource(scene.slot, scene.resources.primary,
                                                scene.backend.Snapshot(), scene.importer),
             RendererSlotTransitionStatus::PENDING_COMPLETION);
+}
+
+TEST(LibplaceboRenderExecutorTest,
+     RetainedExecutionRendersExactFieldAfterDecoderStagingCleanup)
+{
+  g_render = {};
+  Scene scene;
+  scene.request.scanMode = SourceScanMode::INTERLACED;
+
+  VideoPicture picture;
+  picture.identity = scene.request.identity;
+
+  const auto execution =
+      QualifiedVideoExecution::Process(scene.request);
+
+  ASSERT_TRUE(execution.IsGenerationQualified());
+
+  ASSERT_EQ(
+      scene.slots.StageSubmission(
+          scene.slot,
+          scene.resources.primary,
+          Context(),
+          picture,
+          execution),
+      RendererSlotStageStatus::ACCEPTED);
+
+  RendererSlotHandle retainedSlot;
+  ASSERT_NE(
+      scene.slots.FindRetainedExecution(
+          scene.request.handle,
+          Context(),
+          &retainedSlot),
+      nullptr);
+  EXPECT_EQ(retainedSlot, scene.slot);
+
+  scene.slots.ClearStagedSubmission(scene.slot, Context());
+
+  EXPECT_EQ(
+      scene.slots.FindStagedSubmission(
+          scene.request.handle,
+          Context()),
+      nullptr);
+
+  retainedSlot = {};
+  const auto* retained =
+      scene.slots.FindRetainedExecution(
+          scene.request.handle,
+          Context(),
+          &retainedSlot);
+
+  ASSERT_NE(retained, nullptr);
+  ASSERT_EQ(retainedSlot, scene.slot);
+  ASSERT_NE(retained->Identity(), nullptr);
+  ASSERT_NE(retained->Handle(), nullptr);
+
+  // Decoder staging is gone, but the physical import remains renderer-owned
+  // and borrowable under the exact slot/presentation/resource lifetime.
+  {
+    auto importedBorrow =
+        scene.slots.AcquireImportedResourceBorrow(
+            retainedSlot,
+            *retained->Identity(),
+            scene.resources.primary,
+            Context());
+
+    ASSERT_TRUE(importedBorrow.IsAccepted());
+    ASSERT_TRUE(importedBorrow.borrow.has_value());
+    EXPECT_TRUE(importedBorrow.borrow->Bundle().IsStructurallyValid());
+    EXPECT_TRUE(importedBorrow.borrow->Bundle().HasOwnedPlanes());
+  }
+
+  CompletionProvider completion;
+  CLibplaceboRenderExecutor executor;
+
+  const RendererFieldRealizationIdentity realization{
+      RendererFieldSelection::BOTTOM,
+      RendererFieldPass::FIELD1};
+
+  const auto result =
+      executor.ExecutePrimary(
+          scene.backend,
+          scene.core,
+          completion,
+          scene.slots,
+          *scene.target,
+          retainedSlot,
+          *retained->Identity(),
+          scene.resources.primary,
+          *retained,
+          realization);
+
+  ASSERT_EQ(result.status, LibplaceboOperationStatus::SUCCESS);
+  ASSERT_TRUE(result.completion.has_value());
+
+  EXPECT_EQ(g_render.renders, 1U);
+
+  EXPECT_EQ(result.work.fieldRealization, realization);
+  EXPECT_EQ(result.work.fieldRealization.field,
+            RendererFieldSelection::BOTTOM);
+  EXPECT_EQ(result.work.fieldRealization.pass,
+            RendererFieldPass::FIELD1);
+
+  EXPECT_EQ(g_render.sourceField, PL_FIELD_BOTTOM);
+  EXPECT_EQ(g_render.sourceFirstField, PL_FIELD_TOP);
+
+  EXPECT_TRUE(g_render.hasDeinterlaceParams);
+  EXPECT_TRUE(g_render.usesBob);
 }

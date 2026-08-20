@@ -448,7 +448,7 @@ private:
   void QueryCaps();
   bool CheckSuccess(VAStatus status, const std::string& function);
   bool IsValidDecoder(CDecoder *decoder);
-  void SetValidDRMVaDisplayFromRenderNode();
+  void SetValidDRMVaDisplayFromRenderNode(const std::string& renderNode = {});
   static CVAAPIContext *m_context;
   static CCriticalSection m_section;
   VADisplay m_display = NULL;
@@ -543,6 +543,16 @@ public:
 
   virtual VADisplay GetVADisplay() = 0;
   virtual void* GetEGLDisplay() { return nullptr; }
+
+  /*!
+   * \brief Return the exact DRM render node selected by the platform graphics device.
+   *
+   * The path is selection authority only. CVAAPIContext must open the node itself,
+   * create its VADisplay from that exact FD, and derive physical-device identity
+   * from the opened character device. An empty result preserves the legacy display
+   * path without inventing a decoder-device identity.
+   */
+  virtual std::string GetRenderNodePath() { return {}; }
 };
 
 //-----------------------------------------------------------------------------

@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <vector>
 #include "cores/IPlayer.h"
+#include "cores/VideoPlayer/VideoColorPolicy.h"
 
 extern "C" {
 #include <libavutil/pixdesc.h>
@@ -31,6 +32,7 @@ struct CRenderInfo
     opaque_pointer = nullptr;
     m_deintMethods.clear();
     formats.clear();
+      sourceImport = KODI::VIDEO::SourceImportCapability::UNSUPPORTED;
   }
   unsigned int max_buffer_size;
 
@@ -50,6 +52,10 @@ struct CRenderInfo
   // Supported pixel formats, can be called before configure
   std::vector<AVPixelFormat> formats;
   std::vector<EINTERLACEMETHOD> m_deintMethods;
+    // Exact configured-renderer import shape. This is copied
+    // capability evidence for decoder/output routing, not policy authority.
+    KODI::VIDEO::SourceImportCapability sourceImport{
+        KODI::VIDEO::SourceImportCapability::UNSUPPORTED};
   // Can be used for initialising video codec with information from renderer (e.g. a shared image pool)
   void *opaque_pointer;
 };

@@ -29,6 +29,7 @@
 
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <limits>
 
 #include <EGL/eglext.h>
@@ -115,8 +116,12 @@ CWinSystemWaylandEGLContextGL::SubmitCurrentOutputAuthorizationCommandWithStatus
 
   if (!command.guiPreparation)
   {
-    std::scoped_lock lock(m_modernGuiPreparationMutex);
-    m_modernGuiPreparation.reset();
+    // An accepted output contract with no modern GUI participant is an
+    // explicit return to direct GUI rendering (normally SDR_DIRECT). Revoke
+    // the render-thread request as well as the logical preparation snapshot;
+    // otherwise an ACTIVE HDR GUI FBO can survive the surface replacement and
+    // keep the process in composited mode after video stops or switches to SDR.
+    AdoptDirectGuiOutputContract();
     return delivery;
   }
 
@@ -279,6 +284,55 @@ void CWinSystemWaylandEGLContextGL::SetVSyncImpl(bool enable)
 
 void CWinSystemWaylandEGLContextGL::PresentRenderImpl(bool rendered)
 {
+  if (std::getenv("KODI_WAYLAND_FINAL_FRAME_OBSERVER") != nullptr)
+  {
+    static uint64_t observationSequence{0};
+    if (observationSequence < 512)
+    {
+      ++observationSequence;
+      GLint drawFramebuffer{0};
+      GLint readFramebuffer{0};
+      GLint viewport[4]{};
+      glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &drawFramebuffer);
+      glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &readFramebuffer);
+      glGetIntegerv(GL_VIEWPORT, viewport);
+
+      const bool framebufferSrgb = glIsEnabled(GL_FRAMEBUFFER_SRGB) == GL_TRUE;
+      const bool blend = glIsEnabled(GL_BLEND) == GL_TRUE;
+      const auto disposition =
+          m_guiCompositeRenderDisposition.load(std::memory_order_acquire);
+      const auto activeGeneration =
+          m_activeModernGuiResource ? m_activeModernGuiResource->identity.generation : 0;
+      const bool guiWillRender =
+          m_activeModernGuiResource ? m_activeModernGuiResource->guiWillRender : false;
+      const bool guiClean =
+          m_activeModernGuiResource ? m_activeModernGuiResource->clean : true;
+
+      GLfloat center[4]{};
+      bool centerValid{false};
+      if (readFramebuffer == 0 && viewport[2] > 0 && viewport[3] > 0)
+      {
+        while (glGetError() != GL_NO_ERROR)
+        {
+        }
+        glReadPixels(viewport[0] + viewport[2] / 2, viewport[1] + viewport[3] / 2, 1, 1,
+                     GL_RGBA, GL_FLOAT, center);
+        centerValid = glGetError() == GL_NO_ERROR;
+      }
+
+      CLog::Log(
+          LOGWARNING,
+          "WAYLAND-FINAL-FRAME sequence={} rendered={} disposition={} activeGui={} "
+          "guiWillRender={} guiClean={} drawFbo={} readFbo={} viewport={},{},{},{} "
+          "framebufferSrgb={} blend={} centerValid={} rgba={:.6f},{:.6f},{:.6f},{:.6f}",
+          observationSequence, rendered ? "true" : "false", static_cast<int>(disposition),
+          activeGeneration, guiWillRender ? "true" : "false", guiClean ? "true" : "false",
+          drawFramebuffer, readFramebuffer, viewport[0], viewport[1], viewport[2], viewport[3],
+          framebufferSrgb ? "true" : "false", blend ? "true" : "false",
+          centerValid ? "true" : "false", center[0], center[1], center[2], center[3]);
+    }
+  }
+
   if (!m_guiCompositing)
   {
     if (const auto request = GetModernGuiPreparationRequest())
@@ -453,6 +507,8 @@ static void LibplaceboLog(void* /*priv*/, enum pl_log_level level, const char* m
 
 void CWinSystemWaylandEGLContextGL::OnContextCreated()
 {
+  m_guiCompositeRenderDisposition.store(GuiCompositeRenderDisposition::DIRECT,
+                                        std::memory_order_release);
   if (!m_openGLContextLifetime.PublishCurrent())
   {
     CLog::Log(LOGERROR,
@@ -510,17 +566,28 @@ void CWinSystemWaylandEGLContextGL::OnContextCreated()
 #endif
 }
 
-void CWinSystemWaylandEGLContextGL::OnContextDestroying()
+bool CWinSystemWaylandEGLContextGL::OnContextDestroying()
 {
   const auto retiringContext = m_openGLContextLifetime.Snapshot();
   const auto retirement = m_openGLContextLifetime.RetireCurrent();
-  for (const auto& result : retirement)
+  for (const auto& result : retirement.results)
   {
     CLog::Log(LOGINFO,
               "WAYLAND EGL GL: OpenGL context retirement generation={} disposition={}",
               result.contextGeneration, static_cast<int>(result.disposition));
   }
-  if (retiringContext.IsCurrent() && retirement.empty())
+
+  if (retirement.status != OpenGLContextRetirementStatus::QUIESCENT)
+  {
+    CLog::Log(LOGWARNING,
+              "WAYLAND EGL GL: OpenGL context retirement unresolved generation={} status={} "
+              "observerResults={}",
+              retirement.contextGeneration, static_cast<int>(retirement.status),
+              retirement.results.size());
+    return false;
+  }
+
+  if (retiringContext.IsCurrent() && retirement.results.empty())
   {
     CLog::Log(LOGDEBUG,
               "WAYLAND EGL GL: OpenGL context retirement generation={} has no observers",
@@ -556,6 +623,9 @@ void CWinSystemWaylandEGLContextGL::OnContextDestroying()
   if (m_placeboLog)
     pl_log_destroy(&m_placeboLog);
 #endif
+  m_guiCompositeRenderDisposition.store(GuiCompositeRenderDisposition::DIRECT,
+                                        std::memory_order_release);
+  return true;
 }
 
 bool CWinSystemWaylandEGLContextGL::RetireGuiCompositeResourcesForWindowDestruction()
@@ -875,6 +945,25 @@ void CWinSystemWaylandEGLContextGL::RequestModernGuiOutputTeardown()
   m_modernGuiOutputTeardownRequested.store(true, std::memory_order_release);
 }
 
+void CWinSystemWaylandEGLContextGL::AdoptDirectGuiOutputContract()
+{
+  bool hadModernPreparation{false};
+  {
+    std::scoped_lock lock(m_modernGuiPreparationMutex);
+    hadModernPreparation = m_modernGuiPreparation.has_value();
+    m_modernGuiPreparation.reset();
+  }
+
+  // Do not leave the legacy compatibility latch claiming HDR compositing
+  // after the modern participant has been omitted by the authoritative output
+  // contract. Physical resource retirement is consumed by BeginGuiComposite
+  // on the render thread with the GL context current.
+  const bool wasRequested =
+      m_guiCompositingRequested.exchange(false, std::memory_order_acq_rel);
+  if (hadModernPreparation || wasRequested)
+    RequestModernGuiOutputTeardown();
+}
+
 void CWinSystemWaylandEGLContextGL::RetireModernGuiResourcesForOutputTeardown()
 {
   // The surface replacement has revoked the output tuple before this owner
@@ -1135,15 +1224,21 @@ void CWinSystemWaylandEGLContextGL::CompositeModernGui()
 
 GuiCompositeRenderDisposition CWinSystemWaylandEGLContextGL::BeginGuiComposite(bool guiWillRender)
 {
+  const auto publishDisposition = [this](GuiCompositeRenderDisposition disposition)
+  {
+    m_guiCompositeRenderDisposition.store(disposition, std::memory_order_release);
+    return disposition;
+  };
+
   if (m_modernGuiOutputTeardownRequested.exchange(false, std::memory_order_acq_rel))
     RetireModernGuiResourcesForOutputTeardown();
 
   const auto modernRequest = GetModernGuiPreparationRequest();
   if (modernRequest)
   {
-    return BeginModernGuiComposite(*modernRequest, guiWillRender)
-               ? GuiCompositeRenderDisposition::COMPOSITED
-               : GuiCompositeRenderDisposition::BLOCKED;
+    return publishDisposition(BeginModernGuiComposite(*modernRequest, guiWillRender)
+                                  ? GuiCompositeRenderDisposition::COMPOSITED
+                                  : GuiCompositeRenderDisposition::BLOCKED);
   }
   const bool requested =
       modernRequest ? modernRequest->contract.encoding != KODI::VIDEO::GuiCompositeEncoding::SDR_DIRECT
@@ -1195,7 +1290,7 @@ GuiCompositeRenderDisposition CWinSystemWaylandEGLContextGL::BeginGuiComposite(b
   }
 
   if (!m_guiCompositing)
-    return GuiCompositeRenderDisposition::DIRECT;
+    return publishDisposition(GuiCompositeRenderDisposition::DIRECT);
 
   if (!m_compositeShader && !m_compositeShaderAttempted)
   {
@@ -1223,7 +1318,7 @@ GuiCompositeRenderDisposition CWinSystemWaylandEGLContextGL::BeginGuiComposite(b
   }
 
   if (!m_compositeShader)
-    return GuiCompositeRenderDisposition::DIRECT;
+    return publishDisposition(GuiCompositeRenderDisposition::DIRECT);
 
   m_guiWillRender = guiWillRender;
 
@@ -1237,7 +1332,7 @@ GuiCompositeRenderDisposition CWinSystemWaylandEGLContextGL::BeginGuiComposite(b
             "CWinSystemWaylandEGLContextGL: invalid GUI FBO size {}x{}",
             width,
             height);
-  return GuiCompositeRenderDisposition::DIRECT;
+  return publishDisposition(GuiCompositeRenderDisposition::DIRECT);
 }
 
  if (!m_guiFbo.IsValid() || m_guiFboWidth != width || m_guiFboHeight != height)
@@ -1257,7 +1352,7 @@ GuiCompositeRenderDisposition CWinSystemWaylandEGLContextGL::BeginGuiComposite(b
   {
     CLog::Log(LOGERROR,
               "CWinSystemWaylandEGLContextGL: failed to create GUI FBO");
-    return GuiCompositeRenderDisposition::DIRECT;
+    return publishDisposition(GuiCompositeRenderDisposition::DIRECT);
   }
 
   if (!m_guiFbo.CreateAndBindToTexture(GL_TEXTURE_2D, width, height, GL_RGBA))
@@ -1265,7 +1360,7 @@ GuiCompositeRenderDisposition CWinSystemWaylandEGLContextGL::BeginGuiComposite(b
     CLog::Log(LOGERROR,
               "CWinSystemWaylandEGLContextGL: failed to bind GUI FBO texture");
     m_guiFbo.Cleanup();
-    return GuiCompositeRenderDisposition::DIRECT;
+    return publishDisposition(GuiCompositeRenderDisposition::DIRECT);
   }
 
   m_guiFboWidth = width;
@@ -1274,7 +1369,7 @@ GuiCompositeRenderDisposition CWinSystemWaylandEGLContextGL::BeginGuiComposite(b
 }
 
   if (!m_guiCompositeRange)
-    return GuiCompositeRenderDisposition::DIRECT;
+    return publishDisposition(GuiCompositeRenderDisposition::DIRECT);
 
   const auto compositeEncoding = modernRequest ? modernRequest->contract.encoding
                                                 : ResolveOutputPreparationGuiEncoding(true);
@@ -1282,15 +1377,15 @@ GuiCompositeRenderDisposition CWinSystemWaylandEGLContextGL::BeginGuiComposite(b
                                   ? modernRequest->contract.sdrReferenceWhiteNits
                                   : ResolveCurrentGuiSdrPeakLuminance().nits;
   if (!PublishOutputPreparationGuiAvailable(compositeEncoding, *m_guiCompositeRange, referenceWhite))
-    return GuiCompositeRenderDisposition::DIRECT;
+    return publishDisposition(GuiCompositeRenderDisposition::DIRECT);
 
   if (!guiWillRender)
-    return GuiCompositeRenderDisposition::COMPOSITED;
+    return publishDisposition(GuiCompositeRenderDisposition::COMPOSITED);
 
   if (!m_guiFbo.BeginRender())
   {
     CLog::Log(LOGINFO, "WAYLAND EGL GL: GUI FBO BeginRender FAILED");
-    return GuiCompositeRenderDisposition::DIRECT;
+    return publishDisposition(GuiCompositeRenderDisposition::DIRECT);
   }
 
   glViewport(0, 0, static_cast<GLsizei>(m_guiFboWidth), static_cast<GLsizei>(m_guiFboHeight));
@@ -1304,7 +1399,7 @@ GuiCompositeRenderDisposition CWinSystemWaylandEGLContextGL::BeginGuiComposite(b
     m_guiFboClean = true;
   }
 
-  return GuiCompositeRenderDisposition::COMPOSITED;
+  return publishDisposition(GuiCompositeRenderDisposition::COMPOSITED);
 }
 
 void CWinSystemWaylandEGLContextGL::EndGuiComposite()

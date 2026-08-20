@@ -275,12 +275,122 @@ TEST(LibplaceboSourceFrameBuilderTest, PrimaryBorrowBuildsExactTwoPlaneTransient
   EXPECT_TRUE(frame.Frame().planes[1].flipped);
   EXPECT_EQ(frame.Frame().acquire, nullptr);
   EXPECT_EQ(frame.Frame().release, nullptr);
+  EXPECT_EQ(frame.Frame().field, PL_FIELD_NONE);
+  EXPECT_EQ(frame.Frame().first_field, PL_FIELD_NONE);
+  EXPECT_EQ(frame.Frame().prev, nullptr);
+  EXPECT_EQ(frame.Frame().next, nullptr);
   EXPECT_EQ(frame.Frame().repr.sys, PL_COLOR_SYSTEM_BT_2020_NC);
   EXPECT_EQ(frame.Frame().repr.levels, PL_COLOR_LEVELS_LIMITED);
   EXPECT_EQ(frame.Frame().color.transfer, PL_COLOR_TRC_PQ);
   EXPECT_EQ(frame.Frame().crop.x0, 1.0F);
   EXPECT_EQ(frame.Frame().crop.x1, 15.0F);
   EXPECT_EQ(fixture.importer.retireCalls, 0);
+}
+
+
+TEST(LibplaceboSourceFrameBuilderTest,
+     ExactBobFieldRealizationMapsPhysicalAndTemporalParity)
+{
+  // TFF, first scheduler pass.
+  {
+    ImportedSlot fixture;
+    auto borrowed = fixture.Borrow();
+    ASSERT_TRUE(borrowed.IsAccepted());
+
+    CLibplaceboSourceFrameBuilder builder;
+    const auto result = builder.BuildPrimary(
+        {std::move(*borrowed.borrow),
+         &fixture.request,
+         nullptr,
+         {RendererFieldSelection::TOP, RendererFieldPass::FIELD0}});
+
+    ASSERT_TRUE(result.IsSuccess());
+    const auto& frame = result.prepared->Frames().front().Frame();
+    EXPECT_EQ(frame.field, PL_FIELD_TOP);
+    EXPECT_EQ(frame.first_field, PL_FIELD_TOP);
+    EXPECT_EQ(frame.prev, nullptr);
+    EXPECT_EQ(frame.next, nullptr);
+  }
+
+  // TFF, second scheduler pass.
+  {
+    ImportedSlot fixture;
+    auto borrowed = fixture.Borrow();
+    ASSERT_TRUE(borrowed.IsAccepted());
+
+    CLibplaceboSourceFrameBuilder builder;
+    const auto result = builder.BuildPrimary(
+        {std::move(*borrowed.borrow),
+         &fixture.request,
+         nullptr,
+         {RendererFieldSelection::BOTTOM, RendererFieldPass::FIELD1}});
+
+    ASSERT_TRUE(result.IsSuccess());
+    const auto& frame = result.prepared->Frames().front().Frame();
+    EXPECT_EQ(frame.field, PL_FIELD_BOTTOM);
+    EXPECT_EQ(frame.first_field, PL_FIELD_TOP);
+  }
+
+  // BFF, first scheduler pass.
+  {
+    ImportedSlot fixture;
+    auto borrowed = fixture.Borrow();
+    ASSERT_TRUE(borrowed.IsAccepted());
+
+    CLibplaceboSourceFrameBuilder builder;
+    const auto result = builder.BuildPrimary(
+        {std::move(*borrowed.borrow),
+         &fixture.request,
+         nullptr,
+         {RendererFieldSelection::BOTTOM, RendererFieldPass::FIELD0}});
+
+    ASSERT_TRUE(result.IsSuccess());
+    const auto& frame = result.prepared->Frames().front().Frame();
+    EXPECT_EQ(frame.field, PL_FIELD_BOTTOM);
+    EXPECT_EQ(frame.first_field, PL_FIELD_BOTTOM);
+  }
+
+  // BFF, second scheduler pass.
+  {
+    ImportedSlot fixture;
+    auto borrowed = fixture.Borrow();
+    ASSERT_TRUE(borrowed.IsAccepted());
+
+    CLibplaceboSourceFrameBuilder builder;
+    const auto result = builder.BuildPrimary(
+        {std::move(*borrowed.borrow),
+         &fixture.request,
+         nullptr,
+         {RendererFieldSelection::TOP, RendererFieldPass::FIELD1}});
+
+    ASSERT_TRUE(result.IsSuccess());
+    const auto& frame = result.prepared->Frames().front().Frame();
+    EXPECT_EQ(frame.field, PL_FIELD_TOP);
+    EXPECT_EQ(frame.first_field, PL_FIELD_BOTTOM);
+  }
+}
+
+TEST(LibplaceboSourceFrameBuilderTest,
+     UnorderedPhysicalFieldFailsClosedBeforeLibplaceboExecution)
+{
+  for (const auto field :
+       {RendererFieldSelection::TOP, RendererFieldSelection::BOTTOM})
+  {
+    ImportedSlot fixture;
+    auto borrowed = fixture.Borrow();
+    ASSERT_TRUE(borrowed.IsAccepted());
+
+    CLibplaceboSourceFrameBuilder builder;
+    const auto result = builder.BuildPrimary(
+        {std::move(*borrowed.borrow),
+         &fixture.request,
+         nullptr,
+         {field, RendererFieldPass::FRAME}});
+
+    EXPECT_EQ(result.status,
+              LibplaceboFrameBuildStatus::UNSUPPORTED_FIELD_REALIZATION);
+    EXPECT_FALSE(result.prepared.has_value());
+  }
 }
 
 TEST(LibplaceboSourceFrameBuilderTest, OneAndThreePlaneResourcesRemainOneLogicalPresentation)

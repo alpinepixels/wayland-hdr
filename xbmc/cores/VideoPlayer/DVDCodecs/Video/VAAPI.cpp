@@ -154,33 +154,65 @@ bool CVAAPIContext::EnsureContext(CVAAPIContext **ctx, CDecoder *decoder)
   return true;
 }
 
-void CVAAPIContext::SetValidDRMVaDisplayFromRenderNode()
+void CVAAPIContext::SetValidDRMVaDisplayFromRenderNode(const std::string& renderNode)
 {
+  const auto tryRenderNode = [this](const char* name)
+  {
+    const int fd = open(name, O_RDWR);
+
+    if (fd < 0)
+      return false;
+
+    struct stat nodeStat{};
+    if (fstat(fd, &nodeStat) != 0 || !S_ISCHR(nodeStat.st_mode))
+    {
+      close(fd);
+      return false;
+    }
+
+    auto display = vaGetDisplayDRM(fd);
+    if (display == nullptr)
+    {
+      close(fd);
+      return false;
+    }
+
+    m_renderNodeFD = fd;
+    m_display = display;
+
+    CLog::Log(LOGINFO,
+              "VAAPI - decoder VADisplay created from DRM render node '{}' identity={}",
+              name, GetRenderNodeDeviceIdentity());
+    return true;
+  };
+
+  // When the window system can identify the render node backing its graphics
+  // device, use only that exact node for the qualified attempt. The VADisplay
+  // and decoder-device identity then have the same authoritative FD origin.
+  if (!renderNode.empty())
+  {
+    if (!tryRenderNode(renderNode.c_str()))
+    {
+      CLog::Log(LOGWARNING,
+                "VAAPI - failed to create decoder VADisplay from selected DRM render node '{}'",
+                renderNode);
+    }
+    return;
+  }
+
+  // Legacy fallback for platforms without an authoritative render-node
+  // selection contract. This path deliberately does not claim that the first
+  // available node matches another graphics backend.
   int const buf_size{128};
   char name[buf_size];
-  int fd{-1};
 
   // 128 is the start of the NUM in renderD<NUM>
   for (int i = 128; i < (128 + 16); i++)
   {
     snprintf(name, buf_size, "/dev/dri/renderD%d", i);
 
-    fd = open(name, O_RDWR);
-
-    if (fd < 0)
-    {
-      continue;
-    }
-
-    auto display = vaGetDisplayDRM(fd);
-
-    if (display != nullptr)
-    {
-      m_renderNodeFD = fd;
-      m_display = display;
+    if (tryRenderNode(name))
       return;
-    }
-    close(fd);
   }
 
   CLog::Log(LOGERROR, "Failed to find any open render nodes in /dev/dri/renderD<num>");
@@ -188,9 +220,25 @@ void CVAAPIContext::SetValidDRMVaDisplayFromRenderNode()
 
 void CVAAPIContext::SetVaDisplayForSystem()
 {
+  const std::string renderNode = CDecoder::m_pWinSystem->GetRenderNodePath();
+
+  if (!renderNode.empty())
+  {
+    SetValidDRMVaDisplayFromRenderNode(renderNode);
+
+    if (m_display)
+      return;
+
+    // Preserve compatibility for existing renderers if exact DRM display
+    // creation is unavailable. No decoder-device identity is invented for this
+    // fallback, so exact-domain consumers will still fail closed.
+    CLog::Log(LOGWARNING,
+              "VAAPI - exact DRM render-node display unavailable; falling back to platform display");
+  }
+
   m_display = CDecoder::m_pWinSystem->GetVADisplay();
 
-  // Fallback to DRM
+  // Legacy fallback to DRM when the platform supplies no VADisplay.
   if (!m_display)
   {
     // Render nodes depends on kernel >= 3.15
@@ -993,6 +1041,18 @@ CDVDVideoCodec::VCReturn CDecoder::Decode(AVCodecContext* avctx, AVFrame* pFrame
     // send frame to output for processing
     CVaapiDecodedPicture *pic = new CVaapiDecodedPicture();
     static_cast<ICallbackHWAccel*>(avctx->opaque)->GetPictureCommon(&(pic->DVDPic));
+
+    CLog::Log(
+        LOGINFO,
+        "Q2A3-SCAN VAAPI-INGRESS pts={:f} iFlags=0x{:x} sourceScan={} sourceField={} "
+        "scanOrigin={} fieldOrigin={}",
+        pic->DVDPic.pts,
+        static_cast<unsigned int>(pic->DVDPic.iFlags),
+        static_cast<int>(pic->DVDPic.sourceScanState.scan),
+        static_cast<int>(pic->DVDPic.sourceScanState.fieldOrder),
+        static_cast<int>(pic->DVDPic.sourceScanState.scanOrigin),
+        static_cast<int>(pic->DVDPic.sourceScanState.fieldOrderOrigin));
+
     m_codecControl = pic->DVDPic.iFlags & (DVD_CODEC_CTRL_HURRY | DVD_CODEC_CTRL_NO_POSTPROC);
     pic->videoSurface = surf;
     m_bufferStats.IncDecoded();
@@ -1176,6 +1236,18 @@ bool CDecoder::GetPicture(AVCodecContext* avctx, VideoPicture* picture)
     return false;
 
   picture->SetParams(m_presentPicture->DVDPic);
+
+  CLog::Log(
+      LOGINFO,
+      "Q2A3-SCAN VAAPI-EGRESS pts={:f} iFlags=0x{:x} sourceScan={} sourceField={} "
+      "scanOrigin={} fieldOrigin={}",
+      picture->pts,
+      static_cast<unsigned int>(picture->iFlags),
+      static_cast<int>(picture->sourceScanState.scan),
+      static_cast<int>(picture->sourceScanState.fieldOrder),
+      static_cast<int>(picture->sourceScanState.scanOrigin),
+      static_cast<int>(picture->sourceScanState.fieldOrderOrigin));
+
   picture->videoBuffer = m_presentPicture;
   m_presentPicture = nullptr;
 
@@ -2246,6 +2318,15 @@ void COutput::InitCycle()
 
   EINTERLACEMETHOD method = m_config.processInfo->GetVideoSettings().m_InterlaceMethod;
   bool interlaced = m_currentPicture.DVDPic.iFlags & DVP_FLAG_INTERLACED;
+
+  // Renderer-owned Render Bob source-import routing.
+  //
+  // Renderer capability reaches VAAPI only through the copied CRenderInfo /
+  // CProcessInfo snapshot. No renderer name or backend-specific heuristic
+  // participates in this routing decision.
+  const auto rendererSourceImport =
+      m_config.processInfo->GetRendererSourceImportCapability();
+
   // Remember whether any interlaced frames were encountered already.
   // If this is the case, the deinterlace method will never automatically be switched to NONE again in
   // order to not change deint methods every few frames in PAFF streams.
@@ -2258,7 +2339,25 @@ void COutput::InitCycle()
     if (!m_config.processInfo->Supports(method))
       method = VS_INTERLACEMETHOD_VAAPI_BOB;
 
-    if (m_pp && !m_pp->UpdateDeintMethod(method))
+    const bool rendererOwnsRenderBob =
+        method == VS_INTERLACEMETHOD_RENDER_BOB &&
+        rendererSourceImport ==
+            KODI::VIDEO::SourceImportCapability::FIELD_AWARE_IMPORTABLE;
+
+    // UseVideoSurface() is already the producer-output ownership shape:
+    //
+    //   false -> CPU/software picture
+    //   true  -> native VA surface
+    //
+    // If renderer capability changes while this output is alive, replace an
+    // active postprocessor whose output resource shape no longer matches.
+    const bool postprocSurfaceOwnershipMismatch =
+        m_pp != nullptr &&
+        method == VS_INTERLACEMETHOD_RENDER_BOB &&
+        m_pp->UseVideoSurface() != rendererOwnsRenderBob;
+
+    if (m_pp &&
+        (postprocSurfaceOwnershipMismatch || !m_pp->UpdateDeintMethod(method)))
     {
       CLog::Log(LOGDEBUG, LOGVIDEO, "VAAPI output: Current postproc does not want new deinterlace mode, removing");
       std::shared_ptr<CPostproc> pp(m_pp);
@@ -2270,10 +2369,15 @@ void COutput::InitCycle()
     if (!m_pp)
     {
       if (method == VS_INTERLACEMETHOD_DEINTERLACE ||
-          method == VS_INTERLACEMETHOD_RENDER_BOB)
+          (method == VS_INTERLACEMETHOD_RENDER_BOB && !rendererOwnsRenderBob))
       {
         CLog::Log(LOGDEBUG, LOGVIDEO, "VAAPI output: Initializing ffmpeg postproc");
         m_pp = new CFFmpegPostproc();
+        m_config.stats->SetVpp(false);
+      }
+      else if (rendererOwnsRenderBob)
+      {
+        m_pp = new CSkipPostproc();
         m_config.stats->SetVpp(false);
       }
       else
@@ -2363,6 +2467,18 @@ CVaapiRenderPicture* COutput::ProcessPicture(CVaapiProcessedPicture &pic)
 {
   CVaapiRenderPicture *retPic;
   retPic = m_bufferPool->GetVaapi();
+
+  CLog::Log(
+      LOGINFO,
+      "Q2A3-SCAN VAAPI-PROCESSED pts={:f} iFlags=0x{:x} sourceScan={} sourceField={} "
+      "scanOrigin={} fieldOrigin={}",
+      pic.DVDPic.pts,
+      static_cast<unsigned int>(pic.DVDPic.iFlags),
+      static_cast<int>(pic.DVDPic.sourceScanState.scan),
+      static_cast<int>(pic.DVDPic.sourceScanState.fieldOrder),
+      static_cast<int>(pic.DVDPic.sourceScanState.scanOrigin),
+      static_cast<int>(pic.DVDPic.sourceScanState.fieldOrderOrigin));
+
   retPic->DVDPic.SetParams(pic.DVDPic);
 
   // Stamp the surface fourcc so renderers can dispatch sampling per-fourcc
@@ -2549,7 +2665,10 @@ void CSkipPostproc::Flush()
 
 bool CSkipPostproc::UpdateDeintMethod(EINTERLACEMETHOD method)
 {
-  if (method == VS_INTERLACEMETHOD_NONE)
+  // COutput owns Render Bob routing. Once renderer-owned field realization
+  // selected this native-surface path, CSkip remains compatible with Bob.
+  if (method == VS_INTERLACEMETHOD_NONE ||
+      method == VS_INTERLACEMETHOD_RENDER_BOB)
     return true;
 
   return false;
@@ -3009,6 +3128,16 @@ bool CVppPostproc::Filter(CVaapiProcessedPicture &outPic)
                             DVP_FLAG_REPEAT_TOP_FIELD |
                             DVP_FLAG_INTERLACED);
 
+  // VPP has produced a progressive execution unit. Preserve immutable
+  // sourceScanState and qualify only the downstream execution state.
+  if (m_vppMethod != VS_INTERLACEMETHOD_NONE &&
+      outPic.DVDPic.executionScanState.scan ==
+          KODI::VIDEO::VideoSourceScanType::INTERLACED)
+  {
+    outPic.DVDPic.executionScanState =
+        KODI::VIDEO::MakeProducerProgressiveVideoExecutionScanState();
+  }
+
   return true;
 }
 
@@ -3372,6 +3501,10 @@ bool CFFmpegPostproc::Filter(CVaapiProcessedPicture &outPic)
     outPic.DVDPic.iFlags &= ~(DVP_FLAG_TOP_FIELD_FIRST |
                               DVP_FLAG_REPEAT_TOP_FIELD |
                               DVP_FLAG_INTERLACED);
+
+    // The producer deinterlacer has emitted a progressive execution unit.
+    outPic.DVDPic.executionScanState =
+        KODI::VIDEO::MakeProducerProgressiveVideoExecutionScanState();
   }
   else if (m_diMethod == VS_INTERLACEMETHOD_RENDER_BOB ||
            m_diMethod == VS_INTERLACEMETHOD_NONE)

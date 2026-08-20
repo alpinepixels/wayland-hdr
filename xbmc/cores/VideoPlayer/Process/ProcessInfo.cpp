@@ -590,6 +590,13 @@ void CProcessInfo::UpdateRenderInfo(CRenderInfo &info)
   }
 }
 
+KODI::VIDEO::SourceImportCapability
+CProcessInfo::GetRendererSourceImportCapability()
+{
+  std::unique_lock lock(m_renderSection);
+  return m_renderInfo.sourceImport;
+}
+
 void CProcessInfo::UpdateRenderBuffers(int queued, int discard, int free)
 {
   std::unique_lock lock(m_renderSection);

@@ -44,6 +44,13 @@ bool RequiresUsableDolbyVisionRpu(KODI::VIDEO::VideoSourceClassification classif
 {
   return classification != KODI::VIDEO::VideoSourceClassification::DOLBY_VISION_UNSUPPORTED;
 }
+
+bool IsSupportedSourceScanMode(KODI::VIDEO::SourceScanMode scanMode)
+{
+  return scanMode == KODI::VIDEO::SourceScanMode::PROGRESSIVE ||
+         scanMode == KODI::VIDEO::SourceScanMode::INTERLACED;
+}
+
 } // namespace
 
 bool IsS06SdrProcessingAdmitted(const KODI::VIDEO::VideoColorRenderRequest& request)
@@ -61,7 +68,7 @@ bool IsS06SdrProcessingAdmitted(const KODI::VIDEO::VideoColorRenderRequest& requ
          request.processing.dynamicMetadata == DynamicMetadataMode::NONE &&
          request.processing.colorMap.mode == VideoColorMapMode::LIBPLACEBO_DEFAULTS &&
          request.processing.colorMap.peakDetection == VideoPeakDetectionMode::DISABLED &&
-         request.scanMode == SourceScanMode::PROGRESSIVE && !request.displayPeakLuminanceNits;
+         IsSupportedSourceScanMode(request.scanMode) && !request.displayPeakLuminanceNits;
 }
 
 bool IsS081StaticProcessingAdmitted(const KODI::VIDEO::VideoColorRenderRequest& request)
@@ -72,7 +79,7 @@ bool IsS081StaticProcessingAdmitted(const KODI::VIDEO::VideoColorRenderRequest& 
       !IsQualifiedColorProcessorExecution(request) ||
       request.processing.path != ProcessingPath::COLOR_PROCESSOR ||
       request.processing.dynamicMetadata != DynamicMetadataMode::NONE ||
-      request.scanMode != SourceScanMode::PROGRESSIVE)
+      !IsSupportedSourceScanMode(request.scanMode))
     return false;
 
   const bool sdrToneMapped = request.desiredOutput.encoding == OutputEncoding::SDR_BT709 &&
@@ -100,7 +107,7 @@ bool IsS082Hdr10PlusOrHlgProcessingAdmitted(
       !IsVideoColorOutputStateValid(request.desiredOutput) ||
       !IsQualifiedColorProcessorExecution(request) ||
       request.processing.path != ProcessingPath::COLOR_PROCESSOR ||
-      request.scanMode != SourceScanMode::PROGRESSIVE)
+      !IsSupportedSourceScanMode(request.scanMode))
     return false;
 
   const bool sdrTarget = request.desiredOutput.encoding == OutputEncoding::SDR_BT709 &&
@@ -140,7 +147,7 @@ bool IsS083DolbyVisionProcessingAdmitted(const KODI::VIDEO::VideoColorRenderRequ
       !IsQualifiedColorProcessorExecution(request) ||
       request.processing.path != ProcessingPath::COLOR_PROCESSOR ||
       request.processing.dynamicMetadata != DynamicMetadataMode::PROCESS ||
-      request.scanMode != SourceScanMode::PROGRESSIVE ||
+      !IsSupportedSourceScanMode(request.scanMode) ||
       (request.processing.dolbyVisionReshape != DolbyVisionReshapeMode::REQUIRED &&
        request.processing.dolbyVisionReshape != DolbyVisionReshapeMode::OPTIONAL_APPLY) ||
       (RequiresUsableDolbyVisionRpu(request.source.classification) &&

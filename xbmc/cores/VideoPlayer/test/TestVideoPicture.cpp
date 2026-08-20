@@ -24,6 +24,9 @@ void PopulateHdrPicture(VideoPicture& picture, uint64_t sequence, int metadataSe
   picture.chroma_position = AVCHROMA_LOC_TOPLEFT;
   picture.colorBits = 10;
   picture.iFlags = DVP_FLAG_INTERLACED | DVP_FLAG_TOP_FIELD_FIRST;
+  picture.sourceScanState = KODI::VIDEO::MakeVideoSourceScanStateFromFrame(true, true);
+  picture.sourceTemporalState = KODI::VIDEO::MakeVideoSourceTemporalState(24000, 1001, false, false, 1);
+  picture.sourceDisplayGeometry = KODI::VIDEO::MakeVideoSourceDisplayGeometryState(4, 3, 1, 1, 16.0 / 9.0, true, 90);
   picture.hdrType = StreamHdrType::HDR_TYPE_DOLBYVISION;
   picture.hdrTypeAlt = StreamHdrType::HDR_TYPE_HDR10PLUS;
   picture.strDVELType = "MEL";
@@ -125,6 +128,9 @@ TEST(TestVideoPicture, ResetFrameMetadata)
   picture.m_originalColorPrimaries = AVCOL_PRI_BT2020;
   picture.sourceColorState.classification =
       KODI::VIDEO::VideoSourceClassification::DOLBY_VISION_PROFILE_5;
+  picture.sourceScanState = KODI::VIDEO::MakeVideoSourceScanStateFromFrame(true, false);
+  picture.sourceTemporalState = KODI::VIDEO::MakeVideoSourceTemporalState(30000, 1001, false, false, 2);
+  picture.sourceDisplayGeometry = KODI::VIDEO::MakeVideoSourceDisplayGeometryState(16, 15, 1, 1, 4.0 / 3.0, false, 270);
 
   picture.ResetFrameMetadata();
 
@@ -143,6 +149,26 @@ TEST(TestVideoPicture, ResetFrameMetadata)
   EXPECT_EQ(picture.m_originalColorPrimaries, AVCOL_PRI_UNSPECIFIED);
   EXPECT_EQ(picture.sourceColorState.classification,
             KODI::VIDEO::VideoSourceClassification::UNKNOWN);
+  EXPECT_EQ(picture.sourceScanState.scan,
+            KODI::VIDEO::VideoSourceScanType::UNKNOWN);
+  EXPECT_EQ(picture.sourceScanState.fieldOrder,
+            KODI::VIDEO::VideoSourceFieldOrder::UNKNOWN);
+  EXPECT_EQ(picture.sourceScanState.scanOrigin,
+            KODI::VIDEO::VideoSourceFactOrigin::UNRESOLVED);
+  EXPECT_TRUE(picture.sourceScanState.IsStructurallyValid());
+  EXPECT_EQ(picture.sourceTemporalState.mode,
+            KODI::VIDEO::VideoSourceTemporalMode::UNKNOWN);
+  EXPECT_FALSE(picture.sourceTemporalState.nominalRate.IsQualified());
+  EXPECT_EQ(picture.sourceTemporalState.frameRepeatPict, 0);
+  EXPECT_EQ(picture.sourceTemporalState.frameRepeatPictOrigin,
+            KODI::VIDEO::VideoSourceFactOrigin::UNRESOLVED);
+  EXPECT_TRUE(picture.sourceTemporalState.IsStructurallyValid());
+  EXPECT_FALSE(picture.sourceDisplayGeometry.HasQualifiedSampleAspectRatio());
+  EXPECT_FALSE(picture.sourceDisplayGeometry.HasQualifiedStreamDisplayAspect());
+  EXPECT_EQ(picture.sourceDisplayGeometry.orientationDegrees, 0);
+  EXPECT_EQ(picture.sourceDisplayGeometry.orientationOrigin,
+            KODI::VIDEO::VideoSourceFactOrigin::UNRESOLVED);
+  EXPECT_TRUE(picture.sourceDisplayGeometry.IsStructurallyValid());
 }
 
 TEST(TestVideoPicture, ConsecutiveCopyAndReusePreserveExactFrameMetadata)
@@ -174,6 +200,183 @@ TEST(TestVideoPicture, ConsecutiveCopyAndReusePreserveExactFrameMetadata)
   EXPECT_EQ(reused.identity.sequence, 3U);
   EXPECT_EQ(reused.lightMetadata.MaxCLL, 4000U);
   EXPECT_EQ(reused.doviRpuData.front(), 4000U & 0xffU);
+}
+
+
+TEST(TestVideoPicture, SourceScanStateCopiesExactly)
+{
+  VideoPicture source;
+  source.sourceScanState =
+      KODI::VIDEO::MakeVideoSourceScanStateFromFrame(true, false);
+
+  VideoPicture copied;
+  copied.CopyRef(source);
+
+  EXPECT_EQ(copied.sourceScanState.scan,
+            KODI::VIDEO::VideoSourceScanType::INTERLACED);
+  EXPECT_EQ(copied.sourceScanState.fieldOrder,
+            KODI::VIDEO::VideoSourceFieldOrder::BOTTOM_FIRST);
+  EXPECT_EQ(copied.sourceScanState.scanOrigin,
+            KODI::VIDEO::VideoSourceFactOrigin::FRAME);
+  EXPECT_EQ(copied.sourceScanState.fieldOrderOrigin,
+            KODI::VIDEO::VideoSourceFactOrigin::FRAME);
+
+  VideoPicture params;
+  params.SetParams(source);
+
+  EXPECT_EQ(params.sourceScanState.scan,
+            source.sourceScanState.scan);
+  EXPECT_EQ(params.sourceScanState.fieldOrder,
+            source.sourceScanState.fieldOrder);
+  EXPECT_EQ(params.sourceScanState.scanOrigin,
+            source.sourceScanState.scanOrigin);
+  EXPECT_EQ(params.sourceScanState.fieldOrderOrigin,
+            source.sourceScanState.fieldOrderOrigin);
+}
+
+
+TEST(TestVideoPicture, SourceTemporalStateCopiesExactly)
+{
+  VideoPicture source;
+  source.sourceTemporalState =
+      KODI::VIDEO::MakeVideoSourceTemporalState(
+          60000, 1001, false, false, 2);
+
+  VideoPicture copied;
+  copied.CopyRef(source);
+
+  EXPECT_EQ(copied.sourceTemporalState.mode,
+            KODI::VIDEO::VideoSourceTemporalMode::FIXED_RATE);
+  EXPECT_EQ(copied.sourceTemporalState.nominalRate.rate, 60000);
+  EXPECT_EQ(copied.sourceTemporalState.nominalRate.scale, 1001);
+  EXPECT_EQ(copied.sourceTemporalState.frameRepeatPict, 2);
+  EXPECT_TRUE(copied.sourceTemporalState.HasStableCadence());
+
+  VideoPicture params;
+  params.SetParams(source);
+
+  EXPECT_EQ(params.sourceTemporalState.mode,
+            source.sourceTemporalState.mode);
+  EXPECT_EQ(params.sourceTemporalState.nominalRate.rate,
+            source.sourceTemporalState.nominalRate.rate);
+  EXPECT_EQ(params.sourceTemporalState.nominalRate.scale,
+            source.sourceTemporalState.nominalRate.scale);
+  EXPECT_EQ(params.sourceTemporalState.frameRepeatPict,
+            source.sourceTemporalState.frameRepeatPict);
+}
+
+
+TEST(TestVideoPicture, SourceDisplayGeometryCopiesExactly)
+{
+  VideoPicture source;
+  source.sourceDisplayGeometry =
+      KODI::VIDEO::MakeVideoSourceDisplayGeometryState(
+          16, 15,
+          1, 1,
+          4.0 / 3.0,
+          true,
+          270);
+
+  VideoPicture copied;
+  copied.CopyRef(source);
+
+  EXPECT_EQ(copied.sourceDisplayGeometry.sampleAspectRatio.numerator, 16);
+  EXPECT_EQ(copied.sourceDisplayGeometry.sampleAspectRatio.denominator, 15);
+  EXPECT_EQ(copied.sourceDisplayGeometry.sampleAspectRatio.origin,
+            KODI::VIDEO::VideoSourceFactOrigin::FRAME);
+  EXPECT_DOUBLE_EQ(copied.sourceDisplayGeometry.streamDisplayAspect,
+                   4.0 / 3.0);
+  EXPECT_TRUE(copied.sourceDisplayGeometry.forcedDisplayAspect);
+  EXPECT_EQ(copied.sourceDisplayGeometry.orientationDegrees, 270);
+  EXPECT_TRUE(copied.sourceDisplayGeometry.IsStructurallyValid());
+
+  VideoPicture params;
+  params.SetParams(source);
+
+  EXPECT_EQ(params.sourceDisplayGeometry.sampleAspectRatio.numerator,
+            source.sourceDisplayGeometry.sampleAspectRatio.numerator);
+  EXPECT_EQ(params.sourceDisplayGeometry.sampleAspectRatio.denominator,
+            source.sourceDisplayGeometry.sampleAspectRatio.denominator);
+  EXPECT_DOUBLE_EQ(params.sourceDisplayGeometry.streamDisplayAspect,
+                   source.sourceDisplayGeometry.streamDisplayAspect);
+  EXPECT_EQ(params.sourceDisplayGeometry.orientationDegrees,
+            source.sourceDisplayGeometry.orientationDegrees);
+}
+
+
+TEST(TestVideoPicture, QualifiedSourceSnapshotComposesAuthoritativeMembers)
+{
+  VideoPicture picture;
+  PopulateHdrPicture(picture, 42, 1000);
+
+  // PopulateHdrPicture predates the typed source contract and intentionally
+  // exercises legacy frame metadata. This test additionally requires a
+  // structurally valid authoritative source layout before asking whether the
+  // unified source is transport-qualified.
+  picture.sourceColorState.layout =
+      MakeSourceLayout(KODI::VIDEO::VideoSourceLayoutKind::SOFTWARE_PLANES,
+                       1920, 1080,
+                       AV_PIX_FMT_YUV420P10LE,
+                       3, 10, 16);
+
+  ASSERT_TRUE(picture.sourceColorState.IsStructurallyValid());
+
+  const auto source = picture.GetQualifiedSource();
+
+  EXPECT_EQ(source.identity.epoch, picture.identity.epoch);
+  EXPECT_EQ(source.identity.sequence, picture.identity.sequence);
+  EXPECT_EQ(source.identity.timelineGeneration,
+            picture.identity.timelineGeneration);
+
+  EXPECT_EQ(source.color.classification,
+            picture.sourceColorState.classification);
+
+  EXPECT_EQ(source.scan.scan,
+            picture.sourceScanState.scan);
+  EXPECT_EQ(source.scan.fieldOrder,
+            picture.sourceScanState.fieldOrder);
+
+  EXPECT_EQ(source.temporal.mode,
+            picture.sourceTemporalState.mode);
+  EXPECT_EQ(source.temporal.nominalRate.rate,
+            picture.sourceTemporalState.nominalRate.rate);
+  EXPECT_EQ(source.temporal.nominalRate.scale,
+            picture.sourceTemporalState.nominalRate.scale);
+
+  EXPECT_EQ(source.displayGeometry.orientationDegrees,
+            picture.sourceDisplayGeometry.orientationDegrees);
+  EXPECT_DOUBLE_EQ(source.displayGeometry.streamDisplayAspect,
+                   picture.sourceDisplayGeometry.streamDisplayAspect);
+
+  EXPECT_EQ(source.Layout().decodedWidth,
+            picture.sourceColorState.layout.decodedWidth);
+  EXPECT_EQ(source.Layout().decodedHeight,
+            picture.sourceColorState.layout.decodedHeight);
+
+  EXPECT_TRUE(source.IsQualifiedForTransport());
+}
+
+TEST(TestVideoPicture, QualifiedSourceSnapshotIsIndependentValue)
+{
+  VideoPicture picture;
+  PopulateHdrPicture(picture, 7, 1000);
+
+  auto source = picture.GetQualifiedSource();
+
+  const auto originalPictureWidth =
+      picture.sourceColorState.layout.visibleWidth;
+  const auto originalPictureScan =
+      picture.sourceScanState.scan;
+
+  source.color.layout.visibleWidth = 123;
+  source.scan.scan = KODI::VIDEO::VideoSourceScanType::UNKNOWN;
+
+  // The aggregate is transient. Mutating the returned value cannot mutate the
+  // authoritative VideoPicture members.
+  EXPECT_EQ(picture.sourceColorState.layout.visibleWidth,
+            originalPictureWidth);
+  EXPECT_EQ(picture.sourceScanState.scan,
+            originalPictureScan);
 }
 
 TEST(TestVideoPicture, SourceResourceLayoutIgnoresColorAndDisplayMetadata)
@@ -230,4 +433,74 @@ TEST(TestVideoPicture, SourceResourceLayoutDetectsPhysicalDifferences)
   proposed.SetParams(current);
   ++proposed.iWidth;
   EXPECT_FALSE(current.HasSameSourceResourceLayout(proposed));
+}
+
+
+TEST(TestVideoPicture, ExecutionScanCanDivergeFromImmutableSource)
+{
+  VideoPicture picture;
+
+  picture.sourceScanState =
+      KODI::VIDEO::MakeVideoSourceScanStateFromFrame(true, true);
+  picture.executionScanState =
+      KODI::VIDEO::MakeVideoExecutionScanStateFromSource(
+          picture.sourceScanState);
+
+  ASSERT_EQ(picture.sourceScanState.scan,
+            KODI::VIDEO::VideoSourceScanType::INTERLACED);
+  ASSERT_EQ(picture.executionScanState.scan,
+            KODI::VIDEO::VideoSourceScanType::INTERLACED);
+
+  picture.executionScanState =
+      KODI::VIDEO::MakeProducerProgressiveVideoExecutionScanState();
+
+  EXPECT_EQ(picture.sourceScanState.scan,
+            KODI::VIDEO::VideoSourceScanType::INTERLACED);
+  EXPECT_EQ(picture.sourceScanState.fieldOrder,
+            KODI::VIDEO::VideoSourceFieldOrder::TOP_FIRST);
+  EXPECT_EQ(picture.sourceScanState.scanOrigin,
+            KODI::VIDEO::VideoSourceFactOrigin::FRAME);
+
+  EXPECT_EQ(picture.executionScanState.scan,
+            KODI::VIDEO::VideoSourceScanType::PROGRESSIVE);
+  EXPECT_EQ(picture.executionScanState.fieldOrder,
+            KODI::VIDEO::VideoSourceFieldOrder::UNKNOWN);
+  EXPECT_EQ(picture.executionScanState.scanOrigin,
+            KODI::VIDEO::VideoSourceFactOrigin::PRODUCER);
+}
+
+TEST(TestVideoPicture, ExecutionScanCopiesAndResetsExactly)
+{
+  VideoPicture source;
+  source.executionScanState =
+      KODI::VIDEO::MakeProducerProgressiveVideoExecutionScanState();
+
+  VideoPicture copied;
+  copied.CopyRef(source);
+
+  EXPECT_EQ(copied.executionScanState.scan,
+            source.executionScanState.scan);
+  EXPECT_EQ(copied.executionScanState.fieldOrder,
+            source.executionScanState.fieldOrder);
+  EXPECT_EQ(copied.executionScanState.scanOrigin,
+            source.executionScanState.scanOrigin);
+
+  VideoPicture params;
+  params.SetParams(source);
+
+  EXPECT_EQ(params.executionScanState.scan,
+            source.executionScanState.scan);
+  EXPECT_EQ(params.executionScanState.fieldOrder,
+            source.executionScanState.fieldOrder);
+  EXPECT_EQ(params.executionScanState.scanOrigin,
+            source.executionScanState.scanOrigin);
+
+  params.ResetFrameMetadata();
+
+  EXPECT_EQ(params.executionScanState.scan,
+            KODI::VIDEO::VideoSourceScanType::UNKNOWN);
+  EXPECT_EQ(params.executionScanState.fieldOrder,
+            KODI::VIDEO::VideoSourceFieldOrder::UNKNOWN);
+  EXPECT_EQ(params.executionScanState.scanOrigin,
+            KODI::VIDEO::VideoSourceFactOrigin::UNRESOLVED);
 }

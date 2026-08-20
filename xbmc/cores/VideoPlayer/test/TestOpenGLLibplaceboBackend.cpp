@@ -31,7 +31,13 @@ struct OpenGLLifetimeObservation
   bool openGlCreateSucceeds{true};
   bool gpuAvailable{true};
   int logApiVersion{};
+  bool logParamsProvided{false};
+  decltype(pl_log_params{}.log_cb) logCallback{};
+  enum pl_log_level logLevel{};
   pl_log openGlLog{};
+  bool hasEglImageStorage{false};
+  int extensionQueryCount{};
+  std::string queriedExtension;
   pl_voidfunc_t (*getProc)(const char*){};
   void* display{};
   void* context{};
@@ -96,15 +102,28 @@ bool QueryAvailableExplicitCompletionEvidence(pl_voidfunc_t (*)(const char*))
   return true;
 }
 
+bool HasOpenGLExtension(pl_opengl, const char* extension)
+{
+  ++g_observation.extensionQueryCount;
+  g_observation.queriedExtension = extension != nullptr ? extension : "";
+  return g_observation.hasEglImageStorage;
+}
+
 ExternalImageDeviceDomainIdentity QueryImportDeviceDomain(EGLDisplay)
 {
   return {47};
 }
 
-pl_log CreateLog(int apiVersion, const pl_log_params*)
+pl_log CreateLog(int apiVersion, const pl_log_params* params)
 {
   g_observation.events.emplace_back(BackendEvent::LOG_CREATE);
   g_observation.logApiVersion = apiVersion;
+  g_observation.logParamsProvided = params != nullptr;
+  if (params != nullptr)
+  {
+    g_observation.logCallback = params->log_cb;
+    g_observation.logLevel = params->log_level;
+  }
   return g_observation.logCreateSucceeds ? FakeLog() : nullptr;
 }
 
@@ -140,6 +159,7 @@ OpenGLLibplaceboApi BackendApi()
           DestroyLog,
           CreateOpenGL,
           DestroyOpenGL,
+          HasOpenGLExtension,
           QueryCapabilities,
           QueryExplicitCompletionEvidence,
           QueryImportDeviceDomain};
@@ -173,7 +193,12 @@ TEST_F(OpenGLLibplaceboBackendTest, SuccessfulInitializationPublishesExactBorrow
   EXPECT_EQ(g_observation.events,
             std::vector<BackendEvent>({BackendEvent::LOG_CREATE, BackendEvent::OPENGL_CREATE}));
   EXPECT_EQ(g_observation.logApiVersion, PL_API_VER);
+  EXPECT_TRUE(g_observation.logParamsProvided);
+  EXPECT_NE(g_observation.logCallback, nullptr);
+  EXPECT_EQ(g_observation.logLevel, PL_LOG_DEBUG);
   EXPECT_EQ(g_observation.openGlLog, FakeLog());
+  EXPECT_EQ(g_observation.extensionQueryCount, 1);
+  EXPECT_EQ(g_observation.queriedExtension, "GL_EXT_EGL_image_storage");
   EXPECT_EQ(g_observation.getProc, context.getProc);
   EXPECT_EQ(g_observation.display, context.display);
   EXPECT_EQ(g_observation.context, context.context);
@@ -189,6 +214,16 @@ TEST_F(OpenGLLibplaceboBackendTest, SuccessfulInitializationPublishesExactBorrow
 
   EXPECT_TRUE(backend.Initialize());
   EXPECT_EQ(g_observation.events.size(), 2U);
+}
+
+TEST_F(OpenGLLibplaceboBackendTest, QueriesEglImageStorageBranchFromExactCreatedOpenGL)
+{
+  g_observation.hasEglImageStorage = true;
+  COpenGLLibplaceboBackend backend{ValidContext(), BackendApi()};
+
+  ASSERT_TRUE(backend.Initialize());
+  EXPECT_EQ(g_observation.extensionQueryCount, 1);
+  EXPECT_EQ(g_observation.queriedExtension, "GL_EXT_EGL_image_storage");
 }
 
 TEST_F(OpenGLLibplaceboBackendTest, ShutdownDestroysOpenGLBeforeLog)

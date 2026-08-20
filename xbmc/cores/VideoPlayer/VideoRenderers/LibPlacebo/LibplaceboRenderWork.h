@@ -57,7 +57,8 @@ public:
       const RendererSlotHandle& slot,
       const VideoPictureIdentity& presentation,
       const PresentationResourceLease& primary,
-      const GraphicsExecutionContextIdentity& context);
+      const GraphicsExecutionContextIdentity& context,
+      RendererFieldRealizationIdentity fieldRealization = {});
 
   [[nodiscard]] bool ReconcileSyntheticCompletion(
       CLibplaceboRendererSlots& slots,

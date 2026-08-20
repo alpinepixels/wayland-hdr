@@ -355,6 +355,7 @@ TEST_F(LibplaceboStaticColorExecutionTest, QualifiedParamsMapOnlyFaithfulStaticP
   EXPECT_EQ(defaults.prepared->Params().color_map_params->tone_mapping_function,
             pl_color_map_default_params.tone_mapping_function);
   EXPECT_EQ(defaults.prepared->Params().peak_detect_params, nullptr);
+  EXPECT_EQ(defaults.prepared->Params().deinterlace_params, nullptr);
 
   auto reinhard = Request();
   reinhard.source.classification = VideoSourceClassification::HDR10;
@@ -385,6 +386,70 @@ TEST_F(LibplaceboStaticColorExecutionTest, QualifiedParamsMapOnlyFaithfulStaticP
   aces.processing.colorMap.toneMapMethod = VideoToneMapMethod::ACES;
   EXPECT_EQ(builder.Build(aces).status,
             LibplaceboRenderParamsBuildStatus::UNSUPPORTED_PROCESSING);
+}
+
+
+TEST_F(LibplaceboStaticColorExecutionTest,
+       ExactBobParamsAreExplicitAndMoveStable)
+{
+  CLibplaceboRenderParamsBuilder builder;
+
+  auto topField0 = builder.Build(
+      Request(),
+      {RendererFieldSelection::TOP, RendererFieldPass::FIELD0});
+
+  ASSERT_TRUE(topField0.IsSuccess());
+  ASSERT_TRUE(topField0.prepared.has_value());
+
+  const pl_deinterlace_params* const beforeMove =
+      topField0.prepared->Params().deinterlace_params;
+
+  ASSERT_NE(beforeMove, nullptr);
+  EXPECT_EQ(beforeMove->algo, PL_DEINTERLACE_BOB);
+
+  // The prepared params object is move-only. Its internal pl_render_params
+  // pointer must continue to refer to the same heap-backed Bob parameters.
+  auto moved = std::move(*topField0.prepared);
+
+  ASSERT_NE(moved.Params().deinterlace_params, nullptr);
+  EXPECT_EQ(moved.Params().deinterlace_params, beforeMove);
+  EXPECT_EQ(moved.Params().deinterlace_params->algo,
+            PL_DEINTERLACE_BOB);
+
+  auto bottomField1 = builder.Build(
+      Request(),
+      {RendererFieldSelection::BOTTOM, RendererFieldPass::FIELD1});
+
+  ASSERT_TRUE(bottomField1.IsSuccess());
+  ASSERT_NE(bottomField1.prepared->Params().deinterlace_params, nullptr);
+  EXPECT_EQ(bottomField1.prepared->Params().deinterlace_params->algo,
+            PL_DEINTERLACE_BOB);
+}
+
+TEST_F(LibplaceboStaticColorExecutionTest,
+       UnorderedPhysicalFieldParamsFailClosed)
+{
+  CLibplaceboRenderParamsBuilder builder;
+
+  for (const auto field :
+       {RendererFieldSelection::TOP, RendererFieldSelection::BOTTOM})
+  {
+    const auto result = builder.Build(
+        Request(),
+        {field, RendererFieldPass::FRAME});
+
+    EXPECT_EQ(result.status,
+              LibplaceboRenderParamsBuildStatus::UNSUPPORTED_PROCESSING);
+    EXPECT_FALSE(result.prepared.has_value());
+  }
+
+  const auto invalidFullField0 = builder.Build(
+      Request(),
+      {RendererFieldSelection::FULL, RendererFieldPass::FIELD0});
+
+  EXPECT_EQ(invalidFullField0.status,
+            LibplaceboRenderParamsBuildStatus::UNSUPPORTED_PROCESSING);
+  EXPECT_FALSE(invalidFullField0.prepared.has_value());
 }
 
 TEST_F(LibplaceboStaticColorExecutionTest, DisplayPeakAdaptationUsesSplineWithoutTemporalPeakDetection)

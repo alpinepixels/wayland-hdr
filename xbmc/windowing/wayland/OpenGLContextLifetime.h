@@ -82,12 +82,56 @@ struct OpenGLContextRetirementResult
   [[nodiscard]] bool IsExactFor(const OpenGLContextLifetimeLease& lease) const;
 };
 
+enum class OpenGLContextRetirementStatus
+{
+  QUIESCENT,
+  HELD,
+  FAILURE,
+};
+
+struct OpenGLContextRetirementSummary
+{
+  uint64_t contextGeneration{};
+  OpenGLContextRetirementStatus status{OpenGLContextRetirementStatus::FAILURE};
+  std::vector<OpenGLContextRetirementResult> results;
+
+  [[nodiscard]] bool AllowsContextDestruction() const
+  {
+    return status == OpenGLContextRetirementStatus::QUIESCENT;
+  }
+};
+
 class IOpenGLContextRetirementObserver
 {
 public:
   virtual ~IOpenGLContextRetirementObserver() = default;
   [[nodiscard]] virtual OpenGLContextRetirementResult OnOpenGLContextRetiring(
       const OpenGLContextLifetimeLease& lease) = 0;
+};
+
+enum class OpenGLContextObserverRetentionStatus
+{
+  RETAINED,
+  ALREADY_RETAINED,
+  STALE_GENERATION,
+  INVALID_OBSERVER,
+  CONTEXT_UNAVAILABLE,
+  WRONG_STATE,
+  ID_EXHAUSTED,
+};
+
+struct OpenGLContextObserverRetentionResult
+{
+  uint64_t contextGeneration{};
+  uint64_t retentionId{};
+  OpenGLContextObserverRetentionStatus status{
+      OpenGLContextObserverRetentionStatus::INVALID_OBSERVER};
+
+  [[nodiscard]] bool IsRetained() const
+  {
+    return status == OpenGLContextObserverRetentionStatus::RETAINED ||
+           status == OpenGLContextObserverRetentionStatus::ALREADY_RETAINED;
+  }
 };
 
 class OpenGLContextRetirementObserverRegistration
@@ -136,7 +180,10 @@ public:
       uint64_t expectedGeneration) const;
   [[nodiscard]] OpenGLContextRetirementObserverRegistration RegisterRetirementObserver(
       std::weak_ptr<IOpenGLContextRetirementObserver> observer);
-  [[nodiscard]] std::vector<OpenGLContextRetirementResult> RetireCurrent();
+  [[nodiscard]] OpenGLContextObserverRetentionResult RetainRetirementObserver(
+      uint64_t expectedGeneration,
+      std::shared_ptr<IOpenGLContextRetirementObserver> observer);
+  [[nodiscard]] OpenGLContextRetirementSummary RetireCurrent();
 
 private:
   friend class OpenGLContextRetirementObserverRegistration;

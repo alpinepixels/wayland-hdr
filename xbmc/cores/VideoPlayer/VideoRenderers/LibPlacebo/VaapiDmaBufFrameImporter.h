@@ -32,6 +32,9 @@ struct VaapiDmaBufExportResult
   std::optional<LibplaceboImportedResourceLayout> layout;
   ExternalImageDeviceDomainIdentity decodeDeviceDomain;
   std::unique_ptr<IImportedSourceLifetime> sourceLifetime;
+
+  // P2.1 diagnostic correlation only; callers that do not publish identity remain valid.
+  ExternalImageExportIdentity exportIdentity;
 };
 
 /*!

@@ -287,7 +287,6 @@ LibplaceboSourceFrameDescriptionStatus PopulateLibplaceboDirectSourceFrameDescri
       source.layout.packing.sampleDepth != importedLayout.sampleDepth ||
       source.layout.packing.storageDepth != importedLayout.storageDepth ||
       source.layout.packing.bitShift != importedLayout.bitShift ||
-      authorization.scanMode != KODI::VIDEO::SourceScanMode::PROGRESSIVE ||
       authorization.visibleCrop.left != source.layout.cropLeft ||
       authorization.visibleCrop.top != source.layout.cropTop ||
       authorization.visibleCrop.right != source.layout.cropRight ||
@@ -345,7 +344,6 @@ LibplaceboSourceFrameDescriptionStatus PopulateLibplaceboDolbyVisionDescription(
       request.execution != ColorExecutionDisposition::QUALIFIED ||
       request.safeFallbackExecution != SafeFallbackExecution::NONE ||
       request.processing.path != ProcessingPath::COLOR_PROCESSOR ||
-      request.scanMode != SourceScanMode::PROGRESSIVE ||
       !IsVideoColorProcessingStateValid(request.processing) ||
       !IsDolbyVisionClassification(request.source.classification) ||
       request.processing.dynamicMetadata != DynamicMetadataMode::PROCESS ||

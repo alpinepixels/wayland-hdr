@@ -101,6 +101,28 @@ TEST(TestVideoColorRenderExecution, ValidatesExactQualifiedProgressiveRequest)
   EXPECT_FALSE(ValidateVideoColorRenderRequest(request, request.handle, request.identity));
 }
 
+
+TEST(TestVideoColorRenderExecution,
+     FieldAwareTransportAcceptsInterlacedWhileGenericTransportRemainsProgressive)
+{
+  auto request = MakeRequest();
+  request.scanMode = SourceScanMode::INTERLACED;
+
+  EXPECT_FALSE(
+      ValidateVideoColorRenderRequestTransport(
+          request, request.handle, request.identity));
+
+  EXPECT_TRUE(
+      ValidateVideoColorRenderRequestTransportFieldAware(
+          request, request.handle, request.identity));
+
+  request.scanMode = static_cast<SourceScanMode>(99);
+
+  EXPECT_FALSE(
+      ValidateVideoColorRenderRequestTransportFieldAware(
+          request, request.handle, request.identity));
+}
+
 TEST(TestVideoColorRenderExecution, RejectsNonExecutableDispositionsAndDirectProcessing)
 {
   auto request = MakeRequest();

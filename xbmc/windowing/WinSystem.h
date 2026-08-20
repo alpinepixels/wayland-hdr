@@ -108,6 +108,11 @@ public:
 
   // windowing interfaces
   virtual bool InitWindowSystem();
+  // Terminal teardown hook invoked while the native graphics execution
+  // authority is still available. Backends that own context-affine physical
+  // resources may retire them here before DestroyWindow unbinds/destroys the
+  // drawable. The default implementation has no extra work.
+  virtual bool PrepareWindowSystemDestruction() { return true; }
   virtual bool DestroyWindowSystem();
   virtual bool CreateNewWindow(const std::string& name, bool fullScreen, RESOLUTION_INFO& res) = 0;
   virtual bool DestroyWindow(){ return false; }

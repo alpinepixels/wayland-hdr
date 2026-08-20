@@ -24462,11 +24462,17 @@ msgid "Select the video render path. Auto uses libplacebo for HDR10 and Dolby Vi
 msgstr ""
 
 msgctxt "#39213"
-msgid "Libplacebo"
+msgid "Embedded Libplacebo"
 msgstr ""
 
 msgctxt "#39214"
 msgid "Legacy"
+msgstr ""
+
+#. Value for setting with label #13415 "Player / Videos / Render method"
+#: xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.cpp
+msgctxt "#39215"
+msgid "Libplacebo"
 msgstr ""
 
 #empty strings from id 39211 to 39999

@@ -7,13 +7,49 @@
 
 namespace KODI::VIDEO::LIBPLACEBO
 {
+namespace
+{
+bool PrepareLibplaceboDeinterlaceParams(
+    const RendererFieldRealizationIdentity& realization,
+    std::unique_ptr<pl_deinterlace_params>& deinterlace)
+{
+  deinterlace.reset();
+
+  if (!realization.IsValid())
+    return false;
+
+  if (realization.field == RendererFieldSelection::FULL)
+    return realization.pass == RendererFieldPass::FRAME;
+
+  // Physical field without FIELD0/FIELD1 is reserved for later
+  // PresentSingle/PresentBlend execution. Do not guess here.
+  if (realization.pass == RendererFieldPass::FRAME)
+    return false;
+
+  deinterlace =
+      std::make_unique<pl_deinterlace_params>(
+          pl_deinterlace_default_params);
+
+  // Kodi RenderManager already selected Bob. Never substitute
+  // libplacebo's default BWDIF policy.
+  deinterlace->algo = PL_DEINTERLACE_BOB;
+
+  return true;
+}
+} // namespace
+
 LibplaceboRenderParamsBuildResult CLibplaceboRenderParamsBuilder::Build(
-    const KODI::VIDEO::VideoColorRenderRequest& request) const
+    const KODI::VIDEO::VideoColorRenderRequest& request,
+    RendererFieldRealizationIdentity fieldRealization) const
 {
   using namespace KODI::VIDEO;
   if (!request.IsGenerationQualified() || !IsVideoColorProcessingStateValid(request.processing) ||
       !IsVideoColorOutputStateValid(request.desiredOutput))
     return {LibplaceboRenderParamsBuildStatus::INVALID_QUALIFIED_REQUEST, std::nullopt};
+
+  std::unique_ptr<pl_deinterlace_params> deinterlace;
+  if (!PrepareLibplaceboDeinterlaceParams(fieldRealization, deinterlace))
+    return {LibplaceboRenderParamsBuildStatus::UNSUPPORTED_PROCESSING, std::nullopt};
 
   auto colorMap = std::make_unique<pl_color_map_params>(pl_color_map_default_params);
   switch (request.processing.colorMap.mode)
@@ -59,15 +95,23 @@ LibplaceboRenderParamsBuildResult CLibplaceboRenderParamsBuilder::Build(
   pl_render_params params = pl_render_default_params;
   params.color_map_params = colorMap.get();
   params.peak_detect_params = nullptr;
+  params.deinterlace_params = deinterlace.get();
+
   return {LibplaceboRenderParamsBuildStatus::SUCCESS,
-          LibplaceboPreparedRenderParams{std::move(colorMap), params}};
+          LibplaceboPreparedRenderParams{
+              std::move(colorMap), std::move(deinterlace), params}};
 }
 
 LibplaceboRenderParamsBuildResult CLibplaceboRenderParamsBuilder::BuildDirect(
-    const KODI::VIDEO::DirectVideoExecutionAuthorization& authorization) const
+    const KODI::VIDEO::DirectVideoExecutionAuthorization& authorization,
+    RendererFieldRealizationIdentity fieldRealization) const
 {
   if (!authorization.IsGenerationQualified())
     return {LibplaceboRenderParamsBuildStatus::INVALID_QUALIFIED_REQUEST, std::nullopt};
+
+  std::unique_ptr<pl_deinterlace_params> deinterlace;
+  if (!PrepareLibplaceboDeinterlaceParams(fieldRealization, deinterlace))
+    return {LibplaceboRenderParamsBuildStatus::UNSUPPORTED_PROCESSING, std::nullopt};
 
   // DIRECT is S08's explicit no-transform authorization. Keep libplacebo's
   // renderer in the same target/ownership pipeline, but supply no color-map
@@ -75,7 +119,10 @@ LibplaceboRenderParamsBuildResult CLibplaceboRenderParamsBuilder::BuildDirect(
   pl_render_params params = pl_render_default_params;
   params.color_map_params = nullptr;
   params.peak_detect_params = nullptr;
+  params.deinterlace_params = deinterlace.get();
+
   return {LibplaceboRenderParamsBuildStatus::SUCCESS,
-          LibplaceboPreparedRenderParams{nullptr, params}};
+          LibplaceboPreparedRenderParams{
+              nullptr, std::move(deinterlace), params}};
 }
 } // namespace KODI::VIDEO::LIBPLACEBO

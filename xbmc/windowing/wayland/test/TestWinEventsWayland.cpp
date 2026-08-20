@@ -6,6 +6,7 @@
 #include "threads/Event.h"
 #include "windowing/wayland/WinEventsWayland.h"
 #include "windowing/wayland/WinSystemWayland.h"
+#include "windowing/wayland/WinSystemWaylandEGLContext.h"
 
 #include <atomic>
 #include <mutex>
@@ -39,6 +40,40 @@ class CCompletingWaylandWindowSystem final : public CWinSystemWayland
 protected:
   void SetContextSize(CSizeInt /*size*/) override {}
 };
+
+class CVetoableWaylandEGLWindowSystem final : public CWinSystemWaylandEGLContext
+{
+public:
+  void HoldContextRetirement(bool hold) { m_holdContextRetirement = hold; }
+
+  unsigned int contextRetirementCalls{0};
+  unsigned int eglDestroyCalls{0};
+  unsigned int destroyWindowCalls{0};
+
+  bool DestroyWindow() override
+  {
+    ++destroyWindowCalls;
+    return true;
+  }
+
+protected:
+  bool CreateContext() override { return true; }
+
+  bool OnContextDestroying() override
+  {
+    ++contextRetirementCalls;
+    return !m_holdContextRetirement;
+  }
+
+  CEGLContextUtils::DisplayLifetimeOperationStatus DestroyEglContextForWindowSystem() override
+  {
+    ++eglDestroyCalls;
+    return CEGLContextUtils::DisplayLifetimeOperationStatus::SUCCESS;
+  }
+
+private:
+  bool m_holdContextRetirement{false};
+};
 } // namespace
 
 TEST(TestWaylandOwnerTaskExecutor, WindowSystemDestructionFailsClosedWhenOutputQuiescenceFails)
@@ -54,6 +89,40 @@ TEST(TestWaylandOwnerTaskExecutor, CompletedWindowSystemDestructionReportsSucces
   CCompletingWaylandWindowSystem system;
 
   EXPECT_TRUE(system.DestroyWindowSystem());
+}
+
+TEST(TestWaylandOwnerTaskExecutor, HeldOpenGLRetirementVetoesEglDestroyUntilRetry)
+{
+  CVetoableWaylandEGLWindowSystem system;
+  system.HoldContextRetirement(true);
+
+  EXPECT_FALSE(system.DestroyWindowSystem());
+  EXPECT_EQ(system.contextRetirementCalls, 1U);
+  EXPECT_EQ(system.eglDestroyCalls, 0U);
+  EXPECT_EQ(system.destroyWindowCalls, 0U);
+
+  system.HoldContextRetirement(false);
+
+  EXPECT_TRUE(system.DestroyWindowSystem());
+  EXPECT_EQ(system.contextRetirementCalls, 2U);
+  EXPECT_EQ(system.eglDestroyCalls, 1U);
+  EXPECT_EQ(system.destroyWindowCalls, 1U);
+}
+
+TEST(TestWaylandOwnerTaskExecutor,
+     PreparedOpenGLRetirementRunsBeforeWindowDestroyAndIsNotRepeated)
+{
+  CVetoableWaylandEGLWindowSystem system;
+
+  EXPECT_TRUE(system.PrepareWindowSystemDestruction());
+  EXPECT_EQ(system.contextRetirementCalls, 1U);
+  EXPECT_EQ(system.eglDestroyCalls, 0U);
+  EXPECT_EQ(system.destroyWindowCalls, 0U);
+
+  EXPECT_TRUE(system.DestroyWindowSystem());
+  EXPECT_EQ(system.contextRetirementCalls, 1U);
+  EXPECT_EQ(system.eglDestroyCalls, 1U);
+  EXPECT_EQ(system.destroyWindowCalls, 1U);
 }
 
 TEST(TestWaylandOwnerTaskExecutor, RunningAdmissionIsNonblockingAndWakesOwner)

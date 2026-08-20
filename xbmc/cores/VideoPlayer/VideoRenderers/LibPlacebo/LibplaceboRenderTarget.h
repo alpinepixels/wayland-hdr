@@ -113,7 +113,9 @@ struct RenderTargetContentRecord
 };
 
 /*!
- * Exact presentation operation consuming one current target-content lifetime.
+ * Exact presentation operation borrowing one retained current target-content
+ * lifetime. A successful presentation does not consume the content; the same
+ * rendered image may be presented repeatedly until replacement or retirement.
  * The generation is independent of all nested lifetimes and is allocated only
  * by the standalone presenter coordinator.
  */

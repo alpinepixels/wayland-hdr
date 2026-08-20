@@ -73,6 +73,90 @@ void PopulateHdrPicture(VideoPicture& picture, uint64_t sequence, int metadataSe
   picture.lightMetadata.MaxCLL = metadataSeed;
   picture.lightMetadata.MaxFALL = metadataSeed + 1;
 }
+
+class CTestLinuxRendererGLQualifiedExecutionAccess final : public CLinuxRendererGL
+{
+public:
+  static KODI::VIDEO::RendererQualifiedExecutionAdmission Admit(
+      const KODI::VIDEO::VideoColorRenderRequest& request,
+      uint64_t rendererExecutionGeneration)
+  {
+    return EvaluateQualifiedExecutionAdmission(request, rendererExecutionGeneration);
+  }
+
+  static bool HasExactBinding(const KODI::VIDEO::VideoColorRenderRequest& request,
+                              const RenderFrameHandle& handle,
+                              const VideoPictureIdentity& identity,
+                              uint64_t rendererExecutionGeneration)
+  {
+    return HasExactQualifiedExecutionBinding(request, handle, identity,
+                                             rendererExecutionGeneration);
+  }
+
+  static bool CanExecuteRetained(const KODI::VIDEO::VideoColorRenderRequest& request,
+                                 const RenderFrameHandle& handle,
+                                 const VideoPictureIdentity& identity,
+                                 uint64_t rendererExecutionGeneration)
+  {
+    return CanExecuteRetainedQualifiedRequest(request, handle, identity,
+                                              rendererExecutionGeneration);
+  }
+};
+
+KODI::VIDEO::VideoColorRenderRequest LinuxQualifiedExecutionRequest()
+{
+  using namespace KODI::VIDEO;
+
+  VideoColorRenderRequest request;
+  request.identity = {1, 2, 3};
+  request.handle = {0, 5};
+  request.rendererGeneration = 7;
+  request.rendererExecutionGeneration = 19;
+  request.displayGeneration = 11;
+  request.settingsGeneration = 13;
+  request.disposition = PolicyDisposition::SUPPORTED;
+  request.execution = ColorExecutionDisposition::QUALIFIED;
+  request.reason = PolicyReason::NONE;
+
+  request.source.classification = VideoSourceClassification::HDR10;
+  request.source.encoding = {AVCOL_PRI_BT2020, AVCOL_TRC_SMPTE2084,
+                             AVCOL_SPC_BT2020_NCL,
+                             VideoColorRange::LIMITED, AVCHROMA_LOC_LEFT};
+
+  request.source.layout.kind = VideoSourceLayoutKind::SOFTWARE_PLANES;
+  request.source.layout.decodedWidth = 1920;
+  request.source.layout.decodedHeight = 1088;
+  request.source.layout.cropBottom = 8;
+  request.source.layout.visibleWidth = 1920;
+  request.source.layout.visibleHeight = 1080;
+  request.source.layout.codedWidth = 1920;
+  request.source.layout.codedHeight = 1088;
+  request.source.layout.pixelFormat = AV_PIX_FMT_P010LE;
+  request.source.layout.planeCount = 2;
+  request.source.layout.sampleDepth = 10;
+  request.source.layout.storageDepth = 16;
+  request.source.layout.packing = {
+      10, 16, 6, VideoSamplePacking::MSB_ALIGNED};
+
+  request.visibleCrop.bottom = 8;
+  request.importedLayout = {
+      2,
+      2,
+      {{{1, 0, 0}, {2, 1, 1}, {}}},
+      {10, 16, 6, VideoSamplePacking::MSB_ALIGNED}};
+
+  request.processing.path = ProcessingPath::COLOR_PROCESSOR;
+  request.processing.toneMap = ToneMapMode::HDR_TO_SDR;
+  request.processing.colorMap.mode = VideoColorMapMode::EXPLICIT_TONE_MAP;
+  request.processing.colorMap.toneMapMethod = VideoToneMapMethod::HABLE;
+  request.processing.colorMap.toneMapParameter = 1.25;
+
+  request.desiredOutput.encoding = OutputEncoding::SDR_BT709;
+  request.desiredOutput.mode = VideoOutputMode::SDR;
+
+  return request;
+}
+
 } // namespace
 
 TEST(TestLinuxRendererGLMetadata, ConsecutiveSlotsRetainIndependentFrameMetadata)
@@ -165,4 +249,151 @@ TEST(TestLinuxRendererGLRenderTargetPreparation, ExposesBoundedCopiedSnapshotCon
                              .GetOutputPreparationRenderTargetSnapshot()),
                 KODI::VIDEO::VideoRenderTargetPreparationProducerSnapshot>);
   SUCCEED();
+}
+
+TEST(TestRendererQualifiedExecution,
+     LinuxAdmissionAcceptsOnlyExactBoundQualifiedRequest)
+{
+  auto request = LinuxQualifiedExecutionRequest();
+  request.rendererExecutionGeneration = 31;
+
+  const auto admission =
+      CTestLinuxRendererGLQualifiedExecutionAccess::Admit(request, 31);
+
+#ifdef HAVE_LIBPLACEBO
+  EXPECT_EQ(admission.rejection,
+            KODI::VIDEO::RendererQualifiedExecutionRejection::NONE);
+  ASSERT_TRUE(admission.IsAccepted());
+  EXPECT_EQ(admission.disposition,
+            KODI::VIDEO::RendererQualifiedExecutionDisposition::EXACT_EXECUTION);
+  EXPECT_EQ(admission.identity.sequence, request.identity.sequence);
+  EXPECT_EQ(admission.handle, request.handle);
+  EXPECT_EQ(admission.rendererGeneration, request.rendererGeneration);
+  EXPECT_EQ(admission.rendererExecutionGeneration,
+            request.rendererExecutionGeneration);
+#else
+  EXPECT_EQ(
+      admission.rejection,
+      KODI::VIDEO::RendererQualifiedExecutionRejection::UNSUPPORTED_PROCESSING);
+#endif
+}
+
+TEST(TestRendererQualifiedExecution,
+     LinuxAdmissionRejectsUnboundAndWrongExecutionLifetimes)
+{
+  auto request = LinuxQualifiedExecutionRequest();
+  request.rendererExecutionGeneration = 31;
+
+  EXPECT_EQ(
+      CTestLinuxRendererGLQualifiedExecutionAccess::Admit(request, 0).rejection,
+      KODI::VIDEO::RendererQualifiedExecutionRejection::STALE_RENDERER_GENERATION);
+  EXPECT_EQ(
+      CTestLinuxRendererGLQualifiedExecutionAccess::Admit(request, 30).rejection,
+      KODI::VIDEO::RendererQualifiedExecutionRejection::STALE_RENDERER_GENERATION);
+  EXPECT_EQ(
+      CTestLinuxRendererGLQualifiedExecutionAccess::Admit(request, 32).rejection,
+      KODI::VIDEO::RendererQualifiedExecutionRejection::STALE_RENDERER_GENERATION);
+
+  request.rendererExecutionGeneration = 0;
+
+  EXPECT_EQ(
+      CTestLinuxRendererGLQualifiedExecutionAccess::Admit(request, 31).rejection,
+      KODI::VIDEO::RendererQualifiedExecutionRejection::INVALID_REQUEST);
+}
+
+TEST(TestRendererQualifiedExecution,
+     LinuxAdmissionRejectsMalformedAndNonProgressiveRequests)
+{
+  auto request = LinuxQualifiedExecutionRequest();
+  request.rendererExecutionGeneration = 31;
+  request.processing.path = KODI::VIDEO::ProcessingPath::DIRECT;
+
+  EXPECT_EQ(
+      CTestLinuxRendererGLQualifiedExecutionAccess::Admit(request, 31).rejection,
+      KODI::VIDEO::RendererQualifiedExecutionRejection::INVALID_REQUEST);
+
+  request = LinuxQualifiedExecutionRequest();
+  request.rendererExecutionGeneration = 31;
+  request.scanMode = KODI::VIDEO::SourceScanMode::INTERLACED;
+
+  EXPECT_EQ(
+      CTestLinuxRendererGLQualifiedExecutionAccess::Admit(request, 31).rejection,
+      KODI::VIDEO::RendererQualifiedExecutionRejection::UNSUPPORTED_PROCESSING);
+}
+
+TEST(TestRendererQualifiedExecution,
+     LinuxAdmissionRequiresQualifiedProcessingFallbackAuthority)
+{
+  auto request = LinuxQualifiedExecutionRequest();
+  request.rendererExecutionGeneration = 31;
+  request.execution =
+      KODI::VIDEO::ColorExecutionDisposition::SAFE_FALLBACK;
+  request.disposition =
+      KODI::VIDEO::PolicyDisposition::SAFE_FALLBACK;
+  request.safeFallbackExecution =
+      KODI::VIDEO::SafeFallbackExecution::QUALIFIED_PROCESSING;
+
+  const auto authorized =
+      CTestLinuxRendererGLQualifiedExecutionAccess::Admit(request, 31);
+
+#ifdef HAVE_LIBPLACEBO
+  EXPECT_TRUE(authorized.IsAccepted());
+  EXPECT_EQ(
+      authorized.disposition,
+      KODI::VIDEO::RendererQualifiedExecutionDisposition::AUTHORIZED_SAFE_FALLBACK);
+#else
+  EXPECT_EQ(
+      authorized.rejection,
+      KODI::VIDEO::RendererQualifiedExecutionRejection::UNSUPPORTED_PROCESSING);
+#endif
+
+  request.safeFallbackExecution =
+      KODI::VIDEO::SafeFallbackExecution::DIRECT_PRESENTATION;
+
+  EXPECT_EQ(
+      CTestLinuxRendererGLQualifiedExecutionAccess::Admit(request, 31).rejection,
+      KODI::VIDEO::RendererQualifiedExecutionRejection::FALLBACK_NOT_AUTHORIZED);
+}
+
+TEST(TestRendererQualifiedExecution,
+     LinuxBindingRejectsStaleHandleIdentityAndReplacementLifetime)
+{
+  auto request = LinuxQualifiedExecutionRequest();
+  request.rendererExecutionGeneration = 31;
+
+  EXPECT_TRUE(
+      CTestLinuxRendererGLQualifiedExecutionAccess::HasExactBinding(
+          request, request.handle, request.identity, 31));
+  EXPECT_TRUE(
+      CTestLinuxRendererGLQualifiedExecutionAccess::CanExecuteRetained(
+          request, request.handle, request.identity, 31));
+
+  auto staleHandle = request.handle;
+  ++staleHandle.generation;
+
+  EXPECT_FALSE(
+      CTestLinuxRendererGLQualifiedExecutionAccess::HasExactBinding(
+          request, staleHandle, request.identity, 31));
+  EXPECT_FALSE(
+      CTestLinuxRendererGLQualifiedExecutionAccess::CanExecuteRetained(
+          request, staleHandle, request.identity, 31));
+
+  auto staleIdentity = request.identity;
+  ++staleIdentity.sequence;
+
+  EXPECT_FALSE(
+      CTestLinuxRendererGLQualifiedExecutionAccess::HasExactBinding(
+          request, request.handle, staleIdentity, 31));
+  EXPECT_FALSE(
+      CTestLinuxRendererGLQualifiedExecutionAccess::CanExecuteRetained(
+          request, request.handle, staleIdentity, 31));
+
+  // A successor with equivalent policy capabilities still has a distinct
+  // renderer execution lifetime.
+  EXPECT_FALSE(
+      CTestLinuxRendererGLQualifiedExecutionAccess::HasExactBinding(
+          request, request.handle, request.identity, 32));
+  EXPECT_FALSE(
+      CTestLinuxRendererGLQualifiedExecutionAccess::CanExecuteRetained(
+          request, request.handle, request.identity, 32));
 }

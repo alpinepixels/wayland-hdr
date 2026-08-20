@@ -5,6 +5,8 @@
 
 #include "OpenGLLibplaceboBackend.h"
 
+#include "utils/log.h"
+
 #include <cstring>
 #include <utility>
 
@@ -15,6 +17,33 @@
 
 namespace KODI::VIDEO::LIBPLACEBO
 {
+
+namespace
+{
+void StandaloneLibplaceboLog(void* /*priv*/, enum pl_log_level level, const char* msg)
+{
+  int kodiLevel = LOGDEBUG;
+
+  switch (level)
+  {
+    case PL_LOG_FATAL:
+    case PL_LOG_ERR:
+      kodiLevel = LOGERROR;
+      break;
+    case PL_LOG_WARN:
+      kodiLevel = LOGWARNING;
+      break;
+    case PL_LOG_INFO:
+      kodiLevel = LOGINFO;
+      break;
+    default:
+      kodiLevel = LOGDEBUG;
+      break;
+  }
+
+  CLog::Log(kodiLevel, "standalone-libplacebo: {}", msg);
+}
+} // namespace
 
 LibplaceboBackendCapabilities DefaultOpenGLLibplaceboCapabilities(pl_gpu gpu)
 {
@@ -77,6 +106,8 @@ COpenGLLibplaceboBackend::COpenGLLibplaceboBackend(OpenGLLibplaceboContext conte
   : m_context(context),
     m_api(api)
 {
+  if (m_api.hasOpenGLExtension == nullptr)
+    m_api.hasOpenGLExtension = pl_opengl_has_ext;
   if (m_api.queryCapabilities == nullptr)
     m_api.queryCapabilities = DefaultOpenGLLibplaceboCapabilities;
   if (m_api.queryExplicitCompletionEvidence == nullptr)
@@ -99,7 +130,11 @@ bool COpenGLLibplaceboBackend::Initialize()
       m_api.createOpenGL == nullptr || m_api.destroyOpenGL == nullptr)
     return false;
 
-  pl_log log = m_api.createLog(PL_API_VER, nullptr);
+  pl_log_params logParams{};
+  logParams.log_cb = StandaloneLibplaceboLog;
+  logParams.log_level = PL_LOG_DEBUG;
+
+  pl_log log = m_api.createLog(PL_API_VER, &logParams);
   if (log == nullptr)
     return false;
 
@@ -116,6 +151,15 @@ bool COpenGLLibplaceboBackend::Initialize()
     m_api.destroyLog(&log);
     return false;
   }
+
+  const bool hasEglImageStorage =
+      m_api.hasOpenGLExtension(opengl, "GL_EXT_EGL_image_storage");
+  CLog::Log(LOGDEBUG,
+            "standalone-libplacebo: EGL image texture attachment branch={} "
+            "extension=GL_EXT_EGL_image_storage present={}",
+            hasEglImageStorage ? "EGLImageTargetTexStorageEXT"
+                               : "EGLImageTargetTexture2DOES",
+            hasEglImageStorage);
 
   m_log = log;
   m_opengl = opengl;

@@ -142,6 +142,16 @@ ResolveQualifiedOutputSurfaceEncoding(const VideoOutputColorState& output)
   return normalized ? std::optional<OutputSurfaceEncoding>{normalized->surface} : std::nullopt;
 }
 
+std::optional<GuiCompositeEncoding> ResolveGuiCompositeEncoding(
+    const VideoOutputColorState& output)
+{
+  if (!IsVideoColorOutputStateValid(output))
+    return std::nullopt;
+
+  const auto normalized = NormalizeOutputDescription(output);
+  return normalized ? std::optional<GuiCompositeEncoding>{normalized->gui} : std::nullopt;
+}
+
 VideoOutputContractBuildResult BuildVideoOutputContracts(
     const VideoOutputPolicyContract& policy, const VideoOutputAdapterPreparation& preparation)
 {
@@ -301,6 +311,30 @@ bool HasSameQualifiedOutputPolicyContract(const VideoOutputPolicyContract& left,
 
   return !left.outputEnvironment ||
          HasSameOutputEnvironmentSnapshot(*left.outputEnvironment, *right.outputEnvironment);
+}
+
+std::optional<GuiCompositePreparationRequest> BuildGuiCompositePreparationRequest(
+    const OutputPresentationAuthorization& authorization, const VideoOutputPolicyContract& policy)
+{
+  if (!authorization.IsValid() || !policy.outputEnvironment)
+    return std::nullopt;
+
+  const auto& environment = *policy.outputEnvironment;
+  if (!environment.IsCurrentFor(policy.displayGeneration, policy.settingsGeneration) ||
+      !environment.HasAuthoritativeGuiFacts())
+  {
+    return std::nullopt;
+  }
+
+  const auto guiEncoding = ResolveGuiCompositeEncoding(policy.desiredOutput);
+  if (!guiEncoding || *guiEncoding == GuiCompositeEncoding::SDR_DIRECT)
+    return std::nullopt;
+
+  const GuiCompositeContract contract{*guiEncoding, *environment.guiReferenceWhiteNits,
+                                      *environment.range};
+  GuiCompositePreparationRequest request{authorization, environment, contract};
+  return request.IsValid() ? std::optional<GuiCompositePreparationRequest>{std::move(request)}
+                           : std::nullopt;
 }
 
 std::optional<GuiCompositePreparationRequest> BuildGuiCompositePreparationRequest(

@@ -112,9 +112,19 @@ LibplaceboRenderExecutionRequest ExecutionRequest()
   const RenderTargetContentIdentity content{{context, 8}, work, 19};
   LibplaceboRenderRequest authority{Presentation(), work,   {&imported}, {context, 8},
                                     content,        domain, nullptr};
-  // The core only needs a qualified request. A non-null color input is
-  // deliberately supplied by a static zero value for this lifetime test.
-  static KODI::VIDEO::VideoColorRenderRequest color;
+  // The core only needs generation-qualified colour authority for this
+  // lifetime test. Keep the fixture minimal, but satisfy the current
+  // VideoColorRenderRequest::IsGenerationQualified() contract.
+  static const KODI::VIDEO::VideoColorRenderRequest color = [] {
+    KODI::VIDEO::VideoColorRenderRequest request;
+    request.identity = Presentation();
+    request.handle = {0, 7};
+    request.rendererGeneration = 1;
+    request.rendererExecutionGeneration = 1;
+    request.displayGeneration = 1;
+    request.settingsGeneration = 1;
+    return request;
+  }();
   authority.qualifiedColor = &color;
   return {authority, &source, &target, &params,
           {context, domain, LibplaceboExecutionLeaseStatus::ACCEPTED}};

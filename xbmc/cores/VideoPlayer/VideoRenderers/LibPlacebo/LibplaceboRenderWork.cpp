@@ -11,8 +11,16 @@ LibplaceboRenderWorkReservation CLibplaceboRenderWorkCoordinator::Reserve(
     const RendererSlotHandle& slot,
     const VideoPictureIdentity& presentation,
     const PresentationResourceLease& primary,
-    const GraphicsExecutionContextIdentity& context)
+    const GraphicsExecutionContextIdentity& context,
+    RendererFieldRealizationIdentity fieldRealization)
 {
+  if (!fieldRealization.IsValid())
+    return {LibplaceboRenderWorkReservationStatus::STALE_SOURCE,
+            {},
+            presentation,
+            target.Descriptor().identity,
+            {}};
+
   if (m_lastGeneration == std::numeric_limits<uint64_t>::max() ||
       m_lastContentGeneration == std::numeric_limits<uint64_t>::max())
     return {LibplaceboRenderWorkReservationStatus::GENERATION_EXHAUSTED,
@@ -28,7 +36,8 @@ LibplaceboRenderWorkReservation CLibplaceboRenderWorkCoordinator::Reserve(
     return {
         LibplaceboRenderWorkReservationStatus::STALE_CONTEXT, {}, presentation, targetIdentity, {}};
 
-  const RendererWorkIdentity work{slot, primary, ++m_lastGeneration};
+  const RendererWorkIdentity work{
+      slot, primary, ++m_lastGeneration, fieldRealization};
   // Content generations are consumed even if a later pre-issue validation
   // fails; no abandoned lifetime may ever alias a later target content.
   const RenderTargetContentIdentity content{targetIdentity, work, ++m_lastContentGeneration};

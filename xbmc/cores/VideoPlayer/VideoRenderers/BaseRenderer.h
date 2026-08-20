@@ -94,6 +94,122 @@ enum class RendererReleaseStatus
   BACKEND_ERROR,
 };
 
+// Exact acknowledgement of a logical retirement notification.
+//
+// This result revokes or confirms renderer-local presentation authority only.
+// It is never physical completion evidence and must never by itself authorize
+// RenderManager to reuse an underlying backend resource.
+enum class RendererRetirementNotificationStatus
+{
+  ACCEPTED,
+  ALREADY_RETIRING,
+  STALE_HANDLE,
+  MISSING_HANDLE,
+  INVALID_HANDLE,
+  CONTEXT_UNAVAILABLE,
+  BACKEND_ERROR,
+};
+
+// Typed acknowledgement that terminal renderer-owned physical dependencies
+// were transferred to an external lifetime owner before renderer destruction.
+//
+// This is not frame completion evidence, does not authorize RenderManager slot
+// reuse, and must never synthesize backend completion.
+enum class RendererTerminalPhysicalOwnershipTransferStatus
+{
+  NOT_REQUIRED,
+  TRANSFERRED,
+  ALREADY_TRANSFERRED,
+  UNSUPPORTED,
+  STALE_CONTEXT,
+  CONTEXT_UNAVAILABLE,
+  RETENTION_REJECTED,
+  BACKEND_ERROR,
+};
+
+// Value-only diagnostic snapshot of renderer-local physical ownership.
+struct RendererPhysicalResourceDiagnostic
+{
+  int role{-1};
+  bool hasPrimaryHandle{false};
+  RenderFrameHandle primaryHandle;
+  uint64_t auxiliaryResourceId{0};
+  uint64_t auxiliaryLifetimeGeneration{0};
+  int state{-1};
+  size_t outstandingWorkCount{0};
+  size_t renderWorkCount{0};
+  size_t importedImageCount{0};
+  bool hasImporter{false};
+  int importerKind{-1};
+  uint32_t activeBorrows{0};
+  bool retirementRequested{false};
+};
+
+struct RendererPhysicalSlotDiagnostic
+{
+  size_t slotIndex{0};
+  uint64_t slotGeneration{0};
+  int state{-1};
+  VideoPictureIdentity presentationIdentity;
+  RenderFrameHandle primaryHandle;
+  uint64_t contextGeneration{0};
+  std::vector<RendererPhysicalResourceDiagnostic> resources;
+};
+
+struct RendererPhysicalTargetDiagnostic
+{
+  bool present{false};
+  int lifecycle{-1};
+  uint32_t borrowCount{0};
+  uint32_t outstandingUseCount{0};
+  uint32_t pendingPresenterUseCount{0};
+  uint32_t renderUseRecordCount{0};
+  bool hasCurrentContent{false};
+  int currentContentLifecycle{-1};
+  int currentContentPhysicalCompletion{-1};
+
+  [[nodiscard]] bool HasUnresolved() const
+  {
+    return borrowCount != 0 || outstandingUseCount != 0 ||
+           pendingPresenterUseCount != 0 ||
+           (hasCurrentContent && currentContentPhysicalCompletion != 2);
+  }
+};
+
+struct RendererPhysicalCompletionDiagnostic
+{
+  bool present{false};
+  uint32_t capacity{0};
+  uint32_t activeReservations{0};
+  uint32_t attachedPending{0};
+  uint32_t contained{0};
+
+  [[nodiscard]] bool HasUnresolved() const
+  {
+    return activeReservations != 0 || attachedPending != 0 || contained != 0;
+  }
+};
+
+struct RendererPhysicalOwnershipCensus
+{
+  bool supported{false};
+  bool available{false};
+  uint64_t rendererExecutionGeneration{0};
+  std::vector<RendererPhysicalSlotDiagnostic> slots;
+  RendererPhysicalTargetDiagnostic target;
+  RendererPhysicalCompletionDiagnostic completion;
+
+  [[nodiscard]] bool HasUnresolved() const
+  {
+    return !slots.empty() || target.HasUnresolved() || completion.HasUnresolved();
+  }
+
+  [[nodiscard]] bool IsQuiescent() const
+  {
+    return supported && available && !HasUnresolved();
+  }
+};
+
 struct RendererFlushSlotDisposition
 {
   int index = -1;
@@ -139,6 +255,7 @@ enum class RendererRetirementReason
   SUBMISSION_COMMIT_FAILED,
   SUBMISSION_OVERTAKEN,
   PRESENTATION_SUPERSEDED,
+  FRAME_REALIZATION_FAILED,
   SCHEDULER_DROPPED,
   BUFFER_STARVATION,
   TIMELINE_INVALIDATION,
@@ -215,6 +332,47 @@ struct RendererSubmissionResult
       RendererSubmissionDisposition::BACKEND_RETAINED};
 };
 
+enum class RendererFrameRealizationStatus
+{
+  NOT_REPORTED,
+  PRE_GPU_FAILURE,
+};
+
+enum class RendererFrameRealizationFailureReason
+{
+  NONE,
+  UNSUPPORTED_SOURCE,
+  IMPORT_FAILED,
+  IMPORTED_LAYOUT_INVALID,
+  IMPORT_PUBLICATION_FAILED,
+};
+
+struct RendererFrameRealizationResult
+{
+  RendererFrameRealizationStatus status{RendererFrameRealizationStatus::NOT_REPORTED};
+  RendererFrameRealizationFailureReason reason{RendererFrameRealizationFailureReason::NONE};
+  RenderFrameHandle handle;
+  VideoPictureIdentity identity;
+
+  [[nodiscard]] bool IsPreGpuFailure() const
+  {
+    return status == RendererFrameRealizationStatus::PRE_GPU_FAILURE &&
+           reason != RendererFrameRealizationFailureReason::NONE &&
+           handle.HasGeneration() && identity.IsPresentationAdmissible();
+  }
+
+  static RendererFrameRealizationResult PreGpuFailure(
+      const RenderFrameHandle& failedHandle,
+      const VideoPictureIdentity& failedIdentity,
+      RendererFrameRealizationFailureReason failureReason)
+  {
+    return {RendererFrameRealizationStatus::PRE_GPU_FAILURE,
+            failureReason,
+            failedHandle,
+            failedIdentity};
+  }
+};
+
 enum EFIELDSYNC
 {
   FS_NONE,
@@ -231,6 +389,7 @@ enum RenderMethods
   RENDER_METHOD_D3D_PS,
   RENDER_METHOD_DXVA,
   RENDER_METHOD_LIBPLACEBO,
+  RENDER_METHOD_STANDALONE_LIBPLACEBO,
   RENDER_OVERLAYS        = 99   // to retain compatibility
 };
 
@@ -410,6 +569,15 @@ public:
   // Backends that do not own a qualified off-screen target keep the explicit
   // no-op default and therefore cannot fabricate target availability.
   virtual void PrepareQualifiedOutputRenderTarget(const RenderFrameHandle& /*handle*/) {}
+
+  // Optional presentation-shape evidence for renderers that can prepare an
+  // exact field-qualified off-screen target. Existing renderers retain the
+  // original one-argument contract unchanged.
+  virtual void PrepareQualifiedOutputRenderTarget(const RenderFrameHandle& handle,
+                                                  uint32_t /*fieldFlags*/)
+  {
+    PrepareQualifiedOutputRenderTarget(handle);
+  }
   virtual KODI::VIDEO::ColorOutputSignalSubmissionStatus SubmitColorOutputSignal(
       const KODI::VIDEO::VideoOutputColorState& /*output*/)
   {
@@ -468,12 +636,19 @@ public:
   {
     return HasBufferOwnership(handle.index, handle.generation);
   }
-  // Logical retirement notification for an exact frame lifetime. Compatibility
-  // renderers may ignore it. This must never be interpreted as physical
-  // completion or permission to reuse the underlying backend resource.
-  virtual void RetireFrame(const RenderFrameHandle& /*handle*/,
-                           RendererRetirementReason /*reason*/)
+  // Logical retirement notification for an exact frame lifetime. This must
+  // never be interpreted as physical completion or permission to reuse the
+  // underlying backend resource.
+  //
+  // Compatibility renderers have no renderer-local logical-retirement state,
+  // so the default implementation explicitly acknowledges the notification.
+  // Strict renderers must override this and acknowledge only the exact
+  // generation they actually retired (or had already retired).
+  virtual RendererRetirementNotificationStatus RetireFrame(
+      const RenderFrameHandle& /*handle*/,
+      RendererRetirementReason /*reason*/)
   {
+    return RendererRetirementNotificationStatus::ACCEPTED;
   }
 
   // Legacy compatibility adaptor for renderers that have not yet migrated to
@@ -498,6 +673,21 @@ public:
                ? RendererReleaseStatus::RELEASED
                : RendererReleaseStatus::BACKEND_ERROR;
   }
+  // Diagnostic observation only. This must never retire, release, poll, or
+  // otherwise mutate renderer/backend ownership.
+  virtual RendererPhysicalOwnershipCensus GetPhysicalOwnershipCensus() const
+  {
+    return {};
+  }
+
+  // Terminal dependency handoff performed while the renderer object still
+  // exists. Compatibility renderers do not expose an external physical owner,
+  // so the default is deliberately fail-closed.
+  virtual RendererTerminalPhysicalOwnershipTransferStatus TransferTerminalPhysicalOwnership()
+  {
+    return RendererTerminalPhysicalOwnershipTransferStatus::UNSUPPORTED;
+  }
+
   virtual bool IsGuiLayer() { return true; }
   virtual bool HasVideoPlane() { return !IsGuiLayer(); }
   // Render info, can be called before configure
@@ -511,15 +701,17 @@ public:
                             unsigned int alpha);
   // RenderManager invokes this overload for an exact current presentation.
   // Existing renderers retain the legacy behaviour through the default shim.
-  virtual void RenderUpdate(const RenderFrameHandle& handle,
-                            const RenderFrameHandle& handle2,
-                            bool clear,
-                            unsigned int flags,
-                            unsigned int alpha,
-                            const RendererPresentationAuthorization& /*authorization*/,
-                            const IRendererPresentationAuthorizationValidator& /*validator*/)
+  virtual RendererFrameRealizationResult RenderUpdate(
+      const RenderFrameHandle& handle,
+      const RenderFrameHandle& handle2,
+      bool clear,
+      unsigned int flags,
+      unsigned int alpha,
+      const RendererPresentationAuthorization& /*authorization*/,
+      const IRendererPresentationAuthorizationValidator& /*validator*/)
   {
     RenderUpdate(handle, handle2, clear, flags, alpha);
+    return {};
   }
   virtual bool RenderCapture(int index, CRenderCapture* capture) = 0;
   virtual bool RenderCapture(const RenderFrameHandle& handle,

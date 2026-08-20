@@ -49,6 +49,135 @@ PresentationResourceSet StructuralResources()
                                   Auxiliary(PresentationResourceRole::ALPHA, 103, 31)};
   return resources;
 }
+
+TEST(LibplaceboRendererSlotsTest, RetainedExecutionSurvivesDecoderStagingCleanup)
+{
+  CLibplaceboRendererSlots slots(1);
+
+  const auto resources = SinglePrimary();
+  ASSERT_TRUE(resources.IsStructurallyValid());
+  ASSERT_TRUE(resources.primary.primaryHandle.has_value());
+
+  const auto reservation =
+      slots.ReserveCurrentExecution(resources, Context());
+  ASSERT_TRUE(reservation.IsAccepted());
+
+  VideoPicture picture;
+  picture.identity = resources.presentationIdentity;
+
+  KODI::VIDEO::VideoColorRenderRequest color;
+  color.identity = picture.identity;
+  color.handle = *resources.primary.primaryHandle;
+  color.rendererGeneration = 1;
+  color.rendererExecutionGeneration = 1;
+  color.displayGeneration = 1;
+  color.settingsGeneration = 1;
+
+  const auto execution =
+      KODI::VIDEO::QualifiedVideoExecution::Process(color);
+
+  ASSERT_TRUE(execution.IsGenerationQualified());
+  ASSERT_NE(execution.Identity(), nullptr);
+  ASSERT_NE(execution.Handle(), nullptr);
+
+  ASSERT_EQ(
+      slots.StageSubmission(
+          reservation.handle,
+          resources.primary,
+          Context(),
+          picture,
+          execution),
+      RendererSlotStageStatus::ACCEPTED);
+
+  RendererSlotHandle stagedSlot;
+  const auto* staged =
+      slots.FindStagedSubmission(
+          *resources.primary.primaryHandle,
+          Context(),
+          &stagedSlot);
+
+  ASSERT_NE(staged, nullptr);
+  EXPECT_EQ(stagedSlot, reservation.handle);
+  ASSERT_NE(staged->picture, nullptr);
+  EXPECT_EQ(
+      staged->picture->identity.epoch,
+      resources.presentationIdentity.epoch);
+  EXPECT_EQ(
+      staged->picture->identity.sequence,
+      resources.presentationIdentity.sequence);
+  EXPECT_EQ(
+      staged->picture->identity.timelineGeneration,
+      resources.presentationIdentity.timelineGeneration);
+
+  RendererSlotHandle retainedSlot;
+  const auto* retained =
+      slots.FindRetainedExecution(
+          *resources.primary.primaryHandle,
+          Context(),
+          &retainedSlot);
+
+  ASSERT_NE(retained, nullptr);
+  EXPECT_EQ(retainedSlot, reservation.handle);
+  ASSERT_NE(retained->Identity(), nullptr);
+  ASSERT_NE(retained->Handle(), nullptr);
+  EXPECT_EQ(*retained->Handle(), *resources.primary.primaryHandle);
+  EXPECT_EQ(
+      retained->Identity()->epoch,
+      resources.presentationIdentity.epoch);
+  EXPECT_EQ(
+      retained->Identity()->sequence,
+      resources.presentationIdentity.sequence);
+  EXPECT_EQ(
+      retained->Identity()->timelineGeneration,
+      resources.presentationIdentity.timelineGeneration);
+
+  // Decoder/video-buffer staging has a shorter lifetime than renderer-work
+  // authority. Releasing the staged CopyRef must not revoke the exact
+  // generation-qualified execution retained by the occupied slot.
+  slots.ClearStagedSubmission(reservation.handle, Context());
+
+  EXPECT_EQ(
+      slots.FindStagedSubmission(
+          *resources.primary.primaryHandle,
+          Context()),
+      nullptr);
+
+  retained =
+      slots.FindRetainedExecution(
+          *resources.primary.primaryHandle,
+          Context(),
+          &retainedSlot);
+
+  ASSERT_NE(retained, nullptr);
+  EXPECT_EQ(retainedSlot, reservation.handle);
+  ASSERT_NE(retained->Handle(), nullptr);
+  EXPECT_EQ(*retained->Handle(), *resources.primary.primaryHandle);
+  EXPECT_TRUE(retained->IsGenerationQualified());
+
+  // Retained execution has exactly the renderer-slot lifetime. Once the
+  // unimported resource is retired and terminalized, the occupancy returns
+  // FREE and no stale execution may remain discoverable.
+  ASSERT_EQ(
+      slots.Retire(reservation.handle, Context()),
+      RendererSlotTransitionStatus::ACCEPTED);
+
+  ASSERT_EQ(
+      slots.TerminalizeResource(
+          reservation.handle,
+          resources.primary,
+          Context()),
+      RendererSlotTransitionStatus::ACCEPTED);
+
+  EXPECT_EQ(
+      slots.FindRetainedExecution(
+          *resources.primary.primaryHandle,
+          Context()),
+      nullptr);
+
+  EXPECT_FALSE(slots.Snapshot(reservation.handle).has_value());
+}
+
+
 } // namespace
 
 TEST(LibplaceboRendererSlotsTest, FirstCurrentExecutionReservationRetainsExactOwnershipFacts)
@@ -235,6 +364,49 @@ TEST(LibplaceboRendererSlotsTest, RetirementAndTerminalizationAreIdempotentWitho
             RendererSlotTransitionStatus::ACCEPTED);
   EXPECT_EQ(slots.TerminalizeResource(result.handle, resources.primary, Context()),
             RendererSlotTransitionStatus::STALE_SLOT);
+}
+
+TEST(LibplaceboRendererSlotsTest, SnapshotsEnumerateEveryOccupiedSlotWithoutMutation)
+{
+  CLibplaceboRendererSlots slots(3);
+  const auto first = slots.ReserveCurrentExecution(SinglePrimary(), Context());
+  const auto second =
+      slots.ReserveForStructuralOwnership(StructuralResources(), Context());
+  ASSERT_TRUE(first.IsAccepted());
+  ASSERT_TRUE(second.IsAccepted());
+
+  const auto snapshots = slots.Snapshots();
+  ASSERT_EQ(snapshots.size(), 2U);
+  EXPECT_EQ(snapshots[0].handle, first.handle);
+  EXPECT_EQ(snapshots[1].handle, second.handle);
+  EXPECT_EQ(snapshots[0].state, RendererSlotLifecycleState::OCCUPIED);
+  EXPECT_EQ(snapshots[1].state, RendererSlotLifecycleState::OCCUPIED);
+  EXPECT_EQ(snapshots[0].resourceStates.size(), 1U);
+  EXPECT_EQ(snapshots[1].resourceStates.size(), 3U);
+
+  ASSERT_TRUE(slots.Snapshot(first.handle).has_value());
+  ASSERT_TRUE(slots.Snapshot(second.handle).has_value());
+  EXPECT_EQ(slots.Snapshot(first.handle)->state,
+            RendererSlotLifecycleState::OCCUPIED);
+  EXPECT_EQ(slots.Snapshot(second.handle)->state,
+            RendererSlotLifecycleState::OCCUPIED);
+}
+
+TEST(LibplaceboRendererSlotsTest, SnapshotsExcludeFreeSlotsAndEmptyRegistryIsQuiescent)
+{
+  CLibplaceboRendererSlots slots(2);
+  EXPECT_TRUE(slots.Snapshots().empty());
+
+  const auto result = slots.ReserveCurrentExecution(SinglePrimary(), Context());
+  ASSERT_TRUE(result.IsAccepted());
+  ASSERT_EQ(slots.Retire(result.handle, Context()),
+            RendererSlotTransitionStatus::ACCEPTED);
+  ASSERT_EQ(slots.TerminalizeResource(result.handle, SinglePrimary().primary,
+                                      Context()),
+            RendererSlotTransitionStatus::ACCEPTED);
+
+  EXPECT_FALSE(slots.Snapshot(result.handle).has_value());
+  EXPECT_TRUE(slots.Snapshots().empty());
 }
 
 TEST(LibplaceboRendererSlotsTest, ShutdownContainsUnimportedResourcesWithoutForgingGpuCompletion)

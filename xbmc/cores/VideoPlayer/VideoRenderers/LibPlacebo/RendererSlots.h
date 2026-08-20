@@ -304,6 +304,19 @@ public:
       const RenderFrameHandle& presentationHandle,
       const GraphicsExecutionContextIdentity& context,
       RendererSlotHandle* slot = nullptr) const;
+
+  /*!
+   * \brief Exact qualified execution retained after decoder staging is released.
+   *
+   * This authority belongs to the renderer-slot presentation lifetime. It
+   * deliberately does not retain VideoPicture or decoder-buffer ownership.
+   * Imported-resource lifetime remains owned independently by resourceStates.
+   */
+  [[nodiscard]] const KODI::VIDEO::QualifiedVideoExecution* FindRetainedExecution(
+      const RenderFrameHandle& presentationHandle,
+      const GraphicsExecutionContextIdentity& context,
+      RendererSlotHandle* slot = nullptr) const;
+
   [[nodiscard]] std::optional<RendererSlotHandle> FindSlotForPresentation(
       const RenderFrameHandle& presentationHandle,
       const GraphicsExecutionContextIdentity& context) const;
@@ -347,6 +360,8 @@ public:
 
   [[nodiscard]] std::optional<RendererSlotSnapshot> Snapshot(
       const RendererSlotHandle& handle) const;
+  // Value-only diagnostic enumeration. No slot/resource state is changed.
+  [[nodiscard]] std::vector<RendererSlotSnapshot> Snapshots() const;
   [[nodiscard]] RendererSlotShutdownStatus Shutdown();
 
 private:
@@ -360,7 +375,17 @@ private:
       PresentationResourceSet resources;
       GraphicsExecutionContextIdentity executionContext;
       std::vector<RendererSlotResourceState> resourceStates;
+
+      // Short-lived decoder submission. ClearStagedSubmission() releases the
+      // VideoPicture CopyRef after the importer assumes physical source
+      // lifetime.
       std::optional<RendererSlotStagedSubmission> stagedSubmission;
+
+      // Qualified renderer-work authority belongs to the exact slot lifetime,
+      // not to the temporary decoder-picture staging object. Field-aware
+      // realization may therefore execute another pass from the same imported
+      // resource without retaining or re-importing VideoPicture.
+      std::optional<KODI::VIDEO::QualifiedVideoExecution> retainedExecution;
     };
 
     uint64_t lastGeneration{};

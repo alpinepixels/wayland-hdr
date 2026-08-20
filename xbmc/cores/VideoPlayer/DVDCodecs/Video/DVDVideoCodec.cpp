@@ -38,6 +38,10 @@ void VideoPicture::ResetFrameMetadata()
   identity.Reset();
   sourcePacketSequence = 0;
   sourceColorState.Reset();
+  sourceScanState = {};
+  executionScanState = {};
+  sourceTemporalState = {};
+  sourceDisplayGeometry = {};
   pts = DVD_NOPTS_VALUE;
   dts = DVD_NOPTS_VALUE;
   iFlags = 0;
@@ -158,6 +162,17 @@ bool VideoPicture::CompareLightMetadata(const VideoPicture& pic) const
 
   return lightMetadata.MaxCLL == pic.lightMetadata.MaxCLL &&
          lightMetadata.MaxFALL == pic.lightMetadata.MaxFALL;
+}
+
+
+KODI::VIDEO::QualifiedVideoSource VideoPicture::GetQualifiedSource() const
+{
+  return KODI::VIDEO::MakeQualifiedVideoSource(
+      identity,
+      sourceColorState,
+      sourceScanState,
+      sourceTemporalState,
+      sourceDisplayGeometry);
 }
 
 bool VideoPicture::IsSameParams(const VideoPicture& pic) const

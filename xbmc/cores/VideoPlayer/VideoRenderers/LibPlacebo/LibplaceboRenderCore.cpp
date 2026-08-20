@@ -5,10 +5,47 @@
 
 #include "LibplaceboRenderCore.h"
 
+#include "system_gl.h"
+#include "utils/log.h"
+
+#include <array>
+#include <cstdint>
+#include <cstdlib>
 #include <utility>
+
+#include <libplacebo/opengl.h>
 
 namespace KODI::VIDEO::LIBPLACEBO
 {
+namespace
+{
+struct RenderPassObservation
+{
+  unsigned int framePasses{};
+  unsigned int blendPasses{};
+};
+
+void ObserveRenderPass(void* priv, const struct pl_render_info* info)
+{
+  if (priv == nullptr || info == nullptr)
+    return;
+
+  auto& observation = *static_cast<RenderPassObservation*>(priv);
+  switch (info->stage)
+  {
+    case PL_RENDER_STAGE_FRAME:
+      ++observation.framePasses;
+      break;
+    case PL_RENDER_STAGE_BLEND:
+      ++observation.blendPasses;
+      break;
+    default:
+      break;
+  }
+}
+
+
+} // namespace
 
 CLibplaceboRenderCore::CLibplaceboRenderCore(LibplaceboRendererApi rendererApi)
   : m_rendererApi(rendererApi)
@@ -81,8 +118,28 @@ LibplaceboRenderResult CLibplaceboRenderCore::ExecuteRenderRequest(
   // libplacebo declares pl_renderer unsafe for concurrent use. The qualified
   // params and both descriptions are call-scoped and may disappear on return.
   std::lock_guard<std::mutex> lock(m_renderMutex);
-  const bool submitted = m_rendererApi.render(m_renderer, request.sourceFrame, request.targetFrame,
-                                               request.renderParams);
+
+
+  // libplacebo owns its internal OpenGL state while rendering, but Kodi owns the
+  // surrounding context state. Preserve the caller's VAO across this foreign
+  // renderer boundary so standalone video cannot invalidate subsequent GUI draws.
+  GLint callerVao = 0;
+  glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &callerVao);
+
+  RenderPassObservation passObservation;
+  pl_render_params observedParams{};
+  const pl_render_params* renderParams = request.renderParams;
+
+  static uint64_t lastObservedSourceWorkGeneration{};
+  const bool submitted =
+      m_rendererApi.render(m_renderer, request.sourceFrame, request.targetFrame, renderParams);
+
+
+
+
+  glBindVertexArray(static_cast<GLuint>(callerVao));
+
+
   const RendererCompletionToken pending{m_executionContext, authority.work,
                                         RendererCompletionState::PENDING};
   // A successful return only proves submission. A false return can follow GPU

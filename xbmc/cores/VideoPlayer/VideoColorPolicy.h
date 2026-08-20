@@ -8,6 +8,8 @@
 
 #pragma once
 
+#include "VideoExecutionScanState.h"
+
 #include "VideoColorState.h"
 #include "utils/HDRCapabilities.h"
 
@@ -114,6 +116,32 @@ enum class SourceScanMode
   PROGRESSIVE,
   INTERLACED,
 };
+
+/*!
+ * \brief Adapt qualified execution-scan authority to the binary color-policy
+ * scan transport.
+ *
+ * VideoExecutionScanState deliberately represents UNKNOWN while SourceScanMode
+ * deliberately does not. Unresolved or structurally invalid execution scan
+ * therefore fails closed instead of silently becoming progressive.
+ */
+[[nodiscard]] constexpr std::optional<SourceScanMode> ResolveExecutionSourceScanMode(
+    const VideoExecutionScanState& executionScan) noexcept
+{
+  if (!executionScan.IsScanQualified())
+    return std::nullopt;
+
+  switch (executionScan.scan)
+  {
+    case VideoSourceScanType::PROGRESSIVE:
+      return SourceScanMode::PROGRESSIVE;
+    case VideoSourceScanType::INTERLACED:
+      return SourceScanMode::INTERLACED;
+    case VideoSourceScanType::UNKNOWN:
+    default:
+      return std::nullopt;
+  }
+}
 
 enum class RendererPreference
 {

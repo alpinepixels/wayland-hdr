@@ -35,16 +35,24 @@ public:
                                       const ILibplaceboBackend& backend,
                                       IRendererCompletionProvider& completionProvider,
                                       OpenGLLibplaceboPresenterApi api = {});
+  ~COpenGLLibplaceboPresenter() override;
 
   [[nodiscard]] LibplaceboPresentationResult Present(
       const LibplaceboPresentationRequest& request) override;
 
 private:
-  static bool DrawTexturedQuad(const OpenGLLibplaceboNativeTarget& target,
-                               const LibplaceboPresentationLayoutSnapshot& layout);
+  [[nodiscard]] bool EnsureDrawResources();
+  void DestroyDrawResources() noexcept;
+  bool DrawTexturedQuad(const OpenGLLibplaceboNativeTarget& target,
+                        const LibplaceboPresentationLayoutSnapshot& layout);
   CLibplaceboPresentationCoordinator& m_coordinator;
   const ILibplaceboBackend& m_backend;
   IRendererCompletionProvider& m_completionProvider;
   OpenGLLibplaceboPresenterApi m_api;
+  unsigned int m_program{};
+  unsigned int m_vao{};
+  unsigned int m_vbo{};
+  unsigned int m_ebo{};
+  int m_textureUniform{-1};
 };
 } // namespace KODI::VIDEO::LIBPLACEBO

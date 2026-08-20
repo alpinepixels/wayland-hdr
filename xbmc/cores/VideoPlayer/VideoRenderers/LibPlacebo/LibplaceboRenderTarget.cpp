@@ -84,6 +84,18 @@ LibplaceboRenderTargetStatus LibplaceboRenderTargetResource::RequestRetirement()
     return LibplaceboRenderTargetStatus::INVALID_STATE;
   m_retirementRequested = true;
   m_lifecycle = LibplaceboRenderTargetLifecycle::RETIRING;
+
+  // A successfully presented image remains retained so Kodi can draw the
+  // same CURRENT frame again on later display refreshes (pause, frame-rate
+  // conversion, GUI-only refreshes). Retirement is the terminal boundary for
+  // that retained logical content, so discard it here once no presentation
+  // reservation is in flight. Historical GPU uses remain independently
+  // tracked by m_outstandingWork/m_presenterUses until exact completion.
+  if (m_content && m_content->lifecycle == RenderTargetContentLifecycle::PRESENTABLE)
+  {
+    m_content.reset();
+    PruneCompletedRenderUses();
+  }
   if (m_content)
     return LibplaceboRenderTargetStatus::PENDING_CONTENT;
   return m_borrows || OutstandingUseCount() ? LibplaceboRenderTargetStatus::PENDING_BORROW
@@ -205,7 +217,17 @@ LibplaceboRenderTargetStatus LibplaceboRenderTargetResource::ReserveContent(
   if (m_lifecycle != LibplaceboRenderTargetLifecycle::ACTIVE)
     return LibplaceboRenderTargetStatus::INVALID_STATE;
   if (m_content)
-    return LibplaceboRenderTargetStatus::CONTENT_BUSY;
+  {
+    // PRESENTABLE content is retained for repeated display presentation, not
+    // consumed by the first draw. A new render is the replacement boundary.
+    // Sequential OpenGL command ordering already made this overwrite legal
+    // while historical presentation/render completions were pending; those
+    // exact historical uses remain tracked independently after replacement.
+    if (m_content->lifecycle != RenderTargetContentLifecycle::PRESENTABLE)
+      return LibplaceboRenderTargetStatus::CONTENT_BUSY;
+    m_content.reset();
+    PruneCompletedRenderUses();
+  }
   m_content = {{content, presentation, RendererCompletionState::PENDING,
                 RenderTargetContentLifecycle::PROVISIONAL}};
   return LibplaceboRenderTargetStatus::SUCCESS;
@@ -365,9 +387,24 @@ LibplaceboRenderTargetStatus LibplaceboRenderTargetResource::SubmitPresentationU
     return LibplaceboRenderTargetStatus::INVALID_STATE;
   item->lifecycle = submitted ? RendererPresentationUseLifecycle::PENDING
                               : RendererPresentationUseLifecycle::FAILED_CONTAINMENT;
-  // This is consumption, never physical retirement. The exact C/W/P records
-  // remain available through outstanding target uses until S10 reconciles them.
-  m_content.reset();
+
+  if (submitted)
+  {
+    // Presentation borrows retained rendered content; it does not consume it.
+    // Kodi may ask for the same CURRENT frame on every display refresh, most
+    // visibly while paused or when a 24 fps frame is repeated on a faster
+    // output. Keep the exact content presentable until a newer render replaces
+    // it or target retirement explicitly discards it.
+    m_content->lifecycle = RenderTargetContentLifecycle::PRESENTABLE;
+  }
+  else
+  {
+    // A failed post-issue presentation is containment: do not authorize a
+    // later repeat from a transaction whose native presentation did not
+    // successfully submit. Exact historical use/completion evidence remains
+    // in m_presenterUses.
+    m_content.reset();
+  }
   return LibplaceboRenderTargetStatus::SUCCESS;
 }
 

@@ -32,10 +32,46 @@ RendererFactorySelectionRequest VIDEOPLAYER::ResolveRendererFactorySelection(
                                                RendererFactorySelectionOrigin::DEFAULT};
 }
 
+RendererFactorySelectionRequest VIDEOPLAYER::ResolveRendererFactorySelection(
+    int renderMethod, bool standaloneLibplaceboOptIn)
+{
+  // Explicit player choices always win over the historical advancedsettings
+  // opt-in so the GUI can act as a deterministic A/B selector.
+  switch (renderMethod)
+  {
+    case RENDER_METHOD_STANDALONE_LIBPLACEBO:
+      return {RendererFactorySelection::STANDALONE_LIBPLACEBO,
+              RendererFactorySelectionOrigin::PLAYER_SETTING};
+
+    case RENDER_METHOD_GLSL:
+    case RENDER_METHOD_LIBPLACEBO:
+    case RENDER_METHOD_SOFTWARE:
+      return {RendererFactorySelection::DEFAULT_REFERENCE,
+              RendererFactorySelectionOrigin::PLAYER_SETTING};
+
+    case RENDER_METHOD_AUTO:
+    default:
+      break;
+  }
+
+  // Preserve old advancedsettings semantics for Auto while that entry exists.
+  // Removing <standalonelibplacebo>true> activates the new Auto preference.
+  if (standaloneLibplaceboOptIn)
+  {
+    return {RendererFactorySelection::STANDALONE_LIBPLACEBO,
+            RendererFactorySelectionOrigin::ADVANCED_SETTING};
+  }
+
+  return {RendererFactorySelection::AUTO_PREFER_STANDALONE,
+          RendererFactorySelectionOrigin::PLAYER_SETTING};
+}
+
 std::string_view VIDEOPLAYER::ToString(RendererFactorySelection selection)
 {
   switch (selection)
   {
+    case RendererFactorySelection::AUTO_PREFER_STANDALONE:
+      return "AUTO_PREFER_STANDALONE";
     case RendererFactorySelection::DEFAULT_REFERENCE:
       return "DEFAULT_REFERENCE";
     case RendererFactorySelection::STANDALONE_LIBPLACEBO:
@@ -50,6 +86,8 @@ std::string_view VIDEOPLAYER::ToString(RendererFactorySelectionOrigin origin)
   {
     case RendererFactorySelectionOrigin::DEFAULT:
       return "DEFAULT";
+    case RendererFactorySelectionOrigin::PLAYER_SETTING:
+      return "PLAYER_SETTING";
     case RendererFactorySelectionOrigin::ADVANCED_SETTING:
       return "ADVANCED_SETTING";
   }
@@ -69,16 +107,75 @@ CBaseRenderer* CRendererFactory::CreateRenderer(const std::string& id, CVideoBuf
   return nullptr;
 }
 
-CBaseRenderer* CRendererFactory::CreateRenderer(const RendererFactorySelectionRequest& selection,
-                                                CVideoBuffer* buffer)
+CBaseRenderer* CRendererFactory::CreateRenderer(
+    const RendererFactorySelectionRequest& selection,
+    CVideoBuffer* buffer,
+    std::string* selectedRendererId)
 {
-  return CreateRenderer(std::string(RendererId(selection.selection)), buffer);
+  if (selectedRendererId)
+    selectedRendererId->clear();
+
+  if (selection.selection == RendererFactorySelection::STANDALONE_LIBPLACEBO)
+  {
+    const std::string rendererId{STANDALONE_LIBPLACEBO_RENDERER_ID};
+    CBaseRenderer* renderer = CreateRenderer(rendererId, buffer);
+    if (renderer && selectedRendererId)
+      *selectedRendererId = rendererId;
+    return renderer;
+  }
+
+  if (selection.selection == RendererFactorySelection::AUTO_PREFER_STANDALONE)
+  {
+    const std::string rendererId{STANDALONE_LIBPLACEBO_RENDERER_ID};
+    if (CBaseRenderer* renderer = CreateRenderer(rendererId, buffer))
+    {
+      if (selectedRendererId)
+        *selectedRendererId = rendererId;
+      return renderer;
+    }
+
+    // Auto preference is selection policy, not an architectural fallback
+    // dependency of the standalone renderer itself.
+  }
+  else if (selection.selection != RendererFactorySelection::DEFAULT_REFERENCE)
+  {
+    return nullptr;
+  }
+
+  // DEFAULT_REFERENCE preserves Kodi's buffer-qualified reference dispatch.
+  // The standalone libplacebo shell is an explicit opt-in renderer and must
+  // never participate in this compatibility probe.
+  const auto renderers = GetRenderers();
+  for (const auto& rendererId : renderers)
+  {
+    if (rendererId == DEFAULT_RENDERER_ID ||
+        rendererId == STANDALONE_LIBPLACEBO_RENDERER_ID)
+    {
+      continue;
+    }
+
+    CBaseRenderer* renderer = CreateRenderer(rendererId, buffer);
+    if (!renderer)
+      continue;
+
+    if (selectedRendererId)
+      *selectedRendererId = rendererId;
+    return renderer;
+  }
+
+  const std::string defaultRendererId{DEFAULT_RENDERER_ID};
+  CBaseRenderer* renderer = CreateRenderer(defaultRendererId, buffer);
+  if (renderer && selectedRendererId)
+    *selectedRendererId = defaultRendererId;
+  return renderer;
 }
 
 std::string_view CRendererFactory::RendererId(RendererFactorySelection selection)
 {
   switch (selection)
   {
+    case RendererFactorySelection::AUTO_PREFER_STANDALONE:
+      return STANDALONE_LIBPLACEBO_RENDERER_ID;
     case RendererFactorySelection::DEFAULT_REFERENCE:
       return DEFAULT_RENDERER_ID;
     case RendererFactorySelection::STANDALONE_LIBPLACEBO:

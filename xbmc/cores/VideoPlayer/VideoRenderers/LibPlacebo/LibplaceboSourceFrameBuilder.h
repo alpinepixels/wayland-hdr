@@ -7,6 +7,7 @@
 
 #include "LibplaceboSourceFrameDescription.h"
 #include "RendererSlots.h"
+#include "RendererWork.h"
 #include "cores/VideoPlayer/VideoColorRenderRequest.h"
 #include "cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h"
 
@@ -98,6 +99,7 @@ enum class LibplaceboFrameBuildStatus
   INVALID_SOURCE_COLOR,
   INVALID_CROP,
   INVALID_LAYOUT,
+  UNSUPPORTED_FIELD_REALIZATION,
 };
 
 struct LibplaceboFrameBuildRequest
@@ -107,6 +109,7 @@ struct LibplaceboFrameBuildRequest
   // transport uses execution and keeps DIRECT distinct from this request.
   const KODI::VIDEO::VideoColorRenderRequest* colorRequest{};
   const KODI::VIDEO::QualifiedVideoExecution* execution{};
+  RendererFieldRealizationIdentity fieldRealization{};
 };
 
 struct LibplaceboFrameBuildResult

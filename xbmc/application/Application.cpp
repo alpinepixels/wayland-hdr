@@ -893,6 +893,19 @@ void CApplication::Render()
   // render video layer
   CServiceBroker::GetGUI()->GetWindowManager().RenderEx();
 
+  // RenderEx() is outside CGUIWindowManager::Render(), so its writes are not
+  // represented by the GUI dirty-region hasRendered result above. A renderer
+  // without a separate video plane draws this pass into Kodi's main/default
+  // framebuffer and therefore requires a real buffer presentation even when
+  // the GUI itself was clean. Without this accounting Wayland receives
+  // rendered=false, skips eglSwapBuffers(), and the GL render system takes its
+  // 40 ms idle sleep despite a freshly rendered video frame.
+  const bool videoLayer = appPlayer->IsRenderingVideoLayer();
+  const bool videoRenderedToMainFramebuffer =
+      guiCompositeDisposition != GuiCompositeRenderDisposition::BLOCKED &&
+      appPlayer->IsRenderingVideo() && !videoLayer;
+  hasRendered |= videoRenderedToMainFramebuffer;
+
   if (compositing)
 {
   CServiceBroker::GetWinSystem()->CompositeGui();
@@ -912,8 +925,7 @@ void CApplication::Render()
     infoMgr.GetInfoProviders().GetSystemInfoProvider().UpdateFPS();
   }
 
-  CServiceBroker::GetWinSystem()->GetGfxContext().Flip(hasRendered,
-                                                       appPlayer->IsRenderingVideoLayer());
+  CServiceBroker::GetWinSystem()->GetGfxContext().Flip(hasRendered, videoLayer);
 
   CTimeUtils::UpdateFrameTime(hasRendered);
 
@@ -1719,6 +1731,17 @@ bool CApplication::Cleanup()
     CWinSystemBase *winSystem = CServiceBroker::GetWinSystem();
     if (winSystem)
     {
+      // Context-affine terminal work must retire while the native graphics
+      // context is still current. DestroyWindow() may unbind/destroy the
+      // drawable, so give the backend one fail-closed preparation boundary
+      // before that execution authority disappears.
+      if (!winSystem->PrepareWindowSystemDestruction())
+      {
+        CLog::Log(LOGERROR,
+                  "APPLICATION-QUIESCENCE window-system preparation left unresolved physical work");
+        return false;
+      }
+
       if (!winSystem->DestroyWindow())
       {
         CLog::Log(LOGERROR,

@@ -31,6 +31,49 @@ LibplaceboFrameBuildStatus ToBuildStatus(LibplaceboSourceFrameDescriptionStatus 
   return LibplaceboFrameBuildStatus::INVALID_SOURCE_COLOR;
 }
 
+bool PopulateLibplaceboFieldRealization(
+    const RendererFieldRealizationIdentity& realization,
+    pl_frame& frame)
+{
+  if (!realization.IsValid())
+    return false;
+
+  switch (realization.field)
+  {
+    case RendererFieldSelection::FULL:
+      if (realization.pass != RendererFieldPass::FRAME)
+        return false;
+
+      frame.field = PL_FIELD_NONE;
+      frame.first_field = PL_FIELD_NONE;
+      frame.prev = nullptr;
+      frame.next = nullptr;
+      return true;
+
+    case RendererFieldSelection::TOP:
+      frame.field = PL_FIELD_TOP;
+      break;
+
+    case RendererFieldSelection::BOTTOM:
+      frame.field = PL_FIELD_BOTTOM;
+      break;
+  }
+
+  // A physical field without scheduler order is intentionally not enough
+  // to authorize Bob. PresentSingle/Blend will be handled separately.
+  if (realization.pass == RendererFieldPass::FRAME)
+    return false;
+
+  frame.first_field =
+      realization.pass == RendererFieldPass::FIELD0
+          ? frame.field
+          : pl_field_other(frame.field);
+
+  frame.prev = nullptr;
+  frame.next = nullptr;
+  return true;
+}
+
 bool HasExactPrimaryRequest(const LibplaceboImportedResourceBorrow& borrowed,
                             const KODI::VIDEO::VideoColorRenderRequest& request)
 {
@@ -155,6 +198,11 @@ LibplaceboFrameBuildResult CLibplaceboSourceFrameBuilder::BuildPrimary(
                                                                                    imported.layout, frame);
   if (description != LibplaceboSourceFrameDescriptionStatus::SUCCESS)
     return {ToBuildStatus(description), std::nullopt};
+
+  if (!PopulateLibplaceboFieldRealization(request.fieldRealization, frame))
+    return {LibplaceboFrameBuildStatus::UNSUPPORTED_FIELD_REALIZATION,
+            std::nullopt};
+
   if (color)
   {
     const auto dolbyVision = PopulateLibplaceboDolbyVisionDescription(*color, *backing, frame);

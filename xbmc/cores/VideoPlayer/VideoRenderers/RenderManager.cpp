@@ -7,6 +7,7 @@
  */
 
 #include "RenderManager.h"
+#include "cores/VideoPlayer/VideoScanPresentationPolicy.h"
 
 #include "RenderFlushTransaction.h"
 
@@ -358,28 +359,189 @@ RendererExecutionBindResult CRenderManager::PublishRendererExecutionLifetimeLock
 
 CRenderManager::~CRenderManager()
 {
-  EnforceTerminalDestructorPolicy(m_pRenderer != nullptr, HasUnresolvedPhysicalOwnership());
+  RendererPhysicalOwnershipCensus rendererCensus;
+  if (m_pRenderer)
+  {
+    std::unique_lock lifecycleLock(m_rendererLifecycleMutex);
+    rendererCensus = m_pRenderer->GetPhysicalOwnershipCensus();
+  }
 
+  PhysicalOwnershipCensus census;
+  {
+    std::unique_lock stateLock(m_statelock);
+    std::unique_lock presentationLock(m_presentlock);
+    std::unique_lock dataLock(m_datalock);
+    census = BuildPhysicalOwnershipCensusLocked(rendererCensus);
+  }
+
+  const TerminalOwnershipDisposition terminalDisposition =
+      ClassifyTerminalOwnership(m_pRenderer != nullptr, census);
+
+  if (census.managerUnresolved || census.rendererUnresolved)
+    LogPhysicalOwnershipCensus("destructor-unresolved-ownership", census);
+
+  if (RequiresTerminalOwnershipTransfer(terminalDisposition))
+  {
+    // P1.1B3: dependency retention must be acknowledged while the renderer is
+    // still alive and only from the renderer lifecycle owner thread.
+    if (!m_pRenderer || !ValidateRendererLifecycleThread())
+      std::abort();
+
+    const auto transferStatus = m_pRenderer->TransferTerminalPhysicalOwnership();
+    if (!IsTerminalOwnershipTransferAcknowledged(transferStatus))
+    {
+      CLog::Log(LOGFATAL,
+                "CRenderManager contained terminal ownership transfer rejected "
+                "status={}",
+                static_cast<int>(transferStatus));
+      EnforceTerminalDestructorPolicy(terminalDisposition);
+    }
+  }
+  else
+  {
+    // QUIESCENT remains non-fatal; PROCESS_FATAL remains fatal and is never
+    // allowed to use terminal transfer as an escape hatch.
+    EnforceTerminalDestructorPolicy(terminalDisposition);
+  }
+
+  // Preserve the final renderer-destruction lifecycle-thread check for every
+  // renderer deletion path, including acknowledged contained transfer.
   if (m_pRenderer && !ValidateRendererLifecycleThread())
     std::abort();
 
   delete m_pRenderer;
 }
 
-void CRenderManager::EnforceTerminalDestructorPolicy(bool hasRenderer, bool hasUnresolvedOwnership)
+CRenderManager::TerminalOwnershipDisposition CRenderManager::ClassifyTerminalOwnership(
+    bool hasRenderer, const PhysicalOwnershipCensus& census)
 {
-  if (!RequiresTerminalDestructorFailure(hasRenderer, hasUnresolvedOwnership))
+  if (!hasRenderer)
+    return TerminalOwnershipDisposition::QUIESCENT;
+
+  // A renderer-only unresolved resource is never implicitly safe. Conversely,
+  // legacy renderers that do not publish a census remain compatible when
+  // RenderManager itself is fully quiescent.
+  if (!census.managerUnresolved)
+  {
+    if (census.renderer.supported && census.renderer.available &&
+        census.renderer.HasUnresolved())
+    {
+      return TerminalOwnershipDisposition::PROCESS_FATAL;
+    }
+    return TerminalOwnershipDisposition::QUIESCENT;
+  }
+
+  // Containment requires authoritative renderer-side evidence. Unsupported or
+  // unavailable census data cannot downgrade an unresolved manager lifetime.
+  if (!census.renderer.supported || !census.renderer.available ||
+      !census.renderer.HasUnresolved() || census.managerSlots.empty())
+  {
+    return TerminalOwnershipDisposition::PROCESS_FATAL;
+  }
+
+  // P1.1A only recognizes explicit completion containment. Pending work is
+  // still unresolved, but without an explicit CONTAINED record its safe
+  // dependency-retention semantics are not proven.
+  if (!census.renderer.completion.present ||
+      census.renderer.completion.contained < census.managerSlots.size())
+  {
+    return TerminalOwnershipDisposition::PROCESS_FATAL;
+  }
+
+  if (census.renderer.slots.size() != census.managerSlots.size())
+    return TerminalOwnershipDisposition::PROCESS_FATAL;
+
+  for (const auto& managerSlot : census.managerSlots)
+  {
+    if (!managerSlot.insideConfiguredQueue ||
+        managerSlot.state != RenderSlotState::RETIRING ||
+        !managerSlot.presentation.has_value() ||
+        !managerSlot.backendMatchesPresentation ||
+        managerSlot.queuedMember || managerSlot.currentMember ||
+        managerSlot.pastMember)
+    {
+      return TerminalOwnershipDisposition::PROCESS_FATAL;
+    }
+
+    const PresentationFrame& presentation = *managerSlot.presentation;
+    if (presentation.submissionDisposition !=
+            RendererSubmissionDisposition::BACKEND_RETAINED ||
+        managerSlot.backendHandle != presentation.handle ||
+        managerSlot.physicallyCompletedGeneration == presentation.handle.generation)
+    {
+      return TerminalOwnershipDisposition::PROCESS_FATAL;
+    }
+
+    const RendererPhysicalSlotDiagnostic* rendererMatch{nullptr};
+    for (const auto& rendererSlot : census.renderer.slots)
+    {
+      if (rendererSlot.slotIndex ==
+              static_cast<size_t>(presentation.handle.index) &&
+          rendererSlot.slotGeneration == presentation.handle.generation)
+      {
+        if (rendererMatch != nullptr)
+          return TerminalOwnershipDisposition::PROCESS_FATAL;
+        rendererMatch = &rendererSlot;
+      }
+    }
+
+    if (rendererMatch == nullptr ||
+        rendererMatch->primaryHandle != presentation.handle ||
+        rendererMatch->presentationIdentity.epoch != presentation.identity.epoch ||
+        rendererMatch->presentationIdentity.sequence != presentation.identity.sequence ||
+        rendererMatch->presentationIdentity.timelineGeneration !=
+            presentation.identity.timelineGeneration)
+    {
+      return TerminalOwnershipDisposition::PROCESS_FATAL;
+    }
+  }
+
+  return TerminalOwnershipDisposition::CONTAINED_UNRESOLVED;
+}
+
+void CRenderManager::EnforceTerminalDestructorPolicy(
+    TerminalOwnershipDisposition disposition)
+{
+  if (!RequiresTerminalDestructorFailure(disposition))
     return;
 
-  CLog::Log(LOGFATAL, "CRenderManager destroyed with unresolved physical ownership; "
-                      "terminating before renderer dependencies can be destroyed");
+  if (disposition == TerminalOwnershipDisposition::CONTAINED_UNRESOLVED)
+  {
+    CLog::Log(LOGFATAL,
+              "CRenderManager destroyed with explicitly contained unresolved "
+              "physical ownership; dependency retention is not yet proven, "
+              "terminating before renderer dependencies can be destroyed");
+  }
+  else
+  {
+    CLog::Log(LOGFATAL,
+              "CRenderManager destroyed with process-fatal physical ownership "
+              "state; terminating before renderer dependencies can be destroyed");
+  }
+
   std::terminate();
 }
 
-bool CRenderManager::RequiresTerminalDestructorFailure(bool hasRenderer,
-                                                       bool hasUnresolvedOwnership)
+bool CRenderManager::RequiresTerminalDestructorFailure(
+    TerminalOwnershipDisposition disposition)
 {
-  return hasRenderer && hasUnresolvedOwnership;
+  // P1.1A deliberately does not relax terminal destruction. A later slice may
+  // permit CONTAINED_UNRESOLVED only after the renderer plus external context
+  // dependency owner is itself proven to be retained.
+  return disposition != TerminalOwnershipDisposition::QUIESCENT;
+}
+
+bool CRenderManager::RequiresTerminalOwnershipTransfer(
+    TerminalOwnershipDisposition disposition)
+{
+  return disposition == TerminalOwnershipDisposition::CONTAINED_UNRESOLVED;
+}
+
+bool CRenderManager::IsTerminalOwnershipTransferAcknowledged(
+    RendererTerminalPhysicalOwnershipTransferStatus status)
+{
+  return status == RendererTerminalPhysicalOwnershipTransferStatus::TRANSFERRED ||
+         status == RendererTerminalPhysicalOwnershipTransferStatus::ALREADY_TRANSFERRED;
 }
 
 void CRenderManager::GetVideoRect(CRect& source, CRect& dest, CRect& view) const
@@ -574,7 +736,23 @@ void CRenderManager::PrepareQualifiedOutputTargetWhileVideoBlocked(
   if (!m_pRenderer)
     return;
 
-  m_pRenderer->PrepareQualifiedOutputRenderTarget(renderedFrame.handle);
+  // Q2C.6A field-qualified blocked preparation:
+  //
+  // Output activation may block normal RenderUpdate(), but the queued
+  // PresentationFrame already owns the exact Bob field order chosen by
+  // RenderManager. Prepare the same first physical field that PresentFields()
+  // will later request; this creates no new deinterlace policy authority.
+  DWORD preparationFieldFlags = 0;
+  if (renderedFrame.presentMethod == PRESENT_METHOD_BOB)
+  {
+    preparationFieldFlags =
+        renderedFrame.presentField == FS_BOT
+            ? RENDER_FLAG_BOT | RENDER_FLAG_FIELD0
+            : RENDER_FLAG_TOP | RENDER_FLAG_FIELD0;
+  }
+
+  m_pRenderer->PrepareQualifiedOutputRenderTarget(
+      renderedFrame.handle, preparationFieldFlags);
   CollectOutputPreparationProducerSnapshotsAfterRender(renderedFrame);
 }
 
@@ -1309,6 +1487,12 @@ bool CRenderManager::Configure()
     if (revocation)
       ExecuteAuthorityRevocationFanoutUnlocked(*revocation, renderer);
 
+    // Renderer replacement follows the same two-stage retirement contract as
+    // normal FrameMove maintenance. Logical retirement must be acknowledged
+    // before the backend flush; physical completion remains exact and
+    // generation-qualified.
+    DrainRendererRetirementNotifications(renderer);
+
     const RendererFlushResult flushResult =
         renderer->FlushWithDisposition(request);
 
@@ -1339,6 +1523,11 @@ bool CRenderManager::Configure()
     lock3.unlock();
     lock2.unlock();
     lock.unlock();
+
+    // No renderer is published across this boundary.
+    // Revoke copied import capability before backend destruction.
+    CRenderInfo detachedRenderInfo{};
+    m_playerPort->UpdateRenderInfo(detachedRenderInfo);
 
     delete rendererToDelete;
 
@@ -1392,6 +1581,7 @@ bool CRenderManager::Configure()
     if (result)
     {
       info = configuredRenderer->GetRenderInfo();
+
 
       historySupported = SupportsPresentationHistory(info);
 
@@ -1466,6 +1656,16 @@ bool CRenderManager::Configure()
             "CRenderManager::Configure - renderer execution bind accepted generation={}",
             bind.generation);
 
+    if (result)
+    {
+      // Standalone import capability is execution-lifetime dependent.
+      // Query only after the renderer has accepted its manager-owned execution
+      // generation. Pre-bind standalone capability deliberately fails closed.
+      info.sourceImport =
+          configuredRenderer->GetColorCapabilities().sourceImport;
+
+    }
+
   // Preserve the previous behavior of retaining a renderer object even
   // when its Configure() call reports failure for the current request.
   m_pRenderer = configuredRenderer;
@@ -1539,17 +1739,270 @@ bool CRenderManager::Configure()
   return result;
 }
 
+void CRenderManager::PollRetiringRendererResourcesOnce(
+    CBaseRenderer* renderer,
+    const char* terminalizationSource)
+{
+  struct RendererReleaseAttempt
+  {
+    PresentationFrame frame;
+    RendererReleaseStatus status{RendererReleaseStatus::BACKEND_ERROR};
+  };
+
+  std::vector<PresentationFrame> backendReleaseCandidates;
+
+  {
+    std::unique_lock presentationLock(m_presentlock);
+
+    // Snapshot only exact backend-retained RETIRING generations whose logical
+    // retirement notification has already been acknowledged. Renderer calls
+    // happen after this lock is dropped.
+    for (int index = 1; index < m_QueueSize; ++index)
+    {
+      RenderSlotRecord& slot = m_slots[index];
+
+      if (slot.state != RenderSlotState::RETIRING)
+        continue;
+
+      if (!slot.presentation.has_value())
+      {
+        CLog::LogF(
+            LOGERROR,
+            "SLOTREGISTRY replacement reaper found RETIRING slot without "
+            "presentation slot={}",
+            index);
+        continue;
+      }
+
+      const PresentationFrame retiringFrame = *slot.presentation;
+      const RenderFrameHandle& handle = retiringFrame.handle;
+
+      if (!handle.QueueIndexValid(m_QueueSize) ||
+          !handle.HasGeneration() ||
+          m_backendHandles[handle.index] != handle)
+      {
+        CLog::LogF(
+            LOGERROR,
+            "FRAMEOWNER replacement reaper stale retiring ownership {} "
+            "currentGeneration={}",
+            retiringFrame.ToString(),
+            handle.QueueIndexValid(m_QueueSize)
+                ? m_backendHandles[handle.index].generation
+                : 0);
+        continue;
+      }
+
+      if (slot.retirementNotificationPending)
+        continue;
+
+      if (retiringFrame.submissionDisposition ==
+          RendererSubmissionDisposition::CALLER_RETAINED)
+      {
+        const bool terminalized =
+            ReleaseRetiringFrame(retiringFrame, terminalizationSource);
+
+        CLog::Log(
+            terminalized ? LOGDEBUG : LOGERROR,
+            "FRAMEOWNER replacement lifecycle operation=terminal-release "
+            "handle={} identity={}:{}:{} "
+            "backendReleaseResult=NOT_REQUIRED rmTerminalization={}",
+            handle.ToString(),
+            retiringFrame.identity.epoch,
+            retiringFrame.identity.sequence,
+            retiringFrame.identity.timelineGeneration,
+            terminalized ? "SUCCESS" : "FAILURE");
+        continue;
+      }
+
+      if (slot.physicallyCompletedGeneration == handle.generation)
+        continue;
+
+      backendReleaseCandidates.emplace_back(retiringFrame);
+    }
+  }
+
+  std::vector<RendererReleaseAttempt> backendReleaseAttempts;
+  backendReleaseAttempts.reserve(backendReleaseCandidates.size());
+
+  // External renderer operations. Configure() retains renderer lifecycle
+  // authority across replacement, while no RenderManager state/presentation/
+  // data lock is held here.
+  for (const PresentationFrame& frame : backendReleaseCandidates)
+  {
+    bool releaseAuthorized{false};
+
+    {
+      std::unique_lock presentationLock(m_presentlock);
+
+      const auto current =
+          GetSlotPresentation(frame.handle, RenderSlotState::RETIRING);
+
+      if (current.has_value() &&
+          current->handle == frame.handle &&
+          current->identity.epoch == frame.identity.epoch &&
+          current->identity.sequence == frame.identity.sequence &&
+          current->identity.timelineGeneration ==
+              frame.identity.timelineGeneration &&
+          !m_slots[frame.handle.index].retirementNotificationPending &&
+          m_slots[frame.handle.index].physicallyCompletedGeneration !=
+              frame.handle.generation &&
+          m_backendHandles[frame.handle.index] == frame.handle)
+      {
+        releaseAuthorized = true;
+      }
+    }
+
+    if (!releaseAuthorized)
+      continue;
+
+    const RendererReleaseStatus status =
+        renderer ? renderer->TryReleaseBuffer(frame.handle)
+                 : RendererReleaseStatus::BACKEND_ERROR;
+
+    backendReleaseAttempts.push_back({frame, status});
+  }
+
+  if (backendReleaseAttempts.empty())
+    return;
+
+  {
+    std::unique_lock presentationLock(m_presentlock);
+
+    for (const RendererReleaseAttempt& attempt : backendReleaseAttempts)
+    {
+      const RenderFrameHandle& handle = attempt.frame.handle;
+
+      const auto current =
+          GetSlotPresentation(handle, RenderSlotState::RETIRING);
+
+      if (!current.has_value() ||
+          current->handle != handle ||
+          current->identity.epoch != attempt.frame.identity.epoch ||
+          current->identity.sequence != attempt.frame.identity.sequence ||
+          current->identity.timelineGeneration !=
+              attempt.frame.identity.timelineGeneration ||
+          m_backendHandles[handle.index] != handle)
+      {
+        CLog::LogF(
+            LOGDEBUG,
+            "FRAMEOWNER replacement ignoring stale backend release result "
+            "handle={}",
+            handle.ToString());
+        continue;
+      }
+
+      RenderSlotRecord& slot = m_slots[handle.index];
+
+      static_cast<void>(RecordRetirementReleasePollLocked(
+          *current, attempt.status, std::chrono::steady_clock::now()));
+
+      const auto logRelease =
+          [&](int level, const char* action)
+          {
+            CLog::Log(
+                level,
+                "FRAMEOWNER replacement lifecycle operation=terminal-release "
+                "handle={} identity={}:{}:{} state={} retirementReason={} "
+                "rendererGeneration={} releaseResult={} action={}",
+                handle.ToString(),
+                current->identity.epoch,
+                current->identity.sequence,
+                current->identity.timelineGeneration,
+                RenderSlotStateName(slot.state),
+                RetirementReasonName(slot.retirementReason),
+                current->colorPolicy.rendererGeneration,
+                RendererReleaseStatusName(attempt.status),
+                action);
+          };
+
+      switch (attempt.status)
+      {
+        case RendererReleaseStatus::PENDING:
+          if (!slot.retirePendingLogged)
+          {
+            logRelease(LOGDEBUG, "retain");
+            slot.retirePendingLogged = true;
+          }
+          break;
+
+        case RendererReleaseStatus::RELEASED:
+        {
+          const RendererRetirementReason retirementReason =
+              slot.retirementReason;
+
+          const bool terminalized =
+              ReleaseRetiringFrame(*current, terminalizationSource);
+
+          CLog::Log(
+              terminalized ? LOGDEBUG : LOGERROR,
+              "FRAMEOWNER replacement lifecycle operation=terminal-release "
+              "handle={} identity={}:{}:{} state={} retirementReason={} "
+              "rendererGeneration={} backendReleaseResult=RELEASED "
+              "rmTerminalization={}",
+              handle.ToString(),
+              current->identity.epoch,
+              current->identity.sequence,
+              current->identity.timelineGeneration,
+              terminalized ? "FREE" : RenderSlotStateName(slot.state),
+              RetirementReasonName(retirementReason),
+              current->colorPolicy.rendererGeneration,
+              terminalized ? "SUCCESS" : "FAILURE");
+          break;
+        }
+
+        case RendererReleaseStatus::STALE_HANDLE:
+        case RendererReleaseStatus::INVALID_HANDLE:
+        case RendererReleaseStatus::SYNC_ERROR:
+        case RendererReleaseStatus::BACKEND_ERROR:
+          logRelease(LOGERROR, "retain");
+          break;
+      }
+    }
+
+    m_playerPort->UpdateRenderBuffers(
+        m_queued.size(),
+        CountSlots(RenderSlotState::RETIRING),
+        CountSlots(RenderSlotState::FREE));
+  }
+}
+
 bool CRenderManager::ReconcileRendererForReplacement(
     const RendererFlushResult& result)
 {
-  // Logical retirement and renderer notification have already completed
-  // before the backend flush. This phase consumes only exact physical
-  // completion evidence.
+  // Configure() retains renderer lifecycle authority while the old renderer
+  // remains published. Keep the historical reconciliation API and snapshot
+  // that still-live instance internally.
+  CBaseRenderer* renderer{nullptr};
+  {
+    std::unique_lock stateLock(m_statelock);
+    renderer = m_pRenderer;
+  }
+
+  // Flush results may contain exact generation-qualified completion evidence.
+  // Consume that evidence first.
+  {
+    std::unique_lock stateLock(m_statelock);
+    std::unique_lock presentationLock(m_presentlock);
+    std::unique_lock dataLock(m_datalock);
+
+    CompleteRetiringFramesFromFlushResult(result);
+
+    if (!HasUnresolvedPhysicalOwnership())
+      return true;
+  }
+
+  // A truthful backend may retain unresolved generations across Flush().
+  // Drive one exact terminal-release pass while the old renderer lifetime is
+  // still protected. Never infer completion from global idle state.
+  PollRetiringRendererResourcesOnce(
+      renderer, "renderer-replacement-backend-released");
+
+  // Destruction remains forbidden unless both manager and renderer physical
+  // ownership are now genuinely quiescent.
   std::unique_lock stateLock(m_statelock);
   std::unique_lock presentationLock(m_presentlock);
   std::unique_lock dataLock(m_datalock);
 
-  CompleteRetiringFramesFromFlushResult(result);
   return !HasUnresolvedPhysicalOwnership();
 }
 
@@ -1704,12 +2157,18 @@ void CRenderManager::FrameMove()
         if (slot.retirementNotificationPending)
           continue;
 
-        CLog::Log(LOGDEBUG,
-                  "COLOR-RETIRE handle={} identity={}:{}:{} requested=yes "
-                  "rendererRelease=not-required backendComplete=yes retained=none final=yes",
-                  handle.ToString(), retiringFrame.identity.epoch,
-                  retiringFrame.identity.sequence, retiringFrame.identity.timelineGeneration);
-        ReleaseRetiringFrame(retiringFrame);
+        const bool terminalized =
+            ReleaseRetiringFrame(retiringFrame, "frame-move-caller-retained");
+        CLog::Log(
+            terminalized ? LOGDEBUG : LOGERROR,
+            "COLOR-RETIRE handle={} identity={}:{}:{} requested=yes "
+            "backendReleaseResult=NOT_REQUIRED rmTerminalization={} "
+            "retained={} final={}",
+            handle.ToString(), retiringFrame.identity.epoch,
+            retiringFrame.identity.sequence, retiringFrame.identity.timelineGeneration,
+            terminalized ? "SUCCESS" : "FAILURE",
+            terminalized ? "none" : "render-manager",
+            terminalized ? "yes" : "no");
         continue;
       }
 
@@ -1821,9 +2280,28 @@ void CRenderManager::FrameMove()
           break;
 
         case RendererReleaseStatus::RELEASED:
-          logRelease(LOGDEBUG, "release");
-          ReleaseRetiringFrame(*current);
+        {
+          // FREE clears persistent retirement metadata. Snapshot the exact
+          // lifetime reason before terminalization so the release record keeps
+          // the cause that governed this retiring generation.
+          const RendererRetirementReason retirementReason = slot.retirementReason;
+          const bool terminalized =
+              ReleaseRetiringFrame(*current, "frame-move-backend-released");
+          CLog::Log(
+              terminalized ? LOGDEBUG : LOGERROR,
+              "FRAMEOWNER lifecycle operation=terminal-release handle={} "
+              "identity={}:{}:{} state={} retirementReason={} "
+              "rendererGeneration={} backendReleaseResult=RELEASED "
+              "rmTerminalization={}",
+              handle.ToString(), current->identity.epoch,
+              current->identity.sequence,
+              current->identity.timelineGeneration,
+              terminalized ? "FREE" : RenderSlotStateName(slot.state),
+              RetirementReasonName(retirementReason),
+              current->colorPolicy.rendererGeneration,
+              terminalized ? "SUCCESS" : "FAILURE");
           break;
+        }
 
         case RendererReleaseStatus::STALE_HANDLE:
         case RendererReleaseStatus::INVALID_HANDLE:
@@ -2032,6 +2510,11 @@ bool CRenderManager::UnInit(ProducersQuiesced /*prerequisite*/)
 
   m_overlays.UnInit();
   m_debugRenderer.Dispose();
+  // No renderer is published across this boundary.
+  // Revoke copied import capability before backend destruction.
+  CRenderInfo detachedRenderInfo{};
+  m_playerPort->UpdateRenderInfo(detachedRenderInfo);
+
   delete rendererToDelete;
 
   lock.lock();
@@ -2058,6 +2541,92 @@ bool CRenderManager::UnInit(ProducersQuiesced /*prerequisite*/)
 
   m_initEvent.Set();
   return true;
+}
+
+CRenderManager::ShutdownPhysicalOwnershipScan
+CRenderManager::ScanShutdownPhysicalOwnershipLocked() const
+{
+  ShutdownPhysicalOwnershipScan scan;
+
+  // Slot zero is permanently reserved. Every other physical storage slot is
+  // inspected even when it is outside the currently configured queue.
+  for (size_t index = 1; index < m_slots.size(); ++index)
+  {
+    const RenderSlotRecord& slot = m_slots[index];
+    const RenderFrameHandle backendHandle = m_backendHandles[index];
+
+    const bool slotUnresolved =
+        slot.state != RenderSlotState::FREE &&
+        slot.state != RenderSlotState::UNAVAILABLE;
+    const bool backendUnresolved = backendHandle.HasGeneration();
+
+    if (!slotUnresolved && !backendUnresolved)
+      continue;
+
+    ++scan.unresolvedCount;
+
+    // Reconfiguration is required to physically reconcile old lifetimes
+    // before publishing a new queue size. Ownership beyond the current pool is
+    // therefore corruption/evidence, not presentation or release authority.
+    if (index >= static_cast<size_t>(m_QueueSize))
+    {
+      ++scan.outOfConfiguredPoolCount;
+      continue;
+    }
+
+    if (slot.state != RenderSlotState::RETIRING ||
+        !slot.presentation.has_value())
+    {
+      if (backendUnresolved)
+        ++scan.orphanBackendHandleCount;
+      else
+        ++scan.invalidRetiringRecordCount;
+      continue;
+    }
+
+    const PresentationFrame& retiringFrame = *slot.presentation;
+    const RenderFrameHandle& handle = retiringFrame.handle;
+
+    if (!handle.QueueIndexValid(m_QueueSize) ||
+        !handle.HasGeneration() ||
+        handle.index != static_cast<int>(index))
+    {
+      ++scan.invalidRetiringRecordCount;
+      continue;
+    }
+
+    // Backend-retained ownership requires exact backend generation agreement.
+    // Caller-retained ownership is valid precisely without a backend handle;
+    // a backend generation in that state is contradictory ownership evidence.
+    if (retiringFrame.submissionDisposition ==
+        RendererSubmissionDisposition::BACKEND_RETAINED)
+    {
+      if (backendHandle != handle)
+      {
+        ++scan.invalidRetiringRecordCount;
+        continue;
+      }
+    }
+    else if (backendUnresolved)
+    {
+      ++scan.invalidRetiringRecordCount;
+      continue;
+    }
+
+    if (slot.retirementNotificationPending ||
+        slot.physicallyCompletedGeneration == handle.generation ||
+        retiringFrame.submissionDisposition !=
+            RendererSubmissionDisposition::BACKEND_RETAINED)
+    {
+      ++scan.deferredCount;
+      continue;
+    }
+
+    ++scan.actionableCount;
+    scan.backendReleaseCandidates.emplace_back(retiringFrame);
+  }
+
+  return scan;
 }
 
 bool CRenderManager::ReconcileRendererShutdown(
@@ -2101,17 +2670,174 @@ bool CRenderManager::ReconcileRendererShutdown(
 
   for (size_t attempt = 0; attempt < maxAttempts; ++attempt)
   {
-    // Backend polling is likewise outside all manager locks.
+    // Poll exact backend/completion evidence before attempting physical
+    // release. Standalone libplacebo deliberately does not manufacture
+    // per-slot RELEASED flush dispositions.
     const RendererFlushResult result = flush(renderer);
+
+    std::vector<PresentationFrame> backendReleaseCandidates;
 
     {
       std::unique_lock stateLock(m_statelock);
       std::unique_lock presentationLock(m_presentlock);
       std::unique_lock dataLock(m_datalock);
 
-      // Only exact generation-qualified completion evidence may release
-      // RETIRING ownership.
       CompleteRetiringFramesFromFlushResult(result);
+
+      if (!HasUnresolvedPhysicalOwnership())
+        return true;
+
+      // FrameMove no longer runs during terminal shutdown. Inspect the same
+      // fixed physical domain used by unresolved-ownership detection, while
+      // keeping release authority restricted to exact current-pool RETIRING
+      // generations. Out-of-pool/orphan records remain unresolved evidence.
+      const ShutdownPhysicalOwnershipScan shutdownOwnership =
+          ScanShutdownPhysicalOwnershipLocked();
+      backendReleaseCandidates = shutdownOwnership.backendReleaseCandidates;
+
+      if (shutdownOwnership.outOfConfiguredPoolCount != 0 ||
+          shutdownOwnership.orphanBackendHandleCount != 0 ||
+          shutdownOwnership.invalidRetiringRecordCount != 0)
+      {
+        CLog::Log(
+            LOGERROR,
+            "FRAMEOWNER shutdown physical-domain classification "
+            "unresolved={} actionable={} deferred={} outOfConfiguredPool={} "
+            "orphanBackend={} invalidRetiring={}",
+            shutdownOwnership.unresolvedCount,
+            shutdownOwnership.actionableCount,
+            shutdownOwnership.deferredCount,
+            shutdownOwnership.outOfConfiguredPoolCount,
+            shutdownOwnership.orphanBackendHandleCount,
+            shutdownOwnership.invalidRetiringRecordCount);
+      }
+    }
+
+    // Renderer release is an external operation. Keep renderer lifetime
+    // stable through lifecycleLock but hold no manager state locks here.
+    for (const PresentationFrame& frame : backendReleaseCandidates)
+    {
+      bool releaseAuthorized{false};
+
+      {
+        std::unique_lock presentationLock(m_presentlock);
+
+        const auto current =
+          GetSlotPresentation(frame.handle, RenderSlotState::RETIRING);
+
+        if (current.has_value() &&
+          current->handle == frame.handle &&
+          current->identity.epoch == frame.identity.epoch &&
+          current->identity.sequence == frame.identity.sequence &&
+          current->identity.timelineGeneration ==
+              frame.identity.timelineGeneration &&
+          !m_slots[frame.handle.index].retirementNotificationPending &&
+          m_slots[frame.handle.index].physicallyCompletedGeneration !=
+              frame.handle.generation &&
+          m_backendHandles[frame.handle.index] == frame.handle)
+        {
+          releaseAuthorized = true;
+        }
+      }
+
+      if (!releaseAuthorized)
+        continue;
+
+      const RendererReleaseStatus releaseStatus =
+        renderer ? renderer->TryReleaseBuffer(frame.handle)
+                   : RendererReleaseStatus::BACKEND_ERROR;
+
+      {
+        std::unique_lock presentationLock(m_presentlock);
+
+        const auto current =
+          GetSlotPresentation(frame.handle, RenderSlotState::RETIRING);
+
+        if (!current.has_value() ||
+          current->handle != frame.handle ||
+          current->identity.epoch != frame.identity.epoch ||
+          current->identity.sequence != frame.identity.sequence ||
+          current->identity.timelineGeneration !=
+              frame.identity.timelineGeneration ||
+          m_backendHandles[frame.handle.index] != frame.handle)
+        {
+          CLog::LogF(
+              LOGDEBUG,
+              "FRAMEOWNER shutdown ignoring stale backend release result handle={}",
+              frame.handle.ToString());
+          continue;
+        }
+
+        RenderSlotRecord& slot = m_slots[frame.handle.index];
+
+        static_cast<void>(RecordRetirementReleasePollLocked(
+          *current, releaseStatus, std::chrono::steady_clock::now()));
+
+        const auto logRelease =
+          [&](int level, const char* action)
+          {
+            CLog::Log(
+                level,
+                "FRAMEOWNER lifecycle operation=terminal-release handle={} "
+                "identity={}:{}:{} state={} retirementReason={} "
+                "rendererGeneration={} releaseResult={} action={}",
+                frame.handle.ToString(), current->identity.epoch,
+                current->identity.sequence,
+                current->identity.timelineGeneration,
+                RenderSlotStateName(slot.state),
+                RetirementReasonName(slot.retirementReason),
+                current->colorPolicy.rendererGeneration,
+                RendererReleaseStatusName(releaseStatus), action);
+          };
+
+        switch (releaseStatus)
+        {
+          case RendererReleaseStatus::PENDING:
+            if (!slot.retirePendingLogged)
+            {
+              logRelease(LOGDEBUG, "retain");
+              slot.retirePendingLogged = true;
+            }
+            break;
+
+          case RendererReleaseStatus::RELEASED:
+          {
+            // FREE clears persistent retirement metadata. Snapshot the exact
+            // lifetime reason before terminalization so shutdown evidence keeps
+            // the cause that governed this retiring generation.
+            const RendererRetirementReason retirementReason = slot.retirementReason;
+            const bool terminalized =
+                ReleaseRetiringFrame(*current, "shutdown-backend-released");
+            CLog::Log(
+                terminalized ? LOGDEBUG : LOGERROR,
+                "FRAMEOWNER lifecycle operation=terminal-release handle={} "
+                "identity={}:{}:{} state={} retirementReason={} "
+                "rendererGeneration={} backendReleaseResult=RELEASED "
+                "rmTerminalization={}",
+                frame.handle.ToString(), current->identity.epoch,
+                current->identity.sequence,
+                current->identity.timelineGeneration,
+                terminalized ? "FREE" : RenderSlotStateName(slot.state),
+                RetirementReasonName(retirementReason),
+                current->colorPolicy.rendererGeneration,
+                terminalized ? "SUCCESS" : "FAILURE");
+            break;
+          }
+
+          case RendererReleaseStatus::STALE_HANDLE:
+          case RendererReleaseStatus::INVALID_HANDLE:
+          case RendererReleaseStatus::SYNC_ERROR:
+          case RendererReleaseStatus::BACKEND_ERROR:
+            logRelease(LOGERROR, "retain");
+            break;
+        }
+      }
+    }
+
+    {
+      std::unique_lock stateLock(m_statelock);
+      std::unique_lock presentationLock(m_presentlock);
+      std::unique_lock dataLock(m_datalock);
 
       if (!HasUnresolvedPhysicalOwnership())
         return true;
@@ -2121,6 +2847,19 @@ bool CRenderManager::ReconcileRendererShutdown(
       break;
   }
 
+  RendererPhysicalOwnershipCensus rendererCensus;
+  if (renderer)
+    rendererCensus = renderer->GetPhysicalOwnershipCensus();
+
+  PhysicalOwnershipCensus census;
+  {
+    std::unique_lock stateLock(m_statelock);
+    std::unique_lock presentationLock(m_presentlock);
+    std::unique_lock dataLock(m_datalock);
+    census = BuildPhysicalOwnershipCensusLocked(rendererCensus);
+  }
+  LogPhysicalOwnershipCensus("shutdown-reconcile-exhausted", census);
+
   return false;
 }
 
@@ -2128,6 +2867,157 @@ bool CRenderManager::IsPlaybackStartAllowed() const
 {
   std::unique_lock lock(m_statelock);
   return !m_terminalShutdownPending;
+}
+
+CRenderManager::PhysicalOwnershipCensus CRenderManager::BuildPhysicalOwnershipCensusLocked(
+    const RendererPhysicalOwnershipCensus& rendererCensus) const
+{
+  PhysicalOwnershipCensus census;
+  census.renderer = rendererCensus;
+  census.rendererUnresolved = rendererCensus.HasUnresolved();
+
+  for (size_t index = 1; index < m_slots.size(); ++index)
+  {
+    const RenderSlotRecord& slot = m_slots[index];
+    const RenderFrameHandle backendHandle = m_backendHandles[index];
+    const bool slotUnresolved =
+        slot.state != RenderSlotState::FREE &&
+        slot.state != RenderSlotState::UNAVAILABLE;
+    const bool backendUnresolved = backendHandle.HasGeneration();
+
+    if (!slotUnresolved && !backendUnresolved)
+      continue;
+
+    RenderManagerPhysicalSlotDiagnostic diagnostic;
+    diagnostic.index = index;
+    diagnostic.state = slot.state;
+    diagnostic.presentation = slot.presentation;
+    diagnostic.backendHandle = backendHandle;
+    diagnostic.insideConfiguredQueue =
+        index < static_cast<size_t>(m_QueueSize);
+    diagnostic.backendMatchesPresentation =
+        slot.presentation.has_value() &&
+        backendHandle == slot.presentation->handle;
+    diagnostic.retirementReason = slot.retirementReason;
+    diagnostic.retirementNotificationPending =
+        slot.retirementNotificationPending;
+    diagnostic.physicallyCompletedGeneration =
+        slot.physicallyCompletedGeneration;
+    diagnostic.lastReleaseStatus = slot.lastReleaseStatus;
+    diagnostic.hasReleaseStatus = slot.hasReleaseStatus;
+
+    if (slot.presentation)
+    {
+      const RenderFrameHandle handle = slot.presentation->handle;
+      diagnostic.queuedMember =
+          std::find(m_queued.begin(), m_queued.end(), handle) != m_queued.end();
+      diagnostic.currentMember = m_current == handle;
+      diagnostic.pastMember = m_past == handle;
+    }
+
+    census.managerSlots.emplace_back(std::move(diagnostic));
+  }
+
+  census.managerUnresolvedCount = census.managerSlots.size();
+  census.managerUnresolved = census.managerUnresolvedCount != 0;
+  return census;
+}
+
+void CRenderManager::LogPhysicalOwnershipCensus(
+    const char* reason,
+    const PhysicalOwnershipCensus& census) const
+{
+  CLog::Log(
+      LOGERROR,
+      "FRAMEOWNER physical-ownership-census reason={} queueSize={} slotCapacity={} "
+      "managerUnresolved={} managerUnresolvedCount={} rendererSupported={} "
+      "rendererAvailable={} rendererExecutionGeneration={} rendererUnresolved={} "
+      "rendererSlotCount={} targetPresent={} targetLifecycle={} targetBorrows={} "
+      "targetOutstandingUses={} targetPendingPresenterUses={} targetRenderUses={} "
+      "targetHasCurrentContent={} targetContentLifecycle={} targetContentCompletion={} "
+      "completionPresent={} completionCapacity={} completionActive={} "
+      "completionAttachedPending={} completionContained={}",
+      reason, m_QueueSize, m_slots.size(), census.managerUnresolved,
+      census.managerUnresolvedCount, census.renderer.supported,
+      census.renderer.available, census.renderer.rendererExecutionGeneration,
+      census.rendererUnresolved, census.renderer.slots.size(),
+      census.renderer.target.present, census.renderer.target.lifecycle,
+      census.renderer.target.borrowCount,
+      census.renderer.target.outstandingUseCount,
+      census.renderer.target.pendingPresenterUseCount,
+      census.renderer.target.renderUseRecordCount,
+      census.renderer.target.hasCurrentContent,
+      census.renderer.target.currentContentLifecycle,
+      census.renderer.target.currentContentPhysicalCompletion,
+      census.renderer.completion.present,
+      census.renderer.completion.capacity,
+      census.renderer.completion.activeReservations,
+      census.renderer.completion.attachedPending,
+      census.renderer.completion.contained);
+
+  for (const auto& diagnostic : census.managerSlots)
+  {
+    const RenderFrameHandle presentationHandle =
+        diagnostic.presentation ? diagnostic.presentation->handle
+                                : RenderFrameHandle{};
+    const VideoPictureIdentity identity =
+        diagnostic.presentation ? diagnostic.presentation->identity
+                                : VideoPictureIdentity{};
+    const int submissionDisposition =
+        diagnostic.presentation
+            ? static_cast<int>(diagnostic.presentation->submissionDisposition)
+            : -1;
+
+    CLog::Log(
+        LOGERROR,
+        "FRAMEOWNER physical-ownership-census-manager reason={} index={} "
+        "insideConfiguredQueue={} state={} presentationPresent={} "
+        "presentationHandle={} identity={}:{}:{} submissionDisposition={} "
+        "backendHandle={} backendMatchesPresentation={} retirementReason={} "
+        "retirementNotificationPending={} physicallyCompletedGeneration={} "
+        "hasReleaseStatus={} lastReleaseStatus={} queuedMember={} "
+        "currentMember={} pastMember={}",
+        reason, diagnostic.index, diagnostic.insideConfiguredQueue,
+        RenderSlotStateName(diagnostic.state), diagnostic.presentation.has_value(),
+        presentationHandle.ToString(), identity.epoch, identity.sequence,
+        identity.timelineGeneration, submissionDisposition,
+        diagnostic.backendHandle.ToString(), diagnostic.backendMatchesPresentation,
+        RetirementReasonName(diagnostic.retirementReason),
+        diagnostic.retirementNotificationPending,
+        diagnostic.physicallyCompletedGeneration, diagnostic.hasReleaseStatus,
+        RendererReleaseStatusName(diagnostic.lastReleaseStatus),
+        diagnostic.queuedMember, diagnostic.currentMember, diagnostic.pastMember);
+  }
+
+  for (const auto& slot : census.renderer.slots)
+  {
+    CLog::Log(
+        LOGERROR,
+        "FRAMEOWNER physical-ownership-census-renderer reason={} slot={} generation={} "
+        "state={} identity={}:{}:{} primaryHandle={} contextGeneration={} "
+        "resourceCount={}",
+        reason, slot.slotIndex, slot.slotGeneration, slot.state,
+        slot.presentationIdentity.epoch, slot.presentationIdentity.sequence,
+        slot.presentationIdentity.timelineGeneration, slot.primaryHandle.ToString(),
+        slot.contextGeneration, slot.resources.size());
+
+    for (const auto& resource : slot.resources)
+    {
+      CLog::Log(
+          LOGERROR,
+          "FRAMEOWNER physical-ownership-census-renderer-resource reason={} "
+          "slot={} generation={} role={} state={} hasPrimaryHandle={} "
+          "primaryHandle={} auxiliaryResourceId={} auxiliaryLifetimeGeneration={} "
+          "outstandingWork={} renderWork={} importedImages={} hasImporter={} "
+          "importerKind={} activeBorrows={} retirementRequested={}",
+          reason, slot.slotIndex, slot.slotGeneration, resource.role, resource.state,
+          resource.hasPrimaryHandle, resource.primaryHandle.ToString(),
+          resource.auxiliaryResourceId, resource.auxiliaryLifetimeGeneration,
+          resource.outstandingWorkCount, resource.renderWorkCount,
+          resource.importedImageCount, resource.hasImporter, resource.importerKind,
+          resource.activeBorrows, resource.retirementRequested);
+    }
+  }
 }
 
 bool CRenderManager::HasUnresolvedPhysicalOwnership() const
@@ -2280,25 +3170,32 @@ CBaseRenderer* CRenderManager::CreateRenderer(CVideoBuffer* buffer)
             static_cast<void*>(buffer),
             buffer ? typeid(*buffer).name() : "null");
 
-  const auto advancedSettings = CServiceBroker::GetSettingsComponent()->GetAdvancedSettings();
+  const auto settingsComponent = CServiceBroker::GetSettingsComponent();
+  const int renderMethod =
+      settingsComponent->GetSettings()->GetInt(CSettings::SETTING_VIDEOPLAYER_RENDERMETHOD);
+  const auto advancedSettings = settingsComponent->GetAdvancedSettings();
   const auto selection = VIDEOPLAYER::ResolveRendererFactorySelection(
+      renderMethod,
       advancedSettings && advancedSettings->m_videoUseStandaloneLibplaceboRenderer);
-  const auto rendererId = VIDEOPLAYER::CRendererFactory::RendererId(selection.selection);
+  const auto requestedRendererId =
+      VIDEOPLAYER::CRendererFactory::RendererId(selection.selection);
 
   CLog::Log(LOGINFO,
-            "VIDEORENDER: deterministic selection mode={} origin={} renderer='{}'",
-            VIDEOPLAYER::ToString(selection.selection), VIDEOPLAYER::ToString(selection.origin),
-            rendererId);
+            "VIDEORENDER: deterministic selection renderMethod={} mode={} origin={} requested='{}'",
+            renderMethod, VIDEOPLAYER::ToString(selection.selection),
+            VIDEOPLAYER::ToString(selection.origin), requestedRendererId);
 
-  CBaseRenderer* renderer = VIDEOPLAYER::CRendererFactory::CreateRenderer(selection, buffer);
+  std::string selectedRendererId;
+  CBaseRenderer* renderer =
+      VIDEOPLAYER::CRendererFactory::CreateRenderer(selection, buffer, &selectedRendererId);
   if (renderer)
-    CLog::Log(LOGINFO, "VIDEORENDER: selected renderer '{}' mode={} origin={}", rendererId,
+    CLog::Log(LOGINFO, "VIDEORENDER: selected renderer '{}' mode={} origin={}", selectedRendererId,
               VIDEOPLAYER::ToString(selection.selection), VIDEOPLAYER::ToString(selection.origin));
   else
     CLog::Log(LOGERROR,
-              "VIDEORENDER: selected renderer '{}' unavailable mode={} origin={} no fallback",
-              rendererId, VIDEOPLAYER::ToString(selection.selection),
-              VIDEOPLAYER::ToString(selection.origin));
+              "VIDEORENDER: renderer selection unavailable mode={} origin={} requested='{}'",
+              VIDEOPLAYER::ToString(selection.selection),
+              VIDEOPLAYER::ToString(selection.origin), requestedRendererId);
 
   return renderer;
 }
@@ -2546,10 +3443,18 @@ std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommand> CRenderManager::
   command.policy.execution = policy.execution;
   command.policy.safeFallbackExecution = policy.safeFallbackExecution;
   command.preparation = m_outputAdapterPreparation;
-  if (command.policy.outputEnvironment && command.preparation)
+
+  // GUI preparation is a bootstrap participant, not a consequence of an
+  // already-complete adapter tuple. HDR/HLG output needs the request before
+  // the backend can build and publish its GUI FBO/resource. SDR retains the
+  // ordinary direct GUI path and deliberately has no modern participant.
+  const auto guiEncoding = ResolveGuiCompositeEncoding(command.policy.desiredOutput);
+  if (!guiEncoding)
+    return std::nullopt;
+  if (*guiEncoding != GuiCompositeEncoding::SDR_DIRECT)
   {
-    command.guiPreparation = BuildGuiCompositePreparationRequest(
-        command.authorization, command.policy, *command.preparation);
+    command.guiPreparation =
+        BuildGuiCompositePreparationRequest(command.authorization, command.policy);
     if (!command.guiPreparation)
       return std::nullopt;
   }
@@ -4175,6 +5080,76 @@ bool CRenderManager::IsGuiLayer()
   return false;
 }
 
+bool CRenderManager::HandleRendererFrameRealizationResult(
+    const RendererFrameRealizationResult& result)
+{
+  if (!result.IsPreGpuFailure())
+    return false;
+
+  std::unique_lock lock(m_presentlock);
+
+  const RenderFrameHandle& handle = result.handle;
+  if (!handle.QueueIndexValid(m_QueueSize) || !handle.HasGeneration())
+  {
+    CLog::LogF(LOGERROR,
+               "FRAME-REALIZATION invalid failure result handle={} reason={}",
+               handle.ToString(), static_cast<int>(result.reason));
+    return false;
+  }
+
+  if (m_current != handle)
+  {
+    CLog::LogF(LOGDEBUG,
+               "FRAME-REALIZATION stale failure ignored handle={} current={} reason={}",
+               handle.ToString(), m_current.ToString(),
+               static_cast<int>(result.reason));
+    return false;
+  }
+
+  const auto current = GetSlotPresentation(handle, RenderSlotState::PRESENT_CURRENT);
+  if (!current.has_value() ||
+      current->identity.epoch != result.identity.epoch ||
+      current->identity.sequence != result.identity.sequence ||
+      current->identity.timelineGeneration != result.identity.timelineGeneration)
+  {
+    CLog::LogF(
+        LOGWARNING,
+        "FRAME-REALIZATION identity mismatch ignored handle={} resultIdentity={}:{}:{} reason={}",
+        handle.ToString(), result.identity.epoch, result.identity.sequence,
+        result.identity.timelineGeneration, static_cast<int>(result.reason));
+    return false;
+  }
+
+  if (m_backendHandles[handle.index] != handle)
+  {
+    CLog::LogF(
+        LOGERROR,
+        "FRAME-REALIZATION backend ownership mismatch handle={} backend={} reason={}",
+        handle.ToString(), m_backendHandles[handle.index].ToString(),
+        static_cast<int>(result.reason));
+    return false;
+  }
+
+  CLog::LogF(
+      LOGWARNING,
+      "FRAME-REALIZATION pre-GPU failure handle={} identity={}:{}:{} reason={} action=retire",
+      handle.ToString(), result.identity.epoch, result.identity.sequence,
+      result.identity.timelineGeneration, static_cast<int>(result.reason));
+
+  if (!RetirePresentationFrame(
+          *current, RendererRetirementReason::FRAME_REALIZATION_FAILED))
+  {
+    CLog::LogF(LOGERROR,
+               "FRAME-REALIZATION logical retirement failed handle={} reason={}",
+               handle.ToString(), static_cast<int>(result.reason));
+    return false;
+  }
+
+  m_presentstep = m_queued.empty() ? PRESENT_IDLE : PRESENT_READY;
+  m_presentevent.notifyAll();
+  return true;
+}
+
 /* simple present method */
 class CRenderManager::PresentationAuthorizationValidator final
   : public IRendererPresentationAuthorizationValidator
@@ -4216,15 +5191,21 @@ void CRenderManager::PresentSingle(const PresentationSnapshot& snapshot,
                                                          snapshot.current.handle,
                                                          m_pRenderer->GetRendererExecutionGeneration()};
   PresentationAuthorizationValidator validator(*this, authorization);
+  RendererFrameRealizationResult realization;
+
   if (snapshot.current.presentField == FS_BOT)
-    m_pRenderer->RenderUpdate(snapshot.current.handle, snapshot.past, clear,
-                              flags | RENDER_FLAG_BOT, alpha, authorization, validator);
+    realization = m_pRenderer->RenderUpdate(snapshot.current.handle, snapshot.past, clear,
+                                            flags | RENDER_FLAG_BOT, alpha, authorization,
+                                            validator);
   else if (snapshot.current.presentField == FS_TOP)
-    m_pRenderer->RenderUpdate(snapshot.current.handle, snapshot.past, clear,
-                              flags | RENDER_FLAG_TOP, alpha, authorization, validator);
+    realization = m_pRenderer->RenderUpdate(snapshot.current.handle, snapshot.past, clear,
+                                            flags | RENDER_FLAG_TOP, alpha, authorization,
+                                            validator);
   else
-    m_pRenderer->RenderUpdate(snapshot.current.handle, snapshot.past, clear, flags, alpha,
-                              authorization, validator);
+    realization = m_pRenderer->RenderUpdate(snapshot.current.handle, snapshot.past, clear, flags,
+                                            alpha, authorization, validator);
+
+  static_cast<void>(HandleRendererFrameRealizationResult(realization));
 }
 
 /* new simpler method of handling interlaced material, *
@@ -4238,28 +5219,32 @@ void CRenderManager::PresentFields(const PresentationSnapshot& snapshot,
                                                          snapshot.current.handle,
                                                          m_pRenderer->GetRendererExecutionGeneration()};
   PresentationAuthorizationValidator validator(*this, authorization);
+  RendererFrameRealizationResult realization;
+
   if (snapshot.step == PRESENT_FRAME)
   {
     if (snapshot.current.presentField == FS_BOT)
-      m_pRenderer->RenderUpdate(snapshot.current.handle, snapshot.past, clear,
-                                flags | RENDER_FLAG_BOT | RENDER_FLAG_FIELD0, alpha, authorization,
-                                validator);
+      realization = m_pRenderer->RenderUpdate(
+          snapshot.current.handle, snapshot.past, clear,
+          flags | RENDER_FLAG_BOT | RENDER_FLAG_FIELD0, alpha, authorization, validator);
     else
-      m_pRenderer->RenderUpdate(snapshot.current.handle, snapshot.past, clear,
-                                flags | RENDER_FLAG_TOP | RENDER_FLAG_FIELD0, alpha, authorization,
-                                validator);
+      realization = m_pRenderer->RenderUpdate(
+          snapshot.current.handle, snapshot.past, clear,
+          flags | RENDER_FLAG_TOP | RENDER_FLAG_FIELD0, alpha, authorization, validator);
   }
   else
   {
     if (snapshot.current.presentField == FS_TOP)
-      m_pRenderer->RenderUpdate(snapshot.current.handle, snapshot.past, clear,
-                                flags | RENDER_FLAG_BOT | RENDER_FLAG_FIELD1, alpha, authorization,
-                                validator);
+      realization = m_pRenderer->RenderUpdate(
+          snapshot.current.handle, snapshot.past, clear,
+          flags | RENDER_FLAG_BOT | RENDER_FLAG_FIELD1, alpha, authorization, validator);
     else
-      m_pRenderer->RenderUpdate(snapshot.current.handle, snapshot.past, clear,
-                                flags | RENDER_FLAG_TOP | RENDER_FLAG_FIELD1, alpha, authorization,
-                                validator);
+      realization = m_pRenderer->RenderUpdate(
+          snapshot.current.handle, snapshot.past, clear,
+          flags | RENDER_FLAG_TOP | RENDER_FLAG_FIELD1, alpha, authorization, validator);
   }
+
+  static_cast<void>(HandleRendererFrameRealizationResult(realization));
 }
 
 void CRenderManager::PresentBlend(const PresentationSnapshot& snapshot,
@@ -4271,22 +5256,34 @@ void CRenderManager::PresentBlend(const PresentationSnapshot& snapshot,
                                                          snapshot.current.handle,
                                                          m_pRenderer->GetRendererExecutionGeneration()};
   PresentationAuthorizationValidator validator(*this, authorization);
+  RendererFrameRealizationResult realization;
+
   if (snapshot.current.presentField == FS_BOT)
   {
-    m_pRenderer->RenderUpdate(snapshot.current.handle, snapshot.past, clear,
-                              flags | RENDER_FLAG_BOT | RENDER_FLAG_NOOSD, alpha, authorization,
-                              validator);
-    m_pRenderer->RenderUpdate(snapshot.current.handle, snapshot.past, false,
-                              flags | RENDER_FLAG_TOP, alpha / 2, authorization, validator);
+    realization = m_pRenderer->RenderUpdate(
+        snapshot.current.handle, snapshot.past, clear,
+        flags | RENDER_FLAG_BOT | RENDER_FLAG_NOOSD, alpha, authorization, validator);
+    if (HandleRendererFrameRealizationResult(realization))
+      return;
+
+    realization = m_pRenderer->RenderUpdate(snapshot.current.handle, snapshot.past, false,
+                                            flags | RENDER_FLAG_TOP, alpha / 2, authorization,
+                                            validator);
   }
   else
   {
-    m_pRenderer->RenderUpdate(snapshot.current.handle, snapshot.past, clear,
-                              flags | RENDER_FLAG_TOP | RENDER_FLAG_NOOSD, alpha, authorization,
-                              validator);
-    m_pRenderer->RenderUpdate(snapshot.current.handle, snapshot.past, false,
-                              flags | RENDER_FLAG_BOT, alpha / 2, authorization, validator);
+    realization = m_pRenderer->RenderUpdate(
+        snapshot.current.handle, snapshot.past, clear,
+        flags | RENDER_FLAG_TOP | RENDER_FLAG_NOOSD, alpha, authorization, validator);
+    if (HandleRendererFrameRealizationResult(realization))
+      return;
+
+    realization = m_pRenderer->RenderUpdate(snapshot.current.handle, snapshot.past, false,
+                                            flags | RENDER_FLAG_BOT, alpha / 2, authorization,
+                                            validator);
   }
+
+  static_cast<void>(HandleRendererFrameRealizationResult(realization));
 }
 
 void CRenderManager::UpdateLatencyTweak()
@@ -4443,6 +5440,7 @@ KODI::VIDEO::VideoColorPolicySnapshots CRenderManager::BuildColorPolicySnapshotC
       candidate.settings.rendererPreference = KODI::VIDEO::RendererPreference::DIRECT;
       break;
     case RENDER_METHOD_LIBPLACEBO:
+    case RENDER_METHOD_STANDALONE_LIBPLACEBO:
       candidate.settings.rendererPreference = KODI::VIDEO::RendererPreference::COLOR_PROCESSOR;
       break;
     case RENDER_METHOD_AUTO:
@@ -4523,10 +5521,33 @@ KODI::VIDEO::VideoColorPolicyResult CRenderManager::ResolveColorPolicy(const Vid
     ExecuteAuthorityRevocationFanoutUnlocked(*revocation);
     CLog::LogF(LOGDEBUG, "VIDEOCOLOR published {}", KODI::VIDEO::ToString(snapshots));
   }
-  const auto scanMode = (picture.iFlags & DVP_FLAG_INTERLACED)
-                            ? KODI::VIDEO::SourceScanMode::INTERLACED
-                            : KODI::VIDEO::SourceScanMode::PROGRESSIVE;
-  auto policy = KODI::VIDEO::ResolveVideoColorPolicy({picture.sourceColorState, scanMode},
+  const auto scanMode =
+      KODI::VIDEO::ResolveExecutionSourceScanMode(picture.executionScanState);
+
+  if (!scanMode)
+  {
+    KODI::VIDEO::VideoColorPolicyResult policy;
+    const bool structurallyValid = picture.executionScanState.IsStructurallyValid();
+
+    policy.disposition = structurallyValid
+                             ? KODI::VIDEO::PolicyDisposition::UNSUPPORTED
+                             : KODI::VIDEO::PolicyDisposition::INVALID_INPUT;
+    policy.execution = KODI::VIDEO::ColorExecutionDisposition::REJECT;
+    policy.safeFallbackExecution = KODI::VIDEO::SafeFallbackExecution::NONE;
+    policy.reason = structurallyValid
+                        ? KODI::VIDEO::PolicyReason::UNKNOWN_SOURCE
+                        : KODI::VIDEO::PolicyReason::INVALID_SOURCE;
+    policy.rendererGeneration = snapshots.renderer.generation;
+    policy.displayGeneration = snapshots.display.generation;
+    policy.settingsGeneration = snapshots.settings.generation;
+
+    if (snapshots.hasOutputEnvironment)
+      policy.outputEnvironment = snapshots.outputEnvironment;
+
+    return policy;
+  }
+
+  auto policy = KODI::VIDEO::ResolveVideoColorPolicy({picture.sourceColorState, *scanMode},
                                                        snapshots.renderer, snapshots.display,
                                                        snapshots.settings);
   if (snapshots.hasOutputEnvironment)
@@ -4676,6 +5697,9 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
     const KODI::VIDEO::VideoColorPolicyResult& colorPolicy)
 {
   std::unique_lock lock(m_presentlock);
+
+  const auto executionScanMode =
+      KODI::VIDEO::ResolveExecutionSourceScanMode(picture.executionScanState);
 
   auto colorTransport =
       KODI::VIDEO::ColorPolicyTransportStatus::INVALID_SEMANTIC_DISPOSITION;
@@ -4857,6 +5881,9 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
     return rejectSubmission(PictureSubmissionResult::STALE_COLOR_POLICY);
   }
 
+  if (!executionScanMode)
+    return rejectSubmission(PictureSubmissionResult::COLOR_POLICY_REJECTED);
+
   colorTransport = KODI::VIDEO::ValidateColorPolicyTransport(picture.sourceColorState, colorPolicy);
   if (colorTransport == KODI::VIDEO::ColorPolicyTransportStatus::VALID_REJECT)
   {
@@ -4913,9 +5940,7 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
         0,
         submittingFrame.colorPolicy.displayGeneration,
         submittingFrame.colorPolicy.settingsGeneration,
-        (picture.iFlags & DVP_FLAG_INTERLACED)
-            ? KODI::VIDEO::SourceScanMode::INTERLACED
-            : KODI::VIDEO::SourceScanMode::PROGRESSIVE,
+        *executionScanMode,
         {submittingFrame.sourceColorState.layout.cropLeft,
          submittingFrame.sourceColorState.layout.cropTop,
          submittingFrame.sourceColorState.layout.cropRight,
@@ -4939,9 +5964,7 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
             0,
             submittingFrame.colorPolicy.displayGeneration,
             submittingFrame.colorPolicy.settingsGeneration,
-            (picture.iFlags & DVP_FLAG_INTERLACED)
-                ? KODI::VIDEO::SourceScanMode::INTERLACED
-                : KODI::VIDEO::SourceScanMode::PROGRESSIVE,
+            *executionScanMode,
             {submittingFrame.sourceColorState.layout.cropLeft,
              submittingFrame.sourceColorState.layout.cropTop,
              submittingFrame.sourceColorState.layout.cropRight,
@@ -5282,6 +6305,67 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
           presentmethod = PRESENT_METHOD_BOB;
       }
     }
+  }
+
+  KODI::VIDEO::VideoScanDeinterlaceIntent scanIntent{
+      KODI::VIDEO::VideoScanDeinterlaceIntent::OTHER};
+
+  if (deintMethod == VS_INTERLACEMETHOD_NONE)
+    scanIntent = KODI::VIDEO::VideoScanDeinterlaceIntent::NONE;
+  else if (deintMethod == VS_INTERLACEMETHOD_RENDER_BLEND)
+    scanIntent =
+        KODI::VIDEO::VideoScanDeinterlaceIntent::RENDER_BLEND;
+  else if (deintMethod == VS_INTERLACEMETHOD_RENDER_BOB)
+    scanIntent =
+        KODI::VIDEO::VideoScanDeinterlaceIntent::RENDER_BOB;
+
+  const auto executionScanForPolicy =
+      picture.executionScanState.ToPolicyScanState();
+
+  const auto scanDecision =
+      KODI::VIDEO::ResolveVideoScanPresentationPolicy(
+          executionScanForPolicy, scanIntent, wantsDoublePass);
+
+  const auto authoritativeField =
+      scanDecision.IsResolved()
+          ? scanDecision.field
+          : KODI::VIDEO::VideoScanPresentationField::NONE;
+
+  const auto authoritativeMethod =
+      scanDecision.IsResolved()
+          ? scanDecision.method
+          : KODI::VIDEO::VideoScanPresentationMethod::SINGLE;
+
+  switch (authoritativeField)
+  {
+    case KODI::VIDEO::VideoScanPresentationField::TOP:
+      displayField = FS_TOP;
+      break;
+
+    case KODI::VIDEO::VideoScanPresentationField::BOTTOM:
+      displayField = FS_BOT;
+      break;
+
+    case KODI::VIDEO::VideoScanPresentationField::NONE:
+    default:
+      displayField = FS_NONE;
+      break;
+  }
+
+  switch (authoritativeMethod)
+  {
+    case KODI::VIDEO::VideoScanPresentationMethod::BOB:
+      presentmethod = PRESENT_METHOD_BOB;
+      break;
+
+    case KODI::VIDEO::VideoScanPresentationMethod::BLEND:
+      presentmethod = PRESENT_METHOD_BLEND;
+      break;
+
+    case KODI::VIDEO::VideoScanPresentationMethod::SINGLE:
+    default:
+      presentmethod = PRESENT_METHOD_SINGLE;
+      break;
   }
 
   if (request == PresentationRequestType::RECOVERY)
@@ -6356,11 +7440,13 @@ CRenderManager::SchedulerApplicationResult CRenderManager::ApplyValidatedSchedul
       {
         auto update = *command;
         update.authorization = stable->authorization;
-        if (update.policy.outputEnvironment && update.preparation)
-          update.guiPreparation = BuildGuiCompositePreparationRequest(
-              update.authorization, update.policy, *update.preparation);
-        if (!update.guiPreparation && update.policy.outputEnvironment && update.preparation)
-          return SchedulerApplicationResult::TRANSITION_REJECTED;
+        if (update.guiPreparation)
+        {
+          update.guiPreparation =
+              BuildGuiCompositePreparationRequest(update.authorization, update.policy);
+          if (!update.guiPreparation)
+            return SchedulerApplicationResult::TRANSITION_REJECTED;
+        }
         if (publishedOutputCommand)
           *publishedOutputCommand = PublishOutputShadowCommandAndCopyLocked(update);
         else
@@ -7218,6 +8304,8 @@ const char* CRenderManager::RetirementReasonName(RendererRetirementReason reason
       return "submission overtaken";
     case RendererRetirementReason::PRESENTATION_SUPERSEDED:
       return "presentation superseded";
+    case RendererRetirementReason::FRAME_REALIZATION_FAILED:
+      return "frame realization failed";
     case RendererRetirementReason::SCHEDULER_DROPPED:
       return "scheduler dropped";
     case RendererRetirementReason::BUFFER_STARVATION:
@@ -8089,14 +9177,61 @@ CRenderManager::ContainOwnershipCorruption(
   return revocation;
 }
 
-bool CRenderManager::ReleaseRetiringFrame(const PresentationFrame& frame)
+bool CRenderManager::ReleaseRetiringFrame(const PresentationFrame& frame,
+                                                const char* source)
 {
   const RenderFrameHandle& handle = frame.handle;
+
+  const auto logTerminalizationFailure =
+      [&](const char* detail)
+      {
+        const bool slotIndexValid =
+            handle.index >= 0 &&
+            static_cast<size_t>(handle.index) < m_slots.size();
+        const bool backendIndexValid =
+            handle.QueueIndexValid(m_QueueSize);
+
+        const RenderSlotRecord* slot =
+            slotIndexValid ? &m_slots[handle.index] : nullptr;
+        const bool presentationPresent =
+            slot && slot->presentation.has_value();
+        const bool presentationMatch =
+            presentationPresent && slot->presentation->handle == handle;
+        const bool backendMatch =
+            backendIndexValid && m_backendHandles[handle.index] == handle;
+        const bool queuedMember =
+            std::find(m_queued.begin(), m_queued.end(), handle) != m_queued.end();
+        const bool currentMatch = m_current == handle;
+        const bool pastMatch = m_past == handle;
+
+        CLog::Log(
+            LOGERROR,
+            "FRAMEOWNER rm-terminalization failure source={} detail={} "
+            "handle={} slotIndexValid={} state={} presentationPresent={} "
+            "presentationMatch={} backendIndex={} backendGeneration={} "
+            "backendMatch={} notificationPending={} "
+            "physicallyCompletedGeneration={} submissionDisposition={} "
+            "queuedMember={} currentMatch={} pastMatch={}",
+            source ? source : "unspecified", detail, handle.ToString(),
+            slotIndexValid,
+            slot ? RenderSlotStateName(slot->state) : "OUT_OF_RANGE",
+            presentationPresent, presentationMatch,
+            backendIndexValid ? m_backendHandles[handle.index].index : -1,
+            backendIndexValid ? m_backendHandles[handle.index].generation : 0,
+            backendMatch,
+            slot ? slot->retirementNotificationPending : false,
+            slot ? slot->physicallyCompletedGeneration : 0,
+            presentationPresent
+                ? static_cast<int>(slot->presentation->submissionDisposition)
+                : -1,
+            queuedMember, currentMatch, pastMatch);
+      };
 
   if (!handle.QueueIndexValid(m_QueueSize) || !handle.HasGeneration())
   {
     CLog::LogF(LOGERROR, "SLOTREGISTRY terminal release rejected invalid frame={}",
                frame.ToString());
+    logTerminalizationFailure("invalid-handle");
     return false;
   }
 
@@ -8106,6 +9241,7 @@ bool CRenderManager::ReleaseRetiringFrame(const PresentationFrame& frame)
   if (validation != RenderSlotTransitionResult::SUCCESS)
   {
     CLog::LogF(LOGERROR, "SLOTREGISTRY terminal release refused frame={}", frame.ToString());
+    logTerminalizationFailure("transition-validation");
     return false;
   }
 
@@ -8115,6 +9251,7 @@ bool CRenderManager::ReleaseRetiringFrame(const PresentationFrame& frame)
                "SLOTREGISTRY terminal release backend mismatch slot={} incoming={} backend={}",
                handle.index, handle.ToString(),
                m_backendHandles[handle.index].ToString());
+    logTerminalizationFailure("backend-handle-mismatch");
     return false;
   }
 
@@ -8124,6 +9261,7 @@ bool CRenderManager::ReleaseRetiringFrame(const PresentationFrame& frame)
     CLog::LogF(LOGERROR,
                "SLOTREGISTRY terminal release still has presentation membership frame={}",
                frame.ToString());
+    logTerminalizationFailure("presentation-membership");
     return false;
   }
 
@@ -8142,7 +9280,10 @@ bool CRenderManager::ReleaseRetiringFrame(const PresentationFrame& frame)
   LogFrameTransition("RETIRING", "FREE", frame);
 
   if (!ValidateOwnershipState("terminal release after physical completion"))
+  {
+    logTerminalizationFailure("post-commit-ownership-validation");
     return false;
+  }
 
   // Wake producers only after the exact terminal transaction has committed.
   m_presentevent.notifyAll();
@@ -8290,18 +9431,35 @@ void CRenderManager::DeliverRendererRetirementNotifications(
   if (!renderer)
     return;
 
+  struct RendererRetirementAcknowledgement
+  {
+    RendererRetirementNotification notification;
+    RendererRetirementNotificationStatus status{
+        RendererRetirementNotificationStatus::BACKEND_ERROR};
+  };
+
+  std::vector<RendererRetirementAcknowledgement> acknowledgements;
+  acknowledgements.reserve(notifications.size());
+
   // External renderer operation. The caller protects renderer lifetime,
   // while no RenderManager state, presentation, or data lock is held.
   for (const RendererRetirementNotification& notification : notifications)
-    renderer->RetireFrame(notification.frame.handle, notification.reason);
+  {
+    acknowledgements.push_back(
+        {notification,
+         renderer->RetireFrame(notification.frame.handle, notification.reason)});
+  }
 
-  if (notifications.empty())
+  if (acknowledgements.empty())
     return;
 
   std::unique_lock presentLock(m_presentlock);
 
-  for (const RendererRetirementNotification& notification : notifications)
+  for (const RendererRetirementAcknowledgement& acknowledgement :
+       acknowledgements)
   {
+    const RendererRetirementNotification& notification =
+        acknowledgement.notification;
     const RenderFrameHandle& handle = notification.frame.handle;
     const auto current =
         GetSlotPresentation(handle, RenderSlotState::RETIRING);
@@ -8314,9 +9472,11 @@ void CRenderManager::DeliverRendererRetirementNotifications(
             notification.frame.identity.timelineGeneration ||
         m_backendHandles[handle.index] != handle)
     {
-      CLog::LogF(LOGDEBUG,
-                 "FRAMEOWNER ignoring stale renderer retirement acknowledgement handle={}",
-                 handle.ToString());
+      CLog::LogF(
+          LOGDEBUG,
+          "FRAMEOWNER ignoring stale renderer retirement acknowledgement "
+          "handle={} acknowledgement={}",
+          handle.ToString(), static_cast<int>(acknowledgement.status));
       continue;
     }
 
@@ -8328,26 +9488,49 @@ void CRenderManager::DeliverRendererRetirementNotifications(
       continue;
     }
 
+    const bool acknowledged =
+        acknowledgement.status ==
+            RendererRetirementNotificationStatus::ACCEPTED ||
+        acknowledgement.status ==
+            RendererRetirementNotificationStatus::ALREADY_RETIRING;
+
+    if (!acknowledged)
+    {
+      CLog::LogF(
+          LOGWARNING,
+          "FRAMEOWNER renderer retirement NOT acknowledged "
+          "handle={} reason={} acknowledgement={} pending=yes",
+          handle.ToString(), RetirementReasonName(notification.reason),
+          static_cast<int>(acknowledgement.status));
+      continue;
+    }
+
     slot.retirementNotificationPending = false;
 
-    CLog::LogF(LOGDEBUG,
-               "FRAMEOWNER renderer retirement notified handle={} reason={}",
-               handle.ToString(),
-               RetirementReasonName(notification.reason));
+    CLog::LogF(
+        LOGDEBUG,
+        "FRAMEOWNER renderer retirement acknowledged "
+        "handle={} reason={} acknowledgement={} pending=no",
+        handle.ToString(), RetirementReasonName(notification.reason),
+        static_cast<int>(acknowledgement.status));
 
     if (current->submissionDisposition ==
             RendererSubmissionDisposition::CALLER_RETAINED ||
         slot.physicallyCompletedGeneration == handle.generation)
     {
-      CLog::Log(LOGDEBUG,
-                "COLOR-RETIRE handle={} identity={}:{}:{} requested=yes "
-                "rendererRelease=not-required backendComplete=yes retained=none final=yes",
-                handle.ToString(),
-                current->identity.epoch,
-                current->identity.sequence,
-                current->identity.timelineGeneration);
-
-      ReleaseRetiringFrame(*current);
+      const bool terminalized =
+          ReleaseRetiringFrame(*current, "retirement-notification-ack");
+      CLog::Log(
+          terminalized ? LOGDEBUG : LOGERROR,
+          "COLOR-RETIRE handle={} identity={}:{}:{} requested=yes "
+          "backendReleaseResult=NOT_REQUIRED rmTerminalization={} "
+          "retained={} final={}",
+          handle.ToString(), current->identity.epoch,
+          current->identity.sequence,
+          current->identity.timelineGeneration,
+          terminalized ? "SUCCESS" : "FAILURE",
+          terminalized ? "none" : "render-manager",
+          terminalized ? "yes" : "no");
     }
   }
 }
@@ -8422,16 +9605,18 @@ void CRenderManager::CompleteRetiringFramesFromFlushResult(
       continue;
     }
 
-    CLog::LogF(
-        LOGDEBUG,
-        "FLUSHRECONCILE completed RETIRING frame={} ownership={}",
+    const bool terminalized =
+        ReleaseRetiringFrame(retiringFrame, "flush-reconcile-complete");
+    CLog::Log(
+        terminalized ? LOGDEBUG : LOGERROR,
+        "FLUSHRECONCILE terminal RETIRING frame={} ownership={} "
+        "rmTerminalization={}",
         retiringFrame.ToString(),
         retiringFrame.submissionDisposition ==
                 RendererSubmissionDisposition::BACKEND_RETAINED
             ? "backend-retained"
-            : "caller-retained");
-
-    ReleaseRetiringFrame(retiringFrame);
+            : "caller-retained",
+        terminalized ? "SUCCESS" : "FAILURE");
   }
 }
 

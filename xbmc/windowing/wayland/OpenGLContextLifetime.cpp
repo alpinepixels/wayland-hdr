@@ -24,6 +24,10 @@ struct OpenGLContextLifetimeStateRecord
   EGLContext context{EGL_NO_CONTEXT};
   uint64_t nextRegistration{};
   std::unordered_map<uint64_t, std::weak_ptr<IOpenGLContextRetirementObserver>> observers;
+  // Once an exact observer reports unresolved physical work, context lifetime
+  // authority retains it strongly until a later exact retirement retry proves
+  // quiescence. Registration reset must not revoke this physical safety hold.
+  std::unordered_map<uint64_t, std::shared_ptr<IOpenGLContextRetirementObserver>> heldObservers;
 };
 
 OpenGLContextLifetimeLease::OpenGLContextLifetimeLease(
@@ -170,57 +174,216 @@ OpenGLContextRetirementObserverRegistration COpenGLContextLifetime::RegisterReti
   return {m_state, registration};
 }
 
-std::vector<OpenGLContextRetirementResult> COpenGLContextLifetime::RetireCurrent()
+OpenGLContextObserverRetentionResult COpenGLContextLifetime::RetainRetirementObserver(
+    uint64_t expectedGeneration,
+    std::shared_ptr<IOpenGLContextRetirementObserver> observer)
 {
-  std::vector<std::shared_ptr<IOpenGLContextRetirementObserver>> observers;
+  if (!observer)
+  {
+    return {expectedGeneration, 0, OpenGLContextObserverRetentionStatus::INVALID_OBSERVER};
+  }
+
+  std::scoped_lock lock(m_state->mutex);
+
+  if (expectedGeneration == 0 || m_state->generation != expectedGeneration)
+  {
+    return {m_state->generation, 0, OpenGLContextObserverRetentionStatus::STALE_GENERATION};
+  }
+
+  if (m_state->state != OpenGLContextLifetimeState::CURRENT &&
+      m_state->state != OpenGLContextLifetimeState::RETIRING)
+  {
+    return {m_state->generation, 0, OpenGLContextObserverRetentionStatus::WRONG_STATE};
+  }
+
+  if (m_api.currentDisplay == nullptr || m_api.currentContext == nullptr ||
+      m_api.currentDisplay() != m_state->display || m_api.currentContext() != m_state->context)
+  {
+    return {m_state->generation, 0, OpenGLContextObserverRetentionStatus::CONTEXT_UNAVAILABLE};
+  }
+
+  for (const auto& [retentionId, retained] : m_state->heldObservers)
+  {
+    if (retained.get() == observer.get())
+    {
+      return {m_state->generation, retentionId,
+              OpenGLContextObserverRetentionStatus::ALREADY_RETAINED};
+    }
+  }
+
+  uint64_t retentionId{};
+  for (auto it = m_state->observers.begin(); it != m_state->observers.end();)
+  {
+    if (const auto registered = it->second.lock())
+    {
+      if (registered.get() == observer.get())
+      {
+        retentionId = it->first;
+        break;
+      }
+      ++it;
+    }
+    else
+    {
+      it = m_state->observers.erase(it);
+    }
+  }
+
+  if (retentionId == 0)
+  {
+    if (m_state->nextRegistration == std::numeric_limits<uint64_t>::max())
+    {
+      return {m_state->generation, 0, OpenGLContextObserverRetentionStatus::ID_EXHAUSTED};
+    }
+
+    retentionId = ++m_state->nextRegistration;
+    m_state->observers.emplace(retentionId, observer);
+  }
+
+  const auto [it, inserted] = m_state->heldObservers.emplace(retentionId, std::move(observer));
+  if (!inserted)
+  {
+    return {m_state->generation, retentionId,
+            it->second ? OpenGLContextObserverRetentionStatus::ALREADY_RETAINED
+                       : OpenGLContextObserverRetentionStatus::CONTEXT_UNAVAILABLE};
+  }
+
+  return {m_state->generation, retentionId, OpenGLContextObserverRetentionStatus::RETAINED};
+}
+
+OpenGLContextRetirementSummary COpenGLContextLifetime::RetireCurrent()
+{
+  struct ObserverCall
+  {
+    uint64_t registration{};
+    std::shared_ptr<IOpenGLContextRetirementObserver> observer;
+  };
+
+  std::vector<ObserverCall> observers;
   uint64_t generation{};
+  bool retryingHeldRetirement{false};
+
   {
     std::scoped_lock lock(m_state->mutex);
-    if (m_state->state != OpenGLContextLifetimeState::CURRENT ||
+    if ((m_state->state != OpenGLContextLifetimeState::CURRENT &&
+         m_state->state != OpenGLContextLifetimeState::RETIRING) ||
         m_api.currentDisplay == nullptr || m_api.currentContext == nullptr ||
         m_api.currentDisplay() != m_state->display || m_api.currentContext() != m_state->context)
     {
-      return {};
+      return {m_state->generation, OpenGLContextRetirementStatus::FAILURE, {}};
     }
 
-    m_state->state = OpenGLContextLifetimeState::RETIRING;
     generation = m_state->generation;
-    for (auto it = m_state->observers.begin(); it != m_state->observers.end();)
+    retryingHeldRetirement = m_state->state == OpenGLContextLifetimeState::RETIRING;
+    m_state->state = OpenGLContextLifetimeState::RETIRING;
+
+    if (retryingHeldRetirement)
     {
-      if (const auto observer = it->second.lock())
+      observers.reserve(m_state->heldObservers.size());
+      for (const auto& [registration, observer] : m_state->heldObservers)
+        observers.push_back({registration, observer});
+    }
+    else
+    {
+      observers.reserve(m_state->observers.size());
+      for (auto it = m_state->observers.begin(); it != m_state->observers.end();)
       {
-        observers.emplace_back(observer);
-        ++it;
+        if (const auto observer = it->second.lock())
+        {
+          observers.push_back({it->first, std::move(observer)});
+          ++it;
+        }
+        else
+        {
+          it = m_state->observers.erase(it);
+        }
       }
-      else
+
+      for (const auto& [retentionId, observer] : m_state->heldObservers)
       {
-        it = m_state->observers.erase(it);
+        bool alreadyScheduled{false};
+        for (const auto& scheduled : observers)
+        {
+          if (scheduled.registration == retentionId)
+          {
+            alreadyScheduled = true;
+            break;
+          }
+        }
+
+        if (!alreadyScheduled)
+          observers.push_back({retentionId, observer});
       }
     }
   }
 
   const OpenGLContextLifetimeLease lease{m_state, generation};
-  std::vector<OpenGLContextRetirementResult> results;
-  results.reserve(observers.size());
-  for (const auto& observer : observers)
+  OpenGLContextRetirementSummary summary;
+  summary.contextGeneration = generation;
+  summary.status = OpenGLContextRetirementStatus::QUIESCENT;
+  summary.results.reserve(observers.size());
+
+  std::unordered_map<uint64_t, std::shared_ptr<IOpenGLContextRetirementObserver>> nextHeld;
+  bool failed{false};
+
+  for (const auto& call : observers)
   {
-    auto result = observer->OnOpenGLContextRetiring(lease);
+    auto result = call.observer->OnOpenGLContextRetiring(lease);
     if (!result.IsExactFor(lease))
       result = {generation, OpenGLContextRetirementDisposition::FAILURE};
-    results.emplace_back(result);
+
+    summary.results.emplace_back(result);
+
+    switch (result.disposition)
+    {
+      case OpenGLContextRetirementDisposition::QUIESCENT:
+      case OpenGLContextRetirementDisposition::STALE:
+        break;
+      case OpenGLContextRetirementDisposition::PENDING_PHYSICAL_COMPLETION:
+      case OpenGLContextRetirementDisposition::CONTAINED:
+        nextHeld.emplace(call.registration, call.observer);
+        break;
+      case OpenGLContextRetirementDisposition::FAILURE:
+      case OpenGLContextRetirementDisposition::BACKEND_LOST:
+        nextHeld.emplace(call.registration, call.observer);
+        failed = true;
+        break;
+    }
   }
 
   {
     std::scoped_lock lock(m_state->mutex);
-    if (m_state->generation == generation && m_state->state == OpenGLContextLifetimeState::RETIRING)
+    if (m_state->generation != generation ||
+        m_state->state != OpenGLContextLifetimeState::RETIRING ||
+        m_api.currentDisplay == nullptr || m_api.currentContext == nullptr ||
+        m_api.currentDisplay() != m_state->display || m_api.currentContext() != m_state->context)
     {
-      m_state->state = OpenGLContextLifetimeState::INACTIVE;
-      m_state->generation = 0;
-      m_state->display = EGL_NO_DISPLAY;
-      m_state->context = EGL_NO_CONTEXT;
+      summary.status = OpenGLContextRetirementStatus::FAILURE;
+      return summary;
     }
+
+    m_state->heldObservers = std::move(nextHeld);
+
+    if (failed)
+    {
+      summary.status = OpenGLContextRetirementStatus::FAILURE;
+      return summary;
+    }
+
+    if (!m_state->heldObservers.empty())
+    {
+      summary.status = OpenGLContextRetirementStatus::HELD;
+      return summary;
+    }
+
+    m_state->state = OpenGLContextLifetimeState::INACTIVE;
+    m_state->generation = 0;
+    m_state->display = EGL_NO_DISPLAY;
+    m_state->context = EGL_NO_CONTEXT;
   }
-  return results;
+
+  summary.status = OpenGLContextRetirementStatus::QUIESCENT;
+  return summary;
 }
 
 void COpenGLContextLifetime::Unregister(uint64_t registration)

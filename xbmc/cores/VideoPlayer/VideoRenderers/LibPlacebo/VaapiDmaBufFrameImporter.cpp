@@ -10,9 +10,11 @@
 #include "utils/log.h"
 
 #include <array>
+#include <chrono>
 #include <utility>
 
 #include <drm_fourcc.h>
+#include <sys/stat.h>
 #include <va/va_drmcommon.h>
 
 namespace KODI::VIDEO::LIBPLACEBO
@@ -83,7 +85,7 @@ bool IsSupportedPacking(const VideoSourceLayout& layout, bool p010)
 
 VaapiDmaBufExportResult ExportFailure(LibplaceboOperationStatus status)
 {
-  return {status, std::nullopt, std::nullopt, {}, {}};
+  return {status, std::nullopt, std::nullopt, {}, {}, {}};
 }
 } // namespace
 
@@ -94,6 +96,14 @@ CVaapiDmaBufExportAdapter::CVaapiDmaBufExportAdapter()
 
 CVaapiDmaBufExportAdapter::CVaapiDmaBufExportAdapter(VaapiDmaBufExportApi api) : m_api(api)
 {
+}
+
+uint64_t CVaapiDmaBufExportAdapter::NextExportSequence()
+{
+  const uint64_t sequence = m_nextExportSequence++;
+  if (m_nextExportSequence == 0)
+    m_nextExportSequence = 1;
+  return sequence == 0 ? m_nextExportSequence++ : sequence;
 }
 
 LibplaceboFrameImportAdmission CVaapiDmaBufExportAdapter::CanExport(
@@ -120,6 +130,12 @@ VaapiDmaBufExportResult CVaapiDmaBufExportAdapter::Export(CVideoBuffer& buffer,
   auto* picture = dynamic_cast<VAAPI::CVaapiRenderPicture*>(&buffer);
   if (picture == nullptr || CanExport(picture, layout) != LibplaceboFrameImportAdmission::ACCEPTED)
     return ExportFailure(LibplaceboOperationStatus::UNSUPPORTED_SOURCE_RESOURCE);
+
+  const ExternalImageExportIdentity exportIdentity{
+      NextExportSequence(), static_cast<uint64_t>(picture->procPic.videoSurface)};
+  CLog::Log(LOGDEBUG,
+            "STANDALONE-LIBPLACEBO VAAPI DMA-BUF export begin sequence={} surface={}",
+            exportIdentity.sequence, exportIdentity.sourceResourceId);
 
   // This is the decoder-surface reuse barrier. It moves into the returned
   // lifetime only after the complete descriptor has been imported.
@@ -150,6 +166,18 @@ VaapiDmaBufExportResult CVaapiDmaBufExportAdapter::Export(CVideoBuffer& buffer,
                               ? ExternalImageModifier::ImplicitOrUnknown()
                               : ExternalImageModifier::Explicit(vaObject.drm_format_modifier);
     descriptor.objects.emplace_back(ExternalImageHandle{vaObject.fd}, vaObject.size, modifier);
+
+    struct stat objectStat
+    {
+    };
+    const int statResult = fstat(vaObject.fd, &objectStat);
+    CLog::Log(LOGDEBUG,
+              "STANDALONE-LIBPLACEBO VAAPI DMA-BUF export object sequence={} surface={} "
+              "object={} fd={} size={} modifier={:016x} fstat={} stDev={} stIno={}",
+              exportIdentity.sequence, exportIdentity.sourceResourceId, object, vaObject.fd,
+              vaObject.size, vaObject.drm_format_modifier, statResult,
+              statResult == 0 ? static_cast<uint64_t>(objectStat.st_dev) : 0,
+              statResult == 0 ? static_cast<uint64_t>(objectStat.st_ino) : 0);
   }
   for (const auto& object : descriptor.objects)
   {
@@ -157,7 +185,16 @@ VaapiDmaBufExportResult CVaapiDmaBufExportAdapter::Export(CVideoBuffer& buffer,
       return ExportFailure(LibplaceboOperationStatus::MALFORMED_EXTERNAL_DESCRIPTOR);
   }
 
+  const auto syncStart = std::chrono::steady_clock::now();
   const VAStatus syncStatus = m_api.syncSurface(picture->vadsp, picture->procPic.videoSurface);
+  const auto syncElapsedNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                 std::chrono::steady_clock::now() - syncStart)
+                                 .count();
+  CLog::Log(LOGDEBUG,
+            "STANDALONE-LIBPLACEBO VAAPI DMA-BUF sync sequence={} surface={} "
+            "status={} elapsedNs={}",
+            exportIdentity.sequence, exportIdentity.sourceResourceId,
+            static_cast<int>(syncStatus), syncElapsedNs);
   if (syncStatus != VA_STATUS_SUCCESS)
     return ExportFailure(LibplaceboOperationStatus::EXTERNAL_SYNC_FAILED);
 
@@ -259,8 +296,7 @@ VaapiDmaBufExportResult CVaapiDmaBufExportAdapter::Export(CVideoBuffer& buffer,
     return ExportFailure(LibplaceboOperationStatus::INCOMPATIBLE_EXTERNAL_DEVICE_DOMAIN);
   }
 
-  return {LibplaceboOperationStatus::SUCCESS, std::move(descriptor), std::move(importedLayout),
-          decodeDomain, std::move(lifetime)};
+  return {LibplaceboOperationStatus::SUCCESS, std::move(descriptor), std::move(importedLayout), decodeDomain, std::move(lifetime), exportIdentity};
 }
 
 CVaapiDmaBufFrameImporter::CVaapiDmaBufFrameImporter(
@@ -341,7 +377,7 @@ LibplaceboFrameImportResult CVaapiDmaBufFrameImporter::Import(
   LibplaceboDmaBufImportRequest directRequest{
       &*exported.descriptor, request.resource, request.expectedExecutionContext,
       liveBackend,           executionLease,   importDomain,
-      *exported.layout};
+      *exported.layout,      exported.exportIdentity};
   auto direct = m_importer.Import(directRequest);
   if (direct.status != LibplaceboOperationStatus::SUCCESS || !direct.imported)
     return {direct.status, std::nullopt};

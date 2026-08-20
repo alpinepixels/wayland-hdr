@@ -41,7 +41,10 @@ public:
                                                const VideoSourceLayout& layout) override;
 
 private:
+  [[nodiscard]] uint64_t NextExportSequence();
+
   VaapiDmaBufExportApi m_api;
+  uint64_t m_nextExportSequence{1};
 };
 
 } // namespace KODI::VIDEO::LIBPLACEBO

@@ -171,6 +171,38 @@ TEST(TestVideoOutputContractBuilder, QualifiedSurfaceEncodingComesOnlyFromOutput
   EXPECT_FALSE(ResolveQualifiedOutputSurfaceEncoding(invalid));
 }
 
+TEST(TestVideoOutputContractBuilder, GuiEncodingComesOnlyFromOutputContract)
+{
+  EXPECT_EQ(ResolveGuiCompositeEncoding(PqPolicy().desiredOutput),
+            GuiCompositeEncoding::SDR_IN_PQ);
+  EXPECT_EQ(ResolveGuiCompositeEncoding(HlgPolicy().desiredOutput),
+            GuiCompositeEncoding::SDR_IN_HLG);
+  EXPECT_EQ(ResolveGuiCompositeEncoding(SdrPolicy().desiredOutput),
+            GuiCompositeEncoding::SDR_DIRECT);
+
+  auto invalid = PqPolicy().desiredOutput;
+  invalid.mode = VideoOutputMode::HDR_HLG;
+  EXPECT_FALSE(ResolveGuiCompositeEncoding(invalid));
+}
+
+TEST(TestVideoOutputContractBuilder, ModernGuiBootstrapDoesNotRequirePreparedGuiResource)
+{
+  auto policy = PqPolicy();
+  policy.outputEnvironment = AuthoritativeEnvironment();
+
+  const auto request = BuildGuiCompositePreparationRequest(Authorization(), policy);
+  ASSERT_TRUE(request);
+  EXPECT_EQ(request->contract.encoding, GuiCompositeEncoding::SDR_IN_PQ);
+  EXPECT_EQ(request->contract.range, OutputColorRange::LIMITED);
+  EXPECT_FLOAT_EQ(request->contract.sdrReferenceWhiteNits, 250.0F);
+  EXPECT_EQ(request->environment.displayGeneration, 12U);
+  EXPECT_EQ(request->environment.settingsGeneration, 13U);
+
+  auto sdr = SdrPolicy();
+  sdr.outputEnvironment = AuthoritativeEnvironment();
+  EXPECT_FALSE(BuildGuiCompositePreparationRequest(Authorization(), sdr));
+}
+
 TEST(TestVideoOutputContractBuilder,
      QualifiedOutputAuthorityIgnoresFrameExecutionButNotContractFacts)
 {

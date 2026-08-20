@@ -919,6 +919,16 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::GetPicture(VideoPicture* pVideoPi
   {
     av_frame_unref(m_pFrame);
     av_frame_move_ref(m_pFrame, m_pDecodedFrame);
+
+    CLog::Log(
+        LOGINFO,
+        "Q2A3-SCAN RAW-FFMPEG pts={} flags=0x{:x} interlaced={} topFirst={} repeatPict={}",
+        m_pFrame->best_effort_timestamp,
+        static_cast<unsigned int>(m_pFrame->flags),
+        (m_pFrame->flags & AV_FRAME_FLAG_INTERLACED) != 0,
+        (m_pFrame->flags & AV_FRAME_FLAG_TOP_FIELD_FIRST) != 0,
+        m_pFrame->repeat_pict);
+
     CDVDVideoCodec::VCReturn ret = m_pHardware->Decode(m_pCodecContext, m_pFrame);
     if (ret == VC_FLUSHED)
     {
@@ -1146,6 +1156,26 @@ bool CDVDVideoCodecFFmpeg::GetPictureCommon(VideoPicture* pVideoPicture)
   pVideoPicture->iFlags |= m_pFrame->flags & AV_FRAME_FLAG_INTERLACED ? DVP_FLAG_INTERLACED : 0;
   pVideoPicture->iFlags |=
       m_pFrame->flags & AV_FRAME_FLAG_TOP_FIELD_FIRST ? DVP_FLAG_TOP_FIELD_FIRST : 0;
+
+  pVideoPicture->sourceScanState = KODI::VIDEO::MakeVideoSourceScanStateFromFrame(
+      (m_pFrame->flags & AV_FRAME_FLAG_INTERLACED) != 0,
+      (m_pFrame->flags & AV_FRAME_FLAG_TOP_FIELD_FIRST) != 0);
+
+  pVideoPicture->executionScanState =
+      KODI::VIDEO::MakeVideoExecutionScanStateFromSource(
+          pVideoPicture->sourceScanState);
+
+  pVideoPicture->sourceTemporalState = KODI::VIDEO::MakeVideoSourceTemporalState(
+      m_hints.fpsrate, m_hints.fpsscale, m_hints.vfr, m_hints.stills, m_pFrame->repeat_pict);
+
+  pVideoPicture->sourceDisplayGeometry = KODI::VIDEO::MakeVideoSourceDisplayGeometryState(
+      m_pFrame->sample_aspect_ratio.num,
+      m_pFrame->sample_aspect_ratio.den,
+      m_pCodecContext->sample_aspect_ratio.num,
+      m_pCodecContext->sample_aspect_ratio.den,
+      m_hints.aspect,
+      m_hints.forced_aspect,
+      m_hints.orientation);
 
   if (m_codecControlFlags & DVD_CODEC_CTRL_DROP)
   {

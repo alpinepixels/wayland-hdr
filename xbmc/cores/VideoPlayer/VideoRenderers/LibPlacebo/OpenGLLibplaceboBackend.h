@@ -37,6 +37,7 @@ struct OpenGLLibplaceboApi
   void (*destroyLog)(pl_log* log){pl_log_destroy};
   pl_opengl (*createOpenGL)(pl_log log, const pl_opengl_params* params){pl_opengl_create};
   void (*destroyOpenGL)(pl_opengl* opengl){pl_opengl_destroy};
+  bool (*hasOpenGLExtension)(pl_opengl opengl, const char* extension){pl_opengl_has_ext};
   LibplaceboBackendCapabilities (*queryCapabilities)(pl_gpu gpu);
   bool (*queryExplicitCompletionEvidence)(pl_voidfunc_t (*getProc)(const char*));
   ExternalImageDeviceDomainIdentity (*queryImportDeviceDomain)(EGLDisplay display);

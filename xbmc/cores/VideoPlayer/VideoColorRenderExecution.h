@@ -96,6 +96,10 @@ enum class VideoColorTargetCacheMismatch
     const VideoColorRenderRequest& request,
     const RenderFrameHandle& slotHandle,
     const VideoPictureIdentity& slotIdentity);
+[[nodiscard]] bool ValidateVideoColorRenderRequestTransportFieldAware(
+    const VideoColorRenderRequest& request,
+    const RenderFrameHandle& slotHandle,
+    const VideoPictureIdentity& slotIdentity);
 [[nodiscard]] bool ValidateVideoColorRenderRequest(const VideoColorRenderRequest& request,
                                                    const RenderFrameHandle& slotHandle,
                                                    const VideoPictureIdentity& slotIdentity);

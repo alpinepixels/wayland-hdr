@@ -8,12 +8,15 @@
 
 #pragma once
 
+#include "cores/VideoPlayer/VideoExecutionScanState.h"
+
 #include "DVDResource.h"
 #include "cores/VideoPlayer/Buffers/VideoBuffer.h"
 #include "cores/VideoPlayer/Interface/DemuxPacket.h"
 #include "cores/VideoPlayer/DVDCodecs/Video/VideoFrameIdentity.h"
 #include "cores/VideoPlayer/Process/ProcessInfo.h"
 #include "cores/VideoPlayer/VideoColorState.h"
+#include "cores/VideoPlayer/VideoSourceQualification.h"
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -47,11 +50,16 @@ public:
   void Reset(); // reinitialize members, videoBuffer will be released if set!
   bool IsSameParams(const VideoPicture& pic) const;
   bool HasSameSourceResourceLayout(const VideoPicture& pic) const;
+  [[nodiscard]] KODI::VIDEO::QualifiedVideoSource GetQualifiedSource() const;
 
   CVideoBuffer *videoBuffer = nullptr;
   VideoPictureIdentity identity;
   uint64_t sourcePacketSequence{0};
   KODI::VIDEO::VideoSourceColorState sourceColorState;
+  KODI::VIDEO::VideoSourceScanState sourceScanState;
+  KODI::VIDEO::VideoExecutionScanState executionScanState{};
+  KODI::VIDEO::VideoSourceTemporalState sourceTemporalState;
+  KODI::VIDEO::VideoSourceDisplayGeometryState sourceDisplayGeometry;
 
   double pts; // timestamp in seconds, used in the CVideoPlayer class to keep track of pts
   double dts;

@@ -36,7 +36,8 @@ public:
       const RendererSlotHandle& slot,
       const VideoPictureIdentity& presentation,
       const PresentationResourceLease& primary,
-      const KODI::VIDEO::QualifiedVideoExecution& execution);
+      const KODI::VIDEO::QualifiedVideoExecution& execution,
+      RendererFieldRealizationIdentity fieldRealization = {});
 
   // Structural maintenance seam. Runtime selection will choose when to call
   // it in S11; this S10 path only polls and reconciles exact existing work.

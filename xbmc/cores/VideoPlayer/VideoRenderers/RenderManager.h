@@ -514,15 +514,25 @@ protected:
   bool Configure();
   CBaseRenderer* CreateRenderer(CVideoBuffer* buffer);
   bool DeleteRenderer();
+  void PollRetiringRendererResourcesOnce(
+      CBaseRenderer* renderer, const char* terminalizationSource);
   bool ReconcileRendererForReplacement(const RendererFlushResult& result);
   bool ReconcileRendererShutdown(
       size_t maxAttempts,
       const std::function<RendererFlushResult(CBaseRenderer*)>& flush,
       const std::function<bool()>& waitForRetry);
+  struct PhysicalOwnershipCensus;
+  enum class TerminalOwnershipDisposition;
+
   bool HasUnresolvedPhysicalOwnership() const;
   bool IsPlaybackStartAllowed() const;
-  static void EnforceTerminalDestructorPolicy(bool hasRenderer, bool hasUnresolvedOwnership);
-  static bool RequiresTerminalDestructorFailure(bool hasRenderer, bool hasUnresolvedOwnership);
+  static TerminalOwnershipDisposition ClassifyTerminalOwnership(
+      bool hasRenderer, const PhysicalOwnershipCensus& census);
+  static void EnforceTerminalDestructorPolicy(TerminalOwnershipDisposition disposition);
+  static bool RequiresTerminalDestructorFailure(TerminalOwnershipDisposition disposition);
+  static bool RequiresTerminalOwnershipTransfer(TerminalOwnershipDisposition disposition);
+  static bool IsTerminalOwnershipTransferAcknowledged(
+      RendererTerminalPhysicalOwnershipTransferStatus status);
   void SetConfigurationResult(bool configured);
   void SetSchedulerLifecycleLocked(KODI::VIDEO::PresentationLifecycleState state);
   void ManageCaptures();
@@ -917,6 +927,54 @@ protected:
     bool hasReleaseStatus{false};
   };
 
+  struct RenderManagerPhysicalSlotDiagnostic
+  {
+    size_t index{0};
+    RenderSlotState state{RenderSlotState::UNAVAILABLE};
+    std::optional<PresentationFrame> presentation;
+    RenderFrameHandle backendHandle;
+    bool insideConfiguredQueue{false};
+    bool backendMatchesPresentation{false};
+    RendererRetirementReason retirementReason{RendererRetirementReason::NONE};
+    bool retirementNotificationPending{false};
+    uint64_t physicallyCompletedGeneration{0};
+    RendererReleaseStatus lastReleaseStatus{RendererReleaseStatus::PENDING};
+    bool hasReleaseStatus{false};
+    bool queuedMember{false};
+    bool currentMember{false};
+    bool pastMember{false};
+  };
+
+  struct PhysicalOwnershipCensus
+  {
+    std::vector<RenderManagerPhysicalSlotDiagnostic> managerSlots;
+    RendererPhysicalOwnershipCensus renderer;
+    size_t managerUnresolvedCount{0};
+    bool managerUnresolved{false};
+    bool rendererUnresolved{false};
+  };
+
+  enum class TerminalOwnershipDisposition
+  {
+    QUIESCENT,
+    CONTAINED_UNRESOLVED,
+    PROCESS_FATAL,
+  };
+
+  // Shutdown reconciliation must inspect the same fixed physical storage
+  // domain as unresolved-ownership detection. Current configured queue
+  // membership remains a separate presentation/admission authority boundary.
+  struct ShutdownPhysicalOwnershipScan
+  {
+    std::vector<PresentationFrame> backendReleaseCandidates;
+    size_t unresolvedCount{0};
+    size_t actionableCount{0};
+    size_t deferredCount{0};
+    size_t outOfConfiguredPoolCount{0};
+    size_t orphanBackendHandleCount{0};
+    size_t invalidRetiringRecordCount{0};
+  };
+
   // Slot 0 is a long-standing RenderManager reservation. Allocatable renderer
   // slots begin at 1, so m_QueueSize includes one permanently unavailable slot.
   std::array<RenderSlotRecord, NUM_BUFFERS> m_slots{};
@@ -956,6 +1014,12 @@ protected:
   bool m_forceNext = false;
   RenderFrameHandle m_current{RenderFrameHandle::ReservedPresentation()};
   RenderFrameHandle m_past;
+  [[nodiscard]] PhysicalOwnershipCensus BuildPhysicalOwnershipCensusLocked(
+      const RendererPhysicalOwnershipCensus& rendererCensus) const;
+  void LogPhysicalOwnershipCensus(const char* reason,
+                                  const PhysicalOwnershipCensus& census) const;
+  [[nodiscard]] ShutdownPhysicalOwnershipScan ScanShutdownPhysicalOwnershipLocked() const;
+
   PresentationFrame GetCurrentPresentation() const;
   PresentationFrame GetPastPresentation() const;
   PresentationSnapshot GetPresentationSnapshot() const;
@@ -1063,9 +1127,12 @@ protected:
       const char* context,
       const OwnershipValidationResult& registry,
       const OwnershipValidationResult& views);
-  bool ReleaseRetiringFrame(const PresentationFrame& frame);
+  bool ReleaseRetiringFrame(const PresentationFrame& frame,
+                            const char* source = "unspecified");
   bool RetirePresentationFrame(const PresentationFrame& frame,
                                RendererRetirementReason reason);
+  bool HandleRendererFrameRealizationResult(
+      const RendererFrameRealizationResult& result);
   bool CancelSubmission(const PresentationFrame& frame);
   std::optional<PresentationReservation> ReservePresentationLocked(
       const VideoPictureIdentity& identity);

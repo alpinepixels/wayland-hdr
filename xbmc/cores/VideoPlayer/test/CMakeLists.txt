@@ -18,6 +18,8 @@ set(SOURCES TestAudioFrameAdmission.cpp
             TestVideoColorPolicySnapshots.cpp
             TestVideoColorState.cpp
             TestVideoColorStateFFmpeg.cpp
+            TestVideoSourceQualification.cpp
+            TestVideoScanPresentationPolicy.cpp
             TestVideoGuiCompositeParticipant.cpp
             TestVideoOutputContractBuilder.cpp
             TestVideoOutputCoordinator.cpp
@@ -43,18 +45,30 @@ if(TARGET ${APP_NAME_LC}::LibPlacebo)
                       TestRendererLibplacebo.cpp)
 endif()
 
+core_add_test_library(videoplayer_test)
+
+# Concrete OpenGL/libplacebo tests require the complete application target's
+# platform definitions and OpenGL headers. Keep them out of the standalone
+# videoplayer_test archive and compile them only as part of kodi-test.
 if(TARGET ${APP_NAME_LC}::LibPlacebo AND TARGET ${APP_NAME_LC}::OpenGl)
-  list(APPEND SOURCES TestOpenGLLibplaceboBackend.cpp
-                      TestOpenGLLibplaceboCompletionProvider.cpp
-                      TestOpenGLLibplaceboDmaBufImporter.cpp
-                      TestOpenGLLibplaceboRenderTarget.cpp
-                      TestOpenGLLibplaceboPresenter.cpp)
+  set(_opengl_libplacebo_test_sources
+      TestOpenGLLibplaceboBackend.cpp
+      TestOpenGLLibplaceboCompletionProvider.cpp
+      TestOpenGLLibplaceboDmaBufImporter.cpp
+      TestOpenGLLibplaceboRenderTarget.cpp
+      TestOpenGLLibplaceboPresenter.cpp)
+
   if(ENABLE_VAAPI)
-    list(APPEND SOURCES TestVaapiDmaBufFrameImporter.cpp)
+    list(APPEND _opengl_libplacebo_test_sources
+         TestVaapiDmaBufFrameImporter.cpp)
   endif()
+
+  foreach(src IN LISTS _opengl_libplacebo_test_sources)
+    get_filename_component(src_path "${src}" ABSOLUTE)
+    set(test_sources "${src_path}" ${test_sources} CACHE STRING "" FORCE)
+  endforeach()
 endif()
 
-core_add_test_library(videoplayer_test)
 
 # Concrete OpenGL/libplacebo renderer tests require the complete application
 # target's platform definitions and dependencies. Keep them out of the

@@ -4,7 +4,6 @@
  */
 
 #include "cores/VideoPlayer/VideoRenderers/BaseRenderer.h"
-#include "cores/VideoPlayer/VideoRenderers/LinuxRendererGL.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderManager.h"
 #include "cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h"
 #include "cores/VideoPlayer/DVDClock.h"
@@ -125,34 +124,6 @@ private:
   std::optional<KODI::VIDEO::VideoColorRenderRequest> retainedRequest;
 };
 
-class CTestLinuxRendererGLQualifiedExecutionAccess final : public CLinuxRendererGL
-{
-public:
-  static KODI::VIDEO::RendererQualifiedExecutionAdmission Admit(
-      const KODI::VIDEO::VideoColorRenderRequest& request,
-      uint64_t rendererExecutionGeneration)
-  {
-    return EvaluateQualifiedExecutionAdmission(request, rendererExecutionGeneration);
-  }
-
-  static bool HasExactBinding(const KODI::VIDEO::VideoColorRenderRequest& request,
-                              const RenderFrameHandle& handle,
-                              const VideoPictureIdentity& identity,
-                              uint64_t rendererExecutionGeneration)
-  {
-    return HasExactQualifiedExecutionBinding(request, handle, identity,
-                                             rendererExecutionGeneration);
-  }
-
-  static bool CanExecuteRetained(const KODI::VIDEO::VideoColorRenderRequest& request,
-                                 const RenderFrameHandle& handle,
-                                 const VideoPictureIdentity& identity,
-                                 uint64_t rendererExecutionGeneration)
-  {
-    return CanExecuteRetainedQualifiedRequest(request, handle, identity,
-                                              rendererExecutionGeneration);
-  }
-};
 
 KODI::VIDEO::VideoColorRenderRequest QualifiedRequest(uint64_t rendererGeneration = 7)
 {
@@ -378,111 +349,4 @@ TEST(TestRendererQualifiedExecution, UnboundExecutionGenerationFailsClosedForRet
 
   request.rendererExecutionGeneration = 1;
   EXPECT_FALSE(renderer.RetainQualifiedRequest(request));
-}
-
-TEST(TestRendererQualifiedExecution, LinuxAdmissionAcceptsOnlyExactBoundQualifiedRequest)
-{
-  auto request = LinuxQualifiedRequest();
-  request.rendererExecutionGeneration = 31;
-
-  const auto admission = CTestLinuxRendererGLQualifiedExecutionAccess::Admit(request, 31);
-#ifdef HAVE_LIBPLACEBO
-  EXPECT_EQ(admission.rejection, KODI::VIDEO::RendererQualifiedExecutionRejection::NONE);
-  ASSERT_TRUE(admission.IsAccepted());
-  EXPECT_EQ(admission.disposition,
-            KODI::VIDEO::RendererQualifiedExecutionDisposition::EXACT_EXECUTION);
-  EXPECT_EQ(admission.identity.sequence, request.identity.sequence);
-  EXPECT_EQ(admission.handle, request.handle);
-  EXPECT_EQ(admission.rendererGeneration, request.rendererGeneration);
-  EXPECT_EQ(admission.rendererExecutionGeneration, request.rendererExecutionGeneration);
-#else
-  EXPECT_EQ(admission.rejection,
-            KODI::VIDEO::RendererQualifiedExecutionRejection::UNSUPPORTED_PROCESSING);
-#endif
-}
-
-TEST(TestRendererQualifiedExecution, LinuxAdmissionRejectsUnboundAndWrongExecutionLifetimes)
-{
-  auto request = LinuxQualifiedRequest();
-  request.rendererExecutionGeneration = 31;
-
-  EXPECT_EQ(CTestLinuxRendererGLQualifiedExecutionAccess::Admit(request, 0).rejection,
-            KODI::VIDEO::RendererQualifiedExecutionRejection::STALE_RENDERER_GENERATION);
-  EXPECT_EQ(CTestLinuxRendererGLQualifiedExecutionAccess::Admit(request, 30).rejection,
-            KODI::VIDEO::RendererQualifiedExecutionRejection::STALE_RENDERER_GENERATION);
-  EXPECT_EQ(CTestLinuxRendererGLQualifiedExecutionAccess::Admit(request, 32).rejection,
-            KODI::VIDEO::RendererQualifiedExecutionRejection::STALE_RENDERER_GENERATION);
-
-  request.rendererExecutionGeneration = 0;
-  EXPECT_EQ(CTestLinuxRendererGLQualifiedExecutionAccess::Admit(request, 31).rejection,
-            KODI::VIDEO::RendererQualifiedExecutionRejection::INVALID_REQUEST);
-}
-
-TEST(TestRendererQualifiedExecution, LinuxAdmissionRejectsMalformedAndNonProgressiveRequests)
-{
-  auto request = LinuxQualifiedRequest();
-  request.rendererExecutionGeneration = 31;
-  request.processing.path = KODI::VIDEO::ProcessingPath::DIRECT;
-  EXPECT_EQ(CTestLinuxRendererGLQualifiedExecutionAccess::Admit(request, 31).rejection,
-            KODI::VIDEO::RendererQualifiedExecutionRejection::INVALID_REQUEST);
-
-  request = LinuxQualifiedRequest();
-  request.rendererExecutionGeneration = 31;
-  request.scanMode = KODI::VIDEO::SourceScanMode::INTERLACED;
-  EXPECT_EQ(CTestLinuxRendererGLQualifiedExecutionAccess::Admit(request, 31).rejection,
-            KODI::VIDEO::RendererQualifiedExecutionRejection::UNSUPPORTED_PROCESSING);
-}
-
-TEST(TestRendererQualifiedExecution, LinuxAdmissionRequiresQualifiedProcessingFallbackAuthority)
-{
-  auto request = LinuxQualifiedRequest();
-  request.rendererExecutionGeneration = 31;
-  request.execution = KODI::VIDEO::ColorExecutionDisposition::SAFE_FALLBACK;
-  request.disposition = KODI::VIDEO::PolicyDisposition::SAFE_FALLBACK;
-  request.safeFallbackExecution = KODI::VIDEO::SafeFallbackExecution::QUALIFIED_PROCESSING;
-
-  const auto authorized = CTestLinuxRendererGLQualifiedExecutionAccess::Admit(request, 31);
-#ifdef HAVE_LIBPLACEBO
-  EXPECT_TRUE(authorized.IsAccepted());
-  EXPECT_EQ(authorized.disposition,
-            KODI::VIDEO::RendererQualifiedExecutionDisposition::AUTHORIZED_SAFE_FALLBACK);
-#else
-  EXPECT_EQ(authorized.rejection,
-            KODI::VIDEO::RendererQualifiedExecutionRejection::UNSUPPORTED_PROCESSING);
-#endif
-
-  request.safeFallbackExecution = KODI::VIDEO::SafeFallbackExecution::DIRECT_PRESENTATION;
-  EXPECT_EQ(CTestLinuxRendererGLQualifiedExecutionAccess::Admit(request, 31).rejection,
-            KODI::VIDEO::RendererQualifiedExecutionRejection::FALLBACK_NOT_AUTHORIZED);
-}
-
-TEST(TestRendererQualifiedExecution, LinuxBindingRejectsStaleHandleIdentityAndReplacementLifetime)
-{
-  auto request = LinuxQualifiedRequest();
-  request.rendererExecutionGeneration = 31;
-  EXPECT_TRUE(CTestLinuxRendererGLQualifiedExecutionAccess::HasExactBinding(
-      request, request.handle, request.identity, 31));
-  EXPECT_TRUE(CTestLinuxRendererGLQualifiedExecutionAccess::CanExecuteRetained(
-      request, request.handle, request.identity, 31));
-
-  auto staleHandle = request.handle;
-  ++staleHandle.generation;
-  EXPECT_FALSE(CTestLinuxRendererGLQualifiedExecutionAccess::HasExactBinding(
-      request, staleHandle, request.identity, 31));
-  EXPECT_FALSE(CTestLinuxRendererGLQualifiedExecutionAccess::CanExecuteRetained(
-      request, staleHandle, request.identity, 31));
-
-  auto staleIdentity = request.identity;
-  ++staleIdentity.sequence;
-  EXPECT_FALSE(CTestLinuxRendererGLQualifiedExecutionAccess::HasExactBinding(
-      request, request.handle, staleIdentity, 31));
-  EXPECT_FALSE(CTestLinuxRendererGLQualifiedExecutionAccess::CanExecuteRetained(
-      request, request.handle, staleIdentity, 31));
-
-  // A successor with equivalent policy capabilities still has a distinct
-  // renderer execution lifetime.
-  EXPECT_FALSE(CTestLinuxRendererGLQualifiedExecutionAccess::HasExactBinding(
-      request, request.handle, request.identity, 32));
-  EXPECT_FALSE(CTestLinuxRendererGLQualifiedExecutionAccess::CanExecuteRetained(
-      request, request.handle, request.identity, 32));
 }

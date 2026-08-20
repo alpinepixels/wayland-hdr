@@ -1244,3 +1244,63 @@ TEST(TestVideoColorSemanticCandidate, IndependentStaleQualificationsFailClosed)
   EXPECT_EQ(BuildVideoColorSemanticCandidate({1, 2, 2}, {1, 4}, source, snapshots, policy, 3).status,
             VideoColorSemanticCandidateStatus::REJECTED_STALE_CANDIDATE);
 }
+
+// Q2C6D_ExecutionScanAdapter
+TEST(TestVideoExecutionScanAdapter, ProgressiveExecutionRemainsProgressive)
+{
+  constexpr auto source =
+      KODI::VIDEO::MakeVideoSourceScanStateFromFrame(false, false);
+  constexpr auto execution =
+      KODI::VIDEO::MakeVideoExecutionScanStateFromSource(source);
+  constexpr auto mode =
+      KODI::VIDEO::ResolveExecutionSourceScanMode(execution);
+
+  static_assert(mode.has_value());
+  static_assert(*mode == KODI::VIDEO::SourceScanMode::PROGRESSIVE);
+
+  ASSERT_TRUE(mode.has_value());
+  EXPECT_EQ(*mode, KODI::VIDEO::SourceScanMode::PROGRESSIVE);
+}
+
+TEST(TestVideoExecutionScanAdapter, InterlacedExecutionRemainsInterlaced)
+{
+  constexpr auto source =
+      KODI::VIDEO::MakeVideoSourceScanStateFromFrame(true, true);
+  constexpr auto execution =
+      KODI::VIDEO::MakeVideoExecutionScanStateFromSource(source);
+  constexpr auto mode =
+      KODI::VIDEO::ResolveExecutionSourceScanMode(execution);
+
+  static_assert(mode.has_value());
+  static_assert(*mode == KODI::VIDEO::SourceScanMode::INTERLACED);
+
+  ASSERT_TRUE(mode.has_value());
+  EXPECT_EQ(*mode, KODI::VIDEO::SourceScanMode::INTERLACED);
+}
+
+TEST(TestVideoExecutionScanAdapter, UnknownExecutionDoesNotBecomeProgressive)
+{
+  constexpr KODI::VIDEO::VideoExecutionScanState execution{};
+  constexpr auto mode =
+      KODI::VIDEO::ResolveExecutionSourceScanMode(execution);
+
+  static_assert(!mode.has_value());
+  EXPECT_FALSE(mode.has_value());
+}
+
+TEST(TestVideoExecutionScanAdapter, StructurallyInvalidExecutionFailsClosed)
+{
+  constexpr KODI::VIDEO::VideoExecutionScanState execution{
+      KODI::VIDEO::VideoSourceScanType::INTERLACED,
+      KODI::VIDEO::VideoSourceFieldOrder::UNKNOWN,
+      KODI::VIDEO::VideoSourceFactOrigin::UNRESOLVED,
+      KODI::VIDEO::VideoSourceFactOrigin::UNRESOLVED};
+
+  static_assert(!execution.IsStructurallyValid());
+
+  constexpr auto mode =
+      KODI::VIDEO::ResolveExecutionSourceScanMode(execution);
+
+  static_assert(!mode.has_value());
+  EXPECT_FALSE(mode.has_value());
+}
