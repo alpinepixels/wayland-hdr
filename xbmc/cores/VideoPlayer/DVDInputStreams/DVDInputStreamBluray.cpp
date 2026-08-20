@@ -15,6 +15,7 @@
 #include "ServiceBroker.h"
 #include "URL.h"
 #include "filesystem/BlurayCallback.h"
+#include "filesystem/bluray/MPLSParser.h"
 #include "filesystem/SpecialProtocol.h"
 #include "settings/Settings.h"
 #include "settings/SettingsComponent.h"
@@ -28,6 +29,7 @@
 #include "video/VideoInfoTag.h"
 
 #include <chrono>
+#include <cstdint>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -396,6 +398,10 @@ bool CDVDInputStreamBluray::Open()
   while (bd_get_event(m_bd, &m_event))
     ProcessEvent();
 
+  // A directly selected playlist may not emit BD_EVENT_PLAYLIST. Rebuild the
+  // immutable source topology after initial event processing in either mode.
+  RefreshContainerVideoAssociations();
+
   return true;
 }
 
@@ -413,10 +419,13 @@ void CDVDInputStreamBluray::Close()
   m_bd = nullptr;
   m_pstream.reset();
   m_rootPath.clear();
+  InvalidateContainerVideoAssociations();
 }
 
 void CDVDInputStreamBluray::FreeTitleInfo()
 {
+  InvalidateContainerVideoAssociations();
+
   if (m_titleInfo)
     bd_free_title_info(m_titleInfo);
 
@@ -507,6 +516,7 @@ void CDVDInputStreamBluray::ProcessEvent() {
     {
       FreeTitleInfo();
       m_titleInfo = bd_get_playlist_info(m_bd, m_playlist, m_angle);
+      RefreshContainerVideoAssociations();
     }
     break;
 
@@ -544,12 +554,20 @@ void CDVDInputStreamBluray::ProcessEvent() {
     m_playlist = m_event.param;
     FreeTitleInfo();
     m_titleInfo = bd_get_playlist_info(m_bd, m_playlist, m_angle);
+    RefreshContainerVideoAssociations();
     break;
 
   case BD_EVENT_PLAYITEM:
     CLog::Log(LOGDEBUG, "CDVDInputStreamBluray - BD_EVENT_PLAYITEM {}", m_event.param);
     if (m_titleInfo && m_event.param < m_titleInfo->clip_count)
+    {
       m_clip = &m_titleInfo->clips[m_event.param];
+      m_activePlayItemId = m_event.param;
+    }
+    else
+    {
+      m_activePlayItemId.reset();
+    }
     break;
 
   case BD_EVENT_CHAPTER:
@@ -1068,6 +1086,48 @@ void CDVDInputStreamBluray::GetStreamInfo(int pid, std::string &language)
     CLog::Log(LOGDEBUG, "CDVDInputStreamBluray::GetStreamInfo - unhandled pid {}", pid);
 }
 
+std::optional<ContainerVideoStreamAssociation> CDVDInputStreamBluray::GetVideoStreamAssociation(
+    int pid) const
+{
+  if (pid <= 0 || !m_titleInfo || !m_containerPlaylistInformation || !m_activePlayItemId)
+    return std::nullopt;
+
+  return ResolveBlurayVideoStreamAssociation(*m_containerPlaylistInformation, m_titleInfo->playlist,
+                                             *m_activePlayItemId,
+                                             static_cast<uint32_t>(pid));
+}
+
+void CDVDInputStreamBluray::RefreshContainerVideoAssociations()
+{
+  // Keep the current play-item event while rebuilding the immutable playlist
+  // facts for the same source domain. Callers that change a playlist/title
+  // first use InvalidateContainerVideoAssociations().
+  m_containerPlaylistInformation.reset();
+
+  // bd_open_stream has no filesystem root usable by the MPLS parser. Do not
+  // retain or infer a relation when the container cannot prove it again.
+  if (!m_titleInfo || m_rootPath.empty())
+    return;
+
+  XFILE::BlurayPlaylistInformation playlistInformation;
+  if (!XFILE::CMPLSParser::ReadMPLS(CURL{m_rootPath}, m_titleInfo->playlist,
+                                    playlistInformation, m_containerClipCache))
+  {
+    CLog::LogF(LOGDEBUG,
+               "CDVDInputStreamBluray - unable to load static contributor topology for playlist {}",
+               m_titleInfo->playlist);
+    return;
+  }
+
+  m_containerPlaylistInformation = std::move(playlistInformation);
+}
+
+void CDVDInputStreamBluray::InvalidateContainerVideoAssociations()
+{
+  m_containerPlaylistInformation.reset();
+  m_activePlayItemId.reset();
+}
+
 CDVDInputStream::ENextStream CDVDInputStreamBluray::NextStream()
 {
   if(!m_navmode || m_hold == HOLD_EXIT || m_hold == HOLD_ERROR)
@@ -1302,6 +1362,8 @@ bool CDVDInputStreamBluray::SetState(const std::string& xmlstate)
   if (!m_bd)
     return false;
 
+  InvalidateContainerVideoAssociations();
+
   BlurayState blurayState;
   if (!m_blurayStateSerializer.XMLToBlurayState(blurayState, xmlstate))
   {
@@ -1321,6 +1383,8 @@ bool CDVDInputStreamBluray::SetState(const std::string& xmlstate)
     CLog::LogF(LOGERROR, "Open - failed to select playlist {}", m_titleInfo->idx);
     return false;
   }
+
+  RefreshContainerVideoAssociations();
 
   return true;
 }

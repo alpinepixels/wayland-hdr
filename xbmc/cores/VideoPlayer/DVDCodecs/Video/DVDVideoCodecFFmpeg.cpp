@@ -8,6 +8,8 @@
 
 #include "DVDVideoCodecFFmpeg.h"
 
+#include "FFmpegVideoPacketProvenance.h"
+#include "FFmpegVideoPacket.h"
 #include "DVDCodecs/DVDCodecs.h"
 #include "DVDCodecs/DVDFactoryCodec.h"
 #include "DVDStreamInfo.h"
@@ -35,16 +37,6 @@
 #include <cmath>
 #include <memory>
 #include <mutex>
-
-namespace
-{
-struct VideoPacketIdentity
-{
-  uint32_t pictureEpoch{0};
-  uint64_t packetSequence{0};
-  uint64_t timelineGeneration{0};
-};
-} // namespace
 
 extern "C"
 {
@@ -493,11 +485,34 @@ bool CDVDVideoCodecFFmpeg::Open(CDVDStreamInfo& hints, CDVDCodecOptions& options
 
   m_dropCtrl.Reset(true);
   m_eof = false;
+
+  // A packed Profile-7 stream may expose an EL only through dovi_split. This
+  // branch is intentionally contributor-only: primary decode and presentation
+  // remain independent of whether the optional capability is present.
+  if (hints.codec == AV_CODEC_ID_HEVC && hints.dovi.dv_profile == 7 && !hints.containerAssociation)
+  {
+    AVCodecParameters* parameters = avcodec_parameters_alloc();
+    if (parameters && avcodec_parameters_from_context(parameters, m_pCodecContext) >= 0)
+    {
+      m_secondaryContributorMailbox = std::make_unique<SecondaryVideoContributorMailbox>(0);
+      m_secondaryContributorDecoder =
+          std::make_unique<FFmpegSecondaryContributorDecoder>(*m_secondaryContributorMailbox);
+      if (m_secondaryContributorDecoder->Initialize(*parameters, {1, AV_TIME_BASE}) !=
+          FFmpegSecondaryContributorDecoderStatus::READY)
+      {
+        m_secondaryContributorDecoder.reset();
+        m_secondaryContributorMailbox.reset();
+      }
+    }
+    avcodec_parameters_free(&parameters);
+  }
   return true;
 }
 
 void CDVDVideoCodecFFmpeg::Dispose()
 {
+  m_secondaryContributorDecoder.reset();
+  m_secondaryContributorMailbox.reset();
   av_frame_free(&m_pFrame);
   av_frame_free(&m_pDecodedFrame);
   av_frame_free(&m_pFilterFrame);
@@ -620,39 +635,29 @@ bool CDVDVideoCodecFFmpeg::AddData(const DemuxPacket& packet)
   m_pCodecContext->reordered_opaque = pts_dtoi(packet.pts);
 #endif
 
-  AVPacket* avpkt = av_packet_alloc();
-  if (!avpkt)
+  MakeOwnedFFmpegVideoPacketResult ownedPacket =
+      MakeOwnedFFmpegVideoPacket(packet, m_pictureEpoch);
+  if (!ownedPacket.IsSuccess())
   {
-    CLog::Log(LOGERROR, "CDVDVideoCodecFFmpeg::{} - av_packet_alloc failed: {}", __FUNCTION__,
-              strerror(errno));
+    CLog::Log(LOGERROR, "CDVDVideoCodecFFmpeg::{} - owned packet creation failed status={}",
+              __FUNCTION__, static_cast<int>(ownedPacket.status));
     return false;
   }
 
-#if LIBAVCODEC_VERSION_MAJOR >= 60
-  avpkt->opaque_ref = av_buffer_alloc(sizeof(VideoPacketIdentity));
-  if (!avpkt->opaque_ref)
+  if (m_secondaryContributorDecoder)
   {
-    CLog::Log(LOGERROR, "CDVDVideoCodecFFmpeg::{} - opaque_ref allocation failed", __FUNCTION__);
-    av_packet_free(&avpkt);
-    return false;
+    OwnedFFmpegVideoPacket secondaryPacket{av_packet_clone(ownedPacket.packet.get())};
+    if (secondaryPacket)
+    {
+      const auto status = m_secondaryContributorDecoder->Submit(std::move(secondaryPacket));
+      if (status != FFmpegSecondaryContributorDecoderStatus::READY)
+      {
+        CLog::Log(LOGDEBUG,
+                  "CDVDVideoCodecFFmpeg - secondary contributor branch rejected packet status={}",
+                  static_cast<int>(status));
+      }
+    }
   }
-
-  auto* packetIdentity = reinterpret_cast<VideoPacketIdentity*>(avpkt->opaque_ref->data);
-  packetIdentity->pictureEpoch = m_pictureEpoch;
-  packetIdentity->packetSequence = packet.m_packetSequence;
-  packetIdentity->timelineGeneration = packet.m_timelineGeneration;
-#endif
-
-  avpkt->data = packet.pData;
-  avpkt->size = packet.iSize;
-  avpkt->dts = (packet.dts == DVD_NOPTS_VALUE)
-                   ? AV_NOPTS_VALUE
-                   : static_cast<int64_t>(packet.dts / DVD_TIME_BASE * AV_TIME_BASE);
-  avpkt->pts = (packet.pts == DVD_NOPTS_VALUE)
-                   ? AV_NOPTS_VALUE
-                   : static_cast<int64_t>(packet.pts / DVD_TIME_BASE * AV_TIME_BASE);
-  avpkt->side_data = static_cast<AVPacketSideData*>(packet.pSideData);
-  avpkt->side_data_elems = packet.iSideDataElems;
 
   CLog::Log(LOGDEBUG,
             "VIDEOPACKET codec-send sequence={} generation={} pictureEpoch={} "
@@ -662,20 +667,11 @@ bool CDVDVideoCodecFFmpeg::AddData(const DemuxPacket& packet)
             packet.m_sourcePts, packet.m_sourceDts, packet.pts, packet.dts,
             packet.m_ptsOffsetCorrection, packet.m_recoveryBoundary, packet.m_recoveryReplay);
 
-  int ret = avcodec_send_packet(m_pCodecContext, avpkt);
+  int ret = avcodec_send_packet(m_pCodecContext, ownedPacket.packet.get());
 
   CLog::Log(LOGDEBUG,
             "VIDEOPACKET codec-send-result sequence={} generation={} pictureEpoch={} result={}",
             packet.m_packetSequence, packet.m_timelineGeneration, m_pictureEpoch, ret);
-
-  //! @todo: properly handle avpkt side_data. this works around our improper use of the side_data
-  // as we pass pointers to ffmpeg allocated memory for the side_data. we should really be allocating
-  // and storing our own AVPacket. This will require some extensive changes.
-  av_buffer_unref(&avpkt->buf);
-#if LIBAVCODEC_VERSION_MAJOR >= 60
-  av_buffer_unref(&avpkt->opaque_ref);
-#endif
-  av_free(avpkt);
 
   // try again
   if (ret == AVERROR(EAGAIN))
@@ -704,6 +700,12 @@ bool CDVDVideoCodecFFmpeg::AddData(const DemuxPacket& packet)
   m_startedInput = true;
 
   return true;
+}
+
+void CDVDVideoCodecFFmpeg::SetSourceContributorTimeline(uint64_t timelineGeneration)
+{
+  if (m_secondaryContributorDecoder)
+    m_secondaryContributorDecoder->SetActiveTimeline(timelineGeneration);
 }
 
 CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::GetPicture(VideoPicture* pVideoPicture)
@@ -841,16 +843,13 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::GetPicture(VideoPicture* pVideoPi
   }
 
 #if LIBAVCODEC_VERSION_MAJOR >= 60
-  if (m_pDecodedFrame->opaque_ref &&
-      m_pDecodedFrame->opaque_ref->size == sizeof(VideoPacketIdentity))
+  if (const auto* provenance = GetFFmpegVideoPacketProvenance(m_pDecodedFrame->opaque_ref))
   {
-    const auto* packetIdentity =
-        reinterpret_cast<const VideoPacketIdentity*>(m_pDecodedFrame->opaque_ref->data);
     CLog::Log(LOGDEBUG,
               "VIDEOPACKET codec-frame sequence={} generation={} pictureEpoch={} "
               "opaqueSize={} recovered=true",
-              packetIdentity->packetSequence, packetIdentity->timelineGeneration,
-              packetIdentity->pictureEpoch, m_pDecodedFrame->opaque_ref->size);
+              provenance->contributor.packetSequence, provenance->contributor.timelineGeneration,
+              provenance->decoderEpoch, m_pDecodedFrame->opaque_ref->size);
   }
   else
   {
@@ -1035,6 +1034,8 @@ bool CDVDVideoCodecFFmpeg::SetPictureParams(VideoPicture* pVideoPicture)
 
 void CDVDVideoCodecFFmpeg::Reset()
 {
+  if (m_secondaryContributorDecoder)
+    m_secondaryContributorDecoder->Reset(0);
   m_started = false;
   m_startedInput = false;
   m_interlaced = false;
@@ -1052,6 +1053,12 @@ void CDVDVideoCodecFFmpeg::Reset()
   m_filters = "";
   FilterClose();
   m_dropCtrl.Reset(false);
+}
+
+std::optional<SecondaryVideoContributorFrame> CDVDVideoCodecFFmpeg::TakeSecondaryContributor()
+{
+  return m_secondaryContributorDecoder ? m_secondaryContributorDecoder->TakeContributor()
+                                       : std::nullopt;
 }
 
 void CDVDVideoCodecFFmpeg::Reopen()
@@ -1074,31 +1081,29 @@ bool CDVDVideoCodecFFmpeg::GetPictureCommon(VideoPicture* pVideoPicture)
     return false;
 
   uint32_t pictureEpoch = m_pictureEpoch;
-  uint64_t packetSequence = 0;
-  uint64_t timelineGeneration = 0;
+  SourceContributorIdentity contributor;
   bool packetIdentityRecovered = false;
 
 #if LIBAVCODEC_VERSION_MAJOR >= 60
-  if (m_pFrame->opaque_ref && m_pFrame->opaque_ref->size == sizeof(VideoPacketIdentity))
+  if (const auto* provenance = GetFFmpegVideoPacketProvenance(m_pFrame->opaque_ref))
   {
-    const auto* packetIdentity =
-        reinterpret_cast<const VideoPacketIdentity*>(m_pFrame->opaque_ref->data);
-    pictureEpoch = packetIdentity->pictureEpoch;
-    packetSequence = packetIdentity->packetSequence;
-    timelineGeneration = packetIdentity->timelineGeneration;
+    pictureEpoch = provenance->decoderEpoch;
+    contributor = provenance->contributor;
     packetIdentityRecovered = true;
   }
 #endif
 
   pVideoPicture->identity.Reset();
   pVideoPicture->identity.epoch = pictureEpoch;
-  pVideoPicture->identity.timelineGeneration = timelineGeneration;
-  pVideoPicture->sourcePacketSequence = packetSequence;
+  pVideoPicture->identity.timelineGeneration = contributor.timelineGeneration;
+  pVideoPicture->sourceContributorIdentity = contributor;
+  pVideoPicture->sourcePacketSequence = contributor.packetSequence;
 
   CLog::Log(LOGDEBUG,
             "VIDEOPACKET picture-output packetSequence={} generation={} "
             "pictureEpoch={} recovered={}",
-            packetSequence, timelineGeneration, pictureEpoch, packetIdentityRecovered);
+            contributor.packetSequence, contributor.timelineGeneration, pictureEpoch,
+            packetIdentityRecovered);
 
   pVideoPicture->iWidth = sourceColorState.layout.visibleWidth;
   pVideoPicture->iHeight = sourceColorState.layout.visibleHeight;

@@ -1,12 +1,18 @@
 set(SOURCES AddonVideoCodec.cpp
             DVDVideoCodec.cpp
             DVDVideoCodecFFmpeg.cpp
+            FFmpegSecondaryContributorDecoder.cpp
+            FFmpegVideoPacket.cpp
             VideoColorStateFFmpeg.cpp)
 
 set(HEADERS AddonVideoCodec.h
             DVDVideoCodec.h
             DVDVideoCodecFFmpeg.h
+            FFmpegSecondaryContributorDecoder.h
+            FFmpegVideoPacket.h
+            FFmpegVideoPacketProvenance.h
             DVDVideoPP.h
+            SourceContributorIdentity.h
             VideoColorStateFFmpeg.h)
 
 if(TARGET ffmpeg::libpostproc)

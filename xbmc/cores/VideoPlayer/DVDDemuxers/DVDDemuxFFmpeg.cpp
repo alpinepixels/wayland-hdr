@@ -1951,11 +1951,26 @@ CDemuxStream* CDVDDemuxFFmpeg::AddStream(int streamIdx)
 #ifdef HAVE_LIBBLURAY
     if (m_pInput->IsStreamType(DVDSTREAM_TYPE_BLURAY))
     {
+      const auto blurayInput = std::static_pointer_cast<CDVDInputStreamBluray>(m_pInput);
+      bool containerRoleVerified{false};
+      if (stream->type == StreamType::VIDEO)
+      {
+        auto& videoStream = *static_cast<CDemuxStreamVideo*>(stream);
+        videoStream.containerAssociation = blurayInput->GetVideoStreamAssociation(pStream->id);
+        containerRoleVerified = videoStream.containerAssociation.has_value();
+      }
+
       // UHD BD have a secondary video stream called by Dolby as enhancement layer.
       // This is not used by streaming services and devices (ATV, Nvidia Shield, XONE).
+      // Keep it disabled until an exact decoded-access-unit association and a
+      // terminal EL ownership path are proven. PID 0x1015 is compatibility
+      // containment only; it is not trusted as a contributor-role proof.
       if (pStream->id == 0x1015)
       {
-        CLog::Log(LOGDEBUG, "CDVDDemuxFFmpeg::AddStream - discarding Dolby Vision stream");
+        CLog::Log(LOGDEBUG,
+                  "CDVDDemuxFFmpeg::AddStream - discarding disabled Dolby Vision stream "
+                  "(MPLS role verified: {})",
+                  containerRoleVerified);
         pStream->discard = AVDISCARD_ALL;
         delete stream;
         return nullptr;
@@ -1978,7 +1993,7 @@ CDemuxStream* CDVDDemuxFFmpeg::AddStream(int streamIdx)
         delete stream;
         return nullptr;
       }
-      std::static_pointer_cast<CDVDInputStreamBluray>(m_pInput)->GetStreamInfo(pStream->id, stream->language);
+      blurayInput->GetStreamInfo(pStream->id, stream->language);
     }
 #endif
     if (m_pInput->IsStreamType(DVDSTREAM_TYPE_DVD))

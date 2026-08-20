@@ -10,10 +10,12 @@
 
 #include "DVDVideoCodec.h"
 #include "DVDVideoPP.h"
+#include "FFmpegSecondaryContributorDecoder.h"
 #include "cores/VideoPlayer/DVDCodecs/DVDCodecs.h"
 #include "cores/VideoPlayer/DVDStreamInfo.h"
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -36,6 +38,7 @@ public:
   bool Open(CDVDStreamInfo &hints, CDVDCodecOptions &options) override;
   bool AddData(const DemuxPacket &packet) override;
   void SetPictureEpoch(uint32_t epoch) override { m_pictureEpoch = epoch; }
+  void SetSourceContributorTimeline(uint64_t timelineGeneration) override;
   void Reset() override;
   void Reopen() override;
   CDVDVideoCodec::VCReturn GetPicture(VideoPicture* pVideoPicture) override;
@@ -47,6 +50,7 @@ public:
 
   IHardwareDecoder* GetHWAccel() override;
   bool GetPictureCommon(VideoPicture* pVideoPicture) override;
+  [[nodiscard]] std::optional<SecondaryVideoContributorFrame> TakeSecondaryContributor();
 
 protected:
   void Dispose();
@@ -65,6 +69,8 @@ protected:
   AVFrame* m_pFrame = nullptr;;
   AVFrame* m_pDecodedFrame = nullptr;;
   AVCodecContext* m_pCodecContext = nullptr;;
+  std::unique_ptr<SecondaryVideoContributorMailbox> m_secondaryContributorMailbox;
+  std::unique_ptr<FFmpegSecondaryContributorDecoder> m_secondaryContributorDecoder;
   std::shared_ptr<CVideoBufferPoolFFmpeg> m_videoBufferPool;
 
   std::string m_filters;

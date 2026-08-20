@@ -10,6 +10,8 @@
 
 #include "DVDDemuxers/DVDDemux.h"
 
+#include <optional>
+
 extern "C"
 {
 #include <libavcodec/avcodec.h>
@@ -80,6 +82,7 @@ public:
   std::shared_ptr<AVContentLightMetadata> contentLightMetadata;
   std::string stereo_mode; // stereoscopic 3d mode
   AVDOVIDecoderConfigurationRecord dovi{};
+  std::optional<ContainerVideoStreamAssociation> containerAssociation;
 
   // AUDIO
   int channels;

@@ -69,6 +69,7 @@ void CDVDStreamInfo::Clear()
   contentLightMetadata = nullptr;
   stereo_mode.clear();
   dovi = {};
+  containerAssociation.reset();
 
   channels   = 0;
   samplerate = 0;
@@ -157,6 +158,9 @@ bool CDVDStreamInfo::Equal(const CDVDStreamInfo& right, int compare)
   if (0 != std::memcmp(&dovi, &right.dovi, sizeof(AVDOVIDecoderConfigurationRecord)))
     return false;
 
+  if (containerAssociation != right.containerAssociation)
+    return false;
+
   // AUDIO
   if( channels      != right.channels
   ||  samplerate    != right.samplerate
@@ -237,6 +241,7 @@ void CDVDStreamInfo::Assign(const CDVDStreamInfo& right, bool withextradata)
   contentLightMetadata = right.contentLightMetadata;
   stereo_mode = right.stereo_mode;
   dovi = right.dovi;
+  containerAssociation = right.containerAssociation;
 
   // AUDIO
   channels      = right.channels;
@@ -305,6 +310,7 @@ void CDVDStreamInfo::Assign(const CDemuxStream& right, bool withextradata)
     contentLightMetadata = stream->contentLightMetaData;
     stereo_mode = stream->stereo_mode;
     dovi = stream->dovi;
+    containerAssociation = stream->containerAssociation;
   }
   else if (right.type == StreamType::SUBTITLE)
   {

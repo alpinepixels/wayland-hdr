@@ -156,6 +156,10 @@ struct SubPlayItemInformation
   std::chrono::milliseconds inTime{0ms};
   std::chrono::milliseconds outTime{0ms};
   unsigned int syncPlayItemId{0};
+  // This is the MPLS SubPlayItem sync_pts field. It is container topology
+  // metadata, not a demux-packet PTS and must never be used to infer a
+  // decoded-picture pairing.
+  unsigned int syncPts{0};
   std::vector<ClipInformation> clips;
 };
 

@@ -30,6 +30,12 @@ struct BlurayPlaylistInformation
   unsigned int playbackCount{0};
   std::vector<PlayItemInformation> playItems;
   std::vector<ClipInformation> clips;
+  // Preserve subpath topology. Flattening loses the source-defined relation
+  // between a stream's subpath_id and its SubPlayItem synchronization facts.
+  std::vector<SubPathInformation> subPaths;
+  std::vector<SubPathInformation> extensionSubPaths;
+  // Legacy flattened views retained for existing playlist/M2TS consumers.
+  // New relationship consumers must use the topology-preserving fields above.
   std::vector<SubPlayItemInformation> subPlayItems;
   std::vector<SubPlayItemInformation> extensionSubPlayItems;
   std::vector<PlaylistMarkInformation> playlistMarks;

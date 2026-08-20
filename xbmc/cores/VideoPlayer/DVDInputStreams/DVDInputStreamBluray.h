@@ -9,12 +9,17 @@
 #pragma once
 
 #include "BlurayStateSerializer.h"
+#include "BlurayVideoStreamAssociation.h"
 #include "DVDInputStream.h"
+#include "filesystem/bluray/PlaylistStructure.h"
 #include "threads/CriticalSection.h"
 
 #include <chrono>
+#include <cstdint>
 #include <list>
+#include <map>
 #include <memory>
+#include <optional>
 #include <string>
 
 extern "C"
@@ -128,6 +133,8 @@ public:
   bool PosTime(int ms) override;
 
   void GetStreamInfo(int pid, std::string &language);
+  [[nodiscard]] std::optional<ContainerVideoStreamAssociation> GetVideoStreamAssociation(
+      int pid) const;
 
   void OverlayCallback(const BD_OVERLAY * const);
 #ifdef HAVE_LIBBLURAY_BDJ
@@ -193,8 +200,13 @@ protected:
     bool OpenStream(CFileItem &item);
     void SetupPlayerSettings();
     void FreeTitleInfo();
+    void RefreshContainerVideoAssociations();
+    void InvalidateContainerVideoAssociations();
     std::unique_ptr<CDVDInputStreamFile> m_pstream;
     std::string m_rootPath;
+    std::optional<XFILE::BlurayPlaylistInformation> m_containerPlaylistInformation;
+    std::map<unsigned int, XFILE::ClipInformation> m_containerClipCache;
+    std::optional<uint32_t> m_activePlayItemId;
 
     /*! Bluray state serializer handler */
     CBlurayStateSerializer m_blurayStateSerializer;

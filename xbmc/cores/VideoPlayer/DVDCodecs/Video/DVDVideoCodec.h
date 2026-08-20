@@ -13,6 +13,7 @@
 #include "DVDResource.h"
 #include "cores/VideoPlayer/Buffers/VideoBuffer.h"
 #include "cores/VideoPlayer/Interface/DemuxPacket.h"
+#include "cores/VideoPlayer/DVDCodecs/Video/SourceContributorIdentity.h"
 #include "cores/VideoPlayer/DVDCodecs/Video/VideoFrameIdentity.h"
 #include "cores/VideoPlayer/Process/ProcessInfo.h"
 #include "cores/VideoPlayer/VideoColorState.h"
@@ -54,6 +55,7 @@ public:
 
   CVideoBuffer *videoBuffer = nullptr;
   VideoPictureIdentity identity;
+  SourceContributorIdentity sourceContributorIdentity;
   uint64_t sourcePacketSequence{0};
   KODI::VIDEO::VideoSourceColorState sourceColorState;
   KODI::VIDEO::VideoSourceScanState sourceScanState;
@@ -177,6 +179,7 @@ public:
    */
   virtual bool AddData(const DemuxPacket &packet) = 0;
   virtual void SetPictureEpoch(uint32_t epoch) {}
+  virtual void SetSourceContributorTimeline(uint64_t timelineGeneration) {}
 
   /**
    * Reset the decoder.

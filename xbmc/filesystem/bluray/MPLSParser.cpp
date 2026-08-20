@@ -570,14 +570,15 @@ bool ParsePlayItem(std::vector<std::byte>& buffer,
   return true;
 }
 
-constexpr unsigned int SUBPLAYITEM_HEADER_SIZE = 24;
+constexpr unsigned int SUBPLAYITEM_HEADER_SIZE = 26;
 constexpr unsigned int OFFSET_SUBPLAYITEM_CLIP_ID = 2;
 constexpr unsigned int OFFSET_SUBPLAYITEM_CODEC_ID = 7;
 constexpr unsigned int OFFSET_SUBPLAYITEM_FLAGS = 11;
 constexpr unsigned int OFFSET_SUBPLAYITEM_IN_TIME = 16;
 constexpr unsigned int OFFSET_SUBPLAYITEM_OUT_TIME = 20;
 constexpr unsigned int OFFSET_SUBPLAYITEM_SYNC_PLAYITEM_ID = 24;
-constexpr unsigned int OFFSET_SUBPLAYITEM_NUM_CLIPS = 26;
+constexpr unsigned int OFFSET_SUBPLAYITEM_SYNC_PTS = 26;
+constexpr unsigned int OFFSET_SUBPLAYITEM_NUM_CLIPS = 30;
 constexpr unsigned int OFFSET_SUBPLAYITEM_CLIP_CODEC_ID = 5;
 
 bool ParseSubPlayItem(std::vector<std::byte>& buffer,
@@ -629,6 +630,7 @@ bool ParseSubPlayItem(std::vector<std::byte>& buffer,
 
   const unsigned int syncPlayItemId{GetWord(buffer, offset + OFFSET_SUBPLAYITEM_SYNC_PLAYITEM_ID)};
   subPlayItemInformation.syncPlayItemId = syncPlayItemId;
+  subPlayItemInformation.syncPts = GetDWord(buffer, offset + OFFSET_SUBPLAYITEM_SYNC_PTS);
 
   unsigned int numClips{1};
   if (isMultiClip)
@@ -693,6 +695,8 @@ constexpr unsigned int OFFSET_MPLS_APP_INFO_PLAYLIST = 40;
 constexpr unsigned int OFFSET_MPLS_APP_INFO_PLAYBACK_TYPE = 5;
 constexpr unsigned int OFFSET_MPLS_NUM_PLAYITEMS = 6;
 constexpr unsigned int OFFSET_MPLS_NUM_SUBPATHS = 8;
+constexpr unsigned int OFFSET_MPLS_SUBPATH_TYPE = 5;
+constexpr unsigned int OFFSET_MPLS_SUBPATH_REPEAT = 7;
 constexpr unsigned int OFFSET_MPLS_SUBPATH_NUM_SUBPLAYITEMS = 9;
 constexpr unsigned int OFFSET_MPLS_NUM_PLAYLISTMARKS = 4;
 constexpr unsigned int OFFSET_MPLS_PLAYLISTMARK_TYPE = 1;
@@ -732,30 +736,37 @@ bool ProcessClips(const CURL& url,
 
 bool ParseSubPath(std::vector<std::byte>& buffer,
                   unsigned int& offset,
-                  std::vector<SubPlayItemInformation>& subPlayItems)
+                  SubPathInformation& subPath)
 {
-  if (const unsigned int subPathSize{GetDWord(buffer, offset)};
-      buffer.size() < offset + subPathSize)
+  const unsigned int saveOffset{offset};
+  const unsigned int subPathSize{GetDWord(buffer, offset)};
+  if (buffer.size() < offset + subPathSize + sizeof(uint32_t))
     return false;
 
+  subPath.type = static_cast<BLURAY_SUBPATH_TYPE>(GetByte(buffer, offset + OFFSET_MPLS_SUBPATH_TYPE));
+  subPath.repeat = (GetByte(buffer, offset + OFFSET_MPLS_SUBPATH_REPEAT) & 0x01u) != 0;
   const unsigned int numSubPlayItems{
       GetByte(buffer, offset + OFFSET_MPLS_SUBPATH_NUM_SUBPLAYITEMS)};
   offset += 10;
 
   if (numSubPlayItems == 0)
+  {
+    offset = saveOffset + subPathSize + sizeof(uint32_t);
     return true;
+  }
 
-  subPlayItems.reserve(numSubPlayItems);
+  subPath.subPlayItems.reserve(numSubPlayItems);
   for (unsigned int j = 0; j < numSubPlayItems; ++j)
   {
-    SubPlayItemInformation& subPlayItem = subPlayItems.emplace_back();
+    SubPlayItemInformation& subPlayItem = subPath.subPlayItems.emplace_back();
     if (!ParseSubPlayItem(buffer, offset, subPlayItem))
     {
-      subPlayItems.pop_back();
+      subPath.subPlayItems.pop_back();
       return false;
     }
   }
 
+  offset = saveOffset + subPathSize + sizeof(uint32_t);
   return true;
 }
 
@@ -802,7 +813,17 @@ bool ParsePlaylist(const CURL& url,
 
   if (numSubPaths > 0)
     for (unsigned int i = 0; i < numSubPaths; ++i)
-      ParseSubPath(buffer, offset, playlistInformation.subPlayItems);
+    {
+      SubPathInformation& subPath = playlistInformation.subPaths.emplace_back();
+      if (!ParseSubPath(buffer, offset, subPath))
+      {
+        playlistInformation.subPaths.pop_back();
+        return false;
+      }
+      playlistInformation.subPlayItems.insert(playlistInformation.subPlayItems.end(),
+                                              subPath.subPlayItems.begin(),
+                                              subPath.subPlayItems.end());
+    }
 
   return true;
 }
@@ -871,8 +892,17 @@ bool ParseExtensionData(std::vector<std::byte>& buffer,
         subPathOffset += 6;
 
         for (unsigned int j = 0; j < numSubPathItems; ++j)
-          if (!ParseSubPath(buffer, subPathOffset, playlistInformation.extensionSubPlayItems))
+        {
+          SubPathInformation& subPath = playlistInformation.extensionSubPaths.emplace_back();
+          if (!ParseSubPath(buffer, subPathOffset, subPath))
+          {
+            playlistInformation.extensionSubPaths.pop_back();
             return false;
+          }
+          playlistInformation.extensionSubPlayItems.insert(
+              playlistInformation.extensionSubPlayItems.end(), subPath.subPlayItems.begin(),
+              subPath.subPlayItems.end());
+        }
       }
     }
     offset += 12;
@@ -1044,7 +1074,9 @@ bool CMPLSParser::ReadMPLS(const CURL& url,
 {
   try
   {
-    const std::string& path{url.GetHostName()};
+    std::string path{url.GetHostName()};
+    if (path.empty())
+      path = url.Get();
     const std::string playlistFile{
         URIUtils::AddFileToFolder(path, "BDMV", "PLAYLIST", fmt::format("{:05}.mpls", playlist))};
     CFile file;

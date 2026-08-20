@@ -29,8 +29,10 @@ set(HEADERS BlurayStateSerializer.h
             InputStreamPVRRecording.h)
 
 if(TARGET ${APP_NAME_LC}::Bluray)
-  list(APPEND SOURCES DVDInputStreamBluray.cpp)
-  list(APPEND HEADERS DVDInputStreamBluray.h)
+  list(APPEND SOURCES BlurayVideoStreamAssociation.cpp
+                      DVDInputStreamBluray.cpp)
+  list(APPEND HEADERS BlurayVideoStreamAssociation.h
+                      DVDInputStreamBluray.h)
 endif()
 
 core_add_library(dvdinputstreams)

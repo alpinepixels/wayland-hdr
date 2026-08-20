@@ -36,6 +36,7 @@ void VideoPicture::Reset()
 void VideoPicture::ResetFrameMetadata()
 {
   identity.Reset();
+  sourceContributorIdentity.Reset();
   sourcePacketSequence = 0;
   sourceColorState.Reset();
   sourceScanState = {};
