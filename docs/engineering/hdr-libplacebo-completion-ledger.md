@@ -247,6 +247,23 @@ baseline and does not imply that Phase 1 or any later gate is approved.
 | 15 Authoritative pipeline cleanup | Standalone pipeline validated | `NOT_STARTED` | None | Entire phase | Not granted | None |
 | 16 Final release gate | All previous gates green | `NOT_STARTED` | None | Entire phase | Not granted | None |
 
+### Phase-14 Dolby Vision Profile 7 boundary
+
+An authorised `SAFE_FALLBACK` / `DIRECT_PRESENTATION` request may describe an
+immutable Dolby Vision source as its proven HDR10-compatible PQ/BT.2020 base
+only. The source classification remains Dolby Vision, no `pl_dovi_metadata` is
+attached, and static HDR metadata remains source-scoped where valid. This is
+explicitly a base-layer fallback, including for residual-required Profile 7;
+it is not FEL reconstruction.
+
+Profile 7 with a complete, usable, no-NLQ mapping and
+`disable_residual_flag=1` is eligible for the existing qualified
+single-layer-no-residual libplacebo reshape path. This is MEL-only execution:
+the normal exact work/completion path retains the one consumed base resource.
+Residual-required Profile 7 remains outside that path. The current demuxer
+discards UHD Blu-ray's secondary enhancement stream, so no exact EL resource
+exists yet for a FEL presentation; Phase 14 remains `IN_PROGRESS`.
+
 **Ledger reconciliation, 2026-08-20:** rows 9-14 had not been kept in step with the committed development sequence. They were reconstructed from the ancestral commit history between the Phase-8 anchor and the first standalone extraction commit. This reconciliation does not renumber work: Q1/Q2/Q2C are sub-work packages within project Phase 14. Phase 14 is the current active phase.
 
 This register deliberately does not claim that later phases are complete.

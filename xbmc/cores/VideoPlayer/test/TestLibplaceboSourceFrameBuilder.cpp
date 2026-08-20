@@ -247,6 +247,54 @@ struct ImportedSlot
                                                Context());
   }
 };
+
+DirectVideoExecutionAuthorization MakeCompatibleDolbyVisionBaseLayerFallback(
+    VideoColorRenderRequest& request)
+{
+  request.source.classification = VideoSourceClassification::DOLBY_VISION_PROFILE_7;
+  request.source.dolbyVision = {7,
+                                9,
+                                1,
+                                true,
+                                true,
+                                DolbyVisionResidualRequirement::REQUIRED,
+                                DolbyVisionBaseLayerCompatibility::HDR10_COMPATIBLE};
+  request.source.staticMetadata.contentLight = VideoContentLightMetadata{1000, 400};
+  request.desiredOutput.encoding = OutputEncoding::PQ_BT2020;
+  request.desiredOutput.mode = VideoOutputMode::HDR_PQ;
+  request.desiredOutput.renderTarget.minimumLuminanceNits = 0.005F;
+  request.desiredOutput.renderTarget.peakLuminanceNits = 600.0F;
+  request.desiredOutput.renderTarget.luminanceSource = HdrOutputLuminanceSource::ACTIVE_DISPLAY;
+
+  DirectVideoExecutionAuthorization authorization;
+  authorization.identity = request.identity;
+  authorization.handle = request.handle;
+  authorization.source = request.source;
+  authorization.desiredOutput = request.desiredOutput;
+  authorization.disposition = PolicyDisposition::SAFE_FALLBACK;
+  authorization.execution = ColorExecutionDisposition::SAFE_FALLBACK;
+  authorization.safeFallbackExecution = SafeFallbackExecution::DIRECT_PRESENTATION;
+  authorization.reason = PolicyReason::DV_BASE_LAYER_FALLBACK;
+  authorization.rendererGeneration = request.rendererGeneration;
+  authorization.rendererExecutionGeneration = request.rendererExecutionGeneration;
+  authorization.displayGeneration = request.displayGeneration;
+  authorization.settingsGeneration = request.settingsGeneration;
+  authorization.visibleCrop = request.visibleCrop;
+  authorization.displayPeakLuminanceNits = 600.0F;
+  return authorization;
+}
+
+LibplaceboFrameBuildResult BuildDirect(ImportedSlot& fixture,
+                                       const DirectVideoExecutionAuthorization& authorization)
+{
+  auto borrowed = fixture.Borrow();
+  EXPECT_TRUE(borrowed.IsAccepted());
+  if (!borrowed.IsAccepted())
+    return {};
+  auto execution = QualifiedVideoExecution::Direct(authorization);
+  return CLibplaceboSourceFrameBuilder{}.BuildPrimary(
+      {std::move(*borrowed.borrow), nullptr, &execution});
+}
 } // namespace
 
 TEST(LibplaceboSourceFrameBuilderTest, PrimaryBorrowBuildsExactTwoPlaneTransientFrame)
@@ -505,6 +553,32 @@ TEST(LibplaceboSourceFrameBuilderTest, DolbyVisionBackingRemainsAddressStableAcr
   EXPECT_FLOAT_EQ(moved.Frames().front().Frame().repr.dovi->comp[0].poly_coeffs[0][1], 1.0F);
 }
 
+TEST(LibplaceboSourceFrameBuilderTest, Profile7MelBuildsQualifiedDolbyVisionDescription)
+{
+  ImportedSlot fixture;
+  ConfigureQualifiedNoNlqDolbyVision(fixture.request);
+  fixture.request.source.classification = VideoSourceClassification::DOLBY_VISION_PROFILE_7;
+  fixture.request.source.dolbyVision = {7,
+                                        9,
+                                        0,
+                                        true,
+                                        true,
+                                        DolbyVisionResidualRequirement::NONE,
+                                        DolbyVisionBaseLayerCompatibility::HDR10_COMPATIBLE};
+  ASSERT_TRUE(fixture.request.source.IsStructurallyValid());
+  auto borrowed = fixture.Borrow();
+  ASSERT_TRUE(borrowed.IsAccepted());
+
+  const auto result =
+      CLibplaceboSourceFrameBuilder{}.BuildPrimary({std::move(*borrowed.borrow), &fixture.request});
+
+  ASSERT_TRUE(result.IsSuccess());
+  const auto& frame = result.prepared->Frames().front().Frame();
+  EXPECT_EQ(frame.repr.sys, PL_COLOR_SYSTEM_DOLBYVISION);
+  EXPECT_NE(frame.repr.dovi, nullptr);
+  EXPECT_EQ(frame.color.transfer, PL_COLOR_TRC_PQ);
+}
+
 TEST(LibplaceboSourceFrameBuilderTest, HlgSourceTransferRemainsHlgAndPreparedFrameOwnsNoTexture)
 {
   ImportedSlot fixture;
@@ -540,4 +614,139 @@ TEST(LibplaceboSourceFrameBuilderTest, UnspecifiedDolbyVisionTransferIsNotReinte
   const auto result = builder.BuildPrimary({std::move(*borrowed.borrow), &fixture.request});
 
   EXPECT_EQ(result.status, LibplaceboFrameBuildStatus::INVALID_SOURCE_COLOR);
+}
+
+TEST(LibplaceboSourceFrameBuilderTest,
+     AuthorizedProfile7CompatibleBaseFallbackDescribesPqWithoutDolbyVision)
+{
+  ImportedSlot fixture;
+  const auto authorization = MakeCompatibleDolbyVisionBaseLayerFallback(fixture.request);
+  ASSERT_TRUE(authorization.IsGenerationQualified());
+  ASSERT_TRUE(authorization.source.IsStructurallyValid());
+
+  const auto result = BuildDirect(fixture, authorization);
+
+  ASSERT_TRUE(result.IsSuccess());
+  ASSERT_TRUE(result.prepared.has_value());
+  const auto& frame = result.prepared->Frames().front().Frame();
+  EXPECT_EQ(authorization.source.classification, VideoSourceClassification::DOLBY_VISION_PROFILE_7);
+  EXPECT_EQ(frame.repr.dovi, nullptr);
+  EXPECT_EQ(frame.repr.sys, PL_COLOR_SYSTEM_BT_2020_NC);
+  EXPECT_EQ(frame.color.primaries, PL_COLOR_PRIM_BT_2020);
+  EXPECT_EQ(frame.color.transfer, PL_COLOR_TRC_PQ);
+  EXPECT_EQ(frame.color.hdr.max_cll, 1000.0F);
+  EXPECT_EQ(frame.color.hdr.max_fall, 400.0F);
+}
+
+TEST(LibplaceboSourceFrameBuilderTest, UnprovenProfile7BaseFallbackFailsClosed)
+{
+  ImportedSlot fixture;
+  auto authorization = MakeCompatibleDolbyVisionBaseLayerFallback(fixture.request);
+  authorization.source.dolbyVision->baseLayerCompatibility =
+      DolbyVisionBaseLayerCompatibility::UNPROVEN;
+  ASSERT_TRUE(authorization.IsGenerationQualified());
+
+  const auto result = BuildDirect(fixture, authorization);
+
+  EXPECT_EQ(result.status, LibplaceboFrameBuildStatus::INVALID_SOURCE_COLOR);
+  EXPECT_FALSE(result.prepared.has_value());
+}
+
+TEST(LibplaceboSourceFrameBuilderTest, SemanticallyInconsistentProfile7DirectAuthorizationFailsClosed)
+{
+  ImportedSlot fixture;
+  auto authorization = MakeCompatibleDolbyVisionBaseLayerFallback(fixture.request);
+  authorization.disposition = PolicyDisposition::SUPPORTED;
+  authorization.execution = ColorExecutionDisposition::DIRECT;
+  authorization.safeFallbackExecution = SafeFallbackExecution::NONE;
+  ASSERT_TRUE(authorization.IsGenerationQualified());
+
+  const auto result = BuildDirect(fixture, authorization);
+
+  EXPECT_EQ(result.status, LibplaceboFrameBuildStatus::INVALID_SOURCE_COLOR);
+  EXPECT_FALSE(result.prepared.has_value());
+}
+
+TEST(LibplaceboSourceFrameBuilderTest, Profile5CannotUseCompatibleBaseFallbackRoute)
+{
+  ImportedSlot fixture;
+  auto authorization = MakeCompatibleDolbyVisionBaseLayerFallback(fixture.request);
+  authorization.source.classification = VideoSourceClassification::DOLBY_VISION_PROFILE_5;
+  authorization.source.dolbyVision = {5,
+                                      9,
+                                      1,
+                                      true,
+                                      false,
+                                      DolbyVisionResidualRequirement::NONE,
+                                      DolbyVisionBaseLayerCompatibility::HDR10_COMPATIBLE};
+  ASSERT_TRUE(authorization.IsGenerationQualified());
+
+  const auto result = BuildDirect(fixture, authorization);
+
+  EXPECT_EQ(result.status, LibplaceboFrameBuildStatus::INVALID_SOURCE_COLOR);
+  EXPECT_FALSE(result.prepared.has_value());
+}
+
+TEST(LibplaceboSourceFrameBuilderTest, Profile81CompatibleBaseFallbackRemainsAvailable)
+{
+  ImportedSlot fixture;
+  auto authorization = MakeCompatibleDolbyVisionBaseLayerFallback(fixture.request);
+  authorization.source.classification = VideoSourceClassification::DOLBY_VISION_PROFILE_8_1;
+  authorization.source.dolbyVision = {8,
+                                      9,
+                                      1,
+                                      true,
+                                      false,
+                                      DolbyVisionResidualRequirement::NONE,
+                                      DolbyVisionBaseLayerCompatibility::HDR10_COMPATIBLE};
+  authorization.reason = PolicyReason::DV_OPTIONAL_RESHAPE_SKIPPED;
+  ASSERT_TRUE(authorization.IsGenerationQualified());
+
+  const auto result = BuildDirect(fixture, authorization);
+
+  ASSERT_TRUE(result.IsSuccess());
+  EXPECT_EQ(result.prepared->Frames().front().Frame().repr.dovi, nullptr);
+  EXPECT_EQ(result.prepared->Frames().front().Frame().color.transfer, PL_COLOR_TRC_PQ);
+}
+
+TEST(LibplaceboSourceFrameBuilderTest, OrdinaryHdr10AndSdrDirectDescriptionsRemainUnchanged)
+{
+  for (const auto format : {AV_PIX_FMT_P010LE, AV_PIX_FMT_NV12})
+  {
+    ImportedSlot fixture{format};
+    DirectVideoExecutionAuthorization authorization;
+    authorization.identity = fixture.request.identity;
+    authorization.handle = fixture.request.handle;
+    authorization.source = fixture.request.source;
+    authorization.desiredOutput = fixture.request.desiredOutput;
+    authorization.disposition = PolicyDisposition::SUPPORTED;
+    authorization.execution = ColorExecutionDisposition::DIRECT;
+    authorization.rendererGeneration = fixture.request.rendererGeneration;
+    authorization.rendererExecutionGeneration = fixture.request.rendererExecutionGeneration;
+    authorization.displayGeneration = fixture.request.displayGeneration;
+    authorization.settingsGeneration = fixture.request.settingsGeneration;
+    authorization.visibleCrop = fixture.request.visibleCrop;
+
+    if (format == AV_PIX_FMT_P010LE)
+    {
+      authorization.desiredOutput.encoding = OutputEncoding::PQ_BT2020;
+      authorization.desiredOutput.mode = VideoOutputMode::HDR_PQ;
+      authorization.desiredOutput.renderTarget.minimumLuminanceNits = 0.005F;
+      authorization.desiredOutput.renderTarget.peakLuminanceNits = 600.0F;
+      authorization.desiredOutput.renderTarget.luminanceSource =
+          HdrOutputLuminanceSource::ACTIVE_DISPLAY;
+    }
+    else
+    {
+      authorization.desiredOutput.encoding = OutputEncoding::SDR_BT709;
+      authorization.desiredOutput.mode = VideoOutputMode::SDR;
+    }
+
+    ASSERT_TRUE(authorization.IsGenerationQualified());
+    const auto result = BuildDirect(fixture, authorization);
+    ASSERT_TRUE(result.IsSuccess());
+    EXPECT_EQ(result.prepared->Frames().front().Frame().repr.dovi, nullptr);
+    EXPECT_EQ(result.prepared->Frames().front().Frame().color.transfer,
+              format == AV_PIX_FMT_P010LE ? PL_COLOR_TRC_PQ : PL_COLOR_TRC_BT_1886);
+  }
 }

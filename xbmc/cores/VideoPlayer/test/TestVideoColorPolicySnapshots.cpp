@@ -36,17 +36,21 @@ VideoAuthorityRevocationRequest Request(VideoAuthorityRevocationEvent event)
     case Event::TIMELINE_INVALIDATION:
     case Event::PRESENTATION_RESET:
     case Event::CURRENT_PRESENTATION_LOST:
-      return {event, Scope::PRESENTATION | Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW};
+      return {event, Scope::PRESENTATION | Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW |
+                         Scope::PLATFORM_PREPARATION};
     case Event::RENDERER_RECONFIGURE:
       return {event, Scope::PRESENTATION | Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW |
-                         Scope::POLICY_QUALIFICATION};
+                         Scope::POLICY_QUALIFICATION | Scope::PLATFORM_PREPARATION};
     case Event::SHUTDOWN:
     case Event::OWNERSHIP_CONTAINMENT:
       return {event, Scope::PRESENTATION | Scope::ADMISSION | Scope::CURRENT_OUTPUT |
-                         Scope::OUTPUT_SHADOW};
+                         Scope::OUTPUT_SHADOW | Scope::PLATFORM_PREPARATION};
     case Event::COLOR_POLICY_CHANGE:
-      return {event, Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW | Scope::POLICY_QUALIFICATION};
+      return {event, Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW |
+                         Scope::POLICY_QUALIFICATION | Scope::PLATFORM_PREPARATION};
     case Event::OUTPUT_ADAPTER_CHANGE:
+      return {event, Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW |
+                         Scope::OUTPUT_TRANSITION | Scope::PLATFORM_PREPARATION};
     case Event::NEWER_OUTPUT_AUTHORIZATION:
       return {event, Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW | Scope::OUTPUT_TRANSITION};
     case Event::PLATFORM_CAPABILITY_LOSS:
@@ -54,10 +58,11 @@ VideoAuthorityRevocationRequest Request(VideoAuthorityRevocationEvent event)
       return {event, Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW | Scope::PLATFORM_PREPARATION};
     case Event::FLUSH_PRESERVE:
       return {event,
-              Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW | Scope::POLICY_QUALIFICATION};
+              Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW | Scope::POLICY_QUALIFICATION |
+                  Scope::PLATFORM_PREPARATION};
     case Event::FLUSH_INVALIDATE:
       return {event, Scope::PRESENTATION | Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW |
-                         Scope::POLICY_QUALIFICATION};
+                         Scope::POLICY_QUALIFICATION | Scope::PLATFORM_PREPARATION};
   }
   return {};
 }

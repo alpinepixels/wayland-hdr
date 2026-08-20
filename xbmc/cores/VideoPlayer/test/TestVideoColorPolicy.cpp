@@ -844,6 +844,33 @@ TEST(TestVideoColorPolicy, Profile7NeverMergesResidualAndNeedsProvenBase)
   EXPECT_EQ(Resolve(source).reason, PolicyReason::DV_RESIDUAL_REQUIRED);
 }
 
+TEST(TestVideoColorPolicy, Profile7MelUsesQualifiedSingleLayerReshape)
+{
+  auto source = Source(VideoSourceClassification::DOLBY_VISION_PROFILE_7);
+  source.dolbyVision->enhancementLayerPresent = true;
+  source.dolbyVision->residualRequirement = DolbyVisionResidualRequirement::NONE;
+  source.dolbyVisionReshape.residualDisabled = true;
+  ASSERT_TRUE(source.IsStructurallyValid());
+
+  const auto result = Resolve(source);
+
+  EXPECT_EQ(result.disposition, PolicyDisposition::SUPPORTED);
+  EXPECT_EQ(result.execution, ColorExecutionDisposition::QUALIFIED);
+  EXPECT_EQ(result.safeFallbackExecution, SafeFallbackExecution::NONE);
+  EXPECT_EQ(result.processing.path, ProcessingPath::COLOR_PROCESSOR);
+  EXPECT_EQ(result.processing.dolbyVisionReshape, DolbyVisionReshapeMode::REQUIRED);
+  EXPECT_EQ(result.processing.dynamicMetadata, DynamicMetadataMode::PROCESS);
+  EXPECT_EQ(result.desiredOutput.encoding, OutputEncoding::PQ_BT2020);
+  EXPECT_EQ(result.desiredOutput.mode, VideoOutputMode::HDR_PQ);
+
+  const auto nlq = WithNlq(source);
+  ASSERT_TRUE(nlq.IsStructurallyValid());
+  const auto fallback = Resolve(nlq);
+  EXPECT_EQ(fallback.disposition, PolicyDisposition::SAFE_FALLBACK);
+  EXPECT_EQ(fallback.safeFallbackExecution, SafeFallbackExecution::DIRECT_PRESENTATION);
+  EXPECT_EQ(fallback.reason, PolicyReason::DV_BASE_LAYER_FALLBACK);
+}
+
 TEST(TestVideoColorPolicy, Profile81RecordsApplyAndSkip)
 {
   const auto source = Source(VideoSourceClassification::DOLBY_VISION_PROFILE_8_1);

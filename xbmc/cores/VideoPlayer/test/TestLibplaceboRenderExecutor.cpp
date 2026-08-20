@@ -80,6 +80,7 @@ struct RenderObservation
   decltype(pl_frame{}.first_field) sourceFirstField{PL_FIELD_NONE};
   bool hasDeinterlaceParams{};
   bool usesBob{};
+  bool hasDolbyVision{};
 };
 
 RenderObservation g_render;
@@ -105,6 +106,7 @@ bool Render(pl_renderer,
   {
     g_render.sourceField = source->field;
     g_render.sourceFirstField = source->first_field;
+    g_render.hasDolbyVision = source->repr.dovi != nullptr;
   }
 
   g_render.hasDeinterlaceParams =
@@ -181,6 +183,48 @@ VideoColorRenderRequest Request()
   request.importedLayout.planes[1] = {2, 1, 1};
   request.importedLayout.packing = request.source.layout.packing;
   return request;
+}
+
+void ConfigureQualifiedProfile7Mel(VideoColorRenderRequest& request)
+{
+  request.source.classification = VideoSourceClassification::DOLBY_VISION_PROFILE_7;
+  request.source.encoding = {AVCOL_PRI_BT2020, AVCOL_TRC_SMPTE2084, AVCOL_SPC_BT2020_NCL,
+                             VideoColorRange::LIMITED, AVCHROMA_LOC_LEFT};
+  request.source.dolbyVision = {7,
+                                9,
+                                1,
+                                true,
+                                true,
+                                DolbyVisionResidualRequirement::NONE,
+                                DolbyVisionBaseLayerCompatibility::HDR10_COMPATIBLE};
+  request.source.dynamicMetadata.dolbyVisionRpu = {
+      DynamicMetadataStatus::VALID, DynamicMetadataRole::PRIMARY, true, {1, 2, 3}};
+  auto& reshape = request.source.dolbyVisionReshape;
+  reshape.status = DolbyVisionReshapeStatus::COMPLETE;
+  reshape.baseLayerBitDepth = 10;
+  reshape.enhancementLayerBitDepth = 10;
+  reshape.outputBitDepth = 12;
+  reshape.residualDisabled = true;
+  reshape.nonlinearOffsets = {0.125, -0.25, 0.375};
+  reshape.nonlinearMatrix = {1.0, 0.1, 0.2, 0.3, 1.1, 0.4, 0.5, 0.6, 1.2};
+  reshape.linearMatrix = {0.9, 0.08, 0.07, 0.06, 0.8, 0.05, 0.04, 0.03, 0.7};
+  for (auto& component : reshape.components)
+  {
+    component.pivots = {0.0, 1.0};
+    DolbyVisionReshapePiece piece;
+    piece.polynomial.order = 1;
+    piece.polynomial.coefficients = {0.0, 1.0, 0.0};
+    component.pieces.emplace_back(piece);
+  }
+  request.source.dolbyVisionLuminance = {true, 7, 3079, 0.758F, 0.321F};
+  request.processing.dolbyVisionReshape = DolbyVisionReshapeMode::REQUIRED;
+  request.processing.dynamicMetadata = DynamicMetadataMode::PROCESS;
+  request.processing.colorMap.mode = VideoColorMapMode::DISPLAY_PEAK_ADAPTATION;
+  request.desiredOutput.encoding = OutputEncoding::PQ_BT2020;
+  request.desiredOutput.mode = VideoOutputMode::HDR_PQ;
+  request.desiredOutput.renderTarget.minimumLuminanceNits = 0.005F;
+  request.desiredOutput.renderTarget.peakLuminanceNits = 600.0F;
+  request.desiredOutput.renderTarget.luminanceSource = HdrOutputLuminanceSource::ACTIVE_DISPLAY;
 }
 
 class Lifetime final : public IImportedSourceLifetime
@@ -663,6 +707,71 @@ TEST(LibplaceboRenderExecutorTest,
             RendererSlotTransitionStatus::ACCEPTED);
   EXPECT_EQ(scene.importer.retireCalls, 1U);
   EXPECT_EQ(scene.lifetimeDestroys, 1U);
+}
+
+TEST(LibplaceboRenderExecutorTest,
+     Profile7MelIssuesExactWorkWithDoviAndRetiresOnlyAfterCompletion)
+{
+  g_render = {};
+  Scene scene{true};
+  ConfigureQualifiedProfile7Mel(scene.request);
+  CompletionProvider completion;
+  CLibplaceboRenderExecutor executor;
+
+  const auto execution = QualifiedVideoExecution::Process(scene.request);
+  ASSERT_TRUE(execution.IsGenerationQualified());
+  ASSERT_EQ(scene.request.source.classification, VideoSourceClassification::DOLBY_VISION_PROFILE_7);
+
+  const auto result = executor.ExecutePrimary(scene.backend, scene.core, completion, scene.slots,
+                                              *scene.target, scene.slot, scene.request.identity,
+                                              scene.resources.primary, execution);
+  ASSERT_EQ(result.status, LibplaceboOperationStatus::SUCCESS);
+  ASSERT_TRUE(result.completion);
+  EXPECT_NE(result.work.workGeneration, 0U);
+  EXPECT_EQ(g_render.renders, 1U);
+  EXPECT_TRUE(g_render.hasDolbyVision);
+
+  ASSERT_EQ(scene.slots.Retire(scene.slot, Context()), RendererSlotTransitionStatus::ACCEPTED);
+  EXPECT_EQ(scene.slots.RetireImportedResource(scene.slot, scene.resources.primary,
+                                               scene.backend.Snapshot(), scene.importer),
+            RendererSlotTransitionStatus::PENDING_COMPLETION);
+  EXPECT_EQ(scene.lifetimeDestroys, 0U);
+  completion.complete = true;
+  EXPECT_EQ(executor.MaintainCompletions(scene.backend, completion, scene.slots, *scene.target).completed,
+            1U);
+  EXPECT_EQ(scene.slots.RetireImportedResource(scene.slot, scene.resources.primary,
+                                               scene.backend.Snapshot(), scene.importer),
+            RendererSlotTransitionStatus::ACCEPTED);
+  EXPECT_EQ(scene.lifetimeDestroys, 1U);
+}
+
+TEST(LibplaceboRenderExecutorTest, Profile7ResidualOrNlqCannotIssueMelWork)
+{
+  for (const bool nlq : {false, true})
+  {
+    g_render = {};
+    Scene scene;
+    ConfigureQualifiedProfile7Mel(scene.request);
+    if (nlq)
+      scene.request.source.dolbyVisionReshape.hasNlq = true;
+    else
+    {
+      scene.request.source.dolbyVision->residualRequirement =
+          DolbyVisionResidualRequirement::REQUIRED;
+      scene.request.source.dolbyVisionReshape.residualDisabled = false;
+    }
+    CompletionProvider completion;
+    CLibplaceboRenderExecutor executor;
+
+    const auto result = executor.ExecutePrimary(scene.backend, scene.core, completion, scene.slots,
+                                                *scene.target, scene.slot, scene.request.identity,
+                                                scene.resources.primary,
+                                                QualifiedVideoExecution::Process(scene.request));
+    EXPECT_NE(result.status, LibplaceboOperationStatus::SUCCESS);
+    EXPECT_EQ(result.work.workGeneration, 0U);
+    EXPECT_EQ(g_render.renders, 0U);
+    EXPECT_EQ(completion.reserveCalls, 0U);
+  }
 }
 
 TEST(LibplaceboRenderExecutorTest,

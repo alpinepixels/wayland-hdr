@@ -175,6 +175,20 @@ TEST(LibplaceboArchitectureTrenchTest, DuplicateAuxiliaryLeaseIsRejectedWithoutC
   EXPECT_EQ(*resources.primary.primaryHandle, PrimaryHandle());
 }
 
+TEST(LibplaceboArchitectureTrenchTest, DuplicateAuxiliaryRoleIsRejectedWithoutChangingPrimary)
+{
+  auto resources = PresentationResourceSet::SinglePrimary(PresentationIdentity(), PrimaryHandle());
+  resources.auxiliaryResources = {
+      {PresentationResourceRole::ENHANCEMENT_LAYER, std::nullopt,
+       PresentationResourceLeaseIdentity{301, 23}},
+      {PresentationResourceRole::ENHANCEMENT_LAYER, std::nullopt,
+       PresentationResourceLeaseIdentity{302, 29}}};
+
+  EXPECT_FALSE(resources.IsStructurallyValid());
+  ASSERT_TRUE(resources.primary.primaryHandle.has_value());
+  EXPECT_EQ(*resources.primary.primaryHandle, PrimaryHandle());
+}
+
 TEST(LibplaceboArchitectureTrenchTest, CompletionTokenRequiresExactContextAndWorkIdentity)
 {
   RendererCompletionToken token{OpenGlContext(), Work(), RendererCompletionState::PENDING};

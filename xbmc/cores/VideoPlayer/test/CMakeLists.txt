@@ -2,11 +2,14 @@ set(SOURCES TestAudioFrameAdmission.cpp
             TestAudioPacketIdentity.cpp
             TestAudioPacketProvenance.cpp
             TestDVDAudioCodecFFmpeg.cpp
+            TestFFmpegVideoPacket.cpp
+            TestFFmpegSecondaryContributorDecoder.cpp
             TestDVDAudioCodecPassthrough.cpp
             TestPresentationScheduler.cpp
             TestPresentationTimingSnapshot.cpp
             TestRenderFactory.cpp
             TestRenderManagerFlush.cpp
+            TestSecondaryVideoContributor.cpp
             TestRendererQualifiedExecution.cpp
             TestVideoAuthorityRevocation.cpp
             TestVideoColorReconfiguration.cpp
@@ -26,6 +29,7 @@ set(SOURCES TestAudioFrameAdmission.cpp
             TestVideoOutputPreparationCollector.cpp
             TestVideoOutputShadow.cpp
             TestVideoPicture.cpp
+            TestSourceContributorIdentity.cpp
             TestVideoPlayer.cpp
             TestVideoPlayerAudioTimelineAdmission.cpp
             TestVideoPlayerVideoRecovery.cpp)
@@ -35,14 +39,20 @@ if(TARGET ${APP_NAME_LC}::LibPlacebo)
                       TestLibplaceboArchitectureTrench.cpp
                       TestLibplaceboArchitectureTrenchCompletion.cpp
                       TestLibplaceboCompletion.cpp
+                      TestLibplaceboFELCapability.cpp
                       TestLibplaceboRenderCore.cpp
                       TestLibplaceboRenderExecutor.cpp
                       TestLibplaceboRenderExecution.cpp
                       TestLibplaceboStaticColorExecution.cpp
                       TestLibplaceboRendererSlots.cpp
+                      TestPresentationTransaction.cpp
                       TestLibplaceboSourceFrameBuilder.cpp
                       TestSoftwareFrameImporter.cpp
                       TestRendererLibplacebo.cpp)
+endif()
+
+if(TARGET ${APP_NAME_LC}::Bluray)
+  list(APPEND SOURCES TestBlurayVideoStreamAssociation.cpp)
 endif()
 
 core_add_test_library(videoplayer_test)

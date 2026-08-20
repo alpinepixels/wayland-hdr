@@ -50,6 +50,18 @@ PresentationResourceSet Resources()
 {
   return PresentationResourceSet::SinglePrimary(Presentation(), {0, 4});
 }
+PresentationResourceSet DualResources()
+{
+  auto resources = Resources();
+  resources.auxiliaryResources = {
+      {PresentationResourceRole::ENHANCEMENT_LAYER, std::nullopt,
+       PresentationResourceLeaseIdentity{17, 29}}};
+  return resources;
+}
+RendererWorkContributors Contributors(const PresentationResourceSet& resources)
+{
+  return {resources.primary, resources.auxiliaryResources};
+}
 class Importer final : public ILibplaceboFrameImporter
 {
 public:
@@ -139,6 +151,138 @@ TEST(LibplaceboRenderExecutionTest, WorkReservationIsAtomicPendingAndExactlyReco
   EXPECT_EQ(target.target->CurrentContent()->physicalCompletion, RendererCompletionState::COMPLETE);
   EXPECT_EQ(target.target->RetireContent(reserved.content, Context()),
             LibplaceboRenderTargetStatus::SUCCESS);
+}
+
+TEST(LibplaceboRenderExecutionTest,
+     MultiResourceWorkRetainsEveryExactContributorUntilOneExactCompletion)
+{
+  CLibplaceboRendererSlots slots(1);
+  const auto resources = DualResources();
+  const auto contributors = Contributors(resources);
+  ASSERT_TRUE(resources.IsStructurallyValid());
+  ASSERT_TRUE(contributors.IsStructurallyValid());
+
+  const auto slot = slots.ReserveForStructuralOwnership(resources, Context());
+  ASSERT_TRUE(slot.IsAccepted());
+  Importer importer;
+  auto importedBl = Imported(resources.primary);
+  auto importedEl = Imported(resources.auxiliaryResources.front());
+  ASSERT_EQ(slots.AttachImportedResource(slot.handle, resources.primary, Context(), importedBl,
+                                         importer, Backend()),
+            RendererSlotImportStatus::ACCEPTED);
+  ASSERT_EQ(slots.AttachImportedResource(slot.handle, resources.auxiliaryResources.front(), Context(),
+                                         importedEl, importer, Backend()),
+            RendererSlotImportStatus::ACCEPTED);
+
+  COpenGLLibplaceboRenderTargetProvider provider{{Format, Texture, Destroy}};
+  const auto target = provider.Create(Backend(), {Context(), 16, 16});
+  ASSERT_EQ(target.status, LibplaceboRenderTargetStatus::SUCCESS);
+  CLibplaceboRenderWorkCoordinator coordinator;
+  const auto reserved =
+      coordinator.Reserve(slots, *target.target, slot.handle, Presentation(), contributors, Context());
+  ASSERT_TRUE(reserved.IsAccepted());
+  EXPECT_EQ(reserved.work.resource, resources.primary);
+  EXPECT_EQ(reserved.contributors.primary, resources.primary);
+  ASSERT_EQ(reserved.contributors.auxiliary.size(), 1U);
+  EXPECT_EQ(reserved.contributors.auxiliary.front(), resources.auxiliaryResources.front());
+
+  const auto pending = slots.Snapshot(slot.handle);
+  ASSERT_TRUE(pending);
+  ASSERT_EQ(pending->resourceStates.size(), 2U);
+  for (const auto& resource : pending->resourceStates)
+  {
+    ASSERT_EQ(resource.renderWork.size(), 1U);
+    EXPECT_EQ(resource.renderWork.front().completion.work, reserved.work);
+    ASSERT_EQ(resource.renderWork.front().participants.size(), 2U);
+    EXPECT_EQ(resource.renderWork.front().participants[0], resources.primary);
+    EXPECT_EQ(resource.renderWork.front().participants[1], resources.auxiliaryResources.front());
+  }
+
+  ASSERT_EQ(target.target->MarkContentSubmission(reserved.content, true, Context()),
+            LibplaceboRenderTargetStatus::SUCCESS);
+  ASSERT_EQ(slots.Retire(slot.handle, Context()), RendererSlotTransitionStatus::ACCEPTED);
+  EXPECT_EQ(slots.RetireImportedResource(slot.handle, resources.primary, Backend(), importer),
+            RendererSlotTransitionStatus::PENDING_COMPLETION);
+  EXPECT_EQ(slots.RetireImportedResource(slot.handle, resources.auxiliaryResources.front(), Backend(),
+                                         importer),
+            RendererSlotTransitionStatus::PENDING_COMPLETION);
+
+  EXPECT_TRUE(coordinator.ReconcileSyntheticCompletion(
+      slots, *target.target, reserved,
+      {Context(), reserved.work, RendererCompletionState::COMPLETE}));
+  EXPECT_EQ(slots.RetireImportedResource(slot.handle, resources.primary, Backend(), importer),
+            RendererSlotTransitionStatus::ACCEPTED);
+  EXPECT_EQ(slots.RetireImportedResource(slot.handle, resources.auxiliaryResources.front(), Backend(),
+                                         importer),
+            RendererSlotTransitionStatus::ACCEPTED);
+  EXPECT_FALSE(slots.Snapshot(slot.handle).has_value());
+}
+
+TEST(LibplaceboRenderExecutionTest,
+     MultiResourcePreIssueCancellationRemovesEveryParticipantWithoutCompletion)
+{
+  CLibplaceboRendererSlots slots(1);
+  const auto resources = DualResources();
+  const auto slot = slots.ReserveForStructuralOwnership(resources, Context());
+  ASSERT_TRUE(slot.IsAccepted());
+  Importer importer;
+  auto importedBl = Imported(resources.primary);
+  auto importedEl = Imported(resources.auxiliaryResources.front());
+  ASSERT_EQ(slots.AttachImportedResource(slot.handle, resources.primary, Context(), importedBl,
+                                         importer, Backend()),
+            RendererSlotImportStatus::ACCEPTED);
+  ASSERT_EQ(slots.AttachImportedResource(slot.handle, resources.auxiliaryResources.front(), Context(),
+                                         importedEl, importer, Backend()),
+            RendererSlotImportStatus::ACCEPTED);
+  COpenGLLibplaceboRenderTargetProvider provider{{Format, Texture, Destroy}};
+  const auto target = provider.Create(Backend(), {Context(), 16, 16});
+  ASSERT_EQ(target.status, LibplaceboRenderTargetStatus::SUCCESS);
+  CLibplaceboRenderWorkCoordinator coordinator;
+  const auto reserved = coordinator.Reserve(slots, *target.target, slot.handle, Presentation(),
+                                             Contributors(resources), Context());
+  ASSERT_TRUE(reserved.IsAccepted());
+  ASSERT_TRUE(coordinator.CancelPreIssue(slots, *target.target, reserved));
+
+  const auto snapshot = slots.Snapshot(slot.handle);
+  ASSERT_TRUE(snapshot);
+  ASSERT_EQ(snapshot->resourceStates.size(), 2U);
+  EXPECT_TRUE(snapshot->resourceStates[0].renderWork.empty());
+  EXPECT_TRUE(snapshot->resourceStates[1].renderWork.empty());
+  EXPECT_EQ(target.target->OutstandingUseCount(), 0U);
+}
+
+TEST(LibplaceboRenderExecutionTest,
+     StaleAuxiliaryGenerationCannotDowngradeToAPrimaryOnlyWorkIssue)
+{
+  CLibplaceboRendererSlots slots(1);
+  const auto resources = DualResources();
+  const auto slot = slots.ReserveForStructuralOwnership(resources, Context());
+  ASSERT_TRUE(slot.IsAccepted());
+  Importer importer;
+  auto importedBl = Imported(resources.primary);
+  auto importedEl = Imported(resources.auxiliaryResources.front());
+  ASSERT_EQ(slots.AttachImportedResource(slot.handle, resources.primary, Context(), importedBl,
+                                         importer, Backend()),
+            RendererSlotImportStatus::ACCEPTED);
+  ASSERT_EQ(slots.AttachImportedResource(slot.handle, resources.auxiliaryResources.front(), Context(),
+                                         importedEl, importer, Backend()),
+            RendererSlotImportStatus::ACCEPTED);
+  COpenGLLibplaceboRenderTargetProvider provider{{Format, Texture, Destroy}};
+  const auto target = provider.Create(Backend(), {Context(), 16, 16});
+  ASSERT_EQ(target.status, LibplaceboRenderTargetStatus::SUCCESS);
+
+  auto stale = Contributors(resources);
+  ++stale.auxiliary.front().auxiliaryIdentity->lifetimeGeneration;
+  CLibplaceboRenderWorkCoordinator coordinator;
+  const auto rejected = coordinator.Reserve(slots, *target.target, slot.handle, Presentation(), stale,
+                                            Context());
+  EXPECT_FALSE(rejected.IsAccepted());
+  EXPECT_EQ(rejected.status, LibplaceboRenderWorkReservationStatus::STALE_SOURCE);
+  const auto snapshot = slots.Snapshot(slot.handle);
+  ASSERT_TRUE(snapshot);
+  EXPECT_TRUE(snapshot->resourceStates[0].renderWork.empty());
+  EXPECT_TRUE(snapshot->resourceStates[1].renderWork.empty());
+  EXPECT_EQ(target.target->OutstandingUseCount(), 0U);
 }
 
 TEST(LibplaceboRenderExecutionTest,
