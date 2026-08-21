@@ -254,8 +254,9 @@ PresentationDecision EvaluatePresentation(const PresentationSchedulerSnapshot& s
   if (!firstDue)
   {
     const double presentationTime = snapshot.timing.MediaTime() + snapshot.timing.DisplayLatency();
-    if (!snapshot.past.has_value() &&
-        snapshot.timing.Direction() == PresentationDirection::FORWARD &&
+    // past is a renderer-retained PRESENT_PAST resource, not playback-history
+    // timing evidence. Its lifetime must not change forward near-due eligibility.
+    if (snapshot.timing.Direction() == PresentationDirection::FORWARD &&
         presentationTime >
             first.pts - PresentationLatenessPolicy::NEAR_DUE_FRAME_WINDOW *
                             snapshot.timing.FrameDuration())

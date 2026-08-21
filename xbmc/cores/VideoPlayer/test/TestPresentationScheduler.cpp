@@ -132,6 +132,23 @@ TEST(TestPresentationScheduler, NearDueBoundaryPreservesStrictLegacyComparison)
   EXPECT_EQ(due.reason, PresentationDecisionReason::DUE);
 }
 
+TEST(TestPresentationScheduler, NearDueRemainsEligibleWithRetainedPastOwnership)
+{
+  // PRESENT_PAST is renderer ownership retained for the existing presentation
+  // lifecycle. It is not playback-history evidence and must not suppress the
+  // forward near-due timing policy after steady-state playback has begun.
+  auto snapshot = Snapshot(61.0, {Frame(3, 100.0, 3)});
+  snapshot.current = Frame(2, 60.0, 2);
+  snapshot.past = Frame(1, 20.0, 1);
+
+  const auto decision = EvaluatePresentation(snapshot);
+
+  EXPECT_EQ(decision.type, PresentationDecisionType::PRESENT);
+  EXPECT_EQ(decision.reason, PresentationDecisionReason::NEAR_DUE);
+  ASSERT_TRUE(decision.selected.has_value());
+  EXPECT_EQ(decision.selected->handle, snapshot.queue.front().handle);
+}
+
 TEST(TestPresentationScheduler, LateSkipBoundaryAndHistoryCutoffAreExact)
 {
   const std::vector<PresentationUnit> queue{Frame(1, 0.0), Frame(2, 100.0, 2)};
