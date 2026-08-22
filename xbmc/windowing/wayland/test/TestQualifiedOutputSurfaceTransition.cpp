@@ -114,6 +114,39 @@ TEST(TestQualifiedOutputSurfaceTransition,
 }
 
 TEST(TestQualifiedOutputSurfaceTransition,
+     RecoveredGuiControlSurfaceRemainsPresentableWithoutVideoAuthority)
+{
+  EXPECT_TRUE(AllowsPhysicalSurfacePresentation(OutputPresentationAdmission::GUI_CONTROL,
+                                                std::nullopt));
+  EXPECT_FALSE(AllowsQualifiedVideoPresentation(OutputPresentationAdmission::GUI_CONTROL));
+}
+
+TEST(TestQualifiedOutputSurfaceTransition,
+     ReplacementAwaitingExactSuccessorRejectsAllPhysicalPresentation)
+{
+  const auto command = Command(OutputEncoding::PQ_BT2020, VideoOutputMode::HDR_PQ, 31, 41);
+  const auto surface = Surface(OutputSurfaceEncoding::PQ);
+  const auto lifetime = ReplacementLifetime(command, surface);
+
+  EXPECT_FALSE(
+      AllowsPhysicalSurfacePresentation(OutputPresentationAdmission::GUI_CONTROL, lifetime));
+  EXPECT_FALSE(AllowsQualifiedVideoPresentation(OutputPresentationAdmission::GUI_CONTROL));
+}
+
+TEST(TestQualifiedOutputSurfaceTransition,
+     ExactSuccessorActivationAllowsGuiAndQualifiedVideoPresentation)
+{
+  const auto command = Command(OutputEncoding::PQ_BT2020, VideoOutputMode::HDR_PQ, 31, 41);
+  const auto surface = Surface(OutputSurfaceEncoding::PQ);
+  auto lifetime = ReplacementLifetime(command, surface);
+  lifetime.successorState = QualifiedOutputSurfaceSuccessorState::ADOPTED;
+
+  EXPECT_TRUE(AllowsPhysicalSurfacePresentation(OutputPresentationAdmission::VIDEO_AND_GUI,
+                                                lifetime));
+  EXPECT_TRUE(AllowsQualifiedVideoPresentation(OutputPresentationAdmission::VIDEO_AND_GUI));
+}
+
+TEST(TestQualifiedOutputSurfaceTransition,
      StalePqSuccessorCannotOverwriteGuiRecoveryButFreshPlaybackMayReserveAgain)
 {
   const auto rejectedPq = Command(OutputEncoding::PQ_BT2020, VideoOutputMode::HDR_PQ, 41, 51);

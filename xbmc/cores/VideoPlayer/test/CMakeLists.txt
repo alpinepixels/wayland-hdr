@@ -4,9 +4,15 @@ set(SOURCES TestAudioFrameAdmission.cpp
             TestDVDAudioCodecFFmpeg.cpp
             TestFFmpegVideoPacket.cpp
             TestFFmpegSecondaryContributorDecoder.cpp
+            TestLayeredVideoContribution.cpp
+            TestPackedP7InputAdmissionQueue.cpp
+            TestPendingPrimaryContributorQueue.cpp
+            TestVideoLifecycleTransitionReason.cpp
             TestDVDAudioCodecPassthrough.cpp
             TestPresentationScheduler.cpp
+            TestPresentationCadenceTrace.cpp
             TestPresentationTimingSnapshot.cpp
+            TestQualifiedLayeredSourceInputs.cpp
             TestRenderFactory.cpp
             TestRenderManagerFlush.cpp
             TestSecondaryVideoContributor.cpp
@@ -40,6 +46,9 @@ if(TARGET ${APP_NAME_LC}::LibPlacebo)
                       TestLibplaceboArchitectureTrenchCompletion.cpp
                       TestLibplaceboCompletion.cpp
                       TestLibplaceboFELCapability.cpp
+                      TestLibplaceboIsolatedTargetPool.cpp
+                      TestLibplaceboStablePresentation.cpp
+                      TestQualifiedLayeredPresentationResources.cpp
                       TestLibplaceboRenderCore.cpp
                       TestLibplaceboRenderExecutor.cpp
                       TestLibplaceboRenderExecution.cpp
@@ -65,6 +74,7 @@ if(TARGET ${APP_NAME_LC}::LibPlacebo AND TARGET ${APP_NAME_LC}::OpenGl)
       TestOpenGLLibplaceboBackend.cpp
       TestOpenGLLibplaceboCompletionProvider.cpp
       TestOpenGLLibplaceboDmaBufImporter.cpp
+      TestOpenGLLibplaceboGpuStageFences.cpp
       TestOpenGLLibplaceboRenderTarget.cpp
       TestOpenGLLibplaceboPresenter.cpp)
 

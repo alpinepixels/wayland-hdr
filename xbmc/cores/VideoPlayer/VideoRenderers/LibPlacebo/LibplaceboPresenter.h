@@ -17,6 +17,11 @@
 
 namespace KODI::VIDEO::LIBPLACEBO
 {
+enum class LibplaceboPresentationUseKind
+{
+  CANDIDATE_PROMOTION,
+  STABLE_REDRAW,
+};
 
 /*!
  * RenderManager-side scheduling proof. This is deliberately separate from
@@ -44,6 +49,18 @@ struct LibplaceboPresentationRequest
   const LibplaceboPresentationLayoutSnapshot* layout{};
   const CLibplaceboPresentationLayoutOwner* layoutOwner{};
   const ILibplaceboPresentationAuthorizationValidator* authorizationValidator{};
+  // Observation-only: RenderManager's retained past presentation. It is not
+  // consulted for target selection, authorization, or presenter ownership.
+  RenderFrameHandle diagnosticPastHandle;
+  // Diagnostic-only physical allocation attribution. It is never consulted
+  // for presenter admission or ownership and remains zero on the normal
+  // single-target path.
+  uint32_t diagnosticPhysicalTargetId{};
+  // Stable image contents may be drawn under the current output authority
+  // while a newer candidate remains incomplete. It never changes the stable
+  // content identity or its target owner.
+  std::optional<LibplaceboPresentationAuthorization> outputAuthorizationOverride;
+  LibplaceboPresentationUseKind useKind{LibplaceboPresentationUseKind::CANDIDATE_PROMOTION};
 
   LibplaceboPresentationRequest() = default;
   LibplaceboPresentationRequest(RendererWorkIdentity work_,
@@ -90,9 +107,12 @@ struct LibplaceboPresentationRequest
            executionLease->executionContext == target.executionContext &&
            executionLease->executionDomain == executionDomain && layout != nullptr &&
            layout->IsStructurallyValid() && layout->surface.executionContext == target.executionContext &&
-           layout->authorization.presentation.epoch == presentation.epoch &&
-           layout->authorization.presentation.sequence == presentation.sequence &&
-           layout->authorization.presentation.timelineGeneration == presentation.timelineGeneration &&
+           (outputAuthorizationOverride
+                ? layout->authorization == *outputAuthorizationOverride
+                : layout->authorization.presentation.epoch == presentation.epoch &&
+                      layout->authorization.presentation.sequence == presentation.sequence &&
+                      layout->authorization.presentation.timelineGeneration ==
+                          presentation.timelineGeneration) &&
            layoutOwner != nullptr && authorizationValidator != nullptr;
   }
 };
@@ -133,7 +153,7 @@ struct LibplaceboPresentationReservation
 class CLibplaceboPresentationCoordinator
 {
 public:
-  static constexpr uint32_t MAX_PENDING_PRESENTER_USES{1};
+  static constexpr uint32_t MAX_PENDING_CANDIDATE_PRESENTER_USES{1};
   explicit CLibplaceboPresentationCoordinator(uint64_t lastGeneration = 0)
     : m_lastGeneration(lastGeneration)
   {

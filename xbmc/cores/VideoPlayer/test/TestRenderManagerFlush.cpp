@@ -5952,11 +5952,12 @@ TEST(TestRenderManagerRealization, DuplicateFailureCannotRetireOrNotifyTwice)
 
 TEST(TestRenderManagerRealization, AllProducerReasonsUseSameOwnershipRetirement)
 {
-  const std::array<RendererFrameRealizationFailureReason, 4> reasons{
+  const std::array<RendererFrameRealizationFailureReason, 5> reasons{
       RendererFrameRealizationFailureReason::UNSUPPORTED_SOURCE,
       RendererFrameRealizationFailureReason::IMPORT_FAILED,
       RendererFrameRealizationFailureReason::IMPORTED_LAYOUT_INVALID,
-      RendererFrameRealizationFailureReason::IMPORT_PUBLICATION_FAILED};
+      RendererFrameRealizationFailureReason::IMPORT_PUBLICATION_FAILED,
+      RendererFrameRealizationFailureReason::DIAGNOSTIC_RENDER_SUPPRESSED};
 
   uint64_t generation = 661;
   for (const auto reason : reasons)

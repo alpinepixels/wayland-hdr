@@ -286,7 +286,7 @@ TEST(LibplaceboRenderExecutionTest,
 }
 
 TEST(LibplaceboRenderExecutionTest,
-     CurrentContentBlocksOverwriteAndExplicitRetirementIssuesNewIdentity)
+     PresentableContentMayBeReplacedWhileExactUsesGateRetirement)
 {
   CLibplaceboRendererSlots slots(1);
   const auto resources = Resources();
@@ -316,24 +316,34 @@ TEST(LibplaceboRenderExecutionTest,
       target.target->IsCurrentPresentableContent(differentPresentation, first.content, Context()));
   EXPECT_EQ(target.target->CurrentContent()->physicalCompletion, RendererCompletionState::PENDING);
 
-  const auto blocked = coordinator.Reserve(slots, *target.target, slot.handle, Presentation(),
-                                           resources.primary, Context());
-  EXPECT_FALSE(blocked.IsAccepted());
-  EXPECT_EQ(blocked.status, LibplaceboRenderWorkReservationStatus::ADMISSION_CLOSED);
+  // A presentable target is replaceable. The replacement receives a distinct
+  // content identity while the first exact GPU use remains independently
+  // retained until its completion is reconciled.
+  const auto replacement = coordinator.Reserve(slots, *target.target, slot.handle, Presentation(),
+                                               resources.primary, Context());
+  ASSERT_TRUE(replacement.IsAccepted());
   ASSERT_TRUE(target.target->CurrentContent());
-  EXPECT_EQ(target.target->CurrentContent()->identity, first.content);
-  EXPECT_EQ(target.target->OutstandingUseCount(), 1U);
+  EXPECT_EQ(target.target->CurrentContent()->identity, replacement.content);
+  EXPECT_NE(replacement.content, first.content);
+  EXPECT_EQ(target.target->OutstandingUseCount(), 2U);
 
   ASSERT_TRUE(coordinator.ReconcileSyntheticCompletion(
       slots, *target.target, first, {Context(), first.work, RendererCompletionState::COMPLETE}));
-  ASSERT_EQ(target.target->RetireContent(first.content, Context()),
+  EXPECT_EQ(target.target->RetireContent(first.content, Context()),
+            LibplaceboRenderTargetStatus::STALE_CONTENT);
+  ASSERT_EQ(target.target->MarkContentSubmission(replacement.content, true, Context()),
+            LibplaceboRenderTargetStatus::SUCCESS);
+  ASSERT_TRUE(coordinator.ReconcileSyntheticCompletion(
+      slots, *target.target, replacement,
+      {Context(), replacement.work, RendererCompletionState::COMPLETE}));
+  ASSERT_EQ(target.target->RetireContent(replacement.content, Context()),
             LibplaceboRenderTargetStatus::SUCCESS);
   const auto successor = coordinator.Reserve(slots, *target.target, slot.handle, Presentation(),
                                              resources.primary, Context());
   ASSERT_TRUE(successor.IsAccepted());
-  EXPECT_NE(successor.content, first.content);
-  EXPECT_GT(successor.content.contentGeneration, first.content.contentGeneration);
-  EXPECT_EQ(successor.content.target, first.target);
+  EXPECT_NE(successor.content, replacement.content);
+  EXPECT_GT(successor.content.contentGeneration, replacement.content.contentGeneration);
+  EXPECT_EQ(successor.content.target, replacement.target);
 }
 
 TEST(LibplaceboRenderExecutionTest,

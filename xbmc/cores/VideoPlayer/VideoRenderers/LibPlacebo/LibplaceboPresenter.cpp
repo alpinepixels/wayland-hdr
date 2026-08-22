@@ -23,7 +23,8 @@ LibplaceboPresentationReservation CLibplaceboPresentationCoordinator::Reserve(
   if (!target.IsCurrentPresentableContent(request.presentation, request.content,
                                           request.target.executionContext))
     return {LibplaceboOperationStatus::STALE_TARGET, {}};
-  if (target.PendingPresenterUseCount() >= MAX_PENDING_PRESENTER_USES)
+  if (request.useKind == LibplaceboPresentationUseKind::CANDIDATE_PROMOTION &&
+      target.PendingPresenterUseCount() >= MAX_PENDING_CANDIDATE_PRESENTER_USES)
     return {LibplaceboOperationStatus::RETRY_LATER, {}};
   if (m_lastGeneration == std::numeric_limits<uint64_t>::max())
     return {LibplaceboOperationStatus::RETRY_LATER, {}};

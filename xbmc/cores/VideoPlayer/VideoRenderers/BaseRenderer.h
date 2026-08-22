@@ -345,6 +345,10 @@ enum class RendererFrameRealizationFailureReason
   IMPORT_FAILED,
   IMPORTED_LAYOUT_INVALID,
   IMPORT_PUBLICATION_FAILED,
+  // Diagnostic-only: no importer or native render issue occurred. The
+  // frozen-output presenter remains active, while RenderManager retires this
+  // exact ordinary frame through its existing pre-GPU path.
+  DIAGNOSTIC_RENDER_SUPPRESSED,
 };
 
 struct RendererFrameRealizationResult

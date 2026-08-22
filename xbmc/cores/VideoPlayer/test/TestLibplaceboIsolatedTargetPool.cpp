@@ -1,0 +1,271 @@
+/* Copyright (C) 2026 Team Kodi. SPDX-License-Identifier: GPL-2.0-or-later */
+#include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboIsolatedTargetPool.h"
+#include "cores/VideoPlayer/VideoRenderers/LibPlacebo/OpenGLLibplaceboRenderTargetProvider.h"
+
+#include <gtest/gtest.h>
+
+using namespace KODI::VIDEO::LIBPLACEBO;
+
+namespace
+{
+int g_log, g_gpu, g_format, g_texture;
+
+pl_log Log()
+{
+  return reinterpret_cast<pl_log>(&g_log);
+}
+pl_gpu Gpu()
+{
+  return reinterpret_cast<pl_gpu>(&g_gpu);
+}
+pl_fmt Format(pl_gpu, enum pl_fmt_type, int, int, int, enum pl_fmt_caps)
+{
+  return reinterpret_cast<pl_fmt>(&g_format);
+}
+pl_tex Texture(pl_gpu, const pl_tex_params*)
+{
+  return reinterpret_cast<pl_tex>(&g_texture);
+}
+void Destroy(pl_gpu, pl_tex* texture)
+{
+  *texture = nullptr;
+}
+GraphicsExecutionContextIdentity Context()
+{
+  return {GraphicsBackendType::OPENGL, GraphicsPhysicalDeviceIdentity::UNKNOWN, 17};
+}
+LibplaceboBackendSnapshot Backend()
+{
+  return {Log(), Gpu(), Context(), {false, false, true, 0}, true,
+          {LibplaceboExecutionDomainKind::CONTEXT_AFFINE, 17}};
+}
+VideoPictureIdentity Presentation(uint64_t sequence)
+{
+  return {1, sequence, 3};
+}
+PresentationResourceLease PrimaryLease(const RendererSlotHandle& slot)
+{
+  return PresentationResourceLease::Primary(
+      {static_cast<int>(slot.index), slot.generation});
+}
+RendererWorkIdentity Work(RendererSlotHandle slot, uint64_t generation)
+{
+  return {slot, PrimaryLease(slot), generation, {}};
+}
+
+class IsolatedTargetPoolTest : public testing::Test
+{
+protected:
+  COpenGLLibplaceboRenderTargetProvider provider{{Format, Texture, Destroy}};
+
+  std::unique_ptr<LibplaceboRenderTargetResource> CreateTarget()
+  {
+    auto created = provider.Create(Backend(), {Context(), 16, 16});
+    return created.status == LibplaceboRenderTargetStatus::SUCCESS ? std::move(created.target)
+                                                                    : nullptr;
+  }
+
+  static void Issue(LibplaceboRenderTargetResource& target,
+                    const RendererWorkIdentity& work,
+                    const VideoPictureIdentity& presentation,
+                    uint64_t contentGeneration)
+  {
+    const RenderTargetContentIdentity content{target.Descriptor().identity, work, contentGeneration};
+    ASSERT_EQ(target.ReserveContent(content, presentation, Context()),
+              LibplaceboRenderTargetStatus::SUCCESS);
+    ASSERT_EQ(target.CommitContent(content, Context()), LibplaceboRenderTargetStatus::SUCCESS);
+    ASSERT_EQ(target.RegisterWork(work, content, presentation, Context()),
+              LibplaceboRenderTargetStatus::SUCCESS);
+    ASSERT_EQ(target.MarkContentSubmission(content, true, Context()),
+              LibplaceboRenderTargetStatus::SUCCESS);
+  }
+};
+} // namespace
+
+TEST_F(IsolatedTargetPoolTest, LiveWorksUseDistinctTargetsAndCapacityDoesNotAlias)
+{
+  CLibplaceboIsolatedTargetPool pool{2};
+  const RendererSlotHandle firstSlot{0, 11};
+  const RendererSlotHandle secondSlot{1, 12};
+  const auto first = pool.Reserve(firstSlot, Presentation(1), {}, [this] { return CreateTarget(); });
+  ASSERT_TRUE(first.IsAccepted());
+  const auto second = pool.Reserve(secondSlot, Presentation(2), {}, [this] { return CreateTarget(); });
+  ASSERT_TRUE(second.IsAccepted());
+  EXPECT_NE(first.physical.physicalTargetId, second.physical.physicalTargetId);
+  EXPECT_NE(first.target, second.target);
+
+  const auto exhausted =
+      pool.Reserve({2, 13}, Presentation(3), {}, [this] { return CreateTarget(); });
+  EXPECT_EQ(exhausted.status, IsolatedTargetReservationStatus::CAPACITY_EXHAUSTED);
+}
+
+TEST_F(IsolatedTargetPoolTest, ExactTargetWaitsForBothProducerAndPresentationCompletion)
+{
+  CLibplaceboIsolatedTargetPool pool{1};
+  const RendererSlotHandle slot{0, 11};
+  const auto presentation = Presentation(1);
+  const auto reservation = pool.Reserve(slot, presentation, {}, [this] { return CreateTarget(); });
+  ASSERT_TRUE(reservation.IsAccepted());
+  const auto work = Work(slot, 101);
+  Issue(*reservation.target, work, presentation, 201);
+  ASSERT_TRUE(pool.Commit(reservation, work));
+
+  const auto content = reservation.target->CurrentContent()->identity;
+  const RendererPresentationUseIdentity use{presentation, work, content,
+                                             reservation.target->Descriptor().identity, Context(), 301};
+  ASSERT_EQ(reservation.target->ReservePresentationUse(use), LibplaceboRenderTargetStatus::SUCCESS);
+  ASSERT_EQ(reservation.target->SubmitPresentationUse(use, true),
+            LibplaceboRenderTargetStatus::SUCCESS);
+  pool.MarkPresentationUse(work);
+  pool.RequestRelease(slot);
+
+  pool.Reclaim(Context());
+  ASSERT_EQ(pool.Find(work), reservation.target);
+
+  ASSERT_EQ(reservation.target->ReconcileWork({Context(), work, RendererCompletionState::COMPLETE}),
+            LibplaceboRenderTargetStatus::SUCCESS);
+  pool.Reclaim(Context());
+  ASSERT_EQ(pool.Find(work), reservation.target);
+
+  ASSERT_EQ(reservation.target->ReconcilePresentationUse(
+                {Context(), use, RendererCompletionState::COMPLETE}),
+            LibplaceboRenderTargetStatus::SUCCESS);
+  pool.Reclaim(Context());
+  EXPECT_EQ(pool.Find(work), nullptr);
+
+  const auto next = pool.Reserve({0, 12}, Presentation(2), {}, [this] { return CreateTarget(); });
+  ASSERT_TRUE(next.IsAccepted());
+  EXPECT_EQ(next.physical.physicalTargetId, reservation.physical.physicalTargetId);
+  EXPECT_EQ(pool.Find(work), nullptr);
+}
+
+TEST_F(IsolatedTargetPoolTest, StableTargetIsNotWritableOrRecyclableUntilReplacementCompletes)
+{
+  CLibplaceboIsolatedTargetPool pool{2};
+  const RendererSlotHandle firstSlot{0, 11};
+  const auto first = pool.Reserve(firstSlot, Presentation(1), {}, [this] { return CreateTarget(); });
+  ASSERT_TRUE(first.IsAccepted());
+  const auto firstWork = Work(firstSlot, 101);
+  Issue(*first.target, firstWork, Presentation(1), 201);
+  ASSERT_TRUE(pool.Commit(first, firstWork));
+  ASSERT_TRUE(pool.PromoteStable(firstWork));
+  pool.RequestRelease(firstSlot); // source slot may retire, stable output may not.
+
+  const RendererSlotHandle secondSlot{1, 12};
+  const auto second =
+      pool.Reserve(secondSlot, Presentation(2), {}, [this] { return CreateTarget(); });
+  ASSERT_TRUE(second.IsAccepted());
+  EXPECT_NE(first.physical.physicalTargetId, second.physical.physicalTargetId);
+
+  const auto firstContent = first.target->CurrentContent()->identity;
+  const RendererPresentationUseIdentity firstUse{Presentation(1), firstWork, firstContent,
+                                                  first.target->Descriptor().identity, Context(), 301};
+  ASSERT_EQ(first.target->ReservePresentationUse(firstUse), LibplaceboRenderTargetStatus::SUCCESS);
+  ASSERT_EQ(first.target->SubmitPresentationUse(firstUse, true),
+            LibplaceboRenderTargetStatus::SUCCESS);
+  pool.MarkPresentationUse(firstWork);
+  ASSERT_EQ(first.target->ReconcileWork({Context(), firstWork, RendererCompletionState::COMPLETE}),
+            LibplaceboRenderTargetStatus::SUCCESS);
+  pool.Reclaim(Context());
+  EXPECT_EQ(pool.Find(firstWork), first.target);
+
+  const auto secondWork = Work(secondSlot, 102);
+  Issue(*second.target, secondWork, Presentation(2), 202);
+  ASSERT_TRUE(pool.Commit(second, secondWork));
+  ASSERT_TRUE(pool.PromoteStable(secondWork));
+  pool.Reclaim(Context());
+  EXPECT_EQ(pool.Find(firstWork), first.target);
+
+  ASSERT_EQ(first.target->ReconcilePresentationUse(
+                {Context(), firstUse, RendererCompletionState::COMPLETE}),
+            LibplaceboRenderTargetStatus::SUCCESS);
+  pool.Reclaim(Context());
+  EXPECT_EQ(pool.Find(firstWork), nullptr);
+  EXPECT_EQ(pool.Find(secondWork), second.target);
+}
+
+TEST_F(IsolatedTargetPoolTest, StaleWorkCannotFreeAReusedTarget)
+{
+  CLibplaceboIsolatedTargetPool pool{1};
+  const RendererSlotHandle oldSlot{0, 11};
+  const auto oldReservation =
+      pool.Reserve(oldSlot, Presentation(1), {}, [this] { return CreateTarget(); });
+  ASSERT_TRUE(oldReservation.IsAccepted());
+  const auto oldWork = Work(oldSlot, 101);
+  Issue(*oldReservation.target, oldWork, Presentation(1), 201);
+  ASSERT_TRUE(pool.Commit(oldReservation, oldWork));
+  ASSERT_EQ(oldReservation.target->ReconcileWork({Context(), oldWork, RendererCompletionState::COMPLETE}),
+            LibplaceboRenderTargetStatus::SUCCESS);
+  pool.RequestRelease(oldSlot);
+  pool.Reclaim(Context());
+
+  const RendererSlotHandle newSlot{0, 12};
+  const auto next = pool.Reserve(newSlot, Presentation(2), {}, [this] { return CreateTarget(); });
+  ASSERT_TRUE(next.IsAccepted());
+  const auto newWork = Work(newSlot, 102);
+  Issue(*next.target, newWork, Presentation(2), 202);
+  ASSERT_TRUE(pool.Commit(next, newWork));
+
+  EXPECT_EQ(pool.Find(oldWork), nullptr);
+  EXPECT_EQ(pool.Find(newWork), next.target);
+  pool.Reclaim(Context());
+  EXPECT_EQ(pool.Find(newWork), next.target);
+}
+
+TEST_F(IsolatedTargetPoolTest, CancelledReservationCannotDisturbAnotherLiveWork)
+{
+  CLibplaceboIsolatedTargetPool pool{2};
+  const RendererSlotHandle liveSlot{0, 11};
+  const auto live = pool.Reserve(liveSlot, Presentation(1), {}, [this] { return CreateTarget(); });
+  ASSERT_TRUE(live.IsAccepted());
+  const auto liveWork = Work(liveSlot, 101);
+  Issue(*live.target, liveWork, Presentation(1), 201);
+  ASSERT_TRUE(pool.Commit(live, liveWork));
+
+  const auto cancelled =
+      pool.Reserve({1, 12}, Presentation(2), {}, [this] { return CreateTarget(); });
+  ASSERT_TRUE(cancelled.IsAccepted());
+  pool.Cancel(cancelled);
+
+  EXPECT_EQ(pool.Find(liveWork), live.target);
+  const auto replacement =
+      pool.Reserve({1, 13}, Presentation(3), {}, [this] { return CreateTarget(); });
+  ASSERT_TRUE(replacement.IsAccepted());
+  EXPECT_EQ(replacement.physical.physicalTargetId, cancelled.physical.physicalTargetId);
+  EXPECT_EQ(pool.Find(liveWork), live.target);
+}
+
+TEST_F(IsolatedTargetPoolTest, ReleaseAllWaitsForEveryExactWorkBeforeTargetRetirement)
+{
+  CLibplaceboIsolatedTargetPool pool{2};
+  const RendererSlotHandle firstSlot{0, 11};
+  const RendererSlotHandle secondSlot{1, 12};
+  const auto first = pool.Reserve(firstSlot, Presentation(1), {}, [this] { return CreateTarget(); });
+  const auto second = pool.Reserve(secondSlot, Presentation(2), {}, [this] { return CreateTarget(); });
+  ASSERT_TRUE(first.IsAccepted());
+  ASSERT_TRUE(second.IsAccepted());
+  const auto firstWork = Work(firstSlot, 101);
+  const auto secondWork = Work(secondSlot, 102);
+  Issue(*first.target, firstWork, Presentation(1), 201);
+  Issue(*second.target, secondWork, Presentation(2), 202);
+  ASSERT_TRUE(pool.Commit(first, firstWork));
+  ASSERT_TRUE(pool.Commit(second, secondWork));
+
+  pool.RequestReleaseAll();
+  EXPECT_TRUE(pool.HasUnresolved());
+  EXPECT_FALSE(pool.RetireAll([this](LibplaceboRenderTargetResource& target)
+                               { return provider.Retire(target, Backend()); }));
+
+  ASSERT_EQ(first.target->ReconcileWork({Context(), firstWork, RendererCompletionState::COMPLETE}),
+            LibplaceboRenderTargetStatus::SUCCESS);
+  pool.Reclaim(Context());
+  EXPECT_EQ(pool.Find(firstWork), nullptr);
+  EXPECT_EQ(pool.Find(secondWork), second.target);
+
+  ASSERT_EQ(second.target->ReconcileWork({Context(), secondWork, RendererCompletionState::COMPLETE}),
+            LibplaceboRenderTargetStatus::SUCCESS);
+  pool.Reclaim(Context());
+  EXPECT_FALSE(pool.HasUnresolved());
+  EXPECT_TRUE(pool.RetireAll([this](LibplaceboRenderTargetResource& target)
+                              { return provider.Retire(target, Backend()); }));
+}

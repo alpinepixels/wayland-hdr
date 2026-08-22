@@ -583,7 +583,6 @@ TEST_F(RendererLibplaceboTest, CapabilitiesAndOutputHooksRemainFailClosed)
   EXPECT_FALSE(execution.authorizedSafeFallback);
   EXPECT_EQ(colors.sourceImport, KODI::VIDEO::SourceImportCapability::UNSUPPORTED);
   EXPECT_EQ(colors.dolbyVision, KODI::VIDEO::DolbyVisionProcessingCapability::NONE);
-  EXPECT_FALSE(colors.dolbyVisionNlqReshape);
   EXPECT_EQ(colors.hlg, KODI::VIDEO::HlgProcessingCapability::NONE);
   EXPECT_EQ(colors.hdr10Plus, KODI::VIDEO::Hdr10PlusCapability::NONE);
   EXPECT_FALSE(colors.pqToneMapping);

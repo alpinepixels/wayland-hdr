@@ -1,0 +1,59 @@
+/* Copyright (C) 2026 Team Kodi. SPDX-License-Identifier: GPL-2.0-or-later */
+#pragma once
+
+#include "LibplaceboIsolatedTargetPool.h"
+#include "LibplaceboPresentationLayout.h"
+#include "LibplaceboRenderTarget.h"
+
+#include <optional>
+
+namespace KODI::VIDEO::LIBPLACEBO
+{
+enum class LibplaceboStablePresentationState
+{
+  EMPTY,
+  STABLE,
+};
+
+/*! \brief Immutable identity of the one independently redrawable video image.
+ *
+ * This is output storage ownership, not a second RenderManager frame owner.
+ * The target pool remains the sole physical target owner. The record permits
+ * read-repeat presentation of already submitted content while a newer target
+ * is being rendered or awaits its own presenter admission.
+ */
+struct LibplaceboStablePresentation
+{
+  RendererWorkIdentity work;
+  VideoPictureIdentity presentation;
+  RenderTargetContentIdentity content;
+  RendererFieldRealizationIdentity field;
+  IsolatedTargetPhysicalIdentity physical;
+  LibplaceboRenderSurfaceIdentity surface;
+
+  [[nodiscard]] bool IsStructurallyValid() const
+  {
+    return work.IsValid() && presentation.IsPresentationAdmissible() && content.IsValid() &&
+           content.renderedWork == work && field.IsValid() && physical.IsValid() && surface.IsValid();
+  }
+};
+
+class CLibplaceboStablePresentationOwner
+{
+public:
+  [[nodiscard]] LibplaceboStablePresentationState State() const { return m_state; }
+  [[nodiscard]] const std::optional<LibplaceboStablePresentation>& Current() const
+  {
+    return m_current;
+  }
+
+  [[nodiscard]] bool Promote(LibplaceboStablePresentation candidate);
+  [[nodiscard]] std::optional<LibplaceboStablePresentation> Invalidate();
+  [[nodiscard]] bool MatchesCurrent(const VideoPictureIdentity& identity,
+                                    const RenderFrameHandle& handle) const;
+
+private:
+  LibplaceboStablePresentationState m_state{LibplaceboStablePresentationState::EMPTY};
+  std::optional<LibplaceboStablePresentation> m_current;
+};
+} // namespace KODI::VIDEO::LIBPLACEBO

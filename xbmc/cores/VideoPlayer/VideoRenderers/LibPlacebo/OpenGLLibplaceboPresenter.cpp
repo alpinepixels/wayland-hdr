@@ -1,6 +1,9 @@
 /* Copyright (C) 2026 Team Kodi. SPDX-License-Identifier: GPL-2.0-or-later */
 #include "OpenGLLibplaceboPresenter.h"
 
+#include "LibplaceboGpuStageFences.h"
+
+#include "../PresentationCadenceTrace.h"
 #include "system_gl.h"
 #include "utils/log.h"
 
@@ -30,6 +33,26 @@ LibplaceboOperationStatus ToStatus(RendererCompletionProviderStatus status)
     default:
       return LibplaceboOperationStatus::BACKEND_ERROR;
   }
+}
+
+void LogCadencePresenterNoDraw(const LibplaceboPresentationRequest& request,
+                               KODI::VIDEO::PresentationCadenceNoDrawReason reason)
+{
+  if (!KODI::VIDEO::CPresentationCadenceTrace::IsEnabled())
+    return;
+
+  KODI::VIDEO::CPresentationCadenceTrace::RecordNoDraw(reason);
+  const auto serials = KODI::VIDEO::CPresentationCadenceTrace::CurrentSerials();
+  CLog::LogF(LOGDEBUG,
+             "STAGE5-CADENCE video-no-draw loop={} swap={} current={} past={} work={} "
+             "identity={}:{}:{} reason={}",
+             serials.renderLoopSerial, serials.swapSerial,
+             request.work.resource.primaryHandle ? request.work.resource.primaryHandle->ToString()
+                                                 : "none",
+             request.diagnosticPastHandle.ToString(), request.work.workGeneration,
+             request.presentation.epoch, request.presentation.sequence,
+             request.presentation.timelineGeneration,
+             KODI::VIDEO::PresentationCadenceNoDrawReasonName(reason));
 }
 
 class COpenGLPresenterStateGuard
@@ -177,26 +200,43 @@ COpenGLLibplaceboPresenter::COpenGLLibplaceboPresenter(
     CLibplaceboPresentationCoordinator& coordinator,
     const ILibplaceboBackend& backend,
     IRendererCompletionProvider& completionProvider,
-    OpenGLLibplaceboPresenterApi api)
+    OpenGLLibplaceboPresenterApi api,
+    CLibplaceboGpuStageFenceTrace* gpuStageFences)
   : m_coordinator(coordinator),
     m_backend(backend),
     m_completionProvider(completionProvider),
-    m_api(api)
+    m_gpuStageFences(gpuStageFences),
+    m_api(api),
+    m_frozenOutputDiagnostic(std::getenv("KODI_STAGE5_DIAGNOSTIC_FROZEN_OUTPUT") != nullptr ||
+                             std::getenv("KODI_STAGE5_DIAGNOSTIC_FROZEN_OUTPUT_STOP_RENDER") !=
+                                 nullptr ||
+                             api.captureFrozenOutput != nullptr),
+    m_frozenOutputStopRenderDiagnostic(
+        std::getenv("KODI_STAGE5_DIAGNOSTIC_FROZEN_OUTPUT_STOP_RENDER") != nullptr)
 {
 }
 
 COpenGLLibplaceboPresenter::~COpenGLLibplaceboPresenter()
 {
+  DestroyFrozenOutput();
   DestroyDrawResources();
 }
 
 LibplaceboPresentationResult COpenGLLibplaceboPresenter::Present(
     const LibplaceboPresentationRequest& request)
 {
+  if (m_frozenOutputStopRenderDiagnostic)
+    LogDiagnosticGlError("presenter-entry");
   if (!request.IsExact())
+  {
+    LogCadencePresenterNoDraw(request,
+                              KODI::VIDEO::PresentationCadenceNoDrawReason::PRESENTER_REQUEST_INVALID);
     return {request.work, LibplaceboOperationStatus::INVALID_REQUEST, std::nullopt, std::nullopt};
+  }
   if (!request.layoutOwner->IsCurrent(*request.layout))
   {
+    LogCadencePresenterNoDraw(request,
+                              KODI::VIDEO::PresentationCadenceNoDrawReason::PRESENTER_LAYOUT_STALE);
     const auto& current = request.layoutOwner->Current();
     return {request.work,
             current && current->surface != request.layout->surface
@@ -205,22 +245,38 @@ LibplaceboPresentationResult COpenGLLibplaceboPresenter::Present(
             std::nullopt, std::nullopt};
   }
   if (!request.authorizationValidator->IsCurrent(request.layout->authorization))
+  {
+    LogCadencePresenterNoDraw(
+        request, KODI::VIDEO::PresentationCadenceNoDrawReason::PRESENTER_AUTHORIZATION_REVOKED);
     return {request.work, LibplaceboOperationStatus::PRESENTATION_REVOKED, std::nullopt,
             std::nullopt};
+  }
   auto* target = request.targetBorrow->Resource();
   if (!target || !target->IsCurrentPresentableContent(request.presentation, request.content,
                                                       request.target.executionContext))
+  {
+    LogCadencePresenterNoDraw(request,
+                              KODI::VIDEO::PresentationCadenceNoDrawReason::PRESENTER_TARGET_STALE);
     return {request.work, LibplaceboOperationStatus::STALE_TARGET, std::nullopt, std::nullopt};
+  }
 
   const auto reservation = m_coordinator.Reserve(*target, request);
   if (!reservation.IsAccepted())
+  {
+    if (m_gpuStageFences)
+      m_gpuStageFences->Snapshot("PRESENTER_RESERVATION_UNAVAILABLE");
+    LogCadencePresenterNoDraw(
+        request, KODI::VIDEO::PresentationCadenceNoDrawReason::PRESENTER_RESERVATION_UNAVAILABLE);
     return {request.work, reservation.status, std::nullopt, std::nullopt};
+  }
 
   const auto backend = m_backend.Snapshot();
   if (!backend.IsReady() || backend.executionContext != request.target.executionContext ||
       backend.executionDomain != request.executionDomain)
   {
     static_cast<void>(m_coordinator.Cancel(*target, reservation.use));
+    LogCadencePresenterNoDraw(
+        request, KODI::VIDEO::PresentationCadenceNoDrawReason::PRESENTER_CONTEXT_UNAVAILABLE);
     return {request.work, LibplaceboOperationStatus::STALE_CONTEXT, std::nullopt, std::nullopt};
   }
   const auto completionReservation =
@@ -229,6 +285,8 @@ LibplaceboPresentationResult COpenGLLibplaceboPresenter::Present(
   if (!completionReservation.IsAccepted())
   {
     static_cast<void>(m_coordinator.Cancel(*target, reservation.use));
+    LogCadencePresenterNoDraw(
+        request, KODI::VIDEO::PresentationCadenceNoDrawReason::PRESENTER_COMPLETION_UNAVAILABLE);
     return {request.work, ToStatus(completionReservation.status), std::nullopt, std::nullopt};
   }
   unsigned int textureTarget{}, framebuffer{};
@@ -242,18 +300,128 @@ LibplaceboPresentationResult COpenGLLibplaceboPresenter::Present(
     if (m_completionProvider.CancelPreIssue(completionReservation.reservation) !=
             RendererCompletionProviderStatus::SUCCESS ||
         m_coordinator.Cancel(*target, reservation.use) != LibplaceboOperationStatus::SUCCESS)
+    {
+      LogCadencePresenterNoDraw(
+          request, KODI::VIDEO::PresentationCadenceNoDrawReason::PRESENTER_UNWRAP_FAILED);
       return {request.work, LibplaceboOperationStatus::BACKEND_ERROR, std::nullopt, std::nullopt};
+    }
+    LogCadencePresenterNoDraw(request,
+                              KODI::VIDEO::PresentationCadenceNoDrawReason::PRESENTER_UNWRAP_FAILED);
     return {request.work, LibplaceboOperationStatus::BACKEND_ERROR, std::nullopt, std::nullopt};
   }
   // A false draw result may follow native submission. Attach exact completion
   // evidence in either case before consuming the content/use transaction.
   const OpenGLLibplaceboNativeTarget nativeTarget{texture, textureTarget, internalFormat, framebuffer};
+  if (m_frozenOutputDiagnostic && m_frozenOutput.texture != 0 &&
+      (m_frozenWidth != request.targetBorrow->View().descriptor.width ||
+       m_frozenHeight != request.targetBorrow->View().descriptor.height ||
+       m_frozenOutput.internalFormat != internalFormat))
+  {
+    DestroyFrozenOutput();
+  }
+
+  if (m_frozenOutputDiagnostic && m_frozenOutput.texture == 0)
+  {
+    OpenGLLibplaceboNativeTarget frozen;
+    const bool captured = m_api.captureFrozenOutput
+                              ? m_api.captureFrozenOutput(
+                                    nativeTarget, request.targetBorrow->View().descriptor.width,
+                                    request.targetBorrow->View().descriptor.height, &frozen)
+                              : CaptureFrozenOutput(nativeTarget,
+                                                    request.targetBorrow->View().descriptor.width,
+                                                    request.targetBorrow->View().descriptor.height,
+                                                    &frozen);
+    if (captured && frozen.texture != 0 && frozen.textureTarget == GL_TEXTURE_2D)
+    {
+      m_frozenOutput = frozen;
+      m_frozenWidth = request.targetBorrow->View().descriptor.width;
+      m_frozenHeight = request.targetBorrow->View().descriptor.height;
+      m_frozenCapturedWork = request.work;
+      m_frozenCapturedPresentation = request.presentation;
+      CLog::LogF(LOGDEBUG,
+                 "STAGE5-FROZEN-OUTPUT capture work={} handle={} identity={}:{}:{} "
+                 "sourceTarget={} frozenTexture={} width={} height={} sourceFormat={} "
+                 "frozenFormat={} physicalTarget={}",
+                 request.work.workGeneration,
+                 request.work.resource.primaryHandle ? request.work.resource.primaryHandle->ToString()
+                                                     : "none",
+                 request.presentation.epoch, request.presentation.sequence,
+                 request.presentation.timelineGeneration, texture, m_frozenOutput.texture,
+                 m_frozenWidth, m_frozenHeight, nativeTarget.internalFormat,
+                 m_frozenOutput.internalFormat,
+                 request.diagnosticPhysicalTargetId);
+    }
+    else
+    {
+      CLog::LogF(LOGWARNING,
+                 "STAGE5-FROZEN-OUTPUT capture rejected work={} handle={} sourceTarget={} "
+                 "width={} height={} format={}",
+                 request.work.workGeneration,
+                 request.work.resource.primaryHandle ? request.work.resource.primaryHandle->ToString()
+                                                     : "none",
+                 texture, request.targetBorrow->View().descriptor.width,
+                 request.targetBorrow->View().descriptor.height, internalFormat);
+    }
+  }
+
+  const auto& sampledTarget = m_frozenOutput.texture != 0 ? m_frozenOutput : nativeTarget;
+  if (m_frozenOutput.texture != 0)
+  {
+    CLog::LogF(LOGDEBUG,
+               "STAGE5-FROZEN-OUTPUT present currentWork={} currentTarget={} "
+               "sampledFrozenTexture={} capturedFromWork={} capturedIdentity={}:{}:{}",
+               request.work.workGeneration, texture, m_frozenOutput.texture,
+               m_frozenCapturedWork.workGeneration,
+               m_frozenCapturedPresentation.epoch, m_frozenCapturedPresentation.sequence,
+               m_frozenCapturedPresentation.timelineGeneration);
+  }
   static uint64_t lastObservedWorkGeneration{};
-  const bool issued = m_api.draw ? m_api.draw(nativeTarget, *request.layout)
-                                 : DrawTexturedQuad(nativeTarget, *request.layout);
+  const bool issued = m_api.draw ? m_api.draw(sampledTarget, *request.layout)
+                                 : DrawTexturedQuad(sampledTarget, *request.layout);
+  if (KODI::VIDEO::CPresentationCadenceTrace::IsEnabled())
+  {
+    const auto serials = KODI::VIDEO::CPresentationCadenceTrace::CurrentSerials();
+    if (issued)
+    {
+      KODI::VIDEO::CPresentationCadenceTrace::RecordVideoDraw();
+      CLog::LogF(
+          LOGDEBUG,
+          "STAGE5-CADENCE video-draw loop={} swap={} current={} past={} work={} "
+          "identity={}:{}:{} texture={} authorization=true draw=true",
+          serials.renderLoopSerial, serials.swapSerial,
+          request.work.resource.primaryHandle ? request.work.resource.primaryHandle->ToString()
+                                              : "none",
+          request.diagnosticPastHandle.ToString(), request.work.workGeneration,
+          request.presentation.epoch, request.presentation.sequence,
+          request.presentation.timelineGeneration, sampledTarget.texture);
+    }
+    else
+    {
+      KODI::VIDEO::CPresentationCadenceTrace::RecordNoDraw(
+          KODI::VIDEO::PresentationCadenceNoDrawReason::PRESENTER_DRAW_DECLINED);
+      CLog::LogF(
+          LOGDEBUG,
+          "STAGE5-CADENCE video-no-draw loop={} swap={} current={} past={} work={} "
+          "identity={}:{}:{} reason={}",
+          serials.renderLoopSerial, serials.swapSerial,
+          request.work.resource.primaryHandle ? request.work.resource.primaryHandle->ToString()
+                                              : "none",
+          request.diagnosticPastHandle.ToString(), request.work.workGeneration,
+          request.presentation.epoch, request.presentation.sequence,
+          request.presentation.timelineGeneration,
+          KODI::VIDEO::PresentationCadenceNoDrawReasonName(
+              KODI::VIDEO::PresentationCadenceNoDrawReason::PRESENTER_DRAW_DECLINED));
+    }
+  }
 
-
-
+  if (issued && m_gpuStageFences)
+  {
+    GLint drawFramebuffer{};
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &drawFramebuffer);
+    m_gpuStageFences->IssuePresenterFence(
+        backend, request.work, request.presentation, sampledTarget.texture,
+        static_cast<unsigned int>(drawFramebuffer));
+  }
   const auto attach = m_completionProvider.AttachAfterIssue(completionReservation.reservation);
   if (attach != RendererCompletionProviderStatus::SUCCESS)
   {
@@ -261,7 +429,152 @@ LibplaceboPresentationResult COpenGLLibplaceboPresenter::Present(
     return {request.work, ToStatus(attach), std::nullopt, reservation.use};
   }
   const auto submit = m_coordinator.Submit(*target, reservation.use, issued);
+  if (KODI::VIDEO::CPresentationCadenceTrace::IsEnabled() &&
+      submit != LibplaceboOperationStatus::SUCCESS)
+  {
+    LogCadencePresenterNoDraw(
+        request, KODI::VIDEO::PresentationCadenceNoDrawReason::PRESENTER_SUBMISSION_DECLINED);
+  }
+  if (m_frozenOutputStopRenderDiagnostic)
+    LogDiagnosticGlError("presenter-exit");
   return {request.work, submit, std::nullopt, reservation.use};
+}
+
+LibplaceboOperationStatus COpenGLLibplaceboPresenter::PresentFrozenOutputDiagnostic(
+    const LibplaceboPresentationLayoutSnapshot& layout,
+    const CLibplaceboPresentationLayoutOwner& layoutOwner,
+    const ILibplaceboPresentationAuthorizationValidator& authorizationValidator)
+{
+  if (!m_frozenOutputStopRenderDiagnostic || m_frozenOutput.texture == 0 ||
+      !layout.IsStructurallyValid() || !layoutOwner.IsCurrent(layout) ||
+      !authorizationValidator.IsCurrent(layout.authorization))
+  {
+    return LibplaceboOperationStatus::INVALID_REQUEST;
+  }
+  const auto backend = m_backend.Snapshot();
+  if (!backend.IsReady() || backend.executionContext != layout.surface.executionContext)
+    return LibplaceboOperationStatus::STALE_CONTEXT;
+
+  LogDiagnosticGlError("presenter-frozen-entry");
+  CLog::LogF(LOGDEBUG,
+             "STAGE5-FROZEN-OUTPUT present currentWork=SUPPRESSED currentTarget=none "
+             "sampledFrozenTexture={} capturedFromWork={} capturedIdentity={}:{}:{}",
+             m_frozenOutput.texture, m_frozenCapturedWork.workGeneration,
+             m_frozenCapturedPresentation.epoch, m_frozenCapturedPresentation.sequence,
+             m_frozenCapturedPresentation.timelineGeneration);
+  const bool issued = m_api.draw ? m_api.draw(m_frozenOutput, layout)
+                                 : DrawTexturedQuad(m_frozenOutput, layout);
+  if (KODI::VIDEO::CPresentationCadenceTrace::IsEnabled())
+  {
+    const auto serials = KODI::VIDEO::CPresentationCadenceTrace::CurrentSerials();
+    if (issued)
+    {
+      KODI::VIDEO::CPresentationCadenceTrace::RecordVideoDraw();
+      CLog::LogF(LOGDEBUG,
+                 "STAGE5-CADENCE video-draw loop={} swap={} current=frozen past=none work={} "
+                 "identity={}:{}:{} texture={} authorization=true draw=true",
+                 serials.renderLoopSerial, serials.swapSerial,
+                 m_frozenCapturedWork.workGeneration, m_frozenCapturedPresentation.epoch,
+                 m_frozenCapturedPresentation.sequence,
+                 m_frozenCapturedPresentation.timelineGeneration, m_frozenOutput.texture);
+    }
+    else
+    {
+      KODI::VIDEO::CPresentationCadenceTrace::RecordNoDraw(
+          KODI::VIDEO::PresentationCadenceNoDrawReason::PRESENTER_DRAW_DECLINED);
+    }
+  }
+  LogDiagnosticGlError("presenter-frozen-exit");
+  return issued ? LibplaceboOperationStatus::SUCCESS : LibplaceboOperationStatus::BACKEND_ERROR;
+}
+
+bool COpenGLLibplaceboPresenter::CaptureFrozenOutput(const OpenGLLibplaceboNativeTarget& source,
+                                                      uint32_t width,
+                                                      uint32_t height,
+                                                      OpenGLLibplaceboNativeTarget* frozen)
+{
+  if (frozen == nullptr || source.texture == 0 || source.textureTarget != GL_TEXTURE_2D ||
+      width == 0 || height == 0 || source.internalFormat == 0)
+    return false;
+
+  COpenGLPresenterStateGuard stateGuard;
+  GLuint texture{};
+  GLuint sourceFramebuffer{};
+  GLuint framebuffer{};
+  glGenTextures(1, &texture);
+  if (texture == 0)
+    return false;
+
+  glBindTexture(GL_TEXTURE_2D, texture);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+  glTexImage2D(GL_TEXTURE_2D, 0, source.internalFormat, static_cast<GLsizei>(width),
+               static_cast<GLsizei>(height), 0, GL_RGBA, GL_HALF_FLOAT, nullptr);
+
+  glGenFramebuffers(1, &sourceFramebuffer);
+  glGenFramebuffers(1, &framebuffer);
+  glBindFramebuffer(GL_READ_FRAMEBUFFER, sourceFramebuffer);
+  glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, source.texture,
+                         0);
+  glBindFramebuffer(GL_DRAW_FRAMEBUFFER, framebuffer);
+  glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
+  const bool complete = glCheckFramebufferStatus(GL_READ_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE &&
+                        glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+  if (complete)
+  {
+    glBlitFramebuffer(0, 0, static_cast<GLint>(width), static_cast<GLint>(height), 0, 0,
+                      static_cast<GLint>(width), static_cast<GLint>(height), GL_COLOR_BUFFER_BIT,
+                      GL_NEAREST);
+  }
+  const GLenum error = glGetError();
+  if (!complete || error != GL_NO_ERROR)
+  {
+    if (framebuffer != 0)
+      glDeleteFramebuffers(1, &framebuffer);
+    if (sourceFramebuffer != 0)
+      glDeleteFramebuffers(1, &sourceFramebuffer);
+    glDeleteTextures(1, &texture);
+    return false;
+  }
+
+  glDeleteFramebuffers(1, &sourceFramebuffer);
+
+  *frozen = {texture, GL_TEXTURE_2D, source.internalFormat, framebuffer};
+  return true;
+}
+
+void COpenGLLibplaceboPresenter::DestroyFrozenOutput() noexcept
+{
+  if (m_frozenOutput.texture == 0)
+    return;
+  if (m_api.destroyFrozenOutput)
+  {
+    m_api.destroyFrozenOutput(&m_frozenOutput);
+  }
+  else
+  {
+    if (m_frozenOutput.framebuffer != 0)
+      glDeleteFramebuffers(1, &m_frozenOutput.framebuffer);
+    glDeleteTextures(1, &m_frozenOutput.texture);
+  }
+  m_frozenOutput = {};
+  m_frozenWidth = 0;
+  m_frozenHeight = 0;
+  m_frozenCapturedWork = {};
+  m_frozenCapturedPresentation = {};
+}
+
+void COpenGLLibplaceboPresenter::LogDiagnosticGlError(const char* boundary) const
+{
+  // Injected presenter tests have no current GL context; their fake capture
+  // seam validates diagnostic ownership and selection without probing GL.
+  if (!m_frozenOutputStopRenderDiagnostic || m_api.captureFrozenOutput != nullptr)
+    return;
+  const GLenum error = glGetError();
+  CLog::LogF(LOGDEBUG, "STAGE5-FROZEN-OUTPUT gl-error boundary={} error=0x{:x}", boundary,
+             static_cast<unsigned int>(error));
 }
 
 bool COpenGLLibplaceboPresenter::EnsureDrawResources()
@@ -406,6 +719,7 @@ bool COpenGLLibplaceboPresenter::DrawTexturedQuad(
 
   glActiveTexture(GL_TEXTURE0);
   glBindTexture(GL_TEXTURE_2D, target.texture);
+  LogDiagnosticGlError("frozen-texture-bind");
   const GLint filter =
       layout.sampling == LibplaceboPresentationSampling::NEAREST ? GL_NEAREST : GL_LINEAR;
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
@@ -413,7 +727,14 @@ bool COpenGLLibplaceboPresenter::DrawTexturedQuad(
   glUseProgram(m_program);
   glUniform1i(m_textureUniform, 0);
   glDrawElements(GL_TRIANGLE_STRIP, 4, GL_UNSIGNED_BYTE, nullptr);
-  return glGetError() == GL_NO_ERROR;
+  const GLenum error = glGetError();
+  if (m_frozenOutputStopRenderDiagnostic)
+  {
+    CLog::LogF(LOGDEBUG,
+               "STAGE5-FROZEN-OUTPUT gl-error boundary=DrawTexturedQuad-complete error=0x{:x}",
+               static_cast<unsigned int>(error));
+  }
+  return error == GL_NO_ERROR;
 }
 
 } // namespace KODI::VIDEO::LIBPLACEBO

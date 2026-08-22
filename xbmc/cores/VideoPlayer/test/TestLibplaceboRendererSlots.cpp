@@ -4,6 +4,7 @@
  */
 
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/RendererSlots.h"
+#include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboFrameImporter.h"
 
 #include <type_traits>
 
@@ -17,6 +18,16 @@ namespace
 GraphicsExecutionContextIdentity Context(uint64_t generation = 19)
 {
   return {GraphicsBackendType::OPENGL, GraphicsPhysicalDeviceIdentity::UNKNOWN, generation};
+}
+
+LibplaceboBackendSnapshot Backend(uint64_t generation = 19)
+{
+  return {reinterpret_cast<pl_log>(uintptr_t{1}),
+          reinterpret_cast<pl_gpu>(uintptr_t{2}),
+          Context(generation),
+          {},
+          true,
+          {LibplaceboExecutionDomainKind::CONTEXT_AFFINE, generation}};
 }
 
 VideoPictureIdentity PresentationIdentity(uint64_t sequence = 7)
@@ -48,6 +59,56 @@ PresentationResourceSet StructuralResources()
   resources.auxiliaryResources = {Auxiliary(PresentationResourceRole::ENHANCEMENT_LAYER, 101, 29),
                                   Auxiliary(PresentationResourceRole::ALPHA, 103, 31)};
   return resources;
+}
+
+class CTrackingImporter final : public ILibplaceboFrameImporter
+{
+public:
+  LibplaceboFrameImporterKind Kind() const override
+  {
+    return LibplaceboFrameImporterKind::SOFTWARE;
+  }
+  LibplaceboFrameImportAdmission CanImport(const LibplaceboFrameImportRequest&) const override
+  {
+    return LibplaceboFrameImportAdmission::UNSUPPORTED_SOURCE;
+  }
+  LibplaceboFrameImportResult Import(const LibplaceboFrameImportRequest&) override { return {}; }
+  LibplaceboOperationStatus Retire(LibplaceboImportedResourceBundle& imported,
+                                   const LibplaceboBackendSnapshot&) override
+  {
+    ++retireCalls;
+    imported.planes.clear();
+    imported.images.clear();
+    imported.retirement = LibplaceboImportedResourceRetirementObligation::NONE;
+    return LibplaceboOperationStatus::SUCCESS;
+  }
+
+  uint32_t retireCalls{};
+};
+
+LibplaceboImportedResourceBundle Imported(const PresentationResourceLease& resource)
+{
+  LibplaceboImportedResourceLayout layout{
+      KODI::VIDEO::VideoSourceLayoutKind::SOFTWARE_PLANES,
+      16,
+      16,
+      8,
+      8,
+      0,
+      {{0, 16, 16, 1, {PL_CHANNEL_Y, PL_CHANNEL_NONE, PL_CHANNEL_NONE, PL_CHANNEL_NONE}}}};
+  LibplaceboImportedResourceBundle bundle{
+      resource,
+      Context(),
+      LibplaceboFrameImporterKind::SOFTWARE,
+      {{0, 16, 16}},
+      LibplaceboImportedResourceRetirementObligation::IMPORTER_RELEASE_REQUIRED,
+      std::move(layout)};
+  pl_plane plane{};
+  plane.texture = reinterpret_cast<pl_tex>(uintptr_t{101});
+  plane.components = 1;
+  plane.component_mapping[0] = PL_CHANNEL_Y;
+  bundle.planes.push_back({{0, 16, 16}, plane, plane.texture});
+  return bundle;
 }
 
 TEST(LibplaceboRendererSlotsTest, RetainedExecutionSurvivesDecoderStagingCleanup)
@@ -177,6 +238,53 @@ TEST(LibplaceboRendererSlotsTest, RetainedExecutionSurvivesDecoderStagingCleanup
   EXPECT_FALSE(slots.Snapshot(reservation.handle).has_value());
 }
 
+TEST(LibplaceboRendererSlotsTest, SlotReuseCannotRetainStaleEnhancementFacts)
+{
+  CLibplaceboRendererSlots slots(1);
+  const auto firstResources = SinglePrimary(7, 23);
+  const auto first = slots.ReserveCurrentExecution(firstResources, Context());
+  ASSERT_TRUE(first.IsAccepted());
+
+  VideoPicture firstPicture;
+  firstPicture.identity = firstResources.presentationIdentity;
+  KODI::VIDEO::VideoColorRenderRequest firstColor;
+  firstColor.identity = firstPicture.identity;
+  firstColor.handle = *firstResources.primary.primaryHandle;
+  firstColor.rendererGeneration = 1;
+  firstColor.rendererExecutionGeneration = 1;
+  firstColor.displayGeneration = 1;
+  firstColor.settingsGeneration = 1;
+  KODI::VIDEO::QualifiedVideoExecutionContributors firstContributors;
+  firstContributors.primary = {71, 11};
+  firstContributors.enhancement = {{71, 11}, 3, 1.0, 1.0, std::nullopt};
+  ASSERT_EQ(slots.StageSubmission(first.handle, firstResources.primary, Context(), firstPicture,
+                                  KODI::VIDEO::QualifiedVideoExecution::Process(firstColor,
+                                                                                firstContributors)),
+            RendererSlotStageStatus::ACCEPTED);
+  ASSERT_EQ(slots.Retire(first.handle, Context()), RendererSlotTransitionStatus::ACCEPTED);
+  ASSERT_EQ(slots.TerminalizeResource(first.handle, firstResources.primary, Context()),
+            RendererSlotTransitionStatus::ACCEPTED);
+
+  const auto secondResources = SinglePrimary(8, 24);
+  const auto second = slots.ReserveCurrentExecution(secondResources, Context());
+  ASSERT_TRUE(second.IsAccepted());
+  EXPECT_EQ(second.handle.index, first.handle.index);
+  EXPECT_NE(second.handle.generation, first.handle.generation);
+
+  VideoPicture secondPicture;
+  secondPicture.identity = secondResources.presentationIdentity;
+  auto secondColor = firstColor;
+  secondColor.identity = secondPicture.identity;
+  secondColor.handle = *secondResources.primary.primaryHandle;
+  ASSERT_EQ(slots.StageSubmission(second.handle, secondResources.primary, Context(), secondPicture,
+                                  KODI::VIDEO::QualifiedVideoExecution::Process(secondColor)),
+            RendererSlotStageStatus::ACCEPTED);
+  const auto* staged =
+      slots.FindStagedSubmission(*secondResources.primary.primaryHandle, Context());
+  ASSERT_NE(staged, nullptr);
+  EXPECT_FALSE(staged->execution.contributors.enhancement);
+}
+
 
 } // namespace
 
@@ -281,6 +389,121 @@ TEST(LibplaceboRendererSlotsTest,
   EXPECT_EQ(snapshot->resourceStates.size(), 3U);
   EXPECT_EQ(snapshot->resourceStates[1].lease.role, PresentationResourceRole::ENHANCEMENT_LAYER);
   EXPECT_EQ(snapshot->resourceStates[2].lease.role, PresentationResourceRole::ALPHA);
+}
+
+TEST(LibplaceboRendererSlotsTest,
+     CurrentLayeredExecutionReservesAndTerminalizesExactEnhancementLifetime)
+{
+  CLibplaceboRendererSlots slots(1);
+  auto resources = SinglePrimary();
+  resources.auxiliaryResources = {
+      Auxiliary(PresentationResourceRole::ENHANCEMENT_LAYER, 101, 29)};
+
+  const auto reservation = slots.ReserveCurrentLayeredExecution(resources, Context());
+  ASSERT_TRUE(reservation.IsAccepted());
+  const auto snapshot = slots.Snapshot(reservation.handle);
+  ASSERT_TRUE(snapshot);
+  ASSERT_EQ(snapshot->resourceStates.size(), 2U);
+  EXPECT_EQ(snapshot->resourceStates[1].lease, resources.auxiliaryResources.front());
+  EXPECT_EQ(snapshot->resourceStates[1].state, RendererResourceLifecycleState::NOT_IMPORTED);
+
+  ASSERT_EQ(slots.Retire(reservation.handle, Context()), RendererSlotTransitionStatus::ACCEPTED);
+  ASSERT_EQ(slots.TerminalizeResource(reservation.handle, resources.auxiliaryResources.front(), Context()),
+            RendererSlotTransitionStatus::ACCEPTED);
+  EXPECT_TRUE(slots.Snapshot(reservation.handle).has_value());
+  ASSERT_EQ(slots.TerminalizeResource(reservation.handle, resources.primary, Context()),
+            RendererSlotTransitionStatus::ACCEPTED);
+  EXPECT_FALSE(slots.Snapshot(reservation.handle).has_value());
+
+  const auto nextResources = SinglePrimary(8, 29);
+  const auto next = slots.ReserveCurrentExecution(nextResources, Context());
+  ASSERT_TRUE(next.IsAccepted());
+  EXPECT_EQ(next.handle.index, reservation.handle.index);
+  EXPECT_NE(next.handle.generation, reservation.handle.generation);
+  EXPECT_EQ(slots.TerminalizeResource(reservation.handle, resources.auxiliaryResources.front(), Context()),
+            RendererSlotTransitionStatus::STALE_SLOT);
+}
+
+TEST(LibplaceboRendererSlotsTest, PrimaryImportThenEnhancementFailureRetiresBothExactResources)
+{
+  CLibplaceboRendererSlots slots(1);
+  CTrackingImporter importer;
+  auto resources = SinglePrimary();
+  resources.auxiliaryResources = {
+      Auxiliary(PresentationResourceRole::ENHANCEMENT_LAYER, 101, 29)};
+  const auto reservation = slots.ReserveCurrentLayeredExecution(resources, Context());
+  ASSERT_TRUE(reservation.IsAccepted());
+
+  auto primary = Imported(resources.primary);
+  ASSERT_EQ(slots.AttachImportedResource(reservation.handle, resources.primary, Context(), primary,
+                                         importer, Backend()),
+            RendererSlotImportStatus::ACCEPTED);
+
+  // Model an EL importer failure after PRIMARY publication. There is no work
+  // reservation, so retirement must release the primary bundle and terminalize
+  // the never-imported exact EL lease without leaving the slot occupied.
+  ASSERT_EQ(slots.Retire(reservation.handle, Context()), RendererSlotTransitionStatus::ACCEPTED);
+  ASSERT_EQ(slots.RetireImportedResource(reservation.handle, resources.primary, Backend(), importer),
+            RendererSlotTransitionStatus::ACCEPTED);
+  EXPECT_EQ(importer.retireCalls, 1U);
+  ASSERT_EQ(slots.TerminalizeResource(reservation.handle, resources.auxiliaryResources.front(), Context()),
+            RendererSlotTransitionStatus::ACCEPTED);
+  EXPECT_FALSE(slots.Snapshot(reservation.handle).has_value());
+}
+
+TEST(LibplaceboRendererSlotsTest, CancellationRetiresBothImportedLayeredResources)
+{
+  CLibplaceboRendererSlots slots(1);
+  CTrackingImporter importer;
+  auto resources = SinglePrimary();
+  resources.auxiliaryResources = {
+      Auxiliary(PresentationResourceRole::ENHANCEMENT_LAYER, 101, 29)};
+  const auto reservation = slots.ReserveCurrentLayeredExecution(resources, Context());
+  ASSERT_TRUE(reservation.IsAccepted());
+
+  auto primary = Imported(resources.primary);
+  auto enhancement = Imported(resources.auxiliaryResources.front());
+  ASSERT_EQ(slots.AttachImportedResource(reservation.handle, resources.primary, Context(), primary,
+                                         importer, Backend()),
+            RendererSlotImportStatus::ACCEPTED);
+  ASSERT_EQ(slots.AttachImportedResource(reservation.handle, resources.auxiliaryResources.front(), Context(),
+                                         enhancement, importer, Backend()),
+            RendererSlotImportStatus::ACCEPTED);
+
+  ASSERT_EQ(slots.Retire(reservation.handle, Context()), RendererSlotTransitionStatus::ACCEPTED);
+  ASSERT_EQ(slots.RetireImportedResource(reservation.handle, resources.primary, Backend(), importer),
+            RendererSlotTransitionStatus::ACCEPTED);
+  EXPECT_TRUE(slots.Snapshot(reservation.handle).has_value());
+  ASSERT_EQ(slots.RetireImportedResource(reservation.handle, resources.auxiliaryResources.front(),
+                                         Backend(), importer),
+            RendererSlotTransitionStatus::ACCEPTED);
+  EXPECT_EQ(importer.retireCalls, 2U);
+  EXPECT_FALSE(slots.Snapshot(reservation.handle).has_value());
+}
+
+TEST(LibplaceboRendererSlotsTest, StaleEnhancementLeaseCannotReleaseCurrentLayeredResource)
+{
+  CLibplaceboRendererSlots slots(1);
+  CTrackingImporter importer;
+  auto resources = SinglePrimary();
+  resources.auxiliaryResources = {
+      Auxiliary(PresentationResourceRole::ENHANCEMENT_LAYER, 101, 29)};
+  const auto reservation = slots.ReserveCurrentLayeredExecution(resources, Context());
+  ASSERT_TRUE(reservation.IsAccepted());
+  auto enhancement = Imported(resources.auxiliaryResources.front());
+  ASSERT_EQ(slots.AttachImportedResource(reservation.handle, resources.auxiliaryResources.front(), Context(),
+                                         enhancement, importer, Backend()),
+            RendererSlotImportStatus::ACCEPTED);
+  ASSERT_EQ(slots.Retire(reservation.handle, Context()), RendererSlotTransitionStatus::ACCEPTED);
+
+  auto stale = resources.auxiliaryResources.front();
+  ++stale.auxiliaryIdentity->lifetimeGeneration;
+  EXPECT_EQ(slots.RetireImportedResource(reservation.handle, stale, Backend(), importer),
+            RendererSlotTransitionStatus::INVALID_RESOURCE);
+  const auto snapshot = slots.Snapshot(reservation.handle);
+  ASSERT_TRUE(snapshot);
+  EXPECT_EQ(snapshot->resourceStates[1].state, RendererResourceLifecycleState::RETIRING);
+  EXPECT_EQ(importer.retireCalls, 0U);
 }
 
 TEST(LibplaceboRendererSlotsTest, ResourceTerminalFanInReturnsSlotFreeOnlyAfterAllResourcesTerminal)

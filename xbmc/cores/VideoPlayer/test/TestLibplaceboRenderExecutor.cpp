@@ -81,6 +81,7 @@ struct RenderObservation
   bool hasDeinterlaceParams{};
   bool usesBob{};
   bool hasDolbyVision{};
+  bool hasEnhancementLayer{};
 };
 
 RenderObservation g_render;
@@ -107,6 +108,9 @@ bool Render(pl_renderer,
     g_render.sourceField = source->field;
     g_render.sourceFirstField = source->first_field;
     g_render.hasDolbyVision = source->repr.dovi != nullptr;
+#if PL_API_VER >= 367 && defined(PL_HAVE_DOVI)
+    g_render.hasEnhancementLayer = source->enhancement_layer != nullptr;
+#endif
   }
 
   g_render.hasDeinterlaceParams =
@@ -392,7 +396,7 @@ struct Scene
   std::unique_ptr<LibplaceboRenderTargetResource> target;
   CLibplaceboRenderCore core{{CreateRenderer, DestroyRenderer, Render}};
 
-  explicit Scene(bool vaapi = false)
+  explicit Scene(bool vaapi = false, bool layered = false)
   {
     if (vaapi)
       request.source.layout.kind = VideoSourceLayoutKind::HARDWARE_PLANES;
@@ -404,7 +408,11 @@ struct Scene
     g_format.component_depth[2] = 16;
     g_format.component_depth[3] = 16;
     g_format.caps = static_cast<pl_fmt_caps>(PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_SAMPLEABLE);
-    const auto reservation = slots.ReserveCurrentExecution(resources, Context());
+    if (layered)
+      resources.auxiliaryResources.push_back(
+          {PresentationResourceRole::ENHANCEMENT_LAYER, std::nullopt, {{101, 3}}});
+    const auto reservation = layered ? slots.ReserveCurrentLayeredExecution(resources, Context())
+                                     : slots.ReserveCurrentExecution(resources, Context());
     EXPECT_TRUE(reservation.IsAccepted());
     slot = reservation.handle;
     importer.kind =
@@ -413,6 +421,13 @@ struct Scene
     EXPECT_EQ(slots.AttachImportedResource(slot, resources.primary, Context(), imported, importer,
                                            backend.Snapshot()),
               RendererSlotImportStatus::ACCEPTED);
+    if (layered)
+    {
+      auto enhancement = Imported(request, resources.auxiliaryResources.front(), lifetimeDestroys, false);
+      EXPECT_EQ(slots.AttachImportedResource(slot, resources.auxiliaryResources.front(), Context(),
+                                             enhancement, importer, backend.Snapshot()),
+                RendererSlotImportStatus::ACCEPTED);
+    }
     COpenGLLibplaceboRenderTargetProvider provider{{FindFormat, CreateTexture, DestroyTexture}};
     auto created = provider.Create(backend.Snapshot(), {Context(), 16, 8});
     EXPECT_EQ(created.status, LibplaceboRenderTargetStatus::SUCCESS);
@@ -420,6 +435,29 @@ struct Scene
     EXPECT_TRUE(core.Initialize(backend.Snapshot()));
   }
 };
+
+void ConfigureQualifiedProfile7Fel(VideoColorRenderRequest& request)
+{
+  ConfigureQualifiedProfile7Mel(request);
+  request.source.dolbyVision->residualRequirement = DolbyVisionResidualRequirement::REQUIRED;
+  auto& reshape = request.source.dolbyVisionReshape;
+  reshape.residualDisabled = false;
+  reshape.hasNlq = true;
+  reshape.horizontalPartitions = 1;
+  reshape.verticalPartitions = 1;
+  reshape.nlqPivots = {1, 2};
+  for (auto& component : reshape.nlq)
+    component = {4, 2, 8, 6};
+}
+
+QualifiedVideoExecution Profile7FelExecution(const VideoColorRenderRequest& request)
+{
+  QualifiedVideoExecutionContributors contributors;
+  contributors.primary = {101, request.identity.timelineGeneration};
+  contributors.enhancement = {{101, request.identity.timelineGeneration}, 3, 0.0, 0.0,
+                              std::nullopt};
+  return QualifiedVideoExecution::Process(request, contributors);
+}
 } // namespace
 
 TEST(LibplaceboRenderExecutorTest,
@@ -745,6 +783,61 @@ TEST(LibplaceboRenderExecutorTest,
   EXPECT_EQ(scene.lifetimeDestroys, 1U);
 }
 
+TEST(LibplaceboRenderExecutorTest,
+     QualifiedProfile7FelIssuesOnePrimaryRenderWithExactEnhancementLayer)
+{
+#if PL_API_VER >= 367 && defined(PL_HAVE_DOVI)
+  g_render = {};
+  Scene scene{false, true};
+  ConfigureQualifiedProfile7Fel(scene.request);
+  const auto execution = Profile7FelExecution(scene.request);
+  ASSERT_TRUE(execution.IsGenerationQualified());
+  ASSERT_TRUE(IsS084DolbyVisionFelProcessingAdmitted(scene.request));
+
+  CompletionProvider completion;
+  CLibplaceboRenderExecutor executor;
+  const auto result = executor.ExecutePrimary(scene.backend, scene.core, completion, scene.slots,
+                                              *scene.target, scene.slot, scene.request.identity,
+                                              scene.resources.primary, execution);
+
+  ASSERT_EQ(result.status, LibplaceboOperationStatus::SUCCESS);
+  ASSERT_TRUE(result.completion);
+  EXPECT_EQ(g_render.renders, 1U);
+  EXPECT_TRUE(g_render.hasDolbyVision);
+  EXPECT_TRUE(g_render.hasEnhancementLayer);
+
+  const auto snapshot = scene.slots.Snapshot(scene.slot);
+  ASSERT_TRUE(snapshot);
+  ASSERT_EQ(snapshot->resourceStates.size(), 2U);
+  EXPECT_EQ(snapshot->resourceStates[0].renderWork.size(), 1U);
+  EXPECT_EQ(snapshot->resourceStates[1].renderWork.size(), 1U);
+#else
+  GTEST_SKIP() << "pinned libplacebo lacks the FEL frame API";
+#endif
+}
+
+TEST(LibplaceboRenderExecutorTest, QualifiedProfile7FelWithoutExactEnhancementFailsClosed)
+{
+#if PL_API_VER >= 367 && defined(PL_HAVE_DOVI)
+  g_render = {};
+  Scene scene;
+  ConfigureQualifiedProfile7Fel(scene.request);
+  const auto execution = Profile7FelExecution(scene.request);
+  CompletionProvider completion;
+  CLibplaceboRenderExecutor executor;
+
+  const auto result = executor.ExecutePrimary(scene.backend, scene.core, completion, scene.slots,
+                                              *scene.target, scene.slot, scene.request.identity,
+                                              scene.resources.primary, execution);
+  EXPECT_EQ(result.status, LibplaceboOperationStatus::STALE_RESOURCE);
+  EXPECT_FALSE(result.completion);
+  EXPECT_EQ(g_render.renders, 0U);
+  EXPECT_EQ(completion.reserveCalls, 0U);
+#else
+  GTEST_SKIP() << "pinned libplacebo lacks the FEL frame API";
+#endif
+}
+
 TEST(LibplaceboRenderExecutorTest, Profile7ResidualOrNlqCannotIssueMelWork)
 {
   for (const bool nlq : {false, true})
@@ -772,6 +865,30 @@ TEST(LibplaceboRenderExecutorTest, Profile7ResidualOrNlqCannotIssueMelWork)
     EXPECT_EQ(g_render.renders, 0U);
     EXPECT_EQ(completion.reserveCalls, 0U);
   }
+}
+
+TEST(LibplaceboRenderExecutorTest, MismatchedEnhancementContributorCannotIssueRendererWork)
+{
+  g_render = {};
+  Scene scene;
+  KODI::VIDEO::QualifiedVideoExecutionContributors contributors;
+  contributors.primary = {101, scene.request.identity.timelineGeneration};
+  contributors.enhancement = {{102, scene.request.identity.timelineGeneration}, 3, 10.0, 9.5,
+                              std::nullopt};
+  const auto execution = KODI::VIDEO::QualifiedVideoExecution::Process(scene.request, contributors);
+  ASSERT_FALSE(execution.IsGenerationQualified());
+
+  CompletionProvider completion;
+  CLibplaceboRenderExecutor executor;
+  const auto result = executor.ExecutePrimary(scene.backend, scene.core, completion, scene.slots,
+                                              *scene.target, scene.slot, scene.request.identity,
+                                              scene.resources.primary, execution);
+
+  EXPECT_EQ(result.status, LibplaceboOperationStatus::UNSUPPORTED);
+  EXPECT_FALSE(result.completion);
+  EXPECT_EQ(result.work.workGeneration, 0U);
+  EXPECT_EQ(completion.reserveCalls, 0U);
+  EXPECT_EQ(g_render.renders, 0U);
 }
 
 TEST(LibplaceboRenderExecutorTest,

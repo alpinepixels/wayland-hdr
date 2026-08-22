@@ -27,6 +27,18 @@ bool SamePresentationIdentity(const VideoPictureIdentity& left, const VideoPictu
   return left.epoch == right.epoch && left.sequence == right.sequence &&
          left.timelineGeneration == right.timelineGeneration;
 }
+
+bool SameResourceSet(const PresentationResourceSet& left, const PresentationResourceSet& right)
+{
+  return SamePresentationIdentity(left.presentationIdentity, right.presentationIdentity) &&
+         left.primary == right.primary && left.auxiliaryResources == right.auxiliaryResources;
+}
+
+bool IsCurrentLayeredResourceSet(const PresentationResourceSet& resources)
+{
+  return resources.IsStructurallyValid() && resources.auxiliaryResources.size() == 1 &&
+         resources.auxiliaryResources.front().role == PresentationResourceRole::ENHANCEMENT_LAYER;
+}
 } // namespace
 
 LibplaceboImportedResourceBorrow::LibplaceboImportedResourceBorrow(
@@ -81,6 +93,14 @@ RendererSlotAcquireResult CLibplaceboRendererSlots::ReserveCurrentExecution(
     const PresentationResourceSet& resources, const GraphicsExecutionContextIdentity& context)
 {
   return resources.IsSinglePrimary()
+             ? Reserve(resources, context)
+             : RendererSlotAcquireResult{RendererSlotAcquireStatus::UNSUPPORTED_RESOURCE_SET, {}};
+}
+
+RendererSlotAcquireResult CLibplaceboRendererSlots::ReserveCurrentLayeredExecution(
+    const PresentationResourceSet& resources, const GraphicsExecutionContextIdentity& context)
+{
+  return IsCurrentLayeredResourceSet(resources)
              ? Reserve(resources, context)
              : RendererSlotAcquireResult{RendererSlotAcquireStatus::UNSUPPORTED_RESOURCE_SET, {}};
 }
@@ -242,6 +262,65 @@ RendererSlotStageStatus CLibplaceboRendererSlots::StageSubmission(
   // lifetimes. The staged VideoPicture may be released immediately after
   // successful import, while exact qualified execution remains valid for the
   // occupied renderer slot until retirement/terminal release.
+  slot.retainedExecution = execution;
+  slot.pts = picture.pts;
+  slot.dts = picture.dts;
+  slot.stagedSubmission.emplace(std::move(staged));
+  return RendererSlotStageStatus::ACCEPTED;
+}
+
+RendererSlotStageStatus CLibplaceboRendererSlots::StageLayeredSubmission(
+    const RendererSlotHandle& handle,
+    const GraphicsExecutionContextIdentity& context,
+    const VideoPicture& picture,
+    const KODI::VIDEO::QualifiedVideoExecution& execution,
+    QualifiedLayeredPresentationResources layeredResources)
+{
+  if (!layeredResources.SourceInputs().IsStructurallyValid() ||
+      !layeredResources.SourceInputs().HasEnhancement() ||
+      !IsCurrentLayeredResourceSet(layeredResources.Resources()))
+  {
+    return RendererSlotStageStatus::STALE_RESOURCE;
+  }
+
+  auto* record = FindExactSlot(handle);
+  if (!record)
+    return RendererSlotStageStatus::STALE_SLOT;
+  auto& slot = *record->occupancy;
+  if (slot.executionContext != context)
+    return RendererSlotStageStatus::STALE_CONTEXT;
+  if (record->state != RendererSlotLifecycleState::OCCUPIED || slot.stagedSubmission ||
+      !SameResourceSet(slot.resources, layeredResources.Resources()))
+  {
+    return RendererSlotStageStatus::INVALID_STATE;
+  }
+
+  const auto* identity = execution.Identity();
+  const auto* executionHandle = execution.Handle();
+  const auto& sourceInputs = layeredResources.SourceInputs();
+  const auto& enhancement = execution.contributors.enhancement;
+  if (identity == nullptr || executionHandle == nullptr || !enhancement ||
+      !sourceInputs.EnhancementIdentity() ||
+      enhancement->identity != *sourceInputs.EnhancementIdentity() ||
+      enhancement->decoderEpoch != sourceInputs.EnhancementDecoderEpoch() ||
+      execution.contributors.primary != sourceInputs.PrimaryIdentity() ||
+      picture.identity.epoch != slot.presentationIdentity.epoch ||
+      picture.identity.sequence != slot.presentationIdentity.sequence ||
+      picture.identity.timelineGeneration != slot.presentationIdentity.timelineGeneration ||
+      identity->epoch != slot.presentationIdentity.epoch ||
+      identity->sequence != slot.presentationIdentity.sequence ||
+      identity->timelineGeneration != slot.presentationIdentity.timelineGeneration ||
+      *executionHandle != *slot.resources.primary.primaryHandle)
+  {
+    return RendererSlotStageStatus::STALE_RESOURCE;
+  }
+
+  RendererSlotStagedSubmission staged;
+  staged.picture = std::make_unique<VideoPicture>();
+  staged.picture->CopyRef(picture);
+  staged.execution = execution;
+  staged.primary = slot.resources.primary;
+  staged.layeredResources.emplace(std::move(layeredResources));
   slot.retainedExecution = execution;
   slot.pts = picture.pts;
   slot.dts = picture.dts;

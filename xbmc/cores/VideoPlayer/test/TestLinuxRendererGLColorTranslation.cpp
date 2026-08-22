@@ -199,6 +199,19 @@ TEST(TestLinuxRendererGLColorTranslation, Profile81ApplyAndSkipAttachReshapeExac
   EXPECT_EQ(skip.ReshapeHash(), 0U);
 }
 
+TEST(TestLinuxRendererGLColorTranslation,
+     MalformedFallbackWithRequiredDolbyVisionReshapeIsRejectedByAdmissionValidation)
+{
+  auto request = Request(DolbyVisionSource(5), DolbyVisionReshapeMode::REQUIRED);
+  request.rendererExecutionGeneration = 8;
+  ASSERT_TRUE(ValidateVideoColorRenderRequest(request, request.handle, request.identity));
+  request.disposition = PolicyDisposition::SAFE_FALLBACK;
+  request.execution = ColorExecutionDisposition::SAFE_FALLBACK;
+  request.safeFallbackExecution = SafeFallbackExecution::QUALIFIED_PROCESSING;
+
+  EXPECT_FALSE(ValidateVideoColorRenderRequest(request, request.handle, request.identity));
+}
+
 TEST(TestLinuxRendererGLColorTranslation, Profile84RequiredReshapeReachesLibplacebo)
 {
   auto source = DolbyVisionSource(8);

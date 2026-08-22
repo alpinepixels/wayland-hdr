@@ -9,6 +9,7 @@
 #include "LibplaceboImportedResource.h"
 #include "LibplaceboRenderTarget.h"
 #include "PresentationResources.h"
+#include "QualifiedLayeredPresentationResources.h"
 #include "RendererCompletion.h"
 #include "RendererSlotHandle.h"
 #include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h"
@@ -91,6 +92,11 @@ struct RendererSlotStagedSubmission
   std::unique_ptr<VideoPicture> picture;
   KODI::VIDEO::QualifiedVideoExecution execution;
   PresentationResourceLease primary;
+  // The value carries opaque source-lifetime owners only. It never stores an
+  // AVFrame pointer in renderer state; a successful auxiliary importer moves
+  // the exact enhancement owner beneath its imported bundle before staging is
+  // released.
+  std::optional<QualifiedLayeredPresentationResources> layeredResources;
 };
 
 struct RendererSlotSnapshot
@@ -271,6 +277,16 @@ public:
   [[nodiscard]] RendererSlotAcquireResult ReserveCurrentExecution(
       const PresentationResourceSet& resources, const GraphicsExecutionContextIdentity& context);
 
+  /*! \brief Reserve one already-qualified PRIMARY + enhancement resource set.
+   *
+   * This remains the same generation-qualified renderer slot authority as the
+   * primary path. It is intentionally narrow: one exact ENHANCEMENT_LAYER is
+   * accepted only after the caller has passed the layered qualification
+   * boundary.
+   */
+  [[nodiscard]] RendererSlotAcquireResult ReserveCurrentLayeredExecution(
+      const PresentationResourceSet& resources, const GraphicsExecutionContextIdentity& context);
+
   // Structural ownership only: no importer, execution, or presentation path
   // calls this for auxiliary resources in S02.1.
   [[nodiscard]] RendererSlotAcquireResult ReserveForStructuralOwnership(
@@ -305,6 +321,12 @@ public:
     return StageSubmission(handle, resource, context, picture,
                            KODI::VIDEO::QualifiedVideoExecution::Process(color));
   }
+  [[nodiscard]] RendererSlotStageStatus StageLayeredSubmission(
+      const RendererSlotHandle& handle,
+      const GraphicsExecutionContextIdentity& context,
+      const VideoPicture& picture,
+      const KODI::VIDEO::QualifiedVideoExecution& execution,
+      QualifiedLayeredPresentationResources layeredResources);
   [[nodiscard]] const RendererSlotStagedSubmission* FindStagedSubmission(
       const RenderFrameHandle& presentationHandle,
       const GraphicsExecutionContextIdentity& context,

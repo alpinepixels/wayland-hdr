@@ -206,8 +206,7 @@ TEST(TestLinuxRendererGLColorCapabilities, AdvertisesOnlyProgressiveProcessing)
   EXPECT_EQ(capabilities.sourceImport,
             KODI::VIDEO::SourceImportCapability::PROGRESSIVE_IMPORTABLE);
   EXPECT_EQ(capabilities.dolbyVision,
-            KODI::VIDEO::DolbyVisionProcessingCapability::SINGLE_LAYER_NO_RESIDUAL);
-  EXPECT_FALSE(capabilities.dolbyVisionNlqReshape);
+            KODI::VIDEO::DolbyVisionProcessingCapability::RESHAPE_ONLY);
   EXPECT_EQ(capabilities.hlg, KODI::VIDEO::HlgProcessingCapability::CONVERT_TO_PQ_OR_SDR);
   EXPECT_TRUE(capabilities.pqToneMapping);
   EXPECT_EQ(capabilities.hdr10Plus, KODI::VIDEO::Hdr10PlusCapability::PROCESS);
@@ -236,7 +235,6 @@ TEST(TestLinuxRendererGLColorCapabilities,
 #endif
   EXPECT_EQ(capabilities.dolbyVision,
             KODI::VIDEO::DolbyVisionProcessingCapability::NONE);
-  EXPECT_FALSE(capabilities.dolbyVisionNlqReshape);
   EXPECT_EQ(capabilities.hlg, KODI::VIDEO::HlgProcessingCapability::NONE);
   EXPECT_EQ(capabilities.hdr10Plus, KODI::VIDEO::Hdr10PlusCapability::NONE);
   EXPECT_FALSE(capabilities.pqToneMapping);

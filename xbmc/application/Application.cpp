@@ -49,6 +49,7 @@
 #include "application/ApplicationVolumeHandling.h"
 #include "cores/AudioEngine/Engines/ActiveAE/ActiveAE.h"
 #include "cores/FFmpeg.h"
+#include "cores/VideoPlayer/VideoRenderers/PresentationCadenceTrace.h"
 #include "cores/playercorefactory/PlayerCoreFactory.h"
 #include "dialogs/GUIDialogBusy.h"
 #include "dialogs/GUIDialogCache.h"
@@ -834,6 +835,10 @@ void CApplication::Render()
   if (m_bStop)
     return;
 
+  // Opt-in only. This reserves the render-pass/swap correlation before GUI
+  // and video rendering begin; it does not affect dirty-region or Flip logic.
+  static_cast<void>(KODI::VIDEO::CPresentationCadenceTrace::BeginRenderLoop());
+
   const auto appPlayer = GetComponent<CApplicationPlayer>();
   const auto appPower = GetComponent<CApplicationPowerHandling>();
 
@@ -925,6 +930,8 @@ void CApplication::Render()
     infoMgr.GetInfoProviders().GetSystemInfoProvider().UpdateFPS();
   }
 
+  KODI::VIDEO::CPresentationCadenceTrace::RecordApplicationState(
+      appPlayer->IsRenderingVideo(), videoLayer, hasRendered);
   CServiceBroker::GetWinSystem()->GetGfxContext().Flip(hasRendered, videoLayer);
 
   CTimeUtils::UpdateFrameTime(hasRendered);

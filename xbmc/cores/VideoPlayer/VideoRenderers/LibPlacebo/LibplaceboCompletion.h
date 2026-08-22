@@ -11,6 +11,7 @@
 #include "RendererCompletion.h"
 
 #include <cstdint>
+#include <functional>
 #include <vector>
 
 namespace KODI::VIDEO::LIBPLACEBO
@@ -210,10 +211,17 @@ struct RendererCompletionReconcileResult
 class CLibplaceboCompletionCoordinator
 {
 public:
+  using TargetResolver = std::function<LibplaceboRenderTargetResource*(const RendererWorkIdentity&)>;
   [[nodiscard]] RendererCompletionReconcileResult PollAndReconcile(
       IRendererCompletionProvider& provider,
       CLibplaceboRendererSlots& slots,
       LibplaceboRenderTargetResource& target,
+      const GraphicsExecutionContextIdentity& context,
+      const LibplaceboExecutionDomain& domain) const;
+  [[nodiscard]] RendererCompletionReconcileResult PollAndReconcile(
+      IRendererCompletionProvider& provider,
+      CLibplaceboRendererSlots& slots,
+      const TargetResolver& targetResolver,
       const GraphicsExecutionContextIdentity& context,
       const LibplaceboExecutionDomain& domain) const;
 };

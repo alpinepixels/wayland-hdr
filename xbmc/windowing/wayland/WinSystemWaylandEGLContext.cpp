@@ -14,6 +14,7 @@
 #include "Connection.h"
 #include "cores/VideoPlayer/DVDCodecs/DVDFactoryCodec.h"
 #include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h"
+#include "cores/VideoPlayer/VideoRenderers/PresentationCadenceTrace.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderFactory.h"
 #include "utils/log.h"
 #include "windowing/GraphicContext.h"
@@ -480,8 +481,15 @@ void CWinSystemWaylandEGLContext::CompleteQualifiedVideoOutputActivation(
   m_outputPresentationAdmission.store(OutputPresentationAdmission::VIDEO_AND_GUI,
                                       std::memory_order_release);
   CLog::Log(LOGINFO,
-            "WAYLAND EGL: qualified output activation state=VIDEO_AND_GUI mailbox={} qualification={}",
-            command.mailboxGeneration, command.qualificationGeneration);
+            "STAGE5-RUNTIME milestone=OUTPUT_CONTRACT_ACTIVATED state=VIDEO_AND_GUI "
+            "identity={}:{}:{} handle={} encoding={} mode={} mailbox={} qualification={} "
+            "generations={}/{}/{}",
+            authorization.identity.epoch, authorization.identity.sequence,
+            authorization.identity.timelineGeneration, authorization.handle.ToString(),
+            static_cast<int>(command.policy.desiredOutput.encoding),
+            static_cast<int>(command.policy.desiredOutput.mode), command.mailboxGeneration,
+            command.qualificationGeneration, authorization.rendererGeneration,
+            authorization.displayGeneration, authorization.settingsGeneration);
 }
 
 bool CWinSystemWaylandEGLContext::IsHdrSurfaceEncoding(
@@ -774,35 +782,78 @@ void CWinSystemWaylandEGLContext::PresentFrame(bool rendered)
     // physical admission on this same thread.
     std::scoped_lock lock(m_videoOutputSurfaceMutex);
     const auto admission = m_outputPresentationAdmission.load(std::memory_order_acquire);
-    if (!AllowsGuiPresentation(admission))
+    if (!AllowsPhysicalSurfacePresentation(admission, m_qualifiedPhysicalSurfaceLifetime))
     {
-      CLog::Log(LOGERROR,
-                "WAYLAND EGL: presentation unavailable while no physical surface lifetime is current");
-      return;
-    }
-
-    PrepareFramePresentation();
-
-    if (rendered)
-    {
-      if (!m_eglContext.TrySwapBuffers())
+      // A replacement surface may be current while its exact output successor
+      // is still pending. It has a defensively cleared framebuffer, but that
+      // framebuffer is not presentation authority. Keep the compositor's
+      // prior committed content until the successor has adopted this lifetime.
+      if (!AllowsGuiPresentation(admission))
       {
-        // For now we just hard fail if this fails
-        // Theoretically, EGL_CONTEXT_LOST could be handled, but it needs to be checked
-        // whether egl implementations actually use it (mesa does not)
-        CEGLUtils::Log(LOGERROR, "eglSwapBuffers failed");
-        throw std::runtime_error("eglSwapBuffers failed");
+        CLog::Log(LOGERROR,
+                  "WAYLAND EGL: presentation unavailable while no physical surface lifetime is current");
+        return;
       }
-      // eglSwapBuffers() (hopefully) calls commit on the surface and flushes
-      // ... well mesa does anyway
     }
     else
     {
-      // For presentation feedback: Get notification of the next vblank even
-      // when contents did not change
-      GetMainSurface().commit();
-      // Make sure it reaches the compositor
-      GetConnection()->GetDisplay().flush();
+      PrepareFramePresentation();
+
+      if (rendered)
+      {
+        if (KODI::VIDEO::CPresentationCadenceTrace::IsEnabled())
+        {
+          const auto cadence = KODI::VIDEO::CPresentationCadenceTrace::Snapshot();
+          const bool videoBlocked = IsVideoOutputPresentationBlocked();
+          CLog::LogF(
+              LOGDEBUG,
+              "STAGE5-CADENCE pre-swap swap={} loop={} videoDraws={} lastVideoDrawSwap={} "
+              "current={}:{} currentState={} past={}:{} pastState={} renderingVideo={} "
+              "renderingVideoLayer={} hasRendered={} videoBlocked={} lastNoDrawReason={}",
+              cadence.serials.swapSerial, cadence.serials.renderLoopSerial,
+              cadence.videoDrawCountSincePreviousSwap, cadence.lastVideoDrawSwapSerial,
+              cadence.ownership.currentIndex, cadence.ownership.currentGeneration,
+              KODI::VIDEO::PresentationCadenceSlotStateName(cadence.ownership.currentState),
+              cadence.ownership.pastIndex, cadence.ownership.pastGeneration,
+              KODI::VIDEO::PresentationCadenceSlotStateName(cadence.ownership.pastState),
+              cadence.renderingVideo, cadence.renderingVideoLayer, cadence.hasRendered,
+              videoBlocked, KODI::VIDEO::PresentationCadenceNoDrawReasonName(
+                                cadence.lastNoDrawReason));
+          if (KODI::VIDEO::CPresentationCadenceTrace::IsZeroVideoDrawSwap(cadence,
+                                                                            videoBlocked))
+          {
+            CLog::LogF(
+                LOGDEBUG,
+                "STAGE5-CADENCE ZERO-VIDEO-DRAW-SWAP swap={} loop={} current={}:{} "
+                "currentState={} past={}:{} pastState={} reason={}",
+                cadence.serials.swapSerial, cadence.serials.renderLoopSerial,
+                cadence.ownership.currentIndex, cadence.ownership.currentGeneration,
+                KODI::VIDEO::PresentationCadenceSlotStateName(cadence.ownership.currentState),
+                cadence.ownership.pastIndex, cadence.ownership.pastGeneration,
+                KODI::VIDEO::PresentationCadenceSlotStateName(cadence.ownership.pastState),
+                KODI::VIDEO::PresentationCadenceNoDrawReasonName(cadence.lastNoDrawReason));
+          }
+        }
+        if (!m_eglContext.TrySwapBuffers())
+        {
+          // For now we just hard fail if this fails
+          // Theoretically, EGL_CONTEXT_LOST could be handled, but it needs to be checked
+          // whether egl implementations actually use it (mesa does not)
+          CEGLUtils::Log(LOGERROR, "eglSwapBuffers failed");
+          throw std::runtime_error("eglSwapBuffers failed");
+        }
+        KODI::VIDEO::CPresentationCadenceTrace::FinishSwap();
+        // eglSwapBuffers() (hopefully) calls commit on the surface and flushes
+        // ... well mesa does anyway
+      }
+      else
+      {
+        // For presentation feedback: Get notification of the next vblank even
+        // when contents did not change
+        GetMainSurface().commit();
+        // Make sure it reaches the compositor
+        GetConnection()->GetDisplay().flush();
+      }
     }
   }
 

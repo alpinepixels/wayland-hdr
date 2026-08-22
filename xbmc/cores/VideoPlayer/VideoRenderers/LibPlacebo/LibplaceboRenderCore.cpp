@@ -11,6 +11,7 @@
 #include <array>
 #include <cstdint>
 #include <cstdlib>
+#include <string_view>
 #include <utility>
 
 #include <libplacebo/opengl.h>
@@ -44,6 +45,12 @@ void ObserveRenderPass(void* priv, const struct pl_render_info* info)
   }
 }
 
+/*! \brief Explicitly opt-in diagnostic only; never a completion authority. */
+bool Stage5DiagnosticGpuFinishEnabled()
+{
+  const char* value = std::getenv("KODI_STAGE5_DIAGNOSTIC_GL_FINISH");
+  return value != nullptr && std::string_view{value} == "1";
+}
 
 } // namespace
 
@@ -106,7 +113,23 @@ LibplaceboRenderResult CLibplaceboRenderCore::ExecuteRenderRequest(
 {
   const auto& authority = request.authority;
   if (!request.IsStructurallyValid())
+  {
+    const bool dovi = request.sourceFrame && request.sourceFrame->repr.dovi != nullptr;
+    const bool nlq = dovi && request.sourceFrame->repr.dovi->nlq_active;
+    const bool enhancement = request.sourceFrame && request.sourceFrame->enhancement_layer != nullptr;
+    if (dovi || enhancement)
+    {
+      CLog::LogF(LOGERROR,
+                 "STAGE5-FEL render-core rejected predicate=EXECUTION_REQUEST_STRUCTURAL_VALIDITY "
+                 "work={} authorityValid={} sourcePresent={} targetPresent={} paramsPresent={} "
+                 "leaseAccepted={} dovi={} nlq={} enhancement={}",
+                 authority.work.workGeneration, authority.IsStructurallyValid(),
+                 request.sourceFrame != nullptr, request.targetFrame != nullptr,
+                 request.renderParams != nullptr, request.executionLease.IsAccepted(), dovi, nlq,
+                 enhancement);
+    }
     return {authority.work, LibplaceboOperationStatus::INVALID_REQUEST, std::nullopt};
+  }
   if (m_renderer == nullptr || m_rendererApi.render == nullptr)
     return {authority.work, LibplaceboOperationStatus::BACKEND_ERROR, std::nullopt};
   if (authority.target.executionContext != m_executionContext ||
@@ -131,8 +154,63 @@ LibplaceboRenderResult CLibplaceboRenderCore::ExecuteRenderRequest(
   const pl_render_params* renderParams = request.renderParams;
 
   static uint64_t lastObservedSourceWorkGeneration{};
+  const bool fel = request.sourceFrame->repr.dovi != nullptr &&
+                   request.sourceFrame->enhancement_layer != nullptr;
+  const bool doviMel = request.sourceFrame->repr.dovi != nullptr &&
+                       !request.sourceFrame->repr.dovi->nlq_active &&
+                       request.sourceFrame->enhancement_layer == nullptr;
+  if (fel)
+  {
+    CLog::LogF(LOGDEBUG,
+               "STAGE5-FEL pl_render_image issue begin work={} dovi={} nlq={} enhancement={} "
+               "primaryPlanes={} enhancementPlanes={} targetPlanes={}",
+               authority.work.workGeneration, true, request.sourceFrame->repr.dovi->nlq_active, true,
+               request.sourceFrame->num_planes, request.sourceFrame->enhancement_layer->num_planes,
+               request.targetFrame->num_planes);
+  }
+  else if (doviMel)
+  {
+    CLog::LogF(LOGDEBUG,
+               "STAGE5-DOVI pl_render_image issue begin work={} dovi={} nlqActive={} enhancement={} "
+               "primaryPlanes={} targetPlanes={} authorityValid={}",
+               authority.work.workGeneration, true, false, false, request.sourceFrame->num_planes,
+               request.targetFrame->num_planes, authority.IsStructurallyValid());
+  }
   const bool submitted =
       m_rendererApi.render(m_renderer, request.sourceFrame, request.targetFrame, renderParams);
+  if (fel)
+  {
+    CLog::LogF(LOGDEBUG, "STAGE5-FEL pl_render_image issue result work={} success={}",
+               authority.work.workGeneration, submitted);
+  }
+  else if (doviMel)
+  {
+    CLog::LogF(LOGDEBUG, "STAGE5-DOVI pl_render_image issue result work={} success={}",
+               authority.work.workGeneration, submitted);
+  }
+
+  // This is an intentionally disruptive runtime probe, not a replacement for
+  // the exact fence-based completion provider. It is disabled unless the
+  // diagnostic environment requests it and runs only after libplacebo has
+  // accepted the native issue. Keeping the normal completion path intact lets
+  // a playback comparison distinguish an in-flight GPU lifetime problem from
+  // incorrect source/target content submitted before GPU execution.
+  if (submitted && Stage5DiagnosticGpuFinishEnabled())
+  {
+    CLog::LogF(LOGDEBUG,
+               "STAGE5-FEL gpu-sync work={} handle={}:{} primaryIdentity={}:{}:{} "
+               "targetGeneration={} enhancementAttached={} glFinishBegin=true",
+               authority.work.workGeneration, authority.work.slot.index, authority.work.slot.generation,
+               authority.presentationIdentity.epoch, authority.presentationIdentity.sequence,
+               authority.presentationIdentity.timelineGeneration, authority.target.targetGeneration,
+               request.sourceFrame->enhancement_layer != nullptr);
+    glFinish();
+    const GLenum error = glGetError();
+    CLog::LogF(LOGDEBUG,
+               "STAGE5-FEL gpu-sync-complete work={} handle={}:{} glError={}",
+               authority.work.workGeneration, authority.work.slot.index, authority.work.slot.generation,
+               static_cast<unsigned int>(error));
+  }
 
 
 

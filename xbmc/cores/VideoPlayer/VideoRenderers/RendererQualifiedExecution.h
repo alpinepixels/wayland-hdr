@@ -5,10 +5,13 @@
 
 #pragma once
 
+#include "cores/VideoPlayer/DVDCodecs/Video/LayeredVideoContribution.h"
+#include "cores/VideoPlayer/DVDCodecs/Video/SourceContributorIdentity.h"
 #include "cores/VideoPlayer/VideoColorRenderRequest.h"
 #include "cores/VideoPlayer/VideoColorRenderExecution.h"
 
 #include <cstdint>
+#include <optional>
 #include <utility>
 #include <variant>
 
@@ -34,6 +37,58 @@ struct RendererQualifiedExecutionCapability
   uint64_t rendererGeneration{0};
   bool exactExecution{false};
   bool authorizedSafeFallback{false};
+};
+
+/*!
+ * \brief Immutable source-contributor facts consumed by one qualified execution.
+ *
+ * The optional enhancement form is intentionally limited to the current
+ * packed-source proof: it must name the same exact compressed contributor as
+ * the primary. Independent container tracks are not represented here until a
+ * per-frame container association boundary exists; PTS/DTS are diagnostics,
+ * never association authority.
+ */
+struct EnhancedVideoContributorExecutionFacts
+{
+  SourceContributorIdentity identity;
+  uint32_t decoderEpoch{};
+  double pts{};
+  double dts{};
+  std::optional<VideoSourceColorState> colorState;
+
+  [[nodiscard]] bool IsStructurallyValid() const noexcept
+  {
+    return identity.IsValid() && (!colorState || colorState->IsStructurallyValid());
+  }
+};
+
+struct QualifiedVideoExecutionContributors
+{
+  SourceContributorIdentity primary;
+  std::optional<EnhancedVideoContributorExecutionFacts> enhancement;
+  std::optional<LayeredContributionAssociation> association;
+
+  [[nodiscard]] bool IsStructurallyValid() const noexcept
+  {
+    // Primary-only compatibility remains valid for codecs/builds which do not
+    // yet publish source provenance. An association may arrive before its
+    // decoded enhancement; it remains immutable provenance only and cannot
+    // authorize an enhancement execution. Without an external association,
+    // the sole supported enhancement proof remains packed dovi_split.
+    if (association &&
+        ValidateLayeredContributionAssociation(association, primary, primary.timelineGeneration) !=
+            LayeredContributionAssociationValidation::ACCEPTED)
+    {
+      return false;
+    }
+    if (!enhancement)
+      return !association || primary.IsValid();
+    if (!primary.IsValid() || !enhancement->IsStructurallyValid())
+      return false;
+    if (association)
+      return enhancement->identity == association->enhancement;
+    return enhancement->identity == primary;
+  }
 };
 
 /*!\brief S08-authorized execution transport for one exact presentation.
@@ -86,14 +141,16 @@ struct QualifiedVideoExecution
 {
   QualifiedVideoExecutionKind kind{QualifiedVideoExecutionKind::DIRECT};
   std::variant<DirectVideoExecutionAuthorization, VideoColorRenderRequest> value;
+  QualifiedVideoExecutionContributors contributors;
 
-  [[nodiscard]] static QualifiedVideoExecution Direct(DirectVideoExecutionAuthorization direct)
+  [[nodiscard]] static QualifiedVideoExecution Direct(DirectVideoExecutionAuthorization direct,
+      QualifiedVideoExecutionContributors contributors = {})
   {
-    return {QualifiedVideoExecutionKind::DIRECT, std::move(direct)};
+    return {QualifiedVideoExecutionKind::DIRECT, std::move(direct), std::move(contributors)};
   }
-  [[nodiscard]] static QualifiedVideoExecution Process(VideoColorRenderRequest request)
+  [[nodiscard]] static QualifiedVideoExecution Process(VideoColorRenderRequest request, QualifiedVideoExecutionContributors contributors = {})
   {
-    return {QualifiedVideoExecutionKind::PROCESS, std::move(request)};
+    return {QualifiedVideoExecutionKind::PROCESS, std::move(request), std::move(contributors)};
   }
   [[nodiscard]] const DirectVideoExecutionAuthorization* DirectAuthorization() const noexcept
   {
@@ -109,6 +166,8 @@ struct QualifiedVideoExecution
   }
   [[nodiscard]] bool IsGenerationQualified() const noexcept
   {
+    if (!contributors.IsStructurallyValid())
+      return false;
     if (const auto* direct = DirectAuthorization())
       return direct->IsGenerationQualified();
     if (const auto* process = ProcessRequest())

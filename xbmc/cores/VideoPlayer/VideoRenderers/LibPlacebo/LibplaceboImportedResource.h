@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -138,6 +139,32 @@ struct LibplaceboImportedResourceLayout
   }
 };
 
+/*! \brief Immutable, diagnostic-only host upload facts for one software plane.
+ *
+ * These values describe the upload call which has already completed on the
+ * CPU. They never own, retain, or later dereference the FFmpeg source pointer.
+ * They are populated only by the opt-in GPU-stage fence diagnostic.
+ */
+struct LibplaceboSoftwareUploadPlaneDiagnostic
+{
+  uintptr_t sourcePointer{};
+  uintptr_t normalizedPointer{};
+  int originalRowStride{};
+  uint64_t normalizedRowStride{};
+  uint32_t width{};
+  uint32_t height{};
+  uint64_t minimumRowBytes{};
+  uint8_t componentSize{};
+  std::string formatName;
+};
+
+struct LibplaceboSoftwareUploadDiagnostics
+{
+  std::vector<LibplaceboSoftwareUploadPlaneDiagnostic> planes;
+
+  [[nodiscard]] bool IsStructurallyValid() const { return !planes.empty(); }
+};
+
 /*!\brief Typed producer-storage lifetime retained beneath an imported bundle.
  *
  * This intentionally owns no pl_tex and exposes no platform object. A future
@@ -167,7 +194,9 @@ public:
                                    LibplaceboImportedResourceRetirementObligation retirement,
                                    LibplaceboImportedResourceLayout layout = {},
                                    std::optional<LibplaceboExternalImageLayout> externalLayout = std::nullopt,
-                                   std::unique_ptr<IImportedSourceLifetime> sourceLifetime = {})
+                                   std::unique_ptr<IImportedSourceLifetime> sourceLifetime = {},
+                                   std::optional<LibplaceboSoftwareUploadDiagnostics>
+                                       softwareUploadDiagnostics = std::nullopt)
     : resource(std::move(resource)),
       executionContext(executionContext),
       importer(importer),
@@ -175,7 +204,8 @@ public:
       retirement(retirement),
       layout(std::move(layout)),
       externalLayout(std::move(externalLayout)),
-      sourceLifetime(std::move(sourceLifetime))
+      sourceLifetime(std::move(sourceLifetime)),
+      softwareUploadDiagnostics(std::move(softwareUploadDiagnostics))
   {
   }
 
@@ -202,6 +232,9 @@ public:
   // Optional producer-storage pin. It stays with the imported bundle, never a
   // transient source pl_frame, and is released only with bundle retirement.
   std::unique_ptr<IImportedSourceLifetime> sourceLifetime;
+  // Optional immutable observation values. This intentionally contains no
+  // resource reference and has no role in import, execution or retirement.
+  const std::optional<LibplaceboSoftwareUploadDiagnostics> softwareUploadDiagnostics;
 
   [[nodiscard]] bool HasImportedSourceLifetime() const { return sourceLifetime != nullptr; }
 

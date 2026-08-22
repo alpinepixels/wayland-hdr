@@ -18,6 +18,7 @@
 #include "RenderCapture.h"
 #include "RenderFactory.h"
 #include "RenderFlags.h"
+#include "PresentationCadenceTrace.h"
 #include "ServiceBroker.h"
 #include "application/Application.h"
 #include "cores/VideoPlayer/Interface/TimingConstants.h"
@@ -1387,11 +1388,27 @@ bool CRenderManager::Configure(const VideoPicture& picture,
   {
     std::unique_lock lock(m_presentlock);
     XbmcThreads::EndTime<> endtime(5000ms);
+    CLog::Log(
+        LOGDEBUG,
+        "STAGE5-STARTUP-CONFIG wait-for-idle primarySequence={} timeline={} presentStep={} "
+        "schedulerLifecycle={} acceptingPresentations={}",
+        picture.sourceContributorIdentity.packetSequence,
+        picture.sourceContributorIdentity.timelineGeneration, static_cast<int>(m_presentstep),
+        static_cast<int>(m_schedulerLifecycle), m_acceptingPresentations);
     m_forceNext = true;
     while (m_presentstep != PRESENT_IDLE)
     {
       if (endtime.IsTimePast())
       {
+        CLog::Log(
+            LOGWARNING,
+            "STAGE5-STARTUP-CONFIG rejected predicate=PRESENT_STEP_NOT_IDLE "
+            "primarySequence={} timeline={} presentStep={} schedulerLifecycle={} "
+            "acceptingPresentations={} waitMs=5000",
+            picture.sourceContributorIdentity.packetSequence,
+            picture.sourceContributorIdentity.timelineGeneration,
+            static_cast<int>(m_presentstep), static_cast<int>(m_schedulerLifecycle),
+            m_acceptingPresentations);
         CLog::Log(LOGWARNING, "CRenderManager::Configure - timeout waiting for state");
         m_forceNext = false;
         return false;
@@ -1423,13 +1440,28 @@ bool CRenderManager::Configure(const VideoPicture& picture,
 
     // The render-thread Configure() path owns the single
     // RENDERER_RECONFIGURE revocation transaction.
+    const EPRESENTSTEP presentStepBefore = m_presentstep;
     SetSchedulerLifecycleLocked(KODI::VIDEO::PresentationLifecycleState::RECONFIGURING);
     m_presentstep = PRESENT_READY;
     m_presentevent.notifyAll();
+    CLog::Log(
+        LOGDEBUG,
+        "STAGE5-STARTUP-CONFIG request lifecycleGeneration={} presentStepBefore={} "
+        "presentStepAfter={} stateEventReset=true renderThreadWakeRequested=true "
+        "primarySequence={} timeline={}",
+        m_schedulerLifecycleGeneration, static_cast<int>(presentStepBefore),
+        static_cast<int>(m_presentstep), picture.sourceContributorIdentity.packetSequence,
+        picture.sourceContributorIdentity.timelineGeneration);
   }
 
   if (!m_stateEvent.Wait(1000ms))
   {
+    CLog::Log(
+        LOGWARNING,
+        "STAGE5-STARTUP-CONFIG rejected predicate=RENDER_THREAD_CONFIGURE_ACK_TIMEOUT "
+        "primarySequence={} timeline={} waitMs=1000",
+        picture.sourceContributorIdentity.packetSequence,
+        picture.sourceContributorIdentity.timelineGeneration);
     CLog::Log(LOGWARNING, "CRenderManager::Configure - timeout waiting for configure");
     std::unique_lock lock(m_statelock);
     SetConfigurationResult(false);
@@ -1455,8 +1487,21 @@ bool CRenderManager::Configure()
   std::unique_lock lock2(m_presentlock);
   std::unique_lock lock3(m_datalock);
 
+  CLog::Log(
+      LOGDEBUG,
+      "STAGE5-STARTUP-CONFIG render-thread-observe lifecycleGeneration={} presentStep={} "
+      "renderState={} guiState={} acceptingPresentations={} configPicturePresent={} "
+      "terminalShutdown={}",
+      m_schedulerLifecycleGeneration, static_cast<int>(m_presentstep),
+      static_cast<int>(m_renderState), m_bRenderGUI, m_acceptingPresentations,
+      m_pConfigPicture != nullptr, m_terminalShutdownPending);
+
   if (m_terminalShutdownPending)
   {
+    CLog::Log(LOGWARNING,
+              "STAGE5-STARTUP-CONFIG render-thread-skip predicate=TERMINAL_SHUTDOWN "
+              "lifecycleGeneration={} presentStep={}",
+              m_schedulerLifecycleGeneration, static_cast<int>(m_presentstep));
     SetConfigurationResult(false);
     return false;
   }
@@ -1464,6 +1509,11 @@ bool CRenderManager::Configure()
   if (m_schedulerLifecycle == KODI::VIDEO::PresentationLifecycleState::SHUTDOWN ||
       !m_acceptingPresentations)
   {
+    CLog::Log(LOGWARNING,
+              "STAGE5-STARTUP-CONFIG render-thread-skip predicate=ADMISSION_OR_LIFECYCLE_CLOSED "
+              "lifecycleGeneration={} lifecycle={} presentStep={} acceptingPresentations={}",
+              m_schedulerLifecycleGeneration, static_cast<int>(m_schedulerLifecycle),
+              static_cast<int>(m_presentstep), m_acceptingPresentations);
     SetConfigurationResult(false);
     return false;
   }
@@ -1541,6 +1591,10 @@ bool CRenderManager::Configure()
   // m_pConfigPicture while renderer configuration is in progress.
   if (!m_pConfigPicture)
   {
+    CLog::Log(LOGWARNING,
+              "STAGE5-STARTUP-CONFIG render-thread-skip predicate=CONFIG_PICTURE_MISSING "
+              "lifecycleGeneration={} presentStep={}",
+              m_schedulerLifecycleGeneration, static_cast<int>(m_presentstep));
     SetConfigurationResult(false);
     return false;
   }
@@ -1625,6 +1679,14 @@ bool CRenderManager::Configure()
 
   if (!configurationStillCurrent)
   {
+    CLog::Log(
+        LOGWARNING,
+        "STAGE5-STARTUP-CONFIG render-thread-skip predicate=CONFIGURATION_NO_LONGER_CURRENT "
+        "lifecycleGeneration={} renderState={} lifecycle={} acceptingPresentations={} "
+        "rendererPresent={} terminalShutdown={} presentStep={}",
+        m_schedulerLifecycleGeneration, static_cast<int>(m_renderState),
+        static_cast<int>(m_schedulerLifecycle), m_acceptingPresentations, m_pRenderer != nullptr,
+        m_terminalShutdownPending, static_cast<int>(m_presentstep));
     lock3.unlock();
     lock2.unlock();
     lock.unlock();
@@ -1710,6 +1772,7 @@ bool CRenderManager::Configure()
 
     m_bRenderGUI = true;
     m_bTriggerUpdateResolution = true;
+    const EPRESENTSTEP presentStepBefore = m_presentstep;
     m_presentstep = PRESENT_IDLE;
     m_presentpts = DVD_NOPTS_VALUE;
     m_lateframes = -1;
@@ -1728,10 +1791,22 @@ bool CRenderManager::Configure()
         KODI::VIDEO::PresentationLifecycleState::RUNNING);
     SetConfigurationResult(true);
 
+    CLog::Log(
+        LOGDEBUG,
+        "STAGE5-STARTUP-CONFIG render-thread-ack lifecycleGeneration={} presentStepBefore={} "
+        "presentStepAfter={} stateEventSignaled=true rendererConfigured=true",
+        m_schedulerLifecycleGeneration, static_cast<int>(presentStepBefore),
+        static_cast<int>(m_presentstep));
+
     CLog::Log(LOGDEBUG, "CRenderManager::Configure - {}", m_QueueSize);
   }
   else
   {
+    CLog::Log(
+        LOGWARNING,
+        "STAGE5-STARTUP-CONFIG render-thread-skip predicate=BACKEND_CONFIGURE_FAILED "
+        "lifecycleGeneration={} presentStep={} rendererPresent={}",
+        m_schedulerLifecycleGeneration, static_cast<int>(m_presentstep), m_pRenderer != nullptr);
     SetConfigurationResult(false);
   }
 
@@ -2062,9 +2137,31 @@ void CRenderManager::FrameMove()
       return;
     else if (m_renderState == STATE_CONFIGURING)
     {
+      uint64_t lifecycleGeneration{0};
+      EPRESENTSTEP presentStep{PRESENT_IDLE};
+      bool acceptingPresentations{false};
+      bool configPicturePresent{false};
+      {
+        std::unique_lock presentationLock(m_presentlock);
+        lifecycleGeneration = m_schedulerLifecycleGeneration;
+        presentStep = m_presentstep;
+        acceptingPresentations = m_acceptingPresentations;
+        configPicturePresent = m_pConfigPicture != nullptr;
+      }
+      CLog::Log(
+          LOGDEBUG,
+          "STAGE5-STARTUP-CONFIG render-thread-observe lifecycleGeneration={} "
+          "presentStep={} renderingVideo={} guiState={} outputReady=not-applicable "
+          "acceptingPresentations={} configPicturePresent={} renderState={}",
+          lifecycleGeneration, static_cast<int>(presentStep), m_showVideo.load(), m_bRenderGUI,
+          acceptingPresentations, configPicturePresent, static_cast<int>(m_renderState));
       lock.unlock();
       if (!Configure())
+      {
+        CLog::Log(LOGWARNING,
+                  "STAGE5-STARTUP-CONFIG render-thread-skip predicate=CONFIGURE_RETURNED_FALSE");
         return;
+      }
       UpdateLatencyTweak();
       firstFrame = true;
       FrameWait(50ms);
@@ -4907,6 +5004,33 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
 
   const PresentationSnapshot snapshot = GetPresentationSnapshot();
 
+  if (KODI::VIDEO::CPresentationCadenceTrace::IsEnabled())
+  {
+    const bool currentValid = snapshot.current.handle.QueueIndexValid(m_QueueSize) &&
+                              snapshot.current.handle.HasGeneration();
+    const bool pastValid = snapshot.past.QueueIndexValid(m_QueueSize) &&
+                           snapshot.past.HasGeneration();
+    const KODI::VIDEO::PresentationCadenceOwnership ownership{
+        currentValid ? snapshot.current.handle.index : -1,
+        currentValid ? snapshot.current.handle.generation : 0,
+        currentValid ? KODI::VIDEO::PresentationCadenceSlotState::PRESENT_CURRENT
+                     : KODI::VIDEO::PresentationCadenceSlotState::NONE,
+        pastValid ? snapshot.past.index : -1,
+        pastValid ? snapshot.past.generation : 0,
+        pastValid ? KODI::VIDEO::PresentationCadenceSlotState::PRESENT_PAST
+                  : KODI::VIDEO::PresentationCadenceSlotState::NONE};
+    KODI::VIDEO::CPresentationCadenceTrace::RecordOwnership(ownership);
+    const auto serials = KODI::VIDEO::CPresentationCadenceTrace::CurrentSerials();
+    CLog::LogF(
+        LOGDEBUG,
+        "STAGE5-CADENCE render-manager-render loop={} swap={} current={} currentState={} "
+        "past={} pastState={} step={} renderingVideo={} renderingVideoLayer={}",
+        serials.renderLoopSerial, serials.swapSerial, snapshot.current.handle.ToString(),
+        KODI::VIDEO::PresentationCadenceSlotStateName(ownership.currentState),
+        snapshot.past.ToString(), KODI::VIDEO::PresentationCadenceSlotStateName(ownership.pastState),
+        static_cast<int>(snapshot.step), m_showVideo.load(), m_pRenderer->HasVideoPlane());
+  }
+
   CSingleExit exitLock(CServiceBroker::GetWinSystem()->GetGfxContext());
 
   {
@@ -4923,6 +5047,22 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
   // failed video's qualified target into it.
   const bool videoPresentationBlocked =
       CServiceBroker::GetWinSystem()->IsVideoOutputPresentationBlocked();
+  if (m_dvdClock.IsPlaybackClockPaused() &&
+      snapshot.current.handle.QueueIndexValid(m_QueueSize))
+  {
+    // Temporary Stage-5 pause evidence. Renderer-local target/resource facts
+    // are emitted by the standalone renderer under this exact handle; this
+    // records the authoritative RenderManager current owner without changing
+    // pause, redraw, or retirement behavior.
+    CLog::LogF(
+        LOGDEBUG,
+        "STAGE5-PAUSE current-frame handle={} identity={}:{}:{} sourcePacketSequence={} "
+        "step={} redrawAttempted={} videoBlocked={}",
+        snapshot.current.handle.ToString(), snapshot.current.identity.epoch,
+        snapshot.current.identity.sequence, snapshot.current.identity.timelineGeneration,
+        snapshot.current.sourcePacketSequence, static_cast<int>(snapshot.step),
+        !videoPresentationBlocked, videoPresentationBlocked);
+  }
   if (videoPresentationBlocked && snapshot.current.handle.QueueIndexValid(m_QueueSize))
   {
     CLog::LogF(LOGWARNING,
@@ -5192,6 +5332,17 @@ void CRenderManager::PresentSingle(const PresentationSnapshot& snapshot,
                                                          m_pRenderer->GetRendererExecutionGeneration()};
   PresentationAuthorizationValidator validator(*this, authorization);
   RendererFrameRealizationResult realization;
+
+  if (KODI::VIDEO::CPresentationCadenceTrace::IsEnabled())
+  {
+    const auto serials = KODI::VIDEO::CPresentationCadenceTrace::CurrentSerials();
+    CLog::LogF(LOGDEBUG,
+               "STAGE5-CADENCE render-manager-present-single loop={} swap={} current={} past={} "
+               "identity={}:{}:{} authorization=true",
+               serials.renderLoopSerial, serials.swapSerial, snapshot.current.handle.ToString(),
+               snapshot.past.ToString(), snapshot.current.identity.epoch,
+               snapshot.current.identity.sequence, snapshot.current.identity.timelineGeneration);
+  }
 
   if (snapshot.current.presentField == FS_BOT)
     realization = m_pRenderer->RenderUpdate(snapshot.current.handle, snapshot.past, clear,
@@ -5922,6 +6073,52 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
   RendererSubmissionDisposition submissionDisposition{
       RendererSubmissionDisposition::BACKEND_RETAINED};
 
+  KODI::VIDEO::QualifiedVideoExecutionContributors contributors;
+  contributors.primary = picture.sourceContributorIdentity;
+  contributors.association = picture.layeredContribution;
+  if (picture.enhancementContributor)
+  {
+    const auto& enhancement = picture.enhancementContributor->GetFacts();
+    contributors.enhancement = {enhancement.identity, enhancement.decoderEpoch,
+                                 enhancement.timestamps.pts, enhancement.timestamps.dts,
+                                 enhancement.colorState};
+    CLog::Log(LOGDEBUG,
+              "ENHANCED-CONTRIBUTOR qualified primarySequence={} enhancementSequence={} "
+              "timeline={}",
+              contributors.primary.packetSequence,
+              contributors.enhancement->identity.packetSequence,
+              contributors.enhancement->identity.timelineGeneration);
+  }
+
+  const bool residualFel =
+      picture.sourceColorState.classification ==
+          KODI::VIDEO::VideoSourceClassification::DOLBY_VISION_PROFILE_7 &&
+      picture.sourceColorState.dolbyVision &&
+      picture.sourceColorState.dolbyVision->residualRequirement ==
+          KODI::VIDEO::DolbyVisionResidualRequirement::REQUIRED &&
+      colorPolicy.disposition == KODI::VIDEO::PolicyDisposition::SUPPORTED &&
+      colorPolicy.execution == KODI::VIDEO::ColorExecutionDisposition::QUALIFIED &&
+      colorPolicy.safeFallbackExecution == KODI::VIDEO::SafeFallbackExecution::NONE;
+  if (residualFel)
+  {
+    const bool exactAssociation =
+        contributors.enhancement && contributors.enhancement->identity == contributors.primary;
+    CLog::Log(
+        LOGDEBUG,
+        "STAGE5-FEL association readiness stage=render-manager identity={}:{}:{} handle={} "
+        "primarySequence={} primaryTimeline={} expectedEnhancementSequence={} "
+        "enhancementPresent={} enhancementSequence={} enhancementTimeline={} decoderEpoch={} "
+        "residualRequirement={} exactAssociation={} result={}",
+        picture.identity.epoch, picture.identity.sequence, picture.identity.timelineGeneration,
+        handle.ToString(), contributors.primary.packetSequence, contributors.primary.timelineGeneration,
+        contributors.primary.packetSequence, contributors.enhancement.has_value(),
+        contributors.enhancement ? contributors.enhancement->identity.packetSequence : 0,
+        contributors.enhancement ? contributors.enhancement->identity.timelineGeneration : 0,
+        contributors.enhancement ? contributors.enhancement->decoderEpoch : 0,
+        KODI::VIDEO::ToString(picture.sourceColorState.dolbyVision->residualRequirement),
+        exactAssociation, exactAssociation ? "EXACT_ASSOCIATED" : "PENDING_EXACT_ENHANCEMENT");
+  }
+
   std::optional<KODI::VIDEO::QualifiedVideoExecution> qualifiedExecution;
   if (qualifiedColorTransport)
   {
@@ -5946,7 +6143,7 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
          submittingFrame.sourceColorState.layout.cropRight,
          submittingFrame.sourceColorState.layout.cropBottom},
         {},
-        publishedSnapshots->display.peakLuminanceNits}));
+        publishedSnapshots->display.peakLuminanceNits}, contributors));
   }
   else if (directColorTransport)
   {
@@ -5969,7 +6166,7 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
              submittingFrame.sourceColorState.layout.cropTop,
              submittingFrame.sourceColorState.layout.cropRight,
              submittingFrame.sourceColorState.layout.cropBottom},
-            publishedSnapshots->display.peakLuminanceNits}));
+            publishedSnapshots->display.peakLuminanceNits}, contributors));
   }
 
   m_backendHandles[index] = handle;

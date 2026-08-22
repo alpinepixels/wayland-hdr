@@ -61,7 +61,8 @@ private:
 
 /*!
  * One logical presentation can later contain multiple prepared contributors.
- * S04 publishes exactly one PRIMARY frame and does not execute auxiliaries.
+ * A residual-qualified P7 execution may retain a second, address-stable EL
+ * description. The primary remains the only top-level render input.
  */
 class LibplaceboPreparedPresentation
 {
@@ -77,10 +78,20 @@ public:
 
 private:
   friend class CLibplaceboSourceFrameBuilder;
-  LibplaceboPreparedPresentation(VideoPictureIdentity identity, LibplaceboPreparedFrame primary)
+  LibplaceboPreparedPresentation(VideoPictureIdentity identity,
+                                 LibplaceboPreparedFrame primary,
+                                 std::optional<LibplaceboPreparedFrame> enhancement)
     : m_identity(identity)
   {
+    m_frames.reserve(enhancement ? 2 : 1);
     m_frames.emplace_back(std::move(primary));
+    if (enhancement)
+    {
+      m_frames.emplace_back(std::move(*enhancement));
+#if PL_API_VER >= 367 && defined(PL_HAVE_DOVI)
+      m_frames.front().Frame().enhancement_layer = &m_frames.back().Frame();
+#endif
+    }
   }
 
   VideoPictureIdentity m_identity;
@@ -104,12 +115,34 @@ enum class LibplaceboFrameBuildStatus
 
 struct LibplaceboFrameBuildRequest
 {
+  LibplaceboFrameBuildRequest(LibplaceboImportedResourceBorrow primary,
+                              const KODI::VIDEO::VideoColorRenderRequest* color = nullptr,
+                              const KODI::VIDEO::QualifiedVideoExecution* qualified = nullptr,
+                              RendererFieldRealizationIdentity realization = {},
+                              std::optional<LibplaceboImportedResourceBorrow> auxiliary = std::nullopt,
+                              bool diagnosticP7BlOnly = false)
+    : imported(std::move(primary)),
+      colorRequest(color),
+      execution(qualified),
+      fieldRealization(realization),
+      enhancement(std::move(auxiliary)),
+      diagnosticP7BlOnly(diagnosticP7BlOnly)
+  {
+  }
+
   LibplaceboImportedResourceBorrow imported;
   // Compatibility input for existing PROCESS-only callers. New execution
   // transport uses execution and keeps DIRECT distinct from this request.
   const KODI::VIDEO::VideoColorRenderRequest* colorRequest{};
   const KODI::VIDEO::QualifiedVideoExecution* execution{};
   RendererFieldRealizationIdentity fieldRealization{};
+  // Present only for the exact, imported EL lease of a residual-qualified
+  // Profile-7 execution. Its lifetime remains a normal slot-resource borrow.
+  std::optional<LibplaceboImportedResourceBorrow> enhancement;
+  // Default-off runtime diagnostic. It never alters policy, resource, or
+  // presentation ownership. It only makes the transient libplacebo input a
+  // plain BL PQ/BT.2020 frame for an otherwise-qualified Profile-7 request.
+  bool diagnosticP7BlOnly{false};
 };
 
 struct LibplaceboFrameBuildResult

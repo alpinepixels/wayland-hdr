@@ -244,6 +244,12 @@ TEST(LibplaceboArchitectureTrenchCompletionTest,
   const auto resource = PresentationResourceLease::Primary(PrimaryHandle());
   const auto work = Work(slot, resource, 17);
   KODI::VIDEO::VideoColorRenderRequest color;
+  color.identity = PresentationIdentity();
+  color.handle = PrimaryHandle();
+  color.rendererGeneration = 17;
+  color.rendererExecutionGeneration = 19;
+  color.displayGeneration = 23;
+  color.settingsGeneration = 29;
   const LibplaceboRenderTargetIdentity target{Context(), 7};
   const RenderTargetContentIdentity content{target, work, 23};
   auto imported = Imported(resource);

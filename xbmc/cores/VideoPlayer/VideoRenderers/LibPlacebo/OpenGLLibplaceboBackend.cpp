@@ -5,8 +5,10 @@
 
 #include "OpenGLLibplaceboBackend.h"
 
+#include "system_gl.h"
 #include "utils/log.h"
 
+#include <cstdlib>
 #include <cstring>
 #include <utility>
 
@@ -20,6 +22,30 @@ namespace KODI::VIDEO::LIBPLACEBO
 
 namespace
 {
+bool FrozenOutputStopRenderDiagnosticEnabled()
+{
+  return std::getenv("KODI_STAGE5_DIAGNOSTIC_FROZEN_OUTPUT_STOP_RENDER") != nullptr;
+}
+
+void LogAndDrainGlErrors(const char* boundary)
+{
+  if (!FrozenOutputStopRenderDiagnosticEnabled())
+    return;
+  unsigned int count{};
+  GLenum error{};
+  while ((error = glGetError()) != GL_NO_ERROR)
+  {
+    ++count;
+    CLog::LogF(LOGDEBUG,
+               "STAGE5-FROZEN-OUTPUT gl-error boundary={} ordinal={} error=0x{:x}", boundary,
+               count, static_cast<unsigned int>(error));
+  }
+  if (count == 0)
+  {
+    CLog::LogF(LOGDEBUG, "STAGE5-FROZEN-OUTPUT gl-error boundary={} error=0x0", boundary);
+  }
+}
+
 void StandaloneLibplaceboLog(void* /*priv*/, enum pl_log_level level, const char* msg)
 {
   int kodiLevel = LOGDEBUG;
@@ -143,7 +169,12 @@ bool COpenGLLibplaceboBackend::Initialize()
   params.egl_display = m_context.display;
   params.egl_context = m_context.context;
 
+  // libplacebo reports capability-probing failures only at the end of its
+  // aggregate probe. In the diagnostic run, prove whether an older Kodi GL
+  // error was already pending before that probe without changing normal state.
+  LogAndDrainGlErrors("standalone-libplacebo-create-before");
   pl_opengl opengl = m_api.createOpenGL(log, &params);
+  LogAndDrainGlErrors("standalone-libplacebo-create-after");
   if (opengl == nullptr || opengl->gpu == nullptr)
   {
     if (opengl != nullptr)

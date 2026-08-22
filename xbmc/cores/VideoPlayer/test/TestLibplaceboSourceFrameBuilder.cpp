@@ -142,34 +142,85 @@ void ConfigureQualifiedNoNlqDolbyVision(VideoColorRenderRequest& request)
   request.desiredOutput.renderTarget.luminanceSource = HdrOutputLuminanceSource::ACTIVE_DISPLAY;
 }
 
+void ConfigureQualifiedProfile7Fel(VideoColorRenderRequest& request)
+{
+  ConfigureQualifiedNoNlqDolbyVision(request);
+  request.source.classification = VideoSourceClassification::DOLBY_VISION_PROFILE_7;
+  request.source.dolbyVision = {7,
+                                9,
+                                1,
+                                true,
+                                true,
+                                DolbyVisionResidualRequirement::REQUIRED,
+                                DolbyVisionBaseLayerCompatibility::HDR10_COMPATIBLE};
+  auto& reshape = request.source.dolbyVisionReshape;
+  reshape.residualDisabled = false;
+  reshape.hasNlq = true;
+  reshape.horizontalPartitions = 1;
+  reshape.verticalPartitions = 1;
+  reshape.nlqPivots = {1, 2};
+  for (auto& component : reshape.nlq)
+    component = {4, 2, 8, 6};
+}
+
+void ConfigureQualifiedProfile84HlgFallback(VideoColorRenderRequest& request)
+{
+  request.source.classification = VideoSourceClassification::DOLBY_VISION_PROFILE_8_4;
+  request.source.encoding.transfer = AVCOL_TRC_ARIB_STD_B67;
+  request.source.dolbyVision = {8,
+                                9,
+                                4,
+                                true,
+                                false,
+                                DolbyVisionResidualRequirement::NONE,
+                                DolbyVisionBaseLayerCompatibility::HLG_COMPATIBLE};
+  request.source.dolbyVisionReshape = {};
+  request.source.dolbyVisionLuminance = {};
+  request.disposition = PolicyDisposition::SAFE_FALLBACK;
+  request.execution = ColorExecutionDisposition::SAFE_FALLBACK;
+  request.safeFallbackExecution = SafeFallbackExecution::QUALIFIED_PROCESSING;
+  request.processing.path = ProcessingPath::COLOR_PROCESSOR;
+  request.processing.dolbyVisionReshape = DolbyVisionReshapeMode::OPTIONAL_SKIP;
+  request.processing.toneMap = ToneMapMode::HLG_TO_SDR;
+  request.processing.dynamicMetadata = DynamicMetadataMode::RETAIN_ONLY;
+  request.processing.colorMap.mode = VideoColorMapMode::EXPLICIT_TONE_MAP;
+  request.processing.colorMap.toneMapMethod = VideoToneMapMethod::REINHARD;
+  request.processing.colorMap.toneMapParameter = 0.5;
+  request.desiredOutput.encoding = OutputEncoding::SDR_BT709;
+  request.desiredOutput.mode = VideoOutputMode::SDR;
+  request.desiredOutput.renderTarget = {};
+}
+
 LibplaceboImportedResourceBundle MakeBundle(const VideoColorRenderRequest& request,
                                             const PresentationResourceLease& resource,
-                                            const GraphicsExecutionContextIdentity& context)
+                                            const GraphicsExecutionContextIdentity& context,
+                                            uint32_t decodedWidth = 16,
+                                            uint32_t decodedHeight = 8)
 {
   LibplaceboImportedResourceLayout layout;
   layout.sourceLayoutKind = VideoSourceLayoutKind::SOFTWARE_PLANES;
-  layout.decodedWidth = request.source.layout.decodedWidth;
-  layout.decodedHeight = request.source.layout.decodedHeight;
+  layout.decodedWidth = decodedWidth;
+  layout.decodedHeight = decodedHeight;
   layout.sampleDepth = request.source.layout.packing.sampleDepth;
   layout.storageDepth = request.source.layout.packing.storageDepth;
   layout.bitShift = request.source.layout.packing.bitShift;
-  layout.planes = {
-      {0, 16, 8, 1, {PL_CHANNEL_Y, PL_CHANNEL_NONE, PL_CHANNEL_NONE, PL_CHANNEL_NONE}}};
-  std::vector<LibplaceboImportedImageDescriptor> images{{0, 16, 8}};
+  layout.planes = {{0, decodedWidth, decodedHeight, 1,
+                    {PL_CHANNEL_Y, PL_CHANNEL_NONE, PL_CHANNEL_NONE, PL_CHANNEL_NONE}}};
+  std::vector<LibplaceboImportedImageDescriptor> images{{0, decodedWidth, decodedHeight}};
   if (request.source.layout.planeCount == 2)
   {
-    layout.planes.push_back(
-        {1, 8, 4, 2, {PL_CHANNEL_CB, PL_CHANNEL_CR, PL_CHANNEL_NONE, PL_CHANNEL_NONE}});
-    images.push_back({1, 8, 4});
+    layout.planes.push_back({1, decodedWidth / 2, decodedHeight / 2, 2,
+                             {PL_CHANNEL_CB, PL_CHANNEL_CR, PL_CHANNEL_NONE, PL_CHANNEL_NONE}});
+    images.push_back({1, decodedWidth / 2, decodedHeight / 2});
   }
   else if (request.source.layout.planeCount == 3)
   {
-    layout.planes.push_back(
-        {1, 8, 4, 1, {PL_CHANNEL_CB, PL_CHANNEL_NONE, PL_CHANNEL_NONE, PL_CHANNEL_NONE}});
-    layout.planes.push_back(
-        {2, 8, 4, 1, {PL_CHANNEL_CR, PL_CHANNEL_NONE, PL_CHANNEL_NONE, PL_CHANNEL_NONE}});
-    images.push_back({1, 8, 4});
-    images.push_back({2, 8, 4});
+    layout.planes.push_back({1, decodedWidth / 2, decodedHeight / 2, 1,
+                             {PL_CHANNEL_CB, PL_CHANNEL_NONE, PL_CHANNEL_NONE, PL_CHANNEL_NONE}});
+    layout.planes.push_back({2, decodedWidth / 2, decodedHeight / 2, 1,
+                             {PL_CHANNEL_CR, PL_CHANNEL_NONE, PL_CHANNEL_NONE, PL_CHANNEL_NONE}});
+    images.push_back({1, decodedWidth / 2, decodedHeight / 2});
+    images.push_back({2, decodedWidth / 2, decodedHeight / 2});
   }
   LibplaceboImportedResourceBundle bundle{
       resource,
@@ -228,23 +279,41 @@ struct ImportedSlot
   CTrackingImporter importer;
   RendererSlotHandle slot;
 
-  explicit ImportedSlot(AVPixelFormat format = AV_PIX_FMT_P010LE)
+  explicit ImportedSlot(AVPixelFormat format = AV_PIX_FMT_P010LE, bool layered = false)
     : request(MakeRequest(format)),
       resources(PresentationResourceSet::SinglePrimary(request.identity, request.handle))
   {
-    const auto reserved = slots.ReserveCurrentExecution(resources, Context());
+    if (layered)
+      resources.auxiliaryResources.push_back(
+          {PresentationResourceRole::ENHANCEMENT_LAYER, std::nullopt, {{71, 5}}});
+    const auto reserved = layered ? slots.ReserveCurrentLayeredExecution(resources, Context())
+                                  : slots.ReserveCurrentExecution(resources, Context());
     EXPECT_TRUE(reserved.IsAccepted());
     slot = reserved.handle;
     auto bundle = MakeBundle(request, resources.primary, Context());
     EXPECT_EQ(slots.AttachImportedResource(slot, resources.primary, Context(), bundle, importer,
                                            Backend()),
               RendererSlotImportStatus::ACCEPTED);
+    if (layered)
+    {
+      auto enhancement =
+          MakeBundle(request, resources.auxiliaryResources.front(), Context(), 8, 4);
+      EXPECT_EQ(slots.AttachImportedResource(slot, resources.auxiliaryResources.front(), Context(),
+                                             enhancement, importer, Backend()),
+                RendererSlotImportStatus::ACCEPTED);
+    }
   }
 
   RendererSlotBorrowResult Borrow()
   {
     return slots.AcquireImportedResourceBorrow(slot, request.identity, resources.primary,
                                                Context());
+  }
+
+  RendererSlotBorrowResult BorrowEnhancement()
+  {
+    return slots.AcquireImportedResourceBorrow(slot, request.identity,
+                                               resources.auxiliaryResources.front(), Context());
   }
 };
 
@@ -565,6 +634,15 @@ TEST(LibplaceboSourceFrameBuilderTest, Profile7MelBuildsQualifiedDolbyVisionDesc
                                         true,
                                         DolbyVisionResidualRequirement::NONE,
                                         DolbyVisionBaseLayerCompatibility::HDR10_COMPATIBLE};
+  auto& reshape = fixture.request.source.dolbyVisionReshape;
+  reshape.residualDisabled = false;
+  reshape.hasNlq = true;
+  reshape.coefficientLog2Denominator = 23;
+  reshape.horizontalPartitions = 1;
+  reshape.verticalPartitions = 1;
+  reshape.nlqPivots = {1, 2};
+  for (auto& component : reshape.nlq)
+    component = {0, UINT64_C(1) << 23, 0, 0};
   ASSERT_TRUE(fixture.request.source.IsStructurallyValid());
   auto borrowed = fixture.Borrow();
   ASSERT_TRUE(borrowed.IsAccepted());
@@ -576,7 +654,147 @@ TEST(LibplaceboSourceFrameBuilderTest, Profile7MelBuildsQualifiedDolbyVisionDesc
   const auto& frame = result.prepared->Frames().front().Frame();
   EXPECT_EQ(frame.repr.sys, PL_COLOR_SYSTEM_DOLBYVISION);
   EXPECT_NE(frame.repr.dovi, nullptr);
+  EXPECT_FALSE(frame.repr.dovi->nlq_active);
+  EXPECT_EQ(frame.enhancement_layer, nullptr);
   EXPECT_EQ(frame.color.transfer, PL_COLOR_TRC_PQ);
+}
+
+TEST(LibplaceboSourceFrameBuilderTest,
+     Profile7FelBuildsAddressStablePrimaryAndEnhancementFrames)
+{
+#if PL_API_VER >= 367 && defined(PL_HAVE_DOVI)
+  ImportedSlot fixture{AV_PIX_FMT_P010LE, true};
+  ConfigureQualifiedProfile7Fel(fixture.request);
+  ASSERT_TRUE(fixture.request.source.IsStructurallyValid());
+  auto primary = fixture.Borrow();
+  auto enhancement = fixture.BorrowEnhancement();
+  ASSERT_TRUE(primary.IsAccepted());
+  ASSERT_TRUE(enhancement.IsAccepted());
+  QualifiedVideoExecutionContributors contributors;
+  contributors.primary = {71, fixture.request.identity.timelineGeneration};
+  contributors.enhancement = {{71, fixture.request.identity.timelineGeneration}, 5, 0.0, 0.0,
+                              std::nullopt};
+  const auto execution = QualifiedVideoExecution::Process(fixture.request, contributors);
+  ASSERT_TRUE(execution.IsGenerationQualified());
+
+  auto result = CLibplaceboSourceFrameBuilder{}.BuildPrimary(
+      {std::move(*primary.borrow), nullptr, &execution, {}, std::move(*enhancement.borrow)});
+
+  ASSERT_TRUE(result.IsSuccess());
+  ASSERT_EQ(result.prepared->Frames().size(), 2U);
+  const auto& primaryFrame = result.prepared->Frames()[0].Frame();
+  const auto& enhancementFrame = result.prepared->Frames()[1].Frame();
+  EXPECT_EQ(primaryFrame.repr.sys, PL_COLOR_SYSTEM_DOLBYVISION);
+  ASSERT_NE(primaryFrame.repr.dovi, nullptr);
+  EXPECT_TRUE(primaryFrame.repr.dovi->nlq_active);
+  EXPECT_EQ(primaryFrame.enhancement_layer, &enhancementFrame);
+  EXPECT_EQ(enhancementFrame.crop.x1, 8.0F);
+  EXPECT_EQ(enhancementFrame.crop.y1, 4.0F);
+  EXPECT_EQ(enhancementFrame.repr.bits.color_depth, 10);
+#else
+  GTEST_SKIP() << "pinned libplacebo lacks the FEL frame API";
+#endif
+}
+
+TEST(LibplaceboSourceFrameBuilderTest,
+     Profile7BlOnlyDiagnosticSuppressesDoviAndEnhancementWithoutMutatingPolicy)
+{
+#if PL_API_VER >= 367 && defined(PL_HAVE_DOVI)
+  ImportedSlot fixture{AV_PIX_FMT_P010LE, true};
+  ConfigureQualifiedProfile7Fel(fixture.request);
+  auto primary = fixture.Borrow();
+  auto enhancement = fixture.BorrowEnhancement();
+  ASSERT_TRUE(primary.IsAccepted());
+  ASSERT_TRUE(enhancement.IsAccepted());
+  const auto primaryResource = primary.borrow->Resource();
+  QualifiedVideoExecutionContributors contributors;
+  contributors.primary = {71, fixture.request.identity.timelineGeneration};
+  contributors.enhancement = {{71, fixture.request.identity.timelineGeneration}, 5, 0.0, 0.0,
+                              std::nullopt};
+  const auto execution = QualifiedVideoExecution::Process(fixture.request, contributors);
+  ASSERT_TRUE(execution.IsGenerationQualified());
+
+  const auto result = CLibplaceboSourceFrameBuilder{}.BuildPrimary(
+      {std::move(*primary.borrow), nullptr, &execution, {}, std::move(*enhancement.borrow), true});
+
+  ASSERT_TRUE(result.IsSuccess());
+  ASSERT_EQ(result.prepared->Frames().size(), 1U);
+  const auto& frame = result.prepared->Frames().front().Frame();
+  EXPECT_EQ(result.prepared->Frames().front().Resource(), primaryResource);
+  EXPECT_EQ(frame.repr.dovi, nullptr);
+  EXPECT_EQ(frame.enhancement_layer, nullptr);
+  EXPECT_EQ(frame.color.transfer, PL_COLOR_TRC_PQ);
+  EXPECT_EQ(frame.color.primaries, PL_COLOR_PRIM_BT_2020);
+
+  // The probe controls only this transient libplacebo frame. It cannot turn a
+  // residual-qualified policy/execution into a fallback or alter identities.
+  EXPECT_EQ(fixture.request.processing.dolbyVisionReshape, DolbyVisionReshapeMode::REQUIRED);
+  EXPECT_EQ(fixture.request.source.dolbyVision->residualRequirement,
+            DolbyVisionResidualRequirement::REQUIRED);
+  ASSERT_NE(execution.Identity(), nullptr);
+  ASSERT_NE(execution.Handle(), nullptr);
+  EXPECT_EQ(execution.Identity()->epoch, fixture.request.identity.epoch);
+  EXPECT_EQ(execution.Identity()->sequence, fixture.request.identity.sequence);
+  EXPECT_EQ(execution.Identity()->timelineGeneration, fixture.request.identity.timelineGeneration);
+  EXPECT_EQ(*execution.Handle(), fixture.request.handle);
+#else
+  GTEST_SKIP() << "pinned libplacebo lacks the FEL frame API";
+#endif
+}
+
+TEST(LibplaceboSourceFrameBuilderTest, Profile7BlOnlyDiagnosticDisabledLeavesFelUnchanged)
+{
+#if PL_API_VER >= 367 && defined(PL_HAVE_DOVI)
+  ImportedSlot fixture{AV_PIX_FMT_P010LE, true};
+  ConfigureQualifiedProfile7Fel(fixture.request);
+  auto primary = fixture.Borrow();
+  auto enhancement = fixture.BorrowEnhancement();
+  ASSERT_TRUE(primary.IsAccepted());
+  ASSERT_TRUE(enhancement.IsAccepted());
+  QualifiedVideoExecutionContributors contributors;
+  contributors.primary = {71, fixture.request.identity.timelineGeneration};
+  contributors.enhancement = {{71, fixture.request.identity.timelineGeneration}, 5, 0.0, 0.0,
+                              std::nullopt};
+  const auto execution = QualifiedVideoExecution::Process(fixture.request, contributors);
+
+  const auto result = CLibplaceboSourceFrameBuilder{}.BuildPrimary(
+      {std::move(*primary.borrow), nullptr, &execution, {}, std::move(*enhancement.borrow), false});
+
+  ASSERT_TRUE(result.IsSuccess());
+  ASSERT_EQ(result.prepared->Frames().size(), 2U);
+  EXPECT_NE(result.prepared->Frames().front().Frame().repr.dovi, nullptr);
+  EXPECT_NE(result.prepared->Frames().front().Frame().enhancement_layer, nullptr);
+#else
+  GTEST_SKIP() << "pinned libplacebo lacks the FEL frame API";
+#endif
+}
+
+TEST(LibplaceboSourceFrameBuilderTest, Profile7FelWithIncompleteNlqFailsBeforeFrameAttachment)
+{
+#if PL_API_VER >= 367 && defined(PL_HAVE_DOVI)
+  ImportedSlot fixture{AV_PIX_FMT_P010LE, true};
+  ConfigureQualifiedProfile7Fel(fixture.request);
+  fixture.request.source.dolbyVisionReshape.hasNlq = false;
+  EXPECT_FALSE(fixture.request.source.IsStructurallyValid());
+  auto primary = fixture.Borrow();
+  auto enhancement = fixture.BorrowEnhancement();
+  ASSERT_TRUE(primary.IsAccepted());
+  ASSERT_TRUE(enhancement.IsAccepted());
+  QualifiedVideoExecutionContributors contributors;
+  contributors.primary = {71, fixture.request.identity.timelineGeneration};
+  contributors.enhancement = {{71, fixture.request.identity.timelineGeneration}, 5, 0.0, 0.0,
+                              std::nullopt};
+  const auto execution = QualifiedVideoExecution::Process(fixture.request, contributors);
+  ASSERT_TRUE(execution.IsGenerationQualified());
+
+  const auto result = CLibplaceboSourceFrameBuilder{}.BuildPrimary(
+      {std::move(*primary.borrow), nullptr, &execution, {}, std::move(*enhancement.borrow)});
+
+  EXPECT_EQ(result.status, LibplaceboFrameBuildStatus::INVALID_SOURCE_COLOR);
+  EXPECT_FALSE(result.prepared.has_value());
+#else
+  GTEST_SKIP() << "pinned libplacebo lacks the FEL frame API";
+#endif
 }
 
 TEST(LibplaceboSourceFrameBuilderTest, HlgSourceTransferRemainsHlgAndPreparedFrameOwnsNoTexture)
@@ -707,6 +925,52 @@ TEST(LibplaceboSourceFrameBuilderTest, Profile81CompatibleBaseFallbackRemainsAva
   ASSERT_TRUE(result.IsSuccess());
   EXPECT_EQ(result.prepared->Frames().front().Frame().repr.dovi, nullptr);
   EXPECT_EQ(result.prepared->Frames().front().Frame().color.transfer, PL_COLOR_TRC_PQ);
+}
+
+TEST(LibplaceboSourceFrameBuilderTest,
+     Profile84CompatibleHlgFallbackDoesNotAttachDolbyVision)
+{
+  ImportedSlot fixture;
+  ConfigureQualifiedProfile84HlgFallback(fixture.request);
+  ASSERT_TRUE(fixture.request.source.IsStructurallyValid());
+  ASSERT_TRUE(ValidateVideoColorRenderRequest(fixture.request, fixture.request.handle,
+                                              fixture.request.identity));
+  auto borrowed = fixture.Borrow();
+  ASSERT_TRUE(borrowed.IsAccepted());
+
+  const auto result =
+      CLibplaceboSourceFrameBuilder{}.BuildPrimary({std::move(*borrowed.borrow), &fixture.request});
+
+  ASSERT_TRUE(result.IsSuccess());
+  const auto& frame = result.prepared->Frames().front().Frame();
+  EXPECT_EQ(fixture.request.disposition, PolicyDisposition::SAFE_FALLBACK);
+  EXPECT_EQ(fixture.request.processing.dolbyVisionReshape, DolbyVisionReshapeMode::OPTIONAL_SKIP);
+  EXPECT_EQ(frame.repr.dovi, nullptr);
+  EXPECT_EQ(frame.color.transfer, PL_COLOR_TRC_HLG);
+}
+
+TEST(LibplaceboSourceFrameBuilderTest,
+     UnsupportedDolbyVisionCompatibleBaseFallbackDoesNotAttachDolbyVision)
+{
+  ImportedSlot fixture;
+  auto authorization = MakeCompatibleDolbyVisionBaseLayerFallback(fixture.request);
+  authorization.source.classification = VideoSourceClassification::DOLBY_VISION_UNSUPPORTED;
+  authorization.source.dolbyVision = {10,
+                                      9,
+                                      1,
+                                      true,
+                                      false,
+                                      DolbyVisionResidualRequirement::NONE,
+                                      DolbyVisionBaseLayerCompatibility::HDR10_COMPATIBLE};
+  ASSERT_TRUE(authorization.IsGenerationQualified());
+
+  const auto result = BuildDirect(fixture, authorization);
+
+  ASSERT_TRUE(result.IsSuccess());
+  const auto& frame = result.prepared->Frames().front().Frame();
+  EXPECT_EQ(authorization.disposition, PolicyDisposition::SAFE_FALLBACK);
+  EXPECT_EQ(frame.repr.dovi, nullptr);
+  EXPECT_EQ(frame.color.transfer, PL_COLOR_TRC_PQ);
 }
 
 TEST(LibplaceboSourceFrameBuilderTest, OrdinaryHdr10AndSdrDirectDescriptionsRemainUnchanged)

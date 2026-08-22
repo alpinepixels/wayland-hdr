@@ -428,9 +428,7 @@ KODI::VIDEO::RendererColorCapabilities CLinuxRendererGL::GetProgressiveColorCapa
   // path. Native output signaling and interlaced processing remain unsupported.
   capabilities.sourceImport = KODI::VIDEO::SourceImportCapability::PROGRESSIVE_IMPORTABLE;
   capabilities.dolbyVision =
-      KODI::VIDEO::DolbyVisionProcessingCapability::SINGLE_LAYER_NO_RESIDUAL;
-  // Pinned libplacebo v7.360.1 cannot represent parsed Dolby Vision NLQ.
-  capabilities.dolbyVisionNlqReshape = false;
+      KODI::VIDEO::DolbyVisionProcessingCapability::RESHAPE_ONLY;
   capabilities.hlg = KODI::VIDEO::HlgProcessingCapability::CONVERT_TO_PQ_OR_SDR;
 #ifdef PL_HAVE_LAV_HDR
   capabilities.hdr10Plus = KODI::VIDEO::Hdr10PlusCapability::PROCESS;

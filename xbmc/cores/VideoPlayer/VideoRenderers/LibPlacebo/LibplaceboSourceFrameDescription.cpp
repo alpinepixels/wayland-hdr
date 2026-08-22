@@ -6,7 +6,10 @@
 #include "LibplaceboSourceFrameDescription.h"
 
 #include "LibPlaceboUtils.h"
+#include "LibplaceboFELCapability.h"
+#include "LibplaceboTargetFrameBuilder.h"
 #include "cores/VideoPlayer/VideoColorRenderExecution.h"
+#include "utils/log.h"
 
 extern "C"
 {
@@ -104,11 +107,36 @@ bool RequiresUsableDolbyVisionRpu(KODI::VIDEO::VideoSourceClassification classif
   return classification != KODI::VIDEO::VideoSourceClassification::DOLBY_VISION_UNSUPPORTED;
 }
 
+void LogFelReshapeCopyRejection(const KODI::VIDEO::DolbyVisionReshapeState& source,
+                                const char* predicate)
+{
+  CLog::LogF(LOGERROR,
+             "STAGE5-FEL source-frame rejected predicate={} reshapeComplete={} hasNlq={} "
+             "residualDisabled={} elBitDepth={} coefficientLog2Denominator={} nlqActive={} "
+             "nlq0={{offset={},inputMaximum={},slope={},threshold={}}}",
+             predicate, source.IsComplete(), source.hasNlq, source.residualDisabled,
+             source.enhancementLayerBitDepth, source.coefficientLog2Denominator,
+             KODI::VIDEO::RequiresDolbyVisionResidualReconstruction(source), source.nlq[0].offset, source.nlq[0].inputMaximum,
+             source.nlq[0].linearDeadzoneSlope, source.nlq[0].linearDeadzoneThreshold);
+}
+
 bool CopyDolbyVisionReshape(const KODI::VIDEO::DolbyVisionReshapeState& source,
+                            bool residualFel,
                             pl_dovi_metadata& destination)
 {
-  if (!source.IsComplete() || source.hasNlq || !source.residualDisabled)
+  if (!source.IsComplete())
+  {
+    if (residualFel)
+      LogFelReshapeCopyRejection(source, "RESHAPE_INCOMPLETE");
     return false;
+  }
+  if (!residualFel && KODI::VIDEO::RequiresDolbyVisionResidualReconstruction(source))
+    return false;
+  if (residualFel && !KODI::VIDEO::RequiresDolbyVisionResidualReconstruction(source))
+  {
+    LogFelReshapeCopyRejection(source, "NLQ_INACTIVE_OR_INCOMPLETE");
+    return false;
+  }
 
   std::copy(source.nonlinearOffsets.begin(), source.nonlinearOffsets.end(),
             destination.nonlinear_offset);
@@ -121,7 +149,17 @@ bool CopyDolbyVisionReshape(const KODI::VIDEO::DolbyVisionReshapeState& source,
     auto& destinationComponent = destination.comp[component];
     if (sourceComponent.pivots.size() > std::size(destinationComponent.pivots) ||
         sourceComponent.pieces.size() > std::size(destinationComponent.method))
+    {
+      if (residualFel)
+      {
+        CLog::LogF(LOGERROR,
+                   "STAGE5-FEL source-frame rejected predicate=RESHAPE_CAPACITY component={} "
+                   "pivots={} destinationPivots={} pieces={} destinationPieces={}",
+                   component, sourceComponent.pivots.size(), std::size(destinationComponent.pivots),
+                   sourceComponent.pieces.size(), std::size(destinationComponent.method));
+      }
       return false;
+    }
     destinationComponent.num_pivots = sourceComponent.pivots.size();
     std::copy(sourceComponent.pivots.begin(), sourceComponent.pivots.end(),
               destinationComponent.pivots);
@@ -142,6 +180,31 @@ bool CopyDolbyVisionReshape(const KODI::VIDEO::DolbyVisionReshapeState& source,
                   destinationComponent.mmr_coeffs[piece][order]);
     }
   }
+#if PL_API_VER >= 367 && defined(PL_HAVE_DOVI)
+  if (residualFel)
+  {
+    const double elScale = 1.0 / (static_cast<double>(UINT64_C(1) << source.enhancementLayerBitDepth) -
+                                  1.0);
+    const double coefficientScale = std::ldexp(1.0, -source.coefficientLog2Denominator);
+    const double slopeScale =
+        (static_cast<double>(UINT64_C(1) << source.enhancementLayerBitDepth) - 1.0) *
+        coefficientScale;
+    destination.nlq_active = true;
+    for (std::size_t component = 0; component < source.nlq.size(); ++component)
+    {
+      const auto& input = source.nlq[component];
+      auto& output = destination.nlq[component];
+      output.offset = static_cast<float>(elScale * input.offset);
+      output.deadzone_slope = static_cast<float>(slopeScale * input.linearDeadzoneSlope);
+      output.deadzone_threshold = static_cast<float>(
+          coefficientScale * (static_cast<double>(input.linearDeadzoneThreshold) -
+                              0.5 * static_cast<double>(input.linearDeadzoneSlope)));
+    }
+  }
+#else
+  if (residualFel)
+    return false;
+#endif
   return true;
 }
 
@@ -285,7 +348,16 @@ LibplaceboSourceFrameDescriptionStatus PopulateLibplaceboSourceFrameDescription(
     pl_frame& frame)
 {
   if (!request.source.IsStructurallyValid() || !importedLayout.IsStructurallyValid())
+  {
+    if (IsS084DolbyVisionFelProcessingAdmitted(request))
+    {
+      CLog::LogF(LOGERROR,
+                 "STAGE5-FEL source-frame rejected predicate=SOURCE_OR_IMPORTED_LAYOUT_INVALID "
+                 "sourceValid={} importedLayoutValid={}",
+                 request.source.IsStructurallyValid(), importedLayout.IsStructurallyValid());
+    }
     return LibplaceboSourceFrameDescriptionStatus::INVALID_SOURCE_COLOR;
+  }
   if (request.source.layout.kind != importedLayout.sourceLayoutKind ||
       request.source.layout.decodedWidth != importedLayout.decodedWidth ||
       request.source.layout.decodedHeight != importedLayout.decodedHeight ||
@@ -297,7 +369,13 @@ LibplaceboSourceFrameDescriptionStatus PopulateLibplaceboSourceFrameDescription(
   // S04 deliberately does not reinterpret unspecified DV transfer as SDR.
   if (IsDolbyVision(request.source.classification) &&
       request.source.encoding.transfer == AVCOL_TRC_UNSPECIFIED)
+  {
+    if (IsS084DolbyVisionFelProcessingAdmitted(request))
+      CLog::LogF(LOGERROR,
+                 "STAGE5-FEL source-frame rejected predicate=DV_TRANSFER_UNSPECIFIED classification={}",
+                 KODI::VIDEO::ToString(request.source.classification));
     return LibplaceboSourceFrameDescriptionStatus::INVALID_SOURCE_COLOR;
+  }
 
   frame.repr.sys = AvToPlColorSystem(request.source.encoding.matrix);
   switch (request.source.encoding.range)
@@ -321,13 +399,27 @@ LibplaceboSourceFrameDescriptionStatus PopulateLibplaceboSourceFrameDescription(
   frame.color.transfer = AvToPlTransfer(request.source.encoding.transfer);
   MapStaticMetadata(request.source.staticMetadata, frame.color.hdr);
   if (!MapHdr10PlusMetadata(request, frame.color.hdr))
+  {
+    if (IsS084DolbyVisionFelProcessingAdmitted(request))
+      CLog::LogF(LOGERROR,
+                 "STAGE5-FEL source-frame rejected predicate=HDR10PLUS_METADATA_MAPPING");
     return LibplaceboSourceFrameDescriptionStatus::INVALID_DYNAMIC_METADATA;
+  }
 
   KODI::VIDEO::VideoColorBackendLayout backend;
   KODI::VIDEO::VideoColorCropRectangle crop;
-  if (!PopulateBackendLayout(importedLayout, backend) ||
-      !KODI::VIDEO::ResolveVideoColorCrop(request, backend, crop))
+  const bool backendLayoutValid = PopulateBackendLayout(importedLayout, backend);
+  const bool cropResolved =
+      backendLayoutValid && KODI::VIDEO::ResolveVideoColorCrop(request, backend, crop);
+  if (!cropResolved)
+  {
+    if (IsS084DolbyVisionFelProcessingAdmitted(request))
+      CLog::LogF(LOGERROR,
+                 "STAGE5-FEL source-frame rejected predicate=SOURCE_CROP_RESOLUTION "
+                 "backendLayoutValid={}",
+                 backendLayoutValid);
     return LibplaceboSourceFrameDescriptionStatus::INVALID_CROP;
+  }
   frame.crop = {static_cast<float>(crop.x0), static_cast<float>(crop.y0),
                 static_cast<float>(crop.x1), static_cast<float>(crop.y1)};
   frame.rotation = PL_ROTATION_0;
@@ -399,27 +491,55 @@ LibplaceboSourceFrameDescriptionStatus PopulateLibplaceboDolbyVisionDescription(
   if (!IsDolbyVisionReshapeRequested(request))
     return LibplaceboSourceFrameDescriptionStatus::SUCCESS;
 
-  // S08.0 is the primary capability/admission gate. These checks are defense
-  // in depth for a malformed or stale qualified request: pinned libplacebo
-  // v7.360.1 has no representation for NLQ or residual-layer reshapes.
-  if (!request.IsGenerationQualified() ||
-      request.disposition != PolicyDisposition::SUPPORTED ||
-      request.execution != ColorExecutionDisposition::QUALIFIED ||
-      request.safeFallbackExecution != SafeFallbackExecution::NONE ||
-      request.processing.path != ProcessingPath::COLOR_PROCESSOR ||
-      !IsVideoColorProcessingStateValid(request.processing) ||
-      !IsDolbyVisionClassification(request.source.classification) ||
-      request.processing.dynamicMetadata != DynamicMetadataMode::PROCESS ||
-      (RequiresUsableDolbyVisionRpu(request.source.classification) &&
-       !request.source.dynamicMetadata.dolbyVisionRpu.HasUsableDynamicMetadata()) ||
-      !request.source.dolbyVision ||
-      request.source.dolbyVision->residualRequirement != DolbyVisionResidualRequirement::NONE ||
-      !request.source.dolbyVisionLuminance.present ||
-      !request.source.dolbyVisionLuminance.IsStructurallyValid())
+  const bool residualFel = IsS084DolbyVisionFelProcessingAdmitted(request);
+  const bool reshapeOnly = IsS083DolbyVisionProcessingAdmitted(request);
+  // S08.3/S08.4 are independent defense-in-depth gates. A residual request
+  // cannot borrow the MEL mapping path, even if a caller has forged a
+  // otherwise-qualified PROCESS request.
+  const bool generationQualified = request.IsGenerationQualified();
+  const bool dispositionSupported = request.disposition == PolicyDisposition::SUPPORTED;
+  const bool executionQualified = request.execution == ColorExecutionDisposition::QUALIFIED;
+  const bool noFallback = request.safeFallbackExecution == SafeFallbackExecution::NONE;
+  const bool colorProcessor = request.processing.path == ProcessingPath::COLOR_PROCESSOR;
+  const bool processingValid = IsVideoColorProcessingStateValid(request.processing);
+  const bool dvClassification = IsDolbyVisionClassification(request.source.classification);
+  const bool dynamicMetadataProcess = request.processing.dynamicMetadata == DynamicMetadataMode::PROCESS;
+  const bool usableRpu = !RequiresUsableDolbyVisionRpu(request.source.classification) ||
+                         request.source.dynamicMetadata.dolbyVisionRpu.HasUsableDynamicMetadata();
+  const bool hasDvDescription = request.source.dolbyVision.has_value();
+  const bool admittedPath = reshapeOnly || residualFel;
+  const bool luminancePresent = request.source.dolbyVisionLuminance.present;
+  const bool luminanceValid = request.source.dolbyVisionLuminance.IsStructurallyValid();
+  if (!generationQualified || !dispositionSupported || !executionQualified || !noFallback ||
+      !colorProcessor || !processingValid || !dvClassification || !dynamicMetadataProcess ||
+      !usableRpu || !hasDvDescription || !admittedPath || !luminancePresent || !luminanceValid)
+  {
+    if (residualFel || (hasDvDescription && request.source.dolbyVision->profile == 7))
+    {
+      CLog::LogF(LOGERROR,
+                 "STAGE5-FEL source-frame rejected predicate=DOVI_EXECUTION_GATE "
+                 "classification={} profile={} residualRequirement={} capability={} "
+                 "generationQualified={} dispositionSupported={} executionQualified={} noFallback={} "
+                 "processingPath={} processingValid={} dynamicMetadataProcess={} usableRpu={} "
+                 "reshapeOnly={} residualFel={} luminancePresent={} luminanceValid={}",
+                 KODI::VIDEO::ToString(request.source.classification),
+                 hasDvDescription ? request.source.dolbyVision->profile : 0,
+                 hasDvDescription
+                     ? KODI::VIDEO::ToString(request.source.dolbyVision->residualRequirement)
+                     : "NONE",
+                 static_cast<int>(LibplaceboDolbyVisionCapability()), generationQualified,
+                 dispositionSupported, executionQualified, noFallback,
+                 static_cast<int>(request.processing.path), processingValid,
+                 dynamicMetadataProcess, usableRpu, reshapeOnly, residualFel, luminancePresent,
+                 luminanceValid);
+    }
     return LibplaceboSourceFrameDescriptionStatus::INVALID_DOLBY_VISION;
+  }
 
   backing.dolbyVision.emplace();
-  if (!CopyDolbyVisionReshape(request.source.dolbyVisionReshape, *backing.dolbyVision))
+  const bool doviBefore = frame.repr.dovi != nullptr;
+  if (!CopyDolbyVisionReshape(request.source.dolbyVisionReshape, residualFel,
+                              *backing.dolbyVision))
   {
     backing.dolbyVision.reset();
     return LibplaceboSourceFrameDescriptionStatus::INVALID_DOLBY_VISION;
@@ -438,6 +558,52 @@ LibplaceboSourceFrameDescriptionStatus PopulateLibplaceboDolbyVisionDescription(
     frame.color.hdr.max_pq_y = *luminance.maximumPqY;
   if (luminance.averagePqY)
     frame.color.hdr.avg_pq_y = *luminance.averagePqY;
+  if (residualFel)
+  {
+    CLog::LogF(LOGDEBUG,
+               "STAGE5-FEL DOVI description qualified classification={} profile={} "
+               "residualRequirement={} doviBefore={} doviAfter={} nlqActive={} nlqMethod=LINEAR "
+               "sourceComplete={} nlqPresent={} elBitDepth={} primarySystem={} primaryLevels={} "
+               "primaries={} transfer={} hdrPresent={}",
+               KODI::VIDEO::ToString(request.source.classification), request.source.dolbyVision->profile,
+               KODI::VIDEO::ToString(request.source.dolbyVision->residualRequirement), doviBefore,
+               frame.repr.dovi != nullptr, frame.repr.dovi && frame.repr.dovi->nlq_active,
+               request.source.dolbyVisionReshape.IsComplete(), request.source.dolbyVisionReshape.hasNlq,
+               request.source.dolbyVisionReshape.enhancementLayerBitDepth,
+               static_cast<int>(frame.repr.sys), static_cast<int>(frame.repr.levels),
+               static_cast<int>(frame.color.primaries), static_cast<int>(frame.color.transfer),
+               request.source.staticMetadata.IsStructurallyValid());
+  }
+  else if (frame.repr.dovi != nullptr && !frame.repr.dovi->nlq_active)
+  {
+    CLog::LogF(LOGDEBUG,
+               "STAGE5-DOVI description qualified classification={} profile={} dovi={} "
+               "nlqActive={} enhancement=false primarySystem={} primaryLevels={} transfer={}",
+               KODI::VIDEO::ToString(request.source.classification), request.source.dolbyVision->profile,
+               true, false, static_cast<int>(frame.repr.sys), static_cast<int>(frame.repr.levels),
+               static_cast<int>(frame.color.transfer));
+  }
+  return LibplaceboSourceFrameDescriptionStatus::SUCCESS;
+}
+
+LibplaceboSourceFrameDescriptionStatus PopulateLibplaceboEnhancementLayerDescription(
+    const LibplaceboImportedResourceLayout& importedLayout, pl_frame& frame)
+{
+  if (!importedLayout.IsStructurallyValid())
+    return LibplaceboSourceFrameDescriptionStatus::INVALID_LAYOUT;
+
+  frame.repr.sys = PL_COLOR_SYSTEM_UNKNOWN;
+  frame.repr.levels = PL_COLOR_LEVELS_UNKNOWN;
+  frame.repr.alpha = PL_ALPHA_NONE;
+  frame.repr.bits.sample_depth = importedLayout.storageDepth;
+  frame.repr.bits.color_depth = importedLayout.sampleDepth;
+  frame.repr.bits.bit_shift = importedLayout.bitShift;
+  frame.repr.dovi = nullptr;
+  frame.crop = {0.0F, 0.0F, static_cast<float>(importedLayout.decodedWidth),
+                static_cast<float>(importedLayout.decodedHeight)};
+  frame.rotation = PL_ROTATION_0;
+  frame.acquire = nullptr;
+  frame.release = nullptr;
   return LibplaceboSourceFrameDescriptionStatus::SUCCESS;
 }
 

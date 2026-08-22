@@ -10,6 +10,7 @@
 
 namespace KODI::VIDEO::LIBPLACEBO
 {
+class CLibplaceboGpuStageFenceTrace;
 /*!
  * S06's narrow render admission. It is intentionally renderer-internal: the
  * public CBaseRenderer submission boundary remains caller-retained.
@@ -37,7 +38,8 @@ public:
       const VideoPictureIdentity& presentation,
       const PresentationResourceLease& primary,
       const KODI::VIDEO::QualifiedVideoExecution& execution,
-      RendererFieldRealizationIdentity fieldRealization = {});
+      RendererFieldRealizationIdentity fieldRealization = {},
+      CLibplaceboGpuStageFenceTrace* gpuStageFences = nullptr);
 
   // Structural maintenance seam. Runtime selection will choose when to call
   // it in S11; this S10 path only polls and reconciles exact existing work.
@@ -46,6 +48,11 @@ public:
       IRendererCompletionProvider& completionProvider,
       CLibplaceboRendererSlots& slots,
       LibplaceboRenderTargetResource& target) const;
+  [[nodiscard]] RendererCompletionReconcileResult MaintainCompletions(
+      ILibplaceboBackend& backend,
+      IRendererCompletionProvider& completionProvider,
+      CLibplaceboRendererSlots& slots,
+      const CLibplaceboCompletionCoordinator::TargetResolver& targetResolver) const;
 
   [[nodiscard]] bool ReconcileSyntheticCompletion(
       CLibplaceboRendererSlots& slots,

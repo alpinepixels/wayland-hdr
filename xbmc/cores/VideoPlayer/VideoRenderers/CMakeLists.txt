@@ -17,6 +17,7 @@ set(HEADERS BaseRenderer.h
             OverlayRenderer.h
             OverlayRendererUtil.h
             PresentationScheduler.h
+            PresentationCadenceTrace.h
             PresentationTimingSnapshot.h
             RenderCapture.h
             RenderFactory.h
@@ -32,7 +33,10 @@ if(TARGET ${APP_NAME_LC}::LibPlacebo)
                       LibPlacebo/LibplaceboRenderExecutor.cpp
                       LibPlacebo/LibplaceboRenderParamsBuilder.cpp
                       LibPlacebo/LibplaceboRenderTarget.cpp
+                      LibPlacebo/LibplaceboIsolatedTargetPool.cpp
+                      LibPlacebo/LibplaceboStablePresentation.cpp
                       LibPlacebo/LibplaceboRenderWork.cpp
+                      LibPlacebo/QualifiedLayeredPresentationResources.cpp
                       LibPlacebo/PresentationTransaction.cpp
                       LibPlacebo/LibplaceboPresenter.cpp
                       LibPlacebo/LibplaceboPresentationLayout.cpp
@@ -52,6 +56,7 @@ if(TARGET ${APP_NAME_LC}::LibPlacebo)
                       LibPlacebo/LibplaceboCompletion.h
                       LibPlacebo/LibplaceboDiagnostics.h
                       LibPlacebo/LibplaceboExecutionDomain.h
+                      LibPlacebo/LibplaceboFELCapability.h
                       LibPlacebo/LibplaceboFrameImporter.h
                       LibPlacebo/LibplaceboImportedResource.h
                       LibPlacebo/LibplaceboOperation.h
@@ -62,12 +67,15 @@ if(TARGET ${APP_NAME_LC}::LibPlacebo)
                       LibPlacebo/LibplaceboRenderParamsBuilder.h
                       LibPlacebo/LibplaceboRenderOperation.h
                       LibPlacebo/LibplaceboRenderTarget.h
+                      LibPlacebo/LibplaceboIsolatedTargetPool.h
+                      LibPlacebo/LibplaceboStablePresentation.h
                       LibPlacebo/LibplaceboRenderWork.h
                       LibPlacebo/LibplaceboSourceFrameBuilder.h
                       LibPlacebo/LibplaceboSourceFrameDescription.h
                       LibPlacebo/LibplaceboTargetFrameBuilder.h
                       LibPlacebo/LibPlaceboUtils.h
                       LibPlacebo/PresentationResources.h
+                      LibPlacebo/QualifiedLayeredPresentationResources.h
                       LibPlacebo/PresentationTransaction.h
                       LibPlacebo/RendererLibplacebo.h
                       LibPlacebo/RendererCompletion.h
@@ -82,12 +90,14 @@ if(TARGET ${APP_NAME_LC}::LibPlacebo AND TARGET ${APP_NAME_LC}::OpenGl)
   list(APPEND SOURCES LibPlacebo/OpenGLLibplaceboBackend.cpp
                       LibPlacebo/OpenGLLibplaceboCompletionProvider.cpp
                       LibPlacebo/OpenGLLibplaceboDmaBufImporter.cpp
+                      LibPlacebo/LibplaceboGpuStageFences.cpp
                       LibPlacebo/OpenGLLibplaceboRenderTargetProvider.cpp
                       LibPlacebo/OpenGLLibplaceboPresenter.cpp
                       LibPlacebo/WaylandOpenGLLibplaceboContextAdapter.cpp)
   list(APPEND HEADERS LibPlacebo/OpenGLLibplaceboBackend.h
                       LibPlacebo/OpenGLLibplaceboCompletionProvider.h
                       LibPlacebo/OpenGLLibplaceboDmaBufImporter.h
+                      LibPlacebo/LibplaceboGpuStageFences.h
                       LibPlacebo/OpenGLLibplaceboRenderTargetProvider.h
                       LibPlacebo/OpenGLLibplaceboPresenter.h
                       LibPlacebo/WaylandOpenGLLibplaceboContextAdapter.h)

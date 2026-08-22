@@ -11,7 +11,6 @@
 #include <gtest/gtest.h>
 
 #include <optional>
-
 class CTestRendererExecutionGenerationAccess
 {
 public:
@@ -349,4 +348,70 @@ TEST(TestRendererQualifiedExecution, UnboundExecutionGenerationFailsClosedForRet
 
   request.rendererExecutionGeneration = 1;
   EXPECT_FALSE(renderer.RetainQualifiedRequest(request));
+}
+
+TEST(TestRendererQualifiedExecution, ExactPackedEnhancementFactsAreImmutableExecutionInput)
+{
+  KODI::VIDEO::QualifiedVideoExecutionContributors contributors;
+  contributors.primary = {91, 17};
+  contributors.enhancement = {{91, 17}, 3, 10.0, 9.5, std::nullopt};
+  contributors.association = {{4, 51},
+                              17,
+                              LayeredContributionFormat::DOLBY_VISION,
+                              LayeredContributionAuthority::PACKED_ACCESS_UNIT,
+                              contributors.primary,
+                              contributors.primary};
+
+  const auto execution =
+      KODI::VIDEO::QualifiedVideoExecution::Process(QualifiedRequest(), contributors);
+  EXPECT_TRUE(execution.IsGenerationQualified());
+  ASSERT_TRUE(execution.contributors.enhancement);
+  ASSERT_TRUE(execution.contributors.association);
+  EXPECT_EQ(execution.contributors.enhancement->identity, contributors.primary);
+  EXPECT_EQ(execution.contributors.enhancement->decoderEpoch, 3U);
+  EXPECT_EQ(execution.contributors.association, contributors.association);
+}
+
+TEST(TestRendererQualifiedExecution, MismatchedEnhancementFactsFailClosed)
+{
+  KODI::VIDEO::QualifiedVideoExecutionContributors contributors;
+  contributors.primary = {91, 17};
+  contributors.enhancement = {{92, 17}, 3, 10.0, 9.5, std::nullopt};
+
+  EXPECT_FALSE(KODI::VIDEO::QualifiedVideoExecution::Process(QualifiedRequest(), contributors)
+                   .IsGenerationQualified());
+}
+
+TEST(TestRendererQualifiedExecution, InvalidEnhancementIdentityFailsClosed)
+{
+  KODI::VIDEO::QualifiedVideoExecutionContributors contributors;
+  contributors.primary = {91, 17};
+  contributors.enhancement = {{0, 17}, 3, 10.0, 9.5, std::nullopt};
+
+  EXPECT_FALSE(KODI::VIDEO::QualifiedVideoExecution::Process(QualifiedRequest(), contributors)
+                   .IsGenerationQualified());
+}
+
+TEST(TestRendererQualifiedExecution, ExternalAssociationWithoutDecodedEnhancementIsPrimaryOnly)
+{
+  KODI::VIDEO::QualifiedVideoExecutionContributors contributors;
+  contributors.primary = {91, 17};
+  contributors.association = {{4, 52},
+                              17,
+                              LayeredContributionFormat::LCEVC,
+                              LayeredContributionAuthority::CONTAINER_DEMUX,
+                              contributors.primary,
+                              {92, 17}};
+
+  const auto execution =
+      KODI::VIDEO::QualifiedVideoExecution::Process(QualifiedRequest(), contributors);
+  EXPECT_TRUE(execution.IsGenerationQualified());
+  EXPECT_FALSE(execution.contributors.enhancement);
+  EXPECT_EQ(execution.contributors.association, contributors.association);
+}
+
+TEST(TestRendererQualifiedExecution, PrimaryOnlyExecutionRemainsCompatible)
+{
+  EXPECT_TRUE(
+      KODI::VIDEO::QualifiedVideoExecution::Process(QualifiedRequest()).IsGenerationQualified());
 }

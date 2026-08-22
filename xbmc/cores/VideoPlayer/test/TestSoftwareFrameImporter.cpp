@@ -5,6 +5,7 @@
 
 #include "cores/VideoPlayer/Buffers/VideoBuffer.h"
 #include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h"
+#include "cores/VideoPlayer/SecondaryVideoContributor.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/RendererSlots.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/SoftwareFrameImporter.h"
 
@@ -162,8 +163,10 @@ struct PictureFixture
     picture.sourceColorState.layout.decodedHeight = height;
     picture.sourceColorState.layout.planeCount = av_pix_fmt_count_planes(format);
     picture.sourceColorState.layout.sampleDepth = descriptor->comp[0].depth;
-    picture.sourceColorState.layout.storageDepth =
-        descriptor->comp[0].depth + descriptor->comp[0].shift;
+    // FFmpeg's component shift describes bit alignment, not the byte width of
+    // the allocated samples. yuv420p10le is 10-bit LSB-aligned data in a
+    // 16-bit container, so derive storage from its per-component step.
+    picture.sourceColorState.layout.storageDepth = descriptor->comp[0].step * 8;
     picture.sourceColorState.layout.packing = {
         picture.sourceColorState.layout.sampleDepth, picture.sourceColorState.layout.storageDepth,
         static_cast<uint8_t>(descriptor->comp[0].shift),
@@ -220,6 +223,35 @@ LibplaceboFrameImportRequest Request(VideoPicture& picture, uint64_t contextGene
           Backend(contextGeneration)};
 }
 
+std::shared_ptr<const SecondaryVideoContributorFrame> EnhancementContributor(
+    AVPixelFormat format = AV_PIX_FMT_GRAY8, int width = 16, int height = 8)
+{
+  OwnedSecondaryVideoContributorFrame frame{av_frame_alloc()};
+  EXPECT_NE(frame, nullptr);
+  if (!frame)
+    return {};
+  frame->format = format;
+  frame->width = width;
+  frame->height = height;
+  EXPECT_GE(av_frame_get_buffer(frame.get(), 32), 0);
+  if (frame->data[0] == nullptr)
+    return {};
+  auto result = SecondaryVideoContributorFrame::Create({101, 7}, std::move(frame), {}, std::nullopt, 3);
+  EXPECT_TRUE(result.IsCreated());
+  return result.IsCreated()
+             ? std::make_shared<SecondaryVideoContributorFrame>(std::move(*result.contributor))
+             : std::shared_ptr<const SecondaryVideoContributorFrame>{};
+}
+
+LibplaceboSecondaryContributorImportRequest EnhancementRequest(
+    std::shared_ptr<const SecondaryVideoContributorFrame> contributor)
+{
+  return {std::move(contributor),
+          {PresentationResourceRole::ENHANCEMENT_LAYER, std::nullopt,
+           PresentationResourceLeaseIdentity{101, 3}},
+          Context(), Backend()};
+}
+
 class SoftwareFrameImporterTest : public testing::Test
 {
 protected:
@@ -254,6 +286,92 @@ TEST_F(SoftwareFrameImporterTest, ValidOnePlaneImportOwnsOneTextureWithoutSource
   EXPECT_EQ(fixture.ReleaseOwner(), 1);
   EXPECT_TRUE(std::is_move_constructible_v<LibplaceboImportedResourceBundle>);
   EXPECT_FALSE(std::is_copy_constructible_v<LibplaceboImportedResourceBundle>);
+}
+
+TEST_F(SoftwareFrameImporterTest, EnhancementImportOwnsExactContributorUntilRetirement)
+{
+  CSoftwareFrameImporter importer{UploadApi()};
+  auto contributor = EnhancementContributor();
+  ASSERT_TRUE(contributor);
+  std::weak_ptr<const SecondaryVideoContributorFrame> weakContributor = contributor;
+  auto request = EnhancementRequest(contributor);
+
+  ASSERT_EQ(importer.CanImportSecondary(request), LibplaceboFrameImportAdmission::ACCEPTED);
+  auto result = importer.ImportSecondary(request);
+  ASSERT_EQ(result.status, LibplaceboOperationStatus::SUCCESS);
+  ASSERT_TRUE(result.imported);
+  EXPECT_EQ(result.imported->resource.role, PresentationResourceRole::ENHANCEMENT_LAYER);
+  EXPECT_TRUE(result.imported->HasImportedSourceLifetime());
+  EXPECT_TRUE(result.imported->HasOwnedPlanes());
+
+  contributor.reset();
+  request.contributor.reset();
+  EXPECT_FALSE(weakContributor.expired());
+  ASSERT_EQ(importer.Retire(*result.imported, Backend()), LibplaceboOperationStatus::SUCCESS);
+  result.imported.reset();
+  EXPECT_TRUE(weakContributor.expired());
+}
+
+TEST_F(SoftwareFrameImporterTest, EnhancementYuv420p10leUsesThree16BitLsbAlignedPlanes)
+{
+  CSoftwareFrameImporter importer{UploadApi()};
+  auto contributor = EnhancementContributor(AV_PIX_FMT_YUV420P10LE);
+  ASSERT_TRUE(contributor);
+
+  auto result = importer.ImportSecondary(EnhancementRequest(contributor));
+
+  ASSERT_EQ(result.status, LibplaceboOperationStatus::SUCCESS);
+  ASSERT_TRUE(result.imported);
+  EXPECT_EQ(result.imported->resource.role, PresentationResourceRole::ENHANCEMENT_LAYER);
+  EXPECT_EQ(result.imported->layout.sampleDepth, 10);
+  EXPECT_EQ(result.imported->layout.storageDepth, 16);
+  EXPECT_EQ(result.imported->layout.bitShift, 0);
+  ASSERT_EQ(result.imported->planes.size(), 3U);
+  ASSERT_EQ(g_upload.uploads.size(), 3U);
+  EXPECT_EQ(g_upload.uploads[0].width, 16);
+  EXPECT_EQ(g_upload.uploads[0].height, 8);
+  EXPECT_EQ(g_upload.uploads[1].width, 8);
+  EXPECT_EQ(g_upload.uploads[1].height, 4);
+  EXPECT_EQ(g_upload.uploads[2].width, 8);
+  EXPECT_EQ(g_upload.uploads[2].height, 4);
+  for (const auto& upload : g_upload.uploads)
+  {
+    EXPECT_EQ(upload.pixel_stride, 2U);
+    EXPECT_EQ(upload.component_size[0], 16);
+  }
+}
+
+TEST_F(SoftwareFrameImporterTest, PrimaryYuv420p10leUsesThree16BitLsbAlignedPlanes)
+{
+  // The P7 software-primary probe uses the ordinary primary software importer,
+  // not the VAAPI/DMA-BUF path. Keep the 10-bit-in-16-bit-container contract
+  // explicit here: it must not regress to a 10-bit storage assumption.
+  PictureFixture fixture;
+  fixture.Configure(AV_PIX_FMT_YUV420P10LE);
+  CSoftwareFrameImporter importer{UploadApi()};
+
+  const auto result = importer.Import(Request(fixture.picture));
+
+  ASSERT_EQ(result.status, LibplaceboOperationStatus::SUCCESS);
+  ASSERT_TRUE(result.imported);
+  EXPECT_EQ(result.imported->resource.role, PresentationResourceRole::PRIMARY);
+  EXPECT_EQ(result.imported->layout.sampleDepth, 10);
+  EXPECT_EQ(result.imported->layout.storageDepth, 16);
+  EXPECT_EQ(result.imported->layout.bitShift, 0);
+  ASSERT_EQ(result.imported->planes.size(), 3U);
+  ASSERT_EQ(g_upload.uploads.size(), 3U);
+  EXPECT_EQ(g_upload.uploads[0].width, 16);
+  EXPECT_EQ(g_upload.uploads[0].height, 8);
+  for (std::size_t plane = 1; plane < g_upload.uploads.size(); ++plane)
+  {
+    EXPECT_EQ(g_upload.uploads[plane].width, 8);
+    EXPECT_EQ(g_upload.uploads[plane].height, 4);
+  }
+  for (const auto& upload : g_upload.uploads)
+  {
+    EXPECT_EQ(upload.pixel_stride, 2U);
+    EXPECT_EQ(upload.component_size[0], 16);
+  }
 }
 
 TEST_F(SoftwareFrameImporterTest, TemporarySourceReferenceAndCpuAccessAreBalancedOnFailure)

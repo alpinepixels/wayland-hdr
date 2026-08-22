@@ -67,4 +67,8 @@ struct LibplaceboFrameDescriptionBacking
     LibplaceboFrameDescriptionBacking& backing,
     pl_frame& frame);
 
+[[nodiscard]] LibplaceboSourceFrameDescriptionStatus
+PopulateLibplaceboEnhancementLayerDescription(const LibplaceboImportedResourceLayout& importedLayout,
+                                              pl_frame& frame);
+
 } // namespace KODI::VIDEO::LIBPLACEBO

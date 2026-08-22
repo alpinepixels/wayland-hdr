@@ -1,0 +1,251 @@
+/* Copyright (C) 2026 Team Kodi. SPDX-License-Identifier: GPL-2.0-or-later */
+#include "LibplaceboIsolatedTargetPool.h"
+
+#include "utils/log.h"
+
+#include <algorithm>
+
+namespace KODI::VIDEO::LIBPLACEBO
+{
+namespace
+{
+bool SamePresentation(const VideoPictureIdentity& lhs, const VideoPictureIdentity& rhs)
+{
+  return lhs.epoch == rhs.epoch && lhs.sequence == rhs.sequence &&
+         lhs.timelineGeneration == rhs.timelineGeneration;
+}
+} // namespace
+
+IsolatedTargetReservation CLibplaceboIsolatedTargetPool::Reserve(
+    const RendererSlotHandle& slot,
+    const VideoPictureIdentity& presentation,
+    RendererFieldRealizationIdentity field,
+    const TargetFactory& factory)
+{
+  if (!slot.IsValid() || !presentation.IsPresentationAdmissible() || !field.IsValid() || !factory)
+    return {};
+  auto entry = std::find_if(m_entries.begin(), m_entries.end(),
+                            [](const Entry& value) { return value.state == State::FREE; });
+  if (entry == m_entries.end())
+  {
+    if (m_entries.size() >= m_capacity)
+    {
+      IsolatedTargetReservation result;
+      result.status = IsolatedTargetReservationStatus::CAPACITY_EXHAUSTED;
+      return result;
+    }
+    m_entries.emplace_back();
+    entry = std::prev(m_entries.end());
+  }
+  if (!entry->target)
+  {
+    entry->target = factory();
+    if (!entry->target)
+    {
+      IsolatedTargetReservation result;
+      result.status = IsolatedTargetReservationStatus::ALLOCATION_FAILED;
+      return result;
+    }
+    entry->physical = {++m_nextPhysicalTargetId, entry->target->Descriptor().identity.targetGeneration};
+  }
+  entry->state = State::RESERVED;
+  entry->slot = slot;
+  entry->presentation = presentation;
+  entry->field = field;
+  entry->work.reset();
+  entry->presentationSubmitted = false;
+  entry->releaseRequested = false;
+  entry->producerCompletionLogged = false;
+  entry->presentationCompletionLogged = false;
+  return {IsolatedTargetReservationStatus::ACCEPTED, entry->physical, entry->target.get(), slot,
+          presentation, field};
+}
+
+void CLibplaceboIsolatedTargetPool::MarkPresentationUse(const RendererWorkIdentity& work)
+{
+  const auto entry = std::find_if(m_entries.begin(), m_entries.end(), [&](const Entry& value)
+                                  { return (value.state == State::CANDIDATE ||
+                                             value.state == State::STABLE) && value.work &&
+                                           *value.work == work; });
+  if (entry != m_entries.end())
+    entry->presentationSubmitted = true;
+}
+
+CLibplaceboIsolatedTargetPool::Entry* CLibplaceboIsolatedTargetPool::FindReservation(
+    const IsolatedTargetReservation& reservation)
+{
+  auto it = std::find_if(m_entries.begin(), m_entries.end(), [&](const Entry& entry)
+                         { return entry.state == State::RESERVED && entry.target.get() == reservation.target &&
+                                  entry.physical.physicalTargetId == reservation.physical.physicalTargetId &&
+                                  entry.physical.allocationGeneration == reservation.physical.allocationGeneration &&
+                                  entry.slot == reservation.slot &&
+                                  SamePresentation(entry.presentation, reservation.presentation) &&
+                                  entry.field == reservation.field; });
+  return it == m_entries.end() ? nullptr : &*it;
+}
+
+bool CLibplaceboIsolatedTargetPool::Commit(const IsolatedTargetReservation& reservation,
+                                           const RendererWorkIdentity& work)
+{
+  Entry* entry = FindReservation(reservation);
+  if (!entry || !work.IsValid())
+    return false;
+  entry->work = work;
+  entry->state = State::CANDIDATE;
+  CLog::LogF(LOGDEBUG,
+             "STAGE5-TARGET render work={} handle={}:{} physicalTarget={} allocationGeneration={}",
+             work.workGeneration, entry->slot.index, entry->slot.generation,
+             entry->physical.physicalTargetId, entry->physical.allocationGeneration);
+  return true;
+}
+
+bool CLibplaceboIsolatedTargetPool::PromoteStable(const RendererWorkIdentity& work)
+{
+  auto selected = std::find_if(m_entries.begin(), m_entries.end(), [&](const Entry& entry)
+                               { return entry.state == State::CANDIDATE && entry.work &&
+                                        *entry.work == work && entry.target &&
+                                        entry.target->CurrentContent() &&
+                                        entry.target->CurrentContent()->identity.renderedWork == work; });
+  if (selected == m_entries.end())
+    return false;
+
+  for (auto& entry : m_entries)
+  {
+    if (&entry != &*selected && entry.state == State::STABLE)
+      entry.state = State::RELEASE_REQUESTED;
+  }
+  selected->state = State::STABLE;
+  selected->releaseRequested = false;
+  return true;
+}
+
+void CLibplaceboIsolatedTargetPool::InvalidateStable(const RendererWorkIdentity& work)
+{
+  const auto entry = std::find_if(m_entries.begin(), m_entries.end(), [&](const Entry& value)
+                                  { return value.state == State::STABLE && value.work &&
+                                           *value.work == work; });
+  if (entry != m_entries.end())
+    entry->state = State::RELEASE_REQUESTED;
+}
+
+void CLibplaceboIsolatedTargetPool::Cancel(const IsolatedTargetReservation& reservation)
+{
+  if (Entry* entry = FindReservation(reservation))
+  {
+    entry->state = State::FREE;
+    entry->slot = {};
+    entry->presentation = {};
+    entry->field = {};
+    entry->releaseRequested = false;
+  }
+}
+
+void CLibplaceboIsolatedTargetPool::RequestRelease(const RendererSlotHandle& slot)
+{
+  for (auto& entry : m_entries)
+    if ((entry.state == State::CANDIDATE || entry.state == State::RESERVED) && entry.slot == slot)
+      entry.state = State::RELEASE_REQUESTED;
+    else if (entry.state == State::STABLE && entry.slot == slot)
+      entry.releaseRequested = true;
+}
+
+void CLibplaceboIsolatedTargetPool::RequestReleaseAll()
+{
+  for (auto& entry : m_entries)
+    if (entry.state != State::FREE)
+      entry.state = State::RELEASE_REQUESTED;
+}
+
+void CLibplaceboIsolatedTargetPool::Reclaim(const GraphicsExecutionContextIdentity& context)
+{
+  for (auto& entry : m_entries)
+  {
+    if (entry.state != State::RELEASE_REQUESTED || !entry.target)
+      continue;
+    if (const auto& content = entry.target->CurrentContent(); content &&
+        content->physicalCompletion == RendererCompletionState::COMPLETE &&
+        !entry.producerCompletionLogged)
+    {
+      CLog::LogF(LOGDEBUG,
+                 "STAGE5-TARGET producer-complete work={} physicalTarget={} allocationGeneration={}",
+                 entry.work ? entry.work->workGeneration : 0, entry.physical.physicalTargetId,
+                 entry.physical.allocationGeneration);
+      entry.producerCompletionLogged = true;
+    }
+    if (entry.presentationSubmitted && entry.target->PendingPresenterUseCount() == 0 &&
+        !entry.presentationCompletionLogged)
+    {
+      CLog::LogF(
+          LOGDEBUG,
+          "STAGE5-TARGET presentation-complete work={} physicalTarget={} allocationGeneration={}",
+          entry.work ? entry.work->workGeneration : 0, entry.physical.physicalTargetId,
+          entry.physical.allocationGeneration);
+      entry.presentationCompletionLogged = true;
+    }
+    if (entry.target->BorrowCount() != 0 || entry.target->OutstandingUseCount() != 0)
+      continue;
+    if (const auto& content = entry.target->CurrentContent(); content)
+    {
+      if (entry.target->RetireContent(content->identity, context) != LibplaceboRenderTargetStatus::SUCCESS)
+        continue;
+    }
+    entry.state = State::FREE;
+    CLog::LogF(LOGDEBUG,
+               "STAGE5-TARGET free previousWork={} physicalTarget={} allocationGeneration={}",
+               entry.work ? entry.work->workGeneration : 0, entry.physical.physicalTargetId,
+               entry.physical.allocationGeneration);
+    entry.slot = {};
+    entry.presentation = {};
+    entry.field = {};
+    entry.work.reset();
+    entry.presentationSubmitted = false;
+    entry.releaseRequested = false;
+    entry.producerCompletionLogged = false;
+    entry.presentationCompletionLogged = false;
+  }
+}
+
+LibplaceboRenderTargetResource* CLibplaceboIsolatedTargetPool::Find(const RendererWorkIdentity& work) const
+{
+  const auto it = std::find_if(m_entries.cbegin(), m_entries.cend(), [&](const Entry& entry)
+                               { return entry.work && *entry.work == work && entry.state != State::FREE; });
+  return it == m_entries.cend() ? nullptr : it->target.get();
+}
+
+std::optional<IsolatedTargetPhysicalIdentity> CLibplaceboIsolatedTargetPool::Physical(
+    const RendererWorkIdentity& work) const
+{
+  const auto it = std::find_if(m_entries.cbegin(), m_entries.cend(), [&](const Entry& entry)
+                               { return entry.work && *entry.work == work && entry.state != State::FREE; });
+  return it == m_entries.cend() ? std::nullopt
+                                : std::optional<IsolatedTargetPhysicalIdentity>{it->physical};
+}
+
+LibplaceboRenderTargetResource* CLibplaceboIsolatedTargetPool::Find(
+    const VideoPictureIdentity& presentation, RendererFieldRealizationIdentity field) const
+{
+  const auto it = std::find_if(m_entries.cbegin(), m_entries.cend(), [&](const Entry& entry)
+                               { return entry.state != State::FREE &&
+                                        SamePresentation(entry.presentation, presentation) &&
+                                        entry.field == field && entry.target && entry.target->CurrentContent(); });
+  return it == m_entries.cend() ? nullptr : it->target.get();
+}
+
+bool CLibplaceboIsolatedTargetPool::HasUnresolved() const
+{
+  return std::any_of(m_entries.cbegin(), m_entries.cend(), [](const Entry& entry)
+                     { return entry.state != State::FREE; });
+}
+
+bool CLibplaceboIsolatedTargetPool::RetireAll(const TargetRetirer& retire)
+{
+  if (!retire || HasUnresolved())
+    return false;
+  return std::all_of(m_entries.begin(), m_entries.end(),
+                     [&retire](Entry& entry)
+                     {
+                       return !entry.target || retire(*entry.target) ==
+                                                   LibplaceboRenderTargetStatus::SUCCESS;
+                     });
+}
+} // namespace KODI::VIDEO::LIBPLACEBO

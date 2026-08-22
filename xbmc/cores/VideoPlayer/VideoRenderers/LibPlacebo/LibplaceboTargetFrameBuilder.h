@@ -65,6 +65,8 @@ struct LibplaceboTargetFrameBuildResult
     const KODI::VIDEO::VideoColorRenderRequest& request);
 [[nodiscard]] bool IsS083DolbyVisionProcessingAdmitted(
     const KODI::VIDEO::VideoColorRenderRequest& request);
+[[nodiscard]] bool IsS084DolbyVisionFelProcessingAdmitted(
+    const KODI::VIDEO::VideoColorRenderRequest& request);
 
 class CLibplaceboTargetFrameBuilder
 {

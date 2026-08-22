@@ -77,6 +77,57 @@ TEST(PresentationTransactionTest, PreparationBindsAllExistingOwnershipIdentities
   EXPECT_EQ(result.transaction.identity.transactionGeneration, 1U);
 }
 
+TEST(PresentationTransactionTest, LayeredContributionFactsSurviveTransactionLifetime)
+{
+  PresentationTransactionFactory factory;
+  auto preparation = Preparation();
+  auto& contributors = preparation.execution.contributors;
+  contributors.primary = {71, 11};
+  contributors.enhancement = {{72, 11}, 5, 1.0, 1.0, std::nullopt};
+  contributors.association = {{9, 61},
+                              11,
+                              LayeredContributionFormat::LCEVC,
+                              LayeredContributionAuthority::CONTAINER_DEMUX,
+                              contributors.primary,
+                              contributors.enhancement->identity};
+
+  const auto prepared = factory.Prepare(preparation);
+  ASSERT_TRUE(prepared.IsAccepted());
+  EXPECT_EQ(prepared.transaction.execution.contributors.association, contributors.association);
+
+  const auto authorization = Authorization(prepared.transaction);
+  AuthorizationValidator validator(authorization);
+  const auto authorized = factory.Authorize(prepared.transaction, authorization, validator);
+  ASSERT_TRUE(authorized.IsAccepted());
+  EXPECT_EQ(authorized.transaction.execution.contributors.association, contributors.association);
+}
+
+TEST(PresentationTransactionTest, ExactEnhancementLeaseSurvivesTransactionLifetime)
+{
+  PresentationTransactionFactory factory;
+  auto preparation = Preparation();
+  preparation.execution.contributors.primary = {71, 11};
+  preparation.execution.contributors.enhancement = {{71, 11}, 5, 1.0, 1.0, std::nullopt};
+  preparation.resources.auxiliaryResources = {
+      {PresentationResourceRole::ENHANCEMENT_LAYER, std::nullopt,
+       PresentationResourceLeaseIdentity{71, 5}}};
+
+  const auto prepared = factory.Prepare(preparation);
+  ASSERT_TRUE(prepared.IsAccepted());
+  ASSERT_EQ(prepared.transaction.resources.auxiliaryResources.size(), 1U);
+  EXPECT_EQ(prepared.transaction.resources.auxiliaryResources.front().role,
+            PresentationResourceRole::ENHANCEMENT_LAYER);
+  EXPECT_EQ(prepared.transaction.resources.auxiliaryResources.front().auxiliaryIdentity,
+            (std::optional<PresentationResourceLeaseIdentity>{{71, 5}}));
+
+  const auto authorization = Authorization(prepared.transaction);
+  AuthorizationValidator validator(authorization);
+  const auto authorized = factory.Authorize(prepared.transaction, authorization, validator);
+  ASSERT_TRUE(authorized.IsAccepted());
+  EXPECT_EQ(authorized.transaction.resources.auxiliaryResources,
+            prepared.transaction.resources.auxiliaryResources);
+}
+
 TEST(PresentationTransactionTest, PreparationRejectsMismatchedQualifiedExecution)
 {
   PresentationTransactionFactory factory;

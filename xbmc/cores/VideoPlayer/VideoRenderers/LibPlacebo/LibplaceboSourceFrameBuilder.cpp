@@ -5,6 +5,9 @@
 
 #include "LibplaceboSourceFrameBuilder.h"
 
+#include "LibplaceboTargetFrameBuilder.h"
+#include "utils/log.h"
+
 #include <algorithm>
 
 namespace KODI::VIDEO::LIBPLACEBO
@@ -169,6 +172,23 @@ LibplaceboFrameBuildResult CLibplaceboSourceFrameBuilder::BuildPrimary(
   const auto& execution = request.execution ? *request.execution : compatibilityExecution;
   const auto* color = execution.ProcessRequest();
   const auto* direct = execution.DirectAuthorization();
+  const bool policyResidualFel = color && IsS084DolbyVisionFelProcessingAdmitted(*color);
+  const bool diagnosticP7BlOnly =
+      request.diagnosticP7BlOnly && color &&
+      color->source.classification == KODI::VIDEO::VideoSourceClassification::DOLBY_VISION_PROFILE_7;
+  const bool residualFel = policyResidualFel && !diagnosticP7BlOnly;
+  if ((residualFel && !request.enhancement) ||
+      (!residualFel && request.enhancement && !diagnosticP7BlOnly))
+  {
+    if (residualFel || request.enhancement)
+    {
+      CLog::LogF(LOGERROR,
+                 "STAGE5-FEL source-frame rejected predicate=FEL_ATTACHMENT_ADMISSION "
+                 "residualFel={} enhancementBorrowPresent={} executionQualified={}",
+                 residualFel, request.enhancement.has_value(), execution.IsGenerationQualified());
+    }
+    return {LibplaceboFrameBuildStatus::INVALID_SOURCE_COLOR, std::nullopt};
+  }
   const auto* executionIdentity = color ? &color->identity : direct ? &direct->identity : nullptr;
   if ((color == nullptr && direct == nullptr) ||
       (color && !HasExactPrimaryRequest(request.imported, *color)) ||
@@ -197,23 +217,144 @@ LibplaceboFrameBuildResult CLibplaceboSourceFrameBuilder::BuildPrimary(
                                  : PopulateLibplaceboDirectSourceFrameDescription(*direct,
                                                                                    imported.layout, frame);
   if (description != LibplaceboSourceFrameDescriptionStatus::SUCCESS)
+  {
+    if (residualFel)
+    {
+      CLog::LogF(LOGERROR,
+                 "STAGE5-FEL source-frame rejected predicate=PRIMARY_DESCRIPTION status={} "
+                 "primaryValid={} primaryPlanes={} primarySystem={} primaryLevels={} "
+                 "primaries={} transfer={} hdrPresent={}",
+                 static_cast<int>(description), request.imported.IsValid(), frame.num_planes,
+                 static_cast<int>(frame.repr.sys), static_cast<int>(frame.repr.levels),
+                 static_cast<int>(frame.color.primaries), static_cast<int>(frame.color.transfer),
+                 color && color->source.staticMetadata.IsStructurallyValid());
+    }
     return {ToBuildStatus(description), std::nullopt};
+  }
 
   if (!PopulateLibplaceboFieldRealization(request.fieldRealization, frame))
     return {LibplaceboFrameBuildStatus::UNSUPPORTED_FIELD_REALIZATION,
             std::nullopt};
 
-  if (color)
+  if (color && !diagnosticP7BlOnly)
   {
     const auto dolbyVision = PopulateLibplaceboDolbyVisionDescription(*color, *backing, frame);
     if (dolbyVision != LibplaceboSourceFrameDescriptionStatus::SUCCESS)
+    {
+      if (residualFel)
+      {
+        CLog::LogF(LOGERROR,
+                   "STAGE5-FEL source-frame rejected predicate=DOVI_DESCRIPTION status={} "
+                   "doviBefore={} doviAfter={} nlqActive={}",
+                   static_cast<int>(dolbyVision), false, frame.repr.dovi != nullptr,
+                   frame.repr.dovi && frame.repr.dovi->nlq_active);
+      }
       return {ToBuildStatus(dolbyVision), std::nullopt};
+    }
+  }
+
+  std::optional<LibplaceboPreparedFrame> enhancement;
+  if (residualFel)
+  {
+#if PL_API_VER >= 367 && defined(PL_HAVE_DOVI)
+    auto enhancementBorrow = std::move(*request.enhancement);
+    const bool enhancementValid = enhancementBorrow.IsValid();
+    const bool enhancementRole =
+        enhancementValid && enhancementBorrow.Resource().role == PresentationResourceRole::ENHANCEMENT_LAYER;
+    const bool exactPresentation =
+        enhancementValid && SamePresentationIdentity(enhancementBorrow.PresentationIdentity(), color->identity);
+    const bool validPlaneTopology = enhancementValid && HasValidPlaneTopology(enhancementBorrow.Bundle());
+    if (!enhancementValid || !enhancementRole || !exactPresentation || !validPlaneTopology)
+    {
+      CLog::LogF(LOGERROR,
+                 "STAGE5-FEL source-frame rejected predicate=ENHANCEMENT_ATTACHMENT_ELIGIBILITY "
+                 "enhancementValid={} role={} exactPresentation={} validPlaneTopology={} "
+                 "enhancementPlanes={} enhancementIdentity={}:{}:{} primaryIdentity={}:{}:{}",
+                 enhancementValid, enhancementRole, exactPresentation, validPlaneTopology,
+                 enhancementValid ? enhancementBorrow.Bundle().planes.size() : 0,
+                 enhancementValid ? enhancementBorrow.PresentationIdentity().epoch : 0,
+                 enhancementValid ? enhancementBorrow.PresentationIdentity().sequence : 0,
+                 enhancementValid ? enhancementBorrow.PresentationIdentity().timelineGeneration : 0,
+                 color->identity.epoch, color->identity.sequence, color->identity.timelineGeneration);
+      return {LibplaceboFrameBuildStatus::INVALID_IMPORTED_RESOURCE, std::nullopt};
+    }
+
+    const auto& importedEnhancement = enhancementBorrow.Bundle();
+    pl_frame enhancementFrame{};
+    enhancementFrame.num_planes = importedEnhancement.planes.size();
+    for (std::size_t index = 0; index < importedEnhancement.planes.size(); ++index)
+      enhancementFrame.planes[index] = importedEnhancement.planes[index].plane;
+    if (PopulateLibplaceboEnhancementLayerDescription(importedEnhancement.layout,
+                                                       enhancementFrame) !=
+        LibplaceboSourceFrameDescriptionStatus::SUCCESS)
+    {
+      CLog::LogF(LOGERROR,
+                 "STAGE5-FEL source-frame rejected predicate=ENHANCEMENT_DESCRIPTION "
+                 "enhancementPlanes={} layoutValid={}",
+                 enhancementFrame.num_planes, importedEnhancement.layout.IsStructurallyValid());
+      return {LibplaceboFrameBuildStatus::INVALID_LAYOUT, std::nullopt};
+    }
+
+    enhancement = LibplaceboPreparedFrame{std::move(enhancementBorrow),
+                                           std::make_unique<LibplaceboFrameDescriptionBacking>(),
+                                           enhancementFrame};
+#else
+    return {LibplaceboFrameBuildStatus::INVALID_SOURCE_COLOR, std::nullopt};
+#endif
   }
 
   LibplaceboPreparedFrame prepared{std::move(request.imported), std::move(backing), frame};
-  return {LibplaceboFrameBuildStatus::SUCCESS,
-          LibplaceboPreparedPresentation{color ? color->identity : direct->identity,
-                                         std::move(prepared)}};
+  LibplaceboPreparedPresentation presentation{color ? color->identity : direct->identity,
+                                               std::move(prepared), std::move(enhancement)};
+  if (residualFel)
+  {
+    const auto& primaryFrame = presentation.Frames().front().Frame();
+    const bool enhancementAttached = presentation.Frames().size() == 2 &&
+                                     primaryFrame.enhancement_layer ==
+                                         &presentation.Frames().back().Frame();
+    CLog::LogF(LOGDEBUG,
+               "STAGE5-FEL source-frame qualified primaryValid={} primaryPlanes={} "
+               "enhancementValid={} enhancementPlanes={} dovi={} nlq={} enhancementAttached={} "
+               "executionGenerationValid={} presentationAuthorityValid={}",
+               presentation.Frames().front().Imported().IsStructurallyValid(), primaryFrame.num_planes,
+               presentation.Frames().size() == 2,
+               presentation.Frames().size() == 2 ? presentation.Frames().back().Frame().num_planes : 0,
+               primaryFrame.repr.dovi != nullptr,
+               primaryFrame.repr.dovi && primaryFrame.repr.dovi->nlq_active, enhancementAttached,
+               execution.IsGenerationQualified(),
+               SamePresentationIdentity(presentation.Identity(),
+                                        color ? color->identity : direct->identity));
+  }
+  else
+  {
+    const auto& primaryFrame = presentation.Frames().front().Frame();
+    const bool qualifiedDoviMel = primaryFrame.repr.dovi != nullptr &&
+                                  !primaryFrame.repr.dovi->nlq_active &&
+                                  primaryFrame.enhancement_layer == nullptr;
+    if (qualifiedDoviMel)
+    {
+      CLog::LogF(LOGDEBUG,
+                 "STAGE5-DOVI source-frame qualified primaryValid={} primaryPlanes={} dovi={} "
+                 "nlqActive={} enhancement={} executionGenerationValid={} "
+                 "presentationAuthorityValid={}",
+                 presentation.Frames().front().Imported().IsStructurallyValid(),
+                 primaryFrame.num_planes, true, false, false, execution.IsGenerationQualified(),
+                 SamePresentationIdentity(presentation.Identity(),
+                                          color ? color->identity : direct->identity));
+    }
+    else if (diagnosticP7BlOnly)
+    {
+      CLog::LogF(LOGDEBUG,
+                 "STAGE5-P7 bl-only-frame identity={}:{}:{} dovi=false enhancement=false "
+                 "transfer={} primaries={} policyResidualFel={}",
+                 presentation.Identity().epoch, presentation.Identity().sequence,
+                 presentation.Identity().timelineGeneration,
+                 primaryFrame.color.transfer == PL_COLOR_TRC_PQ ? "PQ" : "OTHER",
+                 primaryFrame.color.primaries == PL_COLOR_PRIM_BT_2020 ? "BT2020" : "OTHER",
+                 policyResidualFel);
+    }
+  }
+  return {LibplaceboFrameBuildStatus::SUCCESS, std::move(presentation)};
 }
 
 } // namespace KODI::VIDEO::LIBPLACEBO

@@ -83,6 +83,22 @@ struct QualifiedOutputSurfaceLifetime
   }
 };
 
+// GUI_CONTROL permits the application-control surface after startup or a
+// rejected HDR transition. A successfully replaced surface is different: its
+// new default framebuffer must not become visible before the exact successor
+// has adopted this physical lifetime. This derives physical presentation
+// permission from the one existing successor authority; it does not create a
+// separate presentation owner.
+[[nodiscard]] constexpr bool AllowsPhysicalSurfacePresentation(
+    OutputPresentationAdmission admission,
+    const std::optional<QualifiedOutputSurfaceLifetime>& qualifiedLifetime)
+{
+  return AllowsGuiPresentation(admission) &&
+         (!qualifiedLifetime ||
+          qualifiedLifetime->successorState !=
+              QualifiedOutputSurfaceSuccessorState::AWAITING_EXACT_SUCCESSOR);
+}
+
 enum class QualifiedOutputSurfaceAlreadyCurrentStatus
 {
   ACCEPTED,

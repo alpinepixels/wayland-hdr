@@ -10,8 +10,10 @@
 #include "LibplaceboOperation.h"
 
 #include <optional>
+#include <memory>
 
 class VideoPicture;
+class SecondaryVideoContributorFrame;
 
 namespace KODI::VIDEO::LIBPLACEBO
 {
@@ -47,6 +49,29 @@ struct LibplaceboFrameImportResult
   std::optional<LibplaceboImportedResourceBundle> imported;
 };
 
+/*! \brief Typed, non-presenting import handoff for an exact decoded auxiliary.
+ *
+ * The shared owner preserves the secondary decoded frame beneath the import
+ * boundary. It deliberately carries no AVFrame pointer: concrete importers
+ * may inspect the contributor only for their synchronous upload/export and
+ * must retain the owner in the resulting imported bundle.
+ */
+struct LibplaceboSecondaryContributorImportRequest
+{
+  std::shared_ptr<const ::SecondaryVideoContributorFrame> contributor;
+  PresentationResourceLease resource;
+  GraphicsExecutionContextIdentity expectedExecutionContext;
+  LibplaceboBackendSnapshot backend;
+
+  [[nodiscard]] bool IsStructurallyValid() const
+  {
+    return contributor != nullptr && resource.IsStructurallyValid() &&
+           resource.role == PresentationResourceRole::ENHANCEMENT_LAYER &&
+           expectedExecutionContext.IsValid() && backend.IsReady() &&
+           expectedExecutionContext == backend.executionContext;
+  }
+};
+
 /*!\brief Backend-neutral source importer admission boundary.
  *
  * No concrete importer exists yet. Import() establishes the S03 result
@@ -63,9 +88,23 @@ public:
       const LibplaceboFrameImportRequest& request) const = 0;
   [[nodiscard]] virtual LibplaceboFrameImportResult Import(
       const LibplaceboFrameImportRequest& request) = 0;
+  // Secondary contributor import is opt-in. Existing primary importers fail
+  // closed until they can retain the exact contributor owner beneath their
+  // imported-resource bundle.
+  [[nodiscard]] virtual LibplaceboFrameImportAdmission CanImportSecondary(
+      const LibplaceboSecondaryContributorImportRequest&) const
+  {
+    return LibplaceboFrameImportAdmission::UNSUPPORTED_SOURCE;
+  }
+  [[nodiscard]] virtual LibplaceboFrameImportResult ImportSecondary(
+      const LibplaceboSecondaryContributorImportRequest&)
+  {
+    return {LibplaceboOperationStatus::UNSUPPORTED, std::nullopt};
+  }
   [[nodiscard]] virtual LibplaceboOperationStatus Retire(
       LibplaceboImportedResourceBundle& imported,
       const LibplaceboBackendSnapshot& backend) = 0;
+
 };
 
 } // namespace KODI::VIDEO::LIBPLACEBO

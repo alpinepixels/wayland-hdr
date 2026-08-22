@@ -38,6 +38,10 @@ public:
       const LibplaceboFrameImportRequest& request) const override;
   [[nodiscard]] LibplaceboFrameImportResult Import(
       const LibplaceboFrameImportRequest& request) override;
+  [[nodiscard]] LibplaceboFrameImportAdmission CanImportSecondary(
+      const LibplaceboSecondaryContributorImportRequest& request) const override;
+  [[nodiscard]] LibplaceboFrameImportResult ImportSecondary(
+      const LibplaceboSecondaryContributorImportRequest& request) override;
   [[nodiscard]] LibplaceboOperationStatus Retire(
       LibplaceboImportedResourceBundle& imported,
       const LibplaceboBackendSnapshot& backend) override;
