@@ -12,6 +12,7 @@
 #include "LibplaceboIsolatedTargetPool.h"
 #include "LibplaceboStablePresentation.h"
 #include "LibplaceboFELCapability.h"
+#include "LibplaceboHdr10PlusCapability.h"
 #include "LibplaceboPresentationLayout.h"
 #include "PresentationTransaction.h"
 #include "QualifiedLayeredPresentationResources.h"
@@ -1975,9 +1976,7 @@ KODI::VIDEO::RendererColorCapabilities CRendererLibplacebo::GetColorCapabilities
   capabilities.sourceImport = KODI::VIDEO::SourceImportCapability::FIELD_AWARE_IMPORTABLE;
   capabilities.dolbyVision = KODI::VIDEO::LIBPLACEBO::LibplaceboDolbyVisionCapability();
   capabilities.hlg = KODI::VIDEO::HlgProcessingCapability::CONVERT_TO_PQ_OR_SDR;
-#ifdef PL_HAVE_LAV_HDR
-  capabilities.hdr10Plus = KODI::VIDEO::Hdr10PlusCapability::PROCESS;
-#endif
+  capabilities.hdr10Plus = KODI::VIDEO::LIBPLACEBO::LibplaceboHdr10PlusCapability();
   capabilities.pqToneMapping = true;
   return capabilities;
 }

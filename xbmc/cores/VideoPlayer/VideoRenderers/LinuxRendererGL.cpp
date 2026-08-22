@@ -11,6 +11,9 @@
 
 #include "LinuxRendererGL.h"
 
+#ifdef HAVE_LIBPLACEBO
+#include "LibPlacebo/LibplaceboHdr10PlusCapability.h"
+#endif
 #include "LibPlacebo/LibPlaceboUtils.h"
 #include "LinuxRendererGLColorTranslation.h"
 #include "RenderCapture.h"
@@ -38,11 +41,8 @@
 extern "C"
 {
 #include <libavutil/dovi_meta.h>
-#include <libavutil/hdr_dynamic_metadata.h>
 }
 #include <libplacebo/utils/dolbyvision.h>
-#define PL_LIBAV_IMPLEMENTATION 0
-#include <libplacebo/utils/libav.h>
 #include <array>
 
 #ifdef HAVE_WAYLAND
@@ -430,9 +430,7 @@ KODI::VIDEO::RendererColorCapabilities CLinuxRendererGL::GetProgressiveColorCapa
   capabilities.dolbyVision =
       KODI::VIDEO::DolbyVisionProcessingCapability::RESHAPE_ONLY;
   capabilities.hlg = KODI::VIDEO::HlgProcessingCapability::CONVERT_TO_PQ_OR_SDR;
-#ifdef PL_HAVE_LAV_HDR
-  capabilities.hdr10Plus = KODI::VIDEO::Hdr10PlusCapability::PROCESS;
-#endif
+  capabilities.hdr10Plus = KODI::VIDEO::LIBPLACEBO::LibplaceboHdr10PlusCapability();
   capabilities.pqToneMapping = true;
 #endif
   return capabilities;

@@ -57,6 +57,7 @@ if(TARGET ${APP_NAME_LC}::LibPlacebo)
                       LibPlacebo/LibplaceboDiagnostics.h
                       LibPlacebo/LibplaceboExecutionDomain.h
                       LibPlacebo/LibplaceboFELCapability.h
+                      LibPlacebo/LibplaceboHdr10PlusCapability.h
                       LibPlacebo/LibplaceboFrameImporter.h
                       LibPlacebo/LibplaceboImportedResource.h
                       LibPlacebo/LibplaceboOperation.h

@@ -641,8 +641,11 @@ TEST(TestVideoColorPolicy, Hdr10PlusProcessingNativeAndStaticFallbackAreExplicit
 {
   auto source = Source(VideoSourceClassification::HDR10_PLUS);
   auto result = Resolve(source);
+  EXPECT_EQ(result.disposition, PolicyDisposition::SUPPORTED);
   EXPECT_EQ(result.execution, ColorExecutionDisposition::QUALIFIED);
+  EXPECT_EQ(result.processing.path, ProcessingPath::COLOR_PROCESSOR);
   EXPECT_EQ(result.processing.dynamicMetadata, DynamicMetadataMode::PROCESS);
+  EXPECT_EQ(result.desiredOutput.encoding, OutputEncoding::PQ_BT2020);
   EXPECT_EQ(result.processing.colorMap.mode, VideoColorMapMode::DISPLAY_PEAK_ADAPTATION);
   EXPECT_EQ(result.processing.fallback.mode, VideoColorFallbackMode::STATIC_HDR10);
   EXPECT_TRUE(HasFallbackTrigger(result.processing.fallback.allowedTriggers,

@@ -7,16 +7,10 @@
 
 #include "LibPlaceboUtils.h"
 #include "LibplaceboFELCapability.h"
+#include "LibplaceboHdr10PlusCapability.h"
 #include "LibplaceboTargetFrameBuilder.h"
 #include "cores/VideoPlayer/VideoColorRenderExecution.h"
 #include "utils/log.h"
-
-extern "C"
-{
-#include <libavutil/hdr_dynamic_metadata.h>
-}
-#define PL_LIBAV_IMPLEMENTATION 0
-#include <libplacebo/utils/libav.h>
 
 #include <algorithm>
 #include <cmath>

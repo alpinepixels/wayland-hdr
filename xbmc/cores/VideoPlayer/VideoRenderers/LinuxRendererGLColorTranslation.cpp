@@ -6,17 +6,14 @@
 #include "LinuxRendererGLColorTranslation.h"
 
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibPlaceboUtils.h"
+#include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboHdr10PlusCapability.h"
 
 extern "C"
 {
-#include <libavutil/hdr_dynamic_metadata.h>
 #include <libavutil/pixdesc.h>
 }
-#define PL_LIBAV_IMPLEMENTATION 0
 #include <algorithm>
 #include <cmath>
-
-#include <libplacebo/utils/libav.h>
 
 namespace KODI::VIDEO::RENDERER
 {
