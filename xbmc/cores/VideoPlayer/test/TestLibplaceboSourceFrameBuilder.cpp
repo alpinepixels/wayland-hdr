@@ -622,6 +622,56 @@ TEST(LibplaceboSourceFrameBuilderTest, DolbyVisionBackingRemainsAddressStableAcr
   EXPECT_FLOAT_EQ(moved.Frames().front().Frame().repr.dovi->comp[0].poly_coeffs[0][1], 1.0F);
 }
 
+TEST(LibplaceboSourceFrameBuilderTest, Profile5BuildsOneQualifiedSingleLayerDolbyVisionFrame)
+{
+  ImportedSlot fixture;
+  ConfigureQualifiedNoNlqDolbyVision(fixture.request);
+  ASSERT_TRUE(fixture.request.source.IsStructurallyValid());
+  auto borrowed = fixture.Borrow();
+  ASSERT_TRUE(borrowed.IsAccepted());
+
+  const auto result =
+      CLibplaceboSourceFrameBuilder{}.BuildPrimary({std::move(*borrowed.borrow), &fixture.request});
+
+  ASSERT_TRUE(result.IsSuccess());
+  ASSERT_EQ(result.prepared->Frames().size(), 1U);
+  const auto& prepared = result.prepared->Frames().front();
+  const auto& frame = prepared.Frame();
+  EXPECT_EQ(prepared.Resource(), fixture.resources.primary);
+  EXPECT_EQ(frame.repr.sys, PL_COLOR_SYSTEM_DOLBYVISION);
+  ASSERT_NE(frame.repr.dovi, nullptr);
+  EXPECT_FALSE(frame.repr.dovi->nlq_active);
+  EXPECT_EQ(frame.enhancement_layer, nullptr);
+  EXPECT_EQ(frame.color.transfer, PL_COLOR_TRC_PQ);
+  EXPECT_EQ(frame.color.primaries, PL_COLOR_PRIM_BT_2020);
+}
+
+TEST(LibplaceboSourceFrameBuilderTest,
+     Profile5QualifiedReshapeOverridesUnspecifiedContainerColor)
+{
+  ImportedSlot fixture;
+  ConfigureQualifiedNoNlqDolbyVision(fixture.request);
+  fixture.request.source.encoding = {AVCOL_PRI_UNSPECIFIED, AVCOL_TRC_UNSPECIFIED,
+                                     AVCOL_SPC_UNSPECIFIED, VideoColorRange::UNKNOWN,
+                                     AVCHROMA_LOC_UNSPECIFIED};
+  ASSERT_TRUE(fixture.request.source.IsStructurallyValid());
+  auto borrowed = fixture.Borrow();
+  ASSERT_TRUE(borrowed.IsAccepted());
+
+  const auto result =
+      CLibplaceboSourceFrameBuilder{}.BuildPrimary({std::move(*borrowed.borrow), &fixture.request});
+
+  ASSERT_TRUE(result.IsSuccess());
+  ASSERT_EQ(result.prepared->Frames().size(), 1U);
+  const auto& frame = result.prepared->Frames().front().Frame();
+  EXPECT_EQ(frame.repr.sys, PL_COLOR_SYSTEM_DOLBYVISION);
+  ASSERT_NE(frame.repr.dovi, nullptr);
+  EXPECT_FALSE(frame.repr.dovi->nlq_active);
+  EXPECT_EQ(frame.enhancement_layer, nullptr);
+  EXPECT_EQ(frame.color.transfer, PL_COLOR_TRC_PQ);
+  EXPECT_EQ(frame.color.primaries, PL_COLOR_PRIM_BT_2020);
+}
+
 TEST(LibplaceboSourceFrameBuilderTest, Profile7MelBuildsQualifiedDolbyVisionDescription)
 {
   ImportedSlot fixture;

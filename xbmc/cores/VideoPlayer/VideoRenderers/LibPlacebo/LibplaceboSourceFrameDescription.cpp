@@ -360,15 +360,34 @@ LibplaceboSourceFrameDescriptionStatus PopulateLibplaceboSourceFrameDescription(
       request.source.layout.packing.bitShift != importedLayout.bitShift)
     return LibplaceboSourceFrameDescriptionStatus::INVALID_LAYOUT;
 
-  // S04 deliberately does not reinterpret unspecified DV transfer as SDR.
+  // A qualified Dolby Vision reshape constructs the authoritative libplacebo
+  // representation below. In particular, Profile 5 commonly carries no
+  // container colour triplet, so its unspecified transfer must not be
+  // reinterpreted as SDR or rejected before PopulateLibplaceboDolbyVisionDescription
+  // installs the DOVI/PQ representation. Every reshape qualification gate is
+  // still re-checked by that mapper.
+  const bool qualifiedDolbyVisionReshape =
+      IsDolbyVision(request.source.classification) && IsDolbyVisionReshapeRequested(request) &&
+      (IsS083DolbyVisionProcessingAdmitted(request) ||
+       IsS084DolbyVisionFelProcessingAdmitted(request));
   if (IsDolbyVision(request.source.classification) &&
-      request.source.encoding.transfer == AVCOL_TRC_UNSPECIFIED)
+      request.source.encoding.transfer == AVCOL_TRC_UNSPECIFIED &&
+      !qualifiedDolbyVisionReshape)
   {
     if (IsS084DolbyVisionFelProcessingAdmitted(request))
       CLog::LogF(LOGERROR,
                  "STAGE5-FEL source-frame rejected predicate=DV_TRANSFER_UNSPECIFIED classification={}",
                  KODI::VIDEO::ToString(request.source.classification));
     return LibplaceboSourceFrameDescriptionStatus::INVALID_SOURCE_COLOR;
+  }
+  if (qualifiedDolbyVisionReshape &&
+      request.source.encoding.transfer == AVCOL_TRC_UNSPECIFIED)
+  {
+    CLog::LogF(LOGDEBUG,
+               "STAGE5-DOVI source-frame container-colour overridden classification={} profile={} "
+               "inputTransfer=UNSPECIFIED reshape=AUTHORITATIVE",
+               KODI::VIDEO::ToString(request.source.classification),
+               request.source.dolbyVision ? request.source.dolbyVision->profile : 0);
   }
 
   frame.repr.sys = AvToPlColorSystem(request.source.encoding.matrix);

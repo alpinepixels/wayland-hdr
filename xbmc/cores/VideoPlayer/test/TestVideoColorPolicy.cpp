@@ -773,6 +773,22 @@ TEST(TestVideoColorPolicy, Profile5RequiresUsableRpuAndMandatoryReshape)
   EXPECT_EQ(result.processing.fallback.mode, VideoColorFallbackMode::NONE);
 }
 
+TEST(TestVideoColorPolicy, Profile5QualifiedReshapeDoesNotRequireContainerColourTriplet)
+{
+  auto source = Source(VideoSourceClassification::DOLBY_VISION_PROFILE_5);
+  source.encoding = {AVCOL_PRI_UNSPECIFIED, AVCOL_TRC_UNSPECIFIED, AVCOL_SPC_UNSPECIFIED,
+                     VideoColorRange::UNKNOWN, AVCHROMA_LOC_UNSPECIFIED};
+  ASSERT_TRUE(source.IsStructurallyValid());
+
+  const auto result = Resolve(source);
+  EXPECT_EQ(result.disposition, PolicyDisposition::SUPPORTED);
+  EXPECT_EQ(result.execution, ColorExecutionDisposition::QUALIFIED);
+  EXPECT_EQ(result.processing.path, ProcessingPath::COLOR_PROCESSOR);
+  EXPECT_EQ(result.processing.dolbyVisionReshape, DolbyVisionReshapeMode::REQUIRED);
+  EXPECT_EQ(result.processing.dynamicMetadata, DynamicMetadataMode::PROCESS);
+  EXPECT_EQ(result.desiredOutput.encoding, OutputEncoding::PQ_BT2020);
+}
+
 TEST(TestVideoColorPolicy, Profile5NativePathIsExplicit)
 {
   auto source = Source(VideoSourceClassification::DOLBY_VISION_PROFILE_5);
