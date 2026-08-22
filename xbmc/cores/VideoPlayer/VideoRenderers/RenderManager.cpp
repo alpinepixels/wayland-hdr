@@ -8598,6 +8598,53 @@ bool CRenderManager::IsSlotTransitionAllowed(RenderSlotState from, RenderSlotSta
   return false;
 }
 
+void CRenderManager::InsertQueuedPresentationInTimingOrder(const PresentationFrame& frame)
+{
+  // m_presentlock protects the queue and the slot registry. A decoded output
+  // retains its immutable VideoPictureIdentity and RenderFrameHandle; this
+  // boundary orders only presentation timing. In particular, it does not use
+  // PTS to associate, replace, or manufacture frame ownership.
+  const bool reverse = m_dvdClock.GetTimingSnapshot().playbackSpeed < 0.0;
+  auto insertion = m_queued.end();
+
+  for (auto queued = m_queued.begin(); queued != m_queued.end(); ++queued)
+  {
+    const auto existing = GetSlotPresentation(*queued, RenderSlotState::QUEUED);
+    if (!existing)
+    {
+      CLog::LogF(LOGERROR,
+                 "SLOTREGISTRY queue-order insertion found invalid queued handle={} incoming={} "
+                 "identity={}:{}:{}",
+                 queued->ToString(), frame.handle.ToString(), frame.identity.epoch,
+                 frame.identity.sequence, frame.identity.timelineGeneration);
+      // Preserve the existing queue unchanged rather than inferring an owner
+      // from a malformed entry. The scheduler will retain its fail-closed
+      // INVALID_QUEUE_ORDER protection for this independent invariant breach.
+      m_queued.push_back(frame.handle);
+      return;
+    }
+
+    const bool precedes = reverse ? frame.pts > existing->pts : frame.pts < existing->pts;
+    if (precedes)
+    {
+      insertion = queued;
+      CLog::LogF(LOGDEBUG,
+                 "SCHEDULER-ORDER queued-reordered handle={} identity={}:{}:{} pts={} "
+                 "beforeHandle={} beforeIdentity={}:{}:{} beforePts={} direction={}",
+                 frame.handle.ToString(), frame.identity.epoch, frame.identity.sequence,
+                 frame.identity.timelineGeneration, frame.pts, existing->handle.ToString(),
+                 existing->identity.epoch, existing->identity.sequence,
+                 existing->identity.timelineGeneration, existing->pts,
+                 reverse ? "REVERSE" : "FORWARD");
+      break;
+    }
+  }
+
+  // Equal presentation timestamps retain decoder-output order. This keeps the
+  // queue deterministic without assigning identity from timing information.
+  m_queued.insert(insertion, frame.handle);
+}
+
 void CRenderManager::CommitSlotTransition(const PresentationFrame& frame,
                                                 RenderSlotState next)
 {
@@ -8654,7 +8701,7 @@ void CRenderManager::CommitSlotTransition(const PresentationFrame& frame,
   {
     case RenderSlotState::QUEUED:
       eraseQueued();
-      m_queued.push_back(handle);
+      InsertQueuedPresentationInTimingOrder(frame);
       if (m_current == handle)
         m_current = RenderFrameHandle::ReservedPresentation();
       if (m_past == handle)

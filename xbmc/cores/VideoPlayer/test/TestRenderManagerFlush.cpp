@@ -1225,6 +1225,29 @@ public:
     manager.m_queued.push_back(frame.handle);
   }
 
+  static int CommitQueued(CRenderManager& manager,
+                           const CRenderManager::PresentationFrame& frame)
+  {
+    std::unique_lock lock(manager.m_presentlock);
+    return static_cast<int>(manager.TransitionSlot(
+        frame, CRenderManager::RenderSlotState::SUBMITTING,
+        CRenderManager::RenderSlotState::QUEUED,
+        CRenderManager::RenderSlotTransitionReason::SUBMISSION_ACCEPTED));
+  }
+
+  static std::vector<RenderFrameHandle> QueuedHandles(const CRenderManager& manager)
+  {
+    std::unique_lock lock(manager.m_presentlock);
+    return {manager.m_queued.begin(), manager.m_queued.end()};
+  }
+
+  static std::optional<CRenderManager::PresentationFrame> QueuedPresentation(
+      const CRenderManager& manager, const RenderFrameHandle& handle)
+  {
+    std::unique_lock lock(manager.m_presentlock);
+    return manager.GetSlotPresentation(handle, CRenderManager::RenderSlotState::QUEUED);
+  }
+
   static void Apply(CRenderManager& manager,
                     const RenderFlushRequest& request,
                     const RendererFlushResult& result)
@@ -1537,6 +1560,11 @@ public:
   static int NoAction()
   {
     return static_cast<int>(CRenderManager::SchedulerApplicationResult::NO_ACTION);
+  }
+
+  static int TransitionSuccess()
+  {
+    return static_cast<int>(CRenderManager::RenderSlotTransitionResult::SUCCESS);
   }
 
   static int StaleTiming()
@@ -2672,7 +2700,14 @@ TEST(TestRenderManagerOwnershipTransaction, RandomizedRegistryMatchesReferenceMo
     model.states[index] = next;
 
     if (next == CTestRenderManagerFlushAccess::QueuedState())
-      model.queued.push_back(handle);
+    {
+      const double pts = frames[index]->pts;
+      const auto insertion = std::find_if(
+          model.queued.begin(), model.queued.end(), [&](const RenderFrameHandle& queuedHandle) {
+            return pts < frames[queuedHandle.index]->pts;
+          });
+      model.queued.insert(insertion, handle);
+    }
     else if (next == CTestRenderManagerFlushAccess::CurrentState())
       model.current = handle;
     else if (next == CTestRenderManagerFlushAccess::PastState())
@@ -6909,6 +6944,55 @@ TEST(TestRenderManagerFrameAdvance, RetryOfSameAdvanceSequenceIsSuppressed)
 
   EXPECT_TRUE(CTestRenderManagerFlushAccess::PausedPresentationSatisfied(
       manager, current.identity, CRenderManager::PresentationRequestType::FRAME_ADVANCE));
+}
+
+TEST(TestRenderManagerQueueAdmission, ReorderedDecoderOutputIsQueuedByPresentationTime)
+{
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 6);
+
+  // This is the ownership shape observed with the DV8.4 HLG VAAPI stream:
+  // the decoder returns a later PTS before an earlier one. Frame identity and
+  // its reserved slot generation remain exactly as produced; only the queue's
+  // presentation order changes.
+  const auto frame22 = CTestRenderManagerFlushAccess::MakeFrame(2, 22, -516666.0);
+  const auto frame23 = CTestRenderManagerFlushAccess::MakeFrame(3, 23, -500000.0);
+  const auto frame24 = CTestRenderManagerFlushAccess::MakeFrame(4, 24, 0.0);
+  const auto frame25 = CTestRenderManagerFlushAccess::MakeFrame(5, 25, -533333.0);
+
+  for (const auto& frame : {frame22, frame23, frame24, frame25})
+  {
+    CTestRenderManagerFlushAccess::SetSubmitting(manager, frame);
+    EXPECT_EQ(CTestRenderManagerFlushAccess::CommitQueued(manager, frame),
+              CTestRenderManagerFlushAccess::TransitionSuccess());
+  }
+
+  const auto queued = CTestRenderManagerFlushAccess::QueuedHandles(manager);
+  ASSERT_EQ(queued.size(), 4U);
+  EXPECT_EQ(queued[0], frame25.handle);
+  EXPECT_EQ(queued[1], frame22.handle);
+  EXPECT_EQ(queued[2], frame23.handle);
+  EXPECT_EQ(queued[3], frame24.handle);
+
+  const auto snapshot = CTestRenderManagerFlushAccess::SchedulerSnapshot(manager);
+  ASSERT_TRUE(snapshot.has_value());
+  const auto decision = KODI::VIDEO::EvaluatePresentation(*snapshot);
+  EXPECT_NE(decision.type, KODI::VIDEO::PresentationDecisionType::INVALID_INPUT);
+  EXPECT_NE(decision.reason, KODI::VIDEO::PresentationDecisionReason::INVALID_QUEUE_ORDER);
+
+  for (const auto& frame : {frame22, frame23, frame24, frame25})
+  {
+    const auto queuedPresentation =
+        CTestRenderManagerFlushAccess::QueuedPresentation(manager, frame.handle);
+    ASSERT_TRUE(queuedPresentation.has_value());
+    EXPECT_EQ(queuedPresentation->handle, frame.handle);
+    EXPECT_EQ(queuedPresentation->identity.epoch, frame.identity.epoch);
+    EXPECT_EQ(queuedPresentation->identity.sequence, frame.identity.sequence);
+    EXPECT_EQ(queuedPresentation->identity.timelineGeneration,
+              frame.identity.timelineGeneration);
+  }
 }
 
 TEST(TestRenderManagerSchedulerBoundary, UnchangedSnapshotAppliesExactlyOnce)

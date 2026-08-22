@@ -1076,6 +1076,10 @@ protected:
       RenderSlotState expected,
       RenderSlotState next,
       RenderSlotTransitionReason reason) const;
+  // The scheduler consumes queued presentations in media-time order. Decoder
+  // output identity remains immutable; this orders only their presentation
+  // timing when a hardware decoder releases reordered outputs.
+  void InsertQueuedPresentationInTimingOrder(const PresentationFrame& frame);
   void CommitSlotTransition(const PresentationFrame& frame, RenderSlotState next);
   void CommitSlotRetirement(const PresentationFrame& frame, RendererRetirementReason reason);
   RenderSlotTransitionResult TransitionSlot(const PresentationFrame& frame,
