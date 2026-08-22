@@ -445,6 +445,18 @@ set_target_properties(lib${APP_NAME_LC} PROPERTIES PREFIX "")
 # Other files (IDE)
 set(OTHER_FILES cmake/README.md)
 
+# External FFmpeg is linked through imported STATIC targets, so CMake cannot
+# infer its shared-library directory for final executables. Apply the RPATH at
+# the executable boundary to keep build and installed binaries runnable.
+function(add_external_ffmpeg_runtime_rpath target)
+  if(UNIX AND FFMPEG_PATH)
+    set(_ffmpeg_runtime_library_dir "${FFMPEG_PATH}/lib")
+    set_property(TARGET ${target} PROPERTY BUILD_RPATH "${_ffmpeg_runtime_library_dir}")
+    set_property(TARGET ${target} PROPERTY INSTALL_RPATH "${_ffmpeg_runtime_library_dir}")
+    set_property(TARGET ${target} PROPERTY BUILD_WITH_INSTALL_RPATH TRUE)
+  endif()
+endfunction()
+
 # Subdirs
 foreach(CORE_PLATFORM_LC ${CORE_PLATFORM_NAME_LC})
   core_add_subdirs_from_filelist(${CMAKE_SOURCE_DIR}/cmake/treedata/common/${CORE_PLATFORM_LC}/*.txt
@@ -474,6 +486,7 @@ if(NOT CORE_SYSTEM_NAME STREQUAL android)
   endif()
   add_executable(${APP_NAME_LC} ${CORE_MAIN_SOURCE} "${RESOURCES}" ${OTHER_FILES})
   set_target_properties(${APP_NAME_LC} PROPERTIES ENABLE_EXPORTS ON)
+  add_external_ffmpeg_runtime_rpath(${APP_NAME_LC})
 else()
   set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -Wl,--no-undefined")
   add_library(${APP_NAME_LC} SHARED ${CORE_MAIN_SOURCE} "${RESOURCES}" ${OTHER_FILES})
@@ -583,6 +596,7 @@ if(HOST_CAN_EXECUTE_TARGET AND ENABLE_TESTING)
 
   copy_files_from_filelist_to_buildtree(${CMAKE_SOURCE_DIR}/cmake/installdata/test-reference-data.txt NO_INSTALL)
   add_executable(${APP_NAME_LC}-test EXCLUDE_FROM_ALL ${CMAKE_SOURCE_DIR}/xbmc/test/xbmc-test.cpp ${test_sources})
+  add_external_ffmpeg_runtime_rpath(${APP_NAME_LC}-test)
 
   set_target_properties(PROPERTIES ENABLE_EXPORTS ON)
 
