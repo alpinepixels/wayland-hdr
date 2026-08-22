@@ -8,13 +8,16 @@
 
 #pragma once
 
+#include "cores/VideoPlayer/VideoLifecycleTransitionReason.h"
 #include "cores/VideoPlayer/VideoExecutionScanState.h"
 
 #include "DVDResource.h"
 #include "cores/VideoPlayer/Buffers/VideoBuffer.h"
 #include "cores/VideoPlayer/Interface/DemuxPacket.h"
+#include "cores/VideoPlayer/DVDCodecs/Video/LayeredVideoContribution.h"
 #include "cores/VideoPlayer/DVDCodecs/Video/SourceContributorIdentity.h"
 #include "cores/VideoPlayer/DVDCodecs/Video/VideoFrameIdentity.h"
+#include "cores/VideoPlayer/SecondaryVideoContributor.h"
 #include "cores/VideoPlayer/Process/ProcessInfo.h"
 #include "cores/VideoPlayer/VideoColorState.h"
 #include "cores/VideoPlayer/VideoSourceQualification.h"
@@ -27,6 +30,8 @@ extern "C" {
 
 #include <cstdint>
 #include <map>
+#include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -57,6 +62,13 @@ public:
   VideoPictureIdentity identity;
   SourceContributorIdentity sourceContributorIdentity;
   uint64_t sourcePacketSequence{0};
+  // Optional external association value. It records source authority only and
+  // grants no enhancement, presentation, renderer, or resource ownership.
+  std::optional<LayeredContributionAssociation> layeredContribution;
+  // Optional exact packed-source enhancement contributor. This owns only the
+  // decoded secondary AVFrame lifetime; it grants neither presentation nor
+  // renderer-resource ownership and is never selected by timestamp.
+  std::shared_ptr<const SecondaryVideoContributorFrame> enhancementContributor;
   KODI::VIDEO::VideoSourceColorState sourceColorState;
   KODI::VIDEO::VideoSourceScanState sourceScanState;
   KODI::VIDEO::VideoExecutionScanState executionScanState{};
@@ -178,8 +190,18 @@ public:
    * returns true if the packet was consumed or if resubmitting it is useless
    */
   virtual bool AddData(const DemuxPacket &packet) = 0;
-  virtual void SetPictureEpoch(uint32_t epoch) {}
-  virtual void SetSourceContributorTimeline(uint64_t timelineGeneration) {}
+  virtual void SetPictureEpoch(
+      uint32_t epoch,
+      KODI::VIDEO::VideoLifecycleTransitionReason reason =
+          KODI::VIDEO::VideoLifecycleTransitionReason::UNKNOWN)
+  {
+  }
+  virtual void SetSourceContributorTimeline(
+      uint64_t timelineGeneration,
+      KODI::VIDEO::VideoLifecycleTransitionReason reason =
+          KODI::VIDEO::VideoLifecycleTransitionReason::UNKNOWN)
+  {
+  }
 
   /**
    * Reset the decoder.

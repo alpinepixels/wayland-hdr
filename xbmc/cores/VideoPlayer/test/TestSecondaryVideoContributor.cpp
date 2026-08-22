@@ -81,6 +81,19 @@ TEST(TestSecondaryVideoContributor, MailboxPreservesIdentityWithoutPresentationO
   EXPECT_FALSE(mailbox.HasPendingContributor());
 }
 
+TEST(TestSecondaryVideoContributor, ExactAvailabilityDoesNotTransferOwnership)
+{
+  ReleaseProbe probe;
+  SecondaryVideoContributorMailbox mailbox{9};
+  ASSERT_EQ(mailbox.Offer(MakeContributor(probe, {102, 9})),
+            SecondaryVideoContributorMailboxOfferResult::ACCEPTED);
+
+  EXPECT_TRUE(mailbox.HasExact({102, 9}));
+  EXPECT_FALSE(mailbox.HasExact({103, 9}));
+  EXPECT_TRUE(mailbox.HasPendingContributor());
+  EXPECT_FALSE(probe.released);
+}
+
 TEST(TestSecondaryVideoContributor, MailboxRejectsStaleTimelineWithoutTakingOwnership)
 {
   ReleaseProbe probe;
@@ -91,14 +104,71 @@ TEST(TestSecondaryVideoContributor, MailboxRejectsStaleTimelineWithoutTakingOwne
   EXPECT_TRUE(probe.released);
 }
 
+TEST(TestSecondaryVideoContributor, MailboxOfferDiagnosticNamesAreStable)
+{
+  EXPECT_STREQ(SecondaryVideoContributorMailboxOfferResultName(
+                   SecondaryVideoContributorMailboxOfferResult::ACCEPTED),
+               "accepted");
+  EXPECT_STREQ(SecondaryVideoContributorMailboxOfferResultName(
+                   SecondaryVideoContributorMailboxOfferResult::INVALID_CONTRIBUTOR),
+               "invalid-contributor");
+  EXPECT_STREQ(SecondaryVideoContributorMailboxOfferResultName(
+                   SecondaryVideoContributorMailboxOfferResult::STALE_TIMELINE),
+               "stale-timeline");
+  EXPECT_STREQ(SecondaryVideoContributorMailboxOfferResultName(
+                   SecondaryVideoContributorMailboxOfferResult::OCCUPIED),
+               "occupied");
+}
+
 TEST(TestSecondaryVideoContributor, TimelineInvalidationReleasesPendingContributor)
 {
-  ReleaseProbe probe;
+  ReleaseProbe firstProbe;
+  ReleaseProbe secondProbe;
   SecondaryVideoContributorMailbox mailbox{11};
-  EXPECT_EQ(mailbox.Offer(MakeContributor(probe, {104, 11})),
+  EXPECT_EQ(mailbox.Offer(MakeContributor(firstProbe, {104, 11})),
+            SecondaryVideoContributorMailboxOfferResult::ACCEPTED);
+  EXPECT_EQ(mailbox.Offer(MakeContributor(secondProbe, {105, 11})),
             SecondaryVideoContributorMailboxOfferResult::ACCEPTED);
   EXPECT_EQ(mailbox.SetActiveTimelineGeneration(12),
             SecondaryVideoContributorMailboxTimelineResult::APPLIED);
   EXPECT_FALSE(mailbox.HasPendingContributor());
-  EXPECT_TRUE(probe.released);
+  EXPECT_TRUE(firstProbe.released);
+  EXPECT_TRUE(secondProbe.released);
+}
+
+TEST(TestSecondaryVideoContributor, ExactTakeRejectsMismatchAndPreservesPendingContributor)
+{
+  ReleaseProbe probe;
+  SecondaryVideoContributorMailbox mailbox{13};
+  EXPECT_EQ(mailbox.Offer(MakeContributor(probe, {105, 13})),
+            SecondaryVideoContributorMailboxOfferResult::ACCEPTED);
+
+  EXPECT_FALSE(mailbox.TakeExact({106, 13}));
+  EXPECT_TRUE(mailbox.HasPendingContributor());
+
+  auto exact = mailbox.TakeExact({105, 13});
+  ASSERT_TRUE(exact);
+  EXPECT_EQ(exact->GetIdentity(), SourceContributorIdentity({105, 13}));
+  EXPECT_FALSE(mailbox.HasPendingContributor());
+}
+
+TEST(TestSecondaryVideoContributor, ExactTakeToleratesSecondaryDecodeReordering)
+{
+  ReleaseProbe firstProbe;
+  ReleaseProbe secondProbe;
+  SecondaryVideoContributorMailbox mailbox{14};
+  EXPECT_EQ(mailbox.Offer(MakeContributor(firstProbe, {106, 14})),
+            SecondaryVideoContributorMailboxOfferResult::ACCEPTED);
+  EXPECT_EQ(mailbox.Offer(MakeContributor(secondProbe, {107, 14})),
+            SecondaryVideoContributorMailboxOfferResult::ACCEPTED);
+
+  auto second = mailbox.TakeExact({107, 14});
+  ASSERT_TRUE(second);
+  EXPECT_EQ(second->GetIdentity(), SourceContributorIdentity({107, 14}));
+  EXPECT_TRUE(mailbox.HasPendingContributor());
+
+  auto first = mailbox.TakeExact({106, 14});
+  ASSERT_TRUE(first);
+  EXPECT_EQ(first->GetIdentity(), SourceContributorIdentity({106, 14}));
+  EXPECT_FALSE(mailbox.HasPendingContributor());
 }

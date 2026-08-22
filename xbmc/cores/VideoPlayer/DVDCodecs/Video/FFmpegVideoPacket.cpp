@@ -11,11 +11,24 @@
 
 #include <cstring>
 
-MakeOwnedFFmpegVideoPacketResult MakeOwnedFFmpegVideoPacket(const DemuxPacket& source,
-                                                             uint32_t decoderEpoch)
+MakeOwnedFFmpegVideoPacketResult MakeOwnedFFmpegVideoPacket(
+    const DemuxPacket& source,
+    uint32_t decoderEpoch,
+    const std::optional<LayeredContributionAssociation>& layeredAssociation)
 {
   if (source.iSize < 0 || (source.iSize > 0 && source.pData == nullptr) ||
       source.iSideDataElems < 0 || (source.iSideDataElems > 0 && source.pSideData == nullptr))
+  {
+    return {MakeOwnedFFmpegVideoPacketStatus::INVALID_INPUT, nullptr};
+  }
+
+  const SourceContributorIdentity contributor{source.m_packetSequence, source.m_timelineGeneration};
+  if (layeredAssociation &&
+      (ValidateLayeredContributionAssociation(*layeredAssociation, layeredAssociation->primary,
+                                              source.m_timelineGeneration) !=
+           LayeredContributionAssociationValidation::ACCEPTED ||
+       (contributor != layeredAssociation->primary &&
+        contributor != layeredAssociation->enhancement)))
   {
     return {MakeOwnedFFmpegVideoPacketStatus::INVALID_INPUT, nullptr};
   }
@@ -50,8 +63,15 @@ MakeOwnedFFmpegVideoPacketResult MakeOwnedFFmpegVideoPacket(const DemuxPacket& s
   if (!packet->opaque_ref)
     return {MakeOwnedFFmpegVideoPacketStatus::ALLOCATION_FAILED, nullptr};
 
-  *reinterpret_cast<FFmpegVideoPacketProvenance*>(packet->opaque_ref->data) = {
-      {source.m_packetSequence, source.m_timelineGeneration}, decoderEpoch};
+  FFmpegVideoPacketProvenance provenance{
+      contributor, decoderEpoch, FFmpegVideoPacketProvenance::LayeredAssociationState::NONE, {}};
+  if (layeredAssociation)
+  {
+    provenance.layeredAssociationState =
+        FFmpegVideoPacketProvenance::LayeredAssociationState::PRESENT;
+    provenance.layeredAssociation = *layeredAssociation;
+  }
+  *reinterpret_cast<FFmpegVideoPacketProvenance*>(packet->opaque_ref->data) = provenance;
 #endif
 
   packet->dts = source.dts == DVD_NOPTS_VALUE

@@ -30,7 +30,12 @@ enum class SourceImportCapability
 enum class DolbyVisionProcessingCapability
 {
   NONE,
-  SINGLE_LAYER_NO_RESIDUAL,
+  // Parses and applies the base-layer Dolby Vision reshape only. It cannot
+  // consume a residual enhancement layer.
+  RESHAPE_ONLY,
+  // Can execute an exact, separately retained enhancement-layer residual.
+  // This is not a statement that a particular source has qualified one.
+  RESIDUAL_FEL,
   NATIVE_PLATFORM,
 };
 
@@ -338,9 +343,6 @@ struct RendererColorCapabilities
   uint64_t generation{0};
   SourceImportCapability sourceImport{SourceImportCapability::UNSUPPORTED};
   DolbyVisionProcessingCapability dolbyVision{DolbyVisionProcessingCapability::NONE};
-  // This refines the parsed single-layer/no-residual reshape capability. A
-  // source reshape may require NLQ independently of its layer/residual facts.
-  bool dolbyVisionNlqReshape{false};
   HlgProcessingCapability hlg{HlgProcessingCapability::NONE};
   Hdr10PlusCapability hdr10Plus{Hdr10PlusCapability::NONE};
   bool pqToneMapping{false};

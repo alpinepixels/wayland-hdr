@@ -38,6 +38,8 @@ void VideoPicture::ResetFrameMetadata()
   identity.Reset();
   sourceContributorIdentity.Reset();
   sourcePacketSequence = 0;
+  layeredContribution.reset();
+  enhancementContributor.reset();
   sourceColorState.Reset();
   sourceScanState = {};
   executionScanState = {};

@@ -6,10 +6,50 @@
  */
 
 #include "cores/VideoPlayer/DVDCodecs/Video/FFmpegVideoPacket.h"
+#include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.h"
 
 #include <array>
 
+extern "C"
+{
+#include <libavutil/frame.h>
+}
+
 #include <gtest/gtest.h>
+
+namespace
+{
+constexpr SourceContributorIdentity PRIMARY{91, 14};
+constexpr SourceContributorIdentity ENHANCEMENT{92, 14};
+
+constexpr LayeredContributionAssociation ExternalAssociation()
+{
+  return {{5, 19},
+          14,
+          LayeredContributionFormat::LCEVC,
+          LayeredContributionAuthority::CONTAINER_DEMUX,
+          PRIMARY,
+          ENHANCEMENT};
+}
+} // unnamed namespace
+
+TEST(TestFFmpegVideoPacket, PackedProfile7SoftwarePrimaryProbeIsExplicitAndProfileScoped)
+{
+  CDVDStreamInfo profile7;
+  profile7.codec = AV_CODEC_ID_HEVC;
+  profile7.dovi.dv_profile = 7;
+
+  EXPECT_TRUE(CDVDVideoCodecFFmpeg::ShouldForcePackedP7SoftwarePrimary(profile7, true));
+  EXPECT_FALSE(CDVDVideoCodecFFmpeg::ShouldForcePackedP7SoftwarePrimary(profile7, false));
+
+  CDVDStreamInfo profile8{profile7};
+  profile8.dovi.dv_profile = 8;
+  EXPECT_FALSE(CDVDVideoCodecFFmpeg::ShouldForcePackedP7SoftwarePrimary(profile8, true));
+
+  CDVDStreamInfo nonHevc{profile7};
+  nonHevc.codec = AV_CODEC_ID_H264;
+  EXPECT_FALSE(CDVDVideoCodecFFmpeg::ShouldForcePackedP7SoftwarePrimary(nonHevc, true));
+}
 
 TEST(TestFFmpegVideoPacket, OwnsPayloadSideDataAndContributorProvenance)
 {
@@ -56,6 +96,71 @@ TEST(TestFFmpegVideoPacket, OwnsPayloadSideDataAndContributorProvenance)
   EXPECT_EQ(provenance->contributor, expectedContributor);
   EXPECT_EQ(provenance->decoderEpoch, 8U);
 #endif
+}
+
+TEST(TestFFmpegVideoPacket, PreservesValidatedExternalAssociationInOwnedProvenance)
+{
+  std::array<uint8_t, 1> payload{1};
+  DemuxPacket source;
+  source.pData = payload.data();
+  source.iSize = payload.size();
+  source.m_packetSequence = PRIMARY.packetSequence;
+  source.m_timelineGeneration = PRIMARY.timelineGeneration;
+
+  MakeOwnedFFmpegVideoPacketResult result =
+      MakeOwnedFFmpegVideoPacket(source, 9, ExternalAssociation());
+  ASSERT_TRUE(result.IsSuccess());
+
+#if LIBAVCODEC_VERSION_MAJOR >= 60
+  const auto* provenance = GetFFmpegVideoPacketProvenance(result.packet->opaque_ref);
+  ASSERT_NE(provenance, nullptr);
+  EXPECT_TRUE(provenance->HasLayeredAssociation());
+  EXPECT_EQ(provenance->layeredAssociation, ExternalAssociation());
+
+  AVFrame* frame = av_frame_alloc();
+  ASSERT_NE(frame, nullptr);
+  frame->opaque_ref = av_buffer_ref(result.packet->opaque_ref);
+  ASSERT_NE(frame->opaque_ref, nullptr);
+  const auto* recovered = GetFFmpegVideoPacketProvenance(frame->opaque_ref);
+  ASSERT_NE(recovered, nullptr);
+  EXPECT_TRUE(recovered->HasLayeredAssociation());
+  EXPECT_EQ(recovered->layeredAssociation, ExternalAssociation());
+  av_frame_free(&frame);
+#endif
+}
+
+TEST(TestFFmpegVideoPacket, MissingExternalAssociationPreservesPrimaryOnlyProvenance)
+{
+  std::array<uint8_t, 1> payload{1};
+  DemuxPacket source;
+  source.pData = payload.data();
+  source.iSize = payload.size();
+  source.m_packetSequence = PRIMARY.packetSequence;
+  source.m_timelineGeneration = PRIMARY.timelineGeneration;
+
+  MakeOwnedFFmpegVideoPacketResult result = MakeOwnedFFmpegVideoPacket(source, 9);
+  ASSERT_TRUE(result.IsSuccess());
+
+#if LIBAVCODEC_VERSION_MAJOR >= 60
+  const auto* provenance = GetFFmpegVideoPacketProvenance(result.packet->opaque_ref);
+  ASSERT_NE(provenance, nullptr);
+  EXPECT_FALSE(provenance->HasLayeredAssociation());
+#endif
+}
+
+TEST(TestFFmpegVideoPacket, RejectsAssociationThatDoesNotNameTheSourceContributor)
+{
+  std::array<uint8_t, 1> payload{1};
+  DemuxPacket source;
+  source.pData = payload.data();
+  source.iSize = payload.size();
+  source.m_packetSequence = 93;
+  source.m_timelineGeneration = PRIMARY.timelineGeneration;
+
+  const MakeOwnedFFmpegVideoPacketResult result =
+      MakeOwnedFFmpegVideoPacket(source, 9, ExternalAssociation());
+  EXPECT_EQ(result.status, MakeOwnedFFmpegVideoPacketStatus::INVALID_INPUT);
+  EXPECT_FALSE(result.packet);
 }
 
 TEST(TestFFmpegVideoPacket, RejectsInvalidSourceWithoutBorrowing)

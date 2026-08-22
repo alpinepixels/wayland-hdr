@@ -168,11 +168,16 @@ bool ValidateVideoColorRenderRequestTransportFieldAware(
        request.safeFallbackExecution == SafeFallbackExecution::QUALIFIED_PROCESSING &&
        request.processing.path == ProcessingPath::COLOR_PROCESSOR);
 
+  const bool fallbackDoesNotRequestDolbyVisionReshape =
+      request.execution != ColorExecutionDisposition::SAFE_FALLBACK ||
+      (request.processing.dolbyVisionReshape != DolbyVisionReshapeMode::REQUIRED &&
+       request.processing.dolbyVisionReshape != DolbyVisionReshapeMode::OPTIONAL_APPLY);
+
   const bool supportedScanMode =
       request.scanMode == SourceScanMode::PROGRESSIVE ||
       request.scanMode == SourceScanMode::INTERLACED;
 
-  return executionAuthorized && supportedScanMode &&
+  return executionAuthorized && fallbackDoesNotRequestDolbyVisionReshape && supportedScanMode &&
          request.IsGenerationQualified() &&
          request.handle == slotHandle &&
          SameIdentity(request.identity, slotIdentity) &&

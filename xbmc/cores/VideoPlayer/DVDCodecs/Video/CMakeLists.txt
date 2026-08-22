@@ -3,6 +3,8 @@ set(SOURCES AddonVideoCodec.cpp
             DVDVideoCodecFFmpeg.cpp
             FFmpegSecondaryContributorDecoder.cpp
             FFmpegVideoPacket.cpp
+            PackedP7InputAdmissionQueue.cpp
+            PendingPrimaryContributorQueue.cpp
             VideoColorStateFFmpeg.cpp)
 
 set(HEADERS AddonVideoCodec.h
@@ -11,7 +13,10 @@ set(HEADERS AddonVideoCodec.h
             FFmpegSecondaryContributorDecoder.h
             FFmpegVideoPacket.h
             FFmpegVideoPacketProvenance.h
+            PackedP7InputAdmissionQueue.h
+            PendingPrimaryContributorQueue.h
             DVDVideoPP.h
+            LayeredVideoContribution.h
             SourceContributorIdentity.h
             VideoColorStateFFmpeg.h)
 

@@ -324,6 +324,19 @@ bool DolbyVisionReshapeState::IsComplete() const
   return status == DolbyVisionReshapeStatus::COMPLETE && IsStructurallyValid();
 }
 
+bool RequiresDolbyVisionResidualReconstruction(const DolbyVisionReshapeState& state) noexcept
+{
+  if (!state.IsComplete() || !state.hasNlq || state.residualDisabled ||
+      state.coefficientLog2Denominator > 63)
+    return false;
+
+  const uint64_t neutralInputMaximum = UINT64_C(1) << state.coefficientLog2Denominator;
+  return std::any_of(state.nlq.begin(), state.nlq.end(), [neutralInputMaximum](const auto& component) {
+    return component.offset != 0 || component.inputMaximum != neutralInputMaximum ||
+           component.linearDeadzoneSlope != 0 || component.linearDeadzoneThreshold != 0;
+  });
+}
+
 bool DolbyVisionLuminanceState::IsStructurallyValid() const
 {
   if (!present)
@@ -381,8 +394,8 @@ bool VideoSourceColorState::IsStructurallyValid() const
   // and its luminance contract have been captured.
   if (dolbyVisionReshape.IsComplete() &&
       (!dolbyVisionLuminance.present ||
-       dolbyVisionReshape.residualDisabled !=
-           (dolbyVision->residualRequirement == DolbyVisionResidualRequirement::NONE)))
+       RequiresDolbyVisionResidualReconstruction(dolbyVisionReshape) !=
+           (dolbyVision->residualRequirement == DolbyVisionResidualRequirement::REQUIRED)))
     return false;
 
   if (dolbyVision &&

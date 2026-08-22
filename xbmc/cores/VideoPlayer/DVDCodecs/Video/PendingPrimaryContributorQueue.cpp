@@ -1,0 +1,112 @@
+/*
+ *  Copyright (C) 2026 Team Kodi
+ *  This file is part of Kodi - https://kodi.tv
+ *
+ *  SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#include "PendingPrimaryContributorQueue.h"
+
+PendingPrimaryContributorQueue::RetainResult PendingPrimaryContributorQueue::Retain(
+    const VideoPicture& picture,
+    bool requiresExactContributor)
+{
+  if (!picture.sourceContributorIdentity.IsValid())
+    return RetainResult::INVALID_PRIMARY;
+  if (picture.sourceContributorIdentity.timelineGeneration != m_activeTimelineGeneration)
+    return RetainResult::STALE_TIMELINE;
+  if (IsAtCapacity())
+    return RetainResult::CAPACITY_EXHAUSTED;
+
+  m_pending.emplace_back();
+  PendingPrimary& retained = m_pending.back();
+  retained.picture.CopyRef(picture);
+  retained.requiresExactContributor = requiresExactContributor;
+  return RetainResult::RETAINED;
+}
+
+PendingPrimaryContributorQueue::CompleteResult PendingPrimaryContributorQueue::CompleteOldest(
+    SecondaryVideoContributorMailbox& mailbox,
+    VideoPicture& completed,
+    const std::optional<LayeredRecoveryFact>& recoveryFact,
+    LayeredRecoveryState layeredRecoveryState)
+{
+  if (m_pending.empty())
+    return CompleteResult::EMPTY;
+
+  PendingPrimary& oldest = m_pending.front();
+  const SourceContributorIdentity identity = oldest.picture.sourceContributorIdentity;
+  if (!identity.IsValid() || identity.timelineGeneration != m_activeTimelineGeneration ||
+      mailbox.GetActiveTimelineGeneration() != m_activeTimelineGeneration)
+  {
+    oldest.picture.Reset();
+    m_pending.pop_front();
+    return CompleteResult::STALE_PRIMARY_DISCARDED;
+  }
+
+  if (oldest.requiresExactContributor && !oldest.picture.enhancementContributor)
+  {
+    auto enhancement = mailbox.TakeExact(identity);
+    if (!enhancement)
+    {
+      const bool unresolvedNonRecoverable =
+          layeredRecoveryState == LayeredRecoveryState::UNRESOLVED && recoveryFact &&
+          recoveryFact->qualification == LayeredRecoveryQualification::NOT_RECOVERY_ELIGIBLE;
+      const bool craLeadingRaslUnavailable =
+          layeredRecoveryState == LayeredRecoveryState::CRA_LEADING_PICTURES && recoveryFact &&
+          recoveryFact->qualification == LayeredRecoveryQualification::NOT_RECOVERY_ELIGIBLE &&
+          IsHevcRaslVcl(recoveryFact->firstVclNalType);
+      if ((unresolvedNonRecoverable || craLeadingRaslUnavailable) &&
+          recoveryFact->IsValidFor(identity, oldest.picture.identity.epoch))
+      {
+        oldest.picture.Reset();
+        m_pending.pop_front();
+        return CompleteResult::SECONDARY_RECOVERY_UNAVAILABLE;
+      }
+      return CompleteResult::WAITING_FOR_EXACT_CONTRIBUTOR;
+    }
+
+    if (!enhancement->IsValid() || enhancement->GetIdentity() != identity ||
+        enhancement->GetIdentity().timelineGeneration != m_activeTimelineGeneration)
+    {
+      oldest.picture.Reset();
+      m_pending.pop_front();
+      return CompleteResult::STALE_PRIMARY_DISCARDED;
+    }
+
+    oldest.picture.enhancementContributor =
+        std::make_shared<SecondaryVideoContributorFrame>(std::move(*enhancement));
+  }
+
+  if (oldest.requiresExactContributor &&
+      (!oldest.picture.enhancementContributor ||
+       !oldest.picture.enhancementContributor->IsValid() ||
+       oldest.picture.enhancementContributor->GetIdentity() != identity ||
+       oldest.picture.enhancementContributor->GetIdentity().timelineGeneration !=
+           m_activeTimelineGeneration))
+  {
+    oldest.picture.Reset();
+    m_pending.pop_front();
+    return CompleteResult::STALE_PRIMARY_DISCARDED;
+  }
+
+  completed.CopyRef(oldest.picture);
+  oldest.picture.Reset();
+  m_pending.pop_front();
+  return CompleteResult::COMPLETED;
+}
+
+std::vector<SourceContributorIdentity> PendingPrimaryContributorQueue::Invalidate(
+    uint64_t activeTimelineGeneration)
+{
+  std::vector<SourceContributorIdentity> invalidated;
+  invalidated.reserve(m_pending.size());
+  for (auto& pending : m_pending)
+  {
+    invalidated.emplace_back(pending.picture.sourceContributorIdentity);
+    pending.picture.Reset();
+  }
+  m_pending.clear();
+  m_activeTimelineGeneration = activeTimelineGeneration;
+  return invalidated;
+}

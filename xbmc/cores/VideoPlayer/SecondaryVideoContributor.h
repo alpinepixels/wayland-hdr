@@ -12,6 +12,7 @@
 #include "VideoColorState.h"
 
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <optional>
 
@@ -34,6 +35,26 @@ struct SourceContributorTimestamps
   double dts{DVD_NOPTS_VALUE};
 };
 
+/*!
+ * \brief Immutable decoded-contributor facts, separate from presentation.
+ *
+ * decoderEpoch is codec provenance only. The SourceContributorIdentity is the
+ * sole exact packed-source association key; timestamps are diagnostics and
+ * must never be used for contributor association.
+ */
+struct SecondaryVideoContributorFacts
+{
+  SourceContributorIdentity identity;
+  uint32_t decoderEpoch{};
+  SourceContributorTimestamps timestamps;
+  std::optional<KODI::VIDEO::VideoSourceColorState> colorState;
+
+  [[nodiscard]] bool IsStructurallyValid() const noexcept
+  {
+    return identity.IsValid() && (!colorState || colorState->IsStructurallyValid());
+  }
+};
+
 enum class SecondaryVideoContributorFrameCreateStatus
 {
   CREATED,
@@ -50,7 +71,8 @@ public:
   static CreateResult Create(SourceContributorIdentity identity,
                              OwnedSecondaryVideoContributorFrame decodedFrame,
                              SourceContributorTimestamps timestamps,
-                             std::optional<KODI::VIDEO::VideoSourceColorState> colorState);
+                             std::optional<KODI::VIDEO::VideoSourceColorState> colorState,
+                             uint32_t decoderEpoch = 0);
 
   SecondaryVideoContributorFrame(SecondaryVideoContributorFrame&&) noexcept = default;
   SecondaryVideoContributorFrame& operator=(SecondaryVideoContributorFrame&&) noexcept = default;
@@ -61,6 +83,7 @@ public:
 
   [[nodiscard]] bool IsValid() const noexcept;
   [[nodiscard]] const SourceContributorIdentity& GetIdentity() const noexcept { return m_identity; }
+  [[nodiscard]] const SecondaryVideoContributorFacts& GetFacts() const noexcept { return m_facts; }
   [[nodiscard]] const SourceContributorTimestamps& GetTimestamps() const noexcept
   {
     return m_timestamps;
@@ -75,9 +98,11 @@ private:
   SecondaryVideoContributorFrame(SourceContributorIdentity identity,
                                  OwnedSecondaryVideoContributorFrame decodedFrame,
                                  SourceContributorTimestamps timestamps,
-                                 std::optional<KODI::VIDEO::VideoSourceColorState> colorState);
+                                 std::optional<KODI::VIDEO::VideoSourceColorState> colorState,
+                                 uint32_t decoderEpoch);
 
   SourceContributorIdentity m_identity;
+  SecondaryVideoContributorFacts m_facts;
   OwnedSecondaryVideoContributorFrame m_decodedFrame;
   SourceContributorTimestamps m_timestamps;
   std::optional<KODI::VIDEO::VideoSourceColorState> m_colorState;
@@ -103,14 +128,33 @@ enum class SecondaryVideoContributorMailboxOfferResult
   OCCUPIED,
 };
 
+[[nodiscard]] constexpr const char* SecondaryVideoContributorMailboxOfferResultName(
+    SecondaryVideoContributorMailboxOfferResult result) noexcept
+{
+  switch (result)
+  {
+    case SecondaryVideoContributorMailboxOfferResult::ACCEPTED:
+      return "accepted";
+    case SecondaryVideoContributorMailboxOfferResult::INVALID_CONTRIBUTOR:
+      return "invalid-contributor";
+    case SecondaryVideoContributorMailboxOfferResult::STALE_TIMELINE:
+      return "stale-timeline";
+    case SecondaryVideoContributorMailboxOfferResult::OCCUPIED:
+      return "occupied";
+  }
+  return "unknown";
+}
+
 enum class SecondaryVideoContributorMailboxTimelineResult
 {
   APPLIED,
   INVALID_TIMELINE,
 };
 
-// Video-thread-confined non-presenting ownership. The mailbox accepts one exact
-// contributor for its active source timeline and releases it on take/invalidation.
+// Video-thread-confined non-presenting ownership. Multiple exact contributors
+// may be pending because secondary decode completion can differ from primary
+// presentation order. Every take remains keyed by SourceContributorIdentity;
+// timeline invalidation releases all pending contributors.
 class SecondaryVideoContributorMailbox
 {
 public:
@@ -122,6 +166,12 @@ public:
   [[nodiscard]] SecondaryVideoContributorMailboxOfferResult Offer(
       SecondaryVideoContributorFrame contributor);
   [[nodiscard]] std::optional<SecondaryVideoContributorFrame> Take();
+  // A mismatch leaves the pending contributor intact. This prevents a later
+  // primary frame from consuming an enhancement decoded for another exact
+  // source packet; no PTS/DTS matching is permitted here.
+  [[nodiscard]] std::optional<SecondaryVideoContributorFrame> TakeExact(
+      const SourceContributorIdentity& primaryIdentity);
+  [[nodiscard]] bool HasExact(const SourceContributorIdentity& primaryIdentity) const noexcept;
   [[nodiscard]] SecondaryVideoContributorMailboxTimelineResult SetActiveTimelineGeneration(
       uint64_t timelineGeneration);
 
@@ -129,9 +179,9 @@ public:
   {
     return m_activeTimelineGeneration;
   }
-  [[nodiscard]] bool HasPendingContributor() const noexcept { return m_pending.has_value(); }
+  [[nodiscard]] bool HasPendingContributor() const noexcept { return !m_pending.empty(); }
 
 private:
   uint64_t m_activeTimelineGeneration{0};
-  std::optional<SecondaryVideoContributorFrame> m_pending;
+  std::deque<SecondaryVideoContributorFrame> m_pending;
 };

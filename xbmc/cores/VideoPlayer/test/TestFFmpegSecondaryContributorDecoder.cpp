@@ -9,9 +9,16 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <deque>
+#include <iterator>
+#include <vector>
+
 namespace
 {
-OwnedSecondaryVideoContributorFrame MakeFrame(SourceContributorIdentity identity, int64_t pts)
+OwnedSecondaryVideoContributorFrame MakeFrame(SourceContributorIdentity identity,
+                                              int64_t pts,
+                                              uint32_t decoderEpoch = 1)
 {
   OwnedSecondaryVideoContributorFrame frame{av_frame_alloc()};
   EXPECT_NE(frame, nullptr);
@@ -21,10 +28,182 @@ OwnedSecondaryVideoContributorFrame MakeFrame(SourceContributorIdentity identity
   frame->opaque_ref = av_buffer_alloc(sizeof(FFmpegVideoPacketProvenance));
   EXPECT_NE(frame->opaque_ref, nullptr);
   if (frame->opaque_ref)
-    *reinterpret_cast<FFmpegVideoPacketProvenance*>(frame->opaque_ref->data) = {identity, 1};
+    *reinterpret_cast<FFmpegVideoPacketProvenance*>(frame->opaque_ref->data) = {
+        identity, decoderEpoch, FFmpegVideoPacketProvenance::LayeredAssociationState::NONE, {}};
   return frame;
 }
+
+OwnedFFmpegVideoPacket MakePacket(SourceContributorIdentity identity)
+{
+  OwnedFFmpegVideoPacket packet{av_packet_alloc()};
+  EXPECT_NE(packet, nullptr);
+  if (!packet || av_new_packet(packet.get(), 1) < 0)
+    return nullptr;
+
+  packet->opaque_ref = av_buffer_alloc(sizeof(FFmpegVideoPacketProvenance));
+  EXPECT_NE(packet->opaque_ref, nullptr);
+  if (packet->opaque_ref)
+    *reinterpret_cast<FFmpegVideoPacketProvenance*>(packet->opaque_ref->data) = {
+        identity, 1, FFmpegVideoPacketProvenance::LayeredAssociationState::NONE, {}};
+  return packet;
+}
+
+#if defined(AV_HAVE_LAYERED_VIDEO_RECOVERY)
+OwnedFFmpegVideoPacket MakeRecoveryPacket(
+    SourceContributorIdentity identity,
+    uint32_t decoderEpoch,
+    AVLayeredVideoRecoveryQualification qualification,
+    uint8_t firstVclNalType)
+{
+  auto packet = MakePacket(identity);
+  if (!packet)
+    return packet;
+
+  auto* provenance = GetFFmpegVideoPacketProvenance(packet->opaque_ref);
+  EXPECT_NE(provenance, nullptr);
+  if (provenance)
+    const_cast<FFmpegVideoPacketProvenance*>(provenance)->decoderEpoch = decoderEpoch;
+
+  auto* recovery = reinterpret_cast<AVLayeredVideoRecovery*>(av_packet_new_side_data(
+      packet.get(), AV_PKT_DATA_LAYERED_VIDEO_RECOVERY, sizeof(AVLayeredVideoRecovery)));
+  EXPECT_NE(recovery, nullptr);
+  if (recovery)
+  {
+    recovery->version = AV_LAYERED_VIDEO_RECOVERY_VERSION;
+    recovery->layer = AV_LAYERED_VIDEO_RECOVERY_LAYER_ENHANCEMENT;
+    recovery->qualification = qualification;
+    recovery->first_vcl_nal_unit_type = firstVclNalType;
+    std::fill(std::begin(recovery->reserved), std::end(recovery->reserved), 0);
+  }
+  return packet;
+}
+#endif
+
+struct FakeFfmpegState
+{
+  ~FakeFfmpegState()
+  {
+    for (auto* packet : splitterOutputs)
+      av_packet_free(&packet);
+  }
+
+  int splitterSendCount{0};
+  bool splitterInputReset{false};
+  std::deque<int> splitterSendResults;
+  std::deque<AVPacket*> splitterOutputs;
+  std::vector<const AVPacket*> decoderPackets;
+  std::deque<int> decoderSendResults;
+  int splitterFlushCount{0};
+  int decoderFlushCount{0};
+};
+
+FakeFfmpegState* g_fakeFfmpegState{nullptr};
+
+int FakeBsfSendPacket(AVBSFContext*, AVPacket* packet)
+{
+  ++g_fakeFfmpegState->splitterSendCount;
+  if (!g_fakeFfmpegState->splitterSendResults.empty())
+  {
+    const int result = g_fakeFfmpegState->splitterSendResults.front();
+    g_fakeFfmpegState->splitterSendResults.pop_front();
+    if (result < 0)
+      return result;
+  }
+
+  AVPacket* output = av_packet_alloc();
+  if (!output || av_packet_ref(output, packet) < 0)
+  {
+    av_packet_free(&output);
+    return AVERROR(ENOMEM);
+  }
+  av_buffer_unref(&output->opaque_ref);
+  output->opaque_ref = av_buffer_ref(packet->opaque_ref);
+  if (packet->opaque_ref && !output->opaque_ref)
+  {
+    av_packet_free(&output);
+    return AVERROR(ENOMEM);
+  }
+
+  g_fakeFfmpegState->splitterOutputs.emplace_back(output);
+  av_packet_unref(packet);
+  g_fakeFfmpegState->splitterInputReset =
+      packet->data == nullptr && packet->size == 0 && packet->opaque_ref == nullptr;
+  return 0;
+}
+
+int FakeBsfReceivePacket(AVBSFContext*, AVPacket* packet)
+{
+  if (g_fakeFfmpegState->splitterOutputs.empty())
+    return AVERROR(EAGAIN);
+
+  AVPacket* output = g_fakeFfmpegState->splitterOutputs.front();
+  g_fakeFfmpegState->splitterOutputs.pop_front();
+  av_packet_move_ref(packet, output);
+  av_packet_free(&output);
+  return 0;
+}
+
+int FakeCodecSendPacket(AVCodecContext*, const AVPacket* packet)
+{
+  g_fakeFfmpegState->decoderPackets.emplace_back(packet);
+  if (g_fakeFfmpegState->decoderSendResults.empty())
+    return 0;
+
+  const int result = g_fakeFfmpegState->decoderSendResults.front();
+  g_fakeFfmpegState->decoderSendResults.pop_front();
+  return result;
+}
+
+int FakeCodecReceiveFrame(AVCodecContext*, AVFrame*)
+{
+  return AVERROR(EAGAIN);
+}
+
+void FakeBsfFlush(AVBSFContext*)
+{
+  ++g_fakeFfmpegState->splitterFlushCount;
+}
+
+void FakeCodecFlush(AVCodecContext*)
+{
+  ++g_fakeFfmpegState->decoderFlushCount;
+}
 } // unnamed namespace
+
+class FFmpegSecondaryContributorDecoderTestAccess
+{
+public:
+  static bool ConfigureFakeFfmpeg(FFmpegSecondaryContributorDecoder& decoder)
+  {
+    const AVBitStreamFilter* filter = av_bsf_get_by_name("null");
+    if (!filter || av_bsf_alloc(filter, &decoder.m_splitter) < 0)
+      return false;
+
+    decoder.m_decoder = avcodec_alloc_context3(nullptr);
+    if (!decoder.m_decoder)
+    {
+      av_bsf_free(&decoder.m_splitter);
+      return false;
+    }
+
+    decoder.m_operations.bsfSendPacket = FakeBsfSendPacket;
+    decoder.m_operations.bsfReceivePacket = FakeBsfReceivePacket;
+    decoder.m_operations.codecSendPacket = FakeCodecSendPacket;
+    decoder.m_operations.codecReceiveFrame = FakeCodecReceiveFrame;
+    decoder.m_operations.bsfFlush = FakeBsfFlush;
+    decoder.m_operations.codecFlush = FakeCodecFlush;
+    return true;
+  }
+
+  static void RecordLayeredRecovery(FFmpegSecondaryContributorDecoder& decoder,
+                                    const AVPacket& packet)
+  {
+    const auto* provenance = GetFFmpegVideoPacketProvenance(packet.opaque_ref);
+    ASSERT_NE(provenance, nullptr);
+    if (provenance)
+      decoder.RecordLayeredRecoveryFact(packet, *provenance);
+  }
+};
 
 TEST(TestFFmpegSecondaryContributorDecoder, CapabilityGateReflectsRuntimeAvailability)
 {
@@ -49,6 +228,34 @@ TEST(TestFFmpegSecondaryContributorDecoder, UnsupportedCodecFailsClosed)
             FFmpegSecondaryContributorDecoderStatus::CAPABILITY_UNAVAILABLE);
 }
 
+TEST(TestFFmpegSecondaryContributorDecoder, QualificationStatusesHaveStableDiagnosticNames)
+{
+  EXPECT_STREQ(FFmpegSecondaryContributorDecoderStatusName(
+                   FFmpegSecondaryContributorDecoderStatus::READY),
+               "ready");
+  EXPECT_STREQ(FFmpegSecondaryContributorDecoderStatusName(
+                   FFmpegSecondaryContributorDecoderStatus::DUPLICATE_SUBMISSION),
+               "duplicate-submission");
+  EXPECT_STREQ(FFmpegSecondaryContributorDecoderStatusName(
+                   FFmpegSecondaryContributorDecoderStatus::CAPABILITY_UNAVAILABLE),
+               "capability-unavailable");
+  EXPECT_STREQ(FFmpegSecondaryContributorDecoderStatusName(
+                   FFmpegSecondaryContributorDecoderStatus::INITIALIZATION_FAILED),
+               "initialization-failed");
+  EXPECT_STREQ(FFmpegSecondaryContributorDecoderStatusName(
+                   FFmpegSecondaryContributorDecoderStatus::INVALID_PACKET),
+               "invalid-packet");
+  EXPECT_STREQ(FFmpegSecondaryContributorDecoderStatusName(
+                   FFmpegSecondaryContributorDecoderStatus::STALE_TIMELINE),
+               "stale-timeline");
+  EXPECT_STREQ(FFmpegSecondaryContributorDecoderStatusName(
+                   FFmpegSecondaryContributorDecoderStatus::DECODER_ERROR),
+               "decoder-error");
+  EXPECT_STREQ(FFmpegSecondaryContributorDecoderStatusName(
+                   FFmpegSecondaryContributorDecoderStatus::MAILBOX_REJECTED),
+               "mailbox-rejected");
+}
+
 TEST(TestFFmpegSecondaryContributorDecoder, DecodedFramePreservesOpaqueContributorIdentity)
 {
   SecondaryVideoContributorMailbox mailbox{7};
@@ -70,15 +277,188 @@ TEST(TestFFmpegSecondaryContributorDecoder, StaleDecodedFrameIsRejectedBeforeMai
   EXPECT_FALSE(mailbox.HasPendingContributor());
 }
 
-TEST(TestFFmpegSecondaryContributorDecoder, ResetInvalidatesPendingContributor)
+TEST(TestFFmpegSecondaryContributorDecoder, MultipleDecodedFramesAreAdmitted)
 {
   SecondaryVideoContributorMailbox mailbox{9};
   FFmpegSecondaryContributorDecoder decoder{mailbox};
   ASSERT_EQ(decoder.AdmitDecodedFrame(MakeFrame({303, 9}, 500)),
+            FFmpegSecondaryContributorDecoderStatus::READY);
+
+  EXPECT_EQ(decoder.AdmitDecodedFrame(MakeFrame({304, 9}, 600)),
+            FFmpegSecondaryContributorDecoderStatus::READY);
+  ASSERT_TRUE(mailbox.HasPendingContributor());
+  const auto contributor = mailbox.Take();
+  ASSERT_TRUE(contributor);
+  EXPECT_EQ(contributor->GetIdentity(), SourceContributorIdentity({303, 9}));
+}
+
+TEST(TestFFmpegSecondaryContributorDecoder,
+     SubmissionGuardRejectsDuplicateIdentityAndAllowsAfterTimelineReset)
+{
+  FFmpegSecondaryContributorSubmissionGuard guard;
+  const SourceContributorIdentity first{401, 11};
+  const SourceContributorIdentity second{402, 11};
+
+  EXPECT_EQ(guard.Record(first), FFmpegSecondaryContributorSubmissionGuard::Result::ACCEPTED);
+  EXPECT_EQ(guard.Record(first),
+            FFmpegSecondaryContributorSubmissionGuard::Result::DUPLICATE_IDENTITY);
+  EXPECT_EQ(guard.Record(second), FFmpegSecondaryContributorSubmissionGuard::Result::ACCEPTED);
+
+  // FFmpegSecondaryContributorDecoder calls this on reset and on an actual
+  // timeline-generation transition, before the new lifetime accepts input.
+  guard.Reset();
+  EXPECT_EQ(guard.Record(first), FFmpegSecondaryContributorSubmissionGuard::Result::ACCEPTED);
+}
+
+TEST(TestFFmpegSecondaryContributorDecoder,
+     SubmissionGuardReleasesOnlyARejectedSplitterSubmission)
+{
+  FFmpegSecondaryContributorSubmissionGuard guard;
+  const SourceContributorIdentity identity{403, 12};
+
+  // This models av_bsf_send_packet() failure: FFmpeg leaves the input packet
+  // untouched, so the reservation must be removed before a retry.
+  ASSERT_EQ(guard.Record(identity), FFmpegSecondaryContributorSubmissionGuard::Result::ACCEPTED);
+  guard.Forget(identity);
+  EXPECT_EQ(guard.Record(identity), FFmpegSecondaryContributorSubmissionGuard::Result::ACCEPTED);
+}
+
+TEST(TestFFmpegSecondaryContributorDecoder,
+     SplitterFailureReleasesReservationAndAllowsTheSameSourceRetry)
+{
+  SecondaryVideoContributorMailbox mailbox{12};
+  FFmpegSecondaryContributorDecoder decoder{mailbox};
+  ASSERT_TRUE(FFmpegSecondaryContributorDecoderTestAccess::ConfigureFakeFfmpeg(decoder));
+
+  FakeFfmpegState state;
+  state.splitterSendResults = {AVERROR(EAGAIN), 0};
+  g_fakeFfmpegState = &state;
+
+  const SourceContributorIdentity identity{501, 12};
+  EXPECT_EQ(decoder.Submit(MakePacket(identity)), FFmpegSecondaryContributorDecoderStatus::DECODER_ERROR);
+  EXPECT_EQ(decoder.Submit(MakePacket(identity)), FFmpegSecondaryContributorDecoderStatus::READY);
+  EXPECT_EQ(state.splitterSendCount, 2);
+  EXPECT_TRUE(state.splitterInputReset);
+
+  g_fakeFfmpegState = nullptr;
+}
+
+TEST(TestFFmpegSecondaryContributorDecoder,
+     DecoderBackpressureRetainsTheExactFilteredPacketWithoutSecondBsfSubmission)
+{
+  SecondaryVideoContributorMailbox mailbox{13};
+  FFmpegSecondaryContributorDecoder decoder{mailbox};
+  ASSERT_TRUE(FFmpegSecondaryContributorDecoderTestAccess::ConfigureFakeFfmpeg(decoder));
+
+  FakeFfmpegState state;
+  state.decoderSendResults = {AVERROR(EAGAIN), 0};
+  g_fakeFfmpegState = &state;
+
+  const SourceContributorIdentity identity{502, 13};
+  ASSERT_EQ(decoder.Submit(MakePacket(identity)), FFmpegSecondaryContributorDecoderStatus::READY);
+  ASSERT_EQ(state.splitterSendCount, 1);
+  EXPECT_TRUE(state.splitterInputReset);
+  ASSERT_EQ(state.decoderPackets.size(), 2U);
+  EXPECT_EQ(state.decoderPackets[0], state.decoderPackets[1]);
+
+  EXPECT_EQ(decoder.Submit(MakePacket(identity)),
+            FFmpegSecondaryContributorDecoderStatus::DUPLICATE_SUBMISSION);
+  EXPECT_EQ(state.splitterSendCount, 1);
+
+  g_fakeFfmpegState = nullptr;
+}
+
+TEST(TestFFmpegSecondaryContributorDecoder,
+     DecoderHardFailureFailsClosedUntilLifecycleReset)
+{
+  SecondaryVideoContributorMailbox mailbox{14};
+  FFmpegSecondaryContributorDecoder decoder{mailbox};
+  ASSERT_TRUE(FFmpegSecondaryContributorDecoderTestAccess::ConfigureFakeFfmpeg(decoder));
+
+  FakeFfmpegState state;
+  state.decoderSendResults = {AVERROR(EINVAL)};
+  g_fakeFfmpegState = &state;
+
+  const SourceContributorIdentity identity{503, 14};
+  EXPECT_EQ(decoder.Submit(MakePacket(identity)), FFmpegSecondaryContributorDecoderStatus::DECODER_ERROR);
+  EXPECT_EQ(state.splitterSendCount, 1);
+  EXPECT_EQ(state.splitterFlushCount, 1);
+  EXPECT_EQ(state.decoderFlushCount, 1);
+  EXPECT_EQ(decoder.AdmitDecodedFrame(MakeFrame(identity, 0)),
+            FFmpegSecondaryContributorDecoderStatus::DECODER_ERROR);
+  EXPECT_FALSE(mailbox.HasPendingContributor());
+  EXPECT_EQ(decoder.Submit(MakePacket({504, 14})),
+            FFmpegSecondaryContributorDecoderStatus::DECODER_ERROR);
+  EXPECT_EQ(state.splitterSendCount, 1);
+
+  decoder.Reset(14);
+  EXPECT_EQ(state.splitterFlushCount, 2);
+  EXPECT_EQ(state.decoderFlushCount, 2);
+  EXPECT_EQ(decoder.Submit(MakePacket(identity)), FFmpegSecondaryContributorDecoderStatus::READY);
+  EXPECT_EQ(state.splitterSendCount, 2);
+
+  g_fakeFfmpegState = nullptr;
+}
+
+TEST(TestFFmpegSecondaryContributorDecoder, ResetInvalidatesPendingContributor)
+{
+  SecondaryVideoContributorMailbox mailbox{9};
+  FFmpegSecondaryContributorDecoder decoder{mailbox};
+  ASSERT_EQ(decoder.AdmitDecodedFrame(MakeFrame({305, 9}, 500)),
             FFmpegSecondaryContributorDecoderStatus::READY);
   ASSERT_TRUE(mailbox.HasPendingContributor());
 
   decoder.Reset(10);
   EXPECT_EQ(mailbox.GetActiveTimelineGeneration(), 10U);
   EXPECT_FALSE(mailbox.HasPendingContributor());
+}
+
+TEST(TestFFmpegSecondaryContributorDecoder,
+     FilteredPacketRecoverySideDataSurvivesExactIdentityTransportAndInvalidates)
+{
+#if !defined(AV_HAVE_LAYERED_VIDEO_RECOVERY)
+  GTEST_SKIP() << "FFmpeg layered recovery packet API is unavailable";
+#else
+  SecondaryVideoContributorMailbox mailbox{4};
+  FFmpegSecondaryContributorDecoder decoder{mailbox};
+  decoder.SetActiveDecoderEpoch(2);
+  const SourceContributorIdentity identity{219, 4};
+  auto packet = MakeRecoveryPacket(identity, 2,
+                                   AV_LAYERED_VIDEO_RECOVERY_NOT_RECOVERY_ELIGIBLE,
+                                   0 /* HEVC TRAIL_N */);
+  ASSERT_TRUE(packet);
+  FFmpegSecondaryContributorDecoderTestAccess::RecordLayeredRecovery(decoder, *packet);
+
+  const auto fact = decoder.GetLayeredRecoveryFact(identity, 2);
+  ASSERT_TRUE(fact.has_value());
+  EXPECT_EQ(fact->qualification, LayeredRecoveryQualification::NOT_RECOVERY_ELIGIBLE);
+  EXPECT_EQ(fact->firstVclNalType, 0U);
+  ASSERT_EQ(decoder.AdmitDecodedFrame(MakeFrame(identity, 0, 2)),
+            FFmpegSecondaryContributorDecoderStatus::READY);
+  // The decoded contributor is stronger than the fact for association, but
+  // its VCL class remains needed when this FIFO head is consumed.
+  EXPECT_TRUE(decoder.GetLayeredRecoveryFact(identity, 2).has_value());
+
+  decoder.Reset(5);
+  EXPECT_FALSE(decoder.GetLayeredRecoveryFact(identity, 2).has_value());
+
+  decoder.SetActiveDecoderEpoch(3);
+  auto current = MakeRecoveryPacket({220, 5}, 3,
+                                    AV_LAYERED_VIDEO_RECOVERY_RECOVERY_ELIGIBLE,
+                                    19 /* HEVC IDR_W_RADL */);
+  ASSERT_TRUE(current);
+  FFmpegSecondaryContributorDecoderTestAccess::RecordLayeredRecovery(decoder, *current);
+  EXPECT_TRUE(decoder.GetLayeredRecoveryFact({220, 5}, 3).has_value());
+  decoder.SetActiveDecoderEpoch(4);
+  EXPECT_FALSE(decoder.GetLayeredRecoveryFact({220, 5}, 3).has_value());
+
+  auto timelineBound = MakeRecoveryPacket({221, 5}, 4,
+                                          AV_LAYERED_VIDEO_RECOVERY_NOT_RECOVERY_ELIGIBLE,
+                                          0 /* HEVC TRAIL_N */);
+  ASSERT_TRUE(timelineBound);
+  FFmpegSecondaryContributorDecoderTestAccess::RecordLayeredRecovery(decoder, *timelineBound);
+  EXPECT_TRUE(decoder.GetLayeredRecoveryFact({221, 5}, 4).has_value());
+  decoder.SetActiveTimeline(6);
+  EXPECT_FALSE(decoder.GetLayeredRecoveryFact({221, 5}, 4).has_value());
+#endif
 }

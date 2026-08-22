@@ -100,11 +100,21 @@ void AddValidHdr10Plus(AVFrame& frame, uint8_t countryCode = 0)
   metadata->params[0].fraction_bright_pixels = {0, 1};
 }
 
+enum class DoviNlqMode
+{
+  NONE,
+  NEUTRAL,
+  ACTIVE,
+  MALFORMED,
+};
+
 void AddParsedDoviMetadata(AVFrame& frame,
                            int64_t linearCoefficient = 2,
                            uint16_t maximumPq = 3079,
                            uint16_t averagePq = 1024,
-                           bool residualDisabled = true)
+                           bool residualDisabled = true,
+                           DoviNlqMode nlqMode = DoviNlqMode::NONE,
+                           uint8_t coefficientLog2Denominator = 1)
 {
   size_t size = 0;
   AVDOVIMetadata* metadata = av_dovi_metadata_alloc(&size);
@@ -121,10 +131,22 @@ void AddParsedDoviMetadata(AVFrame& frame,
   header->bl_bit_depth = 10;
   header->el_bit_depth = 10;
   header->vdr_bit_depth = 12;
-  header->coef_log2_denom = 1;
+  header->coef_log2_denom = coefficientLog2Denominator;
   header->disable_residual_flag = residualDisabled ? 1 : 0;
   AVDOVIDataMapping* mapping = av_dovi_get_mapping(metadata);
-  mapping->nlq_method_idc = AV_DOVI_NLQ_NONE;
+  mapping->nlq_method_idc = nlqMode == DoviNlqMode::NONE ? AV_DOVI_NLQ_NONE
+                                                          : AV_DOVI_NLQ_LINEAR_DZ;
+  if (nlqMode != DoviNlqMode::NONE)
+  {
+    mapping->num_x_partitions = 1;
+    mapping->num_y_partitions = 1;
+    mapping->nlq_pivots[0] = 1;
+    mapping->nlq_pivots[1] = nlqMode == DoviNlqMode::MALFORMED ? 1 : 2;
+    for (AVDOVINLQParams& component : mapping->nlq)
+      component.vdr_in_max = UINT64_C(1) << coefficientLog2Denominator;
+    if (nlqMode == DoviNlqMode::ACTIVE)
+      mapping->nlq[1].linear_deadzone_slope = 1;
+  }
   for (AVDOVIReshapingCurve& curve : mapping->curves)
   {
     curve.num_pivots = 2;
@@ -646,13 +668,13 @@ TEST(TestVideoColorStateFFmpeg, BaseLayerCompatibilityRequiresCompleteNormalized
   EXPECT_EQ(state.dolbyVision->baseLayerCompatibility, DolbyVisionBaseLayerCompatibility::UNPROVEN);
 }
 
-TEST(TestVideoColorStateFFmpeg, HybridProfile7RetainsProvenHdr10BaseWithRequiredResidual)
+TEST(TestVideoColorStateFFmpeg, Profile7ActiveNlqRetainsProvenHdr10BaseWithRequiredResidual)
 {
   FrameContext input;
   input.SetPq();
   SetDoviConfig(input.stream, 7, 0);
   input.stream.dovi.el_present_flag = 1;
-  AddParsedDoviMetadata(*input.frame, 2, 3079, 1024, false);
+  AddParsedDoviMetadata(*input.frame, 2, 3079, 1024, false, DoviNlqMode::ACTIVE);
 
   const VideoSourceColorState state =
       BuildVideoSourceColorState(*input.frame, *input.codec, input.stream);
@@ -668,6 +690,52 @@ TEST(TestVideoColorStateFFmpeg, HybridProfile7RetainsProvenHdr10BaseWithRequired
   EXPECT_TRUE(state.dolbyVisionReshape.IsComplete());
   EXPECT_FALSE(state.dolbyVisionReshape.residualDisabled);
   EXPECT_TRUE(state.IsStructurallyValid());
+}
+
+TEST(TestVideoColorStateFFmpeg, Profile7NeutralNlqIsMelNotResidualFEL)
+{
+  FrameContext input;
+  input.SetPq();
+  SetDoviConfig(input.stream, 7, 0);
+  input.stream.dovi.el_present_flag = 1;
+  AddParsedDoviMetadata(*input.frame, 2, 3079, 1024, false, DoviNlqMode::NEUTRAL, 23);
+
+  const VideoSourceColorState state =
+      BuildVideoSourceColorState(*input.frame, *input.codec, input.stream);
+
+  ASSERT_TRUE(state.dolbyVision);
+  EXPECT_EQ(state.dolbyVision->residualRequirement, DolbyVisionResidualRequirement::NONE);
+  EXPECT_TRUE(state.dolbyVisionReshape.hasNlq);
+  EXPECT_FALSE(state.dolbyVisionReshape.residualDisabled);
+  EXPECT_FALSE(RequiresDolbyVisionResidualReconstruction(state.dolbyVisionReshape));
+  EXPECT_TRUE(state.IsStructurallyValid());
+}
+
+TEST(TestVideoColorStateFFmpeg, Profile7MissingOrMalformedNlqCannotInventResidualFEL)
+{
+  FrameContext missing;
+  missing.SetPq();
+  SetDoviConfig(missing.stream, 7, 0);
+  missing.stream.dovi.el_present_flag = 1;
+  AddParsedDoviMetadata(*missing.frame, 2, 3079, 1024, false, DoviNlqMode::NONE);
+  const auto missingState =
+      BuildVideoSourceColorState(*missing.frame, *missing.codec, missing.stream);
+  ASSERT_TRUE(missingState.dolbyVision);
+  EXPECT_EQ(missingState.dolbyVision->residualRequirement, DolbyVisionResidualRequirement::NONE);
+  EXPECT_FALSE(RequiresDolbyVisionResidualReconstruction(missingState.dolbyVisionReshape));
+
+  FrameContext malformed;
+  malformed.SetPq();
+  SetDoviConfig(malformed.stream, 7, 0);
+  malformed.stream.dovi.el_present_flag = 1;
+  AddParsedDoviMetadata(*malformed.frame, 2, 3079, 1024, false, DoviNlqMode::MALFORMED);
+  const auto malformedState =
+      BuildVideoSourceColorState(*malformed.frame, *malformed.codec, malformed.stream);
+  ASSERT_TRUE(malformedState.dolbyVision);
+  EXPECT_EQ(malformedState.dolbyVision->residualRequirement,
+            DolbyVisionResidualRequirement::NONE);
+  EXPECT_EQ(malformedState.dolbyVisionReshape.status, DolbyVisionReshapeStatus::INVALID);
+  EXPECT_FALSE(RequiresDolbyVisionResidualReconstruction(malformedState.dolbyVisionReshape));
 }
 
 TEST(TestVideoColorStateFFmpeg, ReusedPictureTransitionsFromDoviToHdr10ThenSdr)

@@ -45,6 +45,55 @@ public:
   CDVDStreamInfo  m_hints;
 };
 
+namespace
+{
+const char* VideoCodecReturnName(CDVDVideoCodec::VCReturn result)
+{
+  switch (result)
+  {
+    case CDVDVideoCodec::VC_NONE:
+      return "VC_NONE";
+    case CDVDVideoCodec::VC_ERROR:
+      return "VC_ERROR";
+    case CDVDVideoCodec::VC_FATAL:
+      return "VC_FATAL";
+    case CDVDVideoCodec::VC_BUFFER:
+      return "VC_BUFFER";
+    case CDVDVideoCodec::VC_PICTURE:
+      return "VC_PICTURE";
+    case CDVDVideoCodec::VC_FLUSHED:
+      return "VC_FLUSHED";
+    case CDVDVideoCodec::VC_NOBUFFER:
+      return "VC_NOBUFFER";
+    case CDVDVideoCodec::VC_REOPEN:
+      return "VC_REOPEN";
+    case CDVDVideoCodec::VC_EOF:
+      return "VC_EOF";
+  }
+  return "VC_UNKNOWN";
+}
+
+const char* BufferWaitResultName(CRenderManager::BufferWaitResult result)
+{
+  switch (result)
+  {
+    case CRenderManager::BufferWaitResult::AVAILABLE:
+      return "AVAILABLE";
+    case CRenderManager::BufferWaitResult::ALREADY_SATISFIED:
+      return "ALREADY_SATISFIED";
+    case CRenderManager::BufferWaitResult::TIMEOUT:
+      return "TIMEOUT";
+    case CRenderManager::BufferWaitResult::INTERRUPTED:
+      return "INTERRUPTED";
+    case CRenderManager::BufferWaitResult::STOPPED:
+      return "STOPPED";
+    case CRenderManager::BufferWaitResult::ADMISSION_CLOSED:
+      return "ADMISSION_CLOSED";
+  }
+  return "UNKNOWN";
+}
+} // unnamed namespace
+
 CVideoPlayerVideo::CVideoPlayerVideo(CDVDClock* pClock,
                                      CDVDOverlayContainer* pOverlayContainer,
                                      CDVDMessageQueue& parent,
@@ -223,6 +272,8 @@ void CVideoPlayerVideo::OpenStream(CDVDStreamInfo& hint,
     codec = std::move(m_pVideoCodec);
   }
 
+  if (m_pVideoCodec)
+    m_pVideoCodec->SetPictureEpoch(m_pictureEpoch, m_contributorLifecycleReason);
   m_pVideoCodec.reset();
 
   if (!codec)
@@ -270,6 +321,11 @@ void CVideoPlayerVideo::CloseStream(bool bWaitForBuffers)
   m_messageQueue.End();
 
   CLog::Log(LOGINFO, "deleting video codec");
+  if (m_pVideoCodec)
+  {
+    m_pVideoCodec->SetPictureEpoch(m_pictureEpoch,
+                                   KODI::VIDEO::VideoLifecycleTransitionReason::SHUTDOWN);
+  }
   m_pVideoCodec.reset();
 
   if (m_picture.videoBuffer)
@@ -374,6 +430,17 @@ void CVideoPlayerVideo::Process()
 
     onlyPrioMsgs = false;
 
+    if (m_syncState != IDVDStreamPlayer::SYNC_INSYNC || m_outputSate == OUTPUT_AGAIN)
+    {
+      CLog::Log(
+          LOGDEBUG,
+          "STAGE5-CODEC-LOOP message-result={} timeoutMs={} priority={} paused={} syncState={} "
+          "outputState={} stalled={} playbackSpeed={} queuedPackets={}",
+          ret, timeout.count(), iPriority, m_paused, static_cast<int>(m_syncState),
+          static_cast<int>(m_outputSate), m_stalled, m_speed,
+          m_messageQueue.GetPacketCount(CDVDMsg::DEMUXER_PACKET));
+    }
+
     if (MSGQ_IS_ERROR(ret))
     {
       if (!m_messageQueue.ReceivedAbortRequest())
@@ -466,7 +533,11 @@ void CVideoPlayerVideo::Process()
     else if (pMsg->IsType(CDVDMsg::GENERAL_RESET))
     {
       if (m_pVideoCodec)
+      {
+        m_pVideoCodec->SetPictureEpoch(
+            m_pictureEpoch, KODI::VIDEO::VideoLifecycleTransitionReason::DECODER_RESET);
         m_pVideoCodec->Reset();
+      }
 
       StartNewDecoderGeneration(DecoderGenerationReason::RESET,
                                 LastFramePolicy::INVALIDATE);
@@ -495,7 +566,11 @@ void CVideoPlayerVideo::Process()
         m_recoveryBoundaryPts = flush.boundaryPts;
 
       if (m_pVideoCodec)
+      {
+        m_pVideoCodec->SetPictureEpoch(m_pictureEpoch,
+                                        KODI::VIDEO::VideoLifecycleTransitionReason::FLUSH);
         m_pVideoCodec->Reset();
+      }
 
       if (m_picture.videoBuffer)
       {
@@ -661,8 +736,9 @@ void CVideoPlayerVideo::Process()
       if (!m_renderManager.Supports(RENDERFEATURE_ROTATION))
         codecControl |= DVD_CODEC_CTRL_ROTATE;
       m_pVideoCodec->SetCodecControl(codecControl);
-      m_pVideoCodec->SetPictureEpoch(m_pictureEpoch);
-      m_pVideoCodec->SetSourceContributorTimeline(pPacket->m_timelineGeneration);
+      m_pVideoCodec->SetPictureEpoch(m_pictureEpoch, m_contributorLifecycleReason);
+      m_pVideoCodec->SetSourceContributorTimeline(pPacket->m_timelineGeneration,
+                                                   m_contributorLifecycleReason);
 
       if (pPacket->m_recoveryReplay)
       {
@@ -676,7 +752,19 @@ void CVideoPlayerVideo::Process()
                   pPacket->recoveryPoint);
       }
 
-      if (m_pVideoCodec->AddData(*pPacket))
+      const bool packetInputAccepted = m_pVideoCodec->AddData(*pPacket);
+      if (m_syncState != IDVDStreamPlayer::SYNC_INSYNC || m_outputSate == OUTPUT_AGAIN)
+      {
+        CLog::Log(
+            LOGDEBUG,
+            "STAGE5-CODEC-LOOP packet-input packetSequence={} timeline={} "
+            "packetInputAccepted={} paused={} syncState={} outputState={} stalled={} playbackSpeed={}",
+            pPacket->m_packetSequence, pPacket->m_timelineGeneration, packetInputAccepted,
+            m_paused, static_cast<int>(m_syncState), static_cast<int>(m_outputSate), m_stalled,
+            m_speed);
+      }
+
+      if (packetInputAccepted)
       {
         if (pPacket->m_recoveryReplay)
         {
@@ -728,6 +816,7 @@ void CVideoPlayerVideo::StartNewDecoderGeneration(
     DecoderGenerationReason reason,
     LastFramePolicy lastFramePolicy)
 {
+  const uint32_t previousEpoch = m_pictureEpoch;
   ++m_pictureEpoch;
 
   if (m_pictureEpoch == 0)
@@ -747,33 +836,36 @@ void CVideoPlayerVideo::StartNewDecoderGeneration(
   else
     m_renderManager.DiscardBuffer(CRenderManager::RenderDiscardReason::PRESERVE_FLUSH);
 
-  const char* reasonName = "unknown";
+  m_contributorLifecycleReason = KODI::VIDEO::VideoLifecycleTransitionReason::UNKNOWN;
   switch (reason)
   {
     case DecoderGenerationReason::STARTUP:
-      reasonName = "startup";
+      m_contributorLifecycleReason = KODI::VIDEO::VideoLifecycleTransitionReason::OPEN;
       break;
     case DecoderGenerationReason::RESET:
-      reasonName = "reset";
+      m_contributorLifecycleReason = KODI::VIDEO::VideoLifecycleTransitionReason::DECODER_RESET;
       break;
     case DecoderGenerationReason::FLUSH:
-      reasonName = "flush";
+      m_contributorLifecycleReason = KODI::VIDEO::VideoLifecycleTransitionReason::FLUSH;
       break;
     case DecoderGenerationReason::STREAM_CHANGE:
-      reasonName = "stream-change";
+      m_contributorLifecycleReason = KODI::VIDEO::VideoLifecycleTransitionReason::FORMAT_CHANGE;
       break;
     case DecoderGenerationReason::DECODER_FLUSH:
-      reasonName = "decoder-flush";
+      m_contributorLifecycleReason = KODI::VIDEO::VideoLifecycleTransitionReason::DECODER_RESET;
       break;
     case DecoderGenerationReason::DECODER_REOPEN:
-      reasonName = "decoder-reopen";
+      m_contributorLifecycleReason =
+          KODI::VIDEO::VideoLifecycleTransitionReason::STREAM_RECONFIGURE;
       break;
   }
 
   CLog::Log(LOGWARNING,
-            "DECODERGEN reason={} epoch={} lastFramePolicy={}",
-            reasonName,
-            m_pictureEpoch,
+            "DECODERGEN transition oldTimeline={} newTimeline={} oldEpoch={} newEpoch={} reason={} "
+            "lastFramePolicy={}",
+            m_pClock ? m_pClock->GetTimelineGeneration() : 0,
+            m_pClock ? m_pClock->GetTimelineGeneration() : 0, previousEpoch, m_pictureEpoch,
+            KODI::VIDEO::VideoLifecycleTransitionReasonName(m_contributorLifecycleReason),
             lastFramePolicy == LastFramePolicy::INVALIDATE ? "invalidate" : "preserve");
 }
 
@@ -788,6 +880,30 @@ bool CVideoPlayerVideo::ProcessDecoderOutput(double &frametime, double &pts)
   // presentation candidate while OutputPicture retries or repeats a still frame.
   m_decodePicture.Reset();
   CDVDVideoCodec::VCReturn decoderState = m_pVideoCodec->GetPicture(&m_decodePicture);
+
+  if (m_syncState != IDVDStreamPlayer::SYNC_INSYNC || m_outputSate == OUTPUT_AGAIN ||
+      decoderState != CDVDVideoCodec::VC_BUFFER)
+  {
+    const auto* ffmpegCodec = dynamic_cast<const CDVDVideoCodecFFmpeg*>(m_pVideoCodec.get());
+    const std::size_t primaryPendingDepth =
+        ffmpegCodec ? ffmpegCodec->GetPendingPrimaryContributorDepth() : 0;
+    const bool exactOutputReady =
+        !m_decodePicture.sourceContributorIdentity.IsValid() ||
+        !m_decodePicture.sourceColorState.dolbyVision ||
+        m_decodePicture.sourceColorState.dolbyVision->residualRequirement !=
+            KODI::VIDEO::DolbyVisionResidualRequirement::REQUIRED ||
+        m_decodePicture.enhancementContributor != nullptr;
+    CLog::Log(
+        LOGDEBUG,
+        "STAGE5-CODEC-LOOP decoder-result={} primarySequence={} timeline={} "
+        "primaryPendingDepth={} exactOutputReady={} paused={} syncState={} "
+        "outputState={} playbackSpeed={}",
+        VideoCodecReturnName(decoderState),
+        m_decodePicture.sourceContributorIdentity.packetSequence,
+        m_decodePicture.sourceContributorIdentity.timelineGeneration, primaryPendingDepth,
+        exactOutputReady, m_paused,
+        static_cast<int>(m_syncState), static_cast<int>(m_outputSate), m_speed);
+  }
 
   if (decoderState == CDVDVideoCodec::VC_BUFFER)
   {
@@ -829,6 +945,8 @@ bool CVideoPlayerVideo::ProcessDecoderOutput(double &frametime, double &pts)
       }
     }
 
+    m_pVideoCodec->SetPictureEpoch(
+        m_pictureEpoch, KODI::VIDEO::VideoLifecycleTransitionReason::DECODER_RESET);
     m_pVideoCodec->Reset();
     StartNewDecoderGeneration(DecoderGenerationReason::DECODER_FLUSH,
                               LastFramePolicy::INVALIDATE);
@@ -887,6 +1005,8 @@ bool CVideoPlayerVideo::ProcessDecoderOutput(double &frametime, double &pts)
     }
 
       m_recovery.BeginReopen();
+      m_pVideoCodec->SetPictureEpoch(
+          m_pictureEpoch, KODI::VIDEO::VideoLifecycleTransitionReason::STREAM_RECONFIGURE);
       m_pVideoCodec->Reopen();
 
       StartNewDecoderGeneration(DecoderGenerationReason::DECODER_REOPEN,
@@ -1182,9 +1302,19 @@ CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture(VideoPicture* p
   auto outputAdmission = m_outputAdmission.TryAdmit();
   if (!outputAdmission)
   {
+    CLog::Log(
+        LOGDEBUG,
+        "STAGE5-CODEC-LOOP output-result=OUTPUT_DROPPED waitReason=OUTPUT_ADMISSION_CLOSED "
+        "primarySequence={} timeline={} paused={} syncState={}",
+        pPicture ? pPicture->sourceContributorIdentity.packetSequence : 0,
+        pPicture ? pPicture->sourceContributorIdentity.timelineGeneration : 0, m_paused,
+        static_cast<int>(m_syncState));
     pPicture->Reset();
     return OUTPUT_DROPPED;
   }
+
+  const bool traceStartupOutput =
+      m_syncState != IDVDStreamPlayer::SYNC_INSYNC || m_outputSate == OUTPUT_AGAIN;
 
   m_bAbortOutput = false;
   const bool forceNextPicture = m_forceNextPicture;
@@ -1232,6 +1362,13 @@ CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture(VideoPicture* p
                                 orientation,
                                 renderReferences))
   {
+    CLog::Log(
+        LOGDEBUG,
+        "STAGE5-CODEC-LOOP output-result=OUTPUT_ABORT waitReason=RENDER_MANAGER_CONFIGURE_FAILED "
+        "primarySequence={} timeline={} paused={} syncState={} renderReferences={}",
+        pPicture->sourceContributorIdentity.packetSequence,
+        pPicture->sourceContributorIdentity.timelineGeneration, m_paused,
+        static_cast<int>(m_syncState), renderReferences);
     CLog::Log(LOGERROR, "{} - failed to configure renderer", __FUNCTION__);
     return OUTPUT_ABORT;
   }
@@ -1317,12 +1454,38 @@ CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture(VideoPicture* p
       m_renderManager.ResolveColorPolicy(*pPicture);
 
   m_renderManager.HandleGUIRenderStarvation();
+  if (traceStartupOutput)
+  {
+    CLog::Log(
+        LOGDEBUG,
+        "STAGE5-CODEC-LOOP wait-begin primarySequence={} timeline={} renderManagerReady=true "
+        "waitTimeoutMs={} request={} paused={} syncState={}",
+        pPicture->sourceContributorIdentity.packetSequence,
+        pPicture->sourceContributorIdentity.timelineGeneration, maxWaitTime.count(),
+        static_cast<int>(presentationRequest), m_paused, static_cast<int>(m_syncState));
+  }
   const CRenderManager::BufferWaitOutcome waitOutcome = m_renderManager.WaitForBuffer(
       m_bAbortOutput,
       maxWaitTime,
       [this]() { return m_messageQueue.HasPriorityMessages(); },
       pPicture->identity,
       presentationRequest);
+
+  if (traceStartupOutput || waitOutcome.result != CRenderManager::BufferWaitResult::AVAILABLE)
+  {
+    CLog::Log(
+        LOGDEBUG,
+        "STAGE5-CODEC-LOOP wait-result={} primarySequence={} timeline={} "
+        "renderManagerReady=true reservationValid={} freeSlots={} reservations={} retiring={} "
+        "backendCapacity={} producerBlock={} admissionOpen={}",
+        BufferWaitResultName(waitOutcome.result),
+        pPicture->sourceContributorIdentity.packetSequence,
+        pPicture->sourceContributorIdentity.timelineGeneration, waitOutcome.reservation.IsValid(),
+        waitOutcome.resources.logicalFreeSlots, waitOutcome.resources.reservationSlots,
+        waitOutcome.resources.retiringLifetimes,
+        static_cast<int>(waitOutcome.resources.backendCapacity),
+        static_cast<int>(waitOutcome.resources.producerBlock), waitOutcome.resources.admissionOpen);
+  }
 
   if (!outputAdmission)
   {
@@ -1336,6 +1499,13 @@ CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture(VideoPicture* p
   {
     // ALREADY_SATISFIED means the held paused presentation satisfies display
     // output; it does not mean this newly decoded picture was consumed.
+    CLog::Log(
+        LOGDEBUG,
+        "STAGE5-CODEC-LOOP output-result=OUTPUT_AGAIN waitReason={} primarySequence={} "
+        "timeline={}",
+        BufferWaitResultName(waitOutcome.result),
+        pPicture->sourceContributorIdentity.packetSequence,
+        pPicture->sourceContributorIdentity.timelineGeneration);
     return OUTPUT_AGAIN;
   }
 
@@ -1362,6 +1532,17 @@ CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture(VideoPicture* p
         submission.resources.admissionOpen);
     m_droppingStats.AddOutputDropGain(pPicture->pts, 1);
     return OUTPUT_DROPPED;
+  }
+
+  if (traceStartupOutput)
+  {
+    CLog::Log(
+        LOGDEBUG,
+        "STAGE5-CODEC-LOOP output-result=OUTPUT_NORMAL waitReason=AVAILABLE "
+        "primarySequence={} timeline={} handle={} rendererSubmissionAccepted=true",
+        pPicture->sourceContributorIdentity.packetSequence,
+        pPicture->sourceContributorIdentity.timelineGeneration,
+        waitOutcome.reservation.handle.ToString());
   }
 
   if (frameAdvance)

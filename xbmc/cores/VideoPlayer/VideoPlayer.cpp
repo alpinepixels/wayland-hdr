@@ -820,7 +820,7 @@ CVideoPlayer::CVideoPlayer(IPlayerCallback& callback)
   m_State.Clear();
 
   m_bAbortRequest = false;
-  m_timeline.Reset();
+  m_timeline.Reset(KODI::VIDEO::VideoLifecycleTransitionReason::OPEN);
   m_clock.SetTimelineGeneration(m_timeline.Generation());
   m_playSpeed = DVD_PLAYSPEED_NORMAL;
   m_streamPlayerSpeed = DVD_PLAYSPEED_NORMAL;
@@ -1342,7 +1342,7 @@ bool CVideoPlayer::OpenDemuxStream()
   if (len > 0 && tim > 0)
     m_pInputStream->SetReadRate(static_cast<uint32_t>(len * 1000 / tim));
 
-  m_timeline.Reset();
+  m_timeline.Reset(KODI::VIDEO::VideoLifecycleTransitionReason::STREAM_RECONFIGURE);
   m_clock.SetTimelineGeneration(m_timeline.Generation());
 
   if (m_updateStreamDetails)
@@ -1746,7 +1746,7 @@ void CVideoPlayer::Prepare()
   m_CurrentRadioRDS.hint.Clear();
   m_CurrentAudioID3.hint.Clear();
   m_SpeedState.Reset(DVD_NOPTS_VALUE);
-  m_timeline.Reset();
+  m_timeline.Reset(KODI::VIDEO::VideoLifecycleTransitionReason::OPEN);
   m_clock.SetTimelineGeneration(m_timeline.Generation());
   m_CurrentAudio.lastdts = DVD_NOPTS_VALUE;
   m_CurrentVideo.lastdts = DVD_NOPTS_VALUE;
@@ -1880,7 +1880,9 @@ void CVideoPlayer::Prepare()
     {
       if (m_pDemuxer->SeekTime(starttime.count(), true, &startpts))
       {
-        FlushBuffers(starttime.count() / 1000 * AV_TIME_BASE, true, true);
+        FlushBuffers(starttime.count() / 1000 * AV_TIME_BASE, true, true,
+                     VideoFlushPolicy::INVALIDATE,
+                     KODI::VIDEO::VideoLifecycleTransitionReason::SEEK);
         CLog::Log(LOGDEBUG, "{} - starting demuxer from: {}", __FUNCTION__, starttime.count());
       }
       else
@@ -2846,10 +2848,15 @@ bool CVideoPlayer::CheckPlayerInit(CCurrentStream& current)
   return false;
 }
 
-void CVideoPlayer::TimelineNormalizer::Reset()
+void CVideoPlayer::TimelineNormalizer::Reset(KODI::VIDEO::VideoLifecycleTransitionReason reason)
 {
+  const uint64_t previousGeneration = m_generation;
   m_offset = 0.0;
   ++m_generation;
+  CLog::Log(LOGWARNING,
+            "VIDEOTIMELINE transition oldTimeline={} newTimeline={} reason={}",
+            previousGeneration, m_generation,
+            KODI::VIDEO::VideoLifecycleTransitionReasonName(reason));
 }
 
 void CVideoPlayer::TimelineNormalizer::Apply(DemuxPacket* packet) const
@@ -3441,7 +3448,8 @@ void CVideoPlayer::HandleMessages()
             msg.GetSync(),
             m_clock.GetTimelineGeneration());
 
-        FlushBuffers(start, msg.GetAccurate(), msg.GetSync());
+        FlushBuffers(start, msg.GetAccurate(), msg.GetSync(), VideoFlushPolicy::INVALIDATE,
+                     KODI::VIDEO::VideoLifecycleTransitionReason::SEEK);
 
         CLog::Log(LOGWARNING,
                   "SEEKTRACE flush-complete targetMs={} startPts={:.3f} timeline={}",
@@ -3465,7 +3473,8 @@ void CVideoPlayer::HandleMessages()
             start,
             m_clock.GetTimelineGeneration());
 
-        FlushBuffers(start, false, true);
+        FlushBuffers(start, false, true, VideoFlushPolicy::INVALIDATE,
+                     KODI::VIDEO::VideoLifecycleTransitionReason::SEEK);
 
         CLog::Log(LOGWARNING,
                   "SEEKTRACE fallback-flush-complete targetMs={} startPts={:.3f} timeline={}",
@@ -3531,7 +3540,8 @@ void CVideoPlayer::HandleMessages()
 
         if (m_pDemuxer->SeekTime(time, true, &start))
         {
-          FlushBuffers(start, true, true);
+          FlushBuffers(start, true, true, VideoFlushPolicy::INVALIDATE,
+                       KODI::VIDEO::VideoLifecycleTransitionReason::SEEK);
           int64_t beforeSeek = GetTime();
           offset = DVD_TIME_TO_MSEC(start) - static_cast<int>(beforeSeek);
           m_callback.OnPlayBackSeekChapter(msg.GetChapter());
@@ -3542,7 +3552,8 @@ void CVideoPlayer::HandleMessages()
         CDVDInputStream::IChapter* pChapter = m_pInputStream->GetIChapter();
         if (pChapter && pChapter->SeekChapter(msg.GetChapter()))
         {
-          FlushBuffers(start, true, true);
+          FlushBuffers(start, true, true, VideoFlushPolicy::INVALIDATE,
+                       KODI::VIDEO::VideoLifecycleTransitionReason::SEEK);
           int64_t beforeSeek = GetTime();
           offset = DVD_TIME_TO_MSEC(start) - static_cast<int>(beforeSeek);
           m_callback.OnPlayBackSeekChapter(msg.GetChapter());
@@ -3712,7 +3723,8 @@ void CVideoPlayer::HandleMessages()
       if (m_pDemuxer)
       {
         m_pDemuxer->SetProgram(msg->m_value);
-        FlushBuffers(DVD_NOPTS_VALUE, false, true);
+        FlushBuffers(DVD_NOPTS_VALUE, false, true, VideoFlushPolicy::INVALIDATE,
+                     KODI::VIDEO::VideoLifecycleTransitionReason::STREAM_RECONFIGURE);
       }
     }
     else if (pMsg->IsType(CDVDMsg::PLAYER_SET_STATE))
@@ -4914,7 +4926,8 @@ bool CVideoPlayer::CloseStream(CCurrentStream& current, bool bWaitForBuffers)
 void CVideoPlayer::FlushBuffers(double pts,
                                 bool accurate,
                                 bool sync,
-                                VideoFlushPolicy videoPolicy)
+                                VideoFlushPolicy videoPolicy,
+                                KODI::VIDEO::VideoLifecycleTransitionReason timelineReason)
 {
   CLog::Log(LOGWARNING,
             "VIDEOFLUSH owner=CVideoPlayer pts={:.3f} accurate={} sync={} policy={}",
@@ -4945,7 +4958,7 @@ void CVideoPlayer::FlushBuffers(double pts,
 
     // Reset timeline normalization to prevent timestamp corrections accumulating across seeks.
     // This fixes desync issues with external subtitles after multiple seeks (issue #26647).
-    m_timeline.Reset();
+    m_timeline.Reset(timelineReason);
     m_clock.SetTimelineGeneration(m_timeline.Generation());
   }
 
@@ -5270,7 +5283,8 @@ int CVideoPlayer::OnDiscNavResult(void* pData, int iMessage)
         else
         {
           bool sync = !IsInMenuInternal();
-          FlushBuffers(DVD_NOPTS_VALUE, false, sync);
+          FlushBuffers(DVD_NOPTS_VALUE, false, sync, VideoFlushPolicy::INVALIDATE,
+                       KODI::VIDEO::VideoLifecycleTransitionReason::STREAM_RECONFIGURE);
           m_dvd.syncClock = true;
           m_dvd.state = DVDSTATE_NORMAL;
           if (m_pDemuxer)

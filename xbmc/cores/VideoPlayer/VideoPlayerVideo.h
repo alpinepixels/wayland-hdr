@@ -16,6 +16,7 @@
 #include "IVideoPlayer.h"
 #include "PTSTracker.h"
 #include "PlaybackOutputAdmission.h"
+#include "VideoLifecycleTransitionReason.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderManager.h"
 #include "threads/Thread.h"
 #include "utils/BitstreamStats.h"
@@ -340,6 +341,8 @@ protected:
   uint64_t m_duplicateSubmissionCount{0};
   CDecoderRecoveryState m_recovery;
   uint32_t m_pictureEpoch{1};
+  KODI::VIDEO::VideoLifecycleTransitionReason m_contributorLifecycleReason{
+      KODI::VIDEO::VideoLifecycleTransitionReason::UNKNOWN};
   uint64_t m_pictureSequence{0};
   bool m_forceNextPicture{true};
   double m_recoveryBoundaryPts{DVD_NOPTS_VALUE};

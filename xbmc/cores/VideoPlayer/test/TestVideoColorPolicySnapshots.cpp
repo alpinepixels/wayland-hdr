@@ -264,13 +264,13 @@ TEST(TestVideoColorPolicySnapshots, DisplayLuminanceChangeAdvancesOnlyDisplayGen
   EXPECT_EQ(changed.settings.generation, initial.settings.generation);
 }
 
-TEST(TestVideoColorPolicySnapshots, DolbyVisionNlqCapabilityAdvancesOnlyRendererGeneration)
+TEST(TestVideoColorPolicySnapshots, DolbyVisionResidualCapabilityAdvancesOnlyRendererGeneration)
 {
   VideoColorPolicySnapshotOwner owner;
   const auto initial = owner.Publish(Candidate());
 
   auto candidate = Candidate();
-  candidate.renderer.dolbyVisionNlqReshape = true;
+  candidate.renderer.dolbyVision = DolbyVisionProcessingCapability::RESIDUAL_FEL;
   const auto changed = owner.Publish(candidate);
   EXPECT_EQ(changed.renderer.generation, initial.renderer.generation + 1);
   EXPECT_EQ(changed.display.generation, initial.display.generation);
@@ -364,7 +364,7 @@ TEST(TestVideoColorPolicySnapshots, SemanticEqualityIgnoresGeneration)
   left.settings.generation = 3;
   right.settings.generation = 97;
   EXPECT_TRUE(HasSameRendererColorCapabilities(left.renderer, right.renderer));
-  right.renderer.dolbyVisionNlqReshape = true;
+  right.renderer.dolbyVision = DolbyVisionProcessingCapability::RESIDUAL_FEL;
   EXPECT_FALSE(HasSameRendererColorCapabilities(left.renderer, right.renderer));
   EXPECT_TRUE(HasSameDisplayColorCapabilities(left.display, right.display));
   EXPECT_TRUE(HasSameVideoColorPolicySettings(left.settings, right.settings));

@@ -11,9 +11,12 @@
 #include "DVDVideoCodec.h"
 #include "DVDVideoPP.h"
 #include "FFmpegSecondaryContributorDecoder.h"
+#include "PackedP7InputAdmissionQueue.h"
+#include "PendingPrimaryContributorQueue.h"
 #include "cores/VideoPlayer/DVDCodecs/DVDCodecs.h"
 #include "cores/VideoPlayer/DVDStreamInfo.h"
 
+#include <cstddef>
 #include <memory>
 #include <optional>
 #include <string>
@@ -22,6 +25,7 @@
 extern "C"
 {
 #include <libavcodec/avcodec.h>
+#include <libavcodec/bsf.h>
 #include <libavfilter/avfilter.h>
 #include <libavformat/avformat.h>
 #include <libavutil/avutil.h>
@@ -33,12 +37,25 @@ class CVideoBufferPoolFFmpeg;
 class CDVDVideoCodecFFmpeg : public CDVDVideoCodec, public ICallbackHWAccel
 {
 public:
+  enum class PackedP7PrimaryFilterStatus
+  {
+    READY,
+    BACKPRESSURE,
+    FAILED,
+  };
+
   explicit CDVDVideoCodecFFmpeg(CProcessInfo &processInfo);
   ~CDVDVideoCodecFFmpeg() override;
+  [[nodiscard]] static bool ShouldForcePackedP7SoftwarePrimary(
+      const CDVDStreamInfo& hints,
+      bool diagnosticEnabled) noexcept;
   bool Open(CDVDStreamInfo &hints, CDVDCodecOptions &options) override;
   bool AddData(const DemuxPacket &packet) override;
-  void SetPictureEpoch(uint32_t epoch) override { m_pictureEpoch = epoch; }
-  void SetSourceContributorTimeline(uint64_t timelineGeneration) override;
+  void SetPictureEpoch(uint32_t epoch,
+                       KODI::VIDEO::VideoLifecycleTransitionReason reason) override;
+  void SetSourceContributorTimeline(
+      uint64_t timelineGeneration,
+      KODI::VIDEO::VideoLifecycleTransitionReason reason) override;
   void Reset() override;
   void Reopen() override;
   CDVDVideoCodec::VCReturn GetPicture(VideoPicture* pVideoPicture) override;
@@ -50,7 +67,33 @@ public:
 
   IHardwareDecoder* GetHWAccel() override;
   bool GetPictureCommon(VideoPicture* pVideoPicture) override;
-  [[nodiscard]] std::optional<SecondaryVideoContributorFrame> TakeSecondaryContributor();
+  [[nodiscard]] std::optional<SecondaryVideoContributorFrame> TakeSecondaryContributor(
+      const SourceContributorIdentity& primaryContributor);
+  [[nodiscard]] bool RequiresExactEnhancementContributor(const VideoPicture& picture) const;
+  [[nodiscard]] CDVDVideoCodec::VCReturn FinalizePictureForOutput(VideoPicture* picture);
+  [[nodiscard]] CDVDVideoCodec::VCReturn ReleaseCompletedPendingPrimary(
+      VideoPicture* picture);
+  void InvalidatePendingPrimaryContributors(
+      uint64_t activeTimelineGeneration,
+      KODI::VIDEO::VideoLifecycleTransitionReason reason);
+  void ConfigurePendingPrimaryCapacity() noexcept;
+  void ConfigurePackedP7InputAdmissionCapacity() noexcept;
+  void InvalidatePackedP7InputAdmissions(
+      KODI::VIDEO::VideoLifecycleTransitionReason reason) noexcept;
+  void LogPackedP7DecoderCapacity(
+      KODI::VIDEO::VideoLifecycleTransitionReason reason) const;
+  [[nodiscard]] bool PumpPackedP7PrimaryInputAdmissions();
+  [[nodiscard]] bool InitializePackedP7PrimarySplitter(const AVCodecParameters& input);
+  void ResetPackedP7PrimarySplitter() noexcept;
+  [[nodiscard]] PackedP7PrimaryFilterStatus FilterPackedP7Primary(
+      PackedP7InputAdmissionQueue::Admission& admission);
+  [[nodiscard]] bool SubmitPackedP7Secondary(
+      PackedP7InputAdmissionQueue::Admission& admission);
+  void LogPackedP7PendingProgress() const;
+  [[nodiscard]] std::size_t GetPendingPrimaryContributorDepth() const noexcept
+  {
+    return m_pendingPrimaryContributors.Size();
+  }
 
 protected:
   void Dispose();
@@ -71,6 +114,17 @@ protected:
   AVCodecContext* m_pCodecContext = nullptr;;
   std::unique_ptr<SecondaryVideoContributorMailbox> m_secondaryContributorMailbox;
   std::unique_ptr<FFmpegSecondaryContributorDecoder> m_secondaryContributorDecoder;
+  AVBSFContext* m_primaryP7Splitter{nullptr};
+  PackedP7InputAdmissionQueue m_packedP7InputAdmissions;
+  PendingPrimaryContributorQueue m_pendingPrimaryContributors;
+  std::optional<FFmpegSecondaryContributorDecoderStatus> m_secondaryContributorFailure;
+  bool m_secondaryContributorAssociationLogged{false};
+  uint64_t m_secondaryInputsSincePending{0};
+  bool m_primaryDrainDeferredLogged{false};
+  bool m_primaryP7FilterFailed{false};
+  bool m_diagnosticP7SoftwarePrimary{false};
+  KODI::VIDEO::VideoLifecycleTransitionReason m_secondaryContributorTransitionReason{
+      KODI::VIDEO::VideoLifecycleTransitionReason::UNKNOWN};
   std::shared_ptr<CVideoBufferPoolFFmpeg> m_videoBufferPool;
 
   std::string m_filters;

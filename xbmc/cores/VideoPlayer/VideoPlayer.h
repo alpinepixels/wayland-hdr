@@ -14,6 +14,7 @@
 #include "FileItem.h"
 #include "IVideoPlayer.h"
 #include "PlaybackOutputAdmission.h"
+#include "VideoLifecycleTransitionReason.h"
 #include "VideoPlayerAudioID3.h"
 #include "VideoPlayerRadioRDS.h"
 #include "VideoPlayerSubtitle.h"
@@ -488,7 +489,9 @@ protected:
       double pts,
       bool accurate,
       bool sync,
-      VideoFlushPolicy videoPolicy = VideoFlushPolicy::INVALIDATE);
+      VideoFlushPolicy videoPolicy = VideoFlushPolicy::INVALIDATE,
+      KODI::VIDEO::VideoLifecycleTransitionReason timelineReason =
+          KODI::VIDEO::VideoLifecycleTransitionReason::FLUSH);
 
   void HandleMessages();
   // Independent control-thread observer for Phase-9 liveness. It has no
@@ -590,7 +593,7 @@ protected:
 
   struct TimelineNormalizer
   {
-    void Reset();
+    void Reset(KODI::VIDEO::VideoLifecycleTransitionReason reason);
     void Apply(DemuxPacket* packet) const;
     void AddCorrection(DemuxPacket* packet, double correction);
     double ToSource(double timestamp) const;

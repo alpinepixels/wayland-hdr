@@ -921,9 +921,7 @@ VideoSourceColorState BuildVideoSourceColorState(const AVFrame& frame,
 
     if (doviMetadata && IsDoviMetadataSideDataStructurallyValid(*doviMetadata))
     {
-      const auto* metadata = reinterpret_cast<const AVDOVIMetadata*>(doviMetadata->data);
-      const AVDOVIRpuDataHeader* header = av_dovi_get_header(metadata);
-      if (header->disable_residual_flag == 0)
+      if (RequiresDolbyVisionResidualReconstruction(state.dolbyVisionReshape))
         description.residualRequirement = DolbyVisionResidualRequirement::REQUIRED;
     }
     description.baseLayerCompatibility =

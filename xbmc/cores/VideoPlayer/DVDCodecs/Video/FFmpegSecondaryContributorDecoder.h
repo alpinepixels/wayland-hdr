@@ -8,10 +8,14 @@
 #pragma once
 
 #include "FFmpegVideoPacket.h"
+#include "LayeredRecoveryQualification.h"
+#include "cores/VideoPlayer/VideoLifecycleTransitionReason.h"
 #include "cores/VideoPlayer/SecondaryVideoContributor.h"
 
 #include <memory>
+#include <map>
 #include <optional>
+#include <set>
 
 extern "C"
 {
@@ -22,12 +26,103 @@ extern "C"
 enum class FFmpegSecondaryContributorDecoderStatus
 {
   READY,
+  DUPLICATE_SUBMISSION,
   CAPABILITY_UNAVAILABLE,
   INITIALIZATION_FAILED,
   INVALID_PACKET,
   STALE_TIMELINE,
   DECODER_ERROR,
   MAILBOX_REJECTED,
+};
+
+/*! \brief Stable diagnostic name for a secondary-contributor qualification result.
+ *
+ * The value describes a local decoder/ownership boundary only. It neither
+ * creates an association nor grants presentation authority.
+ */
+[[nodiscard]] constexpr const char* FFmpegSecondaryContributorDecoderStatusName(
+    FFmpegSecondaryContributorDecoderStatus status) noexcept
+{
+  switch (status)
+  {
+    case FFmpegSecondaryContributorDecoderStatus::READY:
+      return "ready";
+    case FFmpegSecondaryContributorDecoderStatus::DUPLICATE_SUBMISSION:
+      return "duplicate-submission";
+    case FFmpegSecondaryContributorDecoderStatus::CAPABILITY_UNAVAILABLE:
+      return "capability-unavailable";
+    case FFmpegSecondaryContributorDecoderStatus::INITIALIZATION_FAILED:
+      return "initialization-failed";
+    case FFmpegSecondaryContributorDecoderStatus::INVALID_PACKET:
+      return "invalid-packet";
+    case FFmpegSecondaryContributorDecoderStatus::STALE_TIMELINE:
+      return "stale-timeline";
+    case FFmpegSecondaryContributorDecoderStatus::DECODER_ERROR:
+      return "decoder-error";
+    case FFmpegSecondaryContributorDecoderStatus::MAILBOX_REJECTED:
+      return "mailbox-rejected";
+  }
+  return "unknown";
+}
+
+/*! \brief Decoder-lifetime admission ledger for exact source contributors.
+ *
+ * A contributor is reserved before secondary splitter submission so a primary
+ * decoder retry cannot submit it again. A splitter rejection releases that
+ * reservation. This guard intentionally uses only SourceContributorIdentity;
+ * it never uses timestamps or decode order.
+ */
+class FFmpegSecondaryContributorSubmissionGuard
+{
+public:
+  enum class Result
+  {
+    ACCEPTED,
+    DUPLICATE_IDENTITY,
+  };
+
+  [[nodiscard]] Result Record(const SourceContributorIdentity& identity)
+  {
+    return m_submittedIdentities.insert(identity).second ? Result::ACCEPTED
+                                                          : Result::DUPLICATE_IDENTITY;
+  }
+
+  void Forget(const SourceContributorIdentity& identity)
+  {
+    m_submittedIdentities.erase(identity);
+  }
+
+  [[nodiscard]] bool Contains(const SourceContributorIdentity& identity) const noexcept
+  {
+    return m_submittedIdentities.contains(identity);
+  }
+
+  void Reset() noexcept { m_submittedIdentities.clear(); }
+
+private:
+  struct IdentityLess
+  {
+    [[nodiscard]] bool operator()(const SourceContributorIdentity& lhs,
+                                  const SourceContributorIdentity& rhs) const noexcept
+    {
+      return lhs.packetSequence < rhs.packetSequence ||
+             (lhs.packetSequence == rhs.packetSequence &&
+              lhs.timelineGeneration < rhs.timelineGeneration);
+    }
+  };
+
+  std::set<SourceContributorIdentity, IdentityLess> m_submittedIdentities;
+};
+
+struct SourceContributorIdentityLess
+{
+  [[nodiscard]] bool operator()(const SourceContributorIdentity& lhs,
+                                const SourceContributorIdentity& rhs) const noexcept
+  {
+    return lhs.packetSequence < rhs.packetSequence ||
+           (lhs.packetSequence == rhs.packetSequence &&
+            lhs.timelineGeneration < rhs.timelineGeneration);
+  }
 };
 
 class FFmpegSecondaryContributorDecoder
@@ -46,9 +141,29 @@ public:
   [[nodiscard]] FFmpegSecondaryContributorDecoderStatus Initialize(const AVCodecParameters& input,
                                                                     AVRational timeBase);
   [[nodiscard]] FFmpegSecondaryContributorDecoderStatus Submit(OwnedFFmpegVideoPacket packet);
+  [[nodiscard]] bool HasReservedSubmission(
+      const SourceContributorIdentity& identity) const noexcept
+  {
+    return m_submissionGuard.Contains(identity);
+  }
+  void LogDecoderCapacity(KODI::VIDEO::VideoLifecycleTransitionReason reason) const;
+  void SetActiveDecoderEpoch(uint32_t activeDecoderEpoch) noexcept;
+  [[nodiscard]] uint32_t GetActiveDecoderEpoch() const noexcept { return m_activeDecoderEpoch; }
   void SetActiveTimeline(uint64_t activeTimelineGeneration) noexcept;
   void Reset(uint64_t activeTimelineGeneration) noexcept;
   [[nodiscard]] std::optional<SecondaryVideoContributorFrame> TakeContributor();
+  [[nodiscard]] std::optional<LayeredRecoveryFact> GetLayeredRecoveryFact(
+      const SourceContributorIdentity& identity,
+      uint32_t decoderEpoch) const noexcept;
+  [[nodiscard]] LayeredRecoveryState GetLayeredRecoveryState() const noexcept
+  {
+    return m_layeredRecoveryState;
+  }
+  void AdvanceLayeredRecoveryState(const SourceContributorIdentity& identity,
+                                   uint32_t decoderEpoch,
+                                   const std::optional<LayeredRecoveryFact>& fact) noexcept;
+  void ForgetLayeredRecoveryFact(const SourceContributorIdentity& identity,
+                                 uint32_t decoderEpoch) noexcept;
 
   // This is the sole decoded-frame admission boundary and is public for focused
   // tests. It never creates a VideoPicture or presentation identity.
@@ -56,12 +171,56 @@ public:
       OwnedSecondaryVideoContributorFrame frame);
 
 private:
+  friend class FFmpegSecondaryContributorDecoderTestAccess;
+
+  struct FfmpegOperations
+  {
+    int (*bsfSendPacket)(AVBSFContext*, AVPacket*){av_bsf_send_packet};
+    int (*bsfReceivePacket)(AVBSFContext*, AVPacket*){av_bsf_receive_packet};
+    int (*codecSendPacket)(AVCodecContext*, const AVPacket*){avcodec_send_packet};
+    int (*codecReceiveFrame)(AVCodecContext*, AVFrame*){avcodec_receive_frame};
+    void (*bsfFlush)(AVBSFContext*){av_bsf_flush};
+    void (*codecFlush)(AVCodecContext*){avcodec_flush_buffers};
+  };
+
+  struct InFlightFilteredPacket
+  {
+    enum class SubmissionState
+    {
+      READY_FOR_DECODER,
+      DECODER_BACKPRESSURE,
+    };
+
+    OwnedFFmpegVideoPacket packet;
+    SourceContributorIdentity contributor;
+    uint32_t decoderEpoch{0};
+    SubmissionState state{SubmissionState::READY_FOR_DECODER};
+  };
+
   [[nodiscard]] FFmpegSecondaryContributorDecoderStatus Drain();
+  [[nodiscard]] FFmpegSecondaryContributorDecoderStatus DrainDecodedFrames();
+  [[nodiscard]] FFmpegSecondaryContributorDecoderStatus SubmitInFlightFilteredPacket();
+  [[nodiscard]] FFmpegSecondaryContributorDecoderStatus FailClosed(
+      FFmpegSecondaryContributorDecoderStatus status) noexcept;
+  void ReleaseInFlightPacket() noexcept { m_inFlightPacket.reset(); }
   [[nodiscard]] FFmpegSecondaryContributorDecoderStatus EnsureTimeline(
       const SourceContributorIdentity& identity);
+  void RecordLayeredRecoveryFact(const AVPacket& packet,
+                                 const FFmpegVideoPacketProvenance& provenance);
+  void InvalidateLayeredRecoveryFacts() noexcept;
 
   SecondaryVideoContributorMailbox& m_mailbox;
   AVBSFContext* m_splitter{nullptr};
   AVCodecContext* m_decoder{nullptr};
   AVRational m_timeBase{0, 1};
+  uint32_t m_activeDecoderEpoch{0};
+  uint64_t m_inputsSinceReset{0};
+  FFmpegSecondaryContributorSubmissionGuard m_submissionGuard;
+  std::optional<InFlightFilteredPacket> m_inFlightPacket;
+  FfmpegOperations m_operations;
+  bool m_bsfInputPending{false};
+  bool m_failedClosed{false};
+  LayeredRecoveryState m_layeredRecoveryState{LayeredRecoveryState::UNRESOLVED};
+  std::map<SourceContributorIdentity, LayeredRecoveryFact, SourceContributorIdentityLess>
+      m_layeredRecoveryFacts;
 };

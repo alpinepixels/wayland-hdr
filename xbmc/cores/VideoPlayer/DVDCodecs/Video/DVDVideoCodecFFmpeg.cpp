@@ -34,9 +34,12 @@
 #include <libplacebo/utils/dolbyvision.h>
 #endif
 
+#include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <memory>
 #include <mutex>
+#include <sstream>
 
 extern "C"
 {
@@ -75,6 +78,115 @@ enum EFilterFlags
   FILTER_DEINTERLACE_HALFED = 0x20, //< do half rate deinterlacing
   FILTER_ROTATE = 0x40, //< rotate image according to the codec hints
 };
+
+namespace
+{
+[[nodiscard]] bool PackedP7PacketDiagnosticsEnabled()
+{
+  static const bool enabled = std::getenv("KODI_STAGE5_DIAGNOSTIC_P7_PACKET_NALS") != nullptr;
+  return enabled;
+}
+
+[[nodiscard]] int HvccNalLengthSize(const AVCodecParameters* parameters)
+{
+  if (!parameters || !parameters->extradata || parameters->extradata_size < 22 ||
+      parameters->extradata[0] != 1)
+  {
+    return 0;
+  }
+  return (parameters->extradata[21] & 0x03) + 1;
+}
+
+[[nodiscard]] std::string DescribeHevcPacketNals(const AVPacket& packet, int nalLengthSize)
+{
+  std::ostringstream vcl;
+  std::ostringstream wrappedElVcl;
+  bool firstVcl = true;
+  bool firstWrappedVcl = true;
+  int nalCount = 0;
+  int rpuCount = 0;
+
+  auto appendNal = [](std::ostringstream& stream, bool& first, const uint8_t* data,
+                      int size) {
+    if (!data || size < 2)
+      return;
+    const int type = (data[0] >> 1) & 0x3f;
+    if (type > 31)
+      return;
+    const int layerId = ((data[0] & 0x01) << 5) | ((data[1] >> 3) & 0x1f);
+    if (!first)
+      stream << ',';
+    stream << type << ':' << layerId;
+    first = false;
+  };
+
+  const uint8_t* cursor = packet.data;
+  const uint8_t* const end = packet.data + packet.size;
+  while (cursor && cursor < end)
+  {
+    int payloadSize = 0;
+    if (nalLengthSize > 0)
+    {
+      if (end - cursor < nalLengthSize)
+        break;
+      for (int index = 0; index < nalLengthSize; ++index)
+        payloadSize = (payloadSize << 8) | cursor[index];
+      cursor += nalLengthSize;
+      if (payloadSize < 0 || end - cursor < payloadSize)
+        break;
+    }
+    else
+    {
+      const uint8_t* start = cursor;
+      while (start + 3 < end &&
+             !(start[0] == 0 && start[1] == 0 && (start[2] == 1 ||
+                                                   (start + 3 < end && start[2] == 0 &&
+                                                    start[3] == 1))))
+        ++start;
+      if (start + 3 >= end)
+        break;
+      cursor = start + (start[2] == 1 ? 3 : 4);
+      const uint8_t* next = cursor;
+      while (next + 3 < end &&
+             !(next[0] == 0 && next[1] == 0 && (next[2] == 1 ||
+                                                (next + 3 < end && next[2] == 0 &&
+                                                 next[3] == 1))))
+        ++next;
+      payloadSize = static_cast<int>(next - cursor);
+    }
+
+    if (payloadSize >= 2)
+    {
+      ++nalCount;
+      appendNal(vcl, firstVcl, cursor, payloadSize);
+      const int type = (cursor[0] >> 1) & 0x3f;
+      if (type == 62)
+        ++rpuCount;
+      // dovi_split identifies UNSPEC63 as the packed outer wrapper and
+      // removes these two bytes before feeding the EL branch.
+      if (type == 63 && payloadSize >= 4)
+        appendNal(wrappedElVcl, firstWrappedVcl, cursor + 2, payloadSize - 2);
+    }
+    cursor += payloadSize;
+  }
+
+  std::ostringstream result;
+  result << "size=" << packet.size << " nals=" << nalCount << " rpuNals=" << rpuCount
+         << " vcl=[" << vcl.str() << "] wrappedElVcl=[" << wrappedElVcl.str() << ']';
+  return result.str();
+}
+
+void LogPackedP7PacketNals(const char* branch,
+                           const SourceContributorIdentity& identity,
+                           const AVPacket& packet,
+                           int nalLengthSize)
+{
+  if (!PackedP7PacketDiagnosticsEnabled())
+    return;
+  CLog::Log(LOGDEBUG, "STAGE5-P7 {}-au identity={}:{} {}", branch, identity.packetSequence,
+            identity.timelineGeneration, DescribeHevcPacketNals(packet, nalLengthSize));
+}
+} // unnamed namespace
 
 //------------------------------------------------------------------------------
 // Video Buffers
@@ -335,6 +447,17 @@ CDVDVideoCodecFFmpeg::~CDVDVideoCodecFFmpeg()
   Dispose();
 }
 
+bool CDVDVideoCodecFFmpeg::ShouldForcePackedP7SoftwarePrimary(
+    const CDVDStreamInfo& hints,
+    bool diagnosticEnabled) noexcept
+{
+  // This probe is deliberately limited to the exact packed-P7 path whose
+  // primary packet is split through dovi_split(mode=bl_rpu). It must not
+  // silently alter a container-associated layered stream.
+  return diagnosticEnabled && hints.codec == AV_CODEC_ID_HEVC && hints.dovi.dv_profile == 7 &&
+         !hints.containerAssociation;
+}
+
 bool CDVDVideoCodecFFmpeg::Open(CDVDStreamInfo& hints, CDVDCodecOptions& options)
 {
   if (hints.cryptoSession)
@@ -345,6 +468,17 @@ bool CDVDVideoCodecFFmpeg::Open(CDVDStreamInfo& hints, CDVDCodecOptions& options
 
   m_hints = hints;
   m_options = options;
+  m_diagnosticP7SoftwarePrimary = ShouldForcePackedP7SoftwarePrimary(
+      hints, std::getenv("KODI_STAGE5_DIAGNOSTIC_P7_SOFTWARE_PRIMARY") != nullptr);
+  const bool forceSoftware = (hints.codecOptions & CODEC_FORCE_SOFTWARE) != 0 ||
+                             m_diagnosticP7SoftwarePrimary;
+  if (m_diagnosticP7SoftwarePrimary)
+  {
+    CLog::Log(LOGDEBUG,
+              "STAGE5-P7 software-primary-probe enabled=true codec-open=software "
+              "profile={}",
+              hints.dovi.dv_profile);
+  }
 
   const AVCodec* pCodec = nullptr;
 
@@ -364,8 +498,7 @@ bool CDVDVideoCodecFFmpeg::Open(CDVDStreamInfo& hints, CDVDCodecOptions& options
   // To get hwaccels we look for decoders registered for `av1` (unless sw decoding is enforced).
   // The decoder state check is needed to successfully fallback to sw decoding if
   // necessary (on retry).
-  if (hints.codec == AV_CODEC_ID_AV1 && m_decoderState != STATE_HW_FAILED &&
-      !(hints.codecOptions & CODEC_FORCE_SOFTWARE))
+  if (hints.codec == AV_CODEC_ID_AV1 && m_decoderState != STATE_HW_FAILED && !forceSoftware)
     pCodec = avcodec_find_decoder_by_name("av1");
 
   if (!pCodec)
@@ -395,7 +528,7 @@ bool CDVDVideoCodecFFmpeg::Open(CDVDStreamInfo& hints, CDVDCodecOptions& options
 #endif
 
   // setup threading model
-  if (!(hints.codecOptions & CODEC_FORCE_SOFTWARE))
+  if (!forceSoftware)
   {
     if (m_decoderState == STATE_NONE)
     {
@@ -489,30 +622,86 @@ bool CDVDVideoCodecFFmpeg::Open(CDVDStreamInfo& hints, CDVDCodecOptions& options
   // A packed Profile-7 stream may expose an EL only through dovi_split. This
   // branch is intentionally contributor-only: primary decode and presentation
   // remain independent of whether the optional capability is present.
-  if (hints.codec == AV_CODEC_ID_HEVC && hints.dovi.dv_profile == 7 && !hints.containerAssociation)
+  const bool isProfile7Hevc = hints.codec == AV_CODEC_ID_HEVC && hints.dovi.dv_profile == 7;
+  if (isProfile7Hevc)
   {
-    AVCodecParameters* parameters = avcodec_parameters_alloc();
-    if (parameters && avcodec_parameters_from_context(parameters, m_pCodecContext) >= 0)
+    CLog::Log(LOGDEBUG,
+              "ENHANCED-CONTRIBUTOR qualification source=profile-7 baseLayer={} enhancementLayer={} "
+              "rpu={} topology={}",
+              hints.dovi.bl_present_flag != 0, hints.dovi.el_present_flag != 0,
+              hints.dovi.rpu_present_flag != 0,
+              hints.containerAssociation ? "container-associated" : "not-container-associated");
+
+    if (hints.containerAssociation)
     {
-      m_secondaryContributorMailbox = std::make_unique<SecondaryVideoContributorMailbox>(0);
-      m_secondaryContributorDecoder =
-          std::make_unique<FFmpegSecondaryContributorDecoder>(*m_secondaryContributorMailbox);
-      if (m_secondaryContributorDecoder->Initialize(*parameters, {1, AV_TIME_BASE}) !=
-          FFmpegSecondaryContributorDecoderStatus::READY)
-      {
-        m_secondaryContributorDecoder.reset();
-        m_secondaryContributorMailbox.reset();
-      }
+      CLog::Log(LOGDEBUG,
+                "ENHANCED-CONTRIBUTOR qualification source=profile-7 outcome=primary-only "
+                "reason=container-topology-without-access-unit-association");
     }
-    avcodec_parameters_free(&parameters);
+    else
+    {
+      AVCodecParameters* parameters = avcodec_parameters_alloc();
+      if (parameters && avcodec_parameters_from_context(parameters, m_pCodecContext) >= 0)
+      {
+        if (!InitializePackedP7PrimarySplitter(*parameters))
+        {
+          CLog::Log(LOGDEBUG,
+                    "ENHANCED-CONTRIBUTOR qualification source=packed-profile-7 outcome=disabled "
+                    "reason=primary-bl-rpu-splitter-unavailable");
+        }
+        else
+        {
+          m_secondaryContributorMailbox = std::make_unique<SecondaryVideoContributorMailbox>(0);
+          m_secondaryContributorDecoder =
+              std::make_unique<FFmpegSecondaryContributorDecoder>(*m_secondaryContributorMailbox);
+          const auto secondaryStatus =
+              m_secondaryContributorDecoder->Initialize(*parameters, {1, AV_TIME_BASE});
+          if (secondaryStatus != FFmpegSecondaryContributorDecoderStatus::READY)
+          {
+            CLog::Log(LOGDEBUG,
+                      "ENHANCED-CONTRIBUTOR qualification source=packed-profile-7 outcome=disabled "
+                      "reason={}",
+                      FFmpegSecondaryContributorDecoderStatusName(secondaryStatus));
+            m_secondaryContributorDecoder.reset();
+            m_secondaryContributorMailbox.reset();
+            av_bsf_free(&m_primaryP7Splitter);
+          }
+          else
+          {
+            ConfigurePendingPrimaryCapacity();
+            ConfigurePackedP7InputAdmissionCapacity();
+            LogPackedP7DecoderCapacity(KODI::VIDEO::VideoLifecycleTransitionReason::OPEN);
+            CLog::Log(LOGDEBUG, "ENHANCED-CONTRIBUTOR detected packed Profile-7 source; "
+                                "primary BL+RPU and secondary EL decoding enabled");
+          }
+        }
+      }
+      avcodec_parameters_free(&parameters);
+    }
   }
   return true;
 }
 
 void CDVDVideoCodecFFmpeg::Dispose()
 {
+  InvalidatePackedP7InputAdmissions(KODI::VIDEO::VideoLifecycleTransitionReason::SHUTDOWN);
+  InvalidatePendingPrimaryContributors(0,
+                                       KODI::VIDEO::VideoLifecycleTransitionReason::SHUTDOWN);
+  if (m_secondaryContributorMailbox)
+  {
+    CLog::Log(LOGWARNING,
+              "ENHANCED-CONTRIBUTOR mailbox-invalidation oldTimeline={} newTimeline={} "
+              "oldEpoch={} newEpoch={} pending={} reason={}",
+              m_secondaryContributorMailbox->GetActiveTimelineGeneration(), 0, m_pictureEpoch, 0,
+              m_secondaryContributorMailbox->HasPendingContributor(),
+              KODI::VIDEO::VideoLifecycleTransitionReasonName(
+                  m_secondaryContributorTransitionReason));
+  }
   m_secondaryContributorDecoder.reset();
   m_secondaryContributorMailbox.reset();
+  av_bsf_free(&m_primaryP7Splitter);
+  m_secondaryContributorFailure.reset();
+  m_secondaryContributorAssociationLogged = false;
   av_frame_free(&m_pFrame);
   av_frame_free(&m_pDecodedFrame);
   av_frame_free(&m_pFilterFrame);
@@ -626,15 +815,6 @@ bool CDVDVideoCodecFFmpeg::AddData(const DemuxPacket& packet)
     Reset();
   }
 
-  if (packet.recoveryPoint)
-    m_started = true;
-
-  m_dts = packet.dts;
-
-#if LIBAVCODEC_VERSION_MAJOR < 60
-  m_pCodecContext->reordered_opaque = pts_dtoi(packet.pts);
-#endif
-
   MakeOwnedFFmpegVideoPacketResult ownedPacket =
       MakeOwnedFFmpegVideoPacket(packet, m_pictureEpoch);
   if (!ownedPacket.IsSuccess())
@@ -646,18 +826,98 @@ bool CDVDVideoCodecFFmpeg::AddData(const DemuxPacket& packet)
 
   if (m_secondaryContributorDecoder)
   {
-    OwnedFFmpegVideoPacket secondaryPacket{av_packet_clone(ownedPacket.packet.get())};
-    if (secondaryPacket)
+    ConfigurePackedP7InputAdmissionCapacity();
+    const auto admissionResult = m_packedP7InputAdmissions.Admit(
+        std::move(ownedPacket.packet), {packet.pts, packet.dts, packet.recoveryPoint});
+    const SourceContributorIdentity identity{packet.m_packetSequence, packet.m_timelineGeneration};
+
+    if (admissionResult == PackedP7InputAdmissionQueue::AdmitResult::INVALID_PACKET)
     {
-      const auto status = m_secondaryContributorDecoder->Submit(std::move(secondaryPacket));
-      if (status != FFmpegSecondaryContributorDecoderStatus::READY)
-      {
-        CLog::Log(LOGDEBUG,
-                  "CDVDVideoCodecFFmpeg - secondary contributor branch rejected packet status={}",
-                  static_cast<int>(status));
-      }
+      CLog::Log(LOGERROR,
+                "STAGE5-FEL packet admission identity={}:{} result=INVALID_PACKET pendingDepth={}",
+                identity.packetSequence, identity.timelineGeneration,
+                m_packedP7InputAdmissions.Size());
+      return false;
     }
+    if (admissionResult == PackedP7InputAdmissionQueue::AdmitResult::CAPACITY_EXHAUSTED)
+    {
+      // Neither branch has received this packet. The caller may retry without
+      // duplicating a secondary source submission.
+      CLog::Log(LOGDEBUG,
+                "STAGE5-FEL packet admission identity={}:{} primaryConsumed=false "
+                "secondaryConsumed=false result=RETRY pendingDepth={}",
+                identity.packetSequence, identity.timelineGeneration,
+                m_packedP7InputAdmissions.Size());
+      return false;
+    }
+    if (admissionResult == PackedP7InputAdmissionQueue::AdmitResult::PRIMARY_ALREADY_CONSUMED)
+    {
+      CLog::Log(LOGWARNING,
+                "STAGE5-FEL packet admission identity={}:{} primaryConsumed=true "
+                "secondaryConsumed=true result=RETRY pendingDepth={}",
+                identity.packetSequence, identity.timelineGeneration,
+                m_packedP7InputAdmissions.Size());
+      return true;
+    }
+
+    auto* admission = m_packedP7InputAdmissions.Find(identity);
+    if (!admission)
+    {
+      CLog::Log(LOGERROR,
+                "STAGE5-FEL packet admission identity={}:{} result=INTERNAL_MISSING_ADMISSION",
+                identity.packetSequence, identity.timelineGeneration);
+      return false;
+    }
+
+    // A retry of a source packet already owned by this queue performs only the
+    // outstanding primary-side work. The secondary branch is submitted once.
+    if (!admission->secondaryConsumed && !SubmitPackedP7Secondary(*admission))
+    {
+      CLog::Log(LOGDEBUG,
+                "STAGE5-FEL packet admission identity={}:{} primaryConsumed=false "
+                "secondaryConsumed=false result=RETRY pendingDepth={}",
+                identity.packetSequence, identity.timelineGeneration,
+                m_packedP7InputAdmissions.Size());
+      return false;
+    }
+
+    const bool secondaryConsumed = admission->secondaryConsumed;
+    const bool primaryPumpAdvanced = PumpPackedP7PrimaryInputAdmissions();
+    if (m_primaryP7FilterFailed)
+    {
+      CLog::Log(LOGERROR,
+                "STAGE5-P7 packet admission identity={}:{} result=PRIMARY_FILTER_FAILED",
+                identity.packetSequence, identity.timelineGeneration);
+      return false;
+    }
+    const bool primaryConsumed = m_packedP7InputAdmissions.IsPrimaryConsumed(identity);
+    m_startedInput = true;
+
+    CLog::Log(LOGDEBUG,
+              "STAGE5-FEL packet admission identity={}:{} primaryConsumed={} "
+              "secondaryConsumed={} primaryPumpAdvanced={} result={} pendingDepth={}",
+              identity.packetSequence, identity.timelineGeneration, primaryConsumed, secondaryConsumed,
+              primaryPumpAdvanced,
+              admissionResult == PackedP7InputAdmissionQueue::AdmitResult::RETRY_EXISTING
+                  ? "RETRY"
+                  : (primaryConsumed ? "FULLY_CONSUMED" : "PARTIALLY_CONSUMED"),
+              m_packedP7InputAdmissions.Size());
+    LogPackedP7PendingProgress();
+
+    // The source packet is now codec-owned even when the primary decoder has
+    // back-pressured. Returning true permits later AUs to feed the independent
+    // secondary decoder; their primary packets remain ordered in this queue.
+    return true;
   }
+
+  if (packet.recoveryPoint)
+    m_started = true;
+
+  m_dts = packet.dts;
+
+#if LIBAVCODEC_VERSION_MAJOR < 60
+  m_pCodecContext->reordered_opaque = pts_dtoi(packet.pts);
+#endif
 
   CLog::Log(LOGDEBUG,
             "VIDEOPACKET codec-send sequence={} generation={} pictureEpoch={} "
@@ -702,10 +962,318 @@ bool CDVDVideoCodecFFmpeg::AddData(const DemuxPacket& packet)
   return true;
 }
 
-void CDVDVideoCodecFFmpeg::SetSourceContributorTimeline(uint64_t timelineGeneration)
+bool CDVDVideoCodecFFmpeg::SubmitPackedP7Secondary(
+    PackedP7InputAdmissionQueue::Admission& admission)
 {
+  OwnedFFmpegVideoPacket secondaryPacket{av_packet_clone(admission.primaryPacket.get())};
+  auto status = FFmpegSecondaryContributorDecoderStatus::DECODER_ERROR;
+  if (secondaryPacket)
+    status = m_secondaryContributorDecoder->Submit(std::move(secondaryPacket));
+
+  // The secondary submission guard is the branch authority. A failed clone or
+  // BSF rejection does not reserve the source identity and is retryable. Once
+  // the guard holds the identity, an outer AddData retry must never clone and
+  // submit this exact AU again; a later decoder failure then remains
+  // fail-closed until lifecycle reset.
+  admission.secondaryConsumed =
+      m_secondaryContributorDecoder->HasReservedSubmission(admission.identity);
+  if (admission.secondaryConsumed && m_pendingPrimaryContributors.HasPending())
+    ++m_secondaryInputsSincePending;
+
+  if (status == FFmpegSecondaryContributorDecoderStatus::READY)
+  {
+    m_secondaryContributorFailure.reset();
+    return admission.secondaryConsumed;
+  }
+
+  if (m_secondaryContributorFailure != status)
+  {
+    CLog::Log(LOGDEBUG,
+              "ENHANCED-CONTRIBUTOR qualification source=packed-profile-7 outcome=rejected "
+              "reason={}",
+              FFmpegSecondaryContributorDecoderStatusName(status));
+    m_secondaryContributorFailure = status;
+  }
+  return admission.secondaryConsumed;
+}
+
+bool CDVDVideoCodecFFmpeg::InitializePackedP7PrimarySplitter(const AVCodecParameters& input)
+{
+  const AVBitStreamFilter* filter = av_bsf_get_by_name("dovi_split");
+  if (!filter || av_bsf_alloc(filter, &m_primaryP7Splitter) < 0)
+    return false;
+
+  // Use the named FFmpeg mode rather than duplicating the private numeric
+  // option value. The primary decoder must see the BL plus RPU, never the
+  // UNSPEC63-wrapped enhancement-layer payload of a packed Profile-7 AU.
+  if (avcodec_parameters_copy(m_primaryP7Splitter->par_in, &input) < 0 ||
+      av_opt_set(m_primaryP7Splitter->priv_data, "mode", "bl_rpu", AV_OPT_SEARCH_CHILDREN) < 0)
+  {
+    av_bsf_free(&m_primaryP7Splitter);
+    return false;
+  }
+  m_primaryP7Splitter->time_base_in = {1, AV_TIME_BASE};
+  if (av_bsf_init(m_primaryP7Splitter) < 0)
+  {
+    av_bsf_free(&m_primaryP7Splitter);
+    return false;
+  }
+  return true;
+}
+
+void CDVDVideoCodecFFmpeg::ResetPackedP7PrimarySplitter() noexcept
+{
+  if (m_primaryP7Splitter)
+    av_bsf_flush(m_primaryP7Splitter);
+  m_primaryP7FilterFailed = false;
+}
+
+CDVDVideoCodecFFmpeg::PackedP7PrimaryFilterStatus
+CDVDVideoCodecFFmpeg::FilterPackedP7Primary(PackedP7InputAdmissionQueue::Admission& admission)
+{
+  using FilterState = PackedP7InputAdmissionQueue::Admission::PrimaryFilterState;
+
+  if (!m_primaryP7Splitter || !admission.primaryPacket)
+    return PackedP7PrimaryFilterStatus::FAILED;
+
+  if (admission.primaryFilterState == FilterState::FILTERED &&
+      admission.primaryFilteredPacket)
+  {
+    return PackedP7PrimaryFilterStatus::READY;
+  }
+
+  if (admission.primaryFilterState == FilterState::RAW_PENDING)
+  {
+    if (!admission.primaryFilterInputPacket)
+      admission.primaryFilterInputPacket.reset(av_packet_clone(admission.primaryPacket.get()));
+    if (!admission.primaryFilterInputPacket)
+      return PackedP7PrimaryFilterStatus::FAILED;
+
+    LogPackedP7PacketNals("packed", admission.identity, *admission.primaryFilterInputPacket,
+                          HvccNalLengthSize(m_primaryP7Splitter->par_in));
+
+    const int sendResult =
+        av_bsf_send_packet(m_primaryP7Splitter, admission.primaryFilterInputPacket.get());
+    if (sendResult == AVERROR(EAGAIN))
+    {
+      // The queue only ever filters its FIFO primary head. Therefore an
+      // unread predecessor output is an ownership violation, not permission
+      // to submit another source AU or replay this one under a new identity.
+      CLog::Log(LOGERROR,
+                "STAGE5-P7 primary filter rejected predicate=UNEXPECTED_BSF_BACKPRESSURE "
+                "identity={}:{}",
+                admission.identity.packetSequence, admission.identity.timelineGeneration);
+      return PackedP7PrimaryFilterStatus::FAILED;
+    }
+    if (sendResult < 0)
+    {
+      CLog::Log(LOGERROR,
+                "STAGE5-P7 primary filter rejected predicate=BSF_SEND_FAILED identity={}:{} "
+                "result={}",
+                admission.identity.packetSequence, admission.identity.timelineGeneration, sendResult);
+      return PackedP7PrimaryFilterStatus::FAILED;
+    }
+
+    // av_bsf_send_packet consumes packet references on success. Retain only
+    // the empty AVPacket structure for RAII destruction; do not ever replay
+    // the packed packet after this transition.
+    admission.primaryFilterInputPacket.reset();
+    admission.primaryFilterState = FilterState::FILTER_INPUT_ACCEPTED;
+    CLog::Log(LOGDEBUG,
+              "STAGE5-P7 primary-filter accepted identity={}:{} mode=bl_rpu",
+              admission.identity.packetSequence, admission.identity.timelineGeneration);
+  }
+
+  OwnedFFmpegVideoPacket filteredPacket{av_packet_alloc()};
+  if (!filteredPacket)
+    return PackedP7PrimaryFilterStatus::FAILED;
+
+  const int receiveResult = av_bsf_receive_packet(m_primaryP7Splitter, filteredPacket.get());
+  if (receiveResult == AVERROR(EAGAIN) || receiveResult == AVERROR_EOF)
+  {
+    // dovi_split is packet-local. An accepted packed P7 packet which did not
+    // yield a BL+RPU packet is ambiguous/malformed for the primary branch and
+    // must never fall through to the raw hardware decoder.
+    CLog::Log(LOGERROR,
+              "STAGE5-P7 primary filter rejected predicate=MISSING_BL_RPU_OUTPUT identity={}:{}",
+              admission.identity.packetSequence, admission.identity.timelineGeneration);
+    return PackedP7PrimaryFilterStatus::FAILED;
+  }
+  if (receiveResult < 0)
+  {
+    CLog::Log(LOGERROR,
+              "STAGE5-P7 primary filter rejected predicate=BSF_RECEIVE_FAILED identity={}:{} "
+              "result={}",
+              admission.identity.packetSequence, admission.identity.timelineGeneration, receiveResult);
+    return PackedP7PrimaryFilterStatus::FAILED;
+  }
+
+  const auto* provenance = GetFFmpegVideoPacketProvenance(filteredPacket->opaque_ref);
+  if (!provenance || provenance->contributor != admission.identity ||
+      provenance->decoderEpoch != m_pictureEpoch)
+  {
+    CLog::Log(LOGERROR,
+              "STAGE5-P7 primary filter rejected predicate=PROVENANCE_MISMATCH identity={}:{}",
+              admission.identity.packetSequence, admission.identity.timelineGeneration);
+    return PackedP7PrimaryFilterStatus::FAILED;
+  }
+
+  admission.primaryFilteredPacket = std::move(filteredPacket);
+  admission.primaryFilterState = FilterState::FILTERED;
+  LogPackedP7PacketNals("primary", admission.identity, *admission.primaryFilteredPacket,
+                        HvccNalLengthSize(m_primaryP7Splitter->par_out));
+  return PackedP7PrimaryFilterStatus::READY;
+}
+
+bool CDVDVideoCodecFFmpeg::PumpPackedP7PrimaryInputAdmissions()
+{
+  while (auto* admission = m_packedP7InputAdmissions.OldestPrimary())
+  {
+    if (admission->facts.recoveryPoint)
+      m_started = true;
+
+    m_dts = admission->facts.dts;
+
+#if LIBAVCODEC_VERSION_MAJOR < 60
+    m_pCodecContext->reordered_opaque = pts_dtoi(admission->facts.pts);
+#endif
+
+    const PackedP7PrimaryFilterStatus filterStatus = FilterPackedP7Primary(*admission);
+    if (filterStatus != PackedP7PrimaryFilterStatus::READY)
+    {
+      m_primaryP7FilterFailed = filterStatus == PackedP7PrimaryFilterStatus::FAILED;
+      return false;
+    }
+
+    CLog::Log(LOGDEBUG,
+              "VIDEOPACKET codec-send sequence={} generation={} pictureEpoch={} "
+              "sourcePts={:f} sourceDts={:f}",
+              admission->identity.packetSequence, admission->identity.timelineGeneration,
+              m_pictureEpoch, admission->facts.pts, admission->facts.dts);
+
+    const int ret = avcodec_send_packet(m_pCodecContext, admission->primaryFilteredPacket.get());
+    CLog::Log(LOGDEBUG,
+              "VIDEOPACKET codec-send-result sequence={} generation={} pictureEpoch={} result={}",
+              admission->identity.packetSequence, admission->identity.timelineGeneration,
+              m_pictureEpoch, ret);
+
+    if (ret == AVERROR(EAGAIN))
+    {
+      CLog::Log(LOGDEBUG,
+                "STAGE5-FEL primary decoder backpressure "
+                "predicate=AVCODEC_SEND_EAGAIN_RECEIVE_REQUIRED inputSequence={} timeline={} "
+                "primaryPendingDepth={} packedInputDepth={} primaryFilteredRetained=true",
+                admission->identity.packetSequence, admission->identity.timelineGeneration,
+                m_pendingPrimaryContributors.Size(), m_packedP7InputAdmissions.Size());
+      return false;
+    }
+
+    if (ret && m_pHardware && m_pHardware->Check(m_pCodecContext) == VC_NOBUFFER)
+      return false;
+
+    const SourceContributorIdentity identity = admission->identity;
+    if (m_packedP7InputAdmissions.CommitOldestPrimary(identity) !=
+        PackedP7InputAdmissionQueue::CommitPrimaryResult::COMMITTED)
+    {
+      CLog::Log(LOGERROR,
+                "STAGE5-FEL packet admission identity={}:{} result=PRIMARY_COMMIT_REJECTED",
+                identity.packetSequence, identity.timelineGeneration);
+      return false;
+    }
+    CLog::Log(LOGDEBUG,
+              "STAGE5-P7 primary-au accepted identity={}:{} branch=primary "
+              "filteredPacketAccepted=true",
+              identity.packetSequence, identity.timelineGeneration);
+
+    ++m_iLastKeyframe;
+    // Put a limit on convergence count to avoid huge memory usage on streams
+    // without keyframes. This is the same accounting point as the ordinary
+    // primary avcodec_send_packet path.
+    if (m_iLastKeyframe > 300)
+      m_iLastKeyframe = 300;
+    m_startedInput = true;
+  }
+
+  return true;
+}
+
+void CDVDVideoCodecFFmpeg::LogPackedP7PendingProgress() const
+{
+  if (!m_secondaryContributorMailbox)
+    return;
+
+  const auto pending = m_pendingPrimaryContributors.OldestIdentity();
+  if (!pending)
+    return;
+
+  CLog::Log(LOGDEBUG,
+            "STAGE5-FEL pending progress primarySequence={} timeline={} "
+            "exactEnhancementAvailable={} secondaryInputsSincePending={} completed=false",
+            pending->packetSequence, pending->timelineGeneration,
+            m_secondaryContributorMailbox->HasExact(*pending), m_secondaryInputsSincePending);
+}
+
+void CDVDVideoCodecFFmpeg::SetPictureEpoch(
+    uint32_t epoch,
+    KODI::VIDEO::VideoLifecycleTransitionReason reason)
+{
+  const uint32_t previousEpoch = m_pictureEpoch;
+  m_pictureEpoch = epoch;
+  m_secondaryContributorTransitionReason = reason;
+  if (previousEpoch != epoch)
+  {
+    InvalidatePackedP7InputAdmissions(reason);
+    InvalidatePendingPrimaryContributors(m_pendingPrimaryContributors.GetActiveTimelineGeneration(),
+                                         reason);
+  }
+  if (!m_secondaryContributorDecoder)
+    return;
+
+  m_secondaryContributorDecoder->SetActiveDecoderEpoch(epoch);
+  if (previousEpoch != epoch)
+  {
+    const uint64_t timeline = m_secondaryContributorMailbox
+                                  ? m_secondaryContributorMailbox->GetActiveTimelineGeneration()
+                                  : 0;
+    CLog::Log(LOGWARNING,
+              "ENHANCED-CONTRIBUTOR decoder-epoch transition oldTimeline={} newTimeline={} "
+              "oldEpoch={} newEpoch={} reason={}",
+              timeline, timeline, previousEpoch, epoch,
+              KODI::VIDEO::VideoLifecycleTransitionReasonName(reason));
+    LogPackedP7DecoderCapacity(reason);
+  }
+}
+
+void CDVDVideoCodecFFmpeg::SetSourceContributorTimeline(
+    uint64_t timelineGeneration,
+    KODI::VIDEO::VideoLifecycleTransitionReason reason)
+{
+  const bool timelineChanged =
+      m_pendingPrimaryContributors.GetActiveTimelineGeneration() != timelineGeneration;
+  if (timelineChanged)
+  {
+    InvalidatePackedP7InputAdmissions(reason);
+    InvalidatePendingPrimaryContributors(timelineGeneration, reason);
+  }
+
   if (m_secondaryContributorDecoder)
+  {
+    const uint64_t previousTimeline = m_secondaryContributorMailbox->GetActiveTimelineGeneration();
+    m_secondaryContributorTransitionReason = reason;
+    if (previousTimeline != timelineGeneration)
+    {
+      CLog::Log(LOGWARNING,
+                "ENHANCED-CONTRIBUTOR mailbox-invalidation oldTimeline={} newTimeline={} "
+                "oldEpoch={} newEpoch={} pending={} reason={}",
+                previousTimeline, timelineGeneration, m_pictureEpoch, m_pictureEpoch,
+                m_secondaryContributorMailbox->HasPendingContributor(),
+                KODI::VIDEO::VideoLifecycleTransitionReasonName(reason));
+    }
     m_secondaryContributorDecoder->SetActiveTimeline(timelineGeneration);
+    LogPackedP7DecoderCapacity(reason);
+    m_secondaryContributorFailure.reset();
+    m_secondaryContributorAssociationLogged = false;
+  }
 }
 
 CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::GetPicture(VideoPicture* pVideoPicture)
@@ -714,7 +1282,48 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::GetPicture(VideoPicture* pVideoPi
   {
     return VC_BUFFER;
   }
-  else if (m_eof)
+
+  if (m_secondaryContributorDecoder)
+  {
+    ConfigurePendingPrimaryCapacity();
+    ConfigurePackedP7InputAdmissionCapacity();
+  }
+
+  const VCReturn pendingResult = ReleaseCompletedPendingPrimary(pVideoPicture);
+  if (pendingResult == VC_PICTURE)
+    return VC_PICTURE;
+  if (m_pendingPrimaryContributors.HasPending() &&
+      m_pendingPrimaryContributors.IsAtCapacity())
+  {
+    // This is containment, not a publication decision. A decoded primary is
+    // never discarded merely because the FIFO head awaits its exact EL. The
+    // HEVC DPB-derived bound protects CVideoBuffer ownership once libavcodec
+    // requires receive-side progress; the existing packed-input queue still
+    // handles independent primary/secondary source-packet admission.
+    if (!m_primaryDrainDeferredLogged)
+    {
+      const auto head = m_pendingPrimaryContributors.OldestIdentity();
+      CLog::Log(LOGDEBUG,
+                "STAGE5-FEL decoded primary containment "
+                "predicate=DECODED_PRIMARY_FIFO_AT_CAPACITY headSequence={} headTimeline={} "
+                "fifoDepth={} fifoCapacity={} packedInputDepth={} primaryReceiveDeferred=true",
+                head ? head->packetSequence : 0, head ? head->timelineGeneration : 0,
+                m_pendingPrimaryContributors.Size(), m_pendingPrimaryContributors.MaximumDepth(),
+                m_packedP7InputAdmissions.Size());
+      m_primaryDrainDeferredLogged = true;
+    }
+    return VC_BUFFER;
+  }
+  m_primaryDrainDeferredLogged = false;
+
+  // A source packet may already be owned by this codec even when the primary
+  // decoder previously returned EAGAIN. Retrying it here is primary-only;
+  // the secondary branch has already consumed its exact source identity.
+  const bool primaryInputAdvanced =
+      !m_secondaryContributorDecoder || PumpPackedP7PrimaryInputAdmissions();
+  if (m_primaryP7FilterFailed)
+    return VC_ERROR;
+  if (m_eof)
   {
     return VC_EOF;
   }
@@ -729,7 +1338,7 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::GetPicture(VideoPicture* pVideoPi
     if (ret == VC_PICTURE)
     {
       if (m_pHardware->GetPicture(m_pCodecContext, pVideoPicture))
-        return VC_PICTURE;
+        return FinalizePictureForOutput(pVideoPicture);
       else
         return VC_ERROR;
     }
@@ -750,7 +1359,7 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::GetPicture(VideoPicture* pVideoPi
     {
       if (!SetPictureParams(pVideoPicture))
         return VC_ERROR;
-      return VC_PICTURE;
+      return FinalizePictureForOutput(pVideoPicture);
     }
     else if (ret == VC_BUFFER)
       ;
@@ -759,7 +1368,9 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::GetPicture(VideoPicture* pVideoPi
   }
 
   // process ffmpeg
-  if (m_codecControlFlags & DVD_CODEC_CTRL_DRAIN)
+  if ((m_codecControlFlags & DVD_CODEC_CTRL_DRAIN) &&
+      (!m_secondaryContributorDecoder ||
+       (primaryInputAdvanced && m_packedP7InputAdmissions.Size() == 0)))
   {
     AVPacket* avpkt = av_packet_alloc();
     if (!avpkt)
@@ -797,7 +1408,7 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::GetPicture(VideoPicture* pVideoPi
       if (ret == VC_PICTURE)
       {
         if (m_pHardware->GetPicture(m_pCodecContext, pVideoPicture))
-          return VC_PICTURE;
+          return FinalizePictureForOutput(pVideoPicture);
         else
           return VC_ERROR;
       }
@@ -816,7 +1427,7 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::GetPicture(VideoPicture* pVideoPi
         if (!SetPictureParams(pVideoPicture))
           return VC_ERROR;
         else
-          return VC_PICTURE;
+          return FinalizePictureForOutput(pVideoPicture);
       }
       else
       {
@@ -947,7 +1558,7 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::GetPicture(VideoPicture* pVideoPi
     else if (ret == VC_PICTURE)
     {
       if (m_pHardware->GetPicture(m_pCodecContext, pVideoPicture))
-        return VC_PICTURE;
+        return FinalizePictureForOutput(pVideoPicture);
       else
         return VC_ERROR;
     }
@@ -1000,7 +1611,7 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::GetPicture(VideoPicture* pVideoPi
     if (!SetPictureParams(pVideoPicture))
       return VC_ERROR;
     else
-      return VC_PICTURE;
+      return FinalizePictureForOutput(pVideoPicture);
   }
 
   return VC_NONE;
@@ -1034,8 +1645,24 @@ bool CDVDVideoCodecFFmpeg::SetPictureParams(VideoPicture* pVideoPicture)
 
 void CDVDVideoCodecFFmpeg::Reset()
 {
+  InvalidatePackedP7InputAdmissions(m_secondaryContributorTransitionReason);
+  InvalidatePendingPrimaryContributors(m_pendingPrimaryContributors.GetActiveTimelineGeneration(),
+                                       m_secondaryContributorTransitionReason);
   if (m_secondaryContributorDecoder)
+  {
+    const uint64_t timeline = m_secondaryContributorMailbox->GetActiveTimelineGeneration();
+    CLog::Log(LOGWARNING,
+              "ENHANCED-CONTRIBUTOR mailbox-invalidation oldTimeline={} newTimeline={} "
+              "oldEpoch={} newEpoch={} pending={} reason={}",
+              timeline, timeline, m_pictureEpoch, m_pictureEpoch,
+              m_secondaryContributorMailbox->HasPendingContributor(),
+              KODI::VIDEO::VideoLifecycleTransitionReasonName(
+                  m_secondaryContributorTransitionReason));
     m_secondaryContributorDecoder->Reset(0);
+    LogPackedP7DecoderCapacity(m_secondaryContributorTransitionReason);
+  }
+  m_secondaryContributorFailure.reset();
+  m_secondaryContributorAssociationLogged = false;
   m_started = false;
   m_startedInput = false;
   m_interlaced = false;
@@ -1055,10 +1682,281 @@ void CDVDVideoCodecFFmpeg::Reset()
   m_dropCtrl.Reset(false);
 }
 
-std::optional<SecondaryVideoContributorFrame> CDVDVideoCodecFFmpeg::TakeSecondaryContributor()
+std::optional<SecondaryVideoContributorFrame> CDVDVideoCodecFFmpeg::TakeSecondaryContributor(
+    const SourceContributorIdentity& primaryContributor)
 {
-  return m_secondaryContributorDecoder ? m_secondaryContributorDecoder->TakeContributor()
-                                       : std::nullopt;
+  if (!primaryContributor.IsValid() || !m_secondaryContributorMailbox)
+    return std::nullopt;
+  return m_secondaryContributorMailbox->TakeExact(primaryContributor);
+}
+
+bool CDVDVideoCodecFFmpeg::RequiresExactEnhancementContributor(
+    const VideoPicture& picture) const
+{
+  return m_secondaryContributorMailbox &&
+         picture.sourceColorState.classification ==
+             KODI::VIDEO::VideoSourceClassification::DOLBY_VISION_PROFILE_7 &&
+         picture.sourceColorState.dolbyVision &&
+         picture.sourceColorState.dolbyVision->residualRequirement ==
+             KODI::VIDEO::DolbyVisionResidualRequirement::REQUIRED;
+}
+
+void CDVDVideoCodecFFmpeg::ConfigurePendingPrimaryCapacity() noexcept
+{
+  // This is the decoded-primary retention boundary for packed Profile-7, not
+  // the primary decoder's reported display reorder depth. The secondary HEVC
+  // decoder may require additional post-seek input before producing the exact
+  // EL for the FIFO head, while avcodec requires the primary receive side to
+  // drain. FFmpeg's HEVC implementation enforces the standard MaxDpbSize
+  // limit of 16 decoded pictures (HEVC_MAX_DPB_SIZE), which is the bounded
+  // amount of decoded-picture ownership this boundary may retain. It is
+  // deliberately independent from the compressed-packet admission queue and
+  // from AVCodecContext::has_b_frames, which was proven insufficient here.
+  constexpr std::size_t HEVC_MAX_DECODED_PRIMARY_RETENTION = 16;
+  m_pendingPrimaryContributors.SetMaximumDepth(HEVC_MAX_DECODED_PRIMARY_RETENTION);
+}
+
+void CDVDVideoCodecFFmpeg::ConfigurePackedP7InputAdmissionCapacity() noexcept
+{
+  // This is a bounded codec-input ownership queue, not a frame cache. Its
+  // capacity derives only from libavcodec's declared reference requirement
+  // and output reorder depth: while an exact EL is delayed, these are the
+  // source AUs that may need to remain owned until the primary decoder can
+  // accept them in FIFO order.
+  const int referenceDepth = m_pCodecContext ? std::max(m_pCodecContext->refs, 0) : 0;
+  const int reorderDepth = m_pCodecContext ? std::max(m_pCodecContext->has_b_frames, 0) : 0;
+  m_packedP7InputAdmissions.SetMaximumDepth(
+      static_cast<std::size_t>(referenceDepth + reorderDepth + 1));
+}
+
+void CDVDVideoCodecFFmpeg::LogPackedP7DecoderCapacity(
+    KODI::VIDEO::VideoLifecycleTransitionReason reason) const
+{
+  if (!m_pCodecContext)
+    return;
+
+  const int refs = std::max(m_pCodecContext->refs, 0);
+  const int hasBFrames = std::max(m_pCodecContext->has_b_frames, 0);
+  const int delay = std::max(m_pCodecContext->delay, 0);
+  const int threadCount = std::max(m_pCodecContext->thread_count, 0);
+  const int codecCapabilities =
+      m_pCodecContext->codec ? m_pCodecContext->codec->capabilities : 0;
+  CLog::Log(LOGDEBUG,
+            "STAGE5-FEL primary decoder capacity reason={} codec={} refs={} hasBFrames={} "
+            "delay={} threadCount={} activeThreadType={} codecCapabilities={} "
+            "derivedInputLeadBound={} packedInputCapacity={} decodedPrimaryFifoCapacity={}",
+            KODI::VIDEO::VideoLifecycleTransitionReasonName(reason),
+            m_pCodecContext->codec && m_pCodecContext->codec->name
+                ? m_pCodecContext->codec->name
+                : "unknown",
+            refs, hasBFrames, delay, threadCount, m_pCodecContext->active_thread_type,
+            codecCapabilities, hasBFrames + delay, m_packedP7InputAdmissions.MaximumDepth(),
+            m_pendingPrimaryContributors.MaximumDepth());
+  if (m_secondaryContributorDecoder)
+    m_secondaryContributorDecoder->LogDecoderCapacity(reason);
+}
+
+void CDVDVideoCodecFFmpeg::InvalidatePackedP7InputAdmissions(
+    KODI::VIDEO::VideoLifecycleTransitionReason reason) noexcept
+{
+  const std::size_t invalidated = m_packedP7InputAdmissions.Size();
+  m_packedP7InputAdmissions.Reset();
+  ResetPackedP7PrimarySplitter();
+  m_secondaryInputsSincePending = 0;
+  m_primaryDrainDeferredLogged = false;
+  if (invalidated != 0)
+  {
+    CLog::Log(LOGWARNING,
+              "STAGE5-FEL packet admission invalidated pendingDepth={} reason={}", invalidated,
+              KODI::VIDEO::VideoLifecycleTransitionReasonName(reason));
+  }
+}
+
+void CDVDVideoCodecFFmpeg::InvalidatePendingPrimaryContributors(
+    uint64_t activeTimelineGeneration,
+    KODI::VIDEO::VideoLifecycleTransitionReason reason)
+{
+  for (const SourceContributorIdentity& identity :
+       m_pendingPrimaryContributors.Invalidate(activeTimelineGeneration))
+  {
+    CLog::Log(LOGWARNING,
+              "STAGE5-FEL decoded primary released sequence={} timeline={} reason={}",
+              identity.packetSequence, identity.timelineGeneration,
+              KODI::VIDEO::VideoLifecycleTransitionReasonName(reason));
+  }
+  m_secondaryInputsSincePending = 0;
+}
+
+CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::ReleaseCompletedPendingPrimary(
+    VideoPicture* picture)
+{
+  if (!picture || !m_pendingPrimaryContributors.HasPending())
+    return VC_NONE;
+  if (!m_secondaryContributorMailbox)
+    return VC_BUFFER;
+
+  for (;;)
+  {
+    const auto head = m_pendingPrimaryContributors.OldestIdentity();
+    const auto headEpoch = m_pendingPrimaryContributors.OldestDecoderEpoch();
+    const auto recoveryFact =
+        m_secondaryContributorDecoder && head && headEpoch
+            ? m_secondaryContributorDecoder->GetLayeredRecoveryFact(*head, *headEpoch)
+            : std::nullopt;
+    const LayeredRecoveryState recoveryState =
+        m_secondaryContributorDecoder ? m_secondaryContributorDecoder->GetLayeredRecoveryState()
+                                      : LayeredRecoveryState::CONVERGED;
+    const auto result = m_pendingPrimaryContributors.CompleteOldest(
+        *m_secondaryContributorMailbox, *picture, recoveryFact, recoveryState);
+
+    switch (result)
+    {
+      case PendingPrimaryContributorQueue::CompleteResult::EMPTY:
+        return VC_NONE;
+      case PendingPrimaryContributorQueue::CompleteResult::WAITING_FOR_EXACT_CONTRIBUTOR:
+        CLog::Log(
+            LOGDEBUG,
+            "STAGE5-FEL recovery head primarySequence={} exactEnhancementAvailable=false "
+            "qualification={} recoveryState={} action=WAIT",
+            head ? head->packetSequence : 0,
+            LayeredRecoveryQualificationName(
+                recoveryFact ? recoveryFact->qualification : LayeredRecoveryQualification::UNKNOWN),
+            LayeredRecoveryStateName(recoveryState));
+        return VC_BUFFER;
+      case PendingPrimaryContributorQueue::CompleteResult::SECONDARY_RECOVERY_UNAVAILABLE:
+        CLog::Log(
+            LOGWARNING,
+            "STAGE5-FEL recovery head primarySequence={} exactEnhancementAvailable=false "
+            "qualification={} recoveryState={} "
+            "action=RETIRE_SECONDARY_RECOVERY_UNAVAILABLE",
+            head ? head->packetSequence : 0,
+            LayeredRecoveryQualificationName(
+                recoveryFact ? recoveryFact->qualification : LayeredRecoveryQualification::UNKNOWN),
+            LayeredRecoveryStateName(recoveryState));
+        CLog::Log(LOGWARNING,
+                  "STAGE5-FEL decoded primary released sequence={} timeline={} "
+                  "reason=SECONDARY_RECOVERY_UNAVAILABLE",
+                  head ? head->packetSequence : 0, head ? head->timelineGeneration : 0);
+        if (m_secondaryContributorDecoder && head && headEpoch)
+          m_secondaryContributorDecoder->ForgetLayeredRecoveryFact(*head, *headEpoch);
+        // Retiring an explicitly non-recoverable prefix preserves FIFO order:
+        // evaluate the next head before returning to the player.
+        continue;
+      case PendingPrimaryContributorQueue::CompleteResult::STALE_PRIMARY_DISCARDED:
+        if (m_secondaryContributorDecoder && head && headEpoch)
+          m_secondaryContributorDecoder->ForgetLayeredRecoveryFact(*head, *headEpoch);
+        CLog::Log(LOGWARNING,
+                  "STAGE5-FEL primary pending invalidated reason=STALE_PENDING_PRIMARY");
+        return VC_BUFFER;
+      case PendingPrimaryContributorQueue::CompleteResult::COMPLETED:
+        break;
+    }
+
+    if (m_secondaryContributorDecoder && head && headEpoch)
+    {
+      m_secondaryContributorDecoder->AdvanceLayeredRecoveryState(*head, *headEpoch, recoveryFact);
+      m_secondaryContributorDecoder->ForgetLayeredRecoveryFact(*head, *headEpoch);
+    }
+    break;
+  }
+
+  const auto& enhancement = picture->enhancementContributor;
+  CLog::Log(LOGDEBUG,
+            "STAGE5-FEL decoded primary released sequence={} timeline={} "
+            "reason=EXACT_ASSOCIATED enhancementSequence={} decoderEpoch={} fifoDepth={}",
+            picture->sourceContributorIdentity.packetSequence,
+            picture->sourceContributorIdentity.timelineGeneration,
+            enhancement ? enhancement->GetIdentity().packetSequence : 0,
+            enhancement ? enhancement->GetFacts().decoderEpoch : 0,
+            m_pendingPrimaryContributors.Size());
+  m_secondaryInputsSincePending = 0;
+  return VC_PICTURE;
+}
+
+CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::FinalizePictureForOutput(
+    VideoPicture* picture)
+{
+  if (!picture || !picture->sourceContributorIdentity.IsValid())
+    return VC_ERROR;
+
+  const bool requiresExactEnhancement = RequiresExactEnhancementContributor(*picture);
+  const auto recoveryFact =
+      requiresExactEnhancement && m_secondaryContributorDecoder
+          ? m_secondaryContributorDecoder->GetLayeredRecoveryFact(
+                picture->sourceContributorIdentity, picture->identity.epoch)
+          : std::nullopt;
+  if (requiresExactEnhancement)
+  {
+    auto enhancement = TakeSecondaryContributor(picture->sourceContributorIdentity);
+    const bool exactAssociation = enhancement &&
+                                  enhancement->GetIdentity() == picture->sourceContributorIdentity;
+    CLog::Log(
+        LOGDEBUG,
+        "STAGE5-FEL association readiness stage=codec-output primarySequence={} primaryTimeline={} "
+        "expectedEnhancementSequence={} enhancementPresent={} enhancementSequence={} "
+        "enhancementTimeline={} primaryEpoch={} enhancementEpoch={} exactAssociation={} result={}",
+        picture->sourceContributorIdentity.packetSequence,
+        picture->sourceContributorIdentity.timelineGeneration,
+        picture->sourceContributorIdentity.packetSequence, enhancement.has_value(),
+        enhancement ? enhancement->GetIdentity().packetSequence : 0,
+        enhancement ? enhancement->GetIdentity().timelineGeneration : 0, picture->identity.epoch,
+        enhancement ? enhancement->GetFacts().decoderEpoch : 0, exactAssociation,
+        exactAssociation ? "EXACT_ASSOCIATED" : "PENDING_EXACT_ENHANCEMENT");
+
+    if (exactAssociation)
+    {
+      picture->enhancementContributor =
+          std::make_shared<SecondaryVideoContributorFrame>(std::move(*enhancement));
+      if (!m_secondaryContributorAssociationLogged)
+      {
+        CLog::Log(LOGDEBUG,
+                  "STAGE5-RUNTIME milestone=FIRST_ENHANCEMENT_ASSOCIATED "
+                  "source=packed-profile-7 primarySequence={} enhancementSequence={} "
+                  "timeline={} decoderEpoch={}",
+                  picture->sourceContributorIdentity.packetSequence,
+                  picture->enhancementContributor->GetFacts().identity.packetSequence,
+                  picture->sourceContributorIdentity.timelineGeneration,
+                  picture->enhancementContributor->GetFacts().decoderEpoch);
+        m_secondaryContributorAssociationLogged = true;
+      }
+    }
+  }
+
+  if (!m_pendingPrimaryContributors.HasPending() &&
+      (!requiresExactEnhancement || picture->enhancementContributor))
+  {
+    if (requiresExactEnhancement && picture->enhancementContributor &&
+        m_secondaryContributorDecoder)
+    {
+      m_secondaryContributorDecoder->AdvanceLayeredRecoveryState(
+          picture->sourceContributorIdentity, picture->identity.epoch, recoveryFact);
+      m_secondaryContributorDecoder->ForgetLayeredRecoveryFact(
+          picture->sourceContributorIdentity, picture->identity.epoch);
+    }
+    return VC_PICTURE;
+  }
+
+  const auto retained = m_pendingPrimaryContributors.Retain(*picture, requiresExactEnhancement);
+  if (retained != PendingPrimaryContributorQueue::RetainResult::RETAINED)
+  {
+    CLog::Log(LOGERROR,
+              "STAGE5-FEL primary pending rejected primarySequence={} timeline={} result={}",
+              picture->sourceContributorIdentity.packetSequence,
+              picture->sourceContributorIdentity.timelineGeneration,
+              static_cast<int>(retained));
+    return retained == PendingPrimaryContributorQueue::RetainResult::CAPACITY_EXHAUSTED ? VC_BUFFER
+                                                                                          : VC_ERROR;
+  }
+
+  const auto head = m_pendingPrimaryContributors.OldestIdentity();
+  CLog::Log(LOGDEBUG,
+            "STAGE5-FEL decoded primary retained sequence={} timeline={} fifoDepth={} "
+            "headSequence={}",
+            picture->sourceContributorIdentity.packetSequence,
+            picture->sourceContributorIdentity.timelineGeneration,
+            m_pendingPrimaryContributors.Size(), head ? head->packetSequence : 0);
+  picture->Reset();
+  return VC_BUFFER;
 }
 
 void CDVDVideoCodecFFmpeg::Reopen()
@@ -1098,6 +1996,50 @@ bool CDVDVideoCodecFFmpeg::GetPictureCommon(VideoPicture* pVideoPicture)
   pVideoPicture->identity.timelineGeneration = contributor.timelineGeneration;
   pVideoPicture->sourceContributorIdentity = contributor;
   pVideoPicture->sourcePacketSequence = contributor.packetSequence;
+  pVideoPicture->layeredContribution.reset();
+  pVideoPicture->enhancementContributor.reset();
+#if LIBAVCODEC_VERSION_MAJOR >= 60
+  if (const auto* provenance = GetFFmpegVideoPacketProvenance(m_pFrame->opaque_ref);
+      provenance && provenance->HasLayeredAssociation())
+  {
+    pVideoPicture->layeredContribution = provenance->layeredAssociation;
+  }
+#endif
+
+  if (m_diagnosticP7SoftwarePrimary)
+  {
+    const char* pixelFormat = av_get_pix_fmt_name(sourceColorState.layout.pixelFormat);
+    CLog::Log(
+        LOGDEBUG,
+        "STAGE5-P7 software-primary-decoded identity={}:{} pixfmt={} width={} height={} "
+        "planes={} sampleDepth={} storageBits={} bitShift={} strides=[{},{},{}] hardware=false",
+        contributor.packetSequence, contributor.timelineGeneration,
+        pixelFormat ? pixelFormat : "unknown", sourceColorState.layout.decodedWidth,
+        sourceColorState.layout.decodedHeight, sourceColorState.layout.planeCount,
+        sourceColorState.layout.packing.sampleDepth, sourceColorState.layout.packing.storageDepth,
+        sourceColorState.layout.packing.bitShift, m_pFrame->linesize[0], m_pFrame->linesize[1],
+        m_pFrame->linesize[2]);
+  }
+
+  const bool residualFel =
+      sourceColorState.classification == KODI::VIDEO::VideoSourceClassification::DOLBY_VISION_PROFILE_7 &&
+      sourceColorState.dolbyVision &&
+      sourceColorState.dolbyVision->residualRequirement ==
+          KODI::VIDEO::DolbyVisionResidualRequirement::REQUIRED;
+  if (residualFel)
+  {
+    const bool exactAssociation =
+        m_secondaryContributorMailbox && m_secondaryContributorMailbox->HasExact(contributor);
+    CLog::Log(
+        LOGDEBUG,
+        "STAGE5-FEL association readiness stage=codec-picture primarySequence={} primaryTimeline={} "
+        "expectedEnhancementSequence={} enhancementPresent={} enhancementSequence={} "
+        "enhancementTimeline={} primaryEpoch={} enhancementEpoch={} exactAssociation={} result={}",
+        contributor.packetSequence, contributor.timelineGeneration, contributor.packetSequence,
+        exactAssociation, exactAssociation ? contributor.packetSequence : 0,
+        exactAssociation ? contributor.timelineGeneration : 0, pictureEpoch, 0, exactAssociation,
+        exactAssociation ? "EXACT_AVAILABLE_FOR_OUTPUT" : "PENDING_EXACT_ENHANCEMENT");
+  }
 
   CLog::Log(LOGDEBUG,
             "VIDEOPACKET picture-output packetSequence={} generation={} "

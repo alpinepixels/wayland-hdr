@@ -7,7 +7,7 @@
 
 #pragma once
 
-#include "SourceContributorIdentity.h"
+#include "LayeredVideoContribution.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -23,6 +23,18 @@ struct FFmpegVideoPacketProvenance
 {
   SourceContributorIdentity contributor;
   uint32_t decoderEpoch{0};
+  enum class LayeredAssociationState : uint8_t
+  {
+    NONE,
+    PRESENT,
+  };
+  LayeredAssociationState layeredAssociationState{LayeredAssociationState::NONE};
+  LayeredContributionAssociation layeredAssociation;
+
+  [[nodiscard]] constexpr bool HasLayeredAssociation() const noexcept
+  {
+    return layeredAssociationState == LayeredAssociationState::PRESENT;
+  }
 };
 
 enum class FFmpegVideoPacketProvenanceResult
@@ -31,6 +43,7 @@ enum class FFmpegVideoPacketProvenanceResult
   MISSING,
   MALFORMED,
   INVALID_CONTRIBUTOR,
+  INVALID_LAYERED_ASSOCIATION,
 };
 
 [[nodiscard]] constexpr FFmpegVideoPacketProvenanceResult GetFFmpegVideoPacketProvenanceResult(
@@ -46,6 +59,25 @@ enum class FFmpegVideoPacketProvenanceResult
 
   if (!provenance->contributor.IsValid())
     return FFmpegVideoPacketProvenanceResult::INVALID_CONTRIBUTOR;
+
+  switch (provenance->layeredAssociationState)
+  {
+    case FFmpegVideoPacketProvenance::LayeredAssociationState::NONE:
+      break;
+    case FFmpegVideoPacketProvenance::LayeredAssociationState::PRESENT:
+      if (ValidateLayeredContributionAssociation(provenance->layeredAssociation,
+                                                 provenance->layeredAssociation.primary,
+                                                 provenance->contributor.timelineGeneration) !=
+              LayeredContributionAssociationValidation::ACCEPTED ||
+          (provenance->contributor != provenance->layeredAssociation.primary &&
+           provenance->contributor != provenance->layeredAssociation.enhancement))
+      {
+        return FFmpegVideoPacketProvenanceResult::INVALID_LAYERED_ASSOCIATION;
+      }
+      break;
+    default:
+      return FFmpegVideoPacketProvenanceResult::INVALID_LAYERED_ASSOCIATION;
+  }
 
   return FFmpegVideoPacketProvenanceResult::VALID;
 }

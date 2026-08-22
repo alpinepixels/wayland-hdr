@@ -223,8 +223,32 @@ bool HasUsableParsedDolbyVisionMapping(const VideoSourceColorState& source)
 bool CanExecuteParsedDolbyVisionReshape(const VideoSourceColorState& source,
                                         const RendererColorCapabilities& renderer)
 {
-  return renderer.dolbyVision == DolbyVisionProcessingCapability::SINGLE_LAYER_NO_RESIDUAL &&
-         (!source.dolbyVisionReshape.hasNlq || renderer.dolbyVisionNlqReshape);
+  switch (renderer.dolbyVision)
+  {
+    case DolbyVisionProcessingCapability::RESHAPE_ONLY:
+      return source.classification == VideoSourceClassification::DOLBY_VISION_PROFILE_7
+                 ? !RequiresDolbyVisionResidualReconstruction(source.dolbyVisionReshape)
+                 : !source.dolbyVisionReshape.hasNlq;
+    case DolbyVisionProcessingCapability::RESIDUAL_FEL:
+      return true;
+    case DolbyVisionProcessingCapability::NONE:
+    case DolbyVisionProcessingCapability::NATIVE_PLATFORM:
+      return false;
+  }
+  return false;
+}
+
+bool CanExecuteProfile7Fel(const VideoSourceColorState& source,
+                           const RendererColorCapabilities& renderer)
+{
+  return renderer.dolbyVision == DolbyVisionProcessingCapability::RESIDUAL_FEL &&
+         source.classification == VideoSourceClassification::DOLBY_VISION_PROFILE_7 &&
+         source.dolbyVision && source.dolbyVision->profile == 7 &&
+         source.dolbyVision->baseLayerPresent && source.dolbyVision->enhancementLayerPresent &&
+         source.dolbyVision->residualRequirement == DolbyVisionResidualRequirement::REQUIRED &&
+         HasUsableRpu(source) && source.dolbyVisionReshape.IsComplete() &&
+         RequiresDolbyVisionResidualReconstruction(source.dolbyVisionReshape) &&
+         source.dolbyVisionLuminance.present && source.dolbyVisionLuminance.IsStructurallyValid();
 }
 
 bool HasProvenBaseLayer(const VideoSourceColorState& source)
@@ -750,9 +774,23 @@ VideoColorPolicyResult ResolveVideoColorPolicy(const VideoColorPolicyInput& inpu
       // is not evidence required for complete RPU reconstruction.
       if (source.dolbyVision->residualRequirement == DolbyVisionResidualRequirement::NONE &&
           HasUsableRpu(source) && source.dolbyVisionReshape.IsComplete() &&
-          !source.dolbyVisionReshape.hasNlq &&
+          !RequiresDolbyVisionResidualReconstruction(source.dolbyVisionReshape) &&
           IsImportable(renderer, scanMode) && CanUseColorProcessor(settings) &&
           CanExecuteParsedDolbyVisionReshape(source, renderer))
+      {
+        VideoProcessingColorState processing{ProcessingPath::COLOR_PROCESSOR,
+                                             DolbyVisionReshapeMode::REQUIRED,
+                                             ToneMapMode::NONE,
+                                             DynamicMetadataMode::PROCESS};
+        return ResolvePqOutput(source, renderer, display, settings, scanMode, processing);
+      }
+
+      // A residual-required P7 source may become a qualified FEL request only
+      // on a renderer that explicitly advertises residual execution. Exact BL
+      // + EL contributor/resource qualification remains a later per-picture
+      // boundary; neither timestamps nor source topology can substitute for it.
+      if (CanExecuteProfile7Fel(source, renderer) && IsImportable(renderer, scanMode) &&
+          CanUseColorProcessor(settings))
       {
         VideoProcessingColorState processing{ProcessingPath::COLOR_PROCESSOR,
                                              DolbyVisionReshapeMode::REQUIRED,

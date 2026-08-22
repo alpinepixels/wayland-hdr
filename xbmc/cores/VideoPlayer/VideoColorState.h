@@ -343,6 +343,16 @@ struct DolbyVisionReshapeState
   [[nodiscard]] bool IsComplete() const;
 };
 
+/*! True only when parsed LINEAR_DZ data requires EL residual composition.
+ *
+ * `disable_residual_flag == 0` and the presence of LINEAR_DZ syntax are not
+ * sufficient: Profile 7 MEL commonly carries the neutral three-component
+ * LINEAR_DZ form. This is a source fact derived from the immutable RPU
+ * mapping, never from timestamps or decoder order.
+ */
+[[nodiscard]] bool RequiresDolbyVisionResidualReconstruction(
+    const DolbyVisionReshapeState& state) noexcept;
+
 struct DolbyVisionLuminanceState
 {
   bool present{false};

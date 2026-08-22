@@ -49,8 +49,8 @@ TEST(TestSourceContributorIdentity, ValidityEqualityAndResetAreExact)
 TEST(TestSourceContributorIdentity, FFmpegProvenanceKeepsContributorSeparateFromDecoderEpoch)
 {
   const SourceContributorIdentity contributor{51, 8};
-  const FFmpegVideoPacketProvenance first{contributor, 3};
-  const FFmpegVideoPacketProvenance second{contributor, 4};
+  const FFmpegVideoPacketProvenance first{contributor, 3, FFmpegVideoPacketProvenance::LayeredAssociationState::NONE, {}};
+  const FFmpegVideoPacketProvenance second{contributor, 4, FFmpegVideoPacketProvenance::LayeredAssociationState::NONE, {}};
 
   EXPECT_EQ(first.contributor, second.contributor);
   EXPECT_NE(first.decoderEpoch, second.decoderEpoch);
@@ -61,7 +61,7 @@ TEST(TestSourceContributorIdentity, FFmpegProvenanceKeepsContributorSeparateFrom
   EXPECT_EQ(GetFFmpegVideoPacketProvenanceResult(false, nullptr, 0),
             FFmpegVideoPacketProvenanceResult::MISSING);
 
-  const FFmpegVideoPacketProvenance invalid{{0, 8}, 3};
+  const FFmpegVideoPacketProvenance invalid{{0, 8}, 3, FFmpegVideoPacketProvenance::LayeredAssociationState::NONE, {}};
   EXPECT_EQ(GetFFmpegVideoPacketProvenanceResult(true, &invalid, sizeof(invalid)),
             FFmpegVideoPacketProvenanceResult::INVALID_CONTRIBUTOR);
 }
@@ -71,7 +71,7 @@ TEST(TestSourceContributorIdentity, PrimaryAVFrameOpaqueRecoveryIsExact)
   AVFrame* frame = av_frame_alloc();
   ASSERT_NE(frame, nullptr);
 
-  const FFmpegVideoPacketProvenance expected{{61, 9}, 5};
+  const FFmpegVideoPacketProvenance expected{{61, 9}, 5, FFmpegVideoPacketProvenance::LayeredAssociationState::NONE, {}};
   SetFrameProvenance(*frame, expected);
 
   const auto* recovered = GetFFmpegVideoPacketProvenance(frame->opaque_ref);
@@ -95,8 +95,8 @@ TEST(TestSourceContributorIdentity, DecoderReorderRetainsEachExactContributor)
   ASSERT_NE(firstOutput, nullptr);
   ASSERT_NE(secondOutput, nullptr);
 
-  const FFmpegVideoPacketProvenance first{{71, 10}, 6};
-  const FFmpegVideoPacketProvenance second{{72, 10}, 6};
+  const FFmpegVideoPacketProvenance first{{71, 10}, 6, FFmpegVideoPacketProvenance::LayeredAssociationState::NONE, {}};
+  const FFmpegVideoPacketProvenance second{{72, 10}, 6, FFmpegVideoPacketProvenance::LayeredAssociationState::NONE, {}};
   SetFrameProvenance(*firstSubmitted, first);
   SetFrameProvenance(*secondSubmitted, second);
   firstOutput->opaque_ref = av_buffer_ref(secondSubmitted->opaque_ref);
@@ -122,12 +122,19 @@ TEST(TestSourceContributorIdentity, VideoPictureCopiesResetsAndProtectsContribut
   VideoPicture source;
   source.sourceContributorIdentity = {81, 11};
   source.sourcePacketSequence = source.sourceContributorIdentity.packetSequence;
+  source.layeredContribution = {{7, 31},
+                                11,
+                                LayeredContributionFormat::DOLBY_VISION,
+                                LayeredContributionAuthority::PACKED_ACCESS_UNIT,
+                                source.sourceContributorIdentity,
+                                source.sourceContributorIdentity};
   source.identity = {3, 19, 11};
   source.sourceColorState.classification = KODI::VIDEO::VideoSourceClassification::SDR;
 
   VideoPicture copied;
   copied.CopyRef(source);
   EXPECT_EQ(copied.sourceContributorIdentity, source.sourceContributorIdentity);
+  EXPECT_EQ(copied.layeredContribution, source.layeredContribution);
   EXPECT_EQ(copied.sourceColorState.classification, source.sourceColorState.classification);
 
   copied.identity = {4, 20, 12};
@@ -136,6 +143,7 @@ TEST(TestSourceContributorIdentity, VideoPictureCopiesResetsAndProtectsContribut
   copied.ResetFrameMetadata();
   EXPECT_FALSE(copied.sourceContributorIdentity.IsValid());
   EXPECT_EQ(copied.sourcePacketSequence, 0U);
+  EXPECT_FALSE(copied.layeredContribution);
   EXPECT_EQ(copied.sourceColorState.classification,
             KODI::VIDEO::VideoSourceClassification::UNKNOWN);
 
@@ -145,6 +153,7 @@ TEST(TestSourceContributorIdentity, VideoPictureCopiesResetsAndProtectsContribut
   replacement.identity = {5, 21, 13};
   reused.CopyRef(replacement);
   EXPECT_FALSE(reused.sourceContributorIdentity.IsValid());
+  EXPECT_FALSE(reused.layeredContribution);
   EXPECT_EQ(reused.identity.epoch, replacement.identity.epoch);
   EXPECT_EQ(reused.identity.sequence, replacement.identity.sequence);
   EXPECT_EQ(reused.identity.timelineGeneration, replacement.identity.timelineGeneration);

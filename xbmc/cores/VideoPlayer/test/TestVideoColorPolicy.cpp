@@ -152,13 +152,20 @@ VideoSourceColorState WithNlq(VideoSourceColorState source)
   return source;
 }
 
+VideoSourceColorState WithRequiredProfile7FelNlq(VideoSourceColorState source)
+{
+  source = WithNlq(std::move(source));
+  source.dolbyVision->residualRequirement = DolbyVisionResidualRequirement::REQUIRED;
+  source.dolbyVisionReshape.residualDisabled = false;
+  return source;
+}
+
 RendererColorCapabilities Renderer()
 {
   RendererColorCapabilities renderer;
   renderer.generation = 11;
   renderer.sourceImport = SourceImportCapability::PROGRESSIVE_IMPORTABLE;
-  renderer.dolbyVision = DolbyVisionProcessingCapability::SINGLE_LAYER_NO_RESIDUAL;
-  renderer.dolbyVisionNlqReshape = false;
+  renderer.dolbyVision = DolbyVisionProcessingCapability::RESHAPE_ONLY;
   renderer.hlg = HlgProcessingCapability::CONVERT_TO_PQ_OR_SDR;
   renderer.hdr10Plus = Hdr10PlusCapability::PROCESS;
   renderer.pqToneMapping = true;
@@ -798,7 +805,7 @@ TEST(TestVideoColorPolicy, DolbyVisionNlqRequiresExactExecutorCapability)
   EXPECT_EQ(nlqSource.dolbyVisionReshape.nlq[1].linearDeadzoneThreshold, 6U);
 
   auto nlqCapableRenderer = Renderer();
-  nlqCapableRenderer.dolbyVisionNlqReshape = true;
+  nlqCapableRenderer.dolbyVision = DolbyVisionProcessingCapability::RESIDUAL_FEL;
   result = Resolve(nlqSource, nlqCapableRenderer);
   EXPECT_EQ(result.disposition, PolicyDisposition::SUPPORTED);
   EXPECT_EQ(result.processing.dolbyVisionReshape, DolbyVisionReshapeMode::REQUIRED);
@@ -818,16 +825,12 @@ TEST(TestVideoColorPolicy, DolbyVisionNlqRequiresExactExecutorCapability)
 
 TEST(TestVideoColorPolicy, Profile7NeverMergesResidualAndNeedsProvenBase)
 {
-  auto source = Source(VideoSourceClassification::DOLBY_VISION_PROFILE_7);
-  source.dolbyVision->residualRequirement = DolbyVisionResidualRequirement::REQUIRED;
+  auto source = WithRequiredProfile7FelNlq(Source(VideoSourceClassification::DOLBY_VISION_PROFILE_7));
   source.dolbyVision->baseLayerCompatibility = DolbyVisionBaseLayerCompatibility::UNPROVEN;
-  source.dolbyVisionReshape.residualDisabled = false;
   EXPECT_EQ(Resolve(source).reason, PolicyReason::DV_RESIDUAL_REQUIRED);
 
-  source = Source(VideoSourceClassification::DOLBY_VISION_PROFILE_7);
+  source = WithRequiredProfile7FelNlq(Source(VideoSourceClassification::DOLBY_VISION_PROFILE_7));
   source.dolbyVision->enhancementLayerPresent = true;
-  source.dolbyVision->residualRequirement = DolbyVisionResidualRequirement::REQUIRED;
-  source.dolbyVisionReshape.residualDisabled = false;
 
   auto result = Resolve(source);
   EXPECT_EQ(result.disposition, PolicyDisposition::SAFE_FALLBACK);
@@ -842,6 +845,31 @@ TEST(TestVideoColorPolicy, Profile7NeverMergesResidualAndNeedsProvenBase)
   source.encoding.transfer = AVCOL_TRC_UNSPECIFIED;
   source.dolbyVision->baseLayerCompatibility = DolbyVisionBaseLayerCompatibility::UNPROVEN;
   EXPECT_EQ(Resolve(source).reason, PolicyReason::DV_RESIDUAL_REQUIRED);
+}
+
+TEST(TestVideoColorPolicy, Profile7ResidualUsesQualifiedFelOnlyWhenRendererAdvertisesIt)
+{
+  auto source = WithRequiredProfile7FelNlq(Source(VideoSourceClassification::DOLBY_VISION_PROFILE_7));
+  source.dolbyVision->enhancementLayerPresent = true;
+  ASSERT_TRUE(source.IsStructurallyValid());
+
+  auto renderer = Renderer();
+  renderer.dolbyVision = DolbyVisionProcessingCapability::RESIDUAL_FEL;
+  const auto qualified = Resolve(source, renderer);
+  EXPECT_EQ(qualified.disposition, PolicyDisposition::SUPPORTED);
+  EXPECT_EQ(qualified.execution, ColorExecutionDisposition::QUALIFIED);
+  EXPECT_EQ(qualified.safeFallbackExecution, SafeFallbackExecution::NONE);
+  EXPECT_EQ(qualified.processing.path, ProcessingPath::COLOR_PROCESSOR);
+  EXPECT_EQ(qualified.processing.dolbyVisionReshape, DolbyVisionReshapeMode::REQUIRED);
+  EXPECT_EQ(qualified.processing.dynamicMetadata, DynamicMetadataMode::PROCESS);
+  EXPECT_EQ(qualified.desiredOutput.encoding, OutputEncoding::PQ_BT2020);
+
+  renderer.dolbyVision = DolbyVisionProcessingCapability::RESHAPE_ONLY;
+  const auto fallback = Resolve(source, renderer);
+  EXPECT_EQ(fallback.disposition, PolicyDisposition::SAFE_FALLBACK);
+  EXPECT_EQ(fallback.execution, ColorExecutionDisposition::SAFE_FALLBACK);
+  EXPECT_EQ(fallback.processing.dolbyVisionReshape, DolbyVisionReshapeMode::NONE);
+  EXPECT_EQ(fallback.processing.dynamicMetadata, DynamicMetadataMode::NONE);
 }
 
 TEST(TestVideoColorPolicy, Profile7MelUsesQualifiedSingleLayerReshape)
@@ -863,12 +891,25 @@ TEST(TestVideoColorPolicy, Profile7MelUsesQualifiedSingleLayerReshape)
   EXPECT_EQ(result.desiredOutput.encoding, OutputEncoding::PQ_BT2020);
   EXPECT_EQ(result.desiredOutput.mode, VideoOutputMode::HDR_PQ);
 
-  const auto nlq = WithNlq(source);
-  ASSERT_TRUE(nlq.IsStructurallyValid());
-  const auto fallback = Resolve(nlq);
-  EXPECT_EQ(fallback.disposition, PolicyDisposition::SAFE_FALLBACK);
-  EXPECT_EQ(fallback.safeFallbackExecution, SafeFallbackExecution::DIRECT_PRESENTATION);
-  EXPECT_EQ(fallback.reason, PolicyReason::DV_BASE_LAYER_FALLBACK);
+  auto neutralNlq = source;
+  neutralNlq.dolbyVisionReshape.residualDisabled = false;
+  neutralNlq.dolbyVisionReshape.hasNlq = true;
+  neutralNlq.dolbyVisionReshape.coefficientLog2Denominator = 23;
+  neutralNlq.dolbyVisionReshape.horizontalPartitions = 1;
+  neutralNlq.dolbyVisionReshape.verticalPartitions = 1;
+  neutralNlq.dolbyVisionReshape.nlqPivots = {64, 940};
+  for (auto& component : neutralNlq.dolbyVisionReshape.nlq)
+    component = {0, UINT64_C(1) << 23, 0, 0};
+
+  ASSERT_TRUE(neutralNlq.IsStructurallyValid());
+  EXPECT_FALSE(RequiresDolbyVisionResidualReconstruction(neutralNlq.dolbyVisionReshape));
+
+  const auto neutralResult = Resolve(neutralNlq);
+  EXPECT_EQ(neutralResult.disposition, PolicyDisposition::SUPPORTED);
+  EXPECT_EQ(neutralResult.execution, ColorExecutionDisposition::QUALIFIED);
+  EXPECT_EQ(neutralResult.safeFallbackExecution, SafeFallbackExecution::NONE);
+  EXPECT_EQ(neutralResult.processing.dolbyVisionReshape, DolbyVisionReshapeMode::REQUIRED);
+  EXPECT_EQ(neutralResult.processing.dynamicMetadata, DynamicMetadataMode::PROCESS);
 }
 
 TEST(TestVideoColorPolicy, Profile81RecordsApplyAndSkip)
@@ -957,11 +998,9 @@ TEST(TestVideoColorPolicy, DolbyVisionNlqUsesOnlyExistingCompatibleBaseFallbacks
   EXPECT_EQ(result.disposition, PolicyDisposition::SAFE_FALLBACK);
   EXPECT_EQ(result.processing.dolbyVisionReshape, DolbyVisionReshapeMode::NONE);
 
-  auto residual = Source(VideoSourceClassification::DOLBY_VISION_PROFILE_7);
-  residual.dolbyVision->residualRequirement = DolbyVisionResidualRequirement::REQUIRED;
+  auto residual = WithRequiredProfile7FelNlq(Source(VideoSourceClassification::DOLBY_VISION_PROFILE_7));
   residual.dolbyVision->baseLayerCompatibility = DolbyVisionBaseLayerCompatibility::UNPROVEN;
-  residual.dolbyVisionReshape.residualDisabled = false;
-  ASSERT_FALSE(residual.dolbyVisionReshape.hasNlq);
+  ASSERT_TRUE(residual.dolbyVisionReshape.hasNlq);
   EXPECT_EQ(Resolve(residual).reason, PolicyReason::DV_RESIDUAL_REQUIRED);
 }
 

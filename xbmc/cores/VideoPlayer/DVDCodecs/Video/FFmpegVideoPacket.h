@@ -11,6 +11,7 @@
 #include "cores/VideoPlayer/Interface/DemuxPacket.h"
 
 #include <memory>
+#include <optional>
 
 extern "C"
 {
@@ -45,4 +46,5 @@ struct MakeOwnedFFmpegVideoPacketResult
 
 [[nodiscard]] MakeOwnedFFmpegVideoPacketResult MakeOwnedFFmpegVideoPacket(
     const DemuxPacket& source,
-    uint32_t decoderEpoch);
+    uint32_t decoderEpoch,
+    const std::optional<LayeredContributionAssociation>& layeredAssociation = std::nullopt);
