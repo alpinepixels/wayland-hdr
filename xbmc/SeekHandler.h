@@ -28,6 +28,7 @@ enum class SeekType
 class CSeekHandler : public ISettingCallback, public KODI::ACTION::IActionListener
 {
 public:
+  void EndPausedForwardScrub();
   CSeekHandler() = default;
 
   static void SettingOptionsSeekStepsFiller(const std::shared_ptr<const CSetting>& setting,
@@ -79,5 +80,6 @@ private:
   std::array<int, 6> m_timeCodeStamp{};
   int m_timeCodePosition = 0;
 
+  bool m_pausedForwardScrubActive{false};
   CCriticalSection m_critSection;
 };

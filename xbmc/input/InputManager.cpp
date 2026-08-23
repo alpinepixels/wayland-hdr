@@ -7,11 +7,13 @@
  */
 
 #include "InputManager.h"
+#include "SeekHandler.h"
 
 #include "ServiceBroker.h"
 #include "application/AppInboundProtocol.h"
 #include "application/Application.h"
 #include "application/ApplicationComponents.h"
+#include "application/ApplicationPlayer.h"
 #include "application/ApplicationPowerHandling.h"
 #include "guilib/GUIAudioManager.h"
 #include "guilib/GUIComponent.h"
@@ -703,6 +705,17 @@ void CInputManager::OnKeyUp(const CKey& key)
 {
   for (auto handler : m_keyboardHandlers)
     handler->OnKeyRelease(key);
+
+  // Paused seek-bar scrub: the physical Right-key release
+  // closes the transient held-scrub state immediately.
+  if (key.GetVKey() == XBMCVK_RIGHT)
+  {
+    auto& components = CServiceBroker::GetAppComponents();
+    const auto appPlayer = components.GetComponent<CApplicationPlayer>();
+
+    if (appPlayer)
+      appPlayer->GetSeekHandler().EndPausedForwardScrub();
+  }
 
   if (m_LastKey.GetButtonCode() != KEY_INVALID &&
       !(m_LastKey.GetButtonCode() & CKey::MODIFIER_LONG))

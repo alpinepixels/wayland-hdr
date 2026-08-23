@@ -34,7 +34,6 @@
 #include "windowing/WinSystem.h"
 
 #include <algorithm>
-#include <cmath>
 #include <mutex>
 #include <numeric>
 #include <stdlib.h>
@@ -206,7 +205,17 @@ void CSeekHandler::SetSeekSize(double seekSize)
 
 bool CSeekHandler::InProgress() const
 {
-  return m_requireSeek || CServiceBroker::GetDataCacheCore().IsSeeking();
+  return m_pausedForwardScrubActive || m_requireSeek ||
+         CServiceBroker::GetDataCacheCore().IsSeeking();
+}
+
+void CSeekHandler::EndPausedForwardScrub()
+{
+  if (!m_pausedForwardScrubActive)
+    return;
+
+  m_pausedForwardScrubActive = false;
+  m_seekChanged = true;
 }
 
 void CSeekHandler::FrameMove()
@@ -278,6 +287,12 @@ bool CSeekHandler::OnAction(const CAction &action)
   const SeekType type =
       MUSIC::IsAudio(g_application.CurrentFileItem()) ? SeekType::MUSIC : SeekType::VIDEO;
 
+  if (m_pausedForwardScrubActive &&
+      action.GetID() != ACTION_STEP_FORWARD)
+  {
+    EndPausedForwardScrub();
+  }
+
   if (SeekTimeCode(action))
     return true;
 
@@ -286,11 +301,54 @@ bool CSeekHandler::OnAction(const CAction &action)
     case ACTION_SMALL_STEP_BACK:
     case ACTION_STEP_BACK:
     {
+      if (type == SeekType::VIDEO && appPlayer->IsPausedPlayback() && appPlayer->HasVideo())
+      {
+        SeekSeconds(-1);
+        return true;
+      }
+
       Seek(false, action.GetAmount(), action.GetRepeat(), false, type);
       return true;
     }
     case ACTION_STEP_FORWARD:
     {
+      if (type == SeekType::VIDEO && appPlayer->HasVideo())
+      {
+        if (m_pausedForwardScrubActive)
+        {
+          // Remain paused and advance exactly one frame for each
+          // repeated Right event generated while the key is held.
+          if (appPlayer->IsPausedPlayback())
+          {
+            appPlayer->FrameAdvance(1);
+            return true;
+          }
+
+          // Playback changed externally while the held scrub was
+          // active. Drop our transient state without altering it.
+          m_pausedForwardScrubActive = false;
+          m_seekChanged = true;
+        }
+
+        if (appPlayer->IsPausedPlayback())
+        {
+          // A non-zero repeat value means Right has transitioned
+          // from a short press into a held/repeating key.
+          if (action.GetRepeat() > 0.0f)
+          {
+            m_pausedForwardScrubActive = true;
+            m_seekChanged = true;
+
+            appPlayer->FrameAdvance(1);
+            return true;
+          }
+
+          // Short tap remains a useful discrete +1 second seek.
+          SeekSeconds(1);
+          return true;
+        }
+      }
+
       Seek(true, action.GetAmount(), action.GetRepeat(), false, type);
       return true;
     }
