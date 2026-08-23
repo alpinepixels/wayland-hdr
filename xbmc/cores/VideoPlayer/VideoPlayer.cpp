@@ -5899,6 +5899,8 @@ void CVideoPlayer::UpdatePlayState(double timeout)
 
   SPlayerState state(m_State);
 
+  const DVDClockTimingSnapshot playbackTiming = m_clock.GetTimingSnapshot(false);
+
   state.dts = DVD_NOPTS_VALUE;
   if (m_CurrentVideo.dts != DVD_NOPTS_VALUE)
     state.dts = m_CurrentVideo.dts;
@@ -5938,7 +5940,7 @@ void CVideoPlayer::UpdatePlayState(double timeout)
         m_pDemuxer->GetChapterName(p.first, i + 1);
       }
     }
-    state.time = m_clock.GetClock(false) * 1000 / DVD_TIME_BASE;
+    state.time = playbackTiming.mediaTime * 1000 / DVD_TIME_BASE;
     state.timeMax = m_pDemuxer->GetStreamLength();
   }
 
@@ -5981,7 +5983,7 @@ void CVideoPlayer::UpdatePlayState(double timeout)
     if (pTimes && pTimes->GetTimes(times))
     {
       state.startTime = times.startTime;
-      state.time = (m_clock.GetClock(false) - times.ptsStart) * 1000 / DVD_TIME_BASE;
+      state.time = (playbackTiming.mediaTime - times.ptsStart) * 1000 / DVD_TIME_BASE;
       state.timeMax = (times.ptsEnd - times.ptsStart) * 1000 / DVD_TIME_BASE;
       state.timeMin = (times.ptsBegin - times.ptsStart) * 1000 / DVD_TIME_BASE;
       state.time_offset = -times.ptsStart;
@@ -6100,7 +6102,7 @@ void CVideoPlayer::UpdatePlayState(double timeout)
   else
     state.cache_bytes = 0;
 
-  state.timestamp = m_clock.GetAbsoluteClock();
+  state.timestamp = playbackTiming.absoluteTime;
 
   if (state.timeMax <= 0)
   {
@@ -6118,7 +6120,17 @@ void CVideoPlayer::UpdatePlayState(double timeout)
     state.canpause = true;
   }
 
-  m_processInfo->SetPlayTimes(state.startTime, state.time, state.timeMin, state.timeMax);
+  const PlaybackTimeSnapshot publication{
+      state.startTime,
+      static_cast<int64_t>(state.time),
+      static_cast<int64_t>(state.timeMin),
+      static_cast<int64_t>(state.timeMax),
+      playbackTiming.timelineGeneration,
+      playbackTiming.playbackStateGeneration,
+  };
+
+  if (!m_processInfo->SetPlayTimes(publication))
+    return;
 
   std::unique_lock lock(m_StateSection);
   m_State = state;

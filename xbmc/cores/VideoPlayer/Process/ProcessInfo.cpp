@@ -825,6 +825,21 @@ void CProcessInfo::SetPlayTimes(time_t start, int64_t current, int64_t min, int6
   }
 }
 
+bool CProcessInfo::SetPlayTimes(const PlaybackTimeSnapshot& snapshot)
+{
+  std::unique_lock lock(m_stateSection);
+
+  if (m_dataCache && !m_dataCache->SetPlayTimes(snapshot))
+    return false;
+
+  m_startTime = snapshot.startTime;
+  m_time = snapshot.current;
+  m_timeMin = snapshot.min;
+  m_timeMax = snapshot.max;
+
+  return true;
+}
+
 int64_t CProcessInfo::GetMaxTime()
 {
   std::unique_lock lock(m_stateSection);

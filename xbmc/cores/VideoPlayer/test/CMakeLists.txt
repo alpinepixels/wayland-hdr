@@ -36,6 +36,7 @@ set(SOURCES TestAudioFrameAdmission.cpp
             TestVideoOutputShadow.cpp
             TestVideoPicture.cpp
             TestSourceContributorIdentity.cpp
+            TestPlaybackTimePublication.cpp
             TestVideoPlayer.cpp
             TestVideoPlayerAudioTimelineAdmission.cpp
             TestVideoPlayerVideoRecovery.cpp)

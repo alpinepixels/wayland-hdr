@@ -13,8 +13,19 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <string>
 #include <vector>
+
+struct PlaybackTimeSnapshot
+{
+  time_t startTime{0};
+  int64_t current{0};
+  int64_t min{0};
+  int64_t max{0};
+  uint64_t timelineGeneration{0};
+  uint64_t playbackStateGeneration{0};
+};
 
 class CDataCacheCore
 {
@@ -181,7 +192,9 @@ public:
   void SetVideoRender(bool video);
   bool GetVideoRender();
   void SetPlayTimes(time_t start, int64_t current, int64_t min, int64_t max);
+  bool SetPlayTimes(const PlaybackTimeSnapshot& snapshot);
   void GetPlayTimes(time_t &start, int64_t &current, int64_t &min, int64_t &max);
+  PlaybackTimeSnapshot GetPlayTimesSnapshot();
 
   /*!
    * \brief Get the start time
@@ -390,5 +403,7 @@ protected:
     int64_t m_time;
     int64_t m_timeMax;
     int64_t m_timeMin;
+    uint64_t m_timelineGeneration{0};
+    uint64_t m_playbackStateGeneration{0};
   } m_timeInfo = {};
 };

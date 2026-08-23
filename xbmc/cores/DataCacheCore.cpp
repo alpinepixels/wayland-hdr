@@ -32,6 +32,7 @@ void CDataCacheCore::Reset()
   {
     std::unique_lock lock(m_stateSection);
     m_stateInfo = {};
+    m_timeInfo = {};
     m_playerStateChanged = false;
   }
   {
@@ -47,7 +48,6 @@ void CDataCacheCore::Reset()
     std::unique_lock lock(m_contentSection);
     m_contentInfo.Reset();
   }
-  m_timeInfo = {};
 }
 
 void CDataCacheCore::ResetAudioCache()
@@ -563,6 +563,29 @@ void CDataCacheCore::SetPlayTimes(time_t start, int64_t current, int64_t min, in
   m_timeInfo.m_timeMax = max;
 }
 
+bool CDataCacheCore::SetPlayTimes(const PlaybackTimeSnapshot& snapshot)
+{
+  std::unique_lock lock(m_stateSection);
+
+  if (snapshot.timelineGeneration < m_timeInfo.m_timelineGeneration)
+    return false;
+
+  if (snapshot.timelineGeneration == m_timeInfo.m_timelineGeneration &&
+      snapshot.playbackStateGeneration < m_timeInfo.m_playbackStateGeneration)
+  {
+    return false;
+  }
+
+  m_timeInfo.m_startTime = snapshot.startTime;
+  m_timeInfo.m_time = snapshot.current;
+  m_timeInfo.m_timeMin = snapshot.min;
+  m_timeInfo.m_timeMax = snapshot.max;
+  m_timeInfo.m_timelineGeneration = snapshot.timelineGeneration;
+  m_timeInfo.m_playbackStateGeneration = snapshot.playbackStateGeneration;
+
+  return true;
+}
+
 void CDataCacheCore::GetPlayTimes(time_t &start, int64_t &current, int64_t &min, int64_t &max)
 {
   std::unique_lock lock(m_stateSection);
@@ -570,6 +593,20 @@ void CDataCacheCore::GetPlayTimes(time_t &start, int64_t &current, int64_t &min,
   current = m_timeInfo.m_time;
   min = m_timeInfo.m_timeMin;
   max = m_timeInfo.m_timeMax;
+}
+
+PlaybackTimeSnapshot CDataCacheCore::GetPlayTimesSnapshot()
+{
+  std::unique_lock lock(m_stateSection);
+
+  return {
+      m_timeInfo.m_startTime,
+      m_timeInfo.m_time,
+      m_timeInfo.m_timeMin,
+      m_timeInfo.m_timeMax,
+      m_timeInfo.m_timelineGeneration,
+      m_timeInfo.m_playbackStateGeneration,
+  };
 }
 
 time_t CDataCacheCore::GetStartTime()
