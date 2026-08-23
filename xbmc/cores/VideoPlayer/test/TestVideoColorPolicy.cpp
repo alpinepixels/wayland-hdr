@@ -504,15 +504,17 @@ TEST(TestVideoColorPolicy, Hdr10DirectToneMappedAndUnsupportedPathsAreDistinct)
 
 TEST(TestVideoColorPolicy, PeakDetectionIsQualifiedOnlyForPlainHdr10PqProcessing)
 {
-  EXPECT_FALSE(VideoColorPolicySettings{}.peakDetectionEnabled);
+  EXPECT_EQ(VideoColorPolicySettings{}.peakDetectionPreference,
+            VideoPeakDetectionPreference::AUTO);
 
   auto settings = Settings();
+  settings.peakDetectionPreference = VideoPeakDetectionPreference::OFF;
   const auto disabled = Resolve(Source(VideoSourceClassification::HDR10), Renderer(), HdrDisplay(),
                                 settings);
   EXPECT_EQ(disabled.processing.colorMap.peakDetection, VideoPeakDetectionMode::DISABLED);
   EXPECT_EQ(disabled.execution, ColorExecutionDisposition::DIRECT);
 
-  settings.peakDetectionEnabled = true;
+  settings.peakDetectionPreference = VideoPeakDetectionPreference::AUTO;
   const auto enabled = Resolve(Source(VideoSourceClassification::HDR10), Renderer(), HdrDisplay(),
                                settings);
   EXPECT_EQ(enabled.disposition, PolicyDisposition::SUPPORTED);
@@ -545,10 +547,32 @@ TEST(TestVideoColorPolicy, PeakDetectionIsQualifiedOnlyForPlainHdr10PqProcessing
   EXPECT_EQ(profile84.processing.colorMap.peakDetection, VideoPeakDetectionMode::DISABLED);
 }
 
+TEST(TestVideoColorPolicy, PeakDetectionOnCannotBypassSourceSafety)
+{
+  auto settings = Settings();
+  settings.peakDetectionPreference = VideoPeakDetectionPreference::ON;
+
+  const auto hdr10 =
+      Resolve(Source(VideoSourceClassification::HDR10), Renderer(), HdrDisplay(), settings);
+  EXPECT_EQ(hdr10.processing.colorMap.peakDetection, VideoPeakDetectionMode::ENABLED);
+
+  const auto hdr10Plus =
+      Resolve(Source(VideoSourceClassification::HDR10_PLUS), Renderer(), HdrDisplay(), settings);
+  EXPECT_EQ(hdr10Plus.processing.colorMap.peakDetection, VideoPeakDetectionMode::DISABLED);
+
+  const auto dolbyVision = Resolve(Source(VideoSourceClassification::DOLBY_VISION_PROFILE_5),
+                                   Renderer(), HdrDisplay(), settings);
+  EXPECT_EQ(dolbyVision.processing.colorMap.peakDetection, VideoPeakDetectionMode::DISABLED);
+
+  const auto profile84 = Resolve(Source(VideoSourceClassification::DOLBY_VISION_PROFILE_8_4),
+                                 Renderer(), HdrDisplay(), settings);
+  EXPECT_EQ(profile84.processing.colorMap.peakDetection, VideoPeakDetectionMode::DISABLED);
+}
+
 TEST(TestVideoColorPolicy, PeakDetectionRequiresItsOwnRendererCapability)
 {
   auto settings = Settings();
-  settings.peakDetectionEnabled = true;
+  settings.peakDetectionPreference = VideoPeakDetectionPreference::AUTO;
 
   auto renderer = Renderer();
   renderer.peakDetection = false;

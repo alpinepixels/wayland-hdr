@@ -351,12 +351,13 @@ TEST(TestVideoColorPolicySnapshots, PeakDetectionPreferenceAdvancesSettingsGener
   const auto initial = owner.Publish(Candidate());
 
   auto changed = Candidate();
-  changed.settings.peakDetectionEnabled = true;
+  changed.settings.peakDetectionPreference = VideoPeakDetectionPreference::ON;
   EXPECT_FALSE(HasSameVideoColorPolicySettings(initial.settings, changed.settings));
 
   const auto published = owner.Publish(changed);
   EXPECT_EQ(published.settings.generation, initial.settings.generation + 1U);
-  EXPECT_TRUE(published.settings.peakDetectionEnabled);
+  EXPECT_EQ(published.settings.peakDetectionPreference,
+            VideoPeakDetectionPreference::ON);
 }
 
 TEST(TestVideoColorPolicySnapshots, GenerationOverflowCannotPublishZeroOrDuplicate)

@@ -49,6 +49,8 @@ VideoOutputMode OutputMode(OutputEncoding encoding)
   return VideoOutputMode::INVALID;
 }
 
+bool PeakDetectionRequested(const VideoColorPolicySettings& settings);
+
 VideoColorPolicyResult Result(const VideoSourceColorState& source,
                               const RendererColorCapabilities& renderer,
                               const DisplayColorCapabilities& display,
@@ -82,7 +84,7 @@ VideoColorPolicyResult Result(const VideoSourceColorState& source,
     result.processing.colorMap.mode = VideoColorMapMode::LIBPLACEBO_DEFAULTS;
   if (qualifiedExecution && output == OutputEncoding::PQ_BT2020 &&
       source.classification == VideoSourceClassification::HDR10 &&
-      settings.peakDetectionEnabled && renderer.peakDetection && renderer.pqToneMapping &&
+      PeakDetectionRequested(settings) && renderer.peakDetection && renderer.pqToneMapping &&
       processing.path == ProcessingPath::COLOR_PROCESSOR &&
       processing.dolbyVisionReshape == DolbyVisionReshapeMode::NONE &&
       processing.toneMap == ToneMapMode::NONE &&
@@ -196,15 +198,30 @@ bool CanUseColorProcessor(const VideoColorPolicySettings& settings)
          settings.rendererPreference != RendererPreference::NATIVE_PLATFORM;
 }
 
+bool PeakDetectionRequested(const VideoColorPolicySettings& settings)
+{
+  switch (settings.peakDetectionPreference)
+  {
+    case VideoPeakDetectionPreference::AUTO:
+    case VideoPeakDetectionPreference::ON:
+      return true;
+    case VideoPeakDetectionPreference::OFF:
+    default:
+      return false;
+  }
+}
+
 bool CanUseHdr10PeakDetection(const VideoSourceColorState& source,
                               const RendererColorCapabilities& renderer,
                               const VideoColorPolicySettings& settings,
                               SourceScanMode scanMode)
 {
-  // This trial deliberately permits only plain HDR10 PQ processing. Dolby
-  // Vision and HDR10+ retain their stronger source dynamic-metadata authority;
-  // HLG and SDR do not establish the PQ semantics needed here.
-  return settings.peakDetectionEnabled &&
+  // AUTO and ON currently share the same qualified execution envelope:
+  // plain HDR10 PQ only. ON is an explicit request, but it never bypasses
+  // source-safety, importability, renderer capability, or color-processor
+  // qualification. Dolby Vision and HDR10+ retain stronger dynamic-metadata
+  // authority; HLG and SDR remain outside this qualified path.
+  return PeakDetectionRequested(settings) &&
          source.classification == VideoSourceClassification::HDR10 &&
          renderer.peakDetection && renderer.pqToneMapping && IsImportable(renderer, scanMode) &&
          CanUseColorProcessor(settings);

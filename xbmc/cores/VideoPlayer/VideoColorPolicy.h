@@ -373,6 +373,13 @@ struct DisplayColorCapabilities
   HdrOutputLuminanceSource luminanceSource{HdrOutputLuminanceSource::NONE};
 };
 
+enum class VideoPeakDetectionPreference
+{
+  OFF,
+  AUTO,
+  ON,
+};
+
 struct VideoColorPolicySettings
 {
   uint64_t generation{0};
@@ -383,7 +390,7 @@ struct VideoColorPolicySettings
   float toneMapParameter{1.0F};
   // Raw user preference. Policy decides whether the qualified source/output
   // relationship can authorize temporal source peak detection.
-  bool peakDetectionEnabled{false};
+  VideoPeakDetectionPreference peakDetectionPreference{VideoPeakDetectionPreference::AUTO};
 };
 
 enum class VideoColorMapMode

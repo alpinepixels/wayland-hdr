@@ -132,7 +132,8 @@ bool HasSameVideoColorPolicySettings(const VideoColorPolicySettings& left,
          normalizedLeft.p81ReshapePreference == normalizedRight.p81ReshapePreference &&
          normalizedLeft.toneMapMethod == normalizedRight.toneMapMethod &&
          normalizedLeft.toneMapParameter == normalizedRight.toneMapParameter &&
-         normalizedLeft.peakDetectionEnabled == normalizedRight.peakDetectionEnabled;
+         normalizedLeft.peakDetectionPreference ==
+             normalizedRight.peakDetectionPreference;
 }
 
 bool HasSameOutputEnvironmentSnapshot(const OutputEnvironmentSnapshot& left,
@@ -286,7 +287,7 @@ std::string ToString(const VideoColorPolicySnapshots& snapshots)
       static_cast<int>(snapshots.settings.hdrOutputPreference),
       static_cast<int>(snapshots.settings.p81ReshapePreference),
       static_cast<int>(snapshots.settings.toneMapMethod),
-      snapshots.settings.peakDetectionEnabled);
+      static_cast<int>(snapshots.settings.peakDetectionPreference));
 }
 
 } // namespace KODI::VIDEO

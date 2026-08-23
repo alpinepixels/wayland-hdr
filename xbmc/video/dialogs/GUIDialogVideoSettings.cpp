@@ -46,6 +46,7 @@
 #define SETTING_VIDEO_VERTICAL_SHIFT      "video.verticalshift"
 #define SETTING_VIDEO_TONEMAP_METHOD      "video.tonemapmethod"
 #define SETTING_VIDEO_TONEMAP_PARAM       "video.tonemapparam"
+#define SETTING_VIDEO_PEAK_DETECTION      "video.peakdetection"
 #define SETTING_VIDEO_ORIENTATION         "video.orientation"
 
 #define SETTING_VIDEO_VDPAU_NOISE         "vdpau.noise"
@@ -186,6 +187,13 @@ void CGUIDialogVideoSettings::OnSettingChanged(const std::shared_ptr<const CSett
   {
     CVideoSettings vs = appPlayer->GetVideoSettings();
     vs.m_ToneMapParam = static_cast<float>(std::static_pointer_cast<const CSettingNumber>(setting)->GetValue());
+    appPlayer->SetVideoSettings(vs);
+  }
+  else if (settingId == SETTING_VIDEO_PEAK_DETECTION)
+  {
+    CVideoSettings vs = appPlayer->GetVideoSettings();
+    vs.m_PeakDetectionPreference = static_cast<EPEAKDETECTIONPREFERENCE>(
+        std::static_pointer_cast<const CSettingInt>(setting)->GetValue());
     appPlayer->SetVideoSettings(vs);
   }
   else if (settingId == SETTING_VIDEO_ORIENTATION)
@@ -454,6 +462,15 @@ void CGUIDialogVideoSettings::InitializeSettings()
               videoSettings.m_ToneMapParam, "{:2.2f}", 0.1f, 0.1f, 5.0f, 36556, usePopup, false,
               visible);
   }
+
+  // HDR source peak detection. The raw preference is always exposed here;
+  // source safety and renderer capability remain authoritative in color policy.
+  entries.clear();
+  entries.emplace_back(16039, VS_PEAKDETECTION_OFF);
+  entries.emplace_back(16040, VS_PEAKDETECTION_AUTO);
+  entries.emplace_back(16041, VS_PEAKDETECTION_ON);
+  AddSpinner(groupVideo, SETTING_VIDEO_PEAK_DETECTION, 16042, SettingLevel::Basic,
+             static_cast<int>(videoSettings.m_PeakDetectionPreference), entries);
 
   // stereoscopic settings
   entries.clear();

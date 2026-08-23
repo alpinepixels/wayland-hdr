@@ -5620,7 +5620,22 @@ KODI::VIDEO::VideoColorPolicySnapshots CRenderManager::BuildColorPolicySnapshotC
   }
   candidate.settings.toneMapParameter = videoSettings.m_ToneMapParam;
 
-  candidate.settings.peakDetectionEnabled = videoSettings.m_PeakDetectionEnabled;
+  switch (videoSettings.m_PeakDetectionPreference)
+  {
+    case VS_PEAKDETECTION_OFF:
+      candidate.settings.peakDetectionPreference =
+          KODI::VIDEO::VideoPeakDetectionPreference::OFF;
+      break;
+    case VS_PEAKDETECTION_ON:
+      candidate.settings.peakDetectionPreference =
+          KODI::VIDEO::VideoPeakDetectionPreference::ON;
+      break;
+    case VS_PEAKDETECTION_AUTO:
+    default:
+      candidate.settings.peakDetectionPreference =
+          KODI::VIDEO::VideoPeakDetectionPreference::AUTO;
+      break;
+  }
 
   candidate.outputEnvironment.displayQuery = query;
   candidate.hasOutputEnvironment = true;

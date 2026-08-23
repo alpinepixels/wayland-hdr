@@ -196,6 +196,14 @@ private:
                 "add/remove a mapping?");
 };
 
+enum EPEAKDETECTIONPREFERENCE
+{
+  VS_PEAKDETECTION_OFF = 0,
+  VS_PEAKDETECTION_AUTO,
+  VS_PEAKDETECTION_ON,
+  VS_PEAKDETECTION_MAX
+};
+
 enum ViewMode
 {
   ViewModeNormal = 0,
@@ -245,7 +253,7 @@ public:
   int m_VideoStream;
   ETONEMAPMETHOD m_ToneMapMethod;
   float m_ToneMapParam;
-  bool m_PeakDetectionEnabled;
+  EPEAKDETECTIONPREFERENCE m_PeakDetectionPreference;
   int m_Orientation;
   int m_CenterMixLevel; // relative to metadata or default
   std::optional<bool>

@@ -106,6 +106,14 @@ bool CMediaSettings::Load(const TiXmlNode *settings)
 
     if (!XMLUtils::GetFloat(pElement, "tonemapparam", m_defaultVideoSettings.m_ToneMapParam, 0.1f, 5.0f))
       m_defaultVideoSettings.m_ToneMapParam = 1.0f;
+
+    int peakDetectionPreference;
+    if (!XMLUtils::GetInt(pElement, "peakdetection", peakDetectionPreference,
+                          VS_PEAKDETECTION_OFF, VS_PEAKDETECTION_ON))
+      peakDetectionPreference = VS_PEAKDETECTION_AUTO;
+
+    m_defaultVideoSettings.m_PeakDetectionPreference =
+        static_cast<EPEAKDETECTIONPREFERENCE>(peakDetectionPreference);
   }
 
   m_defaultGameSettings.Reset();
@@ -220,6 +228,8 @@ bool CMediaSettings::Save(TiXmlNode *settings) const
   XMLUtils::SetInt(pNode, "centermixlevel", m_defaultVideoSettings.m_CenterMixLevel);
   XMLUtils::SetInt(pNode, "tonemapmethod", m_defaultVideoSettings.m_ToneMapMethod);
   XMLUtils::SetFloat(pNode, "tonemapparam", m_defaultVideoSettings.m_ToneMapParam);
+  XMLUtils::SetInt(pNode, "peakdetection",
+                   static_cast<int>(m_defaultVideoSettings.m_PeakDetectionPreference));
 
   // default audio settings for dsp addons
   TiXmlElement audioSettingsNode("defaultaudiosettings");
