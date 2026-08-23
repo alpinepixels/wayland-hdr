@@ -100,8 +100,8 @@
 			<aligny>center</aligny>
 			<invalidcolor>invalid</invalidcolor>
 			<selectedcolor>selected</selectedcolor>
-			<texturefocus colordiffuse="button_focus">lists/focus.png</texturefocus>
-			<texturenofocus colordiffuse="dialog_tint">colors/white.png</texturenofocus>
+			<texturefocus colordiffuse="$VAR[PlaybackDialogSettingButtonFocusColorVar]">lists/focus.png</texturefocus>
+			<texturenofocus colordiffuse="$VAR[DialogSettingButtonNoFocusColorVar]">colors/white.png</texturenofocus>
 		</definition>
 	</include>
 	<include name="DefaultSettingLabel">

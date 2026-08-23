@@ -2475,4 +2475,16 @@
 		<value condition="String.IsEqual(ListItem.Property(AudioCodec.30),wmav2)">WMAv2</value>
 		<value>$INFO[ListItem.Property(AudioCodec.30)]</value>
 	</variable>	
+	<variable name="DialogSettingButtonNoFocusColorVar">
+		<value condition="Player.HasVideo + Window.IsActive(1101) + String.IsEqual(window(home).Property(settingsdialog_content),videosettings)">991A2123</value>
+		<value>dialog_tint</value>
+	</variable>
+	<variable name="PlaybackDialogHeaderTintVar">
+		<value condition="Player.HasVideo + Window.IsActive(1101) + String.IsEqual(window(home).Property(settingsdialog_content),videosettings)">CC147995</value>
+		<value>dialog_header_tint</value>
+	</variable>
+	<variable name="PlaybackDialogSettingButtonFocusColorVar">
+		<value condition="Player.HasVideo + Window.IsActive(1101) + String.IsEqual(window(home).Property(settingsdialog_content),videosettings)">CC12A0C7</value>
+		<value>button_focus</value>
+	</variable>
 </includes>

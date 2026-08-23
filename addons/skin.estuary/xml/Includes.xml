@@ -900,14 +900,14 @@
 				<top>0</top>
 				<right>0</right>
 				<height>70</height>
-				<texture colordiffuse="dialog_header_tint">colors/white.png</texture>
+				<texture colordiffuse="$VAR[PlaybackDialogHeaderTintVar]">colors/white.png</texture>
 			</control>
 			<control type="image">
 				<left>0</left>
 				<top>70</top>
 				<right>0</right>
 				<bottom>0</bottom>
-				<animation effect="fade" start="100" end="60" time="0" condition="System.IsHDRGUIComposite + [Window.IsActive(osdaudiosettings) | Window.IsActive(osdsubtitlesettings) | Window.IsActive(osdvideosettings) | Window.IsActive(osdcmssettings) | [Window.IsActive(1101) + [String.IsEqual(window(home).Property(settingsdialog_content),videosettings) | String.IsEqual(window(home).Property(settingsdialog_content),streamselection) | String.IsEqual(window(home).Property(settingsdialog_content),3d)]]]">Conditional</animation>
+				<animation effect="fade" start="100" end="60" time="0" condition="Player.HasVideo + [Window.IsActive(osdaudiosettings) | Window.IsActive(osdsubtitlesettings) | Window.IsActive(osdvideosettings) | Window.IsActive(osdcmssettings) | [Window.IsActive(1101) + [String.IsEqual(window(home).Property(settingsdialog_content),videosettings) | String.IsEqual(window(home).Property(settingsdialog_content),streamselection) | String.IsEqual(window(home).Property(settingsdialog_content),3d)]]]">Conditional</animation>
 				<texture colordiffuse="dialog_tint">colors/white.png</texture>
 			</control>
 			<control type="label" id="$PARAM[header_id]">
