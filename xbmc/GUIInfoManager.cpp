@@ -2018,6 +2018,14 @@ constexpr std::array<InfoMap, 10> weather = {{
 ///     @skinning_v20 **[New Infolabel]** \link System_SupportedHDRTypes `System.SupportedHDRTypes`\endlink
 ///     <p>
 ///   }
+///   \table_row3{   <b>`System.IsHDRGUIComposite`</b>,
+///                  \anchor System_IsHDRGUIComposite
+///                  _boolean_,
+///     @return **True** when the current GUI presentation uses the HDR composite path.
+///     <p><hr>
+///     @skinning_v22 **[New Boolean Condition]** \link System_IsHDRGUIComposite `System.IsHDRGUIComposite`\endlink
+///     <p>
+///   }
 ///   \table_row3{   <b>`System.IsScreensaverInhibited`</b>,
 ///                  \anchor System_IsScreensaverInhibited
 ///                  _boolean_,
@@ -2025,7 +2033,7 @@ constexpr std::array<InfoMap, 10> weather = {{
 ///     <p>
 ///   }
 // clang-format off
-constexpr std::array<InfoMap, 76> system_labels = {{
+constexpr std::array<InfoMap, 77> system_labels = {{
     {"hasnetwork",              SYSTEM_ETHERNET_LINK_ACTIVE},
     {"hasmediadvd",             SYSTEM_MEDIA_DVD},
     {"hasmediaaudiocd",         SYSTEM_MEDIA_AUDIO_CD},
@@ -2101,6 +2109,7 @@ constexpr std::array<InfoMap, 76> system_labels = {{
     {"addonupdatecount",        SYSTEM_ADDON_UPDATE_COUNT},
     {"supportscpuusage",        SYSTEM_SUPPORTS_CPU_USAGE},
     {"supportedhdrtypes",       SYSTEM_SUPPORTED_HDR_TYPES},
+    {"ishdrguicomposite",       SYSTEM_IS_HDR_GUI_COMPOSITE},
     {"isscreensaverinhibited",  SYSTEM_IS_SCREENSAVER_INHIBITED},
 }};
 // clang-format on

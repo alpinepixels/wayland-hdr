@@ -608,6 +608,12 @@ bool CSystemGUIInfo::GetBool(bool& value,
                       .getLockMode() != LockMode::EVERYONE &&
               g_passwordManager.bMasterUser;
       return true;
+    case SYSTEM_IS_HDR_GUI_COMPOSITE:
+    {
+      const auto winSystem = CServiceBroker::GetWinSystem();
+      value = winSystem && winSystem->IsHdrComposite();
+      return true;
+    }
     case SYSTEM_ISFULLSCREEN:
       value = CServiceBroker::GetWinSystem()->IsFullScreen();
       return true;
