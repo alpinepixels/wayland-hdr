@@ -4,6 +4,7 @@
  */
 
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderCore.h"
+#include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboPeakDetectionCapability.h"
 
 #include <cstdint>
 #include <vector>
@@ -11,6 +12,7 @@
 #include <gtest/gtest.h>
 
 using namespace KODI::VIDEO::LIBPLACEBO;
+using KODI::VIDEO::VideoColorRenderRequest;
 
 namespace
 {
@@ -31,6 +33,7 @@ struct RendererLifetimeObservation
   unsigned int renderCalls{};
   bool renderSucceeds{true};
   const pl_render_params* renderParams{};
+  unsigned int flushCalls{};
 };
 
 RendererLifetimeObservation g_observation;
@@ -79,9 +82,38 @@ bool RenderImage(pl_renderer renderer,
   return g_observation.renderSucceeds;
 }
 
+void FlushCache(pl_renderer renderer)
+{
+  EXPECT_EQ(renderer, FakeRenderer());
+  ++g_observation.flushCalls;
+}
+
 LibplaceboRendererApi RendererApi()
 {
-  return {CreateRenderer, DestroyRenderer, RenderImage};
+  return {CreateRenderer, DestroyRenderer, RenderImage, FlushCache};
+}
+
+struct PeakCapabilityObservation
+{
+  bool hasSuitableFormat{false};
+  unsigned int findCalls{};
+  pl_fmt_caps requestedCaps{};
+};
+
+PeakCapabilityObservation g_peakCapabilityObservation;
+
+pl_fmt FindPeakDetectionFormat(pl_gpu,
+                               enum pl_fmt_type,
+                               int,
+                               int,
+                               int,
+                               enum pl_fmt_caps caps)
+{
+  ++g_peakCapabilityObservation.findCalls;
+  g_peakCapabilityObservation.requestedCaps = caps;
+  return g_peakCapabilityObservation.hasSuitableFormat
+             ? reinterpret_cast<pl_fmt>(uintptr_t{1})
+             : nullptr;
 }
 
 VideoPictureIdentity Presentation()
@@ -130,6 +162,21 @@ LibplaceboRenderExecutionRequest ExecutionRequest()
           {context, domain, LibplaceboExecutionLeaseStatus::ACCEPTED}};
 }
 
+LibplaceboRenderExecutionRequest PeakExecutionRequest(VideoColorRenderRequest& color,
+                                                       const pl_render_params& params,
+                                                       uint64_t timelineGeneration,
+                                                       uint64_t settingsGeneration)
+{
+  auto request = ExecutionRequest();
+  color = *request.authority.qualifiedColor;
+  color.identity.timelineGeneration = timelineGeneration;
+  color.settingsGeneration = settingsGeneration;
+  request.authority.presentationIdentity = color.identity;
+  request.authority.qualifiedColor = &color;
+  request.renderParams = &params;
+  return request;
+}
+
 LibplaceboBackendSnapshot ReadySnapshot()
 {
   return {FakeLog(),
@@ -143,7 +190,11 @@ LibplaceboBackendSnapshot ReadySnapshot()
 class LibplaceboRenderCoreTest : public testing::Test
 {
 protected:
-  void SetUp() override { g_observation = {}; }
+  void SetUp() override
+  {
+    g_observation = {};
+    g_peakCapabilityObservation = {};
+  }
 };
 } // namespace
 
@@ -285,4 +336,82 @@ TEST_F(LibplaceboRenderCoreTest, FailedRenderRetainsExactPendingContainment)
   EXPECT_EQ(result.status, LibplaceboOperationStatus::BACKEND_ERROR);
   ASSERT_TRUE(result.completion);
   EXPECT_EQ(result.completion->state, RendererCompletionState::PENDING);
+}
+
+TEST_F(LibplaceboRenderCoreTest, TemporalResetFlushesOnlyTheCoreOwnedRenderer)
+{
+  CLibplaceboRenderCore core{RendererApi()};
+  ASSERT_TRUE(core.Initialize(ReadySnapshot()));
+
+  core.ResetTemporalState();
+  EXPECT_EQ(g_observation.flushCalls, 1U);
+  EXPECT_EQ(g_observation.destroyCalls, 0U);
+  EXPECT_TRUE(core.IsInitialized());
+
+  core.Shutdown();
+  EXPECT_EQ(g_observation.destroyCalls, 1U);
+}
+
+TEST_F(LibplaceboRenderCoreTest,
+       PeakDetectionTemporalHistoryResetsAtSourceSettingsAndModeDiscontinuities)
+{
+  CLibplaceboRenderCore core{RendererApi()};
+  ASSERT_TRUE(core.Initialize(ReadySnapshot()));
+
+  pl_peak_detect_params peak = pl_peak_detect_default_params;
+  pl_render_params enabled = pl_render_default_params;
+  enabled.peak_detect_params = &peak;
+  pl_render_params disabled = pl_render_default_params;
+  disabled.peak_detect_params = nullptr;
+
+  VideoColorRenderRequest firstColor;
+  EXPECT_EQ(core.ExecuteRenderRequest(PeakExecutionRequest(firstColor, enabled, 3, 7)).status,
+            LibplaceboOperationStatus::SUCCESS);
+  EXPECT_EQ(g_observation.flushCalls, 0U);
+
+  VideoColorRenderRequest sameTimeline;
+  EXPECT_EQ(core.ExecuteRenderRequest(PeakExecutionRequest(sameTimeline, enabled, 3, 7)).status,
+            LibplaceboOperationStatus::SUCCESS);
+  EXPECT_EQ(g_observation.flushCalls, 0U);
+
+  VideoColorRenderRequest afterSeek;
+  EXPECT_EQ(core.ExecuteRenderRequest(PeakExecutionRequest(afterSeek, enabled, 4, 7)).status,
+            LibplaceboOperationStatus::SUCCESS);
+  EXPECT_EQ(g_observation.flushCalls, 1U);
+
+  VideoColorRenderRequest afterSettingsChange;
+  EXPECT_EQ(core.ExecuteRenderRequest(
+                PeakExecutionRequest(afterSettingsChange, enabled, 4, 8)).status,
+            LibplaceboOperationStatus::SUCCESS);
+  EXPECT_EQ(g_observation.flushCalls, 2U);
+
+  VideoColorRenderRequest turnedOff;
+  EXPECT_EQ(core.ExecuteRenderRequest(PeakExecutionRequest(turnedOff, disabled, 4, 8)).status,
+            LibplaceboOperationStatus::SUCCESS);
+  EXPECT_EQ(g_observation.flushCalls, 3U);
+
+  VideoColorRenderRequest reenabled;
+  EXPECT_EQ(core.ExecuteRenderRequest(PeakExecutionRequest(reenabled, enabled, 4, 9)).status,
+            LibplaceboOperationStatus::SUCCESS);
+  EXPECT_EQ(g_observation.flushCalls, 4U);
+}
+
+TEST_F(LibplaceboRenderCoreTest, PeakDetectionCapabilityRequiresActualGpuPrerequisites)
+{
+  pl_gpu_t gpu{};
+  LibplaceboPeakDetectionApi api{FindPeakDetectionFormat};
+
+  EXPECT_FALSE(CanExecuteLibplaceboPeakDetection(&gpu, api));
+  EXPECT_EQ(g_peakCapabilityObservation.findCalls, 0U);
+
+  gpu.limits.max_ssbo_size = 4096;
+  EXPECT_FALSE(CanExecuteLibplaceboPeakDetection(&gpu, api));
+  EXPECT_GT(g_peakCapabilityObservation.findCalls, 0U);
+  EXPECT_EQ(g_peakCapabilityObservation.requestedCaps & PL_FMT_CAP_RENDERABLE,
+            PL_FMT_CAP_RENDERABLE);
+  EXPECT_EQ(g_peakCapabilityObservation.requestedCaps & PL_FMT_CAP_STORABLE,
+            PL_FMT_CAP_STORABLE);
+
+  g_peakCapabilityObservation.hasSuitableFormat = true;
+  EXPECT_TRUE(CanExecuteLibplaceboPeakDetection(&gpu, api));
 }

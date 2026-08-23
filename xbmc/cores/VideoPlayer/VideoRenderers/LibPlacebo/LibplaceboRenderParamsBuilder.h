@@ -39,15 +39,18 @@ private:
   friend class CLibplaceboRenderParamsBuilder;
   LibplaceboPreparedRenderParams(
       std::unique_ptr<pl_color_map_params> colorMap,
+      std::unique_ptr<pl_peak_detect_params> peakDetect,
       std::unique_ptr<pl_deinterlace_params> deinterlace,
       pl_render_params params)
     : m_colorMap(std::move(colorMap)),
+      m_peakDetect(std::move(peakDetect)),
       m_deinterlace(std::move(deinterlace)),
       m_params(params)
   {
   }
 
   std::unique_ptr<pl_color_map_params> m_colorMap;
+  std::unique_ptr<pl_peak_detect_params> m_peakDetect;
   std::unique_ptr<pl_deinterlace_params> m_deinterlace;
   pl_render_params m_params{};
 };

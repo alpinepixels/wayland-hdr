@@ -133,6 +133,7 @@ void MapChromaLocation(AVChromaLocation source, pl_frame& frame)
 
 CQualifiedLinuxColorTranslation::CQualifiedLinuxColorTranslation()
   : m_colorMap(pl_color_map_default_params),
+    m_peakDetect(pl_peak_detect_default_params),
     m_renderParams(pl_render_default_params)
 {
   m_renderParams.border = PL_CLEAR_SKIP;
@@ -146,6 +147,7 @@ LinuxColorTranslationResult CQualifiedLinuxColorTranslation::Build(
   m_target = {};
   m_dovi = {};
   m_colorMap = pl_color_map_default_params;
+  m_peakDetect = pl_peak_detect_default_params;
   m_renderParams = pl_render_default_params;
   m_renderParams.border = PL_CLEAR_SKIP;
   m_reshapeHash = 0;
@@ -348,11 +350,22 @@ LinuxColorTranslationResult CQualifiedLinuxColorTranslation::Build(
       return Failure(ColorExecutionReason::INVALID_PROCESSING_STATE,
                      ColorExecutionStage::SOURCE_TRANSLATION);
   }
-  if (colorMap.peakDetection != VideoPeakDetectionMode::DISABLED)
-    return Failure(ColorExecutionReason::INVALID_PROCESSING_STATE,
-                   ColorExecutionStage::SOURCE_TRANSLATION);
   m_renderParams.color_map_params = &m_colorMap;
-  m_renderParams.peak_detect_params = nullptr;
+  switch (colorMap.peakDetection)
+  {
+    case VideoPeakDetectionMode::DISABLED:
+      m_renderParams.peak_detect_params = nullptr;
+      break;
+    case VideoPeakDetectionMode::ENABLED:
+      if (!IsVideoColorPeakDetectionQualified(request))
+        return Failure(ColorExecutionReason::INVALID_PROCESSING_STATE,
+                       ColorExecutionStage::SOURCE_TRANSLATION);
+      m_renderParams.peak_detect_params = &m_peakDetect;
+      break;
+    default:
+      return Failure(ColorExecutionReason::INVALID_PROCESSING_STATE,
+                     ColorExecutionStage::SOURCE_TRANSLATION);
+  }
   return {true, ColorExecutionReason::NONE, ColorExecutionStage::LIBPLACEBO_RENDER};
 }
 

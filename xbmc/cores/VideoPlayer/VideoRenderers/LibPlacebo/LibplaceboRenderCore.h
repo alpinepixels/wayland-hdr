@@ -9,6 +9,7 @@
 #include "LibplaceboRenderOperation.h"
 
 #include <mutex>
+#include <optional>
 
 namespace KODI::VIDEO::LIBPLACEBO
 {
@@ -22,6 +23,7 @@ struct LibplaceboRendererApi
                  const pl_frame* source,
                  const pl_frame* target,
                  const pl_render_params* params){pl_render_image};
+  void (*flushCache)(pl_renderer renderer){pl_renderer_flush_cache};
 };
 
 /*!\brief Owns one pl_renderer against one exact borrowed backend lifetime. */
@@ -38,6 +40,14 @@ public:
   [[nodiscard]] bool Initialize(const LibplaceboBackendSnapshot& snapshot);
   [[nodiscard]] bool IsExactFor(const LibplaceboBackendSnapshot& snapshot) const;
   [[nodiscard]] bool IsInitialized() const { return m_renderer != nullptr; }
+
+  /*! \brief Reset libplacebo renderer temporal state on an authoritative source discontinuity.
+   *
+   * The caller must own the exact graphics execution context. This affects
+   * libplacebo-internal reusable state only; it has no slot, target, or
+   * presentation ownership authority.
+   */
+  void ResetTemporalState();
 
   // S02.1A reserves the backend-neutral operation conduit only. It never
   // calls pl_render_image() and fails closed until the source/target slices
@@ -61,6 +71,12 @@ private:
   GraphicsExecutionContextIdentity m_executionContext;
   LibplaceboExecutionDomain m_executionDomain;
   std::mutex m_renderMutex;
+  std::optional<bool> m_peakDetectionEnabled;
+  std::optional<VideoPictureIdentity> m_peakDetectionSource;
+  uint64_t m_peakDetectionSettingsGeneration{};
+
+  void ResetTemporalStateLocked();
+  void PreparePeakDetectionStateLocked(const LibplaceboRenderExecutionRequest& request);
 };
 
 } // namespace KODI::VIDEO::LIBPLACEBO

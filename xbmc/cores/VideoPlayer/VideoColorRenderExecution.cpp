@@ -65,7 +65,8 @@ VideoColorProcessingInvalidReason GetVideoColorProcessingInvalidReason(
       state.colorMap.mode != VideoColorMapMode::DISPLAY_PEAK_ADAPTATION &&
       state.colorMap.mode != VideoColorMapMode::EXPLICIT_TONE_MAP)
     return VideoColorProcessingInvalidReason::INVALID_COLOR_MAP_MODE;
-  if (state.colorMap.peakDetection != VideoPeakDetectionMode::DISABLED)
+  if (state.colorMap.peakDetection != VideoPeakDetectionMode::DISABLED &&
+      state.colorMap.peakDetection != VideoPeakDetectionMode::ENABLED)
     return VideoColorProcessingInvalidReason::INVALID_PEAK_DETECTION_MODE;
   if (state.colorMap.toneMapMethod != VideoToneMapMethod::OFF &&
       state.colorMap.toneMapMethod != VideoToneMapMethod::REINHARD &&
@@ -122,6 +123,26 @@ bool IsVideoColorOutputStateValid(const VideoOutputColorState& state)
            target.luminanceSource == HdrOutputLuminanceSource::NONE &&
            signal.decision == OutputStaticMetadataDecision::OMIT && !hasStaticMetadata;
   return hasValidMinimum && (!target.peakLuminanceNits || hasValidPeak);
+}
+
+bool IsVideoColorPeakDetectionQualified(const VideoColorRenderRequest& request)
+{
+  if (request.processing.colorMap.peakDetection == VideoPeakDetectionMode::DISABLED)
+    return true;
+  if (request.processing.colorMap.peakDetection != VideoPeakDetectionMode::ENABLED)
+    return false;
+
+  return request.source.classification == VideoSourceClassification::HDR10 &&
+         request.disposition == PolicyDisposition::SUPPORTED &&
+         request.execution == ColorExecutionDisposition::QUALIFIED &&
+         request.safeFallbackExecution == SafeFallbackExecution::NONE &&
+         request.processing.path == ProcessingPath::COLOR_PROCESSOR &&
+         request.processing.dolbyVisionReshape == DolbyVisionReshapeMode::NONE &&
+         request.processing.toneMap == ToneMapMode::NONE &&
+         request.processing.dynamicMetadata == DynamicMetadataMode::NONE &&
+         request.processing.colorMap.mode == VideoColorMapMode::DISPLAY_PEAK_ADAPTATION &&
+         request.desiredOutput.encoding == OutputEncoding::PQ_BT2020 &&
+         request.desiredOutput.mode == VideoOutputMode::HDR_PQ;
 }
 
 bool ValidateVideoColorRenderRequest(const VideoColorRenderRequest& request,
@@ -183,6 +204,7 @@ bool ValidateVideoColorRenderRequestTransportFieldAware(
          SameIdentity(request.identity, slotIdentity) &&
          request.source.IsStructurallyValid() &&
          IsVideoColorProcessingStateValid(request.processing) &&
+         IsVideoColorPeakDetectionQualified(request) &&
          validColorMapTarget &&
          request.desiredOutput.outputSignal.decision ==
              OutputStaticMetadataDecision::OMIT &&

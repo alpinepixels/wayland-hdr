@@ -346,6 +346,10 @@ struct RendererColorCapabilities
   HlgProcessingCapability hlg{HlgProcessingCapability::NONE};
   Hdr10PlusCapability hdr10Plus{Hdr10PlusCapability::NONE};
   bool pqToneMapping{false};
+  // The active renderer/backend supports libplacebo's immediate temporal
+  // source-peak detection prerequisites. This is intentionally distinct from
+  // general PQ tone mapping.
+  bool peakDetection{false};
   bool nativePlatformPresentation{false};
 };
 
@@ -377,6 +381,9 @@ struct VideoColorPolicySettings
   DolbyVisionReshapePreference p81ReshapePreference{DolbyVisionReshapePreference::AUTO};
   VideoToneMapMethod toneMapMethod{VideoToneMapMethod::OFF};
   float toneMapParameter{1.0F};
+  // Raw user preference. Policy decides whether the qualified source/output
+  // relationship can authorize temporal source peak detection.
+  bool peakDetectionEnabled{false};
 };
 
 enum class VideoColorMapMode
@@ -389,6 +396,7 @@ enum class VideoColorMapMode
 enum class VideoPeakDetectionMode
 {
   DISABLED,
+  ENABLED,
 };
 
 struct VideoColorMapState

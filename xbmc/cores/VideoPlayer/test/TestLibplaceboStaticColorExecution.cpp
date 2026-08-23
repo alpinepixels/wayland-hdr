@@ -469,6 +469,35 @@ TEST_F(LibplaceboStaticColorExecutionTest, DisplayPeakAdaptationUsesSplineWithou
 }
 
 TEST_F(LibplaceboStaticColorExecutionTest,
+       QualifiedHdr10PeakDetectionUsesMoveStableLibplaceboDefaults)
+{
+  auto request = SourceRequest(VideoSourceClassification::HDR10, AVCOL_TRC_SMPTE2084);
+  request.desiredOutput.encoding = OutputEncoding::PQ_BT2020;
+  request.desiredOutput.mode = VideoOutputMode::HDR_PQ;
+  request.desiredOutput.renderTarget.peakLuminanceNits = 600.0F;
+  request.desiredOutput.renderTarget.luminanceSource = HdrOutputLuminanceSource::ACTIVE_DISPLAY;
+  request.processing.colorMap.mode = VideoColorMapMode::DISPLAY_PEAK_ADAPTATION;
+  request.processing.colorMap.peakDetection = VideoPeakDetectionMode::ENABLED;
+
+  auto result = CLibplaceboRenderParamsBuilder{}.Build(request);
+  ASSERT_TRUE(result.IsSuccess());
+  ASSERT_TRUE(result.prepared.has_value());
+  const auto* const beforeMove = result.prepared->Params().peak_detect_params;
+  ASSERT_NE(beforeMove, nullptr);
+  EXPECT_FLOAT_EQ(beforeMove->smoothing_period, pl_peak_detect_default_params.smoothing_period);
+  EXPECT_FLOAT_EQ(beforeMove->scene_threshold_low,
+                  pl_peak_detect_default_params.scene_threshold_low);
+  EXPECT_FLOAT_EQ(beforeMove->scene_threshold_high,
+                  pl_peak_detect_default_params.scene_threshold_high);
+  EXPECT_FLOAT_EQ(beforeMove->percentile, pl_peak_detect_default_params.percentile);
+  EXPECT_FLOAT_EQ(beforeMove->black_cutoff, pl_peak_detect_default_params.black_cutoff);
+  EXPECT_EQ(beforeMove->allow_delayed, pl_peak_detect_default_params.allow_delayed);
+
+  auto moved = std::move(*result.prepared);
+  EXPECT_EQ(moved.Params().peak_detect_params, beforeMove);
+}
+
+TEST_F(LibplaceboStaticColorExecutionTest,
        Hdr10PlusMetadataIsMappedFromRequestOwnedPayloadWithoutPointerRetention)
 {
   auto request = SourceRequest(VideoSourceClassification::HDR10_PLUS, AVCOL_TRC_SMPTE2084);

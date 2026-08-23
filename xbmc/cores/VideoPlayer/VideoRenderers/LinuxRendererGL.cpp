@@ -13,6 +13,7 @@
 
 #ifdef HAVE_LIBPLACEBO
 #include "LibPlacebo/LibplaceboHdr10PlusCapability.h"
+#include "LibPlacebo/LibplaceboPeakDetectionCapability.h"
 #endif
 #include "LibPlacebo/LibPlaceboUtils.h"
 #include "LinuxRendererGLColorTranslation.h"
@@ -286,6 +287,9 @@ bool CLinuxRendererGL::Configure(const VideoPicture &picture, float fps, unsigne
         m_plExecutionContextGeneration = 1;
       m_plQualifiedGpu = gpu;
       m_plQualifiedRenderer = renderer;
+      m_plPeakDetectionEnabled.reset();
+      m_plPeakDetectionSource.reset();
+      m_plPeakDetectionSettingsGeneration = 0;
     }
   }
 #endif
@@ -377,7 +381,15 @@ KODI::VIDEO::RendererColorCapabilities CLinuxRendererGL::GetColorCapabilities() 
       KODI::VIDEO::RendererQualifiedExecutionClass::DIRECT_ONLY)
     return GetDirectOnlyColorCapabilities();
 
-  return GetProgressiveColorCapabilities();
+  auto capabilities = GetProgressiveColorCapabilities();
+#ifdef HAVE_LIBPLACEBO
+  // The static progressive contract cannot truthfully promise temporal peak
+  // detection before a libplacebo GPU exists. Publish it only from the exact
+  // active backend selected during Configure().
+  capabilities.peakDetection =
+      KODI::VIDEO::LIBPLACEBO::CanExecuteLibplaceboPeakDetection(m_plQualifiedGpu);
+#endif
+  return capabilities;
 }
 
 KODI::VIDEO::VideoRenderTargetPreparationProducerSnapshot
@@ -432,6 +444,9 @@ KODI::VIDEO::RendererColorCapabilities CLinuxRendererGL::GetProgressiveColorCapa
   capabilities.hlg = KODI::VIDEO::HlgProcessingCapability::CONVERT_TO_PQ_OR_SDR;
   capabilities.hdr10Plus = KODI::VIDEO::LIBPLACEBO::LibplaceboHdr10PlusCapability();
   capabilities.pqToneMapping = true;
+  // No active pl_gpu is available from this static discovery seam. The
+  // instance accessor upgrades this only after Configure binds one.
+  capabilities.peakDetection = false;
 #endif
   return capabilities;
 }
@@ -443,6 +458,7 @@ KODI::VIDEO::RendererColorCapabilities CLinuxRendererGL::GetDirectOnlyColorCapab
   capabilities.hlg = KODI::VIDEO::HlgProcessingCapability::NONE;
   capabilities.hdr10Plus = KODI::VIDEO::Hdr10PlusCapability::NONE;
   capabilities.pqToneMapping = false;
+  capabilities.peakDetection = false;
   return capabilities;
 }
 
@@ -1779,6 +1795,9 @@ void CLinuxRendererGL::UnInit()
 #ifdef HAVE_LIBPLACEBO
   m_plQualifiedGpu = nullptr;
   m_plQualifiedRenderer = nullptr;
+  m_plPeakDetectionEnabled.reset();
+  m_plPeakDetectionSource.reset();
+  m_plPeakDetectionSettingsGeneration = 0;
 #endif
   m_bValidated = false;
   m_bConfigured = false;
@@ -4411,6 +4430,35 @@ bool CLinuxRendererGL::BuildLibplaceboTargetFrame(const CPictureBuffer& buf,
   return true;
 }
 
+void CLinuxRendererGL::PreparePeakDetectionTemporalState(
+    pl_renderer renderer,
+    const std::optional<KODI::VIDEO::VideoColorRenderRequest>& request,
+    const VideoPictureIdentity& identity,
+    bool peakDetectionEnabled)
+{
+  bool resetRequired = false;
+  const uint64_t settingsGeneration = request ? request->settingsGeneration : 0;
+  if (m_plPeakDetectionEnabled)
+  {
+    resetRequired = *m_plPeakDetectionEnabled != peakDetectionEnabled;
+    if (peakDetectionEnabled && m_plPeakDetectionSource)
+    {
+      resetRequired = resetRequired ||
+                      m_plPeakDetectionSource->epoch != identity.epoch ||
+                      m_plPeakDetectionSource->timelineGeneration != identity.timelineGeneration ||
+                      (settingsGeneration != 0 && m_plPeakDetectionSettingsGeneration != 0 &&
+                       settingsGeneration != m_plPeakDetectionSettingsGeneration);
+    }
+  }
+
+  if (resetRequired && renderer != nullptr)
+    pl_renderer_flush_cache(renderer);
+
+  m_plPeakDetectionEnabled = peakDetectionEnabled;
+  m_plPeakDetectionSource = peakDetectionEnabled ? std::optional{identity} : std::nullopt;
+  m_plPeakDetectionSettingsGeneration = settingsGeneration;
+}
+
 bool CLinuxRendererGL::RenderWithLibplacebo(int index,
                                             CPictureBuffer& buf,
                                             CYuvPlane (&planes)[YuvImage::MAX_PLANES])
@@ -4714,8 +4762,18 @@ bool CLinuxRendererGL::RenderWithLibplacebo(int index,
         pl_render_params params =
             buf.colorRequest ? qualifiedTranslation.RenderParameters() : pl_render_default_params;
         params.skip_target_clearing = true;
-        // Peak detection is deliberately disabled for both qualified and compatibility rendering.
-        params.peak_detect_params = nullptr;
+        // Compatibility rendering has no policy-qualified request. Keep its
+        // defensive disablement; qualified rendering uses the translation's
+        // owned parameters directly through CQualifiedLinuxColorTranslation.
+        if (!buf.colorRequest)
+          params.peak_detect_params = nullptr;
+
+        // The window-system libplacebo renderer is shared across embedded
+        // renderer lifetimes. Preserve temporal peak history only for exact
+        // consecutive source/settings generations; reset it before a seek,
+        // source replacement, or peak-mode transition reaches pl_render_image.
+        PreparePeakDetectionTemporalState(renderer, buf.colorRequest, buf.identity,
+                                          params.peak_detect_params != nullptr);
 
         LogColorSpaceContract(buf, image, target, qualifiedTranslation.DolbyVisionAttached(),
                               qualifiedTranslation.ReshapeHash(),

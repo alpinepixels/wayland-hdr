@@ -62,7 +62,7 @@ bool HasSameRendererColorCapabilities(const RendererColorCapabilities& left,
 {
   return left.sourceImport == right.sourceImport && left.dolbyVision == right.dolbyVision &&
          left.hlg == right.hlg && left.hdr10Plus == right.hdr10Plus &&
-         left.pqToneMapping == right.pqToneMapping &&
+         left.pqToneMapping == right.pqToneMapping && left.peakDetection == right.peakDetection &&
          left.nativePlatformPresentation == right.nativePlatformPresentation;
 }
 
@@ -131,7 +131,8 @@ bool HasSameVideoColorPolicySettings(const VideoColorPolicySettings& left,
          normalizedLeft.hdrOutputPreference == normalizedRight.hdrOutputPreference &&
          normalizedLeft.p81ReshapePreference == normalizedRight.p81ReshapePreference &&
          normalizedLeft.toneMapMethod == normalizedRight.toneMapMethod &&
-         normalizedLeft.toneMapParameter == normalizedRight.toneMapParameter;
+         normalizedLeft.toneMapParameter == normalizedRight.toneMapParameter &&
+         normalizedLeft.peakDetectionEnabled == normalizedRight.peakDetectionEnabled;
 }
 
 bool HasSameOutputEnvironmentSnapshot(const OutputEnvironmentSnapshot& left,
@@ -267,13 +268,14 @@ VideoAuthorityTargetResult VideoColorPolicySnapshotOwner::Revoke(
 std::string ToString(const VideoColorPolicySnapshots& snapshots)
 {
   return StringUtils::Format(
-      "rendererGen={} import={} dv={} hlg={} hdr10plus={} pqToneMap={} native={} "
+      "rendererGen={} import={} dv={} hlg={} hdr10plus={} pqToneMap={} peakDetectCap={} native={} "
       "displayGen={} hdr={} pq={} hlg={} hdr10plus={} dv={} min={} peak={} peakSource={} "
       "settingsGen={} rendererPref={} "
-      "hdrPref={} p81={} toneMap={}",
+      "hdrPref={} p81={} toneMap={} peakDetect={}",
       snapshots.renderer.generation, static_cast<int>(snapshots.renderer.sourceImport),
       static_cast<int>(snapshots.renderer.dolbyVision), static_cast<int>(snapshots.renderer.hlg),
       static_cast<int>(snapshots.renderer.hdr10Plus), snapshots.renderer.pqToneMapping,
+      snapshots.renderer.peakDetection,
       snapshots.renderer.nativePlatformPresentation, snapshots.display.generation,
       snapshots.display.hdrEnabled, snapshots.display.pqBt2020,
       static_cast<int>(snapshots.display.hlg), snapshots.display.hdr10Plus,
@@ -283,7 +285,8 @@ std::string ToString(const VideoColorPolicySnapshots& snapshots)
       static_cast<int>(snapshots.settings.rendererPreference),
       static_cast<int>(snapshots.settings.hdrOutputPreference),
       static_cast<int>(snapshots.settings.p81ReshapePreference),
-      static_cast<int>(snapshots.settings.toneMapMethod));
+      static_cast<int>(snapshots.settings.toneMapMethod),
+      snapshots.settings.peakDetectionEnabled);
 }
 
 } // namespace KODI::VIDEO

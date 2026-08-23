@@ -47,12 +47,12 @@ public:
       ILibplaceboBackend& backend,
       IRendererCompletionProvider& completionProvider,
       CLibplaceboRendererSlots& slots,
-      LibplaceboRenderTargetResource& target) const;
+      LibplaceboRenderTargetResource& target);
   [[nodiscard]] RendererCompletionReconcileResult MaintainCompletions(
       ILibplaceboBackend& backend,
       IRendererCompletionProvider& completionProvider,
       CLibplaceboRendererSlots& slots,
-      const CLibplaceboCompletionCoordinator::TargetResolver& targetResolver) const;
+      const CLibplaceboCompletionCoordinator::TargetResolver& targetResolver);
 
   [[nodiscard]] bool ReconcileSyntheticCompletion(
       CLibplaceboRendererSlots& slots,

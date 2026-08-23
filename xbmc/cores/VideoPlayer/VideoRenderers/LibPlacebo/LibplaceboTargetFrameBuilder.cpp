@@ -89,9 +89,16 @@ bool IsS081StaticProcessingAdmitted(const KODI::VIDEO::VideoColorRenderRequest& 
                               request.processing.toneMap == ToneMapMode::HDR_TO_SDR &&
                               request.processing.colorMap.mode ==
                                   VideoColorMapMode::EXPLICIT_TONE_MAP;
+  const bool pqPeakDetected = request.desiredOutput.encoding == OutputEncoding::PQ_BT2020 &&
+                              request.desiredOutput.mode == VideoOutputMode::HDR_PQ &&
+                              request.processing.toneMap == ToneMapMode::NONE &&
+                              request.processing.colorMap.mode ==
+                                  VideoColorMapMode::DISPLAY_PEAK_ADAPTATION &&
+                              IsVideoColorPeakDetectionQualified(request);
   return IsS06SdrProcessingAdmitted(request) ||
          (request.source.classification == VideoSourceClassification::HDR10 &&
-          request.processing.dolbyVisionReshape == DolbyVisionReshapeMode::NONE && sdrToneMapped) ||
+          request.processing.dolbyVisionReshape == DolbyVisionReshapeMode::NONE &&
+          (sdrToneMapped || pqPeakDetected)) ||
          (HasCompatibleHdr10Base(request) &&
           request.execution == ColorExecutionDisposition::SAFE_FALLBACK &&
           request.processing.dolbyVisionReshape != DolbyVisionReshapeMode::REQUIRED &&

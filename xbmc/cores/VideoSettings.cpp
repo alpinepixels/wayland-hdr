@@ -41,6 +41,7 @@ CVideoSettings::CVideoSettings()
   m_VideoStream = -1;
   m_ToneMapMethod = VS_TONEMAPMETHOD_OFF;
   m_ToneMapParam = 1.0f;
+  m_PeakDetectionEnabled = false;
   m_Orientation = 0;
   m_CenterMixLevel = 0;
 }
@@ -76,6 +77,7 @@ bool CVideoSettings::operator!=(const CVideoSettings &right) const
   if (m_VideoStream != right.m_VideoStream) return true;
   if (m_ToneMapMethod != right.m_ToneMapMethod) return true;
   if (m_ToneMapParam != right.m_ToneMapParam) return true;
+  if (m_PeakDetectionEnabled != right.m_PeakDetectionEnabled) return true;
   if (m_Orientation != right.m_Orientation) return true;
   if (m_CenterMixLevel != right.m_CenterMixLevel) return true;
   return false;

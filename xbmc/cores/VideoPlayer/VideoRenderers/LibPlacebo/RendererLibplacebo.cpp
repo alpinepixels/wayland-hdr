@@ -13,6 +13,7 @@
 #include "LibplaceboStablePresentation.h"
 #include "LibplaceboFELCapability.h"
 #include "LibplaceboHdr10PlusCapability.h"
+#include "LibplaceboPeakDetectionCapability.h"
 #include "LibplaceboPresentationLayout.h"
 #include "PresentationTransaction.h"
 #include "QualifiedLayeredPresentationResources.h"
@@ -36,6 +37,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdlib>
 #include <utility>
 
@@ -53,6 +55,20 @@ bool DiagnosticFrozenOutputStopRenderEnabled()
   static const bool enabled =
       std::getenv("KODI_STAGE5_DIAGNOSTIC_FROZEN_OUTPUT_STOP_RENDER") != nullptr;
   return enabled;
+}
+
+bool PeakDetectionDiagnosticsEnabled()
+{
+  static const bool enabled = std::getenv("KODI_STAGE5_DIAGNOSTIC_PEAK_DETECTION") != nullptr;
+  return enabled;
+}
+
+bool RequiresPeakDetectionTemporalReset(RendererRetirementReason reason)
+{
+  return reason == RendererRetirementReason::TIMELINE_INVALIDATION ||
+         reason == RendererRetirementReason::PRESENTATION_RESET ||
+         reason == RendererRetirementReason::RENDERER_RECONFIGURE ||
+         reason == RendererRetirementReason::SHUTDOWN;
 }
 
 constexpr uint32_t COMPLETION_CAPACITY{NUM_BUFFERS + 3};
@@ -378,6 +394,10 @@ struct CRendererLibplacebo::StandaloneGraph
   bool firstAssociatedSubmissionLogged{};
   bool firstAssociatedPresentationIssuedLogged{};
   bool firstColorSignalAcknowledgedLogged{};
+  // Control-plane source discontinuities can arrive away from the native GL
+  // context. They are consumed only at the next RenderUpdate after the exact
+  // context lease has been acquired.
+  std::atomic_bool peakDetectionTemporalResetPending{false};
 
   [[nodiscard]] bool IsExactCurrent() const
   {
@@ -413,6 +433,22 @@ struct CRendererLibplacebo::StandaloneGraph
     if (gpuStageFences && result.status != RendererCompletionReconcileStatus::SUCCESS)
       gpuStageFences->Snapshot("RENDERER_COMPLETION_FAILURE");
     return result;
+  }
+
+  void RequestPeakDetectionTemporalReset() noexcept
+  {
+    peakDetectionTemporalResetPending.store(true, std::memory_order_release);
+  }
+
+  void ConsumePeakDetectionTemporalReset()
+  {
+    if (!peakDetectionTemporalResetPending.exchange(false, std::memory_order_acq_rel) ||
+        core == nullptr)
+      return;
+
+    core->ResetTemporalState();
+    if (PeakDetectionDiagnosticsEnabled())
+      CLog::Log(LOGDEBUG, "STAGE5-COLOR-PEAK cache-reset scope=SOURCE_LIFECYCLE");
   }
 
   [[nodiscard]] OpenGLContextRetirementDisposition Retire(
@@ -678,6 +714,7 @@ struct StandaloneTargetSelection
 {
   KODI::VIDEO::LIBPLACEBO::LibplaceboRenderTargetResource* target{};
   std::optional<KODI::VIDEO::LIBPLACEBO::IsolatedTargetReservation> reservation;
+  std::optional<KODI::VIDEO::LIBPLACEBO::RendererWorkIdentity> retainedWork;
 };
 
 StandaloneTargetSelection SelectStandaloneTarget(
@@ -686,8 +723,31 @@ StandaloneTargetSelection SelectStandaloneTarget(
     const KODI::VIDEO::LIBPLACEBO::PresentationTransaction& transaction,
     KODI::VIDEO::LIBPLACEBO::RendererFieldRealizationIdentity field)
 {
-  if (auto* retained = graph.isolatedTargets->Find(transaction.identity.presentation, field))
-    return {retained, std::nullopt};
+  // A VideoPictureIdentity is not sufficient physical-target authority.
+  // Retained reuse requires the exact renderer slot, primary frame handle,
+  // presentation identity and field.
+  if (const auto retained = graph.isolatedTargets->FindRepeatable(
+          transaction.identity.rendererSlot,
+          transaction.identity.frame,
+          transaction.identity.presentation,
+          field))
+  {
+    CLog::LogF(
+        LOGDEBUG,
+        "STAGE5-PRESENTATION repeat-target identity={}:{}:{} handle={} "
+        "rendererSlot={}:{} retainedWork={} physicalTarget={} allocationGeneration={}",
+        transaction.identity.presentation.epoch,
+        transaction.identity.presentation.sequence,
+        transaction.identity.presentation.timelineGeneration,
+        transaction.identity.frame.ToString(),
+        transaction.identity.rendererSlot.index,
+        transaction.identity.rendererSlot.generation,
+        retained->work.workGeneration,
+        retained->physical.physicalTargetId,
+        retained->physical.allocationGeneration);
+
+    return {retained->target, std::nullopt, retained->work};
+  }
   const auto& descriptor = graph.target->Descriptor();
   const auto reservation = graph.isolatedTargets->Reserve(
       transaction.identity.rendererSlot, transaction.identity.presentation, field,
@@ -709,7 +769,7 @@ StandaloneTargetSelection SelectStandaloneTarget(
              "allocationGeneration={}",
              transaction.identity.frame.ToString(), reservation.physical.physicalTargetId,
              reservation.physical.allocationGeneration);
-  return {reservation.target, reservation};
+  return {reservation.target, reservation, std::nullopt};
 }
 
 KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus RedrawStablePresentation(
@@ -1978,6 +2038,9 @@ KODI::VIDEO::RendererColorCapabilities CRendererLibplacebo::GetColorCapabilities
   capabilities.hlg = KODI::VIDEO::HlgProcessingCapability::CONVERT_TO_PQ_OR_SDR;
   capabilities.hdr10Plus = KODI::VIDEO::LIBPLACEBO::LibplaceboHdr10PlusCapability();
   capabilities.pqToneMapping = true;
+  capabilities.peakDetection =
+      KODI::VIDEO::LIBPLACEBO::CanExecuteLibplaceboPeakDetection(
+          m_graph->backend->Snapshot().gpu);
   return capabilities;
 }
 
@@ -2276,6 +2339,14 @@ RendererFlushResult CRendererLibplacebo::FlushWithDisposition(
   // handshake through TryReleaseBuffer().
   const auto completion = m_graph->MaintainCompletions();
 
+  if (request.reason == RenderFlushReason::TIMELINE_INVALIDATION ||
+      request.reason == RenderFlushReason::RECONFIGURE)
+  {
+    // This callback may run on a control-plane thread. Defer the libplacebo
+    // cache call itself until RenderUpdate owns the exact GL context.
+    m_graph->RequestPeakDetectionTemporalReset();
+  }
+
   result.backendError =
       completion.status != RendererCompletionReconcileStatus::SUCCESS;
 
@@ -2376,6 +2447,8 @@ RendererRetirementNotificationStatus CRendererLibplacebo::RetireFrame(
   if (status ==
       KODI::VIDEO::LIBPLACEBO::RendererSlotTransitionStatus::ACCEPTED)
   {
+    if (RequiresPeakDetectionTemporalReset(reason))
+      m_graph->RequestPeakDetectionTemporalReset();
     CLog::LogF(LOGDEBUG,
                "STANDALONE-LIBPLACEBO logical retirement accepted "
                "handle={} reason={} status={}",
@@ -2387,6 +2460,8 @@ RendererRetirementNotificationStatus CRendererLibplacebo::RetireFrame(
   if (status ==
       KODI::VIDEO::LIBPLACEBO::RendererSlotTransitionStatus::ALREADY_RETIRING)
   {
+    if (RequiresPeakDetectionTemporalReset(reason))
+      m_graph->RequestPeakDetectionTemporalReset();
     CLog::LogF(LOGDEBUG,
                "STANDALONE-LIBPLACEBO logical retirement already-retiring "
                "handle={} reason={} status={}",
@@ -2759,6 +2834,11 @@ RendererFrameRealizationResult CRendererLibplacebo::RenderUpdate(
   CStandaloneOpenGLInvocationStateGuard glInvocationState;
   CScopedFrozenOutputGlErrorTrace glErrorTrace;
 
+  // Apply source-lifecycle cache resets only after acquiring this exact GL
+  // context. The operation purges libplacebo-private temporal/FBO caches and
+  // has no RenderManager slot, target-pool, or presentation authority.
+  m_graph->ConsumePeakDetectionTemporalReset();
+
   if (m_graph->windowSurfaceGeneration != windowSurface.surfaceGeneration)
   {
     // A stable image belongs to the exact output surface/context generation
@@ -2907,58 +2987,127 @@ RendererFrameRealizationResult CRendererLibplacebo::RenderUpdate(
                      handle2, authorization.identity);
     return {};
   }
-  const auto realized = RealizeStandaloneTarget(*m_graph, backend, handle, *fieldRealization,
-                                                *targetSelection.target, *transaction);
-  if (targetSelection.reservation)
+  if (!targetSelection.retainedWork)
   {
-    const auto& content = targetSelection.target->CurrentContent();
-    if (content && content->identity.renderedWork.IsValid() &&
-        SamePresentation(content->presentation, transaction->identity.presentation) &&
-        content->identity.renderedWork.fieldRealization == *fieldRealization)
-    {
-      if (!m_graph->isolatedTargets->Commit(*targetSelection.reservation,
-                                            content->identity.renderedWork))
-      {
-        CLog::LogF(LOGERROR, "STAGE5-TARGET reservation commit rejected handle={}", handle.ToString());
-        if (redrawStable("TARGET_COMMIT_REJECTED"))
-          return {};
-        return {};
-      }
-      CLog::LogF(LOGDEBUG, "STAGE5-TARGET render work={} physicalTarget={}",
-                 content->identity.renderedWork.workGeneration,
-                 targetSelection.reservation->physical.physicalTargetId);
-    }
-    else
-    {
-      m_graph->isolatedTargets->Cancel(*targetSelection.reservation);
-    }
-  }
-  if (realized.realization.IsPreGpuFailure() || !realized.completionBindingReady)
-  {
-    if (m_graph->gpuStageFences)
-      m_graph->gpuStageFences->Snapshot(
-          realized.realization.IsPreGpuFailure() ? "FRAME_REALIZATION_PRE_GPU_FAILURE"
-                                                 : "FRAME_REALIZATION_NOT_READY");
-    if (redrawStable(realized.realization.IsPreGpuFailure() ? "REALIZATION_PRE_GPU_FAILURE"
-                                                            : "RENDER_NOT_READY"))
-      return {};
-    LogCadenceNoDraw(
-        realized.realization.IsPreGpuFailure()
-            ? KODI::VIDEO::PresentationCadenceNoDrawReason::REALIZATION_PRE_GPU_FAILURE
-            : KODI::VIDEO::PresentationCadenceNoDrawReason::RENDER_NOT_READY,
-        handle, handle2, authorization.identity);
-    if (const auto* request = transaction->execution.ProcessRequest();
-        request && KODI::VIDEO::LIBPLACEBO::IsS084DolbyVisionFelProcessingAdmitted(*request))
+    if (!targetSelection.reservation)
     {
       CLog::LogF(
-          LOGDEBUG,
-          "STAGE5-PRESENT realization not-presented handle={} preGpuFailure={} "
-          "exactContentReady={} completionBindingReady={} producerReady={}",
-          handle.ToString(), realized.realization.IsPreGpuFailure(), realized.exactContentReady,
-          realized.completionBindingReady, realized.producerReady);
-      LogStage5VisibleTarget(*m_graph, "render-update-not-presented", handle);
+          LOGERROR,
+          "STAGE5-TARGET new render missing exact reservation handle={}",
+          handle.ToString());
+
+      if (redrawStable("TARGET_RESERVATION_MISSING"))
+        return {};
+
+      return {};
     }
-    return realized.realization;
+
+    const auto realized = RealizeStandaloneTarget(*m_graph, backend, handle, *fieldRealization,
+                                                  *targetSelection.target, *transaction);
+    if (targetSelection.reservation)
+    {
+      const auto& content = targetSelection.target->CurrentContent();
+      if (content && content->identity.renderedWork.IsValid() &&
+          SamePresentation(content->presentation, transaction->identity.presentation) &&
+          content->identity.renderedWork.fieldRealization == *fieldRealization)
+      {
+        if (!m_graph->isolatedTargets->Commit(*targetSelection.reservation,
+                                              content->identity.renderedWork))
+        {
+          CLog::LogF(LOGERROR, "STAGE5-TARGET reservation commit rejected handle={}", handle.ToString());
+          if (redrawStable("TARGET_COMMIT_REJECTED"))
+            return {};
+          return {};
+        }
+        CLog::LogF(LOGDEBUG, "STAGE5-TARGET render work={} physicalTarget={}",
+                   content->identity.renderedWork.workGeneration,
+                   targetSelection.reservation->physical.physicalTargetId);
+      }
+      else
+      {
+        m_graph->isolatedTargets->Cancel(*targetSelection.reservation);
+      }
+    }
+    if (realized.realization.IsPreGpuFailure() || !realized.completionBindingReady)
+    {
+      if (m_graph->gpuStageFences)
+        m_graph->gpuStageFences->Snapshot(
+            realized.realization.IsPreGpuFailure() ? "FRAME_REALIZATION_PRE_GPU_FAILURE"
+                                                   : "FRAME_REALIZATION_NOT_READY");
+      if (redrawStable(realized.realization.IsPreGpuFailure() ? "REALIZATION_PRE_GPU_FAILURE"
+                                                              : "RENDER_NOT_READY"))
+        return {};
+      LogCadenceNoDraw(
+          realized.realization.IsPreGpuFailure()
+              ? KODI::VIDEO::PresentationCadenceNoDrawReason::REALIZATION_PRE_GPU_FAILURE
+              : KODI::VIDEO::PresentationCadenceNoDrawReason::RENDER_NOT_READY,
+          handle, handle2, authorization.identity);
+      if (const auto* request = transaction->execution.ProcessRequest();
+          request && KODI::VIDEO::LIBPLACEBO::IsS084DolbyVisionFelProcessingAdmitted(*request))
+      {
+        CLog::LogF(
+            LOGDEBUG,
+            "STAGE5-PRESENT realization not-presented handle={} preGpuFailure={} "
+            "exactContentReady={} completionBindingReady={} producerReady={}",
+            handle.ToString(), realized.realization.IsPreGpuFailure(), realized.exactContentReady,
+            realized.completionBindingReady, realized.producerReady);
+        LogStage5VisibleTarget(*m_graph, "render-update-not-presented", handle);
+      }
+      return realized.realization;
+    }
+  }
+  else
+  {
+    // This physical target already has one exact producer work. Repeating the
+    // exact current presentation may read that content again, but must not
+    // issue another ExecutePrimary on this target.
+    const auto& retainedContent =
+        targetSelection.target->CurrentContent();
+    const auto& retainedWork =
+        *targetSelection.retainedWork;
+
+    if (!retainedContent ||
+        retainedContent->identity.renderedWork != retainedWork ||
+        retainedWork.slot != transaction->identity.rendererSlot ||
+        !retainedWork.resource.primaryHandle ||
+        *retainedWork.resource.primaryHandle != handle ||
+        retainedWork.fieldRealization != *fieldRealization ||
+        !SamePresentation(retainedContent->presentation,
+                          authorization.identity))
+    {
+      CLog::LogF(
+          LOGERROR,
+          "STAGE5-PRESENTATION repeat-target exact ownership rejected "
+          "identity={}:{}:{} handle={} retainedWork={}",
+          authorization.identity.epoch,
+          authorization.identity.sequence,
+          authorization.identity.timelineGeneration,
+          handle.ToString(),
+          retainedWork.workGeneration);
+
+      if (redrawStable("RETAINED_EXACT_WORK_STALE"))
+        return {};
+
+      return {};
+    }
+
+    const auto physical =
+        m_graph->isolatedTargets->Physical(retainedWork);
+
+    CLog::LogF(
+        LOGDEBUG,
+        "STAGE5-PRESENTATION repeat-target-ready "
+        "identity={}:{}:{} handle={} rendererSlot={}:{} "
+        "retainedWork={} physicalTarget={} allocationGeneration={}",
+        authorization.identity.epoch,
+        authorization.identity.sequence,
+        authorization.identity.timelineGeneration,
+        handle.ToString(),
+        transaction->identity.rendererSlot.index,
+        transaction->identity.rendererSlot.generation,
+        retainedWork.workGeneration,
+        physical ? physical->physicalTargetId : 0,
+        physical ? physical->allocationGeneration : 0);
   }
 
   const auto& current = targetSelection.target->CurrentContent();

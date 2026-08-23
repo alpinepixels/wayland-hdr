@@ -80,6 +80,17 @@ VideoColorPolicyResult Result(const VideoSourceColorState& source,
   }
   else
     result.processing.colorMap.mode = VideoColorMapMode::LIBPLACEBO_DEFAULTS;
+  if (qualifiedExecution && output == OutputEncoding::PQ_BT2020 &&
+      source.classification == VideoSourceClassification::HDR10 &&
+      settings.peakDetectionEnabled && renderer.peakDetection && renderer.pqToneMapping &&
+      processing.path == ProcessingPath::COLOR_PROCESSOR &&
+      processing.dolbyVisionReshape == DolbyVisionReshapeMode::NONE &&
+      processing.toneMap == ToneMapMode::NONE &&
+      processing.dynamicMetadata == DynamicMetadataMode::NONE &&
+      result.processing.colorMap.mode == VideoColorMapMode::DISPLAY_PEAK_ADAPTATION)
+  {
+    result.processing.colorMap.peakDetection = VideoPeakDetectionMode::ENABLED;
+  }
   result.desiredOutput.encoding = output;
   result.desiredOutput.mode = OutputMode(output);
   if (output == OutputEncoding::PQ_BT2020 || output == OutputEncoding::HLG_BT2020 ||
@@ -183,6 +194,20 @@ bool CanUseColorProcessor(const VideoColorPolicySettings& settings)
 {
   return settings.rendererPreference != RendererPreference::DIRECT &&
          settings.rendererPreference != RendererPreference::NATIVE_PLATFORM;
+}
+
+bool CanUseHdr10PeakDetection(const VideoSourceColorState& source,
+                              const RendererColorCapabilities& renderer,
+                              const VideoColorPolicySettings& settings,
+                              SourceScanMode scanMode)
+{
+  // This trial deliberately permits only plain HDR10 PQ processing. Dolby
+  // Vision and HDR10+ retain their stronger source dynamic-metadata authority;
+  // HLG and SDR do not establish the PQ semantics needed here.
+  return settings.peakDetectionEnabled &&
+         source.classification == VideoSourceClassification::HDR10 &&
+         renderer.peakDetection && renderer.pqToneMapping && IsImportable(renderer, scanMode) &&
+         CanUseColorProcessor(settings);
 }
 
 bool NativePresentationAvailable(const RendererColorCapabilities& renderer)
@@ -414,7 +439,9 @@ VideoColorPolicyResult ResolvePqOutput(const VideoSourceColorState& source,
       if (!IsImportable(renderer, scanMode))
         return RejectResult(source, renderer, display, settings, PolicyDisposition::UNSUPPORTED,
                             ImportFailureReason(scanMode));
-      processing.path = ProcessingPath::DIRECT;
+      processing.path = CanUseHdr10PeakDetection(source, renderer, settings, scanMode)
+                            ? ProcessingPath::COLOR_PROCESSOR
+                            : ProcessingPath::DIRECT;
     }
     if (disposition == PolicyDisposition::SAFE_FALLBACK)
       return Result(source, renderer, display, settings, disposition,

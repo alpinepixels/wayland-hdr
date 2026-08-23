@@ -63,6 +63,7 @@ private:
   pl_frame m_target{};
   pl_dovi_metadata m_dovi{};
   pl_color_map_params m_colorMap{};
+  pl_peak_detect_params m_peakDetect{};
   pl_render_params m_renderParams{};
   uint64_t m_reshapeHash{0};
   ColorMapFunctionDiagnostic m_colorMapFunction{ColorMapFunctionDiagnostic::UNKNOWN};

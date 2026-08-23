@@ -331,6 +331,11 @@ protected:
   bool RenderWithLibplacebo(int index,
                             CPictureBuffer& buf,
                             CYuvPlane (&planes)[YuvImage::MAX_PLANES]);
+  void PreparePeakDetectionTemporalState(
+      pl_renderer renderer,
+      const std::optional<KODI::VIDEO::VideoColorRenderRequest>& request,
+      const VideoPictureIdentity& identity,
+      bool peakDetectionEnabled);
   KODI::VIDEO::VideoColorRenderResult ExecuteColorRenderRequest(
       int index, CPictureBuffer& buf, CYuvPlane (&planes)[YuvImage::MAX_PLANES]);
   bool RenderLibplaceboTarget(int index);
@@ -365,6 +370,9 @@ protected:
   uint64_t m_plExecutionContextGeneration{1};
   pl_gpu m_plQualifiedGpu{nullptr};
   pl_renderer m_plQualifiedRenderer{nullptr};
+  std::optional<bool> m_plPeakDetectionEnabled;
+  std::optional<VideoPictureIdentity> m_plPeakDetectionSource;
+  uint64_t m_plPeakDetectionSettingsGeneration{};
   KODI::VIDEO::VideoColorRenderStatus m_lastColorRenderFailure{
       KODI::VIDEO::VideoColorRenderStatus::RENDER_FAILURE};
   KODI::VIDEO::RENDERER::ColorExecutionReason m_lastColorExecutionReason{

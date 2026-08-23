@@ -12,6 +12,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <vector>
 
 namespace KODI::VIDEO::LIBPLACEBO
@@ -217,13 +218,37 @@ public:
       CLibplaceboRendererSlots& slots,
       LibplaceboRenderTargetResource& target,
       const GraphicsExecutionContextIdentity& context,
-      const LibplaceboExecutionDomain& domain) const;
+      const LibplaceboExecutionDomain& domain);
   [[nodiscard]] RendererCompletionReconcileResult PollAndReconcile(
       IRendererCompletionProvider& provider,
       CLibplaceboRendererSlots& slots,
       const TargetResolver& targetResolver,
       const GraphicsExecutionContextIdentity& context,
-      const LibplaceboExecutionDomain& domain) const;
+      const LibplaceboExecutionDomain& domain);
+
+private:
+  /*!
+   * \brief Exact progress for one provider TERMINAL reservation.
+   *
+   * Provider TERMINAL records are intentionally replayable until
+   * RemoveTerminal succeeds. Owner reconciliation is not replayable: target
+   * presentation uses may be erased and completed render work may reject a
+   * second transition. This journal records which exact owner mutations have
+   * already been committed for one reservation generation so provider
+   * acknowledgement can be retried without mutating those owners twice.
+   *
+   * No native completion primitive or target pointer is retained here.
+   */
+  struct TerminalReconcileProgress
+  {
+    RendererCompletionReservation reservation;
+    std::optional<TargetRenderUseRecord> renderUse;
+    bool slotApplied{};
+    bool targetApplied{};
+    bool completionLogged{};
+  };
+
+  std::vector<TerminalReconcileProgress> m_terminalProgress;
 };
 
 } // namespace KODI::VIDEO::LIBPLACEBO

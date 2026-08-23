@@ -139,6 +139,132 @@ TEST_F(IsolatedTargetPoolTest, ExactTargetWaitsForBothProducerAndPresentationCom
   EXPECT_EQ(pool.Find(work), nullptr);
 }
 
+
+TEST_F(IsolatedTargetPoolTest, ExactCommittedTargetCanBeFoundForRepeat)
+{
+  CLibplaceboIsolatedTargetPool pool{1};
+  const RendererSlotHandle slot{0, 11};
+  const auto presentation = Presentation(1);
+
+  const auto reservation =
+      pool.Reserve(slot, presentation, {},
+                   [this] { return CreateTarget(); });
+  ASSERT_TRUE(reservation.IsAccepted());
+
+  const auto work = Work(slot, 101);
+  ASSERT_TRUE(work.resource.primaryHandle);
+
+  Issue(*reservation.target, work, presentation, 201);
+  ASSERT_TRUE(pool.Commit(reservation, work));
+
+  const auto repeat =
+      pool.FindRepeatable(slot,
+                          *work.resource.primaryHandle,
+                          presentation,
+                          work.fieldRealization);
+
+  ASSERT_TRUE(repeat);
+  EXPECT_TRUE(repeat->IsValid());
+  EXPECT_EQ(repeat->target, reservation.target);
+  EXPECT_EQ(repeat->work, work);
+  EXPECT_EQ(repeat->physical.physicalTargetId,
+            reservation.physical.physicalTargetId);
+  EXPECT_EQ(repeat->physical.allocationGeneration,
+            reservation.physical.allocationGeneration);
+
+  auto differentFrame = *work.resource.primaryHandle;
+  ++differentFrame.generation;
+
+  EXPECT_FALSE(
+      pool.FindRepeatable(slot,
+                          differentFrame,
+                          presentation,
+                          work.fieldRealization));
+}
+
+TEST_F(IsolatedTargetPoolTest,
+       SamePresentationOnDifferentRendererSlotIsNotRepeatable)
+{
+  CLibplaceboIsolatedTargetPool pool{2};
+  const auto presentation = Presentation(1);
+
+  const RendererSlotHandle firstSlot{0, 11};
+  const auto first =
+      pool.Reserve(firstSlot, presentation, {},
+                   [this] { return CreateTarget(); });
+
+  ASSERT_TRUE(first.IsAccepted());
+
+  const auto firstWork = Work(firstSlot, 101);
+  ASSERT_TRUE(firstWork.resource.primaryHandle);
+
+  Issue(*first.target, firstWork, presentation, 201);
+  ASSERT_TRUE(pool.Commit(first, firstWork));
+
+  const RendererSlotHandle secondSlot{1, 12};
+  const auto secondWork = Work(secondSlot, 102);
+  ASSERT_TRUE(secondWork.resource.primaryHandle);
+
+  // Runtime seek regression:
+  // same VideoPictureIdentity does not grant a different slot/frame
+  // permission to reuse the first producer target.
+  EXPECT_FALSE(
+      pool.FindRepeatable(secondSlot,
+                          *secondWork.resource.primaryHandle,
+                          presentation,
+                          secondWork.fieldRealization));
+
+  const auto second =
+      pool.Reserve(secondSlot, presentation, {},
+                   [this] { return CreateTarget(); });
+
+  ASSERT_TRUE(second.IsAccepted());
+
+  EXPECT_NE(second.target, first.target);
+  EXPECT_NE(second.physical.physicalTargetId,
+            first.physical.physicalTargetId);
+
+  Issue(*second.target, secondWork, presentation, 202);
+  ASSERT_TRUE(pool.Commit(second, secondWork));
+
+  EXPECT_EQ(pool.Find(firstWork), first.target);
+  EXPECT_EQ(pool.Find(secondWork), second.target);
+}
+
+TEST_F(IsolatedTargetPoolTest, ReleaseRequestedTargetIsNeverRepeatable)
+{
+  CLibplaceboIsolatedTargetPool pool{1};
+
+  const RendererSlotHandle slot{0, 11};
+  const auto presentation = Presentation(1);
+
+  const auto reservation =
+      pool.Reserve(slot, presentation, {},
+                   [this] { return CreateTarget(); });
+
+  ASSERT_TRUE(reservation.IsAccepted());
+
+  const auto work = Work(slot, 101);
+  ASSERT_TRUE(work.resource.primaryHandle);
+
+  Issue(*reservation.target, work, presentation, 201);
+  ASSERT_TRUE(pool.Commit(reservation, work));
+
+  ASSERT_TRUE(
+      pool.FindRepeatable(slot,
+                          *work.resource.primaryHandle,
+                          presentation,
+                          work.fieldRealization));
+
+  pool.RequestRelease(slot);
+
+  EXPECT_FALSE(
+      pool.FindRepeatable(slot,
+                          *work.resource.primaryHandle,
+                          presentation,
+                          work.fieldRealization));
+}
+
 TEST_F(IsolatedTargetPoolTest, StableTargetIsNotWritableOrRecyclableUntilReplacementCompletes)
 {
   CLibplaceboIsolatedTargetPool pool{2};

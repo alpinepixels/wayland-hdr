@@ -221,14 +221,41 @@ std::optional<IsolatedTargetPhysicalIdentity> CLibplaceboIsolatedTargetPool::Phy
                                 : std::optional<IsolatedTargetPhysicalIdentity>{it->physical};
 }
 
-LibplaceboRenderTargetResource* CLibplaceboIsolatedTargetPool::Find(
-    const VideoPictureIdentity& presentation, RendererFieldRealizationIdentity field) const
+std::optional<IsolatedTargetRepeatView> CLibplaceboIsolatedTargetPool::FindRepeatable(
+    const RendererSlotHandle& slot,
+    const RenderFrameHandle& frame,
+    const VideoPictureIdentity& presentation,
+    RendererFieldRealizationIdentity field) const
 {
-  const auto it = std::find_if(m_entries.cbegin(), m_entries.cend(), [&](const Entry& entry)
-                               { return entry.state != State::FREE &&
-                                        SamePresentation(entry.presentation, presentation) &&
-                                        entry.field == field && entry.target && entry.target->CurrentContent(); });
-  return it == m_entries.cend() ? nullptr : it->target.get();
+  const auto it = std::find_if(
+      m_entries.cbegin(), m_entries.cend(),
+      [&](const Entry& entry)
+      {
+        if ((entry.state != State::CANDIDATE && entry.state != State::STABLE) ||
+            entry.releaseRequested || entry.slot != slot ||
+            !SamePresentation(entry.presentation, presentation) ||
+            entry.field != field || !entry.work || !entry.target ||
+            !entry.target->CurrentContent())
+        {
+          return false;
+        }
+
+        const auto& work = *entry.work;
+        const auto& content = *entry.target->CurrentContent();
+
+        return work.IsValid() &&
+               work.slot == slot &&
+               work.resource.primaryHandle &&
+               *work.resource.primaryHandle == frame &&
+               work.fieldRealization == field &&
+               content.identity.renderedWork == work &&
+               SamePresentation(content.presentation, presentation);
+      });
+
+  if (it == m_entries.cend())
+    return std::nullopt;
+
+  return IsolatedTargetRepeatView{it->target.get(), *it->work, it->physical};
 }
 
 bool CLibplaceboIsolatedTargetPool::HasUnresolved() const

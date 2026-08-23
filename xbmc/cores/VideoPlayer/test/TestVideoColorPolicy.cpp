@@ -169,6 +169,7 @@ RendererColorCapabilities Renderer()
   renderer.hlg = HlgProcessingCapability::CONVERT_TO_PQ_OR_SDR;
   renderer.hdr10Plus = Hdr10PlusCapability::PROCESS;
   renderer.pqToneMapping = true;
+  renderer.peakDetection = true;
   return renderer;
 }
 
@@ -499,6 +500,69 @@ TEST(TestVideoColorPolicy, Hdr10DirectToneMappedAndUnsupportedPathsAreDistinct)
   result = Resolve(Source(VideoSourceClassification::HDR10), renderer, SdrDisplay());
   EXPECT_EQ(result.disposition, PolicyDisposition::UNSUPPORTED);
   EXPECT_EQ(result.reason, PolicyReason::TONE_MAPPING_UNAVAILABLE);
+}
+
+TEST(TestVideoColorPolicy, PeakDetectionIsQualifiedOnlyForPlainHdr10PqProcessing)
+{
+  EXPECT_FALSE(VideoColorPolicySettings{}.peakDetectionEnabled);
+
+  auto settings = Settings();
+  const auto disabled = Resolve(Source(VideoSourceClassification::HDR10), Renderer(), HdrDisplay(),
+                                settings);
+  EXPECT_EQ(disabled.processing.colorMap.peakDetection, VideoPeakDetectionMode::DISABLED);
+  EXPECT_EQ(disabled.execution, ColorExecutionDisposition::DIRECT);
+
+  settings.peakDetectionEnabled = true;
+  const auto enabled = Resolve(Source(VideoSourceClassification::HDR10), Renderer(), HdrDisplay(),
+                               settings);
+  EXPECT_EQ(enabled.disposition, PolicyDisposition::SUPPORTED);
+  EXPECT_EQ(enabled.execution, ColorExecutionDisposition::QUALIFIED);
+  EXPECT_EQ(enabled.processing.path, ProcessingPath::COLOR_PROCESSOR);
+  EXPECT_EQ(enabled.processing.colorMap.mode, VideoColorMapMode::DISPLAY_PEAK_ADAPTATION);
+  EXPECT_EQ(enabled.processing.colorMap.peakDetection, VideoPeakDetectionMode::ENABLED);
+  EXPECT_EQ(enabled.desiredOutput.encoding, OutputEncoding::PQ_BT2020);
+
+  const auto hdr10Plus =
+      Resolve(Source(VideoSourceClassification::HDR10_PLUS), Renderer(), HdrDisplay(), settings);
+  EXPECT_EQ(hdr10Plus.processing.dynamicMetadata, DynamicMetadataMode::PROCESS);
+  EXPECT_EQ(hdr10Plus.processing.colorMap.peakDetection, VideoPeakDetectionMode::DISABLED);
+
+  const auto dolbyVision = Resolve(Source(VideoSourceClassification::DOLBY_VISION_PROFILE_5),
+                                   Renderer(), HdrDisplay(), settings);
+  EXPECT_EQ(dolbyVision.processing.dolbyVisionReshape, DolbyVisionReshapeMode::REQUIRED);
+  EXPECT_EQ(dolbyVision.processing.colorMap.peakDetection, VideoPeakDetectionMode::DISABLED);
+
+  auto hlgSettings = settings;
+  hlgSettings.hdrOutputPreference = HdrOutputPreference::FORCE_SDR;
+  const auto hlg = Resolve(Source(VideoSourceClassification::HLG), Renderer(), HdrDisplay(),
+                           hlgSettings);
+  EXPECT_EQ(hlg.processing.toneMap, ToneMapMode::HLG_TO_SDR);
+  EXPECT_EQ(hlg.processing.colorMap.peakDetection, VideoPeakDetectionMode::DISABLED);
+
+  const auto profile84 = Resolve(Source(VideoSourceClassification::DOLBY_VISION_PROFILE_8_4),
+                                 Renderer(), HdrDisplay(), settings);
+  EXPECT_EQ(profile84.processing.dolbyVisionReshape, DolbyVisionReshapeMode::REQUIRED);
+  EXPECT_EQ(profile84.processing.colorMap.peakDetection, VideoPeakDetectionMode::DISABLED);
+}
+
+TEST(TestVideoColorPolicy, PeakDetectionRequiresItsOwnRendererCapability)
+{
+  auto settings = Settings();
+  settings.peakDetectionEnabled = true;
+
+  auto renderer = Renderer();
+  renderer.peakDetection = false;
+  const auto unavailable =
+      Resolve(Source(VideoSourceClassification::HDR10), renderer, HdrDisplay(), settings);
+  EXPECT_EQ(unavailable.disposition, PolicyDisposition::SUPPORTED);
+  EXPECT_EQ(unavailable.execution, ColorExecutionDisposition::DIRECT);
+  EXPECT_EQ(unavailable.processing.path, ProcessingPath::DIRECT);
+  EXPECT_EQ(unavailable.processing.colorMap.peakDetection, VideoPeakDetectionMode::DISABLED);
+
+  renderer.peakDetection = true;
+  const auto available =
+      Resolve(Source(VideoSourceClassification::HDR10), renderer, HdrDisplay(), settings);
+  EXPECT_EQ(available.processing.colorMap.peakDetection, VideoPeakDetectionMode::ENABLED);
 }
 
 TEST(TestVideoColorPolicy, StaticOutputMetadataRequiresProvenUnchangedSignal)

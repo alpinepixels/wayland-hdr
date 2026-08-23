@@ -345,6 +345,20 @@ TEST(TestVideoColorPolicySnapshots, NormalizationAvoidsMeaninglessSettingsGenera
   EXPECT_FLOAT_EQ(repeated.settings.toneMapParameter, 1.0F);
 }
 
+TEST(TestVideoColorPolicySnapshots, PeakDetectionPreferenceAdvancesSettingsGeneration)
+{
+  VideoColorPolicySnapshotOwner owner;
+  const auto initial = owner.Publish(Candidate());
+
+  auto changed = Candidate();
+  changed.settings.peakDetectionEnabled = true;
+  EXPECT_FALSE(HasSameVideoColorPolicySettings(initial.settings, changed.settings));
+
+  const auto published = owner.Publish(changed);
+  EXPECT_EQ(published.settings.generation, initial.settings.generation + 1U);
+  EXPECT_TRUE(published.settings.peakDetectionEnabled);
+}
+
 TEST(TestVideoColorPolicySnapshots, GenerationOverflowCannotPublishZeroOrDuplicate)
 {
   EXPECT_EQ(NextSemanticGeneration(0), 1U);

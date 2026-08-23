@@ -549,7 +549,7 @@ RendererCompletionReconcileResult CLibplaceboRenderExecutor::MaintainCompletions
     ILibplaceboBackend& backend,
     IRendererCompletionProvider& completionProvider,
     CLibplaceboRendererSlots& slots,
-    LibplaceboRenderTargetResource& target) const
+    LibplaceboRenderTargetResource& target)
 {
   const auto snapshot = backend.Snapshot();
   if (!snapshot.IsReady())
@@ -562,7 +562,7 @@ RendererCompletionReconcileResult CLibplaceboRenderExecutor::MaintainCompletions
     ILibplaceboBackend& backend,
     IRendererCompletionProvider& completionProvider,
     CLibplaceboRendererSlots& slots,
-    const CLibplaceboCompletionCoordinator::TargetResolver& targetResolver) const
+    const CLibplaceboCompletionCoordinator::TargetResolver& targetResolver)
 {
   const auto snapshot = backend.Snapshot();
   if (!snapshot.IsReady())

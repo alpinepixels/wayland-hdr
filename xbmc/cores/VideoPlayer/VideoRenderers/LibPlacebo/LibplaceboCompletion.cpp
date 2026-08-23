@@ -17,10 +17,45 @@ namespace
 {
 RendererCompletionReconcileStatus ToReconcileStatus(RendererCompletionProviderStatus status)
 {
-  return status == RendererCompletionProviderStatus::STALE_CONTEXT ||
-                 status == RendererCompletionProviderStatus::STALE_DOMAIN
-             ? RendererCompletionReconcileStatus::STALE_CONTEXT
-             : RendererCompletionReconcileStatus::INVALID_RESULT;
+  switch (status)
+  {
+    case RendererCompletionProviderStatus::SUCCESS:
+      return RendererCompletionReconcileStatus::SUCCESS;
+    case RendererCompletionProviderStatus::RETRY_LATER:
+      return RendererCompletionReconcileStatus::PENDING;
+    case RendererCompletionProviderStatus::STALE_CONTEXT:
+    case RendererCompletionProviderStatus::STALE_DOMAIN:
+      return RendererCompletionReconcileStatus::STALE_CONTEXT;
+    default:
+      return RendererCompletionReconcileStatus::INVALID_RESULT;
+  }
+}
+
+int ReconcileStatusRank(RendererCompletionReconcileStatus status)
+{
+  switch (status)
+  {
+    case RendererCompletionReconcileStatus::SUCCESS:
+      return 0;
+    case RendererCompletionReconcileStatus::PENDING:
+      return 1;
+    case RendererCompletionReconcileStatus::CONTAINED:
+      return 2;
+    case RendererCompletionReconcileStatus::STALE_IDENTITY:
+      return 3;
+    case RendererCompletionReconcileStatus::STALE_CONTEXT:
+      return 4;
+    case RendererCompletionReconcileStatus::INVALID_RESULT:
+      return 5;
+  }
+  return 5;
+}
+
+void MergeReconcileStatus(RendererCompletionReconcileResult& result,
+                          RendererCompletionReconcileStatus status)
+{
+  if (ReconcileStatusRank(status) > ReconcileStatusRank(result.status))
+    result.status = status;
 }
 
 void LogStage5FelRenderCompletion(const CLibplaceboRendererSlots& slots,
@@ -64,7 +99,7 @@ RendererCompletionReconcileResult CLibplaceboCompletionCoordinator::PollAndRecon
     CLibplaceboRendererSlots& slots,
     LibplaceboRenderTargetResource& target,
     const GraphicsExecutionContextIdentity& context,
-    const LibplaceboExecutionDomain& domain) const
+    const LibplaceboExecutionDomain& domain)
 {
   return PollAndReconcile(provider, slots, [&target](const RendererWorkIdentity&) { return &target; },
                           context, domain);
@@ -75,76 +110,196 @@ RendererCompletionReconcileResult CLibplaceboCompletionCoordinator::PollAndRecon
     CLibplaceboRendererSlots& slots,
     const TargetResolver& targetResolver,
     const GraphicsExecutionContextIdentity& context,
-    const LibplaceboExecutionDomain& domain) const
+    const LibplaceboExecutionDomain& domain)
 {
   const auto batch = provider.Poll(context, domain);
   if (batch.status != RendererCompletionProviderStatus::SUCCESS)
     return {ToReconcileStatus(batch.status), 0, 0, 0};
 
   RendererCompletionReconcileResult result{RendererCompletionReconcileStatus::SUCCESS, 0, 0, 0};
+
   for (const auto& item : batch.results)
   {
     if (!item.IsValid() || item.reservation.executionContext != context ||
         item.reservation.executionDomain != domain)
-      return {RendererCompletionReconcileStatus::INVALID_RESULT, result.completed, result.pending,
-              result.contained};
+    {
+      MergeReconcileStatus(result, RendererCompletionReconcileStatus::INVALID_RESULT);
+      continue;
+    }
 
     if (item.disposition == RendererCompletionPollDisposition::PENDING)
     {
       ++result.pending;
-      continue;
-    }
-    if (item.disposition != RendererCompletionPollDisposition::COMPLETE)
-    {
-      ++result.contained;
-      result.status = RendererCompletionReconcileStatus::CONTAINED;
+      MergeReconcileStatus(result, RendererCompletionReconcileStatus::PENDING);
       continue;
     }
 
-    RendererCompletionProviderStatus removeStatus{RendererCompletionProviderStatus::INVALID_STATE};
+    if (item.disposition != RendererCompletionPollDisposition::COMPLETE)
+    {
+      ++result.contained;
+      MergeReconcileStatus(result, RendererCompletionReconcileStatus::CONTAINED);
+      continue;
+    }
+
+    // A provider TERMINAL reservation remains COMPLETE on every poll until
+    // RemoveTerminal succeeds. Keep exact owner-application progress keyed by
+    // the complete, non-reusable reservation generation so a replay retries
+    // acknowledgement without replaying destructive owner transitions.
+    auto progress = std::find_if(
+        m_terminalProgress.begin(), m_terminalProgress.end(),
+        [&item](const auto& candidate)
+        { return candidate.reservation == item.reservation; });
+
+    if (progress == m_terminalProgress.end())
+    {
+      m_terminalProgress.push_back(
+          TerminalReconcileProgress{item.reservation, std::nullopt, false, false, false});
+      progress = m_terminalProgress.end() - 1;
+    }
+
     const RendererWorkIdentity& work =
         item.reservation.key.kind == RendererCompletionWorkKind::RENDER
             ? item.reservation.key.renderWork
             : item.reservation.key.presentationUse.renderedWork;
-    LibplaceboRenderTargetResource* target = targetResolver ? targetResolver(work) : nullptr;
-    if (target == nullptr)
-      return {RendererCompletionReconcileStatus::STALE_IDENTITY, result.completed, result.pending,
-              result.contained};
+
     if (item.reservation.key.kind == RendererCompletionWorkKind::RENDER)
     {
-      const RendererCompletionToken completion{context, item.reservation.key.renderWork,
-                                               RendererCompletionState::COMPLETE};
-      const auto renderUse = target->FindOutstandingRenderUse(completion.work, context);
-      if (!renderUse ||
-          slots.ReconcileRenderWork(completion, renderUse->presentation, renderUse->content.target,
-                                    renderUse->content) != RendererWorkTransitionStatus::ACCEPTED ||
-          target->ReconcileWork(completion) != LibplaceboRenderTargetStatus::SUCCESS)
-        return {RendererCompletionReconcileStatus::STALE_IDENTITY, result.completed, result.pending,
-                result.contained};
-      LogStage5FelRenderCompletion(slots, completion, *renderUse);
-      removeStatus = provider.RemoveTerminal(item.reservation);
+      const RendererCompletionToken completion{
+          context, item.reservation.key.renderWork, RendererCompletionState::COMPLETE};
+
+      LibplaceboRenderTargetResource* target{};
+
+      const auto resolveTarget = [&]() -> LibplaceboRenderTargetResource*
+      {
+        if (target == nullptr && targetResolver)
+          target = targetResolver(work);
+        return target;
+      };
+
+      // Capture the exact target-side render-use identity before any owner
+      // mutation. The target may later prune this record after completion.
+      if (!progress->renderUse)
+      {
+        target = resolveTarget();
+        if (target == nullptr)
+        {
+          MergeReconcileStatus(result, RendererCompletionReconcileStatus::STALE_IDENTITY);
+          continue;
+        }
+
+        const auto renderUse = target->FindOutstandingRenderUse(completion.work, context);
+        if (!renderUse)
+        {
+          MergeReconcileStatus(result, RendererCompletionReconcileStatus::STALE_IDENTITY);
+          continue;
+        }
+
+        progress->renderUse = *renderUse;
+      }
+
+      // Slot fan-out is an exact one-way mutation. Once ACCEPTED for this
+      // reservation generation, never ask the slot owner to apply it again.
+      if (!progress->slotApplied)
+      {
+        const auto slotStatus =
+            slots.ReconcileRenderWork(completion, progress->renderUse->presentation,
+                                      progress->renderUse->content.target,
+                                      progress->renderUse->content);
+
+        if (slotStatus != RendererWorkTransitionStatus::ACCEPTED)
+        {
+          MergeReconcileStatus(result, RendererCompletionReconcileStatus::STALE_IDENTITY);
+          continue;
+        }
+
+        progress->slotApplied = true;
+      }
+
+      // Target work reconciliation is independently one-way and may prune the
+      // completed render-use record. Record the commit before attempting
+      // provider acknowledgement.
+      if (!progress->targetApplied)
+      {
+        target = resolveTarget();
+        if (target == nullptr)
+        {
+          MergeReconcileStatus(result, RendererCompletionReconcileStatus::STALE_IDENTITY);
+          continue;
+        }
+
+        if (target->ReconcileWork(completion) != LibplaceboRenderTargetStatus::SUCCESS)
+        {
+          MergeReconcileStatus(result, RendererCompletionReconcileStatus::STALE_IDENTITY);
+          continue;
+        }
+
+        progress->targetApplied = true;
+      }
+
+      if (!progress->completionLogged)
+      {
+        LogStage5FelRenderCompletion(slots, completion, *progress->renderUse);
+        progress->completionLogged = true;
+      }
     }
     else if (item.reservation.key.kind == RendererCompletionWorkKind::PRESENTATION)
     {
-      const RendererPresentationCompletionToken completion{
-          context, item.reservation.key.presentationUse, RendererCompletionState::COMPLETE};
-      if (target->ReconcilePresentationUse(completion) != LibplaceboRenderTargetStatus::SUCCESS)
-        return {RendererCompletionReconcileStatus::STALE_IDENTITY, result.completed, result.pending,
-                result.contained};
-      removeStatus = provider.RemoveTerminal(item.reservation);
+      // ReconcilePresentationUse consumes/erases the exact target-side use.
+      // Therefore replay after this point must be satisfied from this journal,
+      // not by resolving and mutating the target a second time.
+      if (!progress->targetApplied)
+      {
+        LibplaceboRenderTargetResource* target =
+            targetResolver ? targetResolver(work) : nullptr;
+
+        if (target == nullptr)
+        {
+          MergeReconcileStatus(result, RendererCompletionReconcileStatus::STALE_IDENTITY);
+          continue;
+        }
+
+        const RendererPresentationCompletionToken completion{
+            context, item.reservation.key.presentationUse, RendererCompletionState::COMPLETE};
+
+        if (target->ReconcilePresentationUse(completion) !=
+            LibplaceboRenderTargetStatus::SUCCESS)
+        {
+          MergeReconcileStatus(result, RendererCompletionReconcileStatus::STALE_IDENTITY);
+          continue;
+        }
+
+        progress->targetApplied = true;
+      }
     }
     else
     {
-      return {RendererCompletionReconcileStatus::INVALID_RESULT, result.completed, result.pending,
-              result.contained};
+      MergeReconcileStatus(result, RendererCompletionReconcileStatus::INVALID_RESULT);
+      continue;
     }
 
-    if (removeStatus != RendererCompletionProviderStatus::SUCCESS)
-      return {ToReconcileStatus(removeStatus), result.completed, result.pending, result.contained};
-    ++result.completed;
+    // Owner fan-out is now complete exactly once. Provider acknowledgement is
+    // a separate transaction edge and may legitimately require a later retry.
+    // On replay, the progress record above bypasses target resolution and all
+    // already-committed owner mutations.
+    const auto removeStatus = provider.RemoveTerminal(item.reservation);
+
+    if (removeStatus == RendererCompletionProviderStatus::SUCCESS)
+    {
+      ++result.completed;
+      m_terminalProgress.erase(progress);
+      continue;
+    }
+
+    const auto reconcileStatus = ToReconcileStatus(removeStatus);
+    if (reconcileStatus == RendererCompletionReconcileStatus::PENDING)
+      ++result.pending;
+
+    MergeReconcileStatus(result, reconcileStatus);
   }
+
   if (result.status == RendererCompletionReconcileStatus::SUCCESS && result.pending != 0)
     result.status = RendererCompletionReconcileStatus::PENDING;
+
   return result;
 }
 

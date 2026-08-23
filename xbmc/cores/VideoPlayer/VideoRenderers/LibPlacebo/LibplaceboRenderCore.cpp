@@ -5,6 +5,7 @@
 
 #include "LibplaceboRenderCore.h"
 
+#include "cores/VideoPlayer/VideoColorRenderExecution.h"
 #include "system_gl.h"
 #include "utils/log.h"
 
@@ -52,6 +53,37 @@ bool Stage5DiagnosticGpuFinishEnabled()
   return value != nullptr && std::string_view{value} == "1";
 }
 
+bool PeakDetectionDiagnosticsEnabled()
+{
+  static const bool enabled = std::getenv("KODI_STAGE5_DIAGNOSTIC_PEAK_DETECTION") != nullptr;
+  return enabled;
+}
+
+const KODI::VIDEO::VideoColorRenderRequest* QualifiedColorRequest(
+    const LibplaceboRenderExecutionRequest& request)
+{
+  if (request.authority.qualifiedExecution != nullptr)
+    return request.authority.qualifiedExecution->ProcessRequest();
+  return request.authority.qualifiedColor;
+}
+
+bool SamePeakSource(const VideoPictureIdentity& left, const VideoPictureIdentity& right)
+{
+  return left.epoch == right.epoch && left.timelineGeneration == right.timelineGeneration;
+}
+
+const char* PeakDetectionModeName(KODI::VIDEO::VideoPeakDetectionMode mode)
+{
+  switch (mode)
+  {
+    case KODI::VIDEO::VideoPeakDetectionMode::DISABLED:
+      return "DISABLED";
+    case KODI::VIDEO::VideoPeakDetectionMode::ENABLED:
+      return "ENABLED";
+  }
+  return "INVALID";
+}
+
 } // namespace
 
 CLibplaceboRenderCore::CLibplaceboRenderCore(LibplaceboRendererApi rendererApi)
@@ -89,6 +121,71 @@ bool CLibplaceboRenderCore::IsExactFor(const LibplaceboBackendSnapshot& snapshot
   return m_renderer != nullptr && snapshot.IsReady() && snapshot.log == m_log &&
          snapshot.gpu == m_gpu && snapshot.executionContext == m_executionContext &&
          snapshot.executionDomain == m_executionDomain;
+}
+
+void CLibplaceboRenderCore::ResetTemporalStateLocked()
+{
+  if (m_renderer != nullptr && m_rendererApi.flushCache != nullptr)
+    m_rendererApi.flushCache(m_renderer);
+
+  m_peakDetectionEnabled.reset();
+  m_peakDetectionSource.reset();
+  m_peakDetectionSettingsGeneration = 0;
+}
+
+void CLibplaceboRenderCore::ResetTemporalState()
+{
+  std::lock_guard<std::mutex> lock(m_renderMutex);
+  ResetTemporalStateLocked();
+}
+
+void CLibplaceboRenderCore::PreparePeakDetectionStateLocked(
+    const LibplaceboRenderExecutionRequest& request)
+{
+  const bool peakDetectionEnabled = request.renderParams->peak_detect_params != nullptr;
+  const auto* color = QualifiedColorRequest(request);
+  const uint64_t settingsGeneration = color ? color->settingsGeneration : 0;
+
+  bool resetRequired = false;
+  if (m_peakDetectionEnabled)
+  {
+    resetRequired = *m_peakDetectionEnabled != peakDetectionEnabled;
+    if (peakDetectionEnabled && m_peakDetectionSource)
+    {
+      resetRequired = resetRequired ||
+                      !SamePeakSource(*m_peakDetectionSource,
+                                      request.authority.presentationIdentity) ||
+                      (settingsGeneration != 0 && m_peakDetectionSettingsGeneration != 0 &&
+                       settingsGeneration != m_peakDetectionSettingsGeneration);
+    }
+  }
+
+  if (resetRequired)
+    ResetTemporalStateLocked();
+
+  m_peakDetectionEnabled = peakDetectionEnabled;
+  m_peakDetectionSource = peakDetectionEnabled
+                              ? std::optional{request.authority.presentationIdentity}
+                              : std::nullopt;
+  m_peakDetectionSettingsGeneration = settingsGeneration;
+
+  if (PeakDetectionDiagnosticsEnabled() && color != nullptr)
+  {
+    CLog::LogF(
+        LOGDEBUG,
+        "STAGE5-COLOR-PEAK render work={} identity={}:{}:{} source={} processing={} "
+        "peakMode={} peakQualified={} peakParamsPresent={} dynamicMetadata={} doviReshape={} "
+        "output={} settingsGeneration={} temporalReset={}",
+        request.authority.work.workGeneration, request.authority.presentationIdentity.epoch,
+        request.authority.presentationIdentity.sequence,
+        request.authority.presentationIdentity.timelineGeneration,
+        KODI::VIDEO::ToString(color->source.classification), static_cast<int>(color->processing.path),
+        PeakDetectionModeName(color->processing.colorMap.peakDetection),
+        KODI::VIDEO::IsVideoColorPeakDetectionQualified(*color), peakDetectionEnabled,
+        static_cast<int>(color->processing.dynamicMetadata),
+        static_cast<int>(color->processing.dolbyVisionReshape),
+        static_cast<int>(color->desiredOutput.encoding), settingsGeneration, resetRequired);
+  }
 }
 
 LibplaceboRenderResult CLibplaceboRenderCore::ExecuteRenderRequest(
@@ -141,6 +238,11 @@ LibplaceboRenderResult CLibplaceboRenderCore::ExecuteRenderRequest(
   // libplacebo declares pl_renderer unsafe for concurrent use. The qualified
   // params and both descriptions are call-scoped and may disappear on return.
   std::lock_guard<std::mutex> lock(m_renderMutex);
+
+  // pl_renderer owns the temporal peak-detection shader state. The policy
+  // request remains the sole authority for enabling it; this core only resets
+  // already-authorized state when exact source/settings lifetime changes.
+  PreparePeakDetectionStateLocked(request);
 
 
   // libplacebo owns its internal OpenGL state while rendering, but Kodi owns the
@@ -237,6 +339,9 @@ void CLibplaceboRenderCore::Shutdown()
   m_gpu = nullptr;
   m_executionContext = {};
   m_executionDomain = {};
+  m_peakDetectionEnabled.reset();
+  m_peakDetectionSource.reset();
+  m_peakDetectionSettingsGeneration = 0;
   m_rendererApi.destroy(&renderer);
 }
 

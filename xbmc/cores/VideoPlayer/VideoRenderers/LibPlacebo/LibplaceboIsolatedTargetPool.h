@@ -53,6 +53,18 @@ struct IsolatedTargetReservation
   }
 };
 
+struct IsolatedTargetRepeatView
+{
+  LibplaceboRenderTargetResource* target{};
+  RendererWorkIdentity work;
+  IsolatedTargetPhysicalIdentity physical;
+
+  [[nodiscard]] bool IsValid() const
+  {
+    return target != nullptr && work.IsValid() && physical.IsValid();
+  }
+};
+
 /*! \brief Bounded physical target owner for standalone candidate and stable output.
  *
  * A target allocation is exclusive to one exact work. A promoted stable target
@@ -84,8 +96,11 @@ public:
   [[nodiscard]] LibplaceboRenderTargetResource* Find(const RendererWorkIdentity& work) const;
   [[nodiscard]] std::optional<IsolatedTargetPhysicalIdentity> Physical(
       const RendererWorkIdentity& work) const;
-  [[nodiscard]] LibplaceboRenderTargetResource* Find(const VideoPictureIdentity& presentation,
-                                                      RendererFieldRealizationIdentity field) const;
+  [[nodiscard]] std::optional<IsolatedTargetRepeatView> FindRepeatable(
+      const RendererSlotHandle& slot,
+      const RenderFrameHandle& frame,
+      const VideoPictureIdentity& presentation,
+      RendererFieldRealizationIdentity field) const;
   [[nodiscard]] bool HasUnresolved() const;
   [[nodiscard]] bool RetireAll(const TargetRetirer& retire);
   [[nodiscard]] uint32_t Capacity() const { return m_capacity; }

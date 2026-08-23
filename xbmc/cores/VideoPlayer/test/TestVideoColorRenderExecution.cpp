@@ -243,7 +243,10 @@ TEST(TestVideoColorRenderExecution, RejectsContradictoryColorMapStates)
   EXPECT_FALSE(IsVideoColorProcessingStateValid(request.processing));
 
   request.processing.colorMap.toneMapMethod = VideoToneMapMethod::HABLE;
-  request.processing.colorMap.peakDetection = static_cast<VideoPeakDetectionMode>(1);
+  request.processing.colorMap.peakDetection = VideoPeakDetectionMode::ENABLED;
+  EXPECT_TRUE(IsVideoColorProcessingStateValid(request.processing));
+
+  request.processing.colorMap.peakDetection = static_cast<VideoPeakDetectionMode>(99);
   EXPECT_EQ(GetVideoColorProcessingInvalidReason(request.processing),
             VideoColorProcessingInvalidReason::INVALID_PEAK_DETECTION_MODE);
 

@@ -52,6 +52,7 @@ LibplaceboRenderParamsBuildResult CLibplaceboRenderParamsBuilder::Build(
     return {LibplaceboRenderParamsBuildStatus::UNSUPPORTED_PROCESSING, std::nullopt};
 
   auto colorMap = std::make_unique<pl_color_map_params>(pl_color_map_default_params);
+  std::unique_ptr<pl_peak_detect_params> peakDetect;
   switch (request.processing.colorMap.mode)
   {
     case VideoColorMapMode::LIBPLACEBO_DEFAULTS:
@@ -87,19 +88,27 @@ LibplaceboRenderParamsBuildResult CLibplaceboRenderParamsBuilder::Build(
       break;
   }
 
-  // Display-peak adaptation is static target-luminance mapping. It is not
-  // temporal source peak detection, which policy still authorizes only as off.
-  if (request.processing.colorMap.peakDetection != VideoPeakDetectionMode::DISABLED)
-    return {LibplaceboRenderParamsBuildStatus::UNSUPPORTED_PROCESSING, std::nullopt};
+  switch (request.processing.colorMap.peakDetection)
+  {
+    case VideoPeakDetectionMode::DISABLED:
+      break;
+    case VideoPeakDetectionMode::ENABLED:
+      if (!IsVideoColorPeakDetectionQualified(request))
+        return {LibplaceboRenderParamsBuildStatus::INVALID_QUALIFIED_REQUEST, std::nullopt};
+      peakDetect = std::make_unique<pl_peak_detect_params>(pl_peak_detect_default_params);
+      break;
+    default:
+      return {LibplaceboRenderParamsBuildStatus::INVALID_QUALIFIED_REQUEST, std::nullopt};
+  }
 
   pl_render_params params = pl_render_default_params;
   params.color_map_params = colorMap.get();
-  params.peak_detect_params = nullptr;
+  params.peak_detect_params = peakDetect.get();
   params.deinterlace_params = deinterlace.get();
 
   return {LibplaceboRenderParamsBuildStatus::SUCCESS,
           LibplaceboPreparedRenderParams{
-              std::move(colorMap), std::move(deinterlace), params}};
+              std::move(colorMap), std::move(peakDetect), std::move(deinterlace), params}};
 }
 
 LibplaceboRenderParamsBuildResult CLibplaceboRenderParamsBuilder::BuildDirect(
@@ -123,6 +132,6 @@ LibplaceboRenderParamsBuildResult CLibplaceboRenderParamsBuilder::BuildDirect(
 
   return {LibplaceboRenderParamsBuildStatus::SUCCESS,
           LibplaceboPreparedRenderParams{
-              nullptr, std::move(deinterlace), params}};
+              nullptr, nullptr, std::move(deinterlace), params}};
 }
 } // namespace KODI::VIDEO::LIBPLACEBO

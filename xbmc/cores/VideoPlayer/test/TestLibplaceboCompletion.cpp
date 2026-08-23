@@ -189,6 +189,17 @@ public:
     RendererCompletionPollBatch batch;
     for (auto& record : m_records)
     {
+      // Match the production OpenGL provider contract exactly: once native
+      // completion becomes TERMINAL, COMPLETE remains observable on every
+      // subsequent poll until RemoveTerminal acknowledges this exact
+      // reservation generation.
+      if (record.state == RendererCompletionReservationState::TERMINAL)
+      {
+        batch.results.push_back(
+            {record.reservation, RendererCompletionPollDisposition::COMPLETE});
+        continue;
+      }
+
       if (record.state == RendererCompletionReservationState::ISSUE_OCCURRED_EVIDENCE_UNAVAILABLE)
       {
         batch.results.push_back(
@@ -220,6 +231,11 @@ public:
       return RendererCompletionProviderStatus::INVALID_RESERVATION;
     if ((*record)->state != RendererCompletionReservationState::TERMINAL)
       return RendererCompletionProviderStatus::INVALID_STATE;
+    if (m_failNextRemove)
+    {
+      m_failNextRemove = false;
+      return m_nextRemoveStatus;
+    }
     m_records.erase(*record);
     return RendererCompletionProviderStatus::SUCCESS;
   }
@@ -253,6 +269,13 @@ public:
   }
   void FailAttach(const RendererCompletionKey& key) { m_attachFailures.push_back(key); }
 
+  void FailNextRemove(
+      RendererCompletionProviderStatus status = RendererCompletionProviderStatus::RETRY_LATER)
+  {
+    m_failNextRemove = true;
+    m_nextRemoveStatus = status;
+  }
+
 private:
   struct Record
   {
@@ -280,6 +303,9 @@ private:
   std::vector<std::pair<RendererCompletionKey, std::vector<RendererCompletionPollDisposition>>>
       m_scripts;
   std::vector<RendererCompletionKey> m_attachFailures;
+  bool m_failNextRemove{};
+  RendererCompletionProviderStatus m_nextRemoveStatus{
+      RendererCompletionProviderStatus::RETRY_LATER};
 };
 
 struct Scene
@@ -523,6 +549,344 @@ TEST(LibplaceboCompletionTest, FakeProviderScriptsExactResultsAndContainsFailure
             RendererCompletionProviderStatus::INVALID_STATE);
   EXPECT_EQ(provider.Poll(Context(43), Domain()).status,
             RendererCompletionProviderStatus::STALE_CONTEXT);
+}
+
+
+TEST(LibplaceboCompletionTest, FakeProviderReplaysTerminalUntilAcknowledged)
+{
+  const RendererWorkIdentity work{{0, 3}, Resources().primary, 7};
+  const auto key = RendererCompletionKey::Render(work);
+
+  FakeCompletionProvider provider(Context(), Domain(), 1);
+  provider.Script(key, {RendererCompletionPollDisposition::COMPLETE});
+
+  const auto reservation = provider.Reserve(key, Context(), Domain());
+  ASSERT_TRUE(reservation.IsAccepted());
+  ASSERT_EQ(provider.AttachAfterIssue(reservation.reservation),
+            RendererCompletionProviderStatus::SUCCESS);
+
+  const auto first = provider.Poll(Context(), Domain());
+  ASSERT_EQ(first.results.size(), 1U);
+  EXPECT_EQ(first.results.front().disposition,
+            RendererCompletionPollDisposition::COMPLETE);
+  EXPECT_EQ(first.results.front().reservation, reservation.reservation);
+
+  // TERMINAL must remain observable until exact acknowledgement.
+  const auto replay = provider.Poll(Context(), Domain());
+  ASSERT_EQ(replay.results.size(), 1U);
+  EXPECT_EQ(replay.results.front().disposition,
+            RendererCompletionPollDisposition::COMPLETE);
+  EXPECT_EQ(replay.results.front().reservation, reservation.reservation);
+  EXPECT_TRUE(provider.Snapshot().HasUnresolved());
+
+  EXPECT_EQ(provider.RemoveTerminal(reservation.reservation),
+            RendererCompletionProviderStatus::SUCCESS);
+  EXPECT_FALSE(provider.Snapshot().HasUnresolved());
+}
+
+TEST(LibplaceboCompletionTest, RenderTerminalReplayAfterRemoveRetryDoesNotReapplyOwners)
+{
+  Scene scene;
+  const auto work = scene.ReserveWork();
+  ASSERT_TRUE(work.IsAccepted());
+  ASSERT_EQ(scene.target->MarkContentSubmission(work.content, true, Context()),
+            LibplaceboRenderTargetStatus::SUCCESS);
+
+  FakeCompletionProvider provider(Context(), Domain(), 1);
+  const auto reservation =
+      provider.Reserve(RendererCompletionKey::Render(work.work), Context(), Domain());
+  ASSERT_TRUE(reservation.IsAccepted());
+  ASSERT_EQ(provider.AttachAfterIssue(reservation.reservation),
+            RendererCompletionProviderStatus::SUCCESS);
+
+  provider.Script(RendererCompletionKey::Render(work.work),
+                  {RendererCompletionPollDisposition::COMPLETE});
+  provider.FailNextRemove(RendererCompletionProviderStatus::RETRY_LATER);
+
+  CLibplaceboCompletionCoordinator coordinator;
+
+  const auto first =
+      coordinator.PollAndReconcile(provider, scene.slots, *scene.target, Context(), Domain());
+
+  // Native completion was real and owner fan-out happened, but provider
+  // acknowledgement is temporarily unavailable.
+  EXPECT_EQ(first.status, RendererCompletionReconcileStatus::PENDING);
+  EXPECT_EQ(first.completed, 0U);
+  EXPECT_TRUE(provider.Snapshot().HasUnresolved());
+
+  const auto reconciled = scene.target->FindOutstandingRenderUse(work.work, Context());
+  ASSERT_TRUE(reconciled);
+  EXPECT_EQ(reconciled->completion.state, RendererCompletionState::COMPLETE);
+
+  // The provider now replays the exact same TERMINAL reservation. Owner
+  // mutation must not be attempted a second time.
+  const auto replay =
+      coordinator.PollAndReconcile(provider, scene.slots, *scene.target, Context(), Domain());
+
+  EXPECT_EQ(replay.status, RendererCompletionReconcileStatus::SUCCESS);
+  EXPECT_EQ(replay.completed, 1U);
+  EXPECT_FALSE(provider.Snapshot().HasUnresolved());
+}
+
+TEST(LibplaceboCompletionTest, PresentationTerminalReplayAfterRemoveRetryDoesNotReapplyOwner)
+{
+  Scene scene;
+  const auto work = scene.ReserveWork();
+  ASSERT_TRUE(work.IsAccepted());
+  const auto use = scene.Present(work, 1);
+
+  FakeCompletionProvider provider(Context(), Domain(), 1);
+  const auto reservation =
+      provider.Reserve(RendererCompletionKey::Presentation(use), Context(), Domain());
+  ASSERT_TRUE(reservation.IsAccepted());
+  ASSERT_EQ(provider.AttachAfterIssue(reservation.reservation),
+            RendererCompletionProviderStatus::SUCCESS);
+
+  provider.Script(RendererCompletionKey::Presentation(use),
+                  {RendererCompletionPollDisposition::COMPLETE});
+  provider.FailNextRemove(RendererCompletionProviderStatus::RETRY_LATER);
+
+  CLibplaceboCompletionCoordinator coordinator;
+
+  const auto first =
+      coordinator.PollAndReconcile(provider, scene.slots, *scene.target, Context(), Domain());
+
+  EXPECT_EQ(first.status, RendererCompletionReconcileStatus::PENDING);
+  EXPECT_EQ(first.completed, 0U);
+  EXPECT_EQ(scene.target->PendingPresenterUseCount(), 0U);
+  EXPECT_TRUE(provider.Snapshot().HasUnresolved());
+
+  // ReconcilePresentationUse erased the exact presenter-use record on the
+  // first delivery. Replay therefore must use coordinator transaction state,
+  // not try to discover and mutate that owner again.
+  const auto replay =
+      coordinator.PollAndReconcile(provider, scene.slots, *scene.target, Context(), Domain());
+
+  EXPECT_EQ(replay.status, RendererCompletionReconcileStatus::SUCCESS);
+  EXPECT_EQ(replay.completed, 1U);
+  EXPECT_FALSE(provider.Snapshot().HasUnresolved());
+}
+
+
+TEST(LibplaceboCompletionTest,
+     RenderReplayAfterAcknowledgementDelayDoesNotRequireTargetResolution)
+{
+  Scene scene;
+  const auto work = scene.ReserveWork();
+  ASSERT_TRUE(work.IsAccepted());
+  ASSERT_EQ(scene.target->MarkContentSubmission(work.content, true, Context()),
+            LibplaceboRenderTargetStatus::SUCCESS);
+
+  FakeCompletionProvider provider(Context(), Domain(), 1);
+  const auto reservation =
+      provider.Reserve(RendererCompletionKey::Render(work.work), Context(), Domain());
+  ASSERT_TRUE(reservation.IsAccepted());
+  ASSERT_EQ(provider.AttachAfterIssue(reservation.reservation),
+            RendererCompletionProviderStatus::SUCCESS);
+
+  provider.Script(RendererCompletionKey::Render(work.work),
+                  {RendererCompletionPollDisposition::COMPLETE});
+  provider.FailNextRemove(RendererCompletionProviderStatus::RETRY_LATER);
+
+  bool targetAvailable = true;
+  CLibplaceboCompletionCoordinator::TargetResolver resolver =
+      [&](const RendererWorkIdentity& requested) -> LibplaceboRenderTargetResource*
+  {
+    return targetAvailable && requested == work.work ? scene.target.get() : nullptr;
+  };
+
+  CLibplaceboCompletionCoordinator coordinator;
+
+  const auto first =
+      coordinator.PollAndReconcile(provider, scene.slots, resolver, Context(), Domain());
+
+  EXPECT_EQ(first.status, RendererCompletionReconcileStatus::PENDING);
+  EXPECT_EQ(first.completed, 0U);
+  EXPECT_EQ(first.pending, 1U);
+  EXPECT_TRUE(provider.Snapshot().HasUnresolved());
+
+  ASSERT_TRUE(scene.target->CurrentContent());
+  EXPECT_EQ(scene.target->CurrentContent()->physicalCompletion,
+            RendererCompletionState::COMPLETE);
+
+  // Simulate the isolated-target resolver no longer being able to return the
+  // target after owner reconciliation has already committed. Exact provider
+  // replay must rely on the coordinator journal and only retry acknowledgement.
+  targetAvailable = false;
+
+  const auto replay =
+      coordinator.PollAndReconcile(provider, scene.slots, resolver, Context(), Domain());
+
+  EXPECT_EQ(replay.status, RendererCompletionReconcileStatus::SUCCESS);
+  EXPECT_EQ(replay.completed, 1U);
+  EXPECT_EQ(replay.pending, 0U);
+  EXPECT_FALSE(provider.Snapshot().HasUnresolved());
+}
+
+TEST(LibplaceboCompletionTest,
+     PresentationReplayAfterAcknowledgementDelayDoesNotRequireTargetResolution)
+{
+  Scene scene;
+  const auto work = scene.ReserveWork();
+  ASSERT_TRUE(work.IsAccepted());
+  const auto use = scene.Present(work, 1);
+
+  FakeCompletionProvider provider(Context(), Domain(), 1);
+  const auto reservation =
+      provider.Reserve(RendererCompletionKey::Presentation(use), Context(), Domain());
+  ASSERT_TRUE(reservation.IsAccepted());
+  ASSERT_EQ(provider.AttachAfterIssue(reservation.reservation),
+            RendererCompletionProviderStatus::SUCCESS);
+
+  provider.Script(RendererCompletionKey::Presentation(use),
+                  {RendererCompletionPollDisposition::COMPLETE});
+  provider.FailNextRemove(RendererCompletionProviderStatus::RETRY_LATER);
+
+  bool targetAvailable = true;
+  CLibplaceboCompletionCoordinator::TargetResolver resolver =
+      [&](const RendererWorkIdentity& requested) -> LibplaceboRenderTargetResource*
+  {
+    return targetAvailable && requested == work.work ? scene.target.get() : nullptr;
+  };
+
+  CLibplaceboCompletionCoordinator coordinator;
+
+  const auto first =
+      coordinator.PollAndReconcile(provider, scene.slots, resolver, Context(), Domain());
+
+  EXPECT_EQ(first.status, RendererCompletionReconcileStatus::PENDING);
+  EXPECT_EQ(first.completed, 0U);
+  EXPECT_EQ(first.pending, 1U);
+  EXPECT_EQ(scene.target->PendingPresenterUseCount(), 0U);
+  EXPECT_TRUE(provider.Snapshot().HasUnresolved());
+
+  // ReconcilePresentationUse has already consumed the exact presenter-use
+  // record. The target may therefore legitimately cease to be discoverable
+  // before provider acknowledgement can be retried.
+  targetAvailable = false;
+
+  const auto replay =
+      coordinator.PollAndReconcile(provider, scene.slots, resolver, Context(), Domain());
+
+  EXPECT_EQ(replay.status, RendererCompletionReconcileStatus::SUCCESS);
+  EXPECT_EQ(replay.completed, 1U);
+  EXPECT_EQ(replay.pending, 0U);
+  EXPECT_FALSE(provider.Snapshot().HasUnresolved());
+}
+
+TEST(LibplaceboCompletionTest,
+     GenuineMissingTargetWithoutPriorProgressRemainsStaleIdentity)
+{
+  Scene scene;
+
+  // Structurally valid, generation-qualified work, but it was never registered
+  // with this slot/target ownership graph.
+  const RendererWorkIdentity missingWork{
+      scene.slot.handle, scene.resources.primary, 9001};
+
+  ASSERT_TRUE(missingWork.IsValid());
+
+  FakeCompletionProvider provider(Context(), Domain(), 1);
+  const auto reservation =
+      provider.Reserve(RendererCompletionKey::Render(missingWork), Context(), Domain());
+  ASSERT_TRUE(reservation.IsAccepted());
+  ASSERT_EQ(provider.AttachAfterIssue(reservation.reservation),
+            RendererCompletionProviderStatus::SUCCESS);
+
+  provider.Script(RendererCompletionKey::Render(missingWork),
+                  {RendererCompletionPollDisposition::COMPLETE});
+
+  CLibplaceboCompletionCoordinator::TargetResolver resolver =
+      [](const RendererWorkIdentity&) -> LibplaceboRenderTargetResource*
+  {
+    return nullptr;
+  };
+
+  CLibplaceboCompletionCoordinator coordinator;
+
+  const auto first =
+      coordinator.PollAndReconcile(provider, scene.slots, resolver, Context(), Domain());
+
+  EXPECT_EQ(first.status, RendererCompletionReconcileStatus::STALE_IDENTITY);
+  EXPECT_EQ(first.completed, 0U);
+  EXPECT_EQ(first.pending, 0U);
+  EXPECT_TRUE(provider.Snapshot().HasUnresolved());
+
+  // Exact replay without any successfully committed owner progress must remain
+  // fail-closed. The journal must never turn an arbitrary stale identity into
+  // completion.
+  const auto replay =
+      coordinator.PollAndReconcile(provider, scene.slots, resolver, Context(), Domain());
+
+  EXPECT_EQ(replay.status, RendererCompletionReconcileStatus::STALE_IDENTITY);
+  EXPECT_EQ(replay.completed, 0U);
+  EXPECT_TRUE(provider.Snapshot().HasUnresolved());
+}
+
+TEST(LibplaceboCompletionTest,
+     StaleTerminalDoesNotBlockIndependentCompletionLaterInSameBatch)
+{
+  Scene scene;
+
+  const auto validWork = scene.ReserveWork();
+  ASSERT_TRUE(validWork.IsAccepted());
+  ASSERT_EQ(scene.target->MarkContentSubmission(validWork.content, true, Context()),
+            LibplaceboRenderTargetStatus::SUCCESS);
+
+  const RendererWorkIdentity missingWork{
+      scene.slot.handle,
+      scene.resources.primary,
+      validWork.work.workGeneration + 1000};
+
+  ASSERT_TRUE(missingWork.IsValid());
+
+  FakeCompletionProvider provider(Context(), Domain(), 2);
+
+  // Insert the stale record first so it is encountered first by Poll().
+  const auto stale =
+      provider.Reserve(RendererCompletionKey::Render(missingWork), Context(), Domain());
+  const auto valid =
+      provider.Reserve(RendererCompletionKey::Render(validWork.work), Context(), Domain());
+
+  ASSERT_TRUE(stale.IsAccepted());
+  ASSERT_TRUE(valid.IsAccepted());
+
+  ASSERT_EQ(provider.AttachAfterIssue(stale.reservation),
+            RendererCompletionProviderStatus::SUCCESS);
+  ASSERT_EQ(provider.AttachAfterIssue(valid.reservation),
+            RendererCompletionProviderStatus::SUCCESS);
+
+  provider.Script(RendererCompletionKey::Render(missingWork),
+                  {RendererCompletionPollDisposition::COMPLETE});
+  provider.Script(RendererCompletionKey::Render(validWork.work),
+                  {RendererCompletionPollDisposition::COMPLETE});
+
+  CLibplaceboCompletionCoordinator::TargetResolver resolver =
+      [&](const RendererWorkIdentity& requested) -> LibplaceboRenderTargetResource*
+  {
+    return requested == validWork.work ? scene.target.get() : nullptr;
+  };
+
+  CLibplaceboCompletionCoordinator coordinator;
+
+  const auto result =
+      coordinator.PollAndReconcile(provider, scene.slots, resolver, Context(), Domain());
+
+  // Preserve the genuine failure as the aggregate result...
+  EXPECT_EQ(result.status, RendererCompletionReconcileStatus::STALE_IDENTITY);
+
+  // ...but do not let it head-of-line block an unrelated valid completion.
+  EXPECT_EQ(result.completed, 1U);
+  EXPECT_EQ(result.pending, 0U);
+  EXPECT_EQ(result.contained, 0U);
+
+  ASSERT_TRUE(scene.target->CurrentContent());
+  EXPECT_EQ(scene.target->CurrentContent()->physicalCompletion,
+            RendererCompletionState::COMPLETE);
+
+  // Only the deliberately stale provider record remains unresolved.
+  EXPECT_TRUE(provider.Snapshot().HasUnresolved());
+  EXPECT_EQ(provider.Snapshot().activeReservations, 1U);
 }
 
 TEST(LibplaceboCompletionTest, CoordinatorReconcilesExactRenderAndPresentationFanIn)

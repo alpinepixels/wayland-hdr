@@ -102,6 +102,17 @@ VideoSourceColorState DolbyVisionSource(uint8_t profile)
   return source;
 }
 
+VideoSourceColorState Hdr10Source()
+{
+  auto source = DolbyVisionSource(5);
+  source.classification = VideoSourceClassification::HDR10;
+  source.dolbyVision.reset();
+  source.dynamicMetadata = {};
+  source.dolbyVisionLuminance = {};
+  source.dolbyVisionReshape = {};
+  return source;
+}
+
 LinuxColorTranslationInput Input(const VideoColorRenderRequest& request)
 {
   VideoColorBackendLayout backend;
@@ -272,6 +283,23 @@ TEST(TestLinuxRendererGLColorTranslation, ColorMapAndPeakDetectionFollowQualifie
   EXPECT_EQ(explicitMap.ColorMapFunction(), ColorMapFunctionDiagnostic::REINHARD);
   EXPECT_FLOAT_EQ(explicitMap.ColorMapParameters().tone_constants.reinhard_contrast, 0.42F);
   EXPECT_EQ(explicitMap.RenderParameters().peak_detect_params, nullptr);
+
+  auto peakRequest = Request(Hdr10Source(), DolbyVisionReshapeMode::NONE);
+  peakRequest.processing.dynamicMetadata = DynamicMetadataMode::NONE;
+  peakRequest.processing.colorMap.peakDetection = VideoPeakDetectionMode::ENABLED;
+  CQualifiedLinuxColorTranslation peak;
+  ASSERT_TRUE(peak.Build(Input(peakRequest)).success);
+  ASSERT_NE(peak.RenderParameters().peak_detect_params, nullptr);
+  const auto* peakParams = peak.RenderParameters().peak_detect_params;
+  EXPECT_FLOAT_EQ(peakParams->smoothing_period,
+                  pl_peak_detect_default_params.smoothing_period);
+  EXPECT_FLOAT_EQ(peakParams->scene_threshold_low,
+                  pl_peak_detect_default_params.scene_threshold_low);
+  EXPECT_FLOAT_EQ(peakParams->scene_threshold_high,
+                  pl_peak_detect_default_params.scene_threshold_high);
+  EXPECT_FLOAT_EQ(peakParams->percentile, pl_peak_detect_default_params.percentile);
+  EXPECT_FLOAT_EQ(peakParams->black_cutoff, pl_peak_detect_default_params.black_cutoff);
+  EXPECT_EQ(peakParams->allow_delayed, pl_peak_detect_default_params.allow_delayed);
 }
 
 TEST(TestLinuxRendererGLColorTranslation, SourceStaticMetadataNeverBecomesQualifiedTargetMetadata)

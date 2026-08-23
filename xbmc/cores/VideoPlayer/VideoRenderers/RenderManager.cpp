@@ -5619,6 +5619,9 @@ KODI::VIDEO::VideoColorPolicySnapshots CRenderManager::BuildColorPolicySnapshotC
       break;
   }
   candidate.settings.toneMapParameter = videoSettings.m_ToneMapParam;
+
+  candidate.settings.peakDetectionEnabled = videoSettings.m_PeakDetectionEnabled;
+
   candidate.outputEnvironment.displayQuery = query;
   candidate.hasOutputEnvironment = true;
   if (query.status == DisplayCapabilityQueryStatus::AVAILABLE)
