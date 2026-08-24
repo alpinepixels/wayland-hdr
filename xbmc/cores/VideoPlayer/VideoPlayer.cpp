@@ -6159,6 +6159,12 @@ CVideoSettings CVideoPlayer::GetVideoSettings() const
   return m_processInfo->GetVideoSettings();
 }
 
+KODI::VIDEO::VideoSettingsPlaybackState
+CVideoPlayer::GetVideoSettingsPlaybackState() const
+{
+  return m_renderManager.GetVideoSettingsPlaybackState();
+}
+
 void CVideoPlayer::SetVideoSettings(CVideoSettings& settings)
 {
   m_processInfo->SetVideoSettings(settings);

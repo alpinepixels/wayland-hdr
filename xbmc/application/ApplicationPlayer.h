@@ -8,6 +8,8 @@
 
 #pragma once
 
+#include "cores/VideoPlayer/VideoSettingsPlaybackState.h"
+
 #include "SeekHandler.h"
 #include "application/IApplicationComponent.h"
 #include "cores/IPlayer.h"
@@ -182,6 +184,8 @@ public:
   bool SupportsTempo() const;
 
   CVideoSettings GetVideoSettings() const;
+  KODI::VIDEO::VideoSettingsPlaybackState
+  GetVideoSettingsPlaybackState() const;
   void SetVideoSettings(CVideoSettings& settings);
 
   CSeekHandler& GetSeekHandler();

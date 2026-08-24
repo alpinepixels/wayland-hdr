@@ -14,6 +14,8 @@
 #include "application/ApplicationComponents.h"
 #include "application/ApplicationPlayer.h"
 #include "dialogs/GUIDialogYesNo.h"
+#include "input/actions/Action.h"
+#include "input/actions/ActionIDs.h"
 #include "guilib/GUIComponent.h"
 #include "guilib/GUIWindowManager.h"
 #include "profiles/ProfileManager.h"
@@ -25,6 +27,7 @@
 #include "settings/lib/Setting.h"
 #include "settings/lib/SettingDefinitions.h"
 #include "settings/lib/SettingsManager.h"
+#include "settings/windows/GUIControlSettings.h"
 #include "utils/LangCodeExpander.h"
 #include "utils/StringUtils.h"
 #include "utils/Variant.h"
@@ -62,11 +65,208 @@
 #define SETTING_VIDEO_CALIBRATION         "video.calibration"
 #define SETTING_VIDEO_STREAM              "video.stream"
 
+namespace
+{
+constexpr const char* VIDEO_SETTINGS_CONTEXT_HELP_PROPERTY = "VideoSettings.ContextHelp";
+constexpr const char* VIDEO_SETTINGS_CONTEXT_HELP_AVAILABLE_PROPERTY =
+    "VideoSettings.ContextHelpAvailable";
+constexpr const char* VIDEO_SETTINGS_CONTEXT_STATUS_AVAILABLE_PROPERTY =
+    "VideoSettings.ContextStatusAvailable";
+
+constexpr int CONTROL_VIDEO_SETTINGS_SOURCE_BADGE = 61;
+constexpr int CONTROL_VIDEO_SETTINGS_CONTEXT_STATUS = 62;
+
+std::string GetVideoSettingsSourceLabel(
+    const KODI::VIDEO::VideoSettingsPlaybackState& state)
+{
+  using Source = KODI::VIDEO::VideoSettingsSourceKind;
+
+  switch (state.source)
+  {
+    case Source::SDR:
+      return "SDR";
+
+    case Source::HDR10:
+      return "HDR10";
+
+    case Source::HDR10_PLUS:
+      return "HDR10+";
+
+    case Source::HLG:
+      return "HLG";
+
+    case Source::DOLBY_VISION_P5:
+      return "Dolby Vision P5";
+
+    case Source::DOLBY_VISION_P7:
+      return "Dolby Vision P7";
+
+    case Source::DOLBY_VISION_P7_FEL:
+      return "Dolby Vision P7 FEL";
+
+    case Source::DOLBY_VISION_P8_1:
+      return "Dolby Vision P8.1";
+
+    case Source::DOLBY_VISION_P8_4:
+      return "Dolby Vision P8.4";
+
+    case Source::DOLBY_VISION_OTHER:
+      return state.dolbyVisionProfile > 0
+                 ? StringUtils::Format(
+                       "Dolby Vision P{}",
+                       state.dolbyVisionProfile)
+                 : "Dolby Vision";
+
+    case Source::UNKNOWN:
+    default:
+      return {};
+  }
+}
+}
+
 CGUIDialogVideoSettings::CGUIDialogVideoSettings()
     : CGUIDialogSettingsManualBase(WINDOW_DIALOG_VIDEO_OSD_SETTINGS, "DialogSettings.xml")
 { }
 
 CGUIDialogVideoSettings::~CGUIDialogVideoSettings() = default;
+
+bool CGUIDialogVideoSettings::OnAction(const CAction& action)
+{
+  if (action.GetID() == ACTION_SHOW_INFO)
+  {
+    m_contextHelpVisible = !m_contextHelpVisible;
+    SetProperty(VIDEO_SETTINGS_CONTEXT_HELP_PROPERTY, m_contextHelpVisible);
+    return true;
+  }
+
+  return CGUIDialogSettingsManualBase::OnAction(action);
+}
+
+void CGUIDialogVideoSettings::FrameMove()
+{
+  CGUIDialogSettingsManualBase::FrameMove();
+  UpdateContextPlaybackState();
+}
+
+void CGUIDialogVideoSettings::UpdateContextPlaybackState()
+{
+  std::string sourceLabel;
+  std::string contextStatus;
+  bool contextStatusAvailable = false;
+
+  const auto& components = CServiceBroker::GetAppComponents();
+  const auto appPlayer =
+      components.GetComponent<CApplicationPlayer>();
+
+  if (appPlayer && appPlayer->HasPlayer())
+  {
+    const auto playbackState =
+        appPlayer->GetVideoSettingsPlaybackState();
+
+    if (playbackState.valid)
+    {
+      sourceLabel =
+          GetVideoSettingsSourceLabel(playbackState);
+
+      const auto focusedControl =
+          GetSettingControl(GetFocusedControlID());
+
+      const bool peakDetectionFocused =
+          focusedControl &&
+          focusedControl->GetSetting() &&
+          focusedControl->GetSetting()->GetId() ==
+              SETTING_VIDEO_PEAK_DETECTION;
+
+      if (peakDetectionFocused && !sourceLabel.empty())
+      {
+        const CVideoSettings videoSettings =
+            appPlayer->GetVideoSettings();
+
+        const auto& strings =
+            CServiceBroker::GetResourcesComponent()
+                .GetLocalizeStrings();
+
+        int preferenceString = 16040;
+
+        switch (videoSettings.m_PeakDetectionPreference)
+        {
+          case VS_PEAKDETECTION_OFF:
+            preferenceString = 16039;
+            break;
+
+          case VS_PEAKDETECTION_ON:
+            preferenceString = 16041;
+            break;
+
+          case VS_PEAKDETECTION_AUTO:
+          default:
+            preferenceString = 16040;
+            break;
+        }
+
+        const int effectiveString =
+            !playbackState.peakDetectionKnown
+                ? 16055
+                : playbackState.peakDetection ==
+                          KODI::VIDEO::
+                              VideoSettingsPeakDetectionEffective::
+                                  ENABLED
+                      ? 16053
+                      : 16054;
+
+        const int stateString =
+            !playbackState.policyComparisonAvailable
+                ? 16055
+                : playbackState.policyCurrent
+                      ? 16051
+                      : 16052;
+
+        contextStatus = StringUtils::Format(
+            "{}[CR]{}: {}[CR]{}: {}[CR]{}: {}[CR]{}: {}",
+            strings.Get(16046),
+            strings.Get(16047),
+            sourceLabel,
+            strings.Get(16048),
+            strings.Get(preferenceString),
+            strings.Get(16049),
+            strings.Get(effectiveString),
+            strings.Get(16050),
+            strings.Get(stateString));
+
+        contextStatusAvailable = true;
+      }
+    }
+  }
+
+  if (sourceLabel != m_playbackSourceLabel)
+  {
+    m_playbackSourceLabel = sourceLabel;
+
+    SetControlLabel(
+        CONTROL_VIDEO_SETTINGS_SOURCE_BADGE,
+        CVariant(m_playbackSourceLabel));
+  }
+
+  if (contextStatus != m_contextPlaybackStatus)
+  {
+    m_contextPlaybackStatus = contextStatus;
+
+    SetControlLabel(
+        CONTROL_VIDEO_SETTINGS_CONTEXT_STATUS,
+        CVariant(m_contextPlaybackStatus));
+  }
+
+  if (contextStatusAvailable !=
+      m_contextPlaybackStatusAvailable)
+  {
+    m_contextPlaybackStatusAvailable =
+        contextStatusAvailable;
+
+    SetProperty(
+        VIDEO_SETTINGS_CONTEXT_STATUS_AVAILABLE_PROPERTY,
+        m_contextPlaybackStatusAvailable);
+  }
+}
 
 void CGUIDialogVideoSettings::OnSettingChanged(const std::shared_ptr<const CSetting>& setting)
 {
@@ -289,7 +489,29 @@ void CGUIDialogVideoSettings::SetupView()
 {
   CGUIDialogSettingsManualBase::SetupView();
 
+  m_contextHelpVisible = false;
+  m_playbackSourceLabel.clear();
+  m_contextPlaybackStatus.clear();
+  m_contextPlaybackStatusAvailable = false;
+
+  SetProperty(VIDEO_SETTINGS_CONTEXT_HELP_PROPERTY, false);
+  SetProperty(VIDEO_SETTINGS_CONTEXT_HELP_AVAILABLE_PROPERTY, true);
+  SetProperty(VIDEO_SETTINGS_CONTEXT_STATUS_AVAILABLE_PROPERTY, false);
+
+  SetControlLabel(
+      CONTROL_VIDEO_SETTINGS_SOURCE_BADGE,
+      CVariant(""));
+  SetControlLabel(
+      CONTROL_VIDEO_SETTINGS_CONTEXT_STATUS,
+      CVariant(""));
+
+
   SetHeading(13395);
+
+  // DialogSettings.xml is shared by several dialogs. Video Settings uses
+  // its own two-line header layout, so hide the inherited common heading
+  // without changing the shared DialogBackgroundCommons implementation.
+  SET_CONTROL_HIDDEN(CONTROL_SETTINGS_LABEL);
   SET_CONTROL_HIDDEN(CONTROL_SETTINGS_OKAY_BUTTON);
   SET_CONTROL_HIDDEN(CONTROL_SETTINGS_CUSTOM_BUTTON);
   SET_CONTROL_LABEL(CONTROL_SETTINGS_CANCEL_BUTTON, 15067);
@@ -470,7 +692,8 @@ void CGUIDialogVideoSettings::InitializeSettings()
   entries.emplace_back(16040, VS_PEAKDETECTION_AUTO);
   entries.emplace_back(16041, VS_PEAKDETECTION_ON);
   AddSpinner(groupVideo, SETTING_VIDEO_PEAK_DETECTION, 16042, SettingLevel::Basic,
-             static_cast<int>(videoSettings.m_PeakDetectionPreference), entries);
+             static_cast<int>(videoSettings.m_PeakDetectionPreference), entries, false, true,
+             16043);
 
   // stereoscopic settings
   entries.clear();

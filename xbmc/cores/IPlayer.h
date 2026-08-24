@@ -8,6 +8,8 @@
 
 #pragma once
 
+#include "cores/VideoPlayer/VideoSettingsPlaybackState.h"
+
 #include "Direction.h"
 #include "IPlayerCallback.h"
 #include "Interface/StreamInfo.h"
@@ -284,6 +286,10 @@ public:
 
   // video and audio settings
   virtual CVideoSettings GetVideoSettings() const { return CVideoSettings(); }
+  virtual KODI::VIDEO::VideoSettingsPlaybackState GetVideoSettingsPlaybackState() const
+  {
+    return {};
+  }
   virtual void SetVideoSettings(CVideoSettings& settings) {}
 
   /*!

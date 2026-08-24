@@ -8,6 +8,8 @@
 
 #pragma once
 
+#include "cores/VideoPlayer/VideoSettingsPlaybackState.h"
+
 #include "DVDClock.h"
 #include "DebugRenderer.h"
 #include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h"
@@ -280,6 +282,11 @@ public:
   bool Supports(ERENDERFEATURE feature) const;
   bool Supports(ESCALINGMETHOD method) const;
   int GetActiveRenderMethod() const;
+
+  // Read-only Video Settings observation. Copies facts from the exact
+  // PRESENT_CURRENT frame. It never polls a backend or changes authority.
+  [[nodiscard]] KODI::VIDEO::VideoSettingsPlaybackState
+  GetVideoSettingsPlaybackState() const;
 
   int GetSkippedFrames() { return m_QueueSkip; }
 

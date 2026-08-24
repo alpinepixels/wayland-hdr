@@ -9404,7 +9404,64 @@ msgctxt "#16042"
 msgid "HDR peak detection"
 msgstr ""
 
-#empty strings from id 16043 to 16099
+# Video settings context help
+msgctxt "#16043"
+msgid "Analyzes source peak luminance over time and uses it for HDR display-peak adaptation. Auto currently enables peak detection only for qualifying plain HDR10 sources. On explicitly requests the same qualified path but never overrides source or renderer safety. Off disables peak detection."
+msgstr ""
+
+msgctxt "#16044"
+msgid "Press I for information"
+msgstr ""
+
+msgctxt "#16045"
+msgid "Press I to hide information"
+msgstr ""
+
+msgctxt "#16046"
+msgid "Current playback"
+msgstr ""
+
+msgctxt "#16047"
+msgid "Source"
+msgstr ""
+
+msgctxt "#16048"
+msgid "Preference"
+msgstr ""
+
+msgctxt "#16049"
+msgid "Effective"
+msgstr ""
+
+msgctxt "#16050"
+msgid "State"
+msgstr ""
+
+msgctxt "#16051"
+msgid "Current"
+msgstr ""
+
+msgctxt "#16052"
+msgid "Pending"
+msgstr ""
+
+msgctxt "#16053"
+msgid "Enabled"
+msgstr ""
+
+msgctxt "#16054"
+msgid "Disabled"
+msgstr ""
+
+msgctxt "#16055"
+msgid "Unknown"
+msgstr ""
+
+msgctxt "#16056"
+msgid "Available options and their effects depend on the current video format."
+msgstr ""
+
+#empty strings from id 16057 to 16099
 
 #: xbmc/video/windows/GUIWindowVideoNav.cpp
 #: xbmc/video/windows/VideoFileItemListModifier.cpp

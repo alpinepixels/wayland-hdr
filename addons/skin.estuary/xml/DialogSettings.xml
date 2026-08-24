@@ -15,6 +15,51 @@
 				<param name="header_label" value="" />
 				<param name="header_id" value="2" />
 			</include>
+
+						<control type="label" id="63">
+				<description>Video settings custom heading</description>
+				<left>40</left>
+				<top>-2</top>
+				<width>760</width>
+				<height>46</height>
+				<font>font30_title</font>
+				<align>left</align>
+				<aligny>center</aligny>
+				<textcolor>white</textcolor>
+				<shadowcolor>black</shadowcolor>
+				<label>$LOCALIZE[13395]</label>
+				<visible>String.IsEqual(Window.Property(VideoSettings.ContextHelpAvailable),true)</visible>
+			</control>
+
+<control type="label" id="61">
+				<description>Video settings playback source</description>
+				<left>720</left>
+				<top>-2</top>
+				<width>680</width>
+				<height>46</height>
+				<font>font30_title</font>
+				<align>right</align>
+				<aligny>center</aligny>
+				<textcolor>white</textcolor>
+				<shadowcolor>black</shadowcolor>
+				<label></label>
+				<visible>String.IsEqual(Window.Property(VideoSettings.ContextHelpAvailable),true)</visible>
+			</control>
+
+			<control type="label">
+				<description>Video settings format information</description>
+				<left>44</left>
+				<top>36</top>
+				<width>1180</width>
+				<height>25</height>
+				<font>font12</font>
+				<align>left</align>
+				<aligny>center</aligny>
+				<textcolor>B3FFFFFF</textcolor>
+				<label>$LOCALIZE[16056]</label>
+				<visible>String.IsEqual(Window.Property(VideoSettings.ContextHelpAvailable),true)</visible>
+			</control>
+
 			<control type="image">
 				<left>10</left>
 				<top>80</top>
@@ -85,6 +130,59 @@
 					<param name="label" value="" />
 				</include>
 			</control>
+			<control type="textbox" id="6">
+				<description>Video settings context help</description>
+				<left>1210</left>
+				<top>390</top>
+				<width>300</width>
+				<height>260</height>
+				<font>font12</font>
+				<align>left</align>
+				<textcolor>button_focus</textcolor>
+				<autoscroll time="3000" delay="5000" repeat="5000">true</autoscroll>
+				<visible>String.IsEqual(Window.Property(VideoSettings.ContextHelp),true)</visible>
+			</control>
+			<control type="textbox" id="62">
+				<description>Video settings current playback contract</description>
+				<left>1210</left>
+				<top>665</top>
+				<width>300</width>
+				<height>165</height>
+				<font>font12</font>
+				<align>left</align>
+				<textcolor>button_focus</textcolor>
+				<label></label>
+				<visible>String.IsEqual(Window.Property(VideoSettings.ContextHelp),true) + String.IsEqual(Window.Property(VideoSettings.ContextStatusAvailable),true)</visible>
+			</control>
+
+			<control type="label">
+				<description>Video settings information hint</description>
+				<left>1210</left>
+				<top>850</top>
+				<width>300</width>
+				<height>40</height>
+				<font>font12</font>
+				<align>left</align>
+				<aligny>center</aligny>
+				<textcolor>button_focus</textcolor>
+				<label>$LOCALIZE[16044]</label>
+				<visible>String.IsEqual(Window.Property(VideoSettings.ContextHelpAvailable),true) + !String.IsEqual(Window.Property(VideoSettings.ContextHelp),true)</visible>
+			</control>
+
+			<control type="label">
+				<description>Video settings hide information hint</description>
+				<left>1210</left>
+				<top>850</top>
+				<width>300</width>
+				<height>40</height>
+				<font>font12</font>
+				<align>left</align>
+				<aligny>center</aligny>
+				<textcolor>button_focus</textcolor>
+				<label>$LOCALIZE[16045]</label>
+				<visible>String.IsEqual(Window.Property(VideoSettings.ContextHelpAvailable),true) + String.IsEqual(Window.Property(VideoSettings.ContextHelp),true)</visible>
+			</control>
+
 			<control type="scrollbar" id="60">
 				<left>1189</left>
 				<top>100</top>

@@ -570,6 +570,132 @@ unsigned int CRenderManager::GetOrientation() const
     return 0;
 }
 
+KODI::VIDEO::VideoSettingsPlaybackState
+CRenderManager::GetVideoSettingsPlaybackState() const
+{
+  using namespace KODI::VIDEO;
+
+  std::unique_lock lock(m_presentlock);
+
+  VideoSettingsPlaybackState state;
+
+  const PresentationFrame current = GetCurrentPresentation();
+
+  if (!current.handle.HasGeneration() ||
+      !current.sourceColorState.IsStructurallyValid())
+  {
+    return state;
+  }
+
+  state.valid = true;
+
+  const auto& source = current.sourceColorState;
+
+  // Dolby Vision is projected from the exact source facts carried by
+  // PRESENT_CURRENT, before looking at compatible HDR10/HLG base layers.
+  if (source.dolbyVision)
+  {
+    const int profile = source.dolbyVision->profile;
+    state.dolbyVisionProfile = profile;
+
+    switch (profile)
+    {
+      case 5:
+        state.source = VideoSettingsSourceKind::DOLBY_VISION_P5;
+        break;
+
+      case 7:
+        state.source =
+            source.dolbyVision->residualRequirement ==
+                    DolbyVisionResidualRequirement::REQUIRED
+                ? VideoSettingsSourceKind::DOLBY_VISION_P7_FEL
+                : VideoSettingsSourceKind::DOLBY_VISION_P7;
+        break;
+
+      case 8:
+        if (source.dolbyVision->baseLayerCompatibility ==
+            DolbyVisionBaseLayerCompatibility::HLG_COMPATIBLE)
+        {
+          state.source = VideoSettingsSourceKind::DOLBY_VISION_P8_4;
+        }
+        else if (source.dolbyVision->baseLayerCompatibility ==
+                 DolbyVisionBaseLayerCompatibility::HDR10_COMPATIBLE)
+        {
+          state.source = VideoSettingsSourceKind::DOLBY_VISION_P8_1;
+        }
+        else
+        {
+          state.source = VideoSettingsSourceKind::DOLBY_VISION_OTHER;
+        }
+        break;
+
+      default:
+        state.source = VideoSettingsSourceKind::DOLBY_VISION_OTHER;
+        break;
+    }
+  }
+  else
+  {
+    switch (source.classification)
+    {
+      case VideoSourceClassification::SDR:
+        state.source = VideoSettingsSourceKind::SDR;
+        break;
+
+      case VideoSourceClassification::HDR10:
+        state.source = VideoSettingsSourceKind::HDR10;
+        break;
+
+      case VideoSourceClassification::HDR10_PLUS:
+        state.source = VideoSettingsSourceKind::HDR10_PLUS;
+        break;
+
+      case VideoSourceClassification::HLG:
+        state.source = VideoSettingsSourceKind::HLG;
+        break;
+
+      default:
+        state.source = VideoSettingsSourceKind::UNKNOWN;
+        break;
+    }
+  }
+
+  if (current.colorPolicy.settingsGeneration != 0)
+  {
+    state.peakDetectionKnown = true;
+    state.peakDetection =
+        current.colorPolicy.processing.colorMap.peakDetection ==
+                VideoPeakDetectionMode::ENABLED
+            ? VideoSettingsPeakDetectionEffective::ENABLED
+            : VideoSettingsPeakDetectionEffective::DISABLED;
+  }
+
+  state.presentationSettingsGeneration =
+      current.colorPolicy.settingsGeneration;
+
+  const auto published = m_colorPolicySnapshotOwner.GetPublished();
+
+  if (published &&
+      current.colorPolicy.rendererGeneration != 0 &&
+      current.colorPolicy.displayGeneration != 0 &&
+      current.colorPolicy.settingsGeneration != 0)
+  {
+    state.policyComparisonAvailable = true;
+    state.publishedSettingsGeneration =
+        published->settings.generation;
+
+    state.policyCurrent =
+        current.colorPolicy.rendererGeneration ==
+            published->renderer.generation &&
+        current.colorPolicy.displayGeneration ==
+            published->display.generation &&
+        current.colorPolicy.settingsGeneration ==
+            published->settings.generation;
+  }
+
+  return state;
+}
+
 void CRenderManager::SetVideoSettings(const CVideoSettings& settings)
 {
   std::unique_lock lock(m_statelock);

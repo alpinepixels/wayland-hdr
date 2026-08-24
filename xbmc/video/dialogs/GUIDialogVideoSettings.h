@@ -16,6 +16,7 @@
 #include <vector>
 
 struct IntegerSettingOption;
+class CAction;
 
 class CGUIDialogVideoSettings : public CGUIDialogSettingsManualBase
 {
@@ -24,6 +25,9 @@ public:
   ~CGUIDialogVideoSettings() override;
 
 protected:
+  bool OnAction(const CAction& action) override;
+  void FrameMove() override;
+
   // implementations of ISettingCallback
   void OnSettingChanged(const std::shared_ptr<const CSetting>& setting) override;
   void OnSettingAction(const std::shared_ptr<const CSetting>& setting) override;
@@ -48,6 +52,12 @@ protected:
   void InitializeSettings() override;
 
 private:
+  void UpdateContextPlaybackState();
+
   int m_videoStream;
   bool m_viewModeChanged = false;
+  bool m_contextHelpVisible = false;
+  std::string m_playbackSourceLabel;
+  std::string m_contextPlaybackStatus;
+  bool m_contextPlaybackStatusAvailable = false;
 };
