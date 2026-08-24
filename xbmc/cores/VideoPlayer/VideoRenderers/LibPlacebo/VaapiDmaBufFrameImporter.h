@@ -35,7 +35,7 @@ struct VaapiDmaBufExportResult
   ExternalImageDeviceDomainIdentity decodeDeviceDomain;
   std::unique_ptr<IImportedSourceLifetime> sourceLifetime;
 
-  // P2.1 diagnostic correlation only; callers that do not publish identity remain valid.
+  // Diagnostic correlation only; not structural import or ownership authority.
   ExternalImageExportIdentity exportIdentity;
 };
 

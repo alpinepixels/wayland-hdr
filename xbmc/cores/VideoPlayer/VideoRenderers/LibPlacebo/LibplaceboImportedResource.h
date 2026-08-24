@@ -363,9 +363,9 @@ struct LibplaceboSoftwareUploadDiagnostics
 
 /*!\brief Typed producer-storage lifetime retained beneath an imported bundle.
  *
- * This intentionally owns no pl_tex and exposes no platform object. A future
- * VAAPI implementation will keep its acquired decoded-resource reference here
- * until its importer completes exact physical resource retirement.
+ * This intentionally owns no pl_tex and exposes no producer/platform object.
+ * A producer-specific implementation may retain the decoded-resource reference
+ * required to keep its source storage valid until this lifetime is released.
  */
 class IImportedSourceLifetime
 {
