@@ -11,6 +11,7 @@
 
 #include <array>
 #include <chrono>
+#include <limits>
 #include <utility>
 
 #include <drm_fourcc.h>
@@ -73,14 +74,181 @@ void ReleasePicture(VAAPI::CVaapiRenderPicture& picture)
   picture.Release();
 }
 
-bool IsSupportedPacking(const VideoSourceLayout& layout, bool p010)
+int ToLibplaceboComponent(
+    KODI::VIDEO::VideoSourceComponentSemantic semantic)
 {
-  return layout.kind == VideoSourceLayoutKind::HARDWARE_PLANES && layout.decodedWidth != 0 &&
-         layout.decodedHeight != 0 && layout.planeCount == 2 &&
-         layout.sampleDepth == (p010 ? 10 : 8) && layout.storageDepth == (p010 ? 16 : 8) &&
-         layout.packing.sampleDepth == layout.sampleDepth &&
-         layout.packing.storageDepth == layout.storageDepth &&
-         layout.packing.bitShift == (p010 ? 6 : 0);
+  switch (semantic)
+  {
+    case KODI::VIDEO::VideoSourceComponentSemantic::LUMA:
+      return PL_CHANNEL_Y;
+
+    case KODI::VIDEO::VideoSourceComponentSemantic::CHROMA_BLUE:
+      return PL_CHANNEL_CB;
+
+    case KODI::VIDEO::VideoSourceComponentSemantic::CHROMA_RED:
+      return PL_CHANNEL_CR;
+
+    case KODI::VIDEO::VideoSourceComponentSemantic::RED:
+      return PL_CHANNEL_R;
+
+    case KODI::VIDEO::VideoSourceComponentSemantic::GREEN:
+      return PL_CHANNEL_G;
+
+    case KODI::VIDEO::VideoSourceComponentSemantic::BLUE:
+      return PL_CHANNEL_B;
+
+    case KODI::VIDEO::VideoSourceComponentSemantic::ALPHA:
+      return PL_CHANNEL_A;
+
+    default:
+      return PL_CHANNEL_NONE;
+  }
+}
+
+bool BuildSourcePlaneComponentMapping(
+    const KODI::VIDEO::VideoSourcePixelStructure& structure,
+    uint8_t planeIndex,
+    std::array<int, 4>& mapping)
+{
+  mapping.fill(PL_CHANNEL_NONE);
+
+  if (!structure.IsSpecified() ||
+      !structure.IsStructurallyValid() ||
+      planeIndex >= structure.planeCount)
+  {
+    return false;
+  }
+
+  const auto expectedComponents =
+      structure.planes[planeIndex].componentCount;
+
+  if (expectedComponents == 0 ||
+      expectedComponents > mapping.size())
+  {
+    return false;
+  }
+
+  std::size_t mappedComponents = 0;
+
+  for (uint8_t componentIndex = 0;
+       componentIndex < structure.componentCount;
+       ++componentIndex)
+  {
+    const auto& component =
+        structure.components[componentIndex];
+
+    if (component.planeIndex != planeIndex)
+      continue;
+
+    if (mappedComponents >= mapping.size())
+      return false;
+
+    const int channel =
+        ToLibplaceboComponent(component.semantic);
+
+    if (channel == PL_CHANNEL_NONE)
+      return false;
+
+    mapping[mappedComponents++] = channel;
+  }
+
+  return mappedComponents == expectedComponents;
+}
+
+uint32_t ExpectedSeparatedLayerDrmFormat(uint8_t componentCount,
+                                         uint8_t storageDepth)
+{
+  if (storageDepth == 8)
+  {
+    if (componentCount == 1)
+      return DRM_FORMAT_R8;
+
+    if (componentCount == 2)
+      return DRM_FORMAT_GR88;
+  }
+
+  if (storageDepth == 16)
+  {
+    if (componentCount == 1)
+      return DRM_FORMAT_R16;
+
+    if (componentCount == 2)
+      return DRM_FORMAT_GR1616;
+  }
+
+  return 0;
+}
+
+bool ResolvePlaneExtent(uint32_t fullExtent,
+                        uint8_t shift,
+                        uint32_t& planeExtent)
+{
+  if (fullExtent == 0 || shift >= 32)
+    return false;
+
+  const uint64_t divisor = uint64_t{1} << shift;
+  const uint64_t resolved =
+      (static_cast<uint64_t>(fullExtent) + divisor - 1) /
+      divisor;
+
+  if (resolved == 0 ||
+      resolved > std::numeric_limits<uint32_t>::max())
+  {
+    return false;
+  }
+
+  planeExtent = static_cast<uint32_t>(resolved);
+  return true;
+}
+
+bool IsQualifiedHardwareSourceLayout(
+    const VideoSourceLayout& layout)
+{
+  if (layout.kind != VideoSourceLayoutKind::HARDWARE_PLANES ||
+      !layout.IsStructurallyValid() ||
+      layout.decodedWidth == 0 ||
+      layout.decodedHeight == 0 ||
+      !layout.packing.IsStructurallyValid() ||
+      !layout.pixelStructure.IsSpecified() ||
+      !layout.pixelStructure.IsStructurallyValid() ||
+      layout.pixelStructure.planeCount != layout.planeCount ||
+      layout.pixelStructure.sampleDepth != layout.sampleDepth ||
+      layout.packing.sampleDepth != layout.sampleDepth ||
+      layout.packing.storageDepth != layout.storageDepth)
+  {
+    return false;
+  }
+
+  for (uint8_t plane = 0;
+       plane < layout.pixelStructure.planeCount;
+       ++plane)
+  {
+    const auto& sourcePlane =
+        layout.pixelStructure.planes[plane];
+
+    std::array<int, 4> mapping{};
+    uint32_t width = 0;
+    uint32_t height = 0;
+
+    if (!BuildSourcePlaneComponentMapping(
+            layout.pixelStructure, plane, mapping) ||
+        ExpectedSeparatedLayerDrmFormat(
+            sourcePlane.componentCount,
+            layout.packing.storageDepth) == 0 ||
+        !ResolvePlaneExtent(
+            layout.decodedWidth,
+            sourcePlane.widthShift,
+            width) ||
+        !ResolvePlaneExtent(
+            layout.decodedHeight,
+            sourcePlane.heightShift,
+            height))
+    {
+      return false;
+    }
+  }
+
+  return true;
 }
 
 VaapiDmaBufExportResult ExportFailure(LibplaceboOperationStatus status)
@@ -109,19 +277,41 @@ uint64_t CVaapiDmaBufExportAdapter::NextExportSequence()
 LibplaceboFrameImportAdmission CVaapiDmaBufExportAdapter::CanExport(
     const CVideoBuffer* buffer, const VideoSourceLayout& layout) const
 {
-  const auto* picture = dynamic_cast<const VAAPI::CVaapiRenderPicture*>(buffer);
+  const auto* picture =
+      dynamic_cast<const VAAPI::CVaapiRenderPicture*>(buffer);
+
   if (picture == nullptr)
     return LibplaceboFrameImportAdmission::UNSUPPORTED_SOURCE;
-  if (!picture->valid || picture->vadsp == nullptr ||
+
+  if (!picture->valid ||
+      picture->vadsp == nullptr ||
       picture->procPic.videoSurface == VA_INVALID_ID)
+  {
     return LibplaceboFrameImportAdmission::INVALID_REQUEST;
-  if (picture->procPic.fourcc == VA_FOURCC_NV12)
-    return IsSupportedPacking(layout, false) ? LibplaceboFrameImportAdmission::ACCEPTED
-                                             : LibplaceboFrameImportAdmission::UNSUPPORTED_SOURCE;
-  if (picture->procPic.fourcc == VA_FOURCC_P010)
-    return IsSupportedPacking(layout, true) ? LibplaceboFrameImportAdmission::ACCEPTED
-                                            : LibplaceboFrameImportAdmission::UNSUPPORTED_SOURCE;
-  return LibplaceboFrameImportAdmission::UNSUPPORTED_SOURCE;
+  }
+
+  if (!IsQualifiedHardwareSourceLayout(layout))
+    return LibplaceboFrameImportAdmission::UNSUPPORTED_SOURCE;
+
+  // FS3-B2 changes semantic authority, not runtime format admission.
+  // The fourcc remains transport identity only. P012/P016 and other
+  // VA formats are deliberately deferred until the downstream GPU
+  // DMA-BUF validator is generalized.
+  switch (picture->procPic.fourcc)
+  {
+    case VA_FOURCC_NV12:
+      return layout.pixelFormat == AV_PIX_FMT_NV12
+                 ? LibplaceboFrameImportAdmission::ACCEPTED
+                 : LibplaceboFrameImportAdmission::UNSUPPORTED_SOURCE;
+
+    case VA_FOURCC_P010:
+      return layout.pixelFormat == AV_PIX_FMT_P010
+                 ? LibplaceboFrameImportAdmission::ACCEPTED
+                 : LibplaceboFrameImportAdmission::UNSUPPORTED_SOURCE;
+
+    default:
+      return LibplaceboFrameImportAdmission::UNSUPPORTED_SOURCE;
+  }
 }
 
 VaapiDmaBufExportResult CVaapiDmaBufExportAdapter::Export(CVideoBuffer& buffer,
@@ -224,67 +414,170 @@ VaapiDmaBufExportResult CVaapiDmaBufExportAdapter::Export(CVideoBuffer& buffer,
               layer.pitch[0]);
   }
 
-  const bool p010 = picture->procPic.fourcc == VA_FOURCC_P010;
-  if (vaDescriptor.fourcc != static_cast<uint32_t>(picture->procPic.fourcc) ||
-      vaDescriptor.num_layers != 2)
+  const auto& sourceStructure =
+      layout.pixelStructure;
+
+  if (vaDescriptor.fourcc !=
+          static_cast<uint32_t>(picture->procPic.fourcc) ||
+      vaDescriptor.num_layers != sourceStructure.planeCount ||
+      vaDescriptor.num_layers >
+          std::size(vaDescriptor.layers))
   {
-    CLog::Log(LOGWARNING,
-              "STANDALONE-LIBPLACEBO VAAPI DMA-BUF rejected topology: expected fourcc={} "
-              "and two layers, got fourcc={} layers={}",
-              picture->procPic.fourcc, vaDescriptor.fourcc, vaDescriptor.num_layers);
-    return ExportFailure(LibplaceboOperationStatus::UNSUPPORTED_EXTERNAL_TOPOLOGY);
+    CLog::Log(
+        LOGWARNING,
+        "STANDALONE-LIBPLACEBO VAAPI DMA-BUF rejected topology: "
+        "transportFourcc={} exportedFourcc={} "
+        "sourcePlanes={} exportedLayers={}",
+        picture->procPic.fourcc,
+        vaDescriptor.fourcc,
+        sourceStructure.planeCount,
+        vaDescriptor.num_layers);
+
+    return ExportFailure(
+        LibplaceboOperationStatus::
+            UNSUPPORTED_EXTERNAL_TOPOLOGY);
   }
 
-  const std::array<uint32_t, 2> expectedFormats{p010 ? DRM_FORMAT_R16 : DRM_FORMAT_R8,
-                                                p010 ? DRM_FORMAT_GR1616 : DRM_FORMAT_GR88};
-  const std::array<uint32_t, 2> expectedWidths{layout.decodedWidth,
-                                               (layout.decodedWidth + 1U) / 2U};
-  const std::array<uint32_t, 2> expectedHeights{layout.decodedHeight,
-                                                (layout.decodedHeight + 1U) / 2U};
-  descriptor.layers.reserve(2);
-  for (uint32_t index = 0; index < 2; ++index)
+  descriptor.layers.reserve(sourceStructure.planeCount);
+
+  LibplaceboImportedResourceLayout importedLayout;
+  importedLayout.sourceLayoutKind =
+      VideoSourceLayoutKind::HARDWARE_PLANES;
+  importedLayout.decodedWidth = layout.decodedWidth;
+  importedLayout.decodedHeight = layout.decodedHeight;
+  importedLayout.sampleDepth =
+      layout.packing.sampleDepth;
+  importedLayout.storageDepth =
+      layout.packing.storageDepth;
+  importedLayout.bitShift =
+      layout.packing.bitShift;
+  importedLayout.planes.reserve(
+      sourceStructure.planeCount);
+
+  for (uint8_t index = 0;
+       index < sourceStructure.planeCount;
+       ++index)
   {
-    const auto& layer = vaDescriptor.layers[index];
-    if (layer.num_planes != 1 || layer.drm_format != expectedFormats[index] ||
-        layer.object_index[0] >= vaDescriptor.num_objects || layer.pitch[0] == 0)
+    const auto& sourcePlane =
+        sourceStructure.planes[index];
+
+    std::array<int, 4> componentMapping{};
+    uint32_t planeWidth = 0;
+    uint32_t planeHeight = 0;
+
+    const uint32_t expectedDrmFormat =
+        ExpectedSeparatedLayerDrmFormat(
+            sourcePlane.componentCount,
+            layout.packing.storageDepth);
+
+    if (expectedDrmFormat == 0 ||
+        !BuildSourcePlaneComponentMapping(
+            sourceStructure,
+            index,
+            componentMapping) ||
+        !ResolvePlaneExtent(
+            layout.decodedWidth,
+            sourcePlane.widthShift,
+            planeWidth) ||
+        !ResolvePlaneExtent(
+            layout.decodedHeight,
+            sourcePlane.heightShift,
+            planeHeight))
     {
-      CLog::Log(LOGWARNING,
-                "STANDALONE-LIBPLACEBO VAAPI DMA-BUF rejected layer={} expectedFormat={} "
-                "actualFormat={} planes={} object={} pitch={}",
-                index, expectedFormats[index], layer.drm_format, layer.num_planes,
-                layer.object_index[0], layer.pitch[0]);
-      return ExportFailure(LibplaceboOperationStatus::UNSUPPORTED_EXTERNAL_TOPOLOGY);
+      CLog::Log(
+          LOGWARNING,
+          "STANDALONE-LIBPLACEBO VAAPI DMA-BUF rejected "
+          "source plane topology plane={} components={} "
+          "widthShift={} heightShift={} storageDepth={}",
+          index,
+          sourcePlane.componentCount,
+          sourcePlane.widthShift,
+          sourcePlane.heightShift,
+          layout.packing.storageDepth);
+
+      return ExportFailure(
+          LibplaceboOperationStatus::
+              UNSUPPORTED_EXTERNAL_TOPOLOGY);
+    }
+
+    const auto& layer =
+        vaDescriptor.layers[index];
+
+    // VA_EXPORT_SURFACE_SEPARATE_LAYERS is physical descriptor
+    // truth. Each source plane must arrive as one separately
+    // importable DRM layer. DRM format/object/offset/pitch are
+    // retained exactly from the VA descriptor.
+    if (layer.num_planes != 1 ||
+        layer.drm_format != expectedDrmFormat ||
+        layer.object_index[0] >=
+            vaDescriptor.num_objects ||
+        layer.pitch[0] == 0)
+    {
+      CLog::Log(
+          LOGWARNING,
+          "STANDALONE-LIBPLACEBO VAAPI DMA-BUF rejected "
+          "layer={} expectedFormat={} actualFormat={} "
+          "planes={} object={} pitch={}",
+          index,
+          expectedDrmFormat,
+          layer.drm_format,
+          layer.num_planes,
+          layer.object_index[0],
+          layer.pitch[0]);
+
+      return ExportFailure(
+          LibplaceboOperationStatus::
+              UNSUPPORTED_EXTERNAL_TOPOLOGY);
     }
 
     ExternalImageLayerDescriptor exportedLayer;
     exportedLayer.planeIndex = index;
+
+    // Physical import facts: preserve exactly.
     exportedLayer.format = {layer.drm_format};
-    exportedLayer.objectIndex = layer.object_index[0];
+    exportedLayer.objectIndex =
+        layer.object_index[0];
     exportedLayer.offset = layer.offset[0];
     exportedLayer.stride = layer.pitch[0];
-    exportedLayer.width = expectedWidths[index];
-    exportedLayer.height = expectedHeights[index];
-    exportedLayer.componentCount = index == 0 ? 1 : 2;
-    exportedLayer.componentMapping = index == 0 ? Y_MAPPING : UV_MAPPING;
-    exportedLayer.sampleDepth = p010 ? 10 : 8;
-    exportedLayer.storageDepth = p010 ? 16 : 8;
-    exportedLayer.bitShift = p010 ? 6 : 0;
-    descriptor.layers.emplace_back(std::move(exportedLayer));
-  }
-  if (!descriptor.IsStructurallyValid())
-    return ExportFailure(LibplaceboOperationStatus::MALFORMED_EXTERNAL_DESCRIPTOR);
 
-  LibplaceboImportedResourceLayout importedLayout;
-  importedLayout.sourceLayoutKind = VideoSourceLayoutKind::HARDWARE_PLANES;
-  importedLayout.decodedWidth = layout.decodedWidth;
-  importedLayout.decodedHeight = layout.decodedHeight;
-  importedLayout.sampleDepth = p010 ? 10 : 8;
-  importedLayout.storageDepth = p010 ? 16 : 8;
-  importedLayout.bitShift = p010 ? 6 : 0;
-  importedLayout.planes = {{0, expectedWidths[0], expectedHeights[0], 1, Y_MAPPING},
-                           {1, expectedWidths[1], expectedHeights[1], 2, UV_MAPPING}};
+    // Semantic source facts: consume existing qualified truth.
+    exportedLayer.width = planeWidth;
+    exportedLayer.height = planeHeight;
+    exportedLayer.componentCount =
+        sourcePlane.componentCount;
+    exportedLayer.componentMapping =
+        componentMapping;
+    exportedLayer.sampleDepth =
+        layout.packing.sampleDepth;
+    exportedLayer.storageDepth =
+        layout.packing.storageDepth;
+    exportedLayer.bitShift =
+        layout.packing.bitShift;
+
+    descriptor.layers.emplace_back(
+        std::move(exportedLayer));
+
+    importedLayout.planes.push_back(
+        {index,
+         planeWidth,
+         planeHeight,
+         sourcePlane.componentCount,
+         componentMapping});
+  }
+
+  if (!descriptor.IsStructurallyValid())
+  {
+    return ExportFailure(
+        LibplaceboOperationStatus::
+            MALFORMED_EXTERNAL_DESCRIPTOR);
+  }
+
   if (!importedLayout.IsStructurallyValid())
-    return ExportFailure(LibplaceboOperationStatus::MALFORMED_EXTERNAL_DESCRIPTOR);
+  {
+    return ExportFailure(
+        LibplaceboOperationStatus::
+            MALFORMED_EXTERNAL_DESCRIPTOR);
+  }
 
   const ExternalImageDeviceDomainIdentity decodeDomain{picture->renderNodeDeviceIdentity};
   if (!decodeDomain.IsValid())

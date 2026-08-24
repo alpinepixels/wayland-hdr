@@ -141,17 +141,18 @@ LibplaceboImportedResourceLayout Layout(bool p010 = false)
 
 VideoSourceLayout VaapiLayout(bool p010 = false)
 {
-  VideoSourceLayout layout;
-  layout.kind = VideoSourceLayoutKind::HARDWARE_PLANES;
-  layout.decodedWidth = 16;
-  layout.decodedHeight = 8;
-  layout.planeCount = 2;
-  layout.sampleDepth = p010 ? 10 : 8;
-  layout.storageDepth = p010 ? 16 : 8;
-  layout.packing.sampleDepth = layout.sampleDepth;
-  layout.packing.storageDepth = layout.storageDepth;
-  layout.packing.bitShift = p010 ? 6 : 0;
-  return layout;
+  auto source =
+      KODI::VIDEO::BuildUnknownVideoSourceColorState(
+          16,
+          8,
+          16,
+          8,
+          p010 ? AV_PIX_FMT_P010 : AV_PIX_FMT_NV12);
+
+  source.layout.kind =
+      VideoSourceLayoutKind::HARDWARE_PLANES;
+
+  return source.layout;
 }
 
 void ConfigureVaapiDescriptor(bool p010 = false, bool sharedObject = true)
@@ -470,6 +471,201 @@ TEST_F(VaapiDmaBufFrameImporterTest,
   EXPECT_FALSE(layout.pixelStructure.IsSpecified());
   EXPECT_EQ(layout.pixelFormat, AV_PIX_FMT_P010);
   EXPECT_EQ(layout.packing.bitShift, 6);
+}
+
+TEST_F(
+    VaapiDmaBufFrameImporterTest,
+    AdapterDerivesLayerSemanticsFromQualifiedSourceTopology)
+{
+  for (const bool p010 : {false, true})
+  {
+    ConfigureVaapiDescriptor(p010, false);
+
+    VAAPI::CVaapiRenderPicture picture{8};
+    ConfigureVaapiPicture(picture, p010);
+
+    const VideoSourceLayout layout =
+        VaapiLayout(p010);
+
+    ASSERT_TRUE(layout.IsStructurallyValid());
+    ASSERT_TRUE(layout.packing.IsStructurallyValid());
+    ASSERT_TRUE(layout.pixelStructure.IsSpecified());
+    ASSERT_TRUE(
+        layout.pixelStructure.IsStructurallyValid());
+
+    CVaapiDmaBufExportAdapter adapter{VaapiApi()};
+
+    auto result =
+        adapter.Export(picture, layout);
+
+    ASSERT_EQ(
+        result.status,
+        LibplaceboOperationStatus::SUCCESS);
+
+    ASSERT_TRUE(result.descriptor.has_value());
+    ASSERT_TRUE(result.layout.has_value());
+
+    ASSERT_EQ(
+        result.descriptor->layers.size(),
+        layout.pixelStructure.planeCount);
+
+    ASSERT_EQ(
+        result.layout->planes.size(),
+        layout.pixelStructure.planeCount);
+
+    EXPECT_EQ(
+        result.layout->sampleDepth,
+        layout.packing.sampleDepth);
+    EXPECT_EQ(
+        result.layout->storageDepth,
+        layout.packing.storageDepth);
+    EXPECT_EQ(
+        result.layout->bitShift,
+        layout.packing.bitShift);
+
+    for (uint8_t plane = 0;
+         plane < layout.pixelStructure.planeCount;
+         ++plane)
+    {
+      const auto& sourcePlane =
+          layout.pixelStructure.planes[plane];
+
+      const uint32_t width =
+          (layout.decodedWidth +
+           (uint32_t{1} << sourcePlane.widthShift) -
+           1U) >>
+          sourcePlane.widthShift;
+
+      const uint32_t height =
+          (layout.decodedHeight +
+           (uint32_t{1} << sourcePlane.heightShift) -
+           1U) >>
+          sourcePlane.heightShift;
+
+      const auto& external =
+          result.descriptor->layers[plane];
+
+      const auto& imported =
+          result.layout->planes[plane];
+
+      EXPECT_EQ(external.planeIndex, plane);
+      EXPECT_EQ(
+          external.width,
+          width);
+      EXPECT_EQ(
+          external.height,
+          height);
+      EXPECT_EQ(
+          external.componentCount,
+          sourcePlane.componentCount);
+
+      EXPECT_EQ(
+          external.sampleDepth,
+          layout.packing.sampleDepth);
+      EXPECT_EQ(
+          external.storageDepth,
+          layout.packing.storageDepth);
+      EXPECT_EQ(
+          external.bitShift,
+          layout.packing.bitShift);
+
+      EXPECT_EQ(imported.planeIndex, plane);
+      EXPECT_EQ(imported.width, width);
+      EXPECT_EQ(imported.height, height);
+      EXPECT_EQ(
+          imported.componentCount,
+          sourcePlane.componentCount);
+
+      EXPECT_EQ(
+          imported.componentMapping,
+          external.componentMapping);
+    }
+
+    // Current NV12/P0xx source topology is Y + interleaved CbCr.
+    ASSERT_EQ(result.descriptor->layers.size(), 2U);
+
+    EXPECT_EQ(
+        result.descriptor->layers[0]
+            .componentMapping[0],
+        PL_CHANNEL_Y);
+
+    EXPECT_EQ(
+        result.descriptor->layers[1]
+            .componentMapping[0],
+        PL_CHANNEL_CB);
+
+    EXPECT_EQ(
+        result.descriptor->layers[1]
+            .componentMapping[1],
+        PL_CHANNEL_CR);
+
+    // Physical DRM facts remain sourced from VA export.
+    EXPECT_EQ(
+        result.descriptor->layers[0].format.value,
+        g_vaapi.descriptor.layers[0].drm_format);
+
+    EXPECT_EQ(
+        result.descriptor->layers[1].format.value,
+        g_vaapi.descriptor.layers[1].drm_format);
+
+    EXPECT_EQ(
+        result.descriptor->layers[0].objectIndex,
+        g_vaapi.descriptor.layers[0]
+            .object_index[0]);
+
+    EXPECT_EQ(
+        result.descriptor->layers[1].objectIndex,
+        g_vaapi.descriptor.layers[1]
+            .object_index[0]);
+
+    EXPECT_EQ(
+        result.descriptor->layers[0].offset,
+        g_vaapi.descriptor.layers[0].offset[0]);
+
+    EXPECT_EQ(
+        result.descriptor->layers[1].stride,
+        g_vaapi.descriptor.layers[1].pitch[0]);
+  }
+}
+
+TEST_F(
+    VaapiDmaBufFrameImporterTest,
+    AdapterRejectsMissingQualifiedSourceTopologyBeforeExport)
+{
+  VAAPI::CVaapiRenderPicture picture{8};
+  ConfigureVaapiPicture(picture);
+
+  VideoSourceLayout layout =
+      VaapiLayout();
+
+  ASSERT_TRUE(layout.pixelStructure.IsSpecified());
+
+  layout.pixelStructure = {};
+
+  CVaapiDmaBufExportAdapter adapter{VaapiApi()};
+
+  EXPECT_EQ(
+      adapter.CanExport(&picture, layout),
+      LibplaceboFrameImportAdmission::
+          UNSUPPORTED_SOURCE);
+
+  g_events.clear();
+
+  const auto result =
+      adapter.Export(picture, layout);
+
+  EXPECT_EQ(
+      result.status,
+      LibplaceboOperationStatus::
+          UNSUPPORTED_SOURCE_RESOURCE);
+
+  EXPECT_FALSE(result.descriptor.has_value());
+  EXPECT_FALSE(result.layout.has_value());
+  EXPECT_FALSE(result.sourceLifetime);
+
+  // Admission failed before taking surface lifetime or asking VA
+  // for a physical export descriptor.
+  EXPECT_TRUE(g_events.empty());
 }
 
 TEST_F(VaapiDmaBufFrameImporterTest,
