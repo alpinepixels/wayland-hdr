@@ -2638,6 +2638,15 @@ bool CRenderManager::PreInit()
       return false;
   }
 
+  // Decoder pixel-format negotiation happens before video Configure(). Publish
+  // the pre-init renderer's context-free capabilities now so ProcessInfo can
+  // use renderer truth instead of a stale platform format table.
+  CBaseRenderer* const preInitRenderer = m_pRenderer;
+  lock.unlock();
+  CRenderInfo preInitInfo = preInitRenderer->GetRenderInfo();
+  m_playerPort->UpdateRenderInfo(preInitInfo);
+  lock.lock();
+
   UpdateLatencyTweak();
 
   m_QueueSize = 2;

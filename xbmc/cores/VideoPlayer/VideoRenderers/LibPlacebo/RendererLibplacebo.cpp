@@ -2744,6 +2744,11 @@ CRenderInfo CRendererLibplacebo::GetRenderInfo()
   info.max_past_frames = 0;
   info.max_future_frames = 0;
 
+  // Decoder negotiation occurs before the standalone OpenGL/libplacebo GPU
+  // exists. Publish only context-free mapper capability here; exact GPU plane
+  // support remains a later pl_plane_find_fmt() qualification.
+  info.formats = KODI::VIDEO::LIBPLACEBO::GetMapperQualifiedSoftwareFormats();
+
   return info;
 }
 

@@ -360,13 +360,24 @@ CVideoBufferManager& CProcessInfo::GetVideoBufferManager()
 
 std::vector<AVPixelFormat> CProcessInfo::GetPixFormats()
 {
-  std::unique_lock lock(m_videoCodecSection);
-
-  if (m_pixFormats.empty())
+  // Explicit codec-side overrides retain highest precedence.
   {
-    return GetRenderFormats();
+    std::unique_lock lock(m_videoCodecSection);
+    if (!m_pixFormats.empty())
+      return m_pixFormats;
   }
-  return m_pixFormats;
+
+  // Prefer capability published by the selected pre-init renderer. Keep this
+  // observation under the renderer lock and never nest it with the codec lock.
+  {
+    std::unique_lock lock(m_renderSection);
+    if (!m_renderInfo.formats.empty())
+      return m_renderInfo.formats;
+  }
+
+  // Compatibility path for renderers/platforms that do not yet publish their
+  // own format capability.
+  return GetRenderFormats();
 }
 
 void CProcessInfo::SetPixFormats(std::vector<AVPixelFormat> &formats)

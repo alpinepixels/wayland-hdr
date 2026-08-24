@@ -626,3 +626,64 @@ TEST_F(SoftwareFrameImporterTest, RepeatedImportedRetirementDoesNotDoubleDestroy
             RendererSlotTransitionStatus::STALE_SLOT);
   EXPECT_EQ(g_upload.destroyCalls, 1);
 }
+
+
+// FORMAT-NEGOTIATION-01 mapper capability tests
+
+TEST(TestSoftwareFrameImporterCapability, DescribesPlanar422And444StorageExactly)
+{
+  const auto yuv422p10 =
+      KODI::VIDEO::LIBPLACEBO::DescribeSoftwareFormatCapability(AV_PIX_FMT_YUV422P10);
+  ASSERT_TRUE(yuv422p10.has_value());
+  EXPECT_EQ(yuv422p10->pixelFormat, AV_PIX_FMT_YUV422P10);
+  EXPECT_EQ(yuv422p10->planeCount, 3);
+  EXPECT_EQ(yuv422p10->sampleDepth, 10);
+  EXPECT_EQ(yuv422p10->storageDepth, 16);
+  EXPECT_EQ(yuv422p10->bitShift, 0);
+
+  const auto yuv444p12 =
+      KODI::VIDEO::LIBPLACEBO::DescribeSoftwareFormatCapability(AV_PIX_FMT_YUV444P12);
+  ASSERT_TRUE(yuv444p12.has_value());
+  EXPECT_EQ(yuv444p12->pixelFormat, AV_PIX_FMT_YUV444P12);
+  EXPECT_EQ(yuv444p12->planeCount, 3);
+  EXPECT_EQ(yuv444p12->sampleDepth, 12);
+  EXPECT_EQ(yuv444p12->storageDepth, 16);
+  EXPECT_EQ(yuv444p12->bitShift, 0);
+}
+
+TEST(TestSoftwareFrameImporterCapability, RejectsHardwareTransportAsSoftwareCapability)
+{
+  EXPECT_FALSE(
+      KODI::VIDEO::LIBPLACEBO::DescribeSoftwareFormatCapability(AV_PIX_FMT_VAAPI).has_value());
+  EXPECT_FALSE(
+      KODI::VIDEO::LIBPLACEBO::DescribeSoftwareFormatCapability(AV_PIX_FMT_NONE).has_value());
+}
+
+TEST(TestSoftwareFrameImporterCapability, AdvertisesMapperQualifiedPlanar422And444Candidates)
+{
+  const auto formats = KODI::VIDEO::LIBPLACEBO::GetMapperQualifiedSoftwareFormats();
+
+  const auto contains = [&formats](AVPixelFormat expected)
+  {
+    for (const AVPixelFormat format : formats)
+    {
+      if (format == expected)
+        return true;
+    }
+    return false;
+  };
+
+  // Existing baseline remains represented.
+  EXPECT_TRUE(contains(AV_PIX_FMT_YUV420P));
+  EXPECT_TRUE(contains(AV_PIX_FMT_YUV420P10));
+  EXPECT_TRUE(contains(AV_PIX_FMT_YUV420P12));
+
+  // Newly reachable planar families.
+  EXPECT_TRUE(contains(AV_PIX_FMT_YUV422P));
+  EXPECT_TRUE(contains(AV_PIX_FMT_YUV422P10));
+  EXPECT_TRUE(contains(AV_PIX_FMT_YUV422P12));
+
+  EXPECT_TRUE(contains(AV_PIX_FMT_YUV444P));
+  EXPECT_TRUE(contains(AV_PIX_FMT_YUV444P10));
+  EXPECT_TRUE(contains(AV_PIX_FMT_YUV444P12));
+}

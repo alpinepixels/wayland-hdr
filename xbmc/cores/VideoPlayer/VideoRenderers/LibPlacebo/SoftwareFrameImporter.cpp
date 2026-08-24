@@ -120,26 +120,11 @@ std::optional<KODI::VIDEO::VideoSourceLayout> SecondaryLayout(
     return std::nullopt;
 
   const auto format = static_cast<AVPixelFormat>(frame->format);
-  const AVPixFmtDescriptor* descriptor = av_pix_fmt_desc_get(format);
-  const int planes = av_pix_fmt_count_planes(format);
-  if (descriptor == nullptr || (descriptor->flags & AV_PIX_FMT_FLAG_HWACCEL) || planes <= 0 ||
-      planes > YuvImage::MAX_PLANES)
-  {
+  const auto capability = DescribeSoftwareFormatCapability(format);
+  if (!capability)
     return std::nullopt;
-  }
 
   KODI::VIDEO::VideoSourceLayout layout;
-  std::array<pl_plane_data, 4> mappedPlanes{};
-  pl_bit_encoding bitEncoding{};
-  if (pl_plane_data_from_pixfmt(mappedPlanes.data(), &bitEncoding, format) != planes ||
-      bitEncoding.sample_depth <= 0 || bitEncoding.color_depth <= 0 || bitEncoding.bit_shift < 0 ||
-      bitEncoding.sample_depth > std::numeric_limits<uint8_t>::max() ||
-      bitEncoding.color_depth > std::numeric_limits<uint8_t>::max() ||
-      bitEncoding.bit_shift > std::numeric_limits<uint8_t>::max())
-  {
-    return std::nullopt;
-  }
-
   layout.kind = KODI::VIDEO::VideoSourceLayoutKind::SOFTWARE_PLANES;
   layout.pixelFormat = format;
   layout.decodedWidth = static_cast<uint32_t>(frame->width);
@@ -148,18 +133,17 @@ std::optional<KODI::VIDEO::VideoSourceLayout> SecondaryLayout(
   layout.visibleHeight = layout.decodedHeight;
   layout.codedWidth = layout.decodedWidth;
   layout.codedHeight = layout.decodedHeight;
-  layout.planeCount = static_cast<uint8_t>(planes);
+  layout.planeCount = capability->planeCount;
   // libplacebo's mapper is authoritative for the upload representation. In
   // particular, FFmpeg's planar yuv420p10le has a component depth of 10 but
   // stores each sample in a 16-bit container. Deriving storage depth from
   // depth + shift would publish 10 and reject the mapper's correct 16/10/0
   // encoding before any plane is uploaded.
-  layout.sampleDepth = static_cast<uint8_t>(bitEncoding.color_depth);
-  layout.storageDepth = static_cast<uint8_t>(bitEncoding.sample_depth);
-  layout.packing = {layout.sampleDepth, layout.storageDepth,
-                    static_cast<uint8_t>(bitEncoding.bit_shift),
-                    bitEncoding.bit_shift == 0 ? KODI::VIDEO::VideoSamplePacking::LSB_ALIGNED
-                                                : KODI::VIDEO::VideoSamplePacking::MSB_ALIGNED};
+  layout.sampleDepth = capability->sampleDepth;
+  layout.storageDepth = capability->storageDepth;
+  layout.packing = {layout.sampleDepth, layout.storageDepth, capability->bitShift,
+                    capability->bitShift == 0 ? KODI::VIDEO::VideoSamplePacking::LSB_ALIGNED
+                                               : KODI::VIDEO::VideoSamplePacking::MSB_ALIGNED};
   return layout.IsStructurallyValid() ? std::optional{layout} : std::nullopt;
 }
 
@@ -354,6 +338,85 @@ LibplaceboUploadApi DefaultLibplaceboUploadApi()
 {
   return {pl_plane_find_fmt, pl_upload_plane, pl_tex_destroy};
 }
+
+
+std::optional<LibplaceboSoftwareFormatCapability> DescribeSoftwareFormatCapability(
+    AVPixelFormat format)
+{
+  const AVPixFmtDescriptor* descriptor = av_pix_fmt_desc_get(format);
+  const int planes = av_pix_fmt_count_planes(format);
+
+  if (descriptor == nullptr || (descriptor->flags & AV_PIX_FMT_FLAG_HWACCEL) || planes <= 0 ||
+      planes > YuvImage::MAX_PLANES)
+  {
+    return std::nullopt;
+  }
+
+  std::array<pl_plane_data, 4> mappedPlanes{};
+  pl_bit_encoding bitEncoding{};
+
+  if (pl_plane_data_from_pixfmt(mappedPlanes.data(), &bitEncoding, format) != planes ||
+      bitEncoding.sample_depth <= 0 || bitEncoding.color_depth <= 0 || bitEncoding.bit_shift < 0 ||
+      bitEncoding.sample_depth > std::numeric_limits<uint8_t>::max() ||
+      bitEncoding.color_depth > std::numeric_limits<uint8_t>::max() ||
+      bitEncoding.bit_shift > std::numeric_limits<uint8_t>::max())
+  {
+    return std::nullopt;
+  }
+
+  return LibplaceboSoftwareFormatCapability{
+      format,
+      static_cast<uint8_t>(planes),
+      static_cast<uint8_t>(bitEncoding.color_depth),
+      static_cast<uint8_t>(bitEncoding.sample_depth),
+      static_cast<uint8_t>(bitEncoding.bit_shift)};
+}
+
+std::vector<AVPixelFormat> GetMapperQualifiedSoftwareFormats()
+{
+  // This array is deliberately a candidate corpus, not a capability table.
+  // Legacy Linux renderers establish that these families are meaningful Kodi
+  // inputs; libplacebo's mapper remains the authority for standalone
+  // advertisement.
+  static constexpr std::array candidates{
+      AV_PIX_FMT_YUV420P,
+      AV_PIX_FMT_YUV420P9,
+      AV_PIX_FMT_YUV420P10,
+      AV_PIX_FMT_YUV420P12,
+      AV_PIX_FMT_YUV420P14,
+      AV_PIX_FMT_YUV420P16,
+
+      AV_PIX_FMT_YUV422P,
+      AV_PIX_FMT_YUV422P9,
+      AV_PIX_FMT_YUV422P10,
+      AV_PIX_FMT_YUV422P12,
+      AV_PIX_FMT_YUV422P14,
+      AV_PIX_FMT_YUV422P16,
+
+      AV_PIX_FMT_YUV444P,
+      AV_PIX_FMT_YUV444P9,
+      AV_PIX_FMT_YUV444P10,
+      AV_PIX_FMT_YUV444P12,
+      AV_PIX_FMT_YUV444P14,
+      AV_PIX_FMT_YUV444P16,
+
+      AV_PIX_FMT_NV12,
+      AV_PIX_FMT_YUYV422,
+      AV_PIX_FMT_UYVY422,
+  };
+
+  std::vector<AVPixelFormat> formats;
+  formats.reserve(candidates.size());
+
+  for (const AVPixelFormat format : candidates)
+  {
+    if (DescribeSoftwareFormatCapability(format))
+      formats.push_back(format);
+  }
+
+  return formats;
+}
+
 
 CSoftwareFrameImporter::CSoftwareFrameImporter(LibplaceboUploadApi api) : m_api(api)
 {

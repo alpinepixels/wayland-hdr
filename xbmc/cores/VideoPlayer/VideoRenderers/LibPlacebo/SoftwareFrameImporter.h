@@ -9,6 +9,10 @@
 
 #include <libplacebo/utils/upload.h>
 
+#include <cstdint>
+#include <optional>
+#include <vector>
+
 namespace KODI::VIDEO::LIBPLACEBO
 {
 
@@ -24,6 +28,41 @@ struct LibplaceboUploadApi
 };
 
 [[nodiscard]] LibplaceboUploadApi DefaultLibplaceboUploadApi();
+
+
+/*!
+ * \brief Context-free software pixel-format capability proven by libplacebo's
+ * FFmpeg pixel mapper.
+ *
+ * This describes source storage semantics only. It does not imply that a
+ * particular pl_gpu can allocate/upload the required plane formats.
+ */
+struct LibplaceboSoftwareFormatCapability
+{
+  AVPixelFormat pixelFormat{AV_PIX_FMT_NONE};
+  uint8_t planeCount{};
+  uint8_t sampleDepth{};
+  uint8_t storageDepth{};
+  uint8_t bitShift{};
+};
+
+/*!
+ * \brief Describe one software AVPixelFormat using libplacebo's mapper.
+ *
+ * Hardware transport formats and formats whose plane/storage representation
+ * cannot be expressed exactly are rejected.
+ */
+[[nodiscard]] std::optional<LibplaceboSoftwareFormatCapability>
+DescribeSoftwareFormatCapability(AVPixelFormat format);
+
+/*!
+ * \brief Return the bounded Kodi/Linux candidate corpus intersected with
+ * formats libplacebo's context-free mapper can describe exactly.
+ *
+ * The corpus is a discovery bound, not capability authority. A format is
+ * returned only when DescribeSoftwareFormatCapability() proves it.
+ */
+[[nodiscard]] std::vector<AVPixelFormat> GetMapperQualifiedSoftwareFormats();
 
 class CSoftwareFrameImporter final : public ILibplaceboFrameImporter
 {
