@@ -1727,30 +1727,41 @@ void CVaapiRenderPicture::GetStrides(int(&strides)[YuvImage::MAX_PLANES])
 
 bool CVaapiRenderPicture::QualifySourceLayoutForSurface()
 {
-  auto& layout = DVDPic.sourceColorState.layout;
-  layout.kind = KODI::VIDEO::VideoSourceLayoutKind::HARDWARE_PLANES;
+  const auto& layout = DVDPic.sourceColorState.layout;
 
+  // The decoded source state is authoritative. FFmpeg has already resolved
+  // the hardware wrapper to its underlying software/resource format and
+  // attached descriptor-qualified source topology before this output handoff.
+  //
+  // This function deliberately does not rewrite pixel format, plane count,
+  // packing or component topology from the VA surface fourcc. The native
+  // surface identity is transport evidence used only for consistency.
+  if (layout.kind != KODI::VIDEO::VideoSourceLayoutKind::HARDWARE_PLANES ||
+      !layout.IsStructurallyValid() ||
+      !layout.pixelStructure.IsSpecified() ||
+      !layout.pixelStructure.IsStructurallyValid() ||
+      layout.pixelStructure.planeCount != layout.planeCount ||
+      layout.pixelStructure.sampleDepth != layout.sampleDepth ||
+      layout.packing.sampleDepth != layout.sampleDepth ||
+      layout.packing.storageDepth != layout.storageDepth)
+  {
+    return false;
+  }
+
+  // Current standalone VAAPI admission remains intentionally unchanged in
+  // FS3-B1. These branches identify the native transport format only; they
+  // no longer infer source packing or topology.
   switch (procPic.fourcc)
   {
     case VA_FOURCC_NV12:
-      layout.pixelFormat = AV_PIX_FMT_NV12;
-      layout.planeCount = 2;
-      layout.sampleDepth = 8;
-      layout.storageDepth = 8;
-      layout.packing = {8, 8, 0, KODI::VIDEO::VideoSamplePacking::LSB_ALIGNED};
-      break;
+      return layout.pixelFormat == AV_PIX_FMT_NV12;
+
     case VA_FOURCC_P010:
-      layout.pixelFormat = AV_PIX_FMT_P010;
-      layout.planeCount = 2;
-      layout.sampleDepth = 10;
-      layout.storageDepth = 16;
-      layout.packing = {10, 16, 6, KODI::VIDEO::VideoSamplePacking::MSB_ALIGNED};
-      break;
+      return layout.pixelFormat == AV_PIX_FMT_P010;
+
     default:
       return false;
   }
-
-  return layout.IsStructurallyValid();
 }
 
 //-----------------------------------------------------------------------------

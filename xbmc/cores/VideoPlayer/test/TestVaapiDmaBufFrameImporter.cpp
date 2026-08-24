@@ -6,6 +6,7 @@
 #include "cores/VideoPlayer/Buffers/VideoBuffer.h"
 #include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h"
 #include "cores/VideoPlayer/DVDCodecs/Video/VAAPI.h"
+#include "cores/VideoPlayer/DVDCodecs/Video/VideoColorStateFFmpeg.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/VaapiDmaBufExportAdapter.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/VaapiDmaBufFrameImporter.h"
 
@@ -224,15 +225,23 @@ void ConfigureVaapiPicture(VAAPI::CVaapiRenderPicture& picture, bool p010 = fals
   picture.renderNodeDeviceIdentity = 19;
 }
 
-void ConfigureSurfaceLayoutForQualification(VAAPI::CVaapiRenderPicture& picture)
+void ConfigureSurfaceLayoutForQualification(VAAPI::CVaapiRenderPicture& picture,
+                                            AVPixelFormat format)
 {
-  auto& layout = picture.DVDPic.sourceColorState.layout;
-  layout.decodedWidth = 16;
-  layout.decodedHeight = 8;
-  layout.visibleWidth = 16;
-  layout.visibleHeight = 8;
-  layout.codedWidth = 16;
-  layout.codedHeight = 8;
+  auto source = KODI::VIDEO::BuildUnknownVideoSourceColorState(
+      16, 8, 16, 8, format);
+
+  ASSERT_TRUE(source.IsStructurallyValid());
+
+  // The FFmpeg production path marks this same descriptor-qualified resource
+  // as HARDWARE_PLANES because the decoded AVFrame itself is AV_PIX_FMT_VAAPI.
+  source.layout.kind = VideoSourceLayoutKind::HARDWARE_PLANES;
+
+  ASSERT_TRUE(source.IsStructurallyValid());
+  ASSERT_TRUE(source.layout.pixelStructure.IsSpecified());
+  ASSERT_TRUE(source.layout.pixelStructure.IsStructurallyValid());
+
+  picture.DVDPic.sourceColorState = source;
 }
 
 class CExporter final : public IVaapiDmaBufExportAdapter
@@ -367,24 +376,100 @@ TEST_F(VaapiDmaBufFrameImporterTest, UnsupportedSourceRejectsBeforeExport)
 }
 
 TEST_F(VaapiDmaBufFrameImporterTest,
-       NativeP010SurfacePublishesTwoLayerMsbAlignedSourceLayout)
+       NativeP010SurfaceValidatesQualifiedSourceLayoutWithoutMutation)
 {
   VAAPI::CVaapiRenderPicture picture{8};
   ConfigureVaapiPicture(picture, true);
-  ConfigureSurfaceLayoutForQualification(picture);
+  ConfigureSurfaceLayoutForQualification(picture, AV_PIX_FMT_P010);
+
+  const VideoSourceLayout before =
+      picture.DVDPic.sourceColorState.layout;
 
   ASSERT_TRUE(picture.QualifySourceLayoutForSurface());
-  const auto& layout = picture.DVDPic.sourceColorState.layout;
+
+  const auto& layout =
+      picture.DVDPic.sourceColorState.layout;
+
+  // Qualifying the VA transport must not manufacture or rewrite source truth.
+  EXPECT_TRUE(KODI::VIDEO::HasSameSourceLayout(before, layout));
+
   EXPECT_EQ(layout.kind, VideoSourceLayoutKind::HARDWARE_PLANES);
   EXPECT_EQ(layout.pixelFormat, AV_PIX_FMT_P010);
   EXPECT_EQ(layout.planeCount, 2);
   EXPECT_EQ(layout.sampleDepth, 10);
   EXPECT_EQ(layout.storageDepth, 16);
+  EXPECT_EQ(layout.packing.sampleDepth, 10);
+  EXPECT_EQ(layout.packing.storageDepth, 16);
   EXPECT_EQ(layout.packing.bitShift, 6);
-  EXPECT_EQ(layout.packing.alignment, VideoSamplePacking::MSB_ALIGNED);
+  EXPECT_EQ(layout.packing.alignment,
+            VideoSamplePacking::MSB_ALIGNED);
+
+  ASSERT_TRUE(layout.pixelStructure.IsSpecified());
+  EXPECT_EQ(layout.pixelStructure.planeCount, 2);
+  EXPECT_EQ(layout.pixelStructure.sampleDepth, 10);
+  EXPECT_TRUE(layout.pixelStructure.chromaSubsampling.applicable);
+  EXPECT_EQ(layout.pixelStructure.chromaSubsampling.widthShift, 1);
+  EXPECT_EQ(layout.pixelStructure.chromaSubsampling.heightShift, 1);
 
   CVaapiDmaBufExportAdapter adapter{VaapiApi()};
-  EXPECT_EQ(adapter.CanExport(&picture, layout), LibplaceboFrameImportAdmission::ACCEPTED);
+  EXPECT_EQ(adapter.CanExport(&picture, layout),
+            LibplaceboFrameImportAdmission::ACCEPTED);
+}
+
+TEST_F(VaapiDmaBufFrameImporterTest,
+       NativeSurfaceFormatMismatchFailsWithoutRewritingSourceLayout)
+{
+  VAAPI::CVaapiRenderPicture picture{8};
+
+  // Physical VA transport says P010...
+  ConfigureVaapiPicture(picture, true);
+
+  // ...while decoded source truth says NV12.
+  ConfigureSurfaceLayoutForQualification(picture, AV_PIX_FMT_NV12);
+
+  const VideoSourceLayout before =
+      picture.DVDPic.sourceColorState.layout;
+
+  EXPECT_FALSE(picture.QualifySourceLayoutForSurface());
+
+  const auto& layout =
+      picture.DVDPic.sourceColorState.layout;
+
+  // Rejection observes the mismatch; it must not "repair" it by replacing
+  // source facts with values inferred from procPic.fourcc.
+  EXPECT_TRUE(KODI::VIDEO::HasSameSourceLayout(before, layout));
+
+  EXPECT_EQ(layout.pixelFormat, AV_PIX_FMT_NV12);
+  EXPECT_EQ(layout.sampleDepth, 8);
+  EXPECT_EQ(layout.storageDepth, 8);
+  EXPECT_EQ(layout.packing.bitShift, 0);
+
+  CVaapiDmaBufExportAdapter adapter{VaapiApi()};
+  EXPECT_EQ(adapter.CanExport(&picture, layout),
+            LibplaceboFrameImportAdmission::UNSUPPORTED_SOURCE);
+}
+
+TEST_F(VaapiDmaBufFrameImporterTest,
+       MissingQualifiedSourceTopologyFailsWithoutMutation)
+{
+  VAAPI::CVaapiRenderPicture picture{8};
+  ConfigureVaapiPicture(picture, true);
+  ConfigureSurfaceLayoutForQualification(picture, AV_PIX_FMT_P010);
+
+  picture.DVDPic.sourceColorState.layout.pixelStructure = {};
+
+  const VideoSourceLayout before =
+      picture.DVDPic.sourceColorState.layout;
+
+  EXPECT_FALSE(picture.QualifySourceLayoutForSurface());
+
+  const auto& layout =
+      picture.DVDPic.sourceColorState.layout;
+
+  EXPECT_TRUE(KODI::VIDEO::HasSameSourceLayout(before, layout));
+  EXPECT_FALSE(layout.pixelStructure.IsSpecified());
+  EXPECT_EQ(layout.pixelFormat, AV_PIX_FMT_P010);
+  EXPECT_EQ(layout.packing.bitShift, 6);
 }
 
 TEST_F(VaapiDmaBufFrameImporterTest,

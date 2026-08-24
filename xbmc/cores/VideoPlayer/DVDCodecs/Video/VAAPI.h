@@ -267,13 +267,13 @@ public:
   void GetPlanes(uint8_t*(&planes)[YuvImage::MAX_PLANES]) override;
   void GetStrides(int(&strides)[YuvImage::MAX_PLANES]) override;
 
-  /*!\brief Publish the native NV12/P010 sampling layout selected for this surface.
+  /*!\brief Validate the native VA surface identity against decoded source truth.
    *
-   * FFmpeg's software-format metadata describes the decoded samples, while
-   * the VAAPI output owns the actual render surface.  The standalone DMA-BUF
-   * importer samples that surface as two native layers, so retain the exact
-   * physical packing here at the decoder/output handoff.  Other VA formats
-   * deliberately remain outside the first-scope standalone import matrix.
+   * FFmpeg's underlying software/resource format and descriptor-qualified
+   * pixel structure are already present in DVDPic.sourceColorState before
+   * this output handoff. The VA surface fourcc is transport evidence only:
+   * this check must never reconstruct or overwrite semantic source layout,
+   * packing, chroma or component facts.
    */
   [[nodiscard]] bool QualifySourceLayoutForSurface();
 
