@@ -6,10 +6,12 @@
  *  See LICENSES/README.md for more information.
  */
 
+#include <array>
 #include <type_traits>
 #include "ServiceBroker.h"
 #include "cores/VideoPlayer/VideoRenderers/HwDecRender/DRMPRIMEFlush.h"
 #include "cores/VideoPlayer/VideoPlayer.h"
+#include "cores/VideoPlayer/VideoRenderers/RendererFallbackPolicy.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderManager.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderFlushTransaction.h"
 #include "windowing/WinSystem.h"
@@ -13620,4 +13622,539 @@ TEST(TestRenderManagerLiveness, PreparationHealthIsReadOnlyForwardedFromPlatform
   EXPECT_EQ(snapshot.dispatcherProgressSequence, 7U);
   EXPECT_TRUE(snapshot.operations.empty());
   manager.SetOutputImageDescriptionPreparationPlatform({});
+}
+
+
+namespace
+{
+
+RendererFallbackPolicyInput MakeFallbackPolicyInput(
+    RendererRouteFailureReason routeFailure,
+    RendererRealizationRouteKind routeKind,
+    RendererRealizationResourceRole resourceRole,
+    KODI::VIDEO::VideoSourceLayoutKind sourceLayoutKind,
+    KODI::VIDEO::QualifiedVideoResourceRequirement requirement)
+{
+  return {
+      routeFailure,
+      routeKind,
+      resourceRole,
+      sourceLayoutKind,
+      requirement};
+}
+
+struct RendererFallbackPolicyCase
+{
+  RendererRouteFailureReason routeFailure;
+  RendererRealizationRouteKind routeKind;
+  RendererRealizationResourceRole resourceRole;
+  KODI::VIDEO::VideoSourceLayoutKind sourceLayoutKind;
+  KODI::VIDEO::QualifiedVideoResourceRequirement requirement;
+  RendererFallbackPolicyAction expected;
+};
+
+constexpr std::array<RendererRouteFailureReason, 6>
+    PERMANENT_PATH_FAILURES{
+        RendererRouteFailureReason::IMPORT_ROUTE_UNAVAILABLE,
+        RendererRouteFailureReason::PRODUCER_RESOURCE_UNSUPPORTED,
+        RendererRouteFailureReason::TRANSPORT_FAILED,
+        RendererRouteFailureReason::INTEROPERABILITY_UNAVAILABLE,
+        RendererRouteFailureReason::BACKEND_RESOURCE_UNSUPPORTED,
+        RendererRouteFailureReason::BACKEND_REALIZATION_FAILED};
+
+} // namespace
+
+TEST(TestRendererFallbackPolicy,
+     EveryCurrentRouteFailureHasDeterministicSoftwarePrimaryAction)
+{
+  using Action = RendererFallbackPolicyAction;
+  using Failure = RendererRouteFailureReason;
+  using Layout = KODI::VIDEO::VideoSourceLayoutKind;
+  using Requirement =
+      KODI::VIDEO::QualifiedVideoResourceRequirement;
+
+  constexpr std::array<RendererFallbackPolicyCase, 12> cases{{
+      {Failure::NONE,
+       RendererRealizationRouteKind::HOST_PLANES,
+       RendererRealizationResourceRole::PRIMARY,
+       Layout::SOFTWARE_PLANES,
+       Requirement::REQUIRED,
+       Action::FAIL_CLOSED},
+
+      {Failure::IMPORT_ROUTE_UNAVAILABLE,
+       RendererRealizationRouteKind::HOST_PLANES,
+       RendererRealizationResourceRole::PRIMARY,
+       Layout::SOFTWARE_PLANES,
+       Requirement::REQUIRED,
+       Action::REQUALIFY_BACKEND},
+
+      {Failure::PRODUCER_RESOURCE_UNSUPPORTED,
+       RendererRealizationRouteKind::HOST_PLANES,
+       RendererRealizationResourceRole::PRIMARY,
+       Layout::SOFTWARE_PLANES,
+       Requirement::REQUIRED,
+       Action::FAIL_CLOSED},
+
+      {Failure::PRODUCER_READINESS_FAILED,
+       RendererRealizationRouteKind::HOST_PLANES,
+       RendererRealizationResourceRole::PRIMARY,
+       Layout::SOFTWARE_PLANES,
+       Requirement::REQUIRED,
+       Action::RETRY_CURRENT_ROUTE},
+
+      {Failure::TRANSPORT_FAILED,
+       RendererRealizationRouteKind::HOST_PLANES,
+       RendererRealizationResourceRole::PRIMARY,
+       Layout::SOFTWARE_PLANES,
+       Requirement::REQUIRED,
+       Action::FAIL_CLOSED},
+
+      {Failure::INTEROPERABILITY_UNAVAILABLE,
+       RendererRealizationRouteKind::HOST_PLANES,
+       RendererRealizationResourceRole::PRIMARY,
+       Layout::SOFTWARE_PLANES,
+       Requirement::REQUIRED,
+       Action::REQUALIFY_BACKEND},
+
+      {Failure::BACKEND_UNAVAILABLE,
+       RendererRealizationRouteKind::HOST_PLANES,
+       RendererRealizationResourceRole::PRIMARY,
+       Layout::SOFTWARE_PLANES,
+       Requirement::REQUIRED,
+       Action::REQUALIFY_BACKEND},
+
+      {Failure::BACKEND_RESOURCE_UNSUPPORTED,
+       RendererRealizationRouteKind::HOST_PLANES,
+       RendererRealizationResourceRole::PRIMARY,
+       Layout::SOFTWARE_PLANES,
+       Requirement::REQUIRED,
+       Action::REQUALIFY_BACKEND},
+
+      {Failure::BACKEND_REALIZATION_FAILED,
+       RendererRealizationRouteKind::HOST_PLANES,
+       RendererRealizationResourceRole::PRIMARY,
+       Layout::SOFTWARE_PLANES,
+       Requirement::REQUIRED,
+       Action::REQUALIFY_BACKEND},
+
+      {Failure::EXECUTION_REVOKED,
+       RendererRealizationRouteKind::HOST_PLANES,
+       RendererRealizationResourceRole::PRIMARY,
+       Layout::SOFTWARE_PLANES,
+       Requirement::REQUIRED,
+       Action::NO_ACTION},
+
+      {Failure::TRANSIENT_UNAVAILABLE,
+       RendererRealizationRouteKind::HOST_PLANES,
+       RendererRealizationResourceRole::PRIMARY,
+       Layout::SOFTWARE_PLANES,
+       Requirement::REQUIRED,
+       Action::RETRY_CURRENT_ROUTE},
+
+      {Failure::INTERNAL_ERROR,
+       RendererRealizationRouteKind::HOST_PLANES,
+       RendererRealizationResourceRole::PRIMARY,
+       Layout::SOFTWARE_PLANES,
+       Requirement::REQUIRED,
+       Action::FAIL_CLOSED},
+  }};
+
+  for (const auto& testCase : cases)
+  {
+    EXPECT_EQ(
+        ClassifyRendererFallbackPolicy(
+            MakeFallbackPolicyInput(
+                testCase.routeFailure,
+                testCase.routeKind,
+                testCase.resourceRole,
+                testCase.sourceLayoutKind,
+                testCase.requirement)),
+        testCase.expected);
+  }
+}
+
+TEST(TestRendererFallbackPolicy,
+     InvalidCoreEvidenceFailsClosedBeforeFallback)
+{
+  using Action = RendererFallbackPolicyAction;
+  using Failure = RendererRouteFailureReason;
+  using Layout = KODI::VIDEO::VideoSourceLayoutKind;
+  using Requirement =
+      KODI::VIDEO::QualifiedVideoResourceRequirement;
+
+  constexpr std::array<RendererFallbackPolicyCase, 5> cases{{
+      {Failure::NONE,
+       RendererRealizationRouteKind::EXTERNAL_RESOURCE,
+       RendererRealizationResourceRole::PRIMARY,
+       Layout::HARDWARE_PLANES,
+       Requirement::REQUIRED,
+       Action::FAIL_CLOSED},
+
+      {Failure::TRANSPORT_FAILED,
+       RendererRealizationRouteKind::EXTERNAL_RESOURCE,
+       RendererRealizationResourceRole::NONE,
+       Layout::HARDWARE_PLANES,
+       Requirement::REQUIRED,
+       Action::FAIL_CLOSED},
+
+      {Failure::TRANSPORT_FAILED,
+       RendererRealizationRouteKind::EXTERNAL_RESOURCE,
+       RendererRealizationResourceRole::PRIMARY,
+       Layout::HARDWARE_PLANES,
+       Requirement::NONE,
+       Action::FAIL_CLOSED},
+
+      {Failure::TRANSPORT_FAILED,
+       RendererRealizationRouteKind::EXTERNAL_RESOURCE,
+       RendererRealizationResourceRole::PRIMARY,
+       Layout::HARDWARE_PLANES,
+       Requirement::OPTIONAL,
+       Action::FAIL_CLOSED},
+
+      {Failure::INTERNAL_ERROR,
+       RendererRealizationRouteKind::EXTERNAL_RESOURCE,
+       RendererRealizationResourceRole::AUXILIARY,
+       Layout::HARDWARE_PLANES,
+       Requirement::NONE,
+       Action::FAIL_CLOSED},
+  }};
+
+  for (const auto& testCase : cases)
+  {
+    EXPECT_EQ(
+        ClassifyRendererFallbackPolicy(
+            MakeFallbackPolicyInput(
+                testCase.routeFailure,
+                testCase.routeKind,
+                testCase.resourceRole,
+                testCase.sourceLayoutKind,
+                testCase.requirement)),
+        testCase.expected);
+  }
+}
+
+TEST(TestRendererFallbackPolicy,
+     UnneededAuxiliaryResourceDoesNotDriveFallback)
+{
+  using Action = RendererFallbackPolicyAction;
+  using Layout = KODI::VIDEO::VideoSourceLayoutKind;
+  using Requirement =
+      KODI::VIDEO::QualifiedVideoResourceRequirement;
+
+  EXPECT_EQ(
+      ClassifyRendererFallbackPolicy(
+          MakeFallbackPolicyInput(
+              RendererRouteFailureReason::TRANSPORT_FAILED,
+              RendererRealizationRouteKind::EXTERNAL_RESOURCE,
+              RendererRealizationResourceRole::AUXILIARY,
+              Layout::HARDWARE_PLANES,
+              Requirement::NONE)),
+      Action::NO_ACTION);
+}
+
+TEST(TestRendererFallbackPolicy,
+     RecoverableClassesPrecedePermanentResourceDisposition)
+{
+  using Action = RendererFallbackPolicyAction;
+  using Failure = RendererRouteFailureReason;
+  using Layout = KODI::VIDEO::VideoSourceLayoutKind;
+  using Requirement =
+      KODI::VIDEO::QualifiedVideoResourceRequirement;
+
+  constexpr std::array<RendererFallbackPolicyCase, 6> cases{{
+      {Failure::TRANSIENT_UNAVAILABLE,
+       RendererRealizationRouteKind::EXTERNAL_RESOURCE,
+       RendererRealizationResourceRole::AUXILIARY,
+       Layout::HARDWARE_PLANES,
+       Requirement::OPTIONAL,
+       Action::RETRY_CURRENT_ROUTE},
+
+      {Failure::TRANSIENT_UNAVAILABLE,
+       RendererRealizationRouteKind::EXTERNAL_RESOURCE,
+       RendererRealizationResourceRole::AUXILIARY,
+       Layout::HARDWARE_PLANES,
+       Requirement::REQUIRED,
+       Action::RETRY_CURRENT_ROUTE},
+
+      {Failure::PRODUCER_READINESS_FAILED,
+       RendererRealizationRouteKind::EXTERNAL_RESOURCE,
+       RendererRealizationResourceRole::AUXILIARY,
+       Layout::HARDWARE_PLANES,
+       Requirement::REQUIRED,
+       Action::RETRY_CURRENT_ROUTE},
+
+      {Failure::BACKEND_UNAVAILABLE,
+       RendererRealizationRouteKind::EXTERNAL_RESOURCE,
+       RendererRealizationResourceRole::AUXILIARY,
+       Layout::HARDWARE_PLANES,
+       Requirement::REQUIRED,
+       Action::REQUALIFY_BACKEND},
+
+      {Failure::EXECUTION_REVOKED,
+       RendererRealizationRouteKind::EXTERNAL_RESOURCE,
+       RendererRealizationResourceRole::AUXILIARY,
+       Layout::HARDWARE_PLANES,
+       Requirement::REQUIRED,
+       Action::NO_ACTION},
+
+      {Failure::INTERNAL_ERROR,
+       RendererRealizationRouteKind::EXTERNAL_RESOURCE,
+       RendererRealizationResourceRole::AUXILIARY,
+       Layout::HARDWARE_PLANES,
+       Requirement::OPTIONAL,
+       Action::FAIL_CLOSED},
+  }};
+
+  for (const auto& testCase : cases)
+  {
+    EXPECT_EQ(
+        ClassifyRendererFallbackPolicy(
+            MakeFallbackPolicyInput(
+                testCase.routeFailure,
+                testCase.routeKind,
+                testCase.resourceRole,
+                testCase.sourceLayoutKind,
+                testCase.requirement)),
+        testCase.expected);
+  }
+}
+
+TEST(TestRendererFallbackPolicy,
+     AuxiliaryPermanentFailurePreservesRequirementSemantics)
+{
+  using Action = RendererFallbackPolicyAction;
+  using Layout = KODI::VIDEO::VideoSourceLayoutKind;
+  using Requirement =
+      KODI::VIDEO::QualifiedVideoResourceRequirement;
+
+  for (const auto failure : PERMANENT_PATH_FAILURES)
+  {
+    EXPECT_EQ(
+        ClassifyRendererFallbackPolicy(
+            MakeFallbackPolicyInput(
+                failure,
+                RendererRealizationRouteKind::EXTERNAL_RESOURCE,
+                RendererRealizationResourceRole::AUXILIARY,
+                Layout::HARDWARE_PLANES,
+                Requirement::OPTIONAL)),
+        Action::CONTINUE_WITHOUT_OPTIONAL_AUXILIARY);
+
+    EXPECT_EQ(
+        ClassifyRendererFallbackPolicy(
+            MakeFallbackPolicyInput(
+                failure,
+                RendererRealizationRouteKind::EXTERNAL_RESOURCE,
+                RendererRealizationResourceRole::AUXILIARY,
+                Layout::HARDWARE_PLANES,
+                Requirement::REQUIRED)),
+        Action::REQUIRED_RESOURCE_UNAVAILABLE);
+  }
+}
+
+TEST(TestRendererFallbackPolicy,
+     HardwareExternalPermanentFailureRequestsLowerDecodeResource)
+{
+  using Action = RendererFallbackPolicyAction;
+  using Layout = KODI::VIDEO::VideoSourceLayoutKind;
+  using Requirement =
+      KODI::VIDEO::QualifiedVideoResourceRequirement;
+
+  for (const auto failure : PERMANENT_PATH_FAILURES)
+  {
+    EXPECT_EQ(
+        ClassifyRendererFallbackPolicy(
+            MakeFallbackPolicyInput(
+                failure,
+                RendererRealizationRouteKind::EXTERNAL_RESOURCE,
+                RendererRealizationResourceRole::PRIMARY,
+                Layout::HARDWARE_PLANES,
+                Requirement::REQUIRED)),
+        Action::REQUEST_LOWER_DECODE_RESOURCE);
+
+    EXPECT_EQ(
+        ClassifyRendererFallbackPolicy(
+            MakeFallbackPolicyInput(
+                failure,
+                RendererRealizationRouteKind::EXTERNAL_RESOURCE,
+                RendererRealizationResourceRole::PRIMARY,
+                Layout::PLATFORM_OPAQUE,
+                Requirement::REQUIRED)),
+        Action::REQUEST_LOWER_DECODE_RESOURCE);
+  }
+}
+
+TEST(TestRendererFallbackPolicy,
+     NoRouteRequestsLowerDecodeOnlyForImportUnavailability)
+{
+  using Action = RendererFallbackPolicyAction;
+  using Failure = RendererRouteFailureReason;
+  using Layout = KODI::VIDEO::VideoSourceLayoutKind;
+  using Requirement =
+      KODI::VIDEO::QualifiedVideoResourceRequirement;
+
+  EXPECT_EQ(
+      ClassifyRendererFallbackPolicy(
+          MakeFallbackPolicyInput(
+              Failure::IMPORT_ROUTE_UNAVAILABLE,
+              RendererRealizationRouteKind::NONE,
+              RendererRealizationResourceRole::PRIMARY,
+              Layout::HARDWARE_PLANES,
+              Requirement::REQUIRED)),
+      Action::REQUEST_LOWER_DECODE_RESOURCE);
+
+  constexpr std::array<Failure, 5> remaining{{
+      Failure::PRODUCER_RESOURCE_UNSUPPORTED,
+      Failure::TRANSPORT_FAILED,
+      Failure::INTEROPERABILITY_UNAVAILABLE,
+      Failure::BACKEND_RESOURCE_UNSUPPORTED,
+      Failure::BACKEND_REALIZATION_FAILED,
+  }};
+
+  for (const auto failure : remaining)
+  {
+    EXPECT_EQ(
+        ClassifyRendererFallbackPolicy(
+            MakeFallbackPolicyInput(
+                failure,
+                RendererRealizationRouteKind::NONE,
+                RendererRealizationResourceRole::PRIMARY,
+                Layout::HARDWARE_PLANES,
+                Requirement::REQUIRED)),
+        Action::FAIL_CLOSED);
+  }
+}
+
+TEST(TestRendererFallbackPolicy,
+     HostPlanesNeverRequestLowerDecodeForHardwareSource)
+{
+  using Action = RendererFallbackPolicyAction;
+  using Layout = KODI::VIDEO::VideoSourceLayoutKind;
+  using Requirement =
+      KODI::VIDEO::QualifiedVideoResourceRequirement;
+
+  for (const auto failure : PERMANENT_PATH_FAILURES)
+  {
+    const auto hardware =
+        ClassifyRendererFallbackPolicy(
+            MakeFallbackPolicyInput(
+                failure,
+                RendererRealizationRouteKind::HOST_PLANES,
+                RendererRealizationResourceRole::PRIMARY,
+                Layout::HARDWARE_PLANES,
+                Requirement::REQUIRED));
+
+    const auto opaque =
+        ClassifyRendererFallbackPolicy(
+            MakeFallbackPolicyInput(
+                failure,
+                RendererRealizationRouteKind::HOST_PLANES,
+                RendererRealizationResourceRole::PRIMARY,
+                Layout::PLATFORM_OPAQUE,
+                Requirement::REQUIRED));
+
+    EXPECT_EQ(hardware, Action::FAIL_CLOSED);
+    EXPECT_EQ(opaque, Action::FAIL_CLOSED);
+
+    EXPECT_NE(
+        hardware,
+        Action::REQUEST_LOWER_DECODE_RESOURCE);
+
+    EXPECT_NE(
+        opaque,
+        Action::REQUEST_LOWER_DECODE_RESOURCE);
+  }
+}
+
+TEST(TestRendererFallbackPolicy,
+     SoftwarePermanentFailuresNeverRequestLowerDecodeResource)
+{
+  using Action = RendererFallbackPolicyAction;
+  using Failure = RendererRouteFailureReason;
+  using Layout = KODI::VIDEO::VideoSourceLayoutKind;
+  using Requirement =
+      KODI::VIDEO::QualifiedVideoResourceRequirement;
+
+  constexpr std::array<RendererFallbackPolicyCase, 6> cases{{
+      {Failure::IMPORT_ROUTE_UNAVAILABLE,
+       RendererRealizationRouteKind::HOST_PLANES,
+       RendererRealizationResourceRole::PRIMARY,
+       Layout::SOFTWARE_PLANES,
+       Requirement::REQUIRED,
+       Action::REQUALIFY_BACKEND},
+
+      {Failure::PRODUCER_RESOURCE_UNSUPPORTED,
+       RendererRealizationRouteKind::HOST_PLANES,
+       RendererRealizationResourceRole::PRIMARY,
+       Layout::SOFTWARE_PLANES,
+       Requirement::REQUIRED,
+       Action::FAIL_CLOSED},
+
+      {Failure::TRANSPORT_FAILED,
+       RendererRealizationRouteKind::HOST_PLANES,
+       RendererRealizationResourceRole::PRIMARY,
+       Layout::SOFTWARE_PLANES,
+       Requirement::REQUIRED,
+       Action::FAIL_CLOSED},
+
+      {Failure::INTEROPERABILITY_UNAVAILABLE,
+       RendererRealizationRouteKind::HOST_PLANES,
+       RendererRealizationResourceRole::PRIMARY,
+       Layout::SOFTWARE_PLANES,
+       Requirement::REQUIRED,
+       Action::REQUALIFY_BACKEND},
+
+      {Failure::BACKEND_RESOURCE_UNSUPPORTED,
+       RendererRealizationRouteKind::HOST_PLANES,
+       RendererRealizationResourceRole::PRIMARY,
+       Layout::SOFTWARE_PLANES,
+       Requirement::REQUIRED,
+       Action::REQUALIFY_BACKEND},
+
+      {Failure::BACKEND_REALIZATION_FAILED,
+       RendererRealizationRouteKind::HOST_PLANES,
+       RendererRealizationResourceRole::PRIMARY,
+       Layout::SOFTWARE_PLANES,
+       Requirement::REQUIRED,
+       Action::REQUALIFY_BACKEND},
+  }};
+
+  for (const auto& testCase : cases)
+  {
+    const auto action =
+        ClassifyRendererFallbackPolicy(
+            MakeFallbackPolicyInput(
+                testCase.routeFailure,
+                testCase.routeKind,
+                testCase.resourceRole,
+                testCase.sourceLayoutKind,
+                testCase.requirement));
+
+    EXPECT_EQ(action, testCase.expected);
+
+    EXPECT_NE(
+        action,
+        Action::REQUEST_LOWER_DECODE_RESOURCE);
+  }
+}
+
+TEST(TestRendererFallbackPolicy,
+     UnknownSourceFailsClosedForPermanentPathFailures)
+{
+  using Action = RendererFallbackPolicyAction;
+  using Layout = KODI::VIDEO::VideoSourceLayoutKind;
+  using Requirement =
+      KODI::VIDEO::QualifiedVideoResourceRequirement;
+
+  for (const auto failure : PERMANENT_PATH_FAILURES)
+  {
+    EXPECT_EQ(
+        ClassifyRendererFallbackPolicy(
+            MakeFallbackPolicyInput(
+                failure,
+                RendererRealizationRouteKind::EXTERNAL_RESOURCE,
+                RendererRealizationResourceRole::PRIMARY,
+                Layout::UNKNOWN,
+                Requirement::REQUIRED)),
+        Action::FAIL_CLOSED);
+  }
 }
