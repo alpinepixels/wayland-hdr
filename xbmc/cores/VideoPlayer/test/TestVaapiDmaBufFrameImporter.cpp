@@ -82,61 +82,149 @@ public:
   ~CTrackingLifetime() override { g_events.emplace_back(Event::LIFETIME_RELEASE); }
 };
 
-ExternalImageDescriptor Descriptor(bool p010 = false, bool sharedObject = true)
+
+ExternalImageDescriptor Descriptor(
+    bool p010 = false,
+    bool sharedObject = true)
 {
-  const uint32_t sourceFormat = static_cast<uint32_t>(p010 ? VA_FOURCC_P010 : VA_FOURCC_NV12);
-  const uint64_t stride = p010 ? 32U : 16U;
-  const uint8_t sampleDepth = p010 ? 10U : 8U;
-  const uint8_t storageDepth = p010 ? 16U : 8U;
-  const uint8_t bitShift = p010 ? 6U : 0U;
+  const uint32_t sourceFormat =
+      static_cast<uint32_t>(
+          p010 ? VA_FOURCC_P010
+               : VA_FOURCC_NV12);
+
+  const uint64_t stride =
+      p010 ? 32U : 16U;
+
   ExternalImageDescriptor descriptor;
+
   descriptor.width = 16;
   descriptor.height = 8;
-  descriptor.sourceFormat = {sourceFormat};
-  const uint32_t objectCount = sharedObject ? 1 : 2;
-  for (uint32_t index = 0; index < objectCount; ++index)
-    descriptor.objects.emplace_back(ExternalImageHandle{dup(STDIN_FILENO)}, 4096,
-                                    ExternalImageModifier::Explicit(DRM_FORMAT_MOD_LINEAR));
-  descriptor.layers = {{0,
-                        {p010 ? DRM_FORMAT_R16 : DRM_FORMAT_R8},
-                        0,
-                        0,
-                        stride,
-                        16,
-                        8,
-                        1,
-                        {PL_CHANNEL_Y, PL_CHANNEL_NONE, PL_CHANNEL_NONE, PL_CHANNEL_NONE},
-                        sampleDepth,
-                        storageDepth,
-                        bitShift},
-                       {1,
-                        {p010 ? DRM_FORMAT_GR1616 : DRM_FORMAT_GR88},
-                        sharedObject ? 0U : 1U,
-                        0,
-                        stride,
-                        8,
-                        4,
-                        2,
-                        {PL_CHANNEL_CB, PL_CHANNEL_CR, PL_CHANNEL_NONE, PL_CHANNEL_NONE},
-                        sampleDepth,
-                        storageDepth,
-                        bitShift}};
+  descriptor.sourceFormat = {
+      sourceFormat};
+
+  const uint32_t objectCount =
+      sharedObject ? 1U : 2U;
+
+  for (uint32_t index = 0;
+       index < objectCount;
+       ++index)
+  {
+    descriptor.objects.emplace_back(
+        ExternalImageHandle{
+            dup(STDIN_FILENO)},
+        4096,
+        ExternalImageModifier::Explicit(
+            DRM_FORMAT_MOD_LINEAR));
+  }
+
+  descriptor.layers = {
+      {
+          0,
+          {
+              p010
+                  ? DRM_FORMAT_R16
+                  : DRM_FORMAT_R8},
+          0,
+          0,
+          stride,
+      },
+      {
+          1,
+          {
+              p010
+                  ? DRM_FORMAT_GR1616
+                  : DRM_FORMAT_GR88},
+          sharedObject ? 0U : 1U,
+          0,
+          stride,
+      },
+  };
+
   return descriptor;
 }
 
-LibplaceboImportedResourceLayout Layout(bool p010 = false)
+
+KODI::VIDEO::VideoDecodedImageDescription
+DecodedImage(
+    bool p010 = false)
 {
-  const uint8_t sampleDepth = p010 ? 10U : 8U;
-  const uint8_t storageDepth = p010 ? 16U : 8U;
-  const uint8_t bitShift = p010 ? 6U : 0U;
-  return {VideoSourceLayoutKind::HARDWARE_PLANES,
-          16,
-          8,
-          sampleDepth,
-          storageDepth,
-          bitShift,
-          {{0, 16, 8, 1, {PL_CHANNEL_Y, PL_CHANNEL_NONE, PL_CHANNEL_NONE, PL_CHANNEL_NONE}},
-           {1, 8, 4, 2, {PL_CHANNEL_CB, PL_CHANNEL_CR, PL_CHANNEL_NONE, PL_CHANNEL_NONE}}}};
+  const uint8_t sampleDepth =
+      p010 ? 10U : 8U;
+
+  const uint8_t storageDepth =
+      p010 ? 16U : 8U;
+
+  const uint8_t bitShift =
+      p010 ? 6U : 0U;
+
+  KODI::VIDEO::VideoDecodedImageDescription
+      decoded;
+
+  decoded.sourceLayoutKind =
+      VideoSourceLayoutKind::HARDWARE_PLANES;
+
+  decoded.organization =
+      VideoSourcePixelOrganization::YUV;
+
+  decoded.chromaSubsampling = {
+      true,
+      1,
+      1};
+
+  decoded.decodedWidth = 16;
+  decoded.decodedHeight = 8;
+
+  decoded.packing = {
+      sampleDepth,
+      storageDepth,
+      bitShift,
+      bitShift == 0
+          ? VideoSamplePacking::LSB_ALIGNED
+          : VideoSamplePacking::MSB_ALIGNED};
+
+  KODI::VIDEO::VideoDecodedImagePlaneDescription y;
+
+  y.planeIndex = 0;
+  y.width = 16;
+  y.height = 8;
+  y.componentCount = 1;
+
+  y.components[0] = {
+      VideoSourceComponentSemantic::LUMA,
+      0,
+      sampleDepth,
+      bitShift,
+      0,
+      p010 ? 2U : 1U};
+
+  KODI::VIDEO::VideoDecodedImagePlaneDescription uv;
+
+  uv.planeIndex = 1;
+  uv.width = 8;
+  uv.height = 4;
+  uv.componentCount = 2;
+
+  uv.components[0] = {
+      VideoSourceComponentSemantic::CHROMA_BLUE,
+      1,
+      sampleDepth,
+      bitShift,
+      0,
+      p010 ? 4U : 2U};
+
+  uv.components[1] = {
+      VideoSourceComponentSemantic::CHROMA_RED,
+      1,
+      sampleDepth,
+      bitShift,
+      p010 ? 2U : 1U,
+      p010 ? 4U : 2U};
+
+  decoded.planes = {
+      y,
+      uv};
+
+  return decoded;
 }
 
 VideoSourceLayout VaapiLayout(bool p010 = false)
@@ -259,19 +347,48 @@ public:
   {
     return admission;
   }
-  VaapiDmaBufExportResult Export(CVideoBuffer&, const VideoSourceLayout&) override
+
+  VaapiDmaBufExportResult Export(
+      CVideoBuffer&,
+      const VideoSourceLayout&) override
   {
     exported = true;
-    g_events.emplace_back(Event::EXPORT);
-    if (admission != LibplaceboFrameImportAdmission::ACCEPTED)
-      return {LibplaceboOperationStatus::UNSUPPORTED_SOURCE_RESOURCE,
-              std::nullopt,
-              std::nullopt,
-              {},
-              {},
-              {}};
-    return {LibplaceboOperationStatus::SUCCESS, Descriptor(p010, sharedObject), Layout(p010),
-            domain, std::make_unique<CTrackingLifetime>(), {}};
+
+    g_events.emplace_back(
+        Event::EXPORT);
+
+    VaapiDmaBufExportResult result;
+
+    if (admission !=
+        LibplaceboFrameImportAdmission::ACCEPTED)
+    {
+      result.status =
+          LibplaceboOperationStatus::
+              UNSUPPORTED_SOURCE_RESOURCE;
+
+      return result;
+    }
+
+    result.status =
+        LibplaceboOperationStatus::SUCCESS;
+
+    result.descriptor =
+        Descriptor(
+            p010,
+            sharedObject);
+
+    result.decodedImage =
+        DecodedImage(
+            p010);
+
+    result.decodeDeviceDomain =
+        domain;
+
+    result.sourceLifetime =
+        std::make_unique<
+            CTrackingLifetime>();
+
+    return result;
   }
 };
 
@@ -337,6 +454,185 @@ COpenGLLibplaceboDmaBufImporter DirectImporter()
   return COpenGLLibplaceboDmaBufImporter{
       LibplaceboDmaBufImportApi{FindFourcc, HasModifier, CreateTexture, DestroyTexture,
                                   BlitTexture}};
+}
+
+
+TEST(
+    LibplaceboExternalImageTopologyTest,
+    ValidatesThreePlane422TwelveBitWithoutGraphicsBackend)
+{
+  KODI::VIDEO::VideoDecodedImageDescription
+      decoded;
+
+  decoded.sourceLayoutKind =
+      VideoSourceLayoutKind::HARDWARE_PLANES;
+
+  decoded.organization =
+      VideoSourcePixelOrganization::YUV;
+
+  decoded.chromaSubsampling = {
+      true,
+      1,
+      0};
+
+  decoded.decodedWidth = 3840;
+  decoded.decodedHeight = 2160;
+
+  decoded.packing = {
+      12,
+      16,
+      0,
+      VideoSamplePacking::LSB_ALIGNED};
+
+  KODI::VIDEO::VideoDecodedImagePlaneDescription y;
+  y.planeIndex = 0;
+  y.width = 3840;
+  y.height = 2160;
+  y.componentCount = 1;
+  y.components[0] = {
+      VideoSourceComponentSemantic::LUMA,
+      0,
+      12,
+      0,
+      0,
+      2};
+
+  KODI::VIDEO::VideoDecodedImagePlaneDescription cb;
+  cb.planeIndex = 1;
+  cb.width = 1920;
+  cb.height = 2160;
+  cb.componentCount = 1;
+  cb.components[0] = {
+      VideoSourceComponentSemantic::CHROMA_BLUE,
+      1,
+      12,
+      0,
+      0,
+      2};
+
+  KODI::VIDEO::VideoDecodedImagePlaneDescription cr;
+  cr.planeIndex = 2;
+  cr.width = 1920;
+  cr.height = 2160;
+  cr.componentCount = 1;
+  cr.components[0] = {
+      VideoSourceComponentSemantic::CHROMA_RED,
+      2,
+      12,
+      0,
+      0,
+      2};
+
+  decoded.planes = {
+      y,
+      cb,
+      cr};
+
+  ASSERT_TRUE(
+      decoded.IsStructurallyValid());
+
+  ExternalImageDescriptor descriptor;
+
+  descriptor.width = 3840;
+  descriptor.height = 2160;
+
+  // Transport identity only. It does not define decoded semantics.
+  descriptor.sourceFormat = {
+      static_cast<uint32_t>(
+          VA_FOURCC_P010)};
+
+  descriptor.objects.emplace_back(
+      ExternalImageHandle{
+          dup(STDIN_FILENO)},
+      64U * 1024U * 1024U,
+      ExternalImageModifier::Explicit(
+          DRM_FORMAT_MOD_LINEAR));
+
+  descriptor.layers = {
+      {
+          0,
+          {DRM_FORMAT_R16},
+          0,
+          0,
+          7680,
+      },
+      {
+          1,
+          {DRM_FORMAT_R16},
+          0,
+          32U * 1024U * 1024U,
+          3840,
+      },
+      {
+          2,
+          {DRM_FORMAT_R16},
+          0,
+          48U * 1024U * 1024U,
+          3840,
+      },
+  };
+
+  ASSERT_TRUE(
+      descriptor.IsStructurallyValid());
+
+  EXPECT_TRUE(
+      IsLibplaceboExternalImageTopologyCompatible(
+          descriptor,
+          decoded));
+
+  const auto realized =
+      DescribeLibplaceboImportedResourceLayout(
+          decoded);
+
+  ASSERT_TRUE(
+      realized.has_value());
+
+  ASSERT_EQ(
+      realized->planes.size(),
+      3U);
+
+  EXPECT_EQ(
+      realized->sampleDepth,
+      12U);
+
+  EXPECT_EQ(
+      realized->storageDepth,
+      16U);
+
+  EXPECT_EQ(
+      realized->bitShift,
+      0U);
+
+  EXPECT_EQ(
+      realized->planes[0]
+          .componentMapping[0],
+      PL_CHANNEL_Y);
+
+  EXPECT_EQ(
+      realized->planes[1]
+          .componentMapping[0],
+      PL_CHANNEL_CB);
+
+  EXPECT_EQ(
+      realized->planes[2]
+          .componentMapping[0],
+      PL_CHANNEL_CR);
+
+  descriptor.width = 1920;
+
+  EXPECT_FALSE(
+      IsLibplaceboExternalImageTopologyCompatible(
+          descriptor,
+          decoded));
+
+  descriptor.width = 3840;
+
+  descriptor.layers[1].planeIndex = 2;
+
+  EXPECT_FALSE(
+      IsLibplaceboExternalImageTopologyCompatible(
+          descriptor,
+          decoded));
 }
 
 class VaapiDmaBufFrameImporterTest : public testing::Test
@@ -473,158 +769,209 @@ TEST_F(VaapiDmaBufFrameImporterTest,
   EXPECT_EQ(layout.packing.bitShift, 6);
 }
 
+
 TEST_F(
     VaapiDmaBufFrameImporterTest,
-    AdapterDerivesLayerSemanticsFromQualifiedSourceTopology)
+    AdapterSeparatesDecodedSemanticsFromPhysicalTransport)
 {
   for (const bool p010 : {false, true})
   {
-    ConfigureVaapiDescriptor(p010, false);
+    ConfigureVaapiDescriptor(
+        p010,
+        false);
 
     VAAPI::CVaapiRenderPicture picture{8};
-    ConfigureVaapiPicture(picture, p010);
 
-    const VideoSourceLayout layout =
-        VaapiLayout(p010);
+    ConfigureVaapiPicture(
+        picture,
+        p010);
 
-    ASSERT_TRUE(layout.IsStructurallyValid());
-    ASSERT_TRUE(layout.packing.IsStructurallyValid());
-    ASSERT_TRUE(layout.pixelStructure.IsSpecified());
+    const VideoSourceLayout sourceLayout =
+        VaapiLayout(
+            p010);
+
     ASSERT_TRUE(
-        layout.pixelStructure.IsStructurallyValid());
+        sourceLayout.IsStructurallyValid());
 
-    CVaapiDmaBufExportAdapter adapter{VaapiApi()};
+    const auto expectedDecoded =
+        KODI::VIDEO::DescribeDecodedImage(
+            sourceLayout);
+
+    ASSERT_TRUE(
+        expectedDecoded.has_value());
+
+    ASSERT_TRUE(
+        expectedDecoded->IsStructurallyValid());
+
+    CVaapiDmaBufExportAdapter adapter{
+        VaapiApi()};
 
     auto result =
-        adapter.Export(picture, layout);
+        adapter.Export(
+            picture,
+            sourceLayout);
 
     ASSERT_EQ(
         result.status,
         LibplaceboOperationStatus::SUCCESS);
 
-    ASSERT_TRUE(result.descriptor.has_value());
-    ASSERT_TRUE(result.layout.has_value());
+    ASSERT_TRUE(
+        result.descriptor.has_value());
+
+    ASSERT_TRUE(
+        result.decodedImage.has_value());
+
+    const auto& decoded =
+        *result.decodedImage;
+
+    EXPECT_EQ(
+        decoded.sourceLayoutKind,
+        expectedDecoded->sourceLayoutKind);
+
+    EXPECT_EQ(
+        decoded.organization,
+        expectedDecoded->organization);
+
+    EXPECT_EQ(
+        decoded.decodedWidth,
+        expectedDecoded->decodedWidth);
+
+    EXPECT_EQ(
+        decoded.decodedHeight,
+        expectedDecoded->decodedHeight);
+
+    EXPECT_EQ(
+        decoded.packing.sampleDepth,
+        expectedDecoded->packing.sampleDepth);
+
+    EXPECT_EQ(
+        decoded.packing.storageDepth,
+        expectedDecoded->packing.storageDepth);
+
+    EXPECT_EQ(
+        decoded.packing.bitShift,
+        expectedDecoded->packing.bitShift);
+
+    EXPECT_EQ(
+        decoded.packing.alignment,
+        expectedDecoded->packing.alignment);
 
     ASSERT_EQ(
-        result.descriptor->layers.size(),
-        layout.pixelStructure.planeCount);
+        decoded.planes.size(),
+        expectedDecoded->planes.size());
 
-    ASSERT_EQ(
-        result.layout->planes.size(),
-        layout.pixelStructure.planeCount);
-
-    EXPECT_EQ(
-        result.layout->sampleDepth,
-        layout.packing.sampleDepth);
-    EXPECT_EQ(
-        result.layout->storageDepth,
-        layout.packing.storageDepth);
-    EXPECT_EQ(
-        result.layout->bitShift,
-        layout.packing.bitShift);
-
-    for (uint8_t plane = 0;
-         plane < layout.pixelStructure.planeCount;
-         ++plane)
+    for (std::size_t planeIndex = 0;
+         planeIndex < decoded.planes.size();
+         ++planeIndex)
     {
-      const auto& sourcePlane =
-          layout.pixelStructure.planes[plane];
+      const auto& actual =
+          decoded.planes[planeIndex];
 
-      const uint32_t width =
-          (layout.decodedWidth +
-           (uint32_t{1} << sourcePlane.widthShift) -
-           1U) >>
-          sourcePlane.widthShift;
-
-      const uint32_t height =
-          (layout.decodedHeight +
-           (uint32_t{1} << sourcePlane.heightShift) -
-           1U) >>
-          sourcePlane.heightShift;
-
-      const auto& external =
-          result.descriptor->layers[plane];
-
-      const auto& imported =
-          result.layout->planes[plane];
-
-      EXPECT_EQ(external.planeIndex, plane);
-      EXPECT_EQ(
-          external.width,
-          width);
-      EXPECT_EQ(
-          external.height,
-          height);
-      EXPECT_EQ(
-          external.componentCount,
-          sourcePlane.componentCount);
+      const auto& expected =
+          expectedDecoded->planes[planeIndex];
 
       EXPECT_EQ(
-          external.sampleDepth,
-          layout.packing.sampleDepth);
-      EXPECT_EQ(
-          external.storageDepth,
-          layout.packing.storageDepth);
-      EXPECT_EQ(
-          external.bitShift,
-          layout.packing.bitShift);
-
-      EXPECT_EQ(imported.planeIndex, plane);
-      EXPECT_EQ(imported.width, width);
-      EXPECT_EQ(imported.height, height);
-      EXPECT_EQ(
-          imported.componentCount,
-          sourcePlane.componentCount);
+          actual.planeIndex,
+          expected.planeIndex);
 
       EXPECT_EQ(
-          imported.componentMapping,
-          external.componentMapping);
+          actual.width,
+          expected.width);
+
+      EXPECT_EQ(
+          actual.height,
+          expected.height);
+
+      EXPECT_EQ(
+          actual.componentCount,
+          expected.componentCount);
+
+      for (uint8_t componentIndex = 0;
+           componentIndex < actual.componentCount;
+           ++componentIndex)
+      {
+        const auto& actualComponent =
+            actual.components[
+                componentIndex];
+
+        const auto& expectedComponent =
+            expected.components[
+                componentIndex];
+
+        EXPECT_EQ(
+            actualComponent.semantic,
+            expectedComponent.semantic);
+
+        EXPECT_EQ(
+            actualComponent.planeIndex,
+            expectedComponent.planeIndex);
+
+        EXPECT_EQ(
+            actualComponent.sampleDepth,
+            expectedComponent.sampleDepth);
+
+        EXPECT_EQ(
+            actualComponent.bitShift,
+            expectedComponent.bitShift);
+
+        EXPECT_EQ(
+            actualComponent.byteOffset,
+            expectedComponent.byteOffset);
+
+        EXPECT_EQ(
+            actualComponent.byteStep,
+            expectedComponent.byteStep);
+      }
     }
 
-    // Current NV12/P0xx source topology is Y + interleaved CbCr.
-    ASSERT_EQ(result.descriptor->layers.size(), 2U);
+    const auto& external =
+        *result.descriptor;
+
+    // Export extent is physical observation from VA.
+    EXPECT_EQ(
+        external.width,
+        g_vaapi.descriptor.width);
 
     EXPECT_EQ(
-        result.descriptor->layers[0]
-            .componentMapping[0],
-        PL_CHANNEL_Y);
+        external.height,
+        g_vaapi.descriptor.height);
 
-    EXPECT_EQ(
-        result.descriptor->layers[1]
-            .componentMapping[0],
-        PL_CHANNEL_CB);
+    ASSERT_EQ(
+        external.layers.size(),
+        decoded.planes.size());
 
-    EXPECT_EQ(
-        result.descriptor->layers[1]
-            .componentMapping[1],
-        PL_CHANNEL_CR);
+    for (std::size_t planeIndex = 0;
+         planeIndex < external.layers.size();
+         ++planeIndex)
+    {
+      const auto& physical =
+          external.layers[planeIndex];
 
-    // Physical DRM facts remain sourced from VA export.
-    EXPECT_EQ(
-        result.descriptor->layers[0].format.value,
-        g_vaapi.descriptor.layers[0].drm_format);
+      const auto& vaLayer =
+          g_vaapi.descriptor.layers[
+              planeIndex];
 
-    EXPECT_EQ(
-        result.descriptor->layers[1].format.value,
-        g_vaapi.descriptor.layers[1].drm_format);
+      EXPECT_EQ(
+          physical.planeIndex,
+          decoded.planes[planeIndex]
+              .planeIndex);
 
-    EXPECT_EQ(
-        result.descriptor->layers[0].objectIndex,
-        g_vaapi.descriptor.layers[0]
-            .object_index[0]);
+      EXPECT_EQ(
+          physical.format.value,
+          vaLayer.drm_format);
 
-    EXPECT_EQ(
-        result.descriptor->layers[1].objectIndex,
-        g_vaapi.descriptor.layers[1]
-            .object_index[0]);
+      EXPECT_EQ(
+          physical.objectIndex,
+          vaLayer.object_index[0]);
 
-    EXPECT_EQ(
-        result.descriptor->layers[0].offset,
-        g_vaapi.descriptor.layers[0].offset[0]);
+      EXPECT_EQ(
+          physical.offset,
+          vaLayer.offset[0]);
 
-    EXPECT_EQ(
-        result.descriptor->layers[1].stride,
-        g_vaapi.descriptor.layers[1].pitch[0]);
+      EXPECT_EQ(
+          physical.stride,
+          vaLayer.pitch[0]);
+    }
   }
 }
 
@@ -660,7 +1007,7 @@ TEST_F(
           UNSUPPORTED_SOURCE_RESOURCE);
 
   EXPECT_FALSE(result.descriptor.has_value());
-  EXPECT_FALSE(result.layout.has_value());
+  EXPECT_FALSE(result.decodedImage.has_value());
   EXPECT_FALSE(result.sourceLifetime);
 
   // Admission failed before taking surface lifetime or asking VA
@@ -756,10 +1103,7 @@ TEST_F(VaapiDmaBufFrameImporterTest, AdapterPreservesP010PackingAndImplicitModif
   EXPECT_EQ(result.descriptor->objects[0].modifier.value, 0U);
   EXPECT_EQ(result.descriptor->layers[0].format.value, DRM_FORMAT_R16);
   EXPECT_EQ(result.descriptor->layers[1].format.value, DRM_FORMAT_GR1616);
-  EXPECT_EQ(result.descriptor->layers[0].sampleDepth, 10U);
-  EXPECT_EQ(result.descriptor->layers[1].storageDepth, 16U);
-  EXPECT_EQ(result.descriptor->layers[0].bitShift, 6U);
-  EXPECT_EQ(result.descriptor->layers[1].objectIndex, 1U);
+EXPECT_EQ(result.descriptor->layers[1].objectIndex, 1U);
 }
 
 TEST_F(VaapiDmaBufFrameImporterTest, AdapterRejectsMalformedFirstScopeLayerTables)

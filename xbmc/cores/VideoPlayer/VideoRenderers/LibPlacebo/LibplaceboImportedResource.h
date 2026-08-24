@@ -5,6 +5,8 @@
 
 #pragma once
 
+#include "cores/VideoPlayer/VideoDecodedImageDescription.h"
+
 #include "ExternalImageDescriptor.h"
 #include "GraphicsExecutionContext.h"
 #include "PresentationResources.h"
@@ -138,6 +140,200 @@ struct LibplaceboImportedResourceLayout
     return true;
   }
 };
+
+/*!
+ * \brief Translate one canonical decoded-image component semantic to libplacebo.
+ *
+ * This is a renderer-adapter operation only. It performs no backend capability
+ * discovery and does not alter canonical decoded-image or transport facts.
+ */
+
+inline int LibplaceboChannelForSourceSemantic(
+    KODI::VIDEO::VideoSourceComponentSemantic semantic)
+{
+  switch (semantic)
+  {
+    case KODI::VIDEO::VideoSourceComponentSemantic::LUMA:
+      return PL_CHANNEL_Y;
+
+    case KODI::VIDEO::VideoSourceComponentSemantic::CHROMA_BLUE:
+      return PL_CHANNEL_CB;
+
+    case KODI::VIDEO::VideoSourceComponentSemantic::CHROMA_RED:
+      return PL_CHANNEL_CR;
+
+    case KODI::VIDEO::VideoSourceComponentSemantic::RED:
+      return PL_CHANNEL_R;
+
+    case KODI::VIDEO::VideoSourceComponentSemantic::GREEN:
+      return PL_CHANNEL_G;
+
+    case KODI::VIDEO::VideoSourceComponentSemantic::BLUE:
+      return PL_CHANNEL_B;
+
+    case KODI::VIDEO::VideoSourceComponentSemantic::ALPHA:
+      return PL_CHANNEL_A;
+
+    default:
+      return PL_CHANNEL_NONE;
+  }
+}
+
+/*!
+ * \brief Build renderer-facing libplacebo plane semantics from a decoded image.
+ *
+ * The returned layout is realization input/evidence, not source authority.
+ * Physical format, modifier and device capability remain backend queries.
+ */
+inline std::optional<LibplaceboImportedResourceLayout>
+DescribeLibplaceboImportedResourceLayout(
+    const KODI::VIDEO::VideoDecodedImageDescription& decodedImage)
+{
+  if (!decodedImage.IsStructurallyValid())
+    return std::nullopt;
+
+  LibplaceboImportedResourceLayout layout;
+
+  layout.sourceLayoutKind =
+      decodedImage.sourceLayoutKind;
+
+  layout.decodedWidth =
+      decodedImage.decodedWidth;
+
+  layout.decodedHeight =
+      decodedImage.decodedHeight;
+
+  layout.sampleDepth =
+      decodedImage.packing.sampleDepth;
+
+  layout.storageDepth =
+      decodedImage.packing.storageDepth;
+
+  layout.bitShift =
+      decodedImage.packing.bitShift;
+
+  layout.planes.reserve(
+      decodedImage.planes.size());
+
+  for (const auto& decodedPlane :
+       decodedImage.planes)
+  {
+    LibplaceboImportedPlaneLayout plane;
+
+    plane.planeIndex =
+        decodedPlane.planeIndex;
+
+    plane.width =
+        decodedPlane.width;
+
+    plane.height =
+        decodedPlane.height;
+
+    plane.componentCount =
+        decodedPlane.componentCount;
+
+    plane.componentMapping.fill(
+        PL_CHANNEL_NONE);
+
+    for (uint8_t component = 0;
+         component < decodedPlane.componentCount;
+         ++component)
+    {
+      const int channel =
+          LibplaceboChannelForSourceSemantic(
+              decodedPlane
+                  .components[component]
+                  .semantic);
+
+      if (channel == PL_CHANNEL_NONE)
+        return std::nullopt;
+
+      plane.componentMapping[component] =
+          channel;
+    }
+
+    if (!plane.IsStructurallyValid())
+      return std::nullopt;
+
+    layout.planes.push_back(
+        std::move(plane));
+  }
+
+  if (!layout.IsStructurallyValid())
+    return std::nullopt;
+
+  return layout;
+}
+
+
+/*!
+ * \brief Reconcile external transport topology with canonical decoded-image topology.
+ *
+ * This checks only facts shared by both contracts: structural validity, exported
+ * extent, plane count and ordered plane identity. Physical format, modifier and
+ * device capability are deliberately qualified by the backend.
+ */
+inline bool IsLibplaceboExternalImageTopologyCompatible(
+    const ExternalImageDescriptor& descriptor,
+    const KODI::VIDEO::VideoDecodedImageDescription& decodedImage)
+{
+  if (!descriptor.IsStructurallyValid() ||
+      !decodedImage.IsStructurallyValid() ||
+      descriptor.width != decodedImage.decodedWidth ||
+      descriptor.height != decodedImage.decodedHeight ||
+      descriptor.layers.size() != decodedImage.planes.size())
+  {
+    return false;
+  }
+
+  for (std::size_t index = 0;
+       index < descriptor.layers.size();
+       ++index)
+  {
+    const auto& layer =
+        descriptor.layers[index];
+
+    const auto& decodedPlane =
+        decodedImage.planes[index];
+
+    if (layer.planeIndex !=
+        decodedPlane.planeIndex)
+    {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+/*!
+ * \brief Build libplacebo image inventory from qualified realization layout.
+ *
+ * The plane count and geometry are consumed, not re-derived from format names.
+ * Canonical decoded-image semantics are defined upstream.
+ */
+inline std::vector<LibplaceboImportedImageDescriptor>
+DescribeLibplaceboImportedImages(
+    const LibplaceboImportedResourceLayout& layout)
+{
+  std::vector<LibplaceboImportedImageDescriptor> images;
+
+  if (!layout.IsStructurallyValid())
+    return images;
+
+  images.reserve(layout.planes.size());
+
+  for (const auto& plane : layout.planes)
+  {
+    images.push_back(
+        {plane.planeIndex,
+         plane.width,
+         plane.height});
+  }
+
+  return images;
+}
+
 
 /*! \brief Immutable, diagnostic-only host upload facts for one software plane.
  *

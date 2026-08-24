@@ -109,7 +109,13 @@ struct ExternalImageObjectDescriptor
   }
 };
 
-/*!\brief One separately importable, one-plane external image/layer. */
+/*!
+ * rief Physical transport facts for one separately importable, one-plane external layer.
+ *
+ * Decoded plane geometry, component semantics and sample packing are canonical
+ * decoded-image facts and are deliberately not duplicated here.
+ */
+
 struct ExternalImageLayerDescriptor
 {
   uint32_t planeIndex{};
@@ -117,18 +123,10 @@ struct ExternalImageLayerDescriptor
   uint32_t objectIndex{};
   uint64_t offset{};
   uint64_t stride{};
-  uint32_t width{};
-  uint32_t height{};
-  uint8_t componentCount{};
-  std::array<int, 4> componentMapping{};
-  uint8_t sampleDepth{};
-  uint8_t storageDepth{};
-  uint8_t bitShift{};
 
   [[nodiscard]] bool IsStructurallyValid() const
   {
-    return format.IsValid() && stride != 0 && width != 0 && height != 0 && componentCount != 0 &&
-           componentCount <= 4 && sampleDepth != 0 && storageDepth >= sampleDepth;
+    return format.IsValid() && stride != 0;
   }
 };
 

@@ -211,12 +211,9 @@ TEST(LibplaceboArchitectureTrenchTest, ExternalImageDescriptionIsMoveOnlyAndVali
   descriptor.sourceFormat = {0x3231564e};
   descriptor.objects.emplace_back(ExternalImageHandle{dup(STDIN_FILENO)}, 4096,
                                   ExternalImageModifier::ImplicitOrUnknown());
-  descriptor.layers = {{0, {0x20203852}, 0, 0, 1920, 1920, 1080, 1,
-                        {PL_CHANNEL_Y, PL_CHANNEL_NONE, PL_CHANNEL_NONE, PL_CHANNEL_NONE}, 8, 8,
-                        0},
-                       {1, {0x38385247}, 0, 2048, 1920, 960, 540, 2,
-                        {PL_CHANNEL_CB, PL_CHANNEL_CR, PL_CHANNEL_NONE, PL_CHANNEL_NONE}, 8, 8,
-                        0}};
+  descriptor.layers = {
+      {0, {0x20203852}, 0, 0, 1920},
+      {1, {0x38385247}, 0, 2048, 1920}};
 
   EXPECT_TRUE(descriptor.IsStructurallyValid());
   EXPECT_TRUE(descriptor.objects.front().handle.IsValid());

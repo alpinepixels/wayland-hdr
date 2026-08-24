@@ -99,31 +99,20 @@ LibplaceboBackendSnapshot Backend(uint64_t generation = 9)
           {LibplaceboExecutionDomainKind::CONTEXT_AFFINE, generation}};
 }
 
-ExternalImageLayerDescriptor Layer(uint32_t index,
-                                   uint32_t object,
-                                   uint32_t format,
-                                   uint32_t width,
-                                   uint32_t height,
-                                   uint8_t components,
-                                   uint8_t sampleDepth,
-                                   uint8_t storageDepth,
-                                   uint8_t bitShift)
+
+ExternalImageLayerDescriptor Layer(
+    uint32_t index,
+    uint32_t object,
+    uint32_t format,
+    uint64_t stride)
 {
   ExternalImageLayerDescriptor layer;
+
   layer.planeIndex = index;
   layer.objectIndex = object;
   layer.format = {format};
-  layer.stride = static_cast<uint64_t>(width) * components * storageDepth / 8;
-  layer.width = width;
-  layer.height = height;
-  layer.componentCount = components;
-  layer.componentMapping =
-      components == 1
-          ? std::array<int, 4>{PL_CHANNEL_Y, PL_CHANNEL_NONE, PL_CHANNEL_NONE, PL_CHANNEL_NONE}
-          : std::array<int, 4>{PL_CHANNEL_CB, PL_CHANNEL_CR, PL_CHANNEL_NONE, PL_CHANNEL_NONE};
-  layer.sampleDepth = sampleDepth;
-  layer.storageDepth = storageDepth;
-  layer.bitShift = bitShift;
+  layer.stride = stride;
+
   return layer;
 }
 
@@ -139,24 +128,109 @@ ExternalImageDescriptor Descriptor(bool p010 = false, bool separateObjects = fal
     descriptor.objects.emplace_back(ExternalImageHandle{dup(STDIN_FILENO)}, 4096,
                                     ExternalImageModifier::Explicit(0));
   descriptor.layers.push_back(
-      Layer(0, 0, p010 ? DRM_R16 : DRM_R8, 16, 8, 1, p010 ? 10 : 8, p010 ? 16 : 8, p010 ? 6 : 0));
-  descriptor.layers.push_back(Layer(1, separateObjects ? 1 : 0, p010 ? DRM_GR1616 : DRM_GR88, 8, 4,
-                                    2, p010 ? 10 : 8, p010 ? 16 : 8, p010 ? 6 : 0));
+      Layer(
+          0,
+          0,
+          p010 ? DRM_R16 : DRM_R8,
+          p010 ? 32U : 16U));
+  descriptor.layers.push_back(Layer(
+          1,
+          separateObjects ? 1U : 0U,
+          p010 ? DRM_GR1616 : DRM_GR88,
+          p010 ? 32U : 16U));
   return descriptor;
 }
 
-LibplaceboImportedResourceLayout Layout(bool p010 = false)
+
+KODI::VIDEO::VideoDecodedImageDescription
+Description(
+    bool p010 = false)
 {
-  LibplaceboImportedResourceLayout layout;
-  layout.sourceLayoutKind = VideoSourceLayoutKind::HARDWARE_PLANES;
-  layout.decodedWidth = 16;
-  layout.decodedHeight = 8;
-  layout.sampleDepth = p010 ? 10 : 8;
-  layout.storageDepth = p010 ? 16 : 8;
-  layout.bitShift = p010 ? 6 : 0;
-  layout.planes = {{0, 16, 8, 1, {PL_CHANNEL_Y, PL_CHANNEL_NONE, PL_CHANNEL_NONE, PL_CHANNEL_NONE}},
-                   {1, 8, 4, 2, {PL_CHANNEL_CB, PL_CHANNEL_CR, PL_CHANNEL_NONE, PL_CHANNEL_NONE}}};
-  return layout;
+  const uint8_t sampleDepth =
+      p010 ? 10U : 8U;
+
+  const uint8_t storageDepth =
+      p010 ? 16U : 8U;
+
+  const uint8_t bitShift =
+      p010 ? 6U : 0U;
+
+  KODI::VIDEO::VideoDecodedImageDescription
+      decoded;
+
+  decoded.sourceLayoutKind =
+      VideoSourceLayoutKind::
+          HARDWARE_PLANES;
+
+  decoded.organization =
+      VideoSourcePixelOrganization::YUV;
+
+  decoded.chromaSubsampling = {
+      true,
+      1,
+      1};
+
+  decoded.decodedWidth =
+      16;
+
+  decoded.decodedHeight =
+      8;
+
+  decoded.packing = {
+      sampleDepth,
+      storageDepth,
+      bitShift,
+      bitShift == 0
+          ? VideoSamplePacking::LSB_ALIGNED
+          : VideoSamplePacking::MSB_ALIGNED};
+
+  KODI::VIDEO::
+      VideoDecodedImagePlaneDescription y;
+
+  y.planeIndex = 0;
+  y.width = 16;
+  y.height = 8;
+  y.componentCount = 1;
+
+  y.components[0] = {
+      VideoSourceComponentSemantic::LUMA,
+      0,
+      sampleDepth,
+      bitShift,
+      0,
+      p010 ? 2U : 1U};
+
+  KODI::VIDEO::
+      VideoDecodedImagePlaneDescription uv;
+
+  uv.planeIndex = 1;
+  uv.width = 8;
+  uv.height = 4;
+  uv.componentCount = 2;
+
+  uv.components[0] = {
+      VideoSourceComponentSemantic::
+          CHROMA_BLUE,
+      1,
+      sampleDepth,
+      bitShift,
+      0,
+      p010 ? 4U : 2U};
+
+  uv.components[1] = {
+      VideoSourceComponentSemantic::
+          CHROMA_RED,
+      1,
+      sampleDepth,
+      bitShift,
+      p010 ? 2U : 1U,
+      p010 ? 4U : 2U};
+
+  decoded.planes = {
+      y,
+      uv};
+
+  return decoded;
 }
 
 LibplaceboDmaBufImportRequest Request(ExternalImageDescriptor& descriptor,
@@ -170,7 +244,7 @@ LibplaceboDmaBufImportRequest Request(ExternalImageDescriptor& descriptor,
           backend,
           {Context(generation), backend.executionDomain, LibplaceboExecutionLeaseStatus::ACCEPTED},
           {17},
-          Layout(p010),
+          Description(p010),
           {}};
 }
 
@@ -194,6 +268,44 @@ protected:
   }
 };
 } // namespace
+
+
+TEST(
+    LibplaceboDmaBufNeutralTranslationTest,
+    MapsNeutralYuvOnlyAtLibplaceboConsumerBoundary)
+{
+  const auto decoded =
+      Description(false);
+
+  ASSERT_TRUE(
+      decoded.IsStructurallyValid());
+
+  const auto realized =
+      DescribeLibplaceboImportedResourceLayout(
+          decoded);
+
+  ASSERT_TRUE(
+      realized.has_value());
+
+  ASSERT_EQ(
+      realized->planes.size(),
+      2U);
+
+  EXPECT_EQ(
+      realized->planes[0]
+          .componentMapping[0],
+      PL_CHANNEL_Y);
+
+  EXPECT_EQ(
+      realized->planes[1]
+          .componentMapping[0],
+      PL_CHANNEL_CB);
+
+  EXPECT_EQ(
+      realized->planes[1]
+          .componentMapping[1],
+      PL_CHANNEL_CR);
+}
 
 TEST_F(OpenGLLibplaceboDmaBufImporterTest, Nv12StagesTwoPlanesBeforePublishingOwnedTextures)
 {

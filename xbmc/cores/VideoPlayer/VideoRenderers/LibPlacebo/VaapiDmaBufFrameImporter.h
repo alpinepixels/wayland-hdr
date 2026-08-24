@@ -5,6 +5,8 @@
 
 #pragma once
 
+#include "cores/VideoPlayer/VideoDecodedImageDescription.h"
+
 #include "ExternalImageDeviceDomain.h"
 #include "LibplaceboFrameImporter.h"
 #include "OpenGLLibplaceboDmaBufImporter.h"
@@ -29,7 +31,7 @@ struct VaapiDmaBufExportResult
 {
   LibplaceboOperationStatus status{LibplaceboOperationStatus::UNSUPPORTED_SOURCE_RESOURCE};
   std::optional<ExternalImageDescriptor> descriptor;
-  std::optional<LibplaceboImportedResourceLayout> layout;
+  std::optional<KODI::VIDEO::VideoDecodedImageDescription> decodedImage;
   ExternalImageDeviceDomainIdentity decodeDeviceDomain;
   std::unique_ptr<IImportedSourceLifetime> sourceLifetime;
 

@@ -22,11 +22,6 @@ namespace KODI::VIDEO::LIBPLACEBO
 {
 namespace
 {
-constexpr std::array<int, 4> Y_MAPPING{PL_CHANNEL_Y, PL_CHANNEL_NONE, PL_CHANNEL_NONE,
-                                       PL_CHANNEL_NONE};
-constexpr std::array<int, 4> UV_MAPPING{PL_CHANNEL_CB, PL_CHANNEL_CR, PL_CHANNEL_NONE,
-                                        PL_CHANNEL_NONE};
-
 std::atomic<uint64_t> g_importAttemptSequence{0};
 std::atomic<uint64_t> g_successfulTextureCreates{0};
 std::atomic<uint64_t> g_textureDestroys{0};
@@ -76,11 +71,6 @@ uint64_t NextImportAttemptId()
   return g_importAttemptSequence.fetch_add(1, std::memory_order_relaxed) + 1;
 }
 
-bool SameMapping(const std::array<int, 4>& left, const std::array<int, 4>& right)
-{
-  return std::equal(left.begin(), left.end(), right.begin());
-}
-
 void DestroyCandidate(const LibplaceboDmaBufImportApi& api,
                       pl_gpu gpu,
                       LibplaceboImportedResourceBundle& candidate)
@@ -98,53 +88,34 @@ void DestroyCandidate(const LibplaceboDmaBufImportApi& api,
   candidate.planes.clear();
 }
 
-LibplaceboOperationStatus ValidateTopology(const ExternalImageDescriptor& descriptor,
-                                           const LibplaceboImportedResourceLayout& layout)
-{
-  if (descriptor.layers.size() != 2 || layout.planes.size() != 2 ||
-      layout.sourceLayoutKind != KODI::VIDEO::VideoSourceLayoutKind::HARDWARE_PLANES)
-  {
-    CLog::Log(LOGWARNING,
-              "STANDALONE-LIBPLACEBO GL DMA-BUF rejected topology descriptorLayers={} "
-              "layoutPlanes={} sourceLayout={}",
-              descriptor.layers.size(), layout.planes.size(),
-              static_cast<int>(layout.sourceLayoutKind));
-    return LibplaceboOperationStatus::UNSUPPORTED_EXTERNAL_TOPOLOGY;
-  }
 
-  const auto& y = descriptor.layers[0];
-  const auto& uv = descriptor.layers[1];
-  const bool p010 = layout.sampleDepth == 10 && layout.storageDepth == 16 && layout.bitShift == 6;
-  const bool nv12 = layout.sampleDepth == 8 && layout.storageDepth == 8 && layout.bitShift == 0;
-  if (!p010 && !nv12)
+LibplaceboOperationStatus ValidateTopology(
+    const ExternalImageDescriptor& descriptor,
+    const KODI::VIDEO::VideoDecodedImageDescription& decodedImage)
+{
+  if (!IsLibplaceboExternalImageTopologyCompatible(
+          descriptor,
+          decodedImage))
   {
-    CLog::Log(LOGWARNING,
-              "STANDALONE-LIBPLACEBO GL DMA-BUF rejected packing sampleDepth={} storageDepth={} "
-              "bitShift={}",
-              layout.sampleDepth, layout.storageDepth, layout.bitShift);
-    return LibplaceboOperationStatus::UNSUPPORTED_EXTERNAL_TOPOLOGY;
-  }
-  if (y.componentCount != 1 || !SameMapping(y.componentMapping, Y_MAPPING) ||
-      uv.componentCount != 2 || !SameMapping(uv.componentMapping, UV_MAPPING) ||
-      y.width != descriptor.width || y.height != descriptor.height ||
-      uv.width != (descriptor.width + 1) / 2 || uv.height != (descriptor.height + 1) / 2 ||
-      y.sampleDepth != (p010 ? 10 : 8) || uv.sampleDepth != (p010 ? 10 : 8) ||
-      y.storageDepth != (p010 ? 16 : 8) || uv.storageDepth != (p010 ? 16 : 8) ||
-      y.bitShift != (p010 ? 6 : 0) || uv.bitShift != (p010 ? 6 : 0) ||
-      layout.sampleDepth != y.sampleDepth || layout.storageDepth != y.storageDepth ||
-      layout.bitShift != y.bitShift || layout.planes[0].width != y.width ||
-      layout.planes[0].height != y.height || layout.planes[1].width != uv.width ||
-      layout.planes[1].height != uv.height ||
-      !SameMapping(layout.planes[0].componentMapping, y.componentMapping) ||
-      !SameMapping(layout.planes[1].componentMapping, uv.componentMapping))
-  {
-    CLog::Log(LOGWARNING,
-              "STANDALONE-LIBPLACEBO GL DMA-BUF rejected exact two-plane topology "
-              "y={}x{} components={} uv={}x{} components={} expected={}x{}/{}x{}",
-              y.width, y.height, y.componentCount, uv.width, uv.height, uv.componentCount,
-              descriptor.width, descriptor.height, (descriptor.width + 1) / 2,
-              (descriptor.height + 1) / 2);
-    return LibplaceboOperationStatus::UNSUPPORTED_EXTERNAL_TOPOLOGY;
+    CLog::Log(
+        LOGWARNING,
+        "STANDALONE-LIBPLACEBO GL DMA-BUF rejected "
+        "neutral/physical topology "
+        "descriptor={}x{} layers={} "
+        "decoded={}x{} planes={} "
+        "sampleDepth={} storageDepth={} bitShift={}",
+        descriptor.width,
+        descriptor.height,
+        descriptor.layers.size(),
+        decodedImage.decodedWidth,
+        decodedImage.decodedHeight,
+        decodedImage.planes.size(),
+        decodedImage.packing.sampleDepth,
+        decodedImage.packing.storageDepth,
+        decodedImage.packing.bitShift);
+
+    return LibplaceboOperationStatus::
+        UNSUPPORTED_EXTERNAL_TOPOLOGY;
   }
 
   return LibplaceboOperationStatus::SUCCESS;
@@ -187,7 +158,7 @@ LibplaceboOperationStatus COpenGLLibplaceboDmaBufImporter::CanImport(
   if (!request.importDeviceDomain.IsValid())
     return LibplaceboOperationStatus::INCOMPATIBLE_EXTERNAL_DEVICE_DOMAIN;
 
-  const auto topology = ValidateTopology(*request.descriptor, request.layout);
+  const auto topology = ValidateTopology(*request.descriptor, request.decodedImage);
   if (topology != LibplaceboOperationStatus::SUCCESS)
     return topology;
 
@@ -217,25 +188,61 @@ LibplaceboDmaBufImportResult COpenGLLibplaceboDmaBufImporter::Import(
   if (admission != LibplaceboOperationStatus::SUCCESS)
     return {admission, std::nullopt};
 
+  const auto realizedLayout =
+      DescribeLibplaceboImportedResourceLayout(
+          request.decodedImage);
+
+  if (!realizedLayout)
+  {
+    return {
+        LibplaceboOperationStatus::
+            UNSUPPORTED_EXTERNAL_TOPOLOGY,
+        std::nullopt};
+  }
+
+  auto images =
+      DescribeLibplaceboImportedImages(
+          *realizedLayout);
+
+  if (images.size() !=
+      request.descriptor->layers.size())
+  {
+    return {
+        LibplaceboOperationStatus::
+            UNSUPPORTED_EXTERNAL_TOPOLOGY,
+        std::nullopt};
+  }
+
   LibplaceboImportedResourceBundle candidate{
       request.resource,
       request.expectedExecutionContext,
       LibplaceboFrameImporterKind::EXTERNAL_IMAGE,
-      {{0, request.descriptor->layers[0].width, request.descriptor->layers[0].height},
-       {1, request.descriptor->layers[1].width, request.descriptor->layers[1].height}},
+      std::move(images),
       LibplaceboImportedResourceRetirementObligation::IMPORTER_RELEASE_REQUIRED,
-      request.layout,
+      *realizedLayout,
       MakeExternalLayout(*request.descriptor)};
-  candidate.planes.reserve(request.descriptor->layers.size());
+
+  candidate.planes.reserve(
+      request.descriptor->layers.size());
 
   for (const auto& layer : request.descriptor->layers)
   {
-    const auto& object = request.descriptor->objects[layer.objectIndex];
-    const pl_fmt format = m_api.findFourcc(request.backend.gpu, layer.format.value);
+    const auto& object =
+        request.descriptor->objects[
+            layer.objectIndex];
+
+    const auto& realizedPlane =
+        realizedLayout->planes[
+            layer.planeIndex];
+
+    const pl_fmt format =
+        m_api.findFourcc(
+            request.backend.gpu,
+            layer.format.value);
 
     pl_tex_params externalParams{};
-    externalParams.w = static_cast<int>(layer.width);
-    externalParams.h = static_cast<int>(layer.height);
+    externalParams.w = static_cast<int>(realizedPlane.width);
+    externalParams.h = static_cast<int>(realizedPlane.height);
     externalParams.format = format;
     externalParams.sampleable = true;
     externalParams.blit_src = true;
@@ -258,7 +265,7 @@ LibplaceboDmaBufImportResult COpenGLLibplaceboDmaBufImporter::Import(
               importAttemptId, request.exportIdentity.sequence,
               request.exportIdentity.sourceResourceId, layer.planeIndex,
               request.descriptor->layers.size(), candidate.planes.size(),
-              layer.format.value, layer.width, layer.height, object.handle.Get(),
+              layer.format.value, realizedPlane.width, realizedPlane.height, object.handle.Get(),
               layer.stride, externalParams.shared_mem.stride_w, layer.offset,
               object.size, object.modifier.value,
               openFdsBefore.has_value() ? static_cast<int64_t>(*openFdsBefore) : -1);
@@ -280,7 +287,7 @@ LibplaceboDmaBufImportResult COpenGLLibplaceboDmaBufImporter::Import(
                 importAttemptId, request.exportIdentity.sequence,
                 request.exportIdentity.sourceResourceId, layer.planeIndex,
                 request.descriptor->layers.size(), candidate.planes.size(),
-                rollbackTextures, layer.format.value, layer.width, layer.height,
+                rollbackTextures, layer.format.value, realizedPlane.width, realizedPlane.height,
                 object.handle.Get(), layer.stride, externalParams.shared_mem.stride_w,
                 layer.offset, object.size, object.modifier.value,
                 openFdsBefore.has_value() ? static_cast<int64_t>(*openFdsBefore) : -1,
@@ -299,8 +306,8 @@ LibplaceboDmaBufImportResult COpenGLLibplaceboDmaBufImporter::Import(
 
 
     pl_tex_params ownedParams{};
-    ownedParams.w = static_cast<int>(layer.width);
-    ownedParams.h = static_cast<int>(layer.height);
+    ownedParams.w = static_cast<int>(realizedPlane.width);
+    ownedParams.h = static_cast<int>(realizedPlane.height);
     ownedParams.format = format;
     ownedParams.sampleable = true;
     ownedParams.blit_dst = true;
@@ -314,7 +321,7 @@ LibplaceboDmaBufImportResult COpenGLLibplaceboDmaBufImporter::Import(
                 "format={} extent={}x{}",
                 importAttemptId, request.exportIdentity.sequence,
                 request.exportIdentity.sourceResourceId, layer.planeIndex,
-                layer.format.value, layer.width, layer.height);
+                layer.format.value, realizedPlane.width, realizedPlane.height);
 
       RecordTextureDestroy(externalTexture);
       m_api.destroyTexture(request.backend.gpu, &externalTexture);
@@ -360,8 +367,8 @@ LibplaceboDmaBufImportResult COpenGLLibplaceboDmaBufImporter::Import(
               externalCreates, externalLive, ownedCreates, ownedLive);
 
     imported.plane.texture = imported.texture;
-    imported.plane.components = layer.componentCount;
-    std::copy(layer.componentMapping.begin(), layer.componentMapping.end(),
+    imported.plane.components = realizedPlane.componentCount;
+    std::copy(realizedPlane.componentMapping.begin(), realizedPlane.componentMapping.end(),
               std::begin(imported.plane.component_mapping));
     imported.plane.shift_x = 0;
     imported.plane.shift_y = 0;

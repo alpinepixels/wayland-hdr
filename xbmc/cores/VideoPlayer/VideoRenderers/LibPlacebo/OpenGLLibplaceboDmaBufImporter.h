@@ -5,6 +5,8 @@
 
 #pragma once
 
+#include "cores/VideoPlayer/VideoDecodedImageDescription.h"
+
 #include "ExternalImageDeviceDomain.h"
 #include "LibplaceboBackend.h"
 #include "LibplaceboImportedResource.h"
@@ -49,16 +51,16 @@ struct LibplaceboDmaBufImportRequest
   LibplaceboBackendSnapshot backend;
   LibplaceboBackendExecutionLease executionLease;
   ExternalImageDeviceDomainIdentity importDeviceDomain;
-  LibplaceboImportedResourceLayout layout;
+  KODI::VIDEO::VideoDecodedImageDescription decodedImage;
 
-  // P2.1 diagnostic correlation only. Deliberately excluded from structural admission.
+  // Diagnostic correlation only; deliberately excluded from structural admission.
   ExternalImageExportIdentity exportIdentity;
 
   [[nodiscard]] bool IsStructurallyValid() const
   {
     return descriptor != nullptr && descriptor->IsStructurallyValid() &&
            resource.IsStructurallyValid() && expectedExecutionContext.IsValid() &&
-           backend.IsReady() && executionLease.IsAccepted() && layout.IsStructurallyValid();
+           backend.IsReady() && executionLease.IsAccepted() && decodedImage.IsStructurallyValid();
   }
 };
 

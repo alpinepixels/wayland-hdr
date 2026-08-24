@@ -8,6 +8,7 @@
 
 #include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h"
 #include "cores/VideoPlayer/DVDCodecs/Video/VideoColorStateFFmpeg.h"
+#include "cores/VideoPlayer/VideoDecodedImageDescription.h"
 #include "cores/VideoPlayer/DVDStreamInfo.h"
 #include "cores/VideoPlayer/VideoColorPolicy.h"
 #include "cores/VideoPlayer/VideoColorSemanticCandidate.h"
@@ -175,6 +176,221 @@ void AddParsedDoviMetadata(AVFrame& frame,
   av_free(metadata);
 }
 } // unnamed namespace
+
+
+TEST(TestVideoColorStateFFmpeg,
+     DecodedImageDescriptionPreserves422TwelveBitThreePlaneSemanticsWithoutBackend)
+{
+  auto source =
+      KODI::VIDEO::BuildUnknownVideoSourceColorState(
+          3840,
+          2160,
+          3840,
+          2160,
+          AV_PIX_FMT_YUV422P12LE);
+
+  source.encoding.chromaLocation =
+      AVCHROMA_LOC_LEFT;
+
+  ASSERT_TRUE(source.IsStructurallyValid());
+
+  const auto description =
+      KODI::VIDEO::DescribeDecodedImage(
+          source.layout);
+
+  ASSERT_TRUE(description.has_value());
+  ASSERT_TRUE(description->IsStructurallyValid());
+
+  EXPECT_EQ(
+      description->organization,
+      KODI::VIDEO::VideoSourcePixelOrganization::YUV);
+
+  EXPECT_TRUE(
+      description->chromaSubsampling.applicable);
+
+  EXPECT_EQ(
+      description->chromaSubsampling.widthShift,
+      1);
+
+  EXPECT_EQ(
+      description->chromaSubsampling.heightShift,
+      0);
+
+  EXPECT_EQ(
+      description->packing.sampleDepth,
+      12);
+
+  EXPECT_EQ(
+      description->packing.storageDepth,
+      16);
+
+  EXPECT_EQ(
+      description->packing.bitShift,
+      0);
+
+  EXPECT_EQ(
+      description->packing.alignment,
+      KODI::VIDEO::VideoSamplePacking::LSB_ALIGNED);
+
+  ASSERT_EQ(
+      description->planes.size(),
+      3U);
+
+  EXPECT_EQ(
+      description->planes[0].width,
+      3840U);
+
+  EXPECT_EQ(
+      description->planes[0].height,
+      2160U);
+
+  EXPECT_EQ(
+      description->planes[1].width,
+      1920U);
+
+  EXPECT_EQ(
+      description->planes[1].height,
+      2160U);
+
+  EXPECT_EQ(
+      description->planes[2].width,
+      1920U);
+
+  EXPECT_EQ(
+      description->planes[2].height,
+      2160U);
+
+  ASSERT_EQ(
+      description->planes[0].componentCount,
+      1);
+
+  ASSERT_EQ(
+      description->planes[1].componentCount,
+      1);
+
+  ASSERT_EQ(
+      description->planes[2].componentCount,
+      1);
+
+  EXPECT_EQ(
+      description->planes[0].components[0].semantic,
+      KODI::VIDEO::VideoSourceComponentSemantic::LUMA);
+
+  EXPECT_EQ(
+      description->planes[1].components[0].semantic,
+      KODI::VIDEO::VideoSourceComponentSemantic::CHROMA_BLUE);
+
+  EXPECT_EQ(
+      description->planes[2].components[0].semantic,
+      KODI::VIDEO::VideoSourceComponentSemantic::CHROMA_RED);
+
+  EXPECT_EQ(
+      source.encoding.chromaLocation,
+      AVCHROMA_LOC_LEFT);
+}
+
+TEST(TestVideoColorStateFFmpeg,
+     DecodedImageDescriptionPreservesP012MemoryPackingWithoutBackend)
+{
+  const auto source =
+      KODI::VIDEO::BuildUnknownVideoSourceColorState(
+          1920,
+          1080,
+          1920,
+          1080,
+          AV_PIX_FMT_P012LE);
+
+  ASSERT_TRUE(source.IsStructurallyValid());
+
+  const auto description =
+      KODI::VIDEO::DescribeDecodedImage(
+          source.layout);
+
+  ASSERT_TRUE(description.has_value());
+  ASSERT_TRUE(description->IsStructurallyValid());
+
+  EXPECT_EQ(
+      description->packing.sampleDepth,
+      12);
+
+  EXPECT_EQ(
+      description->packing.storageDepth,
+      16);
+
+  EXPECT_EQ(
+      description->packing.bitShift,
+      4);
+
+  EXPECT_EQ(
+      description->packing.alignment,
+      KODI::VIDEO::VideoSamplePacking::MSB_ALIGNED);
+
+  ASSERT_EQ(
+      description->planes.size(),
+      2U);
+
+  EXPECT_EQ(
+      description->planes[0].width,
+      1920U);
+
+  EXPECT_EQ(
+      description->planes[0].height,
+      1080U);
+
+  EXPECT_EQ(
+      description->planes[1].width,
+      960U);
+
+  EXPECT_EQ(
+      description->planes[1].height,
+      540U);
+
+  ASSERT_EQ(
+      description->planes[0].componentCount,
+      1);
+
+  ASSERT_EQ(
+      description->planes[1].componentCount,
+      2);
+
+  const auto& y =
+      description->planes[0].components[0];
+
+  EXPECT_EQ(
+      y.semantic,
+      KODI::VIDEO::VideoSourceComponentSemantic::LUMA);
+
+  EXPECT_EQ(y.sampleDepth, 12);
+  EXPECT_EQ(y.bitShift, 4);
+  EXPECT_EQ(y.byteOffset, 0U);
+  EXPECT_EQ(y.byteStep, 2U);
+
+  const auto& cb =
+      description->planes[1].components[0];
+
+  const auto& cr =
+      description->planes[1].components[1];
+
+  EXPECT_EQ(
+      cb.semantic,
+      KODI::VIDEO::VideoSourceComponentSemantic::CHROMA_BLUE);
+
+  EXPECT_EQ(
+      cr.semantic,
+      KODI::VIDEO::VideoSourceComponentSemantic::CHROMA_RED);
+
+  EXPECT_EQ(cb.sampleDepth, 12);
+  EXPECT_EQ(cr.sampleDepth, 12);
+
+  EXPECT_EQ(cb.bitShift, 4);
+  EXPECT_EQ(cr.bitShift, 4);
+
+  EXPECT_EQ(cb.byteOffset, 0U);
+  EXPECT_EQ(cr.byteOffset, 2U);
+
+  EXPECT_EQ(cb.byteStep, 4U);
+  EXPECT_EQ(cr.byteStep, 4U);
+}
 
 TEST(TestVideoColorStateFFmpeg, FrameColorFieldsOverrideCodecAndStreamDefaults)
 {

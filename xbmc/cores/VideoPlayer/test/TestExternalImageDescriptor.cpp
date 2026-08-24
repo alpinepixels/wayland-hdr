@@ -22,49 +22,68 @@ using namespace KODI::VIDEO::LIBPLACEBO;
 
 namespace
 {
-ExternalImageLayerDescriptor Layer(uint32_t index,
-                                   uint32_t object,
-                                   ExternalImageFormat format,
-                                   uint32_t width,
-                                   uint32_t height,
-                                   uint8_t components,
-                                   uint8_t sampleDepth,
-                                   uint8_t storageDepth,
-                                   uint8_t shift)
+
+ExternalImageLayerDescriptor Layer(
+    uint32_t index,
+    uint32_t object,
+    ExternalImageFormat format,
+    uint64_t stride)
 {
   ExternalImageLayerDescriptor layer;
+
   layer.planeIndex = index;
   layer.format = format;
   layer.objectIndex = object;
-  layer.stride = width * storageDepth / 8 * components;
-  layer.width = width;
-  layer.height = height;
-  layer.componentCount = components;
-  layer.componentMapping = components == 1
-                               ? std::array<int, 4>{PL_CHANNEL_Y, PL_CHANNEL_NONE, PL_CHANNEL_NONE,
-                                                    PL_CHANNEL_NONE}
-                               : std::array<int, 4>{PL_CHANNEL_CB, PL_CHANNEL_CR, PL_CHANNEL_NONE,
-                                                    PL_CHANNEL_NONE};
-  layer.sampleDepth = sampleDepth;
-  layer.storageDepth = storageDepth;
-  layer.bitShift = shift;
+  layer.stride = stride;
+
   return layer;
 }
 
-ExternalImageDescriptor Descriptor(int fd0, int fd1 = -1)
+
+ExternalImageDescriptor Descriptor(
+    int fd0,
+    int fd1 = -1)
 {
   ExternalImageDescriptor descriptor;
+
   descriptor.width = 1920;
   descriptor.height = 1080;
-  descriptor.sourceFormat = {0x3231564e}; // diagnostic VA NV12 fourcc
-  descriptor.objects.emplace_back(ExternalImageHandle{fd0}, 4 * 1024 * 1024,
-                                  ExternalImageModifier::ImplicitOrUnknown());
+
+  descriptor.sourceFormat = {
+      0x3231564e};
+
+  descriptor.objects.emplace_back(
+      ExternalImageHandle{fd0},
+      4 * 1024 * 1024,
+      ExternalImageModifier::
+          ImplicitOrUnknown());
+
   if (fd1 != -1)
-    descriptor.objects.emplace_back(ExternalImageHandle{fd1}, 2 * 1024 * 1024,
-                                    ExternalImageModifier::Explicit(0));
-  descriptor.layers.push_back(Layer(0, 0, {0x20203852}, 1920, 1080, 1, 8, 8, 0));
-  descriptor.layers.push_back(Layer(1, fd1 == -1 ? 0 : 1, {0x38385247}, 960, 540, 2, 8, 8, 0));
-  descriptor.layers[1].offset = 2048;
+  {
+    descriptor.objects.emplace_back(
+        ExternalImageHandle{fd1},
+        2 * 1024 * 1024,
+        ExternalImageModifier::
+            Explicit(0));
+  }
+
+  descriptor.layers.push_back(
+      Layer(
+          0,
+          0,
+          {0x20203852},
+          1920));
+
+  descriptor.layers.push_back(
+      Layer(
+          1,
+          fd1 == -1 ? 0U : 1U,
+          {0x38385247},
+          1920));
+
+  descriptor.layers[1].offset =
+      2048;
+
   return descriptor;
 }
 
@@ -144,22 +163,71 @@ TEST(ExternalImageDescriptorTest, MultipleLayersMayShareObjectAndFramesMayUseSev
   EXPECT_NE(multiple.layers[0].objectIndex, multiple.layers[1].objectIndex);
 }
 
-TEST(ExternalImageDescriptorTest, Nv12AndP010FirstScopeTopologyPreservesPacking)
-{
-  auto nv12 = Descriptor(dup(STDIN_FILENO));
-  ASSERT_TRUE(nv12.IsStructurallyValid());
-  EXPECT_EQ(nv12.layers[0].componentCount, 1);
-  EXPECT_EQ(nv12.layers[1].componentCount, 2);
-  EXPECT_EQ(nv12.layers[1].sampleDepth, 8);
 
-  auto p010 = Descriptor(dup(STDIN_FILENO));
-  p010.sourceFormat = {0x30313050};
-  p010.layers[0] = Layer(0, 0, {0x20363152}, 1920, 1080, 1, 10, 16, 6);
-  p010.layers[1] = Layer(1, 0, {0x32335247}, 960, 540, 2, 10, 16, 6);
-  EXPECT_TRUE(p010.IsStructurallyValid());
-  EXPECT_EQ(p010.layers[0].sampleDepth, 10);
-  EXPECT_EQ(p010.layers[1].storageDepth, 16);
-  EXPECT_EQ(p010.layers[1].bitShift, 6);
+TEST(
+    ExternalImageDescriptorTest,
+    PhysicalLayerDescriptorDoesNotOwnDecodedSemantics)
+{
+  auto nv12 =
+      Descriptor(
+          dup(STDIN_FILENO));
+
+  ASSERT_TRUE(
+      nv12.IsStructurallyValid());
+
+  EXPECT_EQ(
+      nv12.layers[0].format.value,
+      0x20203852U);
+
+  EXPECT_EQ(
+      nv12.layers[1].format.value,
+      0x38385247U);
+
+  EXPECT_EQ(
+      nv12.layers[0].stride,
+      1920U);
+
+  EXPECT_EQ(
+      nv12.layers[1].offset,
+      2048U);
+
+  auto p010 =
+      Descriptor(
+          dup(STDIN_FILENO));
+
+  p010.sourceFormat = {
+      0x30313050};
+
+  p010.layers[0].format = {
+      0x20363152};
+
+  p010.layers[0].stride =
+      3840;
+
+  p010.layers[1].format = {
+      0x32335247};
+
+  p010.layers[1].stride =
+      3840;
+
+  ASSERT_TRUE(
+      p010.IsStructurallyValid());
+
+  EXPECT_EQ(
+      p010.layers[0].format.value,
+      0x20363152U);
+
+  EXPECT_EQ(
+      p010.layers[1].format.value,
+      0x32335247U);
+
+  EXPECT_EQ(
+      p010.layers[0].stride,
+      3840U);
+
+  EXPECT_EQ(
+      p010.layers[1].stride,
+      3840U);
 }
 
 TEST(ExternalImageDescriptorTest, ExternalLayoutFingerprintRetainsModifierAndObjectRelationship)
