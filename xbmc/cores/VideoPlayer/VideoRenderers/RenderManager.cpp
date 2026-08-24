@@ -5453,7 +5453,7 @@ bool CRenderManager::HandleRendererFrameRealizationResult(
     if (m_frameRealizationFailureObservationSerial == 0)
       m_frameRealizationFailureObservationSerial = 1;
 
-    const FrameRealizationFailureObservation observation{
+    FrameRealizationFailureObservation observation{
         m_frameRealizationFailureObservationSerial,
         result.reason,
         result.routeFailure,
@@ -5462,13 +5462,40 @@ bool CRenderManager::HandleRendererFrameRealizationResult(
         result.handle,
         result.identity};
 
+    const KODI::VIDEO::QualifiedVideoResourceFacts*
+        failedResource{nullptr};
+
+    switch (result.resourceRole)
+    {
+      case RendererRealizationResourceRole::PRIMARY:
+        failedResource = &current->qualifiedResources.primary;
+        break;
+
+      case RendererRealizationResourceRole::AUXILIARY:
+        failedResource = &current->qualifiedResources.auxiliary;
+        break;
+
+      case RendererRealizationResourceRole::NONE:
+        break;
+    }
+
+    if (failedResource)
+    {
+      observation.sourceLayoutKind =
+          failedResource->sourceLayoutKind;
+
+      observation.resourceRequirement =
+          failedResource->requirement;
+    }
+
     m_lastFrameRealizationFailureObservation = observation;
 
     CLog::LogF(
         LOGWARNING,
         "FRAME-REALIZATION policy evidence serial={} handle={} "
         "identity={}:{}:{} realizationReason={} routeFailure={} "
-        "routeKind={} resourceRole={}",
+        "routeKind={} resourceRole={} sourceLayout={} "
+        "resourceRequirement={}",
         observation.serial,
         observation.handle.ToString(),
         observation.identity.epoch,
@@ -5477,7 +5504,9 @@ bool CRenderManager::HandleRendererFrameRealizationResult(
         static_cast<int>(observation.realizationReason),
         static_cast<int>(observation.routeFailure),
         static_cast<int>(observation.routeKind),
-        static_cast<int>(observation.resourceRole));
+        static_cast<int>(observation.resourceRole),
+        static_cast<int>(observation.sourceLayoutKind),
+        static_cast<int>(observation.resourceRequirement));
   }
 
   m_presentstep = m_queued.empty() ? PRESENT_IDLE : PRESENT_READY;
@@ -6267,9 +6296,49 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
     return rejectSubmission(PictureSubmissionResult::INCONSISTENT_COLOR_POLICY);
   }
 
+  const auto* enhancementFacts =
+      picture.enhancementContributor
+          ? &picture.enhancementContributor->GetFacts()
+          : nullptr;
+
+  const bool residualFel =
+      picture.sourceColorState.classification ==
+          KODI::VIDEO::VideoSourceClassification::DOLBY_VISION_PROFILE_7 &&
+      picture.sourceColorState.dolbyVision &&
+      picture.sourceColorState.dolbyVision->residualRequirement ==
+          KODI::VIDEO::DolbyVisionResidualRequirement::REQUIRED &&
+      colorPolicy.disposition == KODI::VIDEO::PolicyDisposition::SUPPORTED &&
+      colorPolicy.execution == KODI::VIDEO::ColorExecutionDisposition::QUALIFIED &&
+      colorPolicy.safeFallbackExecution == KODI::VIDEO::SafeFallbackExecution::NONE;
+
+  // B3-B records only requirement truth already proven by the
+  // selected execution.
+  //
+  // Current production mapping:
+  //
+  //   PRIMARY   -> REQUIRED
+  //
+  //   AUXILIARY -> REQUIRED only for the exact admitted
+  //                residual-FEL execution above
+  //
+  //   otherwise -> NONE
+  //
+  // OPTIONAL exists in the generic vocabulary but is not
+  // fabricated by this producer.
+  const KODI::VIDEO::QualifiedVideoResourceSet qualifiedResources{
+      {picture.sourceColorState.layout.kind,
+       KODI::VIDEO::QualifiedVideoResourceRequirement::REQUIRED},
+      {enhancementFacts && enhancementFacts->colorState
+           ? enhancementFacts->colorState->layout.kind
+           : KODI::VIDEO::VideoSourceLayoutKind::UNKNOWN,
+       residualFel
+           ? KODI::VIDEO::QualifiedVideoResourceRequirement::REQUIRED
+           : KODI::VIDEO::QualifiedVideoResourceRequirement::NONE}};
+
   const PresentationFrame submittingFrame = PresentationFrame::Create(
       picture.identity, picture.sourcePacketSequence, handle, picture.sourceColorState, picture.pts,
-      FS_NONE, PRESENT_METHOD_SINGLE, PresentationRequestType::NORMAL, colorPolicy);
+      FS_NONE, PRESENT_METHOD_SINGLE, PresentationRequestType::NORMAL, colorPolicy,
+      RendererSubmissionDisposition::BACKEND_RETAINED, qualifiedResources);
   m_slots[index].presentation = submittingFrame;
 
   const auto semanticCandidate = KODI::VIDEO::BuildVideoColorSemanticCandidate(
@@ -6289,9 +6358,9 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
   KODI::VIDEO::QualifiedVideoExecutionContributors contributors;
   contributors.primary = picture.sourceContributorIdentity;
   contributors.association = picture.layeredContribution;
-  if (picture.enhancementContributor)
+  if (enhancementFacts)
   {
-    const auto& enhancement = picture.enhancementContributor->GetFacts();
+    const auto& enhancement = *enhancementFacts;
     contributors.enhancement = {enhancement.identity, enhancement.decoderEpoch,
                                  enhancement.timestamps.pts, enhancement.timestamps.dts,
                                  enhancement.colorState};
@@ -6303,15 +6372,6 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
               contributors.enhancement->identity.timelineGeneration);
   }
 
-  const bool residualFel =
-      picture.sourceColorState.classification ==
-          KODI::VIDEO::VideoSourceClassification::DOLBY_VISION_PROFILE_7 &&
-      picture.sourceColorState.dolbyVision &&
-      picture.sourceColorState.dolbyVision->residualRequirement ==
-          KODI::VIDEO::DolbyVisionResidualRequirement::REQUIRED &&
-      colorPolicy.disposition == KODI::VIDEO::PolicyDisposition::SUPPORTED &&
-      colorPolicy.execution == KODI::VIDEO::ColorExecutionDisposition::QUALIFIED &&
-      colorPolicy.safeFallbackExecution == KODI::VIDEO::SafeFallbackExecution::NONE;
   if (residualFel)
   {
     const bool exactAssociation =
@@ -6792,7 +6852,8 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
   const PresentationFrame queuedFrame = PresentationFrame::Create(
       submittingFrame.identity, submittingFrame.sourcePacketSequence, submittingFrame.handle,
       submittingFrame.sourceColorState, submittingFrame.pts, displayField, presentmethod, request,
-      submittingFrame.colorPolicy, submissionDisposition);
+      submittingFrame.colorPolicy, submissionDisposition,
+      submittingFrame.qualifiedResources);
 
   if (TransitionSlot(queuedFrame, RenderSlotState::SUBMITTING, RenderSlotState::QUEUED,
                      RenderSlotTransitionReason::SUBMISSION_ACCEPTED) !=

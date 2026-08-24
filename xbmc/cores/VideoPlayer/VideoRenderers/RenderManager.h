@@ -231,6 +231,13 @@ public:
     RenderFrameHandle handle;
     VideoPictureIdentity identity;
 
+    KODI::VIDEO::VideoSourceLayoutKind sourceLayoutKind{
+        KODI::VIDEO::VideoSourceLayoutKind::UNKNOWN};
+
+    KODI::VIDEO::QualifiedVideoResourceRequirement
+        resourceRequirement{
+            KODI::VIDEO::QualifiedVideoResourceRequirement::NONE};
+
     [[nodiscard]] bool IsValid() const
     {
       return serial != 0 &&
@@ -672,6 +679,7 @@ protected:
     RenderFrameHandle handle;
     KODI::VIDEO::VideoSourceColorState sourceColorState;
     KODI::VIDEO::VideoColorPolicyResult colorPolicy;
+    KODI::VIDEO::QualifiedVideoResourceSet qualifiedResources;
     RendererSubmissionDisposition submissionDisposition{
         RendererSubmissionDisposition::BACKEND_RETAINED};
     double pts{DVD_NOPTS_VALUE};
@@ -690,7 +698,9 @@ protected:
         PresentationRequestType request = PresentationRequestType::NORMAL,
         const KODI::VIDEO::VideoColorPolicyResult& colorPolicy = {},
         RendererSubmissionDisposition submissionDisposition =
-            RendererSubmissionDisposition::BACKEND_RETAINED)
+            RendererSubmissionDisposition::BACKEND_RETAINED,
+        const KODI::VIDEO::QualifiedVideoResourceSet&
+            qualifiedResources = {})
     {
       PresentationFrame frame;
       frame.identity = identity;
@@ -698,6 +708,7 @@ protected:
       frame.handle = handle;
       frame.sourceColorState = sourceColorState;
       frame.colorPolicy = colorPolicy;
+      frame.qualifiedResources = qualifiedResources;
       frame.submissionDisposition = submissionDisposition;
       frame.pts = pts;
       frame.presentField = presentField;

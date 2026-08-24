@@ -91,6 +91,74 @@ struct QualifiedVideoExecutionContributors
   }
 };
 
+enum class QualifiedVideoResourceRequirement
+{
+  NONE,
+  OPTIONAL,
+  REQUIRED,
+};
+
+/*!
+ * \brief Backend-neutral facts for one source resource
+ * participating in a qualified presentation.
+ *
+ * sourceLayoutKind is decoded/source truth.
+ *
+ * requirement is frozen execution-policy truth. OPTIONAL is
+ * represented explicitly, but no current producer may infer
+ * OPTIONAL merely because PRIMARY remains available.
+ */
+struct QualifiedVideoResourceFacts
+{
+  VideoSourceLayoutKind sourceLayoutKind{
+      VideoSourceLayoutKind::UNKNOWN};
+
+  QualifiedVideoResourceRequirement requirement{
+      QualifiedVideoResourceRequirement::NONE};
+
+  [[nodiscard]] bool IsStructurallyValid() const noexcept
+  {
+    switch (requirement)
+    {
+      case QualifiedVideoResourceRequirement::NONE:
+      case QualifiedVideoResourceRequirement::OPTIONAL:
+      case QualifiedVideoResourceRequirement::REQUIRED:
+        return true;
+    }
+
+    return false;
+  }
+};
+
+/*!
+ * \brief Frozen PRIMARY / AUXILIARY qualification facts.
+ *
+ * PRIMARY is always required for a real video presentation.
+ *
+ * AUXILIARY is independently NONE, OPTIONAL or REQUIRED.
+ * Requirement does not grant ownership and does not change
+ * contributor association semantics.
+ */
+struct QualifiedVideoResourceSet
+{
+  QualifiedVideoResourceFacts primary{
+      VideoSourceLayoutKind::UNKNOWN,
+      QualifiedVideoResourceRequirement::REQUIRED};
+
+  QualifiedVideoResourceFacts auxiliary{
+      VideoSourceLayoutKind::UNKNOWN,
+      QualifiedVideoResourceRequirement::NONE};
+
+  [[nodiscard]] bool IsStructurallyValid() const noexcept
+  {
+    return primary.IsStructurallyValid() &&
+           auxiliary.IsStructurallyValid() &&
+           primary.requirement ==
+               QualifiedVideoResourceRequirement::REQUIRED;
+  }
+};
+
+
 /*!\brief S08-authorized execution transport for one exact presentation.
  *
  * DIRECT deliberately has its own immutable representation.  It is not a

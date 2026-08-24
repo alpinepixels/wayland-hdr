@@ -292,6 +292,22 @@ public:
    */
   virtual void Reopen() {}
 
+  /**
+   * Prepare a lower decoded-resource route for a subsequent
+   * player-owned decoder reopen.
+   *
+   * This method does not reopen the codec, manipulate player
+   * recovery, choose a renderer or expose backend-specific
+   * decoder implementation details.
+   *
+   * Returns true only when the codec can honor the request.
+   */
+  [[nodiscard]] virtual bool
+  RequestLowerResourceDecodeRoute() noexcept
+  {
+    return false;
+  }
+
 protected:
   CProcessInfo &m_processInfo;
 };

@@ -5962,6 +5962,35 @@ TEST(TestRenderManagerRealization, NoReportPreservesCurrentPresentation)
   EXPECT_TRUE(CTestRenderManagerFlushAccess::IsCurrent(manager, current.handle));
 }
 
+TEST(TestRenderManagerRealization,
+     QualifiedResourceRequirementVocabularyDoesNotInferOptional)
+{
+  KODI::VIDEO::QualifiedVideoResourceSet resources;
+
+  EXPECT_TRUE(resources.IsStructurallyValid());
+
+  EXPECT_EQ(
+      resources.primary.requirement,
+      KODI::VIDEO::QualifiedVideoResourceRequirement::REQUIRED);
+
+  EXPECT_EQ(
+      resources.auxiliary.requirement,
+      KODI::VIDEO::QualifiedVideoResourceRequirement::NONE);
+
+  // OPTIONAL is a valid explicit vocabulary value. This test
+  // does not claim that the current producer emits it.
+  resources.auxiliary.requirement =
+      KODI::VIDEO::QualifiedVideoResourceRequirement::OPTIONAL;
+
+  EXPECT_TRUE(resources.IsStructurallyValid());
+
+  // PRIMARY can never be optional or absent.
+  resources.primary.requirement =
+      KODI::VIDEO::QualifiedVideoResourceRequirement::NONE;
+
+  EXPECT_FALSE(resources.IsStructurallyValid());
+}
+
 TEST(TestRenderManagerRealization, ExactRouteFailureIsPublishedAsReadOnlyPolicyEvidence)
 {
   CDVDClock clock;
@@ -5972,6 +6001,12 @@ TEST(TestRenderManagerRealization, ExactRouteFailureIsPublishedAsReadOnlyPolicyE
       CTestRenderManagerFlushAccess::MakeFrame(1, 646);
   current.submissionDisposition =
       RendererSubmissionDisposition::BACKEND_RETAINED;
+
+  // Concrete non-default source truth: this must not pass by
+  // comparing UNKNOWN with UNKNOWN.
+  current.qualifiedResources.primary = {
+      KODI::VIDEO::VideoSourceLayoutKind::PLATFORM_OPAQUE,
+      KODI::VIDEO::QualifiedVideoResourceRequirement::REQUIRED};
   CTestRenderManagerFlushAccess::SetCurrent(manager, current);
 
   const auto result =
@@ -5992,6 +6027,14 @@ TEST(TestRenderManagerRealization, ExactRouteFailureIsPublishedAsReadOnlyPolicyE
           current.identity.timelineGeneration);
 
   ASSERT_TRUE(first.has_value());
+
+  EXPECT_EQ(
+      first->sourceLayoutKind,
+      KODI::VIDEO::VideoSourceLayoutKind::PLATFORM_OPAQUE);
+
+  EXPECT_EQ(
+      first->resourceRequirement,
+      KODI::VIDEO::QualifiedVideoResourceRequirement::REQUIRED);
 
   EXPECT_EQ(
       first->realizationReason,
@@ -6091,6 +6134,15 @@ TEST(TestRenderManagerRealization, AuxiliaryFailurePreservesGenericRouteEvidence
       CTestRenderManagerFlushAccess::MakeFrame(1, 648);
   current.submissionDisposition =
       RendererSubmissionDisposition::BACKEND_RETAINED;
+
+  // Deliberately make PRIMARY and AUXILIARY different.
+  current.qualifiedResources.primary = {
+      KODI::VIDEO::VideoSourceLayoutKind::PLATFORM_OPAQUE,
+      KODI::VIDEO::QualifiedVideoResourceRequirement::REQUIRED};
+
+  current.qualifiedResources.auxiliary = {
+      KODI::VIDEO::VideoSourceLayoutKind::SOFTWARE_PLANES,
+      KODI::VIDEO::QualifiedVideoResourceRequirement::REQUIRED};
   CTestRenderManagerFlushAccess::SetCurrent(manager, current);
 
   const auto result =
@@ -6111,6 +6163,18 @@ TEST(TestRenderManagerRealization, AuxiliaryFailurePreservesGenericRouteEvidence
           current.identity.timelineGeneration);
 
   ASSERT_TRUE(observation.has_value());
+
+  EXPECT_EQ(
+      observation->sourceLayoutKind,
+      KODI::VIDEO::VideoSourceLayoutKind::SOFTWARE_PLANES);
+
+  EXPECT_EQ(
+      observation->resourceRequirement,
+      KODI::VIDEO::QualifiedVideoResourceRequirement::REQUIRED);
+
+  EXPECT_NE(
+      observation->sourceLayoutKind,
+      current.qualifiedResources.primary.sourceLayoutKind);
   EXPECT_EQ(
       observation->routeKind,
       RendererRealizationRouteKind::HOST_PLANES);

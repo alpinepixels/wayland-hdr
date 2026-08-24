@@ -1959,6 +1959,22 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::FinalizePictureForOutput(
   return VC_BUFFER;
 }
 
+bool CDVDVideoCodecFFmpeg::RequestLowerResourceDecodeRoute() noexcept
+{
+  // Prepare only the existing FFmpeg lower-resource retry state.
+  // CVideoPlayerVideo remains the sole owner of recovery replay,
+  // decoder reopen, decoder-generation transition and presentation
+  // recovery.
+  if (m_decoderState == STATE_HW_FAILED)
+    return true;
+
+  if (m_decoderState != STATE_HW_SINGLE)
+    return false;
+
+  m_decoderState = STATE_HW_FAILED;
+  return true;
+}
+
 void CDVDVideoCodecFFmpeg::Reopen()
 {
   Dispose();
