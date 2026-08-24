@@ -8,6 +8,8 @@
 
 #pragma once
 
+#include "cores/AudioEngine/Interfaces/AEStreamLifecycle.h"
+
 #include "threads/Event.h"
 #include <atomic>
 #include <cstdint>
@@ -224,6 +226,15 @@ public:
    * @note Once called AddData will not consume more data.
    */
   virtual void Drain(bool wait) = 0;
+
+  /*!
+   * \brief Associate this physical stream with the lifecycle request that
+   *        authorised its ownership.
+   *
+   * The default implementation preserves compatibility for stream
+   * implementations that do not participate in revocable lifecycle control.
+   */
+  virtual void SetLifecycleRequest(const AEStreamLifecycleRequest&) {}
 
   /**
    * Returns true if the is stream draining

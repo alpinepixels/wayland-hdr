@@ -678,3 +678,157 @@ TEST(TestActiveAESinkPassthrough, InterruptibleSyncTimeoutStillUsesDetachedTwoPa
   EXPECT_TRUE(pending->Reply(CActiveAEControlProtocol::ACC));
   pending->Release();
 }
+
+
+// ============================================================================
+// A4_2B1_PHYSICAL_LIFECYCLE_TESTS
+// ============================================================================
+
+TEST(TestActiveAESinkPassthrough,
+     RevokedFreeStreamWaitRetainsPhysicalDeletionPayload)
+{
+  Protocol protocol("a4.2b1-free");
+
+  CAEStreamLifecycleAuthority authority;
+  auto request = authority.BeginRequest();
+
+  auto* expectedStream =
+      reinterpret_cast<CActiveAEStream*>(0x1000);
+
+  auto waiter = std::async(
+      std::launch::async,
+      [&]
+      {
+        MsgStreamFree freeRequest{
+            expectedStream,
+            false};
+
+        Message* reply = nullptr;
+
+        const auto result =
+            protocol.SendOutMessageSyncInterruptible(
+                CActiveAEDataProtocol::FREESTREAM,
+                &reply,
+                std::chrono::seconds{5},
+                request.Event(),
+                [&request]
+                {
+                  return request.IsRevoked();
+                },
+                &freeRequest,
+                sizeof(freeRequest));
+
+        if (reply)
+          reply->Release();
+
+        return result;
+      });
+
+  Message* pending = nullptr;
+
+  while (!protocol.ReceiveOutMessage(&pending))
+    std::this_thread::yield();
+
+  ASSERT_NE(pending, nullptr);
+
+  authority.Revoke();
+
+  ASSERT_EQ(
+      waiter.wait_for(std::chrono::seconds{1}),
+      std::future_status::ready);
+
+  EXPECT_EQ(
+      waiter.get(),
+      Actor::SyncWaitResult::INTERRUPTED);
+
+  /*
+   * The sender stack payload is gone, but ActorProtocol must retain its
+   * copied physical FREESTREAM transaction.
+   */
+  const auto* copied =
+      reinterpret_cast<const MsgStreamFree*>(pending->data);
+
+  ASSERT_NE(copied, nullptr);
+  EXPECT_EQ(copied->stream, expectedStream);
+  EXPECT_FALSE(copied->finish);
+
+  EXPECT_TRUE(
+      pending->Reply(
+          CActiveAEDataProtocol::ACC));
+
+  pending->Release();
+}
+
+
+TEST(TestActiveAESinkPassthrough,
+     RevokedDrainWaitRetainsStreamIdentityForReceiverRejection)
+{
+  Protocol protocol("a4.2b1-drain");
+
+  CAEStreamLifecycleAuthority authority;
+  auto request = authority.BeginRequest();
+
+  auto* expectedStream =
+      reinterpret_cast<CActiveAEStream*>(0x2000);
+
+  auto waiter = std::async(
+      std::launch::async,
+      [&]
+      {
+        CActiveAEStream* drainStream =
+            expectedStream;
+
+        Message* reply = nullptr;
+
+        const auto result =
+            protocol.SendOutMessageSyncInterruptible(
+                CActiveAEDataProtocol::DRAINSTREAM,
+                &reply,
+                std::chrono::seconds{5},
+                request.Event(),
+                [&request]
+                {
+                  return request.IsRevoked();
+                },
+                &drainStream,
+                sizeof(drainStream));
+
+        if (reply)
+          reply->Release();
+
+        return result;
+      });
+
+  Message* pending = nullptr;
+
+  while (!protocol.ReceiveOutMessage(&pending))
+    std::this_thread::yield();
+
+  ASSERT_NE(pending, nullptr);
+
+  authority.Revoke();
+
+  ASSERT_EQ(
+      waiter.wait_for(std::chrono::seconds{1}),
+      std::future_status::ready);
+
+  EXPECT_EQ(
+      waiter.get(),
+      Actor::SyncWaitResult::INTERRUPTED);
+
+  const auto copiedStream =
+      *reinterpret_cast<CActiveAEStream* const*>(
+          pending->data);
+
+  EXPECT_EQ(copiedStream, expectedStream);
+
+  /*
+   * Production ActiveAE applies the lifecycle-generation check before
+   * m_drain mutation and therefore answers stale requests with ERR.
+   */
+  EXPECT_TRUE(
+      pending->Reply(
+          CActiveAEDataProtocol::ERR));
+
+  pending->Release();
+}

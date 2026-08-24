@@ -55,6 +55,13 @@ bool CAudioSinkAE::Create(const DVDAudioFrame &audioframe, AVCodecID codec, bool
   unsigned int options = needresampler && !audioframe.passthrough ? AESTREAM_FORCE_RESAMPLE : 0;
   options |= AESTREAM_PAUSED;
 
+  // Capture authority BEFORE entering the still-legacy NEWSTREAM wait.
+  // A4.2b2 will make creation itself revocable. Capturing now prevents an
+  // abort during MakeStream from rebasing the resulting stream onto a newer
+  // lifecycle generation.
+  const AEStreamLifecycleRequest lifecycleRequest =
+      m_lifecycleAuthority.BeginRequest();
+
   AEAudioFormat format = audioframe.format;
   m_pAudioStream = CServiceBroker::GetActiveAE()->MakeStream(
     format,
@@ -63,6 +70,8 @@ bool CAudioSinkAE::Create(const DVDAudioFrame &audioframe, AVCodecID codec, bool
   );
   if (!m_pAudioStream)
     return false;
+
+  m_pAudioStream->SetLifecycleRequest(lifecycleRequest);
 
   m_dataFormat = audioframe.format.m_dataFormat;
   m_sampleRate = audioframe.format.m_sampleRate;
@@ -311,7 +320,7 @@ void CAudioSinkAE::Reset()
 {
   // Reset revokes any writer/readiness ticket belonging to the previous
   // transport generation before dropping lower buffered audio.
-  AbortAddPackets();
+  AbortOutput();
 
   std::unique_lock lock(m_critSection);
   if (m_pAudioStream)
@@ -328,6 +337,15 @@ void CAudioSinkAE::Reset()
 void CAudioSinkAE::AbortAddPackets()
 {
   m_transportCancellation.Cancel();
+}
+
+void CAudioSinkAE::AbortOutput()
+{
+  // Both revocations are independent of m_critSection. A control thread can
+  // therefore interrupt lifecycle work even while the audio worker owns the
+  // sink lock.
+  AbortAddPackets();
+  m_lifecycleAuthority.Revoke();
 }
 
 bool CAudioSinkAE::IsValidFormat(const DVDAudioFrame &audioframe)

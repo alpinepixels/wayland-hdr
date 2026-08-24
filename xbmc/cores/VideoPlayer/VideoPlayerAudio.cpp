@@ -1095,7 +1095,7 @@ void CVideoPlayerAudio::SetSpeed(int speed)
 
 void CVideoPlayerAudio::AbortOutput()
 {
-  m_audioSink.AbortAddPackets();
+  m_audioSink.AbortOutput();
 }
 
 void CVideoPlayerAudio::Flush(bool sync)

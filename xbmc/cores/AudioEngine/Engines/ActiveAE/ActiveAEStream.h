@@ -177,6 +177,11 @@ public:
   void Pause() override;
   void Resume() override;
   void Drain(bool wait) override;
+
+  void SetLifecycleRequest(const AEStreamLifecycleRequest& request) override
+  {
+    m_lifecycleRequest = request;
+  }
   bool IsDraining() override;
   bool IsDrained() override;
   void Flush() override;
@@ -237,6 +242,9 @@ protected:
   std::unique_ptr<CActiveAEStreamBuffers> m_processingBuffers;
   std::deque<CSampleBuffer*> m_processingSamples;
   std::unique_ptr<CActiveAEDataProtocol> m_streamPort;
+
+  // Copied ownership authority for physical DRAIN/FREESTREAM work.
+  AEStreamLifecycleRequest m_lifecycleRequest;
 
   // Shared independently of the stream object's physical lifetime.
   IAEStream::DataReadinessHandle m_dataReadiness{

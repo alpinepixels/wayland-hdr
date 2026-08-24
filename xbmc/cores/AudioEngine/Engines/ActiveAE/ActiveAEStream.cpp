@@ -7,6 +7,7 @@
  */
 
 #include "ActiveAEStream.h"
+#include "threads/Event.h"
 
 #include "ActiveAE.h"
 #include "cores/AudioEngine/AEResampleFactory.h"
@@ -448,62 +449,211 @@ void CActiveAEStream::Resume()
 
 void CActiveAEStream::Drain(bool wait)
 {
-  Message *msg;
-  CActiveAEStream *stream = this;
+  Message* msg = nullptr;
+  CActiveAEStream* stream = this;
 
   m_streamDraining = true;
   m_streamDrained = false;
 
-  Message *reply;
-  if (m_streamPort->SendOutMessageSync(CActiveAEDataProtocol::DRAINSTREAM, &reply, 2s, &stream,
-                                       sizeof(CActiveAEStream*)))
+  auto lifecycleRequest = m_lifecycleRequest;
+
+  const auto lifecycleRevoked =
+      [&lifecycleRequest]
+      {
+        return lifecycleRequest.IsValid() &&
+               lifecycleRequest.IsRevoked();
+      };
+
+  bool drainAccepted = false;
+
+  if (lifecycleRequest.IsValid())
   {
-    bool success = reply->signal == CActiveAEDataProtocol::ACC ? true : false;
-    reply->Release();
-    if (!success)
+    Message* reply = nullptr;
+
+    const auto waitResult =
+        m_streamPort->SendOutMessageSyncInterruptible(
+            CActiveAEDataProtocol::DRAINSTREAM,
+            &reply,
+            2s,
+            lifecycleRequest.Event(),
+            lifecycleRevoked,
+            &stream,
+            sizeof(CActiveAEStream*));
+
+    if (waitResult == Actor::SyncWaitResult::REPLIED)
     {
-      CLog::Log(LOGERROR, "CActiveAEStream::Drain - no acc");
+      drainAccepted =
+          reply && reply->signal == CActiveAEDataProtocol::ACC;
+
+      if (reply)
+        reply->Release();
+    }
+    else if (waitResult == Actor::SyncWaitResult::INTERRUPTED)
+    {
+      CLog::Log(
+          LOGDEBUG,
+          "CActiveAEStream::Drain - lifecycle revoked before "
+          "drain acknowledgement");
+      return;
+    }
+    else
+    {
+      CLog::Log(
+          LOGERROR,
+          "CActiveAEStream::Drain - timeout waiting for drain "
+          "acknowledgement");
+      return;
     }
   }
+  else
+  {
+    Message* reply = nullptr;
+
+    if (m_streamPort->SendOutMessageSync(
+            CActiveAEDataProtocol::DRAINSTREAM,
+            &reply,
+            2s,
+            &stream,
+            sizeof(CActiveAEStream*)))
+    {
+      drainAccepted =
+          reply->signal == CActiveAEDataProtocol::ACC;
+
+      reply->Release();
+    }
+  }
+
+  if (!drainAccepted)
+  {
+    CLog::Log(LOGERROR, "CActiveAEStream::Drain - no acc");
+    return;
+  }
+
+  /*
+   * A published ACC wins the ActorProtocol reply/revoke race, but RESET
+   * authority can still arrive immediately afterwards. Do not submit any
+   * additional local tail once the lifecycle generation is obsolete.
+   */
+  if (lifecycleRevoked())
+    return;
 
   if (m_currentBuffer)
   {
     MsgStreamSample msgData;
     msgData.buffer = m_currentBuffer;
     msgData.stream = this;
+
     RemapBuffer();
-    m_streamPort->SendOutMessage(CActiveAEDataProtocol::STREAMSAMPLE, &msgData, sizeof(MsgStreamSample));
-    m_currentBuffer = NULL;
+
+    m_streamPort->SendOutMessage(
+        CActiveAEDataProtocol::STREAMSAMPLE,
+        &msgData,
+        sizeof(MsgStreamSample));
+
+    m_currentBuffer = nullptr;
   }
 
   if (wait)
     Resume();
 
   XbmcThreads::EndTime<> timer(2000ms);
-  while (!timer.IsTimePast())
+
+  if (lifecycleRequest.IsValid())
   {
-    if (m_streamPort->ReceiveInMessage(&msg))
+    /*
+     * Both events outlive this local EventGroup:
+     *
+     *   m_inMsgEvent            -> member of this stream
+     *   lifecycle cancellation -> shared request state
+     *
+     * The group is destroyed before Drain returns.
+     */
+    XbmcThreads::CEventGroup activity{
+        &m_inMsgEvent,
+        &lifecycleRequest.Event()};
+
+    while (!timer.IsTimePast())
     {
-      if (msg->signal == CActiveAEDataProtocol::STREAMBUFFER)
+      if (lifecycleRevoked())
       {
-        MsgStreamSample msgData;
-        msgData.stream = this;
-        msgData.buffer = *((CSampleBuffer**)msg->data);
-        msg->Reply(CActiveAEDataProtocol::STREAMSAMPLE, &msgData, sizeof(MsgStreamSample));
-        DecFreeBuffers();
-        continue;
-      }
-      else if (msg->signal == CActiveAEDataProtocol::STREAMDRAINED)
-      {
-        msg->Release();
+        CLog::Log(
+            LOGDEBUG,
+            "CActiveAEStream::Drain - lifecycle revoked while "
+            "waiting for physical drain");
         return;
       }
-    }
-    else if (!wait)
-      return;
 
-    m_inMsgEvent.Wait(timer.GetTimeLeft());
+      if (m_streamPort->ReceiveInMessage(&msg))
+      {
+        if (msg->signal == CActiveAEDataProtocol::STREAMBUFFER)
+        {
+          MsgStreamSample msgData;
+          msgData.stream = this;
+          msgData.buffer =
+              *reinterpret_cast<CSampleBuffer**>(msg->data);
+
+          msg->Reply(
+              CActiveAEDataProtocol::STREAMSAMPLE,
+              &msgData,
+              sizeof(MsgStreamSample));
+
+          DecFreeBuffers();
+          continue;
+        }
+
+        if (msg->signal == CActiveAEDataProtocol::STREAMDRAINED)
+        {
+          msg->Release();
+          return;
+        }
+      }
+      else if (!wait)
+      {
+        return;
+      }
+
+      // Wake edge is not authority. The generation predicate above is.
+      activity.wait(timer.GetTimeLeft());
+    }
   }
+  else
+  {
+    // Compatibility path for non-qualified streams.
+    while (!timer.IsTimePast())
+    {
+      if (m_streamPort->ReceiveInMessage(&msg))
+      {
+        if (msg->signal == CActiveAEDataProtocol::STREAMBUFFER)
+        {
+          MsgStreamSample msgData;
+          msgData.stream = this;
+          msgData.buffer =
+              *reinterpret_cast<CSampleBuffer**>(msg->data);
+
+          msg->Reply(
+              CActiveAEDataProtocol::STREAMSAMPLE,
+              &msgData,
+              sizeof(MsgStreamSample));
+
+          DecFreeBuffers();
+          continue;
+        }
+
+        if (msg->signal == CActiveAEDataProtocol::STREAMDRAINED)
+        {
+          msg->Release();
+          return;
+        }
+      }
+      else if (!wait)
+      {
+        return;
+      }
+
+      m_inMsgEvent.Wait(timer.GetTimeLeft());
+    }
+  }
+
   CLog::Log(LOGERROR, "CActiveAEStream::Drain - timeout out");
 }
 

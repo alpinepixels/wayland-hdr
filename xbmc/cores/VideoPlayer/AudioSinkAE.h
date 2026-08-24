@@ -10,6 +10,7 @@
 
 #include "AudioTransport.h"
 #include "AudioTransportCancellation.h"
+#include "cores/AudioEngine/Interfaces/AEStreamLifecycle.h"
 #include "PlaybackOutputAdmission.h"
 #include "cores/AudioEngine/Interfaces/AE.h"
 #include "cores/AudioEngine/Interfaces/AEStream.h"
@@ -90,6 +91,10 @@ public:
 
   void AbortAddPackets();
 
+  // Lock-free relative to m_critSection so control authority can revoke a
+  // lifecycle operation while Drain/Destroy owns the sink lock.
+  void AbortOutput();
+
   double GetClock() override;
   double GetClockSpeed() override;
 
@@ -113,5 +118,6 @@ protected:
   bool m_bPaused;
 
   CAudioTransportCancellation m_transportCancellation;
+  CAEStreamLifecycleAuthority m_lifecycleAuthority;
   CDVDClock *m_pClock;
 };

@@ -546,6 +546,15 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
         case CActiveAEDataProtocol::DRAINSTREAM:
           CActiveAEStream *stream;
           stream = *(CActiveAEStream**)msg->data;
+          if (stream->m_lifecycleRequest.IsValid() &&
+              stream->m_lifecycleRequest.IsRevoked())
+          {
+            // RESET/Stop/seek superseded this queued DRAIN before physical
+            // drain state was accepted by the engine.
+            msg->Reply(CActiveAEDataProtocol::ERR);
+            return;
+          }
+
           stream->m_drain = true;
           stream->m_processingBuffers->SetDrain(true);
           msg->Reply(CActiveAEDataProtocol::ACC);
@@ -1004,6 +1013,15 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
           return;
         case CActiveAEDataProtocol::DRAINSTREAM:
           stream = *(CActiveAEStream**)msg->data;
+          if (stream->m_lifecycleRequest.IsValid() &&
+              stream->m_lifecycleRequest.IsRevoked())
+          {
+            // RESET/Stop/seek superseded this queued DRAIN before physical
+            // drain state was accepted by the engine.
+            msg->Reply(CActiveAEDataProtocol::ERR);
+            return;
+          }
+
           stream->m_drain = true;
           stream->m_processingBuffers->SetDrain(true);
           m_extTimeout = 0ms;
@@ -3778,21 +3796,87 @@ IAE::StreamPtr CActiveAE::MakeStream(AEAudioFormat& audioFormat,
 
 bool CActiveAE::FreeStream(IAEStream *stream, bool finish)
 {
+  auto* activeStream = static_cast<CActiveAEStream*>(stream);
+
   MsgStreamFree msg;
-  msg.stream = static_cast<CActiveAEStream*>(stream);
+  msg.stream = activeStream;
   msg.finish = finish;
 
-  Message *reply;
-  if (m_dataPort.SendOutMessageSync(CActiveAEDataProtocol::FREESTREAM, &reply, 1s, &msg,
-                                    sizeof(MsgStreamFree)))
+  auto lifecycleRequest =
+      activeStream->m_lifecycleRequest;
+
+  if (lifecycleRequest.IsValid())
   {
-    bool success = reply->signal == CActiveAEControlProtocol::ACC;
-    reply->Release();
-    if (success)
+    Message* reply = nullptr;
+
+    const auto waitResult =
+        m_dataPort.SendOutMessageSyncInterruptible(
+            CActiveAEDataProtocol::FREESTREAM,
+            &reply,
+            1s,
+            lifecycleRequest.Event(),
+            [&lifecycleRequest]
+            {
+              return lifecycleRequest.IsRevoked();
+            },
+            &msg,
+            sizeof(MsgStreamFree));
+
+    if (waitResult == Actor::SyncWaitResult::REPLIED)
     {
+      const bool success =
+          reply && reply->signal == CActiveAEControlProtocol::ACC;
+
+      if (reply)
+        reply->Release();
+
+      if (success)
+        return true;
+
+      CLog::Log(LOGERROR, "CActiveAE::FreeStream - failed");
+      return false;
+    }
+
+    if (waitResult == Actor::SyncWaitResult::INTERRUPTED)
+    {
+      /*
+       * Sender is detached only. ActorProtocol retains receiver-side
+       * ownership and ActiveAE must still process FREESTREAM and delete the
+       * physical stream exactly once.
+       */
+      CLog::Log(
+          LOGDEBUG,
+          "CActiveAE::FreeStream - caller detached from revoked "
+          "stream lifecycle");
       return true;
     }
+
+    CLog::Log(
+        LOGERROR,
+        "CActiveAE::FreeStream - timed out waiting for physical "
+        "stream deletion");
+    return false;
   }
+
+  // Compatibility path for streams without lifecycle qualification.
+  Message* reply = nullptr;
+
+  if (m_dataPort.SendOutMessageSync(
+          CActiveAEDataProtocol::FREESTREAM,
+          &reply,
+          1s,
+          &msg,
+          sizeof(MsgStreamFree)))
+  {
+    const bool success =
+        reply->signal == CActiveAEControlProtocol::ACC;
+
+    reply->Release();
+
+    if (success)
+      return true;
+  }
+
   CLog::Log(LOGERROR, "CActiveAE::FreeStream - failed");
   return false;
 }
