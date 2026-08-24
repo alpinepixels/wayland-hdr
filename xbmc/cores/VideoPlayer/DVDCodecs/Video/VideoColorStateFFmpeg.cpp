@@ -86,14 +86,46 @@ VideoStoragePacking ResolveStoragePacking(AVPixelFormat format,
                                           uint8_t sampleDepth,
                                           uint8_t storageDepth)
 {
-  if (sampleDepth == 0 || storageDepth == 0)
+  if (sampleDepth == 0 || storageDepth < sampleDepth)
     return {};
 
-  const bool msbAligned = format == AV_PIX_FMT_P010LE || format == AV_PIX_FMT_P010BE ||
-                          format == AV_PIX_FMT_P016LE || format == AV_PIX_FMT_P016BE;
-  return {sampleDepth, storageDepth,
-          static_cast<uint8_t>(msbAligned ? storageDepth - sampleDepth : 0),
-          msbAligned ? VideoSamplePacking::MSB_ALIGNED : VideoSamplePacking::LSB_ALIGNED};
+  const AVPixFmtDescriptor* descriptor = av_pix_fmt_desc_get(format);
+  if (descriptor == nullptr || descriptor->nb_components <= 0)
+    return {};
+
+  const int bitShift = descriptor->comp[0].shift;
+  if (bitShift < 0 || bitShift > storageDepth - sampleDepth)
+    return {};
+
+  // VideoStoragePacking describes one uniform storage contract for the
+  // decoded resource. Reject descriptor layouts whose components disagree
+  // rather than publishing a partially true packing state.
+  for (int component = 0; component < descriptor->nb_components; ++component)
+  {
+    if (descriptor->comp[component].depth != sampleDepth ||
+        descriptor->comp[component].shift != bitShift)
+    {
+      return {};
+    }
+  }
+
+  if (bitShift == 0)
+  {
+    // This also covers full-width samples such as P016: with no padding bits
+    // there is no physical distinction between left and right alignment, and
+    // the existing imported-layout convention represents 16/16/0 as LSB.
+    return {sampleDepth, storageDepth, 0, VideoSamplePacking::LSB_ALIGNED};
+  }
+
+  if (bitShift == storageDepth - sampleDepth)
+  {
+    return {sampleDepth, storageDepth, static_cast<uint8_t>(bitShift),
+            VideoSamplePacking::MSB_ALIGNED};
+  }
+
+  // The current model only claims exact edge-aligned packing. Keep unusual
+  // interior-packed formats unqualified rather than inventing semantics.
+  return {};
 }
 
 DolbyVisionLuminanceState CopyDoviLuminanceState(const AVFrameSideData* sideData)

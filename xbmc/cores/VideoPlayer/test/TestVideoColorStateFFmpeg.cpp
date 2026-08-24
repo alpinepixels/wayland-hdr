@@ -1599,3 +1599,81 @@ TEST(TestVideoColorStateFFmpeg, PixelStructureIsAttachedToQualifiedSourceLayout)
   EXPECT_TRUE(same.IsStructurallyValid());
   EXPECT_FALSE(KODI::VIDEO::HasSameSourceLayout(state.layout, same));
 }
+
+
+// FS2-B descriptor-derived P0xx packing
+
+TEST(TestVideoColorStateFFmpeg, DescriptorDerivedStoragePackingCoversP0xxFamily)
+{
+  struct Case
+  {
+    AVPixelFormat format;
+    uint8_t sampleDepth;
+    uint8_t storageDepth;
+    uint8_t bitShift;
+    KODI::VIDEO::VideoSamplePacking alignment;
+  };
+
+  const std::array cases{
+      Case{AV_PIX_FMT_P010LE, 10, 16, 6,
+           KODI::VIDEO::VideoSamplePacking::MSB_ALIGNED},
+      Case{AV_PIX_FMT_P012LE, 12, 16, 4,
+           KODI::VIDEO::VideoSamplePacking::MSB_ALIGNED},
+      Case{AV_PIX_FMT_P016LE, 16, 16, 0,
+           KODI::VIDEO::VideoSamplePacking::LSB_ALIGNED},
+
+      // Ordinary high-depth planar samples remain unshifted in their
+      // 16-bit containers.
+      Case{AV_PIX_FMT_YUV420P10LE, 10, 16, 0,
+           KODI::VIDEO::VideoSamplePacking::LSB_ALIGNED},
+      Case{AV_PIX_FMT_YUV420P12LE, 12, 16, 0,
+           KODI::VIDEO::VideoSamplePacking::LSB_ALIGNED},
+  };
+
+  for (const auto& test : cases)
+  {
+    const auto state =
+        KODI::VIDEO::BuildUnknownVideoSourceColorState(
+            1920, 1080, 1920, 1080, test.format);
+
+    ASSERT_TRUE(state.IsStructurallyValid())
+        << "format=" << static_cast<int>(test.format);
+
+    EXPECT_EQ(state.layout.sampleDepth, test.sampleDepth);
+    EXPECT_EQ(state.layout.storageDepth, test.storageDepth);
+
+    EXPECT_EQ(state.layout.packing.sampleDepth, test.sampleDepth);
+    EXPECT_EQ(state.layout.packing.storageDepth, test.storageDepth);
+    EXPECT_EQ(state.layout.packing.bitShift, test.bitShift);
+    EXPECT_EQ(state.layout.packing.alignment, test.alignment);
+
+    EXPECT_TRUE(state.layout.packing.IsStructurallyValid());
+  }
+}
+
+TEST(TestVideoColorStateFFmpeg, P012PackingAgreesWithDescriptorComponentShift)
+{
+  const AVPixFmtDescriptor* descriptor =
+      av_pix_fmt_desc_get(AV_PIX_FMT_P012LE);
+
+  ASSERT_NE(descriptor, nullptr);
+  ASSERT_EQ(descriptor->nb_components, 3);
+
+  for (int component = 0; component < descriptor->nb_components; ++component)
+  {
+    EXPECT_EQ(descriptor->comp[component].depth, 12);
+    EXPECT_EQ(descriptor->comp[component].shift, 4);
+  }
+
+  const auto state =
+      KODI::VIDEO::BuildUnknownVideoSourceColorState(
+          1920, 1080, 1920, 1080, AV_PIX_FMT_P012LE);
+
+  ASSERT_TRUE(state.IsStructurallyValid());
+
+  EXPECT_EQ(state.layout.packing.sampleDepth, 12);
+  EXPECT_EQ(state.layout.packing.storageDepth, 16);
+  EXPECT_EQ(state.layout.packing.bitShift, 4);
+  EXPECT_EQ(state.layout.packing.alignment,
+            KODI::VIDEO::VideoSamplePacking::MSB_ALIGNED);
+}

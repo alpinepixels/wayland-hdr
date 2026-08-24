@@ -545,6 +545,134 @@ TEST_F(SoftwareFrameImporterTest, MalformedQualifiedSourceTopologyFailsBeforeUpl
   EXPECT_EQ(g_upload.uploadCalls, 0);
 }
 
+
+// FS2-B descriptor-qualified P0xx software formats
+
+TEST(TestSoftwareFrameImporterCapability, DescribesP0xxPackingExactly)
+{
+  struct Case
+  {
+    AVPixelFormat format;
+    uint8_t sampleDepth;
+    uint8_t storageDepth;
+    uint8_t bitShift;
+  };
+
+  const std::array cases{
+      Case{AV_PIX_FMT_P010LE, 10, 16, 6},
+      Case{AV_PIX_FMT_P012LE, 12, 16, 4},
+      Case{AV_PIX_FMT_P016LE, 16, 16, 0},
+  };
+
+  for (const auto& test : cases)
+  {
+    const auto capability =
+        DescribeSoftwareFormatCapability(test.format);
+
+    ASSERT_TRUE(capability.has_value())
+        << "format=" << static_cast<int>(test.format);
+
+    EXPECT_EQ(capability->planeCount, 2);
+    EXPECT_EQ(capability->sampleDepth, test.sampleDepth);
+    EXPECT_EQ(capability->storageDepth, test.storageDepth);
+    EXPECT_EQ(capability->bitShift, test.bitShift);
+  }
+}
+
+TEST(TestSoftwareFrameImporterCapability,
+     AdvertisesQualifiedP0xxAndFiltersRejectedPacked422)
+{
+  const auto formats = GetMapperQualifiedSoftwareFormats();
+
+  const auto contains =
+      [&formats](AVPixelFormat format)
+  {
+    return std::find(formats.begin(), formats.end(), format) != formats.end();
+  };
+
+  EXPECT_TRUE(contains(AV_PIX_FMT_P010));
+  EXPECT_TRUE(contains(AV_PIX_FMT_P012));
+  EXPECT_TRUE(contains(AV_PIX_FMT_P016));
+
+  // These remain in the candidate corpus deliberately, but libplacebo
+  // 7.360.1's FFmpeg mapper rejects their unequal component strides.
+  EXPECT_FALSE(contains(AV_PIX_FMT_YUYV422));
+  EXPECT_FALSE(contains(AV_PIX_FMT_UYVY422));
+}
+
+TEST_F(SoftwareFrameImporterTest,
+       P0xxImportMatchesQualifiedSourceTopologyAndPacking)
+{
+  struct Case
+  {
+    AVPixelFormat format;
+    uint8_t sampleDepth;
+    uint8_t storageDepth;
+    uint8_t bitShift;
+  };
+
+  const std::array cases{
+      Case{AV_PIX_FMT_P010LE, 10, 16, 6},
+      Case{AV_PIX_FMT_P012LE, 12, 16, 4},
+      Case{AV_PIX_FMT_P016LE, 16, 16, 0},
+  };
+
+  for (const auto& test : cases)
+  {
+    g_upload = {};
+
+    PictureFixture fixture;
+    fixture.Configure(test.format);
+
+    const auto& source = fixture.picture.sourceColorState.layout;
+
+    ASSERT_TRUE(source.pixelStructure.IsSpecified());
+    ASSERT_TRUE(source.pixelStructure.IsStructurallyValid());
+
+    EXPECT_EQ(source.planeCount, 2);
+    EXPECT_EQ(source.sampleDepth, test.sampleDepth);
+    EXPECT_EQ(source.storageDepth, test.storageDepth);
+    EXPECT_EQ(source.packing.bitShift, test.bitShift);
+
+    EXPECT_EQ(source.pixelStructure.planes[0].componentCount, 1);
+    EXPECT_EQ(source.pixelStructure.planes[1].componentCount, 2);
+    EXPECT_EQ(source.pixelStructure.planes[0].widthShift, 0);
+    EXPECT_EQ(source.pixelStructure.planes[0].heightShift, 0);
+    EXPECT_EQ(source.pixelStructure.planes[1].widthShift, 1);
+    EXPECT_EQ(source.pixelStructure.planes[1].heightShift, 1);
+
+    CSoftwareFrameImporter importer{UploadApi()};
+    const auto result = importer.Import(Request(fixture.picture));
+
+    ASSERT_EQ(result.status, LibplaceboOperationStatus::SUCCESS)
+        << "format=" << static_cast<int>(test.format);
+    ASSERT_TRUE(result.imported.has_value())
+        << "format=" << static_cast<int>(test.format);
+
+    EXPECT_EQ(result.imported->layout.sampleDepth, test.sampleDepth);
+    EXPECT_EQ(result.imported->layout.storageDepth, test.storageDepth);
+    EXPECT_EQ(result.imported->layout.bitShift, test.bitShift);
+
+    ASSERT_EQ(result.imported->layout.planes.size(), 2U);
+    ASSERT_EQ(g_upload.uploads.size(), 2U);
+
+    EXPECT_EQ(result.imported->layout.planes[0].componentCount, 1);
+    EXPECT_EQ(result.imported->layout.planes[1].componentCount, 2);
+
+    EXPECT_EQ(result.imported->layout.planes[0].width,
+              source.decodedWidth);
+    EXPECT_EQ(result.imported->layout.planes[0].height,
+              source.decodedHeight);
+
+    EXPECT_EQ(result.imported->layout.planes[1].width,
+              static_cast<uint32_t>(
+                  AV_CEIL_RSHIFT(static_cast<int>(source.decodedWidth), 1)));
+    EXPECT_EQ(result.imported->layout.planes[1].height,
+              static_cast<uint32_t>(
+                  AV_CEIL_RSHIFT(static_cast<int>(source.decodedHeight), 1)));
+  }
+}
+
 TEST_F(SoftwareFrameImporterTest, NegativeStrideIsNormalizedAndMarkedFlipped)
 {
   PictureFixture fixture;
