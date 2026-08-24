@@ -63,18 +63,52 @@ bool IsSoftwarePicture(const VideoPicture& picture)
          layout.decodedWidth != 0 && layout.decodedHeight != 0;
 }
 
-int PlaneWidth(const AVPixFmtDescriptor& descriptor, int plane, int width)
+int PlaneWidth(const KODI::VIDEO::VideoSourceLayout& layout,
+               const AVPixFmtDescriptor& descriptor,
+               int plane)
 {
+  if (layout.pixelStructure.IsSpecified())
+  {
+    if (!layout.pixelStructure.IsStructurallyValid() || plane < 0 ||
+        plane >= layout.pixelStructure.planeCount)
+    {
+      return 0;
+    }
+
+    return AV_CEIL_RSHIFT(static_cast<int>(layout.decodedWidth),
+                          layout.pixelStructure.planes[plane].widthShift);
+  }
+
+  // Compatibility path for producers that have not yet attached qualified
+  // source topology. FS1-qualified FFmpeg software frames do not use this.
   return plane > 0 && !(descriptor.flags & AV_PIX_FMT_FLAG_RGB)
-             ? AV_CEIL_RSHIFT(width, descriptor.log2_chroma_w)
-             : width;
+             ? AV_CEIL_RSHIFT(static_cast<int>(layout.decodedWidth),
+                              descriptor.log2_chroma_w)
+             : static_cast<int>(layout.decodedWidth);
 }
 
-int PlaneHeight(const AVPixFmtDescriptor& descriptor, int plane, int height)
+int PlaneHeight(const KODI::VIDEO::VideoSourceLayout& layout,
+                const AVPixFmtDescriptor& descriptor,
+                int plane)
 {
+  if (layout.pixelStructure.IsSpecified())
+  {
+    if (!layout.pixelStructure.IsStructurallyValid() || plane < 0 ||
+        plane >= layout.pixelStructure.planeCount)
+    {
+      return 0;
+    }
+
+    return AV_CEIL_RSHIFT(static_cast<int>(layout.decodedHeight),
+                          layout.pixelStructure.planes[plane].heightShift);
+  }
+
+  // Compatibility path for producers that have not yet attached qualified
+  // source topology. FS1-qualified FFmpeg software frames do not use this.
   return plane > 0 && !(descriptor.flags & AV_PIX_FMT_FLAG_RGB)
-             ? AV_CEIL_RSHIFT(height, descriptor.log2_chroma_h)
-             : height;
+             ? AV_CEIL_RSHIFT(static_cast<int>(layout.decodedHeight),
+                              descriptor.log2_chroma_h)
+             : static_cast<int>(layout.decodedHeight);
 }
 
 void DestroyCandidate(const LibplaceboUploadApi& api,
@@ -144,6 +178,14 @@ std::optional<KODI::VIDEO::VideoSourceLayout> SecondaryLayout(
   layout.packing = {layout.sampleDepth, layout.storageDepth, capability->bitShift,
                     capability->bitShift == 0 ? KODI::VIDEO::VideoSamplePacking::LSB_ALIGNED
                                                : KODI::VIDEO::VideoSamplePacking::MSB_ALIGNED};
+
+  const auto pixelStructure =
+      KODI::VIDEO::DescribeVideoSourcePixelStructure(format);
+  if (!pixelStructure)
+    return std::nullopt;
+
+  layout.pixelStructure = *pixelStructure;
+
   return layout.IsStructurallyValid() ? std::optional{layout} : std::nullopt;
 }
 
@@ -191,6 +233,16 @@ LibplaceboFrameImportResult ImportSoftwarePlanes(
     return {LibplaceboOperationStatus::UNSUPPORTED, std::nullopt};
   }
 
+  if (layout.pixelStructure.IsSpecified() &&
+      (!layout.pixelStructure.IsStructurallyValid() ||
+       layout.pixelStructure.planeCount != layout.planeCount ||
+       layout.pixelStructure.planeCount != planeCount ||
+       layout.pixelStructure.sampleDepth != layout.sampleDepth))
+  {
+    logEnhancementFailure("SOURCE_PIXEL_STRUCTURE", -1);
+    return {LibplaceboOperationStatus::INVALID_REQUEST, std::nullopt};
+  }
+
   std::array<pl_plane_data, 4> data{};
   pl_bit_encoding bitEncoding{};
   const int mappedPlanes = pl_plane_data_from_pixfmt(data.data(), &bitEncoding, layout.pixelFormat);
@@ -220,8 +272,8 @@ LibplaceboFrameImportResult ImportSoftwarePlanes(
   importedLayout.planes.reserve(planeCount);
   for (int index = 0; index < planeCount; ++index)
   {
-    const int width = PlaneWidth(*descriptor, index, static_cast<int>(layout.decodedWidth));
-    const int height = PlaneHeight(*descriptor, index, static_cast<int>(layout.decodedHeight));
+    const int width = PlaneWidth(layout, *descriptor, index);
+    const int height = PlaneHeight(layout, *descriptor, index);
     if (width <= 0 || height <= 0 || sourcePlanes[index] == nullptr || sourceStrides[index] == 0 ||
         data[index].pixel_stride == 0 ||
         std::llabs(static_cast<long long>(sourceStrides[index])) <
@@ -287,6 +339,15 @@ LibplaceboFrameImportResult ImportSoftwarePlanes(
       logEnhancementFailure("IMPORTED_PLANE_LAYOUT", index);
       return {LibplaceboOperationStatus::UNSUPPORTED, std::nullopt};
     }
+
+    if (layout.pixelStructure.IsSpecified() &&
+        planeLayout.componentCount !=
+            layout.pixelStructure.planes[index].componentCount)
+    {
+      logEnhancementFailure("SOURCE_IMPORT_COMPONENT_TOPOLOGY", index);
+      return {LibplaceboOperationStatus::UNSUPPORTED, std::nullopt};
+    }
+
     importedLayout.planes.push_back(planeLayout);
   }
 
@@ -438,6 +499,15 @@ LibplaceboFrameImportAdmission CSoftwareFrameImporter::CanImport(
   const int planes = av_pix_fmt_count_planes(layout.pixelFormat);
   if (planes <= 0 || planes > YuvImage::MAX_PLANES || layout.planeCount != planes)
     return LibplaceboFrameImportAdmission::UNSUPPORTED_SOURCE;
+
+  if (layout.pixelStructure.IsSpecified() &&
+      (!layout.pixelStructure.IsStructurallyValid() ||
+       layout.pixelStructure.planeCount != layout.planeCount ||
+       layout.pixelStructure.sampleDepth != layout.sampleDepth))
+  {
+    return LibplaceboFrameImportAdmission::INVALID_REQUEST;
+  }
+
   return LibplaceboFrameImportAdmission::ACCEPTED;
 }
 

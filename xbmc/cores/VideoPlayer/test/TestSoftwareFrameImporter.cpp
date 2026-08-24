@@ -172,17 +172,22 @@ struct PictureFixture
         static_cast<uint8_t>(descriptor->comp[0].shift),
         descriptor->comp[0].shift == 0 ? KODI::VIDEO::VideoSamplePacking::LSB_ALIGNED
                                        : KODI::VIDEO::VideoSamplePacking::MSB_ALIGNED};
+
+    const auto pixelStructure =
+        KODI::VIDEO::DescribeVideoSourcePixelStructure(format);
+    ASSERT_TRUE(pixelStructure.has_value());
+    picture.sourceColorState.layout.pixelStructure = *pixelStructure;
+
     picture.pixelFormat = format;
     for (int plane = 0; plane < picture.sourceColorState.layout.planeCount; ++plane)
     {
+      const auto& sourcePlane =
+          picture.sourceColorState.layout.pixelStructure.planes[plane];
+
       const int planeWidth =
-          plane > 0 && !(descriptor->flags & AV_PIX_FMT_FLAG_RGB)
-              ? AV_CEIL_RSHIFT(static_cast<int>(width), descriptor->log2_chroma_w)
-              : static_cast<int>(width);
+          AV_CEIL_RSHIFT(static_cast<int>(width), sourcePlane.widthShift);
       const int planeHeight =
-          plane > 0 && !(descriptor->flags & AV_PIX_FMT_FLAG_RGB)
-              ? AV_CEIL_RSHIFT(static_cast<int>(height), descriptor->log2_chroma_h)
-              : static_cast<int>(height);
+          AV_CEIL_RSHIFT(static_cast<int>(height), sourcePlane.heightShift);
       auto* data = plane == 0 ? y.data() : plane == 1 ? u.data() : v.data();
       int bytesPerPixel = 1;
       for (int component = 0; component < descriptor->nb_components; ++component)
@@ -426,6 +431,118 @@ TEST_F(SoftwareFrameImporterTest, Yuv420pNv12AndP010MapOneLeaseToCorrectPlaneCou
       EXPECT_NE(plane.texture, nullptr);
     }
   }
+}
+
+
+// FS2-A qualified software topology matrix
+
+TEST_F(SoftwareFrameImporterTest, Planar420422444ImportMatchesQualifiedSourceTopology)
+{
+  const std::array<AVPixelFormat, 9> formats{
+      AV_PIX_FMT_YUV420P,
+      AV_PIX_FMT_YUV420P10LE,
+      AV_PIX_FMT_YUV420P12LE,
+      AV_PIX_FMT_YUV422P,
+      AV_PIX_FMT_YUV422P10LE,
+      AV_PIX_FMT_YUV422P12LE,
+      AV_PIX_FMT_YUV444P,
+      AV_PIX_FMT_YUV444P10LE,
+      AV_PIX_FMT_YUV444P12LE,
+  };
+
+  for (const AVPixelFormat format : formats)
+  {
+    g_upload = {};
+
+    PictureFixture fixture;
+    fixture.Configure(format);
+
+    const auto& layout = fixture.picture.sourceColorState.layout;
+    ASSERT_TRUE(layout.pixelStructure.IsSpecified());
+    ASSERT_TRUE(layout.pixelStructure.IsStructurallyValid());
+
+    CSoftwareFrameImporter importer{UploadApi()};
+    auto result = importer.Import(Request(fixture.picture));
+
+    ASSERT_EQ(result.status, LibplaceboOperationStatus::SUCCESS)
+        << "format=" << static_cast<int>(format);
+    ASSERT_TRUE(result.imported.has_value())
+        << "format=" << static_cast<int>(format);
+
+    const auto planeCount =
+        static_cast<std::size_t>(layout.pixelStructure.planeCount);
+
+    ASSERT_EQ(result.imported->layout.planes.size(), planeCount);
+    ASSERT_EQ(result.imported->planes.size(), planeCount);
+    ASSERT_EQ(result.imported->images.size(), planeCount);
+    ASSERT_EQ(g_upload.uploads.size(), planeCount);
+
+    EXPECT_EQ(result.imported->layout.sampleDepth,
+              layout.packing.sampleDepth);
+    EXPECT_EQ(result.imported->layout.storageDepth,
+              layout.packing.storageDepth);
+    EXPECT_EQ(result.imported->layout.bitShift,
+              layout.packing.bitShift);
+
+    for (std::size_t plane = 0; plane < planeCount; ++plane)
+    {
+      const auto& sourcePlane = layout.pixelStructure.planes[plane];
+      const auto& importedPlane = result.imported->layout.planes[plane];
+      const auto& upload = g_upload.uploads[plane];
+
+      const uint32_t expectedWidth =
+          static_cast<uint32_t>(
+              AV_CEIL_RSHIFT(static_cast<int>(layout.decodedWidth),
+                             sourcePlane.widthShift));
+      const uint32_t expectedHeight =
+          static_cast<uint32_t>(
+              AV_CEIL_RSHIFT(static_cast<int>(layout.decodedHeight),
+                             sourcePlane.heightShift));
+
+      EXPECT_EQ(importedPlane.width, expectedWidth)
+          << "format=" << static_cast<int>(format)
+          << " plane=" << plane;
+      EXPECT_EQ(importedPlane.height, expectedHeight)
+          << "format=" << static_cast<int>(format)
+          << " plane=" << plane;
+      EXPECT_EQ(importedPlane.componentCount, sourcePlane.componentCount)
+          << "format=" << static_cast<int>(format)
+          << " plane=" << plane;
+
+      EXPECT_EQ(upload.width, expectedWidth)
+          << "format=" << static_cast<int>(format)
+          << " plane=" << plane;
+      EXPECT_EQ(upload.height, expectedHeight)
+          << "format=" << static_cast<int>(format)
+          << " plane=" << plane;
+    }
+  }
+}
+
+TEST_F(SoftwareFrameImporterTest, MalformedQualifiedSourceTopologyFailsBeforeUpload)
+{
+  PictureFixture fixture;
+  fixture.Configure(AV_PIX_FMT_YUV422P10LE);
+
+  ASSERT_TRUE(
+      fixture.picture.sourceColorState.layout.pixelStructure.IsStructurallyValid());
+
+  // Make the declared plane topology contradict the component ownership.
+  ++fixture.picture.sourceColorState.layout.pixelStructure.planes[1].componentCount;
+
+  EXPECT_FALSE(
+      fixture.picture.sourceColorState.layout.pixelStructure.IsStructurallyValid());
+
+  CSoftwareFrameImporter importer{UploadApi()};
+
+  EXPECT_EQ(importer.CanImport(Request(fixture.picture)),
+            LibplaceboFrameImportAdmission::INVALID_REQUEST);
+
+  const auto result = importer.Import(Request(fixture.picture));
+
+  EXPECT_EQ(result.status, LibplaceboOperationStatus::INVALID_REQUEST);
+  EXPECT_FALSE(result.imported.has_value());
+  EXPECT_EQ(g_upload.uploadCalls, 0);
 }
 
 TEST_F(SoftwareFrameImporterTest, NegativeStrideIsNormalizedAndMarkedFlipped)
