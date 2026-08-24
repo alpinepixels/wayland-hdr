@@ -71,8 +71,23 @@ public:
   double GetResampleRatio();
 
   void SetResampleMode(int mode);
-  void Flush();
-  void Drain();
+
+  /*!
+   * \brief Revoke current transport and drop buffered sink audio.
+   *
+   * RESET is for obsolete output: seek/reset/flush/terminal discard.
+   * It never intentionally waits for buffered audio to play.
+   */
+  void Reset();
+
+  /*!
+   * \brief Intentionally finish valid audio at a playback boundary.
+   *
+   * This operation may block while already-authorized audio drains.
+   * It must never be used as a generic reset operation.
+   */
+  void DrainForPlaybackBoundary();
+
   void AbortAddPackets();
 
   double GetClock() override;

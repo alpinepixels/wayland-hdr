@@ -187,13 +187,21 @@ void CVideoPlayerAudio::CloseStream(bool bWaitForBuffers)
   CLog::Log(LOGINFO, "Closing audio device");
   if (bWait)
   {
+    /*
+     * Deliberate playback-boundary drain.
+     *
+     * Natural EOF and explicit next-stream boundaries may request that
+     * already-authorized tail audio finish before the stream is destroyed.
+     * Terminal CloseFile/Stop forces bWait=false before reaching here.
+     */
     m_bStop = false;
-    m_audioSink.Drain();
+    m_audioSink.DrainForPlaybackBoundary();
     m_bStop = true;
   }
   else
   {
-    m_audioSink.Flush();
+    // RESET: old buffered output is no longer authoritative.
+    m_audioSink.Reset();
   }
 
   m_audioSink.Destroy(true);
@@ -486,7 +494,7 @@ void CVideoPlayerAudio::Process()
       double delay = m_audioSink.GetDelay();
       if (pts > m_audioClock - delay + 0.5 * DVD_TIME_BASE)
       {
-        m_audioSink.Flush();
+        m_audioSink.Reset();
       }
       m_audioClock = pts + delay;
       if (m_speed != DVD_PLAYSPEED_PAUSE)
@@ -498,7 +506,7 @@ void CVideoPlayerAudio::Process()
     {
       if (m_pAudioCodec)
         m_pAudioCodec->Reset();
-      m_audioSink.Flush();
+      m_audioSink.Reset();
       m_stalled = true;
       m_audioClock = 0;
       audioframe.nb_frames = 0;
@@ -508,7 +516,7 @@ void CVideoPlayerAudio::Process()
     else if (pMsg->IsType(CDVDMsg::GENERAL_FLUSH))
     {
       bool sync = std::static_pointer_cast<CDVDMsgBool>(pMsg)->m_value;
-      m_audioSink.Flush();
+      m_audioSink.Reset();
       m_stalled = true;
       m_audioClock = 0;
       audioframe.nb_frames = 0;
@@ -585,8 +593,16 @@ void CVideoPlayerAudio::Process()
         {
           if (m_syncState != IDVDStreamPlayer::SYNC_STARTING)
           {
-            m_audioSink.Drain();
-            m_audioSink.Flush();
+            /*
+             * Deliberate transition boundary, not generic reset.
+             *
+             * drop=true is used for scene-skip and EDL mute ranges. Finish
+             * valid audio already queued before the boundary, then reset so
+             * dropped packets cannot leak through it.
+             */
+            m_audioSink.DrainForPlaybackBoundary();
+            m_audioSink.Reset();
+
             audioframe.nb_frames = 0;
             audioframe.ResetPacketIdentity();
           }
@@ -727,8 +743,27 @@ VideoPlayerAudioOutputResult CVideoPlayerAudio::ProcessDecoderOutput(
     // we have successfully decoded an audio frame, setup renderer to match
     if (!m_audioSink.IsValidFormat(audioframe))
     {
+      /*
+       * RECONFIGURE.
+       *
+       * Preserve Kodi's current continuity policy in A4.1: while playback
+       * is advancing, valid already-queued prior-format audio is completed
+       * before replacing the sink. Paused/non-advancing playback does not
+       * intentionally start audio merely to drain it.
+       *
+       * A4.2 will replace this synchronous compatibility path with an
+       * explicitly revocable reconfigure lifecycle and will remove the
+       * broad PlaybackOutputAdmission lease from the blocking wait.
+       */
       if (m_speed)
-        m_audioSink.Drain();
+        m_audioSink.DrainForPlaybackBoundary();
+
+      /*
+       * Revoke the old transport generation before releasing the old stream.
+       * A later writer captures the new cancellation generation after the
+       * new output contract has been established.
+       */
+      AbortOutput();
 
       m_audioSink.Destroy(false);
 

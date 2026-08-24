@@ -257,9 +257,10 @@ AudioTransportResult CAudioSinkAE::SubmitPackets(
   return result;
 }
 
-void CAudioSinkAE::Drain()
+void CAudioSinkAE::DrainForPlaybackBoundary()
 {
   std::unique_lock lock(m_critSection);
+
   if (m_pAudioStream)
     m_pAudioStream->Drain(true);
 }
@@ -306,16 +307,19 @@ double CAudioSinkAE::GetDelay()
   return delay * DVD_TIME_BASE;
 }
 
-void CAudioSinkAE::Flush()
+void CAudioSinkAE::Reset()
 {
+  // Reset revokes any writer/readiness ticket belonging to the previous
+  // transport generation before dropping lower buffered audio.
   AbortAddPackets();
 
   std::unique_lock lock(m_critSection);
   if (m_pAudioStream)
   {
     m_pAudioStream->Flush();
-    CLog::Log(LOGDEBUG,"CDVDAudio::Flush - flush audio stream");
+    CLog::Log(LOGDEBUG, "CDVDAudio::Reset - reset audio stream");
   }
+
   m_playingPts = DVD_NOPTS_VALUE;
   m_syncError = 0.0;
   m_syncErrorTime = 0;
