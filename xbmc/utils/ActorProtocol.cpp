@@ -10,6 +10,8 @@
 
 #include "threads/Event.h"
 
+#include <chrono>
+
 #include <cstring>
 #include <mutex>
 
@@ -50,7 +52,7 @@ bool Message::Reply(int sig, void *data /* = NULL*/, size_t size /* = 0 */)
 
   origin.Lock();
 
-  if (!isSyncTimeout)
+  if (!isSyncDetached)
   {
     Message *msg = origin.GetMessage();
     msg->signal = sig;
@@ -102,7 +104,7 @@ Message *Protocol::GetMessage()
 
   msg->isSync = false;
   msg->isSyncFini = false;
-  msg->isSyncTimeout = false;
+  msg->isSyncDetached = false;
   msg->event = NULL;
   msg->data = NULL;
   msg->payloadSize = 0;
@@ -253,7 +255,7 @@ bool Protocol::SendOutMessageSync(int signal,
     else
     {
       *retMsg = NULL;
-      msg->isSyncTimeout = true;
+      msg->isSyncDetached = true;
     }
   }
   else
@@ -287,7 +289,7 @@ bool Protocol::SendOutMessageSync(int signal,
     else
     {
       *retMsg = NULL;
-      msg->isSyncTimeout = true;
+      msg->isSyncDetached = true;
     }
   }
   else
@@ -300,6 +302,261 @@ bool Protocol::SendOutMessageSync(int signal,
   else
     return false;
 }
+
+SyncWaitResult Protocol::SendOutMessageSyncInterruptible(
+    int signal,
+    Message** retMsg,
+    std::chrono::milliseconds timeout,
+    CEvent& interruptEvent,
+    const std::function<bool()>& interrupted,
+    const void* data,
+    size_t size)
+{
+  Message* msg = GetMessage();
+  msg->isOut = true;
+  msg->isSync = true;
+  msg->event = new CEvent;
+  msg->event->Reset();
+  SendOutMessage(signal, data, size, msg);
+
+  *retMsg = nullptr;
+
+  const bool infinite = timeout < std::chrono::milliseconds::zero();
+  const auto deadline =
+      infinite ? std::chrono::steady_clock::time_point::max()
+               : std::chrono::steady_clock::now() + timeout;
+
+  SyncWaitResult result = SyncWaitResult::TIMED_OUT;
+
+  {
+    XbmcThreads::CEventGroup group{msg->event, &interruptEvent};
+
+    for (;;)
+    {
+      // The event is only a wake edge. A generation-qualified predicate is
+      // the actual interruption authority.
+      const bool revokeBeforeWait = interrupted();
+
+      {
+        const std::unique_lock lock(criticalSection);
+
+        // A reply already published under the same protocol lock wins the
+        // reply-vs-revoke race.
+        if (msg->replyMessage)
+        {
+          *retMsg = msg->replyMessage;
+          result = SyncWaitResult::REPLIED;
+          break;
+        }
+
+        if (revokeBeforeWait)
+        {
+          msg->isSyncDetached = true;
+          result = SyncWaitResult::INTERRUPTED;
+          break;
+        }
+      }
+
+      CEvent* signaled = nullptr;
+
+      if (infinite)
+      {
+        signaled = group.wait();
+      }
+      else
+      {
+        const auto now = std::chrono::steady_clock::now();
+
+        if (now >= deadline)
+        {
+          const bool revokeAtDeadline = interrupted();
+          const std::unique_lock lock(criticalSection);
+
+          if (msg->replyMessage)
+          {
+            *retMsg = msg->replyMessage;
+            result = SyncWaitResult::REPLIED;
+          }
+          else if (revokeAtDeadline)
+          {
+            msg->isSyncDetached = true;
+            result = SyncWaitResult::INTERRUPTED;
+          }
+          else
+          {
+            msg->isSyncDetached = true;
+            result = SyncWaitResult::TIMED_OUT;
+          }
+
+          break;
+        }
+
+        signaled = group.wait(deadline - now);
+      }
+
+      const bool revokeAfterWake = interrupted();
+
+      {
+        const std::unique_lock lock(criticalSection);
+
+        if (msg->replyMessage)
+        {
+          *retMsg = msg->replyMessage;
+          result = SyncWaitResult::REPLIED;
+          break;
+        }
+
+        if (revokeAfterWake)
+        {
+          msg->isSyncDetached = true;
+          result = SyncWaitResult::INTERRUPTED;
+          break;
+        }
+
+        if (!signaled)
+        {
+          msg->isSyncDetached = true;
+          result = SyncWaitResult::TIMED_OUT;
+          break;
+        }
+      }
+
+      // The external event may have been left signaled by an older generation.
+      // If its predicate is false it grants no authority; simply continue
+      // waiting for this request's reply or a current revocation.
+    }
+
+  }
+
+  // First half of the ordinary synchronous two-party lifetime. If the
+  // caller detached, receiver completion will perform the final Release().
+  msg->Release();
+
+  return result;
+}
+
+
+SyncWaitResult Protocol::SendOutMessageSyncInterruptible(
+    int signal,
+    Message** retMsg,
+    std::chrono::milliseconds timeout,
+    CEvent& interruptEvent,
+    const std::function<bool()>& interrupted,
+    CPayloadWrapBase* payload)
+{
+  Message* msg = GetMessage();
+  msg->isOut = true;
+  msg->isSync = true;
+  msg->event = new CEvent;
+  msg->event->Reset();
+  SendOutMessage(signal, payload, msg);
+
+  *retMsg = nullptr;
+
+  const bool infinite = timeout < std::chrono::milliseconds::zero();
+  const auto deadline =
+      infinite ? std::chrono::steady_clock::time_point::max()
+               : std::chrono::steady_clock::now() + timeout;
+
+  SyncWaitResult result = SyncWaitResult::TIMED_OUT;
+
+  {
+    XbmcThreads::CEventGroup group{msg->event, &interruptEvent};
+
+    for (;;)
+    {
+      const bool revokeBeforeWait = interrupted();
+
+      {
+        const std::unique_lock lock(criticalSection);
+
+        if (msg->replyMessage)
+        {
+          *retMsg = msg->replyMessage;
+          result = SyncWaitResult::REPLIED;
+          break;
+        }
+
+        if (revokeBeforeWait)
+        {
+          msg->isSyncDetached = true;
+          result = SyncWaitResult::INTERRUPTED;
+          break;
+        }
+      }
+
+      CEvent* signaled = nullptr;
+
+      if (infinite)
+      {
+        signaled = group.wait();
+      }
+      else
+      {
+        const auto now = std::chrono::steady_clock::now();
+
+        if (now >= deadline)
+        {
+          const bool revokeAtDeadline = interrupted();
+          const std::unique_lock lock(criticalSection);
+
+          if (msg->replyMessage)
+          {
+            *retMsg = msg->replyMessage;
+            result = SyncWaitResult::REPLIED;
+          }
+          else if (revokeAtDeadline)
+          {
+            msg->isSyncDetached = true;
+            result = SyncWaitResult::INTERRUPTED;
+          }
+          else
+          {
+            msg->isSyncDetached = true;
+            result = SyncWaitResult::TIMED_OUT;
+          }
+
+          break;
+        }
+
+        signaled = group.wait(deadline - now);
+      }
+
+      const bool revokeAfterWake = interrupted();
+
+      {
+        const std::unique_lock lock(criticalSection);
+
+        if (msg->replyMessage)
+        {
+          *retMsg = msg->replyMessage;
+          result = SyncWaitResult::REPLIED;
+          break;
+        }
+
+        if (revokeAfterWake)
+        {
+          msg->isSyncDetached = true;
+          result = SyncWaitResult::INTERRUPTED;
+          break;
+        }
+
+        if (!signaled)
+        {
+          msg->isSyncDetached = true;
+          result = SyncWaitResult::TIMED_OUT;
+          break;
+        }
+      }
+    }
+
+  }
+
+  msg->Release();
+
+  return result;
+}
+
 
 bool Protocol::ReceiveOutMessage(Message **msg)
 {

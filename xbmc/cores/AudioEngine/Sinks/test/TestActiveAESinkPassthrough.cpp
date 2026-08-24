@@ -5,6 +5,7 @@
  */
 
 #include "cores/AudioEngine/Engines/ActiveAE/ActiveAE.h"
+#include "cores/AudioEngine/Interfaces/AEStreamLifecycle.h"
 #include "cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h"
 
 #include <gtest/gtest.h>
@@ -443,4 +444,237 @@ TEST(TestActiveAESinkPassthrough, PurgedSynchronousStreamMessageCompletesWithErr
   const auto [received, signal] = waiter.get();
   EXPECT_TRUE(received);
   EXPECT_EQ(signal, CActiveAEControlProtocol::ERR);
+}
+
+
+// ============================================================================
+// A4_2A_REVOCABLE_SYNC_TESTS
+// ============================================================================
+
+TEST(TestActiveAESinkPassthrough, LifecycleRequestIdentityIsMonotonicAndGenerationQualified)
+{
+  CAEStreamLifecycleAuthority authority;
+
+  const auto first = authority.BeginRequest();
+  const auto second = authority.BeginRequest();
+
+  ASSERT_TRUE(first.IsValid());
+  ASSERT_TRUE(second.IsValid());
+
+  EXPECT_NE(first.requestSequence, 0u);
+  EXPECT_EQ(second.requestSequence, first.requestSequence + 1);
+  EXPECT_EQ(first.lifecycleGeneration, second.lifecycleGeneration);
+
+  EXPECT_FALSE(first.IsRevoked());
+  EXPECT_FALSE(second.IsRevoked());
+
+  authority.Revoke();
+
+  EXPECT_TRUE(first.IsRevoked());
+  EXPECT_TRUE(second.IsRevoked());
+
+  const auto third = authority.BeginRequest();
+
+  ASSERT_TRUE(third.IsValid());
+  EXPECT_FALSE(third.IsRevoked());
+  EXPECT_GT(third.lifecycleGeneration, second.lifecycleGeneration);
+}
+
+
+TEST(TestActiveAESinkPassthrough, InterruptibleSyncWaitDetachesImmediatelyOnLifecycleRevoke)
+{
+  Protocol protocol("a4.2a-interrupt");
+  CAEStreamLifecycleAuthority authority;
+  const auto request = authority.BeginRequest();
+
+  auto waiter = std::async(
+      std::launch::async,
+      [&]
+      {
+        Message* reply = nullptr;
+
+        const auto result = protocol.SendOutMessageSyncInterruptible(
+            CActiveAEControlProtocol::FLUSHSTREAM,
+            &reply,
+            std::chrono::seconds{5},
+            request.Event(),
+            [&request] { return request.IsRevoked(); },
+            nullptr,
+            0);
+
+        EXPECT_EQ(reply, nullptr);
+
+        return result;
+      });
+
+  Message* pending = nullptr;
+
+  while (!protocol.ReceiveOutMessage(&pending))
+    std::this_thread::yield();
+
+  ASSERT_NE(pending, nullptr);
+
+  authority.Revoke();
+
+  ASSERT_EQ(waiter.wait_for(std::chrono::seconds{1}),
+            std::future_status::ready);
+
+  EXPECT_EQ(waiter.get(), SyncWaitResult::INTERRUPTED);
+
+  // The sender has detached, but receiver-side physical ownership remains.
+  // A late reply is suppressed and the second Release() retires the message.
+  EXPECT_TRUE(pending->Reply(CActiveAEControlProtocol::ACC));
+  pending->Release();
+
+  Message* unexpected = nullptr;
+  EXPECT_FALSE(protocol.ReceiveInMessage(&unexpected));
+}
+
+
+TEST(TestActiveAESinkPassthrough, InterruptibleSyncWaitReplyWinsPublishedReplyVsRevokeRace)
+{
+  Protocol protocol("a4.2a-reply-wins");
+  CAEStreamLifecycleAuthority authority;
+  const auto request = authority.BeginRequest();
+
+  auto waiter = std::async(
+      std::launch::async,
+      [&]
+      {
+        Message* reply = nullptr;
+
+        const auto result = protocol.SendOutMessageSyncInterruptible(
+            CActiveAEControlProtocol::FLUSHSTREAM,
+            &reply,
+            std::chrono::seconds{5},
+            request.Event(),
+            [&request] { return request.IsRevoked(); });
+
+        const int signal = reply ? reply->signal : -1;
+
+        if (reply)
+          reply->Release();
+
+        return std::pair{result, signal};
+      });
+
+  Message* pending = nullptr;
+
+  while (!protocol.ReceiveOutMessage(&pending))
+    std::this_thread::yield();
+
+  ASSERT_NE(pending, nullptr);
+
+  ASSERT_TRUE(pending->Reply(CActiveAEControlProtocol::ACC));
+  authority.Revoke();
+  pending->Release();
+
+  ASSERT_EQ(waiter.wait_for(std::chrono::seconds{1}),
+            std::future_status::ready);
+
+  const auto [result, signal] = waiter.get();
+
+  EXPECT_EQ(result, SyncWaitResult::REPLIED);
+  EXPECT_EQ(signal, CActiveAEControlProtocol::ACC);
+}
+
+
+TEST(TestActiveAESinkPassthrough, StaleInterruptEventCannotRevokeNewerLifecycleGeneration)
+{
+  Protocol protocol("a4.2a-stale-event");
+  CAEStreamLifecycleAuthority authority;
+
+  // Leave a wake edge from the old generation pending.
+  const auto oldRequest = authority.BeginRequest();
+  authority.Revoke();
+  EXPECT_TRUE(oldRequest.IsRevoked());
+
+  // New request belongs to the new generation. The old event edge must not
+  // grant revocation authority over it.
+  const auto request = authority.BeginRequest();
+  ASSERT_FALSE(request.IsRevoked());
+
+  auto waiter = std::async(
+      std::launch::async,
+      [&]
+      {
+        Message* reply = nullptr;
+
+        const auto result = protocol.SendOutMessageSyncInterruptible(
+            CActiveAEControlProtocol::FLUSHSTREAM,
+            &reply,
+            std::chrono::seconds{5},
+            request.Event(),
+            [&request] { return request.IsRevoked(); });
+
+        const int signal = reply ? reply->signal : -1;
+
+        if (reply)
+          reply->Release();
+
+        return std::pair{result, signal};
+      });
+
+  Message* pending = nullptr;
+
+  while (!protocol.ReceiveOutMessage(&pending))
+    std::this_thread::yield();
+
+  ASSERT_NE(pending, nullptr);
+
+  // Give the waiter enough time to consume the stale event and prove that
+  // it did not detach.
+  EXPECT_EQ(waiter.wait_for(std::chrono::milliseconds{50}),
+            std::future_status::timeout);
+
+  ASSERT_TRUE(pending->Reply(CActiveAEControlProtocol::ACC));
+  pending->Release();
+
+  ASSERT_EQ(waiter.wait_for(std::chrono::seconds{1}),
+            std::future_status::ready);
+
+  const auto [result, signal] = waiter.get();
+
+  EXPECT_EQ(result, SyncWaitResult::REPLIED);
+  EXPECT_EQ(signal, CActiveAEControlProtocol::ACC);
+}
+
+
+TEST(TestActiveAESinkPassthrough, InterruptibleSyncTimeoutStillUsesDetachedTwoPartyLifetime)
+{
+  Protocol protocol("a4.2a-timeout");
+  CAEStreamLifecycleAuthority authority;
+  const auto request = authority.BeginRequest();
+
+  Message* reply = nullptr;
+
+  auto waiter = std::async(
+      std::launch::async,
+      [&]
+      {
+        return protocol.SendOutMessageSyncInterruptible(
+            CActiveAEControlProtocol::FLUSHSTREAM,
+            &reply,
+            std::chrono::milliseconds{20},
+            request.Event(),
+            [&request] { return request.IsRevoked(); });
+      });
+
+  Message* pending = nullptr;
+
+  while (!protocol.ReceiveOutMessage(&pending))
+    std::this_thread::yield();
+
+  ASSERT_NE(pending, nullptr);
+
+  ASSERT_EQ(waiter.wait_for(std::chrono::seconds{1}),
+            std::future_status::ready);
+
+  EXPECT_EQ(waiter.get(), SyncWaitResult::TIMED_OUT);
+  EXPECT_EQ(reply, nullptr);
+
+  // Exactly as for ordinary SendOutMessageSync timeout, receiver completion
+  // after sender detachment must remain safe.
+  EXPECT_TRUE(pending->Reply(CActiveAEControlProtocol::ACC));
+  pending->Release();
 }

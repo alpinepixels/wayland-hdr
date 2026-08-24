@@ -22,6 +22,14 @@ class CEvent;
 namespace Actor
 {
 
+enum class SyncWaitResult
+{
+  REPLIED,
+  INTERRUPTED,
+  TIMED_OUT,
+};
+
+
 class CPayloadWrapBase
 {
 public:
@@ -54,7 +62,7 @@ public:
   bool isSync = false;
   bool isSyncFini;
   bool isOut;
-  bool isSyncTimeout;
+  bool isSyncDetached;
   size_t payloadSize;
   uint8_t buffer[MSG_INTERNAL_BUFFER_SIZE];
   uint8_t *data = nullptr;
@@ -101,6 +109,36 @@ public:
                           Message** retMsg,
                           std::chrono::milliseconds timeout,
                           CPayloadWrapBase* payload);
+
+  /**
+   * Send a synchronous message whose caller-side wait may be superseded by
+   * an external authority.
+   *
+   * The predicate is authoritative. The event is only a wake edge. This
+   * distinction makes a stale auto-reset event harmless for a newer
+   * generation-qualified request.
+   *
+   * Reply wins if it is already published when interruption is resolved.
+   * If interruption wins, the sender detaches using the same two-party
+   * lifetime used by timeout. The receiver still owns physical completion
+   * and the second Release().
+   */
+  SyncWaitResult SendOutMessageSyncInterruptible(
+      int signal,
+      Message** retMsg,
+      std::chrono::milliseconds timeout,
+      CEvent& interruptEvent,
+      const std::function<bool()>& interrupted,
+      const void* data = nullptr,
+      size_t size = 0);
+
+  SyncWaitResult SendOutMessageSyncInterruptible(
+      int signal,
+      Message** retMsg,
+      std::chrono::milliseconds timeout,
+      CEvent& interruptEvent,
+      const std::function<bool()>& interrupted,
+      CPayloadWrapBase* payload);
   bool ReceiveOutMessage(Message **msg);
   bool ReceiveInMessage(Message **msg);
   void Purge();
