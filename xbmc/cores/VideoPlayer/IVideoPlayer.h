@@ -122,6 +122,11 @@ public:
   void CloseStream(bool bWaitForBuffers) override = 0;
   virtual void SetSpeed(int speed) = 0;
   virtual void Flush(bool sync) = 0;
+
+  // Wake an in-flight audio output operation without requiring a drain.
+  // Backends with no independently blocking audio transport may leave
+  // the default implementation as a no-op.
+  virtual void AbortOutput() {}
   bool AcceptsData() const override = 0;
   virtual bool HasData() const = 0;
   virtual int  GetLevel() const = 0;

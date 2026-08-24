@@ -8,6 +8,8 @@
 
 #pragma once
 
+#include "AudioTransportCancellation.h"
+#include "PlaybackOutputAdmission.h"
 #include "cores/AudioEngine/Interfaces/AE.h"
 #include "cores/AudioEngine/Interfaces/AEStream.h"
 #include "cores/AudioEngine/Utils/AEChannelInfo.h"
@@ -39,7 +41,8 @@ public:
   bool Create(const DVDAudioFrame &audioframe, AVCodecID codec, bool needresampler);
   bool IsValidFormat(const DVDAudioFrame &audioframe);
   void Destroy(bool finish);
-  unsigned int AddPackets(const DVDAudioFrame &audioframe);
+  unsigned int AddPackets(const DVDAudioFrame& audioframe,
+                          const CPlaybackOutputAdmission::Admission& outputAdmission);
   double GetPlayingPts();
   double GetCacheTime();
   double GetCacheTotal(); // returns total time a stream can buffer
@@ -80,6 +83,6 @@ protected:
   CAEStreamInfo::DataType m_dataType;
   bool m_bPaused;
 
-  std::atomic_bool m_bAbort;
+  CAudioTransportCancellation m_transportCancellation;
   CDVDClock *m_pClock;
 };

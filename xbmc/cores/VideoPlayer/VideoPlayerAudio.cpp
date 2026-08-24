@@ -168,6 +168,9 @@ void CVideoPlayerAudio::CloseStream(bool bWaitForBuffers)
 {
   bool bWait = bWaitForBuffers && m_speed > 0 && !CServiceBroker::GetActiveAE()->IsSuspended();
 
+  if (!bWait)
+    AbortOutput();
+
   // wait until buffers are empty
   if (bWait)
     m_messageQueue.WaitUntilEmpty();
@@ -642,7 +645,7 @@ bool CVideoPlayerAudio::ProcessDecoderOutput(DVDAudioFrame &audioframe)
     }
   }
 
-  int framesOutput = m_audioSink.AddPackets(audioframe);
+  int framesOutput = m_audioSink.AddPackets(audioframe, outputAdmission);
 
   // guess next pts
   m_audioClock += audioframe.duration * ((double)framesOutput / audioframe.nb_frames);
@@ -834,12 +837,17 @@ void CVideoPlayerAudio::SetSpeed(int speed)
     m_speed = speed;
 }
 
+void CVideoPlayerAudio::AbortOutput()
+{
+  m_audioSink.AbortAddPackets();
+}
+
 void CVideoPlayerAudio::Flush(bool sync)
 {
   m_messageQueue.Flush();
   m_messageQueue.Put(std::make_shared<CDVDMsgBool>(CDVDMsg::GENERAL_FLUSH, sync), 1);
 
-  m_audioSink.AbortAddPackets();
+  AbortOutput();
 }
 
 bool CVideoPlayerAudio::AcceptsData() const

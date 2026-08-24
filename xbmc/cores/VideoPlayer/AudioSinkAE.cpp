@@ -92,14 +92,22 @@ void CAudioSinkAE::Destroy(bool finish)
   m_playingPts = DVD_NOPTS_VALUE;
 }
 
-unsigned int CAudioSinkAE::AddPackets(const DVDAudioFrame &audioframe)
+unsigned int CAudioSinkAE::AddPackets(
+    const DVDAudioFrame& audioframe,
+    const CPlaybackOutputAdmission::Admission& outputAdmission)
 {
-  m_bAbort = false;
+  const auto cancellationGeneration = m_transportCancellation.Capture();
 
   std::unique_lock lock(m_critSection);
 
-  if (!m_pAudioStream)
+  if (!m_pAudioStream || !outputAdmission)
     return 0;
+
+  const auto outputCancelled = [&]() noexcept
+  {
+    return !outputAdmission ||
+           m_transportCancellation.IsCancelled(cancellationGeneration);
+  };
 
   CLog::Log(LOGDEBUG,
             "AUDIOSINK begin sequence={} generation={} pts={:f} totalFrames={} "
@@ -126,10 +134,8 @@ unsigned int CAudioSinkAE::AddPackets(const DVDAudioFrame &audioframe)
     m_syncError = 0.0;
   }
 
-  // Use wall-clock deadline independent of playback speed (fixes dimensional error
-  // where multiplying an absolute timestamp by ClockSpeed caused immediate false
-  // timeouts when speed dropped below 1.0 during sync adjustments or buffering).
-  // Safety margin accounts for I/O latency and audio engine processing on slow hardware.
+  // A1 retains the legacy timeout only as a normal-playback safety net.
+  // Terminal cancellation is no longer permitted to wait for it.
   constexpr double SAFETY_MARGIN_SECS = 2.0;
   auto deadline =
       std::chrono::steady_clock::now() +
@@ -141,26 +147,31 @@ unsigned int CAudioSinkAE::AddPackets(const DVDAudioFrame &audioframe)
   unsigned int offset = audioframe.framesOut;
   do
   {
+    if (outputCancelled())
+      break;
+
     IAEStream::ExtData ext;
     if (offset == 0)
-    {
       ext.pts = audioframe.pts / DVD_TIME_BASE * 1000;
-    }
     if (audioframe.hasDownmix)
     {
       ext.hasDownmix = true;
       ext.centerMixLevel = audioframe.centerMixLevel;
     }
+
     unsigned int copied = m_pAudioStream->AddData(audioframe.data, offset, frames, &ext);
+    const bool cancelled = outputCancelled();
+
     CLog::Log(LOGDEBUG,
               "AUDIOSINK write sequence={} generation={} requested={} copied={} "
               "offsetBefore={} abort={} delay={:f} cache={:f}",
               audioframe.packetIdentity.packetSequence,
-              audioframe.packetIdentity.timelineGeneration, frames, copied, offset, m_bAbort,
+              audioframe.packetIdentity.timelineGeneration, frames, copied, offset, cancelled,
               m_pAudioStream->GetDelay(), m_pAudioStream->GetCacheTime());
+
     offset += copied;
     frames -= copied;
-    if (frames <= 0)
+    if (frames <= 0 || cancelled)
       break;
 
     if (copied == 0 && std::chrono::steady_clock::now() >= deadline)
@@ -172,7 +183,7 @@ unsigned int CAudioSinkAE::AddPackets(const DVDAudioFrame &audioframe)
     lock.unlock();
     KODI::TIME::Sleep(1ms);
     lock.lock();
-  } while (!m_bAbort);
+  } while (!outputCancelled());
 
   const unsigned int accepted = total - frames;
   if (accepted > 0)
@@ -180,18 +191,17 @@ unsigned int CAudioSinkAE::AddPackets(const DVDAudioFrame &audioframe)
     const unsigned int cumulativeAccepted = audioframe.framesOut + accepted;
     const double acceptedDuration =
         audioframe.duration * static_cast<double>(cumulativeAccepted) / audioframe.nb_frames;
-
     m_playingPts = audioframe.pts + acceptedDuration - GetDelay();
     m_timeOfPts = m_pClock->GetAbsoluteClock();
   }
 
+  const bool cancelled = outputCancelled();
   CLog::Log(LOGDEBUG,
             "AUDIOSINK end sequence={} generation={} accepted={} requested={} remaining={} "
             "abort={} playingPts={:f} delay={:f} cache={:f}",
             audioframe.packetIdentity.packetSequence,
-            audioframe.packetIdentity.timelineGeneration, accepted, total, frames, m_bAbort,
-            m_playingPts, m_pAudioStream->GetDelay(),
-            m_pAudioStream->GetCacheTime());
+            audioframe.packetIdentity.timelineGeneration, accepted, total, frames, cancelled,
+            m_playingPts, m_pAudioStream->GetDelay(), m_pAudioStream->GetCacheTime());
 
   return accepted;
 }
@@ -247,7 +257,7 @@ double CAudioSinkAE::GetDelay()
 
 void CAudioSinkAE::Flush()
 {
-  m_bAbort = true;
+  AbortAddPackets();
 
   std::unique_lock lock(m_critSection);
   if (m_pAudioStream)
@@ -262,7 +272,7 @@ void CAudioSinkAE::Flush()
 
 void CAudioSinkAE::AbortAddPackets()
 {
-  m_bAbort = true;
+  m_transportCancellation.Cancel();
 }
 
 bool CAudioSinkAE::IsValidFormat(const DVDAudioFrame &audioframe)

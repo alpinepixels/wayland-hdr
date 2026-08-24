@@ -1160,9 +1160,14 @@ bool CVideoPlayer::CloseFile(bool reopen)
 {
   CLog::Log(LOGINFO, "CVideoPlayer::CloseFile()");
 
-  // Linearize shutdown before asking producers to stop. Close waits for any
-  // final admitted sink/renderer operation and rejects all later output.
-  m_outputAdmission.Close([this]() { m_renderManager.ClosePresentationAdmission(); });
+  // Terminal control outranks transport capacity. Close() publishes CLOSED
+  // before this callback, so wake admitted output before waiting for quiescence.
+  m_outputAdmission.Close([this]() {
+    if (m_VideoPlayerAudio)
+      m_VideoPlayerAudio->AbortOutput();
+
+    m_renderManager.ClosePresentationAdmission();
+  });
 
   // set the abort request so that other threads can finish up
   m_bAbortRequest = true;

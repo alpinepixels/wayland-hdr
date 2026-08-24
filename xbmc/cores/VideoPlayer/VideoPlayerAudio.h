@@ -103,6 +103,7 @@ public:
 
   void SetSpeed(int speed) override;
   void Flush(bool sync) override;
+  void AbortOutput() override;
 
   // waits until all available data has been rendered
   bool AcceptsData() const override;
