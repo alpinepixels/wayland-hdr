@@ -5,6 +5,7 @@
 
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboFrameImporter.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboSourceFrameBuilder.h"
+#include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboSourceFrameDescription.h"
 
 #include <array>
 #include <cstdint>
@@ -1021,6 +1022,150 @@ TEST(LibplaceboSourceFrameBuilderTest,
   EXPECT_EQ(authorization.disposition, PolicyDisposition::SAFE_FALLBACK);
   EXPECT_EQ(frame.repr.dovi, nullptr);
   EXPECT_EQ(frame.color.transfer, PL_COLOR_TRC_PQ);
+}
+
+
+// FS2-C RGB source representation authority
+
+TEST(LibplaceboSourceFrameBuilderTest,
+     RgbPixelOrganizationOverridesYuvMatrixWithoutErasingSourceColorFacts)
+{
+  ImportedSlot fixture;
+  auto request = fixture.request;
+
+  const auto structure =
+      KODI::VIDEO::DescribeVideoSourcePixelStructure(
+          AV_PIX_FMT_GBRP10LE);
+
+  ASSERT_TRUE(structure.has_value());
+  ASSERT_TRUE(structure->IsStructurallyValid());
+  ASSERT_EQ(
+      structure->organization,
+      KODI::VIDEO::VideoSourcePixelOrganization::RGB);
+
+  // Deliberately leave a BT.709 matrix fact in the source encoding.
+  // This is the failure mode FS2-C is closing: decoded RGB samples must
+  // not be interpreted through a YCbCr matrix simply because that
+  // metadata remains present.
+  request.source.classification =
+      VideoSourceClassification::SDR;
+  request.source.encoding.primaries = AVCOL_PRI_BT709;
+  request.source.encoding.transfer = AVCOL_TRC_BT709;
+  request.source.encoding.matrix = AVCOL_SPC_BT709;
+  request.source.encoding.range = VideoColorRange::LIMITED;
+  request.source.encoding.chromaLocation = AVCHROMA_LOC_LEFT;
+
+  request.source.layout.pixelFormat = AV_PIX_FMT_GBRP10LE;
+  request.source.layout.planeCount = 3;
+  request.source.layout.sampleDepth = 10;
+  request.source.layout.storageDepth = 16;
+  request.source.layout.packing = {
+      10, 16, 0, VideoSamplePacking::LSB_ALIGNED};
+  request.source.layout.pixelStructure = *structure;
+
+  // Qualified presentation topology: three full-resolution single
+  // component RGB planes.
+  request.importedLayout = {};
+  request.importedLayout.importedTextureCount = 3;
+  request.importedLayout.libplaceboPlaneCount = 3;
+  request.importedLayout.planes[0] = {1, 0, 0};
+  request.importedLayout.planes[1] = {1, 0, 0};
+  request.importedLayout.planes[2] = {1, 0, 0};
+  request.importedLayout.packing =
+      request.source.layout.packing;
+
+  ASSERT_TRUE(request.source.IsStructurallyValid());
+  ASSERT_TRUE(request.importedLayout.IsStructurallyValid());
+
+  LibplaceboImportedResourceLayout imported;
+  imported.sourceLayoutKind =
+      VideoSourceLayoutKind::SOFTWARE_PLANES;
+  imported.decodedWidth =
+      request.source.layout.decodedWidth;
+  imported.decodedHeight =
+      request.source.layout.decodedHeight;
+  imported.sampleDepth = 10;
+  imported.storageDepth = 16;
+  imported.bitShift = 0;
+
+  imported.planes = {
+      {0,
+       request.source.layout.decodedWidth,
+       request.source.layout.decodedHeight,
+       1,
+       {PL_CHANNEL_G,
+        PL_CHANNEL_NONE,
+        PL_CHANNEL_NONE,
+        PL_CHANNEL_NONE}},
+      {1,
+       request.source.layout.decodedWidth,
+       request.source.layout.decodedHeight,
+       1,
+       {PL_CHANNEL_B,
+        PL_CHANNEL_NONE,
+        PL_CHANNEL_NONE,
+        PL_CHANNEL_NONE}},
+      {2,
+       request.source.layout.decodedWidth,
+       request.source.layout.decodedHeight,
+       1,
+       {PL_CHANNEL_R,
+        PL_CHANNEL_NONE,
+        PL_CHANNEL_NONE,
+        PL_CHANNEL_NONE}},
+  };
+
+  ASSERT_TRUE(imported.IsStructurallyValid());
+
+  pl_frame frame{};
+  frame.num_planes = 3;
+
+  frame.planes[0].components = 1;
+  frame.planes[0].component_mapping[0] = PL_CHANNEL_G;
+
+  frame.planes[1].components = 1;
+  frame.planes[1].component_mapping[0] = PL_CHANNEL_B;
+
+  frame.planes[2].components = 1;
+  frame.planes[2].component_mapping[0] = PL_CHANNEL_R;
+
+  const auto status =
+      PopulateLibplaceboSourceFrameDescription(
+          request, imported, frame);
+
+  ASSERT_EQ(
+      status,
+      LibplaceboSourceFrameDescriptionStatus::SUCCESS);
+
+  // Pixel organization determines sample representation.
+  EXPECT_EQ(frame.repr.sys, PL_COLOR_SYSTEM_RGB);
+
+  // RGB does not imply full-range. Preserve the actual source fact.
+  EXPECT_EQ(frame.repr.levels, PL_COLOR_LEVELS_LIMITED);
+
+  EXPECT_EQ(frame.repr.bits.sample_depth, 16);
+  EXPECT_EQ(frame.repr.bits.color_depth, 10);
+  EXPECT_EQ(frame.repr.bits.bit_shift, 0);
+
+  // Primaries and transfer remain independent color facts.
+  EXPECT_EQ(frame.color.primaries, PL_COLOR_PRIM_BT_709);
+  EXPECT_EQ(frame.color.transfer, PL_COLOR_TRC_BT_1886);
+
+  // Physical plane ordering and logical component mappings are not
+  // rewritten by source-description policy.
+  EXPECT_EQ(frame.planes[0].component_mapping[0],
+            PL_CHANNEL_G);
+  EXPECT_EQ(frame.planes[1].component_mapping[0],
+            PL_CHANNEL_B);
+  EXPECT_EQ(frame.planes[2].component_mapping[0],
+            PL_CHANNEL_R);
+
+  EXPECT_FLOAT_EQ(frame.planes[0].shift_x, 0.0F);
+  EXPECT_FLOAT_EQ(frame.planes[0].shift_y, 0.0F);
+  EXPECT_FLOAT_EQ(frame.planes[1].shift_x, 0.0F);
+  EXPECT_FLOAT_EQ(frame.planes[1].shift_y, 0.0F);
+  EXPECT_FLOAT_EQ(frame.planes[2].shift_x, 0.0F);
+  EXPECT_FLOAT_EQ(frame.planes[2].shift_y, 0.0F);
 }
 
 TEST(LibplaceboSourceFrameBuilderTest, OrdinaryHdr10AndSdrDirectDescriptionsRemainUnchanged)

@@ -466,6 +466,10 @@ std::vector<AVPixelFormat> GetMapperQualifiedSoftwareFormats()
       AV_PIX_FMT_P012,
       AV_PIX_FMT_P016,
 
+      AV_PIX_FMT_GBRP,
+      AV_PIX_FMT_GBRP10,
+      AV_PIX_FMT_GBRP12,
+
       AV_PIX_FMT_YUYV422,
       AV_PIX_FMT_UYVY422,
   };

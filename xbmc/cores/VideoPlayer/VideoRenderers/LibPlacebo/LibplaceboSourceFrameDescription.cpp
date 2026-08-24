@@ -202,6 +202,32 @@ bool CopyDolbyVisionReshape(const KODI::VIDEO::DolbyVisionReshapeState& source,
   return true;
 }
 
+pl_color_system ResolveSourceColorSystem(
+    const KODI::VIDEO::VideoSourceLayout& layout,
+    AVColorSpace matrix)
+{
+  if (layout.pixelStructure.IsSpecified() &&
+      layout.pixelStructure.organization ==
+          KODI::VIDEO::VideoSourcePixelOrganization::RGB)
+  {
+    return PL_COLOR_SYSTEM_RGB;
+  }
+
+  // Compatibility path for source producers that do not yet carry the
+  // descriptor-qualified pixel-organization fact.
+  return AvToPlColorSystem(matrix);
+}
+
+bool ShouldApplySourceChromaLocation(
+    const KODI::VIDEO::VideoSourceLayout& layout)
+{
+  if (!layout.pixelStructure.IsSpecified())
+    return true;
+
+  return layout.pixelStructure.organization ==
+         KODI::VIDEO::VideoSourcePixelOrganization::YUV;
+}
+
 void ApplyChromaLocation(AVChromaLocation source,
                          const LibplaceboImportedResourceLayout& importedLayout,
                          pl_frame& frame)
@@ -390,7 +416,8 @@ LibplaceboSourceFrameDescriptionStatus PopulateLibplaceboSourceFrameDescription(
                request.source.dolbyVision ? request.source.dolbyVision->profile : 0);
   }
 
-  frame.repr.sys = AvToPlColorSystem(request.source.encoding.matrix);
+  frame.repr.sys = ResolveSourceColorSystem(request.source.layout,
+                                           request.source.encoding.matrix);
   switch (request.source.encoding.range)
   {
     case KODI::VIDEO::VideoColorRange::FULL:
@@ -436,7 +463,8 @@ LibplaceboSourceFrameDescriptionStatus PopulateLibplaceboSourceFrameDescription(
   frame.crop = {static_cast<float>(crop.x0), static_cast<float>(crop.y0),
                 static_cast<float>(crop.x1), static_cast<float>(crop.y1)};
   frame.rotation = PL_ROTATION_0;
-  ApplyChromaLocation(request.source.encoding.chromaLocation, importedLayout, frame);
+  if (ShouldApplySourceChromaLocation(request.source.layout))
+    ApplyChromaLocation(request.source.encoding.chromaLocation, importedLayout, frame);
   return LibplaceboSourceFrameDescriptionStatus::SUCCESS;
 }
 
@@ -465,7 +493,8 @@ LibplaceboSourceFrameDescriptionStatus PopulateLibplaceboDirectSourceFrameDescri
     return LibplaceboSourceFrameDescriptionStatus::INVALID_SOURCE_COLOR;
   }
 
-  frame.repr.sys = AvToPlColorSystem(source.encoding.matrix);
+  frame.repr.sys = ResolveSourceColorSystem(source.layout,
+                                           source.encoding.matrix);
   switch (source.encoding.range)
   {
     case KODI::VIDEO::VideoColorRange::FULL:
@@ -491,7 +520,8 @@ LibplaceboSourceFrameDescriptionStatus PopulateLibplaceboDirectSourceFrameDescri
                 static_cast<float>(source.layout.decodedWidth - authorization.visibleCrop.right),
                 static_cast<float>(source.layout.decodedHeight - authorization.visibleCrop.bottom)};
   frame.rotation = PL_ROTATION_0;
-  ApplyChromaLocation(source.encoding.chromaLocation, importedLayout, frame);
+  if (ShouldApplySourceChromaLocation(source.layout))
+    ApplyChromaLocation(source.encoding.chromaLocation, importedLayout, frame);
   return LibplaceboSourceFrameDescriptionStatus::SUCCESS;
 }
 

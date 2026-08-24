@@ -673,6 +673,172 @@ TEST_F(SoftwareFrameImporterTest,
   }
 }
 
+
+// FS2-C qualified GBRP RGB semantics
+
+TEST(TestSoftwareFrameImporterCapability,
+     DescribesAndAdvertisesQualifiedGbrpFormats)
+{
+  struct Case
+  {
+    AVPixelFormat format;
+    uint8_t sampleDepth;
+    uint8_t storageDepth;
+    uint8_t bitShift;
+  };
+
+  const std::array cases{
+      Case{AV_PIX_FMT_GBRP, 8, 8, 0},
+      Case{AV_PIX_FMT_GBRP10, 10, 16, 0},
+      Case{AV_PIX_FMT_GBRP12, 12, 16, 0},
+  };
+
+  const auto formats = GetMapperQualifiedSoftwareFormats();
+
+  const auto contains =
+      [&formats](AVPixelFormat format)
+  {
+    return std::find(formats.begin(), formats.end(), format) !=
+           formats.end();
+  };
+
+  for (const auto& test : cases)
+  {
+    const auto capability =
+        DescribeSoftwareFormatCapability(test.format);
+
+    ASSERT_TRUE(capability.has_value())
+        << "format=" << static_cast<int>(test.format);
+
+    EXPECT_EQ(capability->planeCount, 3);
+    EXPECT_EQ(capability->sampleDepth, test.sampleDepth);
+    EXPECT_EQ(capability->storageDepth, test.storageDepth);
+    EXPECT_EQ(capability->bitShift, test.bitShift);
+
+    EXPECT_TRUE(contains(test.format))
+        << "format=" << static_cast<int>(test.format);
+  }
+}
+
+TEST_F(SoftwareFrameImporterTest,
+       GbrpImportPreservesPhysicalPlaneToLogicalRgbMapping)
+{
+  struct Case
+  {
+    AVPixelFormat format;
+    uint8_t sampleDepth;
+    uint8_t storageDepth;
+  };
+
+  const std::array cases{
+      Case{AV_PIX_FMT_GBRP, 8, 8},
+      Case{AV_PIX_FMT_GBRP10, 10, 16},
+      Case{AV_PIX_FMT_GBRP12, 12, 16},
+  };
+
+  for (const auto& test : cases)
+  {
+    g_upload = {};
+
+    PictureFixture fixture;
+    fixture.Configure(test.format);
+
+    const auto& source =
+        fixture.picture.sourceColorState.layout;
+
+    ASSERT_TRUE(source.pixelStructure.IsSpecified());
+    ASSERT_TRUE(source.pixelStructure.IsStructurallyValid());
+
+    EXPECT_EQ(
+        source.pixelStructure.organization,
+        KODI::VIDEO::VideoSourcePixelOrganization::RGB);
+
+    EXPECT_FALSE(
+        source.pixelStructure.chromaSubsampling.applicable);
+
+    ASSERT_EQ(source.pixelStructure.planeCount, 3);
+    ASSERT_EQ(source.pixelStructure.componentCount, 3);
+
+    // FFmpeg component semantics remain logical RGB even though
+    // GBRP stores those components in physical G/B/R plane order.
+    EXPECT_EQ(
+        source.pixelStructure.components[0].semantic,
+        KODI::VIDEO::VideoSourceComponentSemantic::RED);
+    EXPECT_EQ(
+        source.pixelStructure.components[0].planeIndex,
+        2);
+
+    EXPECT_EQ(
+        source.pixelStructure.components[1].semantic,
+        KODI::VIDEO::VideoSourceComponentSemantic::GREEN);
+    EXPECT_EQ(
+        source.pixelStructure.components[1].planeIndex,
+        0);
+
+    EXPECT_EQ(
+        source.pixelStructure.components[2].semantic,
+        KODI::VIDEO::VideoSourceComponentSemantic::BLUE);
+    EXPECT_EQ(
+        source.pixelStructure.components[2].planeIndex,
+        1);
+
+    for (std::size_t plane = 0;
+         plane < source.pixelStructure.planeCount;
+         ++plane)
+    {
+      EXPECT_EQ(source.pixelStructure.planes[plane].componentCount,
+                1);
+      EXPECT_EQ(source.pixelStructure.planes[plane].widthShift,
+                0);
+      EXPECT_EQ(source.pixelStructure.planes[plane].heightShift,
+                0);
+    }
+
+    CSoftwareFrameImporter importer{UploadApi()};
+    const auto result =
+        importer.Import(Request(fixture.picture));
+
+    ASSERT_EQ(result.status,
+              LibplaceboOperationStatus::SUCCESS)
+        << "format=" << static_cast<int>(test.format);
+
+    ASSERT_TRUE(result.imported.has_value());
+    ASSERT_EQ(result.imported->layout.planes.size(), 3U);
+    ASSERT_EQ(result.imported->planes.size(), 3U);
+    ASSERT_EQ(g_upload.uploads.size(), 3U);
+
+    EXPECT_EQ(result.imported->layout.sampleDepth,
+              test.sampleDepth);
+    EXPECT_EQ(result.imported->layout.storageDepth,
+              test.storageDepth);
+    EXPECT_EQ(result.imported->layout.bitShift, 0);
+
+    // Physical GBRP plane order:
+    //   plane 0 = G
+    //   plane 1 = B
+    //   plane 2 = R
+    //
+    // The libplacebo component map carries the logical channel identity,
+    // so no importer-side plane reordering is necessary.
+    EXPECT_EQ(
+        result.imported->layout.planes[0].componentMapping[0],
+        PL_CHANNEL_G);
+    EXPECT_EQ(
+        result.imported->layout.planes[1].componentMapping[0],
+        PL_CHANNEL_B);
+    EXPECT_EQ(
+        result.imported->layout.planes[2].componentMapping[0],
+        PL_CHANNEL_R);
+
+    EXPECT_EQ(result.imported->planes[0].plane.component_mapping[0],
+              PL_CHANNEL_G);
+    EXPECT_EQ(result.imported->planes[1].plane.component_mapping[0],
+              PL_CHANNEL_B);
+    EXPECT_EQ(result.imported->planes[2].plane.component_mapping[0],
+              PL_CHANNEL_R);
+  }
+}
+
 TEST_F(SoftwareFrameImporterTest, NegativeStrideIsNormalizedAndMarkedFlipped)
 {
   PictureFixture fixture;
