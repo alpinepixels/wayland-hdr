@@ -1219,6 +1219,43 @@ TEST(TestVideoColorStateFFmpeg, LayoutUsesVisibleCodedAndNormalizedSoftwareForma
   EXPECT_EQ(state.layout.storageDepth, 16);
 }
 
+TEST(TestVideoColorStateFFmpeg, ActualFrameFormatOverridesEarlierDecoderResourceFormat)
+{
+  FrameContext input;
+
+  // Model a decoder that originally exposed P012 but whose actual frame
+  // reaching the renderer has been converted to P010.
+  input.frame->format = AV_PIX_FMT_P010LE;
+  input.codec->sw_pix_fmt = AV_PIX_FMT_P012LE;
+
+  EXPECT_EQ(ResolveNormalizedResourceFormat(
+                *input.frame, *input.codec, AV_PIX_FMT_P012LE),
+            AV_PIX_FMT_P010LE);
+
+  const VideoSourceColorState state =
+      BuildVideoSourceColorState(
+          *input.frame, *input.codec, input.stream, AV_PIX_FMT_P012LE);
+
+  EXPECT_EQ(state.layout.pixelFormat, AV_PIX_FMT_P010LE);
+  EXPECT_EQ(state.layout.sampleDepth, 10);
+  EXPECT_EQ(state.layout.storageDepth, 16);
+  EXPECT_EQ(state.layout.packing.sampleDepth, 10);
+  EXPECT_EQ(state.layout.packing.storageDepth, 16);
+  EXPECT_EQ(state.layout.packing.bitShift, 6);
+}
+
+TEST(TestVideoColorStateFFmpeg, OpaqueHardwareWrapperUsesExplicitProducerFormatBeforeCodecFallback)
+{
+  FrameContext input;
+
+  input.frame->format = AV_PIX_FMT_VAAPI;
+  input.codec->sw_pix_fmt = AV_PIX_FMT_P010LE;
+
+  EXPECT_EQ(ResolveNormalizedResourceFormat(
+                *input.frame, *input.codec, AV_PIX_FMT_P012LE),
+            AV_PIX_FMT_P012LE);
+}
+
 TEST(TestVideoColorStateFFmpeg, HardwareWrapperUsesUnderlyingFormatAndNeverGuesses)
 {
   FrameContext input;

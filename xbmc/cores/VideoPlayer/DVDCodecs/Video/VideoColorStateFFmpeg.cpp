@@ -757,12 +757,15 @@ AVPixelFormat ResolveNormalizedResourceFormat(const AVFrame& frame,
     return descriptor && !(descriptor->flags & AV_PIX_FMT_FLAG_HWACCEL);
   };
 
-  if (isResourceFormat(decoderProvidedFormat))
-    return decoderProvidedFormat;
-
   const AVPixelFormat frameFormat = static_cast<AVPixelFormat>(frame.format);
   if (isResourceFormat(frameFormat))
     return frameFormat;
+
+  // A concrete frame representation is authoritative. An explicit producer
+  // format is a fallback only when the frame itself is an opaque hardware
+  // wrapper and therefore does not expose the underlying resource format.
+  if (isResourceFormat(decoderProvidedFormat))
+    return decoderProvidedFormat;
 
   if (isResourceFormat(codecContext.sw_pix_fmt))
     return codecContext.sw_pix_fmt;

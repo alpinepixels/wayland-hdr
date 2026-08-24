@@ -21,8 +21,10 @@ class CDVDStreamInfo;
 namespace KODI::VIDEO
 {
 
-// Resolve the pixel layout actually consumed from a decoded frame. An opaque
-// hardware wrapper is never returned as the normalized resource format.
+// Resolve the pixel layout actually consumed from a decoded frame. A concrete
+// frame resource format is authoritative. For an opaque hardware wrapper, an
+// explicit producer resource format is preferred over codec sw_pix_fmt fallback.
+// The opaque hardware wrapper itself is never returned.
 [[nodiscard]] AVPixelFormat ResolveNormalizedResourceFormat(
     const AVFrame& frame,
     const AVCodecContext& codecContext,
