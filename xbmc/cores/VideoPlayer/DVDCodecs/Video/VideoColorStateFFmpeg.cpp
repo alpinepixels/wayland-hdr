@@ -863,6 +863,8 @@ VideoSourceColorState BuildVideoSourceColorState(const AVFrame& frame,
     state.layout.storageDepth = static_cast<uint8_t>(sampleDepth <= 8 ? 8 : 16);
     state.layout.packing = ResolveStoragePacking(state.layout.pixelFormat, state.layout.sampleDepth,
                                                  state.layout.storageDepth);
+    if (const auto pixelStructure = DescribeVideoSourcePixelStructure(state.layout.pixelFormat))
+      state.layout.pixelStructure = *pixelStructure;
   }
 
   const AVFrameSideData* mastering =
@@ -997,6 +999,8 @@ VideoSourceColorState BuildUnknownVideoSourceColorState(uint32_t visibleWidth,
     state.layout.storageDepth = static_cast<uint8_t>(sampleDepth <= 8 ? 8 : 16);
     state.layout.packing = ResolveStoragePacking(state.layout.pixelFormat, state.layout.sampleDepth,
                                                  state.layout.storageDepth);
+    if (const auto pixelStructure = DescribeVideoSourcePixelStructure(state.layout.pixelFormat))
+      state.layout.pixelStructure = *pixelStructure;
   }
   return state;
 }

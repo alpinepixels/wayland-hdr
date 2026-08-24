@@ -63,24 +63,24 @@ VideoColorRenderRequest MakeRequest(AVPixelFormat format = AV_PIX_FMT_P010LE)
                                       VideoColorRange::LIMITED, AVCHROMA_LOC_LEFT}
            : VideoSourceColorEncoding{AVCOL_PRI_BT709, AVCOL_TRC_BT709, AVCOL_SPC_BT709,
                                       VideoColorRange::LIMITED, AVCHROMA_LOC_LEFT};
-  request.source.layout = {
-      VideoSourceLayoutKind::SOFTWARE_PLANES,
-      16,
-      8,
-      1,
-      0,
-      1,
-      0,
-      14,
-      8,
-      16,
-      8,
-      format,
-      planeCount,
-      sampleDepth,
-      storageDepth,
-      {sampleDepth, storageDepth, bitShift,
-       p010 ? VideoSamplePacking::MSB_ALIGNED : VideoSamplePacking::LSB_ALIGNED}};
+  request.source.layout.kind = VideoSourceLayoutKind::SOFTWARE_PLANES;
+  request.source.layout.decodedWidth = 16;
+  request.source.layout.decodedHeight = 8;
+  request.source.layout.cropLeft = 1;
+  request.source.layout.cropTop = 0;
+  request.source.layout.cropRight = 1;
+  request.source.layout.cropBottom = 0;
+  request.source.layout.visibleWidth = 14;
+  request.source.layout.visibleHeight = 8;
+  request.source.layout.codedWidth = 16;
+  request.source.layout.codedHeight = 8;
+  request.source.layout.pixelFormat = format;
+  request.source.layout.planeCount = planeCount;
+  request.source.layout.sampleDepth = sampleDepth;
+  request.source.layout.storageDepth = storageDepth;
+  request.source.layout.packing = {
+      sampleDepth, storageDepth, bitShift,
+      p010 ? VideoSamplePacking::MSB_ALIGNED : VideoSamplePacking::LSB_ALIGNED};
   request.visibleCrop = {1, 0, 1, 0};
   request.importedLayout.packing = request.source.layout.packing;
   request.importedLayout.importedTextureCount = planeCount;

@@ -13,6 +13,8 @@ extern "C"
 #include <libavutil/pixdesc.h>
 }
 
+#include <limits>
+
 #include <algorithm>
 #include <cmath>
 #include <tuple>
@@ -183,14 +185,18 @@ bool VideoSourceLayout::IsStructurallyValid() const
     case VideoSourceLayoutKind::UNKNOWN:
     case VideoSourceLayoutKind::PLATFORM_OPAQUE:
       return pixelFormat == AV_PIX_FMT_NONE && planeCount == 0 && sampleDepth == 0 &&
-             storageDepth == 0;
+             storageDepth == 0 && !pixelStructure.IsSpecified();
     case VideoSourceLayoutKind::SOFTWARE_PLANES:
     case VideoSourceLayoutKind::HARDWARE_PLANES:
       return pixelFormat != AV_PIX_FMT_NONE && planeCount > 0 && sampleDepth > 0 &&
              storageDepth >= sampleDepth &&
              (packing.sampleDepth == 0 ||
               (packing.IsStructurallyValid() && packing.sampleDepth == sampleDepth &&
-               packing.storageDepth == storageDepth));
+               packing.storageDepth == storageDepth)) &&
+             (!pixelStructure.IsSpecified() ||
+              (pixelStructure.IsStructurallyValid() &&
+               pixelStructure.planeCount == planeCount &&
+               pixelStructure.sampleDepth == sampleDepth));
   }
   return false;
 }
@@ -204,6 +210,344 @@ bool VideoStoragePacking::IsStructurallyValid() const
   return alignment == VideoSamplePacking::MSB_ALIGNED ? bitShift == storageDepth - sampleDepth
                                                       : bitShift == 0;
 }
+
+
+bool VideoSourcePixelStructure::IsStructurallyValid() const
+{
+  if (!IsSpecified() || planeCount == 0 || planeCount > planes.size() ||
+      componentCount == 0 || componentCount > components.size() || sampleDepth == 0)
+  {
+    return false;
+  }
+
+  switch (organization)
+  {
+    case VideoSourcePixelOrganization::UNKNOWN:
+      return false;
+
+    case VideoSourcePixelOrganization::YUV:
+      if (!chromaSubsampling.applicable)
+        return false;
+      break;
+
+    case VideoSourcePixelOrganization::RGB:
+    case VideoSourcePixelOrganization::GRAY:
+      if (chromaSubsampling.applicable || chromaSubsampling.widthShift != 0 ||
+          chromaSubsampling.heightShift != 0)
+      {
+        return false;
+      }
+      break;
+  }
+
+  std::array<uint8_t, 4> componentsPerPlane{};
+  std::array<bool, 4> planeOnlyChroma{};
+  planeOnlyChroma.fill(true);
+
+  uint8_t maximumDepth = 0;
+  bool hasLuma = false;
+  bool hasCb = false;
+  bool hasCr = false;
+  bool hasRed = false;
+  bool hasGreen = false;
+  bool hasBlue = false;
+
+  for (std::size_t index = 0; index < componentCount; ++index)
+  {
+    const auto& component = components[index];
+
+    if (component.semantic == VideoSourceComponentSemantic::UNKNOWN ||
+        component.planeIndex >= planeCount || component.sampleDepth == 0 ||
+        component.byteStep == 0 || component.byteOffset >= component.byteStep)
+    {
+      return false;
+    }
+
+    const uint64_t availableBits =
+        static_cast<uint64_t>(component.byteStep - component.byteOffset) * 8U;
+
+    if (static_cast<uint64_t>(component.bitShift) + component.sampleDepth > availableBits)
+      return false;
+
+    ++componentsPerPlane[component.planeIndex];
+    maximumDepth = std::max(maximumDepth, component.sampleDepth);
+
+    switch (component.semantic)
+    {
+      case VideoSourceComponentSemantic::LUMA:
+        hasLuma = true;
+        planeOnlyChroma[component.planeIndex] = false;
+        break;
+
+      case VideoSourceComponentSemantic::CHROMA_BLUE:
+        hasCb = true;
+        break;
+
+      case VideoSourceComponentSemantic::CHROMA_RED:
+        hasCr = true;
+        break;
+
+      case VideoSourceComponentSemantic::RED:
+        hasRed = true;
+        planeOnlyChroma[component.planeIndex] = false;
+        break;
+
+      case VideoSourceComponentSemantic::GREEN:
+        hasGreen = true;
+        planeOnlyChroma[component.planeIndex] = false;
+        break;
+
+      case VideoSourceComponentSemantic::BLUE:
+        hasBlue = true;
+        planeOnlyChroma[component.planeIndex] = false;
+        break;
+
+      case VideoSourceComponentSemantic::ALPHA:
+        planeOnlyChroma[component.planeIndex] = false;
+        break;
+
+      case VideoSourceComponentSemantic::UNKNOWN:
+        return false;
+    }
+  }
+
+  if (maximumDepth != sampleDepth)
+    return false;
+
+  for (std::size_t plane = 0; plane < planeCount; ++plane)
+  {
+    if (componentsPerPlane[plane] == 0 ||
+        planes[plane].componentCount != componentsPerPlane[plane])
+    {
+      return false;
+    }
+
+    if (organization == VideoSourcePixelOrganization::YUV && planeOnlyChroma[plane])
+    {
+      if (planes[plane].widthShift != chromaSubsampling.widthShift ||
+          planes[plane].heightShift != chromaSubsampling.heightShift)
+      {
+        return false;
+      }
+    }
+    else if (planes[plane].widthShift != 0 || planes[plane].heightShift != 0)
+    {
+      return false;
+    }
+  }
+
+  switch (organization)
+  {
+    case VideoSourcePixelOrganization::YUV:
+      return hasLuma && hasCb && hasCr;
+
+    case VideoSourcePixelOrganization::RGB:
+      return hasRed && hasGreen && hasBlue;
+
+    case VideoSourcePixelOrganization::GRAY:
+      return hasLuma && !hasCb && !hasCr && !hasRed && !hasGreen && !hasBlue;
+
+    case VideoSourcePixelOrganization::UNKNOWN:
+      return false;
+  }
+
+  return false;
+}
+
+std::optional<VideoSourcePixelStructure> DescribeVideoSourcePixelStructure(
+    AVPixelFormat format)
+{
+  const AVPixFmtDescriptor* descriptor = av_pix_fmt_desc_get(format);
+
+  if (descriptor == nullptr || descriptor->nb_components <= 0 ||
+      descriptor->nb_components > 4 ||
+      (descriptor->flags &
+       (AV_PIX_FMT_FLAG_HWACCEL | AV_PIX_FMT_FLAG_PAL | AV_PIX_FMT_FLAG_BITSTREAM)))
+  {
+    return std::nullopt;
+  }
+
+  VideoSourcePixelStructure structure;
+
+  const bool rgb = descriptor->flags & AV_PIX_FMT_FLAG_RGB;
+  const bool alpha = descriptor->flags & AV_PIX_FMT_FLAG_ALPHA;
+
+  if (rgb)
+  {
+    if (descriptor->nb_components < 3)
+      return std::nullopt;
+
+    structure.organization = VideoSourcePixelOrganization::RGB;
+  }
+  else if (descriptor->nb_components == 1 ||
+           (descriptor->nb_components == 2 && alpha))
+  {
+    structure.organization = VideoSourcePixelOrganization::GRAY;
+  }
+  else if (descriptor->nb_components >= 3)
+  {
+    structure.organization = VideoSourcePixelOrganization::YUV;
+  }
+  else
+  {
+    return std::nullopt;
+  }
+
+  if (structure.organization == VideoSourcePixelOrganization::YUV)
+  {
+    structure.chromaSubsampling.applicable = true;
+    structure.chromaSubsampling.widthShift =
+        static_cast<uint8_t>(descriptor->log2_chroma_w);
+    structure.chromaSubsampling.heightShift =
+        static_cast<uint8_t>(descriptor->log2_chroma_h);
+  }
+
+  std::array<bool, 4> planeUsed{};
+  std::array<bool, 4> planeOnlyChroma{};
+  planeOnlyChroma.fill(true);
+
+  int highestPlane = -1;
+  int maximumDepth = 0;
+
+  const auto semanticFor =
+      [&structure](int component) -> VideoSourceComponentSemantic
+  {
+    switch (structure.organization)
+    {
+      case VideoSourcePixelOrganization::YUV:
+        switch (component)
+        {
+          case 0:
+            return VideoSourceComponentSemantic::LUMA;
+          case 1:
+            return VideoSourceComponentSemantic::CHROMA_BLUE;
+          case 2:
+            return VideoSourceComponentSemantic::CHROMA_RED;
+          case 3:
+            return VideoSourceComponentSemantic::ALPHA;
+          default:
+            return VideoSourceComponentSemantic::UNKNOWN;
+        }
+
+      case VideoSourcePixelOrganization::RGB:
+        switch (component)
+        {
+          case 0:
+            return VideoSourceComponentSemantic::RED;
+          case 1:
+            return VideoSourceComponentSemantic::GREEN;
+          case 2:
+            return VideoSourceComponentSemantic::BLUE;
+          case 3:
+            return VideoSourceComponentSemantic::ALPHA;
+          default:
+            return VideoSourceComponentSemantic::UNKNOWN;
+        }
+
+      case VideoSourcePixelOrganization::GRAY:
+        switch (component)
+        {
+          case 0:
+            return VideoSourceComponentSemantic::LUMA;
+          case 1:
+            return VideoSourceComponentSemantic::ALPHA;
+          default:
+            return VideoSourceComponentSemantic::UNKNOWN;
+        }
+
+      case VideoSourcePixelOrganization::UNKNOWN:
+        return VideoSourceComponentSemantic::UNKNOWN;
+    }
+
+    return VideoSourceComponentSemantic::UNKNOWN;
+  };
+
+  for (int index = 0; index < descriptor->nb_components; ++index)
+  {
+    const AVComponentDescriptor& component = descriptor->comp[index];
+
+    if (component.plane < 0 || component.plane >= 4 ||
+        component.depth <= 0 ||
+        component.depth > std::numeric_limits<uint8_t>::max() ||
+        component.shift < 0 ||
+        component.shift > std::numeric_limits<uint8_t>::max() ||
+        component.offset < 0 ||
+        component.step <= 0 ||
+        static_cast<uint64_t>(component.offset) >
+            std::numeric_limits<uint32_t>::max() ||
+        static_cast<uint64_t>(component.step) >
+            std::numeric_limits<uint32_t>::max())
+    {
+      return std::nullopt;
+    }
+
+    const VideoSourceComponentSemantic semantic = semanticFor(index);
+    if (semantic == VideoSourceComponentSemantic::UNKNOWN)
+      return std::nullopt;
+
+    if (component.offset >= component.step)
+      return std::nullopt;
+
+    const uint64_t availableBits =
+        static_cast<uint64_t>(component.step - component.offset) * 8U;
+
+    if (static_cast<uint64_t>(component.shift) + component.depth > availableBits)
+      return std::nullopt;
+
+    auto& target = structure.components[index];
+
+    target.semantic = semantic;
+    target.planeIndex = static_cast<uint8_t>(component.plane);
+    target.sampleDepth = static_cast<uint8_t>(component.depth);
+    target.bitShift = static_cast<uint8_t>(component.shift);
+    target.byteOffset = static_cast<uint32_t>(component.offset);
+    target.byteStep = static_cast<uint32_t>(component.step);
+
+    auto& plane = structure.planes[component.plane];
+    ++plane.componentCount;
+
+    planeUsed[component.plane] = true;
+    highestPlane = std::max(highestPlane, component.plane);
+    maximumDepth = std::max(maximumDepth, component.depth);
+
+    if (semantic != VideoSourceComponentSemantic::CHROMA_BLUE &&
+        semantic != VideoSourceComponentSemantic::CHROMA_RED)
+    {
+      planeOnlyChroma[component.plane] = false;
+    }
+  }
+
+  if (highestPlane < 0 || highestPlane >= 4 ||
+      maximumDepth <= 0 ||
+      maximumDepth > std::numeric_limits<uint8_t>::max())
+  {
+    return std::nullopt;
+  }
+
+  structure.planeCount = static_cast<uint8_t>(highestPlane + 1);
+  structure.componentCount = static_cast<uint8_t>(descriptor->nb_components);
+  structure.sampleDepth = static_cast<uint8_t>(maximumDepth);
+
+  for (int plane = 0; plane < structure.planeCount; ++plane)
+  {
+    if (!planeUsed[plane])
+      return std::nullopt;
+
+    if (structure.organization == VideoSourcePixelOrganization::YUV &&
+        planeOnlyChroma[plane])
+    {
+      structure.planes[plane].widthShift =
+          structure.chromaSubsampling.widthShift;
+      structure.planes[plane].heightShift =
+          structure.chromaSubsampling.heightShift;
+    }
+  }
+
+  return structure.IsStructurallyValid()
+             ? std::optional<VideoSourcePixelStructure>{structure}
+             : std::nullopt;
+}
+
 
 bool VideoMasteringDisplayPrimaries::IsStructurallyValid() const
 {
@@ -453,8 +797,68 @@ bool QualifiedVideoSourceColorState::IsQualifiedForTransport() const
   return source.IsStructurallyValid() && IsIdentityQualified();
 }
 
+
+static bool HasSamePixelStructure(const VideoSourcePixelStructure& left,
+                                  const VideoSourcePixelStructure& right)
+{
+  if (std::tie(left.organization,
+               left.chromaSubsampling.applicable,
+               left.chromaSubsampling.widthShift,
+               left.chromaSubsampling.heightShift,
+               left.planeCount,
+               left.componentCount,
+               left.sampleDepth) !=
+      std::tie(right.organization,
+               right.chromaSubsampling.applicable,
+               right.chromaSubsampling.widthShift,
+               right.chromaSubsampling.heightShift,
+               right.planeCount,
+               right.componentCount,
+               right.sampleDepth))
+  {
+    return false;
+  }
+
+  for (std::size_t index = 0; index < left.planes.size(); ++index)
+  {
+    if (std::tie(left.planes[index].componentCount,
+                 left.planes[index].widthShift,
+                 left.planes[index].heightShift) !=
+        std::tie(right.planes[index].componentCount,
+                 right.planes[index].widthShift,
+                 right.planes[index].heightShift))
+    {
+      return false;
+    }
+  }
+
+  for (std::size_t index = 0; index < left.components.size(); ++index)
+  {
+    if (std::tie(left.components[index].semantic,
+                 left.components[index].planeIndex,
+                 left.components[index].sampleDepth,
+                 left.components[index].bitShift,
+                 left.components[index].byteOffset,
+                 left.components[index].byteStep) !=
+        std::tie(right.components[index].semantic,
+                 right.components[index].planeIndex,
+                 right.components[index].sampleDepth,
+                 right.components[index].bitShift,
+                 right.components[index].byteOffset,
+                 right.components[index].byteStep))
+    {
+      return false;
+    }
+  }
+
+  return true;
+}
+
 bool HasSameSourceLayout(const VideoSourceLayout& left, const VideoSourceLayout& right)
 {
+  if (!HasSamePixelStructure(left.pixelStructure, right.pixelStructure))
+    return false;
+
   return std::tie(left.kind, left.decodedWidth, left.decodedHeight, left.cropLeft, left.cropTop,
                   left.cropRight, left.cropBottom, left.visibleWidth, left.visibleHeight,
                   left.codedWidth, left.codedHeight, left.pixelFormat, left.planeCount,

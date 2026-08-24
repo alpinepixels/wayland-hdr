@@ -164,22 +164,23 @@ VideoColorRenderRequest Request()
   request.source.classification = VideoSourceClassification::SDR;
   request.source.encoding = {AVCOL_PRI_BT709, AVCOL_TRC_BT709, AVCOL_SPC_BT709,
                              VideoColorRange::LIMITED, AVCHROMA_LOC_LEFT};
-  request.source.layout = {VideoSourceLayoutKind::SOFTWARE_PLANES,
-                           16,
-                           8,
-                           1,
-                           0,
-                           1,
-                           0,
-                           14,
-                           8,
-                           16,
-                           8,
-                           AV_PIX_FMT_P010LE,
-                           2,
-                           10,
-                           16,
-                           {10, 16, 6, VideoSamplePacking::MSB_ALIGNED}};
+  request.source.layout.kind = VideoSourceLayoutKind::SOFTWARE_PLANES;
+  request.source.layout.decodedWidth = 16;
+  request.source.layout.decodedHeight = 8;
+  request.source.layout.cropLeft = 1;
+  request.source.layout.cropTop = 0;
+  request.source.layout.cropRight = 1;
+  request.source.layout.cropBottom = 0;
+  request.source.layout.visibleWidth = 14;
+  request.source.layout.visibleHeight = 8;
+  request.source.layout.codedWidth = 16;
+  request.source.layout.codedHeight = 8;
+  request.source.layout.pixelFormat = AV_PIX_FMT_P010LE;
+  request.source.layout.planeCount = 2;
+  request.source.layout.sampleDepth = 10;
+  request.source.layout.storageDepth = 16;
+  request.source.layout.packing = {
+      10, 16, 6, VideoSamplePacking::MSB_ALIGNED};
   request.visibleCrop = {1, 0, 1, 0};
   request.importedLayout.importedTextureCount = 2;
   request.importedLayout.libplaceboPlaneCount = 2;

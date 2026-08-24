@@ -1396,3 +1396,206 @@ TEST(TestVideoColorStateFFmpeg, ContradictoryEncodingFactsRemainTransportable)
   EXPECT_FALSE(state.HasUsableDynamicMetadata());
   EXPECT_TRUE(state.IsStructurallyValid());
 }
+
+
+// FS1-B generic decoded pixel-structure tests
+
+TEST(TestVideoColorStateFFmpeg, PixelStructureDistinguishes420422And444)
+{
+  struct Case
+  {
+    AVPixelFormat format;
+    uint8_t widthShift;
+    uint8_t heightShift;
+  };
+
+  for (const auto& test :
+       {Case{AV_PIX_FMT_YUV420P10, 1, 1},
+        Case{AV_PIX_FMT_YUV422P10, 1, 0},
+        Case{AV_PIX_FMT_YUV444P10, 0, 0}})
+  {
+    const auto structure =
+        KODI::VIDEO::DescribeVideoSourcePixelStructure(test.format);
+
+    ASSERT_TRUE(structure.has_value());
+
+    EXPECT_EQ(structure->organization,
+              KODI::VIDEO::VideoSourcePixelOrganization::YUV);
+
+    EXPECT_TRUE(structure->chromaSubsampling.applicable);
+    EXPECT_EQ(structure->chromaSubsampling.widthShift, test.widthShift);
+    EXPECT_EQ(structure->chromaSubsampling.heightShift, test.heightShift);
+
+    EXPECT_EQ(structure->planeCount, 3);
+    EXPECT_EQ(structure->componentCount, 3);
+    EXPECT_EQ(structure->sampleDepth, 10);
+
+    EXPECT_EQ(structure->planes[0].componentCount, 1);
+    EXPECT_EQ(structure->planes[0].widthShift, 0);
+    EXPECT_EQ(structure->planes[0].heightShift, 0);
+
+    EXPECT_EQ(structure->planes[1].componentCount, 1);
+    EXPECT_EQ(structure->planes[1].widthShift, test.widthShift);
+    EXPECT_EQ(structure->planes[1].heightShift, test.heightShift);
+
+    EXPECT_EQ(structure->planes[2].componentCount, 1);
+    EXPECT_EQ(structure->planes[2].widthShift, test.widthShift);
+    EXPECT_EQ(structure->planes[2].heightShift, test.heightShift);
+
+    EXPECT_EQ(structure->components[0].semantic,
+              KODI::VIDEO::VideoSourceComponentSemantic::LUMA);
+    EXPECT_EQ(structure->components[1].semantic,
+              KODI::VIDEO::VideoSourceComponentSemantic::CHROMA_BLUE);
+    EXPECT_EQ(structure->components[2].semantic,
+              KODI::VIDEO::VideoSourceComponentSemantic::CHROMA_RED);
+
+    EXPECT_TRUE(structure->IsStructurallyValid());
+  }
+}
+
+TEST(TestVideoColorStateFFmpeg, PixelStructureDescribesSemiPlanarNv12)
+{
+  const auto structure =
+      KODI::VIDEO::DescribeVideoSourcePixelStructure(AV_PIX_FMT_NV12);
+
+  ASSERT_TRUE(structure.has_value());
+
+  EXPECT_EQ(structure->organization,
+            KODI::VIDEO::VideoSourcePixelOrganization::YUV);
+
+  EXPECT_TRUE(structure->chromaSubsampling.applicable);
+  EXPECT_EQ(structure->chromaSubsampling.widthShift, 1);
+  EXPECT_EQ(structure->chromaSubsampling.heightShift, 1);
+
+  EXPECT_EQ(structure->planeCount, 2);
+  EXPECT_EQ(structure->componentCount, 3);
+
+  EXPECT_EQ(structure->planes[0].componentCount, 1);
+  EXPECT_EQ(structure->planes[0].widthShift, 0);
+  EXPECT_EQ(structure->planes[0].heightShift, 0);
+
+  EXPECT_EQ(structure->planes[1].componentCount, 2);
+  EXPECT_EQ(structure->planes[1].widthShift, 1);
+  EXPECT_EQ(structure->planes[1].heightShift, 1);
+
+  EXPECT_EQ(structure->components[0].planeIndex, 0);
+  EXPECT_EQ(structure->components[1].planeIndex, 1);
+  EXPECT_EQ(structure->components[2].planeIndex, 1);
+
+  EXPECT_EQ(structure->components[1].byteStep,
+            structure->components[2].byteStep);
+  EXPECT_NE(structure->components[1].byteOffset,
+            structure->components[2].byteOffset);
+
+  EXPECT_TRUE(structure->IsStructurallyValid());
+}
+
+TEST(TestVideoColorStateFFmpeg, PixelStructurePreservesPacked422SourceTruth)
+{
+  const auto structure =
+      KODI::VIDEO::DescribeVideoSourcePixelStructure(AV_PIX_FMT_YUYV422);
+
+  ASSERT_TRUE(structure.has_value());
+
+  EXPECT_EQ(structure->organization,
+            KODI::VIDEO::VideoSourcePixelOrganization::YUV);
+
+  EXPECT_TRUE(structure->chromaSubsampling.applicable);
+  EXPECT_EQ(structure->chromaSubsampling.widthShift, 1);
+  EXPECT_EQ(structure->chromaSubsampling.heightShift, 0);
+
+  // Packed YUYV is one full-resolution physical plane even though its chroma
+  // samples have 4:2:2 semantics.
+  EXPECT_EQ(structure->planeCount, 1);
+  EXPECT_EQ(structure->componentCount, 3);
+  EXPECT_EQ(structure->planes[0].componentCount, 3);
+  EXPECT_EQ(structure->planes[0].widthShift, 0);
+  EXPECT_EQ(structure->planes[0].heightShift, 0);
+
+  EXPECT_EQ(structure->components[0].planeIndex, 0);
+  EXPECT_EQ(structure->components[1].planeIndex, 0);
+  EXPECT_EQ(structure->components[2].planeIndex, 0);
+
+  // This is precisely the topology that current libplacebo's FFmpeg mapper
+  // cannot collapse into one uniform pl_plane_data pixel stride.
+  EXPECT_TRUE(structure->components[0].byteStep !=
+                  structure->components[1].byteStep ||
+              structure->components[0].byteStep !=
+                  structure->components[2].byteStep);
+
+  EXPECT_TRUE(structure->IsStructurallyValid());
+}
+
+TEST(TestVideoColorStateFFmpeg, PixelStructureDistinguishesRgbFromYuv444)
+{
+  const auto yuv =
+      KODI::VIDEO::DescribeVideoSourcePixelStructure(AV_PIX_FMT_YUV444P10);
+  const auto rgb =
+      KODI::VIDEO::DescribeVideoSourcePixelStructure(AV_PIX_FMT_GBRP10);
+  const auto gray =
+      KODI::VIDEO::DescribeVideoSourcePixelStructure(AV_PIX_FMT_GRAY8);
+
+  ASSERT_TRUE(yuv.has_value());
+  ASSERT_TRUE(rgb.has_value());
+  ASSERT_TRUE(gray.has_value());
+
+  EXPECT_EQ(yuv->organization,
+            KODI::VIDEO::VideoSourcePixelOrganization::YUV);
+  EXPECT_TRUE(yuv->chromaSubsampling.applicable);
+  EXPECT_EQ(yuv->chromaSubsampling.widthShift, 0);
+  EXPECT_EQ(yuv->chromaSubsampling.heightShift, 0);
+
+  EXPECT_EQ(rgb->organization,
+            KODI::VIDEO::VideoSourcePixelOrganization::RGB);
+  EXPECT_FALSE(rgb->chromaSubsampling.applicable);
+
+  EXPECT_EQ(rgb->components[0].semantic,
+            KODI::VIDEO::VideoSourceComponentSemantic::RED);
+  EXPECT_EQ(rgb->components[1].semantic,
+            KODI::VIDEO::VideoSourceComponentSemantic::GREEN);
+  EXPECT_EQ(rgb->components[2].semantic,
+            KODI::VIDEO::VideoSourceComponentSemantic::BLUE);
+
+  for (std::size_t plane = 0; plane < rgb->planeCount; ++plane)
+  {
+    EXPECT_EQ(rgb->planes[plane].widthShift, 0);
+    EXPECT_EQ(rgb->planes[plane].heightShift, 0);
+  }
+
+  EXPECT_EQ(gray->organization,
+            KODI::VIDEO::VideoSourcePixelOrganization::GRAY);
+  EXPECT_FALSE(gray->chromaSubsampling.applicable);
+  EXPECT_EQ(gray->componentCount, 1);
+  EXPECT_EQ(gray->components[0].semantic,
+            KODI::VIDEO::VideoSourceComponentSemantic::LUMA);
+}
+
+TEST(TestVideoColorStateFFmpeg, PixelStructureIsAttachedToQualifiedSourceLayout)
+{
+  const auto state =
+      KODI::VIDEO::BuildUnknownVideoSourceColorState(
+          1920, 1080, 1920, 1080, AV_PIX_FMT_YUV444P10);
+
+  ASSERT_TRUE(state.IsStructurallyValid());
+  ASSERT_TRUE(state.layout.pixelStructure.IsSpecified());
+  ASSERT_TRUE(state.layout.pixelStructure.IsStructurallyValid());
+
+  EXPECT_EQ(state.layout.pixelStructure.planeCount,
+            state.layout.planeCount);
+  EXPECT_EQ(state.layout.pixelStructure.sampleDepth,
+            state.layout.sampleDepth);
+
+  KODI::VIDEO::VideoSourceLayout same = state.layout;
+  EXPECT_TRUE(KODI::VIDEO::HasSameSourceLayout(state.layout, same));
+
+  ++same.pixelStructure.components[0].byteStep;
+  EXPECT_FALSE(KODI::VIDEO::HasSameSourceLayout(state.layout, same));
+
+  // FS1 deliberately permits an unqualified topology for legacy producers and
+  // old fixture construction. Qualification can be made mandatory at a later
+  // admission boundary without turning this structural patch into a migration.
+  same = state.layout;
+  same.pixelStructure = {};
+  EXPECT_TRUE(same.IsStructurallyValid());
+  EXPECT_FALSE(KODI::VIDEO::HasSameSourceLayout(state.layout, same));
+}

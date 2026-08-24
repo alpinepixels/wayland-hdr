@@ -102,6 +102,102 @@ struct VideoStoragePacking
   [[nodiscard]] bool IsStructurallyValid() const;
 };
 
+
+/*!
+ * \brief Logical family of decoded pixel components.
+ *
+ * This describes source sample semantics only. It is independent of renderer
+ * texture formats and libplacebo/GPU component mappings.
+ */
+enum class VideoSourcePixelOrganization
+{
+  UNKNOWN,
+  YUV,
+  RGB,
+  GRAY,
+};
+
+/*!
+ * \brief Canonical semantic identity of one decoded source component.
+ */
+enum class VideoSourceComponentSemantic
+{
+  UNKNOWN,
+  LUMA,
+  CHROMA_BLUE,
+  CHROMA_RED,
+  RED,
+  GREEN,
+  BLUE,
+  ALPHA,
+};
+
+/*!
+ * \brief Chroma sampling relationship to the decoded reference dimensions.
+ *
+ * applicable distinguishes full-resolution YUV 4:4:4 (true, 0/0) from
+ * RGB/gray, for which chroma subsampling has no meaning (false, 0/0).
+ */
+struct VideoSourceChromaSubsampling
+{
+  bool applicable{false};
+  uint8_t widthShift{0};
+  uint8_t heightShift{0};
+};
+
+/*!
+ * \brief Physical geometry of one decoded source plane.
+ */
+struct VideoSourcePlaneStructure
+{
+  uint8_t componentCount{0};
+  uint8_t widthShift{0};
+  uint8_t heightShift{0};
+};
+
+/*!
+ * \brief Exact FFmpeg component placement within its decoded source plane.
+ *
+ * byteStep is the byte distance between consecutive samples of this logical
+ * component. byteOffset and bitShift locate the component within that step.
+ */
+struct VideoSourceComponentStructure
+{
+  VideoSourceComponentSemantic semantic{VideoSourceComponentSemantic::UNKNOWN};
+  uint8_t planeIndex{0};
+  uint8_t sampleDepth{0};
+  uint8_t bitShift{0};
+  uint32_t byteOffset{0};
+  uint32_t byteStep{0};
+};
+
+/*!
+ * \brief Renderer-independent decoded pixel topology.
+ *
+ * FFmpeg AVPixFmtDescriptor is authoritative for this structure. Renderer and
+ * libplacebo import topology remain independent evidence and are qualified at
+ * later boundaries.
+ */
+struct VideoSourcePixelStructure
+{
+  VideoSourcePixelOrganization organization{VideoSourcePixelOrganization::UNKNOWN};
+  VideoSourceChromaSubsampling chromaSubsampling;
+
+  uint8_t planeCount{0};
+  uint8_t componentCount{0};
+  uint8_t sampleDepth{0};
+
+  std::array<VideoSourcePlaneStructure, 4> planes{};
+  std::array<VideoSourceComponentStructure, 4> components{};
+
+  [[nodiscard]] bool IsSpecified() const noexcept
+  {
+    return organization != VideoSourcePixelOrganization::UNKNOWN;
+  }
+
+  [[nodiscard]] bool IsStructurallyValid() const;
+};
+
 enum class DolbyVisionResidualRequirement
 {
   NONE,
@@ -164,8 +260,23 @@ struct VideoSourceLayout
   uint8_t storageDepth{0};
   VideoStoragePacking packing;
 
+  // Descriptor-derived decoded sample topology. Empty is retained as a
+  // compatibility state for producers/tests not yet migrated to qualification.
+  VideoSourcePixelStructure pixelStructure;
+
   [[nodiscard]] bool IsStructurallyValid() const;
 };
+
+
+/*!
+ * \brief Describe the exact decoded topology represented by an AVPixelFormat.
+ *
+ * This is source truth derived only from FFmpeg's AVPixFmtDescriptor. Failure
+ * means the structure remains unqualified; it does not authorize conversion or
+ * reject an otherwise supported legacy path.
+ */
+[[nodiscard]] std::optional<VideoSourcePixelStructure>
+DescribeVideoSourcePixelStructure(AVPixelFormat format);
 
 struct VideoColorRational
 {
