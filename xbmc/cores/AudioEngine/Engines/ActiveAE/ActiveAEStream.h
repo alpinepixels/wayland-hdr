@@ -144,12 +144,26 @@ protected:
   void ResetFreeBuffers();
   void InitRemapper();
   void RemapBuffer();
+
+  IAEStream::DataResult AddDataInternal(const uint8_t* const* data,
+                                        unsigned int offset,
+                                        unsigned int frames,
+                                        ExtData* extData,
+                                        bool waitForBuffer);
+
   double CalcResampleRatio(double error);
   std::chrono::milliseconds GetErrorInterval();
 
 public:
   unsigned int GetSpace() override;
-  unsigned int AddData(const uint8_t* const *data, unsigned int offset, unsigned int frames, ExtData *extData) override;
+  unsigned int AddData(const uint8_t* const *data,
+                       unsigned int offset,
+                       unsigned int frames,
+                       ExtData *extData) override;
+  DataResult TryAddData(const uint8_t* const* data,
+                        unsigned int offset,
+                        unsigned int frames,
+                        ExtData* extData) override;
   double GetDelay() override;
   CAESyncInfo GetSyncInfo() override;
   bool IsBuffering() override;

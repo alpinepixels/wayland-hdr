@@ -8,6 +8,7 @@
 
 #pragma once
 
+#include "AudioTransport.h"
 #include "AudioTransportCancellation.h"
 #include "PlaybackOutputAdmission.h"
 #include "cores/AudioEngine/Interfaces/AE.h"
@@ -41,8 +42,9 @@ public:
   bool Create(const DVDAudioFrame &audioframe, AVCodecID codec, bool needresampler);
   bool IsValidFormat(const DVDAudioFrame &audioframe);
   void Destroy(bool finish);
-  unsigned int AddPackets(const DVDAudioFrame& audioframe,
-                          const CPlaybackOutputAdmission::Admission& outputAdmission);
+  AudioTransportResult SubmitPackets(
+      const DVDAudioFrame& audioframe,
+      const CPlaybackOutputAdmission::Admission& outputAdmission);
   double GetPlayingPts();
   double GetCacheTime();
   double GetCacheTotal(); // returns total time a stream can buffer

@@ -256,6 +256,7 @@ void CVideoPlayerAudio::Process()
   m_disconAdjustCounter = 0;
 
   bool onlyPrioMsgs = false;
+  bool transportBackpressure = false;
 
   while (!m_bStop)
   {
@@ -281,12 +282,21 @@ void CVideoPlayerAudio::Process()
     if (onlyPrioMsgs)
     {
       priority = 1;
-      timeout = 0ms;
+
+      /*
+       * Preserve the legacy 1 ms retry cadence only as scheduler policy.
+       *
+       * Unlike the old CAudioSinkAE Sleep(1ms), this wait lives outside
+       * PlaybackOutputAdmission and the message queue can wake immediately
+       * for priority lifecycle/control work.
+       */
+      timeout = transportBackpressure ? 1ms : 0ms;
     }
 
     MsgQueueReturnCode ret = m_messageQueue.Get(pMsg, timeout, priority);
 
     onlyPrioMsgs = false;
+    transportBackpressure = false;
 
     if (MSGQ_IS_ERROR(ret))
     {
@@ -297,9 +307,16 @@ void CVideoPlayerAudio::Process()
     }
     else if (ret == MSGQ_TIMEOUT)
     {
-      if (ProcessDecoderOutput(audioframe))
+      const VideoPlayerAudioOutputResult outputResult =
+          ProcessDecoderOutput(audioframe);
+
+      if (outputResult != VideoPlayerAudioOutputResult::IDLE)
       {
         onlyPrioMsgs = true;
+        transportBackpressure =
+            outputResult ==
+            VideoPlayerAudioOutputResult::BACKPRESSURE;
+
         continue;
       }
 
@@ -473,9 +490,15 @@ void CVideoPlayerAudio::Process()
         m_audioStats.AddSampleBytes(pPacket->iSize);
         UpdatePlayerInfo();
 
-        if (ProcessDecoderOutput(audioframe))
+        const VideoPlayerAudioOutputResult outputResult =
+            ProcessDecoderOutput(audioframe);
+
+        if (outputResult != VideoPlayerAudioOutputResult::IDLE)
         {
           onlyPrioMsgs = true;
+          transportBackpressure =
+              outputResult ==
+              VideoPlayerAudioOutputResult::BACKPRESSURE;
         }
       }
     else if (pMsg->IsType(CDVDMsg::PLAYER_DISPLAY_RESET))
@@ -490,11 +513,11 @@ void CVideoPlayerAudio::Process()
   }
 }
 
-bool CVideoPlayerAudio::ProcessDecoderOutput(DVDAudioFrame &audioframe)
+VideoPlayerAudioOutputResult CVideoPlayerAudio::ProcessDecoderOutput(DVDAudioFrame &audioframe)
 {
   auto outputAdmission = m_outputAdmission.TryAdmit();
   if (!ApplyPlaybackOutputAdmission(outputAdmission, audioframe))
-    return false;
+    return VideoPlayerAudioOutputResult::IDLE;
 
   if (!IsPendingDecodedAudioFrame(audioframe))
   {
@@ -505,11 +528,11 @@ bool CVideoPlayerAudio::ProcessDecoderOutput(DVDAudioFrame &audioframe)
 
     if (audioframe.nb_frames == 0)
     {
-      return false;
+      return VideoPlayerAudioOutputResult::IDLE;
     }
 
     if (!AdmitDecodedAudioFrame(audioframe))
-      return false;
+      return VideoPlayerAudioOutputResult::IDLE;
 
     CLog::Log(LOGDEBUG,
               "AUDIOFRAME decoded sequence={} generation={} pts={:f} frames={} framesOut={}",
@@ -538,7 +561,7 @@ bool CVideoPlayerAudio::ProcessDecoderOutput(DVDAudioFrame &audioframe)
       {
         audioframe.nb_frames = 0;
         audioframe.ResetPacketIdentity();
-        return false;
+        return VideoPlayerAudioOutputResult::IDLE;
       }
     }
 
@@ -551,7 +574,7 @@ bool CVideoPlayerAudio::ProcessDecoderOutput(DVDAudioFrame &audioframe)
       {
         audioframe.nb_frames = 0;
         audioframe.ResetPacketIdentity();
-        return false;
+        return VideoPlayerAudioOutputResult::IDLE;
       }
     }
 
@@ -563,7 +586,7 @@ bool CVideoPlayerAudio::ProcessDecoderOutput(DVDAudioFrame &audioframe)
       {
         audioframe.nb_frames = 0;
         audioframe.ResetPacketIdentity();
-        return false;
+        return VideoPlayerAudioOutputResult::IDLE;
       }
     }
 
@@ -587,7 +610,7 @@ bool CVideoPlayerAudio::ProcessDecoderOutput(DVDAudioFrame &audioframe)
           audioframe.nb_frames = 0;
           audioframe.ResetPacketIdentity();
         }
-        return false;
+        return VideoPlayerAudioOutputResult::IDLE;
       }
 
       m_prevsynctype = -1;
@@ -609,13 +632,13 @@ bool CVideoPlayerAudio::ProcessDecoderOutput(DVDAudioFrame &audioframe)
   }
   else if (!RevalidatePendingDecodedAudioFrame(audioframe))
   {
-    return false;
+    return VideoPlayerAudioOutputResult::IDLE;
   }
 
   // Close() changes the atomic state before waiting for admitted producers.
   // Recheck at the side-effect boundary so shutdown discards decoded output.
   if (!ApplyPlaybackOutputAdmission(outputAdmission, audioframe))
-    return false;
+    return VideoPlayerAudioOutputResult::IDLE;
 
   if (m_synctype == SYNC_DISCON)
   {
@@ -645,12 +668,77 @@ bool CVideoPlayerAudio::ProcessDecoderOutput(DVDAudioFrame &audioframe)
     }
   }
 
-  int framesOutput = m_audioSink.AddPackets(audioframe, outputAdmission);
+  const AudioTransportResult transport =
+      m_audioSink.SubmitPackets(audioframe, outputAdmission);
 
-  // guess next pts
-  m_audioClock += audioframe.duration * ((double)framesOutput / audioframe.nb_frames);
+  /*
+   * Close() may publish CLOSED while the lower transport operation is
+   * executing. Revalidate after the physical handoff boundary before any
+   * player clock, startup, or continuation state is committed.
+   */
+  if (transport.status == AudioTransportStatus::REVOKED ||
+      !ApplyPlaybackOutputAdmission(outputAdmission, audioframe))
+  {
+    return VideoPlayerAudioOutputResult::IDLE;
+  }
 
-  audioframe.framesOut += framesOutput;
+  if (transport.status == AudioTransportStatus::SINK_UNAVAILABLE)
+  {
+    CLog::Log(
+        LOGWARNING,
+        "AUDIOTRANSPORT sequence={} generation={} status=sink-unavailable action=discard",
+        audioframe.packetIdentity.packetSequence,
+        audioframe.packetIdentity.timelineGeneration);
+
+    DiscardInadmissibleDecodedAudioFrame(audioframe);
+    return VideoPlayerAudioOutputResult::IDLE;
+  }
+
+  const unsigned int framesOutput =
+      transport.acceptedFrames;
+
+  /*
+   * framesOut is transport ownership progress.
+   *
+   * Partial acceptance never fabricates a new packet identity. The exact
+   * same DVDAudioFrame remains pending and is revalidated before its next
+   * bounded submission attempt.
+   */
+  if (framesOutput > 0)
+  {
+    m_audioClock +=
+        audioframe.duration *
+        (static_cast<double>(framesOutput) /
+         audioframe.nb_frames);
+
+    audioframe.framesOut += framesOutput;
+  }
+
+  /*
+   * ERROR is a transport fault, not temporary capacity pressure.
+   *
+   * Any frames reported as accepted have already crossed the physical
+   * ActiveAE handoff and remain accounted for above. The unaccepted
+   * remainder is contained here and is never retried as WOULD_BLOCK.
+   */
+  if (transport.status == AudioTransportStatus::ERROR)
+  {
+    const unsigned int remaining =
+        audioframe.nb_frames - audioframe.framesOut;
+
+    CLog::Log(
+        LOGERROR,
+        "AUDIOTRANSPORT sequence={} generation={} status=error "
+        "accepted={} remaining={} action=contain",
+        audioframe.packetIdentity.packetSequence,
+        audioframe.packetIdentity.timelineGeneration,
+        framesOutput,
+        remaining);
+
+    DiscardInadmissibleDecodedAudioFrame(audioframe);
+
+    return VideoPlayerAudioOutputResult::IDLE;
+  }
 
   // signal to our parent that we have initialized
   if (m_syncState == IDVDStreamPlayer::SYNC_STARTING)
@@ -677,7 +765,7 @@ bool CVideoPlayerAudio::ProcessDecoderOutput(DVDAudioFrame &audioframe)
     }
   }
 
-  return true;
+  return GetVideoPlayerAudioOutputResult(transport.status);
 }
 
 bool CVideoPlayerAudio::AdmitDecodedAudioFrame(DVDAudioFrame& audioframe)

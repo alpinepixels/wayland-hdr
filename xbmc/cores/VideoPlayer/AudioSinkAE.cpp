@@ -92,7 +92,7 @@ void CAudioSinkAE::Destroy(bool finish)
   m_playingPts = DVD_NOPTS_VALUE;
 }
 
-unsigned int CAudioSinkAE::AddPackets(
+AudioTransportResult CAudioSinkAE::SubmitPackets(
     const DVDAudioFrame& audioframe,
     const CPlaybackOutputAdmission::Admission& outputAdmission)
 {
@@ -100,8 +100,8 @@ unsigned int CAudioSinkAE::AddPackets(
 
   std::unique_lock lock(m_critSection);
 
-  if (!m_pAudioStream || !outputAdmission)
-    return 0;
+  if (!m_pAudioStream)
+    return {AudioTransportStatus::SINK_UNAVAILABLE, 0};
 
   const auto outputCancelled = [&]() noexcept
   {
@@ -109,18 +109,22 @@ unsigned int CAudioSinkAE::AddPackets(
            m_transportCancellation.IsCancelled(cancellationGeneration);
   };
 
-  CLog::Log(LOGDEBUG,
-            "AUDIOSINK begin sequence={} generation={} pts={:f} totalFrames={} "
-            "framesOut={} passthrough={} delay={:f} cache={:f}",
-            audioframe.packetIdentity.packetSequence,
-            audioframe.packetIdentity.timelineGeneration, audioframe.pts,
-            audioframe.nb_frames, audioframe.framesOut, audioframe.passthrough,
-            m_pAudioStream->GetDelay(), m_pAudioStream->GetCacheTime());
+  if (outputCancelled())
+    return {AudioTransportStatus::REVOKED, 0};
 
+  /*
+   * Keep sync observation outside the transport disposition itself, but do
+   * not commit newly observed sync state after playback authority is gone.
+   */
   CAESyncInfo info = m_pAudioStream->GetSyncInfo();
+
+  if (outputCancelled())
+    return {AudioTransportStatus::REVOKED, 0};
+
   if (info.state == CAESyncInfo::SYNC_INSYNC)
   {
     unsigned int newTime = info.errortime;
+
     if (newTime != m_syncErrorTime)
     {
       m_syncErrorTime = info.errortime;
@@ -134,76 +138,89 @@ unsigned int CAudioSinkAE::AddPackets(
     m_syncError = 0.0;
   }
 
-  // A1 retains the legacy timeout only as a normal-playback safety net.
-  // Terminal cancellation is no longer permitted to wait for it.
-  constexpr double SAFETY_MARGIN_SECS = 2.0;
-  auto deadline =
-      std::chrono::steady_clock::now() +
-      std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::duration<double>(
-          m_pAudioStream->GetDelay() + audioframe.duration / DVD_TIME_BASE + SAFETY_MARGIN_SECS));
+  const unsigned int requested =
+      audioframe.nb_frames - audioframe.framesOut;
 
-  unsigned int total = audioframe.nb_frames - audioframe.framesOut;
-  unsigned int frames = total;
-  unsigned int offset = audioframe.framesOut;
-  do
+  if (requested == 0)
+    return {AudioTransportStatus::ACCEPTED, 0};
+
+  IAEStream::ExtData ext;
+
+  if (audioframe.framesOut == 0)
+    ext.pts = audioframe.pts / DVD_TIME_BASE * 1000;
+
+  if (audioframe.hasDownmix)
   {
-    if (outputCancelled())
-      break;
-
-    IAEStream::ExtData ext;
-    if (offset == 0)
-      ext.pts = audioframe.pts / DVD_TIME_BASE * 1000;
-    if (audioframe.hasDownmix)
-    {
-      ext.hasDownmix = true;
-      ext.centerMixLevel = audioframe.centerMixLevel;
-    }
-
-    unsigned int copied = m_pAudioStream->AddData(audioframe.data, offset, frames, &ext);
-    const bool cancelled = outputCancelled();
-
-    CLog::Log(LOGDEBUG,
-              "AUDIOSINK write sequence={} generation={} requested={} copied={} "
-              "offsetBefore={} abort={} delay={:f} cache={:f}",
-              audioframe.packetIdentity.packetSequence,
-              audioframe.packetIdentity.timelineGeneration, frames, copied, offset, cancelled,
-              m_pAudioStream->GetDelay(), m_pAudioStream->GetCacheTime());
-
-    offset += copied;
-    frames -= copied;
-    if (frames <= 0 || cancelled)
-      break;
-
-    if (copied == 0 && std::chrono::steady_clock::now() >= deadline)
-    {
-      CLog::Log(LOGERROR, "CDVDAudio::AddPacketsRenderer - timeout adding data to renderer");
-      break;
-    }
-
-    lock.unlock();
-    KODI::TIME::Sleep(1ms);
-    lock.lock();
-  } while (!outputCancelled());
-
-  const unsigned int accepted = total - frames;
-  if (accepted > 0)
-  {
-    const unsigned int cumulativeAccepted = audioframe.framesOut + accepted;
-    const double acceptedDuration =
-        audioframe.duration * static_cast<double>(cumulativeAccepted) / audioframe.nb_frames;
-    m_playingPts = audioframe.pts + acceptedDuration - GetDelay();
-    m_timeOfPts = m_pClock->GetAbsoluteClock();
+    ext.hasDownmix = true;
+    ext.centerMixLevel = audioframe.centerMixLevel;
   }
 
-  const bool cancelled = outputCancelled();
-  CLog::Log(LOGDEBUG,
-            "AUDIOSINK end sequence={} generation={} accepted={} requested={} remaining={} "
-            "abort={} playingPts={:f} delay={:f} cache={:f}",
-            audioframe.packetIdentity.packetSequence,
-            audioframe.packetIdentity.timelineGeneration, accepted, total, frames, cancelled,
-            m_playingPts, m_pAudioStream->GetDelay(), m_pAudioStream->GetCacheTime());
+  /*
+   * Bullet-train boundary:
+   *
+   * exactly one non-waiting ActiveAE submission attempt.
+   *
+   * TryAddData may consume buffers that are already available, but it may
+   * not wait for a future STREAMBUFFER notification.
+   */
+  const IAEStream::DataResult aeResult =
+      m_pAudioStream->TryAddData(
+          audioframe.data,
+          audioframe.framesOut,
+          requested,
+          &ext);
 
-  return accepted;
+  const bool cancelled = outputCancelled();
+
+  const AudioTransportResult result =
+      ClassifyAudioTransportResult(
+          cancelled,
+          requested,
+          aeResult);
+
+  CLog::Log(
+      LOGDEBUG,
+      "AUDIOTRANSPORT sequence={} generation={} requested={} accepted={} "
+      "status={} aeStatus={} framesOut={} passthrough={} delay={:f} cache={:f}",
+      audioframe.packetIdentity.packetSequence,
+      audioframe.packetIdentity.timelineGeneration,
+      requested,
+      result.acceptedFrames,
+      AudioTransportStatusName(result.status),
+      static_cast<int>(aeResult.status),
+      audioframe.framesOut,
+      audioframe.passthrough,
+      m_pAudioStream->GetDelay(),
+      m_pAudioStream->GetCacheTime());
+
+  /*
+   * Physical handoff already performed by TryAddData is real.
+   *
+   * Do not advance sink-local logical timing if authority was revoked before
+   * the result returned to VideoPlayer.
+   */
+  if (result.acceptedFrames > 0 &&
+      result.status != AudioTransportStatus::REVOKED)
+  {
+    const unsigned int cumulativeAccepted =
+        audioframe.framesOut +
+        result.acceptedFrames;
+
+    const double acceptedDuration =
+        audioframe.duration *
+        static_cast<double>(cumulativeAccepted) /
+        audioframe.nb_frames;
+
+    m_playingPts =
+        audioframe.pts +
+        acceptedDuration -
+        GetDelay();
+
+    m_timeOfPts =
+        m_pClock->GetAbsoluteClock();
+  }
+
+  return result;
 }
 
 void CAudioSinkAE::Drain()

@@ -64,6 +64,19 @@ public:
     double centerMixLevel = 1;
   };
 
+  enum class DataStatus
+  {
+    ACCEPTED,
+    WOULD_BLOCK,
+    ERROR,
+  };
+
+  struct DataResult
+  {
+    DataStatus status{DataStatus::WOULD_BLOCK};
+    unsigned int frames{0};
+  };
+
 public:
   /**
    * Returns the amount of space available in the stream
@@ -79,7 +92,23 @@ public:
    * @param pts timestamp
    * @return The number of frames consumed
    */
-  virtual unsigned int AddData(const uint8_t* const *data, unsigned int offset, unsigned int frames, ExtData *extData) = 0;
+  virtual unsigned int AddData(const uint8_t* const *data,
+                               unsigned int offset,
+                               unsigned int frames,
+                               ExtData *extData) = 0;
+
+  /*!
+   * \brief Attempt to submit audio without waiting for future stream capacity.
+   *
+   * The implementation may consume buffers already available to the caller,
+   * but must not wait for a future STREAMBUFFER notification.
+   *
+   * \return Explicit transport state plus the number of frames consumed.
+   */
+  virtual DataResult TryAddData(const uint8_t* const* data,
+                                unsigned int offset,
+                                unsigned int frames,
+                                ExtData* extData) = 0;
 
   /**
    * Returns the time in seconds that it will take

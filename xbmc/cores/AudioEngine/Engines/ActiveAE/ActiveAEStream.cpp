@@ -218,10 +218,32 @@ unsigned int CActiveAEStream::GetSpace()
     return m_streamFreeBuffers * m_streamSpace;
 }
 
-unsigned int CActiveAEStream::AddData(const uint8_t* const *data, unsigned int offset, unsigned int frames, ExtData *extData)
+unsigned int CActiveAEStream::AddData(const uint8_t* const *data,
+                                      unsigned int offset,
+                                      unsigned int frames,
+                                      ExtData *extData)
+{
+  return AddDataInternal(data, offset, frames, extData, true).frames;
+}
+
+IAEStream::DataResult CActiveAEStream::TryAddData(const uint8_t* const* data,
+                                                  unsigned int offset,
+                                                  unsigned int frames,
+                                                  ExtData* extData)
+{
+  return AddDataInternal(data, offset, frames, extData, false);
+}
+
+IAEStream::DataResult CActiveAEStream::AddDataInternal(
+    const uint8_t* const* data,
+    unsigned int offset,
+    unsigned int frames,
+    ExtData* extData,
+    bool waitForBuffer)
 {
   Message *msg;
   unsigned int copied = 0;
+  bool error = false;
   int sourceFrames = frames;
   const uint8_t* const *buf = data;
   double pts = 0;
@@ -326,14 +348,24 @@ unsigned int CActiveAEStream::AddData(const uint8_t* const *data, unsigned int o
       else
       {
         CLog::Log(LOGERROR, "CActiveAEStream::AddData - unknown signal");
+        error = true;
         msg->Release();
         break;
       }
     }
+    if (!waitForBuffer)
+      break;
+
     if (!m_inMsgEvent.Wait(200ms))
       break;
   }
-  return copied;
+  if (error)
+    return {IAEStream::DataStatus::ERROR, copied};
+
+  if (copied == frames)
+    return {IAEStream::DataStatus::ACCEPTED, copied};
+
+  return {IAEStream::DataStatus::WOULD_BLOCK, copied};
 }
 
 double CActiveAEStream::GetDelay()

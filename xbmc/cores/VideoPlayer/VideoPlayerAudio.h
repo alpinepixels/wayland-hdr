@@ -35,6 +35,34 @@ enum class VideoPlayerAudioFrameAdmissionResult
   STALE_TIMELINE,
 };
 
+enum class VideoPlayerAudioOutputResult
+{
+  IDLE,
+  PROGRESS,
+  BACKPRESSURE,
+};
+
+[[nodiscard]] constexpr VideoPlayerAudioOutputResult
+GetVideoPlayerAudioOutputResult(AudioTransportStatus status) noexcept
+{
+  switch (status)
+  {
+    case AudioTransportStatus::ACCEPTED:
+      return VideoPlayerAudioOutputResult::PROGRESS;
+
+    case AudioTransportStatus::PARTIAL:
+    case AudioTransportStatus::WOULD_BLOCK:
+      return VideoPlayerAudioOutputResult::BACKPRESSURE;
+
+    case AudioTransportStatus::ERROR:
+    case AudioTransportStatus::REVOKED:
+    case AudioTransportStatus::SINK_UNAVAILABLE:
+      return VideoPlayerAudioOutputResult::IDLE;
+  }
+
+  return VideoPlayerAudioOutputResult::IDLE;
+}
+
 [[nodiscard]] constexpr VideoPlayerAudioFrameAdmissionResult
 GetVideoPlayerAudioFrameAdmissionResult(
     AudioFrameAdmissionResult identityResult,
@@ -137,7 +165,7 @@ protected:
   void OnExit() override;
   void Process() override;
 
-  bool ProcessDecoderOutput(DVDAudioFrame &audioframe);
+  VideoPlayerAudioOutputResult ProcessDecoderOutput(DVDAudioFrame &audioframe);
   bool AdmitDecodedAudioFrame(DVDAudioFrame& audioframe);
   bool RevalidatePendingDecodedAudioFrame(DVDAudioFrame& audioframe);
   void ResetAudioFrameAdmissionDiagnostics() noexcept;
