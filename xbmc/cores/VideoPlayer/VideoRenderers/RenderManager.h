@@ -211,6 +211,44 @@ public:
     }
   };
 
+  // Read-only policy evidence for the latest exact frame that failed before
+  // GPU render work was issued.
+  //
+  // This is a latest-failure event snapshot, not current renderer state and
+  // not an event queue. Reading it never consumes it. The serial lets a policy
+  // consumer distinguish a newly published failure from an already-observed
+  // one without mutating ownership, presentation authority or completion.
+  struct FrameRealizationFailureObservation
+  {
+    uint64_t serial{};
+    RendererFrameRealizationFailureReason realizationReason{
+        RendererFrameRealizationFailureReason::NONE};
+    RendererRouteFailureReason routeFailure{
+        RendererRouteFailureReason::NONE};
+    RendererRealizationRouteKind routeKind{RendererRealizationRouteKind::NONE};
+    RendererRealizationResourceRole resourceRole{
+        RendererRealizationResourceRole::NONE};
+    RenderFrameHandle handle;
+    VideoPictureIdentity identity;
+
+    [[nodiscard]] bool IsValid() const
+    {
+      return serial != 0 &&
+             realizationReason !=
+                 RendererFrameRealizationFailureReason::NONE &&
+             routeFailure != RendererRouteFailureReason::NONE &&
+             resourceRole != RendererRealizationResourceRole::NONE &&
+             handle.HasGeneration() &&
+             identity.IsPresentationAdmissible();
+    }
+  };
+
+  [[nodiscard]]
+  std::optional<FrameRealizationFailureObservation>
+  GetFrameRealizationFailureObservation(
+      uint64_t expectedTimelineGeneration,
+      uint64_t afterSerial = 0) const;
+
   enum class PresentationRequestType
   {
     NORMAL,
@@ -1142,6 +1180,12 @@ protected:
                             const char* source = "unspecified");
   bool RetirePresentationFrame(const PresentationFrame& frame,
                                RendererRetirementReason reason);
+
+  // Protected by m_presentlock. This is an observation snapshot only.
+  uint64_t m_frameRealizationFailureObservationSerial{};
+  std::optional<FrameRealizationFailureObservation>
+      m_lastFrameRealizationFailureObservation;
+
   bool HandleRendererFrameRealizationResult(
       const RendererFrameRealizationResult& result);
   bool CancelSubmission(const PresentationFrame& frame);

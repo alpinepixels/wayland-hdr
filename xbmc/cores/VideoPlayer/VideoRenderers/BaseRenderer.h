@@ -351,10 +351,57 @@ enum class RendererFrameRealizationFailureReason
   DIAGNOSTIC_RENDER_SUPPRESSED,
 };
 
+// Backend-neutral reason why this candidate realization route failed.
+//
+// This is deliberately not decoded-image semantic authority. Failure of a
+// producer, transport, interoperability or backend route does not imply that
+// the decoded format itself is unsupported.
+enum class RendererRouteFailureReason
+{
+  NONE,
+  IMPORT_ROUTE_UNAVAILABLE,
+  PRODUCER_RESOURCE_UNSUPPORTED,
+  PRODUCER_READINESS_FAILED,
+  TRANSPORT_FAILED,
+  INTEROPERABILITY_UNAVAILABLE,
+  BACKEND_UNAVAILABLE,
+  BACKEND_RESOURCE_UNSUPPORTED,
+  BACKEND_REALIZATION_FAILED,
+  EXECUTION_REVOKED,
+  TRANSIENT_UNAVAILABLE,
+  INTERNAL_ERROR,
+};
+
+// Backend-neutral family of the candidate image-realization route.
+//
+// This is not source-format truth and does not identify a decoder vendor,
+// transport API, graphics API or physical GPU.
+enum class RendererRealizationRouteKind
+{
+  NONE,
+  HOST_PLANES,
+  EXTERNAL_RESOURCE,
+};
+
+// Which presentation resource failed realization.
+//
+// AUXILIARY deliberately says nothing about Dolby Vision or any other
+// codec-specific layering model.
+enum class RendererRealizationResourceRole
+{
+  NONE,
+  PRIMARY,
+  AUXILIARY,
+};
+
+
 struct RendererFrameRealizationResult
 {
   RendererFrameRealizationStatus status{RendererFrameRealizationStatus::NOT_REPORTED};
   RendererFrameRealizationFailureReason reason{RendererFrameRealizationFailureReason::NONE};
+  RendererRouteFailureReason routeFailure{RendererRouteFailureReason::NONE};
+  RendererRealizationRouteKind routeKind{RendererRealizationRouteKind::NONE};
+  RendererRealizationResourceRole resourceRole{RendererRealizationResourceRole::NONE};
   RenderFrameHandle handle;
   VideoPictureIdentity identity;
 
@@ -365,15 +412,46 @@ struct RendererFrameRealizationResult
            handle.HasGeneration() && identity.IsPresentationAdmissible();
   }
 
+  [[nodiscard]] bool HasRouteFailure() const
+  {
+    return IsPreGpuFailure() &&
+           routeFailure != RendererRouteFailureReason::NONE &&
+           resourceRole != RendererRealizationResourceRole::NONE;
+  }
+
+  static RendererFrameRealizationResult PreGpuFailure(
+      const RenderFrameHandle& failedHandle,
+      const VideoPictureIdentity& failedIdentity,
+      RendererFrameRealizationFailureReason failureReason,
+      RendererRouteFailureReason routeFailureReason,
+      RendererRealizationRouteKind failedRouteKind,
+      RendererRealizationResourceRole failedResourceRole)
+  {
+    RendererFrameRealizationResult result;
+    result.status = RendererFrameRealizationStatus::PRE_GPU_FAILURE;
+    result.reason = failureReason;
+    result.routeFailure = routeFailureReason;
+    result.routeKind = failedRouteKind;
+    result.resourceRole = failedResourceRole;
+    result.handle = failedHandle;
+    result.identity = failedIdentity;
+    return result;
+  }
+
+  // Compatibility construction for ownership-focused callers that do not
+  // classify route policy. No route evidence is invented at this boundary.
   static RendererFrameRealizationResult PreGpuFailure(
       const RenderFrameHandle& failedHandle,
       const VideoPictureIdentity& failedIdentity,
       RendererFrameRealizationFailureReason failureReason)
   {
-    return {RendererFrameRealizationStatus::PRE_GPU_FAILURE,
-            failureReason,
-            failedHandle,
-            failedIdentity};
+    return PreGpuFailure(
+        failedHandle,
+        failedIdentity,
+        failureReason,
+        RendererRouteFailureReason::NONE,
+        RendererRealizationRouteKind::NONE,
+        RendererRealizationResourceRole::NONE);
   }
 };
 

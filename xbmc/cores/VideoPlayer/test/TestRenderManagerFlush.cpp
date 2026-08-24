@@ -5962,6 +5962,195 @@ TEST(TestRenderManagerRealization, NoReportPreservesCurrentPresentation)
   EXPECT_TRUE(CTestRenderManagerFlushAccess::IsCurrent(manager, current.handle));
 }
 
+TEST(TestRenderManagerRealization, ExactRouteFailureIsPublishedAsReadOnlyPolicyEvidence)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 3);
+
+  auto current =
+      CTestRenderManagerFlushAccess::MakeFrame(1, 646);
+  current.submissionDisposition =
+      RendererSubmissionDisposition::BACKEND_RETAINED;
+  CTestRenderManagerFlushAccess::SetCurrent(manager, current);
+
+  const auto result =
+      RendererFrameRealizationResult::PreGpuFailure(
+          current.handle,
+          current.identity,
+          RendererFrameRealizationFailureReason::IMPORT_FAILED,
+          RendererRouteFailureReason::INTEROPERABILITY_UNAVAILABLE,
+          RendererRealizationRouteKind::EXTERNAL_RESOURCE,
+          RendererRealizationResourceRole::PRIMARY);
+
+  ASSERT_TRUE(
+      CTestRenderManagerFlushAccess::HandleRealizationResult(
+          manager, result));
+
+  const auto first =
+      manager.GetFrameRealizationFailureObservation(
+          current.identity.timelineGeneration);
+
+  ASSERT_TRUE(first.has_value());
+
+  EXPECT_EQ(
+      first->realizationReason,
+      RendererFrameRealizationFailureReason::IMPORT_FAILED);
+  EXPECT_EQ(
+      first->routeFailure,
+      RendererRouteFailureReason::INTEROPERABILITY_UNAVAILABLE);
+  EXPECT_EQ(
+      first->routeKind,
+      RendererRealizationRouteKind::EXTERNAL_RESOURCE);
+  EXPECT_EQ(
+      first->resourceRole,
+      RendererRealizationResourceRole::PRIMARY);
+  EXPECT_GT(first->serial, 0U);
+  EXPECT_EQ(first->handle, current.handle);
+  EXPECT_EQ(first->identity.epoch, current.identity.epoch);
+  EXPECT_EQ(first->identity.sequence, current.identity.sequence);
+  EXPECT_EQ(
+      first->identity.timelineGeneration,
+      current.identity.timelineGeneration);
+
+  // Observation is read-only. Reading it cannot consume or alter it.
+  const auto second =
+      manager.GetFrameRealizationFailureObservation(
+          current.identity.timelineGeneration);
+
+  ASSERT_TRUE(second.has_value());
+  EXPECT_EQ(second->serial, first->serial);
+  EXPECT_EQ(second->handle, first->handle);
+  EXPECT_EQ(second->routeFailure, first->routeFailure);
+
+  // Serial filtering is also read-only: already-observed evidence is hidden
+  // from that consumer without being destroyed globally.
+  EXPECT_FALSE(
+      manager.GetFrameRealizationFailureObservation(
+          current.identity.timelineGeneration,
+          first->serial)
+          .has_value());
+}
+
+TEST(TestRenderManagerRealization, TimelineFilterDoesNotDestroyExactFailureEvidence)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 3);
+
+  auto current =
+      CTestRenderManagerFlushAccess::MakeFrame(1, 647);
+  current.submissionDisposition =
+      RendererSubmissionDisposition::BACKEND_RETAINED;
+  CTestRenderManagerFlushAccess::SetCurrent(manager, current);
+
+  const auto result =
+      RendererFrameRealizationResult::PreGpuFailure(
+          current.handle,
+          current.identity,
+          RendererFrameRealizationFailureReason::IMPORT_FAILED,
+          RendererRouteFailureReason::BACKEND_RESOURCE_UNSUPPORTED,
+          RendererRealizationRouteKind::HOST_PLANES,
+          RendererRealizationResourceRole::PRIMARY);
+
+  ASSERT_TRUE(
+      CTestRenderManagerFlushAccess::HandleRealizationResult(
+          manager, result));
+
+  EXPECT_FALSE(
+      manager.GetFrameRealizationFailureObservation(
+          current.identity.timelineGeneration + 1)
+          .has_value());
+
+  // A mismatched timeline query is observation-only. Exact evidence remains
+  // available to the matching timeline.
+  const auto exact =
+      manager.GetFrameRealizationFailureObservation(
+          current.identity.timelineGeneration);
+
+  ASSERT_TRUE(exact.has_value());
+  EXPECT_EQ(
+      exact->routeFailure,
+      RendererRouteFailureReason::BACKEND_RESOURCE_UNSUPPORTED);
+  EXPECT_EQ(
+      exact->routeKind,
+      RendererRealizationRouteKind::HOST_PLANES);
+  EXPECT_EQ(
+      exact->resourceRole,
+      RendererRealizationResourceRole::PRIMARY);
+  EXPECT_EQ(exact->handle, current.handle);
+}
+
+TEST(TestRenderManagerRealization, AuxiliaryFailurePreservesGenericRouteEvidence)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 3);
+
+  auto current =
+      CTestRenderManagerFlushAccess::MakeFrame(1, 648);
+  current.submissionDisposition =
+      RendererSubmissionDisposition::BACKEND_RETAINED;
+  CTestRenderManagerFlushAccess::SetCurrent(manager, current);
+
+  const auto result =
+      RendererFrameRealizationResult::PreGpuFailure(
+          current.handle,
+          current.identity,
+          RendererFrameRealizationFailureReason::IMPORT_FAILED,
+          RendererRouteFailureReason::BACKEND_RESOURCE_UNSUPPORTED,
+          RendererRealizationRouteKind::HOST_PLANES,
+          RendererRealizationResourceRole::AUXILIARY);
+
+  ASSERT_TRUE(
+      CTestRenderManagerFlushAccess::HandleRealizationResult(
+          manager, result));
+
+  const auto observation =
+      manager.GetFrameRealizationFailureObservation(
+          current.identity.timelineGeneration);
+
+  ASSERT_TRUE(observation.has_value());
+  EXPECT_EQ(
+      observation->routeKind,
+      RendererRealizationRouteKind::HOST_PLANES);
+  EXPECT_EQ(
+      observation->resourceRole,
+      RendererRealizationResourceRole::AUXILIARY);
+  EXPECT_EQ(
+      observation->routeFailure,
+      RendererRouteFailureReason::BACKEND_RESOURCE_UNSUPPORTED);
+}
+
+TEST(TestRenderManagerRealization, DiagnosticSuppressionPublishesNoRouteFailure)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 3);
+
+  auto current =
+      CTestRenderManagerFlushAccess::MakeFrame(1, 648);
+  current.submissionDisposition =
+      RendererSubmissionDisposition::BACKEND_RETAINED;
+  CTestRenderManagerFlushAccess::SetCurrent(manager, current);
+
+  const auto result =
+      RendererFrameRealizationResult::PreGpuFailure(
+          current.handle,
+          current.identity,
+          RendererFrameRealizationFailureReason::
+              DIAGNOSTIC_RENDER_SUPPRESSED);
+
+  ASSERT_TRUE(
+      CTestRenderManagerFlushAccess::HandleRealizationResult(
+          manager, result));
+
+  EXPECT_FALSE(
+      manager.GetFrameRealizationFailureObservation(
+          current.identity.timelineGeneration)
+          .has_value());
+}
+
 TEST(TestRenderManagerRealization, DuplicateFailureCannotRetireOrNotifyTwice)
 {
   CDVDClock clock;

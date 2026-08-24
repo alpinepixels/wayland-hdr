@@ -5355,6 +5355,30 @@ bool CRenderManager::IsGuiLayer()
   return false;
 }
 
+std::optional<CRenderManager::FrameRealizationFailureObservation>
+CRenderManager::GetFrameRealizationFailureObservation(
+    uint64_t expectedTimelineGeneration,
+    uint64_t afterSerial) const
+{
+  std::unique_lock lock(m_presentlock);
+
+  if (!m_lastFrameRealizationFailureObservation.has_value())
+    return std::nullopt;
+
+  const FrameRealizationFailureObservation& observation =
+      *m_lastFrameRealizationFailureObservation;
+
+  if (!observation.IsValid() ||
+      observation.identity.timelineGeneration !=
+          expectedTimelineGeneration ||
+      observation.serial <= afterSerial)
+  {
+    return std::nullopt;
+  }
+
+  return observation;
+}
+
 bool CRenderManager::HandleRendererFrameRealizationResult(
     const RendererFrameRealizationResult& result)
 {
@@ -5418,6 +5442,42 @@ bool CRenderManager::HandleRendererFrameRealizationResult(
                "FRAME-REALIZATION logical retirement failed handle={} reason={}",
                handle.ToString(), static_cast<int>(result.reason));
     return false;
+  }
+
+  if (result.HasRouteFailure())
+  {
+    ++m_frameRealizationFailureObservationSerial;
+
+    // uint64_t wrap is practically unreachable, but zero is reserved as the
+    // invalid/unpublished observation value.
+    if (m_frameRealizationFailureObservationSerial == 0)
+      m_frameRealizationFailureObservationSerial = 1;
+
+    const FrameRealizationFailureObservation observation{
+        m_frameRealizationFailureObservationSerial,
+        result.reason,
+        result.routeFailure,
+        result.routeKind,
+        result.resourceRole,
+        result.handle,
+        result.identity};
+
+    m_lastFrameRealizationFailureObservation = observation;
+
+    CLog::LogF(
+        LOGWARNING,
+        "FRAME-REALIZATION policy evidence serial={} handle={} "
+        "identity={}:{}:{} realizationReason={} routeFailure={} "
+        "routeKind={} resourceRole={}",
+        observation.serial,
+        observation.handle.ToString(),
+        observation.identity.epoch,
+        observation.identity.sequence,
+        observation.identity.timelineGeneration,
+        static_cast<int>(observation.realizationReason),
+        static_cast<int>(observation.routeFailure),
+        static_cast<int>(observation.routeKind),
+        static_cast<int>(observation.resourceRole));
   }
 
   m_presentstep = m_queued.empty() ? PRESENT_IDLE : PRESENT_READY;

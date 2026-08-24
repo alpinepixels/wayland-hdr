@@ -710,6 +710,210 @@ struct StandaloneTargetRealizationResult
   bool producerReady{false};
 };
 
+static constexpr RendererRouteFailureReason ClassifyLibplaceboRouteFailure(
+    KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus status)
+{
+  using Status = KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus;
+
+  switch (status)
+  {
+    case Status::SUCCESS:
+      return RendererRouteFailureReason::NONE;
+
+    case Status::RETRY_LATER:
+      return RendererRouteFailureReason::TRANSIENT_UNAVAILABLE;
+
+    // UNSUPPORTED is intentionally generic inside libplacebo. At this point
+    // an importer was already admitted, so do not reinterpret it as decoded
+    // image semantic unsupported.
+    case Status::UNSUPPORTED:
+      return RendererRouteFailureReason::BACKEND_RESOURCE_UNSUPPORTED;
+
+    case Status::INVALID_REQUEST:
+      return RendererRouteFailureReason::INTERNAL_ERROR;
+
+    case Status::STALE_CONTEXT:
+    case Status::STALE_RESOURCE:
+    case Status::STALE_TARGET:
+    case Status::STALE_LAYOUT:
+    case Status::STALE_SURFACE:
+    case Status::PRESENTATION_REVOKED:
+      return RendererRouteFailureReason::EXECUTION_REVOKED;
+
+    case Status::BACKEND_OR_DEVICE_LOST:
+      return RendererRouteFailureReason::BACKEND_UNAVAILABLE;
+
+    case Status::BACKEND_ERROR:
+      return RendererRouteFailureReason::BACKEND_REALIZATION_FAILED;
+
+    case Status::UNSUPPORTED_SOURCE_RESOURCE:
+      return RendererRouteFailureReason::PRODUCER_RESOURCE_UNSUPPORTED;
+
+    case Status::MALFORMED_EXTERNAL_DESCRIPTOR:
+    case Status::EXTERNAL_EXPORT_FAILED:
+      return RendererRouteFailureReason::TRANSPORT_FAILED;
+
+    case Status::UNSUPPORTED_EXTERNAL_FOURCC:
+    case Status::UNSUPPORTED_EXTERNAL_MODIFIER:
+    case Status::UNSUPPORTED_EXTERNAL_TOPOLOGY:
+      return RendererRouteFailureReason::BACKEND_RESOURCE_UNSUPPORTED;
+
+    case Status::INCOMPATIBLE_EXTERNAL_DEVICE_DOMAIN:
+      return RendererRouteFailureReason::INTEROPERABILITY_UNAVAILABLE;
+
+    case Status::EXTERNAL_IMPORT_UNAVAILABLE:
+      return RendererRouteFailureReason::BACKEND_UNAVAILABLE;
+
+    case Status::EXTERNAL_SYNC_FAILED:
+      return RendererRouteFailureReason::PRODUCER_READINESS_FAILED;
+
+    case Status::EXTERNAL_TEXTURE_IMPORT_FAILED:
+      return RendererRouteFailureReason::BACKEND_REALIZATION_FAILED;
+  }
+
+  return RendererRouteFailureReason::INTERNAL_ERROR;
+}
+
+using LibplaceboRouteStatus =
+    KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus;
+
+static_assert(
+    ClassifyLibplaceboRouteFailure(
+        LibplaceboRouteStatus::UNSUPPORTED) ==
+    RendererRouteFailureReason::BACKEND_RESOURCE_UNSUPPORTED);
+
+static_assert(
+    ClassifyLibplaceboRouteFailure(
+        LibplaceboRouteStatus::UNSUPPORTED_SOURCE_RESOURCE) ==
+    RendererRouteFailureReason::PRODUCER_RESOURCE_UNSUPPORTED);
+
+static_assert(
+    ClassifyLibplaceboRouteFailure(
+        LibplaceboRouteStatus::EXTERNAL_SYNC_FAILED) ==
+    RendererRouteFailureReason::PRODUCER_READINESS_FAILED);
+
+static_assert(
+    ClassifyLibplaceboRouteFailure(
+        LibplaceboRouteStatus::INCOMPATIBLE_EXTERNAL_DEVICE_DOMAIN) ==
+    RendererRouteFailureReason::INTEROPERABILITY_UNAVAILABLE);
+
+static_assert(
+    ClassifyLibplaceboRouteFailure(
+        LibplaceboRouteStatus::UNSUPPORTED_EXTERNAL_FOURCC) ==
+    RendererRouteFailureReason::BACKEND_RESOURCE_UNSUPPORTED);
+
+static_assert(
+    ClassifyLibplaceboRouteFailure(
+        LibplaceboRouteStatus::UNSUPPORTED_EXTERNAL_MODIFIER) ==
+    RendererRouteFailureReason::BACKEND_RESOURCE_UNSUPPORTED);
+
+static_assert(
+    ClassifyLibplaceboRouteFailure(
+        LibplaceboRouteStatus::UNSUPPORTED_EXTERNAL_TOPOLOGY) ==
+    RendererRouteFailureReason::BACKEND_RESOURCE_UNSUPPORTED);
+
+static_assert(
+    ClassifyLibplaceboRouteFailure(
+        LibplaceboRouteStatus::EXTERNAL_EXPORT_FAILED) ==
+    RendererRouteFailureReason::TRANSPORT_FAILED);
+
+static_assert(
+    ClassifyLibplaceboRouteFailure(
+        LibplaceboRouteStatus::EXTERNAL_IMPORT_UNAVAILABLE) ==
+    RendererRouteFailureReason::BACKEND_UNAVAILABLE);
+
+static_assert(
+    ClassifyLibplaceboRouteFailure(
+        LibplaceboRouteStatus::BACKEND_OR_DEVICE_LOST) ==
+    RendererRouteFailureReason::BACKEND_UNAVAILABLE);
+
+static_assert(
+    ClassifyLibplaceboRouteFailure(
+        LibplaceboRouteStatus::EXTERNAL_TEXTURE_IMPORT_FAILED) ==
+    RendererRouteFailureReason::BACKEND_REALIZATION_FAILED);
+
+static constexpr RendererRealizationRouteKind ClassifyLibplaceboImporterRoute(
+    KODI::VIDEO::LIBPLACEBO::LibplaceboFrameImporterKind kind)
+{
+  using Kind = KODI::VIDEO::LIBPLACEBO::LibplaceboFrameImporterKind;
+
+  switch (kind)
+  {
+    case Kind::SOFTWARE:
+      return RendererRealizationRouteKind::HOST_PLANES;
+
+    case Kind::VAAPI:
+    case Kind::EXTERNAL_IMAGE:
+      return RendererRealizationRouteKind::EXTERNAL_RESOURCE;
+
+    case Kind::UNKNOWN:
+      return RendererRealizationRouteKind::NONE;
+  }
+
+  return RendererRealizationRouteKind::NONE;
+}
+
+static constexpr RendererRouteFailureReason ClassifyRendererSlotImportFailure(
+    KODI::VIDEO::LIBPLACEBO::RendererSlotImportStatus status)
+{
+  using Status = KODI::VIDEO::LIBPLACEBO::RendererSlotImportStatus;
+
+  switch (status)
+  {
+    case Status::ACCEPTED:
+      return RendererRouteFailureReason::NONE;
+
+    case Status::STALE_SLOT:
+    case Status::STALE_CONTEXT:
+    case Status::STALE_RESOURCE:
+      return RendererRouteFailureReason::EXECUTION_REVOKED;
+
+    case Status::INVALID_STATE:
+    case Status::INVALID_IMPORTED_RESOURCE:
+      return RendererRouteFailureReason::INTERNAL_ERROR;
+
+    case Status::BACKEND_ERROR:
+      return RendererRouteFailureReason::BACKEND_REALIZATION_FAILED;
+  }
+
+  return RendererRouteFailureReason::INTERNAL_ERROR;
+}
+
+static_assert(
+    ClassifyLibplaceboImporterRoute(
+        KODI::VIDEO::LIBPLACEBO::LibplaceboFrameImporterKind::SOFTWARE) ==
+    RendererRealizationRouteKind::HOST_PLANES);
+
+static_assert(
+    ClassifyLibplaceboImporterRoute(
+        KODI::VIDEO::LIBPLACEBO::LibplaceboFrameImporterKind::VAAPI) ==
+    RendererRealizationRouteKind::EXTERNAL_RESOURCE);
+
+static_assert(
+    ClassifyLibplaceboImporterRoute(
+        KODI::VIDEO::LIBPLACEBO::LibplaceboFrameImporterKind::EXTERNAL_IMAGE) ==
+    RendererRealizationRouteKind::EXTERNAL_RESOURCE);
+
+static_assert(
+    ClassifyRendererSlotImportFailure(
+        KODI::VIDEO::LIBPLACEBO::RendererSlotImportStatus::STALE_CONTEXT) ==
+    RendererRouteFailureReason::EXECUTION_REVOKED);
+
+static_assert(
+    ClassifyRendererSlotImportFailure(
+        KODI::VIDEO::LIBPLACEBO::RendererSlotImportStatus::STALE_RESOURCE) ==
+    RendererRouteFailureReason::EXECUTION_REVOKED);
+
+static_assert(
+    ClassifyRendererSlotImportFailure(
+        KODI::VIDEO::LIBPLACEBO::RendererSlotImportStatus::INVALID_IMPORTED_RESOURCE) ==
+    RendererRouteFailureReason::INTERNAL_ERROR);
+
+static_assert(
+    ClassifyRendererSlotImportFailure(
+        KODI::VIDEO::LIBPLACEBO::RendererSlotImportStatus::BACKEND_ERROR) ==
+    RendererRouteFailureReason::BACKEND_REALIZATION_FAILED);
+
 struct StandaloneTargetSelection
 {
   KODI::VIDEO::LIBPLACEBO::LibplaceboRenderTargetResource* target{};
@@ -945,8 +1149,17 @@ StandaloneTargetRealizationResult RealizeStandaloneTarget(
     {
       importer = graph.vaapiImporter.get();
     }
+
+    const RendererRealizationRouteKind selectedRoute =
+        importer != nullptr
+            ? ClassifyLibplaceboImporterRoute(importer->Kind())
+            : RendererRealizationRouteKind::NONE;
+
     const auto retirePreGpuFailure =
-        [&](RendererFrameRealizationFailureReason failureReason)
+        [&](RendererFrameRealizationFailureReason failureReason,
+            RendererRouteFailureReason routeFailure,
+            RendererRealizationRouteKind routeKind,
+            RendererRealizationResourceRole resourceRole)
         {
           // No GPU render work was issued. Remove the decoder CopyRef so this
           // picture cannot be re-imported every RenderUpdate(), then revoke this
@@ -976,7 +1189,8 @@ StandaloneTargetRealizationResult RealizeStandaloneTarget(
               handle.ToString(), static_cast<int>(retired), static_cast<int>(failureReason));
 
           outcome.realization = RendererFrameRealizationResult::PreGpuFailure(
-              handle, stagedIdentity, failureReason);
+              handle, stagedIdentity, failureReason, routeFailure, routeKind,
+              resourceRole);
           return outcome;
         };
 
@@ -990,7 +1204,10 @@ StandaloneTargetRealizationResult RealizeStandaloneTarget(
                  static_cast<int>(softwareAdmission), static_cast<int>(vaapiAdmission));
 
       return retirePreGpuFailure(
-          RendererFrameRealizationFailureReason::UNSUPPORTED_SOURCE);
+          RendererFrameRealizationFailureReason::UNSUPPORTED_SOURCE,
+          RendererRouteFailureReason::IMPORT_ROUTE_UNAVAILABLE,
+          RendererRealizationRouteKind::NONE,
+          RendererRealizationResourceRole::PRIMARY);
     }
 
     auto imported = importer->Import(importRequest);
@@ -1004,7 +1221,10 @@ StandaloneTargetRealizationResult RealizeStandaloneTarget(
                  handle.ToString(), static_cast<int>(imported.status));
 
       return retirePreGpuFailure(
-          RendererFrameRealizationFailureReason::IMPORT_FAILED);
+          RendererFrameRealizationFailureReason::IMPORT_FAILED,
+          ClassifyLibplaceboRouteFailure(imported.status),
+          selectedRoute,
+          RendererRealizationResourceRole::PRIMARY);
     }
 
     const auto importedLayout =
@@ -1038,7 +1258,10 @@ StandaloneTargetRealizationResult RealizeStandaloneTarget(
       }
 
       return retirePreGpuFailure(
-          RendererFrameRealizationFailureReason::IMPORTED_LAYOUT_INVALID);
+          RendererFrameRealizationFailureReason::IMPORTED_LAYOUT_INVALID,
+          RendererRouteFailureReason::INTERNAL_ERROR,
+          selectedRoute,
+          RendererRealizationResourceRole::PRIMARY);
     }
 
     CLog::LogF(
@@ -1130,7 +1353,10 @@ StandaloneTargetRealizationResult RealizeStandaloneTarget(
         }
       }
       return retirePreGpuFailure(
-          RendererFrameRealizationFailureReason::IMPORT_PUBLICATION_FAILED);
+          RendererFrameRealizationFailureReason::IMPORT_PUBLICATION_FAILED,
+          ClassifyRendererSlotImportFailure(attachStatus),
+          selectedRoute,
+          RendererRealizationResourceRole::PRIMARY);
     }
 
     const auto* stagedRequest = staged->execution.ProcessRequest();
@@ -1180,7 +1406,10 @@ StandaloneTargetRealizationResult RealizeStandaloneTarget(
           transaction.resources.auxiliaryResources != resources.auxiliaryResources)
       {
         return retirePreGpuFailure(
-            RendererFrameRealizationFailureReason::IMPORT_PUBLICATION_FAILED);
+            RendererFrameRealizationFailureReason::IMPORT_PUBLICATION_FAILED,
+            RendererRouteFailureReason::INTERNAL_ERROR,
+            RendererRealizationRouteKind::NONE,
+            RendererRealizationResourceRole::AUXILIARY);
       }
 
       const auto& enhancementLease = resources.auxiliaryResources.front();
@@ -1190,7 +1419,10 @@ StandaloneTargetRealizationResult RealizeStandaloneTarget(
           KODI::VIDEO::LIBPLACEBO::LibplaceboFrameImportAdmission::ACCEPTED)
       {
         return retirePreGpuFailure(
-            RendererFrameRealizationFailureReason::UNSUPPORTED_SOURCE);
+            RendererFrameRealizationFailureReason::UNSUPPORTED_SOURCE,
+            RendererRouteFailureReason::IMPORT_ROUTE_UNAVAILABLE,
+            RendererRealizationRouteKind::HOST_PLANES,
+            RendererRealizationResourceRole::AUXILIARY);
       }
 
       auto enhancement = graph.softwareImporter->ImportSecondary(enhancementRequest);
@@ -1198,7 +1430,10 @@ StandaloneTargetRealizationResult RealizeStandaloneTarget(
           !enhancement.imported)
       {
         return retirePreGpuFailure(
-            RendererFrameRealizationFailureReason::IMPORT_FAILED);
+            RendererFrameRealizationFailureReason::IMPORT_FAILED,
+            ClassifyLibplaceboRouteFailure(enhancement.status),
+            RendererRealizationRouteKind::HOST_PLANES,
+            RendererRealizationResourceRole::AUXILIARY);
       }
 
       const auto enhancementAttach = graph.slots->AttachImportedResource(
@@ -1209,7 +1444,10 @@ StandaloneTargetRealizationResult RealizeStandaloneTarget(
         if (enhancement.imported->HasOwnedPlanes())
           static_cast<void>(graph.softwareImporter->Retire(*enhancement.imported, backend));
         return retirePreGpuFailure(
-            RendererFrameRealizationFailureReason::IMPORT_PUBLICATION_FAILED);
+            RendererFrameRealizationFailureReason::IMPORT_PUBLICATION_FAILED,
+            ClassifyRendererSlotImportFailure(enhancementAttach),
+            RendererRealizationRouteKind::HOST_PLANES,
+            RendererRealizationResourceRole::AUXILIARY);
       }
     }
 
