@@ -8,6 +8,11 @@
 
 #pragma once
 
+#include "threads/Event.h"
+#include <atomic>
+#include <cstdint>
+#include <memory>
+
 #include "cores/AudioEngine/Utils/AEAudioFormat.h"
 #include <stdint.h>
 
@@ -64,6 +69,52 @@ public:
     double centerMixLevel = 1;
   };
 
+  class DataReadiness
+  {
+  public:
+    using Generation = uint64_t;
+
+    [[nodiscard]] Generation Capture() const noexcept
+    {
+      return m_generation.load(std::memory_order_acquire);
+    }
+
+    [[nodiscard]] bool Changed(Generation generation) const noexcept
+    {
+      return Capture() != generation;
+    }
+
+    [[nodiscard]] bool IsValid() const noexcept
+    {
+      return m_valid.load(std::memory_order_acquire);
+    }
+
+    CEvent& Event() noexcept
+    {
+      return m_event;
+    }
+
+    void Notify()
+    {
+      m_generation.fetch_add(1, std::memory_order_acq_rel);
+      m_event.Set();
+    }
+
+    void Invalidate()
+    {
+      m_valid.store(false, std::memory_order_release);
+      m_generation.fetch_add(1, std::memory_order_acq_rel);
+      m_event.Set();
+    }
+
+  private:
+    CEvent m_event;
+    std::atomic<Generation> m_generation{1};
+    std::atomic_bool m_valid{true};
+  };
+
+  using DataReadinessHandle = std::shared_ptr<DataReadiness>;
+
   enum class DataStatus
   {
     ACCEPTED,
@@ -75,6 +126,8 @@ public:
   {
     DataStatus status{DataStatus::WOULD_BLOCK};
     unsigned int frames{0};
+
+    DataReadiness::Generation readinessGeneration{0};
   };
 
 public:
@@ -109,6 +162,14 @@ public:
                                 unsigned int offset,
                                 unsigned int frames,
                                 ExtData* extData) = 0;
+
+  /*!
+   * \brief Return lifetime-safe readiness for bounded submission.
+   *
+   * Readiness means only that a retry may now be useful.
+   * It does not authorize playback output.
+   */
+  virtual DataReadinessHandle GetDataReadiness() = 0;
 
   /**
    * Returns the time in seconds that it will take

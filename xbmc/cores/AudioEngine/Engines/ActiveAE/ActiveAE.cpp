@@ -2215,6 +2215,10 @@ bool CActiveAE::RunStages()
         (*it)->m_processingSamples.push_back(buffer);
         (*it)->m_streamPort->SendInMessage(CActiveAEDataProtocol::STREAMBUFFER, &buffer, sizeof(CSampleBuffer*));
         (*it)->IncFreeBuffers();
+
+        // STREAMBUFFER is now materially available to the stream.
+        (*it)->NotifyDataReadiness();
+
         time += buftime;
       }
     }

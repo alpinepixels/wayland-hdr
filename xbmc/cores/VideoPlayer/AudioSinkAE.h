@@ -44,7 +44,19 @@ public:
   void Destroy(bool finish);
   AudioTransportResult SubmitPackets(
       const DVDAudioFrame& audioframe,
-      const CPlaybackOutputAdmission::Admission& outputAdmission);
+      const CPlaybackOutputAdmission::Admission& outputAdmission,
+      AudioTransportWaitState* waitState);
+
+  CEvent& GetTransportCancellationEvent() noexcept
+  {
+    return m_transportCancellation.Event();
+  }
+
+  [[nodiscard]] bool IsTransportCancelled(
+      CAudioTransportCancellation::Generation generation) const noexcept
+  {
+    return m_transportCancellation.IsCancelled(generation);
+  }
   double GetPlayingPts();
   double GetCacheTime();
   double GetCacheTotal(); // returns total time a stream can buffer

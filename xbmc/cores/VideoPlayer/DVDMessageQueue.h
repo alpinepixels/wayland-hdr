@@ -44,6 +44,15 @@ enum MsgQueueReturnCode
   MSGQ_OUT_OF_MEMORY = -4
 };
 
+enum class MsgQueueActivityResult
+{
+  MESSAGE,
+  EXTERNAL_EVENT_1,
+  EXTERNAL_EVENT_2,
+  ABORT,
+  NOT_INITIALIZED,
+};
+
 #define MSGQ_IS_ERROR(c)    (c < 0)
 
 class CDVDMessageQueue
@@ -73,6 +82,17 @@ public:
     int priority = 0;
     return Get(pMsg, timeout, priority);
   }
+
+  /*!
+   * \brief Wait for an eligible message or external activity.
+   *
+   * The queue's manual-reset event remains private; Reset and waiter
+   * registration remain coordinated under m_section.
+   */
+  MsgQueueActivityResult WaitForActivity(
+      int priority,
+      CEvent& externalEvent1,
+      CEvent& externalEvent2);
 
   int GetDataSize() const
   {

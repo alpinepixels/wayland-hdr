@@ -94,9 +94,14 @@ void CAudioSinkAE::Destroy(bool finish)
 
 AudioTransportResult CAudioSinkAE::SubmitPackets(
     const DVDAudioFrame& audioframe,
-    const CPlaybackOutputAdmission::Admission& outputAdmission)
+    const CPlaybackOutputAdmission::Admission& outputAdmission,
+    AudioTransportWaitState* waitState)
 {
-  const auto cancellationGeneration = m_transportCancellation.Capture();
+  if (waitState)
+    waitState->Reset();
+
+  const auto cancellationGeneration =
+      m_transportCancellation.Capture();
 
   std::unique_lock lock(m_critSection);
 
@@ -163,6 +168,9 @@ AudioTransportResult CAudioSinkAE::SubmitPackets(
    * TryAddData may consume buffers that are already available, but it may
    * not wait for a future STREAMBUFFER notification.
    */
+  const auto readiness =
+      m_pAudioStream->GetDataReadiness();
+
   const IAEStream::DataResult aeResult =
       m_pAudioStream->TryAddData(
           audioframe.data,
@@ -172,11 +180,37 @@ AudioTransportResult CAudioSinkAE::SubmitPackets(
 
   const bool cancelled = outputCancelled();
 
-  const AudioTransportResult result =
+  AudioTransportResult result =
       ClassifyAudioTransportResult(
           cancelled,
           requested,
           aeResult);
+
+  if ((result.status == AudioTransportStatus::PARTIAL ||
+       result.status == AudioTransportStatus::WOULD_BLOCK) &&
+      !readiness)
+  {
+    CLog::Log(
+        LOGERROR,
+        "AUDIOTRANSPORT sequence={} generation={} status={} "
+        "action=contain reason=missing-readiness",
+        audioframe.packetIdentity.packetSequence,
+        audioframe.packetIdentity.timelineGeneration,
+        AudioTransportStatusName(result.status));
+
+    result.status = AudioTransportStatus::ERROR;
+  }
+
+  if (waitState &&
+      (result.status == AudioTransportStatus::PARTIAL ||
+       result.status == AudioTransportStatus::WOULD_BLOCK))
+  {
+    waitState->readiness = readiness;
+    waitState->readinessGeneration =
+        aeResult.readinessGeneration;
+    waitState->cancellationGeneration =
+        cancellationGeneration;
+  }
 
   CLog::Log(
       LOGDEBUG,

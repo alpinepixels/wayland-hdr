@@ -221,6 +221,104 @@ MsgQueueReturnCode CDVDMessageQueue::Get(std::shared_ptr<CDVDMsg>& pMsg,
   return (MsgQueueReturnCode)ret;
 }
 
+MsgQueueActivityResult CDVDMessageQueue::WaitForActivity(
+    int priority,
+    CEvent& externalEvent1,
+    CEvent& externalEvent2)
+{
+  std::unique_lock lock(m_section);
+
+  for (;;)
+  {
+    if (!m_bInitialized)
+      return MsgQueueActivityResult::NOT_INITIALIZED;
+
+    if (m_bAbortRequest)
+      return MsgQueueActivityResult::ABORT;
+
+    std::list<DVDMessageListItem>& msgs =
+        (priority > 0 || !m_prioMessages.empty())
+            ? m_prioMessages
+            : m_messages;
+
+    if (!msgs.empty() &&
+        (msgs.back().priority >= priority || m_drain))
+    {
+      return MsgQueueActivityResult::MESSAGE;
+    }
+
+    /*
+     * Put()/Abort() also require m_section.
+     *
+     * Reset the manual queue event before releasing that lock and construct
+     * the CEventGroup while still protected. This preserves queue wake
+     * ordering while CEventGroup protects set-before-wait external edges.
+     */
+    m_hEvent.Reset();
+
+    CEvent* signaledEvent = nullptr;
+
+    {
+      XbmcThreads::CEventGroup activity{
+          &m_hEvent,
+          &externalEvent1,
+          &externalEvent2};
+
+      lock.unlock();
+      signaledEvent = activity.wait();
+      lock.lock();
+    }
+
+    /*
+     * Lifecycle/control always outranks transport readiness.
+     */
+    if (m_bAbortRequest)
+      return MsgQueueActivityResult::ABORT;
+
+    std::list<DVDMessageListItem>& awakenedMsgs =
+        (priority > 0 || !m_prioMessages.empty())
+            ? m_prioMessages
+            : m_messages;
+
+    if (!awakenedMsgs.empty() &&
+        (awakenedMsgs.back().priority >= priority || m_drain))
+    {
+      return MsgQueueActivityResult::MESSAGE;
+    }
+
+    /*
+     * Cancellation outranks ordinary readiness if both occurred.
+     */
+    if (signaledEvent == &externalEvent2)
+      return MsgQueueActivityResult::EXTERNAL_EVENT_2;
+
+    if (externalEvent2.Signaled())
+    {
+      externalEvent2.Wait(
+          std::chrono::milliseconds::zero());
+
+      return MsgQueueActivityResult::EXTERNAL_EVENT_2;
+    }
+
+    if (signaledEvent == &externalEvent1)
+      return MsgQueueActivityResult::EXTERNAL_EVENT_1;
+
+    if (externalEvent1.Signaled())
+    {
+      externalEvent1.Wait(
+          std::chrono::milliseconds::zero());
+
+      return MsgQueueActivityResult::EXTERNAL_EVENT_1;
+    }
+
+    /*
+     * m_hEvent may have been signaled by an ineligible low-priority queue
+     * message. Loop without transport retry and without a timer.
+     */
+  }
+}
+
+
 void CDVDMessageQueue::UpdateTimeFront()
 {
   if (!m_messages.empty())

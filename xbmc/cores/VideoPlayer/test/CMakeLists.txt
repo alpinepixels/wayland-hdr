@@ -1,6 +1,8 @@
 set(SOURCES TestAudioFrameAdmission.cpp
             TestAudioTransportCancellation.cpp
             TestAudioTransport.cpp
+            TestAudioDataReadiness.cpp
+            TestDVDMessageQueueActivity.cpp
             TestAudioPacketIdentity.cpp
             TestAudioPacketProvenance.cpp
             TestDVDAudioCodecFFmpeg.cpp

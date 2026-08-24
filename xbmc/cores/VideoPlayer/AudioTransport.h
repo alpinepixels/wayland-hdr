@@ -23,6 +23,25 @@ struct AudioTransportResult
   unsigned int acceptedFrames{0};
 };
 
+struct AudioTransportWaitState
+{
+  IAEStream::DataReadinessHandle readiness;
+  IAEStream::DataReadiness::Generation readinessGeneration{0};
+  uint64_t cancellationGeneration{0};
+
+  void Reset() noexcept
+  {
+    readiness.reset();
+    readinessGeneration = 0;
+    cancellationGeneration = 0;
+  }
+
+  explicit operator bool() const noexcept
+  {
+    return static_cast<bool>(readiness);
+  }
+};
+
 [[nodiscard]] constexpr AudioTransportResult ClassifyAudioTransportResult(
     bool revoked,
     unsigned int requestedFrames,

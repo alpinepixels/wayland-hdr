@@ -165,7 +165,9 @@ protected:
   void OnExit() override;
   void Process() override;
 
-  VideoPlayerAudioOutputResult ProcessDecoderOutput(DVDAudioFrame &audioframe);
+  VideoPlayerAudioOutputResult ProcessDecoderOutput(
+      DVDAudioFrame& audioframe,
+      AudioTransportWaitState* transportWaitState);
   bool AdmitDecodedAudioFrame(DVDAudioFrame& audioframe);
   bool RevalidatePendingDecodedAudioFrame(DVDAudioFrame& audioframe);
   void ResetAudioFrameAdmissionDiagnostics() noexcept;

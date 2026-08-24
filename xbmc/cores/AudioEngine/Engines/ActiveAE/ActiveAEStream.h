@@ -17,6 +17,7 @@
 
 #include <atomic>
 #include <deque>
+#include <memory>
 
 namespace ActiveAE
 {
@@ -137,13 +138,14 @@ protected:
   friend class CActiveAE;
   friend class CEngineStats;
   CActiveAEStream(AEAudioFormat *format, unsigned int streamid, CActiveAE *ae);
-  ~CActiveAEStream() override = default;
+  ~CActiveAEStream() override;
   void FadingFinished();
   void IncFreeBuffers();
   void DecFreeBuffers();
   void ResetFreeBuffers();
   void InitRemapper();
   void RemapBuffer();
+  void NotifyDataReadiness();
 
   IAEStream::DataResult AddDataInternal(const uint8_t* const* data,
                                         unsigned int offset,
@@ -164,6 +166,7 @@ public:
                         unsigned int offset,
                         unsigned int frames,
                         ExtData* extData) override;
+  DataReadinessHandle GetDataReadiness() override;
   double GetDelay() override;
   CAESyncInfo GetSyncInfo() override;
   bool IsBuffering() override;
@@ -234,6 +237,11 @@ protected:
   std::unique_ptr<CActiveAEStreamBuffers> m_processingBuffers;
   std::deque<CSampleBuffer*> m_processingSamples;
   std::unique_ptr<CActiveAEDataProtocol> m_streamPort;
+
+  // Shared independently of the stream object's physical lifetime.
+  IAEStream::DataReadinessHandle m_dataReadiness{
+      std::make_shared<IAEStream::DataReadiness>()};
+
   CEvent m_inMsgEvent;
   bool m_drain;
   bool m_paused;

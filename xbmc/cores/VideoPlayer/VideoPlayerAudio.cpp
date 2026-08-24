@@ -256,10 +256,146 @@ void CVideoPlayerAudio::Process()
   m_disconAdjustCounter = 0;
 
   bool onlyPrioMsgs = false;
-  bool transportBackpressure = false;
+  AudioTransportWaitState transportWaitState;
+
+  const auto discardPendingTransportFrame =
+      [&audioframe, &transportWaitState]()
+  {
+    audioframe.nb_frames = 0;
+    audioframe.framesOut = 0;
+    audioframe.ResetPacketIdentity();
+    transportWaitState.Reset();
+  };
 
   while (!m_bStop)
   {
+    if (transportWaitState &&
+        (audioframe.nb_frames == 0 ||
+         audioframe.framesOut >= audioframe.nb_frames))
+    {
+      transportWaitState.Reset();
+    }
+
+    /*
+     * A3 readiness wait occurs outside PlaybackOutputAdmission.
+     *
+     * Wake:
+     *   priority/control queue work
+     *   ActiveAE capacity readiness
+     *   transport cancellation
+     *   queue abort
+     */
+    if (transportWaitState)
+    {
+      for (;;)
+      {
+        if (m_audioSink.IsTransportCancelled(
+                transportWaitState.cancellationGeneration))
+        {
+          CLog::Log(
+              LOGDEBUG,
+              "AUDIOTRANSPORT wait sequence={} generation={} "
+              "action=discard reason=cancelled",
+              audioframe.packetIdentity.packetSequence,
+              audioframe.packetIdentity.timelineGeneration);
+
+          discardPendingTransportFrame();
+          break;
+        }
+
+        if (!transportWaitState.readiness->IsValid())
+        {
+          CLog::Log(
+              LOGDEBUG,
+              "AUDIOTRANSPORT wait sequence={} generation={} "
+              "action=discard reason=readiness-invalid",
+              audioframe.packetIdentity.packetSequence,
+              audioframe.packetIdentity.timelineGeneration);
+
+          discardPendingTransportFrame();
+          break;
+        }
+
+        /*
+         * Generation closes the TryAddData -> waiter-registration race.
+         */
+        if (transportWaitState.readiness->Changed(
+                transportWaitState.readinessGeneration))
+        {
+          transportWaitState.readiness->Event().Wait(
+              std::chrono::milliseconds::zero());
+
+          CLog::Log(
+              LOGDEBUG,
+              "AUDIOTRANSPORT wait sequence={} generation={} "
+              "action=retry reason=readiness-generation old={} new={}",
+              audioframe.packetIdentity.packetSequence,
+              audioframe.packetIdentity.timelineGeneration,
+              transportWaitState.readinessGeneration,
+              transportWaitState.readiness->Capture());
+
+          onlyPrioMsgs = true;
+          break;
+        }
+
+        /*
+         * Consume an old persistent readiness edge, then re-check its
+         * generation so a concurrent Notify cannot be lost.
+         */
+        if (transportWaitState.readiness->Event().Wait(
+                std::chrono::milliseconds::zero()) &&
+            transportWaitState.readiness->Changed(
+                transportWaitState.readinessGeneration))
+        {
+          onlyPrioMsgs = true;
+          break;
+        }
+
+        const MsgQueueActivityResult activity =
+            m_messageQueue.WaitForActivity(
+                1,
+                transportWaitState.readiness->Event(),
+                m_audioSink.GetTransportCancellationEvent());
+
+        if (activity == MsgQueueActivityResult::ABORT ||
+            activity == MsgQueueActivityResult::NOT_INITIALIZED)
+        {
+          return;
+        }
+
+        if (activity == MsgQueueActivityResult::MESSAGE)
+        {
+          onlyPrioMsgs = true;
+          break;
+        }
+
+        if (activity == MsgQueueActivityResult::EXTERNAL_EVENT_2)
+        {
+          if (m_audioSink.IsTransportCancelled(
+                  transportWaitState.cancellationGeneration))
+          {
+            discardPendingTransportFrame();
+            break;
+          }
+
+          // A stale event from an older cancellation generation is only wake.
+          continue;
+        }
+
+        if (activity == MsgQueueActivityResult::EXTERNAL_EVENT_1)
+        {
+          if (!transportWaitState.readiness->IsValid())
+          {
+            discardPendingTransportFrame();
+            break;
+          }
+
+          onlyPrioMsgs = true;
+          break;
+        }
+      }
+    }
+
     std::shared_ptr<CDVDMsg> pMsg;
     auto timeout = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::duration<double, std::ratio<1>>(m_audioSink.GetCacheTime()));
@@ -283,20 +419,14 @@ void CVideoPlayerAudio::Process()
     {
       priority = 1;
 
-      /*
-       * Preserve the legacy 1 ms retry cadence only as scheduler policy.
-       *
-       * Unlike the old CAudioSinkAE Sleep(1ms), this wait lives outside
-       * PlaybackOutputAdmission and the message queue can wake immediately
-       * for priority lifecycle/control work.
-       */
-      timeout = transportBackpressure ? 1ms : 0ms;
+      // Event-driven readiness selected the retry. Give an already queued
+      // lifecycle/control message one non-blocking first opportunity.
+      timeout = 0ms;
     }
 
     MsgQueueReturnCode ret = m_messageQueue.Get(pMsg, timeout, priority);
 
     onlyPrioMsgs = false;
-    transportBackpressure = false;
 
     if (MSGQ_IS_ERROR(ret))
     {
@@ -308,15 +438,13 @@ void CVideoPlayerAudio::Process()
     else if (ret == MSGQ_TIMEOUT)
     {
       const VideoPlayerAudioOutputResult outputResult =
-          ProcessDecoderOutput(audioframe);
+          ProcessDecoderOutput(
+              audioframe,
+              &transportWaitState);
 
       if (outputResult != VideoPlayerAudioOutputResult::IDLE)
       {
         onlyPrioMsgs = true;
-        transportBackpressure =
-            outputResult ==
-            VideoPlayerAudioOutputResult::BACKPRESSURE;
-
         continue;
       }
 
@@ -491,15 +619,12 @@ void CVideoPlayerAudio::Process()
         UpdatePlayerInfo();
 
         const VideoPlayerAudioOutputResult outputResult =
-            ProcessDecoderOutput(audioframe);
+            ProcessDecoderOutput(
+                audioframe,
+                &transportWaitState);
 
         if (outputResult != VideoPlayerAudioOutputResult::IDLE)
-        {
           onlyPrioMsgs = true;
-          transportBackpressure =
-              outputResult ==
-              VideoPlayerAudioOutputResult::BACKPRESSURE;
-        }
       }
     else if (pMsg->IsType(CDVDMsg::PLAYER_DISPLAY_RESET))
     {
@@ -513,8 +638,13 @@ void CVideoPlayerAudio::Process()
   }
 }
 
-VideoPlayerAudioOutputResult CVideoPlayerAudio::ProcessDecoderOutput(DVDAudioFrame &audioframe)
+VideoPlayerAudioOutputResult CVideoPlayerAudio::ProcessDecoderOutput(
+    DVDAudioFrame& audioframe,
+    AudioTransportWaitState* transportWaitState)
 {
+  if (transportWaitState)
+    transportWaitState->Reset();
+
   auto outputAdmission = m_outputAdmission.TryAdmit();
   if (!ApplyPlaybackOutputAdmission(outputAdmission, audioframe))
     return VideoPlayerAudioOutputResult::IDLE;
@@ -669,7 +799,10 @@ VideoPlayerAudioOutputResult CVideoPlayerAudio::ProcessDecoderOutput(DVDAudioFra
   }
 
   const AudioTransportResult transport =
-      m_audioSink.SubmitPackets(audioframe, outputAdmission);
+      m_audioSink.SubmitPackets(
+          audioframe,
+          outputAdmission,
+          transportWaitState);
 
   /*
    * Close() may publish CLOSED while the lower transport operation is

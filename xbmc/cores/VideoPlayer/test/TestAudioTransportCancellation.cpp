@@ -92,3 +92,38 @@ TEST(TestPlaybackOutputAdmissionAudioTransport,
   closer.join();
   EXPECT_FALSE(admission.TryAdmit());
 }
+
+
+TEST(TestAudioTransportCancellation, CancellationSignalsWaitEvent)
+{
+  CAudioTransportCancellation cancellation;
+
+  const auto generation =
+      cancellation.Capture();
+
+  cancellation.Cancel();
+
+  EXPECT_TRUE(
+      cancellation.Event().Wait(
+          std::chrono::milliseconds::zero()));
+
+  EXPECT_TRUE(
+      cancellation.IsCancelled(generation));
+}
+
+TEST(TestAudioTransportCancellation, WakeEdgeAloneDoesNotRevokeGeneration)
+{
+  CAudioTransportCancellation cancellation;
+
+  const auto generation =
+      cancellation.Capture();
+
+  cancellation.Event().Set();
+
+  EXPECT_TRUE(
+      cancellation.Event().Wait(
+          std::chrono::milliseconds::zero()));
+
+  EXPECT_FALSE(
+      cancellation.IsCancelled(generation));
+}

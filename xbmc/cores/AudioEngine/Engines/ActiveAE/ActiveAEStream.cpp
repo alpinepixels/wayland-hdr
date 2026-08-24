@@ -52,6 +52,13 @@ CActiveAEStream::CActiveAEStream(AEAudioFormat* format, unsigned int streamid, C
   m_clockSpeed = 1.0;
 }
 
+CActiveAEStream::~CActiveAEStream()
+{
+  if (m_dataReadiness)
+    m_dataReadiness->Invalidate();
+}
+
+
 void CActiveAEStream::IncFreeBuffers()
 {
   std::unique_lock lock(m_streamLock);
@@ -69,6 +76,13 @@ void CActiveAEStream::ResetFreeBuffers()
   std::unique_lock lock(m_streamLock);
   m_streamFreeBuffers = 0;
 }
+
+void CActiveAEStream::NotifyDataReadiness()
+{
+  if (m_dataReadiness)
+    m_dataReadiness->Notify();
+}
+
 
 void CActiveAEStream::InitRemapper()
 {
@@ -231,7 +245,26 @@ IAEStream::DataResult CActiveAEStream::TryAddData(const uint8_t* const* data,
                                                   unsigned int frames,
                                                   ExtData* extData)
 {
-  return AddDataInternal(data, offset, frames, extData, false);
+  const auto readinessGeneration =
+      m_dataReadiness ? m_dataReadiness->Capture() : 0;
+
+  auto result =
+      AddDataInternal(
+          data,
+          offset,
+          frames,
+          extData,
+          false);
+
+  result.readinessGeneration =
+      readinessGeneration;
+
+  return result;
+}
+
+IAEStream::DataReadinessHandle CActiveAEStream::GetDataReadiness()
+{
+  return m_dataReadiness;
 }
 
 IAEStream::DataResult CActiveAEStream::AddDataInternal(
@@ -495,6 +528,7 @@ void CActiveAEStream::Flush()
     m_activeAE->FlushStream(this);
     m_streamIsFlushed = true;
   }
+  NotifyDataReadiness();
 }
 
 float CActiveAEStream::GetAmplification()

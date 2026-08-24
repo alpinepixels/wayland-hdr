@@ -3,6 +3,8 @@
  *  SPDX-License-Identifier: GPL-2.0-or-later
  */
 #pragma once
+
+#include "threads/Event.h"
 #include <atomic>
 #include <cstdint>
 
@@ -21,11 +23,18 @@ public:
     return m_generation.load(std::memory_order_acquire) != generation;
   }
 
-  void Cancel() noexcept
+  void Cancel()
   {
     m_generation.fetch_add(1, std::memory_order_acq_rel);
+    m_event.Set();
+  }
+
+  CEvent& Event() noexcept
+  {
+    return m_event;
   }
 
 private:
   std::atomic<Generation> m_generation{1};
+  CEvent m_event;
 };
