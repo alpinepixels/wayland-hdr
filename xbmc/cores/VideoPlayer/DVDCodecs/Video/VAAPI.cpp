@@ -873,6 +873,28 @@ bool CDecoder::Open(AVCodecContext* avctx, AVCodecContext* mainctx, const enum A
     surfaceIds[i] = m_videoSurfaces.GetAtIndex(i);
   vaapiFramesCtx->surface_ids = surfaceIds;
   framesCtx->format = AV_PIX_FMT_VAAPI;
+  framesCtx->sw_format = AV_PIX_FMT_NONE;
+
+  // Publish the concrete decoded-resource representation through FFmpeg's
+  // generic hardware-frame contract. The VA fourcc remains VA transport
+  // evidence; kVaFormatTable performs the already-authoritative mapping to
+  // FFmpeg's resource-format vocabulary.
+  for (const auto& formatEntry : kVaFormatTable)
+  {
+    if (formatEntry.vaFourcc == static_cast<uint32_t>(m_vaapiConfig.pixelFormat))
+    {
+      framesCtx->sw_format = formatEntry.pixFmt;
+      break;
+    }
+  }
+
+  if (framesCtx->sw_format == AV_PIX_FMT_NONE)
+  {
+    CLog::Log(LOGWARNING,
+              "VAAPI: no FFmpeg resource format for selected surface fourcc={}",
+              m_vaapiConfig.pixelFormat);
+  }
+
   framesCtx->width  = avctx->coded_width;
   framesCtx->height = avctx->coded_height;
 
@@ -974,6 +996,23 @@ int CDecoder::FFGetBuffer(AVCodecContext *avctx, AVFrame *pic, int flags)
   }
 
   va->m_getBufferError = 0;
+
+  // avcodec_default_get_buffer2() normally propagates hw_frames_ctx when it
+  // allocates a hardware frame. This VAAPI path supplies its own get_buffer2,
+  // so preserve the same FFmpeg contract explicitly for the exact frame.
+  if (avctx->hw_frames_ctx != nullptr)
+  {
+    av_buffer_unref(&pic->hw_frames_ctx);
+    pic->hw_frames_ctx = av_buffer_ref(avctx->hw_frames_ctx);
+
+    if (pic->hw_frames_ctx == nullptr)
+    {
+      CLog::Log(LOGERROR,
+                "VAAPI::FFGetBuffer - failed to retain hardware-frame context");
+      va->m_videoSurfaces.ClearReference(surf);
+      return -1;
+    }
+  }
 
   pic->data[1] = pic->data[2] = NULL;
   pic->data[0] = (uint8_t*)(uintptr_t)surf;

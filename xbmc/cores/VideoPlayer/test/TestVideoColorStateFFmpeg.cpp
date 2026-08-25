@@ -1930,3 +1930,32 @@ TEST(TestVideoColorStateFFmpeg, P012PackingAgreesWithDescriptorComponentShift)
   EXPECT_EQ(state.layout.packing.alignment,
             KODI::VIDEO::VideoSamplePacking::MSB_ALIGNED);
 }
+
+
+TEST(TestVideoColorStateFFmpeg, OpaqueHardwareFrameUsesProducerHwFramesResourceFormat)
+{
+  AVFrame frame{};
+  frame.format = AV_PIX_FMT_VAAPI;
+
+  AVCodecContext codecContext{};
+  codecContext.sw_pix_fmt = AV_PIX_FMT_YUV420P10LE;
+
+  AVBufferRef* framesRef = av_buffer_allocz(sizeof(AVHWFramesContext));
+  ASSERT_NE(framesRef, nullptr);
+
+  auto* framesContext = reinterpret_cast<AVHWFramesContext*>(framesRef->data);
+  framesContext->format = AV_PIX_FMT_VAAPI;
+  framesContext->sw_format = AV_PIX_FMT_P010;
+  frame.hw_frames_ctx = framesRef;
+
+  // The concrete producer resource beats the codec's software fallback.
+  EXPECT_EQ(KODI::VIDEO::ResolveNormalizedResourceFormat(frame, codecContext),
+            AV_PIX_FMT_P010);
+
+  // Preserve the existing explicit-producer override contract.
+  EXPECT_EQ(KODI::VIDEO::ResolveNormalizedResourceFormat(
+                frame, codecContext, AV_PIX_FMT_NV12),
+            AV_PIX_FMT_NV12);
+
+  av_buffer_unref(&frame.hw_frames_ctx);
+}

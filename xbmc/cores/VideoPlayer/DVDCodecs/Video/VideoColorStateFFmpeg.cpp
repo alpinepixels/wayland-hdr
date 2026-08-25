@@ -767,6 +767,20 @@ AVPixelFormat ResolveNormalizedResourceFormat(const AVFrame& frame,
   if (isResourceFormat(decoderProvidedFormat))
     return decoderProvidedFormat;
 
+  // An opaque hardware AVFrame can carry the producer's concrete decoded
+  // resource format through the standard FFmpeg hardware-frame contract.
+  // This is producer/resource evidence, not VAAPI or renderer authority.
+  // Prefer it to codec sw_pix_fmt, which describes the codec's software
+  // fallback representation and need not match the hardware resource.
+  if (frame.hw_frames_ctx != nullptr && frame.hw_frames_ctx->data != nullptr)
+  {
+    const auto* framesContext =
+        reinterpret_cast<const AVHWFramesContext*>(frame.hw_frames_ctx->data);
+
+    if (isResourceFormat(framesContext->sw_format))
+      return framesContext->sw_format;
+  }
+
   if (isResourceFormat(codecContext.sw_pix_fmt))
     return codecContext.sw_pix_fmt;
 
