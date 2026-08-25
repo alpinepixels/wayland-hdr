@@ -8,6 +8,7 @@
 
 #include "VideoPlayerVideo.h"
 #include "VideoOutputWaitPolicy.h"
+#include "VideoRenderers/RendererFallbackPolicy.h"
 
 #include "DVDCodecs/DVDCodecUtils.h"
 #include "DVDCodecs/DVDFactoryCodec.h"
@@ -874,12 +875,137 @@ void CVideoPlayerVideo::RequestPresentationRecovery()
   m_forceNextPicture = true;
 }
 
+CVideoPlayerVideo::RendererFallbackExecutionResult
+CVideoPlayerVideo::ConsumeRendererFallbackObservation()
+{
+  if (!m_pClock || !m_pVideoCodec)
+    return RendererFallbackExecutionResult::NONE;
+
+  const uint64_t currentTimelineGeneration =
+      m_pClock->GetTimelineGeneration();
+
+  const auto observation =
+      m_renderManager.GetFrameRealizationFailureObservation(
+          currentTimelineGeneration,
+          m_lastRendererFallbackObservationSerial);
+
+  if (!observation)
+    return RendererFallbackExecutionResult::NONE;
+
+  // Mark the exact event observed before classification or any side effect.
+  // Re-entry cannot consume this same realization-failure event again.
+  m_lastRendererFallbackObservationSerial = observation->serial;
+
+  const RendererFallbackPolicyInput input{
+      observation->routeFailure,
+      observation->routeKind,
+      observation->resourceRole,
+      observation->sourceLayoutKind,
+      observation->resourceRequirement};
+
+  const RendererFallbackPolicyAction action =
+      ClassifyRendererFallbackPolicy(input);
+
+  CLog::Log(
+      LOGWARNING,
+      "RENDERER-FALLBACK observed serial={} timeline={} "
+      "identity={}:{}:{} routeFailure={} routeKind={} "
+      "resourceRole={} sourceLayout={} requirement={} action={}",
+      observation->serial,
+      currentTimelineGeneration,
+      observation->identity.epoch,
+      observation->identity.sequence,
+      observation->identity.timelineGeneration,
+      static_cast<int>(observation->routeFailure),
+      static_cast<int>(observation->routeKind),
+      static_cast<int>(observation->resourceRole),
+      static_cast<int>(observation->sourceLayoutKind),
+      static_cast<int>(observation->resourceRequirement),
+      static_cast<int>(action));
+
+  // B3-D wires only the first execution path proven by the audit:
+  //
+  //   REQUEST_LOWER_DECODE_RESOURCE
+  //       -> generic codec preparation request
+  //       -> existing VideoPlayer decoder-reopen/replay lifecycle.
+  //
+  // Other B3-C actions remain observable but deliberately unwired until
+  // their ownership-safe execution mechanisms are separately proven.
+  if (action !=
+      RendererFallbackPolicyAction::REQUEST_LOWER_DECODE_RESOURCE)
+  {
+    CLog::Log(
+        LOGDEBUG,
+        "RENDERER-FALLBACK execution deferred serial={} action={}",
+        observation->serial,
+        static_cast<int>(action));
+
+    return RendererFallbackExecutionResult::NONE;
+  }
+
+  if (!m_pVideoCodec->RequestLowerResourceDecodeRoute())
+  {
+    CLog::Log(
+        LOGERROR,
+        "RENDERER-FALLBACK lower-resource request rejected "
+        "serial={} timeline={} identity={}:{}:{}; "
+        "containing playback rather than reusing failed route",
+        observation->serial,
+        currentTimelineGeneration,
+        observation->identity.epoch,
+        observation->identity.sequence,
+        observation->identity.timelineGeneration);
+
+    // Existing VideoPlayer fail-closed authority. Do not keep decoding
+    // through the route that the classifier already rejected.
+    m_messageParent.Put(
+        std::make_shared<CDVDMsg>(CDVDMsg::PLAYER_ABORT));
+    StopThread();
+
+    return RendererFallbackExecutionResult::CONTAINED;
+  }
+
+  CLog::Log(
+      LOGWARNING,
+      "RENDERER-FALLBACK lower-resource request accepted "
+      "serial={} timeline={} identity={}:{}:{} "
+      "action=decoder-reopen",
+      observation->serial,
+      currentTimelineGeneration,
+      observation->identity.epoch,
+      observation->identity.sequence,
+      observation->identity.timelineGeneration);
+
+  return RendererFallbackExecutionResult::DECODER_REOPEN;
+}
+
 bool CVideoPlayerVideo::ProcessDecoderOutput(double &frametime, double &pts)
 {
+  // A realization failure belongs to a previously submitted presentation.
+  // Consume its exact policy evidence on the VideoPlayer video thread before
+  // asking the current decoded-resource route for another picture.
+  const RendererFallbackExecutionResult rendererFallbackResult =
+      ConsumeRendererFallbackObservation();
+
+  if (rendererFallbackResult ==
+      RendererFallbackExecutionResult::CONTAINED)
+  {
+    m_decodePicture.Reset();
+    return false;
+  }
+
+  const bool rendererFallbackRequestsDecoderReopen =
+      rendererFallbackResult ==
+      RendererFallbackExecutionResult::DECODER_REOPEN;
+
   // Decode into a fresh production object. m_picture remains the retained
   // presentation candidate while OutputPicture retries or repeats a still frame.
   m_decodePicture.Reset();
-  CDVDVideoCodec::VCReturn decoderState = m_pVideoCodec->GetPicture(&m_decodePicture);
+
+  CDVDVideoCodec::VCReturn decoderState{CDVDVideoCodec::VC_NONE};
+
+  if (!rendererFallbackRequestsDecoderReopen)
+    decoderState = m_pVideoCodec->GetPicture(&m_decodePicture);
 
   if (m_syncState != IDVDStreamPlayer::SYNC_INSYNC || m_outputSate == OUTPUT_AGAIN ||
       decoderState != CDVDVideoCodec::VC_BUFFER)
@@ -966,15 +1092,21 @@ bool CVideoPlayerVideo::ProcessDecoderOutput(double &frametime, double &pts)
     return false;
   }
 
-  if (decoderState == CDVDVideoCodec::VC_REOPEN)
+  if (decoderState == CDVDVideoCodec::VC_REOPEN ||
+      rendererFallbackRequestsDecoderReopen)
   {
     const bool hasRecoveryBoundary = m_recovery.HasRecoveryBoundary();
 
-    CLog::Log(LOGWARNING,
-              "VIDEORECOVERY begin VC_REOPEN epoch={} replayPackets={} recoveryBoundary={}",
-              m_pictureEpoch,
-              m_recovery.PacketCount(),
-              hasRecoveryBoundary);
+    CLog::Log(
+        LOGWARNING,
+        "VIDEORECOVERY begin decoder-reopen trigger={} "
+        "epoch={} replayPackets={} recoveryBoundary={}",
+        rendererFallbackRequestsDecoderReopen
+            ? "renderer-fallback"
+            : "codec",
+        m_pictureEpoch,
+        m_recovery.PacketCount(),
+        hasRecoveryBoundary);
 
     if (hasRecoveryBoundary)
     {

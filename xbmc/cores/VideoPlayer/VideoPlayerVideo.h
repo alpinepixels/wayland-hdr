@@ -277,9 +277,18 @@ protected:
     INVALIDATE,
   };
 
+  enum class RendererFallbackExecutionResult
+  {
+    NONE,
+    DECODER_REOPEN,
+    CONTAINED,
+  };
+
   bool ProcessDecoderOutput(double &frametime, double &pts);
   void StartNewDecoderGeneration(DecoderGenerationReason reason, LastFramePolicy lastFramePolicy);
   void RequestPresentationRecovery();
+  [[nodiscard]] RendererFallbackExecutionResult
+  ConsumeRendererFallbackObservation();
   void UpdatePlayerInfo();
   void AbortOutput();
   void SendMessageBack(const std::shared_ptr<CDVDMsg>& pMsg, int priority = 0);
@@ -344,6 +353,12 @@ protected:
   KODI::VIDEO::VideoLifecycleTransitionReason m_contributorLifecycleReason{
       KODI::VIDEO::VideoLifecycleTransitionReason::UNKNOWN};
   uint64_t m_pictureSequence{0};
+
+  // RenderManager owns a process-lifetime monotonic realization-failure
+  // event serial. The consumer watermark stays monotonic as well;
+  // timeline validity is independently enforced by the observation getter.
+  uint64_t m_lastRendererFallbackObservationSerial{0};
+
   bool m_forceNextPicture{true};
   double m_recoveryBoundaryPts{DVD_NOPTS_VALUE};
 
