@@ -50,6 +50,25 @@ using KODI::VIDEO::LIBPLACEBO::RendererSlotShutdownStatus;
 
 namespace
 {
+// FS4-B3F runtime qualification only.
+//
+// Default-off, process-lifetime one-shot diagnostic. It does not alter
+// source truth, qualification policy, ownership, decoder state or the
+// renderer's normal failure transport. It only asks the real primary
+// external-resource realization boundary to report one exact import
+// failure through its existing pre-GPU retirement path.
+constexpr char B3F_PRIMARY_EXTERNAL_IMPORT_FAILURE_ENV[] =
+    "KODI_STAGE5_DIAGNOSTIC_FS4_B3F_FAIL_PRIMARY_EXTERNAL_IMPORT_ONCE";
+
+bool ConsumeB3FPrimaryExternalImportFailureDiagnostic() noexcept
+{
+  if (std::getenv(B3F_PRIMARY_EXTERNAL_IMPORT_FAILURE_ENV) == nullptr)
+    return false;
+
+  static std::atomic_bool consumed{false};
+  return !consumed.exchange(true, std::memory_order_relaxed);
+}
+
 bool DiagnosticFrozenOutputStopRenderEnabled()
 {
   static const bool enabled =
@@ -1207,6 +1226,42 @@ StandaloneTargetRealizationResult RealizeStandaloneTarget(
           RendererFrameRealizationFailureReason::UNSUPPORTED_SOURCE,
           RendererRouteFailureReason::IMPORT_ROUTE_UNAVAILABLE,
           RendererRealizationRouteKind::NONE,
+          RendererRealizationResourceRole::PRIMARY);
+    }
+
+    const auto diagnosticSourceLayout =
+        staged->picture->sourceColorState.layout.kind;
+
+    const bool diagnosticHardwareLikeSource =
+        diagnosticSourceLayout ==
+            KODI::VIDEO::VideoSourceLayoutKind::HARDWARE_PLANES ||
+        diagnosticSourceLayout ==
+            KODI::VIDEO::VideoSourceLayoutKind::PLATFORM_OPAQUE;
+
+    if (diagnosticHardwareLikeSource &&
+        selectedRoute == RendererRealizationRouteKind::EXTERNAL_RESOURCE &&
+        ConsumeB3FPrimaryExternalImportFailureDiagnostic())
+    {
+      constexpr auto diagnosticStatus =
+          KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::
+              EXTERNAL_TEXTURE_IMPORT_FAILED;
+
+      CLog::LogF(
+          LOGWARNING,
+          "FS4-B3F diagnostic injected primary external import failure "
+          "handle={} identity={}:{}:{} sourceLayout={} "
+          "route=EXTERNAL_RESOURCE role=PRIMARY "
+          "status=EXTERNAL_TEXTURE_IMPORT_FAILED",
+          handle.ToString(),
+          stagedIdentity.epoch,
+          stagedIdentity.sequence,
+          stagedIdentity.timelineGeneration,
+          static_cast<int>(diagnosticSourceLayout));
+
+      return retirePreGpuFailure(
+          RendererFrameRealizationFailureReason::IMPORT_FAILED,
+          ClassifyLibplaceboRouteFailure(diagnosticStatus),
+          selectedRoute,
           RendererRealizationResourceRole::PRIMARY);
     }
 
