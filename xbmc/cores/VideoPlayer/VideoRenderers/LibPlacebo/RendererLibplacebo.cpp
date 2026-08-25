@@ -400,6 +400,9 @@ struct CRendererLibplacebo::StandaloneGraph
   std::unique_ptr<CLibplaceboPresentationLayoutOwner> presentationLayoutOwner;
   uint64_t windowSurfaceGeneration{};
   std::optional<LibplaceboRenderSurfaceIdentity> renderSurface;
+  // Sticky only for an exceptional physical target-set replacement failure.
+  // Ordinary outstanding GPU/presenter work returns RETRY_LATER instead.
+  bool targetExtentSyncFailed{};
   std::unique_ptr<CSoftwareFrameImporter> softwareImporter;
   std::unique_ptr<CVaapiDmaBufExportAdapter> vaapiExporter;
   std::unique_ptr<CVaapiDmaBufFrameImporter> vaapiImporter;
@@ -1119,6 +1122,167 @@ void InvalidateStablePresentation(CRendererLibplacebo::StandaloneGraph& graph, c
                  ? previous->work.resource.primaryHandle->ToString()
                  : "none",
              previous->physical.physicalTargetId, previous->physical.allocationGeneration, reason);
+}
+
+
+enum class StandaloneTargetExtentSyncStatus
+{
+  READY,
+  RETRY_LATER,
+  FAILED,
+};
+
+StandaloneTargetExtentSyncStatus SynchronizeStandaloneTargetExtent(
+    CRendererLibplacebo::StandaloneGraph& graph,
+    const KODI::WINDOWING::WAYLAND::OpenGLRenderSurfaceLifetimeSnapshot& windowSurface,
+    const LibplaceboBackendSnapshot& backend)
+{
+  if (graph.targetExtentSyncFailed)
+    return StandaloneTargetExtentSyncStatus::FAILED;
+
+  if (!windowSurface.IsCurrent() || windowSurface.contextGeneration != graph.contextGeneration ||
+      backend.executionContext.contextGeneration != windowSurface.contextGeneration ||
+      windowSurface.pixelWidth == 0 || windowSurface.pixelHeight == 0 ||
+      !graph.targetProvider || !graph.target || !graph.isolatedTargets ||
+      !graph.completionProvider)
+  {
+    return StandaloneTargetExtentSyncStatus::FAILED;
+  }
+
+  const uint32_t requestedWidth = static_cast<uint32_t>(windowSurface.pixelWidth);
+  const uint32_t requestedHeight = static_cast<uint32_t>(windowSurface.pixelHeight);
+  const auto& currentDescriptor = graph.target->Descriptor();
+
+  if (!currentDescriptor.IsStructurallyValid())
+  {
+    graph.targetExtentSyncFailed = true;
+    static_cast<void>(graph.outputPreparationRenderTargetProducer.RetirePhysicalLifetime());
+    CLog::LogF(LOGERROR,
+               "STANDALONE-LIBPLACEBO target-extent synchronization contained "
+               "reason=INVALID_SEED_TARGET");
+    return StandaloneTargetExtentSyncStatus::FAILED;
+  }
+
+  if (currentDescriptor.width == requestedWidth &&
+      currentDescriptor.height == requestedHeight)
+  {
+    return StandaloneTargetExtentSyncStatus::READY;
+  }
+
+  // The old physical target facts cannot remain authoritative while its exact
+  // replacement is pending.
+  static_cast<void>(graph.outputPreparationRenderTargetProducer.RetirePhysicalLifetime());
+
+  // Stable presentation belongs to the old physical target/surface pairing.
+  InvalidateStablePresentation(graph, "OUTPUT_SURFACE_EXTENT_RECONFIGURE");
+
+  // Stop every old-size target from being reserved again. Reconciliation uses
+  // only exact producer/presenter completion already owned by the renderer.
+  graph.isolatedTargets->RequestReleaseAll();
+
+  const auto completion = graph.MaintainCompletions();
+  const bool completionPending = graph.completionProvider->Snapshot().HasUnresolved();
+  const bool poolPending = graph.isolatedTargets->HasUnresolved();
+
+  if (completion.status !=
+          KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus::SUCCESS ||
+      completionPending || poolPending)
+  {
+    CLog::LogF(
+        LOGDEBUG,
+        "STANDALONE-LIBPLACEBO target-extent successor pending "
+        "old={}x{} new={}x{} surfaceGeneration={} completionStatus={} "
+        "completionPending={} poolPending={}",
+        currentDescriptor.width, currentDescriptor.height, requestedWidth, requestedHeight,
+        windowSurface.surfaceGeneration, static_cast<int>(completion.status),
+        completionPending, poolPending);
+    return StandaloneTargetExtentSyncStatus::RETRY_LATER;
+  }
+
+  // Allocate the successor first. No old physical object is destroyed unless
+  // a complete replacement already exists.
+  auto replacement = graph.targetProvider->Create(
+      backend, {backend.executionContext, requestedWidth, requestedHeight});
+
+  if (replacement.status != LibplaceboRenderTargetStatus::SUCCESS || !replacement.target)
+  {
+    CLog::LogF(LOGWARNING,
+               "STANDALONE-LIBPLACEBO target-extent successor allocation deferred "
+               "old={}x{} new={}x{} surfaceGeneration={} status={}",
+               currentDescriptor.width, currentDescriptor.height,
+               requestedWidth, requestedHeight, windowSurface.surfaceGeneration,
+               static_cast<int>(replacement.status));
+    return StandaloneTargetExtentSyncStatus::RETRY_LATER;
+  }
+
+  const uint32_t oldWidth = currentDescriptor.width;
+  const uint32_t oldHeight = currentDescriptor.height;
+  const uint64_t oldTargetGeneration = currentDescriptor.identity.targetGeneration;
+  const uint64_t newTargetGeneration =
+      replacement.target->Descriptor().identity.targetGeneration;
+
+  // Every pool entry is already FREE and has no outstanding use at this point.
+  // Retire the old physical allocations explicitly before replacing the pool:
+  // a fresh pool is required because FREE entries retain their target objects.
+  const bool oldPoolRetired = graph.isolatedTargets->RetireAll(
+      [&graph, &backend](KODI::VIDEO::LIBPLACEBO::LibplaceboRenderTargetResource& target)
+      { return graph.targetProvider->Retire(target, backend); });
+
+  if (!oldPoolRetired)
+  {
+    const auto replacementCleanup =
+        graph.targetProvider->Retire(*replacement.target, backend);
+    graph.targetExtentSyncFailed = true;
+
+    CLog::LogF(
+        LOGERROR,
+        "STANDALONE-LIBPLACEBO target-extent synchronization contained "
+        "reason=OLD_POOL_RETIRE_FAILED old={}x{} new={}x{} "
+        "surfaceGeneration={} replacementCleanup={}",
+        oldWidth, oldHeight, requestedWidth, requestedHeight,
+        windowSurface.surfaceGeneration, static_cast<int>(replacementCleanup));
+
+    return StandaloneTargetExtentSyncStatus::FAILED;
+  }
+
+  // Old pool resources were explicitly retired, so destroying the bookkeeping
+  // object is now safe and prevents old-size FREE targets from being reused.
+  graph.isolatedTargets =
+      std::make_unique<KODI::VIDEO::LIBPLACEBO::CLibplaceboIsolatedTargetPool>(
+          STANDALONE_TARGET_POOL_CAPACITY);
+
+  const auto seedRetirement = graph.targetProvider->Retire(*graph.target, backend);
+  if (seedRetirement != LibplaceboRenderTargetStatus::SUCCESS)
+  {
+    const auto replacementCleanup =
+        graph.targetProvider->Retire(*replacement.target, backend);
+    graph.targetExtentSyncFailed = true;
+
+    CLog::LogF(
+        LOGERROR,
+        "STANDALONE-LIBPLACEBO target-extent synchronization contained "
+        "reason=SEED_TARGET_RETIRE_FAILED old={}x{} new={}x{} "
+        "surfaceGeneration={} seedRetirement={} replacementCleanup={}",
+        oldWidth, oldHeight, requestedWidth, requestedHeight,
+        windowSurface.surfaceGeneration, static_cast<int>(seedRetirement),
+        static_cast<int>(replacementCleanup));
+
+    return StandaloneTargetExtentSyncStatus::FAILED;
+  }
+
+  // The old seed has now been explicitly retired. Move ownership to the exact
+  // physical successor; source/crop/destination semantics are unchanged.
+  graph.target = std::move(replacement.target);
+
+  CLog::LogF(
+      LOGINFO,
+      "STANDALONE-LIBPLACEBO target-extent successor committed "
+      "old={}x{} new={}x{} surfaceGeneration={} "
+      "oldTargetGeneration={} newTargetGeneration={}",
+      oldWidth, oldHeight, requestedWidth, requestedHeight,
+      windowSurface.surfaceGeneration, oldTargetGeneration, newTargetGeneration);
+
+  return StandaloneTargetExtentSyncStatus::READY;
 }
 
 StandaloneTargetRealizationResult RealizeStandaloneTarget(
@@ -1919,9 +2083,15 @@ bool CRendererLibplacebo::PrepareStandaloneGraph()
   if (!backendContext)
     return false;
 
-  const CSizeInt extent = windowSystem->GetAttachedBufferSize();
-  if (extent.Width() <= 0 || extent.Height() <= 0)
+  // Physical target storage follows the published OpenGL render-surface
+  // lifetime. GetAttachedBufferSize() is observation of the last Wayland
+  // attachment and may lag a fractional-scale resize.
+  const auto renderSurface = windowSystem->GetOpenGLRenderSurfaceLifetimeSnapshot();
+  if (!renderSurface.IsCurrent() || renderSurface.contextGeneration != context.generation ||
+      renderSurface.pixelWidth == 0 || renderSurface.pixelHeight == 0)
+  {
     return false;
+  }
 
   auto graph = std::make_shared<StandaloneGraph>();
   graph->windowSystem = windowSystem;
@@ -1966,8 +2136,9 @@ bool CRendererLibplacebo::PrepareStandaloneGraph()
   graph->slots = std::make_unique<CLibplaceboRendererSlots>(NUM_BUFFERS);
   graph->targetProvider = std::make_unique<COpenGLLibplaceboRenderTargetProvider>();
   auto target = graph->targetProvider->Create(
-      snapshot, {snapshot.executionContext, static_cast<uint32_t>(extent.Width()),
-                 static_cast<uint32_t>(extent.Height())});
+      snapshot,
+      {snapshot.executionContext, static_cast<uint32_t>(renderSurface.pixelWidth),
+       static_cast<uint32_t>(renderSurface.pixelHeight)});
   if (target.status != LibplaceboRenderTargetStatus::SUCCESS || !target.target)
   {
     discard();
@@ -2393,6 +2564,26 @@ void CRendererLibplacebo::PrepareQualifiedOutputRenderTarget(const RenderFrameHa
   }
 
   CStandaloneOpenGLInvocationStateGuard glInvocationState;
+
+  const auto windowSurface =
+      m_graph->windowSystem->GetOpenGLRenderSurfaceLifetimeSnapshot();
+  const auto targetExtentSync =
+      SynchronizeStandaloneTargetExtent(*m_graph, windowSurface, backend);
+
+  if (targetExtentSync != StandaloneTargetExtentSyncStatus::READY)
+  {
+    static_cast<void>(
+        m_graph->outputPreparationRenderTargetProducer.RetirePhysicalLifetime());
+    CLog::LogF(
+        targetExtentSync == StandaloneTargetExtentSyncStatus::RETRY_LATER
+            ? LOGDEBUG
+            : LOGERROR,
+        "STANDALONE-LIBPLACEBO qualified target preparation blocked "
+        "reason=TARGET_EXTENT_SUCCESSOR status={} handle={}",
+        static_cast<int>(targetExtentSync), handle.ToString());
+    return;
+  }
+
   const auto completions = m_graph->MaintainCompletions();
   if (completions.status != KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus::SUCCESS)
   {
@@ -3136,6 +3327,27 @@ RendererFrameRealizationResult CRendererLibplacebo::RenderUpdate(
   // context. The operation purges libplacebo-private temporal/FBO caches and
   // has no RenderManager slot, target-pool, or presentation authority.
   m_graph->ConsumePeakDetectionTemporalReset();
+
+  const auto targetExtentSync =
+      SynchronizeStandaloneTargetExtent(*m_graph, windowSurface, backend);
+  if (targetExtentSync != StandaloneTargetExtentSyncStatus::READY)
+  {
+    CLog::LogF(
+        targetExtentSync == StandaloneTargetExtentSyncStatus::RETRY_LATER
+            ? LOGDEBUG
+            : LOGERROR,
+        "STANDALONE-LIBPLACEBO presentation blocked "
+        "reason=TARGET_EXTENT_SUCCESSOR status={} handle={} "
+        "surfaceGeneration={} extent={}x{}",
+        static_cast<int>(targetExtentSync), handle.ToString(),
+        windowSurface.surfaceGeneration,
+        windowSurface.pixelWidth, windowSurface.pixelHeight);
+
+    LogCadenceNoDraw(
+        KODI::VIDEO::PresentationCadenceNoDrawReason::SURFACE_UNAVAILABLE,
+        handle, handle2, authorization.identity);
+    return {};
+  }
 
   if (m_graph->windowSurfaceGeneration != windowSurface.surfaceGeneration)
   {
