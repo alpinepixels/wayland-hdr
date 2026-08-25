@@ -936,29 +936,80 @@ VideoPlayerAudioOutputResult CVideoPlayerAudio::ProcessDecoderOutput(
     return VideoPlayerAudioOutputResult::IDLE;
   }
 
-  // signal to our parent that we have initialized
-  if (m_syncState == IDVDStreamPlayer::SYNC_STARTING)
+  // A6_ZERO_DELAY_PRESENTATION_POLICY
+  //
+  // The first authorised bounded transport progress is sufficient for
+  // audio to report readiness to the parent.
+  //
+  // This does NOT directly start physical presentation:
+  //
+  //   SYNC_WAITSYNC
+  //       -> VideoPlayer A/V rendezvous
+  //       -> GENERAL_RESYNC
+  //       -> Resume()
+  //
+  if (m_syncState == IDVDStreamPlayer::SYNC_STARTING &&
+      framesOutput > 0)
   {
-    double cachetotal = m_audioSink.GetCacheTotal();
-    double cachetime = m_audioSink.GetCacheTime();
-    if (cachetime >= cachetotal * 0.75)
-    {
-      m_syncState = IDVDStreamPlayer::SYNC_WAITSYNC;
-      m_stalled = false;
-      SStartMsg msg;
-      msg.player = VideoPlayer_AUDIO;
-      msg.cachetotal = m_audioSink.GetMaxDelay() * DVD_TIME_BASE;
-      msg.cachetime = m_audioSink.GetDelay();
-      msg.timestamp = audioframe.hasTimestamp ? audioframe.pts : DVD_NOPTS_VALUE;
-      m_messageParent.Put(std::make_shared<CDVDMsgType<SStartMsg>>(CDVDMsg::PLAYER_STARTED, msg));
+    m_syncState =
+        IDVDStreamPlayer::SYNC_WAITSYNC;
 
-      m_streaminfo.channels = audioframe.format.m_channelLayout.Count();
-      m_processInfo.SetAudioChannels(audioframe.format.m_channelLayout);
-      m_processInfo.SetAudioSampleRate(audioframe.format.m_sampleRate);
-      m_processInfo.SetAudioBitsPerSample(audioframe.bits_per_sample);
-      m_processInfo.SetAudioDecoderName(m_pAudioCodec->GetName());
-      m_messageParent.Put(std::make_shared<CDVDMsg>(CDVDMsg::PLAYER_AVCHANGE));
-    }
+    m_stalled = false;
+
+    SStartMsg msg;
+    msg.player = VideoPlayer_AUDIO;
+
+    // Compatibility/diagnostic maximum only.
+    // It is no longer a startup target.
+    msg.cachetotal =
+        m_audioSink.GetMaxDelay() *
+        DVD_TIME_BASE;
+
+    // Report actual presentation depth.
+    msg.cachetime =
+        m_audioSink.GetDelay();
+
+    msg.timestamp =
+        audioframe.hasTimestamp
+            ? audioframe.pts
+            : DVD_NOPTS_VALUE;
+
+    m_messageParent.Put(
+        std::make_shared<
+            CDVDMsgType<SStartMsg>>(
+                CDVDMsg::PLAYER_STARTED,
+                msg));
+
+    CLog::Log(
+        LOGDEBUG,
+        "AUDIOBUFFER startup-authorized "
+        "sequence={} generation={} "
+        "accepted={} actualDelay={:.6f} "
+        "capacity={:.6f}",
+        audioframe.packetIdentity.packetSequence,
+        audioframe.packetIdentity.timelineGeneration,
+        framesOutput,
+        m_audioSink.GetDelay(),
+        m_audioSink.GetMaxDelay());
+
+    m_streaminfo.channels =
+        audioframe.format.m_channelLayout.Count();
+
+    m_processInfo.SetAudioChannels(
+        audioframe.format.m_channelLayout);
+
+    m_processInfo.SetAudioSampleRate(
+        audioframe.format.m_sampleRate);
+
+    m_processInfo.SetAudioBitsPerSample(
+        audioframe.bits_per_sample);
+
+    m_processInfo.SetAudioDecoderName(
+        m_pAudioCodec->GetName());
+
+    m_messageParent.Put(
+        std::make_shared<CDVDMsg>(
+            CDVDMsg::PLAYER_AVCHANGE));
   }
 
   return GetVideoPlayerAudioOutputResult(transport.status);

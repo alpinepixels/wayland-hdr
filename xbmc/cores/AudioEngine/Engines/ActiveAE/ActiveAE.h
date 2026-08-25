@@ -401,7 +401,7 @@ protected:
   void SStopSound(CActiveAESound *sound);
   void DiscardSound(CActiveAESound *sound);
   void ChangeResamplers();
-  void ConfigureLowLatency();
+  void ConfigureDemandDrivenBuffering();
 
   bool RunStages();
   bool HasWork();

@@ -2619,41 +2619,117 @@ void CVideoPlayer::HandlePlaySpeed()
         CLog::Log(LOGDEBUG, "VideoPlayer::Sync - Video - pts: {:f}, cache: {:f}, totalcache: {:f}",
                   m_CurrentVideo.starttime, m_CurrentVideo.cachetime, m_CurrentVideo.cachetotal);
 
-      if (m_CurrentVideo.starttime != DVD_NOPTS_VALUE && m_CurrentVideo.packets > 0 &&
+      // A6_ACTUAL_PRESENTATION_FRONTIER
+      //
+      // Presentation timing is derived from material that is actually
+      // available for presentation. Allocated capacity is headroom only.
+      const bool hasAudioPresentation =
+          m_CurrentAudio.starttime != DVD_NOPTS_VALUE &&
+          m_CurrentAudio.packets > 0;
+
+      const bool hasVideoPresentation =
+          m_CurrentVideo.starttime != DVD_NOPTS_VALUE &&
+          m_CurrentVideo.packets > 0;
+
+      const double audioPresentationFrontier =
+          hasAudioPresentation
+              ? m_CurrentAudio.starttime - m_CurrentAudio.cachetime
+              : DVD_NOPTS_VALUE;
+
+      const double videoPresentationFrontier =
+          hasVideoPresentation
+              ? m_CurrentVideo.starttime - m_CurrentVideo.cachetime
+              : DVD_NOPTS_VALUE;
+
+      double audioCoverageLimit = DVD_NOPTS_VALUE;
+      const char* clockBasis = "none";
+
+      if (hasVideoPresentation &&
           m_playSpeed == DVD_PLAYSPEED_PAUSE)
       {
+        // Pause has explicit semantic authority. Hold the exact video
+        // presentation timestamp; do not manufacture preroll.
         clock = m_CurrentVideo.starttime;
+        clockBasis = "paused-video";
       }
-      else if (m_CurrentAudio.starttime != DVD_NOPTS_VALUE && m_CurrentAudio.packets > 0)
+      else if (hasAudioPresentation)
       {
-        if (m_pInputStream->IsRealtime())
-          clock = m_CurrentAudio.starttime - m_CurrentAudio.cachetotal - DVD_MSEC_TO_TIME(400);
-        else
-          clock = m_CurrentAudio.starttime - m_CurrentAudio.cachetime;
+        clock = audioPresentationFrontier;
+        clockBasis = "audio-actual-frontier";
 
-        if (m_CurrentVideo.starttime != DVD_NOPTS_VALUE && (m_CurrentVideo.packets > 0))
+        if (hasVideoPresentation)
         {
-          if (m_CurrentVideo.starttime - m_CurrentVideo.cachetotal < clock)
+          if (videoPresentationFrontier < clock)
           {
-            clock = m_CurrentVideo.starttime - m_CurrentVideo.cachetotal;
+            // Video has actual presentation material extending earlier
+            // than audio.
+            clock = videoPresentationFrontier;
+            clockBasis = "video-actual-frontier";
           }
-          else if (m_CurrentVideo.starttime > m_CurrentAudio.starttime &&
+          else if (m_CurrentVideo.starttime >
+                       m_CurrentAudio.starttime &&
                    !m_pInputStream->IsRealtime())
           {
-            const int audioLevel = m_VideoPlayerAudio->GetLevel();
-            const double audioTimeMs = m_messageQueueTimeSize * 1000.0 * audioLevel / 100.0;
-            const double maxAudioTime = clock + DVD_MSEC_TO_TIME(audioTimeMs);
-            if ((m_CurrentVideo.starttime - m_CurrentVideo.cachetotal) > maxAudioTime)
-              clock = maxAudioTime;
+            // Preserve the existing stream-start-gap protection.
+            //
+            // If a file begins audio materially before its first video
+            // timestamp, advance only as far as currently available
+            // upstream audio can actually cover.
+            //
+            // This is timestamp/coverage protection, not prebuffering.
+            const int audioLevel =
+                m_VideoPlayerAudio->GetLevel();
+
+            const double audioTimeMs =
+                m_messageQueueTimeSize *
+                1000.0 *
+                audioLevel /
+                100.0;
+
+            audioCoverageLimit =
+                audioPresentationFrontier +
+                DVD_MSEC_TO_TIME(audioTimeMs);
+
+            if (videoPresentationFrontier >
+                audioCoverageLimit)
+            {
+              clock = audioCoverageLimit;
+              clockBasis = "audio-gap-coverage";
+            }
             else
-              clock = m_CurrentVideo.starttime - m_CurrentVideo.cachetotal;
+            {
+              clock = videoPresentationFrontier;
+              clockBasis = "video-actual-frontier";
+            }
           }
         }
       }
-      else if (m_CurrentVideo.starttime != DVD_NOPTS_VALUE && m_CurrentVideo.packets > 0)
+      else if (hasVideoPresentation)
       {
-        clock = m_CurrentVideo.starttime - m_CurrentVideo.cachetotal;
+        clock = videoPresentationFrontier;
+        clockBasis = "video-only-actual-frontier";
       }
+
+      CLog::Log(
+          LOGWARNING,
+          "CLOCKFRONTIER reason=stream-sync "
+          "timeline={} chosen={} basis={} "
+          "audioFrontier={} videoFrontier={} "
+          "audioCoverageLimit={} "
+          "audioCache={} videoCache={} "
+          "audioCapacity={} videoCapacity={} "
+          "paused={}",
+          m_clock.GetTimelineGeneration(),
+          clock,
+          clockBasis,
+          audioPresentationFrontier,
+          videoPresentationFrontier,
+          audioCoverageLimit,
+          m_CurrentAudio.cachetime,
+          m_CurrentVideo.cachetime,
+          m_CurrentAudio.cachetotal,
+          m_CurrentVideo.cachetotal,
+          m_playSpeed == DVD_PLAYSPEED_PAUSE);
 
       CLog::Log(
           LOGWARNING,

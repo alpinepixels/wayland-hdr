@@ -35,8 +35,8 @@ using namespace std::chrono_literals;
 
 namespace
 {
-constexpr float MAX_CACHE_LEVEL = 0.4f; // total cache time of stream in seconds;
-constexpr float MAX_WATER_LEVEL = 0.2f; // buffered time after stream stages in seconds;
+constexpr float STREAM_BUFFER_CAPACITY = 0.4f; // allocation headroom, not a fill target
+constexpr float SINK_BUFFER_CAPACITY = 0.2f; // allocation headroom, not a fill target
 constexpr float MIN_WATER_LEVEL = 0.02f; // min buffer time to prevent underrun
 constexpr float MIN_WATER_LEVEL_RESAMPLE = 0.1f; // min buffer time in resample mode
 constexpr float BUFFER_LEVEL_INCREMENT = 0.0001f; // increment step for ramp-up
@@ -356,12 +356,12 @@ float CEngineStats::GetCacheTime(CActiveAEStream *stream)
 
 float CEngineStats::GetCacheTotal()
 {
-  return MAX_CACHE_LEVEL;
+  return STREAM_BUFFER_CAPACITY;
 }
 
 float CEngineStats::GetMaxDelay() const
 {
-  return MAX_CACHE_LEVEL + MAX_WATER_LEVEL + m_sinkCacheTotal;
+  return STREAM_BUFFER_CAPACITY + SINK_BUFFER_CAPACITY + m_sinkCacheTotal;
 }
 
 float CEngineStats::GetWaterLevel()
@@ -514,7 +514,7 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
             par->stream->m_resampleMode = par->parameter.int_par;
             par->stream->m_resampleIntegral = 0.0;
           }
-          ConfigureLowLatency();
+          ConfigureDemandDrivenBuffering();
           return;
         default:
           break;
@@ -1566,7 +1566,7 @@ void CActiveAE::Configure(
     inputFormat.m_frameSize = inputFormat.m_channelLayout.Count() *
                               (CAEUtil::DataFormatToBits(inputFormat.m_dataFormat) >> 3);
     m_silenceBuffers = std::make_unique<CActiveAEBufferPool>(inputFormat);
-    m_silenceBuffers->Create(MAX_WATER_LEVEL*1000);
+    m_silenceBuffers->Create(SINK_BUFFER_CAPACITY*1000);
     sinkInputFormat = inputFormat;
     m_internalFormat = inputFormat;
 
@@ -1645,7 +1645,7 @@ void CActiveAE::Configure(
         if (!m_encoderBuffers)
         {
           m_encoderBuffers = std::make_unique<CActiveAEBufferPool>(format);
-          m_encoderBuffers->Create(MAX_WATER_LEVEL*1000);
+          m_encoderBuffers->Create(SINK_BUFFER_CAPACITY*1000);
         }
       }
 
@@ -1687,7 +1687,7 @@ void CActiveAE::Configure(
 
         // create buffer pool
         (*it)->m_inputBuffers = std::make_unique<CActiveAEBufferPool>((*it)->m_format);
-        (*it)->m_inputBuffers->Create(MAX_CACHE_LEVEL*1000);
+        (*it)->m_inputBuffers->Create(STREAM_BUFFER_CAPACITY*1000);
         (*it)->m_streamSpace = (*it)->m_format.m_frameSize * (*it)->m_format.m_frames;
 
         // if input format does not follow ffmpeg channel mask, we may need to remap channels
@@ -1706,7 +1706,7 @@ void CActiveAE::Configure(
             (*it)->m_inputBuffers->m_format, outputFormat, m_settings.resampleQuality);
         (*it)->m_processingBuffers->ForceResampler((*it)->m_forceResampler);
 
-        (*it)->m_processingBuffers->Create(MAX_CACHE_LEVEL * 1000, false, m_settings.stereoupmix,
+        (*it)->m_processingBuffers->Create(STREAM_BUFFER_CAPACITY * 1000, false, m_settings.stereoupmix,
                                            m_settings.normalizelevels, m_settings.mixSubLevel);
       }
       if (m_mode == MODE_TRANSCODE || m_streams.size() > 1)
@@ -1767,10 +1767,10 @@ void CActiveAE::Configure(
   {
     m_sinkBuffers = std::make_unique<CActiveAEBufferPoolResample>(sinkInputFormat, m_sinkFormat,
                                                                   m_settings.resampleQuality);
-    m_sinkBuffers->Create(MAX_WATER_LEVEL*1000, true, false);
+    m_sinkBuffers->Create(SINK_BUFFER_CAPACITY*1000, true, false);
   }
 
-  ConfigureLowLatency();
+  ConfigureDemandDrivenBuffering();
 
   // reset gui sounds
   if (!CompareFormat(oldInternalFormat, m_internalFormat))
@@ -1827,8 +1827,9 @@ CActiveAEStream* CActiveAE::CreateStream(MsgStreamNew *streamMsg)
 
   if (streamMsg->options & AESTREAM_PAUSED)
   {
+    // A6_ZERO_DELAY_PRESENTATION_POLICY
+    // Presentation pause is not permission to intentionally prebuffer.
     stream->m_paused = true;
-    stream->m_streamIsBuffering = true;
   }
 
   if (streamMsg->options & AESTREAM_FORCE_RESAMPLE)
@@ -2060,37 +2061,42 @@ void CActiveAE::ChangeResamplers()
 // Resample ON --> from ~100ms to ~200ms
 // Low latency OFF --> constant to ~200ms (no ramp-up)
 // The increment is added to avoid ambiguous float comparisons (0.0199999 instead of 0.020001)
-void CActiveAE::ConfigureLowLatency()
+// A6_ZERO_DELAY_PRESENTATION_POLICY
+// Configure only the operational reserve required to keep forward
+// progress robust. Larger pools remain available as capacity, but
+// capacity is not normal presentation latency.
+void CActiveAE::ConfigureDemandDrivenBuffering()
 {
   bool resample{false};
 
-  if (m_settings.lowLatencyMode)
+  for (const auto& stream : m_streams)
   {
-    if (!m_streams.empty())
+    if (stream->m_forceResampler ||
+        stream->m_streamResampleMode != 0 ||
+        stream->m_resampleMode != 0)
     {
-      for (const auto& stream : m_streams)
-      {
-        if (stream->m_streamResampleMode != 0 || stream->m_resampleMode != 0)
-        {
-          resample = true;
-          break;
-        }
-      }
+      resample = true;
+      break;
     }
-    if (resample)
-      m_initialTargetBufferLevel = MIN_WATER_LEVEL_RESAMPLE + BUFFER_LEVEL_INCREMENT;
-    else
-      m_initialTargetBufferLevel = MIN_WATER_LEVEL + BUFFER_LEVEL_INCREMENT;
-  }
-  else
-  {
-    m_initialTargetBufferLevel = MAX_WATER_LEVEL + BUFFER_LEVEL_INCREMENT;
   }
 
-  m_targetBufferLevel = m_initialTargetBufferLevel;
+  m_initialTargetBufferLevel =
+      (resample ? MIN_WATER_LEVEL_RESAMPLE
+                : MIN_WATER_LEVEL) +
+      BUFFER_LEVEL_INCREMENT;
 
-  CLog::LogF(LOGDEBUG, "Low latency mode: {} - Initial buffer level: {:.0f}ms (resample: {})",
-             m_settings.lowLatencyMode, m_initialTargetBufferLevel * 1000.0f, resample);
+  m_targetBufferLevel =
+      m_initialTargetBufferLevel;
+
+  CLog::LogF(
+      LOGDEBUG,
+      "Demand-driven audio buffering: "
+      "target={:.0f}ms resample={} "
+      "streamCapacity={:.0f}ms sinkCapacity={:.0f}ms",
+      m_targetBufferLevel * 1000.0f,
+      resample,
+      STREAM_BUFFER_CAPACITY * 1000.0f,
+      SINK_BUFFER_CAPACITY * 1000.0f);
 }
 
 void CActiveAE::ApplySettingsToFormat(AEAudioFormat& format,
@@ -2503,23 +2509,58 @@ bool CActiveAE::RunStages()
     if ((*it)->m_processingBuffers && !(*it)->m_paused)
       busy = (*it)->m_processingBuffers->ProcessBuffers();
 
-    if ((*it)->m_streamIsBuffering &&
-        (*it)->m_processingBuffers &&
-        ((*it)->m_processingBuffers->HasInputLevel(50)))
-    {
-      std::unique_lock lock((*it)->m_streamLock);
-      (*it)->m_streamIsBuffering = false;
-    }
-
     // provide buffers to stream
     float time = m_stats.GetCacheTime((*it));
     CSampleBuffer *buffer;
     if (!(*it)->m_drain)
     {
-      float buftime = (float)(*it)->m_inputBuffers->m_format.m_frames / (*it)->m_inputBuffers->m_format.m_sampleRate;
+      float buftime =
+          static_cast<float>(
+              (*it)->m_inputBuffers->m_format.m_frames) /
+          (*it)->m_inputBuffers->m_format.m_sampleRate;
+
       if ((*it)->m_inputBuffers->m_format.m_dataFormat == AE_FMT_RAW)
-        buftime = (*it)->m_inputBuffers->m_format.m_streamInfo.GetDuration() / 1000;
-      while ((time < MAX_CACHE_LEVEL || (*it)->m_streamIsBuffering) &&
+      {
+        buftime =
+            (*it)->m_inputBuffers->m_format.m_streamInfo.GetDuration() /
+            1000;
+      }
+
+      // A6_ZERO_DELAY_PRESENTATION_POLICY
+      //
+      // STREAM_BUFFER_CAPACITY sizes the pool. It is not an occupancy
+      // target.
+      //
+      // Keep only the minimum working inventory required by the
+      // processing mode. Any larger reserve must be justified by actual
+      // backend/processing requirements rather than filled by default.
+      const bool streamResampling =
+          (*it)->m_forceResampler ||
+          (*it)->m_streamResampleMode != 0 ||
+          (*it)->m_resampleMode != 0;
+
+      const float streamTarget =
+          (streamResampling
+               ? MIN_WATER_LEVEL_RESAMPLE
+               : MIN_WATER_LEVEL) +
+          BUFFER_LEVEL_INCREMENT;
+
+      // Buffers already issued to CActiveAEStream are immediately usable
+      // transport capacity. Count them so RunStages does not repeatedly
+      // hand the whole pool upstream.
+      {
+        std::unique_lock lock((*it)->m_streamLock);
+
+        if ((*it)->m_streamFreeBuffers > 0)
+        {
+          time +=
+              static_cast<float>(
+                  (*it)->m_streamFreeBuffers) *
+              buftime;
+        }
+      }
+
+      while (time < streamTarget &&
              !(*it)->m_inputBuffers->m_freeSamples.empty())
       {
         buffer = (*it)->m_inputBuffers->GetFreeBuffer();
@@ -2568,14 +2609,9 @@ bool CActiveAE::RunStages()
   const bool isTrueHDPassthrough =
       (m_mode == MODE_RAW && m_sinkFormat.m_streamInfo.m_type == CAEStreamInfo::STREAM_TYPE_TRUEHD);
 
-  if (m_settings.lowLatencyMode)
-  {
-    // m_targetBufferLevel grows progressively from ~20ms (virtual zero buffer and zero latency)
-    // to ~200 ms (nominal buffer and nominal latency), same as before.
-    // In resample mode is from ~100ms to ~200ms to prevent buffer underrun.
-    if (m_targetBufferLevel < MAX_WATER_LEVEL)
-      m_targetBufferLevel += BUFFER_LEVEL_INCREMENT; // 2000 iterations -> ramp-up of ~10 seconds
-  }
+  // A6_ZERO_DELAY_PRESENTATION_POLICY
+  // Do not grow presentation latency merely because playback has been
+  // running for longer. The selected minimum remains the working target.
 
   // The buffer level "GetWaterLevel()" always tries to follow m_targetBufferLevel because when it
   // is lower, audio samples are added, and when it is higher, audio samples stop being added
@@ -2586,10 +2622,6 @@ bool CActiveAE::RunStages()
     // calculate sync error
     for (it = m_streams.begin(); it != m_streams.end(); ++it)
     {
-      // reset target buffer level at pause (but not initial start pause)
-      if ((*it)->m_paused && (*it)->m_started && m_settings.lowLatencyMode)
-        m_targetBufferLevel = m_initialTargetBufferLevel;
-
       if ((*it)->m_paused || !(*it)->m_started || !(*it)->m_processingBuffers || !(*it)->m_pClock)
         continue;
 

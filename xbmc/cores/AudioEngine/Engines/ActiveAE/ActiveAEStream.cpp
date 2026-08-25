@@ -393,6 +393,31 @@ IAEStream::DataResult CActiveAEStream::AddDataInternal(
     if (!m_inMsgEvent.Wait(200ms))
       break;
   }
+  // A6_BOUNDED_PARTIAL_HANDOFF
+  //
+  // TryAddData is a bounded ownership handoff, not a batching request.
+  // Do not retain accepted PCM merely to fill the allocation-sized
+  // m_currentBuffer. Publish the partial buffer immediately.
+  //
+  // RAW already publishes on rawPktComplete above.
+  if (!waitForBuffer &&
+      copied > 0 &&
+      m_currentBuffer)
+  {
+    MsgStreamSample msgData;
+    msgData.buffer = m_currentBuffer;
+    msgData.stream = this;
+
+    RemapBuffer();
+
+    m_streamPort->SendOutMessage(
+        CActiveAEDataProtocol::STREAMSAMPLE,
+        &msgData,
+        sizeof(MsgStreamSample));
+
+    m_currentBuffer = nullptr;
+  }
+
   if (error)
     return {IAEStream::DataStatus::ERROR, copied};
 
