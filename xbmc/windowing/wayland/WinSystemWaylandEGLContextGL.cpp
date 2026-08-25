@@ -174,18 +174,23 @@ void CWinSystemWaylandEGLContextGL::OnVideoOutputSurfaceRecreated(
                          EGL_ALPHA_SIZE, &alphaSize) != EGL_TRUE)
     alphaSize = -1;
   m_hdrEglAlphaSize = alphaSize;
+  const CSizeInt observedAttachedBuffer = GetNativeWindowAttachedSize();
+  const CSizeInt physicalExtent = GetBufferSize();
   const auto geometry =
-      GetHdrSurfaceIsolationGeometry(GetSurfaceSize(), GetNativeWindowAttachedSize());
+      GetHdrSurfaceIsolationGeometry(GetSurfaceSize(), observedAttachedBuffer);
   LogSurfaceIsolation("SURFACE_RECREATED", hdr, geometry.logicalSurface,
                       geometry.attachedBuffer, alphaSize, false);
 
-  // The replacement surface is already current at this boundary. Do not wait
-  // for a later GUI-composite end callback to establish the first visible
-  // framebuffer contents: GUI_CONTROL may present before that callback runs.
+  // The replacement surface is already current at this boundary. The observed
+  // attachment may still describe its predecessor until a subsequent Wayland
+  // commit. GetBufferSize() is the physical extent already requested for this
+  // replacement lifetime, so do not republish the predecessor attachment as
+  // the new drawable geometry.
+  //
   // This is physical surface initialization only; it neither creates nor
   // promotes video-output authority.
-  InitializeDefaultFramebufferOpaque(geometry.attachedBuffer, hdr);
-  PublishOpenGLRenderSurfaceLifetime();
+  InitializeDefaultFramebufferOpaque(physicalExtent, hdr);
+  PublishOpenGLRenderSurfaceLifetime(physicalExtent);
 }
 
 void CWinSystemWaylandEGLContextGL::OnVideoOutputTransitionRejected(
@@ -241,20 +246,28 @@ bool CWinSystemWaylandEGLContextGL::CreateContext()
 
 void CWinSystemWaylandEGLContextGL::PublishOpenGLRenderSurfaceLifetime()
 {
+  // Ordinary publication observes the buffer that is actually attached now.
+  // Resize/replacement boundaries that own a newer requested physical extent
+  // use the explicit overload below.
+  PublishOpenGLRenderSurfaceLifetime(GetNativeWindowAttachedSize());
+}
+
+void CWinSystemWaylandEGLContextGL::PublishOpenGLRenderSurfaceLifetime(
+    CSizeInt physicalExtent)
+{
   const auto context = m_openGLContextLifetime.Snapshot();
-  const CSizeInt extent = GetNativeWindowAttachedSize();
-  if (!context.IsCurrent() || extent.Width() <= 0 || extent.Height() <= 0 ||
+  if (!context.IsCurrent() || physicalExtent.Width() <= 0 || physicalExtent.Height() <= 0 ||
       m_nextOpenGLRenderSurfaceGeneration == std::numeric_limits<uint64_t>::max())
   {
-    // A missing drawable is not an old drawable.  Consumers fail closed until
+    // A missing drawable is not an old drawable. Consumers fail closed until
     // the window system publishes a new committed lifetime.
     m_openGLRenderSurfaceLifetime = {};
     return;
   }
 
   m_openGLRenderSurfaceLifetime = {context.generation, ++m_nextOpenGLRenderSurfaceGeneration,
-                                   static_cast<uint32_t>(extent.Width()),
-                                   static_cast<uint32_t>(extent.Height())};
+                                   static_cast<uint32_t>(physicalExtent.Width()),
+                                   static_cast<uint32_t>(physicalExtent.Height())};
   CLog::LogF(LOGDEBUG,
              "WAYLAND EGL GL: committed default drawable contextGeneration={} surfaceGeneration={} extent={}x{}",
              context.generation, m_openGLRenderSurfaceLifetime.surfaceGeneration,
@@ -274,7 +287,7 @@ void CWinSystemWaylandEGLContextGL::SetContextSize(CSizeInt size)
 
   // A committed Wayland drawable resize is a replacement lifetime even where
   // a native EGL surface happens to retain the same handle.
-  PublishOpenGLRenderSurfaceLifetime();
+  PublishOpenGLRenderSurfaceLifetime(size);
 }
 
 void CWinSystemWaylandEGLContextGL::SetVSyncImpl(bool enable)
@@ -714,7 +727,10 @@ void CWinSystemWaylandEGLContextGL::RetireModernGuiResource(GuiCompositeGlResour
 bool CWinSystemWaylandEGLContextGL::PrepareModernGuiCandidate(
     const KODI::VIDEO::GuiCompositePreparationRequest& request)
 {
-  return PrepareModernGuiCandidate(request, GetNativeWindowAttachedSize());
+  // GUI skin coordinates are transformed by CGraphicContext into Kodi's
+  // physical render resolution. The backing FBO therefore follows the
+  // requested Wayland buffer extent rather than attachment timing.
+  return PrepareModernGuiCandidate(request, GetBufferSize());
 }
 
 bool CWinSystemWaylandEGLContextGL::PrepareModernGuiCandidate(
@@ -1059,8 +1075,7 @@ void CWinSystemWaylandEGLContextGL::EndModernGuiComposite()
     m_activeModernGuiResource->fbo->EndRender();
   if (m_hdrPresentationSurface)
   {
-    InitializeDefaultFramebufferOpaque(
-        {m_activeModernGuiResource->width, m_activeModernGuiResource->height}, true);
+    InitializeDefaultFramebufferOpaque(GetBufferSize(), true);
   }
   else
   {
@@ -1173,13 +1188,19 @@ void CWinSystemWaylandEGLContextGL::CompositeModernGui()
     return;
   }
 
+  const CSizeInt physicalExtent = GetBufferSize();
+  if (physicalExtent.Width() <= 0 || physicalExtent.Height() <= 0)
+    return;
+
   GLint previousViewport[4] = {};
   glGetIntegerv(GL_VIEWPORT, previousViewport);
   GLint previousScissorBox[4] = {};
   glGetIntegerv(GL_SCISSOR_BOX, previousScissorBox);
   const GLboolean previousScissorEnabled = glIsEnabled(GL_SCISSOR_TEST);
-  glViewport(0, 0, static_cast<GLsizei>(active.width), static_cast<GLsizei>(active.height));
-  glScissor(0, 0, static_cast<GLsizei>(active.width), static_cast<GLsizei>(active.height));
+  glViewport(0, 0, static_cast<GLsizei>(physicalExtent.Width()),
+             static_cast<GLsizei>(physicalExtent.Height()));
+  glScissor(0, 0, static_cast<GLsizei>(physicalExtent.Width()),
+            static_cast<GLsizei>(physicalExtent.Height()));
   glDisable(GL_SCISSOR_TEST);
   glActiveTexture(GL_TEXTURE0);
   glBindTexture(GL_TEXTURE_2D, active.fbo->Texture());

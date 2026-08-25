@@ -27,6 +27,14 @@ public:
     return system.PrepareModernGuiCandidate(request, CSizeInt{64, 64});
   }
 
+  static bool PrepareAtSize(
+      WinSystem& system,
+      const KODI::VIDEO::GuiCompositePreparationRequest& request,
+      CSizeInt size)
+  {
+    return system.PrepareModernGuiCandidate(request, size);
+  }
+
   static bool Begin(WinSystem& system,
                     const KODI::VIDEO::GuiCompositePreparationRequest& request)
   {
@@ -124,6 +132,18 @@ public:
   {
     system.m_guiCompositeBackendTestHooks->build = [&cleanupCount](const auto&, CSizeInt)
     { return Ready(cleanupCount); };
+  }
+
+  static void SetReadyBuildAndCaptureSize(WinSystem& system,
+                                          int& cleanupCount,
+                                          std::optional<CSizeInt>& requestedSize)
+  {
+    system.m_guiCompositeBackendTestHooks->build =
+        [&cleanupCount, &requestedSize](const auto&, CSizeInt size)
+        {
+          requestedSize = size;
+          return Ready(cleanupCount);
+        };
   }
 };
 } // namespace KODI::WINDOWING::WAYLAND
@@ -540,9 +560,34 @@ TEST(TestWaylandGuiCompositeGlLifecycle, IncompatibleActiveResourceBlocksUntilRe
 }
 
 TEST(TestWaylandGuiCompositeGlLifecycle,
+     PhysicalGuiPreparationPropagatesExactRequestedExtent)
+{
+  Fixture fixture;
+  const auto request = Request(1);
+  const CSizeInt physicalExtent{3840, 2161};
+  std::optional<CSizeInt> backendSize;
+
+  ASSERT_EQ(fixture.participant.Request(request), GuiCompositeParticipantStatus::ACCEPTED);
+  CTestWaylandGuiCompositeGlLifecycleAccess::SetReadyBuildAndCaptureSize(
+      fixture.system, fixture.cleanupCount, backendSize);
+
+  ASSERT_TRUE(CTestWaylandGuiCompositeGlLifecycleAccess::PrepareAtSize(
+      fixture.system, request, physicalExtent));
+
+  ASSERT_TRUE(backendSize);
+  EXPECT_EQ(*backendSize, physicalExtent);
+
+  const auto ready = fixture.participant.GetSnapshot().ready;
+  ASSERT_TRUE(ready);
+  EXPECT_EQ(fixture.readyCount, 1);
+}
+
+TEST(TestWaylandGuiCompositeGlLifecycle,
      RecreatedSurfacesInitializeOpaqueFramebufferBeforeAnyGuiComposite)
 {
-  const CSizeInt logicalSurface{3840, 2160};
+  // Explicit fractional-scale geometry: logical Wayland coordinates are
+  // smaller than the physical framebuffer backing the presentation target.
+  const CSizeInt logicalSurface{2259, 1271};
   const CSizeInt attachedBuffer{3840, 2161};
   const auto geometry = CTestWaylandGuiCompositeGlLifecycleAccess::SurfaceIsolationGeometry(
       logicalSurface, attachedBuffer);

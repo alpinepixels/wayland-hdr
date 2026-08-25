@@ -92,9 +92,10 @@ public:
   {
     return m_guiCompositingRequested.load(std::memory_order_acquire);
   }
-  // The wl_egl_window attachment is the authoritative physical extent of the
-  // default framebuffer. It can differ from the logical GraphicsContext size
-  // under fractional scaling.
+  // Observed size of the last wl_egl_window buffer attachment. This may lag
+  // the requested physical render extent across a fractional-scale resize.
+  // It remains useful observation of the current attachment, but must not be
+  // republished as authority for a newly requested render lifetime.
   CSizeInt GetAttachedBufferSize() { return GetNativeWindowAttachedSize(); }
   [[nodiscard]] OpenGLContextLifetimeSnapshot GetOpenGLContextLifetimeSnapshot() const
   {
@@ -154,6 +155,7 @@ protected:
    OpenGLRenderSurfaceLifetimeSnapshot m_openGLRenderSurfaceLifetime;
    uint64_t m_nextOpenGLRenderSurfaceGeneration{};
    void PublishOpenGLRenderSurfaceLifetime();
+   void PublishOpenGLRenderSurfaceLifetime(CSizeInt physicalExtent);
 
    // GL-only physical bundle. This remains below VideoGuiCompositeParticipant:
    // the common model sees only its backend-issued generation and typed
