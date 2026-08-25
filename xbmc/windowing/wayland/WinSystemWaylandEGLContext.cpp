@@ -241,6 +241,7 @@ bool CWinSystemWaylandEGLContext::CreateNewWindow(const std::string& name,
 {
   // A newly-created native window/context lifetime is no longer part of any
   // previously prepared terminal teardown transaction.
+  m_waylandPreparedForWindowSystemDestruction = false;
   m_contextPreparedForWindowSystemDestruction = false;
 
   if (!CWinSystemWaylandImpl::CreateNewWindow(name, fullScreen, res))
@@ -313,9 +314,32 @@ bool CWinSystemWaylandEGLContext::PrepareWindowSystemDestruction()
     return false;
   }
 
-  // Terminal context-affine retirement must execute before DestroyWindow()
-  // unbinds the EGL surface/context. OnContextDestroying is deliberately
-  // fail-closed if the exact recorded context is not current.
+  // Terminal shutdown differs from recoverable context loss. Revoke common
+  // output authority first so every live GUI bundle becomes an exact
+  // retirement obligation while its owning GL context and backend resource
+  // still exist. The common Wayland close then completes those resources and
+  // proves owner quiescence before context-loss cleanup is permitted to run.
+  //
+  // Keep this phase independently checkpointed. If context retirement vetoes
+  // teardown, retrying terminal preparation must not replay surface
+  // invalidation, coordinator close, GUI retirement, or UnsetSurface().
+  if (!m_waylandPreparedForWindowSystemDestruction)
+  {
+    if (!PrepareWaylandWindowDestruction())
+    {
+      CLog::Log(
+          LOGERROR,
+          "WAYLAND-QUIESCENCE destruction=FAILED stage=WAYLAND_TERMINAL_PREPARATION");
+      return false;
+    }
+
+    m_waylandPreparedForWindowSystemDestruction = true;
+  }
+
+  // The common terminal Wayland close has now discharged exact GUI physical
+  // ownership. Context-affine backend retirement may safely use ordinary
+  // context-loss cleanup without converting a still-live GUI resource into
+  // PHYSICAL_UNAVAILABLE ahead of RevokeAll().
   if (!OnContextDestroying())
   {
     CLog::Log(LOGERROR,
@@ -329,9 +353,12 @@ bool CWinSystemWaylandEGLContext::PrepareWindowSystemDestruction()
 
 bool CWinSystemWaylandEGLContext::DestroyWindow()
 {
-  // Revoke output authority and retire exact current-context GUI resources
-  // before unbinding the EGL surface or closing Wayland owner admission.
-  if (!PrepareWaylandWindowDestruction())
+  // Ordinary window/surface replacement still performs the complete common
+  // Wayland close here. Terminal window-system destruction performs that
+  // phase earlier, while the current GL context and exact GUI resources are
+  // still available, and must not replay it.
+  if (!m_waylandPreparedForWindowSystemDestruction &&
+      !PrepareWaylandWindowDestruction())
     return false;
   if (!m_eglContext.DestroySurface())
     return false;

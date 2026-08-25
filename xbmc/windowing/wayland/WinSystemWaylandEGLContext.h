@@ -105,6 +105,10 @@ protected:
   wayland::egl_window_t m_nativeWindow;
 
 private:
+  // Terminal teardown has two ordered, independently retryable phases.
+  // Wayland authority/GUI retirement must complete before context-loss
+  // semantics are allowed to destroy current-context physical resources.
+  bool m_waylandPreparedForWindowSystemDestruction{false};
   bool m_contextPreparedForWindowSystemDestruction{false};
   enum class PhysicalSurfaceTransitionResult
   {
