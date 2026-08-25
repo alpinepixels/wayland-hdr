@@ -240,7 +240,10 @@ protected:
        const KODI::VIDEO::GuiCompositePreparationRequest& request, CSizeInt size);
    [[nodiscard]] GuiCompositeGlCandidateBuildResult BuildModernGuiCandidate(
        const KODI::VIDEO::GuiCompositePreparationRequest& request, CSizeInt size);
-   void SynchronizeModernGuiActivation();
+   [[nodiscard]] static bool ShouldProduceModernGuiCandidate(
+      const std::optional<KODI::VIDEO::GuiCompositeParticipantSnapshot>& participant,
+      const KODI::VIDEO::GuiCompositePreparationRequest& request);
+  void SynchronizeModernGuiActivation();
    void DestroyModernGuiResourcesForContext();
    void RetireModernGuiResourcesForOutputTeardown();
    void RequestModernGuiOutputTeardown();

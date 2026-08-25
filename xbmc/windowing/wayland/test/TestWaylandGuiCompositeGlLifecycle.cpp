@@ -70,6 +70,13 @@ public:
     return system.m_candidateModernGuiResource->identity.generation;
   }
 
+  static bool ShouldProduceCandidate(
+      const std::optional<KODI::VIDEO::GuiCompositeParticipantSnapshot>& participant,
+      const KODI::VIDEO::GuiCompositePreparationRequest& request)
+  {
+    return WinSystem::ShouldProduceModernGuiCandidate(participant, request);
+  }
+
   static void Synchronize(WinSystem& system) { system.SynchronizeModernGuiActivation(); }
   static void ContextDestroyed(WinSystem& system) { system.DestroyModernGuiResourcesForContext(); }
   static bool RetireForWindowShutdown(WinSystem& system)
@@ -525,6 +532,51 @@ TEST(TestWaylandGuiCompositeGlLifecycle, ReadyCandidateBlocksUntilExactPromotion
             GuiCompositeRenderDisposition::COMPOSITED);
   EXPECT_EQ(fixture.system.GetGuiCompositeRenderDisposition(),
             GuiCompositeRenderDisposition::COMPOSITED);
+  EXPECT_EQ(CTestWaylandGuiCompositeGlLifecycleAccess::ActiveGeneration(fixture.system), 1U);
+}
+
+TEST(TestWaylandGuiCompositeGlLifecycle,
+     SameContractPhysicalGenerationSuccessorRequiresCandidateProduction)
+{
+  Fixture fixture;
+  const auto a = Request(1);
+
+  ASSERT_EQ(fixture.participant.Request(a), GuiCompositeParticipantStatus::ACCEPTED);
+  CTestWaylandGuiCompositeGlLifecycleAccess::SetReadyBuild(fixture.system, fixture.cleanupCount);
+  ASSERT_TRUE(CTestWaylandGuiCompositeGlLifecycleAccess::Prepare(fixture.system, a));
+
+  const auto aReady = fixture.participant.GetSnapshot().ready;
+  ASSERT_TRUE(aReady);
+
+  GuiCompositePromotionLease aLease;
+  ASSERT_EQ(fixture.participant.QualifyPromotion(*aReady, a.authorization, aLease),
+            GuiCompositeParticipantStatus::QUALIFIED);
+  ASSERT_EQ(fixture.participant.Commit(aLease, a.authorization),
+            GuiCompositeParticipantStatus::COMMITTED);
+
+  CTestWaylandGuiCompositeGlLifecycleAccess::Synchronize(fixture.system);
+  ASSERT_EQ(CTestWaylandGuiCompositeGlLifecycleAccess::ActiveGeneration(fixture.system), 1U);
+
+  // Same GUI representation, but a new renderer physical-preparation lifetime.
+  // This must not requalify A as B's physical resource.
+  auto b = Request(2);
+  ++b.authorization.rendererGeneration;
+
+  ASSERT_TRUE(b.IsValid());
+  EXPECT_TRUE(HasSameGuiCompositeContract(a.contract, b.contract));
+  EXPECT_FALSE(HasSameGuiCompositePhysicalPreparation(a, b));
+
+  ASSERT_EQ(fixture.participant.Request(b), GuiCompositeParticipantStatus::ACCEPTED);
+
+  const auto pending = fixture.participant.GetSnapshot();
+  ASSERT_TRUE(pending.active);
+  ASSERT_TRUE(pending.preparing);
+  EXPECT_FALSE(pending.ready);
+  EXPECT_EQ(pending.active->resource.generation, 1U);
+
+  // The old ACTIVE resource remains the LKG, but PREPARING B independently
+  // obligates the backend producer to construct an exact READY candidate.
+  EXPECT_TRUE(CTestWaylandGuiCompositeGlLifecycleAccess::ShouldProduceCandidate(pending, b));
   EXPECT_EQ(CTestWaylandGuiCompositeGlLifecycleAccess::ActiveGeneration(fixture.system), 1U);
 }
 

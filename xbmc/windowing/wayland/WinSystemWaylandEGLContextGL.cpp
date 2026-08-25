@@ -1012,25 +1012,30 @@ void CWinSystemWaylandEGLContextGL::RetireModernGuiResourcesForOutputTeardown()
   m_modernGuiRendering = false;
 }
 
+bool CWinSystemWaylandEGLContextGL::ShouldProduceModernGuiCandidate(
+    const std::optional<KODI::VIDEO::GuiCompositeParticipantSnapshot>& participant,
+    const KODI::VIDEO::GuiCompositePreparationRequest& request)
+{
+  // PREPARING authority and ACTIVE rendering are independent concerns.
+  // An existing LKG may remain renderable while a physically distinct
+  // successor still requires an exact backend-produced READY candidate.
+  return participant && participant->preparing && !participant->ready &&
+         KODI::VIDEO::SameGuiCompositePreparationRequest(*participant->preparing, request);
+}
+
 bool CWinSystemWaylandEGLContextGL::BeginModernGuiComposite(
     const KODI::VIDEO::GuiCompositePreparationRequest& request,
     bool guiWillRender)
 {
   SynchronizeModernGuiActivation();
 
-  if (!m_activeModernGuiResource ||
-      !KODI::VIDEO::HasSameGuiCompositeContract(m_activeModernGuiResource->request.contract,
-                                                request.contract))
+  // Candidate production is driven by the authoritative participant state,
+  // not by whether the current LKG happens to have the same GUI contract.
+  // A may remain renderable while B independently advances PREPARING -> READY.
+  const auto participant = GetGuiCompositeParticipantSnapshot();
+  if (ShouldProduceModernGuiCandidate(participant, request))
   {
-    // Context recreation retains semantic authority but does not itself
-    // authorize a physical rebuild. Only an exact, freshly accepted
-    // participant PREPARING request may cause GL allocation.
-    if (const auto participant = GetGuiCompositeParticipantSnapshot();
-        participant && participant->preparing &&
-        KODI::VIDEO::SameGuiCompositePreparationRequest(*participant->preparing, request))
-    {
-      static_cast<void>(PrepareModernGuiCandidate(request));
-    }
+    static_cast<void>(PrepareModernGuiCandidate(request));
     SynchronizeModernGuiActivation();
   }
 
