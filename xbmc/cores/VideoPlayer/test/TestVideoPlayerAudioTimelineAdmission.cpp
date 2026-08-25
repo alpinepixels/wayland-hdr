@@ -289,3 +289,234 @@ TEST(TestVideoPlayerAudioTimelineAdmission, MovingAdmissionInvalidatesSourceGuar
   EXPECT_FALSE(original);
   EXPECT_TRUE(moved);
 }
+
+
+// ============================================================================
+// A4_2B2B_OUTPUT_ADMISSION_HANDOFF_TESTS
+// ============================================================================
+
+TEST(TestVideoPlayerAudioTimelineAdmission,
+     ReconfigureTimelineAdvanceRejectsSameFrameAfterFreshAdmission)
+{
+  using Capability = CDVDAudioCodec::AudioPacketIdentityCapability;
+
+  CPlaybackOutputAdmission admission;
+  admission.Open();
+
+  uint64_t activeTimelineGeneration{41};
+
+  DVDAudioFrame frame{};
+  frame.nb_frames = 19;
+  frame.packetIdentity = {401, activeTimelineGeneration};
+
+  {
+    auto sourceAdmission = admission.TryAdmit();
+
+    ASSERT_TRUE(
+        ApplyPlaybackOutputAdmission(
+            sourceAdmission,
+            frame));
+
+    ASSERT_TRUE(
+        ApplyDecodedAudioFrameAdmissionResult(
+            frame,
+            Classify(
+                frame.packetIdentity,
+                activeTimelineGeneration,
+                Capability::AVAILABLE)));
+  }
+
+  const AudioPacketIdentity originalIdentity =
+      frame.packetIdentity;
+
+  // Lifecycle work completes while the timeline moves forward.
+  ++activeTimelineGeneration;
+
+  auto outputAdmission = admission.TryAdmit();
+
+  ASSERT_TRUE(
+      ApplyPlaybackOutputAdmission(
+          outputAdmission,
+          frame));
+
+  EXPECT_FALSE(
+      ApplyDecodedAudioFrameAdmissionResult(
+          frame,
+          Classify(
+              frame.packetIdentity,
+              activeTimelineGeneration,
+              Capability::AVAILABLE)));
+
+  EXPECT_EQ(
+      originalIdentity,
+      (AudioPacketIdentity{401, 41}));
+
+  EXPECT_EQ(frame.nb_frames, 0u);
+  EXPECT_EQ(frame.framesOut, 0u);
+  EXPECT_FALSE(frame.packetIdentity.IsValid());
+}
+
+
+TEST(TestVideoPlayerAudioTimelineAdmission,
+     ReconfigureCloseAfterSourceScopeRejectsFreshAdmission)
+{
+  CPlaybackOutputAdmission admission;
+  admission.Open();
+
+  DVDAudioFrame frame{};
+  frame.nb_frames = 19;
+  frame.packetIdentity = {402, 51};
+
+  {
+    auto sourceAdmission = admission.TryAdmit();
+
+    ASSERT_TRUE(
+        ApplyPlaybackOutputAdmission(
+            sourceAdmission,
+            frame));
+  }
+
+  /*
+   * This must complete after the source-admission lexical scope has ended.
+   * The lifecycle phase therefore does not retain ordinary output admission.
+   */
+  admission.Close();
+
+  auto outputAdmission = admission.TryAdmit();
+
+  EXPECT_FALSE(
+      ApplyPlaybackOutputAdmission(
+          outputAdmission,
+          frame));
+
+  EXPECT_EQ(frame.nb_frames, 0u);
+  EXPECT_EQ(frame.framesOut, 0u);
+  EXPECT_FALSE(frame.packetIdentity.IsValid());
+}
+
+
+TEST(TestVideoPlayerAudioTimelineAdmission,
+     ReconfigureCurrentIdentitySurvivesFreshAdmissionWithoutRelabel)
+{
+  using Capability = CDVDAudioCodec::AudioPacketIdentityCapability;
+
+  CPlaybackOutputAdmission admission;
+  admission.Open();
+
+  const uint64_t activeTimelineGeneration{61};
+
+  DVDAudioFrame frame{};
+  frame.nb_frames = 23;
+  frame.packetIdentity = {403, activeTimelineGeneration};
+
+  const AudioPacketIdentity originalIdentity =
+      frame.packetIdentity;
+
+  {
+    auto sourceAdmission = admission.TryAdmit();
+
+    ASSERT_TRUE(
+        ApplyPlaybackOutputAdmission(
+            sourceAdmission,
+            frame));
+
+    ASSERT_TRUE(
+        ApplyDecodedAudioFrameAdmissionResult(
+            frame,
+            Classify(
+                frame.packetIdentity,
+                activeTimelineGeneration,
+                Capability::AVAILABLE)));
+  }
+
+  auto outputAdmission = admission.TryAdmit();
+
+  ASSERT_TRUE(
+      ApplyPlaybackOutputAdmission(
+          outputAdmission,
+          frame));
+
+  ASSERT_TRUE(
+      ApplyDecodedAudioFrameAdmissionResult(
+          frame,
+          Classify(
+              frame.packetIdentity,
+              activeTimelineGeneration,
+              Capability::AVAILABLE)));
+
+  EXPECT_EQ(
+      frame.packetIdentity,
+      originalIdentity);
+
+  EXPECT_EQ(
+      frame.packetIdentity,
+      (AudioPacketIdentity{403, 61}));
+
+  EXPECT_EQ(frame.nb_frames, 23u);
+  EXPECT_EQ(frame.framesOut, 0u);
+}
+
+
+TEST(TestVideoPlayerAudioTimelineAdmission,
+     ReconfigurePartialContinuationPreservesProgressAndIdentityAcrossHandoff)
+{
+  using Capability = CDVDAudioCodec::AudioPacketIdentityCapability;
+
+  CPlaybackOutputAdmission admission;
+  admission.Open();
+
+  const uint64_t activeTimelineGeneration{71};
+
+  DVDAudioFrame frame{};
+  frame.nb_frames = 29;
+  frame.framesOut = 11;
+  frame.packetIdentity = {404, activeTimelineGeneration};
+
+  const AudioPacketIdentity originalIdentity =
+      frame.packetIdentity;
+
+  {
+    auto sourceAdmission = admission.TryAdmit();
+
+    ASSERT_TRUE(
+        ApplyPlaybackOutputAdmission(
+            sourceAdmission,
+            frame));
+
+    ASSERT_TRUE(
+        ApplyDecodedAudioFrameAdmissionResult(
+            frame,
+            Classify(
+                frame.packetIdentity,
+                activeTimelineGeneration,
+                Capability::AVAILABLE)));
+  }
+
+  auto outputAdmission = admission.TryAdmit();
+
+  ASSERT_TRUE(
+      ApplyPlaybackOutputAdmission(
+          outputAdmission,
+          frame));
+
+  ASSERT_TRUE(
+      ApplyDecodedAudioFrameAdmissionResult(
+          frame,
+          Classify(
+              frame.packetIdentity,
+              activeTimelineGeneration,
+              Capability::AVAILABLE)));
+
+  EXPECT_TRUE(
+      IsPendingDecodedAudioFrame(frame));
+
+  EXPECT_EQ(frame.framesOut, 11u);
+
+  EXPECT_EQ(
+      frame.packetIdentity,
+      originalIdentity);
+
+  EXPECT_EQ(
+      frame.packetIdentity,
+      (AudioPacketIdentity{404, 71}));
+}

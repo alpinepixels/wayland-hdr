@@ -8,6 +8,8 @@
 
 #pragma once
 
+#include "cores/AudioEngine/Interfaces/AEStreamLifecycle.h"
+
 #include "cores/AudioEngine/AESinkFactory.h"
 #include "cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.h"
 #include "cores/AudioEngine/Interfaces/AE.h"
@@ -34,6 +36,7 @@ struct SinkConfig
   CEngineStats* stats{nullptr};
   std::string device;
   uint64_t requestId{0};
+  AEStreamLifecycleRequest lifecycleRequest;
 };
 
 struct SinkReply

@@ -924,53 +924,186 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
           }
           return;
         case CActiveAEDataProtocol::NEWSTREAM:
-          MsgStreamNew *streamMsg;
-          CActiveAEStream *stream;
-          streamMsg = reinterpret_cast<MsgStreamNew*>(msg->data);
-          stream = CreateStream(streamMsg);
-          if(stream)
+        {
+          auto* payload =
+              static_cast<
+                  CPayloadWrap<MsgStreamNew>*>(
+                      msg->payloadObj.get());
+
+          MsgStreamNew* streamMsg =
+              payload
+                  ? payload->GetPlayload()
+                  : nullptr;
+
+          if (!streamMsg)
           {
-            LoadSettings();
-            Configure();
-            if (streamMsg->format.m_dataFormat == AE_FMT_RAW && m_extError)
-            {
-              const bool rollbackComplete = RollbackProvisionalStream(stream);
-              msg->Reply(CActiveAEDataProtocol::ERR);
-              switch (ResolveProvisionalStream(false, rollbackComplete))
+            msg->Reply(
+                CActiveAEDataProtocol::ERR);
+
+            return;
+          }
+
+          const AEStreamLifecycleRequest
+              lifecycleRequest =
+                  streamMsg->lifecycleRequest;
+
+          /*
+           * Earliest physical stream-creation authorization boundary.
+           */
+          if (lifecycleRequest.IsValid() &&
+              lifecycleRequest.IsRevoked())
+          {
+            msg->Reply(
+                CActiveAEDataProtocol::ERR);
+
+            return;
+          }
+
+          CActiveAEStream* stream =
+              CreateStream(
+                  streamMsg);
+
+          if (!stream)
+          {
+            msg->Reply(
+                CActiveAEDataProtocol::ERR);
+
+            return;
+          }
+
+          const auto rollbackAndReply =
+              [&]
               {
-                case ProvisionalStreamResolution::ROLLED_BACK:
-                  m_state = AE_TOP_CONFIGURED_PLAY;
-                  m_extTimeout = 0ms;
-                  break;
-                case ProvisionalStreamResolution::ROLLBACK_FAILED:
-                  m_state = AE_TOP_ERROR;
-                  m_extTimeout = 500ms;
-                  break;
-                case ProvisionalStreamResolution::COMMITTED:
-                  CLog::Log(LOGERROR,
-                            "CActiveAE::{} - invalid committed result for failed raw activation",
-                            __FUNCTION__);
-                  m_state = AE_TOP_ERROR;
-                  m_extTimeout = 500ms;
-                  break;
-              }
-              return;
-            }
-            msg->Reply(CActiveAEDataProtocol::ACC, &stream, sizeof(CActiveAEStream*));
-            if (!m_extError)
-            {
-              m_state = AE_TOP_CONFIGURED_PLAY;
-              m_extTimeout = 0ms;
-            }
-            else
-            {
-              m_state = AE_TOP_ERROR;
-              m_extTimeout = 500ms;
-            }
+                /*
+                 * Physical provisional ownership belongs to ActiveAE after
+                 * CreateStream. Remove it before restoring the predecessor
+                 * output configuration.
+                 */
+                const bool rollbackComplete =
+                    RollbackProvisionalStream(
+                        stream);
+
+                msg->Reply(
+                    CActiveAEDataProtocol::ERR);
+
+                switch (
+                    ResolveProvisionalStream(
+                        false,
+                        rollbackComplete))
+                {
+                  case ProvisionalStreamResolution::
+                      ROLLED_BACK:
+
+                    m_state =
+                        AE_TOP_CONFIGURED_PLAY;
+
+                    m_extTimeout =
+                        0ms;
+
+                    break;
+
+
+                  case ProvisionalStreamResolution::
+                      ROLLBACK_FAILED:
+
+                    m_state =
+                        AE_TOP_ERROR;
+
+                    m_extTimeout =
+                        500ms;
+
+                    break;
+
+
+                  case ProvisionalStreamResolution::
+                      COMMITTED:
+
+                    CLog::Log(
+                        LOGERROR,
+                        "CActiveAE::{} - invalid committed result "
+                        "for rolled-back NEWSTREAM",
+                        __FUNCTION__);
+
+                    m_state =
+                        AE_TOP_ERROR;
+
+                    m_extTimeout =
+                        500ms;
+
+                    break;
+                }
+              };
+
+          LoadSettings();
+
+          Configure(
+              nullptr,
+              lifecycleRequest.IsValid()
+                  ? &lifecycleRequest
+                  : nullptr);
+
+          /*
+           * Qualified physical creation is atomic across nested CONFIGURE.
+           */
+          if (lifecycleRequest.IsValid() &&
+              (lifecycleRequest.IsRevoked() ||
+               m_extError))
+          {
+            rollbackAndReply();
+
+            return;
+          }
+
+          /*
+           * Preserve legacy RAW activation rollback semantics for callers
+           * that do not participate in qualified lifecycle creation.
+           */
+          if (!lifecycleRequest.IsValid() &&
+              streamMsg->format.m_dataFormat ==
+                  AE_FMT_RAW &&
+              m_extError)
+          {
+            rollbackAndReply();
+
+            return;
+          }
+
+          /*
+           * Explicit post-CONFIGURE / pre-publication authority boundary.
+           */
+          if (lifecycleRequest.IsValid() &&
+              lifecycleRequest.IsRevoked())
+          {
+            rollbackAndReply();
+
+            return;
+          }
+
+          msg->Reply(
+              CActiveAEDataProtocol::ACC,
+              &stream,
+              sizeof(CActiveAEStream*));
+
+          if (!m_extError)
+          {
+            m_state =
+                AE_TOP_CONFIGURED_PLAY;
+
+            m_extTimeout =
+                0ms;
           }
           else
-            msg->Reply(CActiveAEDataProtocol::ERR);
+          {
+            m_state =
+                AE_TOP_ERROR;
+
+            m_extTimeout =
+                500ms;
+          }
+
           return;
+        }
+
         case CActiveAEDataProtocol::STREAMSAMPLE:
           MsgStreamSample *msgData;
           CSampleBuffer *samples;
@@ -1012,6 +1145,7 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
           m_state = AE_TOP_CONFIGURED_PLAY;
           return;
         case CActiveAEDataProtocol::DRAINSTREAM:
+          CActiveAEStream *stream;
           stream = *(CActiveAEStream**)msg->data;
           if (stream->m_lifecycleRequest.IsValid() &&
               stream->m_lifecycleRequest.IsRevoked())
@@ -1360,7 +1494,9 @@ AEAudioFormat CActiveAE::GetInputFormat(AEAudioFormat *desiredFmt)
   return inputFormat;
 }
 
-void CActiveAE::Configure(AEAudioFormat *desiredFmt)
+void CActiveAE::Configure(
+    AEAudioFormat* desiredFmt,
+    const AEStreamLifecycleRequest* lifecycleRequest)
 {
   bool initSink = false;
 
@@ -1388,7 +1524,7 @@ void CActiveAE::Configure(AEAudioFormat *desiredFmt)
     // Do not leave its contract published if replacement activation fails.
     m_activeSinkContract.reset();
     m_stats.InvalidateSink();
-    if (!InitSink())
+    if (!InitSink(lifecycleRequest))
       return;
     m_settings.driver = dev.driver;
     m_currDevice = dev.name;
@@ -1699,6 +1835,8 @@ CActiveAEStream* CActiveAE::CreateStream(MsgStreamNew *streamMsg)
     stream->m_forceResampler = true;
 
   stream->m_pClock = streamMsg->clock;
+
+  stream->m_lifecycleRequest = streamMsg->lifecycleRequest;
 
   m_streams.push_back(stream);
   m_stats.AddStream(stream->m_id);
@@ -2091,59 +2229,214 @@ bool CActiveAE::NeedReconfigureSink()
   return !m_activeSinkContract || *m_activeSinkContract != requestedContract;
 }
 
-bool CActiveAE::InitSink()
+bool CActiveAE::InitSink(
+    const AEStreamLifecycleRequest* lifecycleRequest)
 {
   SinkConfig config;
-  config.format = m_sinkRequestFormat;
-  config.stats = &m_stats;
-  config.device = (m_sinkRequestFormat.m_dataFormat == AE_FMT_RAW) ? m_settings.passthroughdevice
-                                                                   : m_settings.device;
-  config.requestId = ++m_sinkRequestId;
-  // send message to sink
-  m_sink.m_controlPort.SendOutMessage(CSinkControlProtocol::SETNOISETYPE, &m_settings.streamNoise, sizeof(bool));
-  m_sink.m_controlPort.SendOutMessage(CSinkControlProtocol::SETSILENCETIMEOUT,
-                                      &m_settings.silenceTimeoutMinutes, sizeof(int));
 
-  Message *reply;
-  if (m_sink.m_controlPort.SendOutMessageSync(
-          CSinkControlProtocol::CONFIGURE, &reply, SINK_CONFIGURE_REPLY_TIMEOUT,
-          new CPayloadWrap<SinkConfig>(config)))
+  config.format =
+      m_sinkRequestFormat;
+
+  config.stats =
+      &m_stats;
+
+  config.device =
+      (m_sinkRequestFormat.m_dataFormat == AE_FMT_RAW)
+          ? m_settings.passthroughdevice
+          : m_settings.device;
+
+  config.requestId =
+      ++m_sinkRequestId;
+
+  if (lifecycleRequest)
   {
-    bool success = reply->signal == CSinkControlProtocol::ACC;
-    if (!success)
-    {
-      reply->Release();
-      CLog::Log(LOGERROR, "ActiveAE::{} - returned error", __FUNCTION__);
-      if (config.format.m_dataFormat == AE_FMT_RAW)
-        RejectPassthroughContract(MakeSinkOutputContract(config.format, config.device));
-      m_extError = true;
-      return false;
-    }
-    SinkReply *data;
-    data = reinterpret_cast<SinkReply*>(reply->data);
-    if (data)
-    {
-      m_sinkFormat = data->format;
-      m_sinkHasVolume = data->hasVolume;
-      m_stats.SetSinkCacheTotal(data->cacheTotal);
-      m_stats.SetSinkLatency(data->latency);
-      m_stats.SetCurrentSinkFormat(m_sinkFormat);
-      m_stats.SetSinkNeedIec(m_sink.NeedIecPack());
-    }
-    reply->Release();
+    config.lifecycleRequest =
+        *lifecycleRequest;
+  }
+
+  // send message to sink
+  m_sink.m_controlPort.SendOutMessage(
+      CSinkControlProtocol::SETNOISETYPE,
+      &m_settings.streamNoise,
+      sizeof(bool));
+
+  m_sink.m_controlPort.SendOutMessage(
+      CSinkControlProtocol::SETSILENCETIMEOUT,
+      &m_settings.silenceTimeoutMinutes,
+      sizeof(int));
+
+  Message* reply = nullptr;
+
+  bool receivedReply = false;
+
+  Actor::SyncWaitResult waitResult =
+      Actor::SyncWaitResult::REPLIED;
+
+  if (config.lifecycleRequest.IsValid())
+  {
+    waitResult =
+        m_sink.m_controlPort
+            .SendOutMessageSyncInterruptible(
+                CSinkControlProtocol::CONFIGURE,
+                &reply,
+                SINK_CONFIGURE_REPLY_TIMEOUT,
+                config.lifecycleRequest.Event(),
+                [&config]
+                {
+                  return config
+                      .lifecycleRequest
+                      .IsRevoked();
+                },
+                new CPayloadWrap<
+                    SinkConfig>(config));
+
+    receivedReply =
+        waitResult ==
+        Actor::SyncWaitResult::REPLIED;
   }
   else
   {
-    CLog::Log(LOGERROR, "ActiveAE::{} - failed to init request={}", __FUNCTION__,
-              config.requestId);
-    if (config.format.m_dataFormat == AE_FMT_RAW)
-      RejectPassthroughContract(MakeSinkOutputContract(config.format, config.device));
+    receivedReply =
+        m_sink.m_controlPort
+            .SendOutMessageSync(
+                CSinkControlProtocol::CONFIGURE,
+                &reply,
+                SINK_CONFIGURE_REPLY_TIMEOUT,
+                new CPayloadWrap<
+                    SinkConfig>(config));
+  }
+
+  if (!receivedReply)
+  {
+    if (waitResult ==
+        Actor::SyncWaitResult::INTERRUPTED)
+    {
+      CLog::Log(
+          LOGDEBUG,
+          "ActiveAE::{} - CONFIGURE lifecycle revoked request={}",
+          __FUNCTION__,
+          config.requestId);
+
+      m_extError = true;
+      return false;
+    }
+
+    /*
+     * A timed-out qualified CONFIGURE cannot remain authoritative.
+     */
+    if (config.lifecycleRequest.IsValid() &&
+        config.lifecycleRequest.cancellation)
+    {
+      config.lifecycleRequest
+          .cancellation
+          ->Revoke();
+    }
+
+    CLog::Log(
+        LOGERROR,
+        "ActiveAE::{} - failed to init request={}",
+        __FUNCTION__,
+        config.requestId);
+
+    if (config.format.m_dataFormat ==
+        AE_FMT_RAW)
+    {
+      RejectPassthroughContract(
+          MakeSinkOutputContract(
+              config.format,
+              config.device));
+    }
+
     m_stats.InvalidateSink();
+
     m_extError = true;
+
     return false;
   }
 
+  const bool success =
+      reply &&
+      reply->signal ==
+          CSinkControlProtocol::ACC;
+
+  if (!success)
+  {
+    if (reply)
+      reply->Release();
+
+    /*
+     * Lifecycle revocation is not a sink-capability rejection.
+     */
+    const bool revoked =
+        config.lifecycleRequest.IsValid() &&
+        config.lifecycleRequest.IsRevoked();
+
+    if (!revoked)
+    {
+      CLog::Log(
+          LOGERROR,
+          "ActiveAE::{} - returned error",
+          __FUNCTION__);
+
+      if (config.format.m_dataFormat ==
+          AE_FMT_RAW)
+      {
+        RejectPassthroughContract(
+            MakeSinkOutputContract(
+                config.format,
+                config.device));
+      }
+    }
+
+    m_extError = true;
+
+    return false;
+  }
+
+  /*
+   * A sink-thread ACC is not enough if lifecycle authority was superseded
+   * before ActiveAE commits the physical result.
+   */
+  if (config.lifecycleRequest.IsValid() &&
+      config.lifecycleRequest.IsRevoked())
+  {
+    reply->Release();
+
+    m_extError = true;
+
+    return false;
+  }
+
+  SinkReply* data =
+      reinterpret_cast<
+          SinkReply*>(
+              reply->data);
+
+  if (data)
+  {
+    m_sinkFormat =
+        data->format;
+
+    m_sinkHasVolume =
+        data->hasVolume;
+
+    m_stats.SetSinkCacheTotal(
+        data->cacheTotal);
+
+    m_stats.SetSinkLatency(
+        data->latency);
+
+    m_stats.SetCurrentSinkFormat(
+        m_sinkFormat);
+
+    m_stats.SetSinkNeedIec(
+        m_sink.NeedIecPack());
+  }
+
+  reply->Release();
+
   m_inMsgEvent.Reset();
+
   return true;
 }
 
@@ -3743,55 +4036,191 @@ bool CActiveAE::ResampleSound(CActiveAESound *sound)
 // Streams
 //-----------------------------------------------------------------------------
 
-IAE::StreamPtr CActiveAE::MakeStream(AEAudioFormat& audioFormat,
-                                     unsigned int options,
-                                     IAEClockCallback* clock)
+IAE::StreamPtr CActiveAE::MakeStream(
+    AEAudioFormat& audioFormat,
+    unsigned int options,
+    IAEClockCallback* clock)
 {
-  if (audioFormat.m_dataFormat <= AE_FMT_INVALID || audioFormat.m_dataFormat >= AE_FMT_MAX)
+  return MakeStreamInternal(
+      audioFormat,
+      options,
+      clock,
+      AEStreamLifecycleRequest{});
+}
+
+IAE::StreamPtr CActiveAE::MakeStreamWithLifecycle(
+    AEAudioFormat& audioFormat,
+    unsigned int options,
+    IAEClockCallback* clock,
+    const AEStreamLifecycleRequest& lifecycleRequest)
+{
+  return MakeStreamInternal(
+      audioFormat,
+      options,
+      clock,
+      lifecycleRequest);
+}
+
+IAE::StreamPtr CActiveAE::MakeStreamInternal(
+    AEAudioFormat& audioFormat,
+    unsigned int options,
+    IAEClockCallback* clock,
+    const AEStreamLifecycleRequest& lifecycleRequest)
+{
+  if (audioFormat.m_dataFormat <= AE_FMT_INVALID ||
+      audioFormat.m_dataFormat >= AE_FMT_MAX)
   {
     return nullptr;
   }
 
   if (IsSuspended())
-    return NULL;
+    return nullptr;
 
   //! @todo pass number of samples in audio packet
 
   AEAudioFormat format = audioFormat;
-  NormalizeStreamOutputContract(format);
-  format.m_frames = format.m_sampleRate / 10;
+
+  NormalizeStreamOutputContract(
+      format);
+
+  format.m_frames =
+      format.m_sampleRate / 10;
 
   if (format.m_dataFormat != AE_FMT_RAW)
   {
-    format.m_frameSize = format.m_channelLayout.Count() *
-                         (CAEUtil::DataFormatToBits(format.m_dataFormat) >> 3);
+    format.m_frameSize =
+        format.m_channelLayout.Count() *
+        (CAEUtil::DataFormatToBits(
+             format.m_dataFormat) >> 3);
   }
   else
+  {
     format.m_frameSize = 1;
+  }
 
   MsgStreamNew msg;
+
   msg.format = format;
   msg.options = options;
   msg.clock = clock;
 
-  Message *reply;
-  static_assert(STREAM_CREATE_REPLY_TIMEOUT > SINK_CONFIGURE_REPLY_TIMEOUT);
-  if (m_dataPort.SendOutMessageSync(CActiveAEDataProtocol::NEWSTREAM, &reply,
-                                    STREAM_CREATE_REPLY_TIMEOUT, &msg, sizeof(MsgStreamNew)))
+  msg.lifecycleRequest =
+      lifecycleRequest;
+
+  Message* reply = nullptr;
+
+  static_assert(
+      STREAM_CREATE_REPLY_TIMEOUT >
+      SINK_CONFIGURE_REPLY_TIMEOUT);
+
+  bool receivedReply = false;
+
+  Actor::SyncWaitResult waitResult =
+      Actor::SyncWaitResult::REPLIED;
+
+  if (lifecycleRequest.IsValid())
   {
-    bool success = reply->signal == CActiveAEControlProtocol::ACC;
-    if (success)
-    {
-      IAE::StreamPtr stream(*reinterpret_cast<CActiveAEStream**>(reply->data),
-                            IAEStreamDeleter(*this));
-      reply->Release();
-      return stream;
-    }
-    reply->Release();
+    waitResult =
+        m_dataPort
+            .SendOutMessageSyncInterruptible(
+                CActiveAEDataProtocol::NEWSTREAM,
+                &reply,
+                STREAM_CREATE_REPLY_TIMEOUT,
+                lifecycleRequest.Event(),
+                [&lifecycleRequest]
+                {
+                  return lifecycleRequest
+                      .IsRevoked();
+                },
+                new CPayloadWrap<
+                    MsgStreamNew>(msg));
+
+    receivedReply =
+        waitResult ==
+        Actor::SyncWaitResult::REPLIED;
+  }
+  else
+  {
+    receivedReply =
+        m_dataPort.SendOutMessageSync(
+            CActiveAEDataProtocol::NEWSTREAM,
+            &reply,
+            STREAM_CREATE_REPLY_TIMEOUT,
+            new CPayloadWrap<
+                MsgStreamNew>(msg));
   }
 
-  CLog::Log(LOGERROR, "ActiveAE::{} - could not create stream", __FUNCTION__);
-  return NULL;
+  if (!receivedReply)
+  {
+    if (waitResult ==
+        Actor::SyncWaitResult::INTERRUPTED)
+    {
+      CLog::Log(
+          LOGDEBUG,
+          "ActiveAE::{} - NEWSTREAM lifecycle revoked",
+          __FUNCTION__);
+
+      return nullptr;
+    }
+
+    /*
+     * A synchronous creator that has abandoned a qualified request may not
+     * leave that request authoritative for eventual receiver completion.
+     */
+    if (lifecycleRequest.IsValid() &&
+        lifecycleRequest.cancellation)
+    {
+      lifecycleRequest
+          .cancellation
+          ->Revoke();
+    }
+
+    CLog::Log(
+        LOGERROR,
+        "ActiveAE::{} - could not create stream",
+        __FUNCTION__);
+
+    return nullptr;
+  }
+
+  const bool success =
+      reply &&
+      reply->signal ==
+          CActiveAEControlProtocol::ACC;
+
+  if (!success)
+  {
+    if (reply)
+      reply->Release();
+
+    CLog::Log(
+        LOGERROR,
+        "ActiveAE::{} - could not create stream",
+        __FUNCTION__);
+
+    return nullptr;
+  }
+
+  IAE::StreamPtr stream(
+      *reinterpret_cast<
+          CActiveAEStream**>(
+              reply->data),
+      IAEStreamDeleter(*this));
+
+  reply->Release();
+
+  /*
+   * Reply publication wins ActorProtocol's local race. The lifecycle
+   * generation still remains authoritative before this physical stream
+   * can escape the creation API.
+   */
+  if (lifecycleRequest.IsValid() &&
+      lifecycleRequest.IsRevoked())
+  {
+    return nullptr;
+  }
+
+  return stream;
 }
 
 bool CActiveAE::FreeStream(IAEStream *stream, bool finish)

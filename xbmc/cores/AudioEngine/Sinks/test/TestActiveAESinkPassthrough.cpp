@@ -832,3 +832,238 @@ TEST(TestActiveAESinkPassthrough,
 
   pending->Release();
 }
+
+
+// ============================================================================
+// A4_2B2A_NEWSTREAM_CONFIGURE_TESTS
+// ============================================================================
+
+TEST(TestActiveAESinkPassthrough,
+     RevokedNewStreamMessageRetainsLifecyclePayloadAfterCallerDetach)
+{
+  Protocol protocol(
+      "a4.2b2a-newstream");
+
+  CAEStreamLifecycleAuthority authority;
+
+  const auto request =
+      authority.BeginRequest();
+
+  MsgStreamNew transaction{};
+
+  transaction.lifecycleRequest =
+      request;
+
+  auto waiter =
+      std::async(
+          std::launch::async,
+          [&]
+          {
+            Message* reply =
+                nullptr;
+
+            const auto result =
+                protocol.SendOutMessageSyncInterruptible(
+                    CActiveAEDataProtocol::NEWSTREAM,
+                    &reply,
+                    std::chrono::seconds{5},
+                    request.Event(),
+                    [&request]
+                    {
+                      return request.IsRevoked();
+                    },
+                    new CPayloadWrap<
+                        MsgStreamNew>(
+                            transaction));
+
+            if (reply)
+              reply->Release();
+
+            return result;
+          });
+
+  Message* pending =
+      nullptr;
+
+  while (!protocol.ReceiveOutMessage(
+      &pending))
+  {
+    std::this_thread::yield();
+  }
+
+  ASSERT_NE(
+      pending,
+      nullptr);
+
+  authority.Revoke();
+
+  ASSERT_EQ(
+      waiter.wait_for(
+          std::chrono::seconds{1}),
+      std::future_status::ready);
+
+  EXPECT_EQ(
+      waiter.get(),
+      Actor::SyncWaitResult::INTERRUPTED);
+
+  auto* wrapped =
+      dynamic_cast<
+          CPayloadWrap<
+              MsgStreamNew>*>(
+                  pending
+                      ->payloadObj
+                      .get());
+
+  ASSERT_NE(
+      wrapped,
+      nullptr);
+
+  const MsgStreamNew* retained =
+      wrapped->GetPlayload();
+
+  ASSERT_NE(
+      retained,
+      nullptr);
+
+  EXPECT_EQ(
+      retained
+          ->lifecycleRequest
+          .requestSequence,
+      request.requestSequence);
+
+  EXPECT_EQ(
+      retained
+          ->lifecycleRequest
+          .lifecycleGeneration,
+      request.lifecycleGeneration);
+
+  EXPECT_TRUE(
+      retained
+          ->lifecycleRequest
+          .IsRevoked());
+
+  EXPECT_TRUE(
+      pending->Reply(
+          CActiveAEDataProtocol::ERR));
+
+  pending->Release();
+}
+
+
+TEST(TestActiveAESinkPassthrough,
+     RevokedSinkConfigureMessageRetainsLifecyclePayloadAfterCallerDetach)
+{
+  Protocol protocol(
+      "a4.2b2a-configure");
+
+  CAEStreamLifecycleAuthority authority;
+
+  const auto request =
+      authority.BeginRequest();
+
+  SinkConfig config{};
+
+  config.requestId =
+      77;
+
+  config.lifecycleRequest =
+      request;
+
+  auto waiter =
+      std::async(
+          std::launch::async,
+          [&]
+          {
+            Message* reply =
+                nullptr;
+
+            const auto result =
+                protocol.SendOutMessageSyncInterruptible(
+                    CSinkControlProtocol::CONFIGURE,
+                    &reply,
+                    std::chrono::seconds{5},
+                    request.Event(),
+                    [&request]
+                    {
+                      return request.IsRevoked();
+                    },
+                    new CPayloadWrap<
+                        SinkConfig>(
+                            config));
+
+            if (reply)
+              reply->Release();
+
+            return result;
+          });
+
+  Message* pending =
+      nullptr;
+
+  while (!protocol.ReceiveOutMessage(
+      &pending))
+  {
+    std::this_thread::yield();
+  }
+
+  ASSERT_NE(
+      pending,
+      nullptr);
+
+  authority.Revoke();
+
+  ASSERT_EQ(
+      waiter.wait_for(
+          std::chrono::seconds{1}),
+      std::future_status::ready);
+
+  EXPECT_EQ(
+      waiter.get(),
+      Actor::SyncWaitResult::INTERRUPTED);
+
+  auto* wrapped =
+      dynamic_cast<
+          CPayloadWrap<
+              SinkConfig>*>(
+                  pending
+                      ->payloadObj
+                      .get());
+
+  ASSERT_NE(
+      wrapped,
+      nullptr);
+
+  const SinkConfig* retained =
+      wrapped->GetPlayload();
+
+  ASSERT_NE(
+      retained,
+      nullptr);
+
+  EXPECT_EQ(
+      retained->requestId,
+      77u);
+
+  EXPECT_EQ(
+      retained
+          ->lifecycleRequest
+          .requestSequence,
+      request.requestSequence);
+
+  EXPECT_EQ(
+      retained
+          ->lifecycleRequest
+          .lifecycleGeneration,
+      request.lifecycleGeneration);
+
+  EXPECT_TRUE(
+      retained
+          ->lifecycleRequest
+          .IsRevoked());
+
+  EXPECT_TRUE(
+      pending->Reply(
+          CSinkControlProtocol::ERR));
+
+  pending->Release();
+}

@@ -8,6 +8,8 @@
 
 #pragma once
 
+#include "cores/AudioEngine/Interfaces/AEStreamLifecycle.h"
+
 #include "ActiveAESink.h"
 #include "cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.h"
 #include "cores/AudioEngine/Interfaces/AESound.h"
@@ -186,6 +188,7 @@ struct MsgStreamNew
   AEAudioFormat format;
   unsigned int options;
   IAEClockCallback *clock;
+  AEStreamLifecycleRequest lifecycleRequest;
 };
 
 struct MsgStreamFree
@@ -306,6 +309,12 @@ public:
                             unsigned int options = 0,
                             IAEClockCallback* clock = NULL) override;
 
+  IAE::StreamPtr MakeStreamWithLifecycle(
+      AEAudioFormat& audioFormat,
+      unsigned int options,
+      IAEClockCallback* clock,
+      const AEStreamLifecycleRequest& lifecycleRequest) override;
+
   /* returns a new sound object */
   IAE::SoundPtr MakeSound(const std::string& file) override;
 
@@ -356,7 +365,8 @@ protected:
 protected:
   void Process() override;
   void StateMachine(int signal, Protocol *port, Message *msg);
-  bool InitSink();
+  bool InitSink(
+      const AEStreamLifecycleRequest* lifecycleRequest = nullptr);
   void DrainSink();
   void UnconfigureSink();
   void Dispose();
@@ -370,10 +380,18 @@ protected:
   void ApplySettingsToFormat(AEAudioFormat& format,
                              const AudioSettings& settings,
                              int* mode = NULL);
-  void Configure(AEAudioFormat *desiredFmt = NULL);
+  void Configure(
+      AEAudioFormat* desiredFmt = NULL,
+      const AEStreamLifecycleRequest* lifecycleRequest = nullptr);
   bool RollbackProvisionalStream(CActiveAEStream* stream);
   AEAudioFormat GetInputFormat(AEAudioFormat *desiredFmt = NULL);
   CActiveAEStream* CreateStream(MsgStreamNew *streamMsg);
+
+  IAE::StreamPtr MakeStreamInternal(
+      AEAudioFormat& audioFormat,
+      unsigned int options,
+      IAEClockCallback* clock,
+      const AEStreamLifecycleRequest& lifecycleRequest);
   void PurgeMessagesForStream(CActiveAEStream* stream);
   void DiscardStream(CActiveAEStream *stream);
   void SFlushStream(CActiveAEStream *stream);

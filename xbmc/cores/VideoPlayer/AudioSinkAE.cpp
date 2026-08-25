@@ -63,15 +63,28 @@ bool CAudioSinkAE::Create(const DVDAudioFrame &audioframe, AVCodecID codec, bool
       m_lifecycleAuthority.BeginRequest();
 
   AEAudioFormat format = audioframe.format;
-  m_pAudioStream = CServiceBroker::GetActiveAE()->MakeStream(
-    format,
-    options,
-    this
-  );
+  m_pAudioStream =
+      CServiceBroker::GetActiveAE()->MakeStreamWithLifecycle(
+          format,
+          options,
+          this,
+          lifecycleRequest);
   if (!m_pAudioStream)
     return false;
 
-  m_pAudioStream->SetLifecycleRequest(lifecycleRequest);
+  /*
+   * Final ownership boundary before the new physical stream becomes current
+   * in CAudioSinkAE.
+   */
+  if (lifecycleRequest.IsRevoked())
+  {
+    m_pAudioStream.reset();
+
+    return false;
+  }
+
+  m_pAudioStream->SetLifecycleRequest(
+      lifecycleRequest);
 
   m_dataFormat = audioframe.format.m_dataFormat;
   m_sampleRate = audioframe.format.m_sampleRate;

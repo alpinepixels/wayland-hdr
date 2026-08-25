@@ -661,129 +661,165 @@ VideoPlayerAudioOutputResult CVideoPlayerAudio::ProcessDecoderOutput(
   if (transportWaitState)
     transportWaitState->Reset();
 
+  const bool preparingNewFrame = !IsPendingDecodedAudioFrame(audioframe);
+  bool reconfigureOutput = false;
+
+  {
+    /*
+     * A4.2b2b SOURCE admission.
+     *
+     * This admission protects decoder/source qualification only. It ends
+     * before any potentially blocking AudioEngine lifecycle transaction.
+     */
+    auto sourceAdmission = m_outputAdmission.TryAdmit();
+    if (!ApplyPlaybackOutputAdmission(sourceAdmission, audioframe))
+      return VideoPlayerAudioOutputResult::IDLE;
+
+    if (preparingNewFrame)
+    {
+      audioframe.hasDownmix = false;
+      audioframe.ResetPacketIdentity();
+
+      m_pAudioCodec->GetData(audioframe);
+
+      if (audioframe.nb_frames == 0)
+      {
+        return VideoPlayerAudioOutputResult::IDLE;
+      }
+
+      if (!AdmitDecodedAudioFrame(audioframe))
+        return VideoPlayerAudioOutputResult::IDLE;
+
+      CLog::Log(LOGDEBUG,
+                "AUDIOFRAME decoded sequence={} generation={} pts={:f} frames={} framesOut={}",
+                audioframe.packetIdentity.packetSequence,
+                audioframe.packetIdentity.timelineGeneration, audioframe.pts,
+                audioframe.nb_frames, audioframe.framesOut);
+
+      audioframe.hasTimestamp = true;
+      if (audioframe.pts == DVD_NOPTS_VALUE)
+      {
+        audioframe.pts = m_audioClock;
+        audioframe.hasTimestamp = false;
+      }
+      else
+      {
+        m_audioClock = audioframe.pts;
+      }
+
+      if (audioframe.format.m_sampleRate && m_streaminfo.samplerate != (int) audioframe.format.m_sampleRate)
+      {
+        // The sample rate has changed or we just got it for the first time
+        // for this stream. See if we should enable/disable passthrough due
+        // to it.
+        m_streaminfo.samplerate = audioframe.format.m_sampleRate;
+        if (SwitchCodecIfNeeded())
+        {
+          audioframe.nb_frames = 0;
+          audioframe.ResetPacketIdentity();
+          return VideoPlayerAudioOutputResult::IDLE;
+        }
+      }
+
+      // if stream switches to realtime, disable pass through
+      // or switch to resample
+      if (m_processInfo.IsRealtimeStream() && m_synctype != SYNC_RESAMPLE)
+      {
+        m_synctype = SYNC_RESAMPLE;
+        if (SwitchCodecIfNeeded())
+        {
+          audioframe.nb_frames = 0;
+          audioframe.ResetPacketIdentity();
+          return VideoPlayerAudioOutputResult::IDLE;
+        }
+      }
+
+      // Display reset event has occurred
+      // See if we should enable passthrough
+      if (m_displayReset)
+      {
+        if (SwitchCodecIfNeeded())
+        {
+          audioframe.nb_frames = 0;
+          audioframe.ResetPacketIdentity();
+          return VideoPlayerAudioOutputResult::IDLE;
+        }
+      }
+
+      // demuxer reads metatags that influence channel layout
+      if (m_streaminfo.codec == AV_CODEC_ID_FLAC && m_streaminfo.channellayout)
+        audioframe.format.m_channelLayout = CAEUtil::GetAEChannelLayout(m_streaminfo.channellayout);
+
+      // we have successfully decoded an audio frame, setup renderer to match
+      reconfigureOutput = !m_audioSink.IsValidFormat(audioframe);
+
+    }
+    else if (!RevalidatePendingDecodedAudioFrame(audioframe))
+    {
+      return VideoPlayerAudioOutputResult::IDLE;
+    }
+  }
+
+  // A4.2b2b: source admission released before lifecycle work.
+
+  if (reconfigureOutput)
+  {
+    /*
+     * RECONFIGURE.
+     *
+     * A4.2b2b deliberately executes the physical lifecycle transaction
+     * without ordinary PlaybackOutputAdmission ownership. DRAIN,
+     * FREESTREAM, NEWSTREAM and nested CONFIGURE are revocable by the
+     * lifecycle authority established in A4.2a/b1/b2a.
+     *
+     * Valid already-authorized old-format audio is still allowed to finish
+     * only under the existing advancing-playback boundary policy.
+     */
+    if (m_speed)
+      m_audioSink.DrainForPlaybackBoundary();
+
+    /*
+     * Revoke the old transport generation before releasing the old stream.
+     * A later writer captures the new cancellation generation after the
+     * new output contract has been established.
+     */
+    AbortOutput();
+
+    m_audioSink.Destroy(false);
+
+    if (!m_audioSink.Create(audioframe, m_streaminfo.codec, m_synctype == SYNC_RESAMPLE))
+    {
+      CLog::Log(LOGERROR, "{} - failed to create audio renderer", __FUNCTION__);
+      if (audioframe.passthrough && SwitchCodecIfNeeded())
+      {
+        audioframe.nb_frames = 0;
+        audioframe.ResetPacketIdentity();
+      }
+      return VideoPlayerAudioOutputResult::IDLE;
+    }
+
+    m_prevsynctype = -1;
+
+    if (m_syncState == IDVDStreamPlayer::SYNC_INSYNC)
+      m_audioSink.Resume();
+  }
+
+  /*
+   * A4.2b2b OUTPUT admission.
+   *
+   * Lifecycle completion does not authorize this decoded frame. Acquire a
+   * fresh output lease first, then revalidate the exact immutable packet
+   * identity against the current timeline while that lease is held.
+   */
   auto outputAdmission = m_outputAdmission.TryAdmit();
   if (!ApplyPlaybackOutputAdmission(outputAdmission, audioframe))
     return VideoPlayerAudioOutputResult::IDLE;
 
-  if (!IsPendingDecodedAudioFrame(audioframe))
+  if (!RevalidatePendingDecodedAudioFrame(audioframe))
+    return VideoPlayerAudioOutputResult::IDLE;
+
+  if (preparingNewFrame)
   {
-    audioframe.hasDownmix = false;
-    audioframe.ResetPacketIdentity();
-
-    m_pAudioCodec->GetData(audioframe);
-
-    if (audioframe.nb_frames == 0)
-    {
-      return VideoPlayerAudioOutputResult::IDLE;
-    }
-
-    if (!AdmitDecodedAudioFrame(audioframe))
-      return VideoPlayerAudioOutputResult::IDLE;
-
-    CLog::Log(LOGDEBUG,
-              "AUDIOFRAME decoded sequence={} generation={} pts={:f} frames={} framesOut={}",
-              audioframe.packetIdentity.packetSequence,
-              audioframe.packetIdentity.timelineGeneration, audioframe.pts,
-              audioframe.nb_frames, audioframe.framesOut);
-
-    audioframe.hasTimestamp = true;
-    if (audioframe.pts == DVD_NOPTS_VALUE)
-    {
-      audioframe.pts = m_audioClock;
-      audioframe.hasTimestamp = false;
-    }
-    else
-    {
-      m_audioClock = audioframe.pts;
-    }
-
-    if (audioframe.format.m_sampleRate && m_streaminfo.samplerate != (int) audioframe.format.m_sampleRate)
-    {
-      // The sample rate has changed or we just got it for the first time
-      // for this stream. See if we should enable/disable passthrough due
-      // to it.
-      m_streaminfo.samplerate = audioframe.format.m_sampleRate;
-      if (SwitchCodecIfNeeded())
-      {
-        audioframe.nb_frames = 0;
-        audioframe.ResetPacketIdentity();
-        return VideoPlayerAudioOutputResult::IDLE;
-      }
-    }
-
-    // if stream switches to realtime, disable pass through
-    // or switch to resample
-    if (m_processInfo.IsRealtimeStream() && m_synctype != SYNC_RESAMPLE)
-    {
-      m_synctype = SYNC_RESAMPLE;
-      if (SwitchCodecIfNeeded())
-      {
-        audioframe.nb_frames = 0;
-        audioframe.ResetPacketIdentity();
-        return VideoPlayerAudioOutputResult::IDLE;
-      }
-    }
-
-    // Display reset event has occurred
-    // See if we should enable passthrough
-    if (m_displayReset)
-    {
-      if (SwitchCodecIfNeeded())
-      {
-        audioframe.nb_frames = 0;
-        audioframe.ResetPacketIdentity();
-        return VideoPlayerAudioOutputResult::IDLE;
-      }
-    }
-
-    // demuxer reads metatags that influence channel layout
-    if (m_streaminfo.codec == AV_CODEC_ID_FLAC && m_streaminfo.channellayout)
-      audioframe.format.m_channelLayout = CAEUtil::GetAEChannelLayout(m_streaminfo.channellayout);
-
-    // we have successfully decoded an audio frame, setup renderer to match
-    if (!m_audioSink.IsValidFormat(audioframe))
-    {
-      /*
-       * RECONFIGURE.
-       *
-       * Preserve Kodi's current continuity policy in A4.1: while playback
-       * is advancing, valid already-queued prior-format audio is completed
-       * before replacing the sink. Paused/non-advancing playback does not
-       * intentionally start audio merely to drain it.
-       *
-       * A4.2 will replace this synchronous compatibility path with an
-       * explicitly revocable reconfigure lifecycle and will remove the
-       * broad PlaybackOutputAdmission lease from the blocking wait.
-       */
-      if (m_speed)
-        m_audioSink.DrainForPlaybackBoundary();
-
-      /*
-       * Revoke the old transport generation before releasing the old stream.
-       * A later writer captures the new cancellation generation after the
-       * new output contract has been established.
-       */
-      AbortOutput();
-
-      m_audioSink.Destroy(false);
-
-      if (!m_audioSink.Create(audioframe, m_streaminfo.codec, m_synctype == SYNC_RESAMPLE))
-      {
-        CLog::Log(LOGERROR, "{} - failed to create audio renderer", __FUNCTION__);
-        if (audioframe.passthrough && SwitchCodecIfNeeded())
-        {
-          audioframe.nb_frames = 0;
-          audioframe.ResetPacketIdentity();
-        }
-        return VideoPlayerAudioOutputResult::IDLE;
-      }
-
-      m_prevsynctype = -1;
-
-      if (m_syncState == IDVDStreamPlayer::SYNC_INSYNC)
-        m_audioSink.Resume();
-    }
-
     m_audioSink.SetDynamicRangeCompression(
         static_cast<long>(m_processInfo.GetVideoSettings().m_VolumeAmplification * 100));
 
@@ -795,15 +831,7 @@ VideoPlayerAudioOutputResult CVideoPlayerAudio::ProcessDecoderOutput(
     audioframe.centerMixLevel = pow(10, (curDB + m_processInfo.GetVideoSettings().m_CenterMixLevel) / 20);
     audioframe.hasDownmix = true;
   }
-  else if (!RevalidatePendingDecodedAudioFrame(audioframe))
-  {
-    return VideoPlayerAudioOutputResult::IDLE;
-  }
 
-  // Close() changes the atomic state before waiting for admitted producers.
-  // Recheck at the side-effect boundary so shutdown discards decoded output.
-  if (!ApplyPlaybackOutputAdmission(outputAdmission, audioframe))
-    return VideoPlayerAudioOutputResult::IDLE;
 
   if (m_synctype == SYNC_DISCON)
   {

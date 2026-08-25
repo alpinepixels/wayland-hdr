@@ -259,46 +259,136 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
         {
         case CSinkControlProtocol::CONFIGURE:
         {
-          SinkConfig *data;
-          auto* payload = static_cast<CPayloadWrap<SinkConfig>*>(msg->payloadObj.get());
-          data = payload ? payload->GetPlayload() : nullptr;
-          if (data)
+          auto* payload =
+              static_cast<
+                  CPayloadWrap<SinkConfig>*>(
+                      msg->payloadObj.get());
+
+          SinkConfig* data =
+              payload
+                  ? payload->GetPlayload()
+                  : nullptr;
+
+          if (!data)
           {
-            m_requestedFormat = data->format;
-            m_stats = data->stats;
-            m_device = data->device;
+            msg->Reply(
+                CSinkControlProtocol::ERR);
+
+            return;
           }
+
+          const AEStreamLifecycleRequest
+              lifecycleRequest =
+                  data->lifecycleRequest;
+
+          /*
+           * A queued stale CONFIGURE has no physical authority.
+           */
+          if (lifecycleRequest.IsValid() &&
+              lifecycleRequest.IsRevoked())
+          {
+            msg->Reply(
+                CSinkControlProtocol::ERR);
+
+            return;
+          }
+
+          m_requestedFormat =
+              data->format;
+
+          m_stats =
+              data->stats;
+
+          m_device =
+              data->device;
+
           m_extError = false;
           m_extSilenceTimer.Set(0ms);
           m_extStreaming = false;
+
           ReturnBuffers();
+
+          /*
+           * OpenSink is receiver-owned physical work.
+           */
           OpenSink();
+
+          /*
+           * Lifecycle may have changed while OpenSink ran. Contain that
+           * physical result locally before replying.
+           */
+          if (lifecycleRequest.IsValid() &&
+              lifecycleRequest.IsRevoked())
+          {
+            if (m_sink)
+            {
+              m_sink->Deinitialize();
+              m_sink.reset();
+            }
+
+            m_state =
+                S_TOP_UNCONFIGURED;
+
+            m_extTimeout = 0ms;
+
+            msg->Reply(
+                CSinkControlProtocol::ERR);
+
+            return;
+          }
 
           if (!m_extError)
           {
             SinkReply reply;
-            reply.format = m_sinkFormat;
+
+            reply.format =
+                m_sinkFormat;
+
             //! @todo
             //! use max raw packet size, for now use max size of an IEC packed packet
             //! maxIECPpacket > maxRawPacket
             //! for raw packets frameSize is set to 1
-            if (m_requestedFormat.m_dataFormat == AE_FMT_RAW)
+
+            if (m_requestedFormat.m_dataFormat ==
+                AE_FMT_RAW)
             {
-              reply.format.m_frames = 61440;
+              reply.format.m_frames =
+                  61440;
             }
-            reply.cacheTotal = m_sink->GetCacheTotal();
-            reply.latency = m_sink->GetLatency();
-            reply.hasVolume = m_sink->HasVolume();
-            m_state = S_TOP_CONFIGURED_IDLE;
-            m_extTimeout = 10s;
-            m_sinkLatency = (int64_t)(reply.latency * 1000);
-            msg->Reply(CSinkControlProtocol::ACC, &reply, sizeof(SinkReply));
+
+            reply.cacheTotal =
+                m_sink->GetCacheTotal();
+
+            reply.latency =
+                m_sink->GetLatency();
+
+            reply.hasVolume =
+                m_sink->HasVolume();
+
+            m_state =
+                S_TOP_CONFIGURED_IDLE;
+
+            m_extTimeout =
+                10s;
+
+            m_sinkLatency =
+                static_cast<int64_t>(
+                    reply.latency * 1000);
+
+            msg->Reply(
+                CSinkControlProtocol::ACC,
+                &reply,
+                sizeof(SinkReply));
           }
           else
           {
-            m_state = S_TOP_UNCONFIGURED;
-            msg->Reply(CSinkControlProtocol::ERR);
+            m_state =
+                S_TOP_UNCONFIGURED;
+
+            msg->Reply(
+                CSinkControlProtocol::ERR);
           }
+
           return;
         }
 

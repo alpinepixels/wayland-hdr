@@ -8,6 +8,8 @@
 
 #pragma once
 
+#include "cores/AudioEngine/Interfaces/AEStreamLifecycle.h"
+
 #include "cores/AudioEngine/Utils/AEAudioFormat.h"
 
 #include <cassert>
@@ -171,6 +173,19 @@ public:
                                IAEClockCallback* clock = NULL) = 0;
 
   /*!
+   * \brief Create a stream under explicit generation-qualified lifecycle
+   *        authority.
+   *
+   * Engines without lifecycle-aware creation retain legacy MakeStream
+   * behaviour through this compatibility implementation.
+   */
+  virtual StreamPtr MakeStreamWithLifecycle(
+      AEAudioFormat& audioFormat,
+      unsigned int options,
+      IAEClockCallback* clock,
+      const AEStreamLifecycleRequest&);
+
+  /*!
    * \brief Creates a new IAESound that is ready to play the specified file
    *
    * \param file The WAV file to load, this supports XBMC's VFS
@@ -306,6 +321,27 @@ public:
     m_iae->FreeStream(stream, m_finish);
   }
 };
+
+/*
+ * Compatibility fallback for AudioEngine implementations that do not
+ * provide generation-qualified physical stream creation.
+ *
+ * Keep this definition after IAEStreamDeleter is complete: StreamPtr uses
+ * IAEStreamDeleter as its unique_ptr deleter and GCC requires the deleter
+ * to be complete when this returning function body is instantiated.
+ */
+inline IAE::StreamPtr IAE::MakeStreamWithLifecycle(
+    AEAudioFormat& audioFormat,
+    unsigned int options,
+    IAEClockCallback* clock,
+    const AEStreamLifecycleRequest&)
+{
+  return MakeStream(
+      audioFormat,
+      options,
+      clock);
+}
+
 
 class IAESoundDeleter
 {
