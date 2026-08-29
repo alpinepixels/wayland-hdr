@@ -643,4 +643,10 @@ LibplaceboOperationStatus CVaapiDmaBufFrameImporter::Retire(
   return m_importer.Retire(imported, backend);
 }
 
+LibplaceboPreparedImportIssueResult CVaapiDmaBufFrameImporter::IssuePrepared(
+    LibplaceboImportedResourceBundle& imported, const LibplaceboBackendSnapshot& backend)
+{
+  return m_importer.IssueStagingCopies(imported, backend);
+}
+
 } // namespace KODI::VIDEO::LIBPLACEBO

@@ -157,13 +157,25 @@ RendererCompletionReconcileResult CLibplaceboCompletionCoordinator::PollAndRecon
       progress = m_terminalProgress.end() - 1;
     }
 
-    const RendererWorkIdentity& work =
-        item.reservation.key.kind == RendererCompletionWorkKind::RENDER
-            ? item.reservation.key.renderWork
-            : item.reservation.key.presentationUse.renderedWork;
-
-    if (item.reservation.key.kind == RendererCompletionWorkKind::RENDER)
+    if (item.reservation.key.kind == RendererCompletionWorkKind::IMPORT_STAGING)
     {
+      // Staging completion has one owner: the exact imported resource. It
+      // never mutates a render target or presentation use.
+      if (!progress->slotApplied)
+      {
+        const auto slotStatus =
+            slots.ReconcileImportedResourceStagingCompletion(item.reservation);
+        if (slotStatus != RendererWorkTransitionStatus::ACCEPTED)
+        {
+          MergeReconcileStatus(result, RendererCompletionReconcileStatus::STALE_IDENTITY);
+          continue;
+        }
+        progress->slotApplied = true;
+      }
+    }
+    else if (item.reservation.key.kind == RendererCompletionWorkKind::RENDER)
+    {
+      const RendererWorkIdentity& work = item.reservation.key.renderWork;
       const RendererCompletionToken completion{
           context, item.reservation.key.renderWork, RendererCompletionState::COMPLETE};
 
@@ -244,6 +256,7 @@ RendererCompletionReconcileResult CLibplaceboCompletionCoordinator::PollAndRecon
     }
     else if (item.reservation.key.kind == RendererCompletionWorkKind::PRESENTATION)
     {
+      const RendererWorkIdentity& work = item.reservation.key.presentationUse.renderedWork;
       // ReconcilePresentationUse consumes/erases the exact target-side use.
       // Therefore replay after this point must be satisfied from this journal,
       // not by resolving and mutating the target a second time.

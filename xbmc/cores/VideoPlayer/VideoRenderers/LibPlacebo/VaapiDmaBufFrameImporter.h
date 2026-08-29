@@ -74,6 +74,9 @@ public:
       const LibplaceboFrameImportRequest& request) const override;
   [[nodiscard]] LibplaceboFrameImportResult Import(
       const LibplaceboFrameImportRequest& request) override;
+  [[nodiscard]] LibplaceboPreparedImportIssueResult IssuePrepared(
+      LibplaceboImportedResourceBundle& imported,
+      const LibplaceboBackendSnapshot& backend) override;
   [[nodiscard]] LibplaceboOperationStatus Retire(LibplaceboImportedResourceBundle& imported,
                                                  const LibplaceboBackendSnapshot& backend) override;
 

@@ -49,6 +49,15 @@ struct LibplaceboFrameImportResult
   std::optional<LibplaceboImportedResourceBundle> imported;
 };
 
+/*! \brief Outcome of issuing a prepared import's GPU staging copies. */
+struct LibplaceboPreparedImportIssueResult
+{
+  LibplaceboOperationStatus status{LibplaceboOperationStatus::INVALID_REQUEST};
+  // Once true, the caller must retain the imported bundle and its completion
+  // obligation even if attaching completion evidence subsequently fails.
+  bool issueOccurred{};
+};
+
 /*! \brief Typed, non-presenting import handoff for an exact decoded auxiliary.
  *
  * The shared owner preserves the secondary decoded frame beneath the import
@@ -88,6 +97,16 @@ public:
       const LibplaceboFrameImportRequest& request) const = 0;
   [[nodiscard]] virtual LibplaceboFrameImportResult Import(
       const LibplaceboFrameImportRequest& request) = 0;
+  // The default importer has no post-publication staging issue. External
+  // image importers override this to issue copies only after the exact slot
+  // resource owns the prepared bundle. An importer with staging must
+  // transition the bundle to ISSUED_UNTRACKED immediately before its first
+  // native command, before returning its issue result.
+  [[nodiscard]] virtual LibplaceboPreparedImportIssueResult IssuePrepared(
+      LibplaceboImportedResourceBundle&, const LibplaceboBackendSnapshot&)
+  {
+    return {LibplaceboOperationStatus::SUCCESS, false};
+  }
   // Secondary contributor import is opt-in. Existing primary importers fail
   // closed until they can retain the exact contributor owner beneath their
   // imported-resource bundle.

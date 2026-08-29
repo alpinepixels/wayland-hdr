@@ -9,6 +9,7 @@
 
 #include "ExternalImageDeviceDomain.h"
 #include "LibplaceboBackend.h"
+#include "LibplaceboFrameImporter.h"
 #include "LibplaceboImportedResource.h"
 #include "LibplaceboOperation.h"
 
@@ -73,11 +74,11 @@ struct LibplaceboDmaBufImportResult
 /*!
  * Backend-private realization of neutral DMA-BUF layers.
  *
- * The external DMA-BUF texture is temporary import state only. Each plane is
- * copied on-GPU into an ordinary libplacebo-owned texture before publication
- * into the returned pl_frame. This prevents the renderer from shader-sampling
- * the external DMA-BUF texture directly while preserving asynchronous GPU
- * execution and the existing generation-qualified bundle retirement contract.
+ * Each plane is prepared with an external DMA-BUF source and an ordinary
+ * libplacebo-owned destination. The sources remain owned by the returned
+ * bundle until the exact generation-qualified resource retirement after the
+ * staging copies and render work complete; they are never exposed as pl_frame
+ * sample planes.
  */
 class COpenGLLibplaceboDmaBufImporter final
 {
@@ -89,6 +90,9 @@ public:
       const LibplaceboDmaBufImportRequest& request) const;
   [[nodiscard]] LibplaceboDmaBufImportResult Import(
       const LibplaceboDmaBufImportRequest& request) const;
+  [[nodiscard]] LibplaceboPreparedImportIssueResult IssueStagingCopies(
+      LibplaceboImportedResourceBundle& imported,
+      const LibplaceboBackendSnapshot& backend) const;
   [[nodiscard]] LibplaceboOperationStatus Retire(LibplaceboImportedResourceBundle& imported,
                                                  const LibplaceboBackendSnapshot& backend) const;
 

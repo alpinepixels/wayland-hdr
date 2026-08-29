@@ -310,11 +310,13 @@ private:
 
 struct Scene
 {
-  Scene()
+  explicit Scene(bool staging = false)
   {
     slot = slots.ReserveCurrentExecution(resources, Context());
     EXPECT_TRUE(slot.IsAccepted());
     auto imported = Imported(resources.primary);
+    if (staging)
+      imported.stagingCopyState = LibplaceboStagingCopyState::PREPARED;
     EXPECT_EQ(slots.AttachImportedResource(slot.handle, resources.primary, Context(), imported,
                                            importer, Backend()),
               RendererSlotImportStatus::ACCEPTED);
@@ -959,6 +961,94 @@ TEST(LibplaceboCompletionTest, CoordinatorReconcilesExactRenderAndPresentationFa
             LibplaceboRenderTargetStatus::SUCCESS);
   EXPECT_EQ(scene.target->RenderUseRecordCount(), 0U);
   EXPECT_FALSE(provider.Snapshot().HasUnresolved());
+}
+
+TEST(LibplaceboCompletionTest, CoordinatorReconcilesExactImportedStagingCompletion)
+{
+  Scene scene(true);
+  FakeCompletionProvider provider(Context(), Domain(), 2);
+  const RendererImportStagingIdentity identity{scene.slot.handle, scene.resources.primary};
+  const auto key = RendererCompletionKey::ImportStaging(identity);
+  const auto reservation = provider.Reserve(key, Context(), Domain());
+  ASSERT_TRUE(reservation.IsAccepted());
+  ASSERT_EQ(scene.slots.RegisterImportedResourceStagingWork(
+                scene.slot.handle, scene.resources.primary, reservation.reservation),
+            RendererWorkTransitionStatus::ACCEPTED);
+  ASSERT_EQ(provider.AttachAfterIssue(reservation.reservation),
+            RendererCompletionProviderStatus::SUCCESS);
+  provider.Script(key, {RendererCompletionPollDisposition::COMPLETE});
+
+  CLibplaceboCompletionCoordinator coordinator;
+  const auto result = coordinator.PollAndReconcile(provider, scene.slots, *scene.target,
+                                                   Context(), Domain());
+  EXPECT_EQ(result.status, RendererCompletionReconcileStatus::SUCCESS);
+  EXPECT_EQ(result.completed, 1U);
+  const auto snapshot = scene.slots.Snapshot(scene.slot.handle);
+  ASSERT_TRUE(snapshot.has_value());
+  ASSERT_TRUE(snapshot->resourceStates.front().stagingCompletion.has_value());
+  EXPECT_EQ(snapshot->resourceStates.front().stagingCompletion->state,
+            RendererCompletionState::COMPLETE);
+}
+
+TEST(LibplaceboCompletionTest, ImportStagingCompletionReplayIsExactlyOnce)
+{
+  Scene scene(true);
+  FakeCompletionProvider provider(Context(), Domain(), 1);
+  const auto key = RendererCompletionKey::ImportStaging(
+      {scene.slot.handle, scene.resources.primary});
+  const auto reservation = provider.Reserve(key, Context(), Domain());
+  ASSERT_TRUE(reservation.IsAccepted());
+  ASSERT_EQ(scene.slots.RegisterImportedResourceStagingWork(
+                scene.slot.handle, scene.resources.primary, reservation.reservation),
+            RendererWorkTransitionStatus::ACCEPTED);
+  ASSERT_EQ(provider.AttachAfterIssue(reservation.reservation),
+            RendererCompletionProviderStatus::SUCCESS);
+  provider.Script(key, {RendererCompletionPollDisposition::COMPLETE});
+  provider.FailNextRemove(RendererCompletionProviderStatus::RETRY_LATER);
+
+  CLibplaceboCompletionCoordinator coordinator;
+  const auto first = coordinator.PollAndReconcile(provider, scene.slots, *scene.target,
+                                                  Context(), Domain());
+  EXPECT_EQ(first.status, RendererCompletionReconcileStatus::PENDING);
+  EXPECT_EQ(first.completed, 0U);
+  auto snapshot = scene.slots.Snapshot(scene.slot.handle);
+  ASSERT_TRUE(snapshot.has_value());
+  EXPECT_EQ(snapshot->resourceStates.front().stagingCompletion->state,
+            RendererCompletionState::COMPLETE);
+
+  const auto second = coordinator.PollAndReconcile(provider, scene.slots, *scene.target,
+                                                   Context(), Domain());
+  EXPECT_EQ(second.status, RendererCompletionReconcileStatus::SUCCESS);
+  EXPECT_EQ(second.completed, 1U);
+  snapshot = scene.slots.Snapshot(scene.slot.handle);
+  ASSERT_TRUE(snapshot.has_value());
+  EXPECT_EQ(snapshot->resourceStates.front().stagingCompletion->state,
+            RendererCompletionState::COMPLETE);
+  EXPECT_FALSE(provider.Snapshot().HasUnresolved());
+}
+
+TEST(LibplaceboCompletionTest, StaleImportedStagingCompletionDoesNotMutateReplacement)
+{
+  Scene scene(true);
+  FakeCompletionProvider provider(Context(), Domain(), 2);
+  const RendererImportStagingIdentity identity{scene.slot.handle, scene.resources.primary};
+  const auto reservation = provider.Reserve(RendererCompletionKey::ImportStaging(identity),
+                                             Context(), Domain());
+  ASSERT_TRUE(reservation.IsAccepted());
+  ASSERT_EQ(scene.slots.RegisterImportedResourceStagingWork(
+                scene.slot.handle, scene.resources.primary, reservation.reservation),
+            RendererWorkTransitionStatus::ACCEPTED);
+  ASSERT_EQ(scene.slots.ReconcileImportedResourceStagingCompletion(reservation.reservation),
+            RendererWorkTransitionStatus::ACCEPTED);
+  ASSERT_EQ(scene.slots.Retire(scene.slot.handle, Context()),
+            RendererSlotTransitionStatus::ACCEPTED);
+  ASSERT_EQ(scene.slots.RetireImportedResource(scene.slot.handle, scene.resources.primary,
+                                               Backend(), scene.importer),
+            RendererSlotTransitionStatus::ACCEPTED);
+  const auto replacement = scene.slots.ReserveCurrentExecution(scene.resources, Context());
+  ASSERT_TRUE(replacement.IsAccepted());
+  EXPECT_EQ(scene.slots.ReconcileImportedResourceStagingCompletion(reservation.reservation),
+            RendererWorkTransitionStatus::STALE_SLOT);
 }
 
 TEST(LibplaceboCompletionTest, ContainedCompletionCannotRetireExactSourceOrTarget)

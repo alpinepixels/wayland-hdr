@@ -61,6 +61,21 @@ struct LibplaceboImportedPlane
 };
 
 /*!
+ * \brief GPU-only sources retained until the imported resource is physically
+ * retired. These are not pl_frame planes and are never exposed to shaders.
+ */
+using LibplaceboStagingSourceTextures = std::vector<pl_tex>;
+
+enum class LibplaceboStagingCopyState
+{
+  NOT_REQUIRED,
+  PREPARED,
+  ISSUED_UNTRACKED,
+  ISSUED_TRACKED_READY,
+  ISSUED_TRACKED_FAILED,
+};
+
+/*!
  * Immutable source-layout evidence recorded by an importer when it creates
  * the textures. It describes source representation, not output policy and
  * never owns a texture or source buffer.
@@ -416,6 +431,10 @@ public:
   LibplaceboFrameImporterKind importer{LibplaceboFrameImporterKind::UNKNOWN};
   std::vector<LibplaceboImportedImageDescriptor> images;
   std::vector<LibplaceboImportedPlane> planes;
+  LibplaceboStagingSourceTextures stagingSources;
+  // External-image imports remain non-borrowable until their staging copies
+  // have been issued after this bundle is owned by the renderer slot.
+  LibplaceboStagingCopyState stagingCopyState{LibplaceboStagingCopyState::NOT_REQUIRED};
   LibplaceboImportedResourceRetirementObligation retirement{
       LibplaceboImportedResourceRetirementObligation::NONE};
   // Set exactly once by the importer before publication. The builder treats
@@ -462,6 +481,30 @@ public:
         return false;
     }
     return true;
+  }
+
+  [[nodiscard]] bool IsReadyForSampling() const
+  {
+    return stagingCopyState == LibplaceboStagingCopyState::NOT_REQUIRED ||
+           stagingCopyState == LibplaceboStagingCopyState::ISSUED_TRACKED_READY;
+  }
+
+  [[nodiscard]] bool NeedsStagingIssue() const
+  {
+    return stagingCopyState == LibplaceboStagingCopyState::PREPARED;
+  }
+
+  void MarkStagingCopiesIssuedUntracked()
+  {
+    if (stagingCopyState == LibplaceboStagingCopyState::PREPARED)
+      stagingCopyState = LibplaceboStagingCopyState::ISSUED_UNTRACKED;
+  }
+
+  void MarkStagingCopiesTracked(bool contentValid)
+  {
+    if (stagingCopyState == LibplaceboStagingCopyState::ISSUED_UNTRACKED)
+      stagingCopyState = contentValid ? LibplaceboStagingCopyState::ISSUED_TRACKED_READY
+                                      : LibplaceboStagingCopyState::ISSUED_TRACKED_FAILED;
   }
 };
 

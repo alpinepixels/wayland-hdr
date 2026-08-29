@@ -7,6 +7,7 @@
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboFrameImporter.h"
 
 #include <type_traits>
+#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -73,6 +74,17 @@ public:
     return LibplaceboFrameImportAdmission::UNSUPPORTED_SOURCE;
   }
   LibplaceboFrameImportResult Import(const LibplaceboFrameImportRequest&) override { return {}; }
+  LibplaceboPreparedImportIssueResult IssuePrepared(
+      LibplaceboImportedResourceBundle& imported,
+      const LibplaceboBackendSnapshot&) override
+  {
+    ++issueCalls;
+    if (issueOccurred)
+      imported.MarkStagingCopiesIssuedUntracked();
+    if (events)
+      events->push_back(3);
+    return {issueStatus, issueOccurred};
+  }
   LibplaceboOperationStatus Retire(LibplaceboImportedResourceBundle& imported,
                                    const LibplaceboBackendSnapshot&) override
   {
@@ -84,6 +96,96 @@ public:
   }
 
   uint32_t retireCalls{};
+  uint32_t issueCalls{};
+  LibplaceboOperationStatus issueStatus{LibplaceboOperationStatus::SUCCESS};
+  bool issueOccurred{true};
+  std::vector<int>* events{};
+};
+
+class CTrackingCompletionProvider final : public IRendererCompletionProvider
+{
+public:
+  CTrackingCompletionProvider(GraphicsExecutionContextIdentity context,
+                              LibplaceboExecutionDomain domain)
+    : m_context(context), m_domain(domain)
+  {
+  }
+
+  RendererCompletionReservationResult Reserve(
+      const RendererCompletionKey& key,
+      const GraphicsExecutionContextIdentity& context,
+      const LibplaceboExecutionDomain& domain) override
+  {
+    ++reserveCalls;
+    if (events)
+      events->push_back(1);
+    if (failReservation)
+      return {RendererCompletionProviderStatus::RETRY_LATER, {}};
+    if (!key.IsValid() || context != m_context)
+      return {RendererCompletionProviderStatus::STALE_CONTEXT, {}};
+    if (domain != m_domain)
+      return {RendererCompletionProviderStatus::STALE_DOMAIN, {}};
+    RendererCompletionReservation reservation{key, context, domain, ++m_generation};
+    m_reservation = reservation;
+    return {RendererCompletionProviderStatus::SUCCESS, reservation};
+  }
+
+  RendererCompletionProviderStatus CancelPreIssue(
+      const RendererCompletionReservation& reservation) override
+  {
+    ++cancelCalls;
+    if (m_reservation != reservation)
+      return RendererCompletionProviderStatus::INVALID_RESERVATION;
+    m_reservation = {};
+    return RendererCompletionProviderStatus::SUCCESS;
+  }
+
+  RendererCompletionProviderStatus AttachAfterIssue(
+      const RendererCompletionReservation& reservation) override
+  {
+    ++attachCalls;
+    if (events)
+      events->push_back(4);
+    if (m_reservation != reservation)
+      return RendererCompletionProviderStatus::INVALID_RESERVATION;
+    if (failAttach)
+      return RendererCompletionProviderStatus::ATTACH_FAILED_AFTER_ISSUE;
+    return RendererCompletionProviderStatus::SUCCESS;
+  }
+
+  RendererCompletionPollBatch Poll(const GraphicsExecutionContextIdentity& context,
+                                   const LibplaceboExecutionDomain& domain) override
+  {
+    if (context != m_context || domain != m_domain)
+      return {RendererCompletionProviderStatus::STALE_CONTEXT, {}};
+    return {RendererCompletionProviderStatus::SUCCESS, {}};
+  }
+
+  RendererCompletionProviderStatus RemoveTerminal(
+      const RendererCompletionReservation& reservation) override
+  {
+    return m_reservation == reservation ? RendererCompletionProviderStatus::SUCCESS
+                                        : RendererCompletionProviderStatus::INVALID_RESERVATION;
+  }
+
+  RendererCompletionRegistrySnapshot Snapshot() const override
+  {
+    return {1, m_reservation.IsValid() ? 1U : 0U, 0, 0};
+  }
+
+private:
+  GraphicsExecutionContextIdentity m_context;
+  LibplaceboExecutionDomain m_domain;
+  RendererCompletionReservation m_reservation;
+  uint64_t m_generation{};
+
+public:
+  bool failReservation{};
+  bool failAttach{};
+  uint32_t reserveCalls{};
+  uint32_t cancelCalls{};
+  uint32_t attachCalls{};
+  std::vector<int>* events{};
 };
 
 LibplaceboImportedResourceBundle Imported(const PresentationResourceLease& resource)
@@ -449,6 +551,385 @@ TEST(LibplaceboRendererSlotsTest, PrimaryImportThenEnhancementFailureRetiresBoth
   ASSERT_EQ(slots.TerminalizeResource(reservation.handle, resources.auxiliaryResources.front(), Context()),
             RendererSlotTransitionStatus::ACCEPTED);
   EXPECT_FALSE(slots.Snapshot(reservation.handle).has_value());
+}
+
+TEST(LibplaceboRendererSlotsTest, PreparedImportCannotBeBorrowedBeforeSlotOwnedIssue)
+{
+  CLibplaceboRendererSlots slots(1);
+  CTrackingImporter importer;
+  const auto resources = SinglePrimary();
+  const auto reservation = slots.ReserveCurrentExecution(resources, Context());
+  ASSERT_TRUE(reservation.IsAccepted());
+
+  auto primary = Imported(resources.primary);
+  primary.stagingCopyState = LibplaceboStagingCopyState::PREPARED;
+  ASSERT_EQ(slots.AttachImportedResource(reservation.handle, resources.primary, Context(), primary,
+                                         importer, Backend()),
+            RendererSlotImportStatus::ACCEPTED);
+
+  EXPECT_EQ(slots.AcquireImportedResourceBorrow(reservation.handle,
+                                                resources.presentationIdentity,
+                                                resources.primary, Context())
+                .status,
+            RendererSlotBorrowStatus::INVALID_IMPORTED_RESOURCE);
+  CTrackingCompletionProvider completionProvider{Context(), Backend().executionDomain};
+  ASSERT_TRUE(slots.IssuePreparedImportedResource(reservation.handle, resources.primary, Context(),
+                                                  completionProvider, importer, Backend())
+                  .IsAccepted());
+  EXPECT_EQ(importer.issueCalls, 1U);
+
+  auto borrow = slots.AcquireImportedResourceBorrow(reservation.handle,
+                                                    resources.presentationIdentity,
+                                                    resources.primary, Context());
+  ASSERT_EQ(borrow.status, RendererSlotBorrowStatus::ACCEPTED);
+  ASSERT_EQ(slots.Retire(reservation.handle, Context()), RendererSlotTransitionStatus::ACCEPTED);
+  EXPECT_EQ(slots.RetireImportedResource(reservation.handle, resources.primary, Backend(), importer),
+            RendererSlotTransitionStatus::PENDING_COMPLETION);
+  borrow.borrow->Reset();
+  ASSERT_EQ(slots.RetireImportedResource(reservation.handle, resources.primary, Backend(), importer),
+            RendererSlotTransitionStatus::PENDING_COMPLETION);
+  const auto snapshot = slots.Snapshot(reservation.handle);
+  ASSERT_TRUE(snapshot.has_value());
+  ASSERT_TRUE(snapshot->resourceStates.front().stagingCompletion.has_value());
+  ASSERT_EQ(slots.ReconcileImportedResourceStagingCompletion(
+                snapshot->resourceStates.front().stagingCompletion->reservation),
+            RendererWorkTransitionStatus::ACCEPTED);
+  ASSERT_EQ(slots.RetireImportedResource(reservation.handle, resources.primary, Backend(), importer),
+            RendererSlotTransitionStatus::ACCEPTED);
+  EXPECT_EQ(importer.retireCalls, 1U);
+}
+
+TEST(LibplaceboRendererSlotsTest, PreparedSourcesWaitForExactCompletionBeforeRetirement)
+{
+  CLibplaceboRendererSlots slots(1);
+  CTrackingImporter importer;
+  const auto resources = SinglePrimary();
+  const auto reservation = slots.ReserveCurrentExecution(resources, Context());
+  ASSERT_TRUE(reservation.IsAccepted());
+
+  auto primary = Imported(resources.primary);
+  primary.stagingCopyState = LibplaceboStagingCopyState::PREPARED;
+  ASSERT_EQ(slots.AttachImportedResource(reservation.handle, resources.primary, Context(), primary,
+                                         importer, Backend()),
+            RendererSlotImportStatus::ACCEPTED);
+  CTrackingCompletionProvider completionProvider{Context(), Backend().executionDomain};
+  ASSERT_TRUE(slots.IssuePreparedImportedResource(reservation.handle, resources.primary, Context(),
+                                                  completionProvider, importer, Backend())
+                  .IsAccepted());
+
+  const RendererWorkIdentity work{reservation.handle, resources.primary, 1, {}};
+  ASSERT_EQ(slots.RegisterWorkForStructuralOwnership(work, Context()),
+            RendererWorkTransitionStatus::ACCEPTED);
+  ASSERT_EQ(slots.Retire(reservation.handle, Context()), RendererSlotTransitionStatus::ACCEPTED);
+  EXPECT_EQ(slots.RetireImportedResource(reservation.handle, resources.primary, Backend(), importer),
+            RendererSlotTransitionStatus::PENDING_COMPLETION);
+  EXPECT_EQ(importer.retireCalls, 0U);
+
+  const auto snapshot = slots.Snapshot(reservation.handle);
+  ASSERT_TRUE(snapshot.has_value());
+  ASSERT_EQ(snapshot->resourceStates.front().outstandingWork.size(), 1U);
+  auto completion = snapshot->resourceStates.front().outstandingWork.front();
+  completion.state = RendererCompletionState::COMPLETE;
+  ASSERT_EQ(slots.ReconcileWorkCompletion(completion), RendererWorkTransitionStatus::ACCEPTED);
+  const auto staging = snapshot->resourceStates.front().stagingCompletion;
+  ASSERT_TRUE(staging.has_value());
+  ASSERT_EQ(slots.ReconcileImportedResourceStagingCompletion(staging->reservation),
+            RendererWorkTransitionStatus::ACCEPTED);
+  ASSERT_EQ(slots.RetireImportedResource(reservation.handle, resources.primary, Backend(), importer),
+            RendererSlotTransitionStatus::ACCEPTED);
+  EXPECT_EQ(importer.retireCalls, 1U);
+}
+
+TEST(LibplaceboRendererSlotsTest, StagingCompletionReservedBeforeImporterIssue)
+{
+  CLibplaceboRendererSlots slots(1);
+  std::vector<int> events;
+  CTrackingImporter importer;
+  importer.events = &events;
+  CTrackingCompletionProvider completionProvider{Context(), Backend().executionDomain};
+  completionProvider.events = &events;
+  const auto resources = SinglePrimary();
+  const auto reservation = slots.ReserveCurrentExecution(resources, Context());
+  ASSERT_TRUE(reservation.IsAccepted());
+
+  auto primary = Imported(resources.primary);
+  primary.stagingCopyState = LibplaceboStagingCopyState::PREPARED;
+  ASSERT_EQ(slots.AttachImportedResource(reservation.handle, resources.primary, Context(), primary,
+                                         importer, Backend()),
+            RendererSlotImportStatus::ACCEPTED);
+  const auto issue = slots.IssuePreparedImportedResource(
+      reservation.handle, resources.primary, Context(), completionProvider, importer, Backend());
+  ASSERT_TRUE(issue.IsAccepted());
+  EXPECT_EQ(events, std::vector<int>({1, 3, 4}));
+  EXPECT_TRUE(slots.Snapshot(reservation.handle)
+                  ->resourceStates.front()
+                  .stagingCompletion.has_value());
+}
+
+TEST(LibplaceboRendererSlotsTest, StagingCompletionReservationFailureIssuesNoGpuWork)
+{
+  CLibplaceboRendererSlots slots(1);
+  CTrackingImporter importer;
+  CTrackingCompletionProvider completionProvider{Context(), Backend().executionDomain};
+  completionProvider.failReservation = true;
+  const auto resources = SinglePrimary();
+  const auto reservation = slots.ReserveCurrentExecution(resources, Context());
+  ASSERT_TRUE(reservation.IsAccepted());
+  auto primary = Imported(resources.primary);
+  primary.stagingCopyState = LibplaceboStagingCopyState::PREPARED;
+  ASSERT_EQ(slots.AttachImportedResource(reservation.handle, resources.primary, Context(), primary,
+                                         importer, Backend()),
+            RendererSlotImportStatus::ACCEPTED);
+
+  const auto issue = slots.IssuePreparedImportedResource(
+      reservation.handle, resources.primary, Context(), completionProvider, importer, Backend());
+  EXPECT_FALSE(issue.IsAccepted());
+  EXPECT_FALSE(issue.issueOccurred);
+  EXPECT_EQ(importer.issueCalls, 0U);
+  ASSERT_EQ(slots.Retire(reservation.handle, Context()), RendererSlotTransitionStatus::ACCEPTED);
+  EXPECT_EQ(slots.RetireImportedResource(reservation.handle, resources.primary, Backend(), importer),
+            RendererSlotTransitionStatus::ACCEPTED);
+}
+
+TEST(LibplaceboRendererSlotsTest, StagingAttachFailureAfterIssueRemainsContained)
+{
+  CLibplaceboRendererSlots slots(1);
+  CTrackingImporter importer;
+  CTrackingCompletionProvider completionProvider{Context(), Backend().executionDomain};
+  completionProvider.failAttach = true;
+  const auto resources = SinglePrimary();
+  const auto reservation = slots.ReserveCurrentExecution(resources, Context());
+  ASSERT_TRUE(reservation.IsAccepted());
+  auto primary = Imported(resources.primary);
+  primary.stagingCopyState = LibplaceboStagingCopyState::PREPARED;
+  ASSERT_EQ(slots.AttachImportedResource(reservation.handle, resources.primary, Context(), primary,
+                                         importer, Backend()),
+            RendererSlotImportStatus::ACCEPTED);
+
+  const auto issue = slots.IssuePreparedImportedResource(
+      reservation.handle, resources.primary, Context(), completionProvider, importer, Backend());
+  EXPECT_FALSE(issue.IsAccepted());
+  EXPECT_TRUE(issue.issueOccurred);
+  ASSERT_EQ(slots.Retire(reservation.handle, Context()), RendererSlotTransitionStatus::ACCEPTED);
+  EXPECT_EQ(slots.RetireImportedResource(reservation.handle, resources.primary, Backend(), importer),
+            RendererSlotTransitionStatus::PENDING_COMPLETION);
+  EXPECT_EQ(importer.retireCalls, 0U);
+}
+
+TEST(LibplaceboRendererSlotsTest,
+     StagingIssueFailureAfterIssueTracksButDoesNotBecomeSampleable)
+{
+  CLibplaceboRendererSlots slots(1);
+  CTrackingImporter importer;
+  importer.issueStatus = LibplaceboOperationStatus::BACKEND_ERROR;
+  CTrackingCompletionProvider completionProvider{Context(), Backend().executionDomain};
+  const auto resources = SinglePrimary();
+  const auto reservation = slots.ReserveCurrentExecution(resources, Context());
+  ASSERT_TRUE(reservation.IsAccepted());
+
+  auto primary = Imported(resources.primary);
+  primary.stagingCopyState = LibplaceboStagingCopyState::PREPARED;
+  ASSERT_EQ(slots.AttachImportedResource(reservation.handle, resources.primary, Context(), primary,
+                                         importer, Backend()),
+            RendererSlotImportStatus::ACCEPTED);
+
+  const auto issue = slots.IssuePreparedImportedResource(
+      reservation.handle, resources.primary, Context(), completionProvider, importer, Backend());
+  EXPECT_FALSE(issue.IsAccepted());
+  EXPECT_TRUE(issue.issueOccurred);
+  EXPECT_EQ(completionProvider.reserveCalls, 1U);
+  EXPECT_EQ(completionProvider.cancelCalls, 0U);
+  EXPECT_EQ(completionProvider.attachCalls, 1U);
+
+  auto snapshot = slots.Snapshot(reservation.handle);
+  ASSERT_TRUE(snapshot.has_value());
+  EXPECT_EQ(snapshot->resourceStates.front().stagingCopyState,
+            LibplaceboStagingCopyState::ISSUED_TRACKED_FAILED);
+  EXPECT_EQ(slots.AcquireImportedResourceBorrow(reservation.handle,
+                                                resources.presentationIdentity,
+                                                resources.primary, Context())
+                .status,
+            RendererSlotBorrowStatus::INVALID_IMPORTED_RESOURCE);
+
+  ASSERT_EQ(slots.Retire(reservation.handle, Context()), RendererSlotTransitionStatus::ACCEPTED);
+  EXPECT_EQ(slots.RetireImportedResource(reservation.handle, resources.primary, Backend(), importer),
+            RendererSlotTransitionStatus::PENDING_COMPLETION);
+  EXPECT_EQ(importer.retireCalls, 0U);
+
+  snapshot = slots.Snapshot(reservation.handle);
+  ASSERT_TRUE(snapshot.has_value());
+  ASSERT_TRUE(snapshot->resourceStates.front().stagingCompletion.has_value());
+  ASSERT_EQ(slots.ReconcileImportedResourceStagingCompletion(
+                snapshot->resourceStates.front().stagingCompletion->reservation),
+            RendererWorkTransitionStatus::ACCEPTED);
+  EXPECT_EQ(slots.RetireImportedResource(reservation.handle, resources.primary, Backend(), importer),
+            RendererSlotTransitionStatus::ACCEPTED);
+  EXPECT_EQ(importer.retireCalls, 1U);
+}
+
+TEST(LibplaceboRendererSlotsTest,
+     StagingIssueFailureAfterIssueAndAttachFailureRemainsContained)
+{
+  CLibplaceboRendererSlots slots(1);
+  CTrackingImporter importer;
+  importer.issueStatus = LibplaceboOperationStatus::BACKEND_ERROR;
+  CTrackingCompletionProvider completionProvider{Context(), Backend().executionDomain};
+  completionProvider.failAttach = true;
+  const auto resources = SinglePrimary();
+  const auto reservation = slots.ReserveCurrentExecution(resources, Context());
+  ASSERT_TRUE(reservation.IsAccepted());
+
+  auto primary = Imported(resources.primary);
+  primary.stagingCopyState = LibplaceboStagingCopyState::PREPARED;
+  ASSERT_EQ(slots.AttachImportedResource(reservation.handle, resources.primary, Context(), primary,
+                                         importer, Backend()),
+            RendererSlotImportStatus::ACCEPTED);
+
+  const auto issue = slots.IssuePreparedImportedResource(
+      reservation.handle, resources.primary, Context(), completionProvider, importer, Backend());
+  EXPECT_FALSE(issue.IsAccepted());
+  EXPECT_TRUE(issue.issueOccurred);
+  EXPECT_EQ(completionProvider.cancelCalls, 0U);
+  EXPECT_EQ(completionProvider.attachCalls, 1U);
+  EXPECT_EQ(slots.Snapshot(reservation.handle)
+                ->resourceStates.front()
+                .stagingCopyState,
+            LibplaceboStagingCopyState::ISSUED_UNTRACKED);
+
+  ASSERT_EQ(slots.Retire(reservation.handle, Context()), RendererSlotTransitionStatus::ACCEPTED);
+  EXPECT_EQ(slots.RetireImportedResource(reservation.handle, resources.primary, Backend(), importer),
+            RendererSlotTransitionStatus::PENDING_COMPLETION);
+  EXPECT_EQ(importer.retireCalls, 0U);
+}
+
+TEST(LibplaceboRendererSlotsTest, StagingSuccessAfterIssueBecomesReadyOnlyAfterAttach)
+{
+  CLibplaceboRendererSlots slots(1);
+  CTrackingImporter importer;
+  CTrackingCompletionProvider completionProvider{Context(), Backend().executionDomain};
+  const auto resources = SinglePrimary();
+  const auto reservation = slots.ReserveCurrentExecution(resources, Context());
+  ASSERT_TRUE(reservation.IsAccepted());
+
+  auto primary = Imported(resources.primary);
+  primary.stagingCopyState = LibplaceboStagingCopyState::PREPARED;
+  ASSERT_EQ(slots.AttachImportedResource(reservation.handle, resources.primary, Context(), primary,
+                                         importer, Backend()),
+            RendererSlotImportStatus::ACCEPTED);
+  EXPECT_EQ(slots.Snapshot(reservation.handle)
+                ->resourceStates.front()
+                .stagingCopyState,
+            LibplaceboStagingCopyState::PREPARED);
+  EXPECT_EQ(slots.AcquireImportedResourceBorrow(reservation.handle,
+                                                resources.presentationIdentity,
+                                                resources.primary, Context())
+                .status,
+            RendererSlotBorrowStatus::INVALID_IMPORTED_RESOURCE);
+
+  ASSERT_TRUE(slots.IssuePreparedImportedResource(
+                  reservation.handle, resources.primary, Context(), completionProvider, importer,
+                  Backend())
+                  .IsAccepted());
+  EXPECT_EQ(slots.Snapshot(reservation.handle)
+                ->resourceStates.front()
+                .stagingCopyState,
+            LibplaceboStagingCopyState::ISSUED_TRACKED_READY);
+  EXPECT_EQ(slots.AcquireImportedResourceBorrow(reservation.handle,
+                                                resources.presentationIdentity,
+                                                resources.primary, Context())
+                .status,
+            RendererSlotBorrowStatus::ACCEPTED);
+}
+
+TEST(LibplaceboRendererSlotsTest, SuccessfulStagingDoesNotWaitForFenceSignalBeforeRender)
+{
+  CLibplaceboRendererSlots slots(1);
+  CTrackingImporter importer;
+  CTrackingCompletionProvider completionProvider{Context(), Backend().executionDomain};
+  const auto resources = SinglePrimary();
+  const auto reservation = slots.ReserveCurrentExecution(resources, Context());
+  ASSERT_TRUE(reservation.IsAccepted());
+  auto primary = Imported(resources.primary);
+  primary.stagingCopyState = LibplaceboStagingCopyState::PREPARED;
+  ASSERT_EQ(slots.AttachImportedResource(reservation.handle, resources.primary, Context(), primary,
+                                         importer, Backend()),
+            RendererSlotImportStatus::ACCEPTED);
+
+  ASSERT_TRUE(slots.IssuePreparedImportedResource(
+                  reservation.handle, resources.primary, Context(), completionProvider, importer,
+                  Backend())
+                  .IsAccepted());
+  const auto snapshot = slots.Snapshot(reservation.handle);
+  ASSERT_TRUE(snapshot.has_value());
+  ASSERT_TRUE(snapshot->resourceStates.front().stagingCompletion.has_value());
+  EXPECT_EQ(snapshot->resourceStates.front().stagingCompletion->state,
+            RendererCompletionState::PENDING);
+  EXPECT_EQ(slots.AcquireImportedResourceBorrow(reservation.handle,
+                                                resources.presentationIdentity,
+                                                resources.primary, Context())
+                .status,
+            RendererSlotBorrowStatus::ACCEPTED);
+}
+
+TEST(LibplaceboRendererSlotsTest, InconsistentSuccessWithoutIssueFailsClosed)
+{
+  CLibplaceboRendererSlots slots(1);
+  CTrackingImporter importer;
+  importer.issueOccurred = false;
+  CTrackingCompletionProvider completionProvider{Context(), Backend().executionDomain};
+  const auto resources = SinglePrimary();
+  const auto reservation = slots.ReserveCurrentExecution(resources, Context());
+  ASSERT_TRUE(reservation.IsAccepted());
+  auto primary = Imported(resources.primary);
+  primary.stagingCopyState = LibplaceboStagingCopyState::PREPARED;
+  ASSERT_EQ(slots.AttachImportedResource(reservation.handle, resources.primary, Context(), primary,
+                                         importer, Backend()),
+            RendererSlotImportStatus::ACCEPTED);
+
+  const auto issue = slots.IssuePreparedImportedResource(
+      reservation.handle, resources.primary, Context(), completionProvider, importer, Backend());
+  EXPECT_FALSE(issue.IsAccepted());
+  EXPECT_FALSE(issue.issueOccurred);
+  EXPECT_EQ(completionProvider.reserveCalls, 1U);
+  EXPECT_EQ(completionProvider.cancelCalls, 1U);
+  EXPECT_EQ(completionProvider.attachCalls, 0U);
+  EXPECT_EQ(slots.Snapshot(reservation.handle)
+                ->resourceStates.front()
+                .stagingCopyState,
+            LibplaceboStagingCopyState::PREPARED);
+}
+
+TEST(LibplaceboRendererSlotsTest, StagingCompletionPreventsRetirementWithoutRenderWork)
+{
+  CLibplaceboRendererSlots slots(1);
+  CTrackingImporter importer;
+  CTrackingCompletionProvider completionProvider{Context(), Backend().executionDomain};
+  const auto resources = SinglePrimary();
+  const auto reservation = slots.ReserveCurrentExecution(resources, Context());
+  ASSERT_TRUE(reservation.IsAccepted());
+  auto primary = Imported(resources.primary);
+  primary.stagingCopyState = LibplaceboStagingCopyState::PREPARED;
+  ASSERT_EQ(slots.AttachImportedResource(reservation.handle, resources.primary, Context(), primary,
+                                         importer, Backend()),
+            RendererSlotImportStatus::ACCEPTED);
+  ASSERT_TRUE(slots.IssuePreparedImportedResource(
+                  reservation.handle, resources.primary, Context(), completionProvider, importer,
+                  Backend())
+                  .IsAccepted());
+  ASSERT_EQ(slots.Retire(reservation.handle, Context()), RendererSlotTransitionStatus::ACCEPTED);
+  EXPECT_EQ(slots.RetireImportedResource(reservation.handle, resources.primary, Backend(), importer),
+            RendererSlotTransitionStatus::PENDING_COMPLETION);
+  EXPECT_EQ(importer.retireCalls, 0U);
+
+  const auto pending = slots.Snapshot(reservation.handle);
+  ASSERT_TRUE(pending.has_value());
+  ASSERT_TRUE(pending->resourceStates.front().stagingCompletion.has_value());
+  ASSERT_EQ(slots.ReconcileImportedResourceStagingCompletion(
+                pending->resourceStates.front().stagingCompletion->reservation),
+            RendererWorkTransitionStatus::ACCEPTED);
+  EXPECT_EQ(slots.RetireImportedResource(reservation.handle, resources.primary, Backend(), importer),
+            RendererSlotTransitionStatus::ACCEPTED);
+  EXPECT_EQ(importer.retireCalls, 1U);
 }
 
 TEST(LibplaceboRendererSlotsTest, CancellationRetiresBothImportedLayeredResources)

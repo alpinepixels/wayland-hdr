@@ -75,6 +75,16 @@ void DestroyCandidate(const LibplaceboDmaBufImportApi& api,
                       pl_gpu gpu,
                       LibplaceboImportedResourceBundle& candidate)
 {
+  for (auto& texture : candidate.stagingSources)
+  {
+    if (texture != nullptr)
+    {
+      RecordTextureDestroy(texture);
+      api.destroyTexture(gpu, &texture);
+    }
+  }
+  candidate.stagingSources.clear();
+
   for (auto& plane : candidate.planes)
   {
     if (plane.texture != nullptr)
@@ -86,6 +96,7 @@ void DestroyCandidate(const LibplaceboDmaBufImportApi& api,
     plane.plane = {};
   }
   candidate.planes.clear();
+  candidate.stagingCopyState = LibplaceboStagingCopyState::NOT_REQUIRED;
 }
 
 
@@ -224,6 +235,8 @@ LibplaceboDmaBufImportResult COpenGLLibplaceboDmaBufImporter::Import(
 
   candidate.planes.reserve(
       request.descriptor->layers.size());
+  candidate.stagingSources.reserve(
+      request.descriptor->layers.size());
 
   for (const auto& layer : request.descriptor->layers)
   {
@@ -303,6 +316,7 @@ LibplaceboDmaBufImportResult COpenGLLibplaceboDmaBufImporter::Import(
         g_successfulTextureCreates.fetch_add(1, std::memory_order_relaxed) + 1;
     const int64_t externalLive =
         g_liveImportedTextures.fetch_add(1, std::memory_order_relaxed) + 1;
+    candidate.stagingSources.push_back(externalTexture);
 
 
     pl_tex_params ownedParams{};
@@ -323,8 +337,6 @@ LibplaceboDmaBufImportResult COpenGLLibplaceboDmaBufImporter::Import(
                 request.exportIdentity.sourceResourceId, layer.planeIndex,
                 layer.format.value, realizedPlane.width, realizedPlane.height);
 
-      RecordTextureDestroy(externalTexture);
-      m_api.destroyTexture(request.backend.gpu, &externalTexture);
       DestroyCandidate(m_api, request.backend.gpu, candidate);
       return {LibplaceboOperationStatus::BACKEND_ERROR, std::nullopt};
     }
@@ -333,16 +345,6 @@ LibplaceboDmaBufImportResult COpenGLLibplaceboDmaBufImporter::Import(
         g_successfulTextureCreates.fetch_add(1, std::memory_order_relaxed) + 1;
     const int64_t ownedLive =
         g_liveImportedTextures.fetch_add(1, std::memory_order_relaxed) + 1;
-
-    pl_tex_blit_params blit{};
-    blit.src = externalTexture;
-    blit.dst = ownedTexture;
-    blit.sample_mode = PL_TEX_SAMPLE_NEAREST;
-
-    m_api.blitTexture(request.backend.gpu, &blit);
-
-    RecordTextureDestroy(externalTexture);
-    m_api.destroyTexture(request.backend.gpu, &externalTexture);
 
     LibplaceboImportedPlane imported{candidate.images[layer.planeIndex], {}, ownedTexture};
 
@@ -384,7 +386,59 @@ LibplaceboDmaBufImportResult COpenGLLibplaceboDmaBufImporter::Import(
     return {LibplaceboOperationStatus::STALE_CONTEXT, std::nullopt};
   }
 
+  candidate.stagingCopyState = candidate.stagingSources.empty()
+                                   ? LibplaceboStagingCopyState::NOT_REQUIRED
+                                   : LibplaceboStagingCopyState::PREPARED;
+  CLog::Log(LOGDEBUG,
+            "STANDALONE-LIBPLACEBO staging-prepare exportSequence={} sourceResource={} "
+            "planes={} stagingSources={} resourceHandle={}",
+            request.exportIdentity.sequence, request.exportIdentity.sourceResourceId,
+            candidate.planes.size(), candidate.stagingSources.size(),
+            request.resource.primaryHandle ? request.resource.primaryHandle->ToString() : "none");
+
   return {LibplaceboOperationStatus::SUCCESS, std::move(candidate)};
+}
+
+LibplaceboPreparedImportIssueResult COpenGLLibplaceboDmaBufImporter::IssueStagingCopies(
+    LibplaceboImportedResourceBundle& imported,
+    const LibplaceboBackendSnapshot& backend) const
+{
+  if (!backend.IsReady() || imported.executionContext != backend.executionContext)
+    return {LibplaceboOperationStatus::STALE_CONTEXT, false};
+  if (imported.importer != LibplaceboFrameImporterKind::EXTERNAL_IMAGE ||
+      !imported.NeedsStagingIssue())
+    return {imported.IsReadyForSampling() ? LibplaceboOperationStatus::SUCCESS
+                                           : LibplaceboOperationStatus::INVALID_REQUEST,
+            false};
+  if (m_api.blitTexture == nullptr || imported.stagingSources.size() != imported.planes.size())
+    return {LibplaceboOperationStatus::INVALID_REQUEST, false};
+
+  for (std::size_t index = 0; index < imported.planes.size(); ++index)
+  {
+    if (imported.stagingSources[index] == nullptr || imported.planes[index].texture == nullptr)
+      return {LibplaceboOperationStatus::INVALID_REQUEST, false};
+  }
+
+  CLog::Log(LOGDEBUG,
+            "STANDALONE-LIBPLACEBO staging-issue resourceHandle={} planes={}",
+            imported.resource.primaryHandle ? imported.resource.primaryHandle->ToString() : "none",
+            imported.planes.size());
+  // This is the first point at which a native staging command may be issued.
+  // The bundle must no longer claim PREPARED before entering the blit loop.
+  imported.MarkStagingCopiesIssuedUntracked();
+  for (std::size_t index = 0; index < imported.planes.size(); ++index)
+  {
+    pl_tex_blit_params blit{};
+    blit.src = imported.stagingSources[index];
+    blit.dst = imported.planes[index].texture;
+    blit.sample_mode = PL_TEX_SAMPLE_NEAREST;
+    m_api.blitTexture(backend.gpu, &blit);
+    CLog::Log(LOGDEBUG,
+              "STANDALONE-LIBPLACEBO staging-issue plane={} externalTexture={} ownedTexture={}",
+              index, static_cast<const void*>(blit.src), static_cast<const void*>(blit.dst));
+  }
+
+  return {LibplaceboOperationStatus::SUCCESS, true};
 }
 
 LibplaceboOperationStatus COpenGLLibplaceboDmaBufImporter::Retire(

@@ -1670,6 +1670,38 @@ StandaloneTargetRealizationResult RealizeStandaloneTarget(
       }
     }
 
+    // External DMA-BUF imports are prepared before this point but their
+    // staging sources are not issued until the exact renderer slot owns the
+    // imported bundle. All fallible publication work, including auxiliary
+    // resource attachment, is complete before the first staging blit.
+    const auto stagingIssue = graph.slots->IssuePreparedImportedResource(
+        slot, staged->primary, backend.executionContext, *graph.completionProvider, *importer,
+        backend);
+    CLog::LogF(
+        stagingIssue.IsAccepted()
+            ? LOGDEBUG
+            : LOGERROR,
+        "STANDALONE-LIBPLACEBO staging-publish-issue handle={} slot={}:{} status={} issueOccurred={}",
+        handle.ToString(), slot.index, slot.generation, static_cast<int>(stagingIssue.status),
+        stagingIssue.issueOccurred);
+    if (!stagingIssue.IsAccepted())
+    {
+      if (!stagingIssue.issueOccurred)
+      {
+        return retirePreGpuFailure(
+            RendererFrameRealizationFailureReason::IMPORT_PUBLICATION_FAILED,
+            RendererRouteFailureReason::INTERNAL_ERROR,
+            selectedRoute,
+            RendererRealizationResourceRole::PRIMARY);
+      }
+
+      // Staging commands may already be in the GL stream. Keep the exact
+      // imported bundle under slot/provider ownership; this is not a
+      // pre-GPU failure and must not destroy resources before completion.
+      graph.slots->ClearStagedSubmission(slot, backend.executionContext);
+      return outcome;
+    }
+
     KODI::VIDEO::QualifiedVideoExecution execution = staged->execution;
     if (auto* request = std::get_if<KODI::VIDEO::VideoColorRenderRequest>(&execution.value))
     {

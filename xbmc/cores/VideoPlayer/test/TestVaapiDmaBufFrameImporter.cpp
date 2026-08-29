@@ -1156,15 +1156,22 @@ TEST_F(VaapiDmaBufFrameImporterTest, ExactDomainAndLeasePrecedeTextureImportAndL
   CVaapiDmaBufFrameImporter importer{backend, domain, exporter, DirectImporter()};
 
   {
-    const auto result = importer.Import(Request(picture));
+    auto result = importer.Import(Request(picture));
     ASSERT_EQ(result.status, LibplaceboOperationStatus::SUCCESS);
     ASSERT_TRUE(result.imported.has_value());
     EXPECT_TRUE(result.imported->HasImportedSourceLifetime());
     EXPECT_EQ(result.imported->planes.size(), 2U);
     EXPECT_EQ(g_events,
               std::vector<Event>({Event::EXPORT, Event::LEASE,
-                                  Event::TEXTURE, Event::TEXTURE, Event::BLIT,
-                                  Event::TEXTURE, Event::TEXTURE, Event::BLIT}));
+                                  Event::TEXTURE, Event::TEXTURE,
+                                  Event::TEXTURE, Event::TEXTURE}));
+    ASSERT_EQ(importer.IssuePrepared(*result.imported, MakeBackendSnapshot()).status,
+              LibplaceboOperationStatus::SUCCESS);
+    EXPECT_EQ(g_events,
+              std::vector<Event>({Event::EXPORT, Event::LEASE,
+                                  Event::TEXTURE, Event::TEXTURE,
+                                  Event::TEXTURE, Event::TEXTURE,
+                                  Event::BLIT, Event::BLIT}));
   }
   EXPECT_EQ(g_events.back(), Event::LIFETIME_RELEASE);
 }

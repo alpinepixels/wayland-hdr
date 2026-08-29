@@ -6,6 +6,7 @@
 #pragma once
 
 #include "GraphicsExecutionContext.h"
+#include "LibplaceboCompletion.h"
 #include "LibplaceboImportedResource.h"
 #include "LibplaceboRenderTarget.h"
 #include "PresentationResources.h"
@@ -50,8 +51,9 @@ struct RendererSlotResourceState
   PresentationResourceLease lease;
   RendererResourceLifecycleState state{RendererResourceLifecycleState::NOT_IMPORTED};
 
-  // Empty means no GPU/backend work was submitted. A resource may later own
-  // several exact work units; renderer-wide idle is never completion evidence.
+  // Empty means no ordinary render/backend work was submitted. Imported
+  // staging work is tracked separately below; renderer-wide idle is never
+  // completion evidence.
   std::vector<RendererCompletionToken> outstandingWork;
   struct RenderWorkRecord
   {
@@ -62,6 +64,12 @@ struct RendererSlotResourceState
     std::vector<PresentationResourceLease> participants;
   };
   std::vector<RenderWorkRecord> renderWork;
+  struct ImportedStagingCompletionRecord
+  {
+    RendererCompletionReservation reservation;
+    RendererCompletionState state{RendererCompletionState::PENDING};
+  };
+  std::optional<ImportedStagingCompletionRecord> stagingCompletion;
   std::unique_ptr<LibplaceboImportedResourceBundle> imported;
   // A description borrow protects only the imported resource lifetime. It is
   // deliberately not renderer-work authorization.
@@ -75,6 +83,9 @@ struct RendererSlotResourceSnapshot
   RendererResourceLifecycleState state{RendererResourceLifecycleState::NOT_IMPORTED};
   std::vector<RendererCompletionToken> outstandingWork;
   std::vector<RendererSlotResourceState::RenderWorkRecord> renderWork;
+  std::optional<RendererSlotResourceState::ImportedStagingCompletionRecord>
+      stagingCompletion;
+  LibplaceboStagingCopyState stagingCopyState{LibplaceboStagingCopyState::NOT_REQUIRED};
   std::vector<LibplaceboImportedImageDescriptor> importedImages;
   std::optional<LibplaceboFrameImporterKind> importerKind;
   uint32_t activeBorrows{};
@@ -146,6 +157,17 @@ enum class RendererSlotTransitionStatus
   PENDING_RESOURCE_BORROW,
   PENDING_IMPORTED_RESOURCE,
   BACKEND_ERROR,
+};
+
+struct RendererSlotStagingIssueResult
+{
+  RendererSlotTransitionStatus status{RendererSlotTransitionStatus::INVALID_STATE};
+  bool issueOccurred{};
+
+  [[nodiscard]] bool IsAccepted() const
+  {
+    return status == RendererSlotTransitionStatus::ACCEPTED;
+  }
 };
 
 enum class RendererSlotBorrowStatus
@@ -305,6 +327,13 @@ public:
       LibplaceboImportedResourceBundle& imported,
       ILibplaceboFrameImporter& importer,
       const LibplaceboBackendSnapshot& backend);
+  [[nodiscard]] RendererSlotStagingIssueResult IssuePreparedImportedResource(
+      const RendererSlotHandle& handle,
+      const PresentationResourceLease& resource,
+      const GraphicsExecutionContextIdentity& context,
+      IRendererCompletionProvider& completionProvider,
+      ILibplaceboFrameImporter& importer,
+      const LibplaceboBackendSnapshot& backend);
   [[nodiscard]] RendererSlotStageStatus StageSubmission(
       const RendererSlotHandle& handle,
       const PresentationResourceLease& resource,
@@ -365,6 +394,16 @@ public:
   // than manufacturing completion from a resource or renderer-wide idle state.
   [[nodiscard]] RendererWorkTransitionStatus RegisterWorkForStructuralOwnership(
       const RendererWorkIdentity& work, const GraphicsExecutionContextIdentity& context);
+  [[nodiscard]] RendererWorkTransitionStatus RegisterImportedResourceStagingWork(
+      const RendererSlotHandle& handle,
+      const PresentationResourceLease& resource,
+      const RendererCompletionReservation& reservation);
+  [[nodiscard]] RendererWorkTransitionStatus CancelImportedResourceStagingWork(
+      const RendererSlotHandle& handle,
+      const PresentationResourceLease& resource,
+      const RendererCompletionReservation& reservation);
+  [[nodiscard]] RendererWorkTransitionStatus ReconcileImportedResourceStagingCompletion(
+      const RendererCompletionReservation& reservation);
   [[nodiscard]] RendererWorkTransitionStatus ReconcileWorkCompletion(
       const RendererCompletionToken& completion);
   [[nodiscard]] RendererWorkTransitionStatus RegisterRenderWork(
