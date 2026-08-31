@@ -39,6 +39,28 @@ enum class LibplaceboImportedResourceRetirementObligation
   IMPORTER_RELEASE_REQUIRED,
 };
 
+/*!
+ * \brief Allocation identity for one software source-plane texture.
+ *
+ * pl_upload_plane() recreates when any of these requested texture parameters
+ * is not covered by the supplied allocation. The software importer always
+ * requests sampleable and host-writable textures, with blit_src determined by
+ * the selected format's capabilities; those usage requirements are invariant
+ * for this upload path and therefore do not need to be duplicated in the key.
+ * pl_upload_plane() remains the final compatibility authority.
+ */
+struct SoftwareTextureCompatibilityKey
+{
+  int width{};
+  int height{};
+  pl_fmt format{};
+
+  [[nodiscard]] bool operator==(const SoftwareTextureCompatibilityKey& other) const
+  {
+    return width == other.width && height == other.height && format == other.format;
+  }
+};
+
 /*!\brief One libplacebo-visible image/plane entry without a backend object. */
 struct LibplaceboImportedImageDescriptor
 {
@@ -55,9 +77,22 @@ struct LibplaceboImportedImageDescriptor
  */
 struct LibplaceboImportedPlane
 {
+  LibplaceboImportedPlane() = default;
+  LibplaceboImportedPlane(LibplaceboImportedImageDescriptor descriptor_,
+                         pl_plane plane_,
+                         pl_tex texture_,
+                         std::optional<SoftwareTextureCompatibilityKey> softwareTextureKey_ = {})
+    : descriptor(descriptor_),
+      plane(plane_),
+      texture(texture_),
+      softwareTextureKey(std::move(softwareTextureKey_))
+  {
+  }
+
   LibplaceboImportedImageDescriptor descriptor;
   pl_plane plane{};
   pl_tex texture{};
+  std::optional<SoftwareTextureCompatibilityKey> softwareTextureKey;
 };
 
 /*!

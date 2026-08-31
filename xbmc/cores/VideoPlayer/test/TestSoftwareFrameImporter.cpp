@@ -18,6 +18,7 @@ extern "C"
 #include <cstdint>
 #include <memory>
 #include <type_traits>
+#include <unordered_map>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -33,9 +34,35 @@ struct UploadObservation
   int destroyCalls{};
   int failUploadAt{};
   bool leaveTextureOnFailure{};
+  int freshAllocations{};
+  int backingRecreations{};
+  int exactReuse{};
   std::vector<pl_plane_data> uploads;
+  std::vector<pl_tex> inputTextures;
   std::vector<pl_tex> destroyed;
+  std::unordered_map<pl_tex, SoftwareTextureCompatibilityKey> allocations;
 } g_upload;
+
+pl_fmt_t g_lumaFormat{};
+pl_fmt_t g_chromaFormat{};
+pl_fmt_t g_wideLumaFormat{};
+
+pl_fmt FormatForData(const pl_plane_data* data)
+{
+  int components = 0;
+  for (const auto size : data->component_size)
+    components += size != 0;
+  if (components > 1)
+    return &g_chromaFormat;
+  if (data->component_size[0] > 8)
+    return &g_wideLumaFormat;
+  return &g_lumaFormat;
+}
+
+SoftwareTextureCompatibilityKey KeyForData(const pl_plane_data* data)
+{
+  return {data->width, data->height, FormatForData(data)};
+}
 
 pl_fmt FakeFindFormat(pl_gpu, int mapping[4], const pl_plane_data* data)
 {
@@ -43,14 +70,41 @@ pl_fmt FakeFindFormat(pl_gpu, int mapping[4], const pl_plane_data* data)
   for (int component = 0; component < 4; ++component)
     mapping[component] =
         data->component_size[component] != 0 ? data->component_map[component] : PL_CHANNEL_NONE;
-  return reinterpret_cast<pl_fmt>(uintptr_t{1});
+  g_lumaFormat.name = "fake-luma";
+  g_chromaFormat.name = "fake-chroma";
+  g_wideLumaFormat.name = "fake-wide-luma";
+  return FormatForData(data);
 }
 
 bool FakeUpload(pl_gpu, pl_plane* plane, pl_tex* texture, const pl_plane_data* data)
 {
   ++g_upload.uploadCalls;
   g_upload.uploads.push_back(*data);
-  *texture = reinterpret_cast<pl_tex>(static_cast<uintptr_t>(100 + g_upload.uploadCalls));
+  g_upload.inputTextures.push_back(*texture);
+  const auto requested = KeyForData(data);
+  if (*texture == nullptr)
+  {
+    *texture = reinterpret_cast<pl_tex>(static_cast<uintptr_t>(100 + g_upload.uploadCalls));
+    g_upload.allocations.emplace(*texture, requested);
+    ++g_upload.freshAllocations;
+  }
+  else
+  {
+    const auto allocation = g_upload.allocations.find(*texture);
+    if (allocation != g_upload.allocations.end() && allocation->second == requested)
+    {
+      ++g_upload.exactReuse;
+    }
+    else
+    {
+      ++g_upload.backingRecreations;
+      g_upload.allocations.erase(*texture);
+      g_upload.destroyed.push_back(*texture);
+      ++g_upload.destroyCalls;
+      *texture = reinterpret_cast<pl_tex>(static_cast<uintptr_t>(100 + g_upload.uploadCalls));
+      g_upload.allocations.emplace(*texture, requested);
+    }
+  }
   plane->texture = *texture;
   for (int component = 0; component < 4; ++component)
   {
@@ -61,7 +115,12 @@ bool FakeUpload(pl_gpu, pl_plane* plane, pl_tex* texture, const pl_plane_data* d
   if (g_upload.failUploadAt == g_upload.uploadCalls)
   {
     if (!g_upload.leaveTextureOnFailure)
+    {
+      g_upload.allocations.erase(*texture);
+      g_upload.destroyed.push_back(*texture);
+      ++g_upload.destroyCalls;
       *texture = nullptr;
+    }
     return false;
   }
   return true;
@@ -71,6 +130,7 @@ void FakeDestroy(pl_gpu, pl_tex* texture)
 {
   ++g_upload.destroyCalls;
   g_upload.destroyed.push_back(*texture);
+  g_upload.allocations.erase(*texture);
   *texture = nullptr;
 }
 
@@ -393,6 +453,293 @@ TEST_F(SoftwareFrameImporterTest, TemporarySourceReferenceAndCpuAccessAreBalance
   EXPECT_EQ(fixture.buffer.syncStarts, 1);
   EXPECT_EQ(fixture.buffer.syncEnds, 1);
   EXPECT_EQ(fixture.ReleaseOwner(), 1);
+}
+
+TEST_F(SoftwareFrameImporterTest, ReusesOnlyAfterImporterRetirement)
+{
+  CSoftwareFrameImporter importer{1, UploadApi()};
+
+  PictureFixture firstFixture;
+  firstFixture.Configure(AV_PIX_FMT_GRAY8);
+  auto first = importer.Import(Request(firstFixture.picture));
+  ASSERT_EQ(first.status, LibplaceboOperationStatus::SUCCESS);
+  ASSERT_TRUE(first.imported);
+  const auto firstTexture = first.imported->planes.front().texture;
+  EXPECT_EQ(importer.ReusableTextureCount(), 0U);
+
+  ASSERT_EQ(importer.Retire(*first.imported, Backend()), LibplaceboOperationStatus::SUCCESS);
+  EXPECT_EQ(importer.ReusableTextureCount(), 1U);
+
+  PictureFixture secondFixture;
+  secondFixture.Configure(AV_PIX_FMT_GRAY8);
+  auto second = importer.Import(Request(secondFixture.picture));
+  ASSERT_EQ(second.status, LibplaceboOperationStatus::SUCCESS);
+  ASSERT_TRUE(second.imported);
+  ASSERT_GE(g_upload.inputTextures.size(), 2U);
+  EXPECT_EQ(g_upload.inputTextures[1], firstTexture);
+  EXPECT_EQ(second.imported->planes.front().texture, firstTexture);
+  EXPECT_EQ(importer.ReusableTextureCount(), 0U);
+
+  ASSERT_EQ(importer.Retire(*second.imported, Backend()), LibplaceboOperationStatus::SUCCESS);
+  ASSERT_EQ(importer.DrainReusableTextures(Backend()), LibplaceboOperationStatus::SUCCESS);
+  EXPECT_EQ(importer.ReusableTextureCount(), 0U);
+  EXPECT_EQ(g_upload.destroyCalls, 1);
+}
+
+TEST_F(SoftwareFrameImporterTest, ExactYuvPlaneAllocationClassesAreReused)
+{
+  CSoftwareFrameImporter importer{2, UploadApi()};
+
+  PictureFixture firstFixture;
+  firstFixture.Configure(AV_PIX_FMT_NV12, 3840, 2160);
+  auto first = importer.Import(Request(firstFixture.picture));
+  ASSERT_EQ(first.status, LibplaceboOperationStatus::SUCCESS);
+  ASSERT_TRUE(first.imported);
+  ASSERT_EQ(first.imported->planes.size(), 2U);
+  const auto firstY = first.imported->planes[0].texture;
+  const auto firstUv = first.imported->planes[1].texture;
+  ASSERT_NE(firstY, firstUv);
+  ASSERT_EQ(g_upload.uploads[0].width, 3840);
+  ASSERT_EQ(g_upload.uploads[0].height, 2160);
+  ASSERT_EQ(g_upload.uploads[1].width, 1920);
+  ASSERT_EQ(g_upload.uploads[1].height, 1080);
+
+  ASSERT_EQ(importer.Retire(*first.imported, Backend()), LibplaceboOperationStatus::SUCCESS);
+
+  PictureFixture secondFixture;
+  secondFixture.Configure(AV_PIX_FMT_NV12, 3840, 2160);
+  auto second = importer.Import(Request(secondFixture.picture));
+  ASSERT_EQ(second.status, LibplaceboOperationStatus::SUCCESS);
+  ASSERT_TRUE(second.imported);
+  ASSERT_EQ(g_upload.inputTextures.size(), 4U);
+  EXPECT_EQ(g_upload.inputTextures[2], firstY);
+  EXPECT_EQ(g_upload.inputTextures[3], firstUv);
+  EXPECT_EQ(second.imported->planes[0].texture, firstY);
+  EXPECT_EQ(second.imported->planes[1].texture, firstUv);
+  EXPECT_EQ(g_upload.freshAllocations, 2);
+  EXPECT_EQ(g_upload.backingRecreations, 0);
+  EXPECT_EQ(importer.GetReusableTextureDiagnostics().poolHits, 2U);
+
+  ASSERT_EQ(importer.Retire(*second.imported, Backend()), LibplaceboOperationStatus::SUCCESS);
+  ASSERT_EQ(importer.DrainReusableTextures(Backend()), LibplaceboOperationStatus::SUCCESS);
+}
+
+TEST_F(SoftwareFrameImporterTest, ReusableTextureStorageRemainsBoundedOverLongRun)
+{
+  constexpr std::size_t capacity = 2;
+  CSoftwareFrameImporter importer{capacity, UploadApi()};
+
+  for (int iteration = 0; iteration < 10000; ++iteration)
+  {
+    PictureFixture fixture;
+    fixture.Configure(AV_PIX_FMT_NV12);
+    auto result = importer.Import(Request(fixture.picture));
+    ASSERT_EQ(result.status, LibplaceboOperationStatus::SUCCESS);
+    ASSERT_TRUE(result.imported);
+    ASSERT_EQ(importer.ReusableTextureCount(), 0U);
+    ASSERT_EQ(importer.Retire(*result.imported, Backend()), LibplaceboOperationStatus::SUCCESS);
+    EXPECT_LE(importer.ReusableTextureCount(), capacity);
+  }
+
+  EXPECT_EQ(importer.ReusableTextureCount(), capacity);
+  EXPECT_EQ(g_upload.freshAllocations, 2);
+  EXPECT_EQ(g_upload.backingRecreations, 0);
+  EXPECT_EQ(g_upload.exactReuse, 19998);
+  EXPECT_EQ(importer.GetReusableTextureDiagnostics().maximumFree, capacity);
+  EXPECT_EQ(importer.DrainReusableTextures(Backend()), LibplaceboOperationStatus::SUCCESS);
+  EXPECT_EQ(g_upload.destroyCalls, static_cast<int>(capacity));
+}
+
+TEST_F(SoftwareFrameImporterTest, GeometryTransitionNeverCrossesAllocationClasses)
+{
+  CSoftwareFrameImporter importer{4, UploadApi()};
+
+  PictureFixture fourK;
+  fourK.Configure(AV_PIX_FMT_NV12, 3840, 2160);
+  auto first = importer.Import(Request(fourK.picture));
+  ASSERT_EQ(first.status, LibplaceboOperationStatus::SUCCESS);
+  ASSERT_TRUE(first.imported);
+  const auto fourKY = first.imported->planes[0].texture;
+  const auto fourKUv = first.imported->planes[1].texture;
+  ASSERT_EQ(importer.Retire(*first.imported, Backend()), LibplaceboOperationStatus::SUCCESS);
+
+  PictureFixture oneK;
+  oneK.Configure(AV_PIX_FMT_NV12, 1920, 1080);
+  auto second = importer.Import(Request(oneK.picture));
+  ASSERT_EQ(second.status, LibplaceboOperationStatus::SUCCESS);
+  ASSERT_TRUE(second.imported);
+  EXPECT_EQ(g_upload.inputTextures[2], nullptr);
+  EXPECT_EQ(g_upload.inputTextures[3], nullptr);
+  EXPECT_NE(second.imported->planes[0].texture, fourKY);
+  EXPECT_NE(second.imported->planes[1].texture, fourKUv);
+  ASSERT_EQ(importer.Retire(*second.imported, Backend()), LibplaceboOperationStatus::SUCCESS);
+
+  PictureFixture thirdFixture;
+  thirdFixture.Configure(AV_PIX_FMT_NV12, 3840, 2160);
+  auto third = importer.Import(Request(thirdFixture.picture));
+  ASSERT_EQ(third.status, LibplaceboOperationStatus::SUCCESS);
+  ASSERT_TRUE(third.imported);
+  EXPECT_EQ(third.imported->planes[0].texture, fourKY);
+  EXPECT_EQ(third.imported->planes[1].texture, fourKUv);
+  EXPECT_EQ(g_upload.backingRecreations, 0);
+  EXPECT_LE(importer.ReusableTextureCount(), 4U);
+
+  ASSERT_EQ(importer.Retire(*third.imported, Backend()), LibplaceboOperationStatus::SUCCESS);
+  ASSERT_EQ(importer.DrainReusableTextures(Backend()), LibplaceboOperationStatus::SUCCESS);
+}
+
+TEST_F(SoftwareFrameImporterTest, FormatTransitionDoesNotReuseEqualDimensions)
+{
+  CSoftwareFrameImporter importer{2, UploadApi()};
+
+  PictureFixture narrow;
+  narrow.Configure(AV_PIX_FMT_GRAY8, 16, 8);
+  auto first = importer.Import(Request(narrow.picture));
+  ASSERT_EQ(first.status, LibplaceboOperationStatus::SUCCESS);
+  ASSERT_TRUE(first.imported);
+  const auto narrowTexture = first.imported->planes.front().texture;
+  ASSERT_EQ(importer.Retire(*first.imported, Backend()), LibplaceboOperationStatus::SUCCESS);
+
+  PictureFixture wide;
+  wide.Configure(AV_PIX_FMT_GRAY16LE, 16, 8);
+  auto second = importer.Import(Request(wide.picture));
+  ASSERT_EQ(second.status, LibplaceboOperationStatus::SUCCESS);
+  ASSERT_TRUE(second.imported);
+  EXPECT_EQ(g_upload.inputTextures[1], nullptr);
+  EXPECT_NE(second.imported->planes.front().texture, narrowTexture);
+  ASSERT_EQ(importer.Retire(*second.imported, Backend()), LibplaceboOperationStatus::SUCCESS);
+
+  PictureFixture narrowAgain;
+  narrowAgain.Configure(AV_PIX_FMT_GRAY8, 16, 8);
+  auto third = importer.Import(Request(narrowAgain.picture));
+  ASSERT_EQ(third.status, LibplaceboOperationStatus::SUCCESS);
+  ASSERT_TRUE(third.imported);
+  EXPECT_EQ(g_upload.inputTextures[2], narrowTexture);
+  EXPECT_EQ(g_upload.backingRecreations, 0);
+
+  ASSERT_EQ(importer.Retire(*third.imported, Backend()), LibplaceboOperationStatus::SUCCESS);
+  ASSERT_EQ(importer.DrainReusableTextures(Backend()), LibplaceboOperationStatus::SUCCESS);
+}
+
+TEST_F(SoftwareFrameImporterTest, UploadFailureDiscardsAcquiredTextureAndRollsBackPool)
+{
+  CSoftwareFrameImporter importer{1, UploadApi()};
+
+  PictureFixture seedFixture;
+  seedFixture.Configure(AV_PIX_FMT_GRAY8);
+  auto seed = importer.Import(Request(seedFixture.picture));
+  ASSERT_EQ(seed.status, LibplaceboOperationStatus::SUCCESS);
+  ASSERT_TRUE(seed.imported);
+  const auto seedTexture = seed.imported->planes.front().texture;
+  ASSERT_EQ(importer.Retire(*seed.imported, Backend()), LibplaceboOperationStatus::SUCCESS);
+  ASSERT_EQ(importer.ReusableTextureCount(), 1U);
+
+  g_upload.failUploadAt = g_upload.uploadCalls + 1;
+  g_upload.leaveTextureOnFailure = true;
+  PictureFixture failedFixture;
+  failedFixture.Configure(AV_PIX_FMT_GRAY8);
+  const auto failed = importer.Import(Request(failedFixture.picture));
+  EXPECT_EQ(failed.status, LibplaceboOperationStatus::BACKEND_ERROR);
+  EXPECT_FALSE(failed.imported);
+  EXPECT_EQ(importer.ReusableTextureCount(), 0U);
+  EXPECT_EQ(g_upload.destroyCalls, 1);
+
+  g_upload.failUploadAt = 0;
+  g_upload.leaveTextureOnFailure = false;
+  PictureFixture recoveryFixture;
+  recoveryFixture.Configure(AV_PIX_FMT_GRAY8);
+  auto recovery = importer.Import(Request(recoveryFixture.picture));
+  ASSERT_EQ(recovery.status, LibplaceboOperationStatus::SUCCESS);
+  ASSERT_TRUE(recovery.imported);
+  ASSERT_GE(g_upload.inputTextures.size(), 3U);
+  EXPECT_EQ(g_upload.inputTextures[2], nullptr);
+  EXPECT_NE(recovery.imported->planes.front().texture, seedTexture);
+  ASSERT_EQ(importer.Retire(*recovery.imported, Backend()), LibplaceboOperationStatus::SUCCESS);
+  ASSERT_EQ(importer.DrainReusableTextures(Backend()), LibplaceboOperationStatus::SUCCESS);
+}
+
+TEST_F(SoftwareFrameImporterTest, LiveImportedTextureCannotBeReusedConcurrently)
+{
+  CSoftwareFrameImporter importer{1, UploadApi()};
+  PictureFixture firstFixture;
+  firstFixture.Configure(AV_PIX_FMT_GRAY8);
+  auto first = importer.Import(Request(firstFixture.picture));
+  ASSERT_EQ(first.status, LibplaceboOperationStatus::SUCCESS);
+  ASSERT_TRUE(first.imported);
+  const auto firstTexture = first.imported->planes.front().texture;
+
+  PictureFixture secondFixture;
+  secondFixture.Configure(AV_PIX_FMT_GRAY8);
+  auto second = importer.Import(Request(secondFixture.picture));
+  ASSERT_EQ(second.status, LibplaceboOperationStatus::SUCCESS);
+  ASSERT_TRUE(second.imported);
+  ASSERT_GE(g_upload.inputTextures.size(), 2U);
+  EXPECT_EQ(g_upload.inputTextures[1], nullptr);
+  EXPECT_NE(second.imported->planes.front().texture, firstTexture);
+
+  ASSERT_EQ(importer.Retire(*first.imported, Backend()), LibplaceboOperationStatus::SUCCESS);
+  ASSERT_EQ(importer.Retire(*second.imported, Backend()), LibplaceboOperationStatus::SUCCESS);
+  EXPECT_EQ(importer.ReusableTextureCount(), 1U);
+  ASSERT_EQ(importer.DrainReusableTextures(Backend()), LibplaceboOperationStatus::SUCCESS);
+}
+
+TEST_F(SoftwareFrameImporterTest, SlotCompletionAndBorrowGatesPrecedeTextureReuse)
+{
+  CSoftwareFrameImporter importer{1, UploadApi()};
+  CLibplaceboRendererSlots slots{1};
+  const auto resources = PresentationResourceSet::SinglePrimary(PresentationIdentity(),
+                                                                 PrimaryHandle());
+  const auto reservation = slots.ReserveCurrentExecution(resources, Context());
+  ASSERT_TRUE(reservation.IsAccepted());
+
+  PictureFixture fixture;
+  fixture.Configure(AV_PIX_FMT_GRAY8);
+  auto imported = importer.Import(Request(fixture.picture));
+  ASSERT_EQ(imported.status, LibplaceboOperationStatus::SUCCESS);
+  ASSERT_TRUE(imported.imported);
+  ASSERT_EQ(slots.AttachImportedResource(reservation.handle, resources.primary, Context(),
+                                         *imported.imported, importer, Backend()),
+            RendererSlotImportStatus::ACCEPTED);
+
+  auto borrow = slots.AcquireImportedResourceBorrow(reservation.handle,
+                                                    resources.presentationIdentity,
+                                                    resources.primary, Context());
+  ASSERT_TRUE(borrow.IsAccepted());
+  const RendererWorkIdentity work{reservation.handle, resources.primary, 1, {}};
+  ASSERT_EQ(slots.RegisterWorkForStructuralOwnership(work, Context()),
+            RendererWorkTransitionStatus::ACCEPTED);
+  ASSERT_EQ(slots.Retire(reservation.handle, Context()), RendererSlotTransitionStatus::ACCEPTED);
+
+  EXPECT_EQ(slots.RetireImportedResource(reservation.handle, resources.primary, Backend(), importer),
+            RendererSlotTransitionStatus::PENDING_COMPLETION);
+  EXPECT_EQ(importer.ReusableTextureCount(), 0U);
+
+  auto snapshot = slots.Snapshot(reservation.handle);
+  ASSERT_TRUE(snapshot);
+  auto completion = snapshot->resourceStates.front().outstandingWork.front();
+  completion.state = RendererCompletionState::COMPLETE;
+  ASSERT_EQ(slots.ReconcileWorkCompletion(completion), RendererWorkTransitionStatus::ACCEPTED);
+  borrow.borrow->Reset();
+
+  ASSERT_EQ(slots.RetireImportedResource(reservation.handle, resources.primary, Backend(), importer),
+            RendererSlotTransitionStatus::ACCEPTED);
+  EXPECT_EQ(importer.ReusableTextureCount(), 1U);
+  ASSERT_EQ(importer.DrainReusableTextures(Backend()), LibplaceboOperationStatus::SUCCESS);
+}
+
+TEST_F(SoftwareFrameImporterTest, PoolDrainRequiresTheCreatingBackendContext)
+{
+  CSoftwareFrameImporter importer{1, UploadApi()};
+  PictureFixture fixture;
+  fixture.Configure(AV_PIX_FMT_GRAY8);
+  auto result = importer.Import(Request(fixture.picture));
+  ASSERT_EQ(result.status, LibplaceboOperationStatus::SUCCESS);
+  ASSERT_TRUE(result.imported);
+  ASSERT_EQ(importer.Retire(*result.imported, Backend()), LibplaceboOperationStatus::SUCCESS);
+
+  EXPECT_EQ(importer.DrainReusableTextures(Backend(8)), LibplaceboOperationStatus::STALE_CONTEXT);
+  EXPECT_EQ(importer.ReusableTextureCount(), 1U);
+  EXPECT_EQ(importer.DrainReusableTextures(Backend()), LibplaceboOperationStatus::SUCCESS);
 }
 
 TEST_F(SoftwareFrameImporterTest, Yuv420pNv12AndP010MapOneLeaseToCorrectPlaneCounts)

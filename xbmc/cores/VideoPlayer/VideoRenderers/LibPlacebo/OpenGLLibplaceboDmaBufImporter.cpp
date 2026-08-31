@@ -346,7 +346,7 @@ LibplaceboDmaBufImportResult COpenGLLibplaceboDmaBufImporter::Import(
     const int64_t ownedLive =
         g_liveImportedTextures.fetch_add(1, std::memory_order_relaxed) + 1;
 
-    LibplaceboImportedPlane imported{candidate.images[layer.planeIndex], {}, ownedTexture};
+    LibplaceboImportedPlane imported{candidate.images[layer.planeIndex], {}, ownedTexture, {}};
 
 
     CLog::Log(LOGDEBUG,

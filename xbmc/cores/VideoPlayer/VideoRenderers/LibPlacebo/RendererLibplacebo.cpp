@@ -505,6 +505,12 @@ struct CRendererLibplacebo::StandaloneGraph
 
       if (slots != nullptr && slots->Shutdown() != RendererSlotShutdownStatus::QUIESCENT)
         return OpenGLContextRetirementDisposition::PENDING_PHYSICAL_COMPLETION;
+      if (softwareImporter != nullptr &&
+          softwareImporter->DrainReusableTextures(snapshot) !=
+              KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::SUCCESS)
+      {
+        return OpenGLContextRetirementDisposition::PENDING_PHYSICAL_COMPLETION;
+      }
       if (isolatedTargets &&
           !isolatedTargets->RetireAll(
               [this, &snapshot](KODI::VIDEO::LIBPLACEBO::LibplaceboRenderTargetResource& target)
@@ -2189,7 +2195,8 @@ bool CRendererLibplacebo::PrepareStandaloneGraph(
   graph->renderSurfaceOwner = std::make_unique<CLibplaceboRenderSurfaceOwner>();
   graph->presentationLayoutOwner = std::make_unique<CLibplaceboPresentationLayoutOwner>();
   // Ownership-only S11.3 dispatch seam. No importer call is made in S11.2.
-  graph->softwareImporter = std::make_unique<CSoftwareFrameImporter>();
+  graph->softwareImporter =
+      std::make_unique<CSoftwareFrameImporter>(NUM_BUFFERS * PL_MAX_PLANES);
   graph->vaapiExporter = std::make_unique<CVaapiDmaBufExportAdapter>();
   graph->vaapiImporter = std::make_unique<CVaapiDmaBufFrameImporter>(
       *graph->backend, *graph->backend, *graph->vaapiExporter, COpenGLLibplaceboDmaBufImporter{});

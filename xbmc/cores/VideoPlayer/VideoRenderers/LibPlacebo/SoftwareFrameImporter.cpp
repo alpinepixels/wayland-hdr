@@ -21,6 +21,7 @@ extern "C"
 #include <array>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <limits>
 #include <utility>
 #include <vector>
@@ -199,6 +200,7 @@ bool GpuStageFenceDiagnosticsEnabled()
 }
 
 LibplaceboFrameImportResult ImportSoftwarePlanes(
+    CSoftwareFrameImporter& importer,
     const LibplaceboUploadApi& api,
     const PresentationResourceLease& resource,
     const GraphicsExecutionContextIdentity& executionContext,
@@ -257,6 +259,7 @@ LibplaceboFrameImportResult ImportSoftwarePlanes(
   }
 
   std::vector<LibplaceboImportedImageDescriptor> images;
+  std::vector<pl_fmt> formats;
   LibplaceboImportedResourceLayout importedLayout;
   const bool captureUploadDiagnostics = GpuStageFenceDiagnosticsEnabled();
   std::optional<LibplaceboSoftwareUploadDiagnostics> uploadDiagnostics;
@@ -269,6 +272,7 @@ LibplaceboFrameImportResult ImportSoftwarePlanes(
   importedLayout.storageDepth = layout.packing.storageDepth;
   importedLayout.bitShift = layout.packing.bitShift;
   images.reserve(planeCount);
+  formats.reserve(planeCount);
   importedLayout.planes.reserve(planeCount);
   for (int index = 0; index < planeCount; ++index)
   {
@@ -322,6 +326,7 @@ LibplaceboFrameImportResult ImportSoftwarePlanes(
     }
     images.push_back({static_cast<uint32_t>(index), static_cast<uint32_t>(width),
                       static_cast<uint32_t>(height)});
+    formats.push_back(format);
 
     LibplaceboImportedPlaneLayout planeLayout;
     planeLayout.planeIndex = index;
@@ -359,14 +364,21 @@ LibplaceboFrameImportResult ImportSoftwarePlanes(
   candidate.planes.reserve(planeCount);
   for (int index = 0; index < planeCount; ++index)
   {
-    LibplaceboImportedPlane imported{candidate.images[index], {}, nullptr};
+    LibplaceboImportedPlane imported{candidate.images[index], {}, nullptr, std::nullopt};
+    const SoftwareTextureCompatibilityKey key{data[index].width, data[index].height,
+                                              formats[index]};
+    imported.texture = importer.TakeReusableTexture(backend, key);
+    const pl_tex suppliedTexture = imported.texture;
     if (!api.uploadPlane(backend.gpu, &imported.plane, &imported.texture, &data[index]))
     {
+      importer.RecordUploadOutcome(suppliedTexture, imported.texture);
       logEnhancementFailure("PLANE_UPLOAD", index);
       candidate.planes.push_back(std::move(imported));
       DestroyCandidate(api, backend.gpu, candidate);
       return {LibplaceboOperationStatus::BACKEND_ERROR, std::nullopt};
     }
+    importer.RecordUploadOutcome(suppliedTexture, imported.texture);
+    imported.softwareTextureKey = key;
     imported.plane.shift_x = 0;
     imported.plane.shift_y = 0;
     imported.plane.flipped = sourceStrides[index] < 0;
@@ -487,8 +499,110 @@ std::vector<AVPixelFormat> GetMapperQualifiedSoftwareFormats()
 }
 
 
-CSoftwareFrameImporter::CSoftwareFrameImporter(LibplaceboUploadApi api) : m_api(api)
+CSoftwareFrameImporter::CSoftwareFrameImporter(LibplaceboUploadApi api)
+  : CSoftwareFrameImporter(0, api)
 {
+}
+
+CSoftwareFrameImporter::CSoftwareFrameImporter(LibplaceboUploadApi api,
+                                               std::size_t reusableTextureCapacity)
+  : CSoftwareFrameImporter(reusableTextureCapacity, api)
+{
+}
+
+CSoftwareFrameImporter::CSoftwareFrameImporter(std::size_t reusableTextureCapacity,
+                                               LibplaceboUploadApi api)
+  : m_api(api), m_reusableTextureCapacity(reusableTextureCapacity)
+{
+}
+
+pl_tex CSoftwareFrameImporter::TakeReusableTexture(
+    const LibplaceboBackendSnapshot& backend, const SoftwareTextureCompatibilityKey& key)
+{
+  const auto it = std::find_if(
+      m_reusableTextures.rbegin(), m_reusableTextures.rend(),
+      [&backend, &key](const auto& reusable)
+      {
+        return reusable.gpu == backend.gpu &&
+               reusable.executionContext == backend.executionContext && reusable.key == key;
+      });
+  if (it == m_reusableTextures.rend())
+  {
+    ++m_poolMisses;
+    return nullptr;
+  }
+
+  const pl_tex texture = it->texture;
+  m_reusableTextures.erase(std::prev(it.base()));
+  ++m_poolHits;
+  return texture;
+}
+
+void CSoftwareFrameImporter::RecordUploadOutcome(pl_tex suppliedTexture, pl_tex uploadedTexture)
+{
+  if (suppliedTexture == nullptr)
+    ++m_freshUploads;
+  else if (uploadedTexture != suppliedTexture)
+    ++m_compatibilityMismatches;
+}
+
+void CSoftwareFrameImporter::RetainOrDestroyTexture(
+    pl_gpu gpu,
+    const GraphicsExecutionContextIdentity& executionContext,
+    pl_tex texture,
+    const SoftwareTextureCompatibilityKey& key)
+{
+  if (texture == nullptr)
+    return;
+
+  if (m_reusableTextures.size() < m_reusableTextureCapacity)
+  {
+    m_reusableTextures.push_back({texture, key, gpu, executionContext});
+    m_maxReusableTextureCount = std::max(m_maxReusableTextureCount, m_reusableTextures.size());
+    return;
+  }
+
+  if (m_reusableTextureCapacity != 0)
+  {
+    const auto duplicate = std::find_if(
+        m_reusableTextures.begin(), m_reusableTextures.end(),
+        [&key, gpu, &executionContext](const auto& reusable) {
+          return reusable.key == key && reusable.gpu == gpu &&
+                 reusable.executionContext == executionContext;
+        });
+    if (duplicate == m_reusableTextures.end())
+    {
+      const auto sameBackend = std::find_if(
+          m_reusableTextures.begin(), m_reusableTextures.end(),
+          [gpu, &executionContext](const auto& reusable) {
+            return reusable.gpu == gpu && reusable.executionContext == executionContext;
+          });
+      if (sameBackend == m_reusableTextures.end())
+      {
+        // A stale entry can only be destroyed by its creating backend/context.
+        // Fail closed for this incoming texture rather than destroying through
+        // a replacement context.
+        m_api.destroyTexture(gpu, &texture);
+        ++m_poolEvictions;
+        return;
+      }
+
+      // All entries are free here. Replace one old allocation class with the
+      // current one so geometry/format transitions remain bounded and useful.
+      auto evicted = sameBackend;
+      m_api.destroyTexture(evicted->gpu, &evicted->texture);
+      m_reusableTextures.erase(evicted);
+      ++m_poolEvictions;
+      m_reusableTextures.push_back({texture, key, gpu, executionContext});
+      m_maxReusableTextureCount = std::max(m_maxReusableTextureCount, m_reusableTextures.size());
+      return;
+    }
+  }
+
+  // The pool already retains this allocation class, so the incoming free
+  // texture is the least useful duplicate. It is never in flight.
+  m_api.destroyTexture(gpu, &texture);
+  ++m_poolEvictions;
 }
 
 LibplaceboFrameImportAdmission CSoftwareFrameImporter::CanImport(
@@ -535,8 +649,8 @@ LibplaceboFrameImportResult CSoftwareFrameImporter::Import(
   int sourceStrides[YuvImage::MAX_PLANES]{};
   buffer.GetPlanes(sourcePlanes);
   buffer.GetStrides(sourceStrides);
-  return ImportSoftwarePlanes(m_api, request.resource, request.expectedExecutionContext, request.backend,
-                              layout, sourcePlanes, sourceStrides);
+  return ImportSoftwarePlanes(*this, m_api, request.resource, request.expectedExecutionContext,
+                              request.backend, layout, sourcePlanes, sourceStrides);
 }
 
 LibplaceboFrameImportAdmission CSoftwareFrameImporter::CanImportSecondary(
@@ -577,8 +691,9 @@ LibplaceboFrameImportResult CSoftwareFrameImporter::ImportSecondary(
     sourceStrides[index] = frame->linesize[index];
   }
   auto result = ImportSoftwarePlanes(
-      m_api, request.resource, request.expectedExecutionContext, request.backend, *layout, sourcePlanes,
-      sourceStrides, std::make_unique<CSecondaryContributorImportLifetime>(request.contributor));
+      *this, m_api, request.resource, request.expectedExecutionContext, request.backend, *layout,
+      sourcePlanes, sourceStrides,
+      std::make_unique<CSecondaryContributorImportLifetime>(request.contributor));
   if (result.status != LibplaceboOperationStatus::SUCCESS || !result.imported)
   {
     CLog::LogF(LOGERROR,
@@ -607,9 +722,49 @@ LibplaceboOperationStatus CSoftwareFrameImporter::Retire(LibplaceboImportedResou
   if (imported.importer != Kind() || !imported.HasOwnedPlanes())
     return LibplaceboOperationStatus::INVALID_REQUEST;
 
-  DestroyCandidate(m_api, backend.gpu, imported);
+  for (auto& plane : imported.planes)
+  {
+    if (!plane.softwareTextureKey)
+      return LibplaceboOperationStatus::INVALID_REQUEST;
+  }
+
+  for (auto& plane : imported.planes)
+  {
+    const pl_tex texture = plane.texture;
+    plane.texture = nullptr;
+    plane.plane = {};
+    RetainOrDestroyTexture(backend.gpu, backend.executionContext, texture,
+                           *plane.softwareTextureKey);
+    plane.softwareTextureKey.reset();
+  }
+  imported.planes.clear();
   imported.images.clear();
   imported.retirement = LibplaceboImportedResourceRetirementObligation::NONE;
+  return LibplaceboOperationStatus::SUCCESS;
+}
+
+LibplaceboOperationStatus CSoftwareFrameImporter::DrainReusableTextures(
+    const LibplaceboBackendSnapshot& backend)
+{
+  if (!backend.IsReady())
+    return LibplaceboOperationStatus::STALE_CONTEXT;
+
+  for (const auto& reusable : m_reusableTextures)
+  {
+    if (reusable.gpu != backend.gpu || reusable.executionContext != backend.executionContext)
+      return LibplaceboOperationStatus::STALE_CONTEXT;
+  }
+
+  for (auto& reusable : m_reusableTextures)
+    m_api.destroyTexture(backend.gpu, &reusable.texture);
+  const auto diagnostics = GetReusableTextureDiagnostics();
+  CLog::LogF(LOGDEBUG,
+             "STANDALONE-LIBPLACEBO software-texture-pool hits={} misses={} fresh={} "
+             "mismatches={} evictions={} free={} maxFree={} capacity={}",
+             diagnostics.poolHits, diagnostics.poolMisses, diagnostics.freshUploads,
+             diagnostics.compatibilityMismatches, diagnostics.poolEvictions, diagnostics.currentFree,
+             diagnostics.maximumFree, m_reusableTextureCapacity);
+  m_reusableTextures.clear();
   return LibplaceboOperationStatus::SUCCESS;
 }
 
