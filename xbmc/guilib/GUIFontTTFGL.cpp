@@ -160,6 +160,9 @@ void CGUIFontTTFGL::LastEnd()
   if (!winSystem)
     return;
 
+  if (m_vertexTrans.empty())
+    return;
+
   CRenderSystemGL* renderSystem = dynamic_cast<CRenderSystemGL*>(CServiceBroker::GetRenderSystem());
 
   GLint posLoc = renderSystem->ShaderGetPos();
