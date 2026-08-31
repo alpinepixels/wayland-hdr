@@ -8,6 +8,7 @@
 #include "LibplaceboBackend.h"
 #include "LibplaceboRenderCore.h"
 #include "RendererSlots.h"
+#include "StandaloneVideoRenderExtent.h"
 #include "cores/VideoPlayer/VideoRenderers/BaseRenderer.h"
 
 #include <cstdint>
@@ -134,7 +135,8 @@ public:
 private:
   [[nodiscard]] RendererExecutionBindStatus OnRendererExecutionGenerationBound(
       uint64_t generation) noexcept override;
-  [[nodiscard]] bool PrepareStandaloneGraph();
+  [[nodiscard]] bool PrepareStandaloneGraph(
+      const KODI::VIDEO::LIBPLACEBO::StandaloneVideoRenderExtent& videoRenderExtent);
   [[nodiscard]] RendererExecutionBindStatus PromotePreparedGraph(uint64_t generation) noexcept;
   void RetireStandaloneGraph() noexcept;
 

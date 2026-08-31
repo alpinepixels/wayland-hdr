@@ -10,6 +10,7 @@
 #include "LibplaceboRenderExecutor.h"
 #include "LibplaceboGpuStageFences.h"
 #include "LibplaceboIsolatedTargetPool.h"
+#include "StandaloneVideoRenderExtent.h"
 #include "LibplaceboStablePresentation.h"
 #include "LibplaceboFELCapability.h"
 #include "LibplaceboHdr10PlusCapability.h"
@@ -118,6 +119,11 @@ using KODI::VIDEO::LIBPLACEBO::LibplaceboRenderSurfaceIdentity;
 using KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus;
 using KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileResult;
 using KODI::VIDEO::LIBPLACEBO::RendererWorkIdentity;
+using KODI::VIDEO::LIBPLACEBO::ResolveStandaloneTargetSynchronization;
+using KODI::VIDEO::LIBPLACEBO::ResolveStandaloneVideoRenderExtent;
+using KODI::VIDEO::LIBPLACEBO::StandaloneTargetSynchronizationRequirement;
+using KODI::VIDEO::LIBPLACEBO::StandaloneTargetSynchronizationRequest;
+using KODI::VIDEO::LIBPLACEBO::StandaloneVideoRenderExtent;
 }
 
 namespace
@@ -345,6 +351,7 @@ bool IsPackedProfile7EnhancementImportAdmitted(
          contributor.decoderEpoch != 0 &&
          contributor.decoderEpoch == execution.contributors.enhancement->decoderEpoch;
 }
+
 } // namespace
 
 struct CRendererLibplacebo::StandaloneGraph
@@ -1103,6 +1110,7 @@ enum class StandaloneTargetExtentSyncStatus
 
 StandaloneTargetExtentSyncStatus SynchronizeStandaloneTargetExtent(
     CRendererLibplacebo::StandaloneGraph& graph,
+    const StandaloneVideoRenderExtent& videoRenderExtent,
     const KODI::WINDOWING::WAYLAND::OpenGLRenderSurfaceLifetimeSnapshot& windowSurface,
     const LibplaceboBackendSnapshot& backend)
 {
@@ -1118,11 +1126,16 @@ StandaloneTargetExtentSyncStatus SynchronizeStandaloneTargetExtent(
     return StandaloneTargetExtentSyncStatus::FAILED;
   }
 
-  const uint32_t requestedWidth = static_cast<uint32_t>(windowSurface.pixelWidth);
-  const uint32_t requestedHeight = static_cast<uint32_t>(windowSurface.pixelHeight);
   const auto& currentDescriptor = graph.target->Descriptor();
 
-  if (!currentDescriptor.IsStructurallyValid())
+  const StandaloneTargetSynchronizationRequest request{
+      videoRenderExtent,
+      windowSurface.pixelWidth,
+      windowSurface.pixelHeight,
+      backend.executionContext};
+  const auto requirement = ResolveStandaloneTargetSynchronization(currentDescriptor, request);
+
+  if (requirement == StandaloneTargetSynchronizationRequirement::INVALID)
   {
     graph.targetExtentSyncFailed = true;
     static_cast<void>(graph.outputPreparationRenderTargetProducer.RetirePhysicalLifetime());
@@ -1132,11 +1145,23 @@ StandaloneTargetExtentSyncStatus SynchronizeStandaloneTargetExtent(
     return StandaloneTargetExtentSyncStatus::FAILED;
   }
 
-  if (currentDescriptor.width == requestedWidth &&
-      currentDescriptor.height == requestedHeight)
+  if (requirement == StandaloneTargetSynchronizationRequirement::NONE)
   {
     return StandaloneTargetExtentSyncStatus::READY;
   }
+
+  if (requirement == StandaloneTargetSynchronizationRequirement::EXECUTION_CONTEXT_REPLACEMENT)
+  {
+    graph.targetExtentSyncFailed = true;
+    static_cast<void>(graph.outputPreparationRenderTargetProducer.RetirePhysicalLifetime());
+    CLog::LogF(LOGERROR,
+               "STANDALONE-LIBPLACEBO target-extent synchronization contained "
+               "reason=EXECUTION_CONTEXT_REPLACEMENT");
+    return StandaloneTargetExtentSyncStatus::FAILED;
+  }
+
+  const uint32_t requestedWidth = videoRenderExtent.width;
+  const uint32_t requestedHeight = videoRenderExtent.height;
 
   // The old physical target facts cannot remain authoritative while its exact
   // replacement is pending.
@@ -2068,7 +2093,8 @@ bool CRendererLibplacebo::InitializeLibplacebo()
   return true;
 }
 
-bool CRendererLibplacebo::PrepareStandaloneGraph()
+bool CRendererLibplacebo::PrepareStandaloneGraph(
+    const StandaloneVideoRenderExtent& videoRenderExtent)
 {
   if (m_boundRendererExecutionGeneration != 0 || m_graph != nullptr)
     return false;
@@ -2084,9 +2110,8 @@ bool CRendererLibplacebo::PrepareStandaloneGraph()
   if (!backendContext)
     return false;
 
-  // Physical target storage follows the published OpenGL render-surface
-  // lifetime. GetAttachedBufferSize() is observation of the last Wayland
-  // attachment and may lag a fractional-scale resize.
+  // The render surface qualifies presentation/backbuffer access only. The
+  // private target is a video-processing raster and is sized independently.
   const auto renderSurface = windowSystem->GetOpenGLRenderSurfaceLifetimeSnapshot();
   if (!renderSurface.IsCurrent() || renderSurface.contextGeneration != context.generation ||
       renderSurface.pixelWidth == 0 || renderSurface.pixelHeight == 0)
@@ -2137,9 +2162,7 @@ bool CRendererLibplacebo::PrepareStandaloneGraph()
   graph->slots = std::make_unique<CLibplaceboRendererSlots>(NUM_BUFFERS);
   graph->targetProvider = std::make_unique<COpenGLLibplaceboRenderTargetProvider>();
   auto target = graph->targetProvider->Create(
-      snapshot,
-      {snapshot.executionContext, static_cast<uint32_t>(renderSurface.pixelWidth),
-       static_cast<uint32_t>(renderSurface.pixelHeight)});
+      snapshot, {snapshot.executionContext, videoRenderExtent.width, videoRenderExtent.height});
   if (target.status != LibplaceboRenderTargetStatus::SUCCESS || !target.target)
   {
     discard();
@@ -2204,28 +2227,12 @@ bool CRendererLibplacebo::Configure(const VideoPicture& picture,
                                      float fps,
                                      unsigned int orientation)
 {
-  bool graphReady = false;
-  if (m_lifecycle == StandaloneLibplaceboLifecycle::EXECUTION_QUALIFIED)
-  {
-    graphReady = m_graph && m_graph->IsExactCurrent();
-  }
-  else if (m_lifecycle == StandaloneLibplaceboLifecycle::PREPARED_CONTEXT && m_graph &&
-           m_graph->IsExactCurrent())
-  {
-    graphReady = true;
-  }
-  else
-  {
-    graphReady = PrepareStandaloneGraph();
-  }
-
-  if (!graphReady || picture.videoBuffer == nullptr)
+  if (picture.videoBuffer == nullptr)
     return false;
 
   // CBaseRenderer owns the authoritative source/view/destination geometry.
-  // Standalone presentation consumes GetVideoRect() every frame, so Configure
-  // must establish the same base-renderer geometry contract as the existing
-  // GL renderers before any presentation layout can be published.
+  // Resolve it before constructing the graph so the seed target is created
+  // from the semantic video raster, not from the Wayland backing allocation.
   m_format = picture.videoBuffer->GetFormat();
   m_sourceWidth = picture.iWidth;
   m_sourceHeight = picture.iHeight;
@@ -2238,11 +2245,33 @@ bool CRendererLibplacebo::Configure(const VideoPicture& picture,
   SetViewMode(m_videoSettings.m_ViewMode);
   ManageRenderArea();
 
-  CLog::LogF(LOGDEBUG,
-             "STANDALONE-LIBPLACEBO configured geometry source={}x{} display={}x{} "
-             "destination={:.3f},{:.3f}->{:.3f},{:.3f}",
-             picture.iWidth, picture.iHeight, picture.iDisplayWidth, picture.iDisplayHeight,
-             m_destRect.x1, m_destRect.y1, m_destRect.x2, m_destRect.y2);
+  const auto videoRenderExtent = ResolveStandaloneVideoRenderExtent(m_destRect);
+  if (!videoRenderExtent)
+  {
+    CLog::LogF(LOGERROR,
+               "STANDALONE-LIBPLACEBO invalid semantic video-render extent "
+               "destination={:.3f},{:.3f}->{:.3f},{:.3f}",
+               m_destRect.x1, m_destRect.y1, m_destRect.x2, m_destRect.y2);
+    return false;
+  }
+
+  bool graphReady = false;
+  if (m_lifecycle == StandaloneLibplaceboLifecycle::EXECUTION_QUALIFIED)
+  {
+    graphReady = m_graph && m_graph->IsExactCurrent();
+  }
+  else if (m_lifecycle == StandaloneLibplaceboLifecycle::PREPARED_CONTEXT && m_graph &&
+           m_graph->IsExactCurrent())
+  {
+    graphReady = true;
+  }
+  else
+  {
+    graphReady = PrepareStandaloneGraph(*videoRenderExtent);
+  }
+
+  if (!graphReady)
+    return false;
 
   return true;
 }
@@ -2568,8 +2597,22 @@ void CRendererLibplacebo::PrepareQualifiedOutputRenderTarget(const RenderFrameHa
 
   const auto windowSurface =
       m_graph->windowSystem->GetOpenGLRenderSurfaceLifetimeSnapshot();
+  CRect source, destination, view;
+  GetVideoRect(source, destination, view);
+  const auto videoRenderExtent = ResolveStandaloneVideoRenderExtent(destination);
+  if (!videoRenderExtent)
+  {
+    static_cast<void>(
+        m_graph->outputPreparationRenderTargetProducer.RetirePhysicalLifetime());
+    CLog::LogF(LOGERROR,
+               "STANDALONE-LIBPLACEBO qualified target preparation rejected "
+               "invalid semantic video-render extent "
+               "destination={:.3f},{:.3f}->{:.3f},{:.3f}",
+               destination.x1, destination.y1, destination.x2, destination.y2);
+    return;
+  }
   const auto targetExtentSync =
-      SynchronizeStandaloneTargetExtent(*m_graph, windowSurface, backend);
+      SynchronizeStandaloneTargetExtent(*m_graph, *videoRenderExtent, windowSurface, backend);
 
   if (targetExtentSync != StandaloneTargetExtentSyncStatus::READY)
   {
@@ -3300,6 +3343,23 @@ RendererFrameRealizationResult CRendererLibplacebo::RenderUpdate(
     return {};
   }
 
+  // Snapshot CBaseRenderer geometry once for this render transaction. The
+  // destination span sizes the private video-processing target; its position
+  // and the backing extent are consumed only by presentation.
+  CRect source, destination, view;
+  GetVideoRect(source, destination, view);
+  const auto videoRenderExtent = ResolveStandaloneVideoRenderExtent(destination);
+  if (!videoRenderExtent)
+  {
+    CLog::LogF(LOGERROR,
+               "STANDALONE-LIBPLACEBO presentation rejected invalid semantic "
+               "video-render extent destination={:.3f},{:.3f}->{:.3f},{:.3f}",
+               destination.x1, destination.y1, destination.x2, destination.y2);
+    LogCadenceNoDraw(KODI::VIDEO::PresentationCadenceNoDrawReason::SURFACE_UNAVAILABLE, handle,
+                     handle2, authorization.identity);
+    return {};
+  }
+
   const auto fieldRealization =
       KODI::VIDEO::LIBPLACEBO::MakeRendererFieldRealizationIdentity(
           (flags & RENDER_FLAG_TOP) != 0,
@@ -3329,7 +3389,7 @@ RendererFrameRealizationResult CRendererLibplacebo::RenderUpdate(
   m_graph->ConsumePeakDetectionTemporalReset();
 
   const auto targetExtentSync =
-      SynchronizeStandaloneTargetExtent(*m_graph, windowSurface, backend);
+      SynchronizeStandaloneTargetExtent(*m_graph, *videoRenderExtent, windowSurface, backend);
   if (targetExtentSync != StandaloneTargetExtentSyncStatus::READY)
   {
     CLog::LogF(
@@ -3365,8 +3425,6 @@ RendererFrameRealizationResult CRendererLibplacebo::RenderUpdate(
                      handle2, authorization.identity);
     return {};
   }
-  CRect source, destination, view;
-  GetVideoRect(source, destination, view);
   LibplaceboPresentationLayoutSnapshot layout{};
   layout.surface = *m_graph->renderSurface;
   layout.backbufferPixelWidth = windowSurface.pixelWidth;

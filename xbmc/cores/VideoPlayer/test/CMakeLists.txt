@@ -61,6 +61,7 @@ if(TARGET ${APP_NAME_LC}::LibPlacebo)
                       TestLibplaceboRendererSlots.cpp
                       TestPresentationTransaction.cpp
                       TestLibplaceboSourceFrameBuilder.cpp
+                      TestStandaloneVideoRenderExtent.cpp
                       TestSoftwareFrameImporter.cpp
                       TestRendererLibplacebo.cpp)
 endif()
