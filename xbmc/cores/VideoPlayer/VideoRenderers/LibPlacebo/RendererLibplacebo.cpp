@@ -69,13 +69,6 @@ bool ConsumeB3FPrimaryExternalImportFailureDiagnostic() noexcept
   return !consumed.exchange(true, std::memory_order_relaxed);
 }
 
-bool DiagnosticFrozenOutputStopRenderEnabled()
-{
-  static const bool enabled =
-      std::getenv("KODI_STAGE5_DIAGNOSTIC_FROZEN_OUTPUT_STOP_RENDER") != nullptr;
-  return enabled;
-}
-
 bool PeakDetectionDiagnosticsEnabled()
 {
   static const bool enabled = std::getenv("KODI_STAGE5_DIAGNOSTIC_PEAK_DETECTION") != nullptr;
@@ -258,30 +251,6 @@ GLint beforeDrawFramebuffer = 0;
   GLboolean m_depth{};
   GLboolean m_cull{};
   GLboolean m_framebufferSrgb{};
-};
-
-class CScopedFrozenOutputGlErrorTrace
-{
-public:
-  CScopedFrozenOutputGlErrorTrace()
-    : m_enabled(DiagnosticFrozenOutputStopRenderEnabled())
-  {
-    Log("standalone-invocation-entry");
-  }
-  ~CScopedFrozenOutputGlErrorTrace() { Log("standalone-invocation-exit"); }
-
-private:
-  void Log(const char* boundary) const
-  {
-    if (!m_enabled)
-      return;
-    const GLenum error = glGetError();
-    CLog::LogF(LOGDEBUG,
-               "STAGE5-FROZEN-OUTPUT gl-error boundary={} error=0x{:x}", boundary,
-               static_cast<unsigned int>(error));
-  }
-
-  bool m_enabled{};
 };
 
 void LogCadenceNoDraw(KODI::VIDEO::PresentationCadenceNoDrawReason reason,
@@ -3353,7 +3322,6 @@ RendererFrameRealizationResult CRendererLibplacebo::RenderUpdate(
   // The current draw framebuffer at this point is the authoritative Kodi
   // destination for this render pass (GUI FBO or final Wayland backbuffer).
   CStandaloneOpenGLInvocationStateGuard glInvocationState;
-  CScopedFrozenOutputGlErrorTrace glErrorTrace;
 
   // Apply source-lifecycle cache resets only after acquiring this exact GL
   // context. The operation purges libplacebo-private temporal/FBO caches and
@@ -3473,52 +3441,6 @@ RendererFrameRealizationResult CRendererLibplacebo::RenderUpdate(
                      handle, handle2, authorization.identity);
     return {};
   }
-
-  if (DiagnosticFrozenOutputStopRenderEnabled() &&
-      m_graph->presenter->HasFrozenOutputDiagnosticCapture())
-  {
-    // The first presentation created the diagnostic texture from an exact
-    // completed target. Thereafter this probe deliberately exercises only the
-    // presenter/EGL path. It does not reserve a target, import a source, or
-    // manufacture renderer completion for the skipped normal work.
-    const auto& frozenLayout = m_graph->presentationLayoutOwner->Current();
-    if (!frozenLayout)
-      return {};
-    const auto frozenPresentation = m_graph->presenter->PresentFrozenOutputDiagnostic(
-        *frozenLayout, *m_graph->presentationLayoutOwner, presentationValidator);
-    if (frozenPresentation != KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::SUCCESS)
-    {
-      CLog::LogF(LOGWARNING,
-                 "STAGE5-FROZEN-OUTPUT frozen presentation rejected handle={} status={}",
-                 handle.ToString(), static_cast<int>(frozenPresentation));
-      return {};
-    }
-
-    const auto slot = transaction->identity.rendererSlot;
-    m_graph->slots->ClearStagedSubmission(slot, backend.executionContext);
-    const auto retired = m_graph->slots->Retire(slot, backend.executionContext);
-    if (retired != KODI::VIDEO::LIBPLACEBO::RendererSlotTransitionStatus::ACCEPTED &&
-        retired != KODI::VIDEO::LIBPLACEBO::RendererSlotTransitionStatus::ALREADY_RETIRING)
-    {
-      CLog::LogF(LOGERROR,
-                 "STAGE5-FROZEN-OUTPUT suppressed work could not retire exact slot handle={} "
-                 "slot={}:{} status={}",
-                 handle.ToString(), slot.index, slot.generation, static_cast<int>(retired));
-      return {};
-    }
-
-    CLog::LogF(LOGDEBUG,
-               "STAGE5-FROZEN-OUTPUT render-suppressed work=pending handle={} identity={}:{}:{} "
-               "frozenTexture={} capturedFromWork={}",
-               handle.ToString(), authorization.identity.epoch, authorization.identity.sequence,
-               authorization.identity.timelineGeneration,
-               m_graph->presenter->FrozenOutputDiagnosticTexture(),
-               m_graph->presenter->FrozenOutputDiagnosticCapturedWork().workGeneration);
-    return RendererFrameRealizationResult::PreGpuFailure(
-        handle, authorization.identity,
-        RendererFrameRealizationFailureReason::DIAGNOSTIC_RENDER_SUPPRESSED);
-  }
-
 
   auto targetSelection = SelectStandaloneTarget(*m_graph, backend, *transaction, *fieldRealization);
   if (targetSelection.target == nullptr)

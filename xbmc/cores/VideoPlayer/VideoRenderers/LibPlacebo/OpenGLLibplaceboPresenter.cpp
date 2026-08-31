@@ -2,6 +2,7 @@
 #include "OpenGLLibplaceboPresenter.h"
 
 #include "LibplaceboGpuStageFences.h"
+#include "StandaloneVideoRenderExtent.h"
 
 #include "../PresentationCadenceTrace.h"
 #include "system_gl.h"
@@ -11,8 +12,8 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
-#include <cstdlib>
-#include <cstring>
+#include <limits>
+#include <optional>
 #include <utility>
 
 namespace KODI::VIDEO::LIBPLACEBO
@@ -69,7 +70,10 @@ public:
     glGetIntegerv(GL_VIEWPORT, m_viewport.data());
     glGetIntegerv(GL_SCISSOR_BOX, m_scissorBox.data());
     glGetIntegerv(GL_ACTIVE_TEXTURE, &m_activeTexture);
-    glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_texture2D);
+    glActiveTexture(GL_TEXTURE0);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_textureUnit0);
+    glGetIntegerv(GL_SAMPLER_BINDING, &m_samplerUnit0);
+    glActiveTexture(m_activeTexture);
     glGetIntegerv(GL_BLEND_SRC_RGB, &m_blendSrcRgb);
     glGetIntegerv(GL_BLEND_DST_RGB, &m_blendDstRgb);
     glGetIntegerv(GL_BLEND_SRC_ALPHA, &m_blendSrcAlpha);
@@ -96,8 +100,10 @@ public:
     glViewport(m_viewport[0], m_viewport[1], m_viewport[2], m_viewport[3]);
     glScissor(m_scissorBox[0], m_scissorBox[1], m_scissorBox[2], m_scissorBox[3]);
     SetEnabled(GL_SCISSOR_TEST, m_scissor);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, m_textureUnit0);
+    glBindSampler(0, static_cast<GLuint>(m_samplerUnit0));
     glActiveTexture(m_activeTexture);
-    glBindTexture(GL_TEXTURE_2D, m_texture2D);
     glBlendFuncSeparate(m_blendSrcRgb, m_blendDstRgb, m_blendSrcAlpha, m_blendDstAlpha);
     glBlendEquationSeparate(m_blendEquationRgb, m_blendEquationAlpha);
     SetEnabled(GL_BLEND, m_blend);
@@ -118,16 +124,17 @@ private:
       glDisable(capability);
   }
   GLint m_program{}, m_vao{}, m_arrayBuffer{}, m_elementBuffer{}, m_readFramebuffer{},
-      m_drawFramebuffer{}, m_activeTexture{}, m_texture2D{}, m_blendSrcRgb{}, m_blendDstRgb{},
-      m_blendSrcAlpha{}, m_blendDstAlpha{}, m_blendEquationRgb{}, m_blendEquationAlpha{},
-      m_depthFunc{};
+      m_drawFramebuffer{}, m_activeTexture{}, m_textureUnit0{}, m_samplerUnit0{}, m_blendSrcRgb{},
+      m_blendDstRgb{}, m_blendSrcAlpha{}, m_blendDstAlpha{}, m_blendEquationRgb{},
+      m_blendEquationAlpha{}, m_depthFunc{};
   std::array<GLint, 4> m_viewport{}, m_scissorBox{};
   std::array<GLboolean, 4> m_colorMask{};
   GLboolean m_depthMask{};
   GLboolean m_scissor{}, m_blend{}, m_depth{}, m_cull{}, m_framebufferSrgb{};
 };
 
-void ClearUncoveredPresentationRegions(const LibplaceboPresentationLayoutSnapshot& layout)
+void DrawUncoveredPresentationRegions(const LibplaceboPresentationLayoutSnapshot& layout,
+                                      GLuint uncoveredProgram)
 {
   const int width = layout.backbufferPixelWidth;
   const int height = layout.backbufferPixelHeight;
@@ -146,38 +153,79 @@ void ClearUncoveredPresentationRegions(const LibplaceboPresentationLayoutSnapsho
     maxY = std::max(maxY, layout.destination[i].y);
   }
 
-  // Clear through the fractional video edge. The subsequent video draw
+  // Draw through the fractional video edge. The subsequent video draw
   // overwrites any sub-pixel overlap, while no stale GUI pixel can survive
   // immediately outside the destination quad.
   const int left = std::clamp(static_cast<int>(std::ceil(minX)), 0, width);
   const int right = std::clamp(static_cast<int>(std::floor(maxX)), 0, width);
-  const int bottom = std::clamp(static_cast<int>(std::ceil(minY)), 0, height);
-  const int top = std::clamp(static_cast<int>(std::floor(maxY)), 0, height);
+  const int topEdge = std::clamp(static_cast<int>(std::ceil(minY)), 0, height);
+  const int bottomEdge = std::clamp(static_cast<int>(std::floor(maxY)), 0, height);
 
-  GLfloat previousClearColor[4]{};
-  glGetFloatv(GL_COLOR_CLEAR_VALUE, previousClearColor);
-
+  glViewport(0, 0, width, height);
   glEnable(GL_SCISSOR_TEST);
-  glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+  glUseProgram(uncoveredProgram);
 
-  const auto clear = [](int x, int y, int w, int h)
+  const auto draw = [](int x, int y, int w, int h)
   {
     if (w <= 0 || h <= 0)
       return;
     glScissor(x, y, w, h);
-    glClear(GL_COLOR_BUFFER_BIT);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
   };
 
-  clear(0, 0, left, height);
-  clear(right, 0, width - right, height);
+  draw(0, 0, left, height);
+  draw(right, 0, width - right, height);
 
   const int interiorWidth = std::max(0, right - left);
-  clear(left, 0, interiorWidth, bottom);
-  clear(left, top, interiorWidth, height - top);
+  draw(left, height - topEdge, interiorWidth, topEdge);
+  draw(left, 0, interiorWidth, height - bottomEdge);
 
-  glClearColor(previousClearColor[0], previousClearColor[1],
-               previousClearColor[2], previousClearColor[3]);
   glDisable(GL_SCISSOR_TEST);
+}
+
+struct PresenterDestinationViewport
+{
+  GLint x{};
+  GLint y{};
+  GLsizei width{};
+  GLsizei height{};
+};
+
+std::optional<PresenterDestinationViewport> ResolvePresenterDestinationViewport(
+    const LibplaceboPresentationLayoutSnapshot& layout)
+{
+  const CRect destination{layout.destination[0].x, layout.destination[0].y,
+                          layout.destination[2].x, layout.destination[2].y};
+  const auto extent = ResolveStandaloneVideoRenderExtent(destination);
+  if (!extent || extent->width > static_cast<uint32_t>(std::numeric_limits<GLsizei>::max()) ||
+      extent->height > static_cast<uint32_t>(std::numeric_limits<GLsizei>::max()))
+  {
+    return std::nullopt;
+  }
+
+  const auto roundedCoordinate = [](float coordinate) -> std::optional<int64_t>
+  {
+    const double rounded = std::round(static_cast<double>(coordinate));
+    if (!std::isfinite(rounded) ||
+        rounded < static_cast<double>(std::numeric_limits<GLint>::min()) ||
+        rounded > static_cast<double>(std::numeric_limits<GLint>::max()))
+    {
+      return std::nullopt;
+    }
+    return static_cast<int64_t>(rounded);
+  };
+  const auto x = roundedCoordinate(destination.x1);
+  const auto top = roundedCoordinate(destination.y1);
+  if (!x || !top)
+    return std::nullopt;
+
+  const int64_t y = static_cast<int64_t>(layout.backbufferPixelHeight) - *top - extent->height;
+  if (y < std::numeric_limits<GLint>::min() || y > std::numeric_limits<GLint>::max())
+    return std::nullopt;
+
+  return PresenterDestinationViewport{static_cast<GLint>(*x), static_cast<GLint>(y),
+                                      static_cast<GLsizei>(extent->width),
+                                      static_cast<GLsizei>(extent->height)};
 }
 
 GLuint Compile(GLenum type, const char* source)
@@ -206,27 +254,18 @@ COpenGLLibplaceboPresenter::COpenGLLibplaceboPresenter(
     m_backend(backend),
     m_completionProvider(completionProvider),
     m_gpuStageFences(gpuStageFences),
-    m_api(api),
-    m_frozenOutputDiagnostic(std::getenv("KODI_STAGE5_DIAGNOSTIC_FROZEN_OUTPUT") != nullptr ||
-                             std::getenv("KODI_STAGE5_DIAGNOSTIC_FROZEN_OUTPUT_STOP_RENDER") !=
-                                 nullptr ||
-                             api.captureFrozenOutput != nullptr),
-    m_frozenOutputStopRenderDiagnostic(
-        std::getenv("KODI_STAGE5_DIAGNOSTIC_FROZEN_OUTPUT_STOP_RENDER") != nullptr)
+    m_api(api)
 {
 }
 
 COpenGLLibplaceboPresenter::~COpenGLLibplaceboPresenter()
 {
-  DestroyFrozenOutput();
   DestroyDrawResources();
 }
 
 LibplaceboPresentationResult COpenGLLibplaceboPresenter::Present(
     const LibplaceboPresentationRequest& request)
 {
-  if (m_frozenOutputStopRenderDiagnostic)
-    LogDiagnosticGlError("presenter-entry");
   if (!request.IsExact())
   {
     LogCadencePresenterNoDraw(request,
@@ -312,72 +351,8 @@ LibplaceboPresentationResult COpenGLLibplaceboPresenter::Present(
   // A false draw result may follow native submission. Attach exact completion
   // evidence in either case before consuming the content/use transaction.
   const OpenGLLibplaceboNativeTarget nativeTarget{texture, textureTarget, internalFormat, framebuffer};
-  if (m_frozenOutputDiagnostic && m_frozenOutput.texture != 0 &&
-      (m_frozenWidth != request.targetBorrow->View().descriptor.width ||
-       m_frozenHeight != request.targetBorrow->View().descriptor.height ||
-       m_frozenOutput.internalFormat != internalFormat))
-  {
-    DestroyFrozenOutput();
-  }
-
-  if (m_frozenOutputDiagnostic && m_frozenOutput.texture == 0)
-  {
-    OpenGLLibplaceboNativeTarget frozen;
-    const bool captured = m_api.captureFrozenOutput
-                              ? m_api.captureFrozenOutput(
-                                    nativeTarget, request.targetBorrow->View().descriptor.width,
-                                    request.targetBorrow->View().descriptor.height, &frozen)
-                              : CaptureFrozenOutput(nativeTarget,
-                                                    request.targetBorrow->View().descriptor.width,
-                                                    request.targetBorrow->View().descriptor.height,
-                                                    &frozen);
-    if (captured && frozen.texture != 0 && frozen.textureTarget == GL_TEXTURE_2D)
-    {
-      m_frozenOutput = frozen;
-      m_frozenWidth = request.targetBorrow->View().descriptor.width;
-      m_frozenHeight = request.targetBorrow->View().descriptor.height;
-      m_frozenCapturedWork = request.work;
-      m_frozenCapturedPresentation = request.presentation;
-      CLog::LogF(LOGDEBUG,
-                 "STAGE5-FROZEN-OUTPUT capture work={} handle={} identity={}:{}:{} "
-                 "sourceTarget={} frozenTexture={} width={} height={} sourceFormat={} "
-                 "frozenFormat={} physicalTarget={}",
-                 request.work.workGeneration,
-                 request.work.resource.primaryHandle ? request.work.resource.primaryHandle->ToString()
-                                                     : "none",
-                 request.presentation.epoch, request.presentation.sequence,
-                 request.presentation.timelineGeneration, texture, m_frozenOutput.texture,
-                 m_frozenWidth, m_frozenHeight, nativeTarget.internalFormat,
-                 m_frozenOutput.internalFormat,
-                 request.diagnosticPhysicalTargetId);
-    }
-    else
-    {
-      CLog::LogF(LOGWARNING,
-                 "STAGE5-FROZEN-OUTPUT capture rejected work={} handle={} sourceTarget={} "
-                 "width={} height={} format={}",
-                 request.work.workGeneration,
-                 request.work.resource.primaryHandle ? request.work.resource.primaryHandle->ToString()
-                                                     : "none",
-                 texture, request.targetBorrow->View().descriptor.width,
-                 request.targetBorrow->View().descriptor.height, internalFormat);
-    }
-  }
-
-  const auto& sampledTarget = m_frozenOutput.texture != 0 ? m_frozenOutput : nativeTarget;
-  if (m_frozenOutput.texture != 0)
-  {
-    CLog::LogF(LOGDEBUG,
-               "STAGE5-FROZEN-OUTPUT present currentWork={} currentTarget={} "
-               "sampledFrozenTexture={} capturedFromWork={} capturedIdentity={}:{}:{}",
-               request.work.workGeneration, texture, m_frozenOutput.texture,
-               m_frozenCapturedWork.workGeneration,
-               m_frozenCapturedPresentation.epoch, m_frozenCapturedPresentation.sequence,
-               m_frozenCapturedPresentation.timelineGeneration);
-  }
-  static uint64_t lastObservedWorkGeneration{};
-  const bool issued = m_api.draw ? m_api.draw(sampledTarget, *request.layout)
-                                 : DrawTexturedQuad(sampledTarget, *request.layout);
+  const bool issued = m_api.draw ? m_api.draw(nativeTarget, *request.layout)
+                                 : DrawTexturedQuad(nativeTarget, *request.layout);
   if (KODI::VIDEO::CPresentationCadenceTrace::IsEnabled())
   {
     const auto serials = KODI::VIDEO::CPresentationCadenceTrace::CurrentSerials();
@@ -393,7 +368,7 @@ LibplaceboPresentationResult COpenGLLibplaceboPresenter::Present(
                                               : "none",
           request.diagnosticPastHandle.ToString(), request.work.workGeneration,
           request.presentation.epoch, request.presentation.sequence,
-          request.presentation.timelineGeneration, sampledTarget.texture);
+          request.presentation.timelineGeneration, nativeTarget.texture);
     }
     else
     {
@@ -419,7 +394,7 @@ LibplaceboPresentationResult COpenGLLibplaceboPresenter::Present(
     GLint drawFramebuffer{};
     glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &drawFramebuffer);
     m_gpuStageFences->IssuePresenterFence(
-        backend, request.work, request.presentation, sampledTarget.texture,
+        backend, request.work, request.presentation, nativeTarget.texture,
         static_cast<unsigned int>(drawFramebuffer));
   }
   const auto attach = m_completionProvider.AttachAfterIssue(completionReservation.reservation);
@@ -435,186 +410,79 @@ LibplaceboPresentationResult COpenGLLibplaceboPresenter::Present(
     LogCadencePresenterNoDraw(
         request, KODI::VIDEO::PresentationCadenceNoDrawReason::PRESENTER_SUBMISSION_DECLINED);
   }
-  if (m_frozenOutputStopRenderDiagnostic)
-    LogDiagnosticGlError("presenter-exit");
   return {request.work, submit, std::nullopt, reservation.use};
-}
-
-LibplaceboOperationStatus COpenGLLibplaceboPresenter::PresentFrozenOutputDiagnostic(
-    const LibplaceboPresentationLayoutSnapshot& layout,
-    const CLibplaceboPresentationLayoutOwner& layoutOwner,
-    const ILibplaceboPresentationAuthorizationValidator& authorizationValidator)
-{
-  if (!m_frozenOutputStopRenderDiagnostic || m_frozenOutput.texture == 0 ||
-      !layout.IsStructurallyValid() || !layoutOwner.IsCurrent(layout) ||
-      !authorizationValidator.IsCurrent(layout.authorization))
-  {
-    return LibplaceboOperationStatus::INVALID_REQUEST;
-  }
-  const auto backend = m_backend.Snapshot();
-  if (!backend.IsReady() || backend.executionContext != layout.surface.executionContext)
-    return LibplaceboOperationStatus::STALE_CONTEXT;
-
-  LogDiagnosticGlError("presenter-frozen-entry");
-  CLog::LogF(LOGDEBUG,
-             "STAGE5-FROZEN-OUTPUT present currentWork=SUPPRESSED currentTarget=none "
-             "sampledFrozenTexture={} capturedFromWork={} capturedIdentity={}:{}:{}",
-             m_frozenOutput.texture, m_frozenCapturedWork.workGeneration,
-             m_frozenCapturedPresentation.epoch, m_frozenCapturedPresentation.sequence,
-             m_frozenCapturedPresentation.timelineGeneration);
-  const bool issued = m_api.draw ? m_api.draw(m_frozenOutput, layout)
-                                 : DrawTexturedQuad(m_frozenOutput, layout);
-  if (KODI::VIDEO::CPresentationCadenceTrace::IsEnabled())
-  {
-    const auto serials = KODI::VIDEO::CPresentationCadenceTrace::CurrentSerials();
-    if (issued)
-    {
-      KODI::VIDEO::CPresentationCadenceTrace::RecordVideoDraw();
-      CLog::LogF(LOGDEBUG,
-                 "STAGE5-CADENCE video-draw loop={} swap={} current=frozen past=none work={} "
-                 "identity={}:{}:{} texture={} authorization=true draw=true",
-                 serials.renderLoopSerial, serials.swapSerial,
-                 m_frozenCapturedWork.workGeneration, m_frozenCapturedPresentation.epoch,
-                 m_frozenCapturedPresentation.sequence,
-                 m_frozenCapturedPresentation.timelineGeneration, m_frozenOutput.texture);
-    }
-    else
-    {
-      KODI::VIDEO::CPresentationCadenceTrace::RecordNoDraw(
-          KODI::VIDEO::PresentationCadenceNoDrawReason::PRESENTER_DRAW_DECLINED);
-    }
-  }
-  LogDiagnosticGlError("presenter-frozen-exit");
-  return issued ? LibplaceboOperationStatus::SUCCESS : LibplaceboOperationStatus::BACKEND_ERROR;
-}
-
-bool COpenGLLibplaceboPresenter::CaptureFrozenOutput(const OpenGLLibplaceboNativeTarget& source,
-                                                      uint32_t width,
-                                                      uint32_t height,
-                                                      OpenGLLibplaceboNativeTarget* frozen)
-{
-  if (frozen == nullptr || source.texture == 0 || source.textureTarget != GL_TEXTURE_2D ||
-      width == 0 || height == 0 || source.internalFormat == 0)
-    return false;
-
-  COpenGLPresenterStateGuard stateGuard;
-  GLuint texture{};
-  GLuint sourceFramebuffer{};
-  GLuint framebuffer{};
-  glGenTextures(1, &texture);
-  if (texture == 0)
-    return false;
-
-  glBindTexture(GL_TEXTURE_2D, texture);
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-  glTexImage2D(GL_TEXTURE_2D, 0, source.internalFormat, static_cast<GLsizei>(width),
-               static_cast<GLsizei>(height), 0, GL_RGBA, GL_HALF_FLOAT, nullptr);
-
-  glGenFramebuffers(1, &sourceFramebuffer);
-  glGenFramebuffers(1, &framebuffer);
-  glBindFramebuffer(GL_READ_FRAMEBUFFER, sourceFramebuffer);
-  glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, source.texture,
-                         0);
-  glBindFramebuffer(GL_DRAW_FRAMEBUFFER, framebuffer);
-  glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
-  const bool complete = glCheckFramebufferStatus(GL_READ_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE &&
-                        glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
-  if (complete)
-  {
-    glBlitFramebuffer(0, 0, static_cast<GLint>(width), static_cast<GLint>(height), 0, 0,
-                      static_cast<GLint>(width), static_cast<GLint>(height), GL_COLOR_BUFFER_BIT,
-                      GL_NEAREST);
-  }
-  const GLenum error = glGetError();
-  if (!complete || error != GL_NO_ERROR)
-  {
-    if (framebuffer != 0)
-      glDeleteFramebuffers(1, &framebuffer);
-    if (sourceFramebuffer != 0)
-      glDeleteFramebuffers(1, &sourceFramebuffer);
-    glDeleteTextures(1, &texture);
-    return false;
-  }
-
-  glDeleteFramebuffers(1, &sourceFramebuffer);
-
-  *frozen = {texture, GL_TEXTURE_2D, source.internalFormat, framebuffer};
-  return true;
-}
-
-void COpenGLLibplaceboPresenter::DestroyFrozenOutput() noexcept
-{
-  if (m_frozenOutput.texture == 0)
-    return;
-  if (m_api.destroyFrozenOutput)
-  {
-    m_api.destroyFrozenOutput(&m_frozenOutput);
-  }
-  else
-  {
-    if (m_frozenOutput.framebuffer != 0)
-      glDeleteFramebuffers(1, &m_frozenOutput.framebuffer);
-    glDeleteTextures(1, &m_frozenOutput.texture);
-  }
-  m_frozenOutput = {};
-  m_frozenWidth = 0;
-  m_frozenHeight = 0;
-  m_frozenCapturedWork = {};
-  m_frozenCapturedPresentation = {};
-}
-
-void COpenGLLibplaceboPresenter::LogDiagnosticGlError(const char* boundary) const
-{
-  // Injected presenter tests have no current GL context; their fake capture
-  // seam validates diagnostic ownership and selection without probing GL.
-  if (!m_frozenOutputStopRenderDiagnostic || m_api.captureFrozenOutput != nullptr)
-    return;
-  const GLenum error = glGetError();
-  CLog::LogF(LOGDEBUG, "STAGE5-FROZEN-OUTPUT gl-error boundary={} error=0x{:x}", boundary,
-             static_cast<unsigned int>(error));
 }
 
 bool COpenGLLibplaceboPresenter::EnsureDrawResources()
 {
-  if (m_program && m_vao && m_vbo && m_ebo)
+  if (m_program && m_uncoveredProgram && m_vao && m_nearestSampler && m_linearSampler)
     return true;
 
   DestroyDrawResources();
 
   constexpr const char* vertexSource =
       "#version 150\n"
-      "in vec2 a_position; in vec2 a_texcoord; out vec2 v_texcoord;\n"
-      "void main() { gl_Position = vec4(a_position, 0.0, 1.0); v_texcoord = a_texcoord; }\n";
+      "out vec2 v_texcoord;\n"
+      "void main() {\n"
+      "  const vec2 positions[4] = vec2[](\n"
+      "      vec2(-1.0, 1.0), vec2(1.0, 1.0),\n"
+      "      vec2(-1.0, -1.0), vec2(1.0, -1.0));\n"
+      "  const vec2 texcoords[4] = vec2[](\n"
+      "      vec2(0.0, 0.0), vec2(1.0, 0.0),\n"
+      "      vec2(0.0, 1.0), vec2(1.0, 1.0));\n"
+      "  gl_Position = vec4(positions[gl_VertexID], 0.0, 1.0);\n"
+      "  v_texcoord = texcoords[gl_VertexID];\n"
+      "}\n";
   constexpr const char* fragmentSource =
       "#version 150\n"
       "uniform sampler2D u_texture; in vec2 v_texcoord; out vec4 out_color;\n"
       "void main() { out_color = texture(u_texture, v_texcoord); }\n";
+  constexpr const char* uncoveredFragmentSource =
+      "#version 150\n"
+      "out vec4 out_color;\n"
+      "void main() { out_color = vec4(0.0, 0.0, 0.0, 1.0); }\n";
 
   const GLuint vertex = Compile(GL_VERTEX_SHADER, vertexSource);
   const GLuint fragment = Compile(GL_FRAGMENT_SHADER, fragmentSource);
-  if (!vertex || !fragment)
+  const GLuint uncoveredFragment = Compile(GL_FRAGMENT_SHADER, uncoveredFragmentSource);
+  if (!vertex || !fragment || !uncoveredFragment)
   {
     if (vertex)
       glDeleteShader(vertex);
     if (fragment)
       glDeleteShader(fragment);
+    if (uncoveredFragment)
+      glDeleteShader(uncoveredFragment);
     return false;
   }
 
   m_program = glCreateProgram();
+  m_uncoveredProgram = glCreateProgram();
+  if (!m_program || !m_uncoveredProgram)
+  {
+    glDeleteShader(vertex);
+    glDeleteShader(fragment);
+    glDeleteShader(uncoveredFragment);
+    DestroyDrawResources();
+    return false;
+  }
+
   glAttachShader(m_program, vertex);
   glAttachShader(m_program, fragment);
-  glBindAttribLocation(m_program, 0, "a_position");
-  glBindAttribLocation(m_program, 1, "a_texcoord");
   glLinkProgram(m_program);
   GLint linked{};
   glGetProgramiv(m_program, GL_LINK_STATUS, &linked);
+
+  glAttachShader(m_uncoveredProgram, vertex);
+  glAttachShader(m_uncoveredProgram, uncoveredFragment);
+  glLinkProgram(m_uncoveredProgram);
+  GLint uncoveredLinked{};
+  glGetProgramiv(m_uncoveredProgram, GL_LINK_STATUS, &uncoveredLinked);
+
   glDeleteShader(vertex);
   glDeleteShader(fragment);
-  if (!linked)
+  glDeleteShader(uncoveredFragment);
+  if (!linked || !uncoveredLinked)
   {
     DestroyDrawResources();
     return false;
@@ -628,25 +496,23 @@ bool COpenGLLibplaceboPresenter::EnsureDrawResources()
   }
 
   glGenVertexArrays(1, &m_vao);
-  glGenBuffers(1, &m_vbo);
-  glGenBuffers(1, &m_ebo);
-  if (!m_vao || !m_vbo || !m_ebo)
+  glGenSamplers(1, &m_nearestSampler);
+  glGenSamplers(1, &m_linearSampler);
+  if (!m_vao || !m_nearestSampler || !m_linearSampler)
   {
     DestroyDrawResources();
     return false;
   }
 
-  constexpr std::array<GLubyte, 4> indices{0, 1, 3, 2};
-  glBindVertexArray(m_vao);
-  glBindBuffer(GL_ARRAY_BUFFER, m_vbo);
-  glBufferData(GL_ARRAY_BUFFER, sizeof(std::array<float, 16>), nullptr, GL_STREAM_DRAW);
-  glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, m_ebo);
-  glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(indices), indices.data(), GL_STATIC_DRAW);
-  glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), nullptr);
-  glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float),
-                        reinterpret_cast<const void*>(2 * sizeof(float)));
-  glEnableVertexAttribArray(0);
-  glEnableVertexAttribArray(1);
+  const auto configureSampler = [](GLuint sampler, GLint filter)
+  {
+    glSamplerParameteri(sampler, GL_TEXTURE_MIN_FILTER, filter);
+    glSamplerParameteri(sampler, GL_TEXTURE_MAG_FILTER, filter);
+    glSamplerParameteri(sampler, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glSamplerParameteri(sampler, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+  };
+  configureSampler(m_nearestSampler, GL_NEAREST);
+  configureSampler(m_linearSampler, GL_LINEAR);
 
   if (glGetError() != GL_NO_ERROR)
   {
@@ -655,25 +521,29 @@ bool COpenGLLibplaceboPresenter::EnsureDrawResources()
   }
 
   CLog::Log(LOGDEBUG,
-            "STANDALONE-LIBPLACEBO presenter resources created program={} vao={} vbo={} ebo={}",
-            m_program, m_vao, m_vbo, m_ebo);
+            "STANDALONE-LIBPLACEBO presenter resources created program={} vao={} "
+            "nearestSampler={} linearSampler={}",
+            m_program, m_vao, m_nearestSampler, m_linearSampler);
   return true;
 }
 
 void COpenGLLibplaceboPresenter::DestroyDrawResources() noexcept
 {
-  if (m_vbo)
-    glDeleteBuffers(1, &m_vbo);
-  if (m_ebo)
-    glDeleteBuffers(1, &m_ebo);
   if (m_vao)
     glDeleteVertexArrays(1, &m_vao);
+  if (m_nearestSampler)
+    glDeleteSamplers(1, &m_nearestSampler);
+  if (m_linearSampler)
+    glDeleteSamplers(1, &m_linearSampler);
   if (m_program)
     glDeleteProgram(m_program);
-  m_vbo = 0;
-  m_ebo = 0;
+  if (m_uncoveredProgram)
+    glDeleteProgram(m_uncoveredProgram);
   m_vao = 0;
+  m_nearestSampler = 0;
+  m_linearSampler = 0;
   m_program = 0;
+  m_uncoveredProgram = 0;
   m_textureUniform = -1;
 }
 
@@ -687,24 +557,11 @@ bool COpenGLLibplaceboPresenter::DrawTexturedQuad(
   if (!EnsureDrawResources())
     return false;
 
-  std::array<float, 16> vertices{};
-  for (unsigned int i = 0; i < 4; ++i)
-  {
-    vertices[i * 4] = 2.0F * layout.destination[i].x / layout.backbufferPixelWidth - 1.0F;
-    vertices[i * 4 + 1] = 1.0F - 2.0F * layout.destination[i].y / layout.backbufferPixelHeight;
-  }
-  vertices[2] = 0.0F;
-  vertices[3] = 0.0F;
-  vertices[6] = 1.0F;
-  vertices[7] = 0.0F;
-  vertices[10] = 1.0F;
-  vertices[11] = 1.0F;
-  vertices[14] = 0.0F;
-  vertices[15] = 1.0F;
+  const auto destinationViewport = ResolvePresenterDestinationViewport(layout);
+  if (!destinationViewport)
+    return false;
 
   glBindVertexArray(m_vao);
-  glBindBuffer(GL_ARRAY_BUFFER, m_vbo);
-  glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(vertices), vertices.data());
   glViewport(0, 0, layout.backbufferPixelWidth, layout.backbufferPixelHeight);
   glDisable(GL_SCISSOR_TEST);
   glDisable(GL_BLEND);
@@ -715,26 +572,22 @@ bool COpenGLLibplaceboPresenter::DrawTexturedQuad(
   // Standalone owns the complete video presentation layer, not only the
   // destination quad. Repaint letterbox/pillarbox regions every presentation
   // so GUI pixels from an earlier frame cannot survive outside the video.
-  ClearUncoveredPresentationRegions(layout);
+  DrawUncoveredPresentationRegions(layout, m_uncoveredProgram);
+
+  glViewport(destinationViewport->x, destinationViewport->y, destinationViewport->width,
+             destinationViewport->height);
 
   glActiveTexture(GL_TEXTURE0);
   glBindTexture(GL_TEXTURE_2D, target.texture);
-  LogDiagnosticGlError("frozen-texture-bind");
-  const GLint filter =
-      layout.sampling == LibplaceboPresentationSampling::NEAREST ? GL_NEAREST : GL_LINEAR;
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+  // The target is borrowed libplacebo content; sampling state belongs to the presenter.
+  const GLuint sampler = layout.sampling == LibplaceboPresentationSampling::NEAREST
+                             ? m_nearestSampler
+                             : m_linearSampler;
+  glBindSampler(0, sampler);
   glUseProgram(m_program);
   glUniform1i(m_textureUniform, 0);
-  glDrawElements(GL_TRIANGLE_STRIP, 4, GL_UNSIGNED_BYTE, nullptr);
-  const GLenum error = glGetError();
-  if (m_frozenOutputStopRenderDiagnostic)
-  {
-    CLog::LogF(LOGDEBUG,
-               "STAGE5-FROZEN-OUTPUT gl-error boundary=DrawTexturedQuad-complete error=0x{:x}",
-               static_cast<unsigned int>(error));
-  }
-  return error == GL_NO_ERROR;
+  glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+  return true;
 }
 
 } // namespace KODI::VIDEO::LIBPLACEBO

@@ -384,13 +384,6 @@ void CWinSystemWaylandEGLContextGL::PresentRenderImpl(bool rendered)
     }
   }
 
-  if (std::getenv("KODI_STAGE5_DIAGNOSTIC_FROZEN_OUTPUT_STOP_RENDER") != nullptr)
-  {
-    const GLenum error = glGetError();
-    CLog::LogF(LOGDEBUG,
-               "STAGE5-FROZEN-OUTPUT gl-error boundary=before-eglSwapBuffers error=0x{:x}",
-               static_cast<unsigned int>(error));
-  }
   PresentFrame(rendered);
 }
 

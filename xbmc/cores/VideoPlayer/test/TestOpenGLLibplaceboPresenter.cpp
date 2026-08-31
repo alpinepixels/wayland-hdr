@@ -5,7 +5,6 @@
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/OpenGLLibplaceboRenderTargetProvider.h"
 #include "cores/VideoPlayer/VideoRenderers/PresentationCadenceTrace.h"
 
-#include <cstdlib>
 #include <limits>
 
 #include <gtest/gtest.h>
@@ -17,8 +16,6 @@ namespace
 int g_log, g_gpu, g_format, g_target, g_source;
 bool g_drawIssued;
 unsigned int g_drawTexture;
-uint32_t g_frozenCaptureCount;
-uint32_t g_frozenDestroyCount;
 pl_log Log() { return reinterpret_cast<pl_log>(&g_log); }
 pl_gpu Gpu() { return reinterpret_cast<pl_gpu>(&g_gpu); }
 pl_fmt Format(pl_gpu, enum pl_fmt_type, int, int, int, enum pl_fmt_caps)
@@ -40,22 +37,6 @@ bool Draw(const OpenGLLibplaceboNativeTarget& target,
   g_drawIssued = true;
   g_drawTexture = target.texture;
   return true;
-}
-bool CaptureFrozen(const OpenGLLibplaceboNativeTarget& source,
-                   uint32_t width,
-                   uint32_t height,
-                   OpenGLLibplaceboNativeTarget* frozen)
-{
-  if (source.texture != 91 || width != 16 || height != 16 || frozen == nullptr)
-    return false;
-  ++g_frozenCaptureCount;
-  *frozen = {197, 0x0DE1, 0, 0};
-  return true;
-}
-void DestroyFrozen(OpenGLLibplaceboNativeTarget* frozen)
-{
-  ++g_frozenDestroyCount;
-  *frozen = {};
 }
 bool FailDraw(const OpenGLLibplaceboNativeTarget&, const LibplaceboPresentationLayoutSnapshot&)
 {
@@ -445,72 +426,6 @@ TEST(OpenGLLibplaceboPresenterTest, StableRedrawCanOverlapEarlierPresenterRead)
   EXPECT_EQ(presenter.Present(request).status, LibplaceboOperationStatus::SUCCESS);
   EXPECT_EQ(target.target->PendingPresenterUseCount(), 2U);
   EXPECT_TRUE(target.target->CurrentContent()->IsPresentable());
-}
-
-TEST(OpenGLLibplaceboPresenterTest, FrozenOutputDiagnosticCopiesOnceAndKeepsNormalUseOwnership)
-{
-  g_drawIssued = false;
-  g_drawTexture = 0;
-  g_frozenCaptureCount = 0;
-  g_frozenDestroyCount = 0;
-  const auto picture = Picture();
-  const auto resources = Resources(picture, 0);
-  CLibplaceboRendererSlots slots(1);
-  const auto slot = slots.ReserveCurrentExecution(resources, Context());
-  ASSERT_TRUE(slot.IsAccepted());
-  Importer importer;
-  auto imported = Imported(resources.primary);
-  ASSERT_EQ(slots.AttachImportedResource(slot.handle, resources.primary, Context(), imported, importer,
-                                         Snapshot()),
-            RendererSlotImportStatus::ACCEPTED);
-  COpenGLLibplaceboRenderTargetProvider provider{{Format, Texture, Destroy}};
-  auto target = provider.Create(Snapshot(), {Context(), 16, 16});
-  ASSERT_EQ(target.status, LibplaceboRenderTargetStatus::SUCCESS);
-  CLibplaceboRenderWorkCoordinator workCoordinator;
-  const auto work = workCoordinator.Reserve(slots, *target.target, slot.handle, picture,
-                                            resources.primary, Context());
-  ASSERT_TRUE(work.IsAccepted());
-  ASSERT_EQ(target.target->MarkContentSubmission(work.content, true, Context()),
-            LibplaceboRenderTargetStatus::SUCCESS);
-  auto borrow = target.target->Borrow();
-  ASSERT_TRUE(borrow);
-  CLibplaceboRenderSurfaceOwner surfaceOwner;
-  CLibplaceboPresentationLayoutOwner layoutOwner;
-  const auto layout = Layout(surfaceOwner, layoutOwner, picture, *resources.primary.primaryHandle);
-  Authorization authorization;
-  const LibplaceboBackendExecutionLease lease{Context(),
-                                              {LibplaceboExecutionDomainKind::CONTEXT_AFFINE, 7},
-                                              LibplaceboExecutionLeaseStatus::ACCEPTED};
-  const LibplaceboPresentationRequest request{work.work, work.target, lease.executionDomain, picture,
-                                               work.content, &*borrow, &lease, &layout, &layoutOwner,
-                                               &authorization};
-  Backend backend;
-  CLibplaceboPresentationCoordinator coordinator;
-  CompletionProvider completion;
-  ASSERT_EQ(setenv("KODI_STAGE5_DIAGNOSTIC_FROZEN_OUTPUT_STOP_RENDER", "1", 1), 0);
-  {
-    COpenGLLibplaceboPresenter presenter{
-        coordinator, backend, completion, {Unwrap, Draw, CaptureFrozen, DestroyFrozen}};
-    const auto first = presenter.Present(request);
-    ASSERT_EQ(first.status, LibplaceboOperationStatus::SUCCESS);
-    EXPECT_EQ(g_frozenCaptureCount, 1U);
-    EXPECT_EQ(g_drawTexture, 197U);
-    EXPECT_EQ(target.target->PendingPresenterUseCount(), 1U);
-
-    completion.complete = true;
-    CLibplaceboCompletionCoordinator completionCoordinator;
-    EXPECT_EQ(completionCoordinator
-                  .PollAndReconcile(completion, slots, *target.target, Context(), lease.executionDomain)
-                  .completed,
-              1U);
-    g_drawTexture = 0;
-    EXPECT_EQ(presenter.PresentFrozenOutputDiagnostic(layout, layoutOwner, authorization),
-              LibplaceboOperationStatus::SUCCESS);
-    EXPECT_EQ(g_frozenCaptureCount, 1U);
-    EXPECT_EQ(g_drawTexture, 197U);
-  }
-  unsetenv("KODI_STAGE5_DIAGNOSTIC_FROZEN_OUTPUT_STOP_RENDER");
-  EXPECT_EQ(g_frozenDestroyCount, 1U);
 }
 
 TEST(OpenGLLibplaceboPresenterTest, PreIssueFailureRestoresCurrentAndPostIssueFailureContainsUse)
