@@ -55,6 +55,8 @@ SecondaryVideoContributorMailboxOfferResult SecondaryVideoContributorMailbox::Of
     return SecondaryVideoContributorMailboxOfferResult::INVALID_CONTRIBUTOR;
   if (contributor.GetIdentity().timelineGeneration != m_activeTimelineGeneration)
     return SecondaryVideoContributorMailboxOfferResult::STALE_TIMELINE;
+  if (m_maximumDepth != 0 && m_pending.size() >= m_maximumDepth)
+    return SecondaryVideoContributorMailboxOfferResult::OCCUPIED;
 
   m_pending.emplace_back(std::move(contributor));
   return SecondaryVideoContributorMailboxOfferResult::ACCEPTED;

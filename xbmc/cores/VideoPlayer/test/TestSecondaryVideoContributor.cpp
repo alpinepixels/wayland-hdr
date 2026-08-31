@@ -14,6 +14,8 @@ extern "C"
 
 #include <gtest/gtest.h>
 
+#include <vector>
+
 namespace
 {
 struct ReleaseProbe
@@ -79,6 +81,67 @@ TEST(TestSecondaryVideoContributor, MailboxPreservesIdentityWithoutPresentationO
   EXPECT_EQ(contributor->GetIdentity().timelineGeneration, mailbox.GetActiveTimelineGeneration());
   EXPECT_NE(contributor->GetDecodedFrame(), nullptr);
   EXPECT_FALSE(mailbox.HasPendingContributor());
+}
+
+TEST(TestSecondaryVideoContributor, ExactAssociationConsumesMailboxEntry)
+{
+  ReleaseProbe probe;
+  SecondaryVideoContributorMailbox mailbox{9};
+  ASSERT_EQ(mailbox.Offer(MakeContributor(probe, {102, 9})),
+            SecondaryVideoContributorMailboxOfferResult::ACCEPTED);
+
+  auto exact = mailbox.TakeExact({102, 9});
+  ASSERT_TRUE(exact.has_value());
+  EXPECT_EQ(exact->GetIdentity(), SourceContributorIdentity({102, 9}));
+  EXPECT_EQ(mailbox.Size(), 0U);
+}
+
+TEST(TestSecondaryVideoContributor, LongSequenceSecondaryOwnershipRemainsBounded)
+{
+  constexpr std::size_t CAPACITY = 4;
+  constexpr std::size_t FRAME_COUNT = 10000;
+  std::vector<ReleaseProbe> probes(FRAME_COUNT);
+  SecondaryVideoContributorMailbox mailbox{9};
+  mailbox.SetMaximumDepth(CAPACITY);
+
+  std::size_t accepted = 0;
+  for (std::size_t index = 0; index < FRAME_COUNT; ++index)
+  {
+    const auto result = mailbox.Offer(
+        MakeContributor(probes[index], {static_cast<uint64_t>(index + 1), 9}));
+    if (result == SecondaryVideoContributorMailboxOfferResult::ACCEPTED)
+      ++accepted;
+    EXPECT_LE(mailbox.Size(), CAPACITY);
+  }
+
+  EXPECT_EQ(accepted, CAPACITY);
+  EXPECT_EQ(mailbox.Size(), CAPACITY);
+}
+
+TEST(TestSecondaryVideoContributor, MailboxCapacityRejectsWithoutReusingLiveTexture)
+{
+  ReleaseProbe first;
+  ReleaseProbe second;
+  ReleaseProbe rejected;
+  SecondaryVideoContributorMailbox mailbox{9};
+  mailbox.SetMaximumDepth(1);
+
+  ASSERT_EQ(mailbox.Offer(MakeContributor(first, {1, 9})),
+            SecondaryVideoContributorMailboxOfferResult::ACCEPTED);
+  EXPECT_EQ(mailbox.Offer(MakeContributor(rejected, {2, 9})),
+            SecondaryVideoContributorMailboxOfferResult::OCCUPIED);
+  EXPECT_TRUE(rejected.released);
+  EXPECT_EQ(mailbox.Size(), 1U);
+
+  auto exact = mailbox.TakeExact({1, 9});
+  ASSERT_TRUE(exact);
+  exact.reset();
+  EXPECT_TRUE(first.released);
+  EXPECT_TRUE(rejected.released);
+
+  ASSERT_EQ(mailbox.Offer(MakeContributor(second, {2, 9})),
+            SecondaryVideoContributorMailboxOfferResult::ACCEPTED);
+  EXPECT_EQ(mailbox.Size(), 1U);
 }
 
 TEST(TestSecondaryVideoContributor, ExactAvailabilityDoesNotTransferOwnership)

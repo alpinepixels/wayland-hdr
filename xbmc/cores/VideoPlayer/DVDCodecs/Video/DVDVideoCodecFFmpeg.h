@@ -37,6 +37,13 @@ class CVideoBufferPoolFFmpeg;
 class CDVDVideoCodecFFmpeg : public CDVDVideoCodec, public ICallbackHWAccel
 {
 public:
+  enum class PackedP7SecondaryProductionDecision
+  {
+    UNKNOWN,
+    ENABLED,
+    DISABLED,
+  };
+
   enum class PackedP7PrimaryFilterStatus
   {
     READY,
@@ -49,6 +56,9 @@ public:
   [[nodiscard]] static bool ShouldForcePackedP7SoftwarePrimary(
       const CDVDStreamInfo& hints,
       bool diagnosticEnabled) noexcept;
+  [[nodiscard]] static PackedP7SecondaryProductionDecision
+  ResolvePackedP7SecondaryProductionDecision(
+      const KODI::VIDEO::VideoSourceColorState& source) noexcept;
   bool Open(CDVDStreamInfo &hints, CDVDCodecOptions &options) override;
   bool AddData(const DemuxPacket &packet) override;
   void SetPictureEpoch(uint32_t epoch,
@@ -80,6 +90,9 @@ public:
       KODI::VIDEO::VideoLifecycleTransitionReason reason);
   void ConfigurePendingPrimaryCapacity() noexcept;
   void ConfigurePackedP7InputAdmissionCapacity() noexcept;
+  void ConfigureSecondaryContributorMailboxCapacity() noexcept;
+  void UpdateSecondaryContributorProduction(
+      const KODI::VIDEO::VideoSourceColorState& source) noexcept;
   void InvalidatePackedP7InputAdmissions(
       KODI::VIDEO::VideoLifecycleTransitionReason reason) noexcept;
   void LogPackedP7DecoderCapacity(
@@ -125,6 +138,7 @@ protected:
   bool m_primaryDrainDeferredLogged{false};
   bool m_primaryP7FilterFailed{false};
   bool m_diagnosticP7SoftwarePrimary{false};
+  bool m_secondaryContributorProductionEnabled{false};
   KODI::VIDEO::VideoLifecycleTransitionReason m_secondaryContributorTransitionReason{
       KODI::VIDEO::VideoLifecycleTransitionReason::UNKNOWN};
   std::shared_ptr<CVideoBufferPoolFFmpeg> m_videoBufferPool;

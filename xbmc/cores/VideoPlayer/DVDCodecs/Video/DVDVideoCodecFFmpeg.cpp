@@ -458,6 +458,20 @@ bool CDVDVideoCodecFFmpeg::ShouldForcePackedP7SoftwarePrimary(
          !hints.containerAssociation;
 }
 
+CDVDVideoCodecFFmpeg::PackedP7SecondaryProductionDecision
+CDVDVideoCodecFFmpeg::ResolvePackedP7SecondaryProductionDecision(
+    const KODI::VIDEO::VideoSourceColorState& source) noexcept
+{
+  if (source.classification != KODI::VIDEO::VideoSourceClassification::DOLBY_VISION_PROFILE_7 ||
+      !source.dolbyVision)
+    return PackedP7SecondaryProductionDecision::UNKNOWN;
+
+  return source.dolbyVision->residualRequirement ==
+                 KODI::VIDEO::DolbyVisionResidualRequirement::REQUIRED
+             ? PackedP7SecondaryProductionDecision::ENABLED
+             : PackedP7SecondaryProductionDecision::DISABLED;
+}
+
 bool CDVDVideoCodecFFmpeg::Open(CDVDStreamInfo& hints, CDVDCodecOptions& options)
 {
   if (hints.cryptoSession)
@@ -468,6 +482,7 @@ bool CDVDVideoCodecFFmpeg::Open(CDVDStreamInfo& hints, CDVDCodecOptions& options
 
   m_hints = hints;
   m_options = options;
+  m_secondaryContributorProductionEnabled = false;
   m_diagnosticP7SoftwarePrimary = ShouldForcePackedP7SoftwarePrimary(
       hints, std::getenv("KODI_STAGE5_DIAGNOSTIC_P7_SOFTWARE_PRIMARY") != nullptr);
   const bool forceSoftware = (hints.codecOptions & CODEC_FORCE_SOFTWARE) != 0 ||
@@ -670,6 +685,8 @@ bool CDVDVideoCodecFFmpeg::Open(CDVDStreamInfo& hints, CDVDCodecOptions& options
           {
             ConfigurePendingPrimaryCapacity();
             ConfigurePackedP7InputAdmissionCapacity();
+            m_secondaryContributorProductionEnabled = true;
+            ConfigureSecondaryContributorMailboxCapacity();
             LogPackedP7DecoderCapacity(KODI::VIDEO::VideoLifecycleTransitionReason::OPEN);
             CLog::Log(LOGDEBUG, "ENHANCED-CONTRIBUTOR detected packed Profile-7 source; "
                                 "primary BL+RPU and secondary EL decoding enabled");
@@ -871,7 +888,8 @@ bool CDVDVideoCodecFFmpeg::AddData(const DemuxPacket& packet)
 
     // A retry of a source packet already owned by this queue performs only the
     // outstanding primary-side work. The secondary branch is submitted once.
-    if (!admission->secondaryConsumed && !SubmitPackedP7Secondary(*admission))
+    if (!admission->secondaryConsumed && m_secondaryContributorProductionEnabled &&
+        !SubmitPackedP7Secondary(*admission))
     {
       CLog::Log(LOGDEBUG,
                 "STAGE5-FEL packet admission identity={}:{} primaryConsumed=false "
@@ -880,6 +898,8 @@ bool CDVDVideoCodecFFmpeg::AddData(const DemuxPacket& packet)
                 m_packedP7InputAdmissions.Size());
       return false;
     }
+    if (!admission->secondaryConsumed && !m_secondaryContributorProductionEnabled)
+      admission->secondaryConsumed = true;
 
     const bool secondaryConsumed = admission->secondaryConsumed;
     const bool primaryPumpAdvanced = PumpPackedP7PrimaryInputAdmissions();
@@ -1729,6 +1749,51 @@ void CDVDVideoCodecFFmpeg::ConfigurePackedP7InputAdmissionCapacity() noexcept
       static_cast<std::size_t>(referenceDepth + reorderDepth + 1));
 }
 
+void CDVDVideoCodecFFmpeg::ConfigureSecondaryContributorMailboxCapacity() noexcept
+{
+  if (!m_secondaryContributorMailbox || !m_secondaryContributorDecoder)
+    return;
+
+  // The mailbox may transiently lead the primary consumer while the packed
+  // input queue and the secondary decoder drain. Both terms are derived from
+  // decoder/input admission state; this is not a historical-frame quota.
+  const std::size_t inputLead = std::max<std::size_t>(m_packedP7InputAdmissions.MaximumDepth(), 1);
+  const std::size_t decoderLead = m_secondaryContributorDecoder->GetOutputLeadBound();
+  m_secondaryContributorMailbox->SetMaximumDepth(inputLead + decoderLead);
+}
+
+void CDVDVideoCodecFFmpeg::UpdateSecondaryContributorProduction(
+    const KODI::VIDEO::VideoSourceColorState& source) noexcept
+{
+  if (!m_secondaryContributorDecoder || !m_secondaryContributorMailbox)
+    return;
+
+  const auto decision = ResolvePackedP7SecondaryProductionDecision(source);
+  if (decision == PackedP7SecondaryProductionDecision::UNKNOWN)
+    return;
+
+  const bool shouldProduce = decision == PackedP7SecondaryProductionDecision::ENABLED;
+  if (shouldProduce == m_secondaryContributorProductionEnabled)
+    return;
+
+  m_secondaryContributorProductionEnabled = shouldProduce;
+  if (!shouldProduce)
+  {
+    // Preserve primary packet ownership while making every already-admitted
+    // source AU explicitly primary-only. Resetting the secondary decoder then
+    // releases its in-flight and mailbox-owned decoded frames at this exact
+    // semantic decision point.
+    m_packedP7InputAdmissions.MarkAllSecondaryConsumed();
+    m_secondaryContributorDecoder->Reset(0);
+    m_secondaryContributorFailure.reset();
+  }
+
+  CLog::Log(LOGDEBUG,
+            "ENHANCED-CONTRIBUTOR production source=packed-profile-7 enabled={} "
+            "reason=authoritative-residual-requirement residualRequired={}",
+            m_secondaryContributorProductionEnabled, shouldProduce);
+}
+
 void CDVDVideoCodecFFmpeg::LogPackedP7DecoderCapacity(
     KODI::VIDEO::VideoLifecycleTransitionReason reason) const
 {
@@ -2006,6 +2071,8 @@ bool CDVDVideoCodecFFmpeg::GetPictureCommon(VideoPicture* pVideoPicture)
     packetIdentityRecovered = true;
   }
 #endif
+
+  UpdateSecondaryContributorProduction(sourceColorState);
 
   pVideoPicture->identity.Reset();
   pVideoPicture->identity.epoch = pictureEpoch;

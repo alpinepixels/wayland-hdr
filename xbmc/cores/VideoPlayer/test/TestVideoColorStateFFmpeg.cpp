@@ -927,6 +927,28 @@ TEST(TestVideoColorStateFFmpeg, Profile7NeutralNlqIsMelNotResidualFEL)
   EXPECT_TRUE(state.IsStructurallyValid());
 }
 
+TEST(TestVideoColorStateFFmpeg, Profile7ResidualRequirementSurvivesPicturePublication)
+{
+  FrameContext input;
+  input.SetPq();
+  SetDoviConfig(input.stream, 7, 0);
+  input.stream.dovi.el_present_flag = 1;
+  AddParsedDoviMetadata(*input.frame, 2, 3079, 1024, false, DoviNlqMode::ACTIVE);
+
+  const auto source = BuildVideoSourceColorState(*input.frame, *input.codec, input.stream);
+  ASSERT_TRUE(source.dolbyVision);
+  ASSERT_EQ(source.dolbyVision->residualRequirement,
+            DolbyVisionResidualRequirement::REQUIRED);
+
+  VideoPicture picture;
+  picture.sourceColorState = source;
+  ASSERT_TRUE(picture.sourceColorState.dolbyVision);
+  EXPECT_EQ(picture.sourceColorState.dolbyVision->residualRequirement,
+            DolbyVisionResidualRequirement::REQUIRED);
+  EXPECT_TRUE(RequiresDolbyVisionResidualReconstruction(
+      picture.sourceColorState.dolbyVisionReshape));
+}
+
 TEST(TestVideoColorStateFFmpeg, Profile7MissingOrMalformedNlqCannotInventResidualFEL)
 {
   FrameContext missing;

@@ -51,6 +51,51 @@ TEST(TestFFmpegVideoPacket, PackedProfile7SoftwarePrimaryProbeIsExplicitAndProfi
   EXPECT_FALSE(CDVDVideoCodecFFmpeg::ShouldForcePackedP7SoftwarePrimary(nonHevc, true));
 }
 
+TEST(TestFFmpegVideoPacket, PackedProfile7ResidualRequiredEnablesExactEnhancementConsumer)
+{
+  KODI::VIDEO::VideoSourceColorState source;
+  source.classification = KODI::VIDEO::VideoSourceClassification::DOLBY_VISION_PROFILE_7;
+  source.dolbyVision.emplace();
+  source.dolbyVision->profile = 7;
+  source.dolbyVision->baseLayerPresent = true;
+  source.dolbyVision->enhancementLayerPresent = true;
+  source.dolbyVision->residualRequirement =
+      KODI::VIDEO::DolbyVisionResidualRequirement::REQUIRED;
+
+  EXPECT_EQ(CDVDVideoCodecFFmpeg::ResolvePackedP7SecondaryProductionDecision(source),
+            CDVDVideoCodecFFmpeg::PackedP7SecondaryProductionDecision::ENABLED);
+}
+
+TEST(TestFFmpegVideoPacket, PackedProfile7ResidualNotRequiredDoesNotAccumulateUnusedEnhancement)
+{
+  KODI::VIDEO::VideoSourceColorState source;
+  source.classification = KODI::VIDEO::VideoSourceClassification::DOLBY_VISION_PROFILE_7;
+  source.dolbyVision.emplace();
+  source.dolbyVision->profile = 7;
+  source.dolbyVision->baseLayerPresent = true;
+  source.dolbyVision->enhancementLayerPresent = true;
+  source.dolbyVision->residualRequirement = KODI::VIDEO::DolbyVisionResidualRequirement::NONE;
+
+  EXPECT_EQ(CDVDVideoCodecFFmpeg::ResolvePackedP7SecondaryProductionDecision(source),
+            CDVDVideoCodecFFmpeg::PackedP7SecondaryProductionDecision::DISABLED);
+}
+
+TEST(TestFFmpegVideoPacket, NoRegressionForMelOrNoResidualProfile7)
+{
+  KODI::VIDEO::VideoSourceColorState source;
+  source.classification = KODI::VIDEO::VideoSourceClassification::DOLBY_VISION_PROFILE_7;
+  source.dolbyVision.emplace();
+  source.dolbyVision->profile = 7;
+  source.dolbyVision->enhancementLayerPresent = true;
+
+  EXPECT_EQ(CDVDVideoCodecFFmpeg::ResolvePackedP7SecondaryProductionDecision(source),
+            CDVDVideoCodecFFmpeg::PackedP7SecondaryProductionDecision::DISABLED);
+
+  source.classification = KODI::VIDEO::VideoSourceClassification::HDR10;
+  EXPECT_EQ(CDVDVideoCodecFFmpeg::ResolvePackedP7SecondaryProductionDecision(source),
+            CDVDVideoCodecFFmpeg::PackedP7SecondaryProductionDecision::UNKNOWN);
+}
+
 TEST(TestFFmpegVideoPacket, OwnsPayloadSideDataAndContributorProvenance)
 {
   std::array<uint8_t, 4> payload{1, 2, 3, 4};

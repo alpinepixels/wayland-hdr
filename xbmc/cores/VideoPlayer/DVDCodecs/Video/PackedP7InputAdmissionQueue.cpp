@@ -79,6 +79,12 @@ bool PackedP7InputAdmissionQueue::MarkSecondaryConsumed(
   return true;
 }
 
+void PackedP7InputAdmissionQueue::MarkAllSecondaryConsumed() noexcept
+{
+  for (auto& admission : m_admissions)
+    admission.secondaryConsumed = true;
+}
+
 PackedP7InputAdmissionQueue::CommitPrimaryResult
 PackedP7InputAdmissionQueue::CommitOldestPrimary(const SourceContributorIdentity& identity) noexcept
 {

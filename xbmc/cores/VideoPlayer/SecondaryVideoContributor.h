@@ -11,6 +11,7 @@
 #include "Interface/TimingConstants.h"
 #include "VideoColorState.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <memory>
@@ -163,6 +164,9 @@ public:
   {
   }
 
+  void SetMaximumDepth(std::size_t maximumDepth) noexcept { m_maximumDepth = maximumDepth; }
+  [[nodiscard]] std::size_t MaximumDepth() const noexcept { return m_maximumDepth; }
+
   [[nodiscard]] SecondaryVideoContributorMailboxOfferResult Offer(
       SecondaryVideoContributorFrame contributor);
   [[nodiscard]] std::optional<SecondaryVideoContributorFrame> Take();
@@ -180,8 +184,10 @@ public:
     return m_activeTimelineGeneration;
   }
   [[nodiscard]] bool HasPendingContributor() const noexcept { return !m_pending.empty(); }
+  [[nodiscard]] std::size_t Size() const noexcept { return m_pending.size(); }
 
 private:
   uint64_t m_activeTimelineGeneration{0};
+  std::size_t m_maximumDepth{0};
   std::deque<SecondaryVideoContributorFrame> m_pending;
 };

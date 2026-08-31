@@ -12,6 +12,8 @@
 #include "cores/VideoPlayer/VideoLifecycleTransitionReason.h"
 #include "cores/VideoPlayer/SecondaryVideoContributor.h"
 
+#include <algorithm>
+#include <cstddef>
 #include <memory>
 #include <map>
 #include <optional>
@@ -147,6 +149,12 @@ public:
     return m_submissionGuard.Contains(identity);
   }
   void LogDecoderCapacity(KODI::VIDEO::VideoLifecycleTransitionReason reason) const;
+  [[nodiscard]] std::size_t GetOutputLeadBound() const noexcept
+  {
+    return m_decoder ? static_cast<std::size_t>(std::max(m_decoder->has_b_frames, 0) +
+                                                 std::max(m_decoder->delay, 0))
+                     : 0;
+  }
   void SetActiveDecoderEpoch(uint32_t activeDecoderEpoch) noexcept;
   [[nodiscard]] uint32_t GetActiveDecoderEpoch() const noexcept { return m_activeDecoderEpoch; }
   void SetActiveTimeline(uint64_t activeTimelineGeneration) noexcept;
