@@ -29,7 +29,15 @@ enum AVSync
 
 struct AEDelayStatus
 {
-  void   SetDelay(double d);
+  void SetDelay(double d);
+
+  // A6_DELAY_STATUS_VALIDITY
+  //
+  // tick == 0 means no physical timing fact exists.
+  // SetDelay() publishes a timestamped measurement.
+  void Invalidate();
+  bool IsValid() const { return tick != 0; }
+
   double GetDelay() const;
 
   double delay = 0.0;  // delay in sink currently

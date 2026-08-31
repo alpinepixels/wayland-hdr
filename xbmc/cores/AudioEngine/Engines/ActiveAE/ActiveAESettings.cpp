@@ -35,27 +35,17 @@ CActiveAESettings::CActiveAESettings(CActiveAE &ae) : m_audioEngine(ae)
   m_instance = this;
 
   settings->GetSettingsManager()->RegisterCallback(
-      this, {CSettings::SETTING_AUDIOOUTPUT_CONFIG,
-             CSettings::SETTING_AUDIOOUTPUT_SAMPLERATE,
-             CSettings::SETTING_AUDIOOUTPUT_PASSTHROUGH,
+      this, {CSettings::SETTING_AUDIOOUTPUT_SAMPLERATE,
              CSettings::SETTING_AUDIOOUTPUT_CHANNELS,
              CSettings::SETTING_AUDIOOUTPUT_PROCESSQUALITY,
              CSettings::SETTING_AUDIOOUTPUT_ATEMPOTHRESHOLD,
              CSettings::SETTING_AUDIOOUTPUT_GUISOUNDMODE,
              CSettings::SETTING_AUDIOOUTPUT_STEREOUPMIX,
-             CSettings::SETTING_AUDIOOUTPUT_AC3PASSTHROUGH,
              CSettings::SETTING_AUDIOOUTPUT_AC3TRANSCODE,
-             CSettings::SETTING_AUDIOOUTPUT_EAC3PASSTHROUGH,
-             CSettings::SETTING_AUDIOOUTPUT_DTSPASSTHROUGH,
-             CSettings::SETTING_AUDIOOUTPUT_TRUEHDPASSTHROUGH,
-             CSettings::SETTING_AUDIOOUTPUT_DTSHDPASSTHROUGH,
-             CSettings::SETTING_AUDIOOUTPUT_AUDIODEVICE,
-             CSettings::SETTING_AUDIOOUTPUT_PASSTHROUGHDEVICE,
              CSettings::SETTING_AUDIOOUTPUT_STREAMSILENCE,
              CSettings::SETTING_AUDIOOUTPUT_STREAMNOISE,
              CSettings::SETTING_AUDIOOUTPUT_MIXSUBLEVEL,
-             CSettings::SETTING_AUDIOOUTPUT_MAINTAINORIGINALVOLUME,
-             CSettings::SETTING_AUDIOOUTPUT_DTSHDCOREFALLBACK});
+             CSettings::SETTING_AUDIOOUTPUT_MAINTAINORIGINALVOLUME});
 
   settings->GetSettingsManager()->RegisterSettingOptionsFiller("aequalitylevels", SettingOptionsAudioQualityLevelsFiller);
   settings->GetSettingsManager()->RegisterSettingOptionsFiller("audiodevices", SettingOptionsAudioDevicesFiller);

@@ -11,6 +11,7 @@
 #include "DVDClock.h"
 #include "DVDCodecs/Audio/DVDAudioCodec.h"
 #include "ServiceBroker.h"
+#include "cores/AudioEngine/Engines/ActiveAE/AudioDiagnostics.h"
 #include "cores/AudioEngine/Interfaces/AE.h"
 #include "cores/AudioEngine/Utils/AEAudioFormat.h"
 #include "cores/AudioEngine/Utils/AEStreamData.h"
@@ -176,6 +177,29 @@ AudioTransportResult CAudioSinkAE::SubmitPackets(
   if (audioframe.framesOut == 0)
     ext.pts = audioframe.pts / DVD_TIME_BASE * 1000;
 
+  // A6_C1_PRESENTATION_SOURCE_HANDOFF
+  //
+  // hasTimestamp distinguishes a real codec/demux timeline anchor from
+  // VideoPlayer's synthesized m_audioClock fallback.
+  //
+  // Carry the original logical frame geometry on every bounded attempt.
+  // For RAW passthrough nb_frames/framesOut are encoded-byte ownership
+  // units; their ratio is NEVER used as presentation time.
+  ext.hasPresentationPts = audioframe.hasTimestamp;
+
+  if (ext.hasPresentationPts)
+    ext.presentationPtsMs =
+        audioframe.pts / DVD_TIME_BASE * 1000.0;
+
+  ext.presentationDurationMs =
+      audioframe.duration / DVD_TIME_BASE * 1000.0;
+
+  ext.presentationSourceOffset =
+      audioframe.framesOut;
+
+  ext.presentationSourceFrames =
+      audioframe.nb_frames;
+
   if (audioframe.hasDownmix)
   {
     ext.hasDownmix = true;
@@ -234,8 +258,7 @@ AudioTransportResult CAudioSinkAE::SubmitPackets(
         cancellationGeneration;
   }
 
-  CLog::Log(
-      LOGDEBUG,
+  ActiveAE::LogAudioForensic(
       "AUDIOTRANSPORT sequence={} generation={} requested={} accepted={} "
       "status={} aeStatus={} framesOut={} passthrough={} delay={:f} cache={:f}",
       audioframe.packetIdentity.packetSequence,
@@ -469,7 +492,8 @@ double CAudioSinkAE::GetClockSpeed()
 
 CAEStreamInfo::DataType CAudioSinkAE::GetPassthroughStreamType(AVCodecID codecId,
                                                                int samplerate,
-                                                               int profile)
+                                                               int profile,
+                                                               AERawCapability* capability)
 {
   AEAudioFormat format;
   format.m_dataFormat = AE_FMT_RAW;
@@ -507,14 +531,26 @@ CAEStreamInfo::DataType CAudioSinkAE::GetPassthroughStreamType(AVCodecID codecId
       format.m_streamInfo.m_type = CAEStreamInfo::STREAM_TYPE_NULL;
   }
 
-  bool supports = CServiceBroker::GetActiveAE()->SupportsRaw(format);
+  AERawCapability rawCapability = CServiceBroker::GetActiveAE()->GetRawCapability(format);
+  if (capability)
+    *capability = rawCapability;
+
+  if (rawCapability.state == AERawCapabilityState::NON_CURRENT)
+    return CAEStreamInfo::DataType::STREAM_TYPE_NULL;
+
+  bool supports = rawCapability.state == AERawCapabilityState::CURRENT_SUPPORTED;
 
   if (!supports && codecId == AV_CODEC_ID_DTS &&
       format.m_streamInfo.m_type != CAEStreamInfo::STREAM_TYPE_DTSHD_CORE &&
       CServiceBroker::GetActiveAE()->UsesDtsCoreFallback())
   {
     format.m_streamInfo.m_type = CAEStreamInfo::STREAM_TYPE_DTSHD_CORE;
-    supports = CServiceBroker::GetActiveAE()->SupportsRaw(format);
+    rawCapability = CServiceBroker::GetActiveAE()->GetRawCapability(format);
+    if (capability)
+      *capability = rawCapability;
+    if (rawCapability.state == AERawCapabilityState::NON_CURRENT)
+      return CAEStreamInfo::DataType::STREAM_TYPE_NULL;
+    supports = rawCapability.state == AERawCapabilityState::CURRENT_SUPPORTED;
   }
 
   if (supports)

@@ -35,6 +35,9 @@ public:
 
   std::map<uint32_t, std::unique_ptr<CPipewireNode>>& GetNodes() { return m_nodes; }
 
+  std::string GetAudioDeviceName(uint32_t id) const;
+  bool HasAudioDeviceName(const std::string& name) const;
+
 private:
   static void OnGlobalAdded(void* userdata,
                             uint32_t id,
@@ -59,6 +62,9 @@ private:
   std::unique_ptr<pw_registry, PipewireRegistryDeleter> m_registry;
 
   std::map<uint32_t, std::unique_ptr<CPipewireNode>> m_nodes;
+  // The key is the current PipeWire Audio/Device global ID. The value is the
+  // parent's device.name, which is the durable physical-device identity.
+  std::map<uint32_t, std::string> m_audioDeviceNames;
 };
 
 } // namespace PIPEWIRE

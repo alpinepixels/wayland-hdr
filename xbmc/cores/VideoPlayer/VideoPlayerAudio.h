@@ -22,7 +22,9 @@
 #include "utils/BitstreamStats.h"
 
 #include <list>
+#include <cstdint>
 #include <mutex>
+#include <optional>
 #include <utility>
 
 
@@ -172,6 +174,7 @@ protected:
   bool RevalidatePendingDecodedAudioFrame(DVDAudioFrame& audioframe);
   void ResetAudioFrameAdmissionDiagnostics() noexcept;
   void UpdatePlayerInfo();
+  bool RetryPendingAudioOutputReevaluation();
   void OpenStream(CDVDStreamInfo& hints, std::unique_ptr<CDVDAudioCodec> codec);
   //! Switch codec if needed. Called when the sample rate gotten from the
   //! codec changes, in which case we may want to switch passthrough on/off.
@@ -215,6 +218,7 @@ protected:
   SInfo            m_info;
 
   bool m_displayReset = false;
+  std::optional<uint64_t> m_pendingAudioOutputReevaluationGeneration;
   unsigned int m_disconAdjustTimeMs = 50; // maximum sync-off before adjusting
   int m_disconAdjustCounter = 0;
 

@@ -98,7 +98,10 @@ public:
   double GetClock() override;
   double GetClockSpeed() override;
 
-  CAEStreamInfo::DataType GetPassthroughStreamType(AVCodecID codecId, int samplerate, int profile);
+  CAEStreamInfo::DataType GetPassthroughStreamType(AVCodecID codecId,
+                                                   int samplerate,
+                                                   int profile,
+                                                   AERawCapability* capability = nullptr);
 
 protected:
   IAE::StreamPtr m_pAudioStream;

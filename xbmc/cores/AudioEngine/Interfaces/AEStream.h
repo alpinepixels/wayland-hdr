@@ -67,6 +67,23 @@ public:
   struct ExtData
   {
     double pts = 0;
+
+    // A6_C1_PRESENTATION_SOURCE_ANCHOR
+    //
+    // Explicit logical-media timing contract.
+    //
+    // pts above is legacy ActiveAE timing and deliberately remains
+    // unchanged.  These fields are independent frontier metadata.
+    //
+    // Source units are the units accepted by IAEStream.  For RAW
+    // passthrough those units are encoded bytes and MUST NOT be
+    // interpreted as time.
+    bool hasPresentationPts = false;
+    double presentationPtsMs = 0.0;
+    double presentationDurationMs = 0.0;
+    unsigned int presentationSourceOffset = 0;
+    unsigned int presentationSourceFrames = 0;
+
     bool hasDownmix = false;
     double centerMixLevel = 1;
   };

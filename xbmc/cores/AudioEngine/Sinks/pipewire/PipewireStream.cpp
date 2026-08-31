@@ -11,8 +11,11 @@
 #include "PipewireContext.h"
 #include "PipewireCore.h"
 #include "PipewireThreadLoop.h"
+#include "threads/Event.h"
 #include "utils/log.h"
 
+#include <algorithm>
+#include <cstring>
 #include <stdexcept>
 
 #include <pipewire/keys.h>
@@ -21,6 +24,52 @@
 
 using namespace KODI;
 using namespace PIPEWIRE;
+
+PipewireTarget PIPEWIRE::MakePipewireTarget(uint32_t registryNodeId,
+                                             std::string nodeName,
+                                             std::string objectId,
+                                             std::string objectSerial,
+                                             std::string deviceId)
+{
+  PipewireTarget target;
+  target.registryNodeId = registryNodeId;
+  target.nodeName = std::move(nodeName);
+  target.objectId = std::move(objectId);
+  target.objectSerial = std::move(objectSerial);
+  target.deviceId = std::move(deviceId);
+
+  // PW_KEY_TARGET_OBJECT permits node.name or object.serial. These are current
+  // incarnation target tokens only; in-process endpoint identity is resolved
+  // by the sink from parent device.id/api.alsa.path. Serial remains a
+  // compatibility fallback for nameless nodes.
+  if (!target.nodeName.empty())
+  {
+    target.targetObject = target.nodeName;
+    target.source = PipewireTargetObjectSource::NODE_NAME;
+  }
+  else if (!target.objectSerial.empty())
+  {
+    target.targetObject = target.objectSerial;
+    target.source = PipewireTargetObjectSource::OBJECT_SERIAL;
+  }
+
+  return target;
+}
+
+const char* PIPEWIRE::PipewireTargetObjectSourceName(PipewireTargetObjectSource source)
+{
+  switch (source)
+  {
+    case PipewireTargetObjectSource::NODE_NAME:
+      return "node.name";
+    case PipewireTargetObjectSource::OBJECT_SERIAL:
+      return "object.serial";
+    case PipewireTargetObjectSource::NONE:
+      return "none";
+  }
+
+  return "unknown";
+}
 
 pw_properties* PIPEWIRE::CreatePipewireStreamProperties(const PipewireStreamPolicy& policy)
 {
@@ -37,18 +86,406 @@ pw_properties* PIPEWIRE::CreatePipewireStreamProperties(const PipewireStreamPoli
 
 pw_stream_flags PIPEWIRE::GetPipewireStreamFlags(bool passthrough)
 {
-  int flags = PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_INACTIVE | PW_STREAM_FLAG_MAP_BUFFERS;
+  // A6.6_02_PCM_RT_TRANSPORT
+  //
+  // RT_PROCESS describes how the process callback consumes carrier frames.
+  // It is independent of whether those frames are PCM or IEC61937.
+  //
+  // Every CAESinkPipewire stream now owns the preallocated SPSC transport,
+  // so both PCM and passthrough use the same graph-cadence callback contract.
+  //
+  // Passthrough policy remains orthogonal: only passthrough requests
+  // EXCLUSIVE here and DONT_REMIX in CreatePipewireStreamProperties().
+  int flags =
+      PW_STREAM_FLAG_AUTOCONNECT |
+      PW_STREAM_FLAG_INACTIVE |
+      PW_STREAM_FLAG_MAP_BUFFERS |
+      PW_STREAM_FLAG_RT_PROCESS;
+
   if (passthrough)
     flags |= PW_STREAM_FLAG_EXCLUSIVE;
+
+  // Never set PW_STREAM_FLAG_ASYNC explicitly.
+  //
+  // EARLY_PROCESS belonged to the retired actor-side PCM transport path and
+  // must not compete with the realtime SPSC callback contract.
   return static_cast<pw_stream_flags>(flags);
+}
+
+void PIPEWIRE::PublishTransportCapacity(CEvent* wakeup)
+{
+  if (wakeup)
+    wakeup->Set();
+}
+
+bool PIPEWIRE::IsPipewireStreamTerminal(bool reachedStreaming, pw_stream_state state)
+{
+  return state == PW_STREAM_STATE_ERROR ||
+         (reachedStreaming && state == PW_STREAM_STATE_UNCONNECTED);
+}
+
+PIPEWIRE::PipewireStreamStateAction PIPEWIRE::GetPipewireStreamStateAction(
+    bool reachedStreaming, pw_stream_state state)
+{
+  const bool terminal = IsPipewireStreamTerminal(reachedStreaming, state);
+  return {terminal, terminal && reachedStreaming};
+}
+
+void PipewireSpscTransport::Configure(uint32_t frameSize,
+                                      uint32_t capacityFrames)
+{
+  m_frameSize = frameSize;
+  m_capacityFrames = capacityFrames;
+
+  m_storage.assign(
+      static_cast<size_t>(frameSize) *
+          capacityFrames,
+      0);
+
+  m_writeFrames.store(
+      0,
+      std::memory_order_relaxed);
+
+  m_readFrames.store(
+      0,
+      std::memory_order_relaxed);
+
+  m_discardThroughFrames.store(
+      0,
+      std::memory_order_relaxed);
+
+  m_epoch.store(
+      1,
+      std::memory_order_relaxed);
+
+  m_physicalCursorVersion.store(
+      0,
+      std::memory_order_relaxed);
+
+  m_physicalEpoch.store(
+      0,
+      std::memory_order_relaxed);
+
+  m_physicalSubmittedThroughFrame.store(
+      0,
+      std::memory_order_relaxed);
+}
+
+PipewireTransportRange PipewireSpscTransport::WriteTracked(
+    const uint8_t* data,
+    unsigned int frames)
+{
+  PipewireTransportRange result;
+
+  if (!IsConfigured() ||
+      !data ||
+      frames == 0)
+  {
+    return result;
+  }
+
+  const uint64_t write =
+      m_writeFrames.load(
+          std::memory_order_relaxed);
+
+  const uint64_t read =
+      m_readFrames.load(
+          std::memory_order_acquire);
+
+  const uint64_t used =
+      write - read;
+
+  if (used >= m_capacityFrames)
+    return result;
+
+  const unsigned int writable =
+      std::min<uint64_t>(
+          frames,
+          static_cast<uint64_t>(
+              m_capacityFrames) -
+              used);
+
+  const uint32_t startFrame =
+      static_cast<uint32_t>(
+          write %
+          m_capacityFrames);
+
+  const unsigned int firstFrames =
+      std::min<unsigned int>(
+          writable,
+          m_capacityFrames -
+              startFrame);
+
+  std::memcpy(
+      m_storage.data() +
+          static_cast<size_t>(
+              startFrame) *
+              m_frameSize,
+      data,
+      static_cast<size_t>(
+          firstFrames) *
+          m_frameSize);
+
+  const unsigned int secondFrames =
+      writable -
+      firstFrames;
+
+  if (secondFrames)
+  {
+    std::memcpy(
+        m_storage.data(),
+        data +
+            static_cast<size_t>(
+                firstFrames) *
+                m_frameSize,
+        static_cast<size_t>(
+            secondFrames) *
+            m_frameSize);
+  }
+
+  const uint64_t endFrame =
+      write + writable;
+
+  m_writeFrames.store(
+      endFrame,
+      std::memory_order_release);
+
+  result.frames =
+      writable;
+
+  result.epoch =
+      m_epoch.load(
+          std::memory_order_acquire);
+
+  result.beginFrame =
+      write;
+
+  result.endFrame =
+      endFrame;
+
+  return result;
+}
+
+PipewireTransportRange PipewireSpscTransport::ReadExactTracked(
+    uint8_t* data,
+    unsigned int frames)
+{
+  PipewireTransportRange result;
+
+  if (!IsConfigured() ||
+      !data ||
+      frames == 0)
+  {
+    return result;
+  }
+
+  uint64_t read =
+      m_readFrames.load(
+          std::memory_order_relaxed);
+
+  const uint64_t discard =
+      m_discardThroughFrames.load(
+          std::memory_order_acquire);
+
+  if (read < discard)
+  {
+    read = discard;
+
+    m_readFrames.store(
+        read,
+        std::memory_order_release);
+  }
+
+  const uint64_t epoch =
+      m_epoch.load(
+          std::memory_order_acquire);
+
+  const uint64_t write =
+      m_writeFrames.load(
+          std::memory_order_acquire);
+
+  if (write - read < frames)
+    return result;
+
+  const uint32_t startFrame =
+      static_cast<uint32_t>(
+          read %
+          m_capacityFrames);
+
+  const unsigned int firstFrames =
+      std::min<unsigned int>(
+          frames,
+          m_capacityFrames -
+              startFrame);
+
+  std::memcpy(
+      data,
+      m_storage.data() +
+          static_cast<size_t>(
+              startFrame) *
+              m_frameSize,
+      static_cast<size_t>(
+          firstFrames) *
+              m_frameSize);
+
+  const unsigned int secondFrames =
+      frames -
+      firstFrames;
+
+  if (secondFrames)
+  {
+    std::memcpy(
+        data +
+            static_cast<size_t>(
+                firstFrames) *
+                m_frameSize,
+        m_storage.data(),
+        static_cast<size_t>(
+            secondFrames) *
+            m_frameSize);
+  }
+
+  // Reset may race the copy. In that case the copied bytes are never
+  // published into PipeWire.
+  const uint64_t discardAfterCopy =
+      m_discardThroughFrames.load(
+          std::memory_order_acquire);
+
+  if (discardAfterCopy > read)
+  {
+    m_readFrames.store(
+        discardAfterCopy,
+        std::memory_order_release);
+
+    return result;
+  }
+
+  const uint64_t endFrame =
+      read + frames;
+
+  m_readFrames.store(
+      endFrame,
+      std::memory_order_release);
+
+  result.frames =
+      frames;
+
+  result.epoch =
+      epoch;
+
+  result.beginFrame =
+      read;
+
+  result.endFrame =
+      endFrame;
+
+  return result;
+}
+
+void PipewireSpscTransport::PublishPhysicalSubmission(
+    const PipewireTransportRange& range)
+{
+  if (!range.IsValid())
+    return;
+
+  // A6.5_RT02B_PHYSICAL_RECEIPT
+  //
+  // Single RT writer. Versioned publication prevents a non-RT reader from
+  // pairing a new epoch with an old absolute end (or vice versa).
+  m_physicalCursorVersion.fetch_add(
+      1,
+      std::memory_order_acq_rel);
+
+  m_physicalEpoch.store(
+      range.epoch,
+      std::memory_order_relaxed);
+
+  m_physicalSubmittedThroughFrame.store(
+      range.endFrame,
+      std::memory_order_relaxed);
+
+  m_physicalCursorVersion.fetch_add(
+      1,
+      std::memory_order_release);
+}
+
+PipewirePhysicalCursor PipewireSpscTransport::GetPhysicalCursor() const
+{
+  PipewirePhysicalCursor cursor;
+
+  for (;;)
+  {
+    const uint64_t before =
+        m_physicalCursorVersion.load(
+            std::memory_order_acquire);
+
+    if (before & 1U)
+      continue;
+
+    cursor.epoch =
+        m_physicalEpoch.load(
+            std::memory_order_relaxed);
+
+    cursor.submittedThroughFrame =
+        m_physicalSubmittedThroughFrame.load(
+            std::memory_order_relaxed);
+
+    const uint64_t after =
+        m_physicalCursorVersion.load(
+            std::memory_order_acquire);
+
+    if (before == after)
+      return cursor;
+  }
+}
+
+void PipewireSpscTransport::Discard()
+{
+  const uint64_t write =
+      m_writeFrames.load(
+          std::memory_order_acquire);
+
+  // First make the obsolete prepared prefix unreachable to the consumer.
+  m_discardThroughFrames.store(
+      write,
+      std::memory_order_release);
+
+  // New writes now belong to a new receipt epoch. Absolute frame positions
+  // remain monotonic, so discarded gaps can never masquerade as physically
+  // submitted frames in the new epoch.
+  m_epoch.fetch_add(
+      1,
+      std::memory_order_acq_rel);
+}
+
+uint64_t PipewireSpscTransport::QueuedFrames() const
+{
+  const uint64_t write =
+      m_writeFrames.load(
+          std::memory_order_acquire);
+
+  const uint64_t read =
+      m_readFrames.load(
+          std::memory_order_acquire);
+
+  const uint64_t discard =
+      m_discardThroughFrames.load(
+          std::memory_order_acquire);
+
+  const uint64_t effectiveRead =
+      std::max(
+          read,
+          discard);
+
+  return write >= effectiveRead
+             ? write - effectiveRead
+             : 0;
 }
 
 CPipewireStream::CPipewireStream(CPipewireCore& core, const PipewireStreamPolicy& policy)
   : m_core(core),
     m_streamEvents(CreateStreamEvents()),
-    m_buffer(nullptr),
-    m_waiting(false),
-    m_running(false)
+    m_buffer(nullptr)
 {
   m_stream.reset(pw_stream_new(core.Get(), nullptr, CreatePipewireStreamProperties(policy)));
   if (!m_stream)
@@ -58,29 +495,65 @@ CPipewireStream::CPipewireStream(CPipewireCore& core, const PipewireStreamPolicy
   }
 
   pw_stream_add_listener(m_stream.get(), &m_streamListener, &m_streamEvents, this);
+
+  // A6.5_RT02A_CAPACITY_EVENT
+  //
+  // This is the same producer/refill topology used by PipeWire's
+  // audio-src-ring example:
+  //
+  //   RT process()
+  //       -> pw_loop_signal_event()
+  //       -> ordinary PipeWire loop callback
+  //       -> Kodi actor CEvent::Set()
+  //
+  // No Kodi mutex or condition variable is touched from the RT callback.
+  m_capacityLoop =
+      core.GetContext()
+          .GetThreadLoop()
+          .Get();
+
+  m_capacityEvent =
+      pw_loop_add_event(
+          m_capacityLoop,
+          CapacityEvent,
+          this);
+
+  if (!m_capacityEvent)
+  {
+    spa_hook_remove(&m_streamListener);
+
+    throw std::runtime_error(
+        "CPipewireStream: failed to create transport capacity event");
+  }
 }
 
 void CPipewireStream::Stop()
 {
-  using namespace std::chrono_literals;
-  auto& loop = GetCore().GetContext().GetThreadLoop();
+  // Process() never waits for transport acknowledgement. Closing readiness
+  // is consequently immediate and cannot wait behind sink capacity.
+  m_running.store(
+      false,
+      std::memory_order_release);
 
-  // Stop blocking in Process(), nothing produces samples any more
-  m_running = false;
-
-  // If Process() is blocking, wake it up
-  if (m_waiting)
-  {
-    loop.Accept();
-    while (m_waiting)
-      loop.Wait(1s);
-  }
+  m_needsData.store(
+      false,
+      std::memory_order_release);
 }
 
 CPipewireStream::~CPipewireStream()
 {
-  spa_hook_remove(&m_streamListener);
   Stop();
+
+  if (m_capacityEvent && m_capacityLoop)
+  {
+    pw_loop_destroy_source(
+        m_capacityLoop,
+        m_capacityEvent);
+
+    m_capacityEvent = nullptr;
+  }
+
+  spa_hook_remove(&m_streamListener);
 }
 
 bool CPipewireStream::Connect(uint32_t id,
@@ -110,13 +583,24 @@ bool CPipewireStream::SetActive(bool active)
 
   // Publish running before activation so an immediately delivered process
   // callback cannot observe the previous lifecycle and lose the first request.
-  m_running = active;
-  const int ret = pw_stream_set_active(m_stream.get(), active);
+  m_running.store(
+      active,
+      std::memory_order_release);
+
+  const int ret =
+      pw_stream_set_active(
+          m_stream.get(),
+          active);
+
   if (ret < 0)
   {
-    m_running = false;
+    m_running.store(
+        false,
+        std::memory_order_release);
+
     return false;
   }
+
   return true;
 }
 
@@ -138,29 +622,30 @@ pw_buffer* CPipewireStream::GetBuffer()
 
 void CPipewireStream::QueueBuffer()
 {
-  auto& loop = GetCore().GetContext().GetThreadLoop();
-
   if (!m_buffer)
     return;
 
   pw_stream_queue_buffer(m_stream.get(), m_buffer);
   m_buffer = nullptr;
 
-  if (m_waiting)
-  {
-    m_waiting = false;
-    loop.Accept();
-  }
+  m_needsData.store(
+      false,
+      std::memory_order_release);
 }
 
 bool CPipewireStream::NeedsData() const
 {
-  return m_waiting;
+  return m_needsData.load(
+      std::memory_order_acquire);
 }
 
 bool CPipewireStream::IsWritable() const
 {
-  return IsWritableState(m_running, GetState(), NeedsData());
+  return IsWritableState(
+      m_running.load(
+          std::memory_order_acquire),
+      GetState(),
+      NeedsData());
 }
 
 bool CPipewireStream::IsWritableState(bool running,
@@ -173,7 +658,38 @@ bool CPipewireStream::IsWritableState(bool running,
 void CPipewireStream::Flush(bool drain)
 {
   Stop();
-  pw_stream_flush(m_stream.get(), drain);
+
+  if (!drain)
+    m_realtimeTransport.Discard();
+
+  pw_stream_flush(
+      m_stream.get(),
+      drain);
+}
+
+// A6_PHYSICAL_DISCARD
+//
+// Unlike lifecycle Flush(), this is an in-playback transport discard.
+// Do not Stop(), drain, or change m_running here.
+int CPipewireStream::DiscardQueued()
+{
+  // Revoke all prepared RT frames first. The RT consumer acknowledges the
+  // barrier before that storage can be reused.
+  m_realtimeTransport.Discard();
+
+  // A partially filled dequeued buffer is backend-owned physical transport as
+  // well.  Return it empty before flushing; otherwise an old generation could
+  // be queued by a later retry after logical revocation.
+  if (m_buffer)
+  {
+    spa_buffer* spaBuffer = m_buffer->buffer;
+    if (spaBuffer && spaBuffer->n_datas > 0)
+      spaBuffer->datas[0].chunk->size = 0;
+    m_buffer->size = 0;
+    QueueBuffer();
+  }
+
+  return pw_stream_flush(m_stream.get(), false);
 }
 
 uint32_t CPipewireStream::GetNodeId()
@@ -186,12 +702,23 @@ void CPipewireStream::UpdateProperties(spa_dict* dict)
   pw_stream_update_properties(m_stream.get(), dict);
 }
 
-pw_time CPipewireStream::GetTime() const
+// A6_PIPEWIRE_TIMING_VALIDITY
+int CPipewireStream::GetTime(pw_time& time) const
 {
-  pw_time time;
-  pw_stream_get_time_n(m_stream.get(), &time, sizeof(time));
+  // Never let an unsuccessful PipeWire timing query expose uninitialized
+  // stack state as physical presentation timing.
+  time = {};
 
-  return time;
+  return pw_stream_get_time_n(
+      m_stream.get(),
+      &time,
+      sizeof(time));
+}
+
+// A6_DELAY_STATUS_VALIDITY
+uint64_t CPipewireStream::GetNsec() const
+{
+  return pw_stream_get_nsec(m_stream.get());
 }
 
 void CPipewireStream::StateChanged(void* userdata,
@@ -203,13 +730,26 @@ void CPipewireStream::StateChanged(void* userdata,
   auto& loop = stream.GetCore().GetContext().GetThreadLoop();
 
   if (state == PW_STREAM_STATE_STREAMING)
-    CLog::Log(LOGDEBUG, "CPipewireStream::{} - stream node {}", __FUNCTION__, stream.GetNodeId());
-
-  if (state == PW_STREAM_STATE_ERROR && !stream.m_terminalError)
   {
-    stream.m_terminalError = true;
-    CLog::Log(LOGERROR, "CPipewireStream::{} - stream node {} failed: {}", __FUNCTION__,
-              stream.GetNodeId(), error ? error : "unknown error");
+    stream.m_reachedStreaming.store(true, std::memory_order_release);
+    CLog::Log(LOGDEBUG, "CPipewireStream::{} - stream node {}", __FUNCTION__, stream.GetNodeId());
+  }
+
+  const auto action = GetPipewireStreamStateAction(
+      stream.m_reachedStreaming.load(std::memory_order_acquire), state);
+  if (action.terminal &&
+      !stream.m_terminalError.exchange(
+          true,
+          std::memory_order_acq_rel))
+  {
+    CLog::Log(LOGERROR,
+              "CPipewireStream::{} - stream node {} failed: {}",
+              __FUNCTION__,
+              stream.GetNodeId(),
+              error ? error : "unknown error");
+
+    if (action.wakeTransport)
+      PublishTransportCapacity(stream.m_transportWakeup.load(std::memory_order_acquire));
   }
 
   loop.Signal(false);
@@ -231,26 +771,169 @@ void CPipewireStream::RemoveBuffer(void* userdata, pw_buffer* buffer)
 {
 }
 
+void CPipewireStream::CapacityEvent(void* userdata,
+                                    uint64_t count)
+{
+  auto& stream =
+      *reinterpret_cast<CPipewireStream*>(
+          userdata);
+
+  (void)count;
+
+  // A6.5_RT02A_CAPACITY_EVENT
+  //
+  // This callback is dispatched by the ordinary PipeWire thread loop, not by
+  // the RT graph process callback. Kodi's CEvent is condition-variable based
+  // and may lock here; that is specifically why it is forbidden in Process().
+  PublishTransportCapacity(
+      stream.m_transportWakeup.load(
+          std::memory_order_acquire));
+}
+
 void CPipewireStream::Process(void* userdata)
 {
-  auto& stream = *reinterpret_cast<CPipewireStream*>(userdata);
-  auto& loop = stream.GetCore().GetContext().GetThreadLoop();
+  auto& stream =
+      *reinterpret_cast<CPipewireStream*>(
+          userdata);
 
-  // Block thread loop until there is enough data.
-  // This is allowed since we are running without PW_STREAM_FLAG_RT_PROCESS.
-  stream.m_waiting = stream.m_running;
-  while (stream.m_waiting)
+  if (!stream.m_running.load(
+          std::memory_order_acquire))
   {
-    if (!stream.m_running)
+    return;
+  }
+
+  if (stream.m_realtimeTransport.IsConfigured())
+  {
+    // A6.5_RT_PIPEWIRE_TRANSPORT
+    //
+    // Sole consumer of the preallocated prepared-frame SPSC queue.
+    //
+    // No allocation.
+    // No logging.
+    // No ActiveAE call.
+    // No PipeWire thread-loop lock.
+    // No wait for producer acknowledgement.
+    pw_buffer* buffer =
+        pw_stream_dequeue_buffer(
+            stream.m_stream.get());
+
+    if (!buffer ||
+        !buffer->buffer ||
+        buffer->buffer->n_datas == 0)
     {
-      stream.m_waiting = false;
-      loop.Signal(false);
       return;
     }
 
-    // Wake up AddPackets() and wait for notify from QueueBuffer()
-    loop.Signal(true);
+    spa_data* spaData =
+        &buffer->buffer->datas[0];
+
+    if (!spaData->data ||
+        !spaData->chunk)
+    {
+      pw_stream_queue_buffer(
+          stream.m_stream.get(),
+          buffer);
+
+      return;
+    }
+
+    const uint32_t frameSize =
+        stream.m_realtimeTransport.FrameSize();
+
+    const unsigned int maxFrames =
+        frameSize
+            ? spaData->maxsize /
+                  frameSize
+            : 0;
+
+    const unsigned int requested =
+        buffer->requested
+            ? buffer->requested
+            : maxFrames;
+
+    const unsigned int target =
+        std::min(
+            requested,
+            maxFrames);
+
+    const PipewireTransportRange physicalRange =
+        target
+            ? stream.m_realtimeTransport.ReadExactTracked(
+                  static_cast<uint8_t*>(
+                      spaData->data),
+                  target)
+            : PipewireTransportRange{};
+
+    const unsigned int copied =
+        physicalRange.frames;
+
+    stream.m_rtProcessCallbacks.fetch_add(
+        1,
+        std::memory_order_relaxed);
+
+    spaData->chunk->offset = 0;
+    spaData->chunk->stride = frameSize;
+    spaData->chunk->size =
+        copied * frameSize;
+
+    const int queueResult =
+        pw_stream_queue_buffer(
+            stream.m_stream.get(),
+            buffer);
+
+    if (copied && queueResult >= 0)
+    {
+      // This is the sole physical receipt publication point.
+      stream.m_realtimeTransport.PublishPhysicalSubmission(
+          physicalRange);
+
+      stream.m_rtSubmittedFrames.fetch_add(
+          copied,
+          std::memory_order_relaxed);
+    }
+    else if (target)
+    {
+      stream.m_rtUnderruns.fetch_add(
+          1,
+          std::memory_order_relaxed);
+    }
+
+    // A6.5_RT02A_CAPACITY_EVENT
+    //
+    // One-way producer retry hint only. Physical graph cadence never depends
+    // on ActiveAESink waking in time for this callback.
+    //
+    // IMPORTANT:
+    // CEvent::Set() is forbidden here because Kodi's CEvent implementation
+    // takes ordinary locks and drives a condition variable. PipeWire's loop
+    // event is the RT -> non-RT handoff.
+    stream.m_needsData.store(
+        true,
+        std::memory_order_release);
+
+    if (stream.m_capacityLoop &&
+        stream.m_capacityEvent)
+    {
+      pw_loop_signal_event(
+          stream.m_capacityLoop,
+          stream.m_capacityEvent);
+    }
+
+    return;
   }
+
+  // A6.6_02_PCM_RT_TRANSPORT
+  //
+  // Compatibility fallback for a stream without configured realtime
+  // transport. Normal CAESinkPipewire PCM and passthrough streams no longer
+  // reach this branch.
+  stream.m_needsData.store(
+      true,
+      std::memory_order_release);
+
+  PublishTransportCapacity(
+      stream.m_transportWakeup.load(
+          std::memory_order_acquire));
 }
 
 void CPipewireStream::Drained(void* userdata)

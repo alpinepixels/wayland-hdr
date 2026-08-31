@@ -12,6 +12,7 @@
 #include "cores/IPlayer.h"
 
 #include <atomic>
+#include <cstdint>
 #include <string.h>
 #include <string>
 
@@ -138,6 +139,7 @@ public:
 
 typedef CDVDMsgType<bool> CDVDMsgBool;
 typedef CDVDMsgType<int> CDVDMsgInt;
+typedef CDVDMsgType<uint64_t> CDVDMsgUInt64;
 typedef CDVDMsgType<double> CDVDMsgDouble;
 
 ////////////////////////////////////////////////////////////////////////////////

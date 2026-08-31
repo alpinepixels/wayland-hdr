@@ -9,6 +9,7 @@
 #pragma once
 
 #include "cores/AudioEngine/Interfaces/AEStreamLifecycle.h"
+#include "cores/AudioEngine/Engines/ActiveAE/AudioTransport.h"
 
 #include "cores/AudioEngine/AESinkFactory.h"
 #include "cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.h"
@@ -20,7 +21,10 @@
 #include "utils/ActorProtocol.h"
 
 #include <memory>
+#include <cstdint>
+#include <optional>
 #include <utility>
+#include <vector>
 
 class CAEBitstreamPacker;
 
@@ -47,6 +51,68 @@ struct SinkReply
   bool hasVolume;
 };
 
+enum class SinkTopologyDisposition
+{
+  RECOVERED,
+  TRANSITIONING,
+  FALLBACK,
+};
+
+struct SinkTopologyRequest
+{
+  std::uint64_t transactionId{0};
+};
+
+struct SinkTopologyResult
+{
+  std::uint64_t transactionId{0};
+  SinkTopologyDisposition disposition{SinkTopologyDisposition::FALLBACK};
+  std::string deviceName;
+};
+
+enum class PendingTransportCompletionDisposition
+{
+  NOT_COMPLETED,
+  RETIRED,
+  SINK_FAILED,
+  REVOKED,
+  TOPOLOGY_WAITING,
+  TOPOLOGY_RECOVERED,
+  TOPOLOGY_FAILED,
+};
+
+struct PendingTransportCompletionResult
+{
+  PendingTransportCompletionDisposition disposition{
+      PendingTransportCompletionDisposition::NOT_COMPLETED};
+  bool primaryMessageCompleted{false};
+  bool deferredContinuationStarted{false};
+
+  bool Retired() const
+  {
+    return disposition == PendingTransportCompletionDisposition::RETIRED;
+  }
+
+  bool SinkUsableForNextSample() const
+  {
+    return Retired() ||
+           disposition == PendingTransportCompletionDisposition::TOPOLOGY_RECOVERED;
+  }
+
+  bool TopologyRecovered() const
+  {
+    return disposition == PendingTransportCompletionDisposition::TOPOLOGY_RECOVERED;
+  }
+
+  bool OwnsNextState() const
+  {
+    return disposition == PendingTransportCompletionDisposition::SINK_FAILED ||
+           disposition == PendingTransportCompletionDisposition::REVOKED ||
+           disposition == PendingTransportCompletionDisposition::TOPOLOGY_WAITING ||
+           disposition == PendingTransportCompletionDisposition::TOPOLOGY_FAILED;
+  }
+};
+
 class CSinkControlProtocol : public Protocol
 {
 public:
@@ -65,6 +131,7 @@ public:
     TIMEOUT,
     SETSILENCETIMEOUT,
     SETNOISETYPE,
+    TOPOLOGYCHANGE,
   };
   enum InSignal
   {
@@ -90,6 +157,7 @@ public:
   {
     RETURNSAMPLE,
     ACC,
+    TOPOLOGYRESULT,
   };
 };
 
@@ -113,6 +181,12 @@ public:
   CSinkDataProtocol m_dataPort;
 
 protected:
+  enum class PendingTransportCompletionMode
+  {
+    NORMAL,
+    TOPOLOGY_TRANSITION,
+  };
+
   void OnStartup() override;
   void Process() override;
   void OnExit() override;
@@ -121,8 +195,31 @@ protected:
   void GetDeviceFriendlyName(const std::string& device);
   void OpenSink();
   void ReturnBuffers();
+  void ReturnPendingTransport();
+  PendingTransportCompletionResult CompletePendingTransport(
+      unsigned int delayMs,
+      Message* dispatchOwnedMessage = nullptr,
+      std::string* recoveredDevice = nullptr,
+      PendingTransportCompletionMode mode = PendingTransportCompletionMode::NORMAL);
+  bool RecoverSinkFromGone(std::string& deviceName);
+  void RetireOldSinkDomain();
+  void ReturnTopologyDeferredSample();
+  void ProcessTopologyDeferredSample();
+  bool IsMessageRetained(Message* message) const;
+  void SendTopologyResult(std::uint64_t transactionId,
+                          SinkTopologyDisposition disposition,
+                          const std::string& deviceName = {});
+
+  // A6.5_RT02B2B2_PHYSICAL_RECEIPT_RECONCILIATION
+  //
+  // Actor-side only. Reads the sink's independently published physical cursor
+  // and reconciles it against immutable PREPARED ownership.
+  void ReconcilePreparedPhysicalCursor();
+
+  bool HasPendingTransport() const { return m_pendingTransport.has_value(); }
   void SetSilenceTimer();
   bool NeedIECPacking();
+  void ResetPhysicalCarrierRealizationState();
 
   unsigned int OutputSamples(CSampleBuffer* samples);
   void SwapInit(CSampleBuffer* samples);
@@ -162,6 +259,29 @@ protected:
   std::unique_ptr<CAEBitstreamPacker> m_packer;
   bool m_needIecPack{false};
   bool m_streamNoise;
+
+  // The actor owns this record after it receives SAMPLE and until its exact
+  // physical suffix has been accepted or explicitly cancelled.  The retained
+  // message is the sole path that returns a pooled CSampleBuffer.
+  struct RetainedPendingTransport : PendingAudioTransport
+  {
+    CSampleBuffer* samples{nullptr};
+    Message* message{nullptr};
+    // The idle-state pre-roll may itself be pending. The SAMPLE which caused
+    // that pre-roll is deferred separately: it is not the owner of the
+    // synthetic transport and must be submitted after pre-roll completion.
+    Message* deferredMessage{nullptr};
+    std::vector<uint8_t> packedData;
+    bool iecPacked{false};
+  };
+  std::optional<RetainedPendingTransport> m_pendingTransport;
+  std::optional<std::uint64_t> m_topologyWaitingTransactionId;
+  bool m_topologyOldDomainRetired{false};
+  Message* m_topologyDeferredMessage{nullptr};
+
+  // PREPARED ownership survives CSampleBuffer return until the sink's
+  // physical cursor proves exactly which carrier prefix crossed RT queueing.
+  PreparedAudioSpanLedger m_preparedSpanLedger;
 };
 
 }

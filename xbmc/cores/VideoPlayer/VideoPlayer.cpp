@@ -6505,11 +6505,11 @@ void CVideoPlayer::OnResetDisplay()
   m_VideoPlayerAudio->SendMessage(std::make_shared<CDVDMsg>(CDVDMsg::PLAYER_DISPLAY_RESET), 1);
 }
 
-void CVideoPlayer::OnAudioOutputSettingsChanged()
+void CVideoPlayer::OnAudioOutputSettingsChanged(uint64_t generation)
 {
   if (m_VideoPlayerAudio->IsInited())
     m_VideoPlayerAudio->SendMessage(
-        std::make_shared<CDVDMsg>(CDVDMsg::PLAYER_AUDIO_OUTPUT_CHANGED), 1);
+        std::make_shared<CDVDMsgUInt64>(CDVDMsg::PLAYER_AUDIO_OUTPUT_CHANGED, generation), 1);
 }
 
 void CVideoPlayer::UpdateFileItemStreamDetails(CFileItem& item, UpdateStreamDetails update)

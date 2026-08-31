@@ -17,6 +17,7 @@
 #include "application/ApplicationPowerHandling.h"
 #include "application/ApplicationSkinHandling.h"
 #include "application/ApplicationVolumeHandling.h"
+#include "cores/AudioEngine/Interfaces/AE.h"
 #include "guilib/GUIComponent.h"
 #include "guilib/GUIWindowManager.h"
 #include "settings/Settings.h"
@@ -49,6 +50,7 @@ void CApplicationSettingsHandling::RegisterSettings()
   settingsMgr->RegisterSettingsHandler(this);
 
   settingsMgr->RegisterCallback(this, {CSettings::SETTING_AUDIOOUTPUT_PASSTHROUGH,
+                                       CSettings::SETTING_AUDIOOUTPUT_CONFIG,
                                        CSettings::SETTING_AUDIOOUTPUT_AUDIODEVICE,
                                        CSettings::SETTING_AUDIOOUTPUT_PASSTHROUGHDEVICE,
                                        CSettings::SETTING_AUDIOOUTPUT_AC3PASSTHROUGH,
@@ -56,6 +58,7 @@ void CApplicationSettingsHandling::RegisterSettings()
                                        CSettings::SETTING_AUDIOOUTPUT_DTSPASSTHROUGH,
                                        CSettings::SETTING_AUDIOOUTPUT_TRUEHDPASSTHROUGH,
                                        CSettings::SETTING_AUDIOOUTPUT_DTSHDPASSTHROUGH,
+                                       CSettings::SETTING_AUDIOOUTPUT_DTSHDCOREFALLBACK,
                                        CSettings::SETTING_LOOKANDFEEL_SKIN,
                                        CSettings::SETTING_LOOKANDFEEL_SKINSETTINGS,
                                        CSettings::SETTING_LOOKANDFEEL_FONT,
@@ -142,9 +145,11 @@ void CApplicationSettingsHandling::OnSettingChanged(const std::shared_ptr<const 
   else if (ClassifyPlaybackSettingChange(settingId) ==
            PlaybackSettingChangeAction::REEVALUATE_AUDIO_OUTPUT)
   {
+    const auto activeAE = CServiceBroker::GetActiveAE();
+    const uint64_t generation = activeAE ? activeAE->BeginPassthroughSettingsChange() : 0;
     const auto appPlayer = components.GetComponent<CApplicationPlayer>();
     if (appPlayer)
-      appPlayer->OnAudioOutputSettingsChanged();
+      appPlayer->OnAudioOutputSettingsChanged(generation);
   }
 }
 
@@ -229,13 +234,15 @@ bool CApplicationSettingsHandling::Save(TiXmlNode* settings) const
 PlaybackSettingChangeAction ClassifyPlaybackSettingChange(std::string_view settingId)
 {
   if (settingId == CSettings::SETTING_AUDIOOUTPUT_PASSTHROUGH ||
+      settingId == CSettings::SETTING_AUDIOOUTPUT_CONFIG ||
       settingId == CSettings::SETTING_AUDIOOUTPUT_AUDIODEVICE ||
       settingId == CSettings::SETTING_AUDIOOUTPUT_PASSTHROUGHDEVICE ||
       settingId == CSettings::SETTING_AUDIOOUTPUT_AC3PASSTHROUGH ||
       settingId == CSettings::SETTING_AUDIOOUTPUT_EAC3PASSTHROUGH ||
       settingId == CSettings::SETTING_AUDIOOUTPUT_DTSPASSTHROUGH ||
       settingId == CSettings::SETTING_AUDIOOUTPUT_TRUEHDPASSTHROUGH ||
-      settingId == CSettings::SETTING_AUDIOOUTPUT_DTSHDPASSTHROUGH)
+      settingId == CSettings::SETTING_AUDIOOUTPUT_DTSHDPASSTHROUGH ||
+      settingId == CSettings::SETTING_AUDIOOUTPUT_DTSHDCOREFALLBACK)
     return PlaybackSettingChangeAction::REEVALUATE_AUDIO_OUTPUT;
 
   return PlaybackSettingChangeAction::NONE;

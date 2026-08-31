@@ -8,6 +8,8 @@
 
 #pragma once
 
+#include <cstdint>
+
 #include "cores/AudioEngine/Interfaces/AEStreamLifecycle.h"
 
 #include "ActiveAESink.h"
@@ -92,9 +94,42 @@ struct SinkOutputContract
   bool operator!=(const SinkOutputContract& other) const { return !(*this == other); }
 };
 
+enum class TopologyChangeScope
+{
+  NONE,
+  DEVICE_COUNT,
+  FULL_DEVICE_CHANGE,
+};
+
+TopologyChangeScope MergeTopologyChangeScope(TopologyChangeScope current,
+                                             TopologyChangeScope incoming);
+
+bool ShouldStartTopologyArbitrationForDeviceCount(bool topologyArbitrationActive,
+                                                   bool currentDeviceExists);
+
+std::uint64_t AllocateTopologyArbitrationId(std::uint64_t& nextId);
+
+struct TopologyArbitration
+{
+  std::uint64_t transactionId{0};
+  TopologyChangeScope scope{TopologyChangeScope::NONE};
+  bool probeInFlight{false};
+  bool reprobeRequested{false};
+};
+
+bool IsTopologyResultForArbitration(const TopologyArbitration& arbitration,
+                                    const SinkTopologyResult& result);
+bool NoteTopologyArbitrationEvent(TopologyArbitration& arbitration,
+                                  TopologyChangeScope scope);
+bool ConsumeTopologyTransition(TopologyArbitration& arbitration);
+
 SinkOutputContract MakeSinkOutputContract(const AEAudioFormat& format,
                                           const std::string& device);
 void NormalizeStreamOutputContract(AEAudioFormat& format);
+
+float CalculateStreamWorkingTarget(bool streamResampling,
+                                   bool transcode,
+                                   const AEAudioFormat& encoderFormat);
 
 bool IsRejectedPassthroughContract(
     const std::vector<SinkOutputContract>& rejectedContracts,
@@ -111,6 +146,15 @@ enum class ProvisionalStreamResolution
   ROLLED_BACK,
   ROLLBACK_FAILED,
 };
+
+[[nodiscard]] inline bool TakePendingReconfigure(bool& pending) noexcept
+{
+  if (!pending)
+    return false;
+
+  pending = false;
+  return true;
+}
 
 ProvisionalStreamResolution ResolveProvisionalStream(bool activationSucceeded,
                                                      bool rollbackSucceeded);
@@ -233,11 +277,94 @@ struct MsgStreamFFmpegInfo
 bool ControlMessageReferencesStream(const Message& message, const CActiveAEStream* stream);
 bool DataMessageReferencesStream(const Message& message, const CActiveAEStream* stream);
 
+// A6.6_03A3B1_STATS_TIMELINE
+//
+// CEngineStats owns presentation authority while the exact downstream
+// physical-projection representation remains defined in AudioTransport.h.
+enum class AudioPresentationProjection : std::uint8_t;
+struct PhysicalAudioReceipt;
+class PostPhysicalPresentationTimeline;
+
 class CEngineStats
 {
 public:
+  // A6_C1_PRESENTATION_FRONTIER
+  //
+  // A backend-qualified MEDIA tail.
+  //
+  // acceptedEndPtsMs is the logical media PTS at the end of the
+  // physically accepted IEC-carrier prefix.
+  //
+  // physicalDelay is copied at the same post-backend observation and
+  // continues to decay using AEDelayStatus::GetDelay().
+  struct AudioPresentationFrontier
+  {
+    bool valid{false};
+
+    std::uint64_t streamId{0};
+    std::uint64_t generation{0};
+    std::uint64_t sequence{0};
+
+    double acceptedEndPtsMs{0.0};
+    AEDelayStatus physicalDelay{};
+
+    // A6.6_03A3B1_STATS_TIMELINE
+    AudioPresentationProjection projection{};
+
+    // Filled by the 03A3B3 frontier-read cutover.
+    // Until then existing frontier behavior remains unchanged.
+    double presentationHeadPtsMs{0.0};
+
+    unsigned int acceptedCarrierFrames{0};
+    unsigned int totalCarrierFrames{0};
+    unsigned int carrierRate{0};
+
+    double sourceDurationMs{0.0};
+  };
+
   void Reset(unsigned int sampleRate, bool pcm);
   void InvalidateSink();
+
+  // A6_DELAY_STATUS_VALIDITY
+  void InvalidateSinkDelay();
+
+  // Retire the dynamic physical facts of a replaced sink incarnation while
+  // preserving any receiver-owned discard barrier already in effect.
+  void RetirePhysicalSinkDomain();
+
+  // A6_C1_PRESENTATION_FRONTIER_API
+  //
+  // Non-media physical output contaminates the MEDIA timeline mapping.
+  // Subsequent MEDIA carrier duration is observed until FIFO geometry
+  // proves the contaminant is behind the presentation head.
+  //
+  // A discontinuity waits for the receiver-owned physical DISCARD before
+  // allowing a new frontier to become authoritative.
+  void ConfirmAudioPresentationDiscard(bool discarded);
+
+  void ObserveAudioPresentationNonMedia();
+
+  void ObserveAudioPresentationPhysicalProgress(
+      double acceptedDurationMs,
+      const AEDelayStatus& physicalDelay);
+
+  // A6.6_03A3B1_STATS_TIMELINE
+  bool ObserveAudioPresentationPhysicalReceipt(
+      const PhysicalAudioReceipt& receipt);
+
+  void ClearAudioPresentationPhysicalHistory();
+
+  bool PublishAudioPresentationFrontier(
+      const AudioPresentationFrontier& frontier);
+
+  bool GetAudioPresentationFrontier(
+      AudioPresentationFrontier& frontier);
+
+  // Retire sink-buffer accounting for a carrier which was destroyed by an
+  // out-of-band sink-domain transition. This intentionally does not publish
+  // timing or presentation authority.
+  void RetireSinkSamples(int samples);
+
   void UpdateSinkDelay(const AEDelayStatus& status, int samples);
   void AddSamples(int samples, const std::list<CActiveAEStream*>& streams);
   void GetDelay(AEDelayStatus& status);
@@ -257,12 +384,35 @@ public:
   void SetSinkNeedIec(bool needIEC) { m_sinkNeedIecPack = needIEC; }
   bool IsSuspended();
   AEAudioFormat GetCurrentSinkFormat();
+
+private:
+  // Caller holds m_lock.
+  void ClearAudioPresentationPhysicalHistoryLocked();
+
 protected:
   float m_sinkCacheTotal;
   float m_sinkLatency;
   int m_bufferedSamples;
   unsigned int m_sinkSampleRate;
   AEDelayStatus m_sinkDelay;
+
+  // A6_C1_PRESENTATION_FRONTIER_STATE
+  AudioPresentationFrontier m_audioPresentationFrontier{};
+
+  // A6.6_03A3B1_STATS_TIMELINE
+  //
+  // Retained downstream-of-PHYSICAL presentation history.
+  std::shared_ptr<PostPhysicalPresentationTimeline>
+      m_audioPresentationTimeline;
+
+  bool m_audioPresentationContaminated{false};
+
+  double m_audioPresentationPhysicalAfterContaminationMs{0.0};
+
+  // Set synchronously by discontinuity invalidation and cleared only
+  // after receiver-owned sink DISCARD reports success.
+  bool m_audioPresentationAwaitingDiscard{false};
+
   bool m_suspended;
   AEAudioFormat m_sinkFormat;
   bool m_sinkAvailable{false};
@@ -298,6 +448,7 @@ public:
   bool Resume() override;
   bool IsSuspended() override;
   void OnSettingsChange();
+  uint64_t BeginPassthroughSettingsChange() override;
 
   float GetVolume() override;
   void SetVolume(const float volume) override;
@@ -320,6 +471,7 @@ public:
 
   void EnumerateOutputDevices(AEDeviceList &devices, bool passthrough) override;
   bool SupportsRaw(AEAudioFormat &format) override;
+  AERawCapability GetRawCapability(AEAudioFormat& format) override;
   bool SupportsSilenceTimeout() override;
   bool UsesDtsCoreFallback() override;
   bool HasStereoAudioChannelCount() override;
@@ -371,8 +523,8 @@ protected:
   void UnconfigureSink();
   void Dispose();
   void LoadSettings();
-  void InvalidatePassthroughCapability();
-  void PublishPassthroughCapability();
+  uint64_t InvalidatePassthroughCapability();
+  void PublishPassthroughCapability(uint64_t requestedGeneration);
   void RejectPassthroughContract(const SinkOutputContract& contract);
   void ValidateOutputDevices(bool saveChanges);
   bool NeedReconfigureBuffers();
@@ -402,6 +554,10 @@ protected:
   void DiscardSound(CActiveAESound *sound);
   void ChangeResamplers();
   void ConfigureDemandDrivenBuffering();
+  void StartTopologyArbitration(TopologyChangeScope scope);
+  void SendTopologyProbe(std::uint64_t transactionId, const char* trigger);
+  void HandleTopologyResult(const SinkTopologyResult& result);
+  void FallbackTopologyChange(TopologyChangeScope scope);
 
   bool RunStages();
   bool HasWork();
@@ -426,7 +582,10 @@ protected:
   XbmcThreads::EndTime<> m_extDrainTimer;
   std::chrono::milliseconds m_extKeepConfig;
   bool m_extDeferData;
+  bool m_reconfigurePending{false};
   std::queue<time_t> m_extLastDeviceChange;
+  std::optional<TopologyArbitration> m_topologyArbitration;
+  std::uint64_t m_nextTopologyArbitrationId{1};
   bool m_extSuspended = false;
   bool m_isWinSysReg = false;
 
@@ -448,6 +607,7 @@ protected:
   AudioSettings m_passthroughCapabilitySettings;
   bool m_passthroughCapabilityCurrent{false};
   uint64_t m_passthroughCapabilityGeneration{0};
+  uint64_t m_passthroughCapabilityPublishedGeneration{0};
   std::vector<SinkOutputContract> m_rejectedPassthroughContracts;
   CEngineStats m_stats;
   IAEEncoder *m_encoder;

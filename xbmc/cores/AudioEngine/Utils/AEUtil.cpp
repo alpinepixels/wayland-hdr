@@ -26,6 +26,14 @@ void AEDelayStatus::SetDelay(double d)
   tick = CurrentHostCounter();
 }
 
+// A6_DELAY_STATUS_VALIDITY
+void AEDelayStatus::Invalidate()
+{
+  delay = 0.0;
+  maxcorrection = 0.0;
+  tick = 0;
+}
+
 double AEDelayStatus::GetDelay() const
 {
   double d = 0;

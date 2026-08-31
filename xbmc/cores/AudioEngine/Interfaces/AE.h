@@ -36,6 +36,26 @@ class IAudioCallback;
 class IAEClockCallback;
 class CAEStreamInfo;
 
+enum class AERawCapabilityState
+{
+  NON_CURRENT,
+  CURRENT_UNSUPPORTED,
+  CURRENT_SUPPORTED,
+};
+
+struct AERawCapability
+{
+  AERawCapabilityState state{AERawCapabilityState::CURRENT_UNSUPPORTED};
+  uint64_t generation{0};
+};
+
+[[nodiscard]] constexpr bool IsAERawCapabilityAuthoritative(
+    const AERawCapability& capability, uint64_t requestedGeneration) noexcept
+{
+  return capability.state != AERawCapabilityState::NON_CURRENT &&
+         capability.generation >= requestedGeneration;
+}
+
 namespace ADDON
 {
 struct Interface_AudioEngine;
@@ -200,6 +220,17 @@ public:
    * \param passthrough True if only passthrough devices are wanted
    */
   virtual void EnumerateOutputDevices(AEDeviceList &devices, bool passthrough) = 0;
+
+  /*! Establish a generation-qualified passthrough settings transaction. */
+  virtual uint64_t BeginPassthroughSettingsChange() { return 0; }
+
+  /*! Return raw capability together with its published settings generation. */
+  virtual AERawCapability GetRawCapability(AEAudioFormat& format)
+  {
+    return {SupportsRaw(format) ? AERawCapabilityState::CURRENT_SUPPORTED
+                                : AERawCapabilityState::CURRENT_UNSUPPORTED,
+            0};
+  }
 
   /*!
    * \brief Returns true if the AudioEngine supports AE_FMT_RAW streams for use with formats such as IEC61937

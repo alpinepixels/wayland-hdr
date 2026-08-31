@@ -9,6 +9,7 @@
 #include "ServiceBroker.h"
 #include "application/ApplicationSettingsHandling.h"
 #include "cores/IPlayerCallback.h"
+#include "cores/AudioEngine/Interfaces/AE.h"
 #include "cores/VideoPlayer/VideoPlayer.h"
 #include "jobs/JobManager.h"
 #include "settings/Settings.h"
@@ -57,9 +58,21 @@ TEST(TestVideoPlayerAudioOutputSettings, PassthroughContractChangesAreAudioOnly)
 {
   EXPECT_EQ(ClassifyPlaybackSettingChange(CSettings::SETTING_AUDIOOUTPUT_PASSTHROUGH),
             PlaybackSettingChangeAction::REEVALUATE_AUDIO_OUTPUT);
+  EXPECT_EQ(ClassifyPlaybackSettingChange(CSettings::SETTING_AUDIOOUTPUT_CONFIG),
+            PlaybackSettingChangeAction::REEVALUATE_AUDIO_OUTPUT);
   EXPECT_EQ(ClassifyPlaybackSettingChange(CSettings::SETTING_AUDIOOUTPUT_PASSTHROUGHDEVICE),
             PlaybackSettingChangeAction::REEVALUATE_AUDIO_OUTPUT);
+  EXPECT_EQ(ClassifyPlaybackSettingChange(CSettings::SETTING_AUDIOOUTPUT_AC3PASSTHROUGH),
+            PlaybackSettingChangeAction::REEVALUATE_AUDIO_OUTPUT);
   EXPECT_EQ(ClassifyPlaybackSettingChange(CSettings::SETTING_AUDIOOUTPUT_EAC3PASSTHROUGH),
+            PlaybackSettingChangeAction::REEVALUATE_AUDIO_OUTPUT);
+  EXPECT_EQ(ClassifyPlaybackSettingChange(CSettings::SETTING_AUDIOOUTPUT_DTSPASSTHROUGH),
+            PlaybackSettingChangeAction::REEVALUATE_AUDIO_OUTPUT);
+  EXPECT_EQ(ClassifyPlaybackSettingChange(CSettings::SETTING_AUDIOOUTPUT_TRUEHDPASSTHROUGH),
+            PlaybackSettingChangeAction::REEVALUATE_AUDIO_OUTPUT);
+  EXPECT_EQ(ClassifyPlaybackSettingChange(CSettings::SETTING_AUDIOOUTPUT_DTSHDPASSTHROUGH),
+            PlaybackSettingChangeAction::REEVALUATE_AUDIO_OUTPUT);
+  EXPECT_EQ(ClassifyPlaybackSettingChange(CSettings::SETTING_AUDIOOUTPUT_DTSHDCOREFALLBACK),
             PlaybackSettingChangeAction::REEVALUATE_AUDIO_OUTPUT);
 }
 
@@ -67,6 +80,24 @@ TEST(TestVideoPlayerAudioOutputSettings, VideoAndSeekSettingsDoNotUseAudioOnlyRo
 {
   EXPECT_EQ(ClassifyPlaybackSettingChange(CSettings::SETTING_VIDEOPLAYER_USEDISPLAYASCLOCK),
             PlaybackSettingChangeAction::NONE);
+}
+
+TEST(TestVideoPlayerAudioOutputSettings, CapabilityMustBeCurrentForRequestedGeneration)
+{
+  EXPECT_FALSE(IsAERawCapabilityAuthoritative(
+      {AERawCapabilityState::NON_CURRENT, 5}, 5));
+  EXPECT_FALSE(IsAERawCapabilityAuthoritative(
+      {AERawCapabilityState::CURRENT_UNSUPPORTED, 4}, 5));
+  EXPECT_TRUE(IsAERawCapabilityAuthoritative(
+      {AERawCapabilityState::CURRENT_UNSUPPORTED, 5}, 5));
+  EXPECT_TRUE(IsAERawCapabilityAuthoritative(
+      {AERawCapabilityState::CURRENT_SUPPORTED, 6}, 5));
+
+  // A later request supersedes an otherwise current older publication.
+  EXPECT_FALSE(IsAERawCapabilityAuthoritative(
+      {AERawCapabilityState::CURRENT_SUPPORTED, 5}, 6));
+  EXPECT_TRUE(IsAERawCapabilityAuthoritative(
+      {AERawCapabilityState::CURRENT_UNSUPPORTED, 6}, 6));
 }
 
 TEST_F(TestVideoPlayer, GetPreviousBookmark)

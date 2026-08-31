@@ -23,6 +23,14 @@
 using namespace KODI;
 using namespace PIPEWIRE;
 
+bool PIPEWIRE::HasIEC958CodecCapabilityChanged(
+    bool codecsPreviouslyPublished,
+    const std::set<spa_audio_iec958_codec>& codecsOld,
+    const std::set<spa_audio_iec958_codec>& codecsCurrent)
+{
+  return !codecsPreviouslyPublished || codecsOld != codecsCurrent;
+}
+
 CPipewireNode::CPipewireNode(CPipewireRegistry& registry, uint32_t id, const char* type)
   : CPipewireProxy(registry, id, type, PW_VERSION_NODE), m_nodeEvents(CreateNodeEvents())
 {
@@ -164,10 +172,13 @@ bool CPipewireNode::Parse(uint32_t type, void* body, uint32_t size)
               }
               case SPA_FORMAT_AUDIO_iec958Codec:
               {
+                const bool codecsPreviouslyPublished = m_iec958CodecsPublished;
+                m_iec958CodecsPublished = true;
                 auto iec958CodecsOld = std::move(m_iec958Codecs);
                 m_iec958Codecs = ParseArray<spa_audio_iec958_codec>(
                     prop->value.type, SPA_POD_CONTENTS(spa_pod_prop, prop), prop->value.size);
-                changed |= m_iec958Codecs != iec958CodecsOld;
+                changed |= HasIEC958CodecCapabilityChanged(
+                    codecsPreviouslyPublished, iec958CodecsOld, m_iec958Codecs);
                 break;
               }
               default:

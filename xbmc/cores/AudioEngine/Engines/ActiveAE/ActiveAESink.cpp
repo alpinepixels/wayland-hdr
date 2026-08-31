@@ -9,6 +9,7 @@
 #include "ActiveAESink.h"
 
 #include "ActiveAE.h"
+#include "AudioDiagnostics.h"
 #include "cores/AudioEngine/AEResampleFactory.h"
 #include "cores/AudioEngine/Utils/AEBitstreamPacker.h"
 #include "cores/AudioEngine/Utils/AEStreamInfo.h"
@@ -52,9 +53,20 @@ void CActiveAESink::Start()
 
 void CActiveAESink::Dispose()
 {
+  // A6.11: revoke retained transport and discard the receiver-owned physical
+  // queue before joining the actor. This is a control transition, never EOF
+  // drain, and bounded PipeWire transport cannot hold it behind capacity.
+  if (IsRunning())
+  {
+    Message* reply = nullptr;
+    if (m_controlPort.SendOutMessageSync(CSinkControlProtocol::FLUSH, &reply, 1s))
+      reply->Release();
+  }
+
   m_bStop = true;
   m_outMsgEvent.Set();
   StopThread();
+  ReturnPendingTransport();
   m_controlPort.Purge();
   m_dataPort.Purge();
 
@@ -205,6 +217,16 @@ bool CActiveAESink::NeedIECPacking()
   return true;
 }
 
+void CActiveAESink::ResetPhysicalCarrierRealizationState()
+{
+  if (m_needIecPack)
+    m_packer = std::make_unique<CAEBitstreamPacker>();
+  else
+    m_packer.reset();
+
+  m_swapState = CHECK_SWAP;
+}
+
 bool CActiveAESink::DeviceExist(std::string driver, const std::string& device)
 {
   std::unique_lock lock(m_sinkInfoLock);
@@ -248,6 +270,59 @@ int SINK_parentStates[] = {
 
 void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
 {
+  // A6.5_RT02B2B2_PHYSICAL_RECEIPT_RECONCILIATION
+  //
+  // Physical progress is observed on the actor side before the next state
+  // transition. This never runs in PipeWire Process().
+  ReconcilePreparedPhysicalCursor();
+
+  if (port == &m_dataPort && signal == CSinkDataProtocol::SAMPLE &&
+      m_topologyWaitingTransactionId)
+  {
+    if (!m_topologyDeferredMessage)
+    {
+      m_topologyDeferredMessage = msg;
+      CLog::Log(LOGDEBUG,
+                "AUDIOTOPOLOGY sample deferred while transaction={} awaits successor",
+                *m_topologyWaitingTransactionId);
+      return;
+    }
+
+    // Keep the convergence boundary bounded. A second SAMPLE cannot enter a
+    // dead sink and is returned immediately; the first deferred SAMPLE remains
+    // owned until the topology transaction succeeds or is cancelled.
+    CSampleBuffer* samples = *((CSampleBuffer**)msg->data);
+    msg->Reply(CSinkDataProtocol::RETURNSAMPLE, &samples, sizeof(CSampleBuffer*));
+    return;
+  }
+
+  if (port == nullptr && m_pendingTransport && m_pendingTransport->IsRetryable())
+  {
+    // A6.5_ASYNC_COMPLETION_CONTINUATION
+    //
+    // A retained physical suffix completes outside the original SAMPLE actor
+    // turn. Preserve the delay returned by the final bounded backend attempt
+    // so terminal completion can execute the same continuation that the
+    // synchronous SAMPLE path would have executed.
+    const unsigned int delay = OutputSamples(nullptr);
+
+    if (m_pendingTransport && m_pendingTransport->IsTerminal())
+      // Asynchronous retained-suffix completion consumes the result through
+      // its side effects; the actor is not deciding a caller continuation here.
+      static_cast<void>(CompletePendingTransport(delay, msg));
+
+    return;
+  }
+
+  // Once the old physical sink domain has been retired, topology convergence
+  // is event-driven. In particular, an ordinary playback timeout must not
+  // create synthetic transport against the dead/transitioning sink.
+  if (port == nullptr && signal == CSinkControlProtocol::TIMEOUT &&
+      m_topologyWaitingTransactionId)
+  {
+    return;
+  }
+
   for (int state = m_state; ; state = SINK_parentStates[state])
   {
     switch (state)
@@ -405,9 +480,104 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
           return;
 
         case CSinkControlProtocol::FLUSH:
+        {
+          // A6_PHYSICAL_DISCARD
+          //
+          // FLUSH means obsolete presentation, not natural completion.
           ReturnBuffers();
+
+          // A6_DELAY_STATUS_VALIDITY
+          //
+          // Any FLUSH invalidates physical timing authority even when this
+          // control path was reached outside single-stream SFlushStream.
+          //
+          // A FLUSH can also arrive before CONFIGURE has bound CEngineStats.
+          // In that lifecycle state there is no published sink timing to
+          // invalidate. Never dereference the intentionally-null m_stats.
+          if (m_stats)
+          {
+            m_stats->InvalidateSinkDelay();
+          }
+          else
+          {
+            CLog::Log(
+                LOGDEBUG,
+                "AUDIOFRONTIER timing-invalidate-skipped "
+                "reason=no-stats lifecycle=pre-configure");
+          }
+
+          bool discarded = true;
+
+          bool beforeValid = false;
+          bool afterValid = false;
+
+          double beforeDelayMs = 0.0;
+          double afterDelayMs = 0.0;
+
+          const char* sinkName = "none";
+
+          if (m_sink)
+          {
+            sinkName = m_sink->GetName();
+
+            AEDelayStatus beforeStatus;
+            m_sink->GetDelay(beforeStatus);
+
+            beforeValid =
+                beforeStatus.IsValid();
+
+            if (beforeValid)
+            {
+              beforeDelayMs =
+                  beforeStatus.GetDelay() *
+                  1000.0;
+            }
+
+            discarded =
+                m_sink->Discard();
+
+            // PipeWire discard advances the physical receipt epoch. Reconcile
+            // immediately so obsolete PREPARED ownership cannot survive into
+            // the next generation.
+            ReconcilePreparedPhysicalCursor();
+
+            AEDelayStatus afterStatus;
+            m_sink->GetDelay(afterStatus);
+
+            afterValid =
+                afterStatus.IsValid();
+
+            if (afterValid)
+            {
+              afterDelayMs =
+                  afterStatus.GetDelay() *
+                  1000.0;
+            }
+          }
+
+          // A6_C1_FRONTIER_DISCARD_BARRIER
+          //
+          // SFlushStream revoked the logical generation first.  Only this
+          // receiver-owned physical completion may reopen frontier
+          // acquisition for the new generation.
+          if (m_stats)
+            m_stats->ConfirmAudioPresentationDiscard(discarded);
+
+          CLog::Log(
+              LOGDEBUG,
+              "AUDIOFRONTIER physical-discard sink={} result={} "
+              "beforeValid={} beforeDelayMs={:.6f} "
+              "afterValid={} afterDelayMs={:.6f}",
+              sinkName,
+              discarded,
+              beforeValid,
+              beforeDelayMs,
+              afterValid,
+              afterDelayMs);
+
           msg->Reply(CSinkControlProtocol::ACC);
           return;
+        }
 
         case CSinkControlProtocol::APPFOCUSED:
           m_extAppFocused = *(bool*)msg->data;
@@ -426,6 +596,101 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
         case CSinkControlProtocol::SETNOISETYPE:
           m_streamNoise = *(bool*)msg->data;
           return;
+
+        case CSinkControlProtocol::TOPOLOGYCHANGE:
+        {
+          auto* payload =
+              static_cast<CPayloadWrap<SinkTopologyRequest>*>(msg->payloadObj.get());
+          const auto* request = payload ? payload->GetPlayload() : nullptr;
+          const std::uint64_t transactionId = request ? request->transactionId : 0;
+
+          const AESinkTopologyStatus topology =
+              m_sink ? m_sink->ProbeTopology() : AESinkTopologyStatus::NOT_APPLICABLE;
+          if (topology == AESinkTopologyStatus::TRANSITIONING)
+          {
+            if (!m_topologyWaitingTransactionId)
+            {
+              m_topologyWaitingTransactionId = transactionId;
+              if (m_pendingTransport)
+              {
+                m_pendingTransport->RequestTopologyRecovery();
+                // The topology handler owns this completion disposition: this
+                // path must retire the old domain and enter topology waiting.
+                static_cast<void>(CompletePendingTransport(
+                    0, nullptr, nullptr, PendingTransportCompletionMode::TOPOLOGY_TRANSITION));
+              }
+              else
+              {
+                RetireOldSinkDomain();
+              }
+              m_topologyOldDomainRetired = true;
+              CLog::Log(LOGDEBUG,
+                        "AUDIOTOPOLOGY sink transaction={} old-domain-retired waiting=true",
+                        transactionId);
+            }
+            SendTopologyResult(transactionId, SinkTopologyDisposition::TRANSITIONING);
+            return;
+          }
+
+          if (topology != AESinkTopologyStatus::REPLACED)
+          {
+            SendTopologyResult(transactionId, SinkTopologyDisposition::FALLBACK);
+            return;
+          }
+
+          if (m_topologyWaitingTransactionId)
+          {
+            if (*m_topologyWaitingTransactionId != transactionId)
+            {
+              SendTopologyResult(transactionId, SinkTopologyDisposition::FALLBACK);
+              return;
+            }
+
+            std::string successorDevice;
+            if (RecoverSinkFromGone(successorDevice))
+            {
+              m_topologyWaitingTransactionId.reset();
+              ProcessTopologyDeferredSample();
+              SendTopologyResult(transactionId, SinkTopologyDisposition::RECOVERED,
+                                 successorDevice);
+            }
+            else
+            {
+              ReturnTopologyDeferredSample();
+              SendTopologyResult(transactionId, SinkTopologyDisposition::FALLBACK);
+            }
+            return;
+          }
+
+          if (m_pendingTransport)
+          {
+            // Topology replacement invalidates every old-domain pending
+            // carrier, including a terminal synthetic owner which has not
+            // yet passed through completion.
+            m_pendingTransport->RequestTopologyRecovery();
+
+            if (m_pendingTransport->IsTerminal())
+            {
+              std::string successorDevice;
+              const auto completion =
+                  CompletePendingTransport(0, nullptr, &successorDevice);
+              if (completion.TopologyRecovered())
+                SendTopologyResult(transactionId, SinkTopologyDisposition::RECOVERED,
+                                   successorDevice);
+              else
+                SendTopologyResult(transactionId, SinkTopologyDisposition::FALLBACK);
+            }
+            return;
+          }
+
+          std::string successorDevice;
+          if (RecoverSinkFromGone(successorDevice))
+            SendTopologyResult(transactionId, SinkTopologyDisposition::RECOVERED,
+                               successorDevice);
+          else
+            SendTopologyResult(transactionId, SinkTopologyDisposition::FALLBACK);
+          return;
+        }
 
         default:
           break;
@@ -530,6 +795,91 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
           unsigned int delay;
           samples = *((CSampleBuffer**)msg->data);
           delay = OutputSamples(samples);
+          if (m_pendingTransport && !m_pendingTransport->IsTerminal())
+          {
+            // A data SAMPLE can be the message which follows a pending
+            // synthetic idle pre-roll. It is not owned by that pre-roll:
+            // retain it separately and submit its exact MEDIA payload only
+            // after the synthetic transport has terminated.
+            if (m_pendingTransport->samples == samples)
+              m_pendingTransport->message = msg;
+            else
+            {
+              if (m_pendingTransport->deferredMessage &&
+                  m_pendingTransport->deferredMessage != msg)
+              {
+                CLog::Log(LOGERROR,
+                          "AUDIOTRANSPORT invariant: deferred SAMPLE capacity exceeded");
+                msg->Reply(CSinkDataProtocol::RETURNSAMPLE, &samples,
+                           sizeof(CSampleBuffer*));
+                return;
+              }
+              m_pendingTransport->deferredMessage = msg;
+            }
+            m_state = S_TOP_CONFIGURED_PLAY;
+            m_extTimeout = 0ms;
+            return;
+          }
+          if (m_pendingTransport)
+          {
+            const bool callerOwnsPending = m_pendingTransport->samples == samples;
+            if (m_pendingTransport->IsTerminal())
+            {
+              if (callerOwnsPending)
+              {
+                m_pendingTransport->message = msg;
+                // The current dispatcher owns msg; completion only replies it.
+                static_cast<void>(CompletePendingTransport(delay, msg));
+              }
+              else
+              {
+                // The terminal pending carrier is a different owner (most
+                // commonly synthetic pre-roll). It must be completed without
+                // attaching the caller's SAMPLE message to it. Replay the
+                // exact caller message only after that foreign owner is gone.
+                const auto completion = CompletePendingTransport(delay);
+                if (completion.deferredContinuationStarted)
+                {
+                  if (m_pendingTransport)
+                  {
+                    if (m_pendingTransport->deferredMessage)
+                    {
+                      CLog::Log(LOGERROR,
+                                "AUDIOTRANSPORT invariant: deferred SAMPLE capacity exceeded");
+                      msg->Reply(CSinkDataProtocol::RETURNSAMPLE, &samples,
+                                 sizeof(CSampleBuffer*));
+                    }
+                    else
+                    {
+                      m_pendingTransport->deferredMessage = msg;
+                      m_state = S_TOP_CONFIGURED_PLAY;
+                      m_extTimeout = 0ms;
+                      return;
+                    }
+                  }
+                  else
+                  {
+                    m_state = S_TOP_CONFIGURED_PLAY;
+                    m_extTimeout = 0ms;
+                    m_bStateMachineSelfTrigger = true;
+                  }
+                }
+                else if (completion.SinkUsableForNextSample() &&
+                         !completion.OwnsNextState())
+                {
+                  m_state = S_TOP_CONFIGURED_PLAY;
+                  m_extTimeout = 0ms;
+                  m_bStateMachineSelfTrigger = true;
+                }
+                else
+                {
+                  msg->Reply(CSinkDataProtocol::RETURNSAMPLE, &samples,
+                             sizeof(CSampleBuffer*));
+                }
+              }
+              return;
+            }
+          }
           msg->Reply(CSinkDataProtocol::RETURNSAMPLE, &samples, sizeof(CSampleBuffer*));
           if (m_extError)
           {
@@ -578,6 +928,40 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
           if (!m_extError)
           {
             OutputSamples(&m_sampleOfSilence);
+
+            // A6.5_PRE_ROLL_OWNERSHIP
+            //
+            // The SAMPLE which caused a suspended sink to reopen is not owned
+            // by the synthetic pre-roll. If that pre-roll still owns physical
+            // transport, retain the exact caller message behind it and replay
+            // it only after the synthetic owner reaches a terminal state.
+            //
+            // If the synthetic pre-roll completed synchronously, retire that
+            // terminal owner before self-triggering this same SAMPLE. Leaving
+            // a terminal synthetic m_pendingTransport installed would cause
+            // OutputSamples() to reuse it and reply to the real SAMPLE without
+            // ever physically submitting the real payload.
+            if (m_pendingTransport && !m_pendingTransport->IsTerminal())
+            {
+              if (m_pendingTransport->deferredMessage &&
+                  m_pendingTransport->deferredMessage != msg)
+              {
+                CLog::Log(LOGERROR,
+                          "AUDIOTRANSPORT invariant: deferred SAMPLE capacity exceeded");
+                CSampleBuffer* samples = *((CSampleBuffer**)msg->data);
+                msg->Reply(CSinkDataProtocol::RETURNSAMPLE, &samples,
+                           sizeof(CSampleBuffer*));
+                return;
+              }
+              m_pendingTransport->deferredMessage = msg;
+              m_state = S_TOP_CONFIGURED_PLAY;
+              m_extTimeout = 0ms;
+              return;
+            }
+
+            if (m_pendingTransport)
+              m_pendingTransport.reset();
+
             m_state = S_TOP_CONFIGURED_PLAY;
             m_extTimeout = 0ms;
             m_bStateMachineSelfTrigger = true;
@@ -614,6 +998,39 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
         {
         case CSinkDataProtocol::SAMPLE:
           OutputSamples(&m_sampleOfSilence);
+
+          // A6.5_PRE_ROLL_OWNERSHIP
+          //
+          // A pending synthetic pre-roll owns only itself. Preserve the exact
+          // SAMPLE which arrived behind it and replay that SAMPLE after
+          // CompletePendingTransport() retires the synthetic owner. Do not
+          // self-trigger a real SAMPLE through an outstanding pre-roll: that
+          // would either retry without fresh capacity or let a just-completed
+          // synthetic owner consume the real SAMPLE's reply path.
+          if (m_pendingTransport && !m_pendingTransport->IsTerminal())
+          {
+            if (m_pendingTransport->deferredMessage &&
+                m_pendingTransport->deferredMessage != msg)
+            {
+              CLog::Log(LOGERROR,
+                        "AUDIOTRANSPORT invariant: deferred SAMPLE capacity exceeded");
+              CSampleBuffer* samples = *((CSampleBuffer**)msg->data);
+              msg->Reply(CSinkDataProtocol::RETURNSAMPLE, &samples,
+                         sizeof(CSampleBuffer*));
+              return;
+            }
+            m_pendingTransport->deferredMessage = msg;
+            m_state = S_TOP_CONFIGURED_PLAY;
+            m_extTimeout = 0ms;
+            return;
+          }
+
+          // A synchronously accepted idle pre-roll owns no caller message.
+          // Retire it before replaying this same SAMPLE through the configured
+          // state, where its real payload is submitted for itself.
+          if (m_pendingTransport)
+            m_pendingTransport.reset();
+
           m_state = S_TOP_CONFIGURED_PLAY;
           m_extTimeout = 0ms;
           m_bStateMachineSelfTrigger = true;
@@ -671,17 +1088,51 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
         switch (signal)
         {
         case CSinkControlProtocol::TIMEOUT:
-          OutputSamples(&m_sampleOfSilence);
+        {
+          const unsigned int delay =
+              OutputSamples(&m_sampleOfSilence);
+
+          // A6.5_TERMINAL_PENDING_INVARIANT
+          //
+          // A synchronously completed synthetic carrier must not remain
+          // installed in m_pendingTransport: Process() intentionally gates
+          // the data port while any retained owner exists.
+          if (m_pendingTransport &&
+              m_pendingTransport->IsTerminal())
+          {
+            // This timeout owns no SAMPLE caller continuation; consume the
+            // semantic result for its sink-side effects only.
+            static_cast<void>(CompletePendingTransport(delay, msg));
+            return;
+          }
+
           if (m_extError)
           {
-            m_sink->Deinitialize();
-            m_sink.reset();
+            if (m_sink)
+            {
+              m_sink->Deinitialize();
+              m_sink.reset();
+            }
+
             m_state = S_TOP_CONFIGURED_SUSPEND;
+            m_extTimeout = 0ms;
+            return;
           }
-          else
+
+          // A nonterminal synthetic operation remains the sole physical owner
+          // and will be completed by the generic capacity-wake path.
+          if (m_pendingTransport)
+          {
             m_state = S_TOP_CONFIGURED_PLAY;
+            m_extTimeout = 0ms;
+            return;
+          }
+
+          m_state = S_TOP_CONFIGURED_PLAY;
           m_extTimeout = 0ms;
           return;
+        }
+
         default:
           break;
         }
@@ -736,7 +1187,7 @@ void CActiveAESink::Process()
       port = &m_controlPort;
     }
     // check data port
-    else if (m_dataPort.ReceiveOutMessage(&msg))
+    else if (!m_pendingTransport && m_dataPort.ReceiveOutMessage(&msg))
     {
       gotMsg = true;
       port = &m_dataPort;
@@ -745,7 +1196,8 @@ void CActiveAESink::Process()
     if (gotMsg)
     {
       StateMachine(msg->signal, port, msg);
-      if (!m_bStateMachineSelfTrigger)
+      if (!m_bStateMachineSelfTrigger &&
+          !IsMessageRetained(msg))
       {
         msg->Release();
         msg = nullptr;
@@ -753,10 +1205,50 @@ void CActiveAESink::Process()
       continue;
     }
 
-    // wait for message
-    else if (m_outMsgEvent.Wait(m_extTimeout))
+    // A retained suffix is dormant until a control or fresh PipeWire capacity
+    // event arrives. Topology convergence is likewise event-driven, but must
+    // not retry the old sink domain or create synthetic timeout transport.
+    const bool eventOnlyWait =
+        m_topologyWaitingTransactionId.has_value() ||
+        (m_pendingTransport && m_pendingTransport->IsRetryable());
+    if (eventOnlyWait ? m_outMsgEvent.Wait() : m_outMsgEvent.Wait(m_extTimeout))
     {
-      m_extTimeout = timer.GetTimeLeft();
+      // A6.5_RT02B2B2_PHYSICAL_RECEIPT_RECONCILIATION
+      //
+      // PipeWire can physically queue an already-PREPARED carrier after the
+      // caller's CSampleBuffer has been returned. Capacity/event wake therefore
+      // remains a receipt-observation point even with no retained suffix.
+      ReconcilePreparedPhysicalCursor();
+
+      // A control message may have arrived between the port checks above and
+      // the event wait. It must revoke/discard before a capacity wake can make
+      // another physical attempt for the retained suffix.
+      if (m_controlPort.ReceiveOutMessage(&msg))
+      {
+        StateMachine(msg->signal, &m_controlPort, msg);
+        if (!m_bStateMachineSelfTrigger &&
+            !IsMessageRetained(msg))
+        {
+          msg->Release();
+          msg = nullptr;
+        }
+      }
+      else if (m_pendingTransport && m_pendingTransport->IsRetryable())
+      {
+        // A port or PipeWire capacity edge woke us. With a retained suffix,
+        // service one bounded attempt now rather than merely polling ports and
+        // returning to wait. The pending path revalidates generation itself.
+        msg = m_controlPort.GetMessage();
+        msg->signal = CSinkControlProtocol::TIMEOUT;
+        port = nullptr;
+        StateMachine(msg->signal, port, msg);
+        msg->Release();
+        msg = nullptr;
+      }
+      else
+      {
+        m_extTimeout = timer.GetTimeLeft();
+      }
       continue;
     }
     // time out
@@ -778,6 +1270,7 @@ void CActiveAESink::Process()
 
 void CActiveAESink::OnExit()
 {
+  ReturnPendingTransport();
   RevertTask();
 }
 
@@ -1027,6 +1520,16 @@ void CActiveAESink::GetDeviceFriendlyName(const std::string& device)
 
 void CActiveAESink::OpenSink()
 {
+  // A sink recreation is a new physical-receipt domain.
+  m_preparedSpanLedger.Clear();
+
+  // A6.6_03A3B2B_SINK_HANDOFF
+  //
+  // A recreated sink is a new physical presentation domain.
+  // Post-physical MEDIA projection history may never bridge it.
+  if (m_stats)
+    m_stats->ClearAudioPresentationPhysicalHistory();
+
   bool passthrough = (m_requestedFormat.m_dataFormat == AE_FMT_RAW);
 
   AESinkDevice dev = CAESinkFactory::ParseDevice(m_device);
@@ -1034,17 +1537,13 @@ void CActiveAESink::OpenSink()
   if (dev.driver.empty() && m_sink)
     dev.driver = m_sink->GetName();
 
-  // iec packing or raw
-  if (passthrough)
+  m_needIecPack = passthrough && NeedIECPacking();
+  if (m_needIecPack)
   {
-    m_needIecPack = NeedIECPacking();
-    if (m_needIecPack)
-    {
-      m_packer = std::make_unique<CAEBitstreamPacker>();
-      m_requestedFormat.m_sampleRate = CAEBitstreamPacker::GetOutputRate(m_requestedFormat.m_streamInfo);
-      m_requestedFormat.m_channelLayout = CAEBitstreamPacker::GetOutputChannelMap(m_requestedFormat.m_streamInfo);
-    }
+    m_requestedFormat.m_sampleRate = CAEBitstreamPacker::GetOutputRate(m_requestedFormat.m_streamInfo);
+    m_requestedFormat.m_channelLayout = CAEBitstreamPacker::GetOutputChannelMap(m_requestedFormat.m_streamInfo);
   }
+  ResetPhysicalCarrierRealizationState();
 
   CLog::Log(LOGINFO, "CActiveAESink::OpenSink - initialize sink");
 
@@ -1093,6 +1592,11 @@ void CActiveAESink::OpenSink()
     return;
   }
 
+  // Bounded-capacity sinks signal this actor when their Process callback
+  // advertises capacity. The signal is only a retry hint; generation is still
+  // revalidated immediately before every physical write.
+  m_sink->SetTransportWakeup(&m_outMsgEvent);
+
   m_sink->SetVolume(m_volume);
 
 #ifdef WORDS_BIGENDIAN
@@ -1136,11 +1640,12 @@ void CActiveAESink::OpenSink()
     m_sampleOfSilence.pkt->pause_burst_ms = m_sinkFormat.m_streamInfo.GetDuration();
   }
 
-  m_swapState = CHECK_SWAP;
 }
 
 void CActiveAESink::ReturnBuffers()
 {
+  ReturnPendingTransport();
+
   Message *msg = nullptr;
   CSampleBuffer *samples;
   while (m_dataPort.ReceiveOutMessage(&msg))
@@ -1154,19 +1659,681 @@ void CActiveAESink::ReturnBuffers()
   }
 }
 
+void CActiveAESink::ReturnPendingTransport()
+{
+  Message* topologyDeferredMessage = m_topologyDeferredMessage;
+  m_topologyDeferredMessage = nullptr;
+  m_topologyWaitingTransactionId.reset();
+  m_topologyOldDomainRetired = false;
+
+  if (!m_pendingTransport)
+  {
+    if (topologyDeferredMessage)
+    {
+      CSampleBuffer* samples = *((CSampleBuffer**)topologyDeferredMessage->data);
+      topologyDeferredMessage->Reply(CSinkDataProtocol::RETURNSAMPLE, &samples,
+                                     sizeof(CSampleBuffer*));
+      topologyDeferredMessage->Release();
+    }
+    return;
+  }
+
+  // This is the sole owner-to-owner return path for a SAMPLE that has crossed
+  // into retained physical transport. No buffer may re-enter its pool while a
+  // suffix is pending, and cancellation returns it exactly once.
+  if (!m_pendingTransport->IsTerminal())
+    m_pendingTransport->Terminate(PendingAudioTransportState::REVOKED);
+
+  Message* message = m_pendingTransport->message;
+  Message* deferredMessage = m_pendingTransport->deferredMessage;
+  CSampleBuffer* samples = m_pendingTransport->samples;
+  m_pendingTransport.reset();
+
+  if (message)
+  {
+    message->Reply(CSinkDataProtocol::RETURNSAMPLE, &samples, sizeof(CSampleBuffer*));
+    message->Release();
+  }
+
+  if (deferredMessage && deferredMessage != message)
+  {
+    CSampleBuffer* deferredSamples = *((CSampleBuffer**)deferredMessage->data);
+    deferredMessage->Reply(CSinkDataProtocol::RETURNSAMPLE, &deferredSamples,
+                           sizeof(CSampleBuffer*));
+    deferredMessage->Release();
+  }
+
+  if (topologyDeferredMessage && topologyDeferredMessage != message &&
+      topologyDeferredMessage != deferredMessage)
+  {
+    CSampleBuffer* deferredSamples = *((CSampleBuffer**)topologyDeferredMessage->data);
+    topologyDeferredMessage->Reply(CSinkDataProtocol::RETURNSAMPLE, &deferredSamples,
+                                   sizeof(CSampleBuffer*));
+    topologyDeferredMessage->Release();
+  }
+}
+
+void CActiveAESink::RetireOldSinkDomain()
+{
+  m_preparedSpanLedger.Clear();
+  if (m_stats)
+    m_stats->RetirePhysicalSinkDomain();
+}
+
+void CActiveAESink::ReturnTopologyDeferredSample()
+{
+  Message* message = m_topologyDeferredMessage;
+  m_topologyDeferredMessage = nullptr;
+  if (!message)
+    return;
+
+  CSampleBuffer* samples = *((CSampleBuffer**)message->data);
+  message->Reply(CSinkDataProtocol::RETURNSAMPLE, &samples, sizeof(CSampleBuffer*));
+  message->Release();
+}
+
+void CActiveAESink::ProcessTopologyDeferredSample()
+{
+  Message* message = m_topologyDeferredMessage;
+  m_topologyDeferredMessage = nullptr;
+  if (!message)
+    return;
+
+  StateMachine(message->signal, &m_dataPort, message);
+  if (!IsMessageRetained(message))
+    message->Release();
+}
+
+bool CActiveAESink::IsMessageRetained(Message* message) const
+{
+  return (m_pendingTransport &&
+          (m_pendingTransport->message == message ||
+           m_pendingTransport->deferredMessage == message)) ||
+         m_topologyDeferredMessage == message;
+}
+
+bool CActiveAESink::RecoverSinkFromGone(std::string& successorDevice)
+{
+  // A replacement stream is a new physical-receipt domain. Retire only the
+  // old sink-domain facts which actually exist before activating it.
+  if (!m_topologyOldDomainRetired)
+    RetireOldSinkDomain();
+
+  AESinkDevice device = CAESinkFactory::ParseDevice(m_device);
+  successorDevice = device.name;
+  const bool recovered = m_sink && m_sink->RecoverFromSinkGone(successorDevice);
+  m_topologyOldDomainRetired = false;
+  if (!recovered)
+  {
+    if (m_sink)
+    {
+      m_sink->Deinitialize();
+      m_sink.reset();
+    }
+
+    m_state = S_TOP_CONFIGURED_SUSPEND;
+    m_extTimeout = 0ms;
+    return false;
+  }
+
+  ResetPhysicalCarrierRealizationState();
+  m_device = device.driver.empty() ? successorDevice
+                                   : device.driver + ":" + successorDevice;
+  GetDeviceFriendlyName(successorDevice);
+  m_sink->SetTransportWakeup(&m_outMsgEvent);
+  m_sink->SetVolume(m_volume);
+  m_extError = false;
+  m_state = S_TOP_CONFIGURED_PLAY;
+  m_extTimeout = 0ms;
+  m_extSilenceTimer.Set(m_extSilenceTimeout);
+  return true;
+}
+
+void CActiveAESink::SendTopologyResult(std::uint64_t transactionId,
+                                        SinkTopologyDisposition disposition,
+                                        const std::string& deviceName)
+{
+  SinkTopologyResult result;
+  result.transactionId = transactionId;
+  result.disposition = disposition;
+  result.deviceName = deviceName;
+  m_dataPort.SendInMessage(CSinkDataProtocol::TOPOLOGYRESULT,
+                           new CPayloadWrap<SinkTopologyResult>(result));
+}
+
+PendingTransportCompletionResult CActiveAESink::CompletePendingTransport(
+    unsigned int delayMs,
+    Message* dispatchOwnedMessage,
+    std::string* recoveredDevice,
+    PendingTransportCompletionMode mode)
+{
+  if (!m_pendingTransport || !m_pendingTransport->IsTerminal())
+    return {};
+
+  PendingTransportCompletionResult result;
+
+  // A6.5_ASYNC_COMPLETION_CONTINUATION
+  //
+  // A terminal retained operation must be retired before another data message
+  // can be admitted. Capture all ownership and outcome facts first, then
+  // remove the terminal gate.
+  const PendingAudioTransportState terminalState =
+      m_pendingTransport->topologyRecoveryRequested
+          ? PendingAudioTransportState::SINK_GONE
+          : m_pendingTransport->state;
+
+  const unsigned int submissionClass =
+      static_cast<unsigned int>(m_pendingTransport->submissionClass);
+
+  const std::uint64_t streamId =
+      m_pendingTransport->streamId;
+
+  const std::uint64_t generation =
+      m_pendingTransport->generation;
+
+  const std::uint64_t sequence =
+      m_pendingTransport->sequence;
+
+  const bool topologyRecoveryRequested =
+      m_pendingTransport->topologyRecoveryRequested;
+
+  const bool pendingStateWasPending =
+      m_pendingTransport->state == PendingAudioTransportState::PENDING;
+
+  const unsigned int remainingPhysicalFrames =
+      m_pendingTransport->acceptedPhysicalFrames <=
+              m_pendingTransport->totalPhysicalFrames
+          ? m_pendingTransport->RemainingPhysicalFrames()
+          : 0;
+
+  Message* message =
+      m_pendingTransport->message;
+
+  Message* deferredMessage =
+      m_pendingTransport->deferredMessage;
+
+  CSampleBuffer* samples =
+      m_pendingTransport->samples;
+
+  if (topologyRecoveryRequested && pendingStateWasPending && samples && samples->pool &&
+      m_stats)
+  {
+    const int accountingUnits =
+        m_requestedFormat.m_dataFormat == AE_FMT_RAW
+            ? 1
+            : static_cast<int>(remainingPhysicalFrames);
+
+    if (accountingUnits > 0)
+    {
+      m_stats->RetireSinkSamples(accountingUnits);
+      CLog::Log(LOGDEBUG,
+                "AUDIOTOPOLOGY accounting-retire stream={} generation={} "
+                "sequence={} format={} units={}",
+                streamId, generation, sequence,
+                m_requestedFormat.m_dataFormat == AE_FMT_RAW ? "RAW" : "PCM",
+                accountingUnits);
+    }
+  }
+
+  m_pendingTransport.reset();
+
+  const bool hadMessage =
+      message != nullptr;
+
+  const bool hasDeferred =
+      deferredMessage &&
+      deferredMessage != message;
+
+  LogAudioForensic(
+      "AUDIOTRANSPORT completion "
+      "stream={} generation={} sequence={} class={} "
+      "terminal={} delayMs={} message={} deferred={}",
+      streamId,
+      generation,
+      sequence,
+      submissionClass,
+      static_cast<unsigned int>(terminalState),
+      delayMs,
+      hadMessage,
+      hasDeferred);
+
+  if (message)
+  {
+    message->Reply(
+        CSinkDataProtocol::RETURNSAMPLE,
+        &samples,
+        sizeof(CSampleBuffer*));
+
+    if (message != dispatchOwnedMessage)
+      message->Release();
+
+    result.primaryMessageCompleted = true;
+  }
+
+  auto returnDeferredSample = [&]()
+  {
+    if (!hasDeferred)
+      return;
+
+    CSampleBuffer* deferredSamples = *((CSampleBuffer**)deferredMessage->data);
+    deferredMessage->Reply(CSinkDataProtocol::RETURNSAMPLE, &deferredSamples,
+                           sizeof(CSampleBuffer*));
+    if (deferredMessage != dispatchOwnedMessage)
+      deferredMessage->Release();
+  };
+
+  if (terminalState == PendingAudioTransportState::SINK_GONE)
+  {
+    if (mode == PendingTransportCompletionMode::TOPOLOGY_TRANSITION)
+    {
+      if (hasDeferred)
+        m_topologyDeferredMessage = deferredMessage;
+      RetireOldSinkDomain();
+      result.disposition = PendingTransportCompletionDisposition::TOPOLOGY_WAITING;
+      return result;
+    }
+
+    // The failed SAMPLE has already been returned above. The shared recovery
+    // transaction retires the old physical domain before replacing the child.
+    std::string successorDevice;
+    const bool recovered = RecoverSinkFromGone(successorDevice);
+    if (recovered)
+    {
+      if (recoveredDevice)
+        *recoveredDevice = successorDevice;
+
+      if (hasDeferred)
+      {
+        result.deferredContinuationStarted = true;
+        StateMachine(deferredMessage->signal, &m_dataPort, deferredMessage);
+        if (!m_pendingTransport ||
+            (m_pendingTransport->message != deferredMessage &&
+             m_pendingTransport->deferredMessage != deferredMessage))
+        {
+          deferredMessage->Release();
+        }
+      }
+      result.disposition = PendingTransportCompletionDisposition::TOPOLOGY_RECOVERED;
+      return result;
+    }
+
+    returnDeferredSample();
+    result.disposition = PendingTransportCompletionDisposition::TOPOLOGY_FAILED;
+    return result;
+  }
+
+  if (terminalState == PendingAudioTransportState::ERROR || m_extError)
+  {
+    // Failure owns continuation policy. A deferred SAMPLE must be returned,
+    // never replayed into a sink which is being torn down.
+    returnDeferredSample();
+    if (m_sink)
+    {
+      m_sink->Deinitialize();
+      m_sink.reset();
+    }
+
+    m_state = S_TOP_CONFIGURED_SUSPEND;
+    m_extTimeout = 0ms;
+    result.disposition = PendingTransportCompletionDisposition::SINK_FAILED;
+    return result;
+  }
+
+  if (terminalState == PendingAudioTransportState::REVOKED)
+  {
+    // Obsolete presentation has no playback continuation. The owning control
+    // transition is responsible for the next state.
+    returnDeferredSample();
+    m_extTimeout = 0ms;
+    result.disposition = PendingTransportCompletionDisposition::REVOKED;
+    return result;
+  }
+
+  if (hasDeferred)
+  {
+    // Only normal successful terminal completion reaches this continuation.
+    result.deferredContinuationStarted = true;
+    // A synthetic pre-roll completed. The exact original SAMPLE which arrived
+    // behind it now enters the ordinary production state machine. That SAMPLE
+    // establishes its own retained owner or performs its own synchronous
+    // continuation. Nothing below may overwrite the resulting state/timeout.
+    StateMachine(
+        deferredMessage->signal,
+        &m_dataPort,
+        deferredMessage);
+
+    if (!m_pendingTransport ||
+        (m_pendingTransport->message != deferredMessage &&
+         m_pendingTransport->deferredMessage != deferredMessage))
+    {
+      deferredMessage->Release();
+    }
+
+    result.disposition = PendingTransportCompletionDisposition::RETIRED;
+    return result;
+  }
+
+  if (hadMessage)
+  {
+    // This is the asynchronous equivalent of the ordinary configured SAMPLE
+    // completion path. The old blocking AddPackets implementation reached
+    // these exact operations synchronously; bounded transport must preserve
+    // the same state-machine semantics after physical completion.
+    m_state = S_TOP_CONFIGURED_PLAY;
+    m_extTimeout = std::chrono::milliseconds(delayMs / 2);
+    m_extSilenceTimer.Set(m_extSilenceTimeout);
+    result.disposition = PendingTransportCompletionDisposition::RETIRED;
+    return result;
+  }
+
+  // Sink-internal synthetic work (for example a SILENCE keepalive) owns no
+  // caller SAMPLE. Retiring it reopens the actor without manufacturing MEDIA
+  // ownership. SILENCE itself historically returned to PLAY with timeout 0.
+  m_state = S_TOP_CONFIGURED_PLAY;
+  m_extTimeout = 0ms;
+  result.disposition = PendingTransportCompletionDisposition::RETIRED;
+  return result;
+}
+
+void CActiveAESink::ReconcilePreparedPhysicalCursor()
+{
+  if (!m_sink ||
+      m_preparedSpanLedger.Empty())
+  {
+    return;
+  }
+
+  // A6.5_RT02B2B3_PHYSICAL_FRONTIER
+  //
+  // One backend observation owns BOTH:
+  //
+  //   the exact physically submitted carrier head
+  //   the physical-only delay behind that head
+  //
+  // General GetDelay() deliberately includes PREPARED SPSC inventory and
+  // therefore must never be paired with this cursor.
+  const AESinkPhysicalTiming timing =
+      m_sink->GetPhysicalTiming();
+
+  if (!timing.cursor.IsValid())
+    return;
+
+  const auto receipts =
+      m_preparedSpanLedger.ReconcilePhysicalCursor(
+          timing.cursor.epoch,
+          timing.cursor.submittedThroughFrame);
+
+  if (receipts.empty())
+    return;
+
+  if (!m_stats)
+    return;
+
+  for (const PhysicalAudioReceipt& receipt : receipts)
+  {
+    // A cursor observation can cross several logical spans.
+    //
+    // All are real physical facts, but only the receipt whose absolute end is
+    // exactly the observed cursor head may own this delay snapshot.
+    const bool delayAligned =
+        receipt.OwnsTimingAt(
+            timing.cursor.submittedThroughFrame);
+
+    std::uint64_t currentGeneration =
+        receipt.generation;
+
+    bool currentAuthority =
+        !receipt.IsStreamOwned();
+
+    if (receipt.IsStreamOwned())
+    {
+      if (!receipt.authority)
+      {
+        currentGeneration = 0;
+        currentAuthority = false;
+      }
+      else
+      {
+        currentGeneration =
+            receipt.authority->generation.load(
+                std::memory_order_acquire);
+
+        currentAuthority =
+            receipt.MatchesGeneration(
+                currentGeneration);
+      }
+    }
+
+    // Synthetic/sync transport is a physical FIFO contaminant whether or not
+    // its logical generation has since been revoked. It can never manufacture
+    // MEDIA presentation authority.
+    if (!receipt.IsMedia())
+    {
+      m_stats->ObserveAudioPresentationNonMedia();
+
+      LogAudioForensic(
+          "A6PHYS receipt-nonmedia "
+          "stream={} generation={} sequence={} class={} "
+          "epoch={} begin={} end={} "
+          "carrierBegin={} carrierEnd={} cursorEnd={}",
+          receipt.streamId,
+          receipt.generation,
+          receipt.sequence,
+          static_cast<unsigned int>(
+              receipt.submissionClass),
+          receipt.epoch,
+          receipt.beginFrame,
+          receipt.endFrame,
+          receipt.carrierBeginFrame,
+          receipt.carrierEndFrame,
+          timing.cursor.submittedThroughFrame);
+
+      continue;
+    }
+
+    // Physical queueing may race logical revocation.
+    //
+    // That queueing remains a historical physical fact, but old generation
+    // MEDIA can never reacquire presentation authority.
+    if (!currentAuthority)
+    {
+      CLog::Log(
+          LOGDEBUG,
+          "A6PHYS receipt-stale "
+          "stream={} generation={} currentGeneration={} "
+          "sequence={} epoch={} begin={} end={} "
+          "carrierBegin={} carrierEnd={}",
+          receipt.streamId,
+          receipt.generation,
+          currentGeneration,
+          receipt.sequence,
+          receipt.epoch,
+          receipt.beginFrame,
+          receipt.endFrame,
+          receipt.carrierBeginFrame,
+          receipt.carrierEndFrame);
+
+      continue;
+    }
+
+    const double physicalReceiptDurationMs =
+        receipt.PhysicalReceiptDurationMs();
+
+    // A6.6_03A2_PRESENTATION_PROJECTION
+    //
+    // Earlier MEDIA receipts in this cursor batch contribute exact PHYSICAL
+    // FIFO progress but deliberately receive NO timing authority.
+    //
+    // This quantity is compared with physical backend delay in CEngineStats.
+    // It must remain in physical time even when PCM MEDIA duration differs.
+    AEDelayStatus receiptDelay;
+    receiptDelay.Invalidate();
+
+    if (delayAligned)
+      receiptDelay = timing.delay;
+
+    m_stats->ObserveAudioPresentationPhysicalProgress(
+        physicalReceiptDurationMs,
+        receiptDelay);
+
+    // A6.6_03A3B2B_SINK_HANDOFF
+    //
+    // Physical receipt is historical fact independently of whether THIS
+    // receipt owns the aligned delay snapshot.
+    m_stats->ObserveAudioPresentationPhysicalReceipt(
+        receipt);
+
+    // B2B3 frontier authority is restricted to:
+    //
+    //   current-generation MEDIA
+    //   exact TrueHD candidate prepared while source/carrier coexisted
+    //   receipt ending at the physical cursor head
+    //   valid physical-only delay from that same backend observation
+    if (!delayAligned ||
+        !receipt.presentation.presentationCandidate ||
+        !timing.delay.IsValid())
+    {
+      continue;
+    }
+
+    CEngineStats::AudioPresentationFrontier frontier;
+
+    frontier.valid = true;
+
+    frontier.streamId =
+        receipt.streamId;
+
+    frontier.generation =
+        receipt.generation;
+
+    frontier.sequence =
+        receipt.sequence;
+
+    // This is the logical realised-carrier prefix crossed physically.
+    //
+    // Never substitute:
+    //   - PREPARED count
+    //   - encoded byte count
+    //   - receipt-local frame count
+    frontier.acceptedCarrierFrames =
+        receipt.AcceptedCarrierFrames();
+
+    frontier.totalCarrierFrames =
+        receipt.totalCarrierFrames;
+
+    frontier.carrierRate =
+        receipt.carrierRate;
+
+    frontier.sourceDurationMs =
+        receipt.presentation.durationMs;
+
+    frontier.acceptedEndPtsMs =
+        receipt.AcceptedEndPtsMs();
+
+    frontier.physicalDelay =
+        timing.delay;
+
+    // A6.6_03A3B2B_SINK_HANDOFF
+    frontier.projection =
+        receipt.presentation.projection;
+
+    const bool published =
+        m_stats->PublishAudioPresentationFrontier(
+            frontier);
+
+    if (IsAudioForensicTraceEnabled())
+    {
+      const double physicalDelayMs =
+          timing.delay.GetDelay() *
+          1000.0;
+
+      // A6.6_03A3C_REALISED_PCM_PRESENTATION
+      //
+      // PHYSICAL_RATE_LINEAR could derive this diagnostic directly from the
+      // carrier delay. MEDIA_INTERVAL_LINEAR cannot: it needs the retained
+      // post-physical projection history. Ask the authoritative frontier
+      // consumer rather than introducing a logging-only PCM clock.
+      CEngineStats::AudioPresentationFrontier presentationFrontier;
+
+      const bool presentationHeadValid =
+          published &&
+          m_stats->GetAudioPresentationFrontier(
+              presentationFrontier) &&
+          presentationFrontier.streamId ==
+              frontier.streamId &&
+          presentationFrontier.generation ==
+              frontier.generation &&
+          presentationFrontier.sequence ==
+              frontier.sequence;
+
+      LogAudioForensic(
+          "A6PHYS frontier "
+          "stream={} generation={} sequence={} "
+          "published={} epoch={} cursorEnd={} "
+          "acceptedCarrier={} totalCarrier={} rate={} "
+          "sourcePtsMs={:.6f} sourceDurationMs={:.6f} "
+          "acceptedEndPtsMs={:.6f} "
+          "physicalDelayMs={:.6f} "
+          "presentationHeadValid={} presentationHeadPtsMs={:.6f}",
+          frontier.streamId,
+          frontier.generation,
+          frontier.sequence,
+          published,
+          receipt.epoch,
+          timing.cursor.submittedThroughFrame,
+          frontier.acceptedCarrierFrames,
+          frontier.totalCarrierFrames,
+          frontier.carrierRate,
+          receipt.presentation.startPtsMs,
+          frontier.sourceDurationMs,
+          frontier.acceptedEndPtsMs,
+          physicalDelayMs,
+          presentationHeadValid,
+          presentationHeadValid
+              ? presentationFrontier.presentationHeadPtsMs
+              : 0.0);
+    }
+  }
+}
+
 unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples)
 {
-  uint8_t **buffer = samples->pkt->data;
-  uint8_t *packBuffer;
-  unsigned int frames = samples->pkt->nb_samples;
-  unsigned int totalFrames = frames;
+  RetainedPendingTransport* pending = nullptr;
+  uint8_t* packBuffer = nullptr;
+  uint8_t** buffer = nullptr;
+  unsigned int frames = 0;
+  unsigned int totalFrames = 0;
   unsigned int maxFrames;
-  int retry = 0;
   unsigned int written = 0;
   AEDelayStatus status;
 
-  if (m_requestedFormat.m_dataFormat == AE_FMT_RAW)
+  if (m_pendingTransport)
   {
+    pending = &*m_pendingTransport;
+    samples = pending->samples;
+    frames = pending->RemainingPhysicalFrames();
+    totalFrames = pending->totalPhysicalFrames;
+    if (pending->iecPacked)
+    {
+      packBuffer = pending->packedData.data();
+      buffer = &packBuffer;
+    }
+    else
+    {
+      buffer = samples->pkt->data;
+    }
+  }
+  else
+  {
+    if (!samples || !samples->pkt)
+      return 0;
+
+    buffer = samples->pkt->data;
+    frames = samples->pkt->nb_samples;
+    totalFrames = frames;
+
+    if (m_requestedFormat.m_dataFormat == AE_FMT_RAW)
+    {
     bool skipSwap = false;
     if (m_needIecPack)
     {
@@ -1218,50 +2385,806 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples)
         return status.delay * 1000;
       }
     }
+    }
+
+    // Once IEC is realised it becomes immutable pending physical transport.
+    // Retrying must never repack, swap, or infer a replacement submission.
+    m_pendingTransport.emplace();
+    pending = &*m_pendingTransport;
+    pending->samples = samples;
+    pending->streamId = samples->audioSubmissionStreamId;
+    pending->generation = samples->audioSubmissionGeneration;
+    pending->sequence = samples->audioSubmissionSequence;
+    pending->submissionClass = samples->audioSubmissionClass;
+    pending->totalPhysicalFrames = totalFrames;
+
+    if (m_requestedFormat.m_dataFormat == AE_FMT_RAW && m_needIecPack)
+    {
+      const unsigned int size = totalFrames * m_sinkFormat.m_frameSize;
+      pending->packedData.assign(buffer[0], buffer[0] + size);
+      pending->iecPacked = true;
+      packBuffer = pending->packedData.data();
+      buffer = &packBuffer;
+    }
+  }
+
+  if (pending->totalPhysicalFrames == 0)
+  {
+    LogAudioForensic(
+              "AUDIOTRANSPORT zero-carrier stream={} generation={} sequence={} "
+              "class={} sourceSamples={} pauseBurstMs={}",
+              pending->streamId,
+              pending->generation,
+              pending->sequence,
+              static_cast<unsigned int>(pending->submissionClass),
+              samples->pkt->nb_samples,
+              samples->pkt->pause_burst_ms);
+
+    // MODE_RAW accounts one sink-inventory unit per pooled encoded carrier.
+    // A zero-physical-carrier operation has no backend timing or physical
+    // receipt to retire that unit, so balance it here before the pending
+    // operation becomes terminal. The pending record is then consumed by
+    // the normal completion path and cannot retire this unit again.
+    if (pending->state == PendingAudioTransportState::PENDING &&
+        m_requestedFormat.m_dataFormat == AE_FMT_RAW && samples && samples->pool &&
+        m_stats)
+    {
+      m_stats->RetireSinkSamples(1);
+    }
+
+    pending->Terminate(PendingAudioTransportState::ACCEPTED);
+    return 0;
   }
 
   int framesOrPackets;
 
+  // A6_BACKEND_REVOCATION_AUTHORITY
+  //
+  // NONE is sink-internal silence/keepalive and has no stream authority.
+  // MEDIA/SYNC_MUTE/SYNC_ADJUST are exact stream-owned transport work.
+  const bool streamOwnedSubmission =
+      samples &&
+      samples->audioSubmissionClass >= 1 &&
+      samples->audioSubmissionClass <= 3;
+
   while (frames > 0)
   {
     maxFrames = std::min(frames, m_sinkFormat.m_frames);
-    written = m_sink->AddPackets(buffer, maxFrames, totalFrames - frames);
-    if (written == 0)
+
+    // Revalidate directly at the physical side-effect boundary.
+    //
+    // Never acquire a lease/mutex around TryAddPackets(): revocation must not
+    // wait for the backend. A revoked operation simply loses permission to
+    // issue another physical write.
+    if (streamOwnedSubmission)
     {
-      CThread::Sleep(
-          std::chrono::milliseconds(500 * m_sinkFormat.m_frames / m_sinkFormat.m_sampleRate));
-      retry++;
-      if (retry > 4)
+      const auto authority = samples->audioSubmissionAuthority;
+
+      if (!authority)
       {
-        m_extError = true;
-        CLog::Log(LOGERROR, "CActiveAESink::OutputSamples - failed");
-        status.SetDelay(0);
-        framesOrPackets = frames;
+        m_sink->GetDelay(status);
+
+        // A6_DELAY_STATUS_VALIDITY
+        // Rejected transport has no presentation timing authority.
+        status.Invalidate();
+
         if (m_requestedFormat.m_dataFormat == AE_FMT_RAW)
-          framesOrPackets = 1;
-        m_stats->UpdateSinkDelay(status, samples->pool ? framesOrPackets : 0);
-        return 0;
+          m_stats->UpdateSinkDelay(status, samples->pool ? 1 : 0);
+
+        CLog::Log(
+            LOGDEBUG,
+            "AUDIOFRONTIER backend-rejected stream={} generation={} "
+            "sequence={} class={} reason=missing-authority",
+            samples->audioSubmissionStreamId,
+            samples->audioSubmissionGeneration,
+            samples->audioSubmissionSequence,
+            static_cast<unsigned int>(samples->audioSubmissionClass));
+
+        pending->Terminate(PendingAudioTransportState::REVOKED);
+        return status.delay * 1000;
       }
-      else
-        continue;
+
+      const std::uint64_t currentGeneration =
+          authority->generation.load(std::memory_order_acquire);
+
+      if (currentGeneration != samples->audioSubmissionGeneration)
+      {
+        m_sink->GetDelay(status);
+
+        // A6_DELAY_STATUS_VALIDITY
+        // Rejected transport has no presentation timing authority.
+        status.Invalidate();
+
+        if (m_requestedFormat.m_dataFormat == AE_FMT_RAW)
+          m_stats->UpdateSinkDelay(status, samples->pool ? 1 : 0);
+
+        CLog::Log(
+            LOGDEBUG,
+            "AUDIOFRONTIER backend-rejected stream={} generation={} "
+            "sequence={} class={} reason=revoked-before-write "
+            "currentGeneration={}",
+            samples->audioSubmissionStreamId,
+            samples->audioSubmissionGeneration,
+            samples->audioSubmissionSequence,
+            static_cast<unsigned int>(samples->audioSubmissionClass),
+            currentGeneration);
+
+        pending->Terminate(PendingAudioTransportState::REVOKED);
+        return status.delay * 1000;
+      }
     }
-    else if (written > maxFrames)
+
+    // Transitional B2A field semantics:
+    //
+    // acceptedPhysicalFrames currently means caller prefix already consumed by
+    // the bounded sink contract. For PipeWire PREPARED that is preparation
+    // progress, not physical receipt. Capture the logical carrier offset before
+    // this attempt advances it.
+    const unsigned int carrierOffsetBeforeAttempt =
+        pending->acceptedPhysicalFrames;
+
+    const AESinkTransportResult transportResult =
+        m_sink->TryAddPackets(
+            buffer,
+            maxFrames,
+            pending->acceptedPhysicalFrames);
+
+    written =
+        transportResult.acceptedFrames;
+
+    const bool preparedOnly =
+        transportResult.status ==
+        AESinkTransportStatus::PREPARED;
+
+    if (preparedOnly &&
+        !transportResult.preparedRange.IsValid(written))
     {
       m_extError = true;
-      CLog::Log(LOGERROR, "CActiveAESink::OutputSamples - sink returned error");
+
+      pending->Terminate(
+          PendingAudioTransportState::ERROR);
+
+      CLog::Log(
+          LOGERROR,
+          "CActiveAESink::OutputSamples - invalid prepared transport range "
+          "stream={} generation={} sequence={} class={} "
+          "accepted={} epoch={} begin={} end={}",
+          pending->streamId,
+          pending->generation,
+          pending->sequence,
+          static_cast<unsigned int>(
+              pending->submissionClass),
+          written,
+          transportResult.preparedRange.epoch,
+          transportResult.preparedRange.beginFrame,
+          transportResult.preparedRange.endFrame);
+
+      return 0;
+    }
+
+    if (preparedOnly)
+    {
+      PreparedAudioSpan preparedSpan;
+
+      preparedSpan.epoch =
+          transportResult.preparedRange.epoch;
+
+      preparedSpan.beginFrame =
+          transportResult.preparedRange.beginFrame;
+
+      preparedSpan.endFrame =
+          transportResult.preparedRange.endFrame;
+
+      preparedSpan.streamId =
+          pending->streamId;
+
+      preparedSpan.generation =
+          pending->generation;
+
+      preparedSpan.sequence =
+          pending->sequence;
+
+      preparedSpan.submissionClass =
+          pending->submissionClass;
+
+      if (samples)
+      {
+        preparedSpan.authority =
+            samples->audioSubmissionAuthority;
+
+        preparedSpan.presentation.hasPts =
+            samples->audioPresentationHasPts;
+
+        preparedSpan.presentation.startPtsMs =
+            samples->audioPresentationStartPtsMs;
+
+        preparedSpan.presentation.durationMs =
+            samples->audioPresentationDurationMs;
+
+        preparedSpan.presentation.sourceOffset =
+            samples->audioPresentationSourceOffset;
+
+        preparedSpan.presentation.sourceFrames =
+            samples->audioPresentationSourceFrames;
+
+        preparedSpan.presentation.ownedFrames =
+            samples->audioPresentationOwnedFrames;
+
+        preparedSpan.presentation.sourceComplete =
+            samples->audioPresentationSourceComplete;
+      }
+
+      preparedSpan.presentation.iecPacked =
+          pending->iecPacked;
+
+      preparedSpan.carrierOffsetFrames =
+          carrierOffsetBeforeAttempt;
+
+      preparedSpan.totalCarrierFrames =
+          totalFrames;
+
+      preparedSpan.carrierRate =
+          m_sinkFormat.m_sampleRate;
+
+      // Snapshot immutable TrueHD qualification facts now, while the original
+      // logical sample and realised carrier geometry still coexist.
+      //
+      // Timing validity is deliberately excluded: physical delay belongs to
+      // the later PHYSICAL RECEIPT observation.
+      const bool isMedia =
+          pending->submissionClass == 1;
+
+      const bool isTrueHD =
+          m_sinkFormat.m_streamInfo.m_type ==
+              CAEStreamInfo::STREAM_TYPE_TRUEHD;
+
+      // A6.6_03A3C_REALISED_PCM_PRESENTATION
+      //
+      // MODE_PCM mints this exact carrier identity only after all processing
+      // and sink-format realisation.  The source counts are intentionally
+      // absent there: transformed PCM is represented by the separately
+      // proven exact PCM presentation interval, not by decoder-frame
+      // geometry.  Revalidate both that interval and the fresh carrier
+      // identity at the PREPARED boundary.
+      const bool exactRealisedPcm =
+          isMedia &&
+          !isTrueHD &&
+          !m_needIecPack &&
+          samples &&
+          samples->HasExactPcmPresentationInterval() &&
+          pending->streamId ==
+              samples->audioSubmissionStreamId &&
+          pending->generation ==
+              samples->audioSubmissionGeneration &&
+          pending->sequence ==
+              samples->audioSubmissionSequence &&
+          pending->submissionClass ==
+              samples->audioSubmissionClass &&
+          samples->audioSubmissionAuthority &&
+          samples->audioSubmissionAuthority ==
+              samples->pcmPresentationAuthority &&
+          samples->audioSubmissionStreamId ==
+              samples->pcmPresentationStreamId &&
+          samples->audioSubmissionGeneration ==
+              samples->pcmPresentationGeneration &&
+          samples->audioSubmissionSequence != 0 &&
+          samples->audioSourceOrdinal == 0 &&
+          samples->audioPresentationHasPts &&
+          samples->audioPresentationStartPtsMs ==
+              samples->pcmPresentationStartPtsMs &&
+          samples->audioPresentationDurationMs > 0.0 &&
+          samples->audioPresentationDurationMs ==
+              samples->pcmPresentationEndPtsMs -
+                  samples->pcmPresentationStartPtsMs &&
+          samples->audioSubmissionAuthority->generation.load(
+              std::memory_order_acquire) ==
+              samples->audioSubmissionGeneration;
+
+      // The realised TrueHD IEC carrier keeps the exact established mapping:
+      // one carrier millisecond represents one MEDIA millisecond.  This is
+      // immutable PREPARED provenance, not presentation authority; authority
+      // remains deferred until the generation-qualified physical receipt.
+      if (isMedia &&
+          isTrueHD &&
+          m_needIecPack &&
+          pending->iecPacked)
+      {
+        preparedSpan.presentation.projection =
+            AudioPresentationProjection::
+                PHYSICAL_RATE_LINEAR;
+      }
+      else if (exactRealisedPcm)
+      {
+        preparedSpan.presentation.projection =
+            AudioPresentationProjection::
+                MEDIA_INTERVAL_LINEAR;
+      }
+
+      bool sourceQualified = false;
+      bool durationMatchesCarrier = false;
+
+      if (samples)
+      {
+        sourceQualified =
+            samples->audioPresentationHasPts &&
+            samples->audioPresentationSourceComplete &&
+            samples->audioPresentationSourceOffset == 0 &&
+            samples->audioPresentationSourceFrames > 0 &&
+            samples->audioPresentationOwnedFrames ==
+                samples->audioPresentationSourceFrames;
+
+        if (preparedSpan.carrierRate > 0)
+        {
+          const double carrierDurationMs =
+              static_cast<double>(
+                  totalFrames) *
+              1000.0 /
+              static_cast<double>(
+                  preparedSpan.carrierRate);
+
+          const double sourceDurationMs =
+              samples->audioPresentationDurationMs;
+
+          const double onePercentDuration =
+              sourceDurationMs * 0.01;
+
+          const double durationToleranceMs =
+              onePercentDuration > 0.25
+                  ? onePercentDuration
+                  : 0.25;
+
+          durationMatchesCarrier =
+              sourceDurationMs > 0.0 &&
+              carrierDurationMs +
+                      durationToleranceMs >=
+                  sourceDurationMs &&
+              sourceDurationMs +
+                      durationToleranceMs >=
+                  carrierDurationMs;
+        }
+      }
+
+      preparedSpan.presentation.presentationCandidate =
+          (isMedia &&
+           isTrueHD &&
+           m_needIecPack &&
+           pending->iecPacked &&
+           sourceQualified &&
+           durationMatchesCarrier) ||
+          exactRealisedPcm;
+
+      if (!m_preparedSpanLedger.Append(
+              preparedSpan))
+      {
+        m_extError = true;
+
+        CLog::Log(
+            LOGERROR,
+            "CActiveAESink::OutputSamples - "
+            "failed to register PREPARED ownership "
+            "stream={} generation={} sequence={} class={} "
+            "epoch={} begin={} end={} "
+            "carrierOffset={} carrierTotal={} carrierRate={}",
+            preparedSpan.streamId,
+            preparedSpan.generation,
+            preparedSpan.sequence,
+            static_cast<unsigned int>(
+                preparedSpan.submissionClass),
+            preparedSpan.epoch,
+            preparedSpan.beginFrame,
+            preparedSpan.endFrame,
+            preparedSpan.carrierOffsetFrames,
+            preparedSpan.totalCarrierFrames,
+            preparedSpan.carrierRate);
+
+        // The bytes have already entered sink-owned PREPARED state. If the
+        // ownership ledger cannot represent them exactly, revoke the physical
+        // queue rather than allowing unowned carrier output to continue.
+        m_sink->Discard();
+        m_preparedSpanLedger.Clear();
+
+        // A6.6_03A3B2B_SINK_HANDOFF
+        if (m_stats)
+          m_stats->ClearAudioPresentationPhysicalHistory();
+
+        pending->Terminate(
+            PendingAudioTransportState::ERROR);
+
+        return 0;
+      }
+
+      // RT may already have queued part or all of the just-PREPARED interval
+      // before TryAddPackets returned to this actor.
+      ReconcilePreparedPhysicalCursor();
+    }
+
+    if (transportResult.status == AESinkTransportStatus::WOULD_BLOCK)
+    {
+      // Capacity is a retained-pending state, never a blocked actor stack.
+      m_sink->GetDelay(status);
+      return status.delay * 1000;
+    }
+    if (transportResult.status == AESinkTransportStatus::SINK_GONE ||
+        transportResult.status == AESinkTransportStatus::ERROR || written > maxFrames ||
+        written == 0)
+    {
+      if (transportResult.status != AESinkTransportStatus::SINK_GONE)
+        m_extError = true;
+      CLog::Log(LOGERROR,
+                "CActiveAESink::OutputSamples - bounded sink transport failed status={} accepted={}",
+                static_cast<int>(transportResult.status), written);
+      if (transportResult.status == AESinkTransportStatus::SINK_GONE)
+      {
+        ReconcilePreparedPhysicalCursor();
+        CLog::Log(LOGWARNING,
+                  "AUDIOSINKRECOVERY detected stream={} generation={} sequence={} "
+                  "device={} preparedProgress={}",
+                  pending->streamId, pending->generation, pending->sequence, m_device,
+                  pending->acceptedPhysicalFrames);
+      }
       status.SetDelay(0);
       framesOrPackets = frames;
       if (m_requestedFormat.m_dataFormat == AE_FMT_RAW)
         framesOrPackets = 1;
       m_stats->UpdateSinkDelay(status, samples->pool ? framesOrPackets : 0);
+      pending->Terminate(transportResult.status == AESinkTransportStatus::SINK_GONE
+                             ? PendingAudioTransportState::SINK_GONE
+                             : PendingAudioTransportState::ERROR);
       return 0;
     }
     frames -= written;
+    if (!pending->AdvanceAcceptedPrefix(written))
+    {
+      m_extError = true;
+      pending->Terminate(PendingAudioTransportState::ERROR);
+      CLog::Log(LOGERROR,
+                "CActiveAESink::OutputSamples - invalid pending transport prefix advancement");
+      return 0;
+    }
 
     m_sink->GetDelay(status);
 
+    // A6.5_RT02B2A_PREPARED_SEMANTICS
+    //
+    // PREPARED means the exact carrier prefix is now sink-owned and can be
+    // released by the caller once its full payload has been copied. It is
+    // deliberately NOT presentation evidence.
+    //
+    // RT-02B2B will retain this range together with stream/generation/
+    // sequence/class metadata and reconcile it against GetPhysicalCursor().
+    if (preparedOnly)
+    {
+      LogAudioForensic(
+          "AUDIOFRONTIER prepared "
+          "stream={} generation={} sequence={} class={} "
+          "written={} preparedTotal={} remaining={} "
+          "epoch={} begin={} end={} "
+          "sinkDelayMs={:.6f}",
+          pending->streamId,
+          pending->generation,
+          pending->sequence,
+          static_cast<unsigned int>(
+              pending->submissionClass),
+          written,
+          totalFrames - frames,
+          frames,
+          transportResult.preparedRange.epoch,
+          transportResult.preparedRange.beginFrame,
+          transportResult.preparedRange.endFrame,
+          status.GetDelay() * 1000.0);
+    }
+
+    // A6_AUDIO_SUBMISSION_CLASS
+    // A6_BACKEND_REVOCATION_AUTHORITY
+    //
+    // Synchronous-sink compatibility presentation evidence.
+    //
+    // A6.5_RT02B2B3_PHYSICAL_FRONTIER
+    //
+    // PREPARED transport is explicitly excluded by !preparedOnly below and
+    // receives presentation authority only from physical receipt reconciliation.
+    // ACCEPTED/PARTIAL sinks without a separate preparation phase retain their
+    // historical synchronous completion path here.
+    if (m_requestedFormat.m_dataFormat == AE_FMT_RAW &&
+        samples &&
+        !preparedOnly)
+    {
+      const unsigned int acceptedTotal = totalFrames - frames;
+
+      bool stillAuthoritative = true;
+      std::uint64_t currentGeneration =
+          samples->audioSubmissionGeneration;
+
+      if (streamOwnedSubmission)
+      {
+        const auto authority = samples->audioSubmissionAuthority;
+
+        if (!authority)
+        {
+          stillAuthoritative = false;
+          currentGeneration = 0;
+        }
+        else
+        {
+          currentGeneration =
+              authority->generation.load(std::memory_order_acquire);
+
+          stillAuthoritative =
+              currentGeneration ==
+              samples->audioSubmissionGeneration;
+        }
+      }
+
+      if (streamOwnedSubmission && !stillAuthoritative)
+      {
+        // Revocation raced the backend call itself.
+        //
+        // Physical completion is recorded, but this operation has NO
+        // presentation authority and A6.4C must never consume it.
+        CLog::Log(
+            LOGDEBUG,
+            "AUDIOFRONTIER backend-completed-revoked "
+            "stream={} generation={} sequence={} class={} "
+            "currentGeneration={} sourceSamples={} packedFrames={} "
+            "written={} acceptedTotal={} remaining={} "
+            "sinkDelayMs={:.6f} iecPacked={} timingValid={}",
+            samples->audioSubmissionStreamId,
+            samples->audioSubmissionGeneration,
+            samples->audioSubmissionSequence,
+            static_cast<unsigned int>(samples->audioSubmissionClass),
+            currentGeneration,
+            samples->pkt->nb_samples,
+            totalFrames,
+            written,
+            acceptedTotal,
+            frames,
+            status.GetDelay() * 1000.0,
+            m_needIecPack,
+            status.IsValid());
+
+        // A6_DELAY_STATUS_VALIDITY
+        //
+        // Completion happened physically but the generation was revoked.
+        // Preserve buffer accounting only.
+        status.Invalidate();
+        pending->Terminate(PendingAudioTransportState::REVOKED);
+      }
+      else
+      {
+        // A6_C1_BACKEND_PRESENTATION_FRONTIER
+        //
+        // This is the first point where all required facts can coexist:
+        //
+        //   logical MEDIA source anchor
+        //   generation-qualified submission owner
+        //   post-IEC carrier geometry
+        //   positive backend acceptance
+        //   valid physical sink timing
+        //
+        // Synthetic output never publishes MEDIA presentation authority.
+        if (m_stats)
+        {
+          const bool isMedia =
+              samples->audioSubmissionClass == 1;
+
+          const bool isTrueHD =
+              m_sinkFormat.m_streamInfo.m_type ==
+                  CAEStreamInfo::STREAM_TYPE_TRUEHD;
+
+          if (!isMedia)
+          {
+            m_stats->ObserveAudioPresentationNonMedia();
+
+            LogAudioForensic(
+                "A6FRONTIER contaminate stream={} generation={} "
+                "sequence={} class={} written={} packedFrames={}",
+                samples->audioSubmissionStreamId,
+                samples->audioSubmissionGeneration,
+                samples->audioSubmissionSequence,
+                static_cast<unsigned int>(
+                    samples->audioSubmissionClass),
+                written,
+                totalFrames);
+          }
+          else if (isTrueHD &&
+                   m_needIecPack &&
+                   m_sinkFormat.m_sampleRate > 0)
+          {
+            const unsigned int carrierRate =
+                m_sinkFormat.m_sampleRate;
+
+            const double acceptedMediaDurationMs =
+                static_cast<double>(written) *
+                1000.0 /
+                static_cast<double>(carrierRate);
+
+            m_stats->ObserveAudioPresentationPhysicalProgress(
+                acceptedMediaDurationMs,
+                status);
+
+            const double carrierDurationMs =
+                static_cast<double>(totalFrames) *
+                1000.0 /
+                static_cast<double>(carrierRate);
+
+            const double sourceDurationMs =
+                samples->audioPresentationDurationMs;
+
+            const double onePercentDuration =
+                sourceDurationMs * 0.01;
+
+            const double durationToleranceMs =
+                onePercentDuration > 0.25
+                    ? onePercentDuration
+                    : 0.25;
+
+            const bool durationMatchesCarrier =
+                sourceDurationMs > 0.0 &&
+                carrierDurationMs + durationToleranceMs >=
+                    sourceDurationMs &&
+                sourceDurationMs + durationToleranceMs >=
+                    carrierDurationMs;
+
+            const bool sourceQualified =
+                samples->audioPresentationHasPts &&
+                samples->audioPresentationSourceComplete &&
+                samples->audioPresentationSourceOffset == 0 &&
+                samples->audioPresentationSourceFrames > 0 &&
+                samples->audioPresentationOwnedFrames ==
+                    samples->audioPresentationSourceFrames;
+
+            const bool geometryQualified =
+                totalFrames > 0 &&
+                acceptedTotal > 0 &&
+                acceptedTotal <= totalFrames &&
+                durationMatchesCarrier;
+
+            const bool candidateQualified =
+                sourceQualified &&
+                geometryQualified &&
+                status.IsValid();
+
+            if (candidateQualified)
+            {
+              CEngineStats::AudioPresentationFrontier frontier;
+
+              frontier.valid = true;
+
+              frontier.streamId =
+                  samples->audioSubmissionStreamId;
+
+              frontier.generation =
+                  samples->audioSubmissionGeneration;
+
+              frontier.sequence =
+                  samples->audioSubmissionSequence;
+
+              frontier.acceptedCarrierFrames =
+                  acceptedTotal;
+
+              frontier.totalCarrierFrames =
+                  totalFrames;
+
+              frontier.carrierRate =
+                  carrierRate;
+
+              frontier.sourceDurationMs =
+                  sourceDurationMs;
+
+              // Authoritative physical progression:
+              //
+              // Never derive TrueHD time from encoded RAW byte count.
+              // acceptedTotal is the physically accepted IEC carrier prefix.
+              frontier.acceptedEndPtsMs =
+                  samples->audioPresentationStartPtsMs +
+                  static_cast<double>(acceptedTotal) *
+                      1000.0 /
+                      static_cast<double>(carrierRate);
+
+              frontier.physicalDelay =
+                  status;
+
+              // A6.6_03A3B2B_SINK_HANDOFF
+              //
+              // Existing qualified TrueHD relationship:
+              //
+              //     MEDIA ms == PHYSICAL carrier ms
+              frontier.projection =
+                  AudioPresentationProjection::
+                      PHYSICAL_RATE_LINEAR;
+
+              const bool published =
+                  m_stats->PublishAudioPresentationFrontier(
+                      frontier);
+
+              const double physicalDelayMs =
+                  status.GetDelay() * 1000.0;
+
+              const double playingPtsMs =
+                  frontier.acceptedEndPtsMs -
+                  physicalDelayMs;
+
+              LogAudioForensic(
+                  "A6FRONTIER publish stream={} generation={} "
+                  "sequence={} published={} "
+                  "acceptedCarrier={} totalCarrier={} rate={} "
+                  "sourcePtsMs={:.6f} sourceDurationMs={:.6f} "
+                  "acceptedEndPtsMs={:.6f} physicalDelayMs={:.6f} "
+                  "playingPtsMs={:.6f}",
+                  frontier.streamId,
+                  frontier.generation,
+                  frontier.sequence,
+                  published,
+                  frontier.acceptedCarrierFrames,
+                  frontier.totalCarrierFrames,
+                  frontier.carrierRate,
+                  samples->audioPresentationStartPtsMs,
+                  frontier.sourceDurationMs,
+                  frontier.acceptedEndPtsMs,
+                  physicalDelayMs,
+                  playingPtsMs);
+            }
+            else
+            {
+              LogAudioForensic(
+                  "A6FRONTIER candidate-unavailable "
+                  "stream={} generation={} sequence={} "
+                  "hasPts={} sourceComplete={} sourceOffset={} "
+                  "sourceFrames={} ownedFrames={} "
+                  "sourceDurationMs={:.6f} "
+                  "carrierDurationMs={:.6f} "
+                  "durationMatch={} timingValid={} "
+                  "acceptedCarrier={} totalCarrier={} rate={}",
+                  samples->audioSubmissionStreamId,
+                  samples->audioSubmissionGeneration,
+                  samples->audioSubmissionSequence,
+                  samples->audioPresentationHasPts,
+                  samples->audioPresentationSourceComplete,
+                  samples->audioPresentationSourceOffset,
+                  samples->audioPresentationSourceFrames,
+                  samples->audioPresentationOwnedFrames,
+                  sourceDurationMs,
+                  carrierDurationMs,
+                  durationMatchesCarrier,
+                  status.IsValid(),
+                  acceptedTotal,
+                  totalFrames,
+                  carrierRate);
+            }
+          }
+        }
+
+        LogAudioForensic(
+            "AUDIOFRONTIER backend-accepted stream={} generation={} "
+            "sequence={} class={} sourceSamples={} packedFrames={} "
+            "written={} acceptedTotal={} remaining={} "
+            "sinkDelayMs={:.6f} iecPacked={} timingValid={}",
+            samples->audioSubmissionStreamId,
+            samples->audioSubmissionGeneration,
+            samples->audioSubmissionSequence,
+            static_cast<unsigned int>(samples->audioSubmissionClass),
+            samples->pkt->nb_samples,
+            totalFrames,
+            written,
+            acceptedTotal,
+            frames,
+            status.GetDelay() * 1000.0,
+            m_needIecPack,
+            status.IsValid());
+      }
+    }
+
     if (m_requestedFormat.m_dataFormat != AE_FMT_RAW)
       m_stats->UpdateSinkDelay(status, samples->pool ? written : 0);
+
+    // One actor turn performs one bounded sink-admission attempt.
+    //
+    // For synchronous sinks that admission is physical ACCEPTED/PARTIAL.
+    // For RT PipeWire it is PREPARED only. A remaining exact suffix stays
+    // owned by m_pendingTransport and is retried from the event loop, so
+    // control messages can run before it is touched again.
+    if (!pending->IsTerminal())
+      return status.delay * 1000;
   }
 
   if (m_requestedFormat.m_dataFormat == AE_FMT_RAW)

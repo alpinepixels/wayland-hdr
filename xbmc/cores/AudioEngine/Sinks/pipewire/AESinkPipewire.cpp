@@ -21,12 +21,16 @@
 #include "utils/log.h"
 
 #include <algorithm>
+#include <charconv>
 
 #include <pipewire/keys.h>
 #include <spa/param/audio/format-utils.h>
 #include <spa/param/audio/raw.h>
 #include <spa/pod/builder.h>
+#include <spa/utils/keys.h>
 #include <spa/utils/result.h>
+#include <cmath>
+#include <limits>
 
 using namespace std::chrono_literals;
 
@@ -223,30 +227,188 @@ std::vector<CAEStreamInfo::DataType> PWIEC958CodecToAEStreamInfoDataTypeList(
   return {};
 }
 
-std::chrono::duration<double, std::ratio<1>> PWTimeToAEDelay(const pw_time& time,
-                                                             const uint32_t& samplerate)
+// A6_DELAY_STATUS_VALIDITY
+std::chrono::duration<double, std::ratio<1>> PWTimeToAEDelay(
+    const pw_time& time,
+    const uint32_t& samplerate,
+    const uint64_t nowNsec)
 {
-  const auto now = std::chrono::steady_clock::now();
+  // pw_time.now and pw_stream_get_nsec() share PipeWire's clock domain.
+  const double diffNsec =
+      static_cast<double>(
+          nowNsec - static_cast<uint64_t>(time.now));
 
-  const int64_t diff = now.time_since_epoch().count() - time.now;
-  const int64_t elapsed = (time.rate.denom * diff) / (time.rate.num * SPA_NSEC_PER_SEC);
+  // Use floating point for the intermediate calculation so
+  // rate.denom * diff cannot overflow int64_t before division.
+  const double elapsed =
+      (static_cast<double>(time.rate.denom) * diffNsec) /
+      (static_cast<double>(time.rate.num) *
+       static_cast<double>(SPA_NSEC_PER_SEC));
 
-  const double fraction = static_cast<double>(time.rate.num) / time.rate.denom;
+  const double fraction =
+      static_cast<double>(time.rate.num) /
+      static_cast<double>(time.rate.denom);
 
-  const auto delay = std::chrono::duration<double, std::ratio<1>>(
-      (time.buffered * fraction) + ((time.delay - elapsed) * fraction) +
-      (static_cast<double>(time.queued) / samplerate));
+  // PipeWire permits negative graph delay; playback may clamp it to zero.
+  const double remainingGraphTicks =
+      std::max(
+          0.0,
+          static_cast<double>(time.delay) - elapsed);
 
-  return delay;
+  const double bufferedSeconds =
+      static_cast<double>(time.buffered) /
+      static_cast<double>(samplerate);
+
+  const double queuedSeconds =
+      static_cast<double>(time.queued) /
+      static_cast<double>(samplerate);
+
+  const double graphSeconds =
+      remainingGraphTicks * fraction;
+
+  return std::chrono::duration<double, std::ratio<1>>(
+      bufferedSeconds +
+      queuedSeconds +
+      graphSeconds);
 }
 
-constexpr std::chrono::duration<double, std::ratio<1>> DEFAULT_BUFFER_DURATION = 0.100s;
+// A6_PIPEWIRE_DEMAND_BUFFER
+// Keep physical backend capacity small and demand-driven. Two periods
+// remain for normal PipeWire scheduling, but total nominal inventory
+// is reduced from 100ms to 50ms.
+constexpr std::chrono::duration<double, std::ratio<1>>
+    DEFAULT_BUFFER_DURATION = 0.050s;
 constexpr unsigned int DEFAULT_NUM_PERIODS = 2;
+
+std::string GetParentAudioDeviceName(const KODI::PIPEWIRE::CPipewireRegistry& registry,
+                                     const std::string& parentId)
+{
+  if (parentId.empty())
+    return {};
+
+  uint32_t id{0};
+  const auto parseResult = std::from_chars(
+      parentId.data(), parentId.data() + parentId.size(), id);
+  if (parseResult.ec != std::errc{} || parseResult.ptr != parentId.data() + parentId.size())
+    return {};
+
+  return registry.GetAudioDeviceName(id);
+}
 
 } // namespace
 
 using namespace AE::SINK;
 using namespace KODI;
+
+PipewireEndpointResolutionResult AE::SINK::ResolvePipewireEndpoint(
+    const PipewireEndpointIdentity& identity,
+    const std::vector<PipewireEndpointCandidate>& candidates)
+{
+  const bool hasAuthoritativeParentRoute = !identity.parentDeviceName.empty() &&
+                                            !identity.alsaPath.empty();
+
+  std::vector<std::size_t> matches;
+
+  for (std::size_t index = 0; index < candidates.size(); ++index)
+  {
+    const auto& candidate = candidates[index];
+    if (candidate.mediaClass != "Audio/Sink")
+      continue;
+
+    if (hasAuthoritativeParentRoute)
+    {
+      if (!candidate.identity.parentDeviceName.empty() &&
+          !candidate.identity.alsaPath.empty() &&
+          identity.parentDeviceName == candidate.identity.parentDeviceName &&
+          identity.alsaPath == candidate.identity.alsaPath)
+        matches.emplace_back(index);
+
+      continue;
+    }
+
+    // A legacy match must not override contradictory parent-device or
+    // ALSA-route evidence exposed by a candidate.
+    if ((!identity.parentDeviceName.empty() &&
+         !candidate.identity.parentDeviceName.empty() &&
+         identity.parentDeviceName != candidate.identity.parentDeviceName) ||
+        (!identity.alsaPath.empty() && !candidate.identity.alsaPath.empty() &&
+         identity.alsaPath != candidate.identity.alsaPath))
+      continue;
+
+    if (!identity.objectPath.empty() && !candidate.identity.objectPath.empty() &&
+        identity.objectPath == candidate.identity.objectPath)
+      matches.emplace_back(index);
+  }
+
+  if (!matches.empty())
+  {
+    if (matches.size() != 1)
+      return {PipewireEndpointResolution::AMBIGUOUS, 0};
+
+    return {PipewireEndpointResolution::UNIQUE_MATCH, matches.front()};
+  }
+
+  if (matches.empty())
+    return {PipewireEndpointResolution::NO_MATCH, 0};
+
+  if (matches.size() != 1)
+    return {PipewireEndpointResolution::AMBIGUOUS, 0};
+
+  return {PipewireEndpointResolution::UNIQUE_MATCH, matches.front()};
+}
+
+bool AE::SINK::ShouldRebindPipewireEndpoint(
+    bool terminalError,
+    bool oldTargetPresent,
+    bool replacementAttempted,
+    PipewireEndpointResolution resolution)
+{
+  return terminalError && !oldTargetPresent && !replacementAttempted &&
+         resolution == PipewireEndpointResolution::UNIQUE_MATCH;
+}
+
+AESinkTopologyStatus AE::SINK::ClassifyPipewireTopology(
+    bool oldTargetPresent,
+    bool parentDevicePresent,
+    PipewireEndpointResolution resolution,
+    bool passthrough,
+    bool codecMetadataPublished,
+    bool rawCodecSupported)
+{
+  if (oldTargetPresent)
+  {
+    CLog::Log(LOGDEBUG, "AUDIOTOPOLOGY probe result=CURRENT");
+    return AESinkTopologyStatus::CURRENT;
+  }
+
+  if (!parentDevicePresent || resolution == PipewireEndpointResolution::AMBIGUOUS)
+    return AESinkTopologyStatus::LOST;
+
+  if (resolution == PipewireEndpointResolution::NO_MATCH)
+    return AESinkTopologyStatus::TRANSITIONING;
+
+  if (passthrough && !codecMetadataPublished)
+    return AESinkTopologyStatus::TRANSITIONING;
+
+  if (passthrough && !rawCodecSupported)
+    return AESinkTopologyStatus::LOST;
+
+  return AESinkTopologyStatus::REPLACED;
+}
+
+bool AE::SINK::IsSamePipewireIncarnation(
+    const KODI::PIPEWIRE::PipewireTarget& original,
+    const PipewireEndpointCandidate& candidate)
+{
+  if (original.registryNodeId == PW_ID_ANY ||
+      original.registryNodeId != candidate.registryNodeId)
+    return false;
+
+  if (original.objectSerial.empty() || candidate.objectSerial.empty())
+    return true;
+
+  return original.objectSerial == candidate.objectSerial;
+}
 
 std::unique_ptr<PIPEWIRE::CPipewire> pipewire;
 
@@ -419,9 +581,180 @@ bool CAESinkPipewire::SupportsRawFormat(const AEAudioFormat& format,
          PipewireRawFormatAdmission::SUPPORTED;
 }
 
-bool CAESinkPipewire::Initialize(AEAudioFormat& format, std::string& device)
+bool CAESinkPipewire::HasRecoveryContext(bool recoveryContextValid, bool streamPresent)
+{
+  return recoveryContextValid && streamPresent;
+}
+
+CAESinkPipewire::ActivationResult CAESinkPipewire::ActivateTarget(
+    const PIPEWIRE::PipewireTarget& selection,
+    const PipewireEndpointIdentity& endpointIdentity,
+    const std::string& deviceName,
+    const AEAudioFormat& format,
+    bool passthrough)
 {
   auto& core = pipewire->GetCore();
+  auto& loop = pipewire->GetThreadLoop();
+
+  const unsigned int frames = format.m_frames;
+  const unsigned int bufferChannels = format.m_channelLayout.Count();
+  auto dataFormat = format.m_dataFormat;
+  const spa_audio_format pwFormat =
+      passthrough ? SPA_AUDIO_FORMAT_ENCODED : AEFormatToPWFormat(dataFormat);
+  const unsigned int transportFrameSize = format.m_frameSize;
+  if (frames == 0 || bufferChannels == 0 || transportFrameSize == 0)
+    return ActivationResult::FAILED;
+
+  std::string fraction = StringUtils::Format("{}/{}", frames, format.m_sampleRate);
+  std::string srate = StringUtils::Format("1/{}", format.m_sampleRate);
+  std::array<spa_dict_item, 6> items = {
+      SPA_DICT_ITEM_INIT(PW_KEY_MEDIA_TYPE, "Audio"),
+      SPA_DICT_ITEM_INIT(PW_KEY_MEDIA_CATEGORY, "Playback"),
+      SPA_DICT_ITEM_INIT(PW_KEY_APP_NAME, CCompileInfo::GetAppName()),
+      SPA_DICT_ITEM_INIT(PW_KEY_NODE_NAME, CCompileInfo::GetAppName()),
+      SPA_DICT_ITEM_INIT(PW_KEY_NODE_LATENCY, fraction.c_str()),
+      SPA_DICT_ITEM_INIT(PW_KEY_NODE_RATE, srate.c_str())};
+
+  std::vector<spa_audio_channel> pwChannels;
+  auto channelLayout = format.m_channelLayout;
+  if (!passthrough)
+    pwChannels = AEChannelMapToPWChannelMap(channelLayout);
+
+  std::array<uint8_t, 1024> buffer;
+  auto builder = SPA_POD_BUILDER_INIT(buffer.data(), buffer.size());
+  std::vector<const spa_pod*> params;
+  const uint32_t buf_minsize = frames * transportFrameSize;
+  params.emplace_back(static_cast<const spa_pod*>(spa_pod_builder_add_object(
+      &builder, SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers,
+      SPA_PARAM_BUFFERS_blocks, SPA_POD_Int(1),
+      SPA_PARAM_BUFFERS_size, SPA_POD_CHOICE_RANGE_Int(buf_minsize, buf_minsize, INT32_MAX),
+      SPA_PARAM_BUFFERS_stride, SPA_POD_Int(transportFrameSize))));
+
+  const pw_stream_flags flags = PIPEWIRE::GetPipewireStreamFlags(passthrough);
+  if (!passthrough)
+  {
+    spa_audio_info_raw info{};
+    info.format = pwFormat;
+    info.flags = SPA_AUDIO_FLAG_NONE;
+    info.rate = format.m_sampleRate;
+    info.channels = static_cast<uint32_t>(pwChannels.size());
+    for (size_t index = 0; index < pwChannels.size(); ++index)
+      info.position[index] = pwChannels[index];
+    params.emplace_back(spa_format_audio_raw_build(&builder, SPA_PARAM_EnumFormat, &info));
+  }
+  else
+  {
+    spa_audio_info_iec958 info{};
+    info.codec = AEStreamInfoDataTypeToPWIEC958Codec(format.m_streamInfo.m_type);
+    info.flags = SPA_AUDIO_FLAG_NONE;
+    info.rate = format.m_sampleRate;
+    params.emplace_back(spa_format_audio_iec958_build(&builder, SPA_PARAM_EnumFormat, &info));
+  }
+
+  const PIPEWIRE::PipewireStreamPolicy streamPolicy{passthrough, selection.targetObject};
+  m_stream = std::make_unique<PIPEWIRE::CPipewireStream>(core, streamPolicy);
+  auto properties = SPA_DICT_INIT(items.data(), items.size());
+  m_stream->UpdateProperties(&properties);
+  m_stream->ConfigureRealtimeTransport(transportFrameSize, DEFAULT_NUM_PERIODS * frames);
+  m_stream->SetTransportWakeup(m_transportWakeup);
+
+  const uint32_t connectTargetId = PIPEWIRE::GetPipewireConnectTargetId();
+  CLog::Log(LOGDEBUG,
+            "PIPEWIRETARGET endpoint parent.device.name='{}' api.alsa.path='{}' "
+            "object.path='{}' currentNode='{}'",
+            endpointIdentity.parentDeviceName, endpointIdentity.alsaPath,
+            endpointIdentity.objectPath, selection.nodeName);
+  CLog::Log(LOGDEBUG,
+            "PIPEWIRETARGET configure raw={} streamType={} device='{}' "
+            "registryNodeId={} object.id='{}' object.serial='{}' device.id='{}' "
+            "target.object='{}' source={} connectTargetId={} flags={}",
+            passthrough, static_cast<int>(format.m_streamInfo.m_type), deviceName,
+            selection.registryNodeId, selection.objectId, selection.objectSerial,
+            selection.deviceId, selection.targetObject,
+            PIPEWIRE::PipewireTargetObjectSourceName(selection.source), connectTargetId,
+            static_cast<unsigned int>(flags));
+
+  if (!m_stream->Connect(connectTargetId, PW_DIRECTION_OUTPUT, params, flags))
+  {
+    m_stream.reset();
+    return ActivationResult::FAILED;
+  }
+
+  pw_stream_state state;
+  const auto connectionDeadline = std::chrono::steady_clock::now() + 5s;
+  while (true)
+  {
+    state = m_stream->GetState();
+    if (state == PW_STREAM_STATE_PAUSED)
+      break;
+    if (m_stream->HasTerminalError() || state == PW_STREAM_STATE_ERROR ||
+        state == PW_STREAM_STATE_UNCONNECTED)
+    {
+      const bool terminal = m_stream->HasTerminalError();
+      m_stream.reset();
+      return terminal ? ActivationResult::TERMINAL_ERROR : ActivationResult::FAILED;
+    }
+    const auto remaining = connectionDeadline - std::chrono::steady_clock::now();
+    if (remaining <= 0s)
+    {
+      m_stream.reset();
+      return ActivationResult::FAILED;
+    }
+    const auto pollInterval =
+        std::chrono::duration_cast<std::chrono::steady_clock::duration>(50ms);
+    const int ret = loop.Wait(std::min(remaining, pollInterval));
+    if (ret < 0 && ret != -ETIMEDOUT)
+    {
+      m_stream.reset();
+      return ActivationResult::FAILED;
+    }
+  }
+
+  if (!m_stream->SetActive(true))
+  {
+    m_stream.reset();
+    return ActivationResult::FAILED;
+  }
+
+  const auto activationDeadline = std::chrono::steady_clock::now() + 5s;
+  while (!m_stream->IsWritable())
+  {
+    state = m_stream->GetState();
+    if (m_stream->HasTerminalError() || state == PW_STREAM_STATE_ERROR ||
+        state == PW_STREAM_STATE_UNCONNECTED)
+    {
+      const bool terminal = m_stream->HasTerminalError();
+      m_stream->SetActive(false);
+      m_stream.reset();
+      return terminal ? ActivationResult::TERMINAL_ERROR : ActivationResult::FAILED;
+    }
+    const auto remaining = activationDeadline - std::chrono::steady_clock::now();
+    if (remaining <= 0s)
+    {
+      m_stream->SetActive(false);
+      m_stream.reset();
+      return ActivationResult::FAILED;
+    }
+    const auto pollInterval =
+        std::chrono::duration_cast<std::chrono::steady_clock::duration>(50ms);
+    const int ret = loop.Wait(std::min(remaining, pollInterval));
+    if (ret < 0 && ret != -ETIMEDOUT)
+    {
+      m_stream->SetActive(false);
+      m_stream.reset();
+      return ActivationResult::FAILED;
+    }
+  }
+
+  return ActivationResult::SUCCESS;
+}
+
+bool CAESinkPipewire::Initialize(AEAudioFormat& format, std::string& device)
+{
+  m_recoveryContextValid = false;
+  m_endpointIdentity = {};
+  m_targetSelection = {};
+
   auto& loop = pipewire->GetThreadLoop();
 
   PIPEWIRE::CLoopLockGuard lock(loop);
@@ -429,36 +762,76 @@ bool CAESinkPipewire::Initialize(AEAudioFormat& format, std::string& device)
   auto& registry = pipewire->GetRegistry();
   auto& nodes = registry.GetNodes();
 
-  uint32_t id;
   AEDataTypeList streamTypes;
-  std::string targetIdentity;
+  PIPEWIRE::PipewireTarget targetSelection;
+  PipewireEndpointIdentity endpointIdentity;
   if (device == "Default")
   {
-    id = PW_ID_ANY;
+    targetSelection.targetObject.clear();
   }
   else
   {
-    auto target = std::find_if(nodes.begin(), nodes.end(),
-                               [&device](const auto& p)
-                               {
-                                 const auto& [nodeId, node] = p;
-                                 return device == node->Get(PW_KEY_NODE_NAME);
-                               });
-    if (target == nodes.end())
+    auto targetIt = std::find_if(nodes.begin(), nodes.end(),
+                                 [&device](const auto& p)
+                                 {
+                                   const auto& [nodeId, node] = p;
+                                   return device == node->Get(PW_KEY_NODE_NAME);
+                                 });
+    if (targetIt == nodes.end())
+    {
+      CLog::Log(LOGERROR,
+                "CAESinkPipewire::{} - raw={} device='{}' target resolution failed "
+                "reason=node-name-not-present",
+                __FUNCTION__, format.m_dataFormat == AE_FMT_RAW, device);
       return false;
+    }
 
-    id = target->first;
-    targetIdentity = target->second->Get(PW_KEY_OBJECT_SERIAL);
-    if (targetIdentity.empty())
-      targetIdentity = target->second->Get(PW_KEY_NODE_NAME);
-    for (const auto& codec : target->second->GetIEC958Codecs())
+    const auto& node = targetIt->second;
+    if (!node->HasInfo())
+    {
+      CLog::Log(LOGERROR,
+                "CAESinkPipewire::{} - device='{}' target resolution failed "
+                "reason=node-info-not-present",
+                __FUNCTION__, device);
+      return false;
+    }
+
+    if (node->Get(PW_KEY_MEDIA_CLASS) != "Audio/Sink")
+    {
+      CLog::Log(LOGERROR,
+                "CAESinkPipewire::{} - device='{}' target resolution failed "
+                "reason=not-audio-sink",
+                __FUNCTION__, device);
+      return false;
+    }
+
+    endpointIdentity = {
+        GetParentAudioDeviceName(registry, node->Get(PW_KEY_DEVICE_ID)),
+        node->Get(SPA_KEY_API_ALSA_PATH),
+        node->Get(PW_KEY_OBJECT_PATH)};
+    targetSelection = PIPEWIRE::MakePipewireTarget(
+        targetIt->first, node->Get(PW_KEY_NODE_NAME), node->Get(PW_KEY_OBJECT_ID),
+        node->Get(PW_KEY_OBJECT_SERIAL), node->Get(PW_KEY_DEVICE_ID));
+    for (const auto& codec : node->GetIEC958Codecs())
     {
       auto types = PWIEC958CodecToAEStreamInfoDataTypeList(codec);
       streamTypes.insert(streamTypes.end(), types.begin(), types.end());
     }
+
+    if (targetSelection.targetObject.empty())
+    {
+      CLog::Log(LOGERROR,
+                "CAESinkPipewire::{} - raw={} device='{}' registryNodeId={} "
+                "target resolution failed reason=no-node-name-or-object-serial",
+                __FUNCTION__, format.m_dataFormat == AE_FMT_RAW, device,
+                targetSelection.registryNodeId);
+      return false;
+    }
   }
 
   bool passthrough = (format.m_dataFormat == AE_FMT_RAW);
+  const AEAudioFormat requestedFormat = format;
+  m_lastRtStatsLogCallbacks = 0;
 
   // PipeWire's synthetic Default entry has no endpoint-qualified encoded
   // capabilities. An explicit node must advertise this exact stream type.
@@ -481,27 +854,10 @@ bool CAESinkPipewire::Initialize(AEAudioFormat& format, std::string& device)
       format.m_channelLayout = AE_CH_LAYOUT_7_1;
   }
 
-  const PIPEWIRE::PipewireStreamPolicy streamPolicy{passthrough, targetIdentity};
-  m_stream = std::make_unique<PIPEWIRE::CPipewireStream>(core, streamPolicy);
-
   uint32_t frames =
       std::nearbyint((DEFAULT_BUFFER_DURATION / DEFAULT_NUM_PERIODS).count() * format.m_sampleRate);
-  std::string fraction = StringUtils::Format("{}/{}", frames, format.m_sampleRate);
 
   m_latency = DEFAULT_NUM_PERIODS * frames * 1.0s / format.m_sampleRate;
-
-  std::string srate = StringUtils::Format("1/{}", format.m_sampleRate);
-
-  std::array<spa_dict_item, 6> items = {
-      SPA_DICT_ITEM_INIT(PW_KEY_MEDIA_TYPE, "Audio"),
-      SPA_DICT_ITEM_INIT(PW_KEY_MEDIA_CATEGORY, "Playback"),
-      SPA_DICT_ITEM_INIT(PW_KEY_APP_NAME, CCompileInfo::GetAppName()),
-      SPA_DICT_ITEM_INIT(PW_KEY_NODE_NAME, CCompileInfo::GetAppName()),
-      SPA_DICT_ITEM_INIT(PW_KEY_NODE_LATENCY, fraction.c_str()),
-      SPA_DICT_ITEM_INIT(PW_KEY_NODE_RATE, srate.c_str())};
-
-  auto properties = SPA_DICT_INIT(items.data(), items.size());
-  m_stream->UpdateProperties(&properties);
 
   auto pwFormat = AEFormatToPWFormat(format.m_dataFormat);
   format.m_dataFormat = PWFormatToAEFormat(pwFormat);
@@ -526,165 +882,364 @@ bool CAESinkPipewire::Initialize(AEAudioFormat& format, std::string& device)
     return false;
   }
 
-  std::array<uint8_t, 1024> buffer;
-  auto builder = SPA_POD_BUILDER_INIT(buffer.data(), buffer.size());
-
-  std::vector<const spa_pod*> params;
-
-  // clang-format off
-  uint32_t buf_minsize = frames * bufferChannels * PWFormatToSampleSize(pwFormat);
-  params.emplace_back(static_cast<const spa_pod*>(spa_pod_builder_add_object(
-      &builder, SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers,
-          SPA_PARAM_BUFFERS_blocks, SPA_POD_Int(1),
-          SPA_PARAM_BUFFERS_size, SPA_POD_CHOICE_RANGE_Int(buf_minsize, buf_minsize, INT32_MAX),
-          SPA_PARAM_BUFFERS_stride, SPA_POD_Int(bufferChannels * PWFormatToSampleSize(pwFormat)))));
-  // clang-format on
-
-  pw_stream_flags flags = PIPEWIRE::GetPipewireStreamFlags(passthrough);
-
-  if (!passthrough)
-  {
-    spa_audio_info_raw info{};
-    info.format = pwFormat;
-    info.flags = SPA_AUDIO_FLAG_NONE;
-    info.rate = format.m_sampleRate;
-    info.channels = static_cast<uint32_t>(bufferChannels);
-
-    for (size_t index = 0; index < pwChannels.size(); index++)
-      info.position[index] = pwChannels[index];
-
-    params.emplace_back(spa_format_audio_raw_build(&builder, SPA_PARAM_EnumFormat, &info));
-  }
+  const unsigned int transportFrameSize =
+      bufferChannels *
+      PWFormatToSampleSize(pwFormat);
 
   if (passthrough)
-  {
-    spa_audio_info_iec958 info{};
-    info.codec = AEStreamInfoDataTypeToPWIEC958Codec(format.m_streamInfo.m_type);
-    info.flags = SPA_AUDIO_FLAG_NONE;
-    info.rate = format.m_sampleRate;
-
-    params.emplace_back(spa_format_audio_iec958_build(&builder, SPA_PARAM_EnumFormat, &info));
-
     format.m_dataFormat = AE_FMT_S16NE;
-  }
 
-  if (!m_stream->Connect(id, PW_DIRECTION_OUTPUT, params, flags))
+  format.m_frameSize = transportFrameSize;
+  format.m_frames = frames;
+
+  bool replacementAttempted = false;
+  auto activation = ActivateTarget(targetSelection, endpointIdentity, device, format, passthrough);
+
+  if (activation == ActivationResult::TERMINAL_ERROR && !replacementAttempted &&
+      ((!endpointIdentity.parentDeviceName.empty() && !endpointIdentity.alsaPath.empty()) ||
+       !endpointIdentity.objectPath.empty()) &&
+      !targetSelection.targetObject.empty())
   {
-    m_stream.reset();
-    return false;
-  }
+    bool oldTargetPresent = false;
+    std::vector<PipewireEndpointCandidate> candidates;
+    candidates.reserve(nodes.size());
 
-  CLog::Log(LOGDEBUG, "CAESinkPipewire::{} - rate: {}", __FUNCTION__, format.m_sampleRate);
-  CLog::Log(LOGDEBUG, "CAESinkPipewire::{} - channels: {}", __FUNCTION__, bufferChannels);
-  CLog::Log(LOGDEBUG, "CAESinkPipewire::{} - format: {}", __FUNCTION__, PWFormatToString(pwFormat));
-  CLog::Log(LOGDEBUG, "CAESinkPipewire::{} - samplesize: {}", __FUNCTION__,
-            PWFormatToSampleSize(pwFormat));
-  CLog::Log(LOGDEBUG, "CAESinkPipewire::{} - framesize: {}", __FUNCTION__,
-            bufferChannels * PWFormatToSampleSize(pwFormat));
-  CLog::Log(LOGDEBUG, "CAESinkPipewire::{} - latency: {}/{} ({:.3f}s)", __FUNCTION__, frames,
-            format.m_sampleRate, static_cast<double>(frames) / format.m_sampleRate);
-
-  pw_stream_state state;
-  const auto connectionDeadline = std::chrono::steady_clock::now() + 5s;
-  while (true)
-  {
-    state = m_stream->GetState();
-    if (state == PW_STREAM_STATE_PAUSED)
-      break;
-    if (m_stream->HasTerminalError() || state == PW_STREAM_STATE_ERROR ||
-        state == PW_STREAM_STATE_UNCONNECTED)
+    for (const auto& [nodeId, node] : nodes)
     {
-      CLog::Log(LOGERROR, "CAESinkPipewire::{} - stream connection failed in state {}",
-                __FUNCTION__, pw_stream_state_as_string(state));
-      m_stream.reset();
-      return false;
+      if (!node->HasInfo())
+        continue;
+
+      PipewireEndpointCandidate candidate;
+      candidate.identity = {
+          GetParentAudioDeviceName(registry, node->Get(PW_KEY_DEVICE_ID)),
+          node->Get(SPA_KEY_API_ALSA_PATH),
+          node->Get(PW_KEY_OBJECT_PATH)};
+      candidate.mediaClass = node->Get(PW_KEY_MEDIA_CLASS);
+      candidate.nodeName = node->Get(PW_KEY_NODE_NAME);
+      candidate.objectId = node->Get(PW_KEY_OBJECT_ID);
+      candidate.objectSerial = node->Get(PW_KEY_OBJECT_SERIAL);
+      candidate.registryNodeId = nodeId;
+      candidate.iec958CodecsPublished = node->HasIEC958Codecs();
+      oldTargetPresent |= IsSamePipewireIncarnation(targetSelection, candidate);
+      candidates.emplace_back(std::move(candidate));
     }
 
-    const auto remaining = connectionDeadline - std::chrono::steady_clock::now();
-    if (remaining <= 0s)
+    const auto resolution = ResolvePipewireEndpoint(endpointIdentity, candidates);
+    if (!ShouldRebindPipewireEndpoint(true, oldTargetPresent, replacementAttempted,
+                                      resolution.result))
     {
-      CLog::Log(LOGERROR, "CAESinkPipewire::{} - timed out waiting for stream to pause",
-                __FUNCTION__);
-      m_stream.reset();
-      return false;
-    }
-
-    const auto pollInterval =
-        std::chrono::duration_cast<std::chrono::steady_clock::duration>(50ms);
-    const int ret = loop.Wait(std::min(remaining, pollInterval));
-    if (ret < 0 && ret != -ETIMEDOUT)
-    {
-      CLog::Log(LOGERROR,
-                "CAESinkPipewire::{} - failed waiting for stream to pause: {}",
-                __FUNCTION__, spa_strerror(ret));
-      m_stream.reset();
-      return false;
-    }
-  }
-
-  if (!m_stream->SetActive(true))
-  {
-    CLog::Log(LOGERROR, "CAESinkPipewire::{} - failed to activate stream", __FUNCTION__);
-    m_stream.reset();
-    return false;
-  }
-
-  // A connected PAUSED stream is not writable. Activation is complete only
-  // after PipeWire enters STREAMING and its process callback publishes the
-  // first buffer request.
-  //
-  // Recheck state at short intervals so terminal errors are observed promptly
-  // while retaining the existing five-second overall activation deadline.
-  const auto activationDeadline = std::chrono::steady_clock::now() + 5s;
-  while (!m_stream->IsWritable())
-  {
-    state = m_stream->GetState();
-    if (m_stream->HasTerminalError() || state == PW_STREAM_STATE_ERROR ||
-        state == PW_STREAM_STATE_UNCONNECTED)
-    {
-      if (m_stream->HasTerminalError())
+      if (oldTargetPresent)
+      {
         CLog::Log(LOGERROR,
-                  "CAESinkPipewire::{} - stream activation failed after terminal PipeWire error",
-                  __FUNCTION__);
+                  "PIPEWIRETARGET replacement-failed oldNode='{}' "
+                  "reason=target-still-present",
+                  targetSelection.nodeName);
+      }
       else
-        CLog::Log(LOGERROR, "CAESinkPipewire::{} - stream activation failed in state {}",
-                  __FUNCTION__, pw_stream_state_as_string(state));
-      m_stream->SetActive(false);
-      m_stream.reset();
-      return false;
+      {
+        CLog::Log(LOGERROR,
+                  "PIPEWIRETARGET replacement-failed oldNode='{}' reason={}",
+                  targetSelection.nodeName,
+                  resolution.result == PipewireEndpointResolution::AMBIGUOUS
+                      ? "ambiguous-successor"
+                      : "no-successor");
+      }
     }
-
-    const auto remaining = activationDeadline - std::chrono::steady_clock::now();
-    if (remaining <= 0s)
+    else
     {
-      CLog::Log(LOGERROR, "CAESinkPipewire::{} - timed out waiting for writable stream",
-                __FUNCTION__);
-      m_stream->SetActive(false);
-      m_stream.reset();
-      return false;
-    }
+      const auto& successor = candidates[resolution.index];
+      auto successorIt = nodes.find(successor.registryNodeId);
+      if (successorIt == nodes.end())
+        return false;
 
-    const auto pollInterval =
-        std::chrono::duration_cast<std::chrono::steady_clock::duration>(50ms);
-    const int ret = loop.Wait(std::min(remaining, pollInterval));
-    if (ret < 0 && ret != -ETIMEDOUT)
-    {
-      CLog::Log(LOGERROR, "CAESinkPipewire::{} - failed waiting for writable stream: {}",
-                __FUNCTION__, spa_strerror(ret));
-      m_stream->SetActive(false);
-      m_stream.reset();
-      return false;
+      const auto& successorNode = successorIt->second;
+      if (passthrough)
+      {
+        streamTypes.clear();
+        for (const auto& codec : successorNode->GetIEC958Codecs())
+        {
+          auto types = PWIEC958CodecToAEStreamInfoDataTypeList(codec);
+          streamTypes.insert(streamTypes.end(), types.begin(), types.end());
+        }
+
+          if (!SupportsRawFormat(requestedFormat, streamTypes))
+          {
+            CLog::Log(LOGERROR,
+                      "PIPEWIRETARGET replacement-admission raw=true streamType={} "
+                      "result=unsupported",
+                      static_cast<int>(format.m_streamInfo.m_type));
+            CLog::Log(LOGERROR,
+                      "PIPEWIRETARGET replacement-failed oldNode='{}' "
+                      "reason=codec-unsupported",
+                      targetSelection.nodeName);
+            return false;
+          }
+
+        CLog::Log(LOGDEBUG,
+                  "PIPEWIRETARGET replacement-admission raw=true streamType={} "
+                  "result=supported",
+                  static_cast<int>(format.m_streamInfo.m_type));
+      }
+
+      CLog::Log(LOGWARNING,
+                "PIPEWIRETARGET replacement oldNode='{}' successorNode='{}' "
+                "reason=target-replaced",
+                targetSelection.nodeName, successor.nodeName);
+      endpointIdentity = successor.identity;
+      targetSelection = PIPEWIRE::MakePipewireTarget(
+          successor.registryNodeId, successorNode->Get(PW_KEY_NODE_NAME),
+          successorNode->Get(PW_KEY_OBJECT_ID), successorNode->Get(PW_KEY_OBJECT_SERIAL),
+          successorNode->Get(PW_KEY_DEVICE_ID));
+      replacementAttempted = true;
+      activation =
+          ActivateTarget(targetSelection, endpointIdentity, device, format, passthrough);
     }
   }
+
+  if (activation != ActivationResult::SUCCESS)
+    return false;
 
   CLog::Log(LOGDEBUG, "CAESinkPipewire::{} - initialized and writable", __FUNCTION__);
 
-  format.m_frameSize = bufferChannels * PWFormatToSampleSize(pwFormat);
-  format.m_frames = frames;
-
   m_format = format;
+  m_passthrough = passthrough;
+  m_requestedRawFormat = requestedFormat;
+  if (device != "Default" && !targetSelection.targetObject.empty() &&
+      ((!endpointIdentity.parentDeviceName.empty() && !endpointIdentity.alsaPath.empty()) ||
+       !endpointIdentity.objectPath.empty()))
+  {
+    m_endpointIdentity = endpointIdentity;
+    m_targetSelection = targetSelection;
+    m_recoveryContextValid = true;
+  }
 
   return true;
+}
+
+bool CAESinkPipewire::RecoverFromSinkGone(std::string& deviceName)
+{
+  if (!HasRecoveryContext(m_recoveryContextValid, static_cast<bool>(m_stream)))
+  {
+    CLog::Log(LOGERROR, "AUDIOSINKRECOVERY result=failed reason=unsupported");
+    return false;
+  }
+
+  auto& loop = pipewire->GetThreadLoop();
+  PIPEWIRE::CLoopLockGuard lock(loop);
+  auto& registry = pipewire->GetRegistry();
+  auto& nodes = registry.GetNodes();
+
+  CLog::Log(LOGWARNING,
+            "AUDIOSINKRECOVERY attempt oldDevice='{}' parent.device.name='{}' "
+            "api.alsa.path='{}' oldRegistryNodeId={} oldSerial='{}'",
+            deviceName, m_endpointIdentity.parentDeviceName, m_endpointIdentity.alsaPath,
+            m_targetSelection.registryNodeId, m_targetSelection.objectSerial);
+
+  bool oldTargetPresent = false;
+  std::vector<PipewireEndpointCandidate> candidates;
+  candidates.reserve(nodes.size());
+  for (const auto& [nodeId, node] : nodes)
+  {
+    if (!node->HasInfo())
+      continue;
+
+    PipewireEndpointCandidate candidate;
+    candidate.identity = {
+        GetParentAudioDeviceName(registry, node->Get(PW_KEY_DEVICE_ID)),
+        node->Get(SPA_KEY_API_ALSA_PATH),
+        node->Get(PW_KEY_OBJECT_PATH)};
+    candidate.mediaClass = node->Get(PW_KEY_MEDIA_CLASS);
+    candidate.nodeName = node->Get(PW_KEY_NODE_NAME);
+    candidate.objectId = node->Get(PW_KEY_OBJECT_ID);
+    candidate.objectSerial = node->Get(PW_KEY_OBJECT_SERIAL);
+    candidate.registryNodeId = nodeId;
+    candidate.iec958CodecsPublished = node->HasIEC958Codecs();
+    oldTargetPresent |= IsSamePipewireIncarnation(m_targetSelection, candidate);
+    candidates.emplace_back(std::move(candidate));
+  }
+
+  if (oldTargetPresent)
+  {
+    CLog::Log(LOGERROR, "AUDIOSINKRECOVERY result=failed reason=old-still-present");
+    return false;
+  }
+
+  const auto resolution = ResolvePipewireEndpoint(m_endpointIdentity, candidates);
+  if (resolution.result == PipewireEndpointResolution::AMBIGUOUS)
+  {
+    CLog::Log(LOGERROR, "AUDIOSINKRECOVERY result=failed reason=ambiguous-successor");
+    return false;
+  }
+  if (resolution.result != PipewireEndpointResolution::UNIQUE_MATCH)
+  {
+    CLog::Log(LOGERROR, "AUDIOSINKRECOVERY result=failed reason=no-successor");
+    return false;
+  }
+
+  const auto& successor = candidates[resolution.index];
+  const auto successorIt = nodes.find(successor.registryNodeId);
+  if (successorIt == nodes.end())
+  {
+    CLog::Log(LOGERROR, "AUDIOSINKRECOVERY result=failed reason=no-successor");
+    return false;
+  }
+
+  const auto successorTarget = PIPEWIRE::MakePipewireTarget(
+      successor.registryNodeId, successor.nodeName, successor.objectId,
+      successor.objectSerial, successorIt->second->Get(PW_KEY_DEVICE_ID));
+
+  if (m_passthrough)
+  {
+    AEDataTypeList streamTypes;
+    for (const auto& codec : successorIt->second->GetIEC958Codecs())
+    {
+      auto types = PWIEC958CodecToAEStreamInfoDataTypeList(codec);
+      streamTypes.insert(streamTypes.end(), types.begin(), types.end());
+    }
+
+    const bool supported = SupportsRawFormat(m_requestedRawFormat, streamTypes);
+    CLog::Log(supported ? LOGDEBUG : LOGERROR,
+              "AUDIOSINKRECOVERY admission raw=true streamType={} result={}",
+              static_cast<int>(m_requestedRawFormat.m_streamInfo.m_type),
+              supported ? "supported" : "unsupported");
+    if (!supported)
+    {
+      CLog::Log(LOGERROR, "AUDIOSINKRECOVERY result=failed reason=codec-unsupported");
+      return false;
+    }
+  }
+
+  const auto oldDevice = deviceName;
+  const auto activation = ActivateTarget(successorTarget, successor.identity, successor.nodeName,
+                                         m_format, m_passthrough);
+  if (activation != ActivationResult::SUCCESS)
+  {
+    CLog::Log(LOGERROR, "AUDIOSINKRECOVERY result=failed reason=activation-failed");
+    return false;
+  }
+
+  m_targetSelection = successorTarget;
+  m_endpointIdentity = successor.identity;
+  deviceName = successor.nodeName;
+
+  CLog::Log(LOGWARNING,
+            "AUDIOSINKRECOVERY successor oldDevice='{}' newDevice='{}' "
+            "newRegistryNodeId={} newSerial='{}'",
+            oldDevice, deviceName, successor.registryNodeId,
+            successor.objectSerial);
+  CLog::Log(LOGWARNING, "AUDIOSINKRECOVERY result=success oldDevice='{}' newDevice='{}'",
+            oldDevice, deviceName);
+  return true;
+}
+
+AESinkTopologyStatus CAESinkPipewire::ProbeTopology()
+{
+  if (!m_recoveryContextValid || !m_stream)
+    return AESinkTopologyStatus::NOT_APPLICABLE;
+
+  auto& loop = pipewire->GetThreadLoop();
+  PIPEWIRE::CLoopLockGuard lock(loop);
+  auto& registry = pipewire->GetRegistry();
+  auto& nodes = registry.GetNodes();
+
+  bool oldTargetPresent = false;
+  std::vector<PipewireEndpointCandidate> candidates;
+  candidates.reserve(nodes.size());
+  for (const auto& [nodeId, node] : nodes)
+  {
+    if (!node->HasInfo())
+      continue;
+
+    PipewireEndpointCandidate candidate;
+    candidate.identity = {
+        GetParentAudioDeviceName(registry, node->Get(PW_KEY_DEVICE_ID)),
+        node->Get(SPA_KEY_API_ALSA_PATH),
+        node->Get(PW_KEY_OBJECT_PATH)};
+    candidate.mediaClass = node->Get(PW_KEY_MEDIA_CLASS);
+    candidate.nodeName = node->Get(PW_KEY_NODE_NAME);
+    candidate.objectId = node->Get(PW_KEY_OBJECT_ID);
+    candidate.objectSerial = node->Get(PW_KEY_OBJECT_SERIAL);
+    candidate.registryNodeId = nodeId;
+    candidate.iec958CodecsPublished = node->HasIEC958Codecs();
+    oldTargetPresent |= IsSamePipewireIncarnation(m_targetSelection, candidate);
+    candidates.emplace_back(std::move(candidate));
+  }
+
+  if (oldTargetPresent)
+  {
+    CLog::Log(LOGDEBUG, "AUDIOTOPOLOGY probe result=CURRENT");
+    return AESinkTopologyStatus::CURRENT;
+  }
+
+  const bool parentDevicePresent =
+      registry.HasAudioDeviceName(m_endpointIdentity.parentDeviceName);
+  const auto resolution = ResolvePipewireEndpoint(m_endpointIdentity, candidates);
+  if (resolution.result == PipewireEndpointResolution::AMBIGUOUS)
+  {
+    CLog::Log(LOGERROR, "AUDIOTOPOLOGY probe result=LOST reason=ambiguous-successor");
+    return AESinkTopologyStatus::LOST;
+  }
+
+  if (!parentDevicePresent)
+  {
+    CLog::Log(LOGERROR, "AUDIOTOPOLOGY probe result=LOST reason=parent-device-absent");
+    return AESinkTopologyStatus::LOST;
+  }
+
+  if (resolution.result == PipewireEndpointResolution::NO_MATCH)
+  {
+    const auto status = ClassifyPipewireTopology(
+        false, true, resolution.result, m_passthrough, false, false);
+    CLog::Log(LOGDEBUG,
+              "AUDIOTOPOLOGY probe result={} reason=old-incarnation-absent-successor-not-present",
+              status == AESinkTopologyStatus::TRANSITIONING ? "TRANSITIONING" : "LOST");
+    return status;
+  }
+
+  const auto& successor = candidates[resolution.index];
+  const auto successorIt = nodes.find(successor.registryNodeId);
+  if (successorIt == nodes.end())
+    return AESinkTopologyStatus::LOST;
+
+  bool codecMetadataPublished = true;
+  bool rawCodecSupported = true;
+  if (m_passthrough)
+  {
+    codecMetadataPublished = successorIt->second->HasIEC958Codecs();
+    AEDataTypeList streamTypes;
+    for (const auto& codec : successorIt->second->GetIEC958Codecs())
+    {
+      auto types = PWIEC958CodecToAEStreamInfoDataTypeList(codec);
+      streamTypes.insert(streamTypes.end(), types.begin(), types.end());
+    }
+
+    const bool supported = SupportsRawFormat(m_requestedRawFormat, streamTypes);
+    if (!codecMetadataPublished)
+    {
+      CLog::Log(LOGDEBUG,
+                "AUDIOTOPOLOGY probe result=TRANSITIONING reason=successor-capability-not-ready");
+      return AESinkTopologyStatus::TRANSITIONING;
+    }
+    CLog::Log(supported ? LOGDEBUG : LOGERROR,
+              "AUDIOSINKRECOVERY admission raw=true streamType={} result={}",
+              static_cast<int>(m_requestedRawFormat.m_streamInfo.m_type),
+              supported ? "supported" : "unsupported");
+    rawCodecSupported = supported;
+  }
+
+  const auto status = ClassifyPipewireTopology(
+      false, parentDevicePresent, resolution.result, m_passthrough,
+      codecMetadataPublished, rawCodecSupported);
+  if (status == AESinkTopologyStatus::LOST && m_passthrough)
+  {
+    CLog::Log(LOGERROR,
+              "AUDIOTOPOLOGY probe result=LOST reason=codec-unsupported");
+  }
+  else if (status == AESinkTopologyStatus::REPLACED)
+  {
+    CLog::Log(LOGDEBUG, "AUDIOTOPOLOGY probe result=REPLACED");
+  }
+  return status;
 }
 
 void CAESinkPipewire::Deinitialize()
@@ -710,102 +1265,509 @@ unsigned int CAESinkPipewire::AddPackets(uint8_t** data,
                                          unsigned int frames_in,
                                          unsigned int offset)
 {
-  unsigned int frames = frames_in;
+  // Legacy callers retain their frame-count API, but PipeWire itself no
+  // longer waits for capacity here.  ActiveAE uses the status-bearing API.
+  return TryAddPackets(data, frames_in, offset).acceptedFrames;
+}
+
+AESinkTransportResult CAESinkPipewire::TryAddPackets(uint8_t** data,
+                                                      unsigned int frames,
+                                                      unsigned int offset)
+{
+  if (!m_stream)
+    return {AESinkTransportStatus::SINK_GONE, 0};
+
+  if (m_stream->HasTerminalError())
+    return {AESinkTransportStatus::SINK_GONE, 0};
+
+  if (m_stream->GetState() != PW_STREAM_STATE_STREAMING)
+    return {AESinkTransportStatus::WOULD_BLOCK, 0};
+
+  if (m_stream->HasRealtimeTransport())
+  {
+    // A6.5_RT_PIPEWIRE_TRANSPORT
+    //
+    // ActiveAESink remains policy/authorization producer. This call copies
+    // already-realised carrier frames into bounded sink-owned prepared
+    // transport. PipeWire's RT callback consumes them at graph cadence.
+    //
+    // There is no PipeWire loop lock and no callback acknowledgement.
+    if (!data ||
+        !data[0] ||
+        m_format.m_frameSize == 0)
+    {
+      return {
+          AESinkTransportStatus::ERROR,
+          0};
+    }
+
+    const uint8_t* src =
+        data[0] +
+        static_cast<size_t>(
+            offset) *
+            m_format.m_frameSize;
+
+    // A6.5_RT02B2A_PREPARED_SEMANTICS
+    //
+    // Copying carrier frames into the preallocated SPSC transfers byte
+    // ownership to the sink, but it is NOT physical backend acceptance.
+    const auto prepared =
+        m_stream->WriteRealtimeTransportTracked(
+            src,
+            frames);
+
+    if (prepared.frames == 0)
+    {
+      return {
+          AESinkTransportStatus::WOULD_BLOCK,
+          0};
+    }
+
+    AESinkTransportResult result;
+
+    result.status =
+        AESinkTransportStatus::PREPARED;
+
+    result.acceptedFrames =
+        prepared.frames;
+
+    result.preparedRange.epoch =
+        prepared.epoch;
+
+    result.preparedRange.beginFrame =
+        prepared.beginFrame;
+
+    result.preparedRange.endFrame =
+        prepared.endFrame;
+
+    return result;
+  }
+
+  auto& loop =
+      pipewire->GetThreadLoop();
+
+  PIPEWIRE::CLoopLockGuard lock(loop);
+
+  if (!m_stream->NeedsData())
+  {
+    return {
+        AESinkTransportStatus::WOULD_BLOCK,
+        0};
+  }
+
+  // PCM compatibility path: one bounded actor-side attempt may fill at most
+  // the current PipeWire buffer.
+  pw_buffer* buffer =
+      m_stream->GetBuffer();
+
+  if (!buffer)
+  {
+    return {
+        AESinkTransportStatus::WOULD_BLOCK,
+        0};
+  }
+
+  spa_buffer* spaBuffer =
+      buffer->buffer;
+
+  spa_data* spaData =
+      &spaBuffer->datas[0];
+
+  const unsigned int maxFrames =
+      spaData->maxsize /
+      m_format.m_frameSize;
+
+  if (maxFrames == 0)
+  {
+    CLog::Log(
+        LOGERROR,
+        "CAESinkPipewire::{} - stream buffer cannot hold one audio frame",
+        __FUNCTION__);
+
+    return {
+        AESinkTransportStatus::ERROR,
+        0};
+  }
+
+  const unsigned int requested =
+      buffer->requested
+          ? buffer->requested
+          : frames;
+
+  const unsigned int target =
+      std::min(
+          requested,
+          maxFrames);
+
+  if (buffer->size >= target)
+  {
+    return {
+        AESinkTransportStatus::WOULD_BLOCK,
+        0};
+  }
+
+  const unsigned int accepted =
+      std::min(
+          frames,
+          static_cast<unsigned int>(
+              target -
+              buffer->size));
+
+  if (accepted == 0)
+  {
+    return {
+        AESinkTransportStatus::WOULD_BLOCK,
+        0};
+  }
+
+  const size_t length =
+      accepted *
+      m_format.m_frameSize;
+
+  void* dst =
+      static_cast<uint8_t*>(
+          spaData->data) +
+      buffer->size *
+          m_format.m_frameSize;
+
+  void* src =
+      data[0] +
+      offset *
+          m_format.m_frameSize;
+
+  std::memcpy(
+      dst,
+      src,
+      length);
+
+  buffer->size += accepted;
+
+  if (buffer->size >= target)
+  {
+    spaData->chunk->offset = 0;
+    spaData->chunk->stride =
+        m_format.m_frameSize;
+
+    spaData->chunk->size =
+        buffer->size *
+        m_format.m_frameSize;
+
+    m_stream->QueueBuffer();
+  }
+
+  return {
+      accepted == frames
+          ? AESinkTransportStatus::ACCEPTED
+          : AESinkTransportStatus::PARTIAL,
+      accepted};
+}
+
+AESinkPhysicalCursor CAESinkPipewire::GetPhysicalCursor() const
+{
+  if (!m_stream ||
+      !m_stream->HasRealtimeTransport())
+  {
+    return {};
+  }
+
+  const auto cursor =
+      m_stream->GetRealtimePhysicalCursor();
+
+  return {
+      cursor.epoch,
+      cursor.submittedThroughFrame};
+}
+
+void CAESinkPipewire::SetTransportWakeup(CEvent* wakeup)
+{
+  m_transportWakeup = wakeup;
+  if (m_stream)
+    m_stream->SetTransportWakeup(wakeup);
+}
+
+// A6.5_RT02B2B3_PHYSICAL_FRONTIER
+void CAESinkPipewire::GetDelay(AEDelayStatus& status)
+{
+  GetDelayInternal(
+      status,
+      true,
+      nullptr);
+}
+
+AESinkPhysicalTiming CAESinkPipewire::GetPhysicalTiming()
+{
+  AESinkPhysicalTiming timing;
+
+  // Cursor and physical-only delay are sampled under one PipeWire loop lock.
+  GetDelayInternal(
+      timing.delay,
+      false,
+      &timing.cursor);
+
+  return timing;
+}
+
+void CAESinkPipewire::GetDelayInternal(
+    AEDelayStatus& status,
+    bool includePrepared,
+    AESinkPhysicalCursor* physicalCursor)
+{
+  // A6_DELAY_STATUS_VALIDITY
+  //
+  // Every query begins with NO TIMING FACT.
+  // SetDelay() below is the sole publication point.
+  status.Invalidate();
+
+  if (!m_stream)
+    return;
 
   auto& loop = pipewire->GetThreadLoop();
 
   PIPEWIRE::CLoopLockGuard lock(loop);
 
   if (m_stream->GetState() != PW_STREAM_STATE_STREAMING)
-    return 0;
+    return;
 
-  while (frames)
+  // A6.5_RT02B2B3_PHYSICAL_FRONTIER
+  //
+  // The thread-loop lock above prevents PipeWire Process() from advancing
+  // physical receipt while cursor and timing are sampled.
+  if (physicalCursor)
   {
-    // Block until data is needed. Process() will wake us up.
-    while (!m_stream->NeedsData())
+    if (!m_stream->HasRealtimeTransport())
+      return;
+
+    const auto cursor =
+        m_stream->GetRealtimePhysicalCursor();
+
+    physicalCursor->epoch =
+        cursor.epoch;
+
+    physicalCursor->submittedThroughFrame =
+        cursor.submittedThroughFrame;
+
+    if (!physicalCursor->IsValid())
+      return;
+  }
+
+  pw_time time{};
+
+  const int timeResult =
+      m_stream->GetTime(time);
+
+  if (timeResult < 0)
+    return;
+
+  if (m_format.m_sampleRate == 0 ||
+      time.rate.num == 0 ||
+      time.rate.denom == 0)
+  {
+    CLog::Log(
+        LOGDEBUG,
+        "AUDIOFRONTIER pipewire-delay-unavailable "
+        "reason=invalid-rate sampleRate={} rate={}/{}",
+        m_format.m_sampleRate,
+        time.rate.num,
+        time.rate.denom);
+
+    return;
+  }
+
+  // A6_PIPEWIRE_WRAPPED_FRAME_VALIDITY
+  //
+  // PipeWire exposes queued/buffered as uint64_t, but upstream stream
+  // position accounting passes queued through a signed int64_t before
+  // publishing it into pw_time. A negative signed value therefore appears
+  // in the upper half of uint64_t after conversion.
+  //
+  // Such a value cannot represent authoritative playback inventory.
+  constexpr uint64_t MAX_SIGNED_FRAME_VALUE =
+      static_cast<uint64_t>(
+          std::numeric_limits<int64_t>::max());
+
+  if (time.buffered > MAX_SIGNED_FRAME_VALUE ||
+      time.queued > MAX_SIGNED_FRAME_VALUE)
+  {
+    CLog::Log(
+        LOGDEBUG,
+        "AUDIOFRONTIER pipewire-delay-unavailable "
+        "reason=wrapped-frame-field buffered={} queued={}",
+        time.buffered,
+        time.queued);
+
+    return;
+  }
+
+  // The two stream-domain terms must also be representable together
+  // without crossing the signed accounting boundary.
+  if (time.buffered >
+      MAX_SIGNED_FRAME_VALUE - time.queued)
+  {
+    CLog::Log(
+        LOGDEBUG,
+        "AUDIOFRONTIER pipewire-delay-unavailable "
+        "reason=wrapped-frame-sum buffered={} queued={}",
+        time.buffered,
+        time.queued);
+
+    return;
+  }
+
+  const uint64_t nowNsec =
+      m_stream->GetNsec();
+
+  if (time.now <= 0 ||
+      nowNsec < static_cast<uint64_t>(time.now))
+  {
+    CLog::Log(
+        LOGDEBUG,
+        "AUDIOFRONTIER pipewire-delay-unavailable "
+        "reason=invalid-clock nowNsec={} snapshotNow={}",
+        nowNsec,
+        time.now);
+
+    return;
+  }
+
+  pw_buffer* buffer =
+      m_stream->PeekBuffer();
+
+  if (buffer)
+  {
+    if (buffer->size >
+        MAX_SIGNED_FRAME_VALUE - time.queued)
     {
-      int ret = loop.Wait(1s);
-      if (ret < 0)
-      {
-        CLog::Log(LOGWARNING,
-                  "CAESinkPipewire::{} - failed waiting for stream data: {}",
-                  __FUNCTION__, spa_strerror(ret));
-        return frames_in - frames;
-      }
+      CLog::Log(
+          LOGDEBUG,
+          "AUDIOFRONTIER pipewire-delay-unavailable "
+          "reason=wrapped-local-queue queued={} localBuffer={}",
+          time.queued,
+          buffer->size);
+
+      return;
     }
 
-    // Fill in exactly the requested number of frames. If we don't have enough,
-    // don't queue the buffer yet. Important for passthrough, and also for pcm
-    // since we didn't request extra buffers when creating stream.
-    pw_buffer* buffer = m_stream->GetBuffer();
-    if (!buffer)
+    time.queued += buffer->size;
+
+    // Keep this assertion explicit even though the guarded addition above
+    // already guarantees it. This is the final publication boundary.
+    if (time.queued > MAX_SIGNED_FRAME_VALUE)
     {
-      CLog::Log(LOGWARNING, "CAESinkPipewire::{} - failed to dequeue stream buffer",
-                __FUNCTION__);
-      return frames_in - frames;
-    }
+      CLog::Log(
+          LOGDEBUG,
+          "AUDIOFRONTIER pipewire-delay-unavailable "
+          "reason=wrapped-post-local queued={}",
+          time.queued);
 
-    spa_buffer* spaBuffer = buffer->buffer;
-    spa_data* spaData = &spaBuffer->datas[0];
-    unsigned int max_frames = spaData->maxsize / m_format.m_frameSize;
-    if (max_frames == 0)
-    {
-      CLog::Log(LOGERROR,
-                "CAESinkPipewire::{} - stream buffer cannot hold one audio frame",
-                __FUNCTION__);
-      return frames_in - frames;
-    }
-    unsigned int requested = buffer->requested ? buffer->requested : frames;
-    unsigned int target = std::min(requested, max_frames);
-
-    if (buffer->size < target)
-    {
-      unsigned int consume = std::min(frames, static_cast<unsigned int>(target - buffer->size));
-      size_t length = consume * m_format.m_frameSize;
-      void* dst = static_cast<uint8_t*>(spaData->data) + buffer->size * m_format.m_frameSize;
-      void* src = data[0] + offset * m_format.m_frameSize;
-
-      std::memcpy(dst, src, length);
-
-      buffer->size += consume;
-      frames -= consume;
-      offset += consume;
-    }
-
-    if (buffer->size >= target)
-    {
-      spaData->chunk->offset = 0;
-      spaData->chunk->stride = m_format.m_frameSize;
-      spaData->chunk->size = buffer->size * m_format.m_frameSize;
-
-      m_stream->QueueBuffer();
+      return;
     }
   }
 
-  return frames_in;
+  // A6.5_RT02B2B3_PHYSICAL_FRONTIER
+  //
+  // Ordinary GetDelay() includes PREPARED SPSC inventory so general Kodi
+  // buffering/accounting does not move early merely because caller ownership
+  // transferred to the sink.
+  //
+  // Physical frontier timing deliberately excludes that inventory: its
+  // acceptedEndPts is anchored at the physical cursor, so only graph/backend
+  // inventory may be subtracted from that accepted physical head.
+  uint64_t preparedFrames = 0;
+
+  if (includePrepared)
+  {
+    preparedFrames =
+        m_stream->GetRealtimeQueuedFrames();
+
+    if (preparedFrames >
+        MAX_SIGNED_FRAME_VALUE -
+            time.queued)
+    {
+      CLog::Log(
+          LOGDEBUG,
+          "AUDIOFRONTIER pipewire-delay-unavailable "
+          "reason=wrapped-prepared-queue queued={} prepared={}",
+          time.queued,
+          preparedFrames);
+
+      return;
+    }
+
+    time.queued +=
+        preparedFrames;
+  }
+
+  const std::chrono::duration<double, std::ratio<1>> delay =
+      PWTimeToAEDelay(
+          time,
+          m_format.m_sampleRate,
+          nowNsec);
+
+  if (!std::isfinite(delay.count()) ||
+      delay.count() < 0.0)
+  {
+    CLog::Log(
+        LOGDEBUG,
+        "AUDIOFRONTIER pipewire-delay-unavailable "
+        "reason=invalid-result delay={}",
+        delay.count());
+
+    return;
+  }
+
+  status.SetDelay(delay.count());
+
+  if (includePrepared &&
+      m_stream->HasRealtimeTransport())
+  {
+    const auto rtStats =
+        m_stream->GetRealtimeStats();
+
+    // Never log from RT Process(). Sample cumulative counters here at low
+    // frequency so runtime qualification can prove physical graph cadence
+    // without perturbing that callback.
+    if (rtStats.processCallbacks >=
+        m_lastRtStatsLogCallbacks + 64)
+    {
+      m_lastRtStatsLogCallbacks =
+          rtStats.processCallbacks;
+
+      CLog::Log(
+          LOGDEBUG,
+          "A6RT transport callbacks={} submittedFrames={} "
+          "underruns={} preparedFrames={} sampleRate={}",
+          rtStats.processCallbacks,
+          rtStats.submittedFrames,
+          rtStats.underruns,
+          preparedFrames,
+          m_format.m_sampleRate);
+    }
+  }
 }
 
-void CAESinkPipewire::GetDelay(AEDelayStatus& status)
+// A6_PHYSICAL_DISCARD
+bool CAESinkPipewire::Discard()
 {
+  if (!m_stream)
+    return true;
+
   auto& loop = pipewire->GetThreadLoop();
 
   PIPEWIRE::CLoopLockGuard lock(loop);
 
-  pw_stream_state state = m_stream->GetState();
+  const int ret = m_stream->DiscardQueued();
+  if (ret < 0)
+  {
+    CLog::Log(
+        LOGERROR,
+        "CAESinkPipewire::{} - non-draining physical discard failed: {}",
+        __FUNCTION__,
+        spa_strerror(ret));
 
-  pw_time time = m_stream->GetTime();
+    return false;
+  }
 
-  if (state != PW_STREAM_STATE_STREAMING)
-    return;
-
-  pw_buffer* buffer = m_stream->PeekBuffer();
-  if (buffer)
-    time.queued += buffer->size;
-
-  const std::chrono::duration<double, std::ratio<1>> delay =
-      PWTimeToAEDelay(time, m_format.m_sampleRate);
-
-  status.SetDelay(delay.count());
+  return true;
 }
 
 void CAESinkPipewire::Drain()

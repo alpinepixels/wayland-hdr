@@ -556,11 +556,11 @@ void CApplicationPlayer::SetSpeed(float speed)
     player->SetSpeed(speed);
 }
 
-void CApplicationPlayer::OnAudioOutputSettingsChanged()
+void CApplicationPlayer::OnAudioOutputSettingsChanged(uint64_t generation)
 {
   std::shared_ptr<IPlayer> player = GetInternal();
   if (player)
-    player->OnAudioOutputSettingsChanged();
+    player->OnAudioOutputSettingsChanged(generation);
 }
 
 void CApplicationPlayer::SetTempo(float tempo)

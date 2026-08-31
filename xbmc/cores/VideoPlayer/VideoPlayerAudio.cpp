@@ -11,6 +11,7 @@
 #include "DVDCodecs/Audio/DVDAudioCodec.h"
 #include "DVDCodecs/DVDFactoryCodec.h"
 #include "ServiceBroker.h"
+#include "cores/AudioEngine/Engines/ActiveAE/AudioDiagnostics.h"
 #include "cores/AudioEngine/Interfaces/AE.h"
 #include "cores/AudioEngine/Utils/AEUtil.h"
 #include "cores/VideoPlayer/Interface/DemuxPacket.h"
@@ -122,6 +123,7 @@ bool CVideoPlayerAudio::OpenStream(CDVDStreamInfo hints)
 void CVideoPlayerAudio::OpenStream(CDVDStreamInfo& hints, std::unique_ptr<CDVDAudioCodec> codec)
 {
   m_pAudioCodec = std::move(codec);
+  m_pendingAudioOutputReevaluationGeneration.reset();
   ResetAudioFrameAdmissionDiagnostics();
 
   m_processInfo.ResetAudioCodecInfo();
@@ -333,8 +335,7 @@ void CVideoPlayerAudio::Process()
           transportWaitState.readiness->Event().Wait(
               std::chrono::milliseconds::zero());
 
-          CLog::Log(
-              LOGDEBUG,
+          ActiveAE::LogAudioForensic(
               "AUDIOTRANSPORT wait sequence={} generation={} "
               "action=retry reason=readiness-generation old={} new={}",
               audioframe.packetIdentity.packetSequence,
@@ -577,12 +578,19 @@ void CVideoPlayerAudio::Process()
       }
       else if (pMsg->IsType(CDVDMsg::DEMUXER_PACKET))
       {
+        if (RetryPendingAudioOutputReevaluation())
+        {
+          m_messageQueue.PutBack(pMsg);
+          onlyPrioMsgs = true;
+          continue;
+        }
+
         DemuxPacket* pPacket =
             std::static_pointer_cast<CDVDMsgDemuxerPacket>(pMsg)->GetPacket();
         bool bPacketDrop =
             std::static_pointer_cast<CDVDMsgDemuxerPacket>(pMsg)->GetPacketDrop();
 
-        CLog::Log(LOGDEBUG,
+        ActiveAE::LogAudioForensic(
                   "AUDIOPACKET receive sequence={} generation={} stream={} demuxer={} "
                   "sourcePts={:f} sourceDts={:f} pts={:f} dts={:f} drop={}",
                   pPacket->m_packetSequence, pPacket->m_timelineGeneration, pPacket->iStreamId,
@@ -618,7 +626,7 @@ void CVideoPlayerAudio::Process()
 
         if (!m_pAudioCodec->AddData(*pPacket))
         {
-          CLog::Log(LOGDEBUG,
+          ActiveAE::LogAudioForensic(
                     "AUDIOPACKET codec-input sequence={} generation={} action=put-back",
                     pPacket->m_packetSequence, pPacket->m_timelineGeneration);
 
@@ -627,7 +635,7 @@ void CVideoPlayerAudio::Process()
           continue;
         }
 
-        CLog::Log(LOGDEBUG,
+        ActiveAE::LogAudioForensic(
                   "AUDIOPACKET codec-input sequence={} generation={} action=accepted",
                   pPacket->m_packetSequence, pPacket->m_timelineGeneration);
 
@@ -648,6 +656,13 @@ void CVideoPlayerAudio::Process()
     }
     else if (pMsg->IsType(CDVDMsg::PLAYER_AUDIO_OUTPUT_CHANGED))
     {
+      const uint64_t requestedGeneration =
+          std::static_pointer_cast<CDVDMsgUInt64>(pMsg)->m_value;
+      if (!m_pendingAudioOutputReevaluationGeneration ||
+          requestedGeneration > *m_pendingAudioOutputReevaluationGeneration)
+      {
+        m_pendingAudioOutputReevaluationGeneration = requestedGeneration;
+      }
       if (SwitchCodecIfNeeded())
         DiscardInadmissibleDecodedAudioFrame(audioframe);
     }
@@ -690,7 +705,7 @@ VideoPlayerAudioOutputResult CVideoPlayerAudio::ProcessDecoderOutput(
       if (!AdmitDecodedAudioFrame(audioframe))
         return VideoPlayerAudioOutputResult::IDLE;
 
-      CLog::Log(LOGDEBUG,
+      ActiveAE::LogAudioForensic(
                 "AUDIOFRAME decoded sequence={} generation={} pts={:f} frames={} framesOut={}",
                 audioframe.packetIdentity.packetSequence,
                 audioframe.packetIdentity.timelineGeneration, audioframe.pts,
@@ -1191,6 +1206,28 @@ bool CVideoPlayerAudio::AcceptsData() const
   return !full;
 }
 
+bool CVideoPlayerAudio::RetryPendingAudioOutputReevaluation()
+{
+  if (!m_pendingAudioOutputReevaluationGeneration)
+    return false;
+
+  AERawCapability capability;
+  m_audioSink.GetPassthroughStreamType(m_streaminfo.codec, m_streaminfo.samplerate,
+                                       m_streaminfo.profile, &capability);
+  if (!IsAERawCapabilityAuthoritative(capability,
+                                      *m_pendingAudioOutputReevaluationGeneration))
+    return false;
+
+  const auto required = *m_pendingAudioOutputReevaluationGeneration;
+  m_pendingAudioOutputReevaluationGeneration.reset();
+  CLog::Log(LOGDEBUG,
+            "A7AUDIO reevaluate required={} published={} state={}", required,
+            capability.generation,
+            capability.state == AERawCapabilityState::CURRENT_SUPPORTED ? "supported"
+                                                                        : "unsupported");
+  return SwitchCodecIfNeeded();
+}
+
 bool CVideoPlayerAudio::SwitchCodecIfNeeded()
 {
   if (m_displayReset)
@@ -1204,8 +1241,39 @@ bool CVideoPlayerAudio::SwitchCodecIfNeeded()
   if (m_processInfo.IsRealtimeStream() || m_synctype == SYNC_RESAMPLE)
     allowpassthrough = false;
 
+  AERawCapability capability;
   CAEStreamInfo::DataType streamType = m_audioSink.GetPassthroughStreamType(
-      m_streaminfo.codec, m_streaminfo.samplerate, m_streaminfo.profile);
+      m_streaminfo.codec, m_streaminfo.samplerate, m_streaminfo.profile, &capability);
+  if (capability.state == AERawCapabilityState::NON_CURRENT)
+  {
+    if (!m_pendingAudioOutputReevaluationGeneration)
+      m_pendingAudioOutputReevaluationGeneration = capability.generation;
+    CLog::Log(LOGDEBUG,
+              "A7AUDIO reevaluate required={} published={} state=deferred",
+              *m_pendingAudioOutputReevaluationGeneration, capability.generation);
+    return false;
+  }
+
+  if (m_pendingAudioOutputReevaluationGeneration &&
+      !IsAERawCapabilityAuthoritative(capability,
+                                      *m_pendingAudioOutputReevaluationGeneration))
+  {
+    CLog::Log(LOGDEBUG,
+              "A7AUDIO reevaluate required={} published={} state=deferred",
+              *m_pendingAudioOutputReevaluationGeneration, capability.generation);
+    return false;
+  }
+
+  if (m_pendingAudioOutputReevaluationGeneration)
+  {
+    CLog::Log(LOGDEBUG,
+              "A7AUDIO reevaluate required={} published={} state={}",
+              *m_pendingAudioOutputReevaluationGeneration, capability.generation,
+              capability.state == AERawCapabilityState::CURRENT_SUPPORTED ? "supported"
+                                                                          : "unsupported");
+    m_pendingAudioOutputReevaluationGeneration.reset();
+  }
+
   std::unique_ptr<CDVDAudioCodec> codec = CDVDFactoryCodec::CreateAudioCodec(
       m_streaminfo, m_processInfo, allowpassthrough, m_processInfo.AllowDTSHDDecode(), streamType);
 
@@ -1223,6 +1291,10 @@ bool CVideoPlayerAudio::SwitchCodecIfNeeded()
     // Neither the decoded/passthrough mode nor the passthrough subtype changed.
     return false;
   }
+
+  CLog::Log(LOGDEBUG,
+            "A7AUDIO codec-switch currentPassthrough={} candidatePassthrough={}",
+            currentPassthrough, candidatePassthrough);
 
   m_pAudioCodec = std::move(codec);
   ResetAudioFrameAdmissionDiagnostics();

@@ -12,8 +12,10 @@
 #include "PipewireNode.h"
 #include "utils/log.h"
 
+#include <algorithm>
 #include <stdexcept>
 
+#include <pipewire/device.h>
 #include <pipewire/keys.h>
 #include <pipewire/node.h>
 #include <pipewire/type.h>
@@ -45,10 +47,23 @@ void CPipewireRegistry::OnGlobalAdded(void* userdata,
 {
   auto& registry = *reinterpret_cast<CPipewireRegistry*>(userdata);
 
+  if (strcmp(type, PW_TYPE_INTERFACE_Device) == 0)
+  {
+    const char* mediaClass = props ? spa_dict_lookup(props, PW_KEY_MEDIA_CLASS) : nullptr;
+    if (!mediaClass || strcmp(mediaClass, "Audio/Device") != 0)
+      return;
+
+    const char* deviceName = props ? spa_dict_lookup(props, PW_KEY_DEVICE_NAME) : nullptr;
+    registry.m_audioDeviceNames[id] = deviceName ? deviceName : "";
+    CLog::Log(LOGDEBUG, "CPipewireRegistry::{} - Audio/Device id={} name='{}'", __FUNCTION__, id,
+              registry.m_audioDeviceNames[id]);
+    return;
+  }
+
   if (strcmp(type, PW_TYPE_INTERFACE_Node) != 0)
     return;
 
-  const char* mediaClass = spa_dict_lookup(props, PW_KEY_MEDIA_CLASS);
+  const char* mediaClass = props ? spa_dict_lookup(props, PW_KEY_MEDIA_CLASS) : nullptr;
   if (!mediaClass)
     return;
 
@@ -75,6 +90,23 @@ void CPipewireRegistry::OnGlobalRemoved(void* userdata, uint32_t id)
 
     nodes.erase(it);
   }
+
+  registry.m_audioDeviceNames.erase(id);
+}
+
+std::string CPipewireRegistry::GetAudioDeviceName(uint32_t id) const
+{
+  const auto it = m_audioDeviceNames.find(id);
+  return it == m_audioDeviceNames.end() ? std::string{} : it->second;
+}
+
+bool CPipewireRegistry::HasAudioDeviceName(const std::string& name) const
+{
+  if (name.empty())
+    return false;
+
+  return std::any_of(m_audioDeviceNames.begin(), m_audioDeviceNames.end(),
+                     [&name](const auto& entry) { return entry.second == name; });
 }
 
 pw_registry_events CPipewireRegistry::CreateRegistryEvents()

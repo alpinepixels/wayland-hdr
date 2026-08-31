@@ -25,6 +25,11 @@ namespace PIPEWIRE
 class CPipewire;
 class CPipewireRegistry;
 
+bool HasIEC958CodecCapabilityChanged(
+    bool codecsPreviouslyPublished,
+    const std::set<spa_audio_iec958_codec>& codecsOld,
+    const std::set<spa_audio_iec958_codec>& codecsCurrent);
+
 class CPipewireNode : public CPipewireProxy
 {
 public:
@@ -40,6 +45,7 @@ public:
   std::set<spa_audio_channel>& GetChannels() { return m_channels; }
   std::set<uint32_t>& GetRates() { return m_rates; }
   std::set<spa_audio_iec958_codec>& GetIEC958Codecs() { return m_iec958Codecs; }
+  bool HasIEC958Codecs() const { return m_iec958CodecsPublished; }
 
 private:
   bool Parse(uint32_t type, void* body, uint32_t size);
@@ -69,6 +75,7 @@ private:
   std::set<spa_audio_channel> m_channels;
   std::set<uint32_t> m_rates;
   std::set<spa_audio_iec958_codec> m_iec958Codecs;
+  bool m_iec958CodecsPublished{false};
 };
 
 } // namespace PIPEWIRE

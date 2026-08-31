@@ -10,14 +10,53 @@
 #include "threads/Event.h"
 
 #include "ActiveAE.h"
+#include "AudioDiagnostics.h"
 #include "cores/AudioEngine/AEResampleFactory.h"
 #include "cores/AudioEngine/Utils/AEUtil.h"
 #include "utils/log.h"
 
+#include <atomic>
 #include <mutex>
 
 using namespace ActiveAE;
 using namespace std::chrono_literals;
+
+namespace
+{
+// A6.6_R1C_STREAM_PROCESS_DIAG
+// Diagnostic-only boundary logs are capped independently so one busy boundary
+// cannot consume the budget needed to inspect another boundary.
+constexpr std::uint64_t A66_PROCESS_DIAG_CARRIER_LIMIT = 100;
+std::atomic<std::uint64_t> g_a66ProcessDiagResampleIn{0};
+std::atomic<std::uint64_t> g_a66ProcessDiagResampleOut{0};
+std::atomic<std::uint64_t> g_a66ProcessDiagAtempoOut{0};
+
+void LogA66ProcessBoundary(const char* boundary,
+                           const CSampleBuffer& buffer,
+                           std::atomic<std::uint64_t>& carrierOrdinal)
+{
+  if (!IsAudioForensicTraceEnabled())
+    return;
+
+  const std::uint64_t carrier =
+      carrierOrdinal.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (carrier > A66_PROCESS_DIAG_CARRIER_LIMIT)
+    return;
+
+  CLog::Log(
+      LOGDEBUG,
+      "A66PROC {} carrier={} exact={} pcmState={} class={} generation={} sequence={} "
+      "sourceOrdinal={} pcmFirstSourceOrdinal={} pcmLastSourceOrdinal={} "
+      "pcmStart={:.6f} pcmEnd={:.6f} samples={}",
+      boundary, carrier, buffer.HasExactPcmPresentationInterval(),
+      static_cast<unsigned int>(buffer.pcmPresentationIntervalState),
+      static_cast<unsigned int>(buffer.audioSubmissionClass),
+      buffer.audioSubmissionGeneration, buffer.audioSubmissionSequence,
+      buffer.audioSourceOrdinal, buffer.pcmPresentationFirstSourceOrdinal,
+      buffer.pcmPresentationLastSourceOrdinal, buffer.pcmPresentationStartPtsMs,
+      buffer.pcmPresentationEndPtsMs, buffer.pkt ? buffer.pkt->nb_samples : 0);
+}
+} // unnamed namespace
 
 CActiveAEStream::CActiveAEStream(AEAudioFormat* format, unsigned int streamid, CActiveAE* ae)
   : m_format(*format)
@@ -328,6 +367,115 @@ IAEStream::DataResult CActiveAEStream::AddDataInternal(
         m_lastPts = pts;
         m_currentBuffer->timestamp = pts;
         m_currentBuffer->pkt_start_offset = m_currentBuffer->pkt->nb_samples;
+
+        // A6_AUDIO_SUBMISSION_HANDLE
+        //
+        // Allocate transport identity exactly when this working buffer first
+        // acquires sample ownership. Do not overwrite an existing owner if a
+        // later AddData operation appends to the same buffer.
+        if (m_currentBuffer->audioSubmissionGeneration == 0)
+        {
+          // A6_AUDIO_SUBMISSION_CLASS
+          // A6_BACKEND_REVOCATION_AUTHORITY
+          m_currentBuffer->audioSubmissionAuthority =
+              m_audioSubmissionAuthority;
+          m_currentBuffer->audioSubmissionStreamId = m_id;
+          m_currentBuffer->audioSubmissionGeneration =
+              m_audioSubmissionAuthority->generation.load(
+                  std::memory_order_acquire);
+          m_currentBuffer->audioSubmissionSequence =
+              m_audioSubmissionAuthority->AllocateSequence();
+          m_currentBuffer->audioSourceOrdinal =
+              m_audioSubmissionAuthority->AllocateSourceOrdinal();
+          m_currentBuffer->audioSubmissionClass = 1; // MEDIA
+
+          // A6_C1_PRESENTATION_SOURCE_STAMP
+          //
+          // This source contract belongs to the exact submission handle.
+          // A later append may never overwrite the original owner.
+          m_currentBuffer->audioPresentationHasPts =
+              extData && extData->hasPresentationPts;
+
+          m_currentBuffer->audioPresentationStartPtsMs =
+              m_currentBuffer->audioPresentationHasPts
+                  ? extData->presentationPtsMs
+                  : 0.0;
+
+          m_currentBuffer->audioPresentationDurationMs =
+              extData
+                  ? extData->presentationDurationMs
+                  : 0.0;
+
+          m_currentBuffer->audioPresentationSourceOffset =
+              extData
+                  ? extData->presentationSourceOffset
+                  : 0;
+
+          m_currentBuffer->audioPresentationSourceFrames =
+              extData
+                  ? extData->presentationSourceFrames
+                  : 0;
+
+          m_currentBuffer->audioPresentationOwnedFrames =
+              static_cast<unsigned int>(minFrames);
+
+          // A6.6_01A_PCM_PROVENANCE_HYGIENE
+          //
+          // Source-complete means that this exact working-buffer owner received
+          // the complete logical source submission from offset zero.
+          //
+          // RAW still requires this strict whole-submission rule because
+          // encoded bytes have no linear time meaning.
+          //
+          // PCM also uses the strict rule for now. Its frames do have linear
+          // time meaning, but split-source projection is deliberately deferred
+          // until the processing-provenance transform is explicit.
+          m_currentBuffer->audioPresentationSourceComplete =
+              extData &&
+              extData->presentationSourceOffset == 0 &&
+              extData->presentationSourceFrames > 0 &&
+              static_cast<unsigned int>(minFrames) ==
+                  extData->presentationSourceFrames;
+
+          // A6.6_01B1_PCM_INTERVAL_PROVENANCE
+          //
+          // Establish an exact linear PCM presentation interval at source
+          // ingress. This interval can later span several source MEDIA ordinals
+          // without pretending they are one transport identity.
+          if (m_format.m_dataFormat != AE_FMT_RAW)
+          {
+            const bool pcmIntervalSeeded =
+                m_currentBuffer->
+                    SeedPcmPresentationIntervalFromSubmission();
+
+            // Temporary A6.6 runtime qualification. Keep through the first
+            // source-lineage post-fix playback.
+            LogAudioForensic(
+                "A66PCM ingress seeded={} exact={} state={} class={} stream={} "
+                "generation={} sequence={} sourceOrdinal={} "
+                "pcmFirstSourceOrdinal={} pcmLastSourceOrdinal={} hasPts={} "
+                "sourceComplete={} durationMs={:.6f} sourceOffset={} "
+                "sourceFrames={} ownedFrames={} minFrames={} existingSamples={}",
+                pcmIntervalSeeded,
+                m_currentBuffer->HasExactPcmPresentationInterval(),
+                static_cast<unsigned int>(m_currentBuffer->pcmPresentationIntervalState),
+                static_cast<unsigned int>(m_currentBuffer->audioSubmissionClass),
+                m_currentBuffer->audioSubmissionStreamId,
+                m_currentBuffer->audioSubmissionGeneration,
+                m_currentBuffer->audioSubmissionSequence,
+                m_currentBuffer->audioSourceOrdinal,
+                m_currentBuffer->pcmPresentationFirstSourceOrdinal,
+                m_currentBuffer->pcmPresentationLastSourceOrdinal,
+                m_currentBuffer->audioPresentationHasPts,
+                m_currentBuffer->audioPresentationSourceComplete,
+                m_currentBuffer->audioPresentationDurationMs,
+                m_currentBuffer->audioPresentationSourceOffset,
+                m_currentBuffer->audioPresentationSourceFrames,
+                m_currentBuffer->audioPresentationOwnedFrames,
+                minFrames,
+                m_currentBuffer->pkt->nb_samples);
+          }
+        }
       }
 
       for (int i=0; i<planes; i++)
@@ -373,6 +521,25 @@ IAEStream::DataResult CActiveAEStream::AddDataInternal(
       {
         m_currentBuffer = *((CSampleBuffer**)msg->data);
         m_currentBuffer->timestamp = 0;
+
+        // A6_AUDIO_SUBMISSION_HANDLE
+        // Free buffers carry no presentation authority.
+        m_currentBuffer->audioSubmissionAuthority.reset();
+        m_currentBuffer->audioSubmissionStreamId = 0;
+        m_currentBuffer->audioSubmissionGeneration = 0;
+        m_currentBuffer->audioSubmissionSequence = 0;
+        m_currentBuffer->audioSourceOrdinal = 0;
+        m_currentBuffer->audioSubmissionClass = 0; // NONE
+
+        // A6_C1_PRESENTATION_SOURCE_CLEAR
+        m_currentBuffer->audioPresentationHasPts = false;
+        m_currentBuffer->audioPresentationStartPtsMs = 0.0;
+        m_currentBuffer->audioPresentationDurationMs = 0.0;
+        m_currentBuffer->audioPresentationSourceOffset = 0;
+        m_currentBuffer->audioPresentationSourceFrames = 0;
+        m_currentBuffer->audioPresentationOwnedFrames = 0;
+        m_currentBuffer->audioPresentationSourceComplete = false;
+
         m_currentBuffer->pkt->nb_samples = 0;
         m_currentBuffer->pkt->pause_burst_ms = 0;
         msg->Release();
@@ -865,6 +1032,8 @@ bool CActiveAEStreamBuffers::ProcessBuffers()
   {
     buf = m_inputSamples.front();
     m_inputSamples.pop_front();
+    // A6.6_R1C_STREAM_PROCESS_DIAG
+    LogA66ProcessBoundary("resample-in", *buf, g_a66ProcessDiagResampleIn);
     m_resampleBuffers->m_inputSamples.push_back(buf);
     busy = true;
   }
@@ -875,6 +1044,8 @@ bool CActiveAEStreamBuffers::ProcessBuffers()
   {
     buf = m_resampleBuffers->m_outputSamples.front();
     m_resampleBuffers->m_outputSamples.pop_front();
+    // A6.6_R1C_STREAM_PROCESS_DIAG
+    LogA66ProcessBoundary("resample-out", *buf, g_a66ProcessDiagResampleOut);
     m_atempoBuffers->m_inputSamples.push_back(buf);
     busy = true;
   }
@@ -885,6 +1056,8 @@ bool CActiveAEStreamBuffers::ProcessBuffers()
   {
     buf = m_atempoBuffers->m_outputSamples.front();
     m_atempoBuffers->m_outputSamples.pop_front();
+    // A6.6_R1C_STREAM_PROCESS_DIAG
+    LogA66ProcessBoundary("atempo-out", *buf, g_a66ProcessDiagAtempoOut);
     m_outputSamples.push_back(buf);
     busy = true;
   }
