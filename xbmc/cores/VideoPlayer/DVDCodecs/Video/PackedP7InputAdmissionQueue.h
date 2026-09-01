@@ -51,6 +51,7 @@ public:
     OwnedFFmpegVideoPacket primaryFilteredPacket;
     PrimaryFilterState primaryFilterState{PrimaryFilterState::RAW_PENDING};
     SourcePacketFacts facts;
+    bool primaryConsumed{false};
     bool secondaryConsumed{false};
   };
 
@@ -83,9 +84,11 @@ public:
   [[nodiscard]] const Admission* Find(const SourceContributorIdentity& identity) const noexcept;
   [[nodiscard]] Admission* OldestPrimary() noexcept;
   [[nodiscard]] const Admission* OldestPrimary() const noexcept;
+  [[nodiscard]] Admission* OldestSecondary() noexcept;
   [[nodiscard]] bool IsPrimaryConsumed(const SourceContributorIdentity& identity) const noexcept;
   [[nodiscard]] bool MarkSecondaryConsumed(const SourceContributorIdentity& identity) noexcept;
   void MarkAllSecondaryConsumed() noexcept;
+  void PruneCompleted() noexcept;
   [[nodiscard]] CommitPrimaryResult CommitOldestPrimary(
       const SourceContributorIdentity& identity) noexcept;
   void Reset() noexcept;

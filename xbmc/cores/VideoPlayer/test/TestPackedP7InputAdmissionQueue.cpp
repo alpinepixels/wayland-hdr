@@ -102,6 +102,7 @@ TEST(TestPackedP7InputAdmissionQueue, PrimaryPacketsCommitOnlyInOriginalSourceOr
   {
     ASSERT_EQ(queue.Admit(MakePacket(sequence, TIMELINE), Facts(sequence)),
               PackedP7InputAdmissionQueue::AdmitResult::ADMITTED);
+    ASSERT_TRUE(queue.MarkSecondaryConsumed({sequence, TIMELINE}));
   }
 
   // Even if later EL output has completed first, primary source admission is
@@ -140,6 +141,7 @@ TEST(TestPackedP7InputAdmissionQueue, LifecycleResetCreatesANewIdentityLifetime)
   queue.SetMaximumDepth(2);
   ASSERT_EQ(queue.Admit(MakePacket(143, 4), Facts(143)),
             PackedP7InputAdmissionQueue::AdmitResult::ADMITTED);
+  ASSERT_TRUE(queue.MarkSecondaryConsumed({143, 4}));
   ASSERT_EQ(queue.CommitOldestPrimary({143, 4}),
             PackedP7InputAdmissionQueue::CommitPrimaryResult::COMMITTED);
   EXPECT_EQ(queue.Admit(MakePacket(143, 4), Facts(143)),
@@ -225,5 +227,32 @@ TEST(TestPackedP7InputAdmissionQueue, FilteredPrimaryRemainsOwnedAcrossDecoderBa
   EXPECT_EQ(queue.CommitOldestPrimary({82, 9}),
             PackedP7InputAdmissionQueue::CommitPrimaryResult::COMMITTED);
   EXPECT_TRUE(queue.IsPrimaryConsumed({82, 9}));
+  EXPECT_NE(queue.Find({82, 9}), nullptr);
+  ASSERT_TRUE(queue.MarkSecondaryConsumed({82, 9}));
+  queue.PruneCompleted();
   EXPECT_EQ(queue.Size(), 0U);
+}
+
+TEST(TestPackedP7InputAdmissionQueue, PrimaryCommitRetainsAdmissionUntilSecondaryConsumption)
+{
+  PackedP7InputAdmissionQueue queue;
+  queue.SetMaximumDepth(2);
+  ASSERT_EQ(queue.Admit(MakePacket(91, 10), Facts(91)),
+            PackedP7InputAdmissionQueue::AdmitResult::ADMITTED);
+
+  // A downstream secondary-output stall must retain the source admission;
+  // otherwise a later primary-only retry would discard the exact secondary
+  // opportunity and make the source identity unrecoverable.
+  EXPECT_EQ(queue.CommitOldestPrimary({91, 10}),
+            PackedP7InputAdmissionQueue::CommitPrimaryResult::COMMITTED);
+  EXPECT_TRUE(queue.IsPrimaryConsumed({91, 10}));
+  EXPECT_NE(queue.Find({91, 10}), nullptr);
+  EXPECT_EQ(queue.OldestPrimary(), nullptr);
+  EXPECT_EQ(queue.OldestSecondary()->identity, (SourceContributorIdentity{91, 10}));
+
+  ASSERT_TRUE(queue.MarkSecondaryConsumed({91, 10}));
+  queue.PruneCompleted();
+  EXPECT_EQ(queue.Find({91, 10}), nullptr);
+  EXPECT_EQ(queue.Admit(MakePacket(91, 10), Facts(91)),
+            PackedP7InputAdmissionQueue::AdmitResult::PRIMARY_ALREADY_CONSUMED);
 }

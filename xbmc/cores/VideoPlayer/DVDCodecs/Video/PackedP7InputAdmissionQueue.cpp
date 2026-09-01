@@ -15,10 +15,10 @@ PackedP7InputAdmissionQueue::AdmitResult PackedP7InputAdmissionQueue::Admit(
     return AdmitResult::INVALID_PACKET;
 
   const SourceContributorIdentity identity = provenance->contributor;
-  if (m_primaryConsumed.contains(identity))
-    return AdmitResult::PRIMARY_ALREADY_CONSUMED;
   if (Find(identity))
     return AdmitResult::RETRY_EXISTING;
+  if (m_primaryConsumed.contains(identity))
+    return AdmitResult::PRIMARY_ALREADY_CONSUMED;
   if (IsAtCapacity())
     return AdmitResult::CAPACITY_EXHAUSTED;
 
@@ -54,13 +54,33 @@ const PackedP7InputAdmissionQueue::Admission* PackedP7InputAdmissionQueue::Find(
 
 PackedP7InputAdmissionQueue::Admission* PackedP7InputAdmissionQueue::OldestPrimary() noexcept
 {
-  return m_admissions.empty() ? nullptr : &m_admissions.front();
+  for (auto& admission : m_admissions)
+  {
+    if (!admission.primaryConsumed)
+      return &admission;
+  }
+  return nullptr;
 }
 
 const PackedP7InputAdmissionQueue::Admission*
 PackedP7InputAdmissionQueue::OldestPrimary() const noexcept
 {
-  return m_admissions.empty() ? nullptr : &m_admissions.front();
+  for (const auto& admission : m_admissions)
+  {
+    if (!admission.primaryConsumed)
+      return &admission;
+  }
+  return nullptr;
+}
+
+PackedP7InputAdmissionQueue::Admission* PackedP7InputAdmissionQueue::OldestSecondary() noexcept
+{
+  for (auto& admission : m_admissions)
+  {
+    if (!admission.secondaryConsumed)
+      return &admission;
+  }
+  return nullptr;
 }
 
 bool PackedP7InputAdmissionQueue::IsPrimaryConsumed(
@@ -85,16 +105,27 @@ void PackedP7InputAdmissionQueue::MarkAllSecondaryConsumed() noexcept
     admission.secondaryConsumed = true;
 }
 
+void PackedP7InputAdmissionQueue::PruneCompleted() noexcept
+{
+  while (!m_admissions.empty() && m_admissions.front().primaryConsumed &&
+         m_admissions.front().secondaryConsumed)
+  {
+    m_admissions.pop_front();
+  }
+}
+
 PackedP7InputAdmissionQueue::CommitPrimaryResult
 PackedP7InputAdmissionQueue::CommitOldestPrimary(const SourceContributorIdentity& identity) noexcept
 {
-  if (m_admissions.empty())
+  auto primary = OldestPrimary();
+  if (!primary)
     return CommitPrimaryResult::MISSING;
-  if (m_admissions.front().identity != identity)
+  if (primary->identity != identity)
     return CommitPrimaryResult::NOT_OLDEST;
 
   m_primaryConsumed.insert(identity);
-  m_admissions.pop_front();
+  primary->primaryConsumed = true;
+  PruneCompleted();
   return CommitPrimaryResult::COMMITTED;
 }
 
