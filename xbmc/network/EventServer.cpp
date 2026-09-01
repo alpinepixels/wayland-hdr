@@ -45,9 +45,23 @@ CEventServer::CEventServer() : CThread("EventServer")
 {
   m_bStop         = false;
   m_bRefreshSettings = false;
+  m_pWakeup = std::make_unique<CSocketWakeup>();
+  if (!m_pWakeup->Create())
+  {
+    CLog::Log(LOGERROR, "ES: Could not create shutdown wakeup socket");
+    m_pWakeup.reset();
+  }
 
   // default timeout in ms for receiving a single packet
   m_iListenTimeout = 1000;
+}
+
+CEventServer::~CEventServer()
+{
+  m_bStop = true;
+  if (m_pWakeup)
+    m_pWakeup->Wake();
+  StopThread();
 }
 
 void CEventServer::RemoveInstance()
@@ -88,6 +102,9 @@ void CEventServer::StartServer()
 void CEventServer::StopServer(bool bWait)
 {
   CZeroconf::GetInstance()->RemoveService("services.eventserver");
+  m_bStop = true;
+  if (m_pWakeup)
+    m_pWakeup->Wake();
   StopThread(bWait);
 }
 
@@ -157,6 +174,11 @@ void CEventServer::Run()
                                            txt);
 
   // add our socket to the 'select' listener
+  if (m_pWakeup)
+  {
+    m_pWakeup->Drain();
+    listener.AddSocket(m_pWakeup.get());
+  }
   listener.AddSocket(m_pSocket.get());
 
   m_bRunning = true;
@@ -168,10 +190,19 @@ void CEventServer::Run()
       // start listening until we timeout
       if (listener.Listen(m_iListenTimeout))
       {
-        CAddress addr;
-        if ((packetSize = m_pSocket->Read(addr, PACKET_SIZE, m_pPacketBuffer.data())) > -1)
+        for (CBaseSocket* readySocket = listener.GetFirstReadySocket(); readySocket;
+             readySocket = listener.GetNextReadySocket())
         {
-          ProcessPacket(addr, packetSize);
+          if (readySocket == m_pWakeup.get())
+          {
+            m_pWakeup->Drain();
+          }
+          else if (readySocket == m_pSocket.get() && !m_bStop)
+          {
+            CAddress addr;
+            if ((packetSize = m_pSocket->Read(addr, PACKET_SIZE, m_pPacketBuffer.data())) > -1)
+              ProcessPacket(addr, packetSize);
+          }
         }
       }
     }

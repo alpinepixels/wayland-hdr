@@ -10,6 +10,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <map>
 #include <memory>
 #include <string.h>
@@ -178,6 +179,30 @@ namespace SOCKETS
                            const void* data) = 0;
   };
 
+  /**********************************************************************/
+  /* Loopback socket used to interrupt a socket listener                 */
+  /**********************************************************************/
+
+  class CSocketWakeup : public CBaseSocket
+  {
+  public:
+    CSocketWakeup() = default;
+    ~CSocketWakeup() override { Close(); }
+
+    bool Create();
+    void Wake();
+    void Drain();
+    bool Bind(bool, int, int) override { return false; }
+    bool Connect() override { return false; }
+    SOCKET Socket() override { return m_readSocket; }
+    void Close() override;
+
+  private:
+    SOCKET m_readSocket{INVALID_SOCKET};
+    SOCKET m_writeSocket{INVALID_SOCKET};
+    std::atomic<bool> m_wakePending{false};
+  };
+
   // Implementation specific classes
 
   /**********************************************************************/
@@ -246,4 +271,3 @@ namespace SOCKETS
   };
 
 }
-

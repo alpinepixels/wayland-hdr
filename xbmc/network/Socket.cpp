@@ -21,6 +21,29 @@ using namespace SOCKETS;
 #define close closesocket
 #endif
 
+namespace
+{
+bool SetNonBlocking(SOCKET socket)
+{
+#ifdef WINSOCK_VERSION
+  u_long mode = 1;
+  return ioctlsocket(socket, FIONBIO, &mode) == 0;
+#else
+  const int flags = fcntl(socket, F_GETFL, 0);
+  return flags >= 0 && fcntl(socket, F_SETFL, flags | O_NONBLOCK) == 0;
+#endif
+}
+
+void CloseSocket(SOCKET& socket)
+{
+  if (socket != INVALID_SOCKET)
+  {
+    closesocket(socket);
+    socket = INVALID_SOCKET;
+  }
+}
+} // namespace
+
 /**********************************************************************/
 /* CPosixUDPSocket                                                    */
 /**********************************************************************/
@@ -214,6 +237,87 @@ int CPosixUDPSocket::SendTo(const CAddress& addr, const int buffersize,
 {
   return (int)sendto(m_iSock, (const char *)buffer, (size_t)buffersize, 0,
                      (const struct sockaddr*)&addr.saddr, addr.size);
+}
+
+/**********************************************************************/
+/* CSocketWakeup                                                      */
+/**********************************************************************/
+
+bool CSocketWakeup::Create()
+{
+  Close();
+
+  m_readSocket = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+  if (m_readSocket == INVALID_SOCKET)
+    return false;
+
+  sockaddr_in address{};
+  address.sin_family = AF_INET;
+  address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+  if (bind(m_readSocket, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) != 0)
+  {
+    Close();
+    return false;
+  }
+
+#ifdef WINSOCK_VERSION
+  int addressLength = sizeof(address);
+#else
+  socklen_t addressLength = sizeof(address);
+#endif
+  if (getsockname(m_readSocket, reinterpret_cast<sockaddr*>(&address), &addressLength) != 0)
+  {
+    Close();
+    return false;
+  }
+
+  m_writeSocket = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+  if (m_writeSocket == INVALID_SOCKET ||
+      connect(m_writeSocket, reinterpret_cast<const sockaddr*>(&address), addressLength) != 0 ||
+      !SetNonBlocking(m_readSocket) || !SetNonBlocking(m_writeSocket))
+  {
+    Close();
+    return false;
+  }
+
+  SetReady();
+  return true;
+}
+
+void CSocketWakeup::Wake()
+{
+  if (!Ready())
+    return;
+
+  bool expected = false;
+  if (!m_wakePending.compare_exchange_strong(expected, true))
+    return;
+
+  const char wakeByte = 0;
+  if (send(m_writeSocket, &wakeByte, sizeof(wakeByte), 0) != sizeof(wakeByte))
+    m_wakePending.store(false);
+}
+
+void CSocketWakeup::Drain()
+{
+  if (m_readSocket != INVALID_SOCKET)
+  {
+    char buffer[64];
+    while (recv(m_readSocket, buffer, sizeof(buffer), 0) > 0)
+    {
+    }
+  }
+
+  m_wakePending.store(false);
+}
+
+void CSocketWakeup::Close()
+{
+  SetReady(false);
+  m_wakePending.store(false);
+  CloseSocket(m_readSocket);
+  CloseSocket(m_writeSocket);
 }
 
 /**********************************************************************/
