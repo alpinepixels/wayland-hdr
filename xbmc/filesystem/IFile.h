@@ -14,13 +14,17 @@
 //
 //////////////////////////////////////////////////////////////////////
 
-#include "PlatformDefs.h" // for __stat64, ssize_t
+#include "SourceGeneration.h"
 
-#include <stdio.h>
+#include <memory>
 #include <stdint.h>
-#include <sys/stat.h>
+#include <stdio.h>
 #include <string>
 #include <vector>
+
+#include <sys/stat.h>
+
+#include "PlatformDefs.h" // for __stat64, ssize_t
 
 #if !defined(SIZE_MAX) || !defined(SSIZE_MAX)
 #include <limits.h>
@@ -39,6 +43,8 @@ class CURL;
 namespace XFILE
 {
 
+class CTransportCancellation;
+
 class IFile
 {
 public:
@@ -46,6 +52,10 @@ public:
   virtual ~IFile();
 
   virtual bool Open(const CURL& url) = 0;
+  virtual bool Open(const CURL& url, const CSourceGeneration::Token& generation)
+  {
+    return Open(url);
+  }
   virtual bool OpenForWrite(const CURL& url, bool bOverWrite = false) { return false; }
   virtual bool ReOpen(const CURL& url) { return false; }
   virtual bool Exists(const CURL& url) = 0;
@@ -85,6 +95,10 @@ public:
    *         or undetectable error occur, -1 in case of any explicit error
    */
   virtual ssize_t Read(void* bufPtr, size_t bufSize) = 0;
+  virtual ssize_t Read(void* bufPtr, size_t bufSize, const CSourceGeneration::Token& generation)
+  {
+    return Read(bufPtr, bufSize);
+  }
   /**
    * Attempt to write bufSize bytes from buffer bufPtr into currently opened file.
    * @param bufPtr  pointer to buffer
@@ -94,6 +108,11 @@ public:
    *         -1 in case of any explicit error
    */
   virtual ssize_t Write(const void* bufPtr, size_t bufSize) { return -1;}
+  virtual void SetTransportCancellation(const std::shared_ptr<CTransportCancellation>& cancellation)
+  {
+  }
+  virtual void RequestCancel() {}
+  virtual void Cancel() {}
   struct ReadLineResult
   {
     enum class ResultCode
@@ -116,6 +135,12 @@ public:
    */
   virtual ReadLineResult ReadLine(char* buffer, std::size_t bufferSize);
   virtual int64_t Seek(int64_t iFilePosition, int iWhence = SEEK_SET) = 0;
+  virtual int64_t Seek(int64_t iFilePosition,
+                       int iWhence,
+                       const CSourceGeneration::Token& generation)
+  {
+    return Seek(iFilePosition, iWhence);
+  }
   virtual void Close() = 0;
   virtual int64_t GetPosition() = 0;
   virtual int64_t GetLength() = 0;

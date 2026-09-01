@@ -10,6 +10,7 @@
 
 #include "File.h"
 #include "ServiceBroker.h"
+#include "TransportCancellation.h"
 #include "URL.h"
 #include "filesystem/SpecialProtocol.h"
 #include "network/DNSNameCache.h"
@@ -264,7 +265,6 @@ CCurlFile::CReadState::CReadState()
   m_filePos = 0;
   m_fileSize = 0;
   m_bufferSize = 0;
-  m_cancelled = false;
   m_bFirstLoop = true;
   m_sendRange = true;
   m_bLastError = false;
@@ -273,6 +273,23 @@ CCurlFile::CReadState::CReadState()
   m_bRetry = true;
   m_curlHeaderList = NULL;
   m_curlAliasList = NULL;
+}
+
+void CCurlFile::CReadState::SetTransportCancellation(
+    const std::shared_ptr<CTransportCancellation>& cancellation)
+{
+  m_transportCancellation = cancellation;
+}
+
+bool CCurlFile::CReadState::IsTransportCancellationRequested() const noexcept
+{
+  return m_transportCancellation && m_transportCancellation->IsCancelled();
+}
+
+void CCurlFile::CReadState::Wake()
+{
+  if (m_multiHandle)
+    g_curlInterface.multi_wakeup(m_multiHandle);
 }
 
 CCurlFile::CReadState::~CReadState()
@@ -445,6 +462,8 @@ CCurlFile::CCurlFile()
   m_bufferSize = 32768;
   m_postdataset = false;
   m_state = new CReadState();
+  m_transportCancellation = std::make_shared<CTransportCancellation>();
+  m_state->SetTransportCancellation(m_transportCancellation);
   m_oldState = NULL;
   m_skipshout = false;
   m_httpresponse = -1;
@@ -457,6 +476,16 @@ CCurlFile::CCurlFile()
 void CCurlFile::SetBufferSize(unsigned int size)
 {
   m_bufferSize = size;
+}
+
+void CCurlFile::SetTransportCancellation(
+    const std::shared_ptr<CTransportCancellation>& cancellation)
+{
+  m_transportCancellation =
+      cancellation ? cancellation : std::make_shared<CTransportCancellation>();
+  m_state->SetTransportCancellation(m_transportCancellation);
+  if (m_oldState)
+    m_oldState->SetTransportCancellation(m_transportCancellation);
 }
 
 void CCurlFile::Close()
@@ -1010,7 +1039,7 @@ bool CCurlFile::ReadData(std::string& strHTML)
     buffer[size_read] = 0;
     strHTML.append(buffer, size_read);
   }
-  if (m_state->m_cancelled)
+  if (m_state->IsTransportCancellationRequested())
     return false;
   return true;
 }
@@ -1058,16 +1087,24 @@ bool CCurlFile::IsInternet()
   return found;
 }
 
+void CCurlFile::RequestCancel()
+{
+  m_transportCancellation->Cancel();
+  m_state->Wake();
+  if (m_oldState)
+    m_oldState->Wake();
+}
+
 void CCurlFile::Cancel()
 {
-  m_state->m_cancelled = true;
+  RequestCancel();
   while (m_opened)
     KODI::TIME::Sleep(1ms);
 }
 
 void CCurlFile::Reset()
 {
-  m_state->m_cancelled = false;
+  m_transportCancellation->Reset();
 }
 
 void CCurlFile::SetProxy(const std::string &type, const std::string &host,
@@ -1206,6 +1243,14 @@ bool CCurlFile::Open(const CURL& url)
   }
 
   return true;
+}
+
+bool CCurlFile::Open(const CURL& url, const CSourceGeneration::Token& generation)
+{
+  if (!generation.IsCurrent())
+    return false;
+
+  return Open(url);
 }
 
 bool CCurlFile::OpenForWrite(const CURL& url, bool bOverWrite)
@@ -1469,6 +1514,7 @@ int64_t CCurlFile::Seek(int64_t iFilePosition, int iWhence)
       CURL url(m_url);
       m_oldState          = m_state;
       m_state             = new CReadState();
+      m_state->SetTransportCancellation(m_transportCancellation);
       m_state->m_fileSize = m_oldState->m_fileSize;
       g_curlInterface.easy_acquire(url.GetProtocol().c_str(),
                                   url.GetHostName().c_str(),
@@ -1527,6 +1573,26 @@ int64_t CCurlFile::Seek(int64_t iFilePosition, int iWhence)
   SetCorrectHeaders(m_state);
 
   return m_state->m_filePos;
+}
+
+int64_t CCurlFile::Seek(int64_t iFilePosition,
+                        int iWhence,
+                        const CSourceGeneration::Token& generation)
+{
+  if (!generation.IsCurrent())
+    return -1;
+
+  const int64_t result = Seek(iFilePosition, iWhence);
+  return generation.IsCurrent() ? result : -1;
+}
+
+ssize_t CCurlFile::Read(void* lpBuf, size_t uiBufSize, const CSourceGeneration::Token& generation)
+{
+  if (!generation.IsCurrent())
+    return -1;
+
+  const ssize_t result = m_state->Read(lpBuf, uiBufSize);
+  return generation.IsCurrent() ? result : -1;
 }
 
 int64_t CCurlFile::GetLength()
@@ -1730,7 +1796,7 @@ int8_t CCurlFile::CReadState::FillBuffer(unsigned int want)
   // doesn't exceed required size already
   while (m_buffer.getMaxReadSize() < want && m_buffer.getMaxWriteSize() > 0 )
   {
-    if (m_cancelled)
+    if (IsTransportCancellationRequested())
       return FILLBUFFER_NO_DATA;
 
     /* if there is data in overflow buffer, try to use that first */

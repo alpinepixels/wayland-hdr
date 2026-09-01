@@ -16,6 +16,7 @@
 #include "FileFactory.h"
 #include "IFile.h"
 #include "ServiceBroker.h"
+#include "TransportCancellation.h"
 #include "application/ApplicationComponents.h"
 #include "application/ApplicationPowerHandling.h"
 #include "commons/Exception.h"
@@ -40,6 +41,12 @@ using namespace XFILE;
 
 //*********************************************************************************************
 CFile::CFile() = default;
+
+CFile::CFile(std::unique_ptr<IFile> implementation)
+  : m_pFile(std::move(implementation)),
+    m_injectedImplementation(m_pFile != nullptr)
+{
+}
 
 //*********************************************************************************************
 CFile::~CFile()
@@ -249,6 +256,13 @@ bool CFile::Open(const CURL& file, const unsigned int flags)
 {
   if (m_pFile)
   {
+    if (m_injectedImplementation)
+    {
+      m_flags = flags;
+      m_pFile->SetTransportCancellation(m_transportCancellation);
+      return m_pFile->Open(URIUtils::SubstitutePath(file));
+    }
+
     if ((flags & READ_REOPEN) == 0)
     {
       CLog::Log(LOGERROR, "File::Open - already open: {}", file.GetRedacted());
@@ -383,6 +397,21 @@ bool CFile::Open(const CURL& file, const unsigned int flags)
   catch (...) { CLog::Log(LOGERROR, "{} - Unhandled exception", __FUNCTION__); }
   CLog::Log(LOGERROR, "{} - Error opening {}", __FUNCTION__, file.GetRedacted());
   return false;
+}
+
+bool CFile::Open(const CURL& file, const CSourceGeneration::Token& generation)
+{
+  if (!generation.IsCurrent())
+    return false;
+
+  if (!m_pFile)
+  {
+    const bool opened = Open(file, READ_NO_CACHE | READ_TRUNCATED | READ_NO_BUFFER);
+    return opened && generation.IsCurrent();
+  }
+
+  m_pFile->SetTransportCancellation(m_transportCancellation);
+  return m_pFile->Open(URIUtils::SubstitutePath(file), generation);
 }
 
 bool CFile::ShouldUseStreamBuffer(const CURL& url)
@@ -666,6 +695,29 @@ ssize_t CFile::Read(void *lpBuf, size_t uiBufSize)
   return 0;
 }
 
+ssize_t CFile::Read(void* lpBuf, size_t uiBufSize, const CSourceGeneration::Token& generation)
+{
+  if (!m_pFile || !generation.IsCurrent())
+    return -1;
+  if (lpBuf == nullptr && uiBufSize != 0)
+    return -1;
+
+  if (uiBufSize > SSIZE_MAX)
+    uiBufSize = SSIZE_MAX;
+
+  try
+  {
+    const ssize_t result = m_pFile->Read(lpBuf, uiBufSize, generation);
+    return generation.IsCurrent() ? result : -1;
+  }
+  XBMCCOMMONS_HANDLE_UNCHECKED
+  catch (...)
+  {
+    CLog::Log(LOGERROR, "{} - Unhandled exception", __FUNCTION__);
+    return -1;
+  }
+}
+
 //*********************************************************************************************
 void CFile::Close()
 {
@@ -675,10 +727,34 @@ void CFile::Close()
       m_pFile->Close();
 
     m_pBuffer.reset();
-    m_pFile.reset();
+    if (!m_injectedImplementation)
+      m_pFile.reset();
   }
   XBMCCOMMONS_HANDLE_UNCHECKED
   catch (...) { CLog::Log(LOGERROR, "{} - Unhandled exception", __FUNCTION__); }
+}
+
+void CFile::SetTransportCancellation(std::shared_ptr<CTransportCancellation> cancellation)
+{
+  m_transportCancellation = std::move(cancellation);
+  if (m_pFile)
+    m_pFile->SetTransportCancellation(m_transportCancellation);
+}
+
+void CFile::RequestCancel()
+{
+  if (m_transportCancellation)
+    m_transportCancellation->Cancel();
+  if (m_pFile)
+    m_pFile->RequestCancel();
+}
+
+void CFile::Cancel()
+{
+  if (m_transportCancellation)
+    m_transportCancellation->Cancel();
+  if (m_pFile)
+    m_pFile->Cancel();
 }
 
 void CFile::Flush()
@@ -715,6 +791,24 @@ int64_t CFile::Seek(int64_t iFilePosition, int iWhence)
   XBMCCOMMONS_HANDLE_UNCHECKED
   catch (...) { CLog::Log(LOGERROR, "{} - Unhandled exception", __FUNCTION__); }
   return -1;
+}
+
+int64_t CFile::Seek(int64_t iFilePosition, int iWhence, const CSourceGeneration::Token& generation)
+{
+  if (!m_pFile || !generation.IsCurrent())
+    return -1;
+
+  try
+  {
+    const int64_t result = m_pFile->Seek(iFilePosition, iWhence, generation);
+    return generation.IsCurrent() ? result : -1;
+  }
+  XBMCCOMMONS_HANDLE_UNCHECKED
+  catch (...)
+  {
+    CLog::Log(LOGERROR, "{} - Unhandled exception", __FUNCTION__);
+    return -1;
+  }
 }
 
 //*********************************************************************************************

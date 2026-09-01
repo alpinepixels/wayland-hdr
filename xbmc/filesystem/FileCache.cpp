@@ -10,6 +10,7 @@
 
 #include "CircularCache.h"
 #include "ServiceBroker.h"
+#include "TransportCancellation.h"
 #include "URL.h"
 #include "settings/Settings.h"
 #include "settings/SettingsComponent.h"
@@ -32,6 +33,11 @@
 #endif
 
 using namespace XFILE;
+
+namespace
+{
+constexpr unsigned int N3_READ_DIAGNOSTIC_BUDGET{8};
+}
 
 class CWriteRate
 {
@@ -76,8 +82,11 @@ private:
   int64_t  m_size;
 };
 
-CFileCache::CFileCache(const unsigned int flags)
-  : CThread("FileCache"), m_fileSize(0), m_flags(flags)
+CFileCache::CFileCache(const unsigned int flags, std::unique_ptr<IFile> source)
+  : CThread("FileCache"),
+    m_source(std::move(source)),
+    m_fileSize(0),
+    m_flags(flags)
 {
 }
 
@@ -91,20 +100,51 @@ IFile *CFileCache::GetFileImp()
   return m_source.GetImplementation();
 }
 
+void CFileCache::SetTransportCancellation(
+    const std::shared_ptr<CTransportCancellation>& cancellation)
+{
+  m_transportCancellation = cancellation;
+  m_source.SetTransportCancellation(m_transportCancellation);
+}
+
+void CFileCache::Cancel()
+{
+  if (m_transportCancellation)
+    m_transportCancellation->Cancel();
+  m_source.Cancel();
+}
+
+void CFileCache::RequestCancel()
+{
+  if (m_transportCancellation)
+    m_transportCancellation->Cancel();
+  m_source.RequestCancel();
+}
+
 bool CFileCache::Open(const CURL& url)
 {
   Close();
+  CSourceGeneration::Token generation;
+  {
+    std::lock_guard lock(m_generationSync);
+    generation = m_sourceGeneration.Advance();
+  }
+  if (m_transportCancellation)
+    m_transportCancellation->Reset();
 
   std::unique_lock lock(m_sync);
 
   m_sourcePath = url.GetRedacted();
+  m_n3ReadDiagnosticBudget = N3_READ_DIAGNOSTIC_BUDGET;
 
+  CLog::Log(LOGDEBUG, "NETN3 OPEN generation={} source=<{}>", generation.Value(), m_sourcePath);
   CLog::Log(LOGDEBUG, "CFileCache::{} - <{}> opening", __FUNCTION__, m_sourcePath);
 
   // Opening the source file.
   // The READ_NO_CACHE and READ_NO_BUFFER flags are required to avoid create other instances of
   // FileCache or StreamBuffer since CFile::Open is called again in loop
-  if (!m_source.Open(url.Get(), READ_NO_CACHE | READ_TRUNCATED | READ_NO_BUFFER))
+  m_source.SetTransportCancellation(m_transportCancellation);
+  if (!m_source.Open(CURL(url.Get()), generation))
   {
     CLog::Log(LOGERROR, "CFileCache::{} - <{}> failed to open", __FUNCTION__, m_sourcePath);
     Close();
@@ -255,13 +295,37 @@ void CFileCache::Process()
     if (m_seekEvent.Wait(0ms))
     {
       m_seekEvent.Reset();
-      const int64_t cacheMaxPos = m_pCache->CachedDataEndPosIfSeekTo(m_seekPos);
+      const auto generation = m_sourceGeneration.FromValue(m_seekGeneration.load());
+      const int64_t seekPos = m_seekRequestPos.load();
+      if (!generation.IsCurrent())
+      {
+        m_seekEnded.Set();
+        continue;
+      }
+
+      const int64_t cacheMaxPos = m_pCache->CachedDataEndPosIfSeekTo(seekPos);
       const bool cacheReachEOF = (cacheMaxPos == m_fileSize);
 
       bool sourceSeekFailed = false;
       if (!cacheReachEOF)
       {
-        m_nSeekResult = m_source.Seek(cacheMaxPos, SEEK_SET);
+        m_nSeekResult = m_source.Seek(cacheMaxPos, SEEK_SET, generation);
+        if (!generation.IsCurrent())
+        {
+          const auto currentGeneration = m_sourceGeneration.Current();
+          CLog::Log(LOGDEBUG,
+                    "NETN3 SEEK completion operationGeneration={} currentGeneration={} "
+                    "stale=true action=reject target={} result={} source=<{}>",
+                    generation.Value(), currentGeneration.Value(), cacheMaxPos, m_nSeekResult,
+                    m_sourcePath);
+          m_seekEnded.Set();
+          continue;
+        }
+        CLog::Log(LOGDEBUG,
+                  "NETN3 SEEK completion operationGeneration={} currentGeneration={} "
+                  "stale=false action=accept target={} result={} source=<{}>",
+                  generation.Value(), m_sourceGeneration.Current().Value(), cacheMaxPos,
+                  m_nSeekResult, m_sourcePath);
         if (m_nSeekResult != cacheMaxPos)
         {
           CLog::Log(LOGERROR, "CFileCache::{} - <{}> error {} seeking. Seek returned {}",
@@ -273,18 +337,30 @@ void CFileCache::Process()
 
       if (!sourceSeekFailed)
       {
-        const bool bCompleteReset = m_pCache->Reset(m_seekPos);
-        m_readPos = m_seekPos;
+        std::lock_guard generationLock(m_generationSync);
+        if (!generation.IsCurrent())
+        {
+          const auto currentGeneration = m_sourceGeneration.Current();
+          CLog::Log(LOGDEBUG,
+                    "NETN3 SEEK completion operationGeneration={} currentGeneration={} "
+                    "stale=true action=reject target={} result={} source=<{}>",
+                    generation.Value(), currentGeneration.Value(), seekPos, m_nSeekResult,
+                    m_sourcePath);
+          m_seekEnded.Set();
+          continue;
+        }
+        const bool bCompleteReset = m_pCache->Reset(seekPos);
+        m_readPos = seekPos;
         m_writePos = m_pCache->CachedDataEndPos();
         assert(m_writePos == cacheMaxPos);
         average.Reset(m_writePos, bCompleteReset); // Can only recalculate new average from scratch after a full reset (empty cache)
         limiter.Reset(m_writePos);
-        m_nSeekResult = m_seekPos;
+        m_nSeekResult = seekPos;
         if (bCompleteReset)
         {
           CLog::Log(LOGDEBUG,
                     "CFileCache::{} - <{}> cache completely reset for seek to position {}",
-                    __FUNCTION__, m_sourcePath, m_seekPos);
+                    __FUNCTION__, m_sourcePath, seekPos);
           m_bFilling = true;
           m_writeRateLowSpeed = 0;
         }
@@ -337,10 +413,39 @@ void CFileCache::Process()
     }
 
     ssize_t iRead = 0;
+    const auto generation = m_sourceGeneration.Current();
+    const bool logRead = m_n3ReadDiagnosticBudget > 0;
+    if (logRead)
+    {
+      --m_n3ReadDiagnosticBudget;
+      CLog::Log(LOGDEBUG, "NETN3 READ begin operationGeneration={} source=<{}>", generation.Value(),
+                m_sourcePath);
+    }
     if (maxSourceRead > 0)
-      iRead = m_source.Read(buffer.get(), maxSourceRead);
+      iRead = m_source.Read(buffer.get(), maxSourceRead, generation);
+    std::unique_lock generationLock(m_generationSync);
+    if (!generation.IsCurrent())
+    {
+      const auto currentGeneration = m_sourceGeneration.Current();
+      CLog::Log(LOGDEBUG,
+                "NETN3 READ completion operationGeneration={} currentGeneration={} "
+                "stale=true action=reject source=<{}>",
+                generation.Value(), currentGeneration.Value(), m_sourcePath);
+      continue;
+    }
+    if (logRead)
+    {
+      CLog::Log(LOGDEBUG,
+                "NETN3 READ completion operationGeneration={} currentGeneration={} "
+                "stale=false action=accept result={} source=<{}>",
+                generation.Value(), m_sourceGeneration.Current().Value(), iRead, m_sourcePath);
+    }
+    if (m_transportCancellation && m_transportCancellation->IsCancelled())
+      CLog::Log(LOGDEBUG, "NETN2 source Read returned {} after cancellation for <{}>", iRead,
+                m_sourcePath);
     if (iRead <= 0)
     {
+      generationLock.unlock();
       // Check for actual EOF and retry as long as we still have data in our cache
       if (m_writePos < m_fileSize && m_pCache->WaitForData(0, 0ms) > 0)
       {
@@ -420,6 +525,7 @@ void CFileCache::Process()
     }
 
     m_writePos += iTotalWrite;
+    generationLock.unlock();
 
     // under estimate write rate by a second, to
     // avoid uncertainty at start of caching
@@ -447,6 +553,7 @@ void CFileCache::Process()
 void CFileCache::OnExit()
 {
   m_bStop = true;
+  CLog::Log(LOGDEBUG, "NETN2 cache worker exit <{}>", m_sourcePath);
 
   // make sure cache is set to mark end of file (read may be waiting).
   if (m_pCache)
@@ -536,13 +643,26 @@ int64_t CFileCache::Seek(int64_t iFilePosition, int iWhence)
   if (iTarget == m_readPos)
     return m_readPos;
 
+  CSourceGeneration::Token generation;
+  uint64_t oldGeneration;
+  {
+    std::lock_guard lock(m_generationSync);
+    oldGeneration = m_sourceGeneration.Current().Value();
+    generation = m_sourceGeneration.Advance();
+  }
+  CLog::Log(LOGDEBUG, "NETN3 SEEK advance old={} new={} target={} source=<{}>", oldGeneration,
+            generation.Value(), iTarget, m_sourcePath);
+  m_seekGeneration = generation.Value();
+  m_seekRequestPos = iTarget;
+
   if ((m_nSeekResult = m_pCache->Seek(iTarget)) != iTarget)
   {
     if (m_seekPossible == 0)
-      return m_nSeekResult;
+      return generation.IsCurrent() ? m_nSeekResult : -1;
 
     // Never request closer to end than one chunk. Speeds up tag reading
     m_seekPos = std::min(iTarget, std::max((int64_t)0, m_fileSize - m_chunkSize));
+    m_seekRequestPos = m_seekPos;
 
     m_seekEvent.Set();
     while (!m_seekEnded.Wait(100ms))
@@ -551,6 +671,9 @@ int64_t CFileCache::Seek(int64_t iFilePosition, int iWhence)
       if (!CThread::IsRunning())
         return -1;
     }
+
+    if (!generation.IsCurrent())
+      return -1;
 
     /* wait for any remaining data */
     if(m_seekPos < iTarget)
@@ -577,13 +700,31 @@ int64_t CFileCache::Seek(int64_t iFilePosition, int iWhence)
 
 void CFileCache::Close()
 {
+  CLog::Log(LOGDEBUG, "NETN2 CFileCache Close begin <{}>", m_sourcePath);
+
+  uint64_t revokedGeneration;
+  {
+    std::lock_guard lock(m_generationSync);
+    revokedGeneration = m_sourceGeneration.Current().Value();
+    m_sourceGeneration.Revoke();
+  }
+  CLog::Log(LOGDEBUG, "NETN3 CLOSE revoke generation={} source=<{}>", revokedGeneration,
+            m_sourcePath);
+  RequestCancel();
+  CLog::Log(LOGDEBUG, "NETN2 transport cancellation requested <{}>", m_sourcePath);
+
+  CLog::Log(LOGDEBUG, "NETN2 StopThread begin <{}>", m_sourcePath);
   StopThread();
+  CLog::Log(LOGDEBUG, "NETN2 join returned <{}>", m_sourcePath);
 
   std::unique_lock lock(m_sync);
   if (m_pCache)
     m_pCache->Close();
 
+  CLog::Log(LOGDEBUG, "NETN2 source Close begin <{}>", m_sourcePath);
   m_source.Close();
+  CLog::Log(LOGDEBUG, "NETN2 source Close end <{}>", m_sourcePath);
+  CLog::Log(LOGDEBUG, "NETN2 CFileCache Close end <{}>", m_sourcePath);
 }
 
 int64_t CFileCache::GetPosition()

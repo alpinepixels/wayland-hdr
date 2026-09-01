@@ -15,6 +15,7 @@
 //////////////////////////////////////////////////////////////////////
 
 #include "IFileTypes.h"
+#include "SourceGeneration.h"
 #include "URL.h"
 
 #include <iostream>
@@ -31,6 +32,8 @@ namespace XFILE
 {
 
 class IFile;
+class CTransportCancellation;
+class CFileCache;
 
 class CFileStreamBuffer;
 
@@ -56,6 +59,7 @@ public:
   * file has an implementation of ReOpen().
   */
   bool Open(const CURL& file, const unsigned int flags = 0);
+  bool Open(const CURL& file, const CSourceGeneration::Token& generation);
   bool Open(const std::string& strFileName, const unsigned int flags = 0);
 
   bool OpenForWrite(const CURL& file, bool bOverWrite = false);
@@ -72,6 +76,7 @@ public:
    *         or undetectable error occur, -1 in case of any explicit error
    */
   ssize_t Read(void* bufPtr, size_t bufSize);
+  ssize_t Read(void* bufPtr, size_t bufSize, const CSourceGeneration::Token& generation);
 
   /*!
    * \brief String reading by line
@@ -111,10 +116,14 @@ public:
   ssize_t Write(const void* bufPtr, size_t bufSize);
   void Flush();
   int64_t Seek(int64_t iFilePosition, int iWhence = SEEK_SET);
+  int64_t Seek(int64_t iFilePosition, int iWhence, const CSourceGeneration::Token& generation);
   int Truncate(int64_t iSize);
   int64_t GetPosition() const;
   int64_t GetLength();
   void Close();
+  void SetTransportCancellation(std::shared_ptr<CTransportCancellation> cancellation);
+  void RequestCancel();
+  void Cancel();
   int GetChunkSize();
   const std::string GetProperty(XFILE::FileProperty type, const std::string &name = "") const;
   const std::vector<std::string> GetPropertyValues(XFILE::FileProperty type, const std::string &name = "") const;
@@ -188,6 +197,9 @@ public:
   double GetDownloadSpeed();
 
 private:
+  explicit CFile(std::unique_ptr<IFile> implementation);
+  friend class CFileCache;
+
   /*!
    * \brief Determines if CFileStreamBuffer should be used to read a file.
    *
@@ -208,6 +220,8 @@ private:
   unsigned int m_flags = 0;
   CURL                m_curl;
   std::unique_ptr<IFile> m_pFile;
+  bool m_injectedImplementation{false};
+  std::shared_ptr<CTransportCancellation> m_transportCancellation;
   std::unique_ptr<CFileStreamBuffer> m_pBuffer;
   std::unique_ptr<BitstreamStats> m_bitStreamStats;
 };

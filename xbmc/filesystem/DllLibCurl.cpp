@@ -87,6 +87,15 @@ CURLMcode DllLibCurl::multi_timeout(CURLM* multi_handle, long* timeout)
   return curl_multi_timeout(multi_handle, timeout);
 }
 
+CURLMcode DllLibCurl::multi_wakeup(CURLM* multi_handle)
+{
+#if LIBCURL_VERSION_NUM >= 0x074400 // CURL_AT_LEAST_VERSION(7, 68, 0)
+  return curl_multi_wakeup(multi_handle);
+#else
+  return CURLM_OK;
+#endif
+}
+
 CURLMsg* DllLibCurl::multi_info_read(CURLM* multi_handle, int* msgs_in_queue)
 {
   return curl_multi_info_read(multi_handle, msgs_in_queue);

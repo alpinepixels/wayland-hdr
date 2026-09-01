@@ -38,10 +38,18 @@ namespace XFILE
       CCurlFile();
       ~CCurlFile() override;
       bool Open(const CURL& url) override;
+      bool Open(const CURL& url, const CSourceGeneration::Token& generation) override;
       bool OpenForWrite(const CURL& url, bool bOverWrite = false) override;
       bool ReOpen(const CURL& url) override;
+      void SetTransportCancellation(
+          const std::shared_ptr<CTransportCancellation>& cancellation) override;
+      void RequestCancel() override;
+      void Cancel() override;
       bool Exists(const CURL& url) override;
       int64_t Seek(int64_t iFilePosition, int iWhence=SEEK_SET) override;
+      int64_t Seek(int64_t iFilePosition,
+                   int iWhence,
+                   const CSourceGeneration::Token& generation) override;
       int64_t GetPosition() override;
       int64_t GetLength() override;
       int Stat(const CURL& url, struct __stat64* buffer) override;
@@ -51,6 +59,9 @@ namespace XFILE
         return m_state->ReadLine(buffer, bufferSize);
       }
       ssize_t Read(void* lpBuf, size_t uiBufSize) override { return m_state->Read(lpBuf, uiBufSize); }
+      ssize_t Read(void* lpBuf,
+                   size_t uiBufSize,
+                   const CSourceGeneration::Token& generation) override;
       ssize_t Write(const void* lpBuf, size_t uiBufSize) override;
       const std::string GetProperty(XFILE::FileProperty type, const std::string &name = "") const override;
       const std::vector<std::string> GetPropertyValues(XFILE::FileProperty type, const std::string &name = "") const override;
@@ -62,7 +73,6 @@ namespace XFILE
       bool ReadData(std::string& strHTML);
       bool Download(const std::string& strURL, const std::string& strFileName, unsigned int* pdwSize = NULL);
       bool IsInternet();
-      void Cancel();
       void Reset();
       void SetUserAgent(const std::string& sUserAgent) { m_userAgent = sUserAgent; }
       void SetProxy(const std::string &type, const std::string &host, uint16_t port,
@@ -111,7 +121,6 @@ namespace XFILE
           char* m_overflowBuffer; // in the rare case we would overflow the above buffer
           unsigned int m_overflowSize; // size of the overflow buffer
           int m_stillRunning; // Is background url fetch still in progress
-          bool m_cancelled;
           int64_t m_fileSize;
           int64_t m_filePos;
           bool m_bFirstLoop;
@@ -119,6 +128,7 @@ namespace XFILE
           bool m_sendRange;
           bool m_bLastError;
           bool m_bRetry;
+          std::shared_ptr<CTransportCancellation> m_transportCancellation;
 
           char* m_readBuffer;
 
@@ -142,6 +152,10 @@ namespace XFILE
           void SetResume(void);
           long Connect(unsigned int size);
           void Disconnect();
+          void SetTransportCancellation(
+              const std::shared_ptr<CTransportCancellation>& cancellation);
+          bool IsTransportCancellationRequested() const noexcept;
+          void Wake();
       };
 
     protected:
@@ -155,6 +169,7 @@ namespace XFILE
     protected:
       CReadState* m_state;
       CReadState* m_oldState;
+      std::shared_ptr<CTransportCancellation> m_transportCancellation;
       unsigned int m_bufferSize;
       int64_t m_writeOffset = 0;
 

@@ -11,12 +11,14 @@
 #include "CacheStrategy.h"
 #include "File.h"
 #include "IFile.h"
+#include "SourceGeneration.h"
 #include "threads/CriticalSection.h"
 #include "threads/Thread.h"
 
 #include <atomic>
 #include <chrono>
 #include <memory>
+#include <mutex>
 
 using namespace std::chrono_literals;
 
@@ -26,7 +28,7 @@ namespace XFILE
   class CFileCache : public IFile, public CThread
   {
   public:
-    explicit CFileCache(const unsigned int flags);
+    explicit CFileCache(const unsigned int flags, std::unique_ptr<IFile> source = {});
     ~CFileCache() override;
 
     // CThread methods
@@ -37,6 +39,10 @@ namespace XFILE
     // IFIle methods
     bool Open(const CURL& url) override;
     void Close() override;
+    void SetTransportCancellation(
+        const std::shared_ptr<CTransportCancellation>& cancellation) override;
+    void RequestCancel() override;
+    void Cancel() override;
     bool Exists(const CURL& url) override;
     int Stat(const CURL& url, struct __stat64* buffer) override;
 
@@ -76,6 +82,12 @@ namespace XFILE
     int64_t m_maxForward = 0;
     bool m_bFilling = false;
     std::atomic<int64_t> m_fileSize;
+    CSourceGeneration m_sourceGeneration;
+    std::mutex m_generationSync;
+    std::atomic<uint64_t> m_seekGeneration{0};
+    std::atomic<int64_t> m_seekRequestPos{0};
+    unsigned int m_n3ReadDiagnosticBudget{0};
+    std::shared_ptr<CTransportCancellation> m_transportCancellation;
     unsigned int m_flags;
     CCriticalSection m_sync;
     std::chrono::milliseconds m_processWait{100ms};

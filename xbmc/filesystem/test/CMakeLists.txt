@@ -3,6 +3,9 @@ set(SOURCES TestDirectory.cpp
             TestDiscDirectoryHelper.cpp
             TestFile.cpp
             TestFileFactory.cpp
+            TestFileCacheCancellation.cpp
+            TestSourceGeneration.cpp
+            TestTransportCancellation.cpp
             TestZipFile.cpp
             TestZipManager.cpp)
 

@@ -88,6 +88,7 @@ set(HEADERS AddonsDirectory.h
             IFile.h
             IFileDirectory.h
             IFileTypes.h
+            TransportCancellation.h
             ImageFile.h
             LibraryDirectory.h
             MultiPathDirectory.h
@@ -111,6 +112,7 @@ set(HEADERS AddonsDirectory.h
             ShoutcastFile.h
             SmartPlaylistDirectory.h
             SourcesDirectory.h
+            SourceGeneration.h
             SpecialProtocol.h
             SpecialProtocolDirectory.h
             SpecialProtocolFile.h
