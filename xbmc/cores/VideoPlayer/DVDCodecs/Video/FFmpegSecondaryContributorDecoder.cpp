@@ -309,6 +309,8 @@ FFmpegSecondaryContributorDecoderStatus FFmpegSecondaryContributorDecoder::Submi
   {
     // A primary retry must not resubmit this source packet. It may, however,
     // resume secondary decoder work that was blocked after the BSF consumed it.
+    if (m_pendingContributor)
+      return FFmpegSecondaryContributorDecoderStatus::OUTPUT_BACKPRESSURED;
     const auto resumed = Drain();
     if (resumed != FFmpegSecondaryContributorDecoderStatus::READY)
       return resumed;
@@ -337,10 +339,6 @@ FFmpegSecondaryContributorDecoderStatus FFmpegSecondaryContributorDecoder::Submi
   // AVPacket structure and destroys it on scope exit.
   m_bsfInputPending = true;
   ++m_inputsSinceReset;
-  CLog::Log(LOGDEBUG,
-            "STAGE5-FEL secondary progress inputSequence={} inputsSinceReset={} "
-            "outputProduced=false decoderEpoch={}",
-            provenance->contributor.packetSequence, m_inputsSinceReset, provenance->decoderEpoch);
   return Drain();
 }
 
@@ -393,6 +391,9 @@ FFmpegSecondaryContributorDecoderStatus FFmpegSecondaryContributorDecoder::Drain
 
 FFmpegSecondaryContributorDecoderStatus FFmpegSecondaryContributorDecoder::DrainDecodedFrames()
 {
+  if (m_pendingContributor)
+    return FFmpegSecondaryContributorDecoderStatus::OUTPUT_BACKPRESSURED;
+
   for (;;)
   {
     OwnedSecondaryVideoContributorFrame frame{av_frame_alloc()};
@@ -434,8 +435,11 @@ FFmpegSecondaryContributorDecoder::SubmitInFlightFilteredPacket()
       m_inFlightPacket->state =
           InFlightFilteredPacket::SubmissionState::DECODER_BACKPRESSURE;
       const auto drained = DrainDecodedFrames();
-      if (drained != FFmpegSecondaryContributorDecoderStatus::READY)
+      if (drained != FFmpegSecondaryContributorDecoderStatus::READY &&
+          drained != FFmpegSecondaryContributorDecoderStatus::OUTPUT_BACKPRESSURED)
         return FailClosed(drained);
+      if (drained == FFmpegSecondaryContributorDecoderStatus::OUTPUT_BACKPRESSURED)
+        return drained;
       continue;
     }
     if (sent < 0)
@@ -446,8 +450,10 @@ FFmpegSecondaryContributorDecoder::SubmitInFlightFilteredPacket()
     // retain their opaque provenance independently.
     ReleaseInFlightPacket();
     const auto drained = DrainDecodedFrames();
-    return drained == FFmpegSecondaryContributorDecoderStatus::READY ? drained
-                                                                       : FailClosed(drained);
+    if (drained == FFmpegSecondaryContributorDecoderStatus::READY ||
+        drained == FFmpegSecondaryContributorDecoderStatus::OUTPUT_BACKPRESSURED)
+      return drained;
+    return FailClosed(drained);
   }
 }
 
@@ -455,6 +461,7 @@ FFmpegSecondaryContributorDecoderStatus FFmpegSecondaryContributorDecoder::FailC
     FFmpegSecondaryContributorDecoderStatus status) noexcept
 {
   ReleaseInFlightPacket();
+  m_pendingContributor.reset();
   m_failedClosed = true;
   InvalidateLayeredRecoveryFacts();
   m_bsfInputPending = false;
@@ -487,46 +494,92 @@ FFmpegSecondaryContributorDecoderStatus FFmpegSecondaryContributorDecoder::Admit
       provenance->decoderEpoch);
   if (!contributor.IsCreated())
     return FFmpegSecondaryContributorDecoderStatus::DECODER_ERROR;
+
+  const auto pending = DeliverPendingContributor();
+  if (pending != FFmpegSecondaryContributorDecoderStatus::READY)
+    return pending;
+
   const auto offered = m_mailbox.Offer(std::move(*contributor.contributor));
+  switch (offered)
+  {
+    case SecondaryVideoContributorMailboxOfferResult::ACCEPTED:
+      return FFmpegSecondaryContributorDecoderStatus::READY;
+    case SecondaryVideoContributorMailboxOfferResult::OCCUPIED:
+      m_pendingContributor.emplace(std::move(*contributor.contributor));
+      CLog::Log(LOGDEBUG,
+                "ENHANCED-CONTRIBUTOR output-backpressure identity={}:{} decoderEpoch={} "
+                "mailboxDepth={} mailboxCapacity={} pendingDepth=1 action=HOLD_DECODED_OUTPUT",
+                provenance->contributor.packetSequence, provenance->contributor.timelineGeneration,
+                provenance->decoderEpoch, m_mailbox.Size(), m_mailbox.MaximumDepth());
+      return FFmpegSecondaryContributorDecoderStatus::OUTPUT_BACKPRESSURED;
+    case SecondaryVideoContributorMailboxOfferResult::STALE_TIMELINE:
+      return FFmpegSecondaryContributorDecoderStatus::STALE_TIMELINE;
+    case SecondaryVideoContributorMailboxOfferResult::INVALID_CONTRIBUTOR:
+      return FFmpegSecondaryContributorDecoderStatus::DECODER_ERROR;
+  }
+  return FFmpegSecondaryContributorDecoderStatus::DECODER_ERROR;
+}
+
+FFmpegSecondaryContributorDecoderStatus
+FFmpegSecondaryContributorDecoder::DeliverPendingContributor() noexcept
+{
+  if (!m_pendingContributor)
+    return FFmpegSecondaryContributorDecoderStatus::READY;
+
+  if (m_pendingContributor->GetIdentity().timelineGeneration !=
+      m_mailbox.GetActiveTimelineGeneration())
+  {
+    m_pendingContributor.reset();
+    return FFmpegSecondaryContributorDecoderStatus::STALE_TIMELINE;
+  }
+
+  const auto identity = m_pendingContributor->GetIdentity();
+  const auto offered = m_mailbox.Offer(std::move(*m_pendingContributor));
   if (offered == SecondaryVideoContributorMailboxOfferResult::ACCEPTED)
   {
-    // Actual decoded output is stronger than packet recovery eligibility. The
-    // FIFO tries the exact mailbox contributor before recovery retirement. Its
-    // packet fact remains until that FIFO head is consumed because a decoded
-    // CRA/RADL/RASL still determines the recovery-state transition.
-    // Temporary Stage-5 ordering evidence. The matching primary path records
-    // its exact mailbox take independently, so these two events prove whether
-    // a contributor was available before renderer admission without using
-    // timestamps as association authority.
     CLog::Log(LOGDEBUG,
-              "STAGE5-FEL secondary progress outputProduced=true outputSequence={} timeline={} "
-              "inputsSinceReset={} decoderEpoch={} mailboxPending=true",
-              provenance->contributor.packetSequence, provenance->contributor.timelineGeneration,
-              m_inputsSinceReset, provenance->decoderEpoch);
+              "ENHANCED-CONTRIBUTOR output-backpressure-resume identity={}:{} "
+              "mailboxDepth={} mailboxCapacity={} pendingDepth=0 action=DELIVERED",
+              identity.packetSequence, identity.timelineGeneration, m_mailbox.Size(),
+              m_mailbox.MaximumDepth());
+    m_pendingContributor.reset();
+    return FFmpegSecondaryContributorDecoderStatus::READY;
   }
-  else
-  {
-    CLog::Log(LOGWARNING,
-              "ENHANCED-CONTRIBUTOR mailbox-rejected currentTimeline={} currentEpoch={} "
-              "contributorTimeline={} contributorEpoch={} pending={} reason={}",
-              m_mailbox.GetActiveTimelineGeneration(), m_activeDecoderEpoch,
-              provenance->contributor.timelineGeneration, provenance->decoderEpoch,
-              m_mailbox.HasPendingContributor(), SecondaryVideoContributorMailboxOfferResultName(offered));
-  }
-  return offered == SecondaryVideoContributorMailboxOfferResult::ACCEPTED
-             ? FFmpegSecondaryContributorDecoderStatus::READY
-             : FFmpegSecondaryContributorDecoderStatus::MAILBOX_REJECTED;
+  if (offered == SecondaryVideoContributorMailboxOfferResult::OCCUPIED)
+    return FFmpegSecondaryContributorDecoderStatus::OUTPUT_BACKPRESSURED;
+
+  m_pendingContributor.reset();
+  return offered == SecondaryVideoContributorMailboxOfferResult::STALE_TIMELINE
+             ? FFmpegSecondaryContributorDecoderStatus::STALE_TIMELINE
+             : FFmpegSecondaryContributorDecoderStatus::DECODER_ERROR;
+}
+
+FFmpegSecondaryContributorDecoderStatus
+FFmpegSecondaryContributorDecoder::RetryPendingContributor() noexcept
+{
+  const auto delivered = DeliverPendingContributor();
+  if (delivered != FFmpegSecondaryContributorDecoderStatus::READY)
+    return delivered;
+  if (!m_splitter || !m_decoder)
+    return FFmpegSecondaryContributorDecoderStatus::READY;
+  const auto drained = Drain();
+  if (drained != FFmpegSecondaryContributorDecoderStatus::READY)
+    return drained;
+  return DrainDecodedFrames();
 }
 
 std::optional<SecondaryVideoContributorFrame>
 FFmpegSecondaryContributorDecoder::TakeContributor()
 {
-  return m_mailbox.Take();
+  auto contributor = m_mailbox.Take();
+  static_cast<void>(DeliverPendingContributor());
+  return contributor;
 }
 
 void FFmpegSecondaryContributorDecoder::Reset(uint64_t activeTimelineGeneration) noexcept
 {
   ReleaseInFlightPacket();
+  m_pendingContributor.reset();
   m_submissionGuard.Reset();
   m_inputsSinceReset = 0;
   m_bsfInputPending = false;
@@ -549,6 +602,7 @@ void FFmpegSecondaryContributorDecoder::SetActiveTimeline(uint64_t activeTimelin
       activeTimelineGeneration == m_mailbox.GetActiveTimelineGeneration())
     return;
   ReleaseInFlightPacket();
+  m_pendingContributor.reset();
   m_submissionGuard.Reset();
   m_inputsSinceReset = 0;
   m_bsfInputPending = false;

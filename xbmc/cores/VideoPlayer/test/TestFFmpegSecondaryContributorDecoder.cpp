@@ -85,6 +85,8 @@ struct FakeFfmpegState
   {
     for (auto* packet : splitterOutputs)
       av_packet_free(&packet);
+    for (auto* frame : decoderFrames)
+      av_frame_free(&frame);
   }
 
   int splitterSendCount{0};
@@ -93,6 +95,9 @@ struct FakeFfmpegState
   std::deque<AVPacket*> splitterOutputs;
   std::vector<const AVPacket*> decoderPackets;
   std::deque<int> decoderSendResults;
+  std::deque<int> decoderReceiveResults;
+  std::deque<AVFrame*> decoderFrames;
+  bool produceFrameOnSuccessfulSend{false};
   int splitterFlushCount{0};
   int decoderFlushCount{0};
 };
@@ -146,16 +151,47 @@ int FakeBsfReceivePacket(AVBSFContext*, AVPacket* packet)
 int FakeCodecSendPacket(AVCodecContext*, const AVPacket* packet)
 {
   g_fakeFfmpegState->decoderPackets.emplace_back(packet);
-  if (g_fakeFfmpegState->decoderSendResults.empty())
-    return 0;
-
-  const int result = g_fakeFfmpegState->decoderSendResults.front();
-  g_fakeFfmpegState->decoderSendResults.pop_front();
+  int result = 0;
+  if (!g_fakeFfmpegState->decoderSendResults.empty())
+  {
+    result = g_fakeFfmpegState->decoderSendResults.front();
+    g_fakeFfmpegState->decoderSendResults.pop_front();
+  }
+  if (result >= 0 && g_fakeFfmpegState->produceFrameOnSuccessfulSend)
+  {
+    AVFrame* frame = av_frame_alloc();
+    if (!frame)
+      return AVERROR(ENOMEM);
+    frame->pts = packet->pts;
+    frame->pkt_dts = packet->dts;
+    frame->opaque_ref = av_buffer_ref(packet->opaque_ref);
+    if (packet->opaque_ref && !frame->opaque_ref)
+    {
+      av_frame_free(&frame);
+      return AVERROR(ENOMEM);
+    }
+    g_fakeFfmpegState->decoderFrames.emplace_back(frame);
+  }
   return result;
 }
 
-int FakeCodecReceiveFrame(AVCodecContext*, AVFrame*)
+int FakeCodecReceiveFrame(AVCodecContext*, AVFrame* frame)
 {
+  if (!g_fakeFfmpegState->decoderReceiveResults.empty())
+  {
+    const int result = g_fakeFfmpegState->decoderReceiveResults.front();
+    g_fakeFfmpegState->decoderReceiveResults.pop_front();
+    if (result != 0)
+      return result;
+  }
+  if (!g_fakeFfmpegState->decoderFrames.empty())
+  {
+    AVFrame* decoded = g_fakeFfmpegState->decoderFrames.front();
+    g_fakeFfmpegState->decoderFrames.pop_front();
+    av_frame_move_ref(frame, decoded);
+    av_frame_free(&decoded);
+    return 0;
+  }
   return AVERROR(EAGAIN);
 }
 
@@ -252,8 +288,8 @@ TEST(TestFFmpegSecondaryContributorDecoder, QualificationStatusesHaveStableDiagn
                    FFmpegSecondaryContributorDecoderStatus::DECODER_ERROR),
                "decoder-error");
   EXPECT_STREQ(FFmpegSecondaryContributorDecoderStatusName(
-                   FFmpegSecondaryContributorDecoderStatus::MAILBOX_REJECTED),
-               "mailbox-rejected");
+                   FFmpegSecondaryContributorDecoderStatus::OUTPUT_BACKPRESSURED),
+               "output-backpressured");
 }
 
 TEST(TestFFmpegSecondaryContributorDecoder, DecodedFramePreservesOpaqueContributorIdentity)
@@ -396,6 +432,166 @@ TEST(TestFFmpegSecondaryContributorDecoder,
   EXPECT_EQ(state.decoderFlushCount, 2);
   EXPECT_EQ(decoder.Submit(MakePacket(identity)), FFmpegSecondaryContributorDecoderStatus::READY);
   EXPECT_EQ(state.splitterSendCount, 2);
+
+  g_fakeFfmpegState = nullptr;
+}
+
+TEST(TestFFmpegSecondaryContributorDecoder,
+     MailboxOccupiedAfterSuccessfulDecodeDoesNotFailClosed)
+{
+  SecondaryVideoContributorMailbox mailbox{20};
+  mailbox.SetMaximumDepth(1);
+  FFmpegSecondaryContributorDecoder decoder{mailbox};
+  ASSERT_TRUE(FFmpegSecondaryContributorDecoderTestAccess::ConfigureFakeFfmpeg(decoder));
+  ASSERT_EQ(decoder.AdmitDecodedFrame(MakeFrame({600, 20}, 0)),
+            FFmpegSecondaryContributorDecoderStatus::READY);
+
+  FakeFfmpegState state;
+  state.produceFrameOnSuccessfulSend = true;
+  g_fakeFfmpegState = &state;
+
+  EXPECT_EQ(decoder.Submit(MakePacket({601, 20})),
+            FFmpegSecondaryContributorDecoderStatus::OUTPUT_BACKPRESSURED);
+  EXPECT_TRUE(decoder.HasPendingDecodedContributor());
+  EXPECT_EQ(state.splitterFlushCount, 0);
+  EXPECT_EQ(state.decoderFlushCount, 0);
+
+  g_fakeFfmpegState = nullptr;
+}
+
+TEST(TestFFmpegSecondaryContributorDecoder,
+     ConsumedSecondaryInputIsNeverResubmittedOnMailboxBackpressure)
+{
+  SecondaryVideoContributorMailbox mailbox{21};
+  mailbox.SetMaximumDepth(1);
+  FFmpegSecondaryContributorDecoder decoder{mailbox};
+  ASSERT_TRUE(FFmpegSecondaryContributorDecoderTestAccess::ConfigureFakeFfmpeg(decoder));
+  ASSERT_EQ(decoder.AdmitDecodedFrame(MakeFrame({610, 21}, 0)),
+            FFmpegSecondaryContributorDecoderStatus::READY);
+
+  FakeFfmpegState state;
+  state.produceFrameOnSuccessfulSend = true;
+  g_fakeFfmpegState = &state;
+
+  const SourceContributorIdentity identity{611, 21};
+  EXPECT_EQ(decoder.Submit(MakePacket(identity)),
+            FFmpegSecondaryContributorDecoderStatus::OUTPUT_BACKPRESSURED);
+  ASSERT_TRUE(decoder.HasReservedSubmission(identity));
+  EXPECT_EQ(state.splitterSendCount, 1);
+  ASSERT_EQ(state.decoderPackets.size(), 1U);
+
+  EXPECT_EQ(decoder.Submit(MakePacket(identity)),
+            FFmpegSecondaryContributorDecoderStatus::OUTPUT_BACKPRESSURED);
+  EXPECT_EQ(state.splitterSendCount, 1);
+  EXPECT_EQ(state.decoderPackets.size(), 1U);
+
+  g_fakeFfmpegState = nullptr;
+}
+
+TEST(TestFFmpegSecondaryContributorDecoder, PendingDecodedContributorRetainsExactIdentity)
+{
+  SecondaryVideoContributorMailbox mailbox{22};
+  mailbox.SetMaximumDepth(1);
+  FFmpegSecondaryContributorDecoder decoder{mailbox};
+  ASSERT_EQ(decoder.AdmitDecodedFrame(MakeFrame({620, 22}, 0)),
+            FFmpegSecondaryContributorDecoderStatus::READY);
+  ASSERT_EQ(decoder.AdmitDecodedFrame(MakeFrame({621, 22}, 1)),
+            FFmpegSecondaryContributorDecoderStatus::OUTPUT_BACKPRESSURED);
+  ASSERT_TRUE(decoder.HasPendingDecodedContributor());
+
+  auto first = decoder.TakeContributor();
+  ASSERT_TRUE(first.has_value());
+  EXPECT_EQ(first->GetIdentity(), SourceContributorIdentity({620, 22}));
+  EXPECT_FALSE(decoder.HasPendingDecodedContributor());
+
+  auto second = decoder.TakeContributor();
+  ASSERT_TRUE(second.has_value());
+  EXPECT_EQ(second->GetIdentity(), SourceContributorIdentity({621, 22}));
+}
+
+TEST(TestFFmpegSecondaryContributorDecoder,
+     PendingContributorAdmitsWhenMailboxCapacityReturns)
+{
+  SecondaryVideoContributorMailbox mailbox{23};
+  mailbox.SetMaximumDepth(1);
+  FFmpegSecondaryContributorDecoder decoder{mailbox};
+  ASSERT_EQ(decoder.AdmitDecodedFrame(MakeFrame({630, 23}, 0)),
+            FFmpegSecondaryContributorDecoderStatus::READY);
+  ASSERT_EQ(decoder.AdmitDecodedFrame(MakeFrame({631, 23}, 1)),
+            FFmpegSecondaryContributorDecoderStatus::OUTPUT_BACKPRESSURED);
+
+  auto first = mailbox.Take();
+  ASSERT_TRUE(first.has_value());
+  EXPECT_EQ(decoder.RetryPendingContributor(),
+            FFmpegSecondaryContributorDecoderStatus::READY);
+  EXPECT_FALSE(decoder.HasPendingDecodedContributor());
+  ASSERT_TRUE(mailbox.HasExact({631, 23}));
+  auto pending = mailbox.TakeExact({631, 23});
+  ASSERT_TRUE(pending.has_value());
+  EXPECT_EQ(pending->GetIdentity(), SourceContributorIdentity({631, 23}));
+}
+
+TEST(TestFFmpegSecondaryContributorDecoder, RepeatedMailboxBackpressureRemainsBounded)
+{
+  SecondaryVideoContributorMailbox mailbox{24};
+  mailbox.SetMaximumDepth(1);
+  FFmpegSecondaryContributorDecoder decoder{mailbox};
+  ASSERT_EQ(decoder.AdmitDecodedFrame(MakeFrame({640, 24}, 0)),
+            FFmpegSecondaryContributorDecoderStatus::READY);
+  ASSERT_EQ(decoder.AdmitDecodedFrame(MakeFrame({641, 24}, 1)),
+            FFmpegSecondaryContributorDecoderStatus::OUTPUT_BACKPRESSURED);
+
+  for (uint64_t sequence = 642; sequence < 742; ++sequence)
+  {
+    EXPECT_EQ(decoder.AdmitDecodedFrame(MakeFrame({sequence, 24}, sequence)),
+              FFmpegSecondaryContributorDecoderStatus::OUTPUT_BACKPRESSURED);
+    EXPECT_EQ(mailbox.Size(), 1U);
+    EXPECT_TRUE(decoder.HasPendingDecodedContributor());
+  }
+}
+
+TEST(TestFFmpegSecondaryContributorDecoder,
+     PendingDecodedContributorIsReleasedByResetAndTimelineInvalidation)
+{
+  SecondaryVideoContributorMailbox mailbox{25};
+  mailbox.SetMaximumDepth(1);
+  FFmpegSecondaryContributorDecoder decoder{mailbox};
+  ASSERT_EQ(decoder.AdmitDecodedFrame(MakeFrame({650, 25}, 0)),
+            FFmpegSecondaryContributorDecoderStatus::READY);
+  ASSERT_EQ(decoder.AdmitDecodedFrame(MakeFrame({651, 25}, 1)),
+            FFmpegSecondaryContributorDecoderStatus::OUTPUT_BACKPRESSURED);
+  ASSERT_TRUE(decoder.HasPendingDecodedContributor());
+
+  decoder.Reset(26);
+  EXPECT_FALSE(decoder.HasPendingDecodedContributor());
+  EXPECT_FALSE(mailbox.HasPendingContributor());
+
+  ASSERT_EQ(decoder.AdmitDecodedFrame(MakeFrame({652, 26}, 0)),
+            FFmpegSecondaryContributorDecoderStatus::READY);
+  ASSERT_EQ(decoder.AdmitDecodedFrame(MakeFrame({653, 26}, 1)),
+            FFmpegSecondaryContributorDecoderStatus::OUTPUT_BACKPRESSURED);
+  decoder.SetActiveTimeline(27);
+  EXPECT_FALSE(decoder.HasPendingDecodedContributor());
+  EXPECT_FALSE(mailbox.HasPendingContributor());
+}
+
+TEST(TestFFmpegSecondaryContributorDecoder, DecoderHardReceiveFailureFailsClosed)
+{
+  SecondaryVideoContributorMailbox mailbox{28};
+  FFmpegSecondaryContributorDecoder decoder{mailbox};
+  ASSERT_TRUE(FFmpegSecondaryContributorDecoderTestAccess::ConfigureFakeFfmpeg(decoder));
+
+  FakeFfmpegState state;
+  state.decoderReceiveResults = {AVERROR(EINVAL)};
+  g_fakeFfmpegState = &state;
+
+  EXPECT_EQ(decoder.Submit(MakePacket({660, 28})),
+            FFmpegSecondaryContributorDecoderStatus::DECODER_ERROR);
+  EXPECT_EQ(state.splitterFlushCount, 1);
+  EXPECT_EQ(state.decoderFlushCount, 1);
+  EXPECT_EQ(decoder.Submit(MakePacket({661, 28})),
+            FFmpegSecondaryContributorDecoderStatus::DECODER_ERROR);
+  EXPECT_EQ(state.splitterSendCount, 1);
 
   g_fakeFfmpegState = nullptr;
 }

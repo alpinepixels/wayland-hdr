@@ -34,6 +34,30 @@ PendingPrimaryContributorQueue::CompleteResult PendingPrimaryContributorQueue::C
   if (m_pending.empty())
     return CompleteResult::EMPTY;
 
+  // A blocked FIFO head must not prevent an exact contributor for a later
+  // retained primary from being removed from the bounded mailbox. Associate
+  // those contributors in place, but continue to publish only the FIFO head.
+  for (auto& pending : m_pending)
+  {
+    if (!pending.requiresExactContributor || pending.picture.enhancementContributor)
+      continue;
+
+    const SourceContributorIdentity pendingIdentity = pending.picture.sourceContributorIdentity;
+    auto enhancement = mailbox.TakeExact(pendingIdentity);
+    if (!enhancement)
+      continue;
+
+    if (!enhancement->IsValid() || enhancement->GetIdentity() != pendingIdentity ||
+        enhancement->GetIdentity().timelineGeneration != m_activeTimelineGeneration)
+    {
+      pending.picture.Reset();
+      continue;
+    }
+
+    pending.picture.enhancementContributor =
+        std::make_shared<SecondaryVideoContributorFrame>(std::move(*enhancement));
+  }
+
   PendingPrimary& oldest = m_pending.front();
   const SourceContributorIdentity identity = oldest.picture.sourceContributorIdentity;
   if (!identity.IsValid() || identity.timelineGeneration != m_activeTimelineGeneration ||

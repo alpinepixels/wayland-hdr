@@ -34,7 +34,7 @@ enum class FFmpegSecondaryContributorDecoderStatus
   INVALID_PACKET,
   STALE_TIMELINE,
   DECODER_ERROR,
-  MAILBOX_REJECTED,
+  OUTPUT_BACKPRESSURED,
 };
 
 /*! \brief Stable diagnostic name for a secondary-contributor qualification result.
@@ -61,8 +61,8 @@ enum class FFmpegSecondaryContributorDecoderStatus
       return "stale-timeline";
     case FFmpegSecondaryContributorDecoderStatus::DECODER_ERROR:
       return "decoder-error";
-    case FFmpegSecondaryContributorDecoderStatus::MAILBOX_REJECTED:
-      return "mailbox-rejected";
+    case FFmpegSecondaryContributorDecoderStatus::OUTPUT_BACKPRESSURED:
+      return "output-backpressured";
   }
   return "unknown";
 }
@@ -160,6 +160,11 @@ public:
   void SetActiveTimeline(uint64_t activeTimelineGeneration) noexcept;
   void Reset(uint64_t activeTimelineGeneration) noexcept;
   [[nodiscard]] std::optional<SecondaryVideoContributorFrame> TakeContributor();
+  [[nodiscard]] FFmpegSecondaryContributorDecoderStatus RetryPendingContributor() noexcept;
+  [[nodiscard]] bool HasPendingDecodedContributor() const noexcept
+  {
+    return m_pendingContributor.has_value();
+  }
   [[nodiscard]] std::optional<LayeredRecoveryFact> GetLayeredRecoveryFact(
       const SourceContributorIdentity& identity,
       uint32_t decoderEpoch) const noexcept;
@@ -208,6 +213,7 @@ private:
   [[nodiscard]] FFmpegSecondaryContributorDecoderStatus Drain();
   [[nodiscard]] FFmpegSecondaryContributorDecoderStatus DrainDecodedFrames();
   [[nodiscard]] FFmpegSecondaryContributorDecoderStatus SubmitInFlightFilteredPacket();
+  [[nodiscard]] FFmpegSecondaryContributorDecoderStatus DeliverPendingContributor() noexcept;
   [[nodiscard]] FFmpegSecondaryContributorDecoderStatus FailClosed(
       FFmpegSecondaryContributorDecoderStatus status) noexcept;
   void ReleaseInFlightPacket() noexcept { m_inFlightPacket.reset(); }
@@ -228,6 +234,7 @@ private:
   FfmpegOperations m_operations;
   bool m_bsfInputPending{false};
   bool m_failedClosed{false};
+  std::optional<SecondaryVideoContributorFrame> m_pendingContributor;
   LayeredRecoveryState m_layeredRecoveryState{LayeredRecoveryState::UNRESOLVED};
   std::map<SourceContributorIdentity, LayeredRecoveryFact, SourceContributorIdentityLess>
       m_layeredRecoveryFacts;

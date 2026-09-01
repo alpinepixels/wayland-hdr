@@ -49,7 +49,7 @@ bool SecondaryVideoContributorFrame::IsValid() const noexcept
 }
 
 SecondaryVideoContributorMailboxOfferResult SecondaryVideoContributorMailbox::Offer(
-    SecondaryVideoContributorFrame contributor)
+    SecondaryVideoContributorFrame&& contributor)
 {
   if (!contributor.IsValid())
     return SecondaryVideoContributorMailboxOfferResult::INVALID_CONTRIBUTOR;

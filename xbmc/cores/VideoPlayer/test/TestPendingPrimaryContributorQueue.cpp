@@ -103,6 +103,45 @@ TEST(TestPendingPrimaryContributorQueue, ReadyLaterPrimariesDoNotLeapfrogOldest)
 }
 
 TEST(TestPendingPrimaryContributorQueue,
+     LaterExactContributorFreesMailboxForPendingDecoderOutput)
+{
+  // This reproduces the FEL stall: primary 6 is the FIFO head, primary 2 is
+  // retained behind it, and the bounded mailbox contains 2 plus an unrelated
+  // later contributor. Before the fix, only 6 was probed, so the mailbox
+  // remained full and a decoded pending contributor could not be promoted.
+  SecondaryVideoContributorMailbox mailbox{3};
+  mailbox.SetMaximumDepth(2);
+  PendingPrimaryContributorQueue queue{3, 16};
+  VideoPicture completed;
+  VideoPicture primary6;
+  VideoPicture primary2;
+  PopulatePrimary(primary6, 6, 3);
+  PopulatePrimary(primary2, 2, 3);
+
+  ASSERT_EQ(queue.Retain(primary6, true),
+            PendingPrimaryContributorQueue::RetainResult::RETAINED);
+  ASSERT_EQ(queue.Retain(primary2, true),
+            PendingPrimaryContributorQueue::RetainResult::RETAINED);
+  Offer(mailbox, 2, 3);
+  Offer(mailbox, 56, 3);
+
+  EXPECT_EQ(mailbox.Offer(MakeContributor(58, 3)),
+            SecondaryVideoContributorMailboxOfferResult::OCCUPIED);
+  EXPECT_EQ(queue.CompleteOldest(mailbox, completed),
+            PendingPrimaryContributorQueue::CompleteResult::WAITING_FOR_EXACT_CONTRIBUTOR);
+  EXPECT_EQ(queue.Size(), 2U);
+  EXPECT_EQ(mailbox.Size(), 1U);
+
+  // The exact 2:3 contributor was consumed into its retained primary without
+  // leapfrogging FIFO head 6:3. Capacity is now available for 58:3.
+  EXPECT_EQ(mailbox.Offer(MakeContributor(58, 3)),
+            SecondaryVideoContributorMailboxOfferResult::ACCEPTED);
+  EXPECT_EQ(queue.CompleteOldest(mailbox, completed),
+            PendingPrimaryContributorQueue::CompleteResult::WAITING_FOR_EXACT_CONTRIBUTOR);
+  EXPECT_EQ(mailbox.Size(), 2U);
+}
+
+TEST(TestPendingPrimaryContributorQueue,
      DecodedPrimariesDrainBehindBlockedHeadAndPublishInPrimaryOrder)
 {
   // Models the post-reset codec edge: avcodec_send_packet requires receive

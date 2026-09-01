@@ -844,6 +844,22 @@ bool CDVDVideoCodecFFmpeg::AddData(const DemuxPacket& packet)
   if (m_secondaryContributorDecoder)
   {
     ConfigurePackedP7InputAdmissionCapacity();
+    m_packedP7InputAdmissions.PruneCompleted();
+
+    // A primary-consumed admission may still be waiting for its exact
+    // secondary contributor. Retry that source identity opportunistically
+    // once the decoder no longer holds an undeliverable decoded output.
+    if (!m_secondaryContributorDecoder->HasPendingDecodedContributor())
+    {
+      if (auto* pendingSecondary = m_packedP7InputAdmissions.OldestSecondary();
+          pendingSecondary && !SubmitPackedP7Secondary(*pendingSecondary) &&
+          !m_secondaryContributorDecoder->HasPendingDecodedContributor())
+      {
+        return false;
+      }
+      m_packedP7InputAdmissions.PruneCompleted();
+    }
+
     const auto admissionResult = m_packedP7InputAdmissions.Admit(
         std::move(ownedPacket.packet), {packet.pts, packet.dts, packet.recoveryPoint});
     const SourceContributorIdentity identity{packet.m_packetSequence, packet.m_timelineGeneration};
@@ -891,12 +907,8 @@ bool CDVDVideoCodecFFmpeg::AddData(const DemuxPacket& packet)
     if (!admission->secondaryConsumed && m_secondaryContributorProductionEnabled &&
         !SubmitPackedP7Secondary(*admission))
     {
-      CLog::Log(LOGDEBUG,
-                "STAGE5-FEL packet admission identity={}:{} primaryConsumed=false "
-                "secondaryConsumed=false result=RETRY pendingDepth={}",
-                identity.packetSequence, identity.timelineGeneration,
-                m_packedP7InputAdmissions.Size());
-      return false;
+      if (!m_secondaryContributorDecoder->HasPendingDecodedContributor())
+        return false;
     }
     if (!admission->secondaryConsumed && !m_secondaryContributorProductionEnabled)
       admission->secondaryConsumed = true;
@@ -1002,6 +1014,14 @@ bool CDVDVideoCodecFFmpeg::SubmitPackedP7Secondary(
 
   if (status == FFmpegSecondaryContributorDecoderStatus::READY)
   {
+    m_secondaryContributorFailure.reset();
+    return admission.secondaryConsumed;
+  }
+
+  if (status == FFmpegSecondaryContributorDecoderStatus::OUTPUT_BACKPRESSURED)
+  {
+    // Mailbox occupancy is expected downstream flow control. Keep the source
+    // admission retryable without turning it into qualification failure noise.
     m_secondaryContributorFailure.reset();
     return admission.secondaryConsumed;
   }
@@ -1335,6 +1355,18 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::GetPicture(VideoPicture* pVideoPi
     return VC_BUFFER;
   }
   m_primaryDrainDeferredLogged = false;
+
+  if (m_secondaryContributorDecoder &&
+      !m_secondaryContributorDecoder->HasPendingDecodedContributor())
+  {
+    if (auto* pendingSecondary = m_packedP7InputAdmissions.OldestSecondary();
+        pendingSecondary && !SubmitPackedP7Secondary(*pendingSecondary) &&
+        !m_secondaryContributorDecoder->HasPendingDecodedContributor())
+    {
+      return VC_ERROR;
+    }
+    m_packedP7InputAdmissions.PruneCompleted();
+  }
 
   // A source packet may already be owned by this codec even when the primary
   // decoder previously returned EAGAIN. Retrying it here is primary-only;
@@ -1707,7 +1739,10 @@ std::optional<SecondaryVideoContributorFrame> CDVDVideoCodecFFmpeg::TakeSecondar
 {
   if (!primaryContributor.IsValid() || !m_secondaryContributorMailbox)
     return std::nullopt;
-  return m_secondaryContributorMailbox->TakeExact(primaryContributor);
+  auto contributor = m_secondaryContributorMailbox->TakeExact(primaryContributor);
+  if (m_secondaryContributorDecoder)
+    static_cast<void>(m_secondaryContributorDecoder->RetryPendingContributor());
+  return contributor;
 }
 
 bool CDVDVideoCodecFFmpeg::RequiresExactEnhancementContributor(
@@ -1739,14 +1774,19 @@ void CDVDVideoCodecFFmpeg::ConfigurePendingPrimaryCapacity() noexcept
 void CDVDVideoCodecFFmpeg::ConfigurePackedP7InputAdmissionCapacity() noexcept
 {
   // This is a bounded codec-input ownership queue, not a frame cache. Its
-  // capacity derives only from libavcodec's declared reference requirement
-  // and output reorder depth: while an exact EL is delayed, these are the
-  // source AUs that may need to remain owned until the primary decoder can
-  // accept them in FIFO order.
+  // capacity must cover the primary decoder's declared input/output lead as
+  // well as its reference and display-reorder requirements. While an exact EL
+  // is delayed, source AUs may be primary-consumed before their secondary
+  // branch can be admitted; those source packets remain owned here until the
+  // secondary branch consumes them.
   const int referenceDepth = m_pCodecContext ? std::max(m_pCodecContext->refs, 0) : 0;
   const int reorderDepth = m_pCodecContext ? std::max(m_pCodecContext->has_b_frames, 0) : 0;
+  const int decoderLead = m_pCodecContext
+                              ? std::max(m_pCodecContext->has_b_frames, 0) +
+                                    std::max(m_pCodecContext->delay, 0)
+                              : 0;
   m_packedP7InputAdmissions.SetMaximumDepth(
-      static_cast<std::size_t>(referenceDepth + reorderDepth + 1));
+      static_cast<std::size_t>(std::max(referenceDepth + reorderDepth, decoderLead) + 1));
 }
 
 void CDVDVideoCodecFFmpeg::ConfigureSecondaryContributorMailboxCapacity() noexcept
@@ -1871,8 +1911,14 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::ReleaseCompletedPendingPrimary(
     const LayeredRecoveryState recoveryState =
         m_secondaryContributorDecoder ? m_secondaryContributorDecoder->GetLayeredRecoveryState()
                                       : LayeredRecoveryState::CONVERGED;
+    const auto mailboxDepth = m_secondaryContributorMailbox->Size();
     const auto result = m_pendingPrimaryContributors.CompleteOldest(
         *m_secondaryContributorMailbox, *picture, recoveryFact, recoveryState);
+    const bool mailboxContributorConsumed =
+      m_secondaryContributorMailbox->Size() < mailboxDepth;
+
+    if (mailboxContributorConsumed && m_secondaryContributorDecoder)
+      static_cast<void>(m_secondaryContributorDecoder->RetryPendingContributor());
 
     switch (result)
     {

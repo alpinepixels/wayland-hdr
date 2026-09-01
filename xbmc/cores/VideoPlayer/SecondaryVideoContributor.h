@@ -168,7 +168,7 @@ public:
   [[nodiscard]] std::size_t MaximumDepth() const noexcept { return m_maximumDepth; }
 
   [[nodiscard]] SecondaryVideoContributorMailboxOfferResult Offer(
-      SecondaryVideoContributorFrame contributor);
+      SecondaryVideoContributorFrame&& contributor);
   [[nodiscard]] std::optional<SecondaryVideoContributorFrame> Take();
   // A mismatch leaves the pending contributor intact. This prevents a later
   // primary frame from consuming an enhancement decoded for another exact
