@@ -3870,19 +3870,55 @@ void CVideoPlayer::HandleMessages()
           (m_playSpeed != DVD_PLAYSPEED_NORMAL && m_playSpeed != DVD_PLAYSPEED_PAUSE &&
            !m_processInfo->IsTempoAllowed(static_cast<float>(m_playSpeed) / DVD_PLAYSPEED_NORMAL));
 
-      // Seek when returning to normal 1.0x or tempo play from FF/RW
+      // TRICKPLAY_PAUSE_RECOVERY_20260902
+      //
+      // A direct FF/RW -> normal transition already knows it owes playback a
+      // synchronized recovery seek. Preserve that same obligation when pause
+      // is inserted between trickplay and normal playback; otherwise PAUSE
+      // overwrites m_playSpeed and the later resume can no longer discover
+      // either that recovery is required or which seek direction to use.
+      if (speed == DVD_PLAYSPEED_PAUSE && wasFFRW)
+      {
+        m_pendingTrickplayRecoveryBackward = m_playSpeed < 0;
+
+        CLog::Log(LOGWARNING,
+                  "TRICKPLAYRECOVERY preserved-through-pause oldSpeed={} backward={}",
+                  m_playSpeed,
+                  *m_pendingTrickplayRecoveryBackward);
+      }
+
+      const bool hasPendingTrickplayRecovery =
+          m_pendingTrickplayRecoveryBackward.has_value();
+
+      // Seek when returning to normal 1.0x or tempo play from FF/RW.
+      // This includes a recovery obligation preserved across an intervening
+      // pause.
+      //
       // back from RW: clock is not in sync with current pts
       // back from FF: fill the empty audio queue to avoid no audio
-      if ((speed == DVD_PLAYSPEED_NORMAL || isTempoSpeed) && wasFFRW)
+      if ((speed == DVD_PLAYSPEED_NORMAL || isTempoSpeed) &&
+          (wasFFRW || hasPendingTrickplayRecovery))
       {
         double iTime = m_VideoPlayerVideo->GetCurrentPts();
         if (iTime == DVD_NOPTS_VALUE)
           iTime = m_clock.GetClock();
         iTime = (iTime + m_State.time_offset) / 1000;
 
+        const bool recoveryBackward =
+            wasFFRW ? (m_playSpeed < 0) : *m_pendingTrickplayRecoveryBackward;
+
+        CLog::Log(LOGWARNING,
+                  "TRICKPLAYRECOVERY enqueue source={} targetMs={:.3f} backward={} "
+                  "oldSpeed={} requested={}",
+                  wasFFRW ? "direct-ffrw" : "paused-ffrw",
+                  iTime,
+                  recoveryBackward,
+                  m_playSpeed,
+                  speed);
+
         CDVDMsgPlayerSeek::CMode mode;
         mode.time = iTime;
-        mode.backward = m_playSpeed < 0;
+        mode.backward = recoveryBackward;
         mode.accurate = true;
         mode.trickplay = true;
         mode.sync = true;
@@ -5027,6 +5063,19 @@ void CVideoPlayer::FlushBuffers(double pts,
 
   if (sync)
   {
+    // TRICKPLAY_PAUSE_RECOVERY_20260902
+    //
+    // A synchronized flush establishes the recovery/timeline boundary that
+    // the preserved FF/RW exit obligation was waiting for. Consume the
+    // pending state here rather than when the seek is merely queued.
+    if (m_pendingTrickplayRecoveryBackward.has_value())
+    {
+      CLog::Log(LOGWARNING,
+                "TRICKPLAYRECOVERY consumed-at-sync-flush backward={}",
+                *m_pendingTrickplayRecoveryBackward);
+      m_pendingTrickplayRecoveryBackward.reset();
+    }
+
     m_CurrentAudio.inited = false;
     m_CurrentAudio.avsync = CCurrentStream::AV_SYNC_FORCE;
     m_CurrentAudio.starttime = DVD_NOPTS_VALUE;

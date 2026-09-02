@@ -579,6 +579,16 @@ protected:
 
   int m_playSpeed;
   int m_streamPlayerSpeed;
+
+  // TRICKPLAY_PAUSE_RECOVERY_20260902
+  //
+  // Returning directly from FF/RW to normal playback already performs a
+  // synchronized trickplay recovery seek. An intervening pause used to erase
+  // the immediately-previous trickplay speed before normal playback could
+  // observe it. Preserve only the direction of that outstanding recovery
+  // obligation across pause. A synchronous FlushBuffers() consumes it.
+  std::optional<bool> m_pendingTrickplayRecoveryBackward;
+
   int m_demuxerSpeed = DVD_PLAYSPEED_NORMAL;
   struct SSpeedState
   {
