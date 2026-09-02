@@ -13,9 +13,12 @@
 namespace KODI::VIDEO
 {
 
+struct VideoPresentationInfo;
+
 enum class VideoSettingAvailability
 {
   UNKNOWN,
+  HIDDEN,
   UNAVAILABLE,
   AVAILABLE,
 };
@@ -58,7 +61,15 @@ struct VideoSettingsCapabilities
   VideoSettingApplicability sharpness;
   VideoSettingApplicability nonLinearStretch;
   VideoSettingApplicability stereo;
+  VideoSettingApplicability stereoInvert;
   VideoSettingApplicability videoStreamSelection;
+  VideoSettingApplicability orientation;
+  VideoSettingApplicability toneMappingParameter;
+  VideoSettingApplicability saveDefaults;
+  VideoSettingApplicability calibration;
 };
+
+[[nodiscard]] VideoSettingsCapabilities ResolveVideoSettingsCapabilities(
+    const VideoPresentationInfo& presentation);
 
 } // namespace KODI::VIDEO

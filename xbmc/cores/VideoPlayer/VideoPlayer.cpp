@@ -6297,7 +6297,14 @@ CVideoPlayer::GetVideoSettingsPlaybackState() const
 
 KODI::VIDEO::VideoPresentationInfo CVideoPlayer::GetVideoPresentationInfo() const
 {
-  return m_renderManager.GetVideoPresentationInfo();
+  auto presentation = m_renderManager.GetVideoPresentationInfo();
+  if (presentation.IsCurrent())
+  {
+    const int streamCount = GetVideoStreamCount();
+    if (streamCount >= 0)
+      presentation.selectableVideoStreamCount = static_cast<unsigned int>(streamCount);
+  }
+  return presentation;
 }
 
 void CVideoPlayer::SetVideoSettings(CVideoSettings& settings)

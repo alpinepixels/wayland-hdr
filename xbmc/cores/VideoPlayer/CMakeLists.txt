@@ -25,6 +25,7 @@ set(SOURCES AudioSinkAE.cpp
             VideoColorPolicySnapshots.cpp
             VideoColorState.cpp
             VideoScaleRelationship.cpp
+            VideoSettingsCapabilities.cpp
             VideoOutputContractBuilder.cpp
             VideoOutputCoordinator.cpp
             VideoOutputPreparationCollector.cpp

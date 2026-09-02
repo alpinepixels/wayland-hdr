@@ -1,0 +1,515 @@
+/*
+ *  Copyright (C) 2026 Team Kodi
+ *  SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#include "cores/VideoPlayer/VideoPresentationInfo.h"
+#include "cores/VideoPlayer/VideoRenderers/BaseRenderer.h"
+#include "cores/VideoPlayer/VideoSettingsCapabilities.h"
+
+#include <array>
+
+#include <gtest/gtest.h>
+
+using namespace KODI::VIDEO;
+
+namespace
+{
+VideoPresentationInfo Current(VideoSourceClassification classification)
+{
+  VideoPresentationInfo info;
+  info.valid = true;
+  info.current = true;
+  info.identity = {1, 1, 1};
+  info.handle = {0, 1};
+  info.selectableVideoStreamCount = 2;
+  info.source.identity = info.identity;
+  info.source.color.classification = classification;
+  info.source.color.layout.kind = VideoSourceLayoutKind::SOFTWARE_PLANES;
+  info.source.color.layout.decodedWidth = 1920;
+  info.source.color.layout.visibleWidth = 1920;
+  info.source.color.layout.codedWidth = 1920;
+  info.source.color.layout.decodedHeight = 1080;
+  info.source.color.layout.visibleHeight = 1080;
+  info.source.color.layout.codedHeight = 1080;
+  info.source.color.layout.pixelFormat = AV_PIX_FMT_NV12;
+  info.source.color.layout.planeCount = 2;
+  info.source.color.layout.sampleDepth = 8;
+  info.source.color.layout.storageDepth = 8;
+  info.source.color.encoding = {AVCOL_PRI_BT709, AVCOL_TRC_BT709, AVCOL_SPC_BT709,
+                                VideoColorRange::LIMITED, AVCHROMA_LOC_LEFT};
+  if (classification == VideoSourceClassification::HDR10)
+  {
+    info.source.color.encoding = {AVCOL_PRI_BT2020, AVCOL_TRC_SMPTE2084, AVCOL_SPC_BT2020_NCL,
+                                  VideoColorRange::LIMITED, AVCHROMA_LOC_LEFT};
+    info.source.color.layout.pixelFormat = AV_PIX_FMT_P010LE;
+    info.source.color.layout.sampleDepth = 10;
+    info.source.color.layout.storageDepth = 16;
+    info.source.color.layout.packing = {10, 16, 6, VideoSamplePacking::MSB_ALIGNED};
+  }
+  else if (classification == VideoSourceClassification::HDR10_PLUS)
+  {
+    info.source.color.encoding = {AVCOL_PRI_BT2020, AVCOL_TRC_SMPTE2084, AVCOL_SPC_BT2020_NCL,
+                                  VideoColorRange::LIMITED, AVCHROMA_LOC_LEFT};
+    info.source.color.layout.pixelFormat = AV_PIX_FMT_P010LE;
+    info.source.color.layout.sampleDepth = 10;
+    info.source.color.layout.storageDepth = 16;
+    info.source.color.layout.packing = {10, 16, 6, VideoSamplePacking::MSB_ALIGNED};
+    info.source.color.dynamicMetadata.hdr10Plus.status = DynamicMetadataStatus::VALID;
+    info.source.color.dynamicMetadata.hdr10Plus.sideDataPresent = true;
+    info.source.color.dynamicMetadata.hdr10Plus.payload = {1};
+  }
+  else if (classification == VideoSourceClassification::HLG)
+  {
+    info.source.color.encoding = {AVCOL_PRI_BT2020, AVCOL_TRC_ARIB_STD_B67, AVCOL_SPC_BT2020_NCL,
+                                  VideoColorRange::LIMITED, AVCHROMA_LOC_LEFT};
+    info.source.color.layout.pixelFormat = AV_PIX_FMT_P010LE;
+    info.source.color.layout.sampleDepth = 10;
+    info.source.color.layout.storageDepth = 16;
+    info.source.color.layout.packing = {10, 16, 6, VideoSamplePacking::MSB_ALIGNED};
+  }
+  else if (classification == VideoSourceClassification::DOLBY_VISION_PROFILE_5 ||
+           classification == VideoSourceClassification::DOLBY_VISION_PROFILE_7 ||
+           classification == VideoSourceClassification::DOLBY_VISION_PROFILE_8_1 ||
+           classification == VideoSourceClassification::DOLBY_VISION_PROFILE_8_4 ||
+           classification == VideoSourceClassification::DOLBY_VISION_UNSUPPORTED)
+  {
+    const bool hlg = classification == VideoSourceClassification::DOLBY_VISION_PROFILE_8_4;
+    info.source.color.encoding = {
+        AVCOL_PRI_BT2020, hlg ? AVCOL_TRC_ARIB_STD_B67 : AVCOL_TRC_SMPTE2084, AVCOL_SPC_BT2020_NCL,
+        VideoColorRange::LIMITED, AVCHROMA_LOC_LEFT};
+    info.source.color.layout.pixelFormat = AV_PIX_FMT_P010LE;
+    info.source.color.layout.sampleDepth = 10;
+    info.source.color.layout.storageDepth = 16;
+    info.source.color.layout.packing = {10, 16, 6, VideoSamplePacking::MSB_ALIGNED};
+    const uint8_t profile = classification == VideoSourceClassification::DOLBY_VISION_PROFILE_5 ? 5
+                            : classification == VideoSourceClassification::DOLBY_VISION_PROFILE_7
+                                ? 7
+                                : 8;
+    const uint8_t compatibility =
+        classification == VideoSourceClassification::DOLBY_VISION_PROFILE_8_1   ? 1
+        : classification == VideoSourceClassification::DOLBY_VISION_PROFILE_8_4 ? 4
+                                                                                : 0;
+    info.source.color.dolbyVision = DolbyVisionSourceDescription{
+        profile,
+        9,
+        compatibility,
+        true,
+        false,
+        DolbyVisionResidualRequirement::NONE,
+        hlg                  ? DolbyVisionBaseLayerCompatibility::HLG_COMPATIBLE
+        : compatibility == 1 ? DolbyVisionBaseLayerCompatibility::HDR10_COMPATIBLE
+                             : DolbyVisionBaseLayerCompatibility::UNPROVEN};
+  }
+  info.source.scan = MakeVideoSourceScanStateFromFrame(false, false);
+  info.source.temporal = MakeVideoSourceTemporalState(24, 1, false, false, 1);
+  info.source.displayGeometry =
+      MakeVideoSourceDisplayGeometryState(1, 1, 1, 1, 16.0 / 9.0, false, 0);
+  info.executionScanState = MakeProducerProgressiveVideoExecutionScanState();
+  info.geometry = VideoPresentationGeometry{CRect(0, 0, 1920, 1080), CRect(0, 0, 3840, 2160),
+                                            CRect(0, 0, 3840, 2160), 0};
+  info.scale = {VideoScaleRelationship::UPSCALE, 2.0, 2.0};
+  info.rendererCapabilities.rendererExecutionGeneration = 1;
+  info.rendererCapabilities.activeRenderMethod = RENDER_METHOD_GLSL;
+  info.rendererCapabilities.renderFeatures.emplace();
+  info.rendererCapabilities.scalingMethods.emplace();
+  info.rendererCapabilities.deinterlaceMethods.emplace();
+  info.rendererCapabilities.deinterlaceMethods->set(VS_INTERLACEMETHOD_NONE);
+  info.qualifiedResources.primary = {VideoSourceLayoutKind::SOFTWARE_PLANES,
+                                     QualifiedVideoResourceRequirement::REQUIRED};
+  info.colorPolicy.rendererGeneration = 1;
+  info.colorPolicy.displayGeneration = 1;
+  info.colorPolicy.settingsGeneration = 1;
+  RendererColorCapabilities colorCapabilities;
+  colorCapabilities.generation = 1;
+  info.rendererCapabilities.colorCapabilities = colorCapabilities;
+  return info;
+}
+
+void ExpectExplicit(const VideoSettingsCapabilities& capabilities)
+{
+  const VideoSettingApplicability* values[] = {&capabilities.videoStreamSelection,
+                                               &capabilities.deinterlace,
+                                               &capabilities.scalingMethod,
+                                               &capabilities.viewStretch,
+                                               &capabilities.zoom,
+                                               &capabilities.verticalShift,
+                                               &capabilities.pixelRatio,
+                                               &capabilities.orientation,
+                                               &capabilities.nonLinearStretch,
+                                               &capabilities.brightness,
+                                               &capabilities.contrast,
+                                               &capabilities.gamma,
+                                               &capabilities.postProcessing,
+                                               &capabilities.noiseReduction,
+                                               &capabilities.sharpness,
+                                               &capabilities.toneMapping,
+                                               &capabilities.toneMappingParameter,
+                                               &capabilities.peakDetection,
+                                               &capabilities.stereo,
+                                               &capabilities.stereoInvert,
+                                               &capabilities.saveDefaults,
+                                               &capabilities.calibration};
+  for (const auto* value : values)
+    EXPECT_NE(value->availability, VideoSettingAvailability::UNKNOWN);
+}
+} // namespace
+
+TEST(TestVideoSettingsCapabilities, EveryControlIsExplicitlyClassified)
+{
+  const auto result = ResolveVideoSettingsCapabilities(Current(VideoSourceClassification::SDR));
+  ExpectExplicit(result);
+}
+
+TEST(TestVideoSettingsCapabilities, StreamSelectionUsesPublishedCount)
+{
+  auto info = Current(VideoSourceClassification::SDR);
+  info.selectableVideoStreamCount.reset();
+  EXPECT_EQ(ResolveVideoSettingsCapabilities(info).videoStreamSelection.availability,
+            VideoSettingAvailability::UNAVAILABLE);
+  info.selectableVideoStreamCount = 0;
+  EXPECT_EQ(ResolveVideoSettingsCapabilities(info).videoStreamSelection.availability,
+            VideoSettingAvailability::HIDDEN);
+  info.selectableVideoStreamCount = 1;
+  EXPECT_EQ(ResolveVideoSettingsCapabilities(info).videoStreamSelection.availability,
+            VideoSettingAvailability::HIDDEN);
+  info.selectableVideoStreamCount = 2;
+  EXPECT_EQ(ResolveVideoSettingsCapabilities(info).videoStreamSelection.availability,
+            VideoSettingAvailability::AVAILABLE);
+}
+
+TEST(TestVideoSettingsCapabilities, InvalidPresentationFailsClosedButKeepsAdministration)
+{
+  const auto result = ResolveVideoSettingsCapabilities({});
+  ExpectExplicit(result);
+  EXPECT_EQ(result.scalingMethod.availability, VideoSettingAvailability::UNAVAILABLE);
+  EXPECT_EQ(result.saveDefaults.availability, VideoSettingAvailability::AVAILABLE);
+  EXPECT_EQ(result.calibration.availability, VideoSettingAvailability::AVAILABLE);
+}
+
+TEST(TestVideoSettingsCapabilities, PeakDetectionAvailableForQualifiedHdr10)
+{
+  auto info = Current(VideoSourceClassification::HDR10);
+  info.colorPolicy.desiredOutput.mode = VideoOutputMode::HDR_PQ;
+  info.colorPolicy.execution = ColorExecutionDisposition::QUALIFIED;
+  info.colorPolicy.processing.path = ProcessingPath::COLOR_PROCESSOR;
+  info.colorPolicy.processing.colorMap.mode = VideoColorMapMode::DISPLAY_PEAK_ADAPTATION;
+  info.rendererCapabilities.colorCapabilities->peakDetection = true;
+  info.rendererCapabilities.colorCapabilities->pqToneMapping = true;
+  info.rendererCapabilities.scalingMethods->set(VS_SCALINGMETHOD_LINEAR);
+  EXPECT_EQ(ResolveVideoSettingsCapabilities(info).peakDetection.availability,
+            VideoSettingAvailability::AVAILABLE);
+}
+
+TEST(TestVideoSettingsCapabilities, PeakDetectionUnavailableForHdr10WithoutGpuCapability)
+{
+  auto info = Current(VideoSourceClassification::HDR10);
+  info.colorPolicy.desiredOutput.mode = VideoOutputMode::HDR_PQ;
+  info.colorPolicy.processing.path = ProcessingPath::COLOR_PROCESSOR;
+  info.colorPolicy.processing.colorMap.mode = VideoColorMapMode::DISPLAY_PEAK_ADAPTATION;
+  EXPECT_EQ(ResolveVideoSettingsCapabilities(info).peakDetection.availability,
+            VideoSettingAvailability::UNAVAILABLE);
+}
+
+TEST(TestVideoSettingsCapabilities, PeakDetectionUnavailableWhenExecutionIsNotQualified)
+{
+  auto info = Current(VideoSourceClassification::HDR10);
+  info.colorPolicy.desiredOutput.mode = VideoOutputMode::HDR_PQ;
+  info.colorPolicy.processing.path = ProcessingPath::COLOR_PROCESSOR;
+  info.colorPolicy.processing.colorMap.mode = VideoColorMapMode::DISPLAY_PEAK_ADAPTATION;
+  info.rendererCapabilities.colorCapabilities->peakDetection = true;
+  EXPECT_EQ(ResolveVideoSettingsCapabilities(info).peakDetection.availability,
+            VideoSettingAvailability::UNAVAILABLE);
+}
+
+TEST(TestVideoSettingsCapabilities, PeakDetectionHiddenForSdrHdr10PlusHlgAndDolbyVision)
+{
+  for (const auto classification :
+       {VideoSourceClassification::SDR, VideoSourceClassification::HDR10_PLUS,
+        VideoSourceClassification::HLG, VideoSourceClassification::DOLBY_VISION_PROFILE_5,
+        VideoSourceClassification::DOLBY_VISION_PROFILE_7,
+        VideoSourceClassification::DOLBY_VISION_PROFILE_8_1,
+        VideoSourceClassification::DOLBY_VISION_PROFILE_8_4,
+        VideoSourceClassification::DOLBY_VISION_UNSUPPORTED})
+  {
+    const auto result = ResolveVideoSettingsCapabilities(Current(classification));
+    ExpectExplicit(result);
+    EXPECT_EQ(result.peakDetection.availability, VideoSettingAvailability::HIDDEN);
+  }
+}
+
+TEST(TestVideoSettingsCapabilities, PeakDetectionFailsClosedForUnknownSources)
+{
+  for (const auto classification :
+       {VideoSourceClassification::UNKNOWN, VideoSourceClassification::CONTRADICTORY})
+  {
+    const auto result = ResolveVideoSettingsCapabilities(Current(classification));
+    ExpectExplicit(result);
+    EXPECT_EQ(result.peakDetection.availability, VideoSettingAvailability::UNAVAILABLE);
+  }
+}
+
+TEST(TestVideoSettingsCapabilities, EverySourceClassificationRemainsExplicit)
+{
+  for (const auto classification :
+       {VideoSourceClassification::UNKNOWN, VideoSourceClassification::CONTRADICTORY,
+        VideoSourceClassification::SDR, VideoSourceClassification::HDR10,
+        VideoSourceClassification::HLG, VideoSourceClassification::HDR10_PLUS,
+        VideoSourceClassification::DOLBY_VISION_PROFILE_5,
+        VideoSourceClassification::DOLBY_VISION_PROFILE_7,
+        VideoSourceClassification::DOLBY_VISION_PROFILE_8_1,
+        VideoSourceClassification::DOLBY_VISION_PROFILE_8_4,
+        VideoSourceClassification::DOLBY_VISION_UNSUPPORTED})
+  {
+    ExpectExplicit(ResolveVideoSettingsCapabilities(Current(classification)));
+  }
+}
+
+TEST(TestVideoSettingsCapabilities, GeometryIsIndependentOfColourSourceValidity)
+{
+  auto info = Current(VideoSourceClassification::SDR);
+  info.source.color.layout.decodedWidth = 0;
+  info.source.color.layout.visibleWidth = 0;
+  info.source.color.layout.codedWidth = 0;
+  info.rendererCapabilities.renderFeatures->set(RENDERFEATURE_STRETCH);
+  info.rendererCapabilities.renderFeatures->set(RENDERFEATURE_ZOOM);
+  info.rendererCapabilities.renderFeatures->set(RENDERFEATURE_VERTICAL_SHIFT);
+  info.rendererCapabilities.renderFeatures->set(RENDERFEATURE_PIXEL_RATIO);
+  info.rendererCapabilities.renderFeatures->set(RENDERFEATURE_ROTATION);
+  info.rendererCapabilities.renderFeatures->set(RENDERFEATURE_NONLINSTRETCH);
+  const auto result = ResolveVideoSettingsCapabilities(info);
+  EXPECT_EQ(result.viewStretch.availability, VideoSettingAvailability::AVAILABLE);
+  EXPECT_EQ(result.zoom.availability, VideoSettingAvailability::AVAILABLE);
+  EXPECT_EQ(result.verticalShift.availability, VideoSettingAvailability::AVAILABLE);
+  EXPECT_EQ(result.pixelRatio.availability, VideoSettingAvailability::AVAILABLE);
+  EXPECT_EQ(result.orientation.availability, VideoSettingAvailability::AVAILABLE);
+  EXPECT_EQ(result.nonLinearStretch.availability, VideoSettingAvailability::AVAILABLE);
+}
+
+TEST(TestVideoSettingsCapabilities, MissingGeometryFeaturesAndInvalidPathFailClosed)
+{
+  auto info = Current(VideoSourceClassification::SDR);
+  info.rendererCapabilities.renderFeatures.reset();
+  EXPECT_EQ(ResolveVideoSettingsCapabilities(info).zoom.availability,
+            VideoSettingAvailability::UNAVAILABLE);
+  info.rendererCapabilities.renderFeatures.emplace();
+  info.rendererCapabilities.activeRenderMethod = 999;
+  EXPECT_EQ(ResolveVideoSettingsCapabilities(info).zoom.availability,
+            VideoSettingAvailability::UNAVAILABLE);
+}
+
+TEST(TestVideoSettingsCapabilities, ScalingUsesScaleWithoutSourceValidity)
+{
+  auto info = Current(VideoSourceClassification::SDR);
+  info.source.color.layout.decodedWidth = 0;
+  info.source.color.layout.visibleWidth = 0;
+  info.source.color.layout.codedWidth = 0;
+  info.rendererCapabilities.scalingMethods->set(VS_SCALINGMETHOD_LINEAR);
+  EXPECT_EQ(ResolveVideoSettingsCapabilities(info).scalingMethod.availability,
+            VideoSettingAvailability::AVAILABLE);
+
+  info.scale.relationship = VideoScaleRelationship::DOWNSCALE;
+  EXPECT_EQ(ResolveVideoSettingsCapabilities(info).scalingMethod.availability,
+            VideoSettingAvailability::AVAILABLE);
+
+  info.scale.relationship = VideoScaleRelationship::UNKNOWN;
+  EXPECT_EQ(ResolveVideoSettingsCapabilities(info).scalingMethod.availability,
+            VideoSettingAvailability::UNAVAILABLE);
+}
+
+TEST(TestVideoSettingsCapabilities, ScalingUnavailableWhenDomainAbsent)
+{
+  auto info = Current(VideoSourceClassification::SDR);
+  info.rendererCapabilities.scalingMethods.reset();
+  EXPECT_EQ(ResolveVideoSettingsCapabilities(info).scalingMethod.availability,
+            VideoSettingAvailability::UNAVAILABLE);
+
+  info.scale.relationship = VideoScaleRelationship::ONE_TO_ONE;
+  EXPECT_EQ(ResolveVideoSettingsCapabilities(info).scalingMethod.availability,
+            VideoSettingAvailability::HIDDEN);
+}
+
+TEST(TestVideoSettingsCapabilities, ScalingUnavailableForStandaloneLibplacebo)
+{
+  auto info = Current(VideoSourceClassification::SDR);
+  info.rendererCapabilities.activeRenderMethod = RENDER_METHOD_STANDALONE_LIBPLACEBO;
+  info.rendererCapabilities.scalingMethods->set(VS_SCALINGMETHOD_LINEAR);
+  EXPECT_EQ(ResolveVideoSettingsCapabilities(info).scalingMethod.availability,
+            VideoSettingAvailability::UNAVAILABLE);
+}
+
+TEST(TestVideoSettingsCapabilities, DeinterlaceHiddenForProgressive)
+{
+  const auto result = ResolveVideoSettingsCapabilities(Current(VideoSourceClassification::SDR));
+  EXPECT_EQ(result.deinterlace.availability, VideoSettingAvailability::HIDDEN);
+}
+
+TEST(TestVideoSettingsCapabilities, DeinterlaceAvailableForInterlaced)
+{
+  auto info = Current(VideoSourceClassification::SDR);
+  info.executionScanState.scan = VideoSourceScanType::INTERLACED;
+  info.executionScanState.fieldOrder = VideoSourceFieldOrder::TOP_FIRST;
+  info.executionScanState.scanOrigin = VideoSourceFactOrigin::FRAME;
+  info.executionScanState.fieldOrderOrigin = VideoSourceFactOrigin::FRAME;
+  info.rendererCapabilities.deinterlaceMethods->set(VS_INTERLACEMETHOD_AUTO);
+  EXPECT_EQ(ResolveVideoSettingsCapabilities(info).deinterlace.availability,
+            VideoSettingAvailability::AVAILABLE);
+}
+
+TEST(TestVideoSettingsCapabilities, DeinterlaceUnavailableWithoutQualifiedMethod)
+{
+  auto info = Current(VideoSourceClassification::SDR);
+  info.executionScanState.scan = VideoSourceScanType::INTERLACED;
+  info.executionScanState.fieldOrder = VideoSourceFieldOrder::TOP_FIRST;
+  info.executionScanState.scanOrigin = VideoSourceFactOrigin::FRAME;
+  info.executionScanState.fieldOrderOrigin = VideoSourceFactOrigin::FRAME;
+  info.rendererCapabilities.deinterlaceMethods->reset();
+  EXPECT_EQ(ResolveVideoSettingsCapabilities(info).deinterlace.availability,
+            VideoSettingAvailability::UNAVAILABLE);
+}
+
+TEST(TestVideoSettingsCapabilities, DeinterlaceUnavailableWithNoneOnly)
+{
+  auto info = Current(VideoSourceClassification::SDR);
+  info.executionScanState.scan = VideoSourceScanType::INTERLACED;
+  info.executionScanState.fieldOrder = VideoSourceFieldOrder::TOP_FIRST;
+  info.executionScanState.scanOrigin = VideoSourceFactOrigin::FRAME;
+  info.executionScanState.fieldOrderOrigin = VideoSourceFactOrigin::FRAME;
+  info.rendererCapabilities.deinterlaceMethods->reset();
+  info.rendererCapabilities.deinterlaceMethods->set(VS_INTERLACEMETHOD_NONE);
+  EXPECT_EQ(ResolveVideoSettingsCapabilities(info).deinterlace.availability,
+            VideoSettingAvailability::UNAVAILABLE);
+  info.rendererCapabilities.deinterlaceMethods->set(VS_INTERLACEMETHOD_AUTO);
+  EXPECT_EQ(ResolveVideoSettingsCapabilities(info).deinterlace.availability,
+            VideoSettingAvailability::AVAILABLE);
+}
+
+TEST(TestVideoSettingsCapabilities, DeinterlaceFailsClosedForUnknownScan)
+{
+  auto info = Current(VideoSourceClassification::SDR);
+  info.executionScanState.scan = VideoSourceScanType::UNKNOWN;
+  info.executionScanState.fieldOrder = VideoSourceFieldOrder::UNKNOWN;
+  EXPECT_EQ(ResolveVideoSettingsCapabilities(info).deinterlace.availability,
+            VideoSettingAvailability::UNAVAILABLE);
+}
+
+TEST(TestVideoSettingsCapabilities, StereoKeepsManualOverrideAndOnlySwapsKnownLayouts)
+{
+  auto info = Current(VideoSourceClassification::SDR);
+  info.rendererCapabilities.activeRenderMethod.reset();
+  info.stereoMode.clear();
+  auto result = ResolveVideoSettingsCapabilities(info);
+  EXPECT_EQ(result.stereo.availability, VideoSettingAvailability::AVAILABLE);
+  EXPECT_EQ(result.stereoInvert.availability, VideoSettingAvailability::HIDDEN);
+  info.stereoMode = "left_right";
+  EXPECT_EQ(ResolveVideoSettingsCapabilities(info).stereoInvert.availability,
+            VideoSettingAvailability::AVAILABLE);
+  info.stereoMode = "mono";
+  EXPECT_EQ(ResolveVideoSettingsCapabilities(info).stereoInvert.availability,
+            VideoSettingAvailability::HIDDEN);
+}
+
+TEST(TestVideoSettingsCapabilities, ToneMappingHiddenWhenHdrOutputRetained)
+{
+  auto info = Current(VideoSourceClassification::HDR10);
+  info.colorPolicy.desiredOutput.mode = VideoOutputMode::HDR_PQ;
+  info.colorPolicy.processing.toneMap = ToneMapMode::NONE;
+  EXPECT_EQ(ResolveVideoSettingsCapabilities(info).toneMapping.availability,
+            VideoSettingAvailability::HIDDEN);
+}
+
+TEST(TestVideoSettingsCapabilities, ToneMappingAvailableForHdrToSdr)
+{
+  auto info = Current(VideoSourceClassification::HDR10);
+  info.colorPolicy.processing.toneMap = ToneMapMode::HDR_TO_SDR;
+  info.colorPolicy.processing.path = ProcessingPath::COLOR_PROCESSOR;
+  info.colorPolicy.execution = ColorExecutionDisposition::QUALIFIED;
+  info.colorPolicy.processing.colorMap.toneMapMethod = VideoToneMapMethod::REINHARD;
+  info.rendererCapabilities.colorCapabilities->pqToneMapping = true;
+  EXPECT_EQ(ResolveVideoSettingsCapabilities(info).toneMapping.availability,
+            VideoSettingAvailability::AVAILABLE);
+}
+
+TEST(TestVideoSettingsCapabilities, ToneMappingUnavailableWithoutExecutablePath)
+{
+  auto info = Current(VideoSourceClassification::HDR10);
+  info.colorPolicy.processing.toneMap = ToneMapMode::HDR_TO_SDR;
+  info.colorPolicy.processing.path = ProcessingPath::COLOR_PROCESSOR;
+  info.colorPolicy.execution = ColorExecutionDisposition::QUALIFIED;
+  info.colorPolicy.processing.colorMap.toneMapMethod = VideoToneMapMethod::REINHARD;
+  EXPECT_EQ(ResolveVideoSettingsCapabilities(info).toneMapping.availability,
+            VideoSettingAvailability::UNAVAILABLE);
+}
+
+TEST(TestVideoSettingsCapabilities, ToneMappingRejectsStalePolicyAuthority)
+{
+  auto info = Current(VideoSourceClassification::HDR10);
+  info.colorPolicy.processing.toneMap = ToneMapMode::HDR_TO_SDR;
+  info.colorPolicy.processing.path = ProcessingPath::COLOR_PROCESSOR;
+  info.colorPolicy.execution = ColorExecutionDisposition::QUALIFIED;
+  info.colorPolicy.processing.colorMap.toneMapMethod = VideoToneMapMethod::REINHARD;
+  info.rendererCapabilities.colorCapabilities->pqToneMapping = true;
+  info.colorPolicy.settingsGeneration = 0;
+  EXPECT_EQ(ResolveVideoSettingsCapabilities(info).toneMapping.availability,
+            VideoSettingAvailability::UNAVAILABLE);
+}
+
+TEST(TestVideoSettingsCapabilities, ToneMappingParameterHiddenWhenMethodDoesNotUseIt)
+{
+  auto info = Current(VideoSourceClassification::HDR10);
+  info.colorPolicy.processing.toneMap = ToneMapMode::HDR_TO_SDR;
+  info.colorPolicy.processing.path = ProcessingPath::COLOR_PROCESSOR;
+  info.colorPolicy.execution = ColorExecutionDisposition::QUALIFIED;
+  info.colorPolicy.processing.colorMap.toneMapMethod = VideoToneMapMethod::OFF;
+  info.rendererCapabilities.colorCapabilities->pqToneMapping = true;
+  EXPECT_EQ(ResolveVideoSettingsCapabilities(info).toneMappingParameter.availability,
+            VideoSettingAvailability::HIDDEN);
+  info.colorPolicy.processing.colorMap.toneMapMethod = VideoToneMapMethod::REINHARD;
+  EXPECT_EQ(ResolveVideoSettingsCapabilities(info).toneMappingParameter.availability,
+            VideoSettingAvailability::AVAILABLE);
+  info.rendererCapabilities.activeRenderMethod = RENDER_METHOD_STANDALONE_LIBPLACEBO;
+  info.colorPolicy.processing.colorMap.toneMapMethod = VideoToneMapMethod::ACES;
+  EXPECT_EQ(ResolveVideoSettingsCapabilities(info).toneMappingParameter.availability,
+            VideoSettingAvailability::HIDDEN);
+}
+
+TEST(TestVideoSettingsCapabilities, LegacyControlsFollowPathAndFeatureSnapshot)
+{
+  struct Case
+  {
+    ERENDERFEATURE feature;
+    VideoSettingApplicability VideoSettingsCapabilities::* member;
+  };
+  const std::array cases{
+      Case{RENDERFEATURE_BRIGHTNESS, &VideoSettingsCapabilities::brightness},
+      Case{RENDERFEATURE_CONTRAST, &VideoSettingsCapabilities::contrast},
+      Case{RENDERFEATURE_GAMMA, &VideoSettingsCapabilities::gamma},
+      Case{RENDERFEATURE_POSTPROCESS, &VideoSettingsCapabilities::postProcessing},
+      Case{RENDERFEATURE_NOISE, &VideoSettingsCapabilities::noiseReduction},
+      Case{RENDERFEATURE_SHARPNESS, &VideoSettingsCapabilities::sharpness}};
+  for (const auto& test : cases)
+  {
+    auto info = Current(VideoSourceClassification::SDR);
+    info.rendererCapabilities.renderFeatures->set(test.feature);
+    auto result = ResolveVideoSettingsCapabilities(info);
+    ExpectExplicit(result);
+    EXPECT_EQ((result.*(test.member)).availability, VideoSettingAvailability::AVAILABLE);
+
+    info.rendererCapabilities.renderFeatures->reset(test.feature);
+    result = ResolveVideoSettingsCapabilities(info);
+    ExpectExplicit(result);
+    EXPECT_EQ((result.*(test.member)).availability, VideoSettingAvailability::UNAVAILABLE);
+
+    auto hdrInfo = Current(VideoSourceClassification::HDR10);
+    hdrInfo.rendererCapabilities.renderFeatures->set(test.feature);
+    result = ResolveVideoSettingsCapabilities(hdrInfo);
+    ExpectExplicit(result);
+    EXPECT_EQ((result.*(test.member)).availability, VideoSettingAvailability::HIDDEN);
+
+    info.source.color.classification = VideoSourceClassification::SDR;
+    info.rendererCapabilities.activeRenderMethod = RENDER_METHOD_STANDALONE_LIBPLACEBO;
+    result = ResolveVideoSettingsCapabilities(info);
+    ExpectExplicit(result);
+    EXPECT_NE((result.*(test.member)).availability, VideoSettingAvailability::AVAILABLE);
+  }
+}

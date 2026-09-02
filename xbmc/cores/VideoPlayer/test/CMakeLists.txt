@@ -18,6 +18,7 @@ set(SOURCES TestAudioFrameAdmission.cpp
             TestPresentationTimingSnapshot.cpp
             TestVideoPresentationInfo.cpp
             TestVideoScaleRelationship.cpp
+            TestVideoSettingsCapabilities.cpp
             TestQualifiedLayeredSourceInputs.cpp
             TestRenderFactory.cpp
             TestRenderManagerFlush.cpp
@@ -73,6 +74,10 @@ if(TARGET ${APP_NAME_LC}::Bluray)
 endif()
 
 core_add_test_library(videoplayer_test)
+
+if(TARGET videoplayer_test AND TARGET ${APP_NAME_LC}::FFMPEG)
+  target_link_libraries(videoplayer_test PUBLIC ${APP_NAME_LC}::FFMPEG)
+endif()
 
 # Concrete OpenGL/libplacebo tests require the complete application target's
 # platform definitions and OpenGL headers. Keep them out of the standalone

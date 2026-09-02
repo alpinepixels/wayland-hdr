@@ -105,6 +105,8 @@ struct VideoPresentationInfo
   VideoPictureIdentity identity;
   RenderFrameHandle handle;
   uint64_t sourcePacketSequence{0};
+  // Player-owned exact snapshot of the streams which can be selected.
+  std::optional<unsigned int> selectableVideoStreamCount;
 
   // This is a value snapshot composed from the exact presentation's source
   // members. PresentationFrame persists those members individually.

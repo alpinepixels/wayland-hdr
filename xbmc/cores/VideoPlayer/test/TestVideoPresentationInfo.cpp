@@ -117,6 +117,17 @@ TEST(TestVideoPresentationInfo, UnknownFactsSurviveValueCopying)
   EXPECT_EQ(copy.source.displayGeometry.orientationDegrees, 0);
 }
 
+TEST(TestVideoPresentationInfo, SelectableStreamCountSurvivesValueCopying)
+{
+  VideoPresentationInfo original;
+  original.selectableVideoStreamCount = 3;
+
+  const VideoPresentationInfo copy = original;
+
+  ASSERT_TRUE(copy.selectableVideoStreamCount.has_value());
+  EXPECT_EQ(*copy.selectableVideoStreamCount, 3U);
+}
+
 TEST(TestVideoPresentationInfo, QualifiedSourceCompositionPreservesContents)
 {
   VideoPictureIdentity identity{2, 7, 11};
