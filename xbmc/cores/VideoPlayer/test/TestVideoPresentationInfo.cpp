@@ -1,0 +1,141 @@
+/*
+ *  Copyright (C) 2026 Team Kodi
+ *  This file is part of Kodi - https://kodi.tv
+ *
+ *  SPDX-License-Identifier: GPL-2.0-or-later
+ *  See LICENSES/README.md for more information.
+ */
+
+#include "cores/VideoPlayer/VideoPresentationInfo.h"
+#include "cores/VideoPlayer/VideoSettingsCapabilities.h"
+
+#include <gtest/gtest.h>
+
+using namespace KODI::VIDEO;
+
+TEST(TestVideoPresentationInfo, DefaultApplicabilityIsConservative)
+{
+  const VideoSettingApplicability applicability;
+  const VideoSettingsCapabilities capabilities;
+
+  EXPECT_EQ(applicability.availability, VideoSettingAvailability::UNKNOWN);
+  EXPECT_EQ(applicability.reason, VideoSettingApplicabilityReason::UNKNOWN);
+  EXPECT_EQ(capabilities.peakDetection.availability, VideoSettingAvailability::UNKNOWN);
+  EXPECT_EQ(capabilities.toneMapping.availability, VideoSettingAvailability::UNKNOWN);
+}
+
+TEST(TestVideoPresentationInfo, DefaultPresentationIsInvalidAndNotCurrent)
+{
+  const VideoPresentationInfo info;
+
+  EXPECT_FALSE(info.valid);
+  EXPECT_FALSE(info.current);
+  EXPECT_FALSE(info.IsCurrent());
+  EXPECT_FALSE(info.identity.IsPresentationAdmissible());
+  EXPECT_TRUE(info.handle.IsReservedPresentation());
+}
+
+TEST(TestVideoPresentationInfo, DefaultRendererCapabilitiesClaimNothing)
+{
+  const RendererPresentationCapabilities capabilities;
+
+  EXPECT_EQ(capabilities.rendererExecutionGeneration, 0U);
+  EXPECT_FALSE(capabilities.activeRenderMethod.has_value());
+  EXPECT_FALSE(capabilities.Supports(RENDERFEATURE_GAMMA).has_value());
+  EXPECT_FALSE(capabilities.Supports(VS_SCALINGMETHOD_LINEAR).has_value());
+  EXPECT_FALSE(capabilities.Supports(VS_INTERLACEMETHOD_NONE).has_value());
+  EXPECT_FALSE(capabilities.deinterlaceMethods.has_value());
+  EXPECT_FALSE(capabilities.colorCapabilities.has_value());
+}
+
+TEST(TestVideoPresentationInfo, QualifiedCapabilityDomainsPreserveSupportState)
+{
+  RendererPresentationCapabilities capabilities;
+
+  capabilities.renderFeatures.emplace();
+  auto renderFeature = capabilities.Supports(RENDERFEATURE_GAMMA);
+  ASSERT_TRUE(renderFeature.has_value());
+  EXPECT_FALSE(*renderFeature);
+  capabilities.renderFeatures->set(RENDERFEATURE_GAMMA);
+  renderFeature = capabilities.Supports(RENDERFEATURE_GAMMA);
+  ASSERT_TRUE(renderFeature.has_value());
+  EXPECT_TRUE(*renderFeature);
+
+  capabilities.scalingMethods.emplace();
+  auto scalingMethod = capabilities.Supports(VS_SCALINGMETHOD_LINEAR);
+  ASSERT_TRUE(scalingMethod.has_value());
+  EXPECT_FALSE(*scalingMethod);
+  capabilities.scalingMethods->set(VS_SCALINGMETHOD_LINEAR);
+  scalingMethod = capabilities.Supports(VS_SCALINGMETHOD_LINEAR);
+  ASSERT_TRUE(scalingMethod.has_value());
+  EXPECT_TRUE(*scalingMethod);
+
+  capabilities.deinterlaceMethods.emplace();
+  auto deinterlaceMethod = capabilities.Supports(VS_INTERLACEMETHOD_NONE);
+  ASSERT_TRUE(deinterlaceMethod.has_value());
+  EXPECT_FALSE(*deinterlaceMethod);
+  capabilities.deinterlaceMethods->set(VS_INTERLACEMETHOD_NONE);
+  deinterlaceMethod = capabilities.Supports(VS_INTERLACEMETHOD_NONE);
+  ASSERT_TRUE(deinterlaceMethod.has_value());
+  EXPECT_TRUE(*deinterlaceMethod);
+}
+
+TEST(TestVideoPresentationInfo, CapabilityAccessorsAreBoundsSafe)
+{
+  RendererPresentationCapabilities capabilities;
+  capabilities.renderFeatures.emplace();
+  capabilities.scalingMethods.emplace();
+  capabilities.deinterlaceMethods.emplace();
+
+  const auto renderFeature =
+      capabilities.Supports(static_cast<ERENDERFEATURE>(RENDER_FEATURE_CAPABILITY_COUNT));
+  ASSERT_TRUE(renderFeature.has_value());
+  EXPECT_FALSE(*renderFeature);
+
+  const auto scalingMethod = capabilities.Supports(VS_SCALINGMETHOD_MAX);
+  ASSERT_TRUE(scalingMethod.has_value());
+  EXPECT_FALSE(*scalingMethod);
+
+  const auto deinterlaceMethod = capabilities.Supports(VS_INTERLACEMETHOD_MAX);
+  ASSERT_TRUE(deinterlaceMethod.has_value());
+  EXPECT_FALSE(*deinterlaceMethod);
+}
+
+TEST(TestVideoPresentationInfo, UnknownFactsSurviveValueCopying)
+{
+  VideoPresentationInfo original;
+  original.source.scan.scan = VideoSourceScanType::UNKNOWN;
+  original.source.temporal.mode = VideoSourceTemporalMode::UNKNOWN;
+  original.rendererCapabilities.deinterlaceMethods.reset();
+  original.source.displayGeometry.orientationDegrees = 0;
+
+  const VideoPresentationInfo copy = original;
+
+  EXPECT_EQ(copy.source.scan.scan, VideoSourceScanType::UNKNOWN);
+  EXPECT_EQ(copy.source.temporal.mode, VideoSourceTemporalMode::UNKNOWN);
+  EXPECT_FALSE(copy.rendererCapabilities.deinterlaceMethods.has_value());
+  EXPECT_EQ(copy.source.displayGeometry.orientationDegrees, 0);
+}
+
+TEST(TestVideoPresentationInfo, QualifiedSourceCompositionPreservesContents)
+{
+  VideoPictureIdentity identity{2, 7, 11};
+  VideoSourceColorState color;
+  color.classification = VideoSourceClassification::HLG;
+  const auto scan = MakeVideoSourceScanStateFromFrame(true, true);
+  const auto temporal = MakeVideoSourceTemporalState(30000, 1001, false, false, 1);
+  const auto display = MakeVideoSourceDisplayGeometryState(1, 1, 1, 1, 16.0 / 9.0, false, 180);
+
+  const auto original = MakeQualifiedVideoSource(identity, color, scan, temporal, display);
+  const auto copy = original;
+
+  EXPECT_EQ(copy.identity.epoch, original.identity.epoch);
+  EXPECT_EQ(copy.identity.sequence, original.identity.sequence);
+  EXPECT_EQ(copy.identity.timelineGeneration, original.identity.timelineGeneration);
+  EXPECT_EQ(copy.color.classification, original.color.classification);
+  EXPECT_EQ(copy.scan.scan, original.scan.scan);
+  EXPECT_EQ(copy.scan.fieldOrder, original.scan.fieldOrder);
+  EXPECT_EQ(copy.temporal.nominalRate.rate, original.temporal.nominalRate.rate);
+  EXPECT_EQ(copy.temporal.frameRepeatPict, original.temporal.frameRepeatPict);
+  EXPECT_EQ(copy.displayGeometry.orientationDegrees, original.displayGeometry.orientationDegrees);
+}

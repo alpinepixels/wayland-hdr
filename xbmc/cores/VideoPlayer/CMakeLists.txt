@@ -67,6 +67,9 @@ set(HEADERS AudioSinkAE.h
             VideoColorPolicy.h
             VideoColorPolicySnapshots.h
             VideoColorState.h
+            VideoPresentationInfo.h
+            VideoScaleRelationship.h
+            VideoSettingsCapabilities.h
             VideoOutputContractBuilder.h
             VideoOutputCoordinator.h
             VideoOutputPreparationCollector.h
