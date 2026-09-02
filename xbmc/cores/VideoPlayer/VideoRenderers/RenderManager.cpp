@@ -361,6 +361,7 @@ bool CRenderManager::SetRendererForLifecycleTest(CBaseRenderer* renderer,
       return false;
   }
   m_pRenderer = renderer;
+  m_publishedRendererCapabilities.reset();
   return true;
 }
 
@@ -373,6 +374,12 @@ RendererExecutionBindResult CRenderManager::PublishRendererExecutionLifetimeLock
   return renderer.BindRendererExecutionGeneration(generation);
 }
 
+bool CRenderManager::IsConfigurationStillCurrentLocked() const
+{
+  return m_renderState == STATE_CONFIGURING && !m_terminalShutdownPending &&
+         m_schedulerLifecycle == KODI::VIDEO::PresentationLifecycleState::RECONFIGURING &&
+         m_acceptingPresentations && m_pRenderer == nullptr;
+}
 
 CRenderManager::~CRenderManager()
 {
@@ -716,12 +723,18 @@ KODI::VIDEO::VideoPresentationInfo CRenderManager::GetVideoPresentationInfo() co
 {
   using namespace KODI::VIDEO;
 
+  // Copy renderer-owned geometry while state lock protects the published
+  // pointer, then acquire presentation lock second. This method performs no
+  // backend capability query and no renderer Snapshot() call.
   std::optional<VideoPresentationGeometry> geometry;
+  std::optional<RendererPresentationCapabilities> rendererCapabilities;
+  uint64_t observedRendererExecutionGeneration{0};
+  std::optional<int> observedActiveRenderMethod;
   PresentationFrame current;
+  std::optional<VideoColorPolicySnapshots> publishedColor;
 
   {
     std::unique_lock stateLock(m_statelock);
-
     if (m_pRenderer && m_renderState == STATE_CONFIGURED)
     {
       VideoPresentationGeometry observedGeometry;
@@ -733,19 +746,22 @@ KODI::VIDEO::VideoPresentationInfo CRenderManager::GetVideoPresentationInfo() co
           observedGeometry.source.Height() > 0.0F &&
           observedGeometry.destination.Width() > 0.0F &&
           observedGeometry.destination.Height() > 0.0F &&
-          observedGeometry.view.Width() > 0.0F &&
-          observedGeometry.view.Height() > 0.0F)
+          observedGeometry.view.Width() > 0.0F && observedGeometry.view.Height() > 0.0F)
       {
         geometry = observedGeometry;
       }
     }
 
+    rendererCapabilities = m_publishedRendererCapabilities;
+    observedRendererExecutionGeneration = m_rendererExecutionGeneration;
+    observedActiveRenderMethod = m_activeRenderMethod.load();
+
     std::unique_lock presentationLock(m_presentlock);
     current = GetCurrentPresentation();
+    publishedColor = m_colorPolicySnapshotOwner.GetPublished();
   }
 
   VideoPresentationInfo info;
-
   if (!current.identity.IsPresentationAdmissible() || !current.handle.HasGeneration())
     return info;
 
@@ -762,6 +778,26 @@ KODI::VIDEO::VideoPresentationInfo CRenderManager::GetVideoPresentationInfo() co
   info.colorPolicy = current.colorPolicy;
   info.qualifiedResources = current.qualifiedResources;
   info.geometry = geometry;
+  if (rendererCapabilities &&
+      rendererCapabilities->rendererExecutionGeneration != 0 &&
+      rendererCapabilities->rendererExecutionGeneration == observedRendererExecutionGeneration)
+  {
+    info.rendererCapabilities = *rendererCapabilities;
+    info.rendererCapabilities.activeRenderMethod = observedActiveRenderMethod;
+  }
+
+  // Colour authority is a separate semantic domain. Join it only when the
+  // exact current frame names the currently published renderer colour
+  // generation; execution-lifetime generation is never substituted.
+  if (publishedColor && current.colorPolicy.rendererGeneration != 0 &&
+      publishedColor->renderer.generation == current.colorPolicy.rendererGeneration)
+  {
+    info.rendererCapabilities.colorCapabilities = publishedColor->renderer;
+  }
+  else
+  {
+    info.rendererCapabilities.colorCapabilities.reset();
+  }
 
   return info;
 }
@@ -1717,6 +1753,10 @@ bool CRenderManager::Configure()
   if (m_pRenderer)
   {
     CBaseRenderer* const renderer = m_pRenderer;
+    // The old renderer is entering replacement/retirement. Its published
+    // capability snapshot is no longer a usable observation, even though the
+    // raw pointer remains retained until physical ownership is reconciled.
+    m_publishedRendererCapabilities.reset();
     const RenderFlushRequest request{RenderFlushReason::RECONFIGURE};
 
     // Revoke presentation authority before crossing the renderer boundary.
@@ -1765,6 +1805,7 @@ bool CRenderManager::Configure()
     CBaseRenderer* rendererToDelete = m_pRenderer;
     m_pRenderer = nullptr;
     m_activeRenderMethod = RENDER_METHOD_AUTO;
+    m_publishedRendererCapabilities.reset();
 
     lock3.unlock();
     lock2.unlock();
@@ -1866,14 +1907,7 @@ bool CRenderManager::Configure()
   // Revalidate the configuration transaction before publishing the
   // renderer. A caller timeout, shutdown, or other lifecycle change may
   // have invalidated this request while backend work was in progress.
-  const bool configurationStillCurrent =
-      m_renderState == STATE_CONFIGURING &&
-      !m_terminalShutdownPending &&
-      m_schedulerLifecycle ==
-          KODI::VIDEO::PresentationLifecycleState::RECONFIGURING &&
-      m_acceptingPresentations && m_pRenderer == nullptr;
-
-  if (!configurationStillCurrent)
+  if (!IsConfigurationStillCurrentLocked())
   {
     CLog::Log(
         LOGWARNING,
@@ -1914,19 +1948,74 @@ bool CRenderManager::Configure()
             "CRenderManager::Configure - renderer execution bind accepted generation={}",
             bind.generation);
 
-    if (result)
-    {
-      // Standalone import capability is execution-lifetime dependent.
-      // Query only after the renderer has accepted its manager-owned execution
-      // generation. Pre-bind standalone capability deliberately fails closed.
-      info.sourceImport =
-          configuredRenderer->GetColorCapabilities().sourceImport;
+  // Capability collection is a lifecycle-owned backend observation. Do not
+  // hold any RenderManager lock across these virtual calls; the renderer is
+  // unpublished and its lifetime is stable under lifecycleLock.
+  std::optional<KODI::VIDEO::RendererPresentationCapabilities> rendererCapabilities;
+  if (result)
+  {
+    using namespace KODI::VIDEO;
+    KODI::VIDEO::RendererColorCapabilities colorCapabilities;
+    lock3.unlock();
+    lock2.unlock();
+    lock.unlock();
 
+    colorCapabilities = configuredRenderer->GetColorCapabilities();
+    KODI::VIDEO::RendererPresentationCapabilities capabilities;
+    capabilities.rendererExecutionGeneration = bind.generation;
+    capabilities.renderFeatures.emplace();
+    for (std::size_t index = 0; index < RENDER_FEATURE_CAPABILITY_COUNT; ++index)
+    {
+      capabilities.renderFeatures->set(
+          index, configuredRenderer->Supports(static_cast<ERENDERFEATURE>(index)));
     }
+    capabilities.scalingMethods.emplace();
+    for (std::size_t index = 0; index < VS_SCALINGMETHOD_MAX; ++index)
+    {
+      capabilities.scalingMethods->set(
+          index, configuredRenderer->Supports(static_cast<ESCALINGMETHOD>(index)));
+    }
+    rendererCapabilities = std::move(capabilities);
+
+    // Standalone import capability is execution-lifetime dependent. Preserve
+    // the existing Configure() admission query, but perform it in the same
+    // unlocked backend-observation window.
+    info.sourceImport = colorCapabilities.sourceImport;
+
+    lock.lock();
+    lock2.lock();
+    lock3.lock();
+  }
+
+  // The capability-query window is externally callable and can outlive the
+  // original transaction predicates. Revalidate before publishing either the
+  // candidate renderer or its lifetime-qualified capability snapshot.
+  if (!IsConfigurationStillCurrentLocked())
+  {
+    CLog::Log(
+        LOGWARNING,
+        "STAGE5-STARTUP-CONFIG render-thread-skip "
+        "predicate=CONFIGURATION_STALE_AFTER_CAPABILITY_QUERY "
+        "lifecycleGeneration={} renderState={} lifecycle={} acceptingPresentations={} "
+        "rendererPresent={} terminalShutdown={} presentStep={}",
+        m_schedulerLifecycleGeneration, static_cast<int>(m_renderState),
+        static_cast<int>(m_schedulerLifecycle), m_acceptingPresentations, m_pRenderer != nullptr,
+        m_terminalShutdownPending, static_cast<int>(m_presentstep));
+    m_publishedRendererCapabilities.reset();
+    lock3.unlock();
+    lock2.unlock();
+    lock.unlock();
+    delete configuredRenderer;
+    return false;
+  }
+
+  if (!result)
+    m_publishedRendererCapabilities.reset();
 
   // Preserve the previous behavior of retaining a renderer object even
   // when its Configure() call reports failure for the current request.
   m_pRenderer = configuredRenderer;
+  m_publishedRendererCapabilities = std::move(rendererCapabilities);
   configuredRenderer = nullptr;
 
   if (!m_pRenderer)
@@ -2684,6 +2773,7 @@ bool CRenderManager::PreInit()
       if (bind.IsAccepted())
       {
         m_pRenderer = renderer;
+        m_publishedRendererCapabilities.reset();
         renderer = nullptr;
       }
       else
@@ -2757,6 +2847,7 @@ bool CRenderManager::UnInit(ProducersQuiesced /*prerequisite*/)
     m_terminalShutdownPending = true;
     m_renderState = STATE_UNCONFIGURED;
     m_bRenderGUI = false;
+    m_publishedRendererCapabilities.reset();
   }
 
   const bool reconciled = ReconcileRendererShutdown(
@@ -2805,6 +2896,7 @@ bool CRenderManager::UnInit(ProducersQuiesced /*prerequisite*/)
   CBaseRenderer* rendererToDelete = m_pRenderer;
   m_pRenderer = nullptr;
   m_activeRenderMethod = RENDER_METHOD_AUTO;
+  m_publishedRendererCapabilities.reset();
 
   lock3.unlock();
   lock2.unlock();
@@ -3523,14 +3615,19 @@ bool CRenderManager::DeleteRendererWithLifecycleAuthority(bool isProcessThread)
     return false;
   }
 
-  if (m_pRenderer)
+  CBaseRenderer* rendererToDelete{nullptr};
+  {
+    std::unique_lock lock(m_statelock);
+    rendererToDelete = m_pRenderer;
+    m_pRenderer = nullptr;
+    m_publishedRendererCapabilities.reset();
+    m_activeRenderMethod = RENDER_METHOD_AUTO;
+  }
+
+  if (rendererToDelete)
   {
     CLog::Log(LOGDEBUG, "{} - deleting renderer", __FUNCTION__);
-
-    m_activeRenderMethod = RENDER_METHOD_AUTO;
-
-    delete m_pRenderer;
-    m_pRenderer = nullptr;
+    delete rendererToDelete;
   }
 
   return true;

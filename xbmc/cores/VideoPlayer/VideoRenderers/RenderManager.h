@@ -603,12 +603,18 @@ protected:
   bool DeleteRendererWithLifecycleAuthority(bool isProcessThread);
   bool SetRendererForLifecycleTest(CBaseRenderer* renderer, bool isProcessThread);
   RendererExecutionBindResult PublishRendererExecutionLifetimeLocked(CBaseRenderer& renderer);
+  [[nodiscard]] bool IsConfigurationStillCurrentLocked() const;
 
   CBaseRenderer* m_pRenderer = nullptr;
   // Owned only under m_rendererLifecycleMutex. Unlike the policy capability
   // generation, this identifies the active renderer instance lifetime.
   uint64_t m_rendererExecutionGeneration{0};
   std::atomic_int m_activeRenderMethod = RENDER_METHOD_AUTO;
+  // Published only after a configured renderer has accepted its execution
+  // generation. Virtual capability calls that build it occur while the
+  // lifecycle mutex is held and with all RenderManager locks released.
+  std::optional<KODI::VIDEO::RendererPresentationCapabilities>
+      m_publishedRendererCapabilities; // m_statelock
   OVERLAY::CRenderer m_overlays;
   CDebugRenderer m_debugRenderer;
   // Synchronization authorities:

@@ -13,6 +13,8 @@
 #include "cores/VideoPlayer/VideoPlayer.h"
 #include "cores/VideoPlayer/VideoRenderers/RendererFallbackPolicy.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderManager.h"
+#include "cores/VideoPlayer/VideoRenderers/RenderFactory.h"
+#include "messaging/ApplicationMessenger.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderFlushTransaction.h"
 #include "windowing/WinSystem.h"
 
@@ -27,6 +29,13 @@
 
 #include <random>
 using namespace std::chrono_literals;
+
+namespace
+{
+std::function<void()> g_a3bPostQueryCapabilityObserver;
+std::function<void()> g_a3bPostQueryRendererDestructionObserver;
+} // unnamed namespace
+
 
 class CTestRenderMsg final : public IRenderMsg
 {
@@ -119,6 +128,12 @@ public:
       m_capacity(capacity),
       m_disposition(disposition)
   {
+  }
+
+  ~CTestSubmissionRenderer() override
+  {
+    if (destructionObserver)
+      destructionObserver();
   }
 
   bool Configure(const VideoPicture&, float, unsigned int) override
@@ -337,6 +352,7 @@ public:
   bool qualifiedExecutionFallback{true};
   KODI::VIDEO::RendererColorCapabilities colorCapabilities;
   std::function<void()> colorCapabilitiesObserver;
+  std::function<void()> destructionObserver;
   std::deque<RendererReleaseStatus> releaseStatuses;
   std::vector<RenderFrameHandle> releasedHandles;
   std::vector<RetirementNotification> retirementNotifications;
@@ -346,6 +362,52 @@ private:
   const RendererSubmissionCapacity m_capacity;
   const RendererSubmissionDisposition m_disposition;
 };
+
+
+namespace
+{
+CBaseRenderer* CreateA3bPostQueryRenderer(CVideoBuffer*)
+{
+  auto* renderer = new CTestSubmissionRenderer(
+      RendererSubmissionStatus::ACCEPTED,
+      RendererSubmissionCapacity::AVAILABLE);
+
+  renderer->colorCapabilitiesObserver =
+      g_a3bPostQueryCapabilityObserver;
+  renderer->destructionObserver =
+      g_a3bPostQueryRendererDestructionObserver;
+
+  return renderer;
+}
+
+class CScopedA3bPostQueryRendererFactory
+{
+public:
+  CScopedA3bPostQueryRendererFactory()
+  {
+    VIDEOPLAYER::CRendererFactory::ClearRenderer();
+
+    VIDEOPLAYER::CRendererFactory::RegisterRenderer(
+        "default", CreateA3bPostQueryRenderer);
+
+    VIDEOPLAYER::CRendererFactory::RegisterRenderer(
+        "standalone-libplacebo", CreateA3bPostQueryRenderer);
+  }
+
+  ~CScopedA3bPostQueryRendererFactory()
+  {
+    VIDEOPLAYER::CRendererFactory::ClearRenderer();
+    g_a3bPostQueryCapabilityObserver = {};
+    g_a3bPostQueryRendererDestructionObserver = {};
+  }
+
+  CScopedA3bPostQueryRendererFactory(
+      const CScopedA3bPostQueryRendererFactory&) = delete;
+
+  CScopedA3bPostQueryRendererFactory& operator=(
+      const CScopedA3bPostQueryRendererFactory&) = delete;
+};
+} // unnamed namespace
 
 class CTestRenderManagerFlushAccess
 {
@@ -418,24 +480,24 @@ public:
       CRenderManager::PresentationRequestType request =
           CRenderManager::PresentationRequestType::NORMAL,
       const KODI::VIDEO::VideoSourceColorState& sourceColorState = SourceState(),
-      const KODI::VIDEO::VideoColorPolicyResult& colorPolicy = {}
+      const KODI::VIDEO::VideoColorPolicyResult& colorPolicy = {},
+      RendererSubmissionDisposition submissionDisposition =
+          RendererSubmissionDisposition::BACKEND_RETAINED)
+  {
+    VideoPictureIdentity identity{1, generation, 1};
+    return CRenderManager::PresentationFrame::Create(
+        identity, generation, {index, generation}, sourceColorState, {}, {}, {}, {}, "", pts, field,
+        static_cast<CRenderManager::EPRESENTMETHOD>(method), request, colorPolicy,
+        submissionDisposition);
+  }
 
-static CRenderManager::PresentationFrame MakeTransportFrame(const VideoPicture& picture)
+  static CRenderManager::PresentationFrame MakeTransportFrame(const VideoPicture& picture)
   {
     return CRenderManager::PresentationFrame::Create(
         picture.identity, picture.sourcePacketSequence, {4, 12}, picture.sourceColorState,
         picture.sourceScanState, picture.executionScanState, picture.sourceTemporalState,
         picture.sourceDisplayGeometry, picture.stereoMode, picture.pts, FS_NONE,
         CRenderManager::PRESENT_METHOD_SINGLE);
-  },
-      RendererSubmissionDisposition submissionDisposition =
-          RendererSubmissionDisposition::BACKEND_RETAINED)
-  {
-    VideoPictureIdentity identity{1, generation, 1};
-    return CRenderManager::PresentationFrame::Create(
-        identity, generation, {index, generation}, sourceColorState, pts, field,
-        static_cast<CRenderManager::EPRESENTMETHOD>(method), request, colorPolicy,
-        submissionDisposition);
   }
 
   static KODI::VIDEO::VideoColorPolicyResult OutputPolicy(
@@ -1773,11 +1835,19 @@ static CRenderManager::PresentationFrame MakeTransportFrame(const VideoPicture& 
     return manager.GetPastPresentation();
   }
 
-static void SetConfigured(CRenderManager& manager, bool configured)
+  static void SetConfigured(CRenderManager& manager, bool configured)
   {
     std::unique_lock lock(manager.m_statelock);
     manager.m_renderState = configured ? CRenderManager::STATE_CONFIGURED
                                        : CRenderManager::STATE_UNCONFIGURED;
+  }
+
+  static void PublishRendererCapabilities(
+      CRenderManager& manager,
+      const KODI::VIDEO::RendererPresentationCapabilities& capabilities)
+  {
+    std::unique_lock lock(manager.m_statelock);
+    manager.m_publishedRendererCapabilities = capabilities;
   }
 
   static int SingleMethod() { return CRenderManager::PRESENT_METHOD_SINGLE; }
@@ -1908,6 +1978,80 @@ static void SetConfigured(CRenderManager& manager, bool configured)
   static uint64_t RendererExecutionGeneration(const CRenderManager& manager)
   {
     return manager.m_rendererExecutionGeneration;
+  }
+
+  static void SetActiveRenderMethod(CRenderManager& manager, int method)
+  {
+    manager.SetActiveRenderMethod(method);
+  }
+
+  static bool ConfigurationStillCurrent(const CRenderManager& manager)
+  {
+    std::unique_lock stateLock(manager.m_statelock);
+    std::unique_lock presentationLock(manager.m_presentlock);
+    return manager.IsConfigurationStillCurrentLocked();
+  }
+
+  static void SetConfigurationTransactionState(CRenderManager& manager, bool current)
+  {
+    std::unique_lock stateLock(manager.m_statelock);
+    std::unique_lock presentationLock(manager.m_presentlock);
+    manager.m_renderState = current ? CRenderManager::STATE_CONFIGURING
+                                    : CRenderManager::STATE_UNCONFIGURED;
+    manager.m_acceptingPresentations = current;
+    manager.SetSchedulerLifecycleLocked(
+        current ? KODI::VIDEO::PresentationLifecycleState::RECONFIGURING
+                : KODI::VIDEO::PresentationLifecycleState::SHUTDOWN);
+  }
+
+  static void PrepareRenderThreadConfigurationForTest(
+      CRenderManager& manager,
+      const VideoPicture& picture,
+      float fps = 0.0F,
+      unsigned int orientation = 0,
+      int buffers = 3)
+  {
+    std::unique_lock stateLock(manager.m_statelock);
+    std::unique_lock presentationLock(manager.m_presentlock);
+
+    manager.m_terminalShutdownPending = false;
+    manager.m_pRenderer = nullptr;
+    manager.m_publishedRendererCapabilities.reset();
+
+    manager.m_picture.SetParams(picture);
+    manager.m_fps = fps;
+    manager.m_orientation = orientation;
+    manager.m_NumberBuffers = buffers;
+
+    manager.m_renderState = CRenderManager::STATE_CONFIGURING;
+    manager.m_acceptingPresentations = true;
+    manager.m_admissionClosurePendingRevocation = false;
+    manager.m_bRenderGUI = true;
+
+    manager.m_pConfigPicture = std::make_unique<VideoPicture>();
+    manager.m_pConfigPicture->CopyRef(picture);
+
+    manager.SetSchedulerLifecycleLocked(
+        KODI::VIDEO::PresentationLifecycleState::RECONFIGURING);
+    manager.m_presentstep = CRenderManager::PRESENT_READY;
+  }
+
+  static bool RunRenderThreadConfigure(CRenderManager& manager)
+  {
+    return manager.Configure();
+  }
+
+  static bool HasPublishedRendererCapabilities(
+      const CRenderManager& manager)
+  {
+    std::unique_lock stateLock(manager.m_statelock);
+    return manager.m_publishedRendererCapabilities.has_value();
+  }
+
+  static bool HasPublishedRenderer(const CRenderManager& manager)
+  {
+    std::unique_lock stateLock(manager.m_statelock);
+    return manager.m_pRenderer != nullptr;
   }
 
   static void ConfigureFastPath(CRenderManager& manager,
@@ -2278,7 +2422,7 @@ TEST(TestRenderManagerPresentationFrame, ReservedPresentationDoesNotFabricateFac
   EXPECT_TRUE(frame.stereoMode.empty());
 }
 
-TEST(TestRenderManagerPresentationInfo, CopiesExactCurrentTransportAndGeometry)
+TEST(TestRenderManagerPresentationInfo, CopiesCurrentTransportAndJoinsPublishedCapabilities)
 {
   CDVDClock clock;
   CRenderManager manager(clock, nullptr);
@@ -2288,30 +2432,197 @@ TEST(TestRenderManagerPresentationInfo, CopiesExactCurrentTransportAndGeometry)
                                    RendererSubmissionCapacity::AVAILABLE);
   renderer.SetPresentationGeometry({0, 0, 1920, 1080}, {0, 0, 1080, 1920},
                                    {0, 0, 1920, 1080}, 90);
-
   ASSERT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer));
   CTestRenderManagerFlushAccess::SetConfigured(manager, true);
 
-  const auto frame = CTestRenderManagerFlushAccess::MakeFrame(1, 42);
+  KODI::VIDEO::RendererPresentationCapabilities capabilities;
+  capabilities.rendererExecutionGeneration =
+      CTestRenderManagerFlushAccess::RendererExecutionGeneration(manager);
+  capabilities.scalingMethods.emplace();
+  capabilities.scalingMethods->set(VS_SCALINGMETHOD_LINEAR);
+  CTestRenderManagerFlushAccess::PublishRendererCapabilities(manager, capabilities);
+
+  KODI::VIDEO::RendererColorCapabilities color;
+  color.pqToneMapping = true;
+  KODI::VIDEO::VideoColorPolicySnapshots snapshots;
+  snapshots.renderer = color;
+  const auto publishedColor =
+      CTestRenderManagerFlushAccess::PublishColorSnapshots(manager, snapshots);
+  ASSERT_NE(publishedColor.renderer.generation, 0U);
+
+  auto policy = CTestRenderManagerFlushAccess::OutputPolicy();
+  policy.rendererGeneration = publishedColor.renderer.generation;
+  const auto frame = CTestRenderManagerFlushAccess::MakeFrame(
+      1, 42, 0.0, FS_NONE, CTestRenderManagerFlushAccess::SingleMethod(),
+      CRenderManager::PresentationRequestType::NORMAL,
+      CTestRenderManagerFlushAccess::SourceState(), policy);
   CTestRenderManagerFlushAccess::SetCurrent(manager, frame);
 
-  const auto info = manager.GetVideoPresentationInfo();
+  CTestRenderManagerFlushAccess::SetActiveRenderMethod(manager, 17);
 
+  const auto info = manager.GetVideoPresentationInfo();
   EXPECT_TRUE(info.IsCurrent());
   EXPECT_EQ(info.identity.sequence, frame.identity.sequence);
   EXPECT_EQ(info.sourcePacketSequence, frame.sourcePacketSequence);
   EXPECT_EQ(info.handle, frame.handle);
-
   ASSERT_TRUE(info.geometry.has_value());
   EXPECT_EQ(info.geometry->orientation, 90U);
+  ASSERT_TRUE(info.rendererCapabilities.activeRenderMethod.has_value());
+  EXPECT_EQ(*info.rendererCapabilities.activeRenderMethod, 17);
+  ASSERT_TRUE(info.rendererCapabilities.colorCapabilities.has_value());
+  EXPECT_EQ(info.rendererCapabilities.colorCapabilities->generation,
+            publishedColor.renderer.generation);
+  EXPECT_TRUE(info.rendererCapabilities.colorCapabilities->pqToneMapping);
 
-  EXPECT_FALSE(info.rendererCapabilities.activeRenderMethod.has_value());
+  CTestRenderManagerFlushAccess::SetActiveRenderMethod(manager, 23);
+  const auto updatedInfo = manager.GetVideoPresentationInfo();
+  ASSERT_TRUE(updatedInfo.rendererCapabilities.activeRenderMethod.has_value());
+  EXPECT_EQ(*updatedInfo.rendererCapabilities.activeRenderMethod, 23);
+  EXPECT_EQ(updatedInfo.rendererCapabilities.rendererExecutionGeneration,
+            info.rendererCapabilities.rendererExecutionGeneration);
+
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr));
+}
+
+TEST(TestRenderManagerPresentationInfo, MismatchedColorGenerationRemainsUnknown)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+
+  CTestSubmissionRenderer renderer(RendererSubmissionStatus::ACCEPTED,
+                                   RendererSubmissionCapacity::AVAILABLE);
+  renderer.SetPresentationGeometry({0, 0, 1920, 1080}, {0, 0, 1920, 1080},
+                                   {0, 0, 1920, 1080}, 0);
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer));
+  CTestRenderManagerFlushAccess::SetConfigured(manager, true);
+
+  KODI::VIDEO::RendererColorCapabilities color;
+  KODI::VIDEO::VideoColorPolicySnapshots snapshots;
+  snapshots.renderer = color;
+  const auto publishedColor =
+      CTestRenderManagerFlushAccess::PublishColorSnapshots(manager, snapshots);
+  ASSERT_NE(publishedColor.renderer.generation, 0U);
+
+  auto policy = CTestRenderManagerFlushAccess::OutputPolicy();
+  policy.rendererGeneration = publishedColor.renderer.generation + 1;
+  CTestRenderManagerFlushAccess::SetCurrent(
+      manager, CTestRenderManagerFlushAccess::MakeFrame(
+                   1, 43, 0.0, FS_NONE, CTestRenderManagerFlushAccess::SingleMethod(),
+                   CRenderManager::PresentationRequestType::NORMAL,
+                   CTestRenderManagerFlushAccess::SourceState(), policy));
+
+  const auto info = manager.GetVideoPresentationInfo();
+  EXPECT_TRUE(info.IsCurrent());
   EXPECT_FALSE(info.rendererCapabilities.colorCapabilities.has_value());
 
   ASSERT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr));
 }
 
+TEST(TestRenderManagerPresentationInfo, StaleRendererCapabilitiesDoNotCarryActiveMethod)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+  CTestSubmissionRenderer renderer(RendererSubmissionStatus::ACCEPTED,
+                                   RendererSubmissionCapacity::AVAILABLE);
+  renderer.SetPresentationGeometry({0, 0, 1920, 1080}, {0, 0, 1920, 1080},
+                                   {0, 0, 1920, 1080}, 0);
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer));
+  CTestRenderManagerFlushAccess::SetConfigured(manager, true);
 
+  KODI::VIDEO::RendererPresentationCapabilities stale;
+  stale.rendererExecutionGeneration =
+      CTestRenderManagerFlushAccess::RendererExecutionGeneration(manager) + 1;
+  stale.scalingMethods.emplace();
+  CTestRenderManagerFlushAccess::PublishRendererCapabilities(manager, stale);
+  CTestRenderManagerFlushAccess::SetActiveRenderMethod(manager, 31);
+  CTestRenderManagerFlushAccess::SetCurrent(
+      manager, CTestRenderManagerFlushAccess::MakeFrame(1, 44));
+
+  const auto info = manager.GetVideoPresentationInfo();
+  EXPECT_FALSE(info.rendererCapabilities.activeRenderMethod.has_value());
+  EXPECT_FALSE(info.rendererCapabilities.Supports(VS_SCALINGMETHOD_LINEAR).has_value());
+
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr));
+}
+
+TEST(TestRenderManagerConfigure, PostCapabilityQueryRevalidationRejectsStaleTransaction)
+{
+  CDVDClock clock;
+  CTestRenderMsg renderMsg;
+  CRenderManager manager(clock, &renderMsg);
+
+  CServiceBroker::GetAppMessenger()->SetProcessThread(
+      std::this_thread::get_id());
+  ASSERT_TRUE(CServiceBroker::GetAppMessenger()->IsProcessThread());
+
+  VideoPicture picture;
+  CTestRenderManagerFlushAccess::PrepareRenderThreadConfigurationForTest(
+      manager, picture, 24.0F, 0, 3);
+
+  ASSERT_TRUE(
+      CTestRenderManagerFlushAccess::ConfigurationStillCurrent(manager));
+  ASSERT_FALSE(
+      CTestRenderManagerFlushAccess::HasPublishedRenderer(manager));
+  ASSERT_FALSE(
+      CTestRenderManagerFlushAccess::
+          HasPublishedRendererCapabilities(manager));
+
+  bool capabilityQueryEntered{false};
+  bool transactionWasCurrentInsideQuery{false};
+  bool candidateDestroyed{false};
+
+  g_a3bPostQueryCapabilityObserver =
+      [&]
+      {
+        capabilityQueryEntered = true;
+
+        transactionWasCurrentInsideQuery =
+            CTestRenderManagerFlushAccess::
+                ConfigurationStillCurrent(manager);
+
+        CTestRenderManagerFlushAccess::
+            SetConfigurationTransactionState(manager, false);
+      };
+
+  g_a3bPostQueryRendererDestructionObserver =
+      [&] { candidateDestroyed = true; };
+
+  CScopedA3bPostQueryRendererFactory factory;
+
+  const uint64_t generationBefore =
+      CTestRenderManagerFlushAccess::
+          RendererExecutionGeneration(manager);
+
+  const bool configured =
+      CTestRenderManagerFlushAccess::
+          RunRenderThreadConfigure(manager);
+
+  EXPECT_FALSE(configured);
+
+  EXPECT_TRUE(capabilityQueryEntered);
+  EXPECT_TRUE(transactionWasCurrentInsideQuery);
+
+  EXPECT_GT(
+      CTestRenderManagerFlushAccess::
+          RendererExecutionGeneration(manager),
+      generationBefore);
+
+  EXPECT_FALSE(
+      CTestRenderManagerFlushAccess::
+          ConfigurationStillCurrent(manager));
+
+  EXPECT_FALSE(
+      CTestRenderManagerFlushAccess::
+          HasPublishedRenderer(manager));
+
+  EXPECT_FALSE(
+      CTestRenderManagerFlushAccess::
+          HasPublishedRendererCapabilities(manager));
+
+  EXPECT_TRUE(candidateDestroyed);
+}
 
 KODI::VIDEO::VideoColorPolicyResult AuthoritativeOutputPolicy(
     CRenderManager& manager,
