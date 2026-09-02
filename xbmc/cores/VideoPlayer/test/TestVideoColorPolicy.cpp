@@ -477,7 +477,10 @@ TEST(TestVideoColorPolicy, SdrIsDirectAndNeverPromotedToHdr)
 
 TEST(TestVideoColorPolicy, Hdr10DirectToneMappedAndUnsupportedPathsAreDistinct)
 {
-  auto result = Resolve(Source(VideoSourceClassification::HDR10));
+  auto directSettings = Settings();
+  directSettings.peakDetectionPreference = VideoPeakDetectionPreference::OFF;
+  auto result = Resolve(Source(VideoSourceClassification::HDR10), Renderer(), HdrDisplay(),
+                        directSettings);
   EXPECT_EQ(result.execution, ColorExecutionDisposition::DIRECT);
   EXPECT_EQ(result.desiredOutput.encoding, OutputEncoding::PQ_BT2020);
   EXPECT_EQ(result.processing.path, ProcessingPath::DIRECT);
@@ -594,7 +597,9 @@ TEST(TestVideoColorPolicy, StaticOutputMetadataRequiresProvenUnchangedSignal)
   auto source = Source(VideoSourceClassification::HDR10);
   source.staticMetadata.contentLight = VideoContentLightMetadata{1000, 400};
 
-  auto result = Resolve(source);
+  auto directSettings = Settings();
+  directSettings.peakDetectionPreference = VideoPeakDetectionPreference::OFF;
+  auto result = Resolve(source, Renderer(), HdrDisplay(), directSettings);
   EXPECT_EQ(result.execution, ColorExecutionDisposition::DIRECT);
   EXPECT_EQ(result.desiredOutput.outputSignal.decision,
             OutputStaticMetadataDecision::PRESERVE_EQUIVALENT_SOURCE);
