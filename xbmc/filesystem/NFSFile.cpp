@@ -17,15 +17,25 @@
 #include "settings/AdvancedSettings.h"
 #include "settings/Settings.h"
 #include "settings/SettingsComponent.h"
+#include "filesystem/TransportCancellation.h"
 #include "utils/StringUtils.h"
 #include "utils/URIUtils.h"
 #include "utils/log.h"
 
 #include <inttypes.h>
+#include <cerrno>
+#include <cstring>
 #include <mutex>
 
-#include <nfsc/libnfs-raw-mount.h>
+#if !defined(TARGET_WINDOWS)
+#include <fcntl.h>
+#include <poll.h>
+#include <unistd.h>
+#endif
+
 #include <nfsc/libnfs.h>
+#include <nfsc/libnfs-raw.h>
+#include <nfsc/libnfs-raw-mount.h>
 
 #ifdef TARGET_WINDOWS
 #include <fcntl.h>
@@ -380,6 +390,20 @@ bool CNfsConnection::Connect(const CURL& url, std::string &relativePath)
   return ret;
 }
 
+bool CNfsConnection::PreparePrivateConnection(const CURL& url,
+                                               std::string& exportPath,
+                                               std::string& relativePath,
+                                               std::string& server)
+{
+  std::unique_lock lock(*this);
+  resolveHost(url);
+  if (!splitUrlIntoExportAndPath(url, exportPath, relativePath))
+    return false;
+
+  server = m_resolvedHostName;
+  return true;
+}
+
 void CNfsConnection::Deinit()
 {
   if(m_pNfsContext)
@@ -423,9 +447,9 @@ void CNfsConnection::CheckIfIdle()
     {
       if (it.second.refreshTime < now)
       {
-        keepAlive(it.second.exportPath, it.first);
+        keepAlive(it.second.pContext, it.first);
         //reset timeout
-        resetKeepAlive(it.second.exportPath, it.first);
+        resetKeepAlive(it.second.exportPath, it.second.pContext, it.first);
       }
     }
   }
@@ -439,20 +463,21 @@ void CNfsConnection::removeFromKeepAliveList(struct nfsfh  *_pFileHandle)
 }
 
 //reset timeouts on read
-void CNfsConnection::resetKeepAlive(const std::string& _exportPath, struct nfsfh* _pFileHandle)
+void CNfsConnection::resetKeepAlive(const std::string& _exportPath,
+                                     struct nfs_context* _pContext,
+                                     struct nfsfh* _pFileHandle)
 {
   std::unique_lock lock(keepAliveLock);
-  //refresh last access time of the context aswell
-  struct nfs_context *pContext = getContextFromMap(_exportPath, true);
 
   // if we keep alive using m_pNfsContext we need to mark
   // its last access time too here
-  if (m_pNfsContext == pContext)
+  if (m_pNfsContext == _pContext)
   {
     m_lastAccessedTime = std::chrono::steady_clock::now();
   }
 
   //adds new keys - refreshes existing ones
+  m_KeepAliveTimeouts[_pFileHandle].pContext = _pContext;
   m_KeepAliveTimeouts[_pFileHandle].exportPath = _exportPath;
   m_KeepAliveTimeouts[_pFileHandle].refreshTime = m_lastAccessedTime + KEEP_ALIVE_TIMEOUT;
 }
@@ -460,7 +485,7 @@ void CNfsConnection::resetKeepAlive(const std::string& _exportPath, struct nfsfh
 //keep alive the filehandles nfs connection
 //by blindly doing a read 32bytes - seek back to where
 //we were before
-void CNfsConnection::keepAlive(const std::string& _exportPath, struct nfsfh* _pFileHandle)
+void CNfsConnection::keepAlive(struct nfs_context* _pContext, struct nfsfh* _pFileHandle)
 {
   uint64_t offset = 0;
   char buffer[32];
@@ -468,30 +493,25 @@ void CNfsConnection::keepAlive(const std::string& _exportPath, struct nfsfh* _pF
   // true forces a cachehit regardless the context is timedout
   // on this call we are sure its not timedout even if the last accessed
   // time suggests it.
-  struct nfs_context *pContext = getContextFromMap(_exportPath, true);
-
-  if (!pContext)// this should normally never happen - paranoia
-    pContext = m_pNfsContext;
-
   CLog::LogF(LOGDEBUG, "sending keep alive after {}s.",
              std::chrono::duration_cast<std::chrono::seconds>(KEEP_ALIVE_TIMEOUT).count());
 
   std::unique_lock lock(*this);
 
-  nfs_lseek(pContext, _pFileHandle, 0, SEEK_CUR, &offset);
+  nfs_lseek(_pContext, _pFileHandle, 0, SEEK_CUR, &offset);
 
 #ifdef LIBNFS_API_V2
-  int bytes = nfs_read(pContext, _pFileHandle, buffer, sizeof(buffer));
+  int bytes = nfs_read(_pContext, _pFileHandle, buffer, sizeof(buffer));
 #else
-  int bytes = nfs_read(pContext, _pFileHandle, sizeof(buffer), buffer);
+  int bytes = nfs_read(_pContext, _pFileHandle, sizeof(buffer), buffer);
 #endif
   if (bytes < 0)
   {
-    CLog::LogF(LOGERROR, "nfs_read - Error ({}, {})", bytes, nfs_get_error(pContext));
+    CLog::LogF(LOGERROR, "nfs_read - Error ({}, {})", bytes, nfs_get_error(_pContext));
     return;
   }
 
-  nfs_lseek(pContext, _pFileHandle, offset, SEEK_SET, &offset);
+  nfs_lseek(_pContext, _pFileHandle, offset, SEEK_SET, &offset);
 }
 
 int CNfsConnection::stat(const CURL& url, nfs_stat_64* statbuff)
@@ -590,18 +610,37 @@ CNfsConnection gNfsConnection;
 CNFSFile::CNFSFile()
 : m_pFileHandle(NULL)
 , m_pNfsContext(NULL)
+, m_transportCancellation(std::make_shared<CTransportCancellation>())
 {
+#if !defined(TARGET_WINDOWS)
+  if (pipe(m_wakePipe) == 0)
+  {
+    const int flags = fcntl(m_wakePipe[1], F_GETFL, 0);
+    fcntl(m_wakePipe[1], F_SETFL, flags | O_NONBLOCK);
+  }
+#endif
   gNfsConnection.AddActiveConnection();
 }
 
 CNFSFile::~CNFSFile()
 {
   Close();
+#if !defined(TARGET_WINDOWS)
+  if (m_wakePipe[0] >= 0)
+    close(m_wakePipe[0]);
+  if (m_wakePipe[1] >= 0)
+    close(m_wakePipe[1]);
+#endif
   gNfsConnection.AddIdleConnection();
 }
 
 int64_t CNFSFile::GetPosition()
 {
+#if !defined(TARGET_WINDOWS)
+  if (m_privateContext)
+    return static_cast<int64_t>(m_nextReadOffset);
+#endif
+
   int ret = 0;
   uint64_t offset = 0;
   std::unique_lock lock(gNfsConnection);
@@ -690,6 +729,293 @@ bool CNFSFile::Open(const CURL& url)
   return true;
 }
 
+bool CNFSFile::OpenPrivate(const CURL& url)
+{
+  Close();
+  if (!IsValidFile(url.GetFileName()))
+    return false;
+
+  std::string exportPath;
+  std::string filename;
+  std::string server;
+  if (!gNfsConnection.PreparePrivateConnection(url, exportPath, filename, server))
+    return false;
+
+  std::unique_lock lock(gNfsConnection);
+  auto* context = nfs_init_context();
+  if (!context)
+    return false;
+
+  gNfsConnection.ConfigureContext(context);
+  if (nfs_mount(context, server.c_str(), exportPath.c_str()) != 0)
+  {
+    CLog::Log(LOGERROR, "NFS: Failed to mount private stream context {} ({})", exportPath,
+              nfs_get_error(context));
+    nfs_destroy_context(context);
+    return false;
+  }
+
+  struct nfsfh* fileHandle = nullptr;
+  if (nfs_open(context, filename.c_str(), O_RDONLY, &fileHandle) != 0 || !fileHandle)
+  {
+    CLog::Log(LOGERROR, "NFS: Failed to open private stream context {} ({})", url.GetFileName(),
+              nfs_get_error(context));
+    nfs_destroy_context(context);
+    return false;
+  }
+
+  nfs_stat_64 statBuffer = {};
+  if (nfs_fstat64(context, fileHandle, &statBuffer) != 0 || S_ISDIR(statBuffer.nfs_mode))
+  {
+    nfs_close(context, fileHandle);
+    nfs_destroy_context(context);
+    return false;
+  }
+
+  m_pNfsContext = context;
+  m_pFileHandle = fileHandle;
+  m_exportPath = url.GetHostName() + exportPath;
+  m_url = url;
+  m_fileSize = statBuffer.nfs_size;
+  m_nextReadOffset = 0;
+  m_privateReadChunkSize = nfs_get_readmax(context);
+  if (m_privateReadChunkSize == 0)
+    m_privateReadChunkSize = gNfsConnection.GetMaxReadChunkSize();
+  m_privateContext = true;
+  m_privateContextUsable = true;
+  gNfsConnection.resetKeepAlive(m_exportPath, m_pNfsContext, m_pFileHandle);
+  return true;
+}
+
+bool CNFSFile::EnsurePrivateContext()
+{
+#if defined(TARGET_WINDOWS)
+  return false;
+#else
+  if (!m_privateContext)
+    return true;
+  if (m_privateContextUsable && m_pNfsContext && m_pFileHandle)
+    return true;
+  if (m_transportCancellation && m_transportCancellation->IsCancelled())
+    return false;
+
+  // A context disconnected to retire a cancelled request is never reused.
+  // The next authorised source operation establishes a fresh context.
+  return OpenPrivate(m_url);
+#endif
+}
+
+bool CNFSFile::Open(const CURL& url,
+                    const SourceOperationIdentity& operation,
+                    FileOperationResult& result)
+{
+  if (!operation.generation.IsCurrent())
+  {
+    SetOperationResult(result, operation, {FileOperationStatusCode::STALE, 0, 0});
+    return false;
+  }
+
+#if !defined(TARGET_WINDOWS)
+  const bool opened = OpenPrivate(url);
+#else
+  const bool opened = Open(url);
+#endif
+  const auto status = !operation.generation.IsCurrent()
+                          ? FileOperationStatusCode::STALE
+                          : (opened ? FileOperationStatusCode::SUCCESS
+                                    : FileOperationStatusCode::TERMINAL_TRANSPORT_FAILURE);
+  SetOperationResult(result, operation, {status, 0, 0});
+  return opened && operation.generation.IsCurrent();
+}
+
+void CNFSFile::AsyncCallback(int status,
+                             struct nfs_context* context,
+                             void* data,
+                             void* privateData)
+{
+  auto* completion = static_cast<AsyncCompletion*>(privateData);
+  completion->status = status;
+  completion->bytes = status;
+  if (completion->capturePosition && status >= 0 && data)
+    completion->position = *static_cast<uint64_t*>(data);
+  completion->complete = true;
+}
+
+void CNFSFile::DrainWakePipe() const
+{
+#if !defined(TARGET_WINDOWS)
+  if (m_wakePipe[0] < 0)
+    return;
+
+  char buffer[32];
+  while (read(m_wakePipe[0], buffer, sizeof(buffer)) > 0)
+  {
+  }
+#endif
+}
+
+bool CNFSFile::WaitForAsync(AsyncCompletion& completion,
+                            const SourceOperationIdentity& operation)
+{
+#if defined(TARGET_WINDOWS)
+  return false;
+#else
+  while (!completion.complete)
+  {
+    if (!operation.generation.IsCurrent() ||
+        (m_transportCancellation && m_transportCancellation->IsCancelled()))
+    {
+      rpc_disconnect(nfs_get_rpc_context(m_pNfsContext), "Kodi operation cancelled");
+      m_privateContextUsable = false;
+      if (!completion.complete)
+      {
+        completion.status = -EINTR;
+        completion.complete = true;
+      }
+      break;
+    }
+
+    struct pollfd fds[2]{};
+    fds[0].fd = nfs_get_fd(m_pNfsContext);
+    fds[0].events = static_cast<short>(nfs_which_events(m_pNfsContext));
+    nfds_t count = 1;
+    if (m_wakePipe[0] >= 0)
+    {
+      fds[1].fd = m_wakePipe[0];
+      fds[1].events = POLLIN;
+      count = 2;
+    }
+
+    // The async API's poll timeout is the library-defined service cadence for
+    // timeout/retransmission processing. The wake pipe remains the cancellation
+    // path, so cancellation does not wait for this cadence.
+    const int timeout = nfs_get_poll_timeout(m_pNfsContext);
+    const int ret = poll(fds, count, timeout);
+    if (ret < 0)
+    {
+      if (errno == EINTR)
+        continue;
+      completion.status = -EIO;
+      completion.complete = true;
+      m_privateContextUsable = false;
+      break;
+    }
+
+    if (count == 2 && fds[1].revents != 0)
+    {
+      DrainWakePipe();
+      if (!operation.generation.IsCurrent() ||
+          (m_transportCancellation && m_transportCancellation->IsCancelled()))
+      {
+        rpc_disconnect(nfs_get_rpc_context(m_pNfsContext), "Kodi operation cancelled");
+        m_privateContextUsable = false;
+        if (!completion.complete)
+        {
+          completion.status = -EINTR;
+          completion.complete = true;
+        }
+        break;
+      }
+    }
+
+    const short revents = ret > 0 ? fds[0].revents : 0;
+    if (nfs_service(m_pNfsContext, revents) < 0 && !completion.complete)
+    {
+      completion.status = -EIO;
+      completion.complete = true;
+      m_privateContextUsable = false;
+    }
+  }
+
+  return completion.complete;
+#endif
+}
+
+ssize_t CNFSFile::ExecuteAsyncRead(void* buffer,
+                                   size_t size,
+                                   uint64_t offset,
+                                   const SourceOperationIdentity& operation,
+                                   AsyncCompletion& completion,
+                                   std::vector<uint8_t>& operationBuffer)
+{
+#if defined(TARGET_WINDOWS)
+  return -1;
+#else
+  operationBuffer.resize(size);
+  DrainWakePipe();
+  CLog::Log(LOGDEBUG,
+            "NETN8 NFS READ generation={} operation={} offset={} requestedBytes={} state=SUBMITTED",
+            operation.generation.Value(), operation.sequence, offset, size);
+  if (nfs_pread_async(m_pNfsContext, m_pFileHandle, operationBuffer.data(), size, offset,
+                      &CNFSFile::AsyncCallback, &completion) != 0)
+  {
+    completion.status = -EIO;
+    completion.complete = true;
+    return -1;
+  }
+
+  if (!WaitForAsync(completion, operation) || completion.status < 0)
+  {
+    CLog::Log(LOGDEBUG,
+              "NETN8 NFS READ completion generation={} operation={} offset={} bytes={} "
+              "classification={} state=RETIRED",
+              operation.generation.Value(), operation.sequence, offset, completion.bytes,
+              (m_transportCancellation && m_transportCancellation->IsCancelled())
+                  ? "CANCELLED"
+                  : (!operation.generation.IsCurrent() ? "STALE" : "TERMINAL_TRANSPORT_FAILURE"));
+    return -1;
+  }
+
+  if (!operation.generation.IsCurrent() ||
+      (m_transportCancellation && m_transportCancellation->IsCancelled()))
+    return -1;
+
+  const ssize_t bytes = completion.bytes;
+  if (bytes > 0)
+    std::memcpy(buffer, operationBuffer.data(), static_cast<size_t>(bytes));
+  CLog::Log(LOGDEBUG,
+            "NETN8 NFS READ completion generation={} operation={} offset={} bytes={} "
+            "classification={} state=RETIRED",
+            operation.generation.Value(), operation.sequence, offset, bytes,
+            bytes == 0 ? "END_OF_INPUT" : "SUCCESS");
+  return bytes;
+#endif
+}
+
+bool CNFSFile::ExecuteAsyncSeek(int64_t position,
+                                int whence,
+                                const SourceOperationIdentity& operation,
+                                AsyncCompletion& completion)
+{
+#if defined(TARGET_WINDOWS)
+  return false;
+#else
+  completion.capturePosition = true;
+  DrainWakePipe();
+  CLog::Log(LOGDEBUG,
+            "NETN8 NFS SEEK generation={} operation={} requestedPosition={} state=SUBMITTED",
+            operation.generation.Value(), operation.sequence, position);
+  if (nfs_lseek_async(m_pNfsContext, m_pFileHandle, position, whence,
+                      &CNFSFile::AsyncCallback, &completion) != 0)
+    return false;
+
+  const bool completed = WaitForAsync(completion, operation);
+  const bool accepted = completed && completion.status >= 0 &&
+                        operation.generation.IsCurrent() &&
+                        !(m_transportCancellation && m_transportCancellation->IsCancelled());
+  CLog::Log(LOGDEBUG,
+            "NETN8 NFS SEEK completion generation={} operation={} requestedPosition={} "
+            "establishedPosition={} classification={} state=RETIRED",
+            operation.generation.Value(), operation.sequence, position, completion.position,
+            accepted ? "SUCCESS"
+                     : ((m_transportCancellation && m_transportCancellation->IsCancelled())
+                            ? "CANCELLED"
+                            : (!operation.generation.IsCurrent() ? "STALE"
+                                                                  : "TERMINAL_TRANSPORT_FAILURE")));
+  return accepted;
+#endif
+}
+
 bool CNFSFile::Exists(const CURL& url)
 {
   return Stat(url,NULL) == 0;
@@ -704,6 +1030,35 @@ int CNFSFile::Stat(struct __stat64* buffer)
 int CNFSFile::Stat(const CURL& url, struct __stat64* buffer)
 {
   int ret = 0;
+
+#if !defined(TARGET_WINDOWS)
+  if (m_privateContext && url == m_url)
+  {
+    std::unique_lock lock(gNfsConnection);
+    if (!m_pNfsContext || !m_pFileHandle)
+      return -1;
+
+    nfs_stat_64 tmpBuffer = {};
+    ret = nfs_fstat64(m_pNfsContext, m_pFileHandle, &tmpBuffer);
+    if (ret == 0 && buffer)
+    {
+      *buffer = {};
+      buffer->st_dev = tmpBuffer.nfs_dev;
+      buffer->st_ino = tmpBuffer.nfs_ino;
+      buffer->st_mode = tmpBuffer.nfs_mode;
+      buffer->st_nlink = tmpBuffer.nfs_nlink;
+      buffer->st_uid = tmpBuffer.nfs_uid;
+      buffer->st_gid = tmpBuffer.nfs_gid;
+      buffer->st_rdev = tmpBuffer.nfs_rdev;
+      buffer->st_size = tmpBuffer.nfs_size;
+      buffer->st_atime = tmpBuffer.nfs_atime;
+      buffer->st_mtime = tmpBuffer.nfs_mtime;
+      buffer->st_ctime = tmpBuffer.nfs_ctime;
+    }
+    return ret;
+  }
+#endif
+
   std::unique_lock lock(gNfsConnection);
   std::string filename;
 
@@ -747,6 +1102,26 @@ ssize_t CNFSFile::Read(void *lpBuf, size_t uiBufSize)
   if (uiBufSize > SSIZE_MAX)
     uiBufSize = SSIZE_MAX;
 
+#if !defined(TARGET_WINDOWS)
+  if (m_privateContext)
+  {
+    if (!EnsurePrivateContext())
+      return -1;
+
+    std::unique_lock lock(gNfsConnection);
+    if (m_pFileHandle == nullptr || m_pNfsContext == nullptr)
+      return -1;
+
+    const ssize_t bytes = nfs_pread(m_pNfsContext, m_pFileHandle, lpBuf, uiBufSize,
+                                    m_nextReadOffset);
+    if (bytes > 0)
+      m_nextReadOffset += static_cast<uint64_t>(bytes);
+    lock.unlock();
+    gNfsConnection.resetKeepAlive(m_exportPath, m_pNfsContext, m_pFileHandle);
+    return bytes;
+  }
+#endif
+
   ssize_t numberOfBytesRead = 0;
   std::unique_lock lock(gNfsConnection);
 
@@ -760,7 +1135,8 @@ ssize_t CNFSFile::Read(void *lpBuf, size_t uiBufSize)
 
   lock.unlock(); //no need to keep the connection lock after that
 
-  gNfsConnection.resetKeepAlive(m_exportPath, m_pFileHandle);//triggers keep alive timer reset for this filehandle
+  gNfsConnection.resetKeepAlive(m_exportPath, m_pNfsContext,
+                                m_pFileHandle); // triggers keep alive timer reset for this filehandle
 
   //something went wrong ...
   if (numberOfBytesRead < 0)
@@ -770,8 +1146,105 @@ ssize_t CNFSFile::Read(void *lpBuf, size_t uiBufSize)
   return numberOfBytesRead;
 }
 
+ssize_t CNFSFile::Read(void* lpBuf,
+                       size_t uiBufSize,
+                       const SourceOperationIdentity& operation,
+                       FileOperationResult& result)
+{
+  if (!operation.generation.IsCurrent())
+  {
+    SetOperationResult(result, operation, {FileOperationStatusCode::STALE, 0, 0});
+    return -1;
+  }
+  if (m_transportCancellation && m_transportCancellation->IsCancelled())
+  {
+    SetOperationResult(result, operation, {FileOperationStatusCode::CANCELLED, 0, 0});
+    return -1;
+  }
+
+#if !defined(TARGET_WINDOWS)
+  if (m_privateContext)
+  {
+    if (!EnsurePrivateContext())
+    {
+      const auto status = m_transportCancellation && m_transportCancellation->IsCancelled()
+                              ? FileOperationStatusCode::CANCELLED
+                              : FileOperationStatusCode::TERMINAL_TRANSPORT_FAILURE;
+      SetOperationResult(result, operation, {status, -EIO, 0});
+      return -1;
+    }
+
+    std::unique_lock lock(gNfsConnection);
+    if (!m_pNfsContext || !m_pFileHandle ||
+        (m_transportCancellation && m_transportCancellation->IsCancelled()))
+    {
+      SetOperationResult(result, operation, {FileOperationStatusCode::CANCELLED, -EINTR, 0});
+      return -1;
+    }
+
+    AsyncCompletion completion;
+    std::vector<uint8_t> operationBuffer;
+    const uint64_t offset = m_nextReadOffset;
+    const ssize_t bytes = ExecuteAsyncRead(lpBuf, uiBufSize, offset, operation, completion,
+                                           operationBuffer);
+    const auto status = !operation.generation.IsCurrent()
+                            ? FileOperationStatusCode::STALE
+                            : ((m_transportCancellation && m_transportCancellation->IsCancelled())
+                                   ? FileOperationStatusCode::CANCELLED
+                                   : (bytes > 0
+                                          ? FileOperationStatusCode::SUCCESS
+                                          : (bytes == 0 ? FileOperationStatusCode::END_OF_INPUT
+                                                        : FileOperationStatusCode::TERMINAL_TRANSPORT_FAILURE)));
+    if (status == FileOperationStatusCode::SUCCESS)
+      m_nextReadOffset += static_cast<uint64_t>(bytes);
+    SetOperationResult(result, operation,
+                       {status, bytes < 0 ? completion.status : 0, 0});
+    if (status == FileOperationStatusCode::SUCCESS ||
+        status == FileOperationStatusCode::END_OF_INPUT)
+      gNfsConnection.resetKeepAlive(m_exportPath, m_pNfsContext, m_pFileHandle);
+    return status == FileOperationStatusCode::SUCCESS
+               ? bytes
+               : (status == FileOperationStatusCode::END_OF_INPUT ? 0 : -1);
+  }
+#endif
+
+  const ssize_t bytes = Read(lpBuf, uiBufSize);
+  const auto status = !operation.generation.IsCurrent()
+                          ? FileOperationStatusCode::STALE
+                          : (m_transportCancellation && m_transportCancellation->IsCancelled()
+                                 ? FileOperationStatusCode::CANCELLED
+                                 : (bytes > 0
+                                        ? FileOperationStatusCode::SUCCESS
+                                        : (bytes == 0 ? FileOperationStatusCode::END_OF_INPUT
+                                                      : FileOperationStatusCode::TERMINAL_TRANSPORT_FAILURE)));
+  SetOperationResult(result, operation, {status, bytes < 0 ? static_cast<int>(bytes) : 0, 0});
+  return operation.generation.IsCurrent() && status == FileOperationStatusCode::SUCCESS ? bytes
+                                                                                          : (status == FileOperationStatusCode::END_OF_INPUT ? 0 : -1);
+}
+
 int64_t CNFSFile::Seek(int64_t iFilePosition, int iWhence)
 {
+#if !defined(TARGET_WINDOWS)
+  if (m_privateContext)
+  {
+    if (!EnsurePrivateContext())
+      return -1;
+
+    std::unique_lock lock(gNfsConnection);
+    if (m_pFileHandle == nullptr || m_pNfsContext == nullptr)
+      return -1;
+
+    uint64_t offset = 0;
+    const int ret = nfs_lseek(m_pNfsContext, m_pFileHandle, iFilePosition, iWhence, &offset);
+    if (ret < 0)
+      return -1;
+    m_nextReadOffset = offset;
+    lock.unlock();
+    gNfsConnection.resetKeepAlive(m_exportPath, m_pNfsContext, m_pFileHandle);
+    return static_cast<int64_t>(offset);
+  }
+#endif
+
   int ret = 0;
   uint64_t offset = 0;
 
@@ -787,6 +1260,73 @@ int64_t CNFSFile::Seek(int64_t iFilePosition, int iWhence)
     return -1;
   }
   return (int64_t)offset;
+}
+
+int64_t CNFSFile::Seek(int64_t iFilePosition,
+                       int iWhence,
+                       const SourceOperationIdentity& operation,
+                       FileOperationResult& result)
+{
+  if (!operation.generation.IsCurrent())
+  {
+    SetOperationResult(result, operation, {FileOperationStatusCode::STALE, 0, 0});
+    return -1;
+  }
+  if (m_transportCancellation && m_transportCancellation->IsCancelled())
+  {
+    SetOperationResult(result, operation, {FileOperationStatusCode::CANCELLED, 0, 0});
+    return -1;
+  }
+
+#if !defined(TARGET_WINDOWS)
+  if (m_privateContext)
+  {
+    if (!EnsurePrivateContext())
+    {
+      const auto status = m_transportCancellation && m_transportCancellation->IsCancelled()
+                              ? FileOperationStatusCode::CANCELLED
+                              : FileOperationStatusCode::TERMINAL_TRANSPORT_FAILURE;
+      SetOperationResult(result, operation, {status, -EIO, 0});
+      return -1;
+    }
+
+    std::unique_lock lock(gNfsConnection);
+    if (!m_pNfsContext || !m_pFileHandle ||
+        (m_transportCancellation && m_transportCancellation->IsCancelled()))
+    {
+      SetOperationResult(result, operation, {FileOperationStatusCode::CANCELLED, -EINTR, 0});
+      return -1;
+    }
+
+    AsyncCompletion completion;
+    const bool completed = ExecuteAsyncSeek(iFilePosition, iWhence, operation, completion);
+    const int64_t position = static_cast<int64_t>(completion.position);
+    const bool exact = completed && (iWhence != SEEK_SET || position == iFilePosition);
+    const auto status = !operation.generation.IsCurrent()
+                            ? FileOperationStatusCode::STALE
+                            : ((m_transportCancellation && m_transportCancellation->IsCancelled())
+                                   ? FileOperationStatusCode::CANCELLED
+                                   : (exact ? FileOperationStatusCode::SUCCESS
+                                            : FileOperationStatusCode::TERMINAL_TRANSPORT_FAILURE));
+    if (status == FileOperationStatusCode::SUCCESS)
+      m_nextReadOffset = static_cast<uint64_t>(position);
+    SetOperationResult(result, operation,
+                       {status, status == FileOperationStatusCode::SUCCESS ? 0 : completion.status, 0});
+    if (status == FileOperationStatusCode::SUCCESS)
+      gNfsConnection.resetKeepAlive(m_exportPath, m_pNfsContext, m_pFileHandle);
+    return status == FileOperationStatusCode::SUCCESS ? position : -1;
+  }
+#endif
+
+  const int64_t position = Seek(iFilePosition, iWhence);
+  const auto status = !operation.generation.IsCurrent()
+                          ? FileOperationStatusCode::STALE
+                          : (m_transportCancellation && m_transportCancellation->IsCancelled()
+                                 ? FileOperationStatusCode::CANCELLED
+                                 : (position == iFilePosition ? FileOperationStatusCode::SUCCESS
+                                                               : FileOperationStatusCode::TERMINAL_TRANSPORT_FAILURE));
+  SetOperationResult(result, operation, {status, position < 0 ? static_cast<int>(position) : 0, 0});
+  return operation.generation.IsCurrent() && status == FileOperationStatusCode::SUCCESS ? position : -1;
 }
 
 int CNFSFile::Truncate(int64_t iSize)
@@ -807,9 +1347,56 @@ int CNFSFile::Truncate(int64_t iSize)
   return ret;
 }
 
+void CNFSFile::RetirePrivateContext()
+{
+#if !defined(TARGET_WINDOWS)
+  if (!m_privateContext)
+    return;
+
+  if (m_pFileHandle)
+    gNfsConnection.removeFromKeepAliveList(m_pFileHandle);
+
+  if (m_pFileHandle && m_pNfsContext && m_privateContextUsable)
+  {
+    if (nfs_close(m_pNfsContext, m_pFileHandle) < 0)
+    {
+      CLog::Log(LOGDEBUG, "NFS: private stream close after operation retirement failed ({})",
+                nfs_get_error(m_pNfsContext));
+    }
+  }
+
+  if (m_pNfsContext)
+    nfs_destroy_context(m_pNfsContext);
+  m_pFileHandle = nullptr;
+  m_pNfsContext = nullptr;
+  m_privateContextUsable = false;
+#endif
+}
+
 void CNFSFile::Close()
 {
+  // FileCache normally joins its worker before closing the source. Keep the
+  // direct CNFSFile lifecycle safe as well: an outstanding private async
+  // request must be cancelled before Close waits for the owner lock.
+#if !defined(TARGET_WINDOWS)
+  if (m_privateContext && m_privateContextUsable)
+    RequestCancel();
+#endif
+
   std::unique_lock lock(gNfsConnection);
+
+#if !defined(TARGET_WINDOWS)
+  if (m_privateContext)
+  {
+    CLog::Log(LOGDEBUG, "CNFSFile::Close retiring private file {}", m_url.GetFileName());
+    RetirePrivateContext();
+    m_privateContext = false;
+    m_fileSize = 0;
+    m_exportPath.clear();
+    m_nextReadOffset = 0;
+    return;
+  }
+#endif
 
   if (m_pFileHandle != NULL && m_pNfsContext != NULL)
   {
@@ -830,6 +1417,26 @@ void CNFSFile::Close()
     m_fileSize = 0;
     m_exportPath.clear();
   }
+}
+
+void CNFSFile::SetTransportCancellation(
+    const std::shared_ptr<CTransportCancellation>& cancellation)
+{
+  m_transportCancellation = cancellation ? cancellation : std::make_shared<CTransportCancellation>();
+}
+
+void CNFSFile::RequestCancel()
+{
+  if (m_transportCancellation)
+    m_transportCancellation->Cancel();
+
+#if !defined(TARGET_WINDOWS)
+  if (m_wakePipe[1] >= 0)
+  {
+    const char signal = 1;
+    static_cast<void>(write(m_wakePipe[1], &signal, sizeof(signal)));
+  }
+#endif
 }
 
 //this was a bitch!

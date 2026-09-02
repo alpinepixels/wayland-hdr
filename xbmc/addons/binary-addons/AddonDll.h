@@ -10,6 +10,7 @@
 
 #include "addons/Addon.h"
 #include "addons/kodi-dev-kit/include/kodi/c-api/addon_base.h"
+#include "addons/kodi-dev-kit/include/kodi/c-api/addon-instance/vfs_operations.h"
 
 #include <map>
 #include <memory>
@@ -83,6 +84,9 @@ public:
    * Otherwise use @ref CAddonInfo::DependencyMinVersion(...)
    */
   CAddonVersion GetTypeMinVersionDll(int type) const;
+
+  const KodiToAddonFuncTable_VFSOperations_V1* GetVFSOperations(
+      uint32_t requestedVersion) const;
 
   /*!
    * @brief Function to create a addon instance class

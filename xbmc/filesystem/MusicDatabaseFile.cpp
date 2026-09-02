@@ -54,6 +54,18 @@ bool CMusicDatabaseFile::Open(const CURL& url)
   return m_file.Open(TranslateUrl(url));
 }
 
+bool CMusicDatabaseFile::Open(const CURL& url, const CSourceGeneration::Token& generation)
+{
+  return m_file.Open(CURL(TranslateUrl(url)), generation);
+}
+
+bool CMusicDatabaseFile::Open(const CURL& url,
+                              const SourceOperationIdentity& operation,
+                              FileOperationResult& result)
+{
+  return m_file.Open(CURL(TranslateUrl(url)), operation, result);
+}
+
 bool CMusicDatabaseFile::Exists(const CURL& url)
 {
   return !TranslateUrl(url).empty();
@@ -69,9 +81,50 @@ ssize_t CMusicDatabaseFile::Read(void* lpBuf, size_t uiBufSize)
   return m_file.Read(lpBuf, uiBufSize);
 }
 
+ssize_t CMusicDatabaseFile::Read(void* lpBuf,
+                                 size_t uiBufSize,
+                                 const CSourceGeneration::Token& generation)
+{
+  return m_file.Read(lpBuf, uiBufSize, generation);
+}
+
+ssize_t CMusicDatabaseFile::Read(void* lpBuf,
+                                 size_t uiBufSize,
+                                 const SourceOperationIdentity& operation,
+                                 FileOperationResult& result)
+{
+  return m_file.Read(lpBuf, uiBufSize, operation, result);
+}
+
 int64_t CMusicDatabaseFile::Seek(int64_t iFilePosition, int iWhence /*=SEEK_SET*/)
 {
   return m_file.Seek(iFilePosition, iWhence);
+}
+
+int64_t CMusicDatabaseFile::Seek(int64_t iFilePosition,
+                                 int iWhence,
+                                 const CSourceGeneration::Token& generation)
+{
+  return m_file.Seek(iFilePosition, iWhence, generation);
+}
+
+int64_t CMusicDatabaseFile::Seek(int64_t iFilePosition,
+                                 int iWhence,
+                                 const SourceOperationIdentity& operation,
+                                 FileOperationResult& result)
+{
+  return m_file.Seek(iFilePosition, iWhence, operation, result);
+}
+
+void CMusicDatabaseFile::SetTransportCancellation(
+    const std::shared_ptr<CTransportCancellation>& cancellation)
+{
+  m_file.SetTransportCancellation(cancellation);
+}
+
+void CMusicDatabaseFile::RequestCancel()
+{
+  m_file.RequestCancel();
 }
 
 void CMusicDatabaseFile::Close()
@@ -88,4 +141,3 @@ int64_t CMusicDatabaseFile::GetLength()
 {
   return m_file.GetLength();
 }
-

@@ -18,6 +18,7 @@
 #include "Util.h"
 #include "commons/Exception.h"
 #include "filesystem/SpecialProtocol.h"
+#include "filesystem/TransportCancellation.h"
 #include "network/DNSNameCache.h"
 #include "settings/AdvancedSettings.h"
 #include "settings/Settings.h"
@@ -296,9 +297,8 @@ void xb_smbc_auth(
 {
 }
 
-// This flag protects against an old Samba bug where smbc_set_context()
-// returns an already freed pointer on subsequent inits. It is still
-// needed on some current Samba 4.0 installations.
+// Track whether initialization has completed so an existing SMB configuration
+// directory is accepted only during the first initialization.
 bool CSMB::IsFirstInit = true;
 
 CSMB::CSMB()
@@ -449,14 +449,6 @@ void CSMB::Init()
       }
     }
 
-    // reads smb.conf so this MUST be after we create smb.conf
-    // multiple smbc_init calls are ignored by libsmbclient.
-    // note: this is important as it initializes the smb old
-    // interface compatibility. Samba 3.4.0 or higher has the new interface.
-    // smbc_init is deprecated but still required for the old-interface
-    // compatibility used by smbc_set_context / smbc_free_context.
-    smbc_init(xb_smbc_auth, 0);
-
     // setup our context
     m_context = smbc_new_context();
     if (!m_context)
@@ -492,17 +484,8 @@ void CSMB::Init()
     // initialize samba and do some hacking into the settings
     if (smbc_init_context(m_context))
     {
-      // setup context using the smb old interface compatibility
-      SMBCCTX* old_context = smbc_set_context(m_context);
-
-      // There is a bug in old Samba versions where smbc_set_context may
-      // return an already freed pointer on subsequent inits.  IsFirstInit
-      // guarantees we only free the very first compatibility context once.
-      if (old_context && IsFirstInit)
-      {
-        smbc_free_context(old_context, 1);
-        IsFirstInit = false;
-      }
+      smbc_set_context(m_context);
+      IsFirstInit = false;
 
       // Cache the remove_unused_server function pointer.
       g_removeUnusedFn = smbc_getFunctionRemoveUnusedServer(m_context);
@@ -634,7 +617,7 @@ CSMBFile::CSMBFile()
   smb.Init();
   m_fd = -1;
   smb.AddActiveConnection();
-  m_allowRetry = true;
+  m_transportCancellation = std::make_shared<CTransportCancellation>();
 }
 
 CSMBFile::~CSMBFile()
@@ -711,6 +694,25 @@ bool CSMBFile::Open(const CURL& url)
   }
   // We've successfully opened the file!
   return true;
+}
+
+bool CSMBFile::Open(const CURL& url,
+                    const SourceOperationIdentity& operation,
+                    FileOperationResult& result)
+{
+  if (!operation.generation.IsCurrent())
+  {
+    SetOperationResult(result, operation, {FileOperationStatusCode::STALE, 0, 0});
+    return false;
+  }
+
+  const bool opened = Open(url);
+  const auto status = !operation.generation.IsCurrent()
+                          ? FileOperationStatusCode::STALE
+                          : (opened ? FileOperationStatusCode::SUCCESS
+                                    : FileOperationStatusCode::TERMINAL_TRANSPORT_FAILURE);
+  SetOperationResult(result, operation, {status, 0, 0});
+  return opened && operation.generation.IsCurrent();
 }
 
 int CSMBFile::OpenFile(const CURL& url, std::string& strAuth)
@@ -828,18 +830,45 @@ ssize_t CSMBFile::Read(void* lpBuf, size_t uiBufSize)
 
   ssize_t bytesRead = smbc_read(m_fd, lpBuf, (int)uiBufSize);
 
-  if (m_allowRetry && bytesRead < 0 && errno == EINVAL)
-  {
-    CLog::Log(LOGERROR, "{} - Error( {}, {}, {} ) - Retrying", __FUNCTION__, bytesRead, errno,
-              strerror(errno));
-    bytesRead = smbc_read(m_fd, lpBuf, (int)uiBufSize);
-  }
-
   if (bytesRead < 0)
     CLog::Log(LOGERROR, "{} - Error( {}, {}, {} )", __FUNCTION__, bytesRead, errno,
               strerror(errno));
 
   return bytesRead;
+}
+
+ssize_t CSMBFile::Read(void* lpBuf,
+                       size_t uiBufSize,
+                       const SourceOperationIdentity& operation,
+                       FileOperationResult& result)
+{
+  if (!operation.generation.IsCurrent())
+  {
+    SetOperationResult(result, operation, {FileOperationStatusCode::STALE, 0, 0});
+    return -1;
+  }
+  if (m_transportCancellation && m_transportCancellation->IsCancelled())
+  {
+    SetOperationResult(result, operation, {FileOperationStatusCode::CANCELLED, 0, 0});
+    return -1;
+  }
+
+  const ssize_t bytes = Read(lpBuf, uiBufSize);
+  const int error = bytes < 0 ? errno : 0;
+  const auto status = !operation.generation.IsCurrent()
+                          ? FileOperationStatusCode::STALE
+                          : (m_transportCancellation && m_transportCancellation->IsCancelled()
+                                 ? FileOperationStatusCode::CANCELLED
+                                 : (bytes > 0
+                                        ? FileOperationStatusCode::SUCCESS
+                                        : (bytes == 0
+                                               ? FileOperationStatusCode::END_OF_INPUT
+                                               : (error == EINVAL
+                                                      ? FileOperationStatusCode::RETRYABLE_TRANSPORT_FAILURE
+                                                      : FileOperationStatusCode::TERMINAL_TRANSPORT_FAILURE))));
+  SetOperationResult(result, operation, {status, error, 0});
+  return operation.generation.IsCurrent() && status != FileOperationStatusCode::CANCELLED ? bytes
+                                                                                            : -1;
 }
 
 int64_t CSMBFile::Seek(int64_t iFilePosition, int iWhence)
@@ -860,6 +889,36 @@ int64_t CSMBFile::Seek(int64_t iFilePosition, int iWhence)
   }
 
   return pos;
+}
+
+int64_t CSMBFile::Seek(int64_t iFilePosition,
+                       int iWhence,
+                       const SourceOperationIdentity& operation,
+                       FileOperationResult& result)
+{
+  if (!operation.generation.IsCurrent())
+  {
+    SetOperationResult(result, operation, {FileOperationStatusCode::STALE, 0, 0});
+    return -1;
+  }
+  if (m_transportCancellation && m_transportCancellation->IsCancelled())
+  {
+    SetOperationResult(result, operation, {FileOperationStatusCode::CANCELLED, 0, 0});
+    return -1;
+  }
+
+  const int64_t position = Seek(iFilePosition, iWhence);
+  const int error = position < 0 ? errno : 0;
+  const auto status = !operation.generation.IsCurrent()
+                          ? FileOperationStatusCode::STALE
+                          : (m_transportCancellation && m_transportCancellation->IsCancelled()
+                                 ? FileOperationStatusCode::CANCELLED
+                                 : (position == iFilePosition
+                                        ? FileOperationStatusCode::SUCCESS
+                                        : FileOperationStatusCode::TERMINAL_TRANSPORT_FAILURE));
+  SetOperationResult(result, operation, {status, error, 0});
+  return operation.generation.IsCurrent() && status == FileOperationStatusCode::SUCCESS ? position
+                                                                                          : -1;
 }
 
 void CSMBFile::Close()
@@ -983,12 +1042,21 @@ int CSMBFile::IoControl(IOControl request, void* param)
     return 1;
 
   if (request == IOControl::SET_RETRY)
-  {
-    m_allowRetry = *(bool*)param;
-    return 0;
-  }
+    return 0; // compatibility; FileCache owns source retry policy
 
   return -1;
+}
+
+void CSMBFile::SetTransportCancellation(
+    const std::shared_ptr<CTransportCancellation>& cancellation)
+{
+  m_transportCancellation = cancellation ? cancellation : std::make_shared<CTransportCancellation>();
+}
+
+void CSMBFile::RequestCancel()
+{
+  if (m_transportCancellation)
+    m_transportCancellation->Cancel();
 }
 
 int CSMBFile::GetChunkSize()

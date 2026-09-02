@@ -39,6 +39,18 @@ bool CImageFile::Open(const CURL& url)
   return false;
 }
 
+bool CImageFile::Open(const CURL& url, const CSourceGeneration::Token& generation)
+{
+  return m_file.Open(url, generation);
+}
+
+bool CImageFile::Open(const CURL& url,
+                      const SourceOperationIdentity& operation,
+                      FileOperationResult& result)
+{
+  return m_file.Open(url, operation, result);
+}
+
 bool CImageFile::Exists(const CURL& url)
 {
   bool needsRecaching = false;
@@ -82,9 +94,50 @@ ssize_t CImageFile::Read(void* lpBuf, size_t uiBufSize)
   return m_file.Read(lpBuf, uiBufSize);
 }
 
+ssize_t CImageFile::Read(void* lpBuf,
+                         size_t uiBufSize,
+                         const CSourceGeneration::Token& generation)
+{
+  return m_file.Read(lpBuf, uiBufSize, generation);
+}
+
+ssize_t CImageFile::Read(void* lpBuf,
+                         size_t uiBufSize,
+                         const SourceOperationIdentity& operation,
+                         FileOperationResult& result)
+{
+  return m_file.Read(lpBuf, uiBufSize, operation, result);
+}
+
 int64_t CImageFile::Seek(int64_t iFilePosition, int iWhence /*=SEEK_SET*/)
 {
   return m_file.Seek(iFilePosition, iWhence);
+}
+
+int64_t CImageFile::Seek(int64_t iFilePosition,
+                         int iWhence,
+                         const CSourceGeneration::Token& generation)
+{
+  return m_file.Seek(iFilePosition, iWhence, generation);
+}
+
+int64_t CImageFile::Seek(int64_t iFilePosition,
+                         int iWhence,
+                         const SourceOperationIdentity& operation,
+                         FileOperationResult& result)
+{
+  return m_file.Seek(iFilePosition, iWhence, operation, result);
+}
+
+void CImageFile::SetTransportCancellation(
+    const std::shared_ptr<CTransportCancellation>& cancellation)
+{
+  m_file.SetTransportCancellation(cancellation);
+}
+
+void CImageFile::RequestCancel()
+{
+  m_file.RequestCancel();
 }
 
 void CImageFile::Close()

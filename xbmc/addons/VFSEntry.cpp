@@ -204,6 +204,227 @@ class CVFSURLWrapper
     std::vector<std::string> m_strings;
 };
 
+namespace
+{
+uint32_t ToVfsOperationKind(const XFILE::SourceOperationKind kind)
+{
+  switch (kind)
+  {
+    case XFILE::SourceOperationKind::OPEN:
+      return VFS_OPERATION_OPEN;
+    case XFILE::SourceOperationKind::READ:
+      return VFS_OPERATION_READ;
+    case XFILE::SourceOperationKind::SEEK:
+      return VFS_OPERATION_SEEK;
+    case XFILE::SourceOperationKind::RETRY:
+    case XFILE::SourceOperationKind::CLOSE:
+    default:
+      return VFS_OPERATION_UNKNOWN;
+  }
+}
+
+XFILE::FileOperationStatusCode ToFileStatusCode(int32_t classification)
+{
+  switch (classification)
+  {
+    case VFS_RESULT_SUCCESS:
+      return XFILE::FileOperationStatusCode::SUCCESS;
+    case VFS_RESULT_END_OF_INPUT:
+      return XFILE::FileOperationStatusCode::END_OF_INPUT;
+    case VFS_RESULT_CANCELLED:
+      return XFILE::FileOperationStatusCode::CANCELLED;
+    case VFS_RESULT_STALE:
+      return XFILE::FileOperationStatusCode::STALE;
+    case VFS_RESULT_RETRYABLE_TRANSPORT_FAILURE:
+      return XFILE::FileOperationStatusCode::RETRYABLE_TRANSPORT_FAILURE;
+    case VFS_RESULT_TERMINAL_TRANSPORT_FAILURE:
+      return XFILE::FileOperationStatusCode::TERMINAL_TRANSPORT_FAILURE;
+    case VFS_RESULT_UNKNOWN:
+    default:
+      return XFILE::FileOperationStatusCode::UNKNOWN;
+  }
+}
+
+bool IsPhysicalOperation(const XFILE::SourceOperationKind kind) noexcept
+{
+  return kind == XFILE::SourceOperationKind::OPEN || kind == XFILE::SourceOperationKind::READ ||
+         kind == XFILE::SourceOperationKind::SEEK;
+}
+} // unnamed namespace
+
+VFS_OPERATION_ID ADDON::CVFSOperationExtension::ToVfsOperation(
+    const XFILE::SourceOperationIdentity& operation) noexcept
+{
+  return {sizeof(VFS_OPERATION_ID), KODI_VFS_OPERATIONS_ABI_VERSION,
+          operation.generation.Value(), operation.sequence, operation.parent,
+          ToVfsOperationKind(operation.kind), 0};
+}
+
+bool ADDON::CVFSOperationExtension::IsResultValid(
+    const VFS_OPERATION_RESULT& result,
+    const VFS_OPERATION_ID& operation) noexcept
+{
+  return result.size >= sizeof(VFS_OPERATION_RESULT) &&
+         result.version == KODI_VFS_OPERATIONS_ABI_VERSION &&
+         result.operation.size >= sizeof(VFS_OPERATION_ID) &&
+         result.operation.version == KODI_VFS_OPERATIONS_ABI_VERSION &&
+         result.operation.generation == operation.generation &&
+         result.operation.sequence == operation.sequence &&
+         result.operation.parent == operation.parent &&
+         result.operation.kind == operation.kind;
+}
+
+XFILE::FileOperationStatus ADDON::CVFSOperationExtension::ToFileStatus(
+    const VFS_OPERATION_RESULT& result) noexcept
+{
+  return {ToFileStatusCode(result.classification), result.native_error,
+          static_cast<long>(result.protocol_status)};
+}
+
+bool ADDON::CVFSOperationExtension::Open(
+    const CURL& url,
+    const XFILE::SourceOperationIdentity& operation,
+    XFILE::FileOperationResult& result,
+    VFS_FILE_HANDLE& context) const
+{
+  if (!IsPhysicalOperation(operation.kind))
+  {
+    SetOperationResult(result, operation,
+                       {XFILE::FileOperationStatusCode::TERMINAL_TRANSPORT_FAILURE, 0, 0});
+    context = nullptr;
+    return false;
+  }
+
+  const VFS_OPERATION_ID vfsOperation = ToVfsOperation(operation);
+  VFS_OPERATION_RESULT vfsResult{};
+  vfsResult.size = sizeof(vfsResult);
+  vfsResult.version = KODI_VFS_OPERATIONS_ABI_VERSION;
+  vfsResult.operation = vfsOperation;
+  context = nullptr;
+
+  CVFSURLWrapper urlWrapper(url);
+  const auto callResult = m_table->open_operation(
+      m_instance, &urlWrapper.GetURL(), &vfsOperation, &context, &vfsResult);
+  if (callResult != VFS_OPERATION_CALL_OK || !IsResultValid(vfsResult, vfsOperation))
+  {
+    SetOperationResult(result, operation,
+                       {XFILE::FileOperationStatusCode::TERMINAL_TRANSPORT_FAILURE,
+                        static_cast<int>(callResult), 0});
+    return false;
+  }
+
+  SetOperationResult(result, operation, ToFileStatus(vfsResult));
+  if (result.status.code != XFILE::FileOperationStatusCode::SUCCESS || !context ||
+      vfsResult.value != 0)
+  {
+    if (result.status.code == XFILE::FileOperationStatusCode::SUCCESS)
+      result.status.code = XFILE::FileOperationStatusCode::TERMINAL_TRANSPORT_FAILURE;
+    context = nullptr;
+    return false;
+  }
+  return true;
+}
+
+ssize_t ADDON::CVFSOperationExtension::Read(
+    VFS_FILE_HANDLE context,
+    void* buffer,
+    size_t bufferSize,
+    const XFILE::SourceOperationIdentity& operation,
+    XFILE::FileOperationResult& result) const
+{
+  if (!IsPhysicalOperation(operation.kind))
+  {
+    SetOperationResult(result, operation,
+                       {XFILE::FileOperationStatusCode::TERMINAL_TRANSPORT_FAILURE, 0, 0});
+    return -1;
+  }
+
+  const VFS_OPERATION_ID vfsOperation = ToVfsOperation(operation);
+  VFS_OPERATION_RESULT vfsResult{};
+  vfsResult.size = sizeof(vfsResult);
+  vfsResult.version = KODI_VFS_OPERATIONS_ABI_VERSION;
+  vfsResult.operation = vfsOperation;
+
+  const auto callResult = m_table->read_operation(
+      m_instance, context, static_cast<uint8_t*>(buffer), bufferSize, &vfsOperation, &vfsResult);
+  if (callResult != VFS_OPERATION_CALL_OK || !IsResultValid(vfsResult, vfsOperation))
+  {
+    SetOperationResult(result, operation,
+                       {XFILE::FileOperationStatusCode::TERMINAL_TRANSPORT_FAILURE,
+                        static_cast<int>(callResult), 0});
+    return -1;
+  }
+
+  SetOperationResult(result, operation, ToFileStatus(vfsResult));
+  if (result.status.code == XFILE::FileOperationStatusCode::SUCCESS)
+  {
+    if (vfsResult.value < 0 || static_cast<uint64_t>(vfsResult.value) > bufferSize)
+    {
+      result.status.code = XFILE::FileOperationStatusCode::TERMINAL_TRANSPORT_FAILURE;
+      return -1;
+    }
+    return static_cast<ssize_t>(vfsResult.value);
+  }
+  return result.status.code == XFILE::FileOperationStatusCode::END_OF_INPUT ? 0 : -1;
+}
+
+int64_t ADDON::CVFSOperationExtension::Seek(
+    VFS_FILE_HANDLE context,
+    int64_t position,
+    int whence,
+    const XFILE::SourceOperationIdentity& operation,
+    XFILE::FileOperationResult& result) const
+{
+  if (!IsPhysicalOperation(operation.kind))
+  {
+    SetOperationResult(result, operation,
+                       {XFILE::FileOperationStatusCode::TERMINAL_TRANSPORT_FAILURE, 0, 0});
+    return -1;
+  }
+
+  const VFS_OPERATION_ID vfsOperation = ToVfsOperation(operation);
+  VFS_OPERATION_RESULT vfsResult{};
+  vfsResult.size = sizeof(vfsResult);
+  vfsResult.version = KODI_VFS_OPERATIONS_ABI_VERSION;
+  vfsResult.operation = vfsOperation;
+  if (!HasField(m_table, offsetof(KodiToAddonFuncTable_VFSOperations_V1, seek_operation),
+                sizeof(m_table->seek_operation)) ||
+      !m_table->seek_operation)
+  {
+    SetOperationResult(result, operation,
+                       {XFILE::FileOperationStatusCode::TERMINAL_TRANSPORT_FAILURE, 0, 0});
+    return -1;
+  }
+
+  const auto callResult = m_table->seek_operation(
+      m_instance, context, position, whence, &vfsOperation, &vfsResult);
+  if (callResult != VFS_OPERATION_CALL_OK || !IsResultValid(vfsResult, vfsOperation))
+  {
+    SetOperationResult(result, operation,
+                       {XFILE::FileOperationStatusCode::TERMINAL_TRANSPORT_FAILURE,
+                        static_cast<int>(callResult), 0});
+    return -1;
+  }
+
+  SetOperationResult(result, operation, ToFileStatus(vfsResult));
+  return result.status.code == XFILE::FileOperationStatusCode::SUCCESS ? vfsResult.value : -1;
+}
+
+VFS_OPERATION_CANCEL_RESULT ADDON::CVFSOperationExtension::Cancel(
+    VFS_FILE_HANDLE context,
+    const XFILE::SourceOperationIdentity& operation) const
+{
+  if (!m_selected || !IsPhysicalOperation(operation.kind) ||
+      (m_capabilities.flags & VFS_CAP_CANCEL_REQUEST_SUPPORTED) == 0 ||
+      !HasField(m_table, offsetof(KodiToAddonFuncTable_VFSOperations_V1, request_cancel),
+                sizeof(m_table->request_cancel)) ||
+      !m_table->request_cancel)
+    return VFS_CANCEL_INVALID;
+
+  const VFS_OPERATION_ID vfsOperation = ToVfsOperation(operation);
+  return m_table->request_cancel(m_instance, context, &vfsOperation);
+}
+
 CVFSEntry::ProtocolInfo::ProtocolInfo(const AddonInfoPtr& addonInfo)
   : supportPath(addonInfo->Type(AddonType::VFS)->GetValue("@supportPath").asBoolean()),
     supportUsername(addonInfo->Type(AddonType::VFS)->GetValue("@supportUsername").asBoolean()),
@@ -239,6 +460,9 @@ CVFSEntry::CVFSEntry(const AddonInfoPtr& addonInfo)
   m_ifc.vfs->toKodi->kodiInstance = this;
   if (CreateInstance() != ADDON_STATUS_OK)
     CLog::Log(LOGFATAL, "CVFSEntry - Couldn't create instance on add-on '{}'", addonInfo->Name());
+
+  m_operationExtension = CVFSOperationExtension(
+      Addon()->GetVFSOperations(KODI_VFS_OPERATIONS_ABI_VERSION), m_ifc.vfs);
 }
 
 CVFSEntry::~CVFSEntry()
@@ -572,6 +796,47 @@ bool CVFSEntry::ContainsFiles(const CURL& url, CFileItemList& items) const
   return true;
 }
 
+bool CVFSEntry::Open(const CURL& url,
+                     const XFILE::SourceOperationIdentity& operation,
+                     XFILE::FileOperationResult& result,
+                     VFS_FILE_HANDLE& context) const
+{
+  if (!m_operationExtension.IsSelected())
+    return false;
+  return m_operationExtension.Open(url, operation, result, context);
+}
+
+ssize_t CVFSEntry::Read(VFS_FILE_HANDLE context,
+                        void* buffer,
+                        size_t bufferSize,
+                        const XFILE::SourceOperationIdentity& operation,
+                        XFILE::FileOperationResult& result) const
+{
+  if (!m_operationExtension.IsSelected())
+    return -1;
+  return m_operationExtension.Read(context, buffer, bufferSize, operation, result);
+}
+
+int64_t CVFSEntry::Seek(VFS_FILE_HANDLE context,
+                        int64_t position,
+                        int whence,
+                        const XFILE::SourceOperationIdentity& operation,
+                        XFILE::FileOperationResult& result) const
+{
+  if (!m_operationExtension.IsSelected())
+    return -1;
+  return m_operationExtension.Seek(context, position, whence, operation, result);
+}
+
+VFS_OPERATION_CANCEL_RESULT CVFSEntry::RequestCancel(
+    VFS_FILE_HANDLE context,
+    const XFILE::SourceOperationIdentity& operation) const
+{
+  if (!m_operationExtension.IsSelected())
+    return VFS_CANCEL_INVALID;
+  return m_operationExtension.Cancel(context, operation);
+}
+
 CVFSEntryIFileWrapper::CVFSEntryIFileWrapper(VFSEntryPtr ptr) : m_addon(std::move(ptr))
 {
 }
@@ -583,14 +848,34 @@ CVFSEntryIFileWrapper::~CVFSEntryIFileWrapper()
 
 bool CVFSEntryIFileWrapper::Open(const CURL& url)
 {
-  m_context = m_addon->Open(url);
-  return m_context != nullptr;
+  return m_operationLifetime.SetContext(m_addon->Open(url)) != nullptr;
+}
+
+bool CVFSEntryIFileWrapper::Open(const CURL& url,
+                                 const XFILE::SourceOperationIdentity& operation,
+                                 XFILE::FileOperationResult& result)
+{
+  if (!m_addon->HasOperationExtension())
+    return IFile::Open(url, operation, result);
+
+  if (!BeginOperation(operation))
+  {
+    SetOperationResult(result, operation,
+                       {XFILE::FileOperationStatusCode::TERMINAL_TRANSPORT_FAILURE, 0, 0});
+    return false;
+  }
+
+  VFS_FILE_HANDLE context = nullptr;
+  const bool opened = m_addon->Open(url, operation, result, context);
+  if (opened)
+    m_operationLifetime.SetContext(context);
+  EndOperation(operation);
+  return opened;
 }
 
 bool CVFSEntryIFileWrapper::OpenForWrite(const CURL& url, bool bOverWrite)
 {
-  m_context = m_addon->OpenForWrite(url, bOverWrite);
-  return m_context != nullptr;
+  return m_operationLifetime.SetContext(m_addon->OpenForWrite(url, bOverWrite)) != nullptr;
 }
 
 bool CVFSEntryIFileWrapper::Exists(const CURL& url)
@@ -605,72 +890,159 @@ int CVFSEntryIFileWrapper::Stat(const CURL& url, struct __stat64* buffer)
 
 int CVFSEntryIFileWrapper::Truncate(int64_t size)
 {
-  return m_addon->Truncate(m_context, size);
+  return m_addon->Truncate(m_operationLifetime.GetContext(), size);
 }
 
 ssize_t CVFSEntryIFileWrapper::Read(void* lpBuf, size_t uiBufSize)
 {
-  if (!m_context)
+  const auto context = m_operationLifetime.GetContext();
+  if (!context)
     return 0;
 
-  return m_addon->Read(m_context, lpBuf, uiBufSize);
+  return m_addon->Read(context, lpBuf, uiBufSize);
+}
+
+ssize_t CVFSEntryIFileWrapper::Read(void* lpBuf,
+                                    size_t uiBufSize,
+                                    const XFILE::SourceOperationIdentity& operation,
+                                    XFILE::FileOperationResult& result)
+{
+  if (!m_addon->HasOperationExtension())
+    return IFile::Read(lpBuf, uiBufSize, operation, result);
+
+  VFS_FILE_HANDLE context;
+  if (!BeginOperation(operation, context))
+  {
+    SetOperationResult(result, operation,
+                       {XFILE::FileOperationStatusCode::TERMINAL_TRANSPORT_FAILURE, 0, 0});
+    return -1;
+  }
+
+  const ssize_t bytes = m_addon->Read(context, lpBuf, uiBufSize, operation, result);
+  EndOperation(operation);
+  return bytes;
 }
 
 ssize_t CVFSEntryIFileWrapper::Write(const void* lpBuf, size_t uiBufSize)
 {
-  if (!m_context)
+  const auto context = m_operationLifetime.GetContext();
+  if (!context)
     return 0;
 
-  return m_addon->Write(m_context, lpBuf, uiBufSize);
+  return m_addon->Write(context, lpBuf, uiBufSize);
 }
 
 int64_t CVFSEntryIFileWrapper::Seek(int64_t iFilePosition, int whence)
 {
-  if (!m_context)
+  const auto context = m_operationLifetime.GetContext();
+  if (!context)
     return 0;
 
-  return m_addon->Seek(m_context, iFilePosition, whence);
+  return m_addon->Seek(context, iFilePosition, whence);
+}
+
+int64_t CVFSEntryIFileWrapper::Seek(
+    int64_t iFilePosition,
+    int whence,
+    const XFILE::SourceOperationIdentity& operation,
+    XFILE::FileOperationResult& result)
+{
+  if (!m_addon->HasOperationExtension())
+    return IFile::Seek(iFilePosition, whence, operation, result);
+
+  VFS_FILE_HANDLE context;
+  if (!BeginOperation(operation, context))
+  {
+    SetOperationResult(result, operation,
+                       {XFILE::FileOperationStatusCode::TERMINAL_TRANSPORT_FAILURE, 0, 0});
+    return -1;
+  }
+
+  const int64_t position = m_addon->Seek(
+      context, iFilePosition, whence, operation, result);
+  EndOperation(operation);
+  return position;
 }
 
 void CVFSEntryIFileWrapper::Close()
 {
-  if (m_context)
-  {
-    m_addon->Close(m_context);
-    m_context = nullptr;
-  }
+  VFS_FILE_HANDLE context = m_operationLifetime.TakeContext();
+  if (context)
+    m_addon->Close(context);
+}
+
+void CVFSEntryIFileWrapper::SetTransportCancellation(
+    const std::shared_ptr<XFILE::CTransportCancellation>& cancellation)
+{
+  // The operation ABI uses the exact active operation identity for cancellation.
+  // The legacy transport cancellation object is intentionally not exposed over
+  // the addon ABI.
+  static_cast<void>(cancellation);
+}
+
+void CVFSEntryIFileWrapper::RequestCancel()
+{
+  XFILE::SourceOperationIdentity operation;
+  VFS_FILE_HANDLE context = nullptr;
+  auto cancellation = m_operationLifetime.AcquireCancellation(operation, context);
+  if (!cancellation)
+    return;
+
+  m_addon->RequestCancel(context, operation);
+}
+
+bool CVFSEntryIFileWrapper::BeginOperation(const XFILE::SourceOperationIdentity& operation)
+{
+  return m_operationLifetime.BeginOpen(operation);
+}
+
+bool CVFSEntryIFileWrapper::BeginOperation(
+    const XFILE::SourceOperationIdentity& operation,
+    VFS_FILE_HANDLE& context)
+{
+  return m_operationLifetime.BeginFileOperation(operation, context);
+}
+
+void CVFSEntryIFileWrapper::EndOperation(
+    const XFILE::SourceOperationIdentity& operation)
+{
+  m_operationLifetime.End(operation);
 }
 
 int64_t CVFSEntryIFileWrapper::GetPosition()
 {
-  if (!m_context)
+  const auto context = m_operationLifetime.GetContext();
+  if (!context)
     return 0;
 
-  return m_addon->GetPosition(m_context);
+  return m_addon->GetPosition(context);
 }
 
 int CVFSEntryIFileWrapper::GetChunkSize()
 {
-  if (!m_context)
+  const auto context = m_operationLifetime.GetContext();
+  if (!context)
     return 0;
 
-  return m_addon->GetChunkSize(m_context);
+  return m_addon->GetChunkSize(context);
 }
 
 int64_t CVFSEntryIFileWrapper::GetLength()
 {
-  if (!m_context)
+  const auto context = m_operationLifetime.GetContext();
+  if (!context)
     return 0;
 
-  return m_addon->GetLength(m_context);
+  return m_addon->GetLength(context);
 }
 
 int CVFSEntryIFileWrapper::IoControl(XFILE::IOControl request, void* param)
 {
-  if (!m_context)
+  const auto context = m_operationLifetime.GetContext();
+  if (!context)
     return 0;
 
-  return m_addon->IoControl(m_context, request, param);
+  return m_addon->IoControl(context, request, param);
 }
 
 bool CVFSEntryIFileWrapper::Delete(const CURL& url)
@@ -766,4 +1138,3 @@ void CVFSEntryIDirectoryWrapper::RequireAuthentication2(const CURL& url)
 }
 
 } /*namespace ADDON*/
-

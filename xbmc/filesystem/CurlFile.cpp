@@ -159,6 +159,37 @@ static inline void* realloc_simple(void *ptr, size_t size)
 static constexpr int CURL_OFF = 0L;
 static constexpr int CURL_ON = 1L;
 
+static bool IsTransientCurlError(CURLcode result)
+{
+  return result == CURLE_OPERATION_TIMEDOUT || result == CURLE_PARTIAL_FILE ||
+         result == CURLE_COULDNT_CONNECT || result == CURLE_HTTP2_STREAM ||
+         result == CURLE_RECV_ERROR || result == CURLE_SEND_ERROR;
+}
+
+static CURLcode PerformWithTransientRetries(CURL_HANDLE* easyHandle,
+                                            const CURL& url,
+                                            const char* functionName)
+{
+  const int maxRetries =
+      CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_curlretries;
+
+  CURLcode result = CURLE_OK;
+  for (int attempt = 0; attempt <= maxRetries; ++attempt)
+  {
+    result = g_curlInterface.easy_perform(easyHandle);
+    if (!IsTransientCurlError(result) || attempt == maxRetries)
+      break;
+
+    CLog::Log(LOGWARNING, "CCurlFile::{} - <{}> Transient error {}({}), reconnect and retry {}",
+              functionName, url.GetRedacted(), g_curlInterface.easy_strerror(result), result,
+              attempt + 1);
+    g_curlInterface.easy_setopt(easyHandle, CURLOPT_FRESH_CONNECT, CURL_ON);
+  }
+
+  g_curlInterface.easy_setopt(easyHandle, CURLOPT_FRESH_CONNECT, CURL_OFF);
+  return result;
+}
+
 size_t CCurlFile::CReadState::HeaderCallback(void *ptr, size_t size, size_t nmemb)
 {
   std::string inString;
@@ -270,9 +301,9 @@ CCurlFile::CReadState::CReadState()
   m_bLastError = false;
   m_readBuffer = 0;
   m_isPaused = false;
-  m_bRetry = true;
   m_curlHeaderList = NULL;
   m_curlAliasList = NULL;
+  m_operationCancellation = std::make_shared<CTransportCancellation>();
 }
 
 void CCurlFile::CReadState::SetTransportCancellation(
@@ -281,15 +312,30 @@ void CCurlFile::CReadState::SetTransportCancellation(
   m_transportCancellation = cancellation;
 }
 
+void CCurlFile::CReadState::BeginOperation()
+{
+  m_operationCancellation->Reset();
+  m_bLastError = false;
+  m_bFirstLoop = true;
+}
+
+void CCurlFile::CReadState::CancelOperation()
+{
+  m_operationCancellation->Cancel();
+}
+
 bool CCurlFile::CReadState::IsTransportCancellationRequested() const noexcept
 {
-  return m_transportCancellation && m_transportCancellation->IsCancelled();
+  return (m_transportCancellation && m_transportCancellation->IsCancelled()) ||
+         m_operationCancellation->IsCancelled();
 }
 
 void CCurlFile::CReadState::Wake()
 {
+#if LIBCURL_VERSION_NUM >= 0x074400 // CURL_AT_LEAST_VERSION(7, 68, 0)
   if (m_multiHandle)
     g_curlInterface.multi_wakeup(m_multiHandle);
+#endif
 }
 
 CCurlFile::CReadState::~CReadState()
@@ -302,7 +348,23 @@ CCurlFile::CReadState::~CReadState()
 
 bool CCurlFile::CReadState::Seek(int64_t pos)
 {
-  if(pos == m_filePos)
+  FileOperationStatus status;
+  return Seek(pos, status);
+}
+
+bool CCurlFile::CReadState::Seek(int64_t pos, FileOperationStatus& status)
+{
+  status = {};
+  if (IsTransportCancellationRequested())
+  {
+    status.code = FileOperationStatusCode::CANCELLED;
+    return false;
+  }
+
+  // A failed transfer may have stopped at the requested byte position. That
+  // position is not a usable seek result: the next source operation must
+  // establish a fresh transport transaction.
+  if(pos == m_filePos && m_stillRunning)
     return true;
 
   if(FITS_INT(pos - m_filePos) && m_buffer.SkipBytes((int)(pos - m_filePos)))
@@ -316,7 +378,7 @@ bool CCurlFile::CReadState::Seek(int64_t pos)
     int len = m_buffer.getMaxReadSize();
     m_filePos += len;
     m_buffer.SkipBytes(len);
-    if (FillBuffer(m_bufferSize) != FILLBUFFER_OK)
+    if (FillBuffer(m_bufferSize, status) != FILLBUFFER_OK)
     {
       if(!m_buffer.SkipBytes(-len))
         CLog::Log(LOGERROR,
@@ -367,6 +429,15 @@ void CCurlFile::CReadState::SetResume(void)
 
 long CCurlFile::CReadState::Connect(unsigned int size)
 {
+  FileOperationStatus status;
+  return Connect(size, status);
+}
+
+long CCurlFile::CReadState::Connect(unsigned int size,
+                                    FileOperationStatus& status,
+                                    bool requireData)
+{
+  status = {};
   if (m_filePos != 0)
     CLog::Log(LOGDEBUG, "CurlFile::CReadState::{} - ({}) Resume from position {}", __FUNCTION__,
               fmt::ptr(this), m_filePos);
@@ -384,14 +455,32 @@ long CCurlFile::CReadState::Connect(unsigned int size)
   m_stillRunning = 1;
 
   // (Try to) fill buffer
-  if (FillBuffer(1) != FILLBUFFER_OK)
+  if (FillBuffer(1, status) != FILLBUFFER_OK)
   {
+    if (m_operationCancellation->IsCancelled() ||
+        status.code == FileOperationStatusCode::RETRYABLE_TRANSPORT_FAILURE ||
+        status.code == FileOperationStatusCode::TERMINAL_TRANSPORT_FAILURE ||
+        (requireData && status.code != FileOperationStatusCode::SUCCESS))
+    {
+      if (m_multiHandle && m_easyHandle)
+        g_curlInterface.multi_remove_handle(m_multiHandle, m_easyHandle);
+      m_stillRunning = 0;
+      return -1;
+    }
+
     // Check response code
     long response;
     if (CURLE_OK == g_curlInterface.easy_getinfo(m_easyHandle, CURLINFO_RESPONSE_CODE, &response))
+    {
+      status.code = FileOperationStatusCode::SUCCESS;
+      status.httpResponse = response;
       return response;
+    }
     else
+    {
+      status.code = FileOperationStatusCode::TERMINAL_TRANSPORT_FAILURE;
       return -1;
+    }
   }
 
 #if LIBCURL_VERSION_NUM >= 0x073700 // CURL_AT_LEAST_VERSION(0, 7, 55)
@@ -410,8 +499,13 @@ long CCurlFile::CReadState::Connect(unsigned int size)
 
   long response;
   if (CURLE_OK == g_curlInterface.easy_getinfo(m_easyHandle, CURLINFO_RESPONSE_CODE, &response))
+  {
+    status.code = FileOperationStatusCode::SUCCESS;
+    status.httpResponse = response;
     return response;
+  }
 
+  status.code = FileOperationStatusCode::TERMINAL_TRANSPORT_FAILURE;
   return -1;
 }
 
@@ -419,6 +513,7 @@ void CCurlFile::CReadState::Disconnect()
 {
   if(m_multiHandle && m_easyHandle)
     g_curlInterface.multi_remove_handle(m_multiHandle, m_easyHandle);
+  m_stillRunning = 0;
 
   m_buffer.Clear();
   free(m_overflowBuffer);
@@ -468,7 +563,6 @@ CCurlFile::CCurlFile()
   m_skipshout = false;
   m_httpresponse = -1;
   m_acceptCharset = "UTF-8,*;q=0.8"; /* prefer UTF-8 if available */
-  m_allowRetry = true;
   m_acceptencoding = "all"; /* Accept all supported encoding by default */
 }
 
@@ -1090,6 +1184,7 @@ bool CCurlFile::IsInternet()
 void CCurlFile::RequestCancel()
 {
   m_transportCancellation->Cancel();
+  m_state->CancelOperation();
   m_state->Wake();
   if (m_oldState)
     m_oldState->Wake();
@@ -1132,8 +1227,21 @@ void CCurlFile::SetProxy(const std::string &type, const std::string &host,
   m_proxypassword = password;
 }
 
-bool CCurlFile::Open(const CURL& url)
+bool CCurlFile::OpenInternal(const CURL& url,
+                             const SourceOperationIdentity* operation,
+                             FileOperationResult* result)
 {
+  if (operation && result)
+  {
+    SetOperationResult(*result, *operation,
+                       {operation->generation.IsCurrent()
+                            ? FileOperationStatusCode::TERMINAL_TRANSPORT_FAILURE
+                            : FileOperationStatusCode::STALE,
+                        0, 0});
+    if (!operation->generation.IsCurrent())
+      return false;
+  }
+
   m_opened = true;
   m_seekable = true;
 
@@ -1150,14 +1258,16 @@ bool CCurlFile::Open(const CURL& url)
                                 &m_state->m_easyHandle,
                                 &m_state->m_multiHandle);
 
+  m_state->BeginOperation();
+
   // setup common curl options
   SetCommonOptions(m_state,
                    m_failOnError && !CServiceBroker::GetLogging().CanLogComponent(LOGCURL));
   SetRequestHeaders(m_state);
   m_state->m_sendRange = m_seekable;
-  m_state->m_bRetry = m_allowRetry;
 
-  m_httpresponse = m_state->Connect(m_bufferSize);
+  FileOperationStatus status;
+  m_httpresponse = m_state->Connect(m_bufferSize, status);
 
   long hte = 0;
 
@@ -1179,6 +1289,8 @@ bool CCurlFile::Open(const CURL& url)
     CLog::Log(LOGERROR, "CCurlFile::{} - <{}> Failed with code {}:\n{}", __FUNCTION__,
               redactPath, m_httpresponse, error);
 
+    if (operation && result)
+      SetOperationResult(*result, *operation, status);
     return false;
   }
 
@@ -1242,7 +1354,18 @@ bool CCurlFile::Open(const CURL& url)
     m_url = efurl;
   }
 
+  if (operation && result)
+  {
+    status.code = FileOperationStatusCode::SUCCESS;
+    status.httpResponse = m_httpresponse;
+    SetOperationResult(*result, *operation, status);
+  }
   return true;
+}
+
+bool CCurlFile::Open(const CURL& url)
+{
+  return OpenInternal(url, nullptr, nullptr);
 }
 
 bool CCurlFile::Open(const CURL& url, const CSourceGeneration::Token& generation)
@@ -1251,6 +1374,13 @@ bool CCurlFile::Open(const CURL& url, const CSourceGeneration::Token& generation
     return false;
 
   return Open(url);
+}
+
+bool CCurlFile::Open(const CURL& url,
+                     const SourceOperationIdentity& operation,
+                     FileOperationResult& result)
+{
+  return OpenInternal(url, &operation, &result);
 }
 
 bool CCurlFile::OpenForWrite(const CURL& url, bool bOverWrite)
@@ -1271,6 +1401,8 @@ bool CCurlFile::OpenForWrite(const CURL& url, bool bOverWrite)
                               url2.GetHostName().c_str(),
                               &m_state->m_easyHandle,
                               &m_state->m_multiHandle);
+
+  m_state->BeginOperation();
 
   // setup common curl options
   SetCommonOptions(m_state);
@@ -1334,9 +1466,13 @@ ssize_t CCurlFile::Write(const void* lpBuf, size_t uiBufSize)
 
 CCurlFile::ReadLineResult CCurlFile::CReadState::ReadLine(char* buffer, std::size_t bufferSize)
 {
+  if (IsTransportCancellationRequested())
+    return {ReadLineResult::FAILURE, 0};
+
   unsigned int want = (unsigned int)bufferSize - 1; // leave one byte for '\0'
 
-  if((m_fileSize == 0 || m_filePos < m_fileSize) && FillBuffer(want) != FILLBUFFER_OK)
+  FileOperationStatus status;
+  if((m_fileSize == 0 || m_filePos < m_fileSize) && FillBuffer(want, status) != FILLBUFFER_OK)
     return {ReadLineResult::FAILURE, 0};
 
   // ensure only available data is considered
@@ -1418,8 +1554,7 @@ bool CCurlFile::Exists(const CURL& url)
       g_curlInterface.easy_setopt(m_state->m_easyHandle, CURLOPT_FTP_FILEMETHOD, CURLFTPMETHOD_NOCWD);
   }
 
-  CURLcode result = g_curlInterface.easy_perform(m_state->m_easyHandle);
-
+  CURLcode result = PerformWithTransientRetries(m_state->m_easyHandle, url, __FUNCTION__);
   if (result == CURLE_WRITE_ERROR || result == CURLE_OK)
   {
     g_curlInterface.easy_release(&m_state->m_easyHandle, NULL);
@@ -1444,7 +1579,7 @@ bool CCurlFile::Exists(const CURL& url)
         list = g_curlInterface.slist_append(list, "Range: bytes=0-1"); /* try to only request 1 byte */
         g_curlInterface.easy_setopt(m_state->m_easyHandle, CURLOPT_HTTPHEADER, list);
 
-        CURLcode result = g_curlInterface.easy_perform(m_state->m_easyHandle);
+        result = PerformWithTransientRetries(m_state->m_easyHandle, url, __FUNCTION__);
         g_curlInterface.slist_free_all(list);
 
         if (result == CURLE_WRITE_ERROR || result == CURLE_OK)
@@ -1476,8 +1611,23 @@ bool CCurlFile::Exists(const CURL& url)
   return false;
 }
 
-int64_t CCurlFile::Seek(int64_t iFilePosition, int iWhence)
+int64_t CCurlFile::SeekInternal(int64_t iFilePosition,
+                                int iWhence,
+                                const SourceOperationIdentity* operation,
+                                FileOperationResult* result)
 {
+  FileOperationStatus status;
+  if (operation && result)
+  {
+    SetOperationResult(*result, *operation,
+                       {operation->generation.IsCurrent()
+                            ? FileOperationStatusCode::TERMINAL_TRANSPORT_FAILURE
+                            : FileOperationStatusCode::STALE,
+                        0, 0});
+    if (!operation->generation.IsCurrent())
+      return -1;
+  }
+
   int64_t nextPos = m_state->m_filePos;
 
   if(!m_seekable)
@@ -1504,8 +1654,15 @@ int64_t CCurlFile::Seek(int64_t iFilePosition, int iWhence)
   // We can't seek beyond EOF
   if (m_state->m_fileSize && nextPos > m_state->m_fileSize) return -1;
 
-  if(m_state->Seek(nextPos))
+  if(m_state->Seek(nextPos, status))
+  {
+    if (operation && result)
+    {
+      status.code = FileOperationStatusCode::SUCCESS;
+      SetOperationResult(*result, *operation, status);
+    }
     return nextPos;
+  }
 
   if (m_multisession)
   {
@@ -1528,8 +1685,15 @@ int64_t CCurlFile::Seek(int64_t iFilePosition, int iWhence)
       m_state     = m_oldState;
       m_oldState  = tmp;
 
-      if (m_state->Seek(nextPos))
+      if (m_state->Seek(nextPos, status))
+      {
+        if (operation && result)
+        {
+          status.code = FileOperationStatusCode::SUCCESS;
+          SetOperationResult(*result, *operation, status);
+        }
         return nextPos;
+      }
 
       m_state->Disconnect();
     }
@@ -1546,9 +1710,9 @@ int64_t CCurlFile::Seek(int64_t iFilePosition, int iWhence)
 
   m_state->m_filePos = nextPos;
   m_state->m_sendRange = true;
-  m_state->m_bRetry = m_allowRetry;
+  m_state->BeginOperation();
 
-  long response = m_state->Connect(m_bufferSize);
+  long response = m_state->Connect(m_bufferSize, status, true);
   if(response < 0 && (m_state->m_fileSize == 0 || m_state->m_fileSize != m_state->m_filePos))
   {
     if(m_multisession)
@@ -1561,7 +1725,7 @@ int64_t CCurlFile::Seek(int64_t iFilePosition, int iWhence)
       }
       // Retry without multisession
       m_multisession = false;
-      return Seek(iFilePosition, iWhence);
+      return SeekInternal(iFilePosition, iWhence, operation, result);
     }
     else
     {
@@ -1572,7 +1736,18 @@ int64_t CCurlFile::Seek(int64_t iFilePosition, int iWhence)
 
   SetCorrectHeaders(m_state);
 
+  if (operation && result)
+  {
+    status.code = FileOperationStatusCode::SUCCESS;
+    status.httpResponse = response;
+    SetOperationResult(*result, *operation, status);
+  }
   return m_state->m_filePos;
+}
+
+int64_t CCurlFile::Seek(int64_t iFilePosition, int iWhence)
+{
+  return SeekInternal(iFilePosition, iWhence, nullptr, nullptr);
 }
 
 int64_t CCurlFile::Seek(int64_t iFilePosition,
@@ -1586,6 +1761,20 @@ int64_t CCurlFile::Seek(int64_t iFilePosition,
   return generation.IsCurrent() ? result : -1;
 }
 
+int64_t CCurlFile::Seek(int64_t iFilePosition,
+                        int iWhence,
+                        const SourceOperationIdentity& operation,
+                        FileOperationResult& result)
+{
+  const int64_t position = SeekInternal(iFilePosition, iWhence, &operation, &result);
+  if (!operation.generation.IsCurrent())
+  {
+    SetOperationResult(result, operation, {FileOperationStatusCode::STALE, 0, 0});
+    return -1;
+  }
+  return position;
+}
+
 ssize_t CCurlFile::Read(void* lpBuf, size_t uiBufSize, const CSourceGeneration::Token& generation)
 {
   if (!generation.IsCurrent())
@@ -1593,6 +1782,28 @@ ssize_t CCurlFile::Read(void* lpBuf, size_t uiBufSize, const CSourceGeneration::
 
   const ssize_t result = m_state->Read(lpBuf, uiBufSize);
   return generation.IsCurrent() ? result : -1;
+}
+
+ssize_t CCurlFile::Read(void* lpBuf,
+                        size_t uiBufSize,
+                        const SourceOperationIdentity& operation,
+                        FileOperationResult& result)
+{
+  if (!operation.generation.IsCurrent())
+  {
+    SetOperationResult(result, operation, {FileOperationStatusCode::STALE, 0, 0});
+    return -1;
+  }
+
+  FileOperationStatus status;
+  const ssize_t bytes = m_state->Read(lpBuf, uiBufSize, status);
+  if (!operation.generation.IsCurrent())
+  {
+    SetOperationResult(result, operation, {FileOperationStatusCode::STALE, 0, 0});
+    return -1;
+  }
+  SetOperationResult(result, operation, status);
+  return bytes;
 }
 
 int64_t CCurlFile::GetLength()
@@ -1646,7 +1857,7 @@ int CCurlFile::Stat(const CURL& url, struct __stat64* buffer)
       g_curlInterface.easy_setopt(m_state->m_easyHandle, CURLOPT_FTP_FILEMETHOD, CURLFTPMETHOD_NOCWD);
   }
 
-  CURLcode result = g_curlInterface.easy_perform(m_state->m_easyHandle);
+  CURLcode result = PerformWithTransientRetries(m_state->m_easyHandle, url, __FUNCTION__);
 
   if(result == CURLE_HTTP_RETURNED_ERROR)
   {
@@ -1677,7 +1888,7 @@ int CCurlFile::Stat(const CURL& url, struct __stat64* buffer)
 #endif
     g_curlInterface.easy_setopt(m_state->m_easyHandle, CURLOPT_NOPROGRESS, 0);
 
-    result = g_curlInterface.easy_perform(m_state->m_easyHandle);
+    result = PerformWithTransientRetries(m_state->m_easyHandle, url, __FUNCTION__);
 
   }
 
@@ -1750,10 +1961,25 @@ int CCurlFile::Stat(const CURL& url, struct __stat64* buffer)
 
 ssize_t CCurlFile::CReadState::Read(void* lpBuf, size_t uiBufSize)
 {
+  FileOperationStatus status;
+  return Read(lpBuf, uiBufSize, status);
+}
+
+ssize_t CCurlFile::CReadState::Read(void* lpBuf,
+                                    size_t uiBufSize,
+                                    FileOperationStatus& status)
+{
+  status = {};
+  if (IsTransportCancellationRequested())
+  {
+    status.code = FileOperationStatusCode::CANCELLED;
+    return 0;
+  }
+
   /* only request 1 byte, for truncated reads (only if not eof) */
   if (m_fileSize == 0 || m_filePos < m_fileSize)
   {
-    int8_t result = FillBuffer(1);
+    int8_t result = FillBuffer(1, status);
     if (result == FILLBUFFER_FAIL)
       return -1; // Fatal error
 
@@ -1765,9 +1991,10 @@ ssize_t CCurlFile::CReadState::Read(void* lpBuf, size_t uiBufSize)
   unsigned int want = std::min<unsigned int>(m_buffer.getMaxReadSize(), uiBufSize);
 
   /* xfer data to caller */
-  if (m_buffer.ReadData((char *)lpBuf, want))
+  if (want > 0 && m_buffer.ReadData((char *)lpBuf, want))
   {
     m_filePos += want;
+    status.code = FileOperationStatusCode::SUCCESS;
     return want;
   }
 
@@ -1778,26 +2005,30 @@ ssize_t CCurlFile::CReadState::Read(void* lpBuf, size_t uiBufSize)
               "CCurlFile::CReadState::{} - ({}) Transfer ended before entire file was retrieved "
               "pos {}, size {}",
               __FUNCTION__, fmt::ptr(this), m_filePos, m_fileSize);
+    status = {FileOperationStatusCode::TERMINAL_TRANSPORT_FAILURE, CURLE_PARTIAL_FILE, 0};
     return -1;
   }
 
+  status.code = FileOperationStatusCode::END_OF_INPUT;
   return 0;
 }
 
 /* use to attempt to fill the read buffer up to requested number of bytes */
-int8_t CCurlFile::CReadState::FillBuffer(unsigned int want)
+int8_t CCurlFile::CReadState::FillBuffer(unsigned int want, FileOperationStatus& status)
 {
-  int retry = 0;
-  fd_set fdread;
-  fd_set fdwrite;
-  fd_set fdexcep;
-
+  status = {};
   // only attempt to fill buffer if transactions still running and buffer
   // doesn't exceed required size already
   while (m_buffer.getMaxReadSize() < want && m_buffer.getMaxWriteSize() > 0 )
   {
     if (IsTransportCancellationRequested())
+    {
+      if (m_multiHandle && m_easyHandle && m_stillRunning)
+        g_curlInterface.multi_remove_handle(m_multiHandle, m_easyHandle);
+      m_stillRunning = 0;
+      status.code = FileOperationStatusCode::CANCELLED;
       return FILLBUFFER_NO_DATA;
+    }
 
     /* if there is data in overflow buffer, try to use that first */
     if (m_overflowSize)
@@ -1821,7 +2052,10 @@ int8_t CCurlFile::CReadState::FillBuffer(unsigned int want)
       {
         /* if we still have stuff in buffer, we are fine */
         if (m_buffer.getMaxReadSize())
+        {
+          status.code = FileOperationStatusCode::SUCCESS;
           return FILLBUFFER_OK;
+        }
 
         // check for errors
         int msgs;
@@ -1833,7 +2067,10 @@ int8_t CCurlFile::CReadState::FillBuffer(unsigned int want)
           if (msg->msg == CURLMSG_DONE)
           {
             if (msg->data.result == CURLE_OK)
+            {
+              status.code = FileOperationStatusCode::SUCCESS;
               return FILLBUFFER_OK;
+            }
 
             long httpCode = 0;
             if (msg->data.result == CURLE_HTTP_RETURNED_ERROR)
@@ -1853,15 +2090,12 @@ int8_t CCurlFile::CReadState::FillBuffer(unsigned int want)
                         msg->data.result);
             }
 
-            if ( (msg->data.result == CURLE_OPERATION_TIMEDOUT ||
-                  msg->data.result == CURLE_PARTIAL_FILE       ||
-                  msg->data.result == CURLE_COULDNT_CONNECT    ||
-                  msg->data.result == CURLE_HTTP2_STREAM       ||
-                  msg->data.result == CURLE_RECV_ERROR)        &&
-                  !m_bFirstLoop)
+            if (IsTransientCurlError(msg->data.result) && !m_bFirstLoop)
             {
-              bRetryNow = false; // Leave it to caller whether the operation is retried
+              bRetryNow = false; // Leave retry policy to the source owner
               bError = true;
+              status = {FileOperationStatusCode::RETRYABLE_TRANSPORT_FAILURE,
+                        msg->data.result, httpCode};
             }
             else if ( (msg->data.result == CURLE_HTTP_RANGE_ERROR              ||
                        httpCode == 416 /* = Requested Range Not Satisfiable */ ||
@@ -1878,6 +2112,8 @@ int8_t CCurlFile::CReadState::FillBuffer(unsigned int want)
             else
             {
               // For all other errors, abort the operation
+              status = {FileOperationStatusCode::TERMINAL_TRANSPORT_FAILURE,
+                        msg->data.result, httpCode};
               return FILLBUFFER_FAIL;
             }
           }
@@ -1885,7 +2121,10 @@ int8_t CCurlFile::CReadState::FillBuffer(unsigned int want)
 
         // Check for an actual error, if not, just return no-data
         if (!bError && !m_bLastError)
+        {
+          status.code = FileOperationStatusCode::END_OF_INPUT;
           return FILLBUFFER_NO_DATA;
+        }
 
         // Close handle
         if (m_multiHandle && m_easyHandle)
@@ -1898,17 +2137,17 @@ int8_t CCurlFile::CReadState::FillBuffer(unsigned int want)
         m_overflowSize = 0;
         m_bLastError = true; // Flag error for the next run
 
-        // Retry immediately or leave it up to the caller?
-        if ((m_bRetry && retry < CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_curlretries) || (bRetryNow && retry == 0))
+        // A range rejection is a bounded transport implementation fallback.
+        // All policy retries belong to the source owner (CFileCache).
+        if (bRetryNow)
         {
-          retry++;
-
           // Connect + seek to current position (again)
           SetResume();
           g_curlInterface.multi_add_handle(m_multiHandle, m_easyHandle);
 
-          CLog::Log(LOGWARNING, "CCurlFile::CReadState::{} - ({}) Reconnect, (re)try {}",
-                    __FUNCTION__, fmt::ptr(this), retry);
+          CLog::Log(LOGWARNING,
+                    "CCurlFile::CReadState::{} - ({}) range fallback reconnect",
+                    __FUNCTION__, fmt::ptr(this));
 
           // Return to the beginning of the loop:
           continue;
@@ -1930,69 +2169,17 @@ int8_t CCurlFile::CReadState::FillBuffer(unsigned int want)
     {
       case CURLM_OK:
       {
-        int maxfd = -1;
-        FD_ZERO(&fdread);
-        FD_ZERO(&fdwrite);
-        FD_ZERO(&fdexcep);
-
-        // get file descriptors from the transfers
-        g_curlInterface.multi_fdset(m_multiHandle, &fdread, &fdwrite, &fdexcep, &maxfd);
-
         long timeout = 0;
-        if (CURLM_OK != g_curlInterface.multi_timeout(m_multiHandle, &timeout) || timeout == -1 || timeout < 200)
+        if (CURLM_OK != g_curlInterface.multi_timeout(m_multiHandle, &timeout) || timeout == -1 ||
+            timeout < 200)
           timeout = 200;
 
-        XbmcThreads::EndTime<> endTime{std::chrono::milliseconds(timeout)};
-        int rc;
-
-        do
+        const int waitTimeout = static_cast<int>(std::min<long>(timeout, INT_MAX));
+        int numfds = 0;
+        if (CURLM_OK != g_curlInterface.multi_poll(m_multiHandle, waitTimeout, &numfds))
         {
-          /* On success the value of maxfd is guaranteed to be >= -1. We call
-           * select(maxfd + 1, ...); specially in case of (maxfd == -1) there are
-           * no fds ready yet so we call select(0, ...) --or Sleep() on Windows--
-           * to sleep 100ms, which is the minimum suggested value in the
-           * curl_multi_fdset() doc.
-           */
-          if (maxfd == -1)
-          {
-#ifdef TARGET_WINDOWS
-            /* Windows does not support using select() for sleeping without a dummy
-             * socket. Instead use Windows' Sleep() and sleep for 100ms which is the
-             * minimum suggested value in the curl_multi_fdset() doc.
-             */
-            KODI::TIME::Sleep(100ms);
-            rc = 0;
-#else
-            /* Portable sleep for platforms other than Windows. */
-            struct timeval wait = { 0, 100 * 1000 }; /* 100ms */
-            rc = select(0, NULL, NULL, NULL, &wait);
-#endif
-          }
-          else
-          {
-            unsigned int time_left = endTime.GetTimeLeft().count();
-            struct timeval wait = { (int)time_left / 1000, ((int)time_left % 1000) * 1000 };
-            rc = select(maxfd + 1, &fdread, &fdwrite, &fdexcep, &wait);
-          }
-#ifdef TARGET_WINDOWS
-        } while(rc == SOCKET_ERROR && WSAGetLastError() == WSAEINTR);
-#else
-        } while(rc == SOCKET_ERROR && errno == EINTR);
-#endif
-
-        if(rc == SOCKET_ERROR)
-        {
-#ifdef TARGET_WINDOWS
-          char buf[256];
-          strerror_s(buf, 256, WSAGetLastError());
-          CLog::Log(LOGERROR, "CCurlFile::CReadState::{} - ({}) Failed with socket error:{}",
-                    __FUNCTION__, fmt::ptr(this), buf);
-#else
-          char const * str = strerror(errno);
-          CLog::Log(LOGERROR, "CCurlFile::CReadState::{} - ({}) Failed with socket error:{}",
-                    __FUNCTION__, fmt::ptr(this), str);
-#endif
-
+          status = {FileOperationStatusCode::TERMINAL_TRANSPORT_FAILURE,
+                    CURLM_BAD_FUNCTION_ARGUMENT, 0};
           return FILLBUFFER_FAIL;
         }
       }
@@ -2010,6 +2197,7 @@ int8_t CCurlFile::CReadState::FillBuffer(unsigned int want)
         CLog::Log(LOGERROR,
                   "CCurlFile::CReadState::{} - ({}) Multi perform failed with code {}, aborting",
                   __FUNCTION__, fmt::ptr(this), result);
+        status = {FileOperationStatusCode::TERMINAL_TRANSPORT_FAILURE, result, 0};
         return FILLBUFFER_FAIL;
       }
       break;
@@ -2088,7 +2276,7 @@ bool CCurlFile::GetMimeType(const CURL &url, std::string &content, const std::st
 
   struct __stat64 buffer;
   std::string redactUrl = url.GetRedacted();
-  if( file.Stat(url, &buffer) == 0 )
+  if (file.Stat(url, &buffer) == 0)
   {
     if (buffer.st_mode == _S_IFDIR)
       content = "x-directory/normal";
@@ -2193,7 +2381,8 @@ int CCurlFile::IoControl(IOControl request, void* param)
 
   if (request == IOControl::SET_RETRY)
   {
-    m_allowRetry = *(bool*) param;
+    // Retry policy is owned by CFileCache. Keep this control for API
+    // compatibility, but do not create a second Curl retry authority.
     return 0;
   }
 

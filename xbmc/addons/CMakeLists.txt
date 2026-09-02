@@ -73,6 +73,8 @@ set(HEADERS Addon.h
             Skin.h
             UISoundsResource.h
             VFSEntry.h
+            VFSOperationExtension.h
+            VFSOperationLifetime.h
             Visualization.h
             Webinterface.h)
 

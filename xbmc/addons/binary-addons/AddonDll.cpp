@@ -344,6 +344,12 @@ CAddonVersion CAddonDll::GetTypeMinVersionDll(int type) const
   return CAddonVersion(m_pDll ? m_pDll->GetAddonTypeMinVersion(type) : nullptr);
 }
 
+const KodiToAddonFuncTable_VFSOperations_V1* CAddonDll::GetVFSOperations(
+    uint32_t requestedVersion) const
+{
+  return m_pDll ? m_pDll->GetVFSOperations(requestedVersion) : nullptr;
+}
+
 bool CAddonDll::SaveSettings(AddonInstanceId id /* = ADDON_SETTINGS_ID */)
 {
   // must save first, as TransferSettings() reloads saved settings!

@@ -12,6 +12,7 @@
 #include "ServiceBroker.h"
 #include "TransportCancellation.h"
 #include "URL.h"
+#include "settings/AdvancedSettings.h"
 #include "settings/Settings.h"
 #include "settings/SettingsComponent.h"
 #include "threads/Thread.h"
@@ -37,6 +38,23 @@ using namespace XFILE;
 namespace
 {
 constexpr unsigned int N3_READ_DIAGNOSTIC_BUDGET{8};
+
+}
+
+const char* CFileCache::SourceSeekModeName(SourceSeekMode mode) noexcept
+{
+  switch (mode)
+  {
+    case SourceSeekMode::EXACT:
+      return "EXACT";
+    case SourceSeekMode::BOUNDED_PREROLL:
+      return "BOUNDED_PREROLL";
+    case SourceSeekMode::CACHE_REUSE:
+      return "CACHE_REUSE";
+    case SourceSeekMode::CACHE_SWAP:
+    default:
+      return "CACHE_SWAP";
+  }
 }
 
 class CWriteRate
@@ -86,6 +104,7 @@ CFileCache::CFileCache(const unsigned int flags, std::unique_ptr<IFile> source)
   : CThread("FileCache"),
     m_source(std::move(source)),
     m_fileSize(0),
+    m_transportCancellation(std::make_shared<CTransportCancellation>()),
     m_flags(flags)
 {
 }
@@ -103,7 +122,8 @@ IFile *CFileCache::GetFileImp()
 void CFileCache::SetTransportCancellation(
     const std::shared_ptr<CTransportCancellation>& cancellation)
 {
-  m_transportCancellation = cancellation;
+  m_transportCancellation =
+      cancellation ? cancellation : std::make_shared<CTransportCancellation>();
   m_source.SetTransportCancellation(m_transportCancellation);
 }
 
@@ -116,6 +136,8 @@ void CFileCache::Cancel()
 
 void CFileCache::RequestCancel()
 {
+  CLog::Log(LOGDEBUG, "NETN8 CANCEL generation={} reason=transport source=<{}>",
+            m_sourceGeneration.Current().Value(), m_sourcePath);
   if (m_transportCancellation)
     m_transportCancellation->Cancel();
   m_source.RequestCancel();
@@ -129,22 +151,25 @@ bool CFileCache::Open(const CURL& url)
     std::lock_guard lock(m_generationSync);
     generation = m_sourceGeneration.Advance();
   }
-  if (m_transportCancellation)
-    m_transportCancellation->Reset();
+  m_transportCancellation->Reset();
 
   std::unique_lock lock(m_sync);
 
   m_sourcePath = url.GetRedacted();
   m_n3ReadDiagnosticBudget = N3_READ_DIAGNOSTIC_BUDGET;
 
+  const auto openOperation = m_operationSequence.Next(generation, SourceOperationKind::OPEN);
   CLog::Log(LOGDEBUG, "NETN3 OPEN generation={} source=<{}>", generation.Value(), m_sourcePath);
+  CLog::Log(LOGDEBUG, "NETN8 OPEN generation={} operation={} source=<{}>", generation.Value(),
+            openOperation.sequence, m_sourcePath);
   CLog::Log(LOGDEBUG, "CFileCache::{} - <{}> opening", __FUNCTION__, m_sourcePath);
 
   // Opening the source file.
   // The READ_NO_CACHE and READ_NO_BUFFER flags are required to avoid create other instances of
   // FileCache or StreamBuffer since CFile::Open is called again in loop
   m_source.SetTransportCancellation(m_transportCancellation);
-  if (!m_source.Open(CURL(url.Get()), generation))
+  FileOperationResult openResult;
+  if (!m_source.Open(CURL(url.Get()), openOperation, openResult))
   {
     CLog::Log(LOGERROR, "CFileCache::{} - <{}> failed to open", __FUNCTION__, m_sourcePath);
     Close();
@@ -160,8 +185,9 @@ bool CFileCache::Open(const CURL& url)
 
   m_source.IoControl(IOControl::SET_CACHE, this);
 
-  bool retry = false;
-  m_source.IoControl(IOControl::SET_RETRY, &retry); // We already handle retrying ourselves
+  // Curl reports classified transport failures to this source owner. Other
+  // backends retain their legacy control until their N7 adoption is complete;
+  // do not disable a backend policy that FileCache cannot yet classify.
 
   // check if source can seek
   m_seekPossible = m_source.IoControl(IOControl::SEEK_POSSIBLE, NULL);
@@ -248,9 +274,30 @@ bool CFileCache::Open(const CURL& url)
   m_writeRate = 1024 * 1024;
   m_writeRateActual = 0;
   m_writeRateLowSpeed = 0;
+  m_sourceReadRetryAttempt = 0;
   m_bFilling = true;
   m_seekEvent.Reset();
   m_seekEnded.Reset();
+  CLog::Log(LOGDEBUG, "NETN8 READ diagnostics budget={} source=<{}>",
+            N3_READ_DIAGNOSTIC_BUDGET, m_sourcePath);
+
+  bool openGenerationIsCurrent;
+  {
+    std::lock_guard generationLock(m_generationSync);
+    openGenerationIsCurrent = generation.IsCurrent();
+    if (openGenerationIsCurrent)
+    {
+      m_sourceOperationState = SourceOperationState::READY;
+      m_pendingSourceSeek.reset();
+      m_seekCompletion.reset();
+    }
+  }
+  if (!openGenerationIsCurrent)
+  {
+    lock.unlock();
+    Close();
+    return false;
+  }
 
   CThread::Create(false);
 
@@ -280,93 +327,230 @@ void CFileCache::Process()
     return;
 
   float readFactor = settings->GetInt(CSettings::SETTING_FILECACHE_READFACTOR) / 100.0f;
+  m_sourceReadRetryLimit = static_cast<unsigned int>(std::max(
+      0, CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_curlretries));
 
   const bool useAdaptativeReadFactor = (readFactor < 1.0f);
 
   CWriteRate limiter;
   CWriteRate average;
 
+  uint64_t nextReadParent{0};
   while (!m_bStop)
   {
     // Update filesize
     m_fileSize = m_source.GetLength();
 
-    // check for seek events
-    if (m_seekEvent.Wait(0ms))
+    // The event only wakes the worker. The pending request is the authoritative
+    // state, so a seek remains serviceable even if the wakeup races with EOF.
+    std::optional<PendingSourceSeek> pendingSourceSeek;
     {
-      m_seekEvent.Reset();
-      const auto generation = m_sourceGeneration.FromValue(m_seekGeneration.load());
-      const int64_t seekPos = m_seekRequestPos.load();
-      if (!generation.IsCurrent())
+      std::lock_guard generationLock(m_generationSync);
+      if (m_pendingSourceSeek)
       {
-        m_seekEnded.Set();
-        continue;
+        pendingSourceSeek = m_pendingSourceSeek;
+        m_seekEvent.Reset();
       }
+    }
 
-      const int64_t cacheMaxPos = m_pCache->CachedDataEndPosIfSeekTo(seekPos);
-      const bool cacheReachEOF = (cacheMaxPos == m_fileSize);
+    if (pendingSourceSeek)
+    {
+      const auto& plan = pendingSourceSeek->plan;
+      const auto generation = plan.generation;
+      const int64_t requestedPosition = plan.requestedPosition;
+      const uint64_t seekOperation = plan.operation.sequence;
 
-      bool sourceSeekFailed = false;
-      if (!cacheReachEOF)
+      if (!pendingSourceSeek->sourceSeekComplete)
       {
-        m_nSeekResult = m_source.Seek(cacheMaxPos, SEEK_SET, generation);
-        if (!generation.IsCurrent())
         {
-          const auto currentGeneration = m_sourceGeneration.Current();
-          CLog::Log(LOGDEBUG,
-                    "NETN3 SEEK completion operationGeneration={} currentGeneration={} "
-                    "stale=true action=reject target={} result={} source=<{}>",
-                    generation.Value(), currentGeneration.Value(), cacheMaxPos, m_nSeekResult,
-                    m_sourcePath);
-          m_seekEnded.Set();
-          continue;
+          std::lock_guard generationLock(m_generationSync);
+          if (!generation.IsCurrent() || !m_pendingSourceSeek ||
+              m_pendingSourceSeek->plan.operation.sequence != seekOperation)
+            continue;
+
+          // The worker owns source operations. Reaching this boundary proves
+          // the invalidated operation has returned, so its sticky cancellation
+          // authority can be reset for this new generation.
+          m_transportCancellation->Reset();
+          m_source.SetTransportCancellation(m_transportCancellation);
+          m_sourceOperationState = SourceOperationState::SEEKING;
         }
+
+        // EOF belongs to the old source position. A pending seek creates a new
+        // source position and must make the cache readable again first.
+        m_pCache->ClearEndOfInput();
+
         CLog::Log(LOGDEBUG,
-                  "NETN3 SEEK completion operationGeneration={} currentGeneration={} "
-                  "stale=false action=accept target={} result={} source=<{}>",
-                  generation.Value(), m_sourceGeneration.Current().Value(), cacheMaxPos,
-                  m_nSeekResult, m_sourcePath);
-        if (m_nSeekResult != cacheMaxPos)
-        {
-          CLog::Log(LOGERROR, "CFileCache::{} - <{}> error {} seeking. Seek returned {}",
-                    __FUNCTION__, m_sourcePath, GetLastError(), m_nSeekResult);
-          m_seekPossible = m_source.IoControl(IOControl::SEEK_POSSIBLE, NULL);
-          sourceSeekFailed = true;
-        }
-      }
+                  "NETN3 SEEK dispatch operationGeneration={} target={} sourcePosition={} "
+                  "requestedPosition={} mode={} source=<{}>",
+                  generation.Value(), plan.physicalSourcePosition, plan.physicalSourcePosition,
+                  requestedPosition, SourceSeekModeName(plan.mode), m_sourcePath);
+        CLog::Log(LOGDEBUG,
+                  "NETN8 SEEK generation={} operation={} requestedPosition={} sourcePosition={} "
+                  "mode={} boundedPreroll={} source=<{}>",
+                  generation.Value(), seekOperation, requestedPosition, plan.physicalSourcePosition,
+                  SourceSeekModeName(plan.mode), plan.permittedPreroll,
+                  m_sourcePath);
 
-      if (!sourceSeekFailed)
-      {
-        std::lock_guard generationLock(m_generationSync);
-        if (!generation.IsCurrent())
+        int64_t sourceSeekResult = plan.physicalSourcePosition;
+        bool sourceSeekFailed = false;
+        if (plan.sourceSeekRequired)
         {
-          const auto currentGeneration = m_sourceGeneration.Current();
-          CLog::Log(LOGDEBUG,
-                    "NETN3 SEEK completion operationGeneration={} currentGeneration={} "
-                    "stale=true action=reject target={} result={} source=<{}>",
-                    generation.Value(), currentGeneration.Value(), seekPos, m_nSeekResult,
-                    m_sourcePath);
+          unsigned int sourceSeekAttempt{0};
+          SourceOperationIdentity attemptOperation = plan.operation;
+          while (true)
+          {
+            FileOperationResult sourceResult;
+            sourceSeekResult = m_source.Seek(plan.physicalSourcePosition, SEEK_SET,
+                                             attemptOperation, sourceResult);
+            const auto sourceStatus = sourceResult.operation.Matches(attemptOperation)
+                                          ? sourceResult.status
+                                          : FileOperationStatus{FileOperationStatusCode::TERMINAL_TRANSPORT_FAILURE,
+                                                                 0, 0};
+            if (sourceSeekResult == plan.physicalSourcePosition ||
+                sourceStatus.code != FileOperationStatusCode::RETRYABLE_TRANSPORT_FAILURE ||
+                sourceSeekAttempt >= m_sourceReadRetryLimit || !generation.IsCurrent() ||
+                (m_transportCancellation && m_transportCancellation->IsCancelled()))
+              break;
+
+            ++sourceSeekAttempt;
+            const auto retryOperation =
+                m_operationSequence.Next(generation, SourceOperationKind::RETRY,
+                                         attemptOperation.sequence);
+            const auto physicalSeekOperation =
+                m_operationSequence.Next(generation, SourceOperationKind::SEEK,
+                                         retryOperation.sequence);
+            const SourceRetryDecision decision{generation,
+                                               attemptOperation,
+                                               retryOperation,
+                                               sourceSeekAttempt,
+                                               sourceStatus.code,
+                                               SourceRetryDecisionKind::RETRY,
+                                               0,
+                                               true};
+            CLog::Log(LOGWARNING,
+                      "NETN4 RETRY generation={} operation={} parent={} kind=SEEK attempt={} "
+                      "classification={} transportCode={} httpResponse={} owner=SOURCE_OPERATION "
+                      "decision={} backoffMs={} authority={} source=<{}>",
+                      decision.generation.Value(), decision.operation.sequence,
+                      decision.failedOperation.sequence, decision.attempt,
+                      FileOperationStatusCodeName(decision.classification),
+                      sourceStatus.transportCode, sourceStatus.httpResponse,
+                      SourceRetryDecisionKindName(decision.decision), decision.backoffMs,
+                      decision.authorityCurrent ? "current" : "stale", m_sourcePath);
+            CLog::Log(LOGDEBUG,
+                      "NETN8 SEEK recovery generation={} operation={} parent={} kind={} "
+                      "requestedPosition={} sourcePosition={} source=<{}>",
+                      generation.Value(), physicalSeekOperation.sequence,
+                      physicalSeekOperation.parent,
+                      SourceOperationKindName(physicalSeekOperation.kind), requestedPosition,
+                      plan.physicalSourcePosition, m_sourcePath);
+            attemptOperation = physicalSeekOperation;
+          }
+          if (!generation.IsCurrent())
+          {
+            const auto currentGeneration = m_sourceGeneration.Current();
+            CLog::Log(LOGDEBUG,
+                      "NETN3 SEEK completion operationGeneration={} currentGeneration={} "
+                      "stale=true action=reject target={} result={} source=<{}>",
+                      generation.Value(), currentGeneration.Value(), plan.physicalSourcePosition,
+                      sourceSeekResult,
+                      m_sourcePath);
+            continue;
+          }
+          if (sourceSeekResult != plan.physicalSourcePosition)
+          {
+            CLog::Log(LOGERROR, "CFileCache::{} - <{}> error {} seeking. Seek returned {}",
+                      __FUNCTION__, m_sourcePath, GetLastError(), sourceSeekResult);
+            m_seekPossible = m_source.IoControl(IOControl::SEEK_POSSIBLE, NULL);
+            sourceSeekFailed = true;
+          }
+        }
+
+        if (sourceSeekFailed)
+        {
+          std::lock_guard generationLock(m_generationSync);
+          if (generation.IsCurrent() && m_pendingSourceSeek &&
+              m_pendingSourceSeek->plan.generation.Value() == generation.Value())
+          {
+            m_sourceOperationState = SourceOperationState::READY;
+            m_pendingSourceSeek.reset();
+            m_seekCompletion = SourceSeekCompletion{generation.Value(), sourceSeekResult};
+            m_seekEnded.Set();
+          }
+          continue;
+        }
+
+        std::lock_guard generationLock(m_generationSync);
+        if (!generation.IsCurrent() || !m_pendingSourceSeek ||
+            m_pendingSourceSeek->plan.operation.sequence != seekOperation)
+          continue;
+
+        const bool bCompleteReset = m_pCache->Reset(plan.cachePosition);
+        m_readPos = plan.cachePosition;
+        m_writePos = m_pCache->CachedDataEndPos();
+
+        const bool sourcePositionAligned =
+            (!plan.sourceSeekRequired || m_writePos == plan.physicalSourcePosition) &&
+            (plan.mode != SourceSeekMode::CACHE_SWAP || m_writePos == m_fileSize);
+        if (!sourcePositionAligned)
+        {
+          CLog::Log(LOGERROR,
+                    "NETN8 SEEK plan execution misaligned generation={} operation={} mode={} "
+                    "sourcePosition={} cacheWritePosition={} fileSize={} source=<{}>",
+                    generation.Value(), seekOperation, SourceSeekModeName(plan.mode),
+                    plan.physicalSourcePosition, m_writePos, m_fileSize, m_sourcePath);
+          m_sourceOperationState = SourceOperationState::READY;
+          m_pendingSourceSeek.reset();
+          m_seekCompletion = SourceSeekCompletion{generation.Value(), -1};
           m_seekEnded.Set();
           continue;
         }
-        const bool bCompleteReset = m_pCache->Reset(seekPos);
-        m_readPos = seekPos;
-        m_writePos = m_pCache->CachedDataEndPos();
-        assert(m_writePos == cacheMaxPos);
+        m_pendingSourceSeek->sourceSeekComplete = true;
+        m_sourceOperationState = SourceOperationState::READY;
         average.Reset(m_writePos, bCompleteReset); // Can only recalculate new average from scratch after a full reset (empty cache)
         limiter.Reset(m_writePos);
-        m_nSeekResult = seekPos;
         if (bCompleteReset)
         {
           CLog::Log(LOGDEBUG,
                     "CFileCache::{} - <{}> cache completely reset for seek to position {}",
-                    __FUNCTION__, m_sourcePath, seekPos);
+                    __FUNCTION__, m_sourcePath, plan.cachePosition);
           m_bFilling = true;
           m_writeRateLowSpeed = 0;
         }
       }
 
-      m_seekEnded.Set();
+      // Completion is owned by the worker and means that the requested cache
+      // position, rather than merely the physical source position, is ready.
+      bool seekComplete = false;
+      {
+        std::lock_guard generationLock(m_generationSync);
+        if (generation.IsCurrent() && m_pendingSourceSeek &&
+            m_pendingSourceSeek->plan.operation.sequence == seekOperation &&
+            m_writePos >= requestedPosition)
+        {
+          if (m_pCache->Seek(requestedPosition) == requestedPosition)
+          {
+            m_readPos = requestedPosition;
+            m_seekCompletion = SourceSeekCompletion{generation.Value(), requestedPosition};
+            m_pendingSourceSeek.reset();
+            m_sourceOperationState = SourceOperationState::READY;
+            seekComplete = true;
+            CLog::Log(LOGDEBUG,
+                      "NETN3 SEEK completion operationGeneration={} currentGeneration={} "
+                      "stale=false action=accept target={} result={} source=<{}>",
+                      generation.Value(), m_sourceGeneration.Current().Value(), requestedPosition,
+                      requestedPosition, m_sourcePath);
+            CLog::Log(LOGDEBUG,
+                      "NETN8 SEEK completion generation={} operation={} requestedPosition={} "
+                      "establishedPosition={} current=true classification=SUCCESS source=<{}>",
+                      generation.Value(), seekOperation, requestedPosition, m_readPos,
+                      m_sourcePath);
+          }
+        }
+      }
+      if (seekComplete)
+        m_seekEnded.Set();
     }
 
     // variable read factor based on cache level
@@ -413,16 +597,39 @@ void CFileCache::Process()
     }
 
     ssize_t iRead = 0;
-    const auto generation = m_sourceGeneration.Current();
+    CSourceGeneration::Token generation;
+    {
+      std::lock_guard generationLock(m_generationSync);
+      if (m_sourceOperationState != SourceOperationState::READY)
+        continue;
+      generation = m_sourceGeneration.Current();
+    }
+    const auto readOperation =
+        m_operationSequence.Next(generation, SourceOperationKind::READ, nextReadParent);
+    nextReadParent = 0;
+    FileOperationResult sourceResult;
     const bool logRead = m_n3ReadDiagnosticBudget > 0;
     if (logRead)
     {
       --m_n3ReadDiagnosticBudget;
       CLog::Log(LOGDEBUG, "NETN3 READ begin operationGeneration={} source=<{}>", generation.Value(),
                 m_sourcePath);
+      CLog::Log(LOGDEBUG,
+                "NETN8 READ begin generation={} operation={} requestedBytes={} sourcePosition={} "
+                "source=<{}>",
+                generation.Value(), readOperation.sequence, maxSourceRead, m_writePos, m_sourcePath);
+      if (m_n3ReadDiagnosticBudget == 0)
+        CLog::Log(LOGDEBUG, "NETN8 READ diagnostics exhausted source=<{}>", m_sourcePath);
     }
     if (maxSourceRead > 0)
-      iRead = m_source.Read(buffer.get(), maxSourceRead, generation);
+      iRead = m_source.Read(buffer.get(), maxSourceRead, readOperation, sourceResult);
+    else
+      SetOperationResult(sourceResult, readOperation,
+                         {FileOperationStatusCode::END_OF_INPUT, 0, 0});
+    const auto sourceStatus = sourceResult.operation.Matches(readOperation)
+                                  ? sourceResult.status
+                                  : FileOperationStatus{FileOperationStatusCode::TERMINAL_TRANSPORT_FAILURE,
+                                                         0, 0};
     std::unique_lock generationLock(m_generationSync);
     if (!generation.IsCurrent())
     {
@@ -431,6 +638,10 @@ void CFileCache::Process()
                 "NETN3 READ completion operationGeneration={} currentGeneration={} "
                 "stale=true action=reject source=<{}>",
                 generation.Value(), currentGeneration.Value(), m_sourcePath);
+      CLog::Log(LOGDEBUG,
+                "NETN8 READ completion generation={} operation={} classification=STALE "
+                "current=false source=<{}>",
+                generation.Value(), readOperation.sequence, m_sourcePath);
       continue;
     }
     if (logRead)
@@ -439,60 +650,197 @@ void CFileCache::Process()
                 "NETN3 READ completion operationGeneration={} currentGeneration={} "
                 "stale=false action=accept result={} source=<{}>",
                 generation.Value(), m_sourceGeneration.Current().Value(), iRead, m_sourcePath);
+      CLog::Log(LOGDEBUG,
+                "NETN8 READ completion generation={} operation={} returnedBytes={} "
+                "classification={} current=true source=<{}>",
+                generation.Value(), readOperation.sequence, iRead,
+                FileOperationStatusCodeName(sourceStatus.code), m_sourcePath);
     }
     if (m_transportCancellation && m_transportCancellation->IsCancelled())
       CLog::Log(LOGDEBUG, "NETN2 source Read returned {} after cancellation for <{}>", iRead,
                 m_sourcePath);
     if (iRead <= 0)
     {
-      generationLock.unlock();
-      // Check for actual EOF and retry as long as we still have data in our cache
-      if (m_writePos < m_fileSize && m_pCache->WaitForData(0, 0ms) > 0)
+      if (sourceStatus.code == FileOperationStatusCode::RETRYABLE_TRANSPORT_FAILURE &&
+          generation.IsCurrent() &&
+          (!m_transportCancellation || !m_transportCancellation->IsCancelled()))
       {
-        CLog::Log(LOGWARNING, "CFileCache::{} - <{}> source read returned {}! Will retry",
-                  __FUNCTION__, m_sourcePath, iRead);
-
-        // Wait a bit:
-        if (m_seekEvent.Wait(2000ms))
+        if (m_sourceReadRetryAttempt < m_sourceReadRetryLimit)
         {
-          if (!m_bStop)
-            m_seekEvent.Set(); // hack so that later we realize seek is needed
-        }
+          ++m_sourceReadRetryAttempt;
+          const auto retryOperation =
+              m_operationSequence.Next(generation, SourceOperationKind::RETRY,
+                                       readOperation.sequence);
+          SourceRetryDecision decision{generation,
+                                       readOperation,
+                                       retryOperation,
+                                       m_sourceReadRetryAttempt,
+                                       sourceStatus.code,
+                                       SourceRetryDecisionKind::RETRY,
+                                       0,
+                                       true};
+          CLog::Log(LOGWARNING,
+                    "NETN4 RETRY generation={} operation={} parent={} kind={} attempt={} "
+                    "classification={} transportCode={} httpResponse={} owner=SOURCE_OPERATION "
+                    "decision={} backoffMs={} authority={} source=<{}>",
+                    decision.generation.Value(), decision.operation.sequence,
+                    decision.failedOperation.sequence, "READ",
+                    decision.attempt, FileOperationStatusCodeName(decision.classification),
+                    sourceStatus.transportCode, sourceStatus.httpResponse,
+                    SourceRetryDecisionKindName(decision.decision), decision.backoffMs,
+                    decision.authorityCurrent ? "current" : "stale", m_sourcePath);
+          generationLock.unlock();
 
-        // and retry:
-        continue; // while (!m_bStop)
-      }
-      else
-      {
-        if (iRead < 0)
-          CLog::Log(LOGERROR,
-                    "{} - <{}> source read failed with {}!", __FUNCTION__, m_sourcePath, iRead);
-        else if (m_fileSize == 0)
+          // Repositioning to the last committed cache byte is the new
+          // transport-operation boundary. Check authority immediately before
+          // starting it so a revoked generation cannot reconnect.
+          if (generation.IsCurrent() &&
+              (!m_transportCancellation || !m_transportCancellation->IsCancelled()))
+          {
+            const auto recoverySeekOperation =
+                m_operationSequence.Next(generation, SourceOperationKind::SEEK,
+                                         decision.operation.sequence);
+            FileOperationResult retryResult;
+            CLog::Log(LOGDEBUG,
+                      "NETN8 SEEK recovery generation={} operation={} parent={} kind={} "
+                      "sourcePosition={} source=<{}>",
+                      generation.Value(), recoverySeekOperation.sequence,
+                      recoverySeekOperation.parent,
+                      SourceOperationKindName(recoverySeekOperation.kind), m_writePos,
+                      m_sourcePath);
+            const int64_t retrySeek = m_source.Seek(m_writePos, SEEK_SET,
+                                                    recoverySeekOperation, retryResult);
+            if (generation.IsCurrent() &&
+                retryResult.operation.Matches(recoverySeekOperation) &&
+                retryResult.status.code == FileOperationStatusCode::SUCCESS &&
+                retrySeek == m_writePos &&
+                (!m_transportCancellation || !m_transportCancellation->IsCancelled()))
+            {
+              nextReadParent = decision.operation.sequence;
+              continue;
+            }
+          }
+
+          decision.decision = SourceRetryDecisionKind::REVOKED;
+          decision.authorityCurrent = false;
           CLog::Log(LOGDEBUG,
-                    "CFileCache::{} - <{}> source read didn't return any data! Hit eof(?)",
-                    __FUNCTION__, m_sourcePath);
-        else if (m_writePos < m_fileSize)
-          CLog::Log(LOGERROR,
-                    "CFileCache::{} - <{}> source read didn't return any data before eof!",
-                    __FUNCTION__, m_sourcePath);
-        else
-          CLog::Log(LOGDEBUG, "CFileCache::{} - <{}> source read hit eof", __FUNCTION__,
-                    m_sourcePath);
-
-        m_pCache->EndOfInput();
-
-        // The thread event will now also cause the wait of an event to return a false.
-        if (AbortableWait(m_seekEvent) == WAIT_SIGNALED)
-        {
-          m_pCache->ClearEndOfInput();
-          if (!m_bStop)
-            m_seekEvent.Set(); // hack so that later we realize seek is needed
+                    "NETN4 RETRY generation={} operation={} parent={} kind=READ attempt={} "
+                    "classification={} decision={} backoffMs={} authority=stale source=<{}>",
+                    decision.generation.Value(), decision.operation.sequence,
+                    decision.failedOperation.sequence, decision.attempt,
+                    FileOperationStatusCodeName(decision.classification),
+                    SourceRetryDecisionKindName(decision.decision), decision.backoffMs, m_sourcePath);
+          continue;
         }
-        else
-          break; // while (!m_bStop)
+
+        const auto retryOperation =
+            m_operationSequence.Next(generation, SourceOperationKind::RETRY,
+                                     readOperation.sequence);
+        const SourceRetryDecision decision{generation,
+                                           readOperation,
+                                           retryOperation,
+                                           m_sourceReadRetryAttempt,
+                                           sourceStatus.code,
+                                           SourceRetryDecisionKind::TERMINAL,
+                                           0,
+                                           true};
+        CLog::Log(LOGERROR,
+                  "NETN4 RETRY generation={} operation={} parent={} kind=READ attempt={} "
+                  "classification={} owner=SOURCE_OPERATION decision={} backoffMs={} "
+                  "authority={} source=<{}>",
+                  decision.generation.Value(), decision.operation.sequence,
+                  decision.failedOperation.sequence, decision.attempt,
+                  FileOperationStatusCodeName(decision.classification),
+                  SourceRetryDecisionKindName(decision.decision), decision.backoffMs,
+                  decision.authorityCurrent ? "current" : "stale", m_sourcePath);
       }
+
+      generationLock.unlock();
+      if (iRead < 0)
+        CLog::Log(LOGERROR, "{} - <{}> source read failed with {}!", __FUNCTION__, m_sourcePath,
+                  iRead);
+      else if (sourceStatus.code == FileOperationStatusCode::CANCELLED)
+        CLog::Log(LOGDEBUG, "CFileCache::{} - <{}> source read cancelled", __FUNCTION__,
+                  m_sourcePath);
+      else if (m_fileSize == 0)
+        CLog::Log(LOGDEBUG,
+                  "CFileCache::{} - <{}> source read didn't return any data! Hit eof(?)",
+                  __FUNCTION__, m_sourcePath);
+      else if (m_writePos < m_fileSize)
+        CLog::Log(LOGERROR,
+                  "CFileCache::{} - <{}> source read didn't return any data before eof!",
+                  __FUNCTION__, m_sourcePath);
+      else
+        CLog::Log(LOGDEBUG, "CFileCache::{} - <{}> source read hit eof", __FUNCTION__,
+                  m_sourcePath);
+
+      m_pCache->EndOfInput();
+
+        // Keep the worker alive at EOF. EOF belongs to this source position and
+        // must not terminate a seekable producer for its entire lifetime.
+      while (!m_bStop)
+        {
+          bool seekPending{false};
+          bool resumeFromSeek{false};
+          uint64_t pendingSeekGeneration{0};
+          {
+            std::lock_guard generationLock(m_generationSync);
+            seekPending = m_pendingSourceSeek.has_value();
+            if (seekPending)
+            {
+              pendingSeekGeneration = m_pendingSourceSeek->plan.generation.Value();
+              if (m_pendingSourceSeek->sourceSeekComplete)
+              {
+                // The requested position could not be established before a
+                // genuine EOF. Fail only this request; a later seek may still
+                // establish a new source position.
+                if (m_pendingSourceSeek->plan.generation.IsCurrent() &&
+                    m_writePos < m_pendingSourceSeek->plan.requestedPosition)
+                {
+                  m_seekCompletion =
+                      SourceSeekCompletion{pendingSeekGeneration, -1};
+                  m_pendingSourceSeek.reset();
+                  m_sourceOperationState = SourceOperationState::READY;
+                  m_seekEnded.Set();
+                  seekPending = false;
+                }
+                else
+                {
+                  resumeFromSeek = true;
+                }
+              }
+              else
+              {
+                resumeFromSeek = true;
+              }
+            }
+            if (!seekPending)
+              m_seekEvent.Reset();
+          }
+
+          if (resumeFromSeek)
+          {
+            CLog::Log(LOGDEBUG,
+                      "NETN3 EOF wake currentGeneration={} pendingSeekGeneration={} "
+                      "source=<{}>",
+                      m_sourceGeneration.Current().Value(),
+                      pendingSeekGeneration, m_sourcePath);
+            m_pCache->ClearEndOfInput();
+            m_seekEvent.Set();
+            break;
+          }
+
+          if (AbortableWait(m_seekEvent) == WAIT_INTERRUPTED)
+            break;
+        }
+
+      if (m_bStop)
+        break; // while (!m_bStop)
+
+      continue; // a new pending seek will be consumed at the top
     }
 
+    m_sourceReadRetryAttempt = 0;
     int iTotalWrite = 0;
     while (!m_bStop && (iTotalWrite < iRead))
     {
@@ -643,52 +991,102 @@ int64_t CFileCache::Seek(int64_t iFilePosition, int iWhence)
   if (iTarget == m_readPos)
     return m_readPos;
 
-  CSourceGeneration::Token generation;
-  uint64_t oldGeneration;
-  {
-    std::lock_guard lock(m_generationSync);
-    oldGeneration = m_sourceGeneration.Current().Value();
-    generation = m_sourceGeneration.Advance();
-  }
-  CLog::Log(LOGDEBUG, "NETN3 SEEK advance old={} new={} target={} source=<{}>", oldGeneration,
-            generation.Value(), iTarget, m_sourcePath);
-  m_seekGeneration = generation.Value();
-  m_seekRequestPos = iTarget;
-
-  if ((m_nSeekResult = m_pCache->Seek(iTarget)) != iTarget)
+  const int64_t cacheSeekResult = m_pCache->Seek(iTarget);
+  if (cacheSeekResult != iTarget)
   {
     if (m_seekPossible == 0)
-      return generation.IsCurrent() ? m_nSeekResult : -1;
+      return cacheSeekResult;
 
     // Never request closer to end than one chunk. Speeds up tag reading
-    m_seekPos = std::min(iTarget, std::max((int64_t)0, m_fileSize - m_chunkSize));
-    m_seekRequestPos = m_seekPos;
+    const int64_t seekPos = std::min(iTarget, std::max((int64_t)0, m_fileSize - m_chunkSize));
+
+    CSourceGeneration::Token generation;
+    uint64_t oldGeneration;
+    uint64_t seekOperationId{0};
+    SourceSeekMode seekMode{SourceSeekMode::EXACT};
+    {
+      std::lock_guard generationLock(m_generationSync);
+      if (m_sourceOperationState == SourceOperationState::CLOSED)
+        return -1;
+      oldGeneration = m_sourceGeneration.Current().Value();
+
+      // The cache strategy participates in planning, but the resulting plan is
+      // published as a complete value. The worker must not recalculate this
+      // physical source target after publication.
+      const int64_t cacheEndPosition = m_pCache->CachedDataEndPosIfSeekTo(seekPos);
+      const SourceSeekMode mode =
+          (m_fileSize != 0 && cacheEndPosition == m_fileSize)
+              ? SourceSeekMode::CACHE_SWAP
+              : (cacheEndPosition > iTarget
+                     ? SourceSeekMode::CACHE_REUSE
+                     : (cacheEndPosition == iTarget ? SourceSeekMode::EXACT
+                                                     : SourceSeekMode::BOUNDED_PREROLL));
+      seekMode = mode;
+      const int64_t permittedPreroll = std::max<int64_t>(0, iTarget - seekPos);
+      if (mode == SourceSeekMode::BOUNDED_PREROLL &&
+          (cacheEndPosition > iTarget || iTarget - cacheEndPosition > permittedPreroll))
+        return -1;
+
+      generation = m_sourceGeneration.Advance();
+      const auto seekOperation = m_operationSequence.Next(generation, SourceOperationKind::SEEK);
+      seekOperationId = seekOperation.sequence;
+
+      m_pendingSourceSeek = PendingSourceSeek{
+          SourceSeekPlan{generation, seekOperation, iTarget, cacheEndPosition, seekPos,
+                         cacheEndPosition, permittedPreroll, mode,
+                         mode != SourceSeekMode::CACHE_SWAP},
+          false};
+      m_seekCompletion.reset();
+      m_seekEnded.Reset();
+
+      CLog::Log(LOGDEBUG,
+                "NETN8 SEEK plan generation={} operation={} requestedPosition={} "
+                "physicalSourcePosition={} cachePosition={} cacheEndPosition={} mode={} "
+                "boundedPreroll={} permittedPreroll={} source=<{}>",
+                generation.Value(), seekOperation.sequence, iTarget, cacheEndPosition, seekPos,
+                cacheEndPosition, SourceSeekModeName(mode), iTarget - cacheEndPosition,
+                permittedPreroll, m_sourcePath);
+    }
+    CLog::Log(LOGDEBUG, "NETN3 SEEK advance old={} new={} target={} source=<{}>", oldGeneration,
+              generation.Value(), iTarget, m_sourcePath);
+    CLog::Log(LOGDEBUG,
+              "NETN8 SEEK request generation={} operation={} requestedPosition={} "
+              "mode={} source=<{}>",
+              generation.Value(), seekOperationId, iTarget, SourceSeekModeName(seekMode), m_sourcePath);
+
+    // Generation invalidation prevents stale commit, while cancellation makes
+    // the old blocking transport operation actually return. The worker resets
+    // the authority only after that operation has unwound.
+    RequestCancel();
 
     m_seekEvent.Set();
-    while (!m_seekEnded.Wait(100ms))
+    while (true)
     {
+      if (m_seekEnded.Wait(100ms))
+      {
+        std::lock_guard generationLock(m_generationSync);
+        if (!generation.IsCurrent())
+          return -1;
+        if (m_seekCompletion && m_seekCompletion->generation == generation.Value())
+          break;
+      }
+
       // SeekEnded will never be set if FileCache thread is not running
       if (!CThread::IsRunning())
         return -1;
     }
 
-    if (!generation.IsCurrent())
+    int64_t seekResult;
+    {
+      std::lock_guard generationLock(m_generationSync);
+      if (!generation.IsCurrent() || !m_seekCompletion ||
+          m_seekCompletion->generation != generation.Value())
+        return -1;
+      seekResult = m_seekCompletion->result;
+    }
+    if (seekResult != iTarget)
       return -1;
 
-    /* wait for any remaining data */
-    if(m_seekPos < iTarget)
-    {
-      CLog::Log(LOGDEBUG, "CFileCache::{} - <{}> waiting for position {}", __FUNCTION__,
-                m_sourcePath, iTarget);
-      if (m_pCache->WaitForData(static_cast<uint32_t>(iTarget - m_seekPos), 10s) <
-          iTarget - m_seekPos)
-      {
-        CLog::Log(LOGWARNING, "CFileCache::{} - <{}> failed to get remaining data", __FUNCTION__,
-                  m_sourcePath);
-        return -1;
-      }
-      m_pCache->Seek(iTarget);
-    }
     m_readPos = iTarget;
     m_seekEvent.Reset();
   }
@@ -706,9 +1104,17 @@ void CFileCache::Close()
   {
     std::lock_guard lock(m_generationSync);
     revokedGeneration = m_sourceGeneration.Current().Value();
+    m_sourceOperationState = SourceOperationState::CLOSED;
+    m_pendingSourceSeek.reset();
+    m_seekCompletion.reset();
     m_sourceGeneration.Revoke();
   }
   CLog::Log(LOGDEBUG, "NETN3 CLOSE revoke generation={} source=<{}>", revokedGeneration,
+            m_sourcePath);
+  CLog::Log(LOGDEBUG, "NETN8 CLOSE revokeGeneration={} operation={} source=<{}>",
+            revokedGeneration, m_operationSequence.Next(m_sourceGeneration.FromValue(revokedGeneration),
+                                                        SourceOperationKind::CLOSE)
+                                  .sequence,
             m_sourcePath);
   RequestCancel();
   CLog::Log(LOGDEBUG, "NETN2 transport cancellation requested <{}>", m_sourcePath);

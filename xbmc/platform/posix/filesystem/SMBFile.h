@@ -58,6 +58,8 @@ extern CSMB smb;
 
 namespace XFILE
 {
+class CTransportCancellation;
+
 class CSMBFile : public IFile
 {
 public:
@@ -66,8 +68,19 @@ public:
   ~CSMBFile() override;
   void Close() override;
   int64_t Seek(int64_t iFilePosition, int iWhence = SEEK_SET) override;
+  int64_t Seek(int64_t iFilePosition,
+               int iWhence,
+               const SourceOperationIdentity& operation,
+               FileOperationResult& result) override;
   ssize_t Read(void* lpBuf, size_t uiBufSize) override;
+  ssize_t Read(void* lpBuf,
+               size_t uiBufSize,
+               const SourceOperationIdentity& operation,
+               FileOperationResult& result) override;
   bool Open(const CURL& url) override;
+  bool Open(const CURL& url,
+            const SourceOperationIdentity& operation,
+            FileOperationResult& result) override;
   bool Exists(const CURL& url) override;
   int Stat(const CURL& url, struct __stat64* buffer) override;
   int Stat(struct __stat64* buffer) override;
@@ -81,6 +94,9 @@ public:
   bool Rename(const CURL& url, const CURL& urlnew) override;
   int GetChunkSize() override;
   int IoControl(IOControl request, void* param) override;
+  void SetTransportCancellation(
+      const std::shared_ptr<CTransportCancellation>& cancellation) override;
+  void RequestCancel() override;
 
 protected:
   CURL m_url;
@@ -88,6 +104,6 @@ protected:
   std::string GetAuthenticatedPath(const CURL &url);
   int64_t m_fileSize;
   int m_fd;
-  bool m_allowRetry;
+  std::shared_ptr<CTransportCancellation> m_transportCancellation;
 };
 }

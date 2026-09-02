@@ -15,8 +15,10 @@
 #include "threads/CriticalSection.h"
 
 #include <chrono>
+#include <cstdint>
 #include <list>
 #include <map>
+#include <vector>
 
 struct nfs_stat_64;
 
@@ -25,6 +27,7 @@ class CNfsConnection : public CCriticalSection
 public:
   struct keepAliveStruct
   {
+    struct nfs_context* pContext;
     std::string exportPath;
     std::chrono::time_point<std::chrono::steady_clock> refreshTime;
   };
@@ -41,6 +44,11 @@ public:
   CNfsConnection();
   ~CNfsConnection();
   bool Connect(const CURL &url, std::string &relativePath);
+  bool PreparePrivateConnection(const CURL& url,
+                                std::string& exportPath,
+                                std::string& relativePath,
+                                std::string& server);
+  void ConfigureContext(struct nfs_context* context) { setOptions(context); }
   struct nfs_context *GetNfsContext() {return m_pNfsContext;}
   uint64_t GetMaxReadChunkSize() {return m_readChunkSize;}
   uint64_t GetMaxWriteChunkSize() {return m_writeChunkSize;}
@@ -60,7 +68,9 @@ public:
   void Deinit();
   //adds the filehandle to the keep alive list or resets
   //the timeout for this filehandle if already in list
-  void resetKeepAlive(const std::string& _exportPath, struct nfsfh* _pFileHandle);
+  void resetKeepAlive(const std::string& _exportPath,
+                      struct nfs_context* _pContext,
+                      struct nfsfh* _pFileHandle);
   //removes file handle from keep alive list
   void removeFromKeepAliveList(struct nfsfh  *_pFileHandle);
 
@@ -100,7 +110,7 @@ private:
   void destroyOpenContexts();
   void destroyContext(const std::string &exportName);
   void resolveHost(const CURL &url);//resolve hostname by dnslookup
-  void keepAlive(const std::string& _exportPath, struct nfsfh* _pFileHandle);
+  void keepAlive(struct nfs_context* _pContext, struct nfsfh* _pFileHandle);
   static void setOptions(struct nfs_context* context);
 };
 
@@ -108,6 +118,8 @@ extern CNfsConnection gNfsConnection;
 
 namespace XFILE
 {
+class CTransportCancellation;
+
   class CNFSFile : public IFile
   {
   public:
@@ -115,8 +127,19 @@ namespace XFILE
     ~CNFSFile() override;
     void Close() override;
     int64_t Seek(int64_t iFilePosition, int iWhence = SEEK_SET) override;
+    int64_t Seek(int64_t iFilePosition,
+                 int iWhence,
+                 const SourceOperationIdentity& operation,
+                 FileOperationResult& result) override;
     ssize_t Read(void* lpBuf, size_t uiBufSize) override;
+    ssize_t Read(void* lpBuf,
+                 size_t uiBufSize,
+                 const SourceOperationIdentity& operation,
+                 FileOperationResult& result) override;
     bool Open(const CURL& url) override;
+    bool Open(const CURL& url,
+              const SourceOperationIdentity& operation,
+              FileOperationResult& result) override;
     bool Exists(const CURL& url) override;
     int Stat(const CURL& url, struct __stat64* buffer) override;
     int Stat(struct __stat64* buffer) override;
@@ -131,18 +154,62 @@ namespace XFILE
     {
       return request == IOControl::SEEK_POSSIBLE ? 1 : -1;
     }
-    int GetChunkSize() override {return static_cast<int>(gNfsConnection.GetMaxReadChunkSize());}
+    int GetChunkSize() override
+    {
+      return static_cast<int>(m_privateContext ? m_privateReadChunkSize
+                                                : gNfsConnection.GetMaxReadChunkSize());
+    }
 
     bool OpenForWrite(const CURL& url, bool bOverWrite = false) override;
     bool Delete(const CURL& url) override;
     bool Rename(const CURL& url, const CURL& urlnew) override;
+    void SetTransportCancellation(
+        const std::shared_ptr<CTransportCancellation>& cancellation) override;
+    void RequestCancel() override;
   protected:
+    struct AsyncCompletion
+    {
+      int status{0};
+      int bytes{0};
+      uint64_t position{0};
+      bool capturePosition{false};
+      bool complete{false};
+    };
+
+    bool OpenPrivate(const CURL& url);
+    bool EnsurePrivateContext();
+    bool WaitForAsync(AsyncCompletion& completion,
+                      const SourceOperationIdentity& operation);
+    ssize_t ExecuteAsyncRead(void* buffer,
+                             size_t size,
+                             uint64_t offset,
+                             const SourceOperationIdentity& operation,
+                             AsyncCompletion& completion,
+                             std::vector<uint8_t>& operationBuffer);
+    bool ExecuteAsyncSeek(int64_t position,
+                          int whence,
+                          const SourceOperationIdentity& operation,
+                          AsyncCompletion& completion);
+    static void AsyncCallback(int status,
+                              struct nfs_context* context,
+                              void* data,
+                              void* privateData);
+    void RetirePrivateContext();
+    void DrainWakePipe() const;
+
     CURL m_url;
     bool IsValidFile(const std::string& strFileName);
     int64_t m_fileSize = 0;
     struct nfsfh *m_pFileHandle;
     struct nfs_context *m_pNfsContext;//current nfs context
     std::string m_exportPath;
+    std::shared_ptr<CTransportCancellation> m_transportCancellation;
+    bool m_privateContext{false};
+    bool m_privateContextUsable{false};
+    uint64_t m_nextReadOffset{0};
+    uint64_t m_privateReadChunkSize{0};
+#if !defined(TARGET_WINDOWS)
+    int m_wakePipe[2]{-1, -1};
+#endif
   };
 }
-

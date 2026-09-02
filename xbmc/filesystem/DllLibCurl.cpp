@@ -87,6 +87,24 @@ CURLMcode DllLibCurl::multi_timeout(CURLM* multi_handle, long* timeout)
   return curl_multi_timeout(multi_handle, timeout);
 }
 
+CURLMcode DllLibCurl::multi_poll(CURLM* multi_handle, int timeout_ms, int* numfds)
+{
+#if LIBCURL_VERSION_NUM >= 0x074200 // CURL_AT_LEAST_VERSION(7, 66, 0)
+  // curl_multi_wakeup() is available from 7.68.0. For 7.66/7.67 this poll
+  // is still functional, but cancellation cannot wake it early.
+  return curl_multi_poll(multi_handle, nullptr, 0, timeout_ms, numfds);
+#elif LIBCURL_VERSION_NUM >= 0x071C00 // CURL_AT_LEAST_VERSION(7, 28, 0)
+  // curl_multi_poll() is unavailable. This fallback is deliberately not
+  // considered wakeable: curl_multi_wakeup() was added in 7.68.0 and does
+  // not wake curl_multi_wait().
+  return curl_multi_wait(multi_handle, nullptr, 0, timeout_ms, numfds);
+#else
+  // No supported libcurl multi wait primitive is available.
+  *numfds = 0;
+  return CURLM_BAD_FUNCTION_ARGUMENT;
+#endif
+}
+
 CURLMcode DllLibCurl::multi_wakeup(CURLM* multi_handle)
 {
 #if LIBCURL_VERSION_NUM >= 0x074400 // CURL_AT_LEAST_VERSION(7, 68, 0)

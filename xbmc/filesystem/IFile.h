@@ -14,7 +14,7 @@
 //
 //////////////////////////////////////////////////////////////////////
 
-#include "SourceGeneration.h"
+#include "SourceOperation.h"
 
 #include <memory>
 #include <stdint.h>
@@ -55,6 +55,25 @@ public:
   virtual bool Open(const CURL& url, const CSourceGeneration::Token& generation)
   {
     return Open(url);
+  }
+  virtual bool Open(const CURL& url,
+                    const SourceOperationIdentity& operation,
+                    FileOperationResult& result)
+  {
+    if (!operation.generation.IsCurrent())
+    {
+      SetOperationResult(result, operation, {FileOperationStatusCode::STALE, 0, 0});
+      return false;
+    }
+
+    const bool opened = Open(url, operation.generation);
+    SetOperationResult(result, operation,
+                       {operation.generation.IsCurrent()
+                            ? (opened ? FileOperationStatusCode::SUCCESS
+                                      : FileOperationStatusCode::TERMINAL_TRANSPORT_FAILURE)
+                            : FileOperationStatusCode::STALE,
+                        0, 0});
+    return opened && operation.generation.IsCurrent();
   }
   virtual bool OpenForWrite(const CURL& url, bool bOverWrite = false) { return false; }
   virtual bool ReOpen(const CURL& url) { return false; }
@@ -99,6 +118,26 @@ public:
   {
     return Read(bufPtr, bufSize);
   }
+  virtual ssize_t Read(void* bufPtr,
+                       size_t bufSize,
+                       const SourceOperationIdentity& operation,
+                       FileOperationResult& result)
+  {
+    if (!operation.generation.IsCurrent())
+    {
+      SetOperationResult(result, operation, {FileOperationStatusCode::STALE, 0, 0});
+      return -1;
+    }
+
+    const ssize_t bytes = Read(bufPtr, bufSize, operation.generation);
+    const auto code = !operation.generation.IsCurrent()
+                          ? FileOperationStatusCode::STALE
+                          : (bytes > 0 ? FileOperationStatusCode::SUCCESS
+                                       : (bytes == 0 ? FileOperationStatusCode::END_OF_INPUT
+                                                     : FileOperationStatusCode::TERMINAL_TRANSPORT_FAILURE));
+    SetOperationResult(result, operation, {code, 0, 0});
+    return operation.generation.IsCurrent() ? bytes : -1;
+  }
   /**
    * Attempt to write bufSize bytes from buffer bufPtr into currently opened file.
    * @param bufPtr  pointer to buffer
@@ -140,6 +179,25 @@ public:
                        const CSourceGeneration::Token& generation)
   {
     return Seek(iFilePosition, iWhence);
+  }
+  virtual int64_t Seek(int64_t iFilePosition,
+                       int iWhence,
+                       const SourceOperationIdentity& operation,
+                       FileOperationResult& result)
+  {
+    if (!operation.generation.IsCurrent())
+    {
+      SetOperationResult(result, operation, {FileOperationStatusCode::STALE, 0, 0});
+      return -1;
+    }
+
+    const int64_t position = Seek(iFilePosition, iWhence, operation.generation);
+    const auto code = !operation.generation.IsCurrent()
+                          ? FileOperationStatusCode::STALE
+                          : (position == iFilePosition ? FileOperationStatusCode::SUCCESS
+                                                        : FileOperationStatusCode::TERMINAL_TRANSPORT_FAILURE);
+    SetOperationResult(result, operation, {code, 0, 0});
+    return operation.generation.IsCurrent() ? position : -1;
   }
   virtual void Close() = 0;
   virtual int64_t GetPosition() = 0;

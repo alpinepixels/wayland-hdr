@@ -32,6 +32,20 @@ bool COverrideFile::Open(const CURL& url)
   return m_file.Open(strFileName);
 }
 
+bool COverrideFile::Open(const CURL& url, const CSourceGeneration::Token& generation)
+{
+  const std::string strFileName = TranslatePath(url);
+  return m_file.Open(CURL(strFileName), generation);
+}
+
+bool COverrideFile::Open(const CURL& url,
+                         const SourceOperationIdentity& operation,
+                         FileOperationResult& result)
+{
+  const std::string strFileName = TranslatePath(url);
+  return m_file.Open(CURL(strFileName), operation, result);
+}
+
 bool COverrideFile::OpenForWrite(const CURL& url, bool bOverWrite /* = false */)
 {
   if (!m_writable)
@@ -87,6 +101,21 @@ ssize_t COverrideFile::Read(void* lpBuf, size_t uiBufSize)
   return m_file.Read(lpBuf, uiBufSize);
 }
 
+ssize_t COverrideFile::Read(void* lpBuf,
+                            size_t uiBufSize,
+                            const CSourceGeneration::Token& generation)
+{
+  return m_file.Read(lpBuf, uiBufSize, generation);
+}
+
+ssize_t COverrideFile::Read(void* lpBuf,
+                            size_t uiBufSize,
+                            const SourceOperationIdentity& operation,
+                            FileOperationResult& result)
+{
+  return m_file.Read(lpBuf, uiBufSize, operation, result);
+}
+
 ssize_t COverrideFile::Write(const void* lpBuf, size_t uiBufSize)
 {
   if (!m_writable)
@@ -98,6 +127,32 @@ ssize_t COverrideFile::Write(const void* lpBuf, size_t uiBufSize)
 int64_t COverrideFile::Seek(int64_t iFilePosition, int iWhence /*=SEEK_SET*/)
 {
   return m_file.Seek(iFilePosition, iWhence);
+}
+
+int64_t COverrideFile::Seek(int64_t iFilePosition,
+                            int iWhence,
+                            const CSourceGeneration::Token& generation)
+{
+  return m_file.Seek(iFilePosition, iWhence, generation);
+}
+
+int64_t COverrideFile::Seek(int64_t iFilePosition,
+                            int iWhence,
+                            const SourceOperationIdentity& operation,
+                            FileOperationResult& result)
+{
+  return m_file.Seek(iFilePosition, iWhence, operation, result);
+}
+
+void COverrideFile::SetTransportCancellation(
+    const std::shared_ptr<CTransportCancellation>& cancellation)
+{
+  m_file.SetTransportCancellation(cancellation);
+}
+
+void COverrideFile::RequestCancel()
+{
+  m_file.RequestCancel();
 }
 
 void COverrideFile::Close()

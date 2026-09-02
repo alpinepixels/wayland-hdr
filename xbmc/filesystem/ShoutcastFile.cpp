@@ -29,6 +29,7 @@
 #include "utils/RegExp.h"
 #include "utils/StringUtils.h"
 #include "utils/UrlOptions.h"
+#include "utils/log.h"
 
 #include <climits>
 #include <memory>
@@ -80,7 +81,9 @@ std::string CShoutcastFile::DecodeToUTF8(const std::string& str)
   return ret;
 }
 
-bool CShoutcastFile::Open(const CURL& url)
+bool CShoutcastFile::OpenInternal(const CURL& url,
+                                  const SourceOperationIdentity* operation,
+                                  FileOperationResult* result)
 {
   CURL url2(url);
   url2.SetProtocolOptions(url2.GetProtocolOptions()+"&noshout=true&Icy-MetaData=1");
@@ -92,8 +95,51 @@ bool CShoutcastFile::Open(const CURL& url)
   std::string icyTitle;
   std::string icyGenre;
 
-  bool result = m_file.Open(url2);
-  if (result)
+  FileOperationResult innerResult;
+  SourceOperationIdentity innerOperation;
+  const bool operationQualified = operation && result;
+  if (operationQualified)
+  {
+    innerOperation = m_operationSequence.Next(
+        operation->generation, SourceOperationKind::OPEN, operation->sequence);
+    CLog::Log(LOGDEBUG,
+              "NETN8 SHOUTCAST OPEN generation={} operation={} parent={} child={}",
+              operation->generation.Value(), operation->sequence, operation->sequence,
+              innerOperation.sequence);
+    if (!operation->generation.IsCurrent())
+    {
+      SetOperationResult(*result, *operation, {FileOperationStatusCode::STALE, 0, 0});
+      return false;
+    }
+  }
+
+  const bool opened = operationQualified
+                          ? m_file.Open(url2, innerOperation, innerResult)
+                          : m_file.Open(url2);
+  if (operationQualified)
+  {
+    if (!innerResult.operation.Matches(innerOperation))
+    {
+      SetOperationResult(*result, *operation,
+                         {FileOperationStatusCode::TERMINAL_TRANSPORT_FAILURE, 0, 0});
+      return false;
+    }
+
+    SetOperationResult(*result, *operation, innerResult.status);
+    CLog::Log(LOGDEBUG,
+              "NETN8 SHOUTCAST OPEN completion generation={} operation={} child={} "
+              "classification={}",
+              operation->generation.Value(), operation->sequence, innerOperation.sequence,
+              FileOperationStatusCodeName(innerResult.status.code));
+    if (!opened || !operation->generation.IsCurrent())
+    {
+      if (!operation->generation.IsCurrent())
+        SetOperationResult(*result, *operation, {FileOperationStatusCode::STALE, 0, 0});
+      return false;
+    }
+  }
+
+  if (opened)
   {
     m_fileCharset = m_file.GetProperty(FileProperty::CONTENT_CHARSET);
 
@@ -117,7 +163,7 @@ bool CShoutcastFile::Open(const CURL& url)
 
   m_buffer = new char[16*255];
 
-  if (result)
+  if (operationQualified)
   {
     std::unique_lock lock(m_tagSection);
 
@@ -130,7 +176,19 @@ bool CShoutcastFile::Open(const CURL& url)
     m_tagChange.Set();
   }
 
-  return result;
+  return opened;
+}
+
+bool CShoutcastFile::Open(const CURL& url)
+{
+  return OpenInternal(url, nullptr, nullptr);
+}
+
+bool CShoutcastFile::Open(const CURL& url,
+                          const SourceOperationIdentity& operation,
+                          FileOperationResult& result)
+{
+  return OpenInternal(url, &operation, &result);
 }
 
 ssize_t CShoutcastFile::Read(void* lpBuf, size_t uiBufSize)
@@ -159,9 +217,124 @@ ssize_t CShoutcastFile::Read(void* lpBuf, size_t uiBufSize)
   return toRead;
 }
 
+ssize_t CShoutcastFile::Read(void* lpBuf,
+                             size_t uiBufSize,
+                             const SourceOperationIdentity& operation,
+                             FileOperationResult& result)
+{
+  SetOperationResult(result, operation,
+                     {operation.generation.IsCurrent()
+                          ? FileOperationStatusCode::TERMINAL_TRANSPORT_FAILURE
+                          : FileOperationStatusCode::STALE,
+                      0, 0});
+
+  if (!operation.generation.IsCurrent())
+  {
+    SetOperationResult(result, operation, {FileOperationStatusCode::STALE, 0, 0});
+    return -1;
+  }
+
+  if (uiBufSize > SSIZE_MAX)
+    uiBufSize = SSIZE_MAX;
+
+  if (m_currint >= m_metaint && m_metaint > 0)
+  {
+    unsigned char header{0};
+    const auto headerOperation =
+        m_operationSequence.Next(operation.generation, SourceOperationKind::READ,
+                                 operation.sequence);
+    CLog::Log(LOGDEBUG,
+              "NETN8 SHOUTCAST READ generation={} operation={} parent={} child={} role=ICY_HEADER",
+              operation.generation.Value(), operation.sequence, operation.sequence,
+              headerOperation.sequence);
+    FileOperationResult headerResult;
+    const ssize_t headerBytes = m_file.Read(&header, 1, headerOperation, headerResult);
+    if (!headerResult.operation.Matches(headerOperation))
+    {
+      SetOperationResult(result, operation,
+                         {FileOperationStatusCode::TERMINAL_TRANSPORT_FAILURE, 0, 0});
+      return -1;
+    }
+    if (headerBytes != 1)
+    {
+      CLog::Log(LOGDEBUG,
+                "NETN8 SHOUTCAST READ completion generation={} operation={} child={} "
+                "role=ICY_HEADER classification={}",
+                operation.generation.Value(), operation.sequence, headerOperation.sequence,
+                FileOperationStatusCodeName(headerResult.status.code));
+      SetOperationResult(result, operation, headerResult.status);
+      if (!operation.generation.IsCurrent())
+        SetOperationResult(result, operation, {FileOperationStatusCode::STALE, 0, 0});
+      return -1;
+    }
+
+    if (!ReadTruncated(m_buffer, header * 16, operation, result))
+      return -1;
+
+    ExtractTagInfo(m_buffer);
+    m_discarded += header * 16 + 1;
+    m_currint = 0;
+  }
+
+  if (!operation.generation.IsCurrent())
+  {
+    SetOperationResult(result, operation, {FileOperationStatusCode::STALE, 0, 0});
+    return -1;
+  }
+
+  ssize_t toRead;
+  if (m_metaint > 0)
+    toRead = std::min<size_t>(uiBufSize, m_metaint - m_currint);
+  else
+    toRead = std::min<size_t>(uiBufSize, 16 * 255);
+
+  const auto payloadOperation =
+      m_operationSequence.Next(operation.generation, SourceOperationKind::READ,
+                               operation.sequence);
+  CLog::Log(LOGDEBUG,
+            "NETN8 SHOUTCAST READ generation={} operation={} parent={} child={} role=PAYLOAD",
+            operation.generation.Value(), operation.sequence, operation.sequence,
+            payloadOperation.sequence);
+  FileOperationResult payloadResult;
+  const ssize_t bytes = m_file.Read(lpBuf, toRead, payloadOperation, payloadResult);
+  if (!payloadResult.operation.Matches(payloadOperation))
+  {
+    SetOperationResult(result, operation,
+                       {FileOperationStatusCode::TERMINAL_TRANSPORT_FAILURE, 0, 0});
+    return -1;
+  }
+
+  if (!operation.generation.IsCurrent())
+  {
+    SetOperationResult(result, operation, {FileOperationStatusCode::STALE, 0, 0});
+    return -1;
+  }
+
+  SetOperationResult(result, operation, payloadResult.status);
+  CLog::Log(LOGDEBUG,
+            "NETN8 SHOUTCAST READ completion generation={} operation={} child={} role=PAYLOAD "
+            "bytes={} classification={}",
+            operation.generation.Value(), operation.sequence, payloadOperation.sequence, bytes,
+            FileOperationStatusCodeName(payloadResult.status.code));
+  if (bytes > 0)
+    m_currint += bytes;
+  return bytes;
+}
+
 int64_t CShoutcastFile::Seek(int64_t iFilePosition, int iWhence)
 {
   return -1;
+}
+
+void CShoutcastFile::SetTransportCancellation(
+    const std::shared_ptr<CTransportCancellation>& cancellation)
+{
+  m_file.SetTransportCancellation(cancellation);
+}
+
+void CShoutcastFile::RequestCancel()
+{
+  m_file.RequestCancel();
 }
 
 void CShoutcastFile::Close()
@@ -326,6 +499,51 @@ void CShoutcastFile::ReadTruncated(char* buf2, int size)
     size -= read;
     buf += read;
   }
+}
+
+bool CShoutcastFile::ReadTruncated(char* buf2,
+                                   int size,
+                                   const SourceOperationIdentity& operation,
+                                   FileOperationResult& result)
+{
+  char* buf = buf2;
+  while (size > 0)
+  {
+    if (!operation.generation.IsCurrent())
+    {
+      SetOperationResult(result, operation, {FileOperationStatusCode::STALE, 0, 0});
+      return false;
+    }
+
+    const auto innerOperation =
+        m_operationSequence.Next(operation.generation, SourceOperationKind::READ,
+                                 operation.sequence);
+    CLog::Log(LOGDEBUG,
+              "NETN8 SHOUTCAST READ generation={} operation={} parent={} child={} role=ICY_METADATA",
+              operation.generation.Value(), operation.sequence, operation.sequence,
+              innerOperation.sequence);
+    FileOperationResult innerResult;
+    const ssize_t bytes = m_file.Read(buf, size, innerOperation, innerResult);
+    if (!innerResult.operation.Matches(innerOperation))
+    {
+      SetOperationResult(result, operation,
+                         {FileOperationStatusCode::TERMINAL_TRANSPORT_FAILURE, 0, 0});
+      return false;
+    }
+    if (bytes <= 0)
+    {
+      SetOperationResult(result, operation, innerResult.status);
+      if (!operation.generation.IsCurrent())
+        SetOperationResult(result, operation, {FileOperationStatusCode::STALE, 0, 0});
+      return false;
+    }
+
+    size -= bytes;
+    buf += bytes;
+  }
+
+  SetOperationResult(result, operation, {FileOperationStatusCode::SUCCESS, 0, 0});
+  return true;
 }
 
 int CShoutcastFile::IoControl(IOControl control, void* payload)

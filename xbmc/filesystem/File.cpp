@@ -254,13 +254,44 @@ bool CFile::Open(const std::string& strFileName, const unsigned int flags)
 
 bool CFile::Open(const CURL& file, const unsigned int flags)
 {
+  return OpenInternal(file, flags, nullptr, nullptr);
+}
+
+bool CFile::OpenInternal(const CURL& file,
+                         const unsigned int flags,
+                         const SourceOperationIdentity* operation,
+                         FileOperationResult* result)
+{
+  if (operation && result)
+  {
+    SetOperationResult(*result, *operation,
+                       {operation->generation.IsCurrent()
+                            ? FileOperationStatusCode::TERMINAL_TRANSPORT_FAILURE
+                            : FileOperationStatusCode::STALE,
+                        0, 0});
+    if (!operation->generation.IsCurrent())
+      return false;
+  }
+
+  const auto openImplementation = [&](const CURL& target) {
+    const bool opened = operation && result ? m_pFile->Open(target, *operation, *result)
+                                           : m_pFile->Open(target);
+    if (operation && result && !result->operation.Matches(*operation))
+    {
+      SetOperationResult(*result, *operation,
+                         {FileOperationStatusCode::TERMINAL_TRANSPORT_FAILURE, 0, 0});
+      return false;
+    }
+    return opened;
+  };
+
   if (m_pFile)
   {
     if (m_injectedImplementation)
     {
       m_flags = flags;
       m_pFile->SetTransportCancellation(m_transportCancellation);
-      return m_pFile->Open(URIUtils::SubstitutePath(file));
+      return openImplementation(URIUtils::SubstitutePath(file));
     }
 
     if ((flags & READ_REOPEN) == 0)
@@ -341,11 +372,14 @@ bool CFile::Open(const CURL& file, const unsigned int flags)
     if (!m_pFile)
       return false;
 
+    if (m_transportCancellation)
+      m_pFile->SetTransportCancellation(m_transportCancellation);
+
     CURL authUrl = URIUtils::AddCredentials(url);
 
     try
     {
-      if (!m_pFile->Open(authUrl))
+      if (!openImplementation(authUrl))
         return false;
     }
     catch (CRedirectException *pRedirectEx)
@@ -359,16 +393,19 @@ bool CFile::Open(const CURL& file, const unsigned int flags)
         m_pFile.reset(pRedirectEx->m_pNewFileImp);
         delete pRedirectEx;
 
+        if (m_transportCancellation)
+          m_pFile->SetTransportCancellation(m_transportCancellation);
+
         if (pNewUrl)
         {
           CURL newAuthUrl = URIUtils::AddCredentials(*pNewUrl);
 
-          if (!m_pFile->Open(newAuthUrl))
+          if (!openImplementation(newAuthUrl))
             return false;
         }
         else
         {
-          if (!m_pFile->Open(authUrl))
+          if (!openImplementation(authUrl))
             return false;
         }
       }
@@ -397,6 +434,14 @@ bool CFile::Open(const CURL& file, const unsigned int flags)
   catch (...) { CLog::Log(LOGERROR, "{} - Unhandled exception", __FUNCTION__); }
   CLog::Log(LOGERROR, "{} - Error opening {}", __FUNCTION__, file.GetRedacted());
   return false;
+}
+
+bool CFile::Open(const CURL& file,
+                 const SourceOperationIdentity& operation,
+                 FileOperationResult& result)
+{
+  return OpenInternal(file, READ_NO_CACHE | READ_TRUNCATED | READ_NO_BUFFER, &operation,
+                      &result);
 }
 
 bool CFile::Open(const CURL& file, const CSourceGeneration::Token& generation)
@@ -718,6 +763,40 @@ ssize_t CFile::Read(void* lpBuf, size_t uiBufSize, const CSourceGeneration::Toke
   }
 }
 
+ssize_t CFile::Read(void* lpBuf,
+                    size_t uiBufSize,
+                    const SourceOperationIdentity& operation,
+                    FileOperationResult& result)
+{
+  SetOperationResult(result, operation,
+                     {operation.generation.IsCurrent()
+                          ? FileOperationStatusCode::TERMINAL_TRANSPORT_FAILURE
+                          : FileOperationStatusCode::STALE,
+                      0, 0});
+  if (!m_pFile || !operation.generation.IsCurrent())
+    return -1;
+
+  try
+  {
+    const ssize_t bytes = m_pFile->Read(lpBuf, uiBufSize, operation, result);
+    if (!result.operation.Matches(operation))
+    {
+      SetOperationResult(result, operation,
+                         {FileOperationStatusCode::TERMINAL_TRANSPORT_FAILURE, 0, 0});
+      return -1;
+    }
+    return operation.generation.IsCurrent() ? bytes : -1;
+  }
+  XBMCCOMMONS_HANDLE_UNCHECKED
+  catch (...)
+  {
+    CLog::Log(LOGERROR, "{} - Unhandled exception", __FUNCTION__);
+    SetOperationResult(result, operation,
+                       {FileOperationStatusCode::TERMINAL_TRANSPORT_FAILURE, 0, 0});
+    return -1;
+  }
+}
+
 //*********************************************************************************************
 void CFile::Close()
 {
@@ -807,6 +886,40 @@ int64_t CFile::Seek(int64_t iFilePosition, int iWhence, const CSourceGeneration:
   catch (...)
   {
     CLog::Log(LOGERROR, "{} - Unhandled exception", __FUNCTION__);
+    return -1;
+  }
+}
+
+int64_t CFile::Seek(int64_t iFilePosition,
+                    int iWhence,
+                    const SourceOperationIdentity& operation,
+                    FileOperationResult& result)
+{
+  SetOperationResult(result, operation,
+                     {operation.generation.IsCurrent()
+                          ? FileOperationStatusCode::TERMINAL_TRANSPORT_FAILURE
+                          : FileOperationStatusCode::STALE,
+                      0, 0});
+  if (!m_pFile || !operation.generation.IsCurrent())
+    return -1;
+
+  try
+  {
+    const int64_t position = m_pFile->Seek(iFilePosition, iWhence, operation, result);
+    if (!result.operation.Matches(operation))
+    {
+      SetOperationResult(result, operation,
+                         {FileOperationStatusCode::TERMINAL_TRANSPORT_FAILURE, 0, 0});
+      return -1;
+    }
+    return operation.generation.IsCurrent() ? position : -1;
+  }
+  XBMCCOMMONS_HANDLE_UNCHECKED
+  catch (...)
+  {
+    CLog::Log(LOGERROR, "{} - Unhandled exception", __FUNCTION__);
+    SetOperationResult(result, operation,
+                       {FileOperationStatusCode::TERMINAL_TRANSPORT_FAILURE, 0, 0});
     return -1;
   }
 }

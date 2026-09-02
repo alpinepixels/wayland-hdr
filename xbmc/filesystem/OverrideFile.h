@@ -20,6 +20,10 @@ public:
   ~COverrideFile() override;
 
   bool Open(const CURL& url) override;
+  bool Open(const CURL& url, const CSourceGeneration::Token& generation) override;
+  bool Open(const CURL& url,
+            const SourceOperationIdentity& operation,
+            FileOperationResult& result) override;
   bool Exists(const CURL& url) override;
   int Stat(const CURL& url, struct __stat64* buffer) override;
   int Stat(struct __stat64* buffer) override;
@@ -28,8 +32,23 @@ public:
   bool Rename(const CURL& url, const CURL& urlnew) override;
 
   ssize_t Read(void* lpBuf, size_t uiBufSize) override;
+  ssize_t Read(void* lpBuf, size_t uiBufSize,
+               const CSourceGeneration::Token& generation) override;
+  ssize_t Read(void* lpBuf,
+               size_t uiBufSize,
+               const SourceOperationIdentity& operation,
+               FileOperationResult& result) override;
   ssize_t Write(const void* lpBuf, size_t uiBufSize) override;
   int64_t Seek(int64_t iFilePosition, int iWhence = SEEK_SET) override;
+  int64_t Seek(int64_t iFilePosition, int iWhence,
+               const CSourceGeneration::Token& generation) override;
+  int64_t Seek(int64_t iFilePosition,
+               int iWhence,
+               const SourceOperationIdentity& operation,
+               FileOperationResult& result) override;
+  void SetTransportCancellation(
+      const std::shared_ptr<CTransportCancellation>& cancellation) override;
+  void RequestCancel() override;
   void Close() override;
   int64_t GetPosition() override;
   int64_t GetLength() override;

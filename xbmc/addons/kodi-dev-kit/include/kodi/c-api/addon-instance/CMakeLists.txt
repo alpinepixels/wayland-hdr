@@ -12,6 +12,7 @@ set(HEADERS
   screensaver.h
   shaderpreset.h
   vfs.h
+  vfs_operations.h
   video_codec.h
   visualization.h
 )

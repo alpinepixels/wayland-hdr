@@ -7,6 +7,7 @@
  */
 
 #include "filesystem/SourceGeneration.h"
+#include "filesystem/SourceOperation.h"
 #include "filesystem/TransportCancellation.h"
 
 #include <gtest/gtest.h>
@@ -61,4 +62,20 @@ TEST(TestSourceGeneration, CancellationAndGenerationAreIndependent)
   (void)generations.Advance();
   EXPECT_FALSE(generation.IsCurrent());
   EXPECT_TRUE(cancellation.IsCancelled());
+}
+
+TEST(TestSourceGeneration, OperationSequenceIsDistinctFromGeneration)
+{
+  CSourceGeneration generations;
+  const auto generation = generations.Advance();
+  XFILE::SourceOperationSequence operations;
+
+  const auto read = operations.Next(generation, XFILE::SourceOperationKind::READ);
+  const auto retry = operations.Next(generation, XFILE::SourceOperationKind::RETRY,
+                                    read.sequence);
+
+  EXPECT_EQ(generation.Value(), read.generation.Value());
+  EXPECT_EQ(generation.Value(), retry.generation.Value());
+  EXPECT_LT(read.sequence, retry.sequence);
+  EXPECT_EQ(read.sequence, retry.parent);
 }

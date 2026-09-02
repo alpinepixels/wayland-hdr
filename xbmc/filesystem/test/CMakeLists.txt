@@ -4,6 +4,7 @@ set(SOURCES TestDirectory.cpp
             TestFile.cpp
             TestFileFactory.cpp
             TestFileCacheCancellation.cpp
+            TestControlledHttpTransport.cpp
             TestSourceGeneration.cpp
             TestTransportCancellation.cpp
             TestZipFile.cpp

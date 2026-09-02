@@ -57,6 +57,7 @@ public:
                         fd_set* exc_fd_set,
                         int* max_fd);
   CURLMcode multi_timeout(CURLM* multi_handle, long* timeout);
+  CURLMcode multi_poll(CURLM* multi_handle, int timeout_ms, int* numfds);
   CURLMcode multi_wakeup(CURLM* multi_handle);
   CURLMsg* multi_info_read(CURLM* multi_handle, int* msgs_in_queue);
   CURLMcode multi_cleanup(CURLM* handle);

@@ -9,6 +9,7 @@
 #pragma once
 
 #include "c-api/addon_base.h"
+#include "c-api/addon-instance/vfs_operations.h"
 #include "versions.h"
 
 #include <assert.h> /* assert */
@@ -816,6 +817,22 @@ public:
   /// given by child.
   ///
   virtual ADDON_STATUS Create() { return ADDON_STATUS_OK; }
+  //----------------------------------------------------------------------------
+
+  //============================================================================
+  /// @brief Return the optional VFS source-operation interface.
+  ///
+  /// The legacy VFS ABI remains available when this returns nullptr. Add-ons
+  /// must explicitly override this method to opt into operation-qualified VFS
+  /// calls; merely including the SDK does not advertise any capabilities.
+  ///
+  /// @param[in] requestedVersion Operation interface ABI version.
+  /// @return An immutable operation table, or nullptr when unsupported.
+  virtual const KodiToAddonFuncTable_VFSOperations_V1* GetVFSOperations(
+      uint32_t requestedVersion)
+  {
+    return nullptr;
+  }
   //----------------------------------------------------------------------------
 
   //============================================================================
@@ -2060,6 +2077,12 @@ inline void ATTR_DLL_LOCAL Log(const ADDON_LOG loglevel, const char* format, ...
   extern "C" ATTR_DLL_EXPORT const char* ADDON_GetTypeMinVersion(int type) \
   { \
     return kodi::addon::GetTypeMinVersion(type); \
+  } \
+  extern "C" ATTR_DLL_EXPORT const KodiToAddonFuncTable_VFSOperations_V1* \
+      ADDON_GetVFSOperations(uint32_t requestedVersion) \
+  { \
+    return static_cast<kodi::addon::CAddonBase*>(CPrivateBase::m_interface->addonBase) \
+        ->GetVFSOperations(requestedVersion); \
   } \
   AddonGlobalInterface* kodi::addon::CPrivateBase::m_interface = nullptr;
 //------------------------------------------------------------------------------

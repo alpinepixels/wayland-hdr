@@ -38,6 +38,9 @@ public:
   int64_t GetPosition() override;
   int64_t GetLength() override;
   bool Open(const CURL& url) override;
+  bool Open(const CURL& url,
+            const SourceOperationIdentity& operation,
+            FileOperationResult& result) override;
   bool Exists(const CURL& url) override { return true; }
   int Stat(const CURL& url, struct __stat64* buffer) override
   {
@@ -45,7 +48,14 @@ public:
     return -1;
   }
   ssize_t Read(void* lpBuf, size_t uiBufSize) override;
+  ssize_t Read(void* lpBuf,
+               size_t uiBufSize,
+               const SourceOperationIdentity& operation,
+               FileOperationResult& result) override;
   int64_t Seek(int64_t iFilePosition, int iWhence = SEEK_SET) override;
+  void SetTransportCancellation(
+      const std::shared_ptr<CTransportCancellation>& cancellation) override;
+  void RequestCancel() override;
   void Close() override;
   int IoControl(IOControl request, void* param) override;
 
@@ -53,11 +63,20 @@ public:
 protected:
   bool ExtractTagInfo(const char* buf);
   void ReadTruncated(char* buf2, int size);
+  bool ReadTruncated(char* buf2,
+                     int size,
+                     const SourceOperationIdentity& operation,
+                     FileOperationResult& result);
 
 private:
+  bool OpenInternal(const CURL& url,
+                    const SourceOperationIdentity* operation,
+                    FileOperationResult* result);
+
   std::string DecodeToUTF8(const std::string& str);
 
   CCurlFile m_file;
+  SourceOperationSequence m_operationSequence;
   std::string m_fileCharset;
   int m_metaint;
   int m_discarded; // data used for tags
@@ -73,4 +92,3 @@ private:
   std::shared_ptr<MUSIC_INFO::CMusicInfoTag> m_masterTag;
 };
 }
-

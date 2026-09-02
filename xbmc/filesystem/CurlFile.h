@@ -39,6 +39,9 @@ namespace XFILE
       ~CCurlFile() override;
       bool Open(const CURL& url) override;
       bool Open(const CURL& url, const CSourceGeneration::Token& generation) override;
+      bool Open(const CURL& url,
+                const SourceOperationIdentity& operation,
+                FileOperationResult& result) override;
       bool OpenForWrite(const CURL& url, bool bOverWrite = false) override;
       bool ReOpen(const CURL& url) override;
       void SetTransportCancellation(
@@ -50,6 +53,10 @@ namespace XFILE
       int64_t Seek(int64_t iFilePosition,
                    int iWhence,
                    const CSourceGeneration::Token& generation) override;
+      int64_t Seek(int64_t iFilePosition,
+                   int iWhence,
+                   const SourceOperationIdentity& operation,
+                   FileOperationResult& result) override;
       int64_t GetPosition() override;
       int64_t GetLength() override;
       int Stat(const CURL& url, struct __stat64* buffer) override;
@@ -62,6 +69,10 @@ namespace XFILE
       ssize_t Read(void* lpBuf,
                    size_t uiBufSize,
                    const CSourceGeneration::Token& generation) override;
+      ssize_t Read(void* lpBuf,
+                   size_t uiBufSize,
+                   const SourceOperationIdentity& operation,
+                   FileOperationResult& result) override;
       ssize_t Write(const void* lpBuf, size_t uiBufSize) override;
       const std::string GetProperty(XFILE::FileProperty type, const std::string &name = "") const override;
       const std::vector<std::string> GetPropertyValues(XFILE::FileProperty type, const std::string &name = "") const override;
@@ -127,8 +138,8 @@ namespace XFILE
           bool m_isPaused;
           bool m_sendRange;
           bool m_bLastError;
-          bool m_bRetry;
           std::shared_ptr<CTransportCancellation> m_transportCancellation;
+          std::shared_ptr<CTransportCancellation> m_operationCancellation;
 
           char* m_readBuffer;
 
@@ -144,21 +155,33 @@ namespace XFILE
           size_t HeaderCallback(void *ptr, size_t size, size_t nmemb);
 
           bool Seek(int64_t pos);
+          bool Seek(int64_t pos, FileOperationStatus& status);
           ssize_t Read(void* lpBuf, size_t uiBufSize);
+          ssize_t Read(void* lpBuf, size_t uiBufSize, FileOperationStatus& status);
           ReadLineResult ReadLine(char* buffer, std::size_t bufferSize);
-          int8_t FillBuffer(unsigned int want);
+          int8_t FillBuffer(unsigned int want, FileOperationStatus& status);
           void SetReadBuffer(const void* lpBuf, int64_t uiBufSize);
 
           void SetResume(void);
           long Connect(unsigned int size);
+          long Connect(unsigned int size, FileOperationStatus& status, bool requireData = false);
           void Disconnect();
           void SetTransportCancellation(
               const std::shared_ptr<CTransportCancellation>& cancellation);
+          void BeginOperation();
+          void CancelOperation();
           bool IsTransportCancellationRequested() const noexcept;
           void Wake();
       };
 
     protected:
+      bool OpenInternal(const CURL& url,
+                        const SourceOperationIdentity* operation,
+                        FileOperationResult* result);
+      int64_t SeekInternal(int64_t iFilePosition,
+                           int iWhence,
+                           const SourceOperationIdentity* operation,
+                           FileOperationResult* result);
       void ParseAndCorrectUrl(CURL &url);
       void SetCommonOptions(CReadState* state, bool failOnError = true);
       void SetRequestHeaders(CReadState* state);
@@ -204,7 +227,6 @@ namespace XFILE
       bool m_multisession;
       bool m_skipshout;
       bool m_postdataset;
-      bool m_allowRetry;
       bool m_verifyPeer = true;
       bool m_failOnError = true;
       curl_slist* m_dnsCacheList = nullptr;

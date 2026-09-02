@@ -15,7 +15,7 @@
 //////////////////////////////////////////////////////////////////////
 
 #include "IFileTypes.h"
-#include "SourceGeneration.h"
+#include "SourceOperation.h"
 #include "URL.h"
 
 #include <iostream>
@@ -60,6 +60,9 @@ public:
   */
   bool Open(const CURL& file, const unsigned int flags = 0);
   bool Open(const CURL& file, const CSourceGeneration::Token& generation);
+  bool Open(const CURL& file,
+            const SourceOperationIdentity& operation,
+            FileOperationResult& result);
   bool Open(const std::string& strFileName, const unsigned int flags = 0);
 
   bool OpenForWrite(const CURL& file, bool bOverWrite = false);
@@ -77,6 +80,10 @@ public:
    */
   ssize_t Read(void* bufPtr, size_t bufSize);
   ssize_t Read(void* bufPtr, size_t bufSize, const CSourceGeneration::Token& generation);
+  ssize_t Read(void* bufPtr,
+               size_t bufSize,
+               const SourceOperationIdentity& operation,
+               FileOperationResult& result);
 
   /*!
    * \brief String reading by line
@@ -117,6 +124,10 @@ public:
   void Flush();
   int64_t Seek(int64_t iFilePosition, int iWhence = SEEK_SET);
   int64_t Seek(int64_t iFilePosition, int iWhence, const CSourceGeneration::Token& generation);
+  int64_t Seek(int64_t iFilePosition,
+               int iWhence,
+               const SourceOperationIdentity& operation,
+               FileOperationResult& result);
   int Truncate(int64_t iSize);
   int64_t GetPosition() const;
   int64_t GetLength();
@@ -216,6 +227,10 @@ private:
    * \param url Source file info as CULR class.
    */
   bool ShouldUseStreamBuffer(const CURL& url);
+  bool OpenInternal(const CURL& file,
+                    unsigned int flags,
+                    const SourceOperationIdentity* operation,
+                    FileOperationResult* result);
 
   unsigned int m_flags = 0;
   CURL                m_curl;

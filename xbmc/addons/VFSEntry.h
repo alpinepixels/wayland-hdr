@@ -11,6 +11,8 @@
 #include "FileItemList.h"
 #include "addons/binary-addons/AddonDll.h"
 #include "addons/binary-addons/AddonInstanceHandler.h"
+#include "addons/VFSOperationExtension.h"
+#include "addons/VFSOperationLifetime.h"
 #include "addons/kodi-dev-kit/include/kodi/addon-instance/VFS.h"
 #include "filesystem/IDirectory.h"
 #include "filesystem/IFile.h"
@@ -92,6 +94,29 @@ private:
 
     bool ContainsFiles(const CURL& url, CFileItemList& items) const;
 
+    bool Open(const CURL& url,
+              const XFILE::SourceOperationIdentity& operation,
+              XFILE::FileOperationResult& result,
+              VFS_FILE_HANDLE& context) const;
+    ssize_t Read(VFS_FILE_HANDLE context,
+                 void* buffer,
+                 size_t bufferSize,
+                 const XFILE::SourceOperationIdentity& operation,
+                 XFILE::FileOperationResult& result) const;
+    int64_t Seek(VFS_FILE_HANDLE context,
+                 int64_t position,
+                 int whence,
+                 const XFILE::SourceOperationIdentity& operation,
+                 XFILE::FileOperationResult& result) const;
+    VFS_OPERATION_CANCEL_RESULT RequestCancel(
+        VFS_FILE_HANDLE context,
+        const XFILE::SourceOperationIdentity& operation) const;
+    bool HasOperationExtension() const noexcept { return m_operationExtension.IsSelected(); }
+    const VFS_OPERATION_CAPABILITIES& OperationCapabilities() const noexcept
+    {
+      return m_operationExtension.Capabilities();
+    }
+
     const std::string& GetProtocols() const { return m_protocols; }
     const std::string& GetExtensions() const { return m_extensions; }
     bool HasFiles() const { return m_files; }
@@ -108,6 +133,7 @@ private:
     bool m_directories;       //!< VFS entry can list directories.
     bool m_filedirectories;   //!< VFS entry contains file directories.
     ProtocolInfo m_protocolInfo; //!< Info about protocol for network dialog.
+    CVFSOperationExtension m_operationExtension{nullptr, nullptr};
   };
 
   //! \brief Wrapper equipping a CVFSEntry with an IFile interface.
@@ -127,6 +153,10 @@ private:
     //! \param[in] url URL to open.
     //! \returns True if file was opened, false otherwise.
     bool Open(const CURL& url) override;
+
+    bool Open(const CURL& url,
+              const XFILE::SourceOperationIdentity& operation,
+              XFILE::FileOperationResult& result) override;
 
     //! \brief Open a file for writing.
     //! \param[in] url URL to open.
@@ -150,6 +180,11 @@ private:
     //! \returns Number of bytes read.
     ssize_t Read(void* lpBuf, size_t uiBufSize) override;
 
+    ssize_t Read(void* lpBuf,
+                 size_t uiBufSize,
+                 const XFILE::SourceOperationIdentity& operation,
+                 XFILE::FileOperationResult& result) override;
+
     //! \brief Write data to file.
     //! \param[in] lpBuf Data to write.
     //! \param[in] uiBufSize Number of bytes to write.
@@ -162,12 +197,21 @@ private:
     //! \returns New file position.
     int64_t Seek(int64_t iFilePosition, int whence = SEEK_SET) override;
 
+    int64_t Seek(int64_t iFilePosition,
+                 int whence,
+                 const XFILE::SourceOperationIdentity& operation,
+                 XFILE::FileOperationResult& result) override;
+
     //! \brief Truncate a file.
     //! \param[in] size Size of new file.
     int Truncate(int64_t size) override;
 
     //! \brief Close file.
     void Close() override;
+
+    void SetTransportCancellation(
+        const std::shared_ptr<XFILE::CTransportCancellation>& cancellation) override;
+    void RequestCancel() override;
 
     //! \brief Obtain current file position.
     int64_t GetPosition() override;
@@ -191,8 +235,13 @@ private:
     bool Rename(const CURL& url, const CURL& url2) override;
 
   private:
-    void* m_context = nullptr; //!< Opaque add-on specific context for opened file.
+    bool BeginOperation(const XFILE::SourceOperationIdentity& operation);
+    bool BeginOperation(const XFILE::SourceOperationIdentity& operation,
+                        VFS_FILE_HANDLE& context);
+    void EndOperation(const XFILE::SourceOperationIdentity& operation);
+
     VFSEntryPtr m_addon; //!< Pointer to wrapped CVFSEntry.
+    CVFSOperationLifetime m_operationLifetime;
   };
 
   //! \brief Wrapper equipping a CVFSEntry with an IDirectory interface.
