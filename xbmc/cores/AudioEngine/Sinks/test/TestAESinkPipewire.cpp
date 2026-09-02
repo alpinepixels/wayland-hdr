@@ -1009,6 +1009,34 @@ TEST(TestAESinkPipewire, RebindRejectsWhenOriginalIncarnationStillExists)
       true, true, false, PipewireEndpointResolution::UNIQUE_MATCH));
 }
 
+// A7_PIPEWIRE_TRANSIENT_CREATE_RETRY
+TEST(TestAESinkPipewire, TerminalCurrentRawEndpointIsTransientInitialActivationFailure)
+{
+  EXPECT_TRUE(
+      CAESinkPipewire::IsTransientInitialActivationFailure(
+          true,
+          true,
+          true));
+
+  EXPECT_FALSE(
+      CAESinkPipewire::IsTransientInitialActivationFailure(
+          false,
+          true,
+          true));
+
+  EXPECT_FALSE(
+      CAESinkPipewire::IsTransientInitialActivationFailure(
+          true,
+          false,
+          true));
+
+  EXPECT_FALSE(
+      CAESinkPipewire::IsTransientInitialActivationFailure(
+          true,
+          true,
+          false));
+}
+
 TEST(TestAESinkPipewire, RawStreamRequestsExclusiveUnremixedTarget)
 {
   using namespace KODI::PIPEWIRE;

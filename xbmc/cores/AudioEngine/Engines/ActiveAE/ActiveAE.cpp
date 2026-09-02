@@ -30,6 +30,7 @@
 #include <atomic>
 #include <memory>
 #include <mutex>
+#include <thread>
 
 using namespace AE;
 using namespace ActiveAE;
@@ -2939,7 +2940,8 @@ bool CActiveAE::InitSink(
         *lifecycleRequest;
   }
 
-  // send message to sink
+  // send actor settings once; CONFIGURE retries operate on the same
+  // requested logical contract.
   m_sink.m_controlPort.SendOutMessage(
       CSinkControlProtocol::SETNOISETYPE,
       &m_settings.streamNoise,
@@ -2950,118 +2952,94 @@ bool CActiveAE::InitSink(
       &m_settings.silenceTimeoutMinutes,
       sizeof(int));
 
-  Message* reply = nullptr;
+  // A7_PIPEWIRE_TRANSIENT_CREATE_RETRY
+  //
+  // PipeWire may report a terminal activation error while the exact admitted
+  // HDMI endpoint incarnation remains advertised. That is not yet proof that
+  // the RAW codec contract is unsupported.
+  //
+  // Keep this bounded: four physical attempts total, separated by 250 ms only
+  // after an explicit TRANSIENT result. PipeWire's registry/core thread
+  // remains free to converge during the delay.
+  constexpr unsigned int TRANSIENT_MAX_ATTEMPTS = 4;
+  constexpr auto TRANSIENT_RETRY_DELAY = 250ms;
 
-  bool receivedReply = false;
-
-  Actor::SyncWaitResult waitResult =
-      Actor::SyncWaitResult::REPLIED;
-
-  if (config.lifecycleRequest.IsValid())
+  for (unsigned int attempt = 1;
+       attempt <= TRANSIENT_MAX_ATTEMPTS;
+       ++attempt)
   {
-    waitResult =
-        m_sink.m_controlPort
-            .SendOutMessageSyncInterruptible(
-                CSinkControlProtocol::CONFIGURE,
-                &reply,
-                SINK_CONFIGURE_REPLY_TIMEOUT,
-                config.lifecycleRequest.Event(),
-                [&config]
-                {
-                  return config
-                      .lifecycleRequest
-                      .IsRevoked();
-                },
-                new CPayloadWrap<
-                    SinkConfig>(config));
+    Message* reply = nullptr;
 
-    receivedReply =
-        waitResult ==
+    bool receivedReply = false;
+
+    Actor::SyncWaitResult waitResult =
         Actor::SyncWaitResult::REPLIED;
-  }
-  else
-  {
-    receivedReply =
-        m_sink.m_controlPort
-            .SendOutMessageSync(
-                CSinkControlProtocol::CONFIGURE,
-                &reply,
-                SINK_CONFIGURE_REPLY_TIMEOUT,
-                new CPayloadWrap<
-                    SinkConfig>(config));
-  }
 
-  if (!receivedReply)
-  {
-    if (waitResult ==
-        Actor::SyncWaitResult::INTERRUPTED)
+    if (config.lifecycleRequest.IsValid())
     {
-      CLog::Log(
-          LOGDEBUG,
-          "ActiveAE::{} - CONFIGURE lifecycle revoked request={}",
-          __FUNCTION__,
-          config.requestId);
+      waitResult =
+          m_sink.m_controlPort
+              .SendOutMessageSyncInterruptible(
+                  CSinkControlProtocol::CONFIGURE,
+                  &reply,
+                  SINK_CONFIGURE_REPLY_TIMEOUT,
+                  config.lifecycleRequest.Event(),
+                  [&config]
+                  {
+                    return config
+                        .lifecycleRequest
+                        .IsRevoked();
+                  },
+                  new CPayloadWrap<
+                      SinkConfig>(config));
 
-      m_extError = true;
-      return false;
+      receivedReply =
+          waitResult ==
+          Actor::SyncWaitResult::REPLIED;
+    }
+    else
+    {
+      receivedReply =
+          m_sink.m_controlPort
+              .SendOutMessageSync(
+                  CSinkControlProtocol::CONFIGURE,
+                  &reply,
+                  SINK_CONFIGURE_REPLY_TIMEOUT,
+                  new CPayloadWrap<
+                      SinkConfig>(config));
     }
 
-    /*
-     * A timed-out qualified CONFIGURE cannot remain authoritative.
-     */
-    if (config.lifecycleRequest.IsValid() &&
-        config.lifecycleRequest.cancellation)
+    if (!receivedReply)
     {
-      config.lifecycleRequest
-          .cancellation
-          ->Revoke();
-    }
+      if (waitResult ==
+          Actor::SyncWaitResult::INTERRUPTED)
+      {
+        CLog::Log(
+            LOGDEBUG,
+            "ActiveAE::{} - CONFIGURE lifecycle revoked request={}",
+            __FUNCTION__,
+            config.requestId);
 
-    CLog::Log(
-        LOGERROR,
-        "ActiveAE::{} - failed to init request={}",
-        __FUNCTION__,
-        config.requestId);
+        m_extError = true;
+        return false;
+      }
 
-    if (config.format.m_dataFormat ==
-        AE_FMT_RAW)
-    {
-      RejectPassthroughContract(
-          MakeSinkOutputContract(
-              config.format,
-              config.device));
-    }
+      /*
+       * A timed-out qualified CONFIGURE cannot remain authoritative.
+       */
+      if (config.lifecycleRequest.IsValid() &&
+          config.lifecycleRequest.cancellation)
+      {
+        config.lifecycleRequest
+            .cancellation
+            ->Revoke();
+      }
 
-    m_stats.InvalidateSink();
-
-    m_extError = true;
-
-    return false;
-  }
-
-  const bool success =
-      reply &&
-      reply->signal ==
-          CSinkControlProtocol::ACC;
-
-  if (!success)
-  {
-    if (reply)
-      reply->Release();
-
-    /*
-     * Lifecycle revocation is not a sink-capability rejection.
-     */
-    const bool revoked =
-        config.lifecycleRequest.IsValid() &&
-        config.lifecycleRequest.IsRevoked();
-
-    if (!revoked)
-    {
       CLog::Log(
           LOGERROR,
-          "ActiveAE::{} - returned error",
-          __FUNCTION__);
+          "ActiveAE::{} - failed to init request={}",
+          __FUNCTION__,
+          config.requestId);
 
       if (config.format.m_dataFormat ==
           AE_FMT_RAW)
@@ -3071,58 +3049,197 @@ bool CActiveAE::InitSink(
                 config.format,
                 config.device));
       }
+
+      m_stats.InvalidateSink();
+
+      m_extError = true;
+
+      return false;
     }
 
-    m_extError = true;
+    const bool transient =
+        reply &&
+        reply->signal ==
+            CSinkControlProtocol::TRANSIENT;
 
-    return false;
+    if (transient)
+    {
+      reply->Release();
+      reply = nullptr;
+
+      const bool revoked =
+          config.lifecycleRequest.IsValid() &&
+          config.lifecycleRequest.IsRevoked();
+
+      if (revoked)
+      {
+        CLog::Log(
+            LOGDEBUG,
+            "A7SINK transient-retry request={} "
+            "attempt={}/{} result=revoked",
+            config.requestId,
+            attempt,
+            TRANSIENT_MAX_ATTEMPTS);
+
+        m_extError = true;
+        return false;
+      }
+
+      if (attempt <
+          TRANSIENT_MAX_ATTEMPTS)
+      {
+        CLog::Log(
+            LOGWARNING,
+            "A7SINK transient-retry request={} "
+            "attempt={}/{} result=retry",
+            config.requestId,
+            attempt,
+            TRANSIENT_MAX_ATTEMPTS);
+
+        std::this_thread::sleep_for(
+            TRANSIENT_RETRY_DELAY);
+
+        config.requestId =
+            ++m_sinkRequestId;
+
+        continue;
+      }
+
+      CLog::Log(
+          LOGERROR,
+          "A7SINK transient-retry request={} "
+          "attempt={}/{} result=exhausted",
+          config.requestId,
+          attempt,
+          TRANSIENT_MAX_ATTEMPTS);
+
+      /*
+       * The topology meaning was preserved throughout the retry window.
+       * Once that bounded window expires, reject this exact RAW contract for
+       * the current capability generation so VideoPlayer can make forward
+       * progress to another passthrough subtype or decoded PCM.
+       *
+       * Existing capability invalidation/device-change machinery remains the
+       * authority which clears rejected contracts for a later attempt.
+       */
+      if (config.format.m_dataFormat ==
+          AE_FMT_RAW)
+      {
+        RejectPassthroughContract(
+            MakeSinkOutputContract(
+                config.format,
+                config.device));
+      }
+
+      m_stats.InvalidateSink();
+
+      m_extError = true;
+
+      return false;
+    }
+
+    const bool success =
+        reply &&
+        reply->signal ==
+            CSinkControlProtocol::ACC;
+
+    if (!success)
+    {
+      if (reply)
+        reply->Release();
+
+      /*
+       * Lifecycle revocation is not a sink-capability rejection.
+       */
+      const bool revoked =
+          config.lifecycleRequest.IsValid() &&
+          config.lifecycleRequest.IsRevoked();
+
+      if (!revoked)
+      {
+        CLog::Log(
+            LOGERROR,
+            "ActiveAE::{} - returned error",
+            __FUNCTION__);
+
+        if (config.format.m_dataFormat ==
+            AE_FMT_RAW)
+        {
+          RejectPassthroughContract(
+              MakeSinkOutputContract(
+                  config.format,
+                  config.device));
+        }
+      }
+
+      m_extError = true;
+
+      return false;
+    }
+
+    /*
+     * A sink-thread ACC is not enough if lifecycle authority was superseded
+     * before ActiveAE commits the physical result.
+     */
+    if (config.lifecycleRequest.IsValid() &&
+        config.lifecycleRequest.IsRevoked())
+    {
+      reply->Release();
+
+      m_extError = true;
+
+      return false;
+    }
+
+    SinkReply* data =
+        reinterpret_cast<
+            SinkReply*>(
+                reply->data);
+
+    if (data)
+    {
+      m_sinkFormat =
+          data->format;
+
+      m_sinkHasVolume =
+          data->hasVolume;
+
+      m_stats.SetSinkCacheTotal(
+          data->cacheTotal);
+
+      m_stats.SetSinkLatency(
+          data->latency);
+
+      m_stats.SetCurrentSinkFormat(
+          m_sinkFormat);
+
+      m_stats.SetSinkNeedIec(
+          m_sink.NeedIecPack());
+    }
+
+    reply->Release();
+
+    m_inMsgEvent.Reset();
+
+    if (attempt > 1)
+    {
+      CLog::Log(
+          LOGINFO,
+          "A7SINK transient-retry request={} "
+          "attempt={}/{} result=committed",
+          config.requestId,
+          attempt,
+          TRANSIENT_MAX_ATTEMPTS);
+    }
+
+    return true;
   }
 
   /*
-   * A sink-thread ACC is not enough if lifecycle authority was superseded
-   * before ActiveAE commits the physical result.
+   * Structurally unreachable, but retain fail-closed semantics.
    */
-  if (config.lifecycleRequest.IsValid() &&
-      config.lifecycleRequest.IsRevoked())
-  {
-    reply->Release();
-
-    m_extError = true;
-
-    return false;
-  }
-
-  SinkReply* data =
-      reinterpret_cast<
-          SinkReply*>(
-              reply->data);
-
-  if (data)
-  {
-    m_sinkFormat =
-        data->format;
-
-    m_sinkHasVolume =
-        data->hasVolume;
-
-    m_stats.SetSinkCacheTotal(
-        data->cacheTotal);
-
-    m_stats.SetSinkLatency(
-        data->latency);
-
-    m_stats.SetCurrentSinkFormat(
-        m_sinkFormat);
-
-    m_stats.SetSinkNeedIec(
-        m_sink.NeedIecPack());
-  }
-
-  reply->Release();
-
-  m_inMsgEvent.Reset();
-
-  return true;
+  m_extError = true;
+  return false;
 }
 
 void CActiveAE::DrainSink()

@@ -137,6 +137,8 @@ public:
   {
     ACC,
     ERR,
+    // A7_PIPEWIRE_TRANSIENT_CREATE_RETRY
+    TRANSIENT,
     STATS,
   };
 };
@@ -233,6 +235,8 @@ protected:
   std::chrono::milliseconds m_extTimeout;
   std::chrono::minutes m_silenceTimeOut{std::chrono::minutes::zero()};
   bool m_extError;
+  // A7_PIPEWIRE_TRANSIENT_CREATE_RETRY
+  bool m_sinkOpenTransientTopology{false};
   std::chrono::milliseconds m_extSilenceTimeout;
   bool m_extAppFocused;
   bool m_extStreaming;

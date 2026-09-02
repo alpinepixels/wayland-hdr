@@ -421,6 +421,8 @@ bool CAESinkPipewire::Register()
   AE::AESinkRegEntry entry;
   entry.sinkName = "PIPEWIRE";
   entry.createFunc = CAESinkPipewire::Create;
+  // A7_PIPEWIRE_TRANSIENT_CREATE_RETRY
+  entry.createWithResultFunc = CAESinkPipewire::CreateWithResult;
   entry.enumerateFunc = CAESinkPipewire::EnumerateDevicesEx;
   entry.cleanupFunc = CAESinkPipewire::Destroy;
   AE::CAESinkFactory::RegisterSink(entry);
@@ -428,11 +430,40 @@ bool CAESinkPipewire::Register()
   return true;
 }
 
-std::unique_ptr<IAESink> CAESinkPipewire::Create(std::string& device, AEAudioFormat& desiredFormat)
+std::unique_ptr<IAESink> CAESinkPipewire::Create(std::string& device,
+                                                     AEAudioFormat& desiredFormat)
 {
-  auto sink = std::make_unique<CAESinkPipewire>();
-  if (sink->Initialize(desiredFormat, device))
-    return sink;
+  auto result =
+      CreateWithResult(
+          device,
+          desiredFormat);
+
+  return std::move(result.sink);
+}
+
+// A7_PIPEWIRE_TRANSIENT_CREATE_RETRY
+AE::AESinkCreateResult CAESinkPipewire::CreateWithResult(
+    std::string& device,
+    AEAudioFormat& desiredFormat)
+{
+  auto sink =
+      std::make_unique<CAESinkPipewire>();
+
+  if (sink->Initialize(
+          desiredFormat,
+          device))
+  {
+    return {
+        std::move(sink),
+        AE::AESinkCreateStatus::SUCCESS};
+  }
+
+  if (sink->m_initializationTransientTopology)
+  {
+    return {
+        nullptr,
+        AE::AESinkCreateStatus::TRANSIENT_TOPOLOGY};
+  }
 
   return {};
 }
@@ -584,6 +615,17 @@ bool CAESinkPipewire::SupportsRawFormat(const AEAudioFormat& format,
 bool CAESinkPipewire::HasRecoveryContext(bool recoveryContextValid, bool streamPresent)
 {
   return recoveryContextValid && streamPresent;
+}
+
+// A7_PIPEWIRE_TRANSIENT_CREATE_RETRY
+bool CAESinkPipewire::IsTransientInitialActivationFailure(
+    bool passthrough,
+    bool terminalError,
+    bool oldTargetPresent)
+{
+  return passthrough &&
+         terminalError &&
+         oldTargetPresent;
 }
 
 CAESinkPipewire::ActivationResult CAESinkPipewire::ActivateTarget(
@@ -751,6 +793,8 @@ CAESinkPipewire::ActivationResult CAESinkPipewire::ActivateTarget(
 
 bool CAESinkPipewire::Initialize(AEAudioFormat& format, std::string& device)
 {
+  // A7_PIPEWIRE_TRANSIENT_CREATE_RETRY
+  m_initializationTransientTopology = false;
   m_recoveryContextValid = false;
   m_endpointIdentity = {};
   m_targetSelection = {};
@@ -925,6 +969,18 @@ bool CAESinkPipewire::Initialize(AEAudioFormat& format, std::string& device)
     }
 
     const auto resolution = ResolvePipewireEndpoint(endpointIdentity, candidates);
+
+    // A7_PIPEWIRE_TRANSIENT_CREATE_RETRY
+    // Presence in the registry proves incarnation identity, not operational
+    // connectability. Preserve this exact terminal/current condition so the
+    // caller may perform a bounded retry instead of treating it as codec
+    // rejection immediately.
+    m_initializationTransientTopology =
+        IsTransientInitialActivationFailure(
+            passthrough,
+            activation == ActivationResult::TERMINAL_ERROR,
+            oldTargetPresent);
+
     if (!ShouldRebindPipewireEndpoint(true, oldTargetPresent, replacementAttempted,
                                       resolution.result))
     {

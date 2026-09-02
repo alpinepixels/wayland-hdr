@@ -460,8 +460,22 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
             m_state =
                 S_TOP_UNCONFIGURED;
 
-            msg->Reply(
-                CSinkControlProtocol::ERR);
+            if (m_sinkOpenTransientTopology)
+            {
+              CLog::Log(
+                  LOGDEBUG,
+                  "A7SINK configure-result request={} "
+                  "result=transient-topology",
+                  data->requestId);
+
+              msg->Reply(
+                  CSinkControlProtocol::TRANSIENT);
+            }
+            else
+            {
+              msg->Reply(
+                  CSinkControlProtocol::ERR);
+            }
           }
 
           return;
@@ -1520,6 +1534,8 @@ void CActiveAESink::GetDeviceFriendlyName(const std::string& device)
 
 void CActiveAESink::OpenSink()
 {
+  // A7_PIPEWIRE_TRANSIENT_CREATE_RETRY
+  m_sinkOpenTransientTopology = false;
   // A sink recreation is a new physical-receipt domain.
   m_preparedSpanLedger.Clear();
 
@@ -1563,12 +1579,25 @@ void CActiveAESink::OpenSink()
   // WARNING: this changes format and does not use passthrough
   m_sinkFormat = m_requestedFormat;
   CLog::Log(LOGDEBUG, "CActiveAESink::OpenSink - trying to open device {}", device);
-  m_sink = CAESinkFactory::Create(device, m_sinkFormat);
+
+  // A7_PIPEWIRE_TRANSIENT_CREATE_RETRY
+  auto createResult =
+      CAESinkFactory::CreateWithResult(
+          device,
+          m_sinkFormat);
+
+  m_sinkOpenTransientTopology =
+      createResult.status ==
+      AESinkCreateStatus::TRANSIENT_TOPOLOGY;
+
+  m_sink =
+      std::move(createResult.sink);
 
   // PCM retains the legacy last-resort fallback. A raw request is tied to its
   // exact validated endpoint and must never migrate to another sink.
   std::optional<AESinkDevice> fallback;
-  if (!passthrough && !m_sink)
+  if (!passthrough && !m_sink &&
+      !m_sinkOpenTransientTopology)
   {
     std::unique_lock lock(m_sinkInfoLock);
     if (!m_sinkInfoList.empty() && !m_sinkInfoList.front().m_deviceInfoList.empty())
@@ -1582,12 +1611,37 @@ void CActiveAESink::OpenSink()
     device = dev.driver.empty() ? dev.name : dev.driver + ":" + dev.name;
     m_sinkFormat = m_requestedFormat;
     CLog::Log(LOGDEBUG, "CActiveAESink::OpenSink - trying to open device {}", device);
-    m_sink = CAESinkFactory::Create(device, m_sinkFormat);
+    createResult =
+        CAESinkFactory::CreateWithResult(
+            device,
+            m_sinkFormat);
+
+    m_sinkOpenTransientTopology =
+        createResult.status ==
+        AESinkCreateStatus::TRANSIENT_TOPOLOGY;
+
+    m_sink =
+        std::move(createResult.sink);
   }
 
   if (!m_sink)
   {
-    CLog::Log(LOGERROR, "CActiveAESink::OpenSink - no sink was returned");
+    if (m_sinkOpenTransientTopology)
+    {
+      CLog::Log(
+          LOGWARNING,
+          "A7SINK transient-topology physical activation deferred "
+          "device={} format={}",
+          device,
+          passthrough ? "RAW" : "PCM");
+    }
+    else
+    {
+      CLog::Log(
+          LOGERROR,
+          "CActiveAESink::OpenSink - no sink was returned");
+    }
+
     m_extError = true;
     return;
   }

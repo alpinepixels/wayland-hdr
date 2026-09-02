@@ -10,6 +10,7 @@
 
 #include "Utils/AEAudioFormat.h"
 #include "Utils/AEDeviceInfo.h"
+#include "Interfaces/AESink.h"
 
 #include <functional>
 #include <map>
@@ -29,8 +30,26 @@ struct AESinkInfo
   AEDeviceInfoList m_deviceInfoList;
 };
 
+// A7_PIPEWIRE_TRANSIENT_CREATE_RETRY
+// Preserve physical creation meaning across the factory boundary without
+// changing every legacy backend's Create() signature.
+enum class AESinkCreateStatus
+{
+  SUCCESS,
+  FAILED,
+  TRANSIENT_TOPOLOGY,
+};
+
+struct AESinkCreateResult
+{
+  std::unique_ptr<IAESink> sink;
+  AESinkCreateStatus status{AESinkCreateStatus::FAILED};
+};
+
 using CreateSink =
     std::function<std::unique_ptr<IAESink>(std::string& device, AEAudioFormat& desiredFormat)>;
+using CreateSinkWithResult =
+    std::function<AESinkCreateResult(std::string& device, AEAudioFormat& desiredFormat)>;
 using Enumerate = std::function<void(AEDeviceInfoList& list, bool force)>;
 using Cleanup = std::function<void()>;
 
@@ -38,6 +57,7 @@ struct AESinkRegEntry
 {
   std::string sinkName;
   CreateSink createFunc;
+  CreateSinkWithResult createWithResultFunc;
   Enumerate enumerateFunc;
   Cleanup cleanupFunc;
 };
@@ -63,6 +83,8 @@ public:
 
   static AESinkDevice ParseDevice(const std::string& device);
   static std::unique_ptr<IAESink> Create(const std::string& device, AEAudioFormat& desiredFormat);
+  static AESinkCreateResult CreateWithResult(const std::string& device,
+                                             AEAudioFormat& desiredFormat);
   static void EnumerateEx(std::vector<AESinkInfo>& list, bool force, const std::string& driver);
   static void Cleanup();
 

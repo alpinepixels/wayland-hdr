@@ -30,6 +30,8 @@ struct PipewireTarget;
 
 namespace AE
 {
+struct AESinkCreateResult;
+
 namespace SINK
 {
 
@@ -110,6 +112,8 @@ public:
 
   static bool Register();
   static std::unique_ptr<IAESink> Create(std::string& device, AEAudioFormat& desiredFormat);
+  static AESinkCreateResult CreateWithResult(std::string& device,
+                                             AEAudioFormat& desiredFormat);
   static void EnumerateDevicesEx(AEDeviceInfoList& list, bool force = false);
   static void Destroy();
   static unsigned int RequiredRawCarrierChannels(CAEStreamInfo::DataType streamType);
@@ -121,6 +125,14 @@ public:
   static bool SupportsRawFormat(const AEAudioFormat& format,
                                 const AEDataTypeList& streamTypes);
   static bool HasRecoveryContext(bool recoveryContextValid, bool streamPresent);
+
+  // A7_PIPEWIRE_TRANSIENT_CREATE_RETRY
+  // The exact failure diagnosed here is not codec rejection: PipeWire
+  // returned a terminal activation error while the admitted RAW endpoint
+  // incarnation remained advertised.
+  static bool IsTransientInitialActivationFailure(bool passthrough,
+                                                  bool terminalError,
+                                                  bool oldTargetPresent);
 
   // overrides via IAESink
   const char* GetName() override { return "PIPEWIRE"; }
@@ -190,6 +202,8 @@ private:
   PipewireEndpointIdentity m_endpointIdentity;
   KODI::PIPEWIRE::PipewireTarget m_targetSelection;
   AEAudioFormat m_requestedRawFormat;
+  // A7_PIPEWIRE_TRANSIENT_CREATE_RETRY
+  bool m_initializationTransientTopology{false};
   bool m_recoveryContextValid{false};
   bool m_passthrough{false};
 

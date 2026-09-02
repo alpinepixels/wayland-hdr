@@ -14,6 +14,7 @@
 #include "utils/log.h"
 
 #include <algorithm>
+#include <utility>
 
 using namespace AE;
 
@@ -80,11 +81,17 @@ AESinkDevice CAESinkFactory::ParseDevice(const std::string& device)
 std::unique_ptr<IAESink> CAESinkFactory::Create(const std::string& device,
                                                 AEAudioFormat& desiredFormat)
 {
-  // extract the driver from the device string if it exists
+  auto result = CreateWithResult(device, desiredFormat);
+  return std::move(result.sink);
+}
+
+// A7_PIPEWIRE_TRANSIENT_CREATE_RETRY
+AESinkCreateResult CAESinkFactory::CreateWithResult(const std::string& device,
+                                                    AEAudioFormat& desiredFormat)
+{
   const AESinkDevice dev = ParseDevice(device);
 
   AEAudioFormat tmpFormat = desiredFormat;
-  std::unique_ptr<IAESink> sink;
   std::string tmpDevice = dev.name;
 
   for (const auto& reg : m_AESinkRegEntry)
@@ -92,14 +99,47 @@ std::unique_ptr<IAESink> CAESinkFactory::Create(const std::string& device,
     if (dev.driver != reg.second.sinkName)
       continue;
 
-    sink = reg.second.createFunc(tmpDevice, tmpFormat);
-    if (sink)
+    AESinkCreateResult result;
+
+    if (reg.second.createWithResultFunc)
     {
-      desiredFormat = tmpFormat;
-      return sink;
+      result =
+          reg.second.createWithResultFunc(
+              tmpDevice,
+              tmpFormat);
+    }
+    else if (reg.second.createFunc)
+    {
+      result.sink =
+          reg.second.createFunc(
+              tmpDevice,
+              tmpFormat);
+
+      result.status =
+          result.sink
+              ? AESinkCreateStatus::SUCCESS
+              : AESinkCreateStatus::FAILED;
+    }
+
+    if (result.status ==
+        AESinkCreateStatus::TRANSIENT_TOPOLOGY)
+    {
+      return result;
+    }
+
+    if (result.sink)
+    {
+      result.status =
+          AESinkCreateStatus::SUCCESS;
+
+      desiredFormat =
+          tmpFormat;
+
+      return result;
     }
   }
-  return nullptr;
+
+  return {};
 }
 
 void CAESinkFactory::EnumerateEx(std::vector<AESinkInfo>& list,
