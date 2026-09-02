@@ -2467,6 +2467,7 @@ TEST(TestRenderManagerPresentationInfo, CopiesCurrentTransportAndJoinsPublishedC
   EXPECT_EQ(info.handle, frame.handle);
   ASSERT_TRUE(info.geometry.has_value());
   EXPECT_EQ(info.geometry->orientation, 90U);
+  EXPECT_EQ(info.scale.relationship, KODI::VIDEO::VideoScaleRelationship::ONE_TO_ONE);
   ASSERT_TRUE(info.rendererCapabilities.activeRenderMethod.has_value());
   EXPECT_EQ(*info.rendererCapabilities.activeRenderMethod, 17);
   ASSERT_TRUE(info.rendererCapabilities.colorCapabilities.has_value());

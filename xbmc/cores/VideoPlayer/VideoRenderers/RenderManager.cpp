@@ -778,6 +778,13 @@ KODI::VIDEO::VideoPresentationInfo CRenderManager::GetVideoPresentationInfo() co
   info.colorPolicy = current.colorPolicy;
   info.qualifiedResources = current.qualifiedResources;
   info.geometry = geometry;
+  if (info.geometry)
+  {
+    info.scale = ResolveVideoScaleRelationship(info.geometry->source,
+                                               info.geometry->destination,
+                                               info.geometry->orientation);
+  }
+
   if (rendererCapabilities &&
       rendererCapabilities->rendererExecutionGeneration != 0 &&
       rendererCapabilities->rendererExecutionGeneration == observedRendererExecutionGeneration)
