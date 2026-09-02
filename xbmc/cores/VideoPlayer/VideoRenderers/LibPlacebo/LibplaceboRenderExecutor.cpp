@@ -488,15 +488,6 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
         enhancementResource ? enhancementResource->resourceId : 0,
         enhancementResource ? enhancementResource->lifetimeGeneration : 0);
   }
-  else if (sourceDovi && !sourceNlq && !sourceEnhancement)
-  {
-    CLog::LogF(LOGDEBUG,
-               "STAGE5-DOVI render prepared handle={}:{} work={} dovi={} nlqActive={} enhancement={} "
-               "primaryPlanes={} targetValid={} authorityValid={}",
-               slot.index, slot.generation, reservation.work.workGeneration, true, false, false,
-               sourceFrame.Frame().num_planes, targetFrame.prepared.has_value(),
-               authority.IsStructurallyValid());
-  }
 
   auto result = core.ExecuteRenderRequest({std::move(authority), &sourceFrame.Frame(),
                                            &targetFrame.prepared->Frame(),

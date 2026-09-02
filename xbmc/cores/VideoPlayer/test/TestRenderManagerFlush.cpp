@@ -7625,6 +7625,66 @@ TEST(TestRenderManagerFrameAdvance, RetryOfSameAdvanceSequenceIsSuppressed)
       manager, current.identity, CRenderManager::PresentationRequestType::FRAME_ADVANCE));
 }
 
+TEST(TestRenderManagerFrameAdvance, PausedSatisfiedWaitIsBoundedWithoutReserving)
+{
+  CDVDClock clock;
+  clock.Pause(true);
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+
+  const auto current = CTestRenderManagerFlushAccess::MakeFrame(1, 71);
+  CTestRenderManagerFlushAccess::SetCurrent(manager, current);
+  volatile std::atomic_bool stop{false};
+
+  const auto outcome = manager.WaitForBuffer(
+      stop, 0ms, {}, VideoPictureIdentity{1, 72, 1},
+      CRenderManager::PresentationRequestType::NORMAL);
+
+  EXPECT_EQ(outcome.result, CRenderManager::BufferWaitResult::ALREADY_SATISFIED);
+  EXPECT_FALSE(outcome.reservation.IsValid());
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsCurrent(manager, current.handle));
+}
+
+TEST(TestRenderManagerFrameAdvance, PausedSatisfiedWaitHonorsPriorityInterrupt)
+{
+  CDVDClock clock;
+  clock.Pause(true);
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+
+  const auto current = CTestRenderManagerFlushAccess::MakeFrame(1, 81);
+  CTestRenderManagerFlushAccess::SetCurrent(manager, current);
+  volatile std::atomic_bool stop{false};
+
+  const auto outcome = manager.WaitForBuffer(
+      stop, 500ms, [] { return true; }, VideoPictureIdentity{1, 82, 1},
+      CRenderManager::PresentationRequestType::NORMAL);
+
+  EXPECT_EQ(outcome.result, CRenderManager::BufferWaitResult::INTERRUPTED);
+  EXPECT_FALSE(outcome.reservation.IsValid());
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsCurrent(manager, current.handle));
+}
+
+TEST(TestRenderManagerFrameAdvance, PausedSatisfiedWaitHonorsStop)
+{
+  CDVDClock clock;
+  clock.Pause(true);
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+
+  const auto current = CTestRenderManagerFlushAccess::MakeFrame(1, 91);
+  CTestRenderManagerFlushAccess::SetCurrent(manager, current);
+  volatile std::atomic_bool stop{true};
+
+  const auto outcome = manager.WaitForBuffer(
+      stop, 500ms, {}, VideoPictureIdentity{1, 92, 1},
+      CRenderManager::PresentationRequestType::NORMAL);
+
+  EXPECT_EQ(outcome.result, CRenderManager::BufferWaitResult::STOPPED);
+  EXPECT_FALSE(outcome.reservation.IsValid());
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsCurrent(manager, current.handle));
+}
+
 TEST(TestRenderManagerQueueAdmission, ReorderedDecoderOutputIsQueuedByPresentationTime)
 {
   CDVDClock clock;

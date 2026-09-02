@@ -9,7 +9,6 @@
 #include "system_gl.h"
 #include "utils/log.h"
 
-#include <array>
 #include <cstdint>
 #include <cstdlib>
 #include <string_view>
@@ -21,31 +20,6 @@ namespace KODI::VIDEO::LIBPLACEBO
 {
 namespace
 {
-struct RenderPassObservation
-{
-  unsigned int framePasses{};
-  unsigned int blendPasses{};
-};
-
-void ObserveRenderPass(void* priv, const struct pl_render_info* info)
-{
-  if (priv == nullptr || info == nullptr)
-    return;
-
-  auto& observation = *static_cast<RenderPassObservation*>(priv);
-  switch (info->stage)
-  {
-    case PL_RENDER_STAGE_FRAME:
-      ++observation.framePasses;
-      break;
-    case PL_RENDER_STAGE_BLEND:
-      ++observation.blendPasses;
-      break;
-    default:
-      break;
-  }
-}
-
 /*! \brief Explicitly opt-in diagnostic only; never a completion authority. */
 bool Stage5DiagnosticGpuFinishEnabled()
 {
@@ -251,45 +225,10 @@ LibplaceboRenderResult CLibplaceboRenderCore::ExecuteRenderRequest(
   GLint callerVao = 0;
   glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &callerVao);
 
-  RenderPassObservation passObservation;
-  pl_render_params observedParams{};
   const pl_render_params* renderParams = request.renderParams;
 
-  static uint64_t lastObservedSourceWorkGeneration{};
-  const bool fel = request.sourceFrame->repr.dovi != nullptr &&
-                   request.sourceFrame->enhancement_layer != nullptr;
-  const bool doviMel = request.sourceFrame->repr.dovi != nullptr &&
-                       !request.sourceFrame->repr.dovi->nlq_active &&
-                       request.sourceFrame->enhancement_layer == nullptr;
-  if (fel)
-  {
-    CLog::LogF(LOGDEBUG,
-               "STAGE5-FEL pl_render_image issue begin work={} dovi={} nlq={} enhancement={} "
-               "primaryPlanes={} enhancementPlanes={} targetPlanes={}",
-               authority.work.workGeneration, true, request.sourceFrame->repr.dovi->nlq_active, true,
-               request.sourceFrame->num_planes, request.sourceFrame->enhancement_layer->num_planes,
-               request.targetFrame->num_planes);
-  }
-  else if (doviMel)
-  {
-    CLog::LogF(LOGDEBUG,
-               "STAGE5-DOVI pl_render_image issue begin work={} dovi={} nlqActive={} enhancement={} "
-               "primaryPlanes={} targetPlanes={} authorityValid={}",
-               authority.work.workGeneration, true, false, false, request.sourceFrame->num_planes,
-               request.targetFrame->num_planes, authority.IsStructurallyValid());
-  }
   const bool submitted =
       m_rendererApi.render(m_renderer, request.sourceFrame, request.targetFrame, renderParams);
-  if (fel)
-  {
-    CLog::LogF(LOGDEBUG, "STAGE5-FEL pl_render_image issue result work={} success={}",
-               authority.work.workGeneration, submitted);
-  }
-  else if (doviMel)
-  {
-    CLog::LogF(LOGDEBUG, "STAGE5-DOVI pl_render_image issue result work={} success={}",
-               authority.work.workGeneration, submitted);
-  }
 
   // This is an intentionally disruptive runtime probe, not a replacement for
   // the exact fence-based completion provider. It is disabled unless the

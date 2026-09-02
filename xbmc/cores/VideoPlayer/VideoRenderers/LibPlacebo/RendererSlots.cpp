@@ -643,10 +643,6 @@ RendererSlotTransitionStatus CLibplaceboRendererSlots::RetireImportedResource(
     return RendererSlotTransitionStatus::PENDING_COMPLETION;
   if (it->activeBorrows != 0)
     return RendererSlotTransitionStatus::PENDING_RESOURCE_BORROW;
-  CLog::Log(LOGDEBUG,
-            "STANDALONE-LIBPLACEBO staging-retire slot={}:{} resourceRole={} "
-            "completion=terminal activeBorrows=0",
-            handle.index, handle.generation, static_cast<int>(resource.role));
   if (importer.Retire(*it->imported, backend) != LibplaceboOperationStatus::SUCCESS)
     return RendererSlotTransitionStatus::BACKEND_ERROR;
   it->imported.reset();

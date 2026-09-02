@@ -644,11 +644,6 @@ PrepareAuthorizedPresentationTransaction(
     return std::nullopt;
   }
 
-  CLog::LogF(LOGDEBUG,
-             "STANDALONE-LIBPLACEBO transaction authorized handle={} rendererSlot={}:{} "
-             "transactionGeneration={}",
-             authorization.handle.ToString(), slot.index, slot.generation,
-             authorized.transaction.identity.transactionGeneration);
   return authorized.transaction;
 }
 
@@ -940,20 +935,6 @@ StandaloneTargetSelection SelectStandaloneTarget(
           transaction.identity.presentation,
           field))
   {
-    CLog::LogF(
-        LOGDEBUG,
-        "STAGE5-PRESENTATION repeat-target identity={}:{}:{} handle={} "
-        "rendererSlot={}:{} retainedWork={} physicalTarget={} allocationGeneration={}",
-        transaction.identity.presentation.epoch,
-        transaction.identity.presentation.sequence,
-        transaction.identity.presentation.timelineGeneration,
-        transaction.identity.frame.ToString(),
-        transaction.identity.rendererSlot.index,
-        transaction.identity.rendererSlot.generation,
-        retained->work.workGeneration,
-        retained->physical.physicalTargetId,
-        retained->physical.allocationGeneration);
-
     return {retained->target, std::nullopt, retained->work};
   }
   const auto& descriptor = graph.target->Descriptor();
@@ -972,11 +953,6 @@ StandaloneTargetSelection SelectStandaloneTarget(
                transaction.identity.frame.ToString(), static_cast<int>(reservation.status));
     return {};
   }
-  CLog::LogF(LOGDEBUG,
-             "STAGE5-PRESENTATION candidate-target work=pending handle={} physicalTarget={} "
-             "allocationGeneration={}",
-             transaction.identity.frame.ToString(), reservation.physical.physicalTargetId,
-             reservation.physical.allocationGeneration);
   return {reservation.target, reservation, std::nullopt};
 }
 
@@ -1025,17 +1001,7 @@ KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus RedrawStablePresentation(
   request.diagnosticPhysicalTargetId = physical->physicalTargetId;
   const auto result = graph.presenter->Present(request);
   if (result.status == KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::SUCCESS)
-  {
     graph.isolatedTargets->MarkPresentationUse(stable->work);
-    CLog::LogF(LOGDEBUG,
-               "STAGE5-PRESENTATION stable-redraw work={} identity={}:{}:{} handle={} "
-               "physicalTarget={} allocationGeneration={}",
-               stable->work.workGeneration, stable->presentation.epoch, stable->presentation.sequence,
-               stable->presentation.timelineGeneration,
-               stable->work.resource.primaryHandle ? stable->work.resource.primaryHandle->ToString()
-                                                   : "none",
-               stable->physical.physicalTargetId, stable->physical.allocationGeneration);
-  }
   return result.status;
 }
 
@@ -1483,18 +1449,6 @@ StandaloneTargetRealizationResult RealizeStandaloneTarget(
           RendererRealizationResourceRole::PRIMARY);
     }
 
-    CLog::LogF(
-        LOGDEBUG,
-        "STANDALONE-LIBPLACEBO imported layout qualified "
-        "handle={} textures={} planes={} packing={}/{}/{} alignment={}",
-        handle.ToString(),
-        importedLayout->importedTextureCount,
-        importedLayout->libplaceboPlaneCount,
-        importedLayout->packing.sampleDepth,
-        importedLayout->packing.storageDepth,
-        importedLayout->packing.bitShift,
-        static_cast<int>(importedLayout->packing.alignment));
-
     // This is deliberately a renderer-observation marker only. The codec
     // selects software decoding for the probe; importer selection remains the
     // ordinary production admission decision and the rest of the standalone
@@ -1677,15 +1631,14 @@ StandaloneTargetRealizationResult RealizeStandaloneTarget(
     const auto stagingIssue = graph.slots->IssuePreparedImportedResource(
         slot, staged->primary, backend.executionContext, *graph.completionProvider, *importer,
         backend);
-    CLog::LogF(
-        stagingIssue.IsAccepted()
-            ? LOGDEBUG
-            : LOGERROR,
-        "STANDALONE-LIBPLACEBO staging-publish-issue handle={} slot={}:{} status={} issueOccurred={}",
-        handle.ToString(), slot.index, slot.generation, static_cast<int>(stagingIssue.status),
-        stagingIssue.issueOccurred);
     if (!stagingIssue.IsAccepted())
     {
+      CLog::LogF(
+          LOGERROR,
+          "STANDALONE-LIBPLACEBO staging-publish-issue rejected handle={} slot={}:{} "
+          "status={} issueOccurred={}",
+          handle.ToString(), slot.index, slot.generation, static_cast<int>(stagingIssue.status),
+          stagingIssue.issueOccurred);
       if (!stagingIssue.issueOccurred)
       {
         return retirePreGpuFailure(
@@ -1706,11 +1659,6 @@ StandaloneTargetRealizationResult RealizeStandaloneTarget(
     if (auto* request = std::get_if<KODI::VIDEO::VideoColorRenderRequest>(&execution.value))
     {
       request->importedLayout = *importedLayout;
-
-    }
-    else if (auto* direct =
-                 std::get_if<KODI::VIDEO::DirectVideoExecutionAuthorization>(&execution.value))
-    {
     }
 
     const KODI::VIDEO::LIBPLACEBO::RenderTargetContentIdentity previousVisibleContent =
@@ -1834,13 +1782,6 @@ StandaloneTargetRealizationResult RealizeStandaloneTarget(
       return {};
     }
 
-    CLog::LogF(LOGDEBUG,
-               "STANDALONE-LIBPLACEBO render-target producer available "
-               "handle={} publicationGeneration={} contextGeneration={} encoding={} "
-               "allocation={}x{}",
-               handle.ToString(), producerPublication.publicationGeneration,
-               backend.executionContext.contextGeneration,
-               static_cast<int>(desiredOutput->encoding), descriptor.width, descriptor.height);
   }
 
 
@@ -2441,10 +2382,6 @@ RendererSubmissionResult CRendererLibplacebo::SubmitVideoPicture(
             ? auxiliary->auxiliaryIdentity->lifetimeGeneration
             : 0);
   }
-  CLog::LogF(LOGDEBUG,
-             "STANDALONE-LIBPLACEBO staged frame handle={} identity={}:{}:{} contextGeneration={}",
-             handle.ToString(), picture.identity.epoch, picture.identity.sequence,
-             picture.identity.timelineGeneration, snapshot.executionContext.contextGeneration);
   if (execution.contributors.enhancement && !m_graph->firstAssociatedSubmissionLogged)
   {
     const auto& enhancement = *execution.contributors.enhancement;
@@ -2984,11 +2921,6 @@ RendererRetirementNotificationStatus CRendererLibplacebo::RetireFrame(
   {
     if (RequiresPeakDetectionTemporalReset(reason))
       m_graph->RequestPeakDetectionTemporalReset();
-    CLog::LogF(LOGDEBUG,
-               "STANDALONE-LIBPLACEBO logical retirement accepted "
-               "handle={} reason={} status={}",
-               handle.ToString(), static_cast<int>(reason),
-               static_cast<int>(status));
     return RendererRetirementNotificationStatus::ACCEPTED;
   }
 
@@ -2997,11 +2929,6 @@ RendererRetirementNotificationStatus CRendererLibplacebo::RetireFrame(
   {
     if (RequiresPeakDetectionTemporalReset(reason))
       m_graph->RequestPeakDetectionTemporalReset();
-    CLog::LogF(LOGDEBUG,
-               "STANDALONE-LIBPLACEBO logical retirement already-retiring "
-               "handle={} reason={} status={}",
-               handle.ToString(), static_cast<int>(reason),
-               static_cast<int>(status));
     return RendererRetirementNotificationStatus::ALREADY_RETIRING;
   }
 

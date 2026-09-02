@@ -328,21 +328,7 @@ LibplaceboFrameBuildResult CLibplaceboSourceFrameBuilder::BuildPrimary(
   else
   {
     const auto& primaryFrame = presentation.Frames().front().Frame();
-    const bool qualifiedDoviMel = primaryFrame.repr.dovi != nullptr &&
-                                  !primaryFrame.repr.dovi->nlq_active &&
-                                  primaryFrame.enhancement_layer == nullptr;
-    if (qualifiedDoviMel)
-    {
-      CLog::LogF(LOGDEBUG,
-                 "STAGE5-DOVI source-frame qualified primaryValid={} primaryPlanes={} dovi={} "
-                 "nlqActive={} enhancement={} executionGenerationValid={} "
-                 "presentationAuthorityValid={}",
-                 presentation.Frames().front().Imported().IsStructurallyValid(),
-                 primaryFrame.num_planes, true, false, false, execution.IsGenerationQualified(),
-                 SamePresentationIdentity(presentation.Identity(),
-                                          color ? color->identity : direct->identity));
-    }
-    else if (diagnosticP7BlOnly)
+    if (diagnosticP7BlOnly)
     {
       CLog::LogF(LOGDEBUG,
                  "STAGE5-P7 bl-only-frame identity={}:{}:{} dovi=false enhancement=false "

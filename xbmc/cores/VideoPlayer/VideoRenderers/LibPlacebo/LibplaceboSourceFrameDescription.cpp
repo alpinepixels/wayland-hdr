@@ -406,16 +406,6 @@ LibplaceboSourceFrameDescriptionStatus PopulateLibplaceboSourceFrameDescription(
                  KODI::VIDEO::ToString(request.source.classification));
     return LibplaceboSourceFrameDescriptionStatus::INVALID_SOURCE_COLOR;
   }
-  if (qualifiedDolbyVisionReshape &&
-      request.source.encoding.transfer == AVCOL_TRC_UNSPECIFIED)
-  {
-    CLog::LogF(LOGDEBUG,
-               "STAGE5-DOVI source-frame container-colour overridden classification={} profile={} "
-               "inputTransfer=UNSPECIFIED reshape=AUTHORITATIVE",
-               KODI::VIDEO::ToString(request.source.classification),
-               request.source.dolbyVision ? request.source.dolbyVision->profile : 0);
-  }
-
   frame.repr.sys = ResolveSourceColorSystem(request.source.layout,
                                            request.source.encoding.matrix);
   switch (request.source.encoding.range)
@@ -616,15 +606,6 @@ LibplaceboSourceFrameDescriptionStatus PopulateLibplaceboDolbyVisionDescription(
                static_cast<int>(frame.repr.sys), static_cast<int>(frame.repr.levels),
                static_cast<int>(frame.color.primaries), static_cast<int>(frame.color.transfer),
                request.source.staticMetadata.IsStructurallyValid());
-  }
-  else if (frame.repr.dovi != nullptr && !frame.repr.dovi->nlq_active)
-  {
-    CLog::LogF(LOGDEBUG,
-               "STAGE5-DOVI description qualified classification={} profile={} dovi={} "
-               "nlqActive={} enhancement=false primarySystem={} primaryLevels={} transfer={}",
-               KODI::VIDEO::ToString(request.source.classification), request.source.dolbyVision->profile,
-               true, false, static_cast<int>(frame.repr.sys), static_cast<int>(frame.repr.levels),
-               static_cast<int>(frame.color.transfer));
   }
   return LibplaceboSourceFrameDescriptionStatus::SUCCESS;
 }

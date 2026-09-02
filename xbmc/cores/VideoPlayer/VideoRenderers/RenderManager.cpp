@@ -5356,22 +5356,6 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
   // failed video's qualified target into it.
   const bool videoPresentationBlocked =
       CServiceBroker::GetWinSystem()->IsVideoOutputPresentationBlocked();
-  if (m_dvdClock.IsPlaybackClockPaused() &&
-      snapshot.current.handle.QueueIndexValid(m_QueueSize))
-  {
-    // Temporary Stage-5 pause evidence. Renderer-local target/resource facts
-    // are emitted by the standalone renderer under this exact handle; this
-    // records the authoritative RenderManager current owner without changing
-    // pause, redraw, or retirement behavior.
-    CLog::LogF(
-        LOGDEBUG,
-        "STAGE5-PAUSE current-frame handle={} identity={}:{}:{} sourcePacketSequence={} "
-        "step={} redrawAttempted={} videoBlocked={}",
-        snapshot.current.handle.ToString(), snapshot.current.identity.epoch,
-        snapshot.current.identity.sequence, snapshot.current.identity.timelineGeneration,
-        snapshot.current.sourcePacketSequence, static_cast<int>(snapshot.step),
-        !videoPresentationBlocked, videoPresentationBlocked);
-  }
   if (videoPresentationBlocked && snapshot.current.handle.QueueIndexValid(m_QueueSize))
   {
     CLog::LogF(LOGWARNING,
@@ -5388,10 +5372,6 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
   else if ((!gui || m_pRenderer->IsGuiLayer()) &&
            snapshot.current.handle.QueueIndexValid(m_QueueSize))
   {
-    CLog::LogF(LOGDEBUG, "VIDEOPRESENT renderer-draw frame={} step={} gui={} method={}",
-               snapshot.current.ToString(), static_cast<int>(snapshot.step), gui,
-               static_cast<int>(snapshot.current.presentMethod));
-
     if (snapshot.current.presentMethod == PRESENT_METHOD_BOB)
       PresentFields(snapshot, clear, flags, alpha);
     else if (snapshot.current.presentMethod == PRESENT_METHOD_BLEND)
@@ -7341,17 +7321,33 @@ CRenderManager::BufferWaitOutcome CRenderManager::WaitForBuffer(
   if (!m_acceptingPresentations)
     return {BufferWaitResult::ADMISSION_CLOSED, {}, GetResourceSnapshotLocked()};
 
-  if (IsPausedPresentationSatisfied(identity, request))
+  XbmcThreads::EndTime<> endtime{timeout};
+  while (IsPausedPresentationSatisfied(identity, request))
   {
-    CLog::LogF(LOGDEBUG,
-               "SLOTREGISTRY paused admission already satisfied "
-               "epoch={} timeline={}",
-               identity.epoch, identity.timelineGeneration);
+    if (!m_acceptingPresentations)
+      return {BufferWaitResult::ADMISSION_CLOSED, {}, GetResourceSnapshotLocked()};
+    if (interrupt && interrupt())
+      return {BufferWaitResult::INTERRUPTED, {}, GetResourceSnapshotLocked()};
+    if (bStop)
+      return {BufferWaitResult::STOPPED, {}, GetResourceSnapshotLocked()};
 
-    return {BufferWaitResult::ALREADY_SATISFIED, {}, GetResourceSnapshotLocked()};
+    // The decoded candidate remains owned by VideoPlayerVideo while the
+    // current presentation satisfies paused output. Park on the authoritative
+    // presentation event instead of converting the retained candidate into a
+    // 1 ms producer retry loop. The timeout keeps the wait bounded and returns
+    // the explicit retained-picture outcome without manufacturing a slot.
+    if (endtime.IsTimePast())
+      return {BufferWaitResult::ALREADY_SATISFIED, {}, GetResourceSnapshotLocked()};
+
+    m_presentevent.wait(lock, endtime.GetTimeLeft(),
+                        [&]()
+                        {
+                          return !m_acceptingPresentations ||
+                                 !IsPausedPresentationSatisfied(identity, request) || bStop ||
+                                 (interrupt && interrupt());
+                        });
   }
 
-  XbmcThreads::EndTime<> endtime{timeout};
   while (!FindFreeSlotIndex().has_value())
   {
     if (!m_acceptingPresentations)

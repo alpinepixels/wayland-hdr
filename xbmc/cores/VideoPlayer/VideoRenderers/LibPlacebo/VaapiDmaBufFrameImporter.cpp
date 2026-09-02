@@ -10,11 +10,9 @@
 #include "utils/log.h"
 
 #include <array>
-#include <chrono>
 #include <utility>
 
 #include <drm_fourcc.h>
-#include <sys/stat.h>
 #include <va/va_drmcommon.h>
 
 namespace KODI::VIDEO::LIBPLACEBO
@@ -227,13 +225,6 @@ CVaapiDmaBufExportAdapter::Export(
           static_cast<uint64_t>(
               picture->procPic.videoSurface)};
 
-  CLog::Log(
-      LOGDEBUG,
-      "STANDALONE-LIBPLACEBO VAAPI DMA-BUF "
-      "export begin sequence={} surface={}",
-      exportIdentity.sequence,
-      exportIdentity.sourceResourceId);
-
   // Decoder-surface reuse barrier.
   // Ownership semantics are unchanged.
   m_api.acquirePicture(*picture);
@@ -317,37 +308,6 @@ CVaapiDmaBufExportAdapter::Export(
             vaObject.fd},
         vaObject.size,
         modifier);
-
-    struct stat objectStat
-    {
-    };
-
-    const int statResult =
-        fstat(
-            vaObject.fd,
-            &objectStat);
-
-    CLog::Log(
-        LOGDEBUG,
-        "STANDALONE-LIBPLACEBO VAAPI DMA-BUF "
-        "export object sequence={} surface={} "
-        "object={} fd={} size={} modifier={:016x} "
-        "fstat={} stDev={} stIno={}",
-        exportIdentity.sequence,
-        exportIdentity.sourceResourceId,
-        objectIndex,
-        vaObject.fd,
-        vaObject.size,
-        vaObject.drm_format_modifier,
-        statResult,
-        statResult == 0
-            ? static_cast<uint64_t>(
-                  objectStat.st_dev)
-            : 0,
-        statResult == 0
-            ? static_cast<uint64_t>(
-                  objectStat.st_ino)
-            : 0);
   }
 
   for (const auto& object :
@@ -361,31 +321,10 @@ CVaapiDmaBufExportAdapter::Export(
     }
   }
 
-  const auto syncStart =
-      std::chrono::steady_clock::now();
-
   const VAStatus syncStatus =
       m_api.syncSurface(
           picture->vadsp,
           picture->procPic.videoSurface);
-
-  const auto syncElapsedNs =
-      std::chrono::duration_cast<
-          std::chrono::nanoseconds>(
-          std::chrono::steady_clock::now()
-          - syncStart)
-          .count();
-
-  CLog::Log(
-      LOGDEBUG,
-      "STANDALONE-LIBPLACEBO VAAPI DMA-BUF "
-      "sync sequence={} surface={} "
-      "status={} elapsedNs={}",
-      exportIdentity.sequence,
-      exportIdentity.sourceResourceId,
-      static_cast<int>(
-          syncStatus),
-      syncElapsedNs);
 
   if (syncStatus != VA_STATUS_SUCCESS)
   {
@@ -393,21 +332,6 @@ CVaapiDmaBufExportAdapter::Export(
         LibplaceboOperationStatus::
             EXTERNAL_SYNC_FAILED);
   }
-
-  CLog::Log(
-      LOGDEBUG,
-      "STANDALONE-LIBPLACEBO VAAPI DMA-BUF "
-      "descriptor sourceFourcc={} exportedFourcc={} "
-      "objects={} layers={} exported={}x{} "
-      "decoded={}x{}",
-      picture->procPic.fourcc,
-      vaDescriptor.fourcc,
-      vaDescriptor.num_objects,
-      vaDescriptor.num_layers,
-      vaDescriptor.width,
-      vaDescriptor.height,
-      decodedImage->decodedWidth,
-      decodedImage->decodedHeight);
 
   // Reconcile independently-owned facts.
   if (vaDescriptor.fourcc !=
