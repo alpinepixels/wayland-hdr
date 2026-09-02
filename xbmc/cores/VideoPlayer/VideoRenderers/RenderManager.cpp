@@ -304,15 +304,30 @@ std::string RenderFrameHandle::ToString() const
 
 std::string CRenderManager::PresentationFrame::ToString() const
 {
+  const std::string boundedStereoMode = stereoMode.substr(0, 32);
+  const auto details = [this, &boundedStereoMode](std::string prefix)
+  {
+    return StringUtils::Format(
+        "{} sourceScan={}/{} executionScan={} temporal={}/{}:{} repeat={} aspect={}/{} "
+        "orientation={} stereo={}",
+        prefix, static_cast<int>(sourceScanState.scan),
+        static_cast<int>(sourceScanState.fieldOrder), static_cast<int>(executionScanState.scan),
+        static_cast<int>(sourceTemporalState.mode), sourceTemporalState.nominalRate.rate,
+        sourceTemporalState.nominalRate.scale, sourceTemporalState.frameRepeatPict,
+        sourceDisplayGeometry.sampleAspectRatio.numerator,
+        sourceDisplayGeometry.sampleAspectRatio.denominator,
+        sourceDisplayGeometry.orientationDegrees, boundedStereoMode);
+  };
+
   if (!identity.IsValid())
   {
-    return StringUtils::Format("invalid frame timeline={} -> {}", identity.timelineGeneration,
-                               handle.ToString());
+    return details(StringUtils::Format("invalid frame timeline={} -> {}",
+                                       identity.timelineGeneration, handle.ToString()));
   }
 
-  return StringUtils::Format("frame {}:{} packet={} timeline={} -> {}", identity.epoch,
-                             identity.sequence, sourcePacketSequence, identity.timelineGeneration,
-                             handle.ToString());
+  return details(StringUtils::Format("frame {}:{} packet={} timeline={} -> {}", identity.epoch,
+                                     identity.sequence, sourcePacketSequence,
+                                     identity.timelineGeneration, handle.ToString()));
 }
 
 CRenderManager::CRenderManager(CDVDClock& clock, IRenderMsg* player)
@@ -357,6 +372,7 @@ RendererExecutionBindResult CRenderManager::PublishRendererExecutionLifetimeLock
   const uint64_t generation = ++m_rendererExecutionGeneration;
   return renderer.BindRendererExecutionGeneration(generation);
 }
+
 
 CRenderManager::~CRenderManager()
 {
@@ -694,6 +710,60 @@ CRenderManager::GetVideoSettingsPlaybackState() const
   }
 
   return state;
+}
+
+KODI::VIDEO::VideoPresentationInfo CRenderManager::GetVideoPresentationInfo() const
+{
+  using namespace KODI::VIDEO;
+
+  std::optional<VideoPresentationGeometry> geometry;
+  PresentationFrame current;
+
+  {
+    std::unique_lock stateLock(m_statelock);
+
+    if (m_pRenderer && m_renderState == STATE_CONFIGURED)
+    {
+      VideoPresentationGeometry observedGeometry;
+      m_pRenderer->GetVideoRect(observedGeometry.source, observedGeometry.destination,
+                                observedGeometry.view);
+      observedGeometry.orientation = m_pRenderer->GetOrientation();
+
+      if (observedGeometry.source.Width() > 0.0F &&
+          observedGeometry.source.Height() > 0.0F &&
+          observedGeometry.destination.Width() > 0.0F &&
+          observedGeometry.destination.Height() > 0.0F &&
+          observedGeometry.view.Width() > 0.0F &&
+          observedGeometry.view.Height() > 0.0F)
+      {
+        geometry = observedGeometry;
+      }
+    }
+
+    std::unique_lock presentationLock(m_presentlock);
+    current = GetCurrentPresentation();
+  }
+
+  VideoPresentationInfo info;
+
+  if (!current.identity.IsPresentationAdmissible() || !current.handle.HasGeneration())
+    return info;
+
+  info.valid = true;
+  info.current = true;
+  info.identity = current.identity;
+  info.handle = current.handle;
+  info.sourcePacketSequence = current.sourcePacketSequence;
+  info.source = MakeQualifiedVideoSource(
+      current.identity, current.sourceColorState, current.sourceScanState,
+      current.sourceTemporalState, current.sourceDisplayGeometry);
+  info.executionScanState = current.executionScanState;
+  info.stereoMode = current.stereoMode;
+  info.colorPolicy = current.colorPolicy;
+  info.qualifiedResources = current.qualifiedResources;
+  info.geometry = geometry;
+
+  return info;
 }
 
 void CRenderManager::SetVideoSettings(const CVideoSettings& settings)
@@ -5765,7 +5835,7 @@ std::optional<CRenderManager::PresentationReservation> CRenderManager::ReservePr
 
   const RenderFrameHandle handle{*freeSlot, generation};
   const PresentationFrame reservedFrame = PresentationFrame::Create(
-      identity, 0, handle, {}, DVD_NOPTS_VALUE, FS_NONE, PRESENT_METHOD_SINGLE);
+      identity, 0, handle, {}, {}, {}, {}, {}, "", DVD_NOPTS_VALUE, FS_NONE, PRESENT_METHOD_SINGLE);
 
   if (TransitionSlot(reservedFrame, RenderSlotState::FREE, RenderSlotState::SUBMITTING,
                      RenderSlotTransitionReason::SUBMISSION_RESERVATION) !=
@@ -6336,8 +6406,10 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
            : KODI::VIDEO::QualifiedVideoResourceRequirement::NONE}};
 
   const PresentationFrame submittingFrame = PresentationFrame::Create(
-      picture.identity, picture.sourcePacketSequence, handle, picture.sourceColorState, picture.pts,
-      FS_NONE, PRESENT_METHOD_SINGLE, PresentationRequestType::NORMAL, colorPolicy,
+      picture.identity, picture.sourcePacketSequence, handle, picture.sourceColorState,
+      picture.sourceScanState, picture.executionScanState, picture.sourceTemporalState,
+      picture.sourceDisplayGeometry, picture.stereoMode, picture.pts, FS_NONE,
+      PRESENT_METHOD_SINGLE, PresentationRequestType::NORMAL, colorPolicy,
       RendererSubmissionDisposition::BACKEND_RETAINED, qualifiedResources);
   m_slots[index].presentation = submittingFrame;
 
@@ -6641,11 +6713,12 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
     if (submission.disposition == RendererSubmissionDisposition::BACKEND_RETAINED)
     {
       const PresentationFrame retainedFrame = PresentationFrame::Create(
-          submittingFrame.identity, submittingFrame.sourcePacketSequence,
-          submittingFrame.handle, submittingFrame.sourceColorState,
-          submittingFrame.pts, submittingFrame.presentField,
-          submittingFrame.presentMethod, submittingFrame.request,
-          submittingFrame.colorPolicy, submission.disposition);
+          submittingFrame.identity, submittingFrame.sourcePacketSequence, submittingFrame.handle,
+          submittingFrame.sourceColorState, submittingFrame.sourceScanState,
+          submittingFrame.executionScanState, submittingFrame.sourceTemporalState,
+          submittingFrame.sourceDisplayGeometry, submittingFrame.stereoMode, submittingFrame.pts,
+          submittingFrame.presentField, submittingFrame.presentMethod, submittingFrame.request,
+          submittingFrame.colorPolicy, submission.disposition, submittingFrame.qualifiedResources);
 
       if (TransitionSlotToRetiring(
               retainedFrame, RenderSlotState::SUBMITTING,
@@ -6851,8 +6924,10 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
 
   const PresentationFrame queuedFrame = PresentationFrame::Create(
       submittingFrame.identity, submittingFrame.sourcePacketSequence, submittingFrame.handle,
-      submittingFrame.sourceColorState, submittingFrame.pts, displayField, presentmethod, request,
-      submittingFrame.colorPolicy, submissionDisposition,
+      submittingFrame.sourceColorState, submittingFrame.sourceScanState,
+      submittingFrame.executionScanState, submittingFrame.sourceTemporalState,
+      submittingFrame.sourceDisplayGeometry, submittingFrame.stereoMode, submittingFrame.pts,
+      displayField, presentmethod, request, submittingFrame.colorPolicy, submissionDisposition,
       submittingFrame.qualifiedResources);
 
   if (TransitionSlot(queuedFrame, RenderSlotState::SUBMITTING, RenderSlotState::QUEUED,

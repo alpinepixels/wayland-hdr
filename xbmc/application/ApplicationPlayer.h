@@ -9,6 +9,7 @@
 #pragma once
 
 #include "cores/VideoPlayer/VideoSettingsPlaybackState.h"
+#include "cores/VideoPlayer/VideoPresentationInfo.h"
 
 #include "SeekHandler.h"
 #include "application/IApplicationComponent.h"
@@ -186,6 +187,7 @@ public:
   CVideoSettings GetVideoSettings() const;
   KODI::VIDEO::VideoSettingsPlaybackState
   GetVideoSettingsPlaybackState() const;
+  KODI::VIDEO::VideoPresentationInfo GetVideoPresentationInfo() const;
   void SetVideoSettings(CVideoSettings& settings);
 
   CSeekHandler& GetSeekHandler();

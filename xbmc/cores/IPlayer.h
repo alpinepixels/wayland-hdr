@@ -23,6 +23,11 @@
 #include <string>
 #include <vector>
 
+namespace KODI::VIDEO
+{
+struct VideoPresentationInfo;
+}
+
 #define CURRENT_STREAM -1
 #define CAPTUREFLAG_CONTINUOUS  0x01 //after a render is done, render a new one immediately
 #define CAPTUREFLAG_IMMEDIATELY 0x02 //read out immediately after render, this can cause a busy wait
@@ -291,6 +296,7 @@ public:
   {
     return {};
   }
+  virtual KODI::VIDEO::VideoPresentationInfo GetVideoPresentationInfo() const;
   virtual void SetVideoSettings(CVideoSettings& settings) {}
 
   /*!

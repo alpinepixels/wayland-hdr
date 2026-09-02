@@ -1,5 +1,6 @@
 set(SOURCES DataCacheCore.cpp
             FFmpeg.cpp
+            IPlayer.cpp
             VideoSettings.cpp)
 
 set(HEADERS DataCacheCore.h

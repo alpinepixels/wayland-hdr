@@ -293,6 +293,15 @@ public:
   bool SupportsMultiPassRendering() override { return false; }
   bool Supports(ESCALINGMETHOD) const override { return false; }
 
+  void SetPresentationGeometry(const CRect& source, const CRect& destination, const CRect& view,
+                               unsigned int orientation)
+  {
+    m_sourceRect = source;
+    m_destRect = destination;
+    m_viewRect = view;
+    m_renderOrientation = orientation;
+  }
+
   std::mutex operationMutex;
   std::condition_variable operationCondition;
   bool blockSubmission{false};
@@ -409,7 +418,16 @@ public:
       CRenderManager::PresentationRequestType request =
           CRenderManager::PresentationRequestType::NORMAL,
       const KODI::VIDEO::VideoSourceColorState& sourceColorState = SourceState(),
-      const KODI::VIDEO::VideoColorPolicyResult& colorPolicy = {},
+      const KODI::VIDEO::VideoColorPolicyResult& colorPolicy = {}
+
+static CRenderManager::PresentationFrame MakeTransportFrame(const VideoPicture& picture)
+  {
+    return CRenderManager::PresentationFrame::Create(
+        picture.identity, picture.sourcePacketSequence, {4, 12}, picture.sourceColorState,
+        picture.sourceScanState, picture.executionScanState, picture.sourceTemporalState,
+        picture.sourceDisplayGeometry, picture.stereoMode, picture.pts, FS_NONE,
+        CRenderManager::PRESENT_METHOD_SINGLE);
+  },
       RendererSubmissionDisposition submissionDisposition =
           RendererSubmissionDisposition::BACKEND_RETAINED)
   {
@@ -1755,6 +1773,13 @@ public:
     return manager.GetPastPresentation();
   }
 
+static void SetConfigured(CRenderManager& manager, bool configured)
+  {
+    std::unique_lock lock(manager.m_statelock);
+    manager.m_renderState = configured ? CRenderManager::STATE_CONFIGURED
+                                       : CRenderManager::STATE_UNCONFIGURED;
+  }
+
   static int SingleMethod() { return CRenderManager::PRESENT_METHOD_SINGLE; }
   static int BobMethod() { return CRenderManager::PRESENT_METHOD_BOB; }
   static int BlendMethod() { return CRenderManager::PRESENT_METHOD_BLEND; }
@@ -2200,6 +2225,93 @@ public:
 
 
 };
+
+TEST(TestRenderManagerPresentationFrame, PreservesExactPictureFactsIndependently)
+{
+  VideoPicture picture;
+  picture.identity = {3, 17, 29};
+  picture.sourcePacketSequence = 41;
+  picture.sourceColorState.classification = KODI::VIDEO::VideoSourceClassification::HDR10;
+  picture.sourceScanState = {
+      KODI::VIDEO::VideoSourceScanType::INTERLACED, KODI::VIDEO::VideoSourceFieldOrder::TOP_FIRST,
+      KODI::VIDEO::VideoSourceFactOrigin::FRAME, KODI::VIDEO::VideoSourceFactOrigin::FRAME};
+  picture.executionScanState = KODI::VIDEO::MakeProducerProgressiveVideoExecutionScanState();
+  picture.sourceTemporalState =
+      KODI::VIDEO::MakeVideoSourceTemporalState(24000, 1001, false, false, 2);
+  picture.sourceDisplayGeometry =
+      KODI::VIDEO::MakeVideoSourceDisplayGeometryState(4, 3, 1, 1, 16.0 / 9.0, true, 90);
+  picture.stereoMode = "split_vertical";
+  picture.pts = 12.5;
+
+  const auto frame = CTestRenderManagerFlushAccess::MakeTransportFrame(picture);
+
+  EXPECT_EQ(frame.identity.epoch, picture.identity.epoch);
+  EXPECT_EQ(frame.identity.sequence, picture.identity.sequence);
+  EXPECT_EQ(frame.identity.timelineGeneration, picture.identity.timelineGeneration);
+  EXPECT_EQ(frame.sourcePacketSequence, picture.sourcePacketSequence);
+  EXPECT_EQ(frame.handle, (RenderFrameHandle{4, 12}));
+  EXPECT_EQ(frame.sourceColorState.classification, picture.sourceColorState.classification);
+  EXPECT_EQ(frame.sourceScanState.scan, KODI::VIDEO::VideoSourceScanType::INTERLACED);
+  EXPECT_EQ(frame.sourceScanState.fieldOrder, KODI::VIDEO::VideoSourceFieldOrder::TOP_FIRST);
+  EXPECT_EQ(frame.executionScanState.scan, KODI::VIDEO::VideoSourceScanType::PROGRESSIVE);
+  EXPECT_EQ(frame.executionScanState.fieldOrder, KODI::VIDEO::VideoSourceFieldOrder::UNKNOWN);
+  EXPECT_EQ(frame.sourceTemporalState.nominalRate.rate, 24000);
+  EXPECT_EQ(frame.sourceTemporalState.nominalRate.scale, 1001);
+  EXPECT_EQ(frame.sourceTemporalState.frameRepeatPict, 2);
+  EXPECT_EQ(frame.sourceDisplayGeometry.sampleAspectRatio.numerator, 4);
+  EXPECT_EQ(frame.sourceDisplayGeometry.sampleAspectRatio.denominator, 3);
+  EXPECT_EQ(frame.sourceDisplayGeometry.orientationDegrees, 90);
+  EXPECT_EQ(frame.stereoMode, "split_vertical");
+}
+
+TEST(TestRenderManagerPresentationFrame, ReservedPresentationDoesNotFabricateFacts)
+{
+  const auto frame = CTestRenderManagerFlushAccess::Frame::ReservedPresentation();
+
+  EXPECT_FALSE(frame.identity.IsPresentationAdmissible());
+  EXPECT_TRUE(frame.handle.IsReservedPresentation());
+  EXPECT_EQ(frame.sourcePacketSequence, 0U);
+  EXPECT_EQ(frame.sourceScanState.scan, KODI::VIDEO::VideoSourceScanType::UNKNOWN);
+  EXPECT_EQ(frame.executionScanState.scan, KODI::VIDEO::VideoSourceScanType::UNKNOWN);
+  EXPECT_EQ(frame.sourceTemporalState.mode, KODI::VIDEO::VideoSourceTemporalMode::UNKNOWN);
+  EXPECT_EQ(frame.sourceDisplayGeometry.orientationDegrees, 0);
+  EXPECT_TRUE(frame.stereoMode.empty());
+}
+
+TEST(TestRenderManagerPresentationInfo, CopiesExactCurrentTransportAndGeometry)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+
+  CTestSubmissionRenderer renderer(RendererSubmissionStatus::ACCEPTED,
+                                   RendererSubmissionCapacity::AVAILABLE);
+  renderer.SetPresentationGeometry({0, 0, 1920, 1080}, {0, 0, 1080, 1920},
+                                   {0, 0, 1920, 1080}, 90);
+
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer));
+  CTestRenderManagerFlushAccess::SetConfigured(manager, true);
+
+  const auto frame = CTestRenderManagerFlushAccess::MakeFrame(1, 42);
+  CTestRenderManagerFlushAccess::SetCurrent(manager, frame);
+
+  const auto info = manager.GetVideoPresentationInfo();
+
+  EXPECT_TRUE(info.IsCurrent());
+  EXPECT_EQ(info.identity.sequence, frame.identity.sequence);
+  EXPECT_EQ(info.sourcePacketSequence, frame.sourcePacketSequence);
+  EXPECT_EQ(info.handle, frame.handle);
+
+  ASSERT_TRUE(info.geometry.has_value());
+  EXPECT_EQ(info.geometry->orientation, 90U);
+
+  EXPECT_FALSE(info.rendererCapabilities.activeRenderMethod.has_value());
+  EXPECT_FALSE(info.rendererCapabilities.colorCapabilities.has_value());
+
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr));
+}
+
+
 
 KODI::VIDEO::VideoColorPolicyResult AuthoritativeOutputPolicy(
     CRenderManager& manager,

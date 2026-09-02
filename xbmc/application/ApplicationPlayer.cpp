@@ -1098,6 +1098,15 @@ CApplicationPlayer::GetVideoSettingsPlaybackState() const
   return {};
 }
 
+KODI::VIDEO::VideoPresentationInfo CApplicationPlayer::GetVideoPresentationInfo() const
+{
+  const std::shared_ptr<const IPlayer> player = GetInternal();
+  if (player)
+    return player->GetVideoPresentationInfo();
+
+  return {};
+}
+
 void CApplicationPlayer::SetVideoSettings(CVideoSettings& settings)
 {
   std::shared_ptr<IPlayer> player = GetInternal();

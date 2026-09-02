@@ -9,6 +9,7 @@
 #pragma once
 
 #include "cores/VideoPlayer/VideoSettingsPlaybackState.h"
+#include "cores/VideoPlayer/VideoPresentationInfo.h"
 
 #include "DVDClock.h"
 #include "DebugRenderer.h"
@@ -332,6 +333,7 @@ public:
   // PRESENT_CURRENT frame. It never polls a backend or changes authority.
   [[nodiscard]] KODI::VIDEO::VideoSettingsPlaybackState
   GetVideoSettingsPlaybackState() const;
+  [[nodiscard]] KODI::VIDEO::VideoPresentationInfo GetVideoPresentationInfo() const;
 
   int GetSkippedFrames() { return m_QueueSkip; }
 
@@ -678,6 +680,11 @@ protected:
     uint64_t sourcePacketSequence{0};
     RenderFrameHandle handle;
     KODI::VIDEO::VideoSourceColorState sourceColorState;
+    KODI::VIDEO::VideoSourceScanState sourceScanState;
+    KODI::VIDEO::VideoExecutionScanState executionScanState;
+    KODI::VIDEO::VideoSourceTemporalState sourceTemporalState;
+    KODI::VIDEO::VideoSourceDisplayGeometryState sourceDisplayGeometry;
+    std::string stereoMode;
     KODI::VIDEO::VideoColorPolicyResult colorPolicy;
     KODI::VIDEO::QualifiedVideoResourceSet qualifiedResources;
     RendererSubmissionDisposition submissionDisposition{
@@ -692,6 +699,11 @@ protected:
         uint64_t sourcePacketSequence,
         const RenderFrameHandle& handle,
         const KODI::VIDEO::VideoSourceColorState& sourceColorState,
+        const KODI::VIDEO::VideoSourceScanState& sourceScanState,
+        const KODI::VIDEO::VideoExecutionScanState& executionScanState,
+        const KODI::VIDEO::VideoSourceTemporalState& sourceTemporalState,
+        const KODI::VIDEO::VideoSourceDisplayGeometryState& sourceDisplayGeometry,
+        const std::string& stereoMode,
         double pts,
         EFIELDSYNC presentField,
         EPRESENTMETHOD presentMethod,
@@ -707,6 +719,11 @@ protected:
       frame.sourcePacketSequence = sourcePacketSequence;
       frame.handle = handle;
       frame.sourceColorState = sourceColorState;
+      frame.sourceScanState = sourceScanState;
+      frame.executionScanState = executionScanState;
+      frame.sourceTemporalState = sourceTemporalState;
+      frame.sourceDisplayGeometry = sourceDisplayGeometry;
+      frame.stereoMode = stereoMode;
       frame.colorPolicy = colorPolicy;
       frame.qualifiedResources = qualifiedResources;
       frame.submissionDisposition = submissionDisposition;

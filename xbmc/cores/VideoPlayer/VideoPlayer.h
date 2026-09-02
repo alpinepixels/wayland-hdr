@@ -9,6 +9,7 @@
 #pragma once
 
 #include "cores/VideoPlayer/VideoSettingsPlaybackState.h"
+#include "cores/VideoPlayer/VideoPresentationInfo.h"
 
 #include "DVDClock.h"
 #include "DVDMessageQueue.h"
@@ -398,6 +399,7 @@ public:
   CVideoSettings GetVideoSettings() const override;
   KODI::VIDEO::VideoSettingsPlaybackState
   GetVideoSettingsPlaybackState() const override;
+  KODI::VIDEO::VideoPresentationInfo GetVideoPresentationInfo() const override;
   void SetVideoSettings(CVideoSettings& settings) override;
 
   void SetUpdateStreamDetails();
