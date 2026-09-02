@@ -1661,6 +1661,13 @@ void CActiveAESink::ReturnBuffers()
 
 void CActiveAESink::ReturnPendingTransport()
 {
+  // Media-generation revocation and backend-topology arbitration are
+  // orthogonal authorities. A FLUSH/seek synchronously revokes old media at
+  // the engine boundary, then this sink boundary returns any pending or
+  // topology-deferred SAMPLE and retires its physical timing/presentation
+  // authority. It deliberately does not cancel engine-owned route
+  // arbitration: a recovered successor may carry only work stamped with the
+  // currently authoritative media generation.
   Message* topologyDeferredMessage = m_topologyDeferredMessage;
   m_topologyDeferredMessage = nullptr;
   m_topologyWaitingTransactionId.reset();

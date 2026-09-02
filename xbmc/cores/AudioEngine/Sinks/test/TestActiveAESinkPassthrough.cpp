@@ -551,6 +551,16 @@ public:
     return m_topologyDeferredMessage != nullptr;
   }
 
+  bool IsTopologyWaitingForTest() const
+  {
+    return m_topologyWaitingTransactionId.has_value();
+  }
+
+  bool TopologyOldDomainRetiredForTest() const
+  {
+    return m_topologyOldDomainRetired;
+  }
+
   void DispatchTimeout()
   {
     auto* message = m_controlPort.GetMessage();
@@ -563,6 +573,14 @@ public:
   {
     auto* message = m_controlPort.GetMessage();
     message->signal = CSinkControlProtocol::FLUSH;
+    StateMachine(message->signal, &m_controlPort, message);
+    message->Release();
+  }
+
+  void DispatchUnconfigure()
+  {
+    auto* message = m_controlPort.GetMessage();
+    message->signal = CSinkControlProtocol::UNCONFIGURE;
     StateMachine(message->signal, &m_controlPort, message);
     message->Release();
   }
@@ -695,6 +713,54 @@ public:
     m_mode = MODE_RAW;
     return SyncStream(stream);
   }
+
+  void SeedTopologyArbitrationForTest(const TopologyArbitration& arbitration)
+  {
+    m_topologyArbitration = arbitration;
+  }
+
+  bool HasTopologyArbitrationForTest() const { return m_topologyArbitration.has_value(); }
+
+  std::uint64_t TopologyTransactionIdForTest() const
+  {
+    return m_topologyArbitration ? m_topologyArbitration->transactionId : 0;
+  }
+
+  bool TopologyProbeInFlightForTest() const
+  {
+    return m_topologyArbitration && m_topologyArbitration->probeInFlight;
+  }
+
+  void FlushStreamForTest(CActiveAEStream* stream) { SFlushStream(stream); }
+
+  void StartTopologyArbitrationForTest(TopologyChangeScope scope)
+  {
+    StartTopologyArbitration(scope);
+  }
+
+  void HandleTopologyResultForTest(const SinkTopologyResult& result)
+  {
+    HandleTopologyResult(result);
+  }
+
+  bool ReceiveSinkControlForTest(Message** message)
+  {
+    return m_sink.m_controlPort.ReceiveOutMessage(message);
+  }
+
+  CEvent* OutputEventForTest() { return &m_outMsgEvent; }
+
+  void SetCurrentTransportContractForTest(const AEAudioFormat& format,
+                                          const std::string& device)
+  {
+    m_sinkRequestFormat = format;
+    if (format.m_dataFormat == AE_FMT_RAW)
+      m_settings.passthroughdevice = device;
+    else
+      m_settings.device = device;
+  }
+
+  void UnconfigureSinkForTest() { UnconfigureSink(); }
 };
 
 class CTestSyncStream final : public CActiveAEStream
@@ -714,6 +780,19 @@ public:
     m_syncState = CAESyncInfo::AESyncState::SYNC_ADJUST;
     m_syncError.Flush(std::chrono::milliseconds{0});
     m_syncError.Add(error);
+  }
+
+  void PrepareForFlush(CEvent* outputEvent)
+  {
+    m_processingBuffers =
+        std::make_unique<CActiveAEStreamBuffers>(m_format, m_format, AE_QUALITY_DEFAULT);
+    m_streamPort =
+        std::make_unique<CActiveAEDataProtocol>("stream", &m_inMsgEvent, outputEvent);
+  }
+
+  std::shared_ptr<AudioSubmissionAuthority> SubmissionAuthorityForTest() const
+  {
+    return m_audioSubmissionAuthority;
   }
 };
 
@@ -2289,6 +2368,302 @@ TEST(TestActiveAESinkPassthrough, TopologyWaitingDefersRealSampleWithoutSyntheti
   ASSERT_TRUE(sink.m_dataPort.ReceiveInMessage(&returned));
   EXPECT_EQ(returned->signal, CSinkDataProtocol::RETURNSAMPLE);
   returned->Release();
+}
+
+TEST(TestActiveAESinkPassthrough,
+     TopologyTransitionFlushRevokesDeferredSampleAndStillAllowsRecovery)
+{
+  CEvent event;
+  CEngineStats stats;
+  CTestActiveAESink sink(&event);
+  auto* fake = sink.ConfigureSinkGoneRecovery(true);
+  sink.ConfigureSynchronousPcmRecovery(stats);
+  sink.AddPreparedSpanForTest();
+  sink.SetTopologyStatus(AESinkTopologyStatus::TRANSITIONING);
+  sink.SetConfiguredPlayState();
+
+  constexpr std::uint64_t transactionId = 60;
+  sink.DispatchTopologyChange(transactionId);
+  EXPECT_EQ(sink.ReceiveTopologyResult().disposition,
+            SinkTopologyDisposition::TRANSITIONING);
+  EXPECT_TRUE(sink.IsTopologyWaitingForTest());
+  EXPECT_TRUE(sink.TopologyOldDomainRetiredForTest());
+  EXPECT_TRUE(sink.PreparedLedgerEmptyForTest());
+
+  auto authority = std::make_shared<AudioSubmissionAuthority>();
+  ASSERT_EQ(authority->generation.load(std::memory_order_acquire), 1U);
+
+  CSampleBuffer oldSample;
+  oldSample.pkt = OwnershipTestPcmPacket();
+  oldSample.pkt->nb_samples = 1;
+  oldSample.audioSubmissionAuthority = authority;
+  oldSample.audioSubmissionStreamId = 7;
+  oldSample.audioSubmissionGeneration = 1;
+  oldSample.audioSubmissionSequence = authority->AllocateSequence();
+  oldSample.audioSubmissionClass = 1;
+  auto* oldMessage = sink.MakeSampleMessage(&oldSample);
+  sink.DispatchSample(oldMessage);
+
+  EXPECT_TRUE(sink.HasTopologyDeferredMessageForTest());
+  EXPECT_TRUE(sink.IsRetained(oldMessage));
+  EXPECT_FALSE(sink.HasPendingTransportForTest());
+  EXPECT_EQ(fake->m_submissions, 0U);
+
+  // This is the engine ordering used by SFlushStream: revoke media first,
+  // then let the sink perform receiver-owned FLUSH/discard work.
+  EXPECT_EQ(authority->generation.fetch_add(1, std::memory_order_acq_rel), 1U);
+  ASSERT_EQ(authority->generation.load(std::memory_order_acquire), 2U);
+  sink.DispatchFlush();
+
+  Message* returned{nullptr};
+  ASSERT_TRUE(sink.m_dataPort.ReceiveInMessage(&returned));
+  EXPECT_EQ(returned->signal, CSinkDataProtocol::RETURNSAMPLE);
+  EXPECT_EQ(*reinterpret_cast<CSampleBuffer**>(returned->data), &oldSample);
+  returned->Release();
+  EXPECT_FALSE(sink.m_dataPort.ReceiveInMessage(&returned));
+
+  Message* flushReply{nullptr};
+  ASSERT_TRUE(sink.m_controlPort.ReceiveInMessage(&flushReply));
+  EXPECT_EQ(flushReply->signal, CSinkControlProtocol::ACC);
+  flushReply->Release();
+
+  EXPECT_FALSE(sink.HasTopologyDeferredMessageForTest());
+  EXPECT_FALSE(sink.HasPendingTransportForTest());
+  EXPECT_FALSE(sink.IsTopologyWaitingForTest());
+  EXPECT_FALSE(sink.TopologyOldDomainRetiredForTest());
+  EXPECT_TRUE(sink.PreparedLedgerEmptyForTest());
+  CEngineStats::AudioPresentationFrontier oldFrontier;
+  EXPECT_FALSE(stats.GetAudioPresentationFrontier(oldFrontier));
+  EXPECT_FALSE(sink.IsRetained(oldMessage));
+  EXPECT_EQ(fake->m_submissions, 0U);
+
+  // Engine-owned transaction 60 may still reprobe after the sink-side media
+  // carrier was cancelled. Recovery therefore succeeds without a carrier.
+  sink.SetTopologyStatus(AESinkTopologyStatus::REPLACED);
+  sink.DispatchTopologyChange(transactionId);
+  const auto recovery = sink.ReceiveTopologyResult();
+  EXPECT_EQ(recovery.transactionId, transactionId);
+  EXPECT_EQ(recovery.disposition, SinkTopologyDisposition::RECOVERED);
+  EXPECT_EQ(fake->m_recoveryCalls, 1U);
+  EXPECT_EQ(fake->m_submissions, 0U);
+
+  fake->m_tryCalls = 1;
+  CSampleBuffer currentSample;
+  currentSample.pkt = OwnershipTestPcmPacket();
+  currentSample.pkt->nb_samples = 1;
+  currentSample.audioSubmissionAuthority = authority;
+  currentSample.audioSubmissionStreamId = 7;
+  currentSample.audioSubmissionGeneration = 2;
+  currentSample.audioSubmissionSequence = authority->AllocateSequence();
+  currentSample.audioSubmissionClass = 1;
+  auto* currentMessage = sink.MakeSampleMessage(&currentSample);
+  sink.DispatchSample(currentMessage);
+
+  EXPECT_EQ(fake->m_submissions, 1U);
+  EXPECT_FALSE(sink.HasPendingTransportForTest());
+  ASSERT_TRUE(sink.m_dataPort.ReceiveInMessage(&returned));
+  EXPECT_EQ(returned->signal, CSinkDataProtocol::RETURNSAMPLE);
+  EXPECT_EQ(*reinterpret_cast<CSampleBuffer**>(returned->data), &currentSample);
+  returned->Release();
+  EXPECT_FALSE(sink.m_dataPort.ReceiveInMessage(&returned));
+}
+
+TEST(TestActiveAESinkPassthrough,
+     FlushDuringActiveTopologyArbitrationPreservesRouteRecovery)
+{
+  CTestActiveAE activeAE;
+  auto format = PcmPoolFormat(1);
+  CTestSyncStream stream(format, &activeAE);
+  stream.PrepareForFlush(activeAE.OutputEventForTest());
+  const auto authority = stream.SubmissionAuthorityForTest();
+  ASSERT_EQ(authority->generation.load(std::memory_order_acquire), 1U);
+
+  constexpr std::uint64_t transactionId = 71;
+  activeAE.SeedTopologyArbitrationForTest(
+      {transactionId, TopologyChangeScope::DEVICE_COUNT, false, false});
+
+  activeAE.FlushStreamForTest(&stream);
+
+  EXPECT_EQ(authority->generation.load(std::memory_order_acquire), 2U);
+  ASSERT_TRUE(activeAE.HasTopologyArbitrationForTest());
+  EXPECT_EQ(activeAE.TopologyTransactionIdForTest(), transactionId);
+
+  SinkTopologyResult stale;
+  stale.transactionId = transactionId - 1;
+  stale.disposition = SinkTopologyDisposition::RECOVERED;
+  stale.deviceName = "stale-successor";
+  activeAE.HandleTopologyResultForTest(stale);
+  ASSERT_TRUE(activeAE.HasTopologyArbitrationForTest());
+  EXPECT_EQ(activeAE.TopologyTransactionIdForTest(), transactionId);
+
+  activeAE.StartTopologyArbitrationForTest(TopologyChangeScope::DEVICE_COUNT);
+  EXPECT_TRUE(activeAE.TopologyProbeInFlightForTest());
+  Message* probe{nullptr};
+  ASSERT_TRUE(activeAE.ReceiveSinkControlForTest(&probe));
+  ASSERT_EQ(probe->signal, CSinkControlProtocol::TOPOLOGYCHANGE);
+  auto* probePayload =
+      static_cast<CPayloadWrap<SinkTopologyRequest>*>(probe->payloadObj.get());
+  ASSERT_NE(probePayload, nullptr);
+  ASSERT_NE(probePayload->GetPlayload(), nullptr);
+  EXPECT_EQ(probePayload->GetPlayload()->transactionId, transactionId);
+  probe->Release();
+
+  SinkTopologyResult transitioning;
+  transitioning.transactionId = transactionId;
+  transitioning.disposition = SinkTopologyDisposition::TRANSITIONING;
+  activeAE.HandleTopologyResultForTest(transitioning);
+  ASSERT_TRUE(activeAE.HasTopologyArbitrationForTest());
+  EXPECT_FALSE(activeAE.TopologyProbeInFlightForTest());
+
+  activeAE.StartTopologyArbitrationForTest(TopologyChangeScope::DEVICE_COUNT);
+  ASSERT_TRUE(activeAE.ReceiveSinkControlForTest(&probe));
+  probePayload = static_cast<CPayloadWrap<SinkTopologyRequest>*>(probe->payloadObj.get());
+  ASSERT_NE(probePayload, nullptr);
+  ASSERT_NE(probePayload->GetPlayload(), nullptr);
+  EXPECT_EQ(probePayload->GetPlayload()->transactionId, transactionId);
+  probe->Release();
+
+  // A matching recovered result is still owned by this same transaction;
+  // the existing exact-result tests cover its terminal completion. The
+  // important cross-authority property here is that FLUSH and reprobes never
+  // allocate or replace transaction 71.
+  SinkTopologyResult recovered;
+  recovered.transactionId = transactionId;
+  recovered.disposition = SinkTopologyDisposition::RECOVERED;
+  recovered.deviceName = "successor";
+  TopologyArbitration arbitration{transactionId, TopologyChangeScope::DEVICE_COUNT,
+                                  true, false};
+  EXPECT_TRUE(IsTopologyResultForArbitration(arbitration, recovered));
+  EXPECT_TRUE(activeAE.HasTopologyArbitrationForTest());
+  EXPECT_EQ(authority->generation.load(std::memory_order_acquire), 2U);
+}
+
+TEST(TestActiveAESinkPassthrough,
+     TopologyTransitionTrueHdToPcmUsesCurrentContract)
+{
+  CTestActiveAE activeAE;
+  auto authority = std::make_shared<AudioSubmissionAuthority>();
+
+  auto oldRaw = RawFormat(CAEStreamInfo::STREAM_TYPE_TRUEHD);
+  oldRaw.m_sampleRate = 192000;
+  CSampleBuffer oldSample;
+  oldSample.audioSubmissionAuthority = authority;
+  oldSample.audioSubmissionGeneration = 1;
+  oldSample.audioSubmissionSequence = authority->AllocateSequence();
+  oldSample.audioSubmissionClass = 1;
+
+  constexpr std::uint64_t transactionId = 72;
+  activeAE.SeedTopologyArbitrationForTest(
+      {transactionId, TopologyChangeScope::DEVICE_COUNT, false, false});
+
+  EXPECT_EQ(authority->generation.fetch_add(1, std::memory_order_acq_rel), 1U);
+  ASSERT_TRUE(activeAE.HasTopologyArbitrationForTest());
+  EXPECT_EQ(activeAE.TopologyTransactionIdForTest(), transactionId);
+  EXPECT_NE(oldSample.audioSubmissionGeneration,
+            authority->generation.load(std::memory_order_acquire));
+
+  activeAE.StartTopologyArbitrationForTest(TopologyChangeScope::DEVICE_COUNT);
+  Message* probe{nullptr};
+  ASSERT_TRUE(activeAE.ReceiveSinkControlForTest(&probe));
+  probe->Release();
+
+  SinkTopologyResult transitioning;
+  transitioning.transactionId = transactionId;
+  transitioning.disposition = SinkTopologyDisposition::TRANSITIONING;
+  activeAE.HandleTopologyResultForTest(transitioning);
+  ASSERT_TRUE(activeAE.HasTopologyArbitrationForTest());
+  EXPECT_FALSE(activeAE.TopologyProbeInFlightForTest());
+
+  auto currentPcm = PcmPoolFormat(1);
+  NormalizeStreamOutputContract(currentPcm);
+  activeAE.SetCurrentTransportContractForTest(currentPcm, "TEST:old");
+
+  activeAE.StartTopologyArbitrationForTest(TopologyChangeScope::DEVICE_COUNT);
+  ASSERT_TRUE(activeAE.ReceiveSinkControlForTest(&probe));
+  probe->Release();
+
+  // The unresolved transaction carries no media contract. The current
+  // reconfiguration is the sole source of successor admission requirements.
+  const auto contract = MakeSinkOutputContract(currentPcm, "TEST:successor");
+  EXPECT_EQ(contract.dataFormat, AE_FMT_FLOAT);
+  EXPECT_EQ(contract.streamType, CAEStreamInfo::STREAM_TYPE_NULL);
+  EXPECT_EQ(contract.device, "successor");
+  EXPECT_NE(contract, MakeSinkOutputContract(oldRaw, "successor"));
+  EXPECT_TRUE(activeAE.HasTopologyArbitrationForTest());
+  EXPECT_EQ(activeAE.TopologyTransactionIdForTest(), transactionId);
+}
+
+TEST(TestActiveAESinkPassthrough,
+     ShutdownDuringTopologyTransitionTerminatesBothAuthorities)
+{
+  CEvent event;
+  CTestActiveAESink sink(&event);
+  sink.ConfigureSinkGoneRecovery(true);
+  sink.SetTopologyStatus(AESinkTopologyStatus::TRANSITIONING);
+  sink.SetConfiguredPlayState();
+
+  constexpr std::uint64_t transactionId = 73;
+  sink.DispatchTopologyChange(transactionId);
+  EXPECT_EQ(sink.ReceiveTopologyResult().disposition,
+            SinkTopologyDisposition::TRANSITIONING);
+
+  CSampleBuffer sample;
+  sample.pkt = OwnershipTestPcmPacket();
+  auto* deferred = sink.MakeSampleMessage(&sample);
+  sink.DispatchSample(deferred);
+  ASSERT_TRUE(sink.HasTopologyDeferredMessageForTest());
+
+  sink.DispatchUnconfigure();
+
+  Message* returned{nullptr};
+  ASSERT_TRUE(sink.m_dataPort.ReceiveInMessage(&returned));
+  EXPECT_EQ(returned->signal, CSinkDataProtocol::RETURNSAMPLE);
+  EXPECT_EQ(*reinterpret_cast<CSampleBuffer**>(returned->data), &sample);
+  returned->Release();
+  EXPECT_FALSE(sink.m_dataPort.ReceiveInMessage(&returned));
+
+  Message* reply{nullptr};
+  ASSERT_TRUE(sink.m_controlPort.ReceiveInMessage(&reply));
+  EXPECT_EQ(reply->signal, CSinkControlProtocol::ACC);
+  reply->Release();
+
+  EXPECT_FALSE(sink.HasSink());
+  EXPECT_FALSE(sink.HasPendingTransportForTest());
+  EXPECT_FALSE(sink.HasTopologyDeferredMessageForTest());
+  EXPECT_FALSE(sink.IsTopologyWaitingForTest());
+
+  // A late topology result cannot reopen an unconfigured sink domain.
+  sink.DispatchTopologyChange(transactionId);
+  const auto lateSinkResult = sink.ReceiveTopologyResult();
+  EXPECT_EQ(lateSinkResult.transactionId, transactionId);
+  EXPECT_EQ(lateSinkResult.disposition, SinkTopologyDisposition::FALLBACK);
+  EXPECT_FALSE(sink.HasSink());
+
+  CTestActiveAE activeAE;
+  activeAE.SeedTopologyArbitrationForTest(
+      {transactionId, TopologyChangeScope::DEVICE_COUNT, false, false});
+  auto responder = std::async(std::launch::async,
+                              [&activeAE]
+                              {
+                                Message* request{nullptr};
+                                while (!activeAE.ReceiveSinkControlForTest(&request))
+                                  std::this_thread::yield();
+                                const int signal = request->signal;
+                                request->Reply(CSinkControlProtocol::ACC);
+                                request->Release();
+                                return signal;
+                              });
+
+  activeAE.UnconfigureSinkForTest();
+  EXPECT_EQ(responder.get(), CSinkControlProtocol::UNCONFIGURE);
+  EXPECT_FALSE(activeAE.HasTopologyArbitrationForTest());
+
+  SinkTopologyResult lateEngineResult;
+  lateEngineResult.transactionId = transactionId;
+  lateEngineResult.disposition = SinkTopologyDisposition::RECOVERED;
+  lateEngineResult.deviceName = "late-successor";
+  activeAE.HandleTopologyResultForTest(lateEngineResult);
+  EXPECT_FALSE(activeAE.HasTopologyArbitrationForTest());
 }
 
 TEST(TestActiveAESinkPassthrough, RealSampleCannotOwnNonterminalSyntheticTransport)
@@ -9100,6 +9475,44 @@ MakeA66StatsFrontierFromReceipt(
 }
 
 } // namespace
+
+TEST(TestActiveAESinkPassthrough,
+     LateOldGenerationReceiptAfterTopologyFlushCannotPublish)
+{
+  auto authority = std::make_shared<ActiveAE::AudioSubmissionAuthority>();
+  ActiveAE::CEngineStats stats;
+  stats.Reset(48000, false);
+
+  const auto oldReceipt = MakeA66PostPhysicalReceipt(
+      authority, 0, 1920, 1, 0, 1920, 1920, 48000, 5000.0, 40.0,
+      ActiveAE::AudioPresentationProjection::MEDIA_INTERVAL_LINEAR);
+  const auto oldFrontier = MakeA66StatsFrontierFromReceipt(oldReceipt, 0.005);
+
+  // Incarnation A and generation G1 are retired independently. The old
+  // physical fact may arrive later, but neither observation nor publication
+  // can make it authoritative in the successor/G2 domain.
+  EXPECT_EQ(authority->generation.fetch_add(1, std::memory_order_acq_rel), 1U);
+  stats.RetirePhysicalSinkDomain();
+  EXPECT_FALSE(stats.ObserveAudioPresentationPhysicalReceipt(oldReceipt));
+  EXPECT_FALSE(stats.PublishAudioPresentationFrontier(oldFrontier));
+
+  ActiveAE::CEngineStats::AudioPresentationFrontier published;
+  EXPECT_FALSE(stats.GetAudioPresentationFrontier(published));
+
+  auto currentReceipt = oldReceipt;
+  currentReceipt.epoch = 2;
+  currentReceipt.generation = 2;
+  currentReceipt.sequence = 2;
+  currentReceipt.presentation.startPtsMs = 6000.0;
+  ASSERT_TRUE(stats.ObserveAudioPresentationPhysicalReceipt(currentReceipt));
+
+  const auto currentFrontier =
+      MakeA66StatsFrontierFromReceipt(currentReceipt, 0.005);
+  ASSERT_TRUE(stats.PublishAudioPresentationFrontier(currentFrontier));
+  ASSERT_TRUE(stats.GetAudioPresentationFrontier(published));
+  EXPECT_EQ(published.generation, 2U);
+  EXPECT_EQ(published.sequence, 2U);
+}
 
 TEST(TestActiveAESinkPassthrough, PhysicalSinkDomainRetirementInvalidatesDynamicDelay)
 {

@@ -52,6 +52,29 @@ TEST(TestAESinkPipewire, SixChannelPcmEndpointWithAdvertisedTrueHdRemainsAdmissi
   // internally after codec selection.
 }
 
+TEST(TestAESinkPipewire, TopologyTransitionPcmToTrueHdRequalifiesRawSuccessor)
+{
+  AEAudioFormat currentContract;
+  currentContract.m_dataFormat = AE_FMT_RAW;
+  currentContract.m_sampleRate = 192000;
+  currentContract.m_streamInfo.m_type = CAEStreamInfo::STREAM_TYPE_TRUEHD;
+
+  // Prior PCM qualification grants no authority for the new RAW contract.
+  // The successor incarnation must publish the exact current codec before it
+  // can be admitted.
+  EXPECT_EQ(CAESinkPipewire::EvaluateRawFormatAdmission(
+                currentContract, {CAEStreamInfo::STREAM_TYPE_EAC3}),
+            PipewireRawFormatAdmission::STREAM_TYPE_UNADVERTISED);
+  EXPECT_FALSE(CAESinkPipewire::SupportsRawFormat(
+      currentContract, {CAEStreamInfo::STREAM_TYPE_EAC3}));
+
+  EXPECT_EQ(CAESinkPipewire::EvaluateRawFormatAdmission(
+                currentContract, {CAEStreamInfo::STREAM_TYPE_TRUEHD}),
+            PipewireRawFormatAdmission::SUPPORTED);
+  EXPECT_TRUE(CAESinkPipewire::SupportsRawFormat(
+      currentContract, {CAEStreamInfo::STREAM_TYPE_TRUEHD}));
+}
+
 TEST(TestAESinkPipewire, SixChannelPcmEndpointWithAdvertisedDtsHdMaRemainsAdmissible)
 {
   AEAudioFormat format;
