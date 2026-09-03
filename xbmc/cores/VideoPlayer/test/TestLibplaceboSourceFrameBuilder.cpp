@@ -127,6 +127,18 @@ void ConfigureQualifiedNoNlqDolbyVision(VideoColorRenderRequest& request)
     component.pieces.emplace_back(piece);
   }
   request.source.dolbyVisionLuminance = {true, 7, 3079, 0.758F, 0.321F};
+  request.source.dolbyVisionSignal = {DolbyVisionSignalStatus::COMPLETE,
+                                      0,
+                                      0,
+                                      2,
+                                      0,
+                                      0,
+                                      0,
+                                      12,
+                                      2,
+                                      0,
+                                      1,
+                                      42};
   request.disposition = PolicyDisposition::SUPPORTED;
   request.execution = ColorExecutionDisposition::QUALIFIED;
   request.safeFallbackExecution = SafeFallbackExecution::NONE;
@@ -645,6 +657,30 @@ TEST(LibplaceboSourceFrameBuilderTest, Profile5BuildsOneQualifiedSingleLayerDolb
   EXPECT_EQ(frame.enhancement_layer, nullptr);
   EXPECT_EQ(frame.color.transfer, PL_COLOR_TRC_PQ);
   EXPECT_EQ(frame.color.primaries, PL_COLOR_PRIM_BT_2020);
+}
+
+TEST(LibplaceboSourceFrameBuilderTest, Profile5KeepsDecodedAndDolbyPrecisionDomainsDistinct)
+{
+  ImportedSlot fixture;
+  ConfigureQualifiedNoNlqDolbyVision(fixture.request);
+  ASSERT_TRUE(fixture.request.source.IsStructurallyValid());
+  auto borrowed = fixture.Borrow();
+  ASSERT_TRUE(borrowed.IsAccepted());
+
+  const auto result =
+      CLibplaceboSourceFrameBuilder{}.BuildPrimary({std::move(*borrowed.borrow), &fixture.request});
+
+  ASSERT_TRUE(result.IsSuccess());
+  const auto& source = fixture.request.source;
+  EXPECT_EQ(source.layout.sampleDepth, 10);
+  EXPECT_EQ(source.layout.storageDepth, 16);
+  EXPECT_EQ(source.dolbyVisionSignal.signalBitDepth, 12);
+  EXPECT_EQ(source.dolbyVisionReshape.outputBitDepth, 12);
+  EXPECT_EQ(result.prepared->Frames().size(), 1U);
+  EXPECT_EQ(result.prepared->Frames().front().Frame().repr.sys, PL_COLOR_SYSTEM_DOLBYVISION);
+  ASSERT_NE(result.prepared->Frames().front().Frame().repr.dovi, nullptr);
+  EXPECT_EQ(result.prepared->Frames().front().Frame().enhancement_layer, nullptr);
+  EXPECT_EQ(fixture.request.processing.dolbyVisionReshape, DolbyVisionReshapeMode::REQUIRED);
 }
 
 TEST(LibplaceboSourceFrameBuilderTest,
