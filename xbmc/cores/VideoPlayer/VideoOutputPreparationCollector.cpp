@@ -31,7 +31,8 @@ bool IsValidEnum(Enum value)
   if constexpr (std::is_same_v<Enum, OutputColorRange>)
     return value == Enum::LIMITED || value == Enum::FULL;
   if constexpr (std::is_same_v<Enum, VideoRenderTargetFormat>)
-    return value == Enum::RGBA8 || value == Enum::RGBA16_FLOAT;
+    return value == Enum::RGBA8 || value == Enum::RGBA16_FLOAT ||
+           value == Enum::RGBA16_FLOAT_OR_BETTER;
   if constexpr (std::is_same_v<Enum, GuiCompositeEncoding>)
     return value == Enum::SDR_DIRECT || value == Enum::SDR_IN_PQ || value == Enum::SDR_IN_HLG;
   if constexpr (std::is_same_v<Enum, OutputEncoding>)

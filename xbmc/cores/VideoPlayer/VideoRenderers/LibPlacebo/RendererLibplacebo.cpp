@@ -1840,7 +1840,7 @@ StandaloneTargetRealizationResult RealizeStandaloneTarget(
         graph.outputPreparationRenderTargetProducer.PublishAvailable(
             backend.executionContext.contextGeneration, desiredOutput->encoding,
             KODI::VIDEO::OutputColorRange::FULL, descriptor.width, descriptor.height,
-            KODI::VIDEO::VideoRenderTargetFormat::RGBA16_FLOAT,
+            KODI::VIDEO::VideoRenderTargetFormat::RGBA16_FLOAT_OR_BETTER,
             KODI::VIDEO::OutputPreparationSupport::UNSUPPORTED);
     if (producerPublication.status !=
             KODI::VIDEO::OutputPreparationProducerPublicationStatus::PUBLISHED &&
@@ -2036,7 +2036,8 @@ StandaloneTargetRealizationResult RealizeStandaloneTarget(
       producer.facts.executionContextGeneration == backend.executionContext.contextGeneration &&
       producer.facts.allocationWidth == descriptor.width &&
       producer.facts.allocationHeight == descriptor.height &&
-      producer.facts.format == KODI::VIDEO::VideoRenderTargetFormat::RGBA16_FLOAT;
+      producer.facts.format ==
+          KODI::VIDEO::VideoRenderTargetFormat::RGBA16_FLOAT_OR_BETTER;
   return outcome;
 }
 } // namespace
@@ -2715,7 +2716,7 @@ void CRendererLibplacebo::PrepareQualifiedOutputRenderTarget(const RenderFrameHa
       m_graph->outputPreparationRenderTargetProducer.PublishAvailable(
           backend.executionContext.contextGeneration, *expectedEncoding,
           KODI::VIDEO::OutputColorRange::FULL, descriptor.width, descriptor.height,
-          KODI::VIDEO::VideoRenderTargetFormat::RGBA16_FLOAT,
+          KODI::VIDEO::VideoRenderTargetFormat::RGBA16_FLOAT_OR_BETTER,
           KODI::VIDEO::OutputPreparationSupport::UNSUPPORTED);
   const bool ready =
       producerPublication.status == KODI::VIDEO::OutputPreparationProducerPublicationStatus::PUBLISHED ||

@@ -80,6 +80,7 @@ struct OutputPreparationProducerPublicationResult
   {
     case VideoRenderTargetFormat::RGBA8:
     case VideoRenderTargetFormat::RGBA16_FLOAT:
+    case VideoRenderTargetFormat::RGBA16_FLOAT_OR_BETTER:
       return true;
   }
   return false;

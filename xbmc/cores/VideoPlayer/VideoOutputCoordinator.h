@@ -75,6 +75,10 @@ enum class VideoRenderTargetFormat
 {
   RGBA8,
   RGBA16_FLOAT,
+  // The standalone libplacebo provider requests a floating RGBA format with
+  // at least 16 bits per component. Preserve that backend-neutral precision
+  // class instead of narrowing a dynamically selected format to RGBA16F.
+  RGBA16_FLOAT_OR_BETTER,
 };
 
 struct VideoRenderTargetContract

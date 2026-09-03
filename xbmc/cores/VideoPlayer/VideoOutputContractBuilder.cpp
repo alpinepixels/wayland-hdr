@@ -105,7 +105,8 @@ bool HasValidAdapterEnums(const VideoOutputAdapterPreparation& preparation)
                   OutputEncoding::NATIVE_DOLBY_VISION, OutputEncoding::INVALID}) &&
          IsOneOf(preparation.target.range, {OutputColorRange::LIMITED, OutputColorRange::FULL}) &&
          IsOneOf(preparation.target.format,
-                 {VideoRenderTargetFormat::RGBA8, VideoRenderTargetFormat::RGBA16_FLOAT}) &&
+                 {VideoRenderTargetFormat::RGBA8, VideoRenderTargetFormat::RGBA16_FLOAT,
+                  VideoRenderTargetFormat::RGBA16_FLOAT_OR_BETTER}) &&
          IsOneOf(preparation.target.nativeHlg,
                  {OutputPreparationSupport::UNSUPPORTED, OutputPreparationSupport::SUPPORTED}) &&
          IsOneOf(preparation.gui.encoding,

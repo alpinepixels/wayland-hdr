@@ -157,6 +157,27 @@ TEST(TestVideoOutputContractBuilder, BuildsCoherentSdrWithoutHdrLuminance)
   EXPECT_EQ(result.contracts.target.luminanceSource, HdrOutputLuminanceSource::NONE);
 }
 
+TEST(TestVideoOutputContractBuilder, ProcessingAndSurfacePrecisionRemainIndependent)
+{
+  auto preparation = PqPreparation();
+  const auto floatTarget = BuildVideoOutputContracts(PqPolicy(), preparation);
+  ASSERT_TRUE(floatTarget.IsValid());
+  EXPECT_EQ(floatTarget.contracts.surface.channelDepth, 10);
+  EXPECT_EQ(floatTarget.contracts.target.format, VideoRenderTargetFormat::RGBA16_FLOAT);
+
+  preparation.surface.channelDepth = 8;
+  const auto fixedSurface = BuildVideoOutputContracts(PqPolicy(), preparation);
+  ASSERT_TRUE(fixedSurface.IsValid());
+  EXPECT_EQ(fixedSurface.contracts.surface.channelDepth, 8);
+  EXPECT_EQ(fixedSurface.contracts.target.format, VideoRenderTargetFormat::RGBA16_FLOAT);
+
+  preparation.target.format = VideoRenderTargetFormat::RGBA16_FLOAT_OR_BETTER;
+  const auto standaloneTarget = BuildVideoOutputContracts(PqPolicy(), preparation);
+  ASSERT_TRUE(standaloneTarget.IsValid());
+  EXPECT_EQ(standaloneTarget.contracts.target.format,
+            VideoRenderTargetFormat::RGBA16_FLOAT_OR_BETTER);
+}
+
 TEST(TestVideoOutputContractBuilder, QualifiedSurfaceEncodingComesOnlyFromOutputContract)
 {
   EXPECT_EQ(ResolveQualifiedOutputSurfaceEncoding(PqPolicy().desiredOutput),
