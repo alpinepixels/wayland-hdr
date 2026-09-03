@@ -6,6 +6,13 @@ not a user-facing Media Info contract. Real playback rows must remain
 `UNOBSERVED` until the current build emits and an operator reviews the
 corresponding exact-current evidence.
 
+Status terms are independent: `MODEL_AVAILABLE` means a value-owned
+authority exists, `PRESENTATION_AVAILABLE` means it is projected through
+exact-current presentation data, `DIAGNOSTIC_AVAILABLE` means a compact
+runtime diagnostic emits it, `AUTOMATED_QUALIFIED` means focused tests prove
+the path, `REALMEDIA_OBSERVED` requires a reviewed current-build capture, and
+`DEFERRED` makes no qualification claim.
+
 ## Authority boundary
 
 The exact current `VideoPresentationInfo.source.color` is the projection used
@@ -31,6 +38,26 @@ decoded base image (actual AVFrame layout and depth)
 No field below infers physical HDMI/link format. No field turns an EL
 configuration flag into an EL contributor, import, attachment or execution.
 
+## Runtime execution observations
+
+The standalone realization seam now emits compact, transition-only
+diagnostics alongside the existing `FS8Q` record:
+
+| Marker | Evidence |
+|---|---|
+| `DVBL` | exact-current decoded source layout and immutable imported BL representation |
+| `DVEL` | configuration EL state plus exact contributor/import state when a qualified EL exists |
+| `DVRESHAPE` | reshape/NLQ structural summary without matrices or curve arrays |
+| `DVEXEC` | qualified DOVI description, BL/EL resource attachment, NLQ state and render submission |
+
+All records carry the current presentation identity, render handle and
+renderer execution generation as provenance. Those values are not semantic
+deduplication keys. A successful renderer observation is only consumed after
+RenderManager has accepted the matching realization and exact current
+presentation; stale identity, handle or renderer-generation results are
+rejected before publication. An EL configuration flag is reported separately
+from contributor association, decode, import, attachment and execution.
+
 ## mpv comparison ledger
 
 | Fact | mpv public property | Kodi internal authority | Kodi `VideoPresentationInfo` | Kodi diagnostic | Qualification status | Notes |
@@ -42,20 +69,20 @@ configuration flag into an EL contributor, import, attachment or execution.
 | matrix/transfer/primaries | video params | conventional frame VUI | source encoding | DVSOURCE VUI summary | available when supplied | may remain unspecified |
 | mastering min/max | HDR metadata | owned mastering metadata | static metadata | FS8Q/static projection | available when supplied | independent of Dolby source PQ |
 | MaxCLL/MaxFALL | HDR metadata | owned content-light metadata | static metadata | FS8Q/static projection | available when supplied | not reconstructed from RPU |
-| max/average PQ Y | `video-params/max-pq-y`, `avg-pq-y` | `DolbyVisionLuminanceState` level 1 | Dolby luminance | DVSOURCE summary | available when level 1 exists | normalized to Kodi's documented representation |
+| max/average PQ Y | `video-params/max-pq-y`, `avg-pq-y` | `DolbyVisionLuminanceState` level 1 | Dolby luminance | DVSOURCE summary | MODEL_AVAILABLE; PRESENTATION_AVAILABLE; DIAGNOSTIC_AVAILABLE when present | normalized to Kodi's documented representation |
 | DV profile/level | codec configuration | `DolbyVisionSourceDescription` | Dolby source description | DVSOURCE | available | configuration evidence |
 | RPU / BL / EL config | codec configuration | same source description plus frame metadata | Dolby source description | DVSOURCE | available | config EL is not an associated contributor |
 | BL compatibility | no equivalent single authority | encoding + DV source validation | source description | DVSOURCE | qualified when proven | never inferred from profile alone |
 | signal depth/EOTF/codes | flattened color properties | `DolbyVisionSignalMetadata` | Dolby signal metadata | DVSOURCE | available from valid color metadata | raw Dolby codes are not VUI enums |
 | source min/max PQ/diagonal | Dolby metadata | `DolbyVisionLuminanceState` and signal metadata | source color | DVSOURCE | available when present | no duplicate luminance model |
 | BL/EL/VDR depth | format and Dolby metadata | decoded layout plus reshape state | both domains | DVSOURCE | available when parsed | BL decoded depth and VDR output depth differ |
-| residual state | no reliable flattened equivalent | reshape state + source residual requirement | source/reshape | DVRESHAPE-equivalent facts | available | residual requirement is not FEL proof |
-| NLQ state | renderer diagnostic | reshape NLQ fields | source reshape | structural summary only | available when parsed | arrays remain value-owned and compactly summarized |
-| reshape structure | renderer diagnostic | reshape components, pivots, pieces, matrices | source reshape | structural summary | available | raw arrays are not ordinary INFO output |
-| actual EL association | no claim from filename | layered contributor/resource authority | only where exact contributor is modeled | DVEL | deferred | configuration, association and import are separate stages |
-| actual EL imported layout | renderer/resource facts | imported resource bundle | exact presentation resources when projected | DVEL | deferred | no pointer or timestamp association |
-| DOVI renderer attachment | renderer execution | libplacebo prepared frame | execution result, not source | DVEXEC | automated evidence available | requires qualified execution path |
-| EL renderer attachment | renderer execution | prepared presentation contributor | execution result | DVEXEC/DVEL | deferred | no EL claim without exact contributor |
+| residual state | no reliable flattened equivalent | reshape state + source residual requirement | source/reshape | DVRESHAPE | MODEL_AVAILABLE; PRESENTATION_AVAILABLE; DIAGNOSTIC_AVAILABLE | residual requirement is not FEL proof |
+| NLQ state | renderer diagnostic | reshape NLQ fields | source reshape | DVRESHAPE and DVEXEC | MODEL_AVAILABLE; PRESENTATION_AVAILABLE; DIAGNOSTIC_AVAILABLE | arrays remain value-owned and compactly summarized |
+| reshape structure | renderer diagnostic | reshape components, pivots, pieces, matrices | source reshape | DVRESHAPE | MODEL_AVAILABLE; PRESENTATION_AVAILABLE; DIAGNOSTIC_AVAILABLE | raw arrays are not ordinary INFO output |
+| actual EL association | no claim from filename | layered contributor/resource authority | exact result observation | DVEL | MODEL_AVAILABLE; DIAGNOSTIC_AVAILABLE when exact contributor is imported | configuration, association and import are separate stages |
+| actual EL imported layout | renderer/resource facts | imported resource bundle | exact result observation | DVEL | MODEL_AVAILABLE; DIAGNOSTIC_AVAILABLE when imported | no pointer or timestamp association |
+| DOVI renderer attachment | renderer diagnostic | libplacebo prepared frame | execution result, not source | DVEXEC | DIAGNOSTIC_AVAILABLE; AUTOMATED_QUALIFIED | requires qualified execution path |
+| EL renderer attachment | renderer execution | prepared presentation contributor | execution result | DVEXEC/DVEL | DIAGNOSTIC_AVAILABLE when exact EL is attached; REALMEDIA_OBSERVED deferred | no EL claim without exact contributor |
 | processing precision | target/render authority | qualified target contract | processing authority | FS6/FS8 evidence | qualified contract | `RGBA16_FLOAT_OR_BETTER` is not a concrete HDMI format |
 | EGL precision | surface/config producer | independent EGL authority | output facts if published | FS6 evidence | may be unknown | never substituted with processing precision |
 | Wayland output characterization | committed color manager state | committed output authority | output facts if published | FS6 evidence | may be unknown | requested state is not committed state |
