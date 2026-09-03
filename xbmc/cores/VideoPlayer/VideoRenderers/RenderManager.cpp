@@ -857,12 +857,13 @@ KODI::VIDEO::VideoPresentationInfo CRenderManager::GetVideoPresentationInfo() co
         static_cast<int>(info.source.color.encoding.transfer),
         static_cast<int>(info.source.color.encoding.primaries),
         static_cast<int>(info.source.color.encoding.matrix));
+    const auto signature = ToString(info.source.color);
     bool changed{false};
     {
       std::unique_lock lock(m_statelock);
-      if (diagnostic != m_lastDolbyVisionSourceDiagnostic)
+      if (signature != m_lastDolbyVisionSourceDiagnostic)
       {
-        m_lastDolbyVisionSourceDiagnostic = diagnostic;
+        m_lastDolbyVisionSourceDiagnostic = signature;
         changed = true;
       }
     }
@@ -872,7 +873,13 @@ KODI::VIDEO::VideoPresentationInfo CRenderManager::GetVideoPresentationInfo() co
   else
   {
     std::unique_lock lock(m_statelock);
-    m_lastDolbyVisionSourceDiagnostic.clear();
+    if (!m_lastDolbyVisionSourceDiagnostic.empty() &&
+        m_lastDolbyVisionSourceDiagnostic != "ABSENT")
+    {
+      m_lastDolbyVisionSourceDiagnostic = "ABSENT";
+      lock.unlock();
+      CLog::LogF(LOGINFO, "DVSOURCE status=ABSENT");
+    }
   }
 
   return info;
@@ -882,8 +889,15 @@ void CRenderManager::PublishVideoRuntimeQualification(
     const KODI::VIDEO::VideoRuntimeQualificationEvidence& evidence)
 {
   auto scopedEvidence = evidence;
-  scopedEvidence.sessionId = "rm-" + std::to_string(m_runtimeQualificationSessionId);
-  static_cast<void>(m_runtimeQualificationProbe.Observe(GetVideoPresentationInfo(), scopedEvidence));
+  ObserveVideoRuntimeQualification(GetVideoPresentationInfo(), std::move(scopedEvidence));
+}
+
+void CRenderManager::ObserveVideoRuntimeQualification(
+    const KODI::VIDEO::VideoPresentationInfo& presentation,
+    KODI::VIDEO::VideoRuntimeQualificationEvidence evidence) const
+{
+  evidence.sessionId = "rm-" + std::to_string(m_runtimeQualificationSessionId);
+  static_cast<void>(m_runtimeQualificationProbe.Observe(presentation, evidence));
 }
 
 void CRenderManager::SetVideoSettings(const CVideoSettings& settings)
@@ -5678,7 +5692,7 @@ bool CRenderManager::HandleRendererFrameRealizationResult(
     evidence.event = "render-success";
     evidence.outcome = KODI::VIDEO::VideoRuntimeQualificationOutcome::PASS;
     evidence.renderQualified = true;
-    static_cast<void>(m_runtimeQualificationProbe.Observe(GetVideoPresentationInfo(), evidence));
+    ObserveVideoRuntimeQualification(GetVideoPresentationInfo(), std::move(evidence));
     return true;
   }
 
@@ -5785,7 +5799,7 @@ bool CRenderManager::HandleRendererFrameRealizationResult(
   evidence.event = "render-failure";
   evidence.outcome = KODI::VIDEO::VideoRuntimeQualificationOutcome::FAIL;
   evidence.failure = "pre_gpu_reason_" + std::to_string(static_cast<int>(result.reason));
-  static_cast<void>(m_runtimeQualificationProbe.Observe(failureInfo, evidence));
+  ObserveVideoRuntimeQualification(failureInfo, std::move(evidence));
   return true;
 }
 

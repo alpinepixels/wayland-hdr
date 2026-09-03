@@ -1248,6 +1248,9 @@ protected:
   void DrainOutputShadowMailbox(const std::function<void()>& afterPreparation = {},
                                 const std::function<void()>& beforeDiagnostic = {});
   std::string GetRenderBufferState() const;
+  void ObserveVideoRuntimeQualification(
+      const KODI::VIDEO::VideoPresentationInfo& presentation,
+      KODI::VIDEO::VideoRuntimeQualificationEvidence evidence) const;
   XbmcThreads::ConditionVariable m_presentevent;
   std::atomic_uint64_t m_nextFlushRequestId{1};
   CEvent m_initEvent;

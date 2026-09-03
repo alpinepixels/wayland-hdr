@@ -6443,6 +6443,8 @@ TEST(TestRenderManagerRealization, ExactImportedRepresentationAttachesToCurrentO
   EXPECT_EQ(info.importedRepresentation->representation.planes[0].width, 1920U);
   const auto& runtimeRecords = CTestRenderManagerFlushAccess::RuntimeQualificationRecords(manager);
   ASSERT_EQ(runtimeRecords.size(), 1U);
+  EXPECT_EQ(runtimeRecords.back().evidence.sessionId,
+            "rm-" + std::to_string(CTestRenderManagerFlushAccess::RuntimeQualificationSessionId(manager)));
   EXPECT_EQ(runtimeRecords.back().presentation.identity.epoch, current.identity.epoch);
   EXPECT_EQ(runtimeRecords.back().presentation.identity.sequence, current.identity.sequence);
   EXPECT_EQ(runtimeRecords.back().presentation.identity.timelineGeneration,
