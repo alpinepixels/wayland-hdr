@@ -18,10 +18,14 @@ VideoPresentationInfo MakePresentation()
   info.source.color.layout.kind = VideoSourceLayoutKind::PLATFORM_OPAQUE;
   info.source.color.layout.decodedWidth = 1920;
   info.source.color.layout.decodedHeight = 1080;
-  info.source.color.classification = VideoSourceClassification::SDR;
+  info.source.color.classification = VideoSourceClassification::UNKNOWN;
+  info.source.color.layout.visibleWidth = 1920;
+  info.source.color.layout.visibleHeight = 1080;
+  info.source.color.layout.codedWidth = 1920;
+  info.source.color.layout.codedHeight = 1080;
   info.source.scan = MakeVideoSourceScanStateFromFrame(false, false);
   info.source.temporal = MakeVideoSourceTemporalState(24, 1, false, false, 0);
-  info.source.displayGeometry = MakeVideoSourceDisplayGeometryState(1, 1, 0, 0, 0.0, false, 0);
+  info.source.displayGeometry = MakeVideoSourceDisplayGeometryState(1, 1, 0, 0, 16.0 / 9.0, false, 0);
 
   VideoImportedRepresentation imported;
   imported.kind = VideoImportedRepresentationKind::SOFTWARE;
@@ -99,7 +103,7 @@ TEST(TestVideoRuntimeQualification, FailedImportCannotPublishImportedTruth)
   evidence.outcome = VideoRuntimeQualificationOutcome::FAIL;
   const auto record = VideoRuntimeQualificationProbe{}.Observe(info, evidence);
   ASSERT_TRUE(record);
-  EXPECT_EQ(record->stage, VideoRuntimeQualificationStage::UNOBSERVED);
+  EXPECT_EQ(record->stage, VideoRuntimeQualificationStage::DECODED);
   EXPECT_EQ(record->outcome, VideoRuntimeQualificationOutcome::FAIL);
   EXPECT_EQ(record->presentation.importedRepresentation.has_value(), false);
 }
