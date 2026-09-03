@@ -777,6 +777,7 @@ KODI::VIDEO::VideoPresentationInfo CRenderManager::GetVideoPresentationInfo() co
   info.stereoMode = current.stereoMode;
   info.colorPolicy = current.colorPolicy;
   info.qualifiedResources = current.qualifiedResources;
+  info.importedRepresentation = current.importedRepresentation;
   info.geometry = geometry;
   if (info.geometry)
   {
@@ -5536,7 +5537,8 @@ CRenderManager::GetFrameRealizationFailureObservation(
 bool CRenderManager::HandleRendererFrameRealizationResult(
     const RendererFrameRealizationResult& result)
 {
-  if (!result.IsPreGpuFailure())
+  const bool importedSuccess = result.HasImportedRepresentation();
+  if (!importedSuccess && !result.IsPreGpuFailure())
     return false;
 
   std::unique_lock lock(m_presentlock);
@@ -5556,6 +5558,15 @@ bool CRenderManager::HandleRendererFrameRealizationResult(
                "FRAME-REALIZATION stale failure ignored handle={} current={} reason={}",
                handle.ToString(), m_current.ToString(),
                static_cast<int>(result.reason));
+    return false;
+  }
+
+  if (importedSuccess &&
+      result.rendererExecutionGeneration != m_rendererExecutionGeneration)
+  {
+    CLog::LogF(LOGDEBUG,
+               "FRAME-REALIZATION stale imported representation ignored handle={} resultGeneration={} currentGeneration={}",
+               handle.ToString(), result.rendererExecutionGeneration, m_rendererExecutionGeneration);
     return false;
   }
 
@@ -5581,6 +5592,12 @@ bool CRenderManager::HandleRendererFrameRealizationResult(
         handle.ToString(), m_backendHandles[handle.index].ToString(),
         static_cast<int>(result.reason));
     return false;
+  }
+
+  if (importedSuccess)
+  {
+    m_slots[handle.index].presentation->importedRepresentation = result.importedRepresentation;
+    return true;
   }
 
   CLog::LogF(

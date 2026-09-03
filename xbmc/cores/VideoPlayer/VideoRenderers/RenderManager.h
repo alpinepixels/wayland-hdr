@@ -693,6 +693,7 @@ protected:
     std::string stereoMode;
     KODI::VIDEO::VideoColorPolicyResult colorPolicy;
     KODI::VIDEO::QualifiedVideoResourceSet qualifiedResources;
+    std::optional<KODI::VIDEO::VideoImportedRepresentationObservation> importedRepresentation;
     RendererSubmissionDisposition submissionDisposition{
         RendererSubmissionDisposition::BACKEND_RETAINED};
     double pts{DVD_NOPTS_VALUE};

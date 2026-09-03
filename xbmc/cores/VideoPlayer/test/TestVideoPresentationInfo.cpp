@@ -35,6 +35,62 @@ TEST(TestVideoPresentationInfo, DefaultPresentationIsInvalidAndNotCurrent)
   EXPECT_TRUE(info.handle.IsReservedPresentation());
 }
 
+TEST(TestVideoPresentationInfo, ImportedRepresentationPreservesExactNeutralFacts)
+{
+  VideoImportedRepresentation representation;
+  representation.kind = VideoImportedRepresentationKind::VAAPI;
+  representation.sourceLayoutKind = VideoSourceLayoutKind::HARDWARE_PLANES;
+  representation.decodedWidth = 1920;
+  representation.decodedHeight = 1080;
+  representation.sampleDepth = 10;
+  representation.storageDepth = 16;
+  representation.bitShift = 6;
+  representation.planes.push_back(
+      {0, 1920, 1080, 1, {VideoImportedComponentMapping::COMPONENT_0,
+                           VideoImportedComponentMapping::NONE,
+                           VideoImportedComponentMapping::NONE,
+                           VideoImportedComponentMapping::NONE}});
+  representation.planes.push_back(
+      {1, 960, 540, 2, {VideoImportedComponentMapping::COMPONENT_1,
+                        VideoImportedComponentMapping::COMPONENT_2,
+                        VideoImportedComponentMapping::NONE,
+                        VideoImportedComponentMapping::NONE}});
+
+  EXPECT_TRUE(representation.IsStructurallyValid());
+  EXPECT_EQ(representation.kind, VideoImportedRepresentationKind::VAAPI);
+  EXPECT_EQ(representation.sourceLayoutKind, VideoSourceLayoutKind::HARDWARE_PLANES);
+  EXPECT_EQ(representation.sampleDepth, 10);
+  EXPECT_EQ(representation.storageDepth, 16);
+  EXPECT_EQ(representation.bitShift, 6);
+  EXPECT_EQ(representation.planes[1].width, 960U);
+  EXPECT_EQ(representation.planes[1].height, 540U);
+  EXPECT_EQ(representation.planes[1].componentCount, 2U);
+  EXPECT_EQ(representation.planes[1].componentMapping[1],
+            VideoImportedComponentMapping::COMPONENT_2);
+}
+
+TEST(TestVideoPresentationInfo, ImportedRepresentationObservationRequiresQualification)
+{
+  VideoImportedRepresentationObservation observation;
+  EXPECT_FALSE(observation.IsStructurallyValid());
+
+  observation.identity = {1, 2, 3};
+  observation.handle = {4, 5};
+  observation.rendererExecutionGeneration = 6;
+  observation.representation.kind = VideoImportedRepresentationKind::SOFTWARE;
+  observation.representation.sourceLayoutKind = VideoSourceLayoutKind::SOFTWARE_PLANES;
+  observation.representation.decodedWidth = 16;
+  observation.representation.decodedHeight = 16;
+  observation.representation.sampleDepth = 8;
+  observation.representation.storageDepth = 8;
+  observation.representation.planes.push_back({0, 16, 16, 1,
+                                                {VideoImportedComponentMapping::COMPONENT_0,
+                                                 VideoImportedComponentMapping::NONE,
+                                                 VideoImportedComponentMapping::NONE,
+                                                 VideoImportedComponentMapping::NONE}});
+  EXPECT_TRUE(observation.IsStructurallyValid());
+}
+
 TEST(TestVideoPresentationInfo, DefaultRendererCapabilitiesClaimNothing)
 {
   const RendererPresentationCapabilities capabilities;

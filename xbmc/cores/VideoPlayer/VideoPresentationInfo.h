@@ -10,6 +10,7 @@
 
 #include "VideoColorPolicy.h"
 #include "VideoExecutionScanState.h"
+#include "ImportedVideoRepresentation.h"
 #include "VideoScaleRelationship.h"
 #include "VideoSourceQualification.h"
 #include "cores/IPlayer.h"
@@ -116,6 +117,7 @@ struct VideoPresentationInfo
 
   VideoColorPolicyResult colorPolicy;
   QualifiedVideoResourceSet qualifiedResources;
+  std::optional<VideoImportedRepresentationObservation> importedRepresentation;
 
   // Geometry is renderer-owned and may be unavailable when no coherent
   // configured observation exists. It is deliberately not persisted in the

@@ -9,6 +9,7 @@
 #pragma once
 
 #include "cores/VideoPlayer/VideoOutputPreparationProducer.h"
+#include "cores/VideoPlayer/ImportedVideoRepresentation.h"
 
 #include "cores/VideoPlayer/VideoColorRenderRequest.h"
 #include "cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h"
@@ -26,6 +27,7 @@
 #include "utils/Geometry.h"
 #include <functional>
 #include <memory>
+#include <optional>
 
 #include <utility>
 #include <vector>
@@ -336,6 +338,7 @@ enum class RendererFrameRealizationStatus
 {
   NOT_REPORTED,
   PRE_GPU_FAILURE,
+  IMPORTED_REPRESENTATION_PUBLISHED,
 };
 
 enum class RendererFrameRealizationFailureReason
@@ -404,6 +407,9 @@ struct RendererFrameRealizationResult
   RendererRealizationResourceRole resourceRole{RendererRealizationResourceRole::NONE};
   RenderFrameHandle handle;
   VideoPictureIdentity identity;
+  uint64_t rendererExecutionGeneration{};
+  std::optional<KODI::VIDEO::VideoImportedRepresentationObservation>
+      importedRepresentation;
 
   [[nodiscard]] bool IsPreGpuFailure() const
   {
@@ -417,6 +423,29 @@ struct RendererFrameRealizationResult
     return IsPreGpuFailure() &&
            routeFailure != RendererRouteFailureReason::NONE &&
            resourceRole != RendererRealizationResourceRole::NONE;
+  }
+
+  [[nodiscard]] bool HasImportedRepresentation() const noexcept
+  {
+    return status == RendererFrameRealizationStatus::IMPORTED_REPRESENTATION_PUBLISHED &&
+           importedRepresentation && importedRepresentation->IsStructurallyValid() &&
+           importedRepresentation->identity.epoch == identity.epoch &&
+           importedRepresentation->identity.sequence == identity.sequence &&
+           importedRepresentation->identity.timelineGeneration == identity.timelineGeneration &&
+           importedRepresentation->handle == handle &&
+           importedRepresentation->rendererExecutionGeneration == rendererExecutionGeneration;
+  }
+
+  static RendererFrameRealizationResult ImportedRepresentationPublished(
+      const KODI::VIDEO::VideoImportedRepresentationObservation& observation)
+  {
+    RendererFrameRealizationResult result;
+    result.status = RendererFrameRealizationStatus::IMPORTED_REPRESENTATION_PUBLISHED;
+    result.handle = observation.handle;
+    result.identity = observation.identity;
+    result.rendererExecutionGeneration = observation.rendererExecutionGeneration;
+    result.importedRepresentation = observation;
+    return result;
   }
 
   static RendererFrameRealizationResult PreGpuFailure(

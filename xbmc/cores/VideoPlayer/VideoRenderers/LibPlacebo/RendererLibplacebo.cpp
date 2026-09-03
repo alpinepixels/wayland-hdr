@@ -319,6 +319,62 @@ std::optional<KODI::VIDEO::VideoColorImportedLayout> ToQualifiedImportedLayout(
   return result.IsStructurallyValid() ? std::optional{result} : std::nullopt;
 }
 
+std::optional<KODI::VIDEO::VideoImportedRepresentation> ToImportedRepresentation(
+    const KODI::VIDEO::LIBPLACEBO::LibplaceboImportedResourceBundle& bundle)
+{
+  using Kind = KODI::VIDEO::LIBPLACEBO::LibplaceboFrameImporterKind;
+  using ImportedKind = KODI::VIDEO::VideoImportedRepresentationKind;
+  using Mapping = KODI::VIDEO::VideoImportedComponentMapping;
+
+  ImportedKind kind = ImportedKind::UNKNOWN;
+  switch (bundle.importer)
+  {
+    case Kind::SOFTWARE:
+      kind = ImportedKind::SOFTWARE;
+      break;
+    case Kind::VAAPI:
+      kind = ImportedKind::VAAPI;
+      break;
+    case Kind::EXTERNAL_IMAGE:
+      kind = ImportedKind::EXTERNAL_IMAGE;
+      break;
+    case Kind::UNKNOWN:
+      break;
+  }
+
+  KODI::VIDEO::VideoImportedRepresentation result;
+  result.kind = kind;
+  result.sourceLayoutKind = bundle.layout.sourceLayoutKind;
+  result.decodedWidth = bundle.layout.decodedWidth;
+  result.decodedHeight = bundle.layout.decodedHeight;
+  result.sampleDepth = bundle.layout.sampleDepth;
+  result.storageDepth = bundle.layout.storageDepth;
+  result.bitShift = bundle.layout.bitShift;
+  result.planes.reserve(bundle.layout.planes.size());
+  for (const auto& source : bundle.layout.planes)
+  {
+    KODI::VIDEO::VideoImportedPlane plane{source.planeIndex, source.width, source.height,
+                                          source.componentCount};
+    plane.componentMapping.fill(Mapping::NONE);
+    for (uint8_t index = 0; index < source.componentCount; ++index)
+    {
+      const int channel = source.componentMapping[index];
+      if (channel == PL_CHANNEL_Y)
+        plane.componentMapping[index] = Mapping::COMPONENT_0;
+      else if (channel == PL_CHANNEL_CB)
+        plane.componentMapping[index] = Mapping::COMPONENT_1;
+      else if (channel == PL_CHANNEL_CR)
+        plane.componentMapping[index] = Mapping::COMPONENT_2;
+      else if (channel == PL_CHANNEL_A)
+        plane.componentMapping[index] = Mapping::COMPONENT_3;
+      else
+        return std::nullopt;
+    }
+    result.planes.push_back(plane);
+  }
+  return result.IsStructurallyValid() ? std::optional{std::move(result)} : std::nullopt;
+}
+
 bool SamePresentationResources(
     const KODI::VIDEO::LIBPLACEBO::PresentationResourceSet& left,
     const KODI::VIDEO::LIBPLACEBO::PresentationResourceSet& right)
@@ -1449,6 +1505,21 @@ StandaloneTargetRealizationResult RealizeStandaloneTarget(
           RendererRealizationResourceRole::PRIMARY);
     }
 
+    const auto importedRepresentation = ToImportedRepresentation(*imported.imported);
+    if (!importedRepresentation)
+    {
+      const auto containment = importer->Retire(*imported.imported, backend);
+      CLog::LogF(LOGERROR,
+                 "STANDALONE-LIBPLACEBO imported representation qualification failed "
+                 "handle={} containmentStatus={}",
+                 handle.ToString(), static_cast<int>(containment));
+      return retirePreGpuFailure(
+          RendererFrameRealizationFailureReason::IMPORTED_LAYOUT_INVALID,
+          RendererRouteFailureReason::INTERNAL_ERROR,
+          selectedRoute,
+          RendererRealizationResourceRole::PRIMARY);
+    }
+
     // This is deliberately a renderer-observation marker only. The codec
     // selects software decoding for the probe; importer selection remains the
     // ordinary production admission decision and the rest of the standalone
@@ -1531,6 +1602,11 @@ StandaloneTargetRealizationResult RealizeStandaloneTarget(
           selectedRoute,
           RendererRealizationResourceRole::PRIMARY);
     }
+
+    outcome.realization = RendererFrameRealizationResult::ImportedRepresentationPublished(
+        {stagedIdentity, handle,
+         transaction.authorization ? transaction.authorization->rendererExecutionGeneration : 0,
+         *importedRepresentation});
 
     const auto* stagedRequest = staged->execution.ProcessRequest();
     const bool residualFel = stagedRequest &&
@@ -3239,6 +3315,7 @@ RendererFrameRealizationResult CRendererLibplacebo::RenderUpdate(
     const RendererPresentationAuthorization& authorization,
     const IRendererPresentationAuthorizationValidator& validator)
 {
+  RendererFrameRealizationResult importedRepresentationPublication;
 
   if (!m_graph || m_lifecycle != StandaloneLibplaceboLifecycle::EXECUTION_QUALIFIED ||
       !m_graph->IsExactCurrent())
@@ -3460,6 +3537,8 @@ RendererFrameRealizationResult CRendererLibplacebo::RenderUpdate(
 
     const auto realized = RealizeStandaloneTarget(*m_graph, backend, handle, *fieldRealization,
                                                   *targetSelection.target, *transaction);
+    if (realized.realization.HasImportedRepresentation())
+      importedRepresentationPublication = realized.realization;
     if (targetSelection.reservation)
     {
       const auto& content = targetSelection.target->CurrentContent();
@@ -3693,7 +3772,7 @@ RendererFrameRealizationResult CRendererLibplacebo::RenderUpdate(
   {
     return {};
   }
-  return {};
+  return importedRepresentationPublication;
 }
 
 bool CRendererLibplacebo::RenderCapture(int, CRenderCapture*)
