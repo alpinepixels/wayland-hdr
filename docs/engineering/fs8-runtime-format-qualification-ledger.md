@@ -4,6 +4,12 @@ This ledger records real-media observations from the diagnostic-only `FS8Q`
 publisher. It does not promote model, decoder, importer-unit-test, or source
 metadata evidence into runtime qualification. Empty rows remain `UNOBSERVED`.
 
+`session` is the diagnostic RenderManager owner-lifetime scope. Identity,
+handle, and renderer-generation coordinates are owner-local and may repeat in
+a different session after the previous manager has shut down. Contradictions
+are compared within one session; `session` is not an ownership,
+authorization, timeline, or renderer-generation value.
+
 ## Evidence record
 
 Each row records: sample identifier, media description, route, FS7 automated

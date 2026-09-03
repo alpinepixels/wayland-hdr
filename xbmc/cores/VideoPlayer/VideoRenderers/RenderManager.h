@@ -1252,6 +1252,7 @@ protected:
   CEvent m_initEvent;
   CDVDClock& m_dvdClock;
   IRenderMsg* m_playerPort;
+  const uint64_t m_runtimeQualificationSessionId;
 
   CClockSync m_clockSync;
 

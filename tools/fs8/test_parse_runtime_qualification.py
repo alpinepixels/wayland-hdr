@@ -27,5 +27,13 @@ class ParserTests(unittest.TestCase):
         self.assertEqual(len(records), 2)
         self.assertTrue(any("importer changed" in error for error in errors))
 
+    def test_reused_owner_coordinates_are_scoped_by_session(self):
+        records, errors = self.parse([
+            BASE.replace("session=s", "session=rm-1"),
+            BASE.replace("session=s", "session=rm-2").replace("imported_kind=SOFTWARE", "imported_kind=VAAPI"),
+        ])
+        self.assertEqual(len(records), 2)
+        self.assertFalse(errors)
+
 if __name__ == "__main__":
     unittest.main()

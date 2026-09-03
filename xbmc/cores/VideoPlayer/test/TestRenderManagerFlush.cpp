@@ -2288,6 +2288,18 @@ public:
     return manager.m_runtimeQualificationProbe.Records();
   }
 
+  static uint64_t RuntimeQualificationSessionId(const CRenderManager& manager)
+  {
+    return manager.m_runtimeQualificationSessionId;
+  }
+
+  static void PublishRuntimeQualification(
+      CRenderManager& manager,
+      const KODI::VIDEO::VideoRuntimeQualificationEvidence& evidence)
+  {
+    manager.PublishVideoRuntimeQualification(evidence);
+  }
+
   static int PresentStep(const CRenderManager& manager)
   {
     return static_cast<int>(manager.m_presentstep);
@@ -6474,6 +6486,36 @@ TEST(TestRenderManagerRealization, ExactImportedRepresentationAttachesToCurrentO
   EXPECT_EQ(failureRecords.back().evidence.outcome,
             KODI::VIDEO::VideoRuntimeQualificationOutcome::FAIL);
   EXPECT_FALSE(failureRecords.back().presentation.importedRepresentation.has_value());
+}
+
+TEST(TestRenderManagerRealization, RuntimeQualificationSessionIsManagerLifetimeScoped)
+{
+  CDVDClock firstClock;
+  CRenderManager first(firstClock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(first, 2);
+  CTestRenderManagerFlushAccess::SetCurrent(
+      first, CTestRenderManagerFlushAccess::MakeFrame(0, 801));
+
+  KODI::VIDEO::VideoRuntimeQualificationEvidence evidence;
+  evidence.event = "first";
+  CTestRenderManagerFlushAccess::PublishRuntimeQualification(first, evidence);
+  evidence.event = "second";
+  CTestRenderManagerFlushAccess::PublishRuntimeQualification(first, evidence);
+  const auto& firstRecords = CTestRenderManagerFlushAccess::RuntimeQualificationRecords(first);
+  ASSERT_EQ(firstRecords.size(), 2U);
+  EXPECT_EQ(firstRecords[0].evidence.sessionId,
+            "rm-" + std::to_string(CTestRenderManagerFlushAccess::RuntimeQualificationSessionId(first)));
+  EXPECT_EQ(firstRecords[0].evidence.sessionId, firstRecords[1].evidence.sessionId);
+
+  CDVDClock secondClock;
+  CRenderManager second(secondClock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(second, 2);
+  CTestRenderManagerFlushAccess::SetCurrent(
+      second, CTestRenderManagerFlushAccess::MakeFrame(0, 801));
+  CTestRenderManagerFlushAccess::PublishRuntimeQualification(second, evidence);
+  const auto& secondRecords = CTestRenderManagerFlushAccess::RuntimeQualificationRecords(second);
+  ASSERT_EQ(secondRecords.size(), 1U);
+  EXPECT_NE(firstRecords[0].evidence.sessionId, secondRecords[0].evidence.sessionId);
 }
 
 namespace

@@ -332,7 +332,16 @@ std::string CRenderManager::PresentationFrame::ToString() const
 
 CRenderManager::CRenderManager(CDVDClock& clock, IRenderMsg* player)
   : m_dvdClock(clock),
-    m_playerPort(player)
+    m_playerPort(player),
+    m_runtimeQualificationSessionId([] {
+      // Diagnostic sequencing only. Never use for ownership, authorization,
+      // generation qualification, retry policy or renderer policy.
+      static std::atomic<uint64_t> nextSession{0};
+      uint64_t session = nextSession.fetch_add(1, std::memory_order_relaxed) + 1;
+      if (session == 0)
+        session = nextSession.fetch_add(1, std::memory_order_relaxed) + 1;
+      return session;
+    }())
 {
 }
 
@@ -813,7 +822,9 @@ KODI::VIDEO::VideoPresentationInfo CRenderManager::GetVideoPresentationInfo() co
 void CRenderManager::PublishVideoRuntimeQualification(
     const KODI::VIDEO::VideoRuntimeQualificationEvidence& evidence)
 {
-  static_cast<void>(m_runtimeQualificationProbe.Observe(GetVideoPresentationInfo(), evidence));
+  auto scopedEvidence = evidence;
+  scopedEvidence.sessionId = "rm-" + std::to_string(m_runtimeQualificationSessionId);
+  static_cast<void>(m_runtimeQualificationProbe.Observe(GetVideoPresentationInfo(), scopedEvidence));
 }
 
 void CRenderManager::SetVideoSettings(const CVideoSettings& settings)
