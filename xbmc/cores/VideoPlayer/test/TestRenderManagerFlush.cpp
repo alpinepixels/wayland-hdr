@@ -6452,6 +6452,267 @@ TEST(TestRenderManagerRealization, ExactImportedRepresentationAttachesToCurrentO
   EXPECT_FALSE(failureManager.GetVideoPresentationInfo().importedRepresentation.has_value());
 }
 
+namespace
+{
+KODI::VIDEO::VideoImportedRepresentation MakeFs5TRepresentation(
+    KODI::VIDEO::VideoImportedRepresentationKind kind, uint32_t marker)
+{
+  using namespace KODI::VIDEO;
+  VideoImportedRepresentation representation;
+  representation.kind = kind;
+  representation.sourceLayoutKind =
+      kind == VideoImportedRepresentationKind::SOFTWARE
+          ? VideoSourceLayoutKind::SOFTWARE_PLANES
+          : VideoSourceLayoutKind::HARDWARE_PLANES;
+  representation.decodedWidth = marker;
+  representation.decodedHeight = 720;
+  representation.sampleDepth = kind == VideoImportedRepresentationKind::SOFTWARE ? 8 : 10;
+  representation.storageDepth = kind == VideoImportedRepresentationKind::SOFTWARE ? 8 : 16;
+  representation.bitShift = kind == VideoImportedRepresentationKind::SOFTWARE ? 0 : 6;
+  representation.planes.push_back(
+      {0, marker, 720, 1,
+       {VideoImportedComponentMapping::COMPONENT_0, VideoImportedComponentMapping::NONE,
+        VideoImportedComponentMapping::NONE, VideoImportedComponentMapping::NONE}});
+  if (kind != VideoImportedRepresentationKind::EXTERNAL_IMAGE)
+  {
+    representation.planes.push_back(
+        {1, marker / 2, 360, 1,
+         {VideoImportedComponentMapping::COMPONENT_1, VideoImportedComponentMapping::NONE,
+          VideoImportedComponentMapping::NONE, VideoImportedComponentMapping::NONE}});
+  }
+  return representation;
+}
+
+KODI::VIDEO::VideoImportedRepresentationObservation MakeFs5TObservation(
+    const VideoPictureIdentity& identity,
+    const RenderFrameHandle& handle,
+    KODI::VIDEO::VideoImportedRepresentationKind kind,
+    uint64_t rendererGeneration,
+    uint32_t marker)
+{
+  return {identity, handle, rendererGeneration,
+          MakeFs5TRepresentation(kind, marker)};
+}
+
+bool PublishFs5T(CRenderManager& manager,
+                 const KODI::VIDEO::VideoImportedRepresentationObservation& observation)
+{
+  return CTestRenderManagerFlushAccess::HandleRealizationResult(
+      manager, RendererFrameRealizationResult::ImportedRepresentationPublished(observation));
+}
+} // unnamed namespace
+
+TEST(TestFS5T, ExactCurrentSuccessAndExactFactsArePublished)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 3);
+  CTestSubmissionRenderer renderer(RendererSubmissionStatus::ACCEPTED,
+                                   RendererSubmissionCapacity::AVAILABLE);
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer));
+  const auto current = CTestRenderManagerFlushAccess::MakeFrame(1, 801);
+  CTestRenderManagerFlushAccess::SetCurrent(manager, current);
+  const auto observation = MakeFs5TObservation(
+      current.identity, current.handle,
+      KODI::VIDEO::VideoImportedRepresentationKind::SOFTWARE,
+      CTestRenderManagerFlushAccess::RendererExecutionGeneration(manager), 1280);
+
+  ASSERT_TRUE(PublishFs5T(manager, observation));
+  const auto info = manager.GetVideoPresentationInfo();
+  ASSERT_TRUE(info.importedRepresentation.has_value());
+  EXPECT_EQ(info.importedRepresentation->identity.epoch, current.identity.epoch);
+  EXPECT_EQ(info.importedRepresentation->identity.sequence, current.identity.sequence);
+  EXPECT_EQ(info.importedRepresentation->identity.timelineGeneration,
+            current.identity.timelineGeneration);
+  EXPECT_EQ(info.importedRepresentation->handle, current.handle);
+  EXPECT_EQ(info.importedRepresentation->representation.kind,
+            KODI::VIDEO::VideoImportedRepresentationKind::SOFTWARE);
+  EXPECT_EQ(info.importedRepresentation->representation.decodedWidth, 1280U);
+  EXPECT_EQ(info.importedRepresentation->representation.planes.size(), 2U);
+  CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
+}
+
+TEST(TestFS5T, QueuedAndPastCannotContaminateCurrent)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+  CTestSubmissionRenderer renderer(RendererSubmissionStatus::ACCEPTED,
+                                   RendererSubmissionCapacity::AVAILABLE);
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer));
+  const auto current = CTestRenderManagerFlushAccess::MakeFrame(1, 802);
+  const auto queued = CTestRenderManagerFlushAccess::MakeFrame(2, 803);
+  const auto past = CTestRenderManagerFlushAccess::MakeFrame(3, 804);
+  CTestRenderManagerFlushAccess::SetCurrent(manager, current);
+  const auto currentObservation = MakeFs5TObservation(
+      current.identity, current.handle,
+      KODI::VIDEO::VideoImportedRepresentationKind::VAAPI,
+      CTestRenderManagerFlushAccess::RendererExecutionGeneration(manager), 1920);
+  ASSERT_TRUE(PublishFs5T(manager, currentObservation));
+  CTestRenderManagerFlushAccess::SetQueued(manager, queued);
+  CTestRenderManagerFlushAccess::SetPast(manager, past);
+
+  EXPECT_FALSE(PublishFs5T(
+      manager, MakeFs5TObservation(
+                   queued.identity, queued.handle,
+                   KODI::VIDEO::VideoImportedRepresentationKind::EXTERNAL_IMAGE,
+                   CTestRenderManagerFlushAccess::RendererExecutionGeneration(manager), 640)));
+  EXPECT_FALSE(PublishFs5T(
+      manager, MakeFs5TObservation(
+                   past.identity, past.handle,
+                   KODI::VIDEO::VideoImportedRepresentationKind::EXTERNAL_IMAGE,
+                   CTestRenderManagerFlushAccess::RendererExecutionGeneration(manager), 800)));
+  ASSERT_TRUE(manager.GetVideoPresentationInfo().importedRepresentation.has_value());
+  EXPECT_EQ(manager.GetVideoPresentationInfo().importedRepresentation->representation.kind,
+            KODI::VIDEO::VideoImportedRepresentationKind::VAAPI);
+  CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
+}
+
+TEST(TestFS5T, IdentityHandleAndExecutionGenerationStalenessIsRejected)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 3);
+  CTestSubmissionRenderer renderer(RendererSubmissionStatus::ACCEPTED,
+                                   RendererSubmissionCapacity::AVAILABLE);
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer));
+  const auto current = CTestRenderManagerFlushAccess::MakeFrame(1, 805);
+  CTestRenderManagerFlushAccess::SetCurrent(manager, current);
+  const auto generation = CTestRenderManagerFlushAccess::RendererExecutionGeneration(manager);
+  const auto valid = MakeFs5TObservation(
+      current.identity, current.handle,
+      KODI::VIDEO::VideoImportedRepresentationKind::VAAPI, generation, 1920);
+  ASSERT_TRUE(PublishFs5T(manager, valid));
+
+  auto stale = valid;
+  ++stale.identity.sequence;
+  EXPECT_FALSE(PublishFs5T(manager, stale));
+  stale = valid;
+  ++stale.handle.generation;
+  EXPECT_FALSE(PublishFs5T(manager, stale));
+  stale = valid;
+  ++stale.rendererExecutionGeneration;
+  EXPECT_FALSE(PublishFs5T(manager, stale));
+  EXPECT_EQ(manager.GetVideoPresentationInfo().importedRepresentation->representation.decodedWidth,
+            1920U);
+  CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
+}
+
+TEST(TestFS5T, ReusedSlotRetirementAndRendererReplacementRejectOldObservation)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 3);
+  CTestSubmissionRenderer first(RendererSubmissionStatus::ACCEPTED,
+                                RendererSubmissionCapacity::AVAILABLE);
+  CTestSubmissionRenderer replacement(RendererSubmissionStatus::ACCEPTED,
+                                      RendererSubmissionCapacity::AVAILABLE);
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, &first));
+  const auto oldFrame = CTestRenderManagerFlushAccess::MakeFrame(1, 806);
+  CTestRenderManagerFlushAccess::SetCurrent(manager, oldFrame);
+  const auto oldObservation = MakeFs5TObservation(
+      oldFrame.identity, oldFrame.handle,
+      KODI::VIDEO::VideoImportedRepresentationKind::VAAPI,
+      CTestRenderManagerFlushAccess::RendererExecutionGeneration(manager), 1920);
+  ASSERT_TRUE(PublishFs5T(manager, oldObservation));
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, &replacement));
+  const auto newFrame = CTestRenderManagerFlushAccess::MakeFrame(1, 807);
+  CTestRenderManagerFlushAccess::SetCurrent(manager, newFrame);
+  EXPECT_FALSE(PublishFs5T(manager, oldObservation));
+  EXPECT_FALSE(manager.GetVideoPresentationInfo().importedRepresentation.has_value());
+
+  CTestRenderManagerFlushAccess::SetRetiring(manager, newFrame);
+  EXPECT_FALSE(PublishFs5T(
+      manager, MakeFs5TObservation(
+                   newFrame.identity, newFrame.handle,
+                   KODI::VIDEO::VideoImportedRepresentationKind::SOFTWARE,
+                   CTestRenderManagerFlushAccess::RendererExecutionGeneration(manager), 1280)));
+  CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
+}
+
+TEST(TestFS5T, TimelineInvalidationRejectsLateObservation)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 3);
+  CTestSubmissionRenderer renderer(RendererSubmissionStatus::ACCEPTED,
+                                   RendererSubmissionCapacity::AVAILABLE);
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer));
+  const auto frame = CTestRenderManagerFlushAccess::MakeFrame(1, 808);
+  CTestRenderManagerFlushAccess::SetCurrent(manager, frame);
+  const auto observation = MakeFs5TObservation(
+      frame.identity, frame.handle,
+      KODI::VIDEO::VideoImportedRepresentationKind::EXTERNAL_IMAGE,
+      CTestRenderManagerFlushAccess::RendererExecutionGeneration(manager), 1920);
+  ASSERT_TRUE(PublishFs5T(manager, observation));
+  CTestRenderManagerFlushAccess::Apply(
+      manager, {RenderFlushReason::TIMELINE_INVALIDATION}, {});
+  EXPECT_FALSE(PublishFs5T(manager, observation));
+  CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
+}
+
+TEST(TestFS5T, AbsentFailureAndInvalidEvidenceRemainUnknown)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 3);
+  const auto frame = CTestRenderManagerFlushAccess::MakeFrame(1, 809);
+  CTestRenderManagerFlushAccess::SetCurrent(manager, frame);
+  EXPECT_FALSE(manager.GetVideoPresentationInfo().importedRepresentation.has_value());
+  const auto failure = RendererFrameRealizationResult::PreGpuFailure(
+      frame.handle, frame.identity, RendererFrameRealizationFailureReason::IMPORT_FAILED);
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::HandleRealizationResult(manager, failure));
+  EXPECT_FALSE(manager.GetVideoPresentationInfo().importedRepresentation.has_value());
+
+  CDVDClock invalidClock;
+  CRenderManager invalidManager(invalidClock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(invalidManager, 3);
+  CTestSubmissionRenderer renderer(RendererSubmissionStatus::ACCEPTED,
+                                   RendererSubmissionCapacity::AVAILABLE);
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(invalidManager, &renderer));
+  const auto invalidFrame = CTestRenderManagerFlushAccess::MakeFrame(1, 810);
+  CTestRenderManagerFlushAccess::SetCurrent(invalidManager, invalidFrame);
+  auto invalid = MakeFs5TObservation(
+      invalidFrame.identity, invalidFrame.handle,
+      KODI::VIDEO::VideoImportedRepresentationKind::SOFTWARE,
+      CTestRenderManagerFlushAccess::RendererExecutionGeneration(invalidManager), 1280);
+  invalid.representation.planes.clear();
+  EXPECT_FALSE(PublishFs5T(invalidManager, invalid));
+  EXPECT_FALSE(invalidManager.GetVideoPresentationInfo().importedRepresentation.has_value());
+  CTestRenderManagerFlushAccess::SetRenderer(invalidManager, nullptr);
+}
+
+TEST(TestFS5T, ReplacementRouteSucceedsAfterFailureAndContainsOldRoute)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 3);
+  CTestSubmissionRenderer renderer(RendererSubmissionStatus::ACCEPTED,
+                                   RendererSubmissionCapacity::AVAILABLE);
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer));
+  const auto failed = CTestRenderManagerFlushAccess::MakeFrame(1, 811);
+  CTestRenderManagerFlushAccess::SetCurrent(manager, failed);
+  const auto failedObservation = MakeFs5TObservation(
+      failed.identity, failed.handle,
+      KODI::VIDEO::VideoImportedRepresentationKind::VAAPI,
+      CTestRenderManagerFlushAccess::RendererExecutionGeneration(manager), 1920);
+  const auto failure = RendererFrameRealizationResult::PreGpuFailure(
+      failed.handle, failed.identity, RendererFrameRealizationFailureReason::IMPORT_FAILED);
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::HandleRealizationResult(manager, failure));
+  const auto replacement = CTestRenderManagerFlushAccess::MakeFrame(1, 812);
+  CTestRenderManagerFlushAccess::SetCurrent(manager, replacement);
+  EXPECT_FALSE(PublishFs5T(manager, failedObservation));
+  ASSERT_TRUE(PublishFs5T(
+      manager, MakeFs5TObservation(
+                   replacement.identity, replacement.handle,
+                   KODI::VIDEO::VideoImportedRepresentationKind::SOFTWARE,
+                   CTestRenderManagerFlushAccess::RendererExecutionGeneration(manager), 1280)));
+  EXPECT_EQ(manager.GetVideoPresentationInfo().importedRepresentation->handle, replacement.handle);
+  EXPECT_EQ(manager.GetVideoPresentationInfo().importedRepresentation->representation.kind,
+            KODI::VIDEO::VideoImportedRepresentationKind::SOFTWARE);
+  CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
+}
+
 TEST(TestRenderManagerRealization,
      QualifiedResourceRequirementVocabularyDoesNotInferOptional)
 {
