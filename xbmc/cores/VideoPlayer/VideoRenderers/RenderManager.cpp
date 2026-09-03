@@ -5603,6 +5603,12 @@ bool CRenderManager::HandleRendererFrameRealizationResult(
   if (importedSuccess)
   {
     m_slots[handle.index].presentation->importedRepresentation = result.importedRepresentation;
+    lock.unlock();
+    KODI::VIDEO::VideoRuntimeQualificationEvidence evidence;
+    evidence.event = "render-success";
+    evidence.outcome = KODI::VIDEO::VideoRuntimeQualificationOutcome::PASS;
+    evidence.renderQualified = true;
+    static_cast<void>(m_runtimeQualificationProbe.Observe(GetVideoPresentationInfo(), evidence));
     return true;
   }
 
@@ -5611,6 +5617,22 @@ bool CRenderManager::HandleRendererFrameRealizationResult(
       "FRAME-REALIZATION pre-GPU failure handle={} identity={}:{}:{} reason={} action=retire",
       handle.ToString(), result.identity.epoch, result.identity.sequence,
       result.identity.timelineGeneration, static_cast<int>(result.reason));
+
+  KODI::VIDEO::VideoPresentationInfo failureInfo;
+  failureInfo.valid = true;
+  failureInfo.current = true;
+  failureInfo.identity = current->identity;
+  failureInfo.handle = current->handle;
+  failureInfo.sourcePacketSequence = current->sourcePacketSequence;
+  failureInfo.source = MakeQualifiedVideoSource(
+      current->identity, current->sourceColorState, current->sourceScanState,
+      current->sourceTemporalState, current->sourceDisplayGeometry);
+  failureInfo.executionScanState = current->executionScanState;
+  failureInfo.stereoMode = current->stereoMode;
+  failureInfo.colorPolicy = current->colorPolicy;
+  failureInfo.qualifiedResources = current->qualifiedResources;
+  failureInfo.rendererCapabilities.rendererExecutionGeneration =
+      m_rendererExecutionGeneration;
 
   if (!RetirePresentationFrame(
           *current, RendererRetirementReason::FRAME_REALIZATION_FAILED))
@@ -5688,6 +5710,12 @@ bool CRenderManager::HandleRendererFrameRealizationResult(
 
   m_presentstep = m_queued.empty() ? PRESENT_IDLE : PRESENT_READY;
   m_presentevent.notifyAll();
+  lock.unlock();
+  KODI::VIDEO::VideoRuntimeQualificationEvidence evidence;
+  evidence.event = "render-failure";
+  evidence.outcome = KODI::VIDEO::VideoRuntimeQualificationOutcome::FAIL;
+  evidence.failure = "pre_gpu_reason_" + std::to_string(static_cast<int>(result.reason));
+  static_cast<void>(m_runtimeQualificationProbe.Observe(failureInfo, evidence));
   return true;
 }
 

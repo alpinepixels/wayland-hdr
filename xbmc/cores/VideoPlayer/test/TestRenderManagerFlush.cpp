@@ -2283,6 +2283,11 @@ public:
     return manager.HandleRendererFrameRealizationResult(result);
   }
 
+  static const auto& RuntimeQualificationRecords(const CRenderManager& manager)
+  {
+    return manager.m_runtimeQualificationProbe.Records();
+  }
+
   static int PresentStep(const CRenderManager& manager)
   {
     return static_cast<int>(manager.m_presentstep);
@@ -6424,6 +6429,18 @@ TEST(TestRenderManagerRealization, ExactImportedRepresentationAttachesToCurrentO
   EXPECT_EQ(info.importedRepresentation->representation.kind,
             KODI::VIDEO::VideoImportedRepresentationKind::EXTERNAL_IMAGE);
   EXPECT_EQ(info.importedRepresentation->representation.planes[0].width, 1920U);
+  const auto& runtimeRecords = CTestRenderManagerFlushAccess::RuntimeQualificationRecords(manager);
+  ASSERT_EQ(runtimeRecords.size(), 1U);
+  EXPECT_EQ(runtimeRecords.back().presentation.identity.epoch, current.identity.epoch);
+  EXPECT_EQ(runtimeRecords.back().presentation.identity.sequence, current.identity.sequence);
+  EXPECT_EQ(runtimeRecords.back().presentation.identity.timelineGeneration,
+            current.identity.timelineGeneration);
+  EXPECT_EQ(runtimeRecords.back().presentation.handle, current.handle);
+  EXPECT_EQ(runtimeRecords.back().presentation.importedRepresentation->representation.kind,
+            KODI::VIDEO::VideoImportedRepresentationKind::EXTERNAL_IMAGE);
+  EXPECT_EQ(runtimeRecords.back().evidence.renderQualified, true);
+  EXPECT_EQ(runtimeRecords.back().evidence.runtimeQualified, false);
+  EXPECT_EQ(runtimeRecords.back().evidence.outputCharacterized, false);
 
   auto stale = observation;
   stale.identity.sequence++;
@@ -6450,6 +6467,13 @@ TEST(TestRenderManagerRealization, ExactImportedRepresentationAttachesToCurrentO
       RendererFrameRealizationFailureReason::IMPORT_FAILED);
   EXPECT_TRUE(CTestRenderManagerFlushAccess::HandleRealizationResult(failureManager, failure));
   EXPECT_FALSE(failureManager.GetVideoPresentationInfo().importedRepresentation.has_value());
+  const auto& failureRecords =
+      CTestRenderManagerFlushAccess::RuntimeQualificationRecords(failureManager);
+  ASSERT_EQ(failureRecords.size(), 1U);
+  EXPECT_EQ(failureRecords.back().evidence.event, "render-failure");
+  EXPECT_EQ(failureRecords.back().evidence.outcome,
+            KODI::VIDEO::VideoRuntimeQualificationOutcome::FAIL);
+  EXPECT_FALSE(failureRecords.back().presentation.importedRepresentation.has_value());
 }
 
 namespace
