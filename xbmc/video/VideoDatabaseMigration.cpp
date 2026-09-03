@@ -27,6 +27,7 @@
 #include "utils/log.h"
 
 #include <algorithm>
+#include <cctype>
 #include <map>
 #include <memory>
 #include <ranges>
@@ -162,6 +163,15 @@ static std::string SanitiseUrlEncodingV147(const std::string& path)
 
   return out;
 }
+
+static bool HasColumn(Dataset& dataset, const std::string& table, const std::string& column)
+{
+  dataset.query("SELECT * FROM " + table + " WHERE 1=0");
+  const bool found{dataset.fieldIndex(column.c_str()) >= 0};
+  dataset.close();
+  return found;
+}
+
 } // namespace KODI::DATABASE::MIGRATION
 
 void CVideoDatabase::UpdateTables(int iVersion)
@@ -1272,7 +1282,12 @@ void CVideoDatabase::UpdateTables(int iVersion)
     m_pDS->dropIndex("streamdetails", "ix_streamdetails");
   }
 
-  if (iVersion < 147)
+  // An earlier downstream build also identified itself as schema 147 while adding the legacy
+  // settings.PeakDetection column. Detect that lineage before applying Kodi's authoritative v147
+  // path repair so existing downstream databases converge with official schema history.
+  const bool downstreamV147 =
+      iVersion == 147 && KODI::DATABASE::MIGRATION::HasColumn(*m_pDS, "settings", "PeakDetection");
+  if (iVersion < 147 || downstreamV147)
   {
     constexpr int LOCAL_VIDEODB_ID_BASEPATH = 22;
     constexpr int LOCAL_VIDEODB_ID_PARENTPATHID = 23;

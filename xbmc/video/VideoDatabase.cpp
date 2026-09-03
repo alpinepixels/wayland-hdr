@@ -87,6 +87,22 @@ using namespace KODI::GUILIB;
 using namespace KODI::VIDEO;
 using namespace std::chrono_literals;
 
+namespace
+{
+constexpr int DOWNSTREAM_VIDEO_SETTINGS_SCHEMA_VERSION{1};
+constexpr std::string_view DOWNSTREAM_SCHEMA_COMPONENT{"video_settings"};
+constexpr std::string_view DOWNSTREAM_SCHEMA_TABLE{"kodi_wayland_hdr_schema"};
+constexpr std::string_view DOWNSTREAM_VIDEO_SETTINGS_TABLE{"kodi_wayland_hdr_video_settings"};
+
+bool HasColumn(Dataset& dataset, const std::string& table, const std::string& column)
+{
+  dataset.query("SELECT * FROM " + table + " WHERE 1=0");
+  const bool found{dataset.fieldIndex(column.c_str()) >= 0};
+  dataset.close();
+  return found;
+}
+} // unnamed namespace
+
 CVideoDatabase::FileInformation::FileInformation(std::string&& newPath,
                                                  int newFileId,
                                                  int newVvId,
@@ -107,7 +123,85 @@ CVideoDatabase::~CVideoDatabase() = default;
 //********************************************************************************************************************************
 bool CVideoDatabase::Open()
 {
-  return CDatabase::Open(CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_databaseVideo);
+  if (!CDatabase::Open(
+          CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_databaseVideo))
+    return false;
+
+  if (EnsureDownstreamVideoSettingsSchema())
+    return true;
+
+  Close();
+  return false;
+}
+
+bool CVideoDatabase::EnsureDownstreamVideoSettingsSchema()
+{
+  try
+  {
+    if (nullptr == m_pDB || nullptr == m_pDS)
+      return false;
+
+    // Keep downstream schema ownership separate from Kodi's authoritative MyVideos version.
+    // CREATE TABLE IF NOT EXISTS is supported by both SQLite and MySQL/MariaDB.
+    m_pDS->exec(StringUtils::Format(
+        "CREATE TABLE IF NOT EXISTS {} (component VARCHAR(64) PRIMARY KEY, "
+        "schemaVersion INTEGER NOT NULL)",
+        DOWNSTREAM_SCHEMA_TABLE));
+    m_pDS->exec(StringUtils::Format(
+        "CREATE TABLE IF NOT EXISTS {} (idFile INTEGER PRIMARY KEY, "
+        "peakDetection INTEGER NOT NULL DEFAULT 1)",
+        DOWNSTREAM_VIDEO_SETTINGS_TABLE));
+
+    const int schemaVersion{GetSingleValueInt(
+        PrepareSQL("SELECT schemaVersion FROM %s WHERE component='%s'",
+                   DOWNSTREAM_SCHEMA_TABLE.data(), DOWNSTREAM_SCHEMA_COMPONENT.data()))};
+    if (schemaVersion > DOWNSTREAM_VIDEO_SETTINGS_SCHEMA_VERSION)
+    {
+      CLog::LogF(LOGERROR,
+                 "Downstream video settings schema {} is newer than supported version {}",
+                 schemaVersion, DOWNSTREAM_VIDEO_SETTINGS_SCHEMA_VERSION);
+      return false;
+    }
+
+    BeginTransaction();
+    if (schemaVersion < 1)
+    {
+      // Builds preceding the official MyVideos147 migration used the same version number for an
+      // unofficial settings.PeakDetection column. Move those values into the downstream namespace
+      // before recording completion. REPLACE makes an interrupted first migration idempotent.
+      if (HasColumn(*m_pDS, "settings", "PeakDetection"))
+      {
+        m_pDS->exec(StringUtils::Format(
+            "REPLACE INTO {} (idFile, peakDetection) "
+            "SELECT idFile, PeakDetection FROM settings WHERE idFile IS NOT NULL",
+            DOWNSTREAM_VIDEO_SETTINGS_TABLE));
+      }
+
+      m_pDS->exec(PrepareSQL("REPLACE INTO %s (component, schemaVersion) VALUES ('%s', %i)",
+                             DOWNSTREAM_SCHEMA_TABLE.data(), DOWNSTREAM_SCHEMA_COMPONENT.data(),
+                             DOWNSTREAM_VIDEO_SETTINGS_SCHEMA_VERSION));
+    }
+
+    // Also repairs orphan rows left by external tools or an interrupted older build.
+    m_pDS->exec(StringUtils::Format(
+        "DELETE FROM {} WHERE idFile NOT IN "
+        "(SELECT idFile FROM settings WHERE idFile IS NOT NULL)",
+        DOWNSTREAM_VIDEO_SETTINGS_TABLE));
+
+    // Schema housekeeping must not publish a library-content change merely because the database
+    // was opened, so bypass CVideoDatabase's GUI notification override.
+    if (!CDatabase::CommitTransaction())
+      throw std::runtime_error("Failed to commit downstream video settings schema");
+
+    return true;
+  }
+  catch (...)
+  {
+    if (InTransaction())
+      RollbackTransaction();
+    CLog::LogF(LOGERROR, "failed");
+    return false;
+  }
 }
 
 void CVideoDatabase::CreateTables()
@@ -2809,6 +2903,11 @@ int CVideoDatabase::SetFileForEpisode(const std::string& fileAndPath,
     m_pDS->exec(
         PrepareSQL("UPDATE episode SET idFile=%i WHERE idEpisode=%i", newIdFile, idEpisode));
     m_pDS->exec(PrepareSQL("UPDATE settings SET idFile=%i WHERE idFile=%i", newIdFile, oldIdFile));
+    m_pDS->exec(PrepareSQL(
+        "UPDATE %s SET idFile=%i WHERE idFile=%i AND NOT EXISTS "
+        "(SELECT 1 FROM %s WHERE idFile=%i)",
+        DOWNSTREAM_VIDEO_SETTINGS_TABLE.data(), newIdFile, oldIdFile,
+        DOWNSTREAM_VIDEO_SETTINGS_TABLE.data(), newIdFile));
     return DeleteFile(oldIdFile) ? newIdFile : -1;
   }
   catch (...)
@@ -2844,6 +2943,11 @@ int CVideoDatabase::SetFileForMovie(const std::string& fileAndPath,
                    "FROM streamdetails WHERE idFile=%i)",
                    newIdFile, oldIdFile, newIdFile));
     m_pDS->exec(PrepareSQL("UPDATE settings SET idFile=%i WHERE idFile=%i", newIdFile, oldIdFile));
+    m_pDS->exec(PrepareSQL(
+        "UPDATE %s SET idFile=%i WHERE idFile=%i AND NOT EXISTS "
+        "(SELECT 1 FROM %s WHERE idFile=%i)",
+        DOWNSTREAM_VIDEO_SETTINGS_TABLE.data(), newIdFile, oldIdFile,
+        DOWNSTREAM_VIDEO_SETTINGS_TABLE.data(), newIdFile));
 
     return DeleteFile(oldIdFile) ? newIdFile : -1;
   }
@@ -2869,6 +2973,11 @@ int CVideoDatabase::SetFileForUnknown(const std::string& fileAndPath, int oldIdF
                    "FROM streamdetails WHERE idFile=%i)",
                    newIdFile, oldIdFile, newIdFile));
     m_pDS->exec(PrepareSQL("UPDATE settings SET idFile=%i WHERE idFile=%i", newIdFile, oldIdFile));
+    m_pDS->exec(PrepareSQL(
+        "UPDATE %s SET idFile=%i WHERE idFile=%i AND NOT EXISTS "
+        "(SELECT 1 FROM %s WHERE idFile=%i)",
+        DOWNSTREAM_VIDEO_SETTINGS_TABLE.data(), newIdFile, oldIdFile,
+        DOWNSTREAM_VIDEO_SETTINGS_TABLE.data(), newIdFile));
 
     return DeleteFile(oldIdFile) ? newIdFile : -1;
   }
@@ -2906,7 +3015,10 @@ bool CVideoDatabase::DeleteFile(int idFile)
         strPath = m_pDS->fv("strPath").get_asString();
       }
 
-      // Associated bookmarks and streamdetails deleted by delete trigger
+      m_pDS->exec(PrepareSQL("DELETE FROM %s WHERE idFile=%i",
+                             DOWNSTREAM_VIDEO_SETTINGS_TABLE.data(), idFile));
+
+      // Associated Kodi-owned bookmarks and streamdetails are deleted by delete trigger.
       sql = PrepareSQL("DELETE FROM files WHERE idFile = %i", idFile);
       m_pDS->exec(sql);
 
@@ -5124,21 +5236,26 @@ bool CVideoDatabase::GetVideoSettings(int idFile, CVideoSettings &settings)
           static_cast<ETONEMAPMETHOD>(m_pDS->fv("TonemapMethod").get_asInt());
       settings.m_ToneMapParam = m_pDS->fv("TonemapParam").get_asFloat();
 
-      const int peakDetectionPreference = m_pDS->fv("PeakDetection").get_asInt();
-      if (peakDetectionPreference >= VS_PEAKDETECTION_OFF &&
-          peakDetectionPreference < VS_PEAKDETECTION_MAX)
-      {
-        settings.m_PeakDetectionPreference =
-            static_cast<EPEAKDETECTIONPREFERENCE>(peakDetectionPreference);
-      }
-      else
-      {
-        settings.m_PeakDetectionPreference = VS_PEAKDETECTION_AUTO;
-      }
-
       settings.m_Orientation = m_pDS->fv("Orientation").get_asInt();
       settings.m_CenterMixLevel = m_pDS->fv("CenterMixLevel").get_asInt();
       m_pDS->close();
+
+      settings.m_PeakDetectionPreference = VS_PEAKDETECTION_AUTO;
+      strSQL = PrepareSQL("SELECT peakDetection FROM %s WHERE idFile=%i",
+                          DOWNSTREAM_VIDEO_SETTINGS_TABLE.data(), idFile);
+      m_pDS->query(strSQL);
+      if (m_pDS->num_rows() > 0)
+      {
+        const int peakDetectionPreference = m_pDS->fv("peakDetection").get_asInt();
+        if (peakDetectionPreference >= VS_PEAKDETECTION_OFF &&
+            peakDetectionPreference < VS_PEAKDETECTION_MAX)
+        {
+          settings.m_PeakDetectionPreference =
+              static_cast<EPEAKDETECTIONPREFERENCE>(peakDetectionPreference);
+        }
+      }
+      m_pDS->close();
+
       settings.m_isDefaultVideoSettings = false;
       return true;
     }
@@ -5195,14 +5312,12 @@ void CVideoDatabase::SetVideoSettings(int idFile, const CVideoSettings &setting)
       std::string strSQL2;
 
       strSQL2 = PrepareSQL("ResumeTime=%i,StereoMode=%i,StereoInvert=%i,VideoStream=%i,"
-                           "TonemapMethod=%i,TonemapParam=%f,PeakDetection=%i where idFile=%i\n",
+                           "TonemapMethod=%i,TonemapParam=%f where idFile=%i\n",
                            setting.m_ResumeTime, setting.m_StereoMode, setting.m_StereoInvert,
                            setting.m_VideoStream, setting.m_ToneMapMethod,
-                           static_cast<double>(setting.m_ToneMapParam),
-                           static_cast<int>(setting.m_PeakDetectionPreference), idFile);
+                           static_cast<double>(setting.m_ToneMapParam), idFile);
       strSQL += strSQL2;
       m_pDS->exec(strSQL);
-      return ;
     }
     else
     { // add the items
@@ -5211,10 +5326,10 @@ void CVideoDatabase::SetVideoSettings(int idFile, const CVideoSettings &setting)
                 "AudioStream,SubtitleStream,SubtitleDelay,SubtitlesOn,Brightness,"
                 "Contrast,Gamma,VolumeAmplification,AudioDelay,"
                 "ResumeTime,"
-                "Sharpness,NoiseReduction,NonLinStretch,PostProcess,ScalingMethod,StereoMode,StereoInvert,VideoStream,TonemapMethod,TonemapParam,PeakDetection,Orientation,CenterMixLevel) "
+                "Sharpness,NoiseReduction,NonLinStretch,PostProcess,ScalingMethod,StereoMode,StereoInvert,VideoStream,TonemapMethod,TonemapParam,Orientation,CenterMixLevel) "
               "VALUES ";
       strSQL += PrepareSQL(
-          "(%i,%i,%i,%f,%f,%f,%i,%i,%f,%i,%f,%f,%f,%f,%f,%i,%f,%f,%i,%i,%i,%i,%i,%i,%i,%f,%i,%i,%i)",
+          "(%i,%i,%i,%f,%f,%f,%i,%i,%f,%i,%f,%f,%f,%f,%f,%i,%f,%f,%i,%i,%i,%i,%i,%i,%i,%f,%i,%i)",
           idFile, setting.m_InterlaceMethod, setting.m_ViewMode,
           static_cast<double>(setting.m_CustomZoomAmount),
           static_cast<double>(setting.m_CustomPixelRatio),
@@ -5228,10 +5343,13 @@ void CVideoDatabase::SetVideoSettings(int idFile, const CVideoSettings &setting)
           setting.m_CustomNonLinStretch, setting.m_PostProcess, setting.m_ScalingMethod,
           setting.m_StereoMode, setting.m_StereoInvert, setting.m_VideoStream,
           setting.m_ToneMapMethod, static_cast<double>(setting.m_ToneMapParam),
-          static_cast<int>(setting.m_PeakDetectionPreference), setting.m_Orientation,
-          setting.m_CenterMixLevel);
+          setting.m_Orientation, setting.m_CenterMixLevel);
       m_pDS->exec(strSQL);
     }
+
+    m_pDS->exec(PrepareSQL("REPLACE INTO %s (idFile, peakDetection) VALUES (%i, %i)",
+                           DOWNSTREAM_VIDEO_SETTINGS_TABLE.data(), idFile,
+                           static_cast<int>(setting.m_PeakDetectionPreference)));
   }
   catch (...)
   {
@@ -6405,6 +6523,8 @@ void CVideoDatabase::EraseVideoSettings(const CFileItem &item)
     CLog::Log(LOGINFO, "Deleting settings information for files {}",
               CURL::GetRedacted(item.GetPath()));
     m_pDS->exec(sql);
+    m_pDS->exec(PrepareSQL("DELETE FROM %s WHERE idFile=%i",
+                           DOWNSTREAM_VIDEO_SETTINGS_TABLE.data(), idFile));
   }
   catch (...)
   {
@@ -6420,6 +6540,7 @@ void CVideoDatabase::EraseAllVideoSettings()
 
     CLog::Log(LOGINFO, "Deleting all video settings");
     m_pDS->exec(sql);
+    m_pDS->exec(StringUtils::Format("DELETE FROM {}", DOWNSTREAM_VIDEO_SETTINGS_TABLE));
   }
   catch (...)
   {
@@ -6448,6 +6569,10 @@ void CVideoDatabase::EraseAllVideoSettings(const std::string& path)
       itemsToDelete = "(" + StringUtils::TrimRight(itemsToDelete, ",") + ")";
 
       sql = "DELETE FROM settings WHERE idFile IN " + itemsToDelete;
+      m_pDS->exec(sql);
+
+      sql = StringUtils::Format("DELETE FROM {} WHERE idFile IN {}",
+                                DOWNSTREAM_VIDEO_SETTINGS_TABLE, itemsToDelete);
       m_pDS->exec(sql);
     }
   }
@@ -9949,6 +10074,9 @@ void CVideoDatabase::CleanDatabase(CGUIDialogProgressBarHandle* handle,
         CLog::LogFC(LOGDEBUG, LOGDATABASE, "Cleaned {} path hashes", pathHashCount);
 
         CLog::LogFC(LOGDEBUG, LOGDATABASE, "Cleaning files table");
+        sql = StringUtils::Format("DELETE FROM {} WHERE idFile IN {}",
+                                  DOWNSTREAM_VIDEO_SETTINGS_TABLE, filesToDelete);
+        m_pDS->exec(sql);
         sql = "DELETE FROM files WHERE idFile IN " + filesToDelete;
         m_pDS->exec(sql);
       }
@@ -12048,6 +12176,10 @@ void CVideoDatabase::EraseAllForPath(const std::string& path)
       sql = "DELETE FROM settings WHERE idFile IN " + itemsToDelete;
       m_pDS->exec(sql);
 
+      sql = StringUtils::Format("DELETE FROM {} WHERE idFile IN {}",
+                                DOWNSTREAM_VIDEO_SETTINGS_TABLE, itemsToDelete);
+      m_pDS->exec(sql);
+
       sql = "DELETE FROM bookmark WHERE idFile IN " + itemsToDelete;
       m_pDS->exec(sql);
 
@@ -12074,7 +12206,10 @@ bool CVideoDatabase::EraseAllForFile(const std::string& fileNameAndPath)
     if (fileId == -1)
       return false;
 
-    // Note: Associated bookmarks, streamdetails, ... are deleted by trigger delete_file.
+    m_pDS->exec(PrepareSQL("DELETE FROM %s WHERE idFile=%i",
+                           DOWNSTREAM_VIDEO_SETTINGS_TABLE.data(), fileId));
+
+    // Note: Associated Kodi-owned bookmarks, streamdetails, ... are deleted by trigger delete_file.
     std::string sql{PrepareSQL("DELETE FROM files WHERE idFile = %i", fileId)};
     m_pDS->exec(sql);
 

@@ -1045,6 +1045,13 @@ public:
   std::string GetRemovableBlurayPath(std::string originalPath);
 
 protected:
+  /*! \brief Ensure the independently-versioned downstream video settings schema exists.
+   *
+   * Kodi's MyVideos schema version remains aligned with upstream. Downstream-only persisted
+   * settings are managed in namespaced tables so they cannot consume an upstream schema number.
+   */
+  bool EnsureDownstreamVideoSettingsSchema();
+
   int AddNewMovie(CVideoInfoTag& details);
   int AddNewMusicVideo(CVideoInfoTag& details);
 
