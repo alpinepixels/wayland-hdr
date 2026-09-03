@@ -1328,7 +1328,10 @@ TEST(TestVideoColorSemanticCandidate, DirectAndProcessedHdrKeepSemanticOwnersSep
 {
   auto source = Source(VideoSourceClassification::HDR10);
   source.staticMetadata.contentLight = VideoContentLightMetadata{1000, 400};
-  auto snapshots = VideoColorPolicySnapshots{Renderer(), HdrDisplay(), Settings()};
+  auto directSettings = Settings();
+  directSettings.peakDetectionPreference = VideoPeakDetectionPreference::OFF;
+  auto snapshots =
+      VideoColorPolicySnapshots{Renderer(), HdrDisplay(), directSettings};
   auto policy = Resolve(source, snapshots.renderer, snapshots.display, snapshots.settings);
   auto candidate = BuildVideoColorSemanticCandidate({1, 2, 3}, {1, 4}, source, snapshots, policy, 3);
   ASSERT_EQ(candidate.status, VideoColorSemanticCandidateStatus::QUALIFIED_CANDIDATE);
