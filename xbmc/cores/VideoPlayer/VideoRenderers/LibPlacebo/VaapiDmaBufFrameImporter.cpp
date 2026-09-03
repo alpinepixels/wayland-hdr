@@ -333,13 +333,14 @@ CVaapiDmaBufExportAdapter::Export(
             EXTERNAL_SYNC_FAILED);
   }
 
-  // Reconcile independently-owned facts.
+  // Reconcile independently-owned facts. The decoded extent is semantic;
+  // the exported VA extent is physical and may include alignment padding.
   if (vaDescriptor.fourcc !=
           static_cast<uint32_t>(
               picture->procPic.fourcc) ||
-      vaDescriptor.width !=
+      vaDescriptor.width <
           decodedImage->decodedWidth ||
-      vaDescriptor.height !=
+      vaDescriptor.height <
           decodedImage->decodedHeight ||
       vaDescriptor.num_layers !=
           decodedImage->planes.size() ||
@@ -350,7 +351,7 @@ CVaapiDmaBufExportAdapter::Export(
     CLog::Log(
         LOGWARNING,
         "STANDALONE-LIBPLACEBO VAAPI DMA-BUF "
-        "rejected neutral/physical topology "
+        "rejected neutral/physical topology coverage "
         "transportFourcc={} exportedFourcc={} "
         "sourcePlanes={} exportedLayers={} "
         "decoded={}x{} exported={}x{}",

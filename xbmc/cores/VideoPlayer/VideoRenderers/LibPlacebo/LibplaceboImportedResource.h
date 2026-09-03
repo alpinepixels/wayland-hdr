@@ -320,8 +320,8 @@ DescribeLibplaceboImportedResourceLayout(
  * \brief Reconcile external transport topology with canonical decoded-image topology.
  *
  * This checks only facts shared by both contracts: structural validity, exported
- * extent, plane count and ordered plane identity. Physical format, modifier and
- * device capability are deliberately qualified by the backend.
+ * extent coverage, plane count and ordered plane identity. Physical format,
+ * modifier and device capability are deliberately qualified by the backend.
  */
 inline bool IsLibplaceboExternalImageTopologyCompatible(
     const ExternalImageDescriptor& descriptor,
@@ -329,8 +329,8 @@ inline bool IsLibplaceboExternalImageTopologyCompatible(
 {
   if (!descriptor.IsStructurallyValid() ||
       !decodedImage.IsStructurallyValid() ||
-      descriptor.width != decodedImage.decodedWidth ||
-      descriptor.height != decodedImage.decodedHeight ||
+      descriptor.width < decodedImage.decodedWidth ||
+      descriptor.height < decodedImage.decodedHeight ||
       descriptor.layers.size() != decodedImage.planes.size())
   {
     return false;
