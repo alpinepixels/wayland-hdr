@@ -449,7 +449,8 @@ TEST(TestVideoColorState, FormattingIsExactAndDoesNotDumpMalformedPayload)
             "matrix=9(UNRESOLVED) range=LIMITED(UNRESOLVED) "
             "chroma=1(UNRESOLVED) mastering=false "
             "light=true hdr10plus=ABSENT:false:0 hdr10plusRole=PRIMARY "
-            "doviRpu=MALFORMED:true:4 doviRpuRole=PRIMARY dovi=true residual=NONE "
+            "doviRpu=MALFORMED:true:4 doviRpuRole=PRIMARY "
+            "dovi=true doviSignal=0:0:0:0:0:0:0:0:0:0:0:0 residual=NONE "
             "doviBase=UNPROVEN");
   EXPECT_EQ(ToString(state).find("deadbeef"), std::string::npos);
 }

@@ -55,3 +55,13 @@ python3 tools/fs8/parse_runtime_qualification.py /path/to/kodi.log > fs8-report.
 The report groups observations by session/sample, preserves transitions and
 typed facts, and fails closed on stale-generation, incompatible-layout,
 failed-import, skipped-stage, or known-physical-link contradictions.
+
+## Dolby Vision source metadata boundary
+
+Conventional VUI encoding and Dolby Vision RPU/color metadata are independent
+source authorities. Missing Profile 5 primaries, transfer, or matrix remain
+explicitly unresolved; they are not filled from the processed PQ/BT.2020
+representation. Dolby signal and reshape facts are copied by value from
+structurally validated per-frame `AVDOVIMetadata`, together with the stream DV
+configuration, and remain attached to the identity-qualified exact-current
+presentation. No physical HDMI/link property is inferred from these facts.

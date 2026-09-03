@@ -94,6 +94,7 @@ VideoColorSemanticCandidate BuildVideoColorSemanticCandidate(
                       source.dynamicMetadata.hdr10Plus.status,
                       source.dynamicMetadata.dolbyVisionRpu.status,
                       source.dolbyVisionReshape.status,
+                      source.dolbyVisionSignal,
                       source.dolbyVision ? std::optional<uint8_t>{source.dolbyVision->profile}
                                            : std::nullopt};
   candidate.display = publishedSnapshots.display;
@@ -131,6 +132,8 @@ bool HasSameVideoColorSemanticCandidate(const VideoColorSemanticCandidate& left,
          left.source.hdr10Plus == right.source.hdr10Plus &&
          left.source.dolbyVisionRpu == right.source.dolbyVisionRpu &&
          left.source.dolbyVisionReshape == right.source.dolbyVisionReshape &&
+         HasSameDolbyVisionSignalMetadata(left.source.dolbyVisionSignal,
+                                          right.source.dolbyVisionSignal) &&
          left.source.dolbyVisionProfile == right.source.dolbyVisionProfile &&
          HasSameDisplayColorCapabilities(left.display, right.display) &&
          left.policy.rendererGeneration == right.policy.rendererGeneration &&

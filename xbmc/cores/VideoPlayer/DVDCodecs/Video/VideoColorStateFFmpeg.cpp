@@ -152,6 +152,42 @@ DolbyVisionLuminanceState CopyDoviLuminanceState(const AVFrameSideData* sideData
   return result;
 }
 
+DolbyVisionSignalMetadata CopyDoviSignalMetadata(const AVFrameSideData* sideData)
+{
+  DolbyVisionSignalMetadata result;
+  if (!sideData)
+    return result;
+  if (!IsDoviMetadataSideDataStructurallyValid(*sideData))
+  {
+    result.status = DolbyVisionSignalStatus::INVALID;
+    return result;
+  }
+
+  const auto* metadata = reinterpret_cast<const AVDOVIMetadata*>(sideData->data);
+  const AVDOVIColorMetadata* color = av_dovi_get_color(metadata);
+  if (!color)
+  {
+    result.status = DolbyVisionSignalStatus::INVALID;
+    return result;
+  }
+
+  result.status = DolbyVisionSignalStatus::COMPLETE;
+  result.dmMetadataId = color->dm_metadata_id;
+  result.sceneRefreshFlag = color->scene_refresh_flag;
+  result.signalEotf = color->signal_eotf;
+  result.signalEotfParam0 = color->signal_eotf_param0;
+  result.signalEotfParam1 = color->signal_eotf_param1;
+  result.signalEotfParam2 = color->signal_eotf_param2;
+  result.signalBitDepth = color->signal_bit_depth;
+  result.signalColorSpace = color->signal_color_space;
+  result.signalChromaFormat = color->signal_chroma_format;
+  result.signalFullRangeFlag = color->signal_full_range_flag;
+  result.sourceDiagonal = color->source_diagonal;
+  if (!result.IsStructurallyValid())
+    return {DolbyVisionSignalStatus::INVALID};
+  return result;
+}
+
 DolbyVisionReshapeState CopyDoviReshapeState(const AVFrameSideData* sideData)
 {
   DolbyVisionReshapeState result;
@@ -959,6 +995,7 @@ VideoSourceColorState BuildVideoSourceColorState(const AVFrame& frame,
   state.dynamicMetadata.dolbyVisionRpu =
       CopyDoviRpuMetadata(doviRpu, doviMetadata, streamInfo.dovi.rpu_present_flag != 0);
   state.dolbyVisionLuminance = CopyDoviLuminanceState(doviMetadata);
+  state.dolbyVisionSignal = CopyDoviSignalMetadata(doviMetadata);
   state.dolbyVisionReshape = CopyDoviReshapeState(doviMetadata);
 
   if (hasDoviFacts)

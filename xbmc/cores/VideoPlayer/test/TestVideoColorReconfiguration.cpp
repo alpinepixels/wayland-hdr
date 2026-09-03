@@ -255,6 +255,18 @@ TEST(TestVideoColorReconfiguration, DolbyVisionAveragePqIsFrameMetadataOnly)
              ColorReconfigurationClass::NONE, ColorReconfigurationClass::NONE);
 }
 
+TEST(TestVideoColorReconfiguration, DolbyVisionSignalMetadataIsFrameMetadataOnly)
+{
+  auto current = State();
+  current.frameMetadata.dolbyVisionSignal = {DolbyVisionSignalStatus::COMPLETE};
+  auto proposed = current;
+  proposed.frameMetadata.dolbyVisionSignal.signalEotf = 2084;
+
+  ExpectOnly(ClassifyVideoColorReconfiguration(current, proposed),
+             ColorReconfigurationClass::FRAME_METADATA_UPDATE, ColorReconfigurationClass::NONE,
+             ColorReconfigurationClass::NONE, ColorReconfigurationClass::NONE);
+}
+
 TEST(TestVideoColorReconfiguration, ColorEncodingAndScanModeAreFrameAndProcessingFacts)
 {
   const auto current = State();

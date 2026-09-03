@@ -945,6 +945,7 @@ protected:
   KODI::VIDEO::CurrentOutputAuthorizationMailbox m_outputAuthorizationMailbox;
   KODI::VIDEO::VideoOutputShadowObserver m_outputShadowObserver;
   mutable KODI::VIDEO::VideoRuntimeQualificationProbe m_runtimeQualificationProbe;
+  mutable std::string m_lastDolbyVisionSourceDiagnostic;
   // Lock order is m_presentlock -> m_outputShadowMutex. The shadow drain takes only
   // m_outputShadowMutex and must never acquire m_presentlock.
   std::mutex m_outputShadowMutex;

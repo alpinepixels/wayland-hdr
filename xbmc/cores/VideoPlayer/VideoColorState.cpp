@@ -694,6 +694,19 @@ bool DolbyVisionLuminanceState::IsStructurallyValid() const
   return isValidPq(maximumPqY) && isValidPq(averagePqY);
 }
 
+bool DolbyVisionSignalMetadata::IsStructurallyValid() const
+{
+  if (status == DolbyVisionSignalStatus::INVALID)
+    return true;
+  if (status == DolbyVisionSignalStatus::ABSENT)
+    return dmMetadataId == 0 && sceneRefreshFlag == 0 && signalEotf == 0 &&
+           signalEotfParam0 == 0 && signalEotfParam1 == 0 && signalEotfParam2 == 0 &&
+           signalBitDepth == 0 && signalColorSpace == 0 && signalChromaFormat == 0 &&
+           signalFullRangeFlag == 0 && sourceDiagonal == 0;
+  return signalFullRangeFlag <= 3 && signalBitDepth <= 16 && signalColorSpace <= 31 &&
+         signalChromaFormat <= 3;
+}
+
 bool DolbyVisionSourceDescription::IsStructurallyValid() const
 {
   if (baseLayerCompatibility == DolbyVisionBaseLayerCompatibility::UNPROVEN)
@@ -721,7 +734,8 @@ bool VideoSourceColorState::IsStructurallyValid() const
 {
   if (!layout.IsStructurallyValid() || !encoding.IsStructurallyValid(classification) ||
       !staticMetadata.IsStructurallyValid() || !dynamicMetadata.IsStructurallyValid() ||
-      !dolbyVisionLuminance.IsStructurallyValid() || !dolbyVisionReshape.IsStructurallyValid())
+      !dolbyVisionLuminance.IsStructurallyValid() ||
+      !dolbyVisionSignal.IsStructurallyValid() || !dolbyVisionReshape.IsStructurallyValid())
     return false;
 
   const bool isDolbyVision = IsDolbyVisionClassification(classification);
@@ -759,6 +773,8 @@ bool VideoSourceColorState::IsStructurallyValid() const
   if (!isDolbyVision && dynamicMetadata.dolbyVisionRpu.status != DynamicMetadataStatus::ABSENT)
     return false;
   if (!isDolbyVision && dolbyVisionLuminance.present)
+    return false;
+  if (!isDolbyVision && dolbyVisionSignal.status != DolbyVisionSignalStatus::ABSENT)
     return false;
   if (!isDolbyVision && dolbyVisionReshape.status != DolbyVisionReshapeStatus::ABSENT)
     return false;
@@ -929,6 +945,19 @@ bool HasSameDolbyVisionLuminanceState(const DolbyVisionLuminanceState& left,
                                                right.averagePqY);
 }
 
+bool HasSameDolbyVisionSignalMetadata(const DolbyVisionSignalMetadata& left,
+                                      const DolbyVisionSignalMetadata& right)
+{
+  return std::tie(left.status, left.dmMetadataId, left.sceneRefreshFlag, left.signalEotf,
+                  left.signalEotfParam0, left.signalEotfParam1, left.signalEotfParam2,
+                  left.signalBitDepth, left.signalColorSpace, left.signalChromaFormat,
+                  left.signalFullRangeFlag, left.sourceDiagonal) ==
+         std::tie(right.status, right.dmMetadataId, right.sceneRefreshFlag, right.signalEotf,
+                  right.signalEotfParam0, right.signalEotfParam1, right.signalEotfParam2,
+                  right.signalBitDepth, right.signalColorSpace, right.signalChromaFormat,
+                  right.signalFullRangeFlag, right.sourceDiagonal);
+}
+
 bool HasSameSemanticSourceState(const VideoSourceColorState& left,
                                 const VideoSourceColorState& right)
 {
@@ -938,6 +967,7 @@ bool HasSameSemanticSourceState(const VideoSourceColorState& left,
          HasSameStaticHdrMetadata(left.staticMetadata, right.staticMetadata) &&
          HasSameDynamicHdrMetadata(left.dynamicMetadata, right.dynamicMetadata) &&
          HasSameDolbyVisionLuminanceState(left.dolbyVisionLuminance, right.dolbyVisionLuminance) &&
+         HasSameDolbyVisionSignalMetadata(left.dolbyVisionSignal, right.dolbyVisionSignal) &&
          HasSameDolbyVisionReshapeState(left.dolbyVisionReshape, right.dolbyVisionReshape) &&
          HasSameDolbyVisionDescription(left.dolbyVision, right.dolbyVision);
 }
@@ -1117,7 +1147,8 @@ std::string ToString(const VideoSourceColorState& state)
       "source={} layout={} decoded={}x{} crop={}/{}/{}/{} visible={}x{} coded={}x{} "
       "pixfmt={} planes={} depth={}/{} prim={}({}) trc={}({}) "
       "matrix={}({}) range={}({}) chroma={}({}) mastering={} light={} hdr10plus={}:{}:{} "
-      "hdr10plusRole={} doviRpu={}:{}:{} doviRpuRole={} dovi={} residual={} doviBase={}",
+      "hdr10plusRole={} doviRpu={}:{}:{} doviRpuRole={} dovi={} doviSignal={}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{} "
+      "residual={} doviBase={}",
       ToString(state.classification), ToString(state.layout.kind), state.layout.decodedWidth,
       state.layout.decodedHeight, state.layout.cropLeft, state.layout.cropTop,
       state.layout.cropRight, state.layout.cropBottom, state.layout.visibleWidth,
@@ -1139,6 +1170,12 @@ std::string ToString(const VideoSourceColorState& state)
       state.dynamicMetadata.dolbyVisionRpu.sideDataPresent,
       state.dynamicMetadata.dolbyVisionRpu.payload.size(),
       ToString(state.dynamicMetadata.dolbyVisionRpu.role), state.dolbyVision.has_value(),
+      static_cast<int>(state.dolbyVisionSignal.status), state.dolbyVisionSignal.dmMetadataId,
+      state.dolbyVisionSignal.sceneRefreshFlag, state.dolbyVisionSignal.signalEotf,
+      state.dolbyVisionSignal.signalEotfParam0, state.dolbyVisionSignal.signalEotfParam1,
+      state.dolbyVisionSignal.signalEotfParam2, state.dolbyVisionSignal.signalBitDepth,
+      state.dolbyVisionSignal.signalColorSpace, state.dolbyVisionSignal.signalChromaFormat,
+      state.dolbyVisionSignal.signalFullRangeFlag, state.dolbyVisionSignal.sourceDiagonal,
       state.dolbyVision ? ToString(state.dolbyVision->residualRequirement) : "N/A",
       state.dolbyVision ? ToString(state.dolbyVision->baseLayerCompatibility) : "N/A");
 }

@@ -772,7 +772,11 @@ KODI::VIDEO::VideoPresentationInfo CRenderManager::GetVideoPresentationInfo() co
 
   VideoPresentationInfo info;
   if (!current.identity.IsPresentationAdmissible() || !current.handle.HasGeneration())
+  {
+    std::unique_lock lock(m_statelock);
+    m_lastDolbyVisionSourceDiagnostic.clear();
     return info;
+  }
 
   info.valid = true;
   info.current = true;
@@ -814,6 +818,61 @@ KODI::VIDEO::VideoPresentationInfo CRenderManager::GetVideoPresentationInfo() co
   else
   {
     info.rendererCapabilities.colorCapabilities.reset();
+  }
+
+  const auto& signal = info.source.color.dolbyVisionSignal;
+  if (signal.status != DolbyVisionSignalStatus::ABSENT)
+  {
+    const auto& identity = info.identity;
+    const auto profile = info.source.color.dolbyVision
+                             ? static_cast<int>(info.source.color.dolbyVision->profile)
+                             : 0;
+    const auto diagnostic = StringUtils::Format(
+        "DVSOURCE identity={}:{}:{} handle={} rendererGeneration={} status={} profile={} "
+        "level={} rpu={} baseLayer={} enhancementLayer={} blCompatibility={} "
+        "dmMetadataId={} sceneRefreshFlag={} signalEotf={} signalEotfParam0={} "
+        "signalEotfParam1={} signalEotfParam2={} signalBitDepth={} signalColorSpace={} "
+        "signalChromaFormat={} signalFullRangeFlag={} sourceMinPq={} sourceMaxPq={} "
+        "sourceDiagonal={} blDepth={} vdrDepth={} residualDisabled={} mappingColorSpace={} "
+        "mappingChromaFormat={} vuiTransfer={} vuiPrimaries={} vuiMatrix={}",
+        identity.epoch, identity.sequence, identity.timelineGeneration, info.handle.ToString(),
+        info.rendererCapabilities.rendererExecutionGeneration, static_cast<int>(signal.status),
+        profile, info.source.color.dolbyVision ? static_cast<int>(info.source.color.dolbyVision->level) : 0,
+        static_cast<int>(info.source.color.dynamicMetadata.dolbyVisionRpu.status),
+        info.source.color.dolbyVision ? info.source.color.dolbyVision->baseLayerPresent : false,
+        info.source.color.dolbyVision ? info.source.color.dolbyVision->enhancementLayerPresent : false,
+        info.source.color.dolbyVision
+            ? ToString(info.source.color.dolbyVision->baseLayerCompatibility)
+            : "N/A",
+        signal.dmMetadataId, signal.sceneRefreshFlag, signal.signalEotf,
+        signal.signalEotfParam0, signal.signalEotfParam1, signal.signalEotfParam2,
+        signal.signalBitDepth, signal.signalColorSpace, signal.signalChromaFormat,
+        signal.signalFullRangeFlag, info.source.color.dolbyVisionLuminance.sourceMinimumPq,
+        info.source.color.dolbyVisionLuminance.sourceMaximumPq, signal.sourceDiagonal,
+        info.source.color.dolbyVisionReshape.baseLayerBitDepth,
+        info.source.color.dolbyVisionReshape.outputBitDepth,
+        info.source.color.dolbyVisionReshape.residualDisabled,
+        info.source.color.dolbyVisionReshape.mappingColorSpace,
+        info.source.color.dolbyVisionReshape.mappingChromaFormat,
+        static_cast<int>(info.source.color.encoding.transfer),
+        static_cast<int>(info.source.color.encoding.primaries),
+        static_cast<int>(info.source.color.encoding.matrix));
+    bool changed{false};
+    {
+      std::unique_lock lock(m_statelock);
+      if (diagnostic != m_lastDolbyVisionSourceDiagnostic)
+      {
+        m_lastDolbyVisionSourceDiagnostic = diagnostic;
+        changed = true;
+      }
+    }
+    if (changed)
+      CLog::LogF(LOGINFO, "{}", diagnostic);
+  }
+  else
+  {
+    std::unique_lock lock(m_statelock);
+    m_lastDolbyVisionSourceDiagnostic.clear();
   }
 
   return info;

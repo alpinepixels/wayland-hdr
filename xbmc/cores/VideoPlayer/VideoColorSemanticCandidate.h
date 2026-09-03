@@ -29,6 +29,7 @@ struct VideoSourceSemanticObservation
   DynamicMetadataStatus hdr10Plus{DynamicMetadataStatus::ABSENT};
   DynamicMetadataStatus dolbyVisionRpu{DynamicMetadataStatus::ABSENT};
   DolbyVisionReshapeStatus dolbyVisionReshape{DolbyVisionReshapeStatus::ABSENT};
+  DolbyVisionSignalMetadata dolbyVisionSignal;
   std::optional<uint8_t> dolbyVisionProfile;
 };
 

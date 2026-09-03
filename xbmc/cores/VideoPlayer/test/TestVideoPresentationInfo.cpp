@@ -206,3 +206,19 @@ TEST(TestVideoPresentationInfo, QualifiedSourceCompositionPreservesContents)
   EXPECT_EQ(copy.temporal.frameRepeatPict, original.temporal.frameRepeatPict);
   EXPECT_EQ(copy.displayGeometry.orientationDegrees, original.displayGeometry.orientationDegrees);
 }
+
+TEST(TestVideoPresentationInfo, DolbyVisionSourceMetadataCopiesByValue)
+{
+  VideoPictureIdentity identity{2, 7, 11};
+  VideoSourceColorState color;
+  color.dolbyVisionSignal.status = DolbyVisionSignalStatus::COMPLETE;
+  color.dolbyVisionSignal.signalEotf = 2084;
+  color.dolbyVisionSignal.sourceDiagonal = 42;
+  const auto source = MakeQualifiedVideoSource(
+      identity, color, MakeVideoSourceScanStateFromFrame(false, false),
+      MakeVideoSourceTemporalState(24, 1, false, false, 1),
+      MakeVideoSourceDisplayGeometryState(1, 1, 1, 1, 16.0 / 9.0, false, 0));
+  const auto copy = source;
+  EXPECT_EQ(copy.color.dolbyVisionSignal.signalEotf, 2084);
+  EXPECT_EQ(copy.color.dolbyVisionSignal.sourceDiagonal, 42);
+}

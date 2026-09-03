@@ -158,6 +158,17 @@ void AddParsedDoviMetadata(AVFrame& frame,
     curve.poly_coef[0][1] = linearCoefficient;
   }
   AVDOVIColorMetadata* color = av_dovi_get_color(metadata);
+  color->dm_metadata_id = 7;
+  color->scene_refresh_flag = 1;
+  color->signal_eotf = 2084;
+  color->signal_eotf_param0 = 11;
+  color->signal_eotf_param1 = 22;
+  color->signal_eotf_param2 = 33;
+  color->signal_bit_depth = 12;
+  color->signal_color_space = 9;
+  color->signal_chroma_format = 1;
+  color->signal_full_range_flag = 0;
+  color->source_diagonal = 42;
   color->source_min_pq = 7;
   color->source_max_pq = 3079;
   AVDOVIDmData* level1 = av_dovi_get_ext(metadata, 0);
@@ -858,6 +869,66 @@ TEST(TestVideoColorStateFFmpeg, ParsedProfile10MappingIsTransportableWithoutRawR
 
   // Parsed mapping transport does not fabricate ownership of raw RPU bytes.
   EXPECT_FALSE(state.HasUsableDynamicMetadata());
+}
+
+TEST(TestVideoColorStateFFmpeg, PreservesDolbyVisionSignalMetadataAsOwnedSourceFacts)
+{
+  FrameContext input;
+  input.SetPq();
+  SetDoviConfig(input.stream, 5, 0);
+  AddParsedDoviMetadata(*input.frame);
+
+  const auto state = BuildVideoSourceColorState(*input.frame, *input.codec, input.stream);
+  ASSERT_EQ(state.dolbyVisionSignal.status, DolbyVisionSignalStatus::COMPLETE);
+  EXPECT_EQ(state.dolbyVisionSignal.dmMetadataId, 7);
+  EXPECT_EQ(state.dolbyVisionSignal.sceneRefreshFlag, 1);
+  EXPECT_EQ(state.dolbyVisionSignal.signalEotf, 2084);
+  EXPECT_EQ(state.dolbyVisionSignal.signalEotfParam0, 11);
+  EXPECT_EQ(state.dolbyVisionSignal.signalEotfParam1, 22);
+  EXPECT_EQ(state.dolbyVisionSignal.signalEotfParam2, 33U);
+  EXPECT_EQ(state.dolbyVisionSignal.signalBitDepth, 12);
+  EXPECT_EQ(state.dolbyVisionSignal.signalColorSpace, 9);
+  EXPECT_EQ(state.dolbyVisionSignal.signalChromaFormat, 1);
+  EXPECT_EQ(state.dolbyVisionSignal.sourceDiagonal, 42);
+  EXPECT_EQ(state.encoding.transfer, AVCOL_TRC_SMPTE2084);
+
+  auto copy = state;
+  copy.dolbyVisionSignal.signalEotf = 2085;
+  EXPECT_EQ(state.dolbyVisionSignal.signalEotf, 2084);
+
+  av_frame_remove_side_data(input.frame, AV_FRAME_DATA_DOVI_METADATA);
+  av_frame_remove_side_data(input.frame, AV_FRAME_DATA_DOVI_RPU_BUFFER);
+  const auto absent = BuildVideoSourceColorState(*input.frame, *input.codec, input.stream);
+  EXPECT_EQ(absent.dolbyVisionSignal.status, DolbyVisionSignalStatus::ABSENT);
+}
+
+TEST(TestVideoColorStateFFmpeg, Profile5KeepsUnspecifiedConventionalEncodingWithDolbyFacts)
+{
+  FrameContext input;
+  SetDoviConfig(input.stream, 5, 0);
+  input.frame->color_primaries = AVCOL_PRI_UNSPECIFIED;
+  input.frame->color_trc = AVCOL_TRC_UNSPECIFIED;
+  input.frame->colorspace = AVCOL_SPC_UNSPECIFIED;
+  input.codec->color_primaries = AVCOL_PRI_UNSPECIFIED;
+  input.codec->color_trc = AVCOL_TRC_UNSPECIFIED;
+  input.codec->colorspace = AVCOL_SPC_UNSPECIFIED;
+  input.stream.colorPrimaries = AVCOL_PRI_UNSPECIFIED;
+  input.stream.colorTransferCharacteristic = AVCOL_TRC_UNSPECIFIED;
+  input.stream.colorSpace = AVCOL_SPC_UNSPECIFIED;
+  AddRpu(*input.frame, {1, 2, 3});
+  AddParsedDoviMetadata(*input.frame);
+
+  const auto state = BuildVideoSourceColorState(*input.frame, *input.codec, input.stream);
+  EXPECT_EQ(state.classification, VideoSourceClassification::DOLBY_VISION_PROFILE_5);
+  ASSERT_TRUE(state.dolbyVision);
+  EXPECT_EQ(state.dolbyVisionSignal.status, DolbyVisionSignalStatus::COMPLETE);
+  EXPECT_EQ(state.encoding.primaries, AVCOL_PRI_UNSPECIFIED);
+  EXPECT_EQ(state.encoding.transfer, AVCOL_TRC_UNSPECIFIED);
+  EXPECT_EQ(state.encoding.matrix, AVCOL_SPC_UNSPECIFIED);
+  EXPECT_EQ(state.encodingProvenance.primaries, VideoColorFactOrigin::UNRESOLVED);
+  EXPECT_EQ(state.encodingProvenance.transfer, VideoColorFactOrigin::UNRESOLVED);
+  EXPECT_EQ(state.encodingProvenance.matrix, VideoColorFactOrigin::UNRESOLVED);
+  EXPECT_TRUE(state.IsStructurallyValid());
 }
 
 TEST(TestVideoColorStateFFmpeg, BaseLayerCompatibilityRequiresCompleteNormalizedContract)
@@ -1567,6 +1638,7 @@ TEST(TestVideoColorStateFFmpeg, MissingAndMalformedDoviMetadataHaveNoOwnedLumina
   ASSERT_NE(AddSideData(*input.frame, AV_FRAME_DATA_DOVI_METADATA, 1), nullptr);
   state = BuildVideoSourceColorState(*input.frame, *input.codec, input.stream);
   EXPECT_FALSE(state.dolbyVisionLuminance.present);
+  EXPECT_EQ(state.dolbyVisionSignal.status, DolbyVisionSignalStatus::INVALID);
 }
 
 TEST(TestVideoColorStateFFmpeg, TruncatedDoviLevel1DoesNotProduceOwnedLuminance)

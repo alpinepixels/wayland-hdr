@@ -111,7 +111,7 @@ VideoFrameColorMetadataKey MakeVideoFrameColorMetadataKey(const VideoSourceColor
 {
   return {source.classification,       source.encoding,
           source.staticMetadata,       source.dynamicMetadata,
-          source.dolbyVisionLuminance, source.dolbyVisionReshape,
+          source.dolbyVisionLuminance, source.dolbyVisionSignal, source.dolbyVisionReshape,
           source.dolbyVision,          scanMode,
           source.layout.cropLeft,      source.layout.cropTop,
           source.layout.cropRight,     source.layout.cropBottom};
@@ -154,6 +154,7 @@ bool HasSameVideoFrameColorMetadataKey(const VideoFrameColorMetadataKey& left,
          HasSameStaticHdrMetadata(left.staticMetadata, right.staticMetadata) &&
          HasSameDynamicHdrMetadata(left.dynamicMetadata, right.dynamicMetadata) &&
          HasSameDolbyVisionLuminanceState(left.dolbyVisionLuminance, right.dolbyVisionLuminance) &&
+         HasSameDolbyVisionSignalMetadata(left.dolbyVisionSignal, right.dolbyVisionSignal) &&
          HasSameDolbyVisionReshapeState(left.dolbyVisionReshape, right.dolbyVisionReshape) &&
          HasSameDolbyVisionDescription(left.dolbyVision, right.dolbyVision) &&
          std::tie(left.scanMode, left.cropLeft, left.cropTop, left.cropRight, left.cropBottom) ==

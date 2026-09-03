@@ -475,6 +475,33 @@ struct DolbyVisionLuminanceState
   [[nodiscard]] bool IsStructurallyValid() const;
 };
 
+enum class DolbyVisionSignalStatus
+{
+  ABSENT,
+  COMPLETE,
+  INVALID,
+};
+
+// Raw signal metadata carried by AVDOVIColorMetadata. These values are source
+// facts and are intentionally not translated into conventional VUI fields.
+struct DolbyVisionSignalMetadata
+{
+  DolbyVisionSignalStatus status{DolbyVisionSignalStatus::ABSENT};
+  uint8_t dmMetadataId{0};
+  uint8_t sceneRefreshFlag{0};
+  uint16_t signalEotf{0};
+  uint16_t signalEotfParam0{0};
+  uint16_t signalEotfParam1{0};
+  uint32_t signalEotfParam2{0};
+  uint8_t signalBitDepth{0};
+  uint8_t signalColorSpace{0};
+  uint8_t signalChromaFormat{0};
+  uint8_t signalFullRangeFlag{0};
+  uint16_t sourceDiagonal{0};
+
+  [[nodiscard]] bool IsStructurallyValid() const;
+};
+
 struct DolbyVisionSourceDescription
 {
   uint8_t profile{0};
@@ -501,6 +528,7 @@ struct VideoSourceColorState
   VideoStaticHdrMetadata staticMetadata;
   VideoDynamicHdrMetadata dynamicMetadata;
   DolbyVisionLuminanceState dolbyVisionLuminance;
+  DolbyVisionSignalMetadata dolbyVisionSignal;
   DolbyVisionReshapeState dolbyVisionReshape;
   std::optional<DolbyVisionSourceDescription> dolbyVision;
 
@@ -531,6 +559,8 @@ struct QualifiedVideoSourceColorState
                                              const VideoDynamicHdrMetadata& right);
 [[nodiscard]] bool HasSameDolbyVisionLuminanceState(const DolbyVisionLuminanceState& left,
                                                     const DolbyVisionLuminanceState& right);
+[[nodiscard]] bool HasSameDolbyVisionSignalMetadata(const DolbyVisionSignalMetadata& left,
+                                                     const DolbyVisionSignalMetadata& right);
 [[nodiscard]] bool HasSameDolbyVisionReshapeState(const DolbyVisionReshapeState& left,
                                                   const DolbyVisionReshapeState& right);
 [[nodiscard]] bool HasSameSemanticSourceState(const VideoSourceColorState& left,
