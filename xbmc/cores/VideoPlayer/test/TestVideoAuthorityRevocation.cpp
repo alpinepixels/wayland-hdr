@@ -720,7 +720,7 @@ DeferredRequest MakeDeferredRequest(DeferredTarget target)
       target,
       {
           Event::TIMELINE_INVALIDATION,
-          PRESENTATION_OUTPUT,
+          PREPARATION_AWARE_PRESENTATION_OUTPUT,
       },
   };
 }
