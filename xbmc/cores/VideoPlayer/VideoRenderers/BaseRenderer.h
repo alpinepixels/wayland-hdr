@@ -22,6 +22,7 @@
 #include "cores/VideoPlayer/Buffers/VideoBuffer.h"
 #include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h"
 #include "cores/VideoPlayer/DVDCodecs/Video/VideoFrameIdentity.h"
+#include "cores/VideoPlayer/DVDCodecs/Video/SourceContributorIdentity.h"
 #include "RenderFrameHandle.h"
 #include "RenderFlushRequest.h"
 #include "utils/Geometry.h"
@@ -55,6 +56,26 @@ struct RendererPresentationAuthorization
     return identity.IsPresentationAdmissible() && handle.HasGeneration() && handle.index >= 0 &&
            rendererExecutionGeneration != 0;
   }
+};
+
+// Value-only evidence from a qualified renderer preparation. These flags do
+// not authorize presentation; RenderManager still validates the exact
+// identity, handle and renderer generation before consuming them.
+struct RendererDolbyExecutionObservation
+{
+  bool doviDescriptionAttached{false};
+  bool baseResourceAttached{false};
+  bool enhancementResourceAttached{false};
+  bool nlqActive{false};
+  bool renderSubmitted{false};
+};
+
+struct RendererDolbyEnhancementObservation
+{
+  SourceContributorIdentity contributor;
+  RenderFrameHandle handle;
+  uint64_t rendererExecutionGeneration{0};
+  KODI::VIDEO::VideoImportedRepresentation representation;
 };
 
 class IRendererPresentationAuthorizationValidator
@@ -410,6 +431,9 @@ struct RendererFrameRealizationResult
   uint64_t rendererExecutionGeneration{};
   std::optional<KODI::VIDEO::VideoImportedRepresentationObservation>
       importedRepresentation;
+  std::optional<RendererDolbyEnhancementObservation>
+      enhancementImportedRepresentation;
+  std::optional<RendererDolbyExecutionObservation> dolbyExecution;
 
   [[nodiscard]] bool IsPreGpuFailure() const
   {

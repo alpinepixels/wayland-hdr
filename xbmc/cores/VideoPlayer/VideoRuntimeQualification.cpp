@@ -146,7 +146,13 @@ std::string VideoRuntimeQualificationRecord::Serialize() const
       << " wayland=" << Safe(evidence.waylandCommitted)
       << " wayland_generation=" << Safe(evidence.waylandGeneration)
       << " physical_depth=UNKNOWN_NOT_OBSERVABLE physical_chroma=UNKNOWN_NOT_OBSERVABLE"
-      << " physical_rgb_ycbcr=UNKNOWN_NOT_OBSERVABLE";
+      << " physical_rgb_ycbcr=UNKNOWN_NOT_OBSERVABLE"
+      << " dovi_description=" << Safe(evidence.dolbyDescription)
+      << " bl_resource=" << Safe(evidence.dolbyBaseResource)
+      << " el_resource=" << Safe(evidence.dolbyEnhancementResource)
+      << " dovi_nlq=" << Safe(evidence.dolbyNlq)
+      << " el_contributor=" << Safe(evidence.dolbyEnhancementContributor)
+      << " el_imported=" << Safe(evidence.dolbyEnhancementImported);
   if (!evidence.failure.empty())
     out << " failure=" << Safe(evidence.failure);
   return out.str();

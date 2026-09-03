@@ -946,6 +946,10 @@ protected:
   KODI::VIDEO::VideoOutputShadowObserver m_outputShadowObserver;
   mutable KODI::VIDEO::VideoRuntimeQualificationProbe m_runtimeQualificationProbe;
   mutable std::string m_lastDolbyVisionSourceDiagnostic;
+  mutable std::string m_lastDolbyVisionBaseDiagnostic;
+  mutable std::string m_lastDolbyVisionReshapeDiagnostic;
+  mutable std::string m_lastDolbyVisionExecutionDiagnostic;
+  mutable std::string m_lastDolbyVisionEnhancementDiagnostic;
   // Lock order is m_presentlock -> m_outputShadowMutex. The shadow drain takes only
   // m_outputShadowMutex and must never acquire m_presentlock.
   std::mutex m_outputShadowMutex;
@@ -1250,7 +1254,8 @@ protected:
   std::string GetRenderBufferState() const;
   void ObserveVideoRuntimeQualification(
       const KODI::VIDEO::VideoPresentationInfo& presentation,
-      KODI::VIDEO::VideoRuntimeQualificationEvidence evidence) const;
+      KODI::VIDEO::VideoRuntimeQualificationEvidence evidence,
+      const RendererFrameRealizationResult* realization = nullptr) const;
   XbmcThreads::ConditionVariable m_presentevent;
   std::atomic_uint64_t m_nextFlushRequestId{1};
   CEvent m_initEvent;

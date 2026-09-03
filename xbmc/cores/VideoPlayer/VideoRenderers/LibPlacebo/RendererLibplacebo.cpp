@@ -1698,6 +1698,18 @@ StandaloneTargetRealizationResult RealizeStandaloneTarget(
             RendererRealizationRouteKind::HOST_PLANES,
             RendererRealizationResourceRole::AUXILIARY);
       }
+
+      if (const auto enhancementRepresentation = ToImportedRepresentation(*enhancement.imported))
+      {
+        outcome.realization.enhancementImportedRepresentation =
+            RendererDolbyEnhancementObservation{
+                staged->execution.contributors.enhancement->identity,
+                handle,
+                transaction.authorization
+                    ? transaction.authorization->rendererExecutionGeneration
+                    : 0,
+                *enhancementRepresentation};
+      }
     }
 
     // External DMA-BUF imports are prepared before this point but their
@@ -1752,6 +1764,16 @@ StandaloneTargetRealizationResult RealizeStandaloneTarget(
         *graph.backend, *graph.core, *graph.completionProvider, *graph.slots,
         target, slot, staged->picture->identity, staged->primary, execution,
         fieldRealization, graph.gpuStageFences.get());
+
+    if (const auto* process = execution.ProcessRequest())
+    {
+      outcome.realization.dolbyExecution = RendererDolbyExecutionObservation{
+          process->source.dolbyVision.has_value(),
+          true,
+          outcome.realization.enhancementImportedRepresentation.has_value(),
+          process->source.dolbyVisionReshape.hasNlq,
+          render.status == KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::SUCCESS};
+    }
 
 
     // The importer owns the source lifetime after AttachImportedResource; the

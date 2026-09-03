@@ -57,6 +57,16 @@ struct VideoRuntimeQualificationEvidence
   std::string eglSurfaceGeneration{"UNKNOWN"};
   std::string waylandCommitted{"UNKNOWN"};
   std::string waylandGeneration{"UNKNOWN"};
+
+  // Renderer-owned Dolby execution evidence. These are observations only;
+  // currentness remains established by VideoPresentationInfo and the
+  // RenderManager realization seam.
+  std::string dolbyDescription{"UNKNOWN"};
+  std::string dolbyBaseResource{"UNKNOWN"};
+  std::string dolbyEnhancementResource{"UNKNOWN"};
+  std::string dolbyNlq{"UNKNOWN"};
+  std::string dolbyEnhancementContributor{"UNKNOWN"};
+  std::string dolbyEnhancementImported{"UNKNOWN"};
 };
 
 struct VideoRuntimeQualificationRecord

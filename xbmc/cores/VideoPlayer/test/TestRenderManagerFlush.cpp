@@ -6433,7 +6433,9 @@ TEST(TestRenderManagerRealization, ExactImportedRepresentationAttachesToCurrentO
   const KODI::VIDEO::VideoImportedRepresentationObservation observation{
       current.identity, current.handle,
       CTestRenderManagerFlushAccess::RendererExecutionGeneration(manager), representation};
-  const auto result = RendererFrameRealizationResult::ImportedRepresentationPublished(observation);
+  auto result = RendererFrameRealizationResult::ImportedRepresentationPublished(observation);
+  result.dolbyExecution = RendererDolbyExecutionObservation{
+      true, true, false, false, true};
 
   ASSERT_TRUE(CTestRenderManagerFlushAccess::HandleRealizationResult(manager, result));
   const auto info = manager.GetVideoPresentationInfo();
@@ -6455,6 +6457,10 @@ TEST(TestRenderManagerRealization, ExactImportedRepresentationAttachesToCurrentO
   EXPECT_EQ(runtimeRecords.back().evidence.renderQualified, true);
   EXPECT_EQ(runtimeRecords.back().evidence.runtimeQualified, false);
   EXPECT_EQ(runtimeRecords.back().evidence.outputCharacterized, false);
+  EXPECT_EQ(runtimeRecords.back().evidence.dolbyDescription, "ATTACHED");
+  EXPECT_EQ(runtimeRecords.back().evidence.dolbyBaseResource, "ATTACHED");
+  EXPECT_EQ(runtimeRecords.back().evidence.dolbyEnhancementResource, "ABSENT");
+  EXPECT_NE(runtimeRecords.back().Serialize().find("dovi_description=ATTACHED"), std::string::npos);
 
   auto stale = observation;
   stale.identity.sequence++;

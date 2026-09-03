@@ -833,7 +833,7 @@ KODI::VIDEO::VideoPresentationInfo CRenderManager::GetVideoPresentationInfo() co
         "dmMetadataId={} sceneRefreshFlag={} signalEotf={} signalEotfParam0={} "
         "signalEotfParam1={} signalEotfParam2={} signalBitDepth={} signalColorSpace={} "
         "signalChromaFormat={} signalFullRangeFlag={} sourceMinPq={} sourceMaxPq={} "
-        "sourceDiagonal={} blDepth={} vdrDepth={} residualDisabled={} mappingColorSpace={} "
+        "sourceDiagonal={} maxPqY={} avgPqY={} blDepth={} elDepth={} vdrDepth={} residualDisabled={} mappingColorSpace={} "
         "mappingChromaFormat={} vuiTransfer={} vuiPrimaries={} vuiMatrix={}",
         identity.epoch, identity.sequence, identity.timelineGeneration, info.handle.ToString(),
         info.rendererCapabilities.rendererExecutionGeneration, static_cast<int>(signal.status),
@@ -849,7 +849,14 @@ KODI::VIDEO::VideoPresentationInfo CRenderManager::GetVideoPresentationInfo() co
         signal.signalBitDepth, signal.signalColorSpace, signal.signalChromaFormat,
         signal.signalFullRangeFlag, info.source.color.dolbyVisionLuminance.sourceMinimumPq,
         info.source.color.dolbyVisionLuminance.sourceMaximumPq, signal.sourceDiagonal,
+        info.source.color.dolbyVisionLuminance.maximumPqY
+            ? StringUtils::Format("{:.6f}", *info.source.color.dolbyVisionLuminance.maximumPqY)
+            : "UNKNOWN",
+        info.source.color.dolbyVisionLuminance.averagePqY
+            ? StringUtils::Format("{:.6f}", *info.source.color.dolbyVisionLuminance.averagePqY)
+            : "UNKNOWN",
         info.source.color.dolbyVisionReshape.baseLayerBitDepth,
+        info.source.color.dolbyVisionReshape.enhancementLayerBitDepth,
         info.source.color.dolbyVisionReshape.outputBitDepth,
         info.source.color.dolbyVisionReshape.residualDisabled,
         info.source.color.dolbyVisionReshape.mappingColorSpace,
@@ -894,9 +901,165 @@ void CRenderManager::PublishVideoRuntimeQualification(
 
 void CRenderManager::ObserveVideoRuntimeQualification(
     const KODI::VIDEO::VideoPresentationInfo& presentation,
-    KODI::VIDEO::VideoRuntimeQualificationEvidence evidence) const
+    KODI::VIDEO::VideoRuntimeQualificationEvidence evidence,
+    const RendererFrameRealizationResult* realization) const
 {
   evidence.sessionId = "rm-" + std::to_string(m_runtimeQualificationSessionId);
+
+  if (realization && realization->dolbyExecution)
+  {
+    const auto& execution = *realization->dolbyExecution;
+    evidence.dolbyDescription = execution.doviDescriptionAttached ? "ATTACHED" : "ABSENT";
+    evidence.dolbyBaseResource = execution.baseResourceAttached ? "ATTACHED" : "ABSENT";
+    evidence.dolbyEnhancementResource =
+        execution.enhancementResourceAttached ? "ATTACHED" : "ABSENT";
+    evidence.dolbyNlq = execution.nlqActive ? "ACTIVE" : "INACTIVE";
+  }
+  if (realization && realization->enhancementImportedRepresentation)
+  {
+    const auto& contributor = realization->enhancementImportedRepresentation->contributor;
+    evidence.dolbyEnhancementContributor = StringUtils::Format(
+        "{}:{}", contributor.packetSequence, contributor.timelineGeneration);
+    evidence.dolbyEnhancementImported = "IMPORTED";
+  }
+
+  const auto& source = presentation.source.color;
+  const auto provenance = StringUtils::Format(
+      "identity={}:{}:{} handle={} rendererGeneration={}", presentation.identity.epoch,
+      presentation.identity.sequence, presentation.identity.timelineGeneration,
+      presentation.handle.ToString(),
+      presentation.rendererCapabilities.rendererExecutionGeneration);
+
+  const auto importedSignature = [&]() {
+    if (!presentation.importedRepresentation)
+      return std::string{"ABSENT"};
+    const auto& value = presentation.importedRepresentation->representation;
+    auto signature = StringUtils::Format(
+        "kind={} layout={} size={}x{} depth={}:{}:{} planes={}",
+        static_cast<int>(value.kind), static_cast<int>(value.sourceLayoutKind),
+        value.decodedWidth, value.decodedHeight, value.sampleDepth, value.storageDepth,
+        value.bitShift, value.planes.size());
+    for (const auto& plane : value.planes)
+      signature += StringUtils::Format(" p{}={}x{}:{}", plane.planeIndex, plane.width,
+                                       plane.height, plane.componentCount);
+    return signature;
+  }();
+
+  const auto baseSignature = StringUtils::Format(
+      "decoded={}x{}:{}:{}:{}:{} imported={}", source.layout.decodedWidth,
+      source.layout.decodedHeight, source.layout.sampleDepth, source.layout.storageDepth,
+      source.layout.packing.bitShift, source.layout.planeCount, importedSignature);
+  bool emitBase{false};
+  {
+    std::unique_lock lock(m_statelock);
+    if (baseSignature != m_lastDolbyVisionBaseDiagnostic)
+    {
+      m_lastDolbyVisionBaseDiagnostic = baseSignature;
+      emitBase = true;
+    }
+  }
+  if (emitBase && source.dolbyVision)
+    CLog::LogF(LOGINFO, "DVBL {} decodedLayout={} imported={}", provenance,
+               static_cast<int>(source.layout.kind), importedSignature);
+
+  const auto& reshape = source.dolbyVisionReshape;
+  const auto reshapeSignature = StringUtils::Format(
+      "status={} blDepth={} elDepth={} vdrDepth={} coeffDenom={} residualDisabled={} "
+      "mappingColorSpace={} mappingChromaFormat={} partitions={}x{} nlq={} nlqPivots={} "
+      "components={}",
+      static_cast<int>(reshape.status), reshape.baseLayerBitDepth,
+      reshape.enhancementLayerBitDepth, reshape.outputBitDepth,
+      reshape.coefficientLog2Denominator, reshape.residualDisabled,
+      reshape.mappingColorSpace, reshape.mappingChromaFormat, reshape.horizontalPartitions,
+      reshape.verticalPartitions, reshape.hasNlq, reshape.hasNlq ? 2 : 0,
+      reshape.components.size());
+  bool emitReshape{false};
+  {
+    std::unique_lock lock(m_statelock);
+    const std::string signature = reshape.status == KODI::VIDEO::DolbyVisionReshapeStatus::ABSENT
+                                      ? "ABSENT"
+                                      : reshapeSignature;
+    const bool hadPreviousReshape = !m_lastDolbyVisionReshapeDiagnostic.empty() &&
+                                    m_lastDolbyVisionReshapeDiagnostic != "ABSENT";
+    if (signature != m_lastDolbyVisionReshapeDiagnostic)
+    {
+      m_lastDolbyVisionReshapeDiagnostic = signature;
+      emitReshape = source.dolbyVision.has_value() ||
+                    (signature == "ABSENT" && hadPreviousReshape);
+    }
+  }
+  if (emitReshape)
+    CLog::LogF(LOGINFO, "DVRESHAPE {} {}", provenance,
+               reshape.status == KODI::VIDEO::DolbyVisionReshapeStatus::ABSENT
+                   ? "status=ABSENT"
+                   : reshapeSignature);
+
+  if (realization && realization->dolbyExecution)
+  {
+    const auto& execution = *realization->dolbyExecution;
+    const auto executionSignature = StringUtils::Format(
+        "doviDescriptionAttached={} blResourceAttached={} elResourceAttached={} nlqActive={} "
+        "colorSystem={} renderSubmitted={}",
+        execution.doviDescriptionAttached, execution.baseResourceAttached,
+        execution.enhancementResourceAttached, execution.nlqActive,
+        execution.doviDescriptionAttached ? "DOLBYVISION" : "UNKNOWN",
+        execution.renderSubmitted);
+    bool emitExecution{false};
+    {
+      std::unique_lock lock(m_statelock);
+      if (executionSignature != m_lastDolbyVisionExecutionDiagnostic)
+      {
+        m_lastDolbyVisionExecutionDiagnostic = executionSignature;
+        emitExecution = true;
+      }
+    }
+    if (emitExecution)
+      CLog::LogF(LOGINFO, "DVEXEC {} {}", provenance, executionSignature);
+  }
+
+  bool hadEnhancementDiagnostic{false};
+  {
+    std::unique_lock lock(m_statelock);
+    hadEnhancementDiagnostic = !m_lastDolbyVisionEnhancementDiagnostic.empty();
+  }
+  if (source.dolbyVision || hadEnhancementDiagnostic)
+  {
+    const bool configEl = source.dolbyVision && source.dolbyVision->enhancementLayerPresent;
+    const bool importedEl = realization && realization->enhancementImportedRepresentation.has_value();
+    const auto enhancementSignature = StringUtils::Format(
+        "configEL={} associatedEL={} decodedEL={} importedEL={} attachedEL={} contributor={}", configEl,
+        importedEl, importedEl, importedEl,
+        realization && realization->dolbyExecution
+            ? realization->dolbyExecution->enhancementResourceAttached
+            : false,
+        realization && realization->enhancementImportedRepresentation
+            ? StringUtils::Format("{}:{}",
+                                  realization->enhancementImportedRepresentation->contributor.packetSequence,
+                                  realization->enhancementImportedRepresentation->contributor.timelineGeneration)
+            : "UNKNOWN");
+    bool emitEnhancement{false};
+    {
+      std::unique_lock lock(m_statelock);
+      if (enhancementSignature != m_lastDolbyVisionEnhancementDiagnostic)
+      {
+        m_lastDolbyVisionEnhancementDiagnostic = enhancementSignature;
+        emitEnhancement = true;
+      }
+    }
+    if (emitEnhancement)
+    {
+      CLog::LogF(LOGINFO, "DVEL {} {}", provenance, enhancementSignature);
+      if (importedEl)
+      {
+        const auto& imported = realization->enhancementImportedRepresentation->representation;
+        CLog::LogF(LOGINFO, "DVEL {} importedLayout={} size={}x{} depth={}:{}:{} planes={}",
+                   provenance, static_cast<int>(imported.sourceLayoutKind), imported.decodedWidth,
+                   imported.decodedHeight, imported.sampleDepth, imported.storageDepth,
+                   imported.bitShift, imported.planes.size());
+      }
+    }
+  }
+
   static_cast<void>(m_runtimeQualificationProbe.Observe(presentation, evidence));
 }
 
@@ -5692,7 +5855,7 @@ bool CRenderManager::HandleRendererFrameRealizationResult(
     evidence.event = "render-success";
     evidence.outcome = KODI::VIDEO::VideoRuntimeQualificationOutcome::PASS;
     evidence.renderQualified = true;
-    ObserveVideoRuntimeQualification(GetVideoPresentationInfo(), std::move(evidence));
+    ObserveVideoRuntimeQualification(GetVideoPresentationInfo(), std::move(evidence), &result);
     return true;
   }
 
@@ -5799,7 +5962,7 @@ bool CRenderManager::HandleRendererFrameRealizationResult(
   evidence.event = "render-failure";
   evidence.outcome = KODI::VIDEO::VideoRuntimeQualificationOutcome::FAIL;
   evidence.failure = "pre_gpu_reason_" + std::to_string(static_cast<int>(result.reason));
-  ObserveVideoRuntimeQualification(failureInfo, std::move(evidence));
+  ObserveVideoRuntimeQualification(failureInfo, std::move(evidence), &result);
   return true;
 }
 
