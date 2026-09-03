@@ -1955,7 +1955,6 @@ std::string URIUtils::SanitiseUrlEncoding(std::string_view path)
   constexpr auto is_hex = [](char c) noexcept
   { return ('0' <= c && c <= '9') || ('a' <= c && c <= 'f') || ('A' <= c && c <= 'F'); };
 
-  std::string out{path.substr(0, protocolEnd)};
   for (auto it = path.begin() + static_cast<long long>(protocolEnd);
        it != path.begin() + static_cast<long long>(hostEnd); ++it)
   {
