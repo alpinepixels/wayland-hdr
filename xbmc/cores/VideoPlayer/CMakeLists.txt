@@ -37,6 +37,7 @@ set(SOURCES AudioSinkAE.cpp
             VideoPlayerSubtitle.cpp
             VideoPlayerTeletext.cpp
             VideoPlayerVideo.cpp
+            VideoRuntimeQualification.cpp
             VideoReferenceClock.cpp)
 
 set(HEADERS AudioSinkAE.h
@@ -83,6 +84,7 @@ set(HEADERS AudioSinkAE.h
             VideoPlayerSubtitle.h
             VideoPlayerTeletext.h
             VideoPlayerVideo.h
+            VideoRuntimeQualification.h
             VideoReferenceClock.h
             Interface/StreamInfo.h
             Interface/DemuxPacket.h

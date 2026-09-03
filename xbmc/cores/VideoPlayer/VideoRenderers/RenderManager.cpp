@@ -810,6 +810,12 @@ KODI::VIDEO::VideoPresentationInfo CRenderManager::GetVideoPresentationInfo() co
   return info;
 }
 
+void CRenderManager::PublishVideoRuntimeQualification(
+    const KODI::VIDEO::VideoRuntimeQualificationEvidence& evidence)
+{
+  static_cast<void>(m_runtimeQualificationProbe.Observe(GetVideoPresentationInfo(), evidence));
+}
+
 void CRenderManager::SetVideoSettings(const CVideoSettings& settings)
 {
   std::unique_lock lock(m_statelock);

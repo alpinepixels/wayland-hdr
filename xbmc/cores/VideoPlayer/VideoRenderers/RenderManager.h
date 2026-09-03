@@ -10,6 +10,7 @@
 
 #include "cores/VideoPlayer/VideoSettingsPlaybackState.h"
 #include "cores/VideoPlayer/VideoPresentationInfo.h"
+#include "cores/VideoPlayer/VideoRuntimeQualification.h"
 
 #include "DVDClock.h"
 #include "DebugRenderer.h"
@@ -334,6 +335,8 @@ public:
   [[nodiscard]] KODI::VIDEO::VideoSettingsPlaybackState
   GetVideoSettingsPlaybackState() const;
   [[nodiscard]] KODI::VIDEO::VideoPresentationInfo GetVideoPresentationInfo() const;
+  void PublishVideoRuntimeQualification(
+      const KODI::VIDEO::VideoRuntimeQualificationEvidence& evidence);
 
   int GetSkippedFrames() { return m_QueueSkip; }
 
@@ -941,6 +944,7 @@ protected:
       m_outputImageDescriptionPreparationPlatform;
   KODI::VIDEO::CurrentOutputAuthorizationMailbox m_outputAuthorizationMailbox;
   KODI::VIDEO::VideoOutputShadowObserver m_outputShadowObserver;
+  mutable KODI::VIDEO::VideoRuntimeQualificationProbe m_runtimeQualificationProbe;
   // Lock order is m_presentlock -> m_outputShadowMutex. The shadow drain takes only
   // m_outputShadowMutex and must never acquire m_presentlock.
   std::mutex m_outputShadowMutex;

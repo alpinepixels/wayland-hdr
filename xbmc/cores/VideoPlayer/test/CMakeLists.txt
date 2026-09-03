@@ -17,6 +17,7 @@ set(SOURCES TestAudioFrameAdmission.cpp
             TestPresentationCadenceTrace.cpp
             TestPresentationTimingSnapshot.cpp
             TestVideoPresentationInfo.cpp
+            TestVideoRuntimeQualification.cpp
             TestVideoScaleRelationship.cpp
             TestVideoSettingsCapabilities.cpp
             TestQualifiedLayeredSourceInputs.cpp
