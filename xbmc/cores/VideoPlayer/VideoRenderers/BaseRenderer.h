@@ -375,6 +375,19 @@ enum class RendererFrameRealizationFailureReason
   DIAGNOSTIC_RENDER_SUPPRESSED,
 };
 
+struct RendererPresentationDrawObservation
+{
+  VideoPictureIdentity identity;
+  RenderFrameHandle handle;
+  uint64_t rendererExecutionGeneration{0};
+
+  [[nodiscard]] bool IsValid() const noexcept
+  {
+    return identity.IsPresentationAdmissible() && handle.HasGeneration() &&
+           rendererExecutionGeneration != 0;
+  }
+};
+
 // Backend-neutral reason why this candidate realization route failed.
 //
 // This is deliberately not decoded-image semantic authority. Failure of a
@@ -432,6 +445,7 @@ struct RendererFrameRealizationResult
   std::optional<KODI::VIDEO::VideoImportedRepresentationObservation>
       importedRepresentation;
   std::optional<KODI::VIDEO::VideoRenderTargetFormat> processingTarget;
+  std::optional<RendererPresentationDrawObservation> presentationDraw;
   std::optional<RendererDolbyEnhancementObservation>
       enhancementImportedRepresentation;
   std::optional<RendererDolbyExecutionObservation> dolbyExecution;
@@ -459,6 +473,16 @@ struct RendererFrameRealizationResult
            importedRepresentation->identity.timelineGeneration == identity.timelineGeneration &&
            importedRepresentation->handle == handle &&
            importedRepresentation->rendererExecutionGeneration == rendererExecutionGeneration;
+  }
+
+  [[nodiscard]] bool HasPresentationDraw() const noexcept
+  {
+    return presentationDraw && presentationDraw->IsValid() &&
+           presentationDraw->identity.epoch == identity.epoch &&
+           presentationDraw->identity.sequence == identity.sequence &&
+           presentationDraw->identity.timelineGeneration == identity.timelineGeneration &&
+           presentationDraw->handle == handle &&
+           presentationDraw->rendererExecutionGeneration == rendererExecutionGeneration;
   }
 
   static RendererFrameRealizationResult ImportedRepresentationPublished(

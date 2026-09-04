@@ -337,6 +337,8 @@ public:
   [[nodiscard]] KODI::VIDEO::VideoPresentationInfo GetVideoPresentationInfo() const;
   void PublishVideoRuntimeQualification(
       const KODI::VIDEO::VideoRuntimeQualificationEvidence& evidence);
+  void ObserveQualifiedWaylandCommit(
+      const KODI::VIDEO::QualifiedWaylandCommitSnapshot& commit);
 
   int GetSkippedFrames() { return m_QueueSkip; }
 
@@ -1232,6 +1234,8 @@ protected:
 
   bool HandleRendererFrameRealizationResult(
       const RendererFrameRealizationResult& result);
+  void StageQualifiedVideoDraw(const RendererFrameRealizationResult& result,
+                               const PresentationFrame& frame);
   bool CancelSubmission(const PresentationFrame& frame);
   std::optional<PresentationReservation> ReservePresentationLocked(
       const VideoPictureIdentity& identity);

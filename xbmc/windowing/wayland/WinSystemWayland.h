@@ -166,6 +166,8 @@ protected:
       std::optional<KODI::VIDEO::GuiCompositeResourceIdentity> resource = std::nullopt);
   [[nodiscard]] std::optional<KODI::VIDEO::GuiCompositeParticipantSnapshot>
   GetGuiCompositeParticipantSnapshot() const;
+  [[nodiscard]] std::optional<WaylandAuthoritativeActiveOutputSnapshot>
+  GetActiveOutputSnapshot() const;
   [[nodiscard]] KODI::VIDEO::GuiCompositeParticipantStatus CompleteGuiCompositeRetirement(
       const KODI::VIDEO::GuiCompositeResourceIdentity& resource,
       KODI::VIDEO::GuiCompositeRetirementCompletion completion);

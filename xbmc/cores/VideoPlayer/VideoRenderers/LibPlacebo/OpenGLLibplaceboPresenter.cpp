@@ -410,7 +410,7 @@ LibplaceboPresentationResult COpenGLLibplaceboPresenter::Present(
     LogCadencePresenterNoDraw(
         request, KODI::VIDEO::PresentationCadenceNoDrawReason::PRESENTER_SUBMISSION_DECLINED);
   }
-  return {request.work, submit, std::nullopt, reservation.use};
+  return {request.work, submit, std::nullopt, reservation.use, issued};
 }
 
 bool COpenGLLibplaceboPresenter::EnsureDrawResources()

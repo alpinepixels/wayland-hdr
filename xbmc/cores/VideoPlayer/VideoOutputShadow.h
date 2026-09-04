@@ -50,6 +50,62 @@ struct CurrentOutputAuthorizationCommand
   [[nodiscard]] bool RequiresGuiParticipant() const { return guiPreparation.has_value(); }
 };
 
+// A one-shot bridge from an exact renderer draw to the next physical present.
+// It carries the already-issued output command; it does not create a second
+// output or frame authority.
+struct QualifiedVideoDrawToken
+{
+  VideoPictureIdentity identity;
+  RenderFrameHandle handle;
+  uint64_t rendererExecutionGeneration{0};
+  CurrentOutputAuthorizationCommand outputCommand;
+
+  [[nodiscard]] bool IsValid() const
+  {
+    return identity.IsPresentationAdmissible() && handle.HasGeneration() &&
+           rendererExecutionGeneration != 0 && outputCommand.IsTransportValid() &&
+           outputCommand.authorization.identity.epoch == identity.epoch &&
+           outputCommand.authorization.identity.sequence == identity.sequence &&
+           outputCommand.authorization.identity.timelineGeneration == identity.timelineGeneration &&
+           outputCommand.authorization.handle == handle &&
+           outputCommand.authorization.rendererGeneration == rendererExecutionGeneration;
+  }
+
+  bool operator==(const QualifiedVideoDrawToken& other) const
+  {
+    return identity.epoch == other.identity.epoch && identity.sequence == other.identity.sequence &&
+           identity.timelineGeneration == other.identity.timelineGeneration && handle == other.handle &&
+           rendererExecutionGeneration == other.rendererExecutionGeneration &&
+           outputCommand.mailboxGeneration == other.outputCommand.mailboxGeneration &&
+           outputCommand.qualificationGeneration == other.outputCommand.qualificationGeneration;
+  }
+
+  bool operator!=(const QualifiedVideoDrawToken& other) const { return !(*this == other); }
+};
+
+struct QualifiedWaylandCommitSnapshot
+{
+  uint64_t publicationGeneration{0};
+  VideoPictureIdentity identity;
+  RenderFrameHandle handle;
+  uint64_t rendererExecutionGeneration{0};
+  CurrentOutputAuthorizationCommand outputCommand;
+  uint64_t surfacePublicationGeneration{0};
+
+  [[nodiscard]] bool IsValid() const
+  {
+    return publicationGeneration != 0 && identity.IsPresentationAdmissible() &&
+           handle.HasGeneration() && rendererExecutionGeneration != 0 &&
+           outputCommand.IsTransportValid() &&
+           outputCommand.authorization.identity.epoch == identity.epoch &&
+           outputCommand.authorization.identity.sequence == identity.sequence &&
+           outputCommand.authorization.identity.timelineGeneration == identity.timelineGeneration &&
+           outputCommand.authorization.handle == handle &&
+           outputCommand.authorization.rendererGeneration == rendererExecutionGeneration &&
+           surfacePublicationGeneration != 0;
+  }
+};
+
 enum class CurrentOutputAuthorizationCommandDeliveryStatus
 {
   ACCEPTED,

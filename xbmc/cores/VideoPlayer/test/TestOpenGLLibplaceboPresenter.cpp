@@ -252,6 +252,7 @@ TEST(OpenGLLibplaceboPresenterTest, SubmittedPresentationRetainsCurrentUntilRepl
   COpenGLLibplaceboPresenter presenter{presenterCoordinator, backend, completion, {Unwrap, Draw}};
   const auto present = presenter.Present(request);
   ASSERT_EQ(present.status, LibplaceboOperationStatus::SUCCESS);
+  EXPECT_TRUE(present.drawIssued);
   ASSERT_TRUE(present.use);
   EXPECT_TRUE(present.use->IsValid());
   EXPECT_TRUE(g_drawIssued);
@@ -419,11 +420,15 @@ TEST(OpenGLLibplaceboPresenterTest, StableRedrawCanOverlapEarlierPresenterRead)
   CompletionProvider completion;
   COpenGLLibplaceboPresenter presenter{coordinator, backend, completion, {Unwrap, Draw}};
 
-  ASSERT_EQ(presenter.Present(request).status, LibplaceboOperationStatus::SUCCESS);
+  const auto first = presenter.Present(request);
+  ASSERT_EQ(first.status, LibplaceboOperationStatus::SUCCESS);
+  EXPECT_TRUE(first.drawIssued);
   EXPECT_EQ(target.target->PendingPresenterUseCount(), 1U);
 
   request.useKind = LibplaceboPresentationUseKind::STABLE_REDRAW;
-  EXPECT_EQ(presenter.Present(request).status, LibplaceboOperationStatus::SUCCESS);
+  const auto stable = presenter.Present(request);
+  EXPECT_EQ(stable.status, LibplaceboOperationStatus::SUCCESS);
+  EXPECT_TRUE(stable.drawIssued);
   EXPECT_EQ(target.target->PendingPresenterUseCount(), 2U);
   EXPECT_TRUE(target.target->CurrentContent()->IsPresentable());
 }

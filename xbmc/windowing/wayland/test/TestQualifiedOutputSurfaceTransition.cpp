@@ -121,6 +121,80 @@ TEST(TestQualifiedOutputSurfaceTransition,
   EXPECT_FALSE(AllowsQualifiedVideoPresentation(OutputPresentationAdmission::GUI_CONTROL));
 }
 
+TEST(TestQualifiedOutputSurfaceTransition, QualifiedVideoCandidateRequiresEveryExactObservation)
+{
+  const auto accepted = QualifiedOutputSurfaceTransitionStatus::ACCEPTED;
+  const auto allValid = [&]
+  {
+    return IsQualifiedVideoPresentCandidate(true, OutputPresentationAdmission::VIDEO_AND_GUI,
+                                            true, accepted, true, true, true);
+  };
+
+  EXPECT_TRUE(allValid());
+  EXPECT_FALSE(IsQualifiedVideoPresentCandidate(false, OutputPresentationAdmission::VIDEO_AND_GUI,
+                                                true, accepted, true, true, true));
+  EXPECT_FALSE(IsQualifiedVideoPresentCandidate(true, OutputPresentationAdmission::GUI_CONTROL,
+                                                true, accepted, true, true, true));
+  EXPECT_FALSE(IsQualifiedVideoPresentCandidate(true, OutputPresentationAdmission::VIDEO_AND_GUI,
+                                                false, accepted, true, true, true));
+  EXPECT_FALSE(IsQualifiedVideoPresentCandidate(
+      true, OutputPresentationAdmission::VIDEO_AND_GUI, true,
+      QualifiedOutputSurfaceTransitionStatus::REJECTED, true, true, true));
+  EXPECT_FALSE(IsQualifiedVideoPresentCandidate(true, OutputPresentationAdmission::VIDEO_AND_GUI,
+                                                true, accepted, false, true, true));
+  EXPECT_FALSE(IsQualifiedVideoPresentCandidate(true, OutputPresentationAdmission::VIDEO_AND_GUI,
+                                                true, accepted, true, false, true));
+  EXPECT_FALSE(IsQualifiedVideoPresentCandidate(true, OutputPresentationAdmission::VIDEO_AND_GUI,
+                                                true, accepted, true, true, false));
+}
+
+TEST(TestQualifiedOutputSurfaceTransition, QualifiedVideoCandidateRequiresVideoAdmission)
+{
+  EXPECT_FALSE(IsQualifiedVideoPresentCandidate(true, OutputPresentationAdmission::NONE, true,
+                                                QualifiedOutputSurfaceTransitionStatus::ACCEPTED,
+                                                true, true, true));
+}
+
+TEST(TestQualifiedOutputSurfaceTransition, QualifiedVideoCandidateAcceptsAdoptedOrAbsentLifetime)
+{
+  EXPECT_TRUE(IsQualifiedVideoPresentCandidate(true, OutputPresentationAdmission::VIDEO_AND_GUI,
+                                               true,
+                                               QualifiedOutputSurfaceTransitionStatus::ACCEPTED,
+                                               true, true, true));
+  EXPECT_FALSE(IsQualifiedVideoPresentCandidate(true, OutputPresentationAdmission::VIDEO_AND_GUI,
+                                                true,
+                                                QualifiedOutputSurfaceTransitionStatus::ACCEPTED,
+                                                false, true, true));
+}
+
+TEST(TestQualifiedOutputSurfaceTransition, ExactOutputCommandComparisonRejectsMaterialChanges)
+{
+  const auto command = Command(OutputEncoding::PQ_BT2020, VideoOutputMode::HDR_PQ, 31, 41);
+  EXPECT_TRUE(HasSameQualifiedOutputCommand(command, command));
+
+  auto changed = command;
+  changed.mailboxGeneration++;
+  EXPECT_FALSE(HasSameQualifiedOutputCommand(command, changed));
+  changed = command;
+  changed.qualificationGeneration++;
+  EXPECT_FALSE(HasSameQualifiedOutputCommand(command, changed));
+  changed = command;
+  changed.authorization.identity.sequence++;
+  EXPECT_FALSE(HasSameQualifiedOutputCommand(command, changed));
+  changed = command;
+  changed.authorization.handle.generation++;
+  EXPECT_FALSE(HasSameQualifiedOutputCommand(command, changed));
+  changed = command;
+  changed.authorization.rendererGeneration++;
+  EXPECT_FALSE(HasSameQualifiedOutputCommand(command, changed));
+  changed = command;
+  changed.authorization.owner = OutputAuthorizationOwner::SYSTEM_NEUTRAL;
+  EXPECT_FALSE(HasSameQualifiedOutputCommand(command, changed));
+  changed = command;
+  changed.policy.desiredOutput.mode = VideoOutputMode::HDR_HLG;
+  EXPECT_FALSE(HasSameQualifiedOutputCommand(command, changed));
+}
+
 TEST(TestQualifiedOutputSurfaceTransition,
      ReplacementAwaitingExactSuccessorRejectsAllPhysicalPresentation)
 {

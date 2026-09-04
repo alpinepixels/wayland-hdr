@@ -73,6 +73,12 @@ public:
   [[nodiscard]] WaylandEglSurfaceCapabilityPublication GetEglSurfaceCapabilities() const;
   [[nodiscard]] KODI::VIDEO::OutputSurfacePreparationProducerSnapshot
   GetOutputPreparationSurfaceSnapshot() const override;
+  [[nodiscard]] std::optional<WaylandAuthoritativeActiveOutputSnapshot>
+  GetQualifiedActiveOutputSnapshot() const;
+  [[nodiscard]] bool StageQualifiedVideoDrawForNextPresent(
+      const KODI::VIDEO::QualifiedVideoDrawToken& token) override;
+  KODI::CSignalRegistration RegisterOnQualifiedWaylandCommit(
+      const QualifiedWaylandCommitHandler& handler) override;
   [[nodiscard]] static std::optional<uint8_t>
   ResolveOutputPreparationSurfaceChannelDepth(
       const std::function<bool(EGLint attribute, EGLint& value)>& query);
@@ -145,6 +151,9 @@ private:
   std::mutex m_videoOutputSurfaceMutex;
   std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommand>
       m_lastQualifiedSurfaceCommand;
+  std::optional<KODI::VIDEO::QualifiedVideoDrawToken> m_pendingQualifiedVideoDraw;
+  uint64_t m_qualifiedWaylandCommitGeneration{0};
+  CSignalHandlerList<QualifiedWaylandCommitHandler> m_qualifiedWaylandCommitHandlers;
   // Set only after a destructive replacement has published an AVAILABLE
   // surface lifetime. The reissued command must adopt this exact record; it
   // may not infer physical authority from matching PQ/HLG encoding alone.

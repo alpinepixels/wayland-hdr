@@ -285,6 +285,13 @@ public:
   bool IsHDRDisplay() const;
   DisplayCapabilityQuery QueryDisplayCapabilities() const;
   WaylandColorCapabilityPublication GetColorCapabilityPublication() const;
+  [[nodiscard]] std::optional<WaylandAuthoritativeActiveOutputSnapshot>
+  GetActiveOutputSnapshot() const
+  {
+    return m_activeOutputTransactionCoordinator
+               ? m_activeOutputTransactionCoordinator->GetSnapshot()
+               : std::nullopt;
+  }
   [[nodiscard]] std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget>
   GetPreparingResourceAuthorityTarget() const;
   [[nodiscard]] std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget>

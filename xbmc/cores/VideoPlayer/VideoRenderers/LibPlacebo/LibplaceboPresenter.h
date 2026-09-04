@@ -123,13 +123,19 @@ struct LibplaceboPresentationResult
   LibplaceboOperationStatus status{LibplaceboOperationStatus::BACKEND_ERROR};
   std::optional<RendererCompletionToken> completion;
   std::optional<RendererPresentationUseIdentity> use;
+  bool drawIssued{false};
 
   LibplaceboPresentationResult() = default;
   LibplaceboPresentationResult(RendererWorkIdentity work_,
                                LibplaceboOperationStatus status_,
                                std::optional<RendererCompletionToken> completion_ = std::nullopt,
-                               std::optional<RendererPresentationUseIdentity> use_ = std::nullopt)
-    : work(work_), status(status_), completion(std::move(completion_)), use(std::move(use_))
+                               std::optional<RendererPresentationUseIdentity> use_ = std::nullopt,
+                               bool drawIssued_ = false)
+    : work(work_),
+      status(status_),
+      completion(std::move(completion_)),
+      use(std::move(use_)),
+      drawIssued(drawIssued_)
   {
   }
 };

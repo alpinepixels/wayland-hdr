@@ -128,3 +128,25 @@ TEST(TestVideoRuntimeQualification, GenerationChangeCreatesFreshObservation)
   ASSERT_TRUE(probe.Observe(next, evidence));
   EXPECT_EQ(probe.Records().size(), 2U);
 }
+
+TEST(TestVideoRuntimeQualification, QualifiedWaylandCommitPreservesStageAndUnknownPhysicalLink)
+{
+  VideoRuntimeQualificationProbe probe;
+  VideoRuntimeQualificationEvidence evidence;
+  evidence.renderQualified = true;
+  evidence.outcome = VideoRuntimeQualificationOutcome::PASS;
+  evidence.processingTarget = "RGBA16_FLOAT_OR_BETTER";
+  evidence.eglChannelDepth = "10";
+  evidence.eglSurfaceGeneration = "17";
+  evidence.waylandCommitted = "COMMITTED";
+  evidence.waylandGeneration = "3";
+
+  const auto record = probe.Observe(MakePresentation(), evidence);
+  ASSERT_TRUE(record);
+  EXPECT_EQ(record->stage, VideoRuntimeQualificationStage::RENDER_QUALIFIED);
+  EXPECT_EQ(record->evidence.waylandCommitted, "COMMITTED");
+  EXPECT_EQ(record->evidence.waylandGeneration, "3");
+  EXPECT_NE(record->Serialize().find("wayland=COMMITTED"), std::string::npos);
+  EXPECT_NE(record->Serialize().find("wayland_generation=3"), std::string::npos);
+  EXPECT_NE(record->Serialize().find("physical_depth=UNKNOWN_NOT_OBSERVABLE"), std::string::npos);
+}

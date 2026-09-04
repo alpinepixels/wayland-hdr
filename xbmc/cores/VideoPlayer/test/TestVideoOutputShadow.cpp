@@ -107,6 +107,37 @@ TEST(TestVideoOutputShadow, MailboxQualifiesCommandsAndInvalidatesUndrainedWork)
   EXPECT_FALSE(observer.Coordinator().GetActive());
 }
 
+TEST(TestVideoOutputShadow, QualifiedVideoDrawTokenPreservesExactCurrentTuple)
+{
+  auto command = Command(4, OutputEncoding::PQ_BT2020);
+  command.mailboxGeneration = 7;
+  command.qualificationGeneration = 8;
+
+  QualifiedVideoDrawToken token{command.authorization.identity, command.authorization.handle,
+                               command.authorization.rendererGeneration, command};
+  ASSERT_TRUE(token.IsValid());
+
+  auto stale = token;
+  stale.handle.generation++;
+  EXPECT_FALSE(stale.IsValid());
+  stale = token;
+  stale.identity.sequence++;
+  EXPECT_FALSE(stale.IsValid());
+}
+
+TEST(TestVideoOutputShadow, QualifiedWaylandCommitRequiresPhysicalSurfaceLifetime)
+{
+  auto command = Command(4, OutputEncoding::PQ_BT2020);
+  command.mailboxGeneration = 7;
+  command.qualificationGeneration = 8;
+  QualifiedWaylandCommitSnapshot commit{3, command.authorization.identity,
+                                        command.authorization.handle,
+                                        command.authorization.rendererGeneration, command, 12};
+  EXPECT_TRUE(commit.IsValid());
+  commit.surfacePublicationGeneration = 0;
+  EXPECT_FALSE(commit.IsValid());
+}
+
 TEST(TestVideoOutputShadow, PublishedCommandIsImmutableCompleteTransport)
 {
   CurrentOutputAuthorizationMailbox mailbox;

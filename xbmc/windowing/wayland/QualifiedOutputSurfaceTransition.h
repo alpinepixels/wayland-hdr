@@ -132,6 +132,39 @@ enum class QualifiedOutputSurfaceAlreadyCurrentStatus
                                                right.outputSignal.staticMetadata);
 }
 
+[[nodiscard]] inline bool HasSameQualifiedOutputCommand(
+    const KODI::VIDEO::CurrentOutputAuthorizationCommand& left,
+    const KODI::VIDEO::CurrentOutputAuthorizationCommand& right)
+{
+  return left.mailboxGeneration == right.mailboxGeneration &&
+         left.qualificationGeneration == right.qualificationGeneration &&
+         HasSameQualifiedPhysicalAuthorization(left.authorization, right.authorization) &&
+         left.policy.rendererGeneration == right.policy.rendererGeneration &&
+         left.policy.displayGeneration == right.policy.displayGeneration &&
+         left.policy.settingsGeneration == right.policy.settingsGeneration &&
+         left.policy.execution == right.policy.execution &&
+         left.policy.safeFallbackExecution == right.policy.safeFallbackExecution &&
+         HasSameQualifiedPhysicalOutput(left.policy.desiredOutput, right.policy.desiredOutput);
+}
+
+// This is the complete pre-swap admission predicate for a qualified video
+// draw.  The inputs are observations already validated by their respective
+// authorities; this helper only combines them and creates no new authority.
+[[nodiscard]] constexpr bool IsQualifiedVideoPresentCandidate(
+    bool hasExactDrawToken,
+    OutputPresentationAdmission admission,
+    bool activeOutputMatches,
+    QualifiedOutputSurfaceTransitionStatus surfaceTransition,
+    bool replacementLifetimeAccepted,
+    bool surfaceIsAvailable,
+    bool outputCommandMatches)
+{
+  return hasExactDrawToken && admission == OutputPresentationAdmission::VIDEO_AND_GUI &&
+         activeOutputMatches &&
+         surfaceTransition == QualifiedOutputSurfaceTransitionStatus::ACCEPTED &&
+         replacementLifetimeAccepted && surfaceIsAvailable && outputCommandMatches;
+}
+
 // This validates the successor's physical adoption only. Preparation,
 // image-description attachment, and active-output commit remain separate
 // exact stages. There is no encoding-only shortcut: the successor must retain

@@ -1012,7 +1012,7 @@ StandaloneTargetSelection SelectStandaloneTarget(
   return {reservation.target, reservation, std::nullopt};
 }
 
-KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus RedrawStablePresentation(
+KODI::VIDEO::LIBPLACEBO::LibplaceboPresentationResult RedrawStablePresentation(
     CRendererLibplacebo::StandaloneGraph& graph,
     const LibplaceboBackendSnapshot& backend,
     const RendererPresentationAuthorization& authorization,
@@ -1023,15 +1023,15 @@ KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus RedrawStablePresentation(
   if (!graph.stablePresentation || !graph.isolatedTargets || !graph.presenter ||
       !graph.presentationLayoutOwner)
   {
-    return KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::INVALID_REQUEST;
+    return {{}, KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::INVALID_REQUEST};
   }
   const auto& stable = graph.stablePresentation->Current();
   if (!stable || !stable->IsStructurallyValid())
-    return KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::RETRY_LATER;
+    return {{}, KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::RETRY_LATER};
   if (layout.surface != stable->surface)
-    return KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::STALE_SURFACE;
+    return {stable->work, KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::STALE_SURFACE};
   if (!validator.IsCurrent(layout.authorization))
-    return KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::PRESENTATION_REVOKED;
+    return {stable->work, KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::PRESENTATION_REVOKED};
 
   auto* target = graph.isolatedTargets->Find(stable->work);
   const auto physical = graph.isolatedTargets->Physical(stable->work);
@@ -1039,13 +1039,13 @@ KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus RedrawStablePresentation(
       target->CurrentContent()->identity != stable->content ||
       !SamePresentation(target->CurrentContent()->presentation, stable->presentation))
   {
-    return KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::STALE_TARGET;
+    return {stable->work, KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::STALE_TARGET};
   }
   auto targetBorrow = target->Borrow();
   const auto executionLease =
       graph.backend->AcquireExecutionLease(backend.executionContext, backend.executionDomain);
   if (!targetBorrow || !executionLease.IsAccepted())
-    return KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::RETRY_LATER;
+    return {stable->work, KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::RETRY_LATER};
 
   KODI::VIDEO::LIBPLACEBO::LibplaceboPresentationRequest request{
       stable->work, target->Descriptor().identity, backend.executionDomain, stable->presentation,
@@ -1058,7 +1058,7 @@ KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus RedrawStablePresentation(
   const auto result = graph.presenter->Present(request);
   if (result.status == KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::SUCCESS)
     graph.isolatedTargets->MarkPresentationUse(stable->work);
-  return result.status;
+  return result;
 }
 
 bool PromoteStablePresentation(CRendererLibplacebo::StandaloneGraph& graph,
@@ -3507,11 +3507,17 @@ RendererFrameRealizationResult CRendererLibplacebo::RenderUpdate(
     glInvocationState.RestoreBeforePresentation();
     const auto result = RedrawStablePresentation(*m_graph, backend, authorization, handle2,
                                                  *publishedLayout, presentationValidator);
-    if (result == KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::SUCCESS)
+    if (result.status == KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::SUCCESS)
+    {
+      if (result.drawIssued)
+        importedRepresentationPublication.presentationDraw =
+            RendererPresentationDrawObservation{authorization.identity, handle,
+                                                authorization.rendererExecutionGeneration};
       return true;
+    }
     CLog::LogF(LOGDEBUG,
                "STAGE5-PRESENTATION stable-redraw unavailable handle={} reason={} status={}",
-               handle.ToString(), reason, static_cast<int>(result));
+               handle.ToString(), reason, static_cast<int>(result.status));
     return false;
   };
 
@@ -3522,7 +3528,7 @@ RendererFrameRealizationResult CRendererLibplacebo::RenderUpdate(
       m_graph->stablePresentation->MatchesCurrent(authorization.identity, handle) &&
       redrawStable("CURRENT_ALREADY_STABLE"))
   {
-    return {};
+    return importedRepresentationPublication;
   }
 
   const auto transaction = PrepareAuthorizedPresentationTransaction(
@@ -3796,6 +3802,13 @@ RendererFrameRealizationResult CRendererLibplacebo::RenderUpdate(
                        : "PRESENTER_FAILURE"))
   {
     return {};
+  }
+  if (presented.status == KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::SUCCESS &&
+      presented.drawIssued)
+  {
+    importedRepresentationPublication.presentationDraw =
+        RendererPresentationDrawObservation{authorization.identity, handle,
+                                            authorization.rendererExecutionGeneration};
   }
   return importedRepresentationPublication;
 }

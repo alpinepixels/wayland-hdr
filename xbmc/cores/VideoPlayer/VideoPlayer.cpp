@@ -98,6 +98,7 @@ struct CVideoPlayer::PlatformAuthorityInvalidationRegistration
   };
 
   KODI::CSignalRegistration registration;
+  KODI::CSignalRegistration qualifiedWaylandCommitRegistration;
   std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget> preparingResourceOwner;
   std::optional<KODI::VIDEO::VideoAuthorityDeferredRegistrationToken>
       preparingResourceRegistration;
@@ -856,6 +857,10 @@ CVideoPlayer::CVideoPlayer(IPlayerCallback& callback)
         system->RegisterOnOutputAuthorityInvalidation(
             [this](CWinSystemBase::OutputAuthorityInvalidation event)
             { DispatchOutputAuthorityInvalidation(m_renderManager, event); });
+    m_platformAuthorityInvalidationRegistration->qualifiedWaylandCommitRegistration =
+        system->RegisterOnQualifiedWaylandCommit(
+            [this](const KODI::VIDEO::QualifiedWaylandCommitSnapshot& commit)
+            { m_renderManager.ObserveQualifiedWaylandCommit(commit); });
 
     auto preparingResourceOwner = system->GetPreparingResourceAuthorityTarget();
     if (preparingResourceOwner)

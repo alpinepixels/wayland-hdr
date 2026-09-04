@@ -367,6 +367,18 @@ public:
   {
     return {};
   }
+  using QualifiedWaylandCommitHandler =
+      std::function<void(const KODI::VIDEO::QualifiedWaylandCommitSnapshot&)>;
+  virtual KODI::CSignalRegistration RegisterOnQualifiedWaylandCommit(
+      const QualifiedWaylandCommitHandler& /*handler*/)
+  {
+    return {};
+  }
+  virtual bool StageQualifiedVideoDrawForNextPresent(
+      const KODI::VIDEO::QualifiedVideoDrawToken& /*token*/)
+  {
+    return false;
+  }
   static const char* SETTING_WINSYSTEM_IS_HDR_DISPLAY;
   virtual float GetGuiSdrPeakLuminance() const { return .0f; }
   virtual bool HasSystemSdrPeakLuminance() { return false; }

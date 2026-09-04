@@ -119,6 +119,41 @@ CWinSystemWaylandEGLContext::GetOutputPreparationSurfaceSnapshot() const
   return m_outputPreparationSurfaceOwner.GetSnapshot();
 }
 
+std::optional<WaylandAuthoritativeActiveOutputSnapshot>
+CWinSystemWaylandEGLContext::GetQualifiedActiveOutputSnapshot() const
+{
+  return GetActiveOutputSnapshot();
+}
+
+bool CWinSystemWaylandEGLContext::StageQualifiedVideoDrawForNextPresent(
+    const KODI::VIDEO::QualifiedVideoDrawToken& token)
+{
+  if (!token.IsValid())
+    return false;
+
+  std::scoped_lock lock(m_videoOutputSurfaceMutex);
+  if (m_outputPresentationAdmission.load(std::memory_order_acquire) !=
+          OutputPresentationAdmission::VIDEO_AND_GUI ||
+      !m_lastQualifiedSurfaceCommand ||
+      !HasSameQualifiedOutputCommand(token.outputCommand, *m_lastQualifiedSurfaceCommand))
+  {
+    return false;
+  }
+  if (m_pendingQualifiedVideoDraw &&
+      (*m_pendingQualifiedVideoDraw != token ||
+       !HasSameQualifiedOutputCommand(m_pendingQualifiedVideoDraw->outputCommand,
+                                      token.outputCommand)))
+    return false;
+  m_pendingQualifiedVideoDraw = token;
+  return true;
+}
+
+KODI::CSignalRegistration CWinSystemWaylandEGLContext::RegisterOnQualifiedWaylandCommit(
+    const QualifiedWaylandCommitHandler& handler)
+{
+  return m_qualifiedWaylandCommitHandlers.Register(handler);
+}
+
 bool CWinSystemWaylandEGLContext::BeginOutputPreparationSurfaceLifetime(
     KODI::VIDEO::OutputSurfaceEncoding encoding)
 {
@@ -363,6 +398,7 @@ bool CWinSystemWaylandEGLContext::DestroyWindow()
   if (!m_eglContext.DestroySurface())
     return false;
   static_cast<void>(m_outputPreparationSurfaceOwner.RetirePhysicalLifetime());
+  m_pendingQualifiedVideoDraw.reset();
   m_lastQualifiedSurfaceCommand.reset();
   m_qualifiedPhysicalSurfaceLifetime.reset();
   m_outputPresentationAdmission.store(OutputPresentationAdmission::NONE,
@@ -728,6 +764,7 @@ CWinSystemWaylandEGLContext::TransitionQualifiedOutputSurface(
   // record before the old EGL lifetime can change. A failed transaction cannot
   // later let a stale successor adopt an obsolete physical publication.
   m_qualifiedPhysicalSurfaceLifetime.reset();
+  m_pendingQualifiedVideoDraw.reset();
   const auto transition =
       RecreateVideoOutputSurface(*decision.requiredEncoding, "qualified-output-contract");
   if (transition == PhysicalSurfaceTransitionResult::FAILED_BEFORE_REPLACEMENT ||
@@ -802,12 +839,15 @@ void CWinSystemWaylandEGLContext::SetContextSize(CSizeInt size)
 
 void CWinSystemWaylandEGLContext::PresentFrame(bool rendered)
 {
+  std::optional<KODI::VIDEO::QualifiedWaylandCommitSnapshot> qualifiedCommit;
   {
     // The physical lock covers the EGL present operation itself. It must end
     // before FinishFramePresentation(), whose message pump can invoke the
     // SURFACE_REPLACEMENT handler and synchronously re-enter qualified
     // physical admission on this same thread.
     std::scoped_lock lock(m_videoOutputSurfaceMutex);
+    const auto qualifiedDraw = m_pendingQualifiedVideoDraw;
+    m_pendingQualifiedVideoDraw.reset();
     const auto admission = m_outputPresentationAdmission.load(std::memory_order_acquire);
     if (!AllowsPhysicalSurfacePresentation(admission, m_qualifiedPhysicalSurfaceLifetime))
     {
@@ -828,6 +868,39 @@ void CWinSystemWaylandEGLContext::PresentFrame(bool rendered)
 
       if (rendered)
       {
+        const auto surface = m_outputPreparationSurfaceOwner.GetSnapshot();
+        const auto surfaceQualification =
+            m_lastQualifiedSurfaceCommand
+                ? ClassifyQualifiedOutputSurfaceTransition(
+                      *m_lastQualifiedSurfaceCommand, surface, m_lastQualifiedSurfaceCommand)
+                : QualifiedOutputSurfaceTransitionDecision{};
+        const auto activeOutput = GetQualifiedActiveOutputSnapshot();
+        const bool activeOutputMatches =
+            activeOutput && activeOutput->IsValid() && m_lastQualifiedSurfaceCommand &&
+            HasSameQualifiedPhysicalAuthorization(
+                activeOutput->identity.authorization,
+                m_lastQualifiedSurfaceCommand->authorization) &&
+            ((surface.facts.encoding == KODI::VIDEO::OutputSurfaceEncoding::SDR &&
+              activeOutput->state == WaylandAuthoritativeActiveOutputState::SDR_UNSET_ACTIVE &&
+              activeOutput->identity.IsSdrUnset()) ||
+             (surface.facts.encoding != KODI::VIDEO::OutputSurfaceEncoding::SDR &&
+              activeOutput->state == WaylandAuthoritativeActiveOutputState::IMAGE_DESCRIPTION_ACTIVE &&
+              activeOutput->identity.IsImageDescription()));
+        const bool replacementLifetimeAccepted =
+            !m_qualifiedPhysicalSurfaceLifetime ||
+            (m_qualifiedPhysicalSurfaceLifetime->successorState ==
+                 QualifiedOutputSurfaceSuccessorState::ADOPTED &&
+             surface.publicationGeneration ==
+                 m_qualifiedPhysicalSurfaceLifetime->surfacePublicationGeneration);
+        const bool surfaceIsAvailable =
+            surface.IsValid() &&
+            surface.facts.availability == KODI::VIDEO::OutputPreparationAvailability::AVAILABLE;
+        const bool qualifiedCandidate = IsQualifiedVideoPresentCandidate(
+            qualifiedDraw && qualifiedDraw->IsValid(), admission, activeOutputMatches,
+            surfaceQualification.status, replacementLifetimeAccepted, surfaceIsAvailable,
+            qualifiedDraw && m_lastQualifiedSurfaceCommand &&
+                HasSameQualifiedOutputCommand(qualifiedDraw->outputCommand,
+                                              *m_lastQualifiedSurfaceCommand));
         if (KODI::VIDEO::CPresentationCadenceTrace::IsEnabled())
         {
           const auto cadence = KODI::VIDEO::CPresentationCadenceTrace::Snapshot();
@@ -870,6 +943,23 @@ void CWinSystemWaylandEGLContext::PresentFrame(bool rendered)
           throw std::runtime_error("eglSwapBuffers failed");
         }
         KODI::VIDEO::CPresentationCadenceTrace::FinishSwap();
+        if (qualifiedCandidate)
+        {
+          if (m_qualifiedWaylandCommitGeneration == std::numeric_limits<uint64_t>::max())
+          {
+            CLog::Log(LOGERROR, "WAYLAND EGL: qualified commit generation exhausted");
+          }
+          else
+          {
+            qualifiedCommit = {
+                ++m_qualifiedWaylandCommitGeneration,
+                qualifiedDraw->identity,
+                qualifiedDraw->handle,
+                qualifiedDraw->rendererExecutionGeneration,
+                qualifiedDraw->outputCommand,
+                surface.publicationGeneration};
+          }
+        }
         // eglSwapBuffers() (hopefully) calls commit on the surface and flushes
         // ... well mesa does anyway
       }
@@ -883,6 +973,9 @@ void CWinSystemWaylandEGLContext::PresentFrame(bool rendered)
       }
     }
   }
+
+  if (qualifiedCommit)
+    m_qualifiedWaylandCommitHandlers.Invoke(*qualifiedCommit);
 
   // This may dispatch arbitrary output-authority callbacks. In particular a
   // replacement successor re-enters TransitionQualifiedOutputSurface(), so no

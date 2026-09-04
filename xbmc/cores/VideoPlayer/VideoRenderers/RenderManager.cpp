@@ -34,6 +34,7 @@
 #include "windowing/GraphicContext.h"
 #include "windowing/GuiSdrPeakLuminance.h"
 #include "windowing/WinSystem.h"
+#include "windowing/wayland/QualifiedOutputSurfaceTransition.h"
 
 #include <algorithm>
 #include <limits>
@@ -897,6 +898,62 @@ void CRenderManager::PublishVideoRuntimeQualification(
 {
   auto scopedEvidence = evidence;
   ObserveVideoRuntimeQualification(GetVideoPresentationInfo(), std::move(scopedEvidence));
+}
+
+void CRenderManager::ObserveQualifiedWaylandCommit(
+    const KODI::VIDEO::QualifiedWaylandCommitSnapshot& commit)
+{
+  if (!commit.IsValid())
+    return;
+
+  {
+    std::unique_lock lock(m_presentlock);
+    if (m_current != commit.handle)
+      return;
+    const auto current = GetCurrentPresentation();
+    if (current.identity.epoch != commit.identity.epoch ||
+        current.identity.sequence != commit.identity.sequence ||
+        current.identity.timelineGeneration != commit.identity.timelineGeneration)
+      return;
+    const auto command = GetStableOutputAuthorizationCommandLocked();
+    const auto surface = m_outputPreparationCollector.StoredSurfacePreparation();
+    if (!command ||
+        !KODI::WINDOWING::WAYLAND::HasSameQualifiedOutputCommand(*command,
+                                                                  commit.outputCommand) ||
+        !surface || surface->availability != KODI::VIDEO::OutputPreparationAvailability::AVAILABLE ||
+        surface->publicationGeneration != commit.surfacePublicationGeneration ||
+        !m_outputAdapterPreparation || m_outputAdapterPreparation->surface.generation == 0)
+      return;
+  }
+
+  const auto presentation = GetVideoPresentationInfo();
+  if (!presentation.IsCurrent() || presentation.handle != commit.handle ||
+      presentation.identity.epoch != commit.identity.epoch ||
+      presentation.identity.sequence != commit.identity.sequence ||
+      presentation.identity.timelineGeneration != commit.identity.timelineGeneration ||
+      presentation.rendererCapabilities.rendererExecutionGeneration !=
+          commit.rendererExecutionGeneration)
+    return;
+
+  const auto& records = m_runtimeQualificationProbe.Records();
+  const auto previous = std::find_if(
+      records.crbegin(), records.crend(), [&](const auto& record)
+      {
+        return record.presentation.IsCurrent() && record.presentation.identity.epoch == commit.identity.epoch &&
+               record.presentation.identity.sequence == commit.identity.sequence &&
+               record.presentation.identity.timelineGeneration == commit.identity.timelineGeneration &&
+               record.presentation.handle == commit.handle &&
+               record.presentation.rendererCapabilities.rendererExecutionGeneration ==
+                   commit.rendererExecutionGeneration;
+      });
+  if (previous == records.crend())
+    return;
+
+  auto evidence = previous->evidence;
+  evidence.event = "wayland-commit";
+  evidence.waylandCommitted = "COMMITTED";
+  evidence.waylandGeneration = std::to_string(commit.publicationGeneration);
+  ObserveVideoRuntimeQualification(presentation, std::move(evidence));
 }
 
 void CRenderManager::ObserveVideoRuntimeQualification(
@@ -5707,8 +5764,6 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
     else
       PresentSingle(snapshot, clear, flags, alpha);
 
-    // Target producer availability is committed by RenderUpdate/Present*.
-    CollectOutputPreparationProducerSnapshotsAfterRender(snapshot.current);
   }
 
   // GUI_CONTROL deliberately blocks qualified video drawing, not the
@@ -6040,6 +6095,55 @@ bool CRenderManager::HandleRendererFrameRealizationResult(
   return true;
 }
 
+void CRenderManager::StageQualifiedVideoDraw(const RendererFrameRealizationResult& result,
+                                             const PresentationFrame& frame)
+{
+  if (!result.HasPresentationDraw())
+    return;
+
+  std::optional<KODI::VIDEO::QualifiedVideoDrawToken> token;
+  {
+    std::unique_lock lock(m_presentlock);
+    if (m_current != result.presentationDraw->handle ||
+        frame.identity.epoch != result.presentationDraw->identity.epoch ||
+        frame.identity.sequence != result.presentationDraw->identity.sequence ||
+        frame.identity.timelineGeneration != result.presentationDraw->identity.timelineGeneration)
+      return;
+
+    const auto command = BuildCurrentOutputAuthorizationCommandLocked(
+        frame, m_dvdClock.GetTimingSnapshot().timelineGeneration);
+    const auto surface = m_outputPreparationCollector.StoredSurfacePreparation();
+    if (!command || !command->IsTransportValid() ||
+        command->authorization.rendererGeneration !=
+            result.presentationDraw->rendererExecutionGeneration ||
+        !surface || surface->availability != KODI::VIDEO::OutputPreparationAvailability::AVAILABLE ||
+        surface->publicationGeneration == 0 || !m_outputAdapterPreparation ||
+        m_outputAdapterPreparation->surface.generation == 0 ||
+        m_outputPreparationSurfaceCollection.collectorQualificationGeneration !=
+            m_outputPreparationCollectorQualificationGeneration ||
+        m_outputPreparationSurfaceCollection.producerPublicationGeneration !=
+            surface->publicationGeneration ||
+        m_outputAdapterPreparation->surface.channelDepth != surface->channelDepth ||
+        m_outputAdapterPreparation->surface.encoding != surface->encoding ||
+        !surface->range || m_outputAdapterPreparation->surface.range != *surface->range ||
+        m_outputAdapterPreparation->surface.nativeHlg != surface->nativeHlg)
+      return;
+
+    token = KODI::VIDEO::QualifiedVideoDrawToken{result.presentationDraw->identity,
+                                                 result.presentationDraw->handle,
+                                                 result.presentationDraw->rendererExecutionGeneration,
+                                                 *command};
+  }
+
+  auto* winSystem = CServiceBroker::GetWinSystem();
+  if (!winSystem || !winSystem->StageQualifiedVideoDrawForNextPresent(*token))
+  {
+    CLog::LogF(LOGDEBUG, "FS8Q video draw token rejected identity={}:{}:{} handle={}",
+               token->identity.epoch, token->identity.sequence,
+               token->identity.timelineGeneration, token->handle.ToString());
+  }
+}
+
 /* simple present method */
 class CRenderManager::PresentationAuthorizationValidator final
   : public IRendererPresentationAuthorizationValidator
@@ -6107,6 +6211,8 @@ void CRenderManager::PresentSingle(const PresentationSnapshot& snapshot,
                                             alpha, authorization, validator);
 
   static_cast<void>(HandleRendererFrameRealizationResult(realization));
+  CollectOutputPreparationProducerSnapshotsAfterRender(snapshot.current);
+  StageQualifiedVideoDraw(realization, snapshot.current);
 }
 
 /* new simpler method of handling interlaced material, *
@@ -6146,6 +6252,8 @@ void CRenderManager::PresentFields(const PresentationSnapshot& snapshot,
   }
 
   static_cast<void>(HandleRendererFrameRealizationResult(realization));
+  CollectOutputPreparationProducerSnapshotsAfterRender(snapshot.current);
+  StageQualifiedVideoDraw(realization, snapshot.current);
 }
 
 void CRenderManager::PresentBlend(const PresentationSnapshot& snapshot,
@@ -6165,7 +6273,11 @@ void CRenderManager::PresentBlend(const PresentationSnapshot& snapshot,
         snapshot.current.handle, snapshot.past, clear,
         flags | RENDER_FLAG_BOT | RENDER_FLAG_NOOSD, alpha, authorization, validator);
     if (HandleRendererFrameRealizationResult(realization))
+    {
+      CollectOutputPreparationProducerSnapshotsAfterRender(snapshot.current);
+      StageQualifiedVideoDraw(realization, snapshot.current);
       return;
+    }
 
     realization = m_pRenderer->RenderUpdate(snapshot.current.handle, snapshot.past, false,
                                             flags | RENDER_FLAG_TOP, alpha / 2, authorization,
@@ -6177,7 +6289,11 @@ void CRenderManager::PresentBlend(const PresentationSnapshot& snapshot,
         snapshot.current.handle, snapshot.past, clear,
         flags | RENDER_FLAG_TOP | RENDER_FLAG_NOOSD, alpha, authorization, validator);
     if (HandleRendererFrameRealizationResult(realization))
+    {
+      CollectOutputPreparationProducerSnapshotsAfterRender(snapshot.current);
+      StageQualifiedVideoDraw(realization, snapshot.current);
       return;
+    }
 
     realization = m_pRenderer->RenderUpdate(snapshot.current.handle, snapshot.past, false,
                                             flags | RENDER_FLAG_BOT, alpha / 2, authorization,
@@ -6185,6 +6301,8 @@ void CRenderManager::PresentBlend(const PresentationSnapshot& snapshot,
   }
 
   static_cast<void>(HandleRendererFrameRealizationResult(realization));
+  CollectOutputPreparationProducerSnapshotsAfterRender(snapshot.current);
+  StageQualifiedVideoDraw(realization, snapshot.current);
 }
 
 void CRenderManager::UpdateLatencyTweak()

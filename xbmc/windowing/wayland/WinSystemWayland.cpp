@@ -1709,6 +1709,12 @@ CWinSystemWayland::GetPreparingResourceAuthorityTarget()
   return m_colorManager ? m_colorManager->GetPreparingResourceAuthorityTarget() : nullptr;
 }
 
+std::optional<WaylandAuthoritativeActiveOutputSnapshot>
+CWinSystemWayland::GetActiveOutputSnapshot() const
+{
+  return m_colorManager ? m_colorManager->GetActiveOutputSnapshot() : std::nullopt;
+}
+
 std::shared_ptr<KODI::VIDEO::IVideoAuthorityDeferredTarget>
 CWinSystemWayland::GetSurfaceActivationMailboxAuthorityTarget()
 {
