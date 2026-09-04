@@ -104,6 +104,14 @@ TEST(TestVideoPresentationInfo, DefaultRendererCapabilitiesClaimNothing)
   EXPECT_FALSE(capabilities.colorCapabilities.has_value());
 }
 
+TEST(TestVideoPresentationInfo, MissingDeinterlaceCapabilityIsNotCollected)
+{
+  const VideoPresentationInfo info;
+  EXPECT_FALSE(info.rendererCapabilities.deinterlaceMethods);
+  EXPECT_EQ(info.rendererCapabilities.deinterlaceMethodsAvailability,
+            VideoPresentationFactAvailability::NOT_COLLECTED);
+}
+
 TEST(TestVideoPresentationInfo, QualifiedCapabilityDomainsPreserveSupportState)
 {
   RendererPresentationCapabilities capabilities;

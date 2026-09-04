@@ -54,6 +54,7 @@ TEST(TestVideoRuntimeQualification, ExactIdentityAndImportedFactsAreSerialized)
   evidence.decoderCapable = true;
   evidence.outcome = VideoRuntimeQualificationOutcome::PARTIAL;
   evidence.processingTarget = "RGBA16_FLOAT_OR_BETTER";
+  evidence.processingTargetAvailability = VideoRuntimeEvidenceAvailability::AVAILABLE;
 
   const auto record = probe.Observe(MakePresentation(), evidence);
   ASSERT_TRUE(record);
@@ -79,7 +80,57 @@ TEST(TestVideoRuntimeQualification, MissingProcessingTargetRemainsUnknown)
   const auto record = probe.Observe(MakePresentation(), {});
   ASSERT_TRUE(record);
   EXPECT_EQ(record->evidence.processingTarget, "UNKNOWN");
-  EXPECT_NE(record->Serialize().find("processing=UNKNOWN"), std::string::npos);
+  EXPECT_NE(record->Serialize().find("processing=NOT_OBSERVED"), std::string::npos);
+}
+
+TEST(TestVideoRuntimeQualification, EvidenceAbsenceReasonsSerializeIndependently)
+{
+  VideoRuntimeQualificationProbe probe;
+  auto evidence = VideoRuntimeQualificationEvidence{};
+  evidence.processingTargetAvailability = VideoRuntimeEvidenceAvailability::NOT_OBSERVED;
+  evidence.eglAvailability = VideoRuntimeEvidenceAvailability::AUTHORITY_UNAVAILABLE;
+  evidence.waylandAvailability = VideoRuntimeEvidenceAvailability::NOT_APPLICABLE;
+
+  const auto record = probe.Observe(MakePresentation(), evidence);
+  ASSERT_TRUE(record);
+  const auto line = record->Serialize();
+  EXPECT_NE(line.find("processing=NOT_OBSERVED"), std::string::npos);
+  EXPECT_NE(line.find("egl_depth=AUTHORITY_UNAVAILABLE"), std::string::npos);
+  EXPECT_NE(line.find("wayland=NOT_APPLICABLE"), std::string::npos);
+  EXPECT_NE(line.find("physical_depth=UNKNOWN_NOT_OBSERVABLE"), std::string::npos);
+}
+
+TEST(TestVideoRuntimeQualification, AllExplicitAbsenceReasonsRemainDistinct)
+{
+  const auto presentation = MakePresentation();
+  const VideoRuntimeEvidenceAvailability states[] = {
+      VideoRuntimeEvidenceAvailability::NOT_OBSERVED,
+      VideoRuntimeEvidenceAvailability::NOT_APPLICABLE,
+      VideoRuntimeEvidenceAvailability::NOT_OBSERVABLE,
+      VideoRuntimeEvidenceAvailability::AUTHORITY_UNAVAILABLE,
+      VideoRuntimeEvidenceAvailability::AUTHORITY_STALE,
+  };
+
+  for (const auto state : states)
+  {
+    VideoRuntimeQualificationProbe probe;
+    auto evidence = VideoRuntimeQualificationEvidence{};
+    evidence.processingTarget = "stale-value-must-not-escape";
+    evidence.processingTargetAvailability = state;
+    const auto record = probe.Observe(presentation, evidence);
+    ASSERT_TRUE(record);
+    EXPECT_NE(record->Serialize().find(ToString(state)), std::string::npos);
+    EXPECT_EQ(record->Serialize().find("stale-value-must-not-escape"), std::string::npos);
+  }
+}
+
+TEST(TestVideoRuntimeQualification, DolbyAbsenceIsNotApplicableWhenSourceHasNoDolbyFacts)
+{
+  VideoRuntimeQualificationEvidence evidence;
+  EXPECT_EQ(evidence.dolbyDescriptionAvailability,
+            VideoRuntimeEvidenceAvailability::NOT_APPLICABLE);
+  EXPECT_EQ(evidence.dolbyEnhancementContributorAvailability,
+            VideoRuntimeEvidenceAvailability::NOT_APPLICABLE);
 }
 
 TEST(TestVideoRuntimeQualification, HigherStagesRequireEarlierEvidence)
@@ -140,6 +191,9 @@ TEST(TestVideoRuntimeQualification, QualifiedWaylandCommitPreservesStageAndUnkno
   evidence.eglSurfaceGeneration = "17";
   evidence.waylandCommitted = "COMMITTED";
   evidence.waylandGeneration = "3";
+  evidence.processingTargetAvailability = VideoRuntimeEvidenceAvailability::AVAILABLE;
+  evidence.eglAvailability = VideoRuntimeEvidenceAvailability::AVAILABLE;
+  evidence.waylandAvailability = VideoRuntimeEvidenceAvailability::AVAILABLE;
 
   const auto record = probe.Observe(MakePresentation(), evidence);
   ASSERT_TRUE(record);

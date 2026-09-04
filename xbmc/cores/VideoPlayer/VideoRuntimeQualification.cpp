@@ -21,6 +21,24 @@ std::string Safe(std::string value)
   return value.empty() ? "UNKNOWN" : value;
 }
 
+std::string EvidenceValue(const std::string& value,
+                          VideoRuntimeEvidenceAvailability availability)
+{
+  if (availability == VideoRuntimeEvidenceAvailability::AVAILABLE)
+    return Safe(value);
+  switch (availability)
+  {
+    case VideoRuntimeEvidenceAvailability::NOT_OBSERVED: return "NOT_OBSERVED";
+    case VideoRuntimeEvidenceAvailability::NOT_APPLICABLE: return "NOT_APPLICABLE";
+    case VideoRuntimeEvidenceAvailability::NOT_OBSERVABLE: return "NOT_OBSERVABLE";
+    case VideoRuntimeEvidenceAvailability::AUTHORITY_UNAVAILABLE:
+      return "AUTHORITY_UNAVAILABLE";
+    case VideoRuntimeEvidenceAvailability::AUTHORITY_STALE: return "AUTHORITY_STALE";
+    case VideoRuntimeEvidenceAvailability::AVAILABLE: break;
+  }
+  return "NOT_OBSERVED";
+}
+
 bool SamePresentation(const VideoRuntimeQualificationRecord& left,
                       const VideoRuntimeQualificationRecord& right)
 {
@@ -109,6 +127,21 @@ const char* ToString(VideoRuntimeQualificationOutcome outcome) noexcept
   return names[static_cast<unsigned int>(outcome)];
 }
 
+const char* ToString(VideoRuntimeEvidenceAvailability availability) noexcept
+{
+  switch (availability)
+  {
+    case VideoRuntimeEvidenceAvailability::AVAILABLE: return "AVAILABLE";
+    case VideoRuntimeEvidenceAvailability::NOT_OBSERVED: return "NOT_OBSERVED";
+    case VideoRuntimeEvidenceAvailability::NOT_APPLICABLE: return "NOT_APPLICABLE";
+    case VideoRuntimeEvidenceAvailability::NOT_OBSERVABLE: return "NOT_OBSERVABLE";
+    case VideoRuntimeEvidenceAvailability::AUTHORITY_UNAVAILABLE:
+      return "AUTHORITY_UNAVAILABLE";
+    case VideoRuntimeEvidenceAvailability::AUTHORITY_STALE: return "AUTHORITY_STALE";
+  }
+  return "NOT_OBSERVED";
+}
+
 std::string VideoRuntimeQualificationRecord::Serialize() const
 {
   const auto& id = presentation.identity;
@@ -140,19 +173,30 @@ std::string VideoRuntimeQualificationRecord::Serialize() const
       out << " plane" << plane.planeIndex << '=' << plane.width << 'x' << plane.height << ':'
           << static_cast<unsigned int>(plane.componentCount);
   }
-  out << " processing=" << Safe(evidence.processingTarget)
-      << " egl_depth=" << Safe(evidence.eglChannelDepth)
-      << " egl_generation=" << Safe(evidence.eglSurfaceGeneration)
-      << " wayland=" << Safe(evidence.waylandCommitted)
-      << " wayland_generation=" << Safe(evidence.waylandGeneration)
+  out << " processing="
+      << EvidenceValue(evidence.processingTarget, evidence.processingTargetAvailability)
+      << " egl_depth=" << EvidenceValue(evidence.eglChannelDepth, evidence.eglAvailability)
+      << " egl_generation="
+      << EvidenceValue(evidence.eglSurfaceGeneration, evidence.eglAvailability)
+      << " wayland=" << EvidenceValue(evidence.waylandCommitted, evidence.waylandAvailability)
+      << " wayland_generation="
+      << EvidenceValue(evidence.waylandGeneration, evidence.waylandAvailability)
       << " physical_depth=UNKNOWN_NOT_OBSERVABLE physical_chroma=UNKNOWN_NOT_OBSERVABLE"
       << " physical_rgb_ycbcr=UNKNOWN_NOT_OBSERVABLE"
-      << " dovi_description=" << Safe(evidence.dolbyDescription)
-      << " bl_resource=" << Safe(evidence.dolbyBaseResource)
-      << " el_resource=" << Safe(evidence.dolbyEnhancementResource)
-      << " dovi_nlq=" << Safe(evidence.dolbyNlq)
-      << " el_contributor=" << Safe(evidence.dolbyEnhancementContributor)
-      << " el_imported=" << Safe(evidence.dolbyEnhancementImported);
+      << " dovi_description="
+      << EvidenceValue(evidence.dolbyDescription, evidence.dolbyDescriptionAvailability)
+      << " bl_resource="
+      << EvidenceValue(evidence.dolbyBaseResource, evidence.dolbyBaseResourceAvailability)
+      << " el_resource="
+      << EvidenceValue(evidence.dolbyEnhancementResource,
+                      evidence.dolbyEnhancementResourceAvailability)
+      << " dovi_nlq=" << EvidenceValue(evidence.dolbyNlq, evidence.dolbyNlqAvailability)
+      << " el_contributor="
+      << EvidenceValue(evidence.dolbyEnhancementContributor,
+                       evidence.dolbyEnhancementContributorAvailability)
+      << " el_imported="
+      << EvidenceValue(evidence.dolbyEnhancementImported,
+                       evidence.dolbyEnhancementImportedAvailability);
   if (!evidence.failure.empty())
     out << " failure=" << Safe(evidence.failure);
   return out.str();

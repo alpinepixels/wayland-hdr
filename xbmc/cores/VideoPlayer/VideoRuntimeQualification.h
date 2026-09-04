@@ -35,6 +35,18 @@ enum class VideoRuntimeQualificationOutcome
   UNOBSERVED,
 };
 
+enum class VideoRuntimeEvidenceAvailability
+{
+  AVAILABLE,
+  NOT_OBSERVED,
+  NOT_APPLICABLE,
+  NOT_OBSERVABLE,
+  AUTHORITY_UNAVAILABLE,
+  AUTHORITY_STALE,
+};
+
+[[nodiscard]] const char* ToString(VideoRuntimeEvidenceAvailability availability) noexcept;
+
 struct VideoRuntimeQualificationEvidence
 {
   std::string sessionId{"unknown"};
@@ -53,20 +65,38 @@ struct VideoRuntimeQualificationEvidence
   // These are copied from the FS6 authority by the caller. Empty means the
   // authority did not publish that fact; the probe never invents one.
   std::string processingTarget{"UNKNOWN"};
+  VideoRuntimeEvidenceAvailability processingTargetAvailability{
+      VideoRuntimeEvidenceAvailability::NOT_OBSERVED};
   std::string eglChannelDepth{"UNKNOWN"};
   std::string eglSurfaceGeneration{"UNKNOWN"};
+  VideoRuntimeEvidenceAvailability eglAvailability{
+      VideoRuntimeEvidenceAvailability::NOT_OBSERVED};
   std::string waylandCommitted{"UNKNOWN"};
   std::string waylandGeneration{"UNKNOWN"};
+  VideoRuntimeEvidenceAvailability waylandAvailability{
+      VideoRuntimeEvidenceAvailability::NOT_OBSERVED};
 
   // Renderer-owned Dolby execution evidence. These are observations only;
   // currentness remains established by VideoPresentationInfo and the
   // RenderManager realization seam.
   std::string dolbyDescription{"UNKNOWN"};
+  VideoRuntimeEvidenceAvailability dolbyDescriptionAvailability{
+      VideoRuntimeEvidenceAvailability::NOT_APPLICABLE};
   std::string dolbyBaseResource{"UNKNOWN"};
+  VideoRuntimeEvidenceAvailability dolbyBaseResourceAvailability{
+      VideoRuntimeEvidenceAvailability::NOT_APPLICABLE};
   std::string dolbyEnhancementResource{"UNKNOWN"};
+  VideoRuntimeEvidenceAvailability dolbyEnhancementResourceAvailability{
+      VideoRuntimeEvidenceAvailability::NOT_APPLICABLE};
   std::string dolbyNlq{"UNKNOWN"};
+  VideoRuntimeEvidenceAvailability dolbyNlqAvailability{
+      VideoRuntimeEvidenceAvailability::NOT_APPLICABLE};
   std::string dolbyEnhancementContributor{"UNKNOWN"};
+  VideoRuntimeEvidenceAvailability dolbyEnhancementContributorAvailability{
+      VideoRuntimeEvidenceAvailability::NOT_APPLICABLE};
   std::string dolbyEnhancementImported{"UNKNOWN"};
+  VideoRuntimeEvidenceAvailability dolbyEnhancementImportedAvailability{
+      VideoRuntimeEvidenceAvailability::NOT_APPLICABLE};
 };
 
 struct VideoRuntimeQualificationRecord

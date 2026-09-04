@@ -988,6 +988,8 @@ void CRenderManager::ObserveQualifiedWaylandCommit(
   evidence.event = "wayland-commit";
   evidence.waylandCommitted = "COMMITTED";
   evidence.waylandGeneration = std::to_string(commit.publicationGeneration);
+  evidence.waylandAvailability =
+      KODI::VIDEO::VideoRuntimeEvidenceAvailability::AVAILABLE;
   ObserveVideoRuntimeQualification(presentation, std::move(evidence));
   CLog::LogF(LOGDEBUG, "FS8W edge=COMMIT_ACCEPT generation={}", commit.publicationGeneration);
 }
@@ -1014,16 +1016,27 @@ void CRenderManager::ObserveVideoRuntimeQualification(
   };
 
   if (realization && realization->HasImportedRepresentation() && realization->processingTarget)
+  {
     evidence.processingTarget = processingTargetName(*realization->processingTarget);
+    evidence.processingTargetAvailability =
+        KODI::VIDEO::VideoRuntimeEvidenceAvailability::AVAILABLE;
+  }
 
   if (realization && realization->dolbyExecution)
   {
     const auto& execution = *realization->dolbyExecution;
     evidence.dolbyDescription = execution.doviDescriptionAttached ? "ATTACHED" : "ABSENT";
+    evidence.dolbyDescriptionAvailability =
+        KODI::VIDEO::VideoRuntimeEvidenceAvailability::AVAILABLE;
     evidence.dolbyBaseResource = execution.baseResourceAttached ? "ATTACHED" : "ABSENT";
+    evidence.dolbyBaseResourceAvailability =
+        KODI::VIDEO::VideoRuntimeEvidenceAvailability::AVAILABLE;
     evidence.dolbyEnhancementResource =
         execution.enhancementResourceAttached ? "ATTACHED" : "ABSENT";
+    evidence.dolbyEnhancementResourceAvailability =
+        KODI::VIDEO::VideoRuntimeEvidenceAvailability::AVAILABLE;
     evidence.dolbyNlq = execution.nlqActive ? "ACTIVE" : "INACTIVE";
+    evidence.dolbyNlqAvailability = KODI::VIDEO::VideoRuntimeEvidenceAvailability::AVAILABLE;
   }
   if (realization && realization->enhancementImportedRepresentation)
   {
@@ -1031,6 +1044,10 @@ void CRenderManager::ObserveVideoRuntimeQualification(
     evidence.dolbyEnhancementContributor = StringUtils::Format(
         "{}:{}", contributor.packetSequence, contributor.timelineGeneration);
     evidence.dolbyEnhancementImported = "IMPORTED";
+    evidence.dolbyEnhancementContributorAvailability =
+        KODI::VIDEO::VideoRuntimeEvidenceAvailability::AVAILABLE;
+    evidence.dolbyEnhancementImportedAvailability =
+        KODI::VIDEO::VideoRuntimeEvidenceAvailability::AVAILABLE;
   }
 
   const auto& source = presentation.source.color;
@@ -1601,11 +1618,14 @@ void CRenderManager::PublishOutputPreparationProducerSnapshotsAfterRender(
   {
     evidence.eglChannelDepth = std::to_string(acceptedSurface->channelDepth);
     evidence.eglSurfaceGeneration = std::to_string(acceptedSurface->publicationGeneration);
+    evidence.eglAvailability = KODI::VIDEO::VideoRuntimeEvidenceAvailability::AVAILABLE;
   }
   else
   {
     evidence.eglChannelDepth = "UNKNOWN";
     evidence.eglSurfaceGeneration = "UNKNOWN";
+    evidence.eglAvailability =
+        KODI::VIDEO::VideoRuntimeEvidenceAvailability::AUTHORITY_UNAVAILABLE;
   }
   ObserveVideoRuntimeQualification(presentation, std::move(evidence));
 }

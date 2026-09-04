@@ -41,6 +41,14 @@ struct VideoPresentationGeometry
   unsigned int orientation{0};
 };
 
+enum class VideoPresentationFactAvailability
+{
+  NOT_COLLECTED,
+  AVAILABLE,
+  NOT_APPLICABLE,
+  AUTHORITY_UNAVAILABLE,
+};
+
 struct RendererPresentationCapabilities
 {
   // This identifies the renderer instance lifetime, not the colour-policy
@@ -54,8 +62,11 @@ struct RendererPresentationCapabilities
   std::optional<std::bitset<RENDER_FEATURE_CAPABILITY_COUNT>> renderFeatures;
   std::optional<std::bitset<static_cast<std::size_t>(VS_SCALINGMETHOD_MAX)>> scalingMethods;
   // The authoritative renderer-side deinterlace capability list is not yet
-  // collected by this contract. A missing value therefore means unknown.
+  // collected by this contract. The status keeps that fact distinct from a
+  // renderer which has no deinterlace capability.
   std::optional<std::bitset<static_cast<std::size_t>(VS_INTERLACEMETHOD_MAX)>> deinterlaceMethods;
+  VideoPresentationFactAvailability deinterlaceMethodsAvailability{
+      VideoPresentationFactAvailability::NOT_COLLECTED};
 
   [[nodiscard]] std::optional<bool> Supports(ERENDERFEATURE feature) const noexcept
   {
