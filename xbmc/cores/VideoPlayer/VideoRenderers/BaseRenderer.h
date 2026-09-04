@@ -431,6 +431,7 @@ struct RendererFrameRealizationResult
   uint64_t rendererExecutionGeneration{};
   std::optional<KODI::VIDEO::VideoImportedRepresentationObservation>
       importedRepresentation;
+  std::optional<KODI::VIDEO::VideoRenderTargetFormat> processingTarget;
   std::optional<RendererDolbyEnhancementObservation>
       enhancementImportedRepresentation;
   std::optional<RendererDolbyExecutionObservation> dolbyExecution;

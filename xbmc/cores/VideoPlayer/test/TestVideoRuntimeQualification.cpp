@@ -73,6 +73,15 @@ TEST(TestVideoRuntimeQualification, RepeatedObservationIsNotNoisy)
   EXPECT_FALSE(probe.Observe(MakePresentation(), evidence));
 }
 
+TEST(TestVideoRuntimeQualification, MissingProcessingTargetRemainsUnknown)
+{
+  VideoRuntimeQualificationProbe probe;
+  const auto record = probe.Observe(MakePresentation(), {});
+  ASSERT_TRUE(record);
+  EXPECT_EQ(record->evidence.processingTarget, "UNKNOWN");
+  EXPECT_NE(record->Serialize().find("processing=UNKNOWN"), std::string::npos);
+}
+
 TEST(TestVideoRuntimeQualification, HigherStagesRequireEarlierEvidence)
 {
   VideoRuntimeQualificationProbe probe;

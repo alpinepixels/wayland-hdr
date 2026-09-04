@@ -2060,6 +2060,8 @@ StandaloneTargetRealizationResult RealizeStandaloneTarget(
       producer.facts.allocationHeight == descriptor.height &&
       producer.facts.format ==
           KODI::VIDEO::VideoRenderTargetFormat::RGBA16_FLOAT_OR_BETTER;
+  if (outcome.producerReady)
+    outcome.realization.processingTarget = producer.facts.format;
   return outcome;
 }
 } // namespace

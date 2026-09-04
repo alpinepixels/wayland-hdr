@@ -6413,8 +6413,19 @@ TEST(TestRenderManagerRealization, ExactImportedRepresentationAttachesToCurrentO
   CTestSubmissionRenderer renderer(RendererSubmissionStatus::ACCEPTED,
                                    RendererSubmissionCapacity::AVAILABLE);
   ASSERT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer));
+  KODI::VIDEO::RendererPresentationCapabilities capabilities;
+  capabilities.rendererExecutionGeneration =
+      CTestRenderManagerFlushAccess::RendererExecutionGeneration(manager);
+  CTestRenderManagerFlushAccess::PublishRendererCapabilities(manager, capabilities);
 
-  const auto current = CTestRenderManagerFlushAccess::MakeFrame(1, 701);
+  auto current = CTestRenderManagerFlushAccess::MakeFrame(1, 701);
+  current.sourceColorState.classification = KODI::VIDEO::VideoSourceClassification::SDR;
+  current.sourceColorState.layout.kind = KODI::VIDEO::VideoSourceLayoutKind::SOFTWARE_PLANES;
+  current.sourceColorState.layout.pixelFormat = AV_PIX_FMT_YUV420P;
+  current.sourceColorState.layout.sampleDepth = 8;
+  current.sourceColorState.layout.storageDepth = 8;
+  current.sourceColorState.layout.planeCount = 3;
+  ASSERT_TRUE(current.sourceColorState.IsStructurallyValid());
   CTestRenderManagerFlushAccess::SetCurrent(manager, current);
 
   KODI::VIDEO::VideoImportedRepresentation representation;
@@ -6434,6 +6445,7 @@ TEST(TestRenderManagerRealization, ExactImportedRepresentationAttachesToCurrentO
       current.identity, current.handle,
       CTestRenderManagerFlushAccess::RendererExecutionGeneration(manager), representation};
   auto result = RendererFrameRealizationResult::ImportedRepresentationPublished(observation);
+  result.processingTarget = KODI::VIDEO::VideoRenderTargetFormat::RGBA16_FLOAT_OR_BETTER;
   result.dolbyExecution = RendererDolbyExecutionObservation{
       true, true, false, false, true};
 
@@ -6457,6 +6469,12 @@ TEST(TestRenderManagerRealization, ExactImportedRepresentationAttachesToCurrentO
   EXPECT_EQ(runtimeRecords.back().evidence.renderQualified, true);
   EXPECT_EQ(runtimeRecords.back().evidence.runtimeQualified, false);
   EXPECT_EQ(runtimeRecords.back().evidence.outputCharacterized, false);
+  EXPECT_EQ(runtimeRecords.back().evidence.processingTarget,
+            "RGBA16_FLOAT_OR_BETTER");
+  EXPECT_EQ(runtimeRecords.back().stage,
+            KODI::VIDEO::VideoRuntimeQualificationStage::RENDER_QUALIFIED);
+  EXPECT_NE(runtimeRecords.back().Serialize().find("processing=RGBA16_FLOAT_OR_BETTER"),
+            std::string::npos);
   EXPECT_EQ(runtimeRecords.back().evidence.dolbyDescription, "ATTACHED");
   EXPECT_EQ(runtimeRecords.back().evidence.dolbyBaseResource, "ATTACHED");
   EXPECT_EQ(runtimeRecords.back().evidence.dolbyEnhancementResource, "ABSENT");
@@ -6464,16 +6482,22 @@ TEST(TestRenderManagerRealization, ExactImportedRepresentationAttachesToCurrentO
 
   auto stale = observation;
   stale.identity.sequence++;
-  EXPECT_FALSE(CTestRenderManagerFlushAccess::HandleRealizationResult(
-      manager, RendererFrameRealizationResult::ImportedRepresentationPublished(stale)));
+  auto staleIdentityResult = RendererFrameRealizationResult::ImportedRepresentationPublished(stale);
+  staleIdentityResult.processingTarget =
+      KODI::VIDEO::VideoRenderTargetFormat::RGBA16_FLOAT_OR_BETTER;
+  EXPECT_FALSE(
+      CTestRenderManagerFlushAccess::HandleRealizationResult(manager, staleIdentityResult));
   stale = observation;
   stale.handle.generation++;
-  EXPECT_FALSE(CTestRenderManagerFlushAccess::HandleRealizationResult(
-      manager, RendererFrameRealizationResult::ImportedRepresentationPublished(stale)));
+  auto staleHandleResult = RendererFrameRealizationResult::ImportedRepresentationPublished(stale);
+  staleHandleResult.processingTarget =
+      KODI::VIDEO::VideoRenderTargetFormat::RGBA16_FLOAT_OR_BETTER;
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::HandleRealizationResult(manager, staleHandleResult));
   stale = observation;
   stale.rendererExecutionGeneration++;
-  EXPECT_FALSE(CTestRenderManagerFlushAccess::HandleRealizationResult(
-      manager, RendererFrameRealizationResult::ImportedRepresentationPublished(stale)));
+  auto staleResult = RendererFrameRealizationResult::ImportedRepresentationPublished(stale);
+  staleResult.processingTarget = KODI::VIDEO::VideoRenderTargetFormat::RGBA16_FLOAT_OR_BETTER;
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::HandleRealizationResult(manager, staleResult));
 
   CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
 

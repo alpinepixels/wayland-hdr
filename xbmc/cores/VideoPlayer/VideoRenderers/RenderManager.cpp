@@ -906,6 +906,23 @@ void CRenderManager::ObserveVideoRuntimeQualification(
 {
   evidence.sessionId = "rm-" + std::to_string(m_runtimeQualificationSessionId);
 
+  const auto processingTargetName = [](KODI::VIDEO::VideoRenderTargetFormat format)
+  {
+    switch (format)
+    {
+      case KODI::VIDEO::VideoRenderTargetFormat::RGBA8:
+        return "RGBA8";
+      case KODI::VIDEO::VideoRenderTargetFormat::RGBA16_FLOAT:
+        return "RGBA16_FLOAT";
+      case KODI::VIDEO::VideoRenderTargetFormat::RGBA16_FLOAT_OR_BETTER:
+        return "RGBA16_FLOAT_OR_BETTER";
+    }
+    return "UNKNOWN";
+  };
+
+  if (realization && realization->HasImportedRepresentation() && realization->processingTarget)
+    evidence.processingTarget = processingTargetName(*realization->processingTarget);
+
   if (realization && realization->dolbyExecution)
   {
     const auto& execution = *realization->dolbyExecution;
