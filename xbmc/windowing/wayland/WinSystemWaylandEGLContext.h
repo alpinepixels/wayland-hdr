@@ -77,6 +77,8 @@ public:
   GetQualifiedActiveOutputSnapshot() const;
   [[nodiscard]] bool StageQualifiedVideoDrawForNextPresent(
       const KODI::VIDEO::QualifiedVideoDrawToken& token) override;
+  KODI::CSignalRegistration RegisterOnQualifiedNativePresentation(
+      const QualifiedNativePresentationHandler& handler) override;
   KODI::CSignalRegistration RegisterOnQualifiedWaylandCommit(
       const QualifiedWaylandCommitHandler& handler) override;
   [[nodiscard]] static std::optional<uint8_t>
@@ -152,7 +154,11 @@ private:
   std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommand>
       m_lastQualifiedSurfaceCommand;
   std::optional<KODI::VIDEO::QualifiedVideoDrawToken> m_pendingQualifiedVideoDraw;
-  uint64_t m_qualifiedWaylandCommitGeneration{0};
+  uint64_t m_qualifiedNativePresentationGeneration{0};
+  CSignalHandlerList<QualifiedNativePresentationHandler> m_qualifiedNativePresentationHandlers;
+  // Temporary PA2 compatibility publication. It receives the exact same
+  // backend-minted publication generation as the generic observation and is
+  // scheduled for removal after PA3 consumer migration / PA4 qualification.
   CSignalHandlerList<QualifiedWaylandCommitHandler> m_qualifiedWaylandCommitHandlers;
   // Set only after a destructive replacement has published an AVAILABLE
   // surface lifetime. The reissued command must adopt this exact record; it

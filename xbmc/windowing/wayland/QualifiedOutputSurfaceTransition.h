@@ -147,6 +147,24 @@ enum class QualifiedOutputSurfaceAlreadyCurrentStatus
          HasSameQualifiedPhysicalOutput(left.policy.desiredOutput, right.policy.desiredOutput);
 }
 
+// PA2 transitional compatibility projection. The generic observation is the
+// platform-neutral native-presentation fact. This function adds only Wayland's
+// exact physical surface-publication lifetime required by the legacy common
+// consumer. Remove this projection when the legacy callback is retired after
+// PA3 consumer migration and PA4 Wayland equivalence qualification.
+[[nodiscard]] inline KODI::VIDEO::QualifiedWaylandCommitSnapshot
+ProjectLegacyQualifiedWaylandCommitSnapshot(
+    const KODI::VIDEO::QualifiedNativePresentationObservation& presentation,
+    uint64_t surfacePublicationGeneration)
+{
+  return {presentation.publicationGeneration,
+          presentation.identity,
+          presentation.handle,
+          presentation.rendererExecutionGeneration,
+          presentation.outputCommand,
+          surfacePublicationGeneration};
+}
+
 // This is the complete pre-swap admission predicate for a qualified video
 // draw.  The inputs are observations already validated by their respective
 // authorities; this helper only combines them and creates no new authority.

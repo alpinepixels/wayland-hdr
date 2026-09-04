@@ -367,6 +367,17 @@ public:
   {
     return {};
   }
+  using QualifiedNativePresentationHandler =
+      std::function<void(const KODI::VIDEO::QualifiedNativePresentationObservation&)>;
+  virtual KODI::CSignalRegistration RegisterOnQualifiedNativePresentation(
+      const QualifiedNativePresentationHandler& /*handler*/)
+  {
+    return {};
+  }
+
+  // Transitional compatibility seam for the existing Wayland-specific common
+  // consumer. PA3 migrates the consumer to QualifiedNativePresentationHandler;
+  // PA4 removes this legacy registration after Wayland equivalence qualification.
   using QualifiedWaylandCommitHandler =
       std::function<void(const KODI::VIDEO::QualifiedWaylandCommitSnapshot&)>;
   virtual KODI::CSignalRegistration RegisterOnQualifiedWaylandCommit(

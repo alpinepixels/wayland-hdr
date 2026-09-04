@@ -168,6 +168,12 @@ bool CWinSystemWaylandEGLContext::StageQualifiedVideoDrawForNextPresent(
   return true;
 }
 
+KODI::CSignalRegistration CWinSystemWaylandEGLContext::RegisterOnQualifiedNativePresentation(
+    const QualifiedNativePresentationHandler& handler)
+{
+  return m_qualifiedNativePresentationHandlers.Register(handler);
+}
+
 KODI::CSignalRegistration CWinSystemWaylandEGLContext::RegisterOnQualifiedWaylandCommit(
     const QualifiedWaylandCommitHandler& handler)
 {
@@ -845,6 +851,7 @@ void CWinSystemWaylandEGLContext::SetContextSize(CSizeInt size)
 
 void CWinSystemWaylandEGLContext::PresentFrame(bool rendered)
 {
+  std::optional<KODI::VIDEO::QualifiedNativePresentationObservation> qualifiedPresentation;
   std::optional<KODI::VIDEO::QualifiedWaylandCommitSnapshot> qualifiedCommit;
   {
     // The physical lock covers the EGL present operation itself. It must end
@@ -951,19 +958,24 @@ void CWinSystemWaylandEGLContext::PresentFrame(bool rendered)
         KODI::VIDEO::CPresentationCadenceTrace::FinishSwap();
         if (qualifiedCandidate)
         {
-          if (m_qualifiedWaylandCommitGeneration == std::numeric_limits<uint64_t>::max())
+          if (m_qualifiedNativePresentationGeneration == std::numeric_limits<uint64_t>::max())
           {
-            CLog::Log(LOGERROR, "WAYLAND EGL: qualified commit generation exhausted");
+            CLog::Log(LOGERROR,
+                      "WAYLAND EGL: qualified native presentation generation exhausted");
           }
           else
           {
-            qualifiedCommit = {
-                ++m_qualifiedWaylandCommitGeneration,
+            const uint64_t publicationGeneration = ++m_qualifiedNativePresentationGeneration;
+
+            qualifiedPresentation = {
+                publicationGeneration,
                 qualifiedDraw->identity,
                 qualifiedDraw->handle,
                 qualifiedDraw->rendererExecutionGeneration,
-                qualifiedDraw->outputCommand,
-                surface.publicationGeneration};
+                qualifiedDraw->outputCommand};
+
+            qualifiedCommit = ProjectLegacyQualifiedWaylandCommitSnapshot(
+                *qualifiedPresentation, surface.publicationGeneration);
           }
         }
         // eglSwapBuffers() (hopefully) calls commit on the surface and flushes
@@ -982,6 +994,9 @@ void CWinSystemWaylandEGLContext::PresentFrame(bool rendered)
 
   if (qualifiedCommit)
     m_qualifiedWaylandCommitHandlers.Invoke(*qualifiedCommit);
+
+  if (qualifiedPresentation)
+    m_qualifiedNativePresentationHandlers.Invoke(*qualifiedPresentation);
 
   // This may dispatch arbitrary output-authority callbacks. In particular a
   // replacement successor re-enters TransitionQualifiedOutputSurface(), so no
