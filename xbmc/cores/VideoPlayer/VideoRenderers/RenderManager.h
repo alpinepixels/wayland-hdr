@@ -527,7 +527,6 @@ protected:
   {
     NONE,
     PHYSICAL_HANDOFF,
-    LOGICAL_EQUIVALENT,
   };
 
   struct CClockSync

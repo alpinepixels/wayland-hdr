@@ -107,7 +107,7 @@ TEST(TestVideoOutputShadow, MailboxQualifiesCommandsAndInvalidatesUndrainedWork)
   EXPECT_FALSE(observer.Coordinator().GetActive());
 }
 
-TEST(TestVideoOutputShadow, QualifiedVideoDrawTokenPreservesExactCurrentTuple)
+TEST(TestVideoOutputShadow, QualifiedVideoDrawTokenPreservesValidDrawTuple)
 {
   auto command = Command(4, OutputEncoding::PQ_BT2020);
   command.mailboxGeneration = 7;
@@ -119,10 +119,56 @@ TEST(TestVideoOutputShadow, QualifiedVideoDrawTokenPreservesExactCurrentTuple)
 
   auto stale = token;
   stale.handle.generation++;
-  EXPECT_FALSE(stale.IsValid());
+  EXPECT_TRUE(stale.IsValid());
   stale = token;
   stale.identity.sequence++;
-  EXPECT_FALSE(stale.IsValid());
+  EXPECT_TRUE(stale.IsValid());
+}
+
+TEST(TestVideoOutputShadow, QualifiedVideoDrawTokenSeparatesDrawAndOutputContractIdentity)
+{
+  auto command = Command(1, OutputEncoding::PQ_BT2020);
+  command.mailboxGeneration = 7;
+  command.qualificationGeneration = 8;
+
+  const VideoPictureIdentity drawIdentity{3, 20, 9};
+  const RenderFrameHandle drawHandle{2, 20};
+  const QualifiedVideoDrawToken token{drawIdentity, drawHandle, 1, command};
+
+  EXPECT_TRUE(token.IsValid());
+  EXPECT_NE(token.identity.sequence, token.outputCommand.authorization.identity.sequence);
+  EXPECT_NE(token.handle, token.outputCommand.authorization.handle);
+}
+
+TEST(TestVideoOutputShadow, QualifiedVideoDrawTokenRetainsStableContractAcrossDrawFrames)
+{
+  auto command = Command(1, OutputEncoding::PQ_BT2020);
+  command.mailboxGeneration = 7;
+  command.qualificationGeneration = 8;
+
+  const QualifiedVideoDrawToken first{{3, 20, 9}, {2, 20}, 1, command};
+  const QualifiedVideoDrawToken second{{3, 21, 9}, {2, 21}, 1, command};
+  const QualifiedVideoDrawToken third{{3, 22, 9}, {2, 22}, 1, command};
+
+  EXPECT_TRUE(first.IsValid());
+  EXPECT_TRUE(second.IsValid());
+  EXPECT_TRUE(third.IsValid());
+  EXPECT_EQ(first.outputCommand.mailboxGeneration, second.outputCommand.mailboxGeneration);
+  EXPECT_EQ(second.outputCommand.qualificationGeneration,
+            third.outputCommand.qualificationGeneration);
+  EXPECT_NE(first.identity.sequence, second.identity.sequence);
+  EXPECT_NE(second.handle, third.handle);
+}
+
+TEST(TestVideoOutputShadow, QualifiedVideoDrawTokenRejectsIncompatibleRendererContract)
+{
+  auto command = Command(1, OutputEncoding::PQ_BT2020);
+  command.mailboxGeneration = 7;
+  command.qualificationGeneration = 8;
+  command.authorization.rendererGeneration = 2;
+
+  const QualifiedVideoDrawToken token{{3, 20, 9}, {2, 20}, 1, command};
+  EXPECT_FALSE(token.IsValid());
 }
 
 TEST(TestVideoOutputShadow, QualifiedWaylandCommitRequiresPhysicalSurfaceLifetime)
@@ -136,6 +182,21 @@ TEST(TestVideoOutputShadow, QualifiedWaylandCommitRequiresPhysicalSurfaceLifetim
   EXPECT_TRUE(commit.IsValid());
   commit.surfacePublicationGeneration = 0;
   EXPECT_FALSE(commit.IsValid());
+}
+
+TEST(TestVideoOutputShadow, QualifiedWaylandCommitSeparatesDrawAndOutputContractIdentity)
+{
+  auto command = Command(1, OutputEncoding::PQ_BT2020);
+  command.mailboxGeneration = 7;
+  command.qualificationGeneration = 8;
+
+  const QualifiedWaylandCommitSnapshot commit{3,
+                                              {3, 20, 9},
+                                              {2, 20},
+                                              1,
+                                              command,
+                                              12};
+  EXPECT_TRUE(commit.IsValid());
 }
 
 TEST(TestVideoOutputShadow, PublishedCommandIsImmutableCompleteTransport)

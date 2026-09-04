@@ -55,6 +55,9 @@ struct CurrentOutputAuthorizationCommand
 // output or frame authority.
 struct QualifiedVideoDrawToken
 {
+  // The draw tuple identifies the exact video realization. outputCommand is
+  // the independently issued stable output-contract authority; its
+  // originating frame may legitimately be different.
   VideoPictureIdentity identity;
   RenderFrameHandle handle;
   uint64_t rendererExecutionGeneration{0};
@@ -63,12 +66,7 @@ struct QualifiedVideoDrawToken
   [[nodiscard]] bool IsValid() const
   {
     return identity.IsPresentationAdmissible() && handle.HasGeneration() &&
-           rendererExecutionGeneration != 0 && outputCommand.IsTransportValid() &&
-           outputCommand.authorization.identity.epoch == identity.epoch &&
-           outputCommand.authorization.identity.sequence == identity.sequence &&
-           outputCommand.authorization.identity.timelineGeneration == identity.timelineGeneration &&
-           outputCommand.authorization.handle == handle &&
-           outputCommand.authorization.rendererGeneration == rendererExecutionGeneration;
+           rendererExecutionGeneration != 0 && outputCommand.IsTransportValid();
   }
 
   bool operator==(const QualifiedVideoDrawToken& other) const
@@ -85,6 +83,9 @@ struct QualifiedVideoDrawToken
 
 struct QualifiedWaylandCommitSnapshot
 {
+  // This combines the exact draw tuple with the stable output contract used
+  // for the successful physical commit. The two identity domains are kept
+  // independent by design.
   uint64_t publicationGeneration{0};
   VideoPictureIdentity identity;
   RenderFrameHandle handle;
@@ -96,13 +97,7 @@ struct QualifiedWaylandCommitSnapshot
   {
     return publicationGeneration != 0 && identity.IsPresentationAdmissible() &&
            handle.HasGeneration() && rendererExecutionGeneration != 0 &&
-           outputCommand.IsTransportValid() &&
-           outputCommand.authorization.identity.epoch == identity.epoch &&
-           outputCommand.authorization.identity.sequence == identity.sequence &&
-           outputCommand.authorization.identity.timelineGeneration == identity.timelineGeneration &&
-           outputCommand.authorization.handle == handle &&
-           outputCommand.authorization.rendererGeneration == rendererExecutionGeneration &&
-           surfacePublicationGeneration != 0;
+           outputCommand.IsTransportValid() && surfacePublicationGeneration != 0;
   }
 };
 

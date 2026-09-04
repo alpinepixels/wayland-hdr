@@ -6110,12 +6110,9 @@ void CRenderManager::StageQualifiedVideoDraw(const RendererFrameRealizationResul
         frame.identity.timelineGeneration != result.presentationDraw->identity.timelineGeneration)
       return;
 
-    const auto command = BuildCurrentOutputAuthorizationCommandLocked(
-        frame, m_dvdClock.GetTimingSnapshot().timelineGeneration);
+    const auto stableCommand = GetStableOutputAuthorizationCommandLocked();
     const auto surface = m_outputPreparationCollector.StoredSurfacePreparation();
-    if (!command || !command->IsTransportValid() ||
-        command->authorization.rendererGeneration !=
-            result.presentationDraw->rendererExecutionGeneration ||
+    if (!stableCommand || !stableCommand->IsTransportValid() ||
         !surface || surface->availability != KODI::VIDEO::OutputPreparationAvailability::AVAILABLE ||
         surface->publicationGeneration == 0 || !m_outputAdapterPreparation ||
         m_outputAdapterPreparation->surface.generation == 0 ||
@@ -6132,7 +6129,7 @@ void CRenderManager::StageQualifiedVideoDraw(const RendererFrameRealizationResul
     token = KODI::VIDEO::QualifiedVideoDrawToken{result.presentationDraw->identity,
                                                  result.presentationDraw->handle,
                                                  result.presentationDraw->rendererExecutionGeneration,
-                                                 *command};
+                                                 *stableCommand};
   }
 
   auto* winSystem = CServiceBroker::GetWinSystem();
@@ -8568,10 +8565,12 @@ CRenderManager::SchedulerApplicationResult CRenderManager::ApplyValidatedSchedul
     if (stable && HasSameStableOutputAuthority(*stable, *command))
     {
       // The selected frame remains independently current and exact for
-      // renderer/RPU execution. It does not replace the physical-output
-      // authority merely because its picture identity advanced. If a newly
-      // available adapter/GUI participant must join the stable tuple, retain
-      // the existing output authorization while publishing that exact update.
+      // renderer/RPU execution. It does not require a new physical output
+      // lifetime merely because its picture identity advanced. A newer
+      // immutable command that enriches the stable adapter/GUI tuple must
+      // nevertheless traverse the platform handoff. The platform can adopt
+      // it against the current physical surface without replacing that
+      // surface.
       if (RequiresStableOutputAuthorityUpdate(*stable, *command))
       {
         auto update = *command;
@@ -8588,7 +8587,7 @@ CRenderManager::SchedulerApplicationResult CRenderManager::ApplyValidatedSchedul
         else
           static_cast<void>(PublishOutputShadowCommandLocked(update));
         if (publicationRoute)
-          *publicationRoute = OutputAuthorizationPublicationRoute::LOGICAL_EQUIVALENT;
+          *publicationRoute = OutputAuthorizationPublicationRoute::PHYSICAL_HANDOFF;
       }
     }
     else
@@ -8684,13 +8683,6 @@ CRenderManager::SchedulerApplicationResult CRenderManager::ApplySchedulerDecisio
                    currentOutputCommand->qualificationGeneration);
       }
     }
-  }
-  else if (currentOutputCommand &&
-           publicationRoute == OutputAuthorizationPublicationRoute::LOGICAL_EQUIVALENT)
-  {
-    // The physical lifetime is already exact and current. Drain the new
-    // logical tuple update without issuing a redundant native handoff.
-    DrainOutputShadowMailbox();
   }
   if (preparationCommand)
     DispatchOutputImageDescriptionPreparation(*preparationCommand);

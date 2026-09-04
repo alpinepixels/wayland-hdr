@@ -8749,6 +8749,66 @@ TEST(TestRenderManagerOutputPreparation, EveryComponentPublicationOrderPromotesE
   EXPECT_EQ(permutations, 24U);
 }
 
+TEST(TestRenderManagerOutputPreparation,
+     AdapterPreparationEnrichmentUsesPhysicalHandoffForEquivalentOutput)
+{
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CRenderManager manager(clock, nullptr);
+
+  const auto first = ConfigureStage4ACurrent(manager, 8901);
+  ASSERT_TRUE(
+      CTestRenderManagerFlushAccess::SetCurrentAndPublishOutputAuthorization(manager, first, 1));
+  CTestRenderManagerFlushAccess::DrainOutputShadow(manager);
+  const auto initial = CTestRenderManagerFlushAccess::ShadowCurrentCommand(manager);
+  ASSERT_TRUE(initial);
+  EXPECT_FALSE(initial->preparation);
+
+  // Late adapter facts enrich the immutable command tuple while the existing
+  // physical output authorization remains equivalent.
+  CTestRenderManagerFlushAccess::SetOutputPreparation(
+      manager, CTestRenderManagerFlushAccess::OutputPreparation());
+
+  CRecordingOutputCommandWinSystem winSystem;
+  CScopedWinSystemRegistration registeredWinSystem(&winSystem);
+
+  auto successor = CTestRenderManagerFlushAccess::MakeFrame(
+      2, 8902, 0.0, FS_NONE, CTestRenderManagerFlushAccess::BobMethod(),
+      CRenderManager::PresentationRequestType::NORMAL,
+      CTestRenderManagerFlushAccess::SourceState(), first.colorPolicy);
+  CTestRenderManagerFlushAccess::SetQueued(manager, successor);
+
+  const auto snapshot = CTestRenderManagerFlushAccess::SchedulerSnapshot(manager);
+  ASSERT_TRUE(snapshot);
+  ASSERT_EQ(snapshot->queue.size(), 1U);
+
+  KODI::VIDEO::PresentationDecision decision;
+  decision.type = KODI::VIDEO::PresentationDecisionType::PRESENT;
+  decision.reason = KODI::VIDEO::PresentationDecisionReason::DUE;
+  decision.selected = snapshot->queue.front();
+  EXPECT_EQ(CTestRenderManagerFlushAccess::ApplySchedulerDecision(manager, *snapshot, decision),
+            CTestRenderManagerFlushAccess::Applied());
+
+  ASSERT_EQ(winSystem.commands.size(), 1U);
+  const auto& handedOff = winSystem.commands.front();
+  EXPECT_GT(handedOff.mailboxGeneration, initial->mailboxGeneration);
+  EXPECT_EQ(handedOff.authorization.owner, initial->authorization.owner);
+  EXPECT_EQ(handedOff.authorization.identity.epoch, initial->authorization.identity.epoch);
+  EXPECT_EQ(handedOff.authorization.identity.sequence, initial->authorization.identity.sequence);
+  EXPECT_EQ(handedOff.authorization.identity.timelineGeneration,
+            initial->authorization.identity.timelineGeneration);
+  EXPECT_EQ(handedOff.authorization.handle, initial->authorization.handle);
+  EXPECT_EQ(handedOff.authorization.rendererGeneration,
+            initial->authorization.rendererGeneration);
+  EXPECT_EQ(handedOff.authorization.displayGeneration,
+            initial->authorization.displayGeneration);
+  EXPECT_EQ(handedOff.authorization.settingsGeneration,
+            initial->authorization.settingsGeneration);
+  EXPECT_TRUE(handedOff.preparation);
+  EXPECT_EQ(handedOff.authorization.identity.sequence, first.identity.sequence);
+  EXPECT_EQ(handedOff.authorization.handle, first.handle);
+}
+
 TEST(TestRenderManagerOutputPreparation, StaleAndExactDuplicatePublicationsDoNotRevoke)
 {
   CDVDClock clock;
