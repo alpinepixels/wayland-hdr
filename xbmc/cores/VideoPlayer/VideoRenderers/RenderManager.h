@@ -921,8 +921,10 @@ protected:
   // ordering. Target needs a separate logical collector ordering because exact
   // frame qualification may change without a new physical target lifetime.
   OutputPreparationProducerCollectionState m_outputPreparationSurfaceCollection;
+  OutputPreparationProducerCollectionState m_outputPreparationMetadataCollection;
   OutputPreparationProducerCollectionState m_outputPreparationGuiCollection;
   OutputPreparationTargetCollectionState m_outputPreparationTargetCollection;
+  uint64_t m_outputPreparationNativeSdrMetadataLogicalPublicationGeneration{0};
   uint64_t m_outputPreparationTargetLogicalPublicationGeneration{0};
 
   struct OutputPreparationDiagnosticState

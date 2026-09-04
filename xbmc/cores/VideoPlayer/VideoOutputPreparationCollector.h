@@ -50,6 +50,7 @@ struct OutputImageDescriptionPreparationPublication
   // Producer-owned identity of one concrete physical prepared-resource lifetime.
   // This is neither publication ordering nor normalized semantic identity.
   uint64_t preparedResourceGeneration{0};
+  OutputMetadataPreparationKind kind{OutputMetadataPreparationKind::PREPARED_RESOURCE};
 };
 
 struct VideoRenderTargetPreparationPublication
@@ -111,15 +112,15 @@ enum class VideoOutputPreparationStatus
   INVALID_AUTHORIZATION,
   INVALID_OUTPUT_STATE,
   MISSING_SURFACE,
-  MISSING_IMAGE_DESCRIPTION,
+  MISSING_OUTPUT_METADATA,
   MISSING_RENDER_TARGET,
   MISSING_GUI,
   INCOMPLETE_SURFACE,
-  INCOMPLETE_IMAGE_DESCRIPTION,
+  INCOMPLETE_OUTPUT_METADATA,
   INCOMPLETE_RENDER_TARGET,
   INCOMPLETE_GUI,
   UNSUPPORTED_SURFACE,
-  UNSUPPORTED_IMAGE_DESCRIPTION,
+  UNSUPPORTED_OUTPUT_METADATA,
   UNSUPPORTED_RENDER_TARGET,
   UNSUPPORTED_GUI,
   STALE_RENDER_TARGET,
@@ -140,7 +141,7 @@ enum class OutputPreparationComponentMask : uint8_t
 {
   NONE = 0,
   SURFACE = 1 << 0,
-  IMAGE_DESCRIPTION = 1 << 1,
+  OUTPUT_METADATA = 1 << 1,
   RENDER_TARGET = 1 << 2,
   GUI = 1 << 3,
 };

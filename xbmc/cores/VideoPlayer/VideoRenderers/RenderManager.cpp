@@ -96,19 +96,19 @@ const char* ToString(KODI::VIDEO::VideoOutputPreparationStatus status)
     case VideoOutputPreparationStatus::INVALID_AUTHORIZATION: return "INVALID_AUTHORIZATION";
     case VideoOutputPreparationStatus::INVALID_OUTPUT_STATE: return "INVALID_OUTPUT_STATE";
     case VideoOutputPreparationStatus::MISSING_SURFACE: return "MISSING_SURFACE";
-    case VideoOutputPreparationStatus::MISSING_IMAGE_DESCRIPTION:
-      return "MISSING_IMAGE_DESCRIPTION";
+    case VideoOutputPreparationStatus::MISSING_OUTPUT_METADATA:
+      return "MISSING_OUTPUT_METADATA";
     case VideoOutputPreparationStatus::MISSING_RENDER_TARGET: return "MISSING_RENDER_TARGET";
     case VideoOutputPreparationStatus::MISSING_GUI: return "MISSING_GUI";
     case VideoOutputPreparationStatus::INCOMPLETE_SURFACE: return "INCOMPLETE_SURFACE";
-    case VideoOutputPreparationStatus::INCOMPLETE_IMAGE_DESCRIPTION:
-      return "INCOMPLETE_IMAGE_DESCRIPTION";
+    case VideoOutputPreparationStatus::INCOMPLETE_OUTPUT_METADATA:
+      return "INCOMPLETE_OUTPUT_METADATA";
     case VideoOutputPreparationStatus::INCOMPLETE_RENDER_TARGET:
       return "INCOMPLETE_RENDER_TARGET";
     case VideoOutputPreparationStatus::INCOMPLETE_GUI: return "INCOMPLETE_GUI";
     case VideoOutputPreparationStatus::UNSUPPORTED_SURFACE: return "UNSUPPORTED_SURFACE";
-    case VideoOutputPreparationStatus::UNSUPPORTED_IMAGE_DESCRIPTION:
-      return "UNSUPPORTED_IMAGE_DESCRIPTION";
+    case VideoOutputPreparationStatus::UNSUPPORTED_OUTPUT_METADATA:
+      return "UNSUPPORTED_OUTPUT_METADATA";
     case VideoOutputPreparationStatus::UNSUPPORTED_RENDER_TARGET:
       return "UNSUPPORTED_RENDER_TARGET";
     case VideoOutputPreparationStatus::UNSUPPORTED_GUI: return "UNSUPPORTED_GUI";
@@ -128,20 +128,20 @@ const char* ToString(KODI::VIDEO::OutputPreparationComponentMask components)
   {
     case 0: return "NONE";
     case 1: return "SURFACE";
-    case 2: return "IMAGE_DESCRIPTION";
-    case 3: return "SURFACE|IMAGE_DESCRIPTION";
+    case 2: return "OUTPUT_METADATA";
+    case 3: return "SURFACE|OUTPUT_METADATA";
     case 4: return "RENDER_TARGET";
     case 5: return "SURFACE|RENDER_TARGET";
-    case 6: return "IMAGE_DESCRIPTION|RENDER_TARGET";
-    case 7: return "SURFACE|IMAGE_DESCRIPTION|RENDER_TARGET";
+    case 6: return "OUTPUT_METADATA|RENDER_TARGET";
+    case 7: return "SURFACE|OUTPUT_METADATA|RENDER_TARGET";
     case 8: return "GUI";
     case 9: return "SURFACE|GUI";
-    case 10: return "IMAGE_DESCRIPTION|GUI";
-    case 11: return "SURFACE|IMAGE_DESCRIPTION|GUI";
+    case 10: return "OUTPUT_METADATA|GUI";
+    case 11: return "SURFACE|OUTPUT_METADATA|GUI";
     case 12: return "RENDER_TARGET|GUI";
     case 13: return "SURFACE|RENDER_TARGET|GUI";
-    case 14: return "IMAGE_DESCRIPTION|RENDER_TARGET|GUI";
-    case 15: return "SURFACE|IMAGE_DESCRIPTION|RENDER_TARGET|GUI";
+    case 14: return "OUTPUT_METADATA|RENDER_TARGET|GUI";
+    case 15: return "SURFACE|OUTPUT_METADATA|RENDER_TARGET|GUI";
   }
   return "INVALID";
 }
@@ -164,6 +164,7 @@ bool HasSameOutputAdapterPreparation(
          left.metadata.nativeHlg == right.metadata.nativeHlg &&
          left.metadata.preparedResourceGeneration ==
              right.metadata.preparedResourceGeneration &&
+         left.metadata.kind == right.metadata.kind &&
          left.target.generation == right.target.generation &&
          left.target.executionContextGeneration == right.target.executionContextGeneration &&
          left.target.encoding == right.target.encoding && left.target.range == right.target.range &&
@@ -202,6 +203,7 @@ bool HasSameNonGuiOutputAdapterPreparation(
          left.metadata.nativeHlg == right.metadata.nativeHlg &&
          left.metadata.preparedResourceGeneration ==
              right.metadata.preparedResourceGeneration &&
+         left.metadata.kind == right.metadata.kind &&
          left.target.generation == right.target.generation &&
          left.target.executionContextGeneration == right.target.executionContextGeneration &&
          left.target.encoding == right.target.encoding && left.target.range == right.target.range &&
@@ -1473,6 +1475,68 @@ void CRenderManager::PublishOutputPreparationProducerSnapshotsAfterRender(
         requiresOutputTupleRequalification =
             requiresOutputTupleRequalification ||
             result.status == OutputPreparationPublicationStatus::PUBLISHED;
+      }
+    }
+
+    const auto nativeSdrSurface = m_outputPreparationCollector.StoredSurfacePreparation();
+    const bool nativeSdrOutput =
+        current->policy.execution == ColorExecutionDisposition::DIRECT &&
+        current->policy.desiredOutput.encoding == OutputEncoding::SDR_BT709 &&
+        current->policy.desiredOutput.mode == VideoOutputMode::SDR;
+    if (nativeSdrOutput && nativeSdrSurface &&
+        nativeSdrSurface->availability == OutputPreparationAvailability::AVAILABLE &&
+        nativeSdrSurface->range && nativeSdrSurface->publicationGeneration != 0 &&
+        m_outputPreparationSurfaceCollection.collectorQualificationGeneration ==
+            collectorQualificationGeneration &&
+        m_outputPreparationSurfaceCollection.producerPublicationGeneration ==
+            nativeSdrSurface->publicationGeneration &&
+        (m_outputPreparationMetadataCollection.collectorQualificationGeneration !=
+             collectorQualificationGeneration ||
+         m_outputPreparationMetadataCollection.producerPublicationGeneration !=
+             nativeSdrSurface->publicationGeneration))
+    {
+      if (m_outputPreparationNativeSdrMetadataLogicalPublicationGeneration ==
+          std::numeric_limits<uint64_t>::max())
+      {
+        CLog::LogF(LOGERROR, "OUTPUT-PREPARATION native SDR metadata generation exhausted");
+      }
+      else
+      {
+        const auto parameters = BuildOutputImageDescriptionPreparationContract(
+            current->policy.desiredOutput, *nativeSdrSurface->range);
+        if (parameters && parameters->encoding == nativeSdrSurface->encoding)
+        {
+          const uint64_t logicalPublicationGeneration =
+              m_outputPreparationNativeSdrMetadataLogicalPublicationGeneration + 1;
+          const OutputImageDescriptionPreparationPublication publication{
+              logicalPublicationGeneration,
+              OutputPreparationAvailability::AVAILABLE,
+              parameters->encoding,
+              parameters->primaries,
+              parameters->transfer,
+              parameters->range,
+              OutputPreparationSupport::UNSUPPORTED,
+              OutputPreparationSupport::UNSUPPORTED,
+              0,
+              OutputMetadataPreparationKind::NATIVE_SDR};
+          const auto result = m_outputPreparationCollector.PublishImageDescription(publication);
+          if (accepted(result))
+          {
+            m_outputPreparationNativeSdrMetadataLogicalPublicationGeneration =
+                logicalPublicationGeneration;
+            m_outputPreparationMetadataCollection = {
+                collectorQualificationGeneration, nativeSdrSurface->publicationGeneration};
+            anyAccepted = true;
+            requiresOutputTupleRequalification =
+                requiresOutputTupleRequalification ||
+                result.status == OutputPreparationPublicationStatus::PUBLISHED;
+          }
+          else if (result.status == OutputPreparationPublicationStatus::STALE)
+          {
+            m_outputPreparationNativeSdrMetadataLogicalPublicationGeneration =
+                logicalPublicationGeneration;
+          }
+        }
       }
     }
 
@@ -4586,6 +4650,10 @@ void CRenderManager::RevokeOutputPreparationCollectorLocked(
   ++m_outputPreparationCollectorQualificationGeneration;
   m_outputPreparationCollector = {};
   m_outputAdapterPreparation.reset();
+  m_outputPreparationSurfaceCollection = {};
+  m_outputPreparationMetadataCollection = {};
+  m_outputPreparationGuiCollection = {};
+  m_outputPreparationTargetCollection = {};
 
   complete(VideoAuthorityTargetOutcome::LOGICAL_AUTHORITY_REVOKED,
            VideoAuthorityTargetObligation::LOGICAL_AUTHORITY);
@@ -5500,7 +5568,7 @@ CRenderManager::BuildOutputImageDescriptionPreparationCommandLocked()
     return std::nullopt;
   m_lastOutputImageDescriptionPreparationCommand = command;
   LogOutputPreparationTransitionLocked(
-      *current, VideoOutputPreparationStatus::MISSING_IMAGE_DESCRIPTION, true);
+      *current, VideoOutputPreparationStatus::MISSING_OUTPUT_METADATA, true);
   return command;
 }
 

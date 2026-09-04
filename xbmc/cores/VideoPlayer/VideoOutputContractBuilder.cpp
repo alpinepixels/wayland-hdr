@@ -100,6 +100,9 @@ bool HasValidAdapterEnums(const VideoOutputAdapterPreparation& preparation)
                  {OutputPreparationSupport::UNSUPPORTED, OutputPreparationSupport::SUPPORTED}) &&
          IsOneOf(preparation.metadata.nativeHlg,
                  {OutputPreparationSupport::UNSUPPORTED, OutputPreparationSupport::SUPPORTED}) &&
+         IsOneOf(preparation.metadata.kind,
+                 {OutputMetadataPreparationKind::PREPARED_RESOURCE,
+                  OutputMetadataPreparationKind::NATIVE_SDR}) &&
          IsOneOf(preparation.target.encoding,
                  {OutputEncoding::SDR_BT709, OutputEncoding::PQ_BT2020, OutputEncoding::HLG_BT2020,
                   OutputEncoding::NATIVE_DOLBY_VISION, OutputEncoding::INVALID}) &&
@@ -207,7 +210,15 @@ VideoOutputContractBuildResult BuildVideoOutputContracts(
     return result;
   }
   if (preparation.metadata.generation == 0 ||
-      preparation.metadata.preparedResourceGeneration == 0)
+      (preparation.metadata.kind == OutputMetadataPreparationKind::PREPARED_RESOURCE &&
+       preparation.metadata.preparedResourceGeneration == 0) ||
+      (preparation.metadata.kind == OutputMetadataPreparationKind::NATIVE_SDR &&
+       (preparation.metadata.preparedResourceGeneration != 0 ||
+        preparation.metadata.encoding != OutputSurfaceEncoding::SDR ||
+        preparation.metadata.primaries != OutputColorPrimaries::BT709 ||
+        preparation.metadata.transfer != OutputColorTransfer::SDR ||
+        preparation.metadata.staticMetadata != OutputPreparationSupport::UNSUPPORTED ||
+        preparation.metadata.nativeHlg != OutputPreparationSupport::UNSUPPORTED)))
   {
     result.status = VideoOutputContractBuildStatus::MISSING_METADATA_FACTS;
     return result;

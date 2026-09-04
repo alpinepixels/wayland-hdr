@@ -22,6 +22,8 @@ bool IsValidEnum(Enum value)
     return value == Enum::AVAILABLE || value == Enum::INCOMPLETE || value == Enum::UNSUPPORTED;
   if constexpr (std::is_same_v<Enum, OutputPreparationSupport>)
     return value == Enum::SUPPORTED || value == Enum::UNSUPPORTED;
+  if constexpr (std::is_same_v<Enum, OutputMetadataPreparationKind>)
+    return value == Enum::PREPARED_RESOURCE || value == Enum::NATIVE_SDR;
   if constexpr (std::is_same_v<Enum, OutputSurfaceEncoding>)
     return value == Enum::SDR || value == Enum::PQ || value == Enum::HLG;
   if constexpr (std::is_same_v<Enum, OutputColorPrimaries>)
@@ -60,7 +62,7 @@ bool SameMetadataSemantics(const OutputImageDescriptionPreparationPublication& l
   return left.availability == right.availability && left.encoding == right.encoding &&
          left.primaries == right.primaries && left.transfer == right.transfer &&
          left.range == right.range && left.staticMetadata == right.staticMetadata &&
-         left.nativeHlg == right.nativeHlg;
+         left.nativeHlg == right.nativeHlg && left.kind == right.kind;
 }
 
 bool SameTargetSemantics(const VideoRenderTargetPreparationPublication& left,
@@ -90,7 +92,8 @@ bool SamePublication(const OutputImageDescriptionPreparationPublication& left,
                      const OutputImageDescriptionPreparationPublication& right)
 {
   return SameMetadataSemantics(left, right) &&
-         left.preparedResourceGeneration == right.preparedResourceGeneration;
+         left.preparedResourceGeneration == right.preparedResourceGeneration &&
+         left.kind == right.kind;
 }
 
 bool SamePublication(const VideoRenderTargetPreparationPublication& left,
@@ -124,12 +127,23 @@ bool IsValid(const OutputSurfacePreparationPublication& value)
 
 bool IsValid(const OutputImageDescriptionPreparationPublication& value)
 {
-  return HasCommonValidFields(value) && IsValidEnum(value.encoding) &&
-         IsValidEnum(value.primaries) && IsValidEnum(value.transfer) &&
-         (!value.range || IsValidEnum(*value.range)) && IsValidEnum(value.staticMetadata) &&
-         IsValidEnum(value.nativeHlg) &&
+  const bool common = HasCommonValidFields(value) && IsValidEnum(value.encoding) &&
+                      IsValidEnum(value.primaries) && IsValidEnum(value.transfer) &&
+                      (!value.range || IsValidEnum(*value.range)) &&
+                      IsValidEnum(value.staticMetadata) && IsValidEnum(value.nativeHlg) &&
+                      IsValidEnum(value.kind);
+  if (!common)
+    return false;
+  if (value.kind == OutputMetadataPreparationKind::PREPARED_RESOURCE)
+    return value.availability != OutputPreparationAvailability::AVAILABLE ||
+           value.preparedResourceGeneration != 0;
+  return value.preparedResourceGeneration == 0 &&
          (value.availability != OutputPreparationAvailability::AVAILABLE ||
-          value.preparedResourceGeneration != 0);
+          (value.encoding == OutputSurfaceEncoding::SDR &&
+           value.primaries == OutputColorPrimaries::BT709 &&
+           value.transfer == OutputColorTransfer::SDR &&
+           value.staticMetadata == OutputPreparationSupport::UNSUPPORTED &&
+           value.nativeHlg == OutputPreparationSupport::UNSUPPORTED));
 }
 
 bool IsValid(const VideoRenderTargetPreparationPublication& value)
@@ -250,7 +264,7 @@ VideoOutputPreparationResult VideoOutputPreparationCollector::Prepare(
   }
   if (!m_metadata)
   {
-    result.status = VideoOutputPreparationStatus::MISSING_IMAGE_DESCRIPTION;
+    result.status = VideoOutputPreparationStatus::MISSING_OUTPUT_METADATA;
     return result;
   }
   if (!m_target)
@@ -274,8 +288,8 @@ VideoOutputPreparationResult VideoOutputPreparationCollector::Prepare(
   if (m_metadata->publication.availability != OutputPreparationAvailability::AVAILABLE)
   {
     result.status = MissingStatus(m_metadata->publication.availability,
-                                  VideoOutputPreparationStatus::INCOMPLETE_IMAGE_DESCRIPTION,
-                                  VideoOutputPreparationStatus::UNSUPPORTED_IMAGE_DESCRIPTION);
+                                  VideoOutputPreparationStatus::INCOMPLETE_OUTPUT_METADATA,
+                                  VideoOutputPreparationStatus::UNSUPPORTED_OUTPUT_METADATA);
     return result;
   }
   if (m_target->publication.availability != OutputPreparationAvailability::AVAILABLE)
@@ -299,7 +313,7 @@ VideoOutputPreparationResult VideoOutputPreparationCollector::Prepare(
   }
   if (!m_metadata->publication.range)
   {
-    result.status = VideoOutputPreparationStatus::INCOMPLETE_IMAGE_DESCRIPTION;
+    result.status = VideoOutputPreparationStatus::INCOMPLETE_OUTPUT_METADATA;
     return result;
   }
   if (!m_target->publication.range)
@@ -334,7 +348,8 @@ VideoOutputPreparationResult VideoOutputPreparationCollector::Prepare(
       *m_metadata->publication.range,
       m_metadata->publication.staticMetadata,
       m_metadata->publication.nativeHlg,
-      m_metadata->publication.preparedResourceGeneration};
+      m_metadata->publication.preparedResourceGeneration,
+      m_metadata->publication.kind};
   result.preparation.target = {m_target->semanticGeneration,
                                target.executionContextGeneration,
                                target.encoding,
@@ -412,7 +427,7 @@ OutputPreparationComponentMask VideoOutputPreparationCollector::StoredComponentM
   if (m_surface)
     mask |= static_cast<uint8_t>(OutputPreparationComponentMask::SURFACE);
   if (m_metadata)
-    mask |= static_cast<uint8_t>(OutputPreparationComponentMask::IMAGE_DESCRIPTION);
+    mask |= static_cast<uint8_t>(OutputPreparationComponentMask::OUTPUT_METADATA);
   if (m_target)
     mask |= static_cast<uint8_t>(OutputPreparationComponentMask::RENDER_TARGET);
   if (m_gui)

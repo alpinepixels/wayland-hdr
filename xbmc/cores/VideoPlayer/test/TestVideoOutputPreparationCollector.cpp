@@ -8,6 +8,7 @@
 #include "windowing/WinSystem.h"
 
 #include <limits>
+#include <functional>
 #include <type_traits>
 #include <utility>
 
@@ -105,6 +106,106 @@ GuiCompositePreparationPublication Gui(uint64_t generation = 1)
           203.0F,
           OutputColorRange::FULL,
           OutputPreparationSupport::UNSUPPORTED};
+}
+
+OutputSurfacePreparationPublication SdrSurface(uint64_t generation = 1)
+{
+  auto value = Surface(generation);
+  value.encoding = OutputSurfaceEncoding::SDR;
+  value.channelDepth = 8;
+  return value;
+}
+
+OutputImageDescriptionPreparationPublication NativeSdrMetadata(uint64_t generation = 1)
+{
+  return {generation, OutputPreparationAvailability::AVAILABLE, OutputSurfaceEncoding::SDR,
+          OutputColorPrimaries::BT709, OutputColorTransfer::SDR, OutputColorRange::FULL,
+          OutputPreparationSupport::UNSUPPORTED, OutputPreparationSupport::UNSUPPORTED, 0,
+          OutputMetadataPreparationKind::NATIVE_SDR};
+}
+
+OutputImageDescriptionPreparationPublication ResourceSdrMetadata(uint64_t generation = 1)
+{
+  auto value = NativeSdrMetadata(generation);
+  value.kind = OutputMetadataPreparationKind::PREPARED_RESOURCE;
+  value.preparedResourceGeneration = 101;
+  return value;
+}
+
+VideoRenderTargetPreparationPublication SdrTarget(uint64_t generation = 1)
+{
+  auto value = Target(generation);
+  value.encoding = OutputEncoding::SDR_BT709;
+  return value;
+}
+
+GuiCompositePreparationPublication SdrGui(uint64_t generation = 1)
+{
+  auto value = Gui(generation);
+  value.encoding = GuiCompositeEncoding::SDR_DIRECT;
+  return value;
+}
+
+void PublishCompleteSdr(VideoOutputPreparationCollector& collector,
+                        const OutputImageDescriptionPreparationPublication& metadata)
+{
+  EXPECT_EQ(collector.PublishSurface(SdrSurface()).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  EXPECT_EQ(collector.PublishImageDescription(metadata).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  EXPECT_EQ(collector.PublishRenderTarget(SdrTarget()).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  EXPECT_EQ(collector.PublishGui(SdrGui()).status, OutputPreparationPublicationStatus::PUBLISHED);
+}
+
+TEST(TestVideoOutputPreparationCollector, NativeSdrMetadataIsValidWithoutResource)
+{
+  VideoOutputPreparationCollector collector;
+  PublishCompleteSdr(collector, NativeSdrMetadata());
+  EXPECT_TRUE(collector.Prepare(Authorization(), SdrOutput(), 9).IsValid());
+}
+
+TEST(TestVideoOutputPreparationCollector, MetadataPreparationKindsValidateResourceOwnership)
+{
+  VideoOutputPreparationCollector collector;
+  auto native = NativeSdrMetadata();
+  native.preparedResourceGeneration = 101;
+  EXPECT_EQ(collector.PublishImageDescription(native).status,
+            OutputPreparationPublicationStatus::INVALID);
+
+  auto resource = ResourceSdrMetadata();
+  resource.preparedResourceGeneration = 0;
+  EXPECT_EQ(collector.PublishImageDescription(resource).status,
+            OutputPreparationPublicationStatus::INVALID);
+}
+
+TEST(TestVideoOutputPreparationCollector, NativeSdrMetadataRejectsHdrSemantics)
+{
+  const std::array<std::function<void(OutputImageDescriptionPreparationPublication&)>, 5> mutate{
+      [](auto& value) { value.encoding = OutputSurfaceEncoding::PQ; },
+      [](auto& value) { value.primaries = OutputColorPrimaries::BT2020; },
+      [](auto& value) { value.transfer = OutputColorTransfer::PQ; },
+      [](auto& value) { value.staticMetadata = OutputPreparationSupport::SUPPORTED; },
+      [](auto& value) { value.nativeHlg = OutputPreparationSupport::SUPPORTED; }};
+  for (const auto& change : mutate)
+  {
+    VideoOutputPreparationCollector collector;
+    auto native = NativeSdrMetadata();
+    change(native);
+    EXPECT_EQ(collector.PublishImageDescription(native).status,
+              OutputPreparationPublicationStatus::INVALID);
+  }
+}
+
+TEST(TestVideoOutputPreparationCollector, MetadataPreparationKindsAreDistinctSemantics)
+{
+  VideoOutputPreparationCollector collector;
+  ASSERT_EQ(collector.PublishImageDescription(NativeSdrMetadata()).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  EXPECT_EQ(collector.PublishImageDescription(ResourceSdrMetadata(2)).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  EXPECT_EQ(collector.PublishImageDescription(NativeSdrMetadata(3)).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
 }
 
 TEST(TestVideoOutputPreparationCollector, StoredTargetExecutionContextRequiresTargetPublication)
@@ -209,7 +310,7 @@ TEST(TestVideoOutputPreparationCollector, ReportsEachMissingComponent)
   ASSERT_EQ(collector.PublishSurface(Surface()).status,
             OutputPreparationPublicationStatus::PUBLISHED);
   EXPECT_EQ(collector.Prepare(Authorization(), PqOutput(), 9).status,
-            VideoOutputPreparationStatus::MISSING_IMAGE_DESCRIPTION);
+            VideoOutputPreparationStatus::MISSING_OUTPUT_METADATA);
   ASSERT_EQ(collector.PublishImageDescription(Metadata()).status,
             OutputPreparationPublicationStatus::PUBLISHED);
   EXPECT_EQ(collector.Prepare(Authorization(), PqOutput(), 9).status,
@@ -246,7 +347,7 @@ TEST(TestVideoOutputPreparationCollector, MissingRangeRemainsTypedIncomplete)
             OutputPreparationPublicationStatus::PUBLISHED);
   ASSERT_EQ(collector.PublishGui(Gui()).status, OutputPreparationPublicationStatus::PUBLISHED);
   EXPECT_EQ(collector.Prepare(Authorization(), PqOutput(), 9).status,
-            VideoOutputPreparationStatus::INCOMPLETE_IMAGE_DESCRIPTION);
+            VideoOutputPreparationStatus::INCOMPLETE_OUTPUT_METADATA);
 
   collector = {};
   auto target = Target();
@@ -627,7 +728,7 @@ TEST(TestVideoOutputPreparationCollector, RejectsStaticMetadataCapabilityMismatc
 TEST(TestVideoOutputPreparationCollector, UnavailableComponentsAreTyped)
 {
   constexpr std::array expected{VideoOutputPreparationStatus::UNSUPPORTED_SURFACE,
-                                VideoOutputPreparationStatus::UNSUPPORTED_IMAGE_DESCRIPTION,
+                                VideoOutputPreparationStatus::UNSUPPORTED_OUTPUT_METADATA,
                                 VideoOutputPreparationStatus::UNSUPPORTED_RENDER_TARGET,
                                 VideoOutputPreparationStatus::UNSUPPORTED_GUI};
   for (int component = 0; component < 4; ++component)

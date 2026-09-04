@@ -20,6 +20,12 @@ enum class OutputPreparationSupport
   SUPPORTED,
 };
 
+enum class OutputMetadataPreparationKind
+{
+  PREPARED_RESOURCE,
+  NATIVE_SDR,
+};
+
 struct PhysicalOutputSurfacePreparation
 {
   uint64_t generation{0};
@@ -41,6 +47,7 @@ struct OutputImageDescriptionPreparation
   OutputPreparationSupport nativeHlg{OutputPreparationSupport::UNSUPPORTED};
   // Producer-owned identity of the concrete prepared metadata resource.
   uint64_t preparedResourceGeneration{0};
+  OutputMetadataPreparationKind kind{OutputMetadataPreparationKind::PREPARED_RESOURCE};
 };
 
 struct VideoRenderTargetPreparation

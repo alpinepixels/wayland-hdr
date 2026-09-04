@@ -1901,6 +1901,15 @@ public:
     return manager.m_outputPreparationCollector.m_surface->publication;
   }
 
+  static std::optional<KODI::VIDEO::OutputImageDescriptionPreparationPublication>
+  StoredMetadataPreparationPublication(const CRenderManager& manager)
+  {
+    std::unique_lock lock(manager.m_presentlock);
+    if (!manager.m_outputPreparationCollector.m_metadata)
+      return std::nullopt;
+    return manager.m_outputPreparationCollector.m_metadata->publication;
+  }
+
   static std::optional<KODI::VIDEO::VideoRenderTargetPreparationPublication>
   StoredRenderTargetPreparationPublication(const CRenderManager& manager)
   {
@@ -2730,6 +2739,16 @@ Stage6ProducerSnapshots MakeStage6ProducerSnapshots()
         203.0F,
         OutputColorRange::FULL,
         OutputPreparationSupport::UNSUPPORTED}}};
+}
+
+Stage6ProducerSnapshots MakeNativeSdrProducerSnapshots()
+{
+  auto snapshots = MakeStage6ProducerSnapshots();
+  snapshots.surface.facts.encoding = KODI::VIDEO::OutputSurfaceEncoding::SDR;
+  snapshots.surface.facts.channelDepth = 8;
+  snapshots.target.facts.encoding = KODI::VIDEO::OutputEncoding::SDR_BT709;
+  snapshots.gui.facts.encoding = KODI::VIDEO::GuiCompositeEncoding::SDR_DIRECT;
+  return snapshots;
 }
 
 Stage4APublications MakeStage4APublications(
@@ -12481,6 +12500,7 @@ bool HasSameOutputAdapterPreparationForTest(
          left.metadata.nativeHlg == right.metadata.nativeHlg &&
          left.metadata.preparedResourceGeneration ==
              right.metadata.preparedResourceGeneration &&
+         left.metadata.kind == right.metadata.kind &&
          left.target.generation == right.target.generation &&
          left.target.executionContextGeneration ==
              right.target.executionContextGeneration &&
@@ -13312,6 +13332,33 @@ TEST(TestRenderManagerOutputPreparation,
             frame.colorPolicy.rendererGeneration);
   EXPECT_EQ(target->executionContextGeneration,
             producer.target.facts.executionContextGeneration);
+}
+
+TEST(TestRenderManagerOutputPreparation,
+     DirectSdrPublishesNativeMetadataWithoutImageDescriptionCommand)
+{
+  using namespace KODI::VIDEO;
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CRenderManager manager(clock, nullptr);
+  auto frame = ConfigureStage4ACurrent(manager, 88305);
+  frame.colorPolicy = AuthoritativeOutputPolicy(manager, OutputEncoding::SDR_BT709);
+  CTestRenderManagerFlushAccess::SetCurrent(manager, frame);
+  const auto producer = MakeNativeSdrProducerSnapshots();
+
+  CTestRenderManagerFlushAccess::PublishOutputPreparationProducerSnapshotsAfterRender(
+      manager, frame, producer.surface, producer.target, producer.gui);
+
+  const auto metadata =
+      CTestRenderManagerFlushAccess::StoredMetadataPreparationPublication(manager);
+  ASSERT_TRUE(metadata);
+  EXPECT_EQ(metadata->kind, OutputMetadataPreparationKind::NATIVE_SDR);
+  EXPECT_EQ(metadata->preparedResourceGeneration, 0U);
+  const auto accepted = CTestRenderManagerFlushAccess::AcceptedOutputPreparation(manager);
+  ASSERT_TRUE(accepted);
+  EXPECT_EQ(accepted->metadata.kind, OutputMetadataPreparationKind::NATIVE_SDR);
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::LastOutputImageDescriptionPreparationCommand(
+                   manager));
 }
 
 TEST(TestRenderManagerOutputPreparation,
