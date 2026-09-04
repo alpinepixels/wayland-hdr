@@ -1277,6 +1277,7 @@ void CRenderManager::PublishOutputPreparationProducerSnapshotsAfterRender(
 
   std::optional<AuthorityRevocationSnapshot> revocation;
   std::optional<OutputImageDescriptionPreparationCommand> preparationCommand;
+  std::optional<OutputSurfacePreparationPublication> acceptedSurface;
 
   {
     // One lock makes the copied S/T/G batch exact against one current
@@ -1452,12 +1453,68 @@ void CRenderManager::PublishOutputPreparationProducerSnapshotsAfterRender(
         updatedGuiPreparedResourceGeneration != previousGuiPreparedResourceGeneration;
     if (requiresOutputTupleRequalification)
       preparationCommand = BuildOutputImageDescriptionPreparationCommandLocked();
+
+    const auto storedSurface = m_outputPreparationCollector.StoredSurfacePreparation();
+    if (m_outputAdapterPreparation && storedSurface &&
+        storedSurface->availability == OutputPreparationAvailability::AVAILABLE &&
+        storedSurface->publicationGeneration != 0 &&
+        m_outputPreparationSurfaceCollection.collectorQualificationGeneration ==
+            collectorQualificationGeneration &&
+        m_outputPreparationSurfaceCollection.producerPublicationGeneration ==
+            storedSurface->publicationGeneration &&
+        storedSurface->range &&
+        m_outputAdapterPreparation->surface.generation != 0 &&
+        m_outputAdapterPreparation->surface.encoding == storedSurface->encoding &&
+        m_outputAdapterPreparation->surface.channelDepth == storedSurface->channelDepth &&
+        m_outputAdapterPreparation->surface.range == *storedSurface->range &&
+        m_outputAdapterPreparation->surface.nativeHlg == storedSurface->nativeHlg)
+    {
+      acceptedSurface = *storedSurface;
+    }
   }
 
   if (revocation)
     ExecuteAuthorityRevocationFanoutUnlocked(*revocation);
   if (preparationCommand)
     DispatchOutputImageDescriptionPreparation(*preparationCommand);
+
+  const auto presentation = GetVideoPresentationInfo();
+  if (!presentation.IsCurrent() || presentation.identity.epoch != renderedFrame.identity.epoch ||
+      presentation.identity.sequence != renderedFrame.identity.sequence ||
+      presentation.identity.timelineGeneration != renderedFrame.identity.timelineGeneration ||
+      presentation.handle != renderedFrame.handle)
+  {
+    return;
+  }
+
+  const auto& records = m_runtimeQualificationProbe.Records();
+  const auto previous = std::find_if(
+      records.crbegin(), records.crend(), [&](const auto& record)
+      {
+        return record.presentation.identity.epoch == presentation.identity.epoch &&
+               record.presentation.identity.sequence == presentation.identity.sequence &&
+               record.presentation.identity.timelineGeneration ==
+                   presentation.identity.timelineGeneration &&
+               record.presentation.handle == presentation.handle &&
+               record.presentation.rendererCapabilities.rendererExecutionGeneration ==
+                   presentation.rendererCapabilities.rendererExecutionGeneration;
+      });
+  if (previous == records.crend())
+    return;
+
+  auto evidence = previous->evidence;
+  evidence.event = "output-surface";
+  if (acceptedSurface)
+  {
+    evidence.eglChannelDepth = std::to_string(acceptedSurface->channelDepth);
+    evidence.eglSurfaceGeneration = std::to_string(acceptedSurface->publicationGeneration);
+  }
+  else
+  {
+    evidence.eglChannelDepth = "UNKNOWN";
+    evidence.eglSurfaceGeneration = "UNKNOWN";
+  }
+  ObserveVideoRuntimeQualification(presentation, std::move(evidence));
 }
 
 void CRenderManager::SetOutputImageDescriptionPreparationPlatform(

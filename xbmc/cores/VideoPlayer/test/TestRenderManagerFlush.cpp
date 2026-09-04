@@ -13294,6 +13294,61 @@ TEST(TestRenderManagerOutputPreparation,
 }
 
 TEST(TestRenderManagerOutputPreparation,
+     AcceptedSurfaceFeedsRuntimeQualificationWithPhysicalLifetime)
+{
+  using namespace KODI::VIDEO;
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CRenderManager manager(clock, nullptr);
+  const auto frame = ConfigureStage4ACurrent(manager, 88315);
+  CTestRenderManagerFlushAccess::SetOutputPreparation(
+      manager, CTestRenderManagerFlushAccess::OutputPreparation());
+
+  VideoRuntimeQualificationEvidence evidence;
+  evidence.event = "render-success";
+  evidence.outcome = VideoRuntimeQualificationOutcome::PASS;
+  evidence.renderQualified = true;
+  evidence.processingTarget = "RGBA16_FLOAT_OR_BETTER";
+  manager.PublishVideoRuntimeQualification(evidence);
+
+  auto producer = MakeStage6ProducerSnapshots();
+  CTestRenderManagerFlushAccess::PublishOutputPreparationProducerSnapshotsAfterRender(
+      manager, frame, producer.surface, producer.target, producer.gui);
+  const auto& firstRecords = CTestRenderManagerFlushAccess::RuntimeQualificationRecords(manager);
+  ASSERT_EQ(firstRecords.size(), 2U);
+  EXPECT_EQ(firstRecords.back().evidence.eglChannelDepth, "10");
+  EXPECT_EQ(firstRecords.back().evidence.eglSurfaceGeneration, "11");
+  EXPECT_EQ(firstRecords.back().evidence.processingTarget, "RGBA16_FLOAT_OR_BETTER");
+  EXPECT_EQ(firstRecords.back().evidence.waylandCommitted, "UNKNOWN");
+  EXPECT_NE(firstRecords.back().Serialize().find("physical_depth=UNKNOWN_NOT_OBSERVABLE"),
+            std::string::npos);
+
+  CTestRenderManagerFlushAccess::PublishOutputPreparationProducerSnapshotsAfterRender(
+      manager, frame, producer.surface, producer.target, producer.gui);
+  EXPECT_EQ(CTestRenderManagerFlushAccess::RuntimeQualificationRecords(manager).size(), 2U);
+
+  producer.surface.publicationGeneration = 12;
+  CTestRenderManagerFlushAccess::PublishOutputPreparationProducerSnapshotsAfterRender(
+      manager, frame, producer.surface, producer.target, producer.gui);
+  const auto& replacementRecords =
+      CTestRenderManagerFlushAccess::RuntimeQualificationRecords(manager);
+  ASSERT_EQ(replacementRecords.size(), 3U);
+  EXPECT_EQ(replacementRecords.back().evidence.eglChannelDepth, "10");
+  EXPECT_EQ(replacementRecords.back().evidence.eglSurfaceGeneration, "12");
+
+  producer.surface.publicationGeneration = 13;
+  producer.surface.facts.availability = OutputPreparationAvailability::INCOMPLETE;
+  producer.surface.facts.channelDepth = 0;
+  producer.surface.facts.range.reset();
+  CTestRenderManagerFlushAccess::PublishOutputPreparationProducerSnapshotsAfterRender(
+      manager, frame, producer.surface, producer.target, producer.gui);
+  const auto& retiredRecords = CTestRenderManagerFlushAccess::RuntimeQualificationRecords(manager);
+  ASSERT_EQ(retiredRecords.size(), 4U);
+  EXPECT_EQ(retiredRecords.back().evidence.eglChannelDepth, "UNKNOWN");
+  EXPECT_EQ(retiredRecords.back().evidence.eglSurfaceGeneration, "UNKNOWN");
+}
+
+TEST(TestRenderManagerOutputPreparation,
      EquivalentFrameAdvancesOnlyLogicalTargetPublication)
 {
   using namespace KODI::VIDEO;
