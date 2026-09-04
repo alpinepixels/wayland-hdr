@@ -1407,34 +1407,10 @@ KODI::WINDOWING::WAYLAND::ExecuteWaylandQualifiedSurfaceTransitionHandoff(
     }
     return Status::INVALID;
   };
-  const auto statusName = [](QualifiedOutputSurfaceTransitionStatus status)
-  {
-    switch (status)
-    {
-      case QualifiedOutputSurfaceTransitionStatus::ACCEPTED:
-        return "ACCEPTED";
-      case QualifiedOutputSurfaceTransitionStatus::PENDING:
-        return "PENDING";
-      case QualifiedOutputSurfaceTransitionStatus::REJECTED:
-        return "REJECTED";
-      case QualifiedOutputSurfaceTransitionStatus::STALE:
-        return "STALE";
-    }
-    return "INVALID";
-  };
-
   if (!command.IsTransportValid() || !coordinator)
     return {Status::INVALID, false};
 
-  CLog::Log(LOGINFO,
-            "OUTPUT-SURFACE-SUCCESSOR state=HANDOFF_COLORMANAGER_LOCK_WAIT phase=PRECHECK "
-            "mailbox={} qualification={}",
-            command.mailboxGeneration, command.qualificationGeneration);
   std::unique_lock lock(commandMutex);
-  CLog::Log(LOGINFO,
-            "OUTPUT-SURFACE-SUCCESSOR state=HANDOFF_COLORMANAGER_LOCK_ACQUIRED phase=PRECHECK "
-            "mailbox={} qualification={}",
-            command.mailboxGeneration, command.qualificationGeneration);
   const auto eligibility = coordinator->ValidatePendingOutputSuccessor(command);
   if (eligibility != WaylandPendingOutputSuccessorStatus::ACCEPTED)
     return {statusFromEligibility(eligibility), false};
@@ -1444,13 +1420,7 @@ KODI::WINDOWING::WAYLAND::ExecuteWaylandQualifiedSurfaceTransitionHandoff(
   if (!physicalTransitionHandler)
     return {Status::ACCEPTED, true};
 
-  CLog::Log(LOGINFO,
-            "OUTPUT-SURFACE-SUCCESSOR state=HANDOFF_ENTER_PHYSICAL_HANDLER mailbox={} qualification={}",
-            command.mailboxGeneration, command.qualificationGeneration);
   const auto physicalResult = physicalTransitionHandler(command);
-  CLog::Log(LOGINFO,
-            "OUTPUT-SURFACE-SUCCESSOR state=HANDOFF_PHYSICAL_RESULT status={} mailbox={} qualification={}",
-            statusName(physicalResult), command.mailboxGeneration, command.qualificationGeneration);
   switch (physicalResult)
   {
     case QualifiedOutputSurfaceTransitionStatus::PENDING:
@@ -1463,15 +1433,7 @@ KODI::WINDOWING::WAYLAND::ExecuteWaylandQualifiedSurfaceTransitionHandoff(
       break;
   }
 
-  CLog::Log(LOGINFO,
-            "OUTPUT-SURFACE-SUCCESSOR state=HANDOFF_COLORMANAGER_LOCK_WAIT phase=RECONCILE "
-            "mailbox={} qualification={}",
-            command.mailboxGeneration, command.qualificationGeneration);
   lock.lock();
-  CLog::Log(LOGINFO,
-            "OUTPUT-SURFACE-SUCCESSOR state=HANDOFF_COLORMANAGER_LOCK_ACQUIRED phase=RECONCILE "
-            "mailbox={} qualification={}",
-            command.mailboxGeneration, command.qualificationGeneration);
   const auto reconciledEligibility = coordinator->ValidatePendingOutputSuccessor(command);
   return reconciledEligibility == WaylandPendingOutputSuccessorStatus::ACCEPTED
              ? WaylandQualifiedSurfaceTransitionHandoffResult{Status::ACCEPTED, true}
@@ -1503,12 +1465,6 @@ CColorManager::SubmitCurrentOutputAuthorizationCommand(
   if (!command.IsTransportValid())
     return logReturn(CurrentOutputAuthorizationCommandDeliveryStatus::INVALID, "INVALID_COMMAND");
 
-  // This is transition-only diagnostics. The production helper below owns the
-  // lock/callback split and is also exercised by its deterministic reentrancy
-  // test; CColorManager contributes no second admission mechanism.
-  CLog::Log(LOGINFO,
-            "OUTPUT-SURFACE-SUCCESSOR state=HANDOFF_ENTER_COLORMANAGER mailbox={} qualification={}",
-            command.mailboxGeneration, command.qualificationGeneration);
   const auto physical = ExecuteWaylandQualifiedSurfaceTransitionHandoff(
       m_currentOutputCommandMutex, m_activeOutputTransactionCoordinator,
       m_qualifiedOutputSurfaceTransitionHandler, command);

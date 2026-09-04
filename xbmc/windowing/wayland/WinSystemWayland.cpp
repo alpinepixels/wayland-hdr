@@ -1756,11 +1756,6 @@ CWinSystemWayland::SubmitCurrentOutputAuthorizationCommandWithGuiParticipant(
     const KODI::VIDEO::CurrentOutputAuthorizationCommand& command,
     bool requireGuiParticipant)
 {
-  CLog::Log(LOGINFO,
-            "OUTPUT-SURFACE-SUCCESSOR state=HANDOFF_ENTER_WAYLAND_GUI_PARTICIPANT mailbox={} "
-            "qualification={} gui={}",
-            command.mailboxGeneration, command.qualificationGeneration,
-            requireGuiParticipant ? "required" : "not-required");
   if (m_colorManager)
   {
     const auto status = m_colorManager->SubmitCurrentOutputAuthorizationCommand(

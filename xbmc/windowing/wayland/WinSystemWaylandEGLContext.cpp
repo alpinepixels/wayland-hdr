@@ -129,21 +129,41 @@ bool CWinSystemWaylandEGLContext::StageQualifiedVideoDrawForNextPresent(
     const KODI::VIDEO::QualifiedVideoDrawToken& token)
 {
   if (!token.IsValid())
+  {
+    CLog::LogF(LOGDEBUG, "FS8W edge=WAYLAND_STAGE result=REJECT reason=INVALID_TOKEN");
     return false;
+  }
 
   std::scoped_lock lock(m_videoOutputSurfaceMutex);
-  if (m_outputPresentationAdmission.load(std::memory_order_acquire) !=
-          OutputPresentationAdmission::VIDEO_AND_GUI ||
-      !m_lastQualifiedSurfaceCommand ||
-      !HasSameQualifiedOutputCommand(token.outputCommand, *m_lastQualifiedSurfaceCommand))
+  const auto admission = m_outputPresentationAdmission.load(std::memory_order_acquire);
+  if (admission != OutputPresentationAdmission::VIDEO_AND_GUI)
   {
+    CLog::LogF(LOGDEBUG, "FS8W edge=WAYLAND_STAGE result=REJECT reason=ADMISSION_NOT_VIDEO_AND_GUI admission={}",
+               static_cast<int>(admission));
+    return false;
+  }
+  if (!m_lastQualifiedSurfaceCommand)
+  {
+    CLog::LogF(LOGDEBUG, "FS8W edge=WAYLAND_STAGE result=REJECT reason=NO_CURRENT_COMMAND");
+    return false;
+  }
+  if (!HasSameQualifiedOutputCommand(token.outputCommand, *m_lastQualifiedSurfaceCommand))
+  {
+    CLog::LogF(LOGDEBUG,
+               "FS8W edge=WAYLAND_STAGE result=REJECT reason=COMMAND_MISMATCH tokenMailbox={} tokenQualification={} currentMailbox={} currentQualification={}",
+               token.outputCommand.mailboxGeneration, token.outputCommand.qualificationGeneration,
+               m_lastQualifiedSurfaceCommand->mailboxGeneration,
+               m_lastQualifiedSurfaceCommand->qualificationGeneration);
     return false;
   }
   if (m_pendingQualifiedVideoDraw &&
       (*m_pendingQualifiedVideoDraw != token ||
        !HasSameQualifiedOutputCommand(m_pendingQualifiedVideoDraw->outputCommand,
                                       token.outputCommand)))
+  {
+    CLog::LogF(LOGDEBUG, "FS8W edge=WAYLAND_STAGE result=REJECT reason=COLLISION");
     return false;
+  }
   m_pendingQualifiedVideoDraw = token;
   return true;
 }
@@ -689,26 +709,12 @@ CWinSystemWaylandEGLContext::TransitionQualifiedOutputSurface(
     return result;
   };
 
-  CLog::Log(LOGINFO,
-            "WAYLAND EGL: PHYSICAL-HANDOFF_ENTER mailbox={} qualification={}",
-            command.mailboxGeneration, command.qualificationGeneration);
   if (!command.IsTransportValid())
     return logResult(QualifiedOutputSurfaceTransitionStatus::REJECTED, "INVALID_COMMAND");
 
-  CLog::Log(LOGINFO, "WAYLAND EGL: PHYSICAL-LOCK_WAIT mutex=video-output-surface mailbox={} qualification={}",
-            command.mailboxGeneration, command.qualificationGeneration);
   std::unique_lock lock(m_videoOutputSurfaceMutex);
-  CLog::Log(LOGINFO,
-            "WAYLAND EGL: PHYSICAL-LOCK_ACQUIRED mutex=video-output-surface mailbox={} qualification={}",
-            command.mailboxGeneration, command.qualificationGeneration);
   const auto current = m_outputPreparationSurfaceOwner.GetSnapshot();
   const auto admission = m_outputPresentationAdmission.load(std::memory_order_acquire);
-  CLog::Log(LOGINFO,
-            "WAYLAND EGL: PHYSICAL-PRECHECK mailbox={} qualification={} surfaceLifetime={} "
-            "encoding={} availability={} admission={}",
-            command.mailboxGeneration, command.qualificationGeneration,
-            current.publicationGeneration, static_cast<int>(current.facts.encoding),
-            static_cast<int>(current.facts.availability), static_cast<int>(admission));
   const auto decision = ClassifyQualifiedOutputSurfaceTransition(
       command, current, m_lastQualifiedSurfaceCommand);
   if (!decision.requiredEncoding)

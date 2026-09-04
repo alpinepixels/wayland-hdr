@@ -903,18 +903,35 @@ void CRenderManager::PublishVideoRuntimeQualification(
 void CRenderManager::ObserveQualifiedWaylandCommit(
     const KODI::VIDEO::QualifiedWaylandCommitSnapshot& commit)
 {
+  CLog::LogF(LOGDEBUG, "FS8W edge=COMMIT_RECEIVE generation={} identity={}:{}:{} handle={} renderer={}",
+             commit.publicationGeneration, commit.identity.epoch, commit.identity.sequence,
+             commit.identity.timelineGeneration, commit.handle.ToString(),
+             commit.rendererExecutionGeneration);
+  const auto reject = [&](const char* reason)
+  {
+    CLog::LogF(LOGDEBUG, "FS8W edge=COMMIT_RECEIVE result=REJECT reason={}", reason);
+  };
   if (!commit.IsValid())
+  {
+    reject("invalid-commit");
     return;
+  }
 
   {
     std::unique_lock lock(m_presentlock);
     if (m_current != commit.handle)
+    {
+      reject("current-handle-mismatch");
       return;
+    }
     const auto current = GetCurrentPresentation();
     if (current.identity.epoch != commit.identity.epoch ||
         current.identity.sequence != commit.identity.sequence ||
         current.identity.timelineGeneration != commit.identity.timelineGeneration)
+    {
+      reject("current-identity-mismatch");
       return;
+    }
     const auto command = GetStableOutputAuthorizationCommandLocked();
     const auto surface = m_outputPreparationCollector.StoredSurfacePreparation();
     if (!command ||
@@ -923,7 +940,17 @@ void CRenderManager::ObserveQualifiedWaylandCommit(
         !surface || surface->availability != KODI::VIDEO::OutputPreparationAvailability::AVAILABLE ||
         surface->publicationGeneration != commit.surfacePublicationGeneration ||
         !m_outputAdapterPreparation || m_outputAdapterPreparation->surface.generation == 0)
+    {
+      reject(!command ? "no-stable-command" :
+             !surface ? "missing-stored-egl-surface" :
+             surface->availability != KODI::VIDEO::OutputPreparationAvailability::AVAILABLE
+                 ? "egl-surface-unavailable" :
+             surface->publicationGeneration != commit.surfacePublicationGeneration
+                 ? "egl-surface-generation-mismatch" :
+             !m_outputAdapterPreparation ? "output-adapter-preparation-missing" :
+             "output-command-mismatch");
       return;
+    }
   }
 
   const auto presentation = GetVideoPresentationInfo();
@@ -933,7 +960,12 @@ void CRenderManager::ObserveQualifiedWaylandCommit(
       presentation.identity.timelineGeneration != commit.identity.timelineGeneration ||
       presentation.rendererCapabilities.rendererExecutionGeneration !=
           commit.rendererExecutionGeneration)
+  {
+    reject(!presentation.IsCurrent() ? "current-presentation-mismatch" :
+           presentation.handle != commit.handle ? "presentation-handle-mismatch" :
+           "renderer-generation-mismatch");
     return;
+  }
 
   const auto& records = m_runtimeQualificationProbe.Records();
   const auto previous = std::find_if(
@@ -947,13 +979,17 @@ void CRenderManager::ObserveQualifiedWaylandCommit(
                    commit.rendererExecutionGeneration;
       });
   if (previous == records.crend())
+  {
+    reject("no-prior-fs8-record");
     return;
+  }
 
   auto evidence = previous->evidence;
   evidence.event = "wayland-commit";
   evidence.waylandCommitted = "COMMITTED";
   evidence.waylandGeneration = std::to_string(commit.publicationGeneration);
   ObserveVideoRuntimeQualification(presentation, std::move(evidence));
+  CLog::LogF(LOGDEBUG, "FS8W edge=COMMIT_ACCEPT generation={}", commit.publicationGeneration);
 }
 
 void CRenderManager::ObserveVideoRuntimeQualification(
@@ -1905,18 +1941,9 @@ void CRenderManager::NotifySurfaceReplacement()
     }
     else
     {
-      CLog::Log(LOGINFO,
-                "OUTPUT-SURFACE-SUCCESSOR state=HANDOFF_BEGIN mailbox={} qualification={}",
-                successor->mailboxGeneration, successor->qualificationGeneration);
       auto* winSystem = CServiceBroker::GetWinSystem();
       if (winSystem)
-      {
-        CLog::Log(LOGINFO,
-                  "OUTPUT-SURFACE-SUCCESSOR state=HANDOFF_ENTER_WINSYSTEM_BASE mailbox={} "
-                  "qualification={}",
-                  successor->mailboxGeneration, successor->qualificationGeneration);
         handoffStatus = winSystem->SubmitCurrentOutputAuthorizationCommandWithStatus(*successor);
-      }
       else
         handoffStatus = Status::UNAVAILABLE;
 
@@ -1940,21 +1967,7 @@ void CRenderManager::NotifySurfaceReplacement()
     if (handoffStatus == Status::ACCEPTED || handoffStatus == Status::DUPLICATE ||
         handoffStatus == Status::PENDING)
     {
-      CLog::Log(LOGINFO,
-                "OUTPUT-SURFACE-SUCCESSOR state=DRAIN_BEGIN mailbox={} qualification={}",
-                successor->mailboxGeneration, successor->qualificationGeneration);
       DrainOutputShadowMailbox();
-      CLog::Log(LOGINFO,
-                "OUTPUT-SURFACE-SUCCESSOR state=DRAIN_RESULT status=COMPLETE mailbox={} qualification={}",
-                successor->mailboxGeneration, successor->qualificationGeneration);
-    }
-    else
-    {
-      CLog::Log(LOGWARNING,
-                "OUTPUT-SURFACE-SUCCESSOR state=DRAIN_RESULT status=SKIPPED reason=HANDOFF_{} "
-                "mailbox={} qualification={}",
-                statusName(handoffStatus), successor->mailboxGeneration,
-                successor->qualificationGeneration);
     }
   }
 }
@@ -6108,7 +6121,10 @@ void CRenderManager::StageQualifiedVideoDraw(const RendererFrameRealizationResul
         frame.identity.epoch != result.presentationDraw->identity.epoch ||
         frame.identity.sequence != result.presentationDraw->identity.sequence ||
         frame.identity.timelineGeneration != result.presentationDraw->identity.timelineGeneration)
+    {
+      CLog::LogF(LOGDEBUG, "FS8W edge=STAGE result=REJECT reason=current-mismatch");
       return;
+    }
 
     const auto stableCommand = GetStableOutputAuthorizationCommandLocked();
     const auto surface = m_outputPreparationCollector.StoredSurfacePreparation();
@@ -6124,7 +6140,12 @@ void CRenderManager::StageQualifiedVideoDraw(const RendererFrameRealizationResul
         m_outputAdapterPreparation->surface.encoding != surface->encoding ||
         !surface->range || m_outputAdapterPreparation->surface.range != *surface->range ||
         m_outputAdapterPreparation->surface.nativeHlg != surface->nativeHlg)
+    {
+      CLog::LogF(LOGDEBUG, "FS8W edge=STAGE result=REJECT reason=output-evidence-mismatch command={} surface={} adapter={}",
+                 stableCommand ? "yes" : "no", surface ? "yes" : "no",
+                 m_outputAdapterPreparation ? "yes" : "no");
       return;
+    }
 
     token = KODI::VIDEO::QualifiedVideoDrawToken{result.presentationDraw->identity,
                                                  result.presentationDraw->handle,
