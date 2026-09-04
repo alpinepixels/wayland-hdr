@@ -81,6 +81,26 @@ struct QualifiedVideoDrawToken
   bool operator!=(const QualifiedVideoDrawToken& other) const { return !(*this == other); }
 };
 
+// Platform-neutral correlation fact published only after a backend has proven
+// that this exact qualified draw was successfully natively presented under
+// the carried output command. Physical platform lifetime proof remains owned
+// by the backend and is deliberately not represented here.
+struct QualifiedNativePresentationObservation
+{
+  uint64_t publicationGeneration{0};
+  VideoPictureIdentity identity;
+  RenderFrameHandle handle;
+  uint64_t rendererExecutionGeneration{0};
+  CurrentOutputAuthorizationCommand outputCommand;
+
+  [[nodiscard]] bool IsValid() const
+  {
+    return publicationGeneration != 0 && identity.IsPresentationAdmissible() &&
+           handle.HasGeneration() && rendererExecutionGeneration != 0 &&
+           outputCommand.IsTransportValid();
+  }
+};
+
 struct QualifiedWaylandCommitSnapshot
 {
   // This combines the exact draw tuple with the stable output contract used

@@ -171,6 +171,69 @@ TEST(TestVideoOutputShadow, QualifiedVideoDrawTokenRejectsIncompatibleRendererCo
   EXPECT_FALSE(token.IsValid());
 }
 
+TEST(TestVideoOutputShadow, QualifiedNativePresentationRequiresCommonCorrelationFacts)
+{
+  auto command = Command(4, OutputEncoding::PQ_BT2020);
+  command.mailboxGeneration = 7;
+  command.qualificationGeneration = 8;
+
+  QualifiedNativePresentationObservation observation;
+  observation.publicationGeneration = 3;
+  observation.identity = {3, 20, 9};
+  observation.handle = {2, 20};
+  observation.rendererExecutionGeneration = 11;
+  observation.outputCommand = command;
+
+  ASSERT_TRUE(observation.IsValid());
+
+  auto invalid = observation;
+  invalid.publicationGeneration = 0;
+  EXPECT_FALSE(invalid.IsValid());
+
+  invalid = observation;
+  invalid.identity = {};
+  EXPECT_FALSE(invalid.IsValid());
+
+  invalid = observation;
+  invalid.handle = {2, 0};
+  EXPECT_FALSE(invalid.IsValid());
+
+  invalid = observation;
+  invalid.rendererExecutionGeneration = 0;
+  EXPECT_FALSE(invalid.IsValid());
+
+  invalid = observation;
+  invalid.outputCommand.mailboxGeneration = 0;
+  EXPECT_FALSE(invalid.IsValid());
+}
+
+TEST(TestVideoOutputShadow,
+     QualifiedNativePresentationKeepsDrawAndOutputAuthoritiesIndependent)
+{
+  auto command = Command(1, OutputEncoding::PQ_BT2020);
+  command.mailboxGeneration = 7;
+  command.qualificationGeneration = 8;
+
+  QualifiedNativePresentationObservation observation;
+  observation.publicationGeneration = 3;
+  observation.identity = {3, 20, 9};
+  observation.handle = {2, 20};
+  observation.rendererExecutionGeneration = 11;
+  observation.outputCommand = command;
+
+  ASSERT_TRUE(observation.IsValid());
+
+  EXPECT_NE(observation.identity.sequence,
+            observation.outputCommand.authorization.identity.sequence);
+  EXPECT_NE(observation.handle,
+            observation.outputCommand.authorization.handle);
+
+  // Renderer execution and output-contract renderer generations are separate
+  // authority domains and must never be required to share a generation.
+  EXPECT_NE(observation.rendererExecutionGeneration,
+            observation.outputCommand.authorization.rendererGeneration);
+}
+
 TEST(TestVideoOutputShadow, QualifiedWaylandCommitRequiresPhysicalSurfaceLifetime)
 {
   auto command = Command(4, OutputEncoding::PQ_BT2020);
