@@ -586,6 +586,11 @@ TEST_F(RendererLibplaceboTest, CapabilitiesAndOutputHooksRemainFailClosed)
   EXPECT_EQ(colors.hlg, KODI::VIDEO::HlgProcessingCapability::NONE);
   EXPECT_EQ(colors.hdr10Plus, KODI::VIDEO::Hdr10PlusCapability::NONE);
   EXPECT_FALSE(colors.pqToneMapping);
+  // Legacy ERENDERFEATURE describes whether the renderer can expose the
+  // setting. Exact current execution capability remains independently
+  // fail-closed until this renderer lifetime is qualified.
+  EXPECT_TRUE(renderer.Supports(RENDERFEATURE_TONEMAP));
+  EXPECT_FALSE(renderer.Supports(RENDERFEATURE_BRIGHTNESS));
   EXPECT_FALSE(colors.nativePlatformPresentation);
   EXPECT_FALSE(renderer.AdmitQualifiedExecution(request).IsAccepted());
   EXPECT_EQ(renderer.AdmitQualifiedExecution(request).rejection,

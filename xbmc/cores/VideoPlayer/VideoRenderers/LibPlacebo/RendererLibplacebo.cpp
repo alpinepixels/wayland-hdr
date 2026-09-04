@@ -3833,8 +3833,17 @@ bool CRendererLibplacebo::SupportsMultiPassRendering()
   return false;
 }
 
-bool CRendererLibplacebo::Supports(ERENDERFEATURE) const
+bool CRendererLibplacebo::Supports(ERENDERFEATURE feature) const
 {
+  // ERENDERFEATURE is Kodi's coarse renderer/UI capability surface, not
+  // exact current execution authority. Standalone libplacebo can offer
+  // tone-mapping controls even before a particular frame is qualified.
+  //
+  // GetColorCapabilities().pqToneMapping remains authoritative for whether
+  // the current renderer lifetime can actually execute PQ tone mapping.
+  if (feature == RENDERFEATURE_TONEMAP)
+    return true;
+
   return false;
 }
 
