@@ -362,7 +362,7 @@ struct VideoColorPolicyInput
 struct DisplayColorCapabilities
 {
   uint64_t generation{0};
-  DisplayCapabilityQueryStatus capabilityQueryStatus{DisplayCapabilityQueryStatus::UNKNOWN};
+  DisplayCapabilityQueryStatus capabilityQueryStatus{DisplayCapabilityQueryStatus::NOT_QUERIED};
   bool hdrEnabled{false};
   bool pqBt2020{false};
   HlgOutputCapability hlg{HlgOutputCapability::NONE};

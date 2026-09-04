@@ -281,7 +281,7 @@ TEST(TestVideoColorPolicySnapshots, CapabilityAuthorityStatusChangesDisplayGener
 {
   VideoColorPolicySnapshotOwner owner;
   auto candidate = Candidate();
-  candidate.display.capabilityQueryStatus = DisplayCapabilityQueryStatus::UNKNOWN;
+  candidate.display.capabilityQueryStatus = DisplayCapabilityQueryStatus::NOT_QUERIED;
   candidate.display.pqBt2020 = false;
   const auto unknown = owner.Publish(candidate);
 

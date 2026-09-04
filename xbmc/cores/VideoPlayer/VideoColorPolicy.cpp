@@ -616,7 +616,8 @@ VideoColorPolicyResult ResolveVideoColorPolicy(const VideoColorPolicyInput& inpu
       settings.toneMapParameter <= 0.0F)
     return RejectResult(source, renderer, display, settings, PolicyDisposition::INVALID_INPUT,
                         PolicyReason::INVALID_SETTINGS_GENERATION);
-  if (display.capabilityQueryStatus == DisplayCapabilityQueryStatus::UNKNOWN)
+  if (display.capabilityQueryStatus != DisplayCapabilityQueryStatus::AVAILABLE &&
+      display.capabilityQueryStatus != DisplayCapabilityQueryStatus::UNSUPPORTED)
     return RejectResult(source, renderer, display, settings, PolicyDisposition::UNSUPPORTED,
                         PolicyReason::DISPLAY_CAPABILITY_UNKNOWN);
 

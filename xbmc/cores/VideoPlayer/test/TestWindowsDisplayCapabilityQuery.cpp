@@ -39,17 +39,17 @@ TEST(TestWindowsDisplayCapabilityQuery, CurrentPqBt2020MapsOnlyCurrentOutputFact
 
 TEST(TestWindowsDisplayCapabilityQuery, QueryAuthorityIsNotInferredFromFacts)
 {
-  const DisplayCapabilityQuery unknown{DisplayCapabilityQueryStatus::UNKNOWN};
+  const DisplayCapabilityQuery notQueried{DisplayCapabilityQueryStatus::NOT_QUERIED};
   const DisplayCapabilityQuery unsupported{DisplayCapabilityQueryStatus::UNSUPPORTED};
 
-  EXPECT_FALSE(unknown.capabilities.SupportsHDR10());
+  EXPECT_FALSE(notQueried.capabilities.SupportsHDR10());
   EXPECT_FALSE(unsupported.capabilities.SupportsHDR10());
-  EXPECT_NE(unknown.status, unsupported.status);
+  EXPECT_NE(notQueried.status, unsupported.status);
 }
 
-TEST(TestWindowsDisplayCapabilityQuery, DxgiQueryFailureIsExplicitlyUnknown)
+TEST(TestWindowsDisplayCapabilityQuery, DxgiQueryFailureIsExplicitlyReported)
 {
   const auto query = MakeDxgiDisplayCapabilityQueryFailure();
-  EXPECT_EQ(query.status, DisplayCapabilityQueryStatus::UNKNOWN);
+  EXPECT_EQ(query.status, DisplayCapabilityQueryStatus::QUERY_FAILED);
   EXPECT_FALSE(query.capabilities.SupportsHDR10());
 }

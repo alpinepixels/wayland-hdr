@@ -601,7 +601,7 @@ bool CWinSystemGbm::IsHDRDisplay()
 DisplayCapabilityQuery CWinSystemGbm::QueryDisplayCapabilities() const
 {
   if (!m_info)
-    return {DisplayCapabilityQueryStatus::UNKNOWN};
+    return {DisplayCapabilityQueryStatus::AUTHORITY_UNAVAILABLE};
 
   DisplayCapabilityQuery query{DisplayCapabilityQueryStatus::AVAILABLE};
 

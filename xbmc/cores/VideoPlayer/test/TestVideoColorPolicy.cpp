@@ -242,10 +242,10 @@ TEST(TestVideoColorPolicyTransport, RejectIsFailClosedByDefault)
             ColorPolicyTransportStatus::VALID_REJECT);
 }
 
-TEST(TestVideoColorPolicy, UnknownDisplayCapabilityAuthorityFailsClosedExplicitly)
+TEST(TestVideoColorPolicy, NotQueriedDisplayCapabilityAuthorityFailsClosedExplicitly)
 {
   auto unknown = HdrDisplay();
-  unknown.capabilityQueryStatus = DisplayCapabilityQueryStatus::UNKNOWN;
+  unknown.capabilityQueryStatus = DisplayCapabilityQueryStatus::NOT_QUERIED;
   unknown.hdrEnabled = false;
   unknown.pqBt2020 = false;
   unknown.peakLuminanceNits.reset();
@@ -254,6 +254,29 @@ TEST(TestVideoColorPolicy, UnknownDisplayCapabilityAuthorityFailsClosedExplicitl
   const auto result = Resolve(Source(VideoSourceClassification::HDR10), Renderer(), unknown);
   EXPECT_EQ(result.disposition, PolicyDisposition::UNSUPPORTED);
   EXPECT_EQ(result.reason, PolicyReason::DISPLAY_CAPABILITY_UNKNOWN);
+}
+
+TEST(TestVideoColorPolicy, ExplicitFailedDisplayAuthoritiesRemainFailClosed)
+{
+  const auto source = Source(VideoSourceClassification::HDR10);
+  const auto renderer = Renderer();
+  const auto settings = Settings();
+  auto unknown = HdrDisplay();
+  unknown.capabilityQueryStatus = DisplayCapabilityQueryStatus::NOT_QUERIED;
+  const auto expected = Resolve(source, renderer, unknown, settings);
+
+  for (const auto status : {DisplayCapabilityQueryStatus::DISCOVERY_INCOMPLETE,
+                            DisplayCapabilityQueryStatus::QUERY_FAILED,
+                            DisplayCapabilityQueryStatus::AUTHORITY_UNAVAILABLE,
+                            DisplayCapabilityQueryStatus::AUTHORITY_UNTRUSTWORTHY})
+  {
+    auto display = HdrDisplay();
+    display.capabilityQueryStatus = status;
+    const auto result = Resolve(source, renderer, display, settings);
+    EXPECT_EQ(result.disposition, PolicyDisposition::UNSUPPORTED);
+    EXPECT_EQ(result.reason, PolicyReason::DISPLAY_CAPABILITY_UNKNOWN);
+    EXPECT_EQ(result.disposition, expected.disposition);
+  }
 }
 
 TEST(TestVideoColorPolicy, AvailableFalseAndUnsupportedRemainDistinctFromUnknown)

@@ -974,7 +974,13 @@ DisplayCapabilityQuery KODI::WINDOWING::WAYLAND::MakeWaylandDisplayCapabilityQue
     const WaylandColorCapabilityPublication& publication)
 {
   if (!publication.IsTrustworthy())
-    return {DisplayCapabilityQueryStatus::UNKNOWN};
+  {
+    if (publication.publicationStatus == WaylandColorCapabilityPublicationStatus::TERMINAL_FAULT)
+      return {DisplayCapabilityQueryStatus::AUTHORITY_UNTRUSTWORTHY};
+    if (publication.snapshot.status == WaylandColorCapabilityStatus::INCOMPLETE)
+      return {DisplayCapabilityQueryStatus::DISCOVERY_INCOMPLETE};
+    return {DisplayCapabilityQueryStatus::AUTHORITY_UNAVAILABLE};
+  }
 
   switch (publication.snapshot.status)
   {
@@ -983,7 +989,7 @@ DisplayCapabilityQuery KODI::WINDOWING::WAYLAND::MakeWaylandDisplayCapabilityQue
       // provide the scoped modern output-capability contract.
       return {DisplayCapabilityQueryStatus::UNSUPPORTED};
     case WaylandColorCapabilityStatus::INCOMPLETE:
-      return {DisplayCapabilityQueryStatus::UNKNOWN};
+      return {DisplayCapabilityQueryStatus::DISCOVERY_INCOMPLETE};
     case WaylandColorCapabilityStatus::AVAILABLE:
       break;
   }

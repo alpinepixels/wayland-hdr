@@ -103,7 +103,7 @@ TEST(TestWaylandColorManagementCapabilities, CanonicalQueryPreservesPublicationA
 
   const auto binding = Begin(state);
   const auto unknown = MakeWaylandDisplayCapabilityQuery(state.GetPublication());
-  EXPECT_EQ(unknown.status, DisplayCapabilityQueryStatus::UNKNOWN);
+  EXPECT_EQ(unknown.status, DisplayCapabilityQueryStatus::DISCOVERY_INCOMPLETE);
 
   ASSERT_EQ(state.AdvertiseFeature(
                 binding, WaylandColorCapabilityFeature::PARAMETRIC_IMAGE_DESCRIPTION),
@@ -117,6 +117,18 @@ TEST(TestWaylandColorManagementCapabilities, CanonicalQueryPreservesPublicationA
   const auto available = MakeWaylandDisplayCapabilityQuery(state.GetPublication());
   EXPECT_EQ(available.status, DisplayCapabilityQueryStatus::AVAILABLE);
   EXPECT_TRUE(available.capabilities.SupportsHDR10());
+}
+
+TEST(TestWaylandColorManagementCapabilities, FaultedAuthorityRemainsDistinctFromUnsupported)
+{
+  WaylandColorCapabilityPublication publication;
+  publication.publicationStatus = WaylandColorCapabilityPublicationStatus::TERMINAL_FAULT;
+  publication.snapshot.status = WaylandColorCapabilityStatus::AVAILABLE;
+  publication.snapshot.generation = 7;
+
+  const auto query = MakeWaylandDisplayCapabilityQuery(publication);
+  EXPECT_EQ(query.status, DisplayCapabilityQueryStatus::AUTHORITY_UNTRUSTWORTHY);
+  EXPECT_NE(query.status, DisplayCapabilityQueryStatus::UNSUPPORTED);
 }
 
 TEST(TestWaylandColorManagementCapabilities, NormalizesNamedTransfersAndPrimaries)

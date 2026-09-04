@@ -12,9 +12,14 @@
 
 enum class DisplayCapabilityQueryStatus
 {
+  // No capability query has been performed yet.
+  NOT_QUERIED,
   AVAILABLE,
-  UNKNOWN,
   UNSUPPORTED,
+  DISCOVERY_INCOMPLETE,
+  QUERY_FAILED,
+  AUTHORITY_UNAVAILABLE,
+  AUTHORITY_UNTRUSTWORTHY,
 };
 
 class CHDRCapabilities
@@ -51,7 +56,7 @@ struct DisplayCapabilityQuery
   {
   }
 
-  DisplayCapabilityQueryStatus status{DisplayCapabilityQueryStatus::UNKNOWN};
+  DisplayCapabilityQueryStatus status{DisplayCapabilityQueryStatus::NOT_QUERIED};
   CHDRCapabilities capabilities;
   std::optional<float> minimumLuminanceNits;
   std::optional<float> peakLuminanceNits;

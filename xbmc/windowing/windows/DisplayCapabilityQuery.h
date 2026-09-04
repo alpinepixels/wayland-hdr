@@ -31,7 +31,7 @@ struct DxgiCurrentOutputCapabilityFacts
 
 [[nodiscard]] inline DisplayCapabilityQuery MakeDxgiDisplayCapabilityQueryFailure()
 {
-  return {DisplayCapabilityQueryStatus::UNKNOWN};
+  return {DisplayCapabilityQueryStatus::QUERY_FAILED};
 }
 
 [[nodiscard]] inline DisplayCapabilityQuery MakeDxgiDisplayCapabilityQuery(

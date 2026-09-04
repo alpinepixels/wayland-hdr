@@ -288,19 +288,19 @@ DisplayCapabilityQuery CAndroidUtils::QueryDisplayCapabilities()
 {
   CJNIWindow window = CXBMCApp::getWindow();
   if (!window)
-    return {DisplayCapabilityQueryStatus::UNKNOWN};
+    return {DisplayCapabilityQueryStatus::AUTHORITY_UNAVAILABLE};
 
   CJNIView view = window.getDecorView();
   if (!view)
-    return {DisplayCapabilityQueryStatus::UNKNOWN};
+    return {DisplayCapabilityQueryStatus::AUTHORITY_UNAVAILABLE};
 
   CJNIDisplay display = view.getDisplay();
   if (!display)
-    return {DisplayCapabilityQueryStatus::UNKNOWN};
+    return {DisplayCapabilityQueryStatus::AUTHORITY_UNAVAILABLE};
 
   CJNIDisplayHdrCapabilities platformCapabilities = display.getHdrCapabilities();
   if (!platformCapabilities)
-    return {DisplayCapabilityQueryStatus::UNKNOWN};
+    return {DisplayCapabilityQueryStatus::AUTHORITY_UNAVAILABLE};
 
   DisplayCapabilityQuery query{DisplayCapabilityQueryStatus::AVAILABLE};
   const std::vector<int> types = platformCapabilities.getSupportedHdrTypes();

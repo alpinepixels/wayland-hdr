@@ -6547,7 +6547,7 @@ KODI::VIDEO::VideoColorPolicySnapshots CRenderManager::BuildColorPolicySnapshotC
   else
   {
     candidate.outputEnvironment.rangeStatus =
-        query.status == DisplayCapabilityQueryStatus::UNKNOWN
+        query.status == DisplayCapabilityQueryStatus::NOT_QUERIED
             ? KODI::VIDEO::OutputEnvironmentFactStatus::UNKNOWN
             : KODI::VIDEO::OutputEnvironmentFactStatus::UNAVAILABLE;
     candidate.outputEnvironment.guiReferenceWhiteStatus = candidate.outputEnvironment.rangeStatus;
