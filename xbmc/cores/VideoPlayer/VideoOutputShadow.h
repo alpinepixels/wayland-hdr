@@ -145,26 +145,6 @@ struct QualifiedNativePresentationObservation
   }
 };
 
-struct QualifiedWaylandCommitSnapshot
-{
-  // This combines the exact draw tuple with the stable output contract used
-  // for the successful physical commit. The two identity domains are kept
-  // independent by design.
-  uint64_t publicationGeneration{0};
-  VideoPictureIdentity identity;
-  RenderFrameHandle handle;
-  uint64_t rendererExecutionGeneration{0};
-  CurrentOutputAuthorizationCommand outputCommand;
-  uint64_t surfacePublicationGeneration{0};
-
-  [[nodiscard]] bool IsValid() const
-  {
-    return publicationGeneration != 0 && identity.IsPresentationAdmissible() &&
-           handle.HasGeneration() && rendererExecutionGeneration != 0 &&
-           outputCommand.IsTransportValid() && surfacePublicationGeneration != 0;
-  }
-};
-
 enum class CurrentOutputAuthorizationCommandDeliveryStatus
 {
   ACCEPTED,

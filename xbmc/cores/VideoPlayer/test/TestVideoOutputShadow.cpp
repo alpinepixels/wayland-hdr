@@ -272,34 +272,6 @@ TEST(TestVideoOutputShadow,
             observation.outputCommand.authorization.rendererGeneration);
 }
 
-TEST(TestVideoOutputShadow, QualifiedWaylandCommitRequiresPhysicalSurfaceLifetime)
-{
-  auto command = Command(4, OutputEncoding::PQ_BT2020);
-  command.mailboxGeneration = 7;
-  command.qualificationGeneration = 8;
-  QualifiedWaylandCommitSnapshot commit{3, command.authorization.identity,
-                                        command.authorization.handle,
-                                        command.authorization.rendererGeneration, command, 12};
-  EXPECT_TRUE(commit.IsValid());
-  commit.surfacePublicationGeneration = 0;
-  EXPECT_FALSE(commit.IsValid());
-}
-
-TEST(TestVideoOutputShadow, QualifiedWaylandCommitSeparatesDrawAndOutputContractIdentity)
-{
-  auto command = Command(1, OutputEncoding::PQ_BT2020);
-  command.mailboxGeneration = 7;
-  command.qualificationGeneration = 8;
-
-  const QualifiedWaylandCommitSnapshot commit{3,
-                                              {3, 20, 9},
-                                              {2, 20},
-                                              1,
-                                              command,
-                                              12};
-  EXPECT_TRUE(commit.IsValid());
-}
-
 TEST(TestVideoOutputShadow, PublishedCommandIsImmutableCompleteTransport)
 {
   CurrentOutputAuthorizationMailbox mailbox;

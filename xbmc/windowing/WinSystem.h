@@ -375,16 +375,6 @@ public:
     return {};
   }
 
-  // Transitional compatibility seam for the existing Wayland-specific common
-  // consumer. PA3 migrates the consumer to QualifiedNativePresentationHandler;
-  // PA4 removes this legacy registration after Wayland equivalence qualification.
-  using QualifiedWaylandCommitHandler =
-      std::function<void(const KODI::VIDEO::QualifiedWaylandCommitSnapshot&)>;
-  virtual KODI::CSignalRegistration RegisterOnQualifiedWaylandCommit(
-      const QualifiedWaylandCommitHandler& /*handler*/)
-  {
-    return {};
-  }
   virtual bool StageQualifiedVideoDrawForNextPresent(
       const KODI::VIDEO::QualifiedVideoDrawToken& /*token*/)
   {

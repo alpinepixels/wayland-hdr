@@ -174,12 +174,6 @@ KODI::CSignalRegistration CWinSystemWaylandEGLContext::RegisterOnQualifiedNative
   return m_qualifiedNativePresentationHandlers.Register(handler);
 }
 
-KODI::CSignalRegistration CWinSystemWaylandEGLContext::RegisterOnQualifiedWaylandCommit(
-    const QualifiedWaylandCommitHandler& handler)
-{
-  return m_qualifiedWaylandCommitHandlers.Register(handler);
-}
-
 bool CWinSystemWaylandEGLContext::BeginOutputPreparationSurfaceLifetime(
     KODI::VIDEO::OutputSurfaceEncoding encoding)
 {
@@ -852,7 +846,6 @@ void CWinSystemWaylandEGLContext::SetContextSize(CSizeInt size)
 void CWinSystemWaylandEGLContext::PresentFrame(bool rendered)
 {
   std::optional<KODI::VIDEO::QualifiedNativePresentationObservation> qualifiedPresentation;
-  std::optional<KODI::VIDEO::QualifiedWaylandCommitSnapshot> qualifiedCommit;
   {
     // The physical lock covers the EGL present operation itself. It must end
     // before FinishFramePresentation(), whose message pump can invoke the
@@ -973,9 +966,6 @@ void CWinSystemWaylandEGLContext::PresentFrame(bool rendered)
                 qualifiedDraw->handle,
                 qualifiedDraw->rendererExecutionGeneration,
                 qualifiedDraw->outputCommand};
-
-            qualifiedCommit = ProjectLegacyQualifiedWaylandCommitSnapshot(
-                *qualifiedPresentation, surface.publicationGeneration);
           }
         }
         // eglSwapBuffers() (hopefully) calls commit on the surface and flushes
@@ -991,9 +981,6 @@ void CWinSystemWaylandEGLContext::PresentFrame(bool rendered)
       }
     }
   }
-
-  if (qualifiedCommit)
-    m_qualifiedWaylandCommitHandlers.Invoke(*qualifiedCommit);
 
   if (qualifiedPresentation)
     m_qualifiedNativePresentationHandlers.Invoke(*qualifiedPresentation);

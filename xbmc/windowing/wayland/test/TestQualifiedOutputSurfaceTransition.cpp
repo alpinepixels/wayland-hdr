@@ -121,48 +121,6 @@ TEST(TestQualifiedOutputSurfaceTransition,
   EXPECT_FALSE(AllowsQualifiedVideoPresentation(OutputPresentationAdmission::GUI_CONTROL));
 }
 
-TEST(TestQualifiedOutputSurfaceTransition,
-     LegacyWaylandCommitProjectionPreservesNativePresentation)
-{
-  const auto command =
-      Command(OutputEncoding::PQ_BT2020, VideoOutputMode::HDR_PQ, 31, 41);
-
-  const QualifiedNativePresentationObservation presentation{
-      71,
-      {3, 20, 9},
-      {2, 20},
-      17,
-      command};
-
-  ASSERT_TRUE(presentation.IsValid());
-
-  const auto legacy =
-      ProjectLegacyQualifiedWaylandCommitSnapshot(presentation, 91);
-
-  ASSERT_TRUE(legacy.IsValid());
-
-  EXPECT_EQ(legacy.publicationGeneration, presentation.publicationGeneration);
-  EXPECT_EQ(legacy.identity.epoch, presentation.identity.epoch);
-  EXPECT_EQ(legacy.identity.sequence, presentation.identity.sequence);
-  EXPECT_EQ(legacy.identity.timelineGeneration,
-            presentation.identity.timelineGeneration);
-  EXPECT_EQ(legacy.handle, presentation.handle);
-  EXPECT_EQ(legacy.rendererExecutionGeneration,
-            presentation.rendererExecutionGeneration);
-  EXPECT_TRUE(
-      HasSameQualifiedOutputCommand(legacy.outputCommand,
-                                    presentation.outputCommand));
-  EXPECT_EQ(legacy.surfacePublicationGeneration, 91U);
-
-  // The platform-neutral observation is still valid without a physical
-  // Wayland surface generation. Only the temporary Wayland projection
-  // requires that backend-specific proof.
-  const auto missingPhysicalLifetime =
-      ProjectLegacyQualifiedWaylandCommitSnapshot(presentation, 0);
-  EXPECT_FALSE(missingPhysicalLifetime.IsValid());
-  EXPECT_TRUE(presentation.IsValid());
-}
-
 TEST(TestQualifiedOutputSurfaceTransition, QualifiedVideoCandidateRequiresEveryExactObservation)
 {
   const auto accepted = QualifiedOutputSurfaceTransitionStatus::ACCEPTED;

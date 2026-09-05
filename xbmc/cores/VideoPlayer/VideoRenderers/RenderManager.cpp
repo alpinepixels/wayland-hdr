@@ -992,9 +992,11 @@ void CRenderManager::ObserveQualifiedNativePresentation(
 
   auto evidence = previous->evidence;
 
-  // PA3 compatibility projection only. Wayland is currently the sole publisher
-  // of QualifiedNativePresentationObservation. PA4 moves this backend-labelled
-  // diagnostic projection behind the Wayland boundary; it is not authority.
+  // Legacy FS8 serialization compatibility only. The platform-neutral native
+  // presentation observation is the authority; these Wayland-labelled fields
+  // are diagnostics and are never consulted for currentness or authorization.
+  // A6 replaces this backend-labelled compatibility evidence with the common
+  // platform-observation schema.
   evidence.event = "wayland-commit";
   evidence.waylandCommitted = "COMMITTED";
   evidence.waylandGeneration =
