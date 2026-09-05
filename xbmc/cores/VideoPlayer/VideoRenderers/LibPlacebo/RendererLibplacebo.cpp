@@ -3287,8 +3287,12 @@ bool CRendererLibplacebo::IsGuiLayer()
          GuiCompositeRenderDisposition::DIRECT;
 }
 
-bool CRendererLibplacebo::HasVideoPlane()
+bool CRendererLibplacebo::VideoBypassesFramebuffer()
 {
+  // Render-pass ordering and physical framebuffer topology are independent
+  // for the standalone renderer. COMPOSITED/BLOCKED execute video through
+  // RenderEx, but libplacebo still renders into Kodi's presentation
+  // framebuffer rather than a separate hardware video plane.
   return false;
 }
 

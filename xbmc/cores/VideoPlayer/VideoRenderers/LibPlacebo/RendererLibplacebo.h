@@ -107,7 +107,7 @@ public:
   RendererPhysicalOwnershipCensus GetPhysicalOwnershipCensus() const override;
   RendererTerminalPhysicalOwnershipTransferStatus TransferTerminalPhysicalOwnership() override;
   bool IsGuiLayer() override;
-  bool HasVideoPlane() override;
+  bool VideoBypassesFramebuffer() override;
   CRenderInfo GetRenderInfo() override;
   void Update() override;
   void RenderUpdate(
