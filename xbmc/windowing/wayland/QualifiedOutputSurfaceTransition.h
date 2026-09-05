@@ -106,46 +106,12 @@ enum class QualifiedOutputSurfaceAlreadyCurrentStatus
   REJECTED,
 };
 
-[[nodiscard]] inline bool HasSameQualifiedPhysicalAuthorization(
-    const KODI::VIDEO::OutputPresentationAuthorization& left,
-    const KODI::VIDEO::OutputPresentationAuthorization& right)
-{
-  return left.owner == right.owner && left.identity.epoch == right.identity.epoch &&
-         left.identity.sequence == right.identity.sequence &&
-         left.identity.timelineGeneration == right.identity.timelineGeneration &&
-         left.handle == right.handle && left.rendererGeneration == right.rendererGeneration &&
-         left.displayGeneration == right.displayGeneration &&
-         left.settingsGeneration == right.settingsGeneration;
-}
-
-[[nodiscard]] inline bool HasSameQualifiedPhysicalOutput(
-    const KODI::VIDEO::VideoOutputColorState& left,
-    const KODI::VIDEO::VideoOutputColorState& right)
-{
-  return left.encoding == right.encoding && left.mode == right.mode &&
-         left.renderTarget.minimumLuminanceNits == right.renderTarget.minimumLuminanceNits &&
-         left.renderTarget.peakLuminanceNits == right.renderTarget.peakLuminanceNits &&
-         left.renderTarget.luminanceSource == right.renderTarget.luminanceSource &&
-         left.outputSignal.decision == right.outputSignal.decision &&
-         left.outputSignal.equivalence == right.outputSignal.equivalence &&
-         KODI::VIDEO::HasSameStaticHdrMetadata(left.outputSignal.staticMetadata,
-                                               right.outputSignal.staticMetadata);
-}
-
-[[nodiscard]] inline bool HasSameQualifiedOutputCommand(
-    const KODI::VIDEO::CurrentOutputAuthorizationCommand& left,
-    const KODI::VIDEO::CurrentOutputAuthorizationCommand& right)
-{
-  return left.mailboxGeneration == right.mailboxGeneration &&
-         left.qualificationGeneration == right.qualificationGeneration &&
-         HasSameQualifiedPhysicalAuthorization(left.authorization, right.authorization) &&
-         left.policy.rendererGeneration == right.policy.rendererGeneration &&
-         left.policy.displayGeneration == right.policy.displayGeneration &&
-         left.policy.settingsGeneration == right.policy.settingsGeneration &&
-         left.policy.execution == right.policy.execution &&
-         left.policy.safeFallbackExecution == right.policy.safeFallbackExecution &&
-         HasSameQualifiedPhysicalOutput(left.policy.desiredOutput, right.policy.desiredOutput);
-}
+// Output-command equality is a common video semantic. Wayland consumes the
+// shared comparison while retaining ownership of all physical realization
+// and surface-lifetime proof.
+using KODI::VIDEO::HasSameQualifiedOutputCommand;
+using KODI::VIDEO::HasSameQualifiedPhysicalAuthorization;
+using KODI::VIDEO::HasSameQualifiedPhysicalOutput;
 
 // PA2 transitional compatibility projection. The generic observation is the
 // platform-neutral native-presentation fact. This function adds only Wayland's

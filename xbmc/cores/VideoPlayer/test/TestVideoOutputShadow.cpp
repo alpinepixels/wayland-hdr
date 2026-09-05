@@ -171,6 +171,44 @@ TEST(TestVideoOutputShadow, QualifiedVideoDrawTokenRejectsIncompatibleRendererCo
   EXPECT_FALSE(token.IsValid());
 }
 
+TEST(TestVideoOutputShadow, QualifiedOutputCommandEqualityIsPlatformNeutral)
+{
+  auto command = Command(1, OutputEncoding::PQ_BT2020);
+  command.mailboxGeneration = 7;
+  command.qualificationGeneration = 8;
+
+  ASSERT_TRUE(command.IsTransportValid());
+  EXPECT_TRUE(HasSameQualifiedOutputCommand(command, command));
+
+  auto changed = command;
+  changed.mailboxGeneration++;
+  EXPECT_FALSE(HasSameQualifiedOutputCommand(command, changed));
+
+  changed = command;
+  changed.qualificationGeneration++;
+  EXPECT_FALSE(HasSameQualifiedOutputCommand(command, changed));
+
+  changed = command;
+  changed.authorization.identity.sequence++;
+  EXPECT_FALSE(HasSameQualifiedOutputCommand(command, changed));
+
+  changed = command;
+  changed.authorization.handle.generation++;
+  EXPECT_FALSE(HasSameQualifiedOutputCommand(command, changed));
+
+  changed = command;
+  changed.authorization.rendererGeneration++;
+  EXPECT_FALSE(HasSameQualifiedOutputCommand(command, changed));
+
+  changed = command;
+  changed.authorization.owner = OutputAuthorizationOwner::SYSTEM_NEUTRAL;
+  EXPECT_FALSE(HasSameQualifiedOutputCommand(command, changed));
+
+  changed = command;
+  changed.policy.desiredOutput.mode = VideoOutputMode::HDR_HLG;
+  EXPECT_FALSE(HasSameQualifiedOutputCommand(command, changed));
+}
+
 TEST(TestVideoOutputShadow, QualifiedNativePresentationRequiresCommonCorrelationFacts)
 {
   auto command = Command(4, OutputEncoding::PQ_BT2020);

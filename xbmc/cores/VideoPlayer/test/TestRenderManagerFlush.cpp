@@ -2309,6 +2309,29 @@ public:
     manager.PublishVideoRuntimeQualification(evidence);
   }
 
+  static std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommand>
+  PublishStableOutputAuthorizationCommand(
+      CRenderManager& manager,
+      KODI::VIDEO::CurrentOutputAuthorizationCommand command)
+  {
+    if (manager.m_outputAuthorizationMailbox.Publish(std::move(command)) !=
+        KODI::VIDEO::CurrentOutputMailboxResult::PUBLISHED)
+    {
+      return std::nullopt;
+    }
+
+    const auto event = manager.m_outputAuthorizationMailbox.Take();
+    if (!event)
+      return std::nullopt;
+
+    const auto observation =
+        manager.m_outputShadowObserver.Observe(
+            *event, manager.m_outputAuthorizationMailbox.QualificationGeneration());
+    (void)observation;
+
+    return manager.m_outputShadowObserver.CurrentCommand();
+  }
+
   static int PresentStep(const CRenderManager& manager)
   {
     return static_cast<int>(manager.m_presentstep);
@@ -13398,6 +13421,144 @@ TEST(TestRenderManagerOutputPreparation,
       CTestRenderManagerFlushAccess::StoredGuiPreparationPublication(manager)
           ->publicationGeneration,
       producer.gui.publicationGeneration);
+}
+
+
+TEST(TestRenderManagerOutputPreparation,
+     QualifiedNativePresentationConsumesOnlyCommonAuthorityAfterBackendProof)
+{
+  using namespace KODI::VIDEO;
+
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+
+  CRenderManager manager(clock, nullptr);
+  const auto frame = ConfigureStage4ACurrent(manager, 88314);
+
+  // A native-presentation observation can exist only for a qualified renderer
+  // execution lifetime. Use the existing renderer lifecycle test seam so the
+  // manager, rather than this test, mints the execution generation.
+  CTestSubmissionRenderer renderer(
+      RendererSubmissionStatus::ACCEPTED,
+      RendererSubmissionCapacity::AVAILABLE);
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer));
+
+  // Ensure an ASSERT later in this test cannot leave RenderManager pointing at
+  // the stack renderer during teardown.
+  struct RendererDetachGuard
+  {
+    CRenderManager& manager;
+
+    ~RendererDetachGuard()
+    {
+      (void)CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
+    }
+  } rendererDetach{manager};
+
+  const auto rendererExecutionGeneration =
+      CTestRenderManagerFlushAccess::RendererExecutionGeneration(manager);
+  ASSERT_NE(rendererExecutionGeneration, 0U);
+
+  // GetVideoPresentationInfo exposes renderer capabilities only when their
+  // publication belongs to the exact current renderer execution lifetime.
+  RendererPresentationCapabilities capabilities;
+  capabilities.rendererExecutionGeneration = rendererExecutionGeneration;
+  CTestRenderManagerFlushAccess::PublishRendererCapabilities(manager, capabilities);
+
+  const auto presentation = manager.GetVideoPresentationInfo();
+  ASSERT_TRUE(presentation.IsCurrent());
+  ASSERT_EQ(presentation.handle, frame.handle);
+  ASSERT_EQ(presentation.identity.epoch, frame.identity.epoch);
+  ASSERT_EQ(presentation.identity.sequence, frame.identity.sequence);
+  ASSERT_EQ(presentation.identity.timelineGeneration,
+            frame.identity.timelineGeneration);
+  ASSERT_NE(presentation.rendererCapabilities.rendererExecutionGeneration, 0U);
+
+  // Create a valid output authority in a deliberately independent identity
+  // domain. The native-present draw and output authorization do not have to
+  // originate from the same frame.
+  CurrentOutputAuthorizationCommand command;
+  command.authorization = {
+      OutputAuthorizationOwner::PRESENTATION,
+      {17, 41, 23},
+      {3, 41},
+      101,
+      102,
+      103};
+
+  command.policy.desiredOutput.encoding = OutputEncoding::SDR_BT709;
+  command.policy.desiredOutput.mode = VideoOutputMode::SDR;
+  command.policy.rendererGeneration = 101;
+  command.policy.displayGeneration = 102;
+  command.policy.settingsGeneration = 103;
+
+  const auto stableCommand =
+      CTestRenderManagerFlushAccess::PublishStableOutputAuthorizationCommand(
+          manager, command);
+
+  ASSERT_TRUE(stableCommand);
+  ASSERT_TRUE(stableCommand->IsTransportValid());
+  ASSERT_NE(stableCommand->mailboxGeneration, 0U);
+  ASSERT_NE(stableCommand->qualificationGeneration, 0U);
+
+  // Establish the required prior exact FS8/render record. Deliberately do NOT
+  // publish OutputPreparation / EGL surface evidence here. PA3 requires the
+  // backend's QualifiedNativePresentationObservation to be the physical proof.
+  VideoRuntimeQualificationEvidence evidence;
+  evidence.event = "render-success";
+  evidence.outcome = VideoRuntimeQualificationOutcome::PASS;
+  evidence.renderQualified = true;
+  evidence.processingTarget = "RGBA16_FLOAT_OR_BETTER";
+
+  manager.PublishVideoRuntimeQualification(evidence);
+
+  const auto before =
+      CTestRenderManagerFlushAccess::RuntimeQualificationRecords(manager).size();
+  ASSERT_NE(before, 0U);
+
+  const QualifiedNativePresentationObservation nativePresentation{
+      71,
+      presentation.identity,
+      presentation.handle,
+      presentation.rendererCapabilities.rendererExecutionGeneration,
+      *stableCommand};
+
+  ASSERT_TRUE(nativePresentation.IsValid());
+
+  manager.ObserveQualifiedNativePresentation(nativePresentation);
+
+  const auto& accepted =
+      CTestRenderManagerFlushAccess::RuntimeQualificationRecords(manager);
+
+  ASSERT_EQ(accepted.size(), before + 1);
+  EXPECT_EQ(accepted.back().presentation.handle, presentation.handle);
+  EXPECT_EQ(accepted.back().presentation.identity.epoch,
+            presentation.identity.epoch);
+  EXPECT_EQ(accepted.back().presentation.identity.sequence,
+            presentation.identity.sequence);
+  EXPECT_EQ(accepted.back().presentation.identity.timelineGeneration,
+            presentation.identity.timelineGeneration);
+  EXPECT_EQ(accepted.back().evidence.event, "wayland-commit");
+  EXPECT_EQ(accepted.back().evidence.waylandCommitted, "COMMITTED");
+  EXPECT_EQ(accepted.back().evidence.waylandGeneration, "71");
+  EXPECT_EQ(accepted.back().evidence.waylandAvailability,
+            VideoRuntimeEvidenceAvailability::AVAILABLE);
+
+  // The physical backend proof does not weaken common output-authority
+  // currentness. An otherwise valid observation carrying a different command
+  // generation must not create a new qualification record.
+  auto mismatchedCommand = nativePresentation;
+  mismatchedCommand.publicationGeneration = 72;
+  mismatchedCommand.outputCommand.mailboxGeneration++;
+
+  ASSERT_TRUE(mismatchedCommand.IsValid());
+
+  const auto acceptedCount = accepted.size();
+  manager.ObserveQualifiedNativePresentation(mismatchedCommand);
+
+  EXPECT_EQ(
+      CTestRenderManagerFlushAccess::RuntimeQualificationRecords(manager).size(),
+      acceptedCount);
 }
 
 TEST(TestRenderManagerOutputPreparation,

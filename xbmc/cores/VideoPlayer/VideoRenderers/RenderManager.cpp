@@ -34,8 +34,6 @@
 #include "windowing/GraphicContext.h"
 #include "windowing/GuiSdrPeakLuminance.h"
 #include "windowing/WinSystem.h"
-#include "windowing/wayland/QualifiedOutputSurfaceTransition.h"
-
 #include <algorithm>
 #include <limits>
 #include <exception>
@@ -902,70 +900,73 @@ void CRenderManager::PublishVideoRuntimeQualification(
   ObserveVideoRuntimeQualification(GetVideoPresentationInfo(), std::move(scopedEvidence));
 }
 
-void CRenderManager::ObserveQualifiedWaylandCommit(
-    const KODI::VIDEO::QualifiedWaylandCommitSnapshot& commit)
+void CRenderManager::ObserveQualifiedNativePresentation(
+    const KODI::VIDEO::QualifiedNativePresentationObservation& nativePresentation)
 {
-  CLog::LogF(LOGDEBUG, "FS8W edge=COMMIT_RECEIVE generation={} identity={}:{}:{} handle={} renderer={}",
-             commit.publicationGeneration, commit.identity.epoch, commit.identity.sequence,
-             commit.identity.timelineGeneration, commit.handle.ToString(),
-             commit.rendererExecutionGeneration);
+  CLog::LogF(
+      LOGDEBUG,
+      "FS8W edge=COMMIT_RECEIVE generation={} identity={}:{}:{} handle={} renderer={}",
+      nativePresentation.publicationGeneration, nativePresentation.identity.epoch,
+      nativePresentation.identity.sequence, nativePresentation.identity.timelineGeneration,
+      nativePresentation.handle.ToString(), nativePresentation.rendererExecutionGeneration);
+
   const auto reject = [&](const char* reason)
   {
     CLog::LogF(LOGDEBUG, "FS8W edge=COMMIT_RECEIVE result=REJECT reason={}", reason);
   };
-  if (!commit.IsValid())
+
+  if (!nativePresentation.IsValid())
   {
-    reject("invalid-commit");
+    reject("invalid-native-presentation");
     return;
   }
 
   {
     std::unique_lock lock(m_presentlock);
-    if (m_current != commit.handle)
+
+    if (m_current != nativePresentation.handle)
     {
       reject("current-handle-mismatch");
       return;
     }
+
     const auto current = GetCurrentPresentation();
-    if (current.identity.epoch != commit.identity.epoch ||
-        current.identity.sequence != commit.identity.sequence ||
-        current.identity.timelineGeneration != commit.identity.timelineGeneration)
+    if (current.identity.epoch != nativePresentation.identity.epoch ||
+        current.identity.sequence != nativePresentation.identity.sequence ||
+        current.identity.timelineGeneration != nativePresentation.identity.timelineGeneration)
     {
       reject("current-identity-mismatch");
       return;
     }
+
     const auto command = GetStableOutputAuthorizationCommandLocked();
-    const auto surface = m_outputPreparationCollector.StoredSurfacePreparation();
-    if (!command ||
-        !KODI::WINDOWING::WAYLAND::HasSameQualifiedOutputCommand(*command,
-                                                                  commit.outputCommand) ||
-        !surface || surface->availability != KODI::VIDEO::OutputPreparationAvailability::AVAILABLE ||
-        surface->publicationGeneration != commit.surfacePublicationGeneration ||
-        !m_outputAdapterPreparation || m_outputAdapterPreparation->surface.generation == 0)
+    if (!command)
     {
-      reject(!command ? "no-stable-command" :
-             !surface ? "missing-stored-egl-surface" :
-             surface->availability != KODI::VIDEO::OutputPreparationAvailability::AVAILABLE
-                 ? "egl-surface-unavailable" :
-             surface->publicationGeneration != commit.surfacePublicationGeneration
-                 ? "egl-surface-generation-mismatch" :
-             !m_outputAdapterPreparation ? "output-adapter-preparation-missing" :
-             "output-command-mismatch");
+      reject("no-stable-command");
+      return;
+    }
+
+    if (!KODI::VIDEO::HasSameQualifiedOutputCommand(*command,
+                                                     nativePresentation.outputCommand))
+    {
+      reject("output-command-mismatch");
       return;
     }
   }
 
   const auto presentation = GetVideoPresentationInfo();
-  if (!presentation.IsCurrent() || presentation.handle != commit.handle ||
-      presentation.identity.epoch != commit.identity.epoch ||
-      presentation.identity.sequence != commit.identity.sequence ||
-      presentation.identity.timelineGeneration != commit.identity.timelineGeneration ||
+  if (!presentation.IsCurrent() || presentation.handle != nativePresentation.handle ||
+      presentation.identity.epoch != nativePresentation.identity.epoch ||
+      presentation.identity.sequence != nativePresentation.identity.sequence ||
+      presentation.identity.timelineGeneration != nativePresentation.identity.timelineGeneration ||
       presentation.rendererCapabilities.rendererExecutionGeneration !=
-          commit.rendererExecutionGeneration)
+          nativePresentation.rendererExecutionGeneration)
   {
-    reject(!presentation.IsCurrent() ? "current-presentation-mismatch" :
-           presentation.handle != commit.handle ? "presentation-handle-mismatch" :
-           "renderer-generation-mismatch");
+    reject(!presentation.IsCurrent()
+               ? "current-presentation-mismatch"
+               : presentation.handle != nativePresentation.handle
+                     ? "presentation-handle-mismatch"
+                     : "renderer-generation-mismatch");
     return;
   }
 
@@ -973,13 +974,16 @@ void CRenderManager::ObserveQualifiedWaylandCommit(
   const auto previous = std::find_if(
       records.crbegin(), records.crend(), [&](const auto& record)
       {
-        return record.presentation.IsCurrent() && record.presentation.identity.epoch == commit.identity.epoch &&
-               record.presentation.identity.sequence == commit.identity.sequence &&
-               record.presentation.identity.timelineGeneration == commit.identity.timelineGeneration &&
-               record.presentation.handle == commit.handle &&
+        return record.presentation.IsCurrent() &&
+               record.presentation.identity.epoch == nativePresentation.identity.epoch &&
+               record.presentation.identity.sequence == nativePresentation.identity.sequence &&
+               record.presentation.identity.timelineGeneration ==
+                   nativePresentation.identity.timelineGeneration &&
+               record.presentation.handle == nativePresentation.handle &&
                record.presentation.rendererCapabilities.rendererExecutionGeneration ==
-                   commit.rendererExecutionGeneration;
+                   nativePresentation.rendererExecutionGeneration;
       });
+
   if (previous == records.crend())
   {
     reject("no-prior-fs8-record");
@@ -987,13 +991,21 @@ void CRenderManager::ObserveQualifiedWaylandCommit(
   }
 
   auto evidence = previous->evidence;
+
+  // PA3 compatibility projection only. Wayland is currently the sole publisher
+  // of QualifiedNativePresentationObservation. PA4 moves this backend-labelled
+  // diagnostic projection behind the Wayland boundary; it is not authority.
   evidence.event = "wayland-commit";
   evidence.waylandCommitted = "COMMITTED";
-  evidence.waylandGeneration = std::to_string(commit.publicationGeneration);
+  evidence.waylandGeneration =
+      std::to_string(nativePresentation.publicationGeneration);
   evidence.waylandAvailability =
       KODI::VIDEO::VideoRuntimeEvidenceAvailability::AVAILABLE;
+
   ObserveVideoRuntimeQualification(presentation, std::move(evidence));
-  CLog::LogF(LOGDEBUG, "FS8W edge=COMMIT_ACCEPT generation={}", commit.publicationGeneration);
+
+  CLog::LogF(LOGDEBUG, "FS8W edge=COMMIT_ACCEPT generation={}",
+             nativePresentation.publicationGeneration);
 }
 
 void CRenderManager::ObserveVideoRuntimeQualification(

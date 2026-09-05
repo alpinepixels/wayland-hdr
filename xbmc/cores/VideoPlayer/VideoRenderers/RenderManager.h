@@ -337,8 +337,8 @@ public:
   [[nodiscard]] KODI::VIDEO::VideoPresentationInfo GetVideoPresentationInfo() const;
   void PublishVideoRuntimeQualification(
       const KODI::VIDEO::VideoRuntimeQualificationEvidence& evidence);
-  void ObserveQualifiedWaylandCommit(
-      const KODI::VIDEO::QualifiedWaylandCommitSnapshot& commit);
+  void ObserveQualifiedNativePresentation(
+      const KODI::VIDEO::QualifiedNativePresentationObservation& presentation);
 
   int GetSkippedFrames() { return m_QueueSkip; }
 

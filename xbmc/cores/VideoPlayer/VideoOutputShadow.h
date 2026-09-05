@@ -50,6 +50,50 @@ struct CurrentOutputAuthorizationCommand
   [[nodiscard]] bool RequiresGuiParticipant() const { return guiPreparation.has_value(); }
 };
 
+// Exact immutable output-authority equality used when correlating a qualified
+// draw or native presentation with the command that remains current. These
+// comparisons contain no platform realization state.
+[[nodiscard]] inline bool HasSameQualifiedPhysicalAuthorization(
+    const OutputPresentationAuthorization& left,
+    const OutputPresentationAuthorization& right)
+{
+  return left.owner == right.owner && left.identity.epoch == right.identity.epoch &&
+         left.identity.sequence == right.identity.sequence &&
+         left.identity.timelineGeneration == right.identity.timelineGeneration &&
+         left.handle == right.handle && left.rendererGeneration == right.rendererGeneration &&
+         left.displayGeneration == right.displayGeneration &&
+         left.settingsGeneration == right.settingsGeneration;
+}
+
+[[nodiscard]] inline bool HasSameQualifiedPhysicalOutput(
+    const VideoOutputColorState& left,
+    const VideoOutputColorState& right)
+{
+  return left.encoding == right.encoding && left.mode == right.mode &&
+         left.renderTarget.minimumLuminanceNits == right.renderTarget.minimumLuminanceNits &&
+         left.renderTarget.peakLuminanceNits == right.renderTarget.peakLuminanceNits &&
+         left.renderTarget.luminanceSource == right.renderTarget.luminanceSource &&
+         left.outputSignal.decision == right.outputSignal.decision &&
+         left.outputSignal.equivalence == right.outputSignal.equivalence &&
+         HasSameStaticHdrMetadata(left.outputSignal.staticMetadata,
+                                  right.outputSignal.staticMetadata);
+}
+
+[[nodiscard]] inline bool HasSameQualifiedOutputCommand(
+    const CurrentOutputAuthorizationCommand& left,
+    const CurrentOutputAuthorizationCommand& right)
+{
+  return left.mailboxGeneration == right.mailboxGeneration &&
+         left.qualificationGeneration == right.qualificationGeneration &&
+         HasSameQualifiedPhysicalAuthorization(left.authorization, right.authorization) &&
+         left.policy.rendererGeneration == right.policy.rendererGeneration &&
+         left.policy.displayGeneration == right.policy.displayGeneration &&
+         left.policy.settingsGeneration == right.policy.settingsGeneration &&
+         left.policy.execution == right.policy.execution &&
+         left.policy.safeFallbackExecution == right.policy.safeFallbackExecution &&
+         HasSameQualifiedPhysicalOutput(left.policy.desiredOutput, right.policy.desiredOutput);
+}
+
 // A one-shot bridge from an exact renderer draw to the next physical present.
 // It carries the already-issued output command; it does not create a second
 // output or frame authority.
