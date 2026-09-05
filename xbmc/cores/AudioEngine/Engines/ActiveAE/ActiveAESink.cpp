@@ -415,10 +415,9 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
           if (!m_extError)
           {
             SinkReply reply;
-
             reply.format =
                 m_sinkFormat;
-
+            reply.device = &m_device;
             //! @todo
             //! use max raw packet size, for now use max size of an IEC packed packet
             //! maxIECPpacket > maxRawPacket
@@ -1650,6 +1649,9 @@ void CActiveAESink::OpenSink()
   // advertises capacity. The signal is only a retry hint; generation is still
   // revalidated immediately before every physical write.
   m_sink->SetTransportWakeup(&m_outMsgEvent);
+  m_device = !createResult.openedDevice.empty() ? createResult.openedDevice : device;
+  const AESinkDevice openedDevice = CAESinkFactory::ParseDevice(m_device);
+  GetDeviceFriendlyName(openedDevice.name);
 
   m_sink->SetVolume(m_volume);
 

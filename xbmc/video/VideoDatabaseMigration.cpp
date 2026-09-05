@@ -163,7 +163,6 @@ static std::string SanitiseUrlEncodingV147(const std::string& path)
 
   return out;
 }
-
 static bool HasColumn(Dataset& dataset, const std::string& table, const std::string& column)
 {
   dataset.query("SELECT * FROM " + table + " WHERE 1=0");

@@ -8,11 +8,11 @@
 
 #include "RendererMediaCodecSurface.h"
 
-#include "../RenderCapture.h"
 #include "../RenderFactory.h"
 #include "../RenderFlags.h"
 #include "DVDCodecs/Video/DVDVideoCodecAndroidMediaCodec.h"
 #include "ServiceBroker.h"
+#include "cores/VideoPlayer/VideoRenderers/RenderCapture.h"
 #include "rendering/RenderSystem.h"
 #include "settings/MediaSettings.h"
 #include "utils/TimeUtils.h"
@@ -100,6 +100,7 @@ bool CRendererMediaCodecSurface::RenderCapture(int index, CRenderCapture* captur
 }
 
 void CRendererMediaCodecSurface::AddVideoPicture(const VideoPicture& picture, int index)
+void CRendererMediaCodecSurface::AddVideoPicture(const VideoPicture &picture, int index)
 {
   ReleaseBuffer(index);
 

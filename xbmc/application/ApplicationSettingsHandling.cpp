@@ -1,5 +1,5 @@
 /*
- *  Copyright (C) 2005-2018 Team Kodi
+ *  Copyright (C) 2005-2026 Team Kodi
  *  This file is part of Kodi - https://kodi.tv
  *
  *  SPDX-License-Identifier: GPL-2.0-or-later
@@ -8,7 +8,9 @@
 
 #include "ApplicationSettingsHandling.h"
 
+#include "GUIUserMessages.h"
 #include "ServiceBroker.h"
+#include "Util.h"
 #include "addons/AddonManager.h"
 #include "addons/addoninfo/AddonType.h"
 #include "addons/gui/GUIDialogAddonSettings.h"
@@ -83,7 +85,8 @@ void CApplicationSettingsHandling::RegisterSettings()
                                        CSettings::SETTING_SOURCE_VIDEOS,
                                        CSettings::SETTING_SOURCE_MUSIC,
                                        CSettings::SETTING_SOURCE_PICTURES,
-                                       CSettings::SETTING_VIDEOSCREEN_FAKEFULLSCREEN});
+                                       CSettings::SETTING_VIDEOSCREEN_FAKEFULLSCREEN,
+                                       CSettings::SETTING_VIDEOLIBRARY_FLATTENVERSIONS});
 
   auto& components = CServiceBroker::GetAppComponents();
   const auto appPlayer = components.GetComponent<CApplicationPlayer>();
@@ -150,6 +153,15 @@ void CApplicationSettingsHandling::OnSettingChanged(const std::shared_ptr<const 
     const auto appPlayer = components.GetComponent<CApplicationPlayer>();
     if (appPlayer)
       appPlayer->OnAudioOutputSettingsChanged(generation);
+  }
+  else if (settingId == CSettings::SETTING_VIDEOLIBRARY_FLATTENVERSIONS)
+  {
+    // Versions flattening happens in the database, before caching the items list
+    // Toggling flattening mode requires removal of obsolete cache files in order for the media
+    // window to refresh and display according to the new mode.
+    CUtil::DeleteVideoDatabaseDirectoryCache();
+    CGUIMessage msg(GUI_MSG_NOTIFY_ALL, 0, 0, GUI_MSG_UPDATE);
+    CServiceBroker::GetGUI()->GetWindowManager().SendThreadMessage(msg);
   }
 }
 

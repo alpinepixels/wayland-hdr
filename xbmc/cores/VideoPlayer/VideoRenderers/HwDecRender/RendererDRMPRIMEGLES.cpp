@@ -11,6 +11,7 @@
 #include "DRMPRIMEFlush.h"
 
 #include "ServiceBroker.h"
+#include "cores/VideoPlayer/Buffers/VideoBufferDRMPRIME.h"
 #include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderCapture.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderFactory.h"
@@ -125,14 +126,13 @@ bool CRendererDRMPRIMEGLES::Configure(const VideoPicture& picture,
 
   EGLDisplay eglDisplay = winSystemEGL->GetEGLDisplay();
 
+  m_texturePool.ReleaseAll();
+  m_texturePool.Init(eglDisplay);
+
   for (auto&& buf : m_buffers)
   {
     if (!buf.fence)
-    {
-      buf.texture.Init(eglDisplay);
-      buf.yuvTexture.Init(eglDisplay);
       buf.fence = std::make_unique<CEGLFence>(eglDisplay);
-    }
   }
 
   m_configured = true;
@@ -226,10 +226,19 @@ bool CRendererDRMPRIMEGLES::Configure(const VideoPicture& picture,
     }
     else
     {
-      CLog::Log(LOGWARNING, "RendererDRMPRIMEGLES::Configure: limited-range "
-                            "YUV shader compile/link failed; OES path will "
-                            "be used regardless of user setting");
+      CLog::Log(LOGERROR, "RendererDRMPRIMEGLES::Configure: limited-range "
+                          "YUV shader compile/link failed");
     }
+  }
+
+  if (!m_yuvShader && winSystem->UseLimitedColor())
+  {
+    CLog::Log(LOGERROR,
+              "RendererDRMPRIMEGLES::Configure: fourcc {:#x} cannot be converted to limited "
+              "range; switching videoscreen.limitedrange off so the GUI matches the video",
+              sourceFourcc);
+    CServiceBroker::GetSettingsComponent()->GetSettings()->SetBool(
+        CSettings::SETTING_VIDEOSCREEN_LIMITEDRANGE, false);
   }
 
   winSystem->SetColorimetry(&picture);
@@ -264,6 +273,7 @@ void CRendererDRMPRIMEGLES::UnInit()
     CServiceBroker::GetWinSystem()->SetVideoOutput(nullptr);
   }
 
+  m_texturePool.ReleaseAll();
   m_yuvShader.reset();
   m_configured = false;
 }
@@ -276,12 +286,15 @@ void CRendererDRMPRIMEGLES::AddVideoPicture(const VideoPicture& picture, int ind
     CLog::LogF(LOGERROR, "unreleased video buffer");
     if (buf.fence)
       buf.fence->DestroyFence();
-    buf.texture.Unmap();
-    buf.yuvTexture.Unmap();
     buf.videoBuffer->Release();
   }
   buf.videoBuffer = picture.videoBuffer;
   buf.videoBuffer->Acquire();
+
+  // CDVDVideoCodecDRMPRIME fills its buffers at decode; CVideoBufferDMA arrives unfilled
+  auto* drmBuffer = dynamic_cast<CVideoBufferDRMPRIME*>(picture.videoBuffer);
+  if (drmBuffer && !dynamic_cast<CVideoBufferDRMPRIMEFFmpeg*>(drmBuffer))
+    drmBuffer->SetPictureParams(picture);
 }
 
 RendererSubmissionResult CRendererDRMPRIMEGLES::SubmitVideoPicture(const VideoPicture& picture,
@@ -400,8 +413,8 @@ void CRendererDRMPRIMEGLES::ReleaseBuffer(int index)
     buf.fence->DestroyFence();
   buf.fenceGeneration = 0;
 
-  buf.texture.DeleteTexture();
-  buf.yuvTexture.DeleteTextures();
+  buf.oesTexture = nullptr;
+  buf.yuvTexture = nullptr;
 
   if (buf.videoBuffer)
   {
@@ -615,13 +628,6 @@ void CRendererDRMPRIMEGLES::RenderUpdate(
   glEnable(GL_BLEND);
 }
 
-bool CRendererDRMPRIMEGLES::RenderCapture(int index, CRenderCapture* capture)
-{
-  capture->BeginRender();
-  capture->EndRender();
-  return true;
-}
-
 bool CRendererDRMPRIMEGLES::ConfigChanged(const VideoPicture& picture)
 {
   if (picture.videoBuffer->GetFormat() != m_format)
@@ -648,11 +654,20 @@ void CRendererDRMPRIMEGLES::Render(unsigned int flags, int index)
   // the user can toggle the setting at runtime and the next frame picks
   // up the new path without any rebuild.
   auto* winSystem = CServiceBroker::GetWinSystem();
-  const bool useYUVPath =
-      m_yuvShader && winSystem && winSystem->UseLimitedColor() && buf.yuvTexture.Map(buffer);
-
-  if (useYUVPath)
+  CDRMPRIMETexture* inUseOesTextures[NUM_BUFFERS]{};
+  CDRMPRIMETextureYUV* inUseYuvTextures[NUM_BUFFERS]{};
+  for (int i = 0; i < NUM_BUFFERS; ++i)
   {
+    inUseOesTextures[i] = m_buffers[i].oesTexture;
+    inUseYuvTextures[i] = m_buffers[i].yuvTexture;
+  }
+  CDRMPRIMETextureYUV* yuvTexture = nullptr;
+  if (m_yuvShader && winSystem && winSystem->UseLimitedColor())
+    yuvTexture = m_texturePool.GetYUV(buffer, inUseYuvTextures);
+
+  if (yuvTexture)
+  {
+    buf.yuvTexture = yuvTexture;
     // Limited-range YUV path: per-plane sampler2D + BaseYUV2RGBGLSLShader.
     // Vertex/cord array setup is taken from CLinuxRendererGLES::RenderSinglePass
     // (LinuxRendererGLES.cpp:1100-1183). The texture-unit binding pattern is
@@ -660,18 +675,18 @@ void CRendererDRMPRIMEGLES::Render(unsigned int flags, int index)
     // -- specifically, the SHADER_NV12_RRG case binds the UV texture to BOTH
     // U and V samplers so .r returns U and .g returns V via the GR88 / GR1616
     // import.
-    const int numPlanes = buf.yuvTexture.GetNumPlanes();
+    const int numPlanes = yuvTexture->GetNumPlanes();
     glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, buf.yuvTexture.GetTexture(0));
+    glBindTexture(GL_TEXTURE_2D, yuvTexture->GetTexture(0));
     glActiveTexture(GL_TEXTURE1);
-    glBindTexture(GL_TEXTURE_2D, buf.yuvTexture.GetTexture(1));
+    glBindTexture(GL_TEXTURE_2D, yuvTexture->GetTexture(1));
     glActiveTexture(GL_TEXTURE2);
     // 3-plane (YV12_HI): plane 2 is V. 2-plane (NV12_RRG): rebind plane 1
     // (UV) so sampV samples the same texture as sampU.
-    glBindTexture(GL_TEXTURE_2D, buf.yuvTexture.GetTexture(numPlanes == 3 ? 2 : 1));
+    glBindTexture(GL_TEXTURE_2D, yuvTexture->GetTexture(numPlanes == 3 ? 2 : 1));
     glActiveTexture(GL_TEXTURE0);
 
-    const CSizeInt texSize = buf.yuvTexture.GetTextureSize();
+    const CSizeInt texSize = yuvTexture->GetTextureSize();
     m_yuvShader->SetWidth(texSize.Width());
     m_yuvShader->SetHeight(texSize.Height());
     m_yuvShader->SetAlpha(1.0f);
@@ -736,42 +751,57 @@ void CRendererDRMPRIMEGLES::Render(unsigned int flags, int index)
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, 0);
 
-    // Record the requirement before attempting fence creation. If creation
-    // fails, terminal release must retain this generation as SYNC_ERROR.
-    buf.fenceGeneration = buf.generation;
-
-    if (!buf.fence)
-    {
-      CLog::LogF(LOGERROR,
-                 "FRAMEOWNER DRMPRIME GLES missing fence wrapper handle={}:{}",
-                 index,
-                 buf.generation);
-    }
-    else
-    {
-      buf.fence->DestroyFence();
-      try
-      {
-        buf.fence->CreateFence();
-      }
-      catch (...)
-      {
-        CLog::LogF(LOGERROR,
-                   "FRAMEOWNER DRMPRIME GLES fence creation failed handle={}:{}",
-                   index,
-                   buf.generation);
-      }
-    }
+    RecordRenderFence(buf, index);
     return;
   }
 
   // Full-range OES path (unchanged).
-  if (!buf.texture.Map(buffer))
+  CDRMPRIMETexture* texture = m_texturePool.GetOES(buffer, inUseOesTextures);
+  if (!texture)
     return;
 
-  glBindTexture(GL_TEXTURE_EXTERNAL_OES, buf.texture.GetTexture());
+  buf.oesTexture = texture;
 
-  renderSystem->EnableGUIShader(ShaderMethodGLES::SM_TEXTURE_RGBA_OES);
+  DrawTexture(*renderSystem, texture->GetTexture(), m_rotatedDestCoords);
+  RecordRenderFence(buf, index);
+}
+
+void CRendererDRMPRIMEGLES::RecordRenderFence(BUFFER& buffer, int index)
+{
+  // Record the requirement before attempting fence creation. If creation
+  // fails, terminal release must retain this generation as SYNC_ERROR.
+  buffer.fenceGeneration = buffer.generation;
+
+  if (!buffer.fence)
+  {
+    CLog::LogF(LOGERROR,
+               "FRAMEOWNER DRMPRIME GLES missing fence wrapper handle={}:{}",
+               index,
+               buffer.generation);
+    return;
+  }
+
+  buffer.fence->DestroyFence();
+  try
+  {
+    buffer.fence->CreateFence();
+  }
+  catch (...)
+  {
+    CLog::LogF(LOGERROR,
+               "FRAMEOWNER DRMPRIME GLES fence creation failed handle={}:{}",
+               index,
+               buffer.generation);
+  }
+}
+
+void CRendererDRMPRIMEGLES::DrawTexture(CRenderSystemGLES& renderSystem,
+                                        GLuint texture,
+                                        const CPoint dest[4])
+{
+  glBindTexture(GL_TEXTURE_EXTERNAL_OES, texture);
+
+  renderSystem.EnableGUIShader(ShaderMethodGLES::SM_TEXTURE_RGBA_OES);
 
   GLubyte idx[4] = {0, 1, 3, 2}; // Determines order of triangle strip
   GLuint vertexVBO;
@@ -784,34 +814,34 @@ void CRendererDRMPRIMEGLES::Render(unsigned int flags, int index)
 
   std::array<PackedVertex, 4> vertex;
 
-  GLint vertLoc = renderSystem->GUIShaderGetPos();
-  GLint loc = renderSystem->GUIShaderGetCoord0();
-  GLint depthLoc = renderSystem->GUIShaderGetDepth();
+  GLint vertLoc = renderSystem.GUIShaderGetPos();
+  GLint loc = renderSystem.GUIShaderGetCoord0();
+  GLint depthLoc = renderSystem.GUIShaderGetDepth();
 
   // top left
-  vertex[0].x = m_rotatedDestCoords[0].x;
-  vertex[0].y = m_rotatedDestCoords[0].y;
+  vertex[0].x = dest[0].x;
+  vertex[0].y = dest[0].y;
   vertex[0].z = 0.0f;
   vertex[0].u1 = 0.0f;
   vertex[0].v1 = 0.0f;
 
   // top right
-  vertex[1].x = m_rotatedDestCoords[1].x;
-  vertex[1].y = m_rotatedDestCoords[1].y;
+  vertex[1].x = dest[1].x;
+  vertex[1].y = dest[1].y;
   vertex[1].z = 0.0f;
   vertex[1].u1 = 1.0f;
   vertex[1].v1 = 0.0f;
 
   // bottom right
-  vertex[2].x = m_rotatedDestCoords[2].x;
-  vertex[2].y = m_rotatedDestCoords[2].y;
+  vertex[2].x = dest[2].x;
+  vertex[2].y = dest[2].y;
   vertex[2].z = 0.0f;
   vertex[2].u1 = 1.0f;
   vertex[2].v1 = 1.0f;
 
   // bottom left
-  vertex[3].x = m_rotatedDestCoords[3].x;
-  vertex[3].y = m_rotatedDestCoords[3].y;
+  vertex[3].x = dest[3].x;
+  vertex[3].y = dest[3].y;
   vertex[3].z = 0.0f;
   vertex[3].u1 = 0.0f;
   vertex[3].v1 = 1.0f;
@@ -845,36 +875,16 @@ void CRendererDRMPRIMEGLES::Render(unsigned int flags, int index)
   glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
   glDeleteBuffers(1, &indexVBO);
 
-  renderSystem->DisableGUIShader();
+  renderSystem.DisableGUIShader();
 
   glBindTexture(GL_TEXTURE_EXTERNAL_OES, 0);
+}
 
-  // Record the requirement before attempting fence creation. If creation
-  // fails, terminal release must retain this generation as SYNC_ERROR.
-  buf.fenceGeneration = buf.generation;
-
-  if (!buf.fence)
-  {
-    CLog::LogF(LOGERROR,
-               "FRAMEOWNER DRMPRIME GLES missing fence wrapper handle={}:{}",
-               index,
-               buf.generation);
-  }
-  else
-  {
-    buf.fence->DestroyFence();
-    try
-    {
-      buf.fence->CreateFence();
-    }
-    catch (...)
-    {
-      CLog::LogF(LOGERROR,
-                 "FRAMEOWNER DRMPRIME GLES fence creation failed handle={}:{}",
-                 index,
-                 buf.generation);
-    }
-  }
+bool CRendererDRMPRIMEGLES::RenderCapture(int index, CRenderCapture* capture)
+{
+  capture->BeginRender();
+  capture->EndRender();
+  return true;
 }
 
 bool CRendererDRMPRIMEGLES::Supports(ERENDERFEATURE feature) const

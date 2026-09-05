@@ -9,6 +9,7 @@
 #include "ActiveAE.h"
 #include "AudioTransport.h"
 
+#include "ActiveAEDeviceChange.h"
 #include "ActiveAESettings.h"
 #include "ActiveAESound.h"
 #include "ActiveAEStream.h"
@@ -23,6 +24,7 @@
 #include "cores/DataCacheCore.h"
 #include "settings/Settings.h"
 #include "settings/SettingsComponent.h"
+#include "utils/StringUtils.h"
 #include "utils/log.h"
 #include "windowing/WinSystem.h"
 
@@ -69,6 +71,28 @@ const char* A66SyncStateName(CAESyncInfo::AESyncState state)
   }
 
   return "SYNC_UNKNOWN";
+}
+
+bool IsDefaultDevice(const AESinkDevice& device)
+{
+  return StringUtils::EqualsNoCase(device.name, "default");
+}
+
+bool IsSameDevice(const std::string& driver, const std::string& name, const AESinkDevice& device)
+{
+  return driver == device.driver && name == device.name;
+}
+
+bool IsPreferredDeviceAvailable(const AESinkDevice& configured, const AESinkDevice& validated)
+{
+  if (configured.driver != validated.driver)
+    return false;
+
+  if (configured.name == validated.name)
+    return true;
+
+  return !configured.friendlyName.empty() && !validated.friendlyName.empty() &&
+         configured.friendlyName == validated.friendlyName;
 }
 } // unnamed namespace
 
@@ -795,7 +819,7 @@ void CEngineStats::GetDelay(AEDelayStatus& status)
   if (!m_sinkAvailable)
     return;
   if (m_pcmOutput)
-    status.delay += (double)m_bufferedSamples / m_sinkSampleRate;
+    status.delay += static_cast<double>(m_bufferedSamples) / m_sinkSampleRate;
   else
     status.delay +=
         static_cast<double>(m_bufferedSamples) * m_sinkFormat.m_streamInfo.GetDuration() / 1000;
@@ -871,7 +895,7 @@ void CEngineStats::GetDelay(AEDelayStatus& status, CActiveAEStream *stream)
   if (!m_sinkAvailable)
     return;
   if (m_pcmOutput)
-    status.delay += (double)m_bufferedSamples / m_sinkSampleRate;
+    status.delay += static_cast<double>(m_bufferedSamples) / m_sinkSampleRate;
   else
     status.delay +=
         static_cast<double>(m_bufferedSamples) * m_sinkFormat.m_streamInfo.GetDuration() / 1000;
@@ -930,7 +954,7 @@ void CEngineStats::GetSyncInfo(CAESyncInfo& info, CActiveAEStream *stream)
     return;
   }
   if (m_pcmOutput)
-    status.delay += (double)m_bufferedSamples / m_sinkSampleRate;
+    status.delay += static_cast<double>(m_bufferedSamples) / m_sinkSampleRate;
   else
     status.delay +=
         static_cast<double>(m_bufferedSamples) * m_sinkFormat.m_streamInfo.GetDuration() / 1000;
@@ -990,7 +1014,8 @@ float CEngineStats::GetWaterLevel()
   if (m_pcmOutput)
     return static_cast<float>(m_bufferedSamples) / m_sinkSampleRate;
   else
-    return static_cast<float>(m_bufferedSamples * m_sinkFormat.m_streamInfo.GetDuration()) / 1000;
+    return static_cast<float>(static_cast<double>(m_bufferedSamples) *
+                              m_sinkFormat.m_streamInfo.GetDuration() / 1000.0);
 }
 
 void CEngineStats::SetSuspended(bool state)
@@ -1232,6 +1257,7 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
             return;
 
           case CActiveAEControlProtocol::DEVICECHANGE:
+          case CActiveAEControlProtocol::DEFAULTDEVICECHANGE:
           case CActiveAEControlProtocol::DEVICECOUNTCHANGE:
             LoadSettings();
             if (!m_settings.device.empty() && CAESinkFactory::HasSinks())
@@ -1429,25 +1455,13 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
         }
         case CActiveAEControlProtocol::DEVICECOUNTCHANGE:
         {
-          const char* param;
-          param = reinterpret_cast<const char*>(msg->data);
-          CLog::Log(LOGDEBUG, "CActiveAE - device count change event from driver: {}", param);
-          m_sink.EnumerateSinkList(true, param);
-          if (ShouldStartTopologyArbitrationForDeviceCount(
-                  m_topologyArbitration.has_value(),
-                  m_sink.DeviceExist(m_settings.driver, m_currDevice)))
-          {
-            StartTopologyArbitration(TopologyChangeScope::DEVICE_COUNT);
-          }
-          else
-          {
-            // Enumeration may change the selected raw endpoint's advertised
-            // stream types without removing the active PCM endpoint.
-            LoadSettings();
-            ValidateOutputDevices(false);
-          }
+          const char* param = reinterpret_cast<const char*>(msg->data);
+          HandleDeviceCountChange(param, false);
           return;
         }
+        case CActiveAEControlProtocol::DEFAULTDEVICECHANGE:
+          HandleDeviceCountChange("", true);
+          return;
         case CActiveAEControlProtocol::PAUSESTREAM:
           CActiveAEStream *stream;
           stream = *(CActiveAEStream**)msg->data;
@@ -1819,6 +1833,7 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
           if (!displayReset)
           {
             m_controlPort.PurgeOut(CActiveAEControlProtocol::DEVICECHANGE);
+            m_controlPort.PurgeOut(CActiveAEControlProtocol::DEFAULTDEVICECHANGE);
             m_controlPort.PurgeOut(CActiveAEControlProtocol::DEVICECOUNTCHANGE);
             m_sink.EnumerateSinkList(true, "");
             LoadSettings();
@@ -1841,6 +1856,7 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
           m_extDeferData = false;
           return;
         case CActiveAEControlProtocol::DEVICECHANGE:
+        case CActiveAEControlProtocol::DEFAULTDEVICECHANGE:
         case CActiveAEControlProtocol::DEVICECOUNTCHANGE:
           return;
         default:
@@ -2129,6 +2145,7 @@ void CActiveAE::Configure(
 
   const AESinkDevice dev = CAESinkFactory::ParseDevice(device);
   const SinkOutputContract requestedContract = MakeSinkOutputContract(m_sinkRequestFormat, device);
+  const bool requestedDefaultDevice = IsDefaultDevice(dev);
 
   if (!m_activeSinkContract || *m_activeSinkContract != requestedContract)
   {
@@ -2139,11 +2156,16 @@ void CActiveAE::Configure(
     // Do not leave its contract published if replacement activation fails.
     m_activeSinkContract.reset();
     m_stats.InvalidateSink();
+    m_openedDevice.clear();
+    m_openedDriver.clear();
+    m_currentDeviceFollowsDefault = false;
     if (!InitSink(lifecycleRequest))
       return;
     m_settings.driver = dev.driver;
     m_currDevice = dev.name;
     m_activeSinkContract = requestedContract;
+    m_currentDeviceFollowsDefault =
+        requestedDefaultDevice || !IsSameDevice(m_openedDriver, m_openedDevice, dev);
     initSink = true;
     m_stats.Reset(m_sinkFormat.m_sampleRate, m_mode == MODE_PCM);
     m_sink.m_controlPort.SendOutMessage(CSinkControlProtocol::VOLUME, &m_volume, sizeof(float));
@@ -3215,6 +3237,12 @@ bool CActiveAE::InitSink(
 
       m_stats.SetSinkNeedIec(
           m_sink.NeedIecPack());
+      if (data->device)
+      {
+        const AESinkDevice openedDevice = CAESinkFactory::ParseDevice(*data->device);
+        m_openedDriver = openedDevice.driver;
+        m_openedDevice = openedDevice.name;
+      }
     }
 
     reply->Release();
@@ -3292,6 +3320,9 @@ void CActiveAE::UnconfigureSink()
   // make sure we open sink on next configure
   m_currDevice = "";
   m_activeSinkContract.reset();
+  m_openedDevice = "";
+  m_openedDriver = "";
+  m_currentDeviceFollowsDefault = false;
 
   m_inMsgEvent.Reset();
 }
@@ -3434,6 +3465,11 @@ void CActiveAE::HandleTopologyResult(const SinkTopologyResult& result)
 
   m_currDevice = result.deviceName;
   m_activeSinkContract = MakeSinkOutputContract(m_sinkRequestFormat, successorDevice);
+  m_openedDriver = configuredDevice.driver;
+  m_openedDevice = result.deviceName;
+  m_currentDeviceFollowsDefault =
+      IsDefaultDevice(configuredDevice) ||
+      !IsSameDevice(m_openedDriver, m_openedDevice, configuredDevice);
   m_extError = false;
   m_extTimeout = 0ms;
   m_state = AE_TOP_CONFIGURED_PLAY;
@@ -4889,6 +4925,51 @@ void CActiveAE::ValidateOutputDevices(bool saveChanges)
   PublishPassthroughCapability(generation);
 }
 
+void CActiveAE::HandleDeviceCountChange(const std::string& driver, bool defaultDeviceChanged)
+{
+  if (defaultDeviceChanged)
+    CLog::LogF(LOGDEBUG, "default device change event");
+  else
+    CLog::LogF(LOGDEBUG, "device count change event from driver: {}", driver);
+
+  const std::string currentDriver = m_openedDriver;
+  const std::string currentDevice = m_openedDevice;
+
+  m_sink.EnumerateSinkList(true, driver);
+
+  const bool passthrough = m_mode == MODE_RAW;
+  const std::string configuredDevice =
+      passthrough ? m_settings.passthroughdevice : m_settings.device;
+  const AESinkDevice configured = CAESinkFactory::ParseDevice(configuredDevice);
+  const std::string validatedDevice = m_sink.ValidateOuputDevice(configuredDevice, passthrough);
+  const AESinkDevice validated = CAESinkFactory::ParseDevice(validatedDevice);
+
+  const INTERNAL::DeviceChangeDecision decision{
+      m_sink.DeviceExist(currentDriver, currentDevice),
+      defaultDeviceChanged,
+      m_currentDeviceFollowsDefault,
+      IsDefaultDevice(configured),
+      !validatedDevice.empty() && IsPreferredDeviceAvailable(configured, validated),
+      IsSameDevice(currentDriver, currentDevice, validated)};
+
+  const bool currentDeviceExists = m_sink.DeviceExist(currentDriver, currentDevice);
+  if (ShouldStartTopologyArbitrationForDeviceCount(
+          m_topologyArbitration.has_value(), currentDeviceExists))
+  {
+    StartTopologyArbitration(TopologyChangeScope::DEVICE_COUNT);
+    return;
+  }
+
+  if (!INTERNAL::ShouldReconfigure(decision))
+  {
+    LoadSettings();
+    ValidateOutputDevices(false);
+    return;
+  }
+
+  FallbackTopologyChange(TopologyChangeScope::DEVICE_COUNT);
+}
+
 void CActiveAE::Start()
 {
   Create();
@@ -5169,6 +5250,17 @@ void CActiveAE::DeviceChange()
     ++m_passthroughCapabilityGeneration;
   }
   m_controlPort.SendOutMessage(CActiveAEControlProtocol::DEVICECHANGE);
+}
+
+void CActiveAE::DefaultDeviceChange()
+{
+  {
+    std::unique_lock lock(m_passthroughCapabilityLock);
+    m_passthroughCapabilityCurrent = false;
+    ClearRejectedPassthroughContracts(m_rejectedPassthroughContracts);
+    ++m_passthroughCapabilityGeneration;
+  }
+  m_controlPort.SendOutMessage(CActiveAEControlProtocol::DEFAULTDEVICECHANGE);
 }
 
 void CActiveAE::DeviceCountChange(const std::string& driver)

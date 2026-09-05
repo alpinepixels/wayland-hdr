@@ -455,14 +455,16 @@ AE::AESinkCreateResult CAESinkPipewire::CreateWithResult(
   {
     return {
         std::move(sink),
-        AE::AESinkCreateStatus::SUCCESS};
+        AE::AESinkCreateStatus::SUCCESS,
+        device};
   }
 
   if (sink->m_initializationTransientTopology)
   {
     return {
         nullptr,
-        AE::AESinkCreateStatus::TRANSIENT_TOPOLOGY};
+        AE::AESinkCreateStatus::TRANSIENT_TOPOLOGY,
+        {}};
   }
 
   return {};

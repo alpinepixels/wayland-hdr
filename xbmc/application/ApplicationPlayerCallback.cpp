@@ -23,7 +23,6 @@
 #include "guilib/GUIMessage.h"
 #include "guilib/GUIWindowManager.h"
 #include "guilib/StereoscopicsManager.h"
-#include "interfaces/AnnouncementManager.h"
 #include "interfaces/python/XBPython.h"
 #include "jobs/JobManager.h"
 #include "music/MusicFileItemClassify.h"
@@ -137,16 +136,14 @@ void UpdateRemovableBlurayPath(CFileItem& fileItem, bool updateStreamDetails)
       {
 #ifdef HAS_OPTICAL_DRIVE
         // Played through Video->Files or Movie/TV Shows etc..
-        // Only check if system supports optical (physical/mounted) drives
-        ::UTILS::DISCS::DiscInfo info{
-            CServiceBroker::GetMediaManager().GetDiscInfo(fileUrl.GetHostName())};
-        if (!info.empty() && info.type == ::UTILS::DISCS::DiscType::BLURAY)
-        {
-          url.Parse(CServiceBroker::GetMediaManager().GetDiskUniqueId(fileUrl.GetHostName()));
-        }
+        // GetDiskUniqueId() returns a bluray://... URL for physical Blu-ray media; it may return
+        // an empty string (or a non-bluray URL) for other media / failure cases.
+        url.Parse(CServiceBroker::GetMediaManager().GetDiskUniqueId(fileUrl.GetHostName()));
+        if (!url.IsProtocol("bluray")) // Not a bluray (ie. a DVD or CD)
+          url.Reset();
 #endif
       }
-      // Will be empty if not a physical/mounted disc (ie. an ISO file)
+      // Will be empty if not a physical/mounted disc (ie. a mounted ISO file)
       if (!url.Get().empty())
       {
         url.SetFileName(fileUrl.GetFileName());
@@ -273,6 +270,13 @@ bool UpdateDiscStackBookmark(CBookmark& bookmark,
   return true;
 }
 
+bool IsFinished(double timeInSeconds, double totalTimeInSeconds)
+{
+  // If the total time is unknown then we can't determine if finished
+  constexpr double FINISH_THRESHOLD{1.0}; // 1 second from end is considered finished
+  return totalTimeInSeconds > 0.0 && (totalTimeInSeconds - timeInSeconds) <= FINISH_THRESHOLD;
+}
+
 void UpdateStackAndItem(const CFileItem& file,
                         CFileItem& fileItem,
                         CBookmark& bookmark,
@@ -317,10 +321,8 @@ void UpdateStackAndItem(const CFileItem& file,
   }
   else
   {
-    constexpr double FINISH_THRESHOLD{1.0}; // 1 second from end is considered finished
-    const bool currentPartFinished{bookmark.timeInSeconds + FINISH_THRESHOLD >
-                                   bookmark.totalTimeInSeconds};
-    stackHelper->SetCurrentPartFinished(currentPartFinished);
+    stackHelper->SetCurrentPartFinished(
+        IsFinished(bookmark.timeInSeconds, bookmark.totalTimeInSeconds));
 
     ConvertRelativeStackTimesToAbsolute(bookmark, file, stackHelper);
   }
@@ -377,7 +379,8 @@ void CApplicationPlayerCallback::OnPlayerCloseFile(const CFileItem& file,
     if (stackHelper->GetStack(file) != nullptr)
       UpdateStackAndItem(file, fileItem, bookmark, stackHelper);
 
-    if (WithinPercentOfEnd(bookmark, advancedSettings->m_videoIgnorePercentAtEnd))
+    if (WithinPercentOfEnd(bookmark, advancedSettings->m_videoIgnorePercentAtEnd) ||
+        IsFinished(bookmark.timeInSeconds, bookmark.totalTimeInSeconds))
     {
       bookmark.timeInSeconds = -1.0; // Finished (bookmark cleared)
     }
@@ -388,9 +391,8 @@ void CApplicationPlayerCallback::OnPlayerCloseFile(const CFileItem& file,
   }
   else if (MUSIC::IsAudio(fileItem))
   {
-    if (bookmark.timeInSeconds >= bookmark.totalTimeInSeconds - 1)
+    if (IsFinished(bookmark.timeInSeconds, bookmark.totalTimeInSeconds))
     {
-      // If within 1 second of the end
       bookmark.timeInSeconds = -1.0; // Finished (bookmark cleared)
     }
   }

@@ -32,7 +32,6 @@ extern "C"
 #include <libavutil/pixdesc.h>
 }
 
-class CRenderCapture;
 class CRenderSystemGL;
 
 class CTexture;
@@ -123,6 +122,7 @@ public:
   bool RenderCapture(int index, CRenderCapture* capture) override;
   bool RenderCapture(const RenderFrameHandle& handle,
                      CRenderCapture* capture) override;
+  CRenderCapture* GetRenderCapture() override;
   CRenderInfo GetRenderInfo() override;
   DEBUG_INFO_VIDEO GetDebugInfo(int idx) override;
   DEBUG_INFO_VIDEO GetDebugInfo(
@@ -134,9 +134,8 @@ public:
   bool Supports(ERENDERFEATURE feature) const override;
   bool Supports(ESCALINGMETHOD method) const override;
 
-  CRenderCapture* GetRenderCapture() override;
   bool IsGuiLayer() override;
-  bool HasVideoPlane() override { return false; }
+  bool VideoBypassesFramebuffer() override { return false; }
 
 protected:
 

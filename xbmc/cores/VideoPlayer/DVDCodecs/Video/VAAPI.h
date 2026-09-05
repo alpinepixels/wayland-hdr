@@ -194,8 +194,7 @@ struct CVaapiConfig
   VADisplay dpy;
   VAProfile profile;
   VAConfigAttrib attrib;
-  CProcessInfo *processInfo;
-  bool driverIsMesa;
+  CProcessInfo* processInfo;
   int bitDepth;
   // VA fourcc requested for the surface pool. Carried through to processed
   // pictures so the renderer can pick its sampling path per-fourcc without
@@ -441,10 +440,8 @@ public:
   static void FFReleaseBuffer(void *opaque, uint8_t *data);
 private:
   CVAAPIContext();
-  void Close();
   void SetVaDisplayForSystem();
   bool CreateContext();
-  void DestroyContext();
   void QueryCaps();
   bool CheckSuccess(VAStatus status, const std::string& function);
   bool IsValidDecoder(CDecoder *decoder);
@@ -452,6 +449,8 @@ private:
   static CVAAPIContext *m_context;
   static CCriticalSection m_section;
   VADisplay m_display = NULL;
+  // Diagnostics-only: nothing branches on this value (see Release()) --
+  // logged on change to make decoder-lifecycle issues visible.
   int m_refCount;
   int m_profileCount;
   VAProfile *m_profiles;

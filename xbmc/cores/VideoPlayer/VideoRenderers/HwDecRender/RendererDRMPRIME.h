@@ -39,6 +39,8 @@ public:
   bool IsPictureIdentityCurrent(const RenderFrameHandle& handle,
                                 const VideoPictureIdentity& identity) const override;
   bool IsGuiLayer() override { return false; }
+  bool CaptureVideoFrame(const KODI::RENDERING::CAPTURE::CaptureSpec& spec,
+                         KODI::RENDERING::CAPTURE::CaptureResult& result) override;
   CRenderInfo GetRenderInfo() override;
   void Update() override;
   void RenderUpdate(

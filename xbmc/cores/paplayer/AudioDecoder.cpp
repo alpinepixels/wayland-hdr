@@ -34,6 +34,7 @@ CAudioDecoder::CAudioDecoder()
 
   m_status = STATUS_NO_FILE;
   m_canPlay = false;
+  m_startThresholdBytes = 0;
 
   // output buffer (for transferring data from the Pcm Buffer to the rest of the audio chain)
   memset(&m_outputBuffer, 0, OUTPUT_SAMPLES * sizeof(float));
@@ -130,6 +131,17 @@ bool CAudioDecoder::Create(const CFileItem &file, int64_t seekOffset)
 
   if (seekOffset)
     m_codec->Seek(seekOffset);
+
+  // Pre-compute the startup-buffer threshold once. Format is immutable for the
+  // lifetime of m_codec, so the per-packet recomputation in ReadSamples is
+  // wasted work. 64-bit intermediate prevents wrap for extreme hi-res
+  // multichannel (see ReadSamples for the original sizing rationale).
+  constexpr unsigned int STARTUP_BUFFER_MS = 200;
+  m_startThresholdBytes = (static_cast<uint64_t>(STARTUP_BUFFER_MS) *
+                           static_cast<uint64_t>(m_codec->m_bitsPerSample >> 3) *
+                           static_cast<uint64_t>(m_codec->m_format.m_channelLayout.Count()) *
+                           static_cast<uint64_t>(m_codec->m_format.m_sampleRate)) /
+                          1000;
 
   m_status = STATUS_QUEUING;
 
@@ -274,8 +286,18 @@ int CAudioDecoder::ReadSamples(int numsamples)
         // move it into our buffer
         m_pcmBuffer.WriteData((char *)m_pcmInputBuffer, readSize);
 
-        // update status
-        if (m_status == STATUS_QUEUING && m_pcmBuffer.getMaxReadSize() > m_pcmBuffer.getSize() * 0.9)
+        // Declare queued once we have a fixed amount of decoded PCM ready.
+        // Time-based (not a percentage of the 2-s buffer) so startup latency is
+        // decoupled from buffer-capacity choices: enlarging the buffer for
+        // playback resilience does not silently increase the play-start delay.
+        // The original threshold required 90% of the 2-s buffer (~1.8 s of PCM)
+        // which on multichannel hi-res content (Atmos/TrueHD) over NFS at a
+        // chapter offset took ~4 s to fill. VideoPlayer has no equivalent
+        // threshold and starts on the first decoded frame; this brings PaPlayer
+        // closer to that feel without sacrificing the resilience the remaining
+        // buffer-fill provides during playback. Threshold is computed once in
+        // Create() since the contributing format values are immutable.
+        if (m_status == STATUS_QUEUING && m_pcmBuffer.getMaxReadSize() > m_startThresholdBytes)
         {
           CLog::Log(LOGINFO, "AudioDecoder: File is queued");
           m_status = STATUS_QUEUED;
@@ -348,57 +370,55 @@ bool CAudioDecoder::CanSeek()
 
 float CAudioDecoder::GetReplayGain(float &peakVal)
 {
-#define REPLAY_GAIN_DEFAULT_LEVEL 89.0f
   auto& components = CServiceBroker::GetAppComponents();
   const auto appVolume = components.GetComponent<CApplicationVolumeHandling>();
 
   const auto& replayGainSettings = appVolume->GetReplayGainSettings();
-  if (replayGainSettings.iType == ReplayGain::NONE)
+  if (replayGainSettings.m_type == ReplayGain::NONE)
     return 1.0f;
 
   // Compute amount of gain
-  float replaydB = (float)replayGainSettings.iNoGainPreAmp;
+  float replaydB = replayGainSettings.m_noGainPreAmp;
   float peak = 1.0f;
   const ReplayGain& rgInfo = m_codec->m_tag.GetReplayGain();
-  if (replayGainSettings.iType == ReplayGain::ALBUM)
+  if (replayGainSettings.m_type == ReplayGain::ALBUM)
   {
     if (rgInfo.Get(ReplayGain::ALBUM).HasGain())
     {
-      replaydB = (float)replayGainSettings.iPreAmp + rgInfo.Get(ReplayGain::ALBUM).Gain();
+      replaydB = replayGainSettings.m_preAmp + rgInfo.Get(ReplayGain::ALBUM).Gain();
       if (rgInfo.Get(ReplayGain::ALBUM).HasPeak())
         peak = rgInfo.Get(ReplayGain::ALBUM).Peak();
     }
     else if (rgInfo.Get(ReplayGain::TRACK).HasGain())
     {
-      replaydB = (float)replayGainSettings.iPreAmp + rgInfo.Get(ReplayGain::TRACK).Gain();
+      replaydB = replayGainSettings.m_preAmp + rgInfo.Get(ReplayGain::TRACK).Gain();
       if (rgInfo.Get(ReplayGain::TRACK).HasPeak())
         peak = rgInfo.Get(ReplayGain::TRACK).Peak();
     }
   }
-  else if (replayGainSettings.iType == ReplayGain::TRACK)
+  else if (replayGainSettings.m_type == ReplayGain::TRACK)
   {
     if (rgInfo.Get(ReplayGain::TRACK).HasGain())
     {
-      replaydB = (float)replayGainSettings.iPreAmp + rgInfo.Get(ReplayGain::TRACK).Gain();
+      replaydB = replayGainSettings.m_preAmp + rgInfo.Get(ReplayGain::TRACK).Gain();
       if (rgInfo.Get(ReplayGain::TRACK).HasPeak())
         peak = rgInfo.Get(ReplayGain::TRACK).Peak();
     }
     else if (rgInfo.Get(ReplayGain::ALBUM).HasGain())
     {
-      replaydB = (float)replayGainSettings.iPreAmp + rgInfo.Get(ReplayGain::ALBUM).Gain();
+      replaydB = replayGainSettings.m_preAmp + rgInfo.Get(ReplayGain::ALBUM).Gain();
       if (rgInfo.Get(ReplayGain::ALBUM).HasPeak())
         peak = rgInfo.Get(ReplayGain::ALBUM).Peak();
     }
   }
   // convert to a gain type
-  float replaygain = std::pow(10.0f, (replaydB - REPLAY_GAIN_DEFAULT_LEVEL) * 0.05f);
+  float replaygain = std::pow(10.0f, replaydB * 0.05f);
 
   CLog::Log(LOGDEBUG,
-            "AudioDecoder::GetReplayGain - Final Replaygain applied: {:f}, Track/Album Gain {:f}, "
+            "AudioDecoder::GetReplayGain - Final Replaygain applied: {:f} ({:.2f} dB), "
             "Peak {:f}",
             replaygain, replaydB, peak);
 
   peakVal = peak;
   return replaygain;
 }
-

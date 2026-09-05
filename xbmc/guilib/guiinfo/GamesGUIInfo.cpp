@@ -18,6 +18,9 @@
 #include "application/ApplicationComponents.h"
 #include "application/ApplicationPlayer.h"
 #include "cores/RetroPlayer/RetroPlayerUtils.h"
+#include "games/AchievementRuntime.h"
+#include "games/GameServices.h"
+#include "games/GameSettings.h"
 #include "games/addons/GameClient.h"
 #include "games/tags/GameInfoTag.h"
 #include "guilib/GUIComponent.h"
@@ -64,6 +67,14 @@ const CGameInfoTag* GetGUIGameTag()
 
 //! @todo Savestates were removed from v18
 //#define FILEITEM_PROPERTY_SAVESTATE_DURATION  "duration"
+
+const CAchievementRuntime& CGamesGUIInfo::AchievementRuntime() const
+{
+  if (m_achievementRuntime)
+    return *m_achievementRuntime;
+
+  return CServiceBroker::GetGameServices().AchievementRuntime();
+}
 
 bool CGamesGUIInfo::InitCurrentItem(CFileItem* item)
 {
@@ -222,6 +233,24 @@ bool CGamesGUIInfo::GetLabel(std::string& value,
 
       return true;
     }
+    case RETROPLAYER_RICH_PRESENCE:
+    {
+      value = AchievementRuntime().GetRichPresence();
+      return true;
+    }
+    case RETROPLAYER_ACHIEVEMENTS_PROGRESS:
+    {
+      const CAchievementRuntime& runtime = AchievementRuntime();
+      const unsigned int total = runtime.GetTotalAchievements();
+
+      // An empty label lets skins hide the control instead of showing "0 / 0"
+      if (total == 0)
+        value.clear();
+      else
+        value = StringUtils::Format("{} / {}", runtime.GetUnlockedAchievements(), total);
+
+      return true;
+    }
     default:
       break;
   }
@@ -272,6 +301,11 @@ bool CGamesGUIInfo::GetBool(bool& value,
 
       value = appPlayer && appPlayer->IsTrayEmpty();
 
+      return true;
+    }
+    case RETROPLAYER_ACHIEVEMENTS_LOGGED_IN:
+    {
+      value = CServiceBroker::GetGameServices().GameSettings().GetAchievementsLoggedIn();
       return true;
     }
     default:

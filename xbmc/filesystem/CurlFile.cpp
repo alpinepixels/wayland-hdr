@@ -181,6 +181,7 @@ static CURLcode PerformWithTransientRetries(CURL_HANDLE* easyHandle,
     if (!IsTransientCurlError(result) || attempt == maxRetries)
       break;
 
+    // Force the next probe off the failed/reused connection.
     CLog::Log(LOGWARNING, "CCurlFile::{} - <{}> Transient error {}({}), reconnect and retry {}",
               functionName, url.GetRedacted(), g_curlInterface.easy_strerror(result), result,
               attempt + 1);
@@ -1890,7 +1891,6 @@ int CCurlFile::Stat(const CURL& url, struct __stat64* buffer)
     g_curlInterface.easy_setopt(m_state->m_easyHandle, CURLOPT_NOPROGRESS, 0);
 
     result = PerformWithTransientRetries(m_state->m_easyHandle, url, __FUNCTION__);
-
   }
 
   if( result != CURLE_ABORTED_BY_CALLBACK && result != CURLE_OK )

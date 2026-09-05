@@ -101,23 +101,7 @@ void CVAAPIContext::Release(CDecoder *decoder)
     m_decoders.erase(it);
 
   m_refCount--;
-  if (m_refCount <= 0)
-  {
-    Close();
-    delete this;
-    m_context = 0;
-  }
-}
-
-void CVAAPIContext::Close()
-{
-  CLog::Log(LOGINFO, "VAAPI::Close - closing decoder context");
-  if (m_renderNodeFD >= 0)
-  {
-    close(m_renderNodeFD);
-  }
-
-  DestroyContext();
+  CLog::Log(LOGDEBUG, LOGVIDEO, "VAAPI::{} - refCount now {}", __FUNCTION__, m_refCount);
 }
 
 bool CVAAPIContext::EnsureContext(CVAAPIContext **ctx, CDecoder *decoder)
@@ -275,23 +259,6 @@ bool CVAAPIContext::CreateContext()
     return false;
 
   return true;
-}
-
-void CVAAPIContext::DestroyContext()
-{
-  delete[] m_profiles;
-  if (m_display)
-  {
-    if (CheckSuccess(vaTerminate(m_display), "vaTerminate"))
-    {
-      m_display = NULL;
-    }
-    else
-    {
-      vaSetErrorCallback(m_display, nullptr, nullptr);
-      vaSetInfoCallback(m_display, nullptr, nullptr);
-    }
-  }
 }
 
 void CVAAPIContext::QueryCaps()
@@ -667,7 +634,6 @@ bool CDecoder::Open(AVCodecContext* avctx, AVCodecContext* mainctx, const enum A
     return false;
   }
 
-  m_vaapiConfig.driverIsMesa = StringUtils::StartsWith(vaQueryVendorString(m_vaapiConfig.context->GetDisplay()), "Mesa");
   m_vaapiConfig.vidWidth = avctx->width;
   m_vaapiConfig.vidHeight = avctx->height;
   m_vaapiConfig.outWidth = avctx->width;
@@ -1069,6 +1035,13 @@ CDVDVideoCodec::VCReturn CDecoder::Decode(AVCodecContext* avctx, AVFrame* pFrame
     m_outputWaitTimeouts = 0;
 
     VASurfaceID surf = (VASurfaceID)(uintptr_t)pFrame->data[3];
+    // surface IDs are only meaningful within the decoder generation that allocated them;
+    // comparing the opaque is safe: FFGetBuffer's Acquire keeps the old decoder alive
+    if (pFrame->buf[0] && av_buffer_get_opaque(pFrame->buf[0]) != this)
+    {
+      CLog::Log(LOGWARNING, "VAAPI::Decode - ignoring frame of a previous decoder generation");
+      return CDVDVideoCodec::VC_BUFFER;
+    }
     // ffmpeg vc-1 decoder does not flush, make sure the data buffer is still valid
     if (!m_videoSurfaces.IsValid(surf))
     {
@@ -1241,12 +1214,10 @@ CDVDVideoCodec::VCReturn CDecoder::Check(AVCodecContext* avctx)
       m_vaapiConfig.context->Release(this);
     m_vaapiConfig.context = 0;
 
-    if (CVAAPIContext::EnsureContext(&m_vaapiConfig.context, this) && ConfigVAAPI())
-    {
-      m_DisplayState = VAAPI_OPEN;
-    }
+    m_vaapiConfigured = false;
+    m_DisplayState = VAAPI_ERROR;
 
-    return CDVDVideoCodec::VC_FLUSHED;
+    return CDVDVideoCodec::VC_FATAL;
   }
 
   if (m_getBufferError > 0 && m_getBufferError < 5)
@@ -2464,27 +2435,14 @@ void COutput::InitCycle()
     }
     if (!m_pp)
     {
-      const bool preferVaapiRender = CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(SETTING_VIDEOPLAYER_PREFERVAAPIRENDER);
-      // For 1080p/i or below, always use CVppPostproc even when not deinterlacing
-      // Reason is: mesa cannot dynamically switch surfaces between use for VAAPI post-processing
-      // and use for direct export, so we run into trouble if we or the user want to switch
-      // deinterlacing on/off mid-stream.
-      // See also: https://bugs.freedesktop.org/show_bug.cgi?id=105145
-      const bool alwaysInsertVpp = m_config.driverIsMesa &&
-                                   ((m_config.vidWidth * m_config.vidHeight) <= (1920 * 1080)) &&
-                                   interlaced;
+      const bool preferVaapiRender = CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
+          SETTING_VIDEOPLAYER_PREFERVAAPIRENDER);
 
       m_config.stats->SetVpp(false);
       if (!preferVaapiRender)
       {
         CLog::Log(LOGDEBUG, LOGVIDEO, "VAAPI output: Initializing ffmpeg postproc");
         m_pp = new CFFmpegPostproc();
-      }
-      else if (alwaysInsertVpp)
-      {
-        CLog::Log(LOGDEBUG, LOGVIDEO, "VAAPI output: Initializing vaapi postproc");
-        m_pp = new CVppPostproc();
-        m_config.stats->SetVpp(true);
       }
       else
       {

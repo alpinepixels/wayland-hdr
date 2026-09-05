@@ -15,7 +15,6 @@
 #include <optional>
 
 struct VideoPicture;
-class CRenderCapture;
 
 class CWinRenderer : public CBaseRenderer
 {
@@ -75,7 +74,6 @@ public:
 
   // Debug info video
   DEBUG_INFO_VIDEO GetDebugInfo(int idx) override;
-
   CRenderCapture* GetRenderCapture() override;
 
 protected:

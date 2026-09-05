@@ -115,7 +115,7 @@ if(CORE_SYSTEM_NAME STREQUAL windows OR CORE_SYSTEM_NAME STREQUAL windowsstore)
                       RenderCaptureDX.cpp)
   list(APPEND HEADERS WinRenderer.h
                       OverlayRendererDX.h
-                      RenderCapture.h)
+                      RenderCaptureDX.h)
 endif()
 
 if(TARGET ${APP_NAME_LC}::OpenGl OR TARGET ${APP_NAME_LC}::OpenGLES)
@@ -143,7 +143,7 @@ if(TARGET ${APP_NAME_LC}::OpenGLES AND ("android" IN_LIST CORE_PLATFORM_NAME_LC 
                       OverlayRendererGLES.cpp
                       RenderCaptureGLES.cpp)
   list(APPEND HEADERS LinuxRendererGLES.h
-                      OverlayRendererGLES.cpp
+                      OverlayRendererGLES.h
                       RenderCaptureGLES.h)
 endif()
 

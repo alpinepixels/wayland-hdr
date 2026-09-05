@@ -44,6 +44,7 @@ struct AESinkCreateResult
 {
   std::unique_ptr<IAESink> sink;
   AESinkCreateStatus status{AESinkCreateStatus::FAILED};
+  std::string openedDevice;
 };
 
 using CreateSink =
@@ -82,7 +83,7 @@ public:
   static bool HasSinks();
 
   static AESinkDevice ParseDevice(const std::string& device);
-  static std::unique_ptr<IAESink> Create(const std::string& device, AEAudioFormat& desiredFormat);
+  static std::unique_ptr<IAESink> Create(std::string& device, AEAudioFormat& desiredFormat);
   static AESinkCreateResult CreateWithResult(const std::string& device,
                                              AEAudioFormat& desiredFormat);
   static void EnumerateEx(std::vector<AESinkInfo>& list, bool force, const std::string& driver);

@@ -26,8 +26,8 @@ extern "C" {
 #include <libavutil/pixdesc.h>
 }
 
-class CRenderCapture;
 class CRenderSystemGLES;
+class CRenderCapture;
 
 class CTexture;
 namespace Shaders
@@ -76,7 +76,7 @@ public:
   RendererFlushResult FlushWithDisposition(bool saveBuffers) override;
   void SetBufferSize(int numBuffers) override { m_NumYUVBuffers = numBuffers; }
   bool IsGuiLayer() override;
-  bool HasVideoPlane() override { return false; }
+  bool VideoBypassesFramebuffer() override { return false; }
   void ReleaseBuffer(int idx) override;
   bool ReleaseBuffer(const RenderFrameHandle& handle) override;
   RendererReleaseStatus TryReleaseBuffer(
@@ -85,8 +85,8 @@ public:
       const RenderFrameHandle& handle,
       const VideoPictureIdentity& identity) const override;
   void RenderUpdate(int index, int index2, bool clear, unsigned int flags, unsigned int alpha) override;
-  void Update() override;
   bool RenderCapture(int index, CRenderCapture* capture) override;
+  void Update() override;
   CRenderInfo GetRenderInfo() override;
   bool ConfigChanged(const VideoPicture& picture) override;
 
@@ -94,7 +94,6 @@ public:
   bool SupportsMultiPassRendering() override;
   bool Supports(ERENDERFEATURE feature) const override;
   bool Supports(ESCALINGMETHOD method) const override;
-
   CRenderCapture* GetRenderCapture() override;
 
 protected:

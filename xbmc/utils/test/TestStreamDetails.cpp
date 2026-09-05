@@ -6,9 +6,18 @@
  *  See LICENSES/README.md for more information.
  */
 
+#include "utils/LanguageTag.h"
 #include "utils/StreamDetails.h"
+#include "utils/Variant.h"
+
+#include <string>
+#include <tuple>
+#include <utility>
+#include <vector>
 
 #include <gtest/gtest.h>
+
+using KODI::UTILS::CLanguageTag;
 
 TEST(TestStreamDetails, General)
 {
@@ -68,15 +77,281 @@ TEST(TestStreamDetails, General)
   EXPECT_STREQ("left_right", a.GetStereoMode().c_str());
 }
 
+namespace
+{
+// Builds a CStreamDetails carrying the given audio streams and returns the codec of the one
+// picked as best, so that the choice can be asserted the way the GUI observes it.
+std::string BestAudioCodecOf(const std::vector<std::pair<std::string, int>>& codecsAndChannels)
+{
+  CStreamDetails details;
+  for (const auto& [codec, channels] : codecsAndChannels)
+  {
+    auto* audio = new CStreamDetailAudio();
+    audio->m_strCodec = codec;
+    audio->m_iChannels = channels;
+    audio->m_strLanguage = "eng";
+    audio->SetSource(CStreamDetail::MEDIA);
+    details.AddStream(audio);
+  }
+  details.DetermineBestStreams();
+  return details.GetAudioCodec();
+}
+
+// As above, but reporting the channel count of the stream picked as best.
+int BestAudioChannelsOf(const std::vector<std::pair<std::string, int>>& codecsAndChannels)
+{
+  CStreamDetails details;
+  for (const auto& [codec, channels] : codecsAndChannels)
+  {
+    auto* audio = new CStreamDetailAudio();
+    audio->m_strCodec = codec;
+    audio->m_iChannels = channels;
+    audio->m_strLanguage = "eng";
+    audio->SetSource(CStreamDetail::MEDIA);
+    details.AddStream(audio);
+  }
+  details.DetermineBestStreams();
+  return details.GetAudioChannels();
+}
+} // namespace
+
+TEST(TestStreamDetails, BestAudio_CodecBeatsChannelsBeyondStereo)
+{
+  // Beyond stereo the codec is the better description of the stream, so a lossless 5.1 track
+  // is preferred over a lossy one carrying more channels.
+  EXPECT_EQ("truehd", BestAudioCodecOf({{"ac3", 8}, {"truehd", 6}}));
+  EXPECT_EQ("truehd", BestAudioCodecOf({{"truehd", 6}, {"ac3", 8}})); // order must not matter
+  EXPECT_EQ("dtshd_ma", BestAudioCodecOf({{"dts", 8}, {"dtshd_ma", 6}}));
+  EXPECT_EQ("eac3", BestAudioCodecOf({{"ac3", 8}, {"eac3", 6}}));
+
+  // Uncompressed LPCM is lossless, so a disc offering it alongside lossy tracks of the same
+  // width must not report one of those instead (which would show a foreign language track as
+  // the item's audio when the LPCM one is the disc's own default).
+  EXPECT_EQ("pcm_bluray", BestAudioCodecOf({{"pcm_bluray", 6}, {"dts", 6}}));
+  EXPECT_EQ("pcm_bluray", BestAudioCodecOf({{"dts", 6}, {"pcm_bluray", 6}}));
+  EXPECT_EQ("pcm_bluray", BestAudioCodecOf({{"dtshd_hra", 8}, {"pcm_bluray", 6}}));
+
+  // But it remains the poorest of the lossless codecs.
+  EXPECT_EQ("dtshd_ma", BestAudioCodecOf({{"pcm_bluray", 6}, {"dtshd_ma", 6}}));
+  EXPECT_EQ("truehd", BestAudioCodecOf({{"pcm_bluray", 8}, {"truehd", 6}}));
+}
+
+TEST(TestStreamDetails, BestAudio_ChannelsBreakACodecTie)
+{
+  // Same codec on both sides leaves the channel count to decide.
+  EXPECT_EQ(8, BestAudioChannelsOf({{"ac3", 6}, {"ac3", 8}}));
+  EXPECT_EQ(8, BestAudioChannelsOf({{"ac3", 8}, {"ac3", 6}}));
+
+  // The 5.1 TrueHD track wins on codec, and reports its own channel count with it.
+  EXPECT_EQ(6, BestAudioChannelsOf({{"ac3", 8}, {"truehd", 6}}));
+}
+
+TEST(TestStreamDetails, BestAudio_ChannelsDecideWithinALosslessGroup)
+{
+  // The codecs of a lossless group all reconstruct the original samples, so none of them
+  // describes a better stream than the others and the channel count is left to decide - a 7.1
+  // track is not passed over for a 5.1 one carrying the same audio.
+  EXPECT_EQ(8, BestAudioChannelsOf({{"truehd", 8}, {"dtshd_ma", 6}}));
+  EXPECT_EQ(8, BestAudioChannelsOf({{"dtshd_ma", 6}, {"truehd", 8}}));
+  EXPECT_EQ(8, BestAudioChannelsOf({{"flac", 8}, {"pcm_bluray", 6}}));
+  EXPECT_EQ(8, BestAudioChannelsOf({{"pcm_bluray", 6}, {"flac", 8}}));
+
+  // The same of the object-based codecs, which are rival systems rather than tiers.
+  EXPECT_EQ(8, BestAudioChannelsOf({{"truehd_atmos", 8}, {"dtshd_ma_x", 6}}));
+  EXPECT_EQ(8, BestAudioChannelsOf({{"dtshd_ma_x", 6}, {"truehd_atmos", 8}}));
+  EXPECT_EQ(8, BestAudioChannelsOf({{"dtshd_ma_x_imax", 8}, {"truehd_atmos", 6}}));
+}
+
+TEST(TestStreamDetails, BestAudio_LosslessCarryingExtensionsOutranksLosslessWithout)
+{
+  // A truehd or dtshd_ma stream may be carrying objects that were never spotted, so it describes
+  // the item better than an equally lossless stream that cannot carry them, whatever the widths.
+  EXPECT_EQ("truehd", BestAudioCodecOf({{"flac", 8}, {"truehd", 6}}));
+  EXPECT_EQ("truehd", BestAudioCodecOf({{"truehd", 6}, {"flac", 8}})); // order must not matter
+  EXPECT_EQ("dtshd_ma", BestAudioCodecOf({{"pcm_bluray", 8}, {"dtshd_ma", 6}}));
+
+  // And where the extensions were spotted, those codecs outrank both groups.
+  EXPECT_EQ("truehd_atmos", BestAudioCodecOf({{"truehd", 8}, {"truehd_atmos", 6}}));
+  EXPECT_EQ("dtshd_ma_x", BestAudioCodecOf({{"flac", 8}, {"dtshd_ma_x", 6}}));
+}
+
+TEST(TestStreamDetails, BestAudio_ChannelsStillWinAtOrBelowStereo)
+{
+  // The codec-first rule applies only when both streams are beyond stereo - a multichannel
+  // track is still the better choice than a stereo one of any codec.
+  EXPECT_EQ("ac3", BestAudioCodecOf({{"flac", 2}, {"ac3", 6}}));
+  EXPECT_EQ("ac3", BestAudioCodecOf({{"truehd", 2}, {"ac3", 6}}));
+
+  // Both stereo, so the codec decides as it always did.
+  EXPECT_EQ("flac", BestAudioCodecOf({{"ac3", 2}, {"flac", 2}}));
+}
+
+TEST(TestStreamDetails, BestAudio_UnknownChannelCountIsThePoorestChoice)
+{
+  // Zero channels means unknown rather than none, so such a stream must not be promoted by
+  // carrying a good codec - anything with a known count describes the item better.
+  EXPECT_EQ("ac3", BestAudioCodecOf({{"truehd", 0}, {"ac3", 6}}));
+  EXPECT_EQ("ac3", BestAudioCodecOf({{"truehd", 0}, {"ac3", 2}}));
+
+  // With nothing else to go on the unknown stream is still reported.
+  EXPECT_EQ("truehd", BestAudioCodecOf({{"truehd", 0}}));
+}
+
 TEST(TestStreamDetails, VideoDimsToResolutionDescription)
 {
   EXPECT_STREQ("1080",
                CStreamDetails::VideoDimsToResolutionDescription(1920, 1080).c_str());
 }
 
+TEST(TestStreamDetails, VideoDimsToResolutionDescriptionCommonResolutions)
+{
+  EXPECT_STREQ("480", CStreamDetails::VideoDimsToResolutionDescription(640, 480).c_str());
+  EXPECT_STREQ("480", CStreamDetails::VideoDimsToResolutionDescription(720, 480).c_str());
+  EXPECT_STREQ("480", CStreamDetails::VideoDimsToResolutionDescription(854, 480).c_str());
+  EXPECT_STREQ("540", CStreamDetails::VideoDimsToResolutionDescription(960, 540).c_str());
+  EXPECT_STREQ("540", CStreamDetails::VideoDimsToResolutionDescription(960, 544).c_str());
+  EXPECT_STREQ("576", CStreamDetails::VideoDimsToResolutionDescription(720, 576).c_str());
+  EXPECT_STREQ("576", CStreamDetails::VideoDimsToResolutionDescription(1024, 576).c_str());
+  EXPECT_STREQ("720", CStreamDetails::VideoDimsToResolutionDescription(1280, 720).c_str());
+  EXPECT_STREQ("1080", CStreamDetails::VideoDimsToResolutionDescription(1920, 1080).c_str());
+  EXPECT_STREQ("4K", CStreamDetails::VideoDimsToResolutionDescription(3840, 2160).c_str());
+  EXPECT_STREQ("4K", CStreamDetails::VideoDimsToResolutionDescription(4096, 2160).c_str());
+  EXPECT_STREQ("8K", CStreamDetails::VideoDimsToResolutionDescription(7680, 4320).c_str());
+  EXPECT_STREQ("8K", CStreamDetails::VideoDimsToResolutionDescription(8192, 4320).c_str());
+
+  // Scope framing within a 1080p container.
+  EXPECT_STREQ("1080", CStreamDetails::VideoDimsToResolutionDescription(1920, 800).c_str());
+  // Cropped 4K, as HandBrake writes a 2.35:1 title.
+  EXPECT_STREQ("4K", CStreamDetails::VideoDimsToResolutionDescription(3840, 1632).c_str());
+}
+
+TEST(TestStreamDetails, VideoDimsToResolutionDescriptionEdgeCases)
+{
+  EXPECT_STREQ("", CStreamDetails::VideoDimsToResolutionDescription(0, 1080).c_str());
+  EXPECT_STREQ("", CStreamDetails::VideoDimsToResolutionDescription(1920, 0).c_str());
+  EXPECT_STREQ("", CStreamDetails::VideoDimsToResolutionDescription(0, 0).c_str());
+
+  // Anything past the widest bucket is not described at all, rather than clamped to 8K.
+  EXPECT_STREQ("", CStreamDetails::VideoDimsToResolutionDescription(9000, 5000).c_str());
+
+  // Each bucket bounds width AND height, so portrait content falls through to whichever
+  // bucket is tall enough to hold it. 1080x1920 is described as 4K.
+  EXPECT_STREQ("4K", CStreamDetails::VideoDimsToResolutionDescription(1080, 1920).c_str());
+}
+
 TEST(TestStreamDetails, VideoAspectToAspectDescription)
 {
   EXPECT_STREQ("2.40", CStreamDetails::VideoAspectToAspectDescription(2.39f).c_str());
+}
+
+TEST(TestStreamDetails, VideoAspectToAspectDescriptionCommonRatios)
+{
+  // Every entry in the table must classify as itself.
+  EXPECT_STREQ("1.00", CStreamDetails::VideoAspectToAspectDescription(1.00f).c_str());
+  EXPECT_STREQ("1.19", CStreamDetails::VideoAspectToAspectDescription(1.19f).c_str());
+  EXPECT_STREQ("1.33", CStreamDetails::VideoAspectToAspectDescription(1.33f).c_str());
+  EXPECT_STREQ("1.37", CStreamDetails::VideoAspectToAspectDescription(1.37f).c_str());
+  EXPECT_STREQ("1.43", CStreamDetails::VideoAspectToAspectDescription(1.43f).c_str());
+  EXPECT_STREQ("1.50", CStreamDetails::VideoAspectToAspectDescription(1.50f).c_str());
+  EXPECT_STREQ("1.66", CStreamDetails::VideoAspectToAspectDescription(1.66f).c_str());
+  EXPECT_STREQ("1.78", CStreamDetails::VideoAspectToAspectDescription(1.78f).c_str());
+  EXPECT_STREQ("1.85", CStreamDetails::VideoAspectToAspectDescription(1.85f).c_str());
+  EXPECT_STREQ("1.90", CStreamDetails::VideoAspectToAspectDescription(1.90f).c_str());
+  EXPECT_STREQ("2.00", CStreamDetails::VideoAspectToAspectDescription(2.00f).c_str());
+  EXPECT_STREQ("2.20", CStreamDetails::VideoAspectToAspectDescription(2.20f).c_str());
+  EXPECT_STREQ("2.35", CStreamDetails::VideoAspectToAspectDescription(2.35f).c_str());
+  EXPECT_STREQ("2.40", CStreamDetails::VideoAspectToAspectDescription(2.40f).c_str());
+  EXPECT_STREQ("2.55", CStreamDetails::VideoAspectToAspectDescription(2.55f).c_str());
+  EXPECT_STREQ("2.76", CStreamDetails::VideoAspectToAspectDescription(2.76f).c_str());
+}
+
+TEST(TestStreamDetails, VideoAspectToAspectDescriptionBoundaries)
+{
+  // The cutoff between two adjacent entries is their geometric mean. Probe either side of
+  // every cutoff so that a change to the table cannot silently move one.
+  EXPECT_STREQ("1.00", CStreamDetails::VideoAspectToAspectDescription(1.0899f).c_str());
+  EXPECT_STREQ("1.19", CStreamDetails::VideoAspectToAspectDescription(1.0919f).c_str());
+
+  EXPECT_STREQ("1.19", CStreamDetails::VideoAspectToAspectDescription(1.2571f).c_str());
+  EXPECT_STREQ("1.33", CStreamDetails::VideoAspectToAspectDescription(1.2591f).c_str());
+
+  EXPECT_STREQ("1.33", CStreamDetails::VideoAspectToAspectDescription(1.3489f).c_str());
+  EXPECT_STREQ("1.37", CStreamDetails::VideoAspectToAspectDescription(1.3509f).c_str());
+
+  EXPECT_STREQ("1.37", CStreamDetails::VideoAspectToAspectDescription(1.3987f).c_str());
+  EXPECT_STREQ("1.43", CStreamDetails::VideoAspectToAspectDescription(1.4007f).c_str());
+
+  EXPECT_STREQ("1.43", CStreamDetails::VideoAspectToAspectDescription(1.4636f).c_str());
+  EXPECT_STREQ("1.50", CStreamDetails::VideoAspectToAspectDescription(1.4656f).c_str());
+
+  EXPECT_STREQ("1.50", CStreamDetails::VideoAspectToAspectDescription(1.5770f).c_str());
+  EXPECT_STREQ("1.66", CStreamDetails::VideoAspectToAspectDescription(1.5790f).c_str());
+
+  EXPECT_STREQ("1.66", CStreamDetails::VideoAspectToAspectDescription(1.7180f).c_str());
+  EXPECT_STREQ("1.78", CStreamDetails::VideoAspectToAspectDescription(1.7200f).c_str());
+
+  EXPECT_STREQ("1.78", CStreamDetails::VideoAspectToAspectDescription(1.8137f).c_str());
+  EXPECT_STREQ("1.85", CStreamDetails::VideoAspectToAspectDescription(1.8157f).c_str());
+
+  EXPECT_STREQ("1.85", CStreamDetails::VideoAspectToAspectDescription(1.8738f).c_str());
+  EXPECT_STREQ("1.90", CStreamDetails::VideoAspectToAspectDescription(1.8758f).c_str());
+
+  EXPECT_STREQ("1.90", CStreamDetails::VideoAspectToAspectDescription(1.9484f).c_str());
+  EXPECT_STREQ("2.00", CStreamDetails::VideoAspectToAspectDescription(1.9504f).c_str());
+
+  EXPECT_STREQ("2.00", CStreamDetails::VideoAspectToAspectDescription(2.0966f).c_str());
+  EXPECT_STREQ("2.20", CStreamDetails::VideoAspectToAspectDescription(2.0986f).c_str());
+
+  EXPECT_STREQ("2.20", CStreamDetails::VideoAspectToAspectDescription(2.2728f).c_str());
+  EXPECT_STREQ("2.35", CStreamDetails::VideoAspectToAspectDescription(2.2748f).c_str());
+
+  EXPECT_STREQ("2.35", CStreamDetails::VideoAspectToAspectDescription(2.3739f).c_str());
+  EXPECT_STREQ("2.40", CStreamDetails::VideoAspectToAspectDescription(2.3759f).c_str());
+
+  EXPECT_STREQ("2.40", CStreamDetails::VideoAspectToAspectDescription(2.4729f).c_str());
+  EXPECT_STREQ("2.55", CStreamDetails::VideoAspectToAspectDescription(2.4749f).c_str());
+
+  EXPECT_STREQ("2.55", CStreamDetails::VideoAspectToAspectDescription(2.6519f).c_str());
+  EXPECT_STREQ("2.76", CStreamDetails::VideoAspectToAspectDescription(2.6539f).c_str());
+}
+
+TEST(TestStreamDetails, VideoAspectToAspectDescriptionEdgeCases)
+{
+  // An unset aspect is not classified, and neither is a negative one - it is not a ratio.
+  EXPECT_STREQ("", CStreamDetails::VideoAspectToAspectDescription(0.0f).c_str());
+  EXPECT_STREQ("", CStreamDetails::VideoAspectToAspectDescription(-1.0f).c_str());
+
+  // The cutoffs are derived from the table rather than written out to four decimal places,
+  // so a value inside the rounding error of an old hand-written cutoff now falls on the side
+  // the geometric mean actually puts it. sqrt(1.00*1.19) is 1.0908712, not 1.0909.
+  EXPECT_STREQ("1.19", CStreamDetails::VideoAspectToAspectDescription(1.09088f).c_str());
+
+  // The table classifies but never rejects: anything above the widest entry is reported as
+  // that entry, however implausible. Pinned so that the behaviour is a decision, not an
+  // accident, for any caller tempted to use this as a validity check.
+  EXPECT_STREQ("2.76", CStreamDetails::VideoAspectToAspectDescription(4.5f).c_str());
+}
+
+TEST(TestStreamDetails, VideoAspectToAspectDescriptionRealContent)
+{
+  // Measured aspects taken from real releases rather than from the table itself.
+  EXPECT_STREQ("1.43",
+               CStreamDetails::VideoAspectToAspectDescription(1.4375f).c_str()); // IMAX 15/70
+  EXPECT_STREQ("1.90", CStreamDetails::VideoAspectToAspectDescription(2048.0f / 1080.0f)
+                           .c_str()); // DCI full container
+  EXPECT_STREQ("1.78", CStreamDetails::VideoAspectToAspectDescription(1920.0f / 1080.0f).c_str());
+  EXPECT_STREQ("2.35", CStreamDetails::VideoAspectToAspectDescription(3840.0f / 1632.0f).c_str());
+}
+
+TEST(TestStreamDetails, VideoAspectToAspectDescriptionRelabelledRanges)
+{
+  // Adding a ratio necessarily moves the cutoffs either side of it, so these four ranges are
+  // reported differently than they were before 1.43, 1.50 and 1.90 existed in the table. Each
+  // is a correction - content at 1.90 is not 1.85 - but the change is user visible, so pin it.
+  EXPECT_STREQ("1.43", CStreamDetails::VideoAspectToAspectDescription(1.42f).c_str()); // was 1.37
+  EXPECT_STREQ("1.50", CStreamDetails::VideoAspectToAspectDescription(1.48f).c_str()); // was 1.37
+  EXPECT_STREQ("1.50", CStreamDetails::VideoAspectToAspectDescription(1.55f).c_str()); // was 1.66
+  EXPECT_STREQ("1.90", CStreamDetails::VideoAspectToAspectDescription(1.90f).c_str()); // was 1.85
 }
 
 namespace
@@ -400,18 +675,199 @@ TEST(TestStreamDetails, Source_SurvivesCopyAssignment)
   EXPECT_EQ(CStreamDetail::STREAM_DETAILS_VERSION, subtitleCopy.GetVersion());
 }
 
+namespace
+{
+// Builds a CStreamDetails carrying audio and subtitle streams in the order given, as a bluray
+// playlist's streams are stored in stream number order.
+CStreamDetails MakeStreamDetailsWithLanguages(const std::vector<std::string>& audioLanguages,
+                                              const std::vector<std::string>& subtitleLanguages)
+{
+  CStreamDetails details;
+  for (const auto& language : audioLanguages)
+  {
+    auto* audio = new CStreamDetailAudio();
+    audio->m_strCodec = "dtshd_ma";
+    audio->m_iChannels = 6;
+    audio->m_strLanguage = language;
+    audio->SetSource(CStreamDetail::MEDIA);
+    details.AddStream(audio);
+  }
+  for (const auto& language : subtitleLanguages)
+  {
+    auto* subtitle = new CStreamDetailSubtitle();
+    subtitle->m_strLanguage = language;
+    subtitle->SetSource(CStreamDetail::MEDIA);
+    details.AddStream(subtitle);
+  }
+  details.DetermineBestStreams();
+  return details;
+}
+} // namespace
+
+TEST(TestStreamDetails, FirstLanguage_IsTheFirstStreamNotTheBestMatch)
+{
+  // Two bluray playlists of the same movie differing only in which stream they start on must
+  // report different default languages, whatever the user's language preferences make "best".
+  const CStreamDetails all{MakeStreamDetailsWithLanguages({"eng", "jpn"}, {"eng", "fra", "jpn"})};
+  EXPECT_EQ("eng", all.GetFirstAudioLanguage());
+  EXPECT_EQ("eng", all.GetFirstSubtitleLanguage());
+
+  const CStreamDetails japanese{MakeStreamDetailsWithLanguages({"jpn", "eng"}, {"jpn", "eng"})};
+  EXPECT_EQ("jpn", japanese.GetFirstAudioLanguage());
+  EXPECT_EQ("jpn", japanese.GetFirstSubtitleLanguage());
+}
+
+TEST(TestStreamDetails, FirstLanguage_EmptyWhenThereIsNoSuchStream)
+{
+  const CStreamDetails none{MakeStreamDetailsWithLanguages({}, {})};
+  EXPECT_EQ("", none.GetFirstAudioLanguage());
+  EXPECT_EQ("", none.GetFirstSubtitleLanguage());
+
+  // A playlist can offer audio without subtitles
+  const CStreamDetails audioOnly{MakeStreamDetailsWithLanguages({"eng"}, {})};
+  EXPECT_EQ("eng", audioOnly.GetFirstAudioLanguage());
+  EXPECT_EQ("", audioOnly.GetFirstSubtitleLanguage());
+}
+
+TEST(TestStreamDetails, FirstLanguage_UnknownLanguageIsReportedAsEmpty)
+{
+  // A stream number table need not name a language, and an empty language must be passed
+  // through rather than falling back to another stream.
+  const CStreamDetails details{MakeStreamDetailsWithLanguages({"", "eng"}, {"", "eng"})};
+  EXPECT_EQ("", details.GetFirstAudioLanguage());
+  EXPECT_EQ("", details.GetFirstSubtitleLanguage());
+}
+
+namespace
+{
+// Builds a CStreamDetails carrying the given audio streams, in the order the source presented
+// them, so that the index of the preferred stream can be asserted.
+CStreamDetails MakeAudioStreams(
+    const std::vector<std::tuple<std::string, std::string, int>>& langsCodecsAndChannels)
+{
+  CStreamDetails details;
+  for (const auto& [language, codec, channels] : langsCodecsAndChannels)
+  {
+    auto* audio = new CStreamDetailAudio();
+    audio->m_strLanguage = language;
+    audio->m_strCodec = codec;
+    audio->m_iChannels = channels;
+    audio->SetSource(CStreamDetail::MEDIA);
+    details.AddStream(audio);
+  }
+  details.DetermineBestStreams();
+  return details;
+}
+} // namespace
+
+TEST(TestStreamDetails, PreferredAudio_BestStreamInThePreferredLanguage)
+{
+  // The disc carries a better German track than English one, but an English speaker will hear
+  // the English one, so that is the stream to describe.
+  const CStreamDetails details{
+      MakeAudioStreams({{"ger", "truehd", 8}, {"eng", "ac3", 6}, {"eng", "dtshd_ma", 6}})};
+
+  EXPECT_EQ(3, details.GetPreferredAudioStreamIndex("eng"));
+  EXPECT_EQ("dtshd_ma", details.GetAudioCodec(details.GetPreferredAudioStreamIndex("eng")));
+
+  EXPECT_EQ(1, details.GetPreferredAudioStreamIndex("ger"));
+  EXPECT_EQ("truehd", details.GetAudioCodec(details.GetPreferredAudioStreamIndex("ger")));
+}
+
+TEST(TestStreamDetails, PreferredAudio_IndexCountsAllAudioStreams)
+{
+  // The index is an ordinal into every audio stream, not just the matching ones, or it would not
+  // address the stream it named.
+  const CStreamDetails details{
+      MakeAudioStreams({{"fra", "ac3", 6}, {"jpn", "ac3", 6}, {"eng", "ac3", 6}})};
+
+  EXPECT_EQ(3, details.GetPreferredAudioStreamIndex("eng"));
+  EXPECT_EQ("eng", details.GetAudioLanguage(details.GetPreferredAudioStreamIndex("eng")));
+}
+
+TEST(TestStreamDetails, PreferredAudio_LanguageIsMatchedAcrossISO639Forms)
+{
+  // A source may name a language in either ISO 639 form, and the setting is held in another, so
+  // the two must be compared rather than string matched.
+  const CStreamDetails details{MakeAudioStreams({{"ger", "ac3", 6}, {"en", "truehd", 6}})};
+
+  EXPECT_EQ(2, details.GetPreferredAudioStreamIndex("eng"));
+  EXPECT_EQ(1, details.GetPreferredAudioStreamIndex("deu"));
+}
+
+TEST(TestStreamDetails, PreferredAudio_FallsBackToTheBestStream)
+{
+  const CStreamDetails details{MakeAudioStreams({{"ger", "ac3", 6}, {"fra", "truehd", 6}})};
+
+  // Nothing in the preferred language, so there is no better answer than the best listen the
+  // file has to offer, which index 0 is.
+  EXPECT_EQ(0, details.GetPreferredAudioStreamIndex("eng"));
+  EXPECT_EQ("truehd", details.GetAudioCodec(details.GetPreferredAudioStreamIndex("eng")));
+
+  // As when the preference cannot be expressed as a language at all
+  EXPECT_EQ(0, details.GetPreferredAudioStreamIndex(""));
+  EXPECT_EQ("truehd", details.GetAudioCodec(details.GetPreferredAudioStreamIndex("")));
+}
+
+TEST(TestStreamDetails, PreferredAudio_NoAudioStreams)
+{
+  const CStreamDetails details{MakeAudioStreams({})};
+  EXPECT_EQ(0, details.GetPreferredAudioStreamIndex("eng"));
+  EXPECT_EQ("", details.GetAudioCodec(details.GetPreferredAudioStreamIndex("eng")));
+}
+
+TEST(TestStreamDetails, FirstAudio_CodecAndChannelsComeFromTheFirstStream)
+{
+  // The disc starts on a modest Japanese track, the technically best stream is a German one, and
+  // an English speaker would hear a third. Describing the disc default must not borrow from
+  // either of the others.
+  const CStreamDetails details{
+      MakeAudioStreams({{"jpn", "ac3", 2}, {"ger", "truehd", 8}, {"eng", "dtshd_ma", 6}})};
+
+  EXPECT_EQ("jpn", details.GetFirstAudioLanguage());
+  EXPECT_EQ("ac3", details.GetFirstAudioCodec());
+  EXPECT_EQ(2, details.GetFirstAudioChannels());
+
+  // ie. not the technically best stream idx 0 describes
+  EXPECT_EQ("truehd", details.GetAudioCodec());
+  EXPECT_EQ(8, details.GetAudioChannels());
+
+  // nor the stream the user's language preference would pick
+  EXPECT_EQ("dtshd_ma", details.GetAudioCodec(details.GetPreferredAudioStreamIndex("eng")));
+  EXPECT_EQ(6, details.GetAudioChannels(details.GetPreferredAudioStreamIndex("eng")));
+}
+
+TEST(TestStreamDetails, FirstAudio_CodecAndChannelsWhenThereIsNoSuchStream)
+{
+  // Matches GetAudioCodec()/GetAudioChannels() for a missing stream, so the GUI suppresses the
+  // label rather than showing a placeholder.
+  const CStreamDetails none{MakeAudioStreams({})};
+  EXPECT_EQ("", none.GetFirstAudioCodec());
+  EXPECT_EQ(-1, none.GetFirstAudioChannels());
+}
+
+TEST(TestStreamDetails, FirstAudio_UnknownCodecAndChannelsArePassedThrough)
+{
+  // A stream number table need not describe the stream fully, and the gap must be passed through
+  // rather than falling back to another stream.
+  const CStreamDetails details{MakeAudioStreams({{"", "", 0}, {"eng", "truehd", 8}})};
+  EXPECT_EQ("", details.GetFirstAudioLanguage());
+  EXPECT_EQ("", details.GetFirstAudioCodec());
+  EXPECT_EQ(0, details.GetFirstAudioChannels());
+}
+
 TEST(TestStreamDetails, Flags_CopiedFromStreamInfo)
 {
   // The scanner and the bluray parser both hand over a StreamInfo with the flags
   // already set; the detail must keep them rather than drop them on the floor.
   AudioStreamInfo audioInfo;
-  audioInfo.language = "eng";
+  audioInfo.language = CLanguageTag::Parse("eng");
   audioInfo.channels = 6;
   audioInfo.flags =
       static_cast<StreamFlags>(StreamFlags::FLAG_DEFAULT | StreamFlags::FLAG_ORIGINAL);
 
   SubtitleStreamInfo subtitleInfo;
-  subtitleInfo.language = "eng";
+  subtitleInfo.language = CLanguageTag::Parse("eng");
   subtitleInfo.flags = StreamFlags::FLAG_FORCED;
 
   CStreamDetails details;
@@ -473,11 +929,11 @@ TEST(TestStreamDetails, Flags_ParticipateInEquality)
   // scanned before the flags column existed.
   AudioStreamInfo audioInfo;
   audioInfo.codecName = "dts";
-  audioInfo.language = "eng";
+  audioInfo.language = CLanguageTag::Parse("eng");
   audioInfo.channels = 6;
 
   SubtitleStreamInfo subtitleInfo;
-  subtitleInfo.language = "eng";
+  subtitleInfo.language = CLanguageTag::Parse("eng");
 
   const auto makeDetails = [&](StreamFlags audioFlags, StreamFlags subtitleFlags)
   {
@@ -540,4 +996,39 @@ TEST(TestStreamDetails, StreamFlagNames_ReportedAlphabetically)
                                StreamFlags::FLAG_HEARING_IMPAIRED | StreamFlags::FLAG_COMMENT));
 
   EXPECT_EQ(std::vector<std::string>({"comment", "hearingimpaired", "webvttdatapackets"}), all);
+}
+
+// The classes store ISO 639-2/B, because the streamdetails table is filtered by smart playlist
+// SQL, but JSON-RPC is served BCP 47. Serialize is where that widening happens.
+TEST(TestStreamDetails, SerializeWidensLanguageToBcp47)
+{
+  CStreamDetailAudio audio;
+  CStreamDetailSubtitle subtitle;
+  CStreamDetailVideo video;
+
+  CVariant value;
+
+  // BCP 47 prefers the alpha-2 code where the language has one
+  audio.m_strLanguage = "eng";
+  audio.Serialize(value);
+  EXPECT_EQ(value["language"].asString(), "en");
+
+  // A language whose B and T forms differ still resolves to its alpha-2
+  audio.m_strLanguage = "chi";
+  audio.Serialize(value);
+  EXPECT_EQ(value["language"].asString(), "zh");
+
+  // One with no alpha-2 keeps its three letter form, so length cannot tell the notations apart
+  subtitle.m_strLanguage = "ady";
+  subtitle.Serialize(value);
+  EXPECT_EQ(value["language"].asString(), "ady");
+
+  // Anything the standards do not know is passed through rather than dropped
+  video.m_strLanguage = "not a language";
+  video.Serialize(value);
+  EXPECT_EQ(value["language"].asString(), "not a language");
+
+  subtitle.m_strLanguage = "";
+  subtitle.Serialize(value);
+  EXPECT_EQ(value["language"].asString(), "");
 }

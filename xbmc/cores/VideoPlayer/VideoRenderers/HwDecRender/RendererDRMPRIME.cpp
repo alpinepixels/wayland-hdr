@@ -13,6 +13,7 @@
 #include "ServiceBroker.h"
 #include "cores/VideoPlayer/Buffers/VideoBufferDRMPRIME.h"
 #include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h"
+#include "cores/VideoPlayer/VideoRenderers/HwDecRender/DRMPRIMECaptureGLES.h"
 #include "cores/VideoPlayer/VideoRenderers/HwDecRender/VideoLayerBridgeDRMPRIME.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderCapture.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderFactory.h"
@@ -28,6 +29,13 @@
 
 using namespace KODI::WINDOWING::GBM;
 
+bool CRendererDRMPRIME::RenderCapture(int index, CRenderCapture* capture)
+{
+  capture->BeginRender();
+  capture->EndRender();
+  return true;
+}
+
 CRendererDRMPRIME::~CRendererDRMPRIME()
 {
   Flush(false);
@@ -39,16 +47,6 @@ CRendererDRMPRIME::~CRendererDRMPRIME()
   winSystem->SetGuiCompositing(false);
   winSystem->SetHDR(nullptr);
   winSystem->SetColorimetry(nullptr);
-
-  //! @todo Restore single-plane state after D2P playback: null m_video_plane
-  //! via direct FindGuiPlane, mirroring Create's direct FindVideoAndGuiPlane.
-  //! D2P cannot share single-plane's teardown via winSystem->SetVideoOutput
-  //! (nullptr) because the renderer factory hands Create a CVideoBuffer*
-  //! (not a VideoPicture*) and start has no buffer-shaped winsystem entry.
-  //! Future: unified plane API for D2P and single-plane to share teardown.
-  auto drm = winSystem->GetDrm();
-  auto* gui = drm->GetGuiPlane();
-  drm->FindGuiPlane(gui->GetFormat(), gui->GetModifier());
 }
 
 CBaseRenderer* CRendererDRMPRIME::Create(CVideoBuffer* buffer)
@@ -185,6 +183,11 @@ void CRendererDRMPRIME::AddVideoPicture(const VideoPicture& picture, int index)
   }
   buf.videoBuffer = picture.videoBuffer;
   buf.videoBuffer->Acquire();
+
+  // CDVDVideoCodecDRMPRIME fills its buffers at decode; CVideoBufferDMA arrives unfilled
+  auto* drmBuffer = dynamic_cast<CVideoBufferDRMPRIME*>(picture.videoBuffer);
+  if (drmBuffer && !dynamic_cast<CVideoBufferDRMPRIMEFFmpeg*>(drmBuffer))
+    drmBuffer->SetPictureParams(picture);
 }
 
 RendererSubmissionResult CRendererDRMPRIME::SubmitVideoPicture(const VideoPicture& picture,
@@ -356,6 +359,19 @@ bool CRendererDRMPRIME::IsPictureIdentityCurrent(const RenderFrameHandle& handle
          buf.identity.timelineGeneration == identity.timelineGeneration;
 }
 
+bool CRendererDRMPRIME::CaptureVideoFrame(const KODI::RENDERING::CAPTURE::CaptureSpec& spec,
+                                          KODI::RENDERING::CAPTURE::CaptureResult& result)
+{
+  if (m_iLastRenderBuffer < 0)
+    return false;
+
+  auto* buffer = dynamic_cast<CVideoBufferDRMPRIME*>(m_buffers[m_iLastRenderBuffer].videoBuffer);
+  if (!buffer || !buffer->IsValid())
+    return false;
+
+  return CaptureDRMPRIMEVideo(buffer, spec, result);
+}
+
 CRenderInfo CRendererDRMPRIME::GetRenderInfo()
 {
   CRenderInfo info;
@@ -427,13 +443,6 @@ void CRendererDRMPRIME::RenderUpdate(const RenderFrameHandle& handle,
 
   m_videoLayerBridge->SetVideoPlane(buffer, handle, m_planeDestRect);
   m_lastRenderBuffer = handle;
-}
-
-bool CRendererDRMPRIME::RenderCapture(int index, CRenderCapture* capture)
-{
-  capture->BeginRender();
-  capture->EndRender();
-  return true;
 }
 
 bool CRendererDRMPRIME::ConfigChanged(const VideoPicture& picture)

@@ -15,7 +15,6 @@
 
 /* to use the same as player */
 #include "../VideoPlayer/DVDClock.h"
-#include "RenderCapture.h"
 #include "RenderFactory.h"
 #include "RenderFlags.h"
 #include "PresentationCadenceTrace.h"
@@ -24,6 +23,9 @@
 #include "cores/VideoPlayer/Interface/TimingConstants.h"
 #include "cores/VideoPlayer/VideoColorRenderExecution.h"
 #include "messaging/ApplicationMessenger.h"
+#include "rendering/capture/CaptureBlit.h"
+#include "rendering/capture/CaptureMetadata.h"
+#include "rendering/capture/CaptureService.h"
 #include "settings/AdvancedSettings.h"
 #include "settings/Settings.h"
 #include "settings/SettingsComponent.h"
@@ -2398,7 +2400,8 @@ bool CRenderManager::Configure()
 
         configuredRenderer->SetBufferSize(queueSize);
         configuredRenderer->Update();
-        hasVideoPlane = configuredRenderer->HasVideoPlane();
+        const bool videoBypassesFramebuffer = configuredRenderer->VideoBypassesFramebuffer();
+        hasVideoPlane = videoBypassesFramebuffer;
       }
     }
   }
@@ -3203,7 +3206,8 @@ void CRenderManager::FrameMove()
 
   DrainOutputShadowMailbox();
 
-  m_playerPort->UpdateGuiRender(IsGuiLayer() || !m_pRenderer->HasVideoPlane() || firstFrame);
+  m_playerPort->UpdateGuiRender(IsGuiLayer() || !m_pRenderer->VideoBypassesFramebuffer() ||
+                                firstFrame);
 
   // Run libass for the current PTS and cache the output for ConvertLibass
   // to use during the render pass. PrepareOverlays MarkDirty's on libass
@@ -3412,6 +3416,7 @@ bool CRenderManager::UnInit(ProducersQuiesced /*prerequisite*/)
   CRenderInfo detachedRenderInfo{};
   m_playerPort->UpdateRenderInfo(detachedRenderInfo);
 
+  m_captureBlit.reset();
   delete rendererToDelete;
 
   lock.lock();
@@ -3434,7 +3439,6 @@ bool CRenderManager::UnInit(ProducersQuiesced /*prerequisite*/)
   m_terminalShutdownPending = false;
   m_picture.Reset();
   m_bRenderGUI = false;
-  RemoveCaptures();
 
   m_initEvent.Set();
   return true;
@@ -4143,21 +4147,18 @@ unsigned int CRenderManager::AllocRenderCapture()
     CRenderCapture* capture = m_pRenderer->GetRenderCapture();
     if (capture)
     {
+      std::unique_lock lock(m_captCritSect);
       m_captures[m_nextCaptureId] = capture;
       return m_nextCaptureId++;
     }
   }
-
   return m_nextCaptureId;
 }
 
 void CRenderManager::ReleaseRenderCapture(unsigned int captureId)
 {
   std::unique_lock lock(m_captCritSect);
-
-  std::map<unsigned int, CRenderCapture*>::iterator it;
-  it = m_captures.find(captureId);
-
+  const auto it = m_captures.find(captureId);
   if (it != m_captures.end())
     it->second->SetState(CAPTURESTATE_NEEDSDELETE);
 }
@@ -4168,9 +4169,7 @@ void CRenderManager::StartRenderCapture(unsigned int captureId,
                                         int flags)
 {
   std::unique_lock lock(m_captCritSect);
-
-  std::map<unsigned int, CRenderCapture*>::iterator it;
-  it = m_captures.find(captureId);
+  const auto it = m_captures.find(captureId);
   if (it == m_captures.end())
   {
     CLog::Log(LOGERROR, "CRenderManager::Capture - unknown capture id: {}", captureId);
@@ -4178,7 +4177,6 @@ void CRenderManager::StartRenderCapture(unsigned int captureId,
   }
 
   CRenderCapture* capture = it->second;
-
   capture->SetState(CAPTURESTATE_NEEDSRENDER);
   capture->SetUserState(CAPTURESTATE_WORKING);
   capture->SetWidth(width);
@@ -4186,19 +4184,14 @@ void CRenderManager::StartRenderCapture(unsigned int captureId,
   capture->SetFlags(flags);
   capture->GetEvent().Reset();
 
-  if (CServiceBroker::GetAppMessenger()->IsProcessThread())
+  if (CServiceBroker::GetAppMessenger()->IsProcessThread() &&
+      (flags & CAPTUREFLAG_IMMEDIATELY))
   {
-    if (flags & CAPTUREFLAG_IMMEDIATELY)
-    {
-      //render capture and read out immediately
-      RenderCapture(capture);
-      capture->SetUserState(capture->GetState());
-      capture->GetEvent().Set();
-    }
+    RenderCapture(capture);
+    capture->SetUserState(capture->GetState());
+    capture->GetEvent().Set();
   }
-
-  if (!m_captures.empty())
-    m_hasCaptures = true;
+  m_hasCaptures = !m_captures.empty();
 }
 
 bool CRenderManager::RenderCaptureGetPixels(unsigned int captureId,
@@ -4207,58 +4200,46 @@ bool CRenderManager::RenderCaptureGetPixels(unsigned int captureId,
                                             unsigned int size)
 {
   std::unique_lock lock(m_captCritSect);
-
-  std::map<unsigned int, CRenderCapture*>::iterator it;
-  it = m_captures.find(captureId);
+  const auto it = m_captures.find(captureId);
   if (it == m_captures.end())
     return false;
 
-  m_captureWaitCounter++;
-
+  ++m_captureWaitCounter;
+  if (!millis)
+    millis = 1000;
   {
-    if (!millis)
-      millis = 1000;
-
     CSingleExit exitlock(m_captCritSect);
     if (!it->second->GetEvent().Wait(std::chrono::milliseconds(millis)))
     {
-      m_captureWaitCounter--;
+      --m_captureWaitCounter;
       return false;
     }
   }
-
-  m_captureWaitCounter--;
-
+  --m_captureWaitCounter;
   if (it->second->GetUserState() != CAPTURESTATE_DONE)
     return false;
 
-  unsigned int srcSize = it->second->GetWidth() * it->second->GetHeight() * 4;
-  unsigned int bytes = std::min(srcSize, size);
-
-  memcpy(buffer, it->second->GetPixels(), bytes);
+  const unsigned int sourceSize = it->second->GetWidth() * it->second->GetHeight() * 4;
+  memcpy(buffer, it->second->GetPixels(), std::min(sourceSize, size));
   return true;
 }
 
 void CRenderManager::ManageCaptures()
 {
-  //no captures, return here so we don't do an unnecessary lock
   if (!m_hasCaptures)
     return;
 
   std::unique_lock lock(m_captCritSect);
-
-  std::map<unsigned int, CRenderCapture*>::iterator it = m_captures.begin();
+  auto it = m_captures.begin();
   while (it != m_captures.end())
   {
     CRenderCapture* capture = it->second;
-
     if (capture->GetState() == CAPTURESTATE_NEEDSDELETE)
     {
       delete capture;
       it = m_captures.erase(it);
       continue;
     }
-
     if (capture->GetState() == CAPTURESTATE_NEEDSRENDER)
       RenderCapture(capture);
     else if (capture->GetState() == CAPTURESTATE_NEEDSREADOUT)
@@ -4266,28 +4247,93 @@ void CRenderManager::ManageCaptures()
 
     if (capture->GetState() == CAPTURESTATE_DONE || capture->GetState() == CAPTURESTATE_FAILED)
     {
-      //tell the thread that the capture is done or has failed
       capture->SetUserState(capture->GetState());
       capture->GetEvent().Set();
-
       if (capture->GetFlags() & CAPTUREFLAG_CONTINUOUS)
       {
         capture->SetState(CAPTURESTATE_NEEDSRENDER);
-
-        //if rendering this capture continuously, and readout is async, render a new capture immediately
         if (capture->IsAsync() && !(capture->GetFlags() & CAPTUREFLAG_IMMEDIATELY))
           RenderCapture(capture);
       }
-      ++it;
     }
-    else
+    ++it;
+  }
+  m_hasCaptures = !m_captures.empty();
+}
+
+void CRenderManager::ServiceVideoCaptures(const PresentationFrame& frame)
+{
+  using namespace KODI::RENDERING::CAPTURE;
+
+  const auto captureService = CServiceBroker::GetCaptureService();
+  if (!captureService)
+    return;
+
+  const auto requests = captureService->TakeActive(CaptureContent::VIDEO);
+  if (requests.empty())
+    return;
+
+  // the renderer does not draw video into the framebuffer, so the copy-back
+  // below would capture the GUI (if any) instead of the video; fail the request
+  if (m_pRenderer->VideoBypassesFramebuffer())
+  {
+    for (const auto& request : requests)
     {
-      ++it;
+      CaptureResult result;
+      if (m_pRenderer->CaptureVideoFrame(request->spec, result))
+      {
+        result.hasDisplayMetadata = frame.captureSourceMetadata.hasDisplayMetadata;
+        result.displayMetadata = frame.captureSourceMetadata.displayMetadata;
+        result.hasLightMetadata = frame.captureSourceMetadata.hasLightMetadata;
+        result.lightMetadata = frame.captureSourceMetadata.lightMetadata;
+        result.content = CaptureContent::VIDEO;
+        captureService->Complete(request, std::move(result));
+      }
+      else
+        captureService->Fail(request);
     }
+    return;
   }
 
-  if (m_captures.empty())
-    m_hasCaptures = false;
+  CRect src;
+  CRect dst;
+  CRect view;
+  m_pRenderer->GetVideoRect(src, dst, view);
+
+  // zoom modes push destRect past the output; the copy is clamped to the
+  // visible region, so native-size targets must be sized from it too
+  const CGraphicContext& gfx = CServiceBroker::GetWinSystem()->GetGfxContext();
+  CRect visible{dst};
+  visible.Intersect(
+      CRect(0.0f, 0.0f, static_cast<float>(gfx.GetWidth()), static_cast<float>(gfx.GetHeight())));
+
+  if (!m_captureBlit)
+    m_captureBlit = std::make_unique<CCaptureBlit>();
+
+  for (const auto& request : requests)
+  {
+    const unsigned int width =
+        request->spec.width ? request->spec.width : static_cast<unsigned int>(visible.Width());
+    const unsigned int height =
+        request->spec.height ? request->spec.height : static_cast<unsigned int>(visible.Height());
+
+    CaptureResult result;
+    if (m_captureBlit->Blit(visible, width, height, request->spec.format) &&
+        m_captureBlit->Read(result))
+    {
+      result.color = GetOutputColorMetadata(*CServiceBroker::GetWinSystem());
+      // the presented PQ is the content's during passthrough, so carry its
+      // mastering metadata verbatim: the source peak an SDR tonemap needs.
+      result.hasDisplayMetadata = frame.captureSourceMetadata.hasDisplayMetadata;
+      result.displayMetadata = frame.captureSourceMetadata.displayMetadata;
+      result.hasLightMetadata = frame.captureSourceMetadata.hasLightMetadata;
+      result.lightMetadata = frame.captureSourceMetadata.lightMetadata;
+      result.content = CaptureContent::VIDEO; // this tap delivers video-only
+      captureService->Complete(request, std::move(result));
+    }
+    else
+      captureService->Fail(request);
+  }
 }
 
 CRenderManager::PresentationFrame CRenderManager::GetCurrentPresentation() const
@@ -5777,6 +5823,7 @@ void CRenderManager::RemoveCaptures()
     delete entry.second;
   }
   m_captures.clear();
+  m_hasCaptures = false;
 }
 
 void CRenderManager::SetViewMode(int iViewMode)
@@ -5837,7 +5884,8 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
         serials.renderLoopSerial, serials.swapSerial, snapshot.current.handle.ToString(),
         KODI::VIDEO::PresentationCadenceSlotStateName(ownership.currentState),
         snapshot.past.ToString(), KODI::VIDEO::PresentationCadenceSlotStateName(ownership.pastState),
-        static_cast<int>(snapshot.step), m_showVideo.load(), m_pRenderer->HasVideoPlane());
+        static_cast<int>(snapshot.step), m_showVideo.load(),
+        m_pRenderer->VideoBypassesFramebuffer());
   }
 
   CSingleExit exitLock(CServiceBroker::GetWinSystem()->GetGfxContext());
@@ -5856,6 +5904,7 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
   // failed video's qualified target into it.
   const bool videoPresentationBlocked =
       CServiceBroker::GetWinSystem()->IsVideoOutputPresentationBlocked();
+  bool videoDrawn = false;
   if (videoPresentationBlocked && snapshot.current.handle.QueueIndexValid(m_QueueSize))
   {
     CLog::LogF(LOGWARNING,
@@ -5879,12 +5928,15 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
     else
       PresentSingle(snapshot, clear, flags, alpha);
 
+    videoDrawn = true;
   }
 
   // GUI_CONTROL deliberately blocks qualified video drawing, not the
   // application control plane. The replacement surface is real and
   // presentable for GUI work while the exact successor waits for image-
   // description preparation/activation.
+  if (videoDrawn)
+    ServiceVideoCaptures(snapshot.current);
   if (gui)
   {
     if (!m_pRenderer->IsGuiLayer())
@@ -7104,7 +7156,9 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
       picture.sourceScanState, picture.executionScanState, picture.sourceTemporalState,
       picture.sourceDisplayGeometry, picture.stereoMode, picture.pts, FS_NONE,
       PRESENT_METHOD_SINGLE, PresentationRequestType::NORMAL, colorPolicy,
-      RendererSubmissionDisposition::BACKEND_RETAINED, qualifiedResources);
+      RendererSubmissionDisposition::BACKEND_RETAINED, qualifiedResources,
+      {picture.hasDisplayMetadata, picture.displayMetadata, picture.hasLightMetadata,
+       picture.lightMetadata});
   m_slots[index].presentation = submittingFrame;
 
   const auto semanticCandidate = KODI::VIDEO::BuildVideoColorSemanticCandidate(
@@ -7412,7 +7466,8 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
           submittingFrame.executionScanState, submittingFrame.sourceTemporalState,
           submittingFrame.sourceDisplayGeometry, submittingFrame.stereoMode, submittingFrame.pts,
           submittingFrame.presentField, submittingFrame.presentMethod, submittingFrame.request,
-          submittingFrame.colorPolicy, submission.disposition, submittingFrame.qualifiedResources);
+          submittingFrame.colorPolicy, submission.disposition, submittingFrame.qualifiedResources,
+          submittingFrame.captureSourceMetadata);
 
       if (TransitionSlotToRetiring(
               retainedFrame, RenderSlotState::SUBMITTING,
@@ -7622,7 +7677,7 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
       submittingFrame.executionScanState, submittingFrame.sourceTemporalState,
       submittingFrame.sourceDisplayGeometry, submittingFrame.stereoMode, submittingFrame.pts,
       displayField, presentmethod, request, submittingFrame.colorPolicy, submissionDisposition,
-      submittingFrame.qualifiedResources);
+      submittingFrame.qualifiedResources, submittingFrame.captureSourceMetadata);
 
   if (TransitionSlot(queuedFrame, RenderSlotState::SUBMITTING, RenderSlotState::QUEUED,
                      RenderSlotTransitionReason::SUBMISSION_ACCEPTED) !=
@@ -8664,7 +8719,8 @@ CRenderManager::SchedulerApplicationResult CRenderManager::ApplyValidatedSchedul
   if (decision.reason == PresentationDecisionReason::NEAR_DUE)
   {
     m_lateframes = 0;
-    m_presentpts = selected->pts - m_displayLatency - snapshot.timing.FrameDuration() / 2.0;
+    m_presentpts = selected->pts - snapshot.timing.DisplayLatency() -
+                   snapshot.timing.FrameDuration() / 2.0;
   }
   else
   {
@@ -8672,7 +8728,7 @@ CRenderManager::SchedulerApplicationResult CRenderManager::ApplyValidatedSchedul
         (snapshot.timing.MediaTime() + snapshot.timing.DisplayLatency() - selected->pts) *
         static_cast<double>(m_fps / DVD_TIME_BASE));
     m_lateframes = lateframes ? m_lateframes + lateframes : 0;
-    m_presentpts = selected->pts - m_displayLatency;
+    m_presentpts = selected->pts - snapshot.timing.DisplayLatency();
   }
 
   m_presentstep = PRESENT_FLIP;
@@ -8928,6 +8984,9 @@ void CRenderManager::PrepareNextRender()
 {
   ++m_prepareNextRenderCount;
 
+  if (!m_showVideo && !m_forceNext)
+    return;
+
   if (m_queued.empty())
   {
     CLog::Log(LOGERROR,
@@ -8947,7 +9006,8 @@ void CRenderManager::PrepareNextRender()
       m_videoDelay -
       static_cast<double>(CServiceBroker::GetWinSystem()->GetFrameLatencyAdjustment()));
 
-  double renderPts = clock.mediaTime + m_displayLatency;
+  const double effectiveDisplayLatency = clock.paused ? 0.0 : m_displayLatency;
+  double renderPts = clock.mediaTime + effectiveDisplayLatency;
   CClockSync proposedClockSync = m_clockSync;
   KODI::VIDEO::ClockCorrectionRequest correction;
   if (proposedClockSync.m_enabled)
@@ -8955,7 +9015,6 @@ void CRenderManager::PrepareNextRender()
     const auto first = GetSlotPresentation(m_queued.front(), RenderSlotState::QUEUED);
     if (!first.has_value())
       return;
-
     const double nextPts = clock.playbackSpeed < 0.0 ? renderPts : first->pts;
     const double error = fmod(renderPts - nextPts, frameDuration);
     proposedClockSync.m_error += error;
@@ -8968,7 +9027,8 @@ void CRenderManager::PrepareNextRender()
       proposedClockSync.m_errCount = 0;
       correction = {KODI::VIDEO::ClockCorrectionType::ADJUST, -average};
     }
-    renderPts += frameDuration / 2.0 - proposedClockSync.m_syncOffset;
+    if (!clock.paused)
+      renderPts += frameDuration / 2.0 - proposedClockSync.m_syncOffset;
   }
   else
   {
@@ -8983,10 +9043,10 @@ void CRenderManager::PrepareNextRender()
   // The adjusted media time is a sampled policy fact. The clock itself is not
   // mutated until a generation-checked decision is successfully applied.
   DVDClockTimingSnapshot adjustedClock = clock;
-  adjustedClock.mediaTime = renderPts - m_displayLatency;
+  adjustedClock.mediaTime = renderPts - effectiveDisplayLatency;
 
-  auto snapshot = BuildPresentationSchedulerSnapshot(adjustedClock, frameDuration, m_displayLatency,
-                                                     correction);
+  auto snapshot = BuildPresentationSchedulerSnapshot(adjustedClock, frameDuration,
+                                                     effectiveDisplayLatency, correction);
   if (!snapshot.has_value())
   {
     CLog::LogF(LOGERROR, "failed to construct qualified presentation scheduler snapshot");

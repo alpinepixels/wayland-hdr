@@ -29,8 +29,8 @@ struct VideoPresentationInfo;
 }
 
 #define CURRENT_STREAM -1
-#define CAPTUREFLAG_CONTINUOUS  0x01 //after a render is done, render a new one immediately
-#define CAPTUREFLAG_IMMEDIATELY 0x02 //read out immediately after render, this can cause a busy wait
+#define CAPTUREFLAG_CONTINUOUS  0x01
+#define CAPTUREFLAG_IMMEDIATELY 0x02
 #define CAPTUREFORMAT_BGRA 0x01
 
 struct TextCacheStruct_t;

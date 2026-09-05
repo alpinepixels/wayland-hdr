@@ -60,12 +60,10 @@ bool CRendererStarfish::Configure(const VideoPicture& picture,
   SetViewMode(m_videoSettings.m_ViewMode);
   ManageRenderArea();
 
-  if (picture.color_transfer == AVCOL_TRC_SMPTE2084 ||
-      picture.hdrType == StreamHdrType::HDR_TYPE_DOLBYVISION)
-  {
-    if (CServiceBroker::GetWinSystem()->IsHDRDisplay())
-      CServiceBroker::GetWinSystem()->GetGfxContext().SetTransferPQ(true);
-  }
+  const bool transferPQ = CServiceBroker::GetWinSystem()->IsHDRDisplay() &&
+                          (picture.color_transfer == AVCOL_TRC_SMPTE2084 ||
+                           picture.hdrType == StreamHdrType::HDR_TYPE_DOLBYVISION);
+  CServiceBroker::GetWinSystem()->GetGfxContext().SetTransferPQ(transferPQ);
 
   m_configured = true;
 
@@ -282,11 +280,6 @@ bool CRendererStarfish::IsGuiLayer()
   return false;
 }
 
-bool CRendererStarfish::RenderCapture(int index, CRenderCapture* capture)
-{
-  return false;
-}
-
 void CRendererStarfish::UnInit()
 {
   for (int i = 0; i < static_cast<int>(std::size(m_slots)); ++i)
@@ -339,4 +332,9 @@ void CRendererStarfish::RenderUpdate(const RenderFrameHandle& handle,
     return;
 
   ManageRenderArea();
+}
+
+bool CRendererStarfish::RenderCapture(int index, CRenderCapture* capture)
+{
+  return false;
 }

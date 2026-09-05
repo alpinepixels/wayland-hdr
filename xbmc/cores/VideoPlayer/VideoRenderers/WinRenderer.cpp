@@ -8,7 +8,6 @@
 
 #include "WinRenderer.h"
 
-#include "RenderCapture.h"
 #include "RenderCaptureDX.h"
 #include "RenderFactory.h"
 #include "RenderFlags.h"

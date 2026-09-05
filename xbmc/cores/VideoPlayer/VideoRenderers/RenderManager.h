@@ -26,6 +26,7 @@
 #include "cores/VideoPlayer/VideoRenderers/BaseRenderer.h"
 #include "cores/VideoPlayer/VideoRenderers/OverlayRenderer.h"
 #include "cores/VideoPlayer/VideoRenderers/PresentationScheduler.h"
+#include "cores/VideoPlayer/VideoRenderers/RenderCapture.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderFlushRequest.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderFrameHandle.h"
 #include "cores/VideoSettings.h"
@@ -42,6 +43,7 @@
 #include <functional>
 #include <list>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -49,7 +51,17 @@
 
 #include "PlatformDefs.h"
 
-class CRenderCapture;
+namespace KODI
+{
+namespace RENDERING
+{
+namespace CAPTURE
+{
+class CCaptureBlit;
+}
+} // namespace RENDERING
+} // namespace KODI
+
 struct VideoPicture;
 
 class CWinRenderer;
@@ -324,7 +336,6 @@ public:
                               unsigned int millis,
                               uint8_t* buffer,
                               unsigned int size);
-
   // Functions called from GUI
   bool Supports(ERENDERFEATURE feature) const;
   bool Supports(ESCALINGMETHOD method) const;
@@ -475,6 +486,8 @@ public:
   void SetVideoSettings(const CVideoSettings& settings);
 
 protected:
+  struct PresentationFrame;
+
   enum class SchedulerApplicationResult
   {
     APPLIED,
@@ -595,6 +608,8 @@ protected:
   void SetSchedulerLifecycleLocked(KODI::VIDEO::PresentationLifecycleState state);
   void ManageCaptures();
   void SetActiveRenderMethod(int method);
+  //! Video-only tap: serve VIDEO capture requests from the just-presented frame.
+  void ServiceVideoCaptures(const PresentationFrame& frame);
 
   void UpdateLatencyTweak();
   void CheckEnableClockSync();
@@ -619,6 +634,8 @@ protected:
   // lifecycle mutex is held and with all RenderManager locks released.
   std::optional<KODI::VIDEO::RendererPresentationCapabilities>
       m_publishedRendererCapabilities; // m_statelock
+  //! Owns the video tap's private FBO; render-thread only, reset in UnInit
+  std::unique_ptr<KODI::RENDERING::CAPTURE::CCaptureBlit> m_captureBlit;
   OVERLAY::CRenderer m_overlays;
   CDebugRenderer m_debugRenderer;
   // Synchronization authorities:
@@ -686,6 +703,14 @@ protected:
 
   struct PresentationFrame
   {
+    struct PresentationCaptureSourceMetadata
+    {
+      bool hasDisplayMetadata{false};
+      AVMasteringDisplayMetadata displayMetadata{};
+      bool hasLightMetadata{false};
+      AVContentLightMetadata lightMetadata{};
+    };
+
     VideoPictureIdentity identity;
     uint64_t sourcePacketSequence{0};
     RenderFrameHandle handle;
@@ -698,6 +723,7 @@ protected:
     KODI::VIDEO::VideoColorPolicyResult colorPolicy;
     KODI::VIDEO::QualifiedVideoResourceSet qualifiedResources;
     std::optional<KODI::VIDEO::VideoImportedRepresentationObservation> importedRepresentation;
+    PresentationCaptureSourceMetadata captureSourceMetadata;
     RendererSubmissionDisposition submissionDisposition{
         RendererSubmissionDisposition::BACKEND_RETAINED};
     double pts{DVD_NOPTS_VALUE};
@@ -718,12 +744,11 @@ protected:
         double pts,
         EFIELDSYNC presentField,
         EPRESENTMETHOD presentMethod,
-        PresentationRequestType request = PresentationRequestType::NORMAL,
-        const KODI::VIDEO::VideoColorPolicyResult& colorPolicy = {},
-        RendererSubmissionDisposition submissionDisposition =
-            RendererSubmissionDisposition::BACKEND_RETAINED,
-        const KODI::VIDEO::QualifiedVideoResourceSet&
-            qualifiedResources = {})
+        PresentationRequestType request,
+        const KODI::VIDEO::VideoColorPolicyResult& colorPolicy,
+        RendererSubmissionDisposition submissionDisposition,
+        const KODI::VIDEO::QualifiedVideoResourceSet& qualifiedResources,
+        const PresentationCaptureSourceMetadata& captureSourceMetadata)
     {
       PresentationFrame frame;
       frame.identity = identity;
@@ -737,12 +762,38 @@ protected:
       frame.stereoMode = stereoMode;
       frame.colorPolicy = colorPolicy;
       frame.qualifiedResources = qualifiedResources;
+      frame.captureSourceMetadata = captureSourceMetadata;
       frame.submissionDisposition = submissionDisposition;
       frame.pts = pts;
       frame.presentField = presentField;
       frame.presentMethod = presentMethod;
       frame.request = request;
       return frame;
+    }
+
+    static PresentationFrame Create(
+        const VideoPictureIdentity& identity,
+        uint64_t sourcePacketSequence,
+        const RenderFrameHandle& handle,
+        const KODI::VIDEO::VideoSourceColorState& sourceColorState,
+        const KODI::VIDEO::VideoSourceScanState& sourceScanState,
+        const KODI::VIDEO::VideoExecutionScanState& executionScanState,
+        const KODI::VIDEO::VideoSourceTemporalState& sourceTemporalState,
+        const KODI::VIDEO::VideoSourceDisplayGeometryState& sourceDisplayGeometry,
+        const std::string& stereoMode,
+        double pts,
+        EFIELDSYNC presentField,
+        EPRESENTMETHOD presentMethod,
+        PresentationRequestType request = PresentationRequestType::NORMAL,
+        const KODI::VIDEO::VideoColorPolicyResult& colorPolicy = {},
+        RendererSubmissionDisposition submissionDisposition =
+            RendererSubmissionDisposition::BACKEND_RETAINED,
+        const KODI::VIDEO::QualifiedVideoResourceSet& qualifiedResources = {})
+    {
+      return Create(identity, sourcePacketSequence, handle, sourceColorState, sourceScanState,
+                    executionScanState, sourceTemporalState, sourceDisplayGeometry, stereoMode,
+                    pts, presentField, presentMethod, request, colorPolicy, submissionDisposition,
+                    qualifiedResources, PresentationCaptureSourceMetadata{});
     }
 
     static PresentationFrame ReservedPresentation()
@@ -1261,6 +1312,13 @@ protected:
       const KODI::VIDEO::VideoPresentationInfo& presentation,
       KODI::VIDEO::VideoRuntimeQualificationEvidence evidence,
       const RendererFrameRealizationResult* realization = nullptr) const;
+  void RenderCapture(CRenderCapture* capture);
+  void RemoveCaptures();
+  CCriticalSection m_captCritSect;
+  std::map<unsigned int, CRenderCapture*> m_captures;
+  static unsigned int m_nextCaptureId;
+  unsigned int m_captureWaitCounter{0};
+  bool m_hasCaptures{false};
   XbmcThreads::ConditionVariable m_presentevent;
   std::atomic_uint64_t m_nextFlushRequestId{1};
   CEvent m_initEvent;
@@ -1269,14 +1327,4 @@ protected:
   const uint64_t m_runtimeQualificationSessionId;
 
   CClockSync m_clockSync;
-
-  void RenderCapture(CRenderCapture* capture);
-  void RemoveCaptures();
-  CCriticalSection m_captCritSect;
-  std::map<unsigned int, CRenderCapture*> m_captures;
-  static unsigned int m_nextCaptureId;
-  unsigned int m_captureWaitCounter = 0;
-  //set to true when adding something to m_captures, set to false when m_captures is made empty
-  //std::list::empty() isn't thread safe, using an extra bool will save a lock per render when no captures are requested
-  bool m_hasCaptures = false;
 };

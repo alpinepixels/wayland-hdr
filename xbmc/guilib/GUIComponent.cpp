@@ -62,7 +62,6 @@ void CGUIComponent::Deinit()
   if (m_pWindowManager)
     m_pWindowManager->DeInitialize();
 
-  // Now safe to release skin - all windows deinitialized
   m_skinInfo.reset();
 
   CServiceBroker::UnregisterGUI();

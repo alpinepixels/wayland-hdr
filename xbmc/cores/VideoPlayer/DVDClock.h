@@ -49,9 +49,9 @@ public:
   void Reset();
   void SetSpeed(int iSpeed);
   void SetSpeedAdjust(double adjust);
-  double GetSpeedAdjust();
+  double GetSpeedAdjust() const;
 
-  double GetClockSpeed(); /**< get the current speed of the clock relative normal system time */
+  double GetClockSpeed() const; /**< get the current speed of the clock relative normal system time */
   bool IsPlaybackClockPaused();
 
   void SetTimelineGeneration(uint64_t generation);
@@ -71,6 +71,7 @@ public:
   double GetVsyncAdjust();
 
   void Pause(bool pause);
+  bool IsPaused() const;
   void Advance(double time);
 
 protected:
@@ -78,8 +79,8 @@ protected:
 
   bool SetSpeedLocked(int speed);
   void RecordReferenceClockSpeedChange(bool effectiveSpeedChanged);
-  double SystemToAbsolute(int64_t system);
-  int64_t AbsoluteToSystem(double absolute);
+  double SystemToAbsolute(int64_t system) const;
+  int64_t AbsoluteToSystem(double absolute) const;
   double SystemToPlaying(int64_t system);
 
   mutable CCriticalSection m_critSection;

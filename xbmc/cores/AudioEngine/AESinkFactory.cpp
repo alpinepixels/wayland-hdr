@@ -78,10 +78,11 @@ AESinkDevice CAESinkFactory::ParseDevice(const std::string& device)
   return dev;
 }
 
-std::unique_ptr<IAESink> CAESinkFactory::Create(const std::string& device,
-                                                AEAudioFormat& desiredFormat)
+std::unique_ptr<IAESink> CAESinkFactory::Create(std::string& device, AEAudioFormat& desiredFormat)
 {
   auto result = CreateWithResult(device, desiredFormat);
+  if (result.sink && !result.openedDevice.empty())
+    device = result.openedDevice;
   return std::move(result.sink);
 }
 
@@ -135,6 +136,7 @@ AESinkCreateResult CAESinkFactory::CreateWithResult(const std::string& device,
       desiredFormat =
           tmpFormat;
 
+      result.openedDevice = dev.driver.empty() ? tmpDevice : dev.driver + ":" + tmpDevice;
       return result;
     }
   }
