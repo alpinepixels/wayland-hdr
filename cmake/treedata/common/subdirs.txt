@@ -30,6 +30,7 @@ xbmc/powermanagement                            powermanagement
 xbmc/programs                                   programs
 xbmc/rendering                                  rendering
 xbmc/rendering/capture                          rendering_capture
+xbmc/rendering/vulkan                           rendering_vulkan
 xbmc/resources                                  resources
 xbmc/speech                                     speech
 xbmc/storage                                    storage
