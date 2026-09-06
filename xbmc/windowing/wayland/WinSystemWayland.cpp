@@ -1228,6 +1228,33 @@ CWinSystemWayland::SizeUpdateInformation CWinSystemWayland::UpdateSizeVariables(
   m_bufferSize = sizes.bufferSize;
   m_configuredSize = sizes.configuredSize;
 
+  PresentationGeometry nextGeometry{m_configuredSize, m_surfaceSize, m_bufferSize, m_scale,
+                                    std::nullopt};
+  if (nextGeometry.IsValid() &&
+      (!m_presentationGeometry.IsValid() ||
+       !SamePresentationGeometryPayload(m_presentationGeometry, nextGeometry)))
+  {
+    if (m_nextPresentationGeneration == std::numeric_limits<std::uint64_t>::max())
+    {
+      CLog::LogF(LOGERROR, "Presentation geometry generation exhausted");
+    }
+    else
+    {
+      nextGeometry.generation = PresentationGeneration{++m_nextPresentationGeneration};
+      m_presentationGeometry = nextGeometry;
+      CLog::LogF(LOGDEBUG,
+                 "Presentation geometry generation {} configured={}x{} logical={}x{} "
+                 "drawable={}x{} scale={}",
+                 m_presentationGeometry.generation->value,
+                 m_presentationGeometry.configuredExtent.Width(),
+                 m_presentationGeometry.configuredExtent.Height(),
+                 m_presentationGeometry.logicalSurfaceExtent.Width(),
+                 m_presentationGeometry.logicalSurfaceExtent.Height(),
+                 m_presentationGeometry.drawableExtent.Width(),
+                 m_presentationGeometry.drawableExtent.Height(), m_presentationGeometry.scale);
+    }
+  }
+
   SizeUpdateInformation changes{m_surfaceSize != oldSurfaceSize, m_bufferSize != oldBufferSize, m_configuredSize != oldConfiguredSize, m_scale != oldBufferScale};
 
   if (changes.surfaceSizeChanged)

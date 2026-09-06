@@ -45,6 +45,7 @@ set(HEADERS ColorManagementCapabilities.h
             QualifiedOutputSurfaceTransition.h
             ColorManager.h
             DisplayOutputSnapshot.h
+            PresentationGeometryPublication.h
             Connection.h
             OptionalsReg.h
             Output.h

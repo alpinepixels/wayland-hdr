@@ -15,6 +15,8 @@
 #include "SeatInputProcessing.h"
 #include "ShellSurface.h"
 #include "windowing/Signals.h"
+#include "windowing/PresentationGeometry.h"
+#include "PresentationGeometryPublication.h"
 #include "WindowDecorationHandler.h"
 #include "threads/CriticalSection.h"
 #include "threads/Event.h"
@@ -89,6 +91,11 @@ public:
   HDR_STATUS GetOSHDRStatus() override;
   bool IsHDRDisplay() override;
   DisplayCapabilityQuery QueryDisplayCapabilities() const override;
+
+  const PresentationGeometry& GetPresentationGeometry() const
+  {
+    return m_presentationGeometry;
+  }
 
   float GetSyncOutputRefreshRate();
   float GetDisplayLatency() override;
@@ -364,6 +371,8 @@ private:
   CSizeInt m_configuredSize;
   /// Scale in use for main surface buffer
   double m_scale{1.0};
+  PresentationGeometry m_presentationGeometry;
+  std::uint64_t m_nextPresentationGeneration{0};
   /// Shell surface state last acked
   IShellSurface::StateBitset m_shellSurfaceState;
   /// Whether the shell surface is waiting for initial configure

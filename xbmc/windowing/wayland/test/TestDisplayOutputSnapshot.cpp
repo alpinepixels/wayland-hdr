@@ -7,6 +7,7 @@
  */
 
 #include "windowing/wayland/DisplayOutputSnapshot.h"
+#include "windowing/wayland/PresentationGeometryPublication.h"
 
 #include <gtest/gtest.h>
 
@@ -47,4 +48,35 @@ TEST(TestDisplayOutputSnapshot, SnapshotHasNoPresentationGeometryOrGeneration)
 {
   const DisplayOutputSnapshot snapshot;
   EXPECT_FALSE(snapshot.generation.has_value());
+}
+
+TEST(TestDisplayOutputSnapshot, PresentationPayloadComparisonIgnoresGeneration)
+{
+  const PresentationGeometry first{{2259, 1271}, {2259, 1271}, {3840, 2161}, 1.7,
+                                   PresentationGeneration{1}};
+  const PresentationGeometry samePayload{{2259, 1271}, {2259, 1271}, {3840, 2161}, 1.7,
+                                         PresentationGeneration{2}};
+
+  EXPECT_TRUE(SamePresentationGeometryPayload(first, samePayload));
+  EXPECT_NE(first, samePayload);
+}
+
+TEST(TestDisplayOutputSnapshot, PresentationPayloadComparisonDetectsDrawableChange)
+{
+  const PresentationGeometry first{{2259, 1271}, {2259, 1271}, {3840, 2160}, 1.7,
+                                   PresentationGeneration{1}};
+  const PresentationGeometry second{{2259, 1271}, {2259, 1271}, {3840, 2161}, 1.7,
+                                    PresentationGeneration{2}};
+
+  EXPECT_FALSE(SamePresentationGeometryPayload(first, second));
+}
+
+TEST(TestDisplayOutputSnapshot, PresentationPayloadComparisonDetectsScaleChange)
+{
+  const PresentationGeometry first{{2259, 1271}, {2259, 1271}, {3840, 2161}, 1.0,
+                                   PresentationGeneration{1}};
+  const PresentationGeometry second{{2259, 1271}, {2259, 1271}, {3840, 2161}, 1.7,
+                                    PresentationGeneration{2}};
+
+  EXPECT_FALSE(SamePresentationGeometryPayload(first, second));
 }
