@@ -33,6 +33,12 @@ struct DisplayPresentationTransition
   bool fullscreenChanged{false};
 };
 
+enum class DisplayTransitionAction
+{
+  APPLY_DIRECTLY,
+  MODE_CHANGE,
+};
+
 [[nodiscard]] inline ObservationTransition ClassifyPhysicalModeTransition(
     const std::optional<PhysicalDisplayMode>& previous,
     const std::optional<PhysicalDisplayMode>& current)
@@ -73,6 +79,16 @@ struct DisplayPresentationTransition
   return {ClassifyPhysicalModeTransition(previousMode, currentMode),
           ClassifyPresentationGeometryTransition(previousGeometry, currentGeometry),
           previousFullscreen != currentFullscreen};
+}
+
+[[nodiscard]] inline DisplayTransitionAction ResolveDisplayTransitionAction(
+    const DisplayPresentationTransition& transition)
+{
+  if (transition.fullscreenChanged ||
+      transition.physicalMode == ObservationTransition::CHANGED)
+    return DisplayTransitionAction::MODE_CHANGE;
+
+  return DisplayTransitionAction::APPLY_DIRECTLY;
 }
 
 } // namespace WINDOWING

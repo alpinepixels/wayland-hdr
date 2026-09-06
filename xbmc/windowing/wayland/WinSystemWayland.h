@@ -24,6 +24,7 @@
 #include "utils/ActorProtocol.h"
 #include "windowing/WinSystem.h"
 #include "windowing/DisplayOutput.h"
+#include "windowing/DisplayPresentationTransition.h"
 
 #include <atomic>
 #include <chrono>
@@ -374,6 +375,8 @@ private:
       DisplayOutputAuthorityState::UNAVAILABLE};
   std::optional<DisplayOutputSnapshot> m_displayOutputSnapshot;
   std::uint64_t m_nextDisplayOutputGeneration{0};
+  std::optional<PhysicalDisplayMode> m_appliedPhysicalDisplayMode;
+  std::optional<PhysicalDisplayMode> m_nextPhysicalDisplayMode;
   /// Size of our surface in "surface coordinates" (i.e. without scaling applied)
   /// and without window decorations
   CSizeInt m_surfaceSize;

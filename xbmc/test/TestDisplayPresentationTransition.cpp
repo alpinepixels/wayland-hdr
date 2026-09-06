@@ -162,3 +162,27 @@ TEST(TestDisplayPresentationTransition, OddDrawableDoesNotBecomePhysicalMode)
   EXPECT_EQ(geometry.drawableExtent, CSizeInt(3840, 2161));
   EXPECT_EQ(Mode(144000).pixelExtent, CSizeInt(3840, 2160));
 }
+
+TEST(TestDisplayPresentationTransition, PresentationOnlyChangeAppliesDirectly)
+{
+  DisplayPresentationTransition transition;
+  transition.presentationGeometry = ObservationTransition::CHANGED;
+
+  EXPECT_EQ(ResolveDisplayTransitionAction(transition), DisplayTransitionAction::APPLY_DIRECTLY);
+}
+
+TEST(TestDisplayPresentationTransition, PhysicalModeChangeRequiresModeChange)
+{
+  DisplayPresentationTransition transition;
+  transition.physicalMode = ObservationTransition::CHANGED;
+
+  EXPECT_EQ(ResolveDisplayTransitionAction(transition), DisplayTransitionAction::MODE_CHANGE);
+}
+
+TEST(TestDisplayPresentationTransition, FullscreenChangeRequiresModeChange)
+{
+  DisplayPresentationTransition transition;
+  transition.fullscreenChanged = true;
+
+  EXPECT_EQ(ResolveDisplayTransitionAction(transition), DisplayTransitionAction::MODE_CHANGE);
+}

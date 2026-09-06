@@ -83,14 +83,6 @@ struct OutputScaleComparer
   }
 };
 
-struct OutputCurrentRefreshRateComparer
-{
-  bool operator()(std::shared_ptr<COutput> const& output1, std::shared_ptr<COutput> const& output2)
-  {
-    return output1->GetCurrentMode().refreshMilliHz < output2->GetCurrentMode().refreshMilliHz;
-  }
-};
-
 /// Scope guard for Actor::Message
 class MessageHandle : public KODI::UTILS::CScopeGuard<Actor::Message*, nullptr, void(Actor::Message*)>
 {
@@ -1051,18 +1043,19 @@ void CWinSystemWayland::SetResolutionInternal(CSizeInt size,
              sizeIncludesDecoration ? "including" : "excluding", scale,
              IShellSurface::StateToString(state));
 
-  // Get actual frame rate from monitor, take highest frame rate if multiple
-  float refreshRate{m_fRefreshRate};
-  {
-    std::unique_lock lock(m_surfaceOutputsMutex);
-    auto maxRefreshIt = std::max_element(m_surfaceOutputs.cbegin(), m_surfaceOutputs.cend(), OutputCurrentRefreshRateComparer());
-    if (maxRefreshIt != m_surfaceOutputs.cend())
-    {
-      refreshRate = (*maxRefreshIt)->GetCurrentMode().GetRefreshInHz();
-      CLog::LogF(LOGDEBUG, "Resolved actual (maximum) refresh rate to {:.3f} Hz on output \"{}\"",
-                 refreshRate, UserFriendlyOutputName(*maxRefreshIt));
-    }
-  }
+  std::optional<PhysicalDisplayMode> currentPhysicalMode;
+  if (m_displayOutputSnapshot && m_displayOutputSnapshot->currentMode)
+    currentPhysicalMode = m_displayOutputSnapshot->currentMode;
+
+  std::optional<PresentationGeometry> previousGeometry;
+  if (m_presentationGeometry.IsValid())
+    previousGeometry = m_presentationGeometry;
+  PresentationGeometry candidateGeometry{sizes.configuredSize, sizes.surfaceSize,
+                                         sizes.bufferSize, scale, std::nullopt};
+  const auto transition = ClassifyDisplayPresentationTransition(
+      m_appliedPhysicalDisplayMode, currentPhysicalMode, previousGeometry, candidateGeometry,
+      m_bFullScreen, fullScreen);
+  const auto action = ResolveDisplayTransitionAction(transition);
 
   m_next.mustBeAcked = mustAck;
   m_next.configureSerial = configureSerial;
@@ -1070,9 +1063,27 @@ void CWinSystemWayland::SetResolutionInternal(CSizeInt size,
   m_next.scale = scale;
   m_next.shellSurfaceState = state;
 
-  // Check if any parameters of the Kodi resolution configuration changed
-  if (refreshRate != m_fRefreshRate || sizes.bufferSize != m_bufferSize || m_bFullScreen != fullScreen)
+  if (action == DisplayTransitionAction::MODE_CHANGE)
   {
+    m_nextPhysicalDisplayMode = currentPhysicalMode;
+    RESOLUTION res{RES_INVALID};
+    if (fullScreen && currentPhysicalMode)
+    {
+      const float refreshRate = static_cast<float>(currentPhysicalMode->refreshMilliHz) / 1000.0f;
+      res = FindMatchingCustomResolution(currentPhysicalMode->pixelExtent, refreshRate);
+      if (res == RES_INVALID)
+      {
+        RESOLUTION_INFO newResInfo;
+        UpdateDesktopResolution(newResInfo,
+                                CDisplaySettings::GetInstance().GetCurrentResolutionInfo().strOutput,
+                                currentPhysicalMode->pixelExtent.Width(),
+                                currentPhysicalMode->pixelExtent.Height(), refreshRate, 0);
+        CDisplaySettings::GetInstance().AddResolutionInfo(newResInfo);
+        CDisplaySettings::GetInstance().ApplyCalibrations();
+        res = static_cast<RESOLUTION>(CDisplaySettings::GetInstance().ResolutionInfoSize() - 1);
+      }
+    }
+
     if (!fullScreen)
     {
       if (m_bFullScreen)
@@ -1101,33 +1112,23 @@ void CWinSystemWayland::SetResolutionInternal(CSizeInt size,
     }
     else
     {
-      // Find matching Kodi resolution member
-      RESOLUTION res{FindMatchingCustomResolution(sizes.bufferSize, refreshRate)};
-      if (res == RES_INVALID)
-      {
-        // Add new resolution if none found
-        RESOLUTION_INFO newResInfo;
-        // we just assume the compositor put us on the right output
-        UpdateDesktopResolution(newResInfo, CDisplaySettings::GetInstance().GetCurrentResolutionInfo().strOutput, sizes.bufferSize.Width(), sizes.bufferSize.Height(), refreshRate, 0);
-        CDisplaySettings::GetInstance().AddResolutionInfo(newResInfo);
-        CDisplaySettings::GetInstance().ApplyCalibrations();
-        res = static_cast<RESOLUTION> (CDisplaySettings::GetInstance().ResolutionInfoSize() - 1);
-      }
-
       XBMC_Event msg{};
       msg.type = XBMC_MODECHANGE;
-      msg.mode.res = res;
+      msg.mode.res = res == RES_INVALID ? RES_DESKTOP : res;
       // FIXME
       dynamic_cast<CWinEventsWayland&>(*m_winEvents).MessagePush(&msg);
       m_waitingForApply = true;
-      CLog::LogF(LOGDEBUG, "Queued change to resolution {} surface size {}x{} scale {} state {}",
-                 res, sizes.surfaceSize.Width(), sizes.surfaceSize.Height(), scale,
-                 IShellSurface::StateToString(state));
+      CLog::LogF(LOGDEBUG, "Queued display transition physical={} fullscreen={} resolution {}",
+                 transition.physicalMode == ObservationTransition::CHANGED ? "changed" : "unchanged",
+                 fullScreen ? "yes" : "no", msg.mode.res);
     }
   }
   else
   {
-    // Apply directly, Kodi resolution does not change
+    CLog::LogF(LOGDEBUG, "DisplayTransition: physical={} presentation={} fullscreenChanged={} action=apply-presentation",
+               static_cast<int>(transition.physicalMode),
+               static_cast<int>(transition.presentationGeometry),
+               transition.fullscreenChanged ? "yes" : "no");
     ApplyNextState();
   }
 }
@@ -1140,12 +1141,18 @@ void CWinSystemWayland::FinishModeChange(RESOLUTION res)
 
   m_fRefreshRate = resInfo.fRefreshRate;
   m_bFullScreen = resInfo.bFullScreen;
+  if (m_nextPhysicalDisplayMode)
+    m_appliedPhysicalDisplayMode = m_nextPhysicalDisplayMode;
+  m_nextPhysicalDisplayMode.reset();
   m_waitingForApply = false;
 }
 
 void CWinSystemWayland::FinishWindowResize(int, int)
 {
   ApplyNextState();
+  if (m_nextPhysicalDisplayMode)
+    m_appliedPhysicalDisplayMode = m_nextPhysicalDisplayMode;
+  m_nextPhysicalDisplayMode.reset();
   m_waitingForApply = false;
 }
 
