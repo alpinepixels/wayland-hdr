@@ -67,6 +67,7 @@ public:
   void End();
 
   MsgQueueReturnCode Put(const std::shared_ptr<CDVDMsg>& pMsg, int priority = 0);
+  MsgQueueReturnCode PutIfInitialized(const std::shared_ptr<CDVDMsg>& pMsg, int priority = 0);
   MsgQueueReturnCode PutBack(const std::shared_ptr<CDVDMsg>& pMsg, int priority = 0);
 
   /**
@@ -124,7 +125,10 @@ public:
   bool IsDataBased() const;
 
 private:
-  MsgQueueReturnCode Put(const std::shared_ptr<CDVDMsg>& pMsg, int priority, bool front);
+  MsgQueueReturnCode Put(const std::shared_ptr<CDVDMsg>& pMsg,
+                         int priority,
+                         bool front,
+                         bool warnIfNotInitialized);
   void UpdateTimeFront();
   void UpdateTimeBack();
 

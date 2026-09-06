@@ -87,23 +87,31 @@ void CDVDMessageQueue::End()
 
 MsgQueueReturnCode CDVDMessageQueue::Put(const std::shared_ptr<CDVDMsg>& pMsg, int priority)
 {
-  return Put(pMsg, priority, true);
+  return Put(pMsg, priority, true, true);
+}
+
+MsgQueueReturnCode CDVDMessageQueue::PutIfInitialized(const std::shared_ptr<CDVDMsg>& pMsg,
+                                                      int priority)
+{
+  return Put(pMsg, priority, true, false);
 }
 
 MsgQueueReturnCode CDVDMessageQueue::PutBack(const std::shared_ptr<CDVDMsg>& pMsg, int priority)
 {
-  return Put(pMsg, priority, false);
+  return Put(pMsg, priority, false, true);
 }
 
 MsgQueueReturnCode CDVDMessageQueue::Put(const std::shared_ptr<CDVDMsg>& pMsg,
                                          int priority,
-                                         bool front)
+                                         bool front,
+                                         bool warnIfNotInitialized)
 {
   std::unique_lock lock(m_section);
 
   if (!m_bInitialized)
   {
-    CLog::Log(LOGWARNING, "CDVDMessageQueue({})::Put MSGQ_NOT_INITIALIZED", m_owner);
+    if (warnIfNotInitialized)
+      CLog::Log(LOGWARNING, "CDVDMessageQueue({})::Put MSGQ_NOT_INITIALIZED", m_owner);
     return MSGQ_NOT_INITIALIZED;
   }
   if (!pMsg)

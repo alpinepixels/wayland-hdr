@@ -49,6 +49,28 @@ TEST(TestDVDMessageQueueActivity, PriorityMessageOutranksReadiness)
   queue.End();
 }
 
+TEST(TestDVDMessageQueueActivity, ConditionalPutAcceptsInitializedQueue)
+{
+  CDVDMessageQueue queue{"audio-conditional-put-test"};
+  queue.Init();
+
+  EXPECT_EQ(queue.PutIfInitialized(std::make_shared<CDVDMsg>(CDVDMsg::GENERAL_FLUSH)), MSGQ_OK);
+  std::shared_ptr<CDVDMsg> message;
+  EXPECT_EQ(queue.Get(message, std::chrono::milliseconds::zero()), MSGQ_OK);
+  ASSERT_NE(message, nullptr);
+  EXPECT_TRUE(message->IsType(CDVDMsg::GENERAL_FLUSH));
+}
+
+TEST(TestDVDMessageQueueActivity, ConditionalPutDoesNotAdmitAfterEnd)
+{
+  CDVDMessageQueue queue{"audio-conditional-put-test"};
+  queue.Init();
+  queue.End();
+
+  EXPECT_EQ(queue.PutIfInitialized(std::make_shared<CDVDMsg>(CDVDMsg::GENERAL_FLUSH)),
+            MSGQ_NOT_INITIALIZED);
+}
+
 TEST(TestDVDMessageQueueActivity, LowPriorityDoesNotAuthorizeRetry)
 {
   CDVDMessageQueue queue{"audio-readiness-test"};
