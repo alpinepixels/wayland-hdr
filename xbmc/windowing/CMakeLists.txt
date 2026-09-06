@@ -1,4 +1,5 @@
 set(SOURCES GraphicContext.cpp
+            PhysicalDisplayModeProjection.cpp
             OSScreenSaver.cpp
             Resolution.cpp
             WindowSystemFactory.cpp
@@ -7,6 +8,7 @@ set(SOURCES GraphicContext.cpp
 set(HEADERS GraphicContext.h
             GuiSdrPeakLuminance.h
             OSScreenSaver.h
+            PhysicalDisplayModeProjection.h
             Resolution.h
             Signals.h
             WinEvents.h

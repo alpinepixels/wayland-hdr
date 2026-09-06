@@ -7,6 +7,7 @@
  */
 
 #include "windowing/wayland/DisplayOutputSnapshot.h"
+#include "windowing/PhysicalDisplayModeProjection.h"
 #include "windowing/wayland/PresentationGeometryPublication.h"
 
 #include <gtest/gtest.h>
@@ -26,8 +27,21 @@ TEST(TestDisplayOutputSnapshot, ConvertsExactModeValues)
 
 TEST(TestDisplayOutputSnapshot, ConvertsMilliHzRefreshWithoutRounding)
 {
-  EXPECT_FLOAT_EQ(ConvertDisplayOutputRefreshRate(144000), 144.0f);
-  EXPECT_FLOAT_EQ(ConvertDisplayOutputRefreshRate(143976), 143.976f);
+  EXPECT_FLOAT_EQ(
+      ProjectPhysicalDisplayMode(PhysicalDisplayMode{{3840, 2160}, 144000, true, false})
+          .refreshRate,
+      144.0f);
+  EXPECT_FLOAT_EQ(
+      ProjectPhysicalDisplayMode(PhysicalDisplayMode{{3840, 2160}, 143976, false, true})
+          .refreshRate,
+      143.976f);
+}
+
+TEST(TestDisplayOutputSnapshot, PhysicalProjectionIgnoresObservationFlagsAndDrawable)
+{
+  const auto projection = ProjectPhysicalDisplayMode({{3840, 2160}, 144000, false, true});
+  EXPECT_EQ(projection.pixelExtent, CSizeInt(3840, 2160));
+  EXPECT_EQ(projection, ProjectPhysicalDisplayMode({{3840, 2160}, 144000, true, false}));
 }
 
 TEST(TestDisplayOutputSnapshot, PreservesObservationFlagsIndependently)

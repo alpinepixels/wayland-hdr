@@ -41,11 +41,6 @@ PhysicalDisplayMode ConvertDisplayOutputMode(const COutput::Mode& mode,
   return {mode.size, mode.refreshMilliHz, current, preferred};
 }
 
-float ConvertDisplayOutputRefreshRate(std::int32_t refreshMilliHz)
-{
-  return static_cast<float>(refreshMilliHz) / 1000.0f;
-}
-
 DisplayOutputSnapshot BuildDisplayOutputSnapshot(const COutput& output)
 {
   DisplayOutputSnapshot snapshot;

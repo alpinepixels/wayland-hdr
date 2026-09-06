@@ -44,6 +44,7 @@
 #include "utils/StringUtils.h"
 #include "utils/TimeUtils.h"
 #include "utils/log.h"
+#include "windowing/PhysicalDisplayModeProjection.h"
 #include "windowing/linux/OSScreenSaverFreedesktop.h"
 
 #include "platform/linux/TimeUtils.h"
@@ -403,9 +404,9 @@ bool CWinSystemWayland::CreateNewWindow(const std::string& name,
   if (m_displayOutputSnapshot && m_displayOutputSnapshot->currentMode)
   {
     const auto& mode = *m_displayOutputSnapshot->currentMode;
-    const float refreshRate = ConvertDisplayOutputRefreshRate(mode.refreshMilliHz);
-    UpdateDesktopResolution(res, res.strOutput, mode.pixelExtent.Width(), mode.pixelExtent.Height(),
-                            refreshRate, 0);
+    const auto projection = ProjectPhysicalDisplayMode(mode);
+    UpdateDesktopResolution(res, res.strOutput, projection.pixelExtent.Width(),
+                            projection.pixelExtent.Height(), projection.refreshRate, 0);
     m_appliedPhysicalDisplayMode = mode;
     CLog::LogF(LOGDEBUG,
                "StartupDisplay: physicalAuthority=authoritative physicalMode={}x{}@{}mHz "
@@ -652,7 +653,10 @@ void CWinSystemWayland::UpdateResolutions()
                isCurrent ? " current" : "");
 
     RESOLUTION_INFO res;
-    UpdateDesktopResolution(res, outputName, mode.size.Width(), mode.size.Height(), mode.GetRefreshInHz(), 0);
+    const auto projection = ProjectPhysicalDisplayMode(
+        PhysicalDisplayMode{mode.size, mode.refreshMilliHz, isCurrent, false});
+    UpdateDesktopResolution(res, outputName, projection.pixelExtent.Width(),
+                            projection.pixelExtent.Height(), projection.refreshRate, 0);
     res.fPixelRatio = pixelRatio;
 
     if (isCurrent)
@@ -1088,16 +1092,15 @@ void CWinSystemWayland::SetResolutionInternal(CSizeInt size,
     RESOLUTION res{RES_INVALID};
     if (fullScreen && currentPhysicalMode)
     {
-      const float refreshRate =
-          ConvertDisplayOutputRefreshRate(currentPhysicalMode->refreshMilliHz);
-      res = FindMatchingCustomResolution(currentPhysicalMode->pixelExtent, refreshRate);
+      const auto projection = ProjectPhysicalDisplayMode(*currentPhysicalMode);
+      res = FindMatchingCustomResolution(projection.pixelExtent, projection.refreshRate);
       if (res == RES_INVALID)
       {
         RESOLUTION_INFO newResInfo;
         UpdateDesktopResolution(newResInfo,
                                 CDisplaySettings::GetInstance().GetCurrentResolutionInfo().strOutput,
-                                currentPhysicalMode->pixelExtent.Width(),
-                                currentPhysicalMode->pixelExtent.Height(), refreshRate, 0);
+                                projection.pixelExtent.Width(), projection.pixelExtent.Height(),
+                                projection.refreshRate, 0);
         CDisplaySettings::GetInstance().AddResolutionInfo(newResInfo);
         CDisplaySettings::GetInstance().ApplyCalibrations();
         res = static_cast<RESOLUTION>(CDisplaySettings::GetInstance().ResolutionInfoSize() - 1);
