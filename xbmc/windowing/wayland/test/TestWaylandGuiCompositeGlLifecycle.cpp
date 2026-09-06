@@ -8,6 +8,7 @@
 #include <gtest/gtest.h>
 
 #include <functional>
+#include <vector>
 
 namespace KODI::WINDOWING::WAYLAND
 {
@@ -41,6 +42,14 @@ public:
     return system.BeginModernGuiComposite(request, false);
   }
 
+  static bool BeginExecuted(WinSystem& system,
+                            const KODI::VIDEO::GuiCompositePreparationRequest& request)
+  {
+    return system.BeginModernGuiComposite(request, true);
+  }
+
+  static void End(WinSystem& system) { system.EndModernGuiComposite(); }
+
   static GuiCompositeRenderDisposition BeginProduction(WinSystem& system)
   {
     return system.BeginGuiComposite(false);
@@ -66,6 +75,14 @@ public:
   static std::optional<KODI::VIDEO::GuiSemanticState> SemanticState(const WinSystem& system)
   {
     return system.GetModernGuiSemanticState();
+  }
+
+  static std::optional<KODI::VIDEO::GuiContentValidity>
+  ContentValidity(const WinSystem& system)
+  {
+    if (!system.m_activeModernGuiResource)
+      return std::nullopt;
+    return system.m_activeModernGuiResource->contentValidity;
   }
 
   static void ObserveRenderExecution(WinSystem& system, bool executed)
@@ -127,6 +144,15 @@ public:
       WinSystem& system, std::function<void(CSizeInt)> hook)
   {
     system.m_guiCompositeBackendTestHooks->initializeOpaqueDefaultFramebuffer = std::move(hook);
+  }
+
+  static void SetGuiTargetHooks(
+      WinSystem& system,
+      std::function<bool(const KODI::VIDEO::GuiCompositeResourceIdentity&, CSizeInt)> begin,
+      std::function<void(const KODI::VIDEO::GuiCompositeResourceIdentity&, CSizeInt)> clear)
+  {
+    system.m_guiCompositeBackendTestHooks->beginGuiTarget = std::move(begin);
+    system.m_guiCompositeBackendTestHooks->clearGuiTarget = std::move(clear);
   }
 
   static WinSystem::GuiCompositeGlCandidateBuildResult Failure(
@@ -230,15 +256,20 @@ struct Fixture
          .markUnavailable = [this](const auto& resource)
          { return participant.MarkActivePhysicalUnavailable(resource); },
          .revoke = [this](const auto& candidate) { return participant.RevokeCandidate(candidate); },
-         .initializeOpaqueDefaultFramebuffer = {}});
+         .initializeOpaqueDefaultFramebuffer = {},
+         .beginGuiTarget = {},
+         .clearGuiTarget = {}});
   }
 };
 
-void Activate(Fixture& fixture, const GuiCompositePreparationRequest& request)
+void Activate(Fixture& fixture,
+              const GuiCompositePreparationRequest& request,
+              CSizeInt size = CSizeInt{64, 64})
 {
   ASSERT_EQ(fixture.participant.Request(request), GuiCompositeParticipantStatus::ACCEPTED);
   CTestWaylandGuiCompositeGlLifecycleAccess::SetReadyBuild(fixture.system, fixture.cleanupCount);
-  ASSERT_TRUE(CTestWaylandGuiCompositeGlLifecycleAccess::Prepare(fixture.system, request));
+  ASSERT_TRUE(
+      CTestWaylandGuiCompositeGlLifecycleAccess::PrepareAtSize(fixture.system, request, size));
   const auto ready = fixture.participant.GetSnapshot().ready;
   ASSERT_TRUE(ready);
   GuiCompositePromotionLease lease;
@@ -291,6 +322,75 @@ TEST(TestWaylandGuiCompositeGlLifecycle,
   EXPECT_EQ(semantics->content, GuiContentKind::VALID);
 }
 
+TEST(TestWaylandGuiCompositeGlLifecycle,
+     ExecutedModernPassClearsBeforeTraversalAndPublishesFullValidityAtEnd)
+{
+  Fixture fixture;
+  const auto request = Request(1);
+  Activate(fixture, request);
+
+  std::vector<int> sequence;
+  CTestWaylandGuiCompositeGlLifecycleAccess::SetGuiTargetHooks(
+      fixture.system,
+      [&sequence](const auto&, CSizeInt)
+      {
+        sequence.push_back(1);
+        return true;
+      },
+      [&sequence](const auto&, CSizeInt) { sequence.push_back(2); });
+  ASSERT_TRUE(CTestWaylandGuiCompositeGlLifecycleAccess::BeginExecuted(fixture.system, request));
+  EXPECT_EQ(sequence, std::vector<int>({1, 2}));
+  EXPECT_FALSE(CTestWaylandGuiCompositeGlLifecycleAccess::ContentValidity(fixture.system));
+
+  CTestWaylandGuiCompositeGlLifecycleAccess::End(fixture.system);
+  EXPECT_EQ(sequence, std::vector<int>({1, 2}));
+  EXPECT_FALSE(CTestWaylandGuiCompositeGlLifecycleAccess::ContentValidity(fixture.system));
+
+  ASSERT_TRUE(CTestWaylandGuiCompositeGlLifecycleAccess::BeginExecuted(fixture.system, request));
+  EXPECT_EQ(sequence, std::vector<int>({1, 2, 1, 2}));
+  EXPECT_FALSE(CTestWaylandGuiCompositeGlLifecycleAccess::ContentValidity(fixture.system));
+
+  CTestWaylandGuiCompositeGlLifecycleAccess::SetGuiElementCount(fixture.system, 1);
+  CTestWaylandGuiCompositeGlLifecycleAccess::ObserveRenderExecution(fixture.system, true);
+  EXPECT_FALSE(CTestWaylandGuiCompositeGlLifecycleAccess::ContentValidity(fixture.system));
+
+  CTestWaylandGuiCompositeGlLifecycleAccess::End(fixture.system);
+  const auto validity = CTestWaylandGuiCompositeGlLifecycleAccess::ContentValidity(fixture.system);
+  ASSERT_TRUE(validity);
+  const auto activeGeneration =
+      CTestWaylandGuiCompositeGlLifecycleAccess::ActiveGeneration(fixture.system);
+  ASSERT_TRUE(activeGeneration);
+  EXPECT_EQ(validity->resource.generation, *activeGeneration);
+  EXPECT_EQ(validity->content, GuiContentKind::VALID);
+  ASSERT_EQ(validity->validRegion.rectangles.size(), 1U);
+  EXPECT_EQ(validity->validRegion.rectangles.front(), (CRectInt{0, 0, 64, 64}));
+}
+
+TEST(TestWaylandGuiCompositeGlLifecycle, FullValidityRetainsOddPhysicalBackingExtent)
+{
+  Fixture fixture;
+  const auto request = Request(1);
+  Activate(fixture, request, {3840, 2161});
+
+  std::optional<CSizeInt> clearedExtent;
+  CTestWaylandGuiCompositeGlLifecycleAccess::SetGuiTargetHooks(
+      fixture.system,
+      [](const auto&, CSizeInt) { return true; },
+      [&clearedExtent](const auto&, CSizeInt extent) { clearedExtent = extent; });
+
+  ASSERT_TRUE(CTestWaylandGuiCompositeGlLifecycleAccess::BeginExecuted(fixture.system, request));
+  ASSERT_TRUE(clearedExtent);
+  EXPECT_EQ(*clearedExtent, (CSizeInt{3840, 2161}));
+  CTestWaylandGuiCompositeGlLifecycleAccess::SetGuiElementCount(fixture.system, 1);
+  CTestWaylandGuiCompositeGlLifecycleAccess::ObserveRenderExecution(fixture.system, true);
+  CTestWaylandGuiCompositeGlLifecycleAccess::End(fixture.system);
+
+  const auto validity = CTestWaylandGuiCompositeGlLifecycleAccess::ContentValidity(fixture.system);
+  ASSERT_TRUE(validity);
+  ASSERT_EQ(validity->validRegion.rectangles.size(), 1U);
+  EXPECT_EQ(validity->validRegion.rectangles.front(), (CRectInt{0, 0, 3840, 2161}));
+}
+
 TEST(TestWaylandGuiCompositeGlLifecycle, NewActiveResourceStartsWithUndefinedContent)
 {
   Fixture fixture;
@@ -316,6 +416,7 @@ TEST(TestWaylandGuiCompositeGlLifecycle, NewActiveResourceStartsWithUndefinedCon
   ASSERT_TRUE(semantics);
   EXPECT_EQ(semantics->content, GuiContentKind::UNDEFINED);
   EXPECT_FALSE(semantics->renderExecution.executed);
+  EXPECT_FALSE(CTestWaylandGuiCompositeGlLifecycleAccess::ContentValidity(fixture.system));
 }
 
 TEST(TestWaylandGuiCompositeGlLifecycle,
@@ -388,7 +489,9 @@ TEST(TestWaylandGuiCompositeGlLifecycle,
        .complete = [](const auto&, auto) { return GuiCompositeParticipantStatus::RETIRING; },
        .markUnavailable = {},
        .revoke = {},
-       .initializeOpaqueDefaultFramebuffer = {}});
+       .initializeOpaqueDefaultFramebuffer = {},
+       .beginGuiTarget = {},
+       .clearGuiTarget = {}});
 
   EXPECT_TRUE(CTestWaylandGuiCompositeGlLifecycleAccess::RetireForWindowShutdown(fixture.system));
   EXPECT_EQ(fixture.cleanupCount, 1);

@@ -172,6 +172,7 @@ protected:
      bool clean{false};
      bool guiWillRender{true};
      KODI::VIDEO::GuiSemanticState semantics;
+     std::optional<KODI::VIDEO::GuiContentValidity> contentValidity;
      std::function<void()> cleanupObserver;
    };
 
@@ -220,12 +221,17 @@ protected:
      // final-default-framebuffer isolation path when kodi-test has no EGL
      // drawable. Production leaves it unset and issues the real GL clear.
      std::function<void(CSizeInt)> initializeOpaqueDefaultFramebuffer;
+     std::function<bool(const KODI::VIDEO::GuiCompositeResourceIdentity&, CSizeInt)>
+         beginGuiTarget;
+     std::function<void(const KODI::VIDEO::GuiCompositeResourceIdentity&, CSizeInt)>
+         clearGuiTarget;
    };
 
    [[nodiscard]] bool BeginModernGuiComposite(
        const KODI::VIDEO::GuiCompositePreparationRequest& request,
        bool guiWillRender);
    void EndModernGuiComposite();
+   void PublishFullModernGuiValidity();
    [[nodiscard]] std::optional<KODI::VIDEO::GuiSemanticState>
    GetModernGuiSemanticState() const;
    void InitializeDefaultFramebufferOpaque(CSizeInt attachedBuffer, bool hdr);
@@ -297,6 +303,7 @@ protected:
    bool m_hdrFramebufferIsolationLogged{false};
    int m_hdrEglAlphaSize{0};
    std::optional<GuiCompositeBackendTestHooks> m_guiCompositeBackendTestHooks;
+   std::optional<KODI::VIDEO::GuiCompositeResourceIdentity> m_boundModernGuiResource;
 
    // Process/render-thread-owned applied state.
    // Published at BeginGuiComposite so renderer-layer routing can use the

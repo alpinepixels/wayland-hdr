@@ -1029,6 +1029,7 @@ bool CWinSystemWaylandEGLContextGL::BeginModernGuiComposite(
     const KODI::VIDEO::GuiCompositePreparationRequest& request,
     bool guiWillRender)
 {
+  m_boundModernGuiResource.reset();
   SynchronizeModernGuiActivation();
 
   // Candidate production is driven by the authoritative participant state,
@@ -1068,21 +1069,66 @@ bool CWinSystemWaylandEGLContextGL::BeginModernGuiComposite(
   m_modernGuiRendering = true;
   if (!guiWillRender)
     return true;
-  if (!active.fbo || !active.fbo->BeginRender())
+
+  const CSizeInt targetExtent{active.width, active.height};
+  const KODI::VIDEO::GuiRenderPassRequest clearRequest{
+      active.identity,
+      targetExtent,
+      KODI::VIDEO::GuiContentKind::UNDEFINED,
+      KODI::VIDEO::GuiRenderPassLoadOperation::CLEAR,
+      {0.0F, 0.0F, 0.0F, 0.0F},
+      KODI::VIDEO::GuiRenderRegion::FullExtent(targetExtent)};
+  const KODI::VIDEO::GuiRenderPassTargetObservation targetObservation{
+      active.identity, targetExtent, true};
+  if (KODI::VIDEO::QualifyGuiRenderPass(clearRequest, targetObservation, {}) !=
+      KODI::VIDEO::GuiRenderPassQualificationResult::QUALIFIED)
   {
     m_modernGuiRendering = false;
     return false;
   }
-  glViewport(0, 0, static_cast<GLsizei>(active.width), static_cast<GLsizei>(active.height));
-  glScissor(0, 0, static_cast<GLsizei>(active.width), static_cast<GLsizei>(active.height));
-  glDisable(GL_SCISSOR_TEST);
-  if (!active.clean)
+
+  const bool bound = m_guiCompositeBackendTestHooks &&
+                             m_guiCompositeBackendTestHooks->beginGuiTarget
+                         ? m_guiCompositeBackendTestHooks->beginGuiTarget(active.identity,
+                                                                           targetExtent)
+                         : active.fbo && active.fbo->BeginRender();
+  if (!bound)
   {
+    m_modernGuiRendering = false;
+    return false;
+  }
+
+  m_boundModernGuiResource = active.identity;
+  active.contentValidity.reset();
+  if (m_guiCompositeBackendTestHooks && m_guiCompositeBackendTestHooks->clearGuiTarget)
+  {
+    m_guiCompositeBackendTestHooks->clearGuiTarget(active.identity, targetExtent);
+  }
+  else
+  {
+    GLint previousScissorBox[4] = {};
+    GLfloat previousClearColor[4] = {};
+    GLboolean previousColorMask[4] = {};
+    glGetIntegerv(GL_SCISSOR_BOX, previousScissorBox);
+    glGetFloatv(GL_COLOR_CLEAR_VALUE, previousClearColor);
+    glGetBooleanv(GL_COLOR_WRITEMASK, previousColorMask);
+
+    glViewport(0, 0, static_cast<GLsizei>(active.width), static_cast<GLsizei>(active.height));
+    glScissor(0, 0, static_cast<GLsizei>(active.width), static_cast<GLsizei>(active.height));
+    glDisable(GL_SCISSOR_TEST);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
     glClear(GL_COLOR_BUFFER_BIT);
-    active.clean = true;
-    active.semantics.content = KODI::VIDEO::GuiContentKind::TRANSPARENT;
+
+    glColorMask(previousColorMask[0], previousColorMask[1], previousColorMask[2],
+                previousColorMask[3]);
+    glClearColor(previousClearColor[0], previousClearColor[1], previousClearColor[2],
+                 previousClearColor[3]);
+    glScissor(previousScissorBox[0], previousScissorBox[1], previousScissorBox[2],
+              previousScissorBox[3]);
   }
+  active.clean = true;
+  active.semantics.content = KODI::VIDEO::GuiContentKind::TRANSPARENT;
   return true;
 }
 
@@ -1101,8 +1147,16 @@ void CWinSystemWaylandEGLContextGL::EndModernGuiComposite()
 {
   if (!m_modernGuiRendering || !m_activeModernGuiResource)
     return;
-  if (m_activeModernGuiResource->guiWillRender && m_activeModernGuiResource->fbo)
+  const auto boundIdentity = m_boundModernGuiResource;
+  if (m_activeModernGuiResource->guiWillRender &&
+      (!m_guiCompositeBackendTestHooks || !m_guiCompositeBackendTestHooks->beginGuiTarget) &&
+      m_activeModernGuiResource->fbo)
     m_activeModernGuiResource->fbo->EndRender();
+  if (boundIdentity && *boundIdentity == m_activeModernGuiResource->identity)
+    PublishFullModernGuiValidity();
+  else
+    m_activeModernGuiResource->contentValidity.reset();
+  m_boundModernGuiResource.reset();
   if (m_hdrPresentationSurface)
   {
     InitializeDefaultFramebufferOpaque(GetBufferSize(), true);
@@ -1112,6 +1166,25 @@ void CWinSystemWaylandEGLContextGL::EndModernGuiComposite()
     glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
     glClear(GL_COLOR_BUFFER_BIT);
   }
+}
+
+void CWinSystemWaylandEGLContextGL::PublishFullModernGuiValidity()
+{
+  if (!m_activeModernGuiResource || !m_boundModernGuiResource ||
+      *m_boundModernGuiResource != m_activeModernGuiResource->identity ||
+      !m_activeModernGuiResource->guiWillRender ||
+      !m_activeModernGuiResource->semantics.renderExecution.executed)
+    return;
+
+  const CSizeInt extent{m_activeModernGuiResource->width, m_activeModernGuiResource->height};
+  if (extent.Width() <= 0 || extent.Height() <= 0 ||
+      m_activeModernGuiResource->semantics.content == KODI::VIDEO::GuiContentKind::UNDEFINED)
+    return;
+
+  m_activeModernGuiResource->contentValidity = KODI::VIDEO::GuiContentValidity{
+      m_activeModernGuiResource->identity,
+      m_activeModernGuiResource->semantics.content,
+      KODI::VIDEO::GuiRenderRegion::FullExtent(extent)};
 }
 
 CWinSystemWaylandEGLContextGL::HdrSurfaceIsolationGeometry
@@ -1207,13 +1280,8 @@ void CWinSystemWaylandEGLContextGL::CompositeModernGui()
       !m_activeModernGuiResource->fbo || !m_activeModernGuiResource->shader)
     return;
   auto& active = *m_activeModernGuiResource;
-  if (active.guiWillRender)
-  {
-    active.clean = GetGUIElementCount() == 0;
-    if (active.clean)
-      return;
-  }
-  else if (active.clean)
+  if (!active.contentValidity ||
+      active.contentValidity->content == KODI::VIDEO::GuiContentKind::TRANSPARENT)
   {
     return;
   }
