@@ -1,4 +1,5 @@
 set(SOURCES TestAutoSwitch.cpp
+            TestDisplayPresentationTransition.cpp
             TestBasicEnvironment.cpp
             TestCueDocument.cpp
             TestDateTime.cpp

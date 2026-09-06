@@ -47,5 +47,14 @@ struct PresentationGeometry
   bool operator==(const PresentationGeometry&) const = default;
 };
 
+//! Compare semantic geometry while excluding its observation generation.
+[[nodiscard]] inline bool SamePresentationGeometryPayload(const PresentationGeometry& left,
+                                                          const PresentationGeometry& right)
+{
+  return left.configuredExtent == right.configuredExtent &&
+         left.logicalSurfaceExtent == right.logicalSurfaceExtent &&
+         left.drawableExtent == right.drawableExtent && left.scale == right.scale;
+}
+
 } // namespace WINDOWING
 } // namespace KODI
