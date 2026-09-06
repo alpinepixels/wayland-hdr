@@ -45,6 +45,7 @@ if(TARGET ${APP_NAME_LC}::LibPlacebo)
                       LibPlacebo/LibplaceboSourceFrameDescription.cpp
                       LibPlacebo/LibplaceboTargetFrameBuilder.cpp
                       LibPlacebo/LibplaceboRendererCapability.cpp
+                      LibPlacebo/LibplaceboResourceQualification.cpp
                       LibPlacebo/RendererLibplacebo.cpp
                       LibPlacebo/RendererSlots.cpp
                       LibPlacebo/SoftwareFrameImporter.cpp
@@ -76,6 +77,7 @@ if(TARGET ${APP_NAME_LC}::LibPlacebo)
                       LibPlacebo/LibplaceboSourceFrameDescription.h
                       LibPlacebo/LibplaceboTargetFrameBuilder.h
                       LibPlacebo/LibplaceboRendererCapability.h
+                      LibPlacebo/LibplaceboResourceQualification.h
                       LibPlacebo/LibPlaceboUtils.h
                       LibPlacebo/PresentationResources.h
                       LibPlacebo/QualifiedLayeredPresentationResources.h

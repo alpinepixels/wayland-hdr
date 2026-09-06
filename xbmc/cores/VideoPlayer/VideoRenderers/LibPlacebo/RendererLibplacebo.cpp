@@ -2105,6 +2105,17 @@ CRendererLibplacebo::GetRendererCapabilitySnapshot() const
       backend.gpu, {backend.executionContext.contextGeneration});
 }
 
+std::optional<KODI::VIDEO::RendererOperationQualification>
+CRendererLibplacebo::QualifyRendererOperation(
+    const KODI::VIDEO::LIBPLACEBO::LibplaceboResourceQualificationRequest& request) const
+{
+  if (!m_graph || !m_graph->backend)
+    return std::nullopt;
+
+  return KODI::VIDEO::LIBPLACEBO::QualifyLibplaceboResourceOperation(
+      m_graph->backend->Snapshot(), request);
+}
+
 RendererExecutionBindStatus CRendererLibplacebo::OnRendererExecutionGenerationBound(
     uint64_t generation) noexcept
 {

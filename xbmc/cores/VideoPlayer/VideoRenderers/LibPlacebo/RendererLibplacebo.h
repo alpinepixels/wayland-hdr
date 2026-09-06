@@ -8,6 +8,7 @@
 #include "LibplaceboBackend.h"
 #include "LibplaceboRenderCore.h"
 #include "LibplaceboRendererCapability.h"
+#include "LibplaceboResourceQualification.h"
 #include "RendererSlots.h"
 #include "StandaloneVideoRenderExtent.h"
 #include "cores/VideoPlayer/VideoRenderers/BaseRenderer.h"
@@ -51,6 +52,9 @@ public:
   [[nodiscard]] bool IsLibplaceboInitialized() const { return m_initialized; }
   [[nodiscard]] std::optional<KODI::VIDEO::RendererCapabilitySnapshot>
   GetRendererCapabilitySnapshot() const;
+  [[nodiscard]] std::optional<KODI::VIDEO::RendererOperationQualification>
+  QualifyRendererOperation(
+      const KODI::VIDEO::LIBPLACEBO::LibplaceboResourceQualificationRequest& request) const;
   [[nodiscard]] bool IsRendererSlotOwnershipInitialized() const { return m_slots != nullptr; }
   [[nodiscard]] uint64_t BoundRendererExecutionGenerationForFutureComposition() const
   {

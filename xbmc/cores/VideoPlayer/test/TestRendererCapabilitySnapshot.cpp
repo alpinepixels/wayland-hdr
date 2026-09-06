@@ -22,8 +22,8 @@ TEST(TestRendererCapabilitySnapshot, SupportStatesAreDistinct)
 TEST(TestRendererCapabilitySnapshot, SupportStateHasNoApplicabilityOrRuntimeFailureState)
 {
   const RendererOperationQualification unknown;
-  const RendererOperationQualification unsupported{RendererCapabilitySupport::UNSUPPORTED};
-  const RendererOperationQualification supported{RendererCapabilitySupport::SUPPORTED};
+  const RendererOperationQualification unsupported{RendererCapabilitySupport::UNSUPPORTED, {}};
+  const RendererOperationQualification supported{RendererCapabilitySupport::SUPPORTED, {}};
 
   EXPECT_EQ(unknown.support, RendererCapabilitySupport::UNKNOWN);
   EXPECT_EQ(unsupported.support, RendererCapabilitySupport::UNSUPPORTED);
@@ -112,7 +112,7 @@ TEST(TestRendererCapabilitySnapshot, BackendAndProcessingArePayloadFacts)
 
 TEST(TestRendererCapabilitySnapshot, OperationSupportStatesAreNotExecutionResults)
 {
-  const RendererOperationQualification qualification{RendererCapabilitySupport::SUPPORTED};
+  const RendererOperationQualification qualification{RendererCapabilitySupport::SUPPORTED, {}};
   EXPECT_EQ(qualification.support, RendererCapabilitySupport::SUPPORTED);
   // Qualification is evidence about whether an operation may be attempted;
   // it does not claim that an attempted operation has executed successfully.

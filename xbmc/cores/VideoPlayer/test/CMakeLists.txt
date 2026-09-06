@@ -63,6 +63,7 @@ if(TARGET ${APP_NAME_LC}::LibPlacebo)
                       TestLibplaceboRenderCore.cpp
                       TestLibplaceboRenderExecutor.cpp
                       TestLibplaceboRendererCapability.cpp
+                      TestLibplaceboResourceQualification.cpp
                       TestLibplaceboRenderExecution.cpp
                       TestLibplaceboStaticColorExecution.cpp
                       TestLibplaceboRendererSlots.cpp

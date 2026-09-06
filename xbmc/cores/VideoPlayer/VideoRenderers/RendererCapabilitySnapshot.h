@@ -76,6 +76,7 @@ struct RendererCapabilitySnapshot
 struct RendererOperationQualification
 {
   RendererCapabilitySupport support{RendererCapabilitySupport::UNKNOWN};
+  std::optional<RendererCapabilityGeneration> generation;
 
   friend bool operator==(const RendererOperationQualification&,
                          const RendererOperationQualification&) = default;
