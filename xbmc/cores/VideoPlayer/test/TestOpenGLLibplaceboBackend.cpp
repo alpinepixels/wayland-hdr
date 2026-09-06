@@ -7,6 +7,8 @@
 
 #include <cstdint>
 #include <cstring>
+#include <limits>
+#include <type_traits>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -206,11 +208,12 @@ TEST_F(OpenGLLibplaceboBackendTest, SuccessfulInitializationPublishesExactBorrow
   EXPECT_EQ(snapshot.log, FakeLog());
   EXPECT_EQ(snapshot.gpu, FakeGpu());
   EXPECT_EQ(snapshot.executionContext.backendType, GraphicsBackendType::OPENGL);
-  EXPECT_EQ(snapshot.executionContext.physicalDevice, GraphicsPhysicalDeviceIdentity::UNKNOWN);
+  EXPECT_EQ(snapshot.executionContext.physicalDevice, GraphicsPhysicalDeviceIdentity({47}));
   EXPECT_EQ(snapshot.executionContext.contextGeneration, 71U);
   EXPECT_EQ(snapshot.capabilities,
             LibplaceboBackendCapabilities({false, false, true, 0, false, false}));
-  EXPECT_EQ(backend.DeviceDomain(), ExternalImageDeviceDomainIdentity({47}));
+  EXPECT_EQ(backend.DeviceDomain(), GraphicsPhysicalDeviceIdentity({47}));
+  EXPECT_EQ(snapshot.executionContext.physicalDevice, backend.DeviceDomain());
 
   EXPECT_TRUE(backend.Initialize());
   EXPECT_EQ(g_observation.events.size(), 2U);
@@ -327,6 +330,42 @@ TEST_F(OpenGLLibplaceboBackendTest, ContextGenerationIsPreservedWithoutAdvanceme
 
   EXPECT_EQ(backend.Snapshot().executionContext.contextGeneration, 93U);
   EXPECT_EQ(backend.Snapshot().executionContext.contextGeneration, 93U);
+}
+
+TEST(GraphicsPhysicalDeviceIdentityTest, IsOneCanonicalTypeAcrossConsumers)
+{
+  static_assert(std::is_same_v<GraphicsPhysicalDeviceIdentity,
+                               ExternalImageDeviceDomainIdentity>);
+  EXPECT_FALSE(GraphicsPhysicalDeviceIdentity::UNKNOWN.IsValid());
+}
+
+TEST(GraphicsPhysicalDeviceIdentityTest, SameDrmDeviceNumbersProduceSameIdentity)
+{
+  const auto first = GraphicsPhysicalDeviceIdentity::FromDrmDeviceNumbers(226, 128);
+  const auto second = GraphicsPhysicalDeviceIdentity::FromDrmDeviceNumbers(226, 128);
+  const auto different = GraphicsPhysicalDeviceIdentity::FromDrmDeviceNumbers(226, 129);
+
+  EXPECT_TRUE(first.IsValid());
+  EXPECT_EQ(first, second);
+  EXPECT_NE(first, different);
+}
+
+TEST(GraphicsPhysicalDeviceIdentityTest, InvalidDrmDeviceNumbersRemainUnknown)
+{
+  EXPECT_FALSE(GraphicsPhysicalDeviceIdentity::FromDrmDeviceNumbers(
+                   static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()) + 1U, 1)
+                   .IsValid());
+}
+
+TEST(GraphicsPhysicalDeviceIdentityTest, PhysicalIdentityIsIndependentOfContextGeneration)
+{
+  const auto physicalDevice = GraphicsPhysicalDeviceIdentity::FromDrmDeviceNumbers(226, 128);
+  const GraphicsExecutionContextIdentity first{GraphicsBackendType::OPENGL, physicalDevice, 41};
+  const GraphicsExecutionContextIdentity second{GraphicsBackendType::OPENGL, physicalDevice, 42};
+
+  EXPECT_EQ(first.physicalDevice, second.physicalDevice);
+  EXPECT_NE(first.contextGeneration, second.contextGeneration);
+  EXPECT_NE(first, second);
 }
 
 TEST_F(OpenGLLibplaceboBackendTest, DmaBufCapabilitiesFollowOnlyLiveGpuImportEvidence)

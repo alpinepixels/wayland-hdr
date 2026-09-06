@@ -5,26 +5,13 @@
 
 #pragma once
 
-#include <cstdint>
+#include "rendering/GraphicsPhysicalDeviceIdentity.h"
 
 namespace KODI::VIDEO::LIBPLACEBO
 {
 
-/*!\brief Opaque producer-published physical-device compatibility token. */
-struct ExternalImageDeviceDomainIdentity
-{
-  uint64_t value{};
-
-  [[nodiscard]] bool IsValid() const { return value != 0; }
-  [[nodiscard]] bool operator==(const ExternalImageDeviceDomainIdentity& other) const
-  {
-    return value == other.value;
-  }
-  [[nodiscard]] bool operator!=(const ExternalImageDeviceDomainIdentity& other) const
-  {
-    return !(*this == other);
-  }
-};
+/*!\brief Lossless projection of the canonical physical-device identity. */
+using ExternalImageDeviceDomainIdentity = KODI::RENDERING::GraphicsPhysicalDeviceIdentity;
 
 enum class ExternalImageDeviceDomainAdmission
 {

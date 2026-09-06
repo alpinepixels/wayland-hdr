@@ -5,6 +5,8 @@
 
 #pragma once
 
+#include "rendering/GraphicsPhysicalDeviceIdentity.h"
+
 #include <cstdint>
 
 namespace KODI::VIDEO::LIBPLACEBO
@@ -17,17 +19,7 @@ enum class GraphicsBackendType
   OPENGL,
 };
 
-/*!\brief Deliberately opaque physical-device identity.
- *
- * No stable physical-device identity is available for the initial OpenGL
- * provider. UNKNOWN is therefore explicit and must not be replaced with an
- * inferred GL/EGL handle. A later backend may extend this value type only when
- * it can publish a stable externally-owned device identity.
- */
-enum class GraphicsPhysicalDeviceIdentity
-{
-  UNKNOWN,
-};
+using GraphicsPhysicalDeviceIdentity = KODI::RENDERING::GraphicsPhysicalDeviceIdentity;
 
 /*!\brief Exact backend-neutral identity for one graphics execution lifetime. */
 struct GraphicsExecutionContextIdentity

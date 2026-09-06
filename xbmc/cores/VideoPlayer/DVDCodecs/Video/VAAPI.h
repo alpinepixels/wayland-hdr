@@ -8,6 +8,8 @@
 
 #pragma once
 
+#include "rendering/GraphicsPhysicalDeviceIdentity.h"
+
 #include "DVDVideoCodec.h"
 #include "cores/VideoPlayer/Buffers/VideoBuffer.h"
 #include "cores/VideoSettings.h"
@@ -282,10 +284,10 @@ public:
 
   bool valid = false;
   VADisplay vadsp;
-  // Opaque decoder-side render-node identity copied while the VA context is
-  // still authoritative. Zero means the display did not provide exact
-  // render-node evidence and external import must fail closed.
-  uint64_t renderNodeDeviceIdentity{};
+  // Decoder-side render-node identity copied while the VA context is still
+  // authoritative. UNKNOWN means the display did not provide exact render-node
+  // evidence and external import must fail closed.
+  KODI::RENDERING::GraphicsPhysicalDeviceIdentity renderNodeDeviceIdentity;
 };
 
 //-----------------------------------------------------------------------------
@@ -433,7 +435,8 @@ public:
   static bool EnsureContext(CVAAPIContext **ctx, CDecoder *decoder);
   void Release(CDecoder *decoder);
   VADisplay GetDisplay();
-  [[nodiscard]] uint64_t GetRenderNodeDeviceIdentity() const;
+  [[nodiscard]] KODI::RENDERING::GraphicsPhysicalDeviceIdentity
+  GetRenderNodeDeviceIdentity() const;
   bool SupportsProfile(VAProfile profile);
   VAConfigAttrib GetAttrib(VAProfile profile);
   VAConfigID CreateConfig(VAProfile profile, VAConfigAttrib attrib);

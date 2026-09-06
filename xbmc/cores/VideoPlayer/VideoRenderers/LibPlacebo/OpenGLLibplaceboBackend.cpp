@@ -94,11 +94,9 @@ ExternalImageDeviceDomainIdentity DefaultOpenGLImportDeviceDomain(EGLDisplay dis
 
   // The render-node major/minor pair is a stable kernel device identity for
   // this process lifetime. The path and EGLDevice pointer stay backend-private.
-  const uint64_t majorValue = static_cast<uint64_t>(major(nodeStat.st_rdev));
-  const uint64_t minorValue = static_cast<uint64_t>(minor(nodeStat.st_rdev));
-  if (majorValue > UINT32_MAX || minorValue > UINT32_MAX)
-    return {};
-  return {((majorValue + 1U) << 32U) | (minorValue + 1U)};
+  return GraphicsPhysicalDeviceIdentity::FromDrmDeviceNumbers(
+      static_cast<uint64_t>(major(nodeStat.st_rdev)),
+      static_cast<uint64_t>(minor(nodeStat.st_rdev)));
 }
 
 COpenGLLibplaceboBackend::COpenGLLibplaceboBackend(OpenGLLibplaceboContext context,
@@ -179,7 +177,7 @@ LibplaceboBackendSnapshot COpenGLLibplaceboBackend::Snapshot() const
   return {
       m_log,
       m_gpu,
-      {GraphicsBackendType::OPENGL, GraphicsPhysicalDeviceIdentity::UNKNOWN, m_context.generation},
+      {GraphicsBackendType::OPENGL, m_importDeviceDomain, m_context.generation},
       capabilities,
       true,
       {LibplaceboExecutionDomainKind::CONTEXT_AFFINE, m_context.generation}};

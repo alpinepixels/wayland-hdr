@@ -166,7 +166,7 @@ void CVAAPIContext::SetValidDRMVaDisplayFromRenderNode(const std::string& render
 
     CLog::Log(LOGINFO,
               "VAAPI - decoder VADisplay created from DRM render node '{}' identity={}",
-              name, GetRenderNodeDeviceIdentity());
+              name, GetRenderNodeDeviceIdentity().value);
     return true;
   };
 
@@ -325,20 +325,18 @@ VADisplay CVAAPIContext::GetDisplay()
   return m_display;
 }
 
-uint64_t CVAAPIContext::GetRenderNodeDeviceIdentity() const
+KODI::RENDERING::GraphicsPhysicalDeviceIdentity CVAAPIContext::GetRenderNodeDeviceIdentity() const
 {
   if (m_renderNodeFD < 0)
-    return 0;
+    return {};
 
   struct stat nodeStat{};
   if (fstat(m_renderNodeFD, &nodeStat) != 0 || !S_ISCHR(nodeStat.st_mode))
-    return 0;
+    return {};
 
-  const uint64_t majorValue = static_cast<uint64_t>(major(nodeStat.st_rdev));
-  const uint64_t minorValue = static_cast<uint64_t>(minor(nodeStat.st_rdev));
-  if (majorValue > UINT32_MAX || minorValue > UINT32_MAX)
-    return 0;
-  return ((majorValue + 1U) << 32U) | (minorValue + 1U);
+  return KODI::RENDERING::GraphicsPhysicalDeviceIdentity::FromDrmDeviceNumbers(
+      static_cast<uint64_t>(major(nodeStat.st_rdev)),
+      static_cast<uint64_t>(minor(nodeStat.st_rdev)));
 }
 
 bool CVAAPIContext::IsValidDecoder(CDecoder *decoder)
@@ -2508,7 +2506,8 @@ CVaapiRenderPicture* COutput::ProcessPicture(CVaapiProcessedPicture &pic)
     retPic->procPic = pic;
     retPic->vadsp = m_config.dpy;
     retPic->renderNodeDeviceIdentity =
-        m_config.context ? m_config.context->GetRenderNodeDeviceIdentity() : 0;
+        m_config.context ? m_config.context->GetRenderNodeDeviceIdentity()
+                         : KODI::RENDERING::GraphicsPhysicalDeviceIdentity{};
     if (!retPic->QualifySourceLayoutForSurface())
     {
       CLog::Log(LOGDEBUG, LOGVIDEO,
