@@ -215,6 +215,14 @@ CWinSystemWaylandEGLContextGL::GetModernGuiPreparationRequest() const
   return m_modernGuiPreparation;
 }
 
+std::optional<KODI::VIDEO::GuiSemanticState>
+CWinSystemWaylandEGLContextGL::GetModernGuiSemanticState() const
+{
+  if (!m_activeModernGuiResource)
+    return std::nullopt;
+  return m_activeModernGuiResource->semantics;
+}
+
 bool CWinSystemWaylandEGLContextGL::CreateContext()
 {
   const EGLint glMajor = 3;
@@ -881,6 +889,7 @@ void CWinSystemWaylandEGLContextGL::SynchronizeModernGuiActivation()
   }
   m_activeModernGuiResource = std::move(m_candidateModernGuiResource);
   m_candidateModernGuiResource.reset();
+  m_activeModernGuiResource->semantics = {};
   CLog::Log(LOGDEBUG, "WAYLAND-GUI-COMPOSITE state=ACTIVE resource={}",
             activeIdentity.generation);
 }
@@ -1039,12 +1048,23 @@ bool CWinSystemWaylandEGLContextGL::BeginModernGuiComposite(
       !KODI::VIDEO::HasSameGuiCompositeContract(m_activeModernGuiResource->request.contract,
                                                 request.contract))
   {
+    if (m_activeModernGuiResource)
+    {
+      m_activeModernGuiResource->semantics.renderExecution = {};
+      // The modern request establishes the semantic requirement before
+      // physical admission is known. A blocked frame is therefore still
+      // REQUIRED; BLOCKED is published separately by BeginGuiComposite.
+      m_activeModernGuiResource->semantics.composition =
+          KODI::VIDEO::GuiCompositionRequirement::REQUIRED;
+    }
     m_modernGuiRendering = false;
     return false;
   }
 
   auto& active = *m_activeModernGuiResource;
   active.guiWillRender = guiWillRender;
+  active.semantics.renderExecution = {};
+  active.semantics.composition = KODI::VIDEO::GuiCompositionRequirement::REQUIRED;
   m_modernGuiRendering = true;
   if (!guiWillRender)
     return true;
@@ -1061,8 +1081,20 @@ bool CWinSystemWaylandEGLContextGL::BeginModernGuiComposite(
     glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
     glClear(GL_COLOR_BUFFER_BIT);
     active.clean = true;
+    active.semantics.content = KODI::VIDEO::GuiContentKind::TRANSPARENT;
   }
   return true;
+}
+
+void CWinSystemWaylandEGLContextGL::ObserveGuiRenderExecution(bool executed)
+{
+  if (!m_modernGuiRendering || !m_activeModernGuiResource || !executed)
+    return;
+
+  auto& semantics = m_activeModernGuiResource->semantics;
+  semantics.renderExecution.executed = true;
+  if (GetGUIElementCount() > 0)
+    semantics.content = KODI::VIDEO::GuiContentKind::VALID;
 }
 
 void CWinSystemWaylandEGLContextGL::EndModernGuiComposite()

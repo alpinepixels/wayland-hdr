@@ -924,24 +924,28 @@ void CApplication::Render()
   // stale GUI semantics to the new output, so wait for the exact resource.
   const bool renderGui = guiWillRender &&
                          guiCompositeDisposition != GuiCompositeRenderDisposition::BLOCKED;
+  bool guiRenderExecuted = false;
 
   if (renderGui)
   {
     if (CServiceBroker::GetWinSystem()->GetGfxContext().GetStereoMode() != RenderStereoMode::OFF)
     {
       CServiceBroker::GetWinSystem()->GetGfxContext().SetStereoView(RenderStereoView::LEFT);
-      hasRendered |= CServiceBroker::GetGUI()->GetWindowManager().Render();
+      guiRenderExecuted |= CServiceBroker::GetGUI()->GetWindowManager().Render();
+      hasRendered |= guiRenderExecuted;
 
       if (CServiceBroker::GetWinSystem()->GetGfxContext().GetStereoMode() != RenderStereoMode::MONO)
       {
         CServiceBroker::GetWinSystem()->GetGfxContext().SetStereoView(RenderStereoView::RIGHT);
-        hasRendered |= CServiceBroker::GetGUI()->GetWindowManager().Render();
+        guiRenderExecuted |= CServiceBroker::GetGUI()->GetWindowManager().Render();
+        hasRendered |= guiRenderExecuted;
       }
       CServiceBroker::GetWinSystem()->GetGfxContext().SetStereoView(RenderStereoView::OFF);
     }
     else
     {
-      hasRendered |= CServiceBroker::GetGUI()->GetWindowManager().Render();
+      guiRenderExecuted |= CServiceBroker::GetGUI()->GetWindowManager().Render();
+      hasRendered |= guiRenderExecuted;
     }
     // execute post rendering actions (finalize window closing)
     CServiceBroker::GetGUI()->GetWindowManager().AfterRender();
@@ -951,6 +955,7 @@ void CApplication::Render()
 
   if (compositing)
 {
+    CServiceBroker::GetWinSystem()->ObserveGuiRenderExecution(guiRenderExecuted);
     CServiceBroker::GetWinSystem()->EndGuiComposite();
 }
   // render video layer

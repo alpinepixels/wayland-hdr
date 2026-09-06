@@ -63,6 +63,27 @@ public:
     return system.m_activeModernGuiResource->identity.generation;
   }
 
+  static std::optional<KODI::VIDEO::GuiSemanticState> SemanticState(const WinSystem& system)
+  {
+    return system.GetModernGuiSemanticState();
+  }
+
+  static void ObserveRenderExecution(WinSystem& system, bool executed)
+  {
+    system.ObserveGuiRenderExecution(executed);
+  }
+
+  static void SetContent(WinSystem& system, KODI::VIDEO::GuiContentKind content)
+  {
+    ASSERT_TRUE(system.m_activeModernGuiResource);
+    system.m_activeModernGuiResource->semantics.content = content;
+  }
+
+  static void SetGuiElementCount(WinSystem& system, unsigned int count)
+  {
+    system.m_GUIElementCount = count;
+  }
+
   static std::optional<uint64_t> CandidateGeneration(const WinSystem& system)
   {
     if (!system.m_candidateModernGuiResource)
@@ -226,6 +247,75 @@ void Activate(Fixture& fixture, const GuiCompositePreparationRequest& request)
   ASSERT_EQ(fixture.participant.Commit(lease, request.authorization),
             GuiCompositeParticipantStatus::COMMITTED);
   CTestWaylandGuiCompositeGlLifecycleAccess::Synchronize(fixture.system);
+}
+
+TEST(TestWaylandGuiCompositeGlLifecycle,
+     SemanticStateFollowsActiveResourceAndObservesIndependentFrameFacts)
+{
+  Fixture fixture;
+  const auto request = Request(1);
+  Activate(fixture, request);
+
+  auto semantics = CTestWaylandGuiCompositeGlLifecycleAccess::SemanticState(fixture.system);
+  ASSERT_TRUE(semantics);
+  EXPECT_EQ(semantics->content, GuiContentKind::UNDEFINED);
+  EXPECT_FALSE(semantics->renderExecution.executed);
+
+  EXPECT_TRUE(CTestWaylandGuiCompositeGlLifecycleAccess::Begin(fixture.system, request));
+  semantics = CTestWaylandGuiCompositeGlLifecycleAccess::SemanticState(fixture.system);
+  ASSERT_TRUE(semantics);
+  EXPECT_EQ(semantics->content, GuiContentKind::UNDEFINED);
+  EXPECT_FALSE(semantics->renderExecution.executed);
+  EXPECT_EQ(semantics->composition, GuiCompositionRequirement::REQUIRED);
+
+  CTestWaylandGuiCompositeGlLifecycleAccess::SetContent(fixture.system,
+                                                         GuiContentKind::VALID);
+  CTestWaylandGuiCompositeGlLifecycleAccess::SetGuiElementCount(fixture.system, 0);
+  CTestWaylandGuiCompositeGlLifecycleAccess::ObserveRenderExecution(fixture.system, true);
+  semantics = CTestWaylandGuiCompositeGlLifecycleAccess::SemanticState(fixture.system);
+  ASSERT_TRUE(semantics);
+  EXPECT_TRUE(semantics->renderExecution.executed);
+  EXPECT_EQ(semantics->content, GuiContentKind::VALID);
+
+  EXPECT_TRUE(CTestWaylandGuiCompositeGlLifecycleAccess::Begin(fixture.system, request));
+  semantics = CTestWaylandGuiCompositeGlLifecycleAccess::SemanticState(fixture.system);
+  ASSERT_TRUE(semantics);
+  EXPECT_FALSE(semantics->renderExecution.executed);
+  EXPECT_EQ(semantics->content, GuiContentKind::VALID);
+
+  CTestWaylandGuiCompositeGlLifecycleAccess::SetGuiElementCount(fixture.system, 1);
+  CTestWaylandGuiCompositeGlLifecycleAccess::ObserveRenderExecution(fixture.system, true);
+  semantics = CTestWaylandGuiCompositeGlLifecycleAccess::SemanticState(fixture.system);
+  ASSERT_TRUE(semantics);
+  EXPECT_TRUE(semantics->renderExecution.executed);
+  EXPECT_EQ(semantics->content, GuiContentKind::VALID);
+}
+
+TEST(TestWaylandGuiCompositeGlLifecycle, NewActiveResourceStartsWithUndefinedContent)
+{
+  Fixture fixture;
+  const auto first = Request(1);
+  Activate(fixture, first);
+  CTestWaylandGuiCompositeGlLifecycleAccess::SetContent(fixture.system,
+                                                         GuiContentKind::VALID);
+
+  const auto successor = Request(2, 204.0F);
+  ASSERT_EQ(fixture.participant.Request(successor), GuiCompositeParticipantStatus::ACCEPTED);
+  CTestWaylandGuiCompositeGlLifecycleAccess::SetReadyBuild(fixture.system, fixture.cleanupCount);
+  ASSERT_TRUE(CTestWaylandGuiCompositeGlLifecycleAccess::Prepare(fixture.system, successor));
+  const auto ready = fixture.participant.GetSnapshot().ready;
+  ASSERT_TRUE(ready);
+  GuiCompositePromotionLease lease;
+  ASSERT_EQ(fixture.participant.QualifyPromotion(*ready, successor.authorization, lease),
+            GuiCompositeParticipantStatus::QUALIFIED);
+  ASSERT_EQ(fixture.participant.Commit(lease, successor.authorization),
+            GuiCompositeParticipantStatus::COMMITTED);
+  CTestWaylandGuiCompositeGlLifecycleAccess::Synchronize(fixture.system);
+
+  const auto semantics = CTestWaylandGuiCompositeGlLifecycleAccess::SemanticState(fixture.system);
+  ASSERT_TRUE(semantics);
+  EXPECT_EQ(semantics->content, GuiContentKind::UNDEFINED);
+  EXPECT_FALSE(semantics->renderExecution.executed);
 }
 
 TEST(TestWaylandGuiCompositeGlLifecycle,
@@ -597,6 +687,11 @@ TEST(TestWaylandGuiCompositeGlLifecycle, IncompatibleActiveResourceBlocksUntilRe
             GuiCompositeRenderDisposition::BLOCKED);
   EXPECT_EQ(CTestWaylandGuiCompositeGlLifecycleAccess::ActiveGeneration(fixture.system), 1U);
   EXPECT_EQ(CTestWaylandGuiCompositeGlLifecycleAccess::CandidateGeneration(fixture.system), 2U);
+  const auto semantics = CTestWaylandGuiCompositeGlLifecycleAccess::SemanticState(fixture.system);
+  ASSERT_TRUE(semantics);
+  EXPECT_EQ(semantics->composition, GuiCompositionRequirement::REQUIRED);
+  EXPECT_EQ(fixture.system.GetGuiCompositeRenderDisposition(),
+            GuiCompositeRenderDisposition::BLOCKED);
 
   const auto ready = fixture.participant.GetSnapshot().ready;
   ASSERT_TRUE(ready);

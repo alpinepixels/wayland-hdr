@@ -426,6 +426,9 @@ public:
   }
   virtual void EndGuiComposite() {}
   virtual void CompositeGui() {}
+  // Observational GUI frame fact. Implementations must not use it to alter
+  // existing rendering policy during semantic-model migration.
+  virtual void ObserveGuiRenderExecution(bool /*executed*/) {}
 
   // True when GUI is rendered to an FBO that is then color-transformed
   // (sRGB -> PQ/HLG) and composited against HDR video in that non-linear

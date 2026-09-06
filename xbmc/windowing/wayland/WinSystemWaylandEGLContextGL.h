@@ -84,6 +84,7 @@ public:
   GuiCompositeRenderDisposition BeginGuiComposite(bool guiWillRender) override;
   void EndGuiComposite() override;
   void CompositeGui() override;
+  void ObserveGuiRenderExecution(bool executed) override;
   [[nodiscard]] GuiCompositeRenderDisposition GetGuiCompositeRenderDisposition() const
   {
     return m_guiCompositeRenderDisposition.load(std::memory_order_acquire);
@@ -170,6 +171,7 @@ protected:
      int height{0};
      bool clean{false};
      bool guiWillRender{true};
+     KODI::VIDEO::GuiSemanticState semantics;
      std::function<void()> cleanupObserver;
    };
 
@@ -224,6 +226,8 @@ protected:
        const KODI::VIDEO::GuiCompositePreparationRequest& request,
        bool guiWillRender);
    void EndModernGuiComposite();
+   [[nodiscard]] std::optional<KODI::VIDEO::GuiSemanticState>
+   GetModernGuiSemanticState() const;
    void InitializeDefaultFramebufferOpaque(CSizeInt attachedBuffer, bool hdr);
    [[nodiscard]] static HdrSurfaceIsolationGeometry GetHdrSurfaceIsolationGeometry(
        CSizeInt logicalSurface, CSizeInt attachedBuffer);
