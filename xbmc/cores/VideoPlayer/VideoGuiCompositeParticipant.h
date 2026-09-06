@@ -58,6 +58,186 @@ struct GuiCompositeResourceIdentity
   auto operator<=>(const GuiCompositeResourceIdentity&) const = default;
 };
 
+enum class GuiRenderPassLoadOperation
+{
+  CLEAR,
+  LOAD,
+  DONT_CARE,
+};
+
+struct GuiRenderPassClearValue
+{
+  float red{0.0F};
+  float green{0.0F};
+  float blue{0.0F};
+  float alpha{0.0F};
+
+  [[nodiscard]] bool IsValid() const
+  {
+    return std::isfinite(red) && std::isfinite(green) && std::isfinite(blue) &&
+           std::isfinite(alpha);
+  }
+};
+
+// Rectangles are half-open physical target coordinates. Keeping the set as
+// rectangles preserves disjoint coverage; its bounding box is not authority.
+struct GuiRenderRegion
+{
+  std::vector<CRectInt> rectangles;
+
+  [[nodiscard]] bool IsEmpty() const { return rectangles.empty(); }
+
+  [[nodiscard]] bool IsValidFor(CSizeInt extent) const
+  {
+    return extent.Width() > 0 && extent.Height() > 0 &&
+           std::all_of(rectangles.begin(), rectangles.end(), [extent](const auto& rectangle)
+           {
+             return rectangle.x1 >= 0 && rectangle.y1 >= 0 && rectangle.x2 <= extent.Width() &&
+                    rectangle.y2 <= extent.Height() && rectangle.x1 < rectangle.x2 &&
+                    rectangle.y1 < rectangle.y2;
+           });
+  }
+
+  [[nodiscard]] bool Covers(const GuiRenderRegion& required) const
+  {
+    std::vector<CRectInt> uncovered = required.rectangles;
+    for (const auto& valid : rectangles)
+    {
+      std::vector<CRectInt> remaining;
+      for (auto& region : uncovered)
+      {
+        auto fragments = region.SubtractRect(valid);
+        remaining.insert(remaining.end(), fragments.begin(), fragments.end());
+      }
+      uncovered = std::move(remaining);
+      if (uncovered.empty())
+        return true;
+    }
+    return uncovered.empty();
+  }
+
+  [[nodiscard]] static GuiRenderRegion FullExtent(CSizeInt extent)
+  {
+    return {{{0, 0, extent.Width(), extent.Height()}}};
+  }
+};
+
+// This is a request for a GUI pass, not permission to execute it. In
+// particular, LOAD remains subject to future preservation qualification.
+struct GuiRenderPassRequest
+{
+  GuiCompositeResourceIdentity target;
+  CSizeInt physicalExtent;
+  GuiContentKind initialContent{GuiContentKind::UNDEFINED};
+  GuiRenderPassLoadOperation loadOperation{GuiRenderPassLoadOperation::CLEAR};
+  GuiRenderPassClearValue clearValue;
+  GuiRenderRegion renderRegion;
+
+  // G2a models a full-extent pass. A partial render region and prior-content
+  // validity region require the G3 preservation contract.
+  [[nodiscard]] bool IsWellFormed() const
+  {
+    if (!target.IsValid() || !renderRegion.IsValidFor(physicalExtent))
+      return false;
+
+    switch (loadOperation)
+    {
+      case GuiRenderPassLoadOperation::CLEAR:
+        return clearValue.IsValid();
+      case GuiRenderPassLoadOperation::LOAD:
+      case GuiRenderPassLoadOperation::DONT_CARE:
+        return true;
+    }
+
+    return false;
+  }
+};
+
+struct GuiContentValidity
+{
+  GuiCompositeResourceIdentity resource;
+  GuiContentKind content{GuiContentKind::UNDEFINED};
+  GuiRenderRegion validRegion;
+};
+
+// A short-lived observation supplied by the existing resource owner. It is
+// deliberately not a second lifetime or ownership authority.
+struct GuiRenderPassTargetObservation
+{
+  GuiCompositeResourceIdentity resource;
+  CSizeInt physicalExtent;
+  bool available{false};
+};
+
+enum class GuiRenderPassQualificationResult
+{
+  QUALIFIED,
+  MALFORMED_REQUEST,
+  TARGET_IDENTITY_MISMATCH,
+  TARGET_UNAVAILABLE,
+  EXTENT_MISMATCH,
+  PRIOR_CONTENT_UNDEFINED,
+  VALID_REGION_INCOMPLETE,
+  RENDER_REGION_INVALID,
+};
+
+[[nodiscard]] inline GuiRenderPassQualificationResult QualifyGuiRenderPass(
+    const GuiRenderPassRequest& request,
+    const GuiRenderPassTargetObservation& target,
+    const GuiContentValidity& priorValidity)
+{
+  if (!request.target.IsValid() || request.physicalExtent.Width() <= 0 ||
+      request.physicalExtent.Height() <= 0)
+    return GuiRenderPassQualificationResult::MALFORMED_REQUEST;
+  if (!request.renderRegion.IsValidFor(request.physicalExtent))
+    return GuiRenderPassQualificationResult::RENDER_REGION_INVALID;
+  if (!request.IsWellFormed())
+    return GuiRenderPassQualificationResult::MALFORMED_REQUEST;
+  if (!target.available)
+    return GuiRenderPassQualificationResult::TARGET_UNAVAILABLE;
+  if (request.target != target.resource)
+    return GuiRenderPassQualificationResult::TARGET_IDENTITY_MISMATCH;
+  if (request.physicalExtent != target.physicalExtent)
+    return GuiRenderPassQualificationResult::EXTENT_MISMATCH;
+
+  switch (request.loadOperation)
+  {
+    case GuiRenderPassLoadOperation::CLEAR:
+      return GuiRenderPassQualificationResult::QUALIFIED;
+    case GuiRenderPassLoadOperation::LOAD:
+    {
+      if (priorValidity.resource != request.target)
+        return GuiRenderPassQualificationResult::TARGET_IDENTITY_MISMATCH;
+      if (priorValidity.content == GuiContentKind::UNDEFINED)
+        return GuiRenderPassQualificationResult::PRIOR_CONTENT_UNDEFINED;
+      if (!priorValidity.validRegion.IsValidFor(request.physicalExtent))
+        return GuiRenderPassQualificationResult::VALID_REGION_INCOMPLETE;
+      GuiRenderRegion untouched = GuiRenderRegion::FullExtent(request.physicalExtent);
+      for (const auto& rewritten : request.renderRegion.rectangles)
+      {
+        std::vector<CRectInt> remaining;
+        for (auto& region : untouched.rectangles)
+        {
+          auto fragments = region.SubtractRect(rewritten);
+          remaining.insert(remaining.end(), fragments.begin(), fragments.end());
+        }
+        untouched.rectangles = std::move(remaining);
+      }
+      // The untouched set is the complement of renderRegion. Only that set
+      // needs prior coverage; no bounding-box expansion is permitted.
+      if (!priorValidity.validRegion.Covers(untouched))
+        return GuiRenderPassQualificationResult::VALID_REGION_INCOMPLETE;
+      return GuiRenderPassQualificationResult::QUALIFIED;
+    }
+    case GuiRenderPassLoadOperation::DONT_CARE:
+      return request.renderRegion.Covers(GuiRenderRegion::FullExtent(request.physicalExtent))
+                 ? GuiRenderPassQualificationResult::QUALIFIED
+                 : GuiRenderPassQualificationResult::VALID_REGION_INCOMPLETE;
+  }
+
+  return GuiRenderPassQualificationResult::MALFORMED_REQUEST;
+}
+
 enum class GuiCompositeBackendPreparationResult
 {
   READY,

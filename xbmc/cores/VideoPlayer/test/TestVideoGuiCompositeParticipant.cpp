@@ -6,6 +6,8 @@
 #include "cores/VideoPlayer/VideoGuiCompositeParticipant.h"
 
 #include <gtest/gtest.h>
+#include <limits>
+#include <utility>
 
 using namespace KODI::VIDEO;
 
@@ -59,6 +61,18 @@ GuiCompositePreparationRequest RequestWithGuiFacts(uint64_t sequence,
   const auto environment = Environment(1, 1, range, referenceWhite);
   return {Authorization(sequence), environment,
           {GuiCompositeEncoding::SDR_IN_PQ, *environment.guiReferenceWhiteNits, *environment.range}};
+}
+
+GuiRenderPassTargetObservation Target(uint64_t generation, CSizeInt extent, bool available = true)
+{
+  return {{generation}, extent, available};
+}
+
+GuiContentValidity Validity(uint64_t generation,
+                            GuiContentKind content,
+                            std::vector<CRectInt> regions)
+{
+  return {{generation}, content, {std::move(regions)}};
 }
 
 GuiCompositeParticipantCandidate Candidate(const GuiCompositePreparationRequest& request,
@@ -132,6 +146,189 @@ TEST(TestVideoGuiCompositeParticipant, GuiContentDoesNotEncodeParticipantOwnersh
   const auto enumValue = static_cast<int>(state.content);
   EXPECT_GE(enumValue, static_cast<int>(GuiContentKind::UNDEFINED));
   EXPECT_LE(enumValue, static_cast<int>(GuiContentKind::VALID));
+}
+
+TEST(TestVideoGuiCompositeParticipant, GuiRenderPassClearRequestIsBackendNeutral)
+{
+  const GuiRenderPassRequest request{{17}, {3840, 2161}, GuiContentKind::UNDEFINED,
+                                     GuiRenderPassLoadOperation::CLEAR,
+                                     {0.0F, 0.0F, 0.0F, 0.0F},
+                                     GuiRenderRegion::FullExtent({3840, 2161})};
+
+  EXPECT_TRUE(request.IsWellFormed());
+  EXPECT_EQ(request.target.generation, 17U);
+  EXPECT_EQ(request.physicalExtent.Width(), 3840);
+  EXPECT_EQ(request.physicalExtent.Height(), 2161);
+  EXPECT_EQ(request.initialContent, GuiContentKind::UNDEFINED);
+  EXPECT_EQ(request.loadOperation, GuiRenderPassLoadOperation::CLEAR);
+  EXPECT_EQ(request.clearValue.alpha, 0.0F);
+}
+
+TEST(TestVideoGuiCompositeParticipant, GuiRenderPassLoadRequestIsNotPreservationQualification)
+{
+  const GuiRenderPassRequest request{{17}, {3840, 2161}, GuiContentKind::VALID,
+                                     GuiRenderPassLoadOperation::LOAD, {},
+                                     GuiRenderRegion::FullExtent({3840, 2161})};
+
+  EXPECT_TRUE(request.IsWellFormed());
+  EXPECT_EQ(request.initialContent, GuiContentKind::VALID);
+  EXPECT_EQ(request.loadOperation, GuiRenderPassLoadOperation::LOAD);
+}
+
+TEST(TestVideoGuiCompositeParticipant, GuiRenderPassDontCareDeclaresPriorContentIrrelevant)
+{
+  const GuiRenderPassRequest request{{17}, {3840, 2161}, GuiContentKind::VALID,
+                                     GuiRenderPassLoadOperation::DONT_CARE, {},
+                                     GuiRenderRegion::FullExtent({3840, 2161})};
+
+  EXPECT_TRUE(request.IsWellFormed());
+  EXPECT_EQ(request.loadOperation, GuiRenderPassLoadOperation::DONT_CARE);
+}
+
+TEST(TestVideoGuiCompositeParticipant, GuiRenderPassTargetGenerationIsExact)
+{
+  const GuiRenderPassRequest first{{17}, {64, 64}, GuiContentKind::UNDEFINED,
+                                   GuiRenderPassLoadOperation::CLEAR, {},
+                                   GuiRenderRegion::FullExtent({64, 64})};
+  const GuiRenderPassRequest successor{{18}, {64, 64}, GuiContentKind::UNDEFINED,
+                                       GuiRenderPassLoadOperation::CLEAR, {},
+                                       GuiRenderRegion::FullExtent({64, 64})};
+
+  EXPECT_TRUE(first.IsWellFormed());
+  EXPECT_TRUE(successor.IsWellFormed());
+  EXPECT_NE(first.target, successor.target);
+}
+
+TEST(TestVideoGuiCompositeParticipant, GuiRenderPassContentAndLoadOperationAreIndependent)
+{
+  GuiRenderPassRequest request{{17}, {64, 64}, GuiContentKind::UNDEFINED,
+                               GuiRenderPassLoadOperation::LOAD, {},
+                               GuiRenderRegion::FullExtent({64, 64})};
+  request.initialContent = GuiContentKind::VALID;
+  EXPECT_EQ(request.loadOperation, GuiRenderPassLoadOperation::LOAD);
+
+  request.loadOperation = GuiRenderPassLoadOperation::DONT_CARE;
+  EXPECT_EQ(request.initialContent, GuiContentKind::VALID);
+}
+
+TEST(TestVideoGuiCompositeParticipant, GuiRenderPassRequiresValidTargetExtentAndClearValue)
+{
+  GuiRenderPassRequest request{{}, {64, 64}, GuiContentKind::UNDEFINED,
+                              GuiRenderPassLoadOperation::CLEAR, {},
+                              GuiRenderRegion::FullExtent({64, 64})};
+  EXPECT_FALSE(request.IsWellFormed());
+
+  request.target = {17};
+  request.physicalExtent = {0, 64};
+  EXPECT_FALSE(request.IsWellFormed());
+
+  request.physicalExtent = {64, 64};
+  request.clearValue.red = std::numeric_limits<float>::quiet_NaN();
+  EXPECT_FALSE(request.IsWellFormed());
+}
+
+TEST(TestVideoGuiCompositeParticipant, GuiRenderPassQualifiesPartialLoadFromExactUntouchedCoverage)
+{
+  const CSizeInt extent{10, 10};
+  const GuiRenderPassRequest request{{42}, extent, GuiContentKind::VALID,
+                                     GuiRenderPassLoadOperation::LOAD, {}, {{{4, 0, 6, 10}}}};
+  const auto target = Target(42, extent);
+  const auto prior = Validity(42, GuiContentKind::VALID, {{0, 0, 4, 10}, {6, 0, 10, 10}});
+
+  EXPECT_EQ(QualifyGuiRenderPass(request, target, prior),
+            GuiRenderPassQualificationResult::QUALIFIED);
+}
+
+TEST(TestVideoGuiCompositeParticipant, GuiRenderPassRejectsMissingUntouchedPixel)
+{
+  const CSizeInt extent{10, 10};
+  const GuiRenderPassRequest request{{42}, extent, GuiContentKind::VALID,
+                                     GuiRenderPassLoadOperation::LOAD, {}, {{{4, 0, 6, 10}}}};
+  const auto prior = Validity(42, GuiContentKind::VALID, {{0, 0, 4, 9}, {6, 0, 10, 10}});
+
+  EXPECT_EQ(QualifyGuiRenderPass(request, Target(42, extent), prior),
+            GuiRenderPassQualificationResult::VALID_REGION_INCOMPLETE);
+}
+
+TEST(TestVideoGuiCompositeParticipant, GuiRenderPassUsesDisjointCoverageNotBoundingBox)
+{
+  const CSizeInt extent{10, 10};
+  const GuiRenderPassRequest request{
+      {42}, extent, GuiContentKind::VALID, GuiRenderPassLoadOperation::LOAD, {},
+      {{{0, 0, 10, 4}, {0, 6, 10, 10}}}};
+  const auto prior = Validity(42, GuiContentKind::VALID, {{0, 0, 4, 10}, {6, 0, 10, 10}});
+
+  EXPECT_EQ(QualifyGuiRenderPass(request, Target(42, extent), prior),
+            GuiRenderPassQualificationResult::VALID_REGION_INCOMPLETE);
+}
+
+TEST(TestVideoGuiCompositeParticipant, GuiRenderPassRejectsUndefinedPriorContent)
+{
+  const CSizeInt extent{10, 10};
+  const GuiRenderPassRequest request{{42}, extent, GuiContentKind::UNDEFINED,
+                                     GuiRenderPassLoadOperation::LOAD, {},
+                                     GuiRenderRegion::FullExtent(extent)};
+
+  EXPECT_EQ(QualifyGuiRenderPass(request, Target(42, extent),
+                                 Validity(42, GuiContentKind::UNDEFINED, {{0, 0, 10, 10}})),
+            GuiRenderPassQualificationResult::PRIOR_CONTENT_UNDEFINED);
+}
+
+TEST(TestVideoGuiCompositeParticipant, GuiRenderPassRejectsIdentityAndExtentMismatch)
+{
+  const CSizeInt extent{10, 10};
+  const GuiRenderPassRequest request{{42}, extent, GuiContentKind::VALID,
+                                     GuiRenderPassLoadOperation::LOAD, {},
+                                     GuiRenderRegion::FullExtent(extent)};
+  const auto prior = Validity(42, GuiContentKind::VALID, {{0, 0, 10, 10}});
+
+  EXPECT_EQ(QualifyGuiRenderPass(request, Target(43, extent), prior),
+            GuiRenderPassQualificationResult::TARGET_IDENTITY_MISMATCH);
+  EXPECT_EQ(QualifyGuiRenderPass(request, Target(42, {10, 11}), prior),
+            GuiRenderPassQualificationResult::EXTENT_MISMATCH);
+}
+
+TEST(TestVideoGuiCompositeParticipant, GuiRenderPassClearDoesNotRequirePriorValidity)
+{
+  const CSizeInt extent{3840, 2161};
+  const GuiRenderPassRequest request{{42}, extent, GuiContentKind::UNDEFINED,
+                                     GuiRenderPassLoadOperation::CLEAR,
+                                     {0.0F, 0.0F, 0.0F, 0.0F},
+                                     GuiRenderRegion::FullExtent(extent)};
+
+  EXPECT_EQ(QualifyGuiRenderPass(request, Target(42, extent), {}),
+            GuiRenderPassQualificationResult::QUALIFIED);
+}
+
+TEST(TestVideoGuiCompositeParticipant, GuiRenderPassRejectsInvalidRegionAndUnavailableTarget)
+{
+  const CSizeInt extent{10, 10};
+  const GuiRenderPassRequest invalid{{42}, extent, GuiContentKind::VALID,
+                                     GuiRenderPassLoadOperation::LOAD, {}, {{{0, 0, 11, 10}}}};
+  const auto prior = Validity(42, GuiContentKind::VALID, {{0, 0, 10, 10}});
+
+  EXPECT_EQ(QualifyGuiRenderPass(invalid, Target(42, extent), prior),
+            GuiRenderPassQualificationResult::RENDER_REGION_INVALID);
+  const auto partial = GuiRenderPassRequest{{42}, extent, GuiContentKind::VALID,
+                                             GuiRenderPassLoadOperation::LOAD, {},
+                                             GuiRenderRegion::FullExtent(extent)};
+  EXPECT_EQ(QualifyGuiRenderPass(partial, Target(42, extent, false), prior),
+            GuiRenderPassQualificationResult::TARGET_UNAVAILABLE);
+}
+
+TEST(TestVideoGuiCompositeParticipant, GuiRenderPassDontCareRequiresCompleteReconstruction)
+{
+  const CSizeInt extent{10, 10};
+  const GuiRenderPassRequest partial{{42}, extent, GuiContentKind::UNDEFINED,
+                                     GuiRenderPassLoadOperation::DONT_CARE, {}, {{{0, 0, 5, 10}}}};
+  const GuiRenderPassRequest full{{42}, extent, GuiContentKind::UNDEFINED,
+                                  GuiRenderPassLoadOperation::DONT_CARE, {},
+                                  GuiRenderRegion::FullExtent(extent)};
+
+  EXPECT_EQ(QualifyGuiRenderPass(partial, Target(42, extent), {}),
+            GuiRenderPassQualificationResult::VALID_REGION_INCOMPLETE);
+  EXPECT_EQ(QualifyGuiRenderPass(full, Target(42, extent), {}),
+            GuiRenderPassQualificationResult::QUALIFIED);
 }
 
 TEST(TestVideoGuiCompositeParticipant, PreparingRequestHasNoPhysicalResourceOrPromotionLease)
