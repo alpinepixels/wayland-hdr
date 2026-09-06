@@ -458,6 +458,17 @@ bool CDVDVideoCodecFFmpeg::ShouldForcePackedP7SoftwarePrimary(
          !hints.containerAssociation;
 }
 
+bool CDVDVideoCodecFFmpeg::IsPrimaryOnlyDecodeIntent(const CDVDStreamInfo& hints) noexcept
+{
+  return (hints.codecOptions & CODEC_PRIMARY_ONLY) != 0;
+}
+
+bool CDVDVideoCodecFFmpeg::AllowsPrimaryOnlyPicturePublication(
+    const CDVDStreamInfo& hints) noexcept
+{
+  return IsPrimaryOnlyDecodeIntent(hints);
+}
+
 CDVDVideoCodecFFmpeg::PackedP7SecondaryProductionDecision
 CDVDVideoCodecFFmpeg::ResolvePackedP7SecondaryProductionDecision(
     const KODI::VIDEO::VideoSourceColorState& source) noexcept
@@ -483,6 +494,7 @@ bool CDVDVideoCodecFFmpeg::Open(CDVDStreamInfo& hints, CDVDCodecOptions& options
   m_hints = hints;
   m_options = options;
   m_secondaryContributorProductionEnabled = false;
+  const bool primaryOnly = IsPrimaryOnlyDecodeIntent(hints);
   m_diagnosticP7SoftwarePrimary = ShouldForcePackedP7SoftwarePrimary(
       hints, std::getenv("KODI_STAGE5_DIAGNOSTIC_P7_SOFTWARE_PRIMARY") != nullptr);
   const bool forceSoftware = (hints.codecOptions & CODEC_FORCE_SOFTWARE) != 0 ||
@@ -647,7 +659,13 @@ bool CDVDVideoCodecFFmpeg::Open(CDVDStreamInfo& hints, CDVDCodecOptions& options
               hints.dovi.rpu_present_flag != 0,
               hints.containerAssociation ? "container-associated" : "not-container-associated");
 
-    if (hints.containerAssociation)
+    if (primaryOnly)
+    {
+      CLog::Log(LOGDEBUG,
+                "ENHANCED-CONTRIBUTOR qualification source=packed-profile-7 "
+                "outcome=primary-only reason=explicit-codec-intent");
+    }
+    else if (hints.containerAssociation)
     {
       CLog::Log(LOGDEBUG,
                 "ENHANCED-CONTRIBUTOR qualification source=profile-7 outcome=primary-only "
@@ -1845,9 +1863,9 @@ void CDVDVideoCodecFFmpeg::ConfigurePackedP7InputAdmissionCapacity() noexcept
   m_packedP7InputAdmissions.SetMaximumDepth(
       std::max(codecInputLead, hardwareDecodedLead));
 
-  // The secondary mailbox is derived from the current packed-input lead.
-  // Hardware-primary selection may change that lead after initial Profile-7
-  // setup, so update dependent flow-control capacity in the same operation.
+  // The secondary mailbox follows the software codec input lead and secondary
+  // decoder output lead. Hardware-primary headroom belongs only to packed-AU
+  // admission capacity.
   ConfigureSecondaryContributorMailboxCapacity();
 }
 
@@ -2062,8 +2080,11 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::ReleaseCompletedPendingPrimary(
 CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::FinalizePictureForOutput(
     VideoPicture* picture)
 {
-  if (!picture || !picture->sourceContributorIdentity.IsValid())
+  if (!picture)
     return VC_ERROR;
+
+  if (!picture->sourceContributorIdentity.IsValid())
+    return AllowsPrimaryOnlyPicturePublication(m_hints) ? VC_PICTURE : VC_ERROR;
 
   const bool requiresExactEnhancement = RequiresExactEnhancementContributor(*picture);
   const auto recoveryFact =
@@ -2235,12 +2256,7 @@ bool CDVDVideoCodecFFmpeg::GetPictureCommon(VideoPicture* pVideoPicture)
         m_pFrame->linesize[2]);
   }
 
-  const bool residualFel =
-      sourceColorState.classification == KODI::VIDEO::VideoSourceClassification::DOLBY_VISION_PROFILE_7 &&
-      sourceColorState.dolbyVision &&
-      sourceColorState.dolbyVision->residualRequirement ==
-          KODI::VIDEO::DolbyVisionResidualRequirement::REQUIRED;
-  if (residualFel)
+  if (RequiresExactEnhancementContributor(*pVideoPicture))
   {
     const bool exactAssociation =
         m_secondaryContributorMailbox && m_secondaryContributorMailbox->HasExact(contributor);

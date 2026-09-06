@@ -51,6 +51,35 @@ TEST(TestFFmpegVideoPacket, PackedProfile7SoftwarePrimaryProbeIsExplicitAndProfi
   EXPECT_FALSE(CDVDVideoCodecFFmpeg::ShouldForcePackedP7SoftwarePrimary(nonHevc, true));
 }
 
+TEST(TestFFmpegVideoPacket, PrimaryOnlyDecodeIntentIsExplicitAndDoesNotUseIdentityHeuristics)
+{
+  CDVDStreamInfo profile7;
+  profile7.codec = AV_CODEC_ID_HEVC;
+  profile7.dovi.dv_profile = 7;
+
+  EXPECT_NE(CODEC_PRIMARY_ONLY, CODEC_FORCE_SOFTWARE);
+  EXPECT_NE(CODEC_PRIMARY_ONLY, CODEC_ALLOW_FALLBACK);
+  EXPECT_FALSE(CDVDVideoCodecFFmpeg::IsPrimaryOnlyDecodeIntent(profile7));
+
+  profile7.codecOptions = CODEC_PRIMARY_ONLY;
+  EXPECT_TRUE(CDVDVideoCodecFFmpeg::IsPrimaryOnlyDecodeIntent(profile7));
+
+  CDVDStreamInfo nonProfile7{profile7};
+  nonProfile7.codec = AV_CODEC_ID_HEVC;
+  nonProfile7.dovi.dv_profile = 8;
+  EXPECT_TRUE(CDVDVideoCodecFFmpeg::IsPrimaryOnlyDecodeIntent(nonProfile7));
+}
+
+TEST(TestFFmpegVideoPacket, PrimaryOnlyIntentAllowsPictureWithoutPresentationIdentity)
+{
+  CDVDStreamInfo normal;
+  EXPECT_FALSE(CDVDVideoCodecFFmpeg::AllowsPrimaryOnlyPicturePublication(normal));
+
+  CDVDStreamInfo primaryOnly;
+  primaryOnly.codecOptions = CODEC_PRIMARY_ONLY;
+  EXPECT_TRUE(CDVDVideoCodecFFmpeg::AllowsPrimaryOnlyPicturePublication(primaryOnly));
+}
+
 TEST(TestFFmpegVideoPacket, PackedProfile7ResidualRequiredEnablesExactEnhancementConsumer)
 {
   KODI::VIDEO::VideoSourceColorState source;

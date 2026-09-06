@@ -56,6 +56,9 @@ public:
   [[nodiscard]] static bool ShouldForcePackedP7SoftwarePrimary(
       const CDVDStreamInfo& hints,
       bool diagnosticEnabled) noexcept;
+  [[nodiscard]] static bool IsPrimaryOnlyDecodeIntent(const CDVDStreamInfo& hints) noexcept;
+  [[nodiscard]] static bool AllowsPrimaryOnlyPicturePublication(
+      const CDVDStreamInfo& hints) noexcept;
   [[nodiscard]] static PackedP7SecondaryProductionDecision
   ResolvePackedP7SecondaryProductionDecision(
       const KODI::VIDEO::VideoSourceColorState& source) noexcept;

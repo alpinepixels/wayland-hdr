@@ -20,6 +20,7 @@ extern "C"
 
 #define CODEC_FORCE_SOFTWARE 0x01
 #define CODEC_ALLOW_FALLBACK 0x02
+#define CODEC_PRIMARY_ONLY 0x04
 
 class CDemuxStream;
 struct DemuxCryptoSession;
