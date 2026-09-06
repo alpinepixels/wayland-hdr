@@ -21,6 +21,7 @@ struct LibplaceboRendererCapabilityApi
 [[nodiscard]] std::optional<RendererCapabilitySnapshot> BuildRendererCapabilitySnapshot(
     pl_gpu gpu,
     RendererCapabilityGeneration generation,
+    RendererBackendIdentity backend,
     const LibplaceboPeakDetectionApi& peakDetectionApi = {},
     const LibplaceboRendererCapabilityApi& api = {});
 

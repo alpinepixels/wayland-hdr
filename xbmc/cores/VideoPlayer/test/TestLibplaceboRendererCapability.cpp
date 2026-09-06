@@ -43,14 +43,14 @@ pl_gpu MakeGpu(struct pl_gpu_t& gpu, size_t maxSsboSize = 1)
 
 TEST(TestLibplaceboRendererCapability, NullGpuIsUnavailable)
 {
-  EXPECT_FALSE(BuildRendererCapabilitySnapshot(nullptr, {1}));
+  EXPECT_FALSE(BuildRendererCapabilitySnapshot(nullptr, {1}, RendererBackendIdentity::OPENGL));
 }
 
 TEST(TestLibplaceboRendererCapability, FailedGpuIsUnavailable)
 {
   struct pl_gpu_t gpu{};
   const auto result = BuildRendererCapabilitySnapshot(
-      MakeGpu(gpu), {1}, {}, {GpuIsFailed});
+      MakeGpu(gpu), {1}, RendererBackendIdentity::OPENGL, {}, {GpuIsFailed});
   EXPECT_FALSE(result);
 }
 
@@ -59,7 +59,7 @@ TEST(TestLibplaceboRendererCapability, PublishesOpenGlAndSupportedPeakDetection)
   struct pl_gpu_t gpu{};
   LibplaceboPeakDetectionApi peakApi{FakeFormat};
   const auto result = BuildRendererCapabilitySnapshot(
-      MakeGpu(gpu), {3}, peakApi, {GpuIsNotFailed});
+      MakeGpu(gpu), {3}, RendererBackendIdentity::OPENGL, peakApi, {GpuIsNotFailed});
 
   ASSERT_TRUE(result);
   EXPECT_EQ(result->backend, RendererBackendIdentity::OPENGL);
@@ -73,7 +73,7 @@ TEST(TestLibplaceboRendererCapability, MissingProbeIsUnknown)
 {
   struct pl_gpu_t gpu{};
   const auto result = BuildRendererCapabilitySnapshot(
-      MakeGpu(gpu), {4}, {nullptr}, {GpuIsNotFailed});
+      MakeGpu(gpu), {4}, RendererBackendIdentity::OPENGL, {nullptr}, {GpuIsNotFailed});
 
   ASSERT_TRUE(result);
   EXPECT_EQ(result->processing.peakDetection, RendererCapabilitySupport::UNKNOWN);
@@ -84,7 +84,7 @@ TEST(TestLibplaceboRendererCapability, MissingStorageBufferIsUnsupported)
   struct pl_gpu_t gpu{};
   LibplaceboPeakDetectionApi peakApi{FakeFormat};
   const auto result = BuildRendererCapabilitySnapshot(
-      MakeGpu(gpu, 0), {5}, peakApi, {GpuIsNotFailed});
+      MakeGpu(gpu, 0), {5}, RendererBackendIdentity::OPENGL, peakApi, {GpuIsNotFailed});
 
   ASSERT_TRUE(result);
   EXPECT_EQ(result->processing.peakDetection, RendererCapabilitySupport::UNSUPPORTED);
@@ -96,12 +96,30 @@ TEST(TestLibplaceboRendererCapability, SamePayloadAcrossCapabilityGenerations)
   struct pl_gpu_t secondGpu{};
   LibplaceboPeakDetectionApi peakApi{FakeFormat};
   const auto first = BuildRendererCapabilitySnapshot(
-      MakeGpu(firstGpu), {6}, peakApi, {GpuIsNotFailed});
+      MakeGpu(firstGpu), {6}, RendererBackendIdentity::OPENGL, peakApi, {GpuIsNotFailed});
   const auto second = BuildRendererCapabilitySnapshot(
-      MakeGpu(secondGpu), {7}, peakApi, {GpuIsNotFailed});
+      MakeGpu(secondGpu), {7}, RendererBackendIdentity::OPENGL, peakApi, {GpuIsNotFailed});
 
   ASSERT_TRUE(first);
   ASSERT_TRUE(second);
   EXPECT_TRUE(SameRendererCapabilityPayload(*first, *second));
   EXPECT_NE(first->generation, second->generation);
+}
+
+TEST(TestLibplaceboRendererCapability, NormalizedEvidenceSupportsEitherBackendIdentity)
+{
+  struct pl_gpu_t openGlGpu{};
+  struct pl_gpu_t vulkanGpu{};
+  LibplaceboPeakDetectionApi peakApi{FakeFormat};
+
+  const auto openGl = BuildRendererCapabilitySnapshot(
+      MakeGpu(openGlGpu), {8}, RendererBackendIdentity::OPENGL, peakApi, {GpuIsNotFailed});
+  const auto vulkan = BuildRendererCapabilitySnapshot(
+      MakeGpu(vulkanGpu), {9}, RendererBackendIdentity::VULKAN, peakApi, {GpuIsNotFailed});
+
+  ASSERT_TRUE(openGl);
+  ASSERT_TRUE(vulkan);
+  EXPECT_EQ(openGl->backend, RendererBackendIdentity::OPENGL);
+  EXPECT_EQ(vulkan->backend, RendererBackendIdentity::VULKAN);
+  EXPECT_EQ(openGl->processing, vulkan->processing);
 }

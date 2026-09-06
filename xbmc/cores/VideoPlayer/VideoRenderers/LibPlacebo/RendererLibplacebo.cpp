@@ -2102,7 +2102,8 @@ CRendererLibplacebo::GetRendererCapabilitySnapshot() const
     return std::nullopt;
 
   return KODI::VIDEO::LIBPLACEBO::BuildRendererCapabilitySnapshot(
-      backend.gpu, {backend.executionContext.contextGeneration});
+      backend.gpu, {backend.executionContext.contextGeneration},
+      KODI::VIDEO::RendererBackendIdentity::OPENGL);
 }
 
 std::optional<KODI::VIDEO::RendererOperationQualification>

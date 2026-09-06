@@ -11,6 +11,7 @@ namespace KODI::VIDEO::LIBPLACEBO
 std::optional<RendererCapabilitySnapshot> BuildRendererCapabilitySnapshot(
     pl_gpu gpu,
     RendererCapabilityGeneration generation,
+    RendererBackendIdentity backend,
     const LibplaceboPeakDetectionApi& peakDetectionApi,
     const LibplaceboRendererCapabilityApi& api)
 {
@@ -19,7 +20,7 @@ std::optional<RendererCapabilitySnapshot> BuildRendererCapabilitySnapshot(
     return std::nullopt;
 
   RendererCapabilitySnapshot snapshot;
-  snapshot.backend = RendererBackendIdentity::OPENGL;
+  snapshot.backend = backend;
   snapshot.generation = generation;
 
   // The existing probe has no UNKNOWN result. A missing probe dependency is
