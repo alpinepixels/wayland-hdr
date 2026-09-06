@@ -1523,7 +1523,8 @@ CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture(VideoPicture* p
       return OUTPUT_DROPPED;
     }
 
-    if (m_speed != DVD_PLAYSPEED_PAUSE)
+    if (m_speed != DVD_PLAYSPEED_PAUSE &&
+        waitOutcome.result == CRenderManager::BufferWaitResult::TIMEOUT)
       CLog::Log(LOGWARNING, "{} - timeout waiting for buffer", __FUNCTION__);
 
     return OUTPUT_AGAIN;
