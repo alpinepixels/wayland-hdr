@@ -534,7 +534,11 @@ void CVideoPlayerVideo::Process()
                 m_recovery.HasRecoveryBoundary());
 
       if (flush.policy == VideoFlushPolicy::INVALIDATE)
+      {
         m_recovery.Reset();
+        if (ShouldBeginBoundaryWaitAfterFlush(sync, flush.policy))
+          m_recovery.BeginWaitingForBoundary();
+      }
 
       pts = 0;
       m_rewindStalled = false;

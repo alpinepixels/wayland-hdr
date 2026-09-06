@@ -41,6 +41,11 @@ constexpr bool ShouldWaitForDecoderRecoveryBoundary(bool hasRecoveryBoundary,
   return !hasRecoveryBoundary && !playbackStarting;
 }
 
+constexpr bool ShouldBeginBoundaryWaitAfterFlush(bool sync, VideoFlushPolicy policy)
+{
+  return sync && policy == VideoFlushPolicy::INVALIDATE;
+}
+
 class CDemuxStreamVideo;
 
 class CDroppingStats

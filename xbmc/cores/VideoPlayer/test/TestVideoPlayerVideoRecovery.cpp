@@ -110,3 +110,31 @@ TEST(TestVideoPlayerVideoRecovery, MidPlaybackReopenWithoutBoundaryWaits)
 {
   EXPECT_TRUE(ShouldWaitForDecoderRecoveryBoundary(false, false));
 }
+
+TEST(TestVideoPlayerVideoRecovery, SynchronousInvalidatingFlushWaitsForBoundary)
+{
+  EXPECT_TRUE(ShouldBeginBoundaryWaitAfterFlush(true, VideoFlushPolicy::INVALIDATE));
+}
+
+TEST(TestVideoPlayerVideoRecovery, PreservingFlushDoesNotWaitForBoundary)
+{
+  EXPECT_FALSE(ShouldBeginBoundaryWaitAfterFlush(true, VideoFlushPolicy::PRESERVE));
+}
+
+TEST(TestVideoPlayerVideoRecovery, AsynchronousInvalidatingFlushDoesNotWaitForBoundary)
+{
+  EXPECT_FALSE(ShouldBeginBoundaryWaitAfterFlush(false, VideoFlushPolicy::INVALIDATE));
+}
+
+TEST(TestVideoPlayerVideoRecovery, WaitingForBoundaryDiscardsUntilConvergence)
+{
+  CDecoderRecoveryState recovery;
+  recovery.BeginWaitingForBoundary();
+  recovery.DiscardDependentPacket();
+
+  EXPECT_TRUE(recovery.IsWaitingForBoundary());
+  EXPECT_EQ(recovery.DiscardedPacketCount(), 1U);
+
+  recovery.BeginConvergence();
+  EXPECT_FALSE(recovery.IsWaitingForBoundary());
+}
