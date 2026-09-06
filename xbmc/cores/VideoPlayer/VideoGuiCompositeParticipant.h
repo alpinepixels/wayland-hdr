@@ -7,14 +7,46 @@
 
 #include "VideoColorPolicySnapshots.h"
 #include "VideoOutputCoordinator.h"
+#include "utils/Geometry.h"
 
 #include <algorithm>
 #include <compare>
+#include <cmath>
 #include <optional>
+#include <utility>
 #include <vector>
 
 namespace KODI::VIDEO
 {
+
+enum class GuiContentKind
+{
+  UNDEFINED,
+  TRANSPARENT,
+  VALID,
+};
+
+struct GuiRenderExecution
+{
+  bool executed{false};
+};
+
+enum class GuiCompositionRequirement
+{
+  NOT_REQUIRED,
+  REQUIRED,
+};
+
+// These are independent per-frame semantic facts. In particular,
+// GetGUIElementCount() == 0 observes submissions only; it does not prove
+// transparency, render execution, composition policy, preservation, readiness,
+// or resource lifetime validity.
+struct GuiSemanticState
+{
+  GuiContentKind content{GuiContentKind::UNDEFINED};
+  GuiRenderExecution renderExecution;
+  GuiCompositionRequirement composition{GuiCompositionRequirement::NOT_REQUIRED};
+};
 
 // This is a backend-issued physical-lifetime identity. It is deliberately
 // independent of output authorization and output-environment generations.

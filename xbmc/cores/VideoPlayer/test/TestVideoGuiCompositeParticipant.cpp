@@ -83,6 +83,57 @@ GuiCompositePromotionLease ReadyAndQualify(GuiCompositeParticipant& participant,
 }
 } // namespace
 
+TEST(TestVideoGuiCompositeParticipant, GuiSemanticStateDefaultsToUndefinedAndUnexecuted)
+{
+  const GuiSemanticState state;
+  EXPECT_EQ(state.content, GuiContentKind::UNDEFINED);
+  EXPECT_FALSE(state.renderExecution.executed);
+  EXPECT_EQ(state.composition, GuiCompositionRequirement::NOT_REQUIRED);
+}
+
+TEST(TestVideoGuiCompositeParticipant, GuiContentKindHasOnlyLogicalContentValues)
+{
+  GuiSemanticState state;
+  state.content = GuiContentKind::TRANSPARENT;
+  EXPECT_EQ(state.content, GuiContentKind::TRANSPARENT);
+  state.content = GuiContentKind::VALID;
+  EXPECT_EQ(state.content, GuiContentKind::VALID);
+}
+
+TEST(TestVideoGuiCompositeParticipant, GuiSemanticFactsRemainIndependent)
+{
+  const GuiSemanticState persistent{GuiContentKind::VALID, {false},
+                                    GuiCompositionRequirement::REQUIRED};
+  EXPECT_EQ(persistent.content, GuiContentKind::VALID);
+  EXPECT_FALSE(persistent.renderExecution.executed);
+  EXPECT_EQ(persistent.composition, GuiCompositionRequirement::REQUIRED);
+
+  const GuiSemanticState transparent{GuiContentKind::TRANSPARENT, {true},
+                                     GuiCompositionRequirement::NOT_REQUIRED};
+  EXPECT_EQ(transparent.content, GuiContentKind::TRANSPARENT);
+  EXPECT_TRUE(transparent.renderExecution.executed);
+  EXPECT_EQ(transparent.composition, GuiCompositionRequirement::NOT_REQUIRED);
+
+  const GuiSemanticState validWithoutComposition{GuiContentKind::VALID, {true},
+                                                 GuiCompositionRequirement::NOT_REQUIRED};
+  EXPECT_EQ(validWithoutComposition.content, GuiContentKind::VALID);
+  EXPECT_TRUE(validWithoutComposition.renderExecution.executed);
+  EXPECT_EQ(validWithoutComposition.composition, GuiCompositionRequirement::NOT_REQUIRED);
+}
+
+TEST(TestVideoGuiCompositeParticipant, GuiContentDoesNotEncodeParticipantOwnership)
+{
+  const GuiSemanticState state{GuiContentKind::TRANSPARENT, {true},
+                               GuiCompositionRequirement::NOT_REQUIRED};
+  GuiCompositeParticipant participant;
+  EXPECT_EQ(state.content, GuiContentKind::TRANSPARENT);
+  EXPECT_EQ(participant.GetSnapshot().state, GuiCompositeParticipantState::ABSENT);
+
+  const auto enumValue = static_cast<int>(state.content);
+  EXPECT_GE(enumValue, static_cast<int>(GuiContentKind::UNDEFINED));
+  EXPECT_LE(enumValue, static_cast<int>(GuiContentKind::VALID));
+}
+
 TEST(TestVideoGuiCompositeParticipant, PreparingRequestHasNoPhysicalResourceOrPromotionLease)
 {
   GuiCompositeParticipant participant;
