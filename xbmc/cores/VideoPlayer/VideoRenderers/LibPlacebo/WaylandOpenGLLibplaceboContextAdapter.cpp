@@ -12,6 +12,21 @@
 namespace KODI::VIDEO::LIBPLACEBO
 {
 
+CWaylandOpenGLLibplaceboContextAdapter::CWaylandOpenGLLibplaceboContextAdapter(
+    KODI::WINDOWING::WAYLAND::CWinSystemWaylandEGLContextGL& windowSystem,
+    GraphicsExecutionContextIdentity identity)
+  : m_windowSystem(windowSystem), m_identity(identity)
+{
+}
+
+GraphicsExecutionContextObservation CWaylandOpenGLLibplaceboContextAdapter::Observe() const
+{
+  const auto lifetime = m_windowSystem.GetOpenGLContextLifetimeSnapshot();
+  if (!lifetime.IsCurrent() || lifetime.generation != m_identity.contextGeneration)
+    return {};
+  return {m_identity, true};
+}
+
 std::optional<OpenGLLibplaceboContext> CWaylandOpenGLLibplaceboContextAdapter::AcquireCurrent(
     KODI::WINDOWING::WAYLAND::CWinSystemWaylandEGLContextGL& windowSystem,
     uint64_t expectedGeneration)

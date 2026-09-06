@@ -18,6 +18,7 @@ set(SOURCES TestAudioFrameAdmission.cpp
             TestPresentationTimingSnapshot.cpp
             TestVideoPresentationInfo.cpp
             TestRendererCapabilitySnapshot.cpp
+            TestGraphicsExecutionContext.cpp
             TestVideoRuntimeQualification.cpp
             TestVideoScaleRelationship.cpp
             TestVideoSettingsCapabilities.cpp

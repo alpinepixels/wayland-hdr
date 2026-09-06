@@ -45,4 +45,29 @@ struct GraphicsExecutionContextIdentity
   }
 };
 
+/*!
+ * A non-owning observation of the execution context currently available to a
+ * backend realization. Native context ownership and retirement remain outside
+ * this value.
+ */
+struct GraphicsExecutionContextObservation
+{
+  GraphicsExecutionContextIdentity identity;
+  bool available{false};
+
+  [[nodiscard]] bool IsAvailable() const { return available && identity.IsValid(); }
+
+  [[nodiscard]] bool IsCurrentFor(const GraphicsExecutionContextIdentity& expected) const
+  {
+    return IsAvailable() && identity == expected;
+  }
+};
+
+class IGraphicsExecutionContextObserver
+{
+public:
+  virtual ~IGraphicsExecutionContextObserver() = default;
+  [[nodiscard]] virtual GraphicsExecutionContextObservation Observe() const = 0;
+};
+
 } // namespace KODI::VIDEO::LIBPLACEBO

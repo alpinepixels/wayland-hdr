@@ -415,6 +415,8 @@ struct CRendererLibplacebo::StandaloneGraph
   CWinSystemWaylandEGLContextGL* windowSystem{};
   uint64_t contextGeneration{};
   std::unique_ptr<COpenGLLibplaceboBackend> backend;
+  std::unique_ptr<KODI::VIDEO::LIBPLACEBO::IGraphicsExecutionContextObserver>
+      contextObserver;
   std::unique_ptr<CLibplaceboRenderCore> core;
   std::unique_ptr<CLibplaceboRendererSlots> slots;
   std::unique_ptr<COpenGLLibplaceboRenderTargetProvider> targetProvider;
@@ -458,8 +460,8 @@ struct CRendererLibplacebo::StandaloneGraph
     return windowSystem != nullptr && contextGeneration != 0 && backend != nullptr &&
            backend->Snapshot().IsReady() &&
            backend->Snapshot().executionContext.contextGeneration == contextGeneration &&
-           CWaylandOpenGLLibplaceboContextAdapter::AcquireCurrent(*windowSystem, contextGeneration)
-               .has_value();
+           contextObserver &&
+           contextObserver->Observe().IsCurrentFor(backend->Snapshot().executionContext);
   }
 
   // Control-plane staging runs on decoder/output threads. It validates the
@@ -469,8 +471,8 @@ struct CRendererLibplacebo::StandaloneGraph
     const auto context = windowSystem ? windowSystem->GetOpenGLContextLifetimeSnapshot()
                                       : KODI::WINDOWING::WAYLAND::OpenGLContextLifetimeSnapshot{};
     return context.IsCurrent() && context.generation == contextGeneration && backend != nullptr &&
-           backend->Snapshot().IsReady() &&
-           backend->Snapshot().executionContext.contextGeneration == contextGeneration;
+           backend->Snapshot().IsReady() && contextObserver &&
+           contextObserver->Observe().IsCurrentFor(backend->Snapshot().executionContext);
   }
 
   [[nodiscard]] RendererCompletionReconcileResult MaintainCompletions()
@@ -2225,6 +2227,8 @@ bool CRendererLibplacebo::PrepareStandaloneGraph(
     discard();
     return false;
   }
+  graph->contextObserver = std::make_unique<CWaylandOpenGLLibplaceboContextAdapter>(
+      *windowSystem, snapshot.executionContext);
 
   graph->core = std::make_unique<CLibplaceboRenderCore>(m_rendererApi);
   if (!graph->core->Initialize(snapshot) || !graph->core->IsExactFor(graph->backend->Snapshot()))
