@@ -89,6 +89,7 @@ public:
       uint64_t activeTimelineGeneration,
       KODI::VIDEO::VideoLifecycleTransitionReason reason);
   void ConfigurePendingPrimaryCapacity() noexcept;
+  [[nodiscard]] std::size_t PackedP7CodecInputLeadBound() const noexcept;
   void ConfigurePackedP7InputAdmissionCapacity() noexcept;
   void ConfigureSecondaryContributorMailboxCapacity() noexcept;
   void UpdateSecondaryContributorProduction(

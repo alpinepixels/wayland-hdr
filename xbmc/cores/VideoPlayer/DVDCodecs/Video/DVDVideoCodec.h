@@ -324,6 +324,13 @@ public:
   virtual CDVDVideoCodec::VCReturn Check(AVCodecContext* avctx) = 0;
   virtual void Reset() {}
   virtual unsigned GetAllowedReferences() { return 0; }
+
+  // Maximum decoded-resource lead the selected hardware route may retain
+  // before it is forced to make output-side progress. This is independent
+  // from renderer reference requirements reported by GetAllowedReferences().
+  // Zero means that the hardware route exposes no additional qualified bound.
+  virtual unsigned GetDecodedResourceLeadBound() const noexcept { return 0; }
+
   virtual bool CanSkipDeint() {return false; }
   virtual const std::string Name() = 0;
   virtual void SetCodecControl(int flags) {}

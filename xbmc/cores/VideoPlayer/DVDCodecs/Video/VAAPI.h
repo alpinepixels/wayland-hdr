@@ -577,6 +577,14 @@ public:
   bool CanSkipDeint() override;
   unsigned GetAllowedReferences() override { return 4; }
 
+  // VAAPI can retain decoded resources until its configured surface pool
+  // reaches pressure. Publish that concrete backend-owned bound to layered
+  // source admission without conflating it with renderer reference count.
+  unsigned GetDecodedResourceLeadBound() const noexcept override
+  {
+    return m_vaapiConfig.maxReferences;
+  }
+
   CDVDVideoCodec::VCReturn Check(AVCodecContext* avctx) override;
   const std::string Name() override { return "vaapi"; }
   void SetCodecControl(int flags) override;

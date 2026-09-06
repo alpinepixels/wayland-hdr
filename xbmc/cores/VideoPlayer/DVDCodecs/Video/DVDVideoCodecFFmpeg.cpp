@@ -902,14 +902,35 @@ bool CDVDVideoCodecFFmpeg::AddData(const DemuxPacket& packet)
       return false;
     }
 
-    // A retry of a source packet already owned by this queue performs only the
-    // outstanding primary-side work. The secondary branch is submitted once.
-    if (!admission->secondaryConsumed && m_secondaryContributorProductionEnabled &&
-        !SubmitPackedP7Secondary(*admission))
+    // Secondary source ownership is ordered independently of primary decode.
+    // A newly admitted AU must never acquire secondary-decoder ownership ahead
+    // of an older admission whose exact enhancement branch is still unsent.
+    // OldestSecondary() is the sole scheduling authority for secondary input.
+    if (m_secondaryContributorProductionEnabled &&
+        !m_secondaryContributorDecoder->HasPendingDecodedContributor())
     {
-      if (!m_secondaryContributorDecoder->HasPendingDecodedContributor())
-        return false;
+      if (auto* pendingSecondary = m_packedP7InputAdmissions.OldestSecondary();
+          pendingSecondary)
+      {
+        if (pendingSecondary->identity != admission->identity)
+        {
+          CLog::Log(LOGDEBUG,
+                    "STAGE5-FEL secondary ordering current={}:{} selected={}:{} "
+                    "action=OLDER_SECONDARY_FIRST",
+                    admission->identity.packetSequence,
+                    admission->identity.timelineGeneration,
+                    pendingSecondary->identity.packetSequence,
+                    pendingSecondary->identity.timelineGeneration);
+        }
+
+        if (!SubmitPackedP7Secondary(*pendingSecondary) &&
+            !m_secondaryContributorDecoder->HasPendingDecodedContributor())
+        {
+          return false;
+        }
+      }
     }
+
     if (!admission->secondaryConsumed && !m_secondaryContributorProductionEnabled)
       admission->secondaryConsumed = true;
 
@@ -1327,19 +1348,45 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::GetPicture(VideoPicture* pVideoPi
   {
     ConfigurePendingPrimaryCapacity();
     ConfigurePackedP7InputAdmissionCapacity();
+
   }
 
-  const VCReturn pendingResult = ReleaseCompletedPendingPrimary(pVideoPicture);
+  VCReturn pendingResult = ReleaseCompletedPendingPrimary(pVideoPicture);
   if (pendingResult == VC_PICTURE)
     return VC_PICTURE;
+
+  // Exact enhancement progress must remain runnable even when decoded-primary
+  // retention has reached its bound. A fast hardware primary can otherwise
+  // fill the retained-primary FIFO while waiting for its exact software EL,
+  // then prevent the only branch capable of satisfying that dependency from
+  // advancing.
+  if (m_secondaryContributorDecoder &&
+      !m_secondaryContributorDecoder->HasPendingDecodedContributor())
+  {
+    if (auto* pendingSecondary = m_packedP7InputAdmissions.OldestSecondary();
+        pendingSecondary && !SubmitPackedP7Secondary(*pendingSecondary) &&
+        !m_secondaryContributorDecoder->HasPendingDecodedContributor())
+    {
+      return VC_ERROR;
+    }
+    m_packedP7InputAdmissions.PruneCompleted();
+  }
+
+  // Secondary progress above may have materialized the exact contributor for
+  // the retained FIFO head. Reconcile that dependency before containing
+  // further primary receive/output work.
+  pendingResult = ReleaseCompletedPendingPrimary(pVideoPicture);
+  if (pendingResult == VC_PICTURE)
+    return VC_PICTURE;
+
   if (m_pendingPrimaryContributors.HasPending() &&
       m_pendingPrimaryContributors.IsAtCapacity())
   {
     // This is containment, not a publication decision. A decoded primary is
     // never discarded merely because the FIFO head awaits its exact EL. The
     // HEVC DPB-derived bound protects CVideoBuffer ownership once libavcodec
-    // requires receive-side progress; the existing packed-input queue still
-    // handles independent primary/secondary source-packet admission.
+    // requires receive-side progress; the packed-input queue remains bounded.
+    // Secondary progress has already been given one bounded opportunity above.
     if (!m_primaryDrainDeferredLogged)
     {
       const auto head = m_pendingPrimaryContributors.OldestIdentity();
@@ -1355,18 +1402,6 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::GetPicture(VideoPicture* pVideoPi
     return VC_BUFFER;
   }
   m_primaryDrainDeferredLogged = false;
-
-  if (m_secondaryContributorDecoder &&
-      !m_secondaryContributorDecoder->HasPendingDecodedContributor())
-  {
-    if (auto* pendingSecondary = m_packedP7InputAdmissions.OldestSecondary();
-        pendingSecondary && !SubmitPackedP7Secondary(*pendingSecondary) &&
-        !m_secondaryContributorDecoder->HasPendingDecodedContributor())
-    {
-      return VC_ERROR;
-    }
-    m_packedP7InputAdmissions.PruneCompleted();
-  }
 
   // A source packet may already be owned by this codec even when the primary
   // decoder previously returned EAGAIN. Retrying it here is primary-only;
@@ -1781,22 +1816,39 @@ void CDVDVideoCodecFFmpeg::ConfigurePendingPrimaryCapacity() noexcept
   m_pendingPrimaryContributors.SetMaximumDepth(HEVC_MAX_DECODED_PRIMARY_RETENTION);
 }
 
-void CDVDVideoCodecFFmpeg::ConfigurePackedP7InputAdmissionCapacity() noexcept
+std::size_t CDVDVideoCodecFFmpeg::PackedP7CodecInputLeadBound() const noexcept
 {
-  // This is a bounded codec-input ownership queue, not a frame cache. Its
-  // capacity must cover the primary decoder's declared input/output lead as
-  // well as its reference and display-reorder requirements. While an exact EL
-  // is delayed, source AUs may be primary-consumed before their secondary
-  // branch can be admitted; those source packets remain owned here until the
-  // secondary branch consumes them.
   const int referenceDepth = m_pCodecContext ? std::max(m_pCodecContext->refs, 0) : 0;
   const int reorderDepth = m_pCodecContext ? std::max(m_pCodecContext->has_b_frames, 0) : 0;
   const int decoderLead = m_pCodecContext
                               ? std::max(m_pCodecContext->has_b_frames, 0) +
                                     std::max(m_pCodecContext->delay, 0)
                               : 0;
+
+  return static_cast<std::size_t>(
+      std::max(referenceDepth + reorderDepth, decoderLead) + 1);
+}
+
+void CDVDVideoCodecFFmpeg::ConfigurePackedP7InputAdmissionCapacity() noexcept
+{
+  // This is compressed source-AU ownership, not decoded-frame storage.
+  //
+  // The software codec facts describe the source/codec reorder lead, while a
+  // hardware primary route may retain a deeper decoded-resource pipeline
+  // before output progress is forced. The packed queue must cover whichever
+  // authority has the larger bounded lead so secondary backpressure cannot
+  // prevent the primary route from reaching its own drain point.
+  const std::size_t codecInputLead = PackedP7CodecInputLeadBound();
+  const std::size_t hardwareDecodedLead =
+      m_pHardware ? static_cast<std::size_t>(m_pHardware->GetDecodedResourceLeadBound()) : 0;
+
   m_packedP7InputAdmissions.SetMaximumDepth(
-      static_cast<std::size_t>(std::max(referenceDepth + reorderDepth, decoderLead) + 1));
+      std::max(codecInputLead, hardwareDecodedLead));
+
+  // The secondary mailbox is derived from the current packed-input lead.
+  // Hardware-primary selection may change that lead after initial Profile-7
+  // setup, so update dependent flow-control capacity in the same operation.
+  ConfigureSecondaryContributorMailboxCapacity();
 }
 
 void CDVDVideoCodecFFmpeg::ConfigureSecondaryContributorMailboxCapacity() noexcept
@@ -1804,12 +1856,19 @@ void CDVDVideoCodecFFmpeg::ConfigureSecondaryContributorMailboxCapacity() noexce
   if (!m_secondaryContributorMailbox || !m_secondaryContributorDecoder)
     return;
 
-  // The mailbox may transiently lead the primary consumer while the packed
-  // input queue and the secondary decoder drain. Both terms are derived from
-  // decoder/input admission state; this is not a historical-frame quota.
-  const std::size_t inputLead = std::max<std::size_t>(m_packedP7InputAdmissions.MaximumDepth(), 1);
+  // Decoded EL capacity follows the codec/secondary decode lead, not hardware
+  // primary surface depth. Hardware-primary headroom belongs in the compressed
+  // packed-AU ownership queue above; propagating it into this mailbox would
+  // unnecessarily retain decoded enhancement frames.
+  const std::size_t inputLead = std::max<std::size_t>(PackedP7CodecInputLeadBound(), 1);
   const std::size_t decoderLead = m_secondaryContributorDecoder->GetOutputLeadBound();
-  m_secondaryContributorMailbox->SetMaximumDepth(inputLead + decoderLead);
+  const std::size_t mailboxCapacity = inputLead + decoderLead;
+  m_secondaryContributorMailbox->SetMaximumDepth(mailboxCapacity);
+
+  CLog::Log(LOGDEBUG,
+            "STAGE5-FEL layered flow capacity "
+            "codecInputLead={} secondaryDecoderLead={} mailboxCapacity={}",
+            inputLead, decoderLead, mailboxCapacity);
 }
 
 void CDVDVideoCodecFFmpeg::UpdateSecondaryContributorProduction(
@@ -1856,16 +1915,22 @@ void CDVDVideoCodecFFmpeg::LogPackedP7DecoderCapacity(
   const int threadCount = std::max(m_pCodecContext->thread_count, 0);
   const int codecCapabilities =
       m_pCodecContext->codec ? m_pCodecContext->codec->capabilities : 0;
+  const std::size_t codecInputLead = PackedP7CodecInputLeadBound();
+  const std::size_t hardwareDecodedLead =
+      m_pHardware ? static_cast<std::size_t>(m_pHardware->GetDecodedResourceLeadBound()) : 0;
+
   CLog::Log(LOGDEBUG,
             "STAGE5-FEL primary decoder capacity reason={} codec={} refs={} hasBFrames={} "
             "delay={} threadCount={} activeThreadType={} codecCapabilities={} "
-            "derivedInputLeadBound={} packedInputCapacity={} decodedPrimaryFifoCapacity={}",
+            "codecInputLeadBound={} hardwareDecodedLeadBound={} "
+            "packedInputCapacity={} decodedPrimaryFifoCapacity={}",
             KODI::VIDEO::VideoLifecycleTransitionReasonName(reason),
             m_pCodecContext->codec && m_pCodecContext->codec->name
                 ? m_pCodecContext->codec->name
                 : "unknown",
             refs, hasBFrames, delay, threadCount, m_pCodecContext->active_thread_type,
-            codecCapabilities, hasBFrames + delay, m_packedP7InputAdmissions.MaximumDepth(),
+            codecCapabilities, codecInputLead, hardwareDecodedLead,
+            m_packedP7InputAdmissions.MaximumDepth(),
             m_pendingPrimaryContributors.MaximumDepth());
   if (m_secondaryContributorDecoder)
     m_secondaryContributorDecoder->LogDecoderCapacity(reason);
