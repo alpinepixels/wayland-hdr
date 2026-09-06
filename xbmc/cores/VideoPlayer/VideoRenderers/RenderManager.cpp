@@ -7719,23 +7719,6 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
     m_presentevent.notifyAll();
   }
 
-  if (request == PresentationRequestType::RECOVERY)
-  {
-    XbmcThreads::EndTime<> endtime(200ms);
-    while (m_presentstep == PRESENT_READY)
-    {
-      m_presentevent.wait(lock, 20ms);
-      if (endtime.IsTimePast() || bStop)
-      {
-        if (!bStop)
-        {
-          CLog::Log(LOGWARNING, "CRenderManager::AddVideoPicture - timeout waiting for render");
-        }
-        break;
-      }
-    }
-  }
-
   return {PictureSubmissionResult::ACCEPTED, GetResourceSnapshotLocked()};
 }
 
