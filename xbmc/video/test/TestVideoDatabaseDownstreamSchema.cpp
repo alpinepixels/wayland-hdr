@@ -153,13 +153,17 @@ TEST_F(TestVideoDatabaseDownstreamSchema, StreamDetails149FieldsRoundTrip)
   AudioStreamInfo audioInfo;
   audioInfo.codecName = "truehd";
   audioInfo.channels = 8;
-  audioInfo.language = "eng";
+  const auto audioLanguage = KODI::UTILS::CLanguageTag::TryParse("eng");
+  ASSERT_TRUE(audioLanguage.has_value());
+  audioInfo.language = *audioLanguage;
   audioInfo.flags =
       static_cast<StreamFlags>(StreamFlags::FLAG_DEFAULT | StreamFlags::FLAG_ORIGINAL);
   written.AddStream(new CStreamDetailAudio(audioInfo, CStreamDetail::MEDIA));
 
   SubtitleStreamInfo subtitleInfo;
-  subtitleInfo.language = "eng";
+  const auto subtitleLanguage = KODI::UTILS::CLanguageTag::TryParse("eng");
+  ASSERT_TRUE(subtitleLanguage.has_value());
+  subtitleInfo.language = *subtitleLanguage;
   subtitleInfo.flags = StreamFlags::FLAG_FORCED;
   written.AddStream(new CStreamDetailSubtitle(subtitleInfo, CStreamDetail::NFO));
   written.DetermineBestStreams();
