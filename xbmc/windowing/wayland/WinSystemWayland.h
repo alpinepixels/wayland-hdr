@@ -95,10 +95,7 @@ public:
   bool IsHDRDisplay() override;
   DisplayCapabilityQuery QueryDisplayCapabilities() const override;
 
-  const PresentationGeometry& GetPresentationGeometry() const
-  {
-    return m_presentationGeometry;
-  }
+  std::optional<PresentationGeometry> GetPresentationGeometry() const override;
 
   const std::optional<DisplayOutputSnapshot>& GetDisplayOutputSnapshot() const
   {

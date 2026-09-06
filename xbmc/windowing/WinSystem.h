@@ -15,6 +15,7 @@
 #include "OSScreenSaver.h"
 #include "Resolution.h"
 #include "Signals.h"
+#include "PresentationGeometry.h"
 #include "VideoSync.h"
 #include "WinEvents.h"
 #include "cores/VideoPlayer/VideoRenderers/DebugInfo.h"
@@ -25,6 +26,7 @@
 
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -121,6 +123,11 @@ public:
   virtual bool ResizeWindow(int newWidth, int newHeight, int newLeft, int newTop) = 0;
   virtual bool SetFullScreen(bool fullScreen, RESOLUTION_INFO& res, bool blankOtherDisplays) = 0;
   virtual void SetDirtyRegions(const CDirtyRegionList& dirtyRegionsList) {}
+  //! Return the platform's current presentation geometry, if published.
+  virtual std::optional<KODI::WINDOWING::PresentationGeometry> GetPresentationGeometry() const
+  {
+    return std::nullopt;
+  }
   virtual int GetBufferAge() { return 2; }
   //! \brief Bits per color channel of the presented output.
   virtual int GetOutputBitDepth() const { return 8; }

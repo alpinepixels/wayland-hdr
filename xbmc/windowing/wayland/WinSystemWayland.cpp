@@ -842,7 +842,20 @@ void CWinSystemWayland::ApplySizeUpdate(SizeUpdateInformation update)
   // Set always, because of initialization order GL context has to keep track of
   // whether the size changed. If we skip based on update.bufferSizeChanged here,
   // GL context will never get its initial size set.
-  SetContextSize(m_bufferSize);
+  const auto presentation = GetPresentationGeometry();
+  if (!presentation)
+  {
+    CLog::Log(LOGERROR, "WAYLAND: presentation geometry unavailable while applying size update");
+    return;
+  }
+  SetContextSize(presentation->drawableExtent);
+}
+
+std::optional<PresentationGeometry> CWinSystemWayland::GetPresentationGeometry() const
+{
+  if (!m_presentationGeometry.IsValid())
+    return std::nullopt;
+  return m_presentationGeometry;
 }
 
 void CWinSystemWayland::ApplyOpaqueRegion()

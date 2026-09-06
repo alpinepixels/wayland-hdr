@@ -100,3 +100,13 @@ TEST(TestDisplayOutputSnapshot, PresentationPayloadComparisonDetectsScaleChange)
 
   EXPECT_FALSE(SamePresentationGeometryPayload(first, second));
 }
+
+TEST(TestDisplayOutputSnapshot, PresentationContractKeepsDrawableIndependentOfPhysicalMode)
+{
+  const PresentationGeometry presentation{{2259, 1271}, {2259, 1271}, {3840, 2161}, 1.7,
+                                           PresentationGeneration{1}};
+  const PhysicalDisplayMode physical{{3840, 2160}, 144000, true, false};
+
+  EXPECT_EQ(presentation.drawableExtent, CSizeInt(3840, 2161));
+  EXPECT_NE(presentation.drawableExtent, physical.pixelExtent);
+}
