@@ -62,6 +62,7 @@ if(TARGET ${APP_NAME_LC}::LibPlacebo)
                       TestQualifiedLayeredPresentationResources.cpp
                       TestLibplaceboRenderCore.cpp
                       TestLibplaceboRenderExecutor.cpp
+                      TestLibplaceboRendererCapability.cpp
                       TestLibplaceboRenderExecution.cpp
                       TestLibplaceboStaticColorExecution.cpp
                       TestLibplaceboRendererSlots.cpp

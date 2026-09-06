@@ -2091,6 +2091,20 @@ CRendererLibplacebo::~CRendererLibplacebo()
   UnInit();
 }
 
+std::optional<KODI::VIDEO::RendererCapabilitySnapshot>
+CRendererLibplacebo::GetRendererCapabilitySnapshot() const
+{
+  if (!m_graph || !m_graph->backend)
+    return std::nullopt;
+
+  const auto backend = m_graph->backend->Snapshot();
+  if (!backend.IsReady())
+    return std::nullopt;
+
+  return KODI::VIDEO::LIBPLACEBO::BuildRendererCapabilitySnapshot(
+      backend.gpu, {backend.executionContext.contextGeneration});
+}
+
 RendererExecutionBindStatus CRendererLibplacebo::OnRendererExecutionGenerationBound(
     uint64_t generation) noexcept
 {
