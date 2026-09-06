@@ -1100,6 +1100,7 @@ bool CWinSystemWaylandEGLContextGL::BeginModernGuiComposite(
 
   m_boundModernGuiResource = active.identity;
   active.contentValidity.reset();
+  active.producerCompletion.reset();
   if (m_guiCompositeBackendTestHooks && m_guiCompositeBackendTestHooks->clearGuiTarget)
   {
     m_guiCompositeBackendTestHooks->clearGuiTarget(active.identity, targetExtent);
@@ -1156,6 +1157,17 @@ void CWinSystemWaylandEGLContextGL::EndModernGuiComposite()
     PublishFullModernGuiValidity();
   else
     m_activeModernGuiResource->contentValidity.reset();
+  if (boundIdentity && *boundIdentity == m_activeModernGuiResource->identity &&
+      m_activeModernGuiResource->guiWillRender &&
+      m_activeModernGuiResource->semantics.renderExecution.executed)
+  {
+    m_activeModernGuiResource->producerCompletion =
+        KODI::VIDEO::GuiProducerCompletion{m_activeModernGuiResource->identity, true};
+  }
+  else
+  {
+    m_activeModernGuiResource->producerCompletion.reset();
+  }
   m_boundModernGuiResource.reset();
   if (m_hdrPresentationSurface)
   {
@@ -1280,7 +1292,7 @@ void CWinSystemWaylandEGLContextGL::CompositeModernGui()
       !m_activeModernGuiResource->fbo || !m_activeModernGuiResource->shader)
     return;
   auto& active = *m_activeModernGuiResource;
-  if (!active.contentValidity ||
+  if (!active.contentValidity || !active.producerCompletion ||
       active.contentValidity->content == KODI::VIDEO::GuiContentKind::TRANSPARENT)
   {
     return;
@@ -1288,6 +1300,12 @@ void CWinSystemWaylandEGLContextGL::CompositeModernGui()
 
   const CSizeInt physicalExtent = GetBufferSize();
   if (physicalExtent.Width() <= 0 || physicalExtent.Height() <= 0)
+    return;
+
+  const auto readiness = KODI::VIDEO::QualifyGuiConsumerUse(
+      *active.contentValidity, *active.producerCompletion,
+      KODI::VIDEO::GuiConsumerObservation{active.identity, true});
+  if (readiness != KODI::VIDEO::GuiConsumerReadinessResult::READY)
     return;
 
   GLint previousViewport[4] = {};

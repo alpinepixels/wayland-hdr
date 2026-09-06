@@ -85,6 +85,14 @@ public:
     return system.m_activeModernGuiResource->contentValidity;
   }
 
+  static std::optional<KODI::VIDEO::GuiProducerCompletion>
+  ProducerCompletion(const WinSystem& system)
+  {
+    if (!system.m_activeModernGuiResource)
+      return std::nullopt;
+    return system.m_activeModernGuiResource->producerCompletion;
+  }
+
   static void ObserveRenderExecution(WinSystem& system, bool executed)
   {
     system.ObserveGuiRenderExecution(executed);
@@ -364,6 +372,10 @@ TEST(TestWaylandGuiCompositeGlLifecycle,
   EXPECT_EQ(validity->content, GuiContentKind::VALID);
   ASSERT_EQ(validity->validRegion.rectangles.size(), 1U);
   EXPECT_EQ(validity->validRegion.rectangles.front(), (CRectInt{0, 0, 64, 64}));
+  const auto completion = CTestWaylandGuiCompositeGlLifecycleAccess::ProducerCompletion(fixture.system);
+  ASSERT_TRUE(completion);
+  EXPECT_TRUE(completion->completed);
+  EXPECT_EQ(completion->resource.generation, *activeGeneration);
 }
 
 TEST(TestWaylandGuiCompositeGlLifecycle, FullValidityRetainsOddPhysicalBackingExtent)

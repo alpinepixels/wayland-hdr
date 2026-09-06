@@ -173,6 +173,7 @@ protected:
      bool guiWillRender{true};
      KODI::VIDEO::GuiSemanticState semantics;
      std::optional<KODI::VIDEO::GuiContentValidity> contentValidity;
+     std::optional<KODI::VIDEO::GuiProducerCompletion> producerCompletion;
      std::function<void()> cleanupObserver;
    };
 

@@ -160,6 +160,48 @@ struct GuiContentValidity
   GuiRenderRegion validRegion;
 };
 
+// Producer completion is a separate fact from content validity. The resource
+// owner publishes it only for the exact resource whose producer interval ended.
+struct GuiProducerCompletion
+{
+  GuiCompositeResourceIdentity resource;
+  bool completed{false};
+};
+
+struct GuiConsumerObservation
+{
+  GuiCompositeResourceIdentity resource;
+  bool available{false};
+};
+
+enum class GuiConsumerReadinessResult
+{
+  READY,
+  CONTENT_INVALID,
+  PRODUCER_INCOMPLETE,
+  RESOURCE_MISMATCH,
+  CONSUMER_UNAVAILABLE,
+};
+
+// This is a pure semantic gate. Backend ordering or synchronization evidence
+// is reduced to the completed producer observation before reaching this API.
+[[nodiscard]] inline GuiConsumerReadinessResult QualifyGuiConsumerUse(
+    const GuiContentValidity& validity,
+    const GuiProducerCompletion& completion,
+    const GuiConsumerObservation& consumer)
+{
+  if (!validity.resource.IsValid() || validity.content == GuiContentKind::UNDEFINED ||
+      validity.validRegion.IsEmpty())
+    return GuiConsumerReadinessResult::CONTENT_INVALID;
+  if (completion.resource != validity.resource || consumer.resource != validity.resource)
+    return GuiConsumerReadinessResult::RESOURCE_MISMATCH;
+  if (!completion.completed)
+    return GuiConsumerReadinessResult::PRODUCER_INCOMPLETE;
+  if (!consumer.available)
+    return GuiConsumerReadinessResult::CONSUMER_UNAVAILABLE;
+  return GuiConsumerReadinessResult::READY;
+}
+
 // A short-lived observation supplied by the existing resource owner. It is
 // deliberately not a second lifetime or ownership authority.
 struct GuiRenderPassTargetObservation

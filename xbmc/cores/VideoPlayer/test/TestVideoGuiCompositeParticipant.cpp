@@ -135,6 +135,46 @@ TEST(TestVideoGuiCompositeParticipant, GuiSemanticFactsRemainIndependent)
   EXPECT_EQ(validWithoutComposition.composition, GuiCompositionRequirement::NOT_REQUIRED);
 }
 
+TEST(TestVideoGuiCompositeParticipant, ConsumerReadinessRequiresCompletedExactProducer)
+{
+  const GuiContentValidity validity = Validity(7, GuiContentKind::VALID, {{0, 0, 64, 64}});
+  const GuiProducerCompletion incomplete{{7}, false};
+  const GuiProducerCompletion complete{{7}, true};
+  const GuiConsumerObservation consumer{{7}, true};
+
+  EXPECT_EQ(QualifyGuiConsumerUse(validity, incomplete, consumer),
+            GuiConsumerReadinessResult::PRODUCER_INCOMPLETE);
+  EXPECT_EQ(QualifyGuiConsumerUse(validity, complete, consumer),
+            GuiConsumerReadinessResult::READY);
+}
+
+TEST(TestVideoGuiCompositeParticipant, ConsumerReadinessRejectsStaleOrInvalidEvidence)
+{
+  const GuiProducerCompletion complete{{7}, true};
+  const GuiConsumerObservation consumer{{7}, true};
+  EXPECT_EQ(QualifyGuiConsumerUse(Validity(8, GuiContentKind::VALID, {{0, 0, 64, 64}}),
+                                  complete, consumer),
+            GuiConsumerReadinessResult::RESOURCE_MISMATCH);
+  EXPECT_EQ(QualifyGuiConsumerUse(Validity(7, GuiContentKind::UNDEFINED, {{0, 0, 64, 64}}),
+                                  complete, consumer),
+            GuiConsumerReadinessResult::CONTENT_INVALID);
+  EXPECT_EQ(QualifyGuiConsumerUse(Validity(7, GuiContentKind::VALID, {{0, 0, 64, 64}}),
+                                  complete, GuiConsumerObservation{{7}, false}),
+            GuiConsumerReadinessResult::CONSUMER_UNAVAILABLE);
+}
+
+TEST(TestVideoGuiCompositeParticipant, ConsumerReadinessDoesNotUseOtherGenerations)
+{
+  const GuiContentValidity validity = Validity(7, GuiContentKind::VALID, {{0, 0, 64, 64}});
+  const GuiConsumerObservation consumer{{7}, true};
+
+  EXPECT_EQ(QualifyGuiConsumerUse(validity, GuiProducerCompletion{{8}, true}, consumer),
+            GuiConsumerReadinessResult::RESOURCE_MISMATCH);
+  EXPECT_EQ(QualifyGuiConsumerUse(validity, GuiProducerCompletion{{7}, true},
+                                   GuiConsumerObservation{{8}, true}),
+            GuiConsumerReadinessResult::RESOURCE_MISMATCH);
+}
+
 TEST(TestVideoGuiCompositeParticipant, GuiContentDoesNotEncodeParticipantOwnership)
 {
   const GuiSemanticState state{GuiContentKind::TRANSPARENT, {true},
