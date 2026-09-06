@@ -75,5 +75,14 @@ struct DisplayOutputSnapshot
   bool operator==(const DisplayOutputSnapshot&) const = default;
 };
 
+//! Compare observed output data without considering publication generation.
+inline bool SameDisplayOutputSnapshotPayload(const DisplayOutputSnapshot& lhs,
+                                             const DisplayOutputSnapshot& rhs)
+{
+  return lhs.identity == rhs.identity && lhs.currentMode == rhs.currentMode &&
+         lhs.preferredMode == rhs.preferredMode && lhs.advertisedModes == rhs.advertisedModes &&
+         lhs.physicalMillimeterExtent == rhs.physicalMillimeterExtent;
+}
+
 } // namespace WINDOWING
 } // namespace KODI

@@ -10,6 +10,7 @@
 
 #include "ColorManager.h"
 #include "Connection.h"
+#include "DisplayOutputAuthority.h"
 #include "Output.h"
 #include "Seat.h"
 #include "SeatInputProcessing.h"
@@ -22,6 +23,7 @@
 #include "threads/Event.h"
 #include "utils/ActorProtocol.h"
 #include "windowing/WinSystem.h"
+#include "windowing/DisplayOutput.h"
 
 #include <atomic>
 #include <chrono>
@@ -95,6 +97,11 @@ public:
   const PresentationGeometry& GetPresentationGeometry() const
   {
     return m_presentationGeometry;
+  }
+
+  const std::optional<DisplayOutputSnapshot>& GetDisplayOutputSnapshot() const
+  {
+    return m_displayOutputSnapshot;
   }
 
   float GetSyncOutputRefreshRate();
@@ -265,6 +272,7 @@ private:
   // Called when wl_output::done is received for an output, i.e. associated
   // information like modes is available
   void OnOutputDone(std::uint32_t name);
+  void UpdateDisplayOutputAuthority();
   void UpdateBufferScale();
   void ApplyBufferScale();
   void ApplyViewportSizes();
@@ -362,6 +370,10 @@ private:
   /// compositor
   std::set<std::shared_ptr<COutput>> m_surfaceOutputs;
   CCriticalSection m_surfaceOutputsMutex;
+  DisplayOutputAuthorityState m_displayOutputAuthorityState{
+      DisplayOutputAuthorityState::UNAVAILABLE};
+  std::optional<DisplayOutputSnapshot> m_displayOutputSnapshot;
+  std::uint64_t m_nextDisplayOutputGeneration{0};
   /// Size of our surface in "surface coordinates" (i.e. without scaling applied)
   /// and without window decorations
   CSizeInt m_surfaceSize;

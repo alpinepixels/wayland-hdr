@@ -28,6 +28,7 @@ if("wayland" IN_LIST CORE_PLATFORM_NAME_LC)
                       ../windowing/wayland/test/TestImageDescriptionPreparationPlatform.cpp
                       ../windowing/wayland/test/TestQualifiedOutputSurfaceTransition.cpp
                       ../windowing/wayland/test/TestDisplayOutputSnapshot.cpp
+                      ../windowing/wayland/test/TestDisplayOutputAuthority.cpp
                       ../windowing/wayland/test/TestOpenGLContextLifetime.cpp
                       ../windowing/wayland/test/TestWaylandGuiCompositeGlLifecycle.cpp
                       ../windowing/wayland/test/TestWinEventsWayland.cpp)

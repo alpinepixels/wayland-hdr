@@ -11,6 +11,7 @@
 #include "cores/VideoPlayer/VideoColorRenderExecution.h"
 #include "CompileInfo.h"
 #include "Connection.h"
+#include "DisplayOutputSnapshot.h"
 #include "OSScreenSaverIdleInhibitUnstableV1.h"
 #include "OptionalsReg.h"
 #include "Registry.h"
@@ -289,6 +290,7 @@ bool CWinSystemWayland::CreateNewWindow(const std::string& name,
       std::unique_lock lock(m_surfaceOutputsMutex);
       m_surfaceOutputs.emplace(output);
       lock.unlock();
+      UpdateDisplayOutputAuthority();
       if (m_colorManager)
         static_cast<void>(
             m_colorManager->SetOutput(output->GetGlobalName(), output->GetWaylandOutput()));
@@ -312,6 +314,7 @@ bool CWinSystemWayland::CreateNewWindow(const std::string& name,
         if (!m_surfaceOutputs.empty())
           replacementOutput = *m_surfaceOutputs.begin();
       }
+      UpdateDisplayOutputAuthority();
 
       if (m_colorManager && m_colorManager->UnsetOutput(output->GetGlobalName()) &&
           replacementOutput)
@@ -505,6 +508,8 @@ void CWinSystemWayland::CompleteWaylandWindowDestruction()
   m_seats.clear();
   m_lastSetOutput.proxy_release();
   m_surfaceOutputs.clear();
+  m_displayOutputSnapshot.reset();
+  m_displayOutputAuthorityState = DisplayOutputAuthorityState::UNAVAILABLE;
   m_surfaceSubmissions.clear();
   m_seatRegistry.reset();
 }
@@ -1422,7 +1427,53 @@ void CWinSystemWayland::OnOutputDone(std::uint32_t name)
     m_protocol.SendOutMessage(WinSystemWaylandProtocol::OUTPUT_HOTPLUG);
   }
 
+  UpdateDisplayOutputAuthority();
   UpdateBufferScale();
+}
+
+void CWinSystemWayland::UpdateDisplayOutputAuthority()
+{
+  DisplayOutputAuthoritySelection selection;
+  std::size_t enteredOutputCount{0};
+  {
+    std::unique_lock lock(m_surfaceOutputsMutex);
+    enteredOutputCount = m_surfaceOutputs.size();
+    selection = SelectObservedDisplayOutput(m_surfaceOutputs);
+  }
+
+  if (selection.state != DisplayOutputAuthorityState::AUTHORITATIVE)
+  {
+    if (m_displayOutputAuthorityState != selection.state)
+    {
+      CLog::LogF(LOGDEBUG, "DisplayOutputAuthority: state={} enteredOutputs={}",
+                 selection.state == DisplayOutputAuthorityState::AMBIGUOUS ? "ambiguous"
+                                                                            : "unavailable",
+                 enteredOutputCount);
+    }
+    m_displayOutputAuthorityState = selection.state;
+    m_displayOutputSnapshot.reset();
+    return;
+  }
+
+  auto nextSnapshot = BuildDisplayOutputSnapshot(*selection.output);
+  if (!m_displayOutputSnapshot ||
+      !SameDisplayOutputSnapshotPayload(*m_displayOutputSnapshot, nextSnapshot))
+  {
+    if (m_nextDisplayOutputGeneration == std::numeric_limits<std::uint64_t>::max())
+    {
+      CLog::Log(LOGERROR, "DisplayOutputAuthority: generation exhausted");
+      return;
+    }
+
+    nextSnapshot.generation = DisplayOutputGeneration{++m_nextDisplayOutputGeneration};
+    const auto& mode = nextSnapshot.currentMode;
+    CLog::LogF(LOGDEBUG, "DisplayOutputAuthority: state=authoritative backendId={} mode={}x{}@{}mHz generation={}",
+               nextSnapshot.identity.backendId.value_or(""), mode ? mode->pixelExtent.Width() : 0,
+               mode ? mode->pixelExtent.Height() : 0, mode ? mode->refreshMilliHz : 0,
+               nextSnapshot.generation->value);
+    m_displayOutputSnapshot = std::move(nextSnapshot);
+  }
+  m_displayOutputAuthorityState = selection.state;
 }
 
 void CWinSystemWayland::OnOutputRemoved(std::uint32_t name)

@@ -11,6 +11,7 @@ set(SOURCES ColorManagementCapabilities.cpp
             ImageDescriptionPreparationPlatform.cpp
             ImageDescriptionPreparationHandoff.cpp
             ColorManager.cpp
+            DisplayOutputAuthority.cpp
             DisplayOutputSnapshot.cpp
             Connection.cpp
             OptionalsReg.cpp
@@ -44,6 +45,7 @@ set(HEADERS ColorManagementCapabilities.h
             ImageDescriptionPreparationHandoff.h
             QualifiedOutputSurfaceTransition.h
             ColorManager.h
+            DisplayOutputAuthority.h
             DisplayOutputSnapshot.h
             PresentationGeometryPublication.h
             Connection.h
