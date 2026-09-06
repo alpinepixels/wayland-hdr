@@ -399,8 +399,27 @@ bool CWinSystemWayland::CreateNewWindow(const std::string& name,
   ApplyOpaqueRegion();
   ApplyWindowGeometry();
 
-  // Update resolution with real size as it could have changed due to configure()
-  UpdateDesktopResolution(res, res.strOutput, m_bufferSize.Width(), m_bufferSize.Height(), res.fRefreshRate, 0);
+  // Keep physical display mode compatibility state separate from the drawable.
+  if (m_displayOutputSnapshot && m_displayOutputSnapshot->currentMode)
+  {
+    const auto& mode = *m_displayOutputSnapshot->currentMode;
+    const float refreshRate = ConvertDisplayOutputRefreshRate(mode.refreshMilliHz);
+    UpdateDesktopResolution(res, res.strOutput, mode.pixelExtent.Width(), mode.pixelExtent.Height(),
+                            refreshRate, 0);
+    m_appliedPhysicalDisplayMode = mode;
+    CLog::LogF(LOGDEBUG,
+               "StartupDisplay: physicalAuthority=authoritative physicalMode={}x{}@{}mHz "
+               "drawable={}x{} source=DisplayOutputSnapshot",
+               mode.pixelExtent.Width(), mode.pixelExtent.Height(), mode.refreshMilliHz,
+               m_bufferSize.Width(), m_bufferSize.Height());
+  }
+  else
+  {
+    CLog::LogF(LOGDEBUG,
+               "StartupDisplay: physicalAuthority=unavailable drawable={}x{} "
+               "compatibilityMode=preserved fabricatedMode=no",
+               m_bufferSize.Width(), m_bufferSize.Height());
+  }
   res.bFullScreen = fullScreen;
 
   // Now start processing events
@@ -1069,7 +1088,8 @@ void CWinSystemWayland::SetResolutionInternal(CSizeInt size,
     RESOLUTION res{RES_INVALID};
     if (fullScreen && currentPhysicalMode)
     {
-      const float refreshRate = static_cast<float>(currentPhysicalMode->refreshMilliHz) / 1000.0f;
+      const float refreshRate =
+          ConvertDisplayOutputRefreshRate(currentPhysicalMode->refreshMilliHz);
       res = FindMatchingCustomResolution(currentPhysicalMode->pixelExtent, refreshRate);
       if (res == RES_INVALID)
       {

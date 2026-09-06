@@ -24,6 +24,12 @@ TEST(TestDisplayOutputSnapshot, ConvertsExactModeValues)
   EXPECT_FALSE(mode.preferred);
 }
 
+TEST(TestDisplayOutputSnapshot, ConvertsMilliHzRefreshWithoutRounding)
+{
+  EXPECT_FLOAT_EQ(ConvertDisplayOutputRefreshRate(144000), 144.0f);
+  EXPECT_FLOAT_EQ(ConvertDisplayOutputRefreshRate(143976), 143.976f);
+}
+
 TEST(TestDisplayOutputSnapshot, PreservesObservationFlagsIndependently)
 {
   const auto current = ConvertDisplayOutputMode({{3840, 2160}, 144000}, true, false);

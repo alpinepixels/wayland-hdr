@@ -26,6 +26,9 @@ namespace WAYLAND
                                                             bool current,
                                                             bool preferred);
 
+//! Convert exact milli-Hz refresh to the legacy RESOLUTION_INFO representation.
+[[nodiscard]] float ConvertDisplayOutputRefreshRate(std::int32_t refreshMilliHz);
+
 } // namespace WAYLAND
 } // namespace WINDOWING
 } // namespace KODI
