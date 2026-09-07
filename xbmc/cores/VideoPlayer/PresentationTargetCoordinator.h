@@ -82,8 +82,6 @@ struct PresentationTargetRetirementEvidence
       PresentationTargetRetirementEvidenceState::UNKNOWN};
   PresentationTargetRetirementEvidenceState output{
       PresentationTargetRetirementEvidenceState::UNKNOWN};
-  PresentationTargetRetirementEvidenceState physicalCompletions{
-      PresentationTargetRetirementEvidenceState::UNKNOWN};
 };
 
 struct PresentationTargetInstance

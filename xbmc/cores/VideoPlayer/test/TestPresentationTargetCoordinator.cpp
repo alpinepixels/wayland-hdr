@@ -63,7 +63,6 @@ PresentationTargetRetirementEvidence CompleteEvidence(PresentationTargetGenerati
           PresentationTargetRetirementEvidenceState::COMPLETE,
           PresentationTargetRetirementEvidenceState::COMPLETE,
           PresentationTargetRetirementEvidenceState::COMPLETE,
-          PresentationTargetRetirementEvidenceState::COMPLETE,
           PresentationTargetRetirementEvidenceState::COMPLETE};
 }
 

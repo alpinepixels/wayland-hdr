@@ -231,7 +231,7 @@ PresentationTargetCoordinatorResult QualifyPresentationTargetRetirement(
     return PresentationTargetCoordinatorResult::NEW_USE_OPEN;
 
   const auto states = {evidence.frameReferences, evidence.guiReferences, evidence.realization,
-                       evidence.output, evidence.physicalCompletions};
+                       evidence.output};
   for (const auto state : states)
   {
     if (state == PresentationTargetRetirementEvidenceState::UNKNOWN)
