@@ -755,6 +755,13 @@ public:
   {
     return {};
   }
+  virtual KODI::VIDEO::PresentationTargetRealizationRetirementRequestResult
+  RequestPresentationTargetRealizationRetirement(
+      const KODI::VIDEO::PresentationTargetGeneration& /*targetGeneration*/,
+      const KODI::VIDEO::PresentationTargetIdentity& /*targetIdentity*/)
+  {
+    return KODI::VIDEO::PresentationTargetRealizationRetirementRequestResult::NOT_PARTICIPATING;
+  }
   virtual void BindPresentationTargetRealization(
       const KODI::VIDEO::PresentationTargetRealizationBinding& /*binding*/)
   {

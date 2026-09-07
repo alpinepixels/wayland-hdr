@@ -96,6 +96,10 @@ public:
                                           uint32_t fieldFlags) override;
   KODI::VIDEO::PresentationTargetRealizationParticipantObservation
   GetPresentationTargetRealizationObservation() const override;
+  KODI::VIDEO::PresentationTargetRealizationRetirementRequestResult
+  RequestPresentationTargetRealizationRetirement(
+      const KODI::VIDEO::PresentationTargetGeneration& targetGeneration,
+      const KODI::VIDEO::PresentationTargetIdentity& targetIdentity) override;
   void BindPresentationTargetRealization(
       const KODI::VIDEO::PresentationTargetRealizationBinding& binding) override;
   KODI::VIDEO::ColorOutputSignalSubmissionStatus SubmitColorOutputSignal(

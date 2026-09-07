@@ -9783,6 +9783,36 @@ bool CRenderManager::BindPresentationTargetRealization(
   return m_pRenderer == renderer && m_rendererExecutionGeneration == rendererGeneration;
 }
 
+KODI::VIDEO::PresentationTargetRealizationRetirementRequestResult
+CRenderManager::RequestPresentationTargetRealizationRetirement(
+    const KODI::VIDEO::PresentationTargetGeneration& targetGeneration,
+    const KODI::VIDEO::PresentationTargetIdentity& targetIdentity)
+{
+  std::unique_lock lifecycleLock(m_rendererLifecycleMutex);
+
+  CBaseRenderer* renderer{nullptr};
+  uint64_t rendererGeneration{0};
+  {
+    std::unique_lock stateLock(m_statelock);
+    renderer = m_pRenderer;
+    rendererGeneration = m_rendererExecutionGeneration;
+  }
+  if (!renderer || rendererGeneration == 0)
+  {
+    return KODI::VIDEO::PresentationTargetRealizationRetirementRequestResult::NOT_PARTICIPATING;
+  }
+
+  const auto result = renderer->RequestPresentationTargetRealizationRetirement(
+      targetGeneration, targetIdentity);
+
+  std::unique_lock stateLock(m_statelock);
+  if (m_pRenderer != renderer || m_rendererExecutionGeneration != rendererGeneration)
+  {
+    return KODI::VIDEO::PresentationTargetRealizationRetirementRequestResult::STALE_TARGET;
+  }
+  return result;
+}
+
 CRenderManager::RetirementLivenessSnapshot
 CRenderManager::BuildRetirementLivenessSnapshotLocked(
     std::chrono::steady_clock::time_point now,

@@ -60,6 +60,15 @@ enum class PresentationTargetRealizationQualification
   INVALID,
 };
 
+enum class PresentationTargetRealizationRetirementRequestResult
+{
+  NOT_PARTICIPATING,
+  REQUESTED,
+  ALREADY_REQUESTED,
+  INVALID_REQUEST,
+  STALE_TARGET,
+};
+
 struct PresentationTargetRealizationRetirementObservation
 {
   PresentationTargetGeneration targetGeneration;

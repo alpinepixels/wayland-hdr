@@ -32,6 +32,20 @@ class FakeParticipant
 public:
   void Bind(const PresentationTargetRealizationBinding& binding) { m_binding = binding; }
 
+  PresentationTargetRealizationRetirementRequestResult RequestRetirement(
+      const PresentationTargetGeneration& generation, const PresentationTargetIdentity& identity)
+  {
+    if (!generation.IsValid() || !identity.IsValid())
+      return PresentationTargetRealizationRetirementRequestResult::INVALID_REQUEST;
+    if (!m_binding || m_binding->targetGeneration != generation ||
+        m_binding->targetIdentity != identity)
+      return PresentationTargetRealizationRetirementRequestResult::STALE_TARGET;
+    if (m_retirementRequested)
+      return PresentationTargetRealizationRetirementRequestResult::ALREADY_REQUESTED;
+    m_retirementRequested = true;
+    return PresentationTargetRealizationRetirementRequestResult::REQUESTED;
+  }
+
   PresentationTargetRealizationParticipantObservation Observe() const
   {
     PresentationTargetRealizationParticipantObservation result;
@@ -46,6 +60,7 @@ public:
 
 private:
   std::optional<PresentationTargetRealizationBinding> m_binding;
+  bool m_retirementRequested{};
 };
 } // namespace
 
@@ -96,4 +111,31 @@ TEST(TestPresentationTargetRealizationParticipant, StaleGenerationRemainsStale)
                 replacement.targetGeneration, replacement.targetIdentity, binding,
                 *observation.realization),
             PresentationTargetRealizationQualification::STALE_TARGET_GENERATION);
+}
+
+TEST(TestPresentationTargetRealizationParticipant, ExactRetirementRequestIsIdempotent)
+{
+  FakeParticipant participant;
+  const auto binding = Binding();
+  participant.Bind(binding);
+
+  EXPECT_EQ(participant.RequestRetirement(binding.targetGeneration, binding.targetIdentity),
+            PresentationTargetRealizationRetirementRequestResult::REQUESTED);
+  EXPECT_EQ(participant.RequestRetirement(binding.targetGeneration, binding.targetIdentity),
+            PresentationTargetRealizationRetirementRequestResult::ALREADY_REQUESTED);
+}
+
+TEST(TestPresentationTargetRealizationParticipant, WrongRetirementCorrelationIsRejected)
+{
+  FakeParticipant participant;
+  const auto binding = Binding();
+  participant.Bind(binding);
+
+  auto wrongIdentity = binding.targetIdentity;
+  wrongIdentity.drawable = KODI::WINDOWING::PresentationDrawableGeneration{2};
+
+  EXPECT_EQ(participant.RequestRetirement(PresentationTargetGeneration{6}, binding.targetIdentity),
+            PresentationTargetRealizationRetirementRequestResult::STALE_TARGET);
+  EXPECT_EQ(participant.RequestRetirement(binding.targetGeneration, wrongIdentity),
+            PresentationTargetRealizationRetirementRequestResult::STALE_TARGET);
 }

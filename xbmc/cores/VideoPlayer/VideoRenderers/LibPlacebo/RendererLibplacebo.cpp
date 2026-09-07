@@ -425,6 +425,7 @@ struct CRendererLibplacebo::StandaloneGraph
   std::unique_ptr<CVaapiDmaBufExportAdapter> vaapiExporter;
   KODI::WINDOWING::WAYLAND::OpenGLContextRetirementObserverRegistration observerRegistration;
   bool admissionClosed{true};
+  bool presentationTargetRetirementRequested{};
   bool executionQualified{};
   bool nativeResourcesRetired{};
   std::optional<KODI::VIDEO::VideoOutputColorState> acknowledgedOutput;
@@ -441,7 +442,47 @@ struct CRendererLibplacebo::StandaloneGraph
   void BindPresentationTargetRealization(
       const KODI::VIDEO::PresentationTargetRealizationBinding& binding)
   {
-    realizationBinding = binding.IsStructurallyValid() ? std::optional{binding} : std::nullopt;
+    if (!binding.IsStructurallyValid())
+      return;
+    if (presentationTargetRetirementRequested && realizationBinding &&
+        realizationBinding->targetGeneration == binding.targetGeneration &&
+        realizationBinding->targetIdentity == binding.targetIdentity)
+    {
+      return;
+    }
+    if (!realizationBinding || realizationBinding->targetGeneration != binding.targetGeneration ||
+        realizationBinding->targetIdentity != binding.targetIdentity)
+    {
+      presentationTargetRetirementRequested = false;
+    }
+    realizationBinding = binding;
+  }
+
+  [[nodiscard]] KODI::VIDEO::PresentationTargetRealizationRetirementRequestResult
+  RequestPresentationTargetRealizationRetirement(
+      const KODI::VIDEO::PresentationTargetGeneration& targetGeneration,
+      const KODI::VIDEO::PresentationTargetIdentity& targetIdentity)
+  {
+    using Result = KODI::VIDEO::PresentationTargetRealizationRetirementRequestResult;
+    if (!targetGeneration.IsValid() || !targetIdentity.IsValid())
+      return Result::INVALID_REQUEST;
+    if (!realizationBinding)
+      return Result::STALE_TARGET;
+    if (realizationBinding->targetGeneration != targetGeneration ||
+        realizationBinding->targetIdentity != targetIdentity)
+    {
+      return Result::STALE_TARGET;
+    }
+    if (presentationTargetRetirementRequested)
+      return Result::ALREADY_REQUESTED;
+
+    presentationTargetRetirementRequested = true;
+    admissionClosed = true;
+    if (isolatedTargets)
+      isolatedTargets->RequestReleaseAll();
+    if (target)
+      static_cast<void>(target->RequestRetirement());
+    return Result::REQUESTED;
   }
 
   [[nodiscard]] KODI::VIDEO::PresentationTargetRealizationObservation
@@ -2726,6 +2767,19 @@ CRendererLibplacebo::GetPresentationTargetRealizationObservation() const
   result.retirement = m_graph->ObservePresentationTargetRealizationRetirement();
   result.realizationIdentity = m_graph->ObserveCurrentPresentationTargetRealizationIdentity();
   return result;
+}
+
+KODI::VIDEO::PresentationTargetRealizationRetirementRequestResult
+CRendererLibplacebo::RequestPresentationTargetRealizationRetirement(
+    const KODI::VIDEO::PresentationTargetGeneration& targetGeneration,
+    const KODI::VIDEO::PresentationTargetIdentity& targetIdentity)
+{
+  if (!m_graph)
+  {
+    return KODI::VIDEO::PresentationTargetRealizationRetirementRequestResult::NOT_PARTICIPATING;
+  }
+  return m_graph->RequestPresentationTargetRealizationRetirement(targetGeneration,
+                                                                 targetIdentity);
 }
 
 void CRendererLibplacebo::BindPresentationTargetRealization(
