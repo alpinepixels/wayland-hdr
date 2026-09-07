@@ -1,5 +1,6 @@
 set(SOURCES TestAudioFrameAdmission.cpp
             TestGuiCompositionColorDomain.cpp
+            TestGuiCompositionAlphaBlend.cpp
             TestGuiCompositionReferenceWhite.cpp
             TestAudioTransportCancellation.cpp
             TestAudioTransport.cpp
