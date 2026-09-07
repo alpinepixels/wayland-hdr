@@ -1582,6 +1582,20 @@ CColorManager::GetGuiCompositeParticipantSnapshot() const
   return m_activeOutputTransactionCoordinator->GetGuiParticipantSnapshot();
 }
 
+KODI::VIDEO::GuiCompositeParticipantStatus CColorManager::BeginGuiConsumerUse(
+    const KODI::VIDEO::GuiCompositeResourceIdentity& resource,
+    const KODI::VIDEO::PresentationTargetUseCorrelation& target)
+{
+  return m_activeOutputTransactionCoordinator->BeginGuiConsumerUse(resource, target);
+}
+
+KODI::VIDEO::GuiCompositeParticipantStatus CColorManager::EndGuiConsumerUse(
+    const KODI::VIDEO::GuiCompositeResourceIdentity& resource,
+    const KODI::VIDEO::PresentationTargetUseCorrelation& target)
+{
+  return m_activeOutputTransactionCoordinator->EndGuiConsumerUse(resource, target);
+}
+
 KODI::VIDEO::GuiCompositeParticipantStatus CColorManager::CompleteGuiCompositeRetirement(
     const KODI::VIDEO::GuiCompositeResourceIdentity& resource,
     KODI::VIDEO::GuiCompositeRetirementCompletion completion)

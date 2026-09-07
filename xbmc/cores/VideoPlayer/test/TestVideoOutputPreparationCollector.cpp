@@ -26,7 +26,8 @@ namespace
 {
 OutputPresentationAuthorization Authorization(uint64_t sequence = 2, uint64_t handleGeneration = 3)
 {
-  return {OutputAuthorizationOwner::PRESENTATION, {1, sequence, 4}, {5, handleGeneration}, 6, 7, 8};
+  return {OutputAuthorizationOwner::PRESENTATION, {1, sequence, 4}, {5, handleGeneration}, 6, 7,
+          8, std::nullopt};
 }
 
 VideoOutputColorState PqOutput()

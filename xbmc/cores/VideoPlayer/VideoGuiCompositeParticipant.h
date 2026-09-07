@@ -174,6 +174,15 @@ struct GuiConsumerObservation
   bool available{false};
 };
 
+struct GuiCompositeTargetUse
+{
+  GuiCompositeResourceIdentity resource;
+  PresentationTargetUseCorrelation target;
+
+  [[nodiscard]] bool IsValid() const { return resource.IsValid() && target.IsValid(); }
+  bool operator==(const GuiCompositeTargetUse&) const = default;
+};
+
 enum class GuiConsumerReadinessResult
 {
   READY,
@@ -433,6 +442,7 @@ struct GuiCompositeParticipantSnapshot
   std::optional<GuiCompositeParticipantCandidate> active;
   std::vector<GuiCompositeRetirementRecord> retiring;
   bool activePhysicalResourceAvailable{false};
+  std::optional<GuiCompositeTargetUse> consumerUse;
 };
 
 // Locking is supplied by the authoritative output transaction which hosts this
@@ -631,6 +641,7 @@ public:
     m_lease.reset();
     m_requalifying.reset();
     m_active.reset();
+    m_consumerUse.reset();
     m_activePhysicalResourceAvailable = false;
     m_state = m_retiring.empty() ? GuiCompositeParticipantState::ABSENT
                                  : GuiCompositeParticipantState::RETIRING;
@@ -654,6 +665,32 @@ public:
     return GuiCompositeParticipantStatus::COMPLETE;
   }
 
+  [[nodiscard]] GuiCompositeParticipantStatus BeginConsumerUse(
+      const GuiCompositeResourceIdentity& resource,
+      const PresentationTargetUseCorrelation& target)
+  {
+    if (!resource.IsValid() || !target.IsValid() || !m_active ||
+        m_active->resource != resource || m_state != GuiCompositeParticipantState::ACTIVE)
+      return GuiCompositeParticipantStatus::STALE;
+    const GuiCompositeTargetUse use{resource, target};
+    if (m_consumerUse)
+      return *m_consumerUse == use ? GuiCompositeParticipantStatus::DUPLICATE
+                                   : GuiCompositeParticipantStatus::STALE;
+    m_consumerUse = use;
+    return GuiCompositeParticipantStatus::ACCEPTED;
+  }
+
+  [[nodiscard]] GuiCompositeParticipantStatus EndConsumerUse(
+      const GuiCompositeResourceIdentity& resource,
+      const PresentationTargetUseCorrelation& target)
+  {
+    const GuiCompositeTargetUse use{resource, target};
+    if (!m_consumerUse || *m_consumerUse != use)
+      return GuiCompositeParticipantStatus::STALE;
+    m_consumerUse.reset();
+    return GuiCompositeParticipantStatus::COMPLETE;
+  }
+
   // A context can destroy the physical object, but not the active immutable
   // contract. The backend must subsequently prepare a new resource against
   // that contract through the normal candidate path.
@@ -669,7 +706,7 @@ public:
   [[nodiscard]] GuiCompositeParticipantSnapshot GetSnapshot() const
   {
     return {m_state, m_preparing, m_ready, m_requalifying, m_active, m_retiring,
-            m_activePhysicalResourceAvailable};
+            m_activePhysicalResourceAvailable, m_consumerUse};
   }
 
   [[nodiscard]] bool HasLiveState() const
@@ -790,6 +827,7 @@ private:
   std::optional<GuiCompositeParticipantCandidate> m_active;
   std::vector<GuiCompositeRetirementRecord> m_retiring;
   bool m_activePhysicalResourceAvailable{false};
+  std::optional<GuiCompositeTargetUse> m_consumerUse;
 };
 
 } // namespace KODI::VIDEO

@@ -135,7 +135,7 @@ OutputImageDescriptionPreparationCommand Command(uint64_t requestGeneration = 11
                            {1, 4},
                            5,
                            6,
-                           7};
+                           7, std::nullopt};
   command.desiredOutput.encoding = OutputEncoding::SDR_BT709;
   command.desiredOutput.mode = VideoOutputMode::SDR;
   command.parameters = {OutputSurfaceEncoding::SDR, OutputColorPrimaries::BT709,

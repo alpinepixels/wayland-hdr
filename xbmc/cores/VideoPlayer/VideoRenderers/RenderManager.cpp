@@ -4608,7 +4608,8 @@ std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommand> CRenderManager::
                            slot.presentation->handle,
                            policy.rendererGeneration,
                            policy.displayGeneration,
-                           policy.settingsGeneration};
+                           policy.settingsGeneration,
+                           slot.presentation->targetUse};
   command.policy = {policy.desiredOutput, policy.rendererGeneration, policy.displayGeneration,
                     policy.settingsGeneration, policy.outputEnvironment};
   command.policy.execution = policy.execution;
@@ -4667,7 +4668,8 @@ std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommand> CRenderManager::
                            RenderFrameHandle::ReservedPresentation(),
                            snapshots->renderer.generation,
                            snapshots->display.generation,
-                           snapshots->settings.generation};
+                           snapshots->settings.generation,
+                           std::nullopt};
   command.policy = {sdr,
                     snapshots->renderer.generation,
                     snapshots->display.generation,

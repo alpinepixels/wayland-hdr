@@ -144,7 +144,7 @@ WaylandActivationReceiverQualification Qualification(uint64_t preparedResourceGe
   qualification.outputLifetimeGeneration = 401;
   qualification.bindingGeneration = 501;
   qualification.authorization = {OutputAuthorizationOwner::PRESENTATION, {1, 2, 3}, {1, 4},
-                                 5, 6, 7};
+                                 5, 6, 7, std::nullopt};
   qualification.preparedResourceGeneration = preparedResourceGeneration;
   return qualification;
 }

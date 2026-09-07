@@ -596,6 +596,22 @@ CWinSystemWayland::GetGuiCompositeParticipantSnapshot() const
   return m_colorManager ? m_colorManager->GetGuiCompositeParticipantSnapshot() : std::nullopt;
 }
 
+KODI::VIDEO::GuiCompositeParticipantStatus CWinSystemWayland::BeginGuiConsumerUse(
+    const KODI::VIDEO::GuiCompositeResourceIdentity& resource,
+    const KODI::VIDEO::PresentationTargetUseCorrelation& target)
+{
+  return m_colorManager ? m_colorManager->BeginGuiConsumerUse(resource, target)
+                        : KODI::VIDEO::GuiCompositeParticipantStatus::CLOSED;
+}
+
+KODI::VIDEO::GuiCompositeParticipantStatus CWinSystemWayland::EndGuiConsumerUse(
+    const KODI::VIDEO::GuiCompositeResourceIdentity& resource,
+    const KODI::VIDEO::PresentationTargetUseCorrelation& target)
+{
+  return m_colorManager ? m_colorManager->EndGuiConsumerUse(resource, target)
+                        : KODI::VIDEO::GuiCompositeParticipantStatus::CLOSED;
+}
+
 KODI::VIDEO::GuiCompositeParticipantStatus CWinSystemWayland::CompleteGuiCompositeRetirement(
     const KODI::VIDEO::GuiCompositeResourceIdentity& resource,
     KODI::VIDEO::GuiCompositeRetirementCompletion completion)

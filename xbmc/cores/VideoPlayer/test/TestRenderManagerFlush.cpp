@@ -1957,7 +1957,7 @@ public:
         frame.handle,
         frame.colorPolicy.rendererGeneration,
         frame.colorPolicy.displayGeneration,
-        frame.colorPolicy.settingsGeneration};
+        frame.colorPolicy.settingsGeneration, std::nullopt};
     return manager.m_outputPreparationCollector.HasExactRenderTargetQualification(
         authorization, executionContextGeneration);
   }
@@ -13484,7 +13484,7 @@ TEST(TestRenderManagerOutputPreparation,
       {3, 41},
       101,
       102,
-      103};
+      103, std::nullopt};
 
   command.policy.desiredOutput.encoding = OutputEncoding::SDR_BT709;
   command.policy.desiredOutput.mode = VideoOutputMode::SDR;

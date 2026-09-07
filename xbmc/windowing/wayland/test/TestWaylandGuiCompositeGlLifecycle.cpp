@@ -218,7 +218,8 @@ using KODI::WINDOWING::WAYLAND::CWinSystemWaylandEGLContextGL;
 
 OutputPresentationAuthorization Authorization(uint64_t sequence)
 {
-  return {OutputAuthorizationOwner::PRESENTATION, {1, sequence, 1}, {2, sequence}, 3, 4, 5};
+  return {OutputAuthorizationOwner::PRESENTATION, {1, sequence, 1}, {2, sequence}, 3, 4, 5,
+          std::nullopt};
 }
 
 GuiCompositePreparationRequest Request(uint64_t sequence, float referenceWhiteNits = 203.0F)

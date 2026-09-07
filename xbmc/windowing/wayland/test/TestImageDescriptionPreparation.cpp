@@ -274,7 +274,7 @@ WaylandActivationReceiverQualification Qualification(uint64_t preparedResourceGe
   qualification.outputLifetimeGeneration = 401;
   qualification.bindingGeneration = 501;
   qualification.authorization = {KODI::VIDEO::OutputAuthorizationOwner::PRESENTATION,
-                                 {1, 2, 3}, {1, 4}, 5, 6, 7};
+                                 {1, 2, 3}, {1, 4}, 5, 6, 7, std::nullopt};
   qualification.preparedResourceGeneration = preparedResourceGeneration;
   return qualification;
 }
@@ -294,7 +294,7 @@ WaylandSdrUnsetOutputQualification SdrQualification()
   qualification.outputLifetimeGeneration = 401;
   qualification.bindingGeneration = 501;
   qualification.authorization = {KODI::VIDEO::OutputAuthorizationOwner::PRESENTATION,
-                                 {1, 2, 3}, {1, 4}, 5, 6, 7};
+                                 {1, 2, 3}, {1, 4}, 5, 6, 7, std::nullopt};
   return qualification;
 }
 
@@ -950,7 +950,7 @@ TEST(TestWaylandImageDescriptionPreparation,
   ASSERT_TRUE(coordinator->BindSdrTransitionTicket(lease, 91));
 
   auto successor = SdrCommand({KODI::VIDEO::OutputAuthorizationOwner::PRESENTATION,
-                               {1, 3, 3}, {1, 5}, 5, 6, 7},
+                               {1, 3, 3}, {1, 5}, 5, 6, 7, std::nullopt},
                               42, 8);
   ASSERT_EQ(coordinator->SubmitPendingOutputSuccessor(successor),
             WaylandPendingOutputSuccessorStatus::ACCEPTED);
@@ -1114,7 +1114,7 @@ TEST(TestWaylandImageDescriptionPreparation,
 
   auto desired = SdrQualification();
   desired.authorization = {KODI::VIDEO::OutputAuthorizationOwner::SYSTEM_NEUTRAL, {},
-                           RenderFrameHandle::ReservedPresentation(), 5, 6, 7};
+                           RenderFrameHandle::ReservedPresentation(), 5, 6, 7, std::nullopt};
   const auto command = SdrCommand(desired.authorization, 64, 13);
   ASSERT_FALSE(command.authorization.identity.IsValid());
   ASSERT_TRUE(command.authorization.handle.IsReservedPresentation());
@@ -1465,7 +1465,8 @@ TEST(TestWaylandImageDescriptionPreparation,
   ASSERT_TRUE(coordinator.BindSdrTransitionTicket(bLease, 601));
 
   const KODI::VIDEO::OutputPresentationAuthorization cAuthorization{
-      KODI::VIDEO::OutputAuthorizationOwner::PRESENTATION, {1, 9, 3}, {1, 9}, 5, 6, 7};
+      KODI::VIDEO::OutputAuthorizationOwner::PRESENTATION, {1, 9, 3}, {1, 9}, 5, 6, 7,
+      std::nullopt};
   const auto c = HdrCommand(cAuthorization, 122, 42);
   ASSERT_EQ(coordinator.SubmitPendingOutputSuccessor(c), WaylandPendingOutputSuccessorStatus::ACCEPTED);
   ASSERT_EQ(coordinator.CommitSdrTransition(
@@ -1524,7 +1525,8 @@ TEST(TestWaylandImageDescriptionPreparation,
             WaylandSdrTransitionReservationStatus::RESERVED);
   ASSERT_TRUE(coordinator.BindSdrTransitionTicket(bLease, 611));
   const KODI::VIDEO::OutputPresentationAuthorization authorization{
-      KODI::VIDEO::OutputAuthorizationOwner::PRESENTATION, {1, 14, 3}, {1, 14}, 5, 6, 7};
+      KODI::VIDEO::OutputAuthorizationOwner::PRESENTATION, {1, 14, 3}, {1, 14}, 5, 6, 7,
+      std::nullopt};
   const auto c = HdrCommand(authorization, 124, 44);
   ASSERT_EQ(coordinator.SubmitPendingOutputSuccessor(c), WaylandPendingOutputSuccessorStatus::ACCEPTED);
   ASSERT_EQ(coordinator.CommitSdrTransition(
@@ -1570,7 +1572,8 @@ TEST(TestWaylandImageDescriptionPreparation,
             WaylandSdrTransitionReservationStatus::RESERVED);
   ASSERT_TRUE(coordinator.BindSdrTransitionTicket(bLease, 651));
   const KODI::VIDEO::OutputPresentationAuthorization cAuthorization{
-      KODI::VIDEO::OutputAuthorizationOwner::PRESENTATION, {1, 12, 3}, {1, 12}, 5, 6, 7};
+      KODI::VIDEO::OutputAuthorizationOwner::PRESENTATION, {1, 12, 3}, {1, 12}, 5, 6, 7,
+      std::nullopt};
   const auto c = HdrCommand(cAuthorization, 126, 46);
   ASSERT_EQ(coordinator.SubmitPendingOutputSuccessor(c), WaylandPendingOutputSuccessorStatus::ACCEPTED);
   ASSERT_EQ(coordinator.CommitSdrTransition(
@@ -1645,7 +1648,8 @@ TEST(TestWaylandImageDescriptionPreparation,
             WaylandSdrTransitionReservationStatus::RESERVED);
   ASSERT_TRUE(coordinator.BindSdrTransitionTicket(bLease, 662));
   const KODI::VIDEO::OutputPresentationAuthorization cAuthorization{
-      KODI::VIDEO::OutputAuthorizationOwner::PRESENTATION, {1, 13, 3}, {1, 13}, 5, 6, 7};
+      KODI::VIDEO::OutputAuthorizationOwner::PRESENTATION, {1, 13, 3}, {1, 13}, 5, 6, 7,
+      std::nullopt};
   const auto c = HdrCommand(cAuthorization, 137, 57);
   ASSERT_EQ(coordinator.SubmitPendingOutputSuccessor(c), WaylandPendingOutputSuccessorStatus::ACCEPTED);
   ASSERT_EQ(coordinator.CommitSdrTransition(
@@ -1710,7 +1714,8 @@ TEST(TestWaylandImageDescriptionPreparation,
             WaylandSdrTransitionReservationStatus::RESERVED);
   ASSERT_TRUE(coordinator.BindSdrTransitionTicket(bLease, 701));
   const KODI::VIDEO::OutputPresentationAuthorization cAuthorization{
-      KODI::VIDEO::OutputAuthorizationOwner::PRESENTATION, {1, 10, 3}, {1, 10}, 5, 6, 7};
+      KODI::VIDEO::OutputAuthorizationOwner::PRESENTATION, {1, 10, 3}, {1, 10}, 5, 6, 7,
+      std::nullopt};
   const auto c = HdrCommand(cAuthorization, 132, 52);
   ASSERT_EQ(coordinator.SubmitPendingOutputSuccessor(c), WaylandPendingOutputSuccessorStatus::ACCEPTED);
   ASSERT_EQ(coordinator.CommitSdrTransition(

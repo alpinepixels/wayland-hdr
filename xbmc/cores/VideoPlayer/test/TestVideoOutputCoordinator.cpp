@@ -22,7 +22,8 @@ OutputPresentationAuthorization Presentation(uint64_t sequence = 1, uint64_t han
           {static_cast<int>(sequence % 5 + 1), handleGeneration},
           1,
           1,
-          1};
+          1,
+          std::nullopt};
 }
 
 OutputPresentationAuthorization Neutral()
@@ -32,7 +33,8 @@ OutputPresentationAuthorization Neutral()
           RenderFrameHandle::ReservedPresentation(),
           1,
           1,
-          1};
+          1,
+          std::nullopt};
 }
 
 VideoOutputContracts Pq()
@@ -87,6 +89,18 @@ OutputResourceTokens Prerequisites(uint64_t base = 10)
   tokens.target = OutputResourceToken{base + 2};
   tokens.gui = OutputResourceToken{base + 3};
   return tokens;
+}
+
+PresentationTargetIdentity Target(uint64_t surface, uint64_t drawable)
+{
+  const auto projection = PresentationTargetOutputProjection{
+      OutputSurfaceEncoding::SDR, OutputColorPrimaries::BT709, OutputColorTransfer::SDR,
+      OutputColorRange::FULL, OutputEncoding::SDR_BT709};
+  return *BuildPresentationTargetIdentity(
+      KODI::WINDOWING::PresentationSurfaceIdentity{surface},
+      KODI::WINDOWING::PresentationDrawableGeneration{drawable}, projection,
+      {PresentationTargetComponentModel::RGB, PresentationTargetPrecisionRequirement::UNKNOWN,
+       PresentationTargetAlphaRequirement::UNKNOWN});
 }
 
 uint64_t AuthorizeSurfaceActivation(VideoOutputCoordinator& coordinator,
@@ -498,6 +512,37 @@ TEST(TestVideoOutputCoordinator, RetirementNeedsExactCompletionForEveryResource)
                                           OutputResourceCompletion::TERMINAL_SUCCESS)
                 .code,
             OutputCoordinatorResultCode::STALE_RESOURCE_COMPLETION);
+}
+
+TEST(TestVideoOutputCoordinator, PresentationTargetOutputCorrelationUsesExactRetiringToken)
+{
+  VideoOutputCoordinator coordinator;
+  auto first = Presentation();
+  const PresentationTargetUseCorrelation target{{42}, Target(7, 19)};
+  first.targetUse = target;
+  const auto firstActive = Activate(coordinator, first, Sdr(), 10);
+  EXPECT_EQ(coordinator.ObservePresentationTargetOutputRetirement(target),
+            PresentationTargetRetirementEvidenceState::OUTSTANDING);
+
+  const auto second = Presentation(2, 2);
+  const auto request = coordinator.Request(second, Pq(), 200);
+  ASSERT_EQ(coordinator.MarkReady(request.transitionGeneration, Prerequisites(20)).code,
+            OutputCoordinatorResultCode::READY);
+  const auto attempt = BeginSurfaceActivation(coordinator, request.transitionGeneration);
+  ASSERT_EQ(coordinator.Activate(request.transitionGeneration, OutputResourceToken{24}, attempt).code,
+            OutputCoordinatorResultCode::ACTIVATED);
+  ASSERT_EQ(coordinator.GetRetiring().size(), 1U);
+  const auto retirement = coordinator.GetRetiring().front().retirementGeneration;
+  EXPECT_EQ(coordinator.ObservePresentationTargetOutputRetirement(target),
+            PresentationTargetRetirementEvidenceState::OUTSTANDING);
+  EXPECT_EQ(coordinator
+                .CompleteRetiringResource(retirement, OutputResourceKind::RENDER_TARGET,
+                                          firstActive.resources.target->generation,
+                                          OutputResourceCompletion::TERMINAL_SUCCESS)
+                .code,
+            OutputCoordinatorResultCode::RETIREMENT_UPDATED);
+  EXPECT_EQ(coordinator.ObservePresentationTargetOutputRetirement(target),
+            PresentationTargetRetirementEvidenceState::COMPLETE);
 }
 
 TEST(TestVideoOutputCoordinator, FailedResourceCompletionRetainsExplicitOwnership)

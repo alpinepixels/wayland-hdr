@@ -7,7 +7,9 @@
 #pragma once
 
 #include "DVDCodecs/Video/VideoFrameIdentity.h"
+#include "PresentationTargetCoordinator.h"
 #include "VideoColorPolicy.h"
+#include "VideoOutputSemanticTypes.h"
 #include "VideoRenderers/RenderFrameHandle.h"
 
 #include <cstdint>
@@ -31,28 +33,9 @@ struct OutputPresentationAuthorization
   uint64_t rendererGeneration{0};
   uint64_t displayGeneration{0};
   uint64_t settingsGeneration{0};
+  std::optional<PresentationTargetUseCorrelation> targetUse;
 
   [[nodiscard]] bool IsValid() const;
-};
-
-enum class OutputSurfaceEncoding
-{
-  SDR,
-  PQ,
-  HLG,
-};
-
-enum class OutputColorPrimaries
-{
-  BT709,
-  BT2020,
-};
-
-enum class OutputColorTransfer
-{
-  SDR,
-  PQ,
-  HLG,
 };
 
 struct PhysicalOutputSurfaceContract
@@ -271,6 +254,7 @@ struct RetiringOutputRecord
 {
   uint64_t retirementGeneration{0};
   std::optional<uint64_t> outputGeneration;
+  std::optional<PresentationTargetUseCorrelation> targetUse;
   RetiringOutputState state{RetiringOutputState::PENDING};
   RetiringOutputResource surface;
   RetiringOutputResource metadata;
@@ -362,6 +346,9 @@ public:
   }
   [[nodiscard]] const std::optional<PendingOutputRecord>& GetPending() const { return m_pending; }
   [[nodiscard]] const std::vector<RetiringOutputRecord>& GetRetiring() const { return m_retiring; }
+  [[nodiscard]] PresentationTargetRetirementEvidenceState
+  ObservePresentationTargetOutputRetirement(
+      const PresentationTargetUseCorrelation& target) const;
 
   [[nodiscard]] OutputCoordinatorResult Request(
       const OutputPresentationAuthorization& authorization,
@@ -402,7 +389,8 @@ private:
   [[nodiscard]] std::optional<uint64_t> AllocateActivationAttemptGeneration();
   void RetireResources(uint64_t retirementGeneration,
                        const OutputResourceTokens& resources,
-                       std::optional<uint64_t> outputGeneration);
+                       std::optional<uint64_t> outputGeneration,
+                       std::optional<PresentationTargetUseCorrelation> targetUse = std::nullopt);
   void CancelPendingForReplacement();
 
   std::optional<ActiveOutputRecord> m_active;

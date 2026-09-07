@@ -695,6 +695,23 @@ public:
     return m_guiParticipant.GetSnapshot();
   }
 
+  [[nodiscard]] KODI::VIDEO::GuiCompositeParticipantStatus BeginGuiConsumerUse(
+      const KODI::VIDEO::GuiCompositeResourceIdentity& resource,
+      const KODI::VIDEO::PresentationTargetUseCorrelation& target)
+  {
+    std::scoped_lock lock(m_mutex);
+    return m_closed ? KODI::VIDEO::GuiCompositeParticipantStatus::CLOSED
+                    : m_guiParticipant.BeginConsumerUse(resource, target);
+  }
+
+  [[nodiscard]] KODI::VIDEO::GuiCompositeParticipantStatus EndGuiConsumerUse(
+      const KODI::VIDEO::GuiCompositeResourceIdentity& resource,
+      const KODI::VIDEO::PresentationTargetUseCorrelation& target)
+  {
+    std::scoped_lock lock(m_mutex);
+    return m_guiParticipant.EndConsumerUse(resource, target);
+  }
+
   [[nodiscard]] KODI::VIDEO::GuiCompositeParticipantStatus CompleteGuiRetirement(
       const KODI::VIDEO::GuiCompositeResourceIdentity& resource,
       KODI::VIDEO::GuiCompositeRetirementCompletion completion)

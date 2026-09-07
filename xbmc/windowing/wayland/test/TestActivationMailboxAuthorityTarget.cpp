@@ -21,7 +21,7 @@ namespace
 {
 OutputPresentationAuthorization Authorization()
 {
-  return {OutputAuthorizationOwner::PRESENTATION, {1, 2, 3}, {1, 4}, 5, 6, 7};
+  return {OutputAuthorizationOwner::PRESENTATION, {1, 2, 3}, {1, 4}, 5, 6, 7, std::nullopt};
 }
 
 WaylandActivationMailboxRequest SurfaceRequest()
@@ -112,7 +112,7 @@ CurrentOutputAuthorizationCommand CurrentOutputCommand(
                            {1, sequence},
                            5,
                            6,
-                           7};
+                           7, std::nullopt};
   command.policy.desiredOutput.encoding = encoding;
   command.policy.desiredOutput.mode =
       encoding == OutputEncoding::SDR_BT709 ? VideoOutputMode::SDR : VideoOutputMode::HDR_PQ;
@@ -1361,7 +1361,7 @@ TEST(TestWaylandActivationMailboxAuthorityTarget, ExecutionHelperSecondSnapshotP
 {
   ActivationExecutionHarness h; CWaylandActivationMutationTicketTracker tracker; unsigned nativeCount{0};
   WaylandActivationExecutionHooks hooks; hooks.claimed = [&]() {
-    h.currentAuthorization = OutputPresentationAuthorization{OutputAuthorizationOwner::PRESENTATION, {1, 2, 3}, {1, 4}, 5, 6, 8}; };
+    h.currentAuthorization = OutputPresentationAuthorization{OutputAuthorizationOwner::PRESENTATION, {1, 2, 3}, {1, 4}, 5, 6, 8, std::nullopt}; };
   const auto r = ExecuteWaylandImageDescriptionActivation(h.Providers(), h.preparation, tracker, true,
       [&]() { ++nativeCount; return true; }, hooks);
   EXPECT_EQ(r.firstQualification, WaylandActivationReceiverStatus::READY);

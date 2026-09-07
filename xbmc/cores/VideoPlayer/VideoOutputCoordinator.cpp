@@ -101,7 +101,7 @@ bool SameAuthorization(const OutputPresentationAuthorization& left,
          left.identity.timelineGeneration == right.identity.timelineGeneration &&
          left.handle == right.handle && left.rendererGeneration == right.rendererGeneration &&
          left.displayGeneration == right.displayGeneration &&
-         left.settingsGeneration == right.settingsGeneration;
+         left.settingsGeneration == right.settingsGeneration && left.targetUse == right.targetUse;
 }
 
 bool SameToken(const std::optional<OutputResourceToken>& left,
@@ -280,14 +280,39 @@ std::optional<uint64_t> VideoOutputCoordinator::AllocateActivationAttemptGenerat
 
 void VideoOutputCoordinator::RetireResources(uint64_t retirementGeneration,
                                              const OutputResourceTokens& resources,
-                                             std::optional<uint64_t> outputGeneration)
+                                             std::optional<uint64_t> outputGeneration,
+                                             std::optional<PresentationTargetUseCorrelation> targetUse)
 {
   if (!resources.surface && !resources.metadata && !resources.target && !resources.gui)
     return;
   m_retiring.push_back(
-      {retirementGeneration, outputGeneration, RetiringOutputState::PENDING,
+      {retirementGeneration, outputGeneration, targetUse, RetiringOutputState::PENDING,
        MakeRetiringResource(resources.surface), MakeRetiringResource(resources.metadata),
        MakeRetiringResource(resources.target), MakeRetiringResource(resources.gui)});
+}
+
+PresentationTargetRetirementEvidenceState
+VideoOutputCoordinator::ObservePresentationTargetOutputRetirement(
+    const PresentationTargetUseCorrelation& target) const
+{
+  if (!target.IsValid())
+    return PresentationTargetRetirementEvidenceState::UNKNOWN;
+
+  if (m_active && m_active->authorization.targetUse == target)
+    return m_active->resources.target && m_active->resources.target->IsValid()
+               ? PresentationTargetRetirementEvidenceState::OUTSTANDING
+               : PresentationTargetRetirementEvidenceState::UNKNOWN;
+
+  const auto it = std::find_if(m_retiring.begin(), m_retiring.end(),
+                               [&target](const auto& record)
+                               { return record.targetUse && *record.targetUse == target; });
+  if (it == m_retiring.end() || !it->target.token)
+    return PresentationTargetRetirementEvidenceState::UNKNOWN;
+  if (it->target.state == OutputResourceRetirementState::PENDING)
+    return PresentationTargetRetirementEvidenceState::OUTSTANDING;
+  if (it->target.state == OutputResourceRetirementState::COMPLETE)
+    return PresentationTargetRetirementEvidenceState::COMPLETE;
+  return PresentationTargetRetirementEvidenceState::UNKNOWN;
 }
 
 void VideoOutputCoordinator::CancelPendingForReplacement()
@@ -582,7 +607,8 @@ OutputCoordinatorResult VideoOutputCoordinator::Activate(
     return {OutputCoordinatorResultCode::GENERATION_EXHAUSTED, transitionGeneration};
 
   if (m_active)
-    RetireResources(m_active->transitionGeneration, replacedResources, m_active->outputGeneration);
+    RetireResources(m_active->transitionGeneration, replacedResources, m_active->outputGeneration,
+                    m_active->authorization.targetUse);
   m_active = ActiveOutputRecord{*outputGeneration, transitionGeneration, m_pending->authorization,
                                 m_pending->contracts, nextResources};
   m_pending.reset();
@@ -715,7 +741,7 @@ OutputCoordinatorResult VideoOutputCoordinator::FailRestoration(
   OutputResourceTokens survivingActiveResources = m_active->resources;
   survivingActiveResources.surface.reset();
   RetireResources(m_active->transitionGeneration, survivingActiveResources,
-                  m_active->outputGeneration);
+                  m_active->outputGeneration, m_active->authorization.targetUse);
   RetireResources(m_pending->transitionGeneration, m_pending->preparedResources, std::nullopt);
   m_active.reset();
   m_pending.reset();

@@ -315,6 +315,12 @@ public:
       std::optional<KODI::VIDEO::GuiCompositeResourceIdentity> resource = std::nullopt);
   [[nodiscard]] std::optional<KODI::VIDEO::GuiCompositeParticipantSnapshot>
   GetGuiCompositeParticipantSnapshot() const;
+  [[nodiscard]] KODI::VIDEO::GuiCompositeParticipantStatus BeginGuiConsumerUse(
+      const KODI::VIDEO::GuiCompositeResourceIdentity& resource,
+      const KODI::VIDEO::PresentationTargetUseCorrelation& target);
+  [[nodiscard]] KODI::VIDEO::GuiCompositeParticipantStatus EndGuiConsumerUse(
+      const KODI::VIDEO::GuiCompositeResourceIdentity& resource,
+      const KODI::VIDEO::PresentationTargetUseCorrelation& target);
   [[nodiscard]] KODI::VIDEO::GuiCompositeParticipantStatus CompleteGuiCompositeRetirement(
       const KODI::VIDEO::GuiCompositeResourceIdentity& resource,
       KODI::VIDEO::GuiCompositeRetirementCompletion completion);

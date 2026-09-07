@@ -84,7 +84,8 @@ CurrentOutputAuthorizationCommand Command(uint64_t sequence = 1,
 {
   CurrentOutputAuthorizationCommand command;
   command.authorization = {
-      OutputAuthorizationOwner::PRESENTATION, {1, sequence, 9}, {1, sequence}, 1, 2, 3};
+      OutputAuthorizationOwner::PRESENTATION, {1, sequence, 9}, {1, sequence}, 1, 2, 3,
+      std::nullopt};
   command.policy = Policy(encoding);
   command.preparation = Preparation(encoding);
   return command;

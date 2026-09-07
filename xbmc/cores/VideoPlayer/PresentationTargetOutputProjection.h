@@ -5,12 +5,15 @@
 
 #pragma once
 
-#include "VideoOutputContractBuilder.h"
+#include "VideoColorPolicy.h"
+#include "VideoOutputSemanticTypes.h"
 
 #include <optional>
 
 namespace KODI::VIDEO
 {
+
+struct VideoOutputContractBuildResult;
 
 //! Immutable output facts that a future presentation target must correlate with.
 struct PresentationTargetOutputProjection

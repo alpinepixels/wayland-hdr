@@ -4,6 +4,7 @@
  */
 
 #include "cores/VideoPlayer/VideoGuiCompositeParticipant.h"
+#include "cores/VideoPlayer/PresentationTargetCoordinator.h"
 
 #include <gtest/gtest.h>
 #include <limits>
@@ -23,7 +24,8 @@ OutputPresentationAuthorization Authorization(uint64_t sequence,
           {static_cast<int>(sequence + 1), sequence + 10},
           rendererGeneration,
           displayGeneration,
-          settingsGeneration};
+          settingsGeneration,
+          std::nullopt};
 }
 
 OutputEnvironmentSnapshot Environment(uint64_t displayGeneration = 1,
@@ -94,6 +96,18 @@ GuiCompositePromotionLease ReadyAndQualify(GuiCompositeParticipant& participant,
   EXPECT_EQ(participant.QualifyPromotion(candidate, request.authorization, lease),
             GuiCompositeParticipantStatus::QUALIFIED);
   return lease;
+}
+
+PresentationTargetIdentity Target(uint64_t surface, uint64_t drawable)
+{
+  const auto projection = PresentationTargetOutputProjection{
+      OutputSurfaceEncoding::SDR, OutputColorPrimaries::BT709, OutputColorTransfer::SDR,
+      OutputColorRange::FULL, OutputEncoding::SDR_BT709};
+  return *BuildPresentationTargetIdentity(
+      KODI::WINDOWING::PresentationSurfaceIdentity{surface},
+      KODI::WINDOWING::PresentationDrawableGeneration{drawable}, projection,
+      {PresentationTargetComponentModel::RGB, PresentationTargetPrecisionRequirement::UNKNOWN,
+       PresentationTargetAlphaRequirement::UNKNOWN});
 }
 } // namespace
 
@@ -390,6 +404,35 @@ TEST(TestVideoGuiCompositeParticipant, PreparingRequestHasNoPhysicalResourceOrPr
                                           GuiCompositeResourceIdentity{1}),
             GuiCompositeParticipantStatus::INVALID);
   EXPECT_EQ(participant.GetSnapshot().state, GuiCompositeParticipantState::PREPARING);
+}
+
+TEST(TestVideoGuiCompositeParticipant, ConsumerUseIsExactAndSidecarToGuiResource)
+{
+  GuiCompositeParticipant participant;
+  const auto request = Request(1);
+  ASSERT_EQ(participant.Commit(ReadyAndQualify(participant, request, 101), request.authorization),
+            GuiCompositeParticipantStatus::COMMITTED);
+  const PresentationTargetUseCorrelation first{{42}, Target(7, 19)};
+  const PresentationTargetUseCorrelation successor{{43}, Target(7, 20)};
+
+  EXPECT_EQ(participant.BeginConsumerUse({101}, first), GuiCompositeParticipantStatus::ACCEPTED);
+  EXPECT_EQ(participant.BeginConsumerUse({101}, first), GuiCompositeParticipantStatus::DUPLICATE);
+  EXPECT_EQ(participant.BeginConsumerUse({101}, successor), GuiCompositeParticipantStatus::STALE);
+  EXPECT_EQ(participant.EndConsumerUse({102}, first), GuiCompositeParticipantStatus::STALE);
+  EXPECT_EQ(participant.EndConsumerUse({101}, first), GuiCompositeParticipantStatus::COMPLETE);
+  EXPECT_FALSE(participant.GetSnapshot().consumerUse);
+}
+
+TEST(TestVideoGuiCompositeParticipant, ConsumerUseRequiresActiveExactResource)
+{
+  GuiCompositeParticipant participant;
+  const auto request = Request(1);
+  const PresentationTargetUseCorrelation target{{42}, Target(7, 19)};
+
+  EXPECT_EQ(participant.BeginConsumerUse({101}, target), GuiCompositeParticipantStatus::STALE);
+  ASSERT_EQ(participant.Commit(ReadyAndQualify(participant, request, 101), request.authorization),
+            GuiCompositeParticipantStatus::COMMITTED);
+  EXPECT_EQ(participant.BeginConsumerUse({102}, target), GuiCompositeParticipantStatus::STALE);
 }
 
 TEST(TestVideoGuiCompositeParticipant, ActiveRemainsAuthoritativeUntilExactReplacementCommit)

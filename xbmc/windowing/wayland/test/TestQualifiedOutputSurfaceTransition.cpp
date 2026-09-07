@@ -28,7 +28,7 @@ CurrentOutputAuthorizationCommand Command(OutputEncoding encoding,
                            {1, mailbox},
                            11,
                            12,
-                           13};
+                           13, std::nullopt};
   command.policy.desiredOutput.encoding = encoding;
   command.policy.desiredOutput.mode = mode;
   if (encoding != OutputEncoding::SDR_BT709)
@@ -252,7 +252,7 @@ TEST(TestQualifiedOutputSurfaceTransition,
                                 RenderFrameHandle::ReservedPresentation(),
                                 11,
                                 12,
-                                13};
+                                13, std::nullopt};
   ASSERT_TRUE(canonicalSdr.IsTransportValid());
 
   const auto freshHdr = Command(OutputEncoding::PQ_BT2020, VideoOutputMode::HDR_PQ, 1, 1);

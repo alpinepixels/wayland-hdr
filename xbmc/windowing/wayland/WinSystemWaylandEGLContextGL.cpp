@@ -1308,6 +1308,10 @@ void CWinSystemWaylandEGLContextGL::CompositeModernGui()
   if (readiness != KODI::VIDEO::GuiConsumerReadinessResult::READY)
     return;
 
+  const auto targetUse = active.request.authorization.targetUse;
+  if (targetUse)
+    static_cast<void>(BeginGuiConsumerUse(active.identity, *targetUse));
+
   GLint previousViewport[4] = {};
   glGetIntegerv(GL_VIEWPORT, previousViewport);
   GLint previousScissorBox[4] = {};
@@ -1364,6 +1368,9 @@ void CWinSystemWaylandEGLContextGL::CompositeModernGui()
     glDisable(GL_SCISSOR_TEST);
   }
   glViewport(previousViewport[0], previousViewport[1], previousViewport[2], previousViewport[3]);
+
+  if (targetUse)
+    static_cast<void>(EndGuiConsumerUse(active.identity, *targetUse));
 }
 
 GuiCompositeRenderDisposition CWinSystemWaylandEGLContextGL::BeginGuiComposite(bool guiWillRender)

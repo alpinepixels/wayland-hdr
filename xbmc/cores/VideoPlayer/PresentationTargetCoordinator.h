@@ -5,7 +5,7 @@
 
 #pragma once
 
-#include "PresentationTargetIdentity.h"
+#include "PresentationTargetUseCorrelation.h"
 
 #include <cstdint>
 #include <optional>
@@ -101,21 +101,6 @@ struct PresentationTargetInstance
     return lifecycle == PresentationTargetLifecycle::ACTIVE &&
            useAdmission == PresentationTargetUseAdmission::OPEN;
   }
-};
-
-//! Immutable correlation between one frame and one common target lifetime.
-//! This is not frame identity, slot identity, or backend realization identity.
-struct PresentationTargetUseCorrelation
-{
-  PresentationTargetGeneration targetGeneration;
-  PresentationTargetIdentity targetIdentity;
-
-  [[nodiscard]] bool IsValid() const
-  {
-    return targetGeneration.IsValid() && targetIdentity.IsValid();
-  }
-
-  bool operator==(const PresentationTargetUseCorrelation&) const = default;
 };
 
 struct PresentationTargetCoordinatorSnapshot

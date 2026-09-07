@@ -116,7 +116,7 @@ OutputEnvironmentSnapshot AuthoritativeEnvironment()
 
 OutputPresentationAuthorization Authorization()
 {
-  return {OutputAuthorizationOwner::PRESENTATION, {1, 2, 3}, {4, 5}, 11, 12, 13};
+  return {OutputAuthorizationOwner::PRESENTATION, {1, 2, 3}, {4, 5}, 11, 12, 13, std::nullopt};
 }
 } // namespace
 

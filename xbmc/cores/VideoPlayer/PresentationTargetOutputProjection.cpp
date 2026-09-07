@@ -4,6 +4,7 @@
  */
 
 #include "PresentationTargetOutputProjection.h"
+#include "VideoOutputContractBuilder.h"
 
 namespace KODI::VIDEO
 {
