@@ -5,6 +5,8 @@
 
 #include "PresentationTargetCoordinator.h"
 #include "PresentationTargetRealization.h"
+#include "VideoOutputCoordinator.h"
+#include "windowing/PresentationGeometry.h"
 
 #include <gtest/gtest.h>
 
@@ -122,6 +124,24 @@ TEST(TestPresentationTargetReconciliation, OddDrawableGenerationRemainsExact)
   const auto identity = Target(4, 19);
   EXPECT_EQ(identity.drawable.value, 19U);
   EXPECT_NE(identity.drawable.value, 20U);
+}
+
+TEST(TestPresentationTargetReconciliation, DrawableAndVideoTargetExtentsAreIndependent)
+{
+  const KODI::WINDOWING::PresentationGeometry geometry{
+      {2259, 1271}, {2259, 1271}, {3840, 2161}, 1.7,
+      KODI::WINDOWING::PresentationGeneration{7},
+      KODI::WINDOWING::PresentationDrawableGeneration{19}};
+  const PresentationTargetIdentity identity = Target(4, 19);
+  VideoOutputContracts output;
+  output.target.width = 3840;
+  output.target.height = 2160;
+
+  ASSERT_TRUE(geometry.IsValid());
+  ASSERT_TRUE(identity.IsValid());
+  EXPECT_EQ(output.target.width, 3840U);
+  EXPECT_EQ(output.target.height, 2160U);
+  EXPECT_NE(geometry.drawableExtent, CSizeInt(output.target.width, output.target.height));
 }
 
 TEST(TestPresentationTargetReconciliation, FrameTargetCorrelationIsIndependentIdentity)

@@ -1831,10 +1831,7 @@ void CRenderManager::ReconcileLivePresentationTargetAfterRender(
     const auto requirements = projection
                                   ? BuildPresentationTargetFormatAlphaRequirements(*projection)
                                   : std::nullopt;
-    const auto& target = output.build->contracts.target;
-    if (!projection || !requirements || target.width == 0 || target.height == 0 ||
-        platform.geometry->drawableExtent.Width() != static_cast<int>(target.width) ||
-        platform.geometry->drawableExtent.Height() != static_cast<int>(target.height))
+    if (!projection || !requirements)
     {
       candidate.availability = PresentationTargetCandidateAvailability::UNKNOWN;
     }
