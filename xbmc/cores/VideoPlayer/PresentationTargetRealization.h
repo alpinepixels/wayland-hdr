@@ -69,6 +69,29 @@ struct PresentationTargetRealizationRetirementObservation
   std::vector<PresentationTargetRealizationObservation> realizations;
 };
 
+enum class PresentationTargetRealizationParticipation
+{
+  NOT_PARTICIPATING,
+  PARTICIPATING,
+};
+
+// Copied renderer evidence only. It does not authorize target activation or
+// frame use.
+struct PresentationTargetRealizationParticipantObservation
+{
+  PresentationTargetRealizationParticipation participation{
+      PresentationTargetRealizationParticipation::NOT_PARTICIPATING};
+  std::optional<PresentationTargetRealizationObservation> realization;
+  std::optional<PresentationTargetRealizationRetirementObservation> retirement;
+  uint64_t rendererExecutionGeneration{};
+  bool current{};
+
+  [[nodiscard]] bool IsParticipating() const
+  {
+    return participation == PresentationTargetRealizationParticipation::PARTICIPATING;
+  }
+};
+
 [[nodiscard]] PresentationTargetRealizationQualification QualifyPresentationTargetRealization(
     const PresentationTargetGeneration& targetGeneration,
     const PresentationTargetIdentity& targetIdentity,

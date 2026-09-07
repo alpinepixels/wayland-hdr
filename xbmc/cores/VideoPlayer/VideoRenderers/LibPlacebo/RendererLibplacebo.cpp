@@ -495,6 +495,24 @@ struct CRendererLibplacebo::StandaloneGraph
     return evidence;
   }
 
+  [[nodiscard]] KODI::VIDEO::PresentationTargetRealizationRetirementObservation
+  ObservePresentationTargetRealizationRetirement() const
+  {
+    if (!realizationBinding)
+      return {};
+
+    KODI::VIDEO::PresentationTargetRealizationRetirementObservation observation{
+        realizationBinding->targetGeneration, realizationBinding->targetIdentity, {}};
+    observation.realizations.push_back(ObservePresentationTargetRealization());
+    if (isolatedTargets)
+    {
+      auto poolObservations = isolatedTargets->ObserveRealizations(*realizationBinding);
+      observation.realizations.insert(observation.realizations.end(), poolObservations.begin(),
+                                      poolObservations.end());
+    }
+    return observation;
+  }
+
   [[nodiscard]] KODI::VIDEO::PresentationTargetRetirementEvidence
   PublishRealizationTerminality(
       KODI::VIDEO::PresentationTargetRetirementEvidence evidence) const
@@ -507,15 +525,7 @@ struct CRendererLibplacebo::StandaloneGraph
       return evidence;
     }
 
-    KODI::VIDEO::PresentationTargetRealizationRetirementObservation observation{
-        realizationBinding->targetGeneration, realizationBinding->targetIdentity, {}};
-    observation.realizations.push_back(ObservePresentationTargetRealization());
-    if (isolatedTargets)
-    {
-      auto poolObservations = isolatedTargets->ObserveRealizations(*realizationBinding);
-      observation.realizations.insert(observation.realizations.end(), poolObservations.begin(),
-                                      poolObservations.end());
-    }
+    const auto observation = ObservePresentationTargetRealizationRetirement();
     evidence.realization =
         KODI::VIDEO::QualifyPresentationTargetRealizationRetirement(observation)
             ? KODI::VIDEO::PresentationTargetRetirementEvidenceState::COMPLETE
@@ -2692,6 +2702,27 @@ KODI::VIDEO::VideoRenderTargetPreparationProducerSnapshot CRendererLibplacebo::
     return {};
   }
   return m_graph->outputPreparationRenderTargetProducer.GetSnapshot();
+}
+
+KODI::VIDEO::PresentationTargetRealizationParticipantObservation
+CRendererLibplacebo::GetPresentationTargetRealizationObservation() const
+{
+  if (!m_graph)
+    return {};
+
+  KODI::VIDEO::PresentationTargetRealizationParticipantObservation result;
+  result.participation =
+      KODI::VIDEO::PresentationTargetRealizationParticipation::PARTICIPATING;
+  result.realization = m_graph->ObservePresentationTargetRealization();
+  result.retirement = m_graph->ObservePresentationTargetRealizationRetirement();
+  return result;
+}
+
+void CRendererLibplacebo::BindPresentationTargetRealization(
+    const KODI::VIDEO::PresentationTargetRealizationBinding& binding)
+{
+  if (m_graph)
+    m_graph->BindPresentationTargetRealization(binding);
 }
 
 void CRendererLibplacebo::PrepareQualifiedOutputRenderTarget(const RenderFrameHandle& handle,

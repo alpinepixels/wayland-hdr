@@ -10,6 +10,7 @@
 
 #include "cores/VideoPlayer/VideoOutputPreparationProducer.h"
 #include "cores/VideoPlayer/ImportedVideoRepresentation.h"
+#include "cores/VideoPlayer/PresentationTargetRealization.h"
 
 #include "cores/VideoPlayer/VideoColorRenderRequest.h"
 #include "cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h"
@@ -744,6 +745,18 @@ public:
                                                   uint32_t /*fieldFlags*/)
   {
     PrepareQualifiedOutputRenderTarget(handle);
+  }
+
+  // Value-only presentation-target realization seam. The default keeps
+  // legacy renderers outside the modern target contract.
+  virtual KODI::VIDEO::PresentationTargetRealizationParticipantObservation
+  GetPresentationTargetRealizationObservation() const
+  {
+    return {};
+  }
+  virtual void BindPresentationTargetRealization(
+      const KODI::VIDEO::PresentationTargetRealizationBinding& /*binding*/)
+  {
   }
   virtual KODI::VIDEO::ColorOutputSignalSubmissionStatus SubmitColorOutputSignal(
       const KODI::VIDEO::VideoOutputColorState& /*output*/)

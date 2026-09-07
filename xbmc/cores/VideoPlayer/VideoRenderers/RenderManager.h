@@ -305,6 +305,8 @@ public:
   [[nodiscard]] RetirementLivenessSnapshot GetRetirementLivenessSnapshot(
       std::chrono::steady_clock::time_point now,
       const RetirementLivenessThresholds& thresholds) const;
+  [[nodiscard]] KODI::VIDEO::PresentationTargetRealizationParticipantObservation
+  GetPresentationTargetRealizationObservation() const;
   void FrameWait(std::chrono::milliseconds duration);
   void Render(bool clear, DWORD flags = 0, DWORD alpha = 255, bool gui = true);
 
@@ -651,7 +653,7 @@ protected:
   mutable CCriticalSection m_statelock;
   mutable CCriticalSection m_presentlock;
   CCriticalSection m_datalock;
-  std::mutex m_rendererLifecycleMutex;
+  mutable std::mutex m_rendererLifecycleMutex;
   bool m_terminalShutdownPending{false}; // m_statelock
   bool m_bTriggerUpdateResolution = false; // m_statelock
   bool m_bRenderGUI = true; // m_presentlock

@@ -9371,6 +9371,37 @@ CRenderManager::RetirementLivenessSnapshot CRenderManager::GetRetirementLiveness
   return BuildRetirementLivenessSnapshotLocked(now, thresholds);
 }
 
+KODI::VIDEO::PresentationTargetRealizationParticipantObservation
+CRenderManager::GetPresentationTargetRealizationObservation() const
+{
+  std::unique_lock lifecycleLock(m_rendererLifecycleMutex);
+
+  CBaseRenderer* renderer{nullptr};
+  uint64_t rendererGeneration{0};
+  {
+    std::unique_lock stateLock(m_statelock);
+    renderer = m_pRenderer;
+    rendererGeneration = m_rendererExecutionGeneration;
+  }
+
+  if (!renderer || rendererGeneration == 0)
+    return {};
+
+  // Keep the renderer lifetime stable while making the neutral query, without
+  // holding a RenderManager ownership lock across the external call.
+  auto observation = renderer->GetPresentationTargetRealizationObservation();
+
+  {
+    std::unique_lock stateLock(m_statelock);
+    if (m_pRenderer != renderer || m_rendererExecutionGeneration != rendererGeneration)
+      return {};
+  }
+
+  observation.rendererExecutionGeneration = rendererGeneration;
+  observation.current = true;
+  return observation;
+}
+
 CRenderManager::RetirementLivenessSnapshot
 CRenderManager::BuildRetirementLivenessSnapshotLocked(
     std::chrono::steady_clock::time_point now,

@@ -94,6 +94,10 @@ public:
   }
   void PrepareQualifiedOutputRenderTarget(const RenderFrameHandle& handle,
                                           uint32_t fieldFlags) override;
+  KODI::VIDEO::PresentationTargetRealizationParticipantObservation
+  GetPresentationTargetRealizationObservation() const override;
+  void BindPresentationTargetRealization(
+      const KODI::VIDEO::PresentationTargetRealizationBinding& binding) override;
   KODI::VIDEO::ColorOutputSignalSubmissionStatus SubmitColorOutputSignal(
       const KODI::VIDEO::VideoOutputColorState& output) override;
   bool IsPictureIdentityCurrent(int index, const VideoPictureIdentity& identity) const override;
