@@ -4,6 +4,7 @@
  */
 
 #include "cores/VideoPlayer/VideoOutputContractBuilder.h"
+#include "cores/VideoPlayer/PresentationTargetOutputProjection.h"
 
 #include <limits>
 
@@ -144,6 +145,48 @@ TEST(TestVideoOutputContractBuilder, BuildsPqContractsFromIndependentAuthorities
   EXPECT_EQ(result.generations.executionContextGeneration, 24U);
   EXPECT_EQ(result.generations.guiAdapterGeneration, 25U);
   EXPECT_EQ(result.generations.guiPreparedResourceGeneration, 0U);
+}
+
+TEST(TestVideoOutputContractBuilder, TargetOutputProjectionDistinguishesQualifiedEncodingClasses)
+{
+  const auto sdr = BuildPresentationTargetOutputProjection(
+      BuildVideoOutputContracts(SdrPolicy(), SdrPreparation()));
+  const auto pq = BuildPresentationTargetOutputProjection(
+      BuildVideoOutputContracts(PqPolicy(), PqPreparation()));
+  const auto hlg = BuildPresentationTargetOutputProjection(
+      BuildVideoOutputContracts(HlgPolicy(), HlgPreparation()));
+
+  ASSERT_TRUE(sdr);
+  ASSERT_TRUE(pq);
+  ASSERT_TRUE(hlg);
+  EXPECT_NE(*sdr, *pq);
+  EXPECT_NE(*pq, *hlg);
+  EXPECT_EQ(sdr->targetEncoding, OutputEncoding::SDR_BT709);
+  EXPECT_EQ(pq->targetEncoding, OutputEncoding::PQ_BT2020);
+  EXPECT_EQ(hlg->targetEncoding, OutputEncoding::HLG_BT2020);
+}
+
+TEST(TestVideoOutputContractBuilder, TargetOutputProjectionIgnoresMetadataAndReferenceWhite)
+{
+  auto first = BuildVideoOutputContracts(PqPolicy(), PqPreparation());
+  auto second = first;
+  ASSERT_TRUE(first.IsValid());
+  second.contracts.metadata.staticMetadata.masteringDisplay.reset();
+  second.contracts.metadata.staticMetadata.contentLight.reset();
+  second.contracts.gui.sdrReferenceWhiteNits = 450.0F;
+
+  const auto firstProjection = BuildPresentationTargetOutputProjection(first);
+  const auto secondProjection = BuildPresentationTargetOutputProjection(second);
+
+  ASSERT_TRUE(firstProjection);
+  ASSERT_TRUE(secondProjection);
+  EXPECT_EQ(*firstProjection, *secondProjection);
+}
+
+TEST(TestVideoOutputContractBuilder, TargetOutputProjectionRejectsUnqualifiedOutput)
+{
+  VideoOutputContractBuildResult unknown;
+  EXPECT_FALSE(BuildPresentationTargetOutputProjection(unknown));
 }
 
 TEST(TestVideoOutputContractBuilder, BuildsCoherentSdrWithoutHdrLuminance)

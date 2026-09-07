@@ -31,6 +31,7 @@ set(SOURCES AudioSinkAE.cpp
             VideoScaleRelationship.cpp
             VideoSettingsCapabilities.cpp
             VideoOutputContractBuilder.cpp
+            PresentationTargetOutputProjection.cpp
             VideoOutputCoordinator.cpp
             VideoOutputPreparationCollector.cpp
             VideoOutputShadow.cpp
