@@ -728,6 +728,7 @@ protected:
     KODI::VIDEO::VideoColorPolicyResult colorPolicy;
     KODI::VIDEO::QualifiedVideoResourceSet qualifiedResources;
     std::optional<KODI::VIDEO::VideoImportedRepresentationObservation> importedRepresentation;
+    std::optional<KODI::VIDEO::PresentationTargetUseCorrelation> targetUse;
     PresentationCaptureSourceMetadata captureSourceMetadata;
     RendererSubmissionDisposition submissionDisposition{
         RendererSubmissionDisposition::BACKEND_RETAINED};

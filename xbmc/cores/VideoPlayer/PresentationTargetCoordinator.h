@@ -105,6 +105,21 @@ struct PresentationTargetInstance
   }
 };
 
+//! Immutable correlation between one frame and one common target lifetime.
+//! This is not frame identity, slot identity, or backend realization identity.
+struct PresentationTargetUseCorrelation
+{
+  PresentationTargetGeneration targetGeneration;
+  PresentationTargetIdentity targetIdentity;
+
+  [[nodiscard]] bool IsValid() const
+  {
+    return targetGeneration.IsValid() && targetIdentity.IsValid();
+  }
+
+  bool operator==(const PresentationTargetUseCorrelation&) const = default;
+};
+
 struct PresentationTargetCoordinatorSnapshot
 {
   std::optional<PresentationTargetInstance> preparing;

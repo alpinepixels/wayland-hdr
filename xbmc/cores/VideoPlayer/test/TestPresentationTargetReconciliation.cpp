@@ -105,3 +105,20 @@ TEST(TestPresentationTargetReconciliation, OddDrawableGenerationRemainsExact)
   EXPECT_EQ(identity.drawable.value, 19U);
   EXPECT_NE(identity.drawable.value, 20U);
 }
+
+TEST(TestPresentationTargetReconciliation, FrameTargetCorrelationIsIndependentIdentity)
+{
+  const auto identity = Target(4, 19);
+  const PresentationTargetUseCorrelation correlation{{42}, identity};
+
+  EXPECT_TRUE(correlation.IsValid());
+  EXPECT_EQ(correlation.targetGeneration.value, 42U);
+  EXPECT_EQ(correlation.targetIdentity, identity);
+}
+
+TEST(TestPresentationTargetReconciliation, InvalidCorrelationCannotAuthorizeLifetime)
+{
+  const auto identity = Target(4, 19);
+  EXPECT_FALSE((PresentationTargetUseCorrelation{{}, identity}).IsValid());
+  EXPECT_FALSE((PresentationTargetUseCorrelation{{42}, {}}).IsValid());
+}

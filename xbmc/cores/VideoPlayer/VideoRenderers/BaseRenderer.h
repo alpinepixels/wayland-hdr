@@ -50,6 +50,7 @@ struct RendererPresentationAuthorization
   VideoPictureIdentity identity;
   RenderFrameHandle handle;
   uint64_t rendererExecutionGeneration{};
+  std::optional<KODI::VIDEO::PresentationTargetUseCorrelation> targetUse;
 
   [[nodiscard]] bool IsStructurallyValid() const
   {
