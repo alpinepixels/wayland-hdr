@@ -288,6 +288,86 @@ GetOutputImageDescriptionPreparationQualification(
   return GetOutputImageDescriptionPreparationQualification(qualified);
 }
 
+struct LivePresentationPlatformObservation
+{
+  std::optional<KODI::WINDOWING::PresentationSurfaceIdentity> surface;
+  std::optional<KODI::WINDOWING::PresentationGeometry> geometry;
+  bool coherent{false};
+};
+
+LivePresentationPlatformObservation ObserveLivePresentationPlatform()
+{
+  auto* winSystem = CServiceBroker::GetWinSystem();
+  if (!winSystem)
+    return {};
+
+  // The platform publishes surface and geometry through separate neutral
+  // getters. Double-copy and compare their generation-qualified values so a
+  // publication crossing the observation cannot form a candidate.
+  const auto firstSurface = winSystem->GetPresentationSurfaceIdentity();
+  const auto firstGeometry = winSystem->GetPresentationGeometry();
+  const auto secondSurface = winSystem->GetPresentationSurfaceIdentity();
+  const auto secondGeometry = winSystem->GetPresentationGeometry();
+  if (firstSurface != secondSurface || firstGeometry != secondGeometry)
+    return {std::nullopt, std::nullopt, false};
+
+  if (!firstSurface || !firstSurface->IsValid() || !firstGeometry ||
+      !firstGeometry->IsValid() || !firstGeometry->drawableGeneration ||
+      !firstGeometry->drawableGeneration->IsValid())
+    return {.surface = firstSurface, .geometry = firstGeometry, .coherent = true};
+
+  return {.surface = firstSurface, .geometry = firstGeometry, .coherent = true};
+}
+
+struct LivePresentationOutputObservation
+{
+  std::optional<KODI::VIDEO::VideoOutputContractBuildResult> build;
+  bool correlated{false};
+  KODI::VIDEO::PresentationTargetReadiness readiness{
+      KODI::VIDEO::PresentationTargetReadiness::UNKNOWN};
+  uint64_t mailboxGeneration{0};
+  uint64_t qualificationGeneration{0};
+};
+
+LivePresentationOutputObservation ObserveLivePresentationOutput(
+    std::mutex& shadowMutex,
+    KODI::VIDEO::CurrentOutputAuthorizationMailbox& mailbox,
+    KODI::VIDEO::VideoOutputShadowObserver& observer)
+{
+  LivePresentationOutputObservation result;
+  std::unique_lock lock(shadowMutex);
+  auto command = mailbox.LatestCommand();
+  if (!command)
+    command = observer.CurrentCommand();
+  if (!command || !command->preparation || !command->IsTransportValid())
+    return result;
+
+  result.mailboxGeneration = command->mailboxGeneration;
+  result.qualificationGeneration = command->qualificationGeneration;
+  result.build = KODI::VIDEO::BuildVideoOutputContracts(command->policy, *command->preparation);
+  if (!result.build->IsValid())
+    return result;
+
+  const auto& coordinator = observer.Coordinator();
+  const auto& pending = coordinator.GetPending();
+  const auto& active = coordinator.GetActive();
+  if (pending && HasSameVideoOutputContracts(pending->contracts, result.build->contracts))
+  {
+    result.correlated = true;
+    result.readiness = pending->state == KODI::VIDEO::PendingOutputState::READY
+                           ? KODI::VIDEO::PresentationTargetReadiness::READY
+                           : KODI::VIDEO::PresentationTargetReadiness::NOT_READY;
+    return result;
+  }
+  if (active && HasSameVideoOutputContracts(active->contracts, result.build->contracts) &&
+      active->IsDrawable())
+  {
+    result.correlated = true;
+    result.readiness = KODI::VIDEO::PresentationTargetReadiness::READY;
+  }
+  return result;
+}
+
 } // namespace
 
 void CRenderManager::CClockSync::Reset()
@@ -1668,6 +1748,8 @@ void CRenderManager::PublishOutputPreparationProducerSnapshotsAfterRender(
   if (preparationCommand)
     DispatchOutputImageDescriptionPreparation(*preparationCommand);
 
+  ReconcileLivePresentationTargetAfterRender(renderedFrame);
+
   const auto presentation = GetVideoPresentationInfo();
   if (!presentation.IsCurrent() || presentation.identity.epoch != renderedFrame.identity.epoch ||
       presentation.identity.sequence != renderedFrame.identity.sequence ||
@@ -1708,6 +1790,147 @@ void CRenderManager::PublishOutputPreparationProducerSnapshotsAfterRender(
         KODI::VIDEO::VideoRuntimeEvidenceAvailability::AUTHORITY_UNAVAILABLE;
   }
   ObserveVideoRuntimeQualification(presentation, std::move(evidence));
+}
+
+void CRenderManager::ReconcileLivePresentationTargetAfterRender(
+    const PresentationFrame& renderedFrame)
+{
+  using namespace KODI::VIDEO;
+  static_cast<void>(renderedFrame);
+
+  const auto participant = GetPresentationTargetRealizationObservation();
+  if (!participant.IsParticipating())
+    return;
+
+  const auto platform = ObserveLivePresentationPlatform();
+  const auto output = ObserveLivePresentationOutput(
+      m_outputShadowMutex, m_outputAuthorizationMailbox, m_outputShadowObserver);
+
+  PresentationTargetCandidateObservation candidate;
+  if (!platform.coherent)
+  {
+    candidate.availability = PresentationTargetCandidateAvailability::UNKNOWN;
+  }
+  else if (!platform.surface || !platform.surface->IsValid() || !platform.geometry ||
+           !platform.geometry->IsValid() || !platform.geometry->drawableGeneration ||
+           !platform.geometry->drawableGeneration->IsValid())
+  {
+    candidate.availability = PresentationTargetCandidateAvailability::UNAVAILABLE;
+  }
+  else if (!output.build)
+  {
+    candidate.availability = PresentationTargetCandidateAvailability::UNKNOWN;
+  }
+  else if (!output.correlated)
+  {
+    candidate.availability = PresentationTargetCandidateAvailability::UNKNOWN;
+  }
+  else
+  {
+    const auto projection = BuildPresentationTargetOutputProjection(*output.build);
+    const auto requirements = projection
+                                  ? BuildPresentationTargetFormatAlphaRequirements(*projection)
+                                  : std::nullopt;
+    const auto& target = output.build->contracts.target;
+    if (!projection || !requirements || target.width == 0 || target.height == 0 ||
+        platform.geometry->drawableExtent.Width() != static_cast<int>(target.width) ||
+        platform.geometry->drawableExtent.Height() != static_cast<int>(target.height))
+    {
+      candidate.availability = PresentationTargetCandidateAvailability::UNKNOWN;
+    }
+    else
+    {
+      candidate.availability = PresentationTargetCandidateAvailability::AVAILABLE;
+      candidate.identity = BuildPresentationTargetIdentity(
+          platform.surface, platform.geometry->drawableGeneration, *projection, *requirements);
+      if (!candidate.identity)
+        candidate.availability = PresentationTargetCandidateAvailability::UNKNOWN;
+    }
+  }
+
+  std::optional<PresentationTargetInstance> targetToBind;
+  std::optional<PresentationTargetGeneration> expectedActive;
+  {
+    std::unique_lock lock(m_presentlock);
+    {
+      std::unique_lock stateLock(m_statelock);
+      if (m_rendererExecutionGeneration != participant.rendererExecutionGeneration)
+        return;
+    }
+    const auto result = m_presentationTargetCoordinator.ReconcileCandidate(candidate);
+    if (result == PresentationTargetCoordinatorResult::CANDIDATE_UNKNOWN ||
+        result == PresentationTargetCoordinatorResult::CANDIDATE_UNAVAILABLE ||
+        result == PresentationTargetCoordinatorResult::INVALID_IDENTITY)
+      return;
+
+    const auto snapshot = m_presentationTargetCoordinator.Snapshot();
+    if (candidate.identity && snapshot.preparing &&
+        snapshot.preparing->identity == *candidate.identity)
+    {
+      targetToBind = snapshot.preparing;
+      expectedActive = snapshot.active ? std::optional{snapshot.active->generation} : std::nullopt;
+    }
+    else if (candidate.identity && snapshot.active &&
+             snapshot.active->identity == *candidate.identity)
+    {
+      targetToBind = snapshot.active;
+    }
+  }
+
+  if (!targetToBind || !participant.realizationIdentity)
+    return;
+
+  const PresentationTargetRealizationBinding binding{
+      targetToBind->generation, targetToBind->identity, *participant.realizationIdentity};
+  if (!BindPresentationTargetRealization(binding))
+    return;
+
+  const auto realization = GetPresentationTargetRealizationObservation();
+  const auto platformAfter = ObserveLivePresentationPlatform();
+  const auto outputAfter = ObserveLivePresentationOutput(
+      m_outputShadowMutex, m_outputAuthorizationMailbox, m_outputShadowObserver);
+  const bool candidateStillCurrent =
+      platformAfter.coherent && platformAfter.surface == platform.surface &&
+      platformAfter.geometry == platform.geometry;
+  const bool outputStillCurrent =
+      outputAfter.mailboxGeneration == output.mailboxGeneration &&
+      outputAfter.qualificationGeneration == output.qualificationGeneration &&
+      outputAfter.build && output.build &&
+      HasSameVideoOutputContracts(outputAfter.build->contracts, output.build->contracts);
+
+  const auto realizationQualification =
+      realization.realization
+          ? QualifyPresentationTargetRealization(targetToBind->generation,
+                                                 targetToBind->identity, binding,
+                                                 *realization.realization)
+          : PresentationTargetRealizationQualification::INVALID;
+  const auto realizationReadiness =
+      realizationQualification == PresentationTargetRealizationQualification::READY
+          ? PresentationTargetReadiness::READY
+          : realizationQualification == PresentationTargetRealizationQualification::NOT_READY
+              ? PresentationTargetReadiness::NOT_READY
+              : PresentationTargetReadiness::UNKNOWN;
+
+  std::unique_lock lock(m_presentlock);
+  const auto snapshot = m_presentationTargetCoordinator.Snapshot();
+  const auto preparing = snapshot.preparing;
+  if (!preparing || preparing->generation != targetToBind->generation ||
+      preparing->identity != targetToBind->identity || !candidateStillCurrent ||
+      !outputStillCurrent || realization.rendererExecutionGeneration !=
+          participant.rendererExecutionGeneration || !realization.current)
+  {
+    if (preparing && preparing->generation == targetToBind->generation)
+      static_cast<void>(m_presentationTargetCoordinator.MarkTerminal(preparing->generation));
+    return;
+  }
+
+  const PresentationTargetActivationEvidence evidence{
+      preparing->generation,
+      preparing->identity,
+      PresentationTargetReadiness::READY,
+      outputAfter.readiness,
+      realizationReadiness};
+  static_cast<void>(m_presentationTargetCoordinator.ActivateSuccessor(evidence, expectedActive));
 }
 
 void CRenderManager::SetOutputImageDescriptionPreparationPlatform(
@@ -9400,6 +9623,27 @@ CRenderManager::GetPresentationTargetRealizationObservation() const
   observation.rendererExecutionGeneration = rendererGeneration;
   observation.current = true;
   return observation;
+}
+
+bool CRenderManager::BindPresentationTargetRealization(
+    const KODI::VIDEO::PresentationTargetRealizationBinding& binding)
+{
+  std::unique_lock lifecycleLock(m_rendererLifecycleMutex);
+
+  CBaseRenderer* renderer{nullptr};
+  uint64_t rendererGeneration{0};
+  {
+    std::unique_lock stateLock(m_statelock);
+    renderer = m_pRenderer;
+    rendererGeneration = m_rendererExecutionGeneration;
+  }
+  if (!renderer || rendererGeneration == 0 || !binding.IsStructurallyValid())
+    return false;
+
+  renderer->BindPresentationTargetRealization(binding);
+
+  std::unique_lock stateLock(m_statelock);
+  return m_pRenderer == renderer && m_rendererExecutionGeneration == rendererGeneration;
 }
 
 CRenderManager::RetirementLivenessSnapshot

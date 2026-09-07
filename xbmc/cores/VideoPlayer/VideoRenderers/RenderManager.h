@@ -307,6 +307,8 @@ public:
       const RetirementLivenessThresholds& thresholds) const;
   [[nodiscard]] KODI::VIDEO::PresentationTargetRealizationParticipantObservation
   GetPresentationTargetRealizationObservation() const;
+  bool BindPresentationTargetRealization(
+      const KODI::VIDEO::PresentationTargetRealizationBinding& binding);
   void FrameWait(std::chrono::milliseconds duration);
   void Render(bool clear, DWORD flags = 0, DWORD alpha = 255, bool gui = true);
 
@@ -939,6 +941,7 @@ protected:
       const KODI::VIDEO::OutputSurfacePreparationProducerSnapshot& surfaceSnapshot,
       const KODI::VIDEO::VideoRenderTargetPreparationProducerSnapshot& targetSnapshot,
       const KODI::VIDEO::GuiCompositePreparationProducerSnapshot& guiSnapshot);
+  void ReconcileLivePresentationTargetAfterRender(const PresentationFrame& renderedFrame);
 
   [[nodiscard]] std::optional<KODI::VIDEO::OutputImageDescriptionPreparationCommand>
   BuildOutputImageDescriptionPreparationCommandLocked();

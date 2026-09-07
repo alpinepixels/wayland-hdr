@@ -479,6 +479,15 @@ struct CRendererLibplacebo::StandaloneGraph
                 lifecycle == KODI::VIDEO::PresentationTargetRealizationLifecycle::READY};
   }
 
+  [[nodiscard]] std::optional<KODI::RENDERING::GraphicsRenderTargetIdentity>
+  ObserveCurrentPresentationTargetRealizationIdentity() const
+  {
+    if (!target)
+      return std::nullopt;
+    const auto identity = target->Descriptor().identity;
+    return identity.IsValid() ? std::optional{identity} : std::nullopt;
+  }
+
   [[nodiscard]] KODI::VIDEO::PresentationTargetActivationEvidence
   PublishRealizationReadiness(
       KODI::VIDEO::PresentationTargetActivationEvidence evidence) const
@@ -2715,6 +2724,7 @@ CRendererLibplacebo::GetPresentationTargetRealizationObservation() const
       KODI::VIDEO::PresentationTargetRealizationParticipation::PARTICIPATING;
   result.realization = m_graph->ObservePresentationTargetRealization();
   result.retirement = m_graph->ObservePresentationTargetRealizationRetirement();
+  result.realizationIdentity = m_graph->ObserveCurrentPresentationTargetRealizationIdentity();
   return result;
 }
 

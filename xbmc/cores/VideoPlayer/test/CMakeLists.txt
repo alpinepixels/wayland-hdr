@@ -51,6 +51,7 @@ set(SOURCES TestAudioFrameAdmission.cpp
             TestPresentationTargetIdentity.cpp
             TestPresentationTargetCoordinator.cpp
             TestPresentationTargetRealizationParticipant.cpp
+            TestPresentationTargetReconciliation.cpp
             TestVideoOutputCoordinator.cpp
             TestVideoOutputPreparationCollector.cpp
             TestVideoOutputShadow.cpp

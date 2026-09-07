@@ -83,6 +83,10 @@ struct PresentationTargetRealizationParticipantObservation
       PresentationTargetRealizationParticipation::NOT_PARTICIPATING};
   std::optional<PresentationTargetRealizationObservation> realization;
   std::optional<PresentationTargetRealizationRetirementObservation> retirement;
+  // Exact backend realization identity observed by the participant. This is
+  // evidence only; the common target generation and identity remain owned by
+  // PresentationTargetCoordinator.
+  std::optional<KODI::RENDERING::GraphicsRenderTargetIdentity> realizationIdentity;
   uint64_t rendererExecutionGeneration{};
   bool current{};
 
