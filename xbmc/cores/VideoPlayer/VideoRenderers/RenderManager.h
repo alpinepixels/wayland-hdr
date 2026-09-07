@@ -955,6 +955,9 @@ protected:
       const KODI::VIDEO::VideoRenderTargetPreparationProducerSnapshot& targetSnapshot,
       const KODI::VIDEO::GuiCompositePreparationProducerSnapshot& guiSnapshot);
   void ReconcileLivePresentationTargetAfterRender(const PresentationFrame& renderedFrame);
+  void ApplyPresentationTargetRetirementProgress();
+  void RequestPresentationTargetRetirement(
+      const KODI::VIDEO::PresentationTargetInstance& target);
 
   [[nodiscard]] std::optional<KODI::VIDEO::OutputImageDescriptionPreparationCommand>
   BuildOutputImageDescriptionPreparationCommandLocked();

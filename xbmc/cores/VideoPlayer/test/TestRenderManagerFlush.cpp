@@ -2452,6 +2452,11 @@ public:
     return *generation;
   }
 
+  static void ApplyPresentationTargetRetirementProgress(CRenderManager& manager)
+  {
+    manager.ApplyPresentationTargetRetirementProgress();
+  }
+
 
 };
 
@@ -2490,6 +2495,23 @@ TEST(TestRenderManagerPresentationTargetRetirementEvidence, WrongTargetIsRejecte
 
   EXPECT_FALSE(manager.ObservePresentationTargetRetirementEvidence({generation.value + 1}, identity));
   EXPECT_FALSE(manager.ObservePresentationTargetRetirementEvidence(generation, {}));
+}
+
+TEST(TestRenderManagerPresentationTargetRetirementApplication,
+     CompleteExactRetiringTargetBecomesTerminal)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  const auto identity = CTestRenderManagerFlushAccess::Target();
+  const auto generation = CTestRenderManagerFlushAccess::RetireTarget(manager, identity);
+
+  CTestRenderManagerFlushAccess::ApplyPresentationTargetRetirementProgress(manager);
+
+  const auto snapshot = CTestRenderManagerFlushAccess::PresentationTargetSnapshot(manager);
+  EXPECT_FALSE(snapshot.retiring);
+  ASSERT_TRUE(snapshot.terminal);
+  EXPECT_EQ(snapshot.terminal->generation, generation);
+  EXPECT_EQ(snapshot.terminal->identity, identity);
 }
 
 TEST(TestRenderManagerPresentationFrame, PreservesExactPictureFactsIndependently)
