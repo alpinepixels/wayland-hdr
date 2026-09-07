@@ -419,7 +419,7 @@ struct CRendererLibplacebo::StandaloneGraph
       contextObserver;
   std::unique_ptr<CLibplaceboRenderCore> core;
   std::unique_ptr<CLibplaceboRendererSlots> slots;
-  std::unique_ptr<COpenGLLibplaceboRenderTargetProvider> targetProvider;
+  std::unique_ptr<KODI::VIDEO::LIBPLACEBO::IBackendRenderTargetRealizer> targetProvider;
   std::unique_ptr<KODI::VIDEO::LIBPLACEBO::LibplaceboRenderTargetResource> target;
   std::unique_ptr<KODI::VIDEO::LIBPLACEBO::CLibplaceboIsolatedTargetPool> isolatedTargets;
   std::unique_ptr<KODI::VIDEO::LIBPLACEBO::CLibplaceboStablePresentationOwner> stablePresentation;

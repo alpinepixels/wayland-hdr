@@ -23,7 +23,7 @@ LibplaceboRenderTargetAdmission COpenGLLibplaceboRenderTargetProvider::CanProvid
              ? LibplaceboRenderTargetAdmission::ACCEPTED
              : LibplaceboRenderTargetAdmission::UNAVAILABLE;
 }
-OpenGLLibplaceboRenderTargetResult COpenGLLibplaceboRenderTargetProvider::Create(
+LibplaceboRenderTargetResult COpenGLLibplaceboRenderTargetProvider::Create(
     const LibplaceboBackendSnapshot& backend, const LibplaceboRenderTargetRequest& request)
 {
   const auto admission = CanProvide(backend, request);

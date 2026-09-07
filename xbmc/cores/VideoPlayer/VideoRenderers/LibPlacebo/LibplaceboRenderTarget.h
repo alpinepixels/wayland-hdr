@@ -399,4 +399,27 @@ public:
       const LibplaceboRenderTargetRequest& request) const = 0;
 };
 
+struct LibplaceboRenderTargetResult
+{
+  LibplaceboRenderTargetStatus status{LibplaceboRenderTargetStatus::UNAVAILABLE};
+  std::unique_ptr<LibplaceboRenderTargetResource> target;
+};
+
+/*!
+ * Backend-neutral realization and retirement boundary for render targets.
+ * Presentation-target identity and output semantics remain outside this seam.
+ */
+class IBackendRenderTargetRealizer : public ILibplaceboRenderTargetProvider
+{
+public:
+  ~IBackendRenderTargetRealizer() override = default;
+
+  [[nodiscard]] virtual LibplaceboRenderTargetResult Create(
+      const LibplaceboBackendSnapshot& backend,
+      const LibplaceboRenderTargetRequest& request) = 0;
+  [[nodiscard]] virtual LibplaceboRenderTargetStatus Retire(
+      LibplaceboRenderTargetResource& target,
+      const LibplaceboBackendSnapshot& backend) const = 0;
+};
+
 } // namespace KODI::VIDEO::LIBPLACEBO
