@@ -27,6 +27,14 @@ struct PresentationGeneration
   bool operator==(const PresentationGeneration&) const = default;
 };
 
+struct PresentationDrawableGeneration
+{
+  std::uint64_t value{0};
+
+  [[nodiscard]] bool IsValid() const { return value != 0; }
+  bool operator==(const PresentationDrawableGeneration&) const = default;
+};
+
 //! Logical/configured surface geometry and the exact physical drawable extent.
 struct PresentationGeometry
 {
@@ -35,6 +43,7 @@ struct PresentationGeometry
   CSizeInt drawableExtent;
   double scale{1.0};
   std::optional<PresentationGeneration> generation;
+  std::optional<PresentationDrawableGeneration> drawableGeneration;
 
   [[nodiscard]] bool IsValid() const
   {

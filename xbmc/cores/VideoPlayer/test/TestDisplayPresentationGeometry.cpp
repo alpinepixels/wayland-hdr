@@ -17,7 +17,8 @@ namespace
 {
 PresentationGeometry FractionalGeometry()
 {
-  return {{2259, 1271}, {2259, 1271}, {3840, 2161}, 1.7, PresentationGeneration{7}};
+  return {{2259, 1271}, {2259, 1271}, {3840, 2161}, 1.7, PresentationGeneration{7},
+          PresentationDrawableGeneration{3}};
 }
 PhysicalDisplayMode DesktopMode()
 {

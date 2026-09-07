@@ -385,6 +385,7 @@ private:
   double m_scale{1.0};
   PresentationGeometry m_presentationGeometry;
   std::uint64_t m_nextPresentationGeneration{0};
+  std::uint64_t m_nextPresentationDrawableGeneration{0};
   /// Shell surface state last acked
   IShellSurface::StateBitset m_shellSurfaceState;
   /// Whether the shell surface is waiting for initial configure

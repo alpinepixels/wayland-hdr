@@ -1087,7 +1087,7 @@ void CWinSystemWayland::SetResolutionInternal(CSizeInt size,
   if (m_presentationGeometry.IsValid())
     previousGeometry = m_presentationGeometry;
   PresentationGeometry candidateGeometry{sizes.configuredSize, sizes.surfaceSize,
-                                         sizes.bufferSize, scale, std::nullopt};
+                                         sizes.bufferSize, scale, std::nullopt, std::nullopt};
   const auto transition = ClassifyDisplayPresentationTransition(
       m_appliedPhysicalDisplayMode, currentPhysicalMode, previousGeometry, candidateGeometry,
       m_bFullScreen, fullScreen);
@@ -1277,29 +1277,52 @@ CWinSystemWayland::SizeUpdateInformation CWinSystemWayland::UpdateSizeVariables(
   m_configuredSize = sizes.configuredSize;
 
   PresentationGeometry nextGeometry{m_configuredSize, m_surfaceSize, m_bufferSize, m_scale,
-                                    std::nullopt};
-  if (nextGeometry.IsValid() &&
-      (!m_presentationGeometry.IsValid() ||
-       !SamePresentationGeometryPayload(m_presentationGeometry, nextGeometry)))
+                                    std::nullopt, std::nullopt};
+  if (!nextGeometry.IsValid())
   {
-    if (m_nextPresentationGeneration == std::numeric_limits<std::uint64_t>::max())
+    if (m_presentationGeometry.IsValid())
     {
-      CLog::LogF(LOGERROR, "Presentation geometry generation exhausted");
+      m_presentationGeometry = {};
+      CLog::LogF(LOGDEBUG, "Presentation drawable became unavailable");
+    }
+  }
+  else if (!m_presentationGeometry.IsValid() ||
+           !SamePresentationGeometryPayload(m_presentationGeometry, nextGeometry))
+  {
+    const bool drawableChanged =
+        !m_presentationGeometry.IsValid() ||
+        m_presentationGeometry.drawableExtent != nextGeometry.drawableExtent;
+
+    if (m_nextPresentationGeneration == std::numeric_limits<std::uint64_t>::max() ||
+        (drawableChanged && m_nextPresentationDrawableGeneration ==
+                                 std::numeric_limits<std::uint64_t>::max()))
+    {
+      CLog::LogF(LOGERROR, "Presentation generation exhausted");
     }
     else
     {
       nextGeometry.generation = PresentationGeneration{++m_nextPresentationGeneration};
+      if (drawableChanged)
+      {
+        nextGeometry.drawableGeneration =
+            PresentationDrawableGeneration{++m_nextPresentationDrawableGeneration};
+      }
+      else
+      {
+        nextGeometry.drawableGeneration = m_presentationGeometry.drawableGeneration;
+      }
       m_presentationGeometry = nextGeometry;
       CLog::LogF(LOGDEBUG,
                  "Presentation geometry generation {} configured={}x{} logical={}x{} "
-                 "drawable={}x{} scale={}",
+                 "drawable={}x{} scale={} drawable-generation={}",
                  m_presentationGeometry.generation->value,
                  m_presentationGeometry.configuredExtent.Width(),
                  m_presentationGeometry.configuredExtent.Height(),
                  m_presentationGeometry.logicalSurfaceExtent.Width(),
                  m_presentationGeometry.logicalSurfaceExtent.Height(),
                  m_presentationGeometry.drawableExtent.Width(),
-                 m_presentationGeometry.drawableExtent.Height(), m_presentationGeometry.scale);
+                 m_presentationGeometry.drawableExtent.Height(), m_presentationGeometry.scale,
+                 m_presentationGeometry.drawableGeneration->value);
     }
   }
 

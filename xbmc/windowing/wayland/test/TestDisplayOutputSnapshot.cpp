@@ -73,9 +73,9 @@ TEST(TestDisplayOutputSnapshot, SnapshotHasNoPresentationGeometryOrGeneration)
 TEST(TestDisplayOutputSnapshot, PresentationPayloadComparisonIgnoresGeneration)
 {
   const PresentationGeometry first{{2259, 1271}, {2259, 1271}, {3840, 2161}, 1.7,
-                                   PresentationGeneration{1}};
+                                   PresentationGeneration{1}, PresentationDrawableGeneration{4}};
   const PresentationGeometry samePayload{{2259, 1271}, {2259, 1271}, {3840, 2161}, 1.7,
-                                         PresentationGeneration{2}};
+                                         PresentationGeneration{2}, PresentationDrawableGeneration{5}};
 
   EXPECT_TRUE(SamePresentationGeometryPayload(first, samePayload));
   EXPECT_NE(first, samePayload);
@@ -84,9 +84,9 @@ TEST(TestDisplayOutputSnapshot, PresentationPayloadComparisonIgnoresGeneration)
 TEST(TestDisplayOutputSnapshot, PresentationPayloadComparisonDetectsDrawableChange)
 {
   const PresentationGeometry first{{2259, 1271}, {2259, 1271}, {3840, 2160}, 1.7,
-                                   PresentationGeneration{1}};
+                                   PresentationGeneration{1}, PresentationDrawableGeneration{1}};
   const PresentationGeometry second{{2259, 1271}, {2259, 1271}, {3840, 2161}, 1.7,
-                                    PresentationGeneration{2}};
+                                    PresentationGeneration{2}, PresentationDrawableGeneration{2}};
 
   EXPECT_FALSE(SamePresentationGeometryPayload(first, second));
 }
@@ -94,9 +94,9 @@ TEST(TestDisplayOutputSnapshot, PresentationPayloadComparisonDetectsDrawableChan
 TEST(TestDisplayOutputSnapshot, PresentationPayloadComparisonDetectsScaleChange)
 {
   const PresentationGeometry first{{2259, 1271}, {2259, 1271}, {3840, 2161}, 1.0,
-                                   PresentationGeneration{1}};
+                                   PresentationGeneration{1}, PresentationDrawableGeneration{1}};
   const PresentationGeometry second{{2259, 1271}, {2259, 1271}, {3840, 2161}, 1.7,
-                                    PresentationGeneration{2}};
+                                    PresentationGeneration{2}, PresentationDrawableGeneration{1}};
 
   EXPECT_FALSE(SamePresentationGeometryPayload(first, second));
 }
@@ -104,9 +104,39 @@ TEST(TestDisplayOutputSnapshot, PresentationPayloadComparisonDetectsScaleChange)
 TEST(TestDisplayOutputSnapshot, PresentationContractKeepsDrawableIndependentOfPhysicalMode)
 {
   const PresentationGeometry presentation{{2259, 1271}, {2259, 1271}, {3840, 2161}, 1.7,
-                                           PresentationGeneration{1}};
+                                           PresentationGeneration{1}, PresentationDrawableGeneration{9}};
   const PhysicalDisplayMode physical{{3840, 2160}, 144000, true, false};
 
   EXPECT_EQ(presentation.drawableExtent, CSizeInt(3840, 2161));
   EXPECT_NE(presentation.drawableExtent, physical.pixelExtent);
+}
+
+TEST(TestDisplayOutputSnapshot, DrawableGenerationTracksOnlyDrawableAvailabilityAndExtent)
+{
+  const PresentationGeometry first{{2259, 1271}, {2259, 1271}, {3840, 2161}, 1.7,
+                                   PresentationGeneration{1}, PresentationDrawableGeneration{1}};
+  const PresentationGeometry logicalChange{{2260, 1271}, {2260, 1271}, {3840, 2161}, 1.7,
+                                           PresentationGeneration{2}, PresentationDrawableGeneration{1}};
+  const PresentationGeometry drawableChange{{2260, 1271}, {2260, 1271}, {3840, 2160}, 1.7,
+                                             PresentationGeneration{3}, PresentationDrawableGeneration{2}};
+
+  ASSERT_TRUE(first.drawableGeneration);
+  ASSERT_TRUE(logicalChange.drawableGeneration);
+  ASSERT_TRUE(drawableChange.drawableGeneration);
+  EXPECT_EQ(first.drawableGeneration, logicalChange.drawableGeneration);
+  EXPECT_NE(first.drawableGeneration, drawableChange.drawableGeneration);
+}
+
+TEST(TestDisplayOutputSnapshot, UnavailableDrawableDoesNotResurrectGeneration)
+{
+  const PresentationGeometry first{{2259, 1271}, {2259, 1271}, {3840, 2161}, 1.7,
+                                   PresentationGeneration{1}, PresentationDrawableGeneration{7}};
+  const std::optional<PresentationGeometry> unavailable;
+  const PresentationGeometry returned{{2259, 1271}, {2259, 1271}, {3840, 2161}, 1.7,
+                                      PresentationGeneration{2}, PresentationDrawableGeneration{8}};
+
+  EXPECT_FALSE(unavailable);
+  ASSERT_TRUE(first.drawableGeneration);
+  ASSERT_TRUE(returned.drawableGeneration);
+  EXPECT_NE(first.drawableGeneration, returned.drawableGeneration);
 }

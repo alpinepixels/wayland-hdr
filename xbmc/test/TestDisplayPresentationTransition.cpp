@@ -24,7 +24,7 @@ PresentationGeometry Geometry(CSizeInt logical,
                               std::uint64_t generation = 1)
 {
   return {{logical.Width(), logical.Height()}, logical, drawable, scale,
-           PresentationGeneration{generation}};
+           PresentationGeneration{generation}, PresentationDrawableGeneration{generation}};
 }
 } // namespace
 
