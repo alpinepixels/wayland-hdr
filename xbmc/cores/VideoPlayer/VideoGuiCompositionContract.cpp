@@ -98,6 +98,12 @@ VideoGuiCompositionContract BuildVideoGuiCompositionContract(
 
   if (!result.guiSource || !result.guiSource->IsStructurallyValid())
   {
+    result.qualification = VideoGuiCompositionQualification::INVALID;
+    return result;
+  }
+
+  if (result.guiSource->qualification != GuiColorDomainQualification::QUALIFIED)
+  {
     result.qualification = VideoGuiCompositionQualification::UNKNOWN;
     return result;
   }

@@ -34,6 +34,8 @@ VideoOutputContractBuildResult QualifiedOutput(OutputSurfaceEncoding encoding)
 
 GuiSourceColorDomain GuiSource() { return GuiSourceColorDomain::KodiGuiConvention(); }
 
+GuiSourceColorDomain UnknownGuiSource() { return GuiSourceColorDomain::Unknown(); }
+
 GuiCompositionColorDomain Linear709()
 {
   return {GuiColorModel::RGB, GuiColorPrimaries::BT709, GuiColorTransfer::LINEAR,
@@ -120,6 +122,53 @@ TEST(TestVideoGuiCompositionContract, GuiOnlyAndVideoOnlyRemainRepresentable)
   ASSERT_TRUE(videoOnly.IsQualified());
   EXPECT_EQ(videoOnly.baseRole, VideoGuiCompositionBaseRole::OPAQUE_VIDEO);
   EXPECT_EQ(videoOnly.resultAlpha, VideoGuiCompositionResultAlpha::OPAQUE);
+}
+
+TEST(TestVideoGuiCompositionContract, UnknownGuiSourceDoesNotQualifyGuiComposition)
+{
+  const auto result = BuildVideoGuiCompositionContract(
+      QualifiedOutput(OutputSurfaceEncoding::SDR),
+      {VideoGuiCompositionLayerPresence::PRESENT, VideoGuiCompositionLayerPresence::PRESENT},
+      UnknownGuiSource(), GuiReferenceWhite::Unknown(), GuiBlendContract::Canonical(Linear709()));
+
+  EXPECT_EQ(result.qualification, VideoGuiCompositionQualification::UNKNOWN);
+  EXPECT_EQ(result.workingDomain, Linear709());
+  EXPECT_EQ(result.videoAlpha, VideoCompositionAlphaDisposition::OPAQUE_BASE);
+}
+
+TEST(TestVideoGuiCompositionContract, UnknownGuiSourceDoesNotQualifyGuiOnlyComposition)
+{
+  const auto result = BuildVideoGuiCompositionContract(
+      QualifiedOutput(OutputSurfaceEncoding::SDR),
+      {VideoGuiCompositionLayerPresence::ABSENT, VideoGuiCompositionLayerPresence::PRESENT},
+      UnknownGuiSource(), GuiReferenceWhite::Unknown(), GuiBlendContract::Canonical(Linear709()));
+
+  EXPECT_EQ(result.qualification, VideoGuiCompositionQualification::UNKNOWN);
+}
+
+TEST(TestVideoGuiCompositionContract, VideoOnlyIgnoresUnusedUnknownGuiSource)
+{
+  const auto result = BuildVideoGuiCompositionContract(
+      QualifiedOutput(OutputSurfaceEncoding::SDR),
+      {VideoGuiCompositionLayerPresence::PRESENT, VideoGuiCompositionLayerPresence::ABSENT},
+      UnknownGuiSource(), GuiReferenceWhite::Unknown(), GuiBlendContract{});
+
+  ASSERT_TRUE(result.IsQualified());
+  EXPECT_EQ(result.baseRole, VideoGuiCompositionBaseRole::OPAQUE_VIDEO);
+}
+
+TEST(TestVideoGuiCompositionContract, MalformedGuiSourceRemainsInvalid)
+{
+  const GuiSourceColorDomain malformed{GuiColorModel::UNKNOWN, GuiColorPrimaries::BT709,
+                                       GuiColorTransfer::SRGB,
+                                       GuiColorDomainQualification::QUALIFIED,
+                                       GuiSourceColorProvenance::KODI_GUI_CONVENTION};
+  const auto result = BuildVideoGuiCompositionContract(
+      QualifiedOutput(OutputSurfaceEncoding::SDR),
+      {VideoGuiCompositionLayerPresence::PRESENT, VideoGuiCompositionLayerPresence::PRESENT},
+      malformed, GuiReferenceWhite::Unknown(), GuiBlendContract::Canonical(Linear709()));
+
+  EXPECT_EQ(result.qualification, VideoGuiCompositionQualification::INVALID);
 }
 
 TEST(TestVideoGuiCompositionContract, OutputTransferIsSeparateFromWorkingTransfer)
