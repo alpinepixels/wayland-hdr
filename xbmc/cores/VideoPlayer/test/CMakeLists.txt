@@ -1,4 +1,5 @@
 set(SOURCES TestAudioFrameAdmission.cpp
+            TestGuiCompositionColorDomain.cpp
             TestAudioTransportCancellation.cpp
             TestAudioTransport.cpp
             TestAudioDataReadiness.cpp
