@@ -54,6 +54,7 @@ set(SOURCES TestAudioFrameAdmission.cpp
 
 if(TARGET ${APP_NAME_LC}::LibPlacebo)
   list(APPEND SOURCES TestExternalImageDescriptor.cpp
+                      TestExternalImageRealization.cpp
                       TestLibplaceboArchitectureTrench.cpp
                       TestLibplaceboArchitectureTrenchCompletion.cpp
                       TestLibplaceboCompletion.cpp

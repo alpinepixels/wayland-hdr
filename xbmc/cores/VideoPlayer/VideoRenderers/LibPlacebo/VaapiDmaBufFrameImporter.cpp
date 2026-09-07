@@ -476,11 +476,13 @@ CVaapiDmaBufFrameImporter::CVaapiDmaBufFrameImporter(
     ILibplaceboBackend& backend,
     const IExternalImageDeviceDomainProvider& importDomain,
     IVaapiDmaBufExportAdapter& exporter,
-    COpenGLLibplaceboDmaBufImporter importer)
+    std::unique_ptr<IExternalImageRealizer> realizer,
+    const IGraphicsExecutionContextObserver& contextObserver)
   : m_backend(backend),
     m_importDomain(importDomain),
     m_exporter(exporter),
-    m_importer(std::move(importer))
+    m_realizer(std::move(realizer)),
+    m_contextObserver(contextObserver)
 {
 }
 
@@ -547,11 +549,15 @@ LibplaceboFrameImportResult CVaapiDmaBufFrameImporter::Import(
     return {LibplaceboOperationStatus::INCOMPATIBLE_EXTERNAL_DEVICE_DOMAIN, std::nullopt};
   }
 
+  const auto executionContextObservation = m_contextObserver.Observe();
+  if (!executionContextObservation.IsCurrentFor(request.expectedExecutionContext))
+    return {LibplaceboOperationStatus::STALE_CONTEXT, std::nullopt};
+
   LibplaceboDmaBufImportRequest directRequest{
       &*exported.descriptor, request.resource, request.expectedExecutionContext,
       liveBackend,           executionLease,   importDomain,
-      *exported.decodedImage, exported.exportIdentity};
-  auto direct = m_importer.Import(directRequest);
+      *exported.decodedImage, executionContextObservation, exported.exportIdentity};
+  auto direct = m_realizer->Import(directRequest);
   if (direct.status != LibplaceboOperationStatus::SUCCESS || !direct.imported)
     return {direct.status, std::nullopt};
 
@@ -565,13 +571,13 @@ LibplaceboFrameImportResult CVaapiDmaBufFrameImporter::Import(
 LibplaceboOperationStatus CVaapiDmaBufFrameImporter::Retire(
     LibplaceboImportedResourceBundle& imported, const LibplaceboBackendSnapshot& backend)
 {
-  return m_importer.Retire(imported, backend);
+  return m_realizer->Retire(imported, backend);
 }
 
 LibplaceboPreparedImportIssueResult CVaapiDmaBufFrameImporter::IssuePrepared(
     LibplaceboImportedResourceBundle& imported, const LibplaceboBackendSnapshot& backend)
 {
-  return m_importer.IssueStagingCopies(imported, backend);
+  return m_realizer->IssueStagingCopies(imported, backend);
 }
 
 } // namespace KODI::VIDEO::LIBPLACEBO

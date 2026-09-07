@@ -5,15 +5,7 @@
 
 #pragma once
 
-#include "cores/VideoPlayer/VideoDecodedImageDescription.h"
-
-#include "ExternalImageDeviceDomain.h"
-#include "LibplaceboBackend.h"
-#include "LibplaceboFrameImporter.h"
-#include "LibplaceboImportedResource.h"
-#include "LibplaceboOperation.h"
-
-#include <optional>
+#include "ExternalImageRealization.h"
 
 namespace KODI::VIDEO::LIBPLACEBO
 {
@@ -36,41 +28,6 @@ struct LibplaceboDmaBufImportApi
  * S09.3 owns decode-domain publication and cross-domain equality admission;
  * this backend provider requires only its proven import-side domain.
  */
-struct ExternalImageExportIdentity
-{
-  uint64_t sequence{};
-  uint64_t sourceResourceId{};
-
-  [[nodiscard]] bool IsValid() const { return sequence != 0; }
-};
-
-struct LibplaceboDmaBufImportRequest
-{
-  const ExternalImageDescriptor* descriptor{};
-  PresentationResourceLease resource;
-  GraphicsExecutionContextIdentity expectedExecutionContext;
-  LibplaceboBackendSnapshot backend;
-  LibplaceboBackendExecutionLease executionLease;
-  ExternalImageDeviceDomainIdentity importDeviceDomain;
-  KODI::VIDEO::VideoDecodedImageDescription decodedImage;
-
-  // Diagnostic correlation only; deliberately excluded from structural admission.
-  ExternalImageExportIdentity exportIdentity;
-
-  [[nodiscard]] bool IsStructurallyValid() const
-  {
-    return descriptor != nullptr && descriptor->IsStructurallyValid() &&
-           resource.IsStructurallyValid() && expectedExecutionContext.IsValid() &&
-           backend.IsReady() && executionLease.IsAccepted() && decodedImage.IsStructurallyValid();
-  }
-};
-
-struct LibplaceboDmaBufImportResult
-{
-  LibplaceboOperationStatus status{LibplaceboOperationStatus::INVALID_REQUEST};
-  std::optional<LibplaceboImportedResourceBundle> imported;
-};
-
 /*!
  * Backend-private realization of neutral DMA-BUF layers.
  *
@@ -80,21 +37,21 @@ struct LibplaceboDmaBufImportResult
  * staging copies and render work complete; they are never exposed as pl_frame
  * sample planes.
  */
-class COpenGLLibplaceboDmaBufImporter final
+class COpenGLLibplaceboDmaBufImporter final : public IExternalImageRealizer
 {
 public:
   explicit COpenGLLibplaceboDmaBufImporter(
       LibplaceboDmaBufImportApi api = LibplaceboDmaBufImportApi{});
 
   [[nodiscard]] LibplaceboOperationStatus CanImport(
-      const LibplaceboDmaBufImportRequest& request) const;
+      const LibplaceboDmaBufImportRequest& request) const override;
   [[nodiscard]] LibplaceboDmaBufImportResult Import(
-      const LibplaceboDmaBufImportRequest& request) const;
+      const LibplaceboDmaBufImportRequest& request) const override;
   [[nodiscard]] LibplaceboPreparedImportIssueResult IssueStagingCopies(
       LibplaceboImportedResourceBundle& imported,
-      const LibplaceboBackendSnapshot& backend) const;
+      const LibplaceboBackendSnapshot& backend) const override;
   [[nodiscard]] LibplaceboOperationStatus Retire(LibplaceboImportedResourceBundle& imported,
-                                                 const LibplaceboBackendSnapshot& backend) const;
+                                                 const LibplaceboBackendSnapshot& backend) const override;
 
 private:
   LibplaceboDmaBufImportApi m_api;

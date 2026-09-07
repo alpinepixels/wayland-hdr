@@ -2271,7 +2271,8 @@ bool CRendererLibplacebo::PrepareStandaloneGraph(
       std::make_unique<CSoftwareFrameImporter>(NUM_BUFFERS * PL_MAX_PLANES);
   graph->vaapiExporter = std::make_unique<CVaapiDmaBufExportAdapter>();
   graph->vaapiImporter = std::make_unique<CVaapiDmaBufFrameImporter>(
-      *graph->backend, *graph->backend, *graph->vaapiExporter, COpenGLLibplaceboDmaBufImporter{});
+      *graph->backend, *graph->backend, *graph->vaapiExporter,
+      std::make_unique<COpenGLLibplaceboDmaBufImporter>(), *graph->contextObserver);
 
   if (!graph->IsExactCurrent())
   {

@@ -53,6 +53,7 @@ if(TARGET ${APP_NAME_LC}::LibPlacebo)
                       LinuxRendererGLColorTranslation.cpp)
   list(APPEND HEADERS LibPlacebo/ExternalImageDescriptor.h
                       LibPlacebo/ExternalImageDeviceDomain.h
+                      LibPlacebo/ExternalImageRealization.h
                       LibPlacebo/GraphicsExecutionContext.h
                       LibPlacebo/LibplaceboBackend.h
                       LibPlacebo/LibplaceboCompletion.h

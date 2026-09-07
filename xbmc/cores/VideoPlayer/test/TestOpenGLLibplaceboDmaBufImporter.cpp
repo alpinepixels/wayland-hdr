@@ -251,6 +251,7 @@ LibplaceboDmaBufImportRequest Request(ExternalImageDescriptor& descriptor,
           {Context(generation), backend.executionDomain, LibplaceboExecutionLeaseStatus::ACCEPTED},
           {17},
           Description(p010),
+          {Context(generation), true},
           {}};
 }
 

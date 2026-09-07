@@ -9,6 +9,7 @@
 #include "cores/VideoPlayer/DVDCodecs/Video/VideoColorStateFFmpeg.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/VaapiDmaBufExportAdapter.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/VaapiDmaBufFrameImporter.h"
+#include "cores/VideoPlayer/VideoRenderers/LibPlacebo/OpenGLLibplaceboDmaBufImporter.h"
 
 #include <array>
 #include <cerrno>
@@ -80,6 +81,15 @@ class CTrackingLifetime final : public IImportedSourceLifetime
 {
 public:
   ~CTrackingLifetime() override { g_events.emplace_back(Event::LIFETIME_RELEASE); }
+};
+
+class CTestContextObserver final : public IGraphicsExecutionContextObserver
+{
+public:
+  [[nodiscard]] GraphicsExecutionContextObservation Observe() const override
+  {
+    return {Context(), true};
+  }
 };
 
 
@@ -449,11 +459,11 @@ LibplaceboFrameImportRequest Request(VideoPicture& picture)
   return {&picture, PresentationResourceLease::Primary({1, 2}), Context(), MakeBackendSnapshot()};
 }
 
-COpenGLLibplaceboDmaBufImporter DirectImporter()
+std::unique_ptr<IExternalImageRealizer> DirectImporter()
 {
-  return COpenGLLibplaceboDmaBufImporter{
+  return std::make_unique<COpenGLLibplaceboDmaBufImporter>(
       LibplaceboDmaBufImportApi{FindFourcc, HasModifier, CreateTexture, DestroyTexture,
-                                  BlitTexture}};
+                                BlitTexture});
 }
 
 
@@ -645,6 +655,8 @@ TEST(
 class VaapiDmaBufFrameImporterTest : public testing::Test
 {
 protected:
+  CTestContextObserver contextObserver;
+
   void SetUp() override
   {
     g_events.clear();
@@ -671,7 +683,7 @@ TEST_F(VaapiDmaBufFrameImporterTest, UnsupportedSourceRejectsBeforeExport)
   exporter.admission = LibplaceboFrameImportAdmission::UNSUPPORTED_SOURCE;
   CBackend backend;
   CDomain domain;
-  CVaapiDmaBufFrameImporter importer{backend, domain, exporter, DirectImporter()};
+  CVaapiDmaBufFrameImporter importer{backend, domain, exporter, DirectImporter(), contextObserver};
 
   const auto result = importer.Import(Request(picture));
   EXPECT_EQ(result.status, LibplaceboOperationStatus::UNSUPPORTED_SOURCE_RESOURCE);
@@ -1188,7 +1200,7 @@ TEST_F(VaapiDmaBufFrameImporterTest, ExactDomainAndLeasePrecedeTextureImportAndL
   CExporter exporter;
   CBackend backend;
   CDomain domain;
-  CVaapiDmaBufFrameImporter importer{backend, domain, exporter, DirectImporter()};
+  CVaapiDmaBufFrameImporter importer{backend, domain, exporter, DirectImporter(), contextObserver};
 
   {
     auto result = importer.Import(Request(picture));
@@ -1226,7 +1238,7 @@ TEST_F(VaapiDmaBufFrameImporterTest, Nv12TwoObjectAndP010SharedObjectPublishExac
     CExporter exporter;
     exporter.p010 = p010;
     exporter.sharedObject = sharedObject;
-    CVaapiDmaBufFrameImporter importer{backend, domain, exporter, DirectImporter()};
+    CVaapiDmaBufFrameImporter importer{backend, domain, exporter, DirectImporter(), contextObserver};
 
     const auto result = importer.Import(Request(picture));
     ASSERT_EQ(result.status, LibplaceboOperationStatus::SUCCESS);
@@ -1250,7 +1262,7 @@ TEST_F(VaapiDmaBufFrameImporterTest, MismatchedDomainRejectsBeforeTextureAndRele
   CBackend backend;
   CDomain domain;
   domain.domain = {20};
-  CVaapiDmaBufFrameImporter importer{backend, domain, exporter, DirectImporter()};
+  CVaapiDmaBufFrameImporter importer{backend, domain, exporter, DirectImporter(), contextObserver};
 
   const auto result = importer.Import(Request(picture));
   EXPECT_EQ(result.status, LibplaceboOperationStatus::INCOMPATIBLE_EXTERNAL_DEVICE_DOMAIN);
@@ -1269,7 +1281,7 @@ TEST_F(VaapiDmaBufFrameImporterTest, MissingDecodeOrImportDomainRejectsBeforeTex
   missingDecode.domain = {};
   CDomain validImport;
   CVaapiDmaBufFrameImporter missingDecodeImporter{backend, validImport, missingDecode,
-                                                  DirectImporter()};
+                                                  DirectImporter(), contextObserver};
   EXPECT_EQ(missingDecodeImporter.Import(Request(picture)).status,
             LibplaceboOperationStatus::INCOMPATIBLE_EXTERNAL_DEVICE_DOMAIN);
   EXPECT_EQ(g_events.back(), Event::LIFETIME_RELEASE);
@@ -1279,7 +1291,7 @@ TEST_F(VaapiDmaBufFrameImporterTest, MissingDecodeOrImportDomainRejectsBeforeTex
   CDomain missingImport;
   missingImport.domain = {};
   CVaapiDmaBufFrameImporter missingImportImporter{backend, missingImport, validDecode,
-                                                  DirectImporter()};
+                                                  DirectImporter(), contextObserver};
   EXPECT_EQ(missingImportImporter.Import(Request(picture)).status,
             LibplaceboOperationStatus::INCOMPATIBLE_EXTERNAL_DEVICE_DOMAIN);
   EXPECT_EQ(g_events, std::vector<Event>({Event::EXPORT, Event::LEASE, Event::LIFETIME_RELEASE}));

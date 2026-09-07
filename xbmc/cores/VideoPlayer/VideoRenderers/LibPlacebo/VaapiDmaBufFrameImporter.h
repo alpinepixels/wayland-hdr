@@ -8,8 +8,8 @@
 #include "cores/VideoPlayer/VideoDecodedImageDescription.h"
 
 #include "ExternalImageDeviceDomain.h"
+#include "ExternalImageRealization.h"
 #include "LibplaceboFrameImporter.h"
-#include "OpenGLLibplaceboDmaBufImporter.h"
 
 #include <memory>
 #include <optional>
@@ -64,7 +64,8 @@ public:
   CVaapiDmaBufFrameImporter(ILibplaceboBackend& backend,
                             const IExternalImageDeviceDomainProvider& importDomain,
                             IVaapiDmaBufExportAdapter& exporter,
-                            COpenGLLibplaceboDmaBufImporter importer);
+                            std::unique_ptr<IExternalImageRealizer> realizer,
+                            const IGraphicsExecutionContextObserver& contextObserver);
 
   [[nodiscard]] LibplaceboFrameImporterKind Kind() const override
   {
@@ -84,7 +85,8 @@ private:
   ILibplaceboBackend& m_backend;
   const IExternalImageDeviceDomainProvider& m_importDomain;
   IVaapiDmaBufExportAdapter& m_exporter;
-  COpenGLLibplaceboDmaBufImporter m_importer;
+  std::unique_ptr<IExternalImageRealizer> m_realizer;
+  const IGraphicsExecutionContextObserver& m_contextObserver;
 };
 
 } // namespace KODI::VIDEO::LIBPLACEBO
