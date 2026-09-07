@@ -73,6 +73,7 @@ enum class OutputEnvironmentFactStatus
 enum class GuiReferenceWhiteProvenance
 {
   NONE,
+  SYSTEM_POLICY,
   USER_POLICY,
   POLICY_FALLBACK,
 };

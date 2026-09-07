@@ -25,6 +25,7 @@ set(SOURCES AudioSinkAE.cpp
             VideoColorPolicySnapshots.cpp
             VideoColorState.cpp
             GuiCompositionColorDomain.cpp
+            GuiCompositionReferenceWhite.cpp
             VideoScaleRelationship.cpp
             VideoSettingsCapabilities.cpp
             VideoOutputContractBuilder.cpp
@@ -71,6 +72,7 @@ set(HEADERS AudioSinkAE.h
             VideoColorPolicy.h
             VideoColorPolicySnapshots.h
             VideoColorState.h
+            GuiCompositionReferenceWhite.h
             VideoPresentationInfo.h
             VideoScaleRelationship.h
             VideoSettingsCapabilities.h

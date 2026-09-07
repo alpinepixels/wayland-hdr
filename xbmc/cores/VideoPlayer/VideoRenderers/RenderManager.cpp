@@ -6694,9 +6694,11 @@ KODI::VIDEO::VideoColorPolicySnapshots CRenderManager::BuildColorPolicySnapshotC
         KODI::VIDEO::OutputEnvironmentFactStatus::AVAILABLE;
     candidate.outputEnvironment.guiReferenceWhiteNits = referenceWhite.nits;
     candidate.outputEnvironment.guiReferenceWhiteProvenance =
-        referenceWhite.source == KODI::WINDOWING::GuiSdrPeakSource::USER_SETTING
-            ? KODI::VIDEO::GuiReferenceWhiteProvenance::USER_POLICY
-            : KODI::VIDEO::GuiReferenceWhiteProvenance::POLICY_FALLBACK;
+        referenceWhite.source == KODI::WINDOWING::GuiSdrPeakSource::SYSTEM
+            ? KODI::VIDEO::GuiReferenceWhiteProvenance::SYSTEM_POLICY
+            : referenceWhite.source == KODI::WINDOWING::GuiSdrPeakSource::USER_SETTING
+                  ? KODI::VIDEO::GuiReferenceWhiteProvenance::USER_POLICY
+                  : KODI::VIDEO::GuiReferenceWhiteProvenance::POLICY_FALLBACK;
   }
   else
   {
