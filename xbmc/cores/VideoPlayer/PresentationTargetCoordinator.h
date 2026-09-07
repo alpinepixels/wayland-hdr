@@ -63,6 +63,29 @@ struct PresentationTargetActivationEvidence
   PresentationTargetReadiness realization{PresentationTargetReadiness::UNKNOWN};
 };
 
+enum class PresentationTargetRetirementEvidenceState
+{
+  UNKNOWN,
+  OUTSTANDING,
+  COMPLETE,
+};
+
+struct PresentationTargetRetirementEvidence
+{
+  PresentationTargetGeneration generation;
+  std::optional<PresentationTargetIdentity> identity;
+  PresentationTargetRetirementEvidenceState frameReferences{
+      PresentationTargetRetirementEvidenceState::UNKNOWN};
+  PresentationTargetRetirementEvidenceState guiReferences{
+      PresentationTargetRetirementEvidenceState::UNKNOWN};
+  PresentationTargetRetirementEvidenceState realization{
+      PresentationTargetRetirementEvidenceState::UNKNOWN};
+  PresentationTargetRetirementEvidenceState output{
+      PresentationTargetRetirementEvidenceState::UNKNOWN};
+  PresentationTargetRetirementEvidenceState physicalCompletions{
+      PresentationTargetRetirementEvidenceState::UNKNOWN};
+};
+
 struct PresentationTargetInstance
 {
   PresentationTargetIdentity identity;
@@ -108,6 +131,9 @@ enum class PresentationTargetCoordinatorResult
   IDENTITY_MISMATCH,
   ACTIVATION_NOT_READY,
   RETIREMENT_SLOT_OCCUPIED,
+  RETIREMENT_EVIDENCE_UNKNOWN,
+  RETIREMENT_EVIDENCE_OUTSTANDING,
+  NEW_USE_OPEN,
 };
 
 struct PresentationTargetCoordinatorGenerationState
@@ -145,6 +171,9 @@ public:
   [[nodiscard]] PresentationTargetCoordinatorResult MarkTerminal(
       PresentationTargetGeneration generation);
 
+  [[nodiscard]] PresentationTargetCoordinatorResult CompleteRetirement(
+      const PresentationTargetRetirementEvidence& evidence);
+
 
   //! Clears current roles and the terminal tombstone without recycling generations.
   void Reset();
@@ -158,6 +187,10 @@ private:
   std::optional<PresentationTargetInstance> m_terminal;
   std::uint64_t m_lastGeneration{0};
 };
+
+[[nodiscard]] PresentationTargetCoordinatorResult QualifyPresentationTargetRetirement(
+    const PresentationTargetCoordinatorSnapshot& snapshot,
+    const PresentationTargetRetirementEvidence& evidence);
 
 
 } // namespace KODI::VIDEO

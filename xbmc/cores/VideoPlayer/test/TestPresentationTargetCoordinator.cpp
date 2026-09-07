@@ -56,6 +56,17 @@ PresentationTargetActivationEvidence ReadyEvidence(PresentationTargetGeneration 
           PresentationTargetReadiness::READY, PresentationTargetReadiness::READY};
 }
 
+PresentationTargetRetirementEvidence CompleteEvidence(PresentationTargetGeneration generation)
+{
+  return {generation,
+          std::nullopt,
+          PresentationTargetRetirementEvidenceState::COMPLETE,
+          PresentationTargetRetirementEvidenceState::COMPLETE,
+          PresentationTargetRetirementEvidenceState::COMPLETE,
+          PresentationTargetRetirementEvidenceState::COMPLETE,
+          PresentationTargetRetirementEvidenceState::COMPLETE};
+}
+
 } // namespace
 
 TEST(TestPresentationTargetCoordinator, StartsUnavailable)
@@ -437,4 +448,36 @@ TEST(TestPresentationTargetCoordinator, PreparingCancellationNeedsNoRetirementEv
   const auto generation = coordinator.BeginPreparing(Identity());
   ASSERT_TRUE(generation);
   EXPECT_EQ(coordinator.MarkTerminal(*generation), PresentationTargetCoordinatorResult::ACCEPTED);
+}
+
+TEST(TestPresentationTargetCoordinator, RetirementNeedsExactCompleteEvidence)
+{
+  PresentationTargetCoordinator coordinator;
+  const auto generation = coordinator.BeginPreparing(Identity());
+  ASSERT_TRUE(generation);
+  ASSERT_EQ(coordinator.Activate(*generation), PresentationTargetCoordinatorResult::ACCEPTED);
+  ASSERT_EQ(coordinator.BeginRetirement(*generation),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  auto evidence = CompleteEvidence(*generation);
+  EXPECT_EQ(coordinator.CompleteRetirement(evidence),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  EXPECT_EQ(coordinator.CompleteRetirement(evidence),
+            PresentationTargetCoordinatorResult::STALE_GENERATION);
+}
+
+TEST(TestPresentationTargetCoordinator, RetirementUnknownAndOutstandingFailClosed)
+{
+  PresentationTargetCoordinator coordinator;
+  const auto generation = coordinator.BeginPreparing(Identity());
+  ASSERT_TRUE(generation);
+  ASSERT_EQ(coordinator.Activate(*generation), PresentationTargetCoordinatorResult::ACCEPTED);
+  ASSERT_EQ(coordinator.BeginRetirement(*generation),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  auto evidence = CompleteEvidence(*generation);
+  evidence.frameReferences = PresentationTargetRetirementEvidenceState::UNKNOWN;
+  EXPECT_EQ(coordinator.CompleteRetirement(evidence),
+            PresentationTargetCoordinatorResult::RETIREMENT_EVIDENCE_UNKNOWN);
+  evidence.frameReferences = PresentationTargetRetirementEvidenceState::OUTSTANDING;
+  EXPECT_EQ(coordinator.CompleteRetirement(evidence),
+            PresentationTargetCoordinatorResult::RETIREMENT_EVIDENCE_OUTSTANDING);
 }

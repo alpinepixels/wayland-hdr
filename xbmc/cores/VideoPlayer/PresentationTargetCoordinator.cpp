@@ -217,4 +217,38 @@ void PresentationTargetCoordinator::Reset()
   m_terminal.reset();
 }
 
+PresentationTargetCoordinatorResult QualifyPresentationTargetRetirement(
+    const PresentationTargetCoordinatorSnapshot& snapshot,
+    const PresentationTargetRetirementEvidence& evidence)
+{
+  if (!evidence.generation.IsValid())
+    return PresentationTargetCoordinatorResult::STALE_GENERATION;
+  if (!snapshot.retiring || snapshot.retiring->generation != evidence.generation)
+    return PresentationTargetCoordinatorResult::STALE_GENERATION;
+  if (evidence.identity && *evidence.identity != snapshot.retiring->identity)
+    return PresentationTargetCoordinatorResult::IDENTITY_MISMATCH;
+  if (snapshot.retiring->useAdmission != PresentationTargetUseAdmission::CLOSED)
+    return PresentationTargetCoordinatorResult::NEW_USE_OPEN;
+
+  const auto states = {evidence.frameReferences, evidence.guiReferences, evidence.realization,
+                       evidence.output, evidence.physicalCompletions};
+  for (const auto state : states)
+  {
+    if (state == PresentationTargetRetirementEvidenceState::UNKNOWN)
+      return PresentationTargetCoordinatorResult::RETIREMENT_EVIDENCE_UNKNOWN;
+    if (state == PresentationTargetRetirementEvidenceState::OUTSTANDING)
+      return PresentationTargetCoordinatorResult::RETIREMENT_EVIDENCE_OUTSTANDING;
+  }
+  return PresentationTargetCoordinatorResult::ACCEPTED;
+}
+
+PresentationTargetCoordinatorResult PresentationTargetCoordinator::CompleteRetirement(
+    const PresentationTargetRetirementEvidence& evidence)
+{
+  const auto result = QualifyPresentationTargetRetirement(Snapshot(), evidence);
+  if (result != PresentationTargetCoordinatorResult::ACCEPTED)
+    return result;
+  return MarkTerminal(evidence.generation);
+}
+
 } // namespace KODI::VIDEO
