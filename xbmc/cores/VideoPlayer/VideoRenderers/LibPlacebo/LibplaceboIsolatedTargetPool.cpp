@@ -275,4 +275,41 @@ bool CLibplaceboIsolatedTargetPool::RetireAll(const TargetRetirer& retire)
                                                    LibplaceboRenderTargetStatus::SUCCESS;
                      });
 }
+
+std::vector<PresentationTargetRealizationObservation>
+CLibplaceboIsolatedTargetPool::ObserveRealizations(
+    const PresentationTargetRealizationBinding& binding) const
+{
+  std::vector<PresentationTargetRealizationObservation> observations;
+  for (const auto& entry : m_entries)
+  {
+    if (!entry.target || entry.state == State::FREE)
+      continue;
+
+    PresentationTargetRealizationLifecycle lifecycle{
+        PresentationTargetRealizationLifecycle::UNKNOWN};
+    switch (entry.target->Lifecycle())
+    {
+      case LibplaceboRenderTargetLifecycle::EMPTY:
+        lifecycle = PresentationTargetRealizationLifecycle::PREPARING;
+        break;
+      case LibplaceboRenderTargetLifecycle::ACTIVE:
+        lifecycle = PresentationTargetRealizationLifecycle::READY;
+        break;
+      case LibplaceboRenderTargetLifecycle::RETIRING:
+        lifecycle = PresentationTargetRealizationLifecycle::RETIRING;
+        break;
+      case LibplaceboRenderTargetLifecycle::TERMINAL:
+        lifecycle = PresentationTargetRealizationLifecycle::TERMINAL;
+        break;
+    }
+
+    auto observationBinding = binding;
+    observationBinding.realizationIdentity = entry.target->Descriptor().identity;
+    observations.push_back(
+        {observationBinding, lifecycle, lifecycle == PresentationTargetRealizationLifecycle::READY &&
+                                      entry.state != State::RELEASE_REQUESTED});
+  }
+  return observations;
+}
 } // namespace KODI::VIDEO::LIBPLACEBO

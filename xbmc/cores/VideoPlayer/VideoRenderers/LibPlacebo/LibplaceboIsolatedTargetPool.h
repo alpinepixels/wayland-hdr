@@ -2,6 +2,7 @@
 #pragma once
 
 #include "LibplaceboRenderTarget.h"
+#include "cores/VideoPlayer/PresentationTargetRealization.h"
 
 #include <cstdint>
 #include <functional>
@@ -103,6 +104,8 @@ public:
       RendererFieldRealizationIdentity field) const;
   [[nodiscard]] bool HasUnresolved() const;
   [[nodiscard]] bool RetireAll(const TargetRetirer& retire);
+  [[nodiscard]] std::vector<PresentationTargetRealizationObservation>
+  ObserveRealizations(const PresentationTargetRealizationBinding& binding) const;
   [[nodiscard]] uint32_t Capacity() const { return m_capacity; }
 
 private:

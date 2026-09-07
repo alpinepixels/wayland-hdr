@@ -22,6 +22,7 @@
 #include "SoftwareFrameImporter.h"
 #include "VaapiDmaBufExportAdapter.h"
 #include "WaylandOpenGLLibplaceboContextAdapter.h"
+#include "cores/VideoPlayer/PresentationTargetRealization.h"
 #include "ServiceBroker.h"
 #include "cores/VideoPlayer/VideoColorRenderExecution.h"
 #include "cores/VideoPlayer/QualifiedLayeredSourceInputs.h"
@@ -406,6 +407,7 @@ struct CRendererLibplacebo::StandaloneGraph
   std::unique_ptr<CLibplaceboRenderCore> core;
   std::unique_ptr<CLibplaceboRendererSlots> slots;
   std::unique_ptr<KODI::VIDEO::LIBPLACEBO::LibplaceboRenderTargetResource> target;
+  std::optional<KODI::VIDEO::PresentationTargetRealizationBinding> realizationBinding;
   std::unique_ptr<KODI::VIDEO::LIBPLACEBO::CLibplaceboIsolatedTargetPool> isolatedTargets;
   std::unique_ptr<KODI::VIDEO::LIBPLACEBO::CLibplaceboStablePresentationOwner> stablePresentation;
   KODI::VIDEO::VideoRenderTargetPreparationProducerOwner outputPreparationRenderTargetProducer;
@@ -435,6 +437,91 @@ struct CRendererLibplacebo::StandaloneGraph
   // context. They are consumed only at the next RenderUpdate after the exact
   // context lease has been acquired.
   std::atomic_bool peakDetectionTemporalResetPending{false};
+
+  void BindPresentationTargetRealization(
+      const KODI::VIDEO::PresentationTargetRealizationBinding& binding)
+  {
+    realizationBinding = binding.IsStructurallyValid() ? std::optional{binding} : std::nullopt;
+  }
+
+  [[nodiscard]] KODI::VIDEO::PresentationTargetRealizationObservation
+  ObservePresentationTargetRealization() const
+  {
+    if (!realizationBinding)
+      return {};
+
+    auto observationBinding = *realizationBinding;
+    if (!target)
+      return {observationBinding, KODI::VIDEO::PresentationTargetRealizationLifecycle::UNKNOWN,
+              false};
+
+    const auto& targetIdentity = target->Descriptor().identity;
+    KODI::VIDEO::PresentationTargetRealizationLifecycle lifecycle{
+        KODI::VIDEO::PresentationTargetRealizationLifecycle::UNKNOWN};
+    switch (target->Lifecycle())
+    {
+      case KODI::VIDEO::LIBPLACEBO::LibplaceboRenderTargetLifecycle::EMPTY:
+        lifecycle = KODI::VIDEO::PresentationTargetRealizationLifecycle::PREPARING;
+        break;
+      case KODI::VIDEO::LIBPLACEBO::LibplaceboRenderTargetLifecycle::ACTIVE:
+        lifecycle = KODI::VIDEO::PresentationTargetRealizationLifecycle::READY;
+        break;
+      case KODI::VIDEO::LIBPLACEBO::LibplaceboRenderTargetLifecycle::RETIRING:
+        lifecycle = KODI::VIDEO::PresentationTargetRealizationLifecycle::RETIRING;
+        break;
+      case KODI::VIDEO::LIBPLACEBO::LibplaceboRenderTargetLifecycle::TERMINAL:
+        lifecycle = KODI::VIDEO::PresentationTargetRealizationLifecycle::TERMINAL;
+        break;
+    }
+
+    return {observationBinding, lifecycle,
+            targetIdentity == realizationBinding->realizationIdentity && IsExactCurrent() &&
+                lifecycle == KODI::VIDEO::PresentationTargetRealizationLifecycle::READY};
+  }
+
+  [[nodiscard]] KODI::VIDEO::PresentationTargetActivationEvidence
+  PublishRealizationReadiness(
+      KODI::VIDEO::PresentationTargetActivationEvidence evidence) const
+  {
+    const auto observation = ObservePresentationTargetRealization();
+    const auto qualification = KODI::VIDEO::QualifyPresentationTargetRealization(
+        evidence.generation, evidence.identity, realizationBinding, observation);
+    evidence.realization = qualification ==
+                                   KODI::VIDEO::PresentationTargetRealizationQualification::READY
+                               ? KODI::VIDEO::PresentationTargetReadiness::READY
+                           : qualification == KODI::VIDEO::PresentationTargetRealizationQualification::NOT_READY
+                               ? KODI::VIDEO::PresentationTargetReadiness::NOT_READY
+                               : KODI::VIDEO::PresentationTargetReadiness::UNKNOWN;
+    return evidence;
+  }
+
+  [[nodiscard]] KODI::VIDEO::PresentationTargetRetirementEvidence
+  PublishRealizationTerminality(
+      KODI::VIDEO::PresentationTargetRetirementEvidence evidence) const
+  {
+    if (!realizationBinding || evidence.generation != realizationBinding->targetGeneration ||
+        (evidence.identity && *evidence.identity != realizationBinding->targetIdentity))
+    {
+      evidence.realization =
+          KODI::VIDEO::PresentationTargetRetirementEvidenceState::UNKNOWN;
+      return evidence;
+    }
+
+    KODI::VIDEO::PresentationTargetRealizationRetirementObservation observation{
+        realizationBinding->targetGeneration, realizationBinding->targetIdentity, {}};
+    observation.realizations.push_back(ObservePresentationTargetRealization());
+    if (isolatedTargets)
+    {
+      auto poolObservations = isolatedTargets->ObserveRealizations(*realizationBinding);
+      observation.realizations.insert(observation.realizations.end(), poolObservations.begin(),
+                                      poolObservations.end());
+    }
+    evidence.realization =
+        KODI::VIDEO::QualifyPresentationTargetRealizationRetirement(observation)
+            ? KODI::VIDEO::PresentationTargetRetirementEvidenceState::COMPLETE
+            : KODI::VIDEO::PresentationTargetRetirementEvidenceState::UNKNOWN;
+    return evidence;
+  }
 
   [[nodiscard]] bool IsExactCurrent() const
   {
