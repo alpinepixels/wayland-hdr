@@ -57,6 +57,7 @@ if(TARGET ${APP_NAME_LC}::LibPlacebo)
                       TestExternalImageRealization.cpp
                       TestLibplaceboArchitectureTrench.cpp
                       TestLibplaceboArchitectureTrenchCompletion.cpp
+                      TestLibplaceboBackendBundle.cpp
                       TestLibplaceboCompletion.cpp
                       TestLibplaceboFELCapability.cpp
                       TestLibplaceboIsolatedTargetPool.cpp

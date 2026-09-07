@@ -124,6 +124,12 @@ public:
       LibplaceboImportedResourceBundle& imported,
       const LibplaceboBackendSnapshot& backend) = 0;
 
+  [[nodiscard]] virtual LibplaceboOperationStatus DrainReusableTextures(
+      const LibplaceboBackendSnapshot&)
+  {
+    return LibplaceboOperationStatus::SUCCESS;
+  }
+
 };
 
 } // namespace KODI::VIDEO::LIBPLACEBO

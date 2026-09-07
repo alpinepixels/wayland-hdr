@@ -96,7 +96,7 @@ public:
   // Must be called while the exact backend/context that created the pooled
   // textures is current. The importer has no safe implicit destruction path.
   [[nodiscard]] LibplaceboOperationStatus DrainReusableTextures(
-      const LibplaceboBackendSnapshot& backend);
+      const LibplaceboBackendSnapshot& backend) override;
 
   [[nodiscard]] std::size_t ReusableTextureCount() const
   {

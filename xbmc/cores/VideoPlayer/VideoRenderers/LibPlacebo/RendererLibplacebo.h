@@ -6,6 +6,7 @@
 #pragma once
 
 #include "LibplaceboBackend.h"
+#include "LibplaceboBackendBundle.h"
 #include "LibplaceboRenderCore.h"
 #include "LibplaceboRendererCapability.h"
 #include "LibplaceboResourceQualification.h"
@@ -159,3 +160,8 @@ private:
   bool m_terminalPhysicalOwnershipTransferred{false};
   StandaloneLibplaceboLifecycle m_lifecycle{StandaloneLibplaceboLifecycle::UNCONFIGURED};
 };
+
+namespace KODI::VIDEO::LIBPLACEBO
+{
+[[nodiscard]] bool ProveStandaloneGraphConstruction(LibplaceboBackendBundle bundle);
+}

@@ -411,25 +411,20 @@ bool IsPackedProfile7EnhancementImportAdmitted(
 } // namespace
 
 struct CRendererLibplacebo::StandaloneGraph
+  : public KODI::VIDEO::LIBPLACEBO::LibplaceboBackendBundle
 {
   CWinSystemWaylandEGLContextGL* windowSystem{};
   uint64_t contextGeneration{};
-  std::unique_ptr<COpenGLLibplaceboBackend> backend;
-  std::unique_ptr<KODI::VIDEO::LIBPLACEBO::IGraphicsExecutionContextObserver>
-      contextObserver;
   std::unique_ptr<CLibplaceboRenderCore> core;
   std::unique_ptr<CLibplaceboRendererSlots> slots;
-  std::unique_ptr<KODI::VIDEO::LIBPLACEBO::IBackendRenderTargetRealizer> targetProvider;
   std::unique_ptr<KODI::VIDEO::LIBPLACEBO::LibplaceboRenderTargetResource> target;
   std::unique_ptr<KODI::VIDEO::LIBPLACEBO::CLibplaceboIsolatedTargetPool> isolatedTargets;
   std::unique_ptr<KODI::VIDEO::LIBPLACEBO::CLibplaceboStablePresentationOwner> stablePresentation;
   KODI::VIDEO::VideoRenderTargetPreparationProducerOwner outputPreparationRenderTargetProducer;
-  std::unique_ptr<COpenGLLibplaceboCompletionProvider> completionProvider;
   std::unique_ptr<CLibplaceboGpuStageFenceTrace> gpuStageFences;
   std::unique_ptr<CLibplaceboRenderExecutor> executor;
   KODI::VIDEO::LIBPLACEBO::PresentationTransactionFactory presentationTransactions;
   std::unique_ptr<CLibplaceboPresentationCoordinator> presentationCoordinator;
-  std::unique_ptr<COpenGLLibplaceboPresenter> presenter;
   std::unique_ptr<CLibplaceboRenderSurfaceOwner> renderSurfaceOwner;
   std::unique_ptr<CLibplaceboPresentationLayoutOwner> presentationLayoutOwner;
   uint64_t windowSurfaceGeneration{};
@@ -437,9 +432,7 @@ struct CRendererLibplacebo::StandaloneGraph
   // Sticky only for an exceptional physical target-set replacement failure.
   // Ordinary outstanding GPU/presenter work returns RETRY_LATER instead.
   bool targetExtentSyncFailed{};
-  std::unique_ptr<CSoftwareFrameImporter> softwareImporter;
   std::unique_ptr<CVaapiDmaBufExportAdapter> vaapiExporter;
-  std::unique_ptr<CVaapiDmaBufFrameImporter> vaapiImporter;
   KODI::WINDOWING::WAYLAND::OpenGLContextRetirementObserverRegistration observerRegistration;
   bool admissionClosed{true};
   bool executionQualified{};
@@ -572,12 +565,12 @@ struct CRendererLibplacebo::StandaloneGraph
       if (isolatedTargets &&
           !isolatedTargets->RetireAll(
               [this, &snapshot](KODI::VIDEO::LIBPLACEBO::LibplaceboRenderTargetResource& target)
-              { return targetProvider->Retire(target, snapshot); }))
+              { return targetRealizer->Retire(target, snapshot); }))
       {
         return OpenGLContextRetirementDisposition::PENDING_PHYSICAL_COMPLETION;
       }
-      if (targetProvider != nullptr && target != nullptr &&
-          targetProvider->Retire(*target, snapshot) != LibplaceboRenderTargetStatus::SUCCESS)
+      if (targetRealizer != nullptr && target != nullptr &&
+          targetRealizer->Retire(*target, snapshot) != LibplaceboRenderTargetStatus::SUCCESS)
       {
         return OpenGLContextRetirementDisposition::PENDING_PHYSICAL_COMPLETION;
       }
@@ -596,7 +589,7 @@ struct CRendererLibplacebo::StandaloneGraph
     presentationLayoutOwner.reset();
     renderSurfaceOwner.reset();
     presentationCoordinator.reset();
-    targetProvider.reset();
+    targetRealizer.reset();
     slots.reset();
     if (core != nullptr)
     {
@@ -613,6 +606,17 @@ struct CRendererLibplacebo::StandaloneGraph
     return OpenGLContextRetirementDisposition::QUIESCENT;
   }
 };
+
+bool KODI::VIDEO::LIBPLACEBO::ProveStandaloneGraphConstruction(
+    LibplaceboBackendBundle bundle)
+{
+  if (!bundle.IsComplete())
+    return false;
+
+  auto graph = std::make_shared<CRendererLibplacebo::StandaloneGraph>();
+  static_cast<LibplaceboBackendBundle&>(*graph) = std::move(bundle);
+  return graph->IsComplete();
+}
 
 class CRenderManagerPresentationAuthorizationAdapter final
   : public ILibplaceboPresentationAuthorizationValidator
@@ -1000,7 +1004,7 @@ StandaloneTargetSelection SelectStandaloneTarget(
       transaction.identity.rendererSlot, transaction.identity.presentation, field,
       [&graph, &backend, &descriptor]
       {
-        auto created = graph.targetProvider->Create(
+        auto created = graph.targetRealizer->Create(
             backend, {backend.executionContext, descriptor.width, descriptor.height});
         return created.status == LibplaceboRenderTargetStatus::SUCCESS ? std::move(created.target)
                                                                        : nullptr;
@@ -1150,7 +1154,7 @@ StandaloneTargetExtentSyncStatus SynchronizeStandaloneTargetExtent(
   if (!windowSurface.IsCurrent() || windowSurface.contextGeneration != graph.contextGeneration ||
       backend.executionContext.contextGeneration != windowSurface.contextGeneration ||
       windowSurface.pixelWidth == 0 || windowSurface.pixelHeight == 0 ||
-      !graph.targetProvider || !graph.target || !graph.isolatedTargets ||
+      !graph.targetRealizer || !graph.target || !graph.isolatedTargets ||
       !graph.completionProvider)
   {
     return StandaloneTargetExtentSyncStatus::FAILED;
@@ -1225,7 +1229,7 @@ StandaloneTargetExtentSyncStatus SynchronizeStandaloneTargetExtent(
 
   // Allocate the successor first. No old physical object is destroyed unless
   // a complete replacement already exists.
-  auto replacement = graph.targetProvider->Create(
+  auto replacement = graph.targetRealizer->Create(
       backend, {backend.executionContext, requestedWidth, requestedHeight});
 
   if (replacement.status != LibplaceboRenderTargetStatus::SUCCESS || !replacement.target)
@@ -1250,12 +1254,12 @@ StandaloneTargetExtentSyncStatus SynchronizeStandaloneTargetExtent(
   // a fresh pool is required because FREE entries retain their target objects.
   const bool oldPoolRetired = graph.isolatedTargets->RetireAll(
       [&graph, &backend](KODI::VIDEO::LIBPLACEBO::LibplaceboRenderTargetResource& target)
-      { return graph.targetProvider->Retire(target, backend); });
+      { return graph.targetRealizer->Retire(target, backend); });
 
   if (!oldPoolRetired)
   {
     const auto replacementCleanup =
-        graph.targetProvider->Retire(*replacement.target, backend);
+        graph.targetRealizer->Retire(*replacement.target, backend);
     graph.targetExtentSyncFailed = true;
 
     CLog::LogF(
@@ -1275,11 +1279,11 @@ StandaloneTargetExtentSyncStatus SynchronizeStandaloneTargetExtent(
       std::make_unique<KODI::VIDEO::LIBPLACEBO::CLibplaceboIsolatedTargetPool>(
           STANDALONE_TARGET_POOL_CAPACITY);
 
-  const auto seedRetirement = graph.targetProvider->Retire(*graph.target, backend);
+  const auto seedRetirement = graph.targetRealizer->Retire(*graph.target, backend);
   if (seedRetirement != LibplaceboRenderTargetStatus::SUCCESS)
   {
     const auto replacementCleanup =
-        graph.targetProvider->Retire(*replacement.target, backend);
+        graph.targetRealizer->Retire(*replacement.target, backend);
     graph.targetExtentSyncFailed = true;
 
     CLog::LogF(
@@ -2214,32 +2218,32 @@ bool CRendererLibplacebo::PrepareStandaloneGraph(
     graph->observerRegistration.Reset();
   };
 
-  graph->backend = std::make_unique<COpenGLLibplaceboBackend>(*backendContext);
-  if (!graph->backend->Initialize())
+  auto backend = std::make_unique<COpenGLLibplaceboBackend>(*backendContext);
+  if (!backend->Initialize())
   {
     graph->observerRegistration.Reset();
     return false;
   }
-  const auto snapshot = graph->backend->Snapshot();
+  const auto snapshot = backend->Snapshot();
   if (!snapshot.IsReady() || snapshot.executionContext.contextGeneration != context.generation ||
       !snapshot.capabilities.renderTargetProvider || !snapshot.capabilities.explicitCompletionEvidence)
   {
     discard();
     return false;
   }
-  graph->contextObserver = std::make_unique<CWaylandOpenGLLibplaceboContextAdapter>(
+  auto contextObserver = std::make_unique<CWaylandOpenGLLibplaceboContextAdapter>(
       *windowSystem, snapshot.executionContext);
 
   graph->core = std::make_unique<CLibplaceboRenderCore>(m_rendererApi);
-  if (!graph->core->Initialize(snapshot) || !graph->core->IsExactFor(graph->backend->Snapshot()))
+  if (!graph->core->Initialize(snapshot) || !graph->core->IsExactFor(snapshot))
   {
     discard();
     return false;
   }
 
   graph->slots = std::make_unique<CLibplaceboRendererSlots>(NUM_BUFFERS);
-  graph->targetProvider = std::make_unique<COpenGLLibplaceboRenderTargetProvider>();
-  auto target = graph->targetProvider->Create(
+  auto targetRealizer = std::make_unique<COpenGLLibplaceboRenderTargetProvider>();
+  auto target = targetRealizer->Create(
       snapshot, {snapshot.executionContext, videoRenderExtent.width, videoRenderExtent.height});
   if (target.status != LibplaceboRenderTargetStatus::SUCCESS || !target.target)
   {
@@ -2252,8 +2256,8 @@ bool CRendererLibplacebo::PrepareStandaloneGraph(
   graph->stablePresentation =
       std::make_unique<KODI::VIDEO::LIBPLACEBO::CLibplaceboStablePresentationOwner>();
   CLog::LogF(LOGDEBUG, "STAGE5-PRESENTATION target-pool capacity={}", STANDALONE_TARGET_POOL_CAPACITY);
-  graph->completionProvider =
-      std::make_unique<COpenGLLibplaceboCompletionProvider>(*graph->backend, COMPLETION_CAPACITY);
+  auto completionProvider =
+      std::make_unique<COpenGLLibplaceboCompletionProvider>(*backend, COMPLETION_CAPACITY);
   if (CLibplaceboGpuStageFenceTrace::IsEnabled())
   {
     graph->gpuStageFences = std::make_unique<CLibplaceboGpuStageFenceTrace>();
@@ -2261,18 +2265,26 @@ bool CRendererLibplacebo::PrepareStandaloneGraph(
   }
   graph->executor = std::make_unique<CLibplaceboRenderExecutor>();
   graph->presentationCoordinator = std::make_unique<CLibplaceboPresentationCoordinator>();
-  graph->presenter = std::make_unique<COpenGLLibplaceboPresenter>(
-      *graph->presentationCoordinator, *graph->backend, *graph->completionProvider,
+  auto presenter = std::make_unique<COpenGLLibplaceboPresenter>(
+      *graph->presentationCoordinator, *backend, *completionProvider,
       OpenGLLibplaceboPresenterApi{}, graph->gpuStageFences.get());
   graph->renderSurfaceOwner = std::make_unique<CLibplaceboRenderSurfaceOwner>();
   graph->presentationLayoutOwner = std::make_unique<CLibplaceboPresentationLayoutOwner>();
   // Ownership-only S11.3 dispatch seam. No importer call is made in S11.2.
-  graph->softwareImporter =
+  auto softwareImporter =
       std::make_unique<CSoftwareFrameImporter>(NUM_BUFFERS * PL_MAX_PLANES);
   graph->vaapiExporter = std::make_unique<CVaapiDmaBufExportAdapter>();
-  graph->vaapiImporter = std::make_unique<CVaapiDmaBufFrameImporter>(
-      *graph->backend, *graph->backend, *graph->vaapiExporter,
-      std::make_unique<COpenGLLibplaceboDmaBufImporter>(), *graph->contextObserver);
+  auto vaapiImporter = std::make_unique<CVaapiDmaBufFrameImporter>(
+      *backend, *backend, *graph->vaapiExporter,
+      std::make_unique<COpenGLLibplaceboDmaBufImporter>(), *contextObserver);
+
+  graph->backend = std::move(backend);
+  graph->contextObserver = std::move(contextObserver);
+  graph->targetRealizer = std::move(targetRealizer);
+  graph->completionProvider = std::move(completionProvider);
+  graph->presenter = std::move(presenter);
+  graph->softwareImporter = std::move(softwareImporter);
+  graph->vaapiImporter = std::move(vaapiImporter);
 
   if (!graph->IsExactCurrent())
   {

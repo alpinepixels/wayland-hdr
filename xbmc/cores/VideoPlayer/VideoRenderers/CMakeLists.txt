@@ -56,6 +56,7 @@ if(TARGET ${APP_NAME_LC}::LibPlacebo)
                       LibPlacebo/ExternalImageRealization.h
                       LibPlacebo/GraphicsExecutionContext.h
                       LibPlacebo/LibplaceboBackend.h
+                      LibPlacebo/LibplaceboBackendBundle.h
                       LibPlacebo/LibplaceboCompletion.h
                       LibPlacebo/LibplaceboDiagnostics.h
                       LibPlacebo/LibplaceboExecutionDomain.h
