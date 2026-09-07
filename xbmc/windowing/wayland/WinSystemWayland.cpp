@@ -274,7 +274,20 @@ bool CWinSystemWayland::CreateNewWindow(const std::string& name,
   CLog::LogF(LOGINFO, "Starting {} size {}x{}", fullScreen ? "full screen" : "windowed", res.iWidth,
              res.iHeight);
 
+  if (m_nextPresentationSurfaceGeneration == std::numeric_limits<std::uint64_t>::max())
+  {
+    CLog::LogF(LOGERROR, "Presentation surface identity generation exhausted");
+    return false;
+  }
+
   m_surface = m_compositor.create_surface();
+  if (!m_surface)
+  {
+    CLog::LogF(LOGERROR, "Unable to create the main Wayland presentation surface");
+    return false;
+  }
+  m_presentationSurfaceIdentity =
+      PresentationSurfaceIdentity{++m_nextPresentationSurfaceGeneration};
   m_surface.on_enter() = [this](const wayland::output_t& wloutput) {
     if (auto output = FindOutputByWaylandOutput(wloutput))
     {
@@ -516,6 +529,7 @@ void CWinSystemWayland::CompleteWaylandWindowDestruction()
   m_viewport = wayland::viewport_t();
   m_fractionalScale = wayland::fractional_scale_v1_t();
   m_surface = wayland::surface_t();
+  m_presentationSurfaceIdentity.reset();
   m_windowDecorator.reset();
   m_seats.clear();
   m_lastSetOutput.proxy_release();
@@ -856,6 +870,11 @@ std::optional<PresentationGeometry> CWinSystemWayland::GetPresentationGeometry()
   if (!m_presentationGeometry.IsValid())
     return std::nullopt;
   return m_presentationGeometry;
+}
+
+std::optional<PresentationSurfaceIdentity> CWinSystemWayland::GetPresentationSurfaceIdentity() const
+{
+  return m_presentationSurfaceIdentity;
 }
 
 void CWinSystemWayland::ApplyOpaqueRegion()

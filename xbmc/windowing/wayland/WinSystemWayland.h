@@ -96,6 +96,7 @@ public:
   DisplayCapabilityQuery QueryDisplayCapabilities() const override;
 
   std::optional<PresentationGeometry> GetPresentationGeometry() const override;
+  std::optional<PresentationSurfaceIdentity> GetPresentationSurfaceIdentity() const override;
 
   const std::optional<DisplayOutputSnapshot>& GetDisplayOutputSnapshot() const
   {
@@ -362,6 +363,8 @@ private:
   // Surface state
   // -------------
   wayland::surface_t m_surface;
+  std::optional<PresentationSurfaceIdentity> m_presentationSurfaceIdentity;
+  std::uint64_t m_nextPresentationSurfaceGeneration{0};
   wayland::viewport_t m_viewport;
   wayland::output_t m_lastSetOutput;
   /// Set of outputs that show some part of our main surface as indicated by

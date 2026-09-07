@@ -16,6 +16,7 @@
 #include "Resolution.h"
 #include "Signals.h"
 #include "PresentationGeometry.h"
+#include "PresentationSurfaceIdentity.h"
 #include "VideoSync.h"
 #include "WinEvents.h"
 #include "cores/VideoPlayer/VideoRenderers/DebugInfo.h"
@@ -125,6 +126,12 @@ public:
   virtual void SetDirtyRegions(const CDirtyRegionList& dirtyRegionsList) {}
   //! Return the platform's current presentation geometry, if published.
   virtual std::optional<KODI::WINDOWING::PresentationGeometry> GetPresentationGeometry() const
+  {
+    return std::nullopt;
+  }
+  //! Return the current platform presentation-surface instance, if published.
+  virtual std::optional<KODI::WINDOWING::PresentationSurfaceIdentity>
+  GetPresentationSurfaceIdentity() const
   {
     return std::nullopt;
   }

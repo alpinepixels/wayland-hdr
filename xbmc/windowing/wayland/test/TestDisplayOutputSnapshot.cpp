@@ -8,6 +8,7 @@
 
 #include "windowing/wayland/DisplayOutputSnapshot.h"
 #include "windowing/PhysicalDisplayModeProjection.h"
+#include "windowing/PresentationSurfaceIdentity.h"
 #include "windowing/wayland/PresentationGeometryPublication.h"
 
 #include <gtest/gtest.h>
@@ -109,6 +110,34 @@ TEST(TestDisplayOutputSnapshot, PresentationContractKeepsDrawableIndependentOfPh
 
   EXPECT_EQ(presentation.drawableExtent, CSizeInt(3840, 2161));
   EXPECT_NE(presentation.drawableExtent, physical.pixelExtent);
+}
+
+TEST(TestDisplayOutputSnapshot, PresentationSurfaceIdentityIsIndependentFromDrawable)
+{
+  const PresentationSurfaceIdentity first{5};
+  const PresentationSurfaceIdentity replacement{6};
+  const PresentationDrawableGeneration firstDrawable{5};
+  const PresentationDrawableGeneration resizedDrawable{6};
+
+  EXPECT_TRUE(first.IsValid());
+  EXPECT_TRUE(replacement.IsValid());
+  EXPECT_NE(first, replacement);
+  EXPECT_NE(firstDrawable, resizedDrawable);
+  EXPECT_EQ(first, PresentationSurfaceIdentity{first.generation});
+}
+
+TEST(TestDisplayOutputSnapshot, SurfaceReplacementAtSameExtentIsASeparateIdentity)
+{
+  const PresentationGeometry first{{2259, 1271}, {2259, 1271}, {3840, 2161}, 1.7,
+                                   PresentationGeneration{1}, PresentationDrawableGeneration{7}};
+  const PresentationGeometry replacement{{2259, 1271}, {2259, 1271}, {3840, 2161}, 1.7,
+                                         PresentationGeneration{2}, PresentationDrawableGeneration{7}};
+  const PresentationSurfaceIdentity firstSurface{11};
+  const PresentationSurfaceIdentity replacementSurface{12};
+
+  EXPECT_TRUE(SamePresentationGeometryPayload(first, replacement));
+  EXPECT_EQ(first.drawableGeneration, replacement.drawableGeneration);
+  EXPECT_NE(firstSurface, replacementSurface);
 }
 
 TEST(TestDisplayOutputSnapshot, DrawableGenerationTracksOnlyDrawableAvailabilityAndExtent)
