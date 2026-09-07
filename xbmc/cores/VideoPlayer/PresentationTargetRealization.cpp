@@ -8,6 +8,38 @@
 namespace KODI::VIDEO
 {
 
+PresentationTargetUseQualification QualifyPresentationTargetUse(
+    const PresentationTargetCoordinatorSnapshot& target,
+    const std::optional<PresentationTargetUseCorrelation>& existing,
+    const PresentationTargetRealizationParticipantObservation& participant,
+    uint64_t rendererExecutionGeneration)
+{
+  if (!participant.IsParticipating())
+    return PresentationTargetUseQualification::LEGACY_COMPATIBILITY;
+  if (!participant.current || participant.rendererExecutionGeneration == 0 ||
+      participant.rendererExecutionGeneration != rendererExecutionGeneration)
+    return PresentationTargetUseQualification::STALE_RENDERER;
+  if (!target.active)
+    return PresentationTargetUseQualification::TARGET_NOT_ACTIVE;
+  if (!target.active->AdmitsNewUse())
+    return PresentationTargetUseQualification::TARGET_CLOSED;
+
+  const PresentationTargetUseCorrelation activeCorrelation{
+      target.active->generation, target.active->identity};
+  if (existing && *existing != activeCorrelation)
+    return PresentationTargetUseQualification::STALE_TARGET;
+  if (!participant.realization)
+    return PresentationTargetUseQualification::REALIZATION_UNKNOWN;
+
+  const auto& realization = *participant.realization;
+  if (realization.binding.targetGeneration != target.active->generation ||
+      realization.binding.targetIdentity != target.active->identity || !realization.current)
+    return PresentationTargetUseQualification::STALE_REALIZATION;
+  if (realization.lifecycle != PresentationTargetRealizationLifecycle::READY)
+    return PresentationTargetUseQualification::REALIZATION_NOT_READY;
+  return PresentationTargetUseQualification::AUTHORIZED;
+}
+
 PresentationTargetRealizationQualification QualifyPresentationTargetRealization(
     const PresentationTargetGeneration& targetGeneration,
     const PresentationTargetIdentity& targetIdentity,

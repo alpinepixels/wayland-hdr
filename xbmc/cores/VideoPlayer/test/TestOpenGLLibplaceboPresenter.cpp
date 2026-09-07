@@ -197,7 +197,7 @@ LibplaceboPresentationLayoutSnapshot Layout(CLibplaceboRenderSurfaceOwner& surfa
   candidate.destination = {{{0, 0}, {16, 0}, {16, 16}, {0, 16}}};
   candidate.sampling = LibplaceboPresentationSampling::LINEAR;
   candidate.compositeAlpha = 1.0F;
-  candidate.authorization = {picture, frame, 11};
+  candidate.authorization = {picture, frame, 11, std::nullopt};
   const auto layout = owner.Publish(candidate);
   EXPECT_TRUE(layout);
   return *layout;
@@ -518,7 +518,7 @@ TEST(OpenGLLibplaceboPresenterTest, LayoutAndSurfaceGenerationsRejectStalePresen
   candidate.backbufferPixelWidth = 16;
   candidate.backbufferPixelHeight = 16;
   candidate.compositeAlpha = 1.0F;
-  candidate.authorization = {Picture(), {0, 4}, 11};
+  candidate.authorization = {Picture(), {0, 4}, 11, std::nullopt};
   const auto firstLayout = owner.Publish(candidate);
   ASSERT_TRUE(firstLayout);
   candidate.backbufferPixelWidth = 32;

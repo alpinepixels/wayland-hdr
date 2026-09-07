@@ -59,7 +59,7 @@ PresentationTransactionPreparation Preparation(uint64_t presentationSequence = 7
 RendererPresentationAuthorization Authorization(const PresentationTransaction& transaction)
 {
   return {transaction.identity.presentation, transaction.identity.frame,
-          transaction.execution.RendererExecutionGeneration()};
+          transaction.execution.RendererExecutionGeneration(), std::nullopt};
 }
 } // unnamed namespace
 

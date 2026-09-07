@@ -96,6 +96,26 @@ struct PresentationTargetRealizationParticipantObservation
   }
 };
 
+enum class PresentationTargetUseQualification
+{
+  AUTHORIZED,
+  LEGACY_COMPATIBILITY,
+  FRAME_NOT_CURRENT,
+  TARGET_NOT_ACTIVE,
+  TARGET_CLOSED,
+  STALE_TARGET,
+  STALE_RENDERER,
+  REALIZATION_UNKNOWN,
+  REALIZATION_NOT_READY,
+  STALE_REALIZATION,
+};
+
+[[nodiscard]] PresentationTargetUseQualification QualifyPresentationTargetUse(
+    const PresentationTargetCoordinatorSnapshot& target,
+    const std::optional<PresentationTargetUseCorrelation>& existing,
+    const PresentationTargetRealizationParticipantObservation& participant,
+    uint64_t rendererExecutionGeneration);
+
 [[nodiscard]] PresentationTargetRealizationQualification QualifyPresentationTargetRealization(
     const PresentationTargetGeneration& targetGeneration,
     const PresentationTargetIdentity& targetIdentity,

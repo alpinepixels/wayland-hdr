@@ -6562,6 +6562,8 @@ public:
     {
       return false;
     }
+    if (!m_manager.ValidatePresentationTargetUse(authorization))
+      return false;
     std::unique_lock lock(m_manager.m_presentlock);
     return m_manager.m_current == authorization.handle;
   }
@@ -6571,14 +6573,121 @@ private:
   RendererPresentationAuthorization m_authorization;
 };
 
+KODI::VIDEO::PresentationTargetUseQualification
+CRenderManager::AuthorizePresentationTargetUse(const PresentationFrame& frame)
+{
+  using namespace KODI::VIDEO;
+
+  const auto participant = GetPresentationTargetRealizationObservation();
+  {
+    std::unique_lock lock(m_presentlock);
+    const auto current = GetSlotPresentation(frame.handle, RenderSlotState::PRESENT_CURRENT);
+    if (!current || current->identity.epoch != frame.identity.epoch ||
+        current->identity.sequence != frame.identity.sequence ||
+        current->identity.timelineGeneration != frame.identity.timelineGeneration ||
+        current->handle != frame.handle)
+      return PresentationTargetUseQualification::FRAME_NOT_CURRENT;
+  }
+
+  if (!participant.IsParticipating())
+    return PresentationTargetUseQualification::LEGACY_COMPATIBILITY;
+
+  PresentationTargetCoordinatorSnapshot target;
+  std::optional<PresentationTargetUseCorrelation> existing;
+  {
+    std::unique_lock lock(m_presentlock);
+    const auto current = GetSlotPresentation(frame.handle, RenderSlotState::PRESENT_CURRENT);
+    if (!current || current->identity.epoch != frame.identity.epoch ||
+        current->identity.sequence != frame.identity.sequence ||
+        current->identity.timelineGeneration != frame.identity.timelineGeneration ||
+        current->handle != frame.handle)
+      return PresentationTargetUseQualification::FRAME_NOT_CURRENT;
+    existing = current->targetUse;
+    target = m_presentationTargetCoordinator.Snapshot();
+  }
+
+  const auto qualification = QualifyPresentationTargetUse(
+      target, existing, participant, participant.rendererExecutionGeneration);
+  if (qualification != PresentationTargetUseQualification::AUTHORIZED)
+    return qualification;
+
+  std::unique_lock lock(m_presentlock);
+  const auto current = GetSlotPresentation(frame.handle, RenderSlotState::PRESENT_CURRENT);
+  const auto currentTarget = m_presentationTargetCoordinator.Snapshot();
+  if (!current || current->identity.epoch != frame.identity.epoch ||
+      current->identity.sequence != frame.identity.sequence ||
+      current->identity.timelineGeneration != frame.identity.timelineGeneration ||
+      current->handle != frame.handle)
+    return PresentationTargetUseQualification::FRAME_NOT_CURRENT;
+  const auto finalQualification = QualifyPresentationTargetUse(
+      currentTarget, current->targetUse, participant, participant.rendererExecutionGeneration);
+  if (finalQualification != PresentationTargetUseQualification::AUTHORIZED)
+    return finalQualification;
+  if (!current->targetUse)
+  {
+    m_slots[frame.handle.index].presentation->targetUse =
+        PresentationTargetUseCorrelation{currentTarget.active->generation,
+                                         currentTarget.active->identity};
+  }
+  return PresentationTargetUseQualification::AUTHORIZED;
+}
+
+bool CRenderManager::ValidatePresentationTargetUse(
+    const RendererPresentationAuthorization& authorization) const
+{
+  using namespace KODI::VIDEO;
+
+  const auto participant = GetPresentationTargetRealizationObservation();
+  PresentationTargetCoordinatorSnapshot target;
+  {
+    std::unique_lock lock(m_presentlock);
+    if (m_current != authorization.handle)
+      return false;
+    target = m_presentationTargetCoordinator.Snapshot();
+  }
+
+  if (!participant.IsParticipating())
+    return !authorization.targetUse.has_value();
+  if (!authorization.targetUse ||
+      participant.rendererExecutionGeneration != authorization.rendererExecutionGeneration)
+    return false;
+
+  if (QualifyPresentationTargetUse(target, authorization.targetUse, participant,
+                                   authorization.rendererExecutionGeneration) !=
+      PresentationTargetUseQualification::AUTHORIZED)
+    return false;
+
+  std::unique_lock lock(m_presentlock);
+  if (m_current != authorization.handle)
+    return false;
+  return QualifyPresentationTargetUse(m_presentationTargetCoordinator.Snapshot(),
+                                     authorization.targetUse, participant,
+                                     authorization.rendererExecutionGeneration) ==
+         PresentationTargetUseQualification::AUTHORIZED;
+}
+
 void CRenderManager::PresentSingle(const PresentationSnapshot& snapshot,
                                    bool clear,
                                    DWORD flags,
                                    DWORD alpha)
 {
+  const auto targetUse = AuthorizePresentationTargetUse(snapshot.current);
+  if (targetUse != KODI::VIDEO::PresentationTargetUseQualification::AUTHORIZED &&
+      targetUse != KODI::VIDEO::PresentationTargetUseQualification::LEGACY_COMPATIBILITY)
+    return;
+  std::optional<KODI::VIDEO::PresentationTargetUseCorrelation> correlation;
+  if (targetUse == KODI::VIDEO::PresentationTargetUseQualification::AUTHORIZED)
+  {
+    std::unique_lock lock(m_presentlock);
+    const auto current = GetSlotPresentation(snapshot.current.handle, RenderSlotState::PRESENT_CURRENT);
+    if (!current || !current->targetUse)
+      return;
+    correlation = current->targetUse;
+  }
   const RendererPresentationAuthorization authorization{snapshot.current.identity,
                                                          snapshot.current.handle,
-                                                         m_pRenderer->GetRendererExecutionGeneration()};
+                                                         m_pRenderer->GetRendererExecutionGeneration(),
+                                                         correlation};
   PresentationAuthorizationValidator validator(*this, authorization);
   RendererFrameRealizationResult realization;
 
@@ -6617,9 +6726,23 @@ void CRenderManager::PresentFields(const PresentationSnapshot& snapshot,
                                    DWORD flags,
                                    DWORD alpha)
 {
+  const auto targetUse = AuthorizePresentationTargetUse(snapshot.current);
+  if (targetUse != KODI::VIDEO::PresentationTargetUseQualification::AUTHORIZED &&
+      targetUse != KODI::VIDEO::PresentationTargetUseQualification::LEGACY_COMPATIBILITY)
+    return;
+  std::optional<KODI::VIDEO::PresentationTargetUseCorrelation> correlation;
+  if (targetUse == KODI::VIDEO::PresentationTargetUseQualification::AUTHORIZED)
+  {
+    std::unique_lock lock(m_presentlock);
+    const auto current = GetSlotPresentation(snapshot.current.handle, RenderSlotState::PRESENT_CURRENT);
+    if (!current || !current->targetUse)
+      return;
+    correlation = current->targetUse;
+  }
   const RendererPresentationAuthorization authorization{snapshot.current.identity,
                                                          snapshot.current.handle,
-                                                         m_pRenderer->GetRendererExecutionGeneration()};
+                                                         m_pRenderer->GetRendererExecutionGeneration(),
+                                                         correlation};
   PresentationAuthorizationValidator validator(*this, authorization);
   RendererFrameRealizationResult realization;
 
@@ -6656,9 +6779,23 @@ void CRenderManager::PresentBlend(const PresentationSnapshot& snapshot,
                                   DWORD flags,
                                   DWORD alpha)
 {
+  const auto targetUse = AuthorizePresentationTargetUse(snapshot.current);
+  if (targetUse != KODI::VIDEO::PresentationTargetUseQualification::AUTHORIZED &&
+      targetUse != KODI::VIDEO::PresentationTargetUseQualification::LEGACY_COMPATIBILITY)
+    return;
+  std::optional<KODI::VIDEO::PresentationTargetUseCorrelation> correlation;
+  if (targetUse == KODI::VIDEO::PresentationTargetUseQualification::AUTHORIZED)
+  {
+    std::unique_lock lock(m_presentlock);
+    const auto current = GetSlotPresentation(snapshot.current.handle, RenderSlotState::PRESENT_CURRENT);
+    if (!current || !current->targetUse)
+      return;
+    correlation = current->targetUse;
+  }
   const RendererPresentationAuthorization authorization{snapshot.current.identity,
                                                          snapshot.current.handle,
-                                                         m_pRenderer->GetRendererExecutionGeneration()};
+                                                         m_pRenderer->GetRendererExecutionGeneration(),
+                                                         correlation};
   PresentationAuthorizationValidator validator(*this, authorization);
   RendererFrameRealizationResult realization;
 

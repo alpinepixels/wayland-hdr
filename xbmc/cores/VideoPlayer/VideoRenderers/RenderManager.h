@@ -559,6 +559,10 @@ protected:
   void PresentSingle(const PresentationSnapshot& snapshot, bool clear, DWORD flags, DWORD alpha);
   void PresentFields(const PresentationSnapshot& snapshot, bool clear, DWORD flags, DWORD alpha);
   void PresentBlend(const PresentationSnapshot& snapshot, bool clear, DWORD flags, DWORD alpha);
+  [[nodiscard]] KODI::VIDEO::PresentationTargetUseQualification
+  AuthorizePresentationTargetUse(const PresentationFrame& frame);
+  [[nodiscard]] bool ValidatePresentationTargetUse(
+      const RendererPresentationAuthorization& authorization) const;
 
   void PrepareNextRender();
   std::optional<KODI::VIDEO::PresentationSchedulerSnapshot> BuildPresentationSchedulerSnapshot(

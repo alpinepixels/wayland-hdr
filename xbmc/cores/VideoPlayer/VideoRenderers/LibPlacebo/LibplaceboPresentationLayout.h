@@ -6,6 +6,7 @@
 #pragma once
 
 #include "GraphicsExecutionContext.h"
+#include "cores/VideoPlayer/PresentationTargetCoordinator.h"
 
 #include "cores/VideoPlayer/DVDCodecs/Video/VideoFrameIdentity.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderFrameHandle.h"
@@ -63,6 +64,7 @@ struct LibplaceboPresentationAuthorization
   VideoPictureIdentity presentation;
   RenderFrameHandle frame;
   uint64_t schedulerExecutionGeneration{};
+  std::optional<KODI::VIDEO::PresentationTargetUseCorrelation> targetUse;
 
   [[nodiscard]] bool IsValid() const
   {
@@ -74,7 +76,8 @@ struct LibplaceboPresentationAuthorization
     return presentation.epoch == other.presentation.epoch &&
            presentation.sequence == other.presentation.sequence &&
            presentation.timelineGeneration == other.presentation.timelineGeneration && frame == other.frame &&
-           schedulerExecutionGeneration == other.schedulerExecutionGeneration;
+           schedulerExecutionGeneration == other.schedulerExecutionGeneration &&
+           targetUse == other.targetUse;
   }
 };
 

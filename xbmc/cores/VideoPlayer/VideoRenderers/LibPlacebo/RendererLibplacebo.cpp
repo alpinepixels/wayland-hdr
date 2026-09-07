@@ -725,7 +725,7 @@ public:
   bool IsCurrent(const LibplaceboPresentationAuthorization& authorization) const override
   {
     return m_validator.IsCurrent({authorization.presentation, authorization.frame,
-                                  authorization.schedulerExecutionGeneration});
+                                  authorization.schedulerExecutionGeneration, authorization.targetUse});
   }
 
 private:
@@ -3614,7 +3614,7 @@ RendererFrameRealizationResult CRendererLibplacebo::RenderUpdate(
                          {destination.x2, destination.y2}, {destination.x1, destination.y2}}};
   layout.compositeAlpha = 1.0F;
   layout.authorization = {authorization.identity, authorization.handle,
-                          authorization.rendererExecutionGeneration};
+                          authorization.rendererExecutionGeneration, authorization.targetUse};
   if (!m_graph->presentationLayoutOwner->Publish(layout))
   {
     LogCadenceNoDraw(KODI::VIDEO::PresentationCadenceNoDrawReason::LAYOUT_UNAVAILABLE, handle,

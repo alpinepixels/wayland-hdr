@@ -4,6 +4,7 @@
  */
 
 #include "PresentationTargetCoordinator.h"
+#include "PresentationTargetRealization.h"
 
 #include <gtest/gtest.h>
 
@@ -37,6 +38,23 @@ PresentationTargetIdentity Target(uint64_t surface, uint64_t drawable,
 PresentationTargetCandidateObservation Available(const PresentationTargetIdentity& identity)
 {
   return {PresentationTargetCandidateAvailability::AVAILABLE, identity};
+}
+
+PresentationTargetRealizationParticipantObservation ReadyParticipant(
+    const PresentationTargetGeneration& generation, const PresentationTargetIdentity& identity)
+{
+  const PresentationTargetRealizationBinding binding{
+      generation, identity,
+      {{KODI::RENDERING::GraphicsBackendType::OPENGL,
+        KODI::RENDERING::GraphicsPhysicalDeviceIdentity{7}, 3}, 9}};
+  PresentationTargetRealizationParticipantObservation participant;
+  participant.participation = PresentationTargetRealizationParticipation::PARTICIPATING;
+  participant.realization =
+      PresentationTargetRealizationObservation{binding,
+                                               PresentationTargetRealizationLifecycle::READY, true};
+  participant.rendererExecutionGeneration = 5;
+  participant.current = true;
+  return participant;
 }
 } // namespace
 
@@ -121,4 +139,63 @@ TEST(TestPresentationTargetReconciliation, InvalidCorrelationCannotAuthorizeLife
   const auto identity = Target(4, 19);
   EXPECT_FALSE((PresentationTargetUseCorrelation{{}, identity}).IsValid());
   EXPECT_FALSE((PresentationTargetUseCorrelation{{42}, {}}).IsValid());
+}
+
+TEST(TestPresentationTargetReconciliation, ActiveOpenReadyTargetAuthorizesUse)
+{
+  PresentationTargetCoordinator coordinator;
+  const auto identity = Target(5, 21);
+  ASSERT_EQ(coordinator.ReconcileCandidate(Available(identity)),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  const auto generation = coordinator.Snapshot().preparing->generation;
+  ASSERT_EQ(coordinator.Activate(generation), PresentationTargetCoordinatorResult::ACCEPTED);
+
+  EXPECT_EQ(QualifyPresentationTargetUse(coordinator.Snapshot(), std::nullopt,
+                                         ReadyParticipant(generation, identity), 5),
+            PresentationTargetUseQualification::AUTHORIZED);
+}
+
+TEST(TestPresentationTargetReconciliation, ClosedTargetRejectsNewUse)
+{
+  PresentationTargetCoordinator coordinator;
+  const auto identity = Target(5, 21);
+  ASSERT_EQ(coordinator.ReconcileCandidate(Available(identity)),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  const auto generation = coordinator.Snapshot().preparing->generation;
+  ASSERT_EQ(coordinator.Activate(generation), PresentationTargetCoordinatorResult::ACCEPTED);
+  EXPECT_EQ(coordinator.ReconcileCandidate(
+                {PresentationTargetCandidateAvailability::UNKNOWN, std::nullopt}),
+            PresentationTargetCoordinatorResult::CANDIDATE_UNKNOWN);
+
+  EXPECT_EQ(QualifyPresentationTargetUse(coordinator.Snapshot(),
+                                         PresentationTargetUseCorrelation{generation, identity},
+                                         ReadyParticipant(generation, identity), 5),
+            PresentationTargetUseQualification::TARGET_CLOSED);
+}
+
+TEST(TestPresentationTargetReconciliation, MissingOrWrongRealizationRejectsUse)
+{
+  PresentationTargetCoordinator coordinator;
+  const auto identity = Target(5, 21);
+  ASSERT_EQ(coordinator.ReconcileCandidate(Available(identity)),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  const auto generation = coordinator.Snapshot().preparing->generation;
+  ASSERT_EQ(coordinator.Activate(generation), PresentationTargetCoordinatorResult::ACCEPTED);
+
+  auto unknown = ReadyParticipant(generation, identity);
+  unknown.realization.reset();
+  EXPECT_EQ(QualifyPresentationTargetUse(coordinator.Snapshot(), std::nullopt, unknown, 5),
+            PresentationTargetUseQualification::REALIZATION_UNKNOWN);
+
+  auto stale = ReadyParticipant(generation, identity);
+  stale.realization->binding.targetGeneration = PresentationTargetGeneration{99};
+  EXPECT_EQ(QualifyPresentationTargetUse(coordinator.Snapshot(), std::nullopt, stale, 5),
+            PresentationTargetUseQualification::STALE_REALIZATION);
+}
+
+TEST(TestPresentationTargetReconciliation, NonparticipantUsesLegacyCompatibility)
+{
+  PresentationTargetRealizationParticipantObservation participant;
+  EXPECT_EQ(QualifyPresentationTargetUse({}, std::nullopt, participant, 0),
+            PresentationTargetUseQualification::LEGACY_COMPATIBILITY);
 }
