@@ -11,6 +11,15 @@
 namespace KODI::VIDEO
 {
 
+namespace
+{
+bool IsReady(PresentationTargetReadiness value)
+{
+  return value == PresentationTargetReadiness::READY;
+}
+
+} // namespace
+
 PresentationTargetCoordinatorSnapshot PresentationTargetCoordinator::Snapshot() const
 {
   return {m_preparing, m_active, m_retiring, m_terminal};
@@ -35,8 +44,92 @@ std::optional<PresentationTargetGeneration> PresentationTargetCoordinator::Begin
     return std::nullopt;
 
   m_preparing = PresentationTargetInstance{
-      identity, *generation, PresentationTargetLifecycle::PREPARING};
+      identity, *generation, PresentationTargetLifecycle::PREPARING,
+      PresentationTargetUseAdmission::CLOSED};
   return generation;
+}
+
+PresentationTargetCoordinatorResult PresentationTargetCoordinator::ReconcileCandidate(
+    const PresentationTargetCandidateObservation& candidate)
+{
+  if (candidate.availability == PresentationTargetCandidateAvailability::UNKNOWN)
+  {
+    if (m_active)
+      m_active->useAdmission = PresentationTargetUseAdmission::CLOSED;
+    return PresentationTargetCoordinatorResult::CANDIDATE_UNKNOWN;
+  }
+
+  if (candidate.availability == PresentationTargetCandidateAvailability::UNAVAILABLE)
+  {
+    if (m_preparing)
+    {
+      const auto generation = m_preparing->generation;
+      (void)MarkTerminal(generation);
+    }
+    if (m_active)
+    {
+      m_active->useAdmission = PresentationTargetUseAdmission::CLOSED;
+      if (!m_retiring)
+        (void)BeginRetirement(m_active->generation);
+    }
+    return PresentationTargetCoordinatorResult::CANDIDATE_UNAVAILABLE;
+  }
+
+  if (!candidate.IsStructurallyValid())
+    return PresentationTargetCoordinatorResult::INVALID_IDENTITY;
+
+  if (m_preparing)
+  {
+    if (m_preparing->identity == *candidate.identity)
+      return PresentationTargetCoordinatorResult::ACCEPTED;
+
+    const auto staleGeneration = m_preparing->generation;
+    (void)MarkTerminal(staleGeneration);
+  }
+
+  if (m_active && m_active->identity == *candidate.identity && m_active->AdmitsNewUse())
+    return PresentationTargetCoordinatorResult::ACCEPTED;
+
+  return BeginPreparing(*candidate.identity)
+             ? PresentationTargetCoordinatorResult::ACCEPTED
+             : PresentationTargetCoordinatorResult::SLOT_OCCUPIED;
+}
+
+PresentationTargetCoordinatorResult PresentationTargetCoordinator::ActivateSuccessor(
+    const PresentationTargetActivationEvidence& evidence,
+    std::optional<PresentationTargetGeneration> expectedActive)
+{
+  if (!evidence.generation.IsValid() || !evidence.identity.IsValid())
+    return PresentationTargetCoordinatorResult::STALE_GENERATION;
+  if (!IsReady(evidence.candidateCurrent) || !IsReady(evidence.output) ||
+      !IsReady(evidence.realization))
+    return PresentationTargetCoordinatorResult::ACTIVATION_NOT_READY;
+  if (!m_preparing || m_preparing->generation != evidence.generation)
+    return PresentationTargetCoordinatorResult::STALE_GENERATION;
+  if (m_preparing->identity != evidence.identity)
+    return PresentationTargetCoordinatorResult::IDENTITY_MISMATCH;
+  if (expectedActive && (!m_active || m_active->generation != *expectedActive))
+    return PresentationTargetCoordinatorResult::STALE_GENERATION;
+  if (!expectedActive && m_active)
+    return PresentationTargetCoordinatorResult::SLOT_OCCUPIED;
+  if (m_active && m_retiring)
+    return PresentationTargetCoordinatorResult::RETIREMENT_SLOT_OCCUPIED;
+
+  if (m_active)
+  {
+    m_active->useAdmission = PresentationTargetUseAdmission::CLOSED;
+    auto oldActive = std::move(*m_active);
+    m_active.reset();
+    oldActive.lifecycle = PresentationTargetLifecycle::RETIRING;
+    m_retiring = std::move(oldActive);
+  }
+
+  auto successor = std::move(*m_preparing);
+  m_preparing.reset();
+  successor.lifecycle = PresentationTargetLifecycle::ACTIVE;
+  successor.useAdmission = PresentationTargetUseAdmission::OPEN;
+  m_active = std::move(successor);
+  return PresentationTargetCoordinatorResult::ACCEPTED;
 }
 
 PresentationTargetCoordinatorResult PresentationTargetCoordinator::Activate(
@@ -55,6 +148,7 @@ PresentationTargetCoordinatorResult PresentationTargetCoordinator::Activate(
   auto instance = std::move(*m_preparing);
   m_preparing.reset();
   instance.lifecycle = PresentationTargetLifecycle::ACTIVE;
+  instance.useAdmission = PresentationTargetUseAdmission::OPEN;
   m_active = std::move(instance);
   return PresentationTargetCoordinatorResult::ACCEPTED;
 }
@@ -75,6 +169,7 @@ PresentationTargetCoordinatorResult PresentationTargetCoordinator::BeginRetireme
   auto instance = std::move(*m_active);
   m_active.reset();
   instance.lifecycle = PresentationTargetLifecycle::RETIRING;
+  instance.useAdmission = PresentationTargetUseAdmission::CLOSED;
   m_retiring = std::move(instance);
   return PresentationTargetCoordinatorResult::ACCEPTED;
 }
@@ -90,6 +185,7 @@ PresentationTargetCoordinatorResult PresentationTargetCoordinator::MarkTerminal(
     auto instance = std::move(*m_preparing);
     m_preparing.reset();
     instance.lifecycle = PresentationTargetLifecycle::TERMINAL;
+    instance.useAdmission = PresentationTargetUseAdmission::CLOSED;
     m_terminal = std::move(instance);
     return PresentationTargetCoordinatorResult::ACCEPTED;
   }
@@ -99,6 +195,7 @@ PresentationTargetCoordinatorResult PresentationTargetCoordinator::MarkTerminal(
     auto instance = std::move(*m_retiring);
     m_retiring.reset();
     instance.lifecycle = PresentationTargetLifecycle::TERMINAL;
+    instance.useAdmission = PresentationTargetUseAdmission::CLOSED;
     m_terminal = std::move(instance);
     return PresentationTargetCoordinatorResult::ACCEPTED;
   }

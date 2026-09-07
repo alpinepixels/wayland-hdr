@@ -21,15 +21,64 @@ enum class PresentationTargetLifecycle
   TERMINAL,
 };
 
+enum class PresentationTargetUseAdmission
+{
+  CLOSED,
+  OPEN,
+};
+
+enum class PresentationTargetCandidateAvailability
+{
+  UNKNOWN,
+  UNAVAILABLE,
+  AVAILABLE,
+};
+
+struct PresentationTargetCandidateObservation
+{
+  PresentationTargetCandidateAvailability availability{
+      PresentationTargetCandidateAvailability::UNKNOWN};
+  std::optional<PresentationTargetIdentity> identity;
+
+  [[nodiscard]] bool IsStructurallyValid() const
+  {
+    return availability == PresentationTargetCandidateAvailability::AVAILABLE && identity &&
+           identity->IsValid();
+  }
+};
+
+enum class PresentationTargetReadiness
+{
+  UNKNOWN,
+  NOT_READY,
+  READY,
+};
+
+struct PresentationTargetActivationEvidence
+{
+  PresentationTargetGeneration generation;
+  PresentationTargetIdentity identity;
+  PresentationTargetReadiness candidateCurrent{PresentationTargetReadiness::UNKNOWN};
+  PresentationTargetReadiness output{PresentationTargetReadiness::UNKNOWN};
+  PresentationTargetReadiness realization{PresentationTargetReadiness::UNKNOWN};
+};
+
 struct PresentationTargetInstance
 {
   PresentationTargetIdentity identity;
   PresentationTargetGeneration generation;
   PresentationTargetLifecycle lifecycle{PresentationTargetLifecycle::PREPARING};
+  PresentationTargetUseAdmission useAdmission{PresentationTargetUseAdmission::CLOSED};
 
   [[nodiscard]] bool IsStructurallyValid() const
   {
     return identity.IsValid() && generation.IsValid();
+  }
+
+  [[nodiscard]] bool AdmitsNewUse() const
+  {
+    return lifecycle == PresentationTargetLifecycle::ACTIVE &&
+           useAdmission == PresentationTargetUseAdmission::OPEN;
   }
 };
 
@@ -54,6 +103,11 @@ enum class PresentationTargetCoordinatorResult
   STALE_GENERATION,
   INVALID_STATE,
   GENERATION_EXHAUSTED,
+  CANDIDATE_UNKNOWN,
+  CANDIDATE_UNAVAILABLE,
+  IDENTITY_MISMATCH,
+  ACTIVATION_NOT_READY,
+  RETIREMENT_SLOT_OCCUPIED,
 };
 
 struct PresentationTargetCoordinatorGenerationState
@@ -77,12 +131,20 @@ public:
   [[nodiscard]] std::optional<PresentationTargetGeneration> BeginPreparing(
       const PresentationTargetIdentity& identity);
 
+  [[nodiscard]] PresentationTargetCoordinatorResult ReconcileCandidate(
+      const PresentationTargetCandidateObservation& candidate);
+
+  [[nodiscard]] PresentationTargetCoordinatorResult ActivateSuccessor(
+      const PresentationTargetActivationEvidence& evidence,
+      std::optional<PresentationTargetGeneration> expectedActive);
+
   [[nodiscard]] PresentationTargetCoordinatorResult Activate(
       PresentationTargetGeneration generation);
   [[nodiscard]] PresentationTargetCoordinatorResult BeginRetirement(
       PresentationTargetGeneration generation);
   [[nodiscard]] PresentationTargetCoordinatorResult MarkTerminal(
       PresentationTargetGeneration generation);
+
 
   //! Clears current roles and the terminal tombstone without recycling generations.
   void Reset();
@@ -96,5 +158,6 @@ private:
   std::optional<PresentationTargetInstance> m_terminal;
   std::uint64_t m_lastGeneration{0};
 };
+
 
 } // namespace KODI::VIDEO

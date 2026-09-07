@@ -43,6 +43,19 @@ PresentationTargetInstance RequireActive(const PresentationTargetCoordinator& co
 {
   return *coordinator.Snapshot().active;
 }
+
+PresentationTargetCandidateObservation Candidate(const PresentationTargetIdentity& identity)
+{
+  return {PresentationTargetCandidateAvailability::AVAILABLE, identity};
+}
+
+PresentationTargetActivationEvidence ReadyEvidence(PresentationTargetGeneration generation,
+                                                   const PresentationTargetIdentity& identity)
+{
+  return {generation, identity, PresentationTargetReadiness::READY,
+          PresentationTargetReadiness::READY, PresentationTargetReadiness::READY};
+}
+
 } // namespace
 
 TEST(TestPresentationTargetCoordinator, StartsUnavailable)
@@ -288,4 +301,140 @@ TEST(TestPresentationTargetCoordinator, PresentationGenerationIsNotRequired)
   const auto target = coordinator.BeginPreparing(Identity());
   ASSERT_TRUE(target);
   EXPECT_TRUE(coordinator.Snapshot().preparing->identity.IsValid());
+}
+
+TEST(TestPresentationTargetCoordinator, CandidateAdmissionCreatesOnePreparingTarget)
+{
+  PresentationTargetCoordinator coordinator;
+  EXPECT_EQ(coordinator.ReconcileCandidate(Candidate(Identity())),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  const auto first = RequirePreparing(coordinator).generation;
+  EXPECT_EQ(coordinator.ReconcileCandidate(Candidate(Identity())),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  EXPECT_EQ(RequirePreparing(coordinator).generation, first);
+}
+
+TEST(TestPresentationTargetCoordinator, SameActiveCandidateRetainsOpenGeneration)
+{
+  PresentationTargetCoordinator coordinator;
+  ASSERT_EQ(coordinator.ReconcileCandidate(Candidate(Identity())),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  const auto generation = RequirePreparing(coordinator).generation;
+  ASSERT_EQ(coordinator.Activate(generation), PresentationTargetCoordinatorResult::ACCEPTED);
+  EXPECT_EQ(coordinator.ReconcileCandidate(Candidate(Identity())),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  EXPECT_EQ(RequireActive(coordinator).generation, generation);
+}
+
+TEST(TestPresentationTargetCoordinator, ReplacementCreatesPreparingSuccessor)
+{
+  PresentationTargetCoordinator coordinator;
+  ASSERT_EQ(coordinator.ReconcileCandidate(Candidate(Identity())),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  const auto active = RequirePreparing(coordinator).generation;
+  ASSERT_EQ(coordinator.Activate(active), PresentationTargetCoordinatorResult::ACCEPTED);
+  EXPECT_EQ(coordinator.ReconcileCandidate(Candidate(Identity(2))),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  EXPECT_EQ(RequirePreparing(coordinator).identity, Identity(2));
+  EXPECT_GT(RequirePreparing(coordinator).generation.value, active.value);
+}
+
+TEST(TestPresentationTargetCoordinator, SuccessorChurnTerminalizesOldPreparing)
+{
+  PresentationTargetCoordinator coordinator;
+  ASSERT_EQ(coordinator.ReconcileCandidate(Candidate(Identity())),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  const auto active = RequirePreparing(coordinator).generation;
+  ASSERT_EQ(coordinator.Activate(active), PresentationTargetCoordinatorResult::ACCEPTED);
+  ASSERT_EQ(coordinator.ReconcileCandidate(Candidate(Identity(2))),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  const auto stale = RequirePreparing(coordinator).generation;
+  ASSERT_EQ(coordinator.ReconcileCandidate(Candidate(Identity(3))),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  EXPECT_EQ(coordinator.Activate(stale), PresentationTargetCoordinatorResult::STALE_GENERATION);
+  EXPECT_EQ(coordinator.Snapshot().preparing->identity, Identity(3));
+  EXPECT_EQ(coordinator.Snapshot().terminal->generation, stale);
+}
+
+TEST(TestPresentationTargetCoordinator, UnknownAndUnavailableCloseOrCancelFailClosed)
+{
+  PresentationTargetCoordinator coordinator;
+  ASSERT_EQ(coordinator.ReconcileCandidate(Candidate(Identity())),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  const auto preparing = RequirePreparing(coordinator).generation;
+  EXPECT_EQ(coordinator.ReconcileCandidate({PresentationTargetCandidateAvailability::UNKNOWN,
+                                            std::nullopt}),
+            PresentationTargetCoordinatorResult::CANDIDATE_UNKNOWN);
+  EXPECT_EQ(coordinator.ReconcileCandidate({PresentationTargetCandidateAvailability::UNAVAILABLE,
+                                            std::nullopt}),
+            PresentationTargetCoordinatorResult::CANDIDATE_UNAVAILABLE);
+  EXPECT_FALSE(coordinator.Snapshot().preparing);
+  EXPECT_EQ(coordinator.Snapshot().terminal->generation, preparing);
+}
+
+TEST(TestPresentationTargetCoordinator, UnknownCurrentnessClosesActiveUse)
+{
+  PresentationTargetCoordinator coordinator;
+  ASSERT_EQ(coordinator.ReconcileCandidate(Candidate(Identity())),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  const auto generation = RequirePreparing(coordinator).generation;
+  ASSERT_EQ(coordinator.Activate(generation), PresentationTargetCoordinatorResult::ACCEPTED);
+  EXPECT_TRUE(RequireActive(coordinator).AdmitsNewUse());
+  EXPECT_EQ(coordinator.ReconcileCandidate({PresentationTargetCandidateAvailability::UNKNOWN,
+                                            std::nullopt}),
+            PresentationTargetCoordinatorResult::CANDIDATE_UNKNOWN);
+  EXPECT_FALSE(RequireActive(coordinator).AdmitsNewUse());
+  EXPECT_EQ(coordinator.ReconcileCandidate(Candidate(Identity())),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  EXPECT_NE(RequirePreparing(coordinator).generation, generation);
+}
+
+TEST(TestPresentationTargetCoordinator, SuccessorActivationIsExactAndFailureAtomic)
+{
+  PresentationTargetCoordinator coordinator;
+  ASSERT_EQ(coordinator.ReconcileCandidate(Candidate(Identity())),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  const auto first = RequirePreparing(coordinator).generation;
+  ASSERT_EQ(coordinator.Activate(first), PresentationTargetCoordinatorResult::ACCEPTED);
+  ASSERT_EQ(coordinator.ReconcileCandidate(Candidate(Identity(2))),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  const auto second = RequirePreparing(coordinator).generation;
+  EXPECT_EQ(coordinator.ActivateSuccessor(
+                {second, Identity(2), PresentationTargetReadiness::READY,
+                 PresentationTargetReadiness::UNKNOWN, PresentationTargetReadiness::READY},
+                first),
+            PresentationTargetCoordinatorResult::ACTIVATION_NOT_READY);
+  EXPECT_TRUE(RequireActive(coordinator).AdmitsNewUse());
+  EXPECT_EQ(coordinator.ActivateSuccessor(ReadyEvidence(second, Identity(2)), first),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  EXPECT_FALSE(coordinator.Snapshot().retiring->AdmitsNewUse());
+  EXPECT_TRUE(RequireActive(coordinator).AdmitsNewUse());
+}
+
+TEST(TestPresentationTargetCoordinator, OccupiedRetiringSlotDefersSuccessorActivation)
+{
+  PresentationTargetCoordinator coordinator;
+  ASSERT_EQ(coordinator.ReconcileCandidate(Candidate(Identity())),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  const auto first = RequirePreparing(coordinator).generation;
+  ASSERT_EQ(coordinator.Activate(first), PresentationTargetCoordinatorResult::ACCEPTED);
+  ASSERT_EQ(coordinator.BeginRetirement(first), PresentationTargetCoordinatorResult::ACCEPTED);
+  ASSERT_EQ(coordinator.ReconcileCandidate(Candidate(Identity(2))),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  const auto second = RequirePreparing(coordinator).generation;
+  ASSERT_EQ(coordinator.Activate(second), PresentationTargetCoordinatorResult::ACCEPTED);
+  ASSERT_EQ(coordinator.ReconcileCandidate(Candidate(Identity(3))),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  const auto third = RequirePreparing(coordinator).generation;
+  EXPECT_EQ(coordinator.ActivateSuccessor(ReadyEvidence(third, Identity(3)), second),
+            PresentationTargetCoordinatorResult::RETIREMENT_SLOT_OCCUPIED);
+  EXPECT_TRUE(RequireActive(coordinator).AdmitsNewUse());
+}
+
+TEST(TestPresentationTargetCoordinator, PreparingCancellationNeedsNoRetirementEvidence)
+{
+  PresentationTargetCoordinator coordinator;
+  const auto generation = coordinator.BeginPreparing(Identity());
+  ASSERT_TRUE(generation);
+  EXPECT_EQ(coordinator.MarkTerminal(*generation), PresentationTargetCoordinatorResult::ACCEPTED);
 }
