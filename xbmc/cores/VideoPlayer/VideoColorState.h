@@ -132,6 +132,27 @@ enum class VideoSourceComponentSemantic
   ALPHA,
 };
 
+enum class VideoSourceAlphaPresence
+{
+  ABSENT,
+  PRESENT,
+  UNKNOWN,
+};
+
+enum class VideoSourceAlphaAssociation
+{
+  NOT_APPLICABLE,
+  STRAIGHT,
+  PREMULTIPLIED,
+  UNKNOWN,
+};
+
+struct VideoSourceAlphaSemantics
+{
+  VideoSourceAlphaPresence presence{VideoSourceAlphaPresence::UNKNOWN};
+  VideoSourceAlphaAssociation association{VideoSourceAlphaAssociation::UNKNOWN};
+};
+
 /*!
  * \brief Chroma sampling relationship to the decoded reference dimensions.
  *
@@ -182,6 +203,7 @@ struct VideoSourcePixelStructure
 {
   VideoSourcePixelOrganization organization{VideoSourcePixelOrganization::UNKNOWN};
   VideoSourceChromaSubsampling chromaSubsampling;
+  VideoSourceAlphaSemantics alpha;
 
   uint8_t planeCount{0};
   uint8_t componentCount{0};

@@ -251,6 +251,7 @@ bool VideoSourcePixelStructure::IsStructurallyValid() const
   bool hasRed = false;
   bool hasGreen = false;
   bool hasBlue = false;
+  bool hasAlpha = false;
 
   for (std::size_t index = 0; index < componentCount; ++index)
   {
@@ -303,6 +304,7 @@ bool VideoSourcePixelStructure::IsStructurallyValid() const
         break;
 
       case VideoSourceComponentSemantic::ALPHA:
+        hasAlpha = true;
         planeOnlyChroma[component.planeIndex] = false;
         break;
 
@@ -313,6 +315,24 @@ bool VideoSourcePixelStructure::IsStructurallyValid() const
 
   if (maximumDepth != sampleDepth)
     return false;
+
+  switch (alpha.presence)
+  {
+    case VideoSourceAlphaPresence::ABSENT:
+      if (hasAlpha || alpha.association != VideoSourceAlphaAssociation::NOT_APPLICABLE)
+        return false;
+      break;
+
+    case VideoSourceAlphaPresence::PRESENT:
+      if (!hasAlpha || alpha.association == VideoSourceAlphaAssociation::NOT_APPLICABLE)
+        return false;
+      break;
+
+    case VideoSourceAlphaPresence::UNKNOWN:
+      if (alpha.association != VideoSourceAlphaAssociation::UNKNOWN)
+        return false;
+      break;
+  }
 
   for (std::size_t plane = 0; plane < planeCount; ++plane)
   {
@@ -367,10 +387,14 @@ std::optional<VideoSourcePixelStructure> DescribeVideoSourcePixelStructure(
     return std::nullopt;
   }
 
-  VideoSourcePixelStructure structure;
-
   const bool rgb = descriptor->flags & AV_PIX_FMT_FLAG_RGB;
   const bool alpha = descriptor->flags & AV_PIX_FMT_FLAG_ALPHA;
+
+  VideoSourcePixelStructure structure;
+  structure.alpha = {alpha ? VideoSourceAlphaPresence::PRESENT
+                            : VideoSourceAlphaPresence::ABSENT,
+                     alpha ? VideoSourceAlphaAssociation::UNKNOWN
+                           : VideoSourceAlphaAssociation::NOT_APPLICABLE};
 
   if (rgb)
   {
@@ -410,7 +434,7 @@ std::optional<VideoSourcePixelStructure> DescribeVideoSourcePixelStructure(
   int maximumDepth = 0;
 
   const auto semanticFor =
-      [&structure](int component) -> VideoSourceComponentSemantic
+      [&structure, alpha](int component) -> VideoSourceComponentSemantic
   {
     switch (structure.organization)
     {
@@ -424,7 +448,8 @@ std::optional<VideoSourcePixelStructure> DescribeVideoSourcePixelStructure(
           case 2:
             return VideoSourceComponentSemantic::CHROMA_RED;
           case 3:
-            return VideoSourceComponentSemantic::ALPHA;
+            return alpha ? VideoSourceComponentSemantic::ALPHA
+                         : VideoSourceComponentSemantic::UNKNOWN;
           default:
             return VideoSourceComponentSemantic::UNKNOWN;
         }
@@ -439,7 +464,8 @@ std::optional<VideoSourcePixelStructure> DescribeVideoSourcePixelStructure(
           case 2:
             return VideoSourceComponentSemantic::BLUE;
           case 3:
-            return VideoSourceComponentSemantic::ALPHA;
+            return alpha ? VideoSourceComponentSemantic::ALPHA
+                         : VideoSourceComponentSemantic::UNKNOWN;
           default:
             return VideoSourceComponentSemantic::UNKNOWN;
         }
@@ -450,7 +476,8 @@ std::optional<VideoSourcePixelStructure> DescribeVideoSourcePixelStructure(
           case 0:
             return VideoSourceComponentSemantic::LUMA;
           case 1:
-            return VideoSourceComponentSemantic::ALPHA;
+            return alpha ? VideoSourceComponentSemantic::ALPHA
+                         : VideoSourceComponentSemantic::UNKNOWN;
           default:
             return VideoSourceComponentSemantic::UNKNOWN;
         }
@@ -821,6 +848,8 @@ static bool HasSamePixelStructure(const VideoSourcePixelStructure& left,
                left.chromaSubsampling.applicable,
                left.chromaSubsampling.widthShift,
                left.chromaSubsampling.heightShift,
+               left.alpha.presence,
+               left.alpha.association,
                left.planeCount,
                left.componentCount,
                left.sampleDepth) !=
@@ -828,6 +857,8 @@ static bool HasSamePixelStructure(const VideoSourcePixelStructure& left,
                right.chromaSubsampling.applicable,
                right.chromaSubsampling.widthShift,
                right.chromaSubsampling.heightShift,
+               right.alpha.presence,
+               right.alpha.association,
                right.planeCount,
                right.componentCount,
                right.sampleDepth))

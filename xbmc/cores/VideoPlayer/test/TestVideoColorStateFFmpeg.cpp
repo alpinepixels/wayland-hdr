@@ -1837,6 +1837,73 @@ TEST(TestVideoColorStateFFmpeg, PixelStructureDescribesSemiPlanarNv12)
   EXPECT_TRUE(structure->IsStructurallyValid());
 }
 
+TEST(TestVideoColorStateFFmpeg, PixelStructureDerivesAlphaPresenceFromDescriptor)
+{
+  const auto rgba = KODI::VIDEO::DescribeVideoSourcePixelStructure(AV_PIX_FMT_RGBA);
+  const auto bgra = KODI::VIDEO::DescribeVideoSourcePixelStructure(AV_PIX_FMT_BGRA);
+  const auto bgr0 = KODI::VIDEO::DescribeVideoSourcePixelStructure(AV_PIX_FMT_BGR0);
+  const auto yuva = KODI::VIDEO::DescribeVideoSourcePixelStructure(AV_PIX_FMT_YUVA420P);
+  const auto yuv = KODI::VIDEO::DescribeVideoSourcePixelStructure(AV_PIX_FMT_YUV420P);
+
+  ASSERT_TRUE(rgba.has_value());
+  ASSERT_TRUE(bgra.has_value());
+  ASSERT_TRUE(bgr0.has_value());
+  ASSERT_TRUE(yuva.has_value());
+  ASSERT_TRUE(yuv.has_value());
+
+  EXPECT_EQ(rgba->alpha.presence, VideoSourceAlphaPresence::PRESENT);
+  EXPECT_EQ(rgba->alpha.association, VideoSourceAlphaAssociation::UNKNOWN);
+  EXPECT_EQ(rgba->components[3].semantic, VideoSourceComponentSemantic::ALPHA);
+
+  EXPECT_EQ(bgra->alpha.presence, VideoSourceAlphaPresence::PRESENT);
+  EXPECT_EQ(bgra->components[3].semantic, VideoSourceComponentSemantic::ALPHA);
+
+  EXPECT_EQ(bgr0->alpha.presence, VideoSourceAlphaPresence::ABSENT);
+  EXPECT_EQ(bgr0->alpha.association, VideoSourceAlphaAssociation::NOT_APPLICABLE);
+  EXPECT_EQ(bgr0->componentCount, 3);
+  EXPECT_EQ(bgr0->components[0].semantic, VideoSourceComponentSemantic::RED);
+  EXPECT_EQ(bgr0->components[1].semantic, VideoSourceComponentSemantic::GREEN);
+  EXPECT_EQ(bgr0->components[2].semantic, VideoSourceComponentSemantic::BLUE);
+  EXPECT_EQ(bgr0->components[0].byteStep, 4);
+
+  EXPECT_EQ(yuva->alpha.presence, VideoSourceAlphaPresence::PRESENT);
+  EXPECT_EQ(yuva->components[3].semantic, VideoSourceComponentSemantic::ALPHA);
+  EXPECT_EQ(yuva->components[3].planeIndex, 3);
+
+  EXPECT_EQ(yuv->alpha.presence, VideoSourceAlphaPresence::ABSENT);
+  EXPECT_EQ(yuv->alpha.association, VideoSourceAlphaAssociation::NOT_APPLICABLE);
+}
+
+TEST(TestVideoColorStateFFmpeg, AlphaSemanticValidationPreservesUnknownAssociation)
+{
+  const auto rgba = KODI::VIDEO::DescribeVideoSourcePixelStructure(AV_PIX_FMT_RGBA);
+  const auto bgr0 = KODI::VIDEO::DescribeVideoSourcePixelStructure(AV_PIX_FMT_BGR0);
+  ASSERT_TRUE(rgba.has_value());
+  ASSERT_TRUE(bgr0.has_value());
+
+  EXPECT_TRUE(rgba->IsStructurallyValid());
+  EXPECT_TRUE(bgr0->IsStructurallyValid());
+
+  auto unknown = *bgr0;
+  unknown.alpha = {VideoSourceAlphaPresence::UNKNOWN,
+                   VideoSourceAlphaAssociation::UNKNOWN};
+  EXPECT_TRUE(unknown.IsStructurallyValid());
+  EXPECT_NE(unknown.alpha.presence, bgr0->alpha.presence);
+
+  auto missingAlpha = *rgba;
+  missingAlpha.alpha.presence = VideoSourceAlphaPresence::ABSENT;
+  missingAlpha.alpha.association = VideoSourceAlphaAssociation::NOT_APPLICABLE;
+  EXPECT_FALSE(missingAlpha.IsStructurallyValid());
+
+  auto invalidAssociation = *bgr0;
+  invalidAssociation.alpha.association = VideoSourceAlphaAssociation::STRAIGHT;
+  EXPECT_FALSE(invalidAssociation.IsStructurallyValid());
+
+  auto presentUnknownAssociation = *rgba;
+  presentUnknownAssociation.alpha.association = VideoSourceAlphaAssociation::UNKNOWN;
+  EXPECT_TRUE(presentUnknownAssociation.IsStructurallyValid());
+}
+
 TEST(TestVideoColorStateFFmpeg, PixelStructurePreservesPacked422SourceTruth)
 {
   const auto structure =
