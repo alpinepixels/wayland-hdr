@@ -303,16 +303,27 @@ VideoOutputCoordinator::ObservePresentationTargetOutputRetirement(
                ? PresentationTargetRetirementEvidenceState::OUTSTANDING
                : PresentationTargetRetirementEvidenceState::UNKNOWN;
 
-  const auto it = std::find_if(m_retiring.begin(), m_retiring.end(),
-                               [&target](const auto& record)
-                               { return record.targetUse && *record.targetUse == target; });
-  if (it == m_retiring.end() || !it->target.token)
-    return PresentationTargetRetirementEvidenceState::UNKNOWN;
-  if (it->target.state == OutputResourceRetirementState::PENDING)
-    return PresentationTargetRetirementEvidenceState::OUTSTANDING;
-  if (it->target.state == OutputResourceRetirementState::COMPLETE)
+  if (m_pending && m_pending->authorization.targetUse == target)
+    return m_pending->preparedResources.target && m_pending->preparedResources.target->IsValid()
+               ? PresentationTargetRetirementEvidenceState::OUTSTANDING
+               : PresentationTargetRetirementEvidenceState::UNKNOWN;
+
+  bool found{false};
+  for (const auto& record : m_retiring)
+  {
+    if (!record.targetUse || *record.targetUse != target)
+      continue;
+    found = true;
+    if (!record.target.token)
+      return PresentationTargetRetirementEvidenceState::UNKNOWN;
+    if (record.target.state == OutputResourceRetirementState::PENDING)
+      return PresentationTargetRetirementEvidenceState::OUTSTANDING;
+    if (record.target.state == OutputResourceRetirementState::FAILED)
+      return PresentationTargetRetirementEvidenceState::UNKNOWN;
+  }
+  if (!found)
     return PresentationTargetRetirementEvidenceState::COMPLETE;
-  return PresentationTargetRetirementEvidenceState::UNKNOWN;
+  return PresentationTargetRetirementEvidenceState::COMPLETE;
 }
 
 void VideoOutputCoordinator::CancelPendingForReplacement()

@@ -10,6 +10,7 @@
 
 #include "cores/VideoPlayer/VideoOutputPreparationProducer.h"
 #include "cores/VideoPlayer/VideoOutputShadow.h"
+#include "cores/VideoPlayer/VideoGuiCompositeParticipant.h"
 
 #include "HDRStatus.h"
 #include "OSScreenSaver.h"
@@ -132,6 +133,13 @@ public:
   //! Return the current platform presentation-surface instance, if published.
   virtual std::optional<KODI::WINDOWING::PresentationSurfaceIdentity>
   GetPresentationSurfaceIdentity() const
+  {
+    return std::nullopt;
+  }
+  //! Return the copied GUI consumer-use observation, if this windowing owner
+  //! participates in the modern GUI compositor lifetime.
+  virtual std::optional<KODI::VIDEO::GuiCompositeParticipantSnapshot>
+  GetGuiCompositeParticipantSnapshot() const
   {
     return std::nullopt;
   }

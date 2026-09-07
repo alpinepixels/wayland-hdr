@@ -178,7 +178,7 @@ protected:
       KODI::VIDEO::GuiCompositeBackendPreparationResult result,
       std::optional<KODI::VIDEO::GuiCompositeResourceIdentity> resource = std::nullopt);
   [[nodiscard]] std::optional<KODI::VIDEO::GuiCompositeParticipantSnapshot>
-  GetGuiCompositeParticipantSnapshot() const;
+  GetGuiCompositeParticipantSnapshot() const override;
   [[nodiscard]] KODI::VIDEO::GuiCompositeParticipantStatus BeginGuiConsumerUse(
       const KODI::VIDEO::GuiCompositeResourceIdentity& resource,
       const KODI::VIDEO::PresentationTargetUseCorrelation& target);

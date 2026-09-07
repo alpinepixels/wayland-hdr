@@ -307,6 +307,10 @@ public:
       const RetirementLivenessThresholds& thresholds) const;
   [[nodiscard]] KODI::VIDEO::PresentationTargetRealizationParticipantObservation
   GetPresentationTargetRealizationObservation() const;
+  [[nodiscard]] std::optional<KODI::VIDEO::PresentationTargetRetirementEvidence>
+  ObservePresentationTargetRetirementEvidence(
+      const KODI::VIDEO::PresentationTargetGeneration& targetGeneration,
+      const KODI::VIDEO::PresentationTargetIdentity& targetIdentity) const;
   bool BindPresentationTargetRealization(
       const KODI::VIDEO::PresentationTargetRealizationBinding& binding);
   [[nodiscard]] KODI::VIDEO::PresentationTargetRealizationRetirementRequestResult
@@ -1022,7 +1026,7 @@ protected:
   mutable std::string m_lastDolbyVisionEnhancementDiagnostic;
   // Lock order is m_presentlock -> m_outputShadowMutex. The shadow drain takes only
   // m_outputShadowMutex and must never acquire m_presentlock.
-  std::mutex m_outputShadowMutex;
+  mutable std::mutex m_outputShadowMutex;
   uint8_t m_outputShadowDeferredDiagnostics{0};
 
   struct PresentationSnapshot

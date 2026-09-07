@@ -2416,8 +2416,81 @@ public:
         CRenderManager::RenderSlotTransitionReason::RETAIN_SKIPPED_LATE_FRAME);
   }
 
+  static KODI::VIDEO::PresentationTargetIdentity Target()
+  {
+    const KODI::VIDEO::PresentationTargetOutputProjection projection{
+        KODI::VIDEO::OutputSurfaceEncoding::SDR,
+        KODI::VIDEO::OutputColorPrimaries::BT709,
+        KODI::VIDEO::OutputColorTransfer::SDR,
+        KODI::VIDEO::OutputColorRange::FULL,
+        KODI::VIDEO::OutputEncoding::SDR_BT709};
+    return *KODI::VIDEO::BuildPresentationTargetIdentity(
+        KODI::WINDOWING::PresentationSurfaceIdentity{7},
+        KODI::WINDOWING::PresentationDrawableGeneration{19}, projection,
+        {KODI::VIDEO::PresentationTargetComponentModel::RGB,
+         KODI::VIDEO::PresentationTargetPrecisionRequirement::UNKNOWN,
+         KODI::VIDEO::PresentationTargetAlphaRequirement::UNKNOWN});
+  }
+
+  static KODI::VIDEO::PresentationTargetCoordinatorSnapshot
+  PresentationTargetSnapshot(const CRenderManager& manager)
+  {
+    std::unique_lock lock(manager.m_presentlock);
+    return manager.m_presentationTargetCoordinator.Snapshot();
+  }
+
+  static KODI::VIDEO::PresentationTargetGeneration RetireTarget(
+      CRenderManager& manager, const KODI::VIDEO::PresentationTargetIdentity& identity)
+  {
+    std::unique_lock lock(manager.m_presentlock);
+    const auto generation = manager.m_presentationTargetCoordinator.BeginPreparing(identity);
+    EXPECT_TRUE(generation);
+    EXPECT_EQ(manager.m_presentationTargetCoordinator.Activate(*generation),
+              KODI::VIDEO::PresentationTargetCoordinatorResult::ACCEPTED);
+    EXPECT_EQ(manager.m_presentationTargetCoordinator.BeginRetirement(*generation),
+              KODI::VIDEO::PresentationTargetCoordinatorResult::ACCEPTED);
+    return *generation;
+  }
+
 
 };
+
+TEST(TestRenderManagerPresentationTargetRetirementEvidence,
+     ExactRetiringTargetCollectsWithoutLifecycleMutation)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  const auto identity = CTestRenderManagerFlushAccess::Target();
+  const auto generation = CTestRenderManagerFlushAccess::RetireTarget(manager, identity);
+
+  const auto evidence =
+      manager.ObservePresentationTargetRetirementEvidence(generation, identity);
+  ASSERT_TRUE(evidence);
+  EXPECT_EQ(evidence->frameReferences,
+            KODI::VIDEO::PresentationTargetRetirementEvidenceState::COMPLETE);
+  EXPECT_EQ(evidence->guiReferences,
+            KODI::VIDEO::PresentationTargetRetirementEvidenceState::COMPLETE);
+  EXPECT_EQ(evidence->realization,
+            KODI::VIDEO::PresentationTargetRetirementEvidenceState::COMPLETE);
+  EXPECT_EQ(evidence->output,
+            KODI::VIDEO::PresentationTargetRetirementEvidenceState::COMPLETE);
+
+  const auto finalSnapshot = CTestRenderManagerFlushAccess::PresentationTargetSnapshot(manager);
+  ASSERT_TRUE(finalSnapshot.retiring);
+  EXPECT_EQ(finalSnapshot.retiring->generation, generation);
+  EXPECT_FALSE(finalSnapshot.terminal);
+}
+
+TEST(TestRenderManagerPresentationTargetRetirementEvidence, WrongTargetIsRejected)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  const auto identity = CTestRenderManagerFlushAccess::Target();
+  const auto generation = CTestRenderManagerFlushAccess::RetireTarget(manager, identity);
+
+  EXPECT_FALSE(manager.ObservePresentationTargetRetirementEvidence({generation.value + 1}, identity));
+  EXPECT_FALSE(manager.ObservePresentationTargetRetirementEvidence(generation, {}));
+}
 
 TEST(TestRenderManagerPresentationFrame, PreservesExactPictureFactsIndependently)
 {

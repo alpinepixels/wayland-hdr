@@ -9764,6 +9764,139 @@ CRenderManager::GetPresentationTargetRealizationObservation() const
   return observation;
 }
 
+std::optional<KODI::VIDEO::PresentationTargetRetirementEvidence>
+CRenderManager::ObservePresentationTargetRetirementEvidence(
+    const KODI::VIDEO::PresentationTargetGeneration& targetGeneration,
+    const KODI::VIDEO::PresentationTargetIdentity& targetIdentity) const
+{
+  using namespace KODI::VIDEO;
+
+  if (!targetGeneration.IsValid() || !targetIdentity.IsValid())
+    return std::nullopt;
+
+  const PresentationTargetUseCorrelation target{targetGeneration, targetIdentity};
+  PresentationTargetRetirementEvidence evidence{targetGeneration, targetIdentity};
+  {
+    std::unique_lock lock(m_presentlock);
+    const auto targetSnapshot = m_presentationTargetCoordinator.Snapshot();
+    if (!targetSnapshot.retiring || targetSnapshot.retiring->generation != targetGeneration ||
+        targetSnapshot.retiring->identity != targetIdentity)
+      return std::nullopt;
+
+    evidence.frameReferences = PresentationTargetRetirementEvidenceState::COMPLETE;
+    for (int index = 0; index < m_QueueSize; ++index)
+    {
+      const auto& slot = m_slots[index];
+      if (slot.state == RenderSlotState::FREE || slot.state == RenderSlotState::UNAVAILABLE ||
+          !slot.presentation || !slot.presentation->targetUse)
+        continue;
+      if (*slot.presentation->targetUse == target)
+      {
+        evidence.frameReferences = PresentationTargetRetirementEvidenceState::OUTSTANDING;
+        break;
+      }
+    }
+  }
+
+  enum class ObservedState
+  {
+    UNKNOWN,
+    OUTSTANDING,
+    COMPLETE,
+  };
+
+  const auto observeGui = [this, &target](ObservedState& state)
+  {
+    const auto* winSystem = CServiceBroker::GetWinSystem();
+    if (!winSystem)
+    {
+      state = ObservedState::COMPLETE;
+      return;
+    }
+    const auto snapshot = winSystem->GetGuiCompositeParticipantSnapshot();
+    if (!snapshot)
+    {
+      state = ObservedState::COMPLETE;
+      return;
+    }
+    state = ObservedState::COMPLETE;
+    if (snapshot->consumerUse && snapshot->consumerUse->target == target)
+      state = ObservedState::OUTSTANDING;
+  };
+
+  ObservedState guiFirst{ObservedState::UNKNOWN};
+  ObservedState guiSecond{ObservedState::UNKNOWN};
+  observeGui(guiFirst);
+  observeGui(guiSecond);
+  if (guiFirst == ObservedState::UNKNOWN || guiFirst != guiSecond)
+    return std::nullopt;
+  evidence.guiReferences = guiFirst == ObservedState::OUTSTANDING
+                               ? PresentationTargetRetirementEvidenceState::OUTSTANDING
+                               : PresentationTargetRetirementEvidenceState::COMPLETE;
+
+  const auto observeB3 = [this, &target](ObservedState& state)
+  {
+    const auto observation = GetPresentationTargetRealizationObservation();
+    if (!observation.IsParticipating())
+    {
+      state = ObservedState::COMPLETE;
+      return;
+    }
+    if (!observation.current)
+      return;
+    if (!observation.retirement || observation.retirement->targetGeneration != target.targetGeneration ||
+        observation.retirement->targetIdentity != target.targetIdentity ||
+        observation.retirement->realizations.empty())
+      return;
+    state = ObservedState::COMPLETE;
+    for (const auto& realization : observation.retirement->realizations)
+    {
+      if (!realization.IsStructurallyValid() || realization.binding.targetGeneration != target.targetGeneration ||
+          realization.binding.targetIdentity != target.targetIdentity)
+      {
+        state = ObservedState::UNKNOWN;
+        return;
+      }
+      if (realization.lifecycle != PresentationTargetRealizationLifecycle::TERMINAL)
+        state = ObservedState::OUTSTANDING;
+    }
+  };
+
+  ObservedState b3First{ObservedState::UNKNOWN};
+  ObservedState b3Second{ObservedState::UNKNOWN};
+  observeB3(b3First);
+  observeB3(b3Second);
+  if (b3First == ObservedState::UNKNOWN || b3First != b3Second)
+    return std::nullopt;
+  evidence.realization = b3First == ObservedState::OUTSTANDING
+                             ? PresentationTargetRetirementEvidenceState::OUTSTANDING
+                             : PresentationTargetRetirementEvidenceState::COMPLETE;
+
+  PresentationTargetRetirementEvidenceState outputFirst{
+      PresentationTargetRetirementEvidenceState::UNKNOWN};
+  PresentationTargetRetirementEvidenceState outputSecond{
+      PresentationTargetRetirementEvidenceState::UNKNOWN};
+  {
+    std::unique_lock lock(m_outputShadowMutex);
+    const auto& coordinator = m_outputShadowObserver.Coordinator();
+    outputFirst = coordinator.ObservePresentationTargetOutputRetirement(target);
+    outputSecond = coordinator.ObservePresentationTargetOutputRetirement(target);
+  }
+  if (outputFirst == PresentationTargetRetirementEvidenceState::UNKNOWN ||
+      outputFirst != outputSecond)
+    return std::nullopt;
+  evidence.output = outputFirst;
+
+  {
+    std::unique_lock lock(m_presentlock);
+    const auto targetSnapshot = m_presentationTargetCoordinator.Snapshot();
+    if (!targetSnapshot.retiring || targetSnapshot.retiring->generation != targetGeneration ||
+        targetSnapshot.retiring->identity != targetIdentity)
+      return std::nullopt;
+  }
+  return evidence;
+}
+
 bool CRenderManager::BindPresentationTargetRealization(
     const KODI::VIDEO::PresentationTargetRealizationBinding& binding)
 {
