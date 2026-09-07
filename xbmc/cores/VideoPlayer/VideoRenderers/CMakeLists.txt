@@ -95,6 +95,7 @@ endif()
 
 if(TARGET ${APP_NAME_LC}::LibPlacebo AND TARGET ${APP_NAME_LC}::OpenGl)
   list(APPEND SOURCES LibPlacebo/OpenGLLibplaceboBackend.cpp
+                      LibPlacebo/OpenGLLibplaceboBackendFactory.cpp
                       LibPlacebo/OpenGLLibplaceboCompletionProvider.cpp
                       LibPlacebo/OpenGLLibplaceboDmaBufImporter.cpp
                       LibPlacebo/LibplaceboGpuStageFences.cpp
@@ -102,6 +103,7 @@ if(TARGET ${APP_NAME_LC}::LibPlacebo AND TARGET ${APP_NAME_LC}::OpenGl)
                       LibPlacebo/OpenGLLibplaceboPresenter.cpp
                       LibPlacebo/WaylandOpenGLLibplaceboContextAdapter.cpp)
   list(APPEND HEADERS LibPlacebo/OpenGLLibplaceboBackend.h
+                      LibPlacebo/OpenGLLibplaceboBackendFactory.h
                       LibPlacebo/OpenGLLibplaceboCompletionProvider.h
                       LibPlacebo/OpenGLLibplaceboDmaBufImporter.h
                       LibPlacebo/LibplaceboGpuStageFences.h

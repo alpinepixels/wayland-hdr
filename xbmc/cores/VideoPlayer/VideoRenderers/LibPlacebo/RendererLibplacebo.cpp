@@ -18,14 +18,9 @@
 #include "LibplaceboPresentationLayout.h"
 #include "PresentationTransaction.h"
 #include "QualifiedLayeredPresentationResources.h"
-#include "OpenGLLibplaceboBackend.h"
-#include "OpenGLLibplaceboCompletionProvider.h"
-#include "OpenGLLibplaceboDmaBufImporter.h"
-#include "OpenGLLibplaceboPresenter.h"
-#include "OpenGLLibplaceboRenderTargetProvider.h"
+#include "OpenGLLibplaceboBackendFactory.h"
 #include "SoftwareFrameImporter.h"
 #include "VaapiDmaBufExportAdapter.h"
-#include "VaapiDmaBufFrameImporter.h"
 #include "WaylandOpenGLLibplaceboContextAdapter.h"
 #include "ServiceBroker.h"
 #include "cores/VideoPlayer/VideoColorRenderExecution.h"
@@ -97,16 +92,9 @@ using KODI::WINDOWING::WAYLAND::OpenGLContextRetirementResult;
 using KODI::VIDEO::LIBPLACEBO::CLibplaceboPresentationCoordinator;
 using KODI::VIDEO::LIBPLACEBO::CLibplaceboRenderExecutor;
 using KODI::VIDEO::LIBPLACEBO::CLibplaceboGpuStageFenceTrace;
-using KODI::VIDEO::LIBPLACEBO::COpenGLLibplaceboBackend;
-using KODI::VIDEO::LIBPLACEBO::COpenGLLibplaceboCompletionProvider;
-using KODI::VIDEO::LIBPLACEBO::COpenGLLibplaceboDmaBufImporter;
-using KODI::VIDEO::LIBPLACEBO::COpenGLLibplaceboPresenter;
-using KODI::VIDEO::LIBPLACEBO::OpenGLLibplaceboPresenterApi;
-using KODI::VIDEO::LIBPLACEBO::COpenGLLibplaceboRenderTargetProvider;
-using KODI::VIDEO::LIBPLACEBO::CSoftwareFrameImporter;
 using KODI::VIDEO::LIBPLACEBO::CVaapiDmaBufExportAdapter;
-using KODI::VIDEO::LIBPLACEBO::CVaapiDmaBufFrameImporter;
 using KODI::VIDEO::LIBPLACEBO::CWaylandOpenGLLibplaceboContextAdapter;
+using KODI::VIDEO::LIBPLACEBO::CreateOpenGLLibplaceboBackendBundle;
 using KODI::VIDEO::LIBPLACEBO::LibplaceboRenderTargetRequest;
 using KODI::VIDEO::LIBPLACEBO::LibplaceboRenderTargetStatus;
 using KODI::VIDEO::LIBPLACEBO::CLibplaceboPresentationLayoutOwner;
@@ -2218,21 +2206,30 @@ bool CRendererLibplacebo::PrepareStandaloneGraph(
     graph->observerRegistration.Reset();
   };
 
-  auto backend = std::make_unique<COpenGLLibplaceboBackend>(*backendContext);
-  if (!backend->Initialize())
+  graph->presentationCoordinator = std::make_unique<CLibplaceboPresentationCoordinator>();
+  if (CLibplaceboGpuStageFenceTrace::IsEnabled())
   {
-    graph->observerRegistration.Reset();
-    return false;
+    graph->gpuStageFences = std::make_unique<CLibplaceboGpuStageFenceTrace>();
+    CLog::Log(LOGINFO, "STAGE5-GPU-STAGE enabled capacity=64");
   }
-  const auto snapshot = backend->Snapshot();
-  if (!snapshot.IsReady() || snapshot.executionContext.contextGeneration != context.generation ||
-      !snapshot.capabilities.renderTargetProvider || !snapshot.capabilities.explicitCompletionEvidence)
+  graph->vaapiExporter = std::make_unique<CVaapiDmaBufExportAdapter>();
+
+  auto bundle = CreateOpenGLLibplaceboBackendBundle(
+      *windowSystem, *backendContext, *graph->presentationCoordinator, graph->gpuStageFences.get(),
+      *graph->vaapiExporter, COMPLETION_CAPACITY, NUM_BUFFERS * PL_MAX_PLANES);
+  if (!bundle)
   {
     discard();
     return false;
   }
-  auto contextObserver = std::make_unique<CWaylandOpenGLLibplaceboContextAdapter>(
-      *windowSystem, snapshot.executionContext);
+  static_cast<KODI::VIDEO::LIBPLACEBO::LibplaceboBackendBundle&>(*graph) = std::move(*bundle);
+
+  const auto snapshot = graph->backend->Snapshot();
+  if (snapshot.executionContext.contextGeneration != context.generation)
+  {
+    discard();
+    return false;
+  }
 
   graph->core = std::make_unique<CLibplaceboRenderCore>(m_rendererApi);
   if (!graph->core->Initialize(snapshot) || !graph->core->IsExactFor(snapshot))
@@ -2242,8 +2239,7 @@ bool CRendererLibplacebo::PrepareStandaloneGraph(
   }
 
   graph->slots = std::make_unique<CLibplaceboRendererSlots>(NUM_BUFFERS);
-  auto targetRealizer = std::make_unique<COpenGLLibplaceboRenderTargetProvider>();
-  auto target = targetRealizer->Create(
+  auto target = graph->targetRealizer->Create(
       snapshot, {snapshot.executionContext, videoRenderExtent.width, videoRenderExtent.height});
   if (target.status != LibplaceboRenderTargetStatus::SUCCESS || !target.target)
   {
@@ -2256,35 +2252,9 @@ bool CRendererLibplacebo::PrepareStandaloneGraph(
   graph->stablePresentation =
       std::make_unique<KODI::VIDEO::LIBPLACEBO::CLibplaceboStablePresentationOwner>();
   CLog::LogF(LOGDEBUG, "STAGE5-PRESENTATION target-pool capacity={}", STANDALONE_TARGET_POOL_CAPACITY);
-  auto completionProvider =
-      std::make_unique<COpenGLLibplaceboCompletionProvider>(*backend, COMPLETION_CAPACITY);
-  if (CLibplaceboGpuStageFenceTrace::IsEnabled())
-  {
-    graph->gpuStageFences = std::make_unique<CLibplaceboGpuStageFenceTrace>();
-    CLog::Log(LOGINFO, "STAGE5-GPU-STAGE enabled capacity=64");
-  }
   graph->executor = std::make_unique<CLibplaceboRenderExecutor>();
-  graph->presentationCoordinator = std::make_unique<CLibplaceboPresentationCoordinator>();
-  auto presenter = std::make_unique<COpenGLLibplaceboPresenter>(
-      *graph->presentationCoordinator, *backend, *completionProvider,
-      OpenGLLibplaceboPresenterApi{}, graph->gpuStageFences.get());
   graph->renderSurfaceOwner = std::make_unique<CLibplaceboRenderSurfaceOwner>();
   graph->presentationLayoutOwner = std::make_unique<CLibplaceboPresentationLayoutOwner>();
-  // Ownership-only S11.3 dispatch seam. No importer call is made in S11.2.
-  auto softwareImporter =
-      std::make_unique<CSoftwareFrameImporter>(NUM_BUFFERS * PL_MAX_PLANES);
-  graph->vaapiExporter = std::make_unique<CVaapiDmaBufExportAdapter>();
-  auto vaapiImporter = std::make_unique<CVaapiDmaBufFrameImporter>(
-      *backend, *backend, *graph->vaapiExporter,
-      std::make_unique<COpenGLLibplaceboDmaBufImporter>(), *contextObserver);
-
-  graph->backend = std::move(backend);
-  graph->contextObserver = std::move(contextObserver);
-  graph->targetRealizer = std::move(targetRealizer);
-  graph->completionProvider = std::move(completionProvider);
-  graph->presenter = std::move(presenter);
-  graph->softwareImporter = std::move(softwareImporter);
-  graph->vaapiImporter = std::move(vaapiImporter);
 
   if (!graph->IsExactCurrent())
   {
