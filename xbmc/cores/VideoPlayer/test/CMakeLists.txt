@@ -46,6 +46,7 @@ set(SOURCES TestAudioFrameAdmission.cpp
             TestVideoGuiCompositeParticipant.cpp
             TestDisplayPresentationGeometry.cpp
             TestVideoOutputContractBuilder.cpp
+            TestPresentationTargetFormatAlphaRequirements.cpp
             TestVideoOutputCoordinator.cpp
             TestVideoOutputPreparationCollector.cpp
             TestVideoOutputShadow.cpp
