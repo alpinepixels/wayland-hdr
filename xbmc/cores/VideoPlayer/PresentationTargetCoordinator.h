@@ -1,0 +1,100 @@
+/*
+ *  Copyright (C) 2026 Team Kodi
+ *  SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#pragma once
+
+#include "PresentationTargetIdentity.h"
+
+#include <cstdint>
+#include <optional>
+
+namespace KODI::VIDEO
+{
+
+enum class PresentationTargetLifecycle
+{
+  PREPARING,
+  ACTIVE,
+  RETIRING,
+  TERMINAL,
+};
+
+struct PresentationTargetInstance
+{
+  PresentationTargetIdentity identity;
+  PresentationTargetGeneration generation;
+  PresentationTargetLifecycle lifecycle{PresentationTargetLifecycle::PREPARING};
+
+  [[nodiscard]] bool IsStructurallyValid() const
+  {
+    return identity.IsValid() && generation.IsValid();
+  }
+};
+
+struct PresentationTargetCoordinatorSnapshot
+{
+  std::optional<PresentationTargetInstance> preparing;
+  std::optional<PresentationTargetInstance> active;
+  std::optional<PresentationTargetInstance> retiring;
+  std::optional<PresentationTargetInstance> terminal;
+
+  [[nodiscard]] bool IsUnavailable() const
+  {
+    return !preparing && !active && !retiring;
+  }
+};
+
+enum class PresentationTargetCoordinatorResult
+{
+  ACCEPTED,
+  INVALID_IDENTITY,
+  SLOT_OCCUPIED,
+  STALE_GENERATION,
+  INVALID_STATE,
+  GENERATION_EXHAUSTED,
+};
+
+struct PresentationTargetCoordinatorGenerationState
+{
+  std::uint64_t lastGeneration{0};
+};
+
+//! Lock-agnostic owner of common target instances and publication generations.
+class PresentationTargetCoordinator
+{
+public:
+  explicit PresentationTargetCoordinator(
+      PresentationTargetCoordinatorGenerationState generations = {})
+    : m_lastGeneration(generations.lastGeneration)
+  {
+  }
+
+  [[nodiscard]] PresentationTargetCoordinatorSnapshot Snapshot() const;
+
+  //! Creates one bounded preparing successor and allocates its generation atomically.
+  [[nodiscard]] std::optional<PresentationTargetGeneration> BeginPreparing(
+      const PresentationTargetIdentity& identity);
+
+  [[nodiscard]] PresentationTargetCoordinatorResult Activate(
+      PresentationTargetGeneration generation);
+  [[nodiscard]] PresentationTargetCoordinatorResult BeginRetirement(
+      PresentationTargetGeneration generation);
+  [[nodiscard]] PresentationTargetCoordinatorResult MarkTerminal(
+      PresentationTargetGeneration generation);
+
+  //! Clears current roles and the terminal tombstone without recycling generations.
+  void Reset();
+
+private:
+  [[nodiscard]] std::optional<PresentationTargetGeneration> AllocateGeneration();
+
+  std::optional<PresentationTargetInstance> m_preparing;
+  std::optional<PresentationTargetInstance> m_active;
+  std::optional<PresentationTargetInstance> m_retiring;
+  std::optional<PresentationTargetInstance> m_terminal;
+  std::uint64_t m_lastGeneration{0};
+};
+
+} // namespace KODI::VIDEO

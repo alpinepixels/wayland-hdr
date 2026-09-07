@@ -19,6 +19,7 @@
 #include "cores/VideoPlayer/VideoColorPolicySnapshots.h"
 #include "cores/VideoPlayer/VideoColorSemanticCandidate.h"
 #include "cores/VideoPlayer/VideoColorRenderRequest.h"
+#include "cores/VideoPlayer/PresentationTargetCoordinator.h"
 #include "cores/VideoPlayer/VideoOutputPreparationCollector.h"
 #include "cores/VideoPlayer/VideoOutputPreparationProducer.h"
 #include "cores/VideoPlayer/VideoOutputImageDescriptionPreparation.h"
@@ -943,6 +944,7 @@ protected:
       const KODI::VIDEO::OutputImageDescriptionPreparationCommand& command);
 
   KODI::VIDEO::VideoAuthorityDeferredTargetRegistry m_authorityDeferredTargets;
+  KODI::VIDEO::PresentationTargetCoordinator m_presentationTargetCoordinator; // m_presentlock
   bool m_admissionClosurePendingRevocation{false}; // m_presentlock
   KODI::VIDEO::VideoColorPolicySnapshotOwner m_colorPolicySnapshotOwner;
   std::optional<KODI::VIDEO::VideoColorSemanticCandidate> m_lastColorSemanticCandidate;

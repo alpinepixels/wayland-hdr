@@ -34,6 +34,7 @@ set(SOURCES AudioSinkAE.cpp
             PresentationTargetOutputProjection.cpp
             PresentationTargetFormatAlphaRequirements.cpp
             PresentationTargetIdentity.cpp
+            PresentationTargetCoordinator.cpp
             VideoOutputCoordinator.cpp
             VideoOutputPreparationCollector.cpp
             VideoOutputShadow.cpp
