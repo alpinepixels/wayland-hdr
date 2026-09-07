@@ -7,6 +7,7 @@
 
 #include "LibplaceboBackend.h"
 #include "RendererCompletion.h"
+#include "rendering/GraphicsRenderTargetIdentity.h"
 
 #include <cstdint>
 #include <memory>
@@ -25,23 +26,7 @@ enum class LibplaceboRenderTargetFormat
 };
 
 /*!\brief Exact replacement lifetime of one backend-neutral render target. */
-struct LibplaceboRenderTargetIdentity
-{
-  GraphicsExecutionContextIdentity executionContext;
-  uint64_t targetGeneration{};
-
-  [[nodiscard]] bool IsValid() const { return executionContext.IsValid() && targetGeneration != 0; }
-
-  [[nodiscard]] bool operator==(const LibplaceboRenderTargetIdentity& other) const
-  {
-    return executionContext == other.executionContext && targetGeneration == other.targetGeneration;
-  }
-
-  [[nodiscard]] bool operator!=(const LibplaceboRenderTargetIdentity& other) const
-  {
-    return !(*this == other);
-  }
-};
+using LibplaceboRenderTargetIdentity = KODI::RENDERING::GraphicsRenderTargetIdentity;
 
 struct LibplaceboRenderTargetDescriptor
 {

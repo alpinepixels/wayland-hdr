@@ -23,6 +23,7 @@ set(SOURCES TestAudioFrameAdmission.cpp
             TestVideoPresentationInfo.cpp
             TestRendererCapabilitySnapshot.cpp
             TestGraphicsExecutionContext.cpp
+            TestGraphicsRenderTargetIdentity.cpp
             TestVideoRuntimeQualification.cpp
             TestVideoScaleRelationship.cpp
             TestVideoSettingsCapabilities.cpp

@@ -6,7 +6,7 @@
 #pragma once
 
 #include "PresentationTargetCoordinator.h"
-#include "VideoRenderers/LibPlacebo/LibplaceboRenderTarget.h"
+#include "rendering/GraphicsRenderTargetIdentity.h"
 
 #include <optional>
 #include <vector>
@@ -19,7 +19,7 @@ struct PresentationTargetRealizationBinding
 {
   PresentationTargetGeneration targetGeneration;
   PresentationTargetIdentity targetIdentity;
-  LIBPLACEBO::LibplaceboRenderTargetIdentity realizationIdentity;
+  KODI::RENDERING::GraphicsRenderTargetIdentity realizationIdentity;
 
   [[nodiscard]] bool IsStructurallyValid() const
   {
