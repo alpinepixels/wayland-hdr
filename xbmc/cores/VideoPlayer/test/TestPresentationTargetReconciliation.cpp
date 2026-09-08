@@ -219,3 +219,25 @@ TEST(TestPresentationTargetReconciliation, NonparticipantUsesLegacyCompatibility
   EXPECT_EQ(QualifyPresentationTargetUse({}, std::nullopt, participant, 0),
             PresentationTargetUseQualification::LEGACY_COMPATIBILITY);
 }
+
+TEST(TestPresentationTargetReconciliation, BootstrapRecoveryIsNarrowAndOneShotEligible)
+{
+  EXPECT_TRUE(IsPresentationTargetUseBootstrapRecoverable(
+      PresentationTargetUseQualification::TARGET_NOT_ACTIVE));
+  EXPECT_TRUE(IsPresentationTargetUseBootstrapRecoverable(
+      PresentationTargetUseQualification::REALIZATION_UNKNOWN));
+  EXPECT_TRUE(IsPresentationTargetUseBootstrapRecoverable(
+      PresentationTargetUseQualification::REALIZATION_NOT_READY));
+
+  for (const auto qualification : {
+           PresentationTargetUseQualification::AUTHORIZED,
+           PresentationTargetUseQualification::LEGACY_COMPATIBILITY,
+           PresentationTargetUseQualification::FRAME_NOT_CURRENT,
+           PresentationTargetUseQualification::TARGET_CLOSED,
+           PresentationTargetUseQualification::STALE_TARGET,
+           PresentationTargetUseQualification::STALE_RENDERER,
+           PresentationTargetUseQualification::STALE_REALIZATION})
+  {
+    EXPECT_FALSE(IsPresentationTargetUseBootstrapRecoverable(qualification));
+  }
+}

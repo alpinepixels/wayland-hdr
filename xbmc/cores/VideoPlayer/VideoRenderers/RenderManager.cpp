@@ -1449,7 +1449,7 @@ void CRenderManager::CollectOutputPreparationProducerSnapshotsAfterRender(
       renderedFrame, surfaceSnapshot, targetSnapshot, guiSnapshot);
 }
 
-void CRenderManager::PrepareQualifiedOutputTargetWhileVideoBlocked(
+void CRenderManager::PrepareQualifiedOutputTargetBeforePresentationAdmission(
     const PresentationFrame& renderedFrame)
 {
   if (!m_pRenderer)
@@ -6204,7 +6204,7 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
     // build its exact off-screen target. That target is the missing producer
     // fact needed to prepare the image description for the retained stable
     // output authority; it is not presentation admission.
-    PrepareQualifiedOutputTargetWhileVideoBlocked(snapshot.current);
+    PrepareQualifiedOutputTargetBeforePresentationAdmission(snapshot.current);
   }
   else if ((!gui || m_pRenderer->IsGuiLayer()) &&
            snapshot.current.handle.QueueIndexValid(m_QueueSize))
@@ -6697,6 +6697,23 @@ CRenderManager::AuthorizePresentationTargetUse(const PresentationFrame& frame)
   return PresentationTargetUseQualification::AUTHORIZED;
 }
 
+KODI::VIDEO::PresentationTargetUseQualification
+CRenderManager::AuthorizePresentationTargetUseWithBootstrap(const PresentationFrame& frame)
+{
+  using KODI::VIDEO::PresentationTargetUseQualification;
+
+  const auto before = AuthorizePresentationTargetUse(frame);
+  if (!KODI::VIDEO::IsPresentationTargetUseBootstrapRecoverable(before))
+    return before;
+
+  PrepareQualifiedOutputTargetBeforePresentationAdmission(frame);
+  const auto after = AuthorizePresentationTargetUse(frame);
+  CLog::LogF(LOGDEBUG,
+             "PRESENTATION-TARGET-BOOTSTRAP frame={} before={} after={}",
+             frame.handle.ToString(), static_cast<int>(before), static_cast<int>(after));
+  return after;
+}
+
 bool CRenderManager::ValidatePresentationTargetUse(
     const RendererPresentationAuthorization& authorization) const
 {
@@ -6736,7 +6753,7 @@ void CRenderManager::PresentSingle(const PresentationSnapshot& snapshot,
                                    DWORD flags,
                                    DWORD alpha)
 {
-  const auto targetUse = AuthorizePresentationTargetUse(snapshot.current);
+  const auto targetUse = AuthorizePresentationTargetUseWithBootstrap(snapshot.current);
   if (targetUse != KODI::VIDEO::PresentationTargetUseQualification::AUTHORIZED &&
       targetUse != KODI::VIDEO::PresentationTargetUseQualification::LEGACY_COMPATIBILITY)
     return;
@@ -6791,7 +6808,7 @@ void CRenderManager::PresentFields(const PresentationSnapshot& snapshot,
                                    DWORD flags,
                                    DWORD alpha)
 {
-  const auto targetUse = AuthorizePresentationTargetUse(snapshot.current);
+  const auto targetUse = AuthorizePresentationTargetUseWithBootstrap(snapshot.current);
   if (targetUse != KODI::VIDEO::PresentationTargetUseQualification::AUTHORIZED &&
       targetUse != KODI::VIDEO::PresentationTargetUseQualification::LEGACY_COMPATIBILITY)
     return;
@@ -6844,7 +6861,7 @@ void CRenderManager::PresentBlend(const PresentationSnapshot& snapshot,
                                   DWORD flags,
                                   DWORD alpha)
 {
-  const auto targetUse = AuthorizePresentationTargetUse(snapshot.current);
+  const auto targetUse = AuthorizePresentationTargetUseWithBootstrap(snapshot.current);
   if (targetUse != KODI::VIDEO::PresentationTargetUseQualification::AUTHORIZED &&
       targetUse != KODI::VIDEO::PresentationTargetUseQualification::LEGACY_COMPATIBILITY)
     return;

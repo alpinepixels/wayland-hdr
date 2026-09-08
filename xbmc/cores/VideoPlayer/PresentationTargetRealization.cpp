@@ -8,6 +8,27 @@
 namespace KODI::VIDEO
 {
 
+bool IsPresentationTargetUseBootstrapRecoverable(
+    PresentationTargetUseQualification qualification)
+{
+  switch (qualification)
+  {
+    case PresentationTargetUseQualification::TARGET_NOT_ACTIVE:
+    case PresentationTargetUseQualification::REALIZATION_UNKNOWN:
+    case PresentationTargetUseQualification::REALIZATION_NOT_READY:
+      return true;
+    case PresentationTargetUseQualification::AUTHORIZED:
+    case PresentationTargetUseQualification::LEGACY_COMPATIBILITY:
+    case PresentationTargetUseQualification::FRAME_NOT_CURRENT:
+    case PresentationTargetUseQualification::TARGET_CLOSED:
+    case PresentationTargetUseQualification::STALE_TARGET:
+    case PresentationTargetUseQualification::STALE_RENDERER:
+    case PresentationTargetUseQualification::STALE_REALIZATION:
+      return false;
+  }
+  return false;
+}
+
 PresentationTargetUseQualification QualifyPresentationTargetUse(
     const PresentationTargetCoordinatorSnapshot& target,
     const std::optional<PresentationTargetUseCorrelation>& existing,

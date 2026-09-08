@@ -119,6 +119,9 @@ enum class PresentationTargetUseQualification
   STALE_REALIZATION,
 };
 
+[[nodiscard]] bool IsPresentationTargetUseBootstrapRecoverable(
+    PresentationTargetUseQualification qualification);
+
 [[nodiscard]] PresentationTargetUseQualification QualifyPresentationTargetUse(
     const PresentationTargetCoordinatorSnapshot& target,
     const std::optional<PresentationTargetUseCorrelation>& existing,

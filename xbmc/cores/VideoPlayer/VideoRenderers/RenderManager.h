@@ -569,6 +569,8 @@ protected:
   void PresentBlend(const PresentationSnapshot& snapshot, bool clear, DWORD flags, DWORD alpha);
   [[nodiscard]] KODI::VIDEO::PresentationTargetUseQualification
   AuthorizePresentationTargetUse(const PresentationFrame& frame);
+  [[nodiscard]] KODI::VIDEO::PresentationTargetUseQualification
+  AuthorizePresentationTargetUseWithBootstrap(const PresentationFrame& frame);
   [[nodiscard]] bool ValidatePresentationTargetUse(
       const RendererPresentationAuthorization& authorization) const;
 
@@ -946,9 +948,10 @@ protected:
   // the deterministic test seam; neither method transfers producer ownership.
   void CollectOutputPreparationProducerSnapshotsAfterRender(
       const PresentationFrame& renderedFrame);
-  // Production blocked-video path: prepare only the exact renderer target,
-  // then collect it without granting physical video presentation admission.
-  void PrepareQualifiedOutputTargetWhileVideoBlocked(const PresentationFrame& renderedFrame);
+  // Prepare only the exact renderer target, then collect it without granting
+  // physical video presentation admission.
+  void PrepareQualifiedOutputTargetBeforePresentationAdmission(
+      const PresentationFrame& renderedFrame);
   void PublishOutputPreparationProducerSnapshotsAfterRender(
       const PresentationFrame& renderedFrame,
       const KODI::VIDEO::OutputSurfacePreparationProducerSnapshot& surfaceSnapshot,

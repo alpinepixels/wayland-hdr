@@ -1874,11 +1874,11 @@ public:
     manager.CollectOutputPreparationProducerSnapshotsAfterRender(frame);
   }
 
-  static void PrepareQualifiedOutputTargetWhileVideoBlocked(
+  static void PrepareQualifiedOutputTargetBeforePresentationAdmission(
       CRenderManager& manager,
       const CRenderManager::PresentationFrame& frame)
   {
-    manager.PrepareQualifiedOutputTargetWhileVideoBlocked(frame);
+    manager.PrepareQualifiedOutputTargetBeforePresentationAdmission(frame);
   }
 
   static void PublishOutputPreparationProducerSnapshotsAfterRender(
@@ -13871,7 +13871,8 @@ TEST(TestRenderManagerOutputPreparation,
         renderer.outputPreparationTargetSnapshot = producer.target;
       };
 
-  CTestRenderManagerFlushAccess::PrepareQualifiedOutputTargetWhileVideoBlocked(manager, frame);
+  CTestRenderManagerFlushAccess::PrepareQualifiedOutputTargetBeforePresentationAdmission(
+      manager, frame);
 
   EXPECT_EQ(renderer.qualifiedOutputTargetPreparationCalls, 1);
   EXPECT_EQ(renderer.preparedQualifiedOutputTargetHandle, frame.handle);
