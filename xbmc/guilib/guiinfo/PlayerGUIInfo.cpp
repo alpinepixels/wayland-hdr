@@ -148,6 +148,73 @@ const char* GuiStateName(KODI::VIDEO::GuiCompositeParticipantState state)
   }
   return "unknown";
 }
+
+const char* CodedFactOriginName(KODI::VIDEO::VideoSourceFactOrigin origin)
+{
+  using KODI::VIDEO::VideoSourceFactOrigin;
+  switch (origin)
+  {
+    case VideoSourceFactOrigin::UNRESOLVED:
+      return "unresolved";
+    case VideoSourceFactOrigin::FRAME:
+      return "frame";
+    case VideoSourceFactOrigin::CODEC:
+      return "codec";
+    case VideoSourceFactOrigin::STREAM:
+      return "stream";
+    case VideoSourceFactOrigin::DEMUXER:
+      return "demuxer";
+    case VideoSourceFactOrigin::PRODUCER:
+      return "producer";
+    case VideoSourceFactOrigin::INFERRED_STRUCTURE:
+      return "inferred-structure";
+    case VideoSourceFactOrigin::INFERRED_CADENCE:
+      return "inferred-cadence";
+    case VideoSourceFactOrigin::DEFAULTED:
+      return "defaulted";
+  }
+  return "unresolved";
+}
+
+std::string CodedFactValue(const KODI::VIDEO::VideoSourceCodedFact& fact)
+{
+  using KODI::VIDEO::VideoSourceFactAvailability;
+  switch (fact.availability)
+  {
+    case VideoSourceFactAvailability::KNOWN:
+      return fact.value;
+    case VideoSourceFactAvailability::KNOWN_ABSENT:
+      return "absent";
+    case VideoSourceFactAvailability::NOT_OBSERVED:
+      return "not-observed";
+    case VideoSourceFactAvailability::UNRESOLVED:
+      return "unresolved";
+  }
+  return "unresolved";
+}
+
+std::string CodedFactVerbose(const KODI::VIDEO::VideoSourceCodedFact& fact)
+{
+  const auto value = CodedFactValue(fact);
+  if (fact.origin == KODI::VIDEO::VideoSourceFactOrigin::UNRESOLVED)
+    return value;
+
+  return StringUtils::Format("{}@{}", value, CodedFactOriginName(fact.origin));
+}
+
+std::string FormatCodedSourceCompact(const KODI::VIDEO::VideoSourceCodedFormat& coded)
+{
+  return StringUtils::Format("codec={} profile={} level={} container={}",
+                             CodedFactValue(coded.codec), CodedFactValue(coded.profile),
+                             CodedFactValue(coded.level), CodedFactValue(coded.container));
+}
+
+std::string FormatCodedSourceVerbose(const KODI::VIDEO::VideoSourceCodedFormat& coded)
+{
+  return StringUtils::Format("coded={{codec={} profile={} level={} container={}}}",
+                             CodedFactVerbose(coded.codec), CodedFactVerbose(coded.profile),
+                             CodedFactVerbose(coded.level), CodedFactVerbose(coded.container));
+}
 } // unnamed namespace
 
 CPlayerGUIInfo::CPlayerGUIInfo()
@@ -484,6 +551,7 @@ bool CPlayerGUIInfo::GetLabel(std::string& value,
       value = std::to_string(CServiceBroker::GetDataCacheCore().GetVideoQueueDataLevel());
       return true;
     case PLAYER_PROCESS_PRESENTATION_SOURCE:
+    case PLAYER_PROCESS_PRESENTATION_CODED:
     case PLAYER_PROCESS_PRESENTATION_PROCESSING:
     case PLAYER_PROCESS_PRESENTATION_QUALIFIED:
     case PLAYER_PROCESS_PRESENTATION_REALIZED:
@@ -512,6 +580,11 @@ bool CPlayerGUIInfo::GetLabel(std::string& value,
             static_cast<unsigned int>(presentation.source.color.layout.storageDepth),
             static_cast<unsigned int>(presentation.source.color.layout.packing.bitShift),
             KODI::VIDEO::ToString(presentation.source.color.classification));
+        value += " " + FormatCodedSourceVerbose(presentation.source.coded);
+      }
+      else if (info.GetInfo() == PLAYER_PROCESS_PRESENTATION_CODED)
+      {
+        value = FormatCodedSourceCompact(presentation.source.coded);
       }
       else if (info.GetInfo() == PLAYER_PROCESS_PRESENTATION_SOURCE_COLOUR)
       {

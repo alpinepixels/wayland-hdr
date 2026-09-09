@@ -1220,9 +1220,10 @@ constexpr std::array<InfoMap, 10> player_times = {{
 ///
 /// -----------------------------------------------------------------------------
 // clang-format off
-constexpr std::array<InfoMap, 31> player_process = {{
+constexpr std::array<InfoMap, 32> player_process = {{
     {"videodecoder",        PLAYER_PROCESS_VIDEODECODER},
     {"presentationsource",  PLAYER_PROCESS_PRESENTATION_SOURCE},
+    {"presentationcoded", PLAYER_PROCESS_PRESENTATION_CODED},
     {"presentationprocessing", PLAYER_PROCESS_PRESENTATION_PROCESSING},
     {"presentationqualified", PLAYER_PROCESS_PRESENTATION_QUALIFIED},
     {"presentationrealized", PLAYER_PROCESS_PRESENTATION_REALIZED},

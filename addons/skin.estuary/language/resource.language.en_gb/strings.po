@@ -1004,3 +1004,9 @@ msgstr ""
 msgctxt "#31615"
 msgid "Subtitle language"
 msgstr ""
+
+#: /xml/DialogPlayerProcessInfo.xml
+#. Label to show the coded source of the current presentation
+msgctxt "#31616"
+msgid "Coded source"
+msgstr ""
