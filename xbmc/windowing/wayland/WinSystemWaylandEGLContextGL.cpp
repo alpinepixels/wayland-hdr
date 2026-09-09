@@ -127,6 +127,33 @@ std::unique_ptr<CWinSystemBase> CWinSystemWaylandEGLContextGL::CreateWinSystem()
   return std::make_unique<CWinSystemWaylandEGLContextGL>();
 }
 
+bool CWinSystemWaylandEGLContextGL::InitRenderSystem()
+{
+  if (!CRenderSystemGL::InitRenderSystem())
+    return false;
+
+  const auto drawableExtent = ResolveCommittedDrawableExtentForRenderSystem(
+      GetPresentationGeometry());
+  if (!drawableExtent)
+  {
+    CLog::Log(LOGERROR,
+              "WAYLAND EGL GL: committed drawable extent unavailable during render-system init");
+    return false;
+  }
+
+  return CRenderSystemGL::ResetRenderSystem(drawableExtent->Width(), drawableExtent->Height());
+}
+
+std::optional<CSizeInt>
+CWinSystemWaylandEGLContextGL::ResolveCommittedDrawableExtentForRenderSystem(
+    const std::optional<KODI::WINDOWING::PresentationGeometry>& presentation)
+{
+  if (!presentation || !presentation->IsValid())
+    return std::nullopt;
+
+  return presentation->drawableExtent;
+}
+
 bool CWinSystemWaylandEGLContextGL::InitWindowSystem()
 {
   if (!CWinSystemWaylandEGLContext::InitWindowSystemEGL(EGL_OPENGL_BIT, EGL_OPENGL_API))

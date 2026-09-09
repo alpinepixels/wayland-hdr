@@ -141,6 +141,9 @@ class CWinSystemWaylandEGLContextGL : public CWinSystemWaylandEGLContext, public
 public:
   static void Register();
   static std::unique_ptr<CWinSystemBase> CreateWinSystem();
+  bool InitRenderSystem() override;
+  [[nodiscard]] static std::optional<CSizeInt> ResolveCommittedDrawableExtentForRenderSystem(
+      const std::optional<KODI::WINDOWING::PresentationGeometry>& presentation);
 
   // Implementation of CWinSystemBase via CWinSystemWaylandEGLContext
   CRenderSystemBase *GetRenderSystem() override { return this; }

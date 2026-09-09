@@ -1439,6 +1439,64 @@ TEST(TestWaylandGuiCompositeProducer, OpenGlAppliedEncodingIsPqOnly)
             GuiCompositeEncoding::SDR_IN_HLG);
 }
 
+TEST(TestWaylandRenderSystemGeometry, InitialDrawableExtentIsUsedForViewportSetup)
+{
+  const KODI::WINDOWING::PresentationGeometry presentation{
+      {1280, 720},
+      {1280, 720},
+      {1280, 720},
+      1.0,
+      std::optional<KODI::WINDOWING::PresentationGeneration>{{1}},
+      std::optional<KODI::WINDOWING::PresentationDrawableGeneration>{{1}}};
+
+  const auto extent =
+      KODI::WINDOWING::WAYLAND::CWinSystemWaylandEGLContextGL::
+          ResolveCommittedDrawableExtentForRenderSystem(presentation);
+  ASSERT_TRUE(extent.has_value());
+  EXPECT_EQ(extent->Width(), 1280);
+  EXPECT_EQ(extent->Height(), 720);
+}
+
+TEST(TestWaylandRenderSystemGeometry, ZeroConfigureUsesCommittedWindowedFallback)
+{
+  const std::optional<KODI::WINDOWING::PresentationGeometry> zeroConfigure;
+  EXPECT_FALSE(
+      KODI::WINDOWING::WAYLAND::CWinSystemWaylandEGLContextGL::
+          ResolveCommittedDrawableExtentForRenderSystem(zeroConfigure));
+
+  const KODI::WINDOWING::PresentationGeometry windowedFallback{
+      {720, 480},
+      {720, 480},
+      {720, 480},
+      1.0,
+      std::optional<KODI::WINDOWING::PresentationGeneration>{{2}},
+      std::optional<KODI::WINDOWING::PresentationDrawableGeneration>{{2}}};
+  const auto extent =
+      KODI::WINDOWING::WAYLAND::CWinSystemWaylandEGLContextGL::
+          ResolveCommittedDrawableExtentForRenderSystem(windowedFallback);
+  ASSERT_TRUE(extent.has_value());
+  EXPECT_EQ(extent->Width(), 720);
+  EXPECT_EQ(extent->Height(), 480);
+}
+
+TEST(TestWaylandRenderSystemGeometry, DrawableResizeUsesExactPhysicalExtent)
+{
+  const KODI::WINDOWING::PresentationGeometry presentation{
+      {3840, 2160},
+      {3840, 2160},
+      {3840, 2161},
+      1.5,
+      std::optional<KODI::WINDOWING::PresentationGeneration>{{3}},
+      std::optional<KODI::WINDOWING::PresentationDrawableGeneration>{{4}}};
+
+  const auto extent =
+      KODI::WINDOWING::WAYLAND::CWinSystemWaylandEGLContextGL::
+          ResolveCommittedDrawableExtentForRenderSystem(presentation);
+  ASSERT_TRUE(extent.has_value());
+  EXPECT_EQ(extent->Width(), 3840);
+  EXPECT_EQ(extent->Height(), 2161);
+}
+
 TEST(TestWaylandEglSurfaceCapabilities, VideoDamageRejectsStaleDrawableGeneration)
 {
   const KODI::WINDOWING::PresentationGeometry current{
