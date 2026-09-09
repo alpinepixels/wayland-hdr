@@ -98,7 +98,6 @@ using KODI::VIDEO::LIBPLACEBO::CreateOpenGLLibplaceboBackendBundle;
 using KODI::VIDEO::LIBPLACEBO::LibplaceboRenderTargetRequest;
 using KODI::VIDEO::LIBPLACEBO::LibplaceboRenderTargetStatus;
 using KODI::VIDEO::LIBPLACEBO::CLibplaceboPresentationLayoutOwner;
-using KODI::VIDEO::LIBPLACEBO::CLibplaceboRenderSurfaceOwner;
 using KODI::VIDEO::LIBPLACEBO::ILibplaceboPresentationAuthorizationValidator;
 using KODI::VIDEO::LIBPLACEBO::LibplaceboPresentationAuthorization;
 using KODI::VIDEO::LIBPLACEBO::LibplaceboPresentationLayoutSnapshot;
@@ -414,9 +413,7 @@ struct CRendererLibplacebo::StandaloneGraph
   std::unique_ptr<CLibplaceboRenderExecutor> executor;
   KODI::VIDEO::LIBPLACEBO::PresentationTransactionFactory presentationTransactions;
   std::unique_ptr<CLibplaceboPresentationCoordinator> presentationCoordinator;
-  std::unique_ptr<CLibplaceboRenderSurfaceOwner> renderSurfaceOwner;
   std::unique_ptr<CLibplaceboPresentationLayoutOwner> presentationLayoutOwner;
-  uint64_t windowSurfaceGeneration{};
   std::optional<LibplaceboRenderSurfaceIdentity> renderSurface;
   // Sticky only for an exceptional physical target-set replacement failure.
   // Ordinary outstanding GPU/presenter work returns RETRY_LATER instead.
@@ -721,7 +718,6 @@ struct CRendererLibplacebo::StandaloneGraph
     stablePresentation.reset();
     target.reset();
     presentationLayoutOwner.reset();
-    renderSurfaceOwner.reset();
     presentationCoordinator.reset();
     targetRealizer.reset();
     slots.reset();
@@ -2406,7 +2402,6 @@ bool CRendererLibplacebo::PrepareStandaloneGraph(
       std::make_unique<KODI::VIDEO::LIBPLACEBO::CLibplaceboStablePresentationOwner>();
   CLog::LogF(LOGDEBUG, "STAGE5-PRESENTATION target-pool capacity={}", STANDALONE_TARGET_POOL_CAPACITY);
   graph->executor = std::make_unique<CLibplaceboRenderExecutor>();
-  graph->renderSurfaceOwner = std::make_unique<CLibplaceboRenderSurfaceOwner>();
   graph->presentationLayoutOwner = std::make_unique<CLibplaceboPresentationLayoutOwner>();
 
   if (!graph->IsExactCurrent())
@@ -2820,7 +2815,7 @@ CRendererLibplacebo::RetirePresentationTargetRealizationForReplacement(
       m_graph->realizationBinding->targetIdentity != targetIdentity)
     return {Status::STALE, std::nullopt};
 
-  const auto terminality = KODI::VIDEO::DisplacedPresentationTargetRealizationTerminality{
+  const auto terminality = KODI::VIDEO::PresentationTargetRealizationParticipantIdentity{
       targetGeneration, targetIdentity, GetRendererExecutionGeneration()};
   if (!terminality.IsStructurallyValid())
     return {Status::BACKEND_ERROR, std::nullopt};
@@ -3629,7 +3624,7 @@ RendererFrameRealizationResult CRendererLibplacebo::RenderUpdate(
   const auto backend = m_graph->backend->Snapshot();
   if (!windowSurface.IsCurrent() || windowSurface.contextGeneration != m_graph->contextGeneration ||
       backend.executionContext.contextGeneration != windowSurface.contextGeneration ||
-      !m_graph->renderSurfaceOwner || !m_graph->presentationLayoutOwner)
+      !m_graph->presentationLayoutOwner)
   {
     CLog::LogF(LOGDEBUG, "STANDALONE-LIBPLACEBO stale drawable rejected before draw handle={}",
                handle.ToString());
@@ -3704,15 +3699,22 @@ RendererFrameRealizationResult CRendererLibplacebo::RenderUpdate(
     return {};
   }
 
-  if (m_graph->windowSurfaceGeneration != windowSurface.surfaceGeneration)
+  const LibplaceboRenderSurfaceIdentity candidate{backend.executionContext,
+                                                  windowSurface.surfaceGeneration};
+  if (!candidate.IsValid())
+  {
+    LogCadenceNoDraw(KODI::VIDEO::PresentationCadenceNoDrawReason::SURFACE_UNAVAILABLE, handle,
+                     handle2, authorization.identity);
+    return {};
+  }
+  if (!m_graph->renderSurface || *m_graph->renderSurface != candidate)
   {
     // A stable image belongs to the exact output surface/context generation
     // that first accepted its presenter submission. Never carry it across a
     // destructive output-surface successor, even if its source frame remains
     // otherwise generation-qualified.
     InvalidateStablePresentation(*m_graph, "OUTPUT_SURFACE_RECONFIGURE");
-    m_graph->renderSurface = m_graph->renderSurfaceOwner->Publish(backend.executionContext);
-    m_graph->windowSurfaceGeneration = windowSurface.surfaceGeneration;
+    m_graph->renderSurface = candidate;
   }
   if (!m_graph->renderSurface)
   {

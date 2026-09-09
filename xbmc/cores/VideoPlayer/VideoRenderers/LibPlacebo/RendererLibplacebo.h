@@ -169,7 +169,7 @@ private:
   bool m_initialized{false};
   bool m_backendShutdown{false};
   uint64_t m_boundRendererExecutionGeneration{};
-  std::optional<KODI::VIDEO::DisplacedPresentationTargetRealizationTerminality>
+  std::optional<KODI::VIDEO::PresentationTargetRealizationParticipantIdentity>
       m_displacedPresentationTargetTerminality;
   std::shared_ptr<StandaloneGraph> m_graph;
   std::shared_ptr<KODI::WINDOWING::WAYLAND::IOpenGLContextRetirementObserver> m_retirementObserver;

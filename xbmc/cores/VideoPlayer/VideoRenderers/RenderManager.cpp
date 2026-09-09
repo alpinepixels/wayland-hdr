@@ -2875,19 +2875,13 @@ bool CRenderManager::Configure()
 
       {
         std::unique_lock presentationLock(m_presentlock);
-        const KODI::VIDEO::PresentationTargetRealizationParticipantProvenance provenance{
+        const KODI::VIDEO::PresentationTargetRealizationParticipantIdentity provenance{
             displacedBinding->targetGeneration, displacedBinding->targetIdentity,
             displacedRendererExecutionGeneration};
         const auto duplicate = std::find_if(
             m_presentationTargetRealizationProvenance.begin(),
             m_presentationTargetRealizationProvenance.end(),
-            [&provenance](const auto& existing)
-            {
-              return existing.targetGeneration == provenance.targetGeneration &&
-                     existing.targetIdentity == provenance.targetIdentity &&
-                     existing.rendererExecutionGeneration ==
-                         provenance.rendererExecutionGeneration;
-            });
+            [&provenance](const auto& existing) { return existing == provenance; });
         if (duplicate == m_presentationTargetRealizationProvenance.end())
           m_presentationTargetRealizationProvenance.push_back(provenance);
       }
@@ -2912,13 +2906,7 @@ bool CRenderManager::Configure()
       const auto duplicate = std::find_if(
           m_displacedPresentationTargetTerminalities.begin(),
           m_displacedPresentationTargetTerminalities.end(),
-          [&handoff](const auto& existing)
-          {
-            return existing.targetGeneration == handoff.terminality->targetGeneration &&
-                   existing.targetIdentity == handoff.terminality->targetIdentity &&
-                   existing.rendererExecutionGeneration ==
-                       handoff.terminality->rendererExecutionGeneration;
-          });
+          [&handoff](const auto& existing) { return existing == *handoff.terminality; });
       if (duplicate == m_displacedPresentationTargetTerminalities.end())
         m_displacedPresentationTargetTerminalities.push_back(*handoff.terminality);
     }
@@ -10329,8 +10317,8 @@ CRenderManager::ObservePresentationTargetRetirementEvidence(
 
   const auto observeB3 = [this, &target](ObservedState& state)
   {
-    std::vector<KODI::VIDEO::PresentationTargetRealizationParticipantProvenance> provenance;
-    std::vector<KODI::VIDEO::DisplacedPresentationTargetRealizationTerminality> terminalities;
+    std::vector<KODI::VIDEO::PresentationTargetRealizationParticipantIdentity> provenance;
+    std::vector<KODI::VIDEO::PresentationTargetRealizationParticipantIdentity> terminalities;
     {
       std::unique_lock lock(m_presentlock);
       for (const auto& known : m_presentationTargetRealizationProvenance)
@@ -10350,18 +10338,13 @@ CRenderManager::ObservePresentationTargetRetirementEvidence(
     const auto observation = GetPresentationTargetRealizationObservation();
 
     const auto addProvenance = [&provenance](
-                                   const KODI::VIDEO::PresentationTargetRealizationParticipantProvenance&
-                                       known)
+                                   const KODI::VIDEO::PresentationTargetRealizationParticipantIdentity& known)
     {
       if (!known.IsStructurallyValid())
         return;
       const auto duplicate = std::find_if(
           provenance.begin(), provenance.end(), [&known](const auto& existing)
-          {
-            return existing.rendererExecutionGeneration == known.rendererExecutionGeneration &&
-                   existing.targetGeneration == known.targetGeneration &&
-                   existing.targetIdentity == known.targetIdentity;
-          });
+          { return existing == known; });
       if (duplicate == provenance.end())
         provenance.push_back(known);
     };
@@ -10580,17 +10563,12 @@ bool CRenderManager::BindPresentationTargetRealization(
     return false;
 
   std::unique_lock presentationLock(m_presentlock);
-  const KODI::VIDEO::PresentationTargetRealizationParticipantProvenance provenance{
+  const KODI::VIDEO::PresentationTargetRealizationParticipantIdentity provenance{
       binding.targetGeneration, binding.targetIdentity, rendererGeneration};
   const auto duplicate = std::find_if(
       m_presentationTargetRealizationProvenance.begin(),
       m_presentationTargetRealizationProvenance.end(),
-      [&provenance](const auto& existing)
-      {
-        return existing.targetGeneration == provenance.targetGeneration &&
-               existing.targetIdentity == provenance.targetIdentity &&
-               existing.rendererExecutionGeneration == provenance.rendererExecutionGeneration;
-      });
+      [&provenance](const auto& existing) { return existing == provenance; });
   if (duplicate == m_presentationTargetRealizationProvenance.end())
     m_presentationTargetRealizationProvenance.push_back(provenance);
   return true;

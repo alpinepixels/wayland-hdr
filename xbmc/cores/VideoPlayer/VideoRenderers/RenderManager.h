@@ -649,11 +649,11 @@ protected:
   uint64_t m_rendererExecutionGeneration{0};
   // Exact positive terminality published by a displaced renderer before its
   // object is destroyed. Access is protected by m_presentlock.
-  std::vector<KODI::VIDEO::DisplacedPresentationTargetRealizationTerminality>
+  std::vector<KODI::VIDEO::PresentationTargetRealizationParticipantIdentity>
       m_displacedPresentationTargetTerminalities;
   // Every exact renderer execution lifetime observed binding a target. These
   // bounded records let retirement combine displaced and live realizations.
-  std::vector<KODI::VIDEO::PresentationTargetRealizationParticipantProvenance>
+  std::vector<KODI::VIDEO::PresentationTargetRealizationParticipantIdentity>
       m_presentationTargetRealizationProvenance;
   std::atomic_int m_activeRenderMethod = RENDER_METHOD_AUTO;
   // Published only after a configured renderer has accepted its execution

@@ -2541,7 +2541,7 @@ public:
 
   static void AddTargetRealizationProvenance(
       CRenderManager& manager,
-      const KODI::VIDEO::PresentationTargetRealizationParticipantProvenance& provenance)
+      const KODI::VIDEO::PresentationTargetRealizationParticipantIdentity& provenance)
   {
     std::unique_lock lock(manager.m_presentlock);
     manager.m_presentationTargetRealizationProvenance.push_back(provenance);
@@ -2549,7 +2549,7 @@ public:
 
   static void AddDisplacedTargetTerminality(
       CRenderManager& manager,
-      const KODI::VIDEO::DisplacedPresentationTargetRealizationTerminality& terminality)
+      const KODI::VIDEO::PresentationTargetRealizationParticipantIdentity& terminality)
   {
     std::unique_lock lock(manager.m_presentlock);
     manager.m_displacedPresentationTargetTerminalities.push_back(terminality);
@@ -2795,7 +2795,7 @@ TEST(TestRenderManagerConfigure,
   old->presentationTargetReplacementRetirementResult =
       KODI::VIDEO::DisplacedPresentationTargetRealizationRetirementResult{
       KODI::VIDEO::DisplacedPresentationTargetRealizationTerminalityStatus::TERMINAL,
-      KODI::VIDEO::DisplacedPresentationTargetRealizationTerminality{
+      KODI::VIDEO::PresentationTargetRealizationParticipantIdentity{
           generation, identity, CTestRenderManagerFlushAccess::RendererExecutionGeneration(manager)}};
 
   EXPECT_TRUE(CTestRenderManagerFlushAccess::RunRenderThreadConfigure(manager));

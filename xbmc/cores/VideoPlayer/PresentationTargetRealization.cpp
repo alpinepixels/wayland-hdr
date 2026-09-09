@@ -38,9 +38,8 @@ bool QualifyDisplacedPresentationTargetRealizationTerminality(
   if (result.status != DisplacedPresentationTargetRealizationTerminalityStatus::TERMINAL ||
       !result.terminality || !result.terminality->IsStructurallyValid())
     return false;
-  return result.terminality->targetGeneration == targetGeneration &&
-         result.terminality->targetIdentity == targetIdentity &&
-         result.terminality->rendererExecutionGeneration == rendererExecutionGeneration;
+  return *result.terminality == PresentationTargetRealizationParticipantIdentity{
+                                  targetGeneration, targetIdentity, rendererExecutionGeneration};
 }
 
 PresentationTargetUseQualification QualifyPresentationTargetUse(

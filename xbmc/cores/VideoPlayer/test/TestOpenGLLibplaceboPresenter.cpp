@@ -183,15 +183,13 @@ LibplaceboImportedResourceBundle Imported(const PresentationResourceLease& lease
   bundle.planes.push_back({{0, 16, 16}, plane, plane.texture});
   return bundle;
 }
-LibplaceboPresentationLayoutSnapshot Layout(CLibplaceboRenderSurfaceOwner& surfaceOwner,
+LibplaceboPresentationLayoutSnapshot Layout(const LibplaceboRenderSurfaceIdentity& surface,
                                             CLibplaceboPresentationLayoutOwner& owner,
                                             const VideoPictureIdentity& picture,
                                             const RenderFrameHandle& frame)
 {
-  const auto surface = surfaceOwner.Publish(Context());
-  EXPECT_TRUE(surface);
   LibplaceboPresentationLayoutSnapshot candidate{};
-  candidate.surface = *surface;
+  candidate.surface = surface;
   candidate.backbufferPixelWidth = 16;
   candidate.backbufferPixelHeight = 16;
   candidate.destination = {{{0, 0}, {16, 0}, {16, 16}, {0, 16}}};
@@ -229,9 +227,8 @@ TEST(OpenGLLibplaceboPresenterTest, SubmittedPresentationRetainsCurrentUntilRepl
             LibplaceboRenderTargetStatus::SUCCESS);
   auto borrow = target.target->Borrow();
   ASSERT_TRUE(borrow);
-  CLibplaceboRenderSurfaceOwner surfaceOwner;
   CLibplaceboPresentationLayoutOwner layoutOwner;
-  const auto layout = Layout(surfaceOwner, layoutOwner, picture, *resources.primary.primaryHandle);
+  const auto layout = Layout({Context(), 1}, layoutOwner, picture, *resources.primary.primaryHandle);
   Authorization authorization;
   const LibplaceboBackendExecutionLease lease{Context(),
                                               {LibplaceboExecutionDomainKind::CONTEXT_AFFINE, 7},
@@ -283,7 +280,8 @@ TEST(OpenGLLibplaceboPresenterTest, SubmittedPresentationRetainsCurrentUntilRepl
   EXPECT_EQ(target.target->OutstandingUseCount(), 3U);
   ASSERT_EQ(target.target->MarkContentSubmission(second.content, true, Context()),
             LibplaceboRenderTargetStatus::SUCCESS);
-  const auto layout2 = Layout(surfaceOwner, layoutOwner, picture2, *resources2.primary.primaryHandle);
+  const auto layout2 = Layout({Context(), 1}, layoutOwner, picture2,
+                              *resources2.primary.primaryHandle);
   const LibplaceboPresentationRequest secondRequest{second.work,
                                                      second.target,
                                                      lease.executionDomain,
@@ -339,9 +337,8 @@ TEST(OpenGLLibplaceboPresenterTest, SameCurrentContentCanBePresentedAgainAfterCo
 
   auto borrow = target.target->Borrow();
   ASSERT_TRUE(borrow);
-  CLibplaceboRenderSurfaceOwner surfaceOwner;
   CLibplaceboPresentationLayoutOwner layoutOwner;
-  const auto layout = Layout(surfaceOwner, layoutOwner, picture, *resources.primary.primaryHandle);
+  const auto layout = Layout({Context(), 1}, layoutOwner, picture, *resources.primary.primaryHandle);
   Authorization authorization;
   const LibplaceboBackendExecutionLease lease{Context(),
                                               {LibplaceboExecutionDomainKind::CONTEXT_AFFINE, 7},
@@ -405,9 +402,8 @@ TEST(OpenGLLibplaceboPresenterTest, StableRedrawCanOverlapEarlierPresenterRead)
             LibplaceboRenderTargetStatus::SUCCESS);
   auto borrow = target.target->Borrow();
   ASSERT_TRUE(borrow);
-  CLibplaceboRenderSurfaceOwner surfaceOwner;
   CLibplaceboPresentationLayoutOwner layoutOwner;
-  const auto layout = Layout(surfaceOwner, layoutOwner, picture, {0, 11});
+  const auto layout = Layout({Context(), 1}, layoutOwner, picture, {0, 11});
   Authorization authorization;
   const LibplaceboBackendExecutionLease lease{Context(),
                                               {LibplaceboExecutionDomainKind::CONTEXT_AFFINE, 7},
@@ -456,9 +452,8 @@ TEST(OpenGLLibplaceboPresenterTest, PreIssueFailureRestoresCurrentAndPostIssueFa
             LibplaceboRenderTargetStatus::SUCCESS);
   auto borrow = target.target->Borrow();
   ASSERT_TRUE(borrow);
-  CLibplaceboRenderSurfaceOwner surfaceOwner;
   CLibplaceboPresentationLayoutOwner layoutOwner;
-  const auto layout = Layout(surfaceOwner, layoutOwner, picture, *resources.primary.primaryHandle);
+  const auto layout = Layout({Context(), 1}, layoutOwner, picture, *resources.primary.primaryHandle);
   Authorization authorization;
   const LibplaceboBackendExecutionLease lease{Context(),
                                               {LibplaceboExecutionDomainKind::CONTEXT_AFFINE, 7},
@@ -506,15 +501,13 @@ TEST(OpenGLLibplaceboPresenterTest, PreIssueFailureRestoresCurrentAndPostIssueFa
 
 TEST(OpenGLLibplaceboPresenterTest, LayoutAndSurfaceGenerationsRejectStalePresentation)
 {
-  CLibplaceboRenderSurfaceOwner surfaceOwner;
   CLibplaceboPresentationLayoutOwner owner;
-  const auto firstSurface = surfaceOwner.Publish(Context());
-  const auto secondSurface = surfaceOwner.Publish(Context());
-  ASSERT_TRUE(firstSurface && secondSurface);
-  EXPECT_NE(firstSurface->surfaceGeneration, secondSurface->surfaceGeneration);
-  EXPECT_EQ(firstSurface->executionContext, secondSurface->executionContext);
+  const LibplaceboRenderSurfaceIdentity firstSurface{Context(), 1};
+  const LibplaceboRenderSurfaceIdentity secondSurface{Context(), 2};
+  EXPECT_NE(firstSurface.surfaceGeneration, secondSurface.surfaceGeneration);
+  EXPECT_EQ(firstSurface.executionContext, secondSurface.executionContext);
   LibplaceboPresentationLayoutSnapshot candidate{};
-  candidate.surface = *secondSurface;
+  candidate.surface = secondSurface;
   candidate.backbufferPixelWidth = 16;
   candidate.backbufferPixelHeight = 16;
   candidate.compositeAlpha = 1.0F;
@@ -532,7 +525,6 @@ TEST(OpenGLLibplaceboPresenterTest, LayoutAndSurfaceGenerationsRejectStalePresen
 TEST(OpenGLLibplaceboPresenterTest, PresenterGenerationExhaustionFailsClosed)
 {
   CLibplaceboPresentationCoordinator coordinator{std::numeric_limits<uint64_t>::max()};
-  CLibplaceboRenderSurfaceOwner surfaceOwner;
   CLibplaceboPresentationLayoutOwner layoutOwner;
   const auto picture = Picture();
   const auto resources = Resources(picture, 0);
@@ -554,7 +546,7 @@ TEST(OpenGLLibplaceboPresenterTest, PresenterGenerationExhaustionFailsClosed)
             LibplaceboRenderTargetStatus::SUCCESS);
   auto borrow = target.target->Borrow();
   ASSERT_TRUE(borrow);
-  const auto layout = Layout(surfaceOwner, layoutOwner, picture, *resources.primary.primaryHandle);
+  const auto layout = Layout({Context(), 1}, layoutOwner, picture, *resources.primary.primaryHandle);
   Authorization authorization;
   const LibplaceboBackendExecutionLease lease{Context(),
                                               {LibplaceboExecutionDomainKind::CONTEXT_AFFINE, 7},

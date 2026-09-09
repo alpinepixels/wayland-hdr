@@ -24,15 +24,6 @@ bool SameLayoutInput(const LibplaceboPresentationLayoutSnapshot& left,
 }
 } // namespace
 
-std::optional<LibplaceboRenderSurfaceIdentity> CLibplaceboRenderSurfaceOwner::Publish(
-    const GraphicsExecutionContextIdentity& context)
-{
-  if (!context.IsValid() || m_lastGeneration == std::numeric_limits<uint64_t>::max())
-    return std::nullopt;
-  m_current = {{context, ++m_lastGeneration}};
-  return m_current;
-}
-
 std::optional<LibplaceboPresentationLayoutSnapshot> CLibplaceboPresentationLayoutOwner::Publish(
     const LibplaceboPresentationLayoutSnapshot& candidate)
 {

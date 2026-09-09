@@ -82,6 +82,27 @@ TEST(TestPresentationTargetRealizationParticipant, ParticipationIsNotReadiness)
   EXPECT_FALSE(observation.retirement);
 }
 
+TEST(TestPresentationTargetRealizationParticipant, IdentityValidityAndEqualityAreExact)
+{
+  const auto binding = Binding();
+  const PresentationTargetRealizationParticipantIdentity identity{
+      binding.targetGeneration, binding.targetIdentity, 23};
+  EXPECT_TRUE(identity.IsStructurallyValid());
+  EXPECT_EQ(identity, identity);
+
+  auto differentRenderer = identity;
+  ++differentRenderer.rendererExecutionGeneration;
+  auto differentTarget = identity;
+  differentTarget.targetGeneration = PresentationTargetGeneration{6};
+  auto differentIdentity = identity;
+  differentIdentity.targetIdentity.drawable = KODI::WINDOWING::PresentationDrawableGeneration{2};
+
+  EXPECT_NE(identity, differentRenderer);
+  EXPECT_NE(identity, differentTarget);
+  EXPECT_NE(identity, differentIdentity);
+  EXPECT_FALSE((PresentationTargetRealizationParticipantIdentity{}).IsStructurallyValid());
+}
+
 TEST(TestPresentationTargetRealizationParticipant, FakePreservesExactEvidence)
 {
   FakeParticipant participant;
@@ -143,7 +164,7 @@ TEST(TestPresentationTargetRealizationParticipant, WrongRetirementCorrelationIsR
 TEST(TestPresentationTargetRealizationParticipant, DisplacedTerminalityRequiresExactBinding)
 {
   const auto binding = Binding();
-  const DisplacedPresentationTargetRealizationTerminality terminality{
+  const PresentationTargetRealizationParticipantIdentity terminality{
       binding.targetGeneration, binding.targetIdentity, 23};
   const DisplacedPresentationTargetRealizationRetirementResult result{
       DisplacedPresentationTargetRealizationTerminalityStatus::TERMINAL, terminality};

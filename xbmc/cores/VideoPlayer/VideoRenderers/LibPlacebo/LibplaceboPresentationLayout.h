@@ -5,8 +5,8 @@
 
 #pragma once
 
-#include "GraphicsExecutionContext.h"
 #include "cores/VideoPlayer/PresentationTargetCoordinator.h"
+#include "rendering/GraphicsRenderSurfaceIdentity.h"
 #include "StandaloneVideoRenderExtent.h"
 
 #include "cores/VideoPlayer/DVDCodecs/Video/VideoFrameIdentity.h"
@@ -25,24 +25,7 @@ namespace KODI::VIDEO::LIBPLACEBO
  * Neutral identity of Kodi's normal render surface.  It intentionally does
  * not reuse Wayland physical-output generations and contains no native handle.
  */
-struct LibplaceboRenderSurfaceIdentity
-{
-  GraphicsExecutionContextIdentity executionContext;
-  uint64_t surfaceGeneration{};
-
-  [[nodiscard]] bool IsValid() const
-  {
-    return executionContext.IsValid() && surfaceGeneration != 0;
-  }
-  [[nodiscard]] bool operator==(const LibplaceboRenderSurfaceIdentity& other) const
-  {
-    return executionContext == other.executionContext && surfaceGeneration == other.surfaceGeneration;
-  }
-  [[nodiscard]] bool operator!=(const LibplaceboRenderSurfaceIdentity& other) const
-  {
-    return !(*this == other);
-  }
-};
+using LibplaceboRenderSurfaceIdentity = KODI::RENDERING::GraphicsRenderSurfaceIdentity;
 
 struct LibplaceboPresentationPoint
 {
@@ -156,25 +139,6 @@ ResolveLibplaceboPresentationDamageRegion(const LibplaceboPresentationLayoutSnap
                                             static_cast<int>(extent->width),
                                             static_cast<int>(extent->height)};
 }
-
-/*!
- * The normal render-surface owner publishes a new lifetime only after a
- * committed drawable realization/replacement. Same dimensions never alias it.
- */
-class CLibplaceboRenderSurfaceOwner
-{
-public:
-  [[nodiscard]] std::optional<LibplaceboRenderSurfaceIdentity> Publish(
-      const GraphicsExecutionContextIdentity& context);
-  [[nodiscard]] const std::optional<LibplaceboRenderSurfaceIdentity>& Current() const
-  {
-    return m_current;
-  }
-
-private:
-  uint64_t m_lastGeneration{};
-  std::optional<LibplaceboRenderSurfaceIdentity> m_current;
-};
 
 /*!
  * Standalone composition bridge owner. It allocates a new immutable layout
