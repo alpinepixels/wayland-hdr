@@ -1760,6 +1760,8 @@ StandaloneTargetRealizationResult RealizeStandaloneTarget(
         {stagedIdentity, handle,
          transaction.authorization ? transaction.authorization->rendererExecutionGeneration : 0,
          *importedRepresentation});
+    outcome.realization.routeKind = selectedRoute;
+    outcome.realization.resourceRole = RendererRealizationResourceRole::PRIMARY;
 
     const auto* stagedRequest = staged->execution.ProcessRequest();
     const bool residualFel = stagedRequest &&

@@ -13,6 +13,32 @@
 
 using namespace KODI::VIDEO;
 
+namespace
+{
+CurrentOutputAuthorizationCommand MakeObservationCommand()
+{
+  CurrentOutputAuthorizationCommand command;
+  command.authorization = {OutputAuthorizationOwner::PRESENTATION,
+                           {3, 4, 5},
+                           {1, 9},
+                           3,
+                           6,
+                           7,
+                           std::nullopt};
+  command.policy.desiredOutput.encoding = OutputEncoding::PQ_BT2020;
+  command.policy.desiredOutput.mode = VideoOutputMode::HDR_PQ;
+  command.policy.desiredOutput.renderTarget.peakLuminanceNits = 1000.0F;
+  command.policy.desiredOutput.renderTarget.luminanceSource =
+      HdrOutputLuminanceSource::ACTIVE_DISPLAY;
+  command.policy.rendererGeneration = 3;
+  command.policy.displayGeneration = 6;
+  command.policy.settingsGeneration = 7;
+  command.mailboxGeneration = 11;
+  command.qualificationGeneration = 12;
+  return command;
+}
+} // unnamed namespace
+
 TEST(TestVideoPresentationInfo, DefaultApplicabilityIsConservative)
 {
   const VideoSettingApplicability applicability;
@@ -33,6 +59,93 @@ TEST(TestVideoPresentationInfo, DefaultPresentationIsInvalidAndNotCurrent)
   EXPECT_FALSE(info.IsCurrent());
   EXPECT_FALSE(info.identity.IsPresentationAdmissible());
   EXPECT_TRUE(info.handle.IsReservedPresentation());
+  EXPECT_FALSE(info.rendererExecution.has_value());
+  EXPECT_FALSE(info.qualifiedOutput.has_value());
+  EXPECT_FALSE(info.realizedOutput.has_value());
+}
+
+TEST(TestVideoPresentationInfo, ObservationDomainsRemainIndependent)
+{
+  VideoPresentationInfo info;
+  info.valid = true;
+  info.current = true;
+  info.identity = {3, 4, 5};
+  info.handle = {1, 9};
+
+  RendererFrameRealizationResult execution;
+  execution.identity = info.identity;
+  execution.handle = info.handle;
+  execution.rendererExecutionGeneration = 7;
+  info.rendererExecution = execution;
+
+  VideoRealizedOutputObservation realized;
+  realized.status = VideoRealizedOutputStatus::UNCORRELATED;
+  realized.outputLifetimeGeneration = 12;
+  info.realizedOutput = realized;
+
+  EXPECT_TRUE(info.IsCurrent());
+  ASSERT_TRUE(info.rendererExecution.has_value());
+  EXPECT_EQ(info.rendererExecution->rendererExecutionGeneration, 7U);
+  ASSERT_TRUE(info.realizedOutput.has_value());
+  EXPECT_EQ(info.realizedOutput->status, VideoRealizedOutputStatus::UNCORRELATED);
+}
+
+TEST(TestVideoPresentationInfo, NativePresentationUsesRendererInstanceGeneration)
+{
+  const auto command = MakeObservationCommand();
+  QualifiedNativePresentationSubmissionObservation observation;
+  observation.publicationGeneration = 13;
+  observation.identity = {3, 4, 5};
+  observation.handle = {1, 9};
+  observation.rendererExecutionGeneration = 17;
+  observation.outputCommand = command;
+
+  EXPECT_TRUE(IsCurrentNativePresentation(observation, observation.identity,
+                                           observation.handle, 17, command));
+  EXPECT_FALSE(IsCurrentNativePresentation(observation, observation.identity,
+                                            observation.handle, 3, command));
+}
+
+TEST(TestVideoPresentationInfo, GuiAndTargetObservationsRequireExactTargetUse)
+{
+  const PresentationTargetUseCorrelation use{{21}, {}};
+  GuiCompositeParticipantSnapshot gui;
+  gui.consumerUse = GuiCompositeTargetUse{{31}, use};
+  EXPECT_TRUE(IsCurrentGuiCompositeObservation(gui, use));
+  gui.consumerUse->target.targetGeneration.value++;
+  EXPECT_FALSE(IsCurrentGuiCompositeObservation(gui, use));
+}
+
+TEST(TestVideoPresentationInfo, RealizedOutputDefaultsToUnknownAndNoPhysicalLinkClaim)
+{
+  const VideoRealizedOutputObservation observation;
+  EXPECT_EQ(observation.status, VideoRealizedOutputStatus::UNKNOWN);
+  EXPECT_FALSE(observation.IsActive());
+  EXPECT_FALSE(observation.encoding.has_value());
+  EXPECT_FALSE(observation.channelDepth.has_value());
+  EXPECT_FALSE(observation.surface.has_value());
+  EXPECT_FALSE(observation.geometry.has_value());
+  EXPECT_FALSE(observation.physicalLinkCharacteristicsObservable);
+}
+
+TEST(TestVideoPresentationInfo, RealizedOutputRetainsCompleteActiveAuthorization)
+{
+  VideoRealizedOutputObservation observation;
+  observation.status = VideoRealizedOutputStatus::ACTIVE;
+  observation.authorization = {OutputAuthorizationOwner::PRESENTATION,
+                               {3, 4, 5},
+                               {1, 7},
+                               11,
+                               13,
+                               17,
+                               std::nullopt};
+
+  EXPECT_TRUE(observation.authorization.IsValid());
+  EXPECT_EQ(observation.authorization.identity.epoch, 3U);
+  EXPECT_EQ(observation.authorization.handle.generation, 7U);
+  EXPECT_EQ(observation.authorization.rendererGeneration, 11U);
+  EXPECT_EQ(observation.authorization.displayGeneration, 13U);
+  EXPECT_EQ(observation.authorization.settingsGeneration, 17U);
 }
 
 TEST(TestVideoPresentationInfo, ImportedRepresentationPreservesExactNeutralFacts)

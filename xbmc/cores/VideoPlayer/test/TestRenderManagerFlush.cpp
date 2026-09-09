@@ -6916,6 +6916,9 @@ TEST(TestRenderManagerRealization, ExactImportedRepresentationAttachesToCurrentO
       CTestRenderManagerFlushAccess::RendererExecutionGeneration(manager), representation};
   auto result = RendererFrameRealizationResult::ImportedRepresentationPublished(observation);
   result.processingTarget = KODI::VIDEO::VideoRenderTargetFormat::RGBA16_FLOAT_OR_BETTER;
+  result.presentationDraw = RendererPresentationDrawObservation{
+      current.identity, current.handle,
+      CTestRenderManagerFlushAccess::RendererExecutionGeneration(manager)};
   result.dolbyExecution = RendererDolbyExecutionObservation{
       true, true, false, false, true};
 
@@ -6925,6 +6928,15 @@ TEST(TestRenderManagerRealization, ExactImportedRepresentationAttachesToCurrentO
   EXPECT_EQ(info.importedRepresentation->representation.kind,
             KODI::VIDEO::VideoImportedRepresentationKind::EXTERNAL_IMAGE);
   EXPECT_EQ(info.importedRepresentation->representation.planes[0].width, 1920U);
+  ASSERT_TRUE(info.rendererExecution.has_value());
+  EXPECT_EQ(info.rendererExecution->identity.epoch, current.identity.epoch);
+  EXPECT_EQ(info.rendererExecution->identity.sequence, current.identity.sequence);
+  EXPECT_EQ(info.rendererExecution->identity.timelineGeneration,
+            current.identity.timelineGeneration);
+  EXPECT_EQ(info.rendererExecution->handle, current.handle);
+  EXPECT_EQ(info.rendererExecution->rendererExecutionGeneration,
+            CTestRenderManagerFlushAccess::RendererExecutionGeneration(manager));
+  EXPECT_TRUE(info.rendererExecution->HasPresentationDraw());
   const auto& runtimeRecords = CTestRenderManagerFlushAccess::RuntimeQualificationRecords(manager);
   ASSERT_EQ(runtimeRecords.size(), 1U);
   EXPECT_EQ(runtimeRecords.back().evidence.sessionId,
@@ -6957,6 +6969,12 @@ TEST(TestRenderManagerRealization, ExactImportedRepresentationAttachesToCurrentO
       KODI::VIDEO::VideoRenderTargetFormat::RGBA16_FLOAT_OR_BETTER;
   EXPECT_FALSE(
       CTestRenderManagerFlushAccess::HandleRealizationResult(manager, staleIdentityResult));
+  const auto staleInfo = manager.GetVideoPresentationInfo();
+  ASSERT_TRUE(staleInfo.rendererExecution.has_value());
+  EXPECT_EQ(staleInfo.rendererExecution->identity.epoch, current.identity.epoch);
+  EXPECT_EQ(staleInfo.rendererExecution->identity.sequence, current.identity.sequence);
+  EXPECT_EQ(staleInfo.rendererExecution->identity.timelineGeneration,
+            current.identity.timelineGeneration);
   stale = observation;
   stale.handle.generation++;
   auto staleHandleResult = RendererFrameRealizationResult::ImportedRepresentationPublished(stale);

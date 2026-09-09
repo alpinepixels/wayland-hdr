@@ -11,6 +11,7 @@
 #include "cores/VideoPlayer/VideoOutputPreparationProducer.h"
 #include "cores/VideoPlayer/VideoOutputShadow.h"
 #include "cores/VideoPlayer/VideoGuiCompositeParticipant.h"
+#include "cores/VideoPlayer/VideoRealizedOutputObservation.h"
 
 #include "HDRStatus.h"
 #include "OSScreenSaver.h"
@@ -140,6 +141,12 @@ public:
   //! participates in the modern GUI compositor lifetime.
   virtual std::optional<KODI::VIDEO::GuiCompositeParticipantSnapshot>
   GetGuiCompositeParticipantSnapshot() const
+  {
+    return std::nullopt;
+  }
+  //! Read-only platform-owned realized-output observation.
+  virtual std::optional<KODI::VIDEO::VideoRealizedOutputObservation>
+  GetVideoRealizedOutputObservation() const
   {
     return std::nullopt;
   }

@@ -1220,8 +1220,19 @@ constexpr std::array<InfoMap, 10> player_times = {{
 ///
 /// -----------------------------------------------------------------------------
 // clang-format off
-constexpr std::array<InfoMap, 20> player_process = {{
+constexpr std::array<InfoMap, 31> player_process = {{
     {"videodecoder",        PLAYER_PROCESS_VIDEODECODER},
+    {"presentationsource",  PLAYER_PROCESS_PRESENTATION_SOURCE},
+    {"presentationprocessing", PLAYER_PROCESS_PRESENTATION_PROCESSING},
+    {"presentationqualified", PLAYER_PROCESS_PRESENTATION_QUALIFIED},
+    {"presentationrealized", PLAYER_PROCESS_PRESENTATION_REALIZED},
+    {"presentationcolour", PLAYER_PROCESS_PRESENTATION_SOURCE_COLOUR},
+    {"presentationframe", PLAYER_PROCESS_PRESENTATION_FRAME},
+    {"presentationtarget", PLAYER_PROCESS_PRESENTATION_TARGET},
+    {"presentationbackend", PLAYER_PROCESS_PRESENTATION_BACKEND},
+    {"presentationgui", PLAYER_PROCESS_PRESENTATION_GUI},
+    {"presentationprepared", PLAYER_PROCESS_PRESENTATION_PREPARED},
+    {"presentationpresented", PLAYER_PROCESS_PRESENTATION_PRESENTED},
     {"deintmethod",         PLAYER_PROCESS_DEINTMETHOD},
     {"pixformat",           PLAYER_PROCESS_PIXELFORMAT},
     {"videowidth",          PLAYER_PROCESS_VIDEOWIDTH},

@@ -893,6 +893,26 @@ std::optional<PresentationSurfaceIdentity> CWinSystemWayland::GetPresentationSur
   return m_presentationSurfaceIdentity;
 }
 
+std::optional<KODI::VIDEO::VideoRealizedOutputObservation>
+CWinSystemWayland::GetVideoRealizedOutputObservation() const
+{
+  const auto active = GetActiveOutputSnapshot();
+  if (!active || !active->IsValid())
+    return std::nullopt;
+
+  KODI::VIDEO::VideoRealizedOutputObservation observation;
+  observation.status = KODI::VIDEO::VideoRealizedOutputStatus::ACTIVE;
+  observation.outputLifetimeGeneration = active->identity.outputLifetimeGeneration;
+  observation.bindingGeneration = active->identity.bindingGeneration;
+  observation.imageDescriptionGeneration =
+      active->identity.imageDescription
+          ? active->identity.imageDescription->imageDescriptionMailboxRequestGeneration
+          : 0;
+  observation.authorization = active->identity.authorization;
+
+  return observation;
+}
+
 void CWinSystemWayland::ApplyOpaqueRegion()
 {
   // Mark everything opaque so the compositor can render it faster

@@ -97,6 +97,8 @@ public:
 
   std::optional<PresentationGeometry> GetPresentationGeometry() const override;
   std::optional<PresentationSurfaceIdentity> GetPresentationSurfaceIdentity() const override;
+  [[nodiscard]] std::optional<KODI::VIDEO::VideoRealizedOutputObservation>
+  GetVideoRealizedOutputObservation() const override;
 
   const std::optional<DisplayOutputSnapshot>& GetDisplayOutputSnapshot() const
   {

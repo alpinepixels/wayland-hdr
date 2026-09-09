@@ -860,6 +860,8 @@ KODI::VIDEO::VideoPresentationInfo CRenderManager::GetVideoPresentationInfo() co
   // backend capability query and no renderer Snapshot() call.
   std::optional<VideoPresentationGeometry> geometry;
   std::optional<RendererPresentationCapabilities> rendererCapabilities;
+  std::optional<KODI::VIDEO::VideoRealizedOutputObservation> realizedOutput;
+  std::optional<KODI::VIDEO::GuiCompositeParticipantSnapshot> guiComposite;
   uint64_t observedRendererExecutionGeneration{0};
   std::optional<int> observedActiveRenderMethod;
   PresentationFrame current;
@@ -914,6 +916,86 @@ KODI::VIDEO::VideoPresentationInfo CRenderManager::GetVideoPresentationInfo() co
   info.colorPolicy = current.colorPolicy;
   info.qualifiedResources = current.qualifiedResources;
   info.importedRepresentation = current.importedRepresentation;
+  info.rendererExecution = current.rendererExecution;
+  info.targetUse = current.targetUse;
+
+  if (const auto winSystem = CServiceBroker::GetWinSystem())
+  {
+    realizedOutput = winSystem->GetVideoRealizedOutputObservation();
+    guiComposite = winSystem->GetGuiCompositeParticipantSnapshot();
+  }
+
+  const auto targetRealization = GetPresentationTargetRealizationObservation();
+
+  {
+    std::unique_lock lock(m_presentlock);
+    const auto command = GetStableOutputAuthorizationCommandLocked();
+    const bool currentCommand =
+        command && command->IsTransportValid() &&
+        command->authorization.identity.epoch == current.identity.epoch &&
+        command->authorization.identity.sequence == current.identity.sequence &&
+        command->authorization.identity.timelineGeneration ==
+            current.identity.timelineGeneration &&
+        command->authorization.handle == current.handle &&
+        command->authorization.rendererGeneration == current.colorPolicy.rendererGeneration &&
+        command->authorization.displayGeneration == current.colorPolicy.displayGeneration &&
+        command->authorization.settingsGeneration == current.colorPolicy.settingsGeneration;
+    if (currentCommand)
+    {
+      info.qualifiedOutput = *command;
+
+      // The coordinator snapshot is global state. Expose it as the current
+      // target only when the frame already carries the exact target-use
+      // correlation owned by the presentation authorization.
+      const auto targetSnapshot = m_presentationTargetCoordinator.Snapshot();
+      if (current.targetUse && targetSnapshot.active &&
+          targetSnapshot.active->generation == current.targetUse->targetGeneration &&
+          targetSnapshot.active->identity == current.targetUse->targetIdentity &&
+          targetSnapshot.active->identity.IsValid())
+      {
+        info.presentationTarget = targetSnapshot;
+      }
+
+      if (current.targetUse && IsCurrentTargetRealizationObservation(
+                                  targetRealization, *current.targetUse,
+                                  observedRendererExecutionGeneration))
+      {
+        info.targetRealization = targetRealization;
+      }
+
+      if (guiComposite && current.targetUse &&
+          IsCurrentGuiCompositeObservation(*guiComposite, *current.targetUse))
+      {
+        info.guiComposite = guiComposite;
+      }
+
+      // Native presentation is observational evidence only while it is the
+      // exact output command and realization currently being described.  A
+      // later frame, command, or renderer execution generation must not make
+      // a previous native submit appear current to Player.Process.
+      if (m_lastQualifiedNativePresentation && IsCurrentNativePresentation(
+                                                   *m_lastQualifiedNativePresentation,
+                                                   current.identity, current.handle,
+                                                   observedRendererExecutionGeneration, *command))
+      {
+        info.presentedOutput = m_lastQualifiedNativePresentation;
+      }
+    }
+
+    if (realizedOutput)
+    {
+      const bool targetUseMatches =
+          realizedOutput->authorization.targetUse == current.targetUse;
+      const bool currentCorrelation =
+          currentCommand &&
+          HasSameQualifiedPhysicalAuthorization(realizedOutput->authorization,
+                                                command->authorization) &&
+          targetUseMatches;
+      if (!currentCorrelation)
+        realizedOutput->status = VideoRealizedOutputStatus::UNCORRELATED;
+      info.realizedOutput = *realizedOutput;
+    }
+  }
   info.geometry = geometry;
   if (info.geometry)
   {
@@ -1043,6 +1125,16 @@ void CRenderManager::ObserveQualifiedNativePresentationSubmission(
     return;
   }
 
+  // Read the renderer-instance lifetime before taking the presentation lock.
+  // RenderManager's lock order is state -> presentation; keeping that order
+  // here makes the final generation check part of the same observation that
+  // authorizes publication of the bounded value copy.
+  uint64_t observedRendererExecutionGeneration{0};
+  {
+    std::unique_lock stateLock(m_statelock);
+    observedRendererExecutionGeneration = m_rendererExecutionGeneration;
+  }
+
   {
     std::unique_lock lock(m_presentlock);
 
@@ -1074,6 +1166,17 @@ void CRenderManager::ObserveQualifiedNativePresentationSubmission(
       reject("output-command-mismatch");
       return;
     }
+
+    if (!IsCurrentNativePresentation(nativePresentation, current.identity, nativePresentation.handle,
+                                     observedRendererExecutionGeneration, *command))
+    {
+      reject("renderer-generation-mismatch");
+      return;
+    }
+
+    // Publish only after structural, frame, output-command, and renderer
+    // instance-lifetime currentness have all succeeded.
+    m_lastQualifiedNativePresentation = nativePresentation;
   }
 
   const auto presentation = GetVideoPresentationInfo();
@@ -5048,7 +5151,7 @@ std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommand> CRenderManager::
 }
 
 std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommand>
-CRenderManager::GetStableOutputAuthorizationCommandLocked()
+CRenderManager::GetStableOutputAuthorizationCommandLocked() const
 {
   std::unique_lock shadowLock(m_outputShadowMutex);
   if (const auto pending = m_outputAuthorizationMailbox.LatestCommand())
@@ -6792,6 +6895,7 @@ bool CRenderManager::HandleRendererFrameRealizationResult(
   if (importedSuccess)
   {
     m_slots[handle.index].presentation->importedRepresentation = result.importedRepresentation;
+    m_slots[handle.index].presentation->rendererExecution = result;
     lock.unlock();
     KODI::VIDEO::VideoRuntimeQualificationEvidence evidence;
     evidence.event = "render-success";

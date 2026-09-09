@@ -12,10 +12,14 @@
 #include "VideoExecutionScanState.h"
 #include "ImportedVideoRepresentation.h"
 #include "VideoScaleRelationship.h"
+#include "VideoRealizedOutputObservation.h"
+#include "VideoOutputShadow.h"
 #include "VideoSourceQualification.h"
+#include "PresentationTargetCoordinator.h"
 #include "cores/IPlayer.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderFrameHandle.h"
 #include "cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h"
+#include "cores/VideoPlayer/VideoRenderers/BaseRenderer.h"
 #include "cores/VideoSettings.h"
 
 #include <array>
@@ -129,6 +133,22 @@ struct VideoPresentationInfo
   VideoColorPolicyResult colorPolicy;
   QualifiedVideoResourceSet qualifiedResources;
   std::optional<VideoImportedRepresentationObservation> importedRepresentation;
+  // Exact value evidence accepted for this PRESENT_CURRENT frame. It is
+  // absent until the renderer result passes the existing identity, handle,
+  // and renderer-lifetime checks.
+  std::optional<RendererFrameRealizationResult> rendererExecution;
+
+  // Qualified output remains a separate owner domain from renderer
+  // execution and platform realization.
+  std::optional<CurrentOutputAuthorizationCommand> qualifiedOutput;
+  std::optional<PresentationTargetUseCorrelation> targetUse;
+  std::optional<PresentationTargetCoordinatorSnapshot> presentationTarget;
+  std::optional<PresentationTargetRealizationParticipantObservation> targetRealization;
+  std::optional<GuiCompositeParticipantSnapshot> guiComposite;
+  std::optional<OutputSurfacePreparationProducerSnapshot> preparedSurface;
+  std::optional<GuiCompositePreparationProducerSnapshot> preparedGui;
+  std::optional<QualifiedNativePresentationSubmissionObservation> presentedOutput;
+  std::optional<VideoRealizedOutputObservation> realizedOutput;
 
   // Geometry is renderer-owned and may be unavailable when no coherent
   // configured observation exists. It is deliberately not persisted in the
@@ -145,5 +165,39 @@ struct VideoPresentationInfo
 
   [[nodiscard]] bool IsCurrent() const noexcept { return current && IsValid(); }
 };
+
+[[nodiscard]] inline bool IsCurrentNativePresentation(
+    const QualifiedNativePresentationSubmissionObservation& observation,
+    const VideoPictureIdentity& identity,
+    const RenderFrameHandle& handle,
+    uint64_t rendererExecutionGeneration,
+    const CurrentOutputAuthorizationCommand& command)
+{
+  return observation.IsValid() && observation.identity.epoch == identity.epoch &&
+         observation.identity.sequence == identity.sequence &&
+         observation.identity.timelineGeneration == identity.timelineGeneration &&
+         observation.handle == handle &&
+         observation.rendererExecutionGeneration == rendererExecutionGeneration &&
+         HasSameQualifiedOutputCommand(observation.outputCommand, command);
+}
+
+[[nodiscard]] inline bool IsCurrentGuiCompositeObservation(
+    const GuiCompositeParticipantSnapshot& observation,
+    const PresentationTargetUseCorrelation& targetUse)
+{
+  return observation.consumerUse && observation.consumerUse->target == targetUse;
+}
+
+[[nodiscard]] inline bool IsCurrentTargetRealizationObservation(
+    const PresentationTargetRealizationParticipantObservation& observation,
+    const PresentationTargetUseCorrelation& targetUse,
+    uint64_t rendererExecutionGeneration)
+{
+  return observation.IsParticipating() && observation.current &&
+         observation.rendererExecutionGeneration == rendererExecutionGeneration &&
+         observation.realization && observation.realization->IsStructurallyValid() &&
+         observation.realization->binding.targetGeneration == targetUse.targetGeneration &&
+         observation.realization->binding.targetIdentity == targetUse.targetIdentity;
+}
 
 } // namespace KODI::VIDEO

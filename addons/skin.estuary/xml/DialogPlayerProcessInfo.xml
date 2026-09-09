@@ -290,6 +290,34 @@
 					<shadowcolor>black</shadowcolor>
 					<visible>!String.IsEmpty(Player.CacheLevel)</visible>
 				</control>
+				<control type="label">
+					<width>885</width>
+					<height>50</height>
+					<label>$INFO[Player.Process(presentationsource),[COLOR button_focus]SOURCE:[/COLOR] ]</label>
+					<font>font14</font>
+					<shadowcolor>black</shadowcolor>
+				</control>
+				<control type="label">
+					<width>885</width>
+					<height>50</height>
+					<label>$INFO[Player.Process(presentationprocessing),[COLOR button_focus]PROCESSING:[/COLOR] ]</label>
+					<font>font14</font>
+					<shadowcolor>black</shadowcolor>
+				</control>
+				<control type="label">
+					<width>885</width>
+					<height>50</height>
+					<label>$INFO[Player.Process(presentationqualified),[COLOR button_focus]QUALIFIED:[/COLOR] ]</label>
+					<font>font14</font>
+					<shadowcolor>black</shadowcolor>
+				</control>
+				<control type="label">
+					<width>885</width>
+					<height>50</height>
+					<label>$INFO[Player.Process(presentationrealized),[COLOR button_focus]REALIZED:[/COLOR] ]</label>
+					<font>font14</font>
+					<shadowcolor>black</shadowcolor>
+				</control>
 			</control>
 			<control type="grouplist">
 				<left>985</left>

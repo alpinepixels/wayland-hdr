@@ -750,6 +750,7 @@ protected:
     KODI::VIDEO::VideoColorPolicyResult colorPolicy;
     KODI::VIDEO::QualifiedVideoResourceSet qualifiedResources;
     std::optional<KODI::VIDEO::VideoImportedRepresentationObservation> importedRepresentation;
+    std::optional<RendererFrameRealizationResult> rendererExecution;
     std::optional<KODI::VIDEO::PresentationTargetUseCorrelation> targetUse;
     PresentationCaptureSourceMetadata captureSourceMetadata;
     RendererSubmissionDisposition submissionDisposition{
@@ -1191,6 +1192,8 @@ protected:
   bool m_forceNext = false;
   RenderFrameHandle m_current{RenderFrameHandle::ReservedPresentation()};
   RenderFrameHandle m_past;
+  std::optional<KODI::VIDEO::QualifiedNativePresentationSubmissionObservation>
+      m_lastQualifiedNativePresentation;
   [[nodiscard]] PhysicalOwnershipCensus BuildPhysicalOwnershipCensusLocked(
       const RendererPhysicalOwnershipCensus& rendererCensus) const;
   void LogPhysicalOwnershipCensus(const char* reason,
@@ -1336,7 +1339,7 @@ protected:
   std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommand>
   BuildCanonicalIdleSdrSuccessorCommandLocked() const;
   std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommand>
-  GetStableOutputAuthorizationCommandLocked();
+  GetStableOutputAuthorizationCommandLocked() const;
   KODI::VIDEO::CurrentOutputMailboxResult PublishOutputShadowCommandLocked(
       const KODI::VIDEO::CurrentOutputAuthorizationCommand& command);
   std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommand>

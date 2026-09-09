@@ -20,6 +20,7 @@
 #include "cores/AudioEngine/Utils/AEUtil.h"
 #include "cores/DataCacheCore.h"
 #include "cores/EdlEdit.h"
+#include "cores/VideoPlayer/VideoColorPolicy.h"
 #include "guilib/GUIComponent.h"
 #include "guilib/GUIDialog.h"
 #include "guilib/GUIWindowManager.h"
@@ -40,6 +41,114 @@
 #include <memory>
 
 using namespace KODI::GUILIB::GUIINFO;
+
+namespace
+{
+const char* RouteName(RendererRealizationRouteKind route)
+{
+  switch (route)
+  {
+    case RendererRealizationRouteKind::HOST_PLANES:
+      return "host-planes";
+    case RendererRealizationRouteKind::EXTERNAL_RESOURCE:
+      return "external-resource";
+    case RendererRealizationRouteKind::NONE:
+    default:
+      return "none";
+  }
+}
+
+const char* TargetName(std::optional<KODI::VIDEO::VideoRenderTargetFormat> target)
+{
+  if (!target)
+    return "none";
+
+  switch (*target)
+  {
+    case KODI::VIDEO::VideoRenderTargetFormat::RGBA8:
+      return "rgba8";
+    case KODI::VIDEO::VideoRenderTargetFormat::RGBA16_FLOAT:
+      return "rgba16-float";
+    case KODI::VIDEO::VideoRenderTargetFormat::RGBA16_FLOAT_OR_BETTER:
+      return "rgba16-float-or-better";
+    default:
+      return "unknown";
+  }
+}
+
+const char* OutputModeName(KODI::VIDEO::VideoOutputMode mode)
+{
+  switch (mode)
+  {
+    case KODI::VIDEO::VideoOutputMode::SDR:
+      return "sdr";
+    case KODI::VIDEO::VideoOutputMode::HDR_PQ:
+      return "hdr-pq";
+    case KODI::VIDEO::VideoOutputMode::HDR_HLG:
+      return "hdr-hlg";
+    case KODI::VIDEO::VideoOutputMode::NATIVE_DOLBY_VISION:
+      return "dolby-vision";
+    case KODI::VIDEO::VideoOutputMode::INVALID:
+    default:
+      return "invalid";
+  }
+}
+
+const char* ResourceRoleName(RendererRealizationResourceRole role)
+{
+  switch (role)
+  {
+    case RendererRealizationResourceRole::PRIMARY:
+      return "primary";
+    case RendererRealizationResourceRole::AUXILIARY:
+      return "auxiliary";
+    case RendererRealizationResourceRole::NONE:
+    default:
+      return "none";
+  }
+}
+
+const char* TargetLifecycleName(KODI::VIDEO::PresentationTargetLifecycle lifecycle)
+{
+  switch (lifecycle)
+  {
+    case KODI::VIDEO::PresentationTargetLifecycle::PREPARING:
+      return "preparing";
+    case KODI::VIDEO::PresentationTargetLifecycle::ACTIVE:
+      return "active";
+    case KODI::VIDEO::PresentationTargetLifecycle::RETIRING:
+      return "retiring";
+    case KODI::VIDEO::PresentationTargetLifecycle::TERMINAL:
+      return "terminal";
+  }
+  return "unknown";
+}
+
+const char* TargetAdmissionName(KODI::VIDEO::PresentationTargetUseAdmission admission)
+{
+  return admission == KODI::VIDEO::PresentationTargetUseAdmission::OPEN ? "open" : "closed";
+}
+
+const char* GuiStateName(KODI::VIDEO::GuiCompositeParticipantState state)
+{
+  switch (state)
+  {
+    case KODI::VIDEO::GuiCompositeParticipantState::PREPARING:
+      return "preparing";
+    case KODI::VIDEO::GuiCompositeParticipantState::READY:
+      return "ready";
+    case KODI::VIDEO::GuiCompositeParticipantState::PROMOTION_QUALIFIED:
+      return "promotion-qualified";
+    case KODI::VIDEO::GuiCompositeParticipantState::ACTIVE:
+      return "active";
+    case KODI::VIDEO::GuiCompositeParticipantState::RETIRING:
+      return "retiring";
+    case KODI::VIDEO::GuiCompositeParticipantState::ABSENT:
+      return "absent";
+  }
+  return "unknown";
+}
+} // unnamed namespace
 
 CPlayerGUIInfo::CPlayerGUIInfo()
   : m_appPlayer(CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>()),
@@ -374,6 +483,150 @@ bool CPlayerGUIInfo::GetLabel(std::string& value,
     case PLAYER_PROCESS_VIDEO_QUEUE_DATA_LEVEL:
       value = std::to_string(CServiceBroker::GetDataCacheCore().GetVideoQueueDataLevel());
       return true;
+    case PLAYER_PROCESS_PRESENTATION_SOURCE:
+    case PLAYER_PROCESS_PRESENTATION_PROCESSING:
+    case PLAYER_PROCESS_PRESENTATION_QUALIFIED:
+    case PLAYER_PROCESS_PRESENTATION_REALIZED:
+    case PLAYER_PROCESS_PRESENTATION_SOURCE_COLOUR:
+    case PLAYER_PROCESS_PRESENTATION_FRAME:
+    case PLAYER_PROCESS_PRESENTATION_TARGET:
+    case PLAYER_PROCESS_PRESENTATION_BACKEND:
+    case PLAYER_PROCESS_PRESENTATION_GUI:
+    case PLAYER_PROCESS_PRESENTATION_PREPARED:
+    case PLAYER_PROCESS_PRESENTATION_PRESENTED:
+    {
+      const auto presentation = m_appPlayer->GetVideoPresentationInfo();
+      if (!presentation.IsCurrent())
+        return true;
+
+      if (info.GetInfo() == PLAYER_PROCESS_PRESENTATION_SOURCE)
+      {
+        value = StringUtils::Format(
+            "id={}:{}:{} handle={}:{} image={}x{} layout={} depth={}:{}:{} hdr={}",
+            presentation.identity.epoch, presentation.identity.sequence,
+            presentation.identity.timelineGeneration, presentation.handle.index,
+            presentation.handle.generation, presentation.source.color.layout.decodedWidth,
+            presentation.source.color.layout.decodedHeight,
+            KODI::VIDEO::ToString(presentation.source.color.layout.kind),
+            static_cast<unsigned int>(presentation.source.color.layout.sampleDepth),
+            static_cast<unsigned int>(presentation.source.color.layout.storageDepth),
+            static_cast<unsigned int>(presentation.source.color.layout.packing.bitShift),
+            KODI::VIDEO::ToString(presentation.source.color.classification));
+      }
+      else if (info.GetInfo() == PLAYER_PROCESS_PRESENTATION_SOURCE_COLOUR)
+      {
+        value = StringUtils::Format("classification={} range={} transfer={} primaries={} matrix={} scale={}",
+                                    KODI::VIDEO::ToString(presentation.source.color.classification),
+                                    KODI::VIDEO::ToString(presentation.source.color.encoding.range),
+                                    static_cast<int>(presentation.source.color.encoding.transfer),
+                                    static_cast<int>(presentation.source.color.encoding.primaries),
+                                    static_cast<int>(presentation.source.color.encoding.matrix),
+                                    static_cast<int>(presentation.scale.relationship));
+      }
+      else if (info.GetInfo() == PLAYER_PROCESS_PRESENTATION_PROCESSING)
+      {
+        if (!presentation.rendererExecution)
+          return true;
+        const auto& result = *presentation.rendererExecution;
+        value = StringUtils::Format("exec={} route={} role={} target={} imported={} draw={}",
+                                    result.rendererExecutionGeneration,
+                                    RouteName(result.routeKind), ResourceRoleName(result.resourceRole),
+                                    TargetName(result.processingTarget),
+                                    result.importedRepresentation ? "yes" : "no",
+                                    result.HasPresentationDraw() ? "yes" : "no");
+      }
+      else if (info.GetInfo() == PLAYER_PROCESS_PRESENTATION_FRAME)
+      {
+        value = StringUtils::Format("handle={} targetUse={}", presentation.handle.ToString(),
+                                    presentation.targetUse ? "present" : "unknown");
+      }
+      else if (info.GetInfo() == PLAYER_PROCESS_PRESENTATION_TARGET)
+      {
+        if (!presentation.presentationTarget || !presentation.targetUse ||
+            !presentation.presentationTarget->active ||
+            presentation.presentationTarget->active->generation !=
+                presentation.targetUse->targetGeneration)
+          value = "target=uncorrelated";
+        else
+          value = StringUtils::Format(
+              "generation={} lifecycle={} admission={} use=correlated",
+              presentation.presentationTarget->active->generation.value,
+              TargetLifecycleName(presentation.presentationTarget->active->lifecycle),
+              TargetAdmissionName(presentation.presentationTarget->active->useAdmission));
+      }
+      else if (info.GetInfo() == PLAYER_PROCESS_PRESENTATION_BACKEND)
+      {
+        if (!presentation.targetRealization)
+          value = "realization=unknown";
+        else if (!presentation.targetRealization->realization)
+          value = "realization=not-ready";
+        else
+          value = StringUtils::Format(
+              "realization={} renderer={} target={}",
+              static_cast<int>(presentation.targetRealization->realization->lifecycle),
+              presentation.targetRealization->rendererExecutionGeneration,
+              presentation.targetRealization->realization->binding.targetGeneration.value);
+      }
+      else if (info.GetInfo() == PLAYER_PROCESS_PRESENTATION_GUI)
+      {
+        if (!presentation.guiComposite)
+          value = "gui=uncorrelated";
+        else
+          value = StringUtils::Format("state={} physical={} use={}",
+                                      GuiStateName(presentation.guiComposite->state),
+                                      presentation.guiComposite->activePhysicalResourceAvailable
+                                          ? "available"
+                                          : "unavailable",
+                                      presentation.guiComposite->consumerUse ? "correlated"
+                                                                             : "none");
+      }
+      else if (info.GetInfo() == PLAYER_PROCESS_PRESENTATION_PREPARED)
+      {
+        value = StringUtils::Format("surface={} gui={}", presentation.preparedSurface ? "current" : "uncorrelated",
+                                    presentation.preparedGui ? "current" : "uncorrelated");
+      }
+      else if (info.GetInfo() == PLAYER_PROCESS_PRESENTATION_PRESENTED)
+      {
+        if (!presentation.presentedOutput)
+          value = "presented=unknown";
+        else
+          value = StringUtils::Format(
+              "presented={} handle={} renderer={} publication={} command=correlated",
+              StringUtils::Format("{}:{}:{}", presentation.presentedOutput->identity.epoch,
+                                  presentation.presentedOutput->identity.sequence,
+                                  presentation.presentedOutput->identity.timelineGeneration),
+              presentation.presentedOutput->handle.ToString(),
+              presentation.presentedOutput->rendererExecutionGeneration,
+              presentation.presentedOutput->publicationGeneration);
+      }
+      else if (info.GetInfo() == PLAYER_PROCESS_PRESENTATION_QUALIFIED)
+      {
+        if (!presentation.qualifiedOutput)
+          return true;
+        value = StringUtils::Format("mode={} mailbox={} qualification={} gens={}/{}/{} target={}",
+                                    OutputModeName(presentation.qualifiedOutput->policy.desiredOutput.mode),
+                                    presentation.qualifiedOutput->mailboxGeneration,
+                                    presentation.qualifiedOutput->qualificationGeneration,
+                                    presentation.qualifiedOutput->authorization.rendererGeneration,
+                                    presentation.qualifiedOutput->authorization.displayGeneration,
+                                    presentation.qualifiedOutput->authorization.settingsGeneration,
+                                    presentation.targetUse ? "qualified" : "unknown");
+      }
+      else if (presentation.realizedOutput)
+      {
+        const auto& output = *presentation.realizedOutput;
+        value = output.status == KODI::VIDEO::VideoRealizedOutputStatus::ACTIVE
+                    ? StringUtils::Format("active lifetime={} binding={} image={} depth={} presented={}",
+                                          output.outputLifetimeGeneration, output.bindingGeneration,
+                                          output.imageDescriptionGeneration,
+                                          output.channelDepth
+                                              ? std::to_string(*output.channelDepth)
+                                              : "unknown",
+                                          presentation.presentedOutput ? "yes" : "no")
+                    : "uncorrelated";
+      }
+      return true;
+    }
 
     ///////////////////////////////////////////////////////////////////////////////////////////////
     // PLAYLIST_*
