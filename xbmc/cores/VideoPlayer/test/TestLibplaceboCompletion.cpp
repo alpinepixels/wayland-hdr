@@ -353,6 +353,21 @@ struct Scene
 };
 } // namespace
 
+TEST(LibplaceboCompletionTest, FlushBackendErrorClassificationIsExplicit)
+{
+  EXPECT_FALSE(IsRendererCompletionBackendFailure(RendererCompletionReconcileStatus::SUCCESS));
+  EXPECT_FALSE(IsRendererCompletionBackendFailure(RendererCompletionReconcileStatus::PENDING));
+  EXPECT_FALSE(IsRendererCompletionBackendFailure(RendererCompletionReconcileStatus::CONTAINED));
+  EXPECT_TRUE(
+      IsRendererCompletionBackendFailure(RendererCompletionReconcileStatus::STALE_IDENTITY));
+  EXPECT_TRUE(
+      IsRendererCompletionBackendFailure(RendererCompletionReconcileStatus::STALE_CONTEXT));
+  EXPECT_TRUE(
+      IsRendererCompletionBackendFailure(RendererCompletionReconcileStatus::INVALID_RESULT));
+
+  EXPECT_STREQ(RendererCompletionReconcileStatusName(RendererCompletionReconcileStatus::PENDING),
+               "PENDING");
+}
 
 TEST(LibplaceboCompletionTest, FieldRealizationFactoryMapsPresentationShape)
 {

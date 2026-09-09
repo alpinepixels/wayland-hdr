@@ -226,6 +226,44 @@ enum class RendererCompletionReconcileStatus
   INVALID_RESULT,
 };
 
+[[nodiscard]] constexpr bool IsRendererCompletionBackendFailure(
+    RendererCompletionReconcileStatus status) noexcept
+{
+  switch (status)
+  {
+    case RendererCompletionReconcileStatus::SUCCESS:
+    case RendererCompletionReconcileStatus::PENDING:
+    case RendererCompletionReconcileStatus::CONTAINED:
+      return false;
+    case RendererCompletionReconcileStatus::STALE_CONTEXT:
+    case RendererCompletionReconcileStatus::STALE_IDENTITY:
+    case RendererCompletionReconcileStatus::INVALID_RESULT:
+      return true;
+  }
+  return true;
+}
+
+[[nodiscard]] constexpr const char* RendererCompletionReconcileStatusName(
+    RendererCompletionReconcileStatus status) noexcept
+{
+  switch (status)
+  {
+    case RendererCompletionReconcileStatus::SUCCESS:
+      return "SUCCESS";
+    case RendererCompletionReconcileStatus::PENDING:
+      return "PENDING";
+    case RendererCompletionReconcileStatus::CONTAINED:
+      return "CONTAINED";
+    case RendererCompletionReconcileStatus::STALE_CONTEXT:
+      return "STALE_CONTEXT";
+    case RendererCompletionReconcileStatus::STALE_IDENTITY:
+      return "STALE_IDENTITY";
+    case RendererCompletionReconcileStatus::INVALID_RESULT:
+      return "INVALID_RESULT";
+  }
+  return "INVALID_RESULT";
+}
+
 struct RendererCompletionReconcileResult
 {
   RendererCompletionReconcileStatus status{RendererCompletionReconcileStatus::INVALID_RESULT};
