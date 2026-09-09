@@ -21,10 +21,8 @@ std::optional<RendererOperationQualification> QualifyLibplaceboResourceOperation
   if (!request.IsWellFormed())
     return std::nullopt;
 
-  const RendererCapabilityGeneration generation{
-      backend.executionContext.contextGeneration};
   RendererOperationQualification result;
-  result.generation = generation;
+  result.executionContext = backend.executionContext;
 
   if (backend.gpu->num_formats < 0)
   {

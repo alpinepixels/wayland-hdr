@@ -2249,7 +2249,7 @@ CRendererLibplacebo::GetRendererCapabilitySnapshot() const
     return std::nullopt;
 
   return KODI::VIDEO::LIBPLACEBO::BuildRendererCapabilitySnapshot(
-      backend.gpu, {backend.executionContext.contextGeneration},
+      backend.gpu, backend.executionContext,
       KODI::RENDERING::GraphicsBackendType::OPENGL);
 }
 

@@ -13,6 +13,8 @@
 
 using namespace KODI::VIDEO;
 using KODI::RENDERING::GraphicsBackendType;
+using KODI::RENDERING::GraphicsExecutionContextIdentity;
+using KODI::RENDERING::GraphicsPhysicalDeviceIdentity;
 
 TEST(TestRendererCapabilitySnapshot, SupportStatesAreDistinct)
 {
@@ -84,18 +86,46 @@ TEST(TestRendererCapabilitySnapshot, VulkanUsesSameNormalizedProcessingSemantics
   EXPECT_EQ(snapshot.processing.peakDetection, RendererCapabilitySupport::SUPPORTED);
 }
 
-TEST(TestRendererCapabilitySnapshot, GenerationIsExcludedFromPayload)
+TEST(TestRendererCapabilitySnapshot, ExecutionContextProvenanceIsExcludedFromPayload)
 {
   RendererCapabilitySnapshot first;
   first.backend = GraphicsBackendType::OPENGL;
   first.processing.peakDetection = RendererCapabilitySupport::SUPPORTED;
-  first.generation = RendererCapabilityGeneration{1};
+  first.executionContext =
+      GraphicsExecutionContextIdentity{GraphicsBackendType::OPENGL, {1}, 1};
 
   auto second = first;
-  second.generation = RendererCapabilityGeneration{2};
+  second.executionContext =
+      GraphicsExecutionContextIdentity{GraphicsBackendType::OPENGL, {1}, 2};
 
   EXPECT_TRUE(SameRendererCapabilityPayload(first, second));
-  EXPECT_NE(first.generation, second.generation);
+  EXPECT_NE(first.executionContext, second.executionContext);
+}
+
+TEST(TestRendererCapabilitySnapshot, SameContextCanPublishChangedPayload)
+{
+  const GraphicsExecutionContextIdentity context{GraphicsBackendType::OPENGL, {1}, 7};
+  RendererCapabilitySnapshot first;
+  first.backend = GraphicsBackendType::OPENGL;
+  first.processing.peakDetection = RendererCapabilitySupport::UNKNOWN;
+  first.executionContext = context;
+
+  auto second = first;
+  second.processing.peakDetection = RendererCapabilitySupport::SUPPORTED;
+
+  EXPECT_FALSE(SameRendererCapabilityPayload(first, second));
+  EXPECT_EQ(first.executionContext, second.executionContext);
+}
+
+TEST(TestRendererCapabilitySnapshot, CoincidentGenerationsHaveDistinctProvenance)
+{
+  const GraphicsExecutionContextIdentity deviceA{GraphicsBackendType::OPENGL, {1}, 7};
+  const GraphicsExecutionContextIdentity deviceB{GraphicsBackendType::OPENGL, {2}, 7};
+  const GraphicsExecutionContextIdentity vulkan{GraphicsBackendType::VULKAN, {1}, 7};
+
+  EXPECT_NE(deviceA, deviceB);
+  EXPECT_NE(deviceA, vulkan);
+  EXPECT_NE(deviceA.physicalDevice, GraphicsPhysicalDeviceIdentity::UNKNOWN);
 }
 
 TEST(TestRendererCapabilitySnapshot, BackendAndProcessingArePayloadFacts)

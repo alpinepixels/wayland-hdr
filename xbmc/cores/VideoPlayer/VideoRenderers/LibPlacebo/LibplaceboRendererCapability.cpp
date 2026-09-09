@@ -10,18 +10,18 @@ namespace KODI::VIDEO::LIBPLACEBO
 
 std::optional<RendererCapabilitySnapshot> BuildRendererCapabilitySnapshot(
     pl_gpu gpu,
-    RendererCapabilityGeneration generation,
+    KODI::RENDERING::GraphicsExecutionContextIdentity executionContext,
     KODI::RENDERING::GraphicsBackendType backend,
     const LibplaceboPeakDetectionApi& peakDetectionApi,
     const LibplaceboRendererCapabilityApi& api)
 {
-  if (gpu == nullptr || !generation.IsValid() || api.isGpuFailed == nullptr ||
+  if (gpu == nullptr || !executionContext.IsValid() || api.isGpuFailed == nullptr ||
       api.isGpuFailed(gpu))
     return std::nullopt;
 
   RendererCapabilitySnapshot snapshot;
   snapshot.backend = backend;
-  snapshot.generation = generation;
+  snapshot.executionContext = executionContext;
 
   // The existing probe has no UNKNOWN result. A missing probe dependency is
   // therefore kept indeterminate rather than being reported as unsupported.

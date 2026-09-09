@@ -10,7 +10,6 @@
 
 #include "rendering/GraphicsExecutionContext.h"
 
-#include <cstdint>
 #include <optional>
 #include <string>
 
@@ -34,16 +33,6 @@ struct RendererDeviceIdentity
   friend bool operator==(const RendererDeviceIdentity&, const RendererDeviceIdentity&) = default;
 };
 
-struct RendererCapabilityGeneration
-{
-  uint64_t value{0};
-
-  [[nodiscard]] bool IsValid() const noexcept { return value != 0; }
-
-  friend bool operator==(const RendererCapabilityGeneration&,
-                         const RendererCapabilityGeneration&) = default;
-};
-
 struct RendererProcessingCapabilities
 {
   RendererCapabilitySupport peakDetection{RendererCapabilitySupport::UNKNOWN};
@@ -58,7 +47,7 @@ struct RendererCapabilitySnapshot
       KODI::RENDERING::GraphicsBackendType::UNKNOWN};
   RendererDeviceIdentity device;
   RendererProcessingCapabilities processing;
-  std::optional<RendererCapabilityGeneration> generation;
+  std::optional<KODI::RENDERING::GraphicsExecutionContextIdentity> executionContext;
 };
 
 [[nodiscard]] inline bool SameRendererCapabilityPayload(
@@ -72,7 +61,7 @@ struct RendererCapabilitySnapshot
 struct RendererOperationQualification
 {
   RendererCapabilitySupport support{RendererCapabilitySupport::UNKNOWN};
-  std::optional<RendererCapabilityGeneration> generation;
+  std::optional<KODI::RENDERING::GraphicsExecutionContextIdentity> executionContext;
 
   friend bool operator==(const RendererOperationQualification&,
                          const RendererOperationQualification&) = default;

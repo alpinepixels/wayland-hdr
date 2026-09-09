@@ -62,7 +62,7 @@ TEST(TestLibplaceboResourceQualification, FailedGpuIsUnavailable)
   EXPECT_FALSE(result);
 }
 
-TEST(TestLibplaceboResourceQualification, InvalidGenerationIsUnavailable)
+TEST(TestLibplaceboResourceQualification, InvalidExecutionContextIsUnavailable)
 {
   struct pl_gpu_t gpu{};
   pl_fmt formats[1]{};
@@ -88,8 +88,8 @@ TEST(TestLibplaceboResourceQualification, MatchingFormatCapsAndExtentAreSupporte
       {GpuIsNotFailed});
   ASSERT_TRUE(result);
   EXPECT_EQ(result->support, RendererCapabilitySupport::SUPPORTED);
-  ASSERT_TRUE(result->generation);
-  EXPECT_EQ(result->generation->value, 7U);
+  ASSERT_TRUE(result->executionContext);
+  EXPECT_EQ(*result->executionContext, backend.executionContext);
 }
 
 TEST(TestLibplaceboResourceQualification, FormatNotInActiveInventoryIsUnsupported)
@@ -171,7 +171,7 @@ TEST(TestLibplaceboResourceQualification, IndeterminateInventoryIsUnknown)
   EXPECT_EQ(result->support, RendererCapabilitySupport::UNKNOWN);
 }
 
-TEST(TestLibplaceboResourceQualification, GenerationMatchesContextAuthority)
+TEST(TestLibplaceboResourceQualification, ExactContextProvenanceMatchesContextAuthority)
 {
   struct pl_fmt_t format{};
   format.caps = PL_FMT_CAP_SAMPLEABLE;
@@ -182,6 +182,6 @@ TEST(TestLibplaceboResourceQualification, GenerationMatchesContextAuthority)
       backend, Request(&format), {GpuIsNotFailed});
 
   ASSERT_TRUE(result);
-  ASSERT_TRUE(result->generation);
-  EXPECT_EQ(result->generation->value, backend.executionContext.contextGeneration);
+  ASSERT_TRUE(result->executionContext);
+  EXPECT_EQ(*result->executionContext, backend.executionContext);
 }
