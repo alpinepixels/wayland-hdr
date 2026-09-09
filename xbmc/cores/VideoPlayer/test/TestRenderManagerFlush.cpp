@@ -48,7 +48,6 @@ TEST(TestRenderManagerFlush, PendingCompletionClassificationAddsNoReleaseEvidenc
   EXPECT_TRUE(result.slots.empty());
 }
 
-
 class CTestRenderMsg final : public IRenderMsg
 {
 protected:
@@ -1665,6 +1664,13 @@ public:
     return CRenderManager::RendererLifecycleMutationAllowed(isProcessThread);
   }
 
+  static bool IsPreparedRendererExecutionCurrent(uint64_t preparedGeneration,
+                                                 uint64_t currentGeneration)
+  {
+    return CRenderManager::IsPreparedRendererExecutionCurrent(preparedGeneration,
+                                                               currentGeneration);
+  }
+
   static bool IsUnconfigured(const CRenderManager& manager)
   {
     return manager.m_renderState == CRenderManager::STATE_UNCONFIGURED;
@@ -2574,6 +2580,14 @@ public:
 
 
 };
+
+TEST(TestRenderManagerFlush, PreparedFlushRequiresExactNonzeroRendererGeneration)
+{
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::IsPreparedRendererExecutionCurrent(0, 0));
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::IsPreparedRendererExecutionCurrent(1, 0));
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::IsPreparedRendererExecutionCurrent(1, 2));
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsPreparedRendererExecutionCurrent(7, 7));
+}
 
 KODI::VIDEO::PresentationTargetRealizationBinding TargetRealizationBinding(
     const KODI::VIDEO::PresentationTargetGeneration& generation,
@@ -3962,6 +3976,16 @@ TEST(TestRenderManagerFlushTransaction, CompletionCannotBeResetOrReused)
 
   EXPECT_TRUE(requestB->Complete(true));
   EXPECT_TRUE(requestB->Wait(0ms));
+}
+
+TEST(TestRenderManagerFlushTransaction, RejectedExecutionPropagatesAsFailure)
+{
+  auto request = std::make_shared<RenderFlushTransaction>(203, RenderFlushRequest{});
+
+  EXPECT_TRUE(request->Complete(false));
+  EXPECT_TRUE(request->Wait(0ms));
+  EXPECT_TRUE(request->IsComplete());
+  EXPECT_FALSE(request->Succeeded());
 }
 
 TEST(TestRendererDRMPRIMEFlush, TypedRequestsNeverPreserveGenerationBoundImports)

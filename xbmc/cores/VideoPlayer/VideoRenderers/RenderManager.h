@@ -328,6 +328,7 @@ public:
   bool PreInit();
   bool UnInit(ProducersQuiesced prerequisite);
   bool Flush(bool wait, const RenderFlushRequest& request);
+  bool PrepareRendererFlushForAsyncExecution(const RenderFlushRequest& request);
   bool IsConfigured() const;
   void ToggleDebug();
   void ToggleDebugVideo();
@@ -605,6 +606,11 @@ protected:
   bool Configure();
   CBaseRenderer* CreateRenderer(CVideoBuffer* buffer);
   bool DeleteRenderer();
+  static bool IsPreparedRendererExecutionCurrent(uint64_t preparedGeneration,
+                                                 uint64_t currentGeneration)
+  {
+    return preparedGeneration != 0 && preparedGeneration == currentGeneration;
+  }
   void PollRetiringRendererResourcesOnce(
       CBaseRenderer* renderer, const char* terminalizationSource);
   bool ReconcileRendererForReplacement(const RendererFlushResult& result);
@@ -901,6 +907,13 @@ protected:
     RendererRetirementReason retirementReason{RendererRetirementReason::NONE};
     std::vector<RenderFrameHandle> preexistingRetirementHandles;
     std::vector<RendererRetirementNotification> rendererRetirementNotifications;
+  };
+
+  struct PreparedRendererFlush
+  {
+    RenderFlushRequest request;
+    std::optional<AuthorityRevocationSnapshot> revocation;
+    uint64_t rendererExecutionGeneration{0};
   };
 
   struct AuthorityRevocationExecutionResult

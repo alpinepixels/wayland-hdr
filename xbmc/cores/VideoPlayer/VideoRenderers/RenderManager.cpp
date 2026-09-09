@@ -4699,6 +4699,27 @@ bool CRenderManager::Flush(bool wait, const RenderFlushRequest& request)
     std::unique_lock lifecycleLock(m_rendererLifecycleMutex);
     CBaseRenderer* renderer{nullptr};
     std::optional<AuthorityRevocationSnapshot> revocation;
+    const bool preparedRequest = request.preparedExecution != nullptr;
+    uint64_t preparedRendererGeneration{0};
+
+    if (preparedRequest)
+    {
+      const auto prepared = std::static_pointer_cast<PreparedRendererFlush>(
+          request.preparedExecution);
+      if (!prepared)
+        return false;
+      preparedRendererGeneration = prepared->rendererExecutionGeneration;
+      {
+        std::unique_lock stateLock(m_statelock);
+        renderer = m_pRenderer;
+        if (!IsPreparedRendererExecutionCurrent(preparedRendererGeneration,
+                                                 m_rendererExecutionGeneration))
+        {
+          return false;
+        }
+      }
+      revocation = prepared->revocation;
+    }
 
     {
 #ifndef TARGET_WINDOWS
@@ -4710,8 +4731,9 @@ bool CRenderManager::Flush(bool wait, const RenderFlushRequest& request)
       std::unique_lock presentationLock(m_presentlock);
       std::unique_lock dataLock(m_datalock);
 
-      renderer = m_pRenderer;
-      if (renderer)
+      if (!renderer)
+        renderer = m_pRenderer;
+      if (renderer && !preparedRequest)
       {
         // Revoke presentation authority before any external helper or
         // backend operation. Exact affected lifetimes remain RETIRING
@@ -4796,6 +4818,36 @@ bool CRenderManager::Flush(bool wait, const RenderFlushRequest& request)
     }
   }
 
+  return true;
+}
+
+bool CRenderManager::PrepareRendererFlushForAsyncExecution(const RenderFlushRequest& request)
+{
+  if (request.reason != RenderFlushReason::TIMELINE_INVALIDATION ||
+      request.preparedExecution)
+    return false;
+
+  auto prepared = std::make_shared<PreparedRendererFlush>();
+  prepared->request = request;
+  {
+    std::unique_lock lifecycleLock(m_rendererLifecycleMutex);
+    std::unique_lock stateLock(m_statelock);
+    std::unique_lock presentationLock(m_presentlock);
+    prepared->rendererExecutionGeneration = m_rendererExecutionGeneration;
+    prepared->revocation = PrepareRendererFlushLocked(request);
+  }
+
+  RenderFlushRequest queuedRequest = request;
+  queuedRequest.preparedExecution = prepared;
+  uint64_t requestId = m_nextFlushRequestId.fetch_add(1, std::memory_order_relaxed);
+  if (requestId == 0)
+    requestId = m_nextFlushRequestId.fetch_add(1, std::memory_order_relaxed);
+
+  auto transaction = std::make_shared<RenderFlushTransaction>(requestId, queuedRequest);
+  KODI::MESSAGING::ThreadMessage message{
+      TMSG_RENDERER_FLUSH, static_cast<int>(request.reason), -1, nullptr};
+  message.sharedPayload = transaction;
+  CServiceBroker::GetAppMessenger()->PostMsg(std::move(message));
   return true;
 }
 

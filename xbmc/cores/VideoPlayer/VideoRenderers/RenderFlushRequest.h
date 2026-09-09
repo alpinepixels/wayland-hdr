@@ -8,6 +8,8 @@
 
 #pragma once
 
+#include <memory>
+
 enum class RenderFlushReason
 {
   TIMELINE_INVALIDATION,
@@ -26,7 +28,12 @@ enum class RenderFlushReason
  */
 struct RenderFlushRequest
 {
+  constexpr RenderFlushRequest() = default;
+  constexpr RenderFlushRequest(RenderFlushReason flushReason) : reason(flushReason) {}
+
   RenderFlushReason reason{RenderFlushReason::TIMELINE_INVALIDATION};
+  // Opaque RenderManager metadata for prepared asynchronous execution.
+  std::shared_ptr<void> preparedExecution;
 
   constexpr bool AllowsBufferReuse() const
   {

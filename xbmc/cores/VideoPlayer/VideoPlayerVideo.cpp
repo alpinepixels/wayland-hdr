@@ -753,10 +753,18 @@ void CVideoPlayerVideo::UpdatePlayerInfo()
   m_processInfo.SetVideoQueueDataLevel(std::min(99, m_messageQueue.GetLevel(true)));
 }
 
-void CVideoPlayerVideo::StartNewDecoderGeneration(
+bool CVideoPlayerVideo::StartNewDecoderGeneration(
     DecoderGenerationReason reason,
     LastFramePolicy lastFramePolicy)
 {
+  if (lastFramePolicy == LastFramePolicy::INVALIDATE &&
+      reason == DecoderGenerationReason::FLUSH &&
+      !m_renderManager.PrepareRendererFlushForAsyncExecution(
+          {RenderFlushReason::TIMELINE_INVALIDATION}))
+  {
+    return false;
+  }
+
   const uint32_t previousEpoch = m_pictureEpoch;
   ++m_pictureEpoch;
 
@@ -769,10 +777,7 @@ void CVideoPlayerVideo::StartNewDecoderGeneration(
 
   if (lastFramePolicy == LastFramePolicy::INVALIDATE)
   {
-    if (reason == DecoderGenerationReason::FLUSH)
-      m_renderManager.Flush(
-          true, {RenderFlushReason::TIMELINE_INVALIDATION});
-    else
+    if (reason != DecoderGenerationReason::FLUSH)
       m_renderManager.ResetPresentation();
   }
   else
@@ -809,6 +814,7 @@ void CVideoPlayerVideo::StartNewDecoderGeneration(
             m_pClock ? m_pClock->GetTimelineGeneration() : 0, previousEpoch, m_pictureEpoch,
             KODI::VIDEO::VideoLifecycleTransitionReasonName(m_contributorLifecycleReason),
             lastFramePolicy == LastFramePolicy::INVALIDATE ? "invalidate" : "preserve");
+  return true;
 }
 
 void CVideoPlayerVideo::RequestPresentationRecovery()

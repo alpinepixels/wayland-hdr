@@ -875,17 +875,19 @@ void CApplicationPlayer::Render(bool clear, uint32_t alpha, bool gui)
     player->Render(clear, alpha, gui);
 }
 
-void CApplicationPlayer::FlushRenderer(bool saveBuffers)
+bool CApplicationPlayer::FlushRenderer(bool saveBuffers)
 {
-  FlushRenderer({saveBuffers ? RenderFlushReason::TIMELINE_INVALIDATION
-                             : RenderFlushReason::RECONFIGURE});
+  return FlushRenderer({saveBuffers ? RenderFlushReason::TIMELINE_INVALIDATION
+                                    : RenderFlushReason::RECONFIGURE});
 }
 
-void CApplicationPlayer::FlushRenderer(const RenderFlushRequest& request)
+bool CApplicationPlayer::FlushRenderer(const RenderFlushRequest& request)
 {
   std::shared_ptr<IPlayer> player = GetInternal();
   if (player)
-    player->FlushRenderer(request);
+    return player->FlushRenderer(request);
+
+  return false;
 }
 
 void CApplicationPlayer::SetRenderViewMode(int mode, float zoom, float par, float shift, bool stretch)

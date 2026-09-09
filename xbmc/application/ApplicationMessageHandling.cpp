@@ -141,8 +141,8 @@ void CApplicationMessageHandling::OnApplicationMessage(MESSAGING::ThreadMessage*
         break;
       }
 
-      appPlayer->FlushRenderer(transaction->Request());
-      transaction->Complete(true);
+      const bool success = appPlayer->FlushRenderer(transaction->Request());
+      transaction->Complete(success);
       break;
     }
 

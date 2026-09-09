@@ -6652,9 +6652,9 @@ void CVideoPlayer::Render(bool clear, uint32_t alpha, bool gui)
   m_renderManager.Render(clear, 0, alpha, gui);
 }
 
-void CVideoPlayer::FlushRenderer(const RenderFlushRequest& request)
+bool CVideoPlayer::FlushRenderer(const RenderFlushRequest& request)
 {
-  m_renderManager.Flush(true, request);
+  return m_renderManager.Flush(true, request);
 }
 
 void CVideoPlayer::SetRenderViewMode(int mode, float zoom, float par, float shift, bool stretch)

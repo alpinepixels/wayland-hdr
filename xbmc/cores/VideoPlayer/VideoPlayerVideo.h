@@ -300,7 +300,7 @@ protected:
   };
 
   bool ProcessDecoderOutput(double &frametime, double &pts);
-  void StartNewDecoderGeneration(DecoderGenerationReason reason, LastFramePolicy lastFramePolicy);
+  bool StartNewDecoderGeneration(DecoderGenerationReason reason, LastFramePolicy lastFramePolicy);
   void RequestPresentationRecovery();
   [[nodiscard]] RendererFallbackExecutionResult
   ConsumeRendererFallbackObservation();
