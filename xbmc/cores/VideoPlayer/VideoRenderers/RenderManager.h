@@ -749,6 +749,7 @@ protected:
     uint64_t sourcePacketSequence{0};
     RenderFrameHandle handle;
     KODI::VIDEO::VideoSourceColorState sourceColorState;
+    KODI::VIDEO::VideoSourceCodedFormat sourceCodedFormat;
     KODI::VIDEO::VideoSourceScanState sourceScanState;
     KODI::VIDEO::VideoExecutionScanState executionScanState;
     KODI::VIDEO::VideoSourceTemporalState sourceTemporalState;
@@ -784,13 +785,15 @@ protected:
         const KODI::VIDEO::VideoColorPolicyResult& colorPolicy,
         RendererSubmissionDisposition submissionDisposition,
         const KODI::VIDEO::QualifiedVideoResourceSet& qualifiedResources,
-        const PresentationCaptureSourceMetadata& captureSourceMetadata)
+        const PresentationCaptureSourceMetadata& captureSourceMetadata,
+        const KODI::VIDEO::VideoSourceCodedFormat& sourceCodedFormat = {})
     {
       PresentationFrame frame;
       frame.identity = identity;
       frame.sourcePacketSequence = sourcePacketSequence;
       frame.handle = handle;
       frame.sourceColorState = sourceColorState;
+      frame.sourceCodedFormat = sourceCodedFormat;
       frame.sourceScanState = sourceScanState;
       frame.executionScanState = executionScanState;
       frame.sourceTemporalState = sourceTemporalState;
@@ -824,12 +827,13 @@ protected:
         const KODI::VIDEO::VideoColorPolicyResult& colorPolicy = {},
         RendererSubmissionDisposition submissionDisposition =
             RendererSubmissionDisposition::BACKEND_RETAINED,
-        const KODI::VIDEO::QualifiedVideoResourceSet& qualifiedResources = {})
+        const KODI::VIDEO::QualifiedVideoResourceSet& qualifiedResources = {},
+        const KODI::VIDEO::VideoSourceCodedFormat& sourceCodedFormat = {})
     {
       return Create(identity, sourcePacketSequence, handle, sourceColorState, sourceScanState,
                     executionScanState, sourceTemporalState, sourceDisplayGeometry, stereoMode,
                     pts, presentField, presentMethod, request, colorPolicy, submissionDisposition,
-                    qualifiedResources, PresentationCaptureSourceMetadata{});
+                    qualifiedResources, PresentationCaptureSourceMetadata{}, sourceCodedFormat);
     }
 
     static PresentationFrame ReservedPresentation()

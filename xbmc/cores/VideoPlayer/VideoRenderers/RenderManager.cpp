@@ -909,7 +909,7 @@ KODI::VIDEO::VideoPresentationInfo CRenderManager::GetVideoPresentationInfo() co
   info.handle = current.handle;
   info.sourcePacketSequence = current.sourcePacketSequence;
   info.source = MakeQualifiedVideoSource(
-      current.identity, current.sourceColorState, current.sourceScanState,
+      current.identity, current.sourceColorState, current.sourceCodedFormat, current.sourceScanState,
       current.sourceTemporalState, current.sourceDisplayGeometry);
   info.executionScanState = current.executionScanState;
   info.stereoMode = current.stereoMode;
@@ -6970,7 +6970,8 @@ bool CRenderManager::HandleRendererFrameRealizationResult(
   failureInfo.handle = current->handle;
   failureInfo.sourcePacketSequence = current->sourcePacketSequence;
   failureInfo.source = MakeQualifiedVideoSource(
-      current->identity, current->sourceColorState, current->sourceScanState,
+      current->identity, current->sourceColorState, current->sourceCodedFormat,
+      current->sourceScanState,
       current->sourceTemporalState, current->sourceDisplayGeometry);
   failureInfo.executionScanState = current->executionScanState;
   failureInfo.stereoMode = current->stereoMode;
@@ -8211,7 +8212,8 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
       PRESENT_METHOD_SINGLE, request, colorPolicy,
       RendererSubmissionDisposition::BACKEND_RETAINED, qualifiedResources,
       {picture.hasDisplayMetadata, picture.displayMetadata, picture.hasLightMetadata,
-       picture.lightMetadata});
+       picture.lightMetadata},
+      picture.sourceCodedFormat);
   m_slots[index].presentation = submittingFrame;
 
   const auto semanticCandidate = KODI::VIDEO::BuildVideoColorSemanticCandidate(
@@ -8520,7 +8522,7 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
           submittingFrame.sourceDisplayGeometry, submittingFrame.stereoMode, submittingFrame.pts,
           submittingFrame.presentField, submittingFrame.presentMethod, submittingFrame.request,
           submittingFrame.colorPolicy, submission.disposition, submittingFrame.qualifiedResources,
-          submittingFrame.captureSourceMetadata);
+          submittingFrame.captureSourceMetadata, submittingFrame.sourceCodedFormat);
 
       if (TransitionSlotToRetiring(
               retainedFrame, RenderSlotState::SUBMITTING,
@@ -8730,7 +8732,8 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
       submittingFrame.executionScanState, submittingFrame.sourceTemporalState,
       submittingFrame.sourceDisplayGeometry, submittingFrame.stereoMode, submittingFrame.pts,
       displayField, presentmethod, request, submittingFrame.colorPolicy, submissionDisposition,
-      submittingFrame.qualifiedResources, submittingFrame.captureSourceMetadata);
+      submittingFrame.qualifiedResources, submittingFrame.captureSourceMetadata,
+      submittingFrame.sourceCodedFormat);
 
   if (TransitionSlot(queuedFrame, RenderSlotState::SUBMITTING, RenderSlotState::QUEUED,
                      RenderSlotTransitionReason::SUBMISSION_ACCEPTED) !=

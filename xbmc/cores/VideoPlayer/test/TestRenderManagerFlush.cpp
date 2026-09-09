@@ -578,7 +578,8 @@ public:
         picture.identity, picture.sourcePacketSequence, {4, 12}, picture.sourceColorState,
         picture.sourceScanState, picture.executionScanState, picture.sourceTemporalState,
         picture.sourceDisplayGeometry, picture.stereoMode, picture.pts, FS_NONE,
-        CRenderManager::PRESENT_METHOD_SINGLE);
+        CRenderManager::PRESENT_METHOD_SINGLE, CRenderManager::PresentationRequestType::NORMAL,
+        {}, RendererSubmissionDisposition::BACKEND_RETAINED, {}, picture.sourceCodedFormat);
   }
 
   static KODI::VIDEO::VideoColorPolicyResult OutputPolicy(
@@ -2874,6 +2875,9 @@ TEST(TestRenderManagerPresentationFrame, PreservesExactPictureFactsIndependently
   picture.identity = {3, 17, 29};
   picture.sourcePacketSequence = 41;
   picture.sourceColorState.classification = KODI::VIDEO::VideoSourceClassification::HDR10;
+  picture.sourceCodedFormat.codec = {
+      "h264", KODI::VIDEO::VideoSourceFactAvailability::KNOWN,
+      KODI::VIDEO::VideoSourceFactOrigin::CODEC};
   picture.sourceScanState = {
       KODI::VIDEO::VideoSourceScanType::INTERLACED, KODI::VIDEO::VideoSourceFieldOrder::TOP_FIRST,
       KODI::VIDEO::VideoSourceFactOrigin::FRAME, KODI::VIDEO::VideoSourceFactOrigin::FRAME};
@@ -2893,6 +2897,7 @@ TEST(TestRenderManagerPresentationFrame, PreservesExactPictureFactsIndependently
   EXPECT_EQ(frame.sourcePacketSequence, picture.sourcePacketSequence);
   EXPECT_EQ(frame.handle, (RenderFrameHandle{4, 12}));
   EXPECT_EQ(frame.sourceColorState.classification, picture.sourceColorState.classification);
+  EXPECT_EQ(frame.sourceCodedFormat.codec.value, "h264");
   EXPECT_EQ(frame.sourceScanState.scan, KODI::VIDEO::VideoSourceScanType::INTERLACED);
   EXPECT_EQ(frame.sourceScanState.fieldOrder, KODI::VIDEO::VideoSourceFieldOrder::TOP_FIRST);
   EXPECT_EQ(frame.executionScanState.scan, KODI::VIDEO::VideoSourceScanType::PROGRESSIVE);
@@ -2950,10 +2955,13 @@ TEST(TestRenderManagerPresentationInfo, CopiesCurrentTransportAndJoinsPublishedC
 
   auto policy = CTestRenderManagerFlushAccess::OutputPolicy();
   policy.rendererGeneration = publishedColor.renderer.generation;
-  const auto frame = CTestRenderManagerFlushAccess::MakeFrame(
+  auto frame = CTestRenderManagerFlushAccess::MakeFrame(
       1, 42, 0.0, FS_NONE, CTestRenderManagerFlushAccess::SingleMethod(),
       CRenderManager::PresentationRequestType::NORMAL,
       CTestRenderManagerFlushAccess::SourceState(), policy);
+  frame.sourceCodedFormat.codec = {
+      "av1", KODI::VIDEO::VideoSourceFactAvailability::KNOWN,
+      KODI::VIDEO::VideoSourceFactOrigin::CODEC};
   CTestRenderManagerFlushAccess::SetCurrent(manager, frame);
 
   CTestRenderManagerFlushAccess::SetActiveRenderMethod(manager, 17);
@@ -2963,6 +2971,7 @@ TEST(TestRenderManagerPresentationInfo, CopiesCurrentTransportAndJoinsPublishedC
   EXPECT_EQ(info.identity.sequence, frame.identity.sequence);
   EXPECT_EQ(info.sourcePacketSequence, frame.sourcePacketSequence);
   EXPECT_EQ(info.handle, frame.handle);
+  EXPECT_EQ(info.source.coded.codec.value, "av1");
   ASSERT_TRUE(info.geometry.has_value());
   EXPECT_EQ(info.geometry->orientation, 90U);
   EXPECT_EQ(info.scale.relationship, KODI::VIDEO::VideoScaleRelationship::ONE_TO_ONE);

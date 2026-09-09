@@ -12,6 +12,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <string>
 
 namespace KODI::VIDEO
 {
@@ -32,10 +33,57 @@ enum class VideoSourceFactOrigin
   FRAME,
   CODEC,
   STREAM,
+  DEMUXER,
   PRODUCER,
   INFERRED_STRUCTURE,
   INFERRED_CADENCE,
   DEFAULTED,
+};
+
+enum class VideoSourceFactAvailability
+{
+  NOT_OBSERVED,
+  KNOWN,
+  KNOWN_ABSENT,
+  UNRESOLVED,
+};
+
+struct VideoSourceCodedFact
+{
+  std::string value;
+  VideoSourceFactAvailability availability{VideoSourceFactAvailability::NOT_OBSERVED};
+  VideoSourceFactOrigin origin{VideoSourceFactOrigin::UNRESOLVED};
+
+  [[nodiscard]] bool IsStructurallyValid() const noexcept
+  {
+    switch (availability)
+    {
+      case VideoSourceFactAvailability::KNOWN:
+        return !value.empty() && origin != VideoSourceFactOrigin::UNRESOLVED;
+      case VideoSourceFactAvailability::KNOWN_ABSENT:
+        return value.empty() && origin != VideoSourceFactOrigin::UNRESOLVED;
+      case VideoSourceFactAvailability::NOT_OBSERVED:
+        return value.empty() && origin == VideoSourceFactOrigin::UNRESOLVED;
+      case VideoSourceFactAvailability::UNRESOLVED:
+        return value.empty();
+    }
+
+    return false;
+  }
+};
+
+struct VideoSourceCodedFormat
+{
+  VideoSourceCodedFact codec;
+  VideoSourceCodedFact profile;
+  VideoSourceCodedFact level;
+  VideoSourceCodedFact container;
+
+  [[nodiscard]] bool IsStructurallyValid() const noexcept
+  {
+    return codec.IsStructurallyValid() && profile.IsStructurallyValid() &&
+           level.IsStructurallyValid() && container.IsStructurallyValid();
+  }
 };
 
 /*!
@@ -511,6 +559,7 @@ struct QualifiedVideoSource
   VideoPictureIdentity identity;
 
   VideoSourceColorState color;
+  VideoSourceCodedFormat coded;
   VideoSourceScanState scan;
   VideoSourceTemporalState temporal;
   VideoSourceDisplayGeometryState displayGeometry;
@@ -524,6 +573,7 @@ struct QualifiedVideoSource
   [[nodiscard]] bool IsStructurallyValid() const noexcept
   {
     return color.IsStructurallyValid() &&
+           coded.IsStructurallyValid() &&
            scan.IsStructurallyValid() &&
            temporal.IsStructurallyValid() &&
            displayGeometry.IsStructurallyValid();
@@ -573,6 +623,7 @@ struct QualifiedVideoSource
 [[nodiscard]] inline QualifiedVideoSource
 MakeQualifiedVideoSource(const VideoPictureIdentity& identity,
                          const VideoSourceColorState& color,
+                         const VideoSourceCodedFormat& coded,
                          const VideoSourceScanState& scan,
                          const VideoSourceTemporalState& temporal,
                          const VideoSourceDisplayGeometryState& displayGeometry)
@@ -580,10 +631,21 @@ MakeQualifiedVideoSource(const VideoPictureIdentity& identity,
   return {
       identity,
       color,
+      coded,
       scan,
       temporal,
       displayGeometry,
   };
+}
+
+[[nodiscard]] inline QualifiedVideoSource
+MakeQualifiedVideoSource(const VideoPictureIdentity& identity,
+                         const VideoSourceColorState& color,
+                         const VideoSourceScanState& scan,
+                         const VideoSourceTemporalState& temporal,
+                         const VideoSourceDisplayGeometryState& displayGeometry)
+{
+  return MakeQualifiedVideoSource(identity, color, {}, scan, temporal, displayGeometry);
 }
 
 } // namespace KODI::VIDEO

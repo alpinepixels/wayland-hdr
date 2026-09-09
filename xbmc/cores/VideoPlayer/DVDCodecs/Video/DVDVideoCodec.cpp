@@ -41,6 +41,7 @@ void VideoPicture::ResetFrameMetadata()
   layeredContribution.reset();
   enhancementContributor.reset();
   sourceColorState.Reset();
+  sourceCodedFormat = {};
   sourceScanState = {};
   executionScanState = {};
   sourceTemporalState = {};
@@ -173,6 +174,7 @@ KODI::VIDEO::QualifiedVideoSource VideoPicture::GetQualifiedSource() const
   return KODI::VIDEO::MakeQualifiedVideoSource(
       identity,
       sourceColorState,
+      sourceCodedFormat,
       sourceScanState,
       sourceTemporalState,
       sourceDisplayGeometry);

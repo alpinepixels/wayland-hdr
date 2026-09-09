@@ -70,6 +70,7 @@ public:
   // renderer-resource ownership and is never selected by timestamp.
   std::shared_ptr<const SecondaryVideoContributorFrame> enhancementContributor;
   KODI::VIDEO::VideoSourceColorState sourceColorState;
+  KODI::VIDEO::VideoSourceCodedFormat sourceCodedFormat;
   KODI::VIDEO::VideoSourceScanState sourceScanState;
   KODI::VIDEO::VideoExecutionScanState executionScanState{};
   KODI::VIDEO::VideoSourceTemporalState sourceTemporalState;

@@ -128,6 +128,9 @@ TEST(TestVideoPicture, ResetFrameMetadata)
   picture.m_originalColorPrimaries = AVCOL_PRI_BT2020;
   picture.sourceColorState.classification =
       KODI::VIDEO::VideoSourceClassification::DOLBY_VISION_PROFILE_5;
+  picture.sourceCodedFormat.codec = {
+      "h264", KODI::VIDEO::VideoSourceFactAvailability::KNOWN,
+      KODI::VIDEO::VideoSourceFactOrigin::CODEC};
   picture.sourceScanState = KODI::VIDEO::MakeVideoSourceScanStateFromFrame(true, false);
   picture.sourceTemporalState = KODI::VIDEO::MakeVideoSourceTemporalState(30000, 1001, false, false, 2);
   picture.sourceDisplayGeometry = KODI::VIDEO::MakeVideoSourceDisplayGeometryState(16, 15, 1, 1, 4.0 / 3.0, false, 270);
@@ -149,6 +152,9 @@ TEST(TestVideoPicture, ResetFrameMetadata)
   EXPECT_EQ(picture.m_originalColorPrimaries, AVCOL_PRI_UNSPECIFIED);
   EXPECT_EQ(picture.sourceColorState.classification,
             KODI::VIDEO::VideoSourceClassification::UNKNOWN);
+  EXPECT_TRUE(picture.sourceCodedFormat.IsStructurallyValid());
+  EXPECT_EQ(picture.sourceCodedFormat.codec.availability,
+            KODI::VIDEO::VideoSourceFactAvailability::NOT_OBSERVED);
   EXPECT_EQ(picture.sourceScanState.scan,
             KODI::VIDEO::VideoSourceScanType::UNKNOWN);
   EXPECT_EQ(picture.sourceScanState.fieldOrder,
@@ -169,6 +175,49 @@ TEST(TestVideoPicture, ResetFrameMetadata)
   EXPECT_EQ(picture.sourceDisplayGeometry.orientationOrigin,
             KODI::VIDEO::VideoSourceFactOrigin::UNRESOLVED);
   EXPECT_TRUE(picture.sourceDisplayGeometry.IsStructurallyValid());
+}
+
+TEST(TestVideoPicture, CodedSourceFactsCopyAndQualifyExactly)
+{
+  VideoPicture source;
+  source.identity = {1, 2, 3};
+  source.sourceCodedFormat.codec = {
+      "h265", KODI::VIDEO::VideoSourceFactAvailability::KNOWN,
+      KODI::VIDEO::VideoSourceFactOrigin::CODEC};
+  source.sourceCodedFormat.container = {
+      "matroska", KODI::VIDEO::VideoSourceFactAvailability::KNOWN,
+      KODI::VIDEO::VideoSourceFactOrigin::DEMUXER};
+
+  const auto qualified = source.GetQualifiedSource();
+  EXPECT_EQ(qualified.coded.codec.value, "h265");
+  EXPECT_EQ(qualified.coded.container.value, "matroska");
+
+  VideoPicture copied;
+  copied.CopyRef(source);
+  EXPECT_EQ(copied.sourceCodedFormat.codec.value, "h265");
+  EXPECT_EQ(copied.sourceCodedFormat.container.origin,
+            KODI::VIDEO::VideoSourceFactOrigin::DEMUXER);
+
+  VideoPicture params;
+  params.SetParams(source);
+  EXPECT_EQ(params.sourceCodedFormat.codec.value, "h265");
+  EXPECT_EQ(params.sourceCodedFormat.container.value, "matroska");
+}
+
+TEST(TestVideoPicture, CodedSourceFactsDoNotCrossPictureBoundaries)
+{
+  VideoPicture first;
+  first.sourceCodedFormat.codec = {
+      "h264", KODI::VIDEO::VideoSourceFactAvailability::KNOWN,
+      KODI::VIDEO::VideoSourceFactOrigin::CODEC};
+
+  VideoPicture second;
+  second.sourceCodedFormat.codec = {
+      "av1", KODI::VIDEO::VideoSourceFactAvailability::KNOWN,
+      KODI::VIDEO::VideoSourceFactOrigin::CODEC};
+
+  EXPECT_EQ(first.GetQualifiedSource().coded.codec.value, "h264");
+  EXPECT_EQ(second.GetQualifiedSource().coded.codec.value, "av1");
 }
 
 TEST(TestVideoPicture, ConsecutiveCopyAndReusePreserveExactFrameMetadata)

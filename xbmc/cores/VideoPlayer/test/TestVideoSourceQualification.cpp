@@ -12,6 +12,112 @@
 
 using namespace KODI::VIDEO;
 
+namespace
+{
+VideoSourceCodedFormat KnownCodedFormat()
+{
+  return {
+      {"h264", VideoSourceFactAvailability::KNOWN, VideoSourceFactOrigin::CODEC},
+      {"high", VideoSourceFactAvailability::KNOWN, VideoSourceFactOrigin::CODEC},
+      {"4.1", VideoSourceFactAvailability::KNOWN, VideoSourceFactOrigin::CODEC},
+      {"matroska", VideoSourceFactAvailability::KNOWN, VideoSourceFactOrigin::DEMUXER},
+  };
+}
+} // unnamed namespace
+
+TEST(TestVideoSourceQualification, DefaultCodedFormatIsValidAndNotObserved)
+{
+  const VideoSourceCodedFormat coded;
+
+  EXPECT_TRUE(coded.IsStructurallyValid());
+  EXPECT_EQ(coded.codec.availability, VideoSourceFactAvailability::NOT_OBSERVED);
+  EXPECT_EQ(coded.profile.availability, VideoSourceFactAvailability::NOT_OBSERVED);
+  EXPECT_EQ(coded.level.availability, VideoSourceFactAvailability::NOT_OBSERVED);
+  EXPECT_EQ(coded.container.availability, VideoSourceFactAvailability::NOT_OBSERVED);
+}
+
+TEST(TestVideoSourceQualification, KnownCodedFactsRemainQualified)
+{
+  const auto coded = KnownCodedFormat();
+
+  ASSERT_TRUE(coded.IsStructurallyValid());
+  EXPECT_EQ(coded.codec.value, "h264");
+  EXPECT_EQ(coded.container.origin, VideoSourceFactOrigin::DEMUXER);
+
+  const auto source = MakeQualifiedVideoSource(
+      {1, 2, 3}, {}, coded, {}, {}, {});
+  EXPECT_EQ(source.coded.profile.value, "high");
+}
+
+TEST(TestVideoSourceQualification, CodedFactAvailabilityAndValueMustAgree)
+{
+  VideoSourceCodedFact malformed{"h264", VideoSourceFactAvailability::NOT_OBSERVED,
+                                 VideoSourceFactOrigin::CODEC};
+  EXPECT_FALSE(malformed.IsStructurallyValid());
+
+  malformed = {"", VideoSourceFactAvailability::KNOWN, VideoSourceFactOrigin::CODEC};
+  EXPECT_FALSE(malformed.IsStructurallyValid());
+
+  malformed = {"", VideoSourceFactAvailability::KNOWN_ABSENT,
+               VideoSourceFactOrigin::UNRESOLVED};
+  EXPECT_FALSE(malformed.IsStructurallyValid());
+}
+
+TEST(TestVideoSourceQualification, KnownAbsentAndUnresolvedAreDistinct)
+{
+  const VideoSourceCodedFact absent{"", VideoSourceFactAvailability::KNOWN_ABSENT,
+                                    VideoSourceFactOrigin::DEMUXER};
+  const VideoSourceCodedFact unresolved{"", VideoSourceFactAvailability::UNRESOLVED,
+                                         VideoSourceFactOrigin::CODEC};
+
+  EXPECT_TRUE(absent.IsStructurallyValid());
+  EXPECT_TRUE(unresolved.IsStructurallyValid());
+  EXPECT_NE(absent.availability, unresolved.availability);
+}
+
+TEST(TestVideoSourceQualification, UnobservedCodedFactsDoNotBlockTransport)
+{
+  VideoSourceColorState color;
+  color.layout.kind = VideoSourceLayoutKind::PLATFORM_OPAQUE;
+  color.layout.decodedWidth = 1920;
+  color.layout.decodedHeight = 1080;
+  color.layout.visibleWidth = 1920;
+  color.layout.visibleHeight = 1080;
+  color.layout.codedWidth = 1920;
+  color.layout.codedHeight = 1080;
+
+  const auto source = MakeQualifiedVideoSource(
+      {1, 2, 3}, color, {}, MakeVideoSourceScanStateFromFrame(false, false),
+      MakeVideoSourceTemporalState(24, 1, false, false, 0),
+      MakeVideoSourceDisplayGeometryState(1, 1, 0, 0, 0.0, false, 0));
+
+  EXPECT_TRUE(source.IsStructurallyValid());
+  EXPECT_TRUE(source.IsQualifiedForTransport());
+}
+
+TEST(TestVideoSourceQualification, MalformedCodedFactsInvalidateQualifiedSource)
+{
+  VideoSourceColorState color;
+  color.layout.kind = VideoSourceLayoutKind::PLATFORM_OPAQUE;
+  color.layout.decodedWidth = 1920;
+  color.layout.decodedHeight = 1080;
+  color.layout.visibleWidth = 1920;
+  color.layout.visibleHeight = 1080;
+  color.layout.codedWidth = 1920;
+  color.layout.codedHeight = 1080;
+
+  auto source = MakeQualifiedVideoSource(
+      {1, 2, 3}, color, {}, MakeVideoSourceScanStateFromFrame(false, false),
+      MakeVideoSourceTemporalState(24, 1, false, false, 0),
+      MakeVideoSourceDisplayGeometryState(1, 1, 0, 0, 0.0, false, 0));
+  source.coded.codec = {
+      "hevc", VideoSourceFactAvailability::NOT_OBSERVED, VideoSourceFactOrigin::CODEC};
+
+  EXPECT_FALSE(source.coded.IsStructurallyValid());
+  EXPECT_FALSE(source.IsStructurallyValid());
+  EXPECT_FALSE(source.IsQualifiedForTransport());
+}
+
 TEST(TestVideoSourceQualification, DefaultScanStateIsValidAndUnresolved)
 {
   constexpr VideoSourceScanState state;
