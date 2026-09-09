@@ -11,7 +11,7 @@ namespace KODI::VIDEO::LIBPLACEBO
 std::optional<RendererCapabilitySnapshot> BuildRendererCapabilitySnapshot(
     pl_gpu gpu,
     RendererCapabilityGeneration generation,
-    RendererBackendIdentity backend,
+    KODI::RENDERING::GraphicsBackendType backend,
     const LibplaceboPeakDetectionApi& peakDetectionApi,
     const LibplaceboRendererCapabilityApi& api)
 {

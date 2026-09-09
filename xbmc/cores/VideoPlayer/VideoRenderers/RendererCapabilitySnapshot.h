@@ -8,6 +8,8 @@
 
 #pragma once
 
+#include "rendering/GraphicsExecutionContext.h"
+
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -20,13 +22,6 @@ enum class RendererCapabilitySupport
   UNKNOWN,
   SUPPORTED,
   UNSUPPORTED,
-};
-
-enum class RendererBackendIdentity
-{
-  UNKNOWN,
-  OPENGL,
-  VULKAN,
 };
 
 struct RendererDeviceIdentity
@@ -59,7 +54,8 @@ struct RendererProcessingCapabilities
 
 struct RendererCapabilitySnapshot
 {
-  RendererBackendIdentity backend{RendererBackendIdentity::UNKNOWN};
+  KODI::RENDERING::GraphicsBackendType backend{
+      KODI::RENDERING::GraphicsBackendType::UNKNOWN};
   RendererDeviceIdentity device;
   RendererProcessingCapabilities processing;
   std::optional<RendererCapabilityGeneration> generation;

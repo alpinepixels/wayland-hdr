@@ -16,6 +16,7 @@ enum class GraphicsBackendType
 {
   UNKNOWN,
   OPENGL,
+  VULKAN,
 };
 
 struct GraphicsExecutionContextIdentity

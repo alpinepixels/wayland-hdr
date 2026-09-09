@@ -7,10 +7,12 @@
  */
 
 #include "cores/VideoPlayer/VideoRenderers/RendererCapabilitySnapshot.h"
+#include "rendering/GraphicsExecutionContext.h"
 
 #include <gtest/gtest.h>
 
 using namespace KODI::VIDEO;
+using KODI::RENDERING::GraphicsBackendType;
 
 TEST(TestRendererCapabilitySnapshot, SupportStatesAreDistinct)
 {
@@ -32,8 +34,8 @@ TEST(TestRendererCapabilitySnapshot, SupportStateHasNoApplicabilityOrRuntimeFail
 
 TEST(TestRendererCapabilitySnapshot, BackendIdentityIsSemantic)
 {
-  EXPECT_NE(RendererBackendIdentity::OPENGL, RendererBackendIdentity::VULKAN);
-  EXPECT_NE(RendererBackendIdentity::UNKNOWN, RendererBackendIdentity::OPENGL);
+  EXPECT_NE(GraphicsBackendType::OPENGL, GraphicsBackendType::VULKAN);
+  EXPECT_NE(GraphicsBackendType::UNKNOWN, GraphicsBackendType::OPENGL);
 }
 
 TEST(TestRendererCapabilitySnapshot, DeviceMetadataMayBeAbsent)
@@ -48,7 +50,7 @@ TEST(TestRendererCapabilitySnapshot, DeviceMetadataMayBeAbsent)
 TEST(TestRendererCapabilitySnapshot, DeviceMetadataIsNotProcessingCapability)
 {
   RendererCapabilitySnapshot first;
-  first.backend = RendererBackendIdentity::OPENGL;
+  first.backend = GraphicsBackendType::OPENGL;
   first.processing.peakDetection = RendererCapabilitySupport::SUPPORTED;
 
   auto second = first;
@@ -62,7 +64,7 @@ TEST(TestRendererCapabilitySnapshot, DeviceMetadataIsNotProcessingCapability)
 TEST(TestRendererCapabilitySnapshot, OpenGlCanRepresentSupportedAndUnknownPeakDetection)
 {
   RendererCapabilitySnapshot supported;
-  supported.backend = RendererBackendIdentity::OPENGL;
+  supported.backend = GraphicsBackendType::OPENGL;
   supported.processing.peakDetection = RendererCapabilitySupport::SUPPORTED;
 
   RendererCapabilitySnapshot unknown = supported;
@@ -75,17 +77,17 @@ TEST(TestRendererCapabilitySnapshot, OpenGlCanRepresentSupportedAndUnknownPeakDe
 TEST(TestRendererCapabilitySnapshot, VulkanUsesSameNormalizedProcessingSemantics)
 {
   RendererCapabilitySnapshot snapshot;
-  snapshot.backend = RendererBackendIdentity::VULKAN;
+  snapshot.backend = GraphicsBackendType::VULKAN;
   snapshot.processing.peakDetection = RendererCapabilitySupport::SUPPORTED;
 
-  EXPECT_EQ(snapshot.backend, RendererBackendIdentity::VULKAN);
+  EXPECT_EQ(snapshot.backend, GraphicsBackendType::VULKAN);
   EXPECT_EQ(snapshot.processing.peakDetection, RendererCapabilitySupport::SUPPORTED);
 }
 
 TEST(TestRendererCapabilitySnapshot, GenerationIsExcludedFromPayload)
 {
   RendererCapabilitySnapshot first;
-  first.backend = RendererBackendIdentity::OPENGL;
+  first.backend = GraphicsBackendType::OPENGL;
   first.processing.peakDetection = RendererCapabilitySupport::SUPPORTED;
   first.generation = RendererCapabilityGeneration{1};
 
@@ -99,14 +101,14 @@ TEST(TestRendererCapabilitySnapshot, GenerationIsExcludedFromPayload)
 TEST(TestRendererCapabilitySnapshot, BackendAndProcessingArePayloadFacts)
 {
   RendererCapabilitySnapshot first;
-  first.backend = RendererBackendIdentity::OPENGL;
+  first.backend = GraphicsBackendType::OPENGL;
 
   auto processingChanged = first;
   processingChanged.processing.peakDetection = RendererCapabilitySupport::SUPPORTED;
   EXPECT_FALSE(SameRendererCapabilityPayload(first, processingChanged));
 
   auto backendChanged = first;
-  backendChanged.backend = RendererBackendIdentity::VULKAN;
+  backendChanged.backend = GraphicsBackendType::VULKAN;
   EXPECT_FALSE(SameRendererCapabilityPayload(first, backendChanged));
 }
 
@@ -121,9 +123,9 @@ TEST(TestRendererCapabilitySnapshot, OperationSupportStatesAreNotExecutionResult
 TEST(TestRendererCapabilitySnapshot, NoNamedScalerOrFormatInventoryIsPresent)
 {
   RendererCapabilitySnapshot snapshot;
-  snapshot.backend = RendererBackendIdentity::OPENGL;
+  snapshot.backend = GraphicsBackendType::OPENGL;
   snapshot.processing.peakDetection = RendererCapabilitySupport::SUPPORTED;
 
-  EXPECT_EQ(snapshot.backend, RendererBackendIdentity::OPENGL);
+  EXPECT_EQ(snapshot.backend, GraphicsBackendType::OPENGL);
   EXPECT_EQ(snapshot.processing.peakDetection, RendererCapabilitySupport::SUPPORTED);
 }
