@@ -46,6 +46,16 @@ constexpr bool ShouldBeginBoundaryWaitAfterFlush(bool sync, VideoFlushPolicy pol
   return sync && policy == VideoFlushPolicy::INVALIDATE;
 }
 
+constexpr bool ShouldPollDecoderOutput(int playbackSpeed,
+                                       bool paused,
+                                       bool frameAdvance,
+                                       bool inSync,
+                                       bool recoveryOutstanding)
+{
+  return recoveryOutstanding ||
+         (!paused && (playbackSpeed != DVD_PLAYSPEED_PAUSE || frameAdvance || !inSync));
+}
+
 class CDemuxStreamVideo;
 
 class CDroppingStats

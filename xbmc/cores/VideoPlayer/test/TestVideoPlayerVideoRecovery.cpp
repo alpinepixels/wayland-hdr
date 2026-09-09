@@ -144,3 +144,45 @@ TEST(TestVideoPlayerVideoRecovery, WaitingForBoundaryDiscardsUntilConvergence)
   recovery.BeginConvergence();
   EXPECT_FALSE(recovery.IsWaitingForBoundary());
 }
+
+TEST(TestVideoPlayerVideoRecovery, StableNormalPauseDoesNotPollDecoderOutput)
+{
+  EXPECT_FALSE(ShouldPollDecoderOutput(
+      DVD_PLAYSPEED_PAUSE, true, false, true, false));
+}
+
+TEST(TestVideoPlayerVideoRecovery, PausedRecoveryPollsDecoderOutput)
+{
+  EXPECT_TRUE(ShouldPollDecoderOutput(
+      DVD_PLAYSPEED_PAUSE, true, false, true, true));
+}
+
+TEST(TestVideoPlayerVideoRecovery, RecoveryCompletionStopsPausedPolling)
+{
+  EXPECT_TRUE(ShouldPollDecoderOutput(
+      DVD_PLAYSPEED_PAUSE, true, false, true, true));
+  EXPECT_FALSE(ShouldPollDecoderOutput(
+      DVD_PLAYSPEED_PAUSE, true, false, true, false));
+}
+
+TEST(TestVideoPlayerVideoRecovery, PlayingPollingSemanticsRemainUnchanged)
+{
+  EXPECT_TRUE(ShouldPollDecoderOutput(
+      DVD_PLAYSPEED_NORMAL, false, false, true, false));
+  EXPECT_TRUE(ShouldPollDecoderOutput(
+      DVD_PLAYSPEED_PAUSE, false, false, false, false));
+  EXPECT_FALSE(ShouldPollDecoderOutput(
+      DVD_PLAYSPEED_PAUSE, false, false, true, false));
+}
+
+TEST(TestVideoPlayerVideoRecovery, StartupOrOutOfSyncPollingRemainsEnabled)
+{
+  EXPECT_TRUE(ShouldPollDecoderOutput(
+      DVD_PLAYSPEED_PAUSE, false, false, false, false));
+}
+
+TEST(TestVideoPlayerVideoRecovery, FrameAdvanceWhilePausedRemainsGated)
+{
+  EXPECT_FALSE(ShouldPollDecoderOutput(
+      DVD_PLAYSPEED_PAUSE, true, true, true, false));
+}
