@@ -112,6 +112,44 @@ enum class PresentationOneShotIntent
   RECOVERY,
 };
 
+enum class PresentationOneShotFrontierDecision
+{
+  ALLOW,
+  REJECT_ONE_SHOT_FRONTIER_CROSSING,
+};
+
+struct PresentationOneShotFrontierEntry
+{
+  PresentationOneShotIntent intent{PresentationOneShotIntent::NONE};
+  double pts{0.0};
+};
+
+// A valid queued one-shot owns the exact presentation frontier. This pure
+// admission rule prevents a later normal decode result from making the queue
+// invalid through ordinary PTS insertion. Malformed queues remain the
+// scheduler's existing fail-closed concern and are not repaired here.
+[[nodiscard]] inline PresentationOneShotFrontierDecision QualifyOneShotFrontierAdmission(
+    bool reversePlayback,
+    PresentationOneShotIntent incomingIntent,
+    double incomingPts,
+    const std::vector<PresentationOneShotFrontierEntry>& queued)
+{
+  if (incomingIntent != PresentationOneShotIntent::NONE || queued.empty() ||
+      queued.front().intent == PresentationOneShotIntent::NONE)
+    return PresentationOneShotFrontierDecision::ALLOW;
+
+  for (std::size_t index = 1; index < queued.size(); ++index)
+  {
+    if (queued[index].intent != PresentationOneShotIntent::NONE)
+      return PresentationOneShotFrontierDecision::ALLOW;
+  }
+
+  const bool crossesFrontier = reversePlayback ? incomingPts > queued.front().pts
+                                                : incomingPts < queued.front().pts;
+  return crossesFrontier ? PresentationOneShotFrontierDecision::REJECT_ONE_SHOT_FRONTIER_CROSSING
+                         : PresentationOneShotFrontierDecision::ALLOW;
+}
+
 struct PresentationUnit
 {
   VideoPictureIdentity identity;

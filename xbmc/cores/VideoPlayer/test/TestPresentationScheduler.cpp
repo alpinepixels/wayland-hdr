@@ -310,6 +310,56 @@ TEST(TestPresentationScheduler, RefusesToSkipOrTransferLaterOneShotIntent)
   }
 }
 
+TEST(TestPresentationScheduler, OneShotFrontierRejectsForwardCrossingNormal)
+{
+  const std::vector<PresentationOneShotFrontierEntry> queue{{PresentationOneShotIntent::RECOVERY,
+                                                              0.0}};
+  EXPECT_EQ(QualifyOneShotFrontierAdmission(false, PresentationOneShotIntent::NONE, -0.020,
+                                            queue),
+            PresentationOneShotFrontierDecision::REJECT_ONE_SHOT_FRONTIER_CROSSING);
+}
+
+TEST(TestPresentationScheduler, OneShotFrontierAllowsFollowingAndEqualPts)
+{
+  const std::vector<PresentationOneShotFrontierEntry> queue{{PresentationOneShotIntent::RECOVERY,
+                                                              12.880}};
+  EXPECT_EQ(QualifyOneShotFrontierAdmission(false, PresentationOneShotIntent::NONE, 12.920,
+                                            queue),
+            PresentationOneShotFrontierDecision::ALLOW);
+  EXPECT_EQ(QualifyOneShotFrontierAdmission(false, PresentationOneShotIntent::NONE, 12.880,
+                                            queue),
+            PresentationOneShotFrontierDecision::ALLOW);
+}
+
+TEST(TestPresentationScheduler, OneShotFrontierAllowsOrdinaryReorderWithoutBarrier)
+{
+  const std::vector<PresentationOneShotFrontierEntry> queue{{PresentationOneShotIntent::NONE,
+                                                              12.880}};
+  EXPECT_EQ(QualifyOneShotFrontierAdmission(false, PresentationOneShotIntent::NONE, 12.810,
+                                            queue),
+            PresentationOneShotFrontierDecision::ALLOW);
+}
+
+TEST(TestPresentationScheduler, OneShotFrontierIsSymmetricForReversePlayback)
+{
+  const std::vector<PresentationOneShotFrontierEntry> queue{{PresentationOneShotIntent::RECOVERY,
+                                                              12.880}};
+  EXPECT_EQ(QualifyOneShotFrontierAdmission(true, PresentationOneShotIntent::NONE, 12.920,
+                                            queue),
+            PresentationOneShotFrontierDecision::REJECT_ONE_SHOT_FRONTIER_CROSSING);
+  EXPECT_EQ(QualifyOneShotFrontierAdmission(true, PresentationOneShotIntent::NONE, 12.810,
+                                            queue),
+            PresentationOneShotFrontierDecision::ALLOW);
+}
+
+TEST(TestPresentationScheduler, OneShotFrontierCoversFrameAdvance)
+{
+  const std::vector<PresentationOneShotFrontierEntry> queue{{PresentationOneShotIntent::FRAME_ADVANCE,
+                                                              10.0}};
+  EXPECT_EQ(QualifyOneShotFrontierAdmission(false, PresentationOneShotIntent::NONE, 9.0, queue),
+            PresentationOneShotFrontierDecision::REJECT_ONE_SHOT_FRONTIER_CROSSING);
+}
+
 TEST(TestPresentationScheduler, RejectsStaleTimelineAndGeneration)
 {
   auto staleTimeline = Snapshot(100.0, {Frame(1, 100.0)});

@@ -8010,6 +8010,61 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
     return rejectSubmission(PictureSubmissionResult::STALE_RESERVATION);
   }
 
+  std::vector<KODI::VIDEO::PresentationOneShotFrontierEntry> queuedFrontier;
+  queuedFrontier.reserve(m_queued.size());
+  for (const auto& queuedHandle : m_queued)
+  {
+    const auto queuedFrame = GetSlotPresentation(queuedHandle, RenderSlotState::QUEUED);
+    if (!queuedFrame)
+      continue;
+
+    KODI::VIDEO::PresentationOneShotIntent intent{
+        KODI::VIDEO::PresentationOneShotIntent::NONE};
+    switch (queuedFrame->request)
+    {
+      case PresentationRequestType::FRAME_ADVANCE:
+        intent = KODI::VIDEO::PresentationOneShotIntent::FRAME_ADVANCE;
+        break;
+      case PresentationRequestType::RECOVERY:
+        intent = KODI::VIDEO::PresentationOneShotIntent::RECOVERY;
+        break;
+      case PresentationRequestType::NORMAL:
+        break;
+    }
+    queuedFrontier.push_back({intent, queuedFrame->pts});
+  }
+
+  KODI::VIDEO::PresentationOneShotIntent incomingIntent{
+      KODI::VIDEO::PresentationOneShotIntent::NONE};
+  switch (request)
+  {
+    case PresentationRequestType::FRAME_ADVANCE:
+      incomingIntent = KODI::VIDEO::PresentationOneShotIntent::FRAME_ADVANCE;
+      break;
+    case PresentationRequestType::RECOVERY:
+      incomingIntent = KODI::VIDEO::PresentationOneShotIntent::RECOVERY;
+      break;
+    case PresentationRequestType::NORMAL:
+      break;
+  }
+
+  const bool reversePlayback = m_dvdClock.GetTimingSnapshot().playbackSpeed < 0.0;
+  if (KODI::VIDEO::QualifyOneShotFrontierAdmission(
+          reversePlayback, incomingIntent, picture.pts, queuedFrontier) ==
+      KODI::VIDEO::PresentationOneShotFrontierDecision::REJECT_ONE_SHOT_FRONTIER_CROSSING)
+  {
+    const auto& barrier = queuedFrontier.front();
+    CLog::LogF(LOGDEBUG,
+               "SCHEDULER-ORDER one-shot-barrier-reject incomingHandle={} "
+               "incomingIdentity={}:{}:{} incomingRequest={} incomingPts={} "
+               "barrierRequest={} barrierPts={} direction={}",
+               handle.ToString(), picture.identity.epoch, picture.identity.sequence,
+               picture.identity.timelineGeneration, static_cast<int>(request), picture.pts,
+               static_cast<int>(barrier.intent), barrier.pts,
+               reversePlayback ? "REVERSE" : "FORWARD");
+    return rejectSubmission(PictureSubmissionResult::ONE_SHOT_ORDER_REJECTED);
+  }
+
   if (!picture.sourceColorState.IsStructurallyValid())
   {
     CLog::LogF(LOGERROR,
