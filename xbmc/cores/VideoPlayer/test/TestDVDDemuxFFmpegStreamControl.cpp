@@ -11,6 +11,8 @@
 
 #include <gtest/gtest.h>
 
+#include <initializer_list>
+
 extern "C"
 {
 #include <libavformat/avformat.h>
@@ -24,9 +26,15 @@ public:
   TestDemux()
   {
     m_pFormatContext = avformat_alloc_context();
+    m_pFormatContext->iformat = av_find_input_format("mpegts");
   }
 
-  ~TestDemux() override = default;
+  ~TestDemux() override
+  {
+    DisposeStreams();
+    avformat_free_context(m_pFormatContext);
+    m_pFormatContext = nullptr;
+  }
 
   AVStream* AddExposedStream(int id)
   {
@@ -57,17 +65,64 @@ public:
 
   void DisposeSession()
   {
-    Dispose();
+    DisposeStreams();
+    avformat_free_context(m_pFormatContext);
+    m_pFormatContext = nullptr;
+    CDVDDemuxFFmpeg::Dispose();
   }
 
   void StartSession()
   {
     m_pFormatContext = avformat_alloc_context();
+    m_pFormatContext->iformat = av_find_input_format("mpegts");
   }
 
   void SetCurrentSpeed(int speed)
   {
     m_speed = speed;
+  }
+
+  void RebuildExposed(std::initializer_list<int> ids)
+  {
+    DisposeStreams();
+    for (const int id : ids)
+    {
+      auto* stream = new CDemuxStream();
+      stream->uniqueId = id;
+      m_streams[id] = stream;
+    }
+    ReapplyStreamDiscardPolicy();
+  }
+
+  CDemuxStream* CurrentStream(int id)
+  {
+    return GetStream(id);
+  }
+
+  void ConfigureProgram(int id, bool exposed)
+  {
+    AVStream* stream = m_pFormatContext->streams[id];
+    stream->codecpar->codec_type = AVMEDIA_TYPE_VIDEO;
+    stream->codecpar->codec_id = AV_CODEC_ID_H264;
+    av_new_program(m_pFormatContext, 100);
+    av_program_add_stream_index(m_pFormatContext, 100, id);
+    m_program = 0;
+    m_newProgram = 0;
+    m_streamsInProgram = 1;
+    m_initialProgramNumber = UINT_MAX;
+
+    if (exposed)
+    {
+      auto* kodiStream = new CDemuxStream();
+      kodiStream->uniqueId = id;
+      kodiStream->codec = AV_CODEC_ID_H264;
+      m_streams[id] = kodiStream;
+    }
+  }
+
+  bool ObserveProgramChange()
+  {
+    return IsProgramChange();
   }
 };
 } // namespace
@@ -231,4 +286,141 @@ TEST(TestDVDDemuxFFmpegStreamControl, DisposedSessionClearsRuntimeDisabledState)
 
   EXPECT_FALSE(demux.IsRuntimeDisabled(0));
   EXPECT_EQ(stream->discard, AVDISCARD_NONE);
+}
+
+TEST(TestDVDDemuxFFmpegStreamControl, SameContextRebuildPreservesRuntimeDisable)
+{
+  TestDemux demux;
+  demux.AddExposedStream(0);
+  demux.EnableStream(0, false);
+
+  demux.RebuildExposed({0});
+
+  ASSERT_NE(demux.CurrentStream(0), nullptr);
+  EXPECT_TRUE(demux.IsRuntimeDisabled(0));
+  EXPECT_EQ(demux.m_pFormatContext->streams[0]->discard, AVDISCARD_ALL);
+}
+
+TEST(TestDVDDemuxFFmpegStreamControl, RebuiltRuntimeDisabledStreamRemainsExposed)
+{
+  TestDemux demux;
+  demux.AddExposedStream(0);
+  demux.EnableStream(0, false);
+
+  demux.RebuildExposed({0});
+
+  EXPECT_NE(demux.CurrentStream(0), nullptr);
+}
+
+TEST(TestDVDDemuxFFmpegStreamControl, RebuildRestoresNormalPlaybackDiscard)
+{
+  TestDemux demux;
+  demux.AddExposedStream(0);
+  demux.m_pFormatContext->streams[0]->discard = AVDISCARD_ALL;
+
+  demux.RebuildExposed({0});
+
+  EXPECT_EQ(demux.m_pFormatContext->streams[0]->discard, AVDISCARD_NONE);
+}
+
+TEST(TestDVDDemuxFFmpegStreamControl, RebuildRestoresBidirWithoutSpeedTransition)
+{
+  TestDemux demux;
+  demux.AddExposedStream(0);
+  demux.SetCurrentSpeed(3 * DVD_PLAYSPEED_NORMAL);
+  demux.m_pFormatContext->streams[0]->discard = AVDISCARD_NONE;
+
+  demux.RebuildExposed({0});
+
+  EXPECT_EQ(demux.m_pFormatContext->streams[0]->discard, AVDISCARD_BIDIR);
+}
+
+TEST(TestDVDDemuxFFmpegStreamControl, RebuildRestoresNonKeyBeyondSmoothLimit)
+{
+  TestDemux demux;
+  demux.AddExposedStream(0);
+  demux.SetCurrentSpeed(5 * DVD_PLAYSPEED_NORMAL);
+  demux.m_pFormatContext->streams[0]->discard = AVDISCARD_NONE;
+
+  demux.RebuildExposed({0});
+
+  EXPECT_EQ(demux.m_pFormatContext->streams[0]->discard, AVDISCARD_NONKEY);
+}
+
+TEST(TestDVDDemuxFFmpegStreamControl, StructuralAbsenceRemainsDiscarded)
+{
+  TestDemux demux;
+  demux.AddExposedStream(0);
+  demux.AddExposedStream(1);
+
+  demux.RebuildExposed({0});
+
+  EXPECT_EQ(demux.m_pFormatContext->streams[1]->discard, AVDISCARD_ALL);
+  EXPECT_EQ(demux.CurrentStream(1), nullptr);
+}
+
+TEST(TestDVDDemuxFFmpegStreamControl, RuntimeIntentWaitsWhileProgramDoesNotExposeStream)
+{
+  TestDemux demux;
+  demux.AddExposedStream(0);
+  demux.AddExposedStream(1);
+  demux.RebuildExposed({0});
+  demux.EnableStream(0, false);
+
+  demux.RebuildExposed({1});
+
+  EXPECT_TRUE(demux.IsRuntimeDisabled(0));
+  EXPECT_EQ(demux.CurrentStream(0), nullptr);
+  EXPECT_EQ(demux.m_pFormatContext->streams[0]->discard, AVDISCARD_ALL);
+}
+
+TEST(TestDVDDemuxFFmpegStreamControl, RuntimeIntentReturnsWhenSameStreamIsExposedAgain)
+{
+  TestDemux demux;
+  demux.AddExposedStream(0);
+  demux.AddExposedStream(1);
+  demux.RebuildExposed({0});
+  demux.EnableStream(0, false);
+  demux.RebuildExposed({1});
+
+  demux.RebuildExposed({0});
+
+  EXPECT_TRUE(demux.IsRuntimeDisabled(0));
+  EXPECT_NE(demux.CurrentStream(0), nullptr);
+  EXPECT_EQ(demux.m_pFormatContext->streams[0]->discard, AVDISCARD_ALL);
+}
+
+TEST(TestDVDDemuxFFmpegStreamControl, RuntimeDisabledExposedStreamRemainsObservable)
+{
+  TestDemux demux;
+  demux.AddExposedStream(0);
+  demux.ConfigureProgram(0, true);
+  demux.EnableStream(0, false);
+  demux.m_pFormatContext->streams[0]->codecpar->codec_id = AV_CODEC_ID_HEVC;
+
+  EXPECT_TRUE(demux.ObserveProgramChange());
+}
+
+TEST(TestDVDDemuxFFmpegStreamControl, RetainedRuntimeIntentAbsentStreamIsNotProgramChange)
+{
+  TestDemux demux;
+  demux.AddExposedStream(0);
+  demux.ConfigureProgram(0, true);
+  demux.EnableStream(0, false);
+  demux.RebuildExposed({});
+
+  EXPECT_TRUE(demux.IsRuntimeDisabled(0));
+  EXPECT_EQ(demux.CurrentStream(0), nullptr);
+  EXPECT_EQ(demux.m_pFormatContext->streams[0]->discard, AVDISCARD_ALL);
+  EXPECT_FALSE(demux.ObserveProgramChange());
+}
+
+TEST(TestDVDDemuxFFmpegStreamControl, StructuralDiscardRemainsSkippedByObservation)
+{
+  TestDemux demux;
+  avformat_new_stream(demux.m_pFormatContext, nullptr);
+  demux.ConfigureProgram(0, false);
+  demux.m_pFormatContext->streams[0]->discard = AVDISCARD_ALL;
+
+  EXPECT_FALSE(demux.ObserveProgramChange());
 }

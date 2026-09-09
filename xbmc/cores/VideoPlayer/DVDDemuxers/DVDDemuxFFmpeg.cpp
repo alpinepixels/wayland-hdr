@@ -1709,6 +1709,30 @@ void CDVDDemuxFFmpeg::CreateStreams(unsigned int program)
     for (unsigned int i = 0; i < m_pFormatContext->nb_streams; i++)
       addStreamKeepingChanges(static_cast<int>(i));
   }
+
+  ReapplyStreamDiscardPolicy();
+}
+
+void CDVDDemuxFFmpeg::ReapplyStreamDiscardPolicy()
+{
+  if (!m_pFormatContext)
+    return;
+
+  const AVDiscard playbackDiscard = ResolveCurrentPlaybackDiscard();
+  for (unsigned int i = 0; i < m_pFormatContext->nb_streams; ++i)
+  {
+    AVStream* stream = m_pFormatContext->streams[i];
+    if (!stream)
+      continue;
+
+    const int id = static_cast<int>(i);
+    if (m_runtimeDisabledStreams.contains(id))
+      stream->discard = AVDISCARD_ALL;
+    else if (const CDemuxStream* exposed = GetStream(id); exposed && !exposed->disabled)
+      stream->discard = playbackDiscard;
+    else
+      stream->discard = AVDISCARD_ALL;
+  }
 }
 
 void CDVDDemuxFFmpeg::DisposeStreams()
@@ -2345,9 +2369,13 @@ bool CDVDDemuxFFmpeg::IsProgramChange()
   for (unsigned int i = 0; i < m_pFormatContext->programs[m_program]->nb_stream_indexes; i++)
   {
     int idx = m_pFormatContext->programs[m_program]->stream_index[i];
-    if (m_pFormatContext->streams[idx]->discard >= AVDISCARD_ALL)
-      continue;
     CDemuxStream* stream = GetStream(idx);
+    if (m_pFormatContext->streams[idx]->discard >= AVDISCARD_ALL)
+    {
+      const bool runtimeDisabledExposed = m_runtimeDisabledStreams.contains(idx) && stream != nullptr;
+      if (!runtimeDisabledExposed)
+        continue;
+    }
     if (!stream)
       return true;
     if (m_pFormatContext->streams[idx]->codecpar->codec_id != stream->codec)

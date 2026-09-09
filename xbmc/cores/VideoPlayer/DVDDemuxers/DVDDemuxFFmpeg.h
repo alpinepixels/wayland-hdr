@@ -151,6 +151,7 @@ protected:
 
   AVDiscard ResolveCurrentPlaybackDiscard() const;
   AVStream* GetRuntimeControlStream(int id, CDemuxStream*& stream) const;
+  void ReapplyStreamDiscardPolicy();
 
   CCriticalSection m_critSection;
   std::map<int, CDemuxStream*> m_streams;
