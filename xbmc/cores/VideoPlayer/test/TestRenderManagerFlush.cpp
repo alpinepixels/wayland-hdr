@@ -14,6 +14,7 @@
 #include "cores/VideoPlayer/VideoRenderers/RendererFallbackPolicy.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderManager.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderFactory.h"
+#include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboCompletion.h"
 #include "messaging/ApplicationMessenger.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderFlushTransaction.h"
 #include "windowing/WinSystem.h"
@@ -35,6 +36,17 @@ namespace
 std::function<void()> g_a3bPostQueryCapabilityObserver;
 std::function<void()> g_a3bPostQueryRendererDestructionObserver;
 } // unnamed namespace
+
+TEST(TestRenderManagerFlush, PendingCompletionClassificationAddsNoReleaseEvidence)
+{
+  RendererFlushResult result;
+  result.backendError = KODI::VIDEO::LIBPLACEBO::IsRendererCompletionBackendFailure(
+      KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus::PENDING);
+
+  EXPECT_FALSE(result.backendError);
+  EXPECT_FALSE(result.gpuIdle);
+  EXPECT_TRUE(result.slots.empty());
+}
 
 
 class CTestRenderMsg final : public IRenderMsg
@@ -182,6 +194,28 @@ public:
   {
     submittedColorOutput = output;
     return colorOutputStatus;
+  }
+  KODI::VIDEO::PresentationTargetRealizationParticipantObservation
+  GetPresentationTargetRealizationObservation() const override
+  {
+    return presentationTargetParticipantObservation;
+  }
+  std::optional<KODI::VIDEO::PresentationTargetRealizationBinding>
+  GetPresentationTargetRealizationBinding() const override
+  {
+    return presentationTargetBinding;
+  }
+  KODI::VIDEO::DisplacedPresentationTargetRealizationRetirementResult
+  RetirePresentationTargetRealizationForReplacement(
+      const KODI::VIDEO::PresentationTargetGeneration& targetGeneration,
+      const KODI::VIDEO::PresentationTargetIdentity& targetIdentity) override
+  {
+    ++presentationTargetReplacementRetirementCalls;
+    replacementRetirementTargetGeneration = targetGeneration;
+    replacementRetirementTargetIdentity = targetIdentity;
+    if (presentationTargetReplacementRetirementObserver)
+      presentationTargetReplacementRetirementObserver();
+    return presentationTargetReplacementRetirementResult;
   }
 
   RendererRetirementNotificationStatus retirementNotificationStatus{
@@ -347,6 +381,16 @@ public:
   std::optional<KODI::VIDEO::VideoOutputColorState> submittedColorOutput;
   KODI::VIDEO::ColorOutputSignalSubmissionStatus colorOutputStatus{
       KODI::VIDEO::ColorOutputSignalSubmissionStatus::ACCEPTED};
+  KODI::VIDEO::PresentationTargetRealizationParticipantObservation
+      presentationTargetParticipantObservation;
+  std::optional<KODI::VIDEO::PresentationTargetRealizationBinding>
+      presentationTargetBinding;
+  KODI::VIDEO::DisplacedPresentationTargetRealizationRetirementResult
+      presentationTargetReplacementRetirementResult;
+  size_t presentationTargetReplacementRetirementCalls{};
+  KODI::VIDEO::PresentationTargetGeneration replacementRetirementTargetGeneration;
+  KODI::VIDEO::PresentationTargetIdentity replacementRetirementTargetIdentity;
+  std::function<void()> presentationTargetReplacementRetirementObserver;
   uint64_t qualifiedExecutionRendererGeneration{1};
   bool qualifiedExecutionExact{true};
   bool qualifiedExecutionFallback{true};
@@ -406,6 +450,37 @@ public:
 
   CScopedA3bPostQueryRendererFactory& operator=(
       const CScopedA3bPostQueryRendererFactory&) = delete;
+};
+
+size_t g_replacementFactoryCalls;
+CTestSubmissionRenderer* g_replacementCandidate;
+
+CBaseRenderer* CreateReplacementRenderer(CVideoBuffer*)
+{
+  ++g_replacementFactoryCalls;
+  g_replacementCandidate = new CTestSubmissionRenderer(
+      RendererSubmissionStatus::ACCEPTED, RendererSubmissionCapacity::AVAILABLE);
+  return g_replacementCandidate;
+}
+
+class CScopedReplacementRendererFactory
+{
+public:
+  CScopedReplacementRendererFactory()
+  {
+    g_replacementFactoryCalls = 0;
+    g_replacementCandidate = nullptr;
+    VIDEOPLAYER::CRendererFactory::ClearRenderer();
+    VIDEOPLAYER::CRendererFactory::RegisterRenderer("default", CreateReplacementRenderer);
+    VIDEOPLAYER::CRendererFactory::RegisterRenderer("standalone-libplacebo",
+                                                    CreateReplacementRenderer);
+  }
+
+  ~CScopedReplacementRendererFactory()
+  {
+    VIDEOPLAYER::CRendererFactory::ClearRenderer();
+    g_replacementCandidate = nullptr;
+  }
 };
 } // unnamed namespace
 
@@ -2342,6 +2417,7 @@ public:
     return static_cast<int>(CRenderManager::PRESENT_IDLE);
   }
 
+
   static int PresentReadyStep()
   {
     return static_cast<int>(CRenderManager::PRESENT_READY);
@@ -2452,6 +2528,45 @@ public:
     return *generation;
   }
 
+  static KODI::VIDEO::PresentationTargetGeneration ActivateTarget(
+      CRenderManager& manager, const KODI::VIDEO::PresentationTargetIdentity& identity)
+  {
+    std::unique_lock lock(manager.m_presentlock);
+    const auto generation = manager.m_presentationTargetCoordinator.BeginPreparing(identity);
+    EXPECT_TRUE(generation);
+    EXPECT_EQ(manager.m_presentationTargetCoordinator.Activate(*generation),
+              KODI::VIDEO::PresentationTargetCoordinatorResult::ACCEPTED);
+    return *generation;
+  }
+
+  static void AddTargetRealizationProvenance(
+      CRenderManager& manager,
+      const KODI::VIDEO::PresentationTargetRealizationParticipantProvenance& provenance)
+  {
+    std::unique_lock lock(manager.m_presentlock);
+    manager.m_presentationTargetRealizationProvenance.push_back(provenance);
+  }
+
+  static void AddDisplacedTargetTerminality(
+      CRenderManager& manager,
+      const KODI::VIDEO::DisplacedPresentationTargetRealizationTerminality& terminality)
+  {
+    std::unique_lock lock(manager.m_presentlock);
+    manager.m_displacedPresentationTargetTerminalities.push_back(terminality);
+  }
+
+  static size_t TargetRealizationProvenanceCount(const CRenderManager& manager)
+  {
+    std::unique_lock lock(manager.m_presentlock);
+    return manager.m_presentationTargetRealizationProvenance.size();
+  }
+
+  static size_t DisplacedTargetTerminalityCount(const CRenderManager& manager)
+  {
+    std::unique_lock lock(manager.m_presentlock);
+    return manager.m_displacedPresentationTargetTerminalities.size();
+  }
+
   static void ApplyPresentationTargetRetirementProgress(CRenderManager& manager)
   {
     manager.ApplyPresentationTargetRetirementProgress();
@@ -2459,6 +2574,34 @@ public:
 
 
 };
+
+KODI::VIDEO::PresentationTargetRealizationBinding TargetRealizationBinding(
+    const KODI::VIDEO::PresentationTargetGeneration& generation,
+    const KODI::VIDEO::PresentationTargetIdentity& identity)
+{
+  return {generation, identity,
+          {{KODI::RENDERING::GraphicsBackendType::OPENGL,
+            KODI::RENDERING::GraphicsPhysicalDeviceIdentity{7}, 13},
+           29}};
+}
+
+KODI::VIDEO::PresentationTargetRealizationParticipantObservation TargetParticipant(
+    const KODI::VIDEO::PresentationTargetRealizationBinding& binding,
+    KODI::VIDEO::PresentationTargetRealizationLifecycle lifecycle,
+    bool includeRetirement)
+{
+  KODI::VIDEO::PresentationTargetRealizationParticipantObservation participant;
+  participant.participation =
+      KODI::VIDEO::PresentationTargetRealizationParticipation::PARTICIPATING;
+  participant.realization = {binding, lifecycle,
+                             lifecycle == KODI::VIDEO::PresentationTargetRealizationLifecycle::READY};
+  if (includeRetirement)
+  {
+    participant.retirement = {binding.targetGeneration, binding.targetIdentity,
+                              {{binding, lifecycle, false}}};
+  }
+  return participant;
+}
 
 TEST(TestRenderManagerPresentationTargetRetirementEvidence,
      ExactRetiringTargetCollectsWithoutLifecycleMutation)
@@ -2512,6 +2655,196 @@ TEST(TestRenderManagerPresentationTargetRetirementApplication,
   ASSERT_TRUE(snapshot.terminal);
   EXPECT_EQ(snapshot.terminal->generation, generation);
   EXPECT_EQ(snapshot.terminal->identity, identity);
+}
+
+TEST(TestRenderManagerPresentationTargetRetirementEvidence,
+     DisplacedTerminalityDoesNotShortCircuitLiveNonterminalRealization)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestSubmissionRenderer renderer(RendererSubmissionStatus::ACCEPTED,
+                                   RendererSubmissionCapacity::AVAILABLE);
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer));
+
+  const auto identity = CTestRenderManagerFlushAccess::Target();
+  const auto generation = CTestRenderManagerFlushAccess::RetireTarget(manager, identity);
+  const auto currentGeneration =
+      CTestRenderManagerFlushAccess::RendererExecutionGeneration(manager);
+  const auto binding = TargetRealizationBinding(generation, identity);
+  renderer.presentationTargetParticipantObservation = TargetParticipant(
+      binding, KODI::VIDEO::PresentationTargetRealizationLifecycle::RETIRING, true);
+  renderer.presentationTargetBinding = binding;
+
+  CTestRenderManagerFlushAccess::AddTargetRealizationProvenance(
+      manager, {generation, identity, 71});
+  CTestRenderManagerFlushAccess::AddDisplacedTargetTerminality(
+      manager, {generation, identity, 71});
+  CTestRenderManagerFlushAccess::AddTargetRealizationProvenance(
+      manager, {generation, identity, currentGeneration});
+
+  const auto evidence = manager.ObservePresentationTargetRetirementEvidence(generation, identity);
+  ASSERT_TRUE(evidence);
+  EXPECT_EQ(evidence->realization,
+            KODI::VIDEO::PresentationTargetRetirementEvidenceState::OUTSTANDING);
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr));
+}
+
+TEST(TestRenderManagerPresentationTargetRetirementEvidence,
+     DisplacedTerminalityCompletesWhenLiveSuccessorNeverRealizedTarget)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestSubmissionRenderer renderer(RendererSubmissionStatus::ACCEPTED,
+                                   RendererSubmissionCapacity::AVAILABLE);
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer));
+
+  const auto identity = CTestRenderManagerFlushAccess::Target();
+  const auto generation = CTestRenderManagerFlushAccess::RetireTarget(manager, identity);
+  auto successorIdentity = identity;
+  successorIdentity.drawable = KODI::WINDOWING::PresentationDrawableGeneration{20};
+  const auto successorBinding = TargetRealizationBinding({generation.value + 1}, successorIdentity);
+  renderer.presentationTargetParticipantObservation = TargetParticipant(
+      successorBinding, KODI::VIDEO::PresentationTargetRealizationLifecycle::READY, false);
+  renderer.presentationTargetBinding = successorBinding;
+
+  CTestRenderManagerFlushAccess::AddTargetRealizationProvenance(
+      manager, {generation, identity, 71});
+  CTestRenderManagerFlushAccess::AddDisplacedTargetTerminality(
+      manager, {generation, identity, 71});
+
+  const auto evidence = manager.ObservePresentationTargetRetirementEvidence(generation, identity);
+  ASSERT_TRUE(evidence);
+  EXPECT_EQ(evidence->realization,
+            KODI::VIDEO::PresentationTargetRetirementEvidenceState::COMPLETE);
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr));
+}
+
+TEST(TestRenderManagerPresentationTargetRetirementEvidence,
+     EveryDisplacedRendererGenerationRequiresItsOwnTerminalFact)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  const auto identity = CTestRenderManagerFlushAccess::Target();
+  const auto generation = CTestRenderManagerFlushAccess::RetireTarget(manager, identity);
+
+  CTestRenderManagerFlushAccess::AddTargetRealizationProvenance(
+      manager, {generation, identity, 71});
+  CTestRenderManagerFlushAccess::AddTargetRealizationProvenance(
+      manager, {generation, identity, 72});
+  CTestRenderManagerFlushAccess::AddDisplacedTargetTerminality(
+      manager, {generation, identity, 71});
+  EXPECT_FALSE(manager.ObservePresentationTargetRetirementEvidence(generation, identity));
+
+  CTestRenderManagerFlushAccess::AddDisplacedTargetTerminality(
+      manager, {generation, identity, 72});
+  const auto evidence = manager.ObservePresentationTargetRetirementEvidence(generation, identity);
+  ASSERT_TRUE(evidence);
+  EXPECT_EQ(evidence->realization,
+            KODI::VIDEO::PresentationTargetRetirementEvidenceState::COMPLETE);
+}
+
+TEST(TestRenderManagerPresentationTargetRetirementApplication,
+     TerminalizationCleansExactDisplacedFactsOnlyAfterMarkTerminal)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  const auto identity = CTestRenderManagerFlushAccess::Target();
+  const auto generation = CTestRenderManagerFlushAccess::RetireTarget(manager, identity);
+
+  CTestRenderManagerFlushAccess::AddTargetRealizationProvenance(
+      manager, {generation, identity, 71});
+  CTestRenderManagerFlushAccess::AddDisplacedTargetTerminality(
+      manager, {generation, identity, 71});
+  CTestRenderManagerFlushAccess::ApplyPresentationTargetRetirementProgress(manager);
+
+  EXPECT_EQ(CTestRenderManagerFlushAccess::TargetRealizationProvenanceCount(manager), 0U);
+  EXPECT_EQ(CTestRenderManagerFlushAccess::DisplacedTargetTerminalityCount(manager), 0U);
+}
+
+TEST(TestRenderManagerConfigure,
+     ActiveDisplacedBindingIsTerminalizedBeforeReplacementRendererIsConstructed)
+{
+  CDVDClock clock;
+  CTestRenderMsg renderMsg;
+  CRenderManager manager(clock, &renderMsg);
+  CServiceBroker::GetAppMessenger()->SetProcessThread(std::this_thread::get_id());
+  VideoPicture picture;
+  CTestRenderManagerFlushAccess::PrepareRenderThreadConfigurationForTest(
+      manager, picture, 24.0F, 0, 3);
+
+  CScopedReplacementRendererFactory factory;
+  bool oldDestroyed{};
+  auto* old = new CTestSubmissionRenderer(RendererSubmissionStatus::ACCEPTED,
+                                          RendererSubmissionCapacity::AVAILABLE);
+  old->destructionObserver = [&] { oldDestroyed = true; };
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, old));
+
+  const auto identity = CTestRenderManagerFlushAccess::Target();
+  const auto generation = CTestRenderManagerFlushAccess::ActivateTarget(manager, identity);
+  const auto binding = TargetRealizationBinding(generation, identity);
+  old->presentationTargetBinding = binding;
+  size_t retirementCalls{};
+  KODI::VIDEO::PresentationTargetGeneration retiredGeneration;
+  KODI::VIDEO::PresentationTargetIdentity retiredIdentity;
+  old->presentationTargetReplacementRetirementObserver = [&]
+  {
+    ++retirementCalls;
+    retiredGeneration = old->replacementRetirementTargetGeneration;
+    retiredIdentity = old->replacementRetirementTargetIdentity;
+  };
+  old->presentationTargetReplacementRetirementResult =
+      KODI::VIDEO::DisplacedPresentationTargetRealizationRetirementResult{
+      KODI::VIDEO::DisplacedPresentationTargetRealizationTerminalityStatus::TERMINAL,
+      KODI::VIDEO::DisplacedPresentationTargetRealizationTerminality{
+          generation, identity, CTestRenderManagerFlushAccess::RendererExecutionGeneration(manager)}};
+
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::RunRenderThreadConfigure(manager));
+  EXPECT_EQ(retirementCalls, 1U);
+  EXPECT_EQ(retiredGeneration, generation);
+  EXPECT_EQ(retiredIdentity, identity);
+  EXPECT_TRUE(oldDestroyed);
+  EXPECT_EQ(g_replacementFactoryCalls, 1U);
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::UsesRenderer(manager, g_replacementCandidate));
+
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr));
+  delete g_replacementCandidate;
+}
+
+TEST(TestRenderManagerConfigure,
+     NonterminalDisplacedBindingDefersReplacementWithoutConstructingSuccessor)
+{
+  CDVDClock clock;
+  CTestRenderMsg renderMsg;
+  CRenderManager manager(clock, &renderMsg);
+  CServiceBroker::GetAppMessenger()->SetProcessThread(std::this_thread::get_id());
+  VideoPicture picture;
+  CTestRenderManagerFlushAccess::PrepareRenderThreadConfigurationForTest(
+      manager, picture, 24.0F, 0, 3);
+
+  CScopedReplacementRendererFactory factory;
+  bool oldDestroyed{};
+  auto* old = new CTestSubmissionRenderer(RendererSubmissionStatus::ACCEPTED,
+                                          RendererSubmissionCapacity::AVAILABLE);
+  old->destructionObserver = [&] { oldDestroyed = true; };
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, old));
+
+  const auto identity = CTestRenderManagerFlushAccess::Target();
+  const auto generation = CTestRenderManagerFlushAccess::ActivateTarget(manager, identity);
+  old->presentationTargetBinding = TargetRealizationBinding(generation, identity);
+  old->presentationTargetReplacementRetirementResult =
+      KODI::VIDEO::DisplacedPresentationTargetRealizationRetirementResult{
+      KODI::VIDEO::DisplacedPresentationTargetRealizationTerminalityStatus::RETRY_LATER,
+      std::nullopt};
+
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::RunRenderThreadConfigure(manager));
+  EXPECT_EQ(old->presentationTargetReplacementRetirementCalls, 1U);
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::UsesRenderer(manager, old));
+  EXPECT_FALSE(oldDestroyed);
+  EXPECT_EQ(g_replacementFactoryCalls, 0U);
+  EXPECT_EQ(CTestRenderManagerFlushAccess::DisplacedTargetTerminalityCount(manager), 0U);
+
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr));
+  delete old;
 }
 
 TEST(TestRenderManagerPresentationFrame, PreservesExactPictureFactsIndependently)
@@ -13056,7 +13389,7 @@ TEST(TestRenderManagerAuthorityFanout,
 }
 
 TEST(TestRenderManagerAuthorityFanout,
-     AdmissionAndCurrentResultsAreGenerationExact)
+     CurrentResultsAreGenerationExactForTimelineInvalidationFlush)
 {
   {
     CDVDClock clock;
@@ -13081,9 +13414,7 @@ TEST(TestRenderManagerAuthorityFanout,
             *execution,
             AuthorityTarget::ADMISSION_SUBMISSION);
     ASSERT_NE(admission, nullptr);
-    EXPECT_EQ(
-        admission->outcome,
-        AuthorityOutcome::LOGICAL_AUTHORITY_REVOKED);
+    EXPECT_EQ(admission->outcome, AuthorityOutcome::LOGICAL_AUTHORITY_REVOKED);
   }
 
   {
@@ -13351,6 +13682,32 @@ TEST(TestRenderManagerAuthorityFanout,
 }
 
 TEST(TestRenderManagerAuthorityFanout,
+     TimelineInvalidationRendererFlushUsesTimelineInvalidationAuthorityExactlyOnce)
+{
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+  static_cast<void>(CTestRenderManagerFlushAccess::PublishColorSnapshots(manager, {}));
+
+  const auto facts = CTestRenderManagerFlushAccess::PrepareRendererFlush(
+      manager, RenderFlushReason::TIMELINE_INVALIDATION);
+  ASSERT_TRUE(facts);
+
+  using Event = KODI::VIDEO::VideoAuthorityRevocationEvent;
+  using Scope = KODI::VIDEO::VideoAuthorityRevocationScope;
+  EXPECT_EQ(facts->event, Event::TIMELINE_INVALIDATION);
+  EXPECT_TRUE(KODI::VIDEO::HasVideoAuthorityRevocationScopes(
+      facts->scopes, Scope::PRESENTATION | Scope::CURRENT_OUTPUT |
+                         Scope::OUTPUT_SHADOW | Scope::PLATFORM_PREPARATION));
+  EXPECT_EQ(facts->retirementReason,
+            RendererRetirementReason::TIMELINE_INVALIDATION);
+  EXPECT_FALSE(facts->policyInputResult);
+  EXPECT_EQ(CTestRenderManagerFlushAccess::PolicyInputAuthorityState(manager),
+            KODI::VIDEO::VideoColorPolicySnapshotAuthorityState::CURRENT);
+}
+
+TEST(TestRenderManagerAuthorityFanout,
      OutputAdapterChangePreservesNewPreparation)
 {
   CDVDClock clock;
@@ -13598,7 +13955,7 @@ TEST(TestRenderManagerOutputPreparation,
 
   // Establish the required prior exact FS8/render record. Deliberately do NOT
   // publish OutputPreparation / EGL surface evidence here. PA3 requires the
-  // backend's QualifiedNativePresentationObservation to be the physical proof.
+  // backend's QualifiedNativePresentationSubmissionObservation to be the physical proof.
   VideoRuntimeQualificationEvidence evidence;
   evidence.event = "render-success";
   evidence.outcome = VideoRuntimeQualificationOutcome::PASS;
@@ -13611,7 +13968,7 @@ TEST(TestRenderManagerOutputPreparation,
       CTestRenderManagerFlushAccess::RuntimeQualificationRecords(manager).size();
   ASSERT_NE(before, 0U);
 
-  const QualifiedNativePresentationObservation nativePresentation{
+  const QualifiedNativePresentationSubmissionObservation nativePresentation{
       71,
       presentation.identity,
       presentation.handle,
@@ -13620,7 +13977,7 @@ TEST(TestRenderManagerOutputPreparation,
 
   ASSERT_TRUE(nativePresentation.IsValid());
 
-  manager.ObserveQualifiedNativePresentation(nativePresentation);
+  manager.ObserveQualifiedNativePresentationSubmission(nativePresentation);
 
   const auto& accepted =
       CTestRenderManagerFlushAccess::RuntimeQualificationRecords(manager);
@@ -13649,7 +14006,7 @@ TEST(TestRenderManagerOutputPreparation,
   ASSERT_TRUE(mismatchedCommand.IsValid());
 
   const auto acceptedCount = accepted.size();
-  manager.ObserveQualifiedNativePresentation(mismatchedCommand);
+  manager.ObserveQualifiedNativePresentationSubmission(mismatchedCommand);
 
   EXPECT_EQ(
       CTestRenderManagerFlushAccess::RuntimeQualificationRecords(manager).size(),

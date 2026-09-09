@@ -382,7 +382,7 @@ TEST(TestPresentationTargetCoordinator, UnknownAndUnavailableCloseOrCancelFailCl
   EXPECT_EQ(coordinator.Snapshot().terminal->generation, preparing);
 }
 
-TEST(TestPresentationTargetCoordinator, UnknownCurrentnessClosesActiveUse)
+TEST(TestPresentationTargetCoordinator, UnknownCurrentnessReopensExactActiveUse)
 {
   PresentationTargetCoordinator coordinator;
   ASSERT_EQ(coordinator.ReconcileCandidate(Candidate(Identity())),
@@ -396,7 +396,11 @@ TEST(TestPresentationTargetCoordinator, UnknownCurrentnessClosesActiveUse)
   EXPECT_FALSE(RequireActive(coordinator).AdmitsNewUse());
   EXPECT_EQ(coordinator.ReconcileCandidate(Candidate(Identity())),
             PresentationTargetCoordinatorResult::ACCEPTED);
-  EXPECT_NE(RequirePreparing(coordinator).generation, generation);
+  EXPECT_TRUE(RequireActive(coordinator).AdmitsNewUse());
+  EXPECT_EQ(RequireActive(coordinator).generation, generation);
+  EXPECT_EQ(RequireActive(coordinator).identity, Identity());
+  EXPECT_FALSE(coordinator.Snapshot().preparing);
+  EXPECT_FALSE(coordinator.Snapshot().retiring);
 }
 
 TEST(TestPresentationTargetCoordinator, SuccessorActivationIsExactAndFailureAtomic)

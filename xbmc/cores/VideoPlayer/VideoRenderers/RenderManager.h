@@ -361,8 +361,8 @@ public:
   [[nodiscard]] KODI::VIDEO::VideoPresentationInfo GetVideoPresentationInfo() const;
   void PublishVideoRuntimeQualification(
       const KODI::VIDEO::VideoRuntimeQualificationEvidence& evidence);
-  void ObserveQualifiedNativePresentation(
-      const KODI::VIDEO::QualifiedNativePresentationObservation& presentation);
+  void ObserveQualifiedNativePresentationSubmission(
+      const KODI::VIDEO::QualifiedNativePresentationSubmissionObservation& presentation);
 
   int GetSkippedFrames() { return m_QueueSkip; }
 
@@ -647,6 +647,14 @@ protected:
   // Owned only under m_rendererLifecycleMutex. Unlike the policy capability
   // generation, this identifies the active renderer instance lifetime.
   uint64_t m_rendererExecutionGeneration{0};
+  // Exact positive terminality published by a displaced renderer before its
+  // object is destroyed. Access is protected by m_presentlock.
+  std::vector<KODI::VIDEO::DisplacedPresentationTargetRealizationTerminality>
+      m_displacedPresentationTargetTerminalities;
+  // Every exact renderer execution lifetime observed binding a target. These
+  // bounded records let retirement combine displaced and live realizations.
+  std::vector<KODI::VIDEO::PresentationTargetRealizationParticipantProvenance>
+      m_presentationTargetRealizationProvenance;
   std::atomic_int m_activeRenderMethod = RENDER_METHOD_AUTO;
   // Published only after a configured renderer has accepted its execution
   // generation. Virtual capability calls that build it occur while the
@@ -1314,6 +1322,9 @@ protected:
       const RendererFrameRealizationResult& result);
   void StageQualifiedVideoDraw(const RendererFrameRealizationResult& result,
                                const PresentationFrame& frame);
+  void RetirePastAfterExactCurrentPresentationDrawLocked(
+      const PresentationFrame& current,
+      const RendererPresentationDrawObservation& draw);
   bool CancelSubmission(const PresentationFrame& frame);
   std::optional<PresentationReservation> ReservePresentationLocked(
       const VideoPictureIdentity& identity);

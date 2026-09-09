@@ -78,6 +78,13 @@ PresentationTargetCoordinatorResult PresentationTargetCoordinator::ReconcileCand
   if (!candidate.IsStructurallyValid())
     return PresentationTargetCoordinatorResult::INVALID_IDENTITY;
 
+  if (m_active && m_active->lifecycle == PresentationTargetLifecycle::ACTIVE &&
+      m_active->identity == *candidate.identity)
+  {
+    m_active->useAdmission = PresentationTargetUseAdmission::OPEN;
+    return PresentationTargetCoordinatorResult::ACCEPTED;
+  }
+
   if (m_preparing)
   {
     if (m_preparing->identity == *candidate.identity)
@@ -86,9 +93,6 @@ PresentationTargetCoordinatorResult PresentationTargetCoordinator::ReconcileCand
     const auto staleGeneration = m_preparing->generation;
     (void)MarkTerminal(staleGeneration);
   }
-
-  if (m_active && m_active->identity == *candidate.identity && m_active->AdmitsNewUse())
-    return PresentationTargetCoordinatorResult::ACCEPTED;
 
   return BeginPreparing(*candidate.identity)
              ? PresentationTargetCoordinatorResult::ACCEPTED

@@ -18,6 +18,7 @@
 #include "RenderFactory.h"
 #include "RenderFlags.h"
 #include "PresentationCadenceTrace.h"
+#include "cores/VideoPlayer/VideoRenderers/LibPlacebo/RendererLibplacebo.h"
 #include "ServiceBroker.h"
 #include "application/Application.h"
 #include "cores/VideoPlayer/Interface/TimingConstants.h"
@@ -43,6 +44,14 @@
 #include <mutex>
 #include <stdexcept>
 #include <typeinfo>
+
+namespace
+{
+bool UsesQualifiedPresentationDrawContract(const CBaseRenderer* renderer)
+{
+  return dynamic_cast<const CRendererLibplacebo*>(renderer) != nullptr;
+}
+} // unnamed namespace
 #include <vector>
 #include <cstdlib>
 
@@ -327,6 +336,16 @@ struct LivePresentationOutputObservation
       KODI::VIDEO::PresentationTargetReadiness::UNKNOWN};
   uint64_t mailboxGeneration{0};
   uint64_t qualificationGeneration{0};
+
+  // G6 R2 runtime diagnostics only. These facts are observations of the
+  // existing shadow coordinator and must never participate in authorization,
+  // lifecycle, retry, generation or ownership decisions.
+  bool shadowPending{false};
+  int shadowPendingState{-1};
+  bool shadowPendingContractsMatch{false};
+  bool shadowActive{false};
+  bool shadowActiveDrawable{false};
+  bool shadowActiveContractsMatch{false};
 };
 
 LivePresentationOutputObservation ObserveLivePresentationOutput(
@@ -335,35 +354,56 @@ LivePresentationOutputObservation ObserveLivePresentationOutput(
     KODI::VIDEO::VideoOutputShadowObserver& observer)
 {
   LivePresentationOutputObservation result;
-  std::unique_lock lock(shadowMutex);
-  auto command = mailbox.LatestCommand();
-  if (!command)
-    command = observer.CurrentCommand();
-  if (!command || !command->preparation || !command->IsTransportValid())
-    return result;
-
-  result.mailboxGeneration = command->mailboxGeneration;
-  result.qualificationGeneration = command->qualificationGeneration;
-  result.build = KODI::VIDEO::BuildVideoOutputContracts(command->policy, *command->preparation);
-  if (!result.build->IsValid())
-    return result;
-
-  const auto& coordinator = observer.Coordinator();
-  const auto& pending = coordinator.GetPending();
-  const auto& active = coordinator.GetActive();
-  if (pending && HasSameVideoOutputContracts(pending->contracts, result.build->contracts))
+  std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommand> command;
   {
-    result.correlated = true;
-    result.readiness = pending->state == KODI::VIDEO::PendingOutputState::READY
-                           ? KODI::VIDEO::PresentationTargetReadiness::READY
-                           : KODI::VIDEO::PresentationTargetReadiness::NOT_READY;
-    return result;
+    std::unique_lock lock(shadowMutex);
+    command = mailbox.LatestCommand();
+    if (!command)
+      command = observer.CurrentCommand();
+    if (!command || !command->preparation || !command->IsTransportValid())
+      return result;
+
+    result.mailboxGeneration = command->mailboxGeneration;
+    result.qualificationGeneration = command->qualificationGeneration;
+    result.build =
+        KODI::VIDEO::BuildVideoOutputContracts(command->policy, *command->preparation);
+    if (!result.build->IsValid())
+      return result;
+
+    const auto& coordinator = observer.Coordinator();
+    const auto& pending = coordinator.GetPending();
+    const auto& active = coordinator.GetActive();
+
+    result.shadowPending = pending.has_value();
+    result.shadowPendingState = pending ? static_cast<int>(pending->state) : -1;
+    result.shadowPendingContractsMatch =
+        pending && HasSameVideoOutputContracts(pending->contracts, result.build->contracts);
+    result.shadowActive = active.has_value();
+    result.shadowActiveDrawable = active && active->IsDrawable();
+    result.shadowActiveContractsMatch =
+        active && HasSameVideoOutputContracts(active->contracts, result.build->contracts);
+
+    result.correlated = result.shadowPendingContractsMatch ||
+                        (result.shadowActiveContractsMatch && result.shadowActiveDrawable);
   }
-  if (active && HasSameVideoOutputContracts(active->contracts, result.build->contracts) &&
-      active->IsDrawable())
+
+  if (!result.correlated)
+    return result;
+
+  if (const auto* winSystem = CServiceBroker::GetWinSystem())
   {
-    result.correlated = true;
-    result.readiness = KODI::VIDEO::PresentationTargetReadiness::READY;
+    switch (winSystem->ObserveQualifiedOutputPresentationReadiness(*command))
+    {
+      case KODI::VIDEO::QualifiedOutputPresentationReadiness::READY:
+        result.readiness = KODI::VIDEO::PresentationTargetReadiness::READY;
+        break;
+      case KODI::VIDEO::QualifiedOutputPresentationReadiness::NOT_READY:
+        result.readiness = KODI::VIDEO::PresentationTargetReadiness::NOT_READY;
+        break;
+      case KODI::VIDEO::QualifiedOutputPresentationReadiness::UNKNOWN:
+        result.readiness = KODI::VIDEO::PresentationTargetReadiness::UNKNOWN;
+        break;
+    }
   }
   return result;
 }
@@ -982,19 +1022,19 @@ void CRenderManager::PublishVideoRuntimeQualification(
   ObserveVideoRuntimeQualification(GetVideoPresentationInfo(), std::move(scopedEvidence));
 }
 
-void CRenderManager::ObserveQualifiedNativePresentation(
-    const KODI::VIDEO::QualifiedNativePresentationObservation& nativePresentation)
+void CRenderManager::ObserveQualifiedNativePresentationSubmission(
+    const KODI::VIDEO::QualifiedNativePresentationSubmissionObservation& nativePresentation)
 {
   CLog::LogF(
       LOGDEBUG,
-      "FS8W edge=COMMIT_RECEIVE generation={} identity={}:{}:{} handle={} renderer={}",
+      "FS8W edge=SUBMISSION_RECEIVE generation={} identity={}:{}:{} handle={} renderer={}",
       nativePresentation.publicationGeneration, nativePresentation.identity.epoch,
       nativePresentation.identity.sequence, nativePresentation.identity.timelineGeneration,
       nativePresentation.handle.ToString(), nativePresentation.rendererExecutionGeneration);
 
   const auto reject = [&](const char* reason)
   {
-    CLog::LogF(LOGDEBUG, "FS8W edge=COMMIT_RECEIVE result=REJECT reason={}", reason);
+    CLog::LogF(LOGDEBUG, "FS8W edge=SUBMISSION_RECEIVE result=REJECT reason={}", reason);
   };
 
   if (!nativePresentation.IsValid())
@@ -1088,7 +1128,7 @@ void CRenderManager::ObserveQualifiedNativePresentation(
 
   ObserveVideoRuntimeQualification(presentation, std::move(evidence));
 
-  CLog::LogF(LOGDEBUG, "FS8W edge=COMMIT_ACCEPT generation={}",
+  CLog::LogF(LOGDEBUG, "FS8W edge=SUBMISSION_ACCEPT generation={}",
              nativePresentation.publicationGeneration);
 }
 
@@ -1486,6 +1526,8 @@ void CRenderManager::PublishOutputPreparationProducerSnapshotsAfterRender(
   std::optional<AuthorityRevocationSnapshot> revocation;
   std::optional<OutputImageDescriptionPreparationCommand> preparationCommand;
   std::optional<OutputSurfacePreparationPublication> acceptedSurface;
+  std::optional<CurrentOutputAuthorizationCommand> successor;
+  bool outputAdapterTupleAdvanced{false};
 
   {
     // One lock makes the copied S/T/G batch exact against one current
@@ -1515,6 +1557,7 @@ void CRenderManager::PublishOutputPreparationProducerSnapshotsAfterRender(
 
     bool anyAccepted{false};
     bool requiresOutputTupleRequalification{false};
+    const auto previousOutputAdapterPreparation = m_outputAdapterPreparation;
     const uint64_t previousGuiPreparedResourceGeneration =
         m_outputAdapterPreparation ? m_outputAdapterPreparation->gui.preparedResourceGeneration : 0;
 
@@ -1724,6 +1767,17 @@ void CRenderManager::PublishOutputPreparationProducerSnapshotsAfterRender(
     if (requiresOutputTupleRequalification)
       preparationCommand = BuildOutputImageDescriptionPreparationCommandLocked();
 
+    // The producer batch can materially advance the exact output-adapter
+    // tuple after the frame's original authorization command was published.
+    // Keep the tuple and the shadow authorization synchronized before target
+    // reconciliation; otherwise the target observes the pre-preparation
+    // command for one presentation step and closes admission transiently.
+    outputAdapterTupleAdvanced =
+        m_outputAdapterPreparation &&
+        (!previousOutputAdapterPreparation ||
+         !HasSameOutputAdapterPreparation(*previousOutputAdapterPreparation,
+                                           *m_outputAdapterPreparation));
+
     const auto storedSurface = m_outputPreparationCollector.StoredSurfacePreparation();
     if (m_outputAdapterPreparation && storedSurface &&
         storedSurface->availability == OutputPreparationAvailability::AVAILABLE &&
@@ -1745,6 +1799,81 @@ void CRenderManager::PublishOutputPreparationProducerSnapshotsAfterRender(
 
   if (revocation)
     ExecuteAuthorityRevocationFanoutUnlocked(*revocation);
+
+  if (outputAdapterTupleAdvanced)
+  {
+    {
+      std::unique_lock lock(m_presentlock);
+      const auto currentFrame = GetCurrentPresentation();
+      const bool exactCurrentFrame =
+          currentFrame.handle == renderedFrame.handle &&
+          currentFrame.identity.epoch == renderedFrame.identity.epoch &&
+          currentFrame.identity.sequence == renderedFrame.identity.sequence &&
+          currentFrame.identity.timelineGeneration == renderedFrame.identity.timelineGeneration;
+      if (exactCurrentFrame)
+      {
+        if (const auto command = BuildCurrentOutputAuthorizationCommandLocked(
+                currentFrame, m_dvdClock.GetTimingSnapshot().timelineGeneration))
+          successor = PublishOutputShadowCommandAndCopyLocked(*command);
+      }
+    }
+  }
+
+  if (successor)
+  {
+    using Status = CurrentOutputAuthorizationCommandDeliveryStatus;
+    const auto statusName = [](Status status)
+    {
+      switch (status)
+      {
+        case Status::ACCEPTED:
+          return "ACCEPTED";
+        case Status::DUPLICATE:
+          return "DUPLICATE";
+        case Status::PENDING:
+          return "PENDING";
+        case Status::STALE:
+          return "STALE";
+        case Status::REJECTED:
+          return "REJECTED";
+        case Status::UNAVAILABLE:
+          return "UNAVAILABLE";
+        case Status::INVALID:
+          return "INVALID";
+      }
+      return "UNKNOWN";
+    };
+
+    Status handoffStatus{Status::INVALID};
+    if (!successor->IsTransportValid())
+    {
+      CLog::Log(LOGERROR,
+                "OUTPUT-POST-RENDER-SUCCESSOR state=HANDOFF_RESULT status={} "
+                "reason=INVALID_COMMAND mailbox={} qualification={}",
+                statusName(handoffStatus), successor->mailboxGeneration,
+                successor->qualificationGeneration);
+    }
+    else
+    {
+      auto* winSystem = CServiceBroker::GetWinSystem();
+      handoffStatus = winSystem
+                          ? winSystem->SubmitCurrentOutputAuthorizationCommandWithStatus(*successor)
+                          : Status::UNAVAILABLE;
+      CLog::Log(handoffStatus == Status::ACCEPTED || handoffStatus == Status::DUPLICATE ||
+                        handoffStatus == Status::PENDING
+                    ? LOGINFO
+                    : LOGWARNING,
+                "OUTPUT-POST-RENDER-SUCCESSOR state=HANDOFF_RESULT status={} reason={} "
+                "mailbox={} qualification={}",
+                statusName(handoffStatus), winSystem ? "PLATFORM_RESULT" : "NO_WIN_SYSTEM",
+                successor->mailboxGeneration, successor->qualificationGeneration);
+    }
+
+    if (handoffStatus == Status::ACCEPTED || handoffStatus == Status::DUPLICATE ||
+        handoffStatus == Status::PENDING)
+      DrainOutputShadowMailbox();
+  }
+
   if (preparationCommand)
     DispatchOutputImageDescriptionPreparation(*preparationCommand);
 
@@ -1848,6 +1977,8 @@ void CRenderManager::ReconcileLivePresentationTargetAfterRender(
   std::optional<PresentationTargetInstance> targetToBind;
   std::optional<PresentationTargetGeneration> expectedActive;
   std::optional<PresentationTargetInstance> cancelledPreparing;
+  std::optional<PresentationTargetInstance> retiredByReconcile;
+  bool stopAfterReconcile{false};
   {
     std::unique_lock lock(m_presentlock);
     {
@@ -1858,33 +1989,66 @@ void CRenderManager::ReconcileLivePresentationTargetAfterRender(
     const auto before = m_presentationTargetCoordinator.Snapshot();
     const auto result = m_presentationTargetCoordinator.ReconcileCandidate(candidate);
     const auto after = m_presentationTargetCoordinator.Snapshot();
+
     if (before.preparing && after.terminal &&
         after.terminal->generation == before.preparing->generation &&
         after.terminal->identity == before.preparing->identity)
     {
       cancelledPreparing = before.preparing;
     }
-    if (result == PresentationTargetCoordinatorResult::CANDIDATE_UNKNOWN ||
-        result == PresentationTargetCoordinatorResult::CANDIDATE_UNAVAILABLE ||
-        result == PresentationTargetCoordinatorResult::INVALID_IDENTITY)
-      return;
-
-    const auto snapshot = m_presentationTargetCoordinator.Snapshot();
-    if (candidate.identity && snapshot.preparing &&
-        snapshot.preparing->identity == *candidate.identity)
+    // ReconcileCandidate owns the common target lifecycle and may move the
+    // exact ACTIVE target into RETIRING.  Preserve that role transition here
+    // so the external realization owner can be told to retire after releasing
+    // m_presentlock.
+    if (before.active && after.retiring &&
+        after.retiring->generation == before.active->generation &&
+        after.retiring->identity == before.active->identity &&
+        (!before.retiring ||
+         before.retiring->generation != after.retiring->generation ||
+         before.retiring->identity != after.retiring->identity))
     {
-      targetToBind = snapshot.preparing;
-      expectedActive = snapshot.active ? std::optional{snapshot.active->generation} : std::nullopt;
+      retiredByReconcile = before.active;
     }
-    else if (candidate.identity && snapshot.active &&
-             snapshot.active->identity == *candidate.identity)
+
+    stopAfterReconcile =
+        result == PresentationTargetCoordinatorResult::CANDIDATE_UNKNOWN ||
+        result == PresentationTargetCoordinatorResult::CANDIDATE_UNAVAILABLE ||
+        result == PresentationTargetCoordinatorResult::INVALID_IDENTITY;
+
+    if (!stopAfterReconcile)
     {
-      targetToBind = snapshot.active;
+      const auto snapshot = m_presentationTargetCoordinator.Snapshot();
+      if (candidate.identity && snapshot.preparing &&
+          snapshot.preparing->identity == *candidate.identity)
+      {
+        targetToBind = snapshot.preparing;
+        expectedActive =
+            snapshot.active ? std::optional{snapshot.active->generation} : std::nullopt;
+      }
+      else if (candidate.identity && snapshot.active &&
+               snapshot.active->identity == *candidate.identity)
+      {
+        targetToBind = snapshot.active;
+      }
     }
   }
 
   if (cancelledPreparing)
     RequestPresentationTargetRetirement(*cancelledPreparing);
+
+  if (retiredByReconcile)
+  {
+    CLog::LogF(LOGDEBUG,
+               "PT-RETIREMENT-BRIDGE action=REQUEST generation={} reason=RECONCILE",
+               retiredByReconcile->generation.value);
+    RequestPresentationTargetRetirement(*retiredByReconcile);
+  }
+
+  if (stopAfterReconcile)
+  {
+    ApplyPresentationTargetRetirementProgress();
+    return;
+  }
 
   if (!targetToBind || !participant.realizationIdentity)
   {
@@ -1894,7 +2058,9 @@ void CRenderManager::ReconcileLivePresentationTargetAfterRender(
 
   const PresentationTargetRealizationBinding binding{
       targetToBind->generation, targetToBind->identity, *participant.realizationIdentity};
-  if (!BindPresentationTargetRealization(binding))
+  const bool bindResult = BindPresentationTargetRealization(binding);
+
+  if (!bindResult)
     return;
 
   const auto realization = GetPresentationTargetRealizationObservation();
@@ -1950,10 +2116,12 @@ void CRenderManager::ReconcileLivePresentationTargetAfterRender(
           PresentationTargetReadiness::READY,
           outputAfter.readiness,
           realizationReadiness};
-      if (m_presentationTargetCoordinator.ActivateSuccessor(evidence, expectedActive) ==
-          PresentationTargetCoordinatorResult::ACCEPTED)
+      const auto activationResult =
+          m_presentationTargetCoordinator.ActivateSuccessor(evidence, expectedActive);
+      const auto afterActivation = m_presentationTargetCoordinator.Snapshot();
+
+      if (activationResult == PresentationTargetCoordinatorResult::ACCEPTED)
       {
-        const auto afterActivation = m_presentationTargetCoordinator.Snapshot();
         if (beforeActivation.active && afterActivation.retiring &&
             afterActivation.retiring->generation == beforeActivation.active->generation &&
             afterActivation.retiring->identity == beforeActivation.active->identity)
@@ -2035,6 +2203,8 @@ CRenderManager::CommitOutputImageDescriptionPreparation(
   using namespace KODI::VIDEO;
   OutputImageDescriptionPreparationCommitResult commit;
   std::optional<AuthorityRevocationSnapshot> revocation;
+  std::optional<CurrentOutputAuthorizationCommand> successor;
+  bool outputAdapterTupleAdvanced{false};
   {
     std::unique_lock lock(m_presentlock);
     if (!event.IsValid() || !m_lastOutputImageDescriptionPreparationCommand)
@@ -2135,6 +2305,8 @@ CRenderManager::CommitOutputImageDescriptionPreparation(
       return commit;
     }
 
+    const auto previousOutputAdapterPreparation = m_outputAdapterPreparation;
+
     commit.publicationResult = m_outputPreparationCollector.PublishImageDescription(publication);
     switch (commit.publicationResult.status)
     {
@@ -2157,9 +2329,114 @@ CRenderManager::CommitOutputImageDescriptionPreparation(
         commit.status = OutputImageDescriptionPreparationCommitStatus::PUBLICATION_REJECTED;
         break;
     }
+
+    // Async image-description completion can be the final fact that makes the
+    // exact current output-adapter tuple complete. The original output
+    // authorization predates that completion, so remember whether promotion
+    // materially advanced the tuple and publish an equivalent-current
+    // successor after any required revocation fanout.
+    outputAdapterTupleAdvanced =
+        m_outputAdapterPreparation &&
+        (!previousOutputAdapterPreparation ||
+         !HasSameOutputAdapterPreparation(*previousOutputAdapterPreparation,
+                                           *m_outputAdapterPreparation));
   }
+
   if (revocation)
     ExecuteAuthorityRevocationFanoutUnlocked(*revocation);
+
+  if (outputAdapterTupleAdvanced)
+  {
+    std::unique_lock lock(m_presentlock);
+    const PresentationFrame currentFrame = GetCurrentPresentation();
+
+    // The READY callback belongs to one exact presentation authority. Never
+    // let a late completion for an older frame refresh a newer current frame.
+    const bool exactCurrentFrame =
+        currentFrame.handle == event.command.authorization.handle &&
+        currentFrame.identity.epoch == event.command.authorization.identity.epoch &&
+        currentFrame.identity.sequence == event.command.authorization.identity.sequence &&
+        currentFrame.identity.timelineGeneration ==
+            event.command.authorization.identity.timelineGeneration &&
+        currentFrame.colorPolicy.rendererGeneration ==
+            event.command.authorization.rendererGeneration &&
+        currentFrame.colorPolicy.displayGeneration ==
+            event.command.authorization.displayGeneration &&
+        currentFrame.colorPolicy.settingsGeneration ==
+            event.command.authorization.settingsGeneration;
+
+    if (exactCurrentFrame)
+    {
+      if (const auto command = BuildCurrentOutputAuthorizationCommandLocked(
+              currentFrame, m_dvdClock.GetTimingSnapshot().timelineGeneration))
+        successor = PublishOutputShadowCommandAndCopyLocked(*command);
+    }
+  }
+
+  if (successor)
+  {
+    using Status = CurrentOutputAuthorizationCommandDeliveryStatus;
+
+    CLog::Log(LOGINFO,
+              "OUTPUT-ASYNC-METADATA-SUCCESSOR state=REISSUED mailbox={} "
+              "qualification={} identity={}:{}:{} handle={}",
+              successor->mailboxGeneration, successor->qualificationGeneration,
+              successor->authorization.identity.epoch,
+              successor->authorization.identity.sequence,
+              successor->authorization.identity.timelineGeneration,
+              successor->authorization.handle.ToString());
+
+    const auto statusName = [](Status status)
+    {
+      switch (status)
+      {
+        case Status::ACCEPTED:
+          return "ACCEPTED";
+        case Status::DUPLICATE:
+          return "DUPLICATE";
+        case Status::PENDING:
+          return "PENDING";
+        case Status::STALE:
+          return "STALE";
+        case Status::REJECTED:
+          return "REJECTED";
+        case Status::UNAVAILABLE:
+          return "UNAVAILABLE";
+        case Status::INVALID:
+          return "INVALID";
+      }
+      return "UNKNOWN";
+    };
+
+    Status handoffStatus{Status::INVALID};
+
+    if (successor->IsTransportValid())
+    {
+      auto* winSystem = CServiceBroker::GetWinSystem();
+      handoffStatus =
+          winSystem ? winSystem->SubmitCurrentOutputAuthorizationCommandWithStatus(*successor)
+                    : Status::UNAVAILABLE;
+    }
+
+    CLog::Log(handoffStatus == Status::ACCEPTED ||
+                      handoffStatus == Status::DUPLICATE ||
+                      handoffStatus == Status::PENDING
+                  ? LOGINFO
+                  : LOGWARNING,
+              "OUTPUT-ASYNC-METADATA-SUCCESSOR state=HANDOFF_RESULT status={} "
+              "mailbox={} qualification={}",
+              statusName(handoffStatus), successor->mailboxGeneration,
+              successor->qualificationGeneration);
+
+    // Do not create a shadow-only authority if the platform rejected the exact
+    // successor. Once accepted or pending, consume it immediately so a paused
+    // current frame does not require another video frame to become drawable.
+    if (handoffStatus == Status::ACCEPTED ||
+        handoffStatus == Status::DUPLICATE ||
+        handoffStatus == Status::PENDING)
+      DrainOutputShadowMailbox();
+  }
+
   return commit;
 }
 
@@ -2519,6 +2796,7 @@ bool CRenderManager::Configure()
   if (m_pRenderer)
   {
     CBaseRenderer* const renderer = m_pRenderer;
+    const uint64_t displacedRendererExecutionGeneration = m_rendererExecutionGeneration;
     // The old renderer is entering replacement/retirement. Its published
     // capability snapshot is no longer a usable observation, even though the
     // raw pointer remains retained until physical ownership is reconciled.
@@ -2548,22 +2826,106 @@ bool CRenderManager::Configure()
     const RendererFlushResult flushResult =
         renderer->FlushWithDisposition(request);
 
+    // Frame/backend-handle ownership must drain while the old graph remains
+    // alive: TryReleaseBuffer() is a graph operation for standalone libplacebo.
     const bool reconciled =
         ReconcileRendererForReplacement(flushResult);
 
-    lock.lock();
-    lock2.lock();
-    lock3.lock();
-
     if (!reconciled)
     {
-
+      lock.lock();
+      lock2.lock();
+      lock3.lock();
       CLog::Log(LOGERROR,
                 "CRenderManager::Configure - renderer replacement deferred: physical release "
                 "is incomplete");
       SetConfigurationResult(false);
       return false;
     }
+
+    // The displaced renderer's own B3 binding is the only source of the
+    // realization being retired. The common coordinator is only checked for
+    // a currently valid active/retiring correlation.
+    const auto displacedBinding = renderer->GetPresentationTargetRealizationBinding();
+    if (displacedBinding)
+    {
+      bool bindingCorrelated{false};
+      {
+        std::unique_lock presentationLock(m_presentlock);
+        const auto targetSnapshot = m_presentationTargetCoordinator.Snapshot();
+        const auto matches = [&displacedBinding](const auto& target)
+        {
+          return target && target->generation == displacedBinding->targetGeneration &&
+                 target->identity == displacedBinding->targetIdentity;
+        };
+        bindingCorrelated = displacedBinding->IsStructurallyValid() &&
+                            (matches(targetSnapshot.active) || matches(targetSnapshot.retiring));
+      }
+      if (!bindingCorrelated)
+      {
+        lock.lock();
+        lock2.lock();
+        lock3.lock();
+        CLog::Log(LOGERROR,
+                  "CRenderManager::Configure - renderer replacement deferred: displaced "
+                  "presentation target binding is not correlated to the common target");
+        SetConfigurationResult(false);
+        return false;
+      }
+
+      {
+        std::unique_lock presentationLock(m_presentlock);
+        const KODI::VIDEO::PresentationTargetRealizationParticipantProvenance provenance{
+            displacedBinding->targetGeneration, displacedBinding->targetIdentity,
+            displacedRendererExecutionGeneration};
+        const auto duplicate = std::find_if(
+            m_presentationTargetRealizationProvenance.begin(),
+            m_presentationTargetRealizationProvenance.end(),
+            [&provenance](const auto& existing)
+            {
+              return existing.targetGeneration == provenance.targetGeneration &&
+                     existing.targetIdentity == provenance.targetIdentity &&
+                     existing.rendererExecutionGeneration ==
+                         provenance.rendererExecutionGeneration;
+            });
+        if (duplicate == m_presentationTargetRealizationProvenance.end())
+          m_presentationTargetRealizationProvenance.push_back(provenance);
+      }
+
+      const auto handoff = renderer->RetirePresentationTargetRealizationForReplacement(
+          displacedBinding->targetGeneration, displacedBinding->targetIdentity);
+      if (!KODI::VIDEO::QualifyDisplacedPresentationTargetRealizationTerminality(
+              handoff, displacedBinding->targetGeneration, displacedBinding->targetIdentity,
+              displacedRendererExecutionGeneration))
+      {
+        lock.lock();
+        lock2.lock();
+        lock3.lock();
+        CLog::Log(LOGERROR,
+                  "CRenderManager::Configure - renderer replacement deferred: displaced "
+                  "presentation realization is not terminal");
+        SetConfigurationResult(false);
+        return false;
+      }
+
+      std::unique_lock presentationLock(m_presentlock);
+      const auto duplicate = std::find_if(
+          m_displacedPresentationTargetTerminalities.begin(),
+          m_displacedPresentationTargetTerminalities.end(),
+          [&handoff](const auto& existing)
+          {
+            return existing.targetGeneration == handoff.terminality->targetGeneration &&
+                   existing.targetIdentity == handoff.terminality->targetIdentity &&
+                   existing.rendererExecutionGeneration ==
+                       handoff.terminality->rendererExecutionGeneration;
+          });
+      if (duplicate == m_displacedPresentationTargetTerminalities.end())
+        m_displacedPresentationTargetTerminalities.push_back(*handoff.terminality);
+    }
+
+    lock.lock();
+    lock2.lock();
+    lock3.lock();
 
     // Physical ownership is fully reconciled. Detach renderer publication
     // while manager locks are authoritative, but perform backend
@@ -3264,7 +3626,8 @@ void CRenderManager::FrameMove()
       m_presentevent.notifyAll();
     }
 
-    if (m_presentstep == PRESENT_IDLE && m_past.index >= 0)
+    if (m_presentstep == PRESENT_IDLE && m_past.index >= 0 &&
+        !UsesQualifiedPresentationDrawContract(m_pRenderer))
     {
       const PresentationFrame past = GetPastPresentation();
       if (past.handle.HasGeneration())
@@ -6184,8 +6547,14 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
       return;
   }
 
-  if (!gui && m_pRenderer->IsGuiLayer())
-    return;
+  if (!gui)
+  {
+    const bool isGuiLayer = m_pRenderer->IsGuiLayer();
+    if (isGuiLayer)
+    {
+      return;
+    }
+  }
 
   // A rejected physical HDR transition may have restored an SDR surface for
   // application controls. Keep that GUI path alive, but do not render the
@@ -6299,7 +6668,8 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
         {
           m_presentstep = PRESENT_IDLE;
 
-          if (m_past.QueueIndexValid(m_QueueSize) && m_past.HasGeneration())
+          if (m_past.QueueIndexValid(m_QueueSize) && m_past.HasGeneration() &&
+              !UsesQualifiedPresentationDrawContract(m_pRenderer))
           {
             const PresentationFrame past = GetPastPresentation();
             if (past.handle.HasGeneration())
@@ -6568,6 +6938,8 @@ void CRenderManager::StageQualifiedVideoDraw(const RendererFrameRealizationResul
       return;
     }
 
+    RetirePastAfterExactCurrentPresentationDrawLocked(frame, *result.presentationDraw);
+
     const auto stableCommand = GetStableOutputAuthorizationCommandLocked();
     const auto surface = m_outputPreparationCollector.StoredSurfacePreparation();
     if (!stableCommand || !stableCommand->IsTransportValid() ||
@@ -6601,6 +6973,37 @@ void CRenderManager::StageQualifiedVideoDraw(const RendererFrameRealizationResul
     CLog::LogF(LOGDEBUG, "FS8Q video draw token rejected identity={}:{}:{} handle={}",
                token->identity.epoch, token->identity.sequence,
                token->identity.timelineGeneration, token->handle.ToString());
+  }
+}
+
+void CRenderManager::RetirePastAfterExactCurrentPresentationDrawLocked(
+    const PresentationFrame& current, const RendererPresentationDrawObservation& draw)
+{
+  if (!UsesQualifiedPresentationDrawContract(m_pRenderer) || !draw.IsValid() ||
+      draw.handle != current.handle || draw.identity.epoch != current.identity.epoch ||
+      draw.identity.sequence != current.identity.sequence ||
+      draw.identity.timelineGeneration != current.identity.timelineGeneration ||
+      draw.rendererExecutionGeneration != m_rendererExecutionGeneration ||
+      m_current != current.handle)
+    return;
+
+  const auto currentSlot = GetSlotPresentation(current.handle, RenderSlotState::PRESENT_CURRENT);
+  if (!currentSlot || currentSlot->handle != current.handle ||
+      currentSlot->identity.epoch != current.identity.epoch ||
+      currentSlot->identity.sequence != current.identity.sequence ||
+      currentSlot->identity.timelineGeneration != current.identity.timelineGeneration)
+    return;
+
+  if (current.presentMethod == PRESENT_METHOD_BOB && m_presentstep == PRESENT_FRAME)
+    return;
+
+  if (!m_past.QueueIndexValid(m_QueueSize) || !m_past.HasGeneration())
+    return;
+
+  const PresentationFrame past = GetPastPresentation();
+  if (past.handle.HasGeneration())
+  {
+    RetirePresentationFrame(past, RendererRetirementReason::PRESENTATION_SUPERSEDED);
   }
 }
 
@@ -6756,14 +7159,18 @@ void CRenderManager::PresentSingle(const PresentationSnapshot& snapshot,
   const auto targetUse = AuthorizePresentationTargetUseWithBootstrap(snapshot.current);
   if (targetUse != KODI::VIDEO::PresentationTargetUseQualification::AUTHORIZED &&
       targetUse != KODI::VIDEO::PresentationTargetUseQualification::LEGACY_COMPATIBILITY)
+  {
     return;
+  }
   std::optional<KODI::VIDEO::PresentationTargetUseCorrelation> correlation;
   if (targetUse == KODI::VIDEO::PresentationTargetUseQualification::AUTHORIZED)
   {
     std::unique_lock lock(m_presentlock);
     const auto current = GetSlotPresentation(snapshot.current.handle, RenderSlotState::PRESENT_CURRENT);
     if (!current || !current->targetUse)
+    {
       return;
+    }
     correlation = current->targetUse;
   }
   const RendererPresentationAuthorization authorization{snapshot.current.identity,
@@ -6785,16 +7192,22 @@ void CRenderManager::PresentSingle(const PresentationSnapshot& snapshot,
   }
 
   if (snapshot.current.presentField == FS_BOT)
+  {
     realization = m_pRenderer->RenderUpdate(snapshot.current.handle, snapshot.past, clear,
                                             flags | RENDER_FLAG_BOT, alpha, authorization,
                                             validator);
+  }
   else if (snapshot.current.presentField == FS_TOP)
+  {
     realization = m_pRenderer->RenderUpdate(snapshot.current.handle, snapshot.past, clear,
                                             flags | RENDER_FLAG_TOP, alpha, authorization,
                                             validator);
+  }
   else
+  {
     realization = m_pRenderer->RenderUpdate(snapshot.current.handle, snapshot.past, clear, flags,
                                             alpha, authorization, validator);
+  }
 
   static_cast<void>(HandleRendererFrameRealizationResult(realization));
   CollectOutputPreparationProducerSnapshotsAfterRender(snapshot.current);
@@ -7599,7 +8012,7 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
       picture.identity, picture.sourcePacketSequence, handle, picture.sourceColorState,
       picture.sourceScanState, picture.executionScanState, picture.sourceTemporalState,
       picture.sourceDisplayGeometry, picture.stereoMode, picture.pts, FS_NONE,
-      PRESENT_METHOD_SINGLE, PresentationRequestType::NORMAL, colorPolicy,
+      PRESENT_METHOD_SINGLE, request, colorPolicy,
       RendererSubmissionDisposition::BACKEND_RETAINED, qualifiedResources,
       {picture.hasDisplayMetadata, picture.displayMetadata, picture.hasLightMetadata,
        picture.lightMetadata});
@@ -9916,30 +10329,119 @@ CRenderManager::ObservePresentationTargetRetirementEvidence(
 
   const auto observeB3 = [this, &target](ObservedState& state)
   {
-    const auto observation = GetPresentationTargetRealizationObservation();
-    if (!observation.IsParticipating())
+    std::vector<KODI::VIDEO::PresentationTargetRealizationParticipantProvenance> provenance;
+    std::vector<KODI::VIDEO::DisplacedPresentationTargetRealizationTerminality> terminalities;
     {
+      std::unique_lock lock(m_presentlock);
+      for (const auto& known : m_presentationTargetRealizationProvenance)
+      {
+        if (known.targetGeneration == target.targetGeneration &&
+            known.targetIdentity == target.targetIdentity)
+          provenance.push_back(known);
+      }
+      for (const auto& terminality : m_displacedPresentationTargetTerminalities)
+      {
+        if (terminality.targetGeneration == target.targetGeneration &&
+            terminality.targetIdentity == target.targetIdentity)
+          terminalities.push_back(terminality);
+      }
+    }
+
+    const auto observation = GetPresentationTargetRealizationObservation();
+
+    const auto addProvenance = [&provenance](
+                                   const KODI::VIDEO::PresentationTargetRealizationParticipantProvenance&
+                                       known)
+    {
+      if (!known.IsStructurallyValid())
+        return;
+      const auto duplicate = std::find_if(
+          provenance.begin(), provenance.end(), [&known](const auto& existing)
+          {
+            return existing.rendererExecutionGeneration == known.rendererExecutionGeneration &&
+                   existing.targetGeneration == known.targetGeneration &&
+                   existing.targetIdentity == known.targetIdentity;
+          });
+      if (duplicate == provenance.end())
+        provenance.push_back(known);
+    };
+
+    // A live renderer that currently realizes the retiring target is another
+    // retaining participant even if an earlier bind predates the provenance
+    // registry. An unrelated successor contributes nothing for this target.
+    if (observation.IsParticipating())
+    {
+      if (!observation.current || observation.rendererExecutionGeneration == 0)
+      {
+        return;
+      }
+      if (observation.realization && observation.realization->IsStructurallyValid() &&
+          observation.realization->binding.targetGeneration == target.targetGeneration &&
+          observation.realization->binding.targetIdentity == target.targetIdentity)
+      {
+        addProvenance({target.targetGeneration, target.targetIdentity,
+                       observation.rendererExecutionGeneration});
+      }
+    }
+
+    if (provenance.empty())
+    {
+      // No renderer execution lifetime is known to have realized this target.
       state = ObservedState::COMPLETE;
       return;
     }
-    if (!observation.current)
-      return;
-    if (!observation.retirement || observation.retirement->targetGeneration != target.targetGeneration ||
-        observation.retirement->targetIdentity != target.targetIdentity ||
-        observation.retirement->realizations.empty())
-      return;
-    state = ObservedState::COMPLETE;
-    for (const auto& realization : observation.retirement->realizations)
+
+    for (const auto& known : provenance)
     {
-      if (!realization.IsStructurallyValid() || realization.binding.targetGeneration != target.targetGeneration ||
-          realization.binding.targetIdentity != target.targetIdentity)
+      const auto terminal = std::find_if(
+          terminalities.begin(), terminalities.end(), [&known](const auto& terminality)
+          {
+            return terminality.rendererExecutionGeneration == known.rendererExecutionGeneration &&
+                   terminality.targetGeneration == known.targetGeneration &&
+                   terminality.targetIdentity == known.targetIdentity;
+          });
+      if (terminal != terminalities.end())
+        continue;
+
+      if (!observation.IsParticipating() || !observation.current ||
+          observation.rendererExecutionGeneration != known.rendererExecutionGeneration)
       {
-        state = ObservedState::UNKNOWN;
+        // We know this execution lifetime retained the target, but have no
+        // exact displaced terminal proof and no live observation for it.
         return;
       }
-      if (realization.lifecycle != PresentationTargetRealizationLifecycle::TERMINAL)
-        state = ObservedState::OUTSTANDING;
+
+      if (!observation.retirement ||
+          observation.retirement->targetGeneration != target.targetGeneration ||
+          observation.retirement->targetIdentity != target.targetIdentity ||
+          observation.retirement->realizations.empty())
+      {
+        if (observation.realization && observation.realization->IsStructurallyValid() &&
+            observation.realization->binding.targetGeneration == target.targetGeneration &&
+            observation.realization->binding.targetIdentity == target.targetIdentity &&
+            observation.realization->lifecycle != PresentationTargetRealizationLifecycle::TERMINAL)
+        {
+          state = ObservedState::OUTSTANDING;
+        }
+        return;
+      }
+
+      for (const auto& realization : observation.retirement->realizations)
+      {
+        if (!realization.IsStructurallyValid() ||
+            realization.binding.targetGeneration != target.targetGeneration ||
+            realization.binding.targetIdentity != target.targetIdentity)
+        {
+          return;
+        }
+        if (realization.lifecycle != PresentationTargetRealizationLifecycle::TERMINAL)
+        {
+          state = ObservedState::OUTSTANDING;
+          return;
+        }
+      }
     }
+    state = ObservedState::COMPLETE;
   };
 
   ObservedState b3First{ObservedState::UNKNOWN};
@@ -10034,7 +10536,22 @@ void CRenderManager::ApplyPresentationTargetRetirementProgress()
         current.retiring->useAdmission != PresentationTargetUseAdmission::CLOSED)
       return;
 
-    static_cast<void>(m_presentationTargetCoordinator.MarkTerminal(retiring->generation));
+    if (m_presentationTargetCoordinator.MarkTerminal(retiring->generation) ==
+        PresentationTargetCoordinatorResult::ACCEPTED)
+    {
+      std::erase_if(m_displacedPresentationTargetTerminalities,
+                    [&retiring](const auto& terminality)
+                    {
+                      return terminality.targetGeneration == retiring->generation &&
+                             terminality.targetIdentity == retiring->identity;
+                    });
+      std::erase_if(m_presentationTargetRealizationProvenance,
+                    [&retiring](const auto& provenance)
+                    {
+                      return provenance.targetGeneration == retiring->generation &&
+                             provenance.targetIdentity == retiring->identity;
+                    });
+    }
   }
 }
 
@@ -10056,7 +10573,27 @@ bool CRenderManager::BindPresentationTargetRealization(
   renderer->BindPresentationTargetRealization(binding);
 
   std::unique_lock stateLock(m_statelock);
-  return m_pRenderer == renderer && m_rendererExecutionGeneration == rendererGeneration;
+  const bool current =
+      m_pRenderer == renderer && m_rendererExecutionGeneration == rendererGeneration;
+  stateLock.unlock();
+  if (!current)
+    return false;
+
+  std::unique_lock presentationLock(m_presentlock);
+  const KODI::VIDEO::PresentationTargetRealizationParticipantProvenance provenance{
+      binding.targetGeneration, binding.targetIdentity, rendererGeneration};
+  const auto duplicate = std::find_if(
+      m_presentationTargetRealizationProvenance.begin(),
+      m_presentationTargetRealizationProvenance.end(),
+      [&provenance](const auto& existing)
+      {
+        return existing.targetGeneration == provenance.targetGeneration &&
+               existing.targetIdentity == provenance.targetIdentity &&
+               existing.rendererExecutionGeneration == provenance.rendererExecutionGeneration;
+      });
+  if (duplicate == m_presentationTargetRealizationProvenance.end())
+    m_presentationTargetRealizationProvenance.push_back(provenance);
+  return true;
 }
 
 KODI::VIDEO::PresentationTargetRealizationRetirementRequestResult
@@ -11698,8 +12235,7 @@ CRenderManager::PrepareRendererFlushLocked(
   switch (request.reason)
   {
     case RenderFlushReason::TIMELINE_INVALIDATION:
-      retirementReason =
-          RendererRetirementReason::TIMELINE_INVALIDATION;
+      retirementReason = RendererRetirementReason::TIMELINE_INVALIDATION;
       break;
     case RenderFlushReason::RECONFIGURE:
       event = KODI::VIDEO::VideoAuthorityRevocationEvent::
@@ -11735,9 +12271,8 @@ CRenderManager::PrepareRendererFlushLocked(
         KODI::VIDEO::PresentationLifecycleState::SHUTDOWN);
   }
 
-  if (event ==
-          KODI::VIDEO::VideoAuthorityRevocationEvent::
-              RENDERER_RECONFIGURE ||
+  if (event == KODI::VIDEO::VideoAuthorityRevocationEvent::FLUSH_INVALIDATE ||
+      event == KODI::VIDEO::VideoAuthorityRevocationEvent::RENDERER_RECONFIGURE ||
       event ==
           KODI::VIDEO::VideoAuthorityRevocationEvent::SHUTDOWN)
   {

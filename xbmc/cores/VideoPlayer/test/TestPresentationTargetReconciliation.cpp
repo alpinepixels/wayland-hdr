@@ -193,6 +193,92 @@ TEST(TestPresentationTargetReconciliation, ClosedTargetRejectsNewUse)
             PresentationTargetUseQualification::TARGET_CLOSED);
 }
 
+TEST(TestPresentationTargetReconciliation, SameActiveIdentityReopensAfterUnknown)
+{
+  PresentationTargetCoordinator coordinator;
+  const auto identity = Target(5, 21);
+  ASSERT_EQ(coordinator.ReconcileCandidate(Available(identity)),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  const auto generation = coordinator.Snapshot().preparing->generation;
+  ASSERT_EQ(coordinator.Activate(generation), PresentationTargetCoordinatorResult::ACCEPTED);
+
+  ASSERT_EQ(coordinator.ReconcileCandidate(
+                {PresentationTargetCandidateAvailability::UNKNOWN, std::nullopt}),
+            PresentationTargetCoordinatorResult::CANDIDATE_UNKNOWN);
+  const auto closed = coordinator.Snapshot();
+  ASSERT_TRUE(closed.active);
+  EXPECT_EQ(closed.active->generation, generation);
+  EXPECT_EQ(closed.active->identity, identity);
+  EXPECT_EQ(closed.active->lifecycle, PresentationTargetLifecycle::ACTIVE);
+  EXPECT_EQ(closed.active->useAdmission, PresentationTargetUseAdmission::CLOSED);
+  EXPECT_FALSE(closed.preparing);
+  EXPECT_FALSE(closed.retiring);
+
+  ASSERT_EQ(coordinator.ReconcileCandidate(Available(identity)),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  const auto reopened = coordinator.Snapshot();
+  ASSERT_TRUE(reopened.active);
+  EXPECT_EQ(reopened.active->generation, generation);
+  EXPECT_EQ(reopened.active->identity, identity);
+  EXPECT_EQ(reopened.active->lifecycle, PresentationTargetLifecycle::ACTIVE);
+  EXPECT_EQ(reopened.active->useAdmission, PresentationTargetUseAdmission::OPEN);
+  EXPECT_FALSE(reopened.preparing);
+  EXPECT_FALSE(reopened.retiring);
+}
+
+TEST(TestPresentationTargetReconciliation, DifferentIdentityDoesNotReopenClosedActive)
+{
+  PresentationTargetCoordinator coordinator;
+  const auto first = Target(5, 21);
+  const auto second = Target(5, 22, OutputSurfaceEncoding::PQ);
+  ASSERT_EQ(coordinator.ReconcileCandidate(Available(first)),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  const auto generation = coordinator.Snapshot().preparing->generation;
+  ASSERT_EQ(coordinator.Activate(generation), PresentationTargetCoordinatorResult::ACCEPTED);
+  ASSERT_EQ(coordinator.ReconcileCandidate(
+                {PresentationTargetCandidateAvailability::UNKNOWN, std::nullopt}),
+            PresentationTargetCoordinatorResult::CANDIDATE_UNKNOWN);
+
+  ASSERT_EQ(coordinator.ReconcileCandidate(Available(second)),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  const auto snapshot = coordinator.Snapshot();
+  ASSERT_TRUE(snapshot.active);
+  ASSERT_TRUE(snapshot.preparing);
+  EXPECT_EQ(snapshot.active->generation, generation);
+  EXPECT_EQ(snapshot.active->identity, first);
+  EXPECT_EQ(snapshot.active->useAdmission, PresentationTargetUseAdmission::CLOSED);
+  EXPECT_EQ(snapshot.preparing->identity, second);
+  EXPECT_NE(snapshot.preparing->generation, generation);
+}
+
+TEST(TestPresentationTargetReconciliation, UnavailableTargetIsRetiredAndNotReopened)
+{
+  PresentationTargetCoordinator coordinator;
+  const auto identity = Target(5, 21);
+  ASSERT_EQ(coordinator.ReconcileCandidate(Available(identity)),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  const auto generation = coordinator.Snapshot().preparing->generation;
+  ASSERT_EQ(coordinator.Activate(generation), PresentationTargetCoordinatorResult::ACCEPTED);
+
+  ASSERT_EQ(coordinator.ReconcileCandidate(
+                {PresentationTargetCandidateAvailability::UNAVAILABLE, std::nullopt}),
+            PresentationTargetCoordinatorResult::CANDIDATE_UNAVAILABLE);
+  const auto retired = coordinator.Snapshot();
+  ASSERT_TRUE(retired.retiring);
+  EXPECT_EQ(retired.retiring->generation, generation);
+  EXPECT_FALSE(retired.active);
+
+  ASSERT_EQ(coordinator.ReconcileCandidate(Available(identity)),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  const auto replacement = coordinator.Snapshot();
+  ASSERT_TRUE(replacement.preparing);
+  ASSERT_TRUE(replacement.retiring);
+  EXPECT_EQ(replacement.preparing->identity, identity);
+  EXPECT_NE(replacement.preparing->generation, generation);
+  EXPECT_EQ(replacement.retiring->generation, generation);
+  EXPECT_FALSE(replacement.active);
+}
+
 TEST(TestPresentationTargetReconciliation, MissingOrWrongRealizationRejectsUse)
 {
   PresentationTargetCoordinator coordinator;
@@ -225,6 +311,8 @@ TEST(TestPresentationTargetReconciliation, BootstrapRecoveryIsNarrowAndOneShotEl
   EXPECT_TRUE(IsPresentationTargetUseBootstrapRecoverable(
       PresentationTargetUseQualification::TARGET_NOT_ACTIVE));
   EXPECT_TRUE(IsPresentationTargetUseBootstrapRecoverable(
+      PresentationTargetUseQualification::TARGET_CLOSED));
+  EXPECT_TRUE(IsPresentationTargetUseBootstrapRecoverable(
       PresentationTargetUseQualification::REALIZATION_UNKNOWN));
   EXPECT_TRUE(IsPresentationTargetUseBootstrapRecoverable(
       PresentationTargetUseQualification::REALIZATION_NOT_READY));
@@ -233,7 +321,6 @@ TEST(TestPresentationTargetReconciliation, BootstrapRecoveryIsNarrowAndOneShotEl
            PresentationTargetUseQualification::AUTHORIZED,
            PresentationTargetUseQualification::LEGACY_COMPATIBILITY,
            PresentationTargetUseQualification::FRAME_NOT_CURRENT,
-           PresentationTargetUseQualification::TARGET_CLOSED,
            PresentationTargetUseQualification::STALE_TARGET,
            PresentationTargetUseQualification::STALE_RENDERER,
            PresentationTargetUseQualification::STALE_REALIZATION})

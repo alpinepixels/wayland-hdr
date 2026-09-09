@@ -14,19 +14,33 @@ bool IsPresentationTargetUseBootstrapRecoverable(
   switch (qualification)
   {
     case PresentationTargetUseQualification::TARGET_NOT_ACTIVE:
+    case PresentationTargetUseQualification::TARGET_CLOSED:
     case PresentationTargetUseQualification::REALIZATION_UNKNOWN:
     case PresentationTargetUseQualification::REALIZATION_NOT_READY:
       return true;
     case PresentationTargetUseQualification::AUTHORIZED:
     case PresentationTargetUseQualification::LEGACY_COMPATIBILITY:
     case PresentationTargetUseQualification::FRAME_NOT_CURRENT:
-    case PresentationTargetUseQualification::TARGET_CLOSED:
     case PresentationTargetUseQualification::STALE_TARGET:
     case PresentationTargetUseQualification::STALE_RENDERER:
     case PresentationTargetUseQualification::STALE_REALIZATION:
       return false;
   }
   return false;
+}
+
+bool QualifyDisplacedPresentationTargetRealizationTerminality(
+    const DisplacedPresentationTargetRealizationRetirementResult& result,
+    const PresentationTargetGeneration& targetGeneration,
+    const PresentationTargetIdentity& targetIdentity,
+    uint64_t rendererExecutionGeneration)
+{
+  if (result.status != DisplacedPresentationTargetRealizationTerminalityStatus::TERMINAL ||
+      !result.terminality || !result.terminality->IsStructurallyValid())
+    return false;
+  return result.terminality->targetGeneration == targetGeneration &&
+         result.terminality->targetIdentity == targetIdentity &&
+         result.terminality->rendererExecutionGeneration == rendererExecutionGeneration;
 }
 
 PresentationTargetUseQualification QualifyPresentationTargetUse(
