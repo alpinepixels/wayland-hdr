@@ -7,6 +7,9 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <array>
+#include <cstring>
 #include <functional>
 #include <vector>
 
@@ -154,6 +157,12 @@ public:
     system.m_guiCompositeBackendTestHooks->initializeOpaqueDefaultFramebuffer = std::move(hook);
   }
 
+  static void SetPresentationHandoffHook(WinSystem& system, std::function<void(CSizeInt)> hook)
+  {
+    system.m_guiCompositeBackendTestHooks->establishDefaultFramebufferPresentationState =
+        std::move(hook);
+  }
+
   static void SetGuiTargetHooks(
       WinSystem& system,
       std::function<bool(const KODI::VIDEO::GuiCompositeResourceIdentity&, CSizeInt)> begin,
@@ -161,6 +170,45 @@ public:
   {
     system.m_guiCompositeBackendTestHooks->beginGuiTarget = std::move(begin);
     system.m_guiCompositeBackendTestHooks->clearGuiTarget = std::move(clear);
+  }
+
+  template<typename Capture, typename Restore>
+  static void SetGuiRenderPassStateHooks(WinSystem& system,
+                                         Capture capture,
+                                         Restore restore)
+  {
+    system.m_guiCompositeBackendTestHooks->captureGuiRenderPassState = std::move(capture);
+    system.m_guiCompositeBackendTestHooks->restoreGuiRenderPassState = std::move(restore);
+  }
+
+  static void SetInvocationGlApi(WinSystem& system, WaylandGuiCompositeGlApi api)
+  {
+    system.m_guiCompositeBackendTestHooks->invocationGlApi = std::move(api);
+  }
+
+  static bool CapturePassState(WinSystem& system)
+  {
+    return system.CaptureGuiRenderPassGlState();
+  }
+
+  static bool HasPassState(const WinSystem& system)
+  {
+    return system.m_guiRenderPassGlState.has_value();
+  }
+
+  static auto MakePassState(bool scissorEnabled)
+  {
+    WinSystem::GuiRenderPassGlStateSnapshot state;
+    (void)scissorEnabled;
+    state.clearColor[0] = 0.13F;
+    state.clearColor[1] = 0.27F;
+    state.clearColor[2] = 0.41F;
+    state.clearColor[3] = 0.59F;
+    state.colorWriteMask[0] = GL_FALSE;
+    state.colorWriteMask[1] = GL_TRUE;
+    state.colorWriteMask[2] = GL_FALSE;
+    state.colorWriteMask[3] = GL_TRUE;
+    return state;
   }
 
   static WinSystem::GuiCompositeGlCandidateBuildResult Failure(
@@ -215,6 +263,8 @@ namespace
 using namespace KODI::VIDEO;
 using KODI::WINDOWING::WAYLAND::CTestWaylandGuiCompositeGlLifecycleAccess;
 using KODI::WINDOWING::WAYLAND::CWinSystemWaylandEGLContextGL;
+using KODI::WINDOWING::WAYLAND::CWaylandGuiCompositeInvocationStateGuard;
+using KODI::WINDOWING::WAYLAND::WaylandGuiCompositeGlApi;
 
 OutputPresentationAuthorization Authorization(uint64_t sequence)
 {
@@ -266,10 +316,136 @@ struct Fixture
          { return participant.MarkActivePhysicalUnavailable(resource); },
          .revoke = [this](const auto& candidate) { return participant.RevokeCandidate(candidate); },
          .initializeOpaqueDefaultFramebuffer = {},
+         .establishDefaultFramebufferPresentationState = {},
          .beginGuiTarget = {},
-         .clearGuiTarget = {}});
+         .clearGuiTarget = {},
+         .captureGuiRenderPassState = {},
+         .restoreGuiRenderPassState = {},
+         .invocationGlApi = {}});
   }
 };
+
+struct FakeInvocationGl
+{
+  GLint program{17};
+  GLuint vertexArray{23};
+  GLuint arrayBuffer{31};
+  GLenum activeTexture{GL_TEXTURE3};
+  GLuint texture0{41};
+  GLenum blendSrcRgb{GL_ONE};
+  GLenum blendDstRgb{GL_ZERO};
+  GLenum blendSrcAlpha{GL_ONE_MINUS_DST_ALPHA};
+  GLenum blendDstAlpha{GL_DST_ALPHA};
+  bool blendEnabled{false};
+  std::array<GLint, 4> viewport{7, 11, 1920, 1080};
+  bool scissorEnabled{true};
+  std::array<GLint, 4> scissorBox{13, 17, 1800, 1000};
+  GLuint generatedVertexArray{91};
+  bool failVertexArrayGeneration{false};
+  bool deletedPrivateVertexArray{false};
+
+  WaylandGuiCompositeGlApi Api()
+  {
+    WaylandGuiCompositeGlApi api;
+    api.getInteger = [this](GLenum name, GLint* value)
+    {
+      switch (name)
+      {
+        case GL_CURRENT_PROGRAM:
+          *value = program;
+          break;
+        case GL_VERTEX_ARRAY_BINDING:
+          *value = static_cast<GLint>(vertexArray);
+          break;
+        case GL_ARRAY_BUFFER_BINDING:
+          *value = static_cast<GLint>(arrayBuffer);
+          break;
+        case GL_ACTIVE_TEXTURE:
+          *value = static_cast<GLint>(activeTexture);
+          break;
+        case GL_TEXTURE_BINDING_2D:
+          *value = static_cast<GLint>(texture0);
+          break;
+        case GL_BLEND_SRC_RGB:
+          *value = static_cast<GLint>(blendSrcRgb);
+          break;
+        case GL_BLEND_DST_RGB:
+          *value = static_cast<GLint>(blendDstRgb);
+          break;
+        case GL_BLEND_SRC_ALPHA:
+          *value = static_cast<GLint>(blendSrcAlpha);
+          break;
+        case GL_BLEND_DST_ALPHA:
+          *value = static_cast<GLint>(blendDstAlpha);
+          break;
+        case GL_VIEWPORT:
+          std::copy(viewport.begin(), viewport.end(), value);
+          break;
+        case GL_SCISSOR_BOX:
+          std::copy(scissorBox.begin(), scissorBox.end(), value);
+          break;
+        default:
+          *value = 0;
+          break;
+      }
+    };
+    api.isEnabled = [this](GLenum capability)
+    { return capability == GL_BLEND ? blendEnabled : scissorEnabled; };
+    api.activeTexture = [this](GLenum texture) { activeTexture = texture; };
+    api.genVertexArrays = [this](GLsizei, GLuint* arrays)
+    { *arrays = failVertexArrayGeneration ? 0 : generatedVertexArray; };
+    api.bindVertexArray = [this](GLuint array) { vertexArray = array; };
+    api.useProgram = [this](GLuint value) { program = static_cast<GLint>(value); };
+    api.bindBuffer = [this](GLenum, GLuint value) { arrayBuffer = value; };
+    api.bindTexture = [this](GLenum, GLuint value) { texture0 = value; };
+    api.blendFuncSeparate = [this](GLenum srcRgb, GLenum dstRgb, GLenum srcAlpha,
+                                   GLenum dstAlpha)
+    {
+      blendSrcRgb = srcRgb;
+      blendDstRgb = dstRgb;
+      blendSrcAlpha = srcAlpha;
+      blendDstAlpha = dstAlpha;
+    };
+    api.enable = [this](GLenum capability)
+    {
+      if (capability == GL_BLEND)
+        blendEnabled = true;
+      else if (capability == GL_SCISSOR_TEST)
+        scissorEnabled = true;
+    };
+    api.disable = [this](GLenum capability)
+    {
+      if (capability == GL_BLEND)
+        blendEnabled = false;
+      else if (capability == GL_SCISSOR_TEST)
+        scissorEnabled = false;
+    };
+    api.scissor = [this](GLint x, GLint y, GLsizei width, GLsizei height)
+    { scissorBox = {x, y, width, height}; };
+    api.viewport = [this](GLint x, GLint y, GLsizei width, GLsizei height)
+    { viewport = {x, y, width, height}; };
+    api.deleteVertexArrays = [this](GLsizei, const GLuint* arrays)
+    { deletedPrivateVertexArray = *arrays == generatedVertexArray; };
+    return api;
+  }
+};
+
+void ExpectInvocationStateEqual(const FakeInvocationGl& actual, const FakeInvocationGl& expected)
+{
+  EXPECT_EQ(actual.program, expected.program);
+  EXPECT_EQ(actual.vertexArray, expected.vertexArray);
+  EXPECT_EQ(actual.arrayBuffer, expected.arrayBuffer);
+  EXPECT_EQ(actual.activeTexture, expected.activeTexture);
+  EXPECT_EQ(actual.texture0, expected.texture0);
+  EXPECT_EQ(actual.blendSrcRgb, expected.blendSrcRgb);
+  EXPECT_EQ(actual.blendDstRgb, expected.blendDstRgb);
+  EXPECT_EQ(actual.blendSrcAlpha, expected.blendSrcAlpha);
+  EXPECT_EQ(actual.blendDstAlpha, expected.blendDstAlpha);
+  EXPECT_EQ(actual.blendEnabled, expected.blendEnabled);
+  EXPECT_EQ(actual.viewport, expected.viewport);
+  EXPECT_EQ(actual.scissorEnabled, expected.scissorEnabled);
+  EXPECT_EQ(actual.scissorBox, expected.scissorBox);
+}
 
 void Activate(Fixture& fixture,
               const GuiCompositePreparationRequest& request,
@@ -379,6 +555,193 @@ TEST(TestWaylandGuiCompositeGlLifecycle,
   EXPECT_EQ(completion->resource.generation, *activeGeneration);
 }
 
+TEST(TestWaylandGuiCompositeGlLifecycle, RenderPassRestoresExactCapturedState)
+{
+  for (const bool scissorEnabled : {false, true})
+  {
+    Fixture fixture;
+    const auto request = Request(scissorEnabled ? 10 : 11);
+    Activate(fixture, request);
+
+    auto entry = CTestWaylandGuiCompositeGlLifecycleAccess::MakePassState(scissorEnabled);
+
+    std::optional<decltype(entry)> restored;
+    CTestWaylandGuiCompositeGlLifecycleAccess::SetGuiRenderPassStateHooks(
+        fixture.system, [&entry] { return entry; },
+        [&restored](const auto& state) { restored = state; });
+    CTestWaylandGuiCompositeGlLifecycleAccess::SetGuiTargetHooks(
+        fixture.system, [](const auto&, CSizeInt) { return true; },
+        [](const auto&, CSizeInt) {});
+
+    ASSERT_TRUE(CTestWaylandGuiCompositeGlLifecycleAccess::BeginExecuted(fixture.system, request));
+    CTestWaylandGuiCompositeGlLifecycleAccess::End(fixture.system);
+    ASSERT_TRUE(restored);
+    EXPECT_EQ(std::memcmp(restored->clearColor, entry.clearColor, sizeof(entry.clearColor)), 0);
+    EXPECT_EQ(std::memcmp(restored->colorWriteMask, entry.colorWriteMask,
+                          sizeof(entry.colorWriteMask)), 0);
+  }
+}
+
+TEST(TestWaylandGuiCompositeGlLifecycle, SuccessfulPassEstablishesExactPhysicalPresentationHandoff)
+{
+  Fixture fixture;
+  const auto request = Request(22);
+  Activate(fixture, request);
+  auto entry = CTestWaylandGuiCompositeGlLifecycleAccess::MakePassState(true);
+  std::optional<CSizeInt> handoffExtent;
+  CTestWaylandGuiCompositeGlLifecycleAccess::SetGuiRenderPassStateHooks(
+      fixture.system, [&entry] { return entry; }, [](const auto&) {});
+  CTestWaylandGuiCompositeGlLifecycleAccess::SetPresentationHandoffHook(
+      fixture.system, [&handoffExtent](CSizeInt extent) { handoffExtent = extent; });
+  CTestWaylandGuiCompositeGlLifecycleAccess::SetGuiTargetHooks(
+      fixture.system, [](const auto&, CSizeInt) { return true; },
+      [](const auto&, CSizeInt) {});
+
+  ASSERT_TRUE(CTestWaylandGuiCompositeGlLifecycleAccess::BeginExecuted(fixture.system, request));
+  CTestWaylandGuiCompositeGlLifecycleAccess::End(fixture.system);
+  ASSERT_TRUE(handoffExtent);
+  EXPECT_EQ(*handoffExtent, (CSizeInt{64, 64}));
+  EXPECT_FALSE(CTestWaylandGuiCompositeGlLifecycleAccess::HasPassState(fixture.system));
+}
+
+TEST(TestWaylandGuiCompositeGlLifecycle, RenderPassSnapshotIsDiscardedAtContextRetirement)
+{
+  Fixture fixture;
+  const auto request = Request(20);
+  Activate(fixture, request);
+  auto entry = CTestWaylandGuiCompositeGlLifecycleAccess::MakePassState(true);
+  CTestWaylandGuiCompositeGlLifecycleAccess::SetGuiRenderPassStateHooks(
+      fixture.system, [&entry] { return entry; }, [](const auto&) {});
+  CTestWaylandGuiCompositeGlLifecycleAccess::SetGuiTargetHooks(
+      fixture.system, [](const auto&, CSizeInt) { return true; },
+      [](const auto&, CSizeInt) {});
+
+  ASSERT_TRUE(CTestWaylandGuiCompositeGlLifecycleAccess::BeginExecuted(fixture.system, request));
+  ASSERT_TRUE(CTestWaylandGuiCompositeGlLifecycleAccess::HasPassState(fixture.system));
+  CTestWaylandGuiCompositeGlLifecycleAccess::ContextDestroyed(fixture.system);
+  EXPECT_FALSE(CTestWaylandGuiCompositeGlLifecycleAccess::HasPassState(fixture.system));
+}
+
+TEST(TestWaylandGuiCompositeGlLifecycle, DuplicateRenderPassCaptureFailsWithoutOverwritingEntry)
+{
+  Fixture fixture;
+  const auto request = Request(21);
+  Activate(fixture, request);
+  auto entry = CTestWaylandGuiCompositeGlLifecycleAccess::MakePassState(false);
+  int captureCount = 0;
+  CTestWaylandGuiCompositeGlLifecycleAccess::SetGuiRenderPassStateHooks(
+      fixture.system,
+      [&entry, &captureCount]
+      {
+        ++captureCount;
+        return entry;
+      },
+      [](const auto&) {});
+  CTestWaylandGuiCompositeGlLifecycleAccess::SetGuiTargetHooks(
+      fixture.system, [](const auto&, CSizeInt) { return true; },
+      [](const auto&, CSizeInt) {});
+
+  ASSERT_TRUE(CTestWaylandGuiCompositeGlLifecycleAccess::BeginExecuted(fixture.system, request));
+  ASSERT_TRUE(CTestWaylandGuiCompositeGlLifecycleAccess::HasPassState(fixture.system));
+  EXPECT_FALSE(CTestWaylandGuiCompositeGlLifecycleAccess::BeginExecuted(fixture.system, request));
+  EXPECT_EQ(captureCount, 1);
+  EXPECT_TRUE(CTestWaylandGuiCompositeGlLifecycleAccess::HasPassState(fixture.system));
+  CTestWaylandGuiCompositeGlLifecycleAccess::ContextDestroyed(fixture.system);
+}
+
+TEST(TestWaylandGuiCompositeGlLifecycle, InvocationGuardRestoresExactStateAndPrivateVao)
+{
+  for (const bool scissorEnabled : {false, true})
+  {
+    for (const bool blendEnabled : {false, true})
+    {
+      FakeInvocationGl fake;
+      fake.scissorEnabled = scissorEnabled;
+      fake.blendEnabled = blendEnabled;
+      const auto expected = fake;
+      auto api = fake.Api();
+      {
+        CWaylandGuiCompositeInvocationStateGuard guard(api);
+        ASSERT_TRUE(guard.IsValid());
+        EXPECT_EQ(fake.vertexArray, fake.generatedVertexArray);
+
+        fake.program = 101;
+        fake.vertexArray = 202;
+        fake.arrayBuffer = 303;
+        fake.activeTexture = GL_TEXTURE7;
+        fake.texture0 = 404;
+        fake.blendSrcRgb = GL_SRC_ALPHA;
+        fake.blendDstRgb = GL_ONE_MINUS_SRC_ALPHA;
+        fake.blendSrcAlpha = GL_ONE;
+        fake.blendDstAlpha = GL_ZERO;
+        fake.blendEnabled = !blendEnabled;
+        fake.viewport = {1, 2, 3, 4};
+        fake.scissorEnabled = !scissorEnabled;
+        fake.scissorBox = {5, 6, 7, 8};
+      }
+      ExpectInvocationStateEqual(fake, expected);
+      EXPECT_TRUE(fake.deletedPrivateVertexArray);
+    }
+  }
+}
+
+TEST(TestWaylandGuiCompositeGlLifecycle, InvocationGuardRestoresStateOnEarlyReturn)
+{
+  FakeInvocationGl fake;
+  const auto expected = fake;
+  auto api = fake.Api();
+  const auto containedEarlyReturn = [&]
+  {
+    CWaylandGuiCompositeInvocationStateGuard guard(api);
+    ASSERT_TRUE(guard.IsValid());
+    fake.program = 909;
+    fake.activeTexture = GL_TEXTURE6;
+    fake.scissorEnabled = false;
+    return;
+  };
+  containedEarlyReturn();
+  ExpectInvocationStateEqual(fake, expected);
+}
+
+TEST(TestWaylandGuiCompositeGlLifecycle, InvocationGuardFailureRestoresConstructionState)
+{
+  FakeInvocationGl fake;
+  fake.failVertexArrayGeneration = true;
+  const auto expected = fake;
+  auto api = fake.Api();
+  {
+    CWaylandGuiCompositeInvocationStateGuard guard(api);
+    EXPECT_FALSE(guard.IsValid());
+  }
+  ExpectInvocationStateEqual(fake, expected);
+  EXPECT_FALSE(fake.deletedPrivateVertexArray);
+}
+
+TEST(TestWaylandGuiCompositeGlLifecycle, InvocationGuardRepeatedUseDoesNotLeakState)
+{
+  FakeInvocationGl fake;
+  auto api = fake.Api();
+  const auto first = fake;
+  {
+    CWaylandGuiCompositeInvocationStateGuard guard(api);
+    ASSERT_TRUE(guard.IsValid());
+    fake.program = 1001;
+    fake.vertexArray = 1002;
+  }
+  ExpectInvocationStateEqual(fake, first);
+
+  fake.program = 2001;
+  fake.vertexArray = 2002;
+  const auto second = fake;
+  {
+    CWaylandGuiCompositeInvocationStateGuard guard(api);
+    ASSERT_TRUE(guard.IsValid());
+    fake.program = 3001;
+    fake.vertexArray = 3002;
+  }
+  ExpectInvocationStateEqual(fake, second);
+}
+
 TEST(TestWaylandGuiCompositeGlLifecycle, FullValidityRetainsOddPhysicalBackingExtent)
 {
   Fixture fixture;
@@ -386,10 +749,13 @@ TEST(TestWaylandGuiCompositeGlLifecycle, FullValidityRetainsOddPhysicalBackingEx
   Activate(fixture, request, {3840, 2161});
 
   std::optional<CSizeInt> clearedExtent;
+  std::optional<CSizeInt> handoffExtent;
   CTestWaylandGuiCompositeGlLifecycleAccess::SetGuiTargetHooks(
       fixture.system,
       [](const auto&, CSizeInt) { return true; },
       [&clearedExtent](const auto&, CSizeInt extent) { clearedExtent = extent; });
+  CTestWaylandGuiCompositeGlLifecycleAccess::SetPresentationHandoffHook(
+      fixture.system, [&handoffExtent](CSizeInt extent) { handoffExtent = extent; });
 
   ASSERT_TRUE(CTestWaylandGuiCompositeGlLifecycleAccess::BeginExecuted(fixture.system, request));
   ASSERT_TRUE(clearedExtent);
@@ -397,11 +763,45 @@ TEST(TestWaylandGuiCompositeGlLifecycle, FullValidityRetainsOddPhysicalBackingEx
   CTestWaylandGuiCompositeGlLifecycleAccess::SetGuiElementCount(fixture.system, 1);
   CTestWaylandGuiCompositeGlLifecycleAccess::ObserveRenderExecution(fixture.system, true);
   CTestWaylandGuiCompositeGlLifecycleAccess::End(fixture.system);
+  ASSERT_TRUE(handoffExtent);
+  EXPECT_EQ(*handoffExtent, (CSizeInt{3840, 2161}));
 
   const auto validity = CTestWaylandGuiCompositeGlLifecycleAccess::ContentValidity(fixture.system);
   ASSERT_TRUE(validity);
   ASSERT_EQ(validity->validRegion.rectangles.size(), 1U);
   EXPECT_EQ(validity->validRegion.rectangles.front(), (CRectInt{0, 0, 3840, 2161}));
+}
+
+TEST(TestWaylandGuiCompositeGlLifecycle, TransparentGuiStillEstablishesPresentationHandoff)
+{
+  Fixture fixture;
+  const auto request = Request(23);
+  Activate(fixture, request, {3840, 2161});
+  CTestWaylandGuiCompositeGlLifecycleAccess::SetContent(
+      fixture.system, GuiContentKind::TRANSPARENT);
+  std::optional<CSizeInt> handoffExtent;
+  CTestWaylandGuiCompositeGlLifecycleAccess::SetPresentationHandoffHook(
+      fixture.system, [&handoffExtent](CSizeInt extent) { handoffExtent = extent; });
+
+  ASSERT_TRUE(CTestWaylandGuiCompositeGlLifecycleAccess::Begin(fixture.system, request));
+  CTestWaylandGuiCompositeGlLifecycleAccess::End(fixture.system);
+  ASSERT_TRUE(handoffExtent);
+  EXPECT_EQ(*handoffExtent, (CSizeInt{3840, 2161}));
+}
+
+TEST(TestWaylandGuiCompositeGlLifecycle, GuiSkippedStillEstablishesPresentationHandoff)
+{
+  Fixture fixture;
+  const auto request = Request(24);
+  Activate(fixture, request, {3840, 2161});
+  std::optional<CSizeInt> handoffExtent;
+  CTestWaylandGuiCompositeGlLifecycleAccess::SetPresentationHandoffHook(
+      fixture.system, [&handoffExtent](CSizeInt extent) { handoffExtent = extent; });
+
+  ASSERT_TRUE(CTestWaylandGuiCompositeGlLifecycleAccess::Begin(fixture.system, request));
+  CTestWaylandGuiCompositeGlLifecycleAccess::End(fixture.system);
+  ASSERT_TRUE(handoffExtent);
+  EXPECT_EQ(*handoffExtent, (CSizeInt{3840, 2161}));
 }
 
 TEST(TestWaylandGuiCompositeGlLifecycle, NewActiveResourceStartsWithUndefinedContent)
@@ -503,8 +903,12 @@ TEST(TestWaylandGuiCompositeGlLifecycle,
        .markUnavailable = {},
        .revoke = {},
        .initializeOpaqueDefaultFramebuffer = {},
+       .establishDefaultFramebufferPresentationState = {},
        .beginGuiTarget = {},
-       .clearGuiTarget = {}});
+       .clearGuiTarget = {},
+       .captureGuiRenderPassState = {},
+       .restoreGuiRenderPassState = {},
+       .invocationGlApi = {}});
 
   EXPECT_TRUE(CTestWaylandGuiCompositeGlLifecycleAccess::RetireForWindowShutdown(fixture.system));
   EXPECT_EQ(fixture.cleanupCount, 1);

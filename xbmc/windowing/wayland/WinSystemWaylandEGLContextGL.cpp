@@ -34,7 +34,88 @@
 
 #include <EGL/eglext.h>
 
+namespace
+{
+KODI::WINDOWING::WAYLAND::WaylandGuiCompositeGlApi MakeRealWaylandGuiCompositeGlApi()
+{
+  KODI::WINDOWING::WAYLAND::WaylandGuiCompositeGlApi api;
+  api.getInteger = [](GLenum name, GLint* value) { glGetIntegerv(name, value); };
+  api.isEnabled = [](GLenum capability) { return glIsEnabled(capability); };
+  api.activeTexture = [](GLenum texture) { glActiveTexture(texture); };
+  api.genVertexArrays = [](GLsizei count, GLuint* arrays) { glGenVertexArrays(count, arrays); };
+  api.bindVertexArray = [](GLuint array) { glBindVertexArray(array); };
+  api.useProgram = [](GLuint program) { glUseProgram(program); };
+  api.bindBuffer = [](GLenum target, GLuint buffer) { glBindBuffer(target, buffer); };
+  api.bindTexture = [](GLenum target, GLuint texture) { glBindTexture(target, texture); };
+  api.blendFuncSeparate = [](GLenum srcRgb, GLenum dstRgb, GLenum srcAlpha, GLenum dstAlpha)
+  { glBlendFuncSeparate(srcRgb, dstRgb, srcAlpha, dstAlpha); };
+  api.enable = [](GLenum capability) { glEnable(capability); };
+  api.disable = [](GLenum capability) { glDisable(capability); };
+  api.scissor = [](GLint x, GLint y, GLsizei width, GLsizei height)
+  { glScissor(x, y, width, height); };
+  api.viewport = [](GLint x, GLint y, GLsizei width, GLsizei height)
+  { glViewport(x, y, width, height); };
+  api.deleteVertexArrays = [](GLsizei count, const GLuint* arrays)
+  { glDeleteVertexArrays(count, arrays); };
+  return api;
+}
+} // namespace
+
 using namespace KODI::WINDOWING::WAYLAND;
+
+CWaylandGuiCompositeInvocationStateGuard::CWaylandGuiCompositeInvocationStateGuard(
+    const WaylandGuiCompositeGlApi& api)
+  : m_api(api)
+{
+  m_api.getInteger(GL_CURRENT_PROGRAM, &m_program);
+  m_api.getInteger(GL_VERTEX_ARRAY_BINDING, &m_vertexArray);
+  m_api.getInteger(GL_ARRAY_BUFFER_BINDING, &m_arrayBuffer);
+  m_api.getInteger(GL_ACTIVE_TEXTURE, &m_activeTexture);
+  m_api.activeTexture(GL_TEXTURE0);
+  m_api.getInteger(GL_TEXTURE_BINDING_2D, &m_texture0);
+  m_api.getInteger(GL_BLEND_SRC_RGB, &m_blendSrcRgb);
+  m_api.getInteger(GL_BLEND_DST_RGB, &m_blendDstRgb);
+  m_api.getInteger(GL_BLEND_SRC_ALPHA, &m_blendSrcAlpha);
+  m_api.getInteger(GL_BLEND_DST_ALPHA, &m_blendDstAlpha);
+  m_blendEnabled = m_api.isEnabled(GL_BLEND);
+  m_api.getInteger(GL_VIEWPORT, m_viewport);
+  m_scissorEnabled = m_api.isEnabled(GL_SCISSOR_TEST);
+  m_api.getInteger(GL_SCISSOR_BOX, m_scissorBox);
+
+  m_api.genVertexArrays(1, &m_privateVertexArray);
+  if (m_privateVertexArray != 0)
+    m_api.bindVertexArray(m_privateVertexArray);
+}
+
+CWaylandGuiCompositeInvocationStateGuard::~CWaylandGuiCompositeInvocationStateGuard()
+{
+  m_api.useProgram(static_cast<GLuint>(m_program));
+  m_api.bindVertexArray(static_cast<GLuint>(m_vertexArray));
+  m_api.bindBuffer(GL_ARRAY_BUFFER, static_cast<GLuint>(m_arrayBuffer));
+
+  m_api.activeTexture(GL_TEXTURE0);
+  m_api.bindTexture(GL_TEXTURE_2D, static_cast<GLuint>(m_texture0));
+  m_api.activeTexture(static_cast<GLenum>(m_activeTexture));
+
+  m_api.blendFuncSeparate(static_cast<GLenum>(m_blendSrcRgb),
+                          static_cast<GLenum>(m_blendDstRgb),
+                          static_cast<GLenum>(m_blendSrcAlpha),
+                          static_cast<GLenum>(m_blendDstAlpha));
+  if (m_blendEnabled == GL_TRUE)
+    m_api.enable(GL_BLEND);
+  else
+    m_api.disable(GL_BLEND);
+
+  if (m_scissorEnabled == GL_TRUE)
+    m_api.enable(GL_SCISSOR_TEST);
+  else
+    m_api.disable(GL_SCISSOR_TEST);
+  m_api.scissor(m_scissorBox[0], m_scissorBox[1], m_scissorBox[2], m_scissorBox[3]);
+  m_api.viewport(m_viewport[0], m_viewport[1], m_viewport[2], m_viewport[3]);
+
+  if (m_privateVertexArray != 0)
+    m_api.deleteVertexArrays(1, &m_privateVertexArray);
+}
 
 void CWinSystemWaylandEGLContextGL::Register()
 {
@@ -651,6 +732,8 @@ bool CWinSystemWaylandEGLContextGL::OnContextDestroying()
 
 bool CWinSystemWaylandEGLContextGL::RetireGuiCompositeResourcesForWindowDestruction()
 {
+  m_guiRenderPassGlState.reset();
+
   // Application shutdown has already revoked the exact participant through
   // ColorManager. Unlike ordinary context loss, this terminal physical path
   // must report COMPLETE for each matching resource while the EGL context is
@@ -896,6 +979,10 @@ void CWinSystemWaylandEGLContextGL::SynchronizeModernGuiActivation()
 
 void CWinSystemWaylandEGLContextGL::DestroyModernGuiResourcesForContext()
 {
+  // Context retirement is a terminal boundary for captured GL pass state.
+  // Never restore it into a successor context.
+  m_guiRenderPassGlState.reset();
+
   if (m_candidateModernGuiResource)
   {
     const KODI::VIDEO::GuiCompositeParticipantCandidate candidate{
@@ -1025,6 +1112,69 @@ bool CWinSystemWaylandEGLContextGL::ShouldProduceModernGuiCandidate(
          KODI::VIDEO::SameGuiCompositePreparationRequest(*participant->preparing, request);
 }
 
+bool CWinSystemWaylandEGLContextGL::CaptureGuiRenderPassGlState()
+{
+  if (m_guiRenderPassGlState)
+  {
+    CLog::Log(LOGERROR,
+              "CWinSystemWaylandEGLContextGL: duplicate GUI render-pass GL-state capture");
+    return false;
+  }
+
+  if (m_guiCompositeBackendTestHooks &&
+      m_guiCompositeBackendTestHooks->captureGuiRenderPassState)
+  {
+    m_guiRenderPassGlState =
+        m_guiCompositeBackendTestHooks->captureGuiRenderPassState();
+    return true;
+  }
+
+  GuiRenderPassGlStateSnapshot state;
+  glGetFloatv(GL_COLOR_CLEAR_VALUE, state.clearColor);
+  glGetBooleanv(GL_COLOR_WRITEMASK, state.colorWriteMask);
+  m_guiRenderPassGlState = state;
+  return true;
+}
+
+void CWinSystemWaylandEGLContextGL::RestoreGuiRenderPassGlState()
+{
+  if (!m_guiRenderPassGlState)
+    return;
+
+  const auto state = *m_guiRenderPassGlState;
+  if (m_guiCompositeBackendTestHooks &&
+      m_guiCompositeBackendTestHooks->restoreGuiRenderPassState)
+  {
+    m_guiCompositeBackendTestHooks->restoreGuiRenderPassState(state);
+    m_guiRenderPassGlState.reset();
+    return;
+  }
+
+  glColorMask(state.colorWriteMask[0], state.colorWriteMask[1], state.colorWriteMask[2],
+              state.colorWriteMask[3]);
+  glClearColor(state.clearColor[0], state.clearColor[1], state.clearColor[2],
+               state.clearColor[3]);
+  m_guiRenderPassGlState.reset();
+}
+
+void CWinSystemWaylandEGLContextGL::EstablishDefaultFramebufferPresentationState(CSizeInt extent)
+{
+  if (extent.Width() <= 0 || extent.Height() <= 0)
+    return;
+
+  if (m_guiCompositeBackendTestHooks &&
+      m_guiCompositeBackendTestHooks->establishDefaultFramebufferPresentationState)
+  {
+    m_guiCompositeBackendTestHooks->establishDefaultFramebufferPresentationState(extent);
+    return;
+  }
+
+  glBindFramebuffer(GL_FRAMEBUFFER, 0);
+  glViewport(0, 0, extent.Width(), extent.Height());
+  glScissor(0, 0, extent.Width(), extent.Height());
+  glDisable(GL_SCISSOR_TEST);
+}
+
 bool CWinSystemWaylandEGLContextGL::BeginModernGuiComposite(
     const KODI::VIDEO::GuiCompositePreparationRequest& request,
     bool guiWillRender)
@@ -1101,18 +1251,36 @@ bool CWinSystemWaylandEGLContextGL::BeginModernGuiComposite(
   m_boundModernGuiResource = active.identity;
   active.contentValidity.reset();
   active.producerCompletion.reset();
-  if (m_guiCompositeBackendTestHooks && m_guiCompositeBackendTestHooks->clearGuiTarget)
+  if (m_guiCompositeBackendTestHooks &&
+      m_guiCompositeBackendTestHooks->captureGuiRenderPassState)
+  {
+    if (!CaptureGuiRenderPassGlState())
+    {
+      if ((!m_guiCompositeBackendTestHooks ||
+           !m_guiCompositeBackendTestHooks->beginGuiTarget) &&
+          active.fbo)
+        active.fbo->EndRender();
+      m_boundModernGuiResource.reset();
+      m_modernGuiRendering = false;
+      return false;
+    }
+    if (m_guiCompositeBackendTestHooks->clearGuiTarget)
+      m_guiCompositeBackendTestHooks->clearGuiTarget(active.identity, targetExtent);
+  }
+  else if (m_guiCompositeBackendTestHooks && m_guiCompositeBackendTestHooks->clearGuiTarget)
   {
     m_guiCompositeBackendTestHooks->clearGuiTarget(active.identity, targetExtent);
   }
   else
   {
-    GLint previousScissorBox[4] = {};
-    GLfloat previousClearColor[4] = {};
-    GLboolean previousColorMask[4] = {};
-    glGetIntegerv(GL_SCISSOR_BOX, previousScissorBox);
-    glGetFloatv(GL_COLOR_CLEAR_VALUE, previousClearColor);
-    glGetBooleanv(GL_COLOR_WRITEMASK, previousColorMask);
+    if (!CaptureGuiRenderPassGlState())
+    {
+      if (active.fbo)
+        active.fbo->EndRender();
+      m_boundModernGuiResource.reset();
+      m_modernGuiRendering = false;
+      return false;
+    }
 
     glViewport(0, 0, static_cast<GLsizei>(active.width), static_cast<GLsizei>(active.height));
     glScissor(0, 0, static_cast<GLsizei>(active.width), static_cast<GLsizei>(active.height));
@@ -1121,12 +1289,11 @@ bool CWinSystemWaylandEGLContextGL::BeginModernGuiComposite(
     glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
     glClear(GL_COLOR_BUFFER_BIT);
 
-    glColorMask(previousColorMask[0], previousColorMask[1], previousColorMask[2],
-                previousColorMask[3]);
-    glClearColor(previousClearColor[0], previousClearColor[1], previousClearColor[2],
-                 previousClearColor[3]);
-    glScissor(previousScissorBox[0], previousScissorBox[1], previousScissorBox[2],
-              previousScissorBox[3]);
+    const auto& state = *m_guiRenderPassGlState;
+    glColorMask(state.colorWriteMask[0], state.colorWriteMask[1], state.colorWriteMask[2],
+                state.colorWriteMask[3]);
+    glClearColor(state.clearColor[0], state.clearColor[1], state.clearColor[2],
+                 state.clearColor[3]);
   }
   active.clean = true;
   active.semantics.content = KODI::VIDEO::GuiContentKind::TRANSPARENT;
@@ -1148,6 +1315,8 @@ void CWinSystemWaylandEGLContextGL::EndModernGuiComposite()
 {
   if (!m_modernGuiRendering || !m_activeModernGuiResource)
     return;
+  const CSizeInt presentationExtent{m_activeModernGuiResource->width,
+                                    m_activeModernGuiResource->height};
   const auto boundIdentity = m_boundModernGuiResource;
   if (m_activeModernGuiResource->guiWillRender &&
       (!m_guiCompositeBackendTestHooks || !m_guiCompositeBackendTestHooks->beginGuiTarget) &&
@@ -1175,9 +1344,22 @@ void CWinSystemWaylandEGLContextGL::EndModernGuiComposite()
   }
   else
   {
+    GLboolean previousColorMask[4] = {};
+    GLfloat previousClearColor[4] = {};
+    glGetBooleanv(GL_COLOR_WRITEMASK, previousColorMask);
+    glGetFloatv(GL_COLOR_CLEAR_VALUE, previousClearColor);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDisable(GL_SCISSOR_TEST);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
     glClear(GL_COLOR_BUFFER_BIT);
+    glColorMask(previousColorMask[0], previousColorMask[1], previousColorMask[2],
+                previousColorMask[3]);
+    glClearColor(previousClearColor[0], previousClearColor[1], previousClearColor[2],
+                 previousClearColor[3]);
   }
+  EstablishDefaultFramebufferPresentationState(presentationExtent);
+  RestoreGuiRenderPassGlState();
 }
 
 void CWinSystemWaylandEGLContextGL::PublishFullModernGuiValidity()
@@ -1312,11 +1494,19 @@ void CWinSystemWaylandEGLContextGL::CompositeModernGui()
   if (targetUse)
     static_cast<void>(BeginGuiConsumerUse(active.identity, *targetUse));
 
-  GLint previousViewport[4] = {};
-  glGetIntegerv(GL_VIEWPORT, previousViewport);
-  GLint previousScissorBox[4] = {};
-  glGetIntegerv(GL_SCISSOR_BOX, previousScissorBox);
-  const GLboolean previousScissorEnabled = glIsEnabled(GL_SCISSOR_TEST);
+  const auto realGlApi = MakeRealWaylandGuiCompositeGlApi();
+  const auto& glApi = m_guiCompositeBackendTestHooks &&
+                              m_guiCompositeBackendTestHooks->invocationGlApi
+                          ? *m_guiCompositeBackendTestHooks->invocationGlApi
+                          : realGlApi;
+  CWaylandGuiCompositeInvocationStateGuard stateGuard(glApi);
+  if (!stateGuard.IsValid())
+  {
+    if (targetUse)
+      static_cast<void>(EndGuiConsumerUse(active.identity, *targetUse));
+    return;
+  }
+
   glViewport(0, 0, static_cast<GLsizei>(physicalExtent.Width()),
              static_cast<GLsizei>(physicalExtent.Height()));
   glScissor(0, 0, static_cast<GLsizei>(physicalExtent.Width()),
@@ -1355,19 +1545,6 @@ void CWinSystemWaylandEGLContextGL::CompositeModernGui()
   glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
   glDeleteBuffers(3, vbo);
   active.shader->Disable();
-  glDisable(GL_BLEND);
-  glBindTexture(GL_TEXTURE_2D, 0);
-  if (previousScissorEnabled == GL_TRUE)
-  {
-    glEnable(GL_SCISSOR_TEST);
-    glScissor(previousScissorBox[0], previousScissorBox[1], previousScissorBox[2],
-              previousScissorBox[3]);
-  }
-  else
-  {
-    glDisable(GL_SCISSOR_TEST);
-  }
-  glViewport(previousViewport[0], previousViewport[1], previousViewport[2], previousViewport[3]);
 
   if (targetUse)
     static_cast<void>(EndGuiConsumerUse(active.identity, *targetUse));
@@ -1539,14 +1716,26 @@ GuiCompositeRenderDisposition CWinSystemWaylandEGLContextGL::BeginGuiComposite(b
     return publishDisposition(GuiCompositeRenderDisposition::DIRECT);
   }
 
+  if (!CaptureGuiRenderPassGlState())
+  {
+    m_guiFbo.EndRender();
+    m_guiCompositing = false;
+    return publishDisposition(GuiCompositeRenderDisposition::DIRECT);
+  }
   glViewport(0, 0, static_cast<GLsizei>(m_guiFboWidth), static_cast<GLsizei>(m_guiFboHeight));
   glScissor(0, 0, static_cast<GLsizei>(m_guiFboWidth), static_cast<GLsizei>(m_guiFboHeight));
   glDisable(GL_SCISSOR_TEST);
 
   if (!m_guiFboClean)
   {
+    const auto& state = *m_guiRenderPassGlState;
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
     glClear(GL_COLOR_BUFFER_BIT);
+    glColorMask(state.colorWriteMask[0], state.colorWriteMask[1], state.colorWriteMask[2],
+                state.colorWriteMask[3]);
+    glClearColor(state.clearColor[0], state.clearColor[1], state.clearColor[2],
+                 state.clearColor[3]);
     m_guiFboClean = true;
   }
 
@@ -1566,8 +1755,21 @@ void CWinSystemWaylandEGLContextGL::EndGuiComposite()
   if (m_guiWillRender)
     m_guiFbo.EndRender();
 
+  GLboolean previousColorMask[4] = {};
+  GLfloat previousClearColor[4] = {};
+  glGetBooleanv(GL_COLOR_WRITEMASK, previousColorMask);
+  glGetFloatv(GL_COLOR_CLEAR_VALUE, previousClearColor);
+  glBindFramebuffer(GL_FRAMEBUFFER, 0);
+  glDisable(GL_SCISSOR_TEST);
+  glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
   glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
   glClear(GL_COLOR_BUFFER_BIT);
+  glColorMask(previousColorMask[0], previousColorMask[1], previousColorMask[2],
+              previousColorMask[3]);
+  glClearColor(previousClearColor[0], previousClearColor[1], previousClearColor[2],
+               previousClearColor[3]);
+  EstablishDefaultFramebufferPresentationState({m_guiFboWidth, m_guiFboHeight});
+  RestoreGuiRenderPassGlState();
 }
 
 void CWinSystemWaylandEGLContextGL::CompositeGui()
@@ -1594,12 +1796,14 @@ void CWinSystemWaylandEGLContextGL::CompositeGui()
     return;
   }
 
-  GLint previousViewport[4] = {};
-  glGetIntegerv(GL_VIEWPORT, previousViewport);
-
-  GLint previousScissorBox[4] = {};
-  glGetIntegerv(GL_SCISSOR_BOX, previousScissorBox);
-  const GLboolean previousScissorEnabled = glIsEnabled(GL_SCISSOR_TEST);
+  const auto realGlApi = MakeRealWaylandGuiCompositeGlApi();
+  const auto& glApi = m_guiCompositeBackendTestHooks &&
+                              m_guiCompositeBackendTestHooks->invocationGlApi
+                          ? *m_guiCompositeBackendTestHooks->invocationGlApi
+                          : realGlApi;
+  CWaylandGuiCompositeInvocationStateGuard stateGuard(glApi);
+  if (!stateGuard.IsValid())
+    return;
 
   glViewport(0, 0, static_cast<GLsizei>(m_guiFboWidth), static_cast<GLsizei>(m_guiFboHeight));
   glScissor(0, 0, static_cast<GLsizei>(m_guiFboWidth), static_cast<GLsizei>(m_guiFboHeight));
@@ -1665,23 +1869,4 @@ void CWinSystemWaylandEGLContextGL::CompositeGui()
   glDeleteBuffers(3, vbo);
 
   m_compositeShader->Disable();
-
-  glDisable(GL_BLEND);
-  glBindTexture(GL_TEXTURE_2D, 0);
-
-  if (previousScissorEnabled == GL_TRUE)
-  {
-    glEnable(GL_SCISSOR_TEST);
-    glScissor(previousScissorBox[0], previousScissorBox[1], previousScissorBox[2],
-              previousScissorBox[3]);
-  }
-else
-{
-  glDisable(GL_SCISSOR_TEST);
-}
-
-glViewport(previousViewport[0],
-           previousViewport[1],
-           previousViewport[2],
-           previousViewport[3]);
 }

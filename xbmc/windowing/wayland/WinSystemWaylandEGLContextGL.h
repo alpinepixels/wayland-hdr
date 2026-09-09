@@ -76,6 +76,57 @@ struct OpenGLVideoPresentationDamage
   }
 };
 
+// This table is intentionally local to the Wayland GUI composite boundary.
+// It permits the state guard to be tested without requiring a live EGL
+// drawable; production supplies direct OpenGL calls.
+struct WaylandGuiCompositeGlApi
+{
+  std::function<void(GLenum, GLint*)> getInteger;
+  std::function<GLboolean(GLenum)> isEnabled;
+  std::function<void(GLenum)> activeTexture;
+  std::function<void(GLsizei, GLuint*)> genVertexArrays;
+  std::function<void(GLuint)> bindVertexArray;
+  std::function<void(GLuint)> useProgram;
+  std::function<void(GLenum, GLuint)> bindBuffer;
+  std::function<void(GLenum, GLuint)> bindTexture;
+  std::function<void(GLenum, GLenum, GLenum, GLenum)> blendFuncSeparate;
+  std::function<void(GLenum)> enable;
+  std::function<void(GLenum)> disable;
+  std::function<void(GLint, GLint, GLsizei, GLsizei)> scissor;
+  std::function<void(GLint, GLint, GLsizei, GLsizei)> viewport;
+  std::function<void(GLsizei, const GLuint*)> deleteVertexArrays;
+};
+
+class CWaylandGuiCompositeInvocationStateGuard
+{
+public:
+  explicit CWaylandGuiCompositeInvocationStateGuard(const WaylandGuiCompositeGlApi& api);
+  CWaylandGuiCompositeInvocationStateGuard(
+      const CWaylandGuiCompositeInvocationStateGuard&) = delete;
+  CWaylandGuiCompositeInvocationStateGuard& operator=(
+      const CWaylandGuiCompositeInvocationStateGuard&) = delete;
+  ~CWaylandGuiCompositeInvocationStateGuard();
+
+  [[nodiscard]] bool IsValid() const { return m_privateVertexArray != 0; }
+
+private:
+  const WaylandGuiCompositeGlApi& m_api;
+  GLint m_program{};
+  GLint m_vertexArray{};
+  GLint m_arrayBuffer{};
+  GLint m_activeTexture{GL_TEXTURE0};
+  GLint m_texture0{};
+  GLint m_blendSrcRgb{};
+  GLint m_blendDstRgb{};
+  GLint m_blendSrcAlpha{};
+  GLint m_blendDstAlpha{};
+  GLboolean m_blendEnabled{GL_FALSE};
+  GLint m_viewport[4]{};
+  GLboolean m_scissorEnabled{GL_FALSE};
+  GLint m_scissorBox[4]{};
+  GLuint m_privateVertexArray{};
+};
+
 [[nodiscard]] inline bool IsCurrentOpenGLVideoPresentationDamage(
     const std::optional<KODI::WINDOWING::PresentationGeometry>& geometry,
     const OpenGLVideoPresentationDamage& damage)
@@ -229,6 +280,12 @@ protected:
      CSizeInt attachedBuffer;
    };
 
+   struct GuiRenderPassGlStateSnapshot
+   {
+     GLfloat clearColor[4]{};
+     GLboolean colorWriteMask[4]{};
+   };
+
    // Backend-local deterministic seam for kodi-test. Production leaves this
    // unset and uses the real shader/FBO construction below.
    struct GuiCompositeBackendTestHooks
@@ -255,16 +312,25 @@ protected:
      // final-default-framebuffer isolation path when kodi-test has no EGL
      // drawable. Production leaves it unset and issues the real GL clear.
      std::function<void(CSizeInt)> initializeOpaqueDefaultFramebuffer;
+     std::function<void(CSizeInt)> establishDefaultFramebufferPresentationState;
      std::function<bool(const KODI::VIDEO::GuiCompositeResourceIdentity&, CSizeInt)>
          beginGuiTarget;
      std::function<void(const KODI::VIDEO::GuiCompositeResourceIdentity&, CSizeInt)>
          clearGuiTarget;
+     // Deterministic state-boundary seam for kodi-test. Production leaves
+     // these unset and captures/restores the real current GL state.
+     std::function<GuiRenderPassGlStateSnapshot()> captureGuiRenderPassState;
+     std::function<void(const GuiRenderPassGlStateSnapshot&)> restoreGuiRenderPassState;
+     std::optional<WaylandGuiCompositeGlApi> invocationGlApi;
    };
 
    [[nodiscard]] bool BeginModernGuiComposite(
        const KODI::VIDEO::GuiCompositePreparationRequest& request,
        bool guiWillRender);
    void EndModernGuiComposite();
+   [[nodiscard]] bool CaptureGuiRenderPassGlState();
+   void RestoreGuiRenderPassGlState();
+   void EstablishDefaultFramebufferPresentationState(CSizeInt extent);
    void PublishFullModernGuiValidity();
    [[nodiscard]] std::optional<KODI::VIDEO::GuiSemanticState>
    GetModernGuiSemanticState() const;
@@ -338,6 +404,7 @@ protected:
    int m_hdrEglAlphaSize{0};
    std::optional<GuiCompositeBackendTestHooks> m_guiCompositeBackendTestHooks;
    std::optional<KODI::VIDEO::GuiCompositeResourceIdentity> m_boundModernGuiResource;
+   std::optional<GuiRenderPassGlStateSnapshot> m_guiRenderPassGlState;
 
    // Process/render-thread-owned applied state.
    // Published at BeginGuiComposite so renderer-layer routing can use the
