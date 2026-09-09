@@ -70,6 +70,7 @@ void CDVDStreamInfo::Clear()
   stereo_mode.clear();
   dovi = {};
   containerAssociation.reset();
+  sourceCodedFormat = {};
 
   channels   = 0;
   samplerate = 0;
@@ -242,6 +243,7 @@ void CDVDStreamInfo::Assign(const CDVDStreamInfo& right, bool withextradata)
   stereo_mode = right.stereo_mode;
   dovi = right.dovi;
   containerAssociation = right.containerAssociation;
+  sourceCodedFormat = right.sourceCodedFormat;
 
   // AUDIO
   channels      = right.channels;

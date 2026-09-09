@@ -9,6 +9,7 @@
 #pragma once
 
 #include "Interface/StreamInfo.h"
+#include "cores/VideoPlayer/VideoSourceQualification.h"
 #include "ContainerVideoStreamAssociation.h"
 #include "cores/FFmpeg.h"
 #include "utils/LanguageTag.h"
@@ -345,6 +346,8 @@ public:
    * returns opened filename
    */
   virtual std::string GetFileName() { return ""; }
+
+  virtual KODI::VIDEO::VideoSourceCodedFact GetSourceContainerFormat() const { return {}; }
 
   /*
    * return nr of subtitle streams, 0 if none

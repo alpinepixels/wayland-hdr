@@ -1127,6 +1127,7 @@ CLog::Log(LOGWARNING,
     // presentation path. CopyRef retains the decoder buffer for m_picture.
     m_picture.CopyRef(m_decodePicture);
     m_decodePicture.Reset();
+    m_picture.sourceCodedFormat = m_hints.sourceCodedFormat;
 
     if (!AssignDecodedPictureIdentity(
             m_picture.identity, m_pictureEpoch, m_pClock->GetTimelineGeneration(),

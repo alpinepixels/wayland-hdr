@@ -29,6 +29,7 @@ set(SOURCES AudioSinkAE.cpp
             GuiCompositionReferenceWhite.cpp
             VideoGuiCompositionContract.cpp
             VideoScaleRelationship.cpp
+            VideoSourceCodedFormat.cpp
             VideoSettingsCapabilities.cpp
             VideoOutputContractBuilder.cpp
             PresentationTargetOutputProjection.cpp
@@ -84,6 +85,7 @@ set(HEADERS AudioSinkAE.h
             VideoGuiCompositionContract.h
             VideoPresentationInfo.h
             VideoScaleRelationship.h
+            VideoSourceCodedFormat.h
             VideoSettingsCapabilities.h
             VideoOutputContractBuilder.h
             VideoOutputCoordinator.h

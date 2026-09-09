@@ -7,6 +7,8 @@
  */
 
 #include "DVDDemuxFFmpeg.h"
+
+#include "cores/VideoPlayer/VideoSourceCodedFormat.h"
 #include "DVDDemuxFFmpegPlaybackPolicy.h"
 
 #include "DVDDemuxUtils.h"
@@ -226,6 +228,14 @@ CDVDDemuxFFmpeg::~CDVDDemuxFFmpeg()
 {
   Dispose();
   ff_flush_avutil_log_buffers();
+}
+
+KODI::VIDEO::VideoSourceCodedFact CDVDDemuxFFmpeg::GetSourceContainerFormat() const
+{
+  if (!m_pFormatContext || !m_pFormatContext->iformat || !m_pFormatContext->iformat->name)
+    return {};
+
+  return KODI::VIDEO::NormalizeVideoSourceContainerFormat(m_pFormatContext->iformat->name);
 }
 
 bool CDVDDemuxFFmpeg::Aborted()

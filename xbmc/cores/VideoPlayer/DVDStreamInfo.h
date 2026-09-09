@@ -9,6 +9,7 @@
 #pragma once
 
 #include "DVDDemuxers/DVDDemux.h"
+#include "VideoSourceQualification.h"
 
 #include <optional>
 
@@ -84,6 +85,7 @@ public:
   std::string stereo_mode; // stereoscopic 3d mode
   AVDOVIDecoderConfigurationRecord dovi{};
   std::optional<ContainerVideoStreamAssociation> containerAssociation;
+  KODI::VIDEO::VideoSourceCodedFormat sourceCodedFormat;
 
   // AUDIO
   int channels;

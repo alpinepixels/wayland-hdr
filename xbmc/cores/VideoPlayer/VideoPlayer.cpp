@@ -33,6 +33,7 @@
 #include "VideoPlayerAudio.h"
 #include "VideoPlayerRadioRDS.h"
 #include "VideoPlayerVideo.h"
+#include "VideoSourceCodedFormat.h"
 #include "application/Application.h"
 #include "cores/DataCacheCore.h"
 #include "cores/EdlEdit.h"
@@ -4836,6 +4837,13 @@ bool CVideoPlayer::OpenStream(CCurrentStream& current, int64_t demuxerId, int iS
       return false;
 
     hint.Assign(*stream, true);
+
+    if (current.type == StreamType::VIDEO)
+    {
+      hint.sourceCodedFormat =
+          KODI::VIDEO::NormalizeVideoSourceCodedFormat(hint.codec, hint.profile, hint.level);
+      hint.sourceCodedFormat.container = m_pDemuxer->GetSourceContainerFormat();
+    }
 
     if(m_pInputStream && m_pInputStream->IsStreamType(DVDSTREAM_TYPE_DVD))
       hint.filename = "dvd";

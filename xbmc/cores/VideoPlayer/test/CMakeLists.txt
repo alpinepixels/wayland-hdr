@@ -46,6 +46,7 @@ set(SOURCES TestAudioFrameAdmission.cpp
             TestVideoColorState.cpp
             TestVideoColorStateFFmpeg.cpp
             TestVideoSourceQualification.cpp
+            TestVideoSourceCodedFormat.cpp
             TestVideoScanPresentationPolicy.cpp
             TestVideoGuiCompositeParticipant.cpp
             TestDisplayPresentationGeometry.cpp

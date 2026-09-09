@@ -97,6 +97,7 @@ public:
   void EnableStream(int id, bool enable) override;
   void OpenStream(int id) override;
   std::string GetFileName() override;
+  KODI::VIDEO::VideoSourceCodedFact GetSourceContainerFormat() const override;
 
   DemuxPacket* Read() override;
   DemuxPacket* ReadInternal(bool keep);
