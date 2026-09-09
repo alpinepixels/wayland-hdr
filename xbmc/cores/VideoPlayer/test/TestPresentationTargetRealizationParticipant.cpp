@@ -139,3 +139,28 @@ TEST(TestPresentationTargetRealizationParticipant, WrongRetirementCorrelationIsR
   EXPECT_EQ(participant.RequestRetirement(binding.targetGeneration, wrongIdentity),
             PresentationTargetRealizationRetirementRequestResult::STALE_TARGET);
 }
+
+TEST(TestPresentationTargetRealizationParticipant, DisplacedTerminalityRequiresExactBinding)
+{
+  const auto binding = Binding();
+  const DisplacedPresentationTargetRealizationTerminality terminality{
+      binding.targetGeneration, binding.targetIdentity, 23};
+  const DisplacedPresentationTargetRealizationRetirementResult result{
+      DisplacedPresentationTargetRealizationTerminalityStatus::TERMINAL, terminality};
+
+  EXPECT_TRUE(QualifyDisplacedPresentationTargetRealizationTerminality(
+      result, binding.targetGeneration, binding.targetIdentity, 23));
+  EXPECT_FALSE(QualifyDisplacedPresentationTargetRealizationTerminality(
+      result, PresentationTargetGeneration{6}, binding.targetIdentity, 23));
+  EXPECT_FALSE(QualifyDisplacedPresentationTargetRealizationTerminality(
+      result, binding.targetGeneration, binding.targetIdentity, 24));
+}
+
+TEST(TestPresentationTargetRealizationParticipant, DisplacedNonTerminalEvidenceFailsClosed)
+{
+  const auto binding = Binding();
+  const DisplacedPresentationTargetRealizationRetirementResult result{
+      DisplacedPresentationTargetRealizationTerminalityStatus::RETRY_LATER, std::nullopt};
+  EXPECT_FALSE(QualifyDisplacedPresentationTargetRealizationTerminality(
+      result, binding.targetGeneration, binding.targetIdentity, 23));
+}

@@ -1,5 +1,6 @@
 /* Copyright (C) 2026 Team Kodi. SPDX-License-Identifier: GPL-2.0-or-later */
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboStablePresentation.h"
+#include "cores/VideoPlayer/VideoRenderers/BaseRenderer.h"
 
 #include <gtest/gtest.h>
 
@@ -85,4 +86,62 @@ TEST(LibplaceboStablePresentationTest, InvalidationReturnsExactStableOnce)
   EXPECT_EQ(owner.State(), LibplaceboStablePresentationState::EMPTY);
   EXPECT_FALSE(owner.Current());
   EXPECT_FALSE(owner.Invalidate());
+}
+
+TEST(LibplaceboStablePresentationTest, SameSourceLifecycleAllowsExactStableReuse)
+{
+  EXPECT_TRUE(IsStablePresentationSourceLifecycleCompatible({2, 10, 3}, {2, 10, 3}));
+}
+
+TEST(LibplaceboStablePresentationTest, SameSourceLifecycleAllowsDifferentSequenceFallback)
+{
+  EXPECT_TRUE(IsStablePresentationSourceLifecycleCompatible({2, 10, 3}, {2, 11, 3}));
+}
+
+TEST(LibplaceboStablePresentationTest, DifferentEpochRejectsStableFallback)
+{
+  EXPECT_FALSE(IsStablePresentationSourceLifecycleCompatible({2, 10, 3}, {3, 10, 3}));
+}
+
+TEST(LibplaceboStablePresentationTest, DifferentTimelineRejectsStableFallback)
+{
+  EXPECT_FALSE(IsStablePresentationSourceLifecycleCompatible({2, 10, 3}, {2, 10, 4}));
+}
+
+TEST(LibplaceboStablePresentationTest, DifferentEpochAndTimelineRejectStableFallback)
+{
+  EXPECT_FALSE(IsStablePresentationSourceLifecycleCompatible({2, 10, 3}, {3, 10, 4}));
+}
+
+TEST(LibplaceboStablePresentationTest, RejectedLifecycleInvalidatesStablePresentation)
+{
+  CLibplaceboStablePresentationOwner owner;
+  const auto stable = MakeStable(10, 20, 30, 40);
+  ASSERT_TRUE(owner.Promote(stable));
+  ASSERT_FALSE(IsStablePresentationSourceLifecycleCompatible(stable.presentation, {3, 10, 3}));
+
+  const auto invalidated = owner.Invalidate();
+  ASSERT_TRUE(invalidated);
+  EXPECT_EQ(invalidated->work, stable.work);
+  EXPECT_FALSE(owner.Current());
+}
+
+TEST(LibplaceboStablePresentationTest, StableFallbackDrawEvidenceKeepsStableIdentity)
+{
+  const auto stable = MakeStable(10, 20, 30, 40);
+  const VideoPictureIdentity current{2, 11, 3};
+  const RenderFrameHandle currentHandle{2, 21};
+
+  RendererFrameRealizationResult fallback;
+  fallback.handle = currentHandle;
+  fallback.identity = current;
+  fallback.rendererExecutionGeneration = 9;
+  fallback.presentationDraw = RendererPresentationDrawObservation{
+      stable.presentation, *stable.work.resource.primaryHandle, 9};
+
+  EXPECT_FALSE(fallback.HasPresentationDraw());
+
+  fallback.presentationDraw =
+      RendererPresentationDrawObservation{current, currentHandle, 9};
+  EXPECT_TRUE(fallback.HasPresentationDraw());
 }

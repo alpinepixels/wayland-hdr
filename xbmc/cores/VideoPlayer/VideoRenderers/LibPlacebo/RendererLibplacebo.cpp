@@ -35,7 +35,6 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <cstdlib>
 #include <utility>
 
 using KODI::VIDEO::LIBPLACEBO::CLibplaceboRenderCore;
@@ -1195,10 +1194,17 @@ KODI::VIDEO::LIBPLACEBO::LibplaceboPresentationResult RedrawStablePresentation(
   request.outputAuthorizationOverride = layout.authorization;
   request.useKind = KODI::VIDEO::LIBPLACEBO::LibplaceboPresentationUseKind::STABLE_REDRAW;
   request.diagnosticPastHandle = past;
-  request.diagnosticPhysicalTargetId = physical->physicalTargetId;
   const auto result = graph.presenter->Present(request);
   if (result.status == KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::SUCCESS)
+  {
     graph.isolatedTargets->MarkPresentationUse(stable->work);
+    if (const auto damage =
+            KODI::VIDEO::LIBPLACEBO::ResolveLibplaceboPresentationDamageRegion(layout))
+    {
+      graph.windowSystem->SetVideoPresentationDamage(
+          {damage->drawableGeneration, damage->x, damage->y, damage->width, damage->height});
+    }
+  }
   return result;
 }
 
@@ -2769,6 +2775,17 @@ CRendererLibplacebo::GetPresentationTargetRealizationObservation() const
   return result;
 }
 
+std::optional<KODI::VIDEO::PresentationTargetRealizationBinding>
+CRendererLibplacebo::GetPresentationTargetRealizationBinding() const
+{
+  if (!m_graph || !m_graph->realizationBinding ||
+      !m_graph->realizationBinding->IsStructurallyValid())
+  {
+    return std::nullopt;
+  }
+  return m_graph->realizationBinding;
+}
+
 KODI::VIDEO::PresentationTargetRealizationRetirementRequestResult
 CRendererLibplacebo::RequestPresentationTargetRealizationRetirement(
     const KODI::VIDEO::PresentationTargetGeneration& targetGeneration,
@@ -2780,6 +2797,47 @@ CRendererLibplacebo::RequestPresentationTargetRealizationRetirement(
   }
   return m_graph->RequestPresentationTargetRealizationRetirement(targetGeneration,
                                                                  targetIdentity);
+}
+
+KODI::VIDEO::DisplacedPresentationTargetRealizationRetirementResult
+CRendererLibplacebo::RetirePresentationTargetRealizationForReplacement(
+    const KODI::VIDEO::PresentationTargetGeneration& targetGeneration,
+    const KODI::VIDEO::PresentationTargetIdentity& targetIdentity)
+{
+  using Status = KODI::VIDEO::DisplacedPresentationTargetRealizationTerminalityStatus;
+
+  if (m_displacedPresentationTargetTerminality)
+  {
+    if (m_displacedPresentationTargetTerminality->targetGeneration != targetGeneration ||
+        m_displacedPresentationTargetTerminality->targetIdentity != targetIdentity)
+      return {Status::STALE, std::nullopt};
+    return {Status::TERMINAL, m_displacedPresentationTargetTerminality};
+  }
+
+  if (!m_graph || !m_graph->realizationBinding)
+    return {Status::NOT_PARTICIPATING, std::nullopt};
+  if (m_graph->realizationBinding->targetGeneration != targetGeneration ||
+      m_graph->realizationBinding->targetIdentity != targetIdentity)
+    return {Status::STALE, std::nullopt};
+
+  const auto terminality = KODI::VIDEO::DisplacedPresentationTargetRealizationTerminality{
+      targetGeneration, targetIdentity, GetRendererExecutionGeneration()};
+  if (!terminality.IsStructurallyValid())
+    return {Status::BACKEND_ERROR, std::nullopt};
+
+  // This is the one native retirement authority. It publishes terminality
+  // only if the exact context-bound graph reaches QUIESCENT.
+  RetireStandaloneGraph();
+  if (m_graph)
+  {
+    return {m_lifecycle == StandaloneLibplaceboLifecycle::CONTAINED
+                ? Status::CONTAINED
+                : Status::RETRY_LATER,
+            std::nullopt};
+  }
+
+  m_displacedPresentationTargetTerminality = terminality;
+  return {Status::TERMINAL, m_displacedPresentationTargetTerminality};
 }
 
 void CRendererLibplacebo::BindPresentationTargetRealization(
@@ -3116,14 +3174,16 @@ RendererFlushResult CRendererLibplacebo::FlushWithDisposition(
   }
 
   result.backendError =
-      completion.status != RendererCompletionReconcileStatus::SUCCESS;
+      KODI::VIDEO::LIBPLACEBO::IsRendererCompletionBackendFailure(completion.status);
 
   CLog::LogF(
       result.backendError ? LOGWARNING : LOGDEBUG,
       "STANDALONE-LIBPLACEBO flush reconciled reason={} status={} "
-      "buffersPreserved=false gpuIdle=false slotDispositions=0",
-      static_cast<int>(request.reason),
-      static_cast<int>(completion.status));
+      "completionStatus={} backendError={} buffersPreserved=false gpuIdle=false "
+      "slotDispositions=0",
+      static_cast<int>(request.reason), static_cast<int>(completion.status),
+      KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatusName(completion.status),
+      result.backendError);
 
   return result;
 }
@@ -3698,9 +3758,10 @@ RendererFrameRealizationResult CRendererLibplacebo::RenderUpdate(
     if (!m_graph->stablePresentation || !m_graph->stablePresentation->Current())
       return false;
     const auto& stable = *m_graph->stablePresentation->Current();
-    if (stable.presentation.timelineGeneration != authorization.identity.timelineGeneration)
+    if (!KODI::VIDEO::LIBPLACEBO::IsStablePresentationSourceLifecycleCompatible(
+            stable.presentation, authorization.identity))
     {
-      InvalidateStablePresentation(*m_graph, "TIMELINE_INVALIDATED");
+      InvalidateStablePresentation(*m_graph, "SOURCE_LIFECYCLE_INVALIDATED");
       return false;
     }
     glInvocationState.RestoreBeforePresentation();
@@ -3708,9 +3769,10 @@ RendererFrameRealizationResult CRendererLibplacebo::RenderUpdate(
                                                  *publishedLayout, presentationValidator);
     if (result.status == KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::SUCCESS)
     {
-      if (result.drawIssued)
+      if (result.drawIssued && stable.work.resource.primaryHandle)
         importedRepresentationPublication.presentationDraw =
-            RendererPresentationDrawObservation{authorization.identity, handle,
+            RendererPresentationDrawObservation{stable.presentation,
+                                                *stable.work.resource.primaryHandle,
                                                 authorization.rendererExecutionGeneration};
       return true;
     }
@@ -3931,6 +3993,12 @@ RendererFrameRealizationResult CRendererLibplacebo::RenderUpdate(
                current->identity.renderedWork.workGeneration, handle.ToString(),
                physical ? physical->physicalTargetId : 0,
                physical ? physical->allocationGeneration : 0);
+    if (const auto damage =
+            KODI::VIDEO::LIBPLACEBO::ResolveLibplaceboPresentationDamageRegion(*publishedLayout))
+    {
+      m_graph->windowSystem->SetVideoPresentationDamage(
+          {damage->drawableGeneration, damage->x, damage->y, damage->width, damage->height});
+    }
     if (!PromoteStablePresentation(*m_graph, *targetSelection.target, authorization,
                                    *fieldRealization, publishedLayout->surface))
     {

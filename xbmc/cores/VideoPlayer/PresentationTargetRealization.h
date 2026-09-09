@@ -69,6 +69,58 @@ enum class PresentationTargetRealizationRetirementRequestResult
   STALE_TARGET,
 };
 
+enum class DisplacedPresentationTargetRealizationTerminalityStatus
+{
+  NOT_PARTICIPATING,
+  TERMINAL,
+  RETRY_LATER,
+  CONTAINED,
+  STALE,
+  BACKEND_ERROR,
+};
+
+struct DisplacedPresentationTargetRealizationTerminality
+{
+  PresentationTargetGeneration targetGeneration;
+  PresentationTargetIdentity targetIdentity;
+  uint64_t rendererExecutionGeneration{};
+
+  [[nodiscard]] bool IsStructurallyValid() const
+  {
+    return targetGeneration.IsValid() && targetIdentity.IsValid() &&
+           rendererExecutionGeneration != 0;
+  }
+};
+
+// Bounded RenderManager-owned record that an exact renderer execution
+// lifetime realized one common PresentationTarget. This is provenance only;
+// terminality is carried separately above.
+struct PresentationTargetRealizationParticipantProvenance
+{
+  PresentationTargetGeneration targetGeneration;
+  PresentationTargetIdentity targetIdentity;
+  uint64_t rendererExecutionGeneration{};
+
+  [[nodiscard]] bool IsStructurallyValid() const
+  {
+    return targetGeneration.IsValid() && targetIdentity.IsValid() &&
+           rendererExecutionGeneration != 0;
+  }
+};
+
+struct DisplacedPresentationTargetRealizationRetirementResult
+{
+  DisplacedPresentationTargetRealizationTerminalityStatus status{
+      DisplacedPresentationTargetRealizationTerminalityStatus::NOT_PARTICIPATING};
+  std::optional<DisplacedPresentationTargetRealizationTerminality> terminality;
+};
+
+[[nodiscard]] bool QualifyDisplacedPresentationTargetRealizationTerminality(
+    const DisplacedPresentationTargetRealizationRetirementResult& result,
+    const PresentationTargetGeneration& targetGeneration,
+    const PresentationTargetIdentity& targetIdentity,
+    uint64_t rendererExecutionGeneration);
+
 struct PresentationTargetRealizationRetirementObservation
 {
   PresentationTargetGeneration targetGeneration;

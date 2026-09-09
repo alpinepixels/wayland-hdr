@@ -755,12 +755,29 @@ public:
   {
     return {};
   }
+  // Exact B3 binding owned by this renderer instance. This is the source for
+  // renderer-replacement handoff; common coordinator roles are only a
+  // correlation check and must not be used to infer this binding.
+  virtual std::optional<KODI::VIDEO::PresentationTargetRealizationBinding>
+  GetPresentationTargetRealizationBinding() const
+  {
+    return std::nullopt;
+  }
   virtual KODI::VIDEO::PresentationTargetRealizationRetirementRequestResult
   RequestPresentationTargetRealizationRetirement(
       const KODI::VIDEO::PresentationTargetGeneration& /*targetGeneration*/,
       const KODI::VIDEO::PresentationTargetIdentity& /*targetIdentity*/)
   {
     return KODI::VIDEO::PresentationTargetRealizationRetirementRequestResult::NOT_PARTICIPATING;
+  }
+  // Explicit renderer-replacement handoff. A terminal result is published
+  // only from the backend's positive native-resource quiescence boundary.
+  virtual KODI::VIDEO::DisplacedPresentationTargetRealizationRetirementResult
+  RetirePresentationTargetRealizationForReplacement(
+      const KODI::VIDEO::PresentationTargetGeneration& /*targetGeneration*/,
+      const KODI::VIDEO::PresentationTargetIdentity& /*targetIdentity*/)
+  {
+    return {};
   }
   virtual void BindPresentationTargetRealization(
       const KODI::VIDEO::PresentationTargetRealizationBinding& /*binding*/)

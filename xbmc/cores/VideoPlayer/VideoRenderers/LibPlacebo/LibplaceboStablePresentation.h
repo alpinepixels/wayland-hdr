@@ -9,6 +9,17 @@
 
 namespace KODI::VIDEO::LIBPLACEBO
 {
+
+// Stable fallback may redraw a different frame from the same decoder source
+// lifecycle, but never a frame from a different decoder epoch or timeline.
+[[nodiscard]] constexpr bool IsStablePresentationSourceLifecycleCompatible(
+    const VideoPictureIdentity& stable,
+    const VideoPictureIdentity& current)
+{
+  return stable.epoch == current.epoch &&
+         stable.timelineGeneration == current.timelineGeneration;
+}
+
 enum class LibplaceboStablePresentationState
 {
   EMPTY,
