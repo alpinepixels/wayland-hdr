@@ -376,7 +376,12 @@ bool CWinSystemWayland::CreateNewWindow(const std::string& name,
 
   if (fullScreen)
   {
+    m_shellModeIntent = ShellModeIntent::FULLSCREEN;
     m_shellSurfaceState.set(IShellSurface::STATE_FULLSCREEN);
+  }
+  else
+  {
+    m_shellModeIntent = ShellModeIntent::WINDOWED;
   }
   // Assume we're active on startup until someone tells us otherwise
   m_shellSurfaceState.set(IShellSurface::STATE_ACTIVATED);
@@ -765,6 +770,8 @@ bool CWinSystemWayland::SetResolutionExternal(bool fullScreen, RESOLUTION_INFO c
              res.iWidth, res.iHeight, res.fRefreshRate, res.strOutput,
              fullScreen ? "full screen" : "windowed");
 
+  m_shellModeIntent = fullScreen ? ShellModeIntent::FULLSCREEN : ShellModeIntent::WINDOWED;
+
   if (fullScreen)
   {
     // Try to match output
@@ -987,6 +994,7 @@ void CWinSystemWayland::ProcessMessages()
           CLog::LogF(LOGDEBUG, "Output hotplug resulted in monitor set in settings appearing, switching");
           // Switch to this output
           m_lastSetOutput = wlOutput;
+          m_shellModeIntent = ShellModeIntent::FULLSCREEN;
           m_shellSurface->SetFullScreen(wlOutput, desktopRes.fRefreshRate);
           // SetOutput will result in a configure that updates the actual context size
         }
@@ -1034,24 +1042,14 @@ void CWinSystemWayland::ProcessMessages()
 
     if (size.IsZero())
     {
-      if (configure->state.test(IShellSurface::STATE_FULLSCREEN))
-      {
-        // Do not change current size - UpdateWithConfiguredSize must be called regardless in case
-        // scale or something else changed
-        size = m_configuredSize;
-      }
-      else
-      {
-        // Compositor has no preference and we're windowed
-        // -> adopt windowed size that Kodi wants
-        auto const& windowed = CDisplaySettings::GetInstance().GetResolutionInfo(RES_WINDOW);
-        // Kodi resolution is buffer size, but SetResolutionInternal expects
-        // surface size, so divide by m_scale
-        size.SetWidth(std::round(static_cast<double>(windowed.iWidth) / newScale));
-        size.SetHeight(std::round(static_cast<double>(windowed.iHeight) / newScale));
+      auto const& windowed = CDisplaySettings::GetInstance().GetResolutionInfo(RES_WINDOW);
+      const auto resolution = ResolveZeroSizeConfigure(
+          m_configuredSize, {windowed.iWidth, windowed.iHeight}, newScale, m_shellModeIntent,
+          configure->state.test(IShellSurface::STATE_FULLSCREEN));
+      size = resolution.size;
+      sizeIncludesDecoration = resolution.sizeIncludesDecoration;
+      if (!sizeIncludesDecoration)
         CLog::LogF(LOGDEBUG, "Adapting Kodi windowed size {}x{}", size.Width(), size.Height());
-        sizeIncludesDecoration = false;
-      }
     }
 
     SetResolutionInternal(size, newScale, configure->state, sizeIncludesDecoration, true, configure->serial);
@@ -1062,6 +1060,21 @@ void CWinSystemWayland::ProcessMessages()
   {
     SetResolutionInternal(m_configuredSize, newScale, m_shellSurfaceState, true, false);
   }
+}
+
+ZeroSizeConfigureResolution CWinSystemWayland::ResolveZeroSizeConfigure(
+    CSizeInt configuredSize,
+    CSizeInt windowedBufferSize,
+    double scale,
+    ShellModeIntent intent,
+    bool compositorFullscreen)
+{
+  if (compositorFullscreen || intent == ShellModeIntent::FULLSCREEN)
+    return {configuredSize, true};
+
+  return {{static_cast<int>(std::round(static_cast<double>(windowedBufferSize.Width()) / scale)),
+            static_cast<int>(std::round(static_cast<double>(windowedBufferSize.Height()) / scale))},
+          false};
 }
 
 void CWinSystemWayland::ApplyShellSurfaceState(IShellSurface::StateBitset state)

@@ -1497,6 +1497,46 @@ TEST(TestWaylandRenderSystemGeometry, DrawableResizeUsesExactPhysicalExtent)
   EXPECT_EQ(extent->Height(), 2161);
 }
 
+TEST(TestWaylandShellModeIntent, FullscreenIntentPreservesZeroConfigureSize)
+{
+  const auto result = KODI::WINDOWING::WAYLAND::CWinSystemWayland::ResolveZeroSizeConfigure(
+      {1280, 720}, {720, 480}, 1.0, KODI::WINDOWING::WAYLAND::ShellModeIntent::FULLSCREEN,
+      false);
+  EXPECT_EQ(result.size.Width(), 1280);
+  EXPECT_EQ(result.size.Height(), 720);
+  EXPECT_TRUE(result.sizeIncludesDecoration);
+}
+
+TEST(TestWaylandShellModeIntent, FullscreenObservationPreservesZeroConfigureSize)
+{
+  const auto result = KODI::WINDOWING::WAYLAND::CWinSystemWayland::ResolveZeroSizeConfigure(
+      {1280, 720}, {720, 480}, 1.0, KODI::WINDOWING::WAYLAND::ShellModeIntent::WINDOWED,
+      true);
+  EXPECT_EQ(result.size.Width(), 1280);
+  EXPECT_EQ(result.size.Height(), 720);
+  EXPECT_TRUE(result.sizeIncludesDecoration);
+}
+
+TEST(TestWaylandShellModeIntent, WindowedIntentUsesWindowedFallback)
+{
+  const auto result = KODI::WINDOWING::WAYLAND::CWinSystemWayland::ResolveZeroSizeConfigure(
+      {1280, 720}, {720, 480}, 1.0, KODI::WINDOWING::WAYLAND::ShellModeIntent::WINDOWED,
+      false);
+  EXPECT_EQ(result.size.Width(), 720);
+  EXPECT_EQ(result.size.Height(), 480);
+  EXPECT_FALSE(result.sizeIncludesDecoration);
+}
+
+TEST(TestWaylandShellModeIntent, WindowedFallbackUsesExactFractionalScale)
+{
+  const auto result = KODI::WINDOWING::WAYLAND::CWinSystemWayland::ResolveZeroSizeConfigure(
+      {1280, 720}, {1920, 1080}, 1.5, KODI::WINDOWING::WAYLAND::ShellModeIntent::WINDOWED,
+      false);
+  EXPECT_EQ(result.size.Width(), 1280);
+  EXPECT_EQ(result.size.Height(), 720);
+  EXPECT_FALSE(result.sizeIncludesDecoration);
+}
+
 TEST(TestWaylandEglSurfaceCapabilities, VideoDamageRejectsStaleDrawableGeneration)
 {
   const KODI::WINDOWING::PresentationGeometry current{

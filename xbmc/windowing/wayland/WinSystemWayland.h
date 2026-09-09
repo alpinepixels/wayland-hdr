@@ -51,6 +51,18 @@ namespace WAYLAND
 class CRegistry;
 class CWindowDecorator;
 
+enum class ShellModeIntent
+{
+  WINDOWED,
+  FULLSCREEN,
+};
+
+struct ZeroSizeConfigureResolution
+{
+  CSizeInt size;
+  bool sizeIncludesDecoration{true};
+};
+
 class CWinSystemWayland : public CWinSystemBase,
                           public IInputHandler,
                           public IWindowDecorationHandler,
@@ -97,6 +109,12 @@ public:
 
   std::optional<PresentationGeometry> GetPresentationGeometry() const override;
   std::optional<PresentationSurfaceIdentity> GetPresentationSurfaceIdentity() const override;
+  [[nodiscard]] static ZeroSizeConfigureResolution ResolveZeroSizeConfigure(
+      CSizeInt configuredSize,
+      CSizeInt windowedBufferSize,
+      double scale,
+      ShellModeIntent intent,
+      bool compositorFullscreen);
   [[nodiscard]] std::optional<KODI::VIDEO::VideoRealizedOutputObservation>
   GetVideoRealizedOutputObservation() const override;
 
@@ -399,6 +417,8 @@ private:
   std::uint64_t m_nextPresentationDrawableGeneration{0};
   /// Shell surface state last acked
   IShellSurface::StateBitset m_shellSurfaceState;
+  /// The last shell mode requested by Kodi, independent of compositor observation.
+  ShellModeIntent m_shellModeIntent{ShellModeIntent::WINDOWED};
   /// Whether the shell surface is waiting for initial configure
   bool m_shellSurfaceInitializing{false};
   struct
