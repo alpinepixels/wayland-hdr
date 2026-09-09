@@ -52,10 +52,6 @@ struct LibplaceboPresentationRequest
   // Observation-only: RenderManager's retained past presentation. It is not
   // consulted for target selection, authorization, or presenter ownership.
   RenderFrameHandle diagnosticPastHandle;
-  // Diagnostic-only physical allocation attribution. It is never consulted
-  // for presenter admission or ownership and remains zero on the normal
-  // single-target path.
-  uint32_t diagnosticPhysicalTargetId{};
   // Stable image contents may be drawn under the current output authority
   // while a newer candidate remains incomplete. It never changes the stable
   // content identity or its target owner.

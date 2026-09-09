@@ -46,7 +46,14 @@ IsolatedTargetReservation CLibplaceboIsolatedTargetPool::Reserve(
       result.status = IsolatedTargetReservationStatus::ALLOCATION_FAILED;
       return result;
     }
-    entry->physical = {++m_nextPhysicalTargetId, entry->target->Descriptor().identity.targetGeneration};
+    entry->targetIdentity = entry->target->Descriptor().identity;
+    if (!entry->targetIdentity.IsValid())
+    {
+      entry->target.reset();
+      IsolatedTargetReservation result;
+      result.status = IsolatedTargetReservationStatus::ALLOCATION_FAILED;
+      return result;
+    }
   }
   entry->state = State::RESERVED;
   entry->slot = slot;
@@ -57,7 +64,7 @@ IsolatedTargetReservation CLibplaceboIsolatedTargetPool::Reserve(
   entry->releaseRequested = false;
   entry->producerCompletionLogged = false;
   entry->presentationCompletionLogged = false;
-  return {IsolatedTargetReservationStatus::ACCEPTED, entry->physical, entry->target.get(), slot,
+  return {IsolatedTargetReservationStatus::ACCEPTED, entry->targetIdentity, entry->target.get(), slot,
           presentation, field};
 }
 
@@ -76,8 +83,7 @@ CLibplaceboIsolatedTargetPool::Entry* CLibplaceboIsolatedTargetPool::FindReserva
 {
   auto it = std::find_if(m_entries.begin(), m_entries.end(), [&](const Entry& entry)
                          { return entry.state == State::RESERVED && entry.target.get() == reservation.target &&
-                                  entry.physical.physicalTargetId == reservation.physical.physicalTargetId &&
-                                  entry.physical.allocationGeneration == reservation.physical.allocationGeneration &&
+                                  entry.targetIdentity == reservation.targetIdentity &&
                                   entry.slot == reservation.slot &&
                                   SamePresentation(entry.presentation, reservation.presentation) &&
                                   entry.field == reservation.field; });
@@ -93,9 +99,10 @@ bool CLibplaceboIsolatedTargetPool::Commit(const IsolatedTargetReservation& rese
   entry->work = work;
   entry->state = State::CANDIDATE;
   CLog::LogF(LOGDEBUG,
-             "STAGE5-TARGET render work={} handle={}:{} physicalTarget={} allocationGeneration={}",
+             "STAGE5-TARGET render work={} handle={}:{} targetGeneration={} contextGeneration={}",
              work.workGeneration, entry->slot.index, entry->slot.generation,
-             entry->physical.physicalTargetId, entry->physical.allocationGeneration);
+             entry->targetIdentity.targetGeneration,
+             entry->targetIdentity.executionContext.contextGeneration);
   return true;
 }
 
@@ -167,9 +174,9 @@ void CLibplaceboIsolatedTargetPool::Reclaim(const GraphicsExecutionContextIdenti
         !entry.producerCompletionLogged)
     {
       CLog::LogF(LOGDEBUG,
-                 "STAGE5-TARGET producer-complete work={} physicalTarget={} allocationGeneration={}",
-                 entry.work ? entry.work->workGeneration : 0, entry.physical.physicalTargetId,
-                 entry.physical.allocationGeneration);
+                 "STAGE5-TARGET producer-complete work={} targetGeneration={} contextGeneration={}",
+                 entry.work ? entry.work->workGeneration : 0, entry.targetIdentity.targetGeneration,
+                 entry.targetIdentity.executionContext.contextGeneration);
       entry.producerCompletionLogged = true;
     }
     if (entry.presentationSubmitted && entry.target->PendingPresenterUseCount() == 0 &&
@@ -177,9 +184,9 @@ void CLibplaceboIsolatedTargetPool::Reclaim(const GraphicsExecutionContextIdenti
     {
       CLog::LogF(
           LOGDEBUG,
-          "STAGE5-TARGET presentation-complete work={} physicalTarget={} allocationGeneration={}",
-          entry.work ? entry.work->workGeneration : 0, entry.physical.physicalTargetId,
-          entry.physical.allocationGeneration);
+          "STAGE5-TARGET presentation-complete work={} targetGeneration={} contextGeneration={}",
+          entry.work ? entry.work->workGeneration : 0, entry.targetIdentity.targetGeneration,
+          entry.targetIdentity.executionContext.contextGeneration);
       entry.presentationCompletionLogged = true;
     }
     if (entry.target->BorrowCount() != 0 || entry.target->OutstandingUseCount() != 0)
@@ -191,9 +198,9 @@ void CLibplaceboIsolatedTargetPool::Reclaim(const GraphicsExecutionContextIdenti
     }
     entry.state = State::FREE;
     CLog::LogF(LOGDEBUG,
-               "STAGE5-TARGET free previousWork={} physicalTarget={} allocationGeneration={}",
-               entry.work ? entry.work->workGeneration : 0, entry.physical.physicalTargetId,
-               entry.physical.allocationGeneration);
+               "STAGE5-TARGET free previousWork={} targetGeneration={} contextGeneration={}",
+               entry.work ? entry.work->workGeneration : 0, entry.targetIdentity.targetGeneration,
+               entry.targetIdentity.executionContext.contextGeneration);
     entry.slot = {};
     entry.presentation = {};
     entry.field = {};
@@ -212,13 +219,13 @@ LibplaceboRenderTargetResource* CLibplaceboIsolatedTargetPool::Find(const Render
   return it == m_entries.cend() ? nullptr : it->target.get();
 }
 
-std::optional<IsolatedTargetPhysicalIdentity> CLibplaceboIsolatedTargetPool::Physical(
+std::optional<LibplaceboRenderTargetIdentity> CLibplaceboIsolatedTargetPool::TargetIdentity(
     const RendererWorkIdentity& work) const
 {
   const auto it = std::find_if(m_entries.cbegin(), m_entries.cend(), [&](const Entry& entry)
                                { return entry.work && *entry.work == work && entry.state != State::FREE; });
   return it == m_entries.cend() ? std::nullopt
-                                : std::optional<IsolatedTargetPhysicalIdentity>{it->physical};
+                                : std::optional<LibplaceboRenderTargetIdentity>{it->targetIdentity};
 }
 
 std::optional<IsolatedTargetRepeatView> CLibplaceboIsolatedTargetPool::FindRepeatable(
@@ -255,7 +262,7 @@ std::optional<IsolatedTargetRepeatView> CLibplaceboIsolatedTargetPool::FindRepea
   if (it == m_entries.cend())
     return std::nullopt;
 
-  return IsolatedTargetRepeatView{it->target.get(), *it->work, it->physical};
+  return IsolatedTargetRepeatView{it->target.get(), *it->work, it->targetIdentity};
 }
 
 bool CLibplaceboIsolatedTargetPool::HasUnresolved() const

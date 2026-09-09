@@ -28,7 +28,7 @@ LibplaceboStablePresentation MakeStable(uint64_t sequence,
           picture,
           {target, work, workGeneration + 100},
           {},
-          {static_cast<uint32_t>(targetGeneration), targetGeneration},
+          target,
           {Context(), targetGeneration + 1000}};
 }
 } // namespace

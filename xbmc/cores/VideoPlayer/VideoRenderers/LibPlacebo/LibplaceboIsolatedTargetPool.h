@@ -12,23 +12,6 @@
 
 namespace KODI::VIDEO::LIBPLACEBO
 {
-struct IsolatedTargetPhysicalIdentity
-{
-  uint32_t physicalTargetId{};
-  uint64_t allocationGeneration{};
-
-  [[nodiscard]] bool IsValid() const { return physicalTargetId != 0 && allocationGeneration != 0; }
-  [[nodiscard]] bool operator==(const IsolatedTargetPhysicalIdentity& other) const
-  {
-    return physicalTargetId == other.physicalTargetId &&
-           allocationGeneration == other.allocationGeneration;
-  }
-  [[nodiscard]] bool operator!=(const IsolatedTargetPhysicalIdentity& other) const
-  {
-    return !(*this == other);
-  }
-};
-
 enum class IsolatedTargetReservationStatus
 {
   ACCEPTED,
@@ -40,7 +23,7 @@ enum class IsolatedTargetReservationStatus
 struct IsolatedTargetReservation
 {
   IsolatedTargetReservationStatus status{IsolatedTargetReservationStatus::INVALID_REQUEST};
-  IsolatedTargetPhysicalIdentity physical;
+  LibplaceboRenderTargetIdentity targetIdentity;
   LibplaceboRenderTargetResource* target{};
   RendererSlotHandle slot;
   VideoPictureIdentity presentation;
@@ -48,7 +31,7 @@ struct IsolatedTargetReservation
 
   [[nodiscard]] bool IsAccepted() const
   {
-    return status == IsolatedTargetReservationStatus::ACCEPTED && physical.IsValid() &&
+    return status == IsolatedTargetReservationStatus::ACCEPTED && targetIdentity.IsValid() &&
            target != nullptr && slot.IsValid() && presentation.IsPresentationAdmissible() &&
            field.IsValid();
   }
@@ -58,11 +41,11 @@ struct IsolatedTargetRepeatView
 {
   LibplaceboRenderTargetResource* target{};
   RendererWorkIdentity work;
-  IsolatedTargetPhysicalIdentity physical;
+  LibplaceboRenderTargetIdentity targetIdentity;
 
   [[nodiscard]] bool IsValid() const
   {
-    return target != nullptr && work.IsValid() && physical.IsValid();
+    return target != nullptr && work.IsValid() && targetIdentity.IsValid();
   }
 };
 
@@ -95,7 +78,7 @@ public:
   void RequestReleaseAll();
   void Reclaim(const GraphicsExecutionContextIdentity& context);
   [[nodiscard]] LibplaceboRenderTargetResource* Find(const RendererWorkIdentity& work) const;
-  [[nodiscard]] std::optional<IsolatedTargetPhysicalIdentity> Physical(
+  [[nodiscard]] std::optional<LibplaceboRenderTargetIdentity> TargetIdentity(
       const RendererWorkIdentity& work) const;
   [[nodiscard]] std::optional<IsolatedTargetRepeatView> FindRepeatable(
       const RendererSlotHandle& slot,
@@ -112,7 +95,7 @@ private:
   enum class State { FREE, RESERVED, CANDIDATE, STABLE, RELEASE_REQUESTED };
   struct Entry
   {
-    IsolatedTargetPhysicalIdentity physical;
+    LibplaceboRenderTargetIdentity targetIdentity;
     std::unique_ptr<LibplaceboRenderTargetResource> target;
     State state{State::FREE};
     RendererSlotHandle slot;
@@ -128,6 +111,5 @@ private:
   [[nodiscard]] Entry* FindReservation(const IsolatedTargetReservation& reservation);
   std::vector<Entry> m_entries;
   uint32_t m_capacity{};
-  uint32_t m_nextPhysicalTargetId{};
 };
 } // namespace KODI::VIDEO::LIBPLACEBO

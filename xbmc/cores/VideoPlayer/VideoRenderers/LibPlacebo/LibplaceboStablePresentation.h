@@ -39,13 +39,14 @@ struct LibplaceboStablePresentation
   VideoPictureIdentity presentation;
   RenderTargetContentIdentity content;
   RendererFieldRealizationIdentity field;
-  IsolatedTargetPhysicalIdentity physical;
+  LibplaceboRenderTargetIdentity targetIdentity;
   LibplaceboRenderSurfaceIdentity surface;
 
   [[nodiscard]] bool IsStructurallyValid() const
   {
     return work.IsValid() && presentation.IsPresentationAdmissible() && content.IsValid() &&
-           content.renderedWork == work && field.IsValid() && physical.IsValid() && surface.IsValid();
+           content.renderedWork == work && field.IsValid() && targetIdentity.IsValid() &&
+           surface.IsValid();
   }
 };
 

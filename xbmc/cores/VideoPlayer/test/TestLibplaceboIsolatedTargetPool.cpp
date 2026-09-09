@@ -91,12 +91,38 @@ TEST_F(IsolatedTargetPoolTest, LiveWorksUseDistinctTargetsAndCapacityDoesNotAlia
   ASSERT_TRUE(first.IsAccepted());
   const auto second = pool.Reserve(secondSlot, Presentation(2), {}, [this] { return CreateTarget(); });
   ASSERT_TRUE(second.IsAccepted());
-  EXPECT_NE(first.physical.physicalTargetId, second.physical.physicalTargetId);
+  EXPECT_EQ(first.targetIdentity, first.target->Descriptor().identity);
+  EXPECT_EQ(second.targetIdentity, second.target->Descriptor().identity);
+  EXPECT_NE(first.targetIdentity, second.targetIdentity);
   EXPECT_NE(first.target, second.target);
 
   const auto exhausted =
       pool.Reserve({2, 13}, Presentation(3), {}, [this] { return CreateTarget(); });
   EXPECT_EQ(exhausted.status, IsolatedTargetReservationStatus::CAPACITY_EXHAUSTED);
+}
+
+TEST_F(IsolatedTargetPoolTest, ReservationRejectsMismatchedCanonicalTargetIdentity)
+{
+  CLibplaceboIsolatedTargetPool pool{1};
+  const RendererSlotHandle slot{0, 11};
+  const auto reservation = pool.Reserve(slot, Presentation(1), {}, [this] { return CreateTarget(); });
+  ASSERT_TRUE(reservation.IsAccepted());
+  const auto work = Work(slot, 101);
+
+  auto mismatchedGeneration = reservation;
+  ++mismatchedGeneration.targetIdentity.targetGeneration;
+  EXPECT_FALSE(pool.Commit(mismatchedGeneration, work));
+
+  auto mismatchedContext = reservation;
+  ++mismatchedContext.targetIdentity.executionContext.contextGeneration;
+  EXPECT_FALSE(pool.Commit(mismatchedContext, work));
+
+  auto sameGenerationDifferentContext = reservation;
+  sameGenerationDifferentContext.targetIdentity.executionContext.backendType =
+      GraphicsBackendType::VULKAN;
+  EXPECT_FALSE(pool.Commit(sameGenerationDifferentContext, work));
+
+  EXPECT_TRUE(pool.Commit(reservation, work));
 }
 
 TEST_F(IsolatedTargetPoolTest, ExactTargetWaitsForBothProducerAndPresentationCompletion)
@@ -135,7 +161,7 @@ TEST_F(IsolatedTargetPoolTest, ExactTargetWaitsForBothProducerAndPresentationCom
 
   const auto next = pool.Reserve({0, 12}, Presentation(2), {}, [this] { return CreateTarget(); });
   ASSERT_TRUE(next.IsAccepted());
-  EXPECT_EQ(next.physical.physicalTargetId, reservation.physical.physicalTargetId);
+  EXPECT_EQ(next.targetIdentity, reservation.targetIdentity);
   EXPECT_EQ(pool.Find(work), nullptr);
 }
 
@@ -167,10 +193,7 @@ TEST_F(IsolatedTargetPoolTest, ExactCommittedTargetCanBeFoundForRepeat)
   EXPECT_TRUE(repeat->IsValid());
   EXPECT_EQ(repeat->target, reservation.target);
   EXPECT_EQ(repeat->work, work);
-  EXPECT_EQ(repeat->physical.physicalTargetId,
-            reservation.physical.physicalTargetId);
-  EXPECT_EQ(repeat->physical.allocationGeneration,
-            reservation.physical.allocationGeneration);
+  EXPECT_EQ(repeat->targetIdentity, reservation.targetIdentity);
 
   auto differentFrame = *work.resource.primaryHandle;
   ++differentFrame.generation;
@@ -221,8 +244,7 @@ TEST_F(IsolatedTargetPoolTest,
   ASSERT_TRUE(second.IsAccepted());
 
   EXPECT_NE(second.target, first.target);
-  EXPECT_NE(second.physical.physicalTargetId,
-            first.physical.physicalTargetId);
+  EXPECT_NE(second.targetIdentity, first.targetIdentity);
 
   Issue(*second.target, secondWork, presentation, 202);
   ASSERT_TRUE(pool.Commit(second, secondWork));
@@ -281,7 +303,7 @@ TEST_F(IsolatedTargetPoolTest, StableTargetIsNotWritableOrRecyclableUntilReplace
   const auto second =
       pool.Reserve(secondSlot, Presentation(2), {}, [this] { return CreateTarget(); });
   ASSERT_TRUE(second.IsAccepted());
-  EXPECT_NE(first.physical.physicalTargetId, second.physical.physicalTargetId);
+  EXPECT_NE(first.targetIdentity, second.targetIdentity);
 
   const auto firstContent = first.target->CurrentContent()->identity;
   const RendererPresentationUseIdentity firstUse{Presentation(1), firstWork, firstContent,
@@ -357,7 +379,7 @@ TEST_F(IsolatedTargetPoolTest, CancelledReservationCannotDisturbAnotherLiveWork)
   const auto replacement =
       pool.Reserve({1, 13}, Presentation(3), {}, [this] { return CreateTarget(); });
   ASSERT_TRUE(replacement.IsAccepted());
-  EXPECT_EQ(replacement.physical.physicalTargetId, cancelled.physical.physicalTargetId);
+  EXPECT_EQ(replacement.targetIdentity, cancelled.targetIdentity);
   EXPECT_EQ(pool.Find(liveWork), live.target);
 }
 

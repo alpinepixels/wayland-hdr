@@ -659,14 +659,14 @@ struct CRendererLibplacebo::StandaloneGraph
           {
             CLog::LogF(LOGDEBUG,
                        "STAGE5-PRESENTATION stable-retire work={} identity={}:{}:{} handle={} "
-                       "physicalTarget={} allocationGeneration={} reason=GRAPH_RETIREMENT",
+                       "targetGeneration={} contextGeneration={} reason=GRAPH_RETIREMENT",
                        previous->work.workGeneration, previous->presentation.epoch,
                        previous->presentation.sequence, previous->presentation.timelineGeneration,
                        previous->work.resource.primaryHandle
                            ? previous->work.resource.primaryHandle->ToString()
                            : "none",
-                       previous->physical.physicalTargetId,
-                       previous->physical.allocationGeneration);
+                       previous->targetIdentity.targetGeneration,
+                       previous->targetIdentity.executionContext.contextGeneration);
           }
         }
         const auto completion = MaintainCompletions();
@@ -1170,8 +1170,9 @@ KODI::VIDEO::LIBPLACEBO::LibplaceboPresentationResult RedrawStablePresentation(
     return {stable->work, KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::PRESENTATION_REVOKED};
 
   auto* target = graph.isolatedTargets->Find(stable->work);
-  const auto physical = graph.isolatedTargets->Physical(stable->work);
-  if (!target || !physical || *physical != stable->physical || !target->CurrentContent() ||
+  const auto targetIdentity = graph.isolatedTargets->TargetIdentity(stable->work);
+  if (!target || !targetIdentity || *targetIdentity != stable->targetIdentity ||
+      !target->CurrentContent() ||
       target->CurrentContent()->identity != stable->content ||
       !SamePresentation(target->CurrentContent()->presentation, stable->presentation))
   {
@@ -1213,8 +1214,9 @@ bool PromoteStablePresentation(CRendererLibplacebo::StandaloneGraph& graph,
   if (!graph.stablePresentation || !graph.isolatedTargets || !target.CurrentContent())
     return false;
   const auto& content = *target.CurrentContent();
-  const auto physical = graph.isolatedTargets->Physical(content.identity.renderedWork);
-  if (!physical || !content.IsPresentable() || !SamePresentation(content.presentation, authorization.identity) ||
+  const auto targetIdentity = graph.isolatedTargets->TargetIdentity(content.identity.renderedWork);
+  if (!targetIdentity || !content.IsPresentable() ||
+      !SamePresentation(content.presentation, authorization.identity) ||
       content.identity.renderedWork.fieldRealization != field ||
       !graph.isolatedTargets->PromoteStable(content.identity.renderedWork))
   {
@@ -1222,7 +1224,7 @@ bool PromoteStablePresentation(CRendererLibplacebo::StandaloneGraph& graph,
   }
   const auto previous = graph.stablePresentation->Current();
   if (!graph.stablePresentation->Promote(
-          {content.identity.renderedWork, content.presentation, content.identity, field, *physical,
+          {content.identity.renderedWork, content.presentation, content.identity, field, *targetIdentity,
            surface}))
   {
     return false;
@@ -1231,23 +1233,24 @@ bool PromoteStablePresentation(CRendererLibplacebo::StandaloneGraph& graph,
   {
     CLog::LogF(LOGDEBUG,
                "STAGE5-PRESENTATION stable-retire work={} identity={}:{}:{} handle={} "
-               "physicalTarget={} allocationGeneration={} reason=REPLACED_BY_NEWER_STABLE",
+               "targetGeneration={} contextGeneration={} reason=REPLACED_BY_NEWER_STABLE",
                previous->work.workGeneration, previous->presentation.epoch,
                previous->presentation.sequence, previous->presentation.timelineGeneration,
                previous->work.resource.primaryHandle
                    ? previous->work.resource.primaryHandle->ToString()
                    : "none",
-               previous->physical.physicalTargetId, previous->physical.allocationGeneration);
+               previous->targetIdentity.targetGeneration,
+               previous->targetIdentity.executionContext.contextGeneration);
   }
   CLog::LogF(LOGDEBUG,
              "STAGE5-PRESENTATION stable-promote work={} identity={}:{}:{} handle={} "
-             "physicalTarget={} allocationGeneration={} replacedWork={}",
+             "targetGeneration={} contextGeneration={} replacedWork={}",
              content.identity.renderedWork.workGeneration, content.presentation.epoch,
              content.presentation.sequence, content.presentation.timelineGeneration,
              content.identity.renderedWork.resource.primaryHandle
                  ? content.identity.renderedWork.resource.primaryHandle->ToString()
                  : "none",
-             physical->physicalTargetId, physical->allocationGeneration,
+             targetIdentity->targetGeneration, targetIdentity->executionContext.contextGeneration,
              previous ? previous->work.workGeneration : 0);
   return true;
 }
@@ -1262,13 +1265,14 @@ void InvalidateStablePresentation(CRendererLibplacebo::StandaloneGraph& graph, c
   graph.isolatedTargets->InvalidateStable(previous->work);
   CLog::LogF(LOGDEBUG,
              "STAGE5-PRESENTATION stable-retire work={} identity={}:{}:{} handle={} "
-             "physicalTarget={} allocationGeneration={} reason={}",
+             "targetGeneration={} contextGeneration={} reason={}",
              previous->work.workGeneration, previous->presentation.epoch,
              previous->presentation.sequence, previous->presentation.timelineGeneration,
              previous->work.resource.primaryHandle
                  ? previous->work.resource.primaryHandle->ToString()
                  : "none",
-             previous->physical.physicalTargetId, previous->physical.allocationGeneration, reason);
+             previous->targetIdentity.targetGeneration,
+             previous->targetIdentity.executionContext.contextGeneration, reason);
 }
 
 
@@ -3854,9 +3858,9 @@ RendererFrameRealizationResult CRendererLibplacebo::RenderUpdate(
             return {};
           return {};
         }
-        CLog::LogF(LOGDEBUG, "STAGE5-TARGET render work={} physicalTarget={}",
+        CLog::LogF(LOGDEBUG, "STAGE5-TARGET render work={} targetGeneration={}",
                    content->identity.renderedWork.workGeneration,
-                   targetSelection.reservation->physical.physicalTargetId);
+                   targetSelection.reservation->targetIdentity.targetGeneration);
       }
       else
       {
@@ -3926,14 +3930,13 @@ RendererFrameRealizationResult CRendererLibplacebo::RenderUpdate(
       return {};
     }
 
-    const auto physical =
-        m_graph->isolatedTargets->Physical(retainedWork);
+    const auto targetIdentity = m_graph->isolatedTargets->TargetIdentity(retainedWork);
 
     CLog::LogF(
         LOGDEBUG,
         "STAGE5-PRESENTATION repeat-target-ready "
         "identity={}:{}:{} handle={} rendererSlot={}:{} "
-        "retainedWork={} physicalTarget={} allocationGeneration={}",
+        "retainedWork={} targetGeneration={} contextGeneration={}",
         authorization.identity.epoch,
         authorization.identity.sequence,
         authorization.identity.timelineGeneration,
@@ -3941,8 +3944,8 @@ RendererFrameRealizationResult CRendererLibplacebo::RenderUpdate(
         transaction->identity.rendererSlot.index,
         transaction->identity.rendererSlot.generation,
         retainedWork.workGeneration,
-        physical ? physical->physicalTargetId : 0,
-        physical ? physical->allocationGeneration : 0);
+        targetIdentity ? targetIdentity->targetGeneration : 0,
+        targetIdentity ? targetIdentity->executionContext.contextGeneration : 0);
   }
 
   const auto& current = targetSelection.target->CurrentContent();
@@ -3973,17 +3976,6 @@ RendererFrameRealizationResult CRendererLibplacebo::RenderUpdate(
       authorization.identity, current->identity, &*targetBorrow, &executionLease, &*publishedLayout,
       m_graph->presentationLayoutOwner.get(), &presentationValidator};
   present.diagnosticPastHandle = handle2;
-  if (m_graph->isolatedTargets)
-  {
-    if (const auto physical =
-            m_graph->isolatedTargets->Physical(current->identity.renderedWork))
-    {
-      present.diagnosticPhysicalTargetId = physical->physicalTargetId;
-    }
-  }
-
-
-
   // pl_tex_create/pl_render_image are foreign OpenGL work and are not
   // required to preserve Kodi bindings. Restore the RenderUpdate-entry state
   // before the presenter captures its own guard so it draws into Kodi's
@@ -3995,12 +3987,12 @@ RendererFrameRealizationResult CRendererLibplacebo::RenderUpdate(
       presented.status == KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::SUCCESS)
   {
     m_graph->isolatedTargets->MarkPresentationUse(current->identity.renderedWork);
-    const auto physical = m_graph->isolatedTargets->Physical(current->identity.renderedWork);
+    const auto targetIdentity = m_graph->isolatedTargets->TargetIdentity(current->identity.renderedWork);
     CLog::LogF(LOGDEBUG,
-               "STAGE5-TARGET presentation-use work={} handle={} physicalTarget={} allocationGeneration={}",
+               "STAGE5-TARGET presentation-use work={} handle={} targetGeneration={} contextGeneration={}",
                current->identity.renderedWork.workGeneration, handle.ToString(),
-               physical ? physical->physicalTargetId : 0,
-               physical ? physical->allocationGeneration : 0);
+               targetIdentity ? targetIdentity->targetGeneration : 0,
+               targetIdentity ? targetIdentity->executionContext.contextGeneration : 0);
     if (const auto damage =
             KODI::VIDEO::LIBPLACEBO::ResolveLibplaceboPresentationDamageRegion(*publishedLayout))
     {
