@@ -16,6 +16,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -24,6 +25,7 @@ namespace KODI
 namespace PIPEWIRE
 {
 class CPipewireStream;
+class CPipewire;
 struct PipewireTarget;
 }
 } // namespace KODI
@@ -125,6 +127,12 @@ public:
   static bool SupportsRawFormat(const AEAudioFormat& format,
                                 const AEDataTypeList& streamTypes);
   static bool HasRecoveryContext(bool recoveryContextValid, bool streamPresent);
+  static bool IsPipewireConnectionHealthy(bool hasCurrent, bool currentLost);
+  static bool ShouldAcquirePipewireConnection(bool hasCurrent, bool currentLost);
+  static bool CanRecoverPipewireSameGeneration(bool hasConnection,
+                                               bool connectionLost,
+                                               bool recoveryContextValid,
+                                               bool streamPresent);
 
   // A7_PIPEWIRE_TRANSIENT_CREATE_RETRY
   // The exact failure diagnosed here is not codec rejection: PipeWire
@@ -194,6 +202,7 @@ private:
   std::chrono::duration<double, std::ratio<1>> m_latency;
 
   std::unique_ptr<KODI::PIPEWIRE::CPipewireStream> m_stream;
+  std::shared_ptr<KODI::PIPEWIRE::CPipewire> m_pipewire;
   CEvent* m_transportWakeup{nullptr};
 
   // Retained only for explicit endpoint recovery. parentDeviceName is the

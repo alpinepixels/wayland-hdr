@@ -9,6 +9,7 @@
 #pragma once
 
 #include <memory>
+#include <cstdint>
 
 namespace KODI
 {
@@ -23,7 +24,7 @@ class CPipewireRegistry;
 class CPipewire
 {
 public:
-  static std::unique_ptr<CPipewire> Create();
+  static std::shared_ptr<CPipewire> Create();
 
   ~CPipewire();
 
@@ -33,6 +34,8 @@ public:
   CPipewireContext& GetContext() { return *m_context; }
   CPipewireCore& GetCore() { return *m_core; }
   CPipewireRegistry& GetRegistry() { return *m_registry; }
+  uint64_t GetConnectionGeneration() const { return m_connectionGeneration; }
+  bool IsConnectionLost() const;
 
 private:
   CPipewire();
@@ -41,6 +44,7 @@ private:
   std::unique_ptr<CPipewireContext> m_context;
   std::unique_ptr<CPipewireCore> m_core;
   std::unique_ptr<CPipewireRegistry> m_registry;
+  const uint64_t m_connectionGeneration;
 };
 
 } // namespace PIPEWIRE

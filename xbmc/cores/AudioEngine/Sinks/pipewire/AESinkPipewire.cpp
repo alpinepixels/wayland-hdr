@@ -31,6 +31,7 @@
 #include <spa/utils/result.h>
 #include <cmath>
 #include <limits>
+#include <mutex>
 
 using namespace std::chrono_literals;
 
@@ -410,12 +411,50 @@ bool AE::SINK::IsSamePipewireIncarnation(
   return original.objectSerial == candidate.objectSerial;
 }
 
-std::unique_ptr<PIPEWIRE::CPipewire> pipewire;
+std::mutex pipewireMutex;
+std::shared_ptr<PIPEWIRE::CPipewire> pipewire;
+
+std::shared_ptr<PIPEWIRE::CPipewire> AcquireCurrentPipewire()
+{
+  std::shared_ptr<PIPEWIRE::CPipewire> current;
+  {
+    std::lock_guard lock(pipewireMutex);
+    current = pipewire;
+    if (CAESinkPipewire::IsPipewireConnectionHealthy(
+            static_cast<bool>(current), current && current->IsConnectionLost()))
+      return current;
+  }
+
+  const uint64_t oldGeneration = current ? current->GetConnectionGeneration() : 0;
+  auto candidate = PIPEWIRE::CPipewire::Create();
+  if (candidate)
+  {
+    std::lock_guard lock(pipewireMutex);
+    if (CAESinkPipewire::IsPipewireConnectionHealthy(
+            static_cast<bool>(pipewire), pipewire && pipewire->IsConnectionLost()))
+      return pipewire;
+
+    const uint64_t newGeneration = candidate->GetConnectionGeneration();
+    pipewire = candidate;
+    CLog::Log(LOGWARNING,
+              "PIPEWIRECONNECTION activated oldGeneration={} newGeneration={}",
+              oldGeneration, newGeneration);
+    return candidate;
+  }
+
+  std::lock_guard lock(pipewireMutex);
+  if (CAESinkPipewire::IsPipewireConnectionHealthy(
+          static_cast<bool>(pipewire), pipewire && pipewire->IsConnectionLost()))
+    return pipewire;
+
+  CLog::Log(LOGWARNING,
+            "PIPEWIRECONNECTION unavailable oldGeneration={}", oldGeneration);
+  return {};
+}
 
 bool CAESinkPipewire::Register()
 {
-  pipewire = PIPEWIRE::CPipewire::Create();
-  if (!pipewire)
+  if (!AcquireCurrentPipewire())
     return false;
 
   AE::AESinkRegEntry entry;
@@ -472,7 +511,11 @@ AE::AESinkCreateResult CAESinkPipewire::CreateWithResult(
 
 void CAESinkPipewire::EnumerateDevicesEx(AEDeviceInfoList& list, bool force)
 {
-  auto& loop = pipewire->GetThreadLoop();
+  auto connection = AcquireCurrentPipewire();
+  if (!connection)
+    return;
+
+  auto& loop = connection->GetThreadLoop();
 
   PIPEWIRE::CLoopLockGuard lock(loop);
 
@@ -495,7 +538,7 @@ void CAESinkPipewire::EnumerateDevicesEx(AEDeviceInfoList& list, bool force)
 
   list.emplace_back(defaultDevice);
 
-  auto& registry = pipewire->GetRegistry();
+  auto& registry = connection->GetRegistry();
 
   for (const auto& [id, node] : registry.GetNodes())
   {
@@ -560,6 +603,7 @@ void CAESinkPipewire::EnumerateDevicesEx(AEDeviceInfoList& list, bool force)
 
 void CAESinkPipewire::Destroy()
 {
+  std::lock_guard lock(pipewireMutex);
   pipewire.reset();
 }
 
@@ -619,6 +663,25 @@ bool CAESinkPipewire::HasRecoveryContext(bool recoveryContextValid, bool streamP
   return recoveryContextValid && streamPresent;
 }
 
+bool CAESinkPipewire::IsPipewireConnectionHealthy(bool hasCurrent, bool currentLost)
+{
+  return hasCurrent && !currentLost;
+}
+
+bool CAESinkPipewire::ShouldAcquirePipewireConnection(bool hasCurrent, bool currentLost)
+{
+  return !IsPipewireConnectionHealthy(hasCurrent, currentLost);
+}
+
+bool CAESinkPipewire::CanRecoverPipewireSameGeneration(bool hasConnection,
+                                                        bool connectionLost,
+                                                        bool recoveryContextValid,
+                                                        bool streamPresent)
+{
+  return IsPipewireConnectionHealthy(hasConnection, connectionLost) &&
+         HasRecoveryContext(recoveryContextValid, streamPresent);
+}
+
 // A7_PIPEWIRE_TRANSIENT_CREATE_RETRY
 bool CAESinkPipewire::IsTransientInitialActivationFailure(
     bool passthrough,
@@ -637,8 +700,11 @@ CAESinkPipewire::ActivationResult CAESinkPipewire::ActivateTarget(
     const AEAudioFormat& format,
     bool passthrough)
 {
-  auto& core = pipewire->GetCore();
-  auto& loop = pipewire->GetThreadLoop();
+  if (m_pipewire->IsConnectionLost())
+    return ActivationResult::TERMINAL_ERROR;
+
+  auto& core = m_pipewire->GetCore();
+  auto& loop = m_pipewire->GetThreadLoop();
 
   const unsigned int frames = format.m_frames;
   const unsigned int bufferChannels = format.m_channelLayout.Count();
@@ -801,11 +867,18 @@ bool CAESinkPipewire::Initialize(AEAudioFormat& format, std::string& device)
   m_endpointIdentity = {};
   m_targetSelection = {};
 
-  auto& loop = pipewire->GetThreadLoop();
+  m_pipewire = AcquireCurrentPipewire();
+  if (!m_pipewire)
+  {
+    m_initializationTransientTopology = true;
+    return false;
+  }
+
+  auto& loop = m_pipewire->GetThreadLoop();
 
   PIPEWIRE::CLoopLockGuard lock(loop);
 
-  auto& registry = pipewire->GetRegistry();
+  auto& registry = m_pipewire->GetRegistry();
   auto& nodes = registry.GetNodes();
 
   AEDataTypeList streamTypes;
@@ -1076,15 +1149,28 @@ bool CAESinkPipewire::Initialize(AEAudioFormat& format, std::string& device)
 
 bool CAESinkPipewire::RecoverFromSinkGone(std::string& deviceName)
 {
-  if (!HasRecoveryContext(m_recoveryContextValid, static_cast<bool>(m_stream)))
+  if (!CanRecoverPipewireSameGeneration(
+          static_cast<bool>(m_pipewire),
+          m_pipewire && m_pipewire->IsConnectionLost(),
+          m_recoveryContextValid,
+          static_cast<bool>(m_stream)))
   {
+    if (m_pipewire && m_pipewire->IsConnectionLost())
+    {
+      CLog::Log(LOGWARNING,
+                "PIPEWIRECONNECTION same-generation-recovery-rejected generation={} "
+                "reason=core-lost",
+                m_pipewire->GetConnectionGeneration());
+      return false;
+    }
+
     CLog::Log(LOGERROR, "AUDIOSINKRECOVERY result=failed reason=unsupported");
     return false;
   }
 
-  auto& loop = pipewire->GetThreadLoop();
+  auto& loop = m_pipewire->GetThreadLoop();
   PIPEWIRE::CLoopLockGuard lock(loop);
-  auto& registry = pipewire->GetRegistry();
+  auto& registry = m_pipewire->GetRegistry();
   auto& nodes = registry.GetNodes();
 
   CLog::Log(LOGWARNING,
@@ -1195,9 +1281,17 @@ AESinkTopologyStatus CAESinkPipewire::ProbeTopology()
   if (!m_recoveryContextValid || !m_stream)
     return AESinkTopologyStatus::NOT_APPLICABLE;
 
-  auto& loop = pipewire->GetThreadLoop();
+  if (m_pipewire->IsConnectionLost())
+  {
+    CLog::Log(LOGWARNING,
+              "AUDIOTOPOLOGY probe result=LOST reason=core-lost generation={}",
+              m_pipewire->GetConnectionGeneration());
+    return AESinkTopologyStatus::LOST;
+  }
+
+  auto& loop = m_pipewire->GetThreadLoop();
   PIPEWIRE::CLoopLockGuard lock(loop);
-  auto& registry = pipewire->GetRegistry();
+  auto& registry = m_pipewire->GetRegistry();
   auto& nodes = registry.GetNodes();
 
   bool oldTargetPresent = false;
@@ -1303,15 +1397,22 @@ AESinkTopologyStatus CAESinkPipewire::ProbeTopology()
 void CAESinkPipewire::Deinitialize()
 {
   if (!m_stream)
+  {
+    m_pipewire.reset();
     return;
+  }
 
-  auto& loop = pipewire->GetThreadLoop();
+  {
+    auto& loop = m_pipewire->GetThreadLoop();
+    PIPEWIRE::CLoopLockGuard lock(loop);
 
-  PIPEWIRE::CLoopLockGuard lock(loop);
+    if (!m_pipewire->IsConnectionLost())
+      m_stream->Flush(false);
 
-  m_stream->Flush(false);
+    m_stream.reset();
+  }
 
-  m_stream.reset();
+  m_pipewire.reset();
 }
 
 double CAESinkPipewire::GetCacheTotal()
@@ -1333,6 +1434,9 @@ AESinkTransportResult CAESinkPipewire::TryAddPackets(uint8_t** data,
                                                       unsigned int offset)
 {
   if (!m_stream)
+    return {AESinkTransportStatus::SINK_GONE, 0};
+
+  if (m_pipewire->IsConnectionLost())
     return {AESinkTransportStatus::SINK_GONE, 0};
 
   if (m_stream->HasTerminalError())
@@ -1402,7 +1506,7 @@ AESinkTransportResult CAESinkPipewire::TryAddPackets(uint8_t** data,
   }
 
   auto& loop =
-      pipewire->GetThreadLoop();
+      m_pipewire->GetThreadLoop();
 
   PIPEWIRE::CLoopLockGuard lock(loop);
 
@@ -1579,7 +1683,10 @@ void CAESinkPipewire::GetDelayInternal(
   if (!m_stream)
     return;
 
-  auto& loop = pipewire->GetThreadLoop();
+  if (m_pipewire->IsConnectionLost())
+    return;
+
+  auto& loop = m_pipewire->GetThreadLoop();
 
   PIPEWIRE::CLoopLockGuard lock(loop);
 
@@ -1809,7 +1916,10 @@ bool CAESinkPipewire::Discard()
   if (!m_stream)
     return true;
 
-  auto& loop = pipewire->GetThreadLoop();
+  if (m_pipewire->IsConnectionLost())
+    return true;
+
+  auto& loop = m_pipewire->GetThreadLoop();
 
   PIPEWIRE::CLoopLockGuard lock(loop);
 
@@ -1830,7 +1940,10 @@ bool CAESinkPipewire::Discard()
 
 void CAESinkPipewire::Drain()
 {
-  auto& loop = pipewire->GetThreadLoop();
+  if (!m_stream || m_pipewire->IsConnectionLost())
+    return;
+
+  auto& loop = m_pipewire->GetThreadLoop();
 
   PIPEWIRE::CLoopLockGuard lock(loop);
 

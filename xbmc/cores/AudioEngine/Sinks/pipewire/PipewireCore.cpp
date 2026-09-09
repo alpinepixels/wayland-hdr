@@ -49,11 +49,32 @@ void CPipewireCore::OnCoreDone(void* userdata, uint32_t id, int seq)
     loop.Signal(false);
 }
 
+void CPipewireCore::OnCoreError(void* userdata,
+                                uint32_t id,
+                                int seq,
+                                int res,
+                                const char*)
+{
+  auto& core = *reinterpret_cast<CPipewireCore*>(userdata);
+  if (!CPipewireCore::IsCoreError(id))
+    return;
+
+  if (!core.m_connectionLost.exchange(true, std::memory_order_acq_rel))
+  {
+    CLog::Log(LOGWARNING,
+              "PIPEWIRECONNECTION core-lost id={} seq={} res={} generation=unknown",
+              id, seq, res);
+  }
+
+  core.GetContext().GetThreadLoop().Signal(false);
+}
+
 pw_core_events CPipewireCore::CreateCoreEvents()
 {
   pw_core_events coreEvents = {};
   coreEvents.version = PW_VERSION_CORE_EVENTS;
   coreEvents.done = OnCoreDone;
+  coreEvents.error = OnCoreError;
 
   return coreEvents;
 }

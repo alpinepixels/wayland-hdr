@@ -17,12 +17,28 @@
 
 #include <pipewire/pipewire.h>
 
+#include <atomic>
+
 using namespace std::chrono_literals;
 
 using namespace KODI;
 using namespace PIPEWIRE;
 
+namespace
+{
+std::atomic_uint64_t nextConnectionGeneration{1};
+
+uint64_t AllocateConnectionGeneration()
+{
+  uint64_t generation = nextConnectionGeneration.fetch_add(1, std::memory_order_relaxed);
+  if (generation == 0)
+    generation = nextConnectionGeneration.fetch_add(1, std::memory_order_relaxed);
+  return generation;
+}
+}
+
 CPipewire::CPipewire()
+  : m_connectionGeneration(AllocateConnectionGeneration())
 {
   pw_init(nullptr, nullptr);
 }
@@ -84,10 +100,18 @@ bool CPipewire::Start()
     return false;
   }
 
+  if (m_core->IsConnectionLost())
+  {
+    CLog::Log(LOGWARNING,
+              "PIPEWIRECONNECTION initial synchronization lost generation={}",
+              m_connectionGeneration);
+    return false;
+  }
+
   return true;
 }
 
-std::unique_ptr<CPipewire> CPipewire::Create()
+std::shared_ptr<CPipewire> CPipewire::Create()
 {
   struct PipewireMaker : public CPipewire
   {
@@ -96,7 +120,7 @@ std::unique_ptr<CPipewire> CPipewire::Create()
 
   try
   {
-    auto pipewire = std::make_unique<PipewireMaker>();
+    auto pipewire = std::make_shared<PipewireMaker>();
 
     if (!pipewire->Start())
       return {};
@@ -108,4 +132,9 @@ std::unique_ptr<CPipewire> CPipewire::Create()
     CLog::Log(LOGWARNING, "Pipewire: Exception in 'Create': {}", e.what());
     return {};
   }
+}
+
+bool CPipewire::IsConnectionLost() const
+{
+  return !m_core || m_core->IsConnectionLost();
 }

@@ -5,6 +5,7 @@
  */
 
 #include "cores/AudioEngine/Sinks/pipewire/AESinkPipewire.h"
+#include "cores/AudioEngine/Sinks/pipewire/PipewireCore.h"
 #include "cores/AudioEngine/Sinks/pipewire/PipewireNode.h"
 #include "cores/AudioEngine/Sinks/pipewire/PipewireStream.h"
 #include "threads/Event.h"
@@ -17,6 +18,8 @@
 
 #include <gtest/gtest.h>
 #include <pipewire/keys.h>
+
+#include <pipewire/core.h>
 
 using namespace AE;
 using namespace AE::SINK;
@@ -159,6 +162,27 @@ TEST(TestAESinkPipewire, EstablishedPipewireTerminalStatesWakeClassification)
   EXPECT_TRUE(IsPipewireStreamTerminal(false, PW_STREAM_STATE_ERROR));
   EXPECT_TRUE(IsPipewireStreamTerminal(true, PW_STREAM_STATE_ERROR));
   EXPECT_TRUE(IsPipewireStreamTerminal(true, PW_STREAM_STATE_UNCONNECTED));
+}
+
+TEST(TestAESinkPipewire, LostCurrentConnectionRequiresReplacement)
+{
+  EXPECT_TRUE(CAESinkPipewire::ShouldAcquirePipewireConnection(false, false));
+  EXPECT_FALSE(CAESinkPipewire::ShouldAcquirePipewireConnection(true, false));
+  EXPECT_TRUE(CAESinkPipewire::ShouldAcquirePipewireConnection(true, true));
+}
+
+TEST(TestAESinkPipewire, OnlyCoreErrorInvalidatesConnectionGeneration)
+{
+  EXPECT_TRUE(KODI::PIPEWIRE::CPipewireCore::IsCoreError(PW_ID_CORE));
+  EXPECT_FALSE(KODI::PIPEWIRE::CPipewireCore::IsCoreError(PW_ID_CORE + 1));
+}
+
+TEST(TestAESinkPipewire, SameGenerationRecoveryRequiresHealthyConnection)
+{
+  EXPECT_TRUE(CAESinkPipewire::CanRecoverPipewireSameGeneration(true, false, true, true));
+  EXPECT_FALSE(CAESinkPipewire::CanRecoverPipewireSameGeneration(true, true, true, true));
+  EXPECT_FALSE(CAESinkPipewire::CanRecoverPipewireSameGeneration(true, false, false, true));
+  EXPECT_FALSE(CAESinkPipewire::CanRecoverPipewireSameGeneration(true, false, true, false));
 }
 
 TEST(TestAESinkPipewire, PipewireTerminalStateActionWakesOnlyEstablishedStreams)
