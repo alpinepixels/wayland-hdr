@@ -18,6 +18,7 @@ set(SOURCES TestAudioFrameAdmission.cpp
             TestVideoLifecycleTransitionReason.cpp
             TestDVDAudioCodecPassthrough.cpp
             TestDVDDemuxFFmpegPlaybackPolicy.cpp
+            TestDVDDemuxFFmpegStreamControl.cpp
             TestPresentationScheduler.cpp
             TestPresentationCadenceTrace.cpp
             TestPresentationTimingSnapshot.cpp

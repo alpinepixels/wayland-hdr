@@ -15,6 +15,7 @@
 #include <atomic>
 #include <map>
 #include <memory>
+#include <set>
 #include <vector>
 
 extern "C" {
@@ -93,6 +94,8 @@ public:
   void Flush() override;
   void Abort() override;
   void SetSpeed(int iSpeed) override;
+  void EnableStream(int id, bool enable) override;
+  void OpenStream(int id) override;
   std::string GetFileName() override;
 
   DemuxPacket* Read() override;
@@ -146,8 +149,12 @@ protected:
 
   StreamHdrType DetermineHdrType(AVStream* pStream);
 
+  AVDiscard ResolveCurrentPlaybackDiscard() const;
+  AVStream* GetRuntimeControlStream(int id, CDemuxStream*& stream) const;
+
   CCriticalSection m_critSection;
   std::map<int, CDemuxStream*> m_streams;
+  std::set<int> m_runtimeDisabledStreams;
   std::map<int, std::unique_ptr<CDemuxParserFFmpeg>> m_parsers;
 
   AVIOContext* m_ioContext;

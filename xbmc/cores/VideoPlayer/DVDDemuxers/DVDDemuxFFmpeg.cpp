@@ -727,6 +727,7 @@ void CDVDDemuxFFmpeg::Dispose()
   m_ioContext = NULL;
   m_pFormatContext = NULL;
   m_speed = DVD_PLAYSPEED_NORMAL;
+  m_runtimeDisabledStreams.clear();
 
   DisposeStreams();
 
@@ -780,22 +781,70 @@ void CDVDDemuxFFmpeg::SetSpeed(int iSpeed)
     av_read_play(m_pFormatContext);
   m_speed = iSpeed;
 
-  int maxSmoothFF = 4;
-  if (auto comp = CServiceBroker::GetSettingsComponent(); comp != nullptr)
-    if (auto settings = comp->GetSettings(); settings != nullptr)
-      maxSmoothFF = settings->GetInt(CSettings::SETTING_VIDEOPLAYER_MAX_SMOOTH_FF_SPEED);
-
-  const AVDiscard discard = ResolveFFmpegPlaybackDiscard(m_speed, maxSmoothFF);
+  const AVDiscard discard = ResolveCurrentPlaybackDiscard();
 
 
   for(unsigned int i = 0; i < m_pFormatContext->nb_streams; i++)
   {
     if (m_pFormatContext->streams[i])
     {
-      if (m_pFormatContext->streams[i]->discard != AVDISCARD_ALL)
+      if (m_runtimeDisabledStreams.contains(static_cast<int>(i)))
+        m_pFormatContext->streams[i]->discard = AVDISCARD_ALL;
+      else if (m_pFormatContext->streams[i]->discard != AVDISCARD_ALL)
         m_pFormatContext->streams[i]->discard = discard;
     }
   }
+}
+
+void CDVDDemuxFFmpeg::EnableStream(int id, bool enable)
+{
+  CDemuxStream* stream{};
+  AVStream* ffmpegStream = GetRuntimeControlStream(id, stream);
+  if (!ffmpegStream)
+    return;
+
+  if (!enable)
+  {
+    m_runtimeDisabledStreams.insert(id);
+    ffmpegStream->discard = AVDISCARD_ALL;
+    return;
+  }
+
+  const bool wasRuntimeDisabled = m_runtimeDisabledStreams.erase(id) != 0;
+  if (stream->disabled || (!wasRuntimeDisabled && ffmpegStream->discard == AVDISCARD_ALL))
+    return;
+
+  ffmpegStream->discard = ResolveCurrentPlaybackDiscard();
+}
+
+void CDVDDemuxFFmpeg::OpenStream(int id)
+{
+  EnableStream(id, true);
+}
+
+AVDiscard CDVDDemuxFFmpeg::ResolveCurrentPlaybackDiscard() const
+{
+  int maxSmoothFF = 4;
+  if (auto comp = CServiceBroker::GetSettingsComponent(); comp != nullptr)
+    if (auto settings = comp->GetSettings(); settings != nullptr)
+      maxSmoothFF = settings->GetInt(CSettings::SETTING_VIDEOPLAYER_MAX_SMOOTH_FF_SPEED);
+
+  return ResolveFFmpegPlaybackDiscard(m_speed, maxSmoothFF);
+}
+
+AVStream* CDVDDemuxFFmpeg::GetRuntimeControlStream(int id, CDemuxStream*& stream) const
+{
+  stream = nullptr;
+  if (!m_pFormatContext || id < 0 || static_cast<unsigned int>(id) >= m_pFormatContext->nb_streams)
+    return nullptr;
+
+  AVStream* ffmpegStream = m_pFormatContext->streams[id];
+  auto it = m_streams.find(id);
+  if (!ffmpegStream || it == m_streams.end() || !it->second)
+    return nullptr;
+
+  stream = it->second;
+  return ffmpegStream;
 }
 
 AVDictionary* CDVDDemuxFFmpeg::GetFFMpegOptionsFromInput()
