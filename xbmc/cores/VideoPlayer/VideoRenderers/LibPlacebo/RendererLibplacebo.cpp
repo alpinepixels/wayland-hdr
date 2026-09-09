@@ -185,10 +185,6 @@ private:
 
   void Restore() const
   {
-GLint beforeDrawFramebuffer = 0;
-    GLint beforeProgram = 0;
-    GLint beforeVao = 0;
-
     glUseProgram(m_program);
     glBindVertexArray(static_cast<GLuint>(m_vao));
     glBindBuffer(GL_ARRAY_BUFFER, static_cast<GLuint>(m_arrayBuffer));
