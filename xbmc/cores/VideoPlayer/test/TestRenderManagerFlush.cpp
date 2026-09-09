@@ -69,7 +69,7 @@ public:
   bool SetFullScreen(bool, RESOLUTION_INFO&, bool) override { return true; }
   void Register(IDispResource*) override {}
   void Unregister(IDispResource*) override {}
-  DisplayCapabilityQuery QueryDisplayCapabilities() const override { return {}; }
+  DisplayCapabilityQuery QueryDisplayCapabilities() const override { return displayQuery; }
   KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus
   SubmitCurrentOutputAuthorizationCommandWithStatus(
       const KODI::VIDEO::CurrentOutputAuthorizationCommand& command) override
@@ -88,6 +88,7 @@ public:
     outputAuthorityInvalidationHandlers.Invoke(event);
   }
 
+  DisplayCapabilityQuery displayQuery{};
   bool accept{true};
   KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus deliveryStatus{
       KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus::ACCEPTED};
@@ -487,6 +488,12 @@ class CTestRenderManagerFlushAccess
 {
 public:
   using Frame = CRenderManager::PresentationFrame;
+
+  static KODI::VIDEO::VideoColorPolicySnapshots BuildColorPolicySnapshotCandidate(
+      CRenderManager& manager)
+  {
+    return manager.BuildColorPolicySnapshotCandidate();
+  }
 
   struct RevocationFacts
   {
@@ -10452,6 +10459,46 @@ TEST(TestRenderManagerOutputShadow, SurfaceReplacementDoesNotCreateShadowSuccess
   EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowCurrentCommand(manager));
   EXPECT_EQ(CTestRenderManagerFlushAccess::OutputShadowPendingCount(manager), 1U);
   EXPECT_TRUE(CTestRenderManagerFlushAccess::IsCurrent(manager, frame.handle));
+}
+
+TEST(TestRenderManagerColorPolicySnapshot,
+     UnavailableDisplayAuthorityPreservesIndependentGuiPolicyFacts)
+{
+  using namespace KODI::VIDEO;
+
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+
+  CRecordingOutputCommandWinSystem winSystem;
+  winSystem.displayQuery.status = DisplayCapabilityQueryStatus::AUTHORITY_UNAVAILABLE;
+  CScopedWinSystemRegistration registeredWinSystem(&winSystem);
+
+  const auto candidate =
+      CTestRenderManagerFlushAccess::BuildColorPolicySnapshotCandidate(manager);
+
+  ASSERT_TRUE(candidate.hasOutputEnvironment);
+
+  // Display capability authority remains explicitly unavailable. Independent
+  // Kodi-owned policy facts must not manufacture or upgrade display authority.
+  EXPECT_EQ(candidate.outputEnvironment.displayQuery.status,
+            DisplayCapabilityQueryStatus::AUTHORITY_UNAVAILABLE);
+  EXPECT_EQ(candidate.display.capabilityQueryStatus,
+            DisplayCapabilityQueryStatus::AUTHORITY_UNAVAILABLE);
+  EXPECT_FALSE(candidate.display.hdrEnabled);
+  EXPECT_FALSE(candidate.display.pqBt2020);
+
+  // Range and GUI reference white are separate settings/policy authorities.
+  // They remain usable even when display capability discovery is unavailable.
+  EXPECT_EQ(candidate.outputEnvironment.rangeStatus,
+            OutputEnvironmentFactStatus::AVAILABLE);
+  EXPECT_TRUE(candidate.outputEnvironment.range.has_value());
+  EXPECT_EQ(candidate.outputEnvironment.guiReferenceWhiteStatus,
+            OutputEnvironmentFactStatus::AVAILABLE);
+  ASSERT_TRUE(candidate.outputEnvironment.guiReferenceWhiteNits.has_value());
+  EXPECT_GT(*candidate.outputEnvironment.guiReferenceWhiteNits, 0.0F);
+  EXPECT_NE(candidate.outputEnvironment.guiReferenceWhiteProvenance,
+            GuiReferenceWhiteProvenance::NONE);
+  EXPECT_TRUE(candidate.outputEnvironment.HasAuthoritativeGuiFacts());
 }
 
 TEST(TestRenderManagerOutputShadow, SurfaceReplacementProductionSignalDispatchesExactSuccessor)

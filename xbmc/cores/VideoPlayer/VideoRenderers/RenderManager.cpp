@@ -7678,35 +7678,32 @@ KODI::VIDEO::VideoColorPolicySnapshots CRenderManager::BuildColorPolicySnapshotC
 
   candidate.outputEnvironment.displayQuery = query;
   candidate.hasOutputEnvironment = true;
-  if (query.status == DisplayCapabilityQueryStatus::AVAILABLE)
-  {
-    const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
-    candidate.outputEnvironment.rangeStatus = KODI::VIDEO::OutputEnvironmentFactStatus::AVAILABLE;
-    candidate.outputEnvironment.range =
-        settings->GetBool(CSettings::SETTING_VIDEOSCREEN_LIMITEDRANGE)
-            ? KODI::VIDEO::OutputColorRange::LIMITED
-            : KODI::VIDEO::OutputColorRange::FULL;
-    const auto referenceWhite = KODI::WINDOWING::ResolveGuiSdrPeakLuminance(
-        settings->GetBool(CSettings::SETTING_VIDEOSCREEN_USESYSTEMSDRPEAKLUMINANCE), std::nullopt,
-        settings->GetInt(CSettings::SETTING_VIDEOSCREEN_GUISDRPEAKLUMINANCE));
-    candidate.outputEnvironment.guiReferenceWhiteStatus =
-        KODI::VIDEO::OutputEnvironmentFactStatus::AVAILABLE;
-    candidate.outputEnvironment.guiReferenceWhiteNits = referenceWhite.nits;
-    candidate.outputEnvironment.guiReferenceWhiteProvenance =
-        referenceWhite.source == KODI::WINDOWING::GuiSdrPeakSource::SYSTEM
-            ? KODI::VIDEO::GuiReferenceWhiteProvenance::SYSTEM_POLICY
-            : referenceWhite.source == KODI::WINDOWING::GuiSdrPeakSource::USER_SETTING
-                  ? KODI::VIDEO::GuiReferenceWhiteProvenance::USER_POLICY
-                  : KODI::VIDEO::GuiReferenceWhiteProvenance::POLICY_FALLBACK;
-  }
-  else
-  {
-    candidate.outputEnvironment.rangeStatus =
-        query.status == DisplayCapabilityQueryStatus::NOT_QUERIED
-            ? KODI::VIDEO::OutputEnvironmentFactStatus::UNKNOWN
-            : KODI::VIDEO::OutputEnvironmentFactStatus::UNAVAILABLE;
-    candidate.outputEnvironment.guiReferenceWhiteStatus = candidate.outputEnvironment.rangeStatus;
-  }
+
+  // Output range and GUI reference white are Kodi-owned policy facts. Their
+  // authority is independent of display-capability discovery: a failed or
+  // unavailable display query must remain fail-closed for HDR capabilities,
+  // but must not erase policy facts resolved from Kodi settings.
+  const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+  candidate.outputEnvironment.rangeStatus =
+      KODI::VIDEO::OutputEnvironmentFactStatus::AVAILABLE;
+  candidate.outputEnvironment.range =
+      settings->GetBool(CSettings::SETTING_VIDEOSCREEN_LIMITEDRANGE)
+          ? KODI::VIDEO::OutputColorRange::LIMITED
+          : KODI::VIDEO::OutputColorRange::FULL;
+
+  const auto referenceWhite = KODI::WINDOWING::ResolveGuiSdrPeakLuminance(
+      settings->GetBool(CSettings::SETTING_VIDEOSCREEN_USESYSTEMSDRPEAKLUMINANCE),
+      std::nullopt,
+      settings->GetInt(CSettings::SETTING_VIDEOSCREEN_GUISDRPEAKLUMINANCE));
+  candidate.outputEnvironment.guiReferenceWhiteStatus =
+      KODI::VIDEO::OutputEnvironmentFactStatus::AVAILABLE;
+  candidate.outputEnvironment.guiReferenceWhiteNits = referenceWhite.nits;
+  candidate.outputEnvironment.guiReferenceWhiteProvenance =
+      referenceWhite.source == KODI::WINDOWING::GuiSdrPeakSource::SYSTEM
+          ? KODI::VIDEO::GuiReferenceWhiteProvenance::SYSTEM_POLICY
+          : referenceWhite.source == KODI::WINDOWING::GuiSdrPeakSource::USER_SETTING
+                ? KODI::VIDEO::GuiReferenceWhiteProvenance::USER_POLICY
+                : KODI::VIDEO::GuiReferenceWhiteProvenance::POLICY_FALLBACK;
   return candidate;
 }
 

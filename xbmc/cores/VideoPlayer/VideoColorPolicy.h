@@ -102,8 +102,7 @@ struct OutputEnvironmentSnapshot
 
   [[nodiscard]] bool HasAuthoritativeGuiFacts() const
   {
-    return displayQuery.status == DisplayCapabilityQueryStatus::AVAILABLE &&
-           rangeStatus == OutputEnvironmentFactStatus::AVAILABLE && range &&
+    return rangeStatus == OutputEnvironmentFactStatus::AVAILABLE && range &&
            guiReferenceWhiteStatus == OutputEnvironmentFactStatus::AVAILABLE &&
            guiReferenceWhiteNits && *guiReferenceWhiteNits > 0.0F;
   }
