@@ -125,6 +125,22 @@ CWinSystemWaylandEGLContext::GetQualifiedActiveOutputSnapshot() const
   return GetActiveOutputSnapshot();
 }
 
+KODI::VIDEO::QualifiedOutputPresentationReadiness
+CWinSystemWaylandEGLContext::ObserveQualifiedOutputPresentationReadiness(
+    const KODI::VIDEO::CurrentOutputAuthorizationCommand& command) const
+{
+  std::scoped_lock lock(m_videoOutputSurfaceMutex);
+
+  const auto admission = m_outputPresentationAdmission.load(std::memory_order_acquire);
+  const auto currentCommand = m_lastQualifiedSurfaceCommand;
+  const auto activeOutput = GetQualifiedActiveOutputSnapshot();
+  const auto currentSurface = m_outputPreparationSurfaceOwner.GetSnapshot();
+  const auto qualifiedLifetime = m_qualifiedPhysicalSurfaceLifetime;
+  return QualifyQualifiedOutputPresentationReadiness(command, admission, currentCommand,
+                                                     activeOutput, currentSurface,
+                                                     qualifiedLifetime);
+}
+
 bool CWinSystemWaylandEGLContext::StageQualifiedVideoDrawForNextPresent(
     const KODI::VIDEO::QualifiedVideoDrawToken& token)
 {
@@ -168,10 +184,10 @@ bool CWinSystemWaylandEGLContext::StageQualifiedVideoDrawForNextPresent(
   return true;
 }
 
-KODI::CSignalRegistration CWinSystemWaylandEGLContext::RegisterOnQualifiedNativePresentation(
-    const QualifiedNativePresentationHandler& handler)
+KODI::CSignalRegistration CWinSystemWaylandEGLContext::RegisterOnQualifiedNativePresentationSubmission(
+    const QualifiedNativePresentationSubmissionHandler& handler)
 {
-  return m_qualifiedNativePresentationHandlers.Register(handler);
+  return m_qualifiedNativePresentationSubmissionHandlers.Register(handler);
 }
 
 bool CWinSystemWaylandEGLContext::BeginOutputPreparationSurfaceLifetime(
@@ -845,7 +861,14 @@ void CWinSystemWaylandEGLContext::SetContextSize(CSizeInt size)
 
 void CWinSystemWaylandEGLContext::PresentFrame(bool rendered)
 {
-  std::optional<KODI::VIDEO::QualifiedNativePresentationObservation> qualifiedPresentation;
+  std::optional<KODI::VIDEO::QualifiedNativePresentationSubmissionObservation>
+      qualifiedSubmission;
+
+  // This is Kodi's native Wayland presentation transaction boundary. G6 may
+  // decide whether an exact video submission observation can be published, but
+  // it does not own or gate the platform cadence transaction.
+  PrepareFramePresentation();
+
   {
     // The physical lock covers the EGL present operation itself. It must end
     // before FinishFramePresentation(), whose message pump can invoke the
@@ -855,25 +878,16 @@ void CWinSystemWaylandEGLContext::PresentFrame(bool rendered)
     const auto qualifiedDraw = m_pendingQualifiedVideoDraw;
     m_pendingQualifiedVideoDraw.reset();
     const auto admission = m_outputPresentationAdmission.load(std::memory_order_acquire);
-    if (!AllowsPhysicalSurfacePresentation(admission, m_qualifiedPhysicalSurfaceLifetime))
+    const bool physicalPresentationAllowed =
+        AllowsPhysicalSurfacePresentation(admission, m_qualifiedPhysicalSurfaceLifetime);
+    if (!physicalPresentationAllowed && !AllowsGuiPresentation(admission))
     {
-      // A replacement surface may be current while its exact output successor
-      // is still pending. It has a defensively cleared framebuffer, but that
-      // framebuffer is not presentation authority. Keep the compositor's
-      // prior committed content until the successor has adopted this lifetime.
-      if (!AllowsGuiPresentation(admission))
-      {
-        CLog::Log(LOGERROR,
-                  "WAYLAND EGL: presentation unavailable while no physical surface lifetime is current");
-        return;
-      }
+      CLog::Log(LOGERROR,
+                "WAYLAND EGL: presentation unavailable while no physical surface lifetime is current");
     }
-    else
-    {
-      PrepareFramePresentation();
 
-      if (rendered)
-      {
+    if (physicalPresentationAllowed && rendered)
+    {
         const auto surface = m_outputPreparationSurfaceOwner.GetSnapshot();
         const auto surfaceQualification =
             m_lastQualifiedSurfaceCommand
@@ -940,7 +954,18 @@ void CWinSystemWaylandEGLContext::PresentFrame(bool rendered)
                 KODI::VIDEO::PresentationCadenceNoDrawReasonName(cadence.lastNoDrawReason));
           }
         }
-        if (!m_eglContext.TrySwapBuffers())
+        const auto currentGeometry = GetPresentationGeometry();
+        // All producers have completed by this point: GUI damage was staged
+        // before GUI rendering, and the video renderer published its exact
+        // destination projection after drawing. Consume the one presentation
+        // transaction immediately before the existing swap.
+        const uint64_t currentDrawableGeneration =
+            currentGeometry && currentGeometry->drawableGeneration
+                ? currentGeometry->drawableGeneration->value
+                : 0;
+        m_eglContext.SubmitPendingDamageRegions(currentDrawableGeneration);
+        const bool swapResult = m_eglContext.TrySwapBuffers();
+        if (!swapResult)
         {
           // For now we just hard fail if this fails
           // Theoretically, EGL_CONTEXT_LOST could be handled, but it needs to be checked
@@ -951,16 +976,18 @@ void CWinSystemWaylandEGLContext::PresentFrame(bool rendered)
         KODI::VIDEO::CPresentationCadenceTrace::FinishSwap();
         if (qualifiedCandidate)
         {
-          if (m_qualifiedNativePresentationGeneration == std::numeric_limits<uint64_t>::max())
+          if (m_qualifiedNativePresentationSubmissionGeneration ==
+              std::numeric_limits<uint64_t>::max())
           {
             CLog::Log(LOGERROR,
-                      "WAYLAND EGL: qualified native presentation generation exhausted");
+                      "WAYLAND EGL: qualified native submission generation exhausted");
           }
           else
           {
-            const uint64_t publicationGeneration = ++m_qualifiedNativePresentationGeneration;
+            const uint64_t publicationGeneration =
+                ++m_qualifiedNativePresentationSubmissionGeneration;
 
-            qualifiedPresentation = {
+            qualifiedSubmission = {
                 publicationGeneration,
                 qualifiedDraw->identity,
                 qualifiedDraw->handle,
@@ -970,23 +997,26 @@ void CWinSystemWaylandEGLContext::PresentFrame(bool rendered)
         }
         // eglSwapBuffers() (hopefully) calls commit on the surface and flushes
         // ... well mesa does anyway
-      }
-      else
-      {
-        // For presentation feedback: Get notification of the next vblank even
-        // when contents did not change
-        GetMainSurface().commit();
-        // Make sure it reaches the compositor
-        GetConnection()->GetDisplay().flush();
-      }
+    }
+    else
+    {
+      // A blocked/replacement physical lifetime still completes the native
+      // Wayland frame cycle, but does not publish video submission evidence.
+      // With no rendered swap this is also Kodi's normal pacing commit.
+      GetMainSurface().commit();
+      GetConnection()->GetDisplay().flush();
     }
   }
 
-  if (qualifiedPresentation)
-    m_qualifiedNativePresentationHandlers.Invoke(*qualifiedPresentation);
-
   // This may dispatch arbitrary output-authority callbacks. In particular a
   // replacement successor re-enters TransitionQualifiedOutputSurface(), so no
-  // physical EGL mutex may be held across it.
+  // physical EGL mutex is held across it. Clear the just-consumed damage before
+  // any observer can re-enter and stage the next transaction.
   FinishFramePresentation();
+  m_eglContext.ClearVideoPresentationDamage();
+
+  // This is submission evidence only. FinishFramePresentation() has completed
+  // Kodi's native cadence transaction; no display-completion claim is made.
+  if (qualifiedSubmission)
+    m_qualifiedNativePresentationSubmissionHandlers.Invoke(*qualifiedSubmission);
 }

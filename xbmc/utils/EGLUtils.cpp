@@ -1083,6 +1083,11 @@ bool CEGLContextUtils::SetVSync(bool enable)
 
 bool CEGLContextUtils::TrySwapBuffers()
 {
+  // Non-Wayland EGL callers still use this as their complete presentation
+  // entry point. Wayland submits explicitly from PresentFrame(), where all
+  // GUI and video producers have finished; the pending transaction is empty
+  // by the time this fallback is reached there.
+  SubmitPendingDamageRegions();
   if (!IsDisplayOperational() || m_eglSurface == EGL_NO_SURFACE)
   {
     return false;
@@ -1142,33 +1147,97 @@ void CEGLContextUtils::SetDamagedRegions(const CDirtyRegionList& dirtyRegions)
   if (!IsDisplayOperational() || !m_partialUpdateSupport)
     return;
 
-  using Rect = std::array<EGLint, 4>;
-  EGLBoolean damageRegionsResult = EGL_FALSE;
-  if (dirtyRegions.empty())
+  m_pendingGuiDamage = true;
+  m_pendingGuiRects.clear();
+  m_pendingGuiRects.reserve(dirtyRegions.size());
+  for (const auto& region : dirtyRegions)
   {
-    // add a single (empty) entry, otherwise the whole frame gets rendered
+    m_pendingGuiRects.push_back({region.x1, region.y1, region.x2, region.y2});
+  }
+}
+
+void CEGLContextUtils::SetVideoPresentationDamage(const EGLVideoDamageRegion& damage)
+{
+  if (damage.drawableGeneration == 0 || damage.width <= 0 || damage.height <= 0)
+    return;
+
+  m_pendingVideoDamage = damage;
+}
+
+void CEGLContextUtils::ClearVideoPresentationDamage()
+{
+  m_pendingVideoDamage.reset();
+}
+
+void CEGLContextUtils::SubmitPendingDamageRegions(uint64_t currentDrawableGeneration)
+{
+  const bool displayOperational = IsDisplayOperational();
+  const bool eglSurfaceAvailable = m_eglSurface != EGL_NO_SURFACE;
+  const bool damageFunctionAvailable = m_eglSetDamageRegionKHR != nullptr;
+  const bool partialUpdateAvailable = m_partialUpdateSupport;
+  const bool hasPendingDamage = m_pendingGuiDamage || m_pendingVideoDamage.has_value();
+  const bool staleVideoGeneration =
+      m_pendingVideoDamage && currentDrawableGeneration != 0 &&
+      m_pendingVideoDamage->drawableGeneration != currentDrawableGeneration;
+
+  if (!hasPendingDamage)
+    return;
+
+  if (staleVideoGeneration)
+  {
+    m_pendingGuiDamage = false;
+    m_pendingGuiRects.clear();
+    m_pendingVideoDamage.reset();
+    return;
+  }
+
+  if (!displayOperational || !eglSurfaceAvailable || !partialUpdateAvailable ||
+      !damageFunctionAvailable)
+  {
+    // The pending transaction is intentionally covered by the ordinary full
+    // eglSwapBuffers() that follows. No explicit partial-damage call is
+    // possible on this path, so this is a defined fallback rather than a
+    // deferred or silently discarded damage submission.
+    m_pendingGuiDamage = false;
+    m_pendingGuiRects.clear();
+    m_pendingVideoDamage.reset();
+    return;
+  }
+
+  EGLint height = 1080;
+  if (eglQuerySurface(m_eglDisplay, m_eglSurface, EGL_HEIGHT, &height) != EGL_TRUE &&
+      !m_damageRegionError)
+  {
+    CLog::LogF(LOGERROR, "eglQuerySurface failed ({:#x})", eglGetError());
+    m_damageRegionError = true;
+  }
+
+  using Rect = std::array<EGLint, 4>;
+  std::vector<Rect> rects;
+  rects.reserve(m_pendingGuiRects.size() + (m_pendingVideoDamage ? 1 : 0));
+  for (const auto& region : m_pendingGuiRects)
+  {
+    rects.push_back({static_cast<EGLint>(std::round(region[0])),
+                     static_cast<EGLint>(std::round(height - region[3])),
+                     static_cast<EGLint>(std::round(region[2] - region[0])),
+                     static_cast<EGLint>(std::round(region[3] - region[1]))});
+  }
+  if (m_pendingVideoDamage)
+  {
+    const auto& video = *m_pendingVideoDamage;
+    rects.push_back(
+        {video.x, static_cast<EGLint>(height - video.y - video.height), video.width, video.height});
+  }
+
+  EGLBoolean damageRegionsResult = EGL_FALSE;
+  if (rects.empty())
+  {
+    // Preserve the existing empty-GUI contract when no video was published.
     static Rect zeroRect{};
     damageRegionsResult = m_eglSetDamageRegionKHR(m_eglDisplay, m_eglSurface, zeroRect.data(), 1);
   }
   else
   {
-    EGLint height = 1080;
-    if (eglQuerySurface(m_eglDisplay, m_eglSurface, EGL_HEIGHT, &height) != EGL_TRUE &&
-        !m_damageRegionError)
-    {
-      CLog::LogF(LOGERROR, "eglQuerySurface failed ({:#x})", eglGetError());
-      m_damageRegionError = true;
-    }
-
-    std::vector<Rect> rects;
-    rects.reserve(dirtyRegions.size());
-    for (const auto& region : dirtyRegions)
-    {
-      rects.push_back({static_cast<EGLint>(std::round(region.x1)),
-                       static_cast<EGLint>(std::round(height - region.y2)),
-                       static_cast<EGLint>(std::round(region.Width())),
-                       static_cast<EGLint>(std::round(region.Height()))});
-    }
     damageRegionsResult = m_eglSetDamageRegionKHR(
         m_eglDisplay, m_eglSurface, reinterpret_cast<EGLint*>(rects.data()), rects.size());
   }
@@ -1178,6 +1247,10 @@ void CEGLContextUtils::SetDamagedRegions(const CDirtyRegionList& dirtyRegions)
     CLog::LogF(LOGERROR, "Setting damaged region failed ({:#x})", eglGetError());
     m_damageRegionError = true;
   }
+
+  m_pendingGuiDamage = false;
+  m_pendingGuiRects.clear();
+  m_pendingVideoDamage.reset();
 }
 
 int CEGLContextUtils::GetBufferAge()

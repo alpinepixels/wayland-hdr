@@ -15,6 +15,7 @@
 #include "rendering/gl/RenderSystemGL.h"
 #include "utils/EGLUtils.h"
 #include "windowing/GuiSdrPeakLuminance.h"
+#include "windowing/PresentationGeometry.h"
 
 #include <atomic>
 #include <functional>
@@ -60,6 +61,29 @@ struct OpenGLRenderSurfaceLifetimeSnapshot
            pixelHeight != 0;
   }
 };
+
+struct OpenGLVideoPresentationDamage
+{
+  uint64_t drawableGeneration{};
+  int x{};
+  int y{};
+  int width{};
+  int height{};
+
+  [[nodiscard]] bool IsValid() const
+  {
+    return drawableGeneration != 0 && x >= 0 && y >= 0 && width > 0 && height > 0;
+  }
+};
+
+[[nodiscard]] inline bool IsCurrentOpenGLVideoPresentationDamage(
+    const std::optional<KODI::WINDOWING::PresentationGeometry>& geometry,
+    const OpenGLVideoPresentationDamage& damage)
+{
+  return geometry && geometry->IsValid() && geometry->drawableGeneration &&
+         geometry->drawableGeneration->IsValid() && damage.IsValid() &&
+         damage.drawableGeneration == geometry->drawableGeneration->value;
+}
 
 class CWinSystemWaylandEGLContextGL : public CWinSystemWaylandEGLContext, public CRenderSystemGL
 {
@@ -111,6 +135,15 @@ public:
   {
     return m_openGLRenderSurfaceLifetime;
   }
+  bool SetVideoPresentationDamage(const OpenGLVideoPresentationDamage& damage)
+  {
+    if (!IsCurrentOpenGLVideoPresentationDamage(GetPresentationGeometry(), damage))
+      return false;
+    m_eglContext.SetVideoPresentationDamage(
+        {damage.drawableGeneration, damage.x, damage.y, damage.width, damage.height});
+    return true;
+  }
+  void ClearVideoPresentationDamage() { m_eglContext.ClearVideoPresentationDamage(); }
   [[nodiscard]] OpenGLContextRetirementObserverRegistration
   RegisterOpenGLContextRetirementObserver(
       std::weak_ptr<IOpenGLContextRetirementObserver> observer)

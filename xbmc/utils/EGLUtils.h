@@ -77,6 +77,15 @@ struct EGLPlatformSurfaceAttributes
   std::array<EGLint, 3> values{EGL_NONE, EGL_NONE, EGL_NONE};
 };
 
+struct EGLVideoDamageRegion
+{
+  uint64_t drawableGeneration{};
+  EGLint x{};
+  EGLint y{};
+  EGLint width{};
+  EGLint height{};
+};
+
 [[nodiscard]] EGLPlatformSurfaceAttributes BuildEGLPlatformSurfaceAttributes(
     EGLint colorSpace,
     bool hasKhrGlColorspace,
@@ -347,6 +356,9 @@ public:
   bool SetVSync(bool enable);
   bool TrySwapBuffers();
   void SetDamagedRegions(const CDirtyRegionList& dirtyRegions);
+  void SetVideoPresentationDamage(const EGLVideoDamageRegion& damage);
+  void ClearVideoPresentationDamage();
+  void SubmitPendingDamageRegions(uint64_t currentDrawableGeneration = 0);
   int GetBufferAge();
   bool IsPlatformSupported() const;
   EGLint GetConfigAttrib(EGLint attribute) const;
@@ -420,6 +432,9 @@ private:
   bool m_partialUpdateSupport{false};
   bool m_bufferAgeSupport{false};
   bool m_damageRegionError{false};
+  bool m_pendingGuiDamage{false};
+  std::vector<std::array<float, 4>> m_pendingGuiRects;
+  std::optional<EGLVideoDamageRegion> m_pendingVideoDamage;
 
   struct DisplayLifetimeState
   {

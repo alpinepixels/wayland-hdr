@@ -7,12 +7,15 @@
 
 #include "GraphicsExecutionContext.h"
 #include "cores/VideoPlayer/PresentationTargetCoordinator.h"
+#include "StandaloneVideoRenderExtent.h"
 
 #include "cores/VideoPlayer/DVDCodecs/Video/VideoFrameIdentity.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderFrameHandle.h"
 
 #include <array>
+#include <cmath>
 #include <cstdint>
+#include <limits>
 #include <optional>
 
 namespace KODI::VIDEO::LIBPLACEBO
@@ -48,6 +51,20 @@ struct LibplaceboPresentationPoint
 };
 
 using LibplaceboPresentationQuad = std::array<LibplaceboPresentationPoint, 4>;
+
+struct LibplaceboPresentationDamageRegion
+{
+  uint64_t drawableGeneration{};
+  int x{};
+  int y{};
+  int width{};
+  int height{};
+
+  [[nodiscard]] bool IsValid() const
+  {
+    return drawableGeneration != 0 && x >= 0 && y >= 0 && width > 0 && height > 0;
+  }
+};
 
 enum class LibplaceboPresentationSampling
 {
@@ -98,6 +115,47 @@ struct LibplaceboPresentationLayoutSnapshot
            backbufferPixelHeight != 0 && compositeAlpha == 1.0F && authorization.IsValid();
   }
 };
+
+[[nodiscard]] inline std::optional<LibplaceboPresentationDamageRegion>
+ResolveLibplaceboPresentationDamageRegion(const LibplaceboPresentationLayoutSnapshot& layout)
+{
+  if (!layout.IsStructurallyValid())
+    return std::nullopt;
+
+  const CRect destination{layout.destination[0].x, layout.destination[0].y,
+                          layout.destination[2].x, layout.destination[2].y};
+  const auto extent = ResolveStandaloneVideoRenderExtent(destination);
+  if (!extent || extent->width > static_cast<uint32_t>(std::numeric_limits<int>::max()) ||
+      extent->height > static_cast<uint32_t>(std::numeric_limits<int>::max()))
+    return std::nullopt;
+
+  const auto roundedCoordinate = [](float coordinate) -> std::optional<int>
+  {
+    const double rounded = std::round(static_cast<double>(coordinate));
+    if (!std::isfinite(rounded) || rounded < 0.0 ||
+        rounded > static_cast<double>(std::numeric_limits<int>::max()))
+      return std::nullopt;
+    return static_cast<int>(rounded);
+  };
+  const auto x = roundedCoordinate(destination.x1);
+  const auto y = roundedCoordinate(destination.y1);
+  if (!x || !y)
+    return std::nullopt;
+
+  // The render-surface generation identifies the libplacebo/Kodi render
+  // surface, not the drawable receiving DrawTexturedQuad(). The exact
+  // drawable lifetime is already carried by the qualified PresentationTarget
+  // use correlation that admitted this layout.
+  if (!layout.authorization.targetUse || !layout.authorization.targetUse->IsValid() ||
+      !layout.authorization.targetUse->targetIdentity.drawable.IsValid())
+    return std::nullopt;
+
+  return LibplaceboPresentationDamageRegion{
+                                            layout.authorization.targetUse->targetIdentity.drawable.value,
+                                            *x, *y,
+                                            static_cast<int>(extent->width),
+                                            static_cast<int>(extent->height)};
+}
 
 /*!
  * The normal render-surface owner publishes a new lifetime only after a

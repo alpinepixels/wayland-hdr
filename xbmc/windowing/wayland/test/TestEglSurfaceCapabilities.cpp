@@ -1439,6 +1439,34 @@ TEST(TestWaylandGuiCompositeProducer, OpenGlAppliedEncodingIsPqOnly)
             GuiCompositeEncoding::SDR_IN_HLG);
 }
 
+TEST(TestWaylandEglSurfaceCapabilities, VideoDamageRejectsStaleDrawableGeneration)
+{
+  const KODI::WINDOWING::PresentationGeometry current{
+      {3840, 2161},
+      {3840, 2161},
+      {3840, 2161},
+      1.0,
+      std::optional<KODI::WINDOWING::PresentationGeneration>{{8}},
+      std::optional<KODI::WINDOWING::PresentationDrawableGeneration>{{12}}};
+  const KODI::WINDOWING::WAYLAND::OpenGLVideoPresentationDamage fresh{12, 0, 0, 3840, 2160};
+  const KODI::WINDOWING::WAYLAND::OpenGLVideoPresentationDamage stale{11, 0, 0, 3840, 2160};
+  const KODI::WINDOWING::WAYLAND::OpenGLVideoPresentationDamage unknown{0, 0, 0, 3840, 2160};
+
+  EXPECT_TRUE(KODI::WINDOWING::WAYLAND::IsCurrentOpenGLVideoPresentationDamage(current, fresh));
+  EXPECT_FALSE(KODI::WINDOWING::WAYLAND::IsCurrentOpenGLVideoPresentationDamage(current, stale));
+  EXPECT_FALSE(KODI::WINDOWING::WAYLAND::IsCurrentOpenGLVideoPresentationDamage(current, unknown));
+
+  const KODI::WINDOWING::PresentationGeometry unavailable{
+      {3840, 2161},
+      {3840, 2161},
+      {3840, 2161},
+      1.0,
+      std::optional<KODI::WINDOWING::PresentationGeneration>{{8}},
+      std::nullopt};
+  EXPECT_FALSE(
+      KODI::WINDOWING::WAYLAND::IsCurrentOpenGLVideoPresentationDamage(unavailable, fresh));
+}
+
 TEST(TestWaylandCurrentOutputCapabilityQueryState,
      ProductionRoutingRequeriesSameOutputAndRebindsPhysicalOutputChange)
 {

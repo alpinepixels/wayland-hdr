@@ -194,38 +194,21 @@ struct PresenterDestinationViewport
 std::optional<PresenterDestinationViewport> ResolvePresenterDestinationViewport(
     const LibplaceboPresentationLayoutSnapshot& layout)
 {
-  const CRect destination{layout.destination[0].x, layout.destination[0].y,
-                          layout.destination[2].x, layout.destination[2].y};
-  const auto extent = ResolveStandaloneVideoRenderExtent(destination);
-  if (!extent || extent->width > static_cast<uint32_t>(std::numeric_limits<GLsizei>::max()) ||
-      extent->height > static_cast<uint32_t>(std::numeric_limits<GLsizei>::max()))
+  const auto damage = ResolveLibplaceboPresentationDamageRegion(layout);
+  if (!damage || damage->width > std::numeric_limits<GLsizei>::max() ||
+      damage->height > std::numeric_limits<GLsizei>::max())
   {
     return std::nullopt;
   }
 
-  const auto roundedCoordinate = [](float coordinate) -> std::optional<int64_t>
-  {
-    const double rounded = std::round(static_cast<double>(coordinate));
-    if (!std::isfinite(rounded) ||
-        rounded < static_cast<double>(std::numeric_limits<GLint>::min()) ||
-        rounded > static_cast<double>(std::numeric_limits<GLint>::max()))
-    {
-      return std::nullopt;
-    }
-    return static_cast<int64_t>(rounded);
-  };
-  const auto x = roundedCoordinate(destination.x1);
-  const auto top = roundedCoordinate(destination.y1);
-  if (!x || !top)
+  const int64_t y = static_cast<int64_t>(layout.backbufferPixelHeight) - damage->y - damage->height;
+  if (damage->x > std::numeric_limits<GLint>::max() ||
+      y < std::numeric_limits<GLint>::min() || y > std::numeric_limits<GLint>::max())
     return std::nullopt;
 
-  const int64_t y = static_cast<int64_t>(layout.backbufferPixelHeight) - *top - extent->height;
-  if (y < std::numeric_limits<GLint>::min() || y > std::numeric_limits<GLint>::max())
-    return std::nullopt;
-
-  return PresenterDestinationViewport{static_cast<GLint>(*x), static_cast<GLint>(y),
-                                      static_cast<GLsizei>(extent->width),
-                                      static_cast<GLsizei>(extent->height)};
+  return PresenterDestinationViewport{static_cast<GLint>(damage->x), static_cast<GLint>(y),
+                                      static_cast<GLsizei>(damage->width),
+                                      static_cast<GLsizei>(damage->height)};
 }
 
 GLuint Compile(GLenum type, const char* source)

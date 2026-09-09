@@ -414,12 +414,14 @@ void CGUIWindowFullScreen::Render()
 
 void CGUIWindowFullScreen::RenderEx()
 {
-  CGUIWindow::RenderEx();
-  CServiceBroker::GetWinSystem()->GetGfxContext().SetRenderingResolution(CServiceBroker::GetWinSystem()->GetGfxContext().GetVideoResolution(), false);
+  CServiceBroker::GetWinSystem()->GetGfxContext().SetRenderingResolution(
+      CServiceBroker::GetWinSystem()->GetGfxContext().GetVideoResolution(), false);
   auto& components = CServiceBroker::GetAppComponents();
   const auto appPlayer = components.GetComponent<CApplicationPlayer>();
   appPlayer->Render(false, 255, false);
-  CServiceBroker::GetWinSystem()->GetGfxContext().SetRenderingResolution(m_coordsRes, m_needsScaling);
+  CServiceBroker::GetWinSystem()->GetGfxContext().SetRenderingResolution(m_coordsRes,
+                                                                          m_needsScaling);
+  CGUIWindow::RenderEx();
 }
 
 void CGUIWindowFullScreen::SeekChapter(int iChapter)

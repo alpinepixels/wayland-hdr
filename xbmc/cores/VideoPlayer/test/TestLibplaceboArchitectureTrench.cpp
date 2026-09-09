@@ -7,6 +7,7 @@
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboDiagnostics.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboFrameImporter.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderTarget.h"
+#include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboPresentationLayout.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/PresentationResources.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/RendererCompletion.h"
 
@@ -39,6 +40,20 @@ RenderFrameHandle PrimaryHandle()
 RendererWorkIdentity Work(uint64_t generation = 13)
 {
   return {{1, 7}, PresentationResourceLease::Primary(PrimaryHandle()), generation};
+}
+
+KODI::VIDEO::PresentationTargetUseCorrelation TargetUse(uint64_t drawableGeneration)
+{
+  const KODI::VIDEO::PresentationTargetOutputProjection output{
+      KODI::VIDEO::OutputSurfaceEncoding::SDR,
+      KODI::VIDEO::OutputColorPrimaries::BT709,
+      KODI::VIDEO::OutputColorTransfer::SDR,
+      KODI::VIDEO::OutputColorRange::FULL,
+      KODI::VIDEO::OutputEncoding::SDR_BT709};
+  const KODI::VIDEO::PresentationTargetFormatAlphaRequirements formatAlpha{};
+  const KODI::VIDEO::PresentationTargetIdentity identity{
+      {1}, {drawableGeneration}, output, formatAlpha};
+  return {{9}, identity};
 }
 
 LibplaceboBackendSnapshot ReadyBackendSnapshot()
@@ -108,6 +123,67 @@ TEST(LibplaceboArchitectureTrenchTest, ExecutionContextIdentityIsExactAndGenerat
   stale.backendType = GraphicsBackendType::UNKNOWN;
   EXPECT_FALSE(stale.IsValid());
   EXPECT_NE(stale, context);
+}
+
+TEST(LibplaceboArchitectureTrenchTest, VideoDamageUsesPresenterProjectionAndDrawableGeneration)
+{
+  LibplaceboPresentationLayoutSnapshot layout;
+  layout.surface = {OpenGlContext(), 23};
+  layout.layoutGeneration = 4;
+  layout.backbufferPixelWidth = 3840;
+  layout.backbufferPixelHeight = 2161;
+  layout.destination = {{{100.0F, 50.0F}, {2020.0F, 50.0F},
+                        {2020.0F, 1050.0F}, {100.0F, 1050.0F}}};
+  layout.compositeAlpha = 1.0F;
+  layout.authorization = {PresentationIdentity(), PrimaryHandle(), 17, TargetUse(41)};
+
+  const auto damage = ResolveLibplaceboPresentationDamageRegion(layout);
+  ASSERT_TRUE(damage);
+  EXPECT_EQ(damage->drawableGeneration, 41);
+  EXPECT_EQ(damage->x, 100);
+  EXPECT_EQ(damage->y, 50);
+  EXPECT_EQ(damage->width, 1920);
+  EXPECT_EQ(damage->height, 1000);
+}
+
+TEST(LibplaceboArchitectureTrenchTest, VideoDamageKeepsDrawableAndVideoExtentsDistinct)
+{
+  LibplaceboPresentationLayoutSnapshot layout;
+  layout.surface = {OpenGlContext(), 24};
+  layout.layoutGeneration = 5;
+  layout.backbufferPixelWidth = 3840;
+  layout.backbufferPixelHeight = 2161;
+  layout.destination = {{{0.0F, 0.0F}, {3840.0F, 0.0F},
+                        {3840.0F, 2160.0F}, {0.0F, 2160.0F}}};
+  layout.compositeAlpha = 1.0F;
+  layout.authorization = {PresentationIdentity(), PrimaryHandle(), 17, TargetUse(42)};
+
+  const auto damage = ResolveLibplaceboPresentationDamageRegion(layout);
+  ASSERT_TRUE(damage);
+  EXPECT_EQ(damage->width, 3840);
+  EXPECT_EQ(damage->height, 2160);
+  EXPECT_NE(damage->height, layout.backbufferPixelHeight);
+}
+
+TEST(LibplaceboArchitectureTrenchTest, VideoDamageRequiresQualifiedDrawableLifetime)
+{
+  LibplaceboPresentationLayoutSnapshot layout;
+  layout.surface = {OpenGlContext(), 99};
+  layout.layoutGeneration = 6;
+  layout.backbufferPixelWidth = 3840;
+  layout.backbufferPixelHeight = 2161;
+  layout.destination = {{{0.0F, 0.0F}, {3840.0F, 0.0F},
+                        {3840.0F, 2160.0F}, {0.0F, 2160.0F}}};
+  layout.compositeAlpha = 1.0F;
+  layout.authorization = {PresentationIdentity(), PrimaryHandle(), 17, TargetUse(43)};
+
+  const auto damage = ResolveLibplaceboPresentationDamageRegion(layout);
+  ASSERT_TRUE(damage);
+  EXPECT_EQ(damage->drawableGeneration, 43);
+  EXPECT_NE(damage->drawableGeneration, layout.surface.surfaceGeneration);
+
+  layout.authorization.targetUse.reset();
+  EXPECT_FALSE(ResolveLibplaceboPresentationDamageRegion(layout));
 }
 
 TEST(LibplaceboArchitectureTrenchTest, BackendSnapshotPreservesIdentityAndCapabilitiesExactly)
