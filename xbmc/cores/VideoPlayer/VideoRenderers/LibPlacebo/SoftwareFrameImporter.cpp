@@ -618,6 +618,16 @@ LibplaceboFrameImportAdmission CSoftwareFrameImporter::CanImport(
     return LibplaceboFrameImportAdmission::UNSUPPORTED_SOURCE;
 
   const auto& layout = request.picture->sourceColorState.layout;
+  const auto capability = DescribeSoftwareFormatCapability(layout.pixelFormat);
+  if (!capability || capability->pixelFormat != layout.pixelFormat ||
+      capability->planeCount != layout.planeCount ||
+      capability->sampleDepth != layout.sampleDepth ||
+      capability->storageDepth != layout.storageDepth ||
+      capability->bitShift != layout.packing.bitShift)
+  {
+    return LibplaceboFrameImportAdmission::UNSUPPORTED_SOURCE;
+  }
+
   const int planes = av_pix_fmt_count_planes(layout.pixelFormat);
   if (planes <= 0 || planes > YuvImage::MAX_PLANES || layout.planeCount != planes)
     return LibplaceboFrameImportAdmission::UNSUPPORTED_SOURCE;

@@ -166,10 +166,9 @@ LibplaceboFrameImportAdmission CVaapiDmaBufExportAdapter::CanExport(
   if (!IsQualifiedHardwareSourceLayout(layout))
     return LibplaceboFrameImportAdmission::UNSUPPORTED_SOURCE;
 
-  // Runtime admission is intentionally limited to the currently qualified
-  // NV12/P010 VA transport paths. The fourcc is transport identity only;
-  // broader VA formats require independent decoder, transport and backend
-  // qualification before they can be admitted.
+  // Runtime admission is intentionally limited to exact neutral source
+  // layout/transport pairs. The fourcc is transport identity only; packed
+  // and otherwise unqualified VA formats remain rejected.
   switch (picture->procPic.fourcc)
   {
     case VA_FOURCC_NV12:
@@ -179,6 +178,16 @@ LibplaceboFrameImportAdmission CVaapiDmaBufExportAdapter::CanExport(
 
     case VA_FOURCC_P010:
       return layout.pixelFormat == AV_PIX_FMT_P010
+                 ? LibplaceboFrameImportAdmission::ACCEPTED
+                 : LibplaceboFrameImportAdmission::UNSUPPORTED_SOURCE;
+
+    case VA_FOURCC_P012:
+      return layout.pixelFormat == AV_PIX_FMT_P012
+                 ? LibplaceboFrameImportAdmission::ACCEPTED
+                 : LibplaceboFrameImportAdmission::UNSUPPORTED_SOURCE;
+
+    case VA_FOURCC_P016:
+      return layout.pixelFormat == AV_PIX_FMT_P016
                  ? LibplaceboFrameImportAdmission::ACCEPTED
                  : LibplaceboFrameImportAdmission::UNSUPPORTED_SOURCE;
 

@@ -27,6 +27,24 @@ enum class LibplaceboFrameImportAdmission
   STALE_CONTEXT,
 };
 
+/*! \brief Select the only primary importer permitted by source layout. */
+[[nodiscard]] constexpr std::optional<LibplaceboFrameImporterKind>
+ResolveLibplaceboPrimaryFrameRoute(KODI::VIDEO::VideoSourceLayoutKind layoutKind) noexcept
+{
+  switch (layoutKind)
+  {
+    case KODI::VIDEO::VideoSourceLayoutKind::SOFTWARE_PLANES:
+      return LibplaceboFrameImporterKind::SOFTWARE;
+    case KODI::VIDEO::VideoSourceLayoutKind::HARDWARE_PLANES:
+      return LibplaceboFrameImporterKind::VAAPI;
+    case KODI::VIDEO::VideoSourceLayoutKind::PLATFORM_OPAQUE:
+    case KODI::VIDEO::VideoSourceLayoutKind::UNKNOWN:
+      return std::nullopt;
+  }
+
+  return std::nullopt;
+}
+
 /*!\brief Exact backend and source facts for importer selection/admission. */
 struct LibplaceboFrameImportRequest
 {

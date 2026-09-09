@@ -14,6 +14,7 @@
 #include <array>
 #include <cerrno>
 #include <memory>
+#include <tuple>
 #include <vector>
 
 #include <drm_fourcc.h>
@@ -93,17 +94,59 @@ public:
 };
 
 
-ExternalImageDescriptor Descriptor(
-    bool p010 = false,
+uint32_t VaFourcc(AVPixelFormat format)
+{
+  switch (format)
+  {
+    case AV_PIX_FMT_NV12:
+      return VA_FOURCC_NV12;
+    case AV_PIX_FMT_P010:
+      return VA_FOURCC_P010;
+    case AV_PIX_FMT_P012:
+      return VA_FOURCC_P012;
+    case AV_PIX_FMT_P016:
+      return VA_FOURCC_P016;
+    default:
+      return 0;
+  }
+}
+
+uint8_t SampleDepth(AVPixelFormat format)
+{
+  switch (format)
+  {
+    case AV_PIX_FMT_P010:
+      return 10;
+    case AV_PIX_FMT_P012:
+      return 12;
+    case AV_PIX_FMT_P016:
+      return 16;
+    default:
+      return 8;
+  }
+}
+
+uint8_t BitShift(AVPixelFormat format)
+{
+  switch (format)
+  {
+    case AV_PIX_FMT_P010:
+      return 6;
+    case AV_PIX_FMT_P012:
+      return 4;
+    default:
+      return 0;
+  }
+}
+
+ExternalImageDescriptor DescriptorForFormat(
+    AVPixelFormat format,
     bool sharedObject = true)
 {
-  const uint32_t sourceFormat =
-      static_cast<uint32_t>(
-          p010 ? VA_FOURCC_P010
-               : VA_FOURCC_NV12);
+  const bool wide = format != AV_PIX_FMT_NV12;
+  const uint32_t sourceFormat = VaFourcc(format);
 
-  const uint64_t stride =
-      p010 ? 32U : 16U;
+  const uint64_t stride = wide ? 32U : 16U;
 
   ExternalImageDescriptor descriptor;
 
@@ -131,7 +174,7 @@ ExternalImageDescriptor Descriptor(
       {
           0,
           {
-              p010
+              wide
                   ? DRM_FORMAT_R16
                   : DRM_FORMAT_R8},
           0,
@@ -141,7 +184,7 @@ ExternalImageDescriptor Descriptor(
       {
           1,
           {
-              p010
+              wide
                   ? DRM_FORMAT_GR1616
                   : DRM_FORMAT_GR88},
           sharedObject ? 0U : 1U,
@@ -154,18 +197,12 @@ ExternalImageDescriptor Descriptor(
 }
 
 
-KODI::VIDEO::VideoDecodedImageDescription
-DecodedImage(
-    bool p010 = false)
+KODI::VIDEO::VideoDecodedImageDescription DecodedImageForFormat(AVPixelFormat format)
 {
-  const uint8_t sampleDepth =
-      p010 ? 10U : 8U;
-
-  const uint8_t storageDepth =
-      p010 ? 16U : 8U;
-
-  const uint8_t bitShift =
-      p010 ? 6U : 0U;
+  const uint8_t sampleDepth = SampleDepth(format);
+  const uint8_t storageDepth = format == AV_PIX_FMT_NV12 ? 8U : 16U;
+  const uint8_t bitShift = BitShift(format);
+  const bool wide = format != AV_PIX_FMT_NV12;
 
   KODI::VIDEO::VideoDecodedImageDescription
       decoded;
@@ -205,7 +242,7 @@ DecodedImage(
       sampleDepth,
       bitShift,
       0,
-      p010 ? 2U : 1U};
+      wide ? 2U : 1U};
 
   KODI::VIDEO::VideoDecodedImagePlaneDescription uv;
 
@@ -220,15 +257,15 @@ DecodedImage(
       sampleDepth,
       bitShift,
       0,
-      p010 ? 4U : 2U};
+      wide ? 4U : 2U};
 
   uv.components[1] = {
       VideoSourceComponentSemantic::CHROMA_RED,
       1,
       sampleDepth,
       bitShift,
-      p010 ? 2U : 1U,
-      p010 ? 4U : 2U};
+      wide ? 2U : 1U,
+      wide ? 4U : 2U};
 
   decoded.planes = {
       y,
@@ -237,7 +274,7 @@ DecodedImage(
   return decoded;
 }
 
-VideoSourceLayout VaapiLayout(bool p010 = false)
+VideoSourceLayout VaapiLayoutForFormat(AVPixelFormat format)
 {
   auto source =
       KODI::VIDEO::BuildUnknownVideoSourceColorState(
@@ -245,7 +282,7 @@ VideoSourceLayout VaapiLayout(bool p010 = false)
           8,
           16,
           8,
-          p010 ? AV_PIX_FMT_P010 : AV_PIX_FMT_NV12);
+          format);
 
   source.layout.kind =
       VideoSourceLayoutKind::HARDWARE_PLANES;
@@ -253,11 +290,17 @@ VideoSourceLayout VaapiLayout(bool p010 = false)
   return source.layout;
 }
 
-void ConfigureVaapiDescriptor(bool p010 = false, bool sharedObject = true)
+VideoSourceLayout VaapiLayout(bool p010 = false)
+{
+  return VaapiLayoutForFormat(p010 ? AV_PIX_FMT_P010 : AV_PIX_FMT_NV12);
+}
+
+void ConfigureVaapiDescriptorForFormat(AVPixelFormat format, bool sharedObject = true)
 {
   g_vaapi = {};
   auto& descriptor = g_vaapi.descriptor;
-  descriptor.fourcc = p010 ? VA_FOURCC_P010 : VA_FOURCC_NV12;
+  const bool wide = format != AV_PIX_FMT_NV12;
+  descriptor.fourcc = VaFourcc(format);
   descriptor.width = 16;
   descriptor.height = 8;
   descriptor.num_objects = sharedObject ? 1 : 2;
@@ -268,14 +311,19 @@ void ConfigureVaapiDescriptor(bool p010 = false, bool sharedObject = true)
     descriptor.objects[index].drm_format_modifier = DRM_FORMAT_MOD_LINEAR;
   }
   descriptor.num_layers = 2;
-  descriptor.layers[0].drm_format = p010 ? DRM_FORMAT_R16 : DRM_FORMAT_R8;
+  descriptor.layers[0].drm_format = wide ? DRM_FORMAT_R16 : DRM_FORMAT_R8;
   descriptor.layers[0].num_planes = 1;
   descriptor.layers[0].object_index[0] = 0;
-  descriptor.layers[0].pitch[0] = p010 ? 32 : 16;
-  descriptor.layers[1].drm_format = p010 ? DRM_FORMAT_GR1616 : DRM_FORMAT_GR88;
+  descriptor.layers[0].pitch[0] = wide ? 32 : 16;
+  descriptor.layers[1].drm_format = wide ? DRM_FORMAT_GR1616 : DRM_FORMAT_GR88;
   descriptor.layers[1].num_planes = 1;
   descriptor.layers[1].object_index[0] = sharedObject ? 0 : 1;
-  descriptor.layers[1].pitch[0] = p010 ? 32 : 16;
+  descriptor.layers[1].pitch[0] = wide ? 32 : 16;
+}
+
+void ConfigureVaapiDescriptor(bool p010 = false, bool sharedObject = true)
+{
+  ConfigureVaapiDescriptorForFormat(p010 ? AV_PIX_FMT_P010 : AV_PIX_FMT_NV12, sharedObject);
 }
 
 VAStatus ExportVaapiSurface(VADisplay,
@@ -349,6 +397,7 @@ public:
   LibplaceboFrameImportAdmission admission{LibplaceboFrameImportAdmission::ACCEPTED};
   ExternalImageDeviceDomainIdentity domain{19};
   bool p010{};
+  AVPixelFormat format{AV_PIX_FMT_NONE};
   bool sharedObject{true};
   bool exported{};
 
@@ -382,14 +431,12 @@ public:
     result.status =
         LibplaceboOperationStatus::SUCCESS;
 
-    result.descriptor =
-        Descriptor(
-            p010,
-            sharedObject);
+    const auto sourceFormat =
+        format == AV_PIX_FMT_NONE ? (p010 ? AV_PIX_FMT_P010 : AV_PIX_FMT_NV12) : format;
+    result.descriptor = DescriptorForFormat(sourceFormat, sharedObject);
 
     result.decodedImage =
-        DecodedImage(
-            p010);
+        DecodedImageForFormat(sourceFormat);
 
     result.decodeDeviceDomain =
         domain;
@@ -762,6 +809,42 @@ TEST_F(VaapiDmaBufFrameImporterTest,
 
   CVaapiDmaBufExportAdapter adapter{VaapiApi()};
   EXPECT_EQ(adapter.CanExport(&picture, layout),
+            LibplaceboFrameImportAdmission::UNSUPPORTED_SOURCE);
+}
+
+TEST_F(VaapiDmaBufFrameImporterTest, ExactP0xxTransportPairsAreAdmittedAndCrossPairsRejected)
+{
+  struct Pair
+  {
+    uint32_t fourcc;
+    AVPixelFormat format;
+  };
+
+  const std::array pairs{
+      Pair{VA_FOURCC_P010, AV_PIX_FMT_P010},
+      Pair{VA_FOURCC_P012, AV_PIX_FMT_P012},
+      Pair{VA_FOURCC_P016, AV_PIX_FMT_P016},
+  };
+
+  for (const auto& pair : pairs)
+  {
+    VAAPI::CVaapiRenderPicture picture{8};
+    ConfigureVaapiPicture(picture);
+    picture.procPic.fourcc = pair.fourcc;
+    ConfigureSurfaceLayoutForQualification(picture, pair.format);
+
+    CVaapiDmaBufExportAdapter adapter{VaapiApi()};
+    EXPECT_EQ(adapter.CanExport(&picture, picture.DVDPic.sourceColorState.layout),
+              LibplaceboFrameImportAdmission::ACCEPTED)
+        << pair.fourcc;
+  }
+
+  VAAPI::CVaapiRenderPicture crossPair{8};
+  ConfigureVaapiPicture(crossPair);
+  crossPair.procPic.fourcc = VA_FOURCC_P012;
+  ConfigureSurfaceLayoutForQualification(crossPair, AV_PIX_FMT_P016);
+  CVaapiDmaBufExportAdapter adapter{VaapiApi()};
+  EXPECT_EQ(adapter.CanExport(&crossPair, crossPair.DVDPic.sourceColorState.layout),
             LibplaceboFrameImportAdmission::UNSUPPORTED_SOURCE);
 }
 
@@ -1249,6 +1332,64 @@ TEST_F(VaapiDmaBufFrameImporterTest, Nv12TwoObjectAndP010SharedObjectPublishExac
     EXPECT_EQ(result.imported->layout.bitShift, p010 ? 6 : 0);
     EXPECT_EQ(result.imported->externalLayout->objectCount, sharedObject ? 1U : 2U);
     EXPECT_EQ(result.imported->externalLayout->planes[1].objectIndex, sharedObject ? 0U : 1U);
+  }
+}
+
+TEST_F(VaapiDmaBufFrameImporterTest, P012AndP016ExportAndImportPreserveExactPacking)
+{
+  for (const auto [format, sampleDepth, bitShift] :
+       {std::tuple{AV_PIX_FMT_P012, uint8_t{12}, uint8_t{4}},
+        std::tuple{AV_PIX_FMT_P016, uint8_t{16}, uint8_t{0}}})
+  {
+    ConfigureVaapiDescriptorForFormat(format);
+    VAAPI::CVaapiRenderPicture picture{8};
+    ConfigureVaapiPicture(picture);
+    picture.procPic.fourcc = VaFourcc(format);
+    ConfigureSurfaceLayoutForQualification(picture, format);
+
+    CVaapiDmaBufExportAdapter adapter{VaapiApi()};
+    const auto exported = adapter.Export(picture, picture.DVDPic.sourceColorState.layout);
+    ASSERT_EQ(exported.status, LibplaceboOperationStatus::SUCCESS);
+    ASSERT_TRUE(exported.descriptor.has_value());
+    ASSERT_TRUE(exported.decodedImage.has_value());
+    EXPECT_EQ(exported.descriptor->layers[0].format.value, DRM_FORMAT_R16);
+    EXPECT_EQ(exported.descriptor->layers[1].format.value, DRM_FORMAT_GR1616);
+    EXPECT_EQ(exported.decodedImage->packing.sampleDepth, sampleDepth);
+    EXPECT_EQ(exported.decodedImage->packing.storageDepth, 16U);
+    EXPECT_EQ(exported.decodedImage->packing.bitShift, bitShift);
+
+    CTestBuffer buffer;
+    VideoPicture importedPicture;
+    importedPicture.videoBuffer = &buffer;
+    importedPicture.sourceColorState.layout = picture.DVDPic.sourceColorState.layout;
+    CExporter exporter;
+    exporter.format = format;
+    CBackend backend;
+    CDomain domain;
+    CVaapiDmaBufFrameImporter importer{backend, domain, exporter, DirectImporter(), contextObserver};
+    const auto imported = importer.Import(Request(importedPicture));
+    ASSERT_EQ(imported.status, LibplaceboOperationStatus::SUCCESS);
+    ASSERT_TRUE(imported.imported.has_value());
+    EXPECT_EQ(imported.imported->layout.sampleDepth, sampleDepth);
+    EXPECT_EQ(imported.imported->layout.storageDepth, 16U);
+    EXPECT_EQ(imported.imported->layout.bitShift, bitShift);
+  }
+}
+
+TEST_F(VaapiDmaBufFrameImporterTest, P012AndP016RejectInconsistentSeparatedPhysicalLayers)
+{
+  for (const auto format : {AV_PIX_FMT_P012, AV_PIX_FMT_P016})
+  {
+    ConfigureVaapiDescriptorForFormat(format);
+    VAAPI::CVaapiRenderPicture picture{8};
+    ConfigureVaapiPicture(picture);
+    picture.procPic.fourcc = VaFourcc(format);
+    ConfigureSurfaceLayoutForQualification(picture, format);
+    g_vaapi.descriptor.layers[1].drm_format = DRM_FORMAT_R8;
+
+    CVaapiDmaBufExportAdapter adapter{VaapiApi()};
+    EXPECT_EQ(adapter.Export(picture, picture.DVDPic.sourceColorState.layout).status,
+              LibplaceboOperationStatus::UNSUPPORTED_EXTERNAL_TOPOLOGY);
   }
 }
 

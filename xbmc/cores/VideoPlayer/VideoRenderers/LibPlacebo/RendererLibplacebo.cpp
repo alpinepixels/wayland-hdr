@@ -1485,18 +1485,24 @@ StandaloneTargetRealizationResult RealizeStandaloneTarget(
     KODI::VIDEO::LIBPLACEBO::LibplaceboFrameImportRequest importRequest{
         staged->picture.get(), staged->primary, backend.executionContext, backend};
     KODI::VIDEO::LIBPLACEBO::ILibplaceboFrameImporter* importer{};
-    const auto softwareAdmission = graph.softwareImporter->CanImport(importRequest);
-    const auto vaapiAdmission = graph.vaapiImporter->CanImport(importRequest);
-    if (softwareAdmission ==
-        KODI::VIDEO::LIBPLACEBO::LibplaceboFrameImportAdmission::ACCEPTED)
+    const auto selectedImporter =
+        KODI::VIDEO::LIBPLACEBO::ResolveLibplaceboPrimaryFrameRoute(
+            staged->picture->sourceColorState.layout.kind);
+    if (selectedImporter)
     {
-      importer = graph.softwareImporter.get();
+      importer = *selectedImporter ==
+                         KODI::VIDEO::LIBPLACEBO::LibplaceboFrameImporterKind::SOFTWARE
+                     ? graph.softwareImporter.get()
+                     : *selectedImporter ==
+                               KODI::VIDEO::LIBPLACEBO::LibplaceboFrameImporterKind::VAAPI
+                         ? graph.vaapiImporter.get()
+                         : nullptr;
     }
-    else if (vaapiAdmission ==
-             KODI::VIDEO::LIBPLACEBO::LibplaceboFrameImportAdmission::ACCEPTED)
-    {
-      importer = graph.vaapiImporter.get();
-    }
+
+    const auto admission = importer != nullptr
+                               ? importer->CanImport(importRequest)
+                               : KODI::VIDEO::LIBPLACEBO::LibplaceboFrameImportAdmission::
+                                     UNSUPPORTED_SOURCE;
 
     const RendererRealizationRouteKind selectedRoute =
         importer != nullptr
@@ -1546,10 +1552,10 @@ StandaloneTargetRealizationResult RealizeStandaloneTarget(
     {
       CLog::LogF(LOGERROR,
                  "STANDALONE-LIBPLACEBO unsupported source handle={} layout={} planes={} "
-                 "softwareAdmission={} vaapiAdmission={}",
+                 "selectedRoutePresent={} selectedImporterAdmission={}",
                  handle.ToString(), static_cast<int>(staged->picture->sourceColorState.layout.kind),
                  staged->picture->sourceColorState.layout.planeCount,
-                 static_cast<int>(softwareAdmission), static_cast<int>(vaapiAdmission));
+                 selectedImporter.has_value(), static_cast<int>(admission));
 
       return retirePreGpuFailure(
           RendererFrameRealizationFailureReason::UNSUPPORTED_SOURCE,

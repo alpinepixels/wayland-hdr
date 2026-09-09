@@ -947,6 +947,134 @@ TEST(TestSoftwareFrameImporterCapability,
   EXPECT_FALSE(contains(AV_PIX_FMT_UYVY422));
 }
 
+TEST(TestLibplaceboPrimaryFrameRoute, ResolvesOnlyByNeutralSourceLayout)
+{
+  EXPECT_EQ(ResolveLibplaceboPrimaryFrameRoute(KODI::VIDEO::VideoSourceLayoutKind::SOFTWARE_PLANES),
+            std::optional{LibplaceboFrameImporterKind::SOFTWARE});
+  EXPECT_EQ(ResolveLibplaceboPrimaryFrameRoute(KODI::VIDEO::VideoSourceLayoutKind::HARDWARE_PLANES),
+            std::optional{LibplaceboFrameImporterKind::VAAPI});
+  EXPECT_FALSE(
+      ResolveLibplaceboPrimaryFrameRoute(KODI::VIDEO::VideoSourceLayoutKind::PLATFORM_OPAQUE)
+          .has_value());
+  EXPECT_FALSE(
+      ResolveLibplaceboPrimaryFrameRoute(KODI::VIDEO::VideoSourceLayoutKind::UNKNOWN).has_value());
+}
+
+namespace
+{
+struct TrackingPrimaryImporter
+{
+  LibplaceboFrameImporterKind kind;
+  LibplaceboFrameImportAdmission admission;
+  int calls{};
+
+  LibplaceboFrameImportAdmission CanImport()
+  {
+    ++calls;
+    return admission;
+  }
+};
+
+LibplaceboFrameImportAdmission AdmitSelectedPrimaryRoute(
+    KODI::VIDEO::VideoSourceLayoutKind layoutKind,
+    TrackingPrimaryImporter& software,
+    TrackingPrimaryImporter& vaapi)
+{
+  const auto selected = ResolveLibplaceboPrimaryFrameRoute(layoutKind);
+  if (!selected)
+    return LibplaceboFrameImportAdmission::UNSUPPORTED_SOURCE;
+
+  return *selected == LibplaceboFrameImporterKind::SOFTWARE ? software.CanImport()
+         : *selected == LibplaceboFrameImporterKind::VAAPI ? vaapi.CanImport()
+                                                            : LibplaceboFrameImportAdmission::
+                                                                  UNSUPPORTED_SOURCE;
+}
+} // namespace
+
+TEST(TestLibplaceboPrimaryFrameRoute, SelectedRouteAdmitsExactlyOnePrimaryImporter)
+{
+  for (const auto [layoutKind, selectedKind] :
+       {std::pair{KODI::VIDEO::VideoSourceLayoutKind::SOFTWARE_PLANES,
+                  LibplaceboFrameImporterKind::SOFTWARE},
+        std::pair{KODI::VIDEO::VideoSourceLayoutKind::HARDWARE_PLANES,
+                  LibplaceboFrameImporterKind::VAAPI}})
+  {
+    TrackingPrimaryImporter software{LibplaceboFrameImporterKind::SOFTWARE,
+                                     LibplaceboFrameImportAdmission::UNSUPPORTED_SOURCE};
+    TrackingPrimaryImporter vaapi{LibplaceboFrameImporterKind::VAAPI,
+                                  LibplaceboFrameImportAdmission::UNSUPPORTED_SOURCE};
+    const auto admission = AdmitSelectedPrimaryRoute(layoutKind, software, vaapi);
+
+    EXPECT_EQ(admission, LibplaceboFrameImportAdmission::UNSUPPORTED_SOURCE);
+    EXPECT_EQ(selectedKind == LibplaceboFrameImporterKind::SOFTWARE ? software.calls : vaapi.calls,
+              1);
+    EXPECT_EQ(selectedKind == LibplaceboFrameImporterKind::SOFTWARE ? vaapi.calls : software.calls,
+              0);
+  }
+}
+
+TEST(TestLibplaceboPrimaryFrameRoute, OpaqueAndUnknownNeverProbePrimaryImporters)
+{
+  for (const auto layoutKind : {KODI::VIDEO::VideoSourceLayoutKind::PLATFORM_OPAQUE,
+                                KODI::VIDEO::VideoSourceLayoutKind::UNKNOWN})
+  {
+    TrackingPrimaryImporter software{LibplaceboFrameImporterKind::SOFTWARE,
+                                     LibplaceboFrameImportAdmission::ACCEPTED};
+    TrackingPrimaryImporter vaapi{LibplaceboFrameImporterKind::VAAPI,
+                                  LibplaceboFrameImportAdmission::ACCEPTED};
+
+    EXPECT_EQ(AdmitSelectedPrimaryRoute(layoutKind, software, vaapi),
+              LibplaceboFrameImportAdmission::UNSUPPORTED_SOURCE);
+    EXPECT_EQ(software.calls, 0);
+    EXPECT_EQ(vaapi.calls, 0);
+  }
+}
+
+TEST_F(SoftwareFrameImporterTest, RejectsMapperLayoutMismatchBeforeUpload)
+{
+  struct Mismatch
+  {
+    const char* name;
+    void (*mutate)(KODI::VIDEO::VideoSourceLayout&);
+  };
+
+  const std::array mismatches{
+      Mismatch{"pixelFormat", [](auto& layout) { layout.pixelFormat = AV_PIX_FMT_YUV420P; }},
+      Mismatch{"planeCount", [](auto& layout) { ++layout.planeCount; }},
+      Mismatch{"sampleDepth", [](auto& layout) { ++layout.sampleDepth; }},
+      Mismatch{"storageDepth", [](auto& layout) { ++layout.storageDepth; }},
+      Mismatch{"bitShift", [](auto& layout) { ++layout.packing.bitShift; }},
+  };
+
+  for (const auto& mismatch : mismatches)
+  {
+    PictureFixture fixture;
+    fixture.Configure(AV_PIX_FMT_P010LE);
+    mismatch.mutate(fixture.picture.sourceColorState.layout);
+    CSoftwareFrameImporter importer{UploadApi()};
+
+    EXPECT_EQ(importer.CanImport(Request(fixture.picture)),
+              LibplaceboFrameImportAdmission::UNSUPPORTED_SOURCE)
+        << mismatch.name;
+    EXPECT_EQ(g_upload.uploadCalls, 0) << mismatch.name;
+    g_upload = {};
+  }
+}
+
+TEST_F(SoftwareFrameImporterTest, PackedYuyvAndUyvyRemainUnsupportedSources)
+{
+  for (const auto format : {AV_PIX_FMT_YUYV422, AV_PIX_FMT_UYVY422})
+  {
+    PictureFixture fixture;
+    fixture.Configure(format);
+    CSoftwareFrameImporter importer{UploadApi()};
+
+    EXPECT_EQ(importer.CanImport(Request(fixture.picture)),
+              LibplaceboFrameImportAdmission::UNSUPPORTED_SOURCE)
+        << static_cast<int>(format);
+  }
+}
+
 TEST_F(SoftwareFrameImporterTest,
        P0xxImportMatchesQualifiedSourceTopologyAndPacking)
 {
