@@ -26,6 +26,7 @@
 
 #include <iomanip>
 #include <iterator>
+#include <chrono>
 #include <memory>
 #include <mutex>
 #include <numeric>
@@ -502,8 +503,8 @@ void CVideoPlayerVideo::Process()
     {
       const SVideoFlushMsg flush =
           std::static_pointer_cast<CDVDMsgType<SVideoFlushMsg>>(pMsg)->m_value;
-        const bool sync = flush.sync;
-        m_recoveryBoundaryPts = flush.boundaryPts;
+      const bool sync = flush.sync;
+      m_recoveryBoundaryPts = flush.boundaryPts;
 
       if (m_pVideoCodec)
       {
@@ -766,7 +767,8 @@ void CVideoPlayerVideo::StartNewDecoderGeneration(
   if (lastFramePolicy == LastFramePolicy::INVALIDATE)
   {
     if (reason == DecoderGenerationReason::FLUSH)
-      m_renderManager.ResetPresentationForFlush();
+      m_renderManager.Flush(
+          true, {RenderFlushReason::TIMELINE_INVALIDATION});
     else
       m_renderManager.ResetPresentation();
   }
@@ -941,7 +943,9 @@ bool CVideoPlayerVideo::ProcessDecoderOutput(double &frametime, double &pts)
   CDVDVideoCodec::VCReturn decoderState{CDVDVideoCodec::VC_NONE};
 
   if (!rendererFallbackRequestsDecoderReopen)
+  {
     decoderState = m_pVideoCodec->GetPicture(&m_decodePicture);
+  }
 
   if (decoderState == CDVDVideoCodec::VC_BUFFER)
   {
@@ -1501,7 +1505,6 @@ CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture(VideoPicture* p
       [this]() { return m_messageQueue.HasPriorityMessages(); },
       pPicture->identity,
       presentationRequest);
-
   if (!outputAdmission)
   {
     if (waitOutcome.reservation.IsValid())

@@ -121,6 +121,12 @@ TEST(TestVideoPlayerVideoRecovery, PreservingFlushDoesNotWaitForBoundary)
   EXPECT_FALSE(ShouldBeginBoundaryWaitAfterFlush(true, VideoFlushPolicy::PRESERVE));
 }
 
+TEST(TestVideoPlayerVideoRecovery, InvalidatingFlushUsesSynchronousBoundarySemantics)
+{
+  EXPECT_TRUE(ShouldBeginBoundaryWaitAfterFlush(true, VideoFlushPolicy::INVALIDATE));
+  EXPECT_FALSE(ShouldBeginBoundaryWaitAfterFlush(true, VideoFlushPolicy::PRESERVE));
+}
+
 TEST(TestVideoPlayerVideoRecovery, AsynchronousInvalidatingFlushDoesNotWaitForBoundary)
 {
   EXPECT_FALSE(ShouldBeginBoundaryWaitAfterFlush(false, VideoFlushPolicy::INVALIDATE));
