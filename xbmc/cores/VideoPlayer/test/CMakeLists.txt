@@ -17,6 +17,7 @@ set(SOURCES TestAudioFrameAdmission.cpp
             TestPendingPrimaryContributorQueue.cpp
             TestVideoLifecycleTransitionReason.cpp
             TestDVDAudioCodecPassthrough.cpp
+            TestDVDDemuxFFmpegPlaybackPolicy.cpp
             TestPresentationScheduler.cpp
             TestPresentationCadenceTrace.cpp
             TestPresentationTimingSnapshot.cpp

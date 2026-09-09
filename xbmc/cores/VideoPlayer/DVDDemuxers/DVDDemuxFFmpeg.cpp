@@ -7,6 +7,7 @@
  */
 
 #include "DVDDemuxFFmpeg.h"
+#include "DVDDemuxFFmpegPlaybackPolicy.h"
 
 #include "DVDDemuxUtils.h"
 #include "DVDInputStreams/DVDInputStream.h"
@@ -784,13 +785,7 @@ void CDVDDemuxFFmpeg::SetSpeed(int iSpeed)
     if (auto settings = comp->GetSettings(); settings != nullptr)
       maxSmoothFF = settings->GetInt(CSettings::SETTING_VIDEOPLAYER_MAX_SMOOTH_FF_SPEED);
 
-  AVDiscard discard = AVDISCARD_NONE;
-  if (m_speed > maxSmoothFF * DVD_PLAYSPEED_NORMAL)
-    discard = AVDISCARD_NONKEY;
-  else if (m_speed > 2 * DVD_PLAYSPEED_NORMAL)
-    discard = AVDISCARD_BIDIR;
-  else if (m_speed < DVD_PLAYSPEED_PAUSE)
-    discard = AVDISCARD_NONKEY;
+  const AVDiscard discard = ResolveFFmpegPlaybackDiscard(m_speed, maxSmoothFF);
 
 
   for(unsigned int i = 0; i < m_pFormatContext->nb_streams; i++)
