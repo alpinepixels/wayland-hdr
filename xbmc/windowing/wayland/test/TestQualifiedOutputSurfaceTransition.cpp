@@ -72,6 +72,40 @@ QualifiedOutputSurfaceLifetime ReplacementLifetime(
   return {command, surface.publicationGeneration, surface.facts.encoding,
           QualifiedOutputSurfaceSuccessorState::AWAITING_EXACT_SUCCESSOR};
 }
+
+WaylandAuthoritativeActiveOutputSnapshot ActiveFor(
+    const CurrentOutputAuthorizationCommand& command,
+    OutputSurfaceEncoding encoding)
+{
+  WaylandAuthoritativeActiveOutputIdentity identity;
+  identity.kind = encoding == OutputSurfaceEncoding::SDR
+                      ? WaylandAuthoritativeActiveOutputIdentityKind::SDR_UNSET
+                      : WaylandAuthoritativeActiveOutputIdentityKind::IMAGE_DESCRIPTION;
+  identity.surfaceMailboxRequestGeneration = 101;
+  identity.surfaceLifetimeToken = 301;
+  identity.outputLifetimeGeneration = 401;
+  identity.bindingGeneration = 501;
+  identity.authorization = command.authorization;
+  if (encoding != OutputSurfaceEncoding::SDR)
+  {
+    identity.imageDescription = WaylandAuthoritativeImageDescriptionIdentity{201, 701};
+  }
+  return {identity, encoding == OutputSurfaceEncoding::SDR
+                       ? WaylandAuthoritativeActiveOutputState::SDR_UNSET_ACTIVE
+                       : WaylandAuthoritativeActiveOutputState::IMAGE_DESCRIPTION_ACTIVE};
+}
+
+KODI::VIDEO::QualifiedOutputPresentationReadiness Qualify(
+    const CurrentOutputAuthorizationCommand& command,
+    OutputPresentationAdmission admission,
+    const std::optional<CurrentOutputAuthorizationCommand>& currentCommand,
+    const std::optional<WaylandAuthoritativeActiveOutputSnapshot>& active,
+    const OutputSurfacePreparationProducerSnapshot& surface,
+    const std::optional<QualifiedOutputSurfaceLifetime>& lifetime = std::nullopt)
+{
+  return QualifyQualifiedOutputPresentationReadiness(
+      command, admission, currentCommand, active, surface, lifetime);
+}
 } // namespace
 
 TEST(TestQualifiedOutputSurfaceTransition,
@@ -343,6 +377,116 @@ TEST(TestQualifiedOutputSurfaceTransition, HlgAndQualifiedHlgToPqRemainDistinct)
       pq, Surface(OutputSurfaceEncoding::HLG), hlg);
   EXPECT_EQ(hlgToPq.status, QualifiedOutputSurfaceTransitionStatus::PENDING);
   EXPECT_EQ(hlgToPq.requiredEncoding, OutputSurfaceEncoding::PQ);
+}
+
+TEST(TestQualifiedOutputSurfaceTransition, ExactSdrActiveOutputIsReady)
+{
+  const auto command = Command(OutputEncoding::SDR_BT709, VideoOutputMode::SDR, 31, 41);
+  const auto surface = Surface(OutputSurfaceEncoding::SDR);
+  EXPECT_EQ(Qualify(command, OutputPresentationAdmission::VIDEO_AND_GUI, command,
+                    ActiveFor(command, OutputSurfaceEncoding::SDR), surface),
+            QualifiedOutputPresentationReadiness::READY);
+}
+
+TEST(TestQualifiedOutputSurfaceTransition, ExactHdrActiveOutputIsReady)
+{
+  const auto command = Command(OutputEncoding::PQ_BT2020, VideoOutputMode::HDR_PQ, 31, 41);
+  const auto surface = Surface(OutputSurfaceEncoding::PQ);
+  EXPECT_EQ(Qualify(command, OutputPresentationAdmission::VIDEO_AND_GUI, command,
+                    ActiveFor(command, OutputSurfaceEncoding::PQ), surface),
+            QualifiedOutputPresentationReadiness::READY);
+}
+
+TEST(TestQualifiedOutputSurfaceTransition,
+     PendingLogicalRequestCanCorrelateOnlyWhenPhysicalOutputIsReady)
+{
+  const auto command = Command(OutputEncoding::PQ_BT2020, VideoOutputMode::HDR_PQ, 31, 41);
+  const auto surface = Surface(OutputSurfaceEncoding::PQ);
+  // The shadow's REQUESTED state is intentionally not an input here: this is
+  // the physical qualification consulted after logical correlation.
+  EXPECT_EQ(Qualify(command, OutputPresentationAdmission::VIDEO_AND_GUI, command,
+                    ActiveFor(command, OutputSurfaceEncoding::PQ), surface),
+            QualifiedOutputPresentationReadiness::READY);
+}
+
+TEST(TestQualifiedOutputSurfaceTransition, WrongAuthorizationIsNotReady)
+{
+  const auto command = Command(OutputEncoding::PQ_BT2020, VideoOutputMode::HDR_PQ, 31, 41);
+  auto active = ActiveFor(command, OutputSurfaceEncoding::PQ);
+  active.identity.authorization.identity.sequence++;
+  EXPECT_EQ(Qualify(command, OutputPresentationAdmission::VIDEO_AND_GUI, command, active,
+                    Surface(OutputSurfaceEncoding::PQ)),
+            QualifiedOutputPresentationReadiness::NOT_READY);
+}
+
+TEST(TestQualifiedOutputSurfaceTransition, WrongCurrentCommandIsNotReady)
+{
+  const auto command = Command(OutputEncoding::PQ_BT2020, VideoOutputMode::HDR_PQ, 31, 41);
+  const auto current = Command(OutputEncoding::PQ_BT2020, VideoOutputMode::HDR_PQ, 32, 42);
+  EXPECT_EQ(Qualify(command, OutputPresentationAdmission::VIDEO_AND_GUI, current,
+                    ActiveFor(command, OutputSurfaceEncoding::PQ),
+                    Surface(OutputSurfaceEncoding::PQ)),
+            QualifiedOutputPresentationReadiness::NOT_READY);
+}
+
+TEST(TestQualifiedOutputSurfaceTransition, NonVideoAdmissionIsNotReady)
+{
+  const auto command = Command(OutputEncoding::PQ_BT2020, VideoOutputMode::HDR_PQ, 31, 41);
+  const auto surface = Surface(OutputSurfaceEncoding::PQ);
+  const auto active = ActiveFor(command, OutputSurfaceEncoding::PQ);
+  EXPECT_EQ(Qualify(command, OutputPresentationAdmission::NONE, command, active, surface),
+            QualifiedOutputPresentationReadiness::NOT_READY);
+  EXPECT_EQ(Qualify(command, OutputPresentationAdmission::GUI_CONTROL, command, active, surface),
+            QualifiedOutputPresentationReadiness::NOT_READY);
+}
+
+TEST(TestQualifiedOutputSurfaceTransition, WrongActiveEncodingKindIsNotReady)
+{
+  const auto sdr = Command(OutputEncoding::SDR_BT709, VideoOutputMode::SDR, 31, 41);
+  EXPECT_EQ(Qualify(sdr, OutputPresentationAdmission::VIDEO_AND_GUI, sdr,
+                    ActiveFor(sdr, OutputSurfaceEncoding::PQ),
+                    Surface(OutputSurfaceEncoding::SDR)),
+            QualifiedOutputPresentationReadiness::NOT_READY);
+
+  const auto hdr = Command(OutputEncoding::PQ_BT2020, VideoOutputMode::HDR_PQ, 32, 42);
+  EXPECT_EQ(Qualify(hdr, OutputPresentationAdmission::VIDEO_AND_GUI, hdr,
+                    ActiveFor(hdr, OutputSurfaceEncoding::SDR),
+                    Surface(OutputSurfaceEncoding::PQ)),
+            QualifiedOutputPresentationReadiness::NOT_READY);
+}
+
+TEST(TestQualifiedOutputSurfaceTransition, MissingOrIncoherentAuthorityIsUnknown)
+{
+  const auto command = Command(OutputEncoding::PQ_BT2020, VideoOutputMode::HDR_PQ, 31, 41);
+  const auto surface = Surface(OutputSurfaceEncoding::PQ);
+  EXPECT_EQ(Qualify(command, OutputPresentationAdmission::VIDEO_AND_GUI, std::nullopt,
+                    std::nullopt, surface),
+            QualifiedOutputPresentationReadiness::NOT_READY);
+
+  auto invalid = ActiveFor(command, OutputSurfaceEncoding::PQ);
+  invalid.identity.surfaceLifetimeToken = 0;
+  EXPECT_EQ(Qualify(command, OutputPresentationAdmission::VIDEO_AND_GUI, command, invalid, surface),
+            QualifiedOutputPresentationReadiness::UNKNOWN);
+
+  auto invalidCommand = command;
+  invalidCommand.mailboxGeneration = 0;
+  EXPECT_EQ(Qualify(invalidCommand, OutputPresentationAdmission::VIDEO_AND_GUI, command,
+                    ActiveFor(command, OutputSurfaceEncoding::PQ), surface),
+            QualifiedOutputPresentationReadiness::UNKNOWN);
+}
+
+TEST(TestQualifiedOutputSurfaceTransition, ReplacementLifetimeMustBeAdopted)
+{
+  const auto command = Command(OutputEncoding::PQ_BT2020, VideoOutputMode::HDR_PQ, 31, 41);
+  const auto surface = Surface(OutputSurfaceEncoding::PQ);
+  auto lifetime = ReplacementLifetime(command, surface);
+  EXPECT_EQ(Qualify(command, OutputPresentationAdmission::VIDEO_AND_GUI, command,
+                    ActiveFor(command, OutputSurfaceEncoding::PQ), surface, lifetime),
+            QualifiedOutputPresentationReadiness::NOT_READY);
+  lifetime.successorState = QualifiedOutputSurfaceSuccessorState::ADOPTED;
+  EXPECT_EQ(Qualify(command, OutputPresentationAdmission::VIDEO_AND_GUI, command,
+                    ActiveFor(command, OutputSurfaceEncoding::PQ), surface, lifetime),
+            QualifiedOutputPresentationReadiness::READY);
 }
 
 TEST(TestQualifiedOutputSurfaceTransition,

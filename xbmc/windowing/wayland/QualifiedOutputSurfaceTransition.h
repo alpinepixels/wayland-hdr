@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include "ActiveOutputAuthorityTarget.h"
 #include "cores/VideoPlayer/VideoOutputPreparationProducer.h"
 #include "cores/VideoPlayer/VideoOutputShadow.h"
 
@@ -112,6 +113,71 @@ enum class QualifiedOutputSurfaceAlreadyCurrentStatus
 using KODI::VIDEO::HasSameQualifiedOutputCommand;
 using KODI::VIDEO::HasSameQualifiedPhysicalAuthorization;
 using KODI::VIDEO::HasSameQualifiedPhysicalOutput;
+
+// This is a read-only projection of the existing Wayland physical authorities.
+// It does not publish state, mutate a lifetime, or perform native work. The
+// window-system adapter supplies the current observations it already owns.
+[[nodiscard]] inline KODI::VIDEO::QualifiedOutputPresentationReadiness
+QualifyQualifiedOutputPresentationReadiness(
+    const KODI::VIDEO::CurrentOutputAuthorizationCommand& command,
+    OutputPresentationAdmission admission,
+    const std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommand>& currentCommand,
+    const std::optional<WaylandAuthoritativeActiveOutputSnapshot>& activeOutput,
+    const KODI::VIDEO::OutputSurfacePreparationProducerSnapshot& currentSurface,
+    const std::optional<QualifiedOutputSurfaceLifetime>& qualifiedLifetime)
+{
+  using Readiness = KODI::VIDEO::QualifiedOutputPresentationReadiness;
+
+  if (!command.IsTransportValid() ||
+      !KODI::VIDEO::ResolveQualifiedOutputSurfaceEncoding(command.policy.desiredOutput))
+    return Readiness::UNKNOWN;
+
+  if (admission != OutputPresentationAdmission::VIDEO_AND_GUI)
+    return Readiness::NOT_READY;
+
+  if (!currentCommand)
+    return Readiness::NOT_READY;
+  if (!currentCommand->IsTransportValid())
+    return Readiness::UNKNOWN;
+  if (!HasSameQualifiedOutputCommand(command, *currentCommand))
+    return Readiness::NOT_READY;
+
+  if (!activeOutput || !activeOutput->IsValid())
+    return Readiness::UNKNOWN;
+  if (!HasSameQualifiedPhysicalAuthorization(activeOutput->identity.authorization,
+                                              command.authorization))
+    return Readiness::NOT_READY;
+
+  const auto requiredEncoding = KODI::VIDEO::ResolveQualifiedOutputSurfaceEncoding(
+      command.policy.desiredOutput);
+  if (!requiredEncoding || !currentSurface.IsValid())
+    return Readiness::UNKNOWN;
+  if (currentSurface.facts.availability !=
+      KODI::VIDEO::OutputPreparationAvailability::AVAILABLE)
+    return Readiness::NOT_READY;
+  if (currentSurface.facts.encoding != *requiredEncoding)
+    return Readiness::NOT_READY;
+
+  const bool activeKindMatches =
+      (*requiredEncoding == KODI::VIDEO::OutputSurfaceEncoding::SDR &&
+       currentSurface.facts.encoding == KODI::VIDEO::OutputSurfaceEncoding::SDR &&
+       activeOutput->state == WaylandAuthoritativeActiveOutputState::SDR_UNSET_ACTIVE &&
+       activeOutput->identity.IsSdrUnset()) ||
+      (*requiredEncoding != KODI::VIDEO::OutputSurfaceEncoding::SDR &&
+       currentSurface.facts.encoding != KODI::VIDEO::OutputSurfaceEncoding::SDR &&
+       activeOutput->state ==
+           WaylandAuthoritativeActiveOutputState::IMAGE_DESCRIPTION_ACTIVE &&
+       activeOutput->identity.IsImageDescription());
+  if (!activeKindMatches)
+    return Readiness::NOT_READY;
+
+  if (qualifiedLifetime &&
+      (qualifiedLifetime->successorState != QualifiedOutputSurfaceSuccessorState::ADOPTED ||
+       qualifiedLifetime->surfacePublicationGeneration != currentSurface.publicationGeneration))
+    return Readiness::NOT_READY;
+
+  return Readiness::READY;
+}
 
 // This is the complete pre-swap admission predicate for a qualified video
 // draw.  The inputs are observations already validated by their respective

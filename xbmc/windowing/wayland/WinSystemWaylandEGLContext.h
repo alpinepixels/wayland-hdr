@@ -75,10 +75,13 @@ public:
   GetOutputPreparationSurfaceSnapshot() const override;
   [[nodiscard]] std::optional<WaylandAuthoritativeActiveOutputSnapshot>
   GetQualifiedActiveOutputSnapshot() const;
+  [[nodiscard]] KODI::VIDEO::QualifiedOutputPresentationReadiness
+  ObserveQualifiedOutputPresentationReadiness(
+      const KODI::VIDEO::CurrentOutputAuthorizationCommand& command) const override;
   [[nodiscard]] bool StageQualifiedVideoDrawForNextPresent(
       const KODI::VIDEO::QualifiedVideoDrawToken& token) override;
-  KODI::CSignalRegistration RegisterOnQualifiedNativePresentation(
-      const QualifiedNativePresentationHandler& handler) override;
+  KODI::CSignalRegistration RegisterOnQualifiedNativePresentationSubmission(
+      const QualifiedNativePresentationSubmissionHandler& handler) override;
   [[nodiscard]] static std::optional<uint8_t>
   ResolveOutputPreparationSurfaceChannelDepth(
       const std::function<bool(EGLint attribute, EGLint& value)>& query);
@@ -148,12 +151,13 @@ private:
   // Serializes the physical EGL mutation itself. Command admission owns the
   // semantic ordering; this also keeps legacy bootstrap recreation from
   // interleaving an admitted contract transition.
-  std::mutex m_videoOutputSurfaceMutex;
+  mutable std::mutex m_videoOutputSurfaceMutex;
   std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommand>
       m_lastQualifiedSurfaceCommand;
   std::optional<KODI::VIDEO::QualifiedVideoDrawToken> m_pendingQualifiedVideoDraw;
-  uint64_t m_qualifiedNativePresentationGeneration{0};
-  CSignalHandlerList<QualifiedNativePresentationHandler> m_qualifiedNativePresentationHandlers;
+  uint64_t m_qualifiedNativePresentationSubmissionGeneration{0};
+  CSignalHandlerList<QualifiedNativePresentationSubmissionHandler>
+      m_qualifiedNativePresentationSubmissionHandlers;
   // Set only after a destructive replacement has published an AVAILABLE
   // surface lifetime. The reissued command must adopt this exact record; it
   // may not infer physical authority from matching PQ/HLG encoding alone.

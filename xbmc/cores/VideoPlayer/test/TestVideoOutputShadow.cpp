@@ -216,7 +216,7 @@ TEST(TestVideoOutputShadow, QualifiedNativePresentationRequiresCommonCorrelation
   command.mailboxGeneration = 7;
   command.qualificationGeneration = 8;
 
-  QualifiedNativePresentationObservation observation;
+  QualifiedNativePresentationSubmissionObservation observation;
   observation.publicationGeneration = 3;
   observation.identity = {3, 20, 9};
   observation.handle = {2, 20};
@@ -253,7 +253,7 @@ TEST(TestVideoOutputShadow,
   command.mailboxGeneration = 7;
   command.qualificationGeneration = 8;
 
-  QualifiedNativePresentationObservation observation;
+  QualifiedNativePresentationSubmissionObservation observation;
   observation.publicationGeneration = 3;
   observation.identity = {3, 20, 9};
   observation.handle = {2, 20};

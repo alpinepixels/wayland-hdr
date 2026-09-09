@@ -887,9 +887,9 @@ CVideoPlayer::CVideoPlayer(IPlayerCallback& callback)
             [this](CWinSystemBase::OutputAuthorityInvalidation event)
             { DispatchOutputAuthorityInvalidation(m_renderManager, event); });
     m_platformAuthorityInvalidationRegistration->qualifiedNativePresentationRegistration =
-        system->RegisterOnQualifiedNativePresentation(
-            [this](const KODI::VIDEO::QualifiedNativePresentationObservation& presentation)
-            { m_renderManager.ObserveQualifiedNativePresentation(presentation); });
+        system->RegisterOnQualifiedNativePresentationSubmission(
+            [this](const KODI::VIDEO::QualifiedNativePresentationSubmissionObservation& presentation)
+            { m_renderManager.ObserveQualifiedNativePresentationSubmission(presentation); });
 
     auto preparingResourceOwner = system->GetPreparingResourceAuthorityTarget();
     if (preparingResourceOwner)

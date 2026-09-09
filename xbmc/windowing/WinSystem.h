@@ -393,10 +393,16 @@ public:
   {
     return {};
   }
-  using QualifiedNativePresentationHandler =
-      std::function<void(const KODI::VIDEO::QualifiedNativePresentationObservation&)>;
-  virtual KODI::CSignalRegistration RegisterOnQualifiedNativePresentation(
-      const QualifiedNativePresentationHandler& /*handler*/)
+  [[nodiscard]] virtual KODI::VIDEO::QualifiedOutputPresentationReadiness
+  ObserveQualifiedOutputPresentationReadiness(
+      const KODI::VIDEO::CurrentOutputAuthorizationCommand& /*command*/) const
+  {
+    return KODI::VIDEO::QualifiedOutputPresentationReadiness::UNKNOWN;
+  }
+  using QualifiedNativePresentationSubmissionHandler =
+      std::function<void(const KODI::VIDEO::QualifiedNativePresentationSubmissionObservation&)>;
+  virtual KODI::CSignalRegistration RegisterOnQualifiedNativePresentationSubmission(
+      const QualifiedNativePresentationSubmissionHandler& /*handler*/)
   {
     return {};
   }

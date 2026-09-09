@@ -17,6 +17,13 @@ class CTestRenderManagerFlushAccess;
 namespace KODI::VIDEO
 {
 
+enum class QualifiedOutputPresentationReadiness
+{
+  UNKNOWN,
+  NOT_READY,
+  READY,
+};
+
 struct CurrentOutputAuthorizationCommand
 {
   OutputPresentationAuthorization authorization;
@@ -126,10 +133,11 @@ struct QualifiedVideoDrawToken
 };
 
 // Platform-neutral correlation fact published only after a backend has proven
-// that this exact qualified draw was successfully natively presented under
-// the carried output command. Physical platform lifetime proof remains owned
-// by the backend and is deliberately not represented here.
-struct QualifiedNativePresentationObservation
+// that this exact qualified draw was successfully submitted through the native
+// EGL/Wayland path under the carried output command. This is submission
+// evidence, not compositor/display completion. Physical platform lifetime
+// proof remains owned by the backend and is deliberately not represented here.
+struct QualifiedNativePresentationSubmissionObservation
 {
   uint64_t publicationGeneration{0};
   VideoPictureIdentity identity;

@@ -1322,7 +1322,7 @@ CWinSystemWayland::SizeUpdateInformation CWinSystemWayland::UpdateSizeVariables(
     }
   }
   else if (!m_presentationGeometry.IsValid() ||
-           !SamePresentationGeometryPayload(m_presentationGeometry, nextGeometry))
+           !KODI::WINDOWING::SamePresentationGeometryPayload(m_presentationGeometry, nextGeometry))
   {
     const bool drawableChanged =
         !m_presentationGeometry.IsValid() ||
