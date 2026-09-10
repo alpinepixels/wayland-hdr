@@ -131,7 +131,7 @@ void ExpectExplicit(const VideoSettingsCapabilities& capabilities)
   const VideoSettingApplicability* values[] = {&capabilities.videoStreamSelection,
                                                &capabilities.deinterlace,
                                                &capabilities.scalingMethod,
-                                               &capabilities.viewStretch,
+                                               &capabilities.viewMode,
                                                &capabilities.zoom,
                                                &capabilities.verticalShift,
                                                &capabilities.pixelRatio,
@@ -296,12 +296,51 @@ TEST(TestVideoSettingsCapabilities, GeometryIsIndependentOfColourSourceValidity)
   info.rendererCapabilities.renderFeatures->set(RENDERFEATURE_ROTATION);
   info.rendererCapabilities.renderFeatures->set(RENDERFEATURE_NONLINSTRETCH);
   const auto result = ResolveVideoSettingsCapabilities(info);
-  EXPECT_EQ(result.viewStretch.availability, VideoSettingAvailability::AVAILABLE);
+  EXPECT_EQ(result.viewMode.availability, VideoSettingAvailability::AVAILABLE);
   EXPECT_EQ(result.zoom.availability, VideoSettingAvailability::AVAILABLE);
   EXPECT_EQ(result.verticalShift.availability, VideoSettingAvailability::AVAILABLE);
   EXPECT_EQ(result.pixelRatio.availability, VideoSettingAvailability::AVAILABLE);
   EXPECT_EQ(result.orientation.availability, VideoSettingAvailability::AVAILABLE);
   EXPECT_EQ(result.nonLinearStretch.availability, VideoSettingAvailability::AVAILABLE);
+}
+
+TEST(TestVideoSettingsCapabilities, ViewModeRequiresEitherGeometryFeature)
+{
+  auto info = Current(VideoSourceClassification::SDR);
+  info.rendererCapabilities.renderFeatures->reset();
+  EXPECT_EQ(ResolveVideoSettingsCapabilities(info).viewMode.availability,
+            VideoSettingAvailability::UNAVAILABLE);
+
+  info.rendererCapabilities.renderFeatures->set(RENDERFEATURE_STRETCH);
+  EXPECT_EQ(ResolveVideoSettingsCapabilities(info).viewMode.availability,
+            VideoSettingAvailability::AVAILABLE);
+
+  info.rendererCapabilities.renderFeatures->reset();
+  info.rendererCapabilities.renderFeatures->set(RENDERFEATURE_PIXEL_RATIO);
+  EXPECT_EQ(ResolveVideoSettingsCapabilities(info).viewMode.availability,
+            VideoSettingAvailability::AVAILABLE);
+
+  info.rendererCapabilities.renderFeatures->set(RENDERFEATURE_STRETCH);
+  EXPECT_EQ(ResolveVideoSettingsCapabilities(info).viewMode.availability,
+            VideoSettingAvailability::AVAILABLE);
+
+  info.rendererCapabilities.renderFeatures->reset();
+  info.geometry.reset();
+  EXPECT_EQ(ResolveVideoSettingsCapabilities(info).viewMode.availability,
+            VideoSettingAvailability::UNAVAILABLE);
+
+  info.geometry = VideoPresentationGeometry{CRect(), CRect(0, 0, 3840, 2160),
+                                            CRect(0, 0, 3840, 2160), 0};
+  info.rendererCapabilities.renderFeatures->set(RENDERFEATURE_STRETCH);
+  EXPECT_EQ(ResolveVideoSettingsCapabilities(info).viewMode.availability,
+            VideoSettingAvailability::UNAVAILABLE);
+
+  info.geometry = VideoPresentationGeometry{CRect(0, 0, 1920, 1080),
+                                            CRect(0, 0, 3840, 2160),
+                                            CRect(0, 0, 3840, 2160), 0};
+  info.rendererCapabilities.activeRenderMethod.reset();
+  EXPECT_EQ(ResolveVideoSettingsCapabilities(info).viewMode.availability,
+            VideoSettingAvailability::UNAVAILABLE);
 }
 
 TEST(TestVideoSettingsCapabilities, MissingGeometryFeaturesAndInvalidPathFailClosed)

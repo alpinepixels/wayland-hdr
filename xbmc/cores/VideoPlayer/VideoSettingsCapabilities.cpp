@@ -98,6 +98,23 @@ VideoSettingApplicability GeometryCapability(const VideoPresentationInfo& presen
     return Unavailable(VideoSettingApplicabilityReason::RENDERER_UNSUPPORTED);
   return Available();
 }
+
+VideoSettingApplicability ViewModeCapability(const VideoPresentationInfo& presentation)
+{
+  if (!presentation.geometry)
+    return Unavailable(VideoSettingApplicabilityReason::PRESENTATION_INFORMATION_INCOMPLETE);
+  if (!HasCurrentRenderer(presentation))
+    return Unavailable(VideoSettingApplicabilityReason::RENDERER_UNSUPPORTED);
+  const auto& geometry = *presentation.geometry;
+  if (geometry.source.Width() <= 0.0F || geometry.source.Height() <= 0.0F ||
+      geometry.destination.Width() <= 0.0F || geometry.destination.Height() <= 0.0F ||
+      geometry.view.Width() <= 0.0F || geometry.view.Height() <= 0.0F)
+    return Unavailable(VideoSettingApplicabilityReason::PRESENTATION_INFORMATION_INCOMPLETE);
+  if (!SupportsFeature(presentation, RENDERFEATURE_STRETCH) &&
+      !SupportsFeature(presentation, RENDERFEATURE_PIXEL_RATIO))
+    return Unavailable(VideoSettingApplicabilityReason::RENDERER_UNSUPPORTED);
+  return Available();
+}
 } // namespace
 
 VideoSettingsCapabilities ResolveVideoSettingsCapabilities(
@@ -119,7 +136,7 @@ VideoSettingsCapabilities ResolveVideoSettingsCapabilities(
     result.toneMappingParameter = unavailable;
     result.deinterlace = unavailable;
     result.scalingMethod = unavailable;
-    result.viewStretch = unavailable;
+    result.viewMode = unavailable;
     result.zoom = unavailable;
     result.verticalShift = unavailable;
     result.pixelRatio = unavailable;
@@ -258,7 +275,7 @@ VideoSettingsCapabilities ResolveVideoSettingsCapabilities(
   else
     result.scalingMethod = sourceUnknown;
 
-  result.viewStretch = GeometryCapability(presentation, RENDERFEATURE_STRETCH);
+  result.viewMode = ViewModeCapability(presentation);
   result.zoom = GeometryCapability(presentation, RENDERFEATURE_ZOOM);
   result.verticalShift = GeometryCapability(presentation, RENDERFEATURE_VERTICAL_SHIFT);
   result.pixelRatio = GeometryCapability(presentation, RENDERFEATURE_PIXEL_RATIO);
