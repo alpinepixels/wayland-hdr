@@ -368,6 +368,13 @@ constexpr uint32_t VIDEOPLAYER_PARENTAL_RATING_ICON  = 336;
 constexpr uint32_t VIDEOPLAYER_PARENTAL_RATING_SOURCE  = 337;
 constexpr uint32_t VIDEOPLAYER_MEDIAPROVIDERS        = 338;
 
+// Live exact-presentation coded-source labels
+constexpr uint32_t VIDEOPLAYER_PRESENTATION_CODEC = 500;
+constexpr uint32_t VIDEOPLAYER_PRESENTATION_PROFILE = 501;
+constexpr uint32_t VIDEOPLAYER_PRESENTATION_LEVEL = 502;
+constexpr uint32_t VIDEOPLAYER_PRESENTATION_CONTAINER = 503;
+constexpr uint32_t VIDEOPLAYER_PRESENTATION_CODED_SOURCE = 504;
+
 // More MusicPlayer infolabels
 constexpr uint32_t MUSICPLAYER_MEDIAPROVIDERS        = 339;
 

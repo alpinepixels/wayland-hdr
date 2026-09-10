@@ -3964,6 +3964,57 @@ constexpr std::array<InfoMap, 46> musicplayer = {{
 ///     \ref ListItem_VideoCodec "ListItem.VideoCodec").
 ///     <p>
 ///   }
+///   \table_row3{   <b>`VideoPlayer.PresentationCodec`</b>,
+///                  \anchor VideoPlayer_PresentationCodec
+///                  _string_,
+///     @return The canonical codec of the exact current video presentation,
+///     for example hevc. Empty when unavailable or when there is no exact
+///     current presentation.
+///     <p><hr>
+///     @skinning_v22 **[New Infolabel]** \link VideoPlayer_PresentationCodec `VideoPlayer.PresentationCodec`\endlink
+///     <p>
+///   }
+///   \table_row3{   <b>`VideoPlayer.PresentationProfile`</b>,
+///                  \anchor VideoPlayer_PresentationProfile
+///                  _string_,
+///     @return The canonical coded profile of the exact current video
+///     presentation, for example main-10. Empty when unavailable or when
+///     there is no exact current presentation.
+///     <p><hr>
+///     @skinning_v22 **[New Infolabel]** \link VideoPlayer_PresentationProfile `VideoPlayer.PresentationProfile`\endlink
+///     <p>
+///   }
+///   \table_row3{   <b>`VideoPlayer.PresentationLevel`</b>,
+///                  \anchor VideoPlayer_PresentationLevel
+///                  _string_,
+///     @return The canonical coded level of the exact current video
+///     presentation, for example 5.1. Empty when unavailable or when there
+///     is no exact current presentation.
+///     <p><hr>
+///     @skinning_v22 **[New Infolabel]** \link VideoPlayer_PresentationLevel `VideoPlayer.PresentationLevel`\endlink
+///     <p>
+///   }
+///   \table_row3{   <b>`VideoPlayer.PresentationContainer`</b>,
+///                  \anchor VideoPlayer_PresentationContainer
+///                  _string_,
+///     @return The canonical qualified container family of the exact current
+///     video presentation, for example matroska-webm. Empty when unavailable
+///     or when there is no exact current presentation.
+///     <p><hr>
+///     @skinning_v22 **[New Infolabel]** \link VideoPlayer_PresentationContainer `VideoPlayer.PresentationContainer`\endlink
+///     <p>
+///   }
+///   \table_row3{   <b>`VideoPlayer.PresentationCodedSource`</b>,
+///                  \anchor VideoPlayer_PresentationCodedSource
+///                  _string_,
+///     @return A human-readable summary of known coded-source facts belonging
+///     to the exact current presentation, for example HEVC Main 10 • MKV/WebM.
+///     Empty when no useful coded facts are known or when there is no exact
+///     current presentation.
+///     <p><hr>
+///     @skinning_v22 **[New Infolabel]** \link VideoPlayer_PresentationCodedSource `VideoPlayer.PresentationCodedSource`\endlink
+///     <p>
+///   }
 ///   \table_row3{   <b>`VideoPlayer.VideoResolution`</b>,
 ///                  \anchor VideoPlayer_VideoResolution
 ///                  _string_,
@@ -4345,7 +4396,7 @@ constexpr std::array<InfoMap, 46> musicplayer = {{
 ///
 /// -----------------------------------------------------------------------------
 // clang-format off
-constexpr std::array<InfoMap, 88> videoplayer = {{
+constexpr std::array<InfoMap, 93> videoplayer = {{
     {"title",                 VIDEOPLAYER_TITLE},
     {"genre",                 VIDEOPLAYER_GENRE},
     {"country",               VIDEOPLAYER_COUNTRY},
@@ -4380,6 +4431,11 @@ constexpr std::array<InfoMap, 88> videoplayer = {{
     {"hasinfo",               VIDEOPLAYER_HAS_INFO},
     {"trailer",               VIDEOPLAYER_TRAILER},
     {"videocodec",            VIDEOPLAYER_VIDEO_CODEC},
+    {"presentationcodec",     VIDEOPLAYER_PRESENTATION_CODEC},
+    {"presentationprofile",   VIDEOPLAYER_PRESENTATION_PROFILE},
+    {"presentationlevel",     VIDEOPLAYER_PRESENTATION_LEVEL},
+    {"presentationcontainer", VIDEOPLAYER_PRESENTATION_CONTAINER},
+    {"presentationcodedsource", VIDEOPLAYER_PRESENTATION_CODED_SOURCE},
     {"videoresolution",       VIDEOPLAYER_VIDEO_RESOLUTION},
     {"videoaspect",           VIDEOPLAYER_VIDEO_ASPECT},
     {"videobitrate",          VIDEOPLAYER_VIDEO_BITRATE},

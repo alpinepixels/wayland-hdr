@@ -138,10 +138,10 @@
 					<width>885</width>
 					<height>50</height>
 					<aligny>bottom</aligny>
-					<label>$INFO[Player.Process(presentationcoded),[COLOR button_focus]$LOCALIZE[31616]:[/COLOR] ]</label>
+					<label>$INFO[VideoPlayer.PresentationCodedSource,[COLOR button_focus]$LOCALIZE[31616]:[/COLOR] ]</label>
 					<font>font14</font>
 					<shadowcolor>black</shadowcolor>
-					<visible>!String.IsEmpty(Player.Process(presentationcoded))</visible>
+					<visible>!String.IsEmpty(VideoPlayer.PresentationCodedSource)</visible>
 				</control>
 				<control type="label">
 					<width>885</width>

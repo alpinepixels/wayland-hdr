@@ -15,6 +15,7 @@ set(SOURCES GUIInfo.cpp
             SkinGUIInfo.cpp
             SystemGUIInfo.cpp
             VideoGUIInfo.cpp
+            VideoGUIInfoPresentation.cpp
             VisualisationGUIInfo.cpp
             WeatherGUIInfo.cpp)
 
@@ -38,6 +39,7 @@ set(HEADERS GUIInfo.h
             SkinGUIInfo.h
             SystemGUIInfo.h
             VideoGUIInfo.h
+            VideoGUIInfoPresentation.h
             VisualisationGUIInfo.h
             WeatherGUIInfo.h)
 

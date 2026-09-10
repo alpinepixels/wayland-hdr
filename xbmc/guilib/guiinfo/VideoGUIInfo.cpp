@@ -27,6 +27,7 @@
 #include "guilib/guiinfo/GUIInfoHelper.h"
 #include "guilib/guiinfo/GUIInfoLabels.h"
 #include "guilib/guiinfo/GUIInfoUtils.h"
+#include "guilib/guiinfo/VideoGUIInfoPresentation.h"
 #include "network/NetworkFileItemClassify.h"
 #include "playlists/PlayList.h"
 #include "resources/LocalizeStrings.h"
@@ -47,6 +48,7 @@
 
 #include <math.h>
 
+
 using namespace KODI::GUILIB;
 using namespace KODI::GUILIB::GUIINFO;
 using namespace KODI;
@@ -62,6 +64,7 @@ int GetDescribedAudioStreamIndex(const CStreamDetails& details)
 {
   return details.GetPreferredAudioStreamIndex(g_langInfo.GetPreferredAudioLanguage());
 }
+
 } // unnamed namespace
 
 CVideoGUIInfo::CVideoGUIInfo()
@@ -121,6 +124,44 @@ bool CVideoGUIInfo::GetLabel(std::string& value,
                              const CGUIInfo& info,
                              std::string* fallback) const
 {
+  switch (info.GetInfo())
+  {
+    case VIDEOPLAYER_PRESENTATION_CODEC:
+    case VIDEOPLAYER_PRESENTATION_PROFILE:
+    case VIDEOPLAYER_PRESENTATION_LEVEL:
+    case VIDEOPLAYER_PRESENTATION_CONTAINER:
+    case VIDEOPLAYER_PRESENTATION_CODED_SOURCE:
+    {
+      const auto presentation = m_appPlayer->GetVideoPresentationInfo();
+      if (!presentation.IsCurrent())
+        return true;
+
+      switch (info.GetInfo())
+      {
+        case VIDEOPLAYER_PRESENTATION_CODEC:
+          value = GetPresentationCodedFactValue(presentation.source.coded.codec);
+          break;
+        case VIDEOPLAYER_PRESENTATION_PROFILE:
+          value = GetPresentationCodedFactValue(presentation.source.coded.profile);
+          break;
+        case VIDEOPLAYER_PRESENTATION_LEVEL:
+          value = GetPresentationCodedFactValue(presentation.source.coded.level);
+          break;
+        case VIDEOPLAYER_PRESENTATION_CONTAINER:
+          value = GetPresentationCodedFactValue(presentation.source.coded.container);
+          break;
+        case VIDEOPLAYER_PRESENTATION_CODED_SOURCE:
+          value = FormatPresentationCodedSource(presentation.source.coded);
+          break;
+        default:
+          break;
+      }
+      return true;
+    }
+    default:
+      break;
+  }
+
   // For videoplayer "offset" and "position" info labels check playlist
   if (info.GetData1() && ((info.GetInfo() >= VIDEOPLAYER_OFFSET_POSITION_FIRST &&
                            info.GetInfo() <= VIDEOPLAYER_OFFSET_POSITION_LAST) ||
