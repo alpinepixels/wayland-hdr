@@ -590,7 +590,19 @@ TEST_F(RendererLibplaceboTest, CapabilitiesAndOutputHooksRemainFailClosed)
   // setting. Exact current execution capability remains independently
   // fail-closed until this renderer lifetime is qualified.
   EXPECT_TRUE(renderer.Supports(RENDERFEATURE_TONEMAP));
+  EXPECT_TRUE(renderer.Supports(RENDERFEATURE_STRETCH));
+  EXPECT_TRUE(renderer.Supports(RENDERFEATURE_ZOOM));
+  EXPECT_TRUE(renderer.Supports(RENDERFEATURE_VERTICAL_SHIFT));
+  EXPECT_TRUE(renderer.Supports(RENDERFEATURE_PIXEL_RATIO));
+  EXPECT_TRUE(renderer.Supports(RENDERFEATURE_ROTATION));
+  EXPECT_FALSE(renderer.Supports(RENDERFEATURE_NONLINSTRETCH));
   EXPECT_FALSE(renderer.Supports(RENDERFEATURE_BRIGHTNESS));
+  EXPECT_FALSE(renderer.Supports(RENDERFEATURE_CONTRAST));
+  EXPECT_FALSE(renderer.Supports(RENDERFEATURE_GAMMA));
+  EXPECT_FALSE(renderer.Supports(RENDERFEATURE_POSTPROCESS));
+  EXPECT_FALSE(renderer.Supports(RENDERFEATURE_NOISE));
+  EXPECT_FALSE(renderer.Supports(RENDERFEATURE_SHARPNESS));
+  EXPECT_FALSE(renderer.Supports(VS_SCALINGMETHOD_LINEAR));
   EXPECT_FALSE(colors.nativePlatformPresentation);
   EXPECT_FALSE(renderer.AdmitQualifiedExecution(request).IsAccepted());
   EXPECT_EQ(renderer.AdmitQualifiedExecution(request).rejection,

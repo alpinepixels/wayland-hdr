@@ -9,6 +9,7 @@
 
 #include "VideoPresentationInfo.h"
 #include "cores/VideoPlayer/VideoRenderers/BaseRenderer.h"
+#include "cores/VideoSettings.h"
 
 namespace KODI::VIDEO
 {
@@ -117,6 +118,15 @@ VideoSettingApplicability ViewModeCapability(const VideoPresentationInfo& presen
 }
 } // namespace
 
+bool IsVideoViewModeOptionApplicable(int viewMode, const VideoPresentationInfo& presentation)
+{
+  if (viewMode != ViewModeWideZoom && viewMode != ViewModeStretch16x9Nonlin)
+    return true;
+
+  const auto supported = presentation.rendererCapabilities.Supports(RENDERFEATURE_NONLINSTRETCH);
+  return presentation.IsCurrent() && supported.has_value() && *supported;
+}
+
 VideoSettingsCapabilities ResolveVideoSettingsCapabilities(
     const VideoPresentationInfo& presentation)
 {
@@ -157,6 +167,9 @@ VideoSettingsCapabilities ResolveVideoSettingsCapabilities(
   const bool sourceValid = presentation.source.IsStructurallyValid();
   const bool colorValid = presentation.source.color.IsStructurallyValid();
   const bool scanValid = presentation.executionScanState.IsScanQualified();
+  const bool standaloneLibplacebo =
+      HasCurrentRenderer(presentation) &&
+      *presentation.rendererCapabilities.activeRenderMethod == RENDER_METHOD_STANDALONE_LIBPLACEBO;
   const auto incomplete =
       Unavailable(VideoSettingApplicabilityReason::PRESENTATION_INFORMATION_INCOMPLETE);
   const auto sourceUnknown = Unavailable(VideoSettingApplicabilityReason::SOURCE_FACT_UNRESOLVED);
@@ -234,7 +247,9 @@ VideoSettingsCapabilities ResolveVideoSettingsCapabilities(
   {
     const auto methods = presentation.rendererCapabilities.deinterlaceMethods;
     if (!methods)
-      result.deinterlace = Unavailable(VideoSettingApplicabilityReason::RENDERER_UNSUPPORTED);
+      result.deinterlace = standaloneLibplacebo
+                               ? Hidden(VideoSettingApplicabilityReason::NOT_MEANINGFUL_FOR_CURRENT_EXECUTION)
+                               : Unavailable(VideoSettingApplicabilityReason::RENDERER_UNSUPPORTED);
     else
     {
       bool usable = false;
@@ -243,8 +258,11 @@ VideoSettingsCapabilities ResolveVideoSettingsCapabilities(
         if (i != static_cast<std::size_t>(VS_INTERLACEMETHOD_NONE))
           usable |= methods->test(i);
       }
-      result.deinterlace =
-          usable ? Available() : Unavailable(VideoSettingApplicabilityReason::RENDERER_UNSUPPORTED);
+      result.deinterlace = usable
+                               ? Available()
+                               : standaloneLibplacebo
+                                     ? Hidden(VideoSettingApplicabilityReason::NOT_MEANINGFUL_FOR_CURRENT_EXECUTION)
+                                     : Unavailable(VideoSettingApplicabilityReason::RENDERER_UNSUPPORTED);
     }
   }
   else
@@ -259,9 +277,8 @@ VideoSettingsCapabilities ResolveVideoSettingsCapabilities(
   {
     if (!HasCurrentRenderer(presentation) || !presentation.rendererCapabilities.scalingMethods)
       result.scalingMethod = Unavailable(VideoSettingApplicabilityReason::RENDERER_UNSUPPORTED);
-    else if (*presentation.rendererCapabilities.activeRenderMethod ==
-             RENDER_METHOD_STANDALONE_LIBPLACEBO)
-      result.scalingMethod = Unavailable(VideoSettingApplicabilityReason::RENDERER_UNSUPPORTED);
+    else if (standaloneLibplacebo)
+      result.scalingMethod = Hidden(VideoSettingApplicabilityReason::NOT_MEANINGFUL_FOR_CURRENT_EXECUTION);
     else
     {
       bool supported = false;
@@ -280,7 +297,9 @@ VideoSettingsCapabilities ResolveVideoSettingsCapabilities(
   result.verticalShift = GeometryCapability(presentation, RENDERFEATURE_VERTICAL_SHIFT);
   result.pixelRatio = GeometryCapability(presentation, RENDERFEATURE_PIXEL_RATIO);
   result.orientation = GeometryCapability(presentation, RENDERFEATURE_ROTATION);
-  result.nonLinearStretch = GeometryCapability(presentation, RENDERFEATURE_NONLINSTRETCH);
+  result.nonLinearStretch = standaloneLibplacebo
+                                ? Hidden(VideoSettingApplicabilityReason::NOT_MEANINGFUL_FOR_CURRENT_EXECUTION)
+                                : GeometryCapability(presentation, RENDERFEATURE_NONLINSTRETCH);
 
   const bool legacyPath =
       sourceValid && !IsHdrSource(presentation.source.color.classification) &&
@@ -292,6 +311,8 @@ VideoSettingsCapabilities ResolveVideoSettingsCapabilities(
         presentation.source.color.classification == VideoSourceClassification::UNKNOWN ||
         presentation.source.color.classification == VideoSourceClassification::CONTRADICTORY)
       return Unavailable(VideoSettingApplicabilityReason::SOURCE_FACT_UNRESOLVED);
+    if (standaloneLibplacebo)
+      return Hidden(VideoSettingApplicabilityReason::NOT_MEANINGFUL_FOR_CURRENT_EXECUTION);
     if (!legacyPath)
     {
       return IsHdrSource(presentation.source.color.classification)

@@ -38,6 +38,7 @@
 #include "windowing/WinSystem.h"
 
 #include <array>
+#include <algorithm>
 #include <utility>
 
 #define SETTING_VIDEO_VIEW_MODE           "video.viewmode"
@@ -123,6 +124,22 @@ std::string GetVideoSettingsSourceLabel(
     default:
       return {};
   }
+}
+
+void VideoViewModesOptionFiller(const std::shared_ptr<const CSetting>& setting,
+                                std::vector<IntegerSettingOption>& list,
+                                int& current)
+{
+  CViewModeSettings::ViewModesFiller(setting, list, current);
+
+  const auto appPlayer =
+      CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>();
+  const auto presentation = appPlayer ? appPlayer->GetVideoPresentationInfo()
+                                      : KODI::VIDEO::VideoPresentationInfo{};
+  std::erase_if(list, [&presentation](const IntegerSettingOption& option)
+  {
+    return !KODI::VIDEO::IsVideoViewModeOptionApplicable(option.value, presentation);
+  });
 }
 }
 
@@ -406,6 +423,15 @@ void CGUIDialogVideoSettings::RefreshVideoSettingOptions(
   {
     m_lastScalingMethods = scalingMethods;
     UpdateSettingControl(SETTING_VIDEO_SCALINGMETHOD);
+  }
+
+  const auto renderFeatures = presentation.IsCurrent()
+                                  ? presentation.rendererCapabilities.renderFeatures
+                                  : std::nullopt;
+  if (renderFeatures != m_lastRenderFeatures)
+  {
+    m_lastRenderFeatures = renderFeatures;
+    UpdateSettingControl(SETTING_VIDEO_VIEW_MODE);
   }
 
   const auto streamCount = presentation.IsCurrent()
@@ -804,7 +830,7 @@ void CGUIDialogVideoSettings::InitializeSettings()
   AddVideoStreams(groupVideoStream, SETTING_VIDEO_STREAM);
 
   AddList(groupVideo, SETTING_VIDEO_VIEW_MODE, 629, SettingLevel::Basic, videoSettings.m_ViewMode,
-          CViewModeSettings::ViewModesFiller, 629);
+          VideoViewModesOptionFiller, 629);
   AddSlider(groupVideo, SETTING_VIDEO_ZOOM, 216, SettingLevel::Basic,
             videoSettings.m_CustomZoomAmount, "{:2.2f}", 0.5f, 0.01f, 2.0f, 216, usePopup);
   AddSlider(groupVideo, SETTING_VIDEO_VERTICAL_SHIFT, 225, SettingLevel::Basic,

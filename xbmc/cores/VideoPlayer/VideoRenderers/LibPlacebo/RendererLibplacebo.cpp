@@ -4106,10 +4106,18 @@ bool CRendererLibplacebo::Supports(ERENDERFEATURE feature) const
   //
   // GetColorCapabilities().pqToneMapping remains authoritative for whether
   // the current renderer lifetime can actually execute PQ tone mapping.
-  if (feature == RENDERFEATURE_TONEMAP)
-    return true;
-
-  return false;
+  switch (feature)
+  {
+    case RENDERFEATURE_TONEMAP:
+    case RENDERFEATURE_STRETCH:
+    case RENDERFEATURE_ZOOM:
+    case RENDERFEATURE_VERTICAL_SHIFT:
+    case RENDERFEATURE_PIXEL_RATIO:
+    case RENDERFEATURE_ROTATION:
+      return true;
+    default:
+      return false;
+  }
 }
 
 bool CRendererLibplacebo::Supports(ESCALINGMETHOD) const

@@ -69,6 +69,7 @@ private:
       m_lastDeinterlaceMethods;
   std::optional<std::bitset<static_cast<std::size_t>(VS_SCALINGMETHOD_MAX)>>
       m_lastScalingMethods;
+  std::optional<std::bitset<KODI::VIDEO::RENDER_FEATURE_CAPABILITY_COUNT>> m_lastRenderFeatures;
   std::optional<unsigned int> m_lastSelectableVideoStreamCount;
   bool m_contextHelpVisible = false;
   std::string m_playbackSourceLabel;

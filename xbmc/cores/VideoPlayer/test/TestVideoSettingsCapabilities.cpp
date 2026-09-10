@@ -182,6 +182,8 @@ TEST(TestVideoSettingsCapabilities, InvalidPresentationFailsClosedButKeepsAdmini
 {
   const auto result = ResolveVideoSettingsCapabilities({});
   ExpectExplicit(result);
+  EXPECT_EQ(result.viewMode.availability, VideoSettingAvailability::UNAVAILABLE);
+  EXPECT_EQ(result.nonLinearStretch.availability, VideoSettingAvailability::UNAVAILABLE);
   EXPECT_EQ(result.scalingMethod.availability, VideoSettingAvailability::UNAVAILABLE);
   EXPECT_EQ(result.saveDefaults.availability, VideoSettingAvailability::AVAILABLE);
   EXPECT_EQ(result.calibration.availability, VideoSettingAvailability::AVAILABLE);
@@ -343,6 +345,62 @@ TEST(TestVideoSettingsCapabilities, ViewModeRequiresEitherGeometryFeature)
             VideoSettingAvailability::UNAVAILABLE);
 }
 
+TEST(TestVideoSettingsCapabilities, ViewModeFiltersNonLinearOnlyWithoutCapability)
+{
+  auto info = Current(VideoSourceClassification::SDR);
+  EXPECT_FALSE(IsVideoViewModeOptionApplicable(ViewModeWideZoom, info));
+  EXPECT_FALSE(IsVideoViewModeOptionApplicable(ViewModeStretch16x9Nonlin, info));
+  EXPECT_TRUE(IsVideoViewModeOptionApplicable(ViewModeNormal, info));
+
+  info.rendererCapabilities.renderFeatures->set(RENDERFEATURE_NONLINSTRETCH);
+  EXPECT_TRUE(IsVideoViewModeOptionApplicable(ViewModeWideZoom, info));
+  EXPECT_TRUE(IsVideoViewModeOptionApplicable(ViewModeStretch16x9Nonlin, info));
+}
+
+TEST(TestVideoSettingsCapabilities, StandaloneGeometryAndLegacyApplicabilityIsExact)
+{
+  auto info = Current(VideoSourceClassification::SDR);
+  info.rendererCapabilities.activeRenderMethod = RENDER_METHOD_STANDALONE_LIBPLACEBO;
+  info.rendererCapabilities.renderFeatures->set(RENDERFEATURE_STRETCH);
+  info.rendererCapabilities.renderFeatures->set(RENDERFEATURE_ZOOM);
+  info.rendererCapabilities.renderFeatures->set(RENDERFEATURE_VERTICAL_SHIFT);
+  info.rendererCapabilities.renderFeatures->set(RENDERFEATURE_PIXEL_RATIO);
+  info.rendererCapabilities.renderFeatures->set(RENDERFEATURE_ROTATION);
+  info.rendererCapabilities.scalingMethods->set(VS_SCALINGMETHOD_LINEAR);
+
+  const auto result = ResolveVideoSettingsCapabilities(info);
+  EXPECT_EQ(result.viewMode.availability, VideoSettingAvailability::AVAILABLE);
+  EXPECT_EQ(result.zoom.availability, VideoSettingAvailability::AVAILABLE);
+  EXPECT_EQ(result.verticalShift.availability, VideoSettingAvailability::AVAILABLE);
+  EXPECT_EQ(result.pixelRatio.availability, VideoSettingAvailability::AVAILABLE);
+  EXPECT_EQ(result.orientation.availability, VideoSettingAvailability::AVAILABLE);
+  EXPECT_EQ(result.nonLinearStretch.availability, VideoSettingAvailability::HIDDEN);
+  EXPECT_EQ(result.scalingMethod.availability, VideoSettingAvailability::HIDDEN);
+  EXPECT_EQ(result.brightness.availability, VideoSettingAvailability::HIDDEN);
+  EXPECT_EQ(result.contrast.availability, VideoSettingAvailability::HIDDEN);
+  EXPECT_EQ(result.gamma.availability, VideoSettingAvailability::HIDDEN);
+  EXPECT_EQ(result.postProcessing.availability, VideoSettingAvailability::HIDDEN);
+  EXPECT_EQ(result.noiseReduction.availability, VideoSettingAvailability::HIDDEN);
+  EXPECT_EQ(result.sharpness.availability, VideoSettingAvailability::HIDDEN);
+}
+
+TEST(TestVideoSettingsCapabilities, StandaloneDeinterlaceFollowsQualifiedMethods)
+{
+  auto info = Current(VideoSourceClassification::SDR);
+  info.rendererCapabilities.activeRenderMethod = RENDER_METHOD_STANDALONE_LIBPLACEBO;
+  info.executionScanState.scan = VideoSourceScanType::INTERLACED;
+  info.executionScanState.fieldOrder = VideoSourceFieldOrder::TOP_FIRST;
+  info.executionScanState.scanOrigin = VideoSourceFactOrigin::FRAME;
+  info.executionScanState.fieldOrderOrigin = VideoSourceFactOrigin::FRAME;
+  info.rendererCapabilities.deinterlaceMethods->reset();
+
+  EXPECT_EQ(ResolveVideoSettingsCapabilities(info).deinterlace.availability,
+            VideoSettingAvailability::HIDDEN);
+  info.rendererCapabilities.deinterlaceMethods->set(VS_INTERLACEMETHOD_AUTO);
+  EXPECT_EQ(ResolveVideoSettingsCapabilities(info).deinterlace.availability,
+            VideoSettingAvailability::AVAILABLE);
+}
+
 TEST(TestVideoSettingsCapabilities, MissingGeometryFeaturesAndInvalidPathFailClosed)
 {
   auto info = Current(VideoSourceClassification::SDR);
@@ -392,7 +450,7 @@ TEST(TestVideoSettingsCapabilities, ScalingUnavailableForStandaloneLibplacebo)
   info.rendererCapabilities.activeRenderMethod = RENDER_METHOD_STANDALONE_LIBPLACEBO;
   info.rendererCapabilities.scalingMethods->set(VS_SCALINGMETHOD_LINEAR);
   EXPECT_EQ(ResolveVideoSettingsCapabilities(info).scalingMethod.availability,
-            VideoSettingAvailability::UNAVAILABLE);
+            VideoSettingAvailability::HIDDEN);
 }
 
 TEST(TestVideoSettingsCapabilities, DeinterlaceHiddenForProgressive)

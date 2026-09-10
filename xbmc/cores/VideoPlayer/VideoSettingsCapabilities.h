@@ -69,6 +69,9 @@ struct VideoSettingsCapabilities
   VideoSettingApplicability calibration;
 };
 
+[[nodiscard]] bool IsVideoViewModeOptionApplicable(int viewMode,
+                                                    const VideoPresentationInfo& presentation);
+
 [[nodiscard]] VideoSettingsCapabilities ResolveVideoSettingsCapabilities(
     const VideoPresentationInfo& presentation);
 
