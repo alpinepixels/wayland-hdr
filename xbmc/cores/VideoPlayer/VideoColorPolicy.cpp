@@ -211,6 +211,16 @@ bool PeakDetectionRequested(const VideoColorPolicySettings& settings)
   }
 }
 
+bool CanOfferHdr10PeakDetection(const VideoSourceColorState& source,
+                                const RendererColorCapabilities& renderer,
+                                const VideoColorPolicySettings& settings,
+                                SourceScanMode scanMode)
+{
+  return source.classification == VideoSourceClassification::HDR10 && renderer.peakDetection &&
+         renderer.pqToneMapping && IsImportable(renderer, scanMode) &&
+         CanUseColorProcessor(settings);
+}
+
 bool CanUseHdr10PeakDetection(const VideoSourceColorState& source,
                               const RendererColorCapabilities& renderer,
                               const VideoColorPolicySettings& settings,
@@ -222,9 +232,7 @@ bool CanUseHdr10PeakDetection(const VideoSourceColorState& source,
   // qualification. Dolby Vision and HDR10+ retain stronger dynamic-metadata
   // authority; HLG and SDR remain outside this qualified path.
   return PeakDetectionRequested(settings) &&
-         source.classification == VideoSourceClassification::HDR10 &&
-         renderer.peakDetection && renderer.pqToneMapping && IsImportable(renderer, scanMode) &&
-         CanUseColorProcessor(settings);
+         CanOfferHdr10PeakDetection(source, renderer, settings, scanMode);
 }
 
 bool NativePresentationAvailable(const RendererColorCapabilities& renderer)
@@ -461,17 +469,26 @@ VideoColorPolicyResult ResolvePqOutput(const VideoSourceColorState& source,
                             : ProcessingPath::DIRECT;
     }
     if (disposition == PolicyDisposition::SAFE_FALLBACK)
-      return Result(source, renderer, display, settings, disposition,
-                    ColorExecutionDisposition::SAFE_FALLBACK,
-                    processing.path == ProcessingPath::COLOR_PROCESSOR
-                        ? SafeFallbackExecution::QUALIFIED_PROCESSING
-                        : SafeFallbackExecution::DIRECT_PRESENTATION,
-                    reason, processing, OutputEncoding::PQ_BT2020);
-    return Result(source, renderer, display, settings, disposition,
-                  processing.path == ProcessingPath::COLOR_PROCESSOR
-                      ? ColorExecutionDisposition::QUALIFIED
-                      : ColorExecutionDisposition::DIRECT,
-                  SafeFallbackExecution::NONE, reason, processing, OutputEncoding::PQ_BT2020);
+    {
+      auto result = Result(source, renderer, display, settings, disposition,
+                           ColorExecutionDisposition::SAFE_FALLBACK,
+                           processing.path == ProcessingPath::COLOR_PROCESSOR
+                               ? SafeFallbackExecution::QUALIFIED_PROCESSING
+                               : SafeFallbackExecution::DIRECT_PRESENTATION,
+                           reason, processing, OutputEncoding::PQ_BT2020);
+      result.peakDetectionEligible =
+          CanOfferHdr10PeakDetection(source, renderer, settings, scanMode);
+      return result;
+    }
+    auto result = Result(source, renderer, display, settings, disposition,
+                         processing.path == ProcessingPath::COLOR_PROCESSOR
+                             ? ColorExecutionDisposition::QUALIFIED
+                             : ColorExecutionDisposition::DIRECT,
+                         SafeFallbackExecution::NONE, reason, processing,
+                         OutputEncoding::PQ_BT2020);
+    result.peakDetectionEligible =
+        CanOfferHdr10PeakDetection(source, renderer, settings, scanMode);
+    return result;
   }
 
   if (CanToneMap(renderer, scanMode, settings))

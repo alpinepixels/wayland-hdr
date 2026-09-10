@@ -488,6 +488,9 @@ struct VideoColorPolicyResult
   PolicyReason reason{PolicyReason::INVALID_SOURCE};
   VideoProcessingColorState processing;
   VideoOutputColorState desiredOutput;
+  // Stable source/renderer/route eligibility, independent of the current
+  // peak-detection preference and resulting execution path.
+  bool peakDetectionEligible{false};
   uint64_t rendererGeneration{0};
   uint64_t displayGeneration{0};
   uint64_t settingsGeneration{0};

@@ -123,6 +123,8 @@ VideoPresentationInfo Current(VideoSourceClassification classification)
   RendererColorCapabilities colorCapabilities;
   colorCapabilities.generation = 1;
   info.rendererCapabilities.colorCapabilities = colorCapabilities;
+  info.colorPolicy.peakDetectionEligible =
+      classification == VideoSourceClassification::HDR10;
   return info;
 }
 
@@ -213,7 +215,7 @@ TEST(TestVideoSettingsCapabilities, PeakDetectionApplicabilityIgnoresCurrentProc
     {
       auto info = Current(VideoSourceClassification::HDR10);
       info.colorPolicy.desiredOutput.mode = VideoOutputMode::HDR_PQ;
-      info.colorPolicy.execution = ColorExecutionDisposition::QUALIFIED;
+      info.colorPolicy.execution = ColorExecutionDisposition::DIRECT;
       info.colorPolicy.processing.path = path;
       info.colorPolicy.processing.colorMap.mode = VideoColorMapMode::LIBPLACEBO_DEFAULTS;
       info.colorPolicy.processing.colorMap.peakDetection = peakDetection;
@@ -223,6 +225,17 @@ TEST(TestVideoSettingsCapabilities, PeakDetectionApplicabilityIgnoresCurrentProc
                 VideoSettingAvailability::AVAILABLE);
     }
   }
+}
+
+TEST(TestVideoSettingsCapabilities, PeakDetectionRequiresStableEligibility)
+{
+  auto info = Current(VideoSourceClassification::HDR10);
+  info.colorPolicy.desiredOutput.mode = VideoOutputMode::HDR_PQ;
+  info.rendererCapabilities.colorCapabilities->peakDetection = true;
+  info.colorPolicy.peakDetectionEligible = false;
+
+  EXPECT_EQ(ResolveVideoSettingsCapabilities(info).peakDetection.availability,
+            VideoSettingAvailability::UNAVAILABLE);
 }
 
 TEST(TestVideoSettingsCapabilities, PeakDetectionIgnoresMalformedCodedProvenance)
@@ -253,7 +266,7 @@ TEST(TestVideoSettingsCapabilities, PeakDetectionUnavailableForHdr10WithoutGpuCa
             VideoSettingAvailability::UNAVAILABLE);
 }
 
-TEST(TestVideoSettingsCapabilities, PeakDetectionUnavailableWhenExecutionIsNotQualified)
+TEST(TestVideoSettingsCapabilities, PeakDetectionRemainsAvailableWhenExecutionIsDirect)
 {
   auto info = Current(VideoSourceClassification::HDR10);
   info.colorPolicy.desiredOutput.mode = VideoOutputMode::HDR_PQ;
@@ -261,7 +274,7 @@ TEST(TestVideoSettingsCapabilities, PeakDetectionUnavailableWhenExecutionIsNotQu
   info.colorPolicy.processing.colorMap.mode = VideoColorMapMode::DISPLAY_PEAK_ADAPTATION;
   info.rendererCapabilities.colorCapabilities->peakDetection = true;
   EXPECT_EQ(ResolveVideoSettingsCapabilities(info).peakDetection.availability,
-            VideoSettingAvailability::UNAVAILABLE);
+            VideoSettingAvailability::AVAILABLE);
 }
 
 TEST(TestVideoSettingsCapabilities, PeakDetectionHiddenForSdrHdr10PlusHlgAndDolbyVision)

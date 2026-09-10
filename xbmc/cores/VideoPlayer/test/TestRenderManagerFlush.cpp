@@ -2970,6 +2970,7 @@ TEST(TestRenderManagerPresentationInfo, CopiesCurrentTransportAndJoinsPublishedC
   frame.sourceCodedFormat.codec = {
       "av1", KODI::VIDEO::VideoSourceFactAvailability::KNOWN,
       KODI::VIDEO::VideoSourceFactOrigin::CODEC};
+  frame.colorPolicy.peakDetectionEligible = true;
   CTestRenderManagerFlushAccess::SetCurrent(manager, frame);
 
   const auto info = manager.GetVideoPresentationInfo();
@@ -2987,6 +2988,7 @@ TEST(TestRenderManagerPresentationInfo, CopiesCurrentTransportAndJoinsPublishedC
   EXPECT_EQ(info.rendererCapabilities.colorCapabilities->generation,
             publishedColor.renderer.generation);
   EXPECT_TRUE(info.rendererCapabilities.colorCapabilities->pqToneMapping);
+  EXPECT_TRUE(info.colorPolicy.peakDetectionEligible);
 
   CTestRenderManagerFlushAccess::SetActiveRenderMethod(manager, 23);
   const auto updatedInfo = manager.GetVideoPresentationInfo();
