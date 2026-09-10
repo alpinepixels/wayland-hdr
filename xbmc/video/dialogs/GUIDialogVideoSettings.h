@@ -9,8 +9,12 @@
 #pragma once
 
 #include "cores/VideoPlayer/Interface/StreamInfo.h"
+#include "cores/VideoPlayer/VideoPresentationInfo.h"
+#include "cores/VideoPlayer/VideoSettingsCapabilities.h"
 #include "settings/dialogs/GUIDialogSettingsManualBase.h"
 
+#include <bitset>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -52,10 +56,20 @@ protected:
   void InitializeSettings() override;
 
 private:
+  void RefreshVideoSettingsApplicability();
+  void ApplyVideoSettingsApplicability(
+      const KODI::VIDEO::VideoSettingsCapabilities& capabilities);
+  void RefreshVideoSettingOptions(const KODI::VIDEO::VideoPresentationInfo& presentation);
+
   void UpdateContextPlaybackState();
 
   int m_videoStream;
   bool m_viewModeChanged = false;
+  std::optional<std::bitset<static_cast<std::size_t>(VS_INTERLACEMETHOD_MAX)>>
+      m_lastDeinterlaceMethods;
+  std::optional<std::bitset<static_cast<std::size_t>(VS_SCALINGMETHOD_MAX)>>
+      m_lastScalingMethods;
+  std::optional<unsigned int> m_lastSelectableVideoStreamCount;
   bool m_contextHelpVisible = false;
   std::string m_playbackSourceLabel;
   std::string m_contextPlaybackStatus;

@@ -37,6 +37,7 @@
 #include "video/ViewModeSettings.h"
 #include "windowing/WinSystem.h"
 
+#include <array>
 #include <utility>
 
 #define SETTING_VIDEO_VIEW_MODE           "video.viewmode"
@@ -146,6 +147,7 @@ bool CGUIDialogVideoSettings::OnAction(const CAction& action)
 void CGUIDialogVideoSettings::FrameMove()
 {
   CGUIDialogSettingsManualBase::FrameMove();
+  RefreshVideoSettingsApplicability();
   UpdateContextPlaybackState();
 }
 
@@ -269,6 +271,153 @@ void CGUIDialogVideoSettings::UpdateContextPlaybackState()
   }
 }
 
+void CGUIDialogVideoSettings::RefreshVideoSettingsApplicability()
+{
+  const auto appPlayer =
+      CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>();
+  if (!appPlayer)
+    return;
+
+  const auto presentation = appPlayer->GetVideoPresentationInfo();
+  ApplyVideoSettingsApplicability(
+      KODI::VIDEO::ResolveVideoSettingsCapabilities(presentation));
+  RefreshVideoSettingOptions(presentation);
+}
+
+void CGUIDialogVideoSettings::ApplyVideoSettingsApplicability(
+    const KODI::VIDEO::VideoSettingsCapabilities& capabilities)
+{
+  using KODI::VIDEO::VideoSettingAvailability;
+
+  bool changed = false;
+  const auto apply = [&](const char* id,
+                         const KODI::VIDEO::VideoSettingApplicability& applicability)
+  {
+    const auto setting = GetSetting(id);
+    if (!setting)
+      return;
+
+    bool visible = true;
+    bool enabled = false;
+    switch (applicability.availability)
+    {
+      case VideoSettingAvailability::AVAILABLE:
+        enabled = true;
+        break;
+      case VideoSettingAvailability::UNAVAILABLE:
+        break;
+      case VideoSettingAvailability::HIDDEN:
+        visible = false;
+        break;
+      case VideoSettingAvailability::UNKNOWN:
+        break;
+    }
+
+    if (setting->GetVisible() != visible)
+    {
+      setting->SetVisible(visible);
+      changed = true;
+    }
+    if (setting->GetEnabled() != enabled)
+    {
+      setting->SetEnabled(enabled);
+      changed = true;
+    }
+  };
+
+  apply(SETTING_VIDEO_STREAM, capabilities.videoStreamSelection);
+  apply(SETTING_VIDEO_INTERLACEMETHOD, capabilities.deinterlace);
+  apply(SETTING_VIDEO_SCALINGMETHOD, capabilities.scalingMethod);
+  apply(SETTING_VIDEO_VIEW_MODE, capabilities.viewMode);
+  apply(SETTING_VIDEO_ZOOM, capabilities.zoom);
+  apply(SETTING_VIDEO_VERTICAL_SHIFT, capabilities.verticalShift);
+  apply(SETTING_VIDEO_PIXEL_RATIO, capabilities.pixelRatio);
+  apply(SETTING_VIDEO_ORIENTATION, capabilities.orientation);
+  apply(SETTING_VIDEO_NONLIN_STRETCH, capabilities.nonLinearStretch);
+  apply(SETTING_VIDEO_TONEMAP_METHOD, capabilities.toneMapping);
+  apply(SETTING_VIDEO_TONEMAP_PARAM, capabilities.toneMappingParameter);
+  apply(SETTING_VIDEO_PEAK_DETECTION, capabilities.peakDetection);
+  apply(SETTING_VIDEO_STEREOSCOPICMODE, capabilities.stereo);
+  apply(SETTING_VIDEO_STEREOSCOPICINVERT, capabilities.stereoInvert);
+  apply(SETTING_VIDEO_MAKE_DEFAULT, capabilities.saveDefaults);
+  apply(SETTING_VIDEO_CALIBRATION, capabilities.calibration);
+
+  if (changed)
+  {
+    const int focusedId = GetFocusedControlID();
+    const auto focused = GetSettingControl(focusedId);
+    const auto focusedSetting = focused ? focused->GetSetting() : nullptr;
+    const bool focusWasHidden = focusedSetting && !focusedSetting->IsVisible();
+
+    UpdateSettings();
+
+    if (focusWasHidden)
+    {
+      const int focusedIndex = focusedId - CONTROL_SETTINGS_START_CONTROL;
+      int replacement = -1;
+      for (int distance = 1; distance <= static_cast<int>(m_settingControls.size()); ++distance)
+      {
+        const int following = focusedIndex + distance;
+        const int preceding = focusedIndex - distance;
+        if (replacement < 0 && following >= 0 &&
+            following < static_cast<int>(m_settingControls.size()))
+        {
+          const auto setting = m_settingControls[following]->GetSetting();
+          if (setting && setting->IsVisible() && setting->IsEnabled())
+            replacement = CONTROL_SETTINGS_START_CONTROL + following;
+        }
+        if (replacement < 0 && preceding >= 0 &&
+            preceding < static_cast<int>(m_settingControls.size()))
+        {
+          const auto setting = m_settingControls[preceding]->GetSetting();
+          if (setting && setting->IsVisible() && setting->IsEnabled())
+            replacement = CONTROL_SETTINGS_START_CONTROL + preceding;
+        }
+        if (replacement >= 0)
+          break;
+      }
+      if (replacement >= 0)
+      {
+        if (auto* oldControl = GetControl(focusedId))
+          oldControl->SetFocus(false);
+        if (auto* newControl = GetControl(replacement))
+          newControl->SetFocus(true);
+      }
+    }
+  }
+}
+
+void CGUIDialogVideoSettings::RefreshVideoSettingOptions(
+    const KODI::VIDEO::VideoPresentationInfo& presentation)
+{
+  const auto methods = presentation.IsCurrent()
+                           ? presentation.rendererCapabilities.deinterlaceMethods
+                           : std::nullopt;
+  if (methods != m_lastDeinterlaceMethods)
+  {
+    m_lastDeinterlaceMethods = methods;
+    UpdateSettingControl(SETTING_VIDEO_INTERLACEMETHOD);
+  }
+
+  const auto scalingMethods = presentation.IsCurrent()
+                                  ? presentation.rendererCapabilities.scalingMethods
+                                  : std::nullopt;
+  if (scalingMethods != m_lastScalingMethods)
+  {
+    m_lastScalingMethods = scalingMethods;
+    UpdateSettingControl(SETTING_VIDEO_SCALINGMETHOD);
+  }
+
+  const auto streamCount = presentation.IsCurrent()
+                               ? presentation.selectableVideoStreamCount
+                               : std::nullopt;
+  if (streamCount != m_lastSelectableVideoStreamCount)
+  {
+    m_lastSelectableVideoStreamCount = streamCount;
+    UpdateSettingControl(SETTING_VIDEO_STREAM);
+  }
+}
+
 void CGUIDialogVideoSettings::OnSettingChanged(const std::shared_ptr<const CSetting>& setting)
 {
   if (setting == NULL)
@@ -299,6 +448,7 @@ void CGUIDialogVideoSettings::OnSettingChanged(const std::shared_ptr<const CSett
     if (appPlayer->GetVideoStream() != m_videoStream)
     {
       appPlayer->SetVideoStream(m_videoStream); // Set the video stream to the one selected
+      UpdateSettingControl(SETTING_VIDEO_STREAM);
     }
   }
   else if (settingId == SETTING_VIDEO_VIEW_MODE)
@@ -490,6 +640,8 @@ void CGUIDialogVideoSettings::SetupView()
 {
   CGUIDialogSettingsManualBase::SetupView();
 
+  RefreshVideoSettingsApplicability();
+
   m_contextHelpVisible = false;
   m_playbackSourceLabel.clear();
   m_contextPlaybackStatus.clear();
@@ -563,92 +715,102 @@ void CGUIDialogVideoSettings::InitializeSettings()
 
   const CVideoSettings videoSettings = appPlayer->GetVideoSettings();
 
-  TranslatableIntegerSettingOptions entries;
-
-  entries.clear();
-  entries.emplace_back(16039, VS_INTERLACEMETHOD_NONE);
-  entries.emplace_back(16019, VS_INTERLACEMETHOD_AUTO);
-  entries.emplace_back(20131, VS_INTERLACEMETHOD_RENDER_BLEND);
-  entries.emplace_back(20129, VS_INTERLACEMETHOD_RENDER_WEAVE);
-  entries.emplace_back(16021, VS_INTERLACEMETHOD_RENDER_BOB);
-  entries.emplace_back(16020, VS_INTERLACEMETHOD_DEINTERLACE);
-  entries.emplace_back(16036, VS_INTERLACEMETHOD_DEINTERLACE_HALF);
-  entries.emplace_back(16311, VS_INTERLACEMETHOD_VDPAU_TEMPORAL_SPATIAL);
-  entries.emplace_back(16310, VS_INTERLACEMETHOD_VDPAU_TEMPORAL);
-  entries.emplace_back(16325, VS_INTERLACEMETHOD_VDPAU_BOB);
-  entries.emplace_back(16318, VS_INTERLACEMETHOD_VDPAU_TEMPORAL_SPATIAL_HALF);
-  entries.emplace_back(16317, VS_INTERLACEMETHOD_VDPAU_TEMPORAL_HALF);
-  entries.emplace_back(16327, VS_INTERLACEMETHOD_VAAPI_BOB);
-  entries.emplace_back(16328, VS_INTERLACEMETHOD_VAAPI_MADI);
-  entries.emplace_back(16329, VS_INTERLACEMETHOD_VAAPI_MACI);
-  entries.emplace_back(16320, VS_INTERLACEMETHOD_DXVA_AUTO);
-
-  /* remove unsupported methods */
-  for (TranslatableIntegerSettingOptions::iterator it = entries.begin(); it != entries.end(); )
+  const IntegerSettingOptionsFiller deinterlaceOptions =
+      [](const std::shared_ptr<const CSetting>& /*setting*/, IntegerSettingOptions& options,
+         int& /*current*/)
   {
-    if (appPlayer->Supports(static_cast<EINTERLACEMETHOD>(it->value)))
-      ++it;
-    else
-      it = entries.erase(it);
-  }
-
-  if (!entries.empty())
-  {
-    EINTERLACEMETHOD method = videoSettings.m_InterlaceMethod;
-    if (!appPlayer->Supports(method))
+    const auto appPlayer =
+        CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>();
+    if (!appPlayer)
+      return;
+    const auto presentation = appPlayer->GetVideoPresentationInfo();
+    if (!presentation.IsCurrent() || !presentation.rendererCapabilities.deinterlaceMethods)
+      return;
+    constexpr std::array<std::pair<int, EINTERLACEMETHOD>, 16> entries{{
+        {16039, VS_INTERLACEMETHOD_NONE},
+        {16019, VS_INTERLACEMETHOD_AUTO},
+        {20131, VS_INTERLACEMETHOD_RENDER_BLEND},
+        {20129, VS_INTERLACEMETHOD_RENDER_WEAVE},
+        {16021, VS_INTERLACEMETHOD_RENDER_BOB},
+        {16020, VS_INTERLACEMETHOD_DEINTERLACE},
+        {16036, VS_INTERLACEMETHOD_DEINTERLACE_HALF},
+        {16311, VS_INTERLACEMETHOD_VDPAU_TEMPORAL_SPATIAL},
+        {16310, VS_INTERLACEMETHOD_VDPAU_TEMPORAL},
+        {16325, VS_INTERLACEMETHOD_VDPAU_BOB},
+        {16318, VS_INTERLACEMETHOD_VDPAU_TEMPORAL_SPATIAL_HALF},
+        {16317, VS_INTERLACEMETHOD_VDPAU_TEMPORAL_HALF},
+        {16327, VS_INTERLACEMETHOD_VAAPI_BOB},
+        {16328, VS_INTERLACEMETHOD_VAAPI_MADI},
+        {16329, VS_INTERLACEMETHOD_VAAPI_MACI},
+        {16320, VS_INTERLACEMETHOD_DXVA_AUTO}}};
+    for (const auto& entry : entries)
     {
-      method = appPlayer->GetDeinterlacingMethodDefault();
+      const auto method = static_cast<std::size_t>(entry.second);
+      if (method < presentation.rendererCapabilities.deinterlaceMethods->size() &&
+          presentation.rendererCapabilities.deinterlaceMethods->test(method))
+        options.emplace_back(
+            CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(entry.first),
+            static_cast<int>(entry.second));
     }
-    AddSpinner(groupVideo, SETTING_VIDEO_INTERLACEMETHOD, 16038, SettingLevel::Basic, static_cast<int>(method), entries);
-  }
+  };
 
-  entries.clear();
-  entries.emplace_back(16301, VS_SCALINGMETHOD_NEAREST);
-  entries.emplace_back(16302, VS_SCALINGMETHOD_LINEAR);
-  entries.emplace_back(16303, VS_SCALINGMETHOD_CUBIC_B_SPLINE);
-  entries.emplace_back(16314, VS_SCALINGMETHOD_CUBIC_MITCHELL);
-  entries.emplace_back(16321, VS_SCALINGMETHOD_CUBIC_CATMULL);
-  entries.emplace_back(16326, VS_SCALINGMETHOD_CUBIC_0_075);
-  entries.emplace_back(16330, VS_SCALINGMETHOD_CUBIC_0_1);
-  entries.emplace_back(16304, VS_SCALINGMETHOD_LANCZOS2);
-  entries.emplace_back(16323, VS_SCALINGMETHOD_SPLINE36_FAST);
-  entries.emplace_back(16315, VS_SCALINGMETHOD_LANCZOS3_FAST);
-  entries.emplace_back(16322, VS_SCALINGMETHOD_SPLINE36);
-  entries.emplace_back(16305, VS_SCALINGMETHOD_LANCZOS3);
-  entries.emplace_back(16306, VS_SCALINGMETHOD_SINC8);
-  entries.emplace_back(16307, VS_SCALINGMETHOD_BICUBIC_SOFTWARE);
-  entries.emplace_back(16308, VS_SCALINGMETHOD_LANCZOS_SOFTWARE);
-  entries.emplace_back(16309, VS_SCALINGMETHOD_SINC_SOFTWARE);
-  entries.emplace_back(13120, VS_SCALINGMETHOD_VDPAU_HARDWARE);
-  entries.emplace_back(16319, VS_SCALINGMETHOD_DXVA_HARDWARE);
-  entries.emplace_back(16316, VS_SCALINGMETHOD_AUTO);
-
-  /* remove unsupported methods */
-  for(TranslatableIntegerSettingOptions::iterator it = entries.begin(); it != entries.end(); )
+  const IntegerSettingOptionsFiller scalingOptions =
+      [](const std::shared_ptr<const CSetting>& /*setting*/, IntegerSettingOptions& options,
+         int& /*current*/)
   {
-    if (appPlayer->Supports(static_cast<ESCALINGMETHOD>(it->value)))
-      ++it;
-    else
-      it = entries.erase(it);
-  }
+    const auto appPlayer =
+        CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>();
+    if (!appPlayer)
+      return;
+    const auto presentation = appPlayer->GetVideoPresentationInfo();
+    if (!presentation.IsCurrent() || !presentation.rendererCapabilities.scalingMethods)
+      return;
+    constexpr std::array<std::pair<int, ESCALINGMETHOD>, 19> entries{{
+        {16301, VS_SCALINGMETHOD_NEAREST},
+        {16302, VS_SCALINGMETHOD_LINEAR},
+        {16303, VS_SCALINGMETHOD_CUBIC_B_SPLINE},
+        {16314, VS_SCALINGMETHOD_CUBIC_MITCHELL},
+        {16321, VS_SCALINGMETHOD_CUBIC_CATMULL},
+        {16326, VS_SCALINGMETHOD_CUBIC_0_075},
+        {16330, VS_SCALINGMETHOD_CUBIC_0_1},
+        {16304, VS_SCALINGMETHOD_LANCZOS2},
+        {16323, VS_SCALINGMETHOD_SPLINE36_FAST},
+        {16315, VS_SCALINGMETHOD_LANCZOS3_FAST},
+        {16322, VS_SCALINGMETHOD_SPLINE36},
+        {16305, VS_SCALINGMETHOD_LANCZOS3},
+        {16306, VS_SCALINGMETHOD_SINC8},
+        {16307, VS_SCALINGMETHOD_BICUBIC_SOFTWARE},
+        {16308, VS_SCALINGMETHOD_LANCZOS_SOFTWARE},
+        {16309, VS_SCALINGMETHOD_SINC_SOFTWARE},
+        {13120, VS_SCALINGMETHOD_VDPAU_HARDWARE},
+        {16319, VS_SCALINGMETHOD_DXVA_HARDWARE},
+        {16316, VS_SCALINGMETHOD_AUTO}}};
+    for (const auto& entry : entries)
+    {
+      const auto method = static_cast<std::size_t>(entry.second);
+      if (method < presentation.rendererCapabilities.scalingMethods->size() &&
+          presentation.rendererCapabilities.scalingMethods->test(method))
+        options.emplace_back(
+            CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(entry.first),
+            static_cast<int>(entry.second));
+    }
+  };
 
-  AddSpinner(groupVideo, SETTING_VIDEO_SCALINGMETHOD, 16300, SettingLevel::Basic, static_cast<int>(videoSettings.m_ScalingMethod), entries);
+  AddSpinner(groupVideo, SETTING_VIDEO_INTERLACEMETHOD, 16038, SettingLevel::Basic,
+             static_cast<int>(videoSettings.m_InterlaceMethod), deinterlaceOptions);
+  AddSpinner(groupVideo, SETTING_VIDEO_SCALINGMETHOD, 16300, SettingLevel::Basic,
+             static_cast<int>(videoSettings.m_ScalingMethod), scalingOptions);
 
   AddVideoStreams(groupVideoStream, SETTING_VIDEO_STREAM);
 
-  if (appPlayer->Supports(RENDERFEATURE_STRETCH) || appPlayer->Supports(RENDERFEATURE_PIXEL_RATIO))
-  {
-    AddList(groupVideo, SETTING_VIDEO_VIEW_MODE, 629, SettingLevel::Basic, videoSettings.m_ViewMode, CViewModeSettings::ViewModesFiller, 629);
-  }
-  if (appPlayer->Supports(RENDERFEATURE_ZOOM))
-    AddSlider(groupVideo, SETTING_VIDEO_ZOOM, 216, SettingLevel::Basic,
-              videoSettings.m_CustomZoomAmount, "{:2.2f}", 0.5f, 0.01f, 2.0f, 216, usePopup);
-  if (appPlayer->Supports(RENDERFEATURE_VERTICAL_SHIFT))
-    AddSlider(groupVideo, SETTING_VIDEO_VERTICAL_SHIFT, 225, SettingLevel::Basic,
-              videoSettings.m_CustomVerticalShift, "{:2.2f}", -2.0f, 0.01f, 2.0f, 225, usePopup);
-  if (appPlayer->Supports(RENDERFEATURE_PIXEL_RATIO))
-    AddSlider(groupVideo, SETTING_VIDEO_PIXEL_RATIO, 217, SettingLevel::Basic,
-              videoSettings.m_CustomPixelRatio, "{:2.2f}", 0.5f, 0.01f, 2.0f, 217, usePopup);
+  AddList(groupVideo, SETTING_VIDEO_VIEW_MODE, 629, SettingLevel::Basic, videoSettings.m_ViewMode,
+          CViewModeSettings::ViewModesFiller, 629);
+  AddSlider(groupVideo, SETTING_VIDEO_ZOOM, 216, SettingLevel::Basic,
+            videoSettings.m_CustomZoomAmount, "{:2.2f}", 0.5f, 0.01f, 2.0f, 216, usePopup);
+  AddSlider(groupVideo, SETTING_VIDEO_VERTICAL_SHIFT, 225, SettingLevel::Basic,
+            videoSettings.m_CustomVerticalShift, "{:2.2f}", -2.0f, 0.01f, 2.0f, 225, usePopup);
+  AddSlider(groupVideo, SETTING_VIDEO_PIXEL_RATIO, 217, SettingLevel::Basic,
+            videoSettings.m_CustomPixelRatio, "{:2.2f}", 0.5f, 0.01f, 2.0f, 217, usePopup);
 
   AddList(groupVideo, SETTING_VIDEO_ORIENTATION, 21843, SettingLevel::Basic, videoSettings.m_Orientation, CGUIDialogVideoSettings::VideoOrientationFiller, 21843);
 
@@ -666,28 +828,23 @@ void CGUIDialogVideoSettings::InitializeSettings()
   if (appPlayer->Supports(RENDERFEATURE_SHARPNESS))
     AddSlider(groupVideo, SETTING_VIDEO_VDPAU_SHARPNESS, 16313, SettingLevel::Basic,
               videoSettings.m_Sharpness, "{:2.2f}", -1.0f, 0.02f, 1.0f, 16313, usePopup);
-  if (appPlayer->Supports(RENDERFEATURE_NONLINSTRETCH))
-    AddToggle(groupVideo, SETTING_VIDEO_NONLIN_STRETCH, 659, SettingLevel::Basic, videoSettings.m_CustomNonLinStretch);
+  AddToggle(groupVideo, SETTING_VIDEO_NONLIN_STRETCH, 659, SettingLevel::Basic,
+            videoSettings.m_CustomNonLinStretch);
 
   // tone mapping
-  if (appPlayer->Supports(RENDERFEATURE_TONEMAP))
-  {
-    const bool visible = !CServiceBroker::GetWinSystem()->IsHDRDisplaySettingEnabled();
-    entries.clear();
-    entries.emplace_back(36554, VS_TONEMAPMETHOD_OFF);
-    entries.emplace_back(36555, VS_TONEMAPMETHOD_REINHARD);
-    entries.emplace_back(36557, VS_TONEMAPMETHOD_ACES);
-    entries.emplace_back(36558, VS_TONEMAPMETHOD_HABLE);
-
-    AddSpinner(groupVideo, SETTING_VIDEO_TONEMAP_METHOD, 36553, SettingLevel::Basic,
-               videoSettings.m_ToneMapMethod, entries, false, visible);
-    AddSlider(groupVideo, SETTING_VIDEO_TONEMAP_PARAM, 36556, SettingLevel::Basic,
-              videoSettings.m_ToneMapParam, "{:2.2f}", 0.1f, 0.1f, 5.0f, 36556, usePopup, false,
-              visible);
-  }
+  TranslatableIntegerSettingOptions toneMapEntries;
+  toneMapEntries.emplace_back(36554, VS_TONEMAPMETHOD_OFF);
+  toneMapEntries.emplace_back(36555, VS_TONEMAPMETHOD_REINHARD);
+  toneMapEntries.emplace_back(36557, VS_TONEMAPMETHOD_ACES);
+  toneMapEntries.emplace_back(36558, VS_TONEMAPMETHOD_HABLE);
+  AddSpinner(groupVideo, SETTING_VIDEO_TONEMAP_METHOD, 36553, SettingLevel::Basic,
+             videoSettings.m_ToneMapMethod, toneMapEntries);
+  AddSlider(groupVideo, SETTING_VIDEO_TONEMAP_PARAM, 36556, SettingLevel::Basic,
+            videoSettings.m_ToneMapParam, "{:2.2f}", 0.1f, 0.1f, 5.0f, 36556, usePopup);
 
   // HDR source peak detection. The raw preference is always exposed here;
   // source safety and renderer capability remain authoritative in color policy.
+  TranslatableIntegerSettingOptions entries;
   entries.clear();
   entries.emplace_back(16039, VS_PEAKDETECTION_OFF);
   entries.emplace_back(16040, VS_PEAKDETECTION_AUTO);
