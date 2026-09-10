@@ -863,7 +863,6 @@ KODI::VIDEO::VideoPresentationInfo CRenderManager::GetVideoPresentationInfo() co
   std::optional<KODI::VIDEO::VideoRealizedOutputObservation> realizedOutput;
   std::optional<KODI::VIDEO::GuiCompositeParticipantSnapshot> guiComposite;
   uint64_t observedRendererExecutionGeneration{0};
-  std::optional<int> observedActiveRenderMethod;
   PresentationFrame current;
   std::optional<VideoColorPolicySnapshots> publishedColor;
 
@@ -888,7 +887,6 @@ KODI::VIDEO::VideoPresentationInfo CRenderManager::GetVideoPresentationInfo() co
 
     rendererCapabilities = m_publishedRendererCapabilities;
     observedRendererExecutionGeneration = m_rendererExecutionGeneration;
-    observedActiveRenderMethod = m_activeRenderMethod.load();
 
     std::unique_lock presentationLock(m_presentlock);
     current = GetCurrentPresentation();
@@ -1009,7 +1007,6 @@ KODI::VIDEO::VideoPresentationInfo CRenderManager::GetVideoPresentationInfo() co
       rendererCapabilities->rendererExecutionGeneration == observedRendererExecutionGeneration)
   {
     info.rendererCapabilities = *rendererCapabilities;
-    info.rendererCapabilities.activeRenderMethod = observedActiveRenderMethod;
   }
 
   // Colour authority is a separate semantic domain. Join it only when the
@@ -3183,6 +3180,9 @@ bool CRenderManager::Configure()
     colorCapabilities = configuredRenderer->GetColorCapabilities();
     KODI::VIDEO::RendererPresentationCapabilities capabilities;
     capabilities.rendererExecutionGeneration = bind.generation;
+    const int activeRenderMethod = m_activeRenderMethod.load();
+    if (activeRenderMethod != RENDER_METHOD_AUTO)
+      capabilities.activeRenderMethod = activeRenderMethod;
     capabilities.renderFeatures.emplace();
     for (std::size_t index = 0; index < RENDER_FEATURE_CAPABILITY_COUNT; ++index)
     {

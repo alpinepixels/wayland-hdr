@@ -203,6 +203,28 @@ TEST(TestVideoSettingsCapabilities, PeakDetectionAvailableForQualifiedHdr10)
             VideoSettingAvailability::AVAILABLE);
 }
 
+TEST(TestVideoSettingsCapabilities, PeakDetectionApplicabilityIgnoresCurrentProcessingPath)
+{
+  for (const auto peakDetection : {VideoPeakDetectionMode::DISABLED,
+                                   VideoPeakDetectionMode::ENABLED})
+  {
+    for (const auto path : {ProcessingPath::DIRECT, ProcessingPath::COLOR_PROCESSOR,
+                            ProcessingPath::NATIVE_PLATFORM, ProcessingPath::NONE})
+    {
+      auto info = Current(VideoSourceClassification::HDR10);
+      info.colorPolicy.desiredOutput.mode = VideoOutputMode::HDR_PQ;
+      info.colorPolicy.execution = ColorExecutionDisposition::QUALIFIED;
+      info.colorPolicy.processing.path = path;
+      info.colorPolicy.processing.colorMap.mode = VideoColorMapMode::LIBPLACEBO_DEFAULTS;
+      info.colorPolicy.processing.colorMap.peakDetection = peakDetection;
+      info.rendererCapabilities.colorCapabilities->peakDetection = true;
+
+      EXPECT_EQ(ResolveVideoSettingsCapabilities(info).peakDetection.availability,
+                VideoSettingAvailability::AVAILABLE);
+    }
+  }
+}
+
 TEST(TestVideoSettingsCapabilities, PeakDetectionIgnoresMalformedCodedProvenance)
 {
   auto info = Current(VideoSourceClassification::HDR10);

@@ -2491,6 +2491,10 @@ bool CRendererLibplacebo::Configure(const VideoPicture& picture,
   if (!graphReady)
     return false;
 
+  // This concrete renderer has now selected the standalone libplacebo
+  // execution method for this renderer lifetime. Publish that fact through
+  // the existing RenderManager callback before capability collection.
+  ReportRenderMethodChanged(RENDER_METHOD_STANDALONE_LIBPLACEBO);
   return true;
 }
 

@@ -224,10 +224,7 @@ VideoSettingsCapabilities ResolveVideoSettingsCapabilities(
       if (!peakRelevant)
         result.peakDetection = Unavailable(VideoSettingApplicabilityReason::RENDERER_UNSUPPORTED);
       else if (!presentation.rendererCapabilities.colorCapabilities->peakDetection ||
-               presentation.colorPolicy.execution != ColorExecutionDisposition::QUALIFIED ||
-               presentation.colorPolicy.processing.path != ProcessingPath::COLOR_PROCESSOR ||
-               presentation.colorPolicy.processing.colorMap.mode !=
-                   VideoColorMapMode::DISPLAY_PEAK_ADAPTATION)
+               presentation.colorPolicy.execution != ColorExecutionDisposition::QUALIFIED)
         result.peakDetection = Unavailable(VideoSettingApplicabilityReason::RENDERER_UNSUPPORTED);
       else
         result.peakDetection = Available();

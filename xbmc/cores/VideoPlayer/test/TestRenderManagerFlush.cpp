@@ -151,6 +151,8 @@ public:
   bool Configure(const VideoPicture&, float, unsigned int) override
   {
     ++configureCalls;
+    if (configuredRenderMethod)
+      ReportRenderMethodChanged(*configuredRenderMethod);
     return true;
   }
   bool IsConfigured() override { return true; }
@@ -395,6 +397,7 @@ public:
   bool qualifiedExecutionExact{true};
   bool qualifiedExecutionFallback{true};
   KODI::VIDEO::RendererColorCapabilities colorCapabilities;
+  std::optional<int> configuredRenderMethod;
   std::function<void()> colorCapabilitiesObserver;
   std::function<void()> destructionObserver;
   std::deque<RendererReleaseStatus> releaseStatuses;
@@ -454,12 +457,14 @@ public:
 
 size_t g_replacementFactoryCalls;
 CTestSubmissionRenderer* g_replacementCandidate;
+std::optional<int> g_configuredRendererMethod;
 
 CBaseRenderer* CreateReplacementRenderer(CVideoBuffer*)
 {
   ++g_replacementFactoryCalls;
   g_replacementCandidate = new CTestSubmissionRenderer(
       RendererSubmissionStatus::ACCEPTED, RendererSubmissionCapacity::AVAILABLE);
+  g_replacementCandidate->configuredRenderMethod = g_configuredRendererMethod;
   return g_replacementCandidate;
 }
 
@@ -470,6 +475,7 @@ public:
   {
     g_replacementFactoryCalls = 0;
     g_replacementCandidate = nullptr;
+    g_configuredRendererMethod.reset();
     VIDEOPLAYER::CRendererFactory::ClearRenderer();
     VIDEOPLAYER::CRendererFactory::RegisterRenderer("default", CreateReplacementRenderer);
     VIDEOPLAYER::CRendererFactory::RegisterRenderer("standalone-libplacebo",
@@ -480,6 +486,7 @@ public:
   {
     VIDEOPLAYER::CRendererFactory::ClearRenderer();
     g_replacementCandidate = nullptr;
+    g_configuredRendererMethod.reset();
   }
 };
 } // unnamed namespace
@@ -2941,6 +2948,7 @@ TEST(TestRenderManagerPresentationInfo, CopiesCurrentTransportAndJoinsPublishedC
   KODI::VIDEO::RendererPresentationCapabilities capabilities;
   capabilities.rendererExecutionGeneration =
       CTestRenderManagerFlushAccess::RendererExecutionGeneration(manager);
+  capabilities.activeRenderMethod = 17;
   capabilities.scalingMethods.emplace();
   capabilities.scalingMethods->set(VS_SCALINGMETHOD_LINEAR);
   CTestRenderManagerFlushAccess::PublishRendererCapabilities(manager, capabilities);
@@ -2964,8 +2972,6 @@ TEST(TestRenderManagerPresentationInfo, CopiesCurrentTransportAndJoinsPublishedC
       KODI::VIDEO::VideoSourceFactOrigin::CODEC};
   CTestRenderManagerFlushAccess::SetCurrent(manager, frame);
 
-  CTestRenderManagerFlushAccess::SetActiveRenderMethod(manager, 17);
-
   const auto info = manager.GetVideoPresentationInfo();
   EXPECT_TRUE(info.IsCurrent());
   EXPECT_EQ(info.identity.sequence, frame.identity.sequence);
@@ -2985,7 +2991,7 @@ TEST(TestRenderManagerPresentationInfo, CopiesCurrentTransportAndJoinsPublishedC
   CTestRenderManagerFlushAccess::SetActiveRenderMethod(manager, 23);
   const auto updatedInfo = manager.GetVideoPresentationInfo();
   ASSERT_TRUE(updatedInfo.rendererCapabilities.activeRenderMethod.has_value());
-  EXPECT_EQ(*updatedInfo.rendererCapabilities.activeRenderMethod, 23);
+  EXPECT_EQ(*updatedInfo.rendererCapabilities.activeRenderMethod, 17);
   EXPECT_EQ(updatedInfo.rendererCapabilities.rendererExecutionGeneration,
             info.rendererCapabilities.rendererExecutionGeneration);
 
@@ -4147,6 +4153,41 @@ TEST(TestRenderManagerConfigure, MetadataOnlyDifferenceUsesExistingRenderer)
   EXPECT_EQ(renderer.flushCalls, 0);
 
   CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
+}
+
+TEST(TestRenderManagerConfigure, PublishesConfiguredRendererMethodWithExecutionLifetime)
+{
+  CDVDClock clock;
+  CTestRenderMsg renderMsg;
+  CRenderManager manager(clock, &renderMsg);
+  CServiceBroker::GetAppMessenger()->SetProcessThread(std::this_thread::get_id());
+
+  VideoPicture picture;
+  CTestRenderManagerFlushAccess::PrepareRenderThreadConfigurationForTest(
+      manager, picture, 24.0F, 0, 3);
+
+  CScopedReplacementRendererFactory factory;
+  g_configuredRendererMethod = RENDER_METHOD_STANDALONE_LIBPLACEBO;
+
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::RunRenderThreadConfigure(manager));
+  ASSERT_NE(g_replacementCandidate, nullptr);
+
+  const auto executionGeneration =
+      CTestRenderManagerFlushAccess::RendererExecutionGeneration(manager);
+  ASSERT_NE(executionGeneration, 0U);
+
+  auto frame = CTestRenderManagerFlushAccess::MakeFrame(1, 42);
+  CTestRenderManagerFlushAccess::SetCurrent(manager, frame);
+
+  const auto info = manager.GetVideoPresentationInfo();
+  ASSERT_TRUE(info.IsCurrent());
+  ASSERT_EQ(info.rendererCapabilities.rendererExecutionGeneration, executionGeneration);
+  ASSERT_TRUE(info.rendererCapabilities.activeRenderMethod.has_value());
+  EXPECT_EQ(*info.rendererCapabilities.activeRenderMethod,
+            RENDER_METHOD_STANDALONE_LIBPLACEBO);
+
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr));
+  delete g_replacementCandidate;
 }
 
 TEST(TestRenderManagerConfigure, FastPathObservesLifecycleUnderPresentationLock)
