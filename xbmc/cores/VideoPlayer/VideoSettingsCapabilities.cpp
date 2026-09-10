@@ -138,6 +138,7 @@ VideoSettingsCapabilities ResolveVideoSettingsCapabilities(
   }
 
   const bool sourceValid = presentation.source.IsStructurallyValid();
+  const bool colorValid = presentation.source.color.IsStructurallyValid();
   const bool scanValid = presentation.executionScanState.IsScanQualified();
   const auto incomplete =
       Unavailable(VideoSettingApplicabilityReason::PRESENTATION_INFORMATION_INCOMPLETE);
@@ -151,7 +152,7 @@ VideoSettingsCapabilities ResolveVideoSettingsCapabilities(
   else
     result.videoStreamSelection = Available();
 
-  if (!sourceValid)
+  if (!colorValid)
   {
     result.peakDetection = incomplete;
     result.toneMapping = incomplete;
@@ -292,7 +293,7 @@ VideoSettingsCapabilities ResolveVideoSettingsCapabilities(
   result.sharpness = legacy(RENDERFEATURE_SHARPNESS);
 
   const bool toneMapRelevant =
-      sourceValid && IsHdrSource(presentation.source.color.classification) &&
+      colorValid && IsHdrSource(presentation.source.color.classification) &&
       presentation.colorPolicy.processing.toneMap == ToneMapMode::HDR_TO_SDR;
   if (toneMapRelevant)
   {

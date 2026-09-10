@@ -201,6 +201,24 @@ TEST(TestVideoSettingsCapabilities, PeakDetectionAvailableForQualifiedHdr10)
             VideoSettingAvailability::AVAILABLE);
 }
 
+TEST(TestVideoSettingsCapabilities, PeakDetectionIgnoresMalformedCodedProvenance)
+{
+  auto info = Current(VideoSourceClassification::HDR10);
+  info.colorPolicy.desiredOutput.mode = VideoOutputMode::HDR_PQ;
+  info.colorPolicy.execution = ColorExecutionDisposition::QUALIFIED;
+  info.colorPolicy.processing.path = ProcessingPath::COLOR_PROCESSOR;
+  info.colorPolicy.processing.colorMap.mode = VideoColorMapMode::DISPLAY_PEAK_ADAPTATION;
+  info.rendererCapabilities.colorCapabilities->peakDetection = true;
+  info.source.coded.codec = {"hevc", VideoSourceFactAvailability::NOT_OBSERVED,
+                             VideoSourceFactOrigin::CODEC};
+
+  EXPECT_FALSE(info.source.coded.IsStructurallyValid());
+  EXPECT_FALSE(info.source.IsStructurallyValid());
+  EXPECT_TRUE(info.source.color.IsStructurallyValid());
+  EXPECT_EQ(ResolveVideoSettingsCapabilities(info).peakDetection.availability,
+            VideoSettingAvailability::AVAILABLE);
+}
+
 TEST(TestVideoSettingsCapabilities, PeakDetectionUnavailableForHdr10WithoutGpuCapability)
 {
   auto info = Current(VideoSourceClassification::HDR10);
@@ -428,6 +446,25 @@ TEST(TestVideoSettingsCapabilities, ToneMappingAvailableForHdrToSdr)
   info.rendererCapabilities.colorCapabilities->pqToneMapping = true;
   EXPECT_EQ(ResolveVideoSettingsCapabilities(info).toneMapping.availability,
             VideoSettingAvailability::AVAILABLE);
+}
+
+TEST(TestVideoSettingsCapabilities, ToneMappingIgnoresMalformedCodedProvenance)
+{
+  auto info = Current(VideoSourceClassification::HDR10);
+  info.colorPolicy.processing.toneMap = ToneMapMode::HDR_TO_SDR;
+  info.colorPolicy.processing.path = ProcessingPath::COLOR_PROCESSOR;
+  info.colorPolicy.execution = ColorExecutionDisposition::QUALIFIED;
+  info.colorPolicy.processing.colorMap.toneMapMethod = VideoToneMapMethod::REINHARD;
+  info.rendererCapabilities.colorCapabilities->pqToneMapping = true;
+  info.source.coded.codec = {"hevc", VideoSourceFactAvailability::NOT_OBSERVED,
+                             VideoSourceFactOrigin::CODEC};
+
+  EXPECT_FALSE(info.source.coded.IsStructurallyValid());
+  EXPECT_FALSE(info.source.IsStructurallyValid());
+  EXPECT_TRUE(info.source.color.IsStructurallyValid());
+  const auto result = ResolveVideoSettingsCapabilities(info);
+  EXPECT_EQ(result.toneMapping.availability, VideoSettingAvailability::AVAILABLE);
+  EXPECT_EQ(result.toneMappingParameter.availability, VideoSettingAvailability::AVAILABLE);
 }
 
 TEST(TestVideoSettingsCapabilities, ToneMappingUnavailableWithoutExecutablePath)
