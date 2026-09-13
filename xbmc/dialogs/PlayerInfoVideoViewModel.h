@@ -1,0 +1,106 @@
+/*
+ *  Copyright (C) 2026 Team Kodi
+ *  This file is part of Kodi - https://kodi.tv
+ *
+ *  SPDX-License-Identifier: GPL-2.0-or-later
+ *  See LICENSES/README.md for more information.
+ */
+
+#pragma once
+
+#include "dialogs/PlayerInfoVideoSnapshot.h"
+
+#include <string>
+#include <vector>
+
+enum class PlayerInfoVideoSection
+{
+  SOURCE,
+  HDR,
+  STATIC_HDR_METADATA,
+  DECODE,
+  VIDEO_PROCESSING,
+  PRESENTATION,
+  DISPLAY,
+  PLAYBACK,
+};
+
+enum class PlayerInfoVideoField
+{
+  FORMAT,
+  CODEC,
+  PICTURE,
+  COLOUR,
+  STRUCTURE,
+  METADATA,
+  DECODE,
+  CONTAINER,
+  PROFILE,
+  LEVEL,
+  CODED_SIZE,
+  DISPLAY_SIZE,
+  FRAME_RATE,
+  SCAN,
+  ASPECT_RATIO,
+  PIXEL_FORMAT,
+  CHROMA_LOCATION,
+  PRIMARIES,
+  TRANSFER,
+  MATRIX,
+  RANGE,
+  HDR_PROFILE,
+  HDR_LEVEL,
+  BASE_LAYER,
+  ENHANCEMENT_LAYER,
+  RPU,
+  MASTERING_DISPLAY,
+  MASTERING_MAXIMUM,
+  MASTERING_MINIMUM,
+  MAX_CLL,
+  MAX_FALL,
+  WHITE_POINT,
+  DECODED_FORMAT,
+  DECODED_SIZE,
+  SURFACE_DEPTH,
+  IMPORT,
+  RENDERER,
+  PROCESSING,
+  TONE_MAPPING,
+  SCALING,
+  PEAK_DETECTION,
+  TARGET_TRANSFER,
+  TARGET_PRIMARIES,
+  VIDEO_OUTPUT,
+};
+
+enum class PlayerInfoVideoValueState
+{
+  VALUE,
+  PRESENT,
+  ACTIVE,
+  DISABLED,
+  NOT_REQUIRED,
+};
+
+struct PlayerInfoVideoRow
+{
+  PlayerInfoVideoField field;
+  PlayerInfoVideoValueState state{PlayerInfoVideoValueState::VALUE};
+  std::string value;
+};
+
+struct PlayerInfoVideoSectionModel
+{
+  PlayerInfoVideoSection section;
+  std::vector<PlayerInfoVideoRow> rows;
+};
+
+struct PlayerInfoVideoViewModel
+{
+  std::vector<PlayerInfoVideoRow> normalSource;
+  std::vector<PlayerInfoVideoRow> normalOutput;
+  std::vector<PlayerInfoVideoSectionModel> technical;
+};
+
+[[nodiscard]] PlayerInfoVideoViewModel BuildPlayerInfoVideoViewModel(
+    const PlayerInfoVideoSnapshot& snapshot);
