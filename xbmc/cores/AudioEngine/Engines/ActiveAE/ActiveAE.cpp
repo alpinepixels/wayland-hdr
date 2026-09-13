@@ -420,19 +420,8 @@ bool CEngineStats::ObserveAudioPresentationPhysicalReceipt(
     return false;
   }
 
-  // Qualified TrueHD remains exactly physical-rate-linear and therefore
-  // requires no retained variable-ratio history.
   if (receipt.presentation.projection ==
-      AudioPresentationProjection::PHYSICAL_RATE_LINEAR)
-  {
-    if (m_audioPresentationTimeline)
-      m_audioPresentationTimeline->Clear();
-
-    return true;
-  }
-
-  if (receipt.presentation.projection !=
-      AudioPresentationProjection::MEDIA_INTERVAL_LINEAR)
+      AudioPresentationProjection::NONE)
   {
     m_audioPresentationFrontier = {};
 
@@ -440,6 +429,25 @@ bool CEngineStats::ObserveAudioPresentationPhysicalReceipt(
       m_audioPresentationTimeline->Clear();
 
     return false;
+  }
+
+  // PHYSICAL_RATE_LINEAR keeps its existing receipt/generation authority
+  // semantics. Retain the physical timeline only as passive source-lineage
+  // evidence; continuity failure must not reject the physical receipt.
+  if (receipt.presentation.projection ==
+      AudioPresentationProjection::PHYSICAL_RATE_LINEAR)
+  {
+    if (!m_audioPresentationTimeline)
+    {
+      m_audioPresentationTimeline =
+          std::make_shared<
+              PostPhysicalPresentationTimeline>();
+    }
+
+    if (!m_audioPresentationTimeline->Append(receipt))
+      m_audioPresentationTimeline->Clear();
+
+    return true;
   }
 
   if (!receipt.authority)
@@ -620,12 +628,12 @@ bool CEngineStats::PublishAudioPresentationFrontier(
 
       // Publication is permitted only if exact retained physical history
       // already covers the complete CURRENT backend depth.
-      double ignoredHeadPtsMs = 0.0;
+      PresentationHeadProjection ignoredProjection;
 
       if (!m_audioPresentationTimeline
                ->ProjectPresentationHead(
                    physicalDelayMs,
-                   ignoredHeadPtsMs))
+                   ignoredProjection))
       {
         return false;
       }
@@ -648,8 +656,44 @@ bool CEngineStats::PublishAudioPresentationFrontier(
       return false;
   }
 
-  m_audioPresentationFrontier =
+  AudioPresentationFrontier qualifiedFrontier =
       frontier;
+  qualifiedFrontier.sourceSpan = {};
+
+  if (m_audioPresentationTimeline &&
+      !m_audioPresentationTimeline->Empty() &&
+      m_audioPresentationTimeline->StreamId() == frontier.streamId &&
+      m_audioPresentationTimeline->Generation() == frontier.generation &&
+      m_audioPresentationTimeline->TailSequence() == frontier.sequence)
+  {
+    const auto authority =
+        m_audioPresentationTimeline->Authority();
+
+    const bool currentAuthority =
+        authority &&
+        authority->generation.load(
+            std::memory_order_acquire) ==
+            frontier.generation;
+
+    PresentationHeadProjection projection;
+    if (!currentAuthority ||
+        !m_audioPresentationTimeline->ProjectPresentationHead(
+            physicalDelayMs, projection))
+    {
+      if (frontier.projection ==
+          AudioPresentationProjection::MEDIA_INTERVAL_LINEAR)
+      {
+        return false;
+      }
+    }
+    else
+    {
+      qualifiedFrontier.sourceSpan = projection.sourceSpan;
+    }
+  }
+
+  m_audioPresentationFrontier =
+      qualifiedFrontier;
 
   // Never freeze the presentation head at publication.
   //
@@ -705,6 +749,31 @@ bool CEngineStats::GetAudioPresentationFrontier(
           frontier.acceptedEndPtsMs -
           physicalDelayMs;
 
+      frontier.sourceSpan = {};
+
+      if (m_audioPresentationTimeline &&
+          !m_audioPresentationTimeline->Empty() &&
+          m_audioPresentationTimeline->StreamId() == frontier.streamId &&
+          m_audioPresentationTimeline->Generation() == frontier.generation &&
+          m_audioPresentationTimeline->TailSequence() == frontier.sequence)
+      {
+        const auto authority =
+            m_audioPresentationTimeline->Authority();
+
+        if (authority &&
+            authority->generation.load(
+                std::memory_order_acquire) ==
+                frontier.generation)
+        {
+          PresentationHeadProjection projection;
+          if (m_audioPresentationTimeline->ProjectPresentationHead(
+                  physicalDelayMs, projection))
+          {
+            frontier.sourceSpan = projection.sourceSpan;
+          }
+        }
+      }
+
       return true;
     }
 
@@ -742,8 +811,7 @@ bool CEngineStats::GetAudioPresentationFrontier(
         return false;
       }
 
-      double presentationHeadPtsMs =
-          0.0;
+      PresentationHeadProjection projection;
 
       // Walk backward through each retained physical carrier using that
       // carrier's own MEDIA/physical mapping.
@@ -752,13 +820,15 @@ bool CEngineStats::GetAudioPresentationFrontier(
       if (!m_audioPresentationTimeline
                ->ProjectPresentationHead(
                    physicalDelayMs,
-                   presentationHeadPtsMs))
+                   projection))
       {
         return false;
       }
 
       frontier.presentationHeadPtsMs =
-          presentationHeadPtsMs;
+          projection.presentationHeadPtsMs;
+      frontier.sourceSpan =
+          projection.sourceSpan;
 
       return true;
     }

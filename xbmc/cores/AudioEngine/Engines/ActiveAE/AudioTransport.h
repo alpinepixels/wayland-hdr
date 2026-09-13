@@ -80,6 +80,28 @@ enum class AudioPresentationProjection : std::uint8_t
   MEDIA_INTERVAL_LINEAR = 2,
 };
 
+// Immutable source-MEDIA lineage represented by an inclusive ordinal range.
+//
+// Source ordinals are minted only for fresh source MEDIA by one
+// AudioSubmissionAuthority. streamId identifies the stream/authority domain.
+// submissionGeneration records the submission/cutover generation in which
+// this exact interval is admissible; it is not the ordinal uniqueness domain.
+// Transport sequence deliberately remains separate.
+// A default value is absent provenance, not a source identity.
+struct AudioSourceOrdinalSpan
+{
+  std::uint64_t streamId{0};
+  std::uint64_t submissionGeneration{0};
+  std::uint64_t firstOrdinal{0};
+  std::uint64_t lastOrdinal{0};
+
+  bool IsValid() const
+  {
+    return streamId != 0 && submissionGeneration != 0 && firstOrdinal != 0 &&
+           lastOrdinal >= firstOrdinal;
+  }
+};
+
 struct PreparedAudioPresentationProvenance
 {
   bool hasPts{false};
@@ -92,6 +114,11 @@ struct PreparedAudioPresentationProvenance
 
   bool sourceComplete{false};
   bool iecPacked{false};
+
+  // Passive source lineage for the exact source MEDIA contributing to this
+  // carrier. It grants neither transport ownership nor presentation
+  // authority; those remain qualified independently below.
+  AudioSourceOrdinalSpan sourceSpan{};
 
   // A6.6_03A2_PRESENTATION_PROJECTION
   AudioPresentationProjection projection{
@@ -200,6 +227,12 @@ struct PreparedAudioSpan
 
     return true;
   }
+};
+
+struct PresentationHeadProjection
+{
+  double presentationHeadPtsMs{0.0};
+  AudioSourceOrdinalSpan sourceSpan{};
 };
 
 
@@ -439,6 +472,9 @@ struct PostPhysicalPresentationSpan
 
   std::shared_ptr<AudioSubmissionAuthority> authority;
 
+  // Passive source lineage for the physically submitted slice.
+  AudioSourceOrdinalSpan sourceSpan{};
+
   AudioPresentationProjection projection{
       AudioPresentationProjection::NONE};
 
@@ -549,6 +585,9 @@ public:
     span.projection =
         receipt.presentation.projection;
 
+    span.sourceSpan =
+        receipt.presentation.sourceSpan;
+
     span.physicalDurationMs =
         physicalDurationMs;
 
@@ -631,9 +670,9 @@ public:
   // the complete delay by the newest carrier's ratio.
   bool ProjectPresentationHead(
       double physicalDelayMs,
-      double& presentationHeadPtsMs) const
+      PresentationHeadProjection& projection) const
   {
-    presentationHeadPtsMs = 0.0;
+    projection = {};
 
     if (m_spans.empty() ||
         physicalDelayMs < 0.0)
@@ -643,8 +682,10 @@ public:
 
     if (physicalDelayMs == 0.0)
     {
-      presentationHeadPtsMs =
+      projection.presentationHeadPtsMs =
           m_spans.back().mediaEndPtsMs;
+      projection.sourceSpan =
+          m_spans.back().sourceSpan;
 
       return true;
     }
@@ -685,9 +726,11 @@ public:
             physicalInsideSpanMs /
             span.physicalDurationMs;
 
-        presentationHeadPtsMs =
+        projection.presentationHeadPtsMs =
             span.mediaEndPtsMs -
             mediaToRewindMs;
+        projection.sourceSpan =
+            span.sourceSpan;
 
         return true;
       }
@@ -712,11 +755,11 @@ public:
   bool PrunePlayedPrefix(
       double physicalDelayMs)
   {
-    double ignoredPtsMs = 0.0;
+    PresentationHeadProjection ignoredProjection;
 
     if (!ProjectPresentationHead(
             physicalDelayMs,
-            ignoredPtsMs))
+            ignoredProjection))
     {
       return false;
     }

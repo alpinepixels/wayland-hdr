@@ -8528,6 +8528,10 @@ TEST(TestActiveAESinkPassthrough,
   EXPECT_EQ(frontier.streamId, 1U);
   EXPECT_EQ(frontier.generation, 1U);
   EXPECT_EQ(frontier.sequence, 32U);
+  EXPECT_EQ(frontier.sourceSpan.streamId, 1U);
+  EXPECT_EQ(frontier.sourceSpan.submissionGeneration, 1U);
+  EXPECT_EQ(frontier.sourceSpan.firstOrdinal, 1U);
+  EXPECT_EQ(frontier.sourceSpan.lastOrdinal, 30U);
   EXPECT_EQ(
       frontier.projection,
       ActiveAE::AudioPresentationProjection::MEDIA_INTERVAL_LINEAR);
@@ -9436,6 +9440,9 @@ MakeA66PostPhysicalReceipt(
   receipt.presentation.presentationCandidate =
       true;
 
+  receipt.presentation.sourceSpan =
+      {receipt.streamId, receipt.generation, 40, 42};
+
   return receipt;
 }
 
@@ -9450,6 +9457,7 @@ MakeA66StatsFrontierFromReceipt(
   frontier.streamId = receipt.streamId;
   frontier.generation = receipt.generation;
   frontier.sequence = receipt.sequence;
+  frontier.sourceSpan = receipt.presentation.sourceSpan;
 
   frontier.acceptedCarrierFrames =
       receipt.AcceptedCarrierFrames();
@@ -9472,6 +9480,159 @@ MakeA66StatsFrontierFromReceipt(
       receipt.presentation.projection;
 
   return frontier;
+}
+
+TEST(TestActiveAESinkPassthrough,
+     PresentationHeadLineageFollowsOlderPhysicalSpan)
+{
+  auto authority =
+      std::make_shared<ActiveAE::AudioSubmissionAuthority>();
+
+  auto older = MakeA66PostPhysicalReceipt(
+      authority, 0, 480, 1, 0, 480, 480, 48000, 1000.0, 20.0,
+      ActiveAE::AudioPresentationProjection::MEDIA_INTERVAL_LINEAR);
+  older.presentation.sourceSpan = {7, 1, 40, 40};
+
+  auto newer = MakeA66PostPhysicalReceipt(
+      authority, 480, 960, 2, 0, 480, 480, 48000, 1020.0, 20.0,
+      ActiveAE::AudioPresentationProjection::MEDIA_INTERVAL_LINEAR);
+  newer.presentation.sourceSpan = {7, 1, 41, 42};
+
+  ActiveAE::CEngineStats stats;
+  stats.Reset(48000, true);
+  ASSERT_TRUE(stats.ObserveAudioPresentationPhysicalReceipt(older));
+  ASSERT_TRUE(stats.ObserveAudioPresentationPhysicalReceipt(newer));
+
+  auto frontier = MakeA66StatsFrontierFromReceipt(newer, 0.015);
+  ASSERT_TRUE(stats.PublishAudioPresentationFrontier(frontier));
+
+  ActiveAE::CEngineStats::AudioPresentationFrontier result;
+  ASSERT_TRUE(stats.GetAudioPresentationFrontier(result));
+
+  EXPECT_NEAR(result.presentationHeadPtsMs, 1010.0, 0.25);
+  EXPECT_EQ(result.sourceSpan.firstOrdinal, 40U);
+  EXPECT_EQ(result.sourceSpan.lastOrdinal, 40U);
+}
+
+TEST(TestActiveAESinkPassthrough,
+     PresentationHeadLineageUsesNewerSpanAtPhysicalBoundary)
+{
+  auto authority =
+      std::make_shared<ActiveAE::AudioSubmissionAuthority>();
+
+  auto older = MakeA66PostPhysicalReceipt(
+      authority, 0, 480, 1, 0, 480, 480, 48000, 1000.0, 20.0,
+      ActiveAE::AudioPresentationProjection::MEDIA_INTERVAL_LINEAR);
+  older.presentation.sourceSpan = {7, 1, 40, 40};
+
+  auto newer = MakeA66PostPhysicalReceipt(
+      authority, 480, 960, 2, 0, 480, 480, 48000, 1020.0, 20.0,
+      ActiveAE::AudioPresentationProjection::MEDIA_INTERVAL_LINEAR);
+  newer.presentation.sourceSpan = {7, 1, 41, 42};
+
+  ActiveAE::CEngineStats stats;
+  stats.Reset(48000, true);
+  ASSERT_TRUE(stats.ObserveAudioPresentationPhysicalReceipt(older));
+  ASSERT_TRUE(stats.ObserveAudioPresentationPhysicalReceipt(newer));
+
+  auto frontier = MakeA66StatsFrontierFromReceipt(newer, 0.010);
+  ASSERT_TRUE(stats.PublishAudioPresentationFrontier(frontier));
+
+  ActiveAE::CEngineStats::AudioPresentationFrontier result;
+  ASSERT_TRUE(stats.GetAudioPresentationFrontier(result));
+
+  EXPECT_NEAR(result.presentationHeadPtsMs, 1020.0, 0.25);
+  EXPECT_EQ(result.sourceSpan.firstOrdinal, 41U);
+  EXPECT_EQ(result.sourceSpan.lastOrdinal, 42U);
+}
+
+TEST(TestActiveAESinkPassthrough,
+     PhysicalRateHeadLineageFollowsOlderPhysicalSpan)
+{
+  auto authority =
+      std::make_shared<ActiveAE::AudioSubmissionAuthority>();
+
+  auto older = MakeA66PostPhysicalReceipt(
+      authority, 0, 480, 1, 0, 480, 480, 48000, 1000.0, 10.0,
+      ActiveAE::AudioPresentationProjection::PHYSICAL_RATE_LINEAR);
+  older.presentation.sourceSpan = {7, 1, 50, 50};
+
+  auto newer = MakeA66PostPhysicalReceipt(
+      authority, 480, 960, 2, 0, 480, 480, 48000, 1010.0, 10.0,
+      ActiveAE::AudioPresentationProjection::PHYSICAL_RATE_LINEAR);
+  newer.presentation.sourceSpan = {7, 1, 51, 51};
+
+  ActiveAE::CEngineStats stats;
+  stats.Reset(48000, false);
+  ASSERT_TRUE(stats.ObserveAudioPresentationPhysicalReceipt(older));
+  ASSERT_TRUE(stats.ObserveAudioPresentationPhysicalReceipt(newer));
+
+  auto frontier = MakeA66StatsFrontierFromReceipt(newer, 0.015);
+  ASSERT_TRUE(stats.PublishAudioPresentationFrontier(frontier));
+
+  ActiveAE::CEngineStats::AudioPresentationFrontier result;
+  ASSERT_TRUE(stats.GetAudioPresentationFrontier(result));
+
+  EXPECT_NEAR(result.presentationHeadPtsMs, 1005.0, 0.25);
+  EXPECT_EQ(result.sourceSpan.firstOrdinal, 50U);
+  EXPECT_EQ(result.sourceSpan.lastOrdinal, 50U);
+}
+
+TEST(TestActiveAESinkPassthrough,
+     PhysicalRateFrontierRemainsValidWithoutSourceLineage)
+{
+  auto authority =
+      std::make_shared<ActiveAE::AudioSubmissionAuthority>();
+
+  auto receipt = MakeA66PostPhysicalReceipt(
+      authority, 0, 480, 1, 0, 480, 480, 48000, 2000.0, 10.0,
+      ActiveAE::AudioPresentationProjection::PHYSICAL_RATE_LINEAR);
+  receipt.presentation.sourceSpan = {};
+
+  ActiveAE::CEngineStats stats;
+  stats.Reset(48000, false);
+  ASSERT_TRUE(stats.ObserveAudioPresentationPhysicalReceipt(receipt));
+
+  auto frontier = MakeA66StatsFrontierFromReceipt(receipt, 0.005);
+  frontier.sourceSpan = {};
+  ASSERT_TRUE(stats.PublishAudioPresentationFrontier(frontier));
+
+  ActiveAE::CEngineStats::AudioPresentationFrontier result;
+  ASSERT_TRUE(stats.GetAudioPresentationFrontier(result));
+  EXPECT_FALSE(result.sourceSpan.IsValid());
+  EXPECT_NEAR(result.presentationHeadPtsMs, 2005.0, 0.25);
+}
+
+TEST(TestActiveAESinkPassthrough,
+     PreparedPcmPhysicalChunksRetainLogicalCarrierLineage)
+{
+  ActiveAE::PreparedAudioSpan prepared;
+  prepared.epoch = 1;
+  prepared.beginFrame = 0;
+  prepared.endFrame = 960;
+  prepared.streamId = 7;
+  prepared.generation = 1;
+  prepared.sequence = 9001;
+  prepared.submissionClass = 1;
+  prepared.authority =
+      std::make_shared<ActiveAE::AudioSubmissionAuthority>();
+  prepared.carrierOffsetFrames = 0;
+  prepared.totalCarrierFrames = 960;
+  prepared.carrierRate = 48000;
+  prepared.presentation.sourceSpan = {7, 1, 40, 42};
+
+  ActiveAE::PreparedAudioSpanLedger ledger;
+  ASSERT_TRUE(ledger.Append(prepared));
+
+  const auto first = ledger.ReconcilePhysicalCursor(1, 480);
+  ASSERT_EQ(first.size(), 1U);
+  const auto second = ledger.ReconcilePhysicalCursor(1, 960);
+  ASSERT_EQ(second.size(), 1U);
+
+  EXPECT_EQ(first.front().presentation.sourceSpan.firstOrdinal, 40U);
+  EXPECT_EQ(first.front().presentation.sourceSpan.lastOrdinal, 42U);
+  EXPECT_EQ(second.front().presentation.sourceSpan.firstOrdinal, 40U);
+  EXPECT_EQ(second.front().presentation.sourceSpan.lastOrdinal, 42U);
 }
 
 } // namespace
@@ -10150,7 +10311,7 @@ TEST(TestActiveAESinkPassthrough,
       40.0,
       1.0e-9);
 
-  double headPtsMs = 0.0;
+  ActiveAE::PresentationHeadProjection headProjection;
 
   // Physical delay = 30 ms.
   //
@@ -10170,10 +10331,10 @@ TEST(TestActiveAESinkPassthrough,
   ASSERT_TRUE(
       timeline.ProjectPresentationHead(
           30.0,
-          headPtsMs));
+          headProjection));
 
   EXPECT_NEAR(
-      headPtsMs,
+      headProjection.presentationHeadPtsMs,
       1020.0,
       1.0e-9);
 
@@ -10181,7 +10342,7 @@ TEST(TestActiveAESinkPassthrough,
   //
   //     1050 - (30 * 0.5) = 1035
   EXPECT_NE(
-      headPtsMs,
+      headProjection.presentationHeadPtsMs,
       1035.0);
 }
 
@@ -10214,15 +10375,15 @@ TEST(TestActiveAESinkPassthrough,
   ASSERT_TRUE(
       timeline.Append(receipt));
 
-  double headPtsMs = 0.0;
+  ActiveAE::PresentationHeadProjection headProjection;
 
   ASSERT_TRUE(
       timeline.ProjectPresentationHead(
           5.0,
-          headPtsMs));
+          headProjection));
 
   EXPECT_NEAR(
-      headPtsMs,
+      headProjection.presentationHeadPtsMs,
       2015.0,
       1.0e-9);
 }
@@ -10282,7 +10443,7 @@ TEST(TestActiveAESinkPassthrough,
   ASSERT_TRUE(
       timeline.Append(second));
 
-  double headPtsMs = 0.0;
+  ActiveAE::PresentationHeadProjection headProjection;
 
   // Tail is MEDIA 3040.
   //
@@ -10294,10 +10455,10 @@ TEST(TestActiveAESinkPassthrough,
   ASSERT_TRUE(
       timeline.ProjectPresentationHead(
           15.0,
-          headPtsMs));
+          headProjection));
 
   EXPECT_NEAR(
-      headPtsMs,
+      headProjection.presentationHeadPtsMs,
       3010.0,
       1.0e-9);
 }
@@ -10335,15 +10496,16 @@ TEST(TestActiveAESinkPassthrough,
       20.0,
       1.0e-9);
 
-  double headPtsMs = 12345.0;
+  ActiveAE::PresentationHeadProjection headProjection;
+  headProjection.presentationHeadPtsMs = 12345.0;
 
   EXPECT_FALSE(
       timeline.ProjectPresentationHead(
           25.0,
-          headPtsMs));
+          headProjection));
 
   EXPECT_DOUBLE_EQ(
-      headPtsMs,
+      headProjection.presentationHeadPtsMs,
       0.0);
 }
 
@@ -10464,18 +10626,18 @@ TEST(TestActiveAESinkPassthrough,
       timeline.TailSequence(),
       2U);
 
-  double headPtsMs = 0.0;
+  ActiveAE::PresentationHeadProjection headProjection;
 
   ASSERT_TRUE(
       timeline.ProjectPresentationHead(
           10.0,
-          headPtsMs));
+          headProjection));
 
   // B maps 20 ms physical -> 10 ms MEDIA.
   //
   // Tail 6050 - 5 MEDIA = 6045.
   EXPECT_NEAR(
-      headPtsMs,
+      headProjection.presentationHeadPtsMs,
       6045.0,
       1.0e-9);
 }

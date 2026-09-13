@@ -306,6 +306,10 @@ public:
     std::uint64_t generation{0};
     std::uint64_t sequence{0};
 
+    // Source-MEDIA lineage is intentionally independent of the concrete
+    // ActiveAE transport submission sequence above.
+    AudioSourceOrdinalSpan sourceSpan{};
+
     double acceptedEndPtsMs{0.0};
     AEDelayStatus physicalDelay{};
 

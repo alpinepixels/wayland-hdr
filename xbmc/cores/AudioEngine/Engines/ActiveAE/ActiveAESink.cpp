@@ -27,6 +27,36 @@ using namespace AE;
 using namespace ActiveAE;
 using namespace std::chrono_literals;
 
+namespace
+{
+std::optional<AudioSourceOrdinalSpan> GetExactSourceOrdinalSpan(
+    const CSampleBuffer& sample)
+{
+  if (sample.HasExactPcmPresentationInterval())
+  {
+    AudioSourceOrdinalSpan span{sample.pcmPresentationStreamId,
+                                sample.pcmPresentationGeneration,
+                                sample.pcmPresentationFirstSourceOrdinal,
+                                sample.pcmPresentationLastSourceOrdinal};
+    if (span.IsValid())
+      return span;
+  }
+
+  if (sample.audioSubmissionClass == 1 &&
+      sample.audioSubmissionAuthority)
+  {
+    AudioSourceOrdinalSpan span{sample.audioSubmissionStreamId,
+                                sample.audioSubmissionGeneration,
+                                sample.audioSourceOrdinal,
+                                sample.audioSourceOrdinal};
+    if (span.IsValid())
+      return span;
+  }
+
+  return std::nullopt;
+}
+} // unnamed namespace
+
 CActiveAESink::CActiveAESink(CEvent* inMsgEvent)
   : CThread("AESink"),
     m_controlPort("SinkControlPort", inMsgEvent, &m_outMsgEvent),
@@ -2272,6 +2302,9 @@ void CActiveAESink::ReconcilePreparedPhysicalCursor()
     frontier.sequence =
         receipt.sequence;
 
+    frontier.sourceSpan =
+        receipt.presentation.sourceSpan;
+
     // This is the logical realised-carrier prefix crossed physically.
     //
     // Never substitute:
@@ -2675,6 +2708,13 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples)
 
         preparedSpan.presentation.sourceComplete =
             samples->audioPresentationSourceComplete;
+
+        if (const auto sourceSpan =
+                GetExactSourceOrdinalSpan(*samples))
+        {
+          preparedSpan.presentation.sourceSpan =
+              *sourceSpan;
+        }
       }
 
       preparedSpan.presentation.iecPacked =
@@ -3121,6 +3161,12 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples)
 
               frontier.sequence =
                   samples->audioSubmissionSequence;
+
+              if (const auto sourceSpan =
+                      GetExactSourceOrdinalSpan(*samples))
+              {
+                frontier.sourceSpan = *sourceSpan;
+              }
 
               frontier.acceptedCarrierFrames =
                   acceptedTotal;

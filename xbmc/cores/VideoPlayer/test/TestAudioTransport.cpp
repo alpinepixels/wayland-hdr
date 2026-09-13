@@ -5,6 +5,7 @@
 
 #include "cores/VideoPlayer/AudioTransport.h"
 #include "cores/VideoPlayer/VideoPlayerAudio.h"
+#include "cores/AudioEngine/Engines/ActiveAE/AudioTransport.h"
 
 #include <gtest/gtest.h>
 
@@ -129,6 +130,23 @@ TEST(TestAudioTransport, RevocationOverridesTransportDisposition)
   EXPECT_EQ(
       result.acceptedFrames,
       256u);
+}
+
+TEST(TestAudioTransport, SourceOrdinalSpanIsIndependentOfTransportSequence)
+{
+  const ActiveAE::AudioSourceOrdinalSpan sourceSpan{7, 3, 40, 42};
+  ASSERT_TRUE(sourceSpan.IsValid());
+  EXPECT_EQ(sourceSpan.firstOrdinal, 40U);
+  EXPECT_EQ(sourceSpan.lastOrdinal, 42U);
+
+  constexpr std::uint64_t transportSequence = 9001;
+  EXPECT_NE(transportSequence, sourceSpan.firstOrdinal);
+}
+
+TEST(TestAudioTransport, SourceOrdinalSpanRejectsZeroStreamDomain)
+{
+  const ActiveAE::AudioSourceOrdinalSpan invalid{0, 3, 40, 42};
+  EXPECT_FALSE(invalid.IsValid());
 }
 
 TEST(TestAudioTransport, VideoPlayerSchedulesBackpressureSeparatelyFromProgress)
