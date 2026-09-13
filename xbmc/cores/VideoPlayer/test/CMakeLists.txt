@@ -22,6 +22,7 @@ set(SOURCES TestAudioFrameAdmission.cpp
             TestPresentationScheduler.cpp
             TestPresentationCadenceTrace.cpp
             TestPresentationTimingSnapshot.cpp
+            TestPlayerInfoVideoSnapshot.cpp
             TestVideoPresentationInfo.cpp
             TestRendererCapabilitySnapshot.cpp
             TestGraphicsExecutionContext.cpp

@@ -14,6 +14,7 @@ set(SOURCES GUIDialogBoxBase.cpp
             GUIDialogMediaFilter.cpp
             GUIDialogMediaSource.cpp
             GUIDialogNumeric.cpp
+            PlayerInfoVideoSnapshot.cpp
             GUIDialogOK.cpp
             GUIDialogPlayerControls.cpp
             GUIDialogPlayerProcessInfo.cpp
@@ -45,6 +46,7 @@ set(HEADERS GUIDialogBoxBase.h
             GUIDialogMediaFilter.h
             GUIDialogMediaSource.h
             GUIDialogNumeric.h
+            PlayerInfoVideoSnapshot.h
             GUIDialogOK.h
             GUIDialogPlayerControls.h
             GUIDialogPlayerProcessInfo.h
