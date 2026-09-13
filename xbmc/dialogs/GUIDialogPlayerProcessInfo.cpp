@@ -8,11 +8,16 @@
 
 #include "GUIDialogPlayerProcessInfo.h"
 
+#include "ServiceBroker.h"
+#include "application/ApplicationComponents.h"
+#include "application/ApplicationPlayer.h"
 #include "input/actions/Action.h"
 #include "input/actions/ActionIDs.h"
 
+#include <utility>
+
 CGUIDialogPlayerProcessInfo::CGUIDialogPlayerProcessInfo(void)
-    : CGUIDialog(WINDOW_DIALOG_PLAYER_PROCESS_INFO, "DialogPlayerProcessInfo.xml")
+  : CGUIDialog(WINDOW_DIALOG_PLAYER_PROCESS_INFO, "DialogPlayerProcessInfo.xml")
 {
   m_loadType = KEEP_IN_MEMORY;
 }
@@ -28,11 +33,21 @@ void CGUIDialogPlayerProcessInfo::OnInitWindow()
 void CGUIDialogPlayerProcessInfo::DoProcess(unsigned int currentTime,
                                             CDirtyRegionList& dirtyregions)
 {
+  const auto appPlayer = CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>();
+  RefreshVideoState(appPlayer ? appPlayer->GetVideoPresentationInfo()
+                              : KODI::VIDEO::VideoPresentationInfo{});
   SetInvalid();
   CGUIDialog::DoProcess(currentTime, dirtyregions);
 }
 
-bool CGUIDialogPlayerProcessInfo::OnAction(const CAction &action)
+void CGUIDialogPlayerProcessInfo::RefreshVideoState(KODI::VIDEO::VideoPresentationInfo presentation)
+{
+  PlayerInfoVideoSnapshot snapshot{std::move(presentation)};
+  auto viewModel = BuildPlayerInfoVideoViewModel(snapshot);
+  m_videoRefresh = {std::move(snapshot), std::move(viewModel)};
+}
+
+bool CGUIDialogPlayerProcessInfo::OnAction(const CAction& action)
 {
   if (action.GetID() == ACTION_PLAYER_PROCESS_INFO)
   {
