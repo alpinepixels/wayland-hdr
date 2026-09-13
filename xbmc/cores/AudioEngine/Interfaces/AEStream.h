@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <memory>
 
+#include "cores/AudioEngine/Interfaces/AudioSourceDescriptor.h"
 #include "cores/AudioEngine/Utils/AEAudioFormat.h"
 #include <stdint.h>
 
@@ -83,6 +84,10 @@ public:
     double presentationDurationMs = 0.0;
     unsigned int presentationSourceOffset = 0;
     unsigned int presentationSourceFrames = 0;
+
+    // Immutable source facts for the exact TryAddData operation. ActiveAE
+    // stamps these only when it allocates the corresponding source ordinal.
+    std::shared_ptr<const KODI::AUDIO::AudioSourceDescriptor> sourceDescriptor;
 
     bool hasDownmix = false;
     double centerMixLevel = 1;
@@ -387,4 +392,3 @@ public:
    */
   virtual void RegisterSlave(IAEStream *stream) = 0;
 };
-

@@ -13,6 +13,7 @@
 #include "ServiceBroker.h"
 #include "cores/AudioEngine/Engines/ActiveAE/AudioDiagnostics.h"
 #include "cores/AudioEngine/Interfaces/AE.h"
+#include "cores/AudioEngine/Interfaces/AudioSourceDescriptor.h"
 #include "cores/AudioEngine/Utils/AEUtil.h"
 #include "cores/VideoPlayer/Interface/DemuxPacket.h"
 #include "settings/Settings.h"
@@ -20,6 +21,8 @@
 #include "utils/MathUtils.h"
 #include "utils/log.h"
 
+#include <cstdint>
+#include <memory>
 #include <mutex>
 
 #ifdef TARGET_RASPBERRY_PI
@@ -31,6 +34,40 @@
 #include <math.h>
 
 using namespace std::chrono_literals;
+
+namespace
+{
+std::shared_ptr<const KODI::AUDIO::AudioSourceDescriptor> MakeAudioSourceDescriptor(
+    const CDVDStreamInfo& streamInfo)
+{
+  if (streamInfo.demuxerId < 0 || streamInfo.uniqueId <= 0 ||
+      streamInfo.codec == AV_CODEC_ID_NONE)
+    return {};
+
+  auto descriptor =
+      std::make_shared<KODI::AUDIO::AudioSourceDescriptor>();
+  descriptor->selectedStream = {
+      static_cast<std::int64_t>(streamInfo.demuxerId),
+      static_cast<std::int64_t>(streamInfo.uniqueId)};
+  descriptor->codec =
+      static_cast<std::int32_t>(streamInfo.codec);
+
+  if (streamInfo.profile != AV_PROFILE_UNKNOWN)
+    descriptor->profile = streamInfo.profile;
+  if (streamInfo.channels > 0)
+    descriptor->channels = streamInfo.channels;
+  if (streamInfo.channellayout != 0)
+    descriptor->channelLayout = streamInfo.channellayout;
+  if (streamInfo.samplerate > 0)
+    descriptor->sampleRate = streamInfo.samplerate;
+  if (streamInfo.bitspersample > 0)
+    descriptor->bitDepth = streamInfo.bitspersample;
+  if (streamInfo.bitrate > 0)
+    descriptor->bitrate = streamInfo.bitrate;
+
+  return descriptor;
+}
+} // unnamed namespace
 
 class CDVDMsgAudioCodecChange : public CDVDMsg
 {
@@ -880,7 +917,8 @@ VideoPlayerAudioOutputResult CVideoPlayerAudio::ProcessDecoderOutput(
       m_audioSink.SubmitPackets(
           audioframe,
           outputAdmission,
-          transportWaitState);
+          transportWaitState,
+          MakeAudioSourceDescriptor(m_streaminfo));
 
   /*
    * Close() may publish CLOSED while the lower transport operation is

@@ -8,6 +8,7 @@
 
 #pragma once
 
+#include "cores/AudioEngine/Interfaces/AudioSourceDescriptor.h"
 #include "AudioTransport.h"
 #include "AudioTransportCancellation.h"
 #include "cores/AudioEngine/Interfaces/AEStreamLifecycle.h"
@@ -46,7 +47,8 @@ public:
   AudioTransportResult SubmitPackets(
       const DVDAudioFrame& audioframe,
       const CPlaybackOutputAdmission::Admission& outputAdmission,
-      AudioTransportWaitState* waitState);
+      AudioTransportWaitState* waitState,
+      std::shared_ptr<const KODI::AUDIO::AudioSourceDescriptor> sourceDescriptor = {});
 
   CEvent& GetTransportCancellationEvent() noexcept
   {

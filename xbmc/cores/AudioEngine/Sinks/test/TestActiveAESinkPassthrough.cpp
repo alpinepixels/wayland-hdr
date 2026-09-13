@@ -20,9 +20,12 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <future>
 #include <list>
+#include <memory>
+#include <optional>
 #include <thread>
 
 using namespace AE;
@@ -790,6 +793,25 @@ public:
         std::make_unique<CActiveAEDataProtocol>("stream", &m_inMsgEvent, outputEvent);
   }
 
+  bool PrepareForSourceHandoff(CEvent* outputEvent)
+  {
+    m_inputBuffers = std::make_unique<CActiveAEBufferPool>(m_format);
+    if (!m_inputBuffers->Create(1))
+      return false;
+
+    m_streamPort =
+        std::make_unique<CActiveAEDataProtocol>("stream", &m_inMsgEvent, outputEvent);
+
+    auto* buffer = m_inputBuffers->GetFreeBuffer();
+    if (!buffer)
+      return false;
+
+    m_streamPort->SendInMessage(
+        CActiveAEDataProtocol::STREAMBUFFER, &buffer, sizeof(CSampleBuffer*));
+    IncFreeBuffers();
+    return true;
+  }
+
   std::shared_ptr<AudioSubmissionAuthority> SubmissionAuthorityForTest() const
   {
     return m_audioSubmissionAuthority;
@@ -836,6 +858,37 @@ AEAudioFormat PcmPoolFormat(unsigned int frames, unsigned int sampleRate = 48000
   format.m_frames = frames;
   format.m_frameSize = 8;
   return format;
+}
+
+TEST(TestActiveAESinkPassthrough, SourceDescriptorIsStampedAtFreshOrdinal)
+{
+  CTestActiveAE activeAE;
+  CEvent outputEvent;
+  auto format = PcmPoolFormat(1);
+  CTestSyncStream stream(format, &activeAE);
+  ASSERT_TRUE(stream.PrepareForSourceHandoff(&outputEvent));
+
+  auto descriptor =
+      std::make_shared<const KODI::AUDIO::AudioSourceDescriptor>(
+          KODI::AUDIO::AudioSourceDescriptor{
+              {9, 17}, 1, std::nullopt, 2, std::nullopt, 48000, 32, std::nullopt});
+  IAEStream::ExtData extData;
+  extData.sourceDescriptor = descriptor;
+
+  std::array<float, 2> samples{};
+  const uint8_t* data[] = {
+      reinterpret_cast<const uint8_t*>(samples.data())};
+  const auto result = stream.TryAddData(data, 0, 1, &extData);
+
+  ASSERT_EQ(result.status, IAEStream::DataStatus::ACCEPTED);
+  ASSERT_EQ(result.frames, 1U);
+
+  const auto source =
+      stream.SubmissionAuthorityForTest()->ResolveSource({1, 1, 1, 1});
+  ASSERT_TRUE(source.has_value());
+  EXPECT_EQ(source->coverage.firstOrdinal, 1U);
+  EXPECT_EQ(source->coverage.lastOrdinal, 1U);
+  EXPECT_EQ(source->descriptor, *descriptor);
 }
 
 void AddSinkSamples(CEngineStats& stats, int samples)

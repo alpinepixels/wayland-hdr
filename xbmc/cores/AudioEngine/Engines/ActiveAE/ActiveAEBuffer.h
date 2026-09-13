@@ -10,7 +10,11 @@
 
 #include <atomic>
 #include <cstdint>
+#include <mutex>
+#include <optional>
+#include <vector>
 
+#include "cores/AudioEngine/Engines/ActiveAE/AudioTransport.h"
 #include "cores/AudioEngine/Utils/AEAudioFormat.h"
 #include "cores/AudioEngine/Interfaces/AE.h"
 #include <cmath>
@@ -98,6 +102,65 @@ struct AudioSubmissionAuthority
         1,
         std::memory_order_acq_rel);
   }
+
+  void RecordSourceDescriptor(
+      std::uint64_t streamId,
+      std::uint64_t submissionGeneration,
+      std::uint64_t sourceOrdinal,
+      const KODI::AUDIO::AudioSourceDescriptor& descriptor)
+  {
+    const AudioSourceOrdinalSpan coverage{
+        streamId, submissionGeneration, sourceOrdinal, sourceOrdinal};
+    if (!coverage.IsValid() || !descriptor.IsValid())
+      return;
+
+    std::lock_guard lock(sourceHistoryMutex);
+
+    if (!sourceHistory.empty())
+    {
+      auto& previous = sourceHistory.back();
+      if (previous.descriptor == descriptor &&
+          previous.coverage.streamId == coverage.streamId &&
+          previous.coverage.submissionGeneration ==
+              coverage.submissionGeneration &&
+          previous.coverage.lastOrdinal + 1 == coverage.firstOrdinal)
+      {
+        previous.coverage.lastOrdinal = coverage.lastOrdinal;
+        return;
+      }
+    }
+
+    sourceHistory.push_back({coverage, descriptor});
+  }
+
+  std::optional<QualifiedAudioSource> ResolveSource(
+      const AudioSourceOrdinalSpan& requested) const
+  {
+    if (!requested.IsValid())
+      return std::nullopt;
+
+    std::lock_guard lock(sourceHistoryMutex);
+
+    for (const auto& source : sourceHistory)
+    {
+      if (source.coverage.streamId != requested.streamId ||
+          source.coverage.submissionGeneration !=
+              requested.submissionGeneration ||
+          source.coverage.firstOrdinal > requested.firstOrdinal ||
+          source.coverage.lastOrdinal < requested.lastOrdinal)
+      {
+        continue;
+      }
+
+      return source;
+    }
+
+    return std::nullopt;
+  }
+
+private:
+  mutable std::mutex sourceHistoryMutex;
+  std::vector<QualifiedAudioSource> sourceHistory;
 };
 
 class CSampleBuffer

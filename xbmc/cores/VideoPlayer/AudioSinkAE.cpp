@@ -19,6 +19,7 @@
 #include "utils/log.h"
 
 #include <mutex>
+#include <utility>
 
 extern "C"
 {
@@ -118,7 +119,8 @@ void CAudioSinkAE::Destroy(bool finish)
 AudioTransportResult CAudioSinkAE::SubmitPackets(
     const DVDAudioFrame& audioframe,
     const CPlaybackOutputAdmission::Admission& outputAdmission,
-    AudioTransportWaitState* waitState)
+    AudioTransportWaitState* waitState,
+    std::shared_ptr<const KODI::AUDIO::AudioSourceDescriptor> sourceDescriptor)
 {
   if (waitState)
     waitState->Reset();
@@ -199,6 +201,9 @@ AudioTransportResult CAudioSinkAE::SubmitPackets(
 
   ext.presentationSourceFrames =
       audioframe.nb_frames;
+
+  ext.sourceDescriptor =
+      std::move(sourceDescriptor);
 
   if (audioframe.hasDownmix)
   {

@@ -13,6 +13,8 @@
 #include <memory>
 #include <vector>
 
+#include "cores/AudioEngine/Interfaces/AudioSourceDescriptor.h"
+
 namespace ActiveAE
 {
 
@@ -99,6 +101,17 @@ struct AudioSourceOrdinalSpan
   {
     return streamId != 0 && submissionGeneration != 0 && firstOrdinal != 0 &&
            lastOrdinal >= firstOrdinal;
+  }
+};
+
+struct QualifiedAudioSource
+{
+  AudioSourceOrdinalSpan coverage{};
+  KODI::AUDIO::AudioSourceDescriptor descriptor{};
+
+  bool IsValid() const
+  {
+    return coverage.IsValid() && descriptor.IsValid();
   }
 };
 

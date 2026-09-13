@@ -404,6 +404,15 @@ IAEStream::DataResult CActiveAEStream::AddDataInternal(
               m_audioSubmissionAuthority->AllocateSourceOrdinal();
           m_currentBuffer->audioSubmissionClass = 1; // MEDIA
 
+          if (extData && extData->sourceDescriptor)
+          {
+            m_audioSubmissionAuthority->RecordSourceDescriptor(
+                m_currentBuffer->audioSubmissionStreamId,
+                m_currentBuffer->audioSubmissionGeneration,
+                m_currentBuffer->audioSourceOrdinal,
+                *extData->sourceDescriptor);
+          }
+
           // A6_C1_PRESENTATION_SOURCE_STAMP
           //
           // This source contract belongs to the exact submission handle.
