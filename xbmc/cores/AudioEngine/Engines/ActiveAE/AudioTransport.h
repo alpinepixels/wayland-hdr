@@ -246,6 +246,7 @@ struct PresentationHeadProjection
 {
   double presentationHeadPtsMs{0.0};
   AudioSourceOrdinalSpan sourceSpan{};
+  std::shared_ptr<AudioSubmissionAuthority> sourceAuthority;
 };
 
 
@@ -699,6 +700,8 @@ public:
           m_spans.back().mediaEndPtsMs;
       projection.sourceSpan =
           m_spans.back().sourceSpan;
+      projection.sourceAuthority =
+          m_spans.back().authority;
 
       return true;
     }
@@ -744,6 +747,8 @@ public:
             mediaToRewindMs;
         projection.sourceSpan =
             span.sourceSpan;
+        projection.sourceAuthority =
+            span.authority;
 
         return true;
       }

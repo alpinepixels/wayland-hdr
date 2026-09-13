@@ -309,6 +309,9 @@ public:
     // Source-MEDIA lineage is intentionally independent of the concrete
     // ActiveAE transport submission sequence above.
     AudioSourceOrdinalSpan sourceSpan{};
+    // Exact source-history authority for the same retained head-owning span.
+    // This is a resolution capability, not a second lifetime authority.
+    std::shared_ptr<AudioSubmissionAuthority> sourceAuthority;
 
     double acceptedEndPtsMs{0.0};
     AEDelayStatus physicalDelay{};
@@ -364,6 +367,11 @@ public:
 
   bool GetAudioPresentationFrontier(
       AudioPresentationFrontier& frontier);
+
+  // Resolve source provenance only through the exact authority and span
+  // carried by one current presentation frontier.
+  std::optional<QualifiedAudioSource> ResolvePresentedAudioSource(
+      const AudioPresentationFrontier& frontier) const;
 
   // Retire sink-buffer accounting for a carrier which was destroyed by an
   // out-of-band sink-domain transition. This intentionally does not publish

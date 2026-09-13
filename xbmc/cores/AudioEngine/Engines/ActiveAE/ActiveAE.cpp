@@ -659,6 +659,7 @@ bool CEngineStats::PublishAudioPresentationFrontier(
   AudioPresentationFrontier qualifiedFrontier =
       frontier;
   qualifiedFrontier.sourceSpan = {};
+  qualifiedFrontier.sourceAuthority.reset();
 
   if (m_audioPresentationTimeline &&
       !m_audioPresentationTimeline->Empty() &&
@@ -689,6 +690,7 @@ bool CEngineStats::PublishAudioPresentationFrontier(
     else
     {
       qualifiedFrontier.sourceSpan = projection.sourceSpan;
+      qualifiedFrontier.sourceAuthority = projection.sourceAuthority;
     }
   }
 
@@ -750,6 +752,7 @@ bool CEngineStats::GetAudioPresentationFrontier(
           physicalDelayMs;
 
       frontier.sourceSpan = {};
+      frontier.sourceAuthority.reset();
 
       if (m_audioPresentationTimeline &&
           !m_audioPresentationTimeline->Empty() &&
@@ -770,6 +773,7 @@ bool CEngineStats::GetAudioPresentationFrontier(
                   physicalDelayMs, projection))
           {
             frontier.sourceSpan = projection.sourceSpan;
+            frontier.sourceAuthority = projection.sourceAuthority;
           }
         }
       }
@@ -829,6 +833,8 @@ bool CEngineStats::GetAudioPresentationFrontier(
           projection.presentationHeadPtsMs;
       frontier.sourceSpan =
           projection.sourceSpan;
+      frontier.sourceAuthority =
+          projection.sourceAuthority;
 
       return true;
     }
@@ -837,6 +843,29 @@ bool CEngineStats::GetAudioPresentationFrontier(
     default:
       return false;
   }
+}
+
+std::optional<QualifiedAudioSource>
+CEngineStats::ResolvePresentedAudioSource(
+    const AudioPresentationFrontier& frontier) const
+{
+  if (!frontier.valid ||
+      !frontier.sourceSpan.IsValid() ||
+      !frontier.sourceAuthority ||
+      frontier.sourceSpan.streamId != frontier.streamId ||
+      frontier.sourceSpan.submissionGeneration != frontier.generation ||
+      frontier.sourceAuthority->generation.load(
+          std::memory_order_acquire) != frontier.generation)
+  {
+    return std::nullopt;
+  }
+
+  auto source = frontier.sourceAuthority->ResolveSource(
+      frontier.sourceSpan);
+  if (!source || !source->IsValid())
+    return std::nullopt;
+
+  return source;
 }
 
 void CEngineStats::UpdateSinkDelay(const AEDelayStatus& status, int samples)

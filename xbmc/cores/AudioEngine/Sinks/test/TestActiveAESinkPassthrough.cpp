@@ -9535,6 +9535,27 @@ MakeA66StatsFrontierFromReceipt(
   return frontier;
 }
 
+KODI::AUDIO::AudioSourceDescriptor MakeA66SourceDescriptor(
+    std::int64_t selectedStreamUniqueId,
+    std::int32_t codec)
+{
+  KODI::AUDIO::AudioSourceDescriptor descriptor;
+  descriptor.selectedStream = {3, selectedStreamUniqueId};
+  descriptor.codec = codec;
+  return descriptor;
+}
+
+void RecordA66Source(
+    const std::shared_ptr<ActiveAE::AudioSubmissionAuthority>& authority,
+    std::uint64_t sourceOrdinal,
+    std::int64_t selectedStreamUniqueId,
+    std::int32_t codec)
+{
+  authority->RecordSourceDescriptor(
+      7, 1, sourceOrdinal,
+      MakeA66SourceDescriptor(selectedStreamUniqueId, codec));
+}
+
 TEST(TestActiveAESinkPassthrough,
      PresentationHeadLineageFollowsOlderPhysicalSpan)
 {
@@ -9565,6 +9586,7 @@ TEST(TestActiveAESinkPassthrough,
   EXPECT_NEAR(result.presentationHeadPtsMs, 1010.0, 0.25);
   EXPECT_EQ(result.sourceSpan.firstOrdinal, 40U);
   EXPECT_EQ(result.sourceSpan.lastOrdinal, 40U);
+  EXPECT_EQ(result.sourceAuthority, authority);
 }
 
 TEST(TestActiveAESinkPassthrough,
@@ -9597,6 +9619,7 @@ TEST(TestActiveAESinkPassthrough,
   EXPECT_NEAR(result.presentationHeadPtsMs, 1020.0, 0.25);
   EXPECT_EQ(result.sourceSpan.firstOrdinal, 41U);
   EXPECT_EQ(result.sourceSpan.lastOrdinal, 42U);
+  EXPECT_EQ(result.sourceAuthority, authority);
 }
 
 TEST(TestActiveAESinkPassthrough,
@@ -9629,6 +9652,7 @@ TEST(TestActiveAESinkPassthrough,
   EXPECT_NEAR(result.presentationHeadPtsMs, 1005.0, 0.25);
   EXPECT_EQ(result.sourceSpan.firstOrdinal, 50U);
   EXPECT_EQ(result.sourceSpan.lastOrdinal, 50U);
+  EXPECT_EQ(result.sourceAuthority, authority);
 }
 
 TEST(TestActiveAESinkPassthrough,
@@ -9653,7 +9677,134 @@ TEST(TestActiveAESinkPassthrough,
   ActiveAE::CEngineStats::AudioPresentationFrontier result;
   ASSERT_TRUE(stats.GetAudioPresentationFrontier(result));
   EXPECT_FALSE(result.sourceSpan.IsValid());
+  EXPECT_EQ(result.sourceAuthority, authority);
   EXPECT_NEAR(result.presentationHeadPtsMs, 2005.0, 0.25);
+}
+
+TEST(TestActiveAESinkPassthrough,
+     PresentedAudioSourceResolvesThroughProjectedAuthority)
+{
+  auto authority =
+      std::make_shared<ActiveAE::AudioSubmissionAuthority>();
+  RecordA66Source(authority, 40, 7, 100);
+  RecordA66Source(authority, 41, 8, 101);
+
+  auto older = MakeA66PostPhysicalReceipt(
+      authority, 0, 480, 1, 0, 480, 480, 48000, 1000.0, 20.0,
+      ActiveAE::AudioPresentationProjection::MEDIA_INTERVAL_LINEAR);
+  older.presentation.sourceSpan = {7, 1, 40, 40};
+
+  auto newer = MakeA66PostPhysicalReceipt(
+      authority, 480, 960, 2, 0, 480, 480, 48000, 1020.0, 20.0,
+      ActiveAE::AudioPresentationProjection::MEDIA_INTERVAL_LINEAR);
+  newer.presentation.sourceSpan = {7, 1, 41, 41};
+
+  ActiveAE::CEngineStats stats;
+  stats.Reset(48000, true);
+  ASSERT_TRUE(stats.ObserveAudioPresentationPhysicalReceipt(older));
+  ASSERT_TRUE(stats.ObserveAudioPresentationPhysicalReceipt(newer));
+  ASSERT_TRUE(stats.PublishAudioPresentationFrontier(
+      MakeA66StatsFrontierFromReceipt(newer, 0.015)));
+
+  ActiveAE::CEngineStats::AudioPresentationFrontier frontier;
+  ASSERT_TRUE(stats.GetAudioPresentationFrontier(frontier));
+
+  const auto source = stats.ResolvePresentedAudioSource(frontier);
+  ASSERT_TRUE(source);
+  EXPECT_EQ(source->coverage.streamId, frontier.sourceSpan.streamId);
+  EXPECT_EQ(source->coverage.submissionGeneration,
+            frontier.sourceSpan.submissionGeneration);
+  EXPECT_EQ(source->coverage.firstOrdinal, frontier.sourceSpan.firstOrdinal);
+  EXPECT_EQ(source->coverage.lastOrdinal, frontier.sourceSpan.lastOrdinal);
+  EXPECT_EQ(source->descriptor.codec, 100);
+  EXPECT_EQ(frontier.sourceAuthority, authority);
+
+  auto transportSequenceVariant = frontier;
+  transportSequenceVariant.sequence = 99;
+  const auto sameSource =
+      stats.ResolvePresentedAudioSource(transportSequenceVariant);
+  ASSERT_TRUE(sameSource);
+  EXPECT_EQ(sameSource->descriptor.codec, 100);
+}
+
+TEST(TestActiveAESinkPassthrough,
+     PresentedAudioSourceDoesNotUseNewerAuthority)
+{
+  auto olderAuthority =
+      std::make_shared<ActiveAE::AudioSubmissionAuthority>();
+  auto newerAuthority =
+      std::make_shared<ActiveAE::AudioSubmissionAuthority>();
+  RecordA66Source(olderAuthority, 40, 7, 100);
+  RecordA66Source(newerAuthority, 40, 7, 200);
+
+  auto receipt = MakeA66PostPhysicalReceipt(
+      olderAuthority, 0, 480, 1, 0, 480, 480, 48000, 1000.0, 20.0,
+      ActiveAE::AudioPresentationProjection::PHYSICAL_RATE_LINEAR);
+  receipt.presentation.sourceSpan =
+      {receipt.streamId, receipt.generation, 40, 40};
+
+  ActiveAE::CEngineStats stats;
+  stats.Reset(48000, false);
+  ASSERT_TRUE(stats.ObserveAudioPresentationPhysicalReceipt(receipt));
+  ASSERT_TRUE(stats.PublishAudioPresentationFrontier(
+      MakeA66StatsFrontierFromReceipt(receipt, 0.005)));
+
+  ActiveAE::CEngineStats::AudioPresentationFrontier frontier;
+  ASSERT_TRUE(stats.GetAudioPresentationFrontier(frontier));
+  ASSERT_EQ(frontier.sourceAuthority, olderAuthority);
+
+  const auto source = stats.ResolvePresentedAudioSource(frontier);
+  ASSERT_TRUE(source);
+  EXPECT_EQ(source->descriptor.codec, 100);
+  EXPECT_NE(frontier.sourceAuthority, newerAuthority);
+}
+
+TEST(TestActiveAESinkPassthrough,
+     PresentedAudioSourceFailsWithoutResolvedMetadata)
+{
+  auto authority =
+      std::make_shared<ActiveAE::AudioSubmissionAuthority>();
+  const auto receipt = MakeA66PostPhysicalReceipt(
+      authority, 0, 480, 1, 0, 480, 480, 48000, 1000.0, 20.0,
+      ActiveAE::AudioPresentationProjection::PHYSICAL_RATE_LINEAR);
+
+  ActiveAE::CEngineStats stats;
+  stats.Reset(48000, false);
+  ASSERT_TRUE(stats.ObserveAudioPresentationPhysicalReceipt(receipt));
+  ASSERT_TRUE(stats.PublishAudioPresentationFrontier(
+      MakeA66StatsFrontierFromReceipt(receipt, 0.005)));
+
+  ActiveAE::CEngineStats::AudioPresentationFrontier frontier;
+  ASSERT_TRUE(stats.GetAudioPresentationFrontier(frontier));
+  ASSERT_TRUE(frontier.sourceSpan.IsValid());
+  ASSERT_TRUE(frontier.sourceAuthority);
+  EXPECT_FALSE(stats.ResolvePresentedAudioSource(frontier));
+}
+
+TEST(TestActiveAESinkPassthrough,
+     PresentedAudioSourceFailsAfterAuthorityRevocation)
+{
+  auto authority =
+      std::make_shared<ActiveAE::AudioSubmissionAuthority>();
+  RecordA66Source(authority, 40, 7, 100);
+  auto receipt = MakeA66PostPhysicalReceipt(
+      authority, 0, 480, 1, 0, 480, 480, 48000, 1000.0, 20.0,
+      ActiveAE::AudioPresentationProjection::PHYSICAL_RATE_LINEAR);
+  receipt.presentation.sourceSpan =
+      {receipt.streamId, receipt.generation, 40, 40};
+
+  ActiveAE::CEngineStats stats;
+  stats.Reset(48000, false);
+  ASSERT_TRUE(stats.ObserveAudioPresentationPhysicalReceipt(receipt));
+  ASSERT_TRUE(stats.PublishAudioPresentationFrontier(
+      MakeA66StatsFrontierFromReceipt(receipt, 0.005)));
+
+  ActiveAE::CEngineStats::AudioPresentationFrontier frontier;
+  ASSERT_TRUE(stats.GetAudioPresentationFrontier(frontier));
+  ASSERT_TRUE(stats.ResolvePresentedAudioSource(frontier));
+
+  authority->generation.fetch_add(1, std::memory_order_acq_rel);
+  EXPECT_FALSE(stats.ResolvePresentedAudioSource(frontier));
 }
 
 TEST(TestActiveAESinkPassthrough,
