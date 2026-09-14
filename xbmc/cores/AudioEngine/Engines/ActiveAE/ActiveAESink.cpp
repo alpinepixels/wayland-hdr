@@ -55,6 +55,38 @@ std::optional<AudioSourceOrdinalSpan> GetExactSourceOrdinalSpan(
 
   return std::nullopt;
 }
+
+bool QualifiesExactIecPhysicalRate(
+    bool isMedia,
+    bool iecPacked,
+    bool hasPts,
+    bool sourceComplete,
+    unsigned int sourceOffset,
+    unsigned int sourceFrames,
+    unsigned int ownedFrames,
+    double sourceDurationMs,
+    unsigned int totalFrames,
+    unsigned int carrierRate,
+    std::optional<unsigned int> acceptedFrames = std::nullopt)
+{
+  if (!isMedia || !iecPacked || !hasPts || !sourceComplete || sourceOffset != 0 ||
+      sourceFrames == 0 || ownedFrames != sourceFrames || totalFrames == 0 ||
+      carrierRate == 0 ||
+      (acceptedFrames && (*acceptedFrames == 0 || *acceptedFrames > totalFrames)))
+  {
+    return false;
+  }
+
+  const double carrierDurationMs =
+      static_cast<double>(totalFrames) * 1000.0 /
+      static_cast<double>(carrierRate);
+  const double durationToleranceMs =
+      std::max(sourceDurationMs * 0.01, 0.25);
+
+  return sourceDurationMs > 0.0 &&
+         carrierDurationMs + durationToleranceMs >= sourceDurationMs &&
+         sourceDurationMs + durationToleranceMs >= carrierDurationMs;
+}
 } // unnamed namespace
 
 CActiveAESink::CActiveAESink(CEvent* inMsgEvent)
@@ -2324,7 +2356,7 @@ void CActiveAESink::ReconcilePreparedPhysicalCursor()
     // B2B3 frontier authority is restricted to:
     //
     //   current-generation MEDIA
-    //   exact TrueHD candidate prepared while source/carrier coexisted
+    //   exact IEC physical-rate candidate prepared while source/carrier coexisted
     //   receipt ending at the physical cursor head
     //   valid physical-only delay from that same backend observation
     if (!delayAligned ||
@@ -2421,7 +2453,9 @@ void CActiveAESink::ReconcilePreparedPhysicalCursor()
           "sourcePtsMs={:.6f} sourceDurationMs={:.6f} "
           "acceptedEndPtsMs={:.6f} "
           "physicalDelayMs={:.6f} "
-          "presentationHeadValid={} presentationHeadPtsMs={:.6f}",
+          "presentationHeadValid={} presentationHeadPtsMs={:.6f} "
+          "sourceSpanValid={} sourceFirstOrdinal={} sourceLastOrdinal={} "
+          "sourceAuthority={}",
           frontier.streamId,
           frontier.generation,
           frontier.sequence,
@@ -2438,7 +2472,11 @@ void CActiveAESink::ReconcilePreparedPhysicalCursor()
           presentationHeadValid,
           presentationHeadValid
               ? presentationFrontier.presentationHeadPtsMs
-              : 0.0);
+              : 0.0,
+          receipt.presentation.sourceSpan.IsValid(),
+          receipt.presentation.sourceSpan.firstOrdinal,
+          receipt.presentation.sourceSpan.lastOrdinal,
+          static_cast<bool>(receipt.authority));
     }
   }
 }
@@ -2783,7 +2821,7 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples)
       preparedSpan.carrierRate =
           m_sinkFormat.m_sampleRate;
 
-      // Snapshot immutable TrueHD qualification facts now, while the original
+      // Snapshot immutable IEC qualification facts now, while the original
       // logical sample and realised carrier geometry still coexist.
       //
       // Timing validity is deliberately excluded: physical delay belongs to
@@ -2837,14 +2875,23 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples)
               std::memory_order_acquire) ==
               samples->audioSubmissionGeneration;
 
-      // The realised TrueHD IEC carrier keeps the exact established mapping:
+      const bool exactIecPhysicalRate = QualifiesExactIecPhysicalRate(
+          isMedia,
+          m_needIecPack && pending->iecPacked,
+          samples && samples->audioPresentationHasPts,
+          samples && samples->audioPresentationSourceComplete,
+          samples ? samples->audioPresentationSourceOffset : 0,
+          samples ? samples->audioPresentationSourceFrames : 0,
+          samples ? samples->audioPresentationOwnedFrames : 0,
+          samples ? samples->audioPresentationDurationMs : 0.0,
+          totalFrames,
+          preparedSpan.carrierRate);
+
+      // The realised IEC carrier keeps the exact established mapping:
       // one carrier millisecond represents one MEDIA millisecond.  This is
       // immutable PREPARED provenance, not presentation authority; authority
       // remains deferred until the generation-qualified physical receipt.
-      if (isMedia &&
-          isTrueHD &&
-          m_needIecPack &&
-          pending->iecPacked)
+      if (exactIecPhysicalRate)
       {
         preparedSpan.presentation.projection =
             AudioPresentationProjection::
@@ -2857,57 +2904,8 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples)
                 MEDIA_INTERVAL_LINEAR;
       }
 
-      bool sourceQualified = false;
-      bool durationMatchesCarrier = false;
-
-      if (samples)
-      {
-        sourceQualified =
-            samples->audioPresentationHasPts &&
-            samples->audioPresentationSourceComplete &&
-            samples->audioPresentationSourceOffset == 0 &&
-            samples->audioPresentationSourceFrames > 0 &&
-            samples->audioPresentationOwnedFrames ==
-                samples->audioPresentationSourceFrames;
-
-        if (preparedSpan.carrierRate > 0)
-        {
-          const double carrierDurationMs =
-              static_cast<double>(
-                  totalFrames) *
-              1000.0 /
-              static_cast<double>(
-                  preparedSpan.carrierRate);
-
-          const double sourceDurationMs =
-              samples->audioPresentationDurationMs;
-
-          const double onePercentDuration =
-              sourceDurationMs * 0.01;
-
-          const double durationToleranceMs =
-              onePercentDuration > 0.25
-                  ? onePercentDuration
-                  : 0.25;
-
-          durationMatchesCarrier =
-              sourceDurationMs > 0.0 &&
-              carrierDurationMs +
-                      durationToleranceMs >=
-                  sourceDurationMs &&
-              sourceDurationMs +
-                      durationToleranceMs >=
-                  carrierDurationMs;
-        }
-      }
-
       preparedSpan.presentation.presentationCandidate =
-          (isMedia &&
-           isTrueHD &&
-           m_needIecPack &&
-           pending->iecPacked &&
-           sourceQualified &&
-           durationMatchesCarrier) ||
+          exactIecPhysicalRate ||
           exactRealisedPcm;
 
       if (!m_preparedSpanLedger.Append(
@@ -3124,10 +3122,6 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples)
           const bool isMedia =
               samples->audioSubmissionClass == 1;
 
-          const bool isTrueHD =
-              m_sinkFormat.m_streamInfo.m_type ==
-                  CAEStreamInfo::STREAM_TYPE_TRUEHD;
-
           if (!isMedia)
           {
             m_stats->ObserveAudioPresentationNonMedia();
@@ -3143,8 +3137,7 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples)
                 written,
                 totalFrames);
           }
-          else if (isTrueHD &&
-                   m_needIecPack &&
+          else if (m_needIecPack &&
                    m_sinkFormat.m_sampleRate > 0)
           {
             const unsigned int carrierRate =
@@ -3159,46 +3152,32 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples)
                 acceptedMediaDurationMs,
                 status);
 
-            const double carrierDurationMs =
-                static_cast<double>(totalFrames) *
-                1000.0 /
-                static_cast<double>(carrierRate);
-
             const double sourceDurationMs =
                 samples->audioPresentationDurationMs;
 
-            const double onePercentDuration =
-                sourceDurationMs * 0.01;
-
+            const double carrierDurationMs =
+                static_cast<double>(totalFrames) * 1000.0 /
+                static_cast<double>(carrierRate);
             const double durationToleranceMs =
-                onePercentDuration > 0.25
-                    ? onePercentDuration
-                    : 0.25;
-
+                std::max(sourceDurationMs * 0.01, 0.25);
             const bool durationMatchesCarrier =
                 sourceDurationMs > 0.0 &&
-                carrierDurationMs + durationToleranceMs >=
-                    sourceDurationMs &&
-                sourceDurationMs + durationToleranceMs >=
-                    carrierDurationMs;
-
-            const bool sourceQualified =
-                samples->audioPresentationHasPts &&
-                samples->audioPresentationSourceComplete &&
-                samples->audioPresentationSourceOffset == 0 &&
-                samples->audioPresentationSourceFrames > 0 &&
-                samples->audioPresentationOwnedFrames ==
-                    samples->audioPresentationSourceFrames;
-
-            const bool geometryQualified =
-                totalFrames > 0 &&
-                acceptedTotal > 0 &&
-                acceptedTotal <= totalFrames &&
-                durationMatchesCarrier;
+                carrierDurationMs + durationToleranceMs >= sourceDurationMs &&
+                sourceDurationMs + durationToleranceMs >= carrierDurationMs;
 
             const bool candidateQualified =
-                sourceQualified &&
-                geometryQualified &&
+                QualifiesExactIecPhysicalRate(
+                    isMedia,
+                    m_needIecPack && pending->iecPacked,
+                    samples->audioPresentationHasPts,
+                    samples->audioPresentationSourceComplete,
+                    samples->audioPresentationSourceOffset,
+                    samples->audioPresentationSourceFrames,
+                    samples->audioPresentationOwnedFrames,
+                    sourceDurationMs,
+                    totalFrames,
+                    carrierRate,
+                    acceptedTotal) &&
                 status.IsValid();
 
             if (candidateQualified)
@@ -3242,7 +3221,7 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples)
 
               // Authoritative physical progression:
               //
-              // Never derive TrueHD time from encoded RAW byte count.
+              // Never derive presentation time from encoded RAW byte count.
               // acceptedTotal is the physically accepted IEC carrier prefix.
               frontier.acceptedEndPtsMs =
                   samples->audioPresentationStartPtsMs +
@@ -3255,7 +3234,7 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples)
 
               // A6.6_03A3B2B_SINK_HANDOFF
               //
-              // Existing qualified TrueHD relationship:
+              // Exact IEC physical-rate relationship:
               //
               //     MEDIA ms == PHYSICAL carrier ms
               frontier.projection =

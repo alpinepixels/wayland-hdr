@@ -419,6 +419,38 @@ private:
     std::optional<QualifiedAudioSource> source;
   };
 
+  struct AudioPresentationForensicState
+  {
+    bool frontierValid{false};
+    std::uint64_t streamId{0};
+    std::uint64_t generation{0};
+    AudioPresentationProjection projection{AudioPresentationProjection::NONE};
+    bool sourceSpanValid{false};
+    bool sourceAuthorityPresent{false};
+    std::uint64_t authorityGeneration{0};
+    PresentedAudioSourceResolutionStatus resolution{
+        PresentedAudioSourceResolutionStatus::UNAVAILABLE};
+    bool sourcePresent{false};
+    bool outputRealizationPresent{false};
+    bool outputPresent{false};
+    bool iecPacked{false};
+    bool timelinePresent{false};
+    bool timelineEmpty{true};
+    std::uint64_t timelineStreamId{0};
+    std::uint64_t timelineGeneration{0};
+    bool operator==(const AudioPresentationForensicState&) const = default;
+  };
+
+  struct AudioTimelineAppendForensicState
+  {
+    PostPhysicalPresentationTimeline::AppendFailure failure{
+        PostPhysicalPresentationTimeline::AppendFailure::NONE};
+    bool timelineEmpty{true};
+    std::uint64_t streamId{0};
+    std::uint64_t generation{0};
+    bool operator==(const AudioTimelineAppendForensicState&) const = default;
+  };
+
   // Caller holds m_lock.
   bool GetAudioPresentationFrontierLocked(
       AudioPresentationFrontier& frontier);
@@ -426,6 +458,9 @@ private:
   // Caller holds m_lock.
   PresentedAudioSourceResolution ResolvePresentedAudioSourceLocked(
       const AudioPresentationFrontier& frontier) const;
+
+  std::optional<AudioPresentationForensicState> m_audioPresentationForensicState;
+  std::optional<AudioTimelineAppendForensicState> m_audioTimelineAppendForensicState;
 
   void ClearAudioPresentationPhysicalHistoryLocked();
 

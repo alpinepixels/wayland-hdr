@@ -24784,7 +24784,132 @@ msgctxt "#39212"
 msgid "Do not turn on subtitles that are in the same language as the audio being played. Forced subtitles are not affected."
 msgstr ""
 
-#empty strings from id 39213 to 39899
+#empty strings from id 39239 to 39899
+
+# Player Info normal presentation row: format
+msgctxt "#39213"
+msgid "Format"
+msgstr ""
+
+# Player Info normal presentation row: codec
+msgctxt "#39214"
+msgid "Codec"
+msgstr ""
+
+# Player Info normal presentation row: picture
+msgctxt "#39215"
+msgid "Picture"
+msgstr ""
+
+# Player Info normal presentation row: structure
+msgctxt "#39216"
+msgid "Structure"
+msgstr ""
+
+# Player Info normal presentation row: metadata
+msgctxt "#39217"
+msgid "Metadata"
+msgstr ""
+
+# Player Info normal presentation row: decode
+msgctxt "#39218"
+msgid "Decode"
+msgstr ""
+
+# Player Info normal presentation row: renderer
+msgctxt "#39219"
+msgid "Renderer"
+msgstr ""
+
+# Player Info normal presentation row: processing
+msgctxt "#39220"
+msgid "Processing"
+msgstr ""
+
+# Player Info normal presentation row: tone mapping
+msgctxt "#39221"
+msgid "Tone mapping"
+msgstr ""
+
+# Player Info normal presentation row: video output
+msgctxt "#39222"
+msgid "Video output"
+msgstr ""
+
+# Player Info normal presentation row: scaling
+msgctxt "#39223"
+msgid "Scaling"
+msgstr ""
+
+# Player Info normal presentation row: profile
+msgctxt "#39225"
+msgid "Profile"
+msgstr ""
+
+# Player Info normal presentation row: bit depth
+msgctxt "#39226"
+msgid "Bit depth"
+msgstr ""
+
+# Player Info normal presentation row: route
+msgctxt "#39227"
+msgid "Route"
+msgstr ""
+
+# Player Info normal presentation row: encoded format
+msgctxt "#39228"
+msgid "Encoded format"
+msgstr ""
+
+# Player Info normal presentation row: sink data format
+msgctxt "#39229"
+msgid "Sink data format"
+msgstr ""
+
+# Player Info normal presentation row: sink sample rate
+msgctxt "#39230"
+msgid "Sink sample rate"
+msgstr ""
+
+# Player Info normal presentation row: sink channels
+msgctxt "#39231"
+msgid "Sink channels"
+msgstr ""
+
+# Player Info normal presentation row: sink channel layout
+msgctxt "#39232"
+msgid "Sink channel layout"
+msgstr ""
+
+# Player Info normal presentation row: backend
+msgctxt "#39233"
+msgid "Backend"
+msgstr ""
+
+# Player Info normal presentation row: device
+msgctxt "#39234"
+msgid "Device"
+msgstr ""
+
+# Player Info normal presentation row: channel layout
+msgctxt "#39235"
+msgid "Channel layout"
+msgstr ""
+
+# Player Info normal presentation column: output
+msgctxt "#39236"
+msgid "Output"
+msgstr ""
+
+# Player Info normal presentation state
+msgctxt "#39237"
+msgid "Present"
+msgstr ""
+
+# Player Info normal presentation state
+msgctxt "#39238"
+msgid "Not required"
+msgstr ""
 
 #. List formatting: pattern used to join a list of exactly two items, e.g. "A and B"
 #. STR_LIST_AND_TWO

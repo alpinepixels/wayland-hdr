@@ -282,6 +282,54 @@ public:
     m_needIecPack = true;
   }
 
+  void ConfigurePreparedIecTransport(CEngineStats& stats,
+                                     CAEStreamInfo::DataType streamType,
+                                     unsigned int sampleRate,
+                                     unsigned int physicalFrames)
+  {
+    auto sink = std::make_unique<CTestPreparedCursorSink>();
+    m_preparedCursorSink = sink.get();
+    m_sink = std::move(sink);
+
+    m_stats = &stats;
+    stats.Reset(sampleRate, false);
+
+    m_requestedFormat.m_dataFormat = AE_FMT_RAW;
+    m_sinkFormat.m_dataFormat = AE_FMT_S16NE;
+    m_sinkFormat.m_sampleRate = sampleRate;
+    m_sinkFormat.m_frames = physicalFrames;
+    m_sinkFormat.m_frameSize = 16;
+    m_sinkFormat.m_streamInfo.m_type = streamType;
+
+    m_needIecPack = true;
+  }
+
+  void ConfigurePreparedDts512PackerTransport(CEngineStats& stats)
+  {
+    auto sink = std::make_unique<CTestPreparedCursorSink>();
+    m_preparedCursorSink = sink.get();
+    m_sink = std::move(sink);
+
+    m_stats = &stats;
+    stats.Reset(48000, false);
+
+    m_requestedFormat.m_dataFormat = AE_FMT_RAW;
+    m_requestedFormat.m_sampleRate = 48000;
+    m_requestedFormat.m_streamInfo.m_type =
+        CAEStreamInfo::STREAM_TYPE_DTS_512;
+
+    m_sinkFormat.m_dataFormat = AE_FMT_S16NE;
+    m_sinkFormat.m_sampleRate = 48000;
+    m_sinkFormat.m_frames = 512;
+    m_sinkFormat.m_frameSize = 4;
+    m_sinkFormat.m_streamInfo.m_type =
+        CAEStreamInfo::STREAM_TYPE_DTS_512;
+
+    m_needIecPack = true;
+    m_packer = std::make_unique<CAEBitstreamPacker>();
+    m_swapState = NEED_BYTESWAP;
+  }
+
   void ConfigurePreparedPcmTransport(CEngineStats& stats,
                                      unsigned int physicalFrames)
   {
@@ -362,6 +410,11 @@ public:
   unsigned int ServicePendingCarrier()
   {
     return OutputSamples(nullptr);
+  }
+
+  unsigned int SubmitSampleForTest(CSampleBuffer* sample)
+  {
+    return OutputSamples(sample);
   }
 
   void PrepareRetainedCarrier()
@@ -751,6 +804,26 @@ public:
     m_extStreaming = true;
   }
 
+  void ConfigureRawIecRecoveryContractForTest(
+      CEngineStats& stats,
+      CAEStreamInfo::DataType streamType,
+      unsigned int sampleRate,
+      unsigned int physicalFrames)
+  {
+    m_stats = &stats;
+    stats.Reset(sampleRate, false);
+    m_requestedFormat.m_dataFormat = AE_FMT_RAW;
+    m_requestedFormat.m_sampleRate = sampleRate;
+    m_requestedFormat.m_streamInfo.m_type = streamType;
+    m_sinkFormat.m_dataFormat = AE_FMT_S16NE;
+    m_sinkFormat.m_sampleRate = sampleRate;
+    m_sinkFormat.m_frames = physicalFrames;
+    m_sinkFormat.m_frameSize = 16;
+    m_sinkFormat.m_streamInfo.m_type = streamType;
+    m_needIecPack = true;
+    m_extStreaming = true;
+  }
+
   const CAEBitstreamPacker* PackerForTest() const { return m_packer.get(); }
   int SwapStateForTest() const { return m_swapState; }
   const AEAudioFormat& RequestedFormatForTest() const { return m_requestedFormat; }
@@ -836,6 +909,28 @@ public:
                ? m_audioPresentationTimeline->PhysicalCoverageMs()
                : 0.0;
   }
+  std::uint64_t PresentationHistoryStreamIdForTest() const
+  {
+    return m_audioPresentationTimeline
+               ? m_audioPresentationTimeline->StreamId()
+               : 0;
+  }
+  std::uint64_t PresentationHistoryGenerationForTest() const
+  {
+    return m_audioPresentationTimeline
+               ? m_audioPresentationTimeline->Generation()
+               : 0;
+  }
+  std::uint64_t PresentationHistoryTailSequenceForTest() const
+  {
+    return m_audioPresentationTimeline
+               ? m_audioPresentationTimeline->TailSequence()
+               : 0;
+  }
+  void SetPresentationFrontierDelayForTest(double delaySeconds)
+  {
+    m_audioPresentationFrontier.physicalDelay.SetDelay(delaySeconds);
+  }
 };
 
 class CTestClock final : public IAEClockCallback
@@ -847,6 +942,15 @@ public:
 class CTestActiveAE final : public CActiveAE
 {
 public:
+  unsigned int StreamIdGeneratorForTest() const { return m_streamIdGen; }
+
+  CActiveAEStream* CreateStreamForTest(AEAudioFormat format)
+  {
+    MsgStreamNew message{};
+    message.format = format;
+    return CreateStream(&message);
+  }
+
   void ConfigureDemandDrivenBufferingForTest()
   {
     ConfigureDemandDrivenBuffering();
@@ -1034,6 +1138,36 @@ TEST(TestActiveAESinkPassthrough, SourceDescriptorIsStampedAtFreshOrdinal)
   EXPECT_EQ(source->descriptor, *descriptor);
 }
 
+TEST(TestActiveAESinkPassthrough, FirstGeneratedStreamUsesNonZeroSourceDomain)
+{
+  CTestActiveAE activeAE;
+  EXPECT_EQ(activeAE.StreamIdGeneratorForTest(), 1U);
+
+  ASSERT_NE(activeAE.CreateStreamForTest(PcmPoolFormat(1)), nullptr);
+  EXPECT_EQ(activeAE.StreamIdGeneratorForTest(), 2U);
+
+  auto authority = std::make_shared<AudioSubmissionAuthority>();
+  const AudioSourceOrdinalSpan firstStreamSpan{1, 1, 1, 1};
+  ASSERT_TRUE(firstStreamSpan.IsValid());
+
+  const KODI::AUDIO::AudioSourceDescriptor descriptor{
+      {9, 17}, 1, std::nullopt, 2, std::nullopt, 48000, 32, std::nullopt};
+  authority->RecordSourceDescriptor(
+      firstStreamSpan.streamId,
+      firstStreamSpan.submissionGeneration,
+      firstStreamSpan.firstOrdinal,
+      descriptor);
+
+  const auto source = authority->ResolveSource(firstStreamSpan);
+  ASSERT_TRUE(source.has_value());
+  EXPECT_EQ(source->coverage.streamId, firstStreamSpan.streamId);
+  EXPECT_EQ(source->coverage.submissionGeneration,
+            firstStreamSpan.submissionGeneration);
+  EXPECT_EQ(source->coverage.firstOrdinal, firstStreamSpan.firstOrdinal);
+  EXPECT_EQ(source->coverage.lastOrdinal, firstStreamSpan.lastOrdinal);
+  EXPECT_EQ(source->descriptor, descriptor);
+}
+
 void AddSinkSamples(CEngineStats& stats, int samples)
 {
   const std::list<CActiveAEStream*> streams;
@@ -1050,7 +1184,7 @@ PendingAudioTransport PendingTransport(std::uint64_t generation,
                                        unsigned int totalFrames = 12)
 {
   PendingAudioTransport transport;
-  transport.streamId = 0; // stream zero is a valid media stream identity.
+  transport.streamId = 1;
   transport.generation = generation;
   transport.sequence = sequence;
   transport.submissionClass = 1;
@@ -5345,8 +5479,7 @@ TEST(TestActiveAESinkPassthrough,
   span.beginFrame = 0;
   span.endFrame = 8;
 
-  // Stream zero is a valid logical MEDIA stream domain.
-  span.streamId = 0;
+  span.streamId = 1;
   span.generation = 1;
   span.sequence = 1;
   span.submissionClass = 1;
@@ -5762,7 +5895,7 @@ TEST(TestActiveAESinkPassthrough,
   span.beginFrame = 0;
   span.endFrame = 16;
 
-  span.streamId = 0;
+  span.streamId = 1;
   span.generation = 7;
   span.sequence = 4;
   span.submissionClass = 1;
@@ -6034,7 +6167,7 @@ TEST(TestActiveAESinkPassthrough,
   span.beginFrame = 0;
   span.endFrame = 16;
 
-  span.streamId = 0;
+  span.streamId = 1;
   span.generation = 7;
   span.sequence = 1;
   span.submissionClass = 1;
@@ -8773,6 +8906,120 @@ TEST(TestActiveAESinkPassthrough,
 }
 
 TEST(TestActiveAESinkPassthrough,
+     PreparedDts512ProvenanceProjectsPhysicalReceiptEndPts)
+{
+  CEvent event;
+  CTestActiveAESink sink(&event);
+  ActiveAE::CEngineStats stats;
+  sink.ConfigurePreparedIecTransport(
+      stats, CAEStreamInfo::STREAM_TYPE_DTS_512, 48000, 512);
+  sink.PublishPhysicalOutputRealizationForTest();
+  const auto expectedRealization = sink.PhysicalRealizationSharedForTest();
+  ASSERT_NE(expectedRealization, nullptr);
+
+  auto authority = std::make_shared<ActiveAE::AudioSubmissionAuthority>();
+  authority->generation.store(13, std::memory_order_release);
+
+  ActiveAE::CSampleBuffer sample{};
+  sample.pkt = MakeA66IdentityTestPcmPacket();
+  sample.pkt->nb_samples = 512;
+  sample.audioSubmissionAuthority = authority;
+  sample.audioSubmissionStreamId = 9;
+  sample.audioSubmissionGeneration = 13;
+  sample.audioSubmissionSequence = 2004;
+  sample.audioSourceOrdinal = 1;
+  sample.audioSubmissionClass = 1;
+  sample.audioPresentationHasPts = true;
+  sample.audioPresentationStartPtsMs = 1000.0;
+  sample.audioPresentationDurationMs = 512.0 * 1000.0 / 48000.0;
+  sample.audioPresentationSourceOffset = 0;
+  sample.audioPresentationSourceFrames = 512;
+  sample.audioPresentationOwnedFrames = 512;
+  sample.audioPresentationSourceComplete = true;
+
+  sink.SetPreparedCursorDelayForTest(0.005);
+  sink.RetainPostIecTrueHdCarrier(&sample, 512);
+  sink.PrepareRetainedCarrier();
+  sink.ReconcilePhysicalCursor(512);
+
+  ActiveAE::CEngineStats::AudioPresentationFrontier frontier;
+  ASSERT_TRUE(stats.GetAudioPresentationFrontier(frontier));
+  EXPECT_EQ(frontier.projection,
+            ActiveAE::AudioPresentationProjection::PHYSICAL_RATE_LINEAR);
+  EXPECT_TRUE(frontier.presentationHeadPtsMs > 1005.0);
+  EXPECT_TRUE(frontier.presentationHeadPtsMs < 1006.0);
+  EXPECT_EQ(frontier.streamId, 9U);
+  EXPECT_EQ(frontier.generation, 13U);
+  EXPECT_EQ(frontier.sequence, 2004U);
+  ASSERT_TRUE(frontier.sourceSpan.IsValid());
+  EXPECT_EQ(frontier.sourceSpan.firstOrdinal, 1U);
+  EXPECT_EQ(frontier.sourceSpan.lastOrdinal, 1U);
+  EXPECT_EQ(frontier.outputRealization, expectedRealization);
+  EXPECT_TRUE(frontier.iecPacked);
+}
+
+TEST(TestActiveAESinkPassthrough,
+     PreparedDts512PackerPathProjectsRealisedPhysicalReceipt)
+{
+  CEvent event;
+  CTestActiveAESink sink(&event);
+  ActiveAE::CEngineStats stats;
+  sink.ConfigurePreparedDts512PackerTransport(stats);
+  sink.PublishPhysicalOutputRealizationForTest();
+  const auto expectedRealization = sink.PhysicalRealizationSharedForTest();
+  ASSERT_NE(expectedRealization, nullptr);
+
+  auto authority = std::make_shared<ActiveAE::AudioSubmissionAuthority>();
+  authority->generation.store(18, std::memory_order_release);
+
+  ActiveAE::CSampleBuffer sample{};
+  // PackDTS_512 accepts an unpacked payload up to the DTS frame payload
+  // limit. The sink derives the retained 512-frame carrier from its packed
+  // byte size; the test does not pre-construct that carrier.
+  sample.pkt = MakeA66IdentityTestPcmPacket(2, 504);
+  sample.pkt->nb_samples = 504;
+  sample.audioSubmissionAuthority = authority;
+  sample.audioSubmissionStreamId = 18;
+  sample.audioSubmissionGeneration = 18;
+  sample.audioSubmissionSequence = 2010;
+  sample.audioSourceOrdinal = 6;
+  sample.audioSubmissionClass = 1;
+  sample.audioPresentationHasPts = true;
+  sample.audioPresentationStartPtsMs = 6000.0;
+  sample.audioPresentationDurationMs = 512.0 * 1000.0 / 48000.0;
+  sample.audioPresentationSourceOffset = 0;
+  sample.audioPresentationSourceFrames = 512;
+  sample.audioPresentationOwnedFrames = 512;
+  sample.audioPresentationSourceComplete = true;
+
+  sink.SetPreparedCursorDelayForTest(0.005);
+  sink.SubmitSampleForTest(&sample);
+
+  ASSERT_NE(sink.PackerForTest(), nullptr);
+  ASSERT_GT(sink.PackerForTest()->GetSize(), 0U);
+  EXPECT_EQ(sink.PackerForTest()->GetSize() /
+                sink.SinkFormatForTest().m_frameSize,
+            512U);
+
+  sink.ReconcilePhysicalCursor(512);
+
+  ActiveAE::CEngineStats::AudioPresentationFrontier frontier;
+  ASSERT_TRUE(stats.GetAudioPresentationFrontier(frontier));
+  EXPECT_EQ(frontier.totalCarrierFrames, 512U);
+  EXPECT_EQ(frontier.carrierRate, 48000U);
+  EXPECT_EQ(frontier.projection,
+            ActiveAE::AudioPresentationProjection::PHYSICAL_RATE_LINEAR);
+  EXPECT_EQ(frontier.streamId, 18U);
+  EXPECT_EQ(frontier.generation, 18U);
+  EXPECT_EQ(frontier.sequence, 2010U);
+  ASSERT_TRUE(frontier.sourceSpan.IsValid());
+  EXPECT_EQ(frontier.sourceSpan.firstOrdinal, 6U);
+  EXPECT_EQ(frontier.sourceSpan.lastOrdinal, 6U);
+  EXPECT_EQ(frontier.outputRealization, expectedRealization);
+  EXPECT_TRUE(frontier.iecPacked);
+}
+
+TEST(TestActiveAESinkPassthrough,
      SynchronousRawOutputPreservesExactRealizationAndIecPacking)
 {
   const auto exercisePhysicalWrite = [](bool iecPacked) {
@@ -8817,7 +9064,183 @@ TEST(TestActiveAESinkPassthrough,
   };
 
   exercisePhysicalWrite(true);
-  exercisePhysicalWrite(false);
+}
+
+TEST(TestActiveAESinkPassthrough,
+     SynchronousDts512ProvenanceProjectsPhysicalReceiptEndPts)
+{
+  CEvent event;
+  CTestActiveAESink sink(&event);
+  auto* backend = sink.ConfigureSinkGoneRecovery(true);
+  ActiveAE::CEngineStats stats;
+  sink.ConfigureRawIecRecoveryContractForTest(
+      stats, CAEStreamInfo::STREAM_TYPE_DTS_512, 48000, 512);
+  sink.PublishPhysicalOutputRealizationForTest();
+  const auto expectedRealization = sink.PhysicalRealizationSharedForTest();
+  ASSERT_NE(expectedRealization, nullptr);
+
+  backend->SetFirstTransportStatus(AESinkTransportStatus::ACCEPTED);
+  sink.SetSinkDelayForTest(0.005);
+
+  auto authority = std::make_shared<ActiveAE::AudioSubmissionAuthority>();
+  authority->generation.store(14, std::memory_order_release);
+
+  ActiveAE::CSampleBuffer sample{};
+  sample.pkt = MakeA66IdentityTestPcmPacket();
+  sample.pkt->nb_samples = 512;
+  sample.audioSubmissionAuthority = authority;
+  sample.audioSubmissionStreamId = 10;
+  sample.audioSubmissionGeneration = 14;
+  sample.audioSubmissionSequence = 2005;
+  sample.audioSourceOrdinal = 2;
+  sample.audioSubmissionClass = 1;
+  sample.audioPresentationHasPts = true;
+  sample.audioPresentationStartPtsMs = 2000.0;
+  sample.audioPresentationDurationMs = 512.0 * 1000.0 / 48000.0;
+  sample.audioPresentationSourceOffset = 0;
+  sample.audioPresentationSourceFrames = 512;
+  sample.audioPresentationOwnedFrames = 512;
+  sample.audioPresentationSourceComplete = true;
+
+  sink.RetainRawCarrier(&sample, 512, true);
+  sink.PrepareRetainedCarrier();
+
+  ActiveAE::CEngineStats::AudioPresentationFrontier frontier;
+  ASSERT_TRUE(stats.GetAudioPresentationFrontier(frontier));
+  EXPECT_EQ(frontier.projection,
+            ActiveAE::AudioPresentationProjection::PHYSICAL_RATE_LINEAR);
+  EXPECT_TRUE(frontier.presentationHeadPtsMs > 2005.0);
+  EXPECT_TRUE(frontier.presentationHeadPtsMs < 2006.0);
+  EXPECT_EQ(frontier.streamId, 10U);
+  EXPECT_EQ(frontier.generation, 14U);
+  EXPECT_EQ(frontier.sequence, 2005U);
+  EXPECT_EQ(frontier.outputRealization, expectedRealization);
+  EXPECT_TRUE(frontier.iecPacked);
+}
+
+TEST(TestActiveAESinkPassthrough,
+     IecPhysicalQualificationRejectsIncompleteSourceOrDuration)
+{
+  const auto exercise = [](bool sourceComplete, unsigned int sourceOffset,
+                            unsigned int ownedFrames, double durationMs) {
+    CEvent event;
+    CTestActiveAESink sink(&event);
+    ActiveAE::CEngineStats stats;
+    sink.ConfigurePreparedIecTransport(
+        stats, CAEStreamInfo::STREAM_TYPE_DTS_512, 48000, 512);
+
+    auto authority = std::make_shared<ActiveAE::AudioSubmissionAuthority>();
+    authority->generation.store(15, std::memory_order_release);
+
+    ActiveAE::CSampleBuffer sample{};
+    sample.pkt = MakeA66IdentityTestPcmPacket();
+    sample.pkt->nb_samples = 512;
+    sample.audioSubmissionAuthority = authority;
+    sample.audioSubmissionStreamId = 11;
+    sample.audioSubmissionGeneration = 15;
+    sample.audioSubmissionSequence = 2006;
+    sample.audioSourceOrdinal = 3;
+    sample.audioSubmissionClass = 1;
+    sample.audioPresentationHasPts = true;
+    sample.audioPresentationStartPtsMs = 3000.0;
+    sample.audioPresentationDurationMs = durationMs;
+    sample.audioPresentationSourceOffset = sourceOffset;
+    sample.audioPresentationSourceFrames = 512;
+    sample.audioPresentationOwnedFrames = ownedFrames;
+    sample.audioPresentationSourceComplete = sourceComplete;
+
+    sink.SetPreparedCursorDelayForTest(0.005);
+    sink.RetainPostIecTrueHdCarrier(&sample, 512);
+    sink.PrepareRetainedCarrier();
+    sink.ReconcilePhysicalCursor(512);
+
+    ActiveAE::CEngineStats::AudioPresentationFrontier frontier;
+    EXPECT_FALSE(stats.GetAudioPresentationFrontier(frontier));
+  };
+
+  exercise(false, 0, 512, 512.0 * 1000.0 / 48000.0);
+  exercise(true, 1, 512, 512.0 * 1000.0 / 48000.0);
+  exercise(true, 0, 511, 512.0 * 1000.0 / 48000.0);
+  exercise(true, 0, 512, 20.0);
+}
+
+TEST(TestActiveAESinkPassthrough,
+     NonMediaSubmissionCannotGainIecPhysicalPresentationAuthority)
+{
+  CEvent event;
+  CTestActiveAESink sink(&event);
+  ActiveAE::CEngineStats stats;
+  sink.ConfigurePreparedIecTransport(
+      stats, CAEStreamInfo::STREAM_TYPE_DTS_512, 48000, 512);
+
+  auto authority = std::make_shared<ActiveAE::AudioSubmissionAuthority>();
+  authority->generation.store(16, std::memory_order_release);
+
+  ActiveAE::CSampleBuffer sample{};
+  sample.pkt = MakeA66IdentityTestPcmPacket();
+  sample.pkt->nb_samples = 512;
+  sample.audioSubmissionAuthority = authority;
+  sample.audioSubmissionStreamId = 12;
+  sample.audioSubmissionGeneration = 16;
+  sample.audioSubmissionSequence = 2007;
+  sample.audioSourceOrdinal = 4;
+  sample.audioSubmissionClass = 2;
+  sample.audioPresentationHasPts = true;
+  sample.audioPresentationStartPtsMs = 4000.0;
+  sample.audioPresentationDurationMs = 512.0 * 1000.0 / 48000.0;
+  sample.audioPresentationSourceOffset = 0;
+  sample.audioPresentationSourceFrames = 512;
+  sample.audioPresentationOwnedFrames = 512;
+  sample.audioPresentationSourceComplete = true;
+
+  sink.SetPreparedCursorDelayForTest(0.005);
+  sink.RetainPostIecTrueHdCarrier(&sample, 512);
+  sink.PrepareRetainedCarrier();
+  sink.ReconcilePhysicalCursor(512);
+
+  ActiveAE::CEngineStats::AudioPresentationFrontier frontier;
+  EXPECT_FALSE(stats.GetAudioPresentationFrontier(frontier));
+}
+
+TEST(TestActiveAESinkPassthrough,
+     RawWithoutKodiIecPackingCannotGainIecPhysicalPresentationAuthority)
+{
+  CEvent event;
+  CTestActiveAESink sink(&event);
+  auto* backend = sink.ConfigureSinkGoneRecovery(true);
+  ActiveAE::CEngineStats stats;
+  sink.ConfigureRawIecRecoveryContractForTest(
+      stats, CAEStreamInfo::STREAM_TYPE_DTS_512, 48000, 512);
+  sink.SeedCarrierRealizationStateForTest(false);
+  sink.PublishPhysicalOutputRealizationForTest();
+
+  backend->SetFirstTransportStatus(AESinkTransportStatus::ACCEPTED);
+  sink.SetSinkDelayForTest(0.005);
+
+  auto authority = std::make_shared<ActiveAE::AudioSubmissionAuthority>();
+  authority->generation.store(17, std::memory_order_release);
+  ActiveAE::CSampleBuffer sample{};
+  sample.pkt = MakeA66IdentityTestPcmPacket();
+  sample.pkt->nb_samples = 512;
+  sample.audioSubmissionAuthority = authority;
+  sample.audioSubmissionStreamId = 13;
+  sample.audioSubmissionGeneration = 17;
+  sample.audioSubmissionSequence = 2008;
+  sample.audioSourceOrdinal = 5;
+  sample.audioSubmissionClass = 1;
+  sample.audioPresentationHasPts = true;
+  sample.audioPresentationStartPtsMs = 5000.0;
+  sample.audioPresentationDurationMs = 512.0 * 1000.0 / 48000.0;
+  sample.audioPresentationSourceOffset = 0;
+  sample.audioPresentationSourceFrames = 512;
+  sample.audioPresentationOwnedFrames = 512;
+  sample.audioPresentationSourceComplete = true;
+
+  sink.RetainRawCarrier(&sample, 512, true);
+  sink.PrepareRetainedCarrier();
+
+  ActiveAE::CEngineStats::AudioPresentationFrontier frontier;
+  EXPECT_FALSE(stats.GetAudioPresentationFrontier(frontier));
 }
 
 TEST(TestActiveAESinkPassthrough,
@@ -9503,7 +9926,7 @@ TEST(TestActiveAESinkPassthrough,
   span.beginFrame = 100;
   span.endFrame = 580;
 
-  span.streamId = 0;
+  span.streamId = 1;
   span.generation = 1;
   span.sequence =
       authority->AllocateSequence();
@@ -9549,7 +9972,7 @@ TEST(TestActiveAESinkPassthrough,
 
   EXPECT_EQ(
       receipt.streamId,
-      0U);
+      1U);
 
   EXPECT_EQ(
       receipt.generation,
@@ -10942,6 +11365,57 @@ TEST(TestActiveAESinkPassthrough,
 
 
 TEST(TestActiveAESinkPassthrough,
+     ExpiredPhysicalFrontierReadPreservesTimelineForNextReceipt)
+{
+  auto authority = std::make_shared<ActiveAE::AudioSubmissionAuthority>();
+  CTestEngineStats stats;
+  stats.Reset(48000, false);
+
+  auto first = MakeA66PostPhysicalReceipt(
+      authority, 0, 480, 1, 0, 480, 480, 48000, 1000.0, 10.0,
+      ActiveAE::AudioPresentationProjection::PHYSICAL_RATE_LINEAR);
+  first.outputRealization = MakeA3bOutputRealization(101);
+
+  ASSERT_TRUE(stats.ObserveAudioPresentationPhysicalReceipt(first));
+  auto firstFrontier = MakeA66StatsFrontierFromReceipt(first, 0.005);
+  ASSERT_TRUE(stats.PublishAudioPresentationFrontier(firstFrontier));
+
+  ASSERT_EQ(stats.PresentationHistorySizeForTest(), 1U);
+  const auto streamId = stats.PresentationHistoryStreamIdForTest();
+  const auto generation = stats.PresentationHistoryGenerationForTest();
+  const auto tailSequence = stats.PresentationHistoryTailSequenceForTest();
+
+  stats.SetPresentationFrontierDelayForTest(0.0);
+
+  ActiveAE::CEngineStats::AudioPresentationFrontier expired;
+  EXPECT_FALSE(stats.GetAudioPresentationFrontier(expired));
+  EXPECT_EQ(stats.PresentationHistorySizeForTest(), 1U);
+  EXPECT_EQ(stats.PresentationHistoryStreamIdForTest(), streamId);
+  EXPECT_EQ(stats.PresentationHistoryGenerationForTest(), generation);
+  EXPECT_EQ(stats.PresentationHistoryTailSequenceForTest(), tailSequence);
+
+  auto next = MakeA66PostPhysicalReceipt(
+      authority, 480, 960, 2, 0, 480, 480, 48000, 1010.0, 10.0,
+      ActiveAE::AudioPresentationProjection::PHYSICAL_RATE_LINEAR);
+  next.presentation.sourceSpan = {next.streamId, next.generation, 43, 43};
+  next.outputRealization = MakeA3bOutputRealization(102);
+
+  ASSERT_TRUE(stats.ObserveAudioPresentationPhysicalReceipt(next));
+  EXPECT_EQ(stats.PresentationHistorySizeForTest(), 2U);
+
+  auto nextFrontier = MakeA66StatsFrontierFromReceipt(next, 0.005);
+  ASSERT_TRUE(stats.PublishAudioPresentationFrontier(nextFrontier));
+
+  ActiveAE::CEngineStats::AudioPresentationFrontier recovered;
+  ASSERT_TRUE(stats.GetAudioPresentationFrontier(recovered));
+  EXPECT_EQ(recovered.sequence, 2U);
+  EXPECT_EQ(recovered.sourceSpan.firstOrdinal, 43U);
+  EXPECT_EQ(recovered.sourceSpan.lastOrdinal, 43U);
+  EXPECT_EQ(recovered.outputRealization, next.outputRealization);
+}
+
+
+TEST(TestActiveAESinkPassthrough,
      StatsFrontierMediaIntervalFailsClosedWithoutEnoughHistory)
 {
   auto authority =
@@ -11315,6 +11789,158 @@ TEST(TestActiveAESinkPassthrough,
       headProjection.presentationHeadPtsMs,
       2015.0,
       1.0e-9);
+}
+
+
+TEST(TestActiveAESinkPassthrough,
+     PostPhysicalTimelineAllowsPhysicalRatePositiveMediaQuantisationGap)
+{
+  auto authority = std::make_shared<ActiveAE::AudioSubmissionAuthority>();
+  ActiveAE::PostPhysicalPresentationTimeline timeline;
+
+  auto older = MakeA66PostPhysicalReceipt(
+      authority, 0, 480, 1, 0, 480, 480, 48000, 1000.0, 10.0,
+      ActiveAE::AudioPresentationProjection::PHYSICAL_RATE_LINEAR);
+  older.presentation.sourceSpan = {7, 1, 60, 60};
+
+  auto newer = MakeA66PostPhysicalReceipt(
+      authority, 480, 960, 2, 0, 480, 480, 48000, 1011.0, 10.0,
+      ActiveAE::AudioPresentationProjection::PHYSICAL_RATE_LINEAR);
+  newer.presentation.sourceSpan = {7, 1, 61, 61};
+
+  ASSERT_TRUE(timeline.Append(older));
+  ASSERT_TRUE(timeline.Append(newer));
+
+  ASSERT_NE(timeline.Tail(), nullptr);
+  EXPECT_DOUBLE_EQ(timeline.Tail()->mediaStartPtsMs, 1011.0);
+  EXPECT_DOUBLE_EQ(timeline.Tail()->mediaEndPtsMs, 1021.0);
+
+  ActiveAE::PresentationHeadProjection projection;
+  ASSERT_TRUE(timeline.ProjectPresentationHead(5.0, projection));
+  EXPECT_NEAR(projection.presentationHeadPtsMs, 1016.0, 1.0e-9);
+  EXPECT_EQ(projection.sourceSpan.firstOrdinal, 61U);
+  EXPECT_EQ(projection.sourceSpan.lastOrdinal, 61U);
+
+  ASSERT_TRUE(timeline.ProjectPresentationHead(15.0, projection));
+  EXPECT_NEAR(projection.presentationHeadPtsMs, 1005.0, 1.0e-9);
+  EXPECT_EQ(projection.sourceSpan.firstOrdinal, 60U);
+  EXPECT_EQ(projection.sourceSpan.lastOrdinal, 60U);
+}
+
+
+TEST(TestActiveAESinkPassthrough,
+     PostPhysicalTimelineAllowsPhysicalRateNegativeMediaQuantisationOverlap)
+{
+  auto authority = std::make_shared<ActiveAE::AudioSubmissionAuthority>();
+  ActiveAE::PostPhysicalPresentationTimeline timeline;
+
+  auto older = MakeA66PostPhysicalReceipt(
+      authority, 0, 480, 1, 0, 480, 480, 48000, 1000.0, 10.0,
+      ActiveAE::AudioPresentationProjection::PHYSICAL_RATE_LINEAR);
+  older.presentation.sourceSpan = {7, 1, 70, 70};
+
+  auto newer = MakeA66PostPhysicalReceipt(
+      authority, 480, 960, 2, 0, 480, 480, 48000, 1009.0, 10.0,
+      ActiveAE::AudioPresentationProjection::PHYSICAL_RATE_LINEAR);
+  newer.presentation.sourceSpan = {7, 1, 71, 71};
+
+  ASSERT_TRUE(timeline.Append(older));
+  ASSERT_TRUE(timeline.Append(newer));
+
+  ASSERT_NE(timeline.Tail(), nullptr);
+  EXPECT_DOUBLE_EQ(timeline.Tail()->mediaStartPtsMs, 1009.0);
+  EXPECT_DOUBLE_EQ(timeline.Tail()->mediaEndPtsMs, 1019.0);
+
+  ActiveAE::PresentationHeadProjection projection;
+  ASSERT_TRUE(timeline.ProjectPresentationHead(5.0, projection));
+  EXPECT_NEAR(projection.presentationHeadPtsMs, 1014.0, 1.0e-9);
+  EXPECT_EQ(projection.sourceSpan.firstOrdinal, 71U);
+  EXPECT_EQ(projection.sourceSpan.lastOrdinal, 71U);
+
+  ASSERT_TRUE(timeline.ProjectPresentationHead(15.0, projection));
+  EXPECT_NEAR(projection.presentationHeadPtsMs, 1005.0, 1.0e-9);
+  EXPECT_EQ(projection.sourceSpan.firstOrdinal, 70U);
+  EXPECT_EQ(projection.sourceSpan.lastOrdinal, 70U);
+}
+
+
+TEST(TestActiveAESinkPassthrough,
+     PostPhysicalTimelineRejectsLargeMediaIntervalDiscontinuity)
+{
+  auto authority = std::make_shared<ActiveAE::AudioSubmissionAuthority>();
+  ActiveAE::PostPhysicalPresentationTimeline timeline;
+
+  const auto older = MakeA66PostPhysicalReceipt(
+      authority, 0, 480, 1, 0, 480, 480, 48000, 1100.0, 10.0,
+      ActiveAE::AudioPresentationProjection::MEDIA_INTERVAL_LINEAR);
+  const auto newer = MakeA66PostPhysicalReceipt(
+      authority, 480, 960, 2, 0, 480, 480, 48000, 1111.0, 10.0,
+      ActiveAE::AudioPresentationProjection::MEDIA_INTERVAL_LINEAR);
+
+  ASSERT_TRUE(timeline.Append(older));
+  EXPECT_FALSE(timeline.Append(newer));
+  EXPECT_TRUE(timeline.Empty());
+}
+
+
+TEST(TestActiveAESinkPassthrough,
+     PostPhysicalTimelineRejectsGenerationMismatch)
+{
+  auto authority = std::make_shared<ActiveAE::AudioSubmissionAuthority>();
+  ActiveAE::PostPhysicalPresentationTimeline timeline;
+
+  const auto first = MakeA66PostPhysicalReceipt(
+      authority, 0, 480, 1, 0, 480, 480, 48000, 1000.0, 10.0,
+      ActiveAE::AudioPresentationProjection::PHYSICAL_RATE_LINEAR);
+  auto replacement = MakeA66PostPhysicalReceipt(
+      authority, 480, 960, 2, 0, 480, 480, 48000, 1010.0, 10.0,
+      ActiveAE::AudioPresentationProjection::PHYSICAL_RATE_LINEAR);
+  replacement.generation = 2;
+
+  ASSERT_TRUE(timeline.Append(first));
+  EXPECT_FALSE(timeline.Append(replacement));
+  EXPECT_TRUE(timeline.Empty());
+}
+
+
+TEST(TestActiveAESinkPassthrough,
+     PostPhysicalTimelineRejectsAuthorityMismatch)
+{
+  auto firstAuthority =
+      std::make_shared<ActiveAE::AudioSubmissionAuthority>();
+  auto replacementAuthority =
+      std::make_shared<ActiveAE::AudioSubmissionAuthority>();
+  ActiveAE::PostPhysicalPresentationTimeline timeline;
+
+  const auto first = MakeA66PostPhysicalReceipt(
+      firstAuthority, 0, 480, 1, 0, 480, 480, 48000, 1000.0, 10.0,
+      ActiveAE::AudioPresentationProjection::PHYSICAL_RATE_LINEAR);
+  const auto replacement = MakeA66PostPhysicalReceipt(
+      replacementAuthority, 480, 960, 2, 0, 480, 480, 48000, 1010.0, 10.0,
+      ActiveAE::AudioPresentationProjection::PHYSICAL_RATE_LINEAR);
+
+  ASSERT_TRUE(timeline.Append(first));
+  EXPECT_FALSE(timeline.Append(replacement));
+  EXPECT_TRUE(timeline.Empty());
+}
+
+
+TEST(TestActiveAESinkPassthrough,
+     PostPhysicalTimelineRejectsSequenceRegression)
+{
+  auto authority = std::make_shared<ActiveAE::AudioSubmissionAuthority>();
+  ActiveAE::PostPhysicalPresentationTimeline timeline;
+
+  const auto first = MakeA66PostPhysicalReceipt(
+      authority, 0, 480, 2, 0, 480, 480, 48000, 1000.0, 10.0,
+      ActiveAE::AudioPresentationProjection::PHYSICAL_RATE_LINEAR);
+  const auto replacement = MakeA66PostPhysicalReceipt(
+      authority, 480, 960, 1, 0, 480, 480, 48000, 1010.0, 10.0,
+      ActiveAE::AudioPresentationProjection::PHYSICAL_RATE_LINEAR);
+
+  ASSERT_TRUE(timeline.Append(first));
+  EXPECT_FALSE(timeline.Append(replacement));
+  EXPECT_TRUE(timeline.Empty());
 }
 
 

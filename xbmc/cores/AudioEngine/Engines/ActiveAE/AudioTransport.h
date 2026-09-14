@@ -549,150 +549,47 @@ struct PostPhysicalPresentationSpan
 class PostPhysicalPresentationTimeline
 {
 public:
+  enum class AppendFailure : std::uint8_t
+  {
+    NONE,
+    INVALID_RECEIPT,
+    NOT_MEDIA,
+    MISSING_PTS,
+    NOT_PRESENTATION_CANDIDATE,
+    NO_PROJECTION,
+    NON_POSITIVE_PHYSICAL_DURATION,
+    NON_POSITIVE_MEDIA_DURATION,
+    INVALID_SPAN,
+    EPOCH_MISMATCH,
+    STREAM_MISMATCH,
+    GENERATION_MISMATCH,
+    AUTHORITY_MISMATCH,
+    PHYSICAL_DISCONTINUITY,
+    SEQUENCE_ORDER,
+    MEDIA_DISCONTINUITY,
+  };
+
   bool Append(
       const PhysicalAudioReceipt& receipt)
   {
-    // Anything that cannot provide exact MEDIA projection destroys continuity
-    // of the authoritative timeline. Never leave older history silently usable
-    // across an unknown physical interval.
-    if (!receipt.IsValid() ||
-        receipt.submissionClass != 1 || // MEDIA only
-        !receipt.presentation.hasPts ||
-        !receipt.presentation.presentationCandidate ||
-        receipt.presentation.projection ==
-            AudioPresentationProjection::NONE)
+    AppendFailure failure{AppendFailure::NONE};
+    auto span = BuildSpan(receipt, failure);
+    if (!span)
     {
       Clear();
       return false;
     }
 
-    const double physicalDurationMs =
-        receipt.PhysicalReceiptDurationMs();
-
-    const double mediaBeginOffsetMs =
-        ProjectCarrierPrefixMediaMs(
-            receipt,
-            receipt.carrierBeginFrame);
-
-    const double mediaEndOffsetMs =
-        ProjectCarrierPrefixMediaMs(
-            receipt,
-            receipt.carrierEndFrame);
-
-    if (physicalDurationMs <= 0.0 ||
-        mediaEndOffsetMs <= mediaBeginOffsetMs)
-    {
-      Clear();
-      return false;
-    }
-
-    PostPhysicalPresentationSpan span;
-
-    span.epoch =
-        receipt.epoch;
-
-    span.beginFrame =
-        receipt.beginFrame;
-
-    span.endFrame =
-        receipt.endFrame;
-
-    span.streamId =
-        receipt.streamId;
-
-    span.generation =
-        receipt.generation;
-
-    span.sequence =
-        receipt.sequence;
-
-    span.authority =
-        receipt.authority;
-
-    span.outputRealization =
-        receipt.outputRealization;
-
-    span.projection =
-        receipt.presentation.projection;
-
-    span.sourceSpan =
-        receipt.presentation.sourceSpan;
-
-    span.iecPacked =
-        receipt.presentation.iecPacked;
-
-    span.physicalDurationMs =
-        physicalDurationMs;
-
-    span.mediaStartPtsMs =
-        receipt.presentation.startPtsMs +
-        mediaBeginOffsetMs;
-
-    span.mediaEndPtsMs =
-        receipt.presentation.startPtsMs +
-        mediaEndOffsetMs;
-
-    if (!span.IsValid())
-    {
-      Clear();
-      return false;
-    }
-
-    if (!m_spans.empty())
-    {
-      const PostPhysicalPresentationSpan& previous =
-          m_spans.back();
-
-      // One retained history may never bridge a discard epoch, stream,
-      // revocation authority or generation.
-      if (span.epoch != previous.epoch ||
-          span.streamId != previous.streamId ||
-          span.generation != previous.generation ||
-          span.authority != previous.authority)
-      {
-        Clear();
-        return false;
-      }
-
-      // Physical history itself must be exact and gapless.
-      if (span.beginFrame != previous.endFrame)
-      {
-        Clear();
-        return false;
-      }
-
-      // Receipt fragments of one carrier may share a sequence.
-      // A later carrier must never move sequence backwards.
-      if (span.sequence < previous.sequence)
-      {
-        Clear();
-        return false;
-      }
-
-      // Exact projected MEDIA time must also be continuous.
-      double mediaDeltaMs =
-          span.mediaStartPtsMs -
-          previous.mediaEndPtsMs;
-
-      if (mediaDeltaMs < 0.0)
-        mediaDeltaMs = -mediaDeltaMs;
-
-      // Arithmetic/frame-quantisation tolerance only.
-      constexpr double kContinuityToleranceMs =
-          0.25;
-
-      if (mediaDeltaMs >
-          kContinuityToleranceMs)
-      {
-        Clear();
-        return false;
-      }
-    }
-
-    m_spans.push_back(
-        std::move(span));
+    m_spans.push_back(std::move(*span));
 
     return true;
+  }
+
+  AppendFailure DiagnoseAppend(const PhysicalAudioReceipt& receipt) const
+  {
+    AppendFailure failure{AppendFailure::NONE};
+    BuildSpan(receipt, failure);
+    return failure;
   }
 
 
@@ -916,6 +813,11 @@ public:
                : m_spans.back().authority;
   }
 
+  const PostPhysicalPresentationSpan* Tail() const
+  {
+    return m_spans.empty() ? nullptr : &m_spans.back();
+  }
+
 
   void Clear()
   {
@@ -924,6 +826,142 @@ public:
 
 
 private:
+  std::optional<PostPhysicalPresentationSpan> BuildSpan(
+      const PhysicalAudioReceipt& receipt,
+      AppendFailure& failure) const
+  {
+    // Anything that cannot provide exact MEDIA projection destroys continuity
+    // of the authoritative timeline. Never leave older history silently usable
+    // across an unknown physical interval.
+    if (!receipt.IsValid())
+    {
+      failure = AppendFailure::INVALID_RECEIPT;
+      return std::nullopt;
+    }
+
+    if (receipt.submissionClass != 1)
+    {
+      failure = AppendFailure::NOT_MEDIA;
+      return std::nullopt;
+    }
+
+    if (!receipt.presentation.hasPts)
+    {
+      failure = AppendFailure::MISSING_PTS;
+      return std::nullopt;
+    }
+
+    if (!receipt.presentation.presentationCandidate)
+    {
+      failure = AppendFailure::NOT_PRESENTATION_CANDIDATE;
+      return std::nullopt;
+    }
+
+    if (receipt.presentation.projection == AudioPresentationProjection::NONE)
+    {
+      failure = AppendFailure::NO_PROJECTION;
+      return std::nullopt;
+    }
+
+    const double physicalDurationMs = receipt.PhysicalReceiptDurationMs();
+    const double mediaBeginOffsetMs =
+        ProjectCarrierPrefixMediaMs(receipt, receipt.carrierBeginFrame);
+    const double mediaEndOffsetMs =
+        ProjectCarrierPrefixMediaMs(receipt, receipt.carrierEndFrame);
+
+    if (physicalDurationMs <= 0.0)
+    {
+      failure = AppendFailure::NON_POSITIVE_PHYSICAL_DURATION;
+      return std::nullopt;
+    }
+
+    if (mediaEndOffsetMs <= mediaBeginOffsetMs)
+    {
+      failure = AppendFailure::NON_POSITIVE_MEDIA_DURATION;
+      return std::nullopt;
+    }
+
+    PostPhysicalPresentationSpan span;
+    span.epoch = receipt.epoch;
+    span.beginFrame = receipt.beginFrame;
+    span.endFrame = receipt.endFrame;
+    span.streamId = receipt.streamId;
+    span.generation = receipt.generation;
+    span.sequence = receipt.sequence;
+    span.authority = receipt.authority;
+    span.outputRealization = receipt.outputRealization;
+    span.projection = receipt.presentation.projection;
+    span.sourceSpan = receipt.presentation.sourceSpan;
+    span.iecPacked = receipt.presentation.iecPacked;
+    span.physicalDurationMs = physicalDurationMs;
+    span.mediaStartPtsMs = receipt.presentation.startPtsMs + mediaBeginOffsetMs;
+    span.mediaEndPtsMs = receipt.presentation.startPtsMs + mediaEndOffsetMs;
+
+    if (!span.IsValid())
+    {
+      failure = AppendFailure::INVALID_SPAN;
+      return std::nullopt;
+    }
+
+    if (!m_spans.empty())
+    {
+      const PostPhysicalPresentationSpan& previous = m_spans.back();
+
+      if (span.epoch != previous.epoch)
+      {
+        failure = AppendFailure::EPOCH_MISMATCH;
+        return std::nullopt;
+      }
+
+      if (span.streamId != previous.streamId)
+      {
+        failure = AppendFailure::STREAM_MISMATCH;
+        return std::nullopt;
+      }
+
+      if (span.generation != previous.generation)
+      {
+        failure = AppendFailure::GENERATION_MISMATCH;
+        return std::nullopt;
+      }
+
+      if (span.authority != previous.authority)
+      {
+        failure = AppendFailure::AUTHORITY_MISMATCH;
+        return std::nullopt;
+      }
+
+      if (span.beginFrame != previous.endFrame)
+      {
+        failure = AppendFailure::PHYSICAL_DISCONTINUITY;
+        return std::nullopt;
+      }
+
+      if (span.sequence < previous.sequence)
+      {
+        failure = AppendFailure::SEQUENCE_ORDER;
+        return std::nullopt;
+      }
+
+      double mediaDeltaMs = span.mediaStartPtsMs - previous.mediaEndPtsMs;
+      if (mediaDeltaMs < 0.0)
+        mediaDeltaMs = -mediaDeltaMs;
+
+      constexpr double kContinuityToleranceMs = 0.25;
+      const bool physicalRateContinuation =
+          span.projection == AudioPresentationProjection::PHYSICAL_RATE_LINEAR &&
+          previous.projection == AudioPresentationProjection::PHYSICAL_RATE_LINEAR;
+
+      if (!physicalRateContinuation && mediaDeltaMs > kContinuityToleranceMs)
+      {
+        failure = AppendFailure::MEDIA_DISCONTINUITY;
+        return std::nullopt;
+      }
+    }
+
+    return span;
+  }
+
   static double ProjectCarrierPrefixMediaMs(
       const PhysicalAudioReceipt& receipt,
       unsigned int carrierFrame)

@@ -1,0 +1,302 @@
+/*
+ *  Copyright (C) 2026 Team Kodi
+ *  This file is part of Kodi - https://kodi.tv
+ *
+ *  SPDX-License-Identifier: GPL-2.0-or-later
+ *  See LICENSES/README.md for more information.
+ */
+
+#include "FileItemList.h"
+#include "ServiceBroker.h"
+#include "dialogs/GUIDialogPlayerProcessInfo.h"
+#include "resources/LocalizeStrings.h"
+#include "resources/ResourcesComponent.h"
+
+#include <cstdint>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include <gtest/gtest.h>
+
+class PlayerInfoDialogBindingTestAccess
+{
+public:
+  static void SetVideo(CGUIDialogPlayerProcessInfo& dialog,
+                       std::vector<PlayerInfoVideoRow> source,
+                       std::vector<PlayerInfoVideoRow> output)
+  {
+    dialog.m_videoRefresh.viewModel.normalSource = std::move(source);
+    dialog.m_videoRefresh.viewModel.normalOutput = std::move(output);
+  }
+
+  static void SetAudio(CGUIDialogPlayerProcessInfo& dialog,
+                       std::vector<PlayerInfoAudioRow> source,
+                       std::vector<PlayerInfoAudioRow> output)
+  {
+    dialog.m_audioRefresh.viewModel.normalSource = std::move(source);
+    dialog.m_audioRefresh.viewModel.normalOutput = std::move(output);
+  }
+
+  static void BindVideo(CGUIDialogPlayerProcessInfo& dialog)
+  {
+    dialog.BindVideoSource();
+    dialog.BindVideoOutput();
+  }
+
+  static void BindAudio(CGUIDialogPlayerProcessInfo& dialog)
+  {
+    dialog.BindAudioSource();
+    dialog.BindAudioOutput();
+  }
+
+  static void Reopen(CGUIDialogPlayerProcessInfo& dialog)
+  {
+    // The base window init needs the live GUI service; this seam exercises the
+    // dialog's persistent-binding state change without constructing a GUI.
+    dialog.ResetPresentationBindingFingerprints();
+  }
+
+  static bool FingerprintsInvalid(const CGUIDialogPlayerProcessInfo& dialog)
+  {
+    return !dialog.m_videoSourceFingerprint && !dialog.m_videoOutputFingerprint &&
+           !dialog.m_audioSourceFingerprint && !dialog.m_audioOutputFingerprint;
+  }
+
+  static const CFileItemList& VideoSource(const CGUIDialogPlayerProcessInfo& dialog)
+  {
+    return *dialog.m_videoSourceItems;
+  }
+
+  static const CFileItemList& VideoOutput(const CGUIDialogPlayerProcessInfo& dialog)
+  {
+    return *dialog.m_videoOutputItems;
+  }
+
+  static const CFileItemList& AudioSource(const CGUIDialogPlayerProcessInfo& dialog)
+  {
+    return *dialog.m_audioSourceItems;
+  }
+
+  static const CFileItemList& AudioOutput(const CGUIDialogPlayerProcessInfo& dialog)
+  {
+    return *dialog.m_audioOutputItems;
+  }
+};
+
+namespace
+{
+std::string Localized(std::uint32_t id)
+{
+  return CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(id);
+}
+
+template<typename List>
+std::vector<std::string> Values(const List& list)
+{
+  std::vector<std::string> values;
+  for (int i = 0; i < list.Size(); ++i)
+    values.emplace_back(list.Get(i)->GetLabel2());
+  return values;
+}
+} // unnamed namespace
+
+TEST(TestPlayerInfoDialogBinding, VideoRowsPreserveOrderAndValues)
+{
+  CGUIDialogPlayerProcessInfo dialog;
+  PlayerInfoDialogBindingTestAccess::SetVideo(
+      dialog,
+      {{PlayerInfoVideoField::CODEC, {}, "hevc"}, {PlayerInfoVideoField::PICTURE, {}, "3840×2160"}},
+      {{PlayerInfoVideoField::RENDERER, {}, "libplacebo"}});
+  PlayerInfoDialogBindingTestAccess::BindVideo(dialog);
+
+  EXPECT_EQ(Values(PlayerInfoDialogBindingTestAccess::VideoSource(dialog)),
+            (std::vector<std::string>{"hevc", "3840×2160"}));
+  EXPECT_EQ(Values(PlayerInfoDialogBindingTestAccess::VideoOutput(dialog)),
+            (std::vector<std::string>{"libplacebo"}));
+}
+
+TEST(TestPlayerInfoDialogBinding, AudioRowsPreserveOrderAndValues)
+{
+  CGUIDialogPlayerProcessInfo dialog;
+  PlayerInfoDialogBindingTestAccess::SetAudio(
+      dialog, {{PlayerInfoAudioField::FORMAT, "FLAC"}, {PlayerInfoAudioField::CHANNELS, "stereo"}},
+      {{PlayerInfoAudioField::ROUTE, "PCM"}, {PlayerInfoAudioField::BITRATE, "640 kb/s"}});
+  PlayerInfoDialogBindingTestAccess::BindAudio(dialog);
+
+  EXPECT_EQ(Values(PlayerInfoDialogBindingTestAccess::AudioSource(dialog)),
+            (std::vector<std::string>{"FLAC", "stereo"}));
+  EXPECT_EQ(Values(PlayerInfoDialogBindingTestAccess::AudioOutput(dialog)),
+            (std::vector<std::string>{"PCM", "640 kb/s"}));
+}
+
+TEST(TestPlayerInfoDialogBinding, EmptyModelClearsPriorRows)
+{
+  CGUIDialogPlayerProcessInfo dialog;
+  PlayerInfoDialogBindingTestAccess::SetVideo(dialog, {{PlayerInfoVideoField::CODEC, {}, "hevc"}},
+                                              {});
+  PlayerInfoDialogBindingTestAccess::BindVideo(dialog);
+  PlayerInfoDialogBindingTestAccess::SetVideo(dialog, {}, {});
+  PlayerInfoDialogBindingTestAccess::BindVideo(dialog);
+
+  EXPECT_TRUE(PlayerInfoDialogBindingTestAccess::VideoSource(dialog).IsEmpty());
+  EXPECT_TRUE(PlayerInfoDialogBindingTestAccess::VideoOutput(dialog).IsEmpty());
+}
+
+TEST(TestPlayerInfoDialogBinding, SuccessiveModelsReplaceAllRows)
+{
+  CGUIDialogPlayerProcessInfo dialog;
+  PlayerInfoDialogBindingTestAccess::SetAudio(
+      dialog, {{PlayerInfoAudioField::FORMAT, "old"}},
+      {{PlayerInfoAudioField::ROUTE, "RAW"}, {PlayerInfoAudioField::DEVICE, "old"}});
+  PlayerInfoDialogBindingTestAccess::BindAudio(dialog);
+  PlayerInfoDialogBindingTestAccess::SetAudio(dialog, {{PlayerInfoAudioField::FORMAT, "new"}},
+                                              {{PlayerInfoAudioField::ROUTE, "PCM"}});
+  PlayerInfoDialogBindingTestAccess::BindAudio(dialog);
+
+  EXPECT_EQ(Values(PlayerInfoDialogBindingTestAccess::AudioSource(dialog)),
+            (std::vector<std::string>{"new"}));
+  EXPECT_EQ(Values(PlayerInfoDialogBindingTestAccess::AudioOutput(dialog)),
+            (std::vector<std::string>{"PCM"}));
+}
+
+TEST(TestPlayerInfoDialogBinding, UnchangedModelsAreNotRebound)
+{
+  CGUIDialogPlayerProcessInfo dialog;
+  PlayerInfoDialogBindingTestAccess::SetVideo(dialog, {{PlayerInfoVideoField::CODEC, {}, "hevc"}},
+                                              {});
+  PlayerInfoDialogBindingTestAccess::BindVideo(dialog);
+  const auto firstItem = PlayerInfoDialogBindingTestAccess::VideoSource(dialog).Get(0);
+  PlayerInfoDialogBindingTestAccess::BindVideo(dialog);
+
+  EXPECT_EQ(PlayerInfoDialogBindingTestAccess::VideoSource(dialog).Get(0), firstItem);
+}
+
+TEST(TestPlayerInfoDialogBinding, VideoValueStatesRenderLocalizedValues)
+{
+  CGUIDialogPlayerProcessInfo dialog;
+  const auto verify = [&](PlayerInfoVideoValueState state, std::uint32_t localizationId)
+  {
+    PlayerInfoDialogBindingTestAccess::SetVideo(
+        dialog, {{PlayerInfoVideoField::TONE_MAPPING, state, {}}}, {});
+    PlayerInfoDialogBindingTestAccess::BindVideo(dialog);
+    ASSERT_EQ(PlayerInfoDialogBindingTestAccess::VideoSource(dialog).Size(), 1);
+    EXPECT_EQ(PlayerInfoDialogBindingTestAccess::VideoSource(dialog).Get(0)->GetLabel2(),
+              Localized(localizationId));
+  };
+
+  verify(PlayerInfoVideoValueState::PRESENT, 39237);
+  verify(PlayerInfoVideoValueState::ACTIVE, 19074);
+  verify(PlayerInfoVideoValueState::DISABLED, 1223);
+  verify(PlayerInfoVideoValueState::NOT_REQUIRED, 39238);
+}
+
+TEST(TestPlayerInfoDialogBinding, VideoValueStateChangeRebinds)
+{
+  CGUIDialogPlayerProcessInfo dialog;
+  PlayerInfoDialogBindingTestAccess::SetVideo(
+      dialog, {{PlayerInfoVideoField::TONE_MAPPING, PlayerInfoVideoValueState::VALUE, "first"}},
+      {});
+  PlayerInfoDialogBindingTestAccess::BindVideo(dialog);
+  const auto firstItem = PlayerInfoDialogBindingTestAccess::VideoSource(dialog).Get(0);
+
+  PlayerInfoDialogBindingTestAccess::SetVideo(
+      dialog, {{PlayerInfoVideoField::TONE_MAPPING, PlayerInfoVideoValueState::NOT_REQUIRED, {}}},
+      {});
+  PlayerInfoDialogBindingTestAccess::BindVideo(dialog);
+  EXPECT_NE(PlayerInfoDialogBindingTestAccess::VideoSource(dialog).Get(0), firstItem);
+  EXPECT_EQ(PlayerInfoDialogBindingTestAccess::VideoSource(dialog).Get(0)->GetLabel2(),
+            Localized(39238));
+}
+
+TEST(TestPlayerInfoDialogBinding, VideoFingerprintTracksFieldValueOrderAndCount)
+{
+  CGUIDialogPlayerProcessInfo dialog;
+  PlayerInfoDialogBindingTestAccess::SetVideo(
+      dialog,
+      {{PlayerInfoVideoField::CODEC, {}, "hevc"}, {PlayerInfoVideoField::PICTURE, {}, "one"}}, {});
+  PlayerInfoDialogBindingTestAccess::BindVideo(dialog);
+  const auto firstItem = PlayerInfoDialogBindingTestAccess::VideoSource(dialog).Get(0);
+
+  PlayerInfoDialogBindingTestAccess::SetVideo(
+      dialog,
+      {{PlayerInfoVideoField::PICTURE, {}, "one"}, {PlayerInfoVideoField::CODEC, {}, "hevc"}}, {});
+  PlayerInfoDialogBindingTestAccess::BindVideo(dialog);
+  EXPECT_NE(PlayerInfoDialogBindingTestAccess::VideoSource(dialog).Get(0), firstItem);
+
+  const auto reorderedItem = PlayerInfoDialogBindingTestAccess::VideoSource(dialog).Get(0);
+  PlayerInfoDialogBindingTestAccess::SetVideo(
+      dialog,
+      {{PlayerInfoVideoField::PICTURE, {}, "two"}, {PlayerInfoVideoField::CODEC, {}, "hevc"}}, {});
+  PlayerInfoDialogBindingTestAccess::BindVideo(dialog);
+  EXPECT_NE(PlayerInfoDialogBindingTestAccess::VideoSource(dialog).Get(0), reorderedItem);
+
+  const auto valueChangedItem = PlayerInfoDialogBindingTestAccess::VideoSource(dialog).Get(0);
+  PlayerInfoDialogBindingTestAccess::SetVideo(dialog, {{PlayerInfoVideoField::PICTURE, {}, "two"}},
+                                              {});
+  PlayerInfoDialogBindingTestAccess::BindVideo(dialog);
+  EXPECT_NE(PlayerInfoDialogBindingTestAccess::VideoSource(dialog).Get(0), valueChangedItem);
+}
+
+TEST(TestPlayerInfoDialogBinding, SevenVideoRowsAreRetained)
+{
+  CGUIDialogPlayerProcessInfo dialog;
+  PlayerInfoDialogBindingTestAccess::SetVideo(dialog,
+                                              {{PlayerInfoVideoField::FORMAT, {}, "format"},
+                                               {PlayerInfoVideoField::CODEC, {}, "codec"},
+                                               {PlayerInfoVideoField::PICTURE, {}, "picture"},
+                                               {PlayerInfoVideoField::COLOUR, {}, "colour"},
+                                               {PlayerInfoVideoField::STRUCTURE, {}, "structure"},
+                                               {PlayerInfoVideoField::BIT_DEPTH, {}, "10-bit"},
+                                               {PlayerInfoVideoField::METADATA, {}, "metadata"}},
+                                              {{PlayerInfoVideoField::DECODE, {}, "decode"},
+                                               {PlayerInfoVideoField::RENDERER, {}, "renderer"},
+                                               {PlayerInfoVideoField::PROCESSING, {}, "processing"},
+                                               {PlayerInfoVideoField::TONE_MAPPING, {}, "tone"},
+                                               {PlayerInfoVideoField::VIDEO_OUTPUT, {}, "output"},
+                                               {PlayerInfoVideoField::SCALING, {}, "scaling"}});
+  PlayerInfoDialogBindingTestAccess::BindVideo(dialog);
+
+  EXPECT_EQ(PlayerInfoDialogBindingTestAccess::VideoSource(dialog).Size(), 7);
+  EXPECT_EQ(PlayerInfoDialogBindingTestAccess::VideoOutput(dialog).Size(), 6);
+}
+
+TEST(TestPlayerInfoDialogBinding, ReopenPreservesListsAndForcesNextBind)
+{
+  CGUIDialogPlayerProcessInfo dialog;
+  PlayerInfoDialogBindingTestAccess::SetVideo(
+      dialog, {{PlayerInfoVideoField::FORMAT, {}, "video format"}},
+      {{PlayerInfoVideoField::VIDEO_OUTPUT, {}, "video output"}});
+  PlayerInfoDialogBindingTestAccess::SetAudio(
+      dialog, {{PlayerInfoAudioField::FORMAT, "audio format"}},
+      {{PlayerInfoAudioField::ROUTE, "PCM"}});
+  PlayerInfoDialogBindingTestAccess::BindVideo(dialog);
+  PlayerInfoDialogBindingTestAccess::BindAudio(dialog);
+
+  const auto videoSourceBefore = Values(PlayerInfoDialogBindingTestAccess::VideoSource(dialog));
+  const auto videoOutputBefore = Values(PlayerInfoDialogBindingTestAccess::VideoOutput(dialog));
+  const auto audioSourceBefore = Values(PlayerInfoDialogBindingTestAccess::AudioSource(dialog));
+  const auto audioOutputBefore = Values(PlayerInfoDialogBindingTestAccess::AudioOutput(dialog));
+
+  PlayerInfoDialogBindingTestAccess::Reopen(dialog);
+
+  EXPECT_EQ(Values(PlayerInfoDialogBindingTestAccess::VideoSource(dialog)), videoSourceBefore);
+  EXPECT_EQ(Values(PlayerInfoDialogBindingTestAccess::VideoOutput(dialog)), videoOutputBefore);
+  EXPECT_EQ(Values(PlayerInfoDialogBindingTestAccess::AudioSource(dialog)), audioSourceBefore);
+  EXPECT_EQ(Values(PlayerInfoDialogBindingTestAccess::AudioOutput(dialog)), audioOutputBefore);
+  EXPECT_TRUE(PlayerInfoDialogBindingTestAccess::FingerprintsInvalid(dialog));
+
+  PlayerInfoDialogBindingTestAccess::BindVideo(dialog);
+  PlayerInfoDialogBindingTestAccess::BindAudio(dialog);
+  EXPECT_EQ(Values(PlayerInfoDialogBindingTestAccess::VideoSource(dialog)), videoSourceBefore);
+  EXPECT_EQ(Values(PlayerInfoDialogBindingTestAccess::VideoOutput(dialog)), videoOutputBefore);
+  EXPECT_EQ(Values(PlayerInfoDialogBindingTestAccess::AudioSource(dialog)), audioSourceBefore);
+  EXPECT_EQ(Values(PlayerInfoDialogBindingTestAccess::AudioOutput(dialog)), audioOutputBefore);
+
+  PlayerInfoDialogBindingTestAccess::Reopen(dialog);
+  EXPECT_EQ(Values(PlayerInfoDialogBindingTestAccess::VideoSource(dialog)), videoSourceBefore);
+  EXPECT_EQ(Values(PlayerInfoDialogBindingTestAccess::VideoOutput(dialog)), videoOutputBefore);
+  EXPECT_EQ(Values(PlayerInfoDialogBindingTestAccess::AudioSource(dialog)), audioSourceBefore);
+  EXPECT_EQ(Values(PlayerInfoDialogBindingTestAccess::AudioOutput(dialog)), audioOutputBefore);
+  EXPECT_TRUE(PlayerInfoDialogBindingTestAccess::FingerprintsInvalid(dialog));
+}

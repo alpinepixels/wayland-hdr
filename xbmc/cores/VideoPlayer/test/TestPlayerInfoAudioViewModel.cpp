@@ -158,6 +158,9 @@ TEST(TestPlayerInfoAudioViewModel, SourceUsesReadableLayoutForNormalChannels)
   const auto view = BuildPlayerInfoAudioViewModel(PlayerInfoAudioSnapshot{presentation});
 
   EXPECT_EQ(FindRow(view.normalSource, PlayerInfoAudioField::CHANNELS)->value, "stereo");
+  EXPECT_EQ(FindRow(view.normalSource, PlayerInfoAudioField::SAMPLE_RATE)->value, "48 kHz");
+  EXPECT_EQ(FindRow(view.normalSource, PlayerInfoAudioField::BIT_DEPTH)->value, "24-bit");
+  EXPECT_EQ(FindRow(view.normalSource, PlayerInfoAudioField::BITRATE)->value, "640 kb/s");
   EXPECT_EQ(FindRow(view.normalSource, PlayerInfoAudioField::CHANNEL_LAYOUT), nullptr);
   EXPECT_EQ(
       FindTechnicalRow(view, PlayerInfoAudioSection::SOURCE, PlayerInfoAudioField::CHANNELS)->value,
@@ -179,7 +182,7 @@ TEST(TestPlayerInfoAudioViewModel, PcmUsesSinkFactsAndIgnoresEncodedFacts)
   const auto view = BuildPlayerInfoAudioViewModel(PlayerInfoAudioSnapshot{presentation});
 
   ASSERT_EQ(FindRow(view.normalOutput, PlayerInfoAudioField::FORMAT)->value, "PCM");
-  EXPECT_EQ(FindRow(view.normalOutput, PlayerInfoAudioField::SAMPLE_RATE)->value, "48000");
+  EXPECT_EQ(FindRow(view.normalOutput, PlayerInfoAudioField::SAMPLE_RATE)->value, "48 kHz");
   EXPECT_EQ(FindRow(view.normalOutput, PlayerInfoAudioField::ROUTE)->value, "PCM");
   EXPECT_EQ(
       FindTechnicalRow(view, PlayerInfoAudioSection::OUTPUT, PlayerInfoAudioField::ENCODED_FORMAT),
@@ -229,7 +232,7 @@ TEST(TestPlayerInfoAudioViewModel, IecPackedUsesEncodedFactsWithoutSinkLayout)
   EXPECT_EQ(FindRow(view.normalOutput, PlayerInfoAudioField::FORMAT)->value, "TrueHD");
   EXPECT_EQ(FindRow(view.normalOutput, PlayerInfoAudioField::ROUTE)->value, "IEC-packed");
   EXPECT_EQ(FindRow(view.normalOutput, PlayerInfoAudioField::CHANNELS)->value, "8");
-  EXPECT_EQ(FindRow(view.normalOutput, PlayerInfoAudioField::SAMPLE_RATE)->value, "48000");
+  EXPECT_EQ(FindRow(view.normalOutput, PlayerInfoAudioField::SAMPLE_RATE)->value, "48 kHz");
   EXPECT_EQ(FindRow(view.normalOutput, PlayerInfoAudioField::CHANNEL_LAYOUT), nullptr);
 }
 
@@ -301,4 +304,48 @@ TEST(TestPlayerInfoAudioViewModel, SourceAndOutputRemainIndependent)
   EXPECT_NE(FindSection(view, PlayerInfoAudioSection::OUTPUT), nullptr);
   EXPECT_NE(FindRow(view.normalSource, PlayerInfoAudioField::FORMAT), nullptr);
   EXPECT_EQ(FindRow(view.normalOutput, PlayerInfoAudioField::FORMAT)->value, "TrueHD");
+}
+
+TEST(TestPlayerInfoAudioViewModel, NormalFormatDoesNotDuplicateTrueHdAtmosIdentity)
+{
+  auto presentation = Presentation();
+  auto source = Source();
+  source.codec = AV_CODEC_ID_TRUEHD;
+  source.profile = AV_PROFILE_TRUEHD_ATMOS;
+  presentation.source = source;
+
+  const auto view = BuildPlayerInfoAudioViewModel(PlayerInfoAudioSnapshot{presentation});
+
+  EXPECT_EQ(FindRow(view.normalSource, PlayerInfoAudioField::FORMAT)->value,
+            "Dolby TrueHD + Dolby Atmos");
+  EXPECT_EQ(FindTechnicalRow(view, PlayerInfoAudioSection::SOURCE, PlayerInfoAudioField::FORMAT)
+                ->value,
+            "truehd");
+}
+
+TEST(TestPlayerInfoAudioViewModel, NormalFormatRetainsDistinctAacProfile)
+{
+  auto presentation = Presentation();
+  auto source = Source();
+  source.codec = AV_CODEC_ID_AAC;
+  source.profile = AV_PROFILE_AAC_LOW;
+  presentation.source = source;
+
+  const auto view = BuildPlayerInfoAudioViewModel(PlayerInfoAudioSnapshot{presentation});
+
+  EXPECT_EQ(FindRow(view.normalSource, PlayerInfoAudioField::FORMAT)->value, "AAC LC");
+}
+
+TEST(TestPlayerInfoAudioViewModel, NormalBitrateUsesDecimalMegabits)
+{
+  auto presentation = Presentation();
+  auto source = Source();
+  source.sampleRate = 44100;
+  source.bitrate = 4303511;
+  presentation.source = source;
+
+  const auto view = BuildPlayerInfoAudioViewModel(PlayerInfoAudioSnapshot{presentation});
+
+  EXPECT_EQ(FindRow(view.normalSource, PlayerInfoAudioField::SAMPLE_RATE)->value, "44.1 kHz");
+  EXPECT_EQ(FindRow(view.normalSource, PlayerInfoAudioField::BITRATE)->value, "4.30 Mb/s");
 }

@@ -47,6 +47,8 @@ constexpr float SINK_BUFFER_CAPACITY = 0.2f; // allocation headroom, not a fill 
 constexpr float MIN_WATER_LEVEL = 0.02f; // min buffer time to prevent underrun
 constexpr float MIN_WATER_LEVEL_RESAMPLE = 0.1f; // min buffer time in resample mode
 constexpr double MAX_BUFFER_TIME = 0.1; // max time of a buffer in seconds;
+constexpr std::uint64_t A66_FRONTIER_PROJECTION_DIAG_CALL_LIMIT = 80;
+std::atomic<std::uint64_t> g_a66FrontierProjectionDiagCallOrdinal{0};
 
 // A6.6_R1C_SYNC_BOUNDARY_DIAG
 // Diagnostic-only call association. These counters have no production semantic role.
@@ -72,6 +74,64 @@ const char* A66SyncStateName(CAESyncInfo::AESyncState state)
   }
 
   return "SYNC_UNKNOWN";
+}
+
+const char* AudioPresentationProjectionName(AudioPresentationProjection projection)
+{
+  switch (projection)
+  {
+    case AudioPresentationProjection::PHYSICAL_RATE_LINEAR:
+      return "PHYSICAL_RATE_LINEAR";
+    case AudioPresentationProjection::MEDIA_INTERVAL_LINEAR:
+      return "MEDIA_INTERVAL_LINEAR";
+    case AudioPresentationProjection::NONE:
+    default:
+      return "NONE";
+  }
+}
+
+const char* AudioTimelineAppendFailureName(
+    PostPhysicalPresentationTimeline::AppendFailure failure)
+{
+  using AppendFailure = PostPhysicalPresentationTimeline::AppendFailure;
+
+  switch (failure)
+  {
+    case AppendFailure::NONE:
+      return "NONE";
+    case AppendFailure::INVALID_RECEIPT:
+      return "INVALID_RECEIPT";
+    case AppendFailure::NOT_MEDIA:
+      return "NOT_MEDIA";
+    case AppendFailure::MISSING_PTS:
+      return "MISSING_PTS";
+    case AppendFailure::NOT_PRESENTATION_CANDIDATE:
+      return "NOT_PRESENTATION_CANDIDATE";
+    case AppendFailure::NO_PROJECTION:
+      return "NO_PROJECTION";
+    case AppendFailure::NON_POSITIVE_PHYSICAL_DURATION:
+      return "NON_POSITIVE_PHYSICAL_DURATION";
+    case AppendFailure::NON_POSITIVE_MEDIA_DURATION:
+      return "NON_POSITIVE_MEDIA_DURATION";
+    case AppendFailure::INVALID_SPAN:
+      return "INVALID_SPAN";
+    case AppendFailure::EPOCH_MISMATCH:
+      return "EPOCH_MISMATCH";
+    case AppendFailure::STREAM_MISMATCH:
+      return "STREAM_MISMATCH";
+    case AppendFailure::GENERATION_MISMATCH:
+      return "GENERATION_MISMATCH";
+    case AppendFailure::AUTHORITY_MISMATCH:
+      return "AUTHORITY_MISMATCH";
+    case AppendFailure::PHYSICAL_DISCONTINUITY:
+      return "PHYSICAL_DISCONTINUITY";
+    case AppendFailure::SEQUENCE_ORDER:
+      return "SEQUENCE_ORDER";
+    case AppendFailure::MEDIA_DISCONTINUITY:
+      return "MEDIA_DISCONTINUITY";
+  }
+
+  return "UNKNOWN";
 }
 
 bool IsDefaultDevice(const AESinkDevice& device)
@@ -595,8 +655,98 @@ bool CEngineStats::ObserveAudioPresentationPhysicalReceipt(
               PostPhysicalPresentationTimeline>();
     }
 
-    if (!m_audioPresentationTimeline->Append(receipt))
+    const bool forensicTraceEnabled = IsAudioForensicTraceEnabled();
+    const auto appendFailure =
+        forensicTraceEnabled
+            ? m_audioPresentationTimeline->DiagnoseAppend(receipt)
+            : PostPhysicalPresentationTimeline::AppendFailure::NONE;
+    const bool timelineWasEmpty = m_audioPresentationTimeline->Empty();
+    const auto* previousTail = m_audioPresentationTimeline->Tail();
+    const std::uint64_t previousTailEndFrame =
+        previousTail ? previousTail->endFrame : 0;
+    const double previousTailMediaEndPtsMs =
+        previousTail ? previousTail->mediaEndPtsMs : 0.0;
+    const bool previousTailSourceSpanValid =
+        previousTail && previousTail->sourceSpan.IsValid();
+    const std::uint64_t previousTailFirstOrdinal =
+        previousTail ? previousTail->sourceSpan.firstOrdinal : 0;
+    const std::uint64_t previousTailLastOrdinal =
+        previousTail ? previousTail->sourceSpan.lastOrdinal : 0;
+    const bool appended = m_audioPresentationTimeline->Append(receipt);
+
+    if (!appended)
+    {
+      if (forensicTraceEnabled)
+      {
+        const AudioTimelineAppendForensicState state{
+            appendFailure,
+            timelineWasEmpty,
+            receipt.streamId,
+            receipt.generation};
+
+        if (!m_audioTimelineAppendForensicState ||
+            *m_audioTimelineAppendForensicState != state)
+        {
+          m_audioTimelineAppendForensicState = state;
+
+          const auto& sourceSpan = receipt.presentation.sourceSpan;
+          const bool authorityPresent = static_cast<bool>(receipt.authority);
+          const std::uint64_t authorityGeneration =
+              authorityPresent
+                  ? receipt.authority->generation.load(
+                        std::memory_order_acquire)
+                  : 0;
+
+          LogAudioForensic(
+              "A6TIMELINE append-fail reason={} "
+              "receiptStream={} receiptGeneration={} receiptSequence={} "
+              "beginFrame={} endFrame={} physicalDurationMs={:.6f} "
+              "startPtsMs={:.6f} durationMs={:.6f} projection={} "
+              "sourceSpanValid={} sourceFirstOrdinal={} sourceLastOrdinal={} "
+              "authority={} authorityGeneration={} outputRealization={} "
+              "iecPacked={} timelineEmpty={} timelineSize={} "
+              "timelineStream={} timelineGeneration={} timelineTailSequence={} "
+              "timelinePhysicalCoverageMs={:.6f} "
+              "timelineTailEndFrame={} timelineTailMediaEndPtsMs={:.6f} "
+              "timelineTailSourceSpanValid={} timelineTailFirstOrdinal={} "
+              "timelineTailLastOrdinal={}",
+              AudioTimelineAppendFailureName(appendFailure),
+              receipt.streamId,
+              receipt.generation,
+              receipt.sequence,
+              receipt.beginFrame,
+              receipt.endFrame,
+              receipt.PhysicalReceiptDurationMs(),
+              receipt.presentation.startPtsMs,
+              receipt.presentation.durationMs,
+              AudioPresentationProjectionName(receipt.presentation.projection),
+              sourceSpan.IsValid(),
+              sourceSpan.firstOrdinal,
+              sourceSpan.lastOrdinal,
+              authorityPresent,
+              authorityGeneration,
+              static_cast<bool>(receipt.outputRealization),
+              receipt.presentation.iecPacked,
+              timelineWasEmpty,
+              m_audioPresentationTimeline->Size(),
+              m_audioPresentationTimeline->StreamId(),
+              m_audioPresentationTimeline->Generation(),
+              m_audioPresentationTimeline->TailSequence(),
+              m_audioPresentationTimeline->PhysicalCoverageMs(),
+              previousTailEndFrame,
+              previousTailMediaEndPtsMs,
+              previousTailSourceSpanValid,
+              previousTailFirstOrdinal,
+              previousTailLastOrdinal);
+        }
+      }
+
       m_audioPresentationTimeline->Clear();
+    }
+    else
+    {
+      m_audioTimelineAppendForensicState.reset();
+    }
 
     return true;
   }
@@ -891,14 +1041,7 @@ bool CEngineStats::GetAudioPresentationFrontierLocked(
 
   // The physical tail must still be ahead of the presentation head.
   if (physicalDelayMs <= 0.0)
-  {
-    m_audioPresentationFrontier = {};
-
-    if (m_audioPresentationTimeline)
-      m_audioPresentationTimeline->Clear();
-
     return false;
-  }
 
   frontier =
       m_audioPresentationFrontier;
@@ -916,30 +1059,87 @@ bool CEngineStats::GetAudioPresentationFrontierLocked(
       frontier.sourceSpan = {};
       frontier.sourceAuthority.reset();
 
-      if (m_audioPresentationTimeline &&
-          !m_audioPresentationTimeline->Empty() &&
-          m_audioPresentationTimeline->StreamId() == frontier.streamId &&
-          m_audioPresentationTimeline->Generation() == frontier.generation &&
-          m_audioPresentationTimeline->TailSequence() == frontier.sequence)
+      const bool timelineExists = static_cast<bool>(m_audioPresentationTimeline);
+      const bool timelineEmpty =
+          !timelineExists || m_audioPresentationTimeline->Empty();
+      const std::uint64_t timelineStreamId =
+          timelineExists ? m_audioPresentationTimeline->StreamId() : 0;
+      const std::uint64_t timelineGeneration =
+          timelineExists ? m_audioPresentationTimeline->Generation() : 0;
+      const std::uint64_t timelineTailSequence =
+          timelineExists ? m_audioPresentationTimeline->TailSequence() : 0;
+      const bool streamMatch =
+          !timelineEmpty && timelineStreamId == frontier.streamId;
+      const bool generationMatch =
+          !timelineEmpty && timelineGeneration == frontier.generation;
+      const bool sequenceMatch =
+          !timelineEmpty && timelineTailSequence == frontier.sequence;
+      const bool timelineGate = streamMatch && generationMatch && sequenceMatch;
+      const auto timelineAuthority =
+          !timelineEmpty ? m_audioPresentationTimeline->Authority()
+                          : std::shared_ptr<AudioSubmissionAuthority>{};
+      const bool authorityPresent = static_cast<bool>(timelineAuthority);
+      bool projectionAttempted = false;
+      bool projectionSucceeded = false;
+      AudioSourceOrdinalSpan projectedSourceSpan;
+      bool projectedSourceAuthority = false;
+
+      if (timelineGate)
       {
         frontier.outputRealization.reset();
         frontier.iecPacked = false;
 
-        const auto authority =
-            m_audioPresentationTimeline->Authority();
+        const auto& authority = timelineAuthority;
 
         if (authority)
         {
           PresentationHeadProjection projection;
+          projectionAttempted = true;
           if (m_audioPresentationTimeline->ProjectPresentationHead(
                   physicalDelayMs, projection))
           {
+            projectionSucceeded = true;
             frontier.sourceSpan = projection.sourceSpan;
             frontier.sourceAuthority = projection.sourceAuthority;
             frontier.outputRealization = projection.outputRealization;
             frontier.iecPacked = projection.iecPacked;
+            projectedSourceSpan = projection.sourceSpan;
+            projectedSourceAuthority = static_cast<bool>(projection.sourceAuthority);
           }
         }
+
+      }
+
+      if (IsAudioForensicTraceEnabled() &&
+          g_a66FrontierProjectionDiagCallOrdinal.fetch_add(
+              1, std::memory_order_relaxed) <
+              A66_FRONTIER_PROJECTION_DIAG_CALL_LIMIT)
+      {
+        LogAudioForensic(
+            "AUDIOFRONTIER physical-projection "
+            "storedSequence={} timelineExists={} timelineEmpty={} "
+            "timelineStreamId={} timelineGeneration={} "
+            "timelineTailSequence={} streamMatch={} generationMatch={} "
+            "sequenceMatch={} authorityPresent={} projectionAttempted={} "
+            "projectionSucceeded={} projectedSourceSpanValid={} "
+            "projectedFirstOrdinal={} projectedLastOrdinal={} "
+            "projectedSourceAuthority={}",
+            frontier.sequence,
+            timelineExists,
+            timelineEmpty,
+            timelineStreamId,
+            timelineGeneration,
+            timelineTailSequence,
+            streamMatch,
+            generationMatch,
+            sequenceMatch,
+            authorityPresent,
+            projectionAttempted,
+            projectionSucceeded,
+            projectedSourceSpan.IsValid(),
+            projectedSourceSpan.firstOrdinal,
+            projectedSourceSpan.lastOrdinal,
+            projectedSourceAuthority);
       }
 
       return true;
@@ -1021,14 +1221,124 @@ bool CEngineStats::GetAudioPresentationInfo(
   info = {};
 
   AudioPresentationFrontier frontier;
-  if (!GetAudioPresentationFrontierLocked(frontier))
+  const bool frontierValid = GetAudioPresentationFrontierLocked(frontier);
+
+  auto logForensicTransition = [&](PresentedAudioSourceResolutionStatus resolution,
+                                   bool sourcePresent, bool outputPresent)
+  {
+    if (!IsAudioForensicTraceEnabled())
+      return;
+
+    const bool timelinePresent = static_cast<bool>(m_audioPresentationTimeline);
+    const bool timelineEmpty =
+        !timelinePresent || m_audioPresentationTimeline->Empty();
+    const std::uint64_t timelineStreamId =
+        timelinePresent ? m_audioPresentationTimeline->StreamId() : 0;
+    const std::uint64_t timelineGeneration =
+        timelinePresent ? m_audioPresentationTimeline->Generation() : 0;
+
+    AudioPresentationForensicState state;
+    state.frontierValid = frontierValid && frontier.valid;
+    state.streamId = frontier.streamId;
+    state.generation = frontier.generation;
+    state.projection = frontier.projection;
+    state.sourceSpanValid = frontier.sourceSpan.IsValid();
+    state.sourceAuthorityPresent = static_cast<bool>(frontier.sourceAuthority);
+    state.authorityGeneration = state.sourceAuthorityPresent
+                                    ? frontier.sourceAuthority->generation.load(
+                                          std::memory_order_acquire)
+                                    : 0;
+    state.resolution = resolution;
+    state.sourcePresent = sourcePresent;
+    state.outputRealizationPresent = static_cast<bool>(frontier.outputRealization);
+    state.outputPresent = outputPresent;
+    state.iecPacked = frontier.iecPacked;
+    state.timelinePresent = timelinePresent;
+    state.timelineEmpty = timelineEmpty;
+    state.timelineStreamId = timelineStreamId;
+    state.timelineGeneration = timelineGeneration;
+
+    if (m_audioPresentationForensicState &&
+        *m_audioPresentationForensicState == state)
+      return;
+
+    m_audioPresentationForensicState = state;
+
+    const char* resolutionName = "UNAVAILABLE";
+    switch (resolution)
+    {
+      case PresentedAudioSourceResolutionStatus::RESOLVED:
+        resolutionName = "RESOLVED";
+        break;
+      case PresentedAudioSourceResolutionStatus::REVOKED:
+        resolutionName = "REVOKED";
+        break;
+      case PresentedAudioSourceResolutionStatus::UNAVAILABLE:
+      default:
+        break;
+    }
+
+    const bool streamMatch = !timelineEmpty &&
+                             timelineStreamId == frontier.streamId;
+    const bool generationMatch = !timelineEmpty &&
+                                 timelineGeneration == frontier.generation;
+    const bool sequenceMatch =
+        !timelineEmpty &&
+        m_audioPresentationTimeline->TailSequence() == frontier.sequence;
+
+    LogAudioForensic(
+        "A6SOURCE state={} frontierValid={} stream={} generation={} "
+        "sequence={} projection={} headPtsMs={:.6f} "
+        "spanValid={} spanStream={} spanGeneration={} firstOrdinal={} "
+        "lastOrdinal={} authority={} authorityGeneration={} "
+        "resolution={} sourcePresent={} outputRealization={} "
+        "outputPresent={} iecPacked={} timelinePresent={} timelineEmpty={} "
+        "timelineStream={} timelineGeneration={} timelineTail={} "
+        "streamMatch={} generationMatch={} sequenceMatch={}",
+        resolutionName,
+        state.frontierValid,
+        frontier.streamId,
+        frontier.generation,
+        frontier.sequence,
+        AudioPresentationProjectionName(frontier.projection),
+        frontier.presentationHeadPtsMs,
+        state.sourceSpanValid,
+        frontier.sourceSpan.streamId,
+        frontier.sourceSpan.submissionGeneration,
+        frontier.sourceSpan.firstOrdinal,
+        frontier.sourceSpan.lastOrdinal,
+        state.sourceAuthorityPresent,
+        state.authorityGeneration,
+        resolutionName,
+        sourcePresent,
+        static_cast<bool>(frontier.outputRealization),
+        outputPresent,
+        frontier.iecPacked,
+        timelinePresent,
+        timelineEmpty,
+        timelineStreamId,
+        timelineGeneration,
+        timelineEmpty ? 0 : m_audioPresentationTimeline->TailSequence(),
+        streamMatch,
+        generationMatch,
+        sequenceMatch);
+  };
+
+  if (!frontierValid)
+  {
+    logForensicTransition(
+        PresentedAudioSourceResolutionStatus::UNAVAILABLE, false, false);
     return false;
+  }
 
   const auto resolution =
       ResolvePresentedAudioSourceLocked(frontier);
   if (resolution.status ==
       PresentedAudioSourceResolutionStatus::REVOKED)
+  {
+    logForensicTransition(resolution.status, false, false);
     return false;
+  }
 
   info.presentationHeadPtsMs =
       frontier.presentationHeadPtsMs;
@@ -1042,6 +1352,9 @@ bool CEngineStats::GetAudioPresentationInfo(
     info.output = MakeAudioOutputDescriptor(
         *frontier.outputRealization, frontier.iecPacked);
   }
+
+  logForensicTransition(resolution.status, info.source.has_value(),
+                        info.output.has_value());
 
   return true;
 }
@@ -1380,7 +1693,7 @@ CActiveAE::CActiveAE() :
   m_sinkHasVolume = false;
   m_aeGUISoundForce = false;
   m_stats.Reset(48000, true);
-  m_streamIdGen = 0;
+  m_streamIdGen = 1;
 
   m_settingsHandler = std::make_unique<CActiveAESettings>(*this);
 }
@@ -4667,7 +4980,8 @@ bool CActiveAE::RunStages()
       LogAudioForensic(
           "AUDIOFRONTIER sink-handoff stream={} generation={} "
           "sequence={} class={} pts={:.6f} offset={} "
-          "samples={} pauseBurstMs={}",
+          "samples={} pauseBurstMs={} sourceOrdinal={} "
+          "sourceAuthority={}",
           out->audioSubmissionStreamId,
           out->audioSubmissionGeneration,
           out->audioSubmissionSequence,
@@ -4675,7 +4989,9 @@ bool CActiveAE::RunStages()
           static_cast<double>(out->timestamp),
           out->pkt_start_offset,
           out->pkt->nb_samples,
-          out->pkt->pause_burst_ms);
+          out->pkt->pause_burst_ms,
+          out->audioSourceOrdinal,
+          static_cast<bool>(out->audioSubmissionAuthority));
     }
 
     m_sink.m_dataPort.SendOutMessage(CSinkDataProtocol::SAMPLE,

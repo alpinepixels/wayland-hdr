@@ -15,7 +15,10 @@ extern "C"
 }
 
 #include <array>
+#include <cctype>
 #include <cstdint>
+#include <iomanip>
+#include <sstream>
 #include <string>
 #include <utility>
 
@@ -41,6 +44,95 @@ std::string CodecName(std::int32_t codec)
 {
   const char* name = avcodec_get_name(static_cast<AVCodecID>(codec));
   return name ? name : std::string{};
+}
+
+std::string HumanizeCodec(std::string codec)
+{
+  if (codec == "truehd")
+    return "TrueHD";
+  if (codec == "ac3")
+    return "AC-3";
+  if (codec == "eac3")
+    return "E-AC-3";
+  if (codec == "dts")
+    return "DTS";
+  if (codec == "aac")
+    return "AAC";
+  if (codec == "flac")
+    return "FLAC";
+  if (codec == "alac")
+    return "ALAC";
+  if (codec == "mp3")
+    return "MP3";
+  if (codec == "opus")
+    return "Opus";
+  return codec;
+}
+
+bool ContainsCodecIdentity(const std::string& profile, const std::string& codec)
+{
+  if (codec.empty() || profile.empty())
+    return false;
+
+  std::string lowerProfile{profile};
+  std::string lowerCodec{codec};
+  for (auto& character : lowerProfile)
+    character = static_cast<char>(std::tolower(static_cast<unsigned char>(character)));
+  for (auto& character : lowerCodec)
+    character = static_cast<char>(std::tolower(static_cast<unsigned char>(character)));
+  return lowerProfile.find(lowerCodec) != std::string::npos;
+}
+
+std::string NormalFormat(const std::string& codec, const std::string& profile)
+{
+  if (codec.empty())
+    return profile;
+  if (profile.empty() || ContainsCodecIdentity(profile, codec))
+    return profile.empty() ? HumanizeCodec(codec) : profile;
+  return HumanizeCodec(codec) + " " + profile;
+}
+
+std::string SampleRate(std::int64_t rate)
+{
+  if (rate <= 0)
+    return {};
+
+  std::ostringstream value;
+  value << std::fixed << std::setprecision(3) << static_cast<double>(rate) / 1000.0;
+  auto result = value.str();
+  while (!result.empty() && result.back() == '0')
+    result.pop_back();
+  if (!result.empty() && result.back() == '.')
+    result.pop_back();
+  return result + " kHz";
+}
+
+std::string BitDepth(std::int32_t depth)
+{
+  return depth > 0 ? std::to_string(depth) + "-bit" : std::string{};
+}
+
+std::string Bitrate(std::int64_t bitrate)
+{
+  if (bitrate <= 0)
+    return {};
+
+  std::ostringstream value;
+  if (bitrate < 1000)
+    return std::to_string(bitrate) + " b/s";
+  if (bitrate < 1000000)
+  {
+    value << std::fixed << std::setprecision(3) << static_cast<double>(bitrate) / 1000.0;
+    auto result = value.str();
+    while (!result.empty() && result.back() == '0')
+      result.pop_back();
+    if (!result.empty() && result.back() == '.')
+      result.pop_back();
+    return result + " kb/s";
+  }
+
+  value << std::fixed << std::setprecision(2) << static_cast<double>(bitrate) / 1000000.0;
+  return value.str() + " Mb/s";
 }
 
 std::string ProfileName(std::int32_t codec, std::int32_t profile)
@@ -180,15 +272,15 @@ void BuildSource(const AudioSourceDescriptor& source, PlayerInfoAudioViewModel& 
       source.codec && source.profile ? ProfileName(*source.codec, *source.profile) : std::string{};
   const auto layout = source.channelLayout ? ChannelLayout(*source.channelLayout) : std::string{};
   Add(view.normalSource, PlayerInfoAudioField::FORMAT,
-      codec.empty() ? std::string{} : codec + (profile.empty() ? "" : " " + profile));
+      NormalFormat(codec, profile));
   Add(view.normalSource, PlayerInfoAudioField::CHANNELS,
       layout.empty() ? (source.channels ? Number(*source.channels) : std::string{}) : layout);
   Add(view.normalSource, PlayerInfoAudioField::SAMPLE_RATE,
-      source.sampleRate ? Number(*source.sampleRate) : std::string{});
+      source.sampleRate ? SampleRate(*source.sampleRate) : std::string{});
   Add(view.normalSource, PlayerInfoAudioField::BIT_DEPTH,
-      source.bitDepth ? Number(*source.bitDepth) : std::string{});
+      source.bitDepth ? BitDepth(*source.bitDepth) : std::string{});
   Add(view.normalSource, PlayerInfoAudioField::BITRATE,
-      source.bitrate ? Number(*source.bitrate) : std::string{});
+      source.bitrate ? Bitrate(*source.bitrate) : std::string{});
 
   std::vector<PlayerInfoAudioRow> technical;
   Add(technical, PlayerInfoAudioField::FORMAT, codec);
@@ -223,13 +315,13 @@ void BuildOutput(const AudioOutputDescriptor& output, PlayerInfoAudioViewModel& 
     format = "PCM";
     layout = output.sinkChannelLayout ? ChannelLayout(*output.sinkChannelLayout) : std::string{};
     channels = layout.empty() ? Number(output.sinkChannelCount) : layout;
-    sampleRate = Number(output.sinkSampleRate);
+    sampleRate = SampleRate(output.sinkSampleRate);
   }
   else if (encoded)
   {
     format = output.encodedStreamType ? StreamType(*output.encodedStreamType) : std::string{};
     channels = output.encodedChannelCount ? Number(*output.encodedChannelCount) : std::string{};
-    sampleRate = output.encodedSampleRate ? Number(*output.encodedSampleRate) : std::string{};
+    sampleRate = output.encodedSampleRate ? SampleRate(*output.encodedSampleRate) : std::string{};
   }
 
   Add(normal, PlayerInfoAudioField::FORMAT, format);

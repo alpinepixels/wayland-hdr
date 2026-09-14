@@ -14,9 +14,13 @@
 #include "PlayerInfoVideoViewModel.h"
 #include "guilib/GUIDialog.h"
 
+#include <cstdint>
+#include <memory>
 #include <optional>
 
+class CFileItemList;
 class PlayerInfoAudioRefreshStateTestAccess;
+class PlayerInfoDialogBindingTestAccess;
 class PlayerInfoVideoRefreshStateTestAccess;
 
 class CGUIDialogPlayerProcessInfo : public CGUIDialog
@@ -45,12 +49,26 @@ private:
   };
 
   void RefreshVideoState(KODI::VIDEO::VideoPresentationInfo presentation);
-  void RefreshAudioState(
-      std::optional<KODI::AUDIO::AudioPresentationInfo> presentation);
+  void RefreshAudioState(std::optional<KODI::AUDIO::AudioPresentationInfo> presentation);
+  void ResetPresentationBindingFingerprints();
+  void BindVideoSource();
+  void BindVideoOutput();
+  void BindAudioSource();
+  void BindAudioOutput();
 
   VideoRefreshState m_videoRefresh;
   AudioRefreshState m_audioRefresh;
 
+  std::unique_ptr<CFileItemList> m_videoSourceItems;
+  std::unique_ptr<CFileItemList> m_videoOutputItems;
+  std::unique_ptr<CFileItemList> m_audioSourceItems;
+  std::unique_ptr<CFileItemList> m_audioOutputItems;
+  std::optional<std::uint64_t> m_videoSourceFingerprint;
+  std::optional<std::uint64_t> m_videoOutputFingerprint;
+  std::optional<std::uint64_t> m_audioSourceFingerprint;
+  std::optional<std::uint64_t> m_audioOutputFingerprint;
+
   friend class PlayerInfoAudioRefreshStateTestAccess;
+  friend class PlayerInfoDialogBindingTestAccess;
   friend class PlayerInfoVideoRefreshStateTestAccess;
 };

@@ -1,10 +1,11 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <window>
 	<depth>DepthOSD</depth>
-	<defaultcontrol always="true">5553</defaultcontrol>
+	<defaultcontrol always="true">5552</defaultcontrol>
 	<animation effect="fade" start="0" end="100" time="300">WindowOpen</animation>
 	<animation effect="fade" start="100" end="0" time="200">WindowClose</animation>
 	<onunload>ClearProperty(PlayerInfoDialogFocus,Home)</onunload>
+	<onload>SetProperty(PlayerInfoDialogFocus,5552,Home)</onload>
 	<onload>SetFocus(5552)</onload>
 	<controls>
 		<control type="group">
@@ -17,6 +18,214 @@
 				<top>-220</top>
 				<height>330</height>
 				<texture border="40">dialogs/dialog-bg-nobo.png</texture>
+			</control>
+			<control type="group">
+				<left>50</left>
+				<top>-204</top>
+				<width>885</width>
+				<height>266</height>
+				<visible>String.IsEqual(Window(Home).Property(PlayerInfoDialogFocus),5552)</visible>
+				<control type="label">
+					<width>885</width>
+					<height>42</height>
+					<label>$LOCALIZE[16047]</label>
+					<font>font14</font>
+					<textcolor>button_focus</textcolor>
+				</control>
+				<control type="list" id="5561">
+					<top>42</top>
+					<width>885</width>
+					<height>224</height>
+					<orientation>vertical</orientation>
+					<itemlayout width="885" height="32">
+						<control type="label">
+							<width>430</width>
+							<height>32</height>
+							<label>$INFO[ListItem.Label]</label>
+							<font>font14</font>
+						</control>
+						<control type="label">
+							<left>440</left>
+							<width>445</width>
+							<height>32</height>
+							<align>right</align>
+							<label>$INFO[ListItem.Label2]</label>
+							<font>font14</font>
+						</control>
+					</itemlayout>
+					<focusedlayout width="885" height="32">
+						<control type="label">
+							<width>430</width>
+							<height>32</height>
+							<label>$INFO[ListItem.Label]</label>
+							<font>font14</font>
+						</control>
+						<control type="label">
+							<left>440</left>
+							<width>445</width>
+							<height>32</height>
+							<align>right</align>
+							<label>$INFO[ListItem.Label2]</label>
+							<font>font14</font>
+						</control>
+					</focusedlayout>
+				</control>
+			</control>
+			<control type="group">
+				<left>985</left>
+				<top>-204</top>
+				<width>885</width>
+				<height>266</height>
+				<visible>String.IsEqual(Window(Home).Property(PlayerInfoDialogFocus),5552)</visible>
+				<control type="label">
+					<width>885</width>
+					<height>42</height>
+					<label>$LOCALIZE[39236]</label>
+					<font>font14</font>
+					<textcolor>button_focus</textcolor>
+				</control>
+				<control type="list" id="5562">
+					<top>42</top>
+					<width>885</width>
+					<height>224</height>
+					<orientation>vertical</orientation>
+					<itemlayout width="885" height="32">
+						<control type="label">
+							<width>430</width>
+							<height>32</height>
+							<label>$INFO[ListItem.Label]</label>
+							<font>font14</font>
+						</control>
+						<control type="label">
+							<left>440</left>
+							<width>445</width>
+							<height>32</height>
+							<align>right</align>
+							<label>$INFO[ListItem.Label2]</label>
+							<font>font14</font>
+						</control>
+					</itemlayout>
+					<focusedlayout width="885" height="32">
+						<control type="label">
+							<width>430</width>
+							<height>32</height>
+							<label>$INFO[ListItem.Label]</label>
+							<font>font14</font>
+						</control>
+						<control type="label">
+							<left>440</left>
+							<width>445</width>
+							<height>32</height>
+							<align>right</align>
+							<label>$INFO[ListItem.Label2]</label>
+							<font>font14</font>
+						</control>
+					</focusedlayout>
+				</control>
+			</control>
+			<control type="group">
+				<left>50</left>
+				<top>-204</top>
+				<width>885</width>
+				<height>234</height>
+				<visible>String.IsEqual(Window(Home).Property(PlayerInfoDialogFocus),5553)</visible>
+				<control type="label">
+					<width>885</width>
+					<height>42</height>
+					<label>$LOCALIZE[16047]</label>
+					<font>font14</font>
+					<textcolor>button_focus</textcolor>
+				</control>
+				<control type="list" id="5563">
+					<top>42</top>
+					<width>885</width>
+					<height>192</height>
+					<orientation>vertical</orientation>
+					<itemlayout width="885" height="32">
+						<control type="label">
+							<width>430</width>
+							<height>32</height>
+							<label>$INFO[ListItem.Label]</label>
+							<font>font14</font>
+						</control>
+						<control type="label">
+							<left>440</left>
+							<width>445</width>
+							<height>32</height>
+							<align>right</align>
+							<label>$INFO[ListItem.Label2]</label>
+							<font>font14</font>
+						</control>
+					</itemlayout>
+					<focusedlayout width="885" height="32">
+						<control type="label">
+							<width>430</width>
+							<height>32</height>
+							<label>$INFO[ListItem.Label]</label>
+							<font>font14</font>
+						</control>
+						<control type="label">
+							<left>440</left>
+							<width>445</width>
+							<height>32</height>
+							<align>right</align>
+							<label>$INFO[ListItem.Label2]</label>
+							<font>font14</font>
+						</control>
+					</focusedlayout>
+				</control>
+			</control>
+			<control type="group">
+				<left>985</left>
+				<top>-204</top>
+				<width>885</width>
+				<height>234</height>
+				<visible>String.IsEqual(Window(Home).Property(PlayerInfoDialogFocus),5553)</visible>
+				<control type="label">
+					<width>885</width>
+					<height>42</height>
+					<label>$LOCALIZE[39236]</label>
+					<font>font14</font>
+					<textcolor>button_focus</textcolor>
+				</control>
+				<control type="list" id="5564">
+					<top>42</top>
+					<width>885</width>
+					<height>192</height>
+					<orientation>vertical</orientation>
+					<itemlayout width="885" height="32">
+						<control type="label">
+							<width>430</width>
+							<height>32</height>
+							<label>$INFO[ListItem.Label]</label>
+							<font>font14</font>
+						</control>
+						<control type="label">
+							<left>440</left>
+							<width>445</width>
+							<height>32</height>
+							<align>right</align>
+							<label>$INFO[ListItem.Label2]</label>
+							<font>font14</font>
+						</control>
+					</itemlayout>
+					<focusedlayout width="885" height="32">
+						<control type="label">
+							<width>430</width>
+							<height>32</height>
+							<label>$INFO[ListItem.Label]</label>
+							<font>font14</font>
+						</control>
+						<control type="label">
+							<left>440</left>
+							<width>445</width>
+							<height>32</height>
+							<align>right</align>
+							<label>$INFO[ListItem.Label2]</label>
+							<font>font14</font>
+						</control>
+					</focusedlayout>
+				</control>
 			</control>
 			<control type="grouplist">
 				<left>50</left>
@@ -133,241 +342,6 @@
 			<control type="grouplist">
 				<left>50</left>
 				<top>-204</top>
-				<visible>String.IsEqual(Window(Home).Property(PlayerInfoDialogFocus),5552)</visible>
-				<control type="label">
-					<width>885</width>
-					<height>50</height>
-					<aligny>bottom</aligny>
-					<label>$INFO[VideoPlayer.PresentationCodedSource,[COLOR button_focus]$LOCALIZE[31616]:[/COLOR] ]</label>
-					<font>font14</font>
-					<shadowcolor>black</shadowcolor>
-					<visible>!String.IsEmpty(VideoPlayer.PresentationCodedSource)</visible>
-				</control>
-				<control type="label">
-					<width>885</width>
-					<height>50</height>
-					<aligny>bottom</aligny>
-					<label>$INFO[VideoPlayer.VideoResolution,[COLOR button_focus]$LOCALIZE[31601]:[/COLOR] ] $VAR[VideoResolutionTypeVar]</label>
-					<font>font14</font>
-					<shadowcolor>black</shadowcolor>
-					<visible>!String.IsEmpty(VideoPlayer.VideoResolution)</visible>
-				</control>
-				<control type="label">
-					<width>885</width>
-					<height>50</height>
-					<label>$VAR[VideoHDRTypeVar,[COLOR button_focus]$LOCALIZE[20474]:[/COLOR] ]$INFO[VideoPlayer.HdrDetail, P]</label>
-					<font>font14</font>
-					<shadowcolor>black</shadowcolor>
-					<visible>!String.IsEmpty(VideoPlayer.HdrType)</visible>
-				</control>
-				<control type="label">
-					<width>885</width>
-					<height>50</height>
-					<aligny>bottom</aligny>
-					<label>$INFO[VideoPlayer.VideoAspect,[COLOR button_focus]$LOCALIZE[31602]: [/COLOR],:1]</label>
-					<font>font14</font>
-					<shadowcolor>black</shadowcolor>
-					<visible>!String.IsEmpty(VideoPlayer.VideoAspect)</visible>
-				</control>
-				<control type="label">
-					<width>885</width>
-					<height>50</height>
-					<aligny>bottom</aligny>
-					<label>$INFO[VideoPlayer.VideoBitrate,[COLOR button_focus]$LOCALIZE[31603]:[/COLOR] , kb/s]</label>
-					<font>font14</font>
-					<shadowcolor>black</shadowcolor>
-					<visible>!String.IsEmpty(VideoPlayer.VideoBitrate)</visible>
-				</control>
-			</control>
-			<control type="grouplist">
-				<left>985</left>
-				<top>-204</top>
-				<visible>String.IsEqual(Window(Home).Property(PlayerInfoDialogFocus),5552)</visible>
-				<control type="label">
-					<width>885</width>
-					<height>50</height>
-					<aligny>bottom</aligny>
-					<label>$VAR[AudioCodecVar,[COLOR button_focus]$LOCALIZE[31604]:[/COLOR] ]</label>
-					<font>font14</font>
-					<shadowcolor>black</shadowcolor>
-					<visible>!String.IsEmpty(VideoPlayer.AudioCodec)</visible>
-				</control>
-				<control type="label">
-					<width>885</width>
-					<height>50</height>
-					<aligny>bottom</aligny>
-					<label>$INFO[VideoPlayer.AudioChannels,[COLOR button_focus]$LOCALIZE[31605]:[/COLOR] ]</label>
-					<font>font14</font>
-					<shadowcolor>black</shadowcolor>
-					<visible>!String.IsEmpty(VideoPlayer.AudioChannels)</visible>
-				</control>
-				<control type="label">
-					<width>885</width>
-					<height>50</height>
-					<aligny>bottom</aligny>
-					<label>$INFO[VideoPlayer.AudioBitrate,[COLOR button_focus]$LOCALIZE[31606]:[/COLOR] , kb/s]</label>
-					<font>font14</font>
-					<shadowcolor>black</shadowcolor>
-					<visible>!String.IsEmpty(VideoPlayer.AudioBitrate)</visible>
-				</control>
-				<control type="label">
-					<width>880</width>
-					<height>38</height>
-					<label>$INFO[VideoPlayer.AudioLanguage,[COLOR button_focus]$LOCALIZE[21447]:[/COLOR] ]</label>
-					<font>font14</font>
-					<shadowcolor>black</shadowcolor>
-					<visible>!String.IsEmpty(VideoPlayer.AudioLanguage)</visible>
-				</control>
-			</control>
-			<control type="grouplist">
-				<left>985</left>
-				<top>-4</top>
-				<visible>String.IsEqual(Window(Home).Property(PlayerInfoDialogFocus),5552)</visible>
-				<control type="label">
-					<width>885</width>
-					<height>50</height>
-					<aligny>bottom</aligny>
-					<label>$INFO[VideoPlayer.SubtitleCodec,[COLOR button_focus]$LOCALIZE[31614]:[/COLOR] ]</label>
-					<font>font14</font>
-					<shadowcolor>black</shadowcolor>
-					<visible>VideoPlayer.HasSubtitles + VideoPlayer.SubtitlesEnabled + !String.IsEmpty(VideoPlayer.SubtitleCodec)</visible>
-				</control>
-				<control type="label">
-					<width>885</width>
-					<height>50</height>
-					<aligny>bottom</aligny>
-					<label>$INFO[VideoPlayer.SubtitlesLanguage,[COLOR button_focus]$LOCALIZE[31615]:[/COLOR] ]</label>
-					<font>font14</font>
-					<shadowcolor>black</shadowcolor>
-					<visible>VideoPlayer.HasSubtitles + VideoPlayer.SubtitlesEnabled + !String.IsEmpty(VideoPlayer.SubtitlesLanguage)</visible>
-				</control>
-			</control>
-			<control type="grouplist">
-				<left>50</left>
-				<top>-204</top>
-				<visible>String.IsEqual(Window(Home).Property(PlayerInfoDialogFocus),5553)</visible>
-				<control type="label">
-					<width>885</width>
-					<height>50</height>
-					<aligny>bottom</aligny>
-					<label>$INFO[Player.Process(videodecoder),[COLOR button_focus]$LOCALIZE[31139]:[/COLOR] ]$VAR[VideoHWDecoder, (,)]</label>
-					<font>font14</font>
-					<shadowcolor>black</shadowcolor>
-					<visible>!String.IsEmpty(Player.Process(videodecoder))</visible>
-				</control>
-				<control type="label">
-					<width>885</width>
-					<height>50</height>
-					<aligny>bottom</aligny>
-					<label>$INFO[Player.Process(pixformat),[COLOR button_focus]$LOCALIZE[31140]:[/COLOR] ]</label>
-					<font>font14</font>
-					<shadowcolor>black</shadowcolor>
-					<visible>!String.IsEmpty(Player.Process(pixformat))</visible>
-				</control>
-				<control type="label">
-					<width>885</width>
-					<height>50</height>
-					<aligny>bottom</aligny>
-					<label>$INFO[Player.Process(deintmethod),[COLOR button_focus]$LOCALIZE[16038]:[/COLOR] ]</label>
-					<font>font14</font>
-					<shadowcolor>black</shadowcolor>
-					<visible>!String.IsEmpty(Player.Process(deintmethod))</visible>
-				</control>
-				<control type="label">
-					<width>885</width>
-					<height>50</height>
-					<aligny>bottom</aligny>
-					<label>$INFO[Player.Process(videowidth),[COLOR button_focus]$LOCALIZE[38031]:[/COLOR] ,x]$INFO[Player.Process(videoheight)]$INFO[Player.Process(videoscantype)]$INFO[Player.Process(videodar),$COMMA , AR]$INFO[Player.Process(videofps),$COMMA , FPS]</label>
-					<font>font14</font>
-					<shadowcolor>black</shadowcolor>
-					<visible>!String.IsEmpty(Player.Process(videowidth))</visible>
-				</control>
-				<control type="label">
-					<width>885</width>
-					<height>50</height>
-					<label>$INFO[Player.CacheLevel,[COLOR button_focus]$LOCALIZE[31598]:[/COLOR] ,%]</label>
-					<font>font14</font>
-					<shadowcolor>black</shadowcolor>
-					<visible>!String.IsEmpty(Player.CacheLevel)</visible>
-				</control>
-				<control type="label">
-					<width>885</width>
-					<height>50</height>
-					<label>$INFO[Player.Process(presentationsource),[COLOR button_focus]SOURCE:[/COLOR] ]</label>
-					<font>font14</font>
-					<shadowcolor>black</shadowcolor>
-				</control>
-				<control type="label">
-					<width>885</width>
-					<height>50</height>
-					<label>$INFO[Player.Process(presentationprocessing),[COLOR button_focus]PROCESSING:[/COLOR] ]</label>
-					<font>font14</font>
-					<shadowcolor>black</shadowcolor>
-				</control>
-				<control type="label">
-					<width>885</width>
-					<height>50</height>
-					<label>$INFO[Player.Process(presentationqualified),[COLOR button_focus]QUALIFIED:[/COLOR] ]</label>
-					<font>font14</font>
-					<shadowcolor>black</shadowcolor>
-				</control>
-				<control type="label">
-					<width>885</width>
-					<height>50</height>
-					<label>$INFO[Player.Process(presentationrealized),[COLOR button_focus]REALIZED:[/COLOR] ]</label>
-					<font>font14</font>
-					<shadowcolor>black</shadowcolor>
-				</control>
-			</control>
-			<control type="grouplist">
-				<left>985</left>
-				<top>-204</top>
-				<visible>String.IsEqual(Window(Home).Property(PlayerInfoDialogFocus),5553)</visible>
-				<control type="label">
-					<width>885</width>
-					<height>50</height>
-					<aligny>bottom</aligny>
-					<label>$INFO[Player.Process(audiodecoder),[COLOR button_focus]$LOCALIZE[31599]:[/COLOR] ]</label>
-					<font>font14</font>
-					<shadowcolor>black</shadowcolor>
-					<visible>!String.IsEmpty(Player.Process(audiodecoder))</visible>
-				</control>
-				<control type="label">
-					<width>885</width>
-					<height>50</height>
-					<aligny>bottom</aligny>
-					<label>$INFO[Player.Process(audiochannels),[COLOR button_focus]$LOCALIZE[31605]:[/COLOR] ]</label>
-					<font>font14</font>
-					<shadowcolor>black</shadowcolor>
-					<visible>!String.IsEmpty(Player.Process(audiochannels))</visible>
-				</control>
-				<control type="label">
-					<width>885</width>
-					<height>50</height>
-					<aligny>bottom</aligny>
-					<label>$INFO[Player.Process(audiobitspersample),[COLOR button_focus]$LOCALIZE[460]:[/COLOR] , bits]$INFO[Player.Process(audiosamplerate),$COMMA , Hz]</label>
-					<font>font14</font>
-					<shadowcolor>black</shadowcolor>
-					<visible>!String.IsEmpty(Player.Process(audiobitspersample))</visible>
-				</control>
-			</control>
-			<control type="grouplist">
-				<left>985</left>
-				<top>-4</top>
-				<visible>String.IsEqual(Window(Home).Property(PlayerInfoDialogFocus),5553)</visible>
-				<control type="label">
-					<width>885</width>
-					<height>50</height>
-					<aligny>bottom</aligny>
-					<label>$INFO[Player.Process(subtitledecoder),[COLOR button_focus]$LOCALIZE[31613]:[/COLOR] ]</label>
-					<font>font14</font>
-					<shadowcolor>black</shadowcolor>
-					<visible>VideoPlayer.HasSubtitles + VideoPlayer.SubtitlesEnabled + !String.IsEmpty(Player.Process(subtitledecoder))</visible>
-				</control>
-			</control>
-			<control type="grouplist">
-				<left>50</left>
-				<top>-204</top>
 				<visible>String.IsEqual(Window(Home).Property(PlayerInfoDialogFocus),5554)</visible>
 				<control type="label">
 					<width>1820</width>
@@ -446,14 +420,14 @@
 					<width>auto</width>
 					<height>100</height>
 					<textoffsetx>40</textoffsetx>
-					<label>$LOCALIZE[31610]</label>
+					<label>$LOCALIZE[291]</label>
 					<onfocus>SetProperty(PlayerInfoDialogFocus,5552,Home)</onfocus>
 				</control>
 				<control type="button" id="5553">
 					<width>auto</width>
 					<height>100</height>
 					<textoffsetx>40</textoffsetx>
-					<label>$LOCALIZE[31138]</label>
+					<label>$LOCALIZE[292]</label>
 					<onfocus>SetProperty(PlayerInfoDialogFocus,5553,Home)</onfocus>
 				</control>
 				<control type="button" id="5554">
