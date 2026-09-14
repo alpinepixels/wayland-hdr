@@ -18,6 +18,7 @@
 #include "cores/AudioEngine/AEResampleFactory.h"
 #include "cores/AudioEngine/Encoders/AEEncoderFFmpeg.h"
 #include "cores/AudioEngine/Interfaces/IAudioCallback.h"
+#include "cores/AudioEngine/Interfaces/AudioOutputDescriptor.h"
 #include "cores/AudioEngine/Utils/AEStreamData.h"
 #include "cores/AudioEngine/Utils/AEStreamInfo.h"
 #include "cores/AudioEngine/Utils/AEUtil.h"
@@ -76,6 +77,156 @@ const char* A66SyncStateName(CAESyncInfo::AESyncState state)
 bool IsDefaultDevice(const AESinkDevice& device)
 {
   return StringUtils::EqualsNoCase(device.name, "default");
+}
+
+KODI::AUDIO::AudioOutputDataFormat MapAudioOutputDataFormat(AEDataFormat format)
+{
+  using KODI::AUDIO::AudioOutputDataFormat;
+
+  switch (format)
+  {
+    case AE_FMT_U8:
+      return AudioOutputDataFormat::U8;
+    case AE_FMT_S16BE:
+      return AudioOutputDataFormat::S16BE;
+    case AE_FMT_S16LE:
+      return AudioOutputDataFormat::S16LE;
+    case AE_FMT_S16NE:
+      return AudioOutputDataFormat::S16NE;
+    case AE_FMT_S32BE:
+      return AudioOutputDataFormat::S32BE;
+    case AE_FMT_S32LE:
+      return AudioOutputDataFormat::S32LE;
+    case AE_FMT_S32NE:
+      return AudioOutputDataFormat::S32NE;
+    case AE_FMT_S24BE4:
+      return AudioOutputDataFormat::S24BE4;
+    case AE_FMT_S24LE4:
+      return AudioOutputDataFormat::S24LE4;
+    case AE_FMT_S24NE4:
+      return AudioOutputDataFormat::S24NE4;
+    case AE_FMT_S24NE4MSB:
+      return AudioOutputDataFormat::S24NE4MSB;
+    case AE_FMT_S24BE3:
+      return AudioOutputDataFormat::S24BE3;
+    case AE_FMT_S24LE3:
+      return AudioOutputDataFormat::S24LE3;
+    case AE_FMT_S24NE3:
+      return AudioOutputDataFormat::S24NE3;
+    case AE_FMT_DOUBLE:
+      return AudioOutputDataFormat::DOUBLE;
+    case AE_FMT_FLOAT:
+      return AudioOutputDataFormat::FLOAT;
+    case AE_FMT_RAW:
+      return AudioOutputDataFormat::RAW;
+    case AE_FMT_U8P:
+      return AudioOutputDataFormat::U8P;
+    case AE_FMT_S16NEP:
+      return AudioOutputDataFormat::S16NEP;
+    case AE_FMT_S32NEP:
+      return AudioOutputDataFormat::S32NEP;
+    case AE_FMT_S24NE4P:
+      return AudioOutputDataFormat::S24NE4P;
+    case AE_FMT_S24NE4MSBP:
+      return AudioOutputDataFormat::S24NE4MSBP;
+    case AE_FMT_S24NE3P:
+      return AudioOutputDataFormat::S24NE3P;
+    case AE_FMT_DOUBLEP:
+      return AudioOutputDataFormat::DOUBLEP;
+    case AE_FMT_FLOATP:
+      return AudioOutputDataFormat::FLOATP;
+    case AE_FMT_INVALID:
+    case AE_FMT_MAX:
+    default:
+      return AudioOutputDataFormat::UNKNOWN;
+  }
+}
+
+std::optional<KODI::AUDIO::AudioOutputStreamType> MapAudioOutputStreamType(
+    CAEStreamInfo::DataType type)
+{
+  using KODI::AUDIO::AudioOutputStreamType;
+
+  switch (type)
+  {
+    case CAEStreamInfo::STREAM_TYPE_AC3:
+      return AudioOutputStreamType::AC3;
+    case CAEStreamInfo::STREAM_TYPE_DTS_512:
+      return AudioOutputStreamType::DTS_512;
+    case CAEStreamInfo::STREAM_TYPE_DTS_1024:
+      return AudioOutputStreamType::DTS_1024;
+    case CAEStreamInfo::STREAM_TYPE_DTS_2048:
+      return AudioOutputStreamType::DTS_2048;
+    case CAEStreamInfo::STREAM_TYPE_DTSHD:
+      return AudioOutputStreamType::DTSHD;
+    case CAEStreamInfo::STREAM_TYPE_DTSHD_CORE:
+      return AudioOutputStreamType::DTSHD_CORE;
+    case CAEStreamInfo::STREAM_TYPE_EAC3:
+      return AudioOutputStreamType::EAC3;
+    case CAEStreamInfo::STREAM_TYPE_MLP:
+      return AudioOutputStreamType::MLP;
+    case CAEStreamInfo::STREAM_TYPE_TRUEHD:
+      return AudioOutputStreamType::TRUEHD;
+    case CAEStreamInfo::STREAM_TYPE_DTSHD_MA:
+      return AudioOutputStreamType::DTSHD_MA;
+    case CAEStreamInfo::STREAM_TYPE_NULL:
+    default:
+      return std::nullopt;
+  }
+}
+
+KODI::AUDIO::AudioOutputDescriptor MakeAudioOutputDescriptor(
+    const PhysicalOutputRealization& realization, bool iecPacked)
+{
+  using KODI::AUDIO::AudioOutputDataFormat;
+  using KODI::AUDIO::AudioOutputRoute;
+
+  KODI::AUDIO::AudioOutputDescriptor descriptor;
+  descriptor.backend = realization.backend;
+  descriptor.device = realization.openedDevice;
+  descriptor.sinkDataFormat = MapAudioOutputDataFormat(realization.format.m_dataFormat);
+  descriptor.sinkSampleRate = realization.format.m_sampleRate;
+  descriptor.sinkChannelCount = realization.format.m_channelLayout.Count();
+
+  if (iecPacked)
+    descriptor.route = AudioOutputRoute::IEC_PACKED;
+  else if (descriptor.sinkDataFormat == AudioOutputDataFormat::RAW)
+    descriptor.route = AudioOutputRoute::RAW;
+  else if (descriptor.sinkDataFormat != AudioOutputDataFormat::UNKNOWN)
+    descriptor.route = AudioOutputRoute::PCM;
+
+  if (descriptor.route == AudioOutputRoute::PCM)
+  {
+    std::uint64_t channelLayout{0};
+    bool valid = realization.format.m_channelLayout.Count() > 0;
+    for (unsigned int i = 0; i < realization.format.m_channelLayout.Count(); ++i)
+    {
+      const std::uint64_t mask =
+          CAEUtil::GetAVChannelMask(realization.format.m_channelLayout[i]);
+      if (mask == 0 || (channelLayout & mask) != 0)
+      {
+        valid = false;
+        break;
+      }
+      channelLayout |= mask;
+    }
+
+    if (valid)
+      descriptor.sinkChannelLayout = channelLayout;
+  }
+
+  if (descriptor.route == AudioOutputRoute::RAW ||
+      descriptor.route == AudioOutputRoute::IEC_PACKED)
+  {
+    descriptor.encodedStreamType =
+        MapAudioOutputStreamType(realization.format.m_streamInfo.m_type);
+    if (realization.format.m_streamInfo.m_sampleRate > 0)
+      descriptor.encodedSampleRate = realization.format.m_streamInfo.m_sampleRate;
+    if (realization.format.m_streamInfo.m_channels > 0)
+      descriptor.encodedChannelCount = realization.format.m_streamInfo.m_channels;
+  }
+
+  return descriptor;
 }
 
 bool IsSameDevice(const std::string& driver, const std::string& name, const AESinkDevice& device)
@@ -885,6 +1036,12 @@ bool CEngineStats::GetAudioPresentationInfo(
   if (resolution.status ==
       PresentedAudioSourceResolutionStatus::RESOLVED)
     info.source = resolution.source->descriptor;
+
+  if (frontier.outputRealization)
+  {
+    info.output = MakeAudioOutputDescriptor(
+        *frontier.outputRealization, frontier.iecPacked);
+  }
 
   return true;
 }

@@ -10294,7 +10294,150 @@ TEST(TestActiveAESinkPassthrough,
   KODI::AUDIO::AudioPresentationInfo info;
   ASSERT_TRUE(stats.GetAudioPresentationInfo(info));
   EXPECT_FALSE(info.source);
+  EXPECT_FALSE(info.output);
   EXPECT_NEAR(info.presentationHeadPtsMs, 1005.0, 0.25);
+}
+
+TEST(TestActiveAESinkPassthrough, AudioPresentationInfoCopiesRealizedPcmOutput)
+{
+  auto authority = std::make_shared<ActiveAE::AudioSubmissionAuthority>();
+  auto receipt = MakeA66PostPhysicalReceipt(
+      authority, 0, 480, 1, 0, 480, 480, 48000, 1000.0, 20.0,
+      ActiveAE::AudioPresentationProjection::PHYSICAL_RATE_LINEAR);
+
+  auto realization = std::make_shared<ActiveAE::PhysicalOutputRealization>();
+  realization->backend = "PCM-BACKEND";
+  realization->openedDevice = "pcm-device";
+  realization->format.m_dataFormat = AE_FMT_FLOAT;
+  realization->format.m_sampleRate = 48000;
+  realization->format.m_channelLayout += AE_CH_FL;
+  realization->format.m_channelLayout += AE_CH_FR;
+  realization->format.m_streamInfo.m_type = CAEStreamInfo::STREAM_TYPE_TRUEHD;
+  receipt.outputRealization = realization;
+
+  ActiveAE::CEngineStats stats;
+  stats.Reset(48000, false);
+  ASSERT_TRUE(stats.ObserveAudioPresentationPhysicalReceipt(receipt));
+  ASSERT_TRUE(stats.PublishAudioPresentationFrontier(
+      MakeA66StatsFrontierFromReceipt(receipt, 0.005)));
+
+  KODI::AUDIO::AudioPresentationInfo info;
+  ASSERT_TRUE(stats.GetAudioPresentationInfo(info));
+  ASSERT_TRUE(info.output);
+  EXPECT_EQ(info.output->route, KODI::AUDIO::AudioOutputRoute::PCM);
+  EXPECT_EQ(info.output->backend, "PCM-BACKEND");
+  EXPECT_EQ(info.output->device, "pcm-device");
+  EXPECT_EQ(info.output->sinkDataFormat, KODI::AUDIO::AudioOutputDataFormat::FLOAT);
+  EXPECT_EQ(info.output->sinkSampleRate, 48000U);
+  EXPECT_EQ(info.output->sinkChannelCount, 2U);
+  ASSERT_TRUE(info.output->sinkChannelLayout);
+  EXPECT_EQ(*info.output->sinkChannelLayout,
+            CAEUtil::GetAVChannelMask(AE_CH_FL) | CAEUtil::GetAVChannelMask(AE_CH_FR));
+  EXPECT_FALSE(info.output->encodedStreamType);
+  EXPECT_FALSE(info.output->encodedSampleRate);
+  EXPECT_FALSE(info.output->encodedChannelCount);
+}
+
+TEST(TestActiveAESinkPassthrough, AudioPresentationInfoOmitsEmptyPcmChannelLayout)
+{
+  auto authority = std::make_shared<ActiveAE::AudioSubmissionAuthority>();
+  auto receipt = MakeA66PostPhysicalReceipt(
+      authority, 0, 480, 1, 0, 480, 480, 48000, 1000.0, 20.0,
+      ActiveAE::AudioPresentationProjection::PHYSICAL_RATE_LINEAR);
+
+  auto realization = std::make_shared<ActiveAE::PhysicalOutputRealization>();
+  realization->format.m_dataFormat = AE_FMT_FLOAT;
+  realization->format.m_sampleRate = 48000;
+  receipt.outputRealization = realization;
+
+  ActiveAE::CEngineStats stats;
+  stats.Reset(48000, false);
+  ASSERT_TRUE(stats.ObserveAudioPresentationPhysicalReceipt(receipt));
+  ASSERT_TRUE(stats.PublishAudioPresentationFrontier(
+      MakeA66StatsFrontierFromReceipt(receipt, 0.005)));
+
+  KODI::AUDIO::AudioPresentationInfo info;
+  ASSERT_TRUE(stats.GetAudioPresentationInfo(info));
+  ASSERT_TRUE(info.output);
+  EXPECT_EQ(info.output->route, KODI::AUDIO::AudioOutputRoute::PCM);
+  EXPECT_EQ(info.output->sinkChannelCount, 0U);
+  EXPECT_FALSE(info.output->sinkChannelLayout);
+}
+
+TEST(TestActiveAESinkPassthrough, AudioPresentationInfoCopiesRealizedRawOutput)
+{
+  auto authority = std::make_shared<ActiveAE::AudioSubmissionAuthority>();
+  auto receipt = MakeA66PostPhysicalReceipt(
+      authority, 0, 480, 1, 0, 480, 480, 48000, 1000.0, 20.0,
+      ActiveAE::AudioPresentationProjection::PHYSICAL_RATE_LINEAR);
+
+  auto realization = std::make_shared<ActiveAE::PhysicalOutputRealization>();
+  realization->backend = "RAW-BACKEND";
+  realization->openedDevice = "raw-device";
+  realization->format.m_dataFormat = AE_FMT_RAW;
+  realization->format.m_sampleRate = 48000;
+  realization->format.m_streamInfo.m_type = CAEStreamInfo::STREAM_TYPE_AC3;
+  realization->format.m_streamInfo.m_sampleRate = 48000;
+  realization->format.m_streamInfo.m_channels = 2;
+  receipt.outputRealization = realization;
+
+  ActiveAE::CEngineStats stats;
+  stats.Reset(48000, false);
+  ASSERT_TRUE(stats.ObserveAudioPresentationPhysicalReceipt(receipt));
+  ASSERT_TRUE(stats.PublishAudioPresentationFrontier(
+      MakeA66StatsFrontierFromReceipt(receipt, 0.005)));
+
+  KODI::AUDIO::AudioPresentationInfo info;
+  ASSERT_TRUE(stats.GetAudioPresentationInfo(info));
+  ASSERT_TRUE(info.output);
+  EXPECT_EQ(info.output->route, KODI::AUDIO::AudioOutputRoute::RAW);
+  EXPECT_EQ(info.output->sinkDataFormat, KODI::AUDIO::AudioOutputDataFormat::RAW);
+  ASSERT_TRUE(info.output->encodedStreamType);
+  EXPECT_EQ(*info.output->encodedStreamType,
+            KODI::AUDIO::AudioOutputStreamType::AC3);
+  EXPECT_EQ(info.output->encodedSampleRate, 48000U);
+  EXPECT_EQ(info.output->encodedChannelCount, 2U);
+  EXPECT_FALSE(info.output->sinkChannelLayout);
+}
+
+TEST(TestActiveAESinkPassthrough,
+     AudioPresentationInfoCopiesIecPackedOutputWithPrecedence)
+{
+  auto authority = std::make_shared<ActiveAE::AudioSubmissionAuthority>();
+  auto receipt = MakeA66PostPhysicalReceipt(
+      authority, 0, 480, 1, 0, 480, 480, 48000, 1000.0, 20.0,
+      ActiveAE::AudioPresentationProjection::PHYSICAL_RATE_LINEAR);
+
+  auto realization = std::make_shared<ActiveAE::PhysicalOutputRealization>();
+  realization->backend = "IEC-BACKEND";
+  realization->openedDevice = "iec-device";
+  realization->format.m_dataFormat = AE_FMT_FLOAT;
+  realization->format.m_sampleRate = 192000;
+  realization->format.m_channelLayout += AE_CH_FL;
+  realization->format.m_channelLayout += AE_CH_FR;
+  realization->format.m_streamInfo.m_type = CAEStreamInfo::STREAM_TYPE_TRUEHD;
+  realization->format.m_streamInfo.m_sampleRate = 192000;
+  realization->format.m_streamInfo.m_channels = 2;
+  receipt.outputRealization = realization;
+  receipt.presentation.iecPacked = true;
+
+  ActiveAE::CEngineStats stats;
+  stats.Reset(48000, false);
+  ASSERT_TRUE(stats.ObserveAudioPresentationPhysicalReceipt(receipt));
+  ASSERT_TRUE(stats.PublishAudioPresentationFrontier(
+      MakeA66StatsFrontierFromReceipt(receipt, 0.005)));
+
+  KODI::AUDIO::AudioPresentationInfo info;
+  ASSERT_TRUE(stats.GetAudioPresentationInfo(info));
+  ASSERT_TRUE(info.output);
+  EXPECT_EQ(info.output->route, KODI::AUDIO::AudioOutputRoute::IEC_PACKED);
+  EXPECT_EQ(info.output->sinkDataFormat, KODI::AUDIO::AudioOutputDataFormat::FLOAT);
+  EXPECT_EQ(info.output->encodedStreamType,
+            std::optional<KODI::AUDIO::AudioOutputStreamType>{
+                KODI::AUDIO::AudioOutputStreamType::TRUEHD});
+  EXPECT_EQ(info.output->encodedSampleRate, 192000U);
+  EXPECT_EQ(info.output->encodedChannelCount, 2U);
+  EXPECT_FALSE(info.output->sinkChannelLayout);
 }
 
 TEST(TestActiveAESinkPassthrough,
@@ -10309,10 +10452,14 @@ TEST(TestActiveAESinkPassthrough,
       authority, 0, 480, 1, 0, 480, 480, 48000, 1000.0, 20.0,
       ActiveAE::AudioPresentationProjection::MEDIA_INTERVAL_LINEAR);
   older.presentation.sourceSpan = {7, 1, 40, 40};
+  older.outputRealization = MakeA3bOutputRealization(91);
+  older.presentation.iecPacked = false;
   auto newer = MakeA66PostPhysicalReceipt(
       authority, 480, 960, 2, 0, 480, 480, 48000, 1020.0, 20.0,
       ActiveAE::AudioPresentationProjection::MEDIA_INTERVAL_LINEAR);
   newer.presentation.sourceSpan = {7, 1, 41, 41};
+  newer.outputRealization = MakeA3bOutputRealization(92);
+  newer.presentation.iecPacked = true;
 
   ActiveAE::CEngineStats stats;
   stats.Reset(48000, true);
@@ -10325,12 +10472,18 @@ TEST(TestActiveAESinkPassthrough,
   ASSERT_TRUE(stats.GetAudioPresentationInfo(info));
   ASSERT_TRUE(info.source);
   EXPECT_EQ(info.source->codec, 100);
+  ASSERT_TRUE(info.output);
+  EXPECT_EQ(info.output->route, KODI::AUDIO::AudioOutputRoute::PCM);
+  EXPECT_EQ(info.output->backend, "A3B-TEST");
 
   ASSERT_TRUE(stats.PublishAudioPresentationFrontier(
       MakeA66StatsFrontierFromReceipt(newer, 0.005)));
   ASSERT_TRUE(stats.GetAudioPresentationInfo(info));
   ASSERT_TRUE(info.source);
   EXPECT_EQ(info.source->codec, 101);
+  ASSERT_TRUE(info.output);
+  EXPECT_EQ(info.output->route, KODI::AUDIO::AudioOutputRoute::IEC_PACKED);
+  EXPECT_EQ(info.output->backend, "A3B-TEST");
   EXPECT_NEAR(info.presentationHeadPtsMs, 1030.0, 0.25);
 }
 
@@ -10359,6 +10512,7 @@ TEST(TestActiveAESinkPassthrough,
   authority->generation.fetch_add(1, std::memory_order_acq_rel);
   EXPECT_FALSE(stats.GetAudioPresentationInfo(info));
   EXPECT_FALSE(info.source);
+  EXPECT_FALSE(info.output);
   EXPECT_DOUBLE_EQ(info.presentationHeadPtsMs, 0.0);
 }
 
@@ -10480,10 +10634,16 @@ TEST(TestActiveAESinkPassthrough, PhysicalSinkDomainRetirementClearsPresentation
   EXPECT_EQ(before.outputRealization, receipt.outputRealization);
   EXPECT_TRUE(before.iecPacked);
 
+  KODI::AUDIO::AudioPresentationInfo info;
+  ASSERT_TRUE(stats.GetAudioPresentationInfo(info));
+  ASSERT_TRUE(info.output);
+
   stats.RetirePhysicalSinkDomain();
 
   ActiveAE::CEngineStats::AudioPresentationFrontier after;
   EXPECT_FALSE(stats.GetAudioPresentationFrontier(after));
+  EXPECT_FALSE(stats.GetAudioPresentationInfo(info));
+  EXPECT_FALSE(info.output);
 }
 
 TEST(TestActiveAESinkPassthrough,

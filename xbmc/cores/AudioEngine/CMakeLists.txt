@@ -37,6 +37,7 @@ set(HEADERS AEResampleFactory.h
             Interfaces/AESound.h
             Interfaces/AEStream.h
             Interfaces/IAudioCallback.h
+            Interfaces/AudioOutputDescriptor.h
             Interfaces/ThreadedAE.h
             Utils/AEAudioFormat.h
             Utils/AEBitstreamPacker.h
