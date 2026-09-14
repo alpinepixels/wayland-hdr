@@ -30,6 +30,7 @@ set(HEADERS AEResampleFactory.h
             Engines/ActiveAE/ActiveAESettings.h
             Interfaces/AE.h
             Interfaces/AEEncoder.h
+            Interfaces/AudioPresentationInfo.h
             Interfaces/AEResample.h
             Interfaces/AESink.h
             Interfaces/AESound.h

@@ -8,6 +8,8 @@
 
 #pragma once
 
+#include "cores/AudioEngine/Interfaces/AudioPresentationInfo.h"
+
 #include "cores/AudioEngine/Interfaces/AEStreamLifecycle.h"
 
 #include "cores/AudioEngine/Utils/AEAudioFormat.h"
@@ -316,6 +318,13 @@ public:
    * \return Returns true on success, else false.
    */
   virtual bool GetCurrentSinkFormat(AEAudioFormat &SinkFormat) { return false; }
+
+  virtual bool GetAudioPresentationInfo(
+      KODI::AUDIO::AudioPresentationInfo& info)
+  {
+    info = {};
+    return false;
+  }
 
 private:
   friend class IAEStreamDeleter;

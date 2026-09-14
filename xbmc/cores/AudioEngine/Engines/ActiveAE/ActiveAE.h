@@ -368,6 +368,9 @@ public:
   bool GetAudioPresentationFrontier(
       AudioPresentationFrontier& frontier);
 
+  bool GetAudioPresentationInfo(
+      KODI::AUDIO::AudioPresentationInfo& info);
+
   // Resolve source provenance only through the exact authority and span
   // carried by one current presentation frontier.
   std::optional<QualifiedAudioSource> ResolvePresentedAudioSource(
@@ -399,7 +402,28 @@ public:
   AEAudioFormat GetCurrentSinkFormat();
 
 private:
+  enum class PresentedAudioSourceResolutionStatus
+  {
+    UNAVAILABLE,
+    RESOLVED,
+    REVOKED,
+  };
+
+  struct PresentedAudioSourceResolution
+  {
+    PresentedAudioSourceResolutionStatus status{
+        PresentedAudioSourceResolutionStatus::UNAVAILABLE};
+    std::optional<QualifiedAudioSource> source;
+  };
+
   // Caller holds m_lock.
+  bool GetAudioPresentationFrontierLocked(
+      AudioPresentationFrontier& frontier);
+
+  // Caller holds m_lock.
+  PresentedAudioSourceResolution ResolvePresentedAudioSourceLocked(
+      const AudioPresentationFrontier& frontier) const;
+
   void ClearAudioPresentationPhysicalHistoryLocked();
 
 protected:
@@ -431,7 +455,7 @@ protected:
   bool m_sinkAvailable{false};
   bool m_pcmOutput;
   bool m_sinkNeedIecPack{false};
-  CCriticalSection m_lock;
+  mutable CCriticalSection m_lock;
   struct StreamStats
   {
     unsigned int m_streamId;
@@ -496,6 +520,8 @@ public:
   void DefaultDeviceChange() override;
   void DeviceCountChange(const std::string& driver) override;
   bool GetCurrentSinkFormat(AEAudioFormat &SinkFormat) override;
+  bool GetAudioPresentationInfo(
+      KODI::AUDIO::AudioPresentationInfo& info) override;
 
   void RegisterAudioCallback(IAudioCallback* pCallback) override;
   void UnregisterAudioCallback(IAudioCallback* pCallback) override;

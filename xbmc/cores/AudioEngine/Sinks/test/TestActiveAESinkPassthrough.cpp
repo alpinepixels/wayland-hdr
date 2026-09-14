@@ -9808,6 +9808,130 @@ TEST(TestActiveAESinkPassthrough,
 }
 
 TEST(TestActiveAESinkPassthrough,
+     AudioPresentationInfoRequiresExactCurrentFrontier)
+{
+  ActiveAE::CEngineStats stats;
+  stats.Reset(48000, false);
+
+  KODI::AUDIO::AudioPresentationInfo info;
+  EXPECT_FALSE(stats.GetAudioPresentationInfo(info));
+}
+
+TEST(TestActiveAESinkPassthrough,
+     AudioPresentationInfoCopiesQualifiedHeadSource)
+{
+  auto authority =
+      std::make_shared<ActiveAE::AudioSubmissionAuthority>();
+  RecordA66Source(authority, 40, 7, 100);
+
+  auto receipt = MakeA66PostPhysicalReceipt(
+      authority, 0, 480, 1, 0, 480, 480, 48000, 1000.0, 20.0,
+      ActiveAE::AudioPresentationProjection::PHYSICAL_RATE_LINEAR);
+  receipt.presentation.sourceSpan =
+      {receipt.streamId, receipt.generation, 40, 40};
+
+  ActiveAE::CEngineStats stats;
+  stats.Reset(48000, false);
+  ASSERT_TRUE(stats.ObserveAudioPresentationPhysicalReceipt(receipt));
+  ASSERT_TRUE(stats.PublishAudioPresentationFrontier(
+      MakeA66StatsFrontierFromReceipt(receipt, 0.005)));
+
+  KODI::AUDIO::AudioPresentationInfo info;
+  ASSERT_TRUE(stats.GetAudioPresentationInfo(info));
+  EXPECT_NEAR(info.presentationHeadPtsMs, 1005.0, 0.25);
+  ASSERT_TRUE(info.source);
+  EXPECT_EQ(info.source->codec, 100);
+  EXPECT_EQ(info.source->selectedStream.demuxerId, 3);
+  EXPECT_EQ(info.source->selectedStream.uniqueId, 7);
+}
+
+TEST(TestActiveAESinkPassthrough,
+     AudioPresentationInfoMayOmitUnavailableSourceMetadata)
+{
+  auto authority =
+      std::make_shared<ActiveAE::AudioSubmissionAuthority>();
+  auto receipt = MakeA66PostPhysicalReceipt(
+      authority, 0, 480, 1, 0, 480, 480, 48000, 1000.0, 20.0,
+      ActiveAE::AudioPresentationProjection::PHYSICAL_RATE_LINEAR);
+
+  ActiveAE::CEngineStats stats;
+  stats.Reset(48000, false);
+  ASSERT_TRUE(stats.ObserveAudioPresentationPhysicalReceipt(receipt));
+  ASSERT_TRUE(stats.PublishAudioPresentationFrontier(
+      MakeA66StatsFrontierFromReceipt(receipt, 0.005)));
+
+  KODI::AUDIO::AudioPresentationInfo info;
+  ASSERT_TRUE(stats.GetAudioPresentationInfo(info));
+  EXPECT_FALSE(info.source);
+  EXPECT_NEAR(info.presentationHeadPtsMs, 1005.0, 0.25);
+}
+
+TEST(TestActiveAESinkPassthrough,
+     AudioPresentationInfoFollowsHeadInsteadOfNewestSubmission)
+{
+  auto authority =
+      std::make_shared<ActiveAE::AudioSubmissionAuthority>();
+  RecordA66Source(authority, 40, 7, 100);
+  RecordA66Source(authority, 41, 8, 101);
+
+  auto older = MakeA66PostPhysicalReceipt(
+      authority, 0, 480, 1, 0, 480, 480, 48000, 1000.0, 20.0,
+      ActiveAE::AudioPresentationProjection::MEDIA_INTERVAL_LINEAR);
+  older.presentation.sourceSpan = {7, 1, 40, 40};
+  auto newer = MakeA66PostPhysicalReceipt(
+      authority, 480, 960, 2, 0, 480, 480, 48000, 1020.0, 20.0,
+      ActiveAE::AudioPresentationProjection::MEDIA_INTERVAL_LINEAR);
+  newer.presentation.sourceSpan = {7, 1, 41, 41};
+
+  ActiveAE::CEngineStats stats;
+  stats.Reset(48000, true);
+  ASSERT_TRUE(stats.ObserveAudioPresentationPhysicalReceipt(older));
+  ASSERT_TRUE(stats.ObserveAudioPresentationPhysicalReceipt(newer));
+  ASSERT_TRUE(stats.PublishAudioPresentationFrontier(
+      MakeA66StatsFrontierFromReceipt(newer, 0.015)));
+
+  KODI::AUDIO::AudioPresentationInfo info;
+  ASSERT_TRUE(stats.GetAudioPresentationInfo(info));
+  ASSERT_TRUE(info.source);
+  EXPECT_EQ(info.source->codec, 100);
+
+  ASSERT_TRUE(stats.PublishAudioPresentationFrontier(
+      MakeA66StatsFrontierFromReceipt(newer, 0.005)));
+  ASSERT_TRUE(stats.GetAudioPresentationInfo(info));
+  ASSERT_TRUE(info.source);
+  EXPECT_EQ(info.source->codec, 101);
+  EXPECT_NEAR(info.presentationHeadPtsMs, 1030.0, 0.25);
+}
+
+TEST(TestActiveAESinkPassthrough,
+     AudioPresentationInfoInvalidatesOnSourceAuthorityRevoke)
+{
+  auto authority =
+      std::make_shared<ActiveAE::AudioSubmissionAuthority>();
+  RecordA66Source(authority, 40, 7, 100);
+  auto receipt = MakeA66PostPhysicalReceipt(
+      authority, 0, 480, 1, 0, 480, 480, 48000, 1000.0, 20.0,
+      ActiveAE::AudioPresentationProjection::PHYSICAL_RATE_LINEAR);
+  receipt.presentation.sourceSpan =
+      {receipt.streamId, receipt.generation, 40, 40};
+
+  ActiveAE::CEngineStats stats;
+  stats.Reset(48000, false);
+  ASSERT_TRUE(stats.ObserveAudioPresentationPhysicalReceipt(receipt));
+  ASSERT_TRUE(stats.PublishAudioPresentationFrontier(
+      MakeA66StatsFrontierFromReceipt(receipt, 0.005)));
+
+  KODI::AUDIO::AudioPresentationInfo info;
+  ASSERT_TRUE(stats.GetAudioPresentationInfo(info));
+  ASSERT_TRUE(info.source);
+
+  authority->generation.fetch_add(1, std::memory_order_acq_rel);
+  EXPECT_FALSE(stats.GetAudioPresentationInfo(info));
+  EXPECT_FALSE(info.source);
+  EXPECT_DOUBLE_EQ(info.presentationHeadPtsMs, 0.0);
+}
+
+TEST(TestActiveAESinkPassthrough,
      PreparedPcmPhysicalChunksRetainLogicalCarrierLineage)
 {
   ActiveAE::PreparedAudioSpan prepared;

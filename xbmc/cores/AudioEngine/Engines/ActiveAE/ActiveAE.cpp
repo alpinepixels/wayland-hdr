@@ -713,6 +713,12 @@ bool CEngineStats::GetAudioPresentationFrontier(
     AudioPresentationFrontier& frontier)
 {
   std::unique_lock lock(m_lock);
+  return GetAudioPresentationFrontierLocked(frontier);
+}
+
+bool CEngineStats::GetAudioPresentationFrontierLocked(
+    AudioPresentationFrontier& frontier)
+{
 
   if (m_audioPresentationAwaitingDiscard ||
       m_audioPresentationContaminated ||
@@ -763,10 +769,7 @@ bool CEngineStats::GetAudioPresentationFrontier(
         const auto authority =
             m_audioPresentationTimeline->Authority();
 
-        if (authority &&
-            authority->generation.load(
-                std::memory_order_acquire) ==
-                frontier.generation)
+        if (authority)
         {
           PresentationHeadProjection projection;
           if (m_audioPresentationTimeline->ProjectPresentationHead(
@@ -845,27 +848,75 @@ bool CEngineStats::GetAudioPresentationFrontier(
   }
 }
 
+bool CEngineStats::GetAudioPresentationInfo(
+    KODI::AUDIO::AudioPresentationInfo& info)
+{
+  std::unique_lock lock(m_lock);
+
+  info = {};
+
+  AudioPresentationFrontier frontier;
+  if (!GetAudioPresentationFrontierLocked(frontier))
+    return false;
+
+  const auto resolution =
+      ResolvePresentedAudioSourceLocked(frontier);
+  if (resolution.status ==
+      PresentedAudioSourceResolutionStatus::REVOKED)
+    return false;
+
+  info.presentationHeadPtsMs =
+      frontier.presentationHeadPtsMs;
+
+  if (resolution.status ==
+      PresentedAudioSourceResolutionStatus::RESOLVED)
+    info.source = resolution.source->descriptor;
+
+  return true;
+}
+
 std::optional<QualifiedAudioSource>
 CEngineStats::ResolvePresentedAudioSource(
     const AudioPresentationFrontier& frontier) const
 {
+  std::unique_lock lock(m_lock);
+  const auto resolution =
+      ResolvePresentedAudioSourceLocked(frontier);
+  if (resolution.status ==
+      PresentedAudioSourceResolutionStatus::RESOLVED)
+    return resolution.source;
+  return std::nullopt;
+}
+
+CEngineStats::PresentedAudioSourceResolution
+CEngineStats::ResolvePresentedAudioSourceLocked(
+    const AudioPresentationFrontier& frontier) const
+{
   if (!frontier.valid ||
-      !frontier.sourceSpan.IsValid() ||
-      !frontier.sourceAuthority ||
-      frontier.sourceSpan.streamId != frontier.streamId ||
-      frontier.sourceSpan.submissionGeneration != frontier.generation ||
-      frontier.sourceAuthority->generation.load(
+      !frontier.sourceAuthority)
+  {
+    return {};
+  }
+
+  if (frontier.sourceAuthority->generation.load(
           std::memory_order_acquire) != frontier.generation)
   {
-    return std::nullopt;
+    return {PresentedAudioSourceResolutionStatus::REVOKED, std::nullopt};
+  }
+
+  if (!frontier.sourceSpan.IsValid() ||
+      frontier.sourceSpan.streamId != frontier.streamId ||
+      frontier.sourceSpan.submissionGeneration != frontier.generation)
+  {
+    return {};
   }
 
   auto source = frontier.sourceAuthority->ResolveSource(
       frontier.sourceSpan);
   if (!source || !source->IsValid())
-    return std::nullopt;
+    return {};
 
-  return source;
+  return {PresentedAudioSourceResolutionStatus::RESOLVED, source};
 }
 
 void CEngineStats::UpdateSinkDelay(const AEDelayStatus& status, int samples)
@@ -5379,6 +5430,12 @@ bool CActiveAE::GetCurrentSinkFormat(AEAudioFormat &SinkFormat)
 {
   SinkFormat = m_stats.GetCurrentSinkFormat();
   return true;
+}
+
+bool CActiveAE::GetAudioPresentationInfo(
+    KODI::AUDIO::AudioPresentationInfo& info)
+{
+  return m_stats.GetAudioPresentationInfo(info);
 }
 
 void CActiveAE::OnLostDisplay()
