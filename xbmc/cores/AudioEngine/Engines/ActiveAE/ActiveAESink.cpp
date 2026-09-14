@@ -2350,6 +2350,12 @@ void CActiveAESink::ReconcilePreparedPhysicalCursor()
     frontier.sourceSpan =
         receipt.presentation.sourceSpan;
 
+    frontier.outputRealization =
+        receipt.outputRealization;
+
+    frontier.iecPacked =
+        receipt.presentation.iecPacked;
+
     // This is the logical realised-carrier prefix crossed physically.
     //
     // Never substitute:
@@ -2727,6 +2733,9 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples)
 
       preparedSpan.submissionClass =
           pending->submissionClass;
+
+      preparedSpan.outputRealization =
+          m_physicalOutputRealization;
 
       if (samples)
       {
@@ -3212,6 +3221,12 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples)
               {
                 frontier.sourceSpan = *sourceSpan;
               }
+
+              frontier.outputRealization =
+                  m_physicalOutputRealization;
+
+              frontier.iecPacked =
+                  pending->iecPacked;
 
               frontier.acceptedCarrierFrames =
                   acceptedTotal;

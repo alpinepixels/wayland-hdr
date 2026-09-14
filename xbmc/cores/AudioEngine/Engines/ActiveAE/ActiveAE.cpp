@@ -667,6 +667,9 @@ bool CEngineStats::PublishAudioPresentationFrontier(
       m_audioPresentationTimeline->Generation() == frontier.generation &&
       m_audioPresentationTimeline->TailSequence() == frontier.sequence)
   {
+    qualifiedFrontier.outputRealization.reset();
+    qualifiedFrontier.iecPacked = false;
+
     const auto authority =
         m_audioPresentationTimeline->Authority();
 
@@ -691,6 +694,8 @@ bool CEngineStats::PublishAudioPresentationFrontier(
     {
       qualifiedFrontier.sourceSpan = projection.sourceSpan;
       qualifiedFrontier.sourceAuthority = projection.sourceAuthority;
+      qualifiedFrontier.outputRealization = projection.outputRealization;
+      qualifiedFrontier.iecPacked = projection.iecPacked;
     }
   }
 
@@ -766,6 +771,9 @@ bool CEngineStats::GetAudioPresentationFrontierLocked(
           m_audioPresentationTimeline->Generation() == frontier.generation &&
           m_audioPresentationTimeline->TailSequence() == frontier.sequence)
       {
+        frontier.outputRealization.reset();
+        frontier.iecPacked = false;
+
         const auto authority =
             m_audioPresentationTimeline->Authority();
 
@@ -777,6 +785,8 @@ bool CEngineStats::GetAudioPresentationFrontierLocked(
           {
             frontier.sourceSpan = projection.sourceSpan;
             frontier.sourceAuthority = projection.sourceAuthority;
+            frontier.outputRealization = projection.outputRealization;
+            frontier.iecPacked = projection.iecPacked;
           }
         }
       }
@@ -838,6 +848,10 @@ bool CEngineStats::GetAudioPresentationFrontierLocked(
           projection.sourceSpan;
       frontier.sourceAuthority =
           projection.sourceAuthority;
+      frontier.outputRealization =
+          projection.outputRealization;
+      frontier.iecPacked =
+          projection.iecPacked;
 
       return true;
     }

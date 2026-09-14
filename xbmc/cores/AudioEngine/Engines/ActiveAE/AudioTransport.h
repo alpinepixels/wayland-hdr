@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "cores/AudioEngine/Interfaces/AudioSourceDescriptor.h"
+#include "cores/AudioEngine/Engines/ActiveAE/PhysicalOutputRealization.h"
 
 namespace ActiveAE
 {
@@ -162,6 +163,10 @@ struct PreparedAudioSpan
   // Lifetime-safe revocation authority.
   std::shared_ptr<AudioSubmissionAuthority> authority;
 
+  // Immutable physical output facts captured when this exact carrier enters
+  // sink-owned PREPARED transport.
+  std::shared_ptr<const PhysicalOutputRealization> outputRealization;
+
   // Position of this prepared range inside the logical realised carrier.
   unsigned int carrierOffsetFrames{0};
   unsigned int totalCarrierFrames{0};
@@ -247,6 +252,8 @@ struct PresentationHeadProjection
   double presentationHeadPtsMs{0.0};
   AudioSourceOrdinalSpan sourceSpan{};
   std::shared_ptr<AudioSubmissionAuthority> sourceAuthority;
+  std::shared_ptr<const PhysicalOutputRealization> outputRealization;
+  bool iecPacked{false};
 };
 
 
@@ -280,6 +287,8 @@ struct PhysicalAudioReceipt
   std::uint8_t submissionClass{0};
 
   std::shared_ptr<AudioSubmissionAuthority> authority;
+
+  std::shared_ptr<const PhysicalOutputRealization> outputRealization;
 
   // Logical realised-carrier coordinates for this receipt.
   unsigned int carrierBeginFrame{0};
@@ -486,8 +495,12 @@ struct PostPhysicalPresentationSpan
 
   std::shared_ptr<AudioSubmissionAuthority> authority;
 
+  std::shared_ptr<const PhysicalOutputRealization> outputRealization;
+
   // Passive source lineage for the physically submitted slice.
   AudioSourceOrdinalSpan sourceSpan{};
+
+  bool iecPacked{false};
 
   AudioPresentationProjection projection{
       AudioPresentationProjection::NONE};
@@ -596,11 +609,17 @@ public:
     span.authority =
         receipt.authority;
 
+    span.outputRealization =
+        receipt.outputRealization;
+
     span.projection =
         receipt.presentation.projection;
 
     span.sourceSpan =
         receipt.presentation.sourceSpan;
+
+    span.iecPacked =
+        receipt.presentation.iecPacked;
 
     span.physicalDurationMs =
         physicalDurationMs;
@@ -702,6 +721,10 @@ public:
           m_spans.back().sourceSpan;
       projection.sourceAuthority =
           m_spans.back().authority;
+      projection.outputRealization =
+          m_spans.back().outputRealization;
+      projection.iecPacked =
+          m_spans.back().iecPacked;
 
       return true;
     }
@@ -749,6 +772,10 @@ public:
             span.sourceSpan;
         projection.sourceAuthority =
             span.authority;
+        projection.outputRealization =
+            span.outputRealization;
+        projection.iecPacked =
+            span.iecPacked;
 
         return true;
       }
@@ -1188,6 +1215,9 @@ public:
 
       receipt.authority =
           span.authority;
+
+      receipt.outputRealization =
+          span.outputRealization;
 
       receipt.carrierBeginFrame =
           static_cast<unsigned int>(

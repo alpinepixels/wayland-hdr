@@ -313,6 +313,9 @@ public:
     // This is a resolution capability, not a second lifetime authority.
     std::shared_ptr<AudioSubmissionAuthority> sourceAuthority;
 
+    std::shared_ptr<const PhysicalOutputRealization> outputRealization;
+    bool iecPacked{false};
+
     double acceptedEndPtsMs{0.0};
     AEDelayStatus physicalDelay{};
 

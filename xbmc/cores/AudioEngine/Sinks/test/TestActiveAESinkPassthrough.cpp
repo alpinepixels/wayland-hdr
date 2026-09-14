@@ -86,6 +86,8 @@ public:
     m_submittedThroughFrame = submittedThroughFrame;
   }
 
+  void SetDelaySeconds(double delaySeconds) { m_delaySeconds = delaySeconds; }
+
   bool WasPrepared() const
   {
     return m_prepared;
@@ -93,7 +95,7 @@ public:
 
 private:
   static constexpr std::uint64_t m_epoch{1};
-  static constexpr double m_delaySeconds{0.021};
+  double m_delaySeconds{0.021};
   bool m_prepared{false};
   std::uint64_t m_submittedThroughFrame{0};
 };
@@ -101,8 +103,12 @@ private:
 class CTestSinkGoneRecoverySink final : public IAESink
 {
 public:
-  CTestSinkGoneRecoverySink(bool recover, unsigned int* deinitializeCalls)
-    : m_recover(recover), m_deinitializeCallsOut(deinitializeCalls)
+  CTestSinkGoneRecoverySink(bool recover,
+                            unsigned int* deinitializeCalls,
+                            unsigned int* recoveryCalls)
+    : m_recover(recover),
+      m_deinitializeCallsOut(deinitializeCalls),
+      m_recoveryCallsOut(recoveryCalls)
   {
   }
 
@@ -131,11 +137,12 @@ public:
     return {AESinkTransportStatus::ACCEPTED, frames};
   }
 
-  void GetDelay(AEDelayStatus& status) override { status.SetDelay(0.0); }
+  void GetDelay(AEDelayStatus& status) override { status.SetDelay(m_delaySeconds); }
 
   bool RecoverFromSinkGone(std::string& deviceName) override
   {
     ++m_recoveryCalls;
+    ++*m_recoveryCallsOut;
     if (m_recover)
       deviceName = "successor";
     return m_recover;
@@ -153,6 +160,7 @@ public:
   {
     m_firstTransportStatus = status;
   }
+  void SetDelaySeconds(double delaySeconds) { m_delaySeconds = delaySeconds; }
 
   unsigned int m_tryCalls{0};
   unsigned int m_submissions{0};
@@ -166,7 +174,9 @@ public:
 private:
   bool m_recover;
   unsigned int* m_deinitializeCallsOut;
+  unsigned int* m_recoveryCallsOut;
   AESinkTransportStatus m_firstTransportStatus{AESinkTransportStatus::SINK_GONE};
+  double m_delaySeconds{0.0};
 };
 
 class CTestRealizationSink final : public IAESink
@@ -307,6 +317,23 @@ public:
         physicalFrames * m_sinkFormat.m_frameSize, 0);
   }
 
+  void RetainRawCarrier(CSampleBuffer* sample,
+                        unsigned int physicalFrames,
+                        bool iecPacked)
+  {
+    m_pendingTransport.emplace();
+    auto& pending = *m_pendingTransport;
+    pending.samples = sample;
+    pending.streamId = sample->audioSubmissionStreamId;
+    pending.generation = sample->audioSubmissionGeneration;
+    pending.sequence = sample->audioSubmissionSequence;
+    pending.submissionClass = sample->audioSubmissionClass;
+    pending.totalPhysicalFrames = physicalFrames;
+    pending.iecPacked = iecPacked;
+    if (iecPacked)
+      pending.packedData.assign(physicalFrames * m_sinkFormat.m_frameSize, 0);
+  }
+
   void RetainPcmCarrier(CSampleBuffer* sample,
                         unsigned int physicalFrames)
   {
@@ -348,6 +375,11 @@ public:
     ReconcilePreparedPhysicalCursor();
   }
 
+  void SetPreparedCursorDelayForTest(double delaySeconds)
+  {
+    m_preparedCursorSink->SetDelaySeconds(delaySeconds);
+  }
+
   bool WasPrepared() const
   {
     return m_preparedCursorSink &&
@@ -357,8 +389,10 @@ public:
   CTestSinkGoneRecoverySink* ConfigureSinkGoneRecovery(bool recover)
   {
     m_recoveryDeinitializeCalls = 0;
+    m_recoveryCalls = 0;
     auto sink =
-        std::make_unique<CTestSinkGoneRecoverySink>(recover, &m_recoveryDeinitializeCalls);
+        std::make_unique<CTestSinkGoneRecoverySink>(
+            recover, &m_recoveryDeinitializeCalls, &m_recoveryCalls);
     m_recoverySink = sink.get();
     m_sink = std::move(sink);
     m_device = "TEST:old";
@@ -685,6 +719,7 @@ public:
   int StateValue() const { return m_state; }
   CEvent* TransportWakeupEvent() { return &m_outMsgEvent; }
   unsigned int RecoveryDeinitializeCalls() const { return m_recoveryDeinitializeCalls; }
+  unsigned int RecoveryCalls() const { return m_recoveryCalls; }
   void SetDeviceForTest(std::string device) { m_device = std::move(device); }
 
   void SeedCarrierRealizationStateForTest(bool needIecPack)
@@ -747,6 +782,16 @@ public:
     return m_physicalOutputRealization.get();
   }
 
+  std::shared_ptr<const PhysicalOutputRealization> PhysicalRealizationSharedForTest() const
+  {
+    return m_physicalOutputRealization;
+  }
+
+  void SetSinkDelayForTest(double delaySeconds)
+  {
+    m_recoverySink->SetDelaySeconds(delaySeconds);
+  }
+
   CTestRealizationSink* PhysicalSinkForTest() const
   {
     return dynamic_cast<CTestRealizationSink*>(m_sink.get());
@@ -766,6 +811,7 @@ private:
   CTestPreparedCursorSink* m_preparedCursorSink{nullptr};
   CTestSinkGoneRecoverySink* m_recoverySink{nullptr};
   unsigned int m_recoveryDeinitializeCalls{0};
+  unsigned int m_recoveryCalls{0};
 };
 
 class CTestEngineStats final : public CEngineStats
@@ -1311,7 +1357,7 @@ TEST(TestActiveAESinkPassthrough, SinkGoneRecoverySucceedsWithoutReplayingFailed
   sink.InstallTerminalTransport(nullptr, message, PendingAudioTransportState::SINK_GONE);
   sink.CompleteTerminalTransport();
 
-  EXPECT_EQ(fake->m_recoveryCalls, 1U);
+  EXPECT_EQ(sink.RecoveryCalls(), 1U);
   EXPECT_TRUE(sink.HasSink());
   EXPECT_EQ(sink.DeviceName(), "TEST:successor");
   EXPECT_EQ(sink.StateValue(), 5); // S_TOP_CONFIGURED_PLAY
@@ -1552,7 +1598,7 @@ TEST(TestActiveAESinkPassthrough, SinkGoneRecoveryFailureSuspendsAndReturnsSampl
   sink.InstallTerminalTransport(nullptr, message, PendingAudioTransportState::SINK_GONE);
   sink.CompleteTerminalTransport();
 
-  EXPECT_EQ(fake->m_recoveryCalls, 1U);
+  EXPECT_EQ(sink.RecoveryCalls(), 1U);
   EXPECT_EQ(sink.RecoveryDeinitializeCalls(), 1U);
   EXPECT_FALSE(sink.HasSink());
   EXPECT_EQ(sink.StateValue(), 3); // S_TOP_CONFIGURED_SUSPEND
@@ -1568,13 +1614,13 @@ TEST(TestActiveAESinkPassthrough, SinkGoneRecoveryIsNotUsedForOrdinaryError)
 {
   CEvent event;
   CTestActiveAESink sink(&event);
-  auto* fake = sink.ConfigureSinkGoneRecovery(true);
+  sink.ConfigureSinkGoneRecovery(true);
 
   auto* message = sink.MakeSampleMessage(nullptr);
   sink.InstallTerminalTransport(nullptr, message, PendingAudioTransportState::ERROR);
   sink.CompleteTerminalTransport();
 
-  EXPECT_EQ(fake->m_recoveryCalls, 0U);
+  EXPECT_EQ(sink.RecoveryCalls(), 0U);
   EXPECT_EQ(sink.RecoveryDeinitializeCalls(), 1U);
   EXPECT_FALSE(sink.HasSink());
   EXPECT_EQ(sink.StateValue(), 3); // S_TOP_CONFIGURED_SUSPEND
@@ -1590,14 +1636,14 @@ TEST(TestActiveAESinkPassthrough, SinkGoneRecoveryIsSingleCallAndDropsPreparedPr
 {
   CEvent event;
   CTestActiveAESink sink(&event);
-  auto* fake = sink.ConfigureSinkGoneRecovery(true);
+  sink.ConfigureSinkGoneRecovery(true);
 
   auto* message = sink.MakeSampleMessage(nullptr);
   sink.InstallTerminalTransport(nullptr, message, PendingAudioTransportState::SINK_GONE, 7);
   sink.CompleteTerminalTransport();
   sink.CompleteTerminalTransport();
 
-  EXPECT_EQ(fake->m_recoveryCalls, 1U);
+  EXPECT_EQ(sink.RecoveryCalls(), 1U);
 
   Message* reply{nullptr};
   ASSERT_TRUE(sink.m_dataPort.ReceiveInMessage(&reply));
@@ -1823,14 +1869,14 @@ TEST(TestActiveAESinkPassthrough, CompletionResultDistinguishesTopologyRecovery)
 {
   CEvent event;
   CTestActiveAESink sink(&event);
-  auto* fake = sink.ConfigureSinkGoneRecovery(true);
+  sink.ConfigureSinkGoneRecovery(true);
   sink.InstallTerminalTransport(nullptr, nullptr, PendingAudioTransportState::SINK_GONE);
 
   const auto result = sink.CompleteTerminalTransportResult();
   EXPECT_EQ(result.disposition,
             PendingTransportCompletionDisposition::TOPOLOGY_RECOVERED);
   EXPECT_TRUE(result.TopologyRecovered());
-  EXPECT_EQ(fake->m_recoveryCalls, 1U);
+  EXPECT_EQ(sink.RecoveryCalls(), 1U);
 }
 
 TEST(TestActiveAESinkPassthrough, CompletionResultDistinguishesTopologyFailure)
@@ -1898,7 +1944,7 @@ TEST(TestActiveAESinkPassthrough, ForeignTerminalRealOwnerDoesNotDropNextSample)
   auto* message = sink.MakeSampleMessage(&next);
   sink.DispatchSample(message);
 
-  EXPECT_EQ(fake->m_recoveryCalls, 1U);
+  EXPECT_EQ(sink.RecoveryCalls(), 1U);
   EXPECT_TRUE(sink.HasSelfTriggerForTest());
   sink.ContinueSelfTriggeredSample(message);
 
@@ -2041,7 +2087,7 @@ TEST(TestActiveAESinkPassthrough, ForeignTerminalRevokedDoesNotContinueIncomingS
   sink.DispatchSample(incoming);
 
   EXPECT_EQ(fake->m_submissions, 0U);
-  EXPECT_EQ(fake->m_recoveryCalls, 0U);
+  EXPECT_EQ(sink.RecoveryCalls(), 0U);
   EXPECT_TRUE(sink.HasSink());
   EXPECT_FALSE(sink.HasSelfTriggerForTest());
 
@@ -2074,7 +2120,7 @@ TEST(TestActiveAESinkPassthrough, SynchronousTerminalSampleHasSingleDispatcherRe
   sink.DispatchSample(message);
 
   EXPECT_EQ(fake->m_tryCalls, 1U);
-  EXPECT_EQ(fake->m_recoveryCalls, 1U);
+  EXPECT_EQ(sink.RecoveryCalls(), 1U);
   EXPECT_EQ(fake->m_submissions, 0U);
 
   Message* reply{nullptr};
@@ -2094,14 +2140,14 @@ TEST(TestActiveAESinkPassthrough, RetainedSampleCompletionReleasesExactlyOnce)
 {
   CEvent event;
   CTestActiveAESink sink(&event);
-  auto* fake = sink.ConfigureSinkGoneRecovery(true);
+  sink.ConfigureSinkGoneRecovery(true);
   Message* message = sink.MakeSampleMessage(nullptr);
   sink.InstallTerminalTransport(nullptr, message, PendingAudioTransportState::SINK_GONE);
 
   // This models a later actor completion, not the original dispatch turn.
   sink.CompleteTerminalTransport();
 
-  EXPECT_EQ(fake->m_recoveryCalls, 1U);
+  EXPECT_EQ(sink.RecoveryCalls(), 1U);
   Message* reply{nullptr};
   ASSERT_TRUE(sink.m_dataPort.ReceiveInMessage(&reply));
   reply->Release();
@@ -2134,7 +2180,7 @@ TEST(TestActiveAESinkPassthrough, DeferredSynchronousTerminalSampleHasSingleRele
   sink.CompleteTerminalTransport();
 
   EXPECT_EQ(fake->m_tryCalls, 1U);
-  EXPECT_EQ(fake->m_recoveryCalls, 1U);
+  EXPECT_EQ(sink.RecoveryCalls(), 1U);
   Message* reply{nullptr};
   ASSERT_TRUE(sink.m_dataPort.ReceiveInMessage(&reply));
   reply->Release();
@@ -2178,7 +2224,7 @@ TEST(TestActiveAESinkPassthrough, TopologyRecoveryRetainsSinkAndReturnsFailedSam
   sink.DispatchTopologyChange();
 
   EXPECT_EQ(fake->m_probeCalls, 1U);
-  EXPECT_EQ(fake->m_recoveryCalls, 1U);
+  EXPECT_EQ(sink.RecoveryCalls(), 1U);
   EXPECT_TRUE(sink.HasSink());
   EXPECT_EQ(sink.DeviceName(), "TEST:successor");
 
@@ -2192,7 +2238,7 @@ TEST(TestActiveAESinkPassthrough, TopologyRecoveryRetainsSinkAndReturnsFailedSam
   EXPECT_EQ(result.disposition, SinkTopologyDisposition::RECOVERED);
   EXPECT_EQ(result.deviceName, "successor");
   EXPECT_EQ(fake->m_submissions, 0U);
-  EXPECT_EQ(fake->m_recoveryCalls, 1U);
+  EXPECT_EQ(sink.RecoveryCalls(), 1U);
 }
 
 TEST(TestActiveAESinkPassthrough, TopologyTransitionRetiresPendingRawSinkWaterExactlyOnce)
@@ -2303,7 +2349,7 @@ TEST(TestActiveAESinkPassthrough, TopologyTransitionWithoutPendingCarrierDoesNot
   CEvent event;
   CEngineStats stats;
   CTestActiveAESink sink(&event);
-  auto* fake = sink.ConfigureSinkGoneRecovery(true);
+  sink.ConfigureSinkGoneRecovery(true);
   sink.ConfigureRawTrueHdAccounting(stats);
   sink.SetTopologyStatus(AESinkTopologyStatus::REPLACED);
   sink.SetConfiguredPlayState();
@@ -2313,7 +2359,7 @@ TEST(TestActiveAESinkPassthrough, TopologyTransitionWithoutPendingCarrierDoesNot
 
   sink.DispatchTopologyChange();
 
-  EXPECT_EQ(fake->m_recoveryCalls, 1U);
+  EXPECT_EQ(sink.RecoveryCalls(), 1U);
   EXPECT_NEAR(stats.GetWaterLevel(), 0.020f, 0.0001f);
   const auto result = sink.ReceiveTopologyResult();
   EXPECT_EQ(result.disposition, SinkTopologyDisposition::RECOVERED);
@@ -2352,7 +2398,7 @@ TEST(TestActiveAESinkPassthrough, RepeatedTopologyTransitionDoesNotReretireSinkW
   CEvent event;
   CEngineStats stats;
   CTestActiveAESink sink(&event);
-  auto* fake = sink.ConfigureSinkGoneRecovery(true);
+  sink.ConfigureSinkGoneRecovery(true);
   sink.ConfigureRawTrueHdAccounting(stats);
   sink.SetTopologyStatus(AESinkTopologyStatus::TRANSITIONING);
   sink.SetConfiguredPlayState();
@@ -2373,7 +2419,7 @@ TEST(TestActiveAESinkPassthrough, RepeatedTopologyTransitionDoesNotReretireSinkW
   sink.DispatchTopologyChange(7);
   EXPECT_FLOAT_EQ(stats.GetWaterLevel(), 0.0f);
   EXPECT_EQ(sink.ReceiveTopologyResult().disposition, SinkTopologyDisposition::TRANSITIONING);
-  EXPECT_EQ(fake->m_recoveryCalls, 0U);
+  EXPECT_EQ(sink.RecoveryCalls(), 0U);
 }
 
 TEST(TestActiveAESinkPassthrough, TopologyRecoveryWithoutRetainedCarrierDoesNotFabricateOne)
@@ -2386,7 +2432,7 @@ TEST(TestActiveAESinkPassthrough, TopologyRecoveryWithoutRetainedCarrierDoesNotF
 
   sink.DispatchTopologyChange();
 
-  EXPECT_EQ(fake->m_recoveryCalls, 1U);
+  EXPECT_EQ(sink.RecoveryCalls(), 1U);
   EXPECT_EQ(fake->m_submissions, 0U);
   const auto result = sink.ReceiveTopologyResult();
   EXPECT_EQ(result.disposition, SinkTopologyDisposition::RECOVERED);
@@ -2403,7 +2449,7 @@ TEST(TestActiveAESinkPassthrough, TopologyCurrentFallsBackWithoutLocalRecovery)
   sink.DispatchTopologyChange();
 
   EXPECT_EQ(fake->m_probeCalls, 1U);
-  EXPECT_EQ(fake->m_recoveryCalls, 0U);
+  EXPECT_EQ(sink.RecoveryCalls(), 0U);
   EXPECT_TRUE(sink.HasSink());
   const auto result = sink.ReceiveTopologyResult();
   EXPECT_EQ(result.disposition, SinkTopologyDisposition::FALLBACK);
@@ -2413,13 +2459,13 @@ TEST(TestActiveAESinkPassthrough, TopologyRecoveryFailureReturnsFallbackAndSuspe
 {
   CEvent event;
   CTestActiveAESink sink(&event);
-  auto* fake = sink.ConfigureSinkGoneRecovery(false);
+  sink.ConfigureSinkGoneRecovery(false);
   sink.SetTopologyStatus(AESinkTopologyStatus::REPLACED);
   sink.SetConfiguredPlayState();
 
   sink.DispatchTopologyChange();
 
-  EXPECT_EQ(fake->m_recoveryCalls, 1U);
+  EXPECT_EQ(sink.RecoveryCalls(), 1U);
   EXPECT_EQ(sink.RecoveryDeinitializeCalls(), 1U);
   EXPECT_FALSE(sink.HasSink());
   EXPECT_EQ(sink.StateValue(), 3); // S_TOP_CONFIGURED_SUSPEND
@@ -2553,7 +2599,7 @@ TEST(TestActiveAESinkPassthrough, TopologyTransitionRetiresPendingCarrierUntilSu
 {
   CEvent event;
   CTestActiveAESink sink(&event);
-  auto* fake = sink.ConfigureSinkGoneRecovery(true);
+  sink.ConfigureSinkGoneRecovery(true);
   sink.SetTopologyStatus(AESinkTopologyStatus::TRANSITIONING);
   sink.SetConfiguredPlayState();
 
@@ -2569,14 +2615,14 @@ TEST(TestActiveAESinkPassthrough, TopologyTransitionRetiresPendingCarrierUntilSu
   auto result = sink.ReceiveTopologyResult();
   EXPECT_EQ(result.transactionId, 41U);
   EXPECT_EQ(result.disposition, SinkTopologyDisposition::TRANSITIONING);
-  EXPECT_EQ(fake->m_recoveryCalls, 0U);
+  EXPECT_EQ(sink.RecoveryCalls(), 0U);
 
   sink.SetTopologyStatus(AESinkTopologyStatus::REPLACED);
   sink.DispatchTopologyChange(41);
   result = sink.ReceiveTopologyResult();
   EXPECT_EQ(result.transactionId, 41U);
   EXPECT_EQ(result.disposition, SinkTopologyDisposition::RECOVERED);
-  EXPECT_EQ(fake->m_recoveryCalls, 1U);
+  EXPECT_EQ(sink.RecoveryCalls(), 1U);
 }
 
 TEST(TestActiveAESinkPassthrough, TopologyTransitionWithoutCarrierDoesNotFabricateOne)
@@ -2590,13 +2636,13 @@ TEST(TestActiveAESinkPassthrough, TopologyTransitionWithoutCarrierDoesNotFabrica
   sink.DispatchTopologyChange(42);
   auto result = sink.ReceiveTopologyResult();
   EXPECT_EQ(result.disposition, SinkTopologyDisposition::TRANSITIONING);
-  EXPECT_EQ(fake->m_recoveryCalls, 0U);
+  EXPECT_EQ(sink.RecoveryCalls(), 0U);
 
   sink.SetTopologyStatus(AESinkTopologyStatus::REPLACED);
   sink.DispatchTopologyChange(42);
   result = sink.ReceiveTopologyResult();
   EXPECT_EQ(result.disposition, SinkTopologyDisposition::RECOVERED);
-  EXPECT_EQ(fake->m_recoveryCalls, 1U);
+  EXPECT_EQ(sink.RecoveryCalls(), 1U);
   EXPECT_EQ(fake->m_submissions, 0U);
 }
 
@@ -2740,7 +2786,7 @@ TEST(TestActiveAESinkPassthrough,
   const auto recovery = sink.ReceiveTopologyResult();
   EXPECT_EQ(recovery.transactionId, transactionId);
   EXPECT_EQ(recovery.disposition, SinkTopologyDisposition::RECOVERED);
-  EXPECT_EQ(fake->m_recoveryCalls, 1U);
+  EXPECT_EQ(sink.RecoveryCalls(), 1U);
   EXPECT_EQ(fake->m_submissions, 0U);
 
   fake->m_tryCalls = 1;
@@ -2989,7 +3035,7 @@ TEST(TestActiveAESinkPassthrough, RealSampleCannotOwnNonterminalSyntheticTranspo
   EXPECT_EQ(sink.PendingSamplesForTest(), &synthetic);
   EXPECT_EQ(sink.PendingMessageForTest(), nullptr);
   EXPECT_EQ(sink.PendingDeferredMessageForTest(), message);
-  EXPECT_EQ(fake->m_recoveryCalls, 0U);
+  EXPECT_EQ(sink.RecoveryCalls(), 0U);
 
   sink.CancelPendingTransport();
   Message* returned{nullptr};
@@ -3021,7 +3067,7 @@ TEST(TestActiveAESinkPassthrough, RealSampleCannotOwnTerminalSyntheticTransport)
   auto* message = sink.MakeSampleMessage(&real);
   sink.DispatchSample(message);
 
-  EXPECT_EQ(fake->m_recoveryCalls, 1U);
+  EXPECT_EQ(sink.RecoveryCalls(), 1U);
   EXPECT_EQ(fake->m_submissions, 0U);
   EXPECT_TRUE(sink.HasSelfTriggerForTest());
 
@@ -3068,7 +3114,7 @@ TEST(TestActiveAESinkPassthrough, TopologyRecoveryDeferredMediaBecomesFirstPostR
 
   const auto result = sink.ReceiveTopologyResult();
   EXPECT_EQ(result.disposition, SinkTopologyDisposition::RECOVERED);
-  EXPECT_EQ(fake->m_recoveryCalls, 1U);
+  EXPECT_EQ(sink.RecoveryCalls(), 1U);
   EXPECT_EQ(fake->m_submissions, 0U);
   EXPECT_TRUE(sink.HasPendingTransportForTest());
   EXPECT_EQ(sink.PendingSamplesForTest(), &real);
@@ -3205,7 +3251,7 @@ TEST(TestActiveAESinkPassthrough, TopologyTransitionReturnsDeferredSampleOnFailu
 {
   CEvent event;
   CTestActiveAESink sink(&event);
-  auto* fake = sink.ConfigureSinkGoneRecovery(false);
+  sink.ConfigureSinkGoneRecovery(false);
   sink.SetTopologyStatus(AESinkTopologyStatus::TRANSITIONING);
   sink.SetConfiguredPlayState();
 
@@ -3227,7 +3273,7 @@ TEST(TestActiveAESinkPassthrough, TopologyTransitionReturnsDeferredSampleOnFailu
   const auto result = sink.ReceiveTopologyResult();
   EXPECT_EQ(result.disposition, SinkTopologyDisposition::FALLBACK);
   EXPECT_FALSE(sink.IsRetained(deferred));
-  EXPECT_EQ(fake->m_recoveryCalls, 1U);
+  EXPECT_EQ(sink.RecoveryCalls(), 1U);
 
 }
 
@@ -3287,7 +3333,7 @@ TEST(TestActiveAESinkPassthrough, TopologyRecoveryRetiresAlreadyAcceptedCarrier)
 {
   CEvent event;
   CTestActiveAESink sink(&event);
-  auto* fake = sink.ConfigureSinkGoneRecovery(true);
+  sink.ConfigureSinkGoneRecovery(true);
   sink.SetTopologyStatus(AESinkTopologyStatus::REPLACED);
   sink.SetConfiguredPlayState();
 
@@ -3295,7 +3341,7 @@ TEST(TestActiveAESinkPassthrough, TopologyRecoveryRetiresAlreadyAcceptedCarrier)
   sink.InstallTerminalTransport(nullptr, message, PendingAudioTransportState::ACCEPTED);
   sink.DispatchTopologyChange();
 
-  EXPECT_EQ(fake->m_recoveryCalls, 1U);
+  EXPECT_EQ(sink.RecoveryCalls(), 1U);
   EXPECT_TRUE(sink.HasSink());
   Message* returned{nullptr};
   ASSERT_TRUE(sink.m_dataPort.ReceiveInMessage(&returned));
@@ -3309,7 +3355,7 @@ TEST(TestActiveAESinkPassthrough, TopologyRecoveryRetiresAlreadyErroredCarrier)
 {
   CEvent event;
   CTestActiveAESink sink(&event);
-  auto* fake = sink.ConfigureSinkGoneRecovery(true);
+  sink.ConfigureSinkGoneRecovery(true);
   sink.SetTopologyStatus(AESinkTopologyStatus::REPLACED);
   sink.SetConfiguredPlayState();
 
@@ -3317,7 +3363,7 @@ TEST(TestActiveAESinkPassthrough, TopologyRecoveryRetiresAlreadyErroredCarrier)
   sink.InstallTerminalTransport(nullptr, message, PendingAudioTransportState::ERROR);
   sink.DispatchTopologyChange();
 
-  EXPECT_EQ(fake->m_recoveryCalls, 1U);
+  EXPECT_EQ(sink.RecoveryCalls(), 1U);
   EXPECT_TRUE(sink.HasSink());
   Message* returned{nullptr};
   ASSERT_TRUE(sink.m_dataPort.ReceiveInMessage(&returned));
@@ -5392,6 +5438,9 @@ TEST(TestActiveAESinkPassthrough,
   span.submissionClass = 1;
 
   span.authority = authority;
+  auto realization = std::make_shared<ActiveAE::PhysicalOutputRealization>();
+  realization->incarnation = 41;
+  span.outputRealization = realization;
 
   span.carrierOffsetFrames = 0;
   span.totalCarrierFrames = 40;
@@ -5424,6 +5473,7 @@ TEST(TestActiveAESinkPassthrough,
   EXPECT_EQ(
       first[0].carrierEndFrame,
       20U);
+  EXPECT_EQ(first[0].outputRealization, realization);
 
   const auto second =
       ledger.ReconcilePhysicalCursor(
@@ -5449,6 +5499,7 @@ TEST(TestActiveAESinkPassthrough,
   EXPECT_EQ(
       second[0].carrierEndFrame,
       30U);
+  EXPECT_EQ(second[0].outputRealization, realization);
 
   // Same cursor cannot duplicate an already-issued physical receipt.
   EXPECT_TRUE(
@@ -8690,6 +8741,13 @@ TEST(TestActiveAESinkPassthrough,
   sample.audioPresentationSourceComplete = true;
 
   sink.ConfigurePreparedTrueHdTransport(stats);
+  sink.PublishPhysicalOutputRealizationForTest();
+  const auto* expectedRealization = sink.PhysicalRealizationForTest();
+  ASSERT_NE(expectedRealization, nullptr);
+  // Keep the current physical head inside the one retained carrier so this
+  // test exercises head-correlated output provenance rather than the
+  // deliberate fail-closed absence beyond retained history.
+  sink.SetPreparedCursorDelayForTest(0.010);
   sink.RetainPostIecTrueHdCarrier(&sample, 3840);
   sink.PrepareRetainedCarrier();
 
@@ -8710,6 +8768,106 @@ TEST(TestActiveAESinkPassthrough,
 
   EXPECT_NEAR(frontier.sourceDurationMs, 20.0, 1.0e-9);
   EXPECT_NEAR(frontier.acceptedEndPtsMs, 5542378.0, 1.0e-9);
+  EXPECT_EQ(frontier.outputRealization.get(), expectedRealization);
+  EXPECT_TRUE(frontier.iecPacked);
+}
+
+TEST(TestActiveAESinkPassthrough,
+     SynchronousRawOutputPreservesExactRealizationAndIecPacking)
+{
+  const auto exercisePhysicalWrite = [](bool iecPacked) {
+    CEvent event;
+    CTestActiveAESink sink(&event);
+    auto* backend = sink.ConfigureSinkGoneRecovery(true);
+    ActiveAE::CEngineStats stats;
+    sink.ConfigureRawRecoveryContractForTest(stats);
+    sink.PublishPhysicalOutputRealizationForTest();
+    const auto expectedRealization = sink.PhysicalRealizationSharedForTest();
+    ASSERT_NE(expectedRealization, nullptr);
+
+    backend->SetFirstTransportStatus(AESinkTransportStatus::ACCEPTED);
+    sink.SetSinkDelayForTest(0.010);
+
+    auto authority = std::make_shared<ActiveAE::AudioSubmissionAuthority>();
+    authority->generation.store(13, std::memory_order_release);
+
+    ActiveAE::CSampleBuffer sample{};
+    sample.pkt = MakeA66IdentityTestPcmPacket();
+    sample.pkt->nb_samples = 61440;
+    sample.audioSubmissionAuthority = authority;
+    sample.audioSubmissionStreamId = 9;
+    sample.audioSubmissionGeneration = 13;
+    sample.audioSubmissionSequence = iecPacked ? 2001 : 2002;
+    sample.audioSubmissionClass = 1; // MEDIA
+    sample.audioPresentationHasPts = true;
+    sample.audioPresentationStartPtsMs = 5542358.0;
+    sample.audioPresentationDurationMs = 20.0;
+    sample.audioPresentationSourceOffset = 0;
+    sample.audioPresentationSourceFrames = 61440;
+    sample.audioPresentationOwnedFrames = 61440;
+    sample.audioPresentationSourceComplete = true;
+
+    sink.RetainRawCarrier(&sample, 3840, iecPacked);
+    sink.PrepareRetainedCarrier();
+
+    ActiveAE::CEngineStats::AudioPresentationFrontier frontier;
+    ASSERT_TRUE(stats.GetAudioPresentationFrontier(frontier));
+    EXPECT_EQ(frontier.outputRealization, expectedRealization);
+    EXPECT_EQ(frontier.iecPacked, iecPacked);
+  };
+
+  exercisePhysicalWrite(true);
+  exercisePhysicalWrite(false);
+}
+
+TEST(TestActiveAESinkPassthrough,
+     RecoveredSynchronousRawOutputUsesSuccessorRealization)
+{
+  CEvent event;
+  CTestActiveAESink sink(&event);
+  auto* backend = sink.ConfigureSinkGoneRecovery(true);
+  ActiveAE::CEngineStats stats;
+  sink.ConfigureRawRecoveryContractForTest(stats);
+  sink.PublishPhysicalOutputRealizationForTest();
+  const auto predecessor = sink.PhysicalRealizationSharedForTest();
+  ASSERT_NE(predecessor, nullptr);
+
+  std::string successorDevice;
+  ASSERT_TRUE(sink.RecoverSinkFromGoneForTest(successorDevice));
+  const auto successor = sink.PhysicalRealizationSharedForTest();
+  ASSERT_NE(successor, nullptr);
+  EXPECT_NE(successor, predecessor);
+
+  backend->SetFirstTransportStatus(AESinkTransportStatus::ACCEPTED);
+  sink.SetSinkDelayForTest(0.010);
+
+  auto authority = std::make_shared<ActiveAE::AudioSubmissionAuthority>();
+  authority->generation.store(14, std::memory_order_release);
+
+  ActiveAE::CSampleBuffer sample{};
+  sample.pkt = MakeA66IdentityTestPcmPacket();
+  sample.pkt->nb_samples = 61440;
+  sample.audioSubmissionAuthority = authority;
+  sample.audioSubmissionStreamId = 10;
+  sample.audioSubmissionGeneration = 14;
+  sample.audioSubmissionSequence = 2003;
+  sample.audioSubmissionClass = 1; // MEDIA
+  sample.audioPresentationHasPts = true;
+  sample.audioPresentationStartPtsMs = 5542378.0;
+  sample.audioPresentationDurationMs = 20.0;
+  sample.audioPresentationSourceOffset = 0;
+  sample.audioPresentationSourceFrames = 61440;
+  sample.audioPresentationOwnedFrames = 61440;
+  sample.audioPresentationSourceComplete = true;
+
+  sink.RetainRawCarrier(&sample, 3840, true);
+  sink.PrepareRetainedCarrier();
+
+  ActiveAE::CEngineStats::AudioPresentationFrontier frontier;
+  ASSERT_TRUE(stats.GetAudioPresentationFrontier(frontier));
+  EXPECT_EQ(frontier.outputRealization, successor);
+  EXPECT_NE(frontier.outputRealization, predecessor);
+  EXPECT_TRUE(frontier.iecPacked);
 }
 
 
@@ -9677,6 +9835,18 @@ TEST(TestActiveAESinkPassthrough,
 namespace
 {
 
+std::shared_ptr<const ActiveAE::PhysicalOutputRealization> MakeA3bOutputRealization(
+    std::uint64_t incarnation)
+{
+  auto realization = std::make_shared<ActiveAE::PhysicalOutputRealization>();
+  realization->incarnation = incarnation;
+  realization->backend = "A3B-TEST";
+  realization->openedDevice = "a3b-test-device";
+  realization->format.m_dataFormat = AE_FMT_FLOAT;
+  realization->format.m_sampleRate = 48000;
+  return realization;
+}
+
 ActiveAE::PhysicalAudioReceipt
 MakeA66PostPhysicalReceipt(
     const std::shared_ptr<
@@ -9754,6 +9924,8 @@ MakeA66StatsFrontierFromReceipt(
   frontier.generation = receipt.generation;
   frontier.sequence = receipt.sequence;
   frontier.sourceSpan = receipt.presentation.sourceSpan;
+  frontier.outputRealization = receipt.outputRealization;
+  frontier.iecPacked = receipt.presentation.iecPacked;
 
   frontier.acceptedCarrierFrames =
       receipt.AcceptedCarrierFrames();
@@ -9809,11 +9981,15 @@ TEST(TestActiveAESinkPassthrough,
       authority, 0, 480, 1, 0, 480, 480, 48000, 1000.0, 20.0,
       ActiveAE::AudioPresentationProjection::MEDIA_INTERVAL_LINEAR);
   older.presentation.sourceSpan = {7, 1, 40, 40};
+  older.outputRealization = MakeA3bOutputRealization(71);
+  older.presentation.iecPacked = false;
 
   auto newer = MakeA66PostPhysicalReceipt(
       authority, 480, 960, 2, 0, 480, 480, 48000, 1020.0, 20.0,
       ActiveAE::AudioPresentationProjection::MEDIA_INTERVAL_LINEAR);
   newer.presentation.sourceSpan = {7, 1, 41, 42};
+  newer.outputRealization = MakeA3bOutputRealization(72);
+  newer.presentation.iecPacked = true;
 
   ActiveAE::CEngineStats stats;
   stats.Reset(48000, true);
@@ -9830,6 +10006,8 @@ TEST(TestActiveAESinkPassthrough,
   EXPECT_EQ(result.sourceSpan.firstOrdinal, 40U);
   EXPECT_EQ(result.sourceSpan.lastOrdinal, 40U);
   EXPECT_EQ(result.sourceAuthority, authority);
+  EXPECT_EQ(result.outputRealization, older.outputRealization);
+  EXPECT_FALSE(result.iecPacked);
 }
 
 TEST(TestActiveAESinkPassthrough,
@@ -9842,11 +10020,14 @@ TEST(TestActiveAESinkPassthrough,
       authority, 0, 480, 1, 0, 480, 480, 48000, 1000.0, 20.0,
       ActiveAE::AudioPresentationProjection::MEDIA_INTERVAL_LINEAR);
   older.presentation.sourceSpan = {7, 1, 40, 40};
+  older.outputRealization = MakeA3bOutputRealization(73);
 
   auto newer = MakeA66PostPhysicalReceipt(
       authority, 480, 960, 2, 0, 480, 480, 48000, 1020.0, 20.0,
       ActiveAE::AudioPresentationProjection::MEDIA_INTERVAL_LINEAR);
   newer.presentation.sourceSpan = {7, 1, 41, 42};
+  newer.outputRealization = MakeA3bOutputRealization(74);
+  newer.presentation.iecPacked = true;
 
   ActiveAE::CEngineStats stats;
   stats.Reset(48000, true);
@@ -9863,6 +10044,8 @@ TEST(TestActiveAESinkPassthrough,
   EXPECT_EQ(result.sourceSpan.firstOrdinal, 41U);
   EXPECT_EQ(result.sourceSpan.lastOrdinal, 42U);
   EXPECT_EQ(result.sourceAuthority, authority);
+  EXPECT_EQ(result.outputRealization, newer.outputRealization);
+  EXPECT_TRUE(result.iecPacked);
 }
 
 TEST(TestActiveAESinkPassthrough,
@@ -9875,11 +10058,14 @@ TEST(TestActiveAESinkPassthrough,
       authority, 0, 480, 1, 0, 480, 480, 48000, 1000.0, 10.0,
       ActiveAE::AudioPresentationProjection::PHYSICAL_RATE_LINEAR);
   older.presentation.sourceSpan = {7, 1, 50, 50};
+  older.outputRealization = MakeA3bOutputRealization(75);
 
   auto newer = MakeA66PostPhysicalReceipt(
       authority, 480, 960, 2, 0, 480, 480, 48000, 1010.0, 10.0,
       ActiveAE::AudioPresentationProjection::PHYSICAL_RATE_LINEAR);
   newer.presentation.sourceSpan = {7, 1, 51, 51};
+  newer.outputRealization = MakeA3bOutputRealization(76);
+  newer.presentation.iecPacked = true;
 
   ActiveAE::CEngineStats stats;
   stats.Reset(48000, false);
@@ -9896,6 +10082,8 @@ TEST(TestActiveAESinkPassthrough,
   EXPECT_EQ(result.sourceSpan.firstOrdinal, 50U);
   EXPECT_EQ(result.sourceSpan.lastOrdinal, 50U);
   EXPECT_EQ(result.sourceAuthority, authority);
+  EXPECT_EQ(result.outputRealization, older.outputRealization);
+  EXPECT_FALSE(result.iecPacked);
 }
 
 TEST(TestActiveAESinkPassthrough,
@@ -10215,9 +10403,11 @@ TEST(TestActiveAESinkPassthrough,
   ActiveAE::CEngineStats stats;
   stats.Reset(48000, false);
 
-  const auto oldReceipt = MakeA66PostPhysicalReceipt(
+  auto oldReceipt = MakeA66PostPhysicalReceipt(
       authority, 0, 1920, 1, 0, 1920, 1920, 48000, 5000.0, 40.0,
       ActiveAE::AudioPresentationProjection::MEDIA_INTERVAL_LINEAR);
+  oldReceipt.outputRealization = MakeA3bOutputRealization(81);
+  oldReceipt.presentation.iecPacked = true;
   const auto oldFrontier = MakeA66StatsFrontierFromReceipt(oldReceipt, 0.005);
 
   // Incarnation A and generation G1 are retired independently. The old
@@ -10236,6 +10426,8 @@ TEST(TestActiveAESinkPassthrough,
   currentReceipt.generation = 2;
   currentReceipt.sequence = 2;
   currentReceipt.presentation.startPtsMs = 6000.0;
+  currentReceipt.outputRealization = MakeA3bOutputRealization(82);
+  currentReceipt.presentation.iecPacked = false;
   ASSERT_TRUE(stats.ObserveAudioPresentationPhysicalReceipt(currentReceipt));
 
   const auto currentFrontier =
@@ -10244,6 +10436,8 @@ TEST(TestActiveAESinkPassthrough,
   ASSERT_TRUE(stats.GetAudioPresentationFrontier(published));
   EXPECT_EQ(published.generation, 2U);
   EXPECT_EQ(published.sequence, 2U);
+  EXPECT_EQ(published.outputRealization, currentReceipt.outputRealization);
+  EXPECT_FALSE(published.iecPacked);
 }
 
 TEST(TestActiveAESinkPassthrough, PhysicalSinkDomainRetirementInvalidatesDynamicDelay)
@@ -10272,15 +10466,19 @@ TEST(TestActiveAESinkPassthrough, PhysicalSinkDomainRetirementClearsPresentation
   CTestEngineStats stats;
   stats.Reset(48000, false);
 
-  const auto receipt = MakeA66PostPhysicalReceipt(
+  auto receipt = MakeA66PostPhysicalReceipt(
       authority, 0, 1920, 1, 0, 1920, 1920, 48000, 5000.0, 40.0,
       ActiveAE::AudioPresentationProjection::MEDIA_INTERVAL_LINEAR);
+  receipt.outputRealization = MakeA3bOutputRealization(83);
+  receipt.presentation.iecPacked = true;
   ASSERT_TRUE(stats.ObserveAudioPresentationPhysicalReceipt(receipt));
   auto frontier = MakeA66StatsFrontierFromReceipt(receipt, 0.005);
   ASSERT_TRUE(stats.PublishAudioPresentationFrontier(frontier));
 
   ActiveAE::CEngineStats::AudioPresentationFrontier before;
   ASSERT_TRUE(stats.GetAudioPresentationFrontier(before));
+  EXPECT_EQ(before.outputRealization, receipt.outputRealization);
+  EXPECT_TRUE(before.iecPacked);
 
   stats.RetirePhysicalSinkDomain();
 
