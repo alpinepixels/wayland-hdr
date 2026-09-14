@@ -8,6 +8,8 @@
 
 #include "Output.h"
 
+#include "PixelRatio.h"
+
 #include <cassert>
 #include <cmath>
 #include <mutex>
@@ -108,18 +110,8 @@ const COutput::Mode& COutput::GetPreferredMode() const
 float COutput::GetPixelRatioForMode(const Mode& mode) const
 {
   std::unique_lock lock(m_geometryCriticalSection);
-  if (m_physicalSize.IsZero() || mode.size.IsZero())
-  {
-    return 1.0f;
-  }
-  else
-  {
-    return (
-            (static_cast<float> (m_physicalSize.Width()) / static_cast<float> (mode.size.Width()))
-            /
-            (static_cast<float> (m_physicalSize.Height()) / static_cast<float> (mode.size.Height()))
-            );
-  }
+  return CalculatePixelRatioForPhysicalSize(m_physicalSize.Width(), m_physicalSize.Height(),
+                                            mode.size.Width(), mode.size.Height());
 }
 
 float COutput::GetDpiForMode(const Mode& mode) const
