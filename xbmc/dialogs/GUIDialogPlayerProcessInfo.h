@@ -8,10 +8,15 @@
 
 #pragma once
 
+#include "PlayerInfoAudioSnapshot.h"
+#include "PlayerInfoAudioViewModel.h"
 #include "PlayerInfoVideoSnapshot.h"
 #include "PlayerInfoVideoViewModel.h"
 #include "guilib/GUIDialog.h"
 
+#include <optional>
+
+class PlayerInfoAudioRefreshStateTestAccess;
 class PlayerInfoVideoRefreshStateTestAccess;
 
 class CGUIDialogPlayerProcessInfo : public CGUIDialog
@@ -33,9 +38,19 @@ private:
     PlayerInfoVideoViewModel viewModel;
   };
 
+  struct AudioRefreshState
+  {
+    PlayerInfoAudioSnapshot snapshot;
+    PlayerInfoAudioViewModel viewModel;
+  };
+
   void RefreshVideoState(KODI::VIDEO::VideoPresentationInfo presentation);
+  void RefreshAudioState(
+      std::optional<KODI::AUDIO::AudioPresentationInfo> presentation);
 
   VideoRefreshState m_videoRefresh;
+  AudioRefreshState m_audioRefresh;
 
+  friend class PlayerInfoAudioRefreshStateTestAccess;
   friend class PlayerInfoVideoRefreshStateTestAccess;
 };

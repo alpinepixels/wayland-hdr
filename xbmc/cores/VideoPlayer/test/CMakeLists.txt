@@ -25,6 +25,7 @@ set(SOURCES TestAudioFrameAdmission.cpp
             TestPlayerInfoVideoSnapshot.cpp
             TestPlayerInfoAudioSnapshot.cpp
             TestPlayerInfoAudioViewModel.cpp
+            TestPlayerInfoAudioRefreshState.cpp
             TestPlayerInfoVideoRefreshState.cpp
             TestPlayerInfoVideoViewModel.cpp
             TestVideoPresentationInfo.cpp
