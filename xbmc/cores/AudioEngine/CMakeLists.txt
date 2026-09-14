@@ -28,6 +28,7 @@ set(HEADERS AEResampleFactory.h
             Engines/ActiveAE/ActiveAESound.h
             Engines/ActiveAE/ActiveAEStream.h
             Engines/ActiveAE/ActiveAESettings.h
+            Engines/ActiveAE/PhysicalOutputRealization.h
             Interfaces/AE.h
             Interfaces/AEEncoder.h
             Interfaces/AudioPresentationInfo.h

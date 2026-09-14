@@ -10,6 +10,7 @@
 
 #include "cores/AudioEngine/Interfaces/AEStreamLifecycle.h"
 #include "cores/AudioEngine/Engines/ActiveAE/AudioTransport.h"
+#include "cores/AudioEngine/Engines/ActiveAE/PhysicalOutputRealization.h"
 
 #include "cores/AudioEngine/AESinkFactory.h"
 #include "cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.h"
@@ -224,6 +225,9 @@ protected:
   bool NeedIECPacking();
   void ResetPhysicalCarrierRealizationState();
 
+  void PublishPhysicalOutputRealization();
+  void RetirePhysicalOutputRealization();
+
   unsigned int OutputSamples(CSampleBuffer* samples);
   void SwapInit(CSampleBuffer* samples);
 
@@ -264,6 +268,9 @@ protected:
   std::unique_ptr<CAEBitstreamPacker> m_packer;
   bool m_needIecPack{false};
   bool m_streamNoise;
+
+  std::uint64_t m_nextPhysicalOutputIncarnation{1};
+  std::shared_ptr<const PhysicalOutputRealization> m_physicalOutputRealization;
 
   // The actor owns this record after it receives SAMPLE and until its exact
   // physical suffix has been accepted or explicitly cancelled.  The retained

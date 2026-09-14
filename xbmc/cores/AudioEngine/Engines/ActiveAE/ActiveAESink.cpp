@@ -106,6 +106,7 @@ void CActiveAESink::Dispose()
     m_sink->Deinitialize();
     m_sink.reset();
   }
+  RetirePhysicalOutputRealization();
 
   m_sampleOfSilence.pkt.reset();
 
@@ -429,6 +430,7 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
             {
               m_sink->Deinitialize();
               m_sink.reset();
+              RetirePhysicalOutputRealization();
             }
 
             m_state =
@@ -517,6 +519,7 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
             m_sink->Drain();
             m_sink->Deinitialize();
             m_sink.reset();
+            RetirePhysicalOutputRealization();
           }
           m_state = S_TOP_UNCONFIGURED;
           msg->Reply(CSinkControlProtocol::ACC);
@@ -928,6 +931,7 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
           {
             m_sink->Deinitialize();
             m_sink.reset();
+            RetirePhysicalOutputRealization();
             m_state = S_TOP_CONFIGURED_SUSPEND;
             m_extTimeout = 0ms;
           }
@@ -1089,6 +1093,7 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
         case CSinkControlProtocol::TIMEOUT:
           m_sink->Deinitialize();
           m_sink.reset();
+          RetirePhysicalOutputRealization();
           m_state = S_TOP_CONFIGURED_SUSPEND;
           m_extTimeout = 10s;
           return;
@@ -1155,6 +1160,7 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
             {
               m_sink->Deinitialize();
               m_sink.reset();
+              RetirePhysicalOutputRealization();
             }
 
             m_state = S_TOP_CONFIGURED_SUSPEND;
@@ -1563,6 +1569,10 @@ void CActiveAESink::GetDeviceFriendlyName(const std::string& device)
 
 void CActiveAESink::OpenSink()
 {
+  // A new open attempt invalidates the previous physical output domain. A
+  // realization is published again only after the new sink has initialized.
+  RetirePhysicalOutputRealization();
+
   // A7_PIPEWIRE_TRANSIENT_CREATE_RETRY
   m_sinkOpenTransientTopology = false;
   // A sink recreation is a new physical-receipt domain.
@@ -1726,6 +1736,35 @@ void CActiveAESink::OpenSink()
     m_sampleOfSilence.pkt->pause_burst_ms = m_sinkFormat.m_streamInfo.GetDuration();
   }
 
+  PublishPhysicalOutputRealization();
+}
+
+void CActiveAESink::PublishPhysicalOutputRealization()
+{
+  if (!m_sink)
+  {
+    RetirePhysicalOutputRealization();
+    return;
+  }
+
+  std::uint64_t incarnation = m_nextPhysicalOutputIncarnation++;
+  if (incarnation == 0)
+  {
+    incarnation = m_nextPhysicalOutputIncarnation++;
+  }
+
+  m_physicalOutputRealization =
+      std::make_shared<PhysicalOutputRealization>(
+          PhysicalOutputRealization{
+              incarnation,
+              m_sink->GetName(),
+              m_device,
+              m_sinkFormat});
+}
+
+void CActiveAESink::RetirePhysicalOutputRealization()
+{
+  m_physicalOutputRealization.reset();
 }
 
 void CActiveAESink::ReturnBuffers()
@@ -1809,6 +1848,7 @@ void CActiveAESink::ReturnPendingTransport()
 void CActiveAESink::RetireOldSinkDomain()
 {
   m_preparedSpanLedger.Clear();
+  RetirePhysicalOutputRealization();
   if (m_stats)
     m_stats->RetirePhysicalSinkDomain();
 }
@@ -1862,7 +1902,10 @@ bool CActiveAESink::RecoverSinkFromGone(std::string& successorDevice)
     {
       m_sink->Deinitialize();
       m_sink.reset();
+      RetirePhysicalOutputRealization();
     }
+
+    RetirePhysicalOutputRealization();
 
     m_state = S_TOP_CONFIGURED_SUSPEND;
     m_extTimeout = 0ms;
@@ -1873,6 +1916,7 @@ bool CActiveAESink::RecoverSinkFromGone(std::string& successorDevice)
   m_device = device.driver.empty() ? successorDevice
                                    : device.driver + ":" + successorDevice;
   GetDeviceFriendlyName(successorDevice);
+  PublishPhysicalOutputRealization();
   m_sink->SetTransportWakeup(&m_outMsgEvent);
   m_sink->SetVolume(m_volume);
   m_extError = false;
@@ -2064,6 +2108,7 @@ PendingTransportCompletionResult CActiveAESink::CompletePendingTransport(
     {
       m_sink->Deinitialize();
       m_sink.reset();
+      RetirePhysicalOutputRealization();
     }
 
     m_state = S_TOP_CONFIGURED_SUSPEND;

@@ -169,15 +169,77 @@ private:
   AESinkTransportStatus m_firstTransportStatus{AESinkTransportStatus::SINK_GONE};
 };
 
+class CTestRealizationSink final : public IAESink
+{
+public:
+  inline static bool s_failInitialize{false};
+  inline static bool s_recover{true};
+
+  const char* GetName() override { return "TEST-REALIZED"; }
+
+  bool Initialize(AEAudioFormat& format, std::string& device) override
+  {
+    if (s_failInitialize)
+      return false;
+
+    format.m_dataFormat = AE_FMT_FLOAT;
+    format.m_sampleRate = 48000;
+    format.m_channelLayout = CAEChannelInfo{};
+    format.m_channelLayout += AE_CH_FL;
+    format.m_channelLayout += AE_CH_FR;
+    format.m_frames = 480;
+    format.m_frameSize = 8;
+    device = "realized-device";
+    return true;
+  }
+
+  void Deinitialize() override {}
+  double GetCacheTotal() override { return 0.0; }
+  unsigned int AddPackets(uint8_t** data, unsigned int frames, unsigned int offset) override
+  {
+    return frames;
+  }
+  void GetDelay(AEDelayStatus& status) override { status.SetDelay(0.0); }
+
+  bool RecoverFromSinkGone(std::string& deviceName) override
+  {
+    if (!s_recover)
+      return false;
+
+    deviceName = "successor-device";
+    return true;
+  }
+
+  bool Discard() override
+  {
+    ++m_discardEpoch;
+    return true;
+  }
+
+  std::uint64_t DiscardEpoch() const { return m_discardEpoch; }
+
+private:
+  std::uint64_t m_discardEpoch{0};
+};
+
 class CTestActiveAESink : public CActiveAESink
 {
 public:
   explicit CTestActiveAESink(CEvent* event) : CActiveAESink(event)
   {
+    CTestRealizationSink::s_failInitialize = false;
+    CTestRealizationSink::s_recover = true;
+
     static const bool registered = []
     {
       AESinkRegEntry entry;
       entry.sinkName = "TEST";
+      entry.createFunc = [](std::string& device, AEAudioFormat& format) {
+        auto sink = std::make_unique<CTestRealizationSink>();
+        if (!sink->Initialize(format, device))
+          return std::unique_ptr<IAESink>{};
+        return std::unique_ptr<IAESink>(std::move(sink));
+      };
       CAESinkFactory::RegisterSink(entry);
       return true;
     }();
@@ -663,6 +725,41 @@ public:
   bool RecoverSinkFromGoneForTest(std::string& deviceName)
   {
     return RecoverSinkFromGone(deviceName);
+  }
+
+  void ConfigurePhysicalRealizationForTest()
+  {
+    m_device = "TEST:configured-device";
+    m_requestedFormat = {};
+    m_requestedFormat.m_dataFormat = AE_FMT_FLOAT;
+    m_requestedFormat.m_sampleRate = 48000;
+    m_requestedFormat.m_frames = 480;
+    m_requestedFormat.m_frameSize = 8;
+    m_extError = false;
+  }
+
+  void OpenSinkForTest() { OpenSink(); }
+
+  void PublishPhysicalOutputRealizationForTest() { PublishPhysicalOutputRealization(); }
+
+  const PhysicalOutputRealization* PhysicalRealizationForTest() const
+  {
+    return m_physicalOutputRealization.get();
+  }
+
+  CTestRealizationSink* PhysicalSinkForTest() const
+  {
+    return dynamic_cast<CTestRealizationSink*>(m_sink.get());
+  }
+
+  static void SetPhysicalOpenFailureForTest(bool fail)
+  {
+    CTestRealizationSink::s_failInitialize = fail;
+  }
+
+  static void SetPhysicalRecoveryForTest(bool recover)
+  {
+    CTestRealizationSink::s_recover = recover;
   }
 
 private:
@@ -1229,6 +1326,152 @@ TEST(TestActiveAESinkPassthrough, SinkGoneRecoverySucceedsWithoutReplayingFailed
 
   EXPECT_EQ(fake->TryAddPackets(nullptr, 12, 0).status, AESinkTransportStatus::ACCEPTED);
   EXPECT_EQ(fake->m_submissions, 1U);
+}
+
+TEST(TestActiveAESinkPassthrough, PhysicalOutputRealizationAbsentBeforeOpen)
+{
+  CEvent event;
+  CTestActiveAESink sink(&event);
+
+  EXPECT_EQ(sink.PhysicalRealizationForTest(), nullptr);
+}
+
+TEST(TestActiveAESinkPassthrough, NullSinkDoesNotMintPhysicalOutputRealization)
+{
+  CEvent event;
+  CTestActiveAESink sink(&event);
+
+  sink.PublishPhysicalOutputRealizationForTest();
+  EXPECT_EQ(sink.PhysicalRealizationForTest(), nullptr);
+
+  sink.ConfigurePhysicalRealizationForTest();
+  sink.OpenSinkForTest();
+
+  const auto* realization = sink.PhysicalRealizationForTest();
+  ASSERT_NE(realization, nullptr);
+  EXPECT_EQ(realization->incarnation, 1U);
+}
+
+TEST(TestActiveAESinkPassthrough, PhysicalOutputRealizationCapturesAcceptedFacts)
+{
+  CEvent event;
+  CTestActiveAESink sink(&event);
+  sink.ConfigurePhysicalRealizationForTest();
+  CTestActiveAESink::SetPhysicalOpenFailureForTest(false);
+
+  sink.OpenSinkForTest();
+
+  const auto* realization = sink.PhysicalRealizationForTest();
+  ASSERT_NE(realization, nullptr);
+  EXPECT_NE(realization->incarnation, 0U);
+  EXPECT_EQ(realization->backend, "TEST-REALIZED");
+  EXPECT_EQ(realization->openedDevice, "TEST:realized-device");
+  EXPECT_EQ(realization->format.m_dataFormat, AE_FMT_FLOAT);
+  EXPECT_EQ(realization->format.m_sampleRate, 48000U);
+  EXPECT_EQ(realization->format.m_frames, 480U);
+  EXPECT_EQ(realization->format.m_frameSize, 8U);
+}
+
+TEST(TestActiveAESinkPassthrough, FailedPhysicalOpenDoesNotMintRealization)
+{
+  CEvent event;
+  CTestActiveAESink sink(&event);
+  sink.ConfigurePhysicalRealizationForTest();
+  CTestActiveAESink::SetPhysicalOpenFailureForTest(true);
+
+  sink.OpenSinkForTest();
+
+  EXPECT_EQ(sink.PhysicalRealizationForTest(), nullptr);
+  CTestActiveAESink::SetPhysicalOpenFailureForTest(false);
+}
+
+TEST(TestActiveAESinkPassthrough, ReopeningSamePhysicalFactsMintsNewIncarnation)
+{
+  CEvent event;
+  CTestActiveAESink sink(&event);
+  sink.ConfigurePhysicalRealizationForTest();
+  CTestActiveAESink::SetPhysicalOpenFailureForTest(false);
+
+  sink.OpenSinkForTest();
+  const auto firstIncarnation = sink.PhysicalRealizationForTest()->incarnation;
+
+  sink.OpenSinkForTest();
+  const auto* reopened = sink.PhysicalRealizationForTest();
+  ASSERT_NE(reopened, nullptr);
+  EXPECT_EQ(reopened->backend, "TEST-REALIZED");
+  EXPECT_EQ(reopened->openedDevice, "TEST:realized-device");
+  EXPECT_NE(reopened->incarnation, firstIncarnation);
+}
+
+TEST(TestActiveAESinkPassthrough, TransportDiscardDoesNotMintNewIncarnation)
+{
+  CEvent event;
+  CTestActiveAESink sink(&event);
+  sink.ConfigurePhysicalRealizationForTest();
+  CTestActiveAESink::SetPhysicalOpenFailureForTest(false);
+  sink.OpenSinkForTest();
+
+  const auto firstIncarnation = sink.PhysicalRealizationForTest()->incarnation;
+  ASSERT_NE(sink.PhysicalSinkForTest(), nullptr);
+  EXPECT_TRUE(sink.PhysicalSinkForTest()->Discard());
+  EXPECT_EQ(sink.PhysicalSinkForTest()->DiscardEpoch(), 1U);
+  ASSERT_NE(sink.PhysicalRealizationForTest(), nullptr);
+  EXPECT_EQ(sink.PhysicalRealizationForTest()->incarnation, firstIncarnation);
+}
+
+TEST(TestActiveAESinkPassthrough, SuccessfulRecoveryMintsSuccessorIncarnation)
+{
+  CEvent event;
+  CTestActiveAESink sink(&event);
+  sink.ConfigurePhysicalRealizationForTest();
+  CTestActiveAESink::SetPhysicalOpenFailureForTest(false);
+  CTestActiveAESink::SetPhysicalRecoveryForTest(true);
+  sink.OpenSinkForTest();
+
+  const auto* first = sink.PhysicalRealizationForTest();
+  ASSERT_NE(first, nullptr);
+  const auto firstIncarnation = first->incarnation;
+  auto* firstSink = sink.PhysicalSinkForTest();
+  ASSERT_NE(firstSink, nullptr);
+
+  std::string successor;
+  ASSERT_TRUE(sink.RecoverSinkFromGoneForTest(successor));
+
+  const auto* recovered = sink.PhysicalRealizationForTest();
+  ASSERT_NE(recovered, nullptr);
+  EXPECT_NE(recovered->incarnation, firstIncarnation);
+  EXPECT_EQ(recovered->openedDevice, "TEST:successor-device");
+  EXPECT_EQ(sink.PhysicalSinkForTest(), firstSink);
+}
+
+TEST(TestActiveAESinkPassthrough, FailedRecoveryLeavesNoPhysicalRealization)
+{
+  CEvent event;
+  CTestActiveAESink sink(&event);
+  sink.ConfigurePhysicalRealizationForTest();
+  CTestActiveAESink::SetPhysicalOpenFailureForTest(false);
+  CTestActiveAESink::SetPhysicalRecoveryForTest(false);
+  sink.OpenSinkForTest();
+  ASSERT_NE(sink.PhysicalRealizationForTest(), nullptr);
+
+  std::string successor;
+  EXPECT_FALSE(sink.RecoverSinkFromGoneForTest(successor));
+  EXPECT_EQ(sink.PhysicalRealizationForTest(), nullptr);
+  CTestActiveAESink::SetPhysicalRecoveryForTest(true);
+}
+
+TEST(TestActiveAESinkPassthrough, RetiringPhysicalSinkDomainRetiresRealization)
+{
+  CEvent event;
+  CTestActiveAESink sink(&event);
+  sink.ConfigurePhysicalRealizationForTest();
+  CTestActiveAESink::SetPhysicalOpenFailureForTest(false);
+  sink.OpenSinkForTest();
+  ASSERT_NE(sink.PhysicalRealizationForTest(), nullptr);
+
+  sink.RetireOldSinkDomainForTest();
+
+  EXPECT_EQ(sink.PhysicalRealizationForTest(), nullptr);
 }
 
 TEST(TestActiveAESinkPassthrough, PhysicalRecoveryReinitializesCarrierRealizationState)
