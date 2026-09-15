@@ -507,6 +507,16 @@ TEST(TestWaylandGuiCompositeGlLifecycle,
   EXPECT_EQ(semantics->content, GuiContentKind::VALID);
 }
 
+TEST(TestWaylandGuiCompositeGlLifecycle, CompositeUsesCanonicalSourceOverBlendFactors)
+{
+  const auto factors =
+      KODI::WINDOWING::WAYLAND::GetWaylandGuiCompositeBlendFactors();
+  EXPECT_EQ(factors.sourceRgb, GL_SRC_ALPHA);
+  EXPECT_EQ(factors.destinationRgb, GL_ONE_MINUS_SRC_ALPHA);
+  EXPECT_EQ(factors.sourceAlpha, GL_ONE);
+  EXPECT_EQ(factors.destinationAlpha, GL_ONE_MINUS_SRC_ALPHA);
+}
+
 TEST(TestWaylandGuiCompositeGlLifecycle,
      ExecutedModernPassClearsBeforeTraversalAndPublishesFullValidityAtEnd)
 {

@@ -97,6 +97,24 @@ struct WaylandGuiCompositeGlApi
   std::function<void(GLsizei, const GLuint*)> deleteVertexArrays;
 };
 
+// The GUI shader emits straight RGB and coverage alpha. Keep the backend
+// realization of SOURCE_OVER explicit, including accumulated destination
+// coverage, rather than relying on glBlendFunc's shared alpha factors.
+struct WaylandGuiCompositeBlendFactors
+{
+  GLenum sourceRgb{GL_SRC_ALPHA};
+  GLenum destinationRgb{GL_ONE_MINUS_SRC_ALPHA};
+  GLenum sourceAlpha{GL_ONE};
+  GLenum destinationAlpha{GL_ONE_MINUS_SRC_ALPHA};
+
+  constexpr bool operator==(const WaylandGuiCompositeBlendFactors&) const = default;
+};
+
+[[nodiscard]] constexpr WaylandGuiCompositeBlendFactors GetWaylandGuiCompositeBlendFactors()
+{
+  return {};
+}
+
 class CWaylandGuiCompositeInvocationStateGuard
 {
 public:

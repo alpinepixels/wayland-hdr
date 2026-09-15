@@ -1542,7 +1542,9 @@ void CWinSystemWaylandEGLContextGL::CompositeModernGui()
   glActiveTexture(GL_TEXTURE0);
   glBindTexture(GL_TEXTURE_2D, active.fbo->Texture());
   glEnable(GL_BLEND);
-  glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+  const auto blend = GetWaylandGuiCompositeBlendFactors();
+  glBlendFuncSeparate(blend.sourceRgb, blend.destinationRgb, blend.sourceAlpha,
+                      blend.destinationAlpha);
   const float w = static_cast<float>(active.width);
   const float h = static_cast<float>(active.height);
   const GLfloat proj[16] = {2.0f / w, 0, 0, 0, 0, -2.0f / h, 0, 0, 0, 0, -1, 0, -1.0f, 1.0f, 0, 1};
@@ -1840,7 +1842,9 @@ void CWinSystemWaylandEGLContextGL::CompositeGui()
   glBindTexture(GL_TEXTURE_2D, m_guiFbo.Texture());
 
   glEnable(GL_BLEND);
-  glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+  const auto blend = GetWaylandGuiCompositeBlendFactors();
+  glBlendFuncSeparate(blend.sourceRgb, blend.destinationRgb, blend.sourceAlpha,
+                      blend.destinationAlpha);
   // set up orthographic projection (screen coords, Y-down)
   float w = static_cast<float>(m_guiFboWidth);
   float h = static_cast<float>(m_guiFboHeight);
