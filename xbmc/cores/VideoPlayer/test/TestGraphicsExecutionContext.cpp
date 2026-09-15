@@ -49,6 +49,15 @@ TEST(TestGraphicsExecutionContext, UnavailableObservationFailsClosed)
   EXPECT_FALSE(observation.IsCurrentFor(Identity(1, 1)));
 }
 
+TEST(TestGraphicsExecutionContext, UnknownPhysicalDeviceInvalidatesContext)
+{
+  const GraphicsExecutionContextIdentity identity{GraphicsBackendType::OPENGL,
+                                                 GraphicsPhysicalDeviceIdentity::UNKNOWN, 1};
+
+  EXPECT_FALSE(identity.IsValid());
+  EXPECT_FALSE((GraphicsExecutionContextObservation{identity, true}).IsAvailable());
+}
+
 TEST(TestGraphicsExecutionContext, ExactIdentityAndGenerationPropagate)
 {
   const auto identity = Identity(11, 7);

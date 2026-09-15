@@ -100,7 +100,7 @@ LibplaceboBackendSnapshot ReadySnapshot(uint64_t generation = 31)
 {
   return {FakeLog(),
           FakeGpu(),
-          {GraphicsBackendType::OPENGL, GraphicsPhysicalDeviceIdentity::UNKNOWN, generation},
+          {GraphicsBackendType::OPENGL, GraphicsPhysicalDeviceIdentity{7}, generation},
           {},
           true,
           {LibplaceboExecutionDomainKind::CONTEXT_AFFINE, generation}};

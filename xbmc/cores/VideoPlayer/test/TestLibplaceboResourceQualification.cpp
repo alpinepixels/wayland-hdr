@@ -32,7 +32,7 @@ LibplaceboBackendSnapshot Backend(struct pl_gpu_t& gpu,
   gpu.num_formats = formatCount;
   gpu.limits.max_tex_2d_dim = 4096;
   return {reinterpret_cast<pl_log>(1), &gpu,
-          {GraphicsBackendType::OPENGL, GraphicsPhysicalDeviceIdentity::UNKNOWN, generation},
+          {GraphicsBackendType::OPENGL, GraphicsPhysicalDeviceIdentity{7}, generation},
           {}, true,
           {LibplaceboExecutionDomainKind::CONTEXT_AFFINE, generation}};
 }

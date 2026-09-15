@@ -10,7 +10,7 @@ namespace
 {
 GraphicsExecutionContextIdentity Context()
 {
-  return {GraphicsBackendType::OPENGL, GraphicsPhysicalDeviceIdentity::UNKNOWN, 17};
+  return {GraphicsBackendType::OPENGL, GraphicsPhysicalDeviceIdentity{7}, 17};
 }
 
 LibplaceboStablePresentation MakeStable(uint64_t sequence,

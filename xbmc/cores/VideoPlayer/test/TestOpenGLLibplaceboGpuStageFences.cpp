@@ -15,7 +15,7 @@ namespace
 {
 GraphicsExecutionContextIdentity Context()
 {
-  return {GraphicsBackendType::OPENGL, GraphicsPhysicalDeviceIdentity::UNKNOWN, 9};
+  return {GraphicsBackendType::OPENGL, GraphicsPhysicalDeviceIdentity{7}, 9};
 }
 
 LibplaceboBackendSnapshot Backend()

@@ -129,7 +129,7 @@ PresentationResourceLease Primary()
 LibplaceboRenderExecutionRequest ExecutionRequest()
 {
   const GraphicsExecutionContextIdentity context{GraphicsBackendType::OPENGL,
-                                                 GraphicsPhysicalDeviceIdentity::UNKNOWN, 41};
+                                                 GraphicsPhysicalDeviceIdentity{7}, 41};
   const LibplaceboExecutionDomain domain{LibplaceboExecutionDomainKind::CONTEXT_AFFINE, 41};
   static LibplaceboImportedResourceBundle imported{
       Primary(),
@@ -181,7 +181,7 @@ LibplaceboBackendSnapshot ReadySnapshot()
 {
   return {FakeLog(),
           FakeGpu(),
-          {GraphicsBackendType::OPENGL, GraphicsPhysicalDeviceIdentity::UNKNOWN, 41},
+          {GraphicsBackendType::OPENGL, GraphicsPhysicalDeviceIdentity{7}, 41},
           {},
           true,
           {LibplaceboExecutionDomainKind::CONTEXT_AFFINE, 41}};

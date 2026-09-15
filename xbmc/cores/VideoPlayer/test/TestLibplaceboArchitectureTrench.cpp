@@ -24,7 +24,7 @@ namespace
 
 GraphicsExecutionContextIdentity OpenGlContext(uint64_t generation = 17)
 {
-  return {GraphicsBackendType::OPENGL, GraphicsPhysicalDeviceIdentity::UNKNOWN, generation};
+  return {GraphicsBackendType::OPENGL, GraphicsPhysicalDeviceIdentity{7}, generation};
 }
 
 VideoPictureIdentity PresentationIdentity()

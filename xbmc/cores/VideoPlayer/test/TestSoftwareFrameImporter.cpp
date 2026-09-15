@@ -141,7 +141,7 @@ LibplaceboUploadApi UploadApi()
 
 GraphicsExecutionContextIdentity Context(uint64_t generation = 7)
 {
-  return {GraphicsBackendType::OPENGL, GraphicsPhysicalDeviceIdentity::UNKNOWN, generation};
+  return {GraphicsBackendType::OPENGL, GraphicsPhysicalDeviceIdentity{7}, generation};
 }
 
 LibplaceboBackendSnapshot Backend(uint64_t generation = 7)

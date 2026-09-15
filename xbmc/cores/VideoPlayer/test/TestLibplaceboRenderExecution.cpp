@@ -34,7 +34,7 @@ pl_fmt Format(pl_gpu, enum pl_fmt_type, int, int, int, enum pl_fmt_caps)
 }
 GraphicsExecutionContextIdentity Context(uint64_t generation = 7)
 {
-  return {GraphicsBackendType::OPENGL, GraphicsPhysicalDeviceIdentity::UNKNOWN, generation};
+  return {GraphicsBackendType::OPENGL, GraphicsPhysicalDeviceIdentity{7}, generation};
 }
 LibplaceboBackendSnapshot Backend()
 {

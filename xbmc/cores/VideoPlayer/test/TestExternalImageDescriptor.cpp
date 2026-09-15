@@ -99,7 +99,7 @@ private:
 
 GraphicsExecutionContextIdentity Context(uint64_t generation)
 {
-  return {GraphicsBackendType::OPENGL, GraphicsPhysicalDeviceIdentity::UNKNOWN, generation};
+  return {GraphicsBackendType::OPENGL, GraphicsPhysicalDeviceIdentity{7}, generation};
 }
 } // namespace
 
@@ -287,6 +287,8 @@ TEST(ExternalImageDescriptorTest, ImportedBundleRetainsTypedSourceLifetimeUntilE
 
 TEST(ExternalImageDescriptorTest, DeviceDomainAdmissionFailsClosedAndCapabilitiesRemainFalse)
 {
+  EXPECT_EQ(AdmitExternalImageDeviceDomain({}, {}),
+            ExternalImageDeviceDomainAdmission::MISSING_DECODE_DOMAIN);
   EXPECT_EQ(AdmitExternalImageDeviceDomain({}, {5}),
             ExternalImageDeviceDomainAdmission::MISSING_DECODE_DOMAIN);
   EXPECT_EQ(AdmitExternalImageDeviceDomain({5}, {}),

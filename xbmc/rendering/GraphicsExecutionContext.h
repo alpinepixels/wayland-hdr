@@ -27,7 +27,8 @@ struct GraphicsExecutionContextIdentity
 
   [[nodiscard]] bool IsValid() const
   {
-    return backendType != GraphicsBackendType::UNKNOWN && contextGeneration != 0;
+    return backendType != GraphicsBackendType::UNKNOWN && physicalDevice.IsValid() &&
+           contextGeneration != 0;
   }
 
   [[nodiscard]] bool operator==(const GraphicsExecutionContextIdentity& other) const

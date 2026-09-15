@@ -42,7 +42,7 @@ void Destroy(pl_gpu, pl_tex* texture)
 
 GraphicsExecutionContextIdentity Context(uint64_t generation = 41)
 {
-  return {GraphicsBackendType::OPENGL, GraphicsPhysicalDeviceIdentity::UNKNOWN, generation};
+  return {GraphicsBackendType::OPENGL, GraphicsPhysicalDeviceIdentity{7}, generation};
 }
 LibplaceboExecutionDomain Domain(uint64_t generation = 41)
 {

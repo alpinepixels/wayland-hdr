@@ -46,7 +46,7 @@ pl_gpu Gpu()
 
 GraphicsExecutionContextIdentity Context()
 {
-  return {GraphicsBackendType::OPENGL, GraphicsPhysicalDeviceIdentity::UNKNOWN, 31};
+  return {GraphicsBackendType::OPENGL, GraphicsPhysicalDeviceIdentity{7}, 31};
 }
 
 LibplaceboBackendSnapshot Backend()

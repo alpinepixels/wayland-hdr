@@ -32,7 +32,7 @@ void Destroy(pl_gpu, pl_tex* texture)
 }
 GraphicsExecutionContextIdentity Context()
 {
-  return {GraphicsBackendType::OPENGL, GraphicsPhysicalDeviceIdentity::UNKNOWN, 17};
+  return {GraphicsBackendType::OPENGL, GraphicsPhysicalDeviceIdentity{7}, 17};
 }
 LibplaceboBackendSnapshot Backend()
 {

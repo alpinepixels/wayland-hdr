@@ -11,6 +11,7 @@ using namespace KODI::VIDEO;
 using namespace KODI::VIDEO::LIBPLACEBO;
 using KODI::RENDERING::GraphicsBackendType;
 using KODI::RENDERING::GraphicsExecutionContextIdentity;
+using KODI::RENDERING::GraphicsPhysicalDeviceIdentity;
 
 namespace
 {
@@ -141,4 +142,14 @@ TEST(TestLibplaceboRendererCapability, InvalidExecutionContextIsUnavailable)
   struct pl_gpu_t gpu{};
   EXPECT_FALSE(BuildRendererCapabilitySnapshot(
       MakeGpu(gpu), GraphicsExecutionContextIdentity{}, GraphicsBackendType::OPENGL));
+}
+
+TEST(TestLibplaceboRendererCapability, UnknownPhysicalDeviceIsUnavailable)
+{
+  struct pl_gpu_t gpu{};
+  const GraphicsExecutionContextIdentity context{GraphicsBackendType::OPENGL,
+                                                GraphicsPhysicalDeviceIdentity::UNKNOWN, 1};
+
+  EXPECT_FALSE(BuildRendererCapabilitySnapshot(
+      MakeGpu(gpu), context, GraphicsBackendType::OPENGL));
 }

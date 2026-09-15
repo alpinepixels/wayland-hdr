@@ -51,7 +51,7 @@ PresentationTransactionPreparation Preparation(uint64_t presentationSequence = 7
   preparation.resources =
       PresentationResourceSet::SinglePrimary(preparation.presentation, preparation.frame);
   preparation.executionContext = {GraphicsBackendType::OPENGL,
-                                  GraphicsPhysicalDeviceIdentity::UNKNOWN, 41};
+                                  GraphicsPhysicalDeviceIdentity{7}, 41};
   preparation.executionDomain = {LibplaceboExecutionDomainKind::CONTEXT_AFFINE, 43};
   return preparation;
 }

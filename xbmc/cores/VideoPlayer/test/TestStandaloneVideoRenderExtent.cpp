@@ -18,7 +18,7 @@ StandaloneVideoRenderExtent Resolve(float x1, float y1, float x2, float y2)
 
 GraphicsExecutionContextIdentity Context(uint64_t generation = 17)
 {
-  return {GraphicsBackendType::OPENGL, GraphicsPhysicalDeviceIdentity::UNKNOWN, generation};
+  return {GraphicsBackendType::OPENGL, GraphicsPhysicalDeviceIdentity{7}, generation};
 }
 
 LibplaceboRenderTargetDescriptor Target(uint32_t width = 3840,

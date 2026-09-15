@@ -59,7 +59,7 @@ VaapiExportState g_vaapi;
 
 GraphicsExecutionContextIdentity Context(uint64_t generation = 3)
 {
-  return {GraphicsBackendType::OPENGL, GraphicsPhysicalDeviceIdentity::UNKNOWN, generation};
+  return {GraphicsBackendType::OPENGL, GraphicsPhysicalDeviceIdentity{7}, generation};
 }
 
 LibplaceboBackendSnapshot MakeBackendSnapshot(uint64_t generation = 3)

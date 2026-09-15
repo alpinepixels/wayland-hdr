@@ -350,6 +350,14 @@ TEST(GraphicsPhysicalDeviceIdentityTest, SameDrmDeviceNumbersProduceSameIdentity
   EXPECT_NE(first, different);
 }
 
+TEST(GraphicsPhysicalDeviceIdentityTest, VaapiAndOpenGlUseTheSameDrmIdentity)
+{
+  const auto vaapiIdentity = GraphicsPhysicalDeviceIdentity::FromDrmDeviceNumbers(226, 128);
+  const auto openGlIdentity = GraphicsPhysicalDeviceIdentity::FromDrmDeviceNumbers(226, 128);
+
+  EXPECT_EQ(vaapiIdentity, openGlIdentity);
+}
+
 TEST(GraphicsPhysicalDeviceIdentityTest, InvalidDrmDeviceNumbersRemainUnknown)
 {
   EXPECT_FALSE(GraphicsPhysicalDeviceIdentity::FromDrmDeviceNumbers(
