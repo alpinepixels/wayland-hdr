@@ -2253,16 +2253,10 @@ CRendererLibplacebo::~CRendererLibplacebo()
 std::optional<KODI::VIDEO::RendererCapabilitySnapshot>
 CRendererLibplacebo::GetRendererCapabilitySnapshot() const
 {
-  if (!m_graph || !m_graph->backend)
+  if (!m_graph || !m_graph->backend || !m_graph->IsComplete())
     return std::nullopt;
 
-  const auto backend = m_graph->backend->Snapshot();
-  if (!backend.IsReady())
-    return std::nullopt;
-
-  return KODI::VIDEO::LIBPLACEBO::BuildRendererCapabilitySnapshot(
-      backend.gpu, backend.executionContext,
-      KODI::RENDERING::GraphicsBackendType::OPENGL);
+  return m_graph->capabilitySnapshot;
 }
 
 std::optional<KODI::VIDEO::RendererOperationQualification>
@@ -2355,14 +2349,7 @@ bool CRendererLibplacebo::PrepareStandaloneGraph(
   auto graph = std::make_shared<StandaloneGraph>();
   graph->windowSystem = windowSystem;
   graph->contextGeneration = context.generation;
-  // Register before native construction so context retirement can unwind even
-  // a partial candidate only through its exact old context. The observer owns
-  // the graph strongly; the graph owns only the weak-registration token.
-  auto retirementObserver = std::make_shared<CStandaloneGraphRetirementObserver>(graph);
-  graph->observerRegistration =
-      windowSystem->RegisterOpenGLContextRetirementObserver(retirementObserver);
-  if (!graph->observerRegistration.IsRegistered())
-    return false;
+  std::shared_ptr<CStandaloneGraphRetirementObserver> retirementObserver;
 
   const auto discard = [&graph, windowSystem, generation = context.generation]()
   {
@@ -2421,6 +2408,15 @@ bool CRendererLibplacebo::PrepareStandaloneGraph(
   graph->presentationLayoutOwner = std::make_unique<CLibplaceboPresentationLayoutOwner>();
 
   if (!graph->IsExactCurrent())
+  {
+    discard();
+    return false;
+  }
+
+  retirementObserver = std::make_shared<CStandaloneGraphRetirementObserver>(graph);
+  graph->observerRegistration =
+      windowSystem->RegisterOpenGLContextRetirementObserver(retirementObserver);
+  if (!graph->observerRegistration.IsRegistered() || !graph->IsExactCurrent())
   {
     discard();
     return false;

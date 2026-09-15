@@ -59,6 +59,7 @@ public:
   COpenGLLibplaceboBackend& operator=(const COpenGLLibplaceboBackend&) = delete;
 
   [[nodiscard]] bool Initialize();
+  [[nodiscard]] bool BindExecutionDomain(const LibplaceboExecutionDomain& domain);
   [[nodiscard]] LibplaceboBackendSnapshot Snapshot() const override;
   [[nodiscard]] LibplaceboBackendExecutionLease AcquireExecutionLease(
       const GraphicsExecutionContextIdentity& expectedContext,
@@ -76,6 +77,7 @@ private:
   pl_opengl m_opengl{};
   pl_gpu m_gpu{};
   ExternalImageDeviceDomainIdentity m_importDeviceDomain;
+  LibplaceboExecutionDomain m_executionDomain;
 };
 
 } // namespace KODI::VIDEO::LIBPLACEBO

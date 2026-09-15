@@ -22,6 +22,8 @@ enum class LibplaceboExecutionDomainKind
  *
  * The shared renderer requests work through this value; it never assumes that
  * a GPU operation means an OpenGL context is current on the calling thread.
+ * Its generation is issued for the backend-service bundle and is independent
+ * of GraphicsExecutionContextIdentity::contextGeneration.
  */
 struct LibplaceboExecutionDomain
 {

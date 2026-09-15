@@ -22,6 +22,11 @@ GraphicsExecutionContextIdentity Context(GraphicsPhysicalDeviceIdentity device, 
   return {GraphicsBackendType::OPENGL, device, generation};
 }
 
+LibplaceboExecutionDomain Domain(uint64_t generation)
+{
+  return {LibplaceboExecutionDomainKind::CONTEXT_AFFINE, generation};
+}
+
 struct DestructionCounters
 {
   int backend{};
@@ -37,21 +42,23 @@ struct DestructionCounters
 class FakeBackend final : public ILibplaceboBackend
 {
 public:
-  FakeBackend(GraphicsExecutionContextIdentity identity, int& destructions)
-    : m_identity(identity), m_destructions(destructions)
+  FakeBackend(GraphicsExecutionContextIdentity identity, LibplaceboExecutionDomain domain,
+              int& destructions)
+    : m_identity(identity), m_domain(domain), m_destructions(destructions)
   {
   }
   ~FakeBackend() override { ++m_destructions; }
 
   LibplaceboBackendSnapshot Snapshot() const override
   {
-    return {{}, {}, m_identity, {}, false, {LibplaceboExecutionDomainKind::CONTEXT_AFFINE,
-                                             m_identity.contextGeneration}};
+    return {reinterpret_cast<pl_log>(uintptr_t{1}), reinterpret_cast<pl_gpu>(uintptr_t{2}),
+            m_identity, {}, true, m_domain};
   }
   void Shutdown() override {}
 
 private:
   GraphicsExecutionContextIdentity m_identity;
+  LibplaceboExecutionDomain m_domain;
   int& m_destructions;
 };
 
@@ -204,10 +211,11 @@ private:
 };
 
 LibplaceboBackendBundle MakeBundle(DestructionCounters& counters,
-                                    GraphicsExecutionContextIdentity identity)
+                                    GraphicsExecutionContextIdentity identity,
+                                    uint64_t domainGeneration = 100)
 {
   LibplaceboBackendBundle bundle;
-  bundle.backend = std::make_unique<FakeBackend>(identity, counters.backend);
+  bundle.backend = std::make_unique<FakeBackend>(identity, Domain(domainGeneration), counters.backend);
   bundle.contextObserver = std::make_unique<FakeContextObserver>(identity, counters.context);
   bundle.targetRealizer = std::make_unique<FakeTargetRealizer>(counters.target);
   bundle.completionProvider = std::make_unique<FakeCompletionProvider>(counters.completion);
@@ -216,6 +224,10 @@ LibplaceboBackendBundle MakeBundle(DestructionCounters& counters,
       std::make_unique<FakeExternalImageRealizer>(counters.external), counters.software);
   bundle.vaapiImporter = std::make_unique<FakeFrameImporter>(
       std::make_unique<FakeExternalImageRealizer>(counters.external), counters.vaapi);
+  bundle.executionContext = identity;
+  bundle.executionDomain = Domain(domainGeneration);
+  bundle.capabilitySnapshot.backend = GraphicsBackendType::OPENGL;
+  bundle.capabilitySnapshot.executionContext = identity;
   return bundle;
 }
 } // namespace
@@ -265,6 +277,47 @@ TEST(TestLibplaceboBackendBundle, PhysicalDeviceAndContextGenerationRemainIndepe
   EXPECT_EQ(Context(DEVICE_A, 7).physicalDevice, sameDeviceRecreated.physicalDevice);
   EXPECT_NE(Context(DEVICE_A, 7).contextGeneration, sameDeviceRecreated.contextGeneration);
   EXPECT_NE(Context(DEVICE_A, 7).physicalDevice, differentDevice.physicalDevice);
+}
+
+TEST(TestLibplaceboBackendBundle, ExecutionDomainIsIndependentFromContextGeneration)
+{
+  const auto context = Context(DEVICE_A, 7);
+  const auto first = Domain(101);
+  const auto second = Domain(102);
+
+  EXPECT_EQ(context.physicalDevice, Context(DEVICE_A, 8).physicalDevice);
+  EXPECT_NE(first, second);
+  EXPECT_NE(first.generation, context.contextGeneration);
+  EXPECT_NE(second.generation, context.contextGeneration);
+}
+
+TEST(TestLibplaceboBackendBundle, SameContextCanOwnDistinctBundleDomains)
+{
+  DestructionCounters firstCounters;
+  DestructionCounters secondCounters;
+  const auto context = Context(DEVICE_A, 7);
+  auto first = MakeBundle(firstCounters, context, 101);
+  auto second = MakeBundle(secondCounters, context, 102);
+
+  ASSERT_TRUE(first.IsComplete());
+  ASSERT_TRUE(second.IsComplete());
+  EXPECT_EQ(first.executionContext, second.executionContext);
+  EXPECT_NE(first.executionDomain, second.executionDomain);
+  EXPECT_EQ(first.executionContext.physicalDevice, DEVICE_A);
+}
+
+TEST(TestLibplaceboBackendBundle, MismatchedBundleAuthorityFailsClosed)
+{
+  DestructionCounters counters;
+  auto bundle = MakeBundle(counters, Context(DEVICE_A, 7), 101);
+  ASSERT_TRUE(bundle.IsComplete());
+
+  bundle.executionDomain = Domain(102);
+  EXPECT_FALSE(bundle.IsComplete());
+
+  bundle.executionDomain = Domain(101);
+  bundle.capabilitySnapshot.executionContext = Context(DEVICE_B, 7);
+  EXPECT_FALSE(bundle.IsComplete());
 }
 
 TEST(TestLibplaceboBackendBundle, UnavailableObservationIsExplicit)

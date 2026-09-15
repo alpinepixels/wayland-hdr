@@ -190,6 +190,7 @@ TEST_F(OpenGLLibplaceboBackendTest, SuccessfulInitializationPublishesExactBorrow
   COpenGLLibplaceboBackend backend{context, BackendApi()};
 
   ASSERT_TRUE(backend.Initialize());
+  ASSERT_TRUE(backend.BindExecutionDomain({LibplaceboExecutionDomainKind::CONTEXT_AFFINE, 1001}));
   const auto snapshot = backend.Snapshot();
 
   EXPECT_EQ(g_observation.events,
@@ -227,6 +228,18 @@ TEST_F(OpenGLLibplaceboBackendTest, QueriesEglImageStorageBranchFromExactCreated
   ASSERT_TRUE(backend.Initialize());
   EXPECT_EQ(g_observation.extensionQueryCount, 1);
   EXPECT_EQ(g_observation.queriedExtension, "GL_EXT_EGL_image_storage");
+}
+
+TEST_F(OpenGLLibplaceboBackendTest, ExecutionDomainMustBeBoundAndIsIndependentFromContext)
+{
+  COpenGLLibplaceboBackend backend{ValidContext(71), BackendApi()};
+  ASSERT_TRUE(backend.Initialize());
+  EXPECT_FALSE(backend.Snapshot().IsReady());
+  ASSERT_TRUE(backend.BindExecutionDomain({LibplaceboExecutionDomainKind::CONTEXT_AFFINE, 1002}));
+  EXPECT_TRUE(backend.Snapshot().IsReady());
+  EXPECT_EQ(backend.Snapshot().executionContext.contextGeneration, 71U);
+  EXPECT_EQ(backend.Snapshot().executionDomain.generation, 1002U);
+  EXPECT_FALSE(backend.BindExecutionDomain({LibplaceboExecutionDomainKind::CONTEXT_AFFINE, 1003}));
 }
 
 TEST_F(OpenGLLibplaceboBackendTest, ShutdownDestroysOpenGLBeforeLog)

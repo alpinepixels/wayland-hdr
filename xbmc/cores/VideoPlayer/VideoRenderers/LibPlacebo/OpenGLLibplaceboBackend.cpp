@@ -122,7 +122,7 @@ COpenGLLibplaceboBackend::~COpenGLLibplaceboBackend()
 bool COpenGLLibplaceboBackend::Initialize()
 {
   if (m_opengl != nullptr)
-    return Snapshot().IsReady();
+    return m_log != nullptr && m_gpu != nullptr && m_context.IsValid();
 
   if (!m_context.IsValid() || m_api.createLog == nullptr || m_api.destroyLog == nullptr ||
       m_api.createOpenGL == nullptr || m_api.destroyOpenGL == nullptr)
@@ -166,6 +166,16 @@ bool COpenGLLibplaceboBackend::Initialize()
   return true;
 }
 
+bool COpenGLLibplaceboBackend::BindExecutionDomain(const LibplaceboExecutionDomain& domain)
+{
+  if (!domain.IsValid() || m_executionDomain.IsValid() || m_opengl == nullptr ||
+      !m_context.IsValid() || !m_importDeviceDomain.IsValid())
+    return false;
+
+  m_executionDomain = domain;
+  return true;
+}
+
 LibplaceboBackendSnapshot COpenGLLibplaceboBackend::Snapshot() const
 {
   if (m_log == nullptr || m_opengl == nullptr || m_gpu == nullptr || !m_context.IsValid())
@@ -180,7 +190,7 @@ LibplaceboBackendSnapshot COpenGLLibplaceboBackend::Snapshot() const
       {GraphicsBackendType::OPENGL, m_importDeviceDomain, m_context.generation},
       capabilities,
       true,
-      {LibplaceboExecutionDomainKind::CONTEXT_AFFINE, m_context.generation}};
+      m_executionDomain};
 }
 
 LibplaceboBackendExecutionLease COpenGLLibplaceboBackend::AcquireExecutionLease(
@@ -209,6 +219,7 @@ void COpenGLLibplaceboBackend::Shutdown()
   pl_log log = std::exchange(m_log, nullptr);
   m_gpu = nullptr;
   m_importDeviceDomain = {};
+  m_executionDomain = {};
 
   if (opengl != nullptr)
     m_api.destroyOpenGL(&opengl);

@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include "../RendererCapabilitySnapshot.h"
 #include "ExternalImageRealization.h"
 #include "GraphicsExecutionContext.h"
 #include "LibplaceboBackend.h"
@@ -27,12 +28,24 @@ struct LibplaceboBackendBundle
   std::unique_ptr<ILibplaceboPresenter> presenter;
   std::unique_ptr<ILibplaceboFrameImporter> softwareImporter;
   std::unique_ptr<ILibplaceboFrameImporter> vaapiImporter;
+  KODI::RENDERING::GraphicsExecutionContextIdentity executionContext;
+  LibplaceboExecutionDomain executionDomain;
+  KODI::VIDEO::RendererCapabilitySnapshot capabilitySnapshot;
 
   [[nodiscard]] bool IsComplete() const
   {
-    return backend != nullptr && contextObserver != nullptr && targetRealizer != nullptr &&
-           completionProvider != nullptr && presenter != nullptr && softwareImporter != nullptr &&
-           vaapiImporter != nullptr;
+    if (backend == nullptr || contextObserver == nullptr || targetRealizer == nullptr ||
+        completionProvider == nullptr || presenter == nullptr || softwareImporter == nullptr ||
+        vaapiImporter == nullptr || !executionContext.IsValid() || !executionDomain.IsValid() ||
+        !capabilitySnapshot.executionContext ||
+        capabilitySnapshot.backend != executionContext.backendType ||
+        *capabilitySnapshot.executionContext != executionContext)
+      return false;
+
+    const auto snapshot = backend->Snapshot();
+    return snapshot.IsReady() && snapshot.executionContext == executionContext &&
+           snapshot.executionDomain == executionDomain &&
+           contextObserver->Observe().IsCurrentFor(executionContext);
   }
 };
 
