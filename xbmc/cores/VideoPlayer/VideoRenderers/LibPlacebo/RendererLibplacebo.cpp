@@ -1483,7 +1483,7 @@ StandaloneTargetRealizationResult RealizeStandaloneTarget(
       return outcome;
     const VideoPictureIdentity stagedIdentity = staged->picture->identity;
     KODI::VIDEO::LIBPLACEBO::LibplaceboFrameImportRequest importRequest{
-        staged->picture.get(), staged->primary, backend.executionContext, backend};
+        staged->picture.get(), staged->primary, backend.executionContext, backend, {}};
     KODI::VIDEO::LIBPLACEBO::ILibplaceboFrameImporter* importer{};
     const auto selectedImporter =
         KODI::VIDEO::LIBPLACEBO::ResolveLibplaceboPrimaryFrameRoute(
@@ -1497,6 +1497,14 @@ StandaloneTargetRealizationResult RealizeStandaloneTarget(
                                KODI::VIDEO::LIBPLACEBO::LibplaceboFrameImporterKind::VAAPI
                          ? graph.vaapiImporter.get()
                          : nullptr;
+    }
+
+    if (selectedImporter &&
+        *selectedImporter == KODI::VIDEO::LIBPLACEBO::LibplaceboFrameImporterKind::SOFTWARE)
+    {
+      importRequest.readiness =
+          KODI::VIDEO::LIBPLACEBO::ProducerReadinessEvidence::ContextOrdered(
+              staged->primary, backend.executionContext);
     }
 
     const auto admission = importer != nullptr

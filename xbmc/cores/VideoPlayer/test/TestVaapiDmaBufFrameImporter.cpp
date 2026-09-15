@@ -399,6 +399,7 @@ public:
   bool p010{};
   AVPixelFormat format{AV_PIX_FMT_NONE};
   bool sharedObject{true};
+  bool publishReadiness{true};
   bool exported{};
 
   LibplaceboFrameImportAdmission CanExport(const CVideoBuffer*,
@@ -409,7 +410,8 @@ public:
 
   VaapiDmaBufExportResult Export(
       CVideoBuffer&,
-      const VideoSourceLayout&) override
+      const VideoSourceLayout&,
+      const PresentationResourceLease& resource) override
   {
     exported = true;
 
@@ -444,6 +446,11 @@ public:
     result.sourceLifetime =
         std::make_unique<
             CTrackingLifetime>();
+
+    result.exportIdentity = {1, 1};
+    if (publishReadiness)
+      result.readiness = ProducerReadinessEvidence::ProducerSynchronized(
+          resource, domain, result.exportIdentity);
 
     return result;
   }
@@ -503,7 +510,7 @@ void BlitTexture(pl_gpu, const pl_tex_blit_params*)
 
 LibplaceboFrameImportRequest Request(VideoPicture& picture)
 {
-  return {&picture, PresentationResourceLease::Primary({1, 2}), Context(), MakeBackendSnapshot()};
+  return {&picture, PresentationResourceLease::Primary({1, 2}), Context(), MakeBackendSnapshot(), {}};
 }
 
 std::unique_ptr<IExternalImageRealizer> DirectImporter()
@@ -1436,6 +1443,22 @@ TEST_F(VaapiDmaBufFrameImporterTest, MissingDecodeOrImportDomainRejectsBeforeTex
   EXPECT_EQ(missingImportImporter.Import(Request(picture)).status,
             LibplaceboOperationStatus::INCOMPATIBLE_EXTERNAL_DEVICE_DOMAIN);
   EXPECT_EQ(g_events, std::vector<Event>({Event::EXPORT, Event::LEASE, Event::LIFETIME_RELEASE}));
+}
+
+TEST_F(VaapiDmaBufFrameImporterTest, MissingProducerReadinessRejectsExternalImport)
+{
+  CTestBuffer buffer;
+  VideoPicture picture;
+  picture.videoBuffer = &buffer;
+  picture.sourceColorState.layout.kind = VideoSourceLayoutKind::HARDWARE_PLANES;
+  CExporter exporter;
+  exporter.publishReadiness = false;
+  CBackend backend;
+  CDomain domain;
+  CVaapiDmaBufFrameImporter importer{backend, domain, exporter, DirectImporter(), contextObserver};
+
+  const auto result = importer.Import(Request(picture));
+  EXPECT_EQ(result.status, LibplaceboOperationStatus::EXTERNAL_SYNC_FAILED);
 }
 TEST_F(VaapiDmaBufFrameImporterTest, AdapterPublishesMonotonicExportSequenceAndExactSurfaceIdentity)
 {

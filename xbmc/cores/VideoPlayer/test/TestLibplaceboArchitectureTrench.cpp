@@ -306,7 +306,7 @@ TEST(LibplaceboArchitectureTrenchTest, ImporterAndTargetContractsRemainAdmission
   CTestImporter importer;
   LibplaceboFrameImportRequest importRequest{nullptr,
                                              PresentationResourceLease::Primary(PrimaryHandle()),
-                                             OpenGlContext(), ReadyBackendSnapshot()};
+                                             OpenGlContext(), ReadyBackendSnapshot(), {}};
   EXPECT_EQ(importer.Kind(), LibplaceboFrameImporterKind::SOFTWARE);
   EXPECT_EQ(importer.CanImport(importRequest), LibplaceboFrameImportAdmission::INVALID_REQUEST);
 

@@ -126,7 +126,7 @@ bool IsQualifiedHardwareSourceLayout(
 
 VaapiDmaBufExportResult ExportFailure(LibplaceboOperationStatus status)
 {
-  return {status, std::nullopt, std::nullopt, {}, {}, {}};
+  return {status, std::nullopt, std::nullopt, {}, {}, {}, {}};
 }
 } // namespace
 
@@ -200,7 +200,8 @@ LibplaceboFrameImportAdmission CVaapiDmaBufExportAdapter::CanExport(
 VaapiDmaBufExportResult
 CVaapiDmaBufExportAdapter::Export(
     CVideoBuffer& buffer,
-    const VideoSourceLayout& layout)
+    const VideoSourceLayout& layout,
+    const PresentationResourceLease& resource)
 {
   auto* picture =
       dynamic_cast<VAAPI::CVaapiRenderPicture*>(
@@ -472,13 +473,19 @@ CVaapiDmaBufExportAdapter::Export(
             INCOMPATIBLE_EXTERNAL_DEVICE_DOMAIN);
   }
 
+  std::optional<ProducerReadinessEvidence> readiness;
+  if (resource.IsStructurallyValid())
+    readiness = ProducerReadinessEvidence::ProducerSynchronized(resource, decodeDomain,
+                                                                 exportIdentity);
+
   return {
       LibplaceboOperationStatus::SUCCESS,
       std::move(descriptor),
       std::move(*decodedImage),
       decodeDomain,
       std::move(lifetime),
-      exportIdentity};
+      exportIdentity,
+      readiness};
 }
 
 CVaapiDmaBufFrameImporter::CVaapiDmaBufFrameImporter(
@@ -524,7 +531,8 @@ LibplaceboFrameImportResult CVaapiDmaBufFrameImporter::Import(
   // VAAPI. Its result owns that reference until this importer atomically moves
   // it beneath a published bundle.
   auto exported =
-      m_exporter.Export(*request.picture->videoBuffer, request.picture->sourceColorState.layout);
+      m_exporter.Export(*request.picture->videoBuffer, request.picture->sourceColorState.layout,
+                        request.resource);
   if (exported.status != LibplaceboOperationStatus::SUCCESS || !exported.descriptor ||
       !exported.decodedImage || !exported.sourceLifetime)
     return {exported.status, std::nullopt};
@@ -558,6 +566,12 @@ LibplaceboFrameImportResult CVaapiDmaBufFrameImporter::Import(
     return {LibplaceboOperationStatus::INCOMPATIBLE_EXTERNAL_DEVICE_DOMAIN, std::nullopt};
   }
 
+  const auto readinessAdmission = ValidateProducerReadiness(
+      exported.readiness ? &*exported.readiness : nullptr, request.resource, importDomain,
+      request.expectedExecutionContext, exported.exportIdentity);
+  if (readinessAdmission != ProducerReadinessValidation::READY)
+    return {LibplaceboOperationStatus::EXTERNAL_SYNC_FAILED, std::nullopt};
+
   const auto executionContextObservation = m_contextObserver.Observe();
   if (!executionContextObservation.IsCurrentFor(request.expectedExecutionContext))
     return {LibplaceboOperationStatus::STALE_CONTEXT, std::nullopt};
@@ -565,7 +579,8 @@ LibplaceboFrameImportResult CVaapiDmaBufFrameImporter::Import(
   LibplaceboDmaBufImportRequest directRequest{
       &*exported.descriptor, request.resource, request.expectedExecutionContext,
       liveBackend,           executionLease,   importDomain,
-      *exported.decodedImage, executionContextObservation, exported.exportIdentity};
+      *exported.decodedImage, executionContextObservation, exported.exportIdentity,
+      exported.readiness};
   auto direct = m_realizer->Import(directRequest);
   if (direct.status != LibplaceboOperationStatus::SUCCESS || !direct.imported)
     return {direct.status, std::nullopt};

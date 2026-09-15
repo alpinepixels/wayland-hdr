@@ -137,6 +137,11 @@ LibplaceboOperationStatus COpenGLLibplaceboDmaBufImporter::CanImport(
     return LibplaceboOperationStatus::UNSUPPORTED_EXTERNAL_TOPOLOGY;
   if (!request.importDeviceDomain.IsValid())
     return LibplaceboOperationStatus::INCOMPATIBLE_EXTERNAL_DEVICE_DOMAIN;
+  if (ValidateProducerReadiness(request.readiness ? &*request.readiness : nullptr,
+                                request.resource, request.importDeviceDomain,
+                                request.expectedExecutionContext, request.exportIdentity) !=
+      ProducerReadinessValidation::READY)
+    return LibplaceboOperationStatus::EXTERNAL_SYNC_FAILED;
 
   const auto topology = ValidateTopology(*request.descriptor, request.decodedImage);
   if (topology != LibplaceboOperationStatus::SUCCESS)

@@ -35,8 +35,9 @@ struct VaapiDmaBufExportResult
   ExternalImageDeviceDomainIdentity decodeDeviceDomain;
   std::unique_ptr<IImportedSourceLifetime> sourceLifetime;
 
-  // Diagnostic correlation only; not structural import or ownership authority.
+  // Exact exported-resource identity used to bind producer readiness.
   ExternalImageExportIdentity exportIdentity;
+  std::optional<ProducerReadinessEvidence> readiness;
 };
 
 /*!
@@ -50,7 +51,8 @@ public:
   [[nodiscard]] virtual LibplaceboFrameImportAdmission CanExport(
       const CVideoBuffer* buffer, const VideoSourceLayout& layout) const = 0;
   [[nodiscard]] virtual VaapiDmaBufExportResult Export(CVideoBuffer& buffer,
-                                                       const VideoSourceLayout& layout) = 0;
+                                                       const VideoSourceLayout& layout,
+                                                       const PresentationResourceLease& resource) = 0;
 };
 
 /*!

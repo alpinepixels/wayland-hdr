@@ -8,6 +8,7 @@
 #include "LibplaceboBackend.h"
 #include "LibplaceboImportedResource.h"
 #include "LibplaceboOperation.h"
+#include "ProducerReadinessEvidence.h"
 
 #include <optional>
 #include <memory>
@@ -52,6 +53,7 @@ struct LibplaceboFrameImportRequest
   PresentationResourceLease resource;
   GraphicsExecutionContextIdentity expectedExecutionContext;
   LibplaceboBackendSnapshot backend;
+  std::optional<ProducerReadinessEvidence> readiness;
 
   [[nodiscard]] bool IsStructurallyValid() const
   {

@@ -284,8 +284,87 @@ RenderFrameHandle PrimaryHandle()
 
 LibplaceboFrameImportRequest Request(VideoPicture& picture, uint64_t contextGeneration = 7)
 {
-  return {&picture, PresentationResourceLease::Primary(PrimaryHandle()), Context(contextGeneration),
-          Backend(contextGeneration)};
+  const auto context = Context(contextGeneration);
+  LibplaceboFrameImportRequest request{
+      &picture, PresentationResourceLease::Primary(PrimaryHandle()), context,
+      Backend(contextGeneration), {}};
+  request.readiness = ProducerReadinessEvidence::ContextOrdered(request.resource, context);
+  return request;
+}
+
+TEST(ProducerReadinessEvidenceTest, ContextOrderingBindsExactContextAndResource)
+{
+  const auto resource = PresentationResourceLease::Primary(PrimaryHandle());
+  const auto context = Context();
+  const auto evidence = ProducerReadinessEvidence::ContextOrdered(resource, context);
+
+  EXPECT_EQ(ValidateProducerReadiness(&evidence, resource, context.physicalDevice, context),
+            ProducerReadinessValidation::READY);
+  EXPECT_EQ(ValidateProducerReadiness(&evidence, resource, context.physicalDevice,
+                                      Context(context.contextGeneration + 1)),
+            ProducerReadinessValidation::CONTEXT_MISMATCH);
+  EXPECT_EQ(ValidateProducerReadiness(&evidence, PresentationResourceLease::Primary({3, 11}),
+                                      context.physicalDevice, context),
+            ProducerReadinessValidation::RESOURCE_MISMATCH);
+}
+
+TEST(ProducerReadinessEvidenceTest, ContextOrderingRejectsDifferentPhysicalDevice)
+{
+  const auto resource = PresentationResourceLease::Primary(PrimaryHandle());
+  const auto evidence = ProducerReadinessEvidence::ContextOrdered(resource, Context());
+  const auto differentDevice = GraphicsPhysicalDeviceIdentity{8};
+
+  EXPECT_EQ(ValidateProducerReadiness(&evidence, resource, differentDevice, Context()),
+            ProducerReadinessValidation::DEVICE_MISMATCH);
+}
+
+TEST(ProducerReadinessEvidenceTest, ExternalEvidenceBindsExactExportGeneration)
+{
+  const auto resource = PresentationResourceLease::Primary(PrimaryHandle());
+  const auto context = Context();
+  const ExternalImageExportIdentity exportIdentity{4, 55};
+  const auto evidence =
+      ProducerReadinessEvidence::ProducerSynchronized(resource, context.physicalDevice,
+                                                       exportIdentity);
+
+  EXPECT_EQ(ValidateProducerReadiness(&evidence, resource, context.physicalDevice, context,
+                                      exportIdentity),
+            ProducerReadinessValidation::READY);
+  EXPECT_EQ(ValidateProducerReadiness(
+                &evidence, resource, context.physicalDevice, context, {5, 55}),
+            ProducerReadinessValidation::STALE_GENERATION);
+}
+
+TEST(ProducerReadinessEvidenceTest, MissingEvidenceFailsClosed)
+{
+  const auto resource = PresentationResourceLease::Primary(PrimaryHandle());
+  const auto context = Context();
+
+  EXPECT_EQ(ValidateProducerReadiness(nullptr, resource, context.physicalDevice, context),
+            ProducerReadinessValidation::MISSING_EVIDENCE);
+}
+
+TEST(ProducerReadinessEvidenceTest, MissingPhysicalDeviceInvalidatesEvidence)
+{
+  const auto resource = PresentationResourceLease::Primary(PrimaryHandle());
+  auto context = Context();
+  auto evidence = ProducerReadinessEvidence::ContextOrdered(resource, context);
+  evidence.producerDevice = {};
+
+  EXPECT_FALSE(evidence.IsStructurallyValid());
+  EXPECT_EQ(ValidateProducerReadiness(&evidence, resource, context.physicalDevice, context),
+            ProducerReadinessValidation::INVALID_EVIDENCE);
+}
+
+TEST(ProducerReadinessEvidenceTest, MissingEvidenceCannotEnterSoftwareImporter)
+{
+  PictureFixture fixture;
+  fixture.Configure(AV_PIX_FMT_GRAY8);
+  auto request = Request(fixture.picture);
+  request.readiness.reset();
+
+  CSoftwareFrameImporter importer{UploadApi()};
+  EXPECT_EQ(importer.CanImport(request), LibplaceboFrameImportAdmission::STALE_CONTEXT);
 }
 
 std::shared_ptr<const SecondaryVideoContributorFrame> EnhancementContributor(

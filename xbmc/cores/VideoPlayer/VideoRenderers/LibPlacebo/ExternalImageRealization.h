@@ -9,24 +9,18 @@
 
 #include "ExternalImageDescriptor.h"
 #include "ExternalImageDeviceDomain.h"
+#include "ExternalImageExportIdentity.h"
 #include "GraphicsExecutionContext.h"
 #include "LibplaceboBackend.h"
 #include "LibplaceboFrameImporter.h"
 #include "LibplaceboImportedResource.h"
 #include "LibplaceboOperation.h"
+#include "ProducerReadinessEvidence.h"
 
 #include <optional>
 
 namespace KODI::VIDEO::LIBPLACEBO
 {
-
-struct ExternalImageExportIdentity
-{
-  uint64_t sequence{};
-  uint64_t sourceResourceId{};
-
-  [[nodiscard]] bool IsValid() const { return sequence != 0; }
-};
 
 /*!
  * Neutral request for realizing one exported external-image description.
@@ -43,8 +37,9 @@ struct LibplaceboDmaBufImportRequest
   KODI::VIDEO::VideoDecodedImageDescription decodedImage;
   GraphicsExecutionContextObservation executionContextObservation;
 
-  // Diagnostic correlation only; deliberately excluded from structural admission.
+  // Exact exported-resource identity used for readiness validation.
   ExternalImageExportIdentity exportIdentity;
+  std::optional<ProducerReadinessEvidence> readiness;
 
   [[nodiscard]] bool IsStructurallyValid() const
   {

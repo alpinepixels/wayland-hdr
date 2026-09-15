@@ -38,7 +38,8 @@ public:
   [[nodiscard]] LibplaceboFrameImportAdmission CanExport(
       const CVideoBuffer* buffer, const VideoSourceLayout& layout) const override;
   [[nodiscard]] VaapiDmaBufExportResult Export(CVideoBuffer& buffer,
-                                               const VideoSourceLayout& layout) override;
+                                               const VideoSourceLayout& layout,
+                                               const PresentationResourceLease& resource = {}) override;
 
 private:
   [[nodiscard]] uint64_t NextExportSequence();

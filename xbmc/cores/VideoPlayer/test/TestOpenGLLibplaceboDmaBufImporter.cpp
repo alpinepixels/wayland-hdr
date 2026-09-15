@@ -249,10 +249,13 @@ LibplaceboDmaBufImportRequest Request(ExternalImageDescriptor& descriptor,
           Context(generation),
           backend,
           {Context(generation), backend.executionDomain, LibplaceboExecutionLeaseStatus::ACCEPTED},
-          {17},
+          {7},
           Description(p010),
           {Context(generation), true},
-          {}};
+          {1, 17},
+          ProducerReadinessEvidence::ProducerSynchronized(
+              PresentationResourceLease::Primary({3, 7}), Context(generation).physicalDevice,
+              {1, 17})};
 }
 
 class OpenGLLibplaceboDmaBufImporterTest : public testing::Test
@@ -618,17 +621,27 @@ TEST_F(OpenGLLibplaceboDmaBufImporterTest, CapabilityAndContextAdmissionFailClos
   EXPECT_TRUE(g_observation.creates.empty());
 }
 
-TEST_F(OpenGLLibplaceboDmaBufImporterTest, DiagnosticExportIdentityDoesNotAffectStructuralAdmission)
+TEST_F(OpenGLLibplaceboDmaBufImporterTest, ExactExportIdentityAndReadinessAreBoundToRequest)
 {
   auto descriptor = Descriptor();
 
   auto request = Request(descriptor);
   ASSERT_TRUE(request.IsStructurallyValid());
-  EXPECT_FALSE(request.exportIdentity.IsValid());
+  ASSERT_TRUE(request.exportIdentity.IsValid());
+  ASSERT_TRUE(request.readiness->IsStructurallyValid());
 
   request.exportIdentity = {41, 17};
   ASSERT_TRUE(request.exportIdentity.IsValid());
   EXPECT_EQ(request.exportIdentity.sequence, 41U);
   EXPECT_EQ(request.exportIdentity.sourceResourceId, 17U);
   EXPECT_TRUE(request.IsStructurallyValid());
+}
+
+TEST_F(OpenGLLibplaceboDmaBufImporterTest, MissingProducerReadinessFailsClosed)
+{
+  auto descriptor = Descriptor();
+  COpenGLLibplaceboDmaBufImporter importer{Api()};
+  auto request = Request(descriptor);
+  request.readiness.reset();
+  EXPECT_EQ(importer.CanImport(request), LibplaceboOperationStatus::EXTERNAL_SYNC_FAILED);
 }

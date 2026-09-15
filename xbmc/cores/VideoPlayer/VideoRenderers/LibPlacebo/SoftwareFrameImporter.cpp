@@ -614,6 +614,11 @@ LibplaceboFrameImportAdmission CSoftwareFrameImporter::CanImport(
     return LibplaceboFrameImportAdmission::STALE_CONTEXT;
   if (request.picture == nullptr || !request.resource.IsStructurallyValid())
     return LibplaceboFrameImportAdmission::INVALID_REQUEST;
+  if (ValidateProducerReadiness(request.readiness ? &*request.readiness : nullptr,
+                                request.resource, request.backend.executionContext.physicalDevice,
+                                request.expectedExecutionContext) !=
+      ProducerReadinessValidation::READY)
+    return LibplaceboFrameImportAdmission::STALE_CONTEXT;
   if (request.picture->videoBuffer == nullptr || !IsSoftwarePicture(*request.picture))
     return LibplaceboFrameImportAdmission::UNSUPPORTED_SOURCE;
 
