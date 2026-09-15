@@ -87,12 +87,12 @@ void AddRpu(AVFrame& frame, std::initializer_list<uint8_t> bytes)
   std::copy(bytes.begin(), bytes.end(), sideData->data);
 }
 
-void AddValidHdr10Plus(AVFrame& frame, uint8_t countryCode = 0)
+void AddValidHdr10Plus(AVFrame& frame, uint8_t countryCode = 0, uint8_t applicationVersion = 0)
 {
   AVDynamicHDRPlus* metadata = av_dynamic_hdr_plus_create_side_data(&frame);
   ASSERT_NE(metadata, nullptr);
   metadata->itu_t_t35_country_code = countryCode;
-  metadata->application_version = 0;
+  metadata->application_version = applicationVersion;
   metadata->num_windows = 1;
   metadata->targeted_system_display_maximum_luminance = {1000, 1};
   for (AVRational& maxScl : metadata->params[0].maxscl)
@@ -1140,6 +1140,20 @@ TEST(TestVideoColorStateFFmpeg, FfmpegParsedHdr10PlusIsOwnedAndAbsentOnFollowing
   EXPECT_EQ(withMetadata.dynamicMetadata.hdr10Plus.payload.front(), ownedFirstByte);
 }
 
+TEST(TestVideoColorStateFFmpeg, CurrentFfmpegHdr10PlusApplicationVersionOneIsValid)
+{
+  FrameContext input;
+  input.SetPq();
+  AddValidHdr10Plus(*input.frame, 0, 1);
+
+  const VideoSourceColorState state =
+      BuildVideoSourceColorState(*input.frame, *input.codec, input.stream);
+
+  EXPECT_EQ(state.dynamicMetadata.hdr10Plus.status, DynamicMetadataStatus::VALID);
+  EXPECT_EQ(state.classification, VideoSourceClassification::HDR10_PLUS);
+  EXPECT_TRUE(state.dynamicMetadata.hdr10Plus.HasUsableDynamicMetadata());
+}
+
 TEST(TestVideoColorStateFFmpeg, FfmpegParsedHdr10PlusReachesPolicyAndCandidate)
 {
   FrameContext input;
@@ -1230,7 +1244,7 @@ TEST(TestVideoColorStateFFmpeg, UnknownHdr10PlusApplicationIsRetainedAsUnsupport
   AddValidHdr10Plus(*input.frame);
   auto* metadata = reinterpret_cast<AVDynamicHDRPlus*>(
       av_frame_get_side_data(input.frame, AV_FRAME_DATA_DYNAMIC_HDR_PLUS)->data);
-  metadata->application_version = 1;
+  metadata->application_version = 2;
 
   const VideoSourceColorState state =
       BuildVideoSourceColorState(*input.frame, *input.codec, input.stream);

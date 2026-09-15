@@ -641,9 +641,13 @@ OwnedDynamicMetadata CopyHdr10PlusMetadata(const AVFrameSideData* sideData)
   // therefore leaves the country-code member at its zero-initialized value.
   // Preserve compatibility with explicitly populated structures, but do not
   // require a field that is absent from the decoded-frame contract.
+  // Older FFmpeg contracts exposed application_version 0, while current
+  // CTA-861-H/FFmpeg parsing exposes 1. Accept both at this adapter boundary;
+  // unknown future versions remain unsupported. This does not assert that the
+  // two versions have identical external bitstream semantics.
   if ((metadata->itu_t_t35_country_code != 0 &&
        metadata->itu_t_t35_country_code != 0xb5) ||
-      metadata->application_version != 0)
+      (metadata->application_version != 0 && metadata->application_version != 1))
   {
     result.status = DynamicMetadataStatus::UNSUPPORTED;
     result.payload.assign(sideData->data, sideData->data + sideData->size);

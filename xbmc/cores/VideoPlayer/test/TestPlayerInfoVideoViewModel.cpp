@@ -123,6 +123,73 @@ TEST(TestPlayerInfoVideoViewModel, DesiredOutputAloneDoesNotClaimPresentationOut
   EXPECT_EQ(FindSection(view, PlayerInfoVideoSection::PRESENTATION), nullptr);
 }
 
+TEST(TestPlayerInfoVideoViewModel, CurrentHdr10PlusProjectsFormatAndMetadata)
+{
+  auto presentation = CurrentPresentation();
+  presentation.source.color.classification = VideoSourceClassification::HDR10_PLUS;
+  presentation.source.color.encoding.transfer = AVCOL_TRC_SMPTE2084;
+  presentation.source.color.dynamicMetadata.hdr10Plus = {
+      DynamicMetadataStatus::VALID, DynamicMetadataRole::PRIMARY, true, {1, 2, 3}};
+  presentation.source.color.staticMetadata.contentLight = {1000, 400};
+
+  const auto view = BuildPlayerInfoVideoViewModel(PlayerInfoVideoSnapshot{presentation});
+
+  ASSERT_NE(FindRow(view.normalSource, PlayerInfoVideoField::FORMAT), nullptr);
+  EXPECT_EQ(FindRow(view.normalSource, PlayerInfoVideoField::FORMAT)->value, "HDR10+");
+  ASSERT_NE(FindRow(view.normalSource, PlayerInfoVideoField::METADATA), nullptr);
+  EXPECT_EQ(FindRow(view.normalSource, PlayerInfoVideoField::METADATA)->value,
+            "HDR static metadata • HDR10+");
+}
+
+TEST(TestPlayerInfoVideoViewModel, MalformedHdr10PlusDoesNotUpgradeFormat)
+{
+  auto presentation = CurrentPresentation();
+  presentation.source.color.classification = VideoSourceClassification::HDR10_PLUS;
+  presentation.source.color.encoding.transfer = AVCOL_TRC_SMPTE2084;
+  presentation.source.color.dynamicMetadata.hdr10Plus = {
+      DynamicMetadataStatus::MALFORMED, DynamicMetadataRole::PRIMARY, true, {1}};
+
+  const auto view = BuildPlayerInfoVideoViewModel(PlayerInfoVideoSnapshot{presentation});
+
+  ASSERT_NE(FindRow(view.normalSource, PlayerInfoVideoField::FORMAT), nullptr);
+  EXPECT_EQ(FindRow(view.normalSource, PlayerInfoVideoField::FORMAT)->value, "HDR10");
+  EXPECT_EQ(FindRow(view.normalSource, PlayerInfoVideoField::METADATA), nullptr);
+}
+
+TEST(TestPlayerInfoVideoViewModel, NonCurrentHdr10PlusCannotReachPlayerInfo)
+{
+  auto presentation = CurrentPresentation();
+  presentation.current = false;
+  presentation.source.color.classification = VideoSourceClassification::HDR10_PLUS;
+  presentation.source.color.dynamicMetadata.hdr10Plus = {
+      DynamicMetadataStatus::VALID, DynamicMetadataRole::PRIMARY, true, {1, 2, 3}};
+
+  const auto view = BuildPlayerInfoVideoViewModel(PlayerInfoVideoSnapshot{presentation});
+
+  EXPECT_TRUE(view.normalSource.empty());
+  EXPECT_TRUE(view.normalOutput.empty());
+}
+
+TEST(TestPlayerInfoVideoViewModel, Hdr10PlusSurvivesVaapiAndSoftwareRoutes)
+{
+  for (const auto kind : {VideoImportedRepresentationKind::VAAPI,
+                          VideoImportedRepresentationKind::SOFTWARE})
+  {
+    auto presentation = CurrentPresentation();
+    presentation.source.color.classification = VideoSourceClassification::HDR10_PLUS;
+    presentation.source.color.dynamicMetadata.hdr10Plus = {
+        DynamicMetadataStatus::VALID, DynamicMetadataRole::PRIMARY, true, {1, 2, 3}};
+    auto imported = ImportedRepresentation();
+    imported.representation.kind = kind;
+    presentation.importedRepresentation = imported;
+
+    const auto view = BuildPlayerInfoVideoViewModel(PlayerInfoVideoSnapshot{presentation});
+
+    ASSERT_NE(FindRow(view.normalSource, PlayerInfoVideoField::FORMAT), nullptr);
+    EXPECT_EQ(FindRow(view.normalSource, PlayerInfoVideoField::FORMAT)->value, "HDR10+");
+  }
+}
+
 TEST(TestPlayerInfoVideoViewModel, CurrentRealizedOutputPublishesPresentationOutput)
 {
   auto presentation = CurrentPresentation();

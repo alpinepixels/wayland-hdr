@@ -78,7 +78,9 @@ std::string SourceFormat(const VideoSourceColorState& source)
     case VideoSourceClassification::HLG:
       return "HLG";
     case VideoSourceClassification::HDR10_PLUS:
-      return "HDR10+";
+      if (source.dynamicMetadata.hdr10Plus.HasUsableDynamicMetadata())
+        return "HDR10+";
+      return source.encoding.transfer == AVCOL_TRC_SMPTE2084 ? "HDR10" : std::string{};
     case VideoSourceClassification::DOLBY_VISION_PROFILE_5:
       return "Dolby Vision P5";
     case VideoSourceClassification::DOLBY_VISION_PROFILE_7:
