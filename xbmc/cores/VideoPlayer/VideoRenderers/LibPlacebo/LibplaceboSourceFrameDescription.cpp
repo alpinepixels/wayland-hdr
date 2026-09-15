@@ -90,6 +90,7 @@ bool IsDolbyVisionClassification(KODI::VIDEO::VideoSourceClassification classifi
          classification == VideoSourceClassification::DOLBY_VISION_PROFILE_7 ||
          classification == VideoSourceClassification::DOLBY_VISION_PROFILE_8_1 ||
          classification == VideoSourceClassification::DOLBY_VISION_PROFILE_8_4 ||
+         classification == VideoSourceClassification::DOLBY_VISION_PROFILE_10 ||
          classification == VideoSourceClassification::DOLBY_VISION_UNSUPPORTED;
 }
 
@@ -276,7 +277,8 @@ bool IsDolbyVision(KODI::VIDEO::VideoSourceClassification classification)
   return classification == VideoSourceClassification::DOLBY_VISION_PROFILE_5 ||
          classification == VideoSourceClassification::DOLBY_VISION_PROFILE_7 ||
          classification == VideoSourceClassification::DOLBY_VISION_PROFILE_8_1 ||
-         classification == VideoSourceClassification::DOLBY_VISION_PROFILE_8_4;
+         classification == VideoSourceClassification::DOLBY_VISION_PROFILE_8_4 ||
+         classification == VideoSourceClassification::DOLBY_VISION_PROFILE_10;
 }
 
 /*! Verify the narrow direct interpretation of an HDR10-compatible DV base.
@@ -323,6 +325,10 @@ bool IsAuthorizedCompatibleDolbyVisionBaseLayerDirectPresentation(
     case VideoSourceClassification::DOLBY_VISION_PROFILE_7:
     case VideoSourceClassification::DOLBY_VISION_PROFILE_8_1:
     case VideoSourceClassification::DOLBY_VISION_UNSUPPORTED:
+      break;
+    case VideoSourceClassification::DOLBY_VISION_PROFILE_10:
+      if (source.dolbyVision->compatibilityId != 1)
+        return false;
       break;
     case VideoSourceClassification::UNKNOWN:
     case VideoSourceClassification::CONTRADICTORY:

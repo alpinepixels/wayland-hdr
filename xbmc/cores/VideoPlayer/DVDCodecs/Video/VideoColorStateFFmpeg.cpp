@@ -733,7 +733,8 @@ DolbyVisionBaseLayerCompatibility ResolveDoviBaseLayerCompatibility(
       return DolbyVisionBaseLayerCompatibility::HDR10_COMPATIBLE;
   }
 
-  if (encoding.transfer == AVCOL_TRC_ARIB_STD_B67 && description.profile == 8 &&
+  if (encoding.transfer == AVCOL_TRC_ARIB_STD_B67 &&
+      (description.profile == 8 || description.profile == 10) &&
       description.compatibilityId == 4 && !description.enhancementLayerPresent &&
       description.residualRequirement == DolbyVisionResidualRequirement::NONE)
     return DolbyVisionBaseLayerCompatibility::HLG_COMPATIBLE;
@@ -751,8 +752,8 @@ VideoSourceClassification ClassifySource(const VideoSourceColorEncoding& encodin
     const bool supportedDoviTransfer =
         encoding.transfer == AVCOL_TRC_UNSPECIFIED ||
         encoding.transfer == AVCOL_TRC_SMPTE2084 ||
-        (encoding.transfer == AVCOL_TRC_ARIB_STD_B67 && dovi && dovi->profile == 8 &&
-         dovi->compatibilityId == 4);
+        (encoding.transfer == AVCOL_TRC_ARIB_STD_B67 && dovi &&
+         (dovi->profile == 8 || dovi->profile == 10) && dovi->compatibilityId == 4);
     if (!supportedDoviTransfer)
       return VideoSourceClassification::DOLBY_VISION_UNSUPPORTED;
     if (!dovi)
@@ -767,6 +768,8 @@ VideoSourceClassification ClassifySource(const VideoSourceColorEncoding& encodin
       return VideoSourceClassification::DOLBY_VISION_PROFILE_8_1;
     if (dovi->profile == 8 && dovi->compatibilityId == 4)
       return VideoSourceClassification::DOLBY_VISION_PROFILE_8_4;
+    if (dovi->profile == 10)
+      return VideoSourceClassification::DOLBY_VISION_PROFILE_10;
     return VideoSourceClassification::DOLBY_VISION_UNSUPPORTED;
   }
 
@@ -1006,6 +1009,8 @@ VideoSourceColorState BuildVideoSourceColorState(const AVFrame& frame,
     description.compatibilityId = streamInfo.dovi.dv_bl_signal_compatibility_id;
     description.baseLayerPresent = streamInfo.dovi.bl_present_flag != 0;
     description.enhancementLayerPresent = streamInfo.dovi.el_present_flag != 0;
+    description.versionMajor = streamInfo.dovi.dv_version_major;
+    description.versionMinor = streamInfo.dovi.dv_version_minor;
 
     if (doviMetadata && IsDoviMetadataSideDataStructurallyValid(*doviMetadata))
     {
@@ -1135,6 +1140,8 @@ VideoSourceColorState BuildOpaqueVideoSourceColorState(uint32_t decodedWidth,
     description.compatibilityId = streamInfo.dovi.dv_bl_signal_compatibility_id;
     description.baseLayerPresent = streamInfo.dovi.bl_present_flag != 0;
     description.enhancementLayerPresent = streamInfo.dovi.el_present_flag != 0;
+    description.versionMajor = streamInfo.dovi.dv_version_major;
+    description.versionMinor = streamInfo.dovi.dv_version_minor;
     description.baseLayerCompatibility = ResolveDoviBaseLayerCompatibility(
         {streamInfo.colorPrimaries, streamInfo.colorTransferCharacteristic, streamInfo.colorSpace,
          ConvertRange(streamInfo.colorRange), AVCHROMA_LOC_UNSPECIFIED},
@@ -1150,6 +1157,8 @@ VideoSourceColorState BuildOpaqueVideoSourceColorState(uint32_t decodedWidth,
       classification = VideoSourceClassification::DOLBY_VISION_PROFILE_8_1;
     else if (description.profile == 8 && description.compatibilityId == 4)
       classification = VideoSourceClassification::DOLBY_VISION_PROFILE_8_4;
+    else if (description.profile == 10)
+      classification = VideoSourceClassification::DOLBY_VISION_PROFILE_10;
     else
       classification = VideoSourceClassification::DOLBY_VISION_UNSUPPORTED;
   }

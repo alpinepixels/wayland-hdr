@@ -69,7 +69,7 @@ TEST(TestPlayerInfoVideoRefreshState, CurrentPresentationBuildsOneCoherentState)
   EXPECT_EQ(snapshot.Presentation().identity.sequence, 2U);
   const auto* codec = FindRow(viewModel.normalSource, PlayerInfoVideoField::CODEC);
   ASSERT_NE(codec, nullptr);
-  EXPECT_EQ(codec->value, "hevc");
+  EXPECT_EQ(codec->value, "H.265 (HEVC)");
 }
 
 TEST(TestPlayerInfoVideoRefreshState, NonCurrentPresentationClearsPriorState)
@@ -97,5 +97,5 @@ TEST(TestPlayerInfoVideoRefreshState, SuccessivePresentationsReplaceTogether)
   EXPECT_EQ(snapshot.Presentation().identity.sequence, 3U);
   const auto* codec = FindRow(viewModel.normalSource, PlayerInfoVideoField::CODEC);
   ASSERT_NE(codec, nullptr);
-  EXPECT_EQ(codec->value, "av1");
+  EXPECT_EQ(codec->value, "AV1");
 }

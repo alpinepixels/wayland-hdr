@@ -71,6 +71,7 @@ VideoSourceColorState Source(VideoSourceClassification classification)
     case VideoSourceClassification::DOLBY_VISION_PROFILE_7:
     case VideoSourceClassification::DOLBY_VISION_PROFILE_8_1:
     case VideoSourceClassification::DOLBY_VISION_PROFILE_8_4:
+    case VideoSourceClassification::DOLBY_VISION_PROFILE_10:
     case VideoSourceClassification::DOLBY_VISION_UNSUPPORTED:
     {
       source.encoding = {
@@ -86,10 +87,12 @@ VideoSourceColorState Source(VideoSourceClassification classification)
           : classification == VideoSourceClassification::DOLBY_VISION_PROFILE_7   ? 7
           : classification == VideoSourceClassification::DOLBY_VISION_PROFILE_8_1 ? 8
           : classification == VideoSourceClassification::DOLBY_VISION_PROFILE_8_4 ? 8
+          : classification == VideoSourceClassification::DOLBY_VISION_PROFILE_10 ? 10
                                                                                   : 9;
       const uint8_t compatibilityId =
           classification == VideoSourceClassification::DOLBY_VISION_PROFILE_8_1 ? 1
           : classification == VideoSourceClassification::DOLBY_VISION_PROFILE_8_4 ? 4
+          : classification == VideoSourceClassification::DOLBY_VISION_PROFILE_10 ? 1
                                                                                    : 0;
       source.dolbyVision =
           DolbyVisionSourceDescription{profile,
@@ -110,6 +113,11 @@ VideoSourceColorState Source(VideoSourceClassification classification)
       {
         source.dolbyVision->baseLayerCompatibility =
             DolbyVisionBaseLayerCompatibility::HLG_COMPATIBLE;
+      }
+      else if (classification == VideoSourceClassification::DOLBY_VISION_PROFILE_10)
+      {
+        source.dolbyVision->baseLayerCompatibility =
+            DolbyVisionBaseLayerCompatibility::HDR10_COMPATIBLE;
       }
       source.dynamicMetadata.dolbyVisionRpu =
           Metadata(DynamicMetadataStatus::VALID);
@@ -930,6 +938,56 @@ TEST(TestVideoColorPolicy, Profile5NativePathIsExplicit)
   const auto result = Resolve(source, renderer, display);
   EXPECT_EQ(result.processing.path, ProcessingPath::NATIVE_PLATFORM);
   EXPECT_EQ(result.desiredOutput.encoding, OutputEncoding::NATIVE_DOLBY_VISION);
+}
+
+TEST(TestVideoColorPolicy, Profile10UsesParsedDolbyVisionWithoutEnhancement)
+{
+  const auto source = Source(VideoSourceClassification::DOLBY_VISION_PROFILE_10);
+  ASSERT_TRUE(source.IsStructurallyValid());
+  ASSERT_TRUE(source.dolbyVision);
+  EXPECT_FALSE(source.dolbyVision->enhancementLayerPresent);
+
+  const auto result = Resolve(source);
+  EXPECT_EQ(result.disposition, PolicyDisposition::SUPPORTED);
+  EXPECT_EQ(result.execution, ColorExecutionDisposition::QUALIFIED);
+  EXPECT_EQ(result.processing.path, ProcessingPath::COLOR_PROCESSOR);
+  EXPECT_EQ(result.processing.dolbyVisionReshape, DolbyVisionReshapeMode::REQUIRED);
+  EXPECT_EQ(result.processing.dynamicMetadata, DynamicMetadataMode::PROCESS);
+  EXPECT_EQ(result.desiredOutput.encoding, OutputEncoding::PQ_BT2020);
+}
+
+TEST(TestVideoColorPolicy, Profile10UsesExactCompatibleBaseFallbacks)
+{
+  auto source = Source(VideoSourceClassification::DOLBY_VISION_PROFILE_10);
+  source.dynamicMetadata.dolbyVisionRpu = {};
+  source.dolbyVisionReshape = {};
+  source.dolbyVisionLuminance = {};
+  ASSERT_TRUE(source.IsStructurallyValid());
+
+  auto result = Resolve(source);
+  EXPECT_EQ(result.disposition, PolicyDisposition::SAFE_FALLBACK);
+  EXPECT_EQ(result.processing.path, ProcessingPath::DIRECT);
+  EXPECT_EQ(result.desiredOutput.encoding, OutputEncoding::PQ_BT2020);
+  EXPECT_EQ(result.processing.dolbyVisionReshape, DolbyVisionReshapeMode::NONE);
+
+  source.encoding.transfer = AVCOL_TRC_ARIB_STD_B67;
+  source.dolbyVision->compatibilityId = 4;
+  source.dolbyVision->baseLayerCompatibility =
+      DolbyVisionBaseLayerCompatibility::HLG_COMPATIBLE;
+  auto hlgDisplay = HdrDisplay();
+  hlgDisplay.hlg = HlgOutputCapability::NATIVE_END_TO_END;
+  result = Resolve(source, Renderer(), hlgDisplay);
+  EXPECT_EQ(result.disposition, PolicyDisposition::SAFE_FALLBACK);
+  EXPECT_EQ(result.safeFallbackExecution, SafeFallbackExecution::DIRECT_PRESENTATION);
+  EXPECT_EQ(result.desiredOutput.encoding, OutputEncoding::HLG_BT2020);
+  EXPECT_EQ(result.processing.dolbyVisionReshape, DolbyVisionReshapeMode::OPTIONAL_SKIP);
+
+  source.dolbyVision->compatibilityId = 9;
+  source.dolbyVision->baseLayerCompatibility =
+      DolbyVisionBaseLayerCompatibility::UNPROVEN;
+  const auto rejected = Resolve(source, Renderer(), hlgDisplay);
+  EXPECT_EQ(rejected.disposition, PolicyDisposition::UNSUPPORTED);
+  EXPECT_EQ(rejected.execution, ColorExecutionDisposition::REJECT);
 }
 
 TEST(TestVideoColorPolicy, DolbyVisionNlqRequiresExactExecutorCapability)

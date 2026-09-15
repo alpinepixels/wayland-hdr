@@ -36,6 +36,7 @@ enum class VideoSourceClassification
   DOLBY_VISION_PROFILE_7,
   DOLBY_VISION_PROFILE_8_1,
   DOLBY_VISION_PROFILE_8_4,
+  DOLBY_VISION_PROFILE_10,
   DOLBY_VISION_UNSUPPORTED,
 };
 
@@ -537,6 +538,8 @@ struct DolbyVisionSourceDescription
   DolbyVisionResidualRequirement residualRequirement{DolbyVisionResidualRequirement::NONE};
   DolbyVisionBaseLayerCompatibility baseLayerCompatibility{
       DolbyVisionBaseLayerCompatibility::UNPROVEN};
+  uint8_t versionMajor{0};
+  uint8_t versionMinor{0};
 
   [[nodiscard]] bool IsStructurallyValid() const;
 };

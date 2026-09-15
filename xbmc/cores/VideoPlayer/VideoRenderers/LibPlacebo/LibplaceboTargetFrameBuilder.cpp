@@ -30,16 +30,20 @@ bool HasCompatibleHdr10Base(const KODI::VIDEO::VideoColorRenderRequest& request)
              DolbyVisionBaseLayerCompatibility::HDR10_COMPATIBLE &&
          (request.source.classification == VideoSourceClassification::DOLBY_VISION_PROFILE_7 ||
           request.source.classification == VideoSourceClassification::DOLBY_VISION_PROFILE_8_1 ||
-          request.source.classification == VideoSourceClassification::DOLBY_VISION_UNSUPPORTED);
+          request.source.classification == VideoSourceClassification::DOLBY_VISION_UNSUPPORTED ||
+          (request.source.classification == VideoSourceClassification::DOLBY_VISION_PROFILE_10 &&
+           request.source.dolbyVision->compatibilityId == 1));
 }
 
 bool HasCompatibleHlgBase(const KODI::VIDEO::VideoColorRenderRequest& request)
 {
   using namespace KODI::VIDEO;
-  return request.source.classification == VideoSourceClassification::DOLBY_VISION_PROFILE_8_4 &&
-         request.source.dolbyVision &&
+  return request.source.dolbyVision &&
          request.source.dolbyVision->baseLayerCompatibility ==
-             DolbyVisionBaseLayerCompatibility::HLG_COMPATIBLE;
+             DolbyVisionBaseLayerCompatibility::HLG_COMPATIBLE &&
+         (request.source.classification == VideoSourceClassification::DOLBY_VISION_PROFILE_8_4 ||
+          (request.source.classification == VideoSourceClassification::DOLBY_VISION_PROFILE_10 &&
+           request.source.dolbyVision->compatibilityId == 4));
 }
 
 bool RequiresUsableDolbyVisionRpu(KODI::VIDEO::VideoSourceClassification classification)

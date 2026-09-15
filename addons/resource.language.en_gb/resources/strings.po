@@ -24784,7 +24784,197 @@ msgctxt "#39212"
 msgid "Do not turn on subtitles that are in the same language as the audio being played. Forced subtitles are not affected."
 msgstr ""
 
-#empty strings from id 39239 to 39899
+#empty strings from id 39277 to 39899
+
+# Player Info technical video section
+msgctxt "#39239"
+msgid "Source"
+msgstr ""
+
+# Player Info technical video section
+msgctxt "#39240"
+msgid "HDR"
+msgstr ""
+
+# Player Info technical video section
+msgctxt "#39241"
+msgid "Static HDR metadata"
+msgstr ""
+
+# Player Info technical video section
+msgctxt "#39242"
+msgid "Decode"
+msgstr ""
+
+# Player Info technical video section
+msgctxt "#39243"
+msgid "Video processing"
+msgstr ""
+
+# Player Info technical video section
+msgctxt "#39244"
+msgid "Presentation"
+msgstr ""
+
+# Player Info technical video field
+msgctxt "#39245"
+msgid "Container"
+msgstr ""
+
+# Player Info technical video field
+msgctxt "#39246"
+msgid "Profile"
+msgstr ""
+
+# Player Info technical video field
+msgctxt "#39247"
+msgid "Level"
+msgstr ""
+
+# Player Info technical video field
+msgctxt "#39248"
+msgid "Coded size"
+msgstr ""
+
+# Player Info technical video field
+msgctxt "#39249"
+msgid "Display size"
+msgstr ""
+
+# Player Info technical video field
+msgctxt "#39250"
+msgid "Frame rate"
+msgstr ""
+
+# Player Info technical video field
+msgctxt "#39251"
+msgid "Scan"
+msgstr ""
+
+# Player Info technical video field
+msgctxt "#39252"
+msgid "Pixel format"
+msgstr ""
+
+# Player Info technical video field
+msgctxt "#39253"
+msgid "Chroma location"
+msgstr ""
+
+# Player Info technical video field
+msgctxt "#39254"
+msgid "Primaries"
+msgstr ""
+
+# Player Info technical video field
+msgctxt "#39255"
+msgid "Transfer"
+msgstr ""
+
+# Player Info technical video field
+msgctxt "#39256"
+msgid "Matrix"
+msgstr ""
+
+# Player Info technical video field
+msgctxt "#39257"
+msgid "Range"
+msgstr ""
+
+# Player Info technical video field
+msgctxt "#39258"
+msgid "HDR profile"
+msgstr ""
+
+# Player Info technical video field
+msgctxt "#39259"
+msgid "HDR level"
+msgstr ""
+
+# Player Info technical video field
+msgctxt "#39260"
+msgid "Base layer"
+msgstr ""
+
+# Player Info technical video field
+msgctxt "#39261"
+msgid "Enhancement layer"
+msgstr ""
+
+# Player Info technical video field
+msgctxt "#39262"
+msgid "RPU"
+msgstr ""
+
+# Player Info technical video field
+msgctxt "#39263"
+msgid "Mastering display"
+msgstr ""
+
+# Player Info technical video field
+msgctxt "#39264"
+msgid "White point"
+msgstr ""
+
+# Player Info technical video field
+msgctxt "#39265"
+msgid "Mastering maximum"
+msgstr ""
+
+# Player Info technical video field
+msgctxt "#39266"
+msgid "Mastering minimum"
+msgstr ""
+
+# Player Info technical video field
+msgctxt "#39267"
+msgid "Max CLL"
+msgstr ""
+
+# Player Info technical video field
+msgctxt "#39268"
+msgid "Max FALL"
+msgstr ""
+
+# Player Info technical video field
+msgctxt "#39269"
+msgid "Decoded size"
+msgstr ""
+
+# Player Info technical video field
+msgctxt "#39270"
+msgid "Surface bit depth"
+msgstr ""
+
+# Player Info technical video field
+msgctxt "#39271"
+msgid "Import"
+msgstr ""
+
+# Player Info technical video field
+msgctxt "#39272"
+msgid "Render target"
+msgstr ""
+
+# Player Info technical video field
+msgctxt "#39273"
+msgid "Target transfer"
+msgstr ""
+
+# Player Info technical video navigation
+msgctxt "#39274"
+msgid "More…"
+msgstr ""
+
+# Player Info technical video field
+msgctxt "#39275"
+msgid "DV version"
+msgstr ""
+
+# Player Info technical video field
+msgctxt "#39276"
+msgid "BL compatibility ID"
+msgstr ""
 
 # Player Info normal presentation row: format
 msgctxt "#39213"

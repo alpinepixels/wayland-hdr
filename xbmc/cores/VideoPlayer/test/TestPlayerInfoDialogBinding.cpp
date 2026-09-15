@@ -9,6 +9,8 @@
 #include "FileItemList.h"
 #include "ServiceBroker.h"
 #include "dialogs/GUIDialogPlayerProcessInfo.h"
+#include "input/actions/Action.h"
+#include "input/actions/ActionIDs.h"
 #include "resources/LocalizeStrings.h"
 #include "resources/ResourcesComponent.h"
 
@@ -44,6 +46,17 @@ public:
     dialog.BindVideoOutput();
   }
 
+  static void SetTechnical(CGUIDialogPlayerProcessInfo& dialog,
+                           std::vector<PlayerInfoVideoSectionModel> technical)
+  {
+    dialog.m_videoRefresh.viewModel.technical = std::move(technical);
+  }
+
+  static void BindTechnical(CGUIDialogPlayerProcessInfo& dialog)
+  {
+    dialog.BindVideoTechnical();
+  }
+
   static void BindAudio(CGUIDialogPlayerProcessInfo& dialog)
   {
     dialog.BindAudioSource();
@@ -60,7 +73,8 @@ public:
   static bool FingerprintsInvalid(const CGUIDialogPlayerProcessInfo& dialog)
   {
     return !dialog.m_videoSourceFingerprint && !dialog.m_videoOutputFingerprint &&
-           !dialog.m_audioSourceFingerprint && !dialog.m_audioOutputFingerprint;
+           !dialog.m_videoTechnicalFingerprint && !dialog.m_audioSourceFingerprint &&
+           !dialog.m_audioOutputFingerprint;
   }
 
   static const CFileItemList& VideoSource(const CGUIDialogPlayerProcessInfo& dialog)
@@ -71,6 +85,11 @@ public:
   static const CFileItemList& VideoOutput(const CGUIDialogPlayerProcessInfo& dialog)
   {
     return *dialog.m_videoOutputItems;
+  }
+
+  static const CFileItemList& VideoTechnical(const CGUIDialogPlayerProcessInfo& dialog)
+  {
+    return *dialog.m_videoTechnicalItems;
   }
 
   static const CFileItemList& AudioSource(const CGUIDialogPlayerProcessInfo& dialog)
@@ -299,4 +318,86 @@ TEST(TestPlayerInfoDialogBinding, ReopenPreservesListsAndForcesNextBind)
   EXPECT_EQ(Values(PlayerInfoDialogBindingTestAccess::AudioSource(dialog)), audioSourceBefore);
   EXPECT_EQ(Values(PlayerInfoDialogBindingTestAccess::AudioOutput(dialog)), audioOutputBefore);
   EXPECT_TRUE(PlayerInfoDialogBindingTestAccess::FingerprintsInvalid(dialog));
+}
+
+TEST(TestPlayerInfoDialogBinding, TechnicalSectionsFlattenWithHeaders)
+{
+  CGUIDialogPlayerProcessInfo dialog;
+  PlayerInfoDialogBindingTestAccess::SetTechnical(
+      dialog, {{PlayerInfoVideoSection::SOURCE,
+                {{PlayerInfoVideoField::CODEC, {}, "hevc"},
+                 {PlayerInfoVideoField::PROFILE, {}, "main-10"}}},
+               {PlayerInfoVideoSection::PRESENTATION,
+                {{PlayerInfoVideoField::VIDEO_OUTPUT, {}, "PQ"}}}});
+  PlayerInfoDialogBindingTestAccess::BindTechnical(dialog);
+
+  const auto& items = PlayerInfoDialogBindingTestAccess::VideoTechnical(dialog);
+  ASSERT_EQ(items.Size(), 5);
+  EXPECT_TRUE(items.Get(0)->GetProperty("PlayerInfo.SectionHeader").asBoolean());
+  EXPECT_EQ(items.Get(0)->GetLabel2(), "");
+  EXPECT_EQ(items.Get(1)->GetLabel2(), "hevc");
+  EXPECT_FALSE(items.Get(1)->GetProperty("PlayerInfo.SectionHeader").asBoolean());
+  EXPECT_EQ(items.Get(3)->GetLabel2(), "");
+  EXPECT_TRUE(items.Get(4)->GetProperty("PlayerInfo.SectionHeader").asBoolean() == false);
+  EXPECT_EQ(items.Get(4)->GetLabel2(), "PQ");
+}
+
+TEST(TestPlayerInfoDialogBinding, SurfaceBitDepthUsesDistinctTechnicalLabel)
+{
+  CGUIDialogPlayerProcessInfo dialog;
+  PlayerInfoDialogBindingTestAccess::SetTechnical(
+      dialog, {{PlayerInfoVideoSection::DECODE,
+                {{PlayerInfoVideoField::BIT_DEPTH, {}, "10-bit"},
+                 {PlayerInfoVideoField::SURFACE_DEPTH, {}, "10-bit / 16-bit storage"}}}});
+  PlayerInfoDialogBindingTestAccess::BindTechnical(dialog);
+
+  const auto& items = PlayerInfoDialogBindingTestAccess::VideoTechnical(dialog);
+  ASSERT_EQ(items.Size(), 3);
+  EXPECT_EQ(items.Get(1)->GetLabel2(), "10-bit");
+  EXPECT_EQ(items.Get(2)->GetLabel(), Localized(39270));
+  EXPECT_EQ(items.Get(2)->GetLabel2(), "10-bit / 16-bit storage");
+  EXPECT_NE(items.Get(2)->GetLabel(), "Surface depth");
+  EXPECT_NE(items.Get(2)->GetLabel(), "Colour depth");
+}
+
+TEST(TestPlayerInfoDialogBinding, TechnicalFingerprintRebindsOnFactChange)
+{
+  CGUIDialogPlayerProcessInfo dialog;
+  PlayerInfoDialogBindingTestAccess::SetTechnical(
+      dialog, {{PlayerInfoVideoSection::SOURCE, {{PlayerInfoVideoField::CODEC, {}, "hevc"}}}});
+  PlayerInfoDialogBindingTestAccess::BindTechnical(dialog);
+  const auto first = PlayerInfoDialogBindingTestAccess::VideoTechnical(dialog).Get(1);
+
+  PlayerInfoDialogBindingTestAccess::SetTechnical(
+      dialog, {{PlayerInfoVideoSection::SOURCE, {{PlayerInfoVideoField::CODEC, {}, "av1"}}}});
+  PlayerInfoDialogBindingTestAccess::BindTechnical(dialog);
+  EXPECT_NE(PlayerInfoDialogBindingTestAccess::VideoTechnical(dialog).Get(1), first);
+  EXPECT_EQ(PlayerInfoDialogBindingTestAccess::VideoTechnical(dialog).Get(1)->GetLabel2(), "av1");
+}
+
+TEST(TestPlayerInfoDialogBinding, TechnicalEmptySectionsDoNotCreatePlaceholders)
+{
+  CGUIDialogPlayerProcessInfo dialog;
+  PlayerInfoDialogBindingTestAccess::SetTechnical(
+      dialog, {{PlayerInfoVideoSection::SOURCE, {}},
+               {PlayerInfoVideoSection::HDR, {{PlayerInfoVideoField::FORMAT, {}, "HDR10"}}}});
+  PlayerInfoDialogBindingTestAccess::BindTechnical(dialog);
+
+  const auto& items = PlayerInfoDialogBindingTestAccess::VideoTechnical(dialog);
+  ASSERT_EQ(items.Size(), 2);
+  EXPECT_EQ(items.Get(1)->GetLabel2(), "HDR10");
+}
+
+TEST(TestPlayerInfoDialogBinding, MoreBackReturnsToVideoAndPreservesTechnicalItems)
+{
+  CGUIDialogPlayerProcessInfo dialog;
+  PlayerInfoDialogBindingTestAccess::SetTechnical(
+      dialog, {{PlayerInfoVideoSection::SOURCE, {{PlayerInfoVideoField::CODEC, {}, "hevc"}}}});
+  PlayerInfoDialogBindingTestAccess::BindTechnical(dialog);
+  const auto itemCount = PlayerInfoDialogBindingTestAccess::VideoTechnical(dialog).Size();
+
+  dialog.SetProperty("PlayerInfoDialogFocus", 5566);
+  EXPECT_TRUE(dialog.OnAction(CAction(ACTION_NAV_BACK)));
+  EXPECT_EQ(dialog.GetProperty("PlayerInfoDialogFocus").asInteger(), 5552);
+  EXPECT_EQ(PlayerInfoDialogBindingTestAccess::VideoTechnical(dialog).Size(), itemCount);
 }

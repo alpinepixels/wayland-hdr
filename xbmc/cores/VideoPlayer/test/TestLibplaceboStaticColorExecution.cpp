@@ -138,10 +138,13 @@ VideoColorRenderRequest DolbyVisionRequest(VideoSourceClassification classificat
   auto request = SourceRequest(classification, transfer);
   const uint8_t profile = classification == VideoSourceClassification::DOLBY_VISION_PROFILE_5
                               ? 5
+                              : classification == VideoSourceClassification::DOLBY_VISION_PROFILE_10
+                                  ? 10
                               : 8;
   const uint8_t compatibility =
       classification == VideoSourceClassification::DOLBY_VISION_PROFILE_8_1 ? 1 :
-      classification == VideoSourceClassification::DOLBY_VISION_PROFILE_8_4 ? 4 : 0;
+      classification == VideoSourceClassification::DOLBY_VISION_PROFILE_8_4 ? 4 :
+      classification == VideoSourceClassification::DOLBY_VISION_PROFILE_10 ? 1 : 0;
   request.source.dolbyVision = {
       profile,
       9,
@@ -153,6 +156,8 @@ VideoColorRenderRequest DolbyVisionRequest(VideoSourceClassification classificat
           ? DolbyVisionBaseLayerCompatibility::HDR10_COMPATIBLE
       : classification == VideoSourceClassification::DOLBY_VISION_PROFILE_8_4
           ? DolbyVisionBaseLayerCompatibility::HLG_COMPATIBLE
+      : classification == VideoSourceClassification::DOLBY_VISION_PROFILE_10
+          ? DolbyVisionBaseLayerCompatibility::HDR10_COMPATIBLE
           : DolbyVisionBaseLayerCompatibility::UNPROVEN};
   request.source.dynamicMetadata.dolbyVisionRpu = {
       DynamicMetadataStatus::VALID, DynamicMetadataRole::PRIMARY, true, {1, 2, 3}};
@@ -557,6 +562,8 @@ TEST_F(LibplaceboStaticColorExecutionTest,
         std::pair{VideoSourceClassification::DOLBY_VISION_PROFILE_8_1,
                   DolbyVisionReshapeMode::OPTIONAL_APPLY},
         std::pair{VideoSourceClassification::DOLBY_VISION_PROFILE_8_4,
+                  DolbyVisionReshapeMode::REQUIRED},
+        std::pair{VideoSourceClassification::DOLBY_VISION_PROFILE_10,
                   DolbyVisionReshapeMode::REQUIRED},
         std::pair{VideoSourceClassification::DOLBY_VISION_UNSUPPORTED,
                   DolbyVisionReshapeMode::REQUIRED}})

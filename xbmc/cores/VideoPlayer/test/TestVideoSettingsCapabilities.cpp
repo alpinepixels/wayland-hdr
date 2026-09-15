@@ -72,6 +72,7 @@ VideoPresentationInfo Current(VideoSourceClassification classification)
            classification == VideoSourceClassification::DOLBY_VISION_PROFILE_7 ||
            classification == VideoSourceClassification::DOLBY_VISION_PROFILE_8_1 ||
            classification == VideoSourceClassification::DOLBY_VISION_PROFILE_8_4 ||
+           classification == VideoSourceClassification::DOLBY_VISION_PROFILE_10 ||
            classification == VideoSourceClassification::DOLBY_VISION_UNSUPPORTED)
   {
     const bool hlg = classification == VideoSourceClassification::DOLBY_VISION_PROFILE_8_4;
@@ -85,10 +86,13 @@ VideoPresentationInfo Current(VideoSourceClassification classification)
     const uint8_t profile = classification == VideoSourceClassification::DOLBY_VISION_PROFILE_5 ? 5
                             : classification == VideoSourceClassification::DOLBY_VISION_PROFILE_7
                                 ? 7
-                                : 8;
+                                : classification == VideoSourceClassification::DOLBY_VISION_PROFILE_10
+                                    ? 10
+                                    : 8;
     const uint8_t compatibility =
         classification == VideoSourceClassification::DOLBY_VISION_PROFILE_8_1   ? 1
         : classification == VideoSourceClassification::DOLBY_VISION_PROFILE_8_4 ? 4
+        : classification == VideoSourceClassification::DOLBY_VISION_PROFILE_10   ? 1
                                                                                 : 0;
     info.source.color.dolbyVision = DolbyVisionSourceDescription{
         profile,
@@ -285,6 +289,7 @@ TEST(TestVideoSettingsCapabilities, PeakDetectionHiddenForSdrHdr10PlusHlgAndDolb
         VideoSourceClassification::DOLBY_VISION_PROFILE_7,
         VideoSourceClassification::DOLBY_VISION_PROFILE_8_1,
         VideoSourceClassification::DOLBY_VISION_PROFILE_8_4,
+        VideoSourceClassification::DOLBY_VISION_PROFILE_10,
         VideoSourceClassification::DOLBY_VISION_UNSUPPORTED})
   {
     const auto result = ResolveVideoSettingsCapabilities(Current(classification));
@@ -318,6 +323,14 @@ TEST(TestVideoSettingsCapabilities, EverySourceClassificationRemainsExplicit)
   {
     ExpectExplicit(ResolveVideoSettingsCapabilities(Current(classification)));
   }
+}
+
+TEST(TestVideoSettingsCapabilities, Profile10IsTreatedAsHdrSource)
+{
+  auto info = Current(VideoSourceClassification::DOLBY_VISION_PROFILE_10);
+  info.colorPolicy.processing.toneMap = ToneMapMode::HDR_TO_SDR;
+  const auto result = ResolveVideoSettingsCapabilities(info);
+  EXPECT_NE(result.toneMapping.availability, VideoSettingAvailability::HIDDEN);
 }
 
 TEST(TestVideoSettingsCapabilities, GeometryIsIndependentOfColourSourceValidity)

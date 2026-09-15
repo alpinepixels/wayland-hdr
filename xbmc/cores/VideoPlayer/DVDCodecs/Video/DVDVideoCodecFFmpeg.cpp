@@ -2421,6 +2421,7 @@ bool CDVDVideoCodecFFmpeg::GetPictureCommon(VideoPicture* pVideoPicture)
     case KODI::VIDEO::VideoSourceClassification::DOLBY_VISION_PROFILE_7:
     case KODI::VIDEO::VideoSourceClassification::DOLBY_VISION_PROFILE_8_1:
     case KODI::VIDEO::VideoSourceClassification::DOLBY_VISION_PROFILE_8_4:
+    case KODI::VIDEO::VideoSourceClassification::DOLBY_VISION_PROFILE_10:
     case KODI::VIDEO::VideoSourceClassification::DOLBY_VISION_UNSUPPORTED:
       pVideoPicture->hdrType = StreamHdrType::HDR_TYPE_DOLBYVISION;
       break;

@@ -33,6 +33,7 @@ bool IsDolbyVisionClassification(VideoSourceClassification classification)
     case VideoSourceClassification::DOLBY_VISION_PROFILE_7:
     case VideoSourceClassification::DOLBY_VISION_PROFILE_8_1:
     case VideoSourceClassification::DOLBY_VISION_PROFILE_8_4:
+    case VideoSourceClassification::DOLBY_VISION_PROFILE_10:
     case VideoSourceClassification::DOLBY_VISION_UNSUPPORTED:
       return true;
     default:
@@ -55,6 +56,8 @@ bool MatchesDolbyVisionDescription(VideoSourceClassification classification,
     case VideoSourceClassification::DOLBY_VISION_PROFILE_8_4:
       return description.profile == 8 && description.compatibilityId == 4 &&
              description.baseLayerPresent;
+    case VideoSourceClassification::DOLBY_VISION_PROFILE_10:
+      return description.profile == 10 && description.baseLayerPresent;
     case VideoSourceClassification::DOLBY_VISION_UNSUPPORTED:
       return true;
     default:
@@ -133,10 +136,10 @@ bool HasSameDolbyVisionDescription(const std::optional<DolbyVisionSourceDescript
 
   return std::tie(left->profile, left->level, left->compatibilityId, left->baseLayerPresent,
                   left->enhancementLayerPresent, left->residualRequirement,
-                  left->baseLayerCompatibility) ==
+                  left->baseLayerCompatibility, left->versionMajor, left->versionMinor) ==
          std::tie(right->profile, right->level, right->compatibilityId, right->baseLayerPresent,
                   right->enhancementLayerPresent, right->residualRequirement,
-                  right->baseLayerCompatibility);
+                  right->baseLayerCompatibility, right->versionMajor, right->versionMinor);
 }
 } // unnamed namespace
 
@@ -159,6 +162,11 @@ bool VideoSourceColorEncoding::IsStructurallyValid(VideoSourceClassification cla
     case VideoSourceClassification::DOLBY_VISION_PROFILE_8_1:
       // Known HDR10-compatible Dolby Vision base layers use PQ.
       return transfer == AVCOL_TRC_UNSPECIFIED || IsPqTransfer(transfer);
+    case VideoSourceClassification::DOLBY_VISION_PROFILE_10:
+      // Profile 10 may carry either a PQ/HDR10-compatible or HLG-compatible
+      // base; the exact compatibility ID remains authoritative for policy.
+      return transfer == AVCOL_TRC_UNSPECIFIED || IsPqTransfer(transfer) ||
+             IsHlgTransfer(transfer);
     case VideoSourceClassification::DOLBY_VISION_PROFILE_8_4:
       // Profile 8.4 carries an HLG-compatible base layer.
       return transfer == AVCOL_TRC_UNSPECIFIED || IsHlgTransfer(transfer);
@@ -1041,6 +1049,8 @@ const char* ToString(VideoSourceClassification classification)
       return "DV_P8_1";
     case VideoSourceClassification::DOLBY_VISION_PROFILE_8_4:
       return "DV_P8_4";
+    case VideoSourceClassification::DOLBY_VISION_PROFILE_10:
+      return "DV_P10";
     case VideoSourceClassification::DOLBY_VISION_UNSUPPORTED:
       return "DV_UNSUPPORTED";
   }

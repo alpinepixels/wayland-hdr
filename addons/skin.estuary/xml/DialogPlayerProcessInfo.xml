@@ -4,8 +4,8 @@
 	<defaultcontrol always="true">5552</defaultcontrol>
 	<animation effect="fade" start="0" end="100" time="300">WindowOpen</animation>
 	<animation effect="fade" start="100" end="0" time="200">WindowClose</animation>
-	<onunload>ClearProperty(PlayerInfoDialogFocus,Home)</onunload>
-	<onload>SetProperty(PlayerInfoDialogFocus,5552,Home)</onload>
+	<onunload>ClearProperty(PlayerInfoDialogFocus)</onunload>
+	<onload>SetProperty(PlayerInfoDialogFocus,5552)</onload>
 	<onload>SetFocus(5552)</onload>
 	<controls>
 		<control type="group">
@@ -18,13 +18,14 @@
 				<top>-220</top>
 				<height>330</height>
 				<texture border="40">dialogs/dialog-bg-nobo.png</texture>
+				<visible>!String.IsEqual(Window.Property(PlayerInfoDialogFocus),5566)</visible>
 			</control>
 			<control type="group">
 				<left>50</left>
 				<top>-204</top>
 				<width>885</width>
 				<height>266</height>
-				<visible>String.IsEqual(Window(Home).Property(PlayerInfoDialogFocus),5552)</visible>
+				<visible>String.IsEqual(Window.Property(PlayerInfoDialogFocus),5552)</visible>
 				<control type="label">
 					<width>885</width>
 					<height>42</height>
@@ -76,7 +77,7 @@
 				<top>-204</top>
 				<width>885</width>
 				<height>266</height>
-				<visible>String.IsEqual(Window(Home).Property(PlayerInfoDialogFocus),5552)</visible>
+				<visible>String.IsEqual(Window.Property(PlayerInfoDialogFocus),5552)</visible>
 				<control type="label">
 					<width>885</width>
 					<height>42</height>
@@ -128,7 +129,7 @@
 				<top>-204</top>
 				<width>885</width>
 				<height>234</height>
-				<visible>String.IsEqual(Window(Home).Property(PlayerInfoDialogFocus),5553)</visible>
+				<visible>String.IsEqual(Window.Property(PlayerInfoDialogFocus),5553)</visible>
 				<control type="label">
 					<width>885</width>
 					<height>42</height>
@@ -180,7 +181,7 @@
 				<top>-204</top>
 				<width>885</width>
 				<height>234</height>
-				<visible>String.IsEqual(Window(Home).Property(PlayerInfoDialogFocus),5553)</visible>
+				<visible>String.IsEqual(Window.Property(PlayerInfoDialogFocus),5553)</visible>
 				<control type="label">
 					<width>885</width>
 					<height>42</height>
@@ -230,7 +231,7 @@
 			<control type="grouplist">
 				<left>50</left>
 				<top>-204</top>
-				<visible>String.IsEqual(Window(Home).Property(PlayerInfoDialogFocus),5551)</visible>
+				<visible>String.IsEqual(Window.Property(PlayerInfoDialogFocus),5551)</visible>
 				<control type="label">
 					<width>885</width>
 					<height>50</height>
@@ -283,7 +284,7 @@
 			<control type="grouplist">
 				<left>985</left>
 				<top>-204</top>
-				<visible>String.IsEqual(Window(Home).Property(PlayerInfoDialogFocus),5551)</visible>
+				<visible>String.IsEqual(Window.Property(PlayerInfoDialogFocus),5551)</visible>
 				<usecontrolcoords>true</usecontrolcoords>
 				<control type="label">
 					<width>885</width>
@@ -342,7 +343,7 @@
 			<control type="grouplist">
 				<left>50</left>
 				<top>-204</top>
-				<visible>String.IsEqual(Window(Home).Property(PlayerInfoDialogFocus),5554)</visible>
+				<visible>String.IsEqual(Window.Property(PlayerInfoDialogFocus),5554)</visible>
 				<control type="label">
 					<width>1820</width>
 					<height>50</height>
@@ -408,35 +409,119 @@
 				<onup>Close</onup>
 				<ondown>Close</ondown>
 				<usecontrolcoords>true</usecontrolcoords>
+				<visible>!String.IsEqual(Window.Property(PlayerInfoDialogFocus),5566)</visible>
 				<control type="button" id="5551">
 					<width>auto</width>
 					<height>100</height>
 					<textoffsetx>40</textoffsetx>
 					<label>$LOCALIZE[31137]</label>
 					<visible>VideoPlayer.Content(livetv)</visible>
-					<onfocus>SetProperty(PlayerInfoDialogFocus,5551,Home)</onfocus>
+					<onfocus>SetProperty(PlayerInfoDialogFocus,5551)</onfocus>
 				</control>
 				<control type="button" id="5552">
 					<width>auto</width>
 					<height>100</height>
 					<textoffsetx>40</textoffsetx>
 					<label>$LOCALIZE[291]</label>
-					<onfocus>SetProperty(PlayerInfoDialogFocus,5552,Home)</onfocus>
+					<onfocus>SetProperty(PlayerInfoDialogFocus,5552)</onfocus>
 				</control>
 				<control type="button" id="5553">
 					<width>auto</width>
 					<height>100</height>
 					<textoffsetx>40</textoffsetx>
 					<label>$LOCALIZE[292]</label>
-					<onfocus>SetProperty(PlayerInfoDialogFocus,5553,Home)</onfocus>
+					<onfocus>SetProperty(PlayerInfoDialogFocus,5553)</onfocus>
 				</control>
 				<control type="button" id="5554">
 					<width>auto</width>
 					<height>100</height>
 					<textoffsetx>40</textoffsetx>
 					<label>$LOCALIZE[31611]</label>
-					<onfocus>SetProperty(PlayerInfoDialogFocus,5554,Home)</onfocus>
+					<onfocus>SetProperty(PlayerInfoDialogFocus,5554)</onfocus>
 				</control>
+				<control type="button" id="5566">
+					<width>auto</width>
+					<height>100</height>
+					<left>20</left>
+					<textoffsetx>40</textoffsetx>
+					<label>$LOCALIZE[39274]</label>
+					<visible>String.IsEqual(Window.Property(PlayerInfoDialogFocus),5552) | String.IsEqual(Window.Property(PlayerInfoDialogFocus),5553) | String.IsEqual(Window.Property(PlayerInfoDialogFocus),5554) | String.IsEqual(Window.Property(PlayerInfoDialogFocus),5566)</visible>
+					<onclick>SetProperty(PlayerInfoDialogFocus,5566)</onclick>
+					<onclick>SetFocus(5565)</onclick>
+				</control>
+			</control>
+		</control>
+		<control type="group">
+			<left>28</left>
+			<top>40</top>
+			<width>900</width>
+			<height>900</height>
+			<visible>String.IsEqual(Window.Property(PlayerInfoDialogFocus),5566)</visible>
+			<control type="list" id="5565">
+				<width>900</width>
+				<height>900</height>
+				<orientation>vertical</orientation>
+				<ondown>5552</ondown>
+				<itemlayout width="900" height="20">
+					<control type="label">
+						<width>900</width>
+						<height>20</height>
+						<label>$INFO[ListItem.Label]</label>
+						<font>font_technical_bold</font>
+						<textcolor>button_focus</textcolor>
+						<shadowcolor>black</shadowcolor>
+						<visible>ListItem.Property(PlayerInfo.SectionHeader)</visible>
+					</control>
+					<control type="label">
+						<width>175</width>
+						<height>20</height>
+						<label>$INFO[ListItem.Label]</label>
+						<font>font_technical_bold</font>
+						<textcolor>white</textcolor>
+						<shadowcolor>black</shadowcolor>
+						<visible>!ListItem.Property(PlayerInfo.SectionHeader)</visible>
+					</control>
+					<control type="label">
+						<left>190</left>
+						<width>675</width>
+						<height>20</height>
+						<label>$INFO[ListItem.Label2]</label>
+						<font>font_technical</font>
+						<textcolor>white</textcolor>
+						<shadowcolor>black</shadowcolor>
+						<visible>!ListItem.Property(PlayerInfo.SectionHeader)</visible>
+					</control>
+				</itemlayout>
+				<focusedlayout width="900" height="20">
+					<control type="label">
+						<width>900</width>
+						<height>20</height>
+						<label>$INFO[ListItem.Label]</label>
+						<font>font_technical_bold</font>
+						<textcolor>button_focus</textcolor>
+						<shadowcolor>black</shadowcolor>
+						<visible>ListItem.Property(PlayerInfo.SectionHeader)</visible>
+					</control>
+					<control type="label">
+						<width>175</width>
+						<height>20</height>
+						<label>$INFO[ListItem.Label]</label>
+						<font>font_technical_bold</font>
+						<textcolor>white</textcolor>
+						<shadowcolor>black</shadowcolor>
+						<visible>!ListItem.Property(PlayerInfo.SectionHeader)</visible>
+					</control>
+					<control type="label">
+						<left>190</left>
+						<width>675</width>
+						<height>20</height>
+						<label>$INFO[ListItem.Label2]</label>
+						<font>font_technical</font>
+						<textcolor>white</textcolor>
+						<shadowcolor>black</shadowcolor>
+						<visible>!ListItem.Property(PlayerInfo.SectionHeader)</visible>
+					</control>
+				</focusedlayout>
 			</control>
 		</control>
 	</controls>

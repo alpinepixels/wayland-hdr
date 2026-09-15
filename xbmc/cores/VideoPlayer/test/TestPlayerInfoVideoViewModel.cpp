@@ -9,6 +9,7 @@
 #include "dialogs/PlayerInfoVideoViewModel.h"
 
 #include <algorithm>
+#include <optional>
 
 #include <gtest/gtest.h>
 
@@ -71,6 +72,17 @@ VideoRealizedOutputObservation RealizedOutput(OutputSurfaceEncoding encoding)
   observation.encoding = encoding;
   return observation;
 }
+
+void SetRendererExecution(VideoPresentationInfo& presentation,
+                          std::optional<VideoRenderTargetFormat> processingTarget)
+{
+  RendererFrameRealizationResult execution;
+  execution.identity = presentation.identity;
+  execution.handle = presentation.handle;
+  execution.rendererExecutionGeneration = 7;
+  execution.processingTarget = processingTarget;
+  presentation.rendererExecution = execution;
+}
 } // unnamed namespace
 
 TEST(TestPlayerInfoVideoViewModel, InvalidSnapshotIsEmpty)
@@ -119,7 +131,7 @@ TEST(TestPlayerInfoVideoViewModel, CurrentRealizedOutputPublishesPresentationOut
 
   const auto* output = FindRow(view.normalOutput, PlayerInfoVideoField::VIDEO_OUTPUT);
   ASSERT_NE(output, nullptr);
-  EXPECT_EQ(output->value, "PQ");
+  EXPECT_EQ(output->value, "PQ • BT.2020");
   EXPECT_NE(FindTechnicalRow(view, PlayerInfoVideoSection::PRESENTATION,
                              PlayerInfoVideoField::TARGET_TRANSFER),
             nullptr);
@@ -133,7 +145,7 @@ TEST(TestPlayerInfoVideoViewModel, RealizedSdrDoesNotClaimTransfer)
 
   const auto* output = FindRow(view.normalOutput, PlayerInfoVideoField::VIDEO_OUTPUT);
   ASSERT_NE(output, nullptr);
-  EXPECT_EQ(output->value, "SDR");
+  EXPECT_EQ(output->value, "SDR • BT.709");
   EXPECT_EQ(FindTechnicalRow(view, PlayerInfoVideoSection::PRESENTATION,
                              PlayerInfoVideoField::TARGET_TRANSFER),
             nullptr);
@@ -172,6 +184,39 @@ TEST(TestPlayerInfoVideoViewModel, DolbyVisionFelAndProfileFivePreserveStructure
   EXPECT_EQ(FindTechnicalRow(profileFiveView, PlayerInfoVideoSection::HDR,
                              PlayerInfoVideoField::ENHANCEMENT_LAYER),
             nullptr);
+}
+
+TEST(TestPlayerInfoVideoViewModel, DolbyVisionProfileTenProjectsExactFacts)
+{
+  auto presentation = CurrentPresentation();
+  presentation.source.color.classification = VideoSourceClassification::DOLBY_VISION_PROFILE_10;
+  presentation.source.color.dolbyVision = {10,
+                                           8,
+                                           1,
+                                           true,
+                                           false,
+                                           DolbyVisionResidualRequirement::NONE,
+                                           DolbyVisionBaseLayerCompatibility::UNPROVEN,
+                                           1,
+                                           1};
+  const auto view = BuildPlayerInfoVideoViewModel(PlayerInfoVideoSnapshot{presentation});
+
+  const auto* format = FindRow(view.normalSource, PlayerInfoVideoField::FORMAT);
+  ASSERT_NE(format, nullptr);
+  EXPECT_EQ(format->value, "Dolby Vision P10");
+
+  const auto* profile =
+      FindTechnicalRow(view, PlayerInfoVideoSection::HDR, PlayerInfoVideoField::HDR_PROFILE);
+  const auto* version =
+      FindTechnicalRow(view, PlayerInfoVideoSection::HDR, PlayerInfoVideoField::DV_VERSION);
+  const auto* compatibility = FindTechnicalRow(
+      view, PlayerInfoVideoSection::HDR, PlayerInfoVideoField::BL_COMPATIBILITY_ID);
+  ASSERT_NE(profile, nullptr);
+  ASSERT_NE(version, nullptr);
+  ASSERT_NE(compatibility, nullptr);
+  EXPECT_EQ(profile->value, "P10");
+  EXPECT_EQ(version->value, "1.1");
+  EXPECT_EQ(compatibility->value, "1");
 }
 
 TEST(TestPlayerInfoVideoViewModel, DolbyVisionMelRequiresExactSourceFacts)
@@ -288,6 +333,13 @@ TEST(TestPlayerInfoVideoViewModel, ToneAndPeakPolicyDoNotClaimExecution)
   EXPECT_EQ(FindTechnicalRow(activeView, PlayerInfoVideoSection::VIDEO_PROCESSING,
                              PlayerInfoVideoField::PEAK_DETECTION),
             nullptr);
+  EXPECT_EQ(FindRow(activeView.normalOutput, PlayerInfoVideoField::PROCESSING), nullptr);
+  EXPECT_EQ(FindTechnicalRow(activeView, PlayerInfoVideoSection::VIDEO_PROCESSING,
+                             PlayerInfoVideoField::PROCESSING),
+            nullptr);
+  EXPECT_EQ(FindTechnicalRow(activeView, PlayerInfoVideoSection::VIDEO_PROCESSING,
+                             PlayerInfoVideoField::RENDER_TARGET),
+            nullptr);
 
   auto notRequired = CurrentPresentation();
   notRequired.source.color.classification = VideoSourceClassification::SDR;
@@ -303,6 +355,98 @@ TEST(TestPlayerInfoVideoViewModel, ToneAndPeakPolicyDoNotClaimExecution)
   const auto unknownView =
       BuildPlayerInfoVideoViewModel(PlayerInfoVideoSnapshot{CurrentPresentation()});
   EXPECT_EQ(FindRow(unknownView.normalOutput, PlayerInfoVideoField::TONE_MAPPING), nullptr);
+}
+
+TEST(TestPlayerInfoVideoViewModel, ResolvedChromaLocationIsPublishedInTechnicalSource)
+{
+  auto presentation = CurrentPresentation();
+  presentation.source.color.encoding.chromaLocation = AVCHROMA_LOC_CENTER;
+  presentation.source.color.encodingProvenance.chromaLocation = VideoColorFactOrigin::FRAME;
+
+  const auto view = BuildPlayerInfoVideoViewModel(PlayerInfoVideoSnapshot{presentation});
+
+  const auto* row = FindTechnicalRow(view, PlayerInfoVideoSection::SOURCE,
+                                     PlayerInfoVideoField::CHROMA_LOCATION);
+  ASSERT_NE(row, nullptr);
+  EXPECT_EQ(row->value, "Center");
+}
+
+TEST(TestPlayerInfoVideoViewModel, UnresolvedChromaLocationIsOmitted)
+{
+  auto presentation = CurrentPresentation();
+  presentation.source.color.encoding.chromaLocation = AVCHROMA_LOC_CENTER;
+  presentation.source.color.encodingProvenance.chromaLocation = VideoColorFactOrigin::UNRESOLVED;
+
+  const auto view = BuildPlayerInfoVideoViewModel(PlayerInfoVideoSnapshot{presentation});
+
+  EXPECT_EQ(FindTechnicalRow(view, PlayerInfoVideoSection::SOURCE,
+                             PlayerInfoVideoField::CHROMA_LOCATION),
+            nullptr);
+}
+
+TEST(TestPlayerInfoVideoViewModel, ExactChromaSubsamplingIsPublished)
+{
+  auto presentation = CurrentPresentation();
+  presentation.source.color.layout.pixelStructure.chromaSubsampling = {true, 1, 1};
+
+  const auto view = BuildPlayerInfoVideoViewModel(PlayerInfoVideoSnapshot{presentation});
+
+  const auto* row = FindTechnicalRow(view, PlayerInfoVideoSection::SOURCE,
+                                     PlayerInfoVideoField::CHROMA_SUBSAMPLING);
+  ASSERT_NE(row, nullptr);
+  EXPECT_EQ(row->value, "4:2:0");
+}
+
+TEST(TestPlayerInfoVideoViewModel, ExactRendererTargetIsPublished)
+{
+  auto rgba8 = CurrentPresentation();
+  SetRendererExecution(rgba8, VideoRenderTargetFormat::RGBA8);
+  auto view = BuildPlayerInfoVideoViewModel(PlayerInfoVideoSnapshot{rgba8});
+  const auto* target = FindTechnicalRow(view, PlayerInfoVideoSection::VIDEO_PROCESSING,
+                                        PlayerInfoVideoField::RENDER_TARGET);
+  ASSERT_NE(target, nullptr);
+  EXPECT_EQ(target->value, "RGBA8");
+
+  auto rgba16 = CurrentPresentation();
+  SetRendererExecution(rgba16, VideoRenderTargetFormat::RGBA16_FLOAT_OR_BETTER);
+  view = BuildPlayerInfoVideoViewModel(PlayerInfoVideoSnapshot{rgba16});
+  target = FindTechnicalRow(view, PlayerInfoVideoSection::VIDEO_PROCESSING,
+                            PlayerInfoVideoField::RENDER_TARGET);
+  ASSERT_NE(target, nullptr);
+  EXPECT_EQ(target->value, "RGBA16F+");
+}
+
+TEST(TestPlayerInfoVideoViewModel, MissingRendererTargetIsOmitted)
+{
+  auto absent = CurrentPresentation();
+  auto view = BuildPlayerInfoVideoViewModel(PlayerInfoVideoSnapshot{absent});
+  EXPECT_EQ(FindTechnicalRow(view, PlayerInfoVideoSection::VIDEO_PROCESSING,
+                             PlayerInfoVideoField::RENDER_TARGET),
+            nullptr);
+
+  auto missingTarget = CurrentPresentation();
+  SetRendererExecution(missingTarget, std::nullopt);
+  view = BuildPlayerInfoVideoViewModel(PlayerInfoVideoSnapshot{missingTarget});
+  EXPECT_EQ(FindTechnicalRow(view, PlayerInfoVideoSection::VIDEO_PROCESSING,
+                             PlayerInfoVideoField::RENDER_TARGET),
+            nullptr);
+}
+
+TEST(TestPlayerInfoVideoViewModel, PolicyProcessingPathDoesNotClaimExecution)
+{
+  auto presentation = CurrentPresentation();
+  presentation.colorPolicy.processing.path = ProcessingPath::COLOR_PROCESSOR;
+  presentation.source.color.classification = VideoSourceClassification::HDR10;
+
+  const auto view = BuildPlayerInfoVideoViewModel(PlayerInfoVideoSnapshot{presentation});
+
+  EXPECT_EQ(FindRow(view.normalOutput, PlayerInfoVideoField::PROCESSING), nullptr);
+  EXPECT_EQ(FindTechnicalRow(view, PlayerInfoVideoSection::VIDEO_PROCESSING,
+                             PlayerInfoVideoField::PROCESSING),
+            nullptr);
+  EXPECT_EQ(FindTechnicalRow(view, PlayerInfoVideoSection::VIDEO_PROCESSING,
+                             PlayerInfoVideoField::RENDER_TARGET),
+            nullptr);
 }
 
 TEST(TestPlayerInfoVideoViewModel, SourcePresenceUsesPresenceState)
@@ -359,7 +503,110 @@ TEST(TestPlayerInfoVideoViewModel, FrameRateDoesNotInventScanOrAspect)
   const auto interlacedView = BuildPlayerInfoVideoViewModel(PlayerInfoVideoSnapshot{interlaced});
   const auto* picture = FindRow(interlacedView.normalSource, PlayerInfoVideoField::PICTURE);
   ASSERT_NE(picture, nullptr);
-  EXPECT_EQ(picture->value, "23.976i");
+  EXPECT_EQ(picture->value, "23.976 fps");
+  EXPECT_EQ(FindTechnicalRow(interlacedView, PlayerInfoVideoSection::SOURCE,
+                             PlayerInfoVideoField::FRAME_RATE)
+                ->value,
+            "23.976 fps");
+  EXPECT_EQ(FindTechnicalRow(interlacedView, PlayerInfoVideoSection::SOURCE,
+                             PlayerInfoVideoField::SCAN)
+                ->value,
+            "Interlaced");
+}
+
+TEST(TestPlayerInfoVideoViewModel, NormalCodecAndColourUseFriendlyExactFacts)
+{
+  auto presentation = CurrentPresentation();
+  presentation.source.coded.codec = {"h265", VideoSourceFactAvailability::KNOWN,
+                                     VideoSourceFactOrigin::STREAM};
+  presentation.source.coded.profile = {"main-10", VideoSourceFactAvailability::KNOWN,
+                                       VideoSourceFactOrigin::STREAM};
+  presentation.source.color.encoding.primaries = AVCOL_PRI_BT2020;
+  presentation.source.color.encoding.transfer = AVCOL_TRC_SMPTE2084;
+  presentation.source.color.encoding.range = VideoColorRange::LIMITED;
+  presentation.source.color.layout.sampleDepth = 10;
+
+  const auto view = BuildPlayerInfoVideoViewModel(PlayerInfoVideoSnapshot{presentation});
+
+  EXPECT_EQ(FindRow(view.normalSource, PlayerInfoVideoField::CODEC)->value,
+            "H.265 (HEVC) Main 10");
+  EXPECT_EQ(FindRow(view.normalSource, PlayerInfoVideoField::COLOUR)->value,
+            "BT.2020 • PQ");
+  EXPECT_EQ(FindRow(view.normalSource, PlayerInfoVideoField::BIT_DEPTH)->value, "10-bit");
+  EXPECT_EQ(FindTechnicalRow(view, PlayerInfoVideoSection::SOURCE, PlayerInfoVideoField::RANGE)
+                ->value,
+            "Limited");
+}
+
+TEST(TestPlayerInfoVideoViewModel, NormalColourDoesNotInventSampleDepth)
+{
+  auto presentation = CurrentPresentation();
+  presentation.source.color.encoding.primaries = AVCOL_PRI_BT2020;
+  presentation.source.color.encoding.transfer = AVCOL_TRC_SMPTE2084;
+  presentation.source.color.encoding.range = VideoColorRange::LIMITED;
+  presentation.source.color.layout.sampleDepth = 0;
+
+  const auto view = BuildPlayerInfoVideoViewModel(PlayerInfoVideoSnapshot{presentation});
+
+  EXPECT_EQ(FindRow(view.normalSource, PlayerInfoVideoField::COLOUR)->value,
+            "BT.2020 • PQ");
+  EXPECT_EQ(FindRow(view.normalSource, PlayerInfoVideoField::BIT_DEPTH), nullptr);
+}
+
+TEST(TestPlayerInfoVideoViewModel, NormalCodecUsesStandardDesignationMappings)
+{
+  auto presentation = CurrentPresentation();
+  presentation.source.coded.codec = {"h264", VideoSourceFactAvailability::KNOWN,
+                                     VideoSourceFactOrigin::STREAM};
+  presentation.source.coded.profile = {"high", VideoSourceFactAvailability::KNOWN,
+                                       VideoSourceFactOrigin::STREAM};
+  auto view = BuildPlayerInfoVideoViewModel(PlayerInfoVideoSnapshot{presentation});
+  EXPECT_EQ(FindRow(view.normalSource, PlayerInfoVideoField::CODEC)->value, "H.264 (AVC) High");
+
+  presentation.source.coded.codec = {"av1", VideoSourceFactAvailability::KNOWN,
+                                     VideoSourceFactOrigin::STREAM};
+  presentation.source.coded.profile = {"main", VideoSourceFactAvailability::KNOWN,
+                                       VideoSourceFactOrigin::STREAM};
+  view = BuildPlayerInfoVideoViewModel(PlayerInfoVideoSnapshot{presentation});
+  EXPECT_EQ(FindRow(view.normalSource, PlayerInfoVideoField::CODEC)->value, "AV1 Main");
+
+  presentation.source.coded.codec = {"future-codec", VideoSourceFactAvailability::KNOWN,
+                                     VideoSourceFactOrigin::STREAM};
+  presentation.source.coded.profile = {"future-profile", VideoSourceFactAvailability::KNOWN,
+                                       VideoSourceFactOrigin::STREAM};
+  view = BuildPlayerInfoVideoViewModel(PlayerInfoVideoSnapshot{presentation});
+  EXPECT_EQ(FindRow(view.normalSource, PlayerInfoVideoField::CODEC)->value,
+            "future-codec future-profile");
+}
+
+TEST(TestPlayerInfoVideoViewModel, NormalSourceOrdersStructureAfterFormat)
+{
+  auto presentation = CurrentPresentation();
+  presentation.source.color.classification = VideoSourceClassification::DOLBY_VISION_PROFILE_7;
+  presentation.source.color.dolbyVision = {7,
+                                           9,
+                                           0,
+                                           true,
+                                           true,
+                                           DolbyVisionResidualRequirement::REQUIRED,
+                                           DolbyVisionBaseLayerCompatibility::HDR10_COMPATIBLE};
+  presentation.source.coded.codec = {"hevc", VideoSourceFactAvailability::KNOWN,
+                                     VideoSourceFactOrigin::STREAM};
+  presentation.source.coded.profile = {"main-10", VideoSourceFactAvailability::KNOWN,
+                                       VideoSourceFactOrigin::STREAM};
+  presentation.source.color.dynamicMetadata.dolbyVisionRpu.status = DynamicMetadataStatus::VALID;
+  presentation.source.color.dynamicMetadata.dolbyVisionRpu.sideDataPresent = true;
+  presentation.source.color.dynamicMetadata.dolbyVisionRpu.payload = {1, 2, 3};
+  presentation.source.color.staticMetadata.contentLight = {1000, 400};
+  const auto view = BuildPlayerInfoVideoViewModel(PlayerInfoVideoSnapshot{presentation});
+
+  ASSERT_GE(view.normalSource.size(), 3U);
+  EXPECT_EQ(view.normalSource[0].field, PlayerInfoVideoField::FORMAT);
+  EXPECT_EQ(view.normalSource[1].field, PlayerInfoVideoField::STRUCTURE);
+  EXPECT_EQ(view.normalSource[1].value, "BL + EL + RPU");
+  EXPECT_EQ(view.normalSource[2].field, PlayerInfoVideoField::CODEC);
+  EXPECT_EQ(FindRow(view.normalSource, PlayerInfoVideoField::METADATA)->value,
+            "RPU • HDR static metadata");
 }
 
 TEST(TestPlayerInfoVideoViewModel, DisplayAndPlaybackRemainAbsentWithoutAuthority)

@@ -848,15 +848,19 @@ TEST(TestVideoColorStateFFmpeg, ParsedProfile10MappingIsTransportableWithoutRawR
   FrameContext input;
   input.SetPq();
   SetDoviConfig(input.stream, 10, 1);
+  input.stream.dovi.dv_version_major = 1;
+  input.stream.dovi.dv_version_minor = 1;
   AddParsedDoviMetadata(*input.frame);
 
   const VideoSourceColorState state =
       BuildVideoSourceColorState(*input.frame, *input.codec, input.stream);
 
-  EXPECT_EQ(state.classification, VideoSourceClassification::DOLBY_VISION_UNSUPPORTED);
+  EXPECT_EQ(state.classification, VideoSourceClassification::DOLBY_VISION_PROFILE_10);
   ASSERT_TRUE(state.dolbyVision);
   EXPECT_EQ(state.dolbyVision->profile, 10);
   EXPECT_EQ(state.dolbyVision->compatibilityId, 1);
+  EXPECT_EQ(state.dolbyVision->versionMajor, 1);
+  EXPECT_EQ(state.dolbyVision->versionMinor, 1);
   EXPECT_EQ(state.dolbyVision->baseLayerCompatibility,
             DolbyVisionBaseLayerCompatibility::HDR10_COMPATIBLE);
 

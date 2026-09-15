@@ -67,6 +67,7 @@ bool IsHdrSource(VideoSourceClassification classification)
     case VideoSourceClassification::DOLBY_VISION_PROFILE_7:
     case VideoSourceClassification::DOLBY_VISION_PROFILE_8_1:
     case VideoSourceClassification::DOLBY_VISION_PROFILE_8_4:
+    case VideoSourceClassification::DOLBY_VISION_PROFILE_10:
     case VideoSourceClassification::DOLBY_VISION_UNSUPPORTED:
       return true;
     case VideoSourceClassification::UNKNOWN:

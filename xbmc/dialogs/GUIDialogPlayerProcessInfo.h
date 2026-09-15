@@ -53,6 +53,7 @@ private:
   void ResetPresentationBindingFingerprints();
   void BindVideoSource();
   void BindVideoOutput();
+  void BindVideoTechnical();
   void BindAudioSource();
   void BindAudioOutput();
 
@@ -61,10 +62,12 @@ private:
 
   std::unique_ptr<CFileItemList> m_videoSourceItems;
   std::unique_ptr<CFileItemList> m_videoOutputItems;
+  std::unique_ptr<CFileItemList> m_videoTechnicalItems;
   std::unique_ptr<CFileItemList> m_audioSourceItems;
   std::unique_ptr<CFileItemList> m_audioOutputItems;
   std::optional<std::uint64_t> m_videoSourceFingerprint;
   std::optional<std::uint64_t> m_videoOutputFingerprint;
+  std::optional<std::uint64_t> m_videoTechnicalFingerprint;
   std::optional<std::uint64_t> m_audioSourceFingerprint;
   std::optional<std::uint64_t> m_audioOutputFingerprint;
 

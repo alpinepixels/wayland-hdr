@@ -16,6 +16,7 @@ extern "C"
 }
 
 #include <sstream>
+#include <string_view>
 #include <utility>
 
 namespace
@@ -25,6 +26,45 @@ using namespace KODI::VIDEO;
 std::string KnownValue(const VideoSourceCodedFact& fact)
 {
   return fact.availability == VideoSourceFactAvailability::KNOWN ? fact.value : std::string{};
+}
+
+std::string HumanizeVideoCodec(std::string_view codec)
+{
+  if (codec == "hevc" || codec == "h265")
+    return "H.265 (HEVC)";
+  if (codec == "h264" || codec == "avc")
+    return "H.264 (AVC)";
+  if (codec == "av1")
+    return "AV1";
+  if (codec == "vp9")
+    return "VP9";
+  if (codec == "mpeg2video")
+    return "MPEG-2";
+  if (codec == "vc1")
+    return "VC-1";
+  return std::string{codec};
+}
+
+std::string HumanizeVideoProfile(std::string_view profile)
+{
+  if (profile == "main")
+    return "Main";
+  if (profile == "main-10")
+    return "Main 10";
+  if (profile == "high")
+    return "High";
+  if (profile.starts_with("profile-"))
+    return "Profile " + std::string{profile.substr(8)};
+  return std::string{profile};
+}
+
+std::string NormalVideoCodec(std::string_view codec, std::string_view profile)
+{
+  const auto friendlyCodec = HumanizeVideoCodec(codec);
+  const auto friendlyProfile = HumanizeVideoProfile(profile);
+  if (friendlyCodec.empty())
+    return friendlyProfile;
+  return friendlyProfile.empty() ? friendlyCodec : friendlyCodec + " " + friendlyProfile;
 }
 
 std::string SourceFormat(const VideoSourceColorState& source)
@@ -55,6 +95,8 @@ std::string SourceFormat(const VideoSourceColorState& source)
       return "Dolby Vision P8.1";
     case VideoSourceClassification::DOLBY_VISION_PROFILE_8_4:
       return "Dolby Vision P8.4";
+    case VideoSourceClassification::DOLBY_VISION_PROFILE_10:
+      return "Dolby Vision P10";
     case VideoSourceClassification::UNKNOWN:
     case VideoSourceClassification::CONTRADICTORY:
     case VideoSourceClassification::DOLBY_VISION_UNSUPPORTED:
@@ -132,6 +174,29 @@ std::string Range(VideoColorRange range)
   return {};
 }
 
+std::string ChromaLocation(AVChromaLocation location)
+{
+  switch (location)
+  {
+    case AVCHROMA_LOC_LEFT:
+      return "Left";
+    case AVCHROMA_LOC_CENTER:
+      return "Center";
+    case AVCHROMA_LOC_TOPLEFT:
+      return "Top-left";
+    case AVCHROMA_LOC_TOP:
+      return "Top";
+    case AVCHROMA_LOC_BOTTOMLEFT:
+      return "Bottom-left";
+    case AVCHROMA_LOC_BOTTOM:
+      return "Bottom";
+    case AVCHROMA_LOC_UNSPECIFIED:
+    case AVCHROMA_LOC_NB:
+      return {};
+  }
+  return {};
+}
+
 std::string Size(uint32_t width, uint32_t height)
 {
   if (width == 0 || height == 0)
@@ -155,19 +220,6 @@ std::string FrameRate(const VideoSourceTemporalState& temporal)
 {
   const auto rate = FrameRateNumber(temporal);
   return rate.empty() ? rate : rate + " fps";
-}
-
-std::string FrameRateAndScan(const VideoSourceTemporalState& temporal,
-                             const VideoSourceScanState& scan)
-{
-  auto result = FrameRateNumber(temporal);
-  if (result.empty())
-    return result;
-  if (!scan.IsScanQualified())
-    return result + " fps";
-
-  result += scan.scan == VideoSourceScanType::PROGRESSIVE ? "p" : "i";
-  return result;
 }
 
 std::string Scan(const VideoSourceScanState& scan)
@@ -210,22 +262,6 @@ std::string Renderer(int method)
   }
 }
 
-std::string Processing(ProcessingPath path, VideoSourceClassification classification)
-{
-  switch (path)
-  {
-    case ProcessingPath::DIRECT:
-      return "Direct";
-    case ProcessingPath::COLOR_PROCESSOR:
-      return IsHdr(classification) ? "HDR processing" : "Colour processing";
-    case ProcessingPath::NATIVE_PLATFORM:
-      return "Native processing";
-    case ProcessingPath::NONE:
-      return {};
-  }
-  return {};
-}
-
 std::string Scaling(VideoScaleRelationship relationship)
 {
   switch (relationship)
@@ -250,6 +286,21 @@ std::string PixelFormat(AVPixelFormat format)
   return name ? name : std::string{};
 }
 
+std::string ChromaSubsampling(const VideoSourceChromaSubsampling& subsampling)
+{
+  if (!subsampling.applicable)
+    return {};
+
+  if (subsampling.widthShift == 0 && subsampling.heightShift == 0)
+    return "4:4:4";
+  if (subsampling.widthShift == 1 && subsampling.heightShift == 0)
+    return "4:2:2";
+  if (subsampling.widthShift == 1 && subsampling.heightShift == 1)
+    return "4:2:0";
+
+  return {};
+}
+
 std::string Output(OutputSurfaceEncoding encoding)
 {
   switch (encoding)
@@ -260,6 +311,34 @@ std::string Output(OutputSurfaceEncoding encoding)
       return "PQ";
     case OutputSurfaceEncoding::HLG:
       return "HLG";
+  }
+  return {};
+}
+
+std::string NormalOutput(OutputSurfaceEncoding encoding)
+{
+  switch (encoding)
+  {
+    case OutputSurfaceEncoding::SDR:
+      return "SDR • BT.709";
+    case OutputSurfaceEncoding::PQ:
+      return "PQ • BT.2020";
+    case OutputSurfaceEncoding::HLG:
+      return "HLG • BT.2020";
+  }
+  return {};
+}
+
+std::string RenderTargetFormat(VideoRenderTargetFormat format)
+{
+  switch (format)
+  {
+    case VideoRenderTargetFormat::RGBA8:
+      return "RGBA8";
+    case VideoRenderTargetFormat::RGBA16_FLOAT_OR_BETTER:
+      return "RGBA16F+";
+    case VideoRenderTargetFormat::RGBA16_FLOAT:
+      return {};
   }
   return {};
 }
@@ -305,11 +384,22 @@ PlayerInfoVideoViewModel BuildPlayerInfoVideoViewModel(const PlayerInfoVideoSnap
   const auto codec = KnownValue(source.coded.codec);
   const auto profile = KnownValue(source.coded.profile);
 
+  std::string structure;
+  if (color.dolbyVision)
+  {
+    if (color.dolbyVision->baseLayerPresent)
+      structure = "BL";
+    if (color.dolbyVision->enhancementLayerPresent)
+      structure += (structure.empty() ? "" : " + ") + std::string{"EL"};
+    if (color.dynamicMetadata.dolbyVisionRpu.HasUsableDynamicMetadata())
+      structure += (structure.empty() ? "" : " + ") + std::string{"RPU"};
+  }
+
   Add(view.normalSource, PlayerInfoVideoField::FORMAT, sourceFormat);
-  Add(view.normalSource, PlayerInfoVideoField::CODEC,
-      codec.empty() ? std::string{} : codec + (profile.empty() ? "" : " " + profile));
+  Add(view.normalSource, PlayerInfoVideoField::STRUCTURE, structure);
+  Add(view.normalSource, PlayerInfoVideoField::CODEC, NormalVideoCodec(codec, profile));
   const auto picture = Size(layout.visibleWidth, layout.visibleHeight);
-  const auto frameRate = FrameRateAndScan(source.temporal, source.scan);
+  const auto frameRate = FrameRate(source.temporal);
   Add(view.normalSource, PlayerInfoVideoField::PICTURE,
       picture.empty()     ? frameRate
       : frameRate.empty() ? picture
@@ -319,25 +409,13 @@ PlayerInfoVideoViewModel BuildPlayerInfoVideoViewModel(const PlayerInfoVideoSnap
       {
         std::string result = Primaries(color.encoding.primaries);
         const auto transfer = Transfer(color.encoding.transfer);
-        const auto range = Range(color.encoding.range);
         if (!transfer.empty())
           result += (result.empty() ? "" : " • ") + transfer;
-        if (!range.empty())
-          result += (result.empty() ? "" : " • ") + range;
         return result;
       }());
-
-  if (color.dolbyVision)
-  {
-    std::string structure;
-    if (color.dolbyVision->baseLayerPresent)
-      structure = "BL";
-    if (color.dolbyVision->enhancementLayerPresent)
-      structure += (structure.empty() ? "" : " + ") + std::string{"EL"};
-    if (color.dynamicMetadata.dolbyVisionRpu.HasUsableDynamicMetadata())
-      structure += (structure.empty() ? "" : " + ") + std::string{"RPU"};
-    Add(view.normalSource, PlayerInfoVideoField::STRUCTURE, structure);
-  }
+  Add(view.normalSource, PlayerInfoVideoField::BIT_DEPTH,
+      color.layout.sampleDepth != 0 ? std::to_string(color.layout.sampleDepth) + "-bit"
+                                    : std::string{});
 
   std::string metadata;
   if (color.dynamicMetadata.dolbyVisionRpu.HasUsableDynamicMetadata())
@@ -355,8 +433,6 @@ PlayerInfoVideoViewModel BuildPlayerInfoVideoViewModel(const PlayerInfoVideoSnap
   if (presentation.rendererCapabilities.activeRenderMethod)
     Add(view.normalOutput, PlayerInfoVideoField::RENDERER,
         Renderer(*presentation.rendererCapabilities.activeRenderMethod));
-  Add(view.normalOutput, PlayerInfoVideoField::PROCESSING,
-      Processing(presentation.colorPolicy.processing.path, color.classification));
 
   const auto& policy = presentation.colorPolicy;
   if (policy.processing.toneMap == ToneMapMode::NONE &&
@@ -371,7 +447,7 @@ PlayerInfoVideoViewModel BuildPlayerInfoVideoViewModel(const PlayerInfoVideoSnap
 
   const auto outputEncoding = RealizedOutputEncoding(presentation);
   Add(view.normalOutput, PlayerInfoVideoField::VIDEO_OUTPUT,
-      outputEncoding ? Output(*outputEncoding) : std::string{});
+      outputEncoding ? NormalOutput(*outputEncoding) : std::string{});
   Add(view.normalOutput, PlayerInfoVideoField::SCALING, Scaling(presentation.scale.relationship));
 
   std::vector<PlayerInfoVideoRow> sourceRows;
@@ -385,10 +461,18 @@ PlayerInfoVideoViewModel BuildPlayerInfoVideoViewModel(const PlayerInfoVideoSnap
   Add(sourceRows, PlayerInfoVideoField::FRAME_RATE, FrameRate(source.temporal));
   Add(sourceRows, PlayerInfoVideoField::SCAN, Scan(source.scan));
   Add(sourceRows, PlayerInfoVideoField::PIXEL_FORMAT, PixelFormat(layout.pixelFormat));
+  Add(sourceRows, PlayerInfoVideoField::CHROMA_SUBSAMPLING,
+      ChromaSubsampling(layout.pixelStructure.chromaSubsampling));
   Add(sourceRows, PlayerInfoVideoField::PRIMARIES, Primaries(color.encoding.primaries));
   Add(sourceRows, PlayerInfoVideoField::TRANSFER, Transfer(color.encoding.transfer));
   Add(sourceRows, PlayerInfoVideoField::MATRIX, Matrix(color.encoding.matrix));
   Add(sourceRows, PlayerInfoVideoField::RANGE, Range(color.encoding.range));
+  if (color.encoding.chromaLocation != AVCHROMA_LOC_UNSPECIFIED &&
+      color.encodingProvenance.chromaLocation != VideoColorFactOrigin::UNRESOLVED)
+  {
+    Add(sourceRows, PlayerInfoVideoField::CHROMA_LOCATION,
+        ChromaLocation(color.encoding.chromaLocation));
+  }
   AddSection(view.technical, PlayerInfoVideoSection::SOURCE, std::move(sourceRows));
 
   if (IsHdr(color.classification))
@@ -401,6 +485,12 @@ PlayerInfoVideoViewModel BuildPlayerInfoVideoViewModel(const PlayerInfoVideoSnap
           "P" + std::to_string(color.dolbyVision->profile));
       if (color.dolbyVision->level != 0)
         Add(hdrRows, PlayerInfoVideoField::HDR_LEVEL, std::to_string(color.dolbyVision->level));
+      if (color.dolbyVision->versionMajor != 0 || color.dolbyVision->versionMinor != 0)
+      {
+        Add(hdrRows, PlayerInfoVideoField::DV_VERSION,
+            std::to_string(color.dolbyVision->versionMajor) + "." +
+                std::to_string(color.dolbyVision->versionMinor));
+      }
       if (color.dolbyVision->baseLayerPresent)
         Add(hdrRows, PlayerInfoVideoField::BASE_LAYER, {}, PlayerInfoVideoValueState::PRESENT);
       if (color.dolbyVision->enhancementLayerPresent)
@@ -417,6 +507,11 @@ PlayerInfoVideoViewModel BuildPlayerInfoVideoViewModel(const PlayerInfoVideoSnap
       }
       if (color.dynamicMetadata.dolbyVisionRpu.HasUsableDynamicMetadata())
         Add(hdrRows, PlayerInfoVideoField::RPU, {}, PlayerInfoVideoValueState::PRESENT);
+      if (color.dolbyVision->baseLayerPresent)
+      {
+        Add(hdrRows, PlayerInfoVideoField::BL_COMPATIBILITY_ID,
+            std::to_string(color.dolbyVision->compatibilityId));
+      }
     }
     AddSection(view.technical, PlayerInfoVideoSection::HDR, std::move(hdrRows));
   }
@@ -472,8 +567,11 @@ PlayerInfoVideoViewModel BuildPlayerInfoVideoViewModel(const PlayerInfoVideoSnap
       presentation.rendererCapabilities.activeRenderMethod
           ? Renderer(*presentation.rendererCapabilities.activeRenderMethod)
           : std::string{});
-  Add(processingRows, PlayerInfoVideoField::PROCESSING,
-      Processing(policy.processing.path, color.classification));
+  if (presentation.rendererExecution && presentation.rendererExecution->processingTarget)
+  {
+    Add(processingRows, PlayerInfoVideoField::RENDER_TARGET,
+        RenderTargetFormat(*presentation.rendererExecution->processingTarget));
+  }
   Add(processingRows, PlayerInfoVideoField::SCALING, Scaling(presentation.scale.relationship));
   AddSection(view.technical, PlayerInfoVideoSection::VIDEO_PROCESSING, std::move(processingRows));
 
