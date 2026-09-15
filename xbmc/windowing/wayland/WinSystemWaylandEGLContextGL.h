@@ -305,6 +305,9 @@ protected:
    {
      GLfloat clearColor[4]{};
      GLboolean colorWriteMask[4]{};
+     GLint viewport[4]{};
+     GLboolean scissorEnabled{GL_FALSE};
+     GLint scissorBox[4]{};
    };
 
    // Backend-local deterministic seam for kodi-test. Production leaves this

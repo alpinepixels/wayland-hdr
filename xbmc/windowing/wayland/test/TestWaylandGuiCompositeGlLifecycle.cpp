@@ -208,6 +208,15 @@ public:
     state.colorWriteMask[1] = GL_TRUE;
     state.colorWriteMask[2] = GL_FALSE;
     state.colorWriteMask[3] = GL_TRUE;
+    state.viewport[0] = 7;
+    state.viewport[1] = 11;
+    state.viewport[2] = 1920;
+    state.viewport[3] = 1080;
+    state.scissorEnabled = scissorEnabled ? GL_TRUE : GL_FALSE;
+    state.scissorBox[0] = 13;
+    state.scissorBox[1] = 17;
+    state.scissorBox[2] = 1800;
+    state.scissorBox[3] = 1000;
     return state;
   }
 
@@ -589,6 +598,10 @@ TEST(TestWaylandGuiCompositeGlLifecycle, RenderPassRestoresExactCapturedState)
     EXPECT_EQ(std::memcmp(restored->clearColor, entry.clearColor, sizeof(entry.clearColor)), 0);
     EXPECT_EQ(std::memcmp(restored->colorWriteMask, entry.colorWriteMask,
                           sizeof(entry.colorWriteMask)), 0);
+    EXPECT_EQ(std::memcmp(restored->viewport, entry.viewport, sizeof(entry.viewport)), 0);
+    EXPECT_EQ(restored->scissorEnabled, entry.scissorEnabled);
+    EXPECT_EQ(std::memcmp(restored->scissorBox, entry.scissorBox,
+                          sizeof(entry.scissorBox)), 0);
   }
 }
 

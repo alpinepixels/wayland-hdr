@@ -1159,6 +1159,9 @@ bool CWinSystemWaylandEGLContextGL::CaptureGuiRenderPassGlState()
   GuiRenderPassGlStateSnapshot state;
   glGetFloatv(GL_COLOR_CLEAR_VALUE, state.clearColor);
   glGetBooleanv(GL_COLOR_WRITEMASK, state.colorWriteMask);
+  glGetIntegerv(GL_VIEWPORT, state.viewport);
+  state.scissorEnabled = glIsEnabled(GL_SCISSOR_TEST);
+  glGetIntegerv(GL_SCISSOR_BOX, state.scissorBox);
   m_guiRenderPassGlState = state;
   return true;
 }
@@ -1181,6 +1184,13 @@ void CWinSystemWaylandEGLContextGL::RestoreGuiRenderPassGlState()
               state.colorWriteMask[3]);
   glClearColor(state.clearColor[0], state.clearColor[1], state.clearColor[2],
                state.clearColor[3]);
+  glViewport(state.viewport[0], state.viewport[1], state.viewport[2], state.viewport[3]);
+  glScissor(state.scissorBox[0], state.scissorBox[1], state.scissorBox[2],
+            state.scissorBox[3]);
+  if (state.scissorEnabled == GL_TRUE)
+    glEnable(GL_SCISSOR_TEST);
+  else
+    glDisable(GL_SCISSOR_TEST);
   m_guiRenderPassGlState.reset();
 }
 
