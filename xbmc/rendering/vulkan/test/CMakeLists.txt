@@ -30,4 +30,30 @@ if(CORE_SYSTEM_NAME STREQUAL linux AND ENABLE_STATIC_LIBS)
                         ${WAYLAND_CLIENT_LIBRARY}
                         ${VULKAN_LIBRARY})
   set_target_properties(vulkan-libplacebo-host-qualification PROPERTIES FOLDER "Build Utilities/tests")
+
+  find_package(VAAPI REQUIRED)
+  find_package(LibDRM REQUIRED)
+  add_executable(vulkan-vaapi-dmabuf-host-qualification
+                 VulkanVaapiDmaBufHostQualification.cpp
+                 ${CMAKE_SOURCE_DIR}/xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/VulkanLibplaceboDmaBufImporter.cpp
+                 ${CMAKE_SOURCE_DIR}/xbmc/cores/VideoPlayer/VideoColorState.cpp
+                 ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanDevice.cpp
+                 ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanCompletionAuthority.cpp
+                 ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanDeviceSelection.cpp
+                 ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanInstance.cpp
+                 ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanLibplaceboBackend.cpp
+                 ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanQueueAuthority.cpp
+                 ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanQueueSelection.cpp)
+  target_include_directories(vulkan-vaapi-dmabuf-host-qualification PRIVATE ${CMAKE_SOURCE_DIR}/xbmc)
+  target_link_libraries(vulkan-vaapi-dmabuf-host-qualification PRIVATE
+                        ${APP_NAME_LC}::FFMPEG
+                        ${APP_NAME_LC}::VAAPI
+                        ${APP_NAME_LC}::LibDRM
+                        ${APP_NAME_LC}::Fmt
+                        ${APP_NAME_LC}::Spdlog
+                        ${APP_NAME_LC}::LibPlacebo
+                        ${APP_NAME_LC}::Waylandpp
+                        ${WAYLAND_CLIENT_LIBRARY}
+                        ${VULKAN_LIBRARY})
+  set_target_properties(vulkan-vaapi-dmabuf-host-qualification PROPERTIES FOLDER "Build Utilities/tests")
 endif()

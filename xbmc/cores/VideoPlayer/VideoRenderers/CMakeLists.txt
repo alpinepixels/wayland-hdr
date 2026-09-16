@@ -94,8 +94,10 @@ if(TARGET ${APP_NAME_LC}::LibPlacebo)
 endif()
 
 if(TARGET ${APP_NAME_LC}::LibPlacebo AND CORE_SYSTEM_NAME STREQUAL linux)
-  list(APPEND SOURCES LibPlacebo/VulkanLibplaceboCompletionProvider.cpp)
-  list(APPEND HEADERS LibPlacebo/VulkanLibplaceboCompletionProvider.h)
+  list(APPEND SOURCES LibPlacebo/VulkanLibplaceboCompletionProvider.cpp
+                      LibPlacebo/VulkanLibplaceboDmaBufImporter.cpp)
+  list(APPEND HEADERS LibPlacebo/VulkanLibplaceboCompletionProvider.h
+                      LibPlacebo/VulkanLibplaceboDmaBufImporter.h)
 endif()
 
 if(TARGET ${APP_NAME_LC}::LibPlacebo AND TARGET ${APP_NAME_LC}::OpenGl)

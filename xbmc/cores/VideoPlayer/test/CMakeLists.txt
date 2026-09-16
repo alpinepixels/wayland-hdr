@@ -135,6 +135,8 @@ endif()
 if(TARGET ${APP_NAME_LC}::LibPlacebo AND CORE_SYSTEM_NAME STREQUAL linux)
   get_filename_component(src_path TestVulkanLibplaceboCompletionProvider.cpp ABSOLUTE)
   set(test_sources "${src_path}" ${test_sources} CACHE STRING "" FORCE)
+  get_filename_component(src_path TestVulkanLibplaceboDmaBufImporter.cpp ABSOLUTE)
+  set(test_sources "${src_path}" ${test_sources} CACHE STRING "" FORCE)
 endif()
 
 
