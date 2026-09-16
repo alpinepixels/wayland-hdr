@@ -1,5 +1,7 @@
 #include "VulkanOffscreenTarget.h"
 
+#include "VulkanImageLayout.h"
+
 #include <utility>
 
 namespace KODI::RENDERING::VULKAN
@@ -7,42 +9,6 @@ namespace KODI::RENDERING::VULKAN
 
 namespace
 {
-struct BarrierIntent
-{
-  VkPipelineStageFlags srcStage;
-  VkAccessFlags srcAccess;
-  VkPipelineStageFlags dstStage;
-  VkAccessFlags dstAccess;
-};
-
-bool GetBarrierIntent(VkImageLayout oldLayout, VkImageLayout newLayout, BarrierIntent& intent)
-{
-  if (oldLayout == VK_IMAGE_LAYOUT_UNDEFINED &&
-      newLayout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)
-  {
-    intent = {VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0,
-              VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-              VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT};
-    return true;
-  }
-  if (oldLayout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL &&
-      newLayout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)
-  {
-    intent = {VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-              VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-              VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT};
-    return true;
-  }
-  if (oldLayout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL &&
-      newLayout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)
-  {
-    intent = {VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT,
-              VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-              VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT};
-    return true;
-  }
-  return false;
-}
 } // namespace
 
 VulkanOffscreenTarget::VulkanOffscreenTarget(
@@ -112,8 +78,8 @@ uint64_t VulkanOffscreenTarget::ImageGeneration() const noexcept
 bool VulkanOffscreenTarget::IsSupportedTransition(VkImageLayout oldLayout,
                                                   VkImageLayout newLayout) const noexcept
 {
-  BarrierIntent intent{};
-  return GetBarrierIntent(oldLayout, newLayout, intent);
+  VulkanImageLayoutBarrierIntent intent{};
+  return GetVulkanImageLayoutBarrierIntent(oldLayout, newLayout, intent);
 }
 
 VulkanOffscreenTransitionStatus VulkanOffscreenTarget::BeginTransition(
@@ -129,8 +95,8 @@ VulkanOffscreenTransitionStatus VulkanOffscreenTarget::BeginTransition(
     return VulkanOffscreenTransitionStatus::INVALID_TARGET;
 
   const VkImageLayout oldLayout = m_image->Layout();
-  BarrierIntent intent{};
-  if (!GetBarrierIntent(oldLayout, newLayout, intent))
+  VulkanImageLayoutBarrierIntent intent{};
+  if (!GetVulkanImageLayoutBarrierIntent(oldLayout, newLayout, intent))
     return VulkanOffscreenTransitionStatus::TRANSITION_NOT_SUPPORTED;
 
   VulkanCommandRecording recording;

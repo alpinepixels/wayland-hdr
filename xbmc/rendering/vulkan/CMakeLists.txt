@@ -2,7 +2,10 @@ set(SOURCES VulkanLifetime.cpp
             VulkanCompletionAuthority.cpp
             VulkanCommandPool.cpp
             VulkanOwnedImage.cpp
+            VulkanImageLayout.cpp
             VulkanOffscreenTarget.cpp
+            VulkanGuiTextureResource.cpp
+            VulkanGuiTextureUpload.cpp
             VulkanOffscreenDraw.cpp
             VulkanGraphicsPipeline.cpp
             VulkanLibplaceboBackend.cpp
@@ -13,7 +16,10 @@ set(HEADERS VulkanDevice.h
             VulkanCompletionAuthority.h
             VulkanCommandPool.h
             VulkanOwnedImage.h
+            VulkanImageLayout.h
             VulkanOffscreenTarget.h
+            VulkanGuiTextureResource.h
+            VulkanGuiTextureUpload.h
             VulkanOffscreenDraw.h
             VulkanGraphicsPipeline.h
             VulkanLibplaceboBackend.h
