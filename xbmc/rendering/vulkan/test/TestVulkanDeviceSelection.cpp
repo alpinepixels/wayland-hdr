@@ -17,7 +17,8 @@ namespace
 {
 VulkanPhysicalDeviceCandidate Candidate(uint64_t identity, uintptr_t handle)
 {
-  return {reinterpret_cast<VkPhysicalDevice>(handle), {identity}, true, true, "candidate", 1, 2};
+  return {reinterpret_cast<VkPhysicalDevice>(handle), VK_API_VERSION_1_3, {identity}, true, true,
+          "candidate", 1, 2};
 }
 
 TEST(VulkanDeviceSelection, ExpectedExactMatch)

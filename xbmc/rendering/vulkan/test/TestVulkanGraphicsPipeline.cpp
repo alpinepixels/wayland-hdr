@@ -120,7 +120,7 @@ VulkanDevice MakeDevice()
 {
   return VulkanDevice(reinterpret_cast<VkInstance>(0x11), reinterpret_cast<VkPhysicalDevice>(0x12),
                       Device, nullptr, 3, 3, Queue, Queue, Identity(),
-                      {VK_KHR_SWAPCHAIN_EXTENSION_NAME, VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME},
+                      {VK_KHR_SWAPCHAIN_EXTENSION_NAME},
                       UINT64_MAX, {BeginRendering, EndRendering});
 }
 
@@ -217,7 +217,7 @@ TEST_F(VulkanGraphicsPipelineTest, InvalidShaderCodeAndCapabilityRejectBeforeNat
   auto noDynamic = VulkanDevice(reinterpret_cast<VkInstance>(0x11), reinterpret_cast<VkPhysicalDevice>(0x12),
                                 Device, nullptr, 3, 3, Queue, Queue, Identity(),
                                 {VK_KHR_SWAPCHAIN_EXTENSION_NAME}, UINT64_MAX,
-                                {BeginRendering, EndRendering});
+                                {});
   result = CreateVulkanGraphicsPipeline(noDynamic, Request(), Api());
   EXPECT_EQ(result.status, VulkanGraphicsPipelineStatus::DYNAMIC_RENDERING_NOT_ENABLED);
   EXPECT_EQ(state.shaderCreateCalls, 0);

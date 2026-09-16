@@ -15,7 +15,6 @@ constexpr char Swapchain[] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
 constexpr char ExternalMemoryFd[] = VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME;
 constexpr char ExternalMemoryDmaBuf[] = VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME;
 constexpr char ImageDrmFormatModifier[] = VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME;
-constexpr char DynamicRendering[] = VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME;
 uint64_t NextGeneration()
 {
   static uint64_t generation{};
@@ -43,7 +42,8 @@ VulkanDevice::VulkanDevice(VkInstance instance, VkPhysicalDevice physicalDevice,
                            GraphicsExecutionContextIdentity identity,
                            std::vector<std::string> enabledExtensions,
                            uint64_t timelineSemaphoreMaxValueDifference,
-                           VulkanDynamicRenderingCommands dynamicRenderingCommands) noexcept
+                           VulkanDynamicRenderingCommands dynamicRenderingCommands,
+                           uint32_t apiVersion) noexcept
   : m_instance(instance),
     m_physicalDevice(physicalDevice),
     m_device(device),
@@ -59,6 +59,7 @@ VulkanDevice::VulkanDevice(VkInstance instance, VkPhysicalDevice physicalDevice,
                                                          {{presentFamily, 0}, presentQueue}})),
     m_enabledExtensions(std::move(enabledExtensions)),
     m_timelineSemaphoreMaxValueDifference(timelineSemaphoreMaxValueDifference),
+    m_apiVersion(apiVersion),
     m_dynamicRenderingCommands(dynamicRenderingCommands)
 {
   if (m_enabledExtensions.empty())
@@ -71,8 +72,7 @@ VulkanDevice::VulkanDevice(VkInstance instance, VkPhysicalDevice physicalDevice,
       std::find(m_enabledExtensions.begin(), m_enabledExtensions.end(), ImageDrmFormatModifier) !=
           m_enabledExtensions.end();
   m_capabilities.dynamicRendering = m_dynamicRenderingCommands.IsValid() &&
-                                    std::find(m_enabledExtensions.begin(), m_enabledExtensions.end(),
-                                              DynamicRendering) != m_enabledExtensions.end();
+                                    m_apiVersion >= VK_API_VERSION_1_3;
 }
 
 VulkanDevice::~VulkanDevice()
@@ -167,6 +167,11 @@ VulkanDeviceResult CreateVulkanDevice(const VulkanDeviceNativeApi& api,
     result.status = VulkanDeviceStatus::INVALID_PHYSICAL_DEVICE_INPUT;
     return result;
   }
+  if (selected.apiVersion < VK_API_VERSION_1_3)
+  {
+    result.status = VulkanDeviceStatus::PHYSICAL_DEVICE_API_VERSION_UNSUPPORTED;
+    return result;
+  }
   if (!HasExtension(api.enumerateExtensions, selected.handle, Swapchain))
   {
     result.status = VulkanDeviceStatus::REQUIRED_DEVICE_EXTENSION_MISSING;
@@ -179,13 +184,7 @@ VulkanDeviceResult CreateVulkanDevice(const VulkanDeviceNativeApi& api,
                                                     ExternalMemoryDmaBuf);
   const bool hasImageDrmFormatModifier = HasExtension(
       api.enumerateExtensions, selected.handle, ImageDrmFormatModifier);
-  if (!HasExtension(api.enumerateExtensions, selected.handle, DynamicRendering))
-  {
-    result.status = VulkanDeviceStatus::DYNAMIC_RENDERING_EXTENSION_MISSING;
-    return result;
-  }
   std::vector<std::string> enabledExtensions{Swapchain};
-  enabledExtensions.emplace_back(DynamicRendering);
   if (hasExternalMemoryFd && hasExternalMemoryDmaBuf && hasImageDrmFormatModifier)
   {
     enabledExtensions.emplace_back(ExternalMemoryFd);
@@ -213,9 +212,9 @@ VulkanDeviceResult CreateVulkanDevice(const VulkanDeviceNativeApi& api,
 
   VkPhysicalDeviceVulkan12Features supported12{};
   supported12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
-  VkPhysicalDeviceDynamicRenderingFeatures supportedDynamic{};
-  supportedDynamic.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES;
-  supported12.pNext = &supportedDynamic;
+  VkPhysicalDeviceVulkan13Features supported13{};
+  supported13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+  supported12.pNext = &supported13;
   VkPhysicalDeviceFeatures2 supported{};
   supported.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
   supported.pNext = &supported12;
@@ -225,7 +224,7 @@ VulkanDeviceResult CreateVulkanDevice(const VulkanDeviceNativeApi& api,
     result.status = VulkanDeviceStatus::REQUIRED_DEVICE_FEATURE_MISSING;
     return result;
   }
-  if (!supportedDynamic.dynamicRendering)
+  if (!supported13.dynamicRendering)
   {
     result.status = VulkanDeviceStatus::DYNAMIC_RENDERING_FEATURE_MISSING;
     return result;
@@ -240,10 +239,10 @@ VulkanDeviceResult CreateVulkanDevice(const VulkanDeviceNativeApi& api,
   enabled12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
   enabled12.hostQueryReset = VK_TRUE;
   enabled12.timelineSemaphore = VK_TRUE;
-  VkPhysicalDeviceDynamicRenderingFeatures enabledDynamic{};
-  enabledDynamic.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES;
-  enabledDynamic.dynamicRendering = VK_TRUE;
-  enabled12.pNext = &enabledDynamic;
+  VkPhysicalDeviceVulkan13Features enabled13{};
+  enabled13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+  enabled13.dynamicRendering = VK_TRUE;
+  enabled12.pNext = &enabled13;
   VkPhysicalDeviceFeatures2 enabled{};
   enabled.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
   enabled.pNext = &enabled12;
@@ -288,10 +287,10 @@ VulkanDeviceResult CreateVulkanDevice(const VulkanDeviceNativeApi& api,
     return result;
   }
   VulkanDynamicRenderingCommands dynamicRenderingCommands;
-  dynamicRenderingCommands.beginRendering = reinterpret_cast<PFN_vkCmdBeginRenderingKHR>(
-      api.getDeviceProcAddr(device, "vkCmdBeginRenderingKHR"));
-  dynamicRenderingCommands.endRendering = reinterpret_cast<PFN_vkCmdEndRenderingKHR>(
-      api.getDeviceProcAddr(device, "vkCmdEndRenderingKHR"));
+  dynamicRenderingCommands.beginRendering = reinterpret_cast<PFN_vkCmdBeginRendering>(
+      api.getDeviceProcAddr(device, "vkCmdBeginRendering"));
+  dynamicRenderingCommands.endRendering = reinterpret_cast<PFN_vkCmdEndRendering>(
+      api.getDeviceProcAddr(device, "vkCmdEndRendering"));
   if (!dynamicRenderingCommands.IsValid())
   {
     api.destroyDevice(device, nullptr);
@@ -304,7 +303,7 @@ VulkanDeviceResult CreateVulkanDevice(const VulkanDeviceNativeApi& api,
                                                  queues.presentFamily, graphicsQueue, presentQueue,
                                                  identity, std::move(enabledExtensions),
                                                  timelineProperties.maxTimelineSemaphoreValueDifference,
-                                                 dynamicRenderingCommands);
+                                                 dynamicRenderingCommands, selected.apiVersion);
   result.status = queues.status == VulkanQueueSelectionStatus::SUCCESS_COMBINED_GRAPHICS_PRESENT
                       ? VulkanDeviceStatus::SUCCESS_COMBINED_GRAPHICS_PRESENT
                       : VulkanDeviceStatus::SUCCESS_SPLIT_GRAPHICS_PRESENT;

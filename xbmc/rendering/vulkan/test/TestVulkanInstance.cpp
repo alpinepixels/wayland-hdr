@@ -17,11 +17,12 @@ namespace
 constexpr char WaylandSurfaceExtensionName[] = "VK_KHR_wayland_surface";
 int g_destroyCount{};
 bool g_waylandExtension{};
+uint32_t g_loaderVersion{VK_API_VERSION_1_3};
 VkPhysicalDevice g_device = reinterpret_cast<VkPhysicalDevice>(0x42);
 
 VKAPI_ATTR VkResult VKAPI_CALL FakeEnumerateInstanceVersion(uint32_t* version)
 {
-  *version = VK_MAKE_API_VERSION(0, 1, 3, 0);
+  *version = g_loaderVersion;
   return VK_SUCCESS;
 }
 
@@ -118,6 +119,7 @@ protected:
   {
     g_destroyCount = 0;
     g_waylandExtension = true;
+    g_loaderVersion = VK_API_VERSION_1_3;
   }
 };
 
@@ -126,7 +128,7 @@ TEST_F(VulkanInstanceTest, RequiredExtensionsAndRenderIdentityAreProven)
   const auto result = CreateVulkanBackendFoundation(FakeApi(), std::nullopt);
   ASSERT_TRUE(result.instance);
   EXPECT_EQ(result.status, VulkanInstanceStatus::SUCCESS);
-  EXPECT_EQ(result.apiVersion, VK_MAKE_API_VERSION(0, 1, 2, 0));
+  EXPECT_EQ(result.apiVersion, VK_API_VERSION_1_3);
   ASSERT_TRUE(result.deviceSelection.Succeeded());
   EXPECT_EQ(result.deviceSelection.selected->canonicalIdentity,
             GraphicsPhysicalDeviceIdentity::FromDrmDeviceNumbers(226, 128));
@@ -139,6 +141,22 @@ TEST_F(VulkanInstanceTest, MissingWaylandExtensionFailsBeforeCreation)
   EXPECT_EQ(result.status, VulkanInstanceStatus::INSTANCE_EXTENSION_MISSING);
   EXPECT_FALSE(result.instance);
   EXPECT_EQ(g_destroyCount, 0);
+}
+
+TEST_F(VulkanInstanceTest, LoaderVulkan12FailsClosed)
+{
+  g_loaderVersion = VK_API_VERSION_1_2;
+  const auto result = CreateVulkanBackendFoundation(FakeApi(), std::nullopt);
+  EXPECT_EQ(result.status, VulkanInstanceStatus::API_VERSION_UNSUPPORTED);
+  EXPECT_FALSE(result.instance);
+}
+
+TEST_F(VulkanInstanceTest, LoaderVulkan14IsAccepted)
+{
+  g_loaderVersion = VK_MAKE_API_VERSION(0, 1, 4, 0);
+  const auto result = CreateVulkanBackendFoundation(FakeApi(), std::nullopt);
+  EXPECT_EQ(result.status, VulkanInstanceStatus::SUCCESS);
+  EXPECT_EQ(result.apiVersion, VK_API_VERSION_1_3);
 }
 
 TEST_F(VulkanInstanceTest, InstanceOwnershipIsMoveOnlyAndDestroyedOnce)

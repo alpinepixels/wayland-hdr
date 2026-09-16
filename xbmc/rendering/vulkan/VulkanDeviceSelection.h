@@ -30,6 +30,7 @@ enum class VulkanDeviceSelectionStatus
 struct VulkanPhysicalDeviceCandidate
 {
   VkPhysicalDevice handle{};
+  uint32_t apiVersion{};
   GraphicsPhysicalDeviceIdentity canonicalIdentity{};
   bool drmExtensionAdvertised{};
   bool hasRender{};

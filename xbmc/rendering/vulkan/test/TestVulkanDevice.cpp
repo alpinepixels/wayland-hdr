@@ -22,13 +22,13 @@ bool g_swapchain{true};
 bool g_externalMemoryFd{};
 bool g_externalMemoryDmaBuf{};
 bool g_imageDrmModifier{};
-bool g_dynamicRenderingExtension{true};
 bool g_dynamicRenderingFeature{true};
 bool g_reverseExtensions{};
 uint64_t g_timelineLimit{UINT64_MAX};
 bool g_features{true};
 bool g_split{};
-VkPhysicalDeviceDynamicRenderingFeatures g_enabledDynamic{};
+uint32_t g_selectedApiVersion{VK_API_VERSION_1_3};
+VkPhysicalDeviceVulkan13Features g_enabledDynamic{};
 
 VKAPI_ATTR void VKAPI_CALL GetQueues(VkPhysicalDevice, uint32_t* count, VkQueueFamilyProperties* props)
 {
@@ -54,7 +54,7 @@ VKAPI_ATTR VkResult VKAPI_CALL Extensions(VkPhysicalDevice, const char*, uint32_
   {
     *count = (g_swapchain ? 1U : 0U) + (g_externalMemoryFd ? 1U : 0U) +
              (g_externalMemoryDmaBuf ? 1U : 0U) + (g_imageDrmModifier ? 1U : 0U) +
-             (g_dynamicRenderingExtension ? 1U : 0U);
+             0U;
     return VK_SUCCESS;
   }
   uint32_t index = 0;
@@ -68,7 +68,6 @@ VKAPI_ATTR VkResult VKAPI_CALL Extensions(VkPhysicalDevice, const char*, uint32_
     add(g_externalMemoryFd, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
     add(g_externalMemoryDmaBuf, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
     add(g_imageDrmModifier, VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME);
-    add(g_dynamicRenderingExtension, VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME);
   }
   else
   {
@@ -76,7 +75,6 @@ VKAPI_ATTR VkResult VKAPI_CALL Extensions(VkPhysicalDevice, const char*, uint32_
     add(g_externalMemoryDmaBuf, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
     add(g_externalMemoryFd, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
     add(g_swapchain, VK_KHR_SWAPCHAIN_EXTENSION_NAME);
-    add(g_dynamicRenderingExtension, VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME);
   }
   *count = index;
   return VK_SUCCESS;
@@ -86,7 +84,7 @@ VKAPI_ATTR void VKAPI_CALL Features(VkPhysicalDevice, VkPhysicalDeviceFeatures2*
   auto* v12 = reinterpret_cast<VkPhysicalDeviceVulkan12Features*>(features->pNext);
   v12->hostQueryReset = g_features;
   v12->timelineSemaphore = g_features;
-  auto* dynamic = reinterpret_cast<VkPhysicalDeviceDynamicRenderingFeatures*>(v12->pNext);
+  auto* dynamic = reinterpret_cast<VkPhysicalDeviceVulkan13Features*>(v12->pNext);
   dynamic->dynamicRendering = g_dynamicRenderingFeature;
 }
 VKAPI_ATTR void VKAPI_CALL Properties(VkPhysicalDevice, VkPhysicalDeviceProperties2* properties)
@@ -101,7 +99,7 @@ VKAPI_ATTR VkResult VKAPI_CALL Create(VkPhysicalDevice, const VkDeviceCreateInfo
   g_queueInfoCount = info->queueCreateInfoCount;
   const auto* enabledFeatures = static_cast<const VkPhysicalDeviceFeatures2*>(info->pNext);
   const auto* enabled12 = static_cast<const VkPhysicalDeviceVulkan12Features*>(enabledFeatures->pNext);
-  g_enabledDynamic = *reinterpret_cast<const VkPhysicalDeviceDynamicRenderingFeatures*>(enabled12->pNext);
+  g_enabledDynamic = *reinterpret_cast<const VkPhysicalDeviceVulkan13Features*>(enabled12->pNext);
   *device = g_device;
   return VK_SUCCESS;
 }
@@ -114,9 +112,9 @@ VKAPI_ATTR void VKAPI_CALL BeginRendering(VkCommandBuffer, const VkRenderingInfo
 VKAPI_ATTR void VKAPI_CALL EndRendering(VkCommandBuffer) {}
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL GetDeviceProcAddr(VkDevice, const char* name)
 {
-  if (std::strcmp(name, "vkCmdBeginRenderingKHR") == 0)
+  if (std::strcmp(name, "vkCmdBeginRendering") == 0)
     return reinterpret_cast<PFN_vkVoidFunction>(BeginRendering);
-  if (std::strcmp(name, "vkCmdEndRenderingKHR") == 0)
+  if (std::strcmp(name, "vkCmdEndRendering") == 0)
     return reinterpret_cast<PFN_vkVoidFunction>(EndRendering);
   return nullptr;
 }
@@ -128,7 +126,8 @@ VulkanDeviceNativeApi Api()
 }
 VulkanPhysicalDeviceCandidate Selected()
 {
-  return {g_physical, GraphicsPhysicalDeviceIdentity{7}, true, true, "selected", 1, 2};
+  return {g_physical, g_selectedApiVersion, GraphicsPhysicalDeviceIdentity{7}, true, true,
+          "selected", 1, 2};
 }
 GraphicsExecutionContextIdentity Identity()
 {
@@ -145,12 +144,12 @@ protected:
     g_externalMemoryFd = false;
     g_externalMemoryDmaBuf = false;
     g_imageDrmModifier = false;
-    g_dynamicRenderingExtension = true;
     g_dynamicRenderingFeature = true;
     g_reverseExtensions = false;
     g_timelineLimit = UINT64_MAX;
     g_features = true;
     g_split = false;
+    g_selectedApiVersion = VK_API_VERSION_1_3;
     g_enabledDynamic = {};
     g_queue = reinterpret_cast<VkQueue>(0x33);
   }
@@ -177,6 +176,29 @@ TEST_F(VulkanDeviceTest, MissingSwapchainFailsBeforeDeviceCreation)
   EXPECT_FALSE(result.device);
 }
 
+TEST_F(VulkanDeviceTest, PhysicalDeviceVulkan12FailsClosed)
+{
+  g_selectedApiVersion = VK_API_VERSION_1_2;
+  const auto result = CreateVulkanDevice(Api(), Selected(), reinterpret_cast<wl_display*>(0x44), Identity(),
+                                         reinterpret_cast<VkInstance>(0x55));
+  EXPECT_EQ(result.status, VulkanDeviceStatus::PHYSICAL_DEVICE_API_VERSION_UNSUPPORTED);
+  EXPECT_FALSE(result.device);
+}
+
+TEST_F(VulkanDeviceTest, ApiVersionIsRetainedExactly)
+{
+  g_selectedApiVersion = VK_API_VERSION_1_3;
+  auto result = CreateVulkanDevice(Api(), Selected(), reinterpret_cast<wl_display*>(0x44), Identity(),
+                                   reinterpret_cast<VkInstance>(0x55));
+  ASSERT_TRUE(result.device);
+  EXPECT_EQ(result.device->ApiVersion(), VK_API_VERSION_1_3);
+  g_selectedApiVersion = VK_MAKE_API_VERSION(0, 1, 4, 0);
+  auto newer = CreateVulkanDevice(Api(), Selected(), reinterpret_cast<wl_display*>(0x44), Identity(),
+                                  reinterpret_cast<VkInstance>(0x55));
+  ASSERT_TRUE(newer.device);
+  EXPECT_EQ(newer.device->ApiVersion(), VK_MAKE_API_VERSION(0, 1, 4, 0));
+}
+
 TEST_F(VulkanDeviceTest, SplitCreatesTwoDistinctQueueInfos)
 {
   g_split = true;
@@ -198,31 +220,28 @@ TEST_F(VulkanDeviceTest, MissingLibplaceboFeatureFailsBeforeDeviceCreation)
   EXPECT_FALSE(result.device);
 }
 
-TEST_F(VulkanDeviceTest, DynamicRenderingExtensionIsRequired)
+TEST_F(VulkanDeviceTest, DynamicRenderingExtensionIsNotRequired)
 {
-  g_dynamicRenderingExtension = false;
+  // Core Vulkan 1.3 dynamic rendering does not require the KHR extension.
   const auto result = CreateVulkanDevice(Api(), Selected(), reinterpret_cast<wl_display*>(0x44), Identity(),
                                          reinterpret_cast<VkInstance>(0x55));
-  EXPECT_EQ(result.status, VulkanDeviceStatus::DYNAMIC_RENDERING_EXTENSION_MISSING);
-  EXPECT_FALSE(result.device);
+  EXPECT_TRUE(result.device);
 }
 
 TEST_F(VulkanDeviceTest, DynamicRenderingFeatureIsRequired)
 {
-  g_dynamicRenderingExtension = true;
   g_dynamicRenderingFeature = true;
   g_features = true;
   const auto result = CreateVulkanDevice(Api(), Selected(), reinterpret_cast<wl_display*>(0x44), Identity(),
                                          reinterpret_cast<VkInstance>(0x55));
   ASSERT_TRUE(result.device);
   EXPECT_TRUE(result.device->Capabilities().DynamicRenderingEnabled());
-  EXPECT_EQ(g_enabledDynamic.sType, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES);
+  EXPECT_EQ(g_enabledDynamic.sType, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES);
   EXPECT_EQ(g_enabledDynamic.dynamicRendering, VK_TRUE);
 }
 
 TEST_F(VulkanDeviceTest, DynamicRenderingFeatureFalseFailsClosed)
 {
-  g_dynamicRenderingExtension = true;
   g_dynamicRenderingFeature = false;
   g_features = true;
   // The mock uses this flag for the dynamic-rendering feature independently
@@ -239,9 +258,8 @@ TEST_F(VulkanDeviceTest, BaselineOnlyDeviceSucceedsWithoutDirectDmaBuf)
                                    reinterpret_cast<VkInstance>(0x55));
   ASSERT_TRUE(result.device);
   EXPECT_FALSE(result.device->Capabilities().DirectDmaBufImportCapable());
-  ASSERT_EQ(result.device->EnabledDeviceExtensions().size(), 2U);
+  ASSERT_EQ(result.device->EnabledDeviceExtensions().size(), 1U);
   EXPECT_EQ(result.device->EnabledDeviceExtensions()[0], VK_KHR_SWAPCHAIN_EXTENSION_NAME);
-  EXPECT_EQ(result.device->EnabledDeviceExtensions()[1], VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME);
 }
 
 TEST_F(VulkanDeviceTest, TimelinePropertySnapshotIsRetained)
@@ -278,10 +296,10 @@ TEST_F(VulkanDeviceTest, CompleteExternalGroupIsEnabled)
                                    reinterpret_cast<VkInstance>(0x55));
   ASSERT_TRUE(result.device);
   EXPECT_TRUE(result.device->Capabilities().DirectDmaBufImportCapable());
-  ASSERT_EQ(result.device->EnabledDeviceExtensions().size(), 5U);
-  EXPECT_EQ(result.device->EnabledDeviceExtensions()[2], VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
-  EXPECT_EQ(result.device->EnabledDeviceExtensions()[3], VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
-  EXPECT_EQ(result.device->EnabledDeviceExtensions()[4], VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME);
+  ASSERT_EQ(result.device->EnabledDeviceExtensions().size(), 4U);
+  EXPECT_EQ(result.device->EnabledDeviceExtensions()[1], VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
+  EXPECT_EQ(result.device->EnabledDeviceExtensions()[2], VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
+  EXPECT_EQ(result.device->EnabledDeviceExtensions()[3], VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME);
 }
 
 TEST_F(VulkanDeviceTest, PartialExternalGroupsDoNotClaimCapability)
@@ -292,7 +310,7 @@ TEST_F(VulkanDeviceTest, PartialExternalGroupsDoNotClaimCapability)
                                    reinterpret_cast<VkInstance>(0x55));
   ASSERT_TRUE(result.device);
   EXPECT_FALSE(result.device->Capabilities().DirectDmaBufImportCapable());
-  EXPECT_EQ(result.device->EnabledDeviceExtensions().size(), 2U);
+  EXPECT_EQ(result.device->EnabledDeviceExtensions().size(), 1U);
 }
 
 TEST_F(VulkanDeviceTest, OnlyExternalMemoryFdDoesNotClaimCapability)
@@ -302,9 +320,8 @@ TEST_F(VulkanDeviceTest, OnlyExternalMemoryFdDoesNotClaimCapability)
                                    reinterpret_cast<VkInstance>(0x55));
   ASSERT_TRUE(result.device);
   EXPECT_FALSE(result.device->Capabilities().DirectDmaBufImportCapable());
-  ASSERT_EQ(result.device->EnabledDeviceExtensions().size(), 2U);
+  ASSERT_EQ(result.device->EnabledDeviceExtensions().size(), 1U);
   EXPECT_EQ(result.device->EnabledDeviceExtensions()[0], VK_KHR_SWAPCHAIN_EXTENSION_NAME);
-  EXPECT_EQ(result.device->EnabledDeviceExtensions()[1], VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME);
 }
 
 TEST_F(VulkanDeviceTest, FdPlusDmaBufWithoutModifierDoesNotClaimCapability)
@@ -315,9 +332,8 @@ TEST_F(VulkanDeviceTest, FdPlusDmaBufWithoutModifierDoesNotClaimCapability)
                                    reinterpret_cast<VkInstance>(0x55));
   ASSERT_TRUE(result.device);
   EXPECT_FALSE(result.device->Capabilities().DirectDmaBufImportCapable());
-  ASSERT_EQ(result.device->EnabledDeviceExtensions().size(), 2U);
+  ASSERT_EQ(result.device->EnabledDeviceExtensions().size(), 1U);
   EXPECT_EQ(result.device->EnabledDeviceExtensions()[0], VK_KHR_SWAPCHAIN_EXTENSION_NAME);
-  EXPECT_EQ(result.device->EnabledDeviceExtensions()[1], VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME);
 }
 
 TEST_F(VulkanDeviceTest, ModifierWithoutCompleteFdPathDoesNotClaimCapability)
@@ -327,9 +343,8 @@ TEST_F(VulkanDeviceTest, ModifierWithoutCompleteFdPathDoesNotClaimCapability)
                                    reinterpret_cast<VkInstance>(0x55));
   ASSERT_TRUE(result.device);
   EXPECT_FALSE(result.device->Capabilities().DirectDmaBufImportCapable());
-  ASSERT_EQ(result.device->EnabledDeviceExtensions().size(), 2U);
+  ASSERT_EQ(result.device->EnabledDeviceExtensions().size(), 1U);
   EXPECT_EQ(result.device->EnabledDeviceExtensions()[0], VK_KHR_SWAPCHAIN_EXTENSION_NAME);
-  EXPECT_EQ(result.device->EnabledDeviceExtensions()[1], VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME);
 }
 
 TEST_F(VulkanDeviceTest, ExtensionSnapshotOrderIsDeterministic)
@@ -342,12 +357,11 @@ TEST_F(VulkanDeviceTest, ExtensionSnapshotOrderIsDeterministic)
                                    reinterpret_cast<VkInstance>(0x55));
   ASSERT_TRUE(result.device);
   const auto& extensions = result.device->EnabledDeviceExtensions();
-  ASSERT_EQ(extensions.size(), 5U);
+  ASSERT_EQ(extensions.size(), 4U);
   EXPECT_EQ(extensions[0], VK_KHR_SWAPCHAIN_EXTENSION_NAME);
-  EXPECT_EQ(extensions[1], VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME);
-  EXPECT_EQ(extensions[2], VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
-  EXPECT_EQ(extensions[3], VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
-  EXPECT_EQ(extensions[4], VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME);
+  EXPECT_EQ(extensions[1], VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
+  EXPECT_EQ(extensions[2], VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
+  EXPECT_EQ(extensions[3], VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME);
 }
 
 TEST_F(VulkanDeviceTest, MovePreservesCapabilityAndExtensionSnapshot)

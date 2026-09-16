@@ -8,12 +8,16 @@ namespace KODI::RENDERING::VULKAN
 namespace
 {
 bool ValidFeatures(const VkPhysicalDeviceFeatures2& features,
-                   const VkPhysicalDeviceVulkan12Features& features12)
+                   const VkPhysicalDeviceVulkan12Features& features12,
+                   const VkPhysicalDeviceVulkan13Features& features13)
 {
   return features.sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 &&
          features.pNext == &features12 &&
          features12.sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES &&
-         features12.hostQueryReset == VK_TRUE && features12.timelineSemaphore == VK_TRUE;
+         features12.hostQueryReset == VK_TRUE && features12.timelineSemaphore == VK_TRUE &&
+         features12.pNext == &features13 &&
+         features13.sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES &&
+         features13.dynamicRendering == VK_TRUE;
 }
 } // namespace
 
@@ -77,6 +81,10 @@ bool VulkanLibplaceboBackend::Initialize()
   features12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
   features12.hostQueryReset = VK_TRUE;
   features12.timelineSemaphore = VK_TRUE;
+  VkPhysicalDeviceVulkan13Features features13{};
+  features13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+  features13.dynamicRendering = VK_TRUE;
+  features12.pNext = &features13;
   VkPhysicalDeviceFeatures2 features{};
   features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
   features.pNext = &features12;
@@ -106,7 +114,7 @@ bool VulkanLibplaceboBackend::Initialize()
   if (params.instance == VK_NULL_HANDLE || params.phys_device == VK_NULL_HANDLE ||
       params.device == VK_NULL_HANDLE || params.extensions == nullptr ||
       params.num_extensions <= 0 || params.queue_graphics.count != 1 ||
-      !ValidFeatures(features, features12) || params.lock_queue == nullptr ||
+      !ValidFeatures(features, features12, features13) || params.lock_queue == nullptr ||
       params.unlock_queue == nullptr || params.queue_ctx == nullptr)
   {
     m_initializationStatus = VulkanLibplaceboBackendStatus::IMPORT_PARAMETER_CONTRACT_INVALID;

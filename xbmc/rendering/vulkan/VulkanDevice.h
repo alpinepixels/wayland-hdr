@@ -26,6 +26,7 @@ enum class VulkanDeviceStatus
   INVALID_PHYSICAL_DEVICE_INPUT,
   NO_GRAPHICS_QUEUE,
   NO_WAYLAND_PRESENT_QUEUE,
+  PHYSICAL_DEVICE_API_VERSION_UNSUPPORTED,
   REQUIRED_DEVICE_EXTENSION_MISSING,
   REQUIRED_DEVICE_FEATURE_MISSING,
   DYNAMIC_RENDERING_EXTENSION_MISSING,
@@ -49,8 +50,8 @@ struct VulkanDeviceCapabilitySnapshot
 
 struct VulkanDynamicRenderingCommands
 {
-  PFN_vkCmdBeginRenderingKHR beginRendering{nullptr};
-  PFN_vkCmdEndRenderingKHR endRendering{nullptr};
+  PFN_vkCmdBeginRendering beginRendering{nullptr};
+  PFN_vkCmdEndRendering endRendering{nullptr};
 
   [[nodiscard]] bool IsValid() const noexcept
   {
@@ -88,7 +89,8 @@ public:
                GraphicsExecutionContextIdentity identity,
                std::vector<std::string> enabledExtensions = {},
                uint64_t timelineSemaphoreMaxValueDifference = UINT64_MAX,
-               VulkanDynamicRenderingCommands dynamicRenderingCommands = {}) noexcept;
+               VulkanDynamicRenderingCommands dynamicRenderingCommands = {},
+               uint32_t apiVersion = VK_API_VERSION_1_3) noexcept;
   ~VulkanDevice();
   VulkanDevice(const VulkanDevice&) = delete;
   VulkanDevice& operator=(const VulkanDevice&) = delete;
@@ -144,7 +146,7 @@ private:
   std::vector<std::string> m_enabledExtensions;
   VulkanDeviceCapabilitySnapshot m_capabilities;
   uint64_t m_timelineSemaphoreMaxValueDifference{UINT64_MAX};
-  uint32_t m_apiVersion{VK_API_VERSION_1_2};
+  uint32_t m_apiVersion{VK_API_VERSION_1_3};
   VulkanDynamicRenderingCommands m_dynamicRenderingCommands;
 };
 

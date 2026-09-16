@@ -24,6 +24,7 @@ struct FakeState
   pl_gpu_t gpu{};
   VkPhysicalDeviceFeatures2 features{};
   VkPhysicalDeviceVulkan12Features features12{};
+  VkPhysicalDeviceVulkan13Features features13{};
   pl_vulkan_queue graphics{};
   pl_vulkan_queue compute{};
   pl_vulkan_queue transfer{};
