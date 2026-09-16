@@ -6,6 +6,7 @@ set(SOURCES TestGUIControlFactory.cpp
             TestGUILabel.cpp
             TestGUITextLayout.cpp
             TestGUIWindowOnAction.cpp
+            TestGUITextureDrawItem.cpp
             TestSkinMapManager.cpp)
 
 core_add_test_library(guilib_test)

@@ -40,9 +40,11 @@ protected:
   void Begin(KODI::UTILS::COLOR::Color color) override;
   void Draw(float *x, float *y, float *z, const CRect &texture, const CRect &diffuse, int orientation) override;
   void End() override;
+  void ConsumeDrawItem(const GUITextureDrawItem& item) override;
 
 private:
   CGUITextureGL(const CGUITextureGL& texture) = default;
+  void BeginForItem(KODI::UTILS::COLOR::Color color, GUITextureBlendPolicy blendPolicy);
 
   std::array<GLubyte, 4> m_col;
 
@@ -57,4 +59,3 @@ private:
   std::vector<GLushort> m_idx;
   CRenderSystemGL *m_renderSystem;
 };
-

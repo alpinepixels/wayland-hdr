@@ -46,6 +46,23 @@ CGUITextureGL* CGUITextureGL::Clone() const
 void CGUITextureGL::Begin(KODI::UTILS::COLOR::Color color)
 {
   CTexture* texture = m_texture.m_textures[m_currentFrame].get();
+  const bool hasAlpha = texture->HasAlpha() ||
+                        KODI::UTILS::GL::GetChannelFromARGB(
+                            KODI::UTILS::GL::ColorChannel::A, color) < 255 ||
+                        (m_diffuse.size() && m_diffuse.m_textures[0]->HasAlpha());
+  const auto* winSystem = CServiceBroker::GetWinSystem();
+  const auto policy = !hasAlpha
+                          ? GUITextureBlendPolicy::OPAQUE
+                          : (winSystem && winSystem->IsHdrComposite()
+                                 ? GUITextureBlendPolicy::HDR_SOURCE_OVER
+                                 : GUITextureBlendPolicy::ACCUMULATOR_SOURCE_OVER);
+  BeginForItem(color, policy);
+}
+
+void CGUITextureGL::BeginForItem(KODI::UTILS::COLOR::Color color,
+                                 GUITextureBlendPolicy blendPolicy)
+{
+  CTexture* texture = m_texture.m_textures[m_currentFrame].get();
   texture->LoadToGPU();
   if (m_diffuse.size())
     m_diffuse.m_textures[0]->LoadToGPU();
@@ -58,7 +75,7 @@ void CGUITextureGL::Begin(KODI::UTILS::COLOR::Color color)
   m_col[2] = KODI::UTILS::GL::GetChannelFromARGB(KODI::UTILS::GL::ColorChannel::B, color);
   m_col[3] = KODI::UTILS::GL::GetChannelFromARGB(KODI::UTILS::GL::ColorChannel::A, color);
 
-  bool hasAlpha = m_texture.m_textures[m_currentFrame]->HasAlpha() || m_col[3] < 255;
+  bool hasAlpha = blendPolicy != GUITextureBlendPolicy::OPAQUE;
 
   if (m_diffuse.size())
   {
@@ -93,8 +110,7 @@ void CGUITextureGL::Begin(KODI::UTILS::COLOR::Color color)
     // composite FBO, use the compensated alpha path so the final PQ compositor
     // does not apply full SDR coverage a second time. SDR keeps the existing
     // accumulator alpha behaviour.
-    const auto* winSystem = CServiceBroker::GetWinSystem();
-    if (winSystem && winSystem->IsHdrComposite())
+    if (blendPolicy == GUITextureBlendPolicy::HDR_SOURCE_OVER)
       glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA,
                           GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     else
@@ -175,6 +191,29 @@ void CGUITextureGL::End()
   glEnable(GL_BLEND);
 
   m_renderSystem->DisableShader();
+}
+
+void CGUITextureGL::ConsumeDrawItem(const GUITextureDrawItem& item)
+{
+  BeginForItem(item.color, item.blendPolicy);
+  for (const auto& quad : item.quads)
+  {
+    for (const auto& vertex : quad.vertices)
+    {
+      PackedVertex packed{vertex.x, vertex.y, vertex.z, vertex.u, vertex.v,
+                          vertex.diffuseU, vertex.diffuseV};
+      m_packedVertices.push_back(packed);
+    }
+
+    const size_t i = m_packedVertices.size() - 4;
+    m_idx.push_back(i + 0);
+    m_idx.push_back(i + 1);
+    m_idx.push_back(i + 2);
+    m_idx.push_back(i + 2);
+    m_idx.push_back(i + 3);
+    m_idx.push_back(i + 0);
+  }
+  End();
 }
 
 void CGUITextureGL::Draw(float *x, float *y, float *z, const CRect &texture, const CRect &diffuse, int orientation)

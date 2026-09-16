@@ -15,8 +15,48 @@
 #include "utils/ColorUtils.h"
 #include "utils/Geometry.h"
 
+#include <array>
 #include <functional>
 #include <optional>
+#include <vector>
+
+enum class GUITextureBlendPolicy
+{
+  OPAQUE,
+  ACCUMULATOR_SOURCE_OVER,
+  HDR_SOURCE_OVER,
+};
+
+struct GUITextureDrawVertex
+{
+  float x{0.0f};
+  float y{0.0f};
+  float z{0.0f};
+  float u{0.0f};
+  float v{0.0f};
+  float diffuseU{0.0f};
+  float diffuseV{0.0f};
+};
+
+struct GUITextureDrawQuad
+{
+  std::array<GUITextureDrawVertex, 4> vertices{};
+  CRect textureRect;
+  CRect diffuseRect;
+  int orientation{0};
+};
+
+struct GUITextureDrawItem
+{
+  std::vector<GUITextureDrawQuad> quads;
+  CTexture* texture{nullptr};
+  CTexture* diffuse{nullptr};
+  KODI::UTILS::COLOR::Color color{0xffffffff};
+  float depth{0.0f};
+  CRect clip;
+  bool hasClip{false};
+  GUITextureBlendPolicy blendPolicy{GUITextureBlendPolicy::OPAQUE};
+};
 
 class CTextureInfo
 {
@@ -160,6 +200,7 @@ protected:
                     const CRect& diffuse,
                     int orientation) = 0;
   virtual void End() = 0;
+  virtual void ConsumeDrawItem(const GUITextureDrawItem& item);
 
   bool m_visible;
   KODI::UTILS::COLOR::Color m_diffuseColor;
@@ -205,6 +246,8 @@ protected:
 
   CTextureArray m_diffuse;
   CTextureArray m_texture;
+
+  GUITextureDrawItem* m_drawItem{nullptr};
 
 private:
   static CreateGUITextureFunc m_createGUITextureFunc;

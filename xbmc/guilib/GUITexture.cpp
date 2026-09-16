@@ -230,8 +230,22 @@ void CGUITexture::Render(int32_t depthOffset, int32_t overrideDepth)
       return;
   }
 
-  // setup our renderer
-  Begin(color);
+  GUITextureDrawItem item;
+  item.texture = m_texture.m_textures[m_currentFrame].get();
+  item.diffuse = m_diffuse.size() ? m_diffuse.m_textures[0].get() : nullptr;
+  item.color = color;
+  item.depth = m_depth;
+  item.blendPolicy = !hasAlpha ? GUITextureBlendPolicy::OPAQUE
+                               : (CServiceBroker::GetWinSystem()->IsHdrComposite()
+                                      ? GUITextureBlendPolicy::HDR_SOURCE_OVER
+                                      : GUITextureBlendPolicy::ACCUMULATOR_SOURCE_OVER);
+  if (m_vertex.Width() > m_width || m_vertex.Height() > m_height)
+  {
+    item.hasClip = true;
+    item.clip = CServiceBroker::GetWinSystem()->GetGfxContext().GetScissors();
+  }
+
+  m_drawItem = &item;
 
   // compute the texture coordinates
   float u1, u2, u3, v1, v2, v3;
@@ -283,8 +297,8 @@ void CGUITexture::Render(int32_t depthOffset, int32_t overrideDepth)
       Render(m_vertex.x2 - m_info.border.x2, m_vertex.y2 - m_info.border.y2, m_vertex.x2, m_vertex.y2, u2, v2, u3, v3, u3, v3);
   }
 
-  // close off our renderer
-  End();
+  m_drawItem = nullptr;
+  ConsumeDrawItem(item);
 
   if (m_vertex.Width() > m_width || m_vertex.Height() > m_height)
     CServiceBroker::GetWinSystem()->GetGfxContext().RestoreClipRegion();
@@ -310,6 +324,8 @@ void CGUITexture::Render(float left,
     return; // nothing to render
 
   int orientation = GetOrientation();
+  const CRect unorientatedTexture = texture;
+  const CRect unorientatedDiffuse = diffuse;
   OrientateTexture(texture, u3, v3, orientation);
 
   if (m_diffuse.size())
@@ -344,7 +360,88 @@ void CGUITexture::Render(float left,
   if (y[3] == y[1]) y[3] += 1.0f;
   if (x[3] == x[1]) x[3] += 1.0f;
 
-  Draw(x, y, z, texture, diffuse, orientation);
+  GUITextureDrawQuad quad;
+  quad.textureRect = unorientatedTexture;
+  quad.diffuseRect = unorientatedDiffuse;
+  quad.orientation = orientation;
+  for (int i = 0; i < 4; ++i)
+  {
+    quad.vertices[i].x = x[i];
+    quad.vertices[i].y = y[i];
+    quad.vertices[i].z = z[i];
+  }
+
+  quad.vertices[0].u = texture.x1;
+  quad.vertices[0].v = texture.y1;
+  if (orientation & 4)
+  {
+    quad.vertices[1].u = texture.x1;
+    quad.vertices[1].v = texture.y2;
+  }
+  else
+  {
+    quad.vertices[1].u = texture.x2;
+    quad.vertices[1].v = texture.y1;
+  }
+  quad.vertices[2].u = texture.x2;
+  quad.vertices[2].v = texture.y2;
+  if (orientation & 4)
+  {
+    quad.vertices[3].u = texture.x2;
+    quad.vertices[3].v = texture.y1;
+  }
+  else
+  {
+    quad.vertices[3].u = texture.x1;
+    quad.vertices[3].v = texture.y2;
+  }
+
+  if (m_diffuse.size())
+  {
+    quad.vertices[0].diffuseU = diffuse.x1;
+    quad.vertices[0].diffuseV = diffuse.y1;
+    if (m_info.orientation & 4)
+    {
+      quad.vertices[1].diffuseU = diffuse.x1;
+      quad.vertices[1].diffuseV = diffuse.y2;
+    }
+    else
+    {
+      quad.vertices[1].diffuseU = diffuse.x2;
+      quad.vertices[1].diffuseV = diffuse.y1;
+    }
+    quad.vertices[2].diffuseU = diffuse.x2;
+    quad.vertices[2].diffuseV = diffuse.y2;
+    if (m_info.orientation & 4)
+    {
+      quad.vertices[3].diffuseU = diffuse.x2;
+      quad.vertices[3].diffuseV = diffuse.y1;
+    }
+    else
+    {
+      quad.vertices[3].diffuseU = diffuse.x1;
+      quad.vertices[3].diffuseV = diffuse.y2;
+    }
+  }
+
+  m_drawItem->quads.push_back(quad);
+}
+
+void CGUITexture::ConsumeDrawItem(const GUITextureDrawItem& item)
+{
+  Begin(item.color);
+  for (const auto& quad : item.quads)
+  {
+    float x[4], y[4], z[4];
+    for (int i = 0; i < 4; ++i)
+    {
+      x[i] = quad.vertices[i].x;
+      y[i] = quad.vertices[i].y;
+      z[i] = quad.vertices[i].z;
+    }
+    Draw(x, y, z, quad.textureRect, quad.diffuseRect, quad.orientation);
+  }
+  End();
 }
 
 bool CGUITexture::AllocResources()
