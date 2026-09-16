@@ -112,7 +112,7 @@ bool SamePresentationIdentity(const VideoPictureIdentity& left, const VideoPictu
 
 bool HasValidPlaneTopology(const LibplaceboImportedResourceBundle& imported)
 {
-  if (!imported.HasOwnedPlanes() || !imported.layout.IsStructurallyValid() ||
+  if (!imported.HasValidPlanes() || !imported.layout.IsStructurallyValid() ||
       imported.planes.size() != imported.layout.planes.size() ||
       imported.planes.size() > PL_MAX_PLANES)
     return false;

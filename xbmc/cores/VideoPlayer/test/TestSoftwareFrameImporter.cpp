@@ -421,7 +421,7 @@ TEST_F(SoftwareFrameImporterTest, ValidOnePlaneImportOwnsOneTextureWithoutSource
   ASSERT_TRUE(result.imported.has_value());
   EXPECT_EQ(result.imported->images.size(), 1U);
   EXPECT_EQ(result.imported->planes.size(), 1U);
-  EXPECT_TRUE(result.imported->HasOwnedPlanes());
+  EXPECT_TRUE(result.imported->HasValidPlanes());
   EXPECT_TRUE(result.imported->layout.IsStructurallyValid());
   EXPECT_EQ(result.imported->resource, PresentationResourceLease::Primary(PrimaryHandle()));
   EXPECT_EQ(fixture.buffer.syncStarts, 1);
@@ -446,7 +446,7 @@ TEST_F(SoftwareFrameImporterTest, EnhancementImportOwnsExactContributorUntilReti
   ASSERT_TRUE(result.imported);
   EXPECT_EQ(result.imported->resource.role, PresentationResourceRole::ENHANCEMENT_LAYER);
   EXPECT_TRUE(result.imported->HasImportedSourceLifetime());
-  EXPECT_TRUE(result.imported->HasOwnedPlanes());
+  EXPECT_TRUE(result.imported->HasValidPlanes());
 
   contributor.reset();
   request.contributor.reset();
@@ -1535,7 +1535,7 @@ TEST_F(SoftwareFrameImporterTest, StaleBackendCannotDestroyUnattachedCandidateTh
                                          *candidate.imported, importer, Backend(9)),
             RendererSlotImportStatus::STALE_CONTEXT);
   EXPECT_EQ(g_upload.destroyCalls, 0);
-  EXPECT_TRUE(candidate.imported->HasOwnedPlanes());
+  EXPECT_TRUE(candidate.imported->HasValidPlanes());
   EXPECT_EQ(importer.Retire(*candidate.imported, Backend()), LibplaceboOperationStatus::SUCCESS);
   EXPECT_EQ(g_upload.destroyCalls, 1);
 }

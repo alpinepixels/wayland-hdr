@@ -35,12 +35,6 @@ public:
     return {CanImport(request), std::nullopt};
   }
 
-  [[nodiscard]] LibplaceboPreparedImportIssueResult IssueStagingCopies(
-      LibplaceboImportedResourceBundle&, const LibplaceboBackendSnapshot&) const override
-  {
-    return {LibplaceboOperationStatus::SUCCESS, false};
-  }
-
   [[nodiscard]] LibplaceboOperationStatus Retire(
       LibplaceboImportedResourceBundle&, const LibplaceboBackendSnapshot&) const override
   {

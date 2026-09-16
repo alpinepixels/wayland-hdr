@@ -169,11 +169,6 @@ public:
   {
     return {};
   }
-  LibplaceboPreparedImportIssueResult IssueStagingCopies(
-      LibplaceboImportedResourceBundle&, const LibplaceboBackendSnapshot&) const override
-  {
-    return {LibplaceboOperationStatus::EXTERNAL_IMPORT_UNAVAILABLE, false};
-  }
   LibplaceboOperationStatus Retire(LibplaceboImportedResourceBundle&,
                                    const LibplaceboBackendSnapshot&) const override
   {

@@ -10,8 +10,7 @@
 
 #include <algorithm>
 #include <array>
-#include <atomic>
-#include <cstdlib>
+#include <string>
 #include <utility>
 
 
@@ -19,53 +18,20 @@ namespace KODI::VIDEO::LIBPLACEBO
 {
 namespace
 {
-std::atomic<uint64_t> g_importAttemptSequence{0};
-std::atomic<uint64_t> g_successfulTextureCreates{0};
-std::atomic<uint64_t> g_textureDestroys{0};
-std::atomic<int64_t> g_liveImportedTextures{0};
-
-void RecordTextureDestroy(pl_tex texture)
-{
-  if (texture == nullptr)
-    return;
-
-  g_textureDestroys.fetch_add(1, std::memory_order_relaxed);
-  g_liveImportedTextures.fetch_sub(1, std::memory_order_relaxed);
-}
-
-uint64_t NextImportAttemptId()
-{
-  // Diagnostic sequencing only. Never use this value for ownership,
-  // authorization, generation qualification or retry policy.
-  return g_importAttemptSequence.fetch_add(1, std::memory_order_relaxed) + 1;
-}
 
 void DestroyCandidate(const LibplaceboDmaBufImportApi& api,
                       pl_gpu gpu,
                       LibplaceboImportedResourceBundle& candidate)
 {
-  for (auto& texture : candidate.stagingSources)
-  {
-    if (texture != nullptr)
-    {
-      RecordTextureDestroy(texture);
-      api.destroyTexture(gpu, &texture);
-    }
-  }
-  candidate.stagingSources.clear();
-
   for (auto& plane : candidate.planes)
   {
     if (plane.texture != nullptr)
     {
-
-      RecordTextureDestroy(plane.texture);
       api.destroyTexture(gpu, &plane.texture);
     }
     plane.plane = {};
   }
   candidate.planes.clear();
-  candidate.stagingCopyState = LibplaceboStagingCopyState::NOT_REQUIRED;
 }
 
 
@@ -154,8 +120,7 @@ LibplaceboOperationStatus COpenGLLibplaceboDmaBufImporter::CanImport(
       return LibplaceboOperationStatus::UNSUPPORTED_EXTERNAL_MODIFIER;
 
     const pl_fmt format = m_api.findFourcc(request.backend.gpu, layer.format.value);
-    if (format == nullptr || !(format->caps & PL_FMT_CAP_SAMPLEABLE) ||
-        !(format->caps & PL_FMT_CAP_BLITTABLE))
+    if (format == nullptr || !(format->caps & PL_FMT_CAP_SAMPLEABLE))
       return LibplaceboOperationStatus::UNSUPPORTED_EXTERNAL_FOURCC;
 
     if (!request.backend.capabilities.dmaBufModifierQuery ||
@@ -209,9 +174,6 @@ LibplaceboDmaBufImportResult COpenGLLibplaceboDmaBufImporter::Import(
 
   candidate.planes.reserve(
       request.descriptor->layers.size());
-  candidate.stagingSources.reserve(
-      request.descriptor->layers.size());
-
   for (const auto& layer : request.descriptor->layers)
   {
     const auto& object =
@@ -232,7 +194,6 @@ LibplaceboDmaBufImportResult COpenGLLibplaceboDmaBufImporter::Import(
     externalParams.h = static_cast<int>(realizedPlane.height);
     externalParams.format = format;
     externalParams.sampleable = true;
-    externalParams.blit_src = true;
     externalParams.import_handle = PL_HANDLE_DMA_BUF;
     externalParams.shared_mem.handle.fd = object.handle.Get();
     externalParams.shared_mem.size = static_cast<size_t>(object.size);
@@ -240,64 +201,18 @@ LibplaceboDmaBufImportResult COpenGLLibplaceboDmaBufImporter::Import(
     externalParams.shared_mem.drm_format_mod = object.modifier.value;
     externalParams.shared_mem.stride_w = static_cast<size_t>(layer.stride);
 
-    const uint64_t importAttemptId = NextImportAttemptId();
-
     pl_tex externalTexture = m_api.createTexture(request.backend.gpu, &externalParams);
 
     if (externalTexture == nullptr)
     {
-      const size_t rollbackTextures = candidate.planes.size();
       CLog::Log(LOGERROR,
-                "STANDALONE-LIBPLACEBO GL DMA-BUF external texture import failed "
-                "attempt={} exportSequence={} sourceResource={} plane={}/{} "
-                "candidateTextures={} rollbackTextures={} format={} extent={}x{} "
-                "fd={} pitchBytes={} eglPitchBytes={} offset={} objectSize={} "
-                "modifier={:016x} totalSuccessfulCreates={} totalDestroys={} "
-                "liveImportedTextures={}",
-                importAttemptId, request.exportIdentity.sequence,
-                request.exportIdentity.sourceResourceId, layer.planeIndex,
-                request.descriptor->layers.size(), candidate.planes.size(),
-                rollbackTextures, layer.format.value, realizedPlane.width, realizedPlane.height,
-                object.handle.Get(), layer.stride, externalParams.shared_mem.stride_w,
-                layer.offset, object.size, object.modifier.value,
-                g_successfulTextureCreates.load(std::memory_order_relaxed),
-                g_textureDestroys.load(std::memory_order_relaxed),
-                g_liveImportedTextures.load(std::memory_order_relaxed));
+                "OpenGL DMA-BUF external texture import failed plane={}/{}",
+                layer.planeIndex, request.descriptor->layers.size());
       DestroyCandidate(m_api, request.backend.gpu, candidate);
       return {LibplaceboOperationStatus::EXTERNAL_TEXTURE_IMPORT_FAILED, std::nullopt};
     }
 
-    g_successfulTextureCreates.fetch_add(1, std::memory_order_relaxed);
-    g_liveImportedTextures.fetch_add(1, std::memory_order_relaxed);
-    candidate.stagingSources.push_back(externalTexture);
-
-
-    pl_tex_params ownedParams{};
-    ownedParams.w = static_cast<int>(realizedPlane.width);
-    ownedParams.h = static_cast<int>(realizedPlane.height);
-    ownedParams.format = format;
-    ownedParams.sampleable = true;
-    ownedParams.blit_dst = true;
-
-    pl_tex ownedTexture = m_api.createTexture(request.backend.gpu, &ownedParams);
-    if (ownedTexture == nullptr)
-    {
-      CLog::Log(LOGERROR,
-                "STANDALONE-LIBPLACEBO GL DMA-BUF owned staging texture create "
-                "failed attempt={} exportSequence={} sourceResource={} plane={} "
-                "format={} extent={}x{}",
-                importAttemptId, request.exportIdentity.sequence,
-                request.exportIdentity.sourceResourceId, layer.planeIndex,
-                layer.format.value, realizedPlane.width, realizedPlane.height);
-
-      DestroyCandidate(m_api, request.backend.gpu, candidate);
-      return {LibplaceboOperationStatus::BACKEND_ERROR, std::nullopt};
-    }
-
-    g_successfulTextureCreates.fetch_add(1, std::memory_order_relaxed);
-    g_liveImportedTextures.fetch_add(1, std::memory_order_relaxed);
-
-    LibplaceboImportedPlane imported{candidate.images[layer.planeIndex], {}, ownedTexture, {}};
+    LibplaceboImportedPlane imported{candidate.images[layer.planeIndex], {}, externalTexture, {}};
 
     imported.plane.texture = imported.texture;
     imported.plane.components = realizedPlane.componentCount;
@@ -317,46 +232,7 @@ LibplaceboDmaBufImportResult COpenGLLibplaceboDmaBufImporter::Import(
     return {LibplaceboOperationStatus::STALE_CONTEXT, std::nullopt};
   }
 
-  candidate.stagingCopyState = candidate.stagingSources.empty()
-                                   ? LibplaceboStagingCopyState::NOT_REQUIRED
-                                   : LibplaceboStagingCopyState::PREPARED;
-
   return {LibplaceboOperationStatus::SUCCESS, std::move(candidate)};
-}
-
-LibplaceboPreparedImportIssueResult COpenGLLibplaceboDmaBufImporter::IssueStagingCopies(
-    LibplaceboImportedResourceBundle& imported,
-    const LibplaceboBackendSnapshot& backend) const
-{
-  if (!backend.IsReady() || imported.executionContext != backend.executionContext)
-    return {LibplaceboOperationStatus::STALE_CONTEXT, false};
-  if (imported.importer != LibplaceboFrameImporterKind::EXTERNAL_IMAGE ||
-      !imported.NeedsStagingIssue())
-    return {imported.IsReadyForSampling() ? LibplaceboOperationStatus::SUCCESS
-                                           : LibplaceboOperationStatus::INVALID_REQUEST,
-            false};
-  if (m_api.blitTexture == nullptr || imported.stagingSources.size() != imported.planes.size())
-    return {LibplaceboOperationStatus::INVALID_REQUEST, false};
-
-  for (std::size_t index = 0; index < imported.planes.size(); ++index)
-  {
-    if (imported.stagingSources[index] == nullptr || imported.planes[index].texture == nullptr)
-      return {LibplaceboOperationStatus::INVALID_REQUEST, false};
-  }
-
-  // This is the first point at which a native staging command may be issued.
-  // The bundle must no longer claim PREPARED before entering the blit loop.
-  imported.MarkStagingCopiesIssuedUntracked();
-  for (std::size_t index = 0; index < imported.planes.size(); ++index)
-  {
-    pl_tex_blit_params blit{};
-    blit.src = imported.stagingSources[index];
-    blit.dst = imported.planes[index].texture;
-    blit.sample_mode = PL_TEX_SAMPLE_NEAREST;
-    m_api.blitTexture(backend.gpu, &blit);
-  }
-
-  return {LibplaceboOperationStatus::SUCCESS, true};
 }
 
 LibplaceboOperationStatus COpenGLLibplaceboDmaBufImporter::Retire(
@@ -365,7 +241,7 @@ LibplaceboOperationStatus COpenGLLibplaceboDmaBufImporter::Retire(
   if (!backend.IsReady() || imported.executionContext != backend.executionContext)
     return LibplaceboOperationStatus::STALE_CONTEXT;
   if (imported.importer != LibplaceboFrameImporterKind::EXTERNAL_IMAGE ||
-      !imported.HasOwnedPlanes())
+      !imported.HasValidPlanes())
     return LibplaceboOperationStatus::INVALID_REQUEST;
 
   DestroyCandidate(m_api, backend.gpu, imported);

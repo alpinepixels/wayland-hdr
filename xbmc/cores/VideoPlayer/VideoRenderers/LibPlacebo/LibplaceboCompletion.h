@@ -24,29 +24,8 @@ class CLibplaceboRendererSlots;
 enum class RendererCompletionWorkKind
 {
   INVALID,
-  IMPORT_STAGING,
   RENDER,
   PRESENTATION,
-};
-
-/*! \brief Exact owner of one imported-resource staging-copy obligation. */
-struct RendererImportStagingIdentity
-{
-  RendererSlotHandle slot;
-  PresentationResourceLease resource;
-
-  [[nodiscard]] bool IsValid() const
-  {
-    return slot.IsValid() && resource.IsStructurallyValid();
-  }
-  [[nodiscard]] bool operator==(const RendererImportStagingIdentity& other) const
-  {
-    return slot == other.slot && resource == other.resource;
-  }
-  [[nodiscard]] bool operator!=(const RendererImportStagingIdentity& other) const
-  {
-    return !(*this == other);
-  }
 };
 
 /*!\brief Backend-neutral exact key for one physical completion obligation. */
@@ -55,36 +34,27 @@ struct RendererCompletionKey
   RendererCompletionWorkKind kind{RendererCompletionWorkKind::INVALID};
   RendererWorkIdentity renderWork;
   RendererPresentationUseIdentity presentationUse;
-  RendererImportStagingIdentity importStaging;
-
-  [[nodiscard]] static RendererCompletionKey ImportStaging(
-      const RendererImportStagingIdentity& staging)
-  {
-    return {RendererCompletionWorkKind::IMPORT_STAGING, {}, {}, staging};
-  }
 
   [[nodiscard]] static RendererCompletionKey Render(const RendererWorkIdentity& work)
   {
-    return {RendererCompletionWorkKind::RENDER, work, {}, {}};
+    return {RendererCompletionWorkKind::RENDER, work, {}};
   }
   [[nodiscard]] static RendererCompletionKey Presentation(
       const RendererPresentationUseIdentity& use)
   {
-    return {RendererCompletionWorkKind::PRESENTATION, {}, use, {}};
+    return {RendererCompletionWorkKind::PRESENTATION, {}, use};
   }
   [[nodiscard]] bool IsValid() const
   {
-    return (kind == RendererCompletionWorkKind::IMPORT_STAGING &&
-            !renderWork.IsValid() && !presentationUse.IsValid() && importStaging.IsValid()) ||
-           (kind == RendererCompletionWorkKind::RENDER && renderWork.IsValid() &&
-            !presentationUse.IsValid() && !importStaging.IsValid()) ||
+    return (kind == RendererCompletionWorkKind::RENDER && renderWork.IsValid() &&
+            !presentationUse.IsValid()) ||
            (kind == RendererCompletionWorkKind::PRESENTATION && !renderWork.IsValid() &&
-            presentationUse.IsValid() && !importStaging.IsValid());
+            presentationUse.IsValid());
   }
   [[nodiscard]] bool operator==(const RendererCompletionKey& other) const
   {
     return kind == other.kind && renderWork == other.renderWork &&
-           presentationUse == other.presentationUse && importStaging == other.importStaging;
+           presentationUse == other.presentationUse;
   }
   [[nodiscard]] bool operator!=(const RendererCompletionKey& other) const
   {

@@ -1700,7 +1700,7 @@ StandaloneTargetRealizationResult RealizeStandaloneTarget(
         imported.imported->IsStructurallyValid();
 
     const bool candidateHasOwnedPlanes =
-        imported.imported->HasOwnedPlanes();
+        imported.imported->HasValidPlanes();
 
     const bool candidateResourceMatches =
         imported.imported->resource == staged->primary;
@@ -1737,7 +1737,7 @@ StandaloneTargetRealizationResult RealizeStandaloneTarget(
       // Ordinary AttachImportedResource rejection retires the candidate
       // itself. A stale-context pre-check deliberately cannot do so; contain
       // any still-owned candidate through the exact importer if necessary.
-      if (imported.imported->HasOwnedPlanes())
+      if (imported.imported->HasValidPlanes())
       {
         const auto containment =
             importer->Retire(*imported.imported, backend);
@@ -1849,7 +1849,7 @@ StandaloneTargetRealizationResult RealizeStandaloneTarget(
           *graph.softwareImporter, backend);
       if (enhancementAttach != KODI::VIDEO::LIBPLACEBO::RendererSlotImportStatus::ACCEPTED)
       {
-        if (enhancement.imported->HasOwnedPlanes())
+        if (enhancement.imported->HasValidPlanes())
           static_cast<void>(graph.softwareImporter->Retire(*enhancement.imported, backend));
         return retirePreGpuFailure(
             RendererFrameRealizationFailureReason::IMPORT_PUBLICATION_FAILED,
@@ -1869,37 +1869,6 @@ StandaloneTargetRealizationResult RealizeStandaloneTarget(
                     : 0,
                 *enhancementRepresentation};
       }
-    }
-
-    // External DMA-BUF imports are prepared before this point but their
-    // staging sources are not issued until the exact renderer slot owns the
-    // imported bundle. All fallible publication work, including auxiliary
-    // resource attachment, is complete before the first staging blit.
-    const auto stagingIssue = graph.slots->IssuePreparedImportedResource(
-        slot, staged->primary, backend.executionContext, *graph.completionProvider, *importer,
-        backend);
-    if (!stagingIssue.IsAccepted())
-    {
-      CLog::LogF(
-          LOGERROR,
-          "STANDALONE-LIBPLACEBO staging-publish-issue rejected handle={} slot={}:{} "
-          "status={} issueOccurred={}",
-          handle.ToString(), slot.index, slot.generation, static_cast<int>(stagingIssue.status),
-          stagingIssue.issueOccurred);
-      if (!stagingIssue.issueOccurred)
-      {
-        return retirePreGpuFailure(
-            RendererFrameRealizationFailureReason::IMPORT_PUBLICATION_FAILED,
-            RendererRouteFailureReason::INTERNAL_ERROR,
-            selectedRoute,
-            RendererRealizationResourceRole::PRIMARY);
-      }
-
-      // Staging commands may already be in the GL stream. Keep the exact
-      // imported bundle under slot/provider ownership; this is not a
-      // pre-GPU failure and must not destroy resources before completion.
-      graph.slots->ClearStagedSubmission(slot, backend.executionContext);
-      return outcome;
     }
 
     KODI::VIDEO::QualifiedVideoExecution execution = staged->execution;
@@ -3753,12 +3722,13 @@ RendererFrameRealizationResult CRendererLibplacebo::RenderUpdate(
                      handle2, authorization.identity);
     return {};
   }
+
+  const auto& publishedLayout = m_graph->presentationLayoutOwner->Current();
   // Poll before new issue. This is the only normal GL-context-serialized
   // maintenance location; it never fabricates W/P completion.
   static_cast<void>(m_graph->MaintainCompletions());
 
   CRenderManagerPresentationAuthorizationAdapter presentationValidator{validator};
-  const auto& publishedLayout = m_graph->presentationLayoutOwner->Current();
   if (!publishedLayout)
   {
     LogCadenceNoDraw(KODI::VIDEO::PresentationCadenceNoDrawReason::LAYOUT_UNAVAILABLE, handle,

@@ -1082,7 +1082,7 @@ TEST(LibplaceboRenderExecutorTest,
     ASSERT_TRUE(importedBorrow.IsAccepted());
     ASSERT_TRUE(importedBorrow.borrow.has_value());
     EXPECT_TRUE(importedBorrow.borrow->Bundle().IsStructurallyValid());
-    EXPECT_TRUE(importedBorrow.borrow->Bundle().HasOwnedPlanes());
+    EXPECT_TRUE(importedBorrow.borrow->Bundle().HasValidPlanes());
   }
 
   CompletionProvider completion;

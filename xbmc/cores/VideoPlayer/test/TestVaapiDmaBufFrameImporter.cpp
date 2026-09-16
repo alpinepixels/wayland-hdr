@@ -35,7 +35,6 @@ enum class Event
   SYNC,
   LEASE,
   TEXTURE,
-  BLIT,
   LIFETIME_RELEASE,
 };
 
@@ -503,11 +502,6 @@ void DestroyTexture(pl_gpu, pl_tex* texture)
   *texture = nullptr;
 }
 
-void BlitTexture(pl_gpu, const pl_tex_blit_params*)
-{
-  g_events.emplace_back(Event::BLIT);
-}
-
 LibplaceboFrameImportRequest Request(VideoPicture& picture)
 {
   return {&picture, PresentationResourceLease::Primary({1, 2}), Context(), MakeBackendSnapshot(), {}};
@@ -516,8 +510,7 @@ LibplaceboFrameImportRequest Request(VideoPicture& picture)
 std::unique_ptr<IExternalImageRealizer> DirectImporter()
 {
   return std::make_unique<COpenGLLibplaceboDmaBufImporter>(
-      LibplaceboDmaBufImportApi{FindFourcc, HasModifier, CreateTexture, DestroyTexture,
-                                BlitTexture});
+      LibplaceboDmaBufImportApi{FindFourcc, HasModifier, CreateTexture, DestroyTexture});
 }
 
 
@@ -1300,15 +1293,7 @@ TEST_F(VaapiDmaBufFrameImporterTest, ExactDomainAndLeasePrecedeTextureImportAndL
     EXPECT_EQ(result.imported->planes.size(), 2U);
     EXPECT_EQ(g_events,
               std::vector<Event>({Event::EXPORT, Event::LEASE,
-                                  Event::TEXTURE, Event::TEXTURE,
                                   Event::TEXTURE, Event::TEXTURE}));
-    ASSERT_EQ(importer.IssuePrepared(*result.imported, MakeBackendSnapshot()).status,
-              LibplaceboOperationStatus::SUCCESS);
-    EXPECT_EQ(g_events,
-              std::vector<Event>({Event::EXPORT, Event::LEASE,
-                                  Event::TEXTURE, Event::TEXTURE,
-                                  Event::TEXTURE, Event::TEXTURE,
-                                  Event::BLIT, Event::BLIT}));
   }
   EXPECT_EQ(g_events.back(), Event::LIFETIME_RELEASE);
 }

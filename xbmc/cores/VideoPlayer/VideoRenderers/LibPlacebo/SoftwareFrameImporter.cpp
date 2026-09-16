@@ -734,7 +734,7 @@ LibplaceboOperationStatus CSoftwareFrameImporter::Retire(LibplaceboImportedResou
 {
   if (!backend.IsReady() || imported.executionContext != backend.executionContext)
     return LibplaceboOperationStatus::STALE_CONTEXT;
-  if (imported.importer != Kind() || !imported.HasOwnedPlanes())
+  if (imported.importer != Kind() || !imported.HasValidPlanes())
     return LibplaceboOperationStatus::INVALID_REQUEST;
 
   for (auto& plane : imported.planes)

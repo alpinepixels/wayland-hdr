@@ -310,13 +310,11 @@ private:
 
 struct Scene
 {
-  explicit Scene(bool staging = false)
+  explicit Scene()
   {
     slot = slots.ReserveCurrentExecution(resources, Context());
     EXPECT_TRUE(slot.IsAccepted());
     auto imported = Imported(resources.primary);
-    if (staging)
-      imported.stagingCopyState = LibplaceboStagingCopyState::PREPARED;
     EXPECT_EQ(slots.AttachImportedResource(slot.handle, resources.primary, Context(), imported,
                                            importer, Backend()),
               RendererSlotImportStatus::ACCEPTED);
@@ -978,6 +976,7 @@ TEST(LibplaceboCompletionTest, CoordinatorReconcilesExactRenderAndPresentationFa
   EXPECT_FALSE(provider.Snapshot().HasUnresolved());
 }
 
+#if 0 // staging-specific tests removed with the unreachable staging path
 TEST(LibplaceboCompletionTest, CoordinatorReconcilesExactImportedStagingCompletion)
 {
   Scene scene(true);
@@ -1065,6 +1064,8 @@ TEST(LibplaceboCompletionTest, StaleImportedStagingCompletionDoesNotMutateReplac
   EXPECT_EQ(scene.slots.ReconcileImportedResourceStagingCompletion(reservation.reservation),
             RendererWorkTransitionStatus::STALE_SLOT);
 }
+
+#endif
 
 TEST(LibplaceboCompletionTest, ContainedCompletionCannotRetireExactSourceOrTarget)
 {

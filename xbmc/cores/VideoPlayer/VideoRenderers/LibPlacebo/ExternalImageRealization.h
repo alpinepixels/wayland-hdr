@@ -70,9 +70,6 @@ public:
       const LibplaceboDmaBufImportRequest& request) const = 0;
   [[nodiscard]] virtual LibplaceboDmaBufImportResult Import(
       const LibplaceboDmaBufImportRequest& request) const = 0;
-  [[nodiscard]] virtual LibplaceboPreparedImportIssueResult IssueStagingCopies(
-      LibplaceboImportedResourceBundle& imported,
-      const LibplaceboBackendSnapshot& backend) const = 0;
   [[nodiscard]] virtual LibplaceboOperationStatus Retire(
       LibplaceboImportedResourceBundle& imported,
       const LibplaceboBackendSnapshot& backend) const = 0;

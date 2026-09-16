@@ -74,17 +74,6 @@ public:
     return LibplaceboFrameImportAdmission::UNSUPPORTED_SOURCE;
   }
   LibplaceboFrameImportResult Import(const LibplaceboFrameImportRequest&) override { return {}; }
-  LibplaceboPreparedImportIssueResult IssuePrepared(
-      LibplaceboImportedResourceBundle& imported,
-      const LibplaceboBackendSnapshot&) override
-  {
-    ++issueCalls;
-    if (issueOccurred)
-      imported.MarkStagingCopiesIssuedUntracked();
-    if (events)
-      events->push_back(3);
-    return {issueStatus, issueOccurred};
-  }
   LibplaceboOperationStatus Retire(LibplaceboImportedResourceBundle& imported,
                                    const LibplaceboBackendSnapshot&) override
   {
@@ -553,6 +542,7 @@ TEST(LibplaceboRendererSlotsTest, PrimaryImportThenEnhancementFailureRetiresBoth
   EXPECT_FALSE(slots.Snapshot(reservation.handle).has_value());
 }
 
+#if 0 // staging-specific tests removed with the unreachable staging path
 TEST(LibplaceboRendererSlotsTest, PreparedImportCannotBeBorrowedBeforeSlotOwnedIssue)
 {
   CLibplaceboRendererSlots slots(1);
@@ -931,6 +921,9 @@ TEST(LibplaceboRendererSlotsTest, StagingCompletionPreventsRetirementWithoutRend
             RendererSlotTransitionStatus::ACCEPTED);
   EXPECT_EQ(importer.retireCalls, 1U);
 }
+
+TEST(LibplaceboRendererSlotsTest, CancellationRetiresBothImportedLayeredResources)
+#endif
 
 TEST(LibplaceboRendererSlotsTest, CancellationRetiresBothImportedLayeredResources)
 {

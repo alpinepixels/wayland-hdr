@@ -142,13 +142,12 @@ RendererSlotAcquireResult CLibplaceboRendererSlots::Reserve(
                       RendererResourceLifecycleState::NOT_IMPORTED,
                       {},
                       {},
-                      {},
                       nullptr,
                       0,
                       false});
     for (const auto& resource : resources.auxiliaryResources)
       states.push_back(
-          {resource, RendererResourceLifecycleState::NOT_IMPORTED, {}, {}, {}, nullptr, 0, false});
+          {resource, RendererResourceLifecycleState::NOT_IMPORTED, {}, {}, nullptr, 0, false});
     record.state = RendererSlotLifecycleState::OCCUPIED;
     record.occupancy.emplace(RendererSlotRecord::RendererSlotOccupancy{
         handle, RendererSlotLifecycleState::OCCUPIED, resources.presentationIdentity, resources,
@@ -214,7 +213,7 @@ RendererSlotImportStatus CLibplaceboRendererSlots::AttachImportedResource(
     return reject(RendererSlotImportStatus::STALE_CONTEXT);
   if (record->state != RendererSlotLifecycleState::OCCUPIED)
     return reject(RendererSlotImportStatus::INVALID_STATE);
-  if (!imported.IsStructurallyValid() || !imported.HasOwnedPlanes() ||
+  if (!imported.IsStructurallyValid() || !imported.HasValidPlanes() ||
       imported.resource != resource || imported.executionContext != context)
     return reject(RendererSlotImportStatus::INVALID_IMPORTED_RESOURCE);
   auto it = FindResource(slot.resourceStates, resource);
@@ -225,177 +224,6 @@ RendererSlotImportStatus CLibplaceboRendererSlots::AttachImportedResource(
   it->imported = std::make_unique<LibplaceboImportedResourceBundle>(std::move(imported));
   it->state = RendererResourceLifecycleState::IMPORTED;
   return RendererSlotImportStatus::ACCEPTED;
-}
-
-RendererSlotStagingIssueResult CLibplaceboRendererSlots::IssuePreparedImportedResource(
-    const RendererSlotHandle& handle,
-    const PresentationResourceLease& resource,
-    const GraphicsExecutionContextIdentity& context,
-    IRendererCompletionProvider& completionProvider,
-    ILibplaceboFrameImporter& importer,
-    const LibplaceboBackendSnapshot& backend)
-{
-  auto* record = FindExactSlot(handle);
-  if (!record)
-    return {RendererSlotTransitionStatus::STALE_SLOT, false};
-  if (!backend.IsReady() || backend.executionContext != context)
-    return {RendererSlotTransitionStatus::STALE_CONTEXT, false};
-  if (!record->occupancy || record->occupancy->executionContext != context)
-    return {RendererSlotTransitionStatus::STALE_CONTEXT, false};
-  if (record->state != RendererSlotLifecycleState::OCCUPIED)
-    return {RendererSlotTransitionStatus::INVALID_STATE, false};
-
-  auto& slot = *record->occupancy;
-  auto it = FindResource(slot.resourceStates, resource);
-  if (it == slot.resourceStates.end())
-    return {RendererSlotTransitionStatus::INVALID_RESOURCE, false};
-  if (it->state != RendererResourceLifecycleState::IMPORTED || !it->imported)
-    return {RendererSlotTransitionStatus::INVALID_STATE, false};
-  if (!it->imported->IsStructurallyValid() || !it->imported->HasOwnedPlanes() ||
-      it->imported->resource != resource || it->imported->executionContext != context ||
-      (it->imported->stagingCopyState != LibplaceboStagingCopyState::NOT_REQUIRED &&
-       it->imported->stagingCopyState != LibplaceboStagingCopyState::PREPARED) ||
-      it->stagingCompletion)
-    return {RendererSlotTransitionStatus::INVALID_STATE, false};
-
-  // Software/host imports have no staging phase. They are already ready for
-  // sampling and must not consume a completion-provider reservation.
-  if (it->imported->stagingCopyState == LibplaceboStagingCopyState::NOT_REQUIRED)
-    return {RendererSlotTransitionStatus::ACCEPTED, false};
-
-  const auto stagingKey = RendererCompletionKey::ImportStaging({handle, resource});
-  const auto completion = completionProvider.Reserve(
-      stagingKey, context, backend.executionDomain);
-  if (!completion.IsAccepted())
-    return {completion.status == RendererCompletionProviderStatus::STALE_CONTEXT
-                    ? RendererSlotTransitionStatus::STALE_CONTEXT
-                : completion.status == RendererCompletionProviderStatus::STALE_DOMAIN
-                    ? RendererSlotTransitionStatus::STALE_CONTEXT
-                    : RendererSlotTransitionStatus::BACKEND_ERROR,
-            false};
-
-  const auto registration =
-      RegisterImportedResourceStagingWork(handle, resource, completion.reservation);
-  if (registration != RendererWorkTransitionStatus::ACCEPTED)
-  {
-    if (completionProvider.CancelPreIssue(completion.reservation) !=
-        RendererCompletionProviderStatus::SUCCESS)
-      return {RendererSlotTransitionStatus::BACKEND_ERROR, false};
-    return {registration == RendererWorkTransitionStatus::STALE_CONTEXT
-                    ? RendererSlotTransitionStatus::STALE_CONTEXT
-                : registration == RendererWorkTransitionStatus::STALE_SLOT
-                    ? RendererSlotTransitionStatus::STALE_SLOT
-                    : RendererSlotTransitionStatus::BACKEND_ERROR,
-            false};
-  }
-
-  const auto issue = importer.IssuePrepared(*it->imported, backend);
-  if (!issue.issueOccurred)
-  {
-    const auto cancelled =
-        CancelImportedResourceStagingWork(handle, resource, completion.reservation);
-    const auto providerCancelled = completionProvider.CancelPreIssue(completion.reservation);
-    if (cancelled != RendererWorkTransitionStatus::ACCEPTED ||
-        providerCancelled != RendererCompletionProviderStatus::SUCCESS)
-      return {RendererSlotTransitionStatus::BACKEND_ERROR, false};
-    return {issue.status == LibplaceboOperationStatus::STALE_CONTEXT
-                    ? RendererSlotTransitionStatus::STALE_CONTEXT
-                : issue.status == LibplaceboOperationStatus::BACKEND_OR_DEVICE_LOST
-                    ? RendererSlotTransitionStatus::STALE_CONTEXT
-                    : RendererSlotTransitionStatus::BACKEND_ERROR,
-            false};
-  }
-
-  const auto attached = completionProvider.AttachAfterIssue(completion.reservation);
-  if (attached == RendererCompletionProviderStatus::SUCCESS)
-  {
-    const bool contentValid = issue.status == LibplaceboOperationStatus::SUCCESS;
-    it->imported->MarkStagingCopiesTracked(contentValid);
-    if (contentValid)
-      return {RendererSlotTransitionStatus::ACCEPTED, true};
-
-    return {issue.status == LibplaceboOperationStatus::STALE_CONTEXT
-                    ? RendererSlotTransitionStatus::STALE_CONTEXT
-                : issue.status == LibplaceboOperationStatus::BACKEND_OR_DEVICE_LOST
-                    ? RendererSlotTransitionStatus::STALE_CONTEXT
-                    : RendererSlotTransitionStatus::BACKEND_ERROR,
-            true};
-  }
-
-  return {attached == RendererCompletionProviderStatus::STALE_CONTEXT ||
-                  attached == RendererCompletionProviderStatus::STALE_DOMAIN
-              ? RendererSlotTransitionStatus::STALE_CONTEXT
-              : RendererSlotTransitionStatus::BACKEND_ERROR,
-          true};
-}
-
-RendererWorkTransitionStatus CLibplaceboRendererSlots::RegisterImportedResourceStagingWork(
-    const RendererSlotHandle& handle,
-    const PresentationResourceLease& resource,
-    const RendererCompletionReservation& reservation)
-{
-  if (!reservation.IsValid() || reservation.key.kind != RendererCompletionWorkKind::IMPORT_STAGING ||
-      reservation.key.importStaging != RendererImportStagingIdentity{handle, resource})
-    return RendererWorkTransitionStatus::STALE_WORK;
-  auto* record = FindExactSlot(handle);
-  if (!record)
-    return RendererWorkTransitionStatus::STALE_SLOT;
-  auto& slot = *record->occupancy;
-  if (slot.executionContext != reservation.executionContext)
-    return RendererWorkTransitionStatus::STALE_CONTEXT;
-  if (record->state != RendererSlotLifecycleState::OCCUPIED)
-    return RendererWorkTransitionStatus::INVALID_STATE;
-  auto it = FindResource(slot.resourceStates, resource);
-  if (it == slot.resourceStates.end())
-    return RendererWorkTransitionStatus::STALE_RESOURCE;
-  if (it->state != RendererResourceLifecycleState::IMPORTED || !it->imported ||
-      !it->imported->NeedsStagingIssue() || it->stagingCompletion)
-    return RendererWorkTransitionStatus::INVALID_STATE;
-  it->stagingCompletion = RendererSlotResourceState::ImportedStagingCompletionRecord{
-      reservation, RendererCompletionState::PENDING};
-  return RendererWorkTransitionStatus::ACCEPTED;
-}
-
-RendererWorkTransitionStatus CLibplaceboRendererSlots::CancelImportedResourceStagingWork(
-    const RendererSlotHandle& handle,
-    const PresentationResourceLease& resource,
-    const RendererCompletionReservation& reservation)
-{
-  auto* record = FindExactSlot(handle);
-  if (!record)
-    return RendererWorkTransitionStatus::STALE_SLOT;
-  auto& slot = *record->occupancy;
-  auto it = FindResource(slot.resourceStates, resource);
-  if (it == slot.resourceStates.end())
-    return RendererWorkTransitionStatus::STALE_RESOURCE;
-  if (!it->stagingCompletion || it->stagingCompletion->reservation != reservation ||
-      it->stagingCompletion->state != RendererCompletionState::PENDING)
-    return RendererWorkTransitionStatus::STALE_WORK;
-  it->stagingCompletion.reset();
-  return RendererWorkTransitionStatus::ACCEPTED;
-}
-
-RendererWorkTransitionStatus CLibplaceboRendererSlots::ReconcileImportedResourceStagingCompletion(
-    const RendererCompletionReservation& reservation)
-{
-  if (!reservation.IsValid() || reservation.key.kind != RendererCompletionWorkKind::IMPORT_STAGING)
-    return RendererWorkTransitionStatus::INVALID_COMPLETION;
-  const auto& staging = reservation.key.importStaging;
-  auto* record = FindExactSlot(staging.slot);
-  if (!record)
-    return RendererWorkTransitionStatus::STALE_SLOT;
-  auto& slot = *record->occupancy;
-  if (slot.executionContext != reservation.executionContext)
-    return RendererWorkTransitionStatus::STALE_CONTEXT;
-  auto it = FindResource(slot.resourceStates, staging.resource);
-  if (it == slot.resourceStates.end())
-    return RendererWorkTransitionStatus::STALE_RESOURCE;
-  if (!it->stagingCompletion || it->stagingCompletion->reservation != reservation)
-    return RendererWorkTransitionStatus::STALE_WORK;
-  if (it->stagingCompletion->state == RendererCompletionState::COMPLETE)
-    return RendererWorkTransitionStatus::ALREADY_REGISTERED;
-  it->stagingCompletion->state = RendererCompletionState::COMPLETE;
-  return RendererWorkTransitionStatus::ACCEPTED;
 }
 
 RendererSlotStageStatus CLibplaceboRendererSlots::StageSubmission(
@@ -675,9 +503,9 @@ RendererSlotBorrowResult CLibplaceboRendererSlots::AcquireImportedResourceBorrow
     return {RendererSlotBorrowStatus::STALE_RESOURCE, std::nullopt};
   if (it->state != RendererResourceLifecycleState::IMPORTED || !it->imported)
     return {RendererSlotBorrowStatus::INVALID_STATE, std::nullopt};
-  if (!it->imported->IsStructurallyValid() || !it->imported->HasOwnedPlanes() ||
+  if (!it->imported->IsStructurallyValid() || !it->imported->HasValidPlanes() ||
       it->imported->resource != resource || it->imported->executionContext != context ||
-      !it->imported->layout.IsStructurallyValid() || !it->imported->IsReadyForSampling())
+      !it->imported->layout.IsStructurallyValid())
     return {RendererSlotBorrowStatus::INVALID_IMPORTED_RESOURCE, std::nullopt};
 
   ++it->activeBorrows;
@@ -1043,9 +871,6 @@ RendererSlotSnapshot CLibplaceboRendererSlots::MakeSnapshot(
   {
     snapshot.resourceStates.push_back(
         {resource.lease, resource.state, resource.outstandingWork, resource.renderWork,
-         resource.stagingCompletion,
-         resource.imported ? resource.imported->stagingCopyState
-                           : LibplaceboStagingCopyState::NOT_REQUIRED,
          resource.imported ? resource.imported->images
                            : std::vector<LibplaceboImportedImageDescriptor>{},
          resource.imported ? std::optional<LibplaceboFrameImporterKind>{resource.imported->importer}
@@ -1065,16 +890,7 @@ bool CLibplaceboRendererSlots::AllResourcesTerminal(
 
 bool CLibplaceboRendererSlots::AllOutstandingWorkTerminal(const RendererSlotResourceState& resource)
 {
-  const bool stagingTerminal = resource.stagingCompletion
-                                   ? resource.stagingCompletion->state ==
-                                         RendererCompletionState::COMPLETE
-                               : resource.imported == nullptr ||
-                                     resource.imported->stagingCopyState ==
-                                         LibplaceboStagingCopyState::NOT_REQUIRED ||
-                                     resource.imported->stagingCopyState ==
-                                         LibplaceboStagingCopyState::PREPARED;
-  return stagingTerminal &&
-         std::all_of(resource.outstandingWork.begin(), resource.outstandingWork.end(),
+  return std::all_of(resource.outstandingWork.begin(), resource.outstandingWork.end(),
                      [](const auto& work)
                      { return work.state == RendererCompletionState::COMPLETE; }) &&
          std::all_of(resource.renderWork.begin(), resource.renderWork.end(), [](const auto& work)

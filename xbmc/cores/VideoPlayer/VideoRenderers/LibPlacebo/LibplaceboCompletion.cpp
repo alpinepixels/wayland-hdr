@@ -153,27 +153,11 @@ RendererCompletionReconcileResult CLibplaceboCompletionCoordinator::PollAndRecon
     if (progress == m_terminalProgress.end())
     {
       m_terminalProgress.push_back(
-          TerminalReconcileProgress{item.reservation, std::nullopt, false, false, false});
+          TerminalReconcileProgress{item.reservation, std::nullopt, false, false});
       progress = m_terminalProgress.end() - 1;
     }
 
-    if (item.reservation.key.kind == RendererCompletionWorkKind::IMPORT_STAGING)
-    {
-      // Staging completion has one owner: the exact imported resource. It
-      // never mutates a render target or presentation use.
-      if (!progress->slotApplied)
-      {
-        const auto slotStatus =
-            slots.ReconcileImportedResourceStagingCompletion(item.reservation);
-        if (slotStatus != RendererWorkTransitionStatus::ACCEPTED)
-        {
-          MergeReconcileStatus(result, RendererCompletionReconcileStatus::STALE_IDENTITY);
-          continue;
-        }
-        progress->slotApplied = true;
-      }
-    }
-    else if (item.reservation.key.kind == RendererCompletionWorkKind::RENDER)
+    if (item.reservation.key.kind == RendererCompletionWorkKind::RENDER)
     {
       const RendererWorkIdentity& work = item.reservation.key.renderWork;
       const RendererCompletionToken completion{
@@ -223,7 +207,6 @@ RendererCompletionReconcileResult CLibplaceboCompletionCoordinator::PollAndRecon
           MergeReconcileStatus(result, RendererCompletionReconcileStatus::STALE_IDENTITY);
           continue;
         }
-
         progress->slotApplied = true;
       }
 

@@ -20,7 +20,6 @@ struct LibplaceboDmaBufImportApi
   bool (*hasModifier)(pl_fmt format, uint64_t modifier){pl_fmt_has_modifier};
   pl_tex (*createTexture)(pl_gpu gpu, const pl_tex_params* params){pl_tex_create};
   void (*destroyTexture)(pl_gpu gpu, pl_tex* texture){pl_tex_destroy};
-  void (*blitTexture)(pl_gpu gpu, const pl_tex_blit_params* params){pl_tex_blit};
 };
 
 /*!
@@ -31,11 +30,10 @@ struct LibplaceboDmaBufImportApi
 /*!
  * Backend-private realization of neutral DMA-BUF layers.
  *
- * Each plane is prepared with an external DMA-BUF source and an ordinary
- * libplacebo-owned destination. The sources remain owned by the returned
- * bundle until the exact generation-qualified resource retirement after the
- * staging copies and render work complete; they are never exposed as pl_frame
- * sample planes.
+ * Each plane is represented directly by its external DMA-BUF texture. The
+ * imported texture remains owned by the returned bundle until exact
+ * generation-qualified resource retirement and is exposed as the pl_frame
+ * sample plane.
  */
 class COpenGLLibplaceboDmaBufImporter final : public IExternalImageRealizer
 {
@@ -47,9 +45,6 @@ public:
       const LibplaceboDmaBufImportRequest& request) const override;
   [[nodiscard]] LibplaceboDmaBufImportResult Import(
       const LibplaceboDmaBufImportRequest& request) const override;
-  [[nodiscard]] LibplaceboPreparedImportIssueResult IssueStagingCopies(
-      LibplaceboImportedResourceBundle& imported,
-      const LibplaceboBackendSnapshot& backend) const override;
   [[nodiscard]] LibplaceboOperationStatus Retire(LibplaceboImportedResourceBundle& imported,
                                                  const LibplaceboBackendSnapshot& backend) const override;
 
