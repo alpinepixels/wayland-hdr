@@ -225,3 +225,54 @@ TEST_F(VulkanOffscreenDrawTest, PendingAndCompleteControlDestruction)
   EXPECT_EQ(state.viewDestroy, 1);
   EXPECT_EQ(state.memoryFree, 1);
 }
+
+TEST_F(VulkanOffscreenDrawTest, CompletedTargetHandoffAndReinstallRecycle)
+{
+  VulkanQueueAuthority queues(Identity(), {{{3, 0}, Queue}});
+  VulkanCommandPool pool(Device, queues, Identity(), {3, 0}, 3, CommandApi());
+  ASSERT_EQ(pool.Initialize(), VulkanCommandPoolCreateStatus::SUCCESS);
+  VulkanCompletionAuthority completion(Device, queues, Identity(), {3, 0}, UINT64_MAX, CompletionApi());
+  ASSERT_EQ(completion.Initialize(), VulkanCompletionCreateStatus::SUCCESS);
+  auto draw = MakeDraw(pool, completion);
+  VulkanOffscreenDrawTransaction transaction;
+  ASSERT_EQ(draw->Draw(transaction), VulkanOffscreenDrawStatus::SUCCESS);
+  EXPECT_FALSE(draw->TakeCompletedTarget().has_value());
+  state.counter = completion.LastAllocatedValue();
+  ASSERT_EQ(draw->Poll(transaction), VulkanOffscreenDrawPollStatus::COMPLETE);
+
+  auto completed = draw->TakeCompletedTarget();
+  ASSERT_TRUE(completed.has_value());
+  ASSERT_TRUE(completed->IsValid());
+  const auto generation = completed->targetGeneration;
+  EXPECT_EQ(completed->executionContext, Identity());
+  EXPECT_EQ(completed->target->ImageGeneration(), generation);
+  EXPECT_EQ(completed->target->State(), VulkanOffscreenTargetState::READY);
+  EXPECT_EQ(completed->target->Image()->Layout(), VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+  EXPECT_EQ(draw->State(), VulkanOffscreenDrawState::TARGET_UNAVAILABLE);
+  EXPECT_FALSE(draw->TakeCompletedTarget().has_value());
+  EXPECT_EQ(draw->Draw(transaction), VulkanOffscreenDrawStatus::INVALID_DRAWER);
+
+  auto recycled = std::move(completed->target);
+  ASSERT_TRUE(draw->InstallTarget(recycled));
+  EXPECT_FALSE(recycled);
+  EXPECT_EQ(draw->State(), VulkanOffscreenDrawState::READY);
+  ASSERT_EQ(draw->Draw(transaction), VulkanOffscreenDrawStatus::SUCCESS);
+  state.counter = completion.LastAllocatedValue();
+  ASSERT_EQ(draw->Poll(transaction), VulkanOffscreenDrawPollStatus::COMPLETE);
+  EXPECT_EQ(draw->State(), VulkanOffscreenDrawState::READY);
+}
+
+TEST_F(VulkanOffscreenDrawTest, ContainedTargetCannotBePublished)
+{
+  VulkanQueueAuthority queues(Identity(), {{{3, 0}, Queue}});
+  VulkanCommandPool pool(Device, queues, Identity(), {3, 0}, 2, CommandApi());
+  ASSERT_EQ(pool.Initialize(), VulkanCommandPoolCreateStatus::SUCCESS);
+  VulkanCompletionAuthority completion(Device, queues, Identity(), {3, 0}, UINT64_MAX, CompletionApi());
+  ASSERT_EQ(completion.Initialize(), VulkanCompletionCreateStatus::SUCCESS);
+  auto draw = MakeDraw(pool, completion);
+  state.markerResult = VK_ERROR_DEVICE_LOST;
+  VulkanOffscreenDrawTransaction transaction;
+  EXPECT_EQ(draw->Draw(transaction), VulkanOffscreenDrawStatus::SUBMISSION_FAILED);
+  EXPECT_EQ(draw->State(), VulkanOffscreenDrawState::CONTAINED);
+  EXPECT_FALSE(draw->TakeCompletedTarget().has_value());
+}

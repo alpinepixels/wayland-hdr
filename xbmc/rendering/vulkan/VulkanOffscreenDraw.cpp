@@ -117,6 +117,36 @@ VulkanOffscreenDrawPollStatus VulkanOffscreenDraw::Poll(
   return VulkanOffscreenDrawPollStatus::CONTAINED;
 }
 
+std::optional<VulkanCompletedDrawTarget> VulkanOffscreenDraw::TakeCompletedTarget() noexcept
+{
+  if (m_state != VulkanOffscreenDrawState::READY || !m_target || !m_target->Image() ||
+      m_target->State() != VulkanOffscreenTargetState::READY ||
+      m_target->ExecutionContext() != m_executionContext ||
+      m_target->ImageGeneration() == 0 ||
+      m_target->Image()->Layout() != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)
+    return std::nullopt;
+
+  const auto targetGeneration = m_target->ImageGeneration();
+  VulkanCompletedDrawTarget result{std::move(m_target), m_executionContext, targetGeneration,
+                                   m_sequence};
+  m_pending = {};
+  m_state = VulkanOffscreenDrawState::TARGET_UNAVAILABLE;
+  return result;
+}
+
+bool VulkanOffscreenDraw::InstallTarget(std::unique_ptr<VulkanOffscreenTarget>& target) noexcept
+{
+  if (m_state != VulkanOffscreenDrawState::TARGET_UNAVAILABLE || !m_pipeline || !target ||
+      target->State() != VulkanOffscreenTargetState::READY || !target->Image() ||
+      target->ExecutionContext() != m_executionContext || target->ImageGeneration() == 0 ||
+      target->Image()->Layout() != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL ||
+      target->Image()->Format() != m_pipeline->ColorFormat())
+    return false;
+  m_target = std::move(target);
+  m_state = VulkanOffscreenDrawState::READY;
+  return true;
+}
+
 void VulkanOffscreenDraw::Contain() noexcept
 {
   if (m_target)

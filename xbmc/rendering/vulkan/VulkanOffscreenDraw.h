@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 
 namespace KODI::RENDERING::VULKAN
 {
@@ -12,6 +13,7 @@ enum class VulkanOffscreenDrawState
 {
   READY,
   DRAW_PENDING,
+  TARGET_UNAVAILABLE,
   CONTAINED,
 };
 
@@ -59,6 +61,20 @@ struct VulkanOffscreenDrawTransaction
   }
 };
 
+struct VulkanCompletedDrawTarget
+{
+  std::unique_ptr<VulkanOffscreenTarget> target;
+  GraphicsExecutionContextIdentity executionContext;
+  uint64_t targetGeneration{};
+  uint64_t drawSequence{};
+
+  [[nodiscard]] bool IsValid() const noexcept
+  {
+    return target != nullptr && executionContext.IsValid() && targetGeneration != 0 &&
+           drawSequence != 0;
+  }
+};
+
 class VulkanOffscreenDraw final
 {
 public:
@@ -80,6 +96,8 @@ public:
       VulkanOffscreenDrawTransaction& transaction) noexcept;
   [[nodiscard]] VulkanOffscreenDrawPollStatus Poll(
       const VulkanOffscreenDrawTransaction& transaction) noexcept;
+  [[nodiscard]] std::optional<VulkanCompletedDrawTarget> TakeCompletedTarget() noexcept;
+  [[nodiscard]] bool InstallTarget(std::unique_ptr<VulkanOffscreenTarget>& target) noexcept;
 
 private:
   void Contain() noexcept;
