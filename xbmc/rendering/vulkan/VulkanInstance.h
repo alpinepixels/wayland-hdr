@@ -1,0 +1,87 @@
+/*
+ *  Copyright (C) 2026 Team Kodi
+ *  SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#pragma once
+
+#include "VulkanDeviceSelection.h"
+
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace KODI::RENDERING::VULKAN
+{
+
+enum class VulkanInstanceStatus
+{
+  SUCCESS,
+  INSTANCE_EXTENSION_MISSING,
+  INSTANCE_CREATION_FAILED,
+  API_VERSION_UNSUPPORTED,
+};
+
+struct VulkanInstanceResult
+{
+  VulkanInstanceStatus status{VulkanInstanceStatus::INSTANCE_CREATION_FAILED};
+  uint32_t apiVersion{};
+  std::string diagnostic;
+};
+
+struct VulkanNativeApi
+{
+  PFN_vkEnumerateInstanceVersion enumerateInstanceVersion{};
+  PFN_vkEnumerateInstanceExtensionProperties enumerateInstanceExtensionProperties{};
+  PFN_vkCreateInstance createInstance{};
+  PFN_vkDestroyInstance destroyInstance{};
+  PFN_vkEnumeratePhysicalDevices enumeratePhysicalDevices{};
+  PFN_vkEnumerateDeviceExtensionProperties enumerateDeviceExtensionProperties{};
+  PFN_vkGetPhysicalDeviceProperties2 getPhysicalDeviceProperties2{};
+};
+
+class VulkanInstance
+{
+public:
+  VulkanInstance() = default;
+  VulkanInstance(VkInstance instance, PFN_vkDestroyInstance destroyInstance) noexcept;
+  ~VulkanInstance();
+
+  VulkanInstance(const VulkanInstance&) = delete;
+  VulkanInstance& operator=(const VulkanInstance&) = delete;
+  VulkanInstance(VulkanInstance&& other) noexcept;
+  VulkanInstance& operator=(VulkanInstance&& other) noexcept;
+
+  [[nodiscard]] VkInstance Get() const noexcept { return m_instance; }
+  [[nodiscard]] explicit operator bool() const noexcept { return m_instance != VK_NULL_HANDLE; }
+
+private:
+  void Reset() noexcept;
+
+  VkInstance m_instance{};
+  PFN_vkDestroyInstance m_destroyInstance{};
+};
+
+struct VulkanBackendCreationResult
+{
+  VulkanInstanceStatus status{VulkanInstanceStatus::INSTANCE_CREATION_FAILED};
+  std::unique_ptr<VulkanInstance> instance;
+  VulkanDeviceSelectionResult deviceSelection;
+  uint32_t apiVersion{};
+  std::string diagnostic;
+
+  [[nodiscard]] bool Succeeded() const noexcept
+  {
+    return status == VulkanInstanceStatus::SUCCESS && instance && deviceSelection.Succeeded();
+  }
+};
+
+[[nodiscard]] VulkanNativeApi SystemVulkanNativeApi();
+
+[[nodiscard]] VulkanBackendCreationResult CreateVulkanBackendFoundation(
+    const VulkanNativeApi& api,
+    std::optional<GraphicsPhysicalDeviceIdentity> expectedIdentity);
+
+} // namespace KODI::RENDERING::VULKAN
