@@ -1,6 +1,7 @@
 #pragma once
 
 #include "VulkanDeviceSelection.h"
+#include "VulkanQueueAuthority.h"
 #include "VulkanQueueSelection.h"
 #include "rendering/GraphicsExecutionContext.h"
 
@@ -72,6 +73,11 @@ public:
   {
     return m_identity;
   }
+  [[nodiscard]] VulkanQueueAuthority& QueueAuthority() noexcept { return *m_queueAuthority; }
+  [[nodiscard]] const VulkanQueueAuthority& QueueAuthority() const noexcept
+  {
+    return *m_queueAuthority;
+  }
 
 private:
   void Reset() noexcept;
@@ -82,6 +88,7 @@ private:
   VkQueue m_graphicsQueue{};
   VkQueue m_presentQueue{};
   GraphicsExecutionContextIdentity m_identity{};
+  std::unique_ptr<VulkanQueueAuthority> m_queueAuthority;
   uint32_t m_apiVersion{VK_API_VERSION_1_2};
 };
 

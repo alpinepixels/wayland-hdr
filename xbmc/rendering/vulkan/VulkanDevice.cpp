@@ -42,7 +42,11 @@ VulkanDevice::VulkanDevice(VkDevice device, PFN_vkDestroyDevice destroy, uint32_
     m_presentFamily(presentFamily),
     m_graphicsQueue(graphicsQueue),
     m_presentQueue(presentQueue),
-    m_identity(identity)
+    m_identity(identity),
+    m_queueAuthority(std::make_unique<VulkanQueueAuthority>(
+        identity,
+        std::vector<VulkanQueueAuthority::QueueBinding>{{{graphicsFamily, 0}, graphicsQueue},
+                                                         {{presentFamily, 0}, presentQueue}}))
 {
 }
 
@@ -59,6 +63,7 @@ VulkanDevice::VulkanDevice(VulkanDevice&& other) noexcept
     m_graphicsQueue(other.m_graphicsQueue),
     m_presentQueue(other.m_presentQueue),
     m_identity(other.m_identity),
+    m_queueAuthority(std::move(other.m_queueAuthority)),
     m_apiVersion(other.m_apiVersion)
 {
   other.m_device = VK_NULL_HANDLE;
@@ -78,6 +83,7 @@ VulkanDevice& VulkanDevice::operator=(VulkanDevice&& other) noexcept
     m_presentQueue = other.m_presentQueue;
     m_identity = other.m_identity;
     m_apiVersion = other.m_apiVersion;
+    m_queueAuthority = std::move(other.m_queueAuthority);
     other.m_device = VK_NULL_HANDLE;
     other.m_destroy = nullptr;
   }
@@ -86,6 +92,7 @@ VulkanDevice& VulkanDevice::operator=(VulkanDevice&& other) noexcept
 
 void VulkanDevice::Reset() noexcept
 {
+  m_queueAuthority.reset();
   if (m_device != VK_NULL_HANDLE && m_destroy)
     m_destroy(m_device, nullptr);
   m_device = VK_NULL_HANDLE;

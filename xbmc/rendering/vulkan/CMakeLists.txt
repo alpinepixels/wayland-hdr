@@ -1,7 +1,9 @@
 set(SOURCES VulkanLifetime.cpp
+            VulkanQueueAuthority.cpp
             VulkanPresentationState.cpp)
 
 set(HEADERS VulkanDevice.h
+            VulkanQueueAuthority.h
             VulkanQueueSelection.h
             VulkanDeviceSelection.h
             VulkanInstance.h
