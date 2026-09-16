@@ -20,6 +20,10 @@ public:
   VulkanGuiTextureResource(VulkanGuiTextureResource&&) noexcept = default;
   VulkanGuiTextureResource& operator=(VulkanGuiTextureResource&&) noexcept = default;
 
+  [[nodiscard]] VkImageView ImageView() const noexcept
+  {
+    return m_image ? m_image->View() : VK_NULL_HANDLE;
+  }
   [[nodiscard]] const GraphicsExecutionContextIdentity& ExecutionContext() const noexcept
   {
     return m_executionContext;

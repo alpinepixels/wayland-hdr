@@ -1,4 +1,5 @@
 #include "rendering/vulkan/VulkanGuiTextureUpload.h"
+#include "rendering/vulkan/VulkanGuiTextureBinding.h"
 #include "rendering/vulkan/test/VulkanTestFixtureHelpers.h"
 
 #include <array>
@@ -284,4 +285,152 @@ TEST_F(VulkanGuiTextureUploadTest, InvalidUploadCannotPublish)
   VulkanGuiTextureUpload upload(request, *pool, *completion, Api());
   EXPECT_EQ(upload.Initialize(), VulkanGuiTextureUploadStatus::INVALID_REQUEST);
   EXPECT_EQ(upload.PublishedResource(), nullptr);
+}
+
+namespace
+{
+struct DescriptorState
+{
+  VkSamplerCreateInfo nearest{};
+  VkSamplerCreateInfo linear{};
+  VkDescriptorSetLayoutBinding layoutBinding{};
+  VkDescriptorPoolCreateInfo poolInfo{};
+  VkDescriptorPoolSize poolSize{};
+  VkWriteDescriptorSet write{};
+  VkDescriptorImageInfo imageInfo{};
+  int samplerCreates{};
+  int samplerDestroys{};
+  int layoutDestroys{};
+  int poolDestroys{};
+  int setAllocates{};
+  int setFrees{};
+};
+
+DescriptorState* g_descriptorState{};
+const VkSampler NearestSampler = reinterpret_cast<VkSampler>(0x201);
+const VkSampler LinearSampler = reinterpret_cast<VkSampler>(0x202);
+const VkDescriptorSetLayout SetLayout = reinterpret_cast<VkDescriptorSetLayout>(0x203);
+const VkDescriptorPool DescriptorPool = reinterpret_cast<VkDescriptorPool>(0x204);
+const VkDescriptorSet DescriptorSet = reinterpret_cast<VkDescriptorSet>(0x205);
+
+VkResult VKAPI_PTR CreateSampler(VkDevice, const VkSamplerCreateInfo* info,
+                                 const VkAllocationCallbacks*, VkSampler* sampler)
+{
+  if (g_descriptorState->samplerCreates++ == 0)
+  {
+    g_descriptorState->nearest = *info;
+    *sampler = NearestSampler;
+  }
+  else
+  {
+    g_descriptorState->linear = *info;
+    *sampler = LinearSampler;
+  }
+  return VK_SUCCESS;
+}
+void VKAPI_PTR DestroySampler(VkDevice, VkSampler, const VkAllocationCallbacks*)
+{
+  ++g_descriptorState->samplerDestroys;
+}
+VkResult VKAPI_PTR CreateSetLayout(VkDevice, const VkDescriptorSetLayoutCreateInfo* info,
+                                   const VkAllocationCallbacks*, VkDescriptorSetLayout* layout)
+{
+  g_descriptorState->layoutBinding = *info->pBindings;
+  *layout = SetLayout;
+  return VK_SUCCESS;
+}
+void VKAPI_PTR DestroySetLayout(VkDevice, VkDescriptorSetLayout, const VkAllocationCallbacks*)
+{
+  ++g_descriptorState->layoutDestroys;
+}
+VkResult VKAPI_PTR CreatePool(VkDevice, const VkDescriptorPoolCreateInfo* info,
+                              const VkAllocationCallbacks*, VkDescriptorPool* pool)
+{
+  g_descriptorState->poolInfo = *info;
+  g_descriptorState->poolSize = *info->pPoolSizes;
+  *pool = DescriptorPool;
+  return VK_SUCCESS;
+}
+void VKAPI_PTR DestroyPool(VkDevice, VkDescriptorPool, const VkAllocationCallbacks*)
+{
+  ++g_descriptorState->poolDestroys;
+}
+VkResult VKAPI_PTR AllocateSet(VkDevice, const VkDescriptorSetAllocateInfo*, VkDescriptorSet* set)
+{
+  ++g_descriptorState->setAllocates;
+  *set = DescriptorSet;
+  return VK_SUCCESS;
+}
+VkResult VKAPI_PTR FreeSet(VkDevice, VkDescriptorPool, uint32_t, const VkDescriptorSet*)
+{
+  ++g_descriptorState->setFrees;
+  return VK_SUCCESS;
+}
+void VKAPI_PTR UpdateSets(VkDevice, uint32_t count, const VkWriteDescriptorSet* write,
+                          uint32_t, const VkCopyDescriptorSet*)
+{
+  ASSERT_EQ(count, 1U);
+  g_descriptorState->write = *write;
+  g_descriptorState->imageInfo = *write->pImageInfo;
+}
+
+VulkanGuiSamplerNativeApi SamplerApi()
+{
+  return {CreateSampler, DestroySampler};
+}
+VulkanGuiDescriptorNativeApi DescriptorApi()
+{
+  return {CreateSetLayout, DestroySetLayout, CreatePool, DestroyPool, AllocateSet, FreeSet,
+          UpdateSets};
+}
+} // namespace
+
+TEST_F(VulkanGuiTextureUploadTest, SamplerAndBindingUseExactImmutableContract)
+{
+  auto upload = MakeUpload();
+  ASSERT_EQ(upload->Initialize(), VulkanGuiTextureUploadStatus::SUCCESS);
+  state.command.counter = 0;
+  ASSERT_EQ(upload->Begin(), VulkanGuiTextureUploadStatus::SUCCESS);
+  EXPECT_EQ(upload->Poll(), VulkanGuiTextureUploadStatus::PENDING);
+  state.command.counter = 1;
+  EXPECT_EQ(upload->Poll(), VulkanGuiTextureUploadStatus::PENDING);
+  state.command.counter = 2;
+  EXPECT_EQ(upload->Poll(), VulkanGuiTextureUploadStatus::PENDING);
+  state.command.counter = 3;
+  ASSERT_EQ(upload->Poll(), VulkanGuiTextureUploadStatus::COMPLETE);
+  auto resource = upload->TakePublishedResource();
+  ASSERT_NE(resource, nullptr);
+
+  DescriptorState descriptorState;
+  g_descriptorState = &descriptorState;
+  VulkanGuiSamplerBank samplers(Device, Identity(), SamplerApi());
+  ASSERT_EQ(samplers.Initialize(), VulkanGuiSamplerBankStatus::SUCCESS);
+  EXPECT_EQ(descriptorState.nearest.minFilter, VK_FILTER_NEAREST);
+  EXPECT_EQ(descriptorState.nearest.magFilter, VK_FILTER_NEAREST);
+  EXPECT_EQ(descriptorState.linear.minFilter, VK_FILTER_LINEAR);
+  EXPECT_EQ(descriptorState.linear.magFilter, VK_FILTER_LINEAR);
+  EXPECT_EQ(descriptorState.nearest.addressModeU, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
+  EXPECT_EQ(descriptorState.nearest.addressModeV, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
+  EXPECT_EQ(descriptorState.nearest.anisotropyEnable, VK_FALSE);
+
+  VulkanGuiDescriptorPool pool(Device, Identity(), 1, DescriptorApi());
+  ASSERT_EQ(pool.Initialize(), VulkanGuiDescriptorPoolStatus::SUCCESS);
+  EXPECT_EQ(descriptorState.layoutBinding.binding, 0U);
+  EXPECT_EQ(descriptorState.layoutBinding.descriptorType, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+  EXPECT_EQ(descriptorState.layoutBinding.stageFlags, VK_SHADER_STAGE_FRAGMENT_BIT);
+  EXPECT_EQ(descriptorState.poolInfo.maxSets, 1U);
+  EXPECT_EQ(descriptorState.poolSize.descriptorCount, 1U);
+
+  std::unique_ptr<VulkanGuiTextureBinding> binding;
+  ASSERT_EQ(CreateVulkanGuiTextureBinding(resource, samplers, pool,
+                                          VulkanGuiSamplingPolicy::LINEAR_CLAMP, binding),
+            VulkanGuiTextureBindingStatus::SUCCESS);
+  EXPECT_EQ(resource, nullptr);
+  ASSERT_TRUE(binding->IsValid());
+  EXPECT_EQ(descriptorState.write.dstBinding, 0U);
+  EXPECT_EQ(descriptorState.write.descriptorCount, 1U);
+  EXPECT_EQ(descriptorState.write.descriptorType, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+  EXPECT_EQ(descriptorState.imageInfo.sampler, LinearSampler);
+  EXPECT_EQ(descriptorState.imageInfo.imageView, binding->ImageView());
+  EXPECT_EQ(descriptorState.imageInfo.imageLayout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 }
