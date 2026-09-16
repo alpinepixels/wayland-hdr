@@ -1,0 +1,260 @@
+#include "VulkanCommandPool.h"
+
+#include <algorithm>
+#include <utility>
+
+namespace KODI::RENDERING::VULKAN
+{
+
+VulkanCommandPool::VulkanCommandPool(VkDevice device,
+                                     VulkanQueueAuthority& queueAuthority,
+                                     GraphicsExecutionContextIdentity identity,
+                                     VulkanQueueCoordinate queue,
+                                     std::size_t capacity,
+                                     VulkanCommandNativeApi api)
+  : m_device(device),
+    m_queueAuthority(&queueAuthority),
+    m_identity(identity),
+    m_queue(queue),
+    m_api(api),
+    m_slots(capacity)
+{
+}
+
+VulkanCommandPool::~VulkanCommandPool()
+{
+  Reset();
+}
+
+VulkanCommandPool::VulkanCommandPool(VulkanCommandPool&& other) noexcept
+  : m_device(std::exchange(other.m_device, VK_NULL_HANDLE)),
+    m_queueAuthority(std::exchange(other.m_queueAuthority, nullptr)),
+    m_completionAuthority(std::exchange(other.m_completionAuthority, nullptr)),
+    m_identity(other.m_identity),
+    m_queue(other.m_queue),
+    m_api(other.m_api),
+    m_pool(std::exchange(other.m_pool, VK_NULL_HANDLE)),
+    m_slots(std::move(other.m_slots))
+{
+  other.m_identity = {};
+  other.m_queue = {};
+}
+
+VulkanCommandPool& VulkanCommandPool::operator=(VulkanCommandPool&& other) noexcept
+{
+  if (this != &other)
+  {
+    Reset();
+    m_device = std::exchange(other.m_device, VK_NULL_HANDLE);
+    m_queueAuthority = std::exchange(other.m_queueAuthority, nullptr);
+    m_completionAuthority = std::exchange(other.m_completionAuthority, nullptr);
+    m_identity = other.m_identity;
+    m_queue = other.m_queue;
+    m_api = other.m_api;
+    m_pool = std::exchange(other.m_pool, VK_NULL_HANDLE);
+    m_slots = std::move(other.m_slots);
+    other.m_identity = {};
+    other.m_queue = {};
+  }
+  return *this;
+}
+
+VulkanCommandPoolCreateStatus VulkanCommandPool::Initialize() noexcept
+{
+  if (m_device == VK_NULL_HANDLE || m_queueAuthority == nullptr || !m_identity.IsValid() ||
+      m_identity.backendType != GraphicsBackendType::VULKAN ||
+      m_identity != m_queueAuthority->ExecutionContext())
+    return VulkanCommandPoolCreateStatus::INVALID_EXECUTION_DOMAIN;
+  if (!m_queueAuthority->Contains(m_queue))
+    return VulkanCommandPoolCreateStatus::GRAPHICS_QUEUE_NOT_REGISTERED;
+  if (m_slots.empty() || m_api.createCommandPool == nullptr ||
+      m_api.destroyCommandPool == nullptr || m_api.allocateCommandBuffers == nullptr ||
+      m_api.resetCommandBuffer == nullptr || m_api.beginCommandBuffer == nullptr ||
+      m_api.endCommandBuffer == nullptr || m_api.queueSubmit == nullptr)
+    return m_slots.empty() ? VulkanCommandPoolCreateStatus::INVALID_CAPACITY
+                           : VulkanCommandPoolCreateStatus::CREATE_POOL_FAILED;
+
+  VkCommandPoolCreateInfo poolInfo{};
+  poolInfo.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+  poolInfo.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+  poolInfo.queueFamilyIndex = m_queue.family;
+  if (m_api.createCommandPool(m_device, &poolInfo, nullptr, &m_pool) != VK_SUCCESS)
+    return VulkanCommandPoolCreateStatus::CREATE_POOL_FAILED;
+
+  VkCommandBufferAllocateInfo allocateInfo{};
+  allocateInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+  allocateInfo.commandPool = m_pool;
+  allocateInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+  allocateInfo.commandBufferCount = static_cast<uint32_t>(m_slots.size());
+  std::vector<VkCommandBuffer> buffers(m_slots.size());
+  if (m_api.allocateCommandBuffers(m_device, &allocateInfo, buffers.data()) != VK_SUCCESS)
+  {
+    m_api.destroyCommandPool(m_device, m_pool, nullptr);
+    m_pool = VK_NULL_HANDLE;
+    return VulkanCommandPoolCreateStatus::ALLOCATE_BUFFERS_FAILED;
+  }
+  for (std::size_t i = 0; i < m_slots.size(); ++i)
+    m_slots[i].commandBuffer = buffers[i];
+  return VulkanCommandPoolCreateStatus::SUCCESS;
+}
+
+VulkanCommandBeginStatus VulkanCommandPool::Begin(
+    VulkanCommandRecording& recording, const GraphicsExecutionContextIdentity& identity) noexcept
+{
+  recording = {};
+  if (identity != m_identity)
+    return VulkanCommandBeginStatus::INVALID_EXECUTION_DOMAIN;
+  if (m_pool == VK_NULL_HANDLE)
+    return VulkanCommandBeginStatus::NOT_INITIALIZED;
+  auto it = std::find_if(m_slots.begin(), m_slots.end(),
+                         [](const Slot& slot) { return slot.state == VulkanCommandSlotState::FREE; });
+  if (it == m_slots.end())
+    return VulkanCommandBeginStatus::CAPACITY_EXHAUSTED;
+  const auto slotIndex = static_cast<std::size_t>(std::distance(m_slots.begin(), it));
+  if (m_api.resetCommandBuffer(it->commandBuffer, 0) != VK_SUCCESS)
+    return VulkanCommandBeginStatus::RESET_FAILED;
+  VkCommandBufferBeginInfo beginInfo{};
+  beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+  if (m_api.beginCommandBuffer(it->commandBuffer, &beginInfo) != VK_SUCCESS)
+    return VulkanCommandBeginStatus::BEGIN_FAILED;
+  it->state = VulkanCommandSlotState::RECORDING;
+  recording = {slotIndex, it->commandBuffer, m_identity};
+  return VulkanCommandBeginStatus::SUCCESS;
+}
+
+VulkanCommandEndStatus VulkanCommandPool::End(
+    const VulkanCommandRecording& recording,
+    const GraphicsExecutionContextIdentity& identity) noexcept
+{
+  if (identity != m_identity)
+    return VulkanCommandEndStatus::INVALID_RECORDING;
+  auto* slot = Find(recording);
+  if (slot == nullptr || slot->state != VulkanCommandSlotState::RECORDING)
+    return VulkanCommandEndStatus::INVALID_RECORDING;
+  if (m_api.endCommandBuffer(slot->commandBuffer) != VK_SUCCESS)
+    return VulkanCommandEndStatus::END_FAILED;
+  slot->state = VulkanCommandSlotState::EXECUTABLE;
+  return VulkanCommandEndStatus::SUCCESS;
+}
+
+VulkanCommandSubmitStatus VulkanCommandPool::Submit(
+    const VulkanCommandRecording& recording,
+    const GraphicsExecutionContextIdentity& identity,
+    VulkanCompletionAuthority& completion) noexcept
+{
+  if (identity != m_identity || completion.ExecutionContext() != m_identity)
+    return VulkanCommandSubmitStatus::INVALID_EXECUTION_DOMAIN;
+  auto* slot = Find(recording);
+  if (slot == nullptr || slot->state != VulkanCommandSlotState::EXECUTABLE)
+    return VulkanCommandSubmitStatus::INVALID_COMMAND;
+  const auto queue = m_queueAuthority ? m_queueAuthority->Queue(m_queue) : std::nullopt;
+  auto lock = m_queueAuthority ? m_queueAuthority->Acquire(m_queue)
+                               : std::optional<VulkanQueueLock>{};
+  if (!queue || !lock || !lock->IsHeld())
+    return VulkanCommandSubmitStatus::QUEUE_NOT_REGISTERED;
+  VkSubmitInfo submitInfo{};
+  submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+  submitInfo.commandBufferCount = 1;
+  submitInfo.pCommandBuffers = &slot->commandBuffer;
+  const VkResult result = m_api.queueSubmit(*queue, 1, &submitInfo, VK_NULL_HANDLE);
+  if (result != VK_SUCCESS)
+  {
+    slot->state = VulkanCommandSlotState::SUBMITTED_EVIDENCE_UNAVAILABLE;
+    return result == VK_ERROR_DEVICE_LOST ? VulkanCommandSubmitStatus::DEVICE_LOST
+                                          : VulkanCommandSubmitStatus::QUEUE_SUBMIT_FAILED;
+  }
+  lock.reset();
+  m_completionAuthority = &completion;
+
+  VulkanCompletionToken token;
+  if (completion.IssueMarker(token) != VulkanCompletionIssueStatus::SUCCESS)
+  {
+    slot->state = VulkanCommandSlotState::SUBMITTED_EVIDENCE_UNAVAILABLE;
+    return VulkanCommandSubmitStatus::COMPLETION_MARKER_FAILED;
+  }
+  slot->completion = token;
+  slot->state = VulkanCommandSlotState::SUBMITTED_PENDING;
+  return VulkanCommandSubmitStatus::SUCCESS;
+}
+
+VulkanCommandPollStatus VulkanCommandPool::Poll(
+    const VulkanCommandRecording& recording,
+    const GraphicsExecutionContextIdentity& identity) noexcept
+{
+  if (identity != m_identity)
+    return VulkanCommandPollStatus::WRONG_EXECUTION_DOMAIN;
+  auto* slot = Find(recording);
+  if (slot == nullptr)
+    return VulkanCommandPollStatus::INVALID_COMMAND;
+  if (slot->state == VulkanCommandSlotState::SUBMITTED_EVIDENCE_UNAVAILABLE)
+    return VulkanCommandPollStatus::COMPLETION_EVIDENCE_UNAVAILABLE;
+  if (slot->state != VulkanCommandSlotState::SUBMITTED_PENDING)
+    return VulkanCommandPollStatus::INVALID_COMMAND;
+  if (m_completionAuthority == nullptr)
+    return VulkanCommandPollStatus::COMPLETION_EVIDENCE_UNAVAILABLE;
+  const auto status = m_completionAuthority->Poll(slot->completion);
+  if (status == VulkanCompletionPollStatus::PENDING)
+    return VulkanCommandPollStatus::PENDING;
+  if (status == VulkanCompletionPollStatus::COMPLETE)
+  {
+    slot->state = VulkanCommandSlotState::FREE;
+    slot->completion = {};
+    return VulkanCommandPollStatus::COMPLETE;
+  }
+  if (status == VulkanCompletionPollStatus::DEVICE_LOST)
+    return VulkanCommandPollStatus::DEVICE_LOST;
+  if (status == VulkanCompletionPollStatus::WRONG_EXECUTION_DOMAIN)
+    return VulkanCommandPollStatus::WRONG_EXECUTION_DOMAIN;
+  return VulkanCommandPollStatus::QUERY_FAILED;
+}
+
+std::size_t VulkanCommandPool::FreeSlots() const noexcept
+{
+  return static_cast<std::size_t>(std::count_if(
+      m_slots.begin(), m_slots.end(), [](const Slot& slot) {
+        return slot.state == VulkanCommandSlotState::FREE;
+      }));
+}
+
+bool VulkanCommandPool::IsQuiescent() const noexcept
+{
+  return std::all_of(m_slots.begin(), m_slots.end(), [](const Slot& slot) {
+    return slot.state == VulkanCommandSlotState::FREE;
+  });
+}
+
+VulkanCommandSlotState VulkanCommandPool::State(std::size_t slot) const noexcept
+{
+  return slot < m_slots.size() ? m_slots[slot].state
+                               : VulkanCommandSlotState::SUBMITTED_EVIDENCE_UNAVAILABLE;
+}
+
+VulkanCommandPool::Slot* VulkanCommandPool::Find(const VulkanCommandRecording& recording) noexcept
+{
+  if (!recording.IsValid() || recording.executionContext != m_identity ||
+      recording.slot >= m_slots.size() || m_slots[recording.slot].commandBuffer != recording.commandBuffer)
+    return nullptr;
+  return &m_slots[recording.slot];
+}
+
+const VulkanCommandPool::Slot* VulkanCommandPool::Find(
+    const VulkanCommandRecording& recording) const noexcept
+{
+  if (!recording.IsValid() || recording.executionContext != m_identity ||
+      recording.slot >= m_slots.size() || m_slots[recording.slot].commandBuffer != recording.commandBuffer)
+    return nullptr;
+  return &m_slots[recording.slot];
+}
+
+void VulkanCommandPool::Reset() noexcept
+{
+  if (m_pool != VK_NULL_HANDLE && m_api.destroyCommandPool != nullptr && IsQuiescent())
+    m_api.destroyCommandPool(m_device, m_pool, nullptr);
+  if (IsQuiescent())
+  {
+    m_pool = VK_NULL_HANDLE;
+    m_completionAuthority = nullptr;
+  }
+}
+
+} // namespace KODI::RENDERING::VULKAN

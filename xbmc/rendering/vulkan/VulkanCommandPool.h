@@ -1,0 +1,158 @@
+#pragma once
+
+#include "VulkanCompletionAuthority.h"
+#include "VulkanQueueAuthority.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+
+#include <vulkan/vulkan.h>
+
+namespace KODI::RENDERING::VULKAN
+{
+
+enum class VulkanCommandSlotState
+{
+  FREE,
+  RECORDING,
+  EXECUTABLE,
+  SUBMITTED_PENDING,
+  SUBMITTED_EVIDENCE_UNAVAILABLE,
+};
+
+enum class VulkanCommandPoolCreateStatus
+{
+  SUCCESS,
+  INVALID_EXECUTION_DOMAIN,
+  GRAPHICS_QUEUE_NOT_REGISTERED,
+  INVALID_CAPACITY,
+  CREATE_POOL_FAILED,
+  ALLOCATE_BUFFERS_FAILED,
+};
+
+enum class VulkanCommandBeginStatus
+{
+  SUCCESS,
+  INVALID_EXECUTION_DOMAIN,
+  NOT_INITIALIZED,
+  CAPACITY_EXHAUSTED,
+  RESET_FAILED,
+  BEGIN_FAILED,
+};
+
+enum class VulkanCommandEndStatus
+{
+  SUCCESS,
+  INVALID_RECORDING,
+  END_FAILED,
+};
+
+enum class VulkanCommandSubmitStatus
+{
+  SUCCESS,
+  INVALID_EXECUTION_DOMAIN,
+  INVALID_COMMAND,
+  QUEUE_NOT_REGISTERED,
+  QUEUE_SUBMIT_FAILED,
+  DEVICE_LOST,
+  COMPLETION_MARKER_FAILED,
+};
+
+enum class VulkanCommandPollStatus
+{
+  PENDING,
+  COMPLETE,
+  INVALID_COMMAND,
+  COMPLETION_EVIDENCE_UNAVAILABLE,
+  DEVICE_LOST,
+  WRONG_EXECUTION_DOMAIN,
+  QUERY_FAILED,
+};
+
+struct VulkanCommandNativeApi
+{
+  PFN_vkCreateCommandPool createCommandPool{vkCreateCommandPool};
+  PFN_vkDestroyCommandPool destroyCommandPool{vkDestroyCommandPool};
+  PFN_vkAllocateCommandBuffers allocateCommandBuffers{vkAllocateCommandBuffers};
+  PFN_vkResetCommandBuffer resetCommandBuffer{vkResetCommandBuffer};
+  PFN_vkBeginCommandBuffer beginCommandBuffer{vkBeginCommandBuffer};
+  PFN_vkEndCommandBuffer endCommandBuffer{vkEndCommandBuffer};
+  PFN_vkQueueSubmit queueSubmit{vkQueueSubmit};
+};
+
+struct VulkanCommandRecording
+{
+  std::size_t slot{static_cast<std::size_t>(-1)};
+  VkCommandBuffer commandBuffer{};
+  GraphicsExecutionContextIdentity executionContext;
+
+  [[nodiscard]] bool IsValid() const noexcept
+  {
+    return slot != static_cast<std::size_t>(-1) && commandBuffer != VK_NULL_HANDLE &&
+           executionContext.IsValid();
+  }
+};
+
+class VulkanCommandPool
+{
+public:
+  VulkanCommandPool() = default;
+  VulkanCommandPool(VkDevice device,
+                    VulkanQueueAuthority& queueAuthority,
+                    GraphicsExecutionContextIdentity identity,
+                    VulkanQueueCoordinate queue,
+                    std::size_t capacity,
+                    VulkanCommandNativeApi api = {});
+  ~VulkanCommandPool();
+
+  VulkanCommandPool(const VulkanCommandPool&) = delete;
+  VulkanCommandPool& operator=(const VulkanCommandPool&) = delete;
+  VulkanCommandPool(VulkanCommandPool&& other) noexcept;
+  VulkanCommandPool& operator=(VulkanCommandPool&& other) noexcept;
+
+  [[nodiscard]] VulkanCommandPoolCreateStatus Initialize() noexcept;
+  [[nodiscard]] VulkanCommandBeginStatus Begin(
+      VulkanCommandRecording& recording,
+      const GraphicsExecutionContextIdentity& identity) noexcept;
+  [[nodiscard]] VulkanCommandEndStatus End(
+      const VulkanCommandRecording& recording,
+      const GraphicsExecutionContextIdentity& identity) noexcept;
+  [[nodiscard]] VulkanCommandSubmitStatus Submit(
+      const VulkanCommandRecording& recording,
+      const GraphicsExecutionContextIdentity& identity,
+      VulkanCompletionAuthority& completion) noexcept;
+  [[nodiscard]] VulkanCommandPollStatus Poll(
+      const VulkanCommandRecording& recording,
+      const GraphicsExecutionContextIdentity& identity) noexcept;
+
+  [[nodiscard]] VkCommandPool NativePool() const noexcept { return m_pool; }
+  [[nodiscard]] std::size_t Capacity() const noexcept { return m_slots.size(); }
+  [[nodiscard]] std::size_t FreeSlots() const noexcept;
+  [[nodiscard]] bool IsQuiescent() const noexcept;
+  [[nodiscard]] bool CanDestroy() const noexcept { return IsQuiescent(); }
+  [[nodiscard]] VulkanCommandSlotState State(std::size_t slot) const noexcept;
+
+private:
+  struct Slot
+  {
+    VkCommandBuffer commandBuffer{};
+    VulkanCommandSlotState state{VulkanCommandSlotState::FREE};
+    VulkanCompletionToken completion;
+  };
+
+  void Reset() noexcept;
+  [[nodiscard]] Slot* Find(const VulkanCommandRecording& recording) noexcept;
+  [[nodiscard]] const Slot* Find(const VulkanCommandRecording& recording) const noexcept;
+
+  VkDevice m_device{};
+  VulkanQueueAuthority* m_queueAuthority{};
+  VulkanCompletionAuthority* m_completionAuthority{};
+  GraphicsExecutionContextIdentity m_identity;
+  VulkanQueueCoordinate m_queue;
+  VulkanCommandNativeApi m_api;
+  VkCommandPool m_pool{};
+  std::vector<Slot> m_slots;
+};
+
+} // namespace KODI::RENDERING::VULKAN

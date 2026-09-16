@@ -1,0 +1,309 @@
+#include "rendering/vulkan/VulkanCommandPool.h"
+
+#include <memory>
+#include <utility>
+#include <vector>
+
+#include <gtest/gtest.h>
+
+using namespace KODI::RENDERING;
+using namespace KODI::RENDERING::VULKAN;
+
+namespace
+{
+const VkDevice Device = reinterpret_cast<VkDevice>(0x31);
+const VkQueue Queue = reinterpret_cast<VkQueue>(0x41);
+const VkCommandPool Pool = reinterpret_cast<VkCommandPool>(0x51);
+const VkCommandBuffer Buffer0 = reinterpret_cast<VkCommandBuffer>(0x61);
+const VkCommandBuffer Buffer1 = reinterpret_cast<VkCommandBuffer>(0x62);
+const VkSemaphore Semaphore = reinterpret_cast<VkSemaphore>(0x71);
+
+GraphicsExecutionContextIdentity Identity(uint64_t generation = 19)
+{
+  return {GraphicsBackendType::VULKAN, GraphicsPhysicalDeviceIdentity{7}, generation};
+}
+
+struct CommandState
+{
+  VkCommandPoolCreateInfo poolInfo{};
+  VkCommandBufferAllocateInfo allocateInfo{};
+  VkCommandBuffer submitted{};
+  VkResult createResult{VK_SUCCESS};
+  VkResult allocateResult{VK_SUCCESS};
+  VkResult resetResult{VK_SUCCESS};
+  VkResult beginResult{VK_SUCCESS};
+  VkResult endResult{VK_SUCCESS};
+  VkResult submitResult{VK_SUCCESS};
+  int createCalls{};
+  int destroyCalls{};
+  int allocateCalls{};
+  int resetCalls{};
+  int beginCalls{};
+  int endCalls{};
+  int submitCalls{};
+};
+
+struct CompletionState
+{
+  uint64_t counter{};
+  VkResult queryResult{VK_SUCCESS};
+  int createCalls{};
+  int destroyCalls{};
+  int submitCalls{};
+  int queryCalls{};
+};
+
+CommandState* g_command{};
+CompletionState* g_completion{};
+
+VKAPI_ATTR VkResult VKAPI_CALL CreatePool(VkDevice, const VkCommandPoolCreateInfo* info,
+                                           const VkAllocationCallbacks*, VkCommandPool* pool)
+{
+  ++g_command->createCalls; g_command->poolInfo = *info; *pool = Pool; return g_command->createResult;
+}
+VKAPI_ATTR void VKAPI_CALL DestroyPool(VkDevice, VkCommandPool, const VkAllocationCallbacks*)
+{
+  ++g_command->destroyCalls;
+}
+VKAPI_ATTR VkResult VKAPI_CALL Allocate(VkDevice, const VkCommandBufferAllocateInfo* info,
+                                         VkCommandBuffer* buffers)
+{
+  ++g_command->allocateCalls; g_command->allocateInfo = *info;
+  buffers[0] = Buffer0; if (info->commandBufferCount > 1) buffers[1] = Buffer1;
+  return g_command->allocateResult;
+}
+VKAPI_ATTR VkResult VKAPI_CALL ResetBuffer(VkCommandBuffer, VkCommandBufferResetFlags)
+{
+  ++g_command->resetCalls; return g_command->resetResult;
+}
+VKAPI_ATTR VkResult VKAPI_CALL BeginBuffer(VkCommandBuffer, const VkCommandBufferBeginInfo*)
+{
+  ++g_command->beginCalls; return g_command->beginResult;
+}
+VKAPI_ATTR VkResult VKAPI_CALL EndBuffer(VkCommandBuffer)
+{
+  ++g_command->endCalls; return g_command->endResult;
+}
+VKAPI_ATTR VkResult VKAPI_CALL SubmitCommand(VkQueue, uint32_t, const VkSubmitInfo* info, VkFence)
+{
+  ++g_command->submitCalls; g_command->submitted = *info->pCommandBuffers; return g_command->submitResult;
+}
+VKAPI_ATTR VkResult VKAPI_CALL CreateSemaphore(VkDevice, const VkSemaphoreCreateInfo*,
+                                                const VkAllocationCallbacks*, VkSemaphore* semaphore)
+{
+  ++g_completion->createCalls; *semaphore = Semaphore; return VK_SUCCESS;
+}
+VKAPI_ATTR void VKAPI_CALL DestroySemaphore(VkDevice, VkSemaphore, const VkAllocationCallbacks*)
+{
+  ++g_completion->destroyCalls;
+}
+VKAPI_ATTR VkResult VKAPI_CALL SubmitMarker(VkQueue, uint32_t, const VkSubmitInfo*, VkFence)
+{
+  ++g_completion->submitCalls; return VK_SUCCESS;
+}
+VKAPI_ATTR VkResult VKAPI_CALL Counter(VkDevice, VkSemaphore, uint64_t* value)
+{
+  ++g_completion->queryCalls; *value = g_completion->counter; return g_completion->queryResult;
+}
+
+VulkanCommandNativeApi CommandApi()
+{
+  return {CreatePool, DestroyPool, Allocate, ResetBuffer, BeginBuffer, EndBuffer, SubmitCommand};
+}
+VulkanCompletionApi CompletionApi()
+{
+  return {CreateSemaphore, DestroySemaphore, SubmitMarker, Counter};
+}
+} // namespace
+
+class VulkanCommandPoolTest : public testing::Test
+{
+protected:
+  CommandState command;
+  CompletionState completionState;
+  std::unique_ptr<VulkanQueueAuthority> queues;
+  std::unique_ptr<VulkanCompletionAuthority> completion;
+
+  void SetUp() override
+  {
+    g_command = &command; g_completion = &completionState;
+    queues = std::make_unique<VulkanQueueAuthority>(
+        Identity(), std::vector<VulkanQueueAuthority::QueueBinding>{{{{3, 0}, Queue}}});
+    completion = std::make_unique<VulkanCompletionAuthority>(
+        Device, *queues, Identity(), VulkanQueueCoordinate{3, 0}, UINT64_MAX, CompletionApi());
+    ASSERT_EQ(completion->Initialize(), VulkanCompletionCreateStatus::SUCCESS);
+  }
+  void TearDown() override
+  {
+    completion.reset();
+    queues.reset();
+    g_command = nullptr;
+    g_completion = nullptr;
+  }
+
+  std::unique_ptr<VulkanCommandPool> Make(std::size_t capacity = 2,
+                                           GraphicsExecutionContextIdentity identity = Identity(),
+                                           VulkanQueueCoordinate queue = {3, 0})
+  {
+    return std::make_unique<VulkanCommandPool>(Device, *queues, identity, queue, capacity,
+                                               CommandApi());
+  }
+};
+
+TEST_F(VulkanCommandPoolTest, InitializesExactPoolFamilyAndCapacity)
+{
+  auto pool = Make();
+  ASSERT_EQ(pool->Initialize(), VulkanCommandPoolCreateStatus::SUCCESS);
+  EXPECT_EQ(pool->NativePool(), Pool);
+  EXPECT_EQ(pool->Capacity(), 2U);
+  EXPECT_EQ(command.poolInfo.queueFamilyIndex, 3U);
+  EXPECT_TRUE(command.poolInfo.flags & VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT);
+  EXPECT_EQ(command.allocateInfo.commandBufferCount, 2U);
+}
+
+TEST_F(VulkanCommandPoolTest, BeginEndStateMachineAndNoQueueOperation)
+{
+  auto pool = Make(1); ASSERT_EQ(pool->Initialize(), VulkanCommandPoolCreateStatus::SUCCESS);
+  VulkanCommandRecording recording;
+  EXPECT_EQ(pool->Begin(recording, Identity()), VulkanCommandBeginStatus::SUCCESS);
+  EXPECT_EQ(pool->State(0), VulkanCommandSlotState::RECORDING);
+  EXPECT_EQ(command.submitCalls, 0);
+  EXPECT_EQ(pool->End(recording, Identity()), VulkanCommandEndStatus::SUCCESS);
+  EXPECT_EQ(pool->State(0), VulkanCommandSlotState::EXECUTABLE);
+}
+
+TEST_F(VulkanCommandPoolTest, CapacityExhaustionHasNoNativeSideEffect)
+{
+  auto pool = Make(1); ASSERT_EQ(pool->Initialize(), VulkanCommandPoolCreateStatus::SUCCESS);
+  VulkanCommandRecording first, second;
+  ASSERT_EQ(pool->Begin(first, Identity()), VulkanCommandBeginStatus::SUCCESS);
+  EXPECT_EQ(pool->Begin(second, Identity()), VulkanCommandBeginStatus::CAPACITY_EXHAUSTED);
+  EXPECT_EQ(command.beginCalls, 1);
+}
+
+TEST_F(VulkanCommandPoolTest, StaleIdentityRejectedBeforeRecording)
+{
+  auto pool = Make(1); ASSERT_EQ(pool->Initialize(), VulkanCommandPoolCreateStatus::SUCCESS);
+  VulkanCommandRecording recording;
+  EXPECT_EQ(pool->Begin(recording, Identity(20)), VulkanCommandBeginStatus::INVALID_EXECUTION_DOMAIN);
+  EXPECT_EQ(command.resetCalls, 0);
+}
+
+TEST_F(VulkanCommandPoolTest, UnknownQueueRejectedBeforePoolCreation)
+{
+  auto pool = Make(1, Identity(), {9, 0});
+  EXPECT_EQ(pool->Initialize(), VulkanCommandPoolCreateStatus::GRAPHICS_QUEUE_NOT_REGISTERED);
+  EXPECT_EQ(command.createCalls, 0);
+}
+
+TEST_F(VulkanCommandPoolTest, BeginFailureIsAtomic)
+{
+  command.beginResult = VK_ERROR_INITIALIZATION_FAILED;
+  auto pool = Make(1); ASSERT_EQ(pool->Initialize(), VulkanCommandPoolCreateStatus::SUCCESS);
+  VulkanCommandRecording recording;
+  EXPECT_EQ(pool->Begin(recording, Identity()), VulkanCommandBeginStatus::BEGIN_FAILED);
+  EXPECT_EQ(pool->State(0), VulkanCommandSlotState::FREE);
+}
+
+TEST_F(VulkanCommandPoolTest, EndFailureDoesNotPublishExecutable)
+{
+  command.endResult = VK_ERROR_INITIALIZATION_FAILED;
+  auto pool = Make(1); ASSERT_EQ(pool->Initialize(), VulkanCommandPoolCreateStatus::SUCCESS);
+  VulkanCommandRecording recording; ASSERT_EQ(pool->Begin(recording, Identity()), VulkanCommandBeginStatus::SUCCESS);
+  EXPECT_EQ(pool->End(recording, Identity()), VulkanCommandEndStatus::END_FAILED);
+  EXPECT_EQ(pool->State(0), VulkanCommandSlotState::RECORDING);
+  EXPECT_EQ(pool->Submit(recording, Identity(), *completion), VulkanCommandSubmitStatus::INVALID_COMMAND);
+}
+
+TEST_F(VulkanCommandPoolTest, SubmitUsesAuthorityAndRetainsToken)
+{
+  auto pool = Make(1); ASSERT_EQ(pool->Initialize(), VulkanCommandPoolCreateStatus::SUCCESS);
+  VulkanCommandRecording recording; ASSERT_EQ(pool->Begin(recording, Identity()), VulkanCommandBeginStatus::SUCCESS);
+  ASSERT_EQ(pool->End(recording, Identity()), VulkanCommandEndStatus::SUCCESS);
+  EXPECT_EQ(pool->Submit(recording, Identity(), *completion), VulkanCommandSubmitStatus::SUCCESS);
+  EXPECT_EQ(command.submitted, Buffer0);
+  EXPECT_EQ(pool->State(0), VulkanCommandSlotState::SUBMITTED_PENDING);
+  EXPECT_EQ(completionState.submitCalls, 1);
+}
+
+TEST_F(VulkanCommandPoolTest, PendingDoesNotReclaimAndCompleteDoes)
+{
+  auto pool = Make(1); ASSERT_EQ(pool->Initialize(), VulkanCommandPoolCreateStatus::SUCCESS);
+  VulkanCommandRecording recording; ASSERT_EQ(pool->Begin(recording, Identity()), VulkanCommandBeginStatus::SUCCESS);
+  ASSERT_EQ(pool->End(recording, Identity()), VulkanCommandEndStatus::SUCCESS);
+  ASSERT_EQ(pool->Submit(recording, Identity(), *completion), VulkanCommandSubmitStatus::SUCCESS);
+  EXPECT_EQ(pool->Poll(recording, Identity()), VulkanCommandPollStatus::PENDING);
+  EXPECT_EQ(pool->State(0), VulkanCommandSlotState::SUBMITTED_PENDING);
+  completionState.counter = 1;
+  EXPECT_EQ(pool->Poll(recording, Identity()), VulkanCommandPollStatus::COMPLETE);
+  EXPECT_EQ(pool->State(0), VulkanCommandSlotState::FREE);
+}
+
+TEST_F(VulkanCommandPoolTest, ReclaimedSlotResetsAndReuses)
+{
+  auto pool = Make(1); ASSERT_EQ(pool->Initialize(), VulkanCommandPoolCreateStatus::SUCCESS);
+  VulkanCommandRecording recording; ASSERT_EQ(pool->Begin(recording, Identity()), VulkanCommandBeginStatus::SUCCESS);
+  ASSERT_EQ(pool->End(recording, Identity()), VulkanCommandEndStatus::SUCCESS);
+  ASSERT_EQ(pool->Submit(recording, Identity(), *completion), VulkanCommandSubmitStatus::SUCCESS);
+  completionState.counter = 1; ASSERT_EQ(pool->Poll(recording, Identity()), VulkanCommandPollStatus::COMPLETE);
+  VulkanCommandRecording next; EXPECT_EQ(pool->Begin(next, Identity()), VulkanCommandBeginStatus::SUCCESS);
+  EXPECT_EQ(command.resetCalls, 2);
+}
+
+TEST_F(VulkanCommandPoolTest, SubmitFailureIsNonReusable)
+{
+  command.submitResult = VK_ERROR_DEVICE_LOST;
+  auto pool = Make(1); ASSERT_EQ(pool->Initialize(), VulkanCommandPoolCreateStatus::SUCCESS);
+  VulkanCommandRecording recording; ASSERT_EQ(pool->Begin(recording, Identity()), VulkanCommandBeginStatus::SUCCESS);
+  ASSERT_EQ(pool->End(recording, Identity()), VulkanCommandEndStatus::SUCCESS);
+  EXPECT_EQ(pool->Submit(recording, Identity(), *completion), VulkanCommandSubmitStatus::DEVICE_LOST);
+  EXPECT_EQ(pool->State(0), VulkanCommandSlotState::SUBMITTED_EVIDENCE_UNAVAILABLE);
+  EXPECT_EQ(pool->Begin(recording, Identity()), VulkanCommandBeginStatus::CAPACITY_EXHAUSTED);
+}
+
+TEST_F(VulkanCommandPoolTest, MarkerFailureIsNonReusable)
+{
+  completionState.queryResult = VK_ERROR_DEVICE_LOST;
+  auto pool = Make(1); ASSERT_EQ(pool->Initialize(), VulkanCommandPoolCreateStatus::SUCCESS);
+  VulkanCommandRecording recording; ASSERT_EQ(pool->Begin(recording, Identity()), VulkanCommandBeginStatus::SUCCESS);
+  ASSERT_EQ(pool->End(recording, Identity()), VulkanCommandEndStatus::SUCCESS);
+  EXPECT_EQ(pool->Submit(recording, Identity(), *completion), VulkanCommandSubmitStatus::COMPLETION_MARKER_FAILED);
+  EXPECT_EQ(pool->State(0), VulkanCommandSlotState::SUBMITTED_EVIDENCE_UNAVAILABLE);
+}
+
+TEST_F(VulkanCommandPoolTest, QueryFailureNeverReclaims)
+{
+  auto pool = Make(1); ASSERT_EQ(pool->Initialize(), VulkanCommandPoolCreateStatus::SUCCESS);
+  VulkanCommandRecording recording; ASSERT_EQ(pool->Begin(recording, Identity()), VulkanCommandBeginStatus::SUCCESS);
+  ASSERT_EQ(pool->End(recording, Identity()), VulkanCommandEndStatus::SUCCESS);
+  ASSERT_EQ(pool->Submit(recording, Identity(), *completion), VulkanCommandSubmitStatus::SUCCESS);
+  completionState.queryResult = VK_ERROR_UNKNOWN;
+  EXPECT_EQ(pool->Poll(recording, Identity()), VulkanCommandPollStatus::QUERY_FAILED);
+  EXPECT_EQ(pool->State(0), VulkanCommandSlotState::SUBMITTED_PENDING);
+}
+
+TEST_F(VulkanCommandPoolTest, NoWaitOrPrivateCompletionResources)
+{
+  auto pool = Make(1); ASSERT_EQ(pool->Initialize(), VulkanCommandPoolCreateStatus::SUCCESS);
+  EXPECT_EQ(completionState.createCalls, 1);
+  EXPECT_EQ(pool->CanDestroy(), true);
+  EXPECT_EQ(pool->State(0), VulkanCommandSlotState::FREE);
+}
+
+TEST_F(VulkanCommandPoolTest, DestructionDestroysPoolOnceWhenQuiescent)
+{
+  {
+    auto pool = Make(1); ASSERT_EQ(pool->Initialize(), VulkanCommandPoolCreateStatus::SUCCESS);
+  }
+  EXPECT_EQ(command.destroyCalls, 1);
+}
+
+TEST_F(VulkanCommandPoolTest, MovePreservesPoolAndIdentity)
+{
+  auto first = Make(1); ASSERT_EQ(first->Initialize(), VulkanCommandPoolCreateStatus::SUCCESS);
+  VulkanCommandPool moved(std::move(*first));
+  EXPECT_EQ(moved.NativePool(), Pool);
+  VulkanCommandRecording recording;
+  EXPECT_EQ(moved.Begin(recording, Identity()), VulkanCommandBeginStatus::SUCCESS);
+  EXPECT_EQ(moved.State(0), VulkanCommandSlotState::RECORDING);
+}
