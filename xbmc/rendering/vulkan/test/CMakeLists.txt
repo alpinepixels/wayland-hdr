@@ -17,6 +17,7 @@ if(CORE_SYSTEM_NAME STREQUAL linux AND ENABLE_STATIC_LIBS)
   add_executable(vulkan-libplacebo-host-qualification
                  VulkanLibplaceboHostQualification.cpp
                  ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanDevice.cpp
+                 ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanCompletionAuthority.cpp
                  ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanDeviceSelection.cpp
                  ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanInstance.cpp
                  ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanLibplaceboBackend.cpp

@@ -93,6 +93,11 @@ if(TARGET ${APP_NAME_LC}::LibPlacebo)
                       LinuxRendererGLColorTranslation.h)
 endif()
 
+if(TARGET ${APP_NAME_LC}::LibPlacebo AND CORE_SYSTEM_NAME STREQUAL linux)
+  list(APPEND SOURCES LibPlacebo/VulkanLibplaceboCompletionProvider.cpp)
+  list(APPEND HEADERS LibPlacebo/VulkanLibplaceboCompletionProvider.h)
+endif()
+
 if(TARGET ${APP_NAME_LC}::LibPlacebo AND TARGET ${APP_NAME_LC}::OpenGl)
   list(APPEND SOURCES LibPlacebo/OpenGLLibplaceboBackend.cpp
                       LibPlacebo/OpenGLLibplaceboBackendFactory.cpp

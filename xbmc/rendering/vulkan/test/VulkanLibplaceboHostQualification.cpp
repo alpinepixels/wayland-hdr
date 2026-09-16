@@ -1,13 +1,16 @@
+#include "rendering/vulkan/VulkanCompletionAuthority.h"
 #include "rendering/vulkan/VulkanDevice.h"
 #include "rendering/vulkan/VulkanInstance.h"
 #include "rendering/vulkan/VulkanLibplaceboBackend.h"
 
+#include <chrono>
 #include <iostream>
 #include <optional>
 #include <string_view>
+#include <thread>
 
-#include <wayland-client-core.h>
 #include <vulkan/vulkan_wayland.h>
+#include <wayland-client-core.h>
 
 namespace
 {
@@ -134,11 +137,12 @@ int main()
     if (!foundation.instance || !foundation.deviceSelection.Succeeded())
     {
       if (foundation.instance && !foundation.deviceSelection.Succeeded())
-        exitCode = Fail("physical_device_selection",
-                        DeviceSelectionStatus(foundation.deviceSelection.status),
-                        foundation.diagnostic);
+        exitCode =
+            Fail("physical_device_selection",
+                 DeviceSelectionStatus(foundation.deviceSelection.status), foundation.diagnostic);
       else
-        exitCode = Fail("vulkan_instance", InstanceStatus(foundation.status), foundation.diagnostic);
+        exitCode =
+            Fail("vulkan_instance", InstanceStatus(foundation.status), foundation.diagnostic);
     }
     else
     {
@@ -151,22 +155,20 @@ int main()
                 << VK_VERSION_MINOR(foundation.apiVersion) << '\n';
 
       VulkanDeviceNativeApi deviceApi{vkGetPhysicalDeviceQueueFamilyProperties,
-                                     vkGetPhysicalDeviceWaylandPresentationSupportKHR,
-                                     SystemVulkanNativeApi().enumerateDeviceExtensionProperties,
-                                     vkGetPhysicalDeviceFeatures2,
-                                     vkGetPhysicalDeviceProperties2,
-                                     vkCreateDevice,
-                                     vkDestroyDevice,
-                                     vkGetDeviceQueue};
+                                      vkGetPhysicalDeviceWaylandPresentationSupportKHR,
+                                      SystemVulkanNativeApi().enumerateDeviceExtensionProperties,
+                                      vkGetPhysicalDeviceFeatures2,
+                                      vkGetPhysicalDeviceProperties2,
+                                      vkCreateDevice,
+                                      vkDestroyDevice,
+                                      vkGetDeviceQueue};
       auto deviceResult = CreateVulkanDevice(
-          deviceApi,
-          selected,
-          display,
-          {GraphicsBackendType::VULKAN, selected.canonicalIdentity, 0},
-          foundation.instance->Get());
+          deviceApi, selected, display,
+          {GraphicsBackendType::VULKAN, selected.canonicalIdentity, 0}, foundation.instance->Get());
       if (!deviceResult.device)
       {
-        exitCode = Fail("vulkan_device", DeviceStatus(deviceResult.status), deviceResult.diagnostic);
+        exitCode =
+            Fail("vulkan_device", DeviceStatus(deviceResult.status), deviceResult.diagnostic);
       }
       else
       {
@@ -176,8 +178,8 @@ int main()
                   << "Graphics/present alias: "
                   << (device.GraphicsFamily() == device.PresentFamily() ? "yes" : "no") << '\n'
                   << "Execution backend: VULKAN\n"
-                    << "Execution identity: "
-                    << IdentityText(device.ExecutionContext().physicalDevice) << '\n'
+                  << "Execution identity: "
+                  << IdentityText(device.ExecutionContext().physicalDevice) << '\n'
                   << "Execution generation: " << device.ExecutionContext().contextGeneration << '\n'
                   << "Direct DMA-BUF import capability: "
                   << (device.Capabilities().DirectDmaBufImportCapable() ? "yes" : "no") << '\n'
@@ -203,12 +205,60 @@ int main()
         {
           const bool identityExact = backendResult.backend->ExecutionContext() == identity;
           std::cout << "libplacebo import success: yes\n"
-                    << "pl_gpu non-null: " << (backendResult.backend->Gpu() != nullptr ? "yes" : "no")
-                    << '\n'
+                    << "pl_gpu non-null: "
+                    << (backendResult.backend->Gpu() != nullptr ? "yes" : "no") << '\n'
                     << "Identity exact-match: " << (identityExact ? "yes" : "no") << '\n';
           if (!identityExact)
             exitCode = Fail("identity_validation", "IDENTITY_MISMATCH",
                             "backend identity differs from VulkanDevice identity");
+
+          if (exitCode == 0)
+          {
+            VulkanCompletionAuthority completionAuthority(
+                device.Get(), device.QueueAuthority(), identity, {device.GraphicsFamily(), 0},
+                device.TimelineSemaphoreMaxValueDifference());
+            if (completionAuthority.Initialize() != VulkanCompletionCreateStatus::SUCCESS)
+            {
+              exitCode = Fail("completion_authority", "COMPLETION_AUTHORITY_INIT_FAILED",
+                              "timeline semaphore authority initialization failed");
+            }
+            else
+            {
+              std::cout << "Completion authority ready: yes\n";
+              pl_gpu_flush(backendResult.backend->Gpu());
+              std::cout << "pl_gpu_flush issued: yes\n";
+              VulkanCompletionToken token;
+              if (completionAuthority.IssueMarker(token) != VulkanCompletionIssueStatus::SUCCESS)
+              {
+                exitCode = Fail("completion_marker", "COMPLETION_MARKER_FAILED",
+                                "timeline marker submission failed");
+              }
+              else
+              {
+                std::cout << "Completion marker issued: yes\n"
+                          << "Completion marker value: " << token.timelineValue << '\n';
+                constexpr unsigned int maxPolls = 2000;
+                unsigned int pollCount = 0;
+                auto pollStatus = VulkanCompletionPollStatus::PENDING;
+                for (; pollCount < maxPolls; ++pollCount)
+                {
+                  pollStatus = completionAuthority.Poll(token);
+                  if (pollStatus != VulkanCompletionPollStatus::PENDING)
+                    break;
+                  std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+                std::cout << "Completion poll count: " << (pollCount + 1) << '\n'
+                          << "Completion terminal: "
+                          << (pollStatus == VulkanCompletionPollStatus::COMPLETE ? "COMPLETE"
+                                                                                 : "NO")
+                          << '\n'
+                          << "Completion wait/idle fallback: no\n";
+                if (pollStatus != VulkanCompletionPollStatus::COMPLETE)
+                  exitCode = Fail("completion_poll", "COMPLETION_NOT_TERMINAL",
+                                  "bounded nonblocking poll did not observe completion");
+              }
+            }
+          }
         }
       }
     }

@@ -132,6 +132,11 @@ if(TARGET ${APP_NAME_LC}::LibPlacebo AND TARGET ${APP_NAME_LC}::OpenGl)
   endforeach()
 endif()
 
+if(TARGET ${APP_NAME_LC}::LibPlacebo AND CORE_SYSTEM_NAME STREQUAL linux)
+  get_filename_component(src_path TestVulkanLibplaceboCompletionProvider.cpp ABSOLUTE)
+  set(test_sources "${src_path}" ${test_sources} CACHE STRING "" FORCE)
+endif()
+
 
 # Concrete OpenGL/libplacebo renderer tests require the complete application
 # target's platform definitions and dependencies. Keep them out of the

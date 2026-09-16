@@ -93,7 +93,8 @@ bool VulkanLibplaceboBackend::Initialize()
   params.device = m_device->Get();
   params.extensions = extensionNames.data();
   params.num_extensions = static_cast<int>(extensionNames.size());
-  params.queue_graphics = {m_device->GraphicsFamily(), 1, 0};
+  params.queue_graphics.index = m_device->GraphicsFamily();
+  params.queue_graphics.count = 1;
   params.queue_compute = {};
   params.queue_transfer = {};
   params.features = &features;
