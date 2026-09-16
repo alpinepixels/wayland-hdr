@@ -9,6 +9,7 @@
 
 namespace KODI::RENDERING::VULKAN
 {
+class VulkanOffscreenDraw;
 
 struct VulkanOwnedImageRequest
 {
@@ -85,6 +86,7 @@ public:
 
 private:
   friend class VulkanOffscreenTarget;
+  friend class VulkanOffscreenDraw;
   friend struct VulkanOwnedImageResult;
   friend VulkanOwnedImageResult CreateVulkanOwnedImage(
       const VulkanOwnedImageNativeApi&, VkPhysicalDevice, VkDevice,

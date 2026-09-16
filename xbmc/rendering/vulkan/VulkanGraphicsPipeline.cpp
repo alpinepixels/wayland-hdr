@@ -68,6 +68,15 @@ void VulkanGraphicsPipeline::Reset() noexcept
   m_device = VK_NULL_HANDLE;
 }
 
+void VulkanGraphicsPipeline::AbandonForDeviceTeardown() noexcept
+{
+  m_pipeline = VK_NULL_HANDLE;
+  m_layout = VK_NULL_HANDLE;
+  m_device = VK_NULL_HANDLE;
+  m_executionContext = {};
+  m_colorFormat = VK_FORMAT_UNDEFINED;
+}
+
 VulkanGraphicsPipelineResult CreateVulkanGraphicsPipeline(
     const VulkanDevice& device,
     const VulkanGraphicsPipelineRequest& request,

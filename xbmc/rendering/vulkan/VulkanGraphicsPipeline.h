@@ -59,6 +59,7 @@ public:
   {
     return m_executionContext;
   }
+  void AbandonForDeviceTeardown() noexcept;
 
 private:
   friend struct VulkanGraphicsPipelineResult;
