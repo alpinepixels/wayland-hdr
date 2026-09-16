@@ -1,0 +1,110 @@
+#pragma once
+
+#include "rendering/GraphicsExecutionContext.h"
+#include "rendering/vulkan/VulkanQueueAuthority.h"
+
+#include <cstdint>
+
+#include <vulkan/vulkan.h>
+
+namespace KODI::RENDERING::VULKAN
+{
+
+enum class VulkanCompletionCreateStatus
+{
+  SUCCESS,
+  INVALID_EXECUTION_DOMAIN,
+  GRAPHICS_QUEUE_NOT_REGISTERED,
+  SEMAPHORE_CREATION_FAILED,
+};
+
+enum class VulkanCompletionIssueStatus
+{
+  SUCCESS,
+  INVALID_AUTHORITY,
+  VALUE_EXHAUSTED,
+  QUEUE_NOT_REGISTERED,
+  TIMELINE_WINDOW_EXCEEDED,
+  TIMELINE_QUERY_FAILED,
+  QUEUE_SUBMIT_FAILED,
+  DEVICE_LOST,
+};
+
+enum class VulkanCompletionPollStatus
+{
+  PENDING,
+  COMPLETE,
+  INVALID_TOKEN,
+  WRONG_EXECUTION_DOMAIN,
+  QUERY_FAILED,
+  DEVICE_LOST,
+};
+
+struct VulkanCompletionToken
+{
+  GraphicsExecutionContextIdentity executionContext;
+  VulkanQueueCoordinate queue;
+  VkSemaphore semaphore{};
+  uint64_t timelineValue{};
+
+  [[nodiscard]] bool IsValid() const noexcept
+  {
+    return executionContext.IsValid() && semaphore != VK_NULL_HANDLE && timelineValue != 0;
+  }
+};
+
+struct VulkanCompletionApi
+{
+  PFN_vkCreateSemaphore createSemaphore{vkCreateSemaphore};
+  PFN_vkDestroySemaphore destroySemaphore{vkDestroySemaphore};
+  PFN_vkQueueSubmit queueSubmit{vkQueueSubmit};
+  PFN_vkGetSemaphoreCounterValue getSemaphoreCounterValue{vkGetSemaphoreCounterValue};
+};
+
+class VulkanCompletionAuthority
+{
+public:
+  VulkanCompletionAuthority() = default;
+  VulkanCompletionAuthority(VkDevice device,
+                            VulkanQueueAuthority& queueAuthority,
+                            GraphicsExecutionContextIdentity identity,
+                            VulkanQueueCoordinate queue,
+                            uint64_t maxTimelineSemaphoreValueDifference = UINT64_MAX,
+                            VulkanCompletionApi api = {});
+  ~VulkanCompletionAuthority();
+
+  VulkanCompletionAuthority(const VulkanCompletionAuthority&) = delete;
+  VulkanCompletionAuthority& operator=(const VulkanCompletionAuthority&) = delete;
+  VulkanCompletionAuthority(VulkanCompletionAuthority&& other) noexcept;
+  VulkanCompletionAuthority& operator=(VulkanCompletionAuthority&& other) noexcept;
+
+  [[nodiscard]] VulkanCompletionCreateStatus Initialize() noexcept;
+  [[nodiscard]] VulkanCompletionIssueStatus IssueMarker(VulkanCompletionToken& token) noexcept;
+  [[nodiscard]] VulkanCompletionPollStatus Poll(const VulkanCompletionToken& token) const noexcept;
+
+  [[nodiscard]] const GraphicsExecutionContextIdentity& ExecutionContext() const noexcept
+  {
+    return m_identity;
+  }
+  [[nodiscard]] VulkanQueueCoordinate QueueCoordinate() const noexcept { return m_queue; }
+  [[nodiscard]] VkSemaphore Semaphore() const noexcept { return m_semaphore; }
+  [[nodiscard]] uint64_t LastAllocatedValue() const noexcept { return m_lastValue; }
+  [[nodiscard]] uint64_t MaxTimelineSemaphoreValueDifference() const noexcept
+  {
+    return m_maxTimelineSemaphoreValueDifference;
+  }
+
+  void Shutdown() noexcept;
+
+private:
+  VkDevice m_device{};
+  VulkanQueueAuthority* m_queueAuthority{};
+  GraphicsExecutionContextIdentity m_identity;
+  VulkanQueueCoordinate m_queue;
+  VulkanCompletionApi m_api;
+  VkSemaphore m_semaphore{};
+  uint64_t m_lastValue{};
+  uint64_t m_maxTimelineSemaphoreValueDifference{UINT64_MAX};
+};
+
+} // namespace KODI::RENDERING::VULKAN

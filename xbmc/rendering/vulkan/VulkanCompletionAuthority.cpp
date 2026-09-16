@@ -1,0 +1,164 @@
+#include "VulkanCompletionAuthority.h"
+
+#include <utility>
+
+namespace KODI::RENDERING::VULKAN
+{
+
+VulkanCompletionAuthority::VulkanCompletionAuthority(
+    VkDevice device,
+    VulkanQueueAuthority& queueAuthority,
+    GraphicsExecutionContextIdentity identity,
+    VulkanQueueCoordinate queue,
+    uint64_t maxTimelineSemaphoreValueDifference,
+    VulkanCompletionApi api)
+  : m_device(device),
+    m_queueAuthority(&queueAuthority),
+    m_identity(identity),
+    m_queue(queue),
+    m_api(api),
+    m_maxTimelineSemaphoreValueDifference(maxTimelineSemaphoreValueDifference)
+{
+}
+
+VulkanCompletionAuthority::~VulkanCompletionAuthority()
+{
+  Shutdown();
+}
+
+VulkanCompletionAuthority::VulkanCompletionAuthority(VulkanCompletionAuthority&& other) noexcept
+  : m_device(other.m_device),
+    m_queueAuthority(other.m_queueAuthority),
+    m_identity(other.m_identity),
+    m_queue(other.m_queue),
+    m_api(other.m_api),
+    m_semaphore(std::exchange(other.m_semaphore, VK_NULL_HANDLE)),
+    m_lastValue(other.m_lastValue),
+    m_maxTimelineSemaphoreValueDifference(other.m_maxTimelineSemaphoreValueDifference)
+{
+  other.m_device = VK_NULL_HANDLE;
+  other.m_queueAuthority = nullptr;
+  other.m_identity = {};
+  other.m_queue = {};
+  other.m_lastValue = 0;
+  other.m_maxTimelineSemaphoreValueDifference = UINT64_MAX;
+}
+
+VulkanCompletionAuthority& VulkanCompletionAuthority::operator=(
+    VulkanCompletionAuthority&& other) noexcept
+{
+  if (this != &other)
+  {
+    Shutdown();
+    m_device = other.m_device;
+    m_queueAuthority = other.m_queueAuthority;
+    m_identity = other.m_identity;
+    m_queue = other.m_queue;
+    m_api = other.m_api;
+    m_semaphore = std::exchange(other.m_semaphore, VK_NULL_HANDLE);
+    m_lastValue = other.m_lastValue;
+    m_maxTimelineSemaphoreValueDifference = other.m_maxTimelineSemaphoreValueDifference;
+    other.m_device = VK_NULL_HANDLE;
+    other.m_queueAuthority = nullptr;
+    other.m_identity = {};
+    other.m_queue = {};
+    other.m_lastValue = 0;
+    other.m_maxTimelineSemaphoreValueDifference = UINT64_MAX;
+  }
+  return *this;
+}
+
+VulkanCompletionCreateStatus VulkanCompletionAuthority::Initialize() noexcept
+{
+  if (m_device == VK_NULL_HANDLE || m_queueAuthority == nullptr || !m_identity.IsValid() ||
+      m_identity != m_queueAuthority->ExecutionContext() ||
+      m_identity.backendType != GraphicsBackendType::VULKAN)
+    return VulkanCompletionCreateStatus::INVALID_EXECUTION_DOMAIN;
+  if (!m_queueAuthority->Contains(m_queue))
+    return VulkanCompletionCreateStatus::GRAPHICS_QUEUE_NOT_REGISTERED;
+  if (m_api.createSemaphore == nullptr || m_api.destroySemaphore == nullptr ||
+      m_api.queueSubmit == nullptr || m_api.getSemaphoreCounterValue == nullptr)
+    return VulkanCompletionCreateStatus::SEMAPHORE_CREATION_FAILED;
+
+  VkSemaphoreTypeCreateInfo timelineInfo{};
+  timelineInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO;
+  timelineInfo.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+  timelineInfo.initialValue = 0;
+  VkSemaphoreCreateInfo createInfo{};
+  createInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+  createInfo.pNext = &timelineInfo;
+  if (m_api.createSemaphore(m_device, &createInfo, nullptr, &m_semaphore) != VK_SUCCESS)
+    return VulkanCompletionCreateStatus::SEMAPHORE_CREATION_FAILED;
+  return VulkanCompletionCreateStatus::SUCCESS;
+}
+
+VulkanCompletionIssueStatus VulkanCompletionAuthority::IssueMarker(
+    VulkanCompletionToken& token) noexcept
+{
+  token = {};
+  if (m_device == VK_NULL_HANDLE || m_queueAuthority == nullptr || m_semaphore == VK_NULL_HANDLE ||
+      !m_identity.IsValid() || m_identity != m_queueAuthority->ExecutionContext())
+    return VulkanCompletionIssueStatus::INVALID_AUTHORITY;
+  if (!m_queueAuthority->Contains(m_queue))
+    return VulkanCompletionIssueStatus::QUEUE_NOT_REGISTERED;
+  if (m_lastValue == UINT64_MAX)
+    return VulkanCompletionIssueStatus::VALUE_EXHAUSTED;
+
+  const uint64_t value = ++m_lastValue;
+  uint64_t current{};
+  const VkResult query = m_api.getSemaphoreCounterValue(m_device, m_semaphore, &current);
+  if (query != VK_SUCCESS)
+    return query == VK_ERROR_DEVICE_LOST ? VulkanCompletionIssueStatus::DEVICE_LOST
+                                         : VulkanCompletionIssueStatus::TIMELINE_QUERY_FAILED;
+  if (value <= current || value - current > m_maxTimelineSemaphoreValueDifference)
+    return VulkanCompletionIssueStatus::TIMELINE_WINDOW_EXCEEDED;
+  const auto queue = m_queueAuthority->Queue(m_queue);
+  auto lock = m_queueAuthority->Acquire(m_queue);
+  if (!queue || !lock || !lock->IsHeld())
+    return VulkanCompletionIssueStatus::QUEUE_NOT_REGISTERED;
+
+  VkTimelineSemaphoreSubmitInfo timelineInfo{};
+  timelineInfo.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
+  timelineInfo.signalSemaphoreValueCount = 1;
+  timelineInfo.pSignalSemaphoreValues = &value;
+  VkSubmitInfo submitInfo{};
+  submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+  submitInfo.pNext = &timelineInfo;
+  submitInfo.signalSemaphoreCount = 1;
+  submitInfo.pSignalSemaphores = &m_semaphore;
+  const VkResult result = m_api.queueSubmit(*queue, 1, &submitInfo, VK_NULL_HANDLE);
+  if (result != VK_SUCCESS)
+    return result == VK_ERROR_DEVICE_LOST ? VulkanCompletionIssueStatus::DEVICE_LOST
+                                          : VulkanCompletionIssueStatus::QUEUE_SUBMIT_FAILED;
+
+  token = {m_identity, m_queue, m_semaphore, value};
+  return VulkanCompletionIssueStatus::SUCCESS;
+}
+
+VulkanCompletionPollStatus VulkanCompletionAuthority::Poll(
+    const VulkanCompletionToken& token) const noexcept
+{
+  if (!token.IsValid() || m_semaphore == VK_NULL_HANDLE || token.semaphore != m_semaphore ||
+      token.queue != m_queue)
+    return VulkanCompletionPollStatus::INVALID_TOKEN;
+  if (token.executionContext != m_identity)
+    return VulkanCompletionPollStatus::WRONG_EXECUTION_DOMAIN;
+
+  uint64_t counter{};
+  const VkResult result = m_api.getSemaphoreCounterValue(m_device, m_semaphore, &counter);
+  if (result != VK_SUCCESS)
+    return result == VK_ERROR_DEVICE_LOST ? VulkanCompletionPollStatus::DEVICE_LOST
+                                          : VulkanCompletionPollStatus::QUERY_FAILED;
+  return counter >= token.timelineValue ? VulkanCompletionPollStatus::COMPLETE
+                                        : VulkanCompletionPollStatus::PENDING;
+}
+
+void VulkanCompletionAuthority::Shutdown() noexcept
+{
+  if (m_semaphore != VK_NULL_HANDLE && m_api.destroySemaphore != nullptr &&
+      m_device != VK_NULL_HANDLE)
+    m_api.destroySemaphore(m_device, m_semaphore, nullptr);
+  m_semaphore = VK_NULL_HANDLE;
+}
+
+} // namespace KODI::RENDERING::VULKAN

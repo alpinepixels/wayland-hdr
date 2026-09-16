@@ -32,12 +32,23 @@ enum class VulkanDeviceStatus
   QUEUE_ACQUISITION_FAILED,
 };
 
+struct VulkanDeviceCapabilitySnapshot
+{
+  bool directDmaBufImport{false};
+
+  [[nodiscard]] bool DirectDmaBufImportCapable() const noexcept
+  {
+    return directDmaBufImport;
+  }
+};
+
 struct VulkanDeviceNativeApi
 {
   PFN_vkGetPhysicalDeviceQueueFamilyProperties getQueueFamilies{};
   VulkanWaylandPresentationSupportFn getWaylandSupport{};
   PFN_vkEnumerateDeviceExtensionProperties enumerateExtensions{};
   PFN_vkGetPhysicalDeviceFeatures2 getFeatures2{};
+  PFN_vkGetPhysicalDeviceProperties2 getProperties2{};
   PFN_vkCreateDevice createDevice{};
   PFN_vkDestroyDevice destroyDevice{};
   PFN_vkGetDeviceQueue getDeviceQueue{};
@@ -57,7 +68,9 @@ public:
   VulkanDevice(VkInstance instance, VkPhysicalDevice physicalDevice, VkDevice device,
                PFN_vkDestroyDevice destroy, uint32_t graphicsFamily,
                uint32_t presentFamily, VkQueue graphicsQueue, VkQueue presentQueue,
-               GraphicsExecutionContextIdentity identity) noexcept;
+               GraphicsExecutionContextIdentity identity,
+               std::vector<std::string> enabledExtensions = {},
+               uint64_t timelineSemaphoreMaxValueDifference = UINT64_MAX) noexcept;
   ~VulkanDevice();
   VulkanDevice(const VulkanDevice&) = delete;
   VulkanDevice& operator=(const VulkanDevice&) = delete;
@@ -81,6 +94,18 @@ public:
   {
     return *m_queueAuthority;
   }
+  [[nodiscard]] const std::vector<std::string>& EnabledDeviceExtensions() const noexcept
+  {
+    return m_enabledExtensions;
+  }
+  [[nodiscard]] const VulkanDeviceCapabilitySnapshot& Capabilities() const noexcept
+  {
+    return m_capabilities;
+  }
+  [[nodiscard]] uint64_t TimelineSemaphoreMaxValueDifference() const noexcept
+  {
+    return m_timelineSemaphoreMaxValueDifference;
+  }
 
 private:
   void Reset() noexcept;
@@ -94,6 +119,9 @@ private:
   VkQueue m_presentQueue{};
   GraphicsExecutionContextIdentity m_identity{};
   std::unique_ptr<VulkanQueueAuthority> m_queueAuthority;
+  std::vector<std::string> m_enabledExtensions;
+  VulkanDeviceCapabilitySnapshot m_capabilities;
+  uint64_t m_timelineSemaphoreMaxValueDifference{UINT64_MAX};
   uint32_t m_apiVersion{VK_API_VERSION_1_2};
 };
 

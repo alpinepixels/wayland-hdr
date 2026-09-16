@@ -2,6 +2,8 @@
 
 #include <cstring>
 #include <memory>
+#include <string>
+#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -17,6 +19,11 @@ VkDeviceCreateInfo g_createInfo{};
 uint32_t g_queueInfoCount{};
 uint32_t g_destroyCount{};
 bool g_swapchain{true};
+bool g_externalMemoryFd{};
+bool g_externalMemoryDmaBuf{};
+bool g_imageDrmModifier{};
+bool g_reverseExtensions{};
+uint64_t g_timelineLimit{UINT64_MAX};
 bool g_features{true};
 bool g_split{};
 
@@ -42,12 +49,30 @@ VKAPI_ATTR VkResult VKAPI_CALL Extensions(VkPhysicalDevice, const char*, uint32_
 {
   if (!props)
   {
-    *count = g_swapchain ? 1 : 0;
+    *count = (g_swapchain ? 1U : 0U) + (g_externalMemoryFd ? 1U : 0U) +
+             (g_externalMemoryDmaBuf ? 1U : 0U) + (g_imageDrmModifier ? 1U : 0U);
     return VK_SUCCESS;
   }
-  std::strncpy(props[0].extensionName, VK_KHR_SWAPCHAIN_EXTENSION_NAME,
-               VK_MAX_EXTENSION_NAME_SIZE);
-  *count = 1;
+  uint32_t index = 0;
+  const auto add = [&props, &index](bool enabled, const char* name) {
+    if (enabled)
+      std::strncpy(props[index++].extensionName, name, VK_MAX_EXTENSION_NAME_SIZE);
+  };
+  if (!g_reverseExtensions)
+  {
+    add(g_swapchain, VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+    add(g_externalMemoryFd, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
+    add(g_externalMemoryDmaBuf, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
+    add(g_imageDrmModifier, VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME);
+  }
+  else
+  {
+    add(g_imageDrmModifier, VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME);
+    add(g_externalMemoryDmaBuf, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
+    add(g_externalMemoryFd, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
+    add(g_swapchain, VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+  }
+  *count = index;
   return VK_SUCCESS;
 }
 VKAPI_ATTR void VKAPI_CALL Features(VkPhysicalDevice, VkPhysicalDeviceFeatures2* features)
@@ -55,6 +80,11 @@ VKAPI_ATTR void VKAPI_CALL Features(VkPhysicalDevice, VkPhysicalDeviceFeatures2*
   auto* v12 = reinterpret_cast<VkPhysicalDeviceVulkan12Features*>(features->pNext);
   v12->hostQueryReset = g_features;
   v12->timelineSemaphore = g_features;
+}
+VKAPI_ATTR void VKAPI_CALL Properties(VkPhysicalDevice, VkPhysicalDeviceProperties2* properties)
+{
+  auto* timeline = reinterpret_cast<VkPhysicalDeviceTimelineSemaphoreProperties*>(properties->pNext);
+  timeline->maxTimelineSemaphoreValueDifference = g_timelineLimit;
 }
 VKAPI_ATTR VkResult VKAPI_CALL Create(VkPhysicalDevice, const VkDeviceCreateInfo* info,
                                       const VkAllocationCallbacks*, VkDevice* device)
@@ -72,7 +102,7 @@ VKAPI_ATTR void VKAPI_CALL GetDeviceQueue(VkDevice, uint32_t, uint32_t, VkQueue*
 
 VulkanDeviceNativeApi Api()
 {
-  return {GetQueues, Wayland, Extensions, Features, Create, Destroy, GetDeviceQueue};
+  return {GetQueues, Wayland, Extensions, Features, Properties, Create, Destroy, GetDeviceQueue};
 }
 VulkanPhysicalDeviceCandidate Selected()
 {
@@ -90,6 +120,11 @@ protected:
   {
     g_destroyCount = 0;
     g_swapchain = true;
+    g_externalMemoryFd = false;
+    g_externalMemoryDmaBuf = false;
+    g_imageDrmModifier = false;
+    g_reverseExtensions = false;
+    g_timelineLimit = UINT64_MAX;
     g_features = true;
     g_split = false;
     g_queue = reinterpret_cast<VkQueue>(0x33);
@@ -136,6 +171,148 @@ TEST_F(VulkanDeviceTest, MissingLibplaceboFeatureFailsBeforeDeviceCreation)
                                          reinterpret_cast<VkInstance>(0x55));
   EXPECT_EQ(result.status, VulkanDeviceStatus::REQUIRED_DEVICE_FEATURE_MISSING);
   EXPECT_FALSE(result.device);
+}
+
+TEST_F(VulkanDeviceTest, BaselineOnlyDeviceSucceedsWithoutDirectDmaBuf)
+{
+  auto result = CreateVulkanDevice(Api(), Selected(), reinterpret_cast<wl_display*>(0x44), Identity(),
+                                   reinterpret_cast<VkInstance>(0x55));
+  ASSERT_TRUE(result.device);
+  EXPECT_FALSE(result.device->Capabilities().DirectDmaBufImportCapable());
+  ASSERT_EQ(result.device->EnabledDeviceExtensions().size(), 1U);
+  EXPECT_EQ(result.device->EnabledDeviceExtensions()[0], VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+}
+
+TEST_F(VulkanDeviceTest, TimelinePropertySnapshotIsRetained)
+{
+  g_timelineLimit = 41;
+  auto result = CreateVulkanDevice(Api(), Selected(), reinterpret_cast<wl_display*>(0x44), Identity(),
+                                   reinterpret_cast<VkInstance>(0x55));
+  ASSERT_TRUE(result.device);
+  EXPECT_EQ(result.device->TimelineSemaphoreMaxValueDifference(), 41U);
+  auto moved = std::move(result.device);
+  EXPECT_EQ(moved->TimelineSemaphoreMaxValueDifference(), 41U);
+}
+
+TEST_F(VulkanDeviceTest, ReconstructionGetsFreshTimelinePropertySnapshot)
+{
+  g_timelineLimit = 41;
+  auto first = CreateVulkanDevice(Api(), Selected(), reinterpret_cast<wl_display*>(0x44), Identity(),
+                                  reinterpret_cast<VkInstance>(0x55));
+  g_timelineLimit = 73;
+  auto second = CreateVulkanDevice(Api(), Selected(), reinterpret_cast<wl_display*>(0x44), Identity(),
+                                   reinterpret_cast<VkInstance>(0x55));
+  ASSERT_TRUE(first.device);
+  ASSERT_TRUE(second.device);
+  EXPECT_EQ(first.device->TimelineSemaphoreMaxValueDifference(), 41U);
+  EXPECT_EQ(second.device->TimelineSemaphoreMaxValueDifference(), 73U);
+}
+
+TEST_F(VulkanDeviceTest, CompleteExternalGroupIsEnabled)
+{
+  g_externalMemoryFd = true;
+  g_externalMemoryDmaBuf = true;
+  g_imageDrmModifier = true;
+  auto result = CreateVulkanDevice(Api(), Selected(), reinterpret_cast<wl_display*>(0x44), Identity(),
+                                   reinterpret_cast<VkInstance>(0x55));
+  ASSERT_TRUE(result.device);
+  EXPECT_TRUE(result.device->Capabilities().DirectDmaBufImportCapable());
+  ASSERT_EQ(result.device->EnabledDeviceExtensions().size(), 4U);
+  EXPECT_EQ(result.device->EnabledDeviceExtensions()[1], VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
+  EXPECT_EQ(result.device->EnabledDeviceExtensions()[2], VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
+  EXPECT_EQ(result.device->EnabledDeviceExtensions()[3], VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME);
+}
+
+TEST_F(VulkanDeviceTest, PartialExternalGroupsDoNotClaimCapability)
+{
+  g_externalMemoryFd = true;
+  g_externalMemoryDmaBuf = true;
+  auto result = CreateVulkanDevice(Api(), Selected(), reinterpret_cast<wl_display*>(0x44), Identity(),
+                                   reinterpret_cast<VkInstance>(0x55));
+  ASSERT_TRUE(result.device);
+  EXPECT_FALSE(result.device->Capabilities().DirectDmaBufImportCapable());
+  EXPECT_EQ(result.device->EnabledDeviceExtensions().size(), 1U);
+}
+
+TEST_F(VulkanDeviceTest, OnlyExternalMemoryFdDoesNotClaimCapability)
+{
+  g_externalMemoryFd = true;
+  auto result = CreateVulkanDevice(Api(), Selected(), reinterpret_cast<wl_display*>(0x44), Identity(),
+                                   reinterpret_cast<VkInstance>(0x55));
+  ASSERT_TRUE(result.device);
+  EXPECT_FALSE(result.device->Capabilities().DirectDmaBufImportCapable());
+  ASSERT_EQ(result.device->EnabledDeviceExtensions().size(), 1U);
+  EXPECT_EQ(result.device->EnabledDeviceExtensions()[0], VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+}
+
+TEST_F(VulkanDeviceTest, FdPlusDmaBufWithoutModifierDoesNotClaimCapability)
+{
+  g_externalMemoryFd = true;
+  g_externalMemoryDmaBuf = true;
+  auto result = CreateVulkanDevice(Api(), Selected(), reinterpret_cast<wl_display*>(0x44), Identity(),
+                                   reinterpret_cast<VkInstance>(0x55));
+  ASSERT_TRUE(result.device);
+  EXPECT_FALSE(result.device->Capabilities().DirectDmaBufImportCapable());
+  ASSERT_EQ(result.device->EnabledDeviceExtensions().size(), 1U);
+  EXPECT_EQ(result.device->EnabledDeviceExtensions()[0], VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+}
+
+TEST_F(VulkanDeviceTest, ModifierWithoutCompleteFdPathDoesNotClaimCapability)
+{
+  g_imageDrmModifier = true;
+  auto result = CreateVulkanDevice(Api(), Selected(), reinterpret_cast<wl_display*>(0x44), Identity(),
+                                   reinterpret_cast<VkInstance>(0x55));
+  ASSERT_TRUE(result.device);
+  EXPECT_FALSE(result.device->Capabilities().DirectDmaBufImportCapable());
+  ASSERT_EQ(result.device->EnabledDeviceExtensions().size(), 1U);
+  EXPECT_EQ(result.device->EnabledDeviceExtensions()[0], VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+}
+
+TEST_F(VulkanDeviceTest, ExtensionSnapshotOrderIsDeterministic)
+{
+  g_externalMemoryFd = true;
+  g_externalMemoryDmaBuf = true;
+  g_imageDrmModifier = true;
+  g_reverseExtensions = true;
+  auto result = CreateVulkanDevice(Api(), Selected(), reinterpret_cast<wl_display*>(0x44), Identity(),
+                                   reinterpret_cast<VkInstance>(0x55));
+  ASSERT_TRUE(result.device);
+  const auto& extensions = result.device->EnabledDeviceExtensions();
+  ASSERT_EQ(extensions.size(), 4U);
+  EXPECT_EQ(extensions[0], VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+  EXPECT_EQ(extensions[1], VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
+  EXPECT_EQ(extensions[2], VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
+  EXPECT_EQ(extensions[3], VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME);
+}
+
+TEST_F(VulkanDeviceTest, MovePreservesCapabilityAndExtensionSnapshot)
+{
+  g_externalMemoryFd = true;
+  g_externalMemoryDmaBuf = true;
+  g_imageDrmModifier = true;
+  auto result = CreateVulkanDevice(Api(), Selected(), reinterpret_cast<wl_display*>(0x44), Identity(),
+                                   reinterpret_cast<VkInstance>(0x55));
+  ASSERT_TRUE(result.device);
+  const auto extensions = result.device->EnabledDeviceExtensions();
+  auto moved = std::move(result.device);
+  EXPECT_TRUE(moved->Capabilities().DirectDmaBufImportCapable());
+  EXPECT_EQ(moved->EnabledDeviceExtensions(), extensions);
+}
+
+TEST_F(VulkanDeviceTest, ReconstructionRecomputesCapability)
+{
+  g_externalMemoryFd = true;
+  g_externalMemoryDmaBuf = true;
+  g_imageDrmModifier = true;
+  auto first = CreateVulkanDevice(Api(), Selected(), reinterpret_cast<wl_display*>(0x44), Identity(),
+                                  reinterpret_cast<VkInstance>(0x55));
+  g_imageDrmModifier = false;
+  auto second = CreateVulkanDevice(Api(), Selected(), reinterpret_cast<wl_display*>(0x44), Identity(),
+                                   reinterpret_cast<VkInstance>(0x55));
+  ASSERT_TRUE(first.device);
+  ASSERT_TRUE(second.device);
+  EXPECT_TRUE(first.device->Capabilities().DirectDmaBufImportCapable());
+  EXPECT_FALSE(second.device->Capabilities().DirectDmaBufImportCapable());
 }
 
 TEST_F(VulkanDeviceTest, MovePreservesGenerationAndDestroysExactlyOnce)

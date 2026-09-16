@@ -154,6 +154,7 @@ int main()
                                      vkGetPhysicalDeviceWaylandPresentationSupportKHR,
                                      SystemVulkanNativeApi().enumerateDeviceExtensionProperties,
                                      vkGetPhysicalDeviceFeatures2,
+                                     vkGetPhysicalDeviceProperties2,
                                      vkCreateDevice,
                                      vkDestroyDevice,
                                      vkGetDeviceQueue};
@@ -178,7 +179,12 @@ int main()
                     << "Execution identity: "
                     << IdentityText(device.ExecutionContext().physicalDevice) << '\n'
                   << "Execution generation: " << device.ExecutionContext().contextGeneration << '\n'
-                  << "Queue authority ready: "
+                  << "Direct DMA-BUF import capability: "
+                  << (device.Capabilities().DirectDmaBufImportCapable() ? "yes" : "no") << '\n'
+                  << "Enabled device extensions:\n";
+        for (const auto& extension : device.EnabledDeviceExtensions())
+          std::cout << "  " << extension << '\n';
+        std::cout << "Queue authority ready: "
                   << (device.QueueAuthority().Contains({device.GraphicsFamily(), 0}) &&
                               device.QueueAuthority().Contains({device.PresentFamily(), 0}) &&
                               device.QueueAuthority().CallbackContext() != nullptr

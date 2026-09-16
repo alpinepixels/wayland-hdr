@@ -6,6 +6,7 @@ if(CORE_SYSTEM_NAME STREQUAL linux)
                       TestVulkanQueueSelection.cpp)
   list(APPEND SOURCES TestVulkanDevice.cpp)
   list(APPEND SOURCES TestVulkanQueueAuthority.cpp)
+  list(APPEND SOURCES TestVulkanCompletionAuthority.cpp)
   list(APPEND SOURCES TestVulkanLibplaceboBackend.cpp)
 endif()
 

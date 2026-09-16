@@ -3,6 +3,7 @@
 #include <cstring>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -29,7 +30,7 @@ struct FakeState
   VkInstance instance{};
   VkPhysicalDevice physicalDevice{};
   VkDevice device{};
-  std::string extension;
+  std::vector<std::string> extensions;
   void (*lockQueue)(void*, uint32_t, uint32_t){};
   void (*unlockQueue)(void*, uint32_t, uint32_t){};
   void* queueContext{};
@@ -61,7 +62,9 @@ pl_vulkan FakeImport(pl_log, const pl_vulkan_import_params* params)
   g_state->instance = params->instance;
   g_state->physicalDevice = params->phys_device;
   g_state->device = params->device;
-  g_state->extension = params->num_extensions == 1 ? params->extensions[0] : "";
+  g_state->extensions.clear();
+  for (int i = 0; i < params->num_extensions; ++i)
+    g_state->extensions.emplace_back(params->extensions[i]);
   g_state->features = *params->features;
   g_state->features12 = *static_cast<const VkPhysicalDeviceVulkan12Features*>(params->features->pNext);
   g_state->graphics = params->queue_graphics;
@@ -95,11 +98,12 @@ GraphicsExecutionContextIdentity Identity(uint64_t generation = 17)
 }
 
 std::unique_ptr<VulkanDevice> MakeDevice(GraphicsExecutionContextIdentity identity = Identity(),
-                                         VkQueue graphicsQueue = QueueHandle)
+                                         VkQueue graphicsQueue = QueueHandle,
+                                         std::vector<std::string> extensions = {})
 {
   return std::make_unique<VulkanDevice>(
       Instance, PhysicalDevice, DeviceHandle, nullptr, 3, graphicsQueue == VK_NULL_HANDLE ? 4 : 3,
-      graphicsQueue, QueueHandle, identity);
+      graphicsQueue, QueueHandle, identity, std::move(extensions));
 }
 
 struct Fixture : testing::Test
@@ -118,6 +122,15 @@ TEST_F(Fixture, ValidImportPublishesGpu)
   ASSERT_TRUE(result.Succeeded());
   EXPECT_NE(result.backend->Gpu(), nullptr);
   EXPECT_EQ(result.status, VulkanLibplaceboBackendStatus::SUCCESS);
+}
+
+TEST_F(Fixture, ImportUsesExactDeviceExtensionSnapshot)
+{
+  auto device = MakeDevice();
+  auto result = CreateVulkanLibplaceboBackend(*device, Api());
+  ASSERT_TRUE(result.Succeeded());
+  ASSERT_EQ(state.extensions.size(), 1U);
+  EXPECT_EQ(state.extensions[0], VK_KHR_SWAPCHAIN_EXTENSION_NAME);
 }
 
 TEST_F(Fixture, ExactExecutionIdentity)
@@ -176,7 +189,30 @@ TEST_F(Fixture, ExtensionSnapshotExact)
   auto device = MakeDevice();
   auto result = CreateVulkanLibplaceboBackend(*device, Api());
   ASSERT_TRUE(result.Succeeded());
-  EXPECT_EQ(state.extension, VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+  ASSERT_EQ(state.extensions.size(), 1U);
+  EXPECT_EQ(state.extensions[0], VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+}
+
+TEST_F(Fixture, BaselineImportAdvertisesOnlySwapchain)
+{
+  auto device = MakeDevice();
+  auto result = CreateVulkanLibplaceboBackend(*device, Api());
+  ASSERT_TRUE(result.Succeeded());
+  ASSERT_EQ(state.extensions.size(), 1U);
+  EXPECT_EQ(state.extensions[0], VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+}
+
+TEST_F(Fixture, FullDmaBufImportAdvertisesExactSnapshot)
+{
+  const std::vector<std::string> extensions{
+      VK_KHR_SWAPCHAIN_EXTENSION_NAME,
+      VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME,
+      VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME,
+      VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME};
+  auto device = MakeDevice(Identity(), QueueHandle, extensions);
+  auto result = CreateVulkanLibplaceboBackend(*device, Api());
+  ASSERT_TRUE(result.Succeeded());
+  EXPECT_EQ(state.extensions, extensions);
 }
 
 TEST_F(Fixture, FeatureSnapshotExact)

@@ -1,6 +1,7 @@
 #include "VulkanLibplaceboBackend.h"
 
 #include <utility>
+#include <vector>
 
 namespace KODI::RENDERING::VULKAN
 {
@@ -80,14 +81,18 @@ bool VulkanLibplaceboBackend::Initialize()
   features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
   features.pNext = &features12;
 
-  const std::array<const char*, 1> extensions{VK_KHR_SWAPCHAIN_EXTENSION_NAME};
+  const auto& enabledExtensions = m_device->EnabledDeviceExtensions();
+  std::vector<const char*> extensionNames;
+  extensionNames.reserve(enabledExtensions.size());
+  for (const auto& extension : enabledExtensions)
+    extensionNames.push_back(extension.c_str());
   const auto callbacks = MakeLibplaceboQueueCallbacks(m_device->QueueAuthority());
   pl_vulkan_import_params params{};
   params.instance = m_device->Instance();
   params.phys_device = m_device->PhysicalDevice();
   params.device = m_device->Get();
-  params.extensions = extensions.data();
-  params.num_extensions = static_cast<int>(extensions.size());
+  params.extensions = extensionNames.data();
+  params.num_extensions = static_cast<int>(extensionNames.size());
   params.queue_graphics = {m_device->GraphicsFamily(), 1, 0};
   params.queue_compute = {};
   params.queue_transfer = {};
@@ -99,7 +104,7 @@ bool VulkanLibplaceboBackend::Initialize()
 
   if (params.instance == VK_NULL_HANDLE || params.phys_device == VK_NULL_HANDLE ||
       params.device == VK_NULL_HANDLE || params.extensions == nullptr ||
-      params.num_extensions != 1 || params.queue_graphics.count != 1 ||
+      params.num_extensions <= 0 || params.queue_graphics.count != 1 ||
       !ValidFeatures(features, features12) || params.lock_queue == nullptr ||
       params.unlock_queue == nullptr || params.queue_ctx == nullptr)
   {

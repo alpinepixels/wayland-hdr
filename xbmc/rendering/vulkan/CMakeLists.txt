@@ -1,9 +1,11 @@
 set(SOURCES VulkanLifetime.cpp
+            VulkanCompletionAuthority.cpp
             VulkanLibplaceboBackend.cpp
             VulkanQueueAuthority.cpp
             VulkanPresentationState.cpp)
 
 set(HEADERS VulkanDevice.h
+            VulkanCompletionAuthority.h
             VulkanLibplaceboBackend.h
             VulkanQueueAuthority.h
             VulkanQueueSelection.h
