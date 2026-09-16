@@ -54,7 +54,8 @@ class VulkanDevice
 {
 public:
   VulkanDevice() = default;
-  VulkanDevice(VkDevice device, PFN_vkDestroyDevice destroy, uint32_t graphicsFamily,
+  VulkanDevice(VkInstance instance, VkPhysicalDevice physicalDevice, VkDevice device,
+               PFN_vkDestroyDevice destroy, uint32_t graphicsFamily,
                uint32_t presentFamily, VkQueue graphicsQueue, VkQueue presentQueue,
                GraphicsExecutionContextIdentity identity) noexcept;
   ~VulkanDevice();
@@ -64,6 +65,8 @@ public:
   VulkanDevice& operator=(VulkanDevice&&) noexcept;
 
   [[nodiscard]] VkDevice Get() const noexcept { return m_device; }
+  [[nodiscard]] VkInstance Instance() const noexcept { return m_instance; }
+  [[nodiscard]] VkPhysicalDevice PhysicalDevice() const noexcept { return m_physicalDevice; }
   [[nodiscard]] VkQueue GraphicsQueue() const noexcept { return m_graphicsQueue; }
   [[nodiscard]] VkQueue PresentQueue() const noexcept { return m_presentQueue; }
   [[nodiscard]] uint32_t GraphicsFamily() const noexcept { return m_graphicsFamily; }
@@ -81,6 +84,8 @@ public:
 
 private:
   void Reset() noexcept;
+  VkInstance m_instance{};
+  VkPhysicalDevice m_physicalDevice{};
   VkDevice m_device{};
   PFN_vkDestroyDevice m_destroy{};
   uint32_t m_graphicsFamily{};
@@ -96,5 +101,6 @@ private:
     const VulkanDeviceNativeApi& api,
     const VulkanPhysicalDeviceCandidate& selected,
     wl_display* display,
-    GraphicsExecutionContextIdentity identity);
+    GraphicsExecutionContextIdentity identity,
+    VkInstance instance);
 } // namespace KODI::RENDERING::VULKAN

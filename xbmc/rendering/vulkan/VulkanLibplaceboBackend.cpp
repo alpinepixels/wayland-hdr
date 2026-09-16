@@ -1,0 +1,185 @@
+#include "VulkanLibplaceboBackend.h"
+
+#include <utility>
+
+namespace KODI::RENDERING::VULKAN
+{
+namespace
+{
+bool ValidFeatures(const VkPhysicalDeviceFeatures2& features,
+                   const VkPhysicalDeviceVulkan12Features& features12)
+{
+  return features.sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 &&
+         features.pNext == &features12 &&
+         features12.sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES &&
+         features12.hostQueryReset == VK_TRUE && features12.timelineSemaphore == VK_TRUE;
+}
+} // namespace
+
+VulkanLibplaceboBackend::VulkanLibplaceboBackend(const VulkanDevice& device,
+                                                 VulkanLibplaceboApi api)
+  : m_device(&device), m_identity(device.ExecutionContext()), m_api(api)
+{
+}
+
+VulkanLibplaceboBackend::~VulkanLibplaceboBackend()
+{
+  Shutdown();
+}
+
+VulkanLibplaceboBackend::VulkanLibplaceboBackend(VulkanLibplaceboBackend&& other) noexcept
+  : m_device(other.m_device),
+    m_identity(other.m_identity),
+    m_api(other.m_api),
+    m_log(std::exchange(other.m_log, nullptr)),
+    m_vulkan(std::exchange(other.m_vulkan, nullptr)),
+    m_gpu(std::exchange(other.m_gpu, nullptr)),
+    m_initializationStatus(other.m_initializationStatus)
+{
+  other.m_device = nullptr;
+}
+
+VulkanLibplaceboBackend& VulkanLibplaceboBackend::operator=(VulkanLibplaceboBackend&& other) noexcept
+{
+  if (this != &other)
+  {
+    Shutdown();
+    m_device = other.m_device;
+    m_identity = other.m_identity;
+    m_api = other.m_api;
+    m_log = std::exchange(other.m_log, nullptr);
+    m_vulkan = std::exchange(other.m_vulkan, nullptr);
+    m_gpu = std::exchange(other.m_gpu, nullptr);
+    m_initializationStatus = other.m_initializationStatus;
+    other.m_device = nullptr;
+  }
+  return *this;
+}
+
+bool VulkanLibplaceboBackend::Initialize()
+{
+  if (m_vulkan != nullptr)
+    return m_gpu != nullptr;
+  if (m_device == nullptr || m_device->Instance() == VK_NULL_HANDLE ||
+      m_device->PhysicalDevice() == VK_NULL_HANDLE || m_device->Get() == VK_NULL_HANDLE ||
+      !m_device->ExecutionContext().IsValid() ||
+      m_device->ExecutionContext().backendType != GraphicsBackendType::VULKAN ||
+      !m_device->QueueAuthority().Contains({m_device->GraphicsFamily(), 0}) ||
+      m_api.createLog == nullptr || m_api.destroyLog == nullptr ||
+      m_api.importVulkan == nullptr || m_api.destroyVulkan == nullptr)
+  {
+    m_initializationStatus = VulkanLibplaceboBackendStatus::IMPORT_PARAMETER_CONTRACT_INVALID;
+    return false;
+  }
+
+  VkPhysicalDeviceVulkan12Features features12{};
+  features12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+  features12.hostQueryReset = VK_TRUE;
+  features12.timelineSemaphore = VK_TRUE;
+  VkPhysicalDeviceFeatures2 features{};
+  features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+  features.pNext = &features12;
+
+  const std::array<const char*, 1> extensions{VK_KHR_SWAPCHAIN_EXTENSION_NAME};
+  const auto callbacks = MakeLibplaceboQueueCallbacks(m_device->QueueAuthority());
+  pl_vulkan_import_params params{};
+  params.instance = m_device->Instance();
+  params.phys_device = m_device->PhysicalDevice();
+  params.device = m_device->Get();
+  params.extensions = extensions.data();
+  params.num_extensions = static_cast<int>(extensions.size());
+  params.queue_graphics = {m_device->GraphicsFamily(), 1, 0};
+  params.queue_compute = {};
+  params.queue_transfer = {};
+  params.features = &features;
+  params.lock_queue = callbacks.lock_queue;
+  params.unlock_queue = callbacks.unlock_queue;
+  params.queue_ctx = callbacks.queue_context;
+  params.max_api_version = m_device->ApiVersion();
+
+  if (params.instance == VK_NULL_HANDLE || params.phys_device == VK_NULL_HANDLE ||
+      params.device == VK_NULL_HANDLE || params.extensions == nullptr ||
+      params.num_extensions != 1 || params.queue_graphics.count != 1 ||
+      !ValidFeatures(features, features12) || params.lock_queue == nullptr ||
+      params.unlock_queue == nullptr || params.queue_ctx == nullptr)
+  {
+    m_initializationStatus = VulkanLibplaceboBackendStatus::IMPORT_PARAMETER_CONTRACT_INVALID;
+    return false;
+  }
+
+  m_log = m_api.createLog(PL_API_VER, nullptr);
+  if (m_log == nullptr)
+  {
+    m_initializationStatus = VulkanLibplaceboBackendStatus::LIBPLACEBO_IMPORT_FAILED;
+    return false;
+  }
+
+  m_vulkan = m_api.importVulkan(m_log, &params);
+  if (m_vulkan == nullptr)
+  {
+    pl_log log = std::exchange(m_log, nullptr);
+    m_api.destroyLog(&log);
+    m_initializationStatus = VulkanLibplaceboBackendStatus::LIBPLACEBO_IMPORT_FAILED;
+    return false;
+  }
+  m_gpu = m_vulkan->gpu;
+  if (m_gpu == nullptr)
+  {
+    m_api.destroyVulkan(&m_vulkan);
+    pl_log log = std::exchange(m_log, nullptr);
+    m_api.destroyLog(&log);
+    m_initializationStatus = VulkanLibplaceboBackendStatus::LIBPLACEBO_GPU_MISSING;
+    return false;
+  }
+  m_initializationStatus = VulkanLibplaceboBackendStatus::SUCCESS;
+  return true;
+}
+
+void VulkanLibplaceboBackend::Shutdown() noexcept
+{
+  m_gpu = nullptr;
+  pl_vulkan vulkan = std::exchange(m_vulkan, nullptr);
+  pl_log log = std::exchange(m_log, nullptr);
+  if (vulkan != nullptr)
+    m_api.destroyVulkan(&vulkan);
+  if (log != nullptr)
+    m_api.destroyLog(&log);
+}
+
+VulkanLibplaceboBackendResult CreateVulkanLibplaceboBackend(const VulkanDevice& device,
+                                                           VulkanLibplaceboApi api)
+{
+  VulkanLibplaceboBackendResult result;
+  if (device.Instance() == VK_NULL_HANDLE || device.PhysicalDevice() == VK_NULL_HANDLE ||
+      device.Get() == VK_NULL_HANDLE)
+  {
+    result.status = VulkanLibplaceboBackendStatus::INVALID_INSTANCE_OR_DEVICE;
+    result.diagnostic = "caller-owned Vulkan instance/device handles are invalid";
+    return result;
+  }
+  if (!device.ExecutionContext().IsValid() ||
+      device.ExecutionContext().backendType != GraphicsBackendType::VULKAN ||
+      device.ExecutionContext() != device.QueueAuthority().ExecutionContext())
+  {
+    result.status = VulkanLibplaceboBackendStatus::INVALID_EXECUTION_IDENTITY;
+    result.diagnostic = "Vulkan execution identity is invalid or not owned by the queue authority";
+    return result;
+  }
+  if (!device.QueueAuthority().Contains({device.GraphicsFamily(), 0}))
+  {
+    result.status = VulkanLibplaceboBackendStatus::GRAPHICS_QUEUE_NOT_REGISTERED;
+    result.diagnostic = "graphics queue coordinate is not registered in the B3 authority";
+    return result;
+  }
+  auto backend = std::make_unique<VulkanLibplaceboBackend>(device, api);
+  if (!backend->Initialize())
+  {
+    result.status = backend->InitializationStatus();
+    result.diagnostic = "libplacebo Vulkan import did not produce a usable GPU";
+    return result;
+  }
+  result.status = VulkanLibplaceboBackendStatus::SUCCESS;
+  result.backend = std::move(backend);
+  return result;
+}
+} // namespace KODI::RENDERING::VULKAN

@@ -6,6 +6,26 @@ if(CORE_SYSTEM_NAME STREQUAL linux)
                       TestVulkanQueueSelection.cpp)
   list(APPEND SOURCES TestVulkanDevice.cpp)
   list(APPEND SOURCES TestVulkanQueueAuthority.cpp)
+  list(APPEND SOURCES TestVulkanLibplaceboBackend.cpp)
 endif()
 
 core_add_test_library(rendering_vulkan_test)
+
+if(CORE_SYSTEM_NAME STREQUAL linux AND ENABLE_STATIC_LIBS)
+  find_library(WAYLAND_CLIENT_LIBRARY NAMES wayland-client REQUIRED)
+  add_executable(vulkan-libplacebo-host-qualification
+                 VulkanLibplaceboHostQualification.cpp
+                 ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanDevice.cpp
+                 ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanDeviceSelection.cpp
+                 ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanInstance.cpp
+                 ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanLibplaceboBackend.cpp
+                 ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanQueueAuthority.cpp
+                 ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanQueueSelection.cpp)
+  target_include_directories(vulkan-libplacebo-host-qualification PRIVATE ${CMAKE_SOURCE_DIR}/xbmc)
+  target_link_libraries(vulkan-libplacebo-host-qualification PRIVATE
+                        ${APP_NAME_LC}::LibPlacebo
+                        ${APP_NAME_LC}::Waylandpp
+                        ${WAYLAND_CLIENT_LIBRARY}
+                        ${VULKAN_LIBRARY})
+  set_target_properties(vulkan-libplacebo-host-qualification PROPERTIES FOLDER "Build Utilities/tests")
+endif()

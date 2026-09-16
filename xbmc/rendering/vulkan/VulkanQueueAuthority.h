@@ -71,6 +71,10 @@ public:
   static void UnlockCallback(void* context, uint32_t family, uint32_t index) noexcept;
 
   [[nodiscard]] void* CallbackContext() noexcept { return this; }
+  [[nodiscard]] void* CallbackContext() const noexcept
+  {
+    return const_cast<VulkanQueueAuthority*>(this);
+  }
 
 private:
   struct QueueRecord
@@ -102,6 +106,13 @@ struct VulkanLibplaceboQueueCallbacks
 
 [[nodiscard]] inline VulkanLibplaceboQueueCallbacks MakeLibplaceboQueueCallbacks(
     VulkanQueueAuthority& authority) noexcept
+{
+  return {VulkanQueueAuthority::LockCallback, VulkanQueueAuthority::UnlockCallback,
+          authority.CallbackContext()};
+}
+
+[[nodiscard]] inline VulkanLibplaceboQueueCallbacks MakeLibplaceboQueueCallbacks(
+    const VulkanQueueAuthority& authority) noexcept
 {
   return {VulkanQueueAuthority::LockCallback, VulkanQueueAuthority::UnlockCallback,
           authority.CallbackContext()};

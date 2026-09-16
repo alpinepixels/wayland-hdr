@@ -11,7 +11,7 @@ VulkanQueueAuthority::VulkanQueueAuthority(GraphicsExecutionContextIdentity iden
 {
   for (const auto& binding : bindings)
   {
-    if (!Contains(binding.coordinate))
+    if (binding.queue != VK_NULL_HANDLE && !Contains(binding.coordinate))
       m_records.push_back(std::make_unique<QueueRecord>(binding.coordinate, binding.queue));
   }
 }

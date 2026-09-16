@@ -33,10 +33,13 @@ bool HasExtension(PFN_vkEnumerateDeviceExtensionProperties enumerate, VkPhysical
 }
 } // namespace
 
-VulkanDevice::VulkanDevice(VkDevice device, PFN_vkDestroyDevice destroy, uint32_t graphicsFamily,
+VulkanDevice::VulkanDevice(VkInstance instance, VkPhysicalDevice physicalDevice, VkDevice device,
+                           PFN_vkDestroyDevice destroy, uint32_t graphicsFamily,
                            uint32_t presentFamily, VkQueue graphicsQueue, VkQueue presentQueue,
                            GraphicsExecutionContextIdentity identity) noexcept
-  : m_device(device),
+  : m_instance(instance),
+    m_physicalDevice(physicalDevice),
+    m_device(device),
     m_destroy(destroy),
     m_graphicsFamily(graphicsFamily),
     m_presentFamily(presentFamily),
@@ -56,7 +59,9 @@ VulkanDevice::~VulkanDevice()
 }
 
 VulkanDevice::VulkanDevice(VulkanDevice&& other) noexcept
-  : m_device(other.m_device),
+  : m_instance(other.m_instance),
+    m_physicalDevice(other.m_physicalDevice),
+    m_device(other.m_device),
     m_destroy(other.m_destroy),
     m_graphicsFamily(other.m_graphicsFamily),
     m_presentFamily(other.m_presentFamily),
@@ -66,6 +71,8 @@ VulkanDevice::VulkanDevice(VulkanDevice&& other) noexcept
     m_queueAuthority(std::move(other.m_queueAuthority)),
     m_apiVersion(other.m_apiVersion)
 {
+  other.m_instance = VK_NULL_HANDLE;
+  other.m_physicalDevice = VK_NULL_HANDLE;
   other.m_device = VK_NULL_HANDLE;
   other.m_destroy = nullptr;
 }
@@ -75,6 +82,8 @@ VulkanDevice& VulkanDevice::operator=(VulkanDevice&& other) noexcept
   if (this != &other)
   {
     Reset();
+    m_instance = other.m_instance;
+    m_physicalDevice = other.m_physicalDevice;
     m_device = other.m_device;
     m_destroy = other.m_destroy;
     m_graphicsFamily = other.m_graphicsFamily;
@@ -84,6 +93,8 @@ VulkanDevice& VulkanDevice::operator=(VulkanDevice&& other) noexcept
     m_identity = other.m_identity;
     m_apiVersion = other.m_apiVersion;
     m_queueAuthority = std::move(other.m_queueAuthority);
+    other.m_instance = VK_NULL_HANDLE;
+    other.m_physicalDevice = VK_NULL_HANDLE;
     other.m_device = VK_NULL_HANDLE;
     other.m_destroy = nullptr;
   }
@@ -96,17 +107,20 @@ void VulkanDevice::Reset() noexcept
   if (m_device != VK_NULL_HANDLE && m_destroy)
     m_destroy(m_device, nullptr);
   m_device = VK_NULL_HANDLE;
+  m_instance = VK_NULL_HANDLE;
+  m_physicalDevice = VK_NULL_HANDLE;
   m_destroy = nullptr;
 }
 
 VulkanDeviceResult CreateVulkanDevice(const VulkanDeviceNativeApi& api,
                                       const VulkanPhysicalDeviceCandidate& selected,
                                       wl_display* display,
-                                      GraphicsExecutionContextIdentity identity)
+                                      GraphicsExecutionContextIdentity identity,
+                                      VkInstance instance)
 {
   VulkanDeviceResult result;
   if (selected.handle == VK_NULL_HANDLE || !selected.canonicalIdentity.IsValid() ||
-      !display || !api.getQueueFamilies || !api.getWaylandSupport || !api.enumerateExtensions ||
+      !instance || !display || !api.getQueueFamilies || !api.getWaylandSupport || !api.enumerateExtensions ||
       !api.getFeatures2 || !api.createDevice || !api.destroyDevice || !api.getDeviceQueue)
   {
     result.status = VulkanDeviceStatus::INVALID_PHYSICAL_DEVICE_INPUT;
@@ -198,7 +212,8 @@ VulkanDeviceResult CreateVulkanDevice(const VulkanDeviceNativeApi& api,
     return result;
   }
   identity.contextGeneration = NextGeneration();
-  result.device = std::make_unique<VulkanDevice>(device, api.destroyDevice, queues.graphicsFamily,
+  result.device = std::make_unique<VulkanDevice>(instance, selected.handle, device,
+                                                 api.destroyDevice, queues.graphicsFamily,
                                                  queues.presentFamily, graphicsQueue, presentQueue,
                                                  identity);
   result.status = queues.status == VulkanQueueSelectionStatus::SUCCESS_COMBINED_GRAPHICS_PRESENT

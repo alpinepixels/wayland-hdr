@@ -98,7 +98,8 @@ protected:
 
 TEST_F(VulkanDeviceTest, CombinedCreatesOneQueueInfoAndPublishesIdentity)
 {
-  auto result = CreateVulkanDevice(Api(), Selected(), reinterpret_cast<wl_display*>(0x44), Identity());
+  auto result = CreateVulkanDevice(Api(), Selected(), reinterpret_cast<wl_display*>(0x44), Identity(),
+                                   reinterpret_cast<VkInstance>(0x55));
   ASSERT_TRUE(result.device);
   EXPECT_EQ(result.status, VulkanDeviceStatus::SUCCESS_COMBINED_GRAPHICS_PRESENT);
   EXPECT_EQ(g_queueInfoCount, 1U);
@@ -110,7 +111,8 @@ TEST_F(VulkanDeviceTest, CombinedCreatesOneQueueInfoAndPublishesIdentity)
 TEST_F(VulkanDeviceTest, MissingSwapchainFailsBeforeDeviceCreation)
 {
   g_swapchain = false;
-  const auto result = CreateVulkanDevice(Api(), Selected(), reinterpret_cast<wl_display*>(0x44), Identity());
+  const auto result = CreateVulkanDevice(Api(), Selected(), reinterpret_cast<wl_display*>(0x44), Identity(),
+                                         reinterpret_cast<VkInstance>(0x55));
   EXPECT_EQ(result.status, VulkanDeviceStatus::REQUIRED_DEVICE_EXTENSION_MISSING);
   EXPECT_FALSE(result.device);
 }
@@ -118,7 +120,8 @@ TEST_F(VulkanDeviceTest, MissingSwapchainFailsBeforeDeviceCreation)
 TEST_F(VulkanDeviceTest, SplitCreatesTwoDistinctQueueInfos)
 {
   g_split = true;
-  auto result = CreateVulkanDevice(Api(), Selected(), reinterpret_cast<wl_display*>(0x44), Identity());
+  auto result = CreateVulkanDevice(Api(), Selected(), reinterpret_cast<wl_display*>(0x44), Identity(),
+                                   reinterpret_cast<VkInstance>(0x55));
   ASSERT_TRUE(result.device);
   EXPECT_EQ(result.status, VulkanDeviceStatus::SUCCESS_SPLIT_GRAPHICS_PRESENT);
   EXPECT_EQ(g_queueInfoCount, 2U);
@@ -129,14 +132,16 @@ TEST_F(VulkanDeviceTest, SplitCreatesTwoDistinctQueueInfos)
 TEST_F(VulkanDeviceTest, MissingLibplaceboFeatureFailsBeforeDeviceCreation)
 {
   g_features = false;
-  const auto result = CreateVulkanDevice(Api(), Selected(), reinterpret_cast<wl_display*>(0x44), Identity());
+  const auto result = CreateVulkanDevice(Api(), Selected(), reinterpret_cast<wl_display*>(0x44), Identity(),
+                                         reinterpret_cast<VkInstance>(0x55));
   EXPECT_EQ(result.status, VulkanDeviceStatus::REQUIRED_DEVICE_FEATURE_MISSING);
   EXPECT_FALSE(result.device);
 }
 
 TEST_F(VulkanDeviceTest, MovePreservesGenerationAndDestroysExactlyOnce)
 {
-  auto result = CreateVulkanDevice(Api(), Selected(), reinterpret_cast<wl_display*>(0x44), Identity());
+  auto result = CreateVulkanDevice(Api(), Selected(), reinterpret_cast<wl_display*>(0x44), Identity(),
+                                   reinterpret_cast<VkInstance>(0x55));
   ASSERT_TRUE(result.device);
   const auto identity = result.device->ExecutionContext();
   auto moved = std::move(result.device);
@@ -149,7 +154,8 @@ TEST_F(VulkanDeviceTest, MovePreservesGenerationAndDestroysExactlyOnce)
 TEST_F(VulkanDeviceTest, QueueAcquisitionFailurePublishesNoIdentity)
 {
   g_queue = VK_NULL_HANDLE;
-  const auto result = CreateVulkanDevice(Api(), Selected(), reinterpret_cast<wl_display*>(0x44), Identity());
+  const auto result = CreateVulkanDevice(Api(), Selected(), reinterpret_cast<wl_display*>(0x44), Identity(),
+                                         reinterpret_cast<VkInstance>(0x55));
   EXPECT_EQ(result.status, VulkanDeviceStatus::QUEUE_ACQUISITION_FAILED);
   EXPECT_FALSE(result.device);
   EXPECT_EQ(g_destroyCount, 1U);
@@ -157,8 +163,10 @@ TEST_F(VulkanDeviceTest, QueueAcquisitionFailurePublishesNoIdentity)
 
 TEST_F(VulkanDeviceTest, ReconstructionAllocatesDistinctGenerations)
 {
-  auto first = CreateVulkanDevice(Api(), Selected(), reinterpret_cast<wl_display*>(0x44), Identity());
-  auto second = CreateVulkanDevice(Api(), Selected(), reinterpret_cast<wl_display*>(0x44), Identity());
+  auto first = CreateVulkanDevice(Api(), Selected(), reinterpret_cast<wl_display*>(0x44), Identity(),
+                                  reinterpret_cast<VkInstance>(0x55));
+  auto second = CreateVulkanDevice(Api(), Selected(), reinterpret_cast<wl_display*>(0x44), Identity(),
+                                   reinterpret_cast<VkInstance>(0x55));
   ASSERT_TRUE(first.device);
   ASSERT_TRUE(second.device);
   EXPECT_NE(first.device->ExecutionContext().contextGeneration,
