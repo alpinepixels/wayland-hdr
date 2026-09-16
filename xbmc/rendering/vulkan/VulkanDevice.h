@@ -28,6 +28,9 @@ enum class VulkanDeviceStatus
   NO_WAYLAND_PRESENT_QUEUE,
   REQUIRED_DEVICE_EXTENSION_MISSING,
   REQUIRED_DEVICE_FEATURE_MISSING,
+  DYNAMIC_RENDERING_EXTENSION_MISSING,
+  DYNAMIC_RENDERING_FEATURE_MISSING,
+  DYNAMIC_RENDERING_FUNCTION_MISSING,
   DEVICE_CREATION_FAILED,
   QUEUE_ACQUISITION_FAILED,
 };
@@ -35,10 +38,23 @@ enum class VulkanDeviceStatus
 struct VulkanDeviceCapabilitySnapshot
 {
   bool directDmaBufImport{false};
+  bool dynamicRendering{false};
 
   [[nodiscard]] bool DirectDmaBufImportCapable() const noexcept
   {
     return directDmaBufImport;
+  }
+  [[nodiscard]] bool DynamicRenderingEnabled() const noexcept { return dynamicRendering; }
+};
+
+struct VulkanDynamicRenderingCommands
+{
+  PFN_vkCmdBeginRenderingKHR beginRendering{nullptr};
+  PFN_vkCmdEndRenderingKHR endRendering{nullptr};
+
+  [[nodiscard]] bool IsValid() const noexcept
+  {
+    return beginRendering != nullptr && endRendering != nullptr;
   }
 };
 
@@ -52,6 +68,7 @@ struct VulkanDeviceNativeApi
   PFN_vkCreateDevice createDevice{};
   PFN_vkDestroyDevice destroyDevice{};
   PFN_vkGetDeviceQueue getDeviceQueue{};
+  PFN_vkGetDeviceProcAddr getDeviceProcAddr{vkGetDeviceProcAddr};
 };
 
 struct VulkanDeviceResult
@@ -70,7 +87,8 @@ public:
                uint32_t presentFamily, VkQueue graphicsQueue, VkQueue presentQueue,
                GraphicsExecutionContextIdentity identity,
                std::vector<std::string> enabledExtensions = {},
-               uint64_t timelineSemaphoreMaxValueDifference = UINT64_MAX) noexcept;
+               uint64_t timelineSemaphoreMaxValueDifference = UINT64_MAX,
+               VulkanDynamicRenderingCommands dynamicRenderingCommands = {}) noexcept;
   ~VulkanDevice();
   VulkanDevice(const VulkanDevice&) = delete;
   VulkanDevice& operator=(const VulkanDevice&) = delete;
@@ -106,6 +124,10 @@ public:
   {
     return m_timelineSemaphoreMaxValueDifference;
   }
+  [[nodiscard]] const VulkanDynamicRenderingCommands& DynamicRenderingCommands() const noexcept
+  {
+    return m_dynamicRenderingCommands;
+  }
 
 private:
   void Reset() noexcept;
@@ -123,6 +145,7 @@ private:
   VulkanDeviceCapabilitySnapshot m_capabilities;
   uint64_t m_timelineSemaphoreMaxValueDifference{UINT64_MAX};
   uint32_t m_apiVersion{VK_API_VERSION_1_2};
+  VulkanDynamicRenderingCommands m_dynamicRenderingCommands;
 };
 
 [[nodiscard]] VulkanDeviceResult CreateVulkanDevice(
