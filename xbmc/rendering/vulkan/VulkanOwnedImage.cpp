@@ -132,6 +132,23 @@ void VulkanOwnedImage::Reset() noexcept
   m_generation = 0;
 }
 
+void VulkanOwnedImage::CommitCompletedLayout(VkImageLayout expectedOld,
+                                             VkImageLayout newLayout) noexcept
+{
+  if (m_layout == expectedOld)
+    m_layout = newLayout;
+}
+
+void VulkanOwnedImage::AbandonForDeviceTeardown() noexcept
+{
+  m_image = VK_NULL_HANDLE;
+  m_memory = VK_NULL_HANDLE;
+  m_view = VK_NULL_HANDLE;
+  m_device = VK_NULL_HANDLE;
+  m_physicalDevice = VK_NULL_HANDLE;
+  m_generation = 0;
+}
+
 VulkanOwnedImageResult CreateVulkanOwnedImage(const VulkanOwnedImageNativeApi& api,
                                               VkPhysicalDevice physicalDevice,
                                               VkDevice device,

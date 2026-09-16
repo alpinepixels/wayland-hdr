@@ -2,6 +2,7 @@ set(SOURCES VulkanLifetime.cpp
             VulkanCompletionAuthority.cpp
             VulkanCommandPool.cpp
             VulkanOwnedImage.cpp
+            VulkanOffscreenTarget.cpp
             VulkanLibplaceboBackend.cpp
             VulkanQueueAuthority.cpp
             VulkanPresentationState.cpp)
@@ -10,6 +11,7 @@ set(HEADERS VulkanDevice.h
             VulkanCompletionAuthority.h
             VulkanCommandPool.h
             VulkanOwnedImage.h
+            VulkanOffscreenTarget.h
             VulkanLibplaceboBackend.h
             VulkanQueueAuthority.h
             VulkanQueueSelection.h

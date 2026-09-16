@@ -9,6 +9,7 @@ if(CORE_SYSTEM_NAME STREQUAL linux)
   list(APPEND SOURCES TestVulkanCompletionAuthority.cpp)
   list(APPEND SOURCES TestVulkanCommandPool.cpp)
   list(APPEND SOURCES TestVulkanOwnedImage.cpp)
+  list(APPEND SOURCES TestVulkanOffscreenTarget.cpp)
   list(APPEND SOURCES TestVulkanLibplaceboBackend.cpp)
 endif()
 

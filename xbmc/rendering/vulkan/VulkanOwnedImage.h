@@ -84,6 +84,7 @@ public:
   }
 
 private:
+  friend class VulkanOffscreenTarget;
   friend struct VulkanOwnedImageResult;
   friend VulkanOwnedImageResult CreateVulkanOwnedImage(
       const VulkanOwnedImageNativeApi&, VkPhysicalDevice, VkDevice,
@@ -100,6 +101,8 @@ private:
                    VkImageView view,
                    VulkanOwnedImageNativeApi api) noexcept;
   void Reset() noexcept;
+  void CommitCompletedLayout(VkImageLayout expectedOld, VkImageLayout newLayout) noexcept;
+  void AbandonForDeviceTeardown() noexcept;
 
   VkPhysicalDevice m_physicalDevice{};
   VkDevice m_device{};
