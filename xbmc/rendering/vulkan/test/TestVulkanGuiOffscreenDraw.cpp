@@ -114,8 +114,8 @@ class VulkanGuiOffscreenDrawTest : public testing::Test
 {
 protected:
   std::unique_ptr<VulkanQueueAuthority> queues; std::unique_ptr<VulkanCommandPool> pool;
-  std::unique_ptr<VulkanCompletionAuthority> completion; std::unique_ptr<VulkanGuiTextureBinding> binding;
-  std::unique_ptr<VulkanGuiTextureBinding> nearestBinding;
+  std::unique_ptr<VulkanCompletionAuthority> completion; std::shared_ptr<VulkanGuiTextureBinding> binding;
+  std::shared_ptr<VulkanGuiTextureBinding> nearestBinding;
   std::unique_ptr<VulkanGuiSamplerBank> samplers; std::unique_ptr<VulkanGuiDescriptorPool> descriptors;
   std::unique_ptr<VulkanGuiPipelineSet> pipelines; std::unique_ptr<VulkanGuiOffscreenDraw> draw;
   void SetUp() override
@@ -135,12 +135,12 @@ protected:
     VulkanDevice device(reinterpret_cast<VkInstance>(0x10), reinterpret_cast<VkPhysicalDevice>(0x11), Device, nullptr, 3,3,Queue,Queue,Identity(),{VK_KHR_SWAPCHAIN_EXTENSION_NAME},UINT64_MAX,{TEST::BeginRendering,TEST::EndRendering});
     static const std::array<uint32_t,4> words{0x07230203,1,2,3}; VulkanGuiPipelineSetRequest pr{Identity(),VK_FORMAT_R8G8B8A8_UNORM,reinterpret_cast<VkDescriptorSetLayout>(0xe2),words,words,PipelineApi()}; ASSERT_EQ(CreateVulkanGuiPipelineSet(device,pr,pipelines),VulkanGuiPipelineSetStatus::SUCCESS);
     state->expectedOpaque = pipelines->Opaque().Pipeline(); state->expectedAccumulator = pipelines->Accumulator().Pipeline();
-    draw = std::make_unique<VulkanGuiOffscreenDraw>(std::move(target),std::move(pipelines),std::move(binding),reinterpret_cast<VkPhysicalDevice>(0x11),Device,*pool,*completion,Identity(),GeometryApi(),GuiDrawApi()); ASSERT_EQ(draw->State(),VulkanGuiOffscreenDrawState::READY);
+    draw = std::make_unique<VulkanGuiOffscreenDraw>(std::move(target),std::move(pipelines),reinterpret_cast<VkPhysicalDevice>(0x11),Device,*pool,*completion,Identity(),GeometryApi(),GuiDrawApi()); ASSERT_EQ(draw->State(),VulkanGuiOffscreenDrawState::READY);
     state->command.counter = completion->LastAllocatedValue();
     state->command.events.clear();
   }
   void TearDown() override { draw.reset(); pipelines.reset(); binding.reset(); nearestBinding.reset(); descriptors.reset(); samplers.reset(); completion.reset(); pool.reset(); queues.reset(); TEST::g_state=nullptr; delete state; state=nullptr; }
-  std::unique_ptr<VulkanGuiTextureBinding> MakeBinding(VulkanGuiSamplingPolicy policy)
+  std::shared_ptr<VulkanGuiTextureBinding> MakeBinding(VulkanGuiSamplingPolicy policy)
   {
     static const std::array<uint8_t, 16> pixels{};
     VulkanGuiTextureUploadRequest ur{Identity(), reinterpret_cast<VkPhysicalDevice>(0x11), Device, {2,2}, pixels.data(), pixels.size(), 8, 256};
@@ -156,7 +156,11 @@ protected:
     auto resource = upload.TakePublishedResource(); if (!resource) return {};
     std::unique_ptr<VulkanGuiTextureBinding> result;
     if (CreateVulkanGuiTextureBinding(resource, *samplers, *descriptors, policy, result) != VulkanGuiTextureBindingStatus::SUCCESS) return {};
-    return result;
+    return std::shared_ptr<VulkanGuiTextureBinding>(std::move(result));
+  }
+  VulkanGuiTextureBindingLease Lease(const std::shared_ptr<VulkanGuiTextureBinding>& owner)
+  {
+    return VulkanGuiTextureBindingLease(owner);
   }
   std::unique_ptr<VulkanOffscreenTarget> MakeTarget(GraphicsExecutionContextIdentity identity = Identity(), VkFormat format = VK_FORMAT_R8G8B8A8_UNORM, bool doTransition = true)
   {
@@ -180,7 +184,7 @@ protected:
 TEST_F(VulkanGuiOffscreenDrawTest, SuccessfulOpaqueDrawRecordsExactNativeContract)
 {
   VulkanGuiDrawRequest request; request.vertices = {{{0,0,0,0},{64,0,1,0},{64,32,1,1},{0,32,0,1}}}; request.color=0x80402010; request.depth=.25F;
-  VulkanGuiOffscreenDrawTransaction transaction; const auto status = draw->Draw(request,transaction); if (status != VulkanGuiOffscreenDrawStatus::SUCCESS) ADD_FAILURE() << static_cast<int>(status) << " events=" << state->command.events.size(); ASSERT_EQ(status,VulkanGuiOffscreenDrawStatus::SUCCESS);
+  VulkanGuiOffscreenDrawTransaction transaction; const auto status = draw->Draw(request,Lease(binding),transaction); if (status != VulkanGuiOffscreenDrawStatus::SUCCESS) ADD_FAILURE() << static_cast<int>(status) << " events=" << state->command.events.size(); ASSERT_EQ(status,VulkanGuiOffscreenDrawStatus::SUCCESS);
   EXPECT_EQ(state->command.events,(std::vector<std::string>{"CommandPool::Begin","BeginRendering","BindPipeline","SetViewport","SetScissor","BindVertexBuffers","BindIndexBuffer","BindDescriptorSets","PushConstants","DrawIndexed","EndRendering","CommandPool::End","CommandPool::Submit"}));
   EXPECT_EQ(state->viewport.x,0); EXPECT_EQ(state->viewport.y,32); EXPECT_EQ(state->viewport.width,64); EXPECT_EQ(state->viewport.height,-32); EXPECT_EQ(state->viewport.minDepth,0); EXPECT_EQ(state->viewport.maxDepth,1);
   EXPECT_EQ(state->scissor.offset.x,0); EXPECT_EQ(state->scissor.offset.y,0); EXPECT_EQ(state->scissor.extent.width,64U); EXPECT_EQ(state->scissor.extent.height,32U); EXPECT_EQ(state->indexType,VK_INDEX_TYPE_UINT16); EXPECT_EQ(state->draw[0],6U); EXPECT_EQ(state->draw[1],1U); EXPECT_EQ(state->draw[2],0U); EXPECT_EQ(state->draw[3],0); EXPECT_EQ(state->draw[4],0U);
@@ -190,13 +194,13 @@ TEST_F(VulkanGuiOffscreenDrawTest, SuccessfulOpaqueDrawRecordsExactNativeContrac
 TEST_F(VulkanGuiOffscreenDrawTest, AccumulatorSelectsDistinctPipelineAndBindingsAreAccepted)
 {
   VulkanGuiDrawRequest request; request.blendPolicy=GUITextureBlendPolicy::ACCUMULATOR_SOURCE_OVER; VulkanGuiOffscreenDrawTransaction transaction;
-  ASSERT_EQ(draw->Draw(request,transaction),VulkanGuiOffscreenDrawStatus::SUCCESS); EXPECT_EQ(state->command.pipeline, state->expectedAccumulator);
+  ASSERT_EQ(draw->Draw(request,Lease(binding),transaction),VulkanGuiOffscreenDrawStatus::SUCCESS); EXPECT_EQ(state->command.pipeline, state->expectedAccumulator);
 }
 
 TEST_F(VulkanGuiOffscreenDrawTest, NearestBindingUsesExactDescriptorWithoutPipelineChange)
 {
   VulkanGuiDrawRequest request; VulkanGuiOffscreenDrawTransaction transaction;
-  ASSERT_EQ(draw->Draw(request, transaction), VulkanGuiOffscreenDrawStatus::SUCCESS);
+  ASSERT_EQ(draw->Draw(request, Lease(binding), transaction), VulkanGuiOffscreenDrawStatus::SUCCESS);
   state->command.counter = UINT64_MAX; ASSERT_EQ(draw->Poll(transaction), VulkanGuiOffscreenPollStatus::COMPLETE);
   auto completed = draw->TakeCompletedTarget(); ASSERT_TRUE(completed.has_value());
   const VkDescriptorSet nearestSet = nearestBinding->DescriptorSet();
@@ -205,24 +209,24 @@ TEST_F(VulkanGuiOffscreenDrawTest, NearestBindingUsesExactDescriptorWithoutPipel
   VulkanGuiPipelineSetRequest pr{Identity(),VK_FORMAT_R8G8B8A8_UNORM,reinterpret_cast<VkDescriptorSetLayout>(0xe2),words,words,PipelineApi()};
   std::unique_ptr<VulkanGuiPipelineSet> newPipelines; ASSERT_EQ(CreateVulkanGuiPipelineSet(device,pr,newPipelines),VulkanGuiPipelineSetStatus::SUCCESS);
   auto target = std::move(completed->target);
-  VulkanGuiOffscreenDraw nearestDraw(std::move(target),std::move(newPipelines),std::move(nearestBinding),reinterpret_cast<VkPhysicalDevice>(0x11),Device,*pool,*completion,Identity(),GeometryApi(),GuiDrawApi());
+  VulkanGuiOffscreenDraw nearestDraw(std::move(target),std::move(newPipelines),reinterpret_cast<VkPhysicalDevice>(0x11),Device,*pool,*completion,Identity(),GeometryApi(),GuiDrawApi());
   ASSERT_EQ(nearestDraw.State(),VulkanGuiOffscreenDrawState::READY); state->command.events.clear(); state->command.counter = completion->LastAllocatedValue();
-  ASSERT_EQ(nearestDraw.Draw(request,transaction),VulkanGuiOffscreenDrawStatus::SUCCESS);
+  ASSERT_EQ(nearestDraw.Draw(request,Lease(nearestBinding),transaction),VulkanGuiOffscreenDrawStatus::SUCCESS);
   EXPECT_EQ(state->descriptorSet,nearestSet); EXPECT_EQ(state->command.pipeline,state->expectedOpaque); EXPECT_EQ(state->indexType,VK_INDEX_TYPE_UINT16); EXPECT_EQ(state->draw[0],6U);
 }
 
 TEST_F(VulkanGuiOffscreenDrawTest, EmptyClipAndHdrAreRejectedBeforeSubmission)
 {
   state->command.events.clear();
-  VulkanGuiDrawRequest empty; empty.hasClip=true; empty.clip={1,1,1,4}; VulkanGuiOffscreenDrawTransaction transaction; EXPECT_EQ(draw->Draw(empty,transaction),VulkanGuiOffscreenDrawStatus::EMPTY_CLIP); EXPECT_TRUE(state->command.events.empty());
-  VulkanGuiDrawRequest hdr; hdr.blendPolicy=GUITextureBlendPolicy::HDR_SOURCE_OVER; EXPECT_EQ(draw->Draw(hdr,transaction),VulkanGuiOffscreenDrawStatus::UNSUPPORTED_BLEND_POLICY); EXPECT_TRUE(state->command.events.empty());
+  VulkanGuiDrawRequest empty; empty.hasClip=true; empty.clip={1,1,1,4}; VulkanGuiOffscreenDrawTransaction transaction; EXPECT_EQ(draw->Draw(empty,Lease(binding),transaction),VulkanGuiOffscreenDrawStatus::EMPTY_CLIP); EXPECT_TRUE(state->command.events.empty());
+  VulkanGuiDrawRequest hdr; hdr.blendPolicy=GUITextureBlendPolicy::HDR_SOURCE_OVER; EXPECT_EQ(draw->Draw(hdr,Lease(binding),transaction),VulkanGuiOffscreenDrawStatus::UNSUPPORTED_BLEND_POLICY); EXPECT_TRUE(state->command.events.empty());
 }
 
 TEST_F(VulkanGuiOffscreenDrawTest, ClipUsesTopLeftRoundedAndClampedScissor)
 {
   VulkanGuiDrawRequest request; request.hasClip = true; request.clip = {-2.4F, 3.4F, 70.6F, 40.4F};
   VulkanGuiOffscreenDrawTransaction transaction;
-  ASSERT_EQ(draw->Draw(request, transaction), VulkanGuiOffscreenDrawStatus::SUCCESS);
+  ASSERT_EQ(draw->Draw(request, Lease(binding), transaction), VulkanGuiOffscreenDrawStatus::SUCCESS);
   EXPECT_EQ(state->scissor.offset.x, 0); EXPECT_EQ(state->scissor.offset.y, 3);
   EXPECT_EQ(state->scissor.extent.width, 64U); EXPECT_EQ(state->scissor.extent.height, 29U);
 }
@@ -231,11 +235,11 @@ TEST_F(VulkanGuiOffscreenDrawTest, PendingDrawRetainsResourcesAndBlocksTransitio
 {
   VulkanGuiDrawRequest request; VulkanGuiOffscreenDrawTransaction transaction;
   const int buffersBefore = state->bufferDestroy; const int freesBefore = state->descriptorFrees;
-  ASSERT_EQ(draw->Draw(request, transaction), VulkanGuiOffscreenDrawStatus::SUCCESS);
+  ASSERT_EQ(draw->Draw(request, Lease(binding), transaction), VulkanGuiOffscreenDrawStatus::SUCCESS);
   EXPECT_EQ(draw->State(), VulkanGuiOffscreenDrawState::DRAW_PENDING);
   EXPECT_FALSE(draw->TakeCompletedTarget().has_value());
   VulkanGuiOffscreenDrawTransaction rejected;
-  EXPECT_EQ(draw->Draw(request, rejected), VulkanGuiOffscreenDrawStatus::TARGET_NOT_READY);
+  EXPECT_EQ(draw->Draw(request, Lease(binding), rejected), VulkanGuiOffscreenDrawStatus::TARGET_NOT_READY);
   EXPECT_EQ(state->bufferDestroy, buffersBefore); EXPECT_EQ(state->descriptorFrees, freesBefore);
 }
 
@@ -243,7 +247,7 @@ TEST_F(VulkanGuiOffscreenDrawTest, ExactCompletionRetiresGeometryAndReturnsReady
 {
   VulkanGuiDrawRequest request; VulkanGuiOffscreenDrawTransaction transaction;
   const int buffersBefore = state->bufferDestroy; const int memoryBefore = state->memoryFree;
-  ASSERT_EQ(draw->Draw(request, transaction), VulkanGuiOffscreenDrawStatus::SUCCESS);
+  ASSERT_EQ(draw->Draw(request, Lease(binding), transaction), VulkanGuiOffscreenDrawStatus::SUCCESS);
   state->command.counter = UINT64_MAX;
   EXPECT_EQ(draw->Poll(transaction), VulkanGuiOffscreenPollStatus::COMPLETE);
   EXPECT_EQ(draw->State(), VulkanGuiOffscreenDrawState::READY);
@@ -254,29 +258,29 @@ TEST_F(VulkanGuiOffscreenDrawTest, ExactCompletionRetiresGeometryAndReturnsReady
 TEST_F(VulkanGuiOffscreenDrawTest, CompletedTargetCanBeTakenExactlyOnce)
 {
   VulkanGuiDrawRequest request; VulkanGuiOffscreenDrawTransaction transaction;
-  ASSERT_EQ(draw->Draw(request, transaction), VulkanGuiOffscreenDrawStatus::SUCCESS);
+  ASSERT_EQ(draw->Draw(request, Lease(binding), transaction), VulkanGuiOffscreenDrawStatus::SUCCESS);
   state->command.counter = UINT64_MAX; ASSERT_EQ(draw->Poll(transaction), VulkanGuiOffscreenPollStatus::COMPLETE);
   auto completed = draw->TakeCompletedTarget(); ASSERT_TRUE(completed.has_value());
   EXPECT_EQ(completed->executionContext, Identity()); EXPECT_EQ(completed->targetGeneration, completed->target->ImageGeneration()); EXPECT_EQ(completed->drawSequence, 1U);
   EXPECT_EQ(draw->State(), VulkanGuiOffscreenDrawState::TARGET_UNAVAILABLE);
-  EXPECT_FALSE(draw->TakeCompletedTarget().has_value()); EXPECT_EQ(draw->Draw(request, transaction), VulkanGuiOffscreenDrawStatus::INVALID_DRAWER);
+  EXPECT_FALSE(draw->TakeCompletedTarget().has_value()); EXPECT_EQ(draw->Draw(request, Lease(binding), transaction), VulkanGuiOffscreenDrawStatus::INVALID_DRAWER);
 }
 
 TEST_F(VulkanGuiOffscreenDrawTest, CompatibleTargetCanBeReinstalledAndDrawn)
 {
   VulkanGuiDrawRequest request; VulkanGuiOffscreenDrawTransaction transaction;
-  ASSERT_EQ(draw->Draw(request, transaction), VulkanGuiOffscreenDrawStatus::SUCCESS); state->command.counter = UINT64_MAX; ASSERT_EQ(draw->Poll(transaction), VulkanGuiOffscreenPollStatus::COMPLETE);
+  ASSERT_EQ(draw->Draw(request, Lease(binding), transaction), VulkanGuiOffscreenDrawStatus::SUCCESS); state->command.counter = UINT64_MAX; ASSERT_EQ(draw->Poll(transaction), VulkanGuiOffscreenPollStatus::COMPLETE);
   auto completed = draw->TakeCompletedTarget(); ASSERT_TRUE(completed.has_value());
   auto replacement = MakeTarget(); ASSERT_TRUE(replacement);
   state->command.counter = completion->LastAllocatedValue();
   ASSERT_TRUE(draw->InstallTarget(replacement)); EXPECT_FALSE(replacement); EXPECT_EQ(draw->State(), VulkanGuiOffscreenDrawState::READY);
-  ASSERT_EQ(draw->Draw(request, transaction), VulkanGuiOffscreenDrawStatus::SUCCESS); EXPECT_EQ(draw->State(), VulkanGuiOffscreenDrawState::DRAW_PENDING);
+  ASSERT_EQ(draw->Draw(request, Lease(binding), transaction), VulkanGuiOffscreenDrawStatus::SUCCESS); EXPECT_EQ(draw->State(), VulkanGuiOffscreenDrawState::DRAW_PENDING);
 }
 
 TEST_F(VulkanGuiOffscreenDrawTest, InvalidReinstallPreservesCallerOwnership)
 {
   VulkanGuiDrawRequest request; VulkanGuiOffscreenDrawTransaction transaction;
-  ASSERT_EQ(draw->Draw(request, transaction), VulkanGuiOffscreenDrawStatus::SUCCESS); state->command.counter = UINT64_MAX; ASSERT_EQ(draw->Poll(transaction), VulkanGuiOffscreenPollStatus::COMPLETE);
+  ASSERT_EQ(draw->Draw(request, Lease(binding), transaction), VulkanGuiOffscreenDrawStatus::SUCCESS); state->command.counter = UINT64_MAX; ASSERT_EQ(draw->Poll(transaction), VulkanGuiOffscreenPollStatus::COMPLETE);
   auto completed = draw->TakeCompletedTarget(); ASSERT_TRUE(completed.has_value());
   auto invalid = MakeTarget(GraphicsExecutionContextIdentity{GraphicsBackendType::VULKAN, {99}, 20}, VK_FORMAT_R8G8B8A8_UNORM, false); ASSERT_TRUE(invalid);
   auto* original = invalid.get(); EXPECT_FALSE(draw->InstallTarget(invalid)); EXPECT_EQ(invalid.get(), original); EXPECT_EQ(draw->State(), VulkanGuiOffscreenDrawState::TARGET_UNAVAILABLE);
@@ -286,7 +290,7 @@ TEST_F(VulkanGuiOffscreenDrawTest, SubmissionUncertaintyContainsPendingOwnership
 {
   state->command.markerResult = VK_ERROR_DEVICE_LOST;
   VulkanGuiDrawRequest request; VulkanGuiOffscreenDrawTransaction transaction;
-  EXPECT_EQ(draw->Draw(request, transaction), VulkanGuiOffscreenDrawStatus::SUBMISSION_FAILED);
+  EXPECT_EQ(draw->Draw(request, Lease(binding), transaction), VulkanGuiOffscreenDrawStatus::SUBMISSION_FAILED);
   EXPECT_EQ(draw->State(), VulkanGuiOffscreenDrawState::CONTAINED);
   EXPECT_FALSE(draw->TakeCompletedTarget().has_value());
 }
@@ -294,7 +298,7 @@ TEST_F(VulkanGuiOffscreenDrawTest, SubmissionUncertaintyContainsPendingOwnership
 TEST_F(VulkanGuiOffscreenDrawTest, CompletionUncertaintyContainsPendingOwnership)
 {
   VulkanGuiDrawRequest request; VulkanGuiOffscreenDrawTransaction transaction;
-  ASSERT_EQ(draw->Draw(request, transaction), VulkanGuiOffscreenDrawStatus::SUCCESS);
+  ASSERT_EQ(draw->Draw(request, Lease(binding), transaction), VulkanGuiOffscreenDrawStatus::SUCCESS);
   state->command.counterResult = VK_ERROR_DEVICE_LOST;
   EXPECT_EQ(draw->Poll(transaction), VulkanGuiOffscreenPollStatus::CONTAINED);
   EXPECT_EQ(draw->State(), VulkanGuiOffscreenDrawState::CONTAINED);
@@ -305,9 +309,79 @@ TEST_F(VulkanGuiOffscreenDrawTest, CommandRecordingFailuresRemainPreIssue)
 {
   state->command.beginResult = VK_ERROR_DEVICE_LOST;
   VulkanGuiDrawRequest request; VulkanGuiOffscreenDrawTransaction transaction;
-  EXPECT_EQ(draw->Draw(request, transaction), VulkanGuiOffscreenDrawStatus::COMMAND_BEGIN_FAILED);
+  EXPECT_EQ(draw->Draw(request, Lease(binding), transaction), VulkanGuiOffscreenDrawStatus::COMMAND_BEGIN_FAILED);
   EXPECT_EQ(draw->State(), VulkanGuiOffscreenDrawState::READY);
   state->command.beginResult = VK_SUCCESS; state->command.endResult = VK_ERROR_DEVICE_LOST;
-  EXPECT_EQ(draw->Draw(request, transaction), VulkanGuiOffscreenDrawStatus::COMMAND_END_FAILED);
+  EXPECT_EQ(draw->Draw(request, Lease(binding), transaction), VulkanGuiOffscreenDrawStatus::COMMAND_END_FAILED);
   EXPECT_EQ(draw->State(), VulkanGuiOffscreenDrawState::READY);
+}
+
+TEST_F(VulkanGuiOffscreenDrawTest, SuccessiveDrawsAcceptDifferentBindingLeases)
+{
+  VulkanGuiDrawRequest request;
+  VulkanGuiOffscreenDrawTransaction transaction;
+  const auto linearSet = binding->DescriptorSet();
+  ASSERT_EQ(draw->Draw(request, Lease(binding), transaction), VulkanGuiOffscreenDrawStatus::SUCCESS);
+  EXPECT_EQ(state->descriptorSet, linearSet);
+  state->command.counter = UINT64_MAX;
+  ASSERT_EQ(draw->Poll(transaction), VulkanGuiOffscreenPollStatus::COMPLETE);
+
+  const auto nearestSet = nearestBinding->DescriptorSet();
+  state->command.events.clear();
+  state->command.counter = completion->LastAllocatedValue();
+  ASSERT_EQ(draw->Draw(request, Lease(nearestBinding), transaction), VulkanGuiOffscreenDrawStatus::SUCCESS);
+  EXPECT_EQ(state->descriptorSet, nearestSet);
+  EXPECT_EQ(state->command.pipeline, state->expectedOpaque);
+}
+
+TEST_F(VulkanGuiOffscreenDrawTest, PendingDrawRetainsExactSelectedBindingLease)
+{
+  VulkanGuiDrawRequest request;
+  VulkanGuiOffscreenDrawTransaction transaction;
+  auto owner = binding;
+  ASSERT_EQ(draw->Draw(request, Lease(owner), transaction), VulkanGuiOffscreenDrawStatus::SUCCESS);
+  binding.reset();
+  owner.reset();
+  EXPECT_EQ(state->descriptorFrees, 0);
+  EXPECT_EQ(draw->Poll(transaction), VulkanGuiOffscreenPollStatus::PENDING);
+  state->command.counter = UINT64_MAX;
+  EXPECT_EQ(draw->Poll(transaction), VulkanGuiOffscreenPollStatus::COMPLETE);
+  EXPECT_EQ(state->descriptorFrees, 1);
+}
+
+TEST_F(VulkanGuiOffscreenDrawTest, IndependentLeasesRetainOneImmutableBinding)
+{
+  auto owner = binding;
+  auto first = Lease(owner);
+  auto second = Lease(owner);
+  binding.reset();
+  owner.reset();
+  EXPECT_EQ(state->descriptorFrees, 0);
+  first = {};
+  EXPECT_EQ(state->descriptorFrees, 0);
+  second = {};
+  EXPECT_EQ(state->descriptorFrees, 1);
+}
+
+TEST_F(VulkanGuiOffscreenDrawTest, PreIssueRejectionReleasesSuppliedLease)
+{
+  VulkanGuiDrawRequest request;
+  VulkanGuiOffscreenDrawTransaction transaction;
+  EXPECT_EQ(draw->Draw(request, VulkanGuiTextureBindingLease{}, transaction),
+            VulkanGuiOffscreenDrawStatus::INVALID_DRAWER);
+  EXPECT_EQ(draw->State(), VulkanGuiOffscreenDrawState::READY);
+  ASSERT_EQ(draw->Draw(request, Lease(binding), transaction), VulkanGuiOffscreenDrawStatus::SUCCESS);
+}
+
+TEST_F(VulkanGuiOffscreenDrawTest, ContainmentRetainsSuppliedBindingLease)
+{
+  state->command.markerResult = VK_ERROR_DEVICE_LOST;
+  VulkanGuiDrawRequest request;
+  VulkanGuiOffscreenDrawTransaction transaction;
+  auto owner = binding;
+  ASSERT_EQ(draw->Draw(request, Lease(owner), transaction), VulkanGuiOffscreenDrawStatus::SUBMISSION_FAILED);
+  binding.reset();
+  owner.reset();
+  EXPECT_EQ(draw->State(), VulkanGuiOffscreenDrawState::CONTAINED);
+  EXPECT_EQ(state->descriptorFrees, 0);
 }

@@ -6,13 +6,12 @@ namespace KODI::RENDERING::VULKAN
 {
 VulkanGuiOffscreenDraw::VulkanGuiOffscreenDraw(
     std::unique_ptr<VulkanOffscreenTarget> target, std::unique_ptr<VulkanGuiPipelineSet> pipelines,
-    std::unique_ptr<VulkanGuiTextureBinding> binding, VkPhysicalDevice physicalDevice, VkDevice device,
+    VkPhysicalDevice physicalDevice, VkDevice device,
     VulkanCommandPool& commandPool, VulkanCompletionAuthority& completion,
     GraphicsExecutionContextIdentity identity, VulkanGuiGeometryNativeApi geometryApi,
     VulkanGuiOffscreenDrawNativeApi api)
   : m_target(std::move(target)),
     m_pipelines(std::move(pipelines)),
-    m_binding(std::move(binding)),
     m_physicalDevice(physicalDevice),
     m_device(device),
     m_commandPool(&commandPool),
@@ -21,11 +20,11 @@ VulkanGuiOffscreenDraw::VulkanGuiOffscreenDraw(
     m_geometryApi(geometryApi),
     m_api(api)
 {
-  if (m_target && m_pipelines && m_pipelines->IsValid() && m_binding && m_binding->IsValid() &&
+  if (m_target && m_pipelines && m_pipelines->IsValid() &&
       m_physicalDevice != VK_NULL_HANDLE && m_device != VK_NULL_HANDLE && m_commandPool &&
       m_completion && m_target->State() == VulkanOffscreenTargetState::READY &&
       m_target->ExecutionContext() == m_identity && m_pipelines->ExecutionContext() == m_identity &&
-      m_binding->ExecutionContext() == m_identity && m_completion->ExecutionContext() == m_identity &&
+      m_completion->ExecutionContext() == m_identity &&
       m_target->Image() && m_target->Image()->Layout() == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)
     m_state = VulkanGuiOffscreenDrawState::READY;
 }
@@ -37,17 +36,18 @@ VulkanGuiOffscreenDraw::~VulkanGuiOffscreenDraw()
 }
 
 VulkanGuiOffscreenDrawStatus VulkanGuiOffscreenDraw::Draw(
-    const VulkanGuiDrawRequest& request, VulkanGuiOffscreenDrawTransaction& transaction) noexcept
+    const VulkanGuiDrawRequest& request, VulkanGuiTextureBindingLease lease,
+    VulkanGuiOffscreenDrawTransaction& transaction) noexcept
 {
   transaction = {};
-  if (!m_target || !m_pipelines || !m_binding || !m_commandPool || !m_completion ||
-      !m_target->Image() || !m_binding->IsValid())
+  if (!m_target || !m_pipelines || !m_commandPool || !m_completion || !m_target->Image() ||
+      !lease.IsValid())
     return VulkanGuiOffscreenDrawStatus::INVALID_DRAWER;
   if (m_state != VulkanGuiOffscreenDrawState::READY ||
       m_target->State() != VulkanOffscreenTargetState::READY ||
       m_target->Image()->Layout() != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)
     return VulkanGuiOffscreenDrawStatus::TARGET_NOT_READY;
-  if (m_target->ExecutionContext() != m_identity || m_binding->ExecutionContext() != m_identity)
+  if (m_target->ExecutionContext() != m_identity || lease.ExecutionContext() != m_identity)
     return VulkanGuiOffscreenDrawStatus::INVALID_EXECUTION_DOMAIN;
   if (request.blendPolicy == GUITextureBlendPolicy::HDR_SOURCE_OVER)
     return VulkanGuiOffscreenDrawStatus::UNSUPPORTED_BLEND_POLICY;
@@ -109,7 +109,7 @@ VulkanGuiOffscreenDrawStatus VulkanGuiOffscreenDraw::Draw(
   const VkBuffer geometryBuffer = geometry->Buffer();
   m_api.bindVertexBuffers(recording.commandBuffer, 0, 1, &geometryBuffer, offsets);
   m_api.bindIndexBuffer(recording.commandBuffer, geometry->Buffer(), geometry->IndexOffset(), VK_INDEX_TYPE_UINT16);
-  const VkDescriptorSet descriptorSet = m_binding->DescriptorSet();
+  const VkDescriptorSet descriptorSet = lease.DescriptorSet();
   m_api.bindDescriptorSets(recording.commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.Layout(), 0, 1,
                            &descriptorSet, 0, nullptr);
   const auto color = request.color;
@@ -127,13 +127,16 @@ VulkanGuiOffscreenDrawStatus VulkanGuiOffscreenDraw::Draw(
   if (m_commandPool->Submit(recording, m_identity, *m_completion) != VulkanCommandSubmitStatus::SUCCESS)
   {
     m_pendingGeometry = std::move(geometry);
+    m_pending.binding = std::move(lease);
     Contain();
     return VulkanGuiOffscreenDrawStatus::SUBMISSION_FAILED;
   }
   ++m_sequence;
-  m_pending = {{m_target->ImageGeneration(), m_identity, m_sequence, recording}, m_target->ImageGeneration()};
+  m_pending = {{{m_target->ImageGeneration(), m_identity, m_sequence, recording},
+                m_target->ImageGeneration()},
+               std::move(lease)};
   m_pendingGeometry = std::move(geometry);
-  transaction = m_pending;
+  transaction = m_pending.transaction;
   m_state = VulkanGuiOffscreenDrawState::DRAW_PENDING;
   return VulkanGuiOffscreenDrawStatus::SUCCESS;
 }
@@ -141,10 +144,12 @@ VulkanGuiOffscreenDrawStatus VulkanGuiOffscreenDraw::Draw(
 VulkanGuiOffscreenPollStatus VulkanGuiOffscreenDraw::Poll(
     const VulkanGuiOffscreenDrawTransaction& transaction) noexcept
 {
-  if (m_state != VulkanGuiOffscreenDrawState::DRAW_PENDING || transaction.targetGeneration != m_pending.targetGeneration ||
-      transaction.base.sequence != m_pending.base.sequence || transaction.base.recording.commandBuffer != m_pending.base.recording.commandBuffer)
+  if (m_state != VulkanGuiOffscreenDrawState::DRAW_PENDING ||
+      transaction.targetGeneration != m_pending.transaction.targetGeneration ||
+      transaction.base.sequence != m_pending.transaction.base.sequence ||
+      transaction.base.recording.commandBuffer != m_pending.transaction.base.recording.commandBuffer)
     return VulkanGuiOffscreenPollStatus::INVALID_TRANSACTION;
-  const auto status = m_commandPool->Poll(m_pending.base.recording, m_identity);
+  const auto status = m_commandPool->Poll(m_pending.transaction.base.recording, m_identity);
   if (status == VulkanCommandPollStatus::PENDING)
     return VulkanGuiOffscreenPollStatus::PENDING;
   if (status == VulkanCommandPollStatus::COMPLETE)

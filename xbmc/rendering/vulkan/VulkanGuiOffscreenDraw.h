@@ -2,7 +2,7 @@
 
 #include "VulkanGuiGeometryBuffer.h"
 #include "VulkanGuiPipelineSet.h"
-#include "VulkanGuiTextureBinding.h"
+#include "VulkanGuiTextureBindingLease.h"
 #include "VulkanOffscreenDraw.h"
 
 #include "threads/CriticalSection.h"
@@ -93,7 +93,6 @@ class VulkanGuiOffscreenDraw final
 public:
   VulkanGuiOffscreenDraw(std::unique_ptr<VulkanOffscreenTarget> target,
                          std::unique_ptr<VulkanGuiPipelineSet> pipelines,
-                         std::unique_ptr<VulkanGuiTextureBinding> binding,
                          VkPhysicalDevice physicalDevice, VkDevice device,
                          VulkanCommandPool& commandPool, VulkanCompletionAuthority& completion,
                          GraphicsExecutionContextIdentity identity,
@@ -108,7 +107,8 @@ public:
 
   [[nodiscard]] VulkanGuiOffscreenDrawState State() const noexcept { return m_state; }
   [[nodiscard]] VulkanGuiOffscreenDrawStatus Draw(
-      const VulkanGuiDrawRequest&, VulkanGuiOffscreenDrawTransaction&) noexcept;
+      const VulkanGuiDrawRequest&, VulkanGuiTextureBindingLease,
+      VulkanGuiOffscreenDrawTransaction&) noexcept;
   [[nodiscard]] VulkanGuiOffscreenPollStatus Poll(
       const VulkanGuiOffscreenDrawTransaction&) noexcept;
   [[nodiscard]] std::optional<VulkanCompletedDrawTarget> TakeCompletedTarget() noexcept;
@@ -118,7 +118,6 @@ private:
   void Contain() noexcept;
   std::unique_ptr<VulkanOffscreenTarget> m_target;
   std::unique_ptr<VulkanGuiPipelineSet> m_pipelines;
-  std::unique_ptr<VulkanGuiTextureBinding> m_binding;
   VkPhysicalDevice m_physicalDevice{};
   VkDevice m_device{};
   VulkanCommandPool* m_commandPool{};
@@ -128,7 +127,11 @@ private:
   VulkanGuiOffscreenDrawNativeApi m_api;
   VulkanGuiOffscreenDrawState m_state{VulkanGuiOffscreenDrawState::CONTAINED};
   uint64_t m_sequence{};
-  VulkanGuiOffscreenDrawTransaction m_pending;
+  struct PendingTransaction
+  {
+    VulkanGuiOffscreenDrawTransaction transaction;
+    VulkanGuiTextureBindingLease binding;
+  } m_pending;
   std::unique_ptr<VulkanGuiGeometryBuffer> m_pendingGeometry;
 };
 } // namespace KODI::RENDERING::VULKAN
