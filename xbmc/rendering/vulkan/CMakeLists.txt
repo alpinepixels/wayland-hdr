@@ -1,7 +1,9 @@
 set(SOURCES VulkanLifetime.cpp
             VulkanPresentationState.cpp)
 
-set(HEADERS VulkanDeviceSelection.h
+set(HEADERS VulkanDevice.h
+            VulkanQueueSelection.h
+            VulkanDeviceSelection.h
             VulkanInstance.h
             VulkanLifetime.h
             VulkanPresentationState.h)
@@ -9,7 +11,8 @@ set(HEADERS VulkanDeviceSelection.h
 core_add_library(rendering_vulkan)
 
 if(CORE_SYSTEM_NAME STREQUAL linux)
-  target_sources(${CORE_LIBRARY} PRIVATE VulkanDeviceSelection.cpp VulkanInstance.cpp)
+  target_sources(${CORE_LIBRARY} PRIVATE VulkanDevice.cpp VulkanDeviceSelection.cpp
+                                         VulkanInstance.cpp VulkanQueueSelection.cpp)
   find_library(VULKAN_LIBRARY vulkan REQUIRED)
   target_link_libraries(${CORE_LIBRARY} PRIVATE ${VULKAN_LIBRARY})
 endif()

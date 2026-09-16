@@ -13,7 +13,7 @@ namespace KODI::RENDERING::VULKAN
 {
 namespace
 {
-constexpr uint32_t RequestedApiVersion = VK_MAKE_API_VERSION(0, 1, 1, 0);
+constexpr uint32_t RequestedApiVersion = VK_MAKE_API_VERSION(0, 1, 2, 0);
 constexpr char WaylandSurfaceExtensionName[] = "VK_KHR_wayland_surface";
 constexpr std::array<const char*, 2> RequiredInstanceExtensions{
     VK_KHR_SURFACE_EXTENSION_NAME, WaylandSurfaceExtensionName};
@@ -123,7 +123,7 @@ VulkanBackendCreationResult CreateVulkanBackendFoundation(
        VK_VERSION_MINOR(loaderVersion) < VK_VERSION_MINOR(RequestedApiVersion)))
   {
     result.status = VulkanInstanceStatus::API_VERSION_UNSUPPORTED;
-    result.diagnostic = "Vulkan 1.1 instance API unavailable";
+    result.diagnostic = "Vulkan 1.2 instance API unavailable";
     return result;
   }
   result.apiVersion = RequestedApiVersion;

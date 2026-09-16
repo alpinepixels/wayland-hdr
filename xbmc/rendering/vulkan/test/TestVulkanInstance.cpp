@@ -126,7 +126,7 @@ TEST_F(VulkanInstanceTest, RequiredExtensionsAndRenderIdentityAreProven)
   const auto result = CreateVulkanBackendFoundation(FakeApi(), std::nullopt);
   ASSERT_TRUE(result.instance);
   EXPECT_EQ(result.status, VulkanInstanceStatus::SUCCESS);
-  EXPECT_EQ(result.apiVersion, VK_MAKE_API_VERSION(0, 1, 1, 0));
+  EXPECT_EQ(result.apiVersion, VK_MAKE_API_VERSION(0, 1, 2, 0));
   ASSERT_TRUE(result.deviceSelection.Succeeded());
   EXPECT_EQ(result.deviceSelection.selected->canonicalIdentity,
             GraphicsPhysicalDeviceIdentity::FromDrmDeviceNumbers(226, 128));
