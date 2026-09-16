@@ -1,0 +1,96 @@
+#include "rendering/vulkan/VulkanGuiGeometryBuffer.h"
+#include "rendering/vulkan/VulkanGuiPipelineSet.h"
+
+#include <vector>
+
+#include <gtest/gtest.h>
+
+using namespace KODI::RENDERING;
+using namespace KODI::RENDERING::VULKAN;
+
+namespace
+{
+const VkDevice Device = reinterpret_cast<VkDevice>(0x21);
+const VkQueue Queue = reinterpret_cast<VkQueue>(0x31);
+const VkPipelineLayout Layout = reinterpret_cast<VkPipelineLayout>(0x51);
+const VkPipeline Opaque = reinterpret_cast<VkPipeline>(0x61);
+const VkPipeline Accumulator = reinterpret_cast<VkPipeline>(0x62);
+GraphicsExecutionContextIdentity Identity() { return {GraphicsBackendType::VULKAN, {7}, 19}; }
+struct State
+{
+  VkPipelineLayoutCreateInfo layout{}; VkPipelineVertexInputStateCreateInfo vertex{};
+  VkVertexInputBindingDescription binding{}; VkVertexInputAttributeDescription attributes[2]{};
+  VkPushConstantRange push{}; VkPipelineColorBlendAttachmentState blends[2]{};
+  VkDescriptorSetLayout setLayout{}; int pipelines{}; int layoutCreates{}; int layoutDestroys{}; int pipelineDestroys{};
+  bool failSecond{};
+};
+State* state{};
+VkResult VKAPI_PTR Shader(VkDevice, const VkShaderModuleCreateInfo*, const VkAllocationCallbacks*, VkShaderModule* out)
+{ *out = reinterpret_cast<VkShaderModule>(0x41 + state->pipelines); return VK_SUCCESS; }
+void VKAPI_PTR DestroyShader(VkDevice, VkShaderModule, const VkAllocationCallbacks*) {}
+VkResult VKAPI_PTR CreateLayout(VkDevice, const VkPipelineLayoutCreateInfo* i, const VkAllocationCallbacks*, VkPipelineLayout* out)
+{ ++state->layoutCreates; state->layout = *i; state->setLayout = *i->pSetLayouts; state->push = *i->pPushConstantRanges; *out = Layout; return VK_SUCCESS; }
+void VKAPI_PTR DestroyLayout(VkDevice, VkPipelineLayout, const VkAllocationCallbacks*) { ++state->layoutDestroys; }
+VkResult VKAPI_PTR CreatePipeline(VkDevice, VkPipelineCache, uint32_t, const VkGraphicsPipelineCreateInfo* i,
+                                  const VkAllocationCallbacks*, VkPipeline* out)
+{
+  const int n = state->pipelines++;
+  state->vertex = *i->pVertexInputState;
+  state->binding = *i->pVertexInputState->pVertexBindingDescriptions;
+  state->attributes[0] = i->pVertexInputState->pVertexAttributeDescriptions[0];
+  state->attributes[1] = i->pVertexInputState->pVertexAttributeDescriptions[1];
+  state->blends[n] = *i->pColorBlendState->pAttachments;
+  *out = n == 0 ? Opaque : Accumulator;
+  return state->failSecond && n == 1 ? VK_ERROR_OUT_OF_HOST_MEMORY : VK_SUCCESS;
+}
+void VKAPI_PTR DestroyPipeline(VkDevice, VkPipeline, const VkAllocationCallbacks*) { ++state->pipelineDestroys; }
+VulkanGraphicsPipelineNativeApi Api() { return {Shader, DestroyShader, CreateLayout, DestroyLayout, CreatePipeline, DestroyPipeline}; }
+void VKAPI_PTR BeginRendering(VkCommandBuffer, const VkRenderingInfoKHR*) {}
+void VKAPI_PTR EndRendering(VkCommandBuffer) {}
+VulkanDevice MakeDevice()
+{
+  return VulkanDevice(reinterpret_cast<VkInstance>(0x11), reinterpret_cast<VkPhysicalDevice>(0x12), Device, nullptr,
+                      3, 3, Queue, Queue, Identity(), {VK_KHR_SWAPCHAIN_EXTENSION_NAME}, UINT64_MAX,
+                      {BeginRendering, EndRendering});
+}
+std::vector<uint32_t> ShaderWords() { return {0x07230203, 1, 2, 3}; }
+VulkanGuiPipelineSetRequest Request()
+{
+  static const auto words = ShaderWords();
+  return {Identity(), VK_FORMAT_R8G8B8A8_UNORM, reinterpret_cast<VkDescriptorSetLayout>(0x71), words, words, Api()};
+}
+}
+
+TEST(VulkanGuiPipelineSetTest, BuildsExactVertexDescriptorPushAndOpaqueState)
+{
+  State local; state = &local; auto request = Request(); std::unique_ptr<VulkanGuiPipelineSet> set;
+  ASSERT_EQ(CreateVulkanGuiPipelineSet(MakeDevice(), request, set), VulkanGuiPipelineSetStatus::SUCCESS);
+  ASSERT_TRUE(set && set->IsValid()); EXPECT_EQ(set->ExecutionContext(), Identity()); EXPECT_NE(set->Opaque().Pipeline(), set->Accumulator().Pipeline());
+  EXPECT_EQ(state->vertex.vertexBindingDescriptionCount, 1U); EXPECT_EQ(state->binding.binding, 0U);
+  EXPECT_EQ(state->binding.stride, sizeof(VulkanGuiVertex)); EXPECT_EQ(state->binding.inputRate, VK_VERTEX_INPUT_RATE_VERTEX);
+  EXPECT_EQ(state->attributes[0].location, 0U); EXPECT_EQ(state->attributes[0].format, VK_FORMAT_R32G32_SFLOAT); EXPECT_EQ(state->attributes[0].offset, 0U);
+  EXPECT_EQ(state->attributes[1].location, 1U); EXPECT_EQ(state->attributes[1].format, VK_FORMAT_R32G32_SFLOAT); EXPECT_EQ(state->attributes[1].offset, sizeof(float) * 2);
+  EXPECT_EQ(state->layout.setLayoutCount, 1U); EXPECT_EQ(state->setLayout, request.descriptorSetLayout);
+  EXPECT_EQ(state->layout.pushConstantRangeCount, 1U); EXPECT_EQ(state->push.offset, 0U); EXPECT_EQ(state->push.size, 32U);
+  EXPECT_EQ(state->push.stageFlags, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT);
+  EXPECT_FALSE(state->blends[0].blendEnable); EXPECT_EQ(state->blends[0].colorWriteMask, 0xfU);
+  EXPECT_TRUE(state->blends[1].blendEnable); EXPECT_EQ(state->blends[1].srcColorBlendFactor, VK_BLEND_FACTOR_SRC_ALPHA);
+  EXPECT_EQ(state->blends[1].dstColorBlendFactor, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA);
+  EXPECT_EQ(state->blends[1].srcAlphaBlendFactor, VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA);
+  EXPECT_EQ(state->blends[1].dstAlphaBlendFactor, VK_BLEND_FACTOR_ONE); EXPECT_EQ(state->blends[1].colorBlendOp, VK_BLEND_OP_ADD);
+  EXPECT_EQ(state->blends[1].alphaBlendOp, VK_BLEND_OP_ADD); set.reset(); EXPECT_EQ(state->pipelineDestroys, 2); state = nullptr;
+}
+
+TEST(VulkanGuiPipelineSetTest, SecondPipelineFailureIsAtomic)
+{
+  State local; local.failSecond = true; state = &local; std::unique_ptr<VulkanGuiPipelineSet> set;
+  EXPECT_EQ(CreateVulkanGuiPipelineSet(MakeDevice(), Request(), set), VulkanGuiPipelineSetStatus::ACCUMULATOR_PIPELINE_FAILED);
+  EXPECT_FALSE(set); EXPECT_EQ(state->pipelines, 2); EXPECT_EQ(state->pipelineDestroys, 1); EXPECT_EQ(state->layoutDestroys, 2); state = nullptr;
+}
+
+TEST(VulkanGuiPipelineSetTest, InvalidRequestFailsBeforeNativeCalls)
+{
+  State local; state = &local; auto request = Request(); request.descriptorSetLayout = VK_NULL_HANDLE; std::unique_ptr<VulkanGuiPipelineSet> set;
+  EXPECT_EQ(CreateVulkanGuiPipelineSet(MakeDevice(), request, set), VulkanGuiPipelineSetStatus::INVALID_REQUEST);
+  EXPECT_FALSE(set); EXPECT_EQ(state->pipelines, 0); state = nullptr;
+}

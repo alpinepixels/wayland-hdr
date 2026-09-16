@@ -138,6 +138,10 @@ VulkanGraphicsPipelineResult CreateVulkanGraphicsPipeline(
 
   VkPipelineLayoutCreateInfo layoutInfo{};
   layoutInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+  layoutInfo.setLayoutCount = static_cast<uint32_t>(request.descriptorSetLayouts.size());
+  layoutInfo.pSetLayouts = request.descriptorSetLayouts.data();
+  layoutInfo.pushConstantRangeCount = static_cast<uint32_t>(request.pushConstantRanges.size());
+  layoutInfo.pPushConstantRanges = request.pushConstantRanges.data();
   VkPipelineLayout layout{};
   if (api.createPipelineLayout(device.Get(), &layoutInfo, nullptr, &layout) != VK_SUCCESS ||
       layout == VK_NULL_HANDLE)
@@ -159,6 +163,10 @@ VulkanGraphicsPipelineResult CreateVulkanGraphicsPipeline(
   stages[1].pName = "main";
   VkPipelineVertexInputStateCreateInfo vertexInput{};
   vertexInput.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+  vertexInput.vertexBindingDescriptionCount = static_cast<uint32_t>(request.vertexBindings.size());
+  vertexInput.pVertexBindingDescriptions = request.vertexBindings.data();
+  vertexInput.vertexAttributeDescriptionCount = static_cast<uint32_t>(request.vertexAttributes.size());
+  vertexInput.pVertexAttributeDescriptions = request.vertexAttributes.data();
   VkPipelineInputAssemblyStateCreateInfo inputAssembly{};
   inputAssembly.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
   inputAssembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
@@ -175,10 +183,12 @@ VulkanGraphicsPipelineResult CreateVulkanGraphicsPipeline(
   VkPipelineMultisampleStateCreateInfo multisample{};
   multisample.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
   multisample.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
-  VkPipelineColorBlendAttachmentState blendAttachment{};
-  blendAttachment.blendEnable = VK_FALSE;
-  blendAttachment.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
-                                   VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+  VkPipelineColorBlendAttachmentState blendAttachment = request.hasBlendAttachment
+                                                           ? request.blendAttachment
+                                                           : VkPipelineColorBlendAttachmentState{};
+  if (!request.hasBlendAttachment)
+    blendAttachment.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+                                     VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
   VkPipelineColorBlendStateCreateInfo blend{};
   blend.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
   blend.attachmentCount = 1;

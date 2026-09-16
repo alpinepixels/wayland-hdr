@@ -9,6 +9,9 @@ set(SOURCES VulkanLifetime.cpp
             VulkanGuiSamplerBank.cpp
             VulkanGuiDescriptorPool.cpp
             VulkanGuiTextureBinding.cpp
+            VulkanGuiGeometryBuffer.cpp
+            VulkanGuiPipelineSet.cpp
+            VulkanGuiOffscreenDraw.cpp
             VulkanOffscreenDraw.cpp
             VulkanGraphicsPipeline.cpp
             VulkanLibplaceboBackend.cpp
@@ -26,6 +29,9 @@ set(HEADERS VulkanDevice.h
             VulkanGuiSamplerBank.h
             VulkanGuiDescriptorPool.h
             VulkanGuiTextureBinding.h
+            VulkanGuiGeometryBuffer.h
+            VulkanGuiPipelineSet.h
+            VulkanGuiOffscreenDraw.h
             VulkanOffscreenDraw.h
             VulkanGraphicsPipeline.h
             VulkanLibplaceboBackend.h

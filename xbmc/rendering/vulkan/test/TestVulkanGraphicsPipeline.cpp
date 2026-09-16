@@ -129,7 +129,7 @@ VulkanGraphicsPipelineRequest Request(GraphicsExecutionContextIdentity identity 
 {
   static constexpr uint32_t vertex[] = {0x07230203, 1, 2, 3};
   static constexpr uint32_t fragment[] = {0x07230203, 4, 5, 6};
-  return {identity, format, vertex, fragment};
+  return {identity, format, vertex, fragment, {}, {}, {}, {}, {}, false};
 }
 
 class VulkanGraphicsPipelineTest : public testing::Test

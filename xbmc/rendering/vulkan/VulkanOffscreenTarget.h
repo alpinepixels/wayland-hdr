@@ -87,6 +87,7 @@ public:
 
 private:
   friend class VulkanOffscreenDraw;
+  friend class VulkanGuiOffscreenDraw;
   [[nodiscard]] bool IsSupportedTransition(VkImageLayout oldLayout,
                                             VkImageLayout newLayout) const noexcept;
   void Contain() noexcept;

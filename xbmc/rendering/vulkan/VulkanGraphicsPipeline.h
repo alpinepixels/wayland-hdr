@@ -15,6 +15,12 @@ struct VulkanGraphicsPipelineRequest
   VkFormat colorFormat{VK_FORMAT_UNDEFINED};
   std::span<const uint32_t> vertexShader;
   std::span<const uint32_t> fragmentShader;
+  std::span<const VkVertexInputBindingDescription> vertexBindings;
+  std::span<const VkVertexInputAttributeDescription> vertexAttributes;
+  std::span<const VkDescriptorSetLayout> descriptorSetLayouts;
+  std::span<const VkPushConstantRange> pushConstantRanges;
+  VkPipelineColorBlendAttachmentState blendAttachment{};
+  bool hasBlendAttachment{false};
 };
 
 enum class VulkanGraphicsPipelineStatus

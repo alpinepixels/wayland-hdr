@@ -40,7 +40,8 @@ std::unique_ptr<VulkanGraphicsPipeline> MakePipeline(
                       Device, nullptr, 3, 3, Queue, Queue, Identity(), {VK_KHR_SWAPCHAIN_EXTENSION_NAME},
                       UINT64_MAX, {BeginRendering, EndRendering});
   VulkanGraphicsPipelineRequest request{Identity(), format,
-                                       QualificationVertexShaderWords, QualificationFragmentShaderWords};
+                                       QualificationVertexShaderWords, QualificationFragmentShaderWords,
+                                       {}, {}, {}, {}, {}, false};
   auto result = CreateVulkanGraphicsPipeline(device, request, PipelineApi());
   EXPECT_EQ(result.status, VulkanGraphicsPipelineStatus::SUCCESS);
   return std::move(result.pipeline);
