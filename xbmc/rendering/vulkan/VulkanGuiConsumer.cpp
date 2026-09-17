@@ -1,0 +1,129 @@
+#include "VulkanGuiConsumer.h"
+
+#include "guilib/Texture.h"
+
+#include <cmath>
+
+namespace KODI::RENDERING::VULKAN
+{
+VulkanGuiConsumer::VulkanGuiConsumer(
+    VulkanGuiTextureResolver& resolver, std::unique_ptr<VulkanOffscreenTarget> target,
+    std::unique_ptr<VulkanGuiPipelineSet> pipelines, VkPhysicalDevice physicalDevice, VkDevice device,
+    VulkanCommandPool& commandPool, VulkanCompletionAuthority& completion,
+    GraphicsExecutionContextIdentity identity, VulkanGuiGeometryNativeApi geometryApi,
+    VulkanGuiOffscreenDrawNativeApi api)
+  : m_association(resolver),
+    m_frame(std::move(target), std::move(pipelines), physicalDevice, device, commandPool, completion,
+            identity, geometryApi, api)
+{
+}
+
+VulkanGuiFrameStatus VulkanGuiConsumer::BeginFrame() noexcept
+{
+  m_transaction = {};
+  m_frameEnded = false;
+  return m_frame.BeginFrame();
+}
+
+VulkanGuiConsumerStatus VulkanGuiConsumer::ResolveStatus(VulkanGuiTextureResolveStatus status) const noexcept
+{
+  switch (status)
+  {
+    case VulkanGuiTextureResolveStatus::PENDING:
+      return VulkanGuiConsumerStatus::PENDING;
+    case VulkanGuiTextureResolveStatus::INVALID_SOURCE:
+      return VulkanGuiConsumerStatus::SOURCE_UNAVAILABLE;
+    case VulkanGuiTextureResolveStatus::UNSUPPORTED:
+      return VulkanGuiConsumerStatus::UNSUPPORTED;
+    case VulkanGuiTextureResolveStatus::CONTAINED:
+      return VulkanGuiConsumerStatus::CONTAINED;
+    case VulkanGuiTextureResolveStatus::READY:
+      return VulkanGuiConsumerStatus::RECORDED;
+    case VulkanGuiTextureResolveStatus::FAILED_PRE_ISSUE:
+      return VulkanGuiConsumerStatus::FAILED;
+  }
+  return VulkanGuiConsumerStatus::FAILED;
+}
+
+VulkanGuiConsumerStatus VulkanGuiConsumer::ConsumeDrawItem(const GUITextureDrawItem& item) noexcept
+{
+  if (m_frame.State() != VulkanGuiFrameExecutorState::RECORDING)
+    return VulkanGuiConsumerStatus::FAILED;
+  if (!item.texture || item.diffuse || item.quads.empty())
+    return item.diffuse ? VulkanGuiConsumerStatus::UNSUPPORTED : VulkanGuiConsumerStatus::RECORDED;
+  if (item.blendPolicy == GUITextureBlendPolicy::HDR_SOURCE_OVER)
+    return VulkanGuiConsumerStatus::UNSUPPORTED;
+
+  for (const auto& quad : item.quads)
+  {
+    for (const auto& vertex : quad.vertices)
+    {
+      if (!std::isfinite(vertex.x) || !std::isfinite(vertex.y) || !std::isfinite(vertex.z) ||
+          !std::isfinite(vertex.u) || !std::isfinite(vertex.v))
+        return VulkanGuiConsumerStatus::FAILED;
+    }
+  }
+
+  const auto resolved = m_association.Resolve(*item.texture);
+  if (resolved.status != VulkanGuiTextureResolveStatus::READY)
+    return ResolveStatus(resolved.status);
+  if (!resolved.lease.IsValid())
+    return VulkanGuiConsumerStatus::FAILED;
+
+  VulkanGuiDrawRequest request;
+  request.color = item.color;
+  request.depth = item.depth;
+  request.hasClip = item.hasClip;
+  request.clip = item.clip;
+  request.blendPolicy = item.blendPolicy;
+  for (const auto& quad : item.quads)
+  {
+    for (size_t i = 0; i < request.vertices.size(); ++i)
+    {
+      request.vertices[i] = {quad.vertices[i].x, quad.vertices[i].y, quad.vertices[i].u,
+                             quad.vertices[i].v};
+    }
+    auto lease = resolved.lease.Clone();
+    if (m_frame.RecordDraw(request, std::move(lease)) != VulkanGuiFrameStatus::SUCCESS)
+      return VulkanGuiConsumerStatus::FAILED;
+  }
+  return VulkanGuiConsumerStatus::RECORDED;
+}
+
+VulkanGuiFrameStatus VulkanGuiConsumer::EndFrame() noexcept
+{
+  if (m_frameEnded)
+    return VulkanGuiFrameStatus::INVALID_STATE;
+  const auto status = m_frame.EndFrame(m_transaction);
+  if (status == VulkanGuiFrameStatus::SUCCESS)
+    m_frameEnded = true;
+  return status;
+}
+
+VulkanGuiConsumerStatus VulkanGuiConsumer::Poll() noexcept
+{
+  const auto resolverStatus = m_association.Poll();
+  if (m_frame.State() == VulkanGuiFrameExecutorState::FRAME_PENDING)
+  {
+    const auto status = m_frame.Poll(m_transaction);
+    if (status == VulkanGuiOffscreenPollStatus::PENDING)
+      return VulkanGuiConsumerStatus::PENDING;
+    if (status == VulkanGuiOffscreenPollStatus::COMPLETE)
+      return VulkanGuiConsumerStatus::RECORDED;
+    return status == VulkanGuiOffscreenPollStatus::CONTAINED ? VulkanGuiConsumerStatus::CONTAINED
+                                                              : VulkanGuiConsumerStatus::FAILED;
+  }
+  if (resolverStatus == VulkanGuiTextureResolverPollStatus::PENDING)
+    return VulkanGuiConsumerStatus::PENDING;
+  if (resolverStatus == VulkanGuiTextureResolverPollStatus::CONTAINED)
+    return VulkanGuiConsumerStatus::CONTAINED;
+  if (resolverStatus == VulkanGuiTextureResolverPollStatus::FAILED)
+    return VulkanGuiConsumerStatus::FAILED;
+  return VulkanGuiConsumerStatus::RECORDED;
+}
+
+std::optional<VulkanCompletedDrawTarget> VulkanGuiConsumer::TakeCompletedTarget() noexcept
+{
+  return m_frame.TakeCompletedTarget();
+}
+} // namespace KODI::RENDERING::VULKAN

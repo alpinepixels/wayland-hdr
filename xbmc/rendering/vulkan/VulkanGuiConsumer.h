@@ -1,0 +1,53 @@
+#pragma once
+
+#include "VulkanGuiFrameExecutor.h"
+#include "VulkanGuiLiveTextureAssociation.h"
+
+#include <memory>
+#include <optional>
+
+namespace KODI::RENDERING::VULKAN
+{
+enum class VulkanGuiConsumerStatus
+{
+  RECORDED,
+  PENDING,
+  UNSUPPORTED,
+  SOURCE_UNAVAILABLE,
+  FAILED,
+  CONTAINED,
+};
+
+class VulkanGuiConsumer final
+{
+public:
+  VulkanGuiConsumer(VulkanGuiTextureResolver& resolver,
+                    std::unique_ptr<VulkanOffscreenTarget> target,
+                    std::unique_ptr<VulkanGuiPipelineSet> pipelines,
+                    VkPhysicalDevice physicalDevice, VkDevice device,
+                    VulkanCommandPool& commandPool, VulkanCompletionAuthority& completion,
+                    GraphicsExecutionContextIdentity identity,
+                    VulkanGuiGeometryNativeApi geometryApi = {},
+                    VulkanGuiOffscreenDrawNativeApi api = {});
+  ~VulkanGuiConsumer() = default;
+
+  VulkanGuiConsumer(const VulkanGuiConsumer&) = delete;
+  VulkanGuiConsumer& operator=(const VulkanGuiConsumer&) = delete;
+
+  [[nodiscard]] VulkanGuiFrameStatus BeginFrame() noexcept;
+  [[nodiscard]] VulkanGuiConsumerStatus ConsumeDrawItem(const GUITextureDrawItem&) noexcept;
+  [[nodiscard]] VulkanGuiFrameStatus EndFrame() noexcept;
+  [[nodiscard]] VulkanGuiConsumerStatus Poll() noexcept;
+  [[nodiscard]] std::optional<VulkanCompletedDrawTarget> TakeCompletedTarget() noexcept;
+  [[nodiscard]] VulkanGuiFrameExecutorState State() const noexcept { return m_frame.State(); }
+  [[nodiscard]] std::size_t AssociationCount() const noexcept { return m_association.AssociationCount(); }
+
+private:
+  VulkanGuiConsumerStatus ResolveStatus(VulkanGuiTextureResolveStatus) const noexcept;
+
+  VulkanGuiLiveTextureAssociation m_association;
+  VulkanGuiFrameExecutor m_frame;
+  VulkanGuiFrameTransaction m_transaction;
+  bool m_frameEnded{false};
+};
+} // namespace KODI::RENDERING::VULKAN

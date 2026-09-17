@@ -19,6 +19,7 @@ public:
   }
 
   [[nodiscard]] VulkanGuiTextureResolveResult Resolve(const CTexture& texture) noexcept;
+  [[nodiscard]] VulkanGuiTextureResolverPollStatus Poll() noexcept { return m_resolver ? m_resolver->Poll() : VulkanGuiTextureResolverPollStatus::FAILED; }
   void SetResolver(VulkanGuiTextureResolver& resolver) noexcept { m_resolver = &resolver; }
   [[nodiscard]] std::size_t AssociationCount() const noexcept { return m_sources.size(); }
   [[nodiscard]] uint64_t SnapshotIdentity(GUITextureSourceIdentity identity) const noexcept;

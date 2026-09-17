@@ -1,5 +1,7 @@
 #include "VulkanTestFixtureHelpers.h"
 #include "rendering/vulkan/VulkanGuiOffscreenDraw.h"
+#include "rendering/vulkan/VulkanGuiConsumer.h"
+#include "rendering/vulkan/test/VulkanGuiTextureTestRenderSystem.h"
 #include "rendering/vulkan/VulkanGuiFrameExecutor.h"
 #include "rendering/vulkan/VulkanGuiTextureUpload.h"
 #include "rendering/vulkan/VulkanQualificationShaders.h"
@@ -8,6 +10,7 @@
 #include <array>
 #include <cstring>
 #include <memory>
+#include <limits>
 
 #include <gtest/gtest.h>
 
@@ -121,11 +124,14 @@ protected:
   std::unique_ptr<VulkanGuiSamplerBank> samplers; std::unique_ptr<VulkanGuiDescriptorPool> descriptors;
   std::unique_ptr<VulkanGuiPipelineSet> pipelines; std::unique_ptr<VulkanGuiOffscreenDraw> draw;
   std::unique_ptr<VulkanGuiFrameExecutor> frame;
+  std::unique_ptr<VulkanCommandPool> resolverPool;
+  std::unique_ptr<VulkanGuiTextureResolver> resolver;
+  std::unique_ptr<VulkanGuiConsumer> consumer;
   void SetUp() override
   {
     state = new State{}; TEST::g_state = &state->command;
     queues = std::make_unique<VulkanQueueAuthority>(Identity(), std::vector<VulkanQueueAuthority::QueueBinding>{{{{3,0}, Queue}}});
-    pool = std::make_unique<VulkanCommandPool>(Device, *queues, Identity(), VulkanQueueCoordinate{3,0}, 3, CommandApi()); ASSERT_EQ(pool->Initialize(), VulkanCommandPoolCreateStatus::SUCCESS);
+    pool = std::make_unique<VulkanCommandPool>(Device, *queues, Identity(), VulkanQueueCoordinate{3,0}, 16, CommandApi()); ASSERT_EQ(pool->Initialize(), VulkanCommandPoolCreateStatus::SUCCESS);
     completion = std::make_unique<VulkanCompletionAuthority>(Device, *queues, Identity(), VulkanQueueCoordinate{3,0}, UINT64_MAX, CompletionApi()); ASSERT_EQ(completion->Initialize(), VulkanCompletionCreateStatus::SUCCESS);
     samplers = std::make_unique<VulkanGuiSamplerBank>(Device, Identity(), SamplerApi()); ASSERT_EQ(samplers->Initialize(), VulkanGuiSamplerBankStatus::SUCCESS);
     descriptors = std::make_unique<VulkanGuiDescriptorPool>(Device, Identity(), 8, DescriptorApi()); ASSERT_EQ(descriptors->Initialize(), VulkanGuiDescriptorPoolStatus::SUCCESS);
@@ -152,10 +158,28 @@ protected:
                                                      reinterpret_cast<VkPhysicalDevice>(0x11), Device, *pool,
                                                      *completion, Identity(), GeometryApi(), GuiDrawApi());
     ASSERT_EQ(frame->State(), VulkanGuiFrameExecutorState::READY);
+    resolverPool = std::make_unique<VulkanCommandPool>(Device, *queues, Identity(), VulkanQueueCoordinate{3, 0}, 16,
+                                                       CommandApi());
+    ASSERT_EQ(resolverPool->Initialize(), VulkanCommandPoolCreateStatus::SUCCESS);
+    resolver = std::make_unique<VulkanGuiTextureResolver>(Identity(), reinterpret_cast<VkPhysicalDevice>(0x11), Device,
+                                                          *resolverPool, *completion, *samplers, *descriptors, UploadApi());
+    std::unique_ptr<VulkanGuiPipelineSet> consumerPipelines;
+    VulkanDevice consumerDevice(reinterpret_cast<VkInstance>(0x10), reinterpret_cast<VkPhysicalDevice>(0x11), Device,
+                                 nullptr, 3, 3, Queue, Queue, Identity(), {VK_KHR_SWAPCHAIN_EXTENSION_NAME}, UINT64_MAX,
+                                 {TEST::BeginRendering, TEST::EndRendering});
+    VulkanGuiPipelineSetRequest consumerRequest{Identity(), VK_FORMAT_R8G8B8A8_UNORM,
+                                                 reinterpret_cast<VkDescriptorSetLayout>(0xe2), frameWords, frameWords,
+                                                 PipelineApi()};
+    ASSERT_EQ(CreateVulkanGuiPipelineSet(consumerDevice, consumerRequest, consumerPipelines),
+              VulkanGuiPipelineSetStatus::SUCCESS);
+    consumer = std::make_unique<VulkanGuiConsumer>(*resolver, MakeTarget(), std::move(consumerPipelines),
+                                                   reinterpret_cast<VkPhysicalDevice>(0x11), Device, *pool,
+                                                   *completion, Identity(), GeometryApi(), GuiDrawApi());
+    ASSERT_EQ(consumer->State(), VulkanGuiFrameExecutorState::READY);
     state->command.counter = completion->LastAllocatedValue();
     state->command.events.clear();
   }
-  void TearDown() override { frame.reset(); draw.reset(); pipelines.reset(); binding.reset(); nearestBinding.reset(); descriptors.reset(); samplers.reset(); completion.reset(); pool.reset(); queues.reset(); TEST::g_state=nullptr; delete state; state=nullptr; }
+  void TearDown() override { consumer.reset(); resolver.reset(); resolverPool.reset(); frame.reset(); draw.reset(); pipelines.reset(); binding.reset(); nearestBinding.reset(); descriptors.reset(); samplers.reset(); completion.reset(); pool.reset(); queues.reset(); TEST::g_state=nullptr; delete state; state=nullptr; }
   std::shared_ptr<VulkanGuiTextureBinding> MakeBinding(VulkanGuiSamplingPolicy policy)
   {
     static const std::array<uint8_t, 16> pixels{};
@@ -195,6 +219,42 @@ protected:
     return target;
   }
 };
+}
+
+namespace
+{
+class ConsumerSourceTexture final : public CTexture
+{
+public:
+  explicit ConsumerSourceTexture(bool populated = true)
+    : CTexture(populated ? 2 : 0, populated ? 2 : 0, XB_FMT_RGBA8)
+  {
+    if (populated)
+    {
+      const std::array<uint8_t, 16> pixels{1, 2, 3, 4, 5, 6, 7, 8,
+                                           9, 10, 11, 12, 13, 14, 15, 16};
+      Update(2, 2, 8, XB_FMT_RGBA8, pixels.data(), false);
+    }
+    SetScalingMethod(TEXTURE_SCALING::LINEAR);
+  }
+  void CreateTextureObject() override {}
+  void DestroyTextureObject() override {}
+  void LoadToGPU() override {}
+  void BindToUnit(unsigned int) override {}
+};
+
+GUITextureDrawItem ConsumerItem(CTexture& texture, size_t quadCount = 1)
+{
+  GUITextureDrawItem item;
+  item.texture = &texture;
+  item.quads.resize(quadCount);
+  for (auto& quad : item.quads)
+  {
+    quad.vertices = {{{0, 0, 0, 0, 0, 0, 0}, {64, 0, 0, 1, 0, 0, 0},
+                      {64, 32, 0, 1, 1, 0, 0}, {0, 32, 0, 0, 1, 0, 0}}};
+  }
+  return item;
+}
 }
 
 TEST_F(VulkanGuiOffscreenDrawTest, FrameExecutorComposesMultipleDrawsInOneSubmission)
@@ -240,6 +300,72 @@ TEST_F(VulkanGuiOffscreenDrawTest, FrameExecutorRejectsIllegalStateTransitions)
   EXPECT_EQ(frame->BeginFrame(), VulkanGuiFrameStatus::INVALID_STATE);
   ASSERT_EQ(frame->EndFrame(transaction), VulkanGuiFrameStatus::SUCCESS);
   EXPECT_EQ(frame->EndFrame(transaction), VulkanGuiFrameStatus::INVALID_STATE);
+}
+
+TEST_F(VulkanGuiOffscreenDrawTest, ConsumerMapsMultiQuadItemAndSharesAssociation)
+{
+  ScopedVulkanGuiTextureTestServices services;
+  ConsumerSourceTexture source;
+  ASSERT_EQ(consumer->BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
+  auto item = ConsumerItem(source, 2);
+  const auto firstStatus = consumer->ConsumeDrawItem(item);
+  ASSERT_EQ(firstStatus, VulkanGuiConsumerStatus::PENDING);
+  state->command.counter = completion->LastAllocatedValue();
+  EXPECT_EQ(consumer->Poll(), VulkanGuiConsumerStatus::PENDING);
+  state->command.counter = completion->LastAllocatedValue();
+  EXPECT_EQ(consumer->Poll(), VulkanGuiConsumerStatus::PENDING);
+  state->command.counter = completion->LastAllocatedValue();
+  EXPECT_EQ(consumer->Poll(), VulkanGuiConsumerStatus::RECORDED);
+  const auto submissionsBeforeFrame = std::count(state->command.events.begin(), state->command.events.end(), "CommandPool::Submit");
+  ASSERT_EQ(consumer->ConsumeDrawItem(item), VulkanGuiConsumerStatus::RECORDED);
+  ASSERT_EQ(consumer->ConsumeDrawItem(item), VulkanGuiConsumerStatus::RECORDED);
+  EXPECT_EQ(consumer->AssociationCount(), 1U);
+  ASSERT_EQ(consumer->EndFrame(), VulkanGuiFrameStatus::SUCCESS);
+  EXPECT_EQ(std::count(state->command.events.begin(), state->command.events.end(), "BeginRendering"), 1);
+  EXPECT_EQ(std::count(state->command.events.begin(), state->command.events.end(), "DrawIndexed"), 4);
+  EXPECT_EQ(std::count(state->command.events.begin(), state->command.events.end(), "CommandPool::Submit"), submissionsBeforeFrame + 1);
+  EXPECT_EQ(consumer->Poll(), VulkanGuiConsumerStatus::PENDING);
+  state->command.counter = UINT64_MAX;
+  EXPECT_EQ(consumer->Poll(), VulkanGuiConsumerStatus::RECORDED);
+  EXPECT_TRUE(consumer->TakeCompletedTarget().has_value());
+}
+
+TEST_F(VulkanGuiOffscreenDrawTest, ConsumerSkipsPendingAndUnsupportedItems)
+{
+  ScopedVulkanGuiTextureTestServices services;
+  ConsumerSourceTexture source;
+  ASSERT_EQ(consumer->BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
+  auto pending = ConsumerItem(source);
+  const auto pendingStatus = consumer->ConsumeDrawItem(pending);
+  EXPECT_EQ(pendingStatus, VulkanGuiConsumerStatus::PENDING) << "association count=" << consumer->AssociationCount();
+  state->command.counter = completion->LastAllocatedValue();
+  EXPECT_EQ(consumer->Poll(), VulkanGuiConsumerStatus::PENDING);
+  state->command.counter = completion->LastAllocatedValue();
+  EXPECT_EQ(consumer->Poll(), VulkanGuiConsumerStatus::PENDING);
+  state->command.counter = completion->LastAllocatedValue();
+  EXPECT_EQ(consumer->Poll(), VulkanGuiConsumerStatus::RECORDED);
+  auto unsupported = ConsumerItem(source);
+  unsupported.diffuse = &source;
+  EXPECT_EQ(consumer->ConsumeDrawItem(unsupported), VulkanGuiConsumerStatus::UNSUPPORTED);
+  auto ready = ConsumerItem(source);
+  EXPECT_EQ(consumer->ConsumeDrawItem(ready), VulkanGuiConsumerStatus::RECORDED);
+  EXPECT_EQ(std::count(state->command.events.begin(), state->command.events.end(), "DrawIndexed"), 1);
+  ASSERT_EQ(consumer->EndFrame(), VulkanGuiFrameStatus::SUCCESS);
+  state->command.counter = UINT64_MAX;
+  EXPECT_EQ(consumer->Poll(), VulkanGuiConsumerStatus::RECORDED);
+  EXPECT_TRUE(consumer->TakeCompletedTarget().has_value());
+}
+
+TEST_F(VulkanGuiOffscreenDrawTest, ConsumerRejectsInvalidItemBeforeRecording)
+{
+  ScopedVulkanGuiTextureTestServices services;
+  ConsumerSourceTexture source;
+  ASSERT_EQ(consumer->BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
+  auto invalid = ConsumerItem(source, 2);
+  invalid.quads[1].vertices[0].x = std::numeric_limits<float>::quiet_NaN();
+  state->command.events.clear();
+  EXPECT_EQ(consumer->ConsumeDrawItem(invalid), VulkanGuiConsumerStatus::FAILED);
+  EXPECT_EQ(std::count(state->command.events.begin(), state->command.events.end(), "DrawIndexed"), 0);
 }
 
 TEST_F(VulkanGuiOffscreenDrawTest, SuccessfulOpaqueDrawRecordsExactNativeContract)

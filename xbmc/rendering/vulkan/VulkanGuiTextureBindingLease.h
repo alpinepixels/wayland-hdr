@@ -21,6 +21,10 @@ public:
   ~VulkanGuiTextureBindingLease() = default;
 
   [[nodiscard]] bool IsValid() const noexcept { return m_binding && m_binding->IsValid(); }
+  [[nodiscard]] VulkanGuiTextureBindingLease Clone() const noexcept
+  {
+    return VulkanGuiTextureBindingLease(m_binding);
+  }
   [[nodiscard]] const GraphicsExecutionContextIdentity& ExecutionContext() const noexcept { return m_binding->ExecutionContext(); }
   [[nodiscard]] uint64_t GuiResourceGeneration() const noexcept { return m_binding->GuiResourceGeneration(); }
   [[nodiscard]] uint64_t ImageGeneration() const noexcept { return m_binding->ImageGeneration(); }
