@@ -10,6 +10,7 @@
 
 #include "guilib/TextureFormats.h"
 #include "guilib/TextureScaling.h"
+#include "guilib/TextureSourceIdentity.h"
 
 #include <cstdint>
 #include <memory>
@@ -33,14 +34,15 @@ public:
   }
 
   /*! \brief sets mipmapping. do not use in new code. will be replaced with proper scaling. */
-  void SetMipmapping() { m_mipmapping = true; }
+  void SetMipmapping();
   /*! \brief return true if we want to mipmap */
   bool IsMipmapped() const { return m_mipmapping; }
 
   /*! \brief sets the scaling method. scanout systems might support more than NN/linear. */
-  void SetScalingMethod(TEXTURE_SCALING scalingMethod) { m_scalingMethod = scalingMethod; }
+  void SetScalingMethod(TEXTURE_SCALING scalingMethod);
   /*! \brief returns the scaling method. */
   TEXTURE_SCALING GetScalingMethod() const { return m_scalingMethod; }
+  [[nodiscard]] TextureSourceGeneration SourceGeneration() const noexcept { return m_sourceGeneration; }
 
   int32_t GetOrientation() const { return m_orientation; }
   void SetOrientation(int orientation) { m_orientation = orientation; }
@@ -93,6 +95,7 @@ protected:
   uint32_t GetBlockSize() const;
 
   void SetKDFormat(XB_FMT xbFMT);
+  void MarkSemanticMutation() noexcept;
 
   /*! \brief Textures might be in a single/dual channel format with L/A/I/LA swizzle. DX and GLES 2.0 don't 
   handle some/all at the moment. This function can convert the texture into a traditional BGRA format.*/
@@ -119,4 +122,6 @@ protected:
   bool m_mipmapping{false};
   TEXTURE_SCALING m_scalingMethod{TEXTURE_SCALING::LINEAR};
   bool m_bCacheMemory{false};
+  TextureSourceGeneration m_sourceGeneration{1};
+  bool m_sourceInitialized{false};
 };

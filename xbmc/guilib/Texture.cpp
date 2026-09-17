@@ -38,6 +38,25 @@
 #include <exception>
 #include <utility>
 
+#include <atomic>
+
+namespace
+{
+std::atomic_uint64_t g_nextTextureSourceInstanceIdentity{1};
+}
+
+TextureSourceInstanceIdentity AllocateTextureSourceInstanceIdentity() noexcept
+{
+  auto identity = g_nextTextureSourceInstanceIdentity.load(std::memory_order_relaxed);
+  while (identity != 0 && identity != UINT64_MAX)
+  {
+    if (g_nextTextureSourceInstanceIdentity.compare_exchange_weak(
+            identity, identity + 1, std::memory_order_relaxed, std::memory_order_relaxed))
+      return {identity};
+  }
+  return {};
+}
+
 /************************************************************************/
 /*                                                                      */
 /************************************************************************/
@@ -67,6 +86,8 @@ void CTexture::Update(unsigned int width,
   if (format & XB_FMT_DXT_MASK)
     return;
 
+  const bool semanticChanged = m_sourceInitialized &&
+                               (m_imageWidth != width || m_imageHeight != height || m_format != format);
   Allocate(width, height, format);
 
   if (m_pixels == nullptr)
@@ -91,6 +112,9 @@ void CTexture::Update(unsigned int width,
     }
   }
   ClampToEdge();
+
+  if (!semanticChanged)
+    MarkSemanticMutation();
 
   if (loadToGPU)
     LoadToGPU();
@@ -377,11 +401,19 @@ bool CTexture::UploadFromMemory(unsigned int width,
                                 KD_TEX_ALPHA alpha,
                                 KD_TEX_SWIZ swizzle)
 {
+  const auto oldWidth = m_textureWidth;
+  const auto oldHeight = m_textureHeight;
+  const auto oldFormat = m_textureFormat;
+  const auto oldSwizzle = m_textureSwizzle;
   m_imageWidth = m_textureWidth = m_originalWidth = width;
   m_imageHeight = m_textureHeight = m_originalHeight = height;
   m_textureFormat = format;
   m_textureAlpha = alpha;
   m_textureSwizzle = swizzle;
+
+  if (oldWidth != m_textureWidth || oldHeight != m_textureHeight || oldFormat != m_textureFormat ||
+      oldSwizzle != m_textureSwizzle)
+    MarkSemanticMutation();
 
   if (!SupportsFormat(m_textureFormat, m_textureSwizzle) && !ConvertToLegacy(width, height, pixels))
   {

@@ -164,6 +164,7 @@ set(HEADERS AspectRatio.h
             TextureFormats.h
             TextureManager.h
             TextureScaling.h
+            TextureSourceIdentity.h
             Tween.h
             VisibleEffect.h
             WindowIDs.h

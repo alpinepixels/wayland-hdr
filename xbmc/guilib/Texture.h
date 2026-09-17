@@ -34,6 +34,15 @@ public:
   CTexture(unsigned int width = 0, unsigned int height = 0, XB_FMT format = XB_FMT_A8R8G8B8);
   virtual ~CTexture();
 
+  [[nodiscard]] TextureSourceInstanceIdentity SourceInstanceIdentity() const noexcept
+  {
+    return m_sourceInstanceIdentity;
+  }
+  [[nodiscard]] GUITextureSourceIdentity SourceIdentity() const noexcept
+  {
+    return {m_sourceInstanceIdentity, SourceGeneration()};
+  }
+
   static std::unique_ptr<CTexture> CreateTexture(unsigned int width = 0,
                                                  unsigned int height = 0,
                                                  XB_FMT format = XB_FMT_A8R8G8B8);
@@ -158,4 +167,7 @@ protected:
                   unsigned int idealWidth,
                   unsigned int idealHeight,
                   CAspectRatio::AspectRatio aspectRatio);
+
+private:
+  TextureSourceInstanceIdentity m_sourceInstanceIdentity{AllocateTextureSourceInstanceIdentity()};
 };

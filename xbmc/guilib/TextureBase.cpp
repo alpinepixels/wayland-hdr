@@ -22,8 +22,37 @@
 #include <exception>
 #include <utility>
 
+void CTextureBase::MarkSemanticMutation() noexcept
+{
+  if (m_sourceGeneration.value != UINT64_MAX)
+    ++m_sourceGeneration.value;
+}
+
+void CTextureBase::SetMipmapping()
+{
+  if (!m_mipmapping)
+  {
+    m_mipmapping = true;
+    MarkSemanticMutation();
+  }
+}
+
+void CTextureBase::SetScalingMethod(TEXTURE_SCALING scalingMethod)
+{
+  if (m_scalingMethod != scalingMethod)
+  {
+    m_scalingMethod = scalingMethod;
+    MarkSemanticMutation();
+  }
+}
+
 void CTextureBase::Allocate(uint32_t width, uint32_t height, XB_FMT format)
 {
+  const bool semanticChanged = m_sourceInitialized &&
+                                (m_imageWidth != width || m_imageHeight != height || m_format != format);
+  if (semanticChanged)
+    MarkSemanticMutation();
+
   SetKDFormat(format);
   m_imageWidth = m_originalWidth = width;
   m_imageHeight = m_originalHeight = height;
@@ -72,6 +101,8 @@ void CTextureBase::Allocate(uint32_t width, uint32_t height, XB_FMT format)
   if (m_pixels == nullptr)
     CLog::Log(LOGERROR, "{} - Could not allocate {} bytes. Out of memory.", __FUNCTION__,
               size + simdPadding);
+
+  m_sourceInitialized = true;
 }
 
 uint32_t CTextureBase::PadPow2(uint32_t x)
