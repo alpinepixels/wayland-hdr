@@ -1,6 +1,8 @@
 #include "VulkanGuiPipelineSet.h"
 
 #include "VulkanGuiGeometryBuffer.h"
+#include "VulkanGuiShaderSet.h"
+#include "VulkanGuiWorkingTargetContract.h"
 
 namespace KODI::RENDERING::VULKAN
 {
@@ -60,6 +62,18 @@ VulkanGuiPipelineSetStatus CreateVulkanGuiPipelineSet(
   result = std::unique_ptr<VulkanGuiPipelineSet>(
       new VulkanGuiPipelineSet(request.executionContext, std::move(first.pipeline), std::move(second.pipeline)));
   return VulkanGuiPipelineSetStatus::SUCCESS;
+}
+
+VulkanGuiPipelineSetStatus CreateProductionVulkanGuiPipelineSet(
+    const VulkanDevice& device,
+    VkDescriptorSetLayout descriptorSetLayout,
+    const VulkanGraphicsPipelineNativeApi& api,
+    std::unique_ptr<VulkanGuiPipelineSet>& result) noexcept
+{
+  const VulkanGuiPipelineSetRequest request{
+      device.ExecutionContext(), VulkanGuiWorkingTargetContract::FORMAT, descriptorSetLayout,
+      VulkanGuiShaderSet::Vertex(), VulkanGuiShaderSet::Fragment(), api};
+  return CreateVulkanGuiPipelineSet(device, request, result);
 }
 
 void VulkanGuiPipelineSet::AbandonForDeviceTeardown() noexcept

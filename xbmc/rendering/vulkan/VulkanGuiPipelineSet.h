@@ -52,6 +52,12 @@ private:
   std::unique_ptr<VulkanGraphicsPipeline> m_accumulator;
 };
 
+[[nodiscard]] VulkanGuiPipelineSetStatus CreateProductionVulkanGuiPipelineSet(
+    const VulkanDevice& device,
+    VkDescriptorSetLayout descriptorSetLayout,
+    const VulkanGraphicsPipelineNativeApi& api,
+    std::unique_ptr<VulkanGuiPipelineSet>& result) noexcept;
+
 VulkanGuiPipelineSetStatus CreateVulkanGuiPipelineSet(
     const VulkanDevice&, const VulkanGuiPipelineSetRequest&,
     std::unique_ptr<VulkanGuiPipelineSet>&) noexcept;

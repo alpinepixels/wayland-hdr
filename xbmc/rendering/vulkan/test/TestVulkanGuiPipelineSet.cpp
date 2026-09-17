@@ -1,5 +1,6 @@
 #include "rendering/vulkan/VulkanGuiGeometryBuffer.h"
 #include "rendering/vulkan/VulkanGuiPipelineSet.h"
+#include "rendering/vulkan/VulkanGuiShaderSet.h"
 
 #include <vector>
 
@@ -21,12 +22,13 @@ struct State
   VkPipelineLayoutCreateInfo layout{}; VkPipelineVertexInputStateCreateInfo vertex{};
   VkVertexInputBindingDescription binding{}; VkVertexInputAttributeDescription attributes[2]{};
   VkPushConstantRange push{}; VkPipelineColorBlendAttachmentState blends[2]{};
-  VkDescriptorSetLayout setLayout{}; int pipelines{}; int layoutCreates{}; int layoutDestroys{}; int pipelineDestroys{};
+  VkDescriptorSetLayout setLayout{}; int pipelines{}; int shaderCalls{}; std::size_t shaderSizes[4]{};
+  const void* shaderCode[4]{}; int layoutCreates{}; int layoutDestroys{}; int pipelineDestroys{};
   bool failSecond{};
 };
 State* state{};
-VkResult VKAPI_PTR Shader(VkDevice, const VkShaderModuleCreateInfo*, const VkAllocationCallbacks*, VkShaderModule* out)
-{ *out = reinterpret_cast<VkShaderModule>(0x41 + state->pipelines); return VK_SUCCESS; }
+VkResult VKAPI_PTR Shader(VkDevice, const VkShaderModuleCreateInfo* info, const VkAllocationCallbacks*, VkShaderModule* out)
+{ const auto n = state->shaderCalls++; state->shaderSizes[n] = info->codeSize; state->shaderCode[n] = info->pCode; *out = reinterpret_cast<VkShaderModule>(0x41 + n); return VK_SUCCESS; }
 void VKAPI_PTR DestroyShader(VkDevice, VkShaderModule, const VkAllocationCallbacks*) {}
 VkResult VKAPI_PTR CreateLayout(VkDevice, const VkPipelineLayoutCreateInfo* i, const VkAllocationCallbacks*, VkPipelineLayout* out)
 { ++state->layoutCreates; state->layout = *i; state->setLayout = *i->pSetLayouts; state->push = *i->pPushConstantRanges; *out = Layout; return VK_SUCCESS; }
@@ -93,4 +95,25 @@ TEST(VulkanGuiPipelineSetTest, InvalidRequestFailsBeforeNativeCalls)
   State local; state = &local; auto request = Request(); request.descriptorSetLayout = VK_NULL_HANDLE; std::unique_ptr<VulkanGuiPipelineSet> set;
   EXPECT_EQ(CreateVulkanGuiPipelineSet(MakeDevice(), request, set), VulkanGuiPipelineSetStatus::INVALID_REQUEST);
   EXPECT_FALSE(set); EXPECT_EQ(state->pipelines, 0); state = nullptr;
+}
+
+TEST(VulkanGuiPipelineSetTest, ProductionPathUsesCanonicalModernShadersAndFp16)
+{
+  State local; state = &local; std::unique_ptr<VulkanGuiPipelineSet> set;
+  ASSERT_EQ(CreateProductionVulkanGuiPipelineSet(
+                MakeDevice(), reinterpret_cast<VkDescriptorSetLayout>(0x71), Api(), set),
+            VulkanGuiPipelineSetStatus::SUCCESS);
+  ASSERT_TRUE(set && set->IsValid());
+  EXPECT_EQ(set->Opaque().ColorFormat(), VK_FORMAT_R16G16B16A16_SFLOAT);
+  EXPECT_EQ(set->Accumulator().ColorFormat(), VK_FORMAT_R16G16B16A16_SFLOAT);
+  ASSERT_EQ(local.shaderCalls, 4);
+  EXPECT_EQ(local.shaderCode[0], static_cast<const void*>(VulkanGuiShaderSet::Vertex().data()));
+  EXPECT_EQ(local.shaderCode[1], static_cast<const void*>(VulkanGuiShaderSet::Fragment().data()));
+  EXPECT_EQ(local.shaderCode[2], static_cast<const void*>(VulkanGuiShaderSet::Vertex().data()));
+  EXPECT_EQ(local.shaderCode[3], static_cast<const void*>(VulkanGuiShaderSet::Fragment().data()));
+  EXPECT_EQ(local.shaderSizes[1], VulkanGuiShaderSet::Fragment().size_bytes());
+  EXPECT_TRUE(local.blends[1].blendEnable);
+  EXPECT_EQ(local.blends[1].srcColorBlendFactor, VK_BLEND_FACTOR_SRC_ALPHA);
+  EXPECT_EQ(local.blends[1].dstColorBlendFactor, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA);
+  set.reset(); state = nullptr;
 }

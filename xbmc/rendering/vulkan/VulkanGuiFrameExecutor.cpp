@@ -1,5 +1,7 @@
 #include "VulkanGuiFrameExecutor.h"
 
+#include "VulkanGuiWorkingTargetContract.h"
+
 namespace KODI::RENDERING::VULKAN
 {
 VulkanGuiFrameExecutor::VulkanGuiFrameExecutor(
@@ -15,7 +17,8 @@ VulkanGuiFrameExecutor::VulkanGuiFrameExecutor(
       m_target->State() == VulkanOffscreenTargetState::READY &&
       m_target->ExecutionContext() == m_identity && m_pipelines->ExecutionContext() == m_identity &&
       m_completion->ExecutionContext() == m_identity && m_target->Image() &&
-      m_target->Image()->Layout() == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)
+      m_target->Image()->Layout() == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL &&
+      VulkanGuiWorkingTargetContract::Matches(*m_target))
     m_state = VulkanGuiFrameExecutorState::READY;
 }
 
@@ -46,7 +49,7 @@ VulkanGuiFrameStatus VulkanGuiFrameExecutor::BeginFrame() noexcept
   attachment.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
   attachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
   attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-  attachment.clearValue.color = {{0.02F, 0.02F, 0.02F, 1.0F}};
+  attachment.clearValue.color = VulkanGuiWorkingTargetContract::CLEAR;
   VkRenderingInfo rendering{};
   rendering.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
   rendering.renderArea.extent = m_target->Image()->Extent();

@@ -14,5 +14,12 @@ layout(push_constant) uniform GuiPush
 
 void main()
 {
-  outColor = texture(primaryTexture, inUv) * gui.color;
+  vec4 texel = texture(primaryTexture, inUv);
+  vec3 sourceLinear = mix(texel.rgb / 12.92,
+                           pow((texel.rgb + 0.055) / 1.055, vec3(2.4)),
+                           step(vec3(0.04045), texel.rgb));
+  vec3 tintLinear = mix(gui.color.rgb / 12.92,
+                        pow((gui.color.rgb + 0.055) / 1.055, vec3(2.4)),
+                        step(vec3(0.04045), gui.color.rgb));
+  outColor = vec4(sourceLinear * tintLinear, texel.a * gui.color.a);
 }

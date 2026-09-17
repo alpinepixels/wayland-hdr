@@ -4,6 +4,7 @@
 #include "rendering/vulkan/test/VulkanGuiTextureTestRenderSystem.h"
 #include "rendering/vulkan/VulkanGuiFrameExecutor.h"
 #include "rendering/vulkan/VulkanGuiTextureUpload.h"
+#include "rendering/vulkan/VulkanGuiWorkingTargetContract.h"
 #include "rendering/vulkan/VulkanQualificationShaders.h"
 
 #include <algorithm>
@@ -150,11 +151,11 @@ protected:
                              nullptr, 3, 3, Queue, Queue, Identity(), {VK_KHR_SWAPCHAIN_EXTENSION_NAME}, UINT64_MAX,
                              {TEST::BeginRendering, TEST::EndRendering});
     static const std::array<uint32_t, 4> frameWords{0x07230203, 1, 2, 3};
-    VulkanGuiPipelineSetRequest frameRequest{Identity(), VK_FORMAT_R8G8B8A8_UNORM,
+    VulkanGuiPipelineSetRequest frameRequest{Identity(), VulkanGuiWorkingTargetContract::FORMAT,
                                              reinterpret_cast<VkDescriptorSetLayout>(0xe2), frameWords, frameWords,
                                              PipelineApi()};
     ASSERT_EQ(CreateVulkanGuiPipelineSet(frameDevice, frameRequest, framePipelines), VulkanGuiPipelineSetStatus::SUCCESS);
-    frame = std::make_unique<VulkanGuiFrameExecutor>(MakeTarget(), std::move(framePipelines),
+    frame = std::make_unique<VulkanGuiFrameExecutor>(MakeTarget(Identity(), VulkanGuiWorkingTargetContract::FORMAT), std::move(framePipelines),
                                                      reinterpret_cast<VkPhysicalDevice>(0x11), Device, *pool,
                                                      *completion, Identity(), GeometryApi(), GuiDrawApi());
     ASSERT_EQ(frame->State(), VulkanGuiFrameExecutorState::READY);
@@ -167,12 +168,12 @@ protected:
     VulkanDevice consumerDevice(reinterpret_cast<VkInstance>(0x10), reinterpret_cast<VkPhysicalDevice>(0x11), Device,
                                  nullptr, 3, 3, Queue, Queue, Identity(), {VK_KHR_SWAPCHAIN_EXTENSION_NAME}, UINT64_MAX,
                                  {TEST::BeginRendering, TEST::EndRendering});
-    VulkanGuiPipelineSetRequest consumerRequest{Identity(), VK_FORMAT_R8G8B8A8_UNORM,
+    VulkanGuiPipelineSetRequest consumerRequest{Identity(), VulkanGuiWorkingTargetContract::FORMAT,
                                                  reinterpret_cast<VkDescriptorSetLayout>(0xe2), frameWords, frameWords,
                                                  PipelineApi()};
     ASSERT_EQ(CreateVulkanGuiPipelineSet(consumerDevice, consumerRequest, consumerPipelines),
               VulkanGuiPipelineSetStatus::SUCCESS);
-    consumer = std::make_unique<VulkanGuiConsumer>(*resolver, MakeTarget(), std::move(consumerPipelines),
+    consumer = std::make_unique<VulkanGuiConsumer>(*resolver, MakeTarget(Identity(), VulkanGuiWorkingTargetContract::FORMAT), std::move(consumerPipelines),
                                                    reinterpret_cast<VkPhysicalDevice>(0x11), Device, *pool,
                                                    *completion, Identity(), GeometryApi(), GuiDrawApi());
     ASSERT_EQ(consumer->State(), VulkanGuiFrameExecutorState::READY);
@@ -205,7 +206,10 @@ protected:
   std::unique_ptr<VulkanOffscreenTarget> MakeTarget(GraphicsExecutionContextIdentity identity = Identity(), VkFormat format = VK_FORMAT_R8G8B8A8_UNORM, bool doTransition = true)
   {
     auto image = CreateVulkanOwnedImage(ImageApi(), reinterpret_cast<VkPhysicalDevice>(0x11), Device,
-                                        {identity, format, {64,32}, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT});
+                                        {identity, format, {64,32},
+                                         format == VulkanGuiWorkingTargetContract::FORMAT
+                                             ? static_cast<VkImageUsageFlags>(VulkanGuiWorkingTargetContract::USAGE)
+                                             : static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)});
     if (!image.image) return {};
     auto target = std::make_unique<VulkanOffscreenTarget>(std::move(image.image), *pool, *completion, identity, VulkanOffscreenNativeApi{Barrier});
     if (!doTransition) return target;

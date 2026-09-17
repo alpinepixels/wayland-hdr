@@ -15,7 +15,7 @@ if(CORE_SYSTEM_NAME STREQUAL linux)
   list(APPEND SOURCES TestVulkanGraphicsPipeline.cpp)
   list(APPEND SOURCES TestVulkanGuiGeometryBuffer.cpp TestVulkanGuiPipelineSet.cpp
        TestVulkanGuiOffscreenDraw.cpp TestVulkanGuiTextureSourceSnapshot.cpp
-       TestVulkanGuiTextureResolver.cpp)
+       TestVulkanGuiTextureResolver.cpp TestVulkanGuiWorkingTarget.cpp)
   list(APPEND SOURCES TestVulkanGuiLiveTextureAssociation.cpp)
   list(APPEND SOURCES TestVulkanLibplaceboBackend.cpp)
 endif()
