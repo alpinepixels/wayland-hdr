@@ -1,5 +1,6 @@
 #include "VulkanTestFixtureHelpers.h"
 #include "rendering/vulkan/VulkanGuiOffscreenDraw.h"
+#include "rendering/vulkan/VulkanGuiFrameExecutor.h"
 #include "rendering/vulkan/VulkanGuiTextureUpload.h"
 #include "rendering/vulkan/VulkanQualificationShaders.h"
 
@@ -119,6 +120,7 @@ protected:
   std::shared_ptr<VulkanGuiTextureBinding> nearestBinding;
   std::unique_ptr<VulkanGuiSamplerBank> samplers; std::unique_ptr<VulkanGuiDescriptorPool> descriptors;
   std::unique_ptr<VulkanGuiPipelineSet> pipelines; std::unique_ptr<VulkanGuiOffscreenDraw> draw;
+  std::unique_ptr<VulkanGuiFrameExecutor> frame;
   void SetUp() override
   {
     state = new State{}; TEST::g_state = &state->command;
@@ -137,10 +139,23 @@ protected:
     static const std::array<uint32_t,4> words{0x07230203,1,2,3}; VulkanGuiPipelineSetRequest pr{Identity(),VK_FORMAT_R8G8B8A8_UNORM,reinterpret_cast<VkDescriptorSetLayout>(0xe2),words,words,PipelineApi()}; ASSERT_EQ(CreateVulkanGuiPipelineSet(device,pr,pipelines),VulkanGuiPipelineSetStatus::SUCCESS);
     state->expectedOpaque = pipelines->Opaque().Pipeline(); state->expectedAccumulator = pipelines->Accumulator().Pipeline();
     draw = std::make_unique<VulkanGuiOffscreenDraw>(std::move(target),std::move(pipelines),reinterpret_cast<VkPhysicalDevice>(0x11),Device,*pool,*completion,Identity(),GeometryApi(),GuiDrawApi()); ASSERT_EQ(draw->State(),VulkanGuiOffscreenDrawState::READY);
+    std::unique_ptr<VulkanGuiPipelineSet> framePipelines;
+    VulkanDevice frameDevice(reinterpret_cast<VkInstance>(0x10), reinterpret_cast<VkPhysicalDevice>(0x11), Device,
+                             nullptr, 3, 3, Queue, Queue, Identity(), {VK_KHR_SWAPCHAIN_EXTENSION_NAME}, UINT64_MAX,
+                             {TEST::BeginRendering, TEST::EndRendering});
+    static const std::array<uint32_t, 4> frameWords{0x07230203, 1, 2, 3};
+    VulkanGuiPipelineSetRequest frameRequest{Identity(), VK_FORMAT_R8G8B8A8_UNORM,
+                                             reinterpret_cast<VkDescriptorSetLayout>(0xe2), frameWords, frameWords,
+                                             PipelineApi()};
+    ASSERT_EQ(CreateVulkanGuiPipelineSet(frameDevice, frameRequest, framePipelines), VulkanGuiPipelineSetStatus::SUCCESS);
+    frame = std::make_unique<VulkanGuiFrameExecutor>(MakeTarget(), std::move(framePipelines),
+                                                     reinterpret_cast<VkPhysicalDevice>(0x11), Device, *pool,
+                                                     *completion, Identity(), GeometryApi(), GuiDrawApi());
+    ASSERT_EQ(frame->State(), VulkanGuiFrameExecutorState::READY);
     state->command.counter = completion->LastAllocatedValue();
     state->command.events.clear();
   }
-  void TearDown() override { draw.reset(); pipelines.reset(); binding.reset(); nearestBinding.reset(); descriptors.reset(); samplers.reset(); completion.reset(); pool.reset(); queues.reset(); TEST::g_state=nullptr; delete state; state=nullptr; }
+  void TearDown() override { frame.reset(); draw.reset(); pipelines.reset(); binding.reset(); nearestBinding.reset(); descriptors.reset(); samplers.reset(); completion.reset(); pool.reset(); queues.reset(); TEST::g_state=nullptr; delete state; state=nullptr; }
   std::shared_ptr<VulkanGuiTextureBinding> MakeBinding(VulkanGuiSamplingPolicy policy)
   {
     static const std::array<uint8_t, 16> pixels{};
@@ -180,6 +195,51 @@ protected:
     return target;
   }
 };
+}
+
+TEST_F(VulkanGuiOffscreenDrawTest, FrameExecutorComposesMultipleDrawsInOneSubmission)
+{
+  VulkanGuiDrawRequest request;
+  VulkanGuiFrameTransaction transaction;
+  ASSERT_EQ(frame->BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
+  ASSERT_EQ(frame->RecordDraw(request, Lease(binding)), VulkanGuiFrameStatus::SUCCESS);
+  request.blendPolicy = GUITextureBlendPolicy::ACCUMULATOR_SOURCE_OVER;
+  request.hasClip = true;
+  request.clip = {2.0F, 3.0F, 20.0F, 21.0F};
+  ASSERT_EQ(frame->RecordDraw(request, Lease(nearestBinding)), VulkanGuiFrameStatus::SUCCESS);
+  ASSERT_EQ(frame->EndFrame(transaction), VulkanGuiFrameStatus::SUCCESS);
+  EXPECT_EQ(std::count(state->command.events.begin(), state->command.events.end(), "BeginRendering"), 1);
+  EXPECT_EQ(std::count(state->command.events.begin(), state->command.events.end(), "EndRendering"), 1);
+  EXPECT_EQ(std::count(state->command.events.begin(), state->command.events.end(), "CommandPool::Submit"), 1);
+  EXPECT_EQ(std::count(state->command.events.begin(), state->command.events.end(), "DrawIndexed"), 2);
+  EXPECT_EQ(frame->State(), VulkanGuiFrameExecutorState::FRAME_PENDING);
+  EXPECT_EQ(frame->Poll(transaction), VulkanGuiOffscreenPollStatus::PENDING);
+  state->command.counter = UINT64_MAX;
+  EXPECT_EQ(frame->Poll(transaction), VulkanGuiOffscreenPollStatus::COMPLETE);
+  ASSERT_TRUE(frame->TakeCompletedTarget().has_value());
+}
+
+TEST_F(VulkanGuiOffscreenDrawTest, FrameExecutorAllowsClearedEmptyFrame)
+{
+  VulkanGuiFrameTransaction transaction;
+  ASSERT_EQ(frame->BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
+  ASSERT_EQ(frame->EndFrame(transaction), VulkanGuiFrameStatus::SUCCESS);
+  EXPECT_EQ(std::count(state->command.events.begin(), state->command.events.end(), "BeginRendering"), 1);
+  EXPECT_EQ(std::count(state->command.events.begin(), state->command.events.end(), "DrawIndexed"), 0);
+  state->command.counter = UINT64_MAX;
+  ASSERT_EQ(frame->Poll(transaction), VulkanGuiOffscreenPollStatus::COMPLETE);
+  EXPECT_TRUE(frame->TakeCompletedTarget().has_value());
+}
+
+TEST_F(VulkanGuiOffscreenDrawTest, FrameExecutorRejectsIllegalStateTransitions)
+{
+  VulkanGuiFrameTransaction transaction;
+  VulkanGuiDrawRequest request;
+  EXPECT_EQ(frame->RecordDraw(request, Lease(binding)), VulkanGuiFrameStatus::INVALID_STATE);
+  ASSERT_EQ(frame->BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
+  EXPECT_EQ(frame->BeginFrame(), VulkanGuiFrameStatus::INVALID_STATE);
+  ASSERT_EQ(frame->EndFrame(transaction), VulkanGuiFrameStatus::SUCCESS);
+  EXPECT_EQ(frame->EndFrame(transaction), VulkanGuiFrameStatus::INVALID_STATE);
 }
 
 TEST_F(VulkanGuiOffscreenDrawTest, SuccessfulOpaqueDrawRecordsExactNativeContract)

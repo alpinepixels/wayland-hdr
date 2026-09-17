@@ -1,0 +1,86 @@
+#pragma once
+
+#include "VulkanGuiDrawRecorder.h"
+
+#include <memory>
+#include <vector>
+
+namespace KODI::RENDERING::VULKAN
+{
+enum class VulkanGuiFrameExecutorState
+{
+  TARGET_UNAVAILABLE,
+  READY,
+  RECORDING,
+  FRAME_PENDING,
+  COMPLETED,
+  CONTAINED,
+};
+
+enum class VulkanGuiFrameStatus
+{
+  SUCCESS,
+  INVALID_EXECUTOR,
+  TARGET_NOT_READY,
+  INVALID_EXECUTION_DOMAIN,
+  INVALID_STATE,
+  UNSUPPORTED_BLEND_POLICY,
+  COMMAND_BEGIN_FAILED,
+  COMMAND_END_FAILED,
+  SUBMISSION_FAILED,
+  DRAW_FAILED,
+};
+
+struct VulkanGuiFrameTransaction
+{
+  VulkanCommandRecording recording;
+  GraphicsExecutionContextIdentity executionContext;
+  uint64_t targetGeneration{};
+  uint64_t sequence{};
+  [[nodiscard]] bool IsValid() const noexcept
+  {
+    return recording.IsValid() && executionContext.IsValid() && targetGeneration != 0 && sequence != 0;
+  }
+};
+
+class VulkanGuiFrameExecutor final
+{
+public:
+  VulkanGuiFrameExecutor(std::unique_ptr<VulkanOffscreenTarget> target,
+                         std::unique_ptr<VulkanGuiPipelineSet> pipelines,
+                         VkPhysicalDevice physicalDevice, VkDevice device,
+                         VulkanCommandPool& commandPool, VulkanCompletionAuthority& completion,
+                         GraphicsExecutionContextIdentity identity,
+                         VulkanGuiGeometryNativeApi geometryApi = {},
+                         VulkanGuiOffscreenDrawNativeApi api = {});
+  ~VulkanGuiFrameExecutor();
+
+  VulkanGuiFrameExecutor(const VulkanGuiFrameExecutor&) = delete;
+  VulkanGuiFrameExecutor& operator=(const VulkanGuiFrameExecutor&) = delete;
+
+  [[nodiscard]] VulkanGuiFrameExecutorState State() const noexcept { return m_state; }
+  [[nodiscard]] VulkanGuiFrameStatus BeginFrame() noexcept;
+  [[nodiscard]] VulkanGuiFrameStatus RecordDraw(const VulkanGuiDrawRequest&, VulkanGuiTextureBindingLease) noexcept;
+  [[nodiscard]] VulkanGuiFrameStatus EndFrame(VulkanGuiFrameTransaction&) noexcept;
+  [[nodiscard]] VulkanGuiOffscreenPollStatus Poll(const VulkanGuiFrameTransaction&) noexcept;
+  [[nodiscard]] std::optional<VulkanCompletedDrawTarget> TakeCompletedTarget() noexcept;
+
+private:
+  void Contain() noexcept;
+  std::unique_ptr<VulkanOffscreenTarget> m_target;
+  std::unique_ptr<VulkanGuiPipelineSet> m_pipelines;
+  VkPhysicalDevice m_physicalDevice{};
+  VkDevice m_device{};
+  VulkanCommandPool* m_commandPool{};
+  VulkanCompletionAuthority* m_completion{};
+  GraphicsExecutionContextIdentity m_identity;
+  VulkanGuiGeometryNativeApi m_geometryApi;
+  VulkanGuiOffscreenDrawNativeApi m_api;
+  VulkanGuiFrameExecutorState m_state{VulkanGuiFrameExecutorState::TARGET_UNAVAILABLE};
+  VulkanCommandRecording m_recording;
+  std::vector<VulkanGuiTextureBindingLease> m_leases;
+  std::vector<std::unique_ptr<VulkanGuiGeometryBuffer>> m_geometry;
+  uint64_t m_sequence{};
+  VulkanGuiFrameTransaction m_pending;
+};
+} // namespace KODI::RENDERING::VULKAN
