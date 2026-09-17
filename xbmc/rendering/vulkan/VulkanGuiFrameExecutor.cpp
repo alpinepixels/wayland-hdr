@@ -142,6 +142,21 @@ std::optional<VulkanCompletedDrawTarget> VulkanGuiFrameExecutor::TakeCompletedTa
   return result;
 }
 
+bool VulkanGuiFrameExecutor::InstallTarget(std::unique_ptr<VulkanOffscreenTarget>& target) noexcept
+{
+  if (m_state != VulkanGuiFrameExecutorState::TARGET_UNAVAILABLE || m_target || !target ||
+      !m_pipelines || !m_pipelines->IsValid() ||
+      target->State() != VulkanOffscreenTargetState::READY || !target->Image() ||
+      target->ExecutionContext() != m_identity ||
+      target->Image()->Layout() != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL ||
+      !VulkanGuiWorkingTargetContract::Matches(*target) ||
+      target->Image()->Format() != m_pipelines->Opaque().ColorFormat())
+    return false;
+  m_target = std::move(target);
+  m_state = VulkanGuiFrameExecutorState::READY;
+  return true;
+}
+
 void VulkanGuiFrameExecutor::Contain() noexcept
 {
   if (m_target && m_target->m_image)

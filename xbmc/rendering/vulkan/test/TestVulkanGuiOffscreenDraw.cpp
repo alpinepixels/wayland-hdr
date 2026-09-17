@@ -3,6 +3,7 @@
 #include "rendering/vulkan/VulkanGuiConsumer.h"
 #include "rendering/vulkan/test/VulkanGuiTextureTestRenderSystem.h"
 #include "rendering/vulkan/VulkanGuiFrameExecutor.h"
+#include "rendering/vulkan/VulkanGuiTargetPool.h"
 #include "rendering/vulkan/VulkanGuiTextureUpload.h"
 #include "rendering/vulkan/VulkanGuiWorkingTargetContract.h"
 #include "rendering/vulkan/VulkanQualificationShaders.h"
@@ -222,8 +223,349 @@ protected:
       return {};
     return target;
   }
+
+  std::unique_ptr<VulkanGuiTargetPool> MakeTwoSlotPool(uint64_t generation)
+  {
+    std::unique_ptr<VulkanOffscreenTarget> firstTarget;
+    if (frame->State() == VulkanGuiFrameExecutorState::READY)
+    {
+      VulkanGuiFrameTransaction transaction;
+      state->command.counter = completion->LastAllocatedValue();
+      if (frame->BeginFrame() != VulkanGuiFrameStatus::SUCCESS ||
+          frame->EndFrame(transaction) != VulkanGuiFrameStatus::SUCCESS)
+        return {};
+      state->command.counter = UINT64_MAX;
+      if (frame->Poll(transaction) != VulkanGuiOffscreenPollStatus::COMPLETE)
+        return {};
+      auto first = frame->TakeCompletedTarget();
+      if (!first || !first->target)
+        return {};
+      firstTarget = std::move(first->target);
+    }
+    else
+    {
+      firstTarget = MakeTarget(Identity(), VulkanGuiWorkingTargetContract::FORMAT);
+    }
+    auto second = MakeTarget(Identity(), VulkanGuiWorkingTargetContract::FORMAT);
+    if (!firstTarget || !second)
+      return {};
+    std::vector<std::unique_ptr<VulkanOffscreenTarget>> targets;
+    targets.emplace_back(std::move(firstTarget));
+    targets.emplace_back(std::move(second));
+    return std::make_unique<VulkanGuiTargetPool>(std::move(targets), *completion, Identity(),
+                                                  VkExtent2D{64, 32}, generation);
+  }
+
+  bool ProducePoolSlot(VulkanGuiTargetPool& targetPool,
+                       std::optional<VulkanGuiCompletedTargetLease>& lease,
+                       VulkanGuiFrameTransaction& transaction)
+  {
+    state->command.counter = completion->LastAllocatedValue();
+    const auto acquire = targetPool.AcquireForGui(*frame);
+    const auto begin = acquire == VulkanGuiTargetPoolStatus::ACQUIRED
+                           ? frame->BeginFrame()
+                           : VulkanGuiFrameStatus::INVALID_STATE;
+    const auto end = begin == VulkanGuiFrameStatus::SUCCESS ? frame->EndFrame(transaction)
+                                                             : VulkanGuiFrameStatus::INVALID_STATE;
+    const auto pending = end == VulkanGuiFrameStatus::SUCCESS
+                             ? targetPool.MarkGuiPending(transaction)
+                             : VulkanGuiTargetPoolStatus::INVALID_LEASE;
+    if (acquire != VulkanGuiTargetPoolStatus::ACQUIRED || begin != VulkanGuiFrameStatus::SUCCESS ||
+        end != VulkanGuiFrameStatus::SUCCESS || pending != VulkanGuiTargetPoolStatus::ACQUIRED)
+    {
+      ADD_FAILURE() << "pool producer setup: acquire=" << static_cast<int>(acquire)
+                    << " begin=" << static_cast<int>(begin) << " end=" << static_cast<int>(end)
+                    << " pending=" << static_cast<int>(pending) << " slots=" << targetPool.SlotCount();
+      return false;
+    }
+    state->command.counter = UINT64_MAX;
+    const auto poll = frame->Poll(transaction);
+    const auto complete = poll == VulkanGuiOffscreenPollStatus::COMPLETE
+                              ? targetPool.CompleteGuiFrame(*frame, transaction, lease)
+                              : VulkanGuiTargetPoolStatus::INVALID_LEASE;
+    if (poll != VulkanGuiOffscreenPollStatus::COMPLETE || complete != VulkanGuiTargetPoolStatus::ACQUIRED)
+    {
+      ADD_FAILURE() << "pool producer completion: poll=" << static_cast<int>(poll)
+                    << " complete=" << static_cast<int>(complete);
+      return false;
+    }
+    return lease.has_value() && lease->IsValid();
+  }
 };
 }
+
+TEST_F(VulkanGuiOffscreenDrawTest, TargetPoolProducerConsumerProducerLifecycle)
+{
+  ASSERT_EQ(frame->BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
+  VulkanGuiFrameTransaction producerTransaction;
+  ASSERT_EQ(frame->EndFrame(producerTransaction), VulkanGuiFrameStatus::SUCCESS);
+
+  auto completed = [&]() {
+    state->command.counter = UINT64_MAX;
+    ASSERT_EQ(frame->Poll(producerTransaction), VulkanGuiOffscreenPollStatus::COMPLETE);
+  };
+  completed();
+  auto producerTarget = frame->TakeCompletedTarget();
+  ASSERT_TRUE(producerTarget.has_value());
+  ASSERT_TRUE(producerTarget->target);
+
+  std::vector<std::unique_ptr<VulkanOffscreenTarget>> targets;
+  targets.emplace_back(std::move(producerTarget->target));
+  VulkanGuiTargetPool targetPool(std::move(targets), *completion, Identity(), {64, 32}, 41);
+  ASSERT_EQ(targetPool.SlotCount(), 1U);
+  ASSERT_EQ(targetPool.State(0), VulkanGuiTargetSlotState::FREE);
+
+  ASSERT_EQ(targetPool.AcquireForGui(*frame), VulkanGuiTargetPoolStatus::ACQUIRED);
+  ASSERT_EQ(targetPool.State(0), VulkanGuiTargetSlotState::GUI_OWNED);
+  state->command.counter = completion->LastAllocatedValue();
+  ASSERT_EQ(frame->BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
+  VulkanGuiFrameTransaction pooledTransaction;
+  ASSERT_EQ(frame->EndFrame(pooledTransaction), VulkanGuiFrameStatus::SUCCESS);
+  ASSERT_EQ(targetPool.MarkGuiPending(pooledTransaction), VulkanGuiTargetPoolStatus::ACQUIRED);
+  EXPECT_EQ(targetPool.AcquireForGui(*frame), VulkanGuiTargetPoolStatus::NO_SLOT_AVAILABLE);
+
+  state->command.counter = 0;
+  EXPECT_EQ(frame->Poll(pooledTransaction), VulkanGuiOffscreenPollStatus::PENDING);
+  EXPECT_EQ(targetPool.State(0), VulkanGuiTargetSlotState::GUI_PENDING);
+  state->command.counter = UINT64_MAX;
+  ASSERT_EQ(frame->Poll(pooledTransaction), VulkanGuiOffscreenPollStatus::COMPLETE);
+
+  std::optional<VulkanGuiCompletedTargetLease> lease;
+  ASSERT_EQ(targetPool.CompleteGuiFrame(*frame, pooledTransaction, lease),
+            VulkanGuiTargetPoolStatus::ACQUIRED);
+  ASSERT_TRUE(lease.has_value());
+  ASSERT_TRUE(lease->IsValid());
+  EXPECT_EQ(targetPool.State(0), VulkanGuiTargetSlotState::CONSUMER_OWNED);
+  const auto view = lease->View();
+  ASSERT_TRUE(view.IsValid());
+  EXPECT_EQ(view.Image(), Image);
+  EXPECT_EQ(view.ImageView(), View);
+  EXPECT_EQ(view.Format(), VulkanGuiWorkingTargetContract::FORMAT);
+  EXPECT_EQ(view.Extent().width, 64U);
+  EXPECT_EQ(view.Extent().height, 32U);
+  EXPECT_EQ(view.Layout(), VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+
+  VulkanCompletionToken consumerToken;
+  state->command.counter = completion->LastAllocatedValue();
+  ASSERT_EQ(completion->IssueMarker(consumerToken), VulkanCompletionIssueStatus::SUCCESS);
+  ASSERT_EQ(targetPool.MarkConsumerPending(*lease, consumerToken),
+            VulkanGuiTargetPoolStatus::ACQUIRED);
+  EXPECT_EQ(targetPool.State(0), VulkanGuiTargetSlotState::CONSUMER_PENDING);
+  EXPECT_EQ(targetPool.Poll(), VulkanGuiTargetPoolStatus::ACQUIRED);
+  EXPECT_EQ(targetPool.State(0), VulkanGuiTargetSlotState::CONSUMER_PENDING);
+  state->command.counter = UINT64_MAX;
+  EXPECT_EQ(targetPool.Poll(), VulkanGuiTargetPoolStatus::ACQUIRED);
+  EXPECT_EQ(targetPool.State(0), VulkanGuiTargetSlotState::FREE);
+
+  ASSERT_EQ(targetPool.AcquireForGui(*frame), VulkanGuiTargetPoolStatus::ACQUIRED);
+  EXPECT_EQ(frame->State(), VulkanGuiFrameExecutorState::READY);
+}
+
+TEST_F(VulkanGuiOffscreenDrawTest, TargetPoolExplicitUnconsumedRelease)
+{
+  ASSERT_EQ(frame->BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
+  VulkanGuiFrameTransaction transaction;
+  ASSERT_EQ(frame->EndFrame(transaction), VulkanGuiFrameStatus::SUCCESS);
+  state->command.counter = UINT64_MAX;
+  ASSERT_EQ(frame->Poll(transaction), VulkanGuiOffscreenPollStatus::COMPLETE);
+  auto completed = frame->TakeCompletedTarget();
+  ASSERT_TRUE(completed.has_value());
+
+  std::vector<std::unique_ptr<VulkanOffscreenTarget>> targets;
+  targets.emplace_back(std::move(completed->target));
+  VulkanGuiTargetPool targetPool(std::move(targets), *completion, Identity(), {64, 32}, 43);
+  ASSERT_EQ(targetPool.AcquireForGui(*frame), VulkanGuiTargetPoolStatus::ACQUIRED);
+  state->command.counter = completion->LastAllocatedValue();
+  ASSERT_EQ(frame->BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
+  ASSERT_EQ(frame->EndFrame(transaction), VulkanGuiFrameStatus::SUCCESS);
+  ASSERT_EQ(targetPool.MarkGuiPending(transaction), VulkanGuiTargetPoolStatus::ACQUIRED);
+  state->command.counter = UINT64_MAX;
+  ASSERT_EQ(frame->Poll(transaction), VulkanGuiOffscreenPollStatus::COMPLETE);
+  std::optional<VulkanGuiCompletedTargetLease> lease;
+  ASSERT_EQ(targetPool.CompleteGuiFrame(*frame, transaction, lease), VulkanGuiTargetPoolStatus::ACQUIRED);
+  ASSERT_TRUE(lease->IsValid());
+  ASSERT_EQ(targetPool.ReleaseUnconsumed(*lease), VulkanGuiTargetPoolStatus::ACQUIRED);
+  EXPECT_FALSE(lease->IsValid());
+  EXPECT_EQ(targetPool.State(0), VulkanGuiTargetSlotState::FREE);
+  EXPECT_EQ(targetPool.AcquireForGui(*frame), VulkanGuiTargetPoolStatus::ACQUIRED);
+}
+
+TEST_F(VulkanGuiOffscreenDrawTest, BoundedPoolExhaustsWhileConsumerOwnsTargets)
+{
+  auto targetPool = MakeTwoSlotPool(51);
+  ASSERT_TRUE(targetPool);
+  std::optional<VulkanGuiCompletedTargetLease> first;
+  VulkanGuiFrameTransaction firstTransaction;
+  ASSERT_TRUE(ProducePoolSlot(*targetPool, first, firstTransaction));
+  ASSERT_EQ(targetPool->MarkConsumerPending(*first, [&] {
+    state->command.counter = completion->LastAllocatedValue();
+    VulkanCompletionToken token;
+    EXPECT_EQ(completion->IssueMarker(token), VulkanCompletionIssueStatus::SUCCESS);
+    return token;
+  }()), VulkanGuiTargetPoolStatus::ACQUIRED);
+
+  std::optional<VulkanGuiCompletedTargetLease> second;
+  VulkanGuiFrameTransaction secondTransaction;
+  ASSERT_TRUE(ProducePoolSlot(*targetPool, second, secondTransaction));
+  VulkanCompletionToken secondToken;
+  state->command.counter = completion->LastAllocatedValue();
+  ASSERT_EQ(completion->IssueMarker(secondToken), VulkanCompletionIssueStatus::SUCCESS);
+  ASSERT_EQ(targetPool->MarkConsumerPending(*second, secondToken), VulkanGuiTargetPoolStatus::ACQUIRED);
+  const int queries = state->command.counterQueries;
+  EXPECT_EQ(targetPool->AcquireForGui(*frame), VulkanGuiTargetPoolStatus::NO_SLOT_AVAILABLE);
+  EXPECT_EQ(state->command.counterQueries, queries);
+
+  state->command.counter = UINT64_MAX;
+  EXPECT_EQ(targetPool->Poll(), VulkanGuiTargetPoolStatus::ACQUIRED);
+  EXPECT_EQ(targetPool->State(0), VulkanGuiTargetSlotState::FREE);
+  EXPECT_EQ(targetPool->State(1), VulkanGuiTargetSlotState::FREE);
+  EXPECT_EQ(targetPool->AcquireForGui(*frame), VulkanGuiTargetPoolStatus::ACQUIRED);
+}
+
+TEST_F(VulkanGuiOffscreenDrawTest, AcquisitionOrderDoesNotDetermineConsumerCompletionOrder)
+{
+  auto targetPool = MakeTwoSlotPool(52);
+  ASSERT_TRUE(targetPool);
+  std::optional<VulkanGuiCompletedTargetLease> first;
+  VulkanGuiFrameTransaction firstTransaction;
+  ASSERT_TRUE(ProducePoolSlot(*targetPool, first, firstTransaction));
+  std::optional<VulkanGuiCompletedTargetLease> second;
+  VulkanGuiFrameTransaction secondTransaction;
+  ASSERT_TRUE(ProducePoolSlot(*targetPool, second, secondTransaction));
+  ASSERT_TRUE(first && second);
+
+  VulkanCompletionToken secondToken;
+  state->command.counter = completion->LastAllocatedValue();
+  ASSERT_EQ(completion->IssueMarker(secondToken), VulkanCompletionIssueStatus::SUCCESS);
+  ASSERT_EQ(targetPool->MarkConsumerPending(*second, secondToken), VulkanGuiTargetPoolStatus::ACQUIRED);
+  VulkanCompletionToken firstToken;
+  state->command.counter = completion->LastAllocatedValue();
+  ASSERT_EQ(completion->IssueMarker(firstToken), VulkanCompletionIssueStatus::SUCCESS);
+  ASSERT_EQ(targetPool->MarkConsumerPending(*first, firstToken), VulkanGuiTargetPoolStatus::ACQUIRED);
+
+  state->command.counter = secondToken.timelineValue;
+  ASSERT_EQ(targetPool->Poll(), VulkanGuiTargetPoolStatus::ACQUIRED);
+  EXPECT_EQ(targetPool->State(0), VulkanGuiTargetSlotState::CONSUMER_PENDING);
+  EXPECT_EQ(targetPool->State(1), VulkanGuiTargetSlotState::FREE);
+  EXPECT_EQ(targetPool->AcquireForGui(*frame), VulkanGuiTargetPoolStatus::ACQUIRED);
+}
+
+TEST_F(VulkanGuiOffscreenDrawTest, ReusedSlotRejectsStaleLifecycleObjects)
+{
+  auto targetPool = MakeTwoSlotPool(53);
+  ASSERT_TRUE(targetPool);
+  std::optional<VulkanGuiCompletedTargetLease> oldLease;
+  VulkanGuiFrameTransaction oldTransaction;
+  ASSERT_TRUE(ProducePoolSlot(*targetPool, oldLease, oldTransaction));
+  const auto oldIdentity = oldLease->Identity();
+  ASSERT_EQ(targetPool->ReleaseUnconsumed(*oldLease), VulkanGuiTargetPoolStatus::ACQUIRED);
+  EXPECT_EQ(targetPool->ReleaseUnconsumed(*oldLease), VulkanGuiTargetPoolStatus::INVALID_LEASE);
+
+  std::optional<VulkanGuiCompletedTargetLease> newLease;
+  VulkanGuiFrameTransaction newTransaction;
+  ASSERT_TRUE(ProducePoolSlot(*targetPool, newLease, newTransaction));
+  EXPECT_NE(newLease->Identity().slotGeneration, oldIdentity.slotGeneration);
+  std::optional<VulkanGuiCompletedTargetLease> staleResult;
+  EXPECT_EQ(targetPool->CompleteGuiFrame(*frame, oldTransaction, staleResult),
+            VulkanGuiTargetPoolStatus::INVALID_LEASE);
+  EXPECT_EQ(targetPool->MarkConsumerPending(*oldLease, VulkanCompletionToken{}),
+            VulkanGuiTargetPoolStatus::INVALID_LEASE);
+  EXPECT_TRUE(newLease->IsValid());
+  EXPECT_EQ(targetPool->ReleaseUnconsumed(*newLease), VulkanGuiTargetPoolStatus::ACQUIRED);
+}
+
+TEST_F(VulkanGuiOffscreenDrawTest, ConsumerCompletionTokenProvenanceIsExact)
+{
+  auto targetPool = MakeTwoSlotPool(54);
+  ASSERT_TRUE(targetPool);
+  std::optional<VulkanGuiCompletedTargetLease> lease;
+  VulkanGuiFrameTransaction transaction;
+  ASSERT_TRUE(ProducePoolSlot(*targetPool, lease, transaction));
+  state->command.counter = completion->LastAllocatedValue();
+  VulkanCompletionToken valid;
+  ASSERT_EQ(completion->IssueMarker(valid), VulkanCompletionIssueStatus::SUCCESS);
+  auto wrongSemaphore = valid;
+  wrongSemaphore.semaphore = reinterpret_cast<VkSemaphore>(0x999);
+  EXPECT_EQ(targetPool->MarkConsumerPending(*lease, wrongSemaphore), VulkanGuiTargetPoolStatus::INVALID_LEASE);
+  auto wrongQueue = valid;
+  wrongQueue.queue = {99, 0};
+  EXPECT_EQ(targetPool->MarkConsumerPending(*lease, wrongQueue), VulkanGuiTargetPoolStatus::INVALID_LEASE);
+  auto wrongExecution = valid;
+  wrongExecution.executionContext = {};
+  EXPECT_EQ(targetPool->MarkConsumerPending(*lease, wrongExecution), VulkanGuiTargetPoolStatus::INVALID_LEASE);
+  auto invalidValue = valid;
+  invalidValue.timelineValue = 0;
+  EXPECT_EQ(targetPool->MarkConsumerPending(*lease, invalidValue), VulkanGuiTargetPoolStatus::INVALID_LEASE);
+  EXPECT_EQ(targetPool->MarkConsumerPending(*lease, valid), VulkanGuiTargetPoolStatus::ACQUIRED);
+  EXPECT_EQ(targetPool->State(0), VulkanGuiTargetSlotState::CONSUMER_PENDING);
+}
+
+TEST_F(VulkanGuiOffscreenDrawTest, CompletionQueryFailureContainsOnlyAffectedSlot)
+{
+  auto targetPool = MakeTwoSlotPool(55);
+  ASSERT_TRUE(targetPool);
+  std::optional<VulkanGuiCompletedTargetLease> first;
+  VulkanGuiFrameTransaction firstTransaction;
+  ASSERT_TRUE(ProducePoolSlot(*targetPool, first, firstTransaction));
+  VulkanCompletionToken firstToken;
+  state->command.counter = completion->LastAllocatedValue();
+  ASSERT_EQ(completion->IssueMarker(firstToken), VulkanCompletionIssueStatus::SUCCESS);
+  ASSERT_EQ(targetPool->MarkConsumerPending(*first, firstToken), VulkanGuiTargetPoolStatus::ACQUIRED);
+  state->command.counterResult = VK_ERROR_DEVICE_LOST;
+  EXPECT_EQ(targetPool->Poll(), VulkanGuiTargetPoolStatus::ACQUIRED);
+  EXPECT_EQ(targetPool->State(0), VulkanGuiTargetSlotState::CONTAINED);
+  state->command.counterResult = VK_SUCCESS;
+  EXPECT_EQ(targetPool->AcquireForGui(*frame), VulkanGuiTargetPoolStatus::ACQUIRED);
+  EXPECT_EQ(targetPool->State(1), VulkanGuiTargetSlotState::GUI_OWNED);
+}
+
+TEST_F(VulkanGuiOffscreenDrawTest, DeviceLossContainsAffectedSlot)
+{
+  auto targetPool = MakeTwoSlotPool(56);
+  ASSERT_TRUE(targetPool);
+  std::optional<VulkanGuiCompletedTargetLease> lease;
+  VulkanGuiFrameTransaction transaction;
+  ASSERT_TRUE(ProducePoolSlot(*targetPool, lease, transaction));
+  VulkanCompletionToken token;
+  state->command.counter = completion->LastAllocatedValue();
+  ASSERT_EQ(completion->IssueMarker(token), VulkanCompletionIssueStatus::SUCCESS);
+  ASSERT_EQ(targetPool->MarkConsumerPending(*lease, token), VulkanGuiTargetPoolStatus::ACQUIRED);
+  state->command.counterResult = VK_ERROR_DEVICE_LOST;
+  ASSERT_EQ(targetPool->Poll(), VulkanGuiTargetPoolStatus::ACQUIRED);
+  EXPECT_EQ(targetPool->State(0), VulkanGuiTargetSlotState::CONTAINED);
+  state->command.counterResult = VK_SUCCESS;
+  EXPECT_EQ(targetPool->Poll(), VulkanGuiTargetPoolStatus::ACQUIRED);
+  EXPECT_EQ(targetPool->State(0), VulkanGuiTargetSlotState::CONTAINED);
+}
+
+TEST_F(VulkanGuiOffscreenDrawTest, AbandonedLeaseCannotReturnTargetToProducer)
+{
+  auto targetPool = MakeTwoSlotPool(57);
+  ASSERT_TRUE(targetPool);
+  std::optional<VulkanGuiCompletedTargetLease> lease;
+  VulkanGuiFrameTransaction transaction;
+  ASSERT_TRUE(ProducePoolSlot(*targetPool, lease, transaction));
+  lease.reset();
+  EXPECT_EQ(targetPool->State(0), VulkanGuiTargetSlotState::CONTAINED);
+  EXPECT_EQ(targetPool->AcquireForGui(*frame), VulkanGuiTargetPoolStatus::ACQUIRED);
+  EXPECT_EQ(targetPool->State(0), VulkanGuiTargetSlotState::CONTAINED);
+  EXPECT_EQ(targetPool->State(1), VulkanGuiTargetSlotState::GUI_OWNED);
+}
+
+TEST_F(VulkanGuiOffscreenDrawTest, ReplacementPoolRejectsOldPoolProvenance)
+{
+  auto poolA = MakeTwoSlotPool(58);
+  ASSERT_TRUE(poolA);
+  std::optional<VulkanGuiCompletedTargetLease> oldLease;
+  VulkanGuiFrameTransaction oldTransaction;
+  ASSERT_TRUE(ProducePoolSlot(*poolA, oldLease, oldTransaction));
+  auto poolB = MakeTwoSlotPool(59);
+  ASSERT_TRUE(poolB);
+  EXPECT_EQ(poolB->ReleaseUnconsumed(*oldLease), VulkanGuiTargetPoolStatus::INVALID_LEASE);
+  EXPECT_EQ(poolB->MarkConsumerPending(*oldLease, VulkanCompletionToken{}), VulkanGuiTargetPoolStatus::INVALID_LEASE);
+  EXPECT_EQ(poolB->AcquireForGui(*frame), VulkanGuiTargetPoolStatus::ACQUIRED);
+}
+
 
 namespace
 {

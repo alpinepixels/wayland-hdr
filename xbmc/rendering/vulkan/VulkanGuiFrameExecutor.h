@@ -64,6 +64,7 @@ public:
   [[nodiscard]] VulkanGuiFrameStatus EndFrame(VulkanGuiFrameTransaction&) noexcept;
   [[nodiscard]] VulkanGuiOffscreenPollStatus Poll(const VulkanGuiFrameTransaction&) noexcept;
   [[nodiscard]] std::optional<VulkanCompletedDrawTarget> TakeCompletedTarget() noexcept;
+  [[nodiscard]] bool InstallTarget(std::unique_ptr<VulkanOffscreenTarget>&) noexcept;
 
 private:
   void Contain() noexcept;

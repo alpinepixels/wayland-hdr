@@ -13,6 +13,7 @@ set(SOURCES VulkanLifetime.cpp
             VulkanGuiLiveTextureAssociation.cpp
             VulkanGuiDrawRecorder.cpp
             VulkanGuiFrameExecutor.cpp
+            VulkanGuiTargetPool.cpp
             VulkanGuiConsumer.cpp
             VulkanGuiTextureResolver.cpp
             VulkanGuiGeometryBuffer.cpp
@@ -40,6 +41,7 @@ set(HEADERS VulkanDevice.h
             VulkanGuiLiveTextureAssociation.h
             VulkanGuiDrawRecorder.h
             VulkanGuiFrameExecutor.h
+            VulkanGuiTargetPool.h
             VulkanGuiConsumer.h
             VulkanGuiTextureResolver.h
             VulkanGuiGeometryBuffer.h

@@ -88,6 +88,7 @@ public:
   }
 
 private:
+  friend class VulkanGuiTargetPool;
   friend class VulkanOffscreenTarget;
   friend class VulkanOffscreenDraw;
   friend class VulkanGuiTextureUpload;

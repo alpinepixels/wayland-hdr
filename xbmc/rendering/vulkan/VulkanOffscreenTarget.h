@@ -86,6 +86,7 @@ public:
       const VulkanOffscreenTransaction& transaction) noexcept;
 
 private:
+  friend class VulkanGuiTargetPool;
   friend class VulkanOffscreenDraw;
   friend class VulkanGuiOffscreenDraw;
   friend class VulkanGuiFrameExecutor;
