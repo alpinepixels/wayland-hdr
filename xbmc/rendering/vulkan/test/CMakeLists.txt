@@ -13,11 +13,14 @@ if(CORE_SYSTEM_NAME STREQUAL linux)
   list(APPEND SOURCES TestVulkanOffscreenDraw.cpp)
   list(APPEND SOURCES TestVulkanGuiTextureUpload.cpp)
   list(APPEND SOURCES TestVulkanGraphicsPipeline.cpp)
-  list(APPEND SOURCES TestVulkanGuiGeometryBuffer.cpp TestVulkanGuiPipelineSet.cpp TestVulkanGuiOffscreenDraw.cpp)
+  list(APPEND SOURCES TestVulkanGuiGeometryBuffer.cpp TestVulkanGuiPipelineSet.cpp
+       TestVulkanGuiOffscreenDraw.cpp TestVulkanGuiTextureSourceSnapshot.cpp
+       TestVulkanGuiTextureResolver.cpp)
   list(APPEND SOURCES TestVulkanLibplaceboBackend.cpp)
 endif()
 
 core_add_test_library(rendering_vulkan_test)
+target_include_directories(rendering_vulkan_test PRIVATE ${FFMPEG_INCLUDE_DIRS})
 
 if(CORE_SYSTEM_NAME STREQUAL linux AND ENABLE_STATIC_LIBS)
   find_library(WAYLAND_CLIENT_LIBRARY NAMES wayland-client REQUIRED)

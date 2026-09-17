@@ -3,6 +3,7 @@
 #include "rendering/vulkan/VulkanGuiTextureUpload.h"
 #include "rendering/vulkan/VulkanQualificationShaders.h"
 
+#include <algorithm>
 #include <array>
 #include <cstring>
 #include <memory>
@@ -125,7 +126,7 @@ protected:
     pool = std::make_unique<VulkanCommandPool>(Device, *queues, Identity(), VulkanQueueCoordinate{3,0}, 3, CommandApi()); ASSERT_EQ(pool->Initialize(), VulkanCommandPoolCreateStatus::SUCCESS);
     completion = std::make_unique<VulkanCompletionAuthority>(Device, *queues, Identity(), VulkanQueueCoordinate{3,0}, UINT64_MAX, CompletionApi()); ASSERT_EQ(completion->Initialize(), VulkanCompletionCreateStatus::SUCCESS);
     samplers = std::make_unique<VulkanGuiSamplerBank>(Device, Identity(), SamplerApi()); ASSERT_EQ(samplers->Initialize(), VulkanGuiSamplerBankStatus::SUCCESS);
-    descriptors = std::make_unique<VulkanGuiDescriptorPool>(Device, Identity(), 2, DescriptorApi()); ASSERT_EQ(descriptors->Initialize(), VulkanGuiDescriptorPoolStatus::SUCCESS);
+    descriptors = std::make_unique<VulkanGuiDescriptorPool>(Device, Identity(), 8, DescriptorApi()); ASSERT_EQ(descriptors->Initialize(), VulkanGuiDescriptorPoolStatus::SUCCESS);
     binding = MakeBinding(VulkanGuiSamplingPolicy::LINEAR_CLAMP);
     nearestBinding = MakeBinding(VulkanGuiSamplingPolicy::NEAREST_CLAMP);
     ASSERT_TRUE(binding && nearestBinding);
@@ -385,3 +386,105 @@ TEST_F(VulkanGuiOffscreenDrawTest, ContainmentRetainsSuppliedBindingLease)
   EXPECT_EQ(draw->State(), VulkanGuiOffscreenDrawState::CONTAINED);
   EXPECT_EQ(state->descriptorFrees, 0);
 }
+
+/* G4D.1 snapshot and resolver tests live in focused suites. */
+/*
+TEST_F(VulkanGuiOffscreenDrawTest, SourceSnapshotCapturesIndependentRGBAAndPolicy)
+{
+  TestTexture texture;
+  const std::array<uint8_t, 16> pixels{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+  texture.SetPixels(pixels.data());
+  texture.SetScalingMethod(TEXTURE_SCALING::NEAREST);
+  const auto captured = CaptureVulkanGuiTextureSourceSnapshot(texture);
+  ASSERT_EQ(captured.status, VulkanGuiTextureSourceSnapshotStatus::SUCCESS);
+  ASSERT_TRUE(captured.snapshot.IsValid());
+  EXPECT_NE(captured.snapshot.Identity(), 0U);
+  EXPECT_EQ(captured.snapshot.Extent().width, 2U);
+  EXPECT_EQ(captured.snapshot.Extent().height, 2U);
+  EXPECT_EQ(captured.snapshot.SamplingPolicy(), VulkanGuiSamplingPolicy::NEAREST_CLAMP);
+  EXPECT_TRUE(std::equal(pixels.begin(), pixels.end(), captured.snapshot.Pixels().begin()));
+
+  const std::array<uint8_t, 16> replacement{};
+  texture.SetPixels(replacement.data());
+  EXPECT_TRUE(std::equal(pixels.begin(), pixels.end(), captured.snapshot.Pixels().begin()));
+}
+*/
+
+/*
+TEST_F(VulkanGuiOffscreenDrawTest, SourceSnapshotsWithIdenticalBytesRemainDistinct)
+{
+  TestTexture first;
+  const std::array<uint8_t, 16> pixels{};
+  first.SetPixels(pixels.data());
+  const auto one = CaptureVulkanGuiTextureSourceSnapshot(first);
+  const auto two = CaptureVulkanGuiTextureSourceSnapshot(first);
+  ASSERT_EQ(one.status, VulkanGuiTextureSourceSnapshotStatus::SUCCESS);
+  ASSERT_EQ(two.status, VulkanGuiTextureSourceSnapshotStatus::SUCCESS);
+  EXPECT_NE(one.snapshot.Identity(), two.snapshot.Identity());
+}
+*/
+
+/*
+TEST_F(VulkanGuiOffscreenDrawTest, ResolverMissPendingReuseReadyHitAndLeaseRetention)
+{
+  TestTexture texture;
+  const std::array<uint8_t, 16> pixels{};
+  texture.SetPixels(pixels.data());
+  const auto captured = CaptureVulkanGuiTextureSourceSnapshot(texture);
+  ASSERT_EQ(captured.status, VulkanGuiTextureSourceSnapshotStatus::SUCCESS);
+  VulkanGuiTextureResolver resolver(Identity(), reinterpret_cast<VkPhysicalDevice>(0x11), Device, *pool,
+                                   *completion, *samplers, *descriptors, UploadApi());
+  state->command.counter = completion->LastAllocatedValue();
+  auto first = resolver.Resolve(captured.snapshot);
+  EXPECT_EQ(first.status, VulkanGuiTextureResolveStatus::PENDING);
+  auto repeat = resolver.Resolve(captured.snapshot);
+  EXPECT_EQ(repeat.status, VulkanGuiTextureResolveStatus::PENDING);
+  EXPECT_EQ(resolver.EntryCount(), 1U);
+  state->command.counter = completion->LastAllocatedValue();
+  EXPECT_EQ(resolver.Poll(), VulkanGuiTextureResolverPollStatus::PENDING);
+  VulkanGuiTextureResolverPollStatus pollStatus{};
+  for (int i = 0; i < 4; ++i)
+  {
+    state->command.counter = completion->LastAllocatedValue();
+    pollStatus = resolver.Poll();
+    if (pollStatus == VulkanGuiTextureResolverPollStatus::READY)
+      break;
+  }
+  EXPECT_EQ(pollStatus, VulkanGuiTextureResolverPollStatus::READY);
+  auto ready = resolver.Resolve(captured.snapshot);
+  ASSERT_EQ(ready.status, VulkanGuiTextureResolveStatus::READY);
+  ASSERT_TRUE(ready.lease.IsValid());
+  auto second = resolver.Resolve(captured.snapshot);
+  EXPECT_EQ(second.status, VulkanGuiTextureResolveStatus::READY);
+  EXPECT_EQ(ready.lease.DescriptorSet(), second.lease.DescriptorSet());
+}
+*/
+
+/*
+TEST_F(VulkanGuiOffscreenDrawTest, RetireReadySourceLeavesOutstandingLeaseValid)
+{
+  TestTexture texture;
+  const std::array<uint8_t, 16> pixels{};
+  texture.SetPixels(pixels.data());
+  const auto captured = CaptureVulkanGuiTextureSourceSnapshot(texture);
+  ASSERT_EQ(captured.status, VulkanGuiTextureSourceSnapshotStatus::SUCCESS);
+  VulkanGuiTextureResolver resolver(Identity(), reinterpret_cast<VkPhysicalDevice>(0x11), Device, *pool,
+                                   *completion, *samplers, *descriptors, UploadApi());
+  state->command.counter = completion->LastAllocatedValue();
+  ASSERT_EQ(resolver.Resolve(captured.snapshot).status, VulkanGuiTextureResolveStatus::PENDING);
+  VulkanGuiTextureResolverPollStatus pollStatus{};
+  for (int i = 0; i < 4; ++i)
+  {
+    state->command.counter = completion->LastAllocatedValue();
+    pollStatus = resolver.Poll();
+    if (pollStatus == VulkanGuiTextureResolverPollStatus::READY)
+      break;
+  }
+  ASSERT_EQ(pollStatus, VulkanGuiTextureResolverPollStatus::READY);
+  auto lease = resolver.Resolve(captured.snapshot).lease;
+  ASSERT_TRUE(lease.IsValid());
+  ASSERT_TRUE(resolver.RetireSource(captured.snapshot.Identity()));
+  EXPECT_EQ(resolver.Resolve(captured.snapshot).status, VulkanGuiTextureResolveStatus::INVALID_SOURCE);
+  EXPECT_TRUE(lease.IsValid());
+}
+*/

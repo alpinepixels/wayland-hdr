@@ -69,6 +69,7 @@ public:
   uint32_t GetOriginalWidth() const { return m_originalWidth; }
   /*! \brief return the original height of the image, before scaling/cropping */
   uint32_t GetOriginalHeight() const { return m_originalHeight; }
+  XB_FMT GetFormat() const { return m_format; }
   /*! \brief return the texture swizzle */
   KD_TEX_SWIZ GetSwizzle() const { return m_textureSwizzle; }
 
