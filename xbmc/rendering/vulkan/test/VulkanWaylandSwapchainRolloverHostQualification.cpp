@@ -57,6 +57,43 @@ const char* VkResultName(const VkResult result)
   }
 }
 
+const char* ImageStateName(const VulkanWaylandImageState state)
+{
+  switch (state)
+  {
+    case VulkanWaylandImageState::FREE: return "FREE";
+    case VulkanWaylandImageState::ACQUIRED: return "ACQUIRED";
+    case VulkanWaylandImageState::SUBMITTED: return "SUBMITTED";
+    case VulkanWaylandImageState::PRESENTED: return "PRESENTED";
+  }
+  return "UNKNOWN";
+}
+
+bool WaitForQueueIdle(VulkanDevice& device, const VulkanQueueCoordinate coordinate,
+                      const char* label, VkResult& result)
+{
+  const auto queue = device.QueueAuthority().Queue(coordinate);
+  auto lock = device.QueueAuthority().Acquire(coordinate);
+  if (!queue || !lock || !lock->IsHeld())
+  {
+    result = VK_ERROR_INITIALIZATION_FAILED;
+    std::cerr << "QUEUE_IDLE_BEGIN queue_family=" << coordinate.family
+              << " queue=" << coordinate.index << " label=" << label << '\n';
+    std::cerr << "QUEUE_IDLE_RESULT VkResult=" << VkResultName(result)
+              << " label=" << label << '\n';
+    std::cerr << "QUEUE_IDLE_END label=" << label << '\n';
+    return false;
+  }
+
+  std::cerr << "QUEUE_IDLE_BEGIN queue_family=" << coordinate.family
+            << " queue=" << coordinate.index << " label=" << label << '\n';
+  result = vkQueueWaitIdle(*queue);
+  std::cerr << "QUEUE_IDLE_RESULT VkResult=" << VkResultName(result)
+            << " label=" << label << '\n';
+  std::cerr << "QUEUE_IDLE_END label=" << label << '\n';
+  return result == VK_SUCCESS;
+}
+
 VKAPI_ATTR void VKAPI_CALL TraceDestroySwapchain(VkDevice device,
                                                   VkSwapchainKHR swapchain,
                                                   const VkAllocationCallbacks* allocator)
@@ -418,10 +455,17 @@ bool PresentAndComplete(Generation& generation, WaylandSession& wayland,
 }
 } // namespace
 
-int main()
+int main(int argc, char** argv)
 {
   try
   {
+    const bool diagnosticQueueIdle =
+        std::find_if(argv + 1, argv + argc, [](const char* argument)
+                     { return std::string{argument} == "--diagnostic-queue-idle-before-destroy"; }) !=
+        argv + argc;
+    std::cerr << "ROLLOVER_TEARDOWN_MODE="
+              << (diagnosticQueueIdle ? "diagnostic_queue_idle" : "normal") << '\n';
+
     WaylandSession wayland;
     if (!wayland.Connect())
       return Blocked(wayland.failureStage, "unavailable");
@@ -559,7 +603,65 @@ int main()
                  " stale_completion_refused=yes successor_acquire=yes successor_submit=yes"
                  " successor_present=yes successor_reacquire=yes successor_retirement=yes\n";
 
+    const auto& lifecycle = *newGeneration->target.Lifecycle();
+    bool anyAcquiredImage = false;
+    bool anySubmittedImage = false;
+    for (uint32_t i = 0; i < newGeneration->target.Swapchain()->ImageCount(); ++i)
+    {
+      const auto state = lifecycle.State(i);
+      anyAcquiredImage |= state == VulkanWaylandImageState::ACQUIRED;
+      anySubmittedImage |= state == VulkanWaylandImageState::SUBMITTED;
+      std::cerr << "GEN2_IMAGE_STATE index=" << i << " state=" << ImageStateName(state)
+                << '\n';
+    }
+    std::cerr << "LAST_PRESENT_SUBMITTED="
+              << (newReceipt.nativeSubmitAttempted ? "yes" : "no")
+              << " result=" << VkResultName(newReceipt.nativeSubmitResult) << '\n';
+    std::cerr << "LAST_PRESENT_RESULT="
+              << (newReceipt.result == VulkanSdrWaylandPresentationResult::PRESENTED
+                      ? "PRESENTED"
+                      : "NOT_PRESENTED")
+              << '\n';
+    std::cerr << "LAST_PRESENTED_IMAGE=index=" << newReceipt.imageIndex
+              << " generation=" << newReceipt.imageGeneration << '\n';
+    std::cerr << "SAME_IMAGE_REACQUIRED=no\n"
+              << "APPLICATION_COMPLETION_RETIRED=yes\n"
+              << "PRESENT_RETIREMENT_OBSERVED=no\n"
+              << "ANY_ACQUIRED_IMAGE_STILL_HELD=" << (anyAcquiredImage ? "yes" : "no") << '\n'
+              << "ANY_SUBMITTED_COMMAND_STILL_PENDING=" << (anySubmittedImage ? "yes" : "no")
+              << '\n'
+              << "GEN2_CAN_DESTROY_BEFORE_QUEUE_IDLE="
+              << (newGeneration->target.CanDestroy() ? "yes" : "no") << '\n';
+
     std::cerr << "DESTROY_GEN2_BEGIN\n";
+    VkResult graphicsQueueIdleResult = VK_SUCCESS;
+    VkResult presentQueueIdleResult = VK_SUCCESS;
+    bool queueIdleSucceeded = true;
+    if (diagnosticQueueIdle)
+    {
+      const VulkanQueueCoordinate graphicsQueue{device->GraphicsFamily(), 0};
+      const VulkanQueueCoordinate presentQueue{device->PresentFamily(), 0};
+      if (graphicsQueue == presentQueue)
+      {
+        queueIdleSucceeded = WaitForQueueIdle(*device, graphicsQueue, "graphics_present",
+                                              graphicsQueueIdleResult);
+        presentQueueIdleResult = graphicsQueueIdleResult;
+      }
+      else
+      {
+        queueIdleSucceeded =
+            WaitForQueueIdle(*device, graphicsQueue, "graphics", graphicsQueueIdleResult);
+        queueIdleSucceeded =
+            WaitForQueueIdle(*device, presentQueue, "present", presentQueueIdleResult) &&
+            queueIdleSucceeded;
+      }
+      std::cerr << "QUEUE_IDLE_RESULT_SUMMARY graphics=" << VkResultName(graphicsQueueIdleResult)
+                << " present=" << VkResultName(presentQueueIdleResult) << '\n';
+    }
+    else
+    {
+      std::cerr << "QUEUE_IDLE_RESULT=not_run\n";
+    }
     std::cerr << "TEARDOWN_RELEASE_COORDINATOR gen=2\n";
     std::cerr << "TEARDOWN_RELEASE_TARGET gen=2\n";
     std::cerr << "TEARDOWN_RELEASE_LIFECYCLE gen=2\n";
@@ -573,7 +675,7 @@ int main()
     std::cerr << "TEARDOWN_RELEASE_SWAPCHAIN gen=1\n";
     oldGeneration.reset();
     std::cerr << "DESTROY_GEN1_END\n";
-    return 0;
+    return queueIdleSucceeded ? 0 : 1;
   }
   catch (const std::exception&)
   {
