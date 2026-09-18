@@ -87,6 +87,10 @@ public:
     return m_identity;
   }
   [[nodiscard]] VulkanQueueCoordinate QueueCoordinate() const noexcept { return m_queue; }
+  [[nodiscard]] VulkanQueueAuthority* QueueAuthority() const noexcept
+  {
+    return m_queueAuthority;
+  }
   [[nodiscard]] VkSemaphore Semaphore() const noexcept { return m_semaphore; }
   [[nodiscard]] uint64_t LastAllocatedValue() const noexcept { return m_lastValue; }
   [[nodiscard]] uint64_t MaxTimelineSemaphoreValueDifference() const noexcept

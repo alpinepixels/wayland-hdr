@@ -7,6 +7,7 @@ set(SOURCES BaseRenderer.cpp
             RenderCapture.cpp
             RenderFactory.cpp
             RenderFlags.cpp
+            RenderFrameHandle.cpp
             RenderManager.cpp
             WindowsColorExecution.cpp
             DebugRenderer.cpp)

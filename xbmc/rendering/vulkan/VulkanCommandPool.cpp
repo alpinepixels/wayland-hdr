@@ -137,11 +137,39 @@ VulkanCommandEndStatus VulkanCommandPool::End(
   return VulkanCommandEndStatus::SUCCESS;
 }
 
+VulkanCommandAbortStatus VulkanCommandPool::Abort(
+    const VulkanCommandRecording& recording,
+    const GraphicsExecutionContextIdentity& identity) noexcept
+{
+  if (identity != m_identity)
+    return VulkanCommandAbortStatus::INVALID_EXECUTION_DOMAIN;
+  auto* slot = Find(recording);
+  if (slot == nullptr || slot->state != VulkanCommandSlotState::RECORDING)
+    return VulkanCommandAbortStatus::INVALID_RECORDING;
+  if (m_api.resetCommandBuffer == nullptr ||
+      m_api.resetCommandBuffer(slot->commandBuffer, 0) != VK_SUCCESS)
+    return VulkanCommandAbortStatus::RESET_FAILED;
+  slot->state = VulkanCommandSlotState::FREE;
+  slot->completion = {};
+  return VulkanCommandAbortStatus::SUCCESS;
+}
+
 VulkanCommandSubmitStatus VulkanCommandPool::Submit(
     const VulkanCommandRecording& recording,
     const GraphicsExecutionContextIdentity& identity,
     VulkanCompletionAuthority& completion) noexcept
 {
+  VulkanCompletionToken ignored;
+  return Submit(recording, identity, completion, ignored);
+}
+
+VulkanCommandSubmitStatus VulkanCommandPool::Submit(
+    const VulkanCommandRecording& recording,
+    const GraphicsExecutionContextIdentity& identity,
+    VulkanCompletionAuthority& completion,
+    VulkanCompletionToken& token) noexcept
+{
+  token = {};
   if (identity != m_identity || completion.ExecutionContext() != m_identity)
     return VulkanCommandSubmitStatus::INVALID_EXECUTION_DOMAIN;
   auto* slot = Find(recording);
@@ -166,7 +194,6 @@ VulkanCommandSubmitStatus VulkanCommandPool::Submit(
   lock.reset();
   m_completionAuthority = &completion;
 
-  VulkanCompletionToken token;
   if (completion.IssueMarker(token) != VulkanCompletionIssueStatus::SUCCESS)
   {
     slot->state = VulkanCommandSlotState::SUBMITTED_EVIDENCE_UNAVAILABLE;

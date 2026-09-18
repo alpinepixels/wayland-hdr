@@ -420,11 +420,6 @@ void CRenderManager::CClockSync::Reset()
 
 unsigned int CRenderManager::m_nextCaptureId = 0;
 
-std::string RenderFrameHandle::ToString() const
-{
-  return StringUtils::Format("slot {}:{}", index, generation);
-}
-
 std::string CRenderManager::PresentationFrame::ToString() const
 {
   const std::string boundedStereoMode = stereoMode.substr(0, 32);

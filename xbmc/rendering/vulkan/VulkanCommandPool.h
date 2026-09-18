@@ -48,6 +48,14 @@ enum class VulkanCommandEndStatus
   END_FAILED,
 };
 
+enum class VulkanCommandAbortStatus
+{
+  SUCCESS,
+  INVALID_EXECUTION_DOMAIN,
+  INVALID_RECORDING,
+  RESET_FAILED,
+};
+
 enum class VulkanCommandSubmitStatus
 {
   SUCCESS,
@@ -118,15 +126,25 @@ public:
   [[nodiscard]] VulkanCommandEndStatus End(
       const VulkanCommandRecording& recording,
       const GraphicsExecutionContextIdentity& identity) noexcept;
+  [[nodiscard]] VulkanCommandAbortStatus Abort(
+      const VulkanCommandRecording& recording,
+      const GraphicsExecutionContextIdentity& identity) noexcept;
   [[nodiscard]] VulkanCommandSubmitStatus Submit(
       const VulkanCommandRecording& recording,
       const GraphicsExecutionContextIdentity& identity,
       VulkanCompletionAuthority& completion) noexcept;
+  [[nodiscard]] VulkanCommandSubmitStatus Submit(
+      const VulkanCommandRecording& recording,
+      const GraphicsExecutionContextIdentity& identity,
+      VulkanCompletionAuthority& completion,
+      VulkanCompletionToken& token) noexcept;
   [[nodiscard]] VulkanCommandPollStatus Poll(
       const VulkanCommandRecording& recording,
       const GraphicsExecutionContextIdentity& identity) noexcept;
 
   [[nodiscard]] VkCommandPool NativePool() const noexcept { return m_pool; }
+  [[nodiscard]] VulkanQueueCoordinate QueueCoordinate() const noexcept { return m_queue; }
+  [[nodiscard]] VulkanQueueAuthority* QueueAuthority() const noexcept { return m_queueAuthority; }
   [[nodiscard]] std::size_t Capacity() const noexcept { return m_slots.size(); }
   [[nodiscard]] std::size_t FreeSlots() const noexcept;
   [[nodiscard]] bool IsQuiescent() const noexcept;
