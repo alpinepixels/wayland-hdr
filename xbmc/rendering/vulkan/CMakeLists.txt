@@ -68,11 +68,13 @@ set(HEADERS VulkanDevice.h
             VulkanCompositionFrameExecutor.h
             VulkanOutputTransformContract.h
             VulkanOutputNumericalPolicy.h
+            VulkanWaylandSurfaceFacts.h
             VulkanGuiShaderSet.h)
 
 list(APPEND SOURCES VulkanCompositionPipeline.cpp)
 list(APPEND SOURCES VulkanOutputTransformContract.cpp)
 list(APPEND SOURCES VulkanOutputNumericalPolicy.cpp)
+list(APPEND SOURCES VulkanWaylandSurfaceFacts.cpp)
 list(APPEND SOURCES VulkanCompletedVideoTargetPublication.cpp)
 list(APPEND SOURCES VulkanLibplaceboProducerBundle.cpp)
 list(APPEND HEADERS VulkanCompletedVideoTarget.h VulkanCompletedVideoTargetPublication.h

@@ -24,6 +24,7 @@ if(CORE_SYSTEM_NAME STREQUAL linux)
   list(APPEND SOURCES TestVulkanCompositionFrameExecutor.cpp)
   list(APPEND SOURCES TestVulkanOutputTransformContract.cpp)
   list(APPEND SOURCES TestVulkanOutputNumericalPolicy.cpp)
+  list(APPEND SOURCES TestVulkanWaylandSurfaceFacts.cpp)
 list(APPEND SOURCES TestVulkanLibplaceboRenderTargetProvider.cpp)
 list(APPEND SOURCES TestVulkanLibplaceboRenderExecution.cpp)
   list(APPEND SOURCES TestVulkanLibplaceboProducerBundle.cpp)
@@ -53,6 +54,19 @@ if(CORE_SYSTEM_NAME STREQUAL linux AND ENABLE_STATIC_LIBS)
                         ${VULKAN_LIBRARY})
   set_target_properties(vulkan-libplacebo-host-qualification PROPERTIES FOLDER "Build Utilities/tests")
 
+
+  add_executable(vulkan-wayland-surface-host-qualification
+                 VulkanWaylandSurfaceHostQualification.cpp
+                 ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanWaylandSurfaceFacts.cpp
+                 ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanDevice.cpp
+                 ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanDeviceSelection.cpp
+                 ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanInstance.cpp
+                 ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanQueueAuthority.cpp
+                 ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanQueueSelection.cpp)
+  target_include_directories(vulkan-wayland-surface-host-qualification PRIVATE ${CMAKE_SOURCE_DIR}/xbmc)
+  target_link_libraries(vulkan-wayland-surface-host-qualification PRIVATE
+                        ${WAYLAND_CLIENT_LIBRARY} ${VULKAN_LIBRARY})
+  set_target_properties(vulkan-wayland-surface-host-qualification PROPERTIES FOLDER "Build Utilities/tests")
 
   add_executable(vulkan-offscreen-host-qualification
                  VulkanOffscreenHostQualification.cpp
