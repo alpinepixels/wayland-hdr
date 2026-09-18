@@ -1,0 +1,151 @@
+/* Copyright (C) 2026 Team Kodi. SPDX-License-Identifier: GPL-2.0-or-later */
+#pragma once
+
+#include "VulkanLibplaceboBackend.h"
+#include "VulkanLibplaceboRenderTargetProvider.h"
+#include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboCompletion.h"
+#include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboFrameImporter.h"
+#include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboIsolatedTargetPool.h"
+#include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.h"
+#include "cores/VideoPlayer/VideoRenderers/LibPlacebo/VulkanLibplaceboCompletionProvider.h"
+#include "cores/VideoPlayer/VideoRenderers/LibPlacebo/VulkanLibplaceboRenderExecution.h"
+#include "cores/VideoPlayer/DVDCodecs/Video/VideoFrameIdentity.h"
+#include "cores/VideoPlayer/VideoColorPolicy.h"
+#include "rendering/vulkan/VulkanCompletedVideoTargetPublication.h"
+
+#include <memory>
+#include <optional>
+#include <string>
+
+namespace KODI::RENDERING::VULKAN
+{
+struct VulkanLibplaceboProducerBundleRequest
+{
+  VulkanDevice* device{};
+  uint32_t completionCapacity{8};
+  uint32_t targetPoolCapacity{2};
+  KODI::VIDEO::LIBPLACEBO::LibplaceboRendererApi rendererApi{};
+  VulkanLibplaceboApi backendApi{};
+  VulkanCompletionApi completionApi{};
+  KODI::VIDEO::LIBPLACEBO::VulkanLibplaceboCompletionApi completionProviderApi{};
+  VulkanLibplaceboRenderTargetApi targetApi{};
+  KODI::VIDEO::LIBPLACEBO::VulkanLibplaceboRenderExecutionNativeApi executionApi{};
+};
+
+enum class VulkanLibplaceboProducerBundleStatus
+{
+  SUCCESS,
+  INVALID_DEVICE,
+  BACKEND_FAILED,
+  COMPLETION_FAILED,
+  TARGET_FAILED,
+  EXECUTION_FAILED,
+  CORE_FAILED,
+};
+
+class VulkanLibplaceboProducerBundle;
+
+struct VulkanLibplaceboProducerBundleResult
+{
+  VulkanLibplaceboProducerBundleStatus status{
+      VulkanLibplaceboProducerBundleStatus::INVALID_DEVICE};
+  std::unique_ptr<VulkanLibplaceboProducerBundle> bundle;
+  std::string diagnostic;
+
+  [[nodiscard]] bool Succeeded() const noexcept
+  {
+    return status == VulkanLibplaceboProducerBundleStatus::SUCCESS && bundle != nullptr;
+  }
+};
+
+class VulkanLibplaceboProducerBundle final
+{
+public:
+  VulkanLibplaceboProducerBundle(const VulkanLibplaceboProducerBundle&) = delete;
+  VulkanLibplaceboProducerBundle& operator=(const VulkanLibplaceboProducerBundle&) = delete;
+
+  [[nodiscard]] static VulkanLibplaceboProducerBundleResult Create(
+      const VulkanLibplaceboProducerBundleRequest& request);
+
+  [[nodiscard]] VulkanLibplaceboBackend& Backend() noexcept { return *m_backend; }
+  [[nodiscard]] CVulkanLibplaceboRenderTargetProvider& TargetRealizer() noexcept
+  {
+    return *m_targetRealizer;
+  }
+  [[nodiscard]] KODI::VIDEO::LIBPLACEBO::VulkanLibplaceboCompletionProvider& CompletionProvider()
+  {
+    return *m_completionProvider;
+  }
+  [[nodiscard]] KODI::VIDEO::LIBPLACEBO::CLibplaceboRenderCore& Core() noexcept { return *m_core; }
+  [[nodiscard]] KODI::VIDEO::LIBPLACEBO::CLibplaceboRenderExecutor& Executor() noexcept
+  {
+    return *m_executor;
+  }
+  [[nodiscard]] KODI::VIDEO::LIBPLACEBO::CLibplaceboRendererSlots& Slots() noexcept
+  {
+    return *m_slots;
+  }
+  [[nodiscard]] KODI::VIDEO::LIBPLACEBO::CLibplaceboIsolatedTargetPool& TargetPool() noexcept
+  {
+    return *m_targetPool;
+  }
+  [[nodiscard]] VulkanCompletedVideoTargetPublication& Publication() noexcept
+  {
+    return m_publication;
+  }
+  [[nodiscard]] const KODI::VIDEO::LIBPLACEBO::LibplaceboExecutionDomain& ExecutionDomain() const
+      noexcept
+  {
+    return m_executionDomain;
+  }
+  [[nodiscard]] constexpr KODI::VIDEO::VideoRenderTargetColorState::TargetMode ColorMode() const
+      noexcept
+  {
+    return KODI::VIDEO::VideoRenderTargetColorState::TargetMode::LINEAR_COMPOSITION_OUTPUT;
+  }
+
+  [[nodiscard]] bool PrepareTarget(
+      const KODI::VIDEO::LIBPLACEBO::RendererSlotHandle& slot,
+      const ::VideoPictureIdentity& source,
+      KODI::VIDEO::LIBPLACEBO::RendererFieldRealizationIdentity field,
+      const KODI::VIDEO::LIBPLACEBO::RendererWorkIdentity& work,
+      uint32_t width,
+      uint32_t height);
+
+  [[nodiscard]] KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult ExecuteProduction(
+      const VideoPicture& picture,
+      const KODI::VIDEO::QualifiedVideoExecution& execution,
+      KODI::VIDEO::LIBPLACEBO::RendererFieldRealizationIdentity field,
+      const KODI::VIDEO::VideoColorRenderRequest& color,
+      KODI::VIDEO::LIBPLACEBO::ILibplaceboFrameImporter& importer,
+      uint32_t width,
+      uint32_t height);
+
+  [[nodiscard]] KODI::VIDEO::LIBPLACEBO::LibplaceboRenderTargetResource* Target() const noexcept;
+
+  [[nodiscard]] KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileResult Reconcile(
+      const ::VideoPictureIdentity& currentSource,
+      const KODI::VIDEO::GuiCompositionColorDomain& color,
+      bool referenceWhiteIsSdr = true,
+      bool alphaOpaque = true);
+
+private:
+  VulkanLibplaceboProducerBundle() = default;
+
+  std::unique_ptr<VulkanLibplaceboBackend> m_backend;
+  std::unique_ptr<CVulkanLibplaceboRenderTargetProvider> m_targetRealizer;
+  std::unique_ptr<KODI::VIDEO::LIBPLACEBO::VulkanLibplaceboCompletionProvider>
+      m_completionProvider;
+  std::unique_ptr<KODI::VIDEO::LIBPLACEBO::CLibplaceboIsolatedTargetPool> m_targetPool;
+  std::unique_ptr<KODI::VIDEO::LIBPLACEBO::CLibplaceboRendererSlots> m_slots;
+  std::unique_ptr<KODI::VIDEO::LIBPLACEBO::CVulkanLibplaceboRenderExecution> m_execution;
+  std::unique_ptr<KODI::VIDEO::LIBPLACEBO::CLibplaceboRenderCore> m_core;
+  std::unique_ptr<KODI::VIDEO::LIBPLACEBO::CLibplaceboRenderExecutor> m_executor;
+  std::optional<KODI::VIDEO::LIBPLACEBO::RendererWorkIdentity> m_work;
+  std::optional<::VideoPictureIdentity> m_source;
+  std::optional<KODI::VIDEO::LIBPLACEBO::IsolatedTargetReservation> m_targetReservation;
+  KODI::VIDEO::LIBPLACEBO::LibplaceboExecutionDomain m_executionDomain;
+  VulkanCompletedVideoTargetPublication m_publication;
+  VulkanLibplaceboProducerBundleRequest m_request;
+};
+} // namespace KODI::RENDERING::VULKAN

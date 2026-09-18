@@ -1,0 +1,99 @@
+#pragma once
+
+#include "cores/VideoPlayer/DVDCodecs/Video/VideoFrameIdentity.h"
+#include "cores/VideoPlayer/GuiCompositionColorDomain.h"
+#include "rendering/GraphicsExecutionContext.h"
+#include "rendering/vulkan/VulkanCompletionAuthority.h"
+
+#include <cstdint>
+
+namespace KODI::RENDERING::VULKAN
+{
+/*! Immutable producer result exposed to a future Vulkan compositor. */
+struct VulkanCompletedVideoTarget
+{
+  VideoPictureIdentity source;
+  GraphicsExecutionContextIdentity executionContext;
+  VkImage image{};
+  VkImageView consumerImageView{};
+  VkFormat format{VK_FORMAT_UNDEFINED};
+  VkExtent2D extent{};
+  VkImageLayout consumerLayout{VK_IMAGE_LAYOUT_UNDEFINED};
+  uint64_t targetGeneration{};
+  uint64_t imageGeneration{};
+  VkImageUsageFlags usage{};
+  KODI::VIDEO::GuiCompositionColorDomain color;
+  bool referenceWhiteIsSdr{false};
+  bool alphaOpaque{false};
+  VulkanCompletionToken producerCompletion;
+
+  [[nodiscard]] bool IsStructurallyValid() const noexcept
+  {
+    return source.IsPresentationAdmissible() && executionContext.IsValid() &&
+           producerCompletion.IsValid() && producerCompletion.executionContext == executionContext &&
+           image != VK_NULL_HANDLE && consumerImageView != VK_NULL_HANDLE &&
+           format != VK_FORMAT_UNDEFINED && extent.width != 0 && extent.height != 0 &&
+           (usage & VK_IMAGE_USAGE_SAMPLED_BIT) != 0 &&
+           consumerLayout != VK_IMAGE_LAYOUT_UNDEFINED && targetGeneration != 0 &&
+           imageGeneration != 0 && color.model == KODI::VIDEO::GuiColorModel::RGB &&
+           (color.primaries == KODI::VIDEO::GuiColorPrimaries::BT709 ||
+            color.primaries == KODI::VIDEO::GuiColorPrimaries::BT2020) &&
+           color.transfer == KODI::VIDEO::GuiColorTransfer::LINEAR &&
+           color.qualification == KODI::VIDEO::GuiColorDomainQualification::QUALIFIED &&
+           referenceWhiteIsSdr && alphaOpaque;
+  }
+
+  [[nodiscard]] bool IsCurrentFor(const GraphicsExecutionContextIdentity& context,
+                                  const VideoPictureIdentity& currentSource,
+                                  uint64_t currentTargetGeneration,
+                                  uint64_t currentImageGeneration) const noexcept
+  {
+    return IsStructurallyValid() && executionContext == context && source.epoch == currentSource.epoch &&
+           source.sequence == currentSource.sequence &&
+           source.timelineGeneration == currentSource.timelineGeneration &&
+           targetGeneration == currentTargetGeneration && imageGeneration == currentImageGeneration;
+  }
+};
+
+/*! Narrow consumer-facing view; ownership and libplacebo-private state stay hidden. */
+struct VulkanCompletedVideoTargetView
+{
+  VkImage image{};
+  VkImageView imageView{};
+  VkFormat format{VK_FORMAT_UNDEFINED};
+  VkExtent2D extent{};
+  VkImageLayout layout{VK_IMAGE_LAYOUT_UNDEFINED};
+  GraphicsExecutionContextIdentity executionContext;
+  VideoPictureIdentity source;
+  uint64_t targetGeneration{};
+  uint64_t imageGeneration{};
+  VkImageUsageFlags usage{};
+  KODI::VIDEO::GuiCompositionColorDomain color;
+  bool referenceWhiteIsSdr{false};
+  bool alphaOpaque{false};
+
+  [[nodiscard]] bool IsStructurallyValid() const noexcept
+  {
+    return executionContext.IsValid() && image != VK_NULL_HANDLE && imageView != VK_NULL_HANDLE &&
+           format != VK_FORMAT_UNDEFINED && extent.width != 0 && extent.height != 0 &&
+           (usage & VK_IMAGE_USAGE_SAMPLED_BIT) != 0 &&
+           layout != VK_IMAGE_LAYOUT_UNDEFINED && source.IsPresentationAdmissible() &&
+           targetGeneration != 0 && imageGeneration != 0 &&
+           color.model == KODI::VIDEO::GuiColorModel::RGB &&
+           (color.primaries == KODI::VIDEO::GuiColorPrimaries::BT709 ||
+            color.primaries == KODI::VIDEO::GuiColorPrimaries::BT2020) &&
+           color.transfer == KODI::VIDEO::GuiColorTransfer::LINEAR &&
+           color.qualification == KODI::VIDEO::GuiColorDomainQualification::QUALIFIED &&
+           referenceWhiteIsSdr && alphaOpaque;
+  }
+};
+
+[[nodiscard]] inline VulkanCompletedVideoTargetView MakeVulkanCompletedVideoTargetView(
+    const VulkanCompletedVideoTarget& target) noexcept
+{
+  return {target.image, target.consumerImageView, target.format, target.extent,
+          target.consumerLayout, target.executionContext, target.source, target.targetGeneration,
+          target.imageGeneration, target.usage, target.color, target.referenceWhiteIsSdr,
+          target.alphaOpaque};
+}
+} // namespace KODI::RENDERING::VULKAN

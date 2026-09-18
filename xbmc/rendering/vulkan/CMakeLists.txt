@@ -61,6 +61,11 @@ set(HEADERS VulkanDevice.h
             VulkanGuiWorkingTargetContract.h
             VulkanGuiShaderSet.h)
 
+list(APPEND SOURCES VulkanCompletedVideoTargetPublication.cpp)
+list(APPEND SOURCES VulkanLibplaceboProducerBundle.cpp)
+list(APPEND HEADERS VulkanCompletedVideoTarget.h VulkanCompletedVideoTargetPublication.h
+                    VulkanLibplaceboProducerBundle.h)
+
 core_add_library(rendering_vulkan)
 
 if(CORE_SYSTEM_NAME STREQUAL linux)
