@@ -262,3 +262,86 @@ TEST(VulkanOutputNumericalPolicyTest, ExistingPqAndHlgContractsRemainUnchanged)
             VulkanOutputTransferStatus::UNSUPPORTED_TRANSFER);
   EXPECT_TRUE(EvaluateVulkanOutputTransferReference(Contract(), 1.0F).IsValid());
 }
+
+TEST(VulkanOutputNumericalPolicyTest, RgbOutputRangeFullIsIdentityAtBothDepths)
+{
+  for (const auto depth : {uint8_t{8}, uint8_t{10}})
+  {
+    for (const double value : {0.0, 0.5, 1.0})
+    {
+      const auto result = EvaluateVulkanRgbOutputRangeReference(
+          value, OutputColorRange::FULL, depth);
+      ASSERT_TRUE(result.IsValid());
+      EXPECT_DOUBLE_EQ(result.value, value);
+    }
+  }
+}
+
+TEST(VulkanOutputNumericalPolicyTest, RgbOutputRangeLimitedEightBitUsesExactCodeDomain)
+{
+  const auto black = EvaluateVulkanRgbOutputRangeReference(0.0, OutputColorRange::LIMITED, 8);
+  const auto middle = EvaluateVulkanRgbOutputRangeReference(0.5, OutputColorRange::LIMITED, 8);
+  const auto white = EvaluateVulkanRgbOutputRangeReference(1.0, OutputColorRange::LIMITED, 8);
+  ASSERT_TRUE(black.IsValid());
+  ASSERT_TRUE(middle.IsValid());
+  ASSERT_TRUE(white.IsValid());
+  EXPECT_DOUBLE_EQ(black.value, 16.0 / 255.0);
+  EXPECT_DOUBLE_EQ(middle.value, 16.0 / 255.0 + 0.5 * (219.0 / 255.0));
+  EXPECT_DOUBLE_EQ(white.value, 235.0 / 255.0);
+}
+
+TEST(VulkanOutputNumericalPolicyTest, RgbOutputRangeLimitedTenBitUsesExactCodeDomain)
+{
+  const auto black = EvaluateVulkanRgbOutputRangeReference(0.0, OutputColorRange::LIMITED, 10);
+  const auto middle = EvaluateVulkanRgbOutputRangeReference(0.5, OutputColorRange::LIMITED, 10);
+  const auto white = EvaluateVulkanRgbOutputRangeReference(1.0, OutputColorRange::LIMITED, 10);
+  ASSERT_TRUE(black.IsValid());
+  ASSERT_TRUE(middle.IsValid());
+  ASSERT_TRUE(white.IsValid());
+  EXPECT_DOUBLE_EQ(black.value, 64.0 / 1023.0);
+  EXPECT_DOUBLE_EQ(middle.value, 64.0 / 1023.0 + 0.5 * (876.0 / 1023.0));
+  EXPECT_DOUBLE_EQ(white.value, 940.0 / 1023.0);
+}
+
+TEST(VulkanOutputNumericalPolicyTest, RgbOutputRangeRejectsInvalidInputsExplicitly)
+{
+  for (const double value : {std::numeric_limits<double>::quiet_NaN(),
+                             std::numeric_limits<double>::infinity(),
+                             -std::numeric_limits<double>::infinity()})
+  {
+    EXPECT_EQ(EvaluateVulkanRgbOutputRangeReference(value, OutputColorRange::FULL, 8).status,
+              VulkanRgbOutputRangeStatus::NON_FINITE_INPUT);
+  }
+  EXPECT_EQ(EvaluateVulkanRgbOutputRangeReference(-0.01, OutputColorRange::FULL, 8).status,
+            VulkanRgbOutputRangeStatus::OUT_OF_SIGNAL_DOMAIN);
+  EXPECT_EQ(EvaluateVulkanRgbOutputRangeReference(1.01, OutputColorRange::FULL, 8).status,
+            VulkanRgbOutputRangeStatus::OUT_OF_SIGNAL_DOMAIN);
+  EXPECT_EQ(EvaluateVulkanRgbOutputRangeReference(0.5, OutputColorRange::FULL, 12).status,
+            VulkanRgbOutputRangeStatus::UNSUPPORTED_BIT_DEPTH);
+  EXPECT_EQ(EvaluateVulkanRgbOutputRangeReference(
+                0.5, static_cast<OutputColorRange>(99), 8)
+                .status,
+            VulkanRgbOutputRangeStatus::INVALID_RANGE);
+}
+
+TEST(VulkanOutputNumericalPolicyTest, RgbOutputRangeIsNotQuantisedOrDithered)
+{
+  const auto result = EvaluateVulkanRgbOutputRangeReference(0.123456789, OutputColorRange::FULL, 8);
+  ASSERT_TRUE(result.IsValid());
+  EXPECT_DOUBLE_EQ(result.value, 0.123456789);
+}
+
+TEST(VulkanOutputNumericalPolicyTest, RgbOutputRangeIsMonotonicAndDepthSpecific)
+{
+  const auto low8 = EvaluateVulkanRgbOutputRangeReference(0.25, OutputColorRange::LIMITED, 8);
+  const auto high8 = EvaluateVulkanRgbOutputRangeReference(0.75, OutputColorRange::LIMITED, 8);
+  const auto low10 = EvaluateVulkanRgbOutputRangeReference(0.25, OutputColorRange::LIMITED, 10);
+  const auto high10 = EvaluateVulkanRgbOutputRangeReference(0.75, OutputColorRange::LIMITED, 10);
+  ASSERT_TRUE(low8.IsValid());
+  ASSERT_TRUE(high8.IsValid());
+  ASSERT_TRUE(low10.IsValid());
+  ASSERT_TRUE(high10.IsValid());
+  EXPECT_LT(low8.value, high8.value);
+  EXPECT_LT(low10.value, high10.value);
+  EXPECT_NE(low8.value, low10.value);
+}

@@ -97,4 +97,26 @@ VulkanOutputRgbTransferResult EvaluateVulkanOutputRgbTransferReference(
   result.alpha = 1.0F;
   return result;
 }
+
+VulkanRgbOutputRangeResult EvaluateVulkanRgbOutputRangeReference(
+    double encoded, KODI::VIDEO::OutputColorRange range, uint8_t channelDepth) noexcept
+{
+  if (!std::isfinite(encoded))
+    return {VulkanRgbOutputRangeStatus::NON_FINITE_INPUT, 0.0};
+  if (encoded < 0.0 || encoded > 1.0)
+    return {VulkanRgbOutputRangeStatus::OUT_OF_SIGNAL_DOMAIN, 0.0};
+  if (channelDepth != 8 && channelDepth != 10)
+    return {VulkanRgbOutputRangeStatus::UNSUPPORTED_BIT_DEPTH, 0.0};
+
+  if (range == KODI::VIDEO::OutputColorRange::FULL)
+    return {VulkanRgbOutputRangeStatus::VALID, encoded};
+  if (range != KODI::VIDEO::OutputColorRange::LIMITED)
+    return {VulkanRgbOutputRangeStatus::INVALID_RANGE, 0.0};
+
+  const double codeMax = channelDepth == 8 ? 255.0 : 1023.0;
+  const double blackCode = channelDepth == 8 ? 16.0 : 64.0;
+  const double whiteCode = channelDepth == 8 ? 235.0 : 940.0;
+  return {VulkanRgbOutputRangeStatus::VALID,
+          blackCode / codeMax + encoded * ((whiteCode - blackCode) / codeMax)};
+}
 } // namespace KODI::RENDERING::VULKAN
