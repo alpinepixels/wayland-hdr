@@ -7,6 +7,7 @@ set(SOURCES VulkanLifetime.cpp
             VulkanOwnedImage.cpp
             VulkanImageLayout.cpp
             VulkanOffscreenTarget.cpp
+            VulkanOutputTargetPool.cpp
             VulkanGuiTextureResource.cpp
             VulkanGuiTextureUpload.cpp
             VulkanGuiSamplerBank.cpp
@@ -35,6 +36,7 @@ set(HEADERS VulkanDevice.h
             VulkanOwnedImage.h
             VulkanImageLayout.h
             VulkanOffscreenTarget.h
+            VulkanOutputTargetPool.h
             VulkanGuiTextureResource.h
             VulkanGuiTextureUpload.h
             VulkanGuiSamplerBank.h

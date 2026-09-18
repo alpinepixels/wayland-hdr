@@ -14,6 +14,7 @@ class VulkanGuiTextureUpload;
 class VulkanGuiOffscreenDraw;
 class VulkanGuiFrameExecutor;
 class VulkanCompositionTargetPool;
+class VulkanOutputTarget;
 class CVulkanLibplaceboRenderTargetPhysicalResource;
 
 struct VulkanOwnedImageRequest
@@ -97,6 +98,7 @@ private:
   friend class VulkanGuiOffscreenDraw;
   friend class VulkanGuiFrameExecutor;
   friend class VulkanCompositionTargetPool;
+  friend class VulkanOutputTarget;
   friend class CVulkanLibplaceboRenderTargetPhysicalResource;
   friend struct VulkanOwnedImageResult;
   friend VulkanOwnedImageResult CreateVulkanOwnedImage(

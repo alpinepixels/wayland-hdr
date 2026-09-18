@@ -1,0 +1,206 @@
+#pragma once
+
+#include "VulkanCompletionAuthority.h"
+#include "VulkanOffscreenTarget.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <vector>
+
+namespace KODI::RENDERING::VULKAN
+{
+struct VulkanOutputTargetHandle
+{
+  uint64_t poolGeneration{};
+  std::size_t slot{};
+  uint64_t slotGeneration{};
+  uint64_t targetGeneration{};
+  uint64_t imageGeneration{};
+  GraphicsExecutionContextIdentity executionContext;
+
+  [[nodiscard]] bool IsValid() const noexcept
+  {
+    return poolGeneration != 0 && slotGeneration != 0 && targetGeneration != 0 &&
+           imageGeneration != 0 && executionContext.IsValid();
+  }
+
+  friend bool operator==(const VulkanOutputTargetHandle& a,
+                         const VulkanOutputTargetHandle& b) noexcept = default;
+};
+
+struct VulkanOutputTargetView
+{
+  VkImage image{};
+  VkImageView imageView{};
+  VkFormat format{VK_FORMAT_UNDEFINED};
+  VkExtent2D extent{};
+  VkImageLayout layout{VK_IMAGE_LAYOUT_UNDEFINED};
+  VulkanOutputTargetHandle handle;
+
+  [[nodiscard]] bool IsValid() const noexcept
+  {
+    return image != VK_NULL_HANDLE && imageView != VK_NULL_HANDLE &&
+           (format == VK_FORMAT_B8G8R8A8_UNORM || format == VK_FORMAT_R8G8B8A8_UNORM) &&
+           extent.width != 0 && extent.height != 0 && handle.IsValid();
+  }
+};
+
+class VulkanOutputTarget final
+{
+public:
+  explicit VulkanOutputTarget(std::unique_ptr<VulkanOffscreenTarget> target) noexcept
+    : m_target(std::move(target))
+  {
+  }
+
+  VulkanOutputTarget(const VulkanOutputTarget&) = delete;
+  VulkanOutputTarget& operator=(const VulkanOutputTarget&) = delete;
+  VulkanOutputTarget(VulkanOutputTarget&&) noexcept = default;
+  VulkanOutputTarget& operator=(VulkanOutputTarget&&) noexcept = default;
+  ~VulkanOutputTarget() = default;
+
+  [[nodiscard]] bool IsValid() const noexcept
+  {
+    return m_target && m_target->State() == VulkanOffscreenTargetState::READY &&
+           m_target->Image() && m_target->Image()->IsValid();
+  }
+  [[nodiscard]] VulkanOffscreenTarget* Resource() noexcept { return m_target.get(); }
+  [[nodiscard]] const VulkanOffscreenTarget* Resource() const noexcept { return m_target.get(); }
+
+private:
+  friend class VulkanOutputTargetPool;
+  void Contain() noexcept
+  {
+    if (m_target && m_target->Image())
+      m_target->Image()->AbandonForDeviceTeardown();
+  }
+
+  std::unique_ptr<VulkanOffscreenTarget> m_target;
+};
+
+enum class VulkanOutputTargetPoolStatus
+{
+  ACQUIRED,
+  NO_TARGET_AVAILABLE,
+  INVALID_POOL,
+  INVALID_HANDLE,
+  INVALID_MARKER,
+  PENDING,
+  COMPLETE,
+  RETIRED,
+  CONTAINED,
+};
+
+enum class VulkanOutputTargetState
+{
+  FREE,
+  ACQUIRED,
+  PENDING,
+  COMPLETE,
+  RETIRING,
+};
+
+class VulkanOutputTargetPool;
+
+class VulkanOutputTargetLease final
+{
+public:
+  VulkanOutputTargetLease() = default;
+  ~VulkanOutputTargetLease();
+
+  VulkanOutputTargetLease(const VulkanOutputTargetLease&) = delete;
+  VulkanOutputTargetLease& operator=(const VulkanOutputTargetLease&) = delete;
+  VulkanOutputTargetLease(VulkanOutputTargetLease&&) noexcept;
+  VulkanOutputTargetLease& operator=(VulkanOutputTargetLease&&) noexcept;
+
+  [[nodiscard]] bool IsValid() const noexcept { return m_pool != nullptr && m_active; }
+  [[nodiscard]] const VulkanOutputTargetHandle& Handle() const noexcept { return m_handle; }
+  [[nodiscard]] VulkanOutputTargetView View() const noexcept { return m_view; }
+
+  [[nodiscard]] VulkanOutputTargetPoolStatus MarkSubmitted(
+      const VulkanCompletionToken& token) noexcept;
+  [[nodiscard]] VulkanOutputTargetPoolStatus ReleaseAcquired() noexcept;
+  [[nodiscard]] VulkanOutputTargetPoolStatus RetireComplete() noexcept;
+
+private:
+  friend class VulkanOutputTargetPool;
+  VulkanOutputTargetLease(VulkanOutputTargetPool* pool,
+                          VulkanOutputTargetHandle handle,
+                          VulkanOutputTargetView view) noexcept;
+
+  VulkanOutputTargetPool* m_pool{};
+  VulkanOutputTargetHandle m_handle;
+  VulkanOutputTargetView m_view;
+  bool m_active{};
+};
+
+class VulkanOutputTargetPool final
+{
+public:
+  friend class VulkanOutputTargetLease;
+
+  VulkanOutputTargetPool(std::vector<std::unique_ptr<VulkanOffscreenTarget>> targets,
+                         VulkanCompletionAuthority& completion,
+                         GraphicsExecutionContextIdentity executionContext,
+                         VkExtent2D extent,
+                         VkFormat format,
+                         uint64_t poolGeneration);
+  ~VulkanOutputTargetPool();
+
+  VulkanOutputTargetPool(const VulkanOutputTargetPool&) = delete;
+  VulkanOutputTargetPool& operator=(const VulkanOutputTargetPool&) = delete;
+
+  [[nodiscard]] bool IsValid() const noexcept { return m_valid; }
+  [[nodiscard]] VulkanOutputTargetPoolStatus Acquire(
+      VulkanOutputTargetLease& lease) noexcept;
+  [[nodiscard]] VulkanOutputTargetPoolStatus MarkSubmitted(
+      VulkanOutputTargetLease& lease, const VulkanCompletionToken& token) noexcept;
+  [[nodiscard]] VulkanOutputTargetPoolStatus ReleaseAcquired(
+      VulkanOutputTargetLease& lease) noexcept;
+  [[nodiscard]] VulkanOutputTargetPoolStatus Poll() noexcept;
+  [[nodiscard]] VulkanOutputTargetPoolStatus Poll(
+      const VulkanOutputTargetHandle& handle) noexcept;
+  [[nodiscard]] VulkanOutputTargetPoolStatus RetireComplete(
+      VulkanOutputTargetLease& lease) noexcept;
+
+  [[nodiscard]] VulkanOutputTargetState State(std::size_t slot) const noexcept;
+  [[nodiscard]] std::size_t TargetCount() const noexcept { return m_targets.size(); }
+  [[nodiscard]] VkExtent2D Extent() const noexcept { return m_extent; }
+  [[nodiscard]] VkFormat Format() const noexcept { return m_format; }
+  [[nodiscard]] const GraphicsExecutionContextIdentity& ExecutionContext() const noexcept
+  {
+    return m_executionContext;
+  }
+  [[nodiscard]] VulkanCompletionAuthority* CompletionAuthority() const noexcept
+  {
+    return m_completion;
+  }
+
+private:
+  struct Target
+  {
+    std::unique_ptr<VulkanOutputTarget> target;
+    VulkanOutputTargetState state{VulkanOutputTargetState::FREE};
+    VulkanOutputTargetHandle handle;
+    VulkanOutputTargetView view;
+    VulkanCompletionToken token;
+  };
+
+  [[nodiscard]] Target* Find(const VulkanOutputTargetHandle& handle) noexcept;
+  [[nodiscard]] const Target* Find(const VulkanOutputTargetHandle& handle) const noexcept;
+  [[nodiscard]] VulkanOutputTargetPoolStatus PollTarget(Target& target) noexcept;
+  void InvalidateLease(VulkanOutputTargetLease& lease) noexcept;
+  void Contain(Target& target) noexcept;
+  void AdvanceGeneration(Target& target) noexcept;
+  void AbandonLease(VulkanOutputTargetLease& lease) noexcept;
+
+  VulkanCompletionAuthority* m_completion{};
+  GraphicsExecutionContextIdentity m_executionContext;
+  VkExtent2D m_extent{};
+  VkFormat m_format{VK_FORMAT_UNDEFINED};
+  uint64_t m_poolGeneration{};
+  bool m_valid{};
+  std::vector<Target> m_targets;
+};
+} // namespace KODI::RENDERING::VULKAN

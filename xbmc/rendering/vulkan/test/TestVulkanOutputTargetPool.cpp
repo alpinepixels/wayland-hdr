@@ -1,0 +1,225 @@
+#include "rendering/vulkan/VulkanOutputTargetPool.h"
+
+#include "VulkanTestFixtureHelpers.h"
+
+#include <memory>
+#include <vector>
+
+#include <gtest/gtest.h>
+
+using namespace KODI::RENDERING;
+using namespace KODI::RENDERING::VULKAN;
+
+namespace
+{
+const VkPhysicalDevice Physical = reinterpret_cast<VkPhysicalDevice>(0x11);
+
+VulkanOwnedImageRequest Request(VkFormat format = VK_FORMAT_R8G8B8A8_UNORM,
+                                VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                                    VK_IMAGE_USAGE_TRANSFER_SRC_BIT)
+{
+  return {TEST::Identity(), format, {640, 360}, usage};
+}
+} // namespace
+
+class VulkanOutputTargetPoolTest : public testing::Test
+{
+protected:
+  TEST::DrawFixtureState state;
+  std::unique_ptr<VulkanQueueAuthority> queues;
+  std::unique_ptr<VulkanCompletionAuthority> completion;
+  std::unique_ptr<VulkanCommandPool> commands;
+
+  void SetUp() override
+  {
+    TEST::g_state = &state;
+    queues = std::make_unique<VulkanQueueAuthority>(
+        TEST::Identity(), std::vector<VulkanQueueAuthority::QueueBinding>{{{{2, 0}, TEST::Queue}}});
+    completion = std::make_unique<VulkanCompletionAuthority>(
+        TEST::Device, *queues, TEST::Identity(), VulkanQueueCoordinate{2, 0}, UINT64_MAX,
+        TEST::CompletionApi());
+    ASSERT_EQ(completion->Initialize(), VulkanCompletionCreateStatus::SUCCESS);
+    commands = std::make_unique<VulkanCommandPool>(
+        TEST::Device, *queues, TEST::Identity(), VulkanQueueCoordinate{2, 0}, 1,
+        TEST::CommandApi());
+    ASSERT_EQ(commands->Initialize(), VulkanCommandPoolCreateStatus::SUCCESS);
+  }
+
+  void TearDown() override
+  {
+    commands.reset();
+    completion.reset();
+    queues.reset();
+    TEST::g_state = nullptr;
+  }
+
+  std::unique_ptr<VulkanOffscreenTarget> MakeTarget(
+      VkFormat format = VK_FORMAT_R8G8B8A8_UNORM,
+      VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+          VK_IMAGE_USAGE_TRANSFER_SRC_BIT)
+  {
+    auto image = CreateVulkanOwnedImage(TEST::ImageApi(), Physical, TEST::Device, Request(format, usage));
+    if (!image.image)
+      return {};
+    return std::make_unique<VulkanOffscreenTarget>(std::move(image.image), *commands, *completion,
+                                                   TEST::Identity());
+  }
+
+  std::unique_ptr<VulkanOutputTargetPool> MakePool(
+      VkFormat format = VK_FORMAT_R8G8B8A8_UNORM,
+      VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+          VK_IMAGE_USAGE_TRANSFER_SRC_BIT)
+  {
+    std::vector<std::unique_ptr<VulkanOffscreenTarget>> targets;
+    targets.emplace_back(MakeTarget(format, usage));
+    return std::make_unique<VulkanOutputTargetPool>(std::move(targets), *completion, TEST::Identity(),
+                                                    VkExtent2D{640, 360}, format, 9);
+  }
+
+  VulkanCompletionToken Marker()
+  {
+    state.counter = 0;
+    VulkanCompletionToken token;
+    EXPECT_EQ(completion->IssueMarker(token), VulkanCompletionIssueStatus::SUCCESS);
+    return token;
+  }
+};
+
+TEST_F(VulkanOutputTargetPoolTest, ValidPoolPublishesExactPhysicalConfiguration)
+{
+  auto pool = MakePool();
+  ASSERT_TRUE(pool->IsValid());
+  EXPECT_EQ(pool->TargetCount(), 1U);
+  EXPECT_EQ(pool->Format(), VK_FORMAT_R8G8B8A8_UNORM);
+  EXPECT_EQ(pool->Extent().width, 640U);
+  EXPECT_EQ(pool->Extent().height, 360U);
+}
+
+TEST_F(VulkanOutputTargetPoolTest, ApprovedBgraFormatIsAccepted)
+{
+  auto pool = MakePool(VK_FORMAT_B8G8R8A8_UNORM);
+  EXPECT_TRUE(pool->IsValid());
+}
+
+TEST_F(VulkanOutputTargetPoolTest, SrgbAndUnsupportedFormatAreRejected)
+{
+  auto srgb = MakePool(VK_FORMAT_R8G8B8A8_SRGB);
+  EXPECT_FALSE(srgb->IsValid());
+  auto unsupported = MakePool(VK_FORMAT_R16G16B16A16_SFLOAT);
+  EXPECT_FALSE(unsupported->IsValid());
+}
+
+TEST_F(VulkanOutputTargetPoolTest, MissingTransferUsageIsRejected)
+{
+  auto pool = MakePool(VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+  EXPECT_FALSE(pool->IsValid());
+}
+
+TEST_F(VulkanOutputTargetPoolTest, AcquireReturnsExactHandleAndUndefinedLayout)
+{
+  auto pool = MakePool();
+  VulkanOutputTargetLease lease;
+  ASSERT_EQ(pool->Acquire(lease), VulkanOutputTargetPoolStatus::ACQUIRED);
+  ASSERT_TRUE(lease.IsValid());
+  EXPECT_EQ(pool->State(0), VulkanOutputTargetState::ACQUIRED);
+  EXPECT_EQ(lease.View().layout, VK_IMAGE_LAYOUT_UNDEFINED);
+  EXPECT_EQ(lease.View().extent.width, 640U);
+  EXPECT_EQ(lease.View().format, VK_FORMAT_R8G8B8A8_UNORM);
+}
+
+TEST_F(VulkanOutputTargetPoolTest, ExhaustionIsNonblocking)
+{
+  auto pool = MakePool();
+  VulkanOutputTargetLease first;
+  ASSERT_EQ(pool->Acquire(first), VulkanOutputTargetPoolStatus::ACQUIRED);
+  VulkanOutputTargetLease second;
+  EXPECT_EQ(pool->Acquire(second), VulkanOutputTargetPoolStatus::NO_TARGET_AVAILABLE);
+  EXPECT_FALSE(second.IsValid());
+}
+
+TEST_F(VulkanOutputTargetPoolTest, AcquiredTargetCanBeReleasedAndGenerationAdvances)
+{
+  auto pool = MakePool();
+  VulkanOutputTargetLease first;
+  ASSERT_EQ(pool->Acquire(first), VulkanOutputTargetPoolStatus::ACQUIRED);
+  const auto old = first.Handle();
+  ASSERT_EQ(first.ReleaseAcquired(), VulkanOutputTargetPoolStatus::RETIRED);
+  VulkanOutputTargetLease second;
+  ASSERT_EQ(pool->Acquire(second), VulkanOutputTargetPoolStatus::ACQUIRED);
+  EXPECT_NE(second.Handle(), old);
+  EXPECT_EQ(pool->Poll(old), VulkanOutputTargetPoolStatus::INVALID_HANDLE);
+}
+
+TEST_F(VulkanOutputTargetPoolTest, InvalidMarkerCannotEnterPending)
+{
+  auto pool = MakePool();
+  VulkanOutputTargetLease lease;
+  ASSERT_EQ(pool->Acquire(lease), VulkanOutputTargetPoolStatus::ACQUIRED);
+  EXPECT_EQ(lease.MarkSubmitted({}), VulkanOutputTargetPoolStatus::INVALID_MARKER);
+  EXPECT_EQ(pool->State(0), VulkanOutputTargetState::ACQUIRED);
+}
+
+TEST_F(VulkanOutputTargetPoolTest, PendingMarkerCannotBeReplaced)
+{
+  auto pool = MakePool();
+  VulkanOutputTargetLease lease;
+  ASSERT_EQ(pool->Acquire(lease), VulkanOutputTargetPoolStatus::ACQUIRED);
+  const auto token = Marker();
+  ASSERT_EQ(lease.MarkSubmitted(token), VulkanOutputTargetPoolStatus::PENDING);
+  EXPECT_EQ(lease.MarkSubmitted(token), VulkanOutputTargetPoolStatus::INVALID_HANDLE);
+  EXPECT_EQ(pool->State(0), VulkanOutputTargetState::PENDING);
+}
+
+TEST_F(VulkanOutputTargetPoolTest, PendingRemainsPendingUntilCanonicalCompletion)
+{
+  auto pool = MakePool();
+  VulkanOutputTargetLease lease;
+  ASSERT_EQ(pool->Acquire(lease), VulkanOutputTargetPoolStatus::ACQUIRED);
+  const auto token = Marker();
+  ASSERT_EQ(lease.MarkSubmitted(token), VulkanOutputTargetPoolStatus::PENDING);
+  state.counter = 0;
+  EXPECT_EQ(pool->Poll(lease.Handle()), VulkanOutputTargetPoolStatus::PENDING);
+  EXPECT_EQ(pool->State(0), VulkanOutputTargetState::PENDING);
+  EXPECT_GT(state.counterQueries, 0);
+}
+
+TEST_F(VulkanOutputTargetPoolTest, CompleteIsNotAutomaticallyRecycled)
+{
+  auto pool = MakePool();
+  VulkanOutputTargetLease lease;
+  ASSERT_EQ(pool->Acquire(lease), VulkanOutputTargetPoolStatus::ACQUIRED);
+  const auto token = Marker();
+  ASSERT_EQ(lease.MarkSubmitted(token), VulkanOutputTargetPoolStatus::PENDING);
+  state.counter = token.timelineValue;
+  EXPECT_EQ(pool->Poll(lease.Handle()), VulkanOutputTargetPoolStatus::COMPLETE);
+  EXPECT_EQ(pool->State(0), VulkanOutputTargetState::COMPLETE);
+  VulkanOutputTargetLease unavailable;
+  EXPECT_EQ(pool->Acquire(unavailable), VulkanOutputTargetPoolStatus::NO_TARGET_AVAILABLE);
+}
+
+TEST_F(VulkanOutputTargetPoolTest, CompleteRequiresExplicitRetirementAndInvalidatesHandle)
+{
+  auto pool = MakePool();
+  VulkanOutputTargetLease lease;
+  ASSERT_EQ(pool->Acquire(lease), VulkanOutputTargetPoolStatus::ACQUIRED);
+  const auto old = lease.Handle();
+  const auto token = Marker();
+  ASSERT_EQ(lease.MarkSubmitted(token), VulkanOutputTargetPoolStatus::PENDING);
+  state.counter = token.timelineValue;
+  ASSERT_EQ(pool->Poll(old), VulkanOutputTargetPoolStatus::COMPLETE);
+  ASSERT_EQ(lease.RetireComplete(), VulkanOutputTargetPoolStatus::RETIRED);
+  VulkanOutputTargetLease next;
+  ASSERT_EQ(pool->Acquire(next), VulkanOutputTargetPoolStatus::ACQUIRED);
+  EXPECT_NE(next.Handle(), old);
+}
+
+TEST_F(VulkanOutputTargetPoolTest, WrongGenerationCannotMutateTarget)
+{
+  auto pool = MakePool();
+  VulkanOutputTargetLease lease;
+  ASSERT_EQ(pool->Acquire(lease), VulkanOutputTargetPoolStatus::ACQUIRED);
+  auto stale = lease.Handle();
+  stale.targetGeneration++;
+  EXPECT_EQ(pool->Poll(stale), VulkanOutputTargetPoolStatus::INVALID_HANDLE);
+  EXPECT_EQ(pool->State(0), VulkanOutputTargetState::ACQUIRED);
+}
