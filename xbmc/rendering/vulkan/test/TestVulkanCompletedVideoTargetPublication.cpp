@@ -180,7 +180,8 @@ VulkanCompletedVideoTargetCandidate Candidate(Fixture& fixture,
           LinearSignalEnvelope::Unknown(
               {GuiColorModel::RGB, GuiColorPrimaries::BT709, GuiColorTransfer::LINEAR,
                GuiColorDomainQualification::QUALIFIED},
-              target.Descriptor().identity.targetGeneration)};
+              target.Descriptor().identity.targetGeneration),
+          {}};
 }
 
 void Complete(Fixture& fixture, LibplaceboRenderTargetResource& target,

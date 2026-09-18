@@ -89,6 +89,7 @@ struct VulkanCompletedVideoTargetCandidate
   bool referenceWhiteIsSdr{};
   bool alphaOpaque{};
   KODI::VIDEO::LinearSignalEnvelope signalEnvelope;
+  KODI::VIDEO::LinearSignalEnvelopePolicyIdentity signalEnvelopePolicy;
 };
 
 /*! Producer-side semantic CURRENT publication over an isolated-pool target. */

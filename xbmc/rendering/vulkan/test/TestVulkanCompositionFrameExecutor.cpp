@@ -316,7 +316,8 @@ protected:
            hdr ? KODI::VIDEO::GuiColorPrimaries::BT2020 : KODI::VIDEO::GuiColorPrimaries::BT709,
            KODI::VIDEO::GuiColorTransfer::LINEAR,
            KODI::VIDEO::GuiColorDomainQualification::QUALIFIED},
-          videoTarget->Descriptor().identity.targetGeneration)};
+          videoTarget->Descriptor().identity.targetGeneration),
+      {}};
     return videoPublication.Publish(*videoPool, *videoTarget, candidate, source) ==
            VulkanCompletedVideoTargetPublicationStatus::SUCCESS;
   }

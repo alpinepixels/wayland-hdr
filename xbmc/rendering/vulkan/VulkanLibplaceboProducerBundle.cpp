@@ -210,6 +210,12 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
   m_targetReservation = targetReservation;
   m_work = render.work;
   m_source = picture.identity;
+  const auto policy = ResolveVideoSignalEnvelopePolicy(
+      picture.sourceColorState, color, width, height,
+      field.field == RendererFieldSelection::FULL && field.pass == RendererFieldPass::FRAME,
+      targetReservation.target->Descriptor().identity.targetGeneration);
+  m_signalEnvelopePolicy = policy.identity;
+  m_signalEnvelope = policy.envelope;
   return render;
 }
 
@@ -256,8 +262,12 @@ RendererCompletionReconcileResult VulkanLibplaceboProducerBundle::Reconcile(
                                                    color,
                                                    referenceWhiteIsSdr,
                                                    alphaOpaque,
-                                                   KODI::VIDEO::LinearSignalEnvelope::Unknown(
-                                                       color, target.Descriptor().identity.targetGeneration)};
+                                                   m_signalEnvelope.IsStructurallyValid()
+                                                       ? m_signalEnvelope
+                                                       : KODI::VIDEO::LinearSignalEnvelope::Unknown(
+                                                             color,
+                                                             target.Descriptor().identity.targetGeneration),
+                                                   m_signalEnvelopePolicy};
     static_cast<void>(completion);
     published = m_publication.Publish(*m_targetPool, target, candidate, currentSource) ==
                 VulkanCompletedVideoTargetPublicationStatus::SUCCESS;
@@ -274,6 +284,8 @@ RendererCompletionReconcileResult VulkanLibplaceboProducerBundle::Reconcile(
     m_work.reset();
     m_source.reset();
     m_targetReservation.reset();
+    m_signalEnvelopePolicy = {};
+    m_signalEnvelope = {};
     m_core.reset();
     m_execution.reset();
   }

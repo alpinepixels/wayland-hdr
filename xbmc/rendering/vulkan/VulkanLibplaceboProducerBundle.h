@@ -11,6 +11,7 @@
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/VulkanLibplaceboRenderExecution.h"
 #include "cores/VideoPlayer/DVDCodecs/Video/VideoFrameIdentity.h"
 #include "cores/VideoPlayer/VideoColorPolicy.h"
+#include "cores/VideoPlayer/VideoSignalEnvelopePolicy.h"
 #include "rendering/vulkan/VulkanCompletedVideoTargetPublication.h"
 
 #include <memory>
@@ -144,6 +145,8 @@ private:
   std::optional<KODI::VIDEO::LIBPLACEBO::RendererWorkIdentity> m_work;
   std::optional<::VideoPictureIdentity> m_source;
   std::optional<KODI::VIDEO::LIBPLACEBO::IsolatedTargetReservation> m_targetReservation;
+  KODI::VIDEO::LinearSignalEnvelopePolicyIdentity m_signalEnvelopePolicy;
+  KODI::VIDEO::LinearSignalEnvelope m_signalEnvelope;
   KODI::VIDEO::LIBPLACEBO::LibplaceboExecutionDomain m_executionDomain;
   VulkanCompletedVideoTargetPublication m_publication;
   VulkanLibplaceboProducerBundleRequest m_request;

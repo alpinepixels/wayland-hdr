@@ -79,6 +79,7 @@ set(HEADERS AudioSinkAE.h
             VideoColorRenderExecution.h
             VideoColorPolicy.h
             VideoColorPolicySnapshots.h
+            VideoSignalEnvelopePolicy.h
             VideoColorState.h
             GuiCompositionAlphaBlend.h
             GuiCompositionReferenceWhite.h

@@ -153,7 +153,8 @@ VulkanCompletedVideoTargetPublicationStatus VulkanCompletedVideoTargetPublicatio
                                        candidate.referenceWhiteIsSdr,
                                        candidate.alphaOpaque,
                                        candidate.signalEnvelope,
-                                       candidate.producerCompletion};
+                                       candidate.producerCompletion,
+                                       candidate.signalEnvelopePolicy};
   if (!completed.IsStructurallyValid())
     return VulkanCompletedVideoTargetPublicationStatus::INVALID_CANDIDATE;
   if (!pool.PromoteStable(candidate.work))
