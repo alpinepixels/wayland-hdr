@@ -1,0 +1,46 @@
+#pragma once
+
+#include "GUITexture.h"
+
+#include <functional>
+
+class CGUITextureVulkan : public CGUITexture
+{
+public:
+  using DrawSink = std::function<void(const GUITextureDrawItem&)>;
+
+  static void Register();
+  static CGUITexture* CreateTexture(float posX,
+                                    float posY,
+                                    float width,
+                                    float height,
+                                    const CTextureInfo& texture);
+  static void SetDrawSink(DrawSink sink);
+  static void ClearDrawSink();
+
+  CGUITextureVulkan(float posX,
+                    float posY,
+                    float width,
+                    float height,
+                    const CTextureInfo& texture);
+  ~CGUITextureVulkan() override = default;
+
+  CGUITextureVulkan* Clone() const override;
+
+protected:
+  void Begin(KODI::UTILS::COLOR::Color color) override {}
+  void Draw(float* x,
+            float* y,
+            float* z,
+            const CRect& texture,
+            const CRect& diffuse,
+            int orientation) override
+  {
+  }
+  void End() override {}
+  void ConsumeDrawItem(const GUITextureDrawItem& item) override;
+
+private:
+  CGUITextureVulkan(const CGUITextureVulkan&) = default;
+  static DrawSink m_drawSink;
+};
