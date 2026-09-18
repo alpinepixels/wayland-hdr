@@ -8286,7 +8286,8 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
          submittingFrame.sourceColorState.layout.cropRight,
          submittingFrame.sourceColorState.layout.cropBottom},
         {},
-        publishedSnapshots->display.peakLuminanceNits}, contributors));
+        publishedSnapshots->display.peakLuminanceNits,
+        submittingFrame.colorPolicy.outputEnvironment}, contributors));
   }
   else if (directColorTransport)
   {
