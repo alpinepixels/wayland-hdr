@@ -36,18 +36,29 @@ VulkanLibplaceboProducerBundleResult VulkanLibplaceboProducerBundle::Create(
     return result;
   }
 
-  auto completion = std::make_unique<VulkanCompletionAuthority>(
-      request.device->Get(), request.device->QueueAuthority(), request.device->ExecutionContext(),
-      VulkanQueueCoordinate{request.device->GraphicsFamily(), 0},
-      request.device->TimelineSemaphoreMaxValueDifference(), request.completionApi);
-  if (completion->Initialize() != VulkanCompletionCreateStatus::SUCCESS)
+  VulkanCompletionAuthority* completion = request.completion;
+  if (completion == nullptr)
+  {
+    bundle->m_ownedCompletion = std::make_unique<VulkanCompletionAuthority>(
+        request.device->Get(), request.device->QueueAuthority(), request.device->ExecutionContext(),
+        VulkanQueueCoordinate{request.device->GraphicsFamily(), 0},
+        request.device->TimelineSemaphoreMaxValueDifference(), request.completionApi);
+    if (bundle->m_ownedCompletion->Initialize() != VulkanCompletionCreateStatus::SUCCESS)
+    {
+      result.status = VulkanLibplaceboProducerBundleStatus::COMPLETION_FAILED;
+      result.diagnostic = "Vulkan completion authority initialization failed";
+      return result;
+    }
+    completion = bundle->m_ownedCompletion.get();
+  }
+  if (completion->ExecutionContext() != request.device->ExecutionContext())
   {
     result.status = VulkanLibplaceboProducerBundleStatus::COMPLETION_FAILED;
-    result.diagnostic = "Vulkan completion authority initialization failed";
+    result.diagnostic = "Vulkan completion authority execution identity mismatch";
     return result;
   }
   bundle->m_completionProvider = std::make_unique<VulkanLibplaceboCompletionProvider>(
-      bundle->m_backend->Gpu(), std::move(completion), request.device->ExecutionContext(),
+      bundle->m_backend->Gpu(), *completion, request.device->ExecutionContext(),
       bundle->m_executionDomain, request.completionCapacity, request.completionProviderApi);
   bundle->m_targetRealizer = std::make_unique<CVulkanLibplaceboRenderTargetProvider>(
       *request.device, request.targetApi);

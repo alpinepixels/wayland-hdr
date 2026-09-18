@@ -23,6 +23,7 @@ namespace KODI::RENDERING::VULKAN
 struct VulkanLibplaceboProducerBundleRequest
 {
   VulkanDevice* device{};
+  VulkanCompletionAuthority* completion{};
   uint32_t completionCapacity{8};
   uint32_t targetPoolCapacity{2};
   KODI::VIDEO::LIBPLACEBO::LibplaceboRendererApi rendererApi{};
@@ -134,6 +135,7 @@ private:
   VulkanLibplaceboProducerBundle() = default;
 
   std::unique_ptr<VulkanLibplaceboBackend> m_backend;
+  std::unique_ptr<VulkanCompletionAuthority> m_ownedCompletion;
   std::unique_ptr<CVulkanLibplaceboRenderTargetProvider> m_targetRealizer;
   std::unique_ptr<KODI::VIDEO::LIBPLACEBO::VulkanLibplaceboCompletionProvider>
       m_completionProvider;

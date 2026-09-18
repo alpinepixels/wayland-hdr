@@ -22,7 +22,7 @@ class VulkanLibplaceboCompletionProvider final : public IRendererCompletionProvi
 public:
   VulkanLibplaceboCompletionProvider(
       pl_gpu gpu,
-      std::unique_ptr<KODI::RENDERING::VULKAN::VulkanCompletionAuthority> authority,
+      KODI::RENDERING::VULKAN::VulkanCompletionAuthority& authority,
       GraphicsExecutionContextIdentity context,
       const LibplaceboExecutionDomain& domain,
       uint32_t capacity,
@@ -50,7 +50,7 @@ public:
   [[nodiscard]] RendererCompletionRegistrySnapshot Snapshot() const override;
   [[nodiscard]] KODI::RENDERING::VULKAN::VulkanCompletionAuthority* Authority() noexcept
   {
-    return m_authority.get();
+    return m_authority;
   }
   [[nodiscard]] std::optional<KODI::RENDERING::VULKAN::VulkanCompletionToken> CompletionToken(
       const RendererCompletionReservation& reservation) const;
@@ -59,7 +59,7 @@ private:
   struct NativeRegistry;
 
   pl_gpu m_gpu{};
-  std::unique_ptr<KODI::RENDERING::VULKAN::VulkanCompletionAuthority> m_authority;
+  KODI::RENDERING::VULKAN::VulkanCompletionAuthority* m_authority{};
   GraphicsExecutionContextIdentity m_context;
   LibplaceboExecutionDomain m_domain;
   VulkanLibplaceboCompletionApi m_api;

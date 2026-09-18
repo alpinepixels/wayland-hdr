@@ -38,7 +38,7 @@ VulkanLibplaceboCompletionProvider::VulkanLibplaceboCompletionProvider(
     uint32_t capacity,
     VulkanLibplaceboCompletionApi api)
   : m_gpu(gpu),
-    m_authority(std::move(authority)),
+    m_authority(&authority),
     m_context(context),
     m_domain(domain),
     m_api(api),
