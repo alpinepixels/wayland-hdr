@@ -46,6 +46,7 @@ struct VulkanCompletionToken
   VulkanQueueCoordinate queue;
   VkSemaphore semaphore{};
   uint64_t timelineValue{};
+  uint64_t presentationGeneration{};
 
   [[nodiscard]] bool IsValid() const noexcept
   {

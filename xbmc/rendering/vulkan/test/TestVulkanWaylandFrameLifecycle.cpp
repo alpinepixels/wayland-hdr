@@ -62,14 +62,14 @@ VKAPI_ATTR VkResult VKAPI_CALL Acquire(VkDevice, VkSwapchainKHR, uint64_t, VkSem
 }
 VKAPI_ATTR VkResult VKAPI_CALL Present(VkQueue, const VkPresentInfoKHR*) { return VK_SUCCESS; }
 
-VulkanWaylandSwapchain MakeSwapchain()
+VulkanWaylandSwapchain MakeSwapchain(uint64_t generation = 3)
 {
   VulkanWaylandSwapchain result;
   VulkanWaylandSwapchainRequest request;
   request.device = Device;
   request.surface = Surface;
   request.executionContext = Identity;
-  request.swapchainGeneration = 3;
+  request.swapchainGeneration = generation;
   request.surfaceGeneration = 4;
   request.extent = {64, 64};
   request.capabilities.minImageCount = 1;
@@ -94,6 +94,7 @@ TEST(TestVulkanWaylandFrameLifecycle, SameGenerationReacquisitionRetiresPresente
   VulkanCompletionToken token;
   token.semaphore = reinterpret_cast<VkSemaphore>(0x79);
   token.timelineValue = 1;
+  token.presentationGeneration = 3;
   token.queue = {0, 0};
   token.executionContext = Identity;
   ASSERT_EQ(lifecycle.MarkSubmitted(acquired, token), VulkanWaylandFrameStatus::SUCCESS);
@@ -113,5 +114,38 @@ TEST(TestVulkanWaylandFrameLifecycle, DifferentGenerationCannotRetireOldImage)
   auto swapchain = MakeSwapchain();
   VulkanWaylandFrameLifecycle lifecycle(swapchain);
   VulkanWaylandAcquiredImage acquired{0, AcquireSemaphore, 99, 1};
-  EXPECT_EQ(lifecycle.RetireOnReacquisition(acquired), VulkanWaylandFrameStatus::INVALID_STATE);
+  EXPECT_EQ(lifecycle.RetireOnReacquisition(acquired), VulkanWaylandFrameStatus::STALE_GENERATION);
+}
+
+TEST(TestVulkanWaylandFrameLifecycle, SameImageIndexAcrossGenerationsIsNotTheSameImage)
+{
+  auto predecessor = MakeSwapchain(7);
+  auto successor = MakeSwapchain(8);
+  VulkanWaylandFrameLifecycle predecessorLifecycle(predecessor);
+  VulkanWaylandFrameLifecycle successorLifecycle(successor);
+  VulkanWaylandAcquiredImage oldImage;
+  ASSERT_EQ(predecessorLifecycle.Acquire(predecessor, 0, 0, oldImage),
+            VulkanWaylandFrameStatus::SUCCESS);
+  VulkanCompletionToken oldToken;
+  oldToken.semaphore = reinterpret_cast<VkSemaphore>(0x79);
+  oldToken.timelineValue = 12;
+  oldToken.presentationGeneration = 7;
+  oldToken.queue = {0, 0};
+  oldToken.executionContext = Identity;
+  ASSERT_EQ(predecessorLifecycle.MarkSubmitted(oldImage, oldToken),
+            VulkanWaylandFrameStatus::SUCCESS);
+  VulkanQueueAuthority authority(Identity, {{{0, 0}, Queue}});
+  ASSERT_EQ(predecessorLifecycle.Present(predecessor, authority, {0, 0}, oldImage),
+            VulkanWaylandFrameStatus::SUCCESS);
+
+  VulkanWaylandAcquiredImage newImage;
+  ASSERT_EQ(successorLifecycle.Acquire(successor, 0, 0, newImage),
+            VulkanWaylandFrameStatus::SUCCESS);
+  ASSERT_EQ(oldImage.index, newImage.index);
+  EXPECT_NE(oldImage.swapchainGeneration, newImage.swapchainGeneration);
+  EXPECT_EQ(oldImage.imageGeneration, newImage.imageGeneration);
+  EXPECT_EQ(successorLifecycle.RetireOnReacquisition(oldImage),
+            VulkanWaylandFrameStatus::STALE_GENERATION);
+  EXPECT_EQ(successorLifecycle.MarkSubmitted(newImage, oldToken),
+            VulkanWaylandFrameStatus::STALE_GENERATION);
 }

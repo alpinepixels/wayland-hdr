@@ -232,8 +232,13 @@ VulkanWaylandPresentationStatus VulkanWaylandPresentationExecutor::Execute(
   const VulkanBinarySemaphoreSignal signal{m_swapchain->RenderFinishedSemaphore(m_acquired.index)};
   const VulkanCommandSubmitSynchronization sync{&wait, 1, &signal, 1};
   if (m_commandPool->Submit(m_recording, m_identity, *m_completion, sync, m_token) !=
-      VulkanCommandSubmitStatus::SUCCESS ||
-      m_lifecycle->MarkSubmitted(m_acquired, m_token) != VulkanWaylandFrameStatus::SUCCESS)
+      VulkanCommandSubmitStatus::SUCCESS)
+  {
+    Contain(true);
+    return VulkanWaylandPresentationStatus::SUBMIT_FAILED;
+  }
+  m_token.presentationGeneration = m_swapchain->Generation();
+  if (m_lifecycle->MarkSubmitted(m_acquired, m_token) != VulkanWaylandFrameStatus::SUCCESS)
   {
     Contain(true);
     return VulkanWaylandPresentationStatus::SUBMIT_FAILED;

@@ -62,9 +62,11 @@ VulkanWaylandFrameStatus VulkanWaylandFrameLifecycle::MarkSubmitted(
     const VulkanCompletionToken& token) noexcept
 {
   auto* record = Find(acquired.index);
-  if (!record || record->state != VulkanWaylandImageState::ACQUIRED ||
-      acquired.swapchainGeneration != m_generation ||
-      acquired.imageGeneration != record->imageGeneration || !token.IsValid())
+  if (!record || acquired.swapchainGeneration != m_generation ||
+      acquired.imageGeneration != record->imageGeneration ||
+      token.presentationGeneration != m_generation)
+    return VulkanWaylandFrameStatus::STALE_GENERATION;
+  if (record->state != VulkanWaylandImageState::ACQUIRED || !token.IsValid())
     return VulkanWaylandFrameStatus::INVALID_STATE;
   record->completion = token;
   record->state = VulkanWaylandImageState::SUBMITTED;
@@ -78,9 +80,10 @@ VulkanWaylandFrameStatus VulkanWaylandFrameLifecycle::Present(
     const VulkanWaylandAcquiredImage& acquired) noexcept
 {
   auto* record = Find(acquired.index);
-  if (!record || record->state != VulkanWaylandImageState::SUBMITTED ||
-      acquired.swapchainGeneration != m_generation ||
+  if (!record || acquired.swapchainGeneration != m_generation ||
       acquired.imageGeneration != record->imageGeneration)
+    return VulkanWaylandFrameStatus::STALE_GENERATION;
+  if (record->state != VulkanWaylandImageState::SUBMITTED)
     return VulkanWaylandFrameStatus::INVALID_STATE;
   auto queue = queueAuthority.Queue(presentQueue);
   auto lock = queueAuthority.Acquire(presentQueue);
@@ -108,11 +111,11 @@ VulkanWaylandFrameStatus VulkanWaylandFrameLifecycle::RetireOnReacquisition(
     const VulkanWaylandAcquiredImage& acquired) noexcept
 {
   auto* record = Find(acquired.index);
-  if (!record || record->state != VulkanWaylandImageState::PRESENTED)
-    return VulkanWaylandFrameStatus::INVALID_STATE;
-  if (acquired.swapchainGeneration != m_generation ||
+  if (!record || acquired.swapchainGeneration != m_generation ||
       acquired.imageGeneration != record->imageGeneration)
     return VulkanWaylandFrameStatus::STALE_GENERATION;
+  if (record->state != VulkanWaylandImageState::PRESENTED)
+    return VulkanWaylandFrameStatus::INVALID_STATE;
   record->completion = {};
   record->state = VulkanWaylandImageState::ACQUIRED;
   return VulkanWaylandFrameStatus::SUCCESS;
