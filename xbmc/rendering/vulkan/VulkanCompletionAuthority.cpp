@@ -103,7 +103,10 @@ VulkanCompletionIssueStatus VulkanCompletionAuthority::IssueMarker(
   const auto queue = m_queueAuthority->Queue(m_queue);
   auto lock = m_queueAuthority->Acquire(m_queue);
   if (!queue || !lock || !lock->IsHeld())
+  {
+    token = {};
     return VulkanCompletionIssueStatus::QUEUE_NOT_REGISTERED;
+  }
 
   VkTimelineSemaphoreSubmitInfo timelineInfo{};
   timelineInfo.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
@@ -116,8 +119,11 @@ VulkanCompletionIssueStatus VulkanCompletionAuthority::IssueMarker(
   submitInfo.pSignalSemaphores = &m_semaphore;
   const VkResult result = m_api.queueSubmit(*queue, 1, &submitInfo, VK_NULL_HANDLE);
   if (result != VK_SUCCESS)
+  {
+    token = {};
     return result == VK_ERROR_DEVICE_LOST ? VulkanCompletionIssueStatus::DEVICE_LOST
                                           : VulkanCompletionIssueStatus::QUEUE_SUBMIT_FAILED;
+  }
 
   return VulkanCompletionIssueStatus::SUCCESS;
 }

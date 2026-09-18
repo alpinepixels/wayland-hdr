@@ -169,7 +169,40 @@ VulkanCommandSubmitStatus VulkanCommandPool::Submit(
     VulkanCompletionAuthority& completion,
     VulkanCompletionToken& token) noexcept
 {
-  return Submit(recording, identity, completion, {}, token);
+  token = {};
+  if (identity != m_identity || completion.ExecutionContext() != m_identity)
+    return VulkanCommandSubmitStatus::INVALID_EXECUTION_DOMAIN;
+  auto* slot = Find(recording);
+  if (slot == nullptr || slot->state != VulkanCommandSlotState::EXECUTABLE)
+    return VulkanCommandSubmitStatus::INVALID_COMMAND;
+  const auto queue = m_queueAuthority ? m_queueAuthority->Queue(m_queue) : std::nullopt;
+  auto lock = m_queueAuthority ? m_queueAuthority->Acquire(m_queue)
+                               : std::optional<VulkanQueueLock>{};
+  if (!queue || !lock || !lock->IsHeld())
+    return VulkanCommandSubmitStatus::QUEUE_NOT_REGISTERED;
+
+  VkSubmitInfo submitInfo{};
+  submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+  submitInfo.commandBufferCount = 1;
+  submitInfo.pCommandBuffers = &slot->commandBuffer;
+  const VkResult result = m_api.queueSubmit(*queue, 1, &submitInfo, VK_NULL_HANDLE);
+  if (result != VK_SUCCESS)
+  {
+    slot->state = VulkanCommandSlotState::SUBMITTED_EVIDENCE_UNAVAILABLE;
+    return result == VK_ERROR_DEVICE_LOST ? VulkanCommandSubmitStatus::DEVICE_LOST
+                                          : VulkanCommandSubmitStatus::QUEUE_SUBMIT_FAILED;
+  }
+  lock.reset();
+  m_completionAuthority = &completion;
+
+  if (completion.IssueMarker(token) != VulkanCompletionIssueStatus::SUCCESS)
+  {
+    slot->state = VulkanCommandSlotState::SUBMITTED_EVIDENCE_UNAVAILABLE;
+    return VulkanCommandSubmitStatus::COMPLETION_MARKER_FAILED;
+  }
+  slot->completion = token;
+  slot->state = VulkanCommandSlotState::SUBMITTED_PENDING;
+  return VulkanCommandSubmitStatus::SUCCESS;
 }
 
 VulkanCommandSubmitStatus VulkanCommandPool::Submit(
@@ -192,6 +225,18 @@ VulkanCommandSubmitStatus VulkanCommandPool::Submit(
                                : std::optional<VulkanQueueLock>{};
   if (!queue || !lock || !lock->IsHeld())
     return VulkanCommandSubmitStatus::QUEUE_NOT_REGISTERED;
+
+  for (uint32_t i = 0; i < synchronization.waitCount; ++i)
+  {
+    if (!synchronization.waits[i].IsValid())
+      return VulkanCommandSubmitStatus::INVALID_COMMAND;
+  }
+  for (uint32_t i = 0; i < synchronization.signalCount; ++i)
+  {
+    if (!synchronization.signals[i].IsValid())
+      return VulkanCommandSubmitStatus::INVALID_COMMAND;
+  }
+
   VulkanCompletionToken reservedToken;
   if (completion.ReserveMarker(reservedToken) != VulkanCompletionIssueStatus::SUCCESS)
   {
@@ -205,11 +250,6 @@ VulkanCommandSubmitStatus VulkanCommandPool::Submit(
   waitStages.reserve(synchronization.waitCount);
   for (uint32_t i = 0; i < synchronization.waitCount; ++i)
   {
-    if (!synchronization.waits[i].IsValid())
-    {
-      slot->state = VulkanCommandSlotState::SUBMITTED_EVIDENCE_UNAVAILABLE;
-      return VulkanCommandSubmitStatus::INVALID_COMMAND;
-    }
     waitSemaphores.push_back(synchronization.waits[i].semaphore);
     waitStages.push_back(synchronization.waits[i].stageMask);
   }
@@ -217,11 +257,6 @@ VulkanCommandSubmitStatus VulkanCommandPool::Submit(
   signalSemaphores.reserve(synchronization.signalCount + 1);
   for (uint32_t i = 0; i < synchronization.signalCount; ++i)
   {
-    if (!synchronization.signals[i].IsValid())
-    {
-      slot->state = VulkanCommandSlotState::SUBMITTED_EVIDENCE_UNAVAILABLE;
-      return VulkanCommandSubmitStatus::INVALID_COMMAND;
-    }
     signalSemaphores.push_back(synchronization.signals[i].semaphore);
   }
   signalSemaphores.push_back(completion.Semaphore());
