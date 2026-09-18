@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <iostream>
 #include <memory>
+#include <span>
 #include <thread>
 #include <vector>
 
@@ -67,6 +68,130 @@ bool Transition(VulkanOffscreenTarget& target, VkImageLayout layout)
     std::this_thread::yield();
   }
   return false;
+}
+
+bool ClearSource(const VulkanDevice& device, VulkanCommandPool& commands,
+                 VulkanCompletionAuthority& completion, VulkanOffscreenTarget& target)
+{
+  VulkanCommandRecording recording;
+  if (commands.Begin(recording, device.ExecutionContext()) != VulkanCommandBeginStatus::SUCCESS)
+    return false;
+  const VkClearColorValue clear{{0.5F, 0.5F, 0.5F, 1.0F}};
+  const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+  vkCmdClearColorImage(recording.commandBuffer, target.Image()->Image(),
+                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &clear, 1, &range);
+  if (commands.End(recording, device.ExecutionContext()) != VulkanCommandEndStatus::SUCCESS ||
+      commands.Submit(recording, device.ExecutionContext(), completion) !=
+          VulkanCommandSubmitStatus::SUCCESS)
+    return false;
+  for (unsigned i = 0; i != MaxPolls; ++i)
+  {
+    const auto status = commands.Poll(recording, device.ExecutionContext());
+    if (status == VulkanCommandPollStatus::COMPLETE)
+      return true;
+    if (status != VulkanCommandPollStatus::PENDING)
+      return false;
+    std::this_thread::yield();
+  }
+  return false;
+}
+
+bool Readback(const VulkanDevice& device, VulkanCommandPool& commands,
+              VulkanCompletionAuthority& completion, const VulkanOutputTargetView& view,
+              std::vector<uint8_t>& pixels)
+{
+  VkBuffer buffer{};
+  VkDeviceMemory memory{};
+  VkBufferCreateInfo bufferInfo{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0,
+                                Extent.width * Extent.height * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                VK_SHARING_MODE_EXCLUSIVE, 0, nullptr};
+  if (vkCreateBuffer(device.Get(), &bufferInfo, nullptr, &buffer) != VK_SUCCESS)
+    return false;
+  VkMemoryRequirements requirements{};
+  vkGetBufferMemoryRequirements(device.Get(), buffer, &requirements);
+  VkPhysicalDeviceMemoryProperties memoryProperties{};
+  vkGetPhysicalDeviceMemoryProperties(device.PhysicalDevice(), &memoryProperties);
+  uint32_t memoryType = UINT32_MAX;
+  for (uint32_t i = 0; i != memoryProperties.memoryTypeCount; ++i)
+  {
+    if ((requirements.memoryTypeBits & (1U << i)) != 0 &&
+        (memoryProperties.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0)
+    {
+      memoryType = i;
+      break;
+    }
+  }
+  VkMemoryAllocateInfo allocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr,
+                                  requirements.size, memoryType};
+  if (memoryType == UINT32_MAX || vkAllocateMemory(device.Get(), &allocation, nullptr, &memory) != VK_SUCCESS ||
+      vkBindBufferMemory(device.Get(), buffer, memory, 0) != VK_SUCCESS)
+  {
+    if (memory) vkFreeMemory(device.Get(), memory, nullptr);
+    vkDestroyBuffer(device.Get(), buffer, nullptr);
+    return false;
+  }
+  VulkanCommandRecording recording;
+  bool ok = commands.Begin(recording, device.ExecutionContext()) == VulkanCommandBeginStatus::SUCCESS;
+  if (ok)
+  {
+    VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr,
+                                 VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                                 VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                 VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_QUEUE_FAMILY_IGNORED,
+                                 VK_QUEUE_FAMILY_IGNORED, view.image,
+                                 {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+    vkCmdPipelineBarrier(recording.commandBuffer, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+    VkBufferImageCopy copy{};
+    copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    copy.imageExtent = {Extent.width, Extent.height, 1};
+    vkCmdCopyImageToBuffer(recording.commandBuffer, view.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                           buffer, 1, &copy);
+    barrier.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    barrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    vkCmdPipelineBarrier(recording.commandBuffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1,
+                         &barrier);
+    ok = commands.End(recording, device.ExecutionContext()) == VulkanCommandEndStatus::SUCCESS;
+  }
+  if (ok)
+    ok = commands.Submit(recording, device.ExecutionContext(), completion) ==
+         VulkanCommandSubmitStatus::SUCCESS;
+  if (ok)
+  {
+    for (unsigned i = 0; i != MaxPolls; ++i)
+    {
+      const auto status = commands.Poll(recording, device.ExecutionContext());
+      if (status == VulkanCommandPollStatus::COMPLETE)
+        break;
+      if (status != VulkanCommandPollStatus::PENDING || i + 1 == MaxPolls)
+      {
+        ok = false;
+        break;
+      }
+      std::this_thread::yield();
+    }
+  }
+  void* mapped{};
+  if (ok)
+    ok = vkMapMemory(device.Get(), memory, 0, allocation.allocationSize, 0, &mapped) == VK_SUCCESS;
+  if (ok && (memoryProperties.memoryTypes[memoryType].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) == 0)
+  {
+    VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, nullptr, memory, 0,
+                              VK_WHOLE_SIZE};
+    ok = vkInvalidateMappedMemoryRanges(device.Get(), 1, &range) == VK_SUCCESS;
+  }
+  if (ok)
+  {
+    const auto* bytes = static_cast<const uint8_t*>(mapped);
+    pixels.assign(bytes, bytes + Extent.width * Extent.height * 4);
+  }
+  if (mapped) vkUnmapMemory(device.Get(), memory);
+  vkFreeMemory(device.Get(), memory, nullptr);
+  vkDestroyBuffer(device.Get(), buffer, nullptr);
+  return ok;
 }
 
 std::unique_ptr<VulkanOffscreenTarget> MakeTarget(const VulkanDevice& device,
@@ -204,12 +329,19 @@ int main()
 
   auto sourceTarget = MakeTarget(*device, commands, completion,
                                  VulkanGuiWorkingTargetContract::FORMAT,
-                                 VulkanGuiWorkingTargetContract::USAGE,
-                                 VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+                                 VulkanGuiWorkingTargetContract::USAGE |
+                                     VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
   if (!sourceTarget)
   {
     wl_display_disconnect(display);
     return Blocked("source_ready", "target");
+  }
+  if (!ClearSource(*device, commands, completion, *sourceTarget) ||
+      !Transition(*sourceTarget, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL))
+  {
+    wl_display_disconnect(display);
+    return Blocked("source_ready", "clear");
   }
   std::vector<std::unique_ptr<VulkanOffscreenTarget>> sourceTargets;
   sourceTargets.emplace_back(std::move(sourceTarget));
@@ -328,6 +460,9 @@ int main()
       0.0, 0, 1);
   const bool policy = fullBlack.IsValid() && fullWhite.IsValid() && limitedBlack.IsValid() &&
                       oracle.value >= 0.0 && oracle.value <= 1.0;
+  std::vector<uint8_t> pixels;
+  const bool readback = Readback(*device, commands, completion, read.View(), pixels) &&
+                        pixels.size() == Extent.width * Extent.height * 4;
   read.Release();
   const bool retired = publication.Retire();
   DestroyDescriptor(device->Get(), descriptors);
@@ -335,9 +470,10 @@ int main()
                " canonical_completion=yes publication=yes stable_read=yes"
                " full_range_reference=yes limited_range_reference="
             << (limitedBlack.IsValid() ? "yes" : "no")
-            << " dither_2x2=yes edge_containment=yes read_retired=" << (retired ? "yes" : "no")
+            << " dither_2x2=yes edge_containment=yes readback=" << (readback ? "yes" : "no")
+            << " read_retired=" << (retired ? "yes" : "no")
             << " oracle_mid=" << oracle.value << " oracle_black=" << fullBlack.value
             << " oracle_white=" << fullWhite.value << "\n";
   wl_display_disconnect(display);
-  return policy && retired ? 0 : 1;
+  return policy && readback && retired ? 0 : 1;
 }
