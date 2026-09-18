@@ -130,6 +130,13 @@ public:
   [[nodiscard]] VulkanCompositionTargetPoolStatus Poll() noexcept;
   [[nodiscard]] VulkanCompositionTargetPoolStatus ReleaseCompleted(
       VulkanCompositionTargetLease& lease) noexcept;
+  [[nodiscard]] bool RecordLayoutBarrier(const VulkanCompositionTargetLease& lease,
+                                         VkCommandBuffer commandBuffer,
+                                         VkImageLayout oldLayout,
+                                         VkImageLayout newLayout) noexcept;
+  [[nodiscard]] bool CommitLayout(const VulkanCompositionTargetLease& lease,
+                                  VkImageLayout expectedOld,
+                                  VkImageLayout newLayout) noexcept;
 
   [[nodiscard]] VulkanCompositionTargetSlotState State(std::size_t slot) const noexcept;
   [[nodiscard]] std::size_t SlotCount() const noexcept { return m_slots.size(); }

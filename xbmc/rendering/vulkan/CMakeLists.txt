@@ -30,6 +30,8 @@ set(SOURCES VulkanLifetime.cpp
             VulkanQueueAuthority.cpp
             VulkanPresentationState.cpp)
 list(APPEND SOURCES VulkanSdrOutputPipeline.cpp)
+list(APPEND SOURCES VulkanCompletedSdrOutput.cpp)
+list(APPEND SOURCES VulkanSdrOutputExecutor.cpp)
 
 set(HEADERS VulkanDevice.h
             VulkanCompletionAuthority.h
@@ -77,6 +79,8 @@ set(HEADERS VulkanDevice.h
             VulkanWaylandSurfaceFacts.h
             VulkanGuiShaderSet.h)
 list(APPEND HEADERS VulkanSdrOutputPipeline.h)
+list(APPEND HEADERS VulkanCompletedSdrOutput.h)
+list(APPEND HEADERS VulkanSdrOutputExecutor.h)
 
 list(APPEND SOURCES VulkanCompositionPipeline.cpp)
 list(APPEND SOURCES VulkanOutputTransformContract.cpp)

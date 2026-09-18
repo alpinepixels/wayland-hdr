@@ -244,6 +244,29 @@ VulkanOutputTargetPoolStatus VulkanOutputTargetPool::RetireComplete(
   return VulkanOutputTargetPoolStatus::RETIRED;
 }
 
+bool VulkanOutputTargetPool::RecordLayoutBarrier(const VulkanOutputTargetLease& lease,
+                                                VkCommandBuffer commandBuffer,
+                                                VkImageLayout oldLayout,
+                                                VkImageLayout newLayout) noexcept
+{
+  auto* target = Find(lease.m_handle);
+  return target != nullptr && lease.m_active && target->state == VulkanOutputTargetState::ACQUIRED &&
+         target->target && target->target->Resource() &&
+         target->target->Resource()->RecordLayoutBarrier(commandBuffer, oldLayout, newLayout);
+}
+
+bool VulkanOutputTargetPool::CommitLayout(const VulkanOutputTargetLease& lease,
+                                          VkImageLayout expectedOld,
+                                          VkImageLayout newLayout) noexcept
+{
+  auto* target = Find(lease.m_handle);
+  if (!target || !lease.m_active || !target->target || !target->target->Resource() ||
+      !target->target->Resource()->CommitRecordedLayout(expectedOld, newLayout))
+    return false;
+  target->view.layout = newLayout;
+  return true;
+}
+
 VulkanOutputTargetState VulkanOutputTargetPool::State(std::size_t slot) const noexcept
 {
   return slot < m_targets.size() ? m_targets[slot].state : VulkanOutputTargetState::RETIRING;

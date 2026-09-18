@@ -163,6 +163,13 @@ public:
       const VulkanOutputTargetHandle& handle) noexcept;
   [[nodiscard]] VulkanOutputTargetPoolStatus RetireComplete(
       VulkanOutputTargetLease& lease) noexcept;
+  [[nodiscard]] bool RecordLayoutBarrier(const VulkanOutputTargetLease& lease,
+                                         VkCommandBuffer commandBuffer,
+                                         VkImageLayout oldLayout,
+                                         VkImageLayout newLayout) noexcept;
+  [[nodiscard]] bool CommitLayout(const VulkanOutputTargetLease& lease,
+                                  VkImageLayout expectedOld,
+                                  VkImageLayout newLayout) noexcept;
 
   [[nodiscard]] VulkanOutputTargetState State(std::size_t slot) const noexcept;
   [[nodiscard]] std::size_t TargetCount() const noexcept { return m_targets.size(); }
