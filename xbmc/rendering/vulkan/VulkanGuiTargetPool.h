@@ -97,6 +97,8 @@ public:
   [[nodiscard]] VkExtent2D Extent() const noexcept;
   [[nodiscard]] VkFormat Format() const noexcept;
   [[nodiscard]] VkImageLayout Layout() const noexcept;
+  [[nodiscard]] VkImageUsageFlags Usage() const noexcept;
+  [[nodiscard]] uint64_t ImageGeneration() const noexcept;
   [[nodiscard]] const VulkanGuiTargetSlotIdentity& Identity() const noexcept { return m_identity; }
 
 private:
@@ -131,6 +133,10 @@ public:
       std::optional<VulkanGuiCompletedTargetLease>& lease) noexcept;
   [[nodiscard]] VulkanGuiTargetPoolStatus ReleaseUnconsumed(
       VulkanGuiCompletedTargetLease& lease) noexcept;
+  [[nodiscard]] VulkanGuiTargetPoolStatus RecordConsumerUse(
+      VulkanGuiCompletedTargetLease& lease, const VulkanCompletionToken& token) noexcept;
+  [[nodiscard]] VulkanGuiTargetPoolStatus FinishConsumerUse(
+      VulkanGuiCompletedTargetLease& lease) noexcept;
   [[nodiscard]] VulkanGuiTargetPoolStatus MarkConsumerPending(
       VulkanGuiCompletedTargetLease& lease, const VulkanCompletionToken& token) noexcept;
   [[nodiscard]] VulkanGuiTargetPoolStatus Poll() noexcept;
@@ -142,6 +148,10 @@ public:
   {
     return m_executionContext;
   }
+  [[nodiscard]] VulkanCompletionAuthority* CompletionAuthority() const noexcept
+  {
+    return m_completion;
+  }
 
 private:
   struct Slot
@@ -151,6 +161,7 @@ private:
     uint64_t generation{};
     VulkanGuiTargetSlotIdentity identity;
     VulkanCompletionToken consumerToken;
+    bool consumerUseRecorded{};
   };
 
   [[nodiscard]] Slot* Find(const VulkanGuiTargetSlotIdentity&) noexcept;

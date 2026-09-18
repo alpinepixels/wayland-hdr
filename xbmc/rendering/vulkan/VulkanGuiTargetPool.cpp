@@ -61,6 +61,21 @@ VkImageLayout VulkanGuiCompletedTargetView::Layout() const noexcept
   return m_lease ? m_lease->m_layout : VK_IMAGE_LAYOUT_UNDEFINED;
 }
 
+VkImageUsageFlags VulkanGuiCompletedTargetView::Usage() const noexcept
+{
+  if (!IsValid())
+    return 0;
+  return m_lease->m_pool->Find(m_lease->m_identity)->target->Image()->Usage();
+}
+
+uint64_t VulkanGuiCompletedTargetView::ImageGeneration() const noexcept
+{
+  if (!IsValid())
+    return 0;
+  const auto* target = m_lease->m_pool->Find(m_lease->m_identity)->target.get();
+  return target->ImageGeneration();
+}
+
 VulkanGuiCompletedTargetLease::VulkanGuiCompletedTargetLease(
     VulkanGuiCompletedTargetLease&& other) noexcept
   : m_pool(std::exchange(other.m_pool, nullptr)), m_identity(other.m_identity),
@@ -105,7 +120,9 @@ VulkanGuiTargetPool::VulkanGuiTargetPool(
     if (!target || target->State() != VulkanOffscreenTargetState::READY || !target->Image() ||
         target->ExecutionContext() != m_executionContext || target->Image()->Extent().width != m_extent.width ||
         target->Image()->Extent().height != m_extent.height ||
-        target->Image()->Layout() != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL ||
+        (target->Image()->Layout() != VK_IMAGE_LAYOUT_UNDEFINED &&
+         target->Image()->Layout() != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL &&
+         target->Image()->Layout() != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) ||
         !VulkanGuiWorkingTargetContract::Matches(*target))
     {
       m_slots.clear();
@@ -115,6 +132,8 @@ VulkanGuiTargetPool::VulkanGuiTargetPool(
     slot.identity = {m_poolGeneration, m_slots.size(), 0, m_executionContext,
                      target->ImageGeneration()};
     slot.target = std::move(target);
+    slot.consumerToken = {};
+    slot.consumerUseRecorded = false;
     m_slots.emplace_back(std::move(slot));
   }
 }
@@ -190,15 +209,18 @@ VulkanGuiTargetPoolStatus VulkanGuiTargetPool::ReleaseUnconsumed(
     VulkanGuiCompletedTargetLease& lease) noexcept
 {
   auto* slot = Find(lease.m_identity);
-  if (!slot || !lease.m_active || slot->state != VulkanGuiTargetSlotState::CONSUMER_OWNED)
+  if (!slot || !lease.m_active || slot->state != VulkanGuiTargetSlotState::CONSUMER_OWNED ||
+      slot->consumerUseRecorded)
     return VulkanGuiTargetPoolStatus::INVALID_LEASE;
   slot->state = VulkanGuiTargetSlotState::FREE;
+  slot->consumerToken = {};
+  slot->consumerUseRecorded = false;
   lease.m_active = false;
   lease.m_pool = nullptr;
   return VulkanGuiTargetPoolStatus::ACQUIRED;
 }
 
-VulkanGuiTargetPoolStatus VulkanGuiTargetPool::MarkConsumerPending(
+VulkanGuiTargetPoolStatus VulkanGuiTargetPool::RecordConsumerUse(
     VulkanGuiCompletedTargetLease& lease, const VulkanCompletionToken& token) noexcept
 {
   auto* slot = Find(lease.m_identity);
@@ -207,11 +229,31 @@ VulkanGuiTargetPoolStatus VulkanGuiTargetPool::MarkConsumerPending(
       token.executionContext != m_completion->ExecutionContext() ||
       token.queue != m_completion->QueueCoordinate() || token.semaphore != m_completion->Semaphore())
     return VulkanGuiTargetPoolStatus::INVALID_LEASE;
+  if (slot->consumerUseRecorded && token.timelineValue <= slot->consumerToken.timelineValue)
+    return VulkanGuiTargetPoolStatus::INVALID_LEASE;
   slot->consumerToken = token;
+  slot->consumerUseRecorded = true;
+  return VulkanGuiTargetPoolStatus::ACQUIRED;
+}
+
+VulkanGuiTargetPoolStatus VulkanGuiTargetPool::FinishConsumerUse(
+    VulkanGuiCompletedTargetLease& lease) noexcept
+{
+  auto* slot = Find(lease.m_identity);
+  if (!slot || !lease.m_active || slot->state != VulkanGuiTargetSlotState::CONSUMER_OWNED ||
+      !slot->consumerUseRecorded || !slot->consumerToken.IsValid())
+    return VulkanGuiTargetPoolStatus::INVALID_LEASE;
   slot->state = VulkanGuiTargetSlotState::CONSUMER_PENDING;
   lease.m_active = false;
   lease.m_pool = nullptr;
   return VulkanGuiTargetPoolStatus::ACQUIRED;
+}
+
+VulkanGuiTargetPoolStatus VulkanGuiTargetPool::MarkConsumerPending(
+    VulkanGuiCompletedTargetLease& lease, const VulkanCompletionToken& token) noexcept
+{
+  const auto recorded = RecordConsumerUse(lease, token);
+  return recorded == VulkanGuiTargetPoolStatus::ACQUIRED ? FinishConsumerUse(lease) : recorded;
 }
 
 VulkanGuiTargetPoolStatus VulkanGuiTargetPool::Poll() noexcept
@@ -224,6 +266,7 @@ VulkanGuiTargetPoolStatus VulkanGuiTargetPool::Poll() noexcept
     if (status == VulkanCompletionPollStatus::COMPLETE)
     {
       slot.consumerToken = {};
+      slot.consumerUseRecorded = false;
       slot.state = VulkanGuiTargetSlotState::FREE;
     }
     else if (status == VulkanCompletionPollStatus::QUERY_FAILED ||
@@ -248,6 +291,7 @@ void VulkanGuiTargetPool::Contain(Slot& slot) noexcept
     slot.target->m_image->AbandonForDeviceTeardown();
   slot.state = VulkanGuiTargetSlotState::CONTAINED;
   slot.consumerToken = {};
+  slot.consumerUseRecorded = false;
 }
 
 void VulkanGuiTargetPool::AbandonLease(VulkanGuiCompletedTargetLease& lease) noexcept

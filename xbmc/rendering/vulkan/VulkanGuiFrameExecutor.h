@@ -29,6 +29,7 @@ enum class VulkanGuiFrameStatus
   COMMAND_END_FAILED,
   SUBMISSION_FAILED,
   DRAW_FAILED,
+  LAYOUT_TRANSITION_FAILED,
 };
 
 struct VulkanGuiFrameTransaction
@@ -36,6 +37,7 @@ struct VulkanGuiFrameTransaction
   VulkanCommandRecording recording;
   GraphicsExecutionContextIdentity executionContext;
   uint64_t targetGeneration{};
+  VkImageLayout initialLayout{VK_IMAGE_LAYOUT_UNDEFINED};
   uint64_t sequence{};
   [[nodiscard]] bool IsValid() const noexcept
   {
@@ -79,6 +81,7 @@ private:
   VulkanGuiOffscreenDrawNativeApi m_api;
   VulkanGuiFrameExecutorState m_state{VulkanGuiFrameExecutorState::TARGET_UNAVAILABLE};
   VulkanCommandRecording m_recording;
+  VkImageLayout m_initialLayout{VK_IMAGE_LAYOUT_UNDEFINED};
   std::vector<VulkanGuiTextureBindingLease> m_leases;
   std::vector<std::unique_ptr<VulkanGuiGeometryBuffer>> m_geometry;
   uint64_t m_sequence{};

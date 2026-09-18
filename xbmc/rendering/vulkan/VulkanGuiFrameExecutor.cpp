@@ -17,7 +17,9 @@ VulkanGuiFrameExecutor::VulkanGuiFrameExecutor(
       m_target->State() == VulkanOffscreenTargetState::READY &&
       m_target->ExecutionContext() == m_identity && m_pipelines->ExecutionContext() == m_identity &&
       m_completion->ExecutionContext() == m_identity && m_target->Image() &&
-      m_target->Image()->Layout() == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL &&
+      (m_target->Image()->Layout() == VK_IMAGE_LAYOUT_UNDEFINED ||
+       m_target->Image()->Layout() == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL ||
+       m_target->Image()->Layout() == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) &&
       VulkanGuiWorkingTargetContract::Matches(*m_target))
     m_state = VulkanGuiFrameExecutorState::READY;
 }
@@ -36,12 +38,22 @@ VulkanGuiFrameStatus VulkanGuiFrameExecutor::BeginFrame() noexcept
     return VulkanGuiFrameStatus::INVALID_STATE;
   if (m_target->ExecutionContext() != m_identity || m_pipelines->ExecutionContext() != m_identity ||
       m_completion->ExecutionContext() != m_identity ||
-      m_target->Image()->Layout() != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)
+      (m_target->Image()->Layout() != VK_IMAGE_LAYOUT_UNDEFINED &&
+       m_target->Image()->Layout() != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL &&
+       m_target->Image()->Layout() != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL))
     return VulkanGuiFrameStatus::INVALID_EXECUTION_DOMAIN;
   if (!m_api.beginRendering || !m_api.endRendering)
     return VulkanGuiFrameStatus::INVALID_EXECUTOR;
   if (m_commandPool->Begin(m_recording, m_identity) != VulkanCommandBeginStatus::SUCCESS)
     return VulkanGuiFrameStatus::COMMAND_BEGIN_FAILED;
+  m_initialLayout = m_target->Image()->Layout();
+  if (m_initialLayout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL &&
+      !m_target->RecordLayoutBarrier(m_recording.commandBuffer, m_initialLayout,
+                                     VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL))
+  {
+    Contain();
+    return VulkanGuiFrameStatus::LAYOUT_TRANSITION_FAILED;
+  }
 
   VkRenderingAttachmentInfo attachment{};
   attachment.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
@@ -95,6 +107,13 @@ VulkanGuiFrameStatus VulkanGuiFrameExecutor::EndFrame(VulkanGuiFrameTransaction&
   if (!m_api.endRendering)
     return VulkanGuiFrameStatus::INVALID_EXECUTOR;
   m_api.endRendering(m_recording.commandBuffer);
+  if (!m_target->RecordLayoutBarrier(m_recording.commandBuffer,
+                                     VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL))
+  {
+    Contain();
+    return VulkanGuiFrameStatus::LAYOUT_TRANSITION_FAILED;
+  }
   if (m_commandPool->End(m_recording, m_identity) != VulkanCommandEndStatus::SUCCESS)
     return VulkanGuiFrameStatus::COMMAND_END_FAILED;
   if (m_commandPool->Submit(m_recording, m_identity, *m_completion) != VulkanCommandSubmitStatus::SUCCESS)
@@ -102,7 +121,7 @@ VulkanGuiFrameStatus VulkanGuiFrameExecutor::EndFrame(VulkanGuiFrameTransaction&
     Contain();
     return VulkanGuiFrameStatus::SUBMISSION_FAILED;
   }
-  m_pending = {m_recording, m_identity, m_target->ImageGeneration(), ++m_sequence};
+  m_pending = {m_recording, m_identity, m_target->ImageGeneration(), m_initialLayout, ++m_sequence};
   transaction = m_pending;
   m_state = VulkanGuiFrameExecutorState::FRAME_PENDING;
   return VulkanGuiFrameStatus::SUCCESS;
@@ -121,6 +140,12 @@ VulkanGuiOffscreenPollStatus VulkanGuiFrameExecutor::Poll(
     return VulkanGuiOffscreenPollStatus::PENDING;
   if (status == VulkanCommandPollStatus::COMPLETE)
   {
+    if (!m_target || !m_target->CommitRecordedLayout(m_pending.initialLayout,
+                                                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL))
+    {
+      Contain();
+      return VulkanGuiOffscreenPollStatus::CONTAINED;
+    }
     m_leases.clear();
     m_geometry.clear();
     m_state = VulkanGuiFrameExecutorState::COMPLETED;
@@ -134,7 +159,7 @@ std::optional<VulkanCompletedDrawTarget> VulkanGuiFrameExecutor::TakeCompletedTa
 {
   if (m_state != VulkanGuiFrameExecutorState::COMPLETED || !m_target || !m_target->Image() ||
       m_target->State() != VulkanOffscreenTargetState::READY || m_target->ExecutionContext() != m_identity ||
-      m_target->Image()->Layout() != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)
+      m_target->Image()->Layout() != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
     return std::nullopt;
   auto result = VulkanCompletedDrawTarget{std::move(m_target), m_identity, m_pending.targetGeneration, m_sequence};
   m_pending = {};
@@ -148,7 +173,9 @@ bool VulkanGuiFrameExecutor::InstallTarget(std::unique_ptr<VulkanOffscreenTarget
       !m_pipelines || !m_pipelines->IsValid() ||
       target->State() != VulkanOffscreenTargetState::READY || !target->Image() ||
       target->ExecutionContext() != m_identity ||
-      target->Image()->Layout() != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL ||
+      (target->Image()->Layout() != VK_IMAGE_LAYOUT_UNDEFINED &&
+       target->Image()->Layout() != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL &&
+       target->Image()->Layout() != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) ||
       !VulkanGuiWorkingTargetContract::Matches(*target) ||
       target->Image()->Format() != m_pipelines->Opaque().ColorFormat())
     return false;

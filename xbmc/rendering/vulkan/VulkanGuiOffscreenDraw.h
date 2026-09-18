@@ -52,6 +52,7 @@ enum class VulkanGuiOffscreenDrawStatus
   COMMAND_BEGIN_FAILED,
   COMMAND_END_FAILED,
   SUBMISSION_FAILED,
+  LAYOUT_TRANSITION_FAILED,
 };
 
 enum class VulkanGuiOffscreenPollStatus { PENDING, COMPLETE, INVALID_TRANSACTION, CONTAINED };
@@ -82,6 +83,7 @@ struct VulkanGuiOffscreenDrawTransaction
 {
   VulkanOffscreenDrawTransaction base;
   uint64_t targetGeneration{};
+  VkImageLayout initialLayout{VK_IMAGE_LAYOUT_UNDEFINED};
   [[nodiscard]] bool IsValid() const noexcept
   {
     return base.IsValid() && targetGeneration == base.targetGeneration;

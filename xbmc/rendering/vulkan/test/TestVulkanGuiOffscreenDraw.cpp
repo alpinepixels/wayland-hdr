@@ -36,6 +36,8 @@ struct State
   VkPipeline accumulator{reinterpret_cast<VkPipeline>(0xc2)};
   VkPipeline expectedOpaque{}; VkPipeline expectedAccumulator{};
   int descriptorFrees{}; int descriptorAllocates{};
+  std::vector<VkImageMemoryBarrier> layoutBarriers;
+  std::vector<std::array<VkPipelineStageFlags, 2>> barrierStages;
   VkResult bufferCreate{VK_SUCCESS}; VkResult allocate{VK_SUCCESS}; VkResult bind{VK_SUCCESS}; VkResult map{VK_SUCCESS};
   int bufferDestroy{}; int memoryFree{};
 };
@@ -75,9 +77,15 @@ VulkanGuiSamplerNativeApi SamplerApi() { return {CreateSampler, DestroySampler};
 VulkanGuiDescriptorNativeApi DescriptorApi()
 { return {CreateSetLayout, DestroySetLayout, CreateDescriptorPool, DestroyDescriptorPool, AllocateSet, FreeSet, UpdateSet}; }
 
-void VKAPI_PTR Barrier(VkCommandBuffer, VkPipelineStageFlags, VkPipelineStageFlags, VkDependencyFlags, uint32_t,
-                       const VkMemoryBarrier*, uint32_t, const VkBufferMemoryBarrier*, uint32_t,
-                       const VkImageMemoryBarrier*) {}
+void VKAPI_PTR Barrier(VkCommandBuffer, VkPipelineStageFlags srcStage, VkPipelineStageFlags dstStage, VkDependencyFlags, uint32_t,
+                       const VkMemoryBarrier*, uint32_t, const VkBufferMemoryBarrier*, uint32_t n,
+                       const VkImageMemoryBarrier* barriers)
+{
+  if (n != 0 && barriers)
+    state->layoutBarriers.insert(state->layoutBarriers.end(), barriers, barriers + n);
+  if (n != 0)
+    state->barrierStages.push_back({srcStage, dstStage});
+}
 void VKAPI_PTR Copy(VkCommandBuffer, VkBuffer, VkImage, VkImageLayout, uint32_t, const VkBufferImageCopy*) {}
 VulkanGuiTextureUploadNativeApi UploadApi()
 {
@@ -180,6 +188,8 @@ protected:
     ASSERT_EQ(consumer->State(), VulkanGuiFrameExecutorState::READY);
     state->command.counter = completion->LastAllocatedValue();
     state->command.events.clear();
+    state->layoutBarriers.clear();
+    state->barrierStages.clear();
   }
   void TearDown() override { consumer.reset(); resolver.reset(); resolverPool.reset(); frame.reset(); draw.reset(); pipelines.reset(); binding.reset(); nearestBinding.reset(); descriptors.reset(); samplers.reset(); completion.reset(); pool.reset(); queues.reset(); TEST::g_state=nullptr; delete state; state=nullptr; }
   std::shared_ptr<VulkanGuiTextureBinding> MakeBinding(VulkanGuiSamplingPolicy policy)
@@ -343,7 +353,7 @@ TEST_F(VulkanGuiOffscreenDrawTest, TargetPoolProducerConsumerProducerLifecycle)
   EXPECT_EQ(view.Format(), VulkanGuiWorkingTargetContract::FORMAT);
   EXPECT_EQ(view.Extent().width, 64U);
   EXPECT_EQ(view.Extent().height, 32U);
-  EXPECT_EQ(view.Layout(), VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+  EXPECT_EQ(view.Layout(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 
   VulkanCompletionToken consumerToken;
   state->command.counter = completion->LastAllocatedValue();
@@ -357,8 +367,22 @@ TEST_F(VulkanGuiOffscreenDrawTest, TargetPoolProducerConsumerProducerLifecycle)
   EXPECT_EQ(targetPool.Poll(), VulkanGuiTargetPoolStatus::ACQUIRED);
   EXPECT_EQ(targetPool.State(0), VulkanGuiTargetSlotState::FREE);
 
+  state->layoutBarriers.clear();
   ASSERT_EQ(targetPool.AcquireForGui(*frame), VulkanGuiTargetPoolStatus::ACQUIRED);
-  EXPECT_EQ(frame->State(), VulkanGuiFrameExecutorState::READY);
+  state->command.counter = completion->LastAllocatedValue();
+  ASSERT_EQ(frame->BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
+  ASSERT_EQ(state->layoutBarriers.size(), 1U);
+  EXPECT_EQ(state->layoutBarriers[0].oldLayout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+  EXPECT_EQ(state->layoutBarriers[0].newLayout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+  VulkanGuiFrameTransaction recycledTransaction;
+  ASSERT_EQ(frame->EndFrame(recycledTransaction), VulkanGuiFrameStatus::SUCCESS);
+  ASSERT_EQ(state->layoutBarriers.size(), 2U);
+  EXPECT_EQ(state->layoutBarriers[1].oldLayout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+  EXPECT_EQ(state->layoutBarriers[1].newLayout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+  state->command.counter = UINT64_MAX;
+  ASSERT_EQ(frame->Poll(recycledTransaction), VulkanGuiOffscreenPollStatus::COMPLETE);
+  ASSERT_TRUE(frame->TakeCompletedTarget().has_value());
+  EXPECT_EQ(frame->State(), VulkanGuiFrameExecutorState::TARGET_UNAVAILABLE);
 }
 
 TEST_F(VulkanGuiOffscreenDrawTest, TargetPoolExplicitUnconsumedRelease)
@@ -566,6 +590,146 @@ TEST_F(VulkanGuiOffscreenDrawTest, ReplacementPoolRejectsOldPoolProvenance)
   EXPECT_EQ(poolB->AcquireForGui(*frame), VulkanGuiTargetPoolStatus::ACQUIRED);
 }
 
+TEST_F(VulkanGuiOffscreenDrawTest, RetainedConsumerReadCanBeFinalized)
+{
+  auto targetPool = MakeTwoSlotPool(60);
+  ASSERT_TRUE(targetPool);
+  std::optional<VulkanGuiCompletedTargetLease> lease;
+  VulkanGuiFrameTransaction transaction;
+  ASSERT_TRUE(ProducePoolSlot(*targetPool, lease, transaction));
+  state->command.counter = completion->LastAllocatedValue();
+  VulkanCompletionToken token;
+  ASSERT_EQ(completion->IssueMarker(token), VulkanCompletionIssueStatus::SUCCESS);
+  EXPECT_EQ(targetPool->RecordConsumerUse(*lease, token), VulkanGuiTargetPoolStatus::ACQUIRED);
+  EXPECT_EQ(targetPool->State(0), VulkanGuiTargetSlotState::CONSUMER_OWNED);
+  EXPECT_EQ(targetPool->FinishConsumerUse(*lease), VulkanGuiTargetPoolStatus::ACQUIRED);
+  EXPECT_FALSE(lease->IsValid());
+  EXPECT_EQ(targetPool->State(0), VulkanGuiTargetSlotState::CONSUMER_PENDING);
+}
+
+TEST_F(VulkanGuiOffscreenDrawTest, RetainedConsumerReadUsesLatestMarker)
+{
+  auto targetPool = MakeTwoSlotPool(61);
+  ASSERT_TRUE(targetPool);
+  std::optional<VulkanGuiCompletedTargetLease> lease;
+  VulkanGuiFrameTransaction transaction;
+  ASSERT_TRUE(ProducePoolSlot(*targetPool, lease, transaction));
+  VulkanCompletionToken tokens[3];
+  for (auto& token : tokens)
+  {
+    state->command.counter = completion->LastAllocatedValue();
+    ASSERT_EQ(completion->IssueMarker(token), VulkanCompletionIssueStatus::SUCCESS);
+    ASSERT_EQ(targetPool->RecordConsumerUse(*lease, token), VulkanGuiTargetPoolStatus::ACQUIRED);
+  }
+  ASSERT_EQ(targetPool->FinishConsumerUse(*lease), VulkanGuiTargetPoolStatus::ACQUIRED);
+  state->command.counter = tokens[1].timelineValue;
+  EXPECT_EQ(targetPool->Poll(), VulkanGuiTargetPoolStatus::ACQUIRED);
+  EXPECT_EQ(targetPool->State(0), VulkanGuiTargetSlotState::CONSUMER_PENDING);
+  state->command.counter = tokens[2].timelineValue;
+  EXPECT_EQ(targetPool->Poll(), VulkanGuiTargetPoolStatus::ACQUIRED);
+  EXPECT_EQ(targetPool->State(0), VulkanGuiTargetSlotState::FREE);
+}
+
+TEST_F(VulkanGuiOffscreenDrawTest, RetainedConsumerReadRejectsRegressiveAndWrongTokens)
+{
+  auto targetPool = MakeTwoSlotPool(62);
+  ASSERT_TRUE(targetPool);
+  std::optional<VulkanGuiCompletedTargetLease> lease;
+  VulkanGuiFrameTransaction transaction;
+  ASSERT_TRUE(ProducePoolSlot(*targetPool, lease, transaction));
+  state->command.counter = completion->LastAllocatedValue();
+  VulkanCompletionToken first;
+  ASSERT_EQ(completion->IssueMarker(first), VulkanCompletionIssueStatus::SUCCESS);
+  ASSERT_EQ(targetPool->RecordConsumerUse(*lease, first), VulkanGuiTargetPoolStatus::ACQUIRED);
+  EXPECT_EQ(targetPool->RecordConsumerUse(*lease, first), VulkanGuiTargetPoolStatus::INVALID_LEASE);
+  auto wrong = first;
+  wrong.executionContext = {};
+  EXPECT_EQ(targetPool->RecordConsumerUse(*lease, wrong), VulkanGuiTargetPoolStatus::INVALID_LEASE);
+  state->command.counter = completion->LastAllocatedValue();
+  VulkanCompletionToken later;
+  ASSERT_EQ(completion->IssueMarker(later), VulkanCompletionIssueStatus::SUCCESS);
+  EXPECT_EQ(targetPool->RecordConsumerUse(*lease, later), VulkanGuiTargetPoolStatus::ACQUIRED);
+  EXPECT_EQ(targetPool->FinishConsumerUse(*lease), VulkanGuiTargetPoolStatus::ACQUIRED);
+}
+
+TEST_F(VulkanGuiOffscreenDrawTest, RetainedConsumerReadRejectsUnconsumedReleaseAndDoubleFinalize)
+{
+  auto targetPool = MakeTwoSlotPool(63);
+  ASSERT_TRUE(targetPool);
+  std::optional<VulkanGuiCompletedTargetLease> lease;
+  VulkanGuiFrameTransaction transaction;
+  ASSERT_TRUE(ProducePoolSlot(*targetPool, lease, transaction));
+  EXPECT_EQ(targetPool->FinishConsumerUse(*lease), VulkanGuiTargetPoolStatus::INVALID_LEASE);
+  state->command.counter = completion->LastAllocatedValue();
+  VulkanCompletionToken token;
+  ASSERT_EQ(completion->IssueMarker(token), VulkanCompletionIssueStatus::SUCCESS);
+  ASSERT_EQ(targetPool->RecordConsumerUse(*lease, token), VulkanGuiTargetPoolStatus::ACQUIRED);
+  EXPECT_EQ(targetPool->ReleaseUnconsumed(*lease), VulkanGuiTargetPoolStatus::INVALID_LEASE);
+  ASSERT_EQ(targetPool->FinishConsumerUse(*lease), VulkanGuiTargetPoolStatus::ACQUIRED);
+  EXPECT_EQ(targetPool->FinishConsumerUse(*lease), VulkanGuiTargetPoolStatus::INVALID_LEASE);
+}
+
+TEST_F(VulkanGuiOffscreenDrawTest, RetainedConsumerReadRejectsUseAfterFinalize)
+{
+  auto targetPool = MakeTwoSlotPool(64);
+  ASSERT_TRUE(targetPool);
+  std::optional<VulkanGuiCompletedTargetLease> lease;
+  VulkanGuiFrameTransaction transaction;
+  ASSERT_TRUE(ProducePoolSlot(*targetPool, lease, transaction));
+  state->command.counter = completion->LastAllocatedValue();
+  VulkanCompletionToken token;
+  ASSERT_EQ(completion->IssueMarker(token), VulkanCompletionIssueStatus::SUCCESS);
+  ASSERT_EQ(targetPool->RecordConsumerUse(*lease, token), VulkanGuiTargetPoolStatus::ACQUIRED);
+  ASSERT_EQ(targetPool->FinishConsumerUse(*lease), VulkanGuiTargetPoolStatus::ACQUIRED);
+  EXPECT_EQ(targetPool->RecordConsumerUse(*lease, token), VulkanGuiTargetPoolStatus::INVALID_LEASE);
+}
+
+TEST_F(VulkanGuiOffscreenDrawTest, RetainedConsumerLeaseAbandonmentContainsAfterUse)
+{
+  auto targetPool = MakeTwoSlotPool(65);
+  ASSERT_TRUE(targetPool);
+  std::optional<VulkanGuiCompletedTargetLease> lease;
+  VulkanGuiFrameTransaction transaction;
+  ASSERT_TRUE(ProducePoolSlot(*targetPool, lease, transaction));
+  state->command.counter = completion->LastAllocatedValue();
+  VulkanCompletionToken token;
+  ASSERT_EQ(completion->IssueMarker(token), VulkanCompletionIssueStatus::SUCCESS);
+  ASSERT_EQ(targetPool->RecordConsumerUse(*lease, token), VulkanGuiTargetPoolStatus::ACQUIRED);
+  lease.reset();
+  EXPECT_EQ(targetPool->State(0), VulkanGuiTargetSlotState::CONTAINED);
+}
+
+TEST_F(VulkanGuiOffscreenDrawTest, RetainedConsumerLeaseAbandonmentBeforeUseContains)
+{
+  auto targetPool = MakeTwoSlotPool(66);
+  ASSERT_TRUE(targetPool);
+  std::optional<VulkanGuiCompletedTargetLease> lease;
+  VulkanGuiFrameTransaction transaction;
+  ASSERT_TRUE(ProducePoolSlot(*targetPool, lease, transaction));
+  lease.reset();
+  EXPECT_EQ(targetPool->State(0), VulkanGuiTargetSlotState::CONTAINED);
+}
+
+TEST_F(VulkanGuiOffscreenDrawTest, RetainedConsumerHealthySiblingSurvivesContainment)
+{
+  auto targetPool = MakeTwoSlotPool(67);
+  ASSERT_TRUE(targetPool);
+  std::optional<VulkanGuiCompletedTargetLease> first;
+  VulkanGuiFrameTransaction firstTransaction;
+  ASSERT_TRUE(ProducePoolSlot(*targetPool, first, firstTransaction));
+  state->command.counter = completion->LastAllocatedValue();
+  VulkanCompletionToken token;
+  ASSERT_EQ(completion->IssueMarker(token), VulkanCompletionIssueStatus::SUCCESS);
+  ASSERT_EQ(targetPool->RecordConsumerUse(*first, token), VulkanGuiTargetPoolStatus::ACQUIRED);
+  first.reset();
+  EXPECT_EQ(targetPool->State(0), VulkanGuiTargetSlotState::CONTAINED);
+  std::optional<VulkanGuiCompletedTargetLease> second;
+  VulkanGuiFrameTransaction secondTransaction;
+  EXPECT_TRUE(ProducePoolSlot(*targetPool, second, secondTransaction));
+  EXPECT_EQ(targetPool->State(1), VulkanGuiTargetSlotState::CONSUMER_OWNED);
+  EXPECT_EQ(targetPool->ReleaseUnconsumed(*second), VulkanGuiTargetPoolStatus::ACQUIRED);
+}
+
 
 namespace
 {
@@ -722,6 +886,31 @@ TEST_F(VulkanGuiOffscreenDrawTest, SuccessfulOpaqueDrawRecordsExactNativeContrac
   EXPECT_EQ(state->viewport.x,0); EXPECT_EQ(state->viewport.y,32); EXPECT_EQ(state->viewport.width,64); EXPECT_EQ(state->viewport.height,-32); EXPECT_EQ(state->viewport.minDepth,0); EXPECT_EQ(state->viewport.maxDepth,1);
   EXPECT_EQ(state->scissor.offset.x,0); EXPECT_EQ(state->scissor.offset.y,0); EXPECT_EQ(state->scissor.extent.width,64U); EXPECT_EQ(state->scissor.extent.height,32U); EXPECT_EQ(state->indexType,VK_INDEX_TYPE_UINT16); EXPECT_EQ(state->draw[0],6U); EXPECT_EQ(state->draw[1],1U); EXPECT_EQ(state->draw[2],0U); EXPECT_EQ(state->draw[3],0); EXPECT_EQ(state->draw[4],0U);
   VulkanGuiPushConstants push{}; std::memcpy(&push,state->push.data(),sizeof(push)); EXPECT_FLOAT_EQ(push.invExtent[0],1.0F/64); EXPECT_FLOAT_EQ(push.invExtent[1],1.0F/32); EXPECT_FLOAT_EQ(push.depth,.25F); EXPECT_EQ(state->pushOffset,0U); EXPECT_EQ(state->pushSize,32U); EXPECT_EQ(state->pushStages,VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT);
+}
+
+TEST_F(VulkanGuiOffscreenDrawTest, ConsumerLayoutIsCommittedOnlyAfterExactCompletion)
+{
+  state->layoutBarriers.clear();
+  VulkanGuiDrawRequest request;
+  VulkanGuiOffscreenDrawTransaction transaction;
+  ASSERT_EQ(draw->Draw(request, Lease(binding), transaction), VulkanGuiOffscreenDrawStatus::SUCCESS);
+  ASSERT_EQ(state->layoutBarriers.size(), 1U);
+  EXPECT_EQ(state->layoutBarriers[0].oldLayout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+  EXPECT_EQ(state->layoutBarriers[0].newLayout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+  EXPECT_EQ(state->layoutBarriers[0].srcAccessMask,
+            VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+  EXPECT_EQ(state->layoutBarriers[0].dstAccessMask, VK_ACCESS_SHADER_READ_BIT);
+  ASSERT_EQ(state->barrierStages.size(), 1U);
+  EXPECT_EQ(state->barrierStages[0][0], VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+  EXPECT_EQ(state->barrierStages[0][1], VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+  EXPECT_EQ(draw->Poll(transaction), VulkanGuiOffscreenPollStatus::PENDING);
+  EXPECT_FALSE(draw->TakeCompletedTarget().has_value());
+  state->command.counter = UINT64_MAX;
+  ASSERT_EQ(draw->Poll(transaction), VulkanGuiOffscreenPollStatus::COMPLETE);
+  const auto completed = draw->TakeCompletedTarget();
+  ASSERT_TRUE(completed.has_value());
+  ASSERT_TRUE(completed->target);
+  EXPECT_EQ(completed->target->Image()->Layout(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 }
 
 TEST_F(VulkanGuiOffscreenDrawTest, AccumulatorSelectsDistinctPipelineAndBindingsAreAccepted)
