@@ -140,11 +140,12 @@ PresentationGeometry Geometry(VkExtent2D extent, uint64_t generation)
   return result;
 }
 
-PresentationTargetIdentity LogicalIdentity(uint64_t generation)
+PresentationTargetIdentity LogicalIdentity(PresentationSurfaceIdentity surfaceIdentity,
+                                            PresentationDrawableGeneration drawable)
 {
   PresentationTargetIdentity result;
-  result.surface = PresentationSurfaceIdentity{generation};
-  result.drawable = PresentationDrawableGeneration{generation};
+  result.surface = surfaceIdentity;
+  result.drawable = drawable;
   result.output = {OutputSurfaceEncoding::SDR, OutputColorPrimaries::BT709,
                    OutputColorTransfer::SDR, OutputColorRange::FULL,
                    OutputEncoding::SDR_BT709};
@@ -172,21 +173,29 @@ std::unique_ptr<Generation> MakeGeneration(VulkanDevice& device,
                                            wl_display* display,
                                            wl_surface* wlSurface,
                                            VkExtent2D extent,
-                                           uint64_t generation)
+                                           uint64_t generation,
+                                           PresentationSurfaceIdentity surfaceIdentity,
+                                           PresentationDrawableGeneration drawable,
+                                           VulkanWaylandSurfaceOwner surface)
 {
   auto result = std::make_unique<Generation>();
   result->extent = extent;
   result->generation = generation;
   const auto identity = device.ExecutionContext();
   const auto geometry = Geometry(extent, generation);
-  const auto surfaceIdentity = PresentationSurfaceIdentity{generation};
-  const auto drawable = PresentationDrawableGeneration{generation};
-
-  VulkanWaylandSurfaceOwner surface;
-  VulkanWaylandSurfaceRequest surfaceRequest{instance, display, wlSurface, generation, identity,
-                                             surfaceIdentity, drawable, geometry};
-  if (surface.Create(surfaceRequest) != VulkanWaylandSurfaceStatus::SUCCESS)
+  if (!surface.IsValid())
+  {
+    VulkanWaylandSurfaceRequest surfaceRequest{instance, display, wlSurface,
+                                               surfaceIdentity.generation, identity,
+                                               surfaceIdentity, drawable, geometry};
+    if (surface.Create(surfaceRequest) != VulkanWaylandSurfaceStatus::SUCCESS)
+      return {};
+  }
+  else if (surface.WaylandSurface() != wlSurface || surface.SurfaceIdentity() != surfaceIdentity ||
+           surface.ExecutionContext() != identity)
+  {
     return {};
+  }
 
   VkSurfaceCapabilitiesKHR capabilities{};
   if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(device.PhysicalDevice(), surface.Surface(),
@@ -240,19 +249,19 @@ std::unique_ptr<Generation> MakeGeneration(VulkanDevice& device,
 
   VulkanWaylandSwapchain swapchain;
   VulkanWaylandSwapchainRequest swapchainRequest{
-      device.Get(), surface.Surface(), identity, generation, generation,
+      device.Get(), surface.Surface(), identity, generation, surface.SurfaceGeneration(),
       realization.realization->format, VK_COLOR_SPACE_PASS_THROUGH_EXT, extent, capabilities,
       device.GraphicsFamily(), device.PresentFamily(), VK_PRESENT_MODE_FIFO_KHR};
   if (swapchain.Create(swapchainRequest) != VulkanWaylandSwapchainStatus::SUCCESS)
     return {};
   VulkanWaylandFrameLifecycle lifecycle(swapchain);
   result->identity = {surfaceIdentity, drawable, generation, swapchain.Generation(), identity};
-  if (result->target.Bind(std::move(surface), std::move(swapchain), std::move(lifecycle),
+  if (result->target.Bind(std::move(surface), std::move(swapchain), std::move(lifecycle), geometry,
                           result->identity) != VulkanWaylandPresentationTargetStatus::READY)
     return {};
 
   result->request.publication = &result->fixture->Publication();
-  result->request.targetIdentity = LogicalIdentity(generation);
+  result->request.targetIdentity = LogicalIdentity(surfaceIdentity, drawable);
   result->request.targetGeneration = PresentationTargetGeneration{generation};
   result->request.geometry = geometry;
   result->request.surfaceIdentity = surfaceIdentity;
@@ -342,7 +351,8 @@ int main()
     auto oldGeneration = MakeGeneration(
         *device, commands, completion, foundation.instance->Get(),
         reinterpret_cast<wl_display*>(wayland.display->c_ptr()),
-        reinterpret_cast<wl_surface*>(wayland.surface.c_ptr()), oldExtent, 1);
+        reinterpret_cast<wl_surface*>(wayland.surface.c_ptr()), oldExtent, 1,
+        PresentationSurfaceIdentity{1}, PresentationDrawableGeneration{1}, {});
     if (!oldGeneration)
       return Blocked("old_generation", "create");
     std::cout << "VULKAN_WAYLAND_ROLLOVER_OLD old_swapchain_generation=1 old_extent="
@@ -360,10 +370,13 @@ int main()
       return Blocked("resize_request", "extent_unchanged");
     const VkExtent2D newExtent{static_cast<uint32_t>(wayland.width),
                                static_cast<uint32_t>(wayland.height)};
+    auto successorSurface = oldGeneration->target.ReleaseSurface();
     auto newGeneration = MakeGeneration(
         *device, commands, completion, foundation.instance->Get(),
         reinterpret_cast<wl_display*>(wayland.display->c_ptr()),
-        reinterpret_cast<wl_surface*>(wayland.surface.c_ptr()), newExtent, 2);
+        reinterpret_cast<wl_surface*>(wayland.surface.c_ptr()), newExtent, 2,
+        PresentationSurfaceIdentity{1}, PresentationDrawableGeneration{2},
+        std::move(successorSurface));
     if (!newGeneration)
       return Blocked("successor_create", "native_swapchain");
     if (newGeneration->target.Swapchain()->Swapchain() ==

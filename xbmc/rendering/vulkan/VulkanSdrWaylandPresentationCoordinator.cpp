@@ -33,7 +33,7 @@ bool VulkanSdrWaylandPresentationCoordinator::ValidateRequest(
       native.swapchainGeneration != m_target->Swapchain()->Generation() ||
       request.targetIdentity.surface.generation != request.surfaceIdentity.generation ||
       request.targetIdentity.drawable.value != request.drawableGeneration.value ||
-      request.geometry != m_target->Surface()->Geometry() ||
+      request.geometry != m_target->Geometry() ||
       request.geometry.drawableExtent.Width() !=
           static_cast<int>(m_target->Swapchain()->Extent().width) ||
       request.geometry.drawableExtent.Height() !=

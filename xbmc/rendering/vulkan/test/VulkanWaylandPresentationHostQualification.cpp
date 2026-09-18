@@ -503,7 +503,8 @@ int Run()
   VulkanWaylandPresentationTarget target;
   VulkanWaylandPresentationTargetIdentity nativeIdentity{
       surfaceIdentity, drawable, TargetGeneration, swapchain.Generation(), identity};
-  if (target.Bind(std::move(surface), std::move(swapchain), std::move(lifecycle), nativeIdentity) !=
+  if (target.Bind(std::move(surface), std::move(swapchain), std::move(lifecycle), geometry,
+                  nativeIdentity) !=
       VulkanWaylandPresentationTargetStatus::READY)
     return Blocked("target", "bind");
 

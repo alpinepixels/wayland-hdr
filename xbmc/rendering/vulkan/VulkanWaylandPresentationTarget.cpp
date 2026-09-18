@@ -8,14 +8,14 @@ VulkanWaylandPresentationTargetStatus VulkanWaylandPresentationTarget::Bind(
     VulkanWaylandSurfaceOwner surface,
     VulkanWaylandSwapchain swapchain,
     VulkanWaylandFrameLifecycle lifecycle,
+    KODI::WINDOWING::PresentationGeometry geometry,
     VulkanWaylandPresentationTargetIdentity identity) noexcept
 {
   if (m_ready || !identity.IsValid() || !surface.IsValid() || !swapchain.IsValid() ||
       swapchain.Generation() != identity.swapchainGeneration ||
       surface.SurfaceGeneration() != identity.surface.generation ||
-      surface.DrawableGeneration() != identity.drawable ||
       swapchain.SurfaceGeneration() != identity.surface.generation ||
-      surface.ExecutionContext() != identity.executionContext)
+      surface.ExecutionContext() != identity.executionContext || !geometry.IsValid())
     return VulkanWaylandPresentationTargetStatus::INVALID_REQUEST;
   if (swapchain.Generation() != identity.swapchainGeneration ||
       swapchain.ImageCount() == 0)
@@ -23,6 +23,7 @@ VulkanWaylandPresentationTargetStatus VulkanWaylandPresentationTarget::Bind(
   m_surface = std::move(surface);
   m_swapchain = std::move(swapchain);
   m_lifecycle = std::move(lifecycle);
+  m_geometry = geometry;
   m_identity = identity;
   m_ready = true;
   return VulkanWaylandPresentationTargetStatus::READY;
