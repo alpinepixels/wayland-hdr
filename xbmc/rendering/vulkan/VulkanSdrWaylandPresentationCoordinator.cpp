@@ -80,6 +80,8 @@ VulkanSdrWaylandPresentationReceipt VulkanSdrWaylandPresentationCoordinator::Pre
       *request.publication, *m_target->Swapchain(), *m_target->Lifecycle(), *m_commandPool,
       *m_completion, *m_queueAuthority, m_presentQueue, m_identity);
   const auto status = m_executor->Execute(request.semaphoreIndex);
+  m_lastReceipt.executorStatus = status;
+  m_lastReceipt.executorStatusValid = true;
   switch (status)
   {
     case VulkanWaylandPresentationStatus::SUCCESS:
@@ -98,6 +100,14 @@ VulkanSdrWaylandPresentationReceipt VulkanSdrWaylandPresentationCoordinator::Pre
       m_lastReceipt.imageGeneration = m_executor->AcquiredImage().imageGeneration;
       m_lastReceipt.applicationCompletion = m_executor->CompletionToken();
       return m_lastReceipt;
+    case VulkanWaylandPresentationStatus::PENDING:
+      return MakeReceipt(VulkanSdrWaylandPresentationResult::COMPLETION_PENDING);
+    case VulkanWaylandPresentationStatus::COMPLETE:
+      m_executor.reset();
+      return MakeReceipt(VulkanSdrWaylandPresentationResult::PRESENTED);
+    case VulkanWaylandPresentationStatus::INVALID_INPUT:
+      m_executor.reset();
+      return MakeReceipt(VulkanSdrWaylandPresentationResult::INVALID_REQUEST);
     case VulkanWaylandPresentationStatus::ACQUIRE_OUT_OF_DATE:
       m_executor.reset();
       return MakeReceipt(VulkanSdrWaylandPresentationResult::OUT_OF_DATE);
@@ -110,15 +120,20 @@ VulkanSdrWaylandPresentationReceipt VulkanSdrWaylandPresentationCoordinator::Pre
     case VulkanWaylandPresentationStatus::ACQUIRE_FAILED:
       m_executor.reset();
       return MakeReceipt(VulkanSdrWaylandPresentationResult::PENDING_NO_IMAGE);
-    case VulkanWaylandPresentationStatus::PRESENT_FAILED:
-      return MakeReceipt(VulkanSdrWaylandPresentationResult::PRESENT_FAILED);
+    case VulkanWaylandPresentationStatus::COMMAND_BEGIN_FAILED:
+    case VulkanWaylandPresentationStatus::COMMAND_END_FAILED:
     case VulkanWaylandPresentationStatus::SUBMIT_FAILED:
       m_executor.reset();
       return MakeReceipt(VulkanSdrWaylandPresentationResult::SUBMISSION_FAILED);
-    default:
+    case VulkanWaylandPresentationStatus::PRESENT_FAILED:
+      return MakeReceipt(VulkanSdrWaylandPresentationResult::PRESENT_FAILED);
+    case VulkanWaylandPresentationStatus::CONTAINED:
+    case VulkanWaylandPresentationStatus::COMPLETION_FAILED:
       m_executor.reset();
-      return MakeReceipt(VulkanSdrWaylandPresentationResult::INVALID_REQUEST);
+      return MakeReceipt(VulkanSdrWaylandPresentationResult::COMPLETION_FAILED);
   }
+  m_executor.reset();
+  return MakeReceipt(VulkanSdrWaylandPresentationResult::INVALID_REQUEST);
 }
 
 VulkanSdrWaylandPresentationReceipt

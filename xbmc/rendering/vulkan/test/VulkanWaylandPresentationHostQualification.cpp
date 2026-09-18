@@ -77,6 +77,48 @@ const char* ResultName(const VulkanSdrWaylandPresentationResult result)
   return "UNKNOWN";
 }
 
+const char* ExecutorStatusName(const VulkanWaylandPresentationStatus status)
+{
+  switch (status)
+  {
+    case VulkanWaylandPresentationStatus::SUCCESS:
+      return "SUCCESS";
+    case VulkanWaylandPresentationStatus::PENDING:
+      return "PENDING";
+    case VulkanWaylandPresentationStatus::COMPLETE:
+      return "COMPLETE";
+    case VulkanWaylandPresentationStatus::INVALID_INPUT:
+      return "INVALID_INPUT";
+    case VulkanWaylandPresentationStatus::ACQUIRE_FAILED:
+      return "ACQUIRE_FAILED";
+    case VulkanWaylandPresentationStatus::COMMAND_BEGIN_FAILED:
+      return "COMMAND_BEGIN_FAILED";
+    case VulkanWaylandPresentationStatus::COMMAND_END_FAILED:
+      return "COMMAND_END_FAILED";
+    case VulkanWaylandPresentationStatus::SUBMIT_FAILED:
+      return "SUBMIT_FAILED";
+    case VulkanWaylandPresentationStatus::PRESENT_FAILED:
+      return "PRESENT_FAILED";
+    case VulkanWaylandPresentationStatus::ACQUIRE_NOT_READY:
+      return "ACQUIRE_NOT_READY";
+    case VulkanWaylandPresentationStatus::ACQUIRE_TIMEOUT:
+      return "ACQUIRE_TIMEOUT";
+    case VulkanWaylandPresentationStatus::ACQUIRE_SUBOPTIMAL:
+      return "ACQUIRE_SUBOPTIMAL";
+    case VulkanWaylandPresentationStatus::ACQUIRE_OUT_OF_DATE:
+      return "ACQUIRE_OUT_OF_DATE";
+    case VulkanWaylandPresentationStatus::ACQUIRE_SURFACE_LOST:
+      return "ACQUIRE_SURFACE_LOST";
+    case VulkanWaylandPresentationStatus::ACQUIRE_DEVICE_LOST:
+      return "ACQUIRE_DEVICE_LOST";
+    case VulkanWaylandPresentationStatus::CONTAINED:
+      return "CONTAINED";
+    case VulkanWaylandPresentationStatus::COMPLETION_FAILED:
+      return "COMPLETION_FAILED";
+  }
+  return "UNKNOWN";
+}
+
 int BlockedReceipt(const VulkanSdrWaylandPresentationReceipt& receipt)
 {
   std::cerr << "VULKAN_WAYLAND_PRESENTATION_HOST_BLOCKED stage=present result="
@@ -89,6 +131,10 @@ int BlockedReceipt(const VulkanSdrWaylandPresentationReceipt& receipt)
             << " image_generation=" << receipt.imageGeneration
             << " completion_value=" << receipt.applicationCompletion.timelineValue
             << " completion_valid=" << (receipt.applicationCompletion.IsValid() ? "yes" : "no")
+            << " executor_status="
+            << (receipt.executorStatusValid ? ExecutorStatusName(receipt.executorStatus) : "none")
+            << " executor_status_value="
+            << (receipt.executorStatusValid ? static_cast<int>(receipt.executorStatus) : -1)
             << " successor_requested=" << (receipt.successorRequested ? "yes" : "no") << '\n';
   return 1;
 }

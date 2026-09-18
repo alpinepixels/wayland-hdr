@@ -63,6 +63,9 @@ struct VulkanSdrWaylandPresentationReceipt
   uint32_t imageIndex{};
   uint64_t imageGeneration{};
   VulkanCompletionToken applicationCompletion;
+  VulkanWaylandPresentationStatus executorStatus{
+      VulkanWaylandPresentationStatus::COMPLETE};
+  bool executorStatusValid{};
   bool successorRequested{};
 };
 
