@@ -1,0 +1,163 @@
+#include "VulkanOutputTransformContract.h"
+
+#include "VulkanGuiWorkingTargetContract.h"
+
+#include <cmath>
+#include <utility>
+
+namespace KODI::RENDERING::VULKAN
+{
+namespace
+{
+using namespace KODI::VIDEO;
+
+bool ValidGenerations(const VideoOutputContractGenerations& generations) noexcept
+{
+  return generations.policyRendererGeneration != 0 && generations.policyDisplayGeneration != 0 &&
+         generations.policySettingsGeneration != 0 && generations.surfaceAdapterGeneration != 0 &&
+         generations.metadataAdapterGeneration != 0 &&
+         generations.metadataPreparedResourceGeneration != 0 &&
+         generations.renderTargetAdapterGeneration != 0 &&
+         generations.executionContextGeneration != 0 && generations.guiAdapterGeneration != 0 &&
+         generations.guiPreparedResourceGeneration != 0;
+}
+
+bool CoherentOutput(const VideoOutputContracts& contracts) noexcept
+{
+  const auto expectedSurface =
+      contracts.target.encoding == OutputEncoding::SDR_BT709
+          ? OutputSurfaceEncoding::SDR
+          : contracts.target.encoding == OutputEncoding::PQ_BT2020
+                ? OutputSurfaceEncoding::PQ
+                : contracts.target.encoding == OutputEncoding::HLG_BT2020
+                      ? OutputSurfaceEncoding::HLG
+                      : static_cast<OutputSurfaceEncoding>(-1);
+  return contracts.surface.encoding == contracts.metadata.encoding &&
+         contracts.surface.encoding == expectedSurface &&
+         contracts.surface.range == contracts.metadata.range &&
+         contracts.surface.range == contracts.target.range &&
+         contracts.surface.range == contracts.gui.range &&
+         contracts.metadata.primaries == contracts.target.primaries &&
+         contracts.metadata.transfer == contracts.target.transfer;
+}
+
+bool AdmitsMode(VulkanCompositionWorkingMode mode, const VideoOutputContracts& contracts) noexcept
+{
+  if (mode == VulkanCompositionWorkingMode::SDR_LINEAR_BT709)
+    return contracts.surface.encoding == OutputSurfaceEncoding::SDR &&
+           contracts.target.encoding == OutputEncoding::SDR_BT709 &&
+           contracts.metadata.primaries == OutputColorPrimaries::BT709 &&
+           contracts.metadata.transfer == OutputColorTransfer::SDR;
+  if (mode == VulkanCompositionWorkingMode::HDR_LINEAR_BT2020)
+    return contracts.surface.encoding == OutputSurfaceEncoding::PQ ||
+           contracts.surface.encoding == OutputSurfaceEncoding::HLG;
+  return false;
+}
+} // namespace
+
+bool VulkanOutputTransformContract::IsValid() const noexcept
+{
+  return inputTarget.IsValid() && inputExecutionContext.IsValid() &&
+         inputTarget.executionContext == inputExecutionContext && inputExtent.width != 0 &&
+         inputExtent.height != 0 && inputFormat == VulkanGuiWorkingTargetContract::FORMAT &&
+         inputLayout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL && inputReferenceWhiteIsSdr &&
+         inputPremultipliedAlpha && outputWidth != 0 && outputHeight != 0 && channelDepth != 0 &&
+         encoding != KODI::VIDEO::OutputEncoding::INVALID &&
+         targetFormat != KODI::VIDEO::VideoRenderTargetFormat::RGBA8 &&
+         std::isfinite(sdrReferenceWhiteNits) && sdrReferenceWhiteNits > 0.0F &&
+         ValidGenerations(generations);
+}
+
+VulkanOutputTransformResolveResult ResolveVulkanOutputTransformContract(
+    const VulkanOutputTransformInput& input,
+    const KODI::VIDEO::VideoOutputContractBuildResult& output) noexcept
+{
+  VulkanOutputTransformResolveResult result;
+  if (!input.target.IsValid() || !input.executionContext.IsValid() || input.extent.width == 0 ||
+      input.extent.height == 0 || input.format != VulkanGuiWorkingTargetContract::FORMAT ||
+      input.layout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)
+  {
+    result.status = VulkanOutputTransformResolveStatus::INVALID_COMPOSITION_TARGET;
+    return result;
+  }
+  if (!output.IsValid())
+  {
+    result.status = VulkanOutputTransformResolveStatus::INVALID_OUTPUT_CONTRACT;
+    return result;
+  }
+  if (output.contracts.target.encoding == OutputEncoding::NATIVE_DOLBY_VISION ||
+      output.contracts.target.encoding == OutputEncoding::INVALID)
+  {
+    result.status = VulkanOutputTransformResolveStatus::UNSUPPORTED_OUTPUT_ENCODING;
+    return result;
+  }
+  if (!CoherentOutput(output.contracts))
+  {
+    result.status = VulkanOutputTransformResolveStatus::INVALID_OUTPUT_CONTRACT;
+    return result;
+  }
+  if (!ValidGenerations(output.generations))
+  {
+    result.status = VulkanOutputTransformResolveStatus::INVALID_GENERATIONS;
+    return result;
+  }
+  if (input.executionContext != input.target.executionContext ||
+      input.executionContext.contextGeneration != output.contracts.target.executionContextGeneration ||
+      output.generations.executionContextGeneration !=
+          output.contracts.target.executionContextGeneration)
+  {
+    result.status = VulkanOutputTransformResolveStatus::EXECUTION_MISMATCH;
+    return result;
+  }
+  if (input.extent.width != output.contracts.target.width ||
+      input.extent.height != output.contracts.target.height)
+  {
+    result.status = VulkanOutputTransformResolveStatus::EXTENT_MISMATCH;
+    return result;
+  }
+  if (!input.referenceWhiteIsSdr || !input.premultipliedAlpha ||
+      !std::isfinite(output.contracts.gui.sdrReferenceWhiteNits) ||
+      output.contracts.gui.sdrReferenceWhiteNits <= 0.0F)
+  {
+    result.status = VulkanOutputTransformResolveStatus::REFERENCE_WHITE_UNQUALIFIED;
+    return result;
+  }
+  if (!AdmitsMode(input.mode, output.contracts))
+  {
+    result.status = VulkanOutputTransformResolveStatus::WORKING_MODE_MISMATCH;
+    return result;
+  }
+  if (output.contracts.target.format == VideoRenderTargetFormat::RGBA8)
+  {
+    result.status = VulkanOutputTransformResolveStatus::UNSUPPORTED_TARGET_FORMAT;
+    return result;
+  }
+
+  VulkanOutputTransformContract contract;
+  contract.inputTarget = input.target;
+  contract.inputExecutionContext = input.executionContext;
+  contract.inputExtent = input.extent;
+  contract.inputFormat = input.format;
+  contract.inputLayout = input.layout;
+  contract.inputMode = input.mode;
+  contract.inputReferenceWhiteIsSdr = input.referenceWhiteIsSdr;
+  contract.inputPremultipliedAlpha = input.premultipliedAlpha;
+  contract.surfaceEncoding = output.contracts.surface.encoding;
+  contract.primaries = output.contracts.metadata.primaries;
+  contract.transfer = output.contracts.metadata.transfer;
+  contract.range = output.contracts.surface.range;
+  contract.channelDepth = output.contracts.surface.channelDepth;
+  contract.encoding = output.contracts.target.encoding;
+  contract.outputWidth = output.contracts.target.width;
+  contract.outputHeight = output.contracts.target.height;
+  contract.targetFormat = output.contracts.target.format;
+  contract.minimumLuminanceNits = output.contracts.target.minimumLuminanceNits;
+  contract.peakLuminanceNits = output.contracts.target.peakLuminanceNits;
+  contract.luminanceSource = output.contracts.target.luminanceSource;
+  contract.sdrReferenceWhiteNits = output.contracts.gui.sdrReferenceWhiteNits;
+  contract.generations = output.generations;
+  result.status = VulkanOutputTransformResolveStatus::VALID;
+  result.contract = std::move(contract);
+  return result;
+}
+} // namespace KODI::RENDERING::VULKAN

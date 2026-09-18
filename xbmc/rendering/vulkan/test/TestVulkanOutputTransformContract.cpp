@@ -1,0 +1,167 @@
+#include "rendering/vulkan/VulkanOutputTransformContract.h"
+
+#include <gtest/gtest.h>
+
+#include <limits>
+
+using namespace KODI::RENDERING;
+using namespace KODI::RENDERING::VULKAN;
+using namespace KODI::VIDEO;
+
+namespace
+{
+GraphicsExecutionContextIdentity Context()
+{
+  return {GraphicsBackendType::VULKAN, GraphicsPhysicalDeviceIdentity{7}, 19};
+}
+
+VulkanOutputTransformInput Input(VulkanCompositionWorkingMode mode)
+{
+  return {{1, 2, 3, 4, 5, Context()}, Context(), {1920, 1080},
+          VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, mode, true,
+          true};
+}
+
+VideoOutputContractBuildResult Output(OutputSurfaceEncoding encoding)
+{
+  VideoOutputContractBuildResult result;
+  result.status = VideoOutputContractBuildStatus::VALID;
+  auto& contracts = result.contracts;
+  contracts.surface = {encoding, static_cast<uint8_t>(encoding == OutputSurfaceEncoding::SDR ? 8 : 10),
+                       OutputColorRange::LIMITED};
+  contracts.metadata = {encoding,
+                        encoding == OutputSurfaceEncoding::SDR ? OutputColorPrimaries::BT709
+                                                               : OutputColorPrimaries::BT2020,
+                        encoding == OutputSurfaceEncoding::SDR
+                            ? OutputColorTransfer::SDR
+                            : encoding == OutputSurfaceEncoding::PQ ? OutputColorTransfer::PQ
+                                                                     : OutputColorTransfer::HLG,
+                        OutputColorRange::LIMITED, {}};
+  contracts.target = {encoding == OutputSurfaceEncoding::SDR
+                          ? OutputEncoding::SDR_BT709
+                          : encoding == OutputSurfaceEncoding::PQ ? OutputEncoding::PQ_BT2020
+                                                                  : OutputEncoding::HLG_BT2020,
+                      contracts.metadata.primaries,
+                      contracts.metadata.transfer,
+                      OutputColorRange::LIMITED,
+                      0.1F,
+                      1000.0F,
+                      HdrOutputLuminanceSource::ACTIVE_DISPLAY,
+                      1920,
+                      1080,
+                      VideoRenderTargetFormat::RGBA16_FLOAT_OR_BETTER,
+                      19};
+  contracts.gui = {encoding == OutputSurfaceEncoding::SDR ? GuiCompositeEncoding::SDR_DIRECT
+                                                          : encoding == OutputSurfaceEncoding::PQ
+                                                                ? GuiCompositeEncoding::SDR_IN_PQ
+                                                                : GuiCompositeEncoding::SDR_IN_HLG,
+                   203.0F, OutputColorRange::LIMITED};
+  result.generations = {1, 2, 3, 4, 5, 6, 7, 19, 8, 9};
+  return result;
+}
+} // namespace
+
+TEST(VulkanOutputTransformContractTest, SdrPqAndHlgMappingsAreExplicit)
+{
+  const auto sdr = ResolveVulkanOutputTransformContract(Input(VulkanCompositionWorkingMode::SDR_LINEAR_BT709),
+                                                        Output(OutputSurfaceEncoding::SDR));
+  EXPECT_TRUE(sdr.IsValid());
+  EXPECT_EQ(sdr.contract->encoding, OutputEncoding::SDR_BT709);
+
+  const auto pq = ResolveVulkanOutputTransformContract(Input(VulkanCompositionWorkingMode::HDR_LINEAR_BT2020),
+                                                       Output(OutputSurfaceEncoding::PQ));
+  EXPECT_TRUE(pq.IsValid());
+  EXPECT_EQ(pq.contract->encoding, OutputEncoding::PQ_BT2020);
+
+  const auto hlg = ResolveVulkanOutputTransformContract(Input(VulkanCompositionWorkingMode::HDR_LINEAR_BT2020),
+                                                        Output(OutputSurfaceEncoding::HLG));
+  EXPECT_TRUE(hlg.IsValid());
+  EXPECT_EQ(hlg.contract->encoding, OutputEncoding::HLG_BT2020);
+}
+
+TEST(VulkanOutputTransformContractTest, CrossDomainModesFailClosed)
+{
+  EXPECT_EQ(ResolveVulkanOutputTransformContract(Input(VulkanCompositionWorkingMode::SDR_LINEAR_BT709),
+                                                 Output(OutputSurfaceEncoding::PQ))
+                .status,
+            VulkanOutputTransformResolveStatus::WORKING_MODE_MISMATCH);
+  EXPECT_EQ(ResolveVulkanOutputTransformContract(Input(VulkanCompositionWorkingMode::SDR_LINEAR_BT709),
+                                                 Output(OutputSurfaceEncoding::HLG))
+                .status,
+            VulkanOutputTransformResolveStatus::WORKING_MODE_MISMATCH);
+  EXPECT_EQ(ResolveVulkanOutputTransformContract(Input(VulkanCompositionWorkingMode::HDR_LINEAR_BT2020),
+                                                 Output(OutputSurfaceEncoding::SDR))
+                .status,
+            VulkanOutputTransformResolveStatus::WORKING_MODE_MISMATCH);
+}
+
+TEST(VulkanOutputTransformContractTest, PreservesOutputFactsAndGenerations)
+{
+  const auto result = ResolveVulkanOutputTransformContract(
+      Input(VulkanCompositionWorkingMode::HDR_LINEAR_BT2020), Output(OutputSurfaceEncoding::PQ));
+  ASSERT_TRUE(result.IsValid());
+  EXPECT_EQ(result.contract->inputTarget, Input(VulkanCompositionWorkingMode::HDR_LINEAR_BT2020).target);
+  EXPECT_EQ(result.contract->range, OutputColorRange::LIMITED);
+  EXPECT_EQ(result.contract->channelDepth, 10);
+  EXPECT_FLOAT_EQ(result.contract->sdrReferenceWhiteNits, 203.0F);
+  EXPECT_FLOAT_EQ(*result.contract->minimumLuminanceNits, 0.1F);
+  EXPECT_FLOAT_EQ(*result.contract->peakLuminanceNits, 1000.0F);
+  EXPECT_EQ(result.contract->luminanceSource, HdrOutputLuminanceSource::ACTIVE_DISPLAY);
+  EXPECT_EQ(result.contract->generations.executionContextGeneration, 19U);
+  EXPECT_EQ(result.contract->generations.metadataPreparedResourceGeneration, 6U);
+}
+
+TEST(VulkanOutputTransformContractTest, RejectsInvalidInputAndOutputFacts)
+{
+  auto input = Input(VulkanCompositionWorkingMode::SDR_LINEAR_BT709);
+  input.format = VK_FORMAT_R8G8B8A8_UNORM;
+  EXPECT_EQ(ResolveVulkanOutputTransformContract(input, Output(OutputSurfaceEncoding::SDR)).status,
+            VulkanOutputTransformResolveStatus::INVALID_COMPOSITION_TARGET);
+
+  input = Input(VulkanCompositionWorkingMode::SDR_LINEAR_BT709);
+  input.layout = VK_IMAGE_LAYOUT_GENERAL;
+  EXPECT_EQ(ResolveVulkanOutputTransformContract(input, Output(OutputSurfaceEncoding::SDR)).status,
+            VulkanOutputTransformResolveStatus::INVALID_COMPOSITION_TARGET);
+
+  auto output = Output(OutputSurfaceEncoding::SDR);
+  output.contracts.target.width = 1280;
+  EXPECT_EQ(ResolveVulkanOutputTransformContract(Input(VulkanCompositionWorkingMode::SDR_LINEAR_BT709), output)
+                .status,
+            VulkanOutputTransformResolveStatus::EXTENT_MISMATCH);
+
+  output = Output(OutputSurfaceEncoding::SDR);
+  output.contracts.gui.sdrReferenceWhiteNits = std::numeric_limits<float>::quiet_NaN();
+  EXPECT_EQ(ResolveVulkanOutputTransformContract(Input(VulkanCompositionWorkingMode::SDR_LINEAR_BT709), output)
+                .status,
+            VulkanOutputTransformResolveStatus::REFERENCE_WHITE_UNQUALIFIED);
+}
+
+TEST(VulkanOutputTransformContractTest, RejectsGenerationAndExecutionMismatch)
+{
+  auto output = Output(OutputSurfaceEncoding::SDR);
+  output.generations.metadataAdapterGeneration = 0;
+  EXPECT_EQ(ResolveVulkanOutputTransformContract(Input(VulkanCompositionWorkingMode::SDR_LINEAR_BT709), output)
+                .status,
+            VulkanOutputTransformResolveStatus::INVALID_GENERATIONS);
+
+  output = Output(OutputSurfaceEncoding::SDR);
+  output.contracts.target.executionContextGeneration = 20;
+  EXPECT_EQ(ResolveVulkanOutputTransformContract(Input(VulkanCompositionWorkingMode::SDR_LINEAR_BT709), output)
+                .status,
+            VulkanOutputTransformResolveStatus::EXECUTION_MISMATCH);
+}
+
+TEST(VulkanOutputTransformContractTest, RejectsNativeDolbyVisionAndEightBitTarget)
+{
+  auto output = Output(OutputSurfaceEncoding::SDR);
+  output.contracts.target.encoding = OutputEncoding::NATIVE_DOLBY_VISION;
+  EXPECT_EQ(ResolveVulkanOutputTransformContract(Input(VulkanCompositionWorkingMode::SDR_LINEAR_BT709), output)
+                .status,
+            VulkanOutputTransformResolveStatus::UNSUPPORTED_OUTPUT_ENCODING);
+
+  output = Output(OutputSurfaceEncoding::SDR);
+  output.contracts.target.format = VideoRenderTargetFormat::RGBA8;
+  EXPECT_EQ(ResolveVulkanOutputTransformContract(Input(VulkanCompositionWorkingMode::SDR_LINEAR_BT709), output)
+                .status,
+            VulkanOutputTransformResolveStatus::UNSUPPORTED_TARGET_FORMAT);
+}

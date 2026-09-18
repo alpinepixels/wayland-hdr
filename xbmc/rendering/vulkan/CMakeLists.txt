@@ -66,9 +66,11 @@ set(HEADERS VulkanDevice.h
             VulkanCompositionPrimitive.h
             VulkanCompositionPipeline.h
             VulkanCompositionFrameExecutor.h
+            VulkanOutputTransformContract.h
             VulkanGuiShaderSet.h)
 
 list(APPEND SOURCES VulkanCompositionPipeline.cpp)
+list(APPEND SOURCES VulkanOutputTransformContract.cpp)
 list(APPEND SOURCES VulkanCompletedVideoTargetPublication.cpp)
 list(APPEND SOURCES VulkanLibplaceboProducerBundle.cpp)
 list(APPEND HEADERS VulkanCompletedVideoTarget.h VulkanCompletedVideoTargetPublication.h
