@@ -345,3 +345,76 @@ TEST(VulkanOutputNumericalPolicyTest, RgbOutputRangeIsMonotonicAndDepthSpecific)
   EXPECT_LT(low10.value, high10.value);
   EXPECT_NE(low8.value, low10.value);
 }
+
+TEST(VulkanOutputNumericalPolicyTest, SdrOutputDitherIsFixedSpatialAndHalfLsbBounded)
+{
+  const double lsb = 1.0 / 255.0;
+  EXPECT_DOUBLE_EQ(EvaluateVulkanSdrOutputDitherReference(0, 0), -0.5 * lsb);
+  EXPECT_DOUBLE_EQ(EvaluateVulkanSdrOutputDitherReference(1, 0), 0.0);
+  EXPECT_DOUBLE_EQ(EvaluateVulkanSdrOutputDitherReference(0, 1), 0.25 * lsb);
+  EXPECT_DOUBLE_EQ(EvaluateVulkanSdrOutputDitherReference(1, 1), -0.25 * lsb);
+  EXPECT_DOUBLE_EQ(EvaluateVulkanSdrOutputDitherReference(2, 2),
+                   EvaluateVulkanSdrOutputDitherReference(0, 0));
+}
+
+TEST(VulkanOutputNumericalPolicyTest, SdrOutputReferenceComposesTransferRangeAndDither)
+{
+  const auto full = EvaluateVulkanSdrOutputReference(SdrContract(OutputColorRange::FULL, 8),
+                                                     0.18, 1, 0);
+  ASSERT_TRUE(full.IsValid());
+  const auto encoded = EvaluateVulkanSdrBt1886InverseReference(
+      SdrContract(OutputColorRange::FULL, 8), 0.18F);
+  ASSERT_TRUE(encoded.IsValid());
+  EXPECT_DOUBLE_EQ(full.value, static_cast<double>(encoded.value));
+
+  const auto limited = EvaluateVulkanSdrOutputReference(
+      SdrContract(OutputColorRange::LIMITED, 8), 0.18, 1, 0);
+  ASSERT_TRUE(limited.IsValid());
+  const auto ranged = EvaluateVulkanRgbOutputRangeReference(
+      encoded.value, OutputColorRange::LIMITED, 8);
+  ASSERT_TRUE(ranged.IsValid());
+  EXPECT_DOUBLE_EQ(limited.value, ranged.value);
+}
+
+TEST(VulkanOutputNumericalPolicyTest, SdrOutputReferenceClampsOnlyExplicitDitherEdges)
+{
+  const auto fullBlack = EvaluateVulkanSdrOutputReference(
+      SdrContract(OutputColorRange::FULL, 8), 0.0, 0, 0);
+  const auto fullWhite = EvaluateVulkanSdrOutputReference(
+      SdrContract(OutputColorRange::FULL, 8), 1.0, 1, 0);
+  const auto limitedBlack = EvaluateVulkanSdrOutputReference(
+      SdrContract(OutputColorRange::LIMITED, 8), 0.0, 0, 0);
+  const auto limitedWhite = EvaluateVulkanSdrOutputReference(
+      SdrContract(OutputColorRange::LIMITED, 8), 1.0, 1, 0);
+  ASSERT_TRUE(fullBlack.IsValid());
+  ASSERT_TRUE(fullWhite.IsValid());
+  ASSERT_TRUE(limitedBlack.IsValid());
+  ASSERT_TRUE(limitedWhite.IsValid());
+  EXPECT_DOUBLE_EQ(fullBlack.value, 0.0);
+  EXPECT_DOUBLE_EQ(fullWhite.value, 1.0);
+  EXPECT_DOUBLE_EQ(limitedBlack.value, 16.0 / 255.0);
+  EXPECT_DOUBLE_EQ(limitedWhite.value, 235.0 / 255.0);
+}
+
+TEST(VulkanOutputNumericalPolicyTest, SdrOutputReferencePreservesRangeBeforeDither)
+{
+  const auto encoded = EvaluateVulkanSdrBt1886InverseReference(
+      SdrContract(OutputColorRange::FULL, 8), 0.18F);
+  const auto ranged = EvaluateVulkanRgbOutputRangeReference(
+      encoded.value, OutputColorRange::LIMITED, 8);
+  ASSERT_TRUE(encoded.IsValid());
+  ASSERT_TRUE(ranged.IsValid());
+  const auto result = EvaluateVulkanSdrOutputReference(
+      SdrContract(OutputColorRange::LIMITED, 8), 0.18, 0, 0);
+  ASSERT_TRUE(result.IsValid());
+  EXPECT_DOUBLE_EQ(result.value,
+                   std::clamp(ranged.value - 0.5 / 255.0, 16.0 / 255.0, 235.0 / 255.0));
+}
+
+TEST(VulkanOutputNumericalPolicyTest, SdrOutputReferencePropagatesInvalidRange)
+{
+  auto contract = SdrContract(static_cast<OutputColorRange>(99), 8);
+  const auto result = EvaluateVulkanSdrOutputReference(contract, 0.5, 0, 0);
+  EXPECT_EQ(result.status, VulkanOutputTransferStatus::INVALID_RANGE);
+  EXPECT_FALSE(result.IsValid());
+}

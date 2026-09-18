@@ -119,4 +119,59 @@ VulkanRgbOutputRangeResult EvaluateVulkanRgbOutputRangeReference(
   return {VulkanRgbOutputRangeStatus::VALID,
           blackCode / codeMax + encoded * ((whiteCode - blackCode) / codeMax)};
 }
+
+double EvaluateVulkanSdrOutputDitherReference(uint32_t x, uint32_t y) noexcept
+{
+  // A fixed 2x2 phase indexed as [y & 1][x & 1]:
+  //
+  //   -1/2   0
+  //    1/4 -1/4
+  //
+  // Each entry is multiplied by one destination LSB (1/255). The pattern has
+  // zero mean, period two in both axes, and no temporal or frame-state input.
+  constexpr std::array<double, 4> phases{-0.5, 0.0, 0.25, -0.25};
+  return phases[((y & 1U) << 1U) | (x & 1U)] / 255.0;
+}
+
+VulkanSdrOutputReferenceResult EvaluateVulkanSdrOutputReference(
+    const VulkanOutputTransformContract& contract, double linear, uint32_t x, uint32_t y) noexcept
+{
+  if (!contract.IsValid())
+    return {VulkanOutputTransferStatus::INVALID_CONTRACT, 0.0};
+  if (contract.inputMode != VulkanCompositionWorkingMode::SDR_LINEAR_BT709 ||
+      contract.surfaceEncoding != KODI::VIDEO::OutputSurfaceEncoding::SDR ||
+      contract.primaries != KODI::VIDEO::OutputColorPrimaries::BT709 ||
+      contract.transfer != KODI::VIDEO::OutputColorTransfer::SDR ||
+      contract.encoding != KODI::VIDEO::OutputEncoding::SDR_BT709 ||
+      contract.channelDepth != 8)
+    return {VulkanOutputTransferStatus::UNSUPPORTED_TRANSFER, 0.0};
+  if (!std::isfinite(linear) || linear < 0.0 || linear > 1.0)
+    return {std::isfinite(linear) ? VulkanOutputTransferStatus::OUT_OF_SIGNAL_DOMAIN
+                                  : VulkanOutputTransferStatus::NON_FINITE_INPUT,
+            0.0};
+
+  const auto encoded = EvaluateVulkanSdrBt1886InverseReference(
+      contract, static_cast<float>(linear));
+  if (!encoded.IsValid())
+    return {encoded.status, 0.0};
+  const auto ranged = EvaluateVulkanRgbOutputRangeReference(
+      static_cast<double>(encoded.value), contract.range, contract.channelDepth);
+  if (!ranged.IsValid())
+    return {ranged.status == VulkanRgbOutputRangeStatus::NON_FINITE_INPUT
+                ? VulkanOutputTransferStatus::NON_FINITE_INPUT
+                : ranged.status == VulkanRgbOutputRangeStatus::OUT_OF_SIGNAL_DOMAIN
+                      ? VulkanOutputTransferStatus::OUT_OF_SIGNAL_DOMAIN
+                      : ranged.status == VulkanRgbOutputRangeStatus::INVALID_RANGE
+                            ? VulkanOutputTransferStatus::INVALID_RANGE
+                            : VulkanOutputTransferStatus::UNSUPPORTED_TRANSFER,
+            0.0};
+
+  // This clamp contains only the explicitly dithered pre-UNORM value. It is
+  // not source/envelope containment and is reached only after admission and
+  // transfer/range validation have succeeded.
+  const double dithered = ranged.value + EvaluateVulkanSdrOutputDitherReference(x, y);
+  const double low = contract.range == KODI::VIDEO::OutputColorRange::LIMITED ? 16.0 / 255.0 : 0.0;
+  const double high = contract.range == KODI::VIDEO::OutputColorRange::LIMITED ? 235.0 / 255.0 : 1.0;
+  return {VulkanOutputTransferStatus::VALID, std::clamp(dithered, low, high)};
+}
 } // namespace KODI::RENDERING::VULKAN
