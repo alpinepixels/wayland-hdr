@@ -338,6 +338,7 @@ int main()
     return Blocked("source_ready", "target");
   }
   if (!ClearSource(*device, commands, completion, *sourceTarget) ||
+      !Transition(*sourceTarget, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) ||
       !Transition(*sourceTarget, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL))
   {
     wl_display_disconnect(display);
