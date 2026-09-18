@@ -102,6 +102,34 @@ struct VulkanCommandRecording
   }
 };
 
+struct VulkanBinarySemaphoreWait
+{
+  VkSemaphore semaphore{};
+  VkPipelineStageFlags stageMask{VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT};
+
+  [[nodiscard]] bool IsValid() const noexcept { return semaphore != VK_NULL_HANDLE && stageMask != 0; }
+};
+
+struct VulkanBinarySemaphoreSignal
+{
+  VkSemaphore semaphore{};
+
+  [[nodiscard]] bool IsValid() const noexcept { return semaphore != VK_NULL_HANDLE; }
+};
+
+struct VulkanCommandSubmitSynchronization
+{
+  const VulkanBinarySemaphoreWait* waits{};
+  uint32_t waitCount{};
+  const VulkanBinarySemaphoreSignal* signals{};
+  uint32_t signalCount{};
+
+  [[nodiscard]] bool IsValid() const noexcept
+  {
+    return (waitCount == 0 || waits != nullptr) && (signalCount == 0 || signals != nullptr);
+  }
+};
+
 class VulkanCommandPool
 {
 public:
@@ -137,6 +165,12 @@ public:
       const VulkanCommandRecording& recording,
       const GraphicsExecutionContextIdentity& identity,
       VulkanCompletionAuthority& completion,
+      VulkanCompletionToken& token) noexcept;
+  [[nodiscard]] VulkanCommandSubmitStatus Submit(
+      const VulkanCommandRecording& recording,
+      const GraphicsExecutionContextIdentity& identity,
+      VulkanCompletionAuthority& completion,
+      const VulkanCommandSubmitSynchronization& synchronization,
       VulkanCompletionToken& token) noexcept;
   [[nodiscard]] VulkanCommandPollStatus Poll(
       const VulkanCommandRecording& recording,

@@ -95,23 +95,11 @@ VulkanCompletionCreateStatus VulkanCompletionAuthority::Initialize() noexcept
 VulkanCompletionIssueStatus VulkanCompletionAuthority::IssueMarker(
     VulkanCompletionToken& token) noexcept
 {
-  token = {};
-  if (m_device == VK_NULL_HANDLE || m_queueAuthority == nullptr || m_semaphore == VK_NULL_HANDLE ||
-      !m_identity.IsValid() || m_identity != m_queueAuthority->ExecutionContext())
-    return VulkanCompletionIssueStatus::INVALID_AUTHORITY;
-  if (!m_queueAuthority->Contains(m_queue))
-    return VulkanCompletionIssueStatus::QUEUE_NOT_REGISTERED;
-  if (m_lastValue == UINT64_MAX)
-    return VulkanCompletionIssueStatus::VALUE_EXHAUSTED;
+  const auto status = ReserveMarker(token);
+  if (status != VulkanCompletionIssueStatus::SUCCESS)
+    return status;
 
-  const uint64_t value = ++m_lastValue;
-  uint64_t current{};
-  const VkResult query = m_api.getSemaphoreCounterValue(m_device, m_semaphore, &current);
-  if (query != VK_SUCCESS)
-    return query == VK_ERROR_DEVICE_LOST ? VulkanCompletionIssueStatus::DEVICE_LOST
-                                         : VulkanCompletionIssueStatus::TIMELINE_QUERY_FAILED;
-  if (value <= current || value - current > m_maxTimelineSemaphoreValueDifference)
-    return VulkanCompletionIssueStatus::TIMELINE_WINDOW_EXCEEDED;
+  const uint64_t value = token.timelineValue;
   const auto queue = m_queueAuthority->Queue(m_queue);
   auto lock = m_queueAuthority->Acquire(m_queue);
   if (!queue || !lock || !lock->IsHeld())
@@ -131,6 +119,29 @@ VulkanCompletionIssueStatus VulkanCompletionAuthority::IssueMarker(
     return result == VK_ERROR_DEVICE_LOST ? VulkanCompletionIssueStatus::DEVICE_LOST
                                           : VulkanCompletionIssueStatus::QUEUE_SUBMIT_FAILED;
 
+  return VulkanCompletionIssueStatus::SUCCESS;
+}
+
+VulkanCompletionIssueStatus VulkanCompletionAuthority::ReserveMarker(
+    VulkanCompletionToken& token) noexcept
+{
+  token = {};
+  if (m_device == VK_NULL_HANDLE || m_queueAuthority == nullptr || m_semaphore == VK_NULL_HANDLE ||
+      !m_identity.IsValid() || m_identity != m_queueAuthority->ExecutionContext())
+    return VulkanCompletionIssueStatus::INVALID_AUTHORITY;
+  if (!m_queueAuthority->Contains(m_queue))
+    return VulkanCompletionIssueStatus::QUEUE_NOT_REGISTERED;
+  if (m_lastValue == UINT64_MAX)
+    return VulkanCompletionIssueStatus::VALUE_EXHAUSTED;
+
+  const uint64_t value = ++m_lastValue;
+  uint64_t current{};
+  const VkResult query = m_api.getSemaphoreCounterValue(m_device, m_semaphore, &current);
+  if (query != VK_SUCCESS)
+    return query == VK_ERROR_DEVICE_LOST ? VulkanCompletionIssueStatus::DEVICE_LOST
+                                         : VulkanCompletionIssueStatus::TIMELINE_QUERY_FAILED;
+  if (value <= current || value - current > m_maxTimelineSemaphoreValueDifference)
+    return VulkanCompletionIssueStatus::TIMELINE_WINDOW_EXCEEDED;
   token = {m_identity, m_queue, m_semaphore, value};
   return VulkanCompletionIssueStatus::SUCCESS;
 }

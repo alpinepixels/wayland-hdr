@@ -169,9 +169,21 @@ VulkanCommandSubmitStatus VulkanCommandPool::Submit(
     VulkanCompletionAuthority& completion,
     VulkanCompletionToken& token) noexcept
 {
+  return Submit(recording, identity, completion, {}, token);
+}
+
+VulkanCommandSubmitStatus VulkanCommandPool::Submit(
+    const VulkanCommandRecording& recording,
+    const GraphicsExecutionContextIdentity& identity,
+    VulkanCompletionAuthority& completion,
+    const VulkanCommandSubmitSynchronization& synchronization,
+    VulkanCompletionToken& token) noexcept
+{
   token = {};
   if (identity != m_identity || completion.ExecutionContext() != m_identity)
     return VulkanCommandSubmitStatus::INVALID_EXECUTION_DOMAIN;
+  if (!synchronization.IsValid())
+    return VulkanCommandSubmitStatus::INVALID_COMMAND;
   auto* slot = Find(recording);
   if (slot == nullptr || slot->state != VulkanCommandSlotState::EXECUTABLE)
     return VulkanCommandSubmitStatus::INVALID_COMMAND;
@@ -180,10 +192,45 @@ VulkanCommandSubmitStatus VulkanCommandPool::Submit(
                                : std::optional<VulkanQueueLock>{};
   if (!queue || !lock || !lock->IsHeld())
     return VulkanCommandSubmitStatus::QUEUE_NOT_REGISTERED;
+  VulkanCompletionToken reservedToken;
+  if (completion.ReserveMarker(reservedToken) != VulkanCompletionIssueStatus::SUCCESS)
+    return VulkanCommandSubmitStatus::COMPLETION_MARKER_FAILED;
+
+  std::vector<VkSemaphore> waitSemaphores;
+  std::vector<VkPipelineStageFlags> waitStages;
+  waitSemaphores.reserve(synchronization.waitCount);
+  waitStages.reserve(synchronization.waitCount);
+  for (uint32_t i = 0; i < synchronization.waitCount; ++i)
+  {
+    if (!synchronization.waits[i].IsValid())
+      return VulkanCommandSubmitStatus::INVALID_COMMAND;
+    waitSemaphores.push_back(synchronization.waits[i].semaphore);
+    waitStages.push_back(synchronization.waits[i].stageMask);
+  }
+  std::vector<VkSemaphore> signalSemaphores;
+  signalSemaphores.reserve(synchronization.signalCount + 1);
+  for (uint32_t i = 0; i < synchronization.signalCount; ++i)
+  {
+    if (!synchronization.signals[i].IsValid())
+      return VulkanCommandSubmitStatus::INVALID_COMMAND;
+    signalSemaphores.push_back(synchronization.signals[i].semaphore);
+  }
+  signalSemaphores.push_back(completion.Semaphore());
+  const uint64_t signalValue = reservedToken.timelineValue;
+  VkTimelineSemaphoreSubmitInfo timelineInfo{};
+  timelineInfo.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
+  timelineInfo.signalSemaphoreValueCount = 1;
+  timelineInfo.pSignalSemaphoreValues = &signalValue;
   VkSubmitInfo submitInfo{};
   submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+  submitInfo.pNext = &timelineInfo;
+  submitInfo.waitSemaphoreCount = waitSemaphores.size();
+  submitInfo.pWaitSemaphores = waitSemaphores.data();
+  submitInfo.pWaitDstStageMask = waitStages.data();
   submitInfo.commandBufferCount = 1;
   submitInfo.pCommandBuffers = &slot->commandBuffer;
+  submitInfo.signalSemaphoreCount = signalSemaphores.size();
+  submitInfo.pSignalSemaphores = signalSemaphores.data();
   const VkResult result = m_api.queueSubmit(*queue, 1, &submitInfo, VK_NULL_HANDLE);
   if (result != VK_SUCCESS)
   {
@@ -194,11 +241,7 @@ VulkanCommandSubmitStatus VulkanCommandPool::Submit(
   lock.reset();
   m_completionAuthority = &completion;
 
-  if (completion.IssueMarker(token) != VulkanCompletionIssueStatus::SUCCESS)
-  {
-    slot->state = VulkanCommandSlotState::SUBMITTED_EVIDENCE_UNAVAILABLE;
-    return VulkanCommandSubmitStatus::COMPLETION_MARKER_FAILED;
-  }
+  token = reservedToken;
   slot->completion = token;
   slot->state = VulkanCommandSlotState::SUBMITTED_PENDING;
   return VulkanCommandSubmitStatus::SUCCESS;

@@ -17,6 +17,8 @@ const VkCommandPool Pool = reinterpret_cast<VkCommandPool>(0x51);
 const VkCommandBuffer Buffer0 = reinterpret_cast<VkCommandBuffer>(0x61);
 const VkCommandBuffer Buffer1 = reinterpret_cast<VkCommandBuffer>(0x62);
 const VkSemaphore Semaphore = reinterpret_cast<VkSemaphore>(0x71);
+const VkSemaphore AcquireSemaphore = reinterpret_cast<VkSemaphore>(0x72);
+const VkSemaphore RenderFinishedSemaphore = reinterpret_cast<VkSemaphore>(0x73);
 
 GraphicsExecutionContextIdentity Identity(uint64_t generation = 19)
 {
@@ -28,6 +30,9 @@ struct CommandState
   VkCommandPoolCreateInfo poolInfo{};
   VkCommandBufferAllocateInfo allocateInfo{};
   VkCommandBuffer submitted{};
+  uint32_t waitCount{};
+  uint32_t signalCount{};
+  std::vector<VkSemaphore> signalSemaphores;
   VkResult createResult{VK_SUCCESS};
   VkResult allocateResult{VK_SUCCESS};
   VkResult resetResult{VK_SUCCESS};
@@ -86,7 +91,13 @@ VKAPI_ATTR VkResult VKAPI_CALL EndBuffer(VkCommandBuffer)
 }
 VKAPI_ATTR VkResult VKAPI_CALL SubmitCommand(VkQueue, uint32_t, const VkSubmitInfo* info, VkFence)
 {
-  ++g_command->submitCalls; g_command->submitted = *info->pCommandBuffers; return g_command->submitResult;
+  ++g_command->submitCalls;
+  g_command->submitted = *info->pCommandBuffers;
+  g_command->waitCount = info->waitSemaphoreCount;
+  g_command->signalCount = info->signalSemaphoreCount;
+  g_command->signalSemaphores.assign(info->pSignalSemaphores,
+                                     info->pSignalSemaphores + info->signalSemaphoreCount);
+  return g_command->submitResult;
 }
 VKAPI_ATTR VkResult VKAPI_CALL CreateSemaphore(VkDevice, const VkSemaphoreCreateInfo*,
                                                 const VkAllocationCallbacks*, VkSemaphore* semaphore)
@@ -223,7 +234,33 @@ TEST_F(VulkanCommandPoolTest, SubmitUsesAuthorityAndRetainsToken)
   EXPECT_EQ(pool->Submit(recording, Identity(), *completion), VulkanCommandSubmitStatus::SUCCESS);
   EXPECT_EQ(command.submitted, Buffer0);
   EXPECT_EQ(pool->State(0), VulkanCommandSlotState::SUBMITTED_PENDING);
-  EXPECT_EQ(completionState.submitCalls, 1);
+  EXPECT_EQ(completionState.submitCalls, 0);
+  EXPECT_EQ(command.waitCount, 0);
+  ASSERT_EQ(command.signalSemaphores.size(), 1U);
+  EXPECT_EQ(command.signalSemaphores[0], Semaphore);
+}
+
+TEST_F(VulkanCommandPoolTest, OneSubmitCarriesBinaryWaitAndRenderFinishedSignal)
+{
+  auto pool = Make(1);
+  ASSERT_EQ(pool->Initialize(), VulkanCommandPoolCreateStatus::SUCCESS);
+  VulkanCommandRecording recording;
+  ASSERT_EQ(pool->Begin(recording, Identity()), VulkanCommandBeginStatus::SUCCESS);
+  ASSERT_EQ(pool->End(recording, Identity()), VulkanCommandEndStatus::SUCCESS);
+  const VulkanBinarySemaphoreWait wait{AcquireSemaphore,
+                                       VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT};
+  const VulkanBinarySemaphoreSignal signal{RenderFinishedSemaphore};
+  const VulkanCommandSubmitSynchronization synchronization{&wait, 1, &signal, 1};
+  VulkanCompletionToken token;
+  ASSERT_EQ(pool->Submit(recording, Identity(), *completion, synchronization, token),
+            VulkanCommandSubmitStatus::SUCCESS);
+  EXPECT_TRUE(token.IsValid());
+  EXPECT_EQ(command.waitCount, 1U);
+  EXPECT_EQ(command.signalCount, 2U);
+  ASSERT_EQ(command.signalSemaphores.size(), 2U);
+  EXPECT_EQ(command.signalSemaphores[0], RenderFinishedSemaphore);
+  EXPECT_EQ(command.signalSemaphores[1], Semaphore);
+  EXPECT_EQ(completionState.submitCalls, 0);
 }
 
 TEST_F(VulkanCommandPoolTest, PendingDoesNotReclaimAndCompleteDoes)
