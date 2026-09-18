@@ -4,6 +4,7 @@
 #include "rendering/vulkan/VulkanInstance.h"
 #include "rendering/vulkan/VulkanQueueSelection.h"
 #include "rendering/vulkan/VulkanSdrWaylandPresentationCoordinator.h"
+#include "rendering/vulkan/VulkanWaylandOutputRealization.h"
 #include "rendering/vulkan/VulkanWaylandFrameLifecycle.h"
 #include "rendering/vulkan/VulkanWaylandPresentationTarget.h"
 #include "rendering/vulkan/VulkanWaylandSurfaceOwner.h"
@@ -432,12 +433,6 @@ int Run()
       commands.Initialize() != VulkanCommandPoolCreateStatus::SUCCESS)
     return Blocked("device", "submission_objects");
 
-  auto fixture = VulkanSdrOutputHostFixture::Create(*device, commands, completion, extent, 1);
-  if (!fixture || !fixture->Publication().Current() ||
-      fixture->Publication().Current()->view.extent.width != extent.width ||
-      fixture->Publication().Current()->view.extent.height != extent.height)
-    return Blocked("o1b2_fixture", "extent_or_publication");
-
   std::vector<VkSurfaceFormatKHR> formats;
   uint32_t formatCount{};
   if (vkGetPhysicalDeviceSurfaceFormatsKHR(device->PhysicalDevice(), surface.Surface(),
@@ -448,10 +443,46 @@ int Run()
   if (vkGetPhysicalDeviceSurfaceFormatsKHR(device->PhysicalDevice(), surface.Surface(),
                                            &formatCount, formats.data()) != VK_SUCCESS)
     return Blocked("swapchain", "format_query");
+
+  VulkanOutputTransformContract realizationContract;
+  realizationContract.inputTarget = {1, 0, 1, 1, 1, identity};
+  realizationContract.inputExecutionContext = identity;
+  realizationContract.inputExtent = extent;
+  realizationContract.inputFormat = VulkanGuiWorkingTargetContract::FORMAT;
+  realizationContract.inputLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+  realizationContract.inputMode = VulkanCompositionWorkingMode::SDR_LINEAR_BT709;
+  realizationContract.inputReferenceWhiteIsSdr = true;
+  realizationContract.inputPremultipliedAlpha = true;
+  realizationContract.surfaceEncoding = OutputSurfaceEncoding::SDR;
+  realizationContract.primaries = OutputColorPrimaries::BT709;
+  realizationContract.transfer = OutputColorTransfer::SDR;
+  realizationContract.range = OutputColorRange::FULL;
+  realizationContract.channelDepth = 8;
+  realizationContract.encoding = OutputEncoding::SDR_BT709;
+  realizationContract.outputWidth = extent.width;
+  realizationContract.outputHeight = extent.height;
+  realizationContract.targetFormat = VideoRenderTargetFormat::RGBA16_FLOAT_OR_BETTER;
+  realizationContract.sdrReferenceWhiteNits = 203.0F;
+  realizationContract.generations = {1, 1, 1, SurfaceGeneration, 1, 1, 1,
+                                     identity.contextGeneration, 1, 1};
+  VulkanWaylandSurfaceSnapshot surfaceSnapshot{SurfaceGeneration, capabilities, formats};
+  const auto realization = ResolveVulkanWaylandOutputRealization(realizationContract,
+                                                                  surfaceSnapshot);
+  if (!realization.IsValid())
+    return Blocked("w1b_realization", "format_selection");
+
+  auto fixture = VulkanSdrOutputHostFixture::Create(
+      *device, commands, completion, extent, 1, realization.realization->format);
+  if (!fixture || !fixture->Publication().Current() ||
+      fixture->Publication().Current()->view.extent.width != extent.width ||
+      fixture->Publication().Current()->view.extent.height != extent.height ||
+      fixture->Publication().Current()->view.format != realization.realization->format)
+    return Blocked("o1b2_fixture", "extent_or_format");
+
   VulkanWaylandSwapchain swapchain;
   VulkanWaylandSwapchainRequest swapchainRequest{device->Get(), surface.Surface(), identity,
                                                  SwapchainGeneration, SurfaceGeneration,
-                                                 VK_FORMAT_B8G8R8A8_UNORM,
+                                                 realization.realization->format,
                                                  VK_COLOR_SPACE_PASS_THROUGH_EXT, extent,
                                                  capabilities, device->GraphicsFamily(),
                                                  device->PresentFamily(), VK_PRESENT_MODE_FIFO_KHR};
@@ -475,7 +506,7 @@ int Run()
   request.geometry = geometry;
   request.surfaceIdentity = surfaceIdentity;
   request.drawableGeneration = drawable;
-  request.realization.format = VK_FORMAT_B8G8R8A8_UNORM;
+  request.realization = *realization.realization;
   request.realization.colorSpace = VK_COLOR_SPACE_PASS_THROUGH_EXT;
   request.realization.channelDepth = 8;
   request.realization.executionContext = identity;

@@ -129,12 +129,15 @@ std::unique_ptr<VulkanSdrOutputHostFixture> VulkanSdrOutputHostFixture::Create(
     VulkanCommandPool& commandPool,
     VulkanCompletionAuthority& completion,
     VkExtent2D extent,
-    uint64_t realizationGeneration)
+    uint64_t realizationGeneration,
+    VkFormat outputFormat)
 {
-  if (extent.width == 0 || extent.height == 0)
+  if (extent.width == 0 || extent.height == 0 ||
+      (outputFormat != VK_FORMAT_B8G8R8A8_UNORM &&
+       outputFormat != VK_FORMAT_R8G8B8A8_UNORM))
     return {};
   auto fixture = std::unique_ptr<VulkanSdrOutputHostFixture>(
-      new VulkanSdrOutputHostFixture(device, commandPool, completion, extent));
+      new VulkanSdrOutputHostFixture(device, commandPool, completion, extent, outputFormat));
   return fixture->Build(realizationGeneration) ? std::move(fixture) : nullptr;
 }
 
@@ -142,9 +145,10 @@ VulkanSdrOutputHostFixture::VulkanSdrOutputHostFixture(
     const VulkanDevice& device,
     VulkanCommandPool& commandPool,
     VulkanCompletionAuthority& completion,
-    VkExtent2D extent) noexcept
+    VkExtent2D extent,
+    VkFormat outputFormat) noexcept
   : m_device(&device), m_commandPool(&commandPool), m_completion(&completion), m_extent(extent),
-    m_nativeDevice(device.Get())
+    m_outputFormat(outputFormat), m_nativeDevice(device.Get())
 {
 }
 
@@ -191,7 +195,7 @@ bool VulkanSdrOutputHostFixture::Build(uint64_t realizationGeneration)
   const auto sourceView = sourceLease.View();
 
   auto outputTarget = MakeTarget(
-      *m_device, *m_commandPool, *m_completion, m_extent, VK_FORMAT_R8G8B8A8_UNORM,
+      *m_device, *m_commandPool, *m_completion, m_extent, m_outputFormat,
       VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
           VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
       VK_IMAGE_LAYOUT_UNDEFINED);
@@ -201,10 +205,10 @@ bool VulkanSdrOutputHostFixture::Build(uint64_t realizationGeneration)
   outputTargets.emplace_back(std::move(outputTarget));
   m_outputPool = std::make_unique<VulkanOutputTargetPool>(
       std::move(outputTargets), *m_completion, m_device->ExecutionContext(), m_extent,
-      VK_FORMAT_R8G8B8A8_UNORM, 1);
+      m_outputFormat, 1);
   if (!m_outputPool->IsValid())
     return false;
-  auto pipeline = CreateVulkanSdrOutputPipeline(*m_device, VK_FORMAT_R8G8B8A8_UNORM);
+  auto pipeline = CreateVulkanSdrOutputPipeline(*m_device, m_outputFormat);
   if (!pipeline.pipeline)
     return false;
   m_pipeline = std::move(pipeline.pipeline);

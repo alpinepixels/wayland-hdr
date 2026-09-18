@@ -101,6 +101,15 @@ TEST_F(VulkanOutputTargetPoolTest, ApprovedBgraFormatIsAccepted)
   EXPECT_TRUE(pool->IsValid());
 }
 
+TEST_F(VulkanOutputTargetPoolTest, ApprovedBgraFormatPublishesExactViewFormat)
+{
+  auto pool = MakePool(VK_FORMAT_B8G8R8A8_UNORM);
+  VulkanOutputTargetLease lease;
+  ASSERT_EQ(pool->Acquire(lease), VulkanOutputTargetPoolStatus::ACQUIRED);
+  ASSERT_TRUE(lease.IsValid());
+  EXPECT_EQ(lease.View().format, VK_FORMAT_B8G8R8A8_UNORM);
+}
+
 TEST_F(VulkanOutputTargetPoolTest, SrgbAndUnsupportedFormatAreRejected)
 {
   auto srgb = MakePool(VK_FORMAT_R8G8B8A8_SRGB);

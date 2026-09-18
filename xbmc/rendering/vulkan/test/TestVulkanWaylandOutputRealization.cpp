@@ -72,6 +72,15 @@ TEST(VulkanWaylandOutputRealizationTest, SdrEightBitSelectsUnorm)
   EXPECT_EQ(result.realization->colorSpace, VK_COLOR_SPACE_PASS_THROUGH_EXT);
 }
 
+TEST(VulkanWaylandOutputRealizationTest, SdrEightBitUsesExactPreferredBgraFormat)
+{
+  const auto result = ResolveVulkanWaylandOutputRealization(
+      Contract(), Surface({Format(VK_FORMAT_R8G8B8A8_UNORM),
+                           Format(VK_FORMAT_B8G8R8A8_UNORM)}));
+  ASSERT_TRUE(result.IsValid());
+  EXPECT_EQ(result.realization->format, VK_FORMAT_B8G8R8A8_UNORM);
+}
+
 TEST(VulkanWaylandOutputRealizationTest, SdrTenBitSelectsPackedUnorm)
 {
   auto contract = Contract(OutputEncoding::SDR_BT709, 10);

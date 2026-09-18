@@ -193,6 +193,8 @@ if(CORE_SYSTEM_NAME STREQUAL linux AND ENABLE_STATIC_LIBS)
                  ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanWaylandFrameLifecycle.cpp
                  ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanWaylandPresentationExecutor.cpp
                  ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanWaylandPresentationTarget.cpp
+                 ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanWaylandOutputRealization.cpp
+                 ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanWaylandSurfaceFacts.cpp
                  ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanWaylandSurfaceOwner.cpp
                  ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanWaylandSwapchain.cpp
                  ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanSdrWaylandPresentationCoordinator.cpp)

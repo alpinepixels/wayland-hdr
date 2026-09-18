@@ -24,7 +24,8 @@ public:
       VulkanCommandPool& commandPool,
       VulkanCompletionAuthority& completion,
       VkExtent2D extent,
-      uint64_t realizationGeneration = 1);
+      uint64_t realizationGeneration = 1,
+      VkFormat outputFormat = VK_FORMAT_R8G8B8A8_UNORM);
 
   ~VulkanSdrOutputHostFixture();
 
@@ -50,13 +51,15 @@ private:
   VulkanSdrOutputHostFixture(const VulkanDevice& device,
                             VulkanCommandPool& commandPool,
                             VulkanCompletionAuthority& completion,
-                            VkExtent2D extent) noexcept;
+                            VkExtent2D extent,
+                            VkFormat outputFormat) noexcept;
   bool Build(uint64_t realizationGeneration);
 
   const VulkanDevice* m_device{};
   VulkanCommandPool* m_commandPool{};
   VulkanCompletionAuthority* m_completion{};
   VkExtent2D m_extent{};
+  VkFormat m_outputFormat{VK_FORMAT_UNDEFINED};
   std::unique_ptr<VulkanCompositionTargetPool> m_sourcePool;
   std::unique_ptr<VulkanOutputTargetPool> m_outputPool;
   std::unique_ptr<VulkanGraphicsPipeline> m_pipeline;
