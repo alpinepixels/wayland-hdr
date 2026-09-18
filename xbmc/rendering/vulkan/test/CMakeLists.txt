@@ -137,6 +137,35 @@ if(CORE_SYSTEM_NAME STREQUAL linux AND ENABLE_STATIC_LIBS)
                         ${WAYLAND_CLIENT_LIBRARY} ${VULKAN_LIBRARY})
   set_target_properties(vulkan-libplacebo-transfer-readback-qualification PROPERTIES FOLDER "Build Utilities/tests")
 
+  add_executable(vulkan-sdr-output-host-qualification
+                 VulkanSdrOutputHostQualification.cpp
+                 ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanCommandPool.cpp
+                 ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanCompletedSdrOutput.cpp
+                 ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanCompletionAuthority.cpp
+                 ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanCompositionTargetPool.cpp
+                 ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanDevice.cpp
+                 ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanDeviceSelection.cpp
+                 ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanGraphicsPipeline.cpp
+                 ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanImageLayout.cpp
+                 ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanInstance.cpp
+                 ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanOffscreenTarget.cpp
+                 ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanOutputNumericalPolicy.cpp
+                 ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanOutputTargetPool.cpp
+                 ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanOutputTransformContract.cpp
+                 ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanOwnedImage.cpp
+                 ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanQueueAuthority.cpp
+                 ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanQueueSelection.cpp
+                 ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanSdrOutputExecutor.cpp
+                 ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanSdrOutputPipeline.cpp)
+  target_include_directories(vulkan-sdr-output-host-qualification PRIVATE ${CMAKE_SOURCE_DIR}/xbmc)
+  target_include_directories(vulkan-sdr-output-host-qualification PRIVATE ${FFMPEG_INCLUDE_DIRS})
+  target_include_directories(vulkan-sdr-output-host-qualification PRIVATE
+                             ${CMAKE_BINARY_DIR}/build/rendering_vulkan/generated-vulkan-sdr-output-shaders)
+  target_link_libraries(vulkan-sdr-output-host-qualification PRIVATE
+                        ${APP_NAME_LC}::FFMPEG ${APP_NAME_LC}::Waylandpp
+                        ${WAYLAND_CLIENT_LIBRARY} ${VULKAN_LIBRARY})
+  set_target_properties(vulkan-sdr-output-host-qualification PROPERTIES FOLDER "Build Utilities/tests")
+
   add_executable(vulkan-libplacebo-v2c0b-host-qualification
                  VulkanLibplaceboV2C0BHostQualification.cpp
                  VulkanLibplaceboV2C0BHostQualificationLogStubs.cpp
