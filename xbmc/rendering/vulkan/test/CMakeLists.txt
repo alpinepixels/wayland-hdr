@@ -171,6 +171,7 @@ if(CORE_SYSTEM_NAME STREQUAL linux AND ENABLE_STATIC_LIBS)
                  ${CMAKE_SOURCE_DIR}/xbmc/cores/VideoPlayer/VideoColorState.cpp
                  ${CMAKE_SOURCE_DIR}/xbmc/cores/VideoPlayer/QualifiedLayeredSourceInputs.cpp
                  ${CMAKE_SOURCE_DIR}/xbmc/cores/VideoPlayer/SecondaryVideoContributor.cpp
+                 ${CMAKE_SOURCE_DIR}/xbmc/cores/VideoPlayer/VideoRenderers/RenderFrameHandle.cpp
                  ${CMAKE_SOURCE_DIR}/xbmc/cores/VideoPlayer/VideoRenderers/LibPlaceboLibav.c
                  ${CMAKE_SOURCE_DIR}/xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibPlaceboUtils.cpp
                  ${CMAKE_SOURCE_DIR}/xbmc/cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboCompletion.cpp
