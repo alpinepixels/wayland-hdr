@@ -1,6 +1,7 @@
 #pragma once
 
 #include "VulkanGuiFrameExecutor.h"
+#include "cores/VideoPlayer/VideoSignalEnvelope.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -99,6 +100,8 @@ public:
   [[nodiscard]] VkImageLayout Layout() const noexcept;
   [[nodiscard]] VkImageUsageFlags Usage() const noexcept;
   [[nodiscard]] uint64_t ImageGeneration() const noexcept;
+  [[nodiscard]] KODI::VIDEO::LinearSignalEnvelope SignalEnvelope() const noexcept;
+  [[nodiscard]] bool PremultipliedAlpha() const noexcept;
   [[nodiscard]] const VulkanGuiTargetSlotIdentity& Identity() const noexcept { return m_identity; }
 
 private:

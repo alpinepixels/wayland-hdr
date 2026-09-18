@@ -472,7 +472,9 @@ int main()
   input.guiColor = {GuiColorModel::RGB, GuiColorPrimaries::BT709, GuiColorTransfer::LINEAR,
                     GuiColorDomainQualification::QUALIFIED};
   input.guiReferenceWhiteIsSdr = true;
-  input.guiPremultipliedAlpha = true;
+  const auto guiView = input.guiLease.View();
+  input.guiPremultipliedAlpha = guiView.PremultipliedAlpha();
+  input.guiSignalEnvelope = guiView.SignalEnvelope();
   if (executor.Execute(std::move(input)) != VulkanCompositionFrameStatus::SUCCESS)
   {
     wl_display_disconnect(display);

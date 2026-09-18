@@ -76,6 +76,18 @@ uint64_t VulkanGuiCompletedTargetView::ImageGeneration() const noexcept
   return target->ImageGeneration();
 }
 
+KODI::VIDEO::LinearSignalEnvelope VulkanGuiCompletedTargetView::SignalEnvelope() const noexcept
+{
+  if (!IsValid())
+    return KODI::VIDEO::LinearSignalEnvelope::Unknown();
+  return VulkanGuiWorkingTargetContract::SignalEnvelope(m_lease->m_identity.targetGeneration);
+}
+
+bool VulkanGuiCompletedTargetView::PremultipliedAlpha() const noexcept
+{
+  return IsValid();
+}
+
 VulkanGuiCompletedTargetLease::VulkanGuiCompletedTargetLease(
     VulkanGuiCompletedTargetLease&& other) noexcept
   : m_pool(std::exchange(other.m_pool, nullptr)), m_identity(other.m_identity),
