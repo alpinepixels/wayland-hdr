@@ -507,6 +507,15 @@ int Run()
       VulkanWaylandPresentationTargetStatus::READY)
     return Blocked("target", "bind");
 
+  const auto swapchainImageCount = static_cast<uint32_t>(target.Swapchain()->ImageCount());
+  if (swapchainImageCount == 0)
+    return Blocked("swapchain", "no_images");
+  const auto maxPresentCycles = swapchainImageCount * 4;
+  std::cout << "VULKAN_WAYLAND_PRESENTATION_SEQUENCE_CONFIG image_count="
+            << swapchainImageCount << " min_image_count=" << capabilities.minImageCount
+            << " present_mode=" << VK_PRESENT_MODE_FIFO_KHR
+            << " max_present_cycles=" << maxPresentCycles << '\n';
+
   VulkanSdrWaylandPresentationCoordinator coordinator(
       target, commands, completion, device->QueueAuthority(),
       {device->PresentFamily(), 0}, identity);
@@ -528,10 +537,10 @@ int Run()
   uint32_t presents{};
   uint32_t reacquisitions{};
   uint32_t imagesObserved{};
-  uint32_t previousImage = UINT32_MAX;
-  uint64_t previousImageGeneration{};
+  std::vector<uint64_t> presentedImageGenerations(swapchainImageCount);
+  std::vector<bool> presentedImages(swapchainImageCount);
   bool sameImageRetired{};
-  for (uint32_t frame = 0; frame != 8; ++frame)
+  for (uint32_t frame = 0; frame != maxPresentCycles; ++frame)
   {
     VulkanSdrWaylandPresentationReceipt receipt;
     bool entryComplete{};
@@ -560,14 +569,33 @@ int Run()
     if (!entryComplete)
       return BlockedReceipt(receipt);
     ++presents;
-    if (receipt.imageIndex == previousImage && receipt.imageGeneration == previousImageGeneration)
+    const bool previousPresentedSameIndex = receipt.imageIndex < presentedImages.size() &&
+                                            presentedImages[receipt.imageIndex];
+    const bool retirementObserved = previousPresentedSameIndex &&
+                                    receipt.imageGeneration ==
+                                        presentedImageGenerations[receipt.imageIndex];
+    if (retirementObserved)
     {
       ++reacquisitions;
       sameImageRetired = true;
     }
-    previousImage = receipt.imageIndex;
-    previousImageGeneration = receipt.imageGeneration;
+    if (receipt.imageIndex < presentedImages.size())
+    {
+      presentedImages[receipt.imageIndex] = true;
+      presentedImageGenerations[receipt.imageIndex] = receipt.imageGeneration;
+    }
     imagesObserved = std::max(imagesObserved, receipt.imageIndex + 1);
+    std::cout << "VULKAN_WAYLAND_PRESENTATION_SEQUENCE frame=" << frame
+              << " swapchain_generation=" << receipt.swapchainGeneration
+              << " acquired_image_index=" << receipt.imageIndex
+              << " acquired_image_generation=" << receipt.imageGeneration
+              << " present_result=" << ResultName(receipt.result)
+              << " application_completion="
+              << (receipt.applicationCompletion.IsValid() ? "valid:" : "invalid:")
+              << receipt.applicationCompletion.timelineValue
+              << " previous_presented_same_index="
+              << (previousPresentedSameIndex ? "yes" : "no")
+              << " retirement_observed=" << (retirementObserved ? "yes" : "no") << '\n';
     bool complete{};
     for (unsigned poll = 0; poll != MaxPolls; ++poll)
     {
