@@ -68,6 +68,10 @@ public:
       const VulkanWaylandAcquiredImage& acquired) noexcept;
   [[nodiscard]] VulkanWaylandFrameStatus RetireOnReacquisition(
       const VulkanWaylandAcquiredImage& acquired) noexcept;
+  [[nodiscard]] VulkanWaylandFrameStatus AbandonAcquired(
+      const VulkanWaylandAcquiredImage& acquired) noexcept;
+  [[nodiscard]] VulkanWaylandFrameStatus CompleteSubmission(
+      const VulkanWaylandAcquiredImage& acquired) noexcept;
 
   [[nodiscard]] VulkanWaylandImageState State(uint32_t index) const noexcept;
   [[nodiscard]] const VulkanWaylandFrameRecord* Record(uint32_t index) const noexcept;

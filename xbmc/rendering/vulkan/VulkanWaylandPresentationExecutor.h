@@ -18,6 +18,13 @@ enum class VulkanWaylandPresentationStatus
   COMMAND_END_FAILED,
   SUBMIT_FAILED,
   PRESENT_FAILED,
+  ACQUIRE_NOT_READY,
+  ACQUIRE_TIMEOUT,
+  ACQUIRE_SUBOPTIMAL,
+  ACQUIRE_OUT_OF_DATE,
+  ACQUIRE_SURFACE_LOST,
+  ACQUIRE_DEVICE_LOST,
+  CONTAINED,
   COMPLETION_FAILED,
 };
 
@@ -49,9 +56,14 @@ public:
   {
     return m_state == VulkanWaylandPresentationStatus::PENDING;
   }
+  [[nodiscard]] const VulkanWaylandAcquiredImage& AcquiredImage() const noexcept
+  {
+    return m_acquired;
+  }
+  [[nodiscard]] const VulkanCompletionToken& CompletionToken() const noexcept { return m_token; }
 
 private:
-  void Contain() noexcept;
+  void Contain(bool submitted) noexcept;
   VulkanCompletedSdrOutputPublication* m_publication{};
   VulkanWaylandSwapchain* m_swapchain{};
   VulkanWaylandFrameLifecycle* m_lifecycle{};

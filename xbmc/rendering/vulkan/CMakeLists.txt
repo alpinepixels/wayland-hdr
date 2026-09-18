@@ -80,6 +80,7 @@ set(HEADERS VulkanDevice.h
             VulkanWaylandFrameLifecycle.h
             VulkanWaylandPresentationExecutor.h
             VulkanWaylandPresentationTarget.h
+            VulkanSdrWaylandPresentationCoordinator.h
             VulkanGuiShaderSet.h)
 list(APPEND HEADERS VulkanSdrOutputPipeline.h)
 list(APPEND HEADERS VulkanCompletedSdrOutput.h)
@@ -93,6 +94,7 @@ list(APPEND SOURCES VulkanWaylandSurfaceFacts.cpp)
 list(APPEND SOURCES VulkanWaylandSurfaceOwner.cpp VulkanWaylandSwapchain.cpp)
 list(APPEND SOURCES VulkanWaylandFrameLifecycle.cpp VulkanWaylandPresentationExecutor.cpp)
 list(APPEND SOURCES VulkanWaylandPresentationTarget.cpp)
+list(APPEND SOURCES VulkanSdrWaylandPresentationCoordinator.cpp)
 list(APPEND SOURCES VulkanCompletedVideoTargetPublication.cpp)
 list(APPEND SOURCES VulkanLibplaceboProducerBundle.cpp)
 list(APPEND HEADERS VulkanCompletedVideoTarget.h VulkanCompletedVideoTargetPublication.h

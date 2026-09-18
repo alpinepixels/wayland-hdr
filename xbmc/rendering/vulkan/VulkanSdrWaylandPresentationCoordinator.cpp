@@ -1,0 +1,142 @@
+#include "VulkanSdrWaylandPresentationCoordinator.h"
+
+namespace KODI::RENDERING::VULKAN
+{
+VulkanSdrWaylandPresentationCoordinator::VulkanSdrWaylandPresentationCoordinator(
+    VulkanWaylandPresentationTarget& target,
+    VulkanCommandPool& commandPool,
+    VulkanCompletionAuthority& completion,
+    VulkanQueueAuthority& queueAuthority,
+    VulkanQueueCoordinate presentQueue,
+    GraphicsExecutionContextIdentity identity) noexcept
+  : m_target(&target),
+    m_commandPool(&commandPool),
+    m_completion(&completion),
+    m_queueAuthority(&queueAuthority),
+    m_presentQueue(presentQueue),
+    m_identity(identity)
+{
+}
+
+bool VulkanSdrWaylandPresentationCoordinator::ValidateRequest(
+    const VulkanSdrWaylandPresentationRequest& request) const noexcept
+{
+  if (!m_target || !m_commandPool || !m_completion || !m_queueAuthority || !request.IsValid() ||
+      !m_target->IsReady() || request.executionContext != m_identity ||
+      m_completion->ExecutionContext() != m_identity ||
+      m_queueAuthority->ExecutionContext() != m_identity)
+    return false;
+  const auto& native = m_target->Identity();
+  if (native.executionContext != request.executionContext ||
+      native.surface != request.surfaceIdentity || native.drawable != request.drawableGeneration ||
+      native.presentationGeneration != request.targetGeneration.value ||
+      native.swapchainGeneration != m_target->Swapchain()->Generation() ||
+      request.targetIdentity.surface.generation != request.surfaceIdentity.generation ||
+      request.targetIdentity.drawable.value != request.drawableGeneration.value ||
+      request.geometry != m_target->Surface()->Geometry() ||
+      request.geometry.drawableExtent.Width() !=
+          static_cast<int>(m_target->Swapchain()->Extent().width) ||
+      request.geometry.drawableExtent.Height() !=
+          static_cast<int>(m_target->Swapchain()->Extent().height) ||
+      request.realization.executionContext != request.executionContext ||
+      request.realization.generations.executionContextGeneration !=
+          request.executionContext.contextGeneration ||
+      m_target->Swapchain()->Format() != VK_FORMAT_B8G8R8A8_UNORM ||
+      request.publication->Current() == std::nullopt)
+    return false;
+  const auto& output = *request.publication->Current();
+  return output.executionContext == request.executionContext &&
+         output.realizationGeneration == request.realizationGeneration && output.IsValid();
+}
+
+VulkanSdrWaylandPresentationReceipt
+VulkanSdrWaylandPresentationCoordinator::MakeReceipt(
+    VulkanSdrWaylandPresentationResult result) const noexcept
+{
+  auto receipt = m_lastReceipt;
+  receipt.result = result;
+  receipt.successorRequested = result == VulkanSdrWaylandPresentationResult::SUBOPTIMAL ||
+                              result == VulkanSdrWaylandPresentationResult::OUT_OF_DATE ||
+                              result == VulkanSdrWaylandPresentationResult::SURFACE_LOST;
+  return receipt;
+}
+
+VulkanSdrWaylandPresentationReceipt VulkanSdrWaylandPresentationCoordinator::Present(
+    const VulkanSdrWaylandPresentationRequest& request) noexcept
+{
+  if (m_executor)
+    return MakeReceipt(VulkanSdrWaylandPresentationResult::COMPLETION_PENDING);
+  if (!request.publication || !request.publication->Current())
+    return MakeReceipt(VulkanSdrWaylandPresentationResult::STALE_SOURCE);
+  if (!ValidateRequest(request))
+    return MakeReceipt(VulkanSdrWaylandPresentationResult::STALE_PRESENTATION_TARGET);
+
+  const auto& output = *request.publication->Current();
+  m_lastReceipt = {};
+  m_lastReceipt.publicationGeneration = output.outputTransformGeneration;
+  m_lastReceipt.targetGeneration = request.targetGeneration;
+  m_lastReceipt.swapchainGeneration = m_target->Swapchain()->Generation();
+  m_executor = std::make_unique<VulkanWaylandPresentationExecutor>(
+      *request.publication, *m_target->Swapchain(), *m_target->Lifecycle(), *m_commandPool,
+      *m_completion, *m_queueAuthority, m_presentQueue, m_identity);
+  const auto status = m_executor->Execute(request.semaphoreIndex);
+  switch (status)
+  {
+    case VulkanWaylandPresentationStatus::SUCCESS:
+      m_lastReceipt.result = VulkanSdrWaylandPresentationResult::PRESENTED;
+      m_lastReceipt.imageIndex = m_executor->AcquiredImage().index;
+      m_lastReceipt.imageGeneration = m_executor->AcquiredImage().imageGeneration;
+      m_lastReceipt.applicationCompletion = m_executor->CompletionToken();
+      return m_lastReceipt;
+    case VulkanWaylandPresentationStatus::ACQUIRE_NOT_READY:
+    case VulkanWaylandPresentationStatus::ACQUIRE_TIMEOUT:
+      m_executor.reset();
+      return MakeReceipt(VulkanSdrWaylandPresentationResult::PENDING_NO_IMAGE);
+    case VulkanWaylandPresentationStatus::ACQUIRE_SUBOPTIMAL:
+      m_lastReceipt.result = VulkanSdrWaylandPresentationResult::SUBOPTIMAL;
+      m_lastReceipt.imageIndex = m_executor->AcquiredImage().index;
+      m_lastReceipt.imageGeneration = m_executor->AcquiredImage().imageGeneration;
+      m_lastReceipt.applicationCompletion = m_executor->CompletionToken();
+      return m_lastReceipt;
+    case VulkanWaylandPresentationStatus::ACQUIRE_OUT_OF_DATE:
+      m_executor.reset();
+      return MakeReceipt(VulkanSdrWaylandPresentationResult::OUT_OF_DATE);
+    case VulkanWaylandPresentationStatus::ACQUIRE_SURFACE_LOST:
+      m_executor.reset();
+      return MakeReceipt(VulkanSdrWaylandPresentationResult::SURFACE_LOST);
+    case VulkanWaylandPresentationStatus::ACQUIRE_DEVICE_LOST:
+      m_executor.reset();
+      return MakeReceipt(VulkanSdrWaylandPresentationResult::DEVICE_LOST);
+    case VulkanWaylandPresentationStatus::ACQUIRE_FAILED:
+      m_executor.reset();
+      return MakeReceipt(VulkanSdrWaylandPresentationResult::PENDING_NO_IMAGE);
+    case VulkanWaylandPresentationStatus::PRESENT_FAILED:
+      return MakeReceipt(VulkanSdrWaylandPresentationResult::PRESENT_FAILED);
+    case VulkanWaylandPresentationStatus::SUBMIT_FAILED:
+      m_executor.reset();
+      return MakeReceipt(VulkanSdrWaylandPresentationResult::SUBMISSION_FAILED);
+    default:
+      m_executor.reset();
+      return MakeReceipt(VulkanSdrWaylandPresentationResult::INVALID_REQUEST);
+  }
+}
+
+VulkanSdrWaylandPresentationReceipt
+VulkanSdrWaylandPresentationCoordinator::Reconcile() noexcept
+{
+  if (!m_executor)
+    return MakeReceipt(VulkanSdrWaylandPresentationResult::PRESENTED);
+  const auto status = m_executor->Reconcile();
+  if (status == VulkanWaylandPresentationStatus::PENDING)
+    return MakeReceipt(VulkanSdrWaylandPresentationResult::COMPLETION_PENDING);
+  if (status == VulkanWaylandPresentationStatus::CONTAINED)
+    return MakeReceipt(VulkanSdrWaylandPresentationResult::COMPLETION_FAILED);
+  if (status == VulkanWaylandPresentationStatus::COMPLETE)
+  {
+    m_executor.reset();
+    return MakeReceipt(VulkanSdrWaylandPresentationResult::PRESENTED);
+  }
+  m_executor.reset();
+  return MakeReceipt(VulkanSdrWaylandPresentationResult::COMPLETION_FAILED);
+}
+} // namespace KODI::RENDERING::VULKAN

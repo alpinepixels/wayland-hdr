@@ -118,6 +118,33 @@ VulkanWaylandFrameStatus VulkanWaylandFrameLifecycle::RetireOnReacquisition(
   return VulkanWaylandFrameStatus::SUCCESS;
 }
 
+VulkanWaylandFrameStatus VulkanWaylandFrameLifecycle::AbandonAcquired(
+    const VulkanWaylandAcquiredImage& acquired) noexcept
+{
+  auto* record = Find(acquired.index);
+  if (!record || acquired.swapchainGeneration != m_generation ||
+      acquired.imageGeneration != record->imageGeneration)
+    return VulkanWaylandFrameStatus::STALE_GENERATION;
+  if (record->state != VulkanWaylandImageState::ACQUIRED)
+    return VulkanWaylandFrameStatus::INVALID_STATE;
+  record->state = VulkanWaylandImageState::FREE;
+  return VulkanWaylandFrameStatus::SUCCESS;
+}
+
+VulkanWaylandFrameStatus VulkanWaylandFrameLifecycle::CompleteSubmission(
+    const VulkanWaylandAcquiredImage& acquired) noexcept
+{
+  auto* record = Find(acquired.index);
+  if (!record || acquired.swapchainGeneration != m_generation ||
+      acquired.imageGeneration != record->imageGeneration)
+    return VulkanWaylandFrameStatus::STALE_GENERATION;
+  if (record->state != VulkanWaylandImageState::SUBMITTED)
+    return VulkanWaylandFrameStatus::INVALID_STATE;
+  record->completion = {};
+  record->state = VulkanWaylandImageState::FREE;
+  return VulkanWaylandFrameStatus::SUCCESS;
+}
+
 VulkanWaylandImageState VulkanWaylandFrameLifecycle::State(uint32_t index) const noexcept
 {
   const auto* record = Find(index);
