@@ -88,6 +88,7 @@ struct VulkanCompletedVideoTargetCandidate
   KODI::VIDEO::GuiCompositionColorDomain color;
   bool referenceWhiteIsSdr{};
   bool alphaOpaque{};
+  KODI::VIDEO::LinearSignalEnvelope signalEnvelope;
 };
 
 /*! Producer-side semantic CURRENT publication over an isolated-pool target. */

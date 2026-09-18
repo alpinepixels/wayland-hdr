@@ -310,7 +310,13 @@ protected:
       {Context(), {2, 0}, Semaphore, 1},
       {KODI::VIDEO::GuiColorModel::RGB, hdr ? KODI::VIDEO::GuiColorPrimaries::BT2020
                                            : KODI::VIDEO::GuiColorPrimaries::BT709,
-       KODI::VIDEO::GuiColorTransfer::LINEAR, KODI::VIDEO::GuiColorDomainQualification::QUALIFIED}, true, true};
+       KODI::VIDEO::GuiColorTransfer::LINEAR, KODI::VIDEO::GuiColorDomainQualification::QUALIFIED}, true, true,
+      KODI::VIDEO::LinearSignalEnvelope::Unknown(
+          {KODI::VIDEO::GuiColorModel::RGB,
+           hdr ? KODI::VIDEO::GuiColorPrimaries::BT2020 : KODI::VIDEO::GuiColorPrimaries::BT709,
+           KODI::VIDEO::GuiColorTransfer::LINEAR,
+           KODI::VIDEO::GuiColorDomainQualification::QUALIFIED},
+          videoTarget->Descriptor().identity.targetGeneration)};
     return videoPublication.Publish(*videoPool, *videoTarget, candidate, source) ==
            VulkanCompletedVideoTargetPublicationStatus::SUCCESS;
   }
@@ -447,6 +453,8 @@ TEST_F(VulkanCompositionFrameExecutorFixture, SdrTransactionPendingThenCompletes
   EXPECT_EQ(completed->view.mode, VulkanCompositionWorkingMode::SDR_LINEAR_BT709);
   EXPECT_EQ(completed->executionContext, Context());
   EXPECT_TRUE(completed->IsValid());
+  EXPECT_FALSE(completed->signalEnvelope.IsKnown());
+  EXPECT_TRUE(completed->signalEnvelope.IsAssociatedWith(completed->view.identity.targetGeneration));
   EXPECT_EQ(executor.Reconcile(), VulkanCompositionFrameStatus::COMPLETE);
   EXPECT_FALSE(executor.TakeCompleted().has_value());
 }

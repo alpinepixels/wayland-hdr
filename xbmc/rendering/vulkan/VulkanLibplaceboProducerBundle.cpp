@@ -255,7 +255,9 @@ RendererCompletionReconcileResult VulkanLibplaceboProducerBundle::Reconcile(
                                                    *token,
                                                    color,
                                                    referenceWhiteIsSdr,
-                                                   alphaOpaque};
+                                                   alphaOpaque,
+                                                   KODI::VIDEO::LinearSignalEnvelope::Unknown(
+                                                       color, target.Descriptor().identity.targetGeneration)};
     static_cast<void>(completion);
     published = m_publication.Publish(*m_targetPool, target, candidate, currentSource) ==
                 VulkanCompletedVideoTargetPublicationStatus::SUCCESS;

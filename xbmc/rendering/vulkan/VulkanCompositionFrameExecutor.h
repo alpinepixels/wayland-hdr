@@ -39,6 +39,7 @@ struct VulkanCompositionFrameInput
   KODI::VIDEO::GuiCompositionColorDomain guiColor;
   bool guiReferenceWhiteIsSdr{false};
   bool guiPremultipliedAlpha{false};
+  KODI::VIDEO::LinearSignalEnvelope guiSignalEnvelope;
 };
 
 struct VulkanCompletedCompositionTarget
@@ -49,12 +50,14 @@ struct VulkanCompletedCompositionTarget
   VulkanCompositionWorkingMode mode{VulkanCompositionWorkingMode::SDR_LINEAR_BT709};
   bool referenceWhiteIsSdr{false};
   bool alphaPremultiplied{false};
+  KODI::VIDEO::LinearSignalEnvelope signalEnvelope;
 
   [[nodiscard]] bool IsValid() const noexcept
   {
     return lease.IsValid() && view.IsValid() && executionContext.IsValid() &&
            view.identity.executionContext == executionContext && view.mode == mode &&
-           referenceWhiteIsSdr && alphaPremultiplied;
+           referenceWhiteIsSdr && alphaPremultiplied &&
+           signalEnvelope.IsAssociatedWith(view.identity.targetGeneration);
   }
 };
 
@@ -109,6 +112,7 @@ private:
   VulkanCompositionFrameInput m_input;
   VulkanCommandRecording m_recording;
   VulkanCompletionToken m_token;
+  KODI::VIDEO::LinearSignalEnvelope m_compositionSignalEnvelope;
   VulkanGuiTargetSlotIdentity m_guiIdentity;
   uint32_t m_recordCount{};
   uint32_t m_submissionCount{};

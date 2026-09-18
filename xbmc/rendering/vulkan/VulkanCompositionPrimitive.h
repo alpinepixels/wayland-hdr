@@ -50,6 +50,7 @@ struct VulkanCompositionGuiInput
   bool referenceWhiteIsSdr{false};
   bool premultipliedAlpha{false};
   GraphicsExecutionContextIdentity executionContext;
+  KODI::VIDEO::LinearSignalEnvelope signalEnvelope;
 
   [[nodiscard]] bool IsValid() const noexcept
   {

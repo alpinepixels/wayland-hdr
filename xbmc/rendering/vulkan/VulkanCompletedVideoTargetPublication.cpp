@@ -105,7 +105,8 @@ VulkanCompletedVideoTargetPublicationStatus VulkanCompletedVideoTargetPublicatio
       candidate.producerCompletion.executionContext != candidate.executionContext ||
       candidate.producerCompletion.timelineValue == 0 || candidate.targetGeneration == 0 ||
       candidate.imageGeneration == 0 || !candidate.color.IsStructurallyValid() ||
-      !candidate.referenceWhiteIsSdr || !candidate.alphaOpaque)
+      !candidate.referenceWhiteIsSdr || !candidate.alphaOpaque ||
+      !candidate.signalEnvelope.IsAssociatedWith(candidate.targetGeneration))
     return VulkanCompletedVideoTargetPublicationStatus::INVALID_CANDIDATE;
 
   if (!SameSource(candidate.source, currentSource))
@@ -151,6 +152,7 @@ VulkanCompletedVideoTargetPublicationStatus VulkanCompletedVideoTargetPublicatio
                                        candidate.color,
                                        candidate.referenceWhiteIsSdr,
                                        candidate.alphaOpaque,
+                                       candidate.signalEnvelope,
                                        candidate.producerCompletion};
   if (!completed.IsStructurallyValid())
     return VulkanCompletedVideoTargetPublicationStatus::INVALID_CANDIDATE;

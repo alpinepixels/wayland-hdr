@@ -36,6 +36,7 @@ VulkanCompletedVideoTarget Target()
                   GuiColorDomainQualification::QUALIFIED};
   target.referenceWhiteIsSdr = true;
   target.alphaOpaque = true;
+  target.signalEnvelope = LinearSignalEnvelope::Unknown(target.color, target.targetGeneration);
   target.producerCompletion = Completion(context);
   return target;
 }

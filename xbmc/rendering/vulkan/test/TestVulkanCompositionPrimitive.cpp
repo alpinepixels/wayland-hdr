@@ -134,6 +134,7 @@ VulkanCompletedVideoTargetView Video(VulkanCompositionWorkingMode mode)
                  GuiColorTransfer::LINEAR, GuiColorDomainQualification::QUALIFIED};
   video.referenceWhiteIsSdr = true;
   video.alphaOpaque = true;
+  video.signalEnvelope = LinearSignalEnvelope::Unknown(video.color, video.targetGeneration);
   return video;
 }
 
@@ -154,7 +155,11 @@ VulkanCompositionRequest Request(VulkanCompositionWorkingMode mode =
                   GuiColorDomainQualification::QUALIFIED},
                  true,
                  true,
-                 Identity()};
+                 Identity(),
+                 LinearSignalEnvelope::Unknown(
+                     {GuiColorModel::RGB, GuiColorPrimaries::BT709, GuiColorTransfer::LINEAR,
+                      GuiColorDomainQualification::QUALIFIED},
+                     11)};
   request.output = {Image,
                     View,
                     VulkanGuiWorkingTargetContract::FORMAT,

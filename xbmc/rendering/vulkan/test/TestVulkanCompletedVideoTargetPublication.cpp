@@ -176,7 +176,11 @@ VulkanCompletedVideoTargetCandidate Candidate(Fixture& fixture,
           {GuiColorModel::RGB, GuiColorPrimaries::BT709, GuiColorTransfer::LINEAR,
            GuiColorDomainQualification::QUALIFIED},
           true,
-          true};
+          true,
+          LinearSignalEnvelope::Unknown(
+              {GuiColorModel::RGB, GuiColorPrimaries::BT709, GuiColorTransfer::LINEAR,
+               GuiColorDomainQualification::QUALIFIED},
+              target.Descriptor().identity.targetGeneration)};
 }
 
 void Complete(Fixture& fixture, LibplaceboRenderTargetResource& target,

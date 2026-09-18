@@ -52,7 +52,8 @@ VulkanCompositionRequest VulkanCompositionFrameExecutor::MakeRequest() const noe
                                      m_input.guiColor,
                                      m_input.guiReferenceWhiteIsSdr,
                                      m_input.guiPremultipliedAlpha,
-                                     m_executionContext};
+                                     m_executionContext,
+                                     m_input.guiSignalEnvelope};
   return {video, guiInput, output, m_input.descriptors, m_input.videoPlacement, m_input.mode};
 }
 
@@ -124,6 +125,33 @@ VulkanCompositionFrameStatus VulkanCompositionFrameExecutor::Execute(
     return m_state;
   }
   m_outputLease.emplace(std::move(output));
+
+  const auto outputIdentity = m_outputLease->Identity();
+  const auto blend = KODI::VIDEO::LinearSignalBlendContract{
+      m_input.mode == VulkanCompositionWorkingMode::SDR_LINEAR_BT709
+          ? KODI::VIDEO::GuiCompositionColorDomain{KODI::VIDEO::GuiColorModel::RGB,
+                                                   KODI::VIDEO::GuiColorPrimaries::BT709,
+                                                   KODI::VIDEO::GuiColorTransfer::LINEAR,
+                                                   KODI::VIDEO::GuiColorDomainQualification::QUALIFIED}
+          : KODI::VIDEO::GuiCompositionColorDomain{KODI::VIDEO::GuiColorModel::RGB,
+                                                   KODI::VIDEO::GuiColorPrimaries::BT2020,
+                                                   KODI::VIDEO::GuiColorTransfer::LINEAR,
+                                                   KODI::VIDEO::GuiColorDomainQualification::QUALIFIED},
+      KODI::VIDEO::GuiBlendOperator::SOURCE_OVER,
+      m_input.guiPremultipliedAlpha,
+      m_input.guiPremultipliedAlpha,
+      0.0F,
+      1.0F,
+      outputIdentity.targetGeneration};
+  const auto envelope = KODI::VIDEO::DeriveCompositionSignalEnvelope(
+      m_videoLease->View().signalEnvelope, m_input.guiSignalEnvelope, blend);
+  if (envelope.status == KODI::VIDEO::LinearSignalEnvelopeStatus::INVALID_CONTRACT)
+  {
+    ReleasePreIssue();
+    m_state = VulkanCompositionFrameStatus::INVALID_INPUT;
+    return m_state;
+  }
+  m_compositionSignalEnvelope = envelope.envelope;
 
   if (m_commandPool->Begin(m_recording, m_executionContext) != VulkanCommandBeginStatus::SUCCESS)
   {
@@ -253,7 +281,7 @@ VulkanCompositionFrameStatus VulkanCompositionFrameExecutor::Reconcile() noexcep
   const auto view = m_outputLease->View();
   m_completed.emplace(VulkanCompletedCompositionTarget{std::move(*m_outputLease), view,
                                                        m_executionContext, m_input.mode, true,
-                                                       true});
+                                                       true, m_compositionSignalEnvelope});
   m_outputLease.reset();
   m_guiLease.reset();
   m_videoLease.reset();

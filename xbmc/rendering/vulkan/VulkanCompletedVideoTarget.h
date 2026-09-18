@@ -2,6 +2,7 @@
 
 #include "cores/VideoPlayer/DVDCodecs/Video/VideoFrameIdentity.h"
 #include "cores/VideoPlayer/GuiCompositionColorDomain.h"
+#include "cores/VideoPlayer/VideoSignalEnvelope.h"
 #include "rendering/GraphicsExecutionContext.h"
 #include "rendering/vulkan/VulkanCompletionAuthority.h"
 
@@ -25,6 +26,7 @@ struct VulkanCompletedVideoTarget
   KODI::VIDEO::GuiCompositionColorDomain color;
   bool referenceWhiteIsSdr{false};
   bool alphaOpaque{false};
+  KODI::VIDEO::LinearSignalEnvelope signalEnvelope;
   VulkanCompletionToken producerCompletion;
 
   [[nodiscard]] bool IsStructurallyValid() const noexcept
@@ -40,7 +42,7 @@ struct VulkanCompletedVideoTarget
             color.primaries == KODI::VIDEO::GuiColorPrimaries::BT2020) &&
            color.transfer == KODI::VIDEO::GuiColorTransfer::LINEAR &&
            color.qualification == KODI::VIDEO::GuiColorDomainQualification::QUALIFIED &&
-           referenceWhiteIsSdr && alphaOpaque;
+           referenceWhiteIsSdr && alphaOpaque && signalEnvelope.IsAssociatedWith(targetGeneration);
   }
 
   [[nodiscard]] bool IsCurrentFor(const GraphicsExecutionContextIdentity& context,
@@ -71,6 +73,7 @@ struct VulkanCompletedVideoTargetView
   KODI::VIDEO::GuiCompositionColorDomain color;
   bool referenceWhiteIsSdr{false};
   bool alphaOpaque{false};
+  KODI::VIDEO::LinearSignalEnvelope signalEnvelope;
 
   [[nodiscard]] bool IsStructurallyValid() const noexcept
   {
@@ -84,7 +87,7 @@ struct VulkanCompletedVideoTargetView
             color.primaries == KODI::VIDEO::GuiColorPrimaries::BT2020) &&
            color.transfer == KODI::VIDEO::GuiColorTransfer::LINEAR &&
            color.qualification == KODI::VIDEO::GuiColorDomainQualification::QUALIFIED &&
-           referenceWhiteIsSdr && alphaOpaque;
+           referenceWhiteIsSdr && alphaOpaque && signalEnvelope.IsAssociatedWith(targetGeneration);
   }
 };
 
@@ -94,6 +97,6 @@ struct VulkanCompletedVideoTargetView
   return {target.image, target.consumerImageView, target.format, target.extent,
           target.consumerLayout, target.executionContext, target.source, target.targetGeneration,
           target.imageGeneration, target.usage, target.color, target.referenceWhiteIsSdr,
-          target.alphaOpaque};
+          target.alphaOpaque, target.signalEnvelope};
 }
 } // namespace KODI::RENDERING::VULKAN
