@@ -13,6 +13,7 @@ class VulkanOffscreenDraw;
 class VulkanGuiTextureUpload;
 class VulkanGuiOffscreenDraw;
 class VulkanGuiFrameExecutor;
+class CVulkanLibplaceboRenderTargetPhysicalResource;
 
 struct VulkanOwnedImageRequest
 {
@@ -94,6 +95,7 @@ private:
   friend class VulkanGuiTextureUpload;
   friend class VulkanGuiOffscreenDraw;
   friend class VulkanGuiFrameExecutor;
+  friend class CVulkanLibplaceboRenderTargetPhysicalResource;
   friend struct VulkanOwnedImageResult;
   friend VulkanOwnedImageResult CreateVulkanOwnedImage(
       const VulkanOwnedImageNativeApi&, VkPhysicalDevice, VkDevice,

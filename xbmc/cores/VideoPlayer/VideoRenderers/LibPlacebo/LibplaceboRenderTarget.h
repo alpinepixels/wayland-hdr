@@ -15,8 +15,19 @@
 #include <utility>
 #include <vector>
 
+namespace KODI::RENDERING::VULKAN
+{
+class CVulkanLibplaceboRenderTargetProvider;
+}
+
 namespace KODI::VIDEO::LIBPLACEBO
 {
+class LibplaceboRenderTargetPhysicalResource
+{
+public:
+  virtual ~LibplaceboRenderTargetPhysicalResource() = default;
+  virtual void Destroy(pl_tex& texture) noexcept = 0;
+};
 
 /*!\brief Backend-neutral facts for the first high-precision target class. */
 enum class LibplaceboRenderTargetFormat
@@ -277,7 +288,7 @@ public:
   LibplaceboRenderTargetResource& operator=(const LibplaceboRenderTargetResource&) = delete;
   LibplaceboRenderTargetResource(LibplaceboRenderTargetResource&&) = delete;
   LibplaceboRenderTargetResource& operator=(LibplaceboRenderTargetResource&&) = delete;
-  ~LibplaceboRenderTargetResource() = default;
+  ~LibplaceboRenderTargetResource();
 
   [[nodiscard]] const LibplaceboRenderTargetDescriptor& Descriptor() const { return m_descriptor; }
   [[nodiscard]] LibplaceboRenderTargetLifecycle Lifecycle() const { return m_lifecycle; }
@@ -300,6 +311,14 @@ public:
   [[nodiscard]] LibplaceboRenderTargetStatus RequestRetirement();
   [[nodiscard]] LibplaceboRenderTargetStatus Retire(const LibplaceboBackendSnapshot& backend,
                                                     void (*destroy)(pl_gpu, pl_tex*));
+  [[nodiscard]] const LibplaceboRenderTargetPhysicalResource* PhysicalResource() const noexcept
+  {
+    return m_physical.get();
+  }
+  [[nodiscard]] LibplaceboRenderTargetPhysicalResource* PhysicalResource() noexcept
+  {
+    return m_physical.get();
+  }
 
   [[nodiscard]] LibplaceboRenderTargetStatus RegisterWork(
       const RendererWorkIdentity& work, const GraphicsExecutionContextIdentity& context);
@@ -350,9 +369,14 @@ public:
 private:
   friend class LibplaceboRenderTargetBorrow;
   friend class COpenGLLibplaceboRenderTargetProvider;
-  LibplaceboRenderTargetResource(LibplaceboRenderTargetDescriptor descriptor, pl_tex texture)
+  friend class KODI::RENDERING::VULKAN::CVulkanLibplaceboRenderTargetProvider;
+  LibplaceboRenderTargetResource(
+      LibplaceboRenderTargetDescriptor descriptor,
+      pl_tex texture,
+      std::unique_ptr<LibplaceboRenderTargetPhysicalResource> physical = {})
     : m_descriptor(std::move(descriptor)),
       m_texture(texture),
+      m_physical(std::move(physical)),
       m_lifecycle(LibplaceboRenderTargetLifecycle::ACTIVE)
   {
   }
@@ -360,6 +384,7 @@ private:
   void PruneCompletedRenderUses();
   LibplaceboRenderTargetDescriptor m_descriptor;
   pl_tex m_texture{};
+  std::unique_ptr<LibplaceboRenderTargetPhysicalResource> m_physical;
   LibplaceboRenderTargetLifecycle m_lifecycle{LibplaceboRenderTargetLifecycle::EMPTY};
   uint32_t m_borrows{};
   std::vector<TargetRenderUseRecord> m_outstandingWork;

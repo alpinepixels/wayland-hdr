@@ -5,6 +5,12 @@
 
 namespace KODI::VIDEO::LIBPLACEBO
 {
+LibplaceboRenderTargetResource::~LibplaceboRenderTargetResource()
+{
+  if (m_texture && m_physical)
+    m_physical->Destroy(m_texture);
+}
+
 namespace
 {
 bool SamePresentationIdentity(const VideoPictureIdentity& left, const VideoPictureIdentity& right)
@@ -112,10 +118,15 @@ LibplaceboRenderTargetStatus LibplaceboRenderTargetResource::Retire(
     return LibplaceboRenderTargetStatus::PENDING_CONTENT;
   if (m_borrows || OutstandingUseCount())
     return LibplaceboRenderTargetStatus::PENDING_BORROW;
-  if (!destroy)
+  if (!destroy && !m_physical)
     return LibplaceboRenderTargetStatus::BACKEND_OR_DEVICE_LOST;
   if (m_texture)
-    destroy(backend.gpu, &m_texture);
+  {
+    if (m_physical)
+      m_physical->Destroy(m_texture);
+    else
+      destroy(backend.gpu, &m_texture);
+  }
   if (m_texture)
     return LibplaceboRenderTargetStatus::BACKEND_OR_DEVICE_LOST;
   m_lifecycle = LibplaceboRenderTargetLifecycle::TERMINAL;

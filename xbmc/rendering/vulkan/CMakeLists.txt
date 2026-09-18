@@ -22,6 +22,7 @@ set(SOURCES VulkanLifetime.cpp
             VulkanOffscreenDraw.cpp
             VulkanGraphicsPipeline.cpp
             VulkanLibplaceboBackend.cpp
+            VulkanLibplaceboRenderTargetProvider.cpp
             VulkanQueueAuthority.cpp
             VulkanPresentationState.cpp)
 
@@ -50,6 +51,7 @@ set(HEADERS VulkanDevice.h
             VulkanOffscreenDraw.h
             VulkanGraphicsPipeline.h
             VulkanLibplaceboBackend.h
+            VulkanLibplaceboRenderTargetProvider.h
             VulkanQueueAuthority.h
             VulkanQueueSelection.h
             VulkanDeviceSelection.h
