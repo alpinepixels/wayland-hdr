@@ -15,6 +15,9 @@ VulkanWaylandSurfaceOwner::VulkanWaylandSurfaceOwner(VulkanWaylandSurfaceOwner&&
     m_display(std::exchange(other.m_display, nullptr)),
     m_waylandSurface(std::exchange(other.m_waylandSurface, nullptr)),
     m_surfaceGeneration(std::exchange(other.m_surfaceGeneration, 0)),
+    m_surfaceIdentity(other.m_surfaceIdentity),
+    m_drawableGeneration(other.m_drawableGeneration),
+    m_geometry(other.m_geometry),
     m_executionContext(other.m_executionContext),
     m_api(other.m_api)
 {
@@ -31,6 +34,9 @@ VulkanWaylandSurfaceOwner& VulkanWaylandSurfaceOwner::operator=(
     m_display = std::exchange(other.m_display, nullptr);
     m_waylandSurface = std::exchange(other.m_waylandSurface, nullptr);
     m_surfaceGeneration = std::exchange(other.m_surfaceGeneration, 0);
+    m_surfaceIdentity = other.m_surfaceIdentity;
+    m_drawableGeneration = other.m_drawableGeneration;
+    m_geometry = other.m_geometry;
     m_executionContext = other.m_executionContext;
     m_api = other.m_api;
   }
@@ -45,7 +51,14 @@ VulkanWaylandSurfaceStatus VulkanWaylandSurfaceOwner::Create(
     return VulkanWaylandSurfaceStatus::ALREADY_CREATED;
   if (request.instance == VK_NULL_HANDLE || request.display == nullptr ||
       request.surface == nullptr || request.surfaceGeneration == 0 ||
-      !request.executionContext.IsValid() || api.createSurface == nullptr ||
+      !request.executionContext.IsValid() ||
+      ((request.surfaceIdentity.IsValid() || request.drawableGeneration.IsValid() ||
+        request.geometry.IsValid()) &&
+       (!request.surfaceIdentity.IsValid() || !request.drawableGeneration.IsValid() ||
+        !request.geometry.IsValid() || !request.geometry.generation ||
+        request.geometry.generation->value != request.surfaceGeneration ||
+        request.geometry.drawableGeneration != request.drawableGeneration)) ||
+      api.createSurface == nullptr ||
       api.destroySurface == nullptr)
     return VulkanWaylandSurfaceStatus::INVALID_REQUEST;
 
@@ -63,6 +76,9 @@ VulkanWaylandSurfaceStatus VulkanWaylandSurfaceOwner::Create(
   m_display = request.display;
   m_waylandSurface = request.surface;
   m_surfaceGeneration = request.surfaceGeneration;
+  m_surfaceIdentity = request.surfaceIdentity;
+  m_drawableGeneration = request.drawableGeneration;
+  m_geometry = request.geometry;
   m_executionContext = request.executionContext;
   m_api = api;
   return VulkanWaylandSurfaceStatus::SUCCESS;
@@ -78,6 +94,9 @@ void VulkanWaylandSurfaceOwner::Destroy() noexcept
   m_display = nullptr;
   m_waylandSurface = nullptr;
   m_surfaceGeneration = 0;
+  m_surfaceIdentity = {};
+  m_drawableGeneration = {};
+  m_geometry = {};
   m_executionContext = {};
 }
 } // namespace KODI::RENDERING::VULKAN

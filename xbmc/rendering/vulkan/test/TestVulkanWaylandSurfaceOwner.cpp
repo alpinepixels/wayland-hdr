@@ -35,7 +35,7 @@ TEST(TestVulkanWaylandSurfaceOwner, OwnsOnlyCreatedSurfaceAndPreservesBorrowedHa
   destroyCalls = 0;
   VulkanWaylandSurfaceOwner owner;
   VulkanWaylandSurfaceRequest request{Instance, reinterpret_cast<wl_display*>(0x21),
-                                      reinterpret_cast<wl_surface*>(0x22), 17, Identity};
+                                      reinterpret_cast<wl_surface*>(0x22), 17, Identity, {}, {}, {}};
   ASSERT_EQ(owner.Create(request, {CreateSurface, DestroySurface}),
             VulkanWaylandSurfaceStatus::SUCCESS);
   EXPECT_EQ(createCalls, 1);

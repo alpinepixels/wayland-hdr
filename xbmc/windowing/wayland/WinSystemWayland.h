@@ -25,6 +25,7 @@
 #include "windowing/WinSystem.h"
 #include "windowing/DisplayOutput.h"
 #include "windowing/DisplayPresentationTransition.h"
+#include "WaylandNativeSurfaceSnapshot.h"
 
 #include <atomic>
 #include <chrono>
@@ -109,6 +110,8 @@ public:
 
   std::optional<PresentationGeometry> GetPresentationGeometry() const override;
   std::optional<PresentationSurfaceIdentity> GetPresentationSurfaceIdentity() const override;
+  [[nodiscard]] std::optional<WaylandNativeSurfaceSnapshot>
+  GetVulkanNativeSurfaceSnapshot() const;
   [[nodiscard]] static ZeroSizeConfigureResolution ResolveZeroSizeConfigure(
       CSizeInt configuredSize,
       CSizeInt windowedBufferSize,

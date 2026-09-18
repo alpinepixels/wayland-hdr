@@ -62,6 +62,13 @@ class VulkanCompletedSdrOutputPublication final
 public:
   [[nodiscard]] bool Publish(VulkanCompletedSdrOutput output) noexcept;
   [[nodiscard]] bool AcquireRead(VulkanCompletedSdrOutputReadLease& lease) noexcept;
+  [[nodiscard]] bool RecordReadLayoutBarrier(const VulkanCompletedSdrOutputReadLease& lease,
+                                             VkCommandBuffer commandBuffer,
+                                             VkImageLayout oldLayout,
+                                             VkImageLayout newLayout) noexcept;
+  [[nodiscard]] bool CommitReadLayout(const VulkanCompletedSdrOutputReadLease& lease,
+                                      VkImageLayout expectedOld,
+                                      VkImageLayout newLayout) noexcept;
   [[nodiscard]] bool Retire() noexcept;
   [[nodiscard]] const std::optional<VulkanCompletedSdrOutput>& Current() const noexcept
   {

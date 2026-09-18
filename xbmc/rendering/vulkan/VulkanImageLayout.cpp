@@ -22,6 +22,13 @@ bool GetVulkanImageLayoutBarrierIntent(VkImageLayout oldLayout,
               VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT};
     return true;
   }
+  if (oldLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL &&
+      newLayout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)
+  {
+    intent = {VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT,
+              VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT};
+    return true;
+  }
   if (oldLayout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL &&
       newLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
   {
@@ -58,6 +65,20 @@ bool GetVulkanImageLayoutBarrierIntent(VkImageLayout oldLayout,
   {
     intent = {VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
               VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT};
+    return true;
+  }
+  if (oldLayout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL &&
+      newLayout == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR)
+  {
+    intent = {VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+              VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0};
+    return true;
+  }
+  if (oldLayout == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR &&
+      newLayout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)
+  {
+    intent = {VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0,
+              VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT};
     return true;
   }
   return false;

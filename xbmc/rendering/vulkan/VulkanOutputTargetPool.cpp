@@ -83,6 +83,19 @@ VulkanOutputTargetPoolStatus VulkanOutputTargetLease::RetireComplete() noexcept
   return m_pool ? m_pool->RetireComplete(*this) : VulkanOutputTargetPoolStatus::INVALID_HANDLE;
 }
 
+bool VulkanOutputTargetLease::RecordLayoutBarrier(VkCommandBuffer commandBuffer,
+                                                  VkImageLayout oldLayout,
+                                                  VkImageLayout newLayout) noexcept
+{
+  return m_pool && m_pool->RecordLayoutBarrier(*this, commandBuffer, oldLayout, newLayout);
+}
+
+bool VulkanOutputTargetLease::CommitLayout(VkImageLayout expectedOld,
+                                           VkImageLayout newLayout) noexcept
+{
+  return m_pool && m_pool->CommitLayout(*this, expectedOld, newLayout);
+}
+
 VulkanOutputTargetPool::VulkanOutputTargetPool(
     std::vector<std::unique_ptr<VulkanOffscreenTarget>> targets,
     VulkanCompletionAuthority& completion,

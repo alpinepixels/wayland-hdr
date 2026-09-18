@@ -1,5 +1,7 @@
 #include "VulkanCompletedSdrOutput.h"
 
+#include "VulkanImageLayout.h"
+
 #include <utility>
 
 namespace KODI::RENDERING::VULKAN
@@ -62,6 +64,33 @@ bool VulkanCompletedSdrOutputPublication::AcquireRead(
     return false;
   ++m_readers;
   lease = VulkanCompletedSdrOutputReadLease{this, m_current->view.handle, m_current->view};
+  return true;
+}
+
+bool VulkanCompletedSdrOutputPublication::RecordReadLayoutBarrier(
+    const VulkanCompletedSdrOutputReadLease& lease,
+    VkCommandBuffer commandBuffer,
+    VkImageLayout oldLayout,
+    VkImageLayout newLayout) noexcept
+{
+  if (!lease.IsValid() || lease.m_owner != this || !m_current ||
+      lease.Handle() != m_current->lease.Handle() || commandBuffer == VK_NULL_HANDLE)
+    return false;
+  return m_current->lease.View().layout == oldLayout &&
+         m_current->lease.RecordLayoutBarrier(commandBuffer, oldLayout, newLayout);
+}
+
+bool VulkanCompletedSdrOutputPublication::CommitReadLayout(
+    const VulkanCompletedSdrOutputReadLease& lease,
+    VkImageLayout expectedOld,
+    VkImageLayout newLayout) noexcept
+{
+  if (!lease.IsValid() || lease.m_owner != this || !m_current ||
+      lease.Handle() != m_current->lease.Handle())
+    return false;
+  if (!m_current->lease.CommitLayout(expectedOld, newLayout))
+    return false;
+  m_current->view.layout = newLayout;
   return true;
 }
 

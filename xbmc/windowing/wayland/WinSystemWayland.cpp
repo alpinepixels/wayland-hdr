@@ -900,6 +900,20 @@ std::optional<PresentationSurfaceIdentity> CWinSystemWayland::GetPresentationSur
   return m_presentationSurfaceIdentity;
 }
 
+std::optional<WaylandNativeSurfaceSnapshot>
+CWinSystemWayland::GetVulkanNativeSurfaceSnapshot() const
+{
+  if (!m_connection || !m_surface || !m_presentationSurfaceIdentity ||
+      !m_presentationGeometry.IsValid())
+    return std::nullopt;
+  WaylandNativeSurfaceSnapshot snapshot;
+  snapshot.display = reinterpret_cast<wl_display*>(m_connection->GetDisplay().c_ptr());
+  snapshot.surface = reinterpret_cast<wl_surface*>(m_surface.c_ptr());
+  snapshot.surfaceIdentity = *m_presentationSurfaceIdentity;
+  snapshot.geometry = m_presentationGeometry;
+  return snapshot.IsValid() ? std::optional{snapshot} : std::nullopt;
+}
+
 std::optional<KODI::VIDEO::VideoRealizedOutputObservation>
 CWinSystemWayland::GetVideoRealizedOutputObservation() const
 {

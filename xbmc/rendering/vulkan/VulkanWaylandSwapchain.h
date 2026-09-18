@@ -103,10 +103,15 @@ public:
   [[nodiscard]] VkExtent2D Extent() const noexcept { return m_extent; }
   [[nodiscard]] uint64_t Generation() const noexcept { return m_swapchainGeneration; }
   [[nodiscard]] uint64_t SurfaceGeneration() const noexcept { return m_surfaceGeneration; }
+  [[nodiscard]] const GraphicsExecutionContextIdentity& ExecutionContext() const noexcept
+  {
+    return m_executionContext;
+  }
   [[nodiscard]] std::size_t ImageCount() const noexcept { return m_images.size(); }
   [[nodiscard]] VkImage Image(uint32_t index) const noexcept;
   [[nodiscard]] VkImageView ImageView(uint32_t index) const noexcept;
   [[nodiscard]] uint64_t ImageGeneration(uint32_t index) const noexcept;
+  [[nodiscard]] VkSemaphore AcquireSemaphore(uint32_t index) const noexcept;
   [[nodiscard]] VkSemaphore RenderFinishedSemaphore(uint32_t index) const noexcept;
 
   [[nodiscard]] VulkanWaylandAcquireStatus Acquire(

@@ -122,6 +122,10 @@ public:
       const VulkanCompletionToken& token) noexcept;
   [[nodiscard]] VulkanOutputTargetPoolStatus ReleaseAcquired() noexcept;
   [[nodiscard]] VulkanOutputTargetPoolStatus RetireComplete() noexcept;
+  [[nodiscard]] bool RecordLayoutBarrier(VkCommandBuffer commandBuffer,
+                                          VkImageLayout oldLayout,
+                                          VkImageLayout newLayout) noexcept;
+  [[nodiscard]] bool CommitLayout(VkImageLayout expectedOld, VkImageLayout newLayout) noexcept;
 
 private:
   friend class VulkanOutputTargetPool;

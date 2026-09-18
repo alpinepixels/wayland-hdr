@@ -71,8 +71,7 @@ VulkanWaylandSwapchainStatus VulkanWaylandSwapchain::Create(
       request.surfaceGeneration == 0 || request.extent.width == 0 || request.extent.height == 0 ||
       !ValidFormat(request.format) || request.colorSpace != VK_COLOR_SPACE_PASS_THROUGH_EXT ||
       request.presentMode != VK_PRESENT_MODE_FIFO_KHR ||
-      request.capabilities.currentExtent.width == 0 ||
-      request.capabilities.currentExtent.height == 0 || api.createSwapchain == nullptr ||
+      api.createSwapchain == nullptr ||
       api.destroySwapchain == nullptr || api.getSwapchainImages == nullptr ||
       api.createImageView == nullptr || api.destroyImageView == nullptr ||
       api.createSemaphore == nullptr || api.destroySemaphore == nullptr)
@@ -240,6 +239,11 @@ uint64_t VulkanWaylandSwapchain::ImageGeneration(uint32_t index) const noexcept
 VkSemaphore VulkanWaylandSwapchain::RenderFinishedSemaphore(uint32_t index) const noexcept
 {
   return index < m_images.size() ? m_images[index].renderFinishedSemaphore : VK_NULL_HANDLE;
+}
+
+VkSemaphore VulkanWaylandSwapchain::AcquireSemaphore(uint32_t index) const noexcept
+{
+  return index < m_images.size() ? m_images[index].acquireSemaphore : VK_NULL_HANDLE;
 }
 
 VulkanWaylandAcquireStatus VulkanWaylandSwapchain::Acquire(

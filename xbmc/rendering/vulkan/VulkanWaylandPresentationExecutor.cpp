@@ -1,0 +1,209 @@
+#include "VulkanWaylandPresentationExecutor.h"
+
+#include "VulkanImageLayout.h"
+
+namespace KODI::RENDERING::VULKAN
+{
+VulkanWaylandPresentationExecutor::VulkanWaylandPresentationExecutor(
+    VulkanCompletedSdrOutputPublication& publication,
+    VulkanWaylandSwapchain& swapchain,
+    VulkanWaylandFrameLifecycle& lifecycle,
+    VulkanCommandPool& commandPool,
+    VulkanCompletionAuthority& completion,
+    VulkanQueueAuthority& queueAuthority,
+    VulkanQueueCoordinate presentQueue,
+    GraphicsExecutionContextIdentity identity,
+    VulkanWaylandPresentationNativeApi api) noexcept
+  : m_publication(&publication),
+    m_swapchain(&swapchain),
+    m_lifecycle(&lifecycle),
+    m_commandPool(&commandPool),
+    m_completion(&completion),
+    m_queueAuthority(&queueAuthority),
+    m_presentQueue(presentQueue),
+    m_identity(identity),
+    m_api(api)
+{
+}
+
+VulkanWaylandPresentationExecutor::~VulkanWaylandPresentationExecutor()
+{
+  if (m_state == VulkanWaylandPresentationStatus::PENDING)
+    Contain();
+}
+
+void VulkanWaylandPresentationExecutor::Contain() noexcept
+{
+  m_read.Release();
+  m_acquired = {};
+  m_token = {};
+  m_recording = {};
+  m_state = VulkanWaylandPresentationStatus::COMPLETION_FAILED;
+}
+
+VulkanWaylandPresentationStatus VulkanWaylandPresentationExecutor::Execute(
+    uint32_t semaphoreIndex, uint64_t timeout) noexcept
+{
+  if (m_state != VulkanWaylandPresentationStatus::COMPLETE || !m_publication || !m_swapchain ||
+      !m_lifecycle || !m_commandPool || !m_completion || !m_queueAuthority ||
+      m_completion->ExecutionContext() != m_identity ||
+      m_queueAuthority->ExecutionContext() != m_identity ||
+      !m_identity.IsValid() || m_swapchain->Format() != VK_FORMAT_B8G8R8A8_UNORM ||
+      m_swapchain->Extent().width == 0 || m_swapchain->Extent().height == 0 ||
+      m_api.cmdPipelineBarrier == nullptr || m_api.cmdCopyImage == nullptr)
+    return VulkanWaylandPresentationStatus::INVALID_INPUT;
+
+  if (!m_publication->AcquireRead(m_read))
+    return VulkanWaylandPresentationStatus::INVALID_INPUT;
+  const auto source = m_read.View();
+  if (!source.IsValid() || source.format != VK_FORMAT_B8G8R8A8_UNORM ||
+      source.extent.width != m_swapchain->Extent().width ||
+      source.extent.height != m_swapchain->Extent().height ||
+      source.layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+  {
+    m_read.Release();
+    return VulkanWaylandPresentationStatus::INVALID_INPUT;
+  }
+
+  const auto acquireStatus = m_lifecycle->Acquire(*m_swapchain, semaphoreIndex, timeout, m_acquired);
+  if (acquireStatus != VulkanWaylandFrameStatus::SUCCESS &&
+      acquireStatus != VulkanWaylandFrameStatus::SUBOPTIMAL)
+  {
+    m_read.Release();
+    return VulkanWaylandPresentationStatus::ACQUIRE_FAILED;
+  }
+  if (m_lifecycle->State(m_acquired.index) == VulkanWaylandImageState::PRESENTED &&
+      m_lifecycle->RetireOnReacquisition(m_acquired) != VulkanWaylandFrameStatus::SUCCESS)
+  {
+    Contain();
+    return VulkanWaylandPresentationStatus::ACQUIRE_FAILED;
+  }
+  if (m_swapchain->Image(m_acquired.index) == VK_NULL_HANDLE)
+  {
+    Contain();
+    return VulkanWaylandPresentationStatus::INVALID_INPUT;
+  }
+
+  if (m_commandPool->Begin(m_recording, m_identity) != VulkanCommandBeginStatus::SUCCESS)
+  {
+    m_read.Release();
+    return VulkanWaylandPresentationStatus::COMMAND_BEGIN_FAILED;
+  }
+
+  VulkanImageLayoutBarrierIntent sourceIntent{};
+  VulkanImageLayoutBarrierIntent destinationIntent{};
+  const auto* imageRecord = m_lifecycle->Record(m_acquired.index);
+  if (!imageRecord)
+  {
+    static_cast<void>(m_commandPool->Abort(m_recording, m_identity));
+    m_read.Release();
+    return VulkanWaylandPresentationStatus::INVALID_INPUT;
+  }
+  const auto oldDestination = imageRecord->layout;
+  if (!GetVulkanImageLayoutBarrierIntent(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                          VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, sourceIntent) ||
+      !GetVulkanImageLayoutBarrierIntent(oldDestination, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                          destinationIntent))
+  {
+    static_cast<void>(m_commandPool->Abort(m_recording, m_identity));
+    m_read.Release();
+    return VulkanWaylandPresentationStatus::INVALID_INPUT;
+  }
+  VkImageMemoryBarrier barriers[2]{};
+  barriers[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+  barriers[0].srcAccessMask = sourceIntent.srcAccess;
+  barriers[0].dstAccessMask = sourceIntent.dstAccess;
+  barriers[0].oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+  barriers[0].newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+  barriers[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+  barriers[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+  barriers[0].image = source.image;
+  barriers[0].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+  barriers[1] = barriers[0];
+  barriers[1].srcAccessMask = destinationIntent.srcAccess;
+  barriers[1].dstAccessMask = destinationIntent.dstAccess;
+  barriers[1].oldLayout = oldDestination;
+  barriers[1].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+  barriers[1].image = m_swapchain->Image(m_acquired.index);
+  m_api.cmdPipelineBarrier(m_recording.commandBuffer,
+                           sourceIntent.srcStage | destinationIntent.srcStage,
+                           sourceIntent.dstStage | destinationIntent.dstStage, 0, 0, nullptr, 0,
+                           nullptr, 2, barriers);
+
+  VkImageCopy region{};
+  region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+  region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+  region.extent = {source.extent.width, source.extent.height, 1};
+  m_api.cmdCopyImage(m_recording.commandBuffer, source.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                     m_swapchain->Image(m_acquired.index), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
+                     &region);
+
+  VulkanImageLayoutBarrierIntent presentIntent{};
+  if (!GetVulkanImageLayoutBarrierIntent(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                          VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, presentIntent))
+  {
+    static_cast<void>(m_commandPool->Abort(m_recording, m_identity));
+    m_read.Release();
+    return VulkanWaylandPresentationStatus::INVALID_INPUT;
+  }
+  barriers[0].srcAccessMask = presentIntent.srcAccess;
+  barriers[0].dstAccessMask = presentIntent.dstAccess;
+  barriers[0].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+  barriers[0].newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+  barriers[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+  barriers[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+  barriers[0].image = m_swapchain->Image(m_acquired.index);
+  m_api.cmdPipelineBarrier(m_recording.commandBuffer, presentIntent.srcStage, presentIntent.dstStage,
+                           0, 0, nullptr, 0, nullptr, 1, barriers);
+
+  if (m_commandPool->End(m_recording, m_identity) != VulkanCommandEndStatus::SUCCESS)
+  {
+    m_read.Release();
+    return VulkanWaylandPresentationStatus::COMMAND_END_FAILED;
+  }
+  const VulkanBinarySemaphoreWait wait{m_acquired.acquireSemaphore,
+                                       VK_PIPELINE_STAGE_TRANSFER_BIT};
+  const VulkanBinarySemaphoreSignal signal{m_swapchain->RenderFinishedSemaphore(m_acquired.index)};
+  const VulkanCommandSubmitSynchronization sync{&wait, 1, &signal, 1};
+  if (m_commandPool->Submit(m_recording, m_identity, *m_completion, sync, m_token) !=
+      VulkanCommandSubmitStatus::SUCCESS ||
+      m_lifecycle->MarkSubmitted(m_acquired, m_token) != VulkanWaylandFrameStatus::SUCCESS)
+  {
+    Contain();
+    return VulkanWaylandPresentationStatus::SUBMIT_FAILED;
+  }
+  const auto present = m_lifecycle->Present(*m_swapchain, *m_queueAuthority, m_presentQueue,
+                                            m_acquired);
+  if (present != VulkanWaylandFrameStatus::SUCCESS &&
+      present != VulkanWaylandFrameStatus::SUBOPTIMAL)
+  {
+    Contain();
+    return VulkanWaylandPresentationStatus::PRESENT_FAILED;
+  }
+  m_state = VulkanWaylandPresentationStatus::PENDING;
+  return VulkanWaylandPresentationStatus::SUCCESS;
+}
+
+VulkanWaylandPresentationStatus VulkanWaylandPresentationExecutor::Reconcile() noexcept
+{
+  if (m_state != VulkanWaylandPresentationStatus::PENDING)
+    return m_state;
+  const auto poll = m_commandPool->Poll(m_recording, m_identity);
+  if (poll == VulkanCommandPollStatus::PENDING)
+    return m_state;
+  if (poll != VulkanCommandPollStatus::COMPLETE ||
+      !m_publication->CommitReadLayout(m_read, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                       VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) ||
+      !m_publication->CommitReadLayout(m_read, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                       VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL))
+  {
+    Contain();
+    return m_state;
+  }
+  m_read.Release();
+  m_token = {};
+  m_recording = {};
+  m_state = VulkanWaylandPresentationStatus::COMPLETE;
+  return m_state;
+}
+} // namespace KODI::RENDERING::VULKAN
