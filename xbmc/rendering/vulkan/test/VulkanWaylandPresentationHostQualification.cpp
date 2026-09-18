@@ -1,0 +1,303 @@
+#include "VulkanSdrOutputHostFixture.h"
+
+#include "rendering/vulkan/VulkanDevice.h"
+#include "rendering/vulkan/VulkanInstance.h"
+#include "rendering/vulkan/VulkanQueueSelection.h"
+#include "rendering/vulkan/VulkanSdrWaylandPresentationCoordinator.h"
+#include "rendering/vulkan/VulkanWaylandFrameLifecycle.h"
+#include "rendering/vulkan/VulkanWaylandPresentationTarget.h"
+#include "rendering/vulkan/VulkanWaylandSurfaceOwner.h"
+#include "rendering/vulkan/VulkanWaylandSwapchain.h"
+
+#include <algorithm>
+#include <cstdint>
+#include <exception>
+#include <iostream>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <wayland-extra-protocols.hpp>
+
+using namespace KODI::RENDERING;
+using namespace KODI::RENDERING::VULKAN;
+using namespace KODI::VIDEO;
+using namespace KODI::WINDOWING;
+
+namespace
+{
+constexpr auto Expected = GraphicsPhysicalDeviceIdentity::FromDrmDeviceNumbers(226, 128);
+constexpr uint64_t SurfaceGeneration = 1;
+constexpr uint64_t DrawableGeneration = 1;
+constexpr uint64_t TargetGeneration = 1;
+constexpr uint64_t SwapchainGeneration = 1;
+constexpr unsigned MaxPolls = 2000;
+
+int Blocked(const char* stage, const char* status)
+{
+  std::cerr << "VULKAN_WAYLAND_PRESENTATION_HOST_BLOCKED stage=" << stage
+            << " status=" << status << '\n';
+  return 1;
+}
+
+struct WaylandSession
+{
+  wayland::display_t display;
+  wayland::compositor_t compositor;
+  wayland::xdg_wm_base_t shell;
+  wayland::surface_t surface;
+  wayland::xdg_surface_t xdgSurface;
+  wayland::xdg_toplevel_t toplevel;
+  uint32_t configureSerial{};
+  int32_t width{};
+  int32_t height{};
+  bool configured{};
+
+  bool Connect()
+  {
+    if (!display)
+      return false;
+    auto registry = display.get_registry();
+    registry.on_global() = [&](uint32_t name, const std::string& interface, uint32_t version)
+    {
+      if (interface == wayland::compositor_t::interface_name)
+        registry.bind(name, compositor, std::min(version, 4U));
+      else if (interface == wayland::xdg_wm_base_t::interface_name)
+        registry.bind(name, shell, std::min(version, 1U));
+    };
+    display.roundtrip();
+    if (!compositor || !shell)
+      return false;
+    shell.on_ping() = [&](uint32_t serial) { shell.pong(serial); };
+    surface = compositor.create_surface();
+    if (!surface)
+      return false;
+    xdgSurface = shell.get_xdg_surface(surface);
+    toplevel = xdgSurface.get_toplevel();
+    if (!xdgSurface || !toplevel)
+      return false;
+    xdgSurface.on_configure() = [&](uint32_t serial)
+    {
+      configureSerial = serial;
+      xdgSurface.ack_configure(serial);
+      configured = true;
+    };
+    toplevel.on_configure() = [&](int32_t newWidth, int32_t newHeight,
+                                  const std::vector<wayland::xdg_toplevel_state>&)
+    {
+      if (newWidth > 0 && newHeight > 0)
+      {
+        width = newWidth;
+        height = newHeight;
+      }
+    };
+    toplevel.set_app_id("kodi-vulkan-presentation-qualification");
+    toplevel.set_title("Kodi Vulkan presentation qualification");
+    toplevel.set_min_size(320, 200);
+    surface.commit();
+    for (unsigned i = 0; i != MaxPolls && !configured; ++i)
+      display.roundtrip();
+    return configured && width > 0 && height > 0 && configureSerial != 0;
+  }
+};
+
+PresentationGeometry Geometry(const VkExtent2D extent)
+{
+  PresentationGeometry geometry;
+  geometry.configuredExtent.Set(extent.width, extent.height);
+  geometry.logicalSurfaceExtent.Set(extent.width, extent.height);
+  geometry.drawableExtent.Set(extent.width, extent.height);
+  geometry.scale = 1.0;
+  geometry.generation = PresentationGeneration{SurfaceGeneration};
+  geometry.drawableGeneration = PresentationDrawableGeneration{DrawableGeneration};
+  return geometry;
+}
+
+PresentationTargetIdentity LogicalIdentity()
+{
+  PresentationTargetIdentity identity;
+  identity.surface = PresentationSurfaceIdentity{SurfaceGeneration};
+  identity.drawable = PresentationDrawableGeneration{DrawableGeneration};
+  identity.output = {OutputSurfaceEncoding::SDR, OutputColorPrimaries::BT709,
+                     OutputColorTransfer::SDR, OutputColorRange::FULL,
+                     OutputEncoding::SDR_BT709};
+  identity.formatAlpha = {PresentationTargetComponentModel::RGB,
+                          PresentationTargetPrecisionRequirement::UNKNOWN,
+                          PresentationTargetAlphaRequirement::NOT_REQUIRED};
+  return identity;
+}
+} // namespace
+
+int Run()
+{
+  WaylandSession wayland;
+  if (!wayland.Connect())
+    return Blocked("wayland_configure", "display_or_configure_unavailable");
+  const VkExtent2D requestedExtent{static_cast<uint32_t>(wayland.width),
+                                   static_cast<uint32_t>(wayland.height)};
+
+  auto foundation = CreateVulkanBackendFoundation(SystemVulkanNativeApi(), Expected);
+  if (!foundation.Succeeded())
+    return Blocked("device", "canonical_device");
+  const auto& selected = *foundation.deviceSelection.selected;
+  auto system = SystemVulkanNativeApi();
+  VulkanDeviceNativeApi deviceApi{vkGetPhysicalDeviceQueueFamilyProperties,
+                                  vkGetPhysicalDeviceWaylandPresentationSupportKHR,
+                                  system.enumerateDeviceExtensionProperties,
+                                  vkGetPhysicalDeviceFeatures2, vkGetPhysicalDeviceProperties2,
+                                  vkCreateDevice, vkDestroyDevice, vkGetDeviceQueue};
+  auto deviceResult = CreateVulkanDevice(
+      deviceApi, selected, reinterpret_cast<wl_display*>(wayland.display.c_ptr()),
+      {GraphicsBackendType::VULKAN, selected.canonicalIdentity, 0}, foundation.instance->Get());
+  if (!deviceResult.device)
+    return Blocked("device", "creation");
+  auto device = std::move(deviceResult.device);
+  const auto identity = device->ExecutionContext();
+  const auto geometry = Geometry(requestedExtent);
+  const auto surfaceIdentity = PresentationSurfaceIdentity{SurfaceGeneration};
+  const auto drawable = PresentationDrawableGeneration{DrawableGeneration};
+  VulkanWaylandSurfaceOwner surface;
+  VulkanWaylandSurfaceRequest surfaceRequest{
+      foundation.instance->Get(), reinterpret_cast<wl_display*>(wayland.display.c_ptr()),
+      reinterpret_cast<wl_surface*>(wayland.surface.c_ptr()), SurfaceGeneration, identity,
+                                             surfaceIdentity, drawable, geometry};
+  if (surface.Create(surfaceRequest) != VulkanWaylandSurfaceStatus::SUCCESS)
+    return Blocked("surface", "owner_create");
+
+  VkSurfaceCapabilitiesKHR capabilities{};
+  if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(device->PhysicalDevice(), surface.Surface(),
+                                                &capabilities) != VK_SUCCESS)
+    return Blocked("surface", "capabilities");
+  VkExtent2D extent = requestedExtent;
+  if (capabilities.currentExtent.width != UINT32_MAX)
+    extent = capabilities.currentExtent;
+  if (extent.width == 0 || extent.height == 0)
+    return Blocked("surface", "drawable_extent_invalid");
+  if (extent.width != requestedExtent.width || extent.height != requestedExtent.height)
+    return Blocked("wayland_configure", "drawable_changed_after_configure");
+
+  VulkanCompletionAuthority completion(device->Get(), device->QueueAuthority(), identity,
+                                       {device->GraphicsFamily(), 0},
+                                       device->TimelineSemaphoreMaxValueDifference());
+  VulkanCommandPool commands(device->Get(), device->QueueAuthority(), identity,
+                             {device->GraphicsFamily(), 0}, 16);
+  if (completion.Initialize() != VulkanCompletionCreateStatus::SUCCESS ||
+      commands.Initialize() != VulkanCommandPoolCreateStatus::SUCCESS)
+    return Blocked("device", "submission_objects");
+
+  auto fixture = VulkanSdrOutputHostFixture::Create(*device, commands, completion, extent, 1);
+  if (!fixture || !fixture->Publication().Current() ||
+      fixture->Publication().Current()->view.extent.width != extent.width ||
+      fixture->Publication().Current()->view.extent.height != extent.height)
+    return Blocked("o1b2_fixture", "extent_or_publication");
+
+  std::vector<VkSurfaceFormatKHR> formats;
+  uint32_t formatCount{};
+  if (vkGetPhysicalDeviceSurfaceFormatsKHR(device->PhysicalDevice(), surface.Surface(),
+                                           &formatCount, nullptr) != VK_SUCCESS ||
+      formatCount == 0)
+    return Blocked("swapchain", "formats");
+  formats.resize(formatCount);
+  if (vkGetPhysicalDeviceSurfaceFormatsKHR(device->PhysicalDevice(), surface.Surface(),
+                                           &formatCount, formats.data()) != VK_SUCCESS)
+    return Blocked("swapchain", "format_query");
+  VulkanWaylandSwapchain swapchain;
+  VulkanWaylandSwapchainRequest swapchainRequest{device->Get(), surface.Surface(), identity,
+                                                 SwapchainGeneration, SurfaceGeneration,
+                                                 VK_FORMAT_B8G8R8A8_UNORM,
+                                                 VK_COLOR_SPACE_PASS_THROUGH_EXT, extent,
+                                                 capabilities, device->GraphicsFamily(),
+                                                 device->PresentFamily(), VK_PRESENT_MODE_FIFO_KHR};
+  if (swapchain.Create(swapchainRequest) != VulkanWaylandSwapchainStatus::SUCCESS)
+    return Blocked("swapchain", "create");
+  VulkanWaylandFrameLifecycle lifecycle(swapchain);
+  VulkanWaylandPresentationTarget target;
+  VulkanWaylandPresentationTargetIdentity nativeIdentity{
+      surfaceIdentity, drawable, TargetGeneration, swapchain.Generation(), identity};
+  if (target.Bind(std::move(surface), std::move(swapchain), std::move(lifecycle), nativeIdentity) !=
+      VulkanWaylandPresentationTargetStatus::READY)
+    return Blocked("target", "bind");
+
+  VulkanSdrWaylandPresentationCoordinator coordinator(
+      target, commands, completion, device->QueueAuthority(),
+      {device->PresentFamily(), 0}, identity);
+  VulkanSdrWaylandPresentationRequest request;
+  request.publication = &fixture->Publication();
+  request.targetIdentity = LogicalIdentity();
+  request.targetGeneration = PresentationTargetGeneration{TargetGeneration};
+  request.geometry = geometry;
+  request.surfaceIdentity = surfaceIdentity;
+  request.drawableGeneration = drawable;
+  request.realization.format = VK_FORMAT_B8G8R8A8_UNORM;
+  request.realization.colorSpace = VK_COLOR_SPACE_PASS_THROUGH_EXT;
+  request.realization.channelDepth = 8;
+  request.realization.executionContext = identity;
+  request.realization.generations.executionContextGeneration = identity.contextGeneration;
+  request.executionContext = identity;
+  request.realizationGeneration = 1;
+
+  uint32_t presents{};
+  uint32_t reacquisitions{};
+  uint32_t imagesObserved{};
+  uint32_t previousImage = UINT32_MAX;
+  uint64_t previousImageGeneration{};
+  bool sameImageRetired{};
+  for (uint32_t frame = 0; frame != 8; ++frame)
+  {
+    const auto receipt = coordinator.Present(request);
+    if (receipt.result != VulkanSdrWaylandPresentationResult::PRESENTED &&
+        receipt.result != VulkanSdrWaylandPresentationResult::SUBOPTIMAL)
+      return Blocked("present", "entry_result");
+    ++presents;
+    if (receipt.imageIndex == previousImage && receipt.imageGeneration == previousImageGeneration)
+    {
+      ++reacquisitions;
+      sameImageRetired = true;
+    }
+    previousImage = receipt.imageIndex;
+    previousImageGeneration = receipt.imageGeneration;
+    imagesObserved = std::max(imagesObserved, receipt.imageIndex + 1);
+    bool complete{};
+    for (unsigned poll = 0; poll != MaxPolls; ++poll)
+    {
+      const auto reconciled = coordinator.Reconcile();
+      if (reconciled.result == VulkanSdrWaylandPresentationResult::PRESENTED)
+      {
+        complete = true;
+        break;
+      }
+      if (reconciled.result != VulkanSdrWaylandPresentationResult::COMPLETION_PENDING)
+        return Blocked("completion", "reconcile");
+      std::this_thread::yield();
+    }
+    if (!complete)
+      return Blocked("completion", "pending_exhausted");
+  }
+  if (!sameImageRetired || reacquisitions == 0 || imagesObserved < 2)
+    return Blocked("reacquire", "same_image_not_observed");
+  if (!fixture->Publication().Retire())
+    return Blocked("shutdown", "publication_retire");
+  std::cout << "VULKAN_WAYLAND_PRESENTATION_HOST_PASS identity=226:128"
+               " production_o1b2=yes presentation_entry=yes native_target=yes surface=yes"
+               " swapchain=yes acquire=yes copy=yes application_completion=yes present=yes"
+               " repeat=yes same_image_reacquire=yes present_retired=yes extent="
+            << extent.width << 'x' << extent.height << " format=" << VK_FORMAT_B8G8R8A8_UNORM
+            << " colorspace=" << VK_COLOR_SPACE_PASS_THROUGH_EXT
+            << " present_mode=" << VK_PRESENT_MODE_FIFO_KHR
+            << " swapchain_generation=" << nativeIdentity.swapchainGeneration
+            << " images_observed=" << imagesObserved << " presents=" << presents
+            << " reacquisitions=" << reacquisitions << '\n';
+  return 0;
+}
+
+int main()
+{
+  try
+  {
+    return Run();
+  }
+  catch (const std::exception&)
+  {
+    return Blocked("wayland_configure", "display_or_protocol_exception");
+  }
+}
