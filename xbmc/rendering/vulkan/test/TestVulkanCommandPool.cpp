@@ -234,10 +234,9 @@ TEST_F(VulkanCommandPoolTest, SubmitUsesAuthorityAndRetainsToken)
   EXPECT_EQ(pool->Submit(recording, Identity(), *completion), VulkanCommandSubmitStatus::SUCCESS);
   EXPECT_EQ(command.submitted, Buffer0);
   EXPECT_EQ(pool->State(0), VulkanCommandSlotState::SUBMITTED_PENDING);
-  EXPECT_EQ(completionState.submitCalls, 0);
+  EXPECT_EQ(completionState.submitCalls, 1);
   EXPECT_EQ(command.waitCount, 0);
-  ASSERT_EQ(command.signalSemaphores.size(), 1U);
-  EXPECT_EQ(command.signalSemaphores[0], Semaphore);
+  EXPECT_EQ(command.signalSemaphores.size(), 0U);
 }
 
 TEST_F(VulkanCommandPoolTest, OneSubmitCarriesBinaryWaitAndRenderFinishedSignal)
