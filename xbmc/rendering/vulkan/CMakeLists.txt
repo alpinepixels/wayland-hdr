@@ -29,7 +29,7 @@ set(SOURCES VulkanLifetime.cpp
             VulkanLibplaceboRenderTargetProvider.cpp
             VulkanQueueAuthority.cpp
             VulkanPresentationState.cpp)
-list(APPEND SOURCES CRenderSystemVulkan.cpp VulkanRuntimeBundle.cpp)
+list(APPEND SOURCES CRenderSystemVulkan.cpp VulkanRuntimeBundle.cpp VulkanGuiFrameBridge.cpp)
 list(APPEND SOURCES VulkanSdrOutputPipeline.cpp)
 list(APPEND SOURCES VulkanCompletedSdrOutput.cpp)
 list(APPEND SOURCES VulkanSdrOutputExecutor.cpp)
@@ -67,7 +67,7 @@ set(HEADERS VulkanDevice.h
             VulkanInstance.h
             VulkanLifetime.h
             VulkanPresentationState.h
-            CRenderSystemVulkan.h VulkanRuntimeBundle.h
+            CRenderSystemVulkan.h VulkanRuntimeBundle.h VulkanGuiFrameBridge.h
             VulkanWaylandSurfaceOwner.h
             VulkanWaylandSwapchain.h
             VulkanGuiWorkingTargetContract.h

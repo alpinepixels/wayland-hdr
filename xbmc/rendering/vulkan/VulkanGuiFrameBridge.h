@@ -1,0 +1,33 @@
+#pragma once
+
+#include "VulkanGuiConsumer.h"
+
+#include <optional>
+
+namespace KODI::RENDERING::VULKAN
+{
+
+//! Kodi-facing bridge for one native Vulkan GUI frame.
+//! It forwards the existing backend-neutral draw item stream to the one
+//! VulkanGuiConsumer and never owns a device, queue, target, or completion
+//! authority.
+class VulkanGuiFrameBridge final
+{
+public:
+  explicit VulkanGuiFrameBridge(VulkanGuiConsumer& consumer) noexcept : m_consumer(&consumer) {}
+
+  VulkanGuiFrameBridge(const VulkanGuiFrameBridge&) = delete;
+  VulkanGuiFrameBridge& operator=(const VulkanGuiFrameBridge&) = delete;
+
+  [[nodiscard]] VulkanGuiFrameStatus BeginFrame() noexcept;
+  [[nodiscard]] VulkanGuiConsumerStatus ConsumeDrawItem(const GUITextureDrawItem& item) noexcept;
+  [[nodiscard]] VulkanGuiFrameStatus EndFrame() noexcept;
+  [[nodiscard]] VulkanGuiConsumerStatus Poll() noexcept;
+  [[nodiscard]] std::optional<VulkanCompletedDrawTarget> TakeCompletedTarget() noexcept;
+  [[nodiscard]] VulkanGuiFrameExecutorState State() const noexcept;
+
+private:
+  VulkanGuiConsumer* m_consumer{};
+};
+
+} // namespace KODI::RENDERING::VULKAN
