@@ -2,6 +2,10 @@ if(NOT DEFINED INPUT_VERTEX OR NOT DEFINED INPUT_FRAGMENT OR NOT DEFINED OUTPUT)
   message(FATAL_ERROR "shader inputs and output are required")
 endif()
 
+if(NOT DEFINED NAME)
+  set(NAME VulkanCompositionShaderSet)
+endif()
+
 function(shader_words INPUT NAME OUTPUT_VAR)
   file(READ "${INPUT}" HEX_DATA HEX)
   string(LENGTH "${HEX_DATA}" HEX_LENGTH)
@@ -32,6 +36,6 @@ endfunction()
 
 shader_words("${INPUT_VERTEX}" CompositionVertexWords VERTEX_TEXT)
 shader_words("${INPUT_FRAGMENT}" CompositionFragmentWords FRAGMENT_TEXT)
-file(WRITE "${OUTPUT}" "#pragma once\n\n#include <array>\n#include <cstdint>\n#include <span>\n\nnamespace KODI::RENDERING::VULKAN\n{\nstruct VulkanCompositionShaderSet\n{\n")
+file(WRITE "${OUTPUT}" "#pragma once\n\n#include <array>\n#include <cstdint>\n#include <span>\n\nnamespace KODI::RENDERING::VULKAN\n{\nstruct ${NAME}\n{\n")
 file(APPEND "${OUTPUT}" "${VERTEX_TEXT}\n${FRAGMENT_TEXT}\n")
 file(APPEND "${OUTPUT}" "  static constexpr std::span<const uint32_t> Vertex() { return CompositionVertexWords; }\n  static constexpr std::span<const uint32_t> Fragment() { return CompositionFragmentWords; }\n};\n}\n")
