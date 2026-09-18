@@ -119,6 +119,58 @@ const char* ExecutorStatusName(const VulkanWaylandPresentationStatus status)
   return "UNKNOWN";
 }
 
+const char* InvalidInputName(const VulkanWaylandPresentationInvalidInput reason)
+{
+  switch (reason)
+  {
+    case VulkanWaylandPresentationInvalidInput::NONE:
+      return "none";
+    case VulkanWaylandPresentationInvalidInput::STATE:
+      return "state";
+    case VulkanWaylandPresentationInvalidInput::MISSING_PUBLICATION:
+      return "missing_publication";
+    case VulkanWaylandPresentationInvalidInput::MISSING_SWAPCHAIN:
+      return "missing_swapchain";
+    case VulkanWaylandPresentationInvalidInput::MISSING_LIFECYCLE:
+      return "missing_lifecycle";
+    case VulkanWaylandPresentationInvalidInput::MISSING_COMMAND_POOL:
+      return "missing_command_pool";
+    case VulkanWaylandPresentationInvalidInput::MISSING_COMPLETION:
+      return "missing_completion";
+    case VulkanWaylandPresentationInvalidInput::MISSING_QUEUE_AUTHORITY:
+      return "missing_queue_authority";
+    case VulkanWaylandPresentationInvalidInput::EXECUTION_IDENTITY:
+      return "execution_identity";
+    case VulkanWaylandPresentationInvalidInput::SWAPCHAIN_FORMAT:
+      return "swapchain_format";
+    case VulkanWaylandPresentationInvalidInput::SWAPCHAIN_EXTENT:
+      return "swapchain_extent";
+    case VulkanWaylandPresentationInvalidInput::API_PIPELINE_BARRIER:
+      return "api_pipeline_barrier";
+    case VulkanWaylandPresentationInvalidInput::API_COPY_IMAGE:
+      return "api_copy_image";
+    case VulkanWaylandPresentationInvalidInput::ACQUIRED_IMAGE:
+      return "acquired_image";
+    case VulkanWaylandPresentationInvalidInput::SOURCE_READ:
+      return "source_read";
+    case VulkanWaylandPresentationInvalidInput::SOURCE_VIEW_INVALID:
+      return "source_view_invalid";
+    case VulkanWaylandPresentationInvalidInput::SOURCE_FORMAT:
+      return "source_format";
+    case VulkanWaylandPresentationInvalidInput::SOURCE_EXTENT:
+      return "source_extent";
+    case VulkanWaylandPresentationInvalidInput::SOURCE_LAYOUT:
+      return "source_layout";
+    case VulkanWaylandPresentationInvalidInput::SOURCE_EXECUTION_IDENTITY:
+      return "source_execution_identity";
+    case VulkanWaylandPresentationInvalidInput::ACQUIRED_RECORD:
+      return "acquired_record";
+    case VulkanWaylandPresentationInvalidInput::BARRIER_INTENT:
+      return "barrier_intent";
+  }
+  return "unknown";
+}
+
 int BlockedReceipt(const VulkanSdrWaylandPresentationReceipt& receipt)
 {
   std::cerr << "VULKAN_WAYLAND_PRESENTATION_HOST_BLOCKED stage=present result="
@@ -135,6 +187,10 @@ int BlockedReceipt(const VulkanSdrWaylandPresentationReceipt& receipt)
             << (receipt.executorStatusValid ? ExecutorStatusName(receipt.executorStatus) : "none")
             << " executor_status_value="
             << (receipt.executorStatusValid ? static_cast<int>(receipt.executorStatus) : -1)
+            << " executor_invalid_input="
+            << InvalidInputName(receipt.executorInvalidInput)
+            << " executor_invalid_input_value="
+            << static_cast<int>(receipt.executorInvalidInput)
             << " successor_requested=" << (receipt.successorRequested ? "yes" : "no") << '\n';
   return 1;
 }

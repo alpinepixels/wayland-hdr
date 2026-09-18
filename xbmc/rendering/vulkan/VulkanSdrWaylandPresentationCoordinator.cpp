@@ -81,6 +81,7 @@ VulkanSdrWaylandPresentationReceipt VulkanSdrWaylandPresentationCoordinator::Pre
       *m_completion, *m_queueAuthority, m_presentQueue, m_identity);
   const auto status = m_executor->Execute(request.semaphoreIndex);
   m_lastReceipt.executorStatus = status;
+  m_lastReceipt.executorInvalidInput = m_executor->InvalidInputReason();
   m_lastReceipt.executorStatusValid = true;
   switch (status)
   {

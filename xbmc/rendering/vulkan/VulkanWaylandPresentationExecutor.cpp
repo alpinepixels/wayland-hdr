@@ -50,14 +50,31 @@ void VulkanWaylandPresentationExecutor::Contain(bool submitted) noexcept
 VulkanWaylandPresentationStatus VulkanWaylandPresentationExecutor::Execute(
     uint32_t semaphoreIndex, uint64_t timeout) noexcept
 {
-  if (m_state != VulkanWaylandPresentationStatus::COMPLETE || !m_publication || !m_swapchain ||
-      !m_lifecycle || !m_commandPool || !m_completion || !m_queueAuthority ||
-      m_completion->ExecutionContext() != m_identity ||
-      m_queueAuthority->ExecutionContext() != m_identity ||
-      !m_identity.IsValid() || m_swapchain->Format() != VK_FORMAT_B8G8R8A8_UNORM ||
-      m_swapchain->Extent().width == 0 || m_swapchain->Extent().height == 0 ||
-      m_api.cmdPipelineBarrier == nullptr || m_api.cmdCopyImage == nullptr)
-    return VulkanWaylandPresentationStatus::INVALID_INPUT;
+  if (m_state != VulkanWaylandPresentationStatus::COMPLETE)
+    return InvalidInput(VulkanWaylandPresentationInvalidInput::STATE);
+  if (!m_publication)
+    return InvalidInput(VulkanWaylandPresentationInvalidInput::MISSING_PUBLICATION);
+  if (!m_swapchain)
+    return InvalidInput(VulkanWaylandPresentationInvalidInput::MISSING_SWAPCHAIN);
+  if (!m_lifecycle)
+    return InvalidInput(VulkanWaylandPresentationInvalidInput::MISSING_LIFECYCLE);
+  if (!m_commandPool)
+    return InvalidInput(VulkanWaylandPresentationInvalidInput::MISSING_COMMAND_POOL);
+  if (!m_completion)
+    return InvalidInput(VulkanWaylandPresentationInvalidInput::MISSING_COMPLETION);
+  if (!m_queueAuthority)
+    return InvalidInput(VulkanWaylandPresentationInvalidInput::MISSING_QUEUE_AUTHORITY);
+  if (!m_identity.IsValid() || m_completion->ExecutionContext() != m_identity ||
+      m_queueAuthority->ExecutionContext() != m_identity)
+    return InvalidInput(VulkanWaylandPresentationInvalidInput::EXECUTION_IDENTITY);
+  if (m_swapchain->Format() != VK_FORMAT_B8G8R8A8_UNORM)
+    return InvalidInput(VulkanWaylandPresentationInvalidInput::SWAPCHAIN_FORMAT);
+  if (m_swapchain->Extent().width == 0 || m_swapchain->Extent().height == 0)
+    return InvalidInput(VulkanWaylandPresentationInvalidInput::SWAPCHAIN_EXTENT);
+  if (m_api.cmdPipelineBarrier == nullptr)
+    return InvalidInput(VulkanWaylandPresentationInvalidInput::API_PIPELINE_BARRIER);
+  if (m_api.cmdCopyImage == nullptr)
+    return InvalidInput(VulkanWaylandPresentationInvalidInput::API_COPY_IMAGE);
 
   const auto acquireStatus = m_lifecycle->Acquire(*m_swapchain, semaphoreIndex, timeout, m_acquired);
   if (acquireStatus != VulkanWaylandFrameStatus::SUCCESS &&
@@ -87,21 +104,46 @@ VulkanWaylandPresentationStatus VulkanWaylandPresentationExecutor::Execute(
   }
   if (m_swapchain->Image(m_acquired.index) == VK_NULL_HANDLE)
   {
+    m_invalidInput = VulkanWaylandPresentationInvalidInput::ACQUIRED_IMAGE;
     Contain(false);
     return VulkanWaylandPresentationStatus::INVALID_INPUT;
   }
 
   if (!m_publication->AcquireRead(m_read))
   {
+    m_invalidInput = VulkanWaylandPresentationInvalidInput::SOURCE_READ;
     Contain(false);
     return VulkanWaylandPresentationStatus::INVALID_INPUT;
   }
   const auto source = m_read.View();
-  if (!source.IsValid() || source.format != VK_FORMAT_B8G8R8A8_UNORM ||
-      source.extent.width != m_swapchain->Extent().width ||
-      source.extent.height != m_swapchain->Extent().height ||
-      source.layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+  if (!source.IsValid())
   {
+    m_invalidInput = VulkanWaylandPresentationInvalidInput::SOURCE_VIEW_INVALID;
+    Contain(false);
+    return VulkanWaylandPresentationStatus::INVALID_INPUT;
+  }
+  if (source.format != VK_FORMAT_B8G8R8A8_UNORM)
+  {
+    m_invalidInput = VulkanWaylandPresentationInvalidInput::SOURCE_FORMAT;
+    Contain(false);
+    return VulkanWaylandPresentationStatus::INVALID_INPUT;
+  }
+  if (source.extent.width != m_swapchain->Extent().width ||
+      source.extent.height != m_swapchain->Extent().height)
+  {
+    m_invalidInput = VulkanWaylandPresentationInvalidInput::SOURCE_EXTENT;
+    Contain(false);
+    return VulkanWaylandPresentationStatus::INVALID_INPUT;
+  }
+  if (source.layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+  {
+    m_invalidInput = VulkanWaylandPresentationInvalidInput::SOURCE_LAYOUT;
+    Contain(false);
+    return VulkanWaylandPresentationStatus::INVALID_INPUT;
+  }
+  if (source.handle.executionContext != m_identity)
+  {
+    m_invalidInput = VulkanWaylandPresentationInvalidInput::SOURCE_EXECUTION_IDENTITY;
     Contain(false);
     return VulkanWaylandPresentationStatus::INVALID_INPUT;
   }
@@ -117,6 +159,7 @@ VulkanWaylandPresentationStatus VulkanWaylandPresentationExecutor::Execute(
   const auto* imageRecord = m_lifecycle->Record(m_acquired.index);
   if (!imageRecord)
   {
+    m_invalidInput = VulkanWaylandPresentationInvalidInput::ACQUIRED_RECORD;
     static_cast<void>(m_commandPool->Abort(m_recording, m_identity));
     Contain(false);
     return VulkanWaylandPresentationStatus::INVALID_INPUT;
@@ -125,8 +168,9 @@ VulkanWaylandPresentationStatus VulkanWaylandPresentationExecutor::Execute(
   if (!GetVulkanImageLayoutBarrierIntent(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                                           VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, sourceIntent) ||
       !GetVulkanImageLayoutBarrierIntent(oldDestination, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                                          destinationIntent))
+                                         destinationIntent))
   {
+    m_invalidInput = VulkanWaylandPresentationInvalidInput::BARRIER_INTENT;
     static_cast<void>(m_commandPool->Abort(m_recording, m_identity));
     Contain(false);
     return VulkanWaylandPresentationStatus::INVALID_INPUT;

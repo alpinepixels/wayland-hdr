@@ -28,6 +28,32 @@ enum class VulkanWaylandPresentationStatus
   COMPLETION_FAILED,
 };
 
+enum class VulkanWaylandPresentationInvalidInput
+{
+  NONE,
+  STATE,
+  MISSING_PUBLICATION,
+  MISSING_SWAPCHAIN,
+  MISSING_LIFECYCLE,
+  MISSING_COMMAND_POOL,
+  MISSING_COMPLETION,
+  MISSING_QUEUE_AUTHORITY,
+  EXECUTION_IDENTITY,
+  SWAPCHAIN_FORMAT,
+  SWAPCHAIN_EXTENT,
+  API_PIPELINE_BARRIER,
+  API_COPY_IMAGE,
+  ACQUIRED_IMAGE,
+  SOURCE_READ,
+  SOURCE_VIEW_INVALID,
+  SOURCE_FORMAT,
+  SOURCE_EXTENT,
+  SOURCE_LAYOUT,
+  SOURCE_EXECUTION_IDENTITY,
+  ACQUIRED_RECORD,
+  BARRIER_INTENT,
+};
+
 struct VulkanWaylandPresentationNativeApi
 {
   PFN_vkCmdPipelineBarrier cmdPipelineBarrier{vkCmdPipelineBarrier};
@@ -61,8 +87,18 @@ public:
     return m_acquired;
   }
   [[nodiscard]] const VulkanCompletionToken& CompletionToken() const noexcept { return m_token; }
+  [[nodiscard]] VulkanWaylandPresentationInvalidInput InvalidInputReason() const noexcept
+  {
+    return m_invalidInput;
+  }
 
 private:
+  [[nodiscard]] VulkanWaylandPresentationStatus InvalidInput(
+      VulkanWaylandPresentationInvalidInput reason) noexcept
+  {
+    m_invalidInput = reason;
+    return VulkanWaylandPresentationStatus::INVALID_INPUT;
+  }
   void Contain(bool submitted) noexcept;
   VulkanCompletedSdrOutputPublication* m_publication{};
   VulkanWaylandSwapchain* m_swapchain{};
@@ -77,6 +113,8 @@ private:
   VulkanWaylandAcquiredImage m_acquired;
   VulkanCompletionToken m_token;
   VulkanCommandRecording m_recording;
+  VulkanWaylandPresentationInvalidInput m_invalidInput{
+      VulkanWaylandPresentationInvalidInput::NONE};
   VulkanWaylandPresentationStatus m_state{VulkanWaylandPresentationStatus::COMPLETE};
 };
 

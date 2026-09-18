@@ -65,6 +65,8 @@ struct VulkanSdrWaylandPresentationReceipt
   VulkanCompletionToken applicationCompletion;
   VulkanWaylandPresentationStatus executorStatus{
       VulkanWaylandPresentationStatus::COMPLETE};
+  VulkanWaylandPresentationInvalidInput executorInvalidInput{
+      VulkanWaylandPresentationInvalidInput::NONE};
   bool executorStatusValid{};
   bool successorRequested{};
 };
