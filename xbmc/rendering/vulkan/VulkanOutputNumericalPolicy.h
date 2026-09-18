@@ -32,6 +32,8 @@ struct VulkanOutputRgbTransferResult
 
 [[nodiscard]] VulkanOutputTransferResult EvaluateVulkanOutputTransferReference(
     const VulkanOutputTransformContract& contract, float component) noexcept;
+[[nodiscard]] VulkanOutputTransferResult EvaluateVulkanSdrBt1886InverseReference(
+    const VulkanOutputTransformContract& contract, float component) noexcept;
 [[nodiscard]] VulkanOutputRgbTransferResult EvaluateVulkanOutputRgbTransferReference(
     const VulkanOutputTransformContract& contract, const std::array<float, 3>& rgb) noexcept;
 } // namespace KODI::RENDERING::VULKAN

@@ -13,6 +13,7 @@ constexpr float ST2084_C1 = 3424.0F / 4096.0F;
 constexpr float ST2084_C2 = (2413.0F / 4096.0F) * 32.0F;
 constexpr float ST2084_C3 = (2392.0F / 4096.0F) * 32.0F;
 constexpr float ST2084_MAX_NITS = 10000.0F;
+constexpr float BT1886_INVERSE_EXPONENT = 1.0F / 2.4F;
 
 bool IsPqContract(const VulkanOutputTransformContract& contract) noexcept
 {
@@ -48,6 +49,27 @@ VulkanOutputTransferResult EvaluateVulkanOutputTransferReference(
                                      (1.0F + ST2084_C3 * p),
                                  ST2084_M2);
   return {VulkanOutputTransferStatus::VALID, encoded};
+}
+
+VulkanOutputTransferResult EvaluateVulkanSdrBt1886InverseReference(
+    const VulkanOutputTransformContract& contract, float component) noexcept
+{
+  if (!contract.IsValid())
+    return {VulkanOutputTransferStatus::INVALID_CONTRACT, 0.0F};
+  if (contract.inputMode != VulkanCompositionWorkingMode::SDR_LINEAR_BT709 ||
+      contract.surfaceEncoding != KODI::VIDEO::OutputSurfaceEncoding::SDR ||
+      contract.primaries != KODI::VIDEO::OutputColorPrimaries::BT709 ||
+      contract.transfer != KODI::VIDEO::OutputColorTransfer::SDR ||
+      contract.encoding != KODI::VIDEO::OutputEncoding::SDR_BT709)
+    return {VulkanOutputTransferStatus::UNSUPPORTED_TRANSFER, 0.0F};
+  if (!std::isfinite(component))
+    return {VulkanOutputTransferStatus::NON_FINITE_INPUT, 0.0F};
+  if (component > 1.0F)
+    return {VulkanOutputTransferStatus::OUT_OF_SIGNAL_DOMAIN, 0.0F};
+
+  const float normalizedLinear = std::max(component, 0.0F);
+  return {VulkanOutputTransferStatus::VALID,
+          std::pow(normalizedLinear, BT1886_INVERSE_EXPONENT)};
 }
 
 VulkanOutputRgbTransferResult EvaluateVulkanOutputRgbTransferReference(
