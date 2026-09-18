@@ -30,7 +30,7 @@ namespace
 constexpr auto Expected = GraphicsPhysicalDeviceIdentity::FromDrmDeviceNumbers(226, 128);
 constexpr unsigned MaxPolls = 2000;
 
-int Blocked(const char* stage, const char* status)
+int Blocked(const char* stage, const std::string& status)
 {
   std::cerr << "VULKAN_WAYLAND_SWAPCHAIN_ROLLOVER_BLOCKED stage=" << stage
             << " status=" << status << '\n';
@@ -176,7 +176,8 @@ std::unique_ptr<Generation> MakeGeneration(VulkanDevice& device,
                                            uint64_t generation,
                                            PresentationSurfaceIdentity surfaceIdentity,
                                            PresentationDrawableGeneration drawable,
-                                           VulkanWaylandSurfaceOwner surface)
+                                           VulkanWaylandSurfaceOwner surface,
+                                           std::string& failure)
 {
   auto result = std::make_unique<Generation>();
   result->extent = extent;
@@ -188,33 +189,56 @@ std::unique_ptr<Generation> MakeGeneration(VulkanDevice& device,
     VulkanWaylandSurfaceRequest surfaceRequest{instance, display, wlSurface,
                                                surfaceIdentity.generation, identity,
                                                surfaceIdentity, drawable, geometry};
-    if (surface.Create(surfaceRequest) != VulkanWaylandSurfaceStatus::SUCCESS)
+    const auto status = surface.Create(surfaceRequest);
+    if (status != VulkanWaylandSurfaceStatus::SUCCESS)
+    {
+      failure = "surface_owner status=" + std::to_string(static_cast<int>(status));
       return {};
+    }
   }
   else if (surface.WaylandSurface() != wlSurface || surface.SurfaceIdentity() != surfaceIdentity ||
            surface.ExecutionContext() != identity)
   {
+    failure = "surface_owner_reuse mismatch";
     return {};
   }
 
   VkSurfaceCapabilitiesKHR capabilities{};
-  if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(device.PhysicalDevice(), surface.Surface(),
-                                                &capabilities) != VK_SUCCESS)
+  const auto capabilitiesResult = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(
+      device.PhysicalDevice(), surface.Surface(), &capabilities);
+  if (capabilitiesResult != VK_SUCCESS)
+  {
+    failure = "surface_facts capabilities_vk_result=" +
+              std::to_string(static_cast<int>(capabilitiesResult));
     return {};
+  }
   if (capabilities.currentExtent.width != UINT32_MAX)
     extent = capabilities.currentExtent;
   if (extent.width == 0 || extent.height == 0)
+  {
+    failure = "surface_facts extent_invalid";
     return {};
+  }
 
   uint32_t formatCount{};
-  if (vkGetPhysicalDeviceSurfaceFormatsKHR(device.PhysicalDevice(), surface.Surface(),
-                                           &formatCount, nullptr) != VK_SUCCESS ||
-      formatCount == 0)
+  const auto formatCountResult = vkGetPhysicalDeviceSurfaceFormatsKHR(
+      device.PhysicalDevice(), surface.Surface(), &formatCount, nullptr);
+  if (formatCountResult != VK_SUCCESS || formatCount == 0)
+  {
+    failure = "surface_facts format_count_vk_result=" +
+              std::to_string(static_cast<int>(formatCountResult)) +
+              " count=" + std::to_string(formatCount);
     return {};
+  }
   std::vector<VkSurfaceFormatKHR> formats(formatCount);
-  if (vkGetPhysicalDeviceSurfaceFormatsKHR(device.PhysicalDevice(), surface.Surface(),
-                                           &formatCount, formats.data()) != VK_SUCCESS)
+  const auto formatsResult = vkGetPhysicalDeviceSurfaceFormatsKHR(
+      device.PhysicalDevice(), surface.Surface(), &formatCount, formats.data());
+  if (formatsResult != VK_SUCCESS)
+  {
+    failure = "surface_facts formats_vk_result=" +
+              std::to_string(static_cast<int>(formatsResult));
     return {};
+  }
 
   VulkanOutputTransformContract contract;
   contract.inputTarget = {1, 0, 1, 1, 1, identity};
@@ -240,25 +264,39 @@ std::unique_ptr<Generation> MakeGeneration(VulkanDevice& device,
   VulkanWaylandSurfaceSnapshot snapshot{generation, capabilities, formats};
   const auto realization = ResolveVulkanWaylandOutputRealization(contract, snapshot);
   if (!realization.IsValid())
+  {
+    failure = "w1b status=" + std::to_string(static_cast<int>(realization.status));
     return {};
+  }
 
   result->fixture = VulkanSdrOutputHostFixture::Create(
       device, commands, completion, extent, generation, realization.realization->format);
   if (!result->fixture)
+  {
+    failure = "output_fixture_create";
     return {};
+  }
 
   VulkanWaylandSwapchain swapchain;
   VulkanWaylandSwapchainRequest swapchainRequest{
       device.Get(), surface.Surface(), identity, generation, surface.SurfaceGeneration(),
       realization.realization->format, VK_COLOR_SPACE_PASS_THROUGH_EXT, extent, capabilities,
       device.GraphicsFamily(), device.PresentFamily(), VK_PRESENT_MODE_FIFO_KHR};
-  if (swapchain.Create(swapchainRequest) != VulkanWaylandSwapchainStatus::SUCCESS)
+  const auto swapchainStatus = swapchain.Create(swapchainRequest);
+  if (swapchainStatus != VulkanWaylandSwapchainStatus::SUCCESS)
+  {
+    failure = "swapchain status=" + std::to_string(static_cast<int>(swapchainStatus));
     return {};
+  }
   VulkanWaylandFrameLifecycle lifecycle(swapchain);
   result->identity = {surfaceIdentity, drawable, generation, swapchain.Generation(), identity};
-  if (result->target.Bind(std::move(surface), std::move(swapchain), std::move(lifecycle), geometry,
-                          result->identity) != VulkanWaylandPresentationTargetStatus::READY)
+  const auto targetStatus = result->target.Bind(std::move(surface), std::move(swapchain),
+                                                 std::move(lifecycle), geometry, result->identity);
+  if (targetStatus != VulkanWaylandPresentationTargetStatus::READY)
+  {
+    failure = "native_target status=" + std::to_string(static_cast<int>(targetStatus));
     return {};
+  }
 
   result->request.publication = &result->fixture->Publication();
   result->request.targetIdentity = LogicalIdentity(surfaceIdentity, drawable);
@@ -276,6 +314,11 @@ std::unique_ptr<Generation> MakeGeneration(VulkanDevice& device,
   const VulkanQueueCoordinate presentQueue{device.PresentFamily(), 0};
   result->coordinator = std::make_unique<VulkanSdrWaylandPresentationCoordinator>(
       result->target, commands, completion, device.QueueAuthority(), presentQueue, identity);
+  if (!result->coordinator)
+  {
+    failure = "coordinator";
+    return {};
+  }
   return result;
 }
 
@@ -348,13 +391,25 @@ int main()
 
     const VkExtent2D oldExtent{static_cast<uint32_t>(wayland.width),
                                 static_cast<uint32_t>(wayland.height)};
+    const auto oldGeometry = Geometry(oldExtent, 1);
+    VulkanWaylandSurfaceOwner initialSurface;
+    const VulkanWaylandSurfaceRequest initialSurfaceRequest{
+        foundation.instance->Get(), reinterpret_cast<wl_display*>(wayland.display->c_ptr()),
+        reinterpret_cast<wl_surface*>(wayland.surface.c_ptr()), 1, identity,
+        PresentationSurfaceIdentity{1}, PresentationDrawableGeneration{1}, oldGeometry};
+    const auto initialSurfaceStatus = initialSurface.Create(initialSurfaceRequest);
+    if (initialSurfaceStatus != VulkanWaylandSurfaceStatus::SUCCESS)
+      return Blocked("old_generation_surface_owner",
+                     "status=" + std::to_string(static_cast<int>(initialSurfaceStatus)));
+    std::string oldGenerationFailure;
     auto oldGeneration = MakeGeneration(
         *device, commands, completion, foundation.instance->Get(),
         reinterpret_cast<wl_display*>(wayland.display->c_ptr()),
         reinterpret_cast<wl_surface*>(wayland.surface.c_ptr()), oldExtent, 1,
-        PresentationSurfaceIdentity{1}, PresentationDrawableGeneration{1}, {});
+        PresentationSurfaceIdentity{1}, PresentationDrawableGeneration{1},
+        std::move(initialSurface), oldGenerationFailure);
     if (!oldGeneration)
-      return Blocked("old_generation", "create");
+      return Blocked("old_generation", oldGenerationFailure);
     std::cout << "VULKAN_WAYLAND_ROLLOVER_OLD old_swapchain_generation=1 old_extent="
               << oldExtent.width << 'x' << oldExtent.height
               << " old_image_count=" << oldGeneration->target.Swapchain()->ImageCount() << '\n';
@@ -371,14 +426,15 @@ int main()
     const VkExtent2D newExtent{static_cast<uint32_t>(wayland.width),
                                static_cast<uint32_t>(wayland.height)};
     auto successorSurface = oldGeneration->target.ReleaseSurface();
+    std::string successorGenerationFailure;
     auto newGeneration = MakeGeneration(
         *device, commands, completion, foundation.instance->Get(),
         reinterpret_cast<wl_display*>(wayland.display->c_ptr()),
         reinterpret_cast<wl_surface*>(wayland.surface.c_ptr()), newExtent, 2,
         PresentationSurfaceIdentity{1}, PresentationDrawableGeneration{2},
-        std::move(successorSurface));
+        std::move(successorSurface), successorGenerationFailure);
     if (!newGeneration)
-      return Blocked("successor_create", "native_swapchain");
+      return Blocked("successor_create", successorGenerationFailure);
     if (newGeneration->target.Swapchain()->Swapchain() ==
         oldGeneration->target.Swapchain()->Swapchain())
       return Blocked("successor_create", "same_native_swapchain");
