@@ -416,8 +416,14 @@ int main()
   }
   VulkanSdrOutputExecutor executor(sourcePool, outputPool, commands, completion, *pipeline.pipeline,
                                    identity);
-  VulkanSdrOutputRequest request{std::move(sourceLease), sourceView, {}, transform, 1, 1,
-                                 descriptors.set};
+  VulkanSdrOutputRequest request{
+      std::move(sourceLease),
+      sourceView,
+      VulkanGuiWorkingTargetContract::SignalEnvelope(sourceView.identity.targetGeneration),
+      transform,
+      1,
+      1,
+      descriptors.set};
   if (executor.Execute(std::move(request)) != VulkanSdrOutputExecutorStatus::SUCCESS ||
       !Poll(executor))
   {
